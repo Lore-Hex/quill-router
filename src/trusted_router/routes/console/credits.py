@@ -73,6 +73,7 @@ from trusted_router.services.paypal_topup_guard import (
     PAYPAL_UNAVAILABLE_MESSAGE,
     checkout_guard_code,
     paypal_amount_cap_message,
+    show_paypal_phone_prompt,
 )
 from trusted_router.services.stripe_billing import (
     create_billing_portal_session,
@@ -230,11 +231,13 @@ def register(app: FastAPI) -> None:
         saved_payment_method = _saved_payment_method_fallback(
             credit.stripe_payment_method_id if credit else None
         )
-        verification_remaining = max(
-            0,
-            VERIFICATION_MIN_LIFETIME_TOPUP_MICRODOLLARS
-            # Display-only nudge; verification enforcement reads strongly.
-            - STORE.get_lifetime_topup_microdollars(ctx.user.id, allow_stale=True),
+        # Display only. Checkout and verification still do their own checks.
+        lifetime = STORE.get_lifetime_topup_microdollars(ctx.user.id, allow_stale=True)
+        verification_remaining = max(0, VERIFICATION_MIN_LIFETIME_TOPUP_MICRODOLLARS - lifetime)
+        paypal_enabled = settings.paypal_enabled or settings.environment.lower() in {"local", "test"}
+        paypal_phone_prompt = (
+            paypal_enabled and not wallet_only_billing
+            and show_paypal_phone_prompt(ctx.workspace, ctx.user, settings, lifetime)
         )
         verification_nudge = (
             {
@@ -308,8 +311,9 @@ def register(app: FastAPI) -> None:
                 last_auto_refill_status=(
                     credit.last_auto_refill_status if credit else None
                 ),
-                paypal_enabled=settings.paypal_enabled
-                or settings.environment.lower() in {"local", "test"},
+                paypal_enabled=paypal_enabled,
+                paypal_phone_prompt=paypal_phone_prompt,
+                paypal_phone_error=paypal_phone_prompt and error == GUARD_CODE_UNAVAILABLE,
                 paypal_minimum_dollars=MIN_PAYPAL_CHECKOUT_DOLLARS,
                 stripe_paypal_minimum_fee_display=money(
                     scale_processing_fee_cents(
