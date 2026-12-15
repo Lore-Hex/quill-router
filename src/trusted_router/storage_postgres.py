@@ -5018,6 +5018,7 @@ class PostgresStore(OperationalAnalyticsReads):
         lease_owner: str,
         limit: int,
         lease_seconds: int,
+        excluded_models: frozenset[str] = frozenset(),
     ) -> list[VideoJob]:
         # Lease claim. Correctness requirement: two pollers must never claim
         # the same job, or the provider is polled twice and a completion can be
@@ -5041,7 +5042,7 @@ class PostgresStore(OperationalAnalyticsReads):
 
             def claim(conn: Any, *, job_id: str = candidate_id) -> VideoJob | None:
                 job = self._read_entity_tx(conn, "video_job", job_id, VideoJob, for_update=True)
-                if job is None or not _is_due(job, now):
+                if job is None or not _is_due(job, now, excluded_models):
                     return None
                 job.lease_owner = lease_owner
                 job.leased_until = lease_until

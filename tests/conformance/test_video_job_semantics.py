@@ -153,6 +153,10 @@ def test_a_job_is_claimed_by_exactly_one_lease_owner(
         poll_after_seconds=0,
     )
 
+    incompatible = store.claim_video_jobs(
+        lease_owner="legacy", limit=10, lease_seconds=300, excluded_models=frozenset({job.model}),
+    )
+    assert job.id not in {j.id for j in incompatible}
     first = store.claim_video_jobs(lease_owner="poller-a", limit=10, lease_seconds=300)
     second = store.claim_video_jobs(lease_owner="poller-b", limit=10, lease_seconds=300)
 
