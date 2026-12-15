@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"cloud.google.com/go/spanner"
-	"google.golang.org/grpc/codes"
 )
 
 // Why the auditor's writes to a lease are refused. Every one of them is
@@ -321,7 +320,7 @@ func readLeaseMoney(ctx context.Context, txn *spanner.ReadWriteTransaction, ref 
 		columns = commitLeaseColumns
 	}
 	row, err := txn.ReadRowWithOptions(ctx, "tr_lease", ref.key(), columns, &spanner.ReadOptions{RequestTag: tag(operation)})
-	if spanner.ErrCode(err) == codes.NotFound {
+	if errors.Is(err, spanner.ErrRowNotFound) {
 		return Lease{}, leaseMoney{}, fmt.Errorf("%w: %v", ErrNoLease, ref)
 	}
 	if err != nil {
