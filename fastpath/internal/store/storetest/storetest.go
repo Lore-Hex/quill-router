@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"sync"
 	"time"
 
 	"cloud.google.com/go/spanner"
@@ -32,12 +33,23 @@ import (
 
 const project = "fastpath-test"
 
-// Emulator is an instance on the emulator for one test binary.
+// databasesPerInstance keeps each instance under the emulator's limit of 100
+// databases: Database starts a new instance once one holds this many, so a
+// test binary may create as many databases as its tests need. A variable
+// only so its test can fill an instance quickly.
+var databasesPerInstance = 90
+
+// Emulator is the instances on the emulator for one test binary.
 type Emulator struct {
 	host      string
-	instance  string
 	databases *database.DatabaseAdminClient
 	instances *instance.InstanceAdminClient
+
+	mu       sync.Mutex
+	instance string            // the instance Database creates in
+	created  int               // databases created in instance
+	all      []string          // every instance created, for Close
+	where    map[string]string // each database's instance, for Path
 }
 
 // Start creates the instance. Without FASTPATH_SPANNER_EMULATOR=1 it returns
@@ -67,7 +79,7 @@ func Start(ctx context.Context) (*Emulator, string, error) {
 		return nil, "", fmt.Errorf("the Spanner emulator at %s cannot be reached: %w", host, err)
 	}
 	conn.Close()
-	e := &Emulator{host: host, instance: "fp-" + randomHex(6)}
+	e := &Emulator{host: host, where: map[string]string{}}
 	if e.instances, err = instance.NewInstanceAdminClient(ctx, e.options()...); err != nil {
 		return nil, "", err
 	}
@@ -75,12 +87,24 @@ func Start(ctx context.Context) (*Emulator, string, error) {
 		e.instances.Close()
 		return nil, "", err
 	}
+	if err := e.newInstance(ctx); err != nil {
+		e.databases.Close()
+		e.instances.Close()
+		return nil, "", err
+	}
+	return e, "", nil
+}
+
+// newInstance creates an instance and makes it the one Database creates in;
+// its caller holds mu, or is Start.
+func (e *Emulator) newInstance(ctx context.Context) error {
+	name := "fp-" + randomHex(6)
 	op, err := e.instances.CreateInstance(ctx, &instancepb.CreateInstanceRequest{
 		Parent:     "projects/" + project,
-		InstanceId: e.instance,
+		InstanceId: name,
 		Instance: &instancepb.Instance{
 			Config:      "projects/" + project + "/instanceConfigs/emulator-config",
-			DisplayName: e.instance,
+			DisplayName: name,
 			NodeCount:   1,
 		},
 	})
@@ -88,11 +112,10 @@ func Start(ctx context.Context) (*Emulator, string, error) {
 		_, err = op.Wait(ctx)
 	}
 	if err != nil {
-		e.databases.Close()
-		e.instances.Close()
-		return nil, "", fmt.Errorf("creating instance %s: %w", e.instance, err)
+		return fmt.Errorf("creating instance %s: %w", name, err)
 	}
-	return e, "", nil
+	e.instance, e.created, e.all = name, 0, append(e.all, name)
+	return nil
 }
 
 // options point a client at the emulator explicitly, without credentials,
@@ -115,8 +138,12 @@ func (e *Emulator) Database(ctx context.Context, name string, statements []strin
 			return nil, err
 		}
 	}
+	inst, err := e.reserve(ctx, name)
+	if err != nil {
+		return nil, err
+	}
 	op, err := e.databases.CreateDatabase(ctx, &databasepb.CreateDatabaseRequest{
-		Parent:          "projects/" + project + "/instances/" + e.instance,
+		Parent:          "projects/" + project + "/instances/" + inst,
 		CreateStatement: "CREATE DATABASE `" + name + "`",
 		ExtraStatements: statements,
 	})
@@ -136,17 +163,47 @@ func (e *Emulator) Client(ctx context.Context, name string, extra ...option.Clie
 		append(e.options(), extra...)...)
 }
 
-// Path is the database's resource name.
-func (e *Emulator) Path(name string) string {
-	return "projects/" + project + "/instances/" + e.instance + "/databases/" + name
+// reserve picks the instance a new database goes in, starting a new instance
+// when the current one is full. A name is used once per binary, as it was when
+// every database shared one instance.
+func (e *Emulator) reserve(ctx context.Context, name string) (string, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if _, ok := e.where[name]; ok {
+		return "", fmt.Errorf("creating database %s: already created", name)
+	}
+	if e.created >= databasesPerInstance {
+		if err := e.newInstance(ctx); err != nil {
+			return "", err
+		}
+	}
+	e.created++
+	e.where[name] = e.instance
+	return e.instance, nil
 }
 
-// Close deletes the instance and its databases.
+// Path is the database's resource name.
+func (e *Emulator) Path(name string) string {
+	e.mu.Lock()
+	inst, ok := e.where[name]
+	if !ok {
+		inst = e.instance
+	}
+	e.mu.Unlock()
+	return "projects/" + project + "/instances/" + inst + "/databases/" + name
+}
+
+// Close deletes every instance and their databases.
 func (e *Emulator) Close(ctx context.Context) error {
-	err := e.instances.DeleteInstance(ctx, &instancepb.DeleteInstanceRequest{
-		Name: "projects/" + project + "/instances/" + e.instance,
-	})
-	return errors.Join(err, e.databases.Close(), e.instances.Close())
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var errs []error
+	for _, inst := range e.all {
+		errs = append(errs, e.instances.DeleteInstance(ctx, &instancepb.DeleteInstanceRequest{
+			Name: "projects/" + project + "/instances/" + inst,
+		}))
+	}
+	return errors.Join(append(errs, e.databases.Close(), e.instances.Close())...)
 }
 
 // UniqueID is an identifier no other test in the binary uses, so tests share
