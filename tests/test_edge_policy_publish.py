@@ -1789,18 +1789,24 @@ def test_a_release_host_that_never_finishes_keeps_the_last_verified_set_and_sign
 
     host = ReleaseHost(_stage_d_document(1200))
     settings = _settings(key)
-    resolver = _real_resolver(settings, plain_http_client_factory, Ticks(),
+    # The resolver's fetch deadlines run on ticks, which only the host moves:
+    # the healthy baseline cannot pass its deadline however slow the runner,
+    # and each drip moves ticks to its fetch's deadline as it begins.
+    ticks = Ticks()
+    resolver = _real_resolver(settings, plain_http_client_factory, ticks,
                               [host.release_url])
     clock = Clock(T0)
     publisher = build_publisher(settings, clock=clock, resolver=lambda: resolver,
                                 typed_store=lambda: None, spawn=_inline)
+
+    def expire() -> None:
+        ticks.now += stage_d_policy._FETCH_TIMEOUT_SECONDS
+
+    host.on_drip = expire
     try:
         first = publisher.current()
         digests = json.loads(first.body)["accepted_image_digests"]
         assert digests == sorted(resolver.accepted_image_digests()) and digests
-        # Establish the healthy baseline with production budgets. The short
-        # deadlines exercise the stalled refresh, not CI's setup scheduling.
-        monkeypatch.setattr(stage_d_policy, "_FETCH_TIMEOUT_SECONDS", 0.3)
         monkeypatch.setattr(stage_d_policy, "REFRESH_TIMEOUT_SECONDS", 1.5)
         host.mode = "header-drip"
         host.document = _stage_d_document(1201)
