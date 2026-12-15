@@ -1282,14 +1282,17 @@ short at its 10,000-row bound and shows between 1 and 100 rows there
 (`GRACE_ROW_LIMIT`); otherwise every admission age stays a creation age. If
 that read fails, the publisher logs `async admission read failed
 operation=drain_grace` and publishes creation ages, the evidence it had before
-this read existed. Separately, after every published admission field is fixed,
-if the snapshot is not truncated and has at least one pending row created
-between 66 and 121 seconds before the observation (60 s inline grace plus the
-60 s overdue-alert threshold plus a 1 s margin), the publisher issues a second,
-disjoint grace lookup covering only `[observed - 121, observed - 66)` when that
-range holds at most `ALERT_GRACE_ROW_LIMIT` (100) rows. That extra lookup feeds
-only the 60-second overdue alert (a cap or failure there marks those unverified
-pending rows inconclusive and never alters any published admission field):
+this read existed. The 60-second overdue alert makes no database read of its
+own: after a winning publication commits, it classifies solely from the
+in-memory evidence admission already holds (using integer-microsecond
+timestamps matching the serialized SQL `@since` and `@until` bounds). Any
+pending row older than 66 seconds that admission's grace read did not cover and
+that is not a verified leased wait is reported as inconclusive through 121
+seconds (it may still be an untouched inline intent within its 60 s grace plus
+the 60 s alert threshold plus 1 s margin) and confirmed overdue only once its
+creation age exceeds 121 seconds (when even a row due 60 s after creation is
+over 61 s late). Because the alert makes no read of its own, it notices an
+untouched inline intent only once it is over 121 s old:
 
 ```sql
 SELECT unresolved_at, next_attempt_at FROM tr_settle_outbox@{FORCE_INDEX=tr_settle_outbox_unresolved} WHERE unresolved_at IS NOT NULL AND unresolved_at >= @since AND unresolved_at < @until AND status='pending' AND async_version IS NULL AND attempts=0 AND last_error IS NULL ORDER BY unresolved_at LIMIT @limit
@@ -1325,14 +1328,18 @@ short and shows between 1 and 100 rows created in that range
 (`LEASED_WAIT_ROW_LIMIT`), whatever they are. With more, every age stands: a
 fast path deciding nothing for many requests still closes admission. If the
 read fails, the publisher logs `async admission read failed
-operation=drain_leased_wait` and publishes the ages as it had them. Separately,
-after every published admission field is fixed, if admission did not check
-leased waits (`p95 <= 5`), the snapshot is not truncated, and any non-grace
-pending row's alert age exceeds 60 s within the 11,101-second span, the alert
-issues a separate lookup covering `[observed - 11101, observed - 60)` when that
-range holds at most `ALERT_LEASED_WAIT_ROW_LIMIT` (100) rows; its results,
-caps, and failures feed only the alert (never changing published percentiles or
-admission fields):
+operation=drain_leased_wait` and publishes the ages as it had them. The
+60-second overdue alert makes no database read of its own and never alters
+admission's queries, timing, or published fields: after commit it reuses
+admission's leased-wait result when admission ran it. Because inline grace
+requires `last_error IS NULL` and leased waits require `last_error=@note`, the
+two lookups are mutually exclusive; the classifier reconciles their verified
+rows against pending rows by integer-microsecond creation timestamp and
+multiplicity, so a failed or capped grace read never discards independently
+verified leased-wait evidence. If admission skipped (`p95 <= 5`), failed, or
+capped the leased-wait lookup, only the pending rows it would have decided
+(through 11,101 seconds, not already decided by a successful grace lookup) are
+marked inconclusive:
 
 ```sql
 SELECT next_attempt_at, unresolved_at FROM tr_settle_outbox@{FORCE_INDEX=tr_settle_outbox_unresolved} WHERE unresolved_at IS NOT NULL AND unresolved_at >= @since AND unresolved_at < @until AND status='pending' AND last_error=@note ORDER BY unresolved_at LIMIT @limit

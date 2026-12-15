@@ -76,7 +76,13 @@ def _rendered_filters() -> dict[str, str]:
     project_match = re.search(r'^\s*gcp_project_id\s*=\s*"([^"]+)"$', vars_tf, re.MULTILINE)
     assert project_match is not None, "local.gcp_project_id not found"
     project_id = project_match.group(1)
-    service_clause = " OR ".join(f'"{service}"' for service in _services())
+    worker_tail_match = re.search(
+        r'^  settle_outbox_age_worker_tail = "((?:[^"\\]|\\.)*)"$',
+        tf,
+        re.MULTILINE,
+    )
+    assert worker_tail_match is not None, "local.settle_outbox_age_worker_tail not found"
+    worker_tail = _hcl_string(worker_tail_match.group(1))
     block = re.search(
         r'^  settle_outbox_age_filters = \{\n'
         r'    for kind, line in local\.settle_outbox_age_lines : kind => join\(" AND ", \[\n'
@@ -98,7 +104,7 @@ def _rendered_filters() -> dict[str, str]:
         rendered = (
             template
             .replace("${local.gcp_project_id}", project_id)
-            .replace("${local.settle_outbox_age_service_clause}", service_clause)
+            .replace("${local.settle_outbox_age_worker_tail}", worker_tail)
             .replace("${line.metric}", spec["metric"])
             .replace("${line.api_tail}", spec["api_tail"])
         )
@@ -178,6 +184,8 @@ def test_the_filter_matches_the_overdue_line_and_no_other(rendered: _Rendered) -
     )
     assert not log_filter_matches(flt, run_line(api_line, log="stdout", service="trusted-router"))
     assert not log_filter_matches(flt, run_line(api_line, log="stderr", service="unrelated-service"))
+    # Crossed service/formatter pair: unsanitized API line must not match on the worker service.
+    assert not log_filter_matches(flt, run_line(api_line, log="stderr", service="trusted-router-settle-drain"))
     # A longer name, another level, another logger, or the debug summary does not match.
     for bad in (
         f"WARNING {ADMISSION_LOGGER} metric={admission.UNRESOLVED_OVERDUE_METRIC}_x oldest_seconds=75 backlog=3",
@@ -198,6 +206,14 @@ def test_the_filter_matches_the_overdue_line_and_no_other(rendered: _Rendered) -
         payload + f"logger={ADMISSION_LOGGER} level=WARNING exception_class=RuntimeError",
     ):
         assert not log_filter_matches(flt, run_line(bad, log="stderr", service="trusted-router")), bad
+    assert not log_filter_matches(
+        flt,
+        run_line(
+            payload + f"logger={ADMISSION_LOGGER} level=WARNING exception_class=RuntimeError",
+            log="stderr",
+            service="trusted-router-settle-drain",
+        ),
+    )
 
 
 def test_the_inconclusive_line_is_counted_and_the_alert_does_not_match_it(rendered: _Rendered) -> None:
@@ -208,6 +224,9 @@ def test_the_inconclusive_line_is_counted_and_the_alert_does_not_match_it(render
     inc_line = rendered.lines[0]
     assert log_filter_matches(filters["inconclusive"], run_line(inc_line, log="stderr", service="trusted-router"))
     assert not log_filter_matches(filters["overdue"], run_line(inc_line, log="stderr", service="trusted-router"))
+    assert not log_filter_matches(
+        filters["inconclusive"], run_line(inc_line, log="stderr", service="trusted-router-settle-drain")
+    )
     overdue_line = payloads["overdue"] + "oldest_seconds=75 backlog=2"
     assert not log_filter_matches(filters["inconclusive"], run_line(overdue_line, log="stderr", service="trusted-router"))
     for bad in (
@@ -242,6 +261,16 @@ def test_the_settle_drain_workers_boundary_keeps_the_counter(
     assert rendered.lines == [worker_line]
     assert log_filter_matches(filters[kind], run_line(worker_line, log="stderr", service="trusted-router-settle-drain"))
     assert not log_filter_matches(filters[other_kind], run_line(worker_line, log="stderr", service="trusted-router-settle-drain"))
+    # Crossed service/formatter pair: scrubbed worker line must not match on the API service.
+    assert not log_filter_matches(filters[kind], run_line(worker_line, log="stderr", service="trusted-router"))
+    assert not log_filter_matches(
+        filters[kind],
+        run_line(
+            _payloads()[kind] + f"logger={ADMISSION_LOGGER} level=WARNING exception_class=RuntimeError",
+            log="stderr",
+            service="trusted-router-settle-drain",
+        ),
+    )
     # Reject unrelated services, stdout, wrong resource type, case drift, and arbitrary tails.
     for service in ("unrelated-service", "trusted-router-public", "trusted-router-pool-rounds", "trusted-router-internal"):
         assert not log_filter_matches(filters[kind], run_line(worker_line, log="stderr", service=service)), service
@@ -267,12 +296,18 @@ def test_publish_health_emits_overdue_and_inconclusive_lines_without_identifiers
     rendered: _Rendered, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     payloads = _payloads()
-    db_overdue = _seed_row(age_seconds=90.0, status="pending", monkeypatch=monkeypatch)
+    db_overdue = _seed_row(age_seconds=125.0, status="pending", monkeypatch=monkeypatch)
     admission.publish_health(db_overdue)
     metric_lines = [line for line in rendered.lines if "metric=settle_outbox_unresolved_" in line]
-    assert metric_lines == [payloads["overdue"] + "oldest_seconds=90 backlog=1"]
+    assert metric_lines == [payloads["overdue"] + "oldest_seconds=125 backlog=1"]
     assert "private-auth-id" not in "\n".join(rendered.lines)
     assert "private-workspace-id" not in "\n".join(rendered.lines)
+
+    rendered.lines.clear()
+    db_mid = _seed_row(age_seconds=90.0, status="pending", monkeypatch=monkeypatch)
+    admission.publish_health(db_mid)
+    metric_lines = [line for line in rendered.lines if "metric=settle_outbox_unresolved_" in line]
+    assert metric_lines == [payloads["inconclusive"] + "backlog=1"]
 
     rendered.lines.clear()
     db_inconclusive = _seed_row(age_seconds=None, status="pending", monkeypatch=monkeypatch)
@@ -292,7 +327,7 @@ def test_dead_rows_and_stale_publications_emit_neither_counter(
     assert [line for line in rendered.lines if "metric=settle_outbox_unresolved_" in line] == []
 
     rendered.lines.clear()
-    db_stale = _seed_row(age_seconds=90.0, status="pending", monkeypatch=monkeypatch)
+    db_stale = _seed_row(age_seconds=125.0, status="pending", monkeypatch=monkeypatch)
     admission.publish_health(db_stale)
     rendered.lines.clear()
     newer = {
@@ -308,7 +343,7 @@ def test_dead_rows_and_stale_publications_emit_neither_counter(
 
 
 def test_a_logging_failure_does_not_fail_health_publication(monkeypatch: pytest.MonkeyPatch) -> None:
-    db = _seed_row(age_seconds=90.0, status="pending", monkeypatch=monkeypatch)
+    db = _seed_row(age_seconds=125.0, status="pending", monkeypatch=monkeypatch)
 
     class Raising(logging.Handler):
         def __init__(self) -> None:
@@ -350,8 +385,11 @@ def test_the_metric_and_the_policy_read_one_filter_and_notify_hourly() -> None:
     assert _services() == ["trusted-router", "trusted-router-settle-drain"]
     for kind, flt in _rendered_filters().items():
         assert 'logName="projects/quill-cloud-proxy/logs/run.googleapis.com%2Fstderr"' in flt, kind
-        assert 'resource.labels.service_name=("trusted-router" OR "trusted-router-settle-drain")' in flt, kind
-        assert 'textPayload=~"^WARNING ' in flt and flt.endswith(')$"'), kind
+        assert 'resource.labels.service_name=(' not in flt, kind
+        assert sorted(re.findall(r'resource\.labels\.service_name="([^"]+)"', flt)) == _services(), kind
+        assert '((resource.labels.service_name="trusted-router" AND textPayload=~"^WARNING ' in flt, kind
+        assert ') OR (resource.labels.service_name="trusted-router-settle-drain" AND textPayload=~"^WARNING ' in flt, kind
+        assert flt.endswith('$"))'), kind
     assert 'metric_kind = "DELTA"' in tf and 'value_type  = "INT64"' in tf
     assert "notification_channels = local.fastpath_alert_channels" in tf
     assert re.search(
@@ -392,3 +430,12 @@ def test_the_runbook_names_the_policy_its_line_and_bounded_lookup() -> None:
     assert "complete=True" in section
     assert "oldest_unresolved_age_seconds" in section
     assert "PRIORITY_LOW" in section
+    assert "121 s" in section
+    assert "condition_matched_log" in section
+    assert "1.5 s" in section
+    assert "ALERT_GRACE_ROW_LIMIT" not in runbook
+    assert "ALERT_LEASED_WAIT_ROW_LIMIT" not in runbook
+    design = (ROOT / "docs" / "design" / "async-settle-outbox-v1.md").read_text(encoding="utf-8")
+    assert "121 s" in design
+    assert "ALERT_GRACE_ROW_LIMIT" not in design
+    assert "ALERT_LEASED_WAIT_ROW_LIMIT" not in design

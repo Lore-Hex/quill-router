@@ -24,6 +24,7 @@ from google.api_core.exceptions import Aborted
 from google.cloud.spanner_v1 import param_types as pt
 
 from tests.conformance.spanner_emulator import emulator_store
+from tests.zero_reap_read_trace import FROZEN_INTENT_INPUT_FIELDS, FROZEN_INTENT_INVALID_INPUTS
 from trusted_router.config import Settings
 from trusted_router.routes.internal import gateway
 from trusted_router.services import async_settle_handler, settle_outbox_drain
@@ -5657,19 +5658,8 @@ def test_native_zero_reap_invalid_mark_intent_raises_value_error_before_capabili
             configure_store(InMemoryStore())
 
 
-_NATIVE_FROZEN_INTENT_INPUT_FIELDS = (
-    "settle_origin",
-    "reservation_id",
-    "actual_cost_micro",
-    "selected_endpoint_id",
-    "model_id",
-    "selected_usage_type",
-    "settle_body",
-)
-
-
 @pytest.mark.parametrize("backend", ["spanner-emulator"])
-@pytest.mark.parametrize("field_name", _NATIVE_FROZEN_INTENT_INPUT_FIELDS)
+@pytest.mark.parametrize("field_name", FROZEN_INTENT_INPUT_FIELDS)
 def test_native_zero_reap_cost_only_correction_releases_instead_of_dead_before_failure_resolution(
     native_emulator_resources: tuple[Any, str],
     monkeypatch: pytest.MonkeyPatch,
@@ -5714,7 +5704,7 @@ def test_native_zero_reap_cost_only_correction_releases_instead_of_dead_before_f
                 "selected_usage_type": "BYOK",
                 "settle_body": _native_older_body(auth, 20).model_dump_json(exclude_none=True),
             }
-            assert tuple(initial_overrides) == _NATIVE_FROZEN_INTENT_INPUT_FIELDS
+            assert tuple(initial_overrides) == FROZEN_INTENT_INPUT_FIELDS
             initial_row = replace(valid_row, **{field_name: initial_overrides[field_name]})
             differing = [
                 f.name
@@ -5970,14 +5960,7 @@ def test_native_zero_reap_replacement_owner_preserves_live_lease_and_attempts_on
 
 
 @pytest.mark.parametrize("backend", ["spanner-emulator"])
-@pytest.mark.parametrize(
-    ("field_name", "bad_value"),
-    [
-        ("selected_usage_type", None),
-        ("settle_origin", "invalid-origin"),
-        ("settle_body", "{not json"),
-    ],
-)
+@pytest.mark.parametrize(("field_name", "bad_value"), FROZEN_INTENT_INVALID_INPUTS)
 def test_native_zero_reap_usage_only_correction_releases_instead_of_dead_after_invalid_validation(
     native_emulator_resources: tuple[Any, str],
     monkeypatch: pytest.MonkeyPatch,

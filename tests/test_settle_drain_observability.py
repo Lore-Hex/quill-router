@@ -636,7 +636,7 @@ def test_worker_unresolved_age_emits_scrubbed_counter_and_no_sentry_alert(monkey
     auth.workspace_id = 'private-workspace-id'
     _outbox(store).enqueue(_row(auth))
     db.settle_outbox[(auth.id, 'settle')].update(
-        created_at=(dt.datetime.now(dt.UTC) - dt.timedelta(seconds=90)).isoformat().replace('+00:00', 'Z'),
+        created_at=(dt.datetime.now(dt.UTC) - dt.timedelta(seconds=125)).isoformat().replace('+00:00', 'Z'),
         last_error='typed store unavailable',
     )
     before = sentry_sdk.get_global_scope().client

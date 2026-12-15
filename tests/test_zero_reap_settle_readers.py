@@ -41,6 +41,8 @@ from tests.test_fastpath_pilot_route import MODEL
 from tests.test_fastpath_streams_terminals import _Fleet
 from tests.zero_reap_read_trace import (
     CURRENT_MEMORY_OUTBOX_GET_SQL,
+    FROZEN_INTENT_INPUT_FIELDS,
+    FROZEN_INTENT_INVALID_INPUTS,
     PARENT_ASYNC_ADMISSION_SQL,
     PARENT_OUTBOX_COLUMNS,
     PARENT_OUTBOX_GET_SQL,
@@ -6836,7 +6838,7 @@ def test_zero_reap_parked_row_emits_overdue_counter_and_stops_after_recovery(
     env = _setup_env(monkeypatch, with_trace=True)
     assert call(env.pair, env.body, synchronous=False).status_code == 202
     frozen_now = dt.datetime.fromtimestamp(ASYNC_NOW, dt.UTC)
-    created_at = (frozen_now - dt.timedelta(seconds=75)).isoformat().replace("+00:00", "Z")
+    created_at = (frozen_now - dt.timedelta(seconds=125)).isoformat().replace("+00:00", "Z")
     env.db.settle_outbox[(env.auth.id, "settle")].update(
         attempts=7,
         created_at=created_at,
@@ -6869,11 +6871,11 @@ def test_zero_reap_parked_row_emits_overdue_counter_and_stops_after_recovery(
             caplog.clear()
             published = admission.publish_health(env.db)
             assert published["complete"] is True
-            assert published["oldest_unresolved_age_seconds"] == pytest.approx(75.0)
+            assert published["oldest_unresolved_age_seconds"] == pytest.approx(125.0)
             seen_per_publish.append(overdue_messages())
         fault_active["on"] = False
 
-    expected_line = f"metric={admission.UNRESOLVED_OVERDUE_METRIC} oldest_seconds=75 backlog=1"
+    expected_line = f"metric={admission.UNRESOLVED_OVERDUE_METRIC} oldest_seconds=125 backlog=1"
     assert seen_per_publish == [[expected_line], [expected_line], [expected_line]]
     for batch in seen_per_publish:
         for msg in batch:
@@ -6899,8 +6901,8 @@ def test_zero_reap_parked_row_emits_overdue_counter_and_stops_after_recovery(
     with caplog.at_level(logging.WARNING):
         reopened = admission.publish_health(env.db)
     assert reopened["complete"] is True
-    assert reopened["oldest_unresolved_age_seconds"] == pytest.approx(75.0)
-    assert overdue_messages() == [f"metric={admission.UNRESOLVED_OVERDUE_METRIC} oldest_seconds=75 backlog=1"]
+    assert reopened["oldest_unresolved_age_seconds"] == pytest.approx(125.0)
+    assert overdue_messages() == [f"metric={admission.UNRESOLVED_OVERDUE_METRIC} oldest_seconds=125 backlog=1"]
 
 
 @pytest.mark.parametrize("exc_kind", ["unknown", "cancelled"])
@@ -7165,17 +7167,6 @@ def test_zero_reap_invalid_mark_intent_raises_value_error_before_capability_chec
         )
 
 
-_FROZEN_INTENT_INPUT_FIELDS = (
-    "settle_origin",
-    "reservation_id",
-    "actual_cost_micro",
-    "selected_endpoint_id",
-    "model_id",
-    "selected_usage_type",
-    "settle_body",
-)
-
-
 def _frozen_intent_input_ast_fields() -> tuple[str, ...]:
     import ast
     import inspect
@@ -7195,10 +7186,24 @@ def _frozen_intent_input_ast_fields() -> tuple[str, ...]:
 
 
 def test_frozen_intent_inputs_matches_parameterized_fields() -> None:
-    assert _frozen_intent_input_ast_fields() == _FROZEN_INTENT_INPUT_FIELDS
+    import ast
+    from pathlib import Path
+
+    assert _frozen_intent_input_ast_fields() == FROZEN_INTENT_INPUT_FIELDS
+    assert all(field in FROZEN_INTENT_INPUT_FIELDS for field, _bad in FROZEN_INTENT_INVALID_INPUTS)
+    native_path = Path(__file__).parent / "conformance" / "test_zero_reap_settle_native.py"
+    native_tree = ast.parse(native_path.read_text(encoding="utf-8"))
+    imported = {
+        alias.name
+        for node in ast.walk(native_tree)
+        if isinstance(node, ast.ImportFrom) and node.module == "tests.zero_reap_read_trace"
+        for alias in node.names
+    }
+    assert {"FROZEN_INTENT_INPUT_FIELDS", "FROZEN_INTENT_INVALID_INPUTS"} <= imported
+    assert "_NATIVE_FROZEN_INTENT_INPUT_FIELDS" not in native_path.read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("field_name", _FROZEN_INTENT_INPUT_FIELDS)
+@pytest.mark.parametrize("field_name", FROZEN_INTENT_INPUT_FIELDS)
 def test_zero_reap_cost_only_correction_releases_instead_of_dead_before_failure_resolution(
     monkeypatch: pytest.MonkeyPatch,
     field_name: str,
@@ -7225,7 +7230,7 @@ def test_zero_reap_cost_only_correction_releases_instead_of_dead_before_failure_
         "selected_usage_type": "BYOK",
         "settle_body": body_twenty.model_dump_json(exclude_none=True),
     }
-    assert tuple(initial_overrides) == _FROZEN_INTENT_INPUT_FIELDS
+    assert tuple(initial_overrides) == FROZEN_INTENT_INPUT_FIELDS
     initial_row = replace(valid_row, **{field_name: initial_overrides[field_name]})
     differing = [
         f.name
@@ -7410,14 +7415,7 @@ def test_zero_reap_replacement_owner_preserves_live_lease_and_attempts_on_stale_
     assert live.leased_until == claimed_b.leased_until
 
 
-@pytest.mark.parametrize(
-    ("field_name", "bad_value"),
-    [
-        ("selected_usage_type", None),
-        ("settle_origin", "invalid-origin"),
-        ("settle_body", "{not json"),
-    ],
-)
+@pytest.mark.parametrize(("field_name", "bad_value"), FROZEN_INTENT_INVALID_INPUTS)
 def test_zero_reap_usage_only_correction_releases_instead_of_dead_after_invalid_validation(
     monkeypatch: pytest.MonkeyPatch,
     field_name: str,

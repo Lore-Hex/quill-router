@@ -199,3 +199,21 @@ def normalize_zero_reap_memory_duplicate_trace(
         else:
             normalized.append((cls_name, method, args, kwargs))
     return normalized, changed
+
+
+# Shared field inventory for frozen-intent single-field correction tests
+# (tests/test_zero_reap_settle_readers.py and tests/conformance/test_zero_reap_settle_native.py).
+FROZEN_INTENT_INPUT_FIELDS: tuple[str, ...] = (
+    "settle_origin",
+    "reservation_id",
+    "actual_cost_micro",
+    "selected_endpoint_id",
+    "model_id",
+    "selected_usage_type",
+    "settle_body",
+)
+FROZEN_INTENT_INVALID_INPUTS: tuple[tuple[str, Any], ...] = (
+    ("selected_usage_type", None),
+    ("settle_origin", "invalid-origin"),
+    ("settle_body", "{not json"),
+)
