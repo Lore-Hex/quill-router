@@ -347,20 +347,29 @@ def test_native_batch_refund_replay_releases_hold_once(
     assert authorization is not None and authorization.settled
 
 
+@pytest.mark.parametrize(
+    ("faster_host", "order", "expected_primary"),
+    [
+        ("deepinfra", [], "deepinfra"),
+        ("deepseek", ["deepseek"], "deepseek"),
+        ("deepseek", [], "parasail"),
+    ],
+)
 def test_native_batch_eligibility_does_not_override_primary_provider_order(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, faster_host: str, order: list[str], expected_primary: str,
 ) -> None:
-    # The primary host has no verified discount; the discounted host is a fallback.
+    # Only Parasail has a discount. The normal workload, explicit order and
+    # last-resort preferences decide who is primary before batch eligibility.
     monkeypatch.setattr(
         "trusted_router.routing.measured_provider_rank",
         lambda provider, sort: 0,
     )
     monkeypatch.setattr(
         "trusted_router.routing.workload_ranks",
-        lambda *args, **kwargs: {"default": {"deepseek": 0, "parasail": 1}},
+        lambda *args, **kwargs: {"default": {faster_host: 0, "parasail": 1}},
     )
     drop_routes(monkeypatch, "deepseek/deepseek-v4-flash")
-    for host in ("deepseek", "parasail"):
+    for host in (faster_host, "parasail"):
         serve_on_fixture_route(
             monkeypatch, "deepseek/deepseek-v4-flash", host, author="deepseek"
         )
@@ -372,7 +381,7 @@ def test_native_batch_eligibility_does_not_override_primary_provider_order(
             "model": "deepseek/deepseek-v4-flash",
             "estimated_input_tokens": 1_000,
             "max_output_tokens": 500,
-            "provider": {"usage": "credits"},
+            "provider": {"usage": "credits", **({"order": order} if order else {})},
             "route_type": "batch.native.chat.completions",
             "idempotency_key": "tr-native-batch:test-secondary-native:0",
         },
@@ -380,9 +389,9 @@ def test_native_batch_eligibility_does_not_override_primary_provider_order(
     assert authorize.status_code == 200, authorize.text
     auth = authorize.json()["data"]
     primary = endpoint_for_id(auth["endpoint_id"])
-    assert primary is not None and primary.provider == "deepseek"
-    assert auth["native_batch_eligible"] is False
-    assert any(candidate["provider"] == "parasail" for candidate in auth["route_candidates"])
+    assert primary is not None and primary.provider == expected_primary
+    assert auth["native_batch_eligible"] is (expected_primary == "parasail")
+    assert {candidate["provider"] for candidate in auth["route_candidates"]} == {faster_host, "parasail"}
 
     refunded = client.post(
         "/v1/internal/gateway/refund",
