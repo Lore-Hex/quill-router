@@ -233,8 +233,8 @@ The flow, per request, in this order:
     G11 fails a test if any budget here grows, and G12 alerts on forwarded
     passes that spent more than 1 s at the edge and on any forwarded pass
     past 25 s in all. The 1 s at the edge runs from the request's arrival,
-    so it includes the body's read and the boot check's read of a boot not
-    cached (up to `BootWait`, 2 s) as well as the decision and the
+    so it includes the body's read and the boot check (which on a cache
+    miss reads the boot from Spanner for up to `BootWait`, 2 s) as well as the decision and the
     admission; each pass past it is counted `at_edge` and again under the
     longest of those four phases (`at_edge.body`, `at_edge.boot`,
     `at_edge.decide`, `at_edge.admit`). The body comes from the caller
@@ -245,9 +245,46 @@ The flow, per request, in this order:
     of a congested node or a path that keeps stalling; one alone is taken
     for a stall outside the edge (2026-11-05: a 4.2 s authorize from a
     europe-west4 enclave, while the node, at about 2% CPU, answered a
-    us-central1 caller in 0.18 s). Lone ones ten periods apart or more
-    never alert, however often they recur; the decide lines and
-    `fastpathwatch edge` show them. Every other slow pass alerts at once.
+    us-central1 caller in 0.18 s). The boot phase (`at_edge.boot`)
+    measures from the end of the body's read to the end of the boot check
+    (`read` to `checked` in `fastpath/internal/edge/edge.go:468-496`,
+    `{SlowPhaseBoot, m.read, m.checked}` in
+    `fastpath/internal/edge/decide_path.go:431-442`), which includes the
+    path check, boot header parsing, the boot cache lookup under `e.mu`,
+    the Ed25519 signature check, any scheduling or GC delay, and, on a
+    cache miss, the Spanner read (`verdictOf` and `boot` in
+    `fastpath/internal/edge/edge.go:693-751`; `ReadBoot` in
+    `fastpath/internal/store/boot.go:48-55`), so even a cache hit can
+    qualify. A pass slow only by that phase (its longest phase, with its
+    time outside that phase no more than 1 s; `ownSlow` in
+    `fastpath/internal/edge/decide_path.go:450-459`) is counted but alerts
+    only beside another `at_edge.boot` pass on the same node within ten
+    periods (`SlowBootPeriods`). A slow `at_edge.boot` pass is most likely
+    the Spanner read on a miss, not always; the pass goes to Python
+    (`boot.unread` once a miss runs out `BootWait`), so nothing is
+    admitted unchecked. Both ten-period windows (`bodySlow` and `bootSlow`
+    in `fastpath/internal/edge/decide_path.go:299-302`) are per node, and
+    body and boot passes do not pair: slow passes on different nodes do
+    not pair with each other (for example, one slow boot pass on each of
+    two nodes shows only in the decide lines and `fastpathwatch edge`),
+    though any one node with two of its own within ten periods still
+    pages. On
+    2026-12-15, one node's Spanner connection stalled about 2 s: its boot
+    read ran out `BootWait`, two inserts ran out their deadline and its
+    switch read timed out in the same seconds, while the other node was
+    normal. Lone ones of either phase at least ten periods apart never
+    alert, however often they recur (for each phase separately on a node,
+    at most six an hour on average over a sustained run, and up to seven
+    in a rolling hour, at the one-minute period; events 9 minutes
+    and 1 second apart can occupy periods ten apart and fail to pair); the
+    decide lines and `fastpathwatch edge` show them. A recurring single-node fault whose
+    slow boot reads come ten or more periods apart pages nothing through
+    this alert (the positive boot cache lasts ten minutes, `BootTTL` in
+    `fastpath/internal/edge/edge.go:225-227`, so that cadence is
+    plausible), and shows in the decide lines and `fastpathwatch edge`.
+    Every other slow pass (including a body or boot pass whose time
+    outside that phase exceeded 1 s, any `at_edge.decide` or
+    `at_edge.admit` pass, and any `in_all` pass) alerts at once.
 13. **Response encoding.** Identity-encoded JSON, `Content-Type:
     application/json`, `Content-Length`, and the bytes FastAPI's pydantic-core
     fast path writes for the 200 (§6): insertion order, raw UTF-8,
@@ -2090,7 +2127,8 @@ notifies no one since 2026-11-30: each answer is already Python's), three such p
 with no 200 between them `edge_decide_unavailable_sustained` (a period
 that answered nothing neither adds to the run nor ends it), and a pass past decision 12's 1 s at
 the edge or 25 s in all `edge_decide_pass_slow` (one slow only by its body's read, beside
-another `at_edge.body` within ten periods; decision 12); each kind has its policy
+another `at_edge.body` on the same node within ten periods, and one slow only by its boot
+phase, beside another `at_edge.boot` on the same node within ten periods; decision 12); each kind has its policy
 (`infra/fastpath_alerts.tf`) and runbook row
 (`docs/runbooks/fastpath-alerts.md`).
 
