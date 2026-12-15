@@ -4425,6 +4425,16 @@ _MODEL_ORIGIN_INDEPENDENT_SAO10K = ModelOrigin(
 )
 
 MODEL_ORIGINS: dict[str, ModelOrigin] = {
+    "fal": ModelOrigin(
+        country=None,
+        lab_name="fal (hosted variants)",
+        source_url="https://fal.ai/models/fal-ai/flux-2/flash",
+        note=(
+            "The fal namespace includes hosted variants of other labs' weights, "
+            "including Black Forest Labs' FLUX. The serving prefix alone "
+            "does not establish one development country for all variants."
+        ),
+    ),
     "cloudflare": ModelOrigin(
         country=None,
         lab_name="Cloudflare",
@@ -4442,6 +4452,12 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
             "Fireworks publishes the Rune decision model but does not establish a single "
             "development country. Hosted third-party weights keep their own origin."
         ),
+    ),
+    "ideogram": ModelOrigin(
+        country=PROVIDER_JURISDICTION_CA,
+        lab_name="Ideogram",
+        source_url="https://ideogram.ai/features/about/",
+        note="Ideogram identifies Toronto as its headquarters and lists its Ideogram 4.0 release.",
     ),
     "krea": ModelOrigin(
         country=PROVIDER_JURISDICTION_US,
