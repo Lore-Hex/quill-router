@@ -22,6 +22,25 @@ func hostPreferenceSnapshot(lab, host string) *Snapshot {
 	}
 }
 
+func TestPrepaidLastResortFromSnapshot(t *testing.T) {
+	s := hostPreferenceSnapshot("deepseek", "deepinfra")
+	s.Ranking.PrepaidMinRank = map[string]int64{"deepseek": 4000}
+	s.Ranking.Default["deepinfra"] = 2000
+	for _, tc := range []struct {
+		p    prefs
+		want int
+	}{
+		{prefs{}, 1},
+		{prefs{order: []string{"deepseek"}}, 0},
+		{prefs{sort: "price"}, 0},
+	} {
+		got, ok := s.sortCandidates([]int{0, 1}, tc.p, 150, 150, 100, 100)
+		if !ok || len(got) != 2 || got[0] != tc.want {
+			t.Fatalf("prefs %+v: got %v, ok=%v, wanted first %d", tc.p, got, ok, tc.want)
+		}
+	}
+}
+
 func TestIndependentZDRHostPreference(t *testing.T) {
 	for _, lab := range []string{"anthropic", "openai"} {
 		for _, host := range []string{"amazon-bedrock", "google-vertex"} {

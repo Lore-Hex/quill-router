@@ -89,3 +89,22 @@ ordering, price/latency/throughput sort, privacy and provider filters, model
 fallback order and BYOK are not overridden. Cloudflare stays usable when it is
 the only eligible route. Published prices and leaderboard measurements do not
 change.
+
+## Last-resort provider preference
+
+Within each model, default prepaid routing tries other eligible hosts first,
+including Venice and eligible degraded or incident-ranked alternatives.
+The last tier (4,000) includes providers recorded as mainland China (`CN`)
+and a reviewed list of first-party platforms of China-based provider groups.
+International platforms can have a separate API entity or no catalog
+jurisdiction yet. The list covers Kimi, MiniMax, Tencent Cloud and Z.AI
+(see the company notes in `catalog_data.py`), [Baidu AI Cloud](https://ir.baidu.com/shareholder-services/investor-faqs/),
+[BytePlus](https://www.byteplus.com/en/about-us), [SiliconFlow](https://insidechinaai.com/siliconflow/)
+and [StreamLake](https://www.streamlake.ai/). Review group membership when
+the platform changes hands. An unknown jurisdiction alone is not a match.
+
+This is a fallback preference, not a finding about data retention, company
+jurisdiction or datacenter location. It never follows the model to unrelated
+hosts: a DeepSeek model on a US host is unaffected. Explicit order, sorts,
+provider filters, BYOK, model order and hard privacy requirements still apply.
+The gateway and fast path use the same floor, independent of evidence expiry.

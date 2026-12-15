@@ -48,7 +48,7 @@ from trusted_router.catalog import (
     request_model,
 )
 from trusted_router.catalog_capabilities import union_supported_parameters
-from trusted_router.catalog_data import DECIDE_MODEL_ALIASES
+from trusted_router.catalog_data import DECIDE_MODEL_ALIASES, PROVIDER_JURISDICTION_CN
 from trusted_router.catalog_energy import GREEN_MODEL_ID, renewable_provider_slugs
 from trusted_router.config import Settings, get_settings
 from trusted_router.errors import api_error
@@ -231,15 +231,28 @@ _VARIANT_SUFFIXES: dict[str, tuple[str, str]] = {
 }
 
 
-# Default commercial preferences, behind healthy/unknown prepaid hosts but
-# ahead of degraded hosts (>= 2_000) when their own health permits. These are
-# floors, never promotions of degraded routes. BYOK and explicit order/sort
-# stay unchanged, as do the requested model and privacy requirements.
+# First-party platforms of mainland Chinese provider groups whose international
+# API entity is separate or unclassified. This is a commercial preference, not
+# a jurisdiction override. See docs/provider-routing-evidence.md.
+_CN_GROUP_PLATFORMS = frozenset({
+    "baidu", "byteplus", "kimi", "minimax", "siliconflow", "streamlake", "tencent", "zai",
+})
+
+# Default prepaid floors, shared with Go through the signed routing snapshot.
+# These never promote degraded routes or change BYOK, explicit order/sort,
+# model fallback order or privacy eligibility.
 _PREPAID_PROVIDER_MIN_RANK = {
     # Unified billing is not covered by startup credits.
     "cloudflare-workers-ai": 1_500,
     # Operator policy: prefer other eligible hosts; retain Venice as fallback.
     "venice": 1_600,
+    # Last resort, after degraded (2_000+) and incident (3_000) ranks.
+    # Match the serving provider, never the requested model or inference location.
+    **{
+        slug: 4_000
+        for slug, provider in PROVIDERS.items()
+        if provider.provider_headquarters_country == PROVIDER_JURISDICTION_CN or slug in _CN_GROUP_PLATFORMS
+    },
 }
 
 # Narrow, evidence-backed exceptions to the global provider preference. These
