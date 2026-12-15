@@ -15,10 +15,9 @@ class CoworkTests(unittest.TestCase):
             page = (root / "trusted-cowork").read_text()
             self.assertEqual(page, (root / "trusted-cowork.html").read_text())
             self.assertIn("A desktop agent for <em>confidential work.</em>", page)
-            self.assertNotIn("v0.6.0-alpha.1/", page)
             self.assertIn('rel="canonical" href="https://nytex.com/trusted-cowork"', page)
             release = "https://github.com/Lore-Hex/confidential-cowork-desktop/releases/download/"
-            version = "0.6.0-alpha.2"
+            version = "0.6.0-alpha.1"
             self.assertEqual(page.count(release), 4)
             for arch in ("arm64", "x64"):
                 url = f"{release}v{version}/Trusted-Cowork-{version}-mac-{arch}.dmg"
