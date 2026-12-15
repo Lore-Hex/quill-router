@@ -79,6 +79,39 @@ def _fake_clients(monkeypatch, page_html: str, models_payload: dict) -> None:  #
     monkeypatch.setattr(parasail, "_http_client", lambda: FakeClient(responses))
 
 
+def test_1214_and_unpriced_speed_tiers_are_distinct(tmp_path, monkeypatch):
+    monkeypatch.setattr(parasail, "_LIVE_MODEL_IDS", set())
+    monkeypatch.setattr(parasail, "UPSTREAM_ID_MAP", dict(parasail.UPSTREAM_ID_MAP))
+    path = tmp_path / "parasail.json"
+    path.write_text('{"models":[]}')
+    monkeypatch.setattr(parasail, "MANIFEST_PATH", path)
+    native = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+    _fake_clients(monkeypatch, _table_page(
+        ("DeepSeek V4.1 Flash 1214", "0.15", "0.60", "0.003"),
+        ("GLM-5.3", "1.40", "4.40", "0.26"),
+        ("nvidia/GLM-5.3-NVFP4", "2.10", "6.60", "0.26"),
+    ), {"data": [{"id": mid} for mid in (native, "zai-org/GLM-5.3-fast", "zai-org/GLM-5.3-Flash-fast")]})
+    result = parasail.fetch()
+    assert set(result.prices) == {"deepseek/deepseek-v4.1-flash-1214"}
+    parasail.write_provider_manifest(result)
+    rows = {r["upstream_id"]: r for r in json.loads(path.read_text())["models"]}
+    assert rows[native]["input_token_price_per_m"] == 150000
+    assert rows[native]["cached_input_token_price_per_m"] == 3000
+    assert rows[native]["output_token_price_per_m"] == 600000
+    for tier in ("zai-org/GLM-5.3-fast", "zai-org/GLM-5.3-Flash-fast"):
+        assert rows[tier]["routable"] is False
+        assert rows[tier]["routable_reason"] == "awaiting-price"
+        assert "input_token_price_per_m" not in rows[tier]
+
+
+def test_live_prices_cannot_invent_routes_when_the_api_fails(monkeypatch):
+    monkeypatch.setattr(parasail, "_LIVE_MODEL_IDS", set())
+    _fake_clients(monkeypatch, _table_page(("DeepSeek V4.1 Flash 1214", "0.15", "0.60", "0.003")), {})
+    with pytest.raises(ValueError, match="invalid model catalog"):
+        parasail.fetch()
+    assert not parasail._LIVE_MODEL_IDS
+
+
 def test_parse_pricing_page_reads_rows_and_skips_variants() -> None:
     html = _page(
         _row("Kimi K2.7 Code", "0.75", "3.50", "0.16"),

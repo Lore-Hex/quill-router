@@ -188,11 +188,20 @@ def test_cache_prices_join_exact_model_before_class(monkeypatch, row, cached):
     assert featherless.CATALOG.spec.normalize_rows is featherless._normalize_rows
 
 
+def test_disagreeing_api_cache_prices_do_not_reach_html(monkeypatch):
+    monkeypatch.setattr(featherless, "fetch_html", lambda url: pytest.fail("conflicting API rates"))
+    row = _row()
+    row["pricing"].update(input_cache_read="0.00000012", cache_read="0.00000011")
+    with pytest.raises(RuntimeError, match="invalid API cache price"):
+        featherless._normalize_rows([row])
+
+
 def test_explicit_api_cache_price_wins_including_zero(monkeypatch):
+    monkeypatch.setattr(featherless, "fetch_html", lambda url: pytest.fail("API rates already complete"))
     for value in ("0.00000012", 0):
         row = _row()
         row["pricing"]["input_cache_read"] = value
-        normalized = _normalize(monkeypatch, [row])[0]
+        normalized = featherless._normalize_rows([row])[0]
         price = openai_model_price(normalized)
         assert price is not None
         assert price.tiers[0].prompt_cached_micro_per_m == (120_000 if value else 0)

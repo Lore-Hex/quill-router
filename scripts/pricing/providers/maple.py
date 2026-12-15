@@ -78,11 +78,14 @@ _PRICE_CELL = "{price}"
 # Any other text change in that section (a unit, footnote, qualifier, new row
 # or renamed model) refuses until the new text is reviewed here. Price values
 # alone may change; the refresh's spike gates judge those.
+_SALE_NOTICE = (
+    "New Lower prices across most models, on every plan. "
+    "Prices on every plan New, lower prices on every plan. The earlier price is crossed out."
+)
 _REVIEWED_PRICING_SECTION = " ".join((
     "Prices, model by model",
     "USD per 1 million tokens. The same in Chat, Maple Work and the API.",
-    "New Lower prices across most models, on every plan.",
-    "Prices on every plan New, lower prices on every plan. The earlier price is crossed out.",
+    _SALE_NOTICE,
     "Model prices on every plan, in US dollars per one million tokens",
     "Model Input Cached input Output",
     *(
@@ -106,6 +109,14 @@ _REVIEWED_PRICING_SECTION = " ".join((
     "\u2013 means the standard input price applies.",
     "Automatic model aliases are billed at the rate of the model selected for the request.",
 ))
+
+
+# 2026-12-15: the sale ended. This exact footnote is outside the chat
+# table and does not qualify either embedding route for encrypted serving.
+_DECEMBER_SECTION = _REVIEWED_PRICING_SECTION.replace(_SALE_NOTICE, "Prices on every plan") + (
+    " Embeddings (API only, per 1M input tokens): Qwen3 Embedding 0.6B (qwen-embed-text) $0.03;"
+    " Nomic Embed Text (nomic-embed-text) $0.02 until 15 December 2026."
+)
 
 
 def _price(text: str) -> int:
@@ -146,7 +157,7 @@ def verify_pricing_page(html: str) -> None:
     for cell in tables[0].find_all("td"):
         cell.clear()
         cell.append(_PRICE_CELL)
-    if " ".join(section.get_text(" ", strip=True).split()) != _REVIEWED_PRICING_SECTION:
+    if " ".join(section.get_text(" ", strip=True).split()) not in {_REVIEWED_PRICING_SECTION, _DECEMBER_SECTION}:
         raise RuntimeError("maple: pricing section text changed; review")
 
 

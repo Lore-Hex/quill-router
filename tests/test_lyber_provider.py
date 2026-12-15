@@ -83,6 +83,30 @@ def test_discovers_new_ready_checkpoint_under_reviewed_billing_contract(native):
         lyber.normalize_rows([row])
 
 
+def test_disputed_ergo_offer_cannot_freeze_or_qualify_1214(tmp_path, monkeypatch):
+    from scripts.pricing.providers import _direct_openai as direct
+
+    adapter = direct.DirectOpenAIProvider(lyber.CATALOG.spec, manifest_path=tmp_path / "lyber.json")
+    ergo = {**model(), "id": "ergo-abliterated"}
+    ergo["billing"].update(price_version="ergo-abliterated-20261202-v1", billing_policy="self-hosted-cache-v1")
+    native = "deepseek-v4.1-flash-1214-abliterated"
+    rows = [ergo, {**model(), "id": native}]
+    calls = []
+    monkeypatch.setenv("LYBER_API_KEY", "test-credential")
+    monkeypatch.setattr(direct, "fetch_json", lambda *a, **kw: {"data": rows})
+    monkeypatch.setattr(direct, "probe_openai_chat", lambda **kw: not calls.append(kw["model"]))
+    result = adapter.fetch()
+    assert set(result.prices) == {"lyber/" + native}
+    assert calls == [native]
+    adapter.write_provider_manifest(result)
+    published = {r["id"]: r for r in json.loads(adapter.manifest_path.read_text())["models"]}
+    assert published["lyber/ergo-abliterated"]["routable"] is False
+    assert published["lyber/" + native]["routable"] is True
+    ergo["billing"]["price_version"] += "-unreviewed"
+    with pytest.raises(ValueError, match="billing contract"):
+        adapter.fetch()
+
+
 def test_catalog_is_managed_only_and_never_promises_zdr():
     from trusted_router.catalog import MODEL_ENDPOINTS
     from trusted_router.catalog_data import PROVIDERS

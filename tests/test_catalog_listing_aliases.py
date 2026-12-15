@@ -37,6 +37,14 @@ def test_consolidation_preserves_legacy_routes_and_canonical_tariff() -> None:
     assert endpoints == before
 
 
+def test_venice_1214_merges_only_the_exact_release():
+    target = "deepseek/deepseek-v4.1-flash-1214"
+    models = {target: object()}
+    assert canonical_listing_id("deepseek/deepseek-v4-1-flash-1214", models) == target
+    for distinct in (target + "-ultrafast", "lyber/deepseek-v4.1-flash-1214-abliterated"):
+        assert canonical_listing_id(distinct, models) == distinct
+
+
 def test_listing_alias_requires_existing_target_and_never_guesses() -> None:
     alias = "qwen/qwen-3-8-27b"
     assert canonical_listing_id(alias, {}) == alias
