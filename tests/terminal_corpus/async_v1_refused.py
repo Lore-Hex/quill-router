@@ -2317,6 +2317,11 @@ REPLAY_STORAGE_FAULTS: tuple[ReplayStorageFault, ...] = (
         "Ordinary synchronous 100/50 settle with a 75-microdollar reservation and initial credit balance 150 where an independent credit_workspace_typed_direct operator grant of 10 runs after the first synchronous outbox lookup miss: the unowned commit advances balance to 160 with no payment claim before settlement, so synchronous settle conserves across its owned commit and answers 200 at charge 75.",
     ),
     ReplayStorageFault(
+        "finish_credit_independent_other_auth_refund_during_lookup",
+        "settle_outbox_apply._apply_typed",
+        "Ordinary synchronous 100/50 settle with a 75-microdollar reservation and initial credit balance 150 alongside a second open 10-microdollar authorization on the same workspace and key: an independent worker refund of the second authorization at 0 runs after the first synchronous outbox lookup miss, then the target settles at 75 with final reserved 0, one count call, and HTTP 200.",
+    ),
+    ReplayStorageFault(
         "finish_credit_under_hold_payment_claim_recovery_keeps_doc_pause",
         "settle_outbox_apply._apply_typed",
         "Same payment-claim recovery setup with a 1-microdollar adverse refund followed by update_workspace(billing_paused=True): synchronous 75-microdollar settle recovers 1 microdollar, clears replicated shard causes to [] at pause_epoch=2 while preserving document-only migration pause with workspace billing_paused=True, and answers 200 settled.",
@@ -2422,6 +2427,56 @@ REPLAY_STORAGE_FAULTS: tuple[ReplayStorageFault, ...] = (
         "Uncapped skip_key_limit=True synchronous 75-microdollar settle (credit hold 75, zero key hold) after an earlier 1-microdollar typed settlement established current key windows, with the sequential release_credit RETURNING update unavailable: the speculative batch succeeds and advances key usage from 1 to 76, answering 200 at charge 75.",
     ),
     ReplayStorageFault(
+        "finish_sync_settle_speculative_under_hold_sequential_unavailable",
+        "settle_outbox_apply._apply_typed",
+        "Synchronous 75-microdollar settle against a 76-microdollar hold (hold_relation='under') with the sequential release_credit RETURNING update unavailable: fold_tail permits positive under-hold settlement (book_actual <= credit_reserved_micro), so the speculative batch succeeds and answers 200 at charge 75.",
+    ),
+    ReplayStorageFault(
+        "finish_sync_settle_speculative_zero_charge_sequential_unavailable",
+        "settle_outbox_apply._apply_typed",
+        "Successful zero-token synchronous settle (charge 0) against a 1-microdollar hold with the sequential release_credit RETURNING update unavailable: fold_tail permits zero-charge settlement (0 <= book_actual) on a 1-microdollar credit hold, so the speculative batch succeeds and answers 200 at charge 0.",
+    ),
+    ReplayStorageFault(
+        "finish_sync_settle_speculative_midnight_cross_sequential_unavailable",
+        "settle_outbox_apply._apply_typed",
+        "Synchronous 75-microdollar settle after prior-day key usage of 1 whose clock advances from 2026-10-05T23:59:59Z to 2026-10-06T00:00:00Z as the first batch_update returns, with the sequential release_credit RETURNING update unavailable: the daily window boundary check rolls back the speculative batch and sequential retry fails with 503 finish_unconfirmed.",
+    ),
+    ReplayStorageFault(
+        "finish_sync_settle_speculative_midnight_cross_retries_sequential",
+        "settle_outbox_apply._apply_typed",
+        "Synchronous 75-microdollar settle after prior-day key usage of 1 whose clock advances from 2026-10-05T23:59:59Z to 2026-10-06T00:00:00Z as the first batch_update returns without an outage: the daily window boundary check retries sequentially, answering 200 at charge 75 with key day_start 2026-10-06T00:00:00Z, day_usage 75, and total usage 76.",
+    ),
+    ReplayStorageFault(
+        "finish_sync_refund_sequential_credit_release_unavailable",
+        "settle_outbox_apply._apply_typed",
+        "Synchronous refund releasing a 1-microdollar hold with the sequential release_credit RETURNING update unavailable: fold_tail requires success=True, so the refund stays on the sequential credit release path and fails with 503 finish_unconfirmed.",
+    ),
+    ReplayStorageFault(
+        "finish_sync_decide_zero_credit_hold_zero_charge_lock_unavailable",
+        "settle_outbox_apply._apply_typed",
+        "Synchronous decide-route zero-charge settle (0 prompt tokens, 1 completion token, charge 0) against a zero-credit-hold reservation when lock_credit_release_statement returns ServiceUnavailable: fold_tail requires credit_reserved_micro > 0, so the credit lock is skipped and the handler answers 200 at charge 0.",
+    ),
+    ReplayStorageFault(
+        "finish_sync_settle_speculative_fold_retention_second_batch_unavailable",
+        "settle_outbox_apply._apply_typed",
+        "Synchronous 75-microdollar settle with no pending outbox row when a second batch_update in the same transaction returns UNAVAILABLE: fold_retention folds done_retention_statements into the single speculative batch, answering 200 at charge 75 without a second batch.",
+    ),
+    ReplayStorageFault(
+        "finish_sync_settle_activity_outbox_disabled_leaves_retention_unarmed",
+        "settle_outbox_apply._apply_typed",
+        "Fresh synchronous 75-microdollar settle with no pending outbox row when operational_analytics_outbox is disabled: activity_durable is False so fence_retention and fold_retention stay False, answering 200 at charge 75 with authorization and reservation terminal_at unarmed.",
+    ),
+    ReplayStorageFault(
+        "finish_sync_settle_legacy_entity_authorization_typed_zero_fallback",
+        "settle_outbox_apply._apply_typed",
+        "Fresh synchronous 75-microdollar settle of an authorization written in request_record_write_mode='legacy' (present in tr_entities with no tr_gateway_authorization row) finalized by a typed-mode store: check_prefix retries sequentially on typed_zero and settles via the legacy entity fallback, answering 200 at charge 75.",
+    ),
+    ReplayStorageFault(
+        "finish_pending_row_key_release_shortfall_errors",
+        "settle_outbox_apply._apply_typed",
+        "Accepted pending 75-microdollar settle intent whose tr_key_limit reserved counter was reduced to 0 below the 75-microdollar key hold: speculative key_release_zero falls back to sequential, where key_count != 1 raises a settle error, increments attempts to 1, and answers 503 finish_unconfirmed.",
+    ),
+    ReplayStorageFault(
         "finish_leased_settle_missing_shard_falls_back_to_shard_zero",
         "settle_outbox_apply._apply_leased",
         "Paid leased settle whose warmed LeasedKeyUsageShardCache holds stale count 16 (selecting shard 6) after reshard_key_usage shrinks the key to 1 shard (removing shard 6 and keeping shard 0 with current windows): _release_key_or_skip_deleted falls back to shard 0 and books usage 75 once.",
@@ -2510,6 +2565,16 @@ REPLAY_STORAGE_FAULTS: tuple[ReplayStorageFault, ...] = (
         "finish_zero_cost_settle_after_refund_sibling_lookup_unavailable",
         "settle_outbox_apply._apply_typed",
         "Zero-cost settle intent retried synchronously after a refund winner when SpannerSettleOutbox.get raises StoreUnavailable on refund lookups marks the row done and returns 200 refunded.",
+    ),
+    ReplayStorageFault(
+        "finish_typed_finalize_lost_reply_sync",
+        "async_settle_handler.finish",
+        "Direct synchronous 100/50 settle whose tr_finalize transaction commits at 75 before run_in_transaction raises ServiceUnavailable: the recorder establishes the request booking from the committed transition and the handler answers 200 at charge 75 with one count call.",
+    ),
+    ReplayStorageFault(
+        "finish_typed_finalize_lost_reply_pending",
+        "async_settle_handler.finish",
+        "Accepted pending 100/50 outbox intent retried synchronously whose tr_finalize transaction commits at 75 before run_in_transaction raises ServiceUnavailable: the intent parks pending with typed store unavailable, the recorder establishes the request booking from the committed transition, and the handler answers 200 at charge 75 with one count call.",
     ),
     ReplayStorageFault(
         "finish_typed_finalize_unavailable",
@@ -2610,6 +2675,11 @@ REPLAY_STORAGE_FAULTS: tuple[ReplayStorageFault, ...] = (
         "finish_leased_frontdoor_recorded_parks_pending_row",
         "settle_outbox_apply._apply_leased",
         "Overlap-authorized leased async-v1 75-microdollar pending settle intent retried synchronously when the front door answers recorded returns LeaseRecordedOutcome, parks the outbox row pending at attempts=0 with last_error='fast path undecided', no booking, and 503 lease_recorded.",
+    ),
+    ReplayStorageFault(
+        "finish_leased_frontdoor_recorded_then_worker_refunded",
+        "async_settle_handler.finish",
+        "Overlap-authorized leased async-v1 75-microdollar pending settle intent retried synchronously when the front door answers recorded parks the outbox row pending at attempts=0 with last_error='fast path undecided', and a worker immediately finalizes a leased refund via typed_finalize_leased_result before handler.finish reads the answer: returns 200 refunded at charge 0 attributed to worker while leaving the parked outbox row pending.",
     ),
     ReplayStorageFault(
         "finish_leased_frontdoor_recorded_past_3h_errors",

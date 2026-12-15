@@ -1923,6 +1923,10 @@ _PINNED_DEFERRED_STORAGE_FAULTS: dict[str, tuple[str, tuple[str, ...]]] = {
         "settle_outbox_apply._apply_typed",
         ("operator grant of 10", "first synchronous outbox lookup miss", "160", "charge 75"),
     ),
+    "finish_credit_independent_other_auth_refund_during_lookup": (
+        "settle_outbox_apply._apply_typed",
+        ("10-microdollar authorization", "independent worker refund", "first synchronous outbox lookup miss", "final reserved 0"),
+    ),
     "finish_credit_under_hold_payment_claim_recovery_keeps_doc_pause": (
         "settle_outbox_apply._apply_typed",
         ("update_workspace(billing_paused=True)", "migration pause", "pause_epoch=2", "billing_paused=True"),
@@ -2007,6 +2011,46 @@ _PINNED_DEFERRED_STORAGE_FAULTS: dict[str, tuple[str, tuple[str, ...]]] = {
         "settle_outbox_apply._apply_typed",
         ("skip_key_limit=True", "current key windows", "sequential release_credit RETURNING", "1 to 76"),
     ),
+    "finish_sync_settle_speculative_under_hold_sequential_unavailable": (
+        "settle_outbox_apply._apply_typed",
+        ("76-microdollar hold", "sequential release_credit RETURNING", "speculative batch succeeds", "charge 75"),
+    ),
+    "finish_sync_settle_speculative_zero_charge_sequential_unavailable": (
+        "settle_outbox_apply._apply_typed",
+        ("charge 0", "1-microdollar hold", "sequential release_credit RETURNING", "speculative batch succeeds"),
+    ),
+    "finish_sync_settle_speculative_midnight_cross_sequential_unavailable": (
+        "settle_outbox_apply._apply_typed",
+        ("2026-10-05T23:59:59Z", "2026-10-06T00:00:00Z", "sequential release_credit RETURNING", "503 finish_unconfirmed"),
+    ),
+    "finish_sync_settle_speculative_midnight_cross_retries_sequential": (
+        "settle_outbox_apply._apply_typed",
+        ("2026-10-05T23:59:59Z", "2026-10-06T00:00:00Z", "day_usage 75", "total usage 76"),
+    ),
+    "finish_sync_refund_sequential_credit_release_unavailable": (
+        "settle_outbox_apply._apply_typed",
+        ("refund", "1-microdollar hold", "success=True", "503 finish_unconfirmed"),
+    ),
+    "finish_sync_decide_zero_credit_hold_zero_charge_lock_unavailable": (
+        "settle_outbox_apply._apply_typed",
+        ("decide-route zero-charge settle", "lock_credit_release_statement", "credit_reserved_micro > 0", "charge 0"),
+    ),
+    "finish_sync_settle_speculative_fold_retention_second_batch_unavailable": (
+        "settle_outbox_apply._apply_typed",
+        ("second batch_update", "UNAVAILABLE", "fold_retention", "charge 75"),
+    ),
+    "finish_sync_settle_activity_outbox_disabled_leaves_retention_unarmed": (
+        "settle_outbox_apply._apply_typed",
+        ("operational_analytics_outbox", "activity_durable", "terminal_at unarmed", "charge 75"),
+    ),
+    "finish_sync_settle_legacy_entity_authorization_typed_zero_fallback": (
+        "settle_outbox_apply._apply_typed",
+        ("request_record_write_mode='legacy'", "typed_zero", "legacy entity fallback", "charge 75"),
+    ),
+    "finish_pending_row_key_release_shortfall_errors": (
+        "settle_outbox_apply._apply_typed",
+        ("tr_key_limit", "key_release_zero", "key_count != 1", "503 finish_unconfirmed"),
+    ),
     "finish_leased_settle_missing_shard_falls_back_to_shard_zero": (
         "settle_outbox_apply._apply_leased",
         ("stale count 16", "reshard_key_usage", "falls back to shard 0", "usage 75 once"),
@@ -2078,6 +2122,14 @@ _PINNED_DEFERRED_STORAGE_FAULTS: dict[str, tuple[str, tuple[str, ...]]] = {
     "finish_zero_cost_settle_after_refund_sibling_lookup_unavailable": (
         "settle_outbox_apply._apply_typed",
         ("Zero-cost settle", "refund lookups", "200 refunded"),
+    ),
+    "finish_typed_finalize_lost_reply_sync": (
+        "async_settle_handler.finish",
+        ("Direct synchronous", "tr_finalize", "ServiceUnavailable", "charge 75"),
+    ),
+    "finish_typed_finalize_lost_reply_pending": (
+        "async_settle_handler.finish",
+        ("Accepted pending", "tr_finalize", "ServiceUnavailable", "typed store unavailable"),
     ),
     "finish_typed_finalize_unavailable": (
         "settle_outbox_apply._apply_typed",
@@ -2158,6 +2210,10 @@ _PINNED_DEFERRED_STORAGE_FAULTS: dict[str, tuple[str, tuple[str, ...]]] = {
     "finish_leased_frontdoor_recorded_parks_pending_row": (
         "settle_outbox_apply._apply_leased",
         ("front door answers recorded", "LeaseRecordedOutcome", "503 lease_recorded"),
+    ),
+    "finish_leased_frontdoor_recorded_then_worker_refunded": (
+        "async_settle_handler.finish",
+        ("front door answers recorded", "typed_finalize_leased_result", "200 refunded", "charge 0"),
     ),
     "finish_leased_frontdoor_recorded_past_3h_errors": (
         "settle_outbox_apply._apply_leased",

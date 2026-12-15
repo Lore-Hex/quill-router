@@ -288,9 +288,15 @@ def seed_open_reservation_for_case(
     res_row = db.reservations.pop(auth.credit_reservation_id)
     res_row["reservation_id"] = claims.reservation_id
     db.reservations[claims.reservation_id] = res_row
-    auth_row = db.gateway_authorizations[auth.id]
-    auth_row["reservation_id"] = claims.reservation_id
-    auth_row["payload"] = json.dumps({**json.loads(auth_row["payload"]), "credit_reservation_id": claims.reservation_id})
+    if auth.id in db.gateway_authorizations:
+        auth_row = db.gateway_authorizations[auth.id]
+        auth_row["reservation_id"] = claims.reservation_id
+        auth_row["payload"] = json.dumps({**json.loads(auth_row["payload"]), "credit_reservation_id": claims.reservation_id})
+    elif ("gateway_authorization", auth.id) in db.rows:
+        ent = db.rows[("gateway_authorization", auth.id)]
+        ent.body = json.dumps({**json.loads(ent.body), "credit_reservation_id": claims.reservation_id})
+    else:
+        raise AssertionError(f"seeded authorization missing: {auth.id}")
     return store, db, claims
 
 

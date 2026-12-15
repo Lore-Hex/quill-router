@@ -1866,6 +1866,13 @@ def boundary_cases() -> list[AsyncV1Case]:
             mutation="small-scale decide settle with zero output tokens (sync)",
             tag="boundary:decide:small_scale_zero_output:sync",
         ),
+        build_case(
+            raw_usage={"input_tokens": 0, "output_tokens": 1},
+            prompt_price=20_045, completion_price=0,
+            observed={"route_type": "decide"}, mode="sync", kind="settle",
+            mutation="zero-charge decide settle with one output token (sync)",
+            tag="boundary:decide:zero_charge_output_one:sync",
+        ),
         # Rounding overflow: product fits, +500_000 overflows signed int64.
         build_counted_case(
             raw_usage={"input_tokens": INT64_MAX - 499_999, "output_tokens": 0},

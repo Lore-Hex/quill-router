@@ -446,3 +446,114 @@ def test_fake_mutations_accept_one_shot_iterables_with_updated_at() -> None:
         ("tr_credit_balance", ("ws-iter-2", 0), ts2),
         ("tr_credit_balance", ("ws-iter", 0), ts2),
     )
+
+
+def test_commit_observer_capture_runs_at_boundary_and_isolates_events() -> None:
+    """Capture runs synchronously at commit before queuing, isolates metadata, and copies staged writes."""
+    import threading
+
+    import pytest
+
+    _store, db = make_fake_store()
+    tls = threading.local()
+    tls.label = "initial"
+
+    def _commit_note(name: str, payload: dict[str, list[int]] | None = None) -> None:
+        def _txn(txn) -> None:
+            txn.insert_or_update(table="tr_entities", columns=("kind", "id", "body"), values=[("note", name, "{}")])
+            if payload is not None:
+                txn.pending_writes.append(("insert_analytics_outbox", payload))
+                payload["items"].append(99)  # mutated before commit
+
+        db.run_in_transaction(_txn)
+
+    # 1. Reentrant observer and reentrant capture preserve FIFO order and commit-boundary metadata.
+    delivered: list[tuple[str, int, object, list[int] | None]] = []
+    staged: dict[str, list[int]] = {"items": [1]}
+
+    def _trigger_obs(event) -> None:
+        delivered.append(("trigger", event.seq, event.metadata, None))
+        if event.seq == 1:
+            prev = tls.label
+            tls.label = "nested-from-observer"
+            try:
+                _commit_note("n2")
+            finally:
+                tls.label = prev
+            # Mutate the staged dict before queued delivery reaches _late_obs.
+            staged["items"].append(222)
+        elif event.seq == 2:
+            prev = tls.label
+            tls.label = "after-nested"
+            try:
+                pass
+            finally:
+                tls.label = prev
+
+    def _cap_with_reentry(event) -> str:
+        val = str(tls.label)
+        if event.seq == 2:
+            prev = tls.label
+            tls.label = "nested-from-capture"
+            try:
+                _commit_note("n3")
+            finally:
+                tls.label = prev
+        return val
+
+    def _late_obs(event) -> None:
+        items = None
+        for op in event.writes:
+            if op[0] == "insert_analytics_outbox":
+                items = list(op[1]["items"])
+        delivered.append(("late", event.seq, event.metadata, items))
+
+    with db.observe_commits(_trigger_obs, capture=lambda _ev: f"t:{tls.label}"):
+        with db.observe_commits(_late_obs, capture=_cap_with_reentry):
+            tls.label = "outer-1"
+            _commit_note("n1", staged)
+            tls.label = "after-outer"
+
+    assert [d[:3] for d in delivered if d[0] == "trigger"] == [
+        ("trigger", 1, "t:outer-1"),
+        ("trigger", 2, "t:nested-from-observer"),
+        ("trigger", 3, "t:nested-from-capture"),
+    ]
+    assert [d for d in delivered if d[0] == "late"] == [
+        ("late", 1, "outer-1", [1, 99]),
+        ("late", 2, "nested-from-observer", None),
+        ("late", 3, "nested-from-capture", None),
+    ]
+
+    # 2. Duplicate observer registrations isolate metadata, including capture=None nested inside capture=cap1.
+    dup_seen: list[tuple[int, object]] = []
+
+    def _same_obs(event) -> None:
+        dup_seen.append((event.seq, event.metadata))
+
+    with db.observe_commits(_same_obs, capture=lambda _ev: "cap1"):
+        with db.observe_commits(_same_obs, capture=lambda _ev: "cap2"):
+            with db.observe_commits(_same_obs):
+                _commit_note("n4")
+        # Exiting the capture=None inner registration must not drop cap1 on the outer one.
+        _commit_note("n5")
+
+    assert dup_seen == [(4, "cap1"), (4, "cap2"), (4, None), (5, "cap1")]
+
+    # 3. A throwing capture does not deprive later observers of the commit or nested commits.
+    after_err: list[tuple[int, object]] = []
+    fail_once = [True]
+
+    def _bad_cap(event) -> object:
+        if fail_once[0]:
+            fail_once[0] = False
+            raise RuntimeError("capture failure")
+        return f"ok:{event.seq}"
+
+    with db.observe_commits(lambda _ev: after_err.append((-1, None)), capture=_bad_cap):
+        with db.observe_commits(lambda ev: after_err.append((ev.seq, ev.metadata)), capture=lambda ev: f"good:{ev.seq}"):
+            with pytest.raises(RuntimeError, match="capture failure"):
+                _commit_note("n6")
+            _commit_note("n7")
+
+    assert after_err == [(6, "good:6"), (-1, None), (7, "good:7")]

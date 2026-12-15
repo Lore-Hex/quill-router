@@ -10,7 +10,7 @@ import threading
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -246,6 +246,7 @@ class FakeCommit:
     post_state: dict[str, dict[Any, Any]]
     updated_at_writes: tuple[tuple[str, Any, Any], ...]
     transaction_tag: str | None = None
+    metadata: Any = None
 
 
 _UPDATE_SET_RE = re.compile(
@@ -294,13 +295,33 @@ def _append_mutation_updated_at(
         target.append((table, pk, value_tuple[idx]))
 
 
+def _copy_commit_value(value: Any) -> Any:
+    if type(value) in (str, int, float, bool, bytes, type(None)):
+        return value
+    if isinstance(value, dict):
+        return _copy_commit_row(value)
+    if isinstance(value, list):
+        return (
+            list(value)
+            if all(type(item) in (str, int, float, bool, type(None)) for item in value)
+            else [_copy_commit_value(item) for item in value]
+        )
+    if isinstance(value, tuple):
+        return (
+            value
+            if all(type(item) in (str, int, float, bool, bytes, type(None)) for item in value)
+            else tuple(_copy_commit_value(item) for item in value)
+        )
+    if isinstance(value, (set, bytearray)):
+        return copy.deepcopy(value)
+    return value
+
+
 def _copy_commit_row(row: dict[str, Any]) -> dict[str, Any]:
     copied = dict(row)
     for key, value in copied.items():
-        if isinstance(value, list):
-            copied[key] = list(value)
-        elif isinstance(value, dict):
-            copied[key] = copy.deepcopy(value)
+        if isinstance(value, (dict, list, tuple, set, bytearray)):
+            copied[key] = _copy_commit_value(value)
     return copied
 
 
@@ -414,8 +435,9 @@ class FakeSpannerDatabase:
         self._global_version = 0
         self._commit_seq = 0
         self._commit_observers: list[Callable[[FakeCommit], None]] = []
+        self._commit_captures: dict[int, Callable[[FakeCommit], Any]] = {}
         self._pending_commit_events: deque[
-            tuple[tuple[Callable[[FakeCommit], None], ...], FakeCommit]
+            list[tuple[Callable[[FakeCommit], None], FakeCommit, BaseException | None]]
         ] = deque()
         self._delivering_commits = False
         self._owner_resolvers: list[Callable[[Any, str | None], str | None]] = []
@@ -464,15 +486,34 @@ class FakeSpannerDatabase:
         return _utc_datetime(self.now) if self.now is not None else dt.datetime.now(dt.UTC)
 
     @contextmanager
-    def observe_commits(self, observer: Callable[[FakeCommit], None]) -> Iterator[None]:
-        """Invoke `observer` inside `_commit_lock` for each subsequent non-empty commit in sequence order."""
+    def observe_commits(
+        self,
+        observer: Callable[[FakeCommit], None],
+        *,
+        capture: Callable[[FakeCommit], Any] | None = None,
+    ) -> Iterator[None]:
+        """Invoke `observer` inside `_commit_lock` for each subsequent non-empty commit in sequence order.
+
+        When `capture` is supplied, it runs synchronously inside `_commit_lock`
+        at the commit boundary before the event is queued, and its return value
+        is stored on `FakeCommit.metadata` for that observer only.
+        """
+        entry = observer
         with self._commit_lock:
-            self._commit_observers.append(observer)
+            if any(obs is entry for obs in self._commit_observers):
+                def _forward(ev: FakeCommit) -> None:
+                    observer(ev)
+
+                entry = _forward
+            if capture is not None:
+                self._commit_captures[id(entry)] = capture
+            self._commit_observers.append(entry)
         try:
             yield
         finally:
             with self._commit_lock:
-                self._commit_observers.remove(observer)
+                self._commit_observers.remove(entry)
+                self._commit_captures.pop(id(entry), None)
 
     @contextmanager
     def transaction_owners(
@@ -621,7 +662,7 @@ class FakeSpannerDatabase:
         observers = tuple(self._commit_observers)
         if not observers or not pending_writes:
             return seq, (), (), None, None
-        writes = tuple(pending_writes)
+        writes = tuple(_copy_commit_value(op) for op in pending_writes)
         keys = self._commit_snapshot_keys(writes)
         return seq, observers, writes, keys, self._snapshot_commit_state(keys)
 
@@ -652,22 +693,40 @@ class FakeSpannerDatabase:
             updated_at_writes=tuple(updated_at_writes),
             transaction_tag=transaction_tag,
         )
-        self._pending_commit_events.append((observers, event))
-        if self._delivering_commits:
-            return
+        captures = [(obs, self._commit_captures.get(id(obs))) for obs in observers]
+        deliveries: list[tuple[Callable[[FakeCommit], None], FakeCommit, BaseException | None]] = []
+        self._pending_commit_events.append(deliveries)
+        was_delivering = self._delivering_commits
         self._delivering_commits = True
         first_error: BaseException | None = None
         try:
+            for obs, cap in captures:
+                if cap is None:
+                    deliveries.append((obs, event, None))
+                    continue
+                try:
+                    meta = cap(event)
+                except BaseException as exc:
+                    deliveries.append((obs, event, exc))
+                else:
+                    deliveries.append((obs, replace(event, metadata=meta), None))
+            if was_delivering:
+                return
             while self._pending_commit_events:
-                batch_observers, batch_event = self._pending_commit_events.popleft()
-                for observer in batch_observers:
+                batch_deliveries = self._pending_commit_events.popleft()
+                for observer, obs_event, cap_error in batch_deliveries:
+                    if cap_error is not None:
+                        if first_error is None:
+                            first_error = cap_error
+                        continue
                     try:
-                        observer(batch_event)
+                        observer(obs_event)
                     except BaseException as exc:
                         if first_error is None:
                             first_error = exc
         finally:
-            self._delivering_commits = False
+            if not was_delivering:
+                self._delivering_commits = False
         if first_error is not None:
             raise first_error
 
