@@ -444,6 +444,9 @@ _SETTLE_HANDLER_BUDGET_FILES = frozenset({
     'test_async_settle_handler.py', 'test_async_settle_proof.py', 'test_async_settle_proof_faults.py',
     'test_async_settle_tier_caps.py', 'test_settle_drain_recovery.py', 'test_missing_key_usage.py',
     'test_fastpath_edge_rows_settle.py',
+    'test_terminal_corpus_async_v1_answers.py', 'test_terminal_corpus_async_v1_cases.py',
+    'test_terminal_corpus_async_v1_fixtures.py', 'test_terminal_corpus_async_v1_inverse.py',
+    'test_terminal_corpus_async_v1_refused.py',
 })
 
 
@@ -468,40 +471,9 @@ def _pin_settle_handler_budgets(monkeypatch, package='trusted_router'):
     their frozen-main copies: both legs' budgets read the fixed instant, and
     neither route arms its loop deadline. Timing stamps stay on real clocks.
     """
-    import importlib
-    import time
+    from tests.settle_budget_clock import pin_settle_handler_budgets
 
-    import anyio
-
-    names = ('services.async_settle_handler', 'routes.settlements',
-             'storage_gcp_async_settle', 'storage_gcp_io')
-    async_settle_handler, settlements, storage_gcp_async_settle, storage_gcp_io = (
-        importlib.import_module(f'{package}.{name}') for name in names)
-
-    real_monotonic = time.monotonic
-
-    class Clock:
-        now = 0.0
-
-        def monotonic(self):
-            current = time.monotonic
-            return self.now if current is real_monotonic else current()
-
-        def __getattr__(self, name):
-            return getattr(time, name)
-
-    clock = Clock()
-    for module in (async_settle_handler, settlements, storage_gcp_async_settle, storage_gcp_io):
-        monkeypatch.setattr(module, 'time', clock)
-
-    class NoLoopDeadline:
-        def fail_after(self, delay, shield=False):
-            return anyio.fail_after(None, shield)
-
-        def __getattr__(self, name):
-            return getattr(anyio, name)
-
-    monkeypatch.setattr(settlements, 'anyio', NoLoopDeadline())
+    pin_settle_handler_budgets(monkeypatch, package=package)
 
 
 @pytest.fixture

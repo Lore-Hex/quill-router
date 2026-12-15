@@ -1534,6 +1534,15 @@ or to a spec starts. Today's Go jobs start on their own paths
 them; this job's paths name both. It goes on after the gate, and a
 difference found in production is a case in it before the day restarts.
 
+Each case's answer from Python's real handler is checked in beside the corpus
+(`tests/terminal_corpus/async_v1_answers.jsonl`) and replayed in CI. What that
+guarantees is that any change (in source, `Settings`, validators, libraries or
+fixtures) that alters a recorded field for any emitted case, replayed state
+scenario or deferred storage fault fails the test, and the checked-in record
+changes only with a reviewed `--write`. What it does not guarantee is behaviour
+on requests no case sends, which is covered by adding cases and in production
+by the shape-signature gap check above.
+
 #### The calendar
 
 What only time turns is run with the clock in hand, and there are three

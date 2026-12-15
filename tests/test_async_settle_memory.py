@@ -877,6 +877,12 @@ def test_memory_timing_fields(env, ram, monkeypatch, caplog):
     assert abs(float(fields['total_ms']) - sum(float(fields[k]) for k in (*TOP_LEVEL, 'unclassified_ms'))) < .01
 
 
+# Installation invariant for async_settle_handler._handle
+# (`memory = runtime.memory if memory_mode else None`): a validly installed
+# outbox runtime never attaches a MemoryHandoff worker (runtime.memory stays
+# None whenever async_settle_handoff_mode != 'memory'), so the handler's
+# memory_mode guard on runtime.memory only differs under an inconsistent
+# runtime/settings pairing.
 @pytest.mark.asyncio
 @pytest.mark.parametrize('mode,surface,enabled,installed', [
     ('memory', 'combined', True, True), ('memory', 'internal', True, True),
@@ -1043,3 +1049,217 @@ def test_memory_writer_paths_ignore_real_clock_ahead_of_injected_clock(env, monk
     """Moving the injected clock past ATTEMPT_SECONDS behind real monotonic
     time must not change any fake-clock writer path's outcome."""
     _run_stalled_writer_case(env, monkeypatch, caplog, case)
+
+
+def test_enqueue_outcome_reraises_non_already_exists_without_readback(env, ram, monkeypatch):
+    body, _, clock = ram
+    row = row_for(env, body)
+    outbox = SimpleNamespace(get=forbidden)
+
+    def fail_uncertain(*_args):
+        raise DeadlineExceeded('uncertain')
+
+    monkeypatch.setattr(handler, 'enqueue', fail_uncertain)
+    with pytest.raises(DeadlineExceeded):
+        handler.enqueue_outcome(outbox, row, clock() + memory.ATTEMPT_SECONDS)
+
+
+def test_drop_ignores_already_removed_entry_without_raising(env, ram, caplog):
+    body, writer, _ = ram
+    assert call(env, body).status_code == 202
+    key, entry = next(iter(writer.index.items()))
+    del writer.index[key]
+    with caplog.at_level(logging.INFO, logger=memory.logger.name), writer.condition:
+        writer._drop(key, entry, 'lost')
+    assert writer.lost == 0
+    assert memory_commit_outcomes(caplog) == []
+
+
+def test_queue_wait_ms_captured_on_first_attempt_and_preserved_across_retry(env, ram, monkeypatch, caplog):
+    body, writer, clock = ram
+    attempts = 0
+    real_enqueue = handler.enqueue
+
+    def fail_once_then_commit(outbox, queued, deadline):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            clock.value += 0.05
+            raise DeadlineExceeded('transient')
+        clock.value += 0.02
+        return real_enqueue(outbox, queued, deadline)
+
+    monkeypatch.setattr(handler, 'enqueue', fail_once_then_commit)
+    assert call(env, body).status_code == 202
+    clock.value += 0.25
+    with caplog.at_level(logging.INFO, logger=memory.logger.name), writer_clock(monkeypatch, clock):
+        assert writer.write_once()
+        assert len(writer.index) == 1
+        clock.value += 0.50
+        assert writer.write_once()
+    assert not writer.index and attempts == 2
+    assert 'queue_wait_ms=250.000 enqueue_ms=70.000 attempts=2 outcome=committed' in caplog.text
+
+
+def test_write_once_drops_entry_when_attempt_reaches_exact_budget(env, ram, monkeypatch, caplog):
+    body, writer, clock = ram
+    accepted_at = clock.value
+
+    def exhaust_budget(*_args):
+        clock.value = accepted_at + memory.RETRY_SECONDS
+        raise DeadlineExceeded('budget reached')
+
+    monkeypatch.setattr(handler, 'enqueue', exhaust_budget)
+    assert call(env, body).status_code == 202
+    with caplog.at_level(logging.INFO, logger=memory.logger.name), writer_clock(monkeypatch, clock):
+        assert writer.write_once()
+    assert not writer.index and writer.lost == 1
+    assert memory_commit_outcomes(caplog) == ['lost']
+
+
+def test_write_once_sets_rpc_deadline_to_attempt_not_full_retry_budget(env, ram, monkeypatch):
+    from trusted_router import storage_gcp_io
+
+    body, writer, clock = ram
+    seen_rpc_deadlines = []
+    real_enqueue_outcome = handler.enqueue_outcome
+
+    def capture_deadline(outbox, row, deadline):
+        seen_rpc_deadlines.append((storage_gcp_io._SPANNER_RPC_DEADLINE.get(), deadline))
+        return real_enqueue_outcome(outbox, row, deadline)
+
+    monkeypatch.setattr(handler, 'enqueue_outcome', capture_deadline)
+    assert call(env, body).status_code == 202
+    expected_attempt_deadline = clock.value + memory.ATTEMPT_SECONDS
+    with writer_clock(monkeypatch, clock):
+        assert writer.write_once()
+    assert seen_rpc_deadlines == [(expected_attempt_deadline, expected_attempt_deadline)]
+
+
+def test_run_waits_when_idle_and_not_when_draining(ram, monkeypatch):
+    _, writer, _ = ram
+    events = []
+    outcomes = iter([True, False])
+
+    def fake_write_once():
+        result = next(outcomes)
+        events.append(('write', result))
+        if not result:
+            writer.accepting = False
+        return result
+
+    def fake_wait(timeout=None):
+        events.append(('wait', timeout))
+        return False
+
+    monkeypatch.setattr(writer, 'write_once', fake_write_once)
+    monkeypatch.setattr(writer.condition, 'wait', fake_wait)
+    writer._run()
+    assert events == [('write', True), ('write', False), ('wait', 0.05)]
+
+
+def test_close_on_unstarted_writer_drops_queued_entries(env, ram):
+    body, _, clock = ram
+    writer = memory.MemoryHandoff(clock=clock)
+    assert writer.thread.ident is None
+    row = row_for(env, body)
+    key = (row.authorization_id, row.intent_kind)
+    writer.index[key] = memory.Pending(row, clock(), clock())
+    writer.close()
+    assert not writer.accepting and not writer.index and writer.lost == 1
+
+
+@pytest.mark.asyncio
+async def test_memory_install_guards_duplicate_start_missing_runtime_and_idle_stop(env):
+    cfg = settings(async_settle_handoff_mode='memory', async_settle_enabled=True)
+    cfg.service_surface = 'combined'
+
+    app_outbox = FastAPI()
+    outbox_cfg = settings(async_settle_handoff_mode='outbox', async_settle_enabled=True)
+    outbox_cfg.service_surface = 'combined'
+    outbox_rt = replace(env[2], memory=None)
+    app_outbox.state.async_settle = outbox_rt
+    memory.install(app_outbox, outbox_cfg)
+    assert app_outbox.router.on_startup == [] and app_outbox.router.on_shutdown == []
+    assert outbox_rt.memory is None
+
+    app_missing = FastAPI()
+    memory.install(app_missing, cfg)
+    for start in app_missing.router.on_startup:
+        await start()
+    for stop in app_missing.router.on_shutdown:
+        await stop()
+
+    app_no_adm = FastAPI()
+    no_adm_rt = replace(env[2], admission=None, memory=None)
+    app_no_adm.state.async_settle = no_adm_rt
+    memory.install(app_no_adm, cfg)
+    for start in app_no_adm.router.on_startup:
+        await start()
+    assert no_adm_rt.memory is None
+    for stop in app_no_adm.router.on_shutdown:
+        await stop()
+
+    app_dup = FastAPI()
+    dup_rt = replace(env[2], memory=None)
+    app_dup.state.async_settle = dup_rt
+    memory.install(app_dup, cfg)
+    try:
+        for start in app_dup.router.on_startup:
+            await start()
+        first_worker = dup_rt.memory
+        assert first_worker is not None and first_worker.thread.is_alive()
+        for start in app_dup.router.on_startup:
+            await start()
+        assert dup_rt.memory is first_worker
+    finally:
+        for stop in app_dup.router.on_shutdown:
+            await stop()
+    assert not first_worker.thread.is_alive()
+    for stop in app_dup.router.on_shutdown:
+        await stop()
+
+
+def test_write_once_keeps_entry_after_attempt_deadline_and_times_from_started(env, ram, monkeypatch):
+    body, _, _ = ram
+    row = row_for(env, body)
+    key = (row.authorization_id, row.intent_kind)
+
+    # An attempt reaching its 5 s attempt deadline before the 120 s budget stays queued for retry.
+    clock1 = Clock()
+    clock1.value = 100.0
+    writer = memory.MemoryHandoff(outbox=lambda: object(), clock=clock1)
+    writer.index[key] = memory.Pending(row, 100.0, 100.0)
+
+    def slow_fail(*_args, **_kwargs):
+        clock1.value += 5.0
+        raise RuntimeError('attempt timed out')
+
+    monkeypatch.setattr(handler, 'enqueue_outcome', slow_fail)
+    with writer_clock(monkeypatch, clock1):
+        assert writer.write_once() is True
+    assert writer.lost == 0 and key in writer.index
+    assert writer.index[key].next_at == pytest.approx(105.1)
+
+    # enqueue_ms measures from `started` (after lock release), not the earlier `now` read.
+    ticks = iter([200.0, 200.25, 200.5])
+    last_tick = [200.0]
+
+    def stepping_clock():
+        last_tick[0] = next(ticks)
+        return last_tick[0]
+
+    timed_writer = memory.MemoryHandoff(outbox=lambda: object(), clock=stepping_clock)
+    timed_writer.index[key] = memory.Pending(row, 200.0, 200.0)
+    monkeypatch.setattr(handler, 'enqueue_outcome', lambda *_a, **_kw: ('committed', None))
+    recorded = []
+    orig_drop = timed_writer._drop
+
+    def capture_drop(k, entry, outcome):
+        recorded.append(entry.enqueue_ms)
+        orig_drop(k, entry, outcome)
+
+    monkeypatch.setattr(timed_writer, '_drop', capture_drop)
+    with writer_clock(monkeypatch, lambda: last_tick[0]):
+        assert timed_writer.write_once() is True
+    assert recorded == [pytest.approx(250.0)]

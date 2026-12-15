@@ -28,6 +28,7 @@ class _Door:
         self.status_code = status_code
         self.raw = raw
         self.seen: list[tuple[str, dict[str, Any]]] = []
+        self.content_types: list[tuple[str, str | None]] = []
 
 
 def _transport(doors: dict[str, _Door], *, down: AbstractSet[str] = frozenset()) -> httpx.MockTransport:
@@ -37,6 +38,7 @@ def _transport(doors: dict[str, _Door], *, down: AbstractSet[str] = frozenset())
             raise httpx.ConnectError("down", request=request)
         door = doors[address]
         door.seen.append((request.url.path, json.loads(request.content)))
+        door.content_types.append((request.url.path, request.headers.get("content-type")))
         if door.raw is not None:
             return httpx.Response(door.status_code, content=door.raw)
         return httpx.Response(door.status_code, json=door.answers[request.url.path])
@@ -65,6 +67,7 @@ def test_an_admitted_authorize_carries_the_envelope_and_the_end_of_life() -> Non
     path, body = door.seen[0]
     assert path == "/v1/authorize"
     assert body == {"Workspace": "ws", "Request": "req-1", "Estimate": 42, "Stream": False, "Boot": base64.b64encode(b"boot-1").decode()}
+    assert door.content_types == [("/v1/authorize", "application/json")]
 
 
 def test_a_streams_ceiling_is_sent_only_when_set() -> None:
@@ -395,6 +398,86 @@ def test_a_call_whose_thread_cannot_start_is_never_sent(monkeypatch: pytest.Monk
     assert sent == ["/v1/authorize"]
 
 
+def test_corpus_sync_client_matches_front_door_client_for_immediate_budget_and_permit() -> None:
+    import threading
+
+    from tests.terminal_corpus.async_v1_answers import _SyncFrontDoorClient
+
+    answers = {
+        "/v1/settle": {"Status": "won", "Kind": "settle", "Charge": 75, "Outcome": "", "Cost": 0, "CostKnown": False},
+        "/v1/refund": {"Status": "won", "Kind": "refund", "Charge": 0, "Outcome": "", "Cost": 0, "CostKnown": False},
+    }
+
+    def _build(cls: type[fd.FrontDoorClient], *, timeout: float = 1.5, clock_now: float = 0.0) -> tuple[fd.FrontDoorClient, _Door, list[int]]:
+        door = _Door(answers)
+        fd_calls = [0]
+
+        def _doors(_budget: float) -> tuple[str, ...]:
+            fd_calls[0] += 1
+            return ("10.0.0.1:8080",)
+
+        client = cls(
+            _doors,
+            timeout_seconds=timeout,
+            clock=lambda: clock_now,
+            transport=_transport({"10.0.0.1:8080": door}),
+        )
+        return client, door, fd_calls
+
+    # Immediate response.
+    results = []
+    for cls in (fd.FrontDoorClient, _SyncFrontDoorClient):
+        client, door, fd_calls = _build(cls)
+        s_got = client.settle(envelope="sealed", charge=75, full=b'{"k":1}', money={"charge": 75, "estimate": 75})
+        r_got = client.refund(envelope="sealed", money={"charge": 0, "estimate": 1})
+        assert client._permits.acquire(blocking=False)
+        client._permits.release()
+        results.append((s_got, r_got, door.seen, door.content_types, fd_calls[0]))
+    assert results[0] == results[1]
+
+    # Exhausted initial budget (explicit deadline <= now, zero timeout with future deadline, and zero timeout).
+    for timeout, clock_now, deadline in ((1.5, 5.0, 5.0), (1.5, 5.0, 4.0), (0.0, 0.0, 1.0), (0.0, 0.0, None)):
+        budget_results = []
+        for cls in (fd.FrontDoorClient, _SyncFrontDoorClient):
+            client, door, fd_calls = _build(cls, timeout=timeout, clock_now=clock_now)
+            pool = threading.BoundedSemaphore(1)
+            raw = client._call("/v1/settle", {"Envelope": "sealed"}, permits=pool, deadline=deadline)
+            assert pool.acquire(blocking=False)
+            pool.release()
+            raised = None
+            if deadline is None:
+                raised = False
+                try:
+                    client.settle(envelope="sealed", charge=75, full=b"{}", money={})
+                except fd.FrontDoorUnavailable:
+                    raised = True
+            budget_results.append((raw, raised, door.seen, fd_calls[0]))
+        expected_raised = True if deadline is None else None
+        assert budget_results[0] == budget_results[1] == (None, expected_raised, [], 0)
+
+    # Busy permit (custom pool and default client pool).
+    permit_results = []
+    for cls in (fd.FrontDoorClient, _SyncFrontDoorClient):
+        client, door, fd_calls = _build(cls)
+        busy_pool = threading.BoundedSemaphore(1)
+        assert busy_pool.acquire(blocking=False)
+        raw = client._call("/v1/settle", {"Envelope": "sealed"}, permits=busy_pool)
+        still_busy = not busy_pool.acquire(blocking=False)
+        busy_pool.release()
+        held = 0
+        while client._permits.acquire(blocking=False):
+            held += 1
+        raised = False
+        try:
+            client.settle(envelope="sealed", charge=75, full=b"{}", money={})
+        except fd.FrontDoorUnavailable:
+            raised = True
+        for _ in range(held):
+            client._permits.release()
+        permit_results.append((raw, still_busy, raised, door.seen, fd_calls[0]))
+    assert permit_results[0] == permit_results[1] == (None, True, True, [], 0)
+
+
 def test_a_body_that_is_not_json_counts_as_a_failure() -> None:
     client = _client({"10.0.0.1:8080": _Door(raw=b"<html>")})
     assert client.authorize(workspace_id="ws", request="r", estimate=1, stream=False, boot=b"b") is None
@@ -415,6 +498,7 @@ def test_a_settle_carries_the_charge_and_the_full_record_and_reads_the_owners_de
     # Both are Go []byte fields: base64 text that decodes to the bytes sent.
     assert json.loads(base64.b64decode(sent["Money"])) == {"charge": 7, "estimate": 9}
     assert base64.b64decode(sent["Full"]) == b'{"record":1}'
+    assert door.content_types == [("/v1/settle", "application/json")]
 
 
 def test_a_refund_carries_the_envelope() -> None:
@@ -422,6 +506,7 @@ def test_a_refund_carries_the_envelope() -> None:
     client = _client({"10.0.0.1:8080": door})
     assert client.refund(envelope="sealed", money={"charge": 0, "estimate": 3}).status == "recorded"
     assert door.seen[0] == ("/v1/refund", {"Envelope": "sealed", "Money": base64.b64encode(b'{"charge":0,"estimate":3}').decode()})
+    assert door.content_types == [("/v1/refund", "application/json")]
 
 
 def test_a_terminal_no_front_door_answers_is_raised_never_dropped() -> None:
