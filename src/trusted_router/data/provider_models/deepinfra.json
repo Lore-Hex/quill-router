@@ -2,8 +2,8 @@
   "_about": "Provider-native supplement for DeepInfra models whose live /v1/openai/models feed is ahead of the shared snapshot. Verified against https://api.deepinfra.com/v1/openai/models on 2026-06-20. DeepInfra uses mixed-case upstream author/model IDs, so the enclave preserves upstream_id verbatim for this provider.",
   "provider": "deepinfra",
   "source": "https://api.deepinfra.com/v1/openai/models",
-  "generated_at": "2026-12-15T11:04:40Z",
-  "model_count": 153,
+  "generated_at": "2026-12-15T12:28:00Z",
+  "model_count": 156,
   "models": [
     {
       "id": "z-ai/glm-5.2",
@@ -4299,6 +4299,69 @@
       "input_token_price_per_m": 200000,
       "output_token_price_per_m": 600000,
       "cached_input_token_price_per_m": 6000
+    },
+    {
+      "display_name": "bge-m3-multi",
+      "title": "BAAI/bge-m3-multi",
+      "model_type": "embedding",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "embeddings"
+      ],
+      "endpoints": [
+        "embeddings"
+      ],
+      "status": 1,
+      "id": "baai/bge-m3-multi",
+      "upstream_id": "BAAI/bge-m3-multi",
+      "context_length": 512,
+      "pricing_source": "https://api.deepinfra.com/models/list",
+      "input_token_price_per_m": 10000,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "bge-m3-multi-8k",
+      "title": "BAAI/bge-m3-multi-8k",
+      "model_type": "embedding",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "embeddings"
+      ],
+      "endpoints": [
+        "embeddings"
+      ],
+      "status": 1,
+      "id": "baai/bge-m3-multi-8k",
+      "upstream_id": "BAAI/bge-m3-multi-8k",
+      "context_length": 8192,
+      "pricing_source": "https://api.deepinfra.com/models/list",
+      "input_token_price_per_m": 10000,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Nemotron-3-Embed-1B-NVFP4",
+      "title": "nvidia/Nemotron-3-Embed-1B-NVFP4",
+      "model_type": "embedding",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "embeddings"
+      ],
+      "endpoints": [
+        "embeddings"
+      ],
+      "status": 1,
+      "id": "nvidia/nemotron-3-embed-1b-nvfp4",
+      "upstream_id": "nvidia/Nemotron-3-Embed-1B-NVFP4",
+      "context_length": 32768,
+      "pricing_source": "https://api.deepinfra.com/models/list",
+      "input_token_price_per_m": 10000,
+      "output_token_price_per_m": 0
     }
   ],
   "price_scale": "microdollars_per_million"

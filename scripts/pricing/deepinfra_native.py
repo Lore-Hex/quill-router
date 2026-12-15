@@ -13,8 +13,11 @@ RERANK_NATIVE = frozenset({
     "Qwen/Qwen3-Reranker-0.6B", "Qwen/Qwen3-Reranker-8B", *DEEPINFRA_RERANK_ADDITIONS.values(),
 })
 EMBED_NATIVE = frozenset({
+    "BAAI/bge-m3-multi",
+    "BAAI/bge-m3-multi-8k",
     "google/embeddinggemma-2",
     "nvidia/llama-nemotron-embed-vl-1b-v2",
+    "nvidia/Nemotron-3-Embed-1B-NVFP4",
     "nvidia/Nemotron-3.5-Embed-1B-BF16",
     "nvidia/Nemotron-3.5-Embed-8B-BF16",
     "sentence-transformers/clip-ViT-B-32",
