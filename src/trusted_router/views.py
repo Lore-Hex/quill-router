@@ -114,6 +114,16 @@ def _format_datetime_iso8601(value: object) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _on_demand_model_count() -> int:
+    from trusted_router.featherless_on_demand import directory
+
+    try:
+        return len(directory()[1])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        # A missing or malformed weekly snapshot must not block a one-time key reveal.
+        return 0
+
+
 @lru_cache(maxsize=1)
 def _env() -> Environment:
     env = Environment(
@@ -139,6 +149,7 @@ def _env() -> Environment:
 
     env.globals["live_model_count"] = live_model_count
     env.globals["public_catalog_claim"] = public_catalog_claim
+    env.globals["on_demand_model_count"] = _on_demand_model_count
     env.globals["publisher_icons"] = publisher_icons
     env.globals["auth_styles_version"] = _auth_styles_version
     from trusted_router.brand_theme import brand_og_alt, brand_og_image, brand_theme
