@@ -4,6 +4,10 @@ from decimal import ROUND_HALF_UP, Decimal
 import pytest
 
 from scripts.pricing.providers import amazon_bedrock_runtime as runtime
+from tests.fixture_routes import drop_routes, serve_on_fixture_route
+from trusted_router.catalog_capabilities import manifest_supported_parameters
+from trusted_router.config import Settings
+from trusted_router.routing import chat_route_endpoint_candidates
 
 CARD = """<h1>Claude Haiku 5.5</h1><p>Prompts of 100,000 tokens or fewer are billed at the standard per-token rates.
 Prompts that exceed 100,000 tokens are billed at higher rates for input, output, and cache read and write operations.</p>"""
@@ -100,6 +104,47 @@ def test_runtime_limits_require_exact_programmatic_profile():
     ):
         with pytest.raises(RuntimeError):
             runtime.model_metadata(invalid, model)
+
+
+@pytest.mark.parametrize("name", ["haiku", "sonnet", "opus"])
+@pytest.mark.parametrize("pinned", [False, True])
+def test_runtime_refresh_keeps_zdr_function_route(monkeypatch, name, pinned):
+    model = f"anthropic/claude-{name}-5.5"
+    profile = f"us.anthropic.claude-{name}-5-5"
+    card = (
+        "<ul><li>Context window: 1M tokens</li><li>Max output tokens: 128K</li></ul>"
+        f"<table><tr><td>bedrock-runtime</td><td>{profile}</td></tr></table>"
+    )
+    row = runtime.model_metadata(card, model)
+    assert "streaming" in row["supported_features"]
+    assert row["input_modalities"] == ["text", "image"]
+    drop_routes(monkeypatch, model)
+    serve_on_fixture_route(monkeypatch, model, "anthropic", author="anthropic",
+                           supported_parameters=("tools", "tool_choice", "max_tokens"))
+    bedrock = serve_on_fixture_route(
+        monkeypatch, model, "amazon-bedrock", author="anthropic", upstream_id=row["upstream_id"],
+        supported_parameters=manifest_supported_parameters(row), input_modalities=tuple(row["input_modalities"]),
+    )
+    provider = {"min_privacy": "zdr"}
+    if pinned:
+        provider.update(only=["amazon-bedrock"], allow_fallbacks=False, require_parameters=True)
+    candidates = chat_route_endpoint_candidates({
+        "model": model, "route_type": "chat.completions", "provider": provider,
+        "requested_parameters": ["tools", "tool_choice", "max_tokens"] if pinned else ["tools"],
+        "input_modalities": ["text", "image"] if pinned else ["text"],
+    }, Settings(environment="test"))
+    assert [endpoint.id for _, endpoint in candidates] == [bedrock.id]
+
+
+@pytest.mark.parametrize("model", ["anthropic/claude-sonnet-5", "anthropic/claude-opus-4.8"])
+def test_other_runtime_profiles_do_not_inherit_capabilities(model):
+    card = (
+        "<ul><li>Context window: 200K tokens</li><li>Max output tokens: 64K</li></ul>"
+        f"<table><tr><td>bedrock-runtime</td><td>{runtime.PROFILES[model]}</td></tr></table>"
+    )
+    row = runtime.model_metadata(card, model)
+    assert row["input_modalities"] == ["text"]
+    assert row["supported_features"] == ["streaming"]
 
 
 @pytest.mark.parametrize("mode", ["inherit", "default", "None", None])
