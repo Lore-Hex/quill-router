@@ -59,6 +59,9 @@ from trusted_router.token_auction.service import (
 from trusted_router.token_auction.usage import GrantUsageLog, TokenSplit, grant_generation_id
 from trusted_router.typed_balance import live_credit_summary
 
+# Pool's money path with made-up sellers: see pool_sells_any_model in tests/conftest.py.
+pytestmark = pytest.mark.usefixtures("pool_sells_any_model")
+
 
 @pytest.fixture(autouse=True)
 def _reset_auction_singleton() -> Iterator[None]:

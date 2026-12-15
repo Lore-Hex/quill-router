@@ -33,9 +33,12 @@ record's catalog reader (scripts/model_change_snapshot.py) asks routing what
 each routing pool supports. So their whole effect on a snapshot is in
 model_changes.jsonl and model_changes_state.json, and
 `scripts/update_model_changes.py --check`, the check CI's lint job makes,
-recomputes exactly that. A merge that changes only checked inputs lets the
-snapshot be carried after that check passes on the carried commit, with the
-new main's code; a failed check recomputes.
+recomputes exactly that, except the four grade routing pools' current state
+(trusted_router.model_changes.GRADE_POOL_IDS): the daily index refresh changes
+those, and the next hourly refresh to publish records them. A merge
+that changes only checked inputs lets the snapshot be carried after that check
+passes on the carried commit, with the new main's code; a failed check
+recomputes.
 tests/test_refresh_inputs.py runs every other refresh entry point that loads
 the catalog with the checked modules unimportable.
 
