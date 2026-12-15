@@ -16,6 +16,7 @@ var confidentialRoutes = map[[3]string]bool{
 	{"maple", "amazon/ergo", "ergo"}:                                                                  false, // Dedicated worker and front reviewed in #970; managed credentials only.
 	{"maple", "benthecarman/inkling-2-small-uncensored", "inkling-2-small-uncensored"}:                false,
 	{"maple", "dealignai/deepseek-v4.1-flash-1017-uncensored", "deepseek-v4-1-flash-1017-uncensored"}: false,
+	{"maple", "deepseek/deepseek-v4.1-flash-1214", "deepseek-v4-1-flash-1214"}:                        false,
 	{"privatemode", "deepseek/deepseek-ocr-2", "deepseek-ocr-2"}:                                      false,
 	{"privatemode", "mistralai/voxtral-mini-3b-2507", "voxtral-mini-3b"}:                              false,
 	{"privatemode", "openai/gpt-oss-120b", "gpt-oss-120b"}:                                            false,

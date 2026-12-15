@@ -2604,6 +2604,7 @@ PROVIDERS: dict[str, Provider] = {
             "routes use Maple Transport V2 from inside TrustedRouter's measured enclave. "
             "Each request verifies the Maple front against that model's measurement "
             "policy. The reviewed front routes Flash 1214 only to its dedicated workers. "
+            "Amazon Ergo requires a separate pinned worker and an active Maple listing. "
             "Unexpected measurements fail closed; "
             "there is no plaintext fallback. API prompt/response zero retention "
             "was confirmed for TrustedRouter's account on October 28, 2026. "
