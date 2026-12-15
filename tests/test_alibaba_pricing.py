@@ -9,7 +9,9 @@ import pytest
 from scripts.pricing import refresh
 from scripts.pricing.providers import alibaba
 from trusted_router import provider_lifecycle
-from trusted_router.catalog import MODEL_ENDPOINTS
+from trusted_router.catalog import MODEL_ENDPOINTS, effective_endpoint
+from trusted_router.catalog_data import ModelEndpoint
+from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214
 
 
 class FakeResponse:
@@ -312,9 +314,95 @@ OMNI_PRICE = """<Tab title="Germany (Frankfurt)">
 </Tab>"""
 
 
+FLASH_PRICE = """### DeepSeek
+Peak hours are 08:00 to 22:00 UTC+8, and off-peak hours are from 22:00 UTC+8 to 08:00 the next day.
+<Tab title="Germany (Frankfurt)">
+<table><tr><th>Model ID</th><th>Service Deployment Scope</th>
+<th>Input unit price (per million tokens)</th><th>Output unit price (per million tokens)</th></tr>
+<tr><td>deepseek-v4.1-flash-1214 > Context cache</td><td>Global</td>
+<td>Peak $0.283 Off-peak $0.141</td><td>Peak $1.131 Off-peak $0.565</td></tr></table>
+</Tab>"""
+FLASH_CACHE = r"""- Models other than qwen, deepseek-v4.1-flash-1214: cache discount
+- deepseek-v4.1-flash, deepseek-v4.1-flash-1214: `cached_token` is billed at a fixed unit price, which is \$0.003 (off-peak) and \$0.006 (peak) per million tokens in all regions."""
+
+
+@pytest.mark.parametrize(("at", "period", "retail"), [
+    ("2026-12-18T23:59:59Z", "off_peak", (148755, 596075, 10000)),
+    ("2026-12-19T00:00:00Z", "peak", (298565, 1193205, 10000)),
+    ("2026-12-19T13:59:59Z", "peak", (298565, 1193205, 10000)),
+    ("2026-12-19T14:00:00Z", "off_peak", (148755, 596075, 10000)),
+])
+def test_frankfurt_daily_tariff_including_weekends(at, period, retail):
+    route = ModelEndpoint(id=DEEPSEEK_FLASH_1214 + "@alibaba/prepaid", model_id=DEEPSEEK_FLASH_1214,
+                          provider="alibaba", usage_type="prepaid")
+    schedule = provider_lifecycle.provider_pricing_schedule("alibaba", route.model_id, at=at)
+    assert schedule == {
+        "kind": "time_of_day", "timezone": "Asia/Shanghai", "current_period": period,
+        "peak_windows": [{"start": "08:00", "end": "22:00"}], "rate_locked_at": "authorization",
+    }
+    priced = effective_endpoint(route, at=at)
+    tier, = priced.price_tiers
+    assert priced.price_tiers == priced.published_price_tiers
+    assert (tier.prompt_price_microdollars_per_million_tokens, tier.completion_price_microdollars_per_million_tokens,
+            tier.prompt_cached_price_microdollars_per_million_tokens) == retail
+    assert provider_lifecycle.provider_price_microdollars("alibaba", "deepseek/deepseek-v4.1-flash", at=at) is None
+
+
+@pytest.mark.parametrize("change", ["08:00", "Germany", "Global", "million", "1214", "0.283", "0.565", "0.006", "0.003"])
+def test_frankfurt_rejects_tariff_drift(change):
+    with pytest.raises(ValueError):
+        alibaba._flash_tariff(FLASH_PRICE.replace(change, "?"), FLASH_CACHE.replace(change, "?"))
+
+
+def test_frankfurt_duplicate_rate_is_ambiguous():
+    with pytest.raises(ValueError):
+        alibaba._flash_tariff(FLASH_PRICE + FLASH_PRICE.split("\n", 1)[1], FLASH_CACHE)
+
+
+def test_frankfurt_exact_sku_canary_recovery_and_no_operator_override(tmp_path, monkeypatch):
+    path = tmp_path / "alibaba.json"
+    row = {"id": DEEPSEEK_FLASH_1214, "upstream_id": alibaba.FLASH_NATIVE,
+           "routable": False, "routable_reason": "awaiting-price"}
+    path.write_text(json.dumps({"models": [row]}))
+    live = {"id": alibaba.FLASH_NATIVE}
+    monkeypatch.setattr(alibaba, "MANIFEST_PATH", path)
+    monkeypatch.setattr(alibaba, "URL", alibaba.FRANKFURT + "/models")
+    monkeypatch.setattr(alibaba, "UPSTREAM_ID_MAP", {})
+    monkeypatch.setattr(alibaba, "_DISCOVERED_MANIFEST_ROWS", {})
+    monkeypatch.setattr(alibaba, "catalog_get", lambda *a, **kw: FakeResponse({"data": [*_expected_model_rows(), live]}))
+    calls = []
+
+    def canary(**kw):
+        calls.append(kw["model"])
+        assert kw["base_url"] == alibaba.FRANKFURT
+        assert kw["require_model_match"] and kw["require_visible_content"] and kw["require_usage"]
+        return len(calls) == 2
+
+    monkeypatch.setattr(alibaba, "probe_openai_chat", canary)
+
+    def publish():
+        result = alibaba.fetch()
+        tier, = result.prices[DEEPSEEK_FLASH_1214].tiers
+        assert (tier.prompt_micro_per_m, tier.completion_micro_per_m, tier.prompt_cached_micro_per_m) == (141000, 565000, 3000)
+        alibaba.write_provider_manifest(result)
+        return next(r for r in json.loads(path.read_text())["models"] if r["id"] == DEEPSEEK_FLASH_1214)
+
+    assert publish()["routable_reason"] == "provider-canary-failed"
+    assert publish()["routable"] is True
+    assert "routable_reason" not in publish()
+    row["routable_reason"] = "operator-disabled"
+    path.write_text(json.dumps({"models": [row]}))
+    assert publish()["routable_reason"] == "operator-disabled"
+    assert calls == [alibaba.FLASH_NATIVE] * 2
+    live["pricing"] = "new-price-schema"
+    with pytest.raises(ValueError, match="API rates"):
+        alibaba.fetch()
+
+
 @pytest.fixture(autouse=True)
 def offline_rates(monkeypatch):
-    rates = {alibaba.TURBO_URL: TURBO_PRICE, alibaba.OMNI_URL: OMNI_PRICE}
+    rates = {alibaba.TURBO_URL: TURBO_PRICE, alibaba.OMNI_URL: OMNI_PRICE + "\n" + FLASH_PRICE,
+             alibaba.CACHE_URL: FLASH_CACHE}
     monkeypatch.setattr(alibaba, "fetch_html", rates.__getitem__)
 
 

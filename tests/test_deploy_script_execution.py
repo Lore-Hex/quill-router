@@ -3475,12 +3475,15 @@ def test_combined_synthetic_refresh_preserves_security_boundaries(tmp_path: Path
         assert "TR_REGIONS=us-central1,us-east4,europe-west4,us-west1" in env_update.split("|")
         assert "TR_STORAGE_BACKEND=spanner-clickhouse" in env_update.split("|")
         throughput = update[6] == "trusted-router-throughput-us-central1"
+        health = update[6].startswith("trusted-router-synthetic-")
+        assert ("TR_SYNTHETIC_MINUTE_ROTATION=true" in env_update.split("|")) == health
         assert ("TR_SYNTHETIC_THROUGHPUT_ROUTE_LIMIT=800" in env_update.split("|")) == throughput
         assert ("TR_SYNTHETIC_THROUGHPUT_ROUTES_PER_RUN=2" in env_update.split("|")) == throughput
         assert ("TR_SYNTHETIC_THROUGHPUT_MAX_TOKENS=2000" in env_update.split("|")) == throughput
-        assert ("TR_SYNTHETIC_THROUGHPUT_MINIMUM_OUTPUT_TOKENS=768" in env_update.split("|")) == throughput
+        assert "TR_SYNTHETIC_THROUGHPUT_MINIMUM_OUTPUT_TOKENS" not in env_update
         assert ("TR_SYNTHETIC_THROUGHPUT_HOT_PER_RUN=0" in env_update.split("|")) == throughput
         removed = update[update.index("--remove-env-vars") + 1].split(",")
+        assert ("TR_SYNTHETIC_THROUGHPUT_MINIMUM_OUTPUT_TOKENS" in removed) == throughput
         assert {"TR_BIGTABLE_INSTANCE_ID", "TR_BIGTABLE_GENERATION_TABLE", "TR_ANALYTICS_READ_MODE"} <= set(removed)
         assert "southamerica-east1" not in env_update
         assert "--set-secrets" not in update
@@ -3588,6 +3591,11 @@ def test_synthetic_combined_bridge_restores_legacy_job_deploys(
         )
         assert "TR_OBSERVER_INTERNAL_TOKEN" not in deploy_text
         assert deployed_env["TR_SERVICE_SURFACE"] == "combined"
+        health = deploy[6].startswith("trusted-router-synthetic-")
+        assert (deployed_env.get("TR_SYNTHETIC_MINUTE_ROTATION") == "true") == health
+        if health:
+            assert deployed_env["TR_SYNTHETIC_RUNS_PER_INVOCATION"] == "1"
+            assert int(deployed_env["TR_SYNTHETIC_ROTATION_PER_PASS"]) == 2
         assert deployed_env["TR_ALLOW_DEPLOYED_COMBINED_SURFACE"] == "true"
         assert deployed_env["TR_RATE_LIMIT_ENABLED"] == "false"
         assert "TR_BYOK_KMS_KEY_NAME=" in deploy_text

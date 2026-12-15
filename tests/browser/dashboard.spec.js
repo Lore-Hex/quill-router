@@ -495,7 +495,7 @@ test("homepage exposes confidentiality, free-start, migration and open-source cl
   ).toBeVisible();
 });
 
-test("homepage press section leads with Bloomberg and links every story", async ({ page }) => {
+test("homepage press section leads with VentureBeat and links every story", async ({ page }) => {
   await page.goto("/");
 
   const press = page.locator("#press");
@@ -504,10 +504,10 @@ test("homepage press section leads with Bloomberg and links every story", async 
   await expect(press.getByRole("heading", { name: "In the press" })).toBeVisible();
   await expect(press.getByRole("link", { name: "Read the story" })).toHaveAttribute(
     "href",
-    /^https:\/\/www\.bloomberg\.com\//,
+    /^https:\/\/venturebeat\.com\//,
   );
   for (const href of [
-    "https://venturebeat.com/technology/trustedrouter-launches-three-new-encrypted-fusion-models-that-combine-multiple-llms-including-one-exclusively-with-u-s-model-providers",
+    "https://www.bloomberg.com/news/newsletters/2026-11-26/trustedrouter-aims-to-give-companies-greater-privacy-with-ai",
     "https://semafor.com/article/10/16/2026/openrouter-challenger-closes-seed-round",
     "https://www.theinformation.com/newsletters/the-briefing/anthropic-miss-peak-ipo-moment/",
   ]) {
@@ -619,6 +619,7 @@ test("model picker applies privacy to exact provider routes", async ({ page }) =
 
   await expect(picker.locator("#loadState")).toContainText("comparable models");
   await expect(picker.locator("#providerCount")).not.toHaveText("...");
+  await expect(picker.locator(".route-recommendation")).toContainText("Verified Confidential or Trusted");
   await picker.getByRole("button", { name: /All tiers/ }).click();
   await picker.getByRole("button", { name: /Any/ }).click();
   await picker.locator("#privacy").selectOption("3");
@@ -630,7 +631,7 @@ test("model picker applies privacy to exact provider routes", async ({ page }) =
   await expect(picker.locator(".model-card", { hasText: "DeepSeek V4 Pro" })).toHaveCount(0);
   const routeLabels = await picker.locator(".provider-route").allTextContents();
   expect(routeLabels.length).toBeGreaterThan(0);
-  expect(routeLabels.every((label) => /· (Verified|Trusted)$/.test(label))).toBe(true);
+  expect(routeLabels.every((label) => /· (Verified Confidential|Trusted)$/.test(label))).toBe(true);
 
   await picker.locator("#privacy").selectOption("4");
   await expect(picker.locator(".route-recommendation code").first()).toHaveText(
@@ -639,15 +640,44 @@ test("model picker applies privacy to exact provider routes", async ({ page }) =
   const trustedRouteLabels = await picker.locator(".provider-route").allTextContents();
   expect(trustedRouteLabels.length).toBeGreaterThan(0);
   expect(trustedRouteLabels.every((label) =>
-    /^(Tinfoil|Privatemode) · .* · Trusted$/.test(label),
+    /^(Tinfoil|Privatemode) · Trusted$/.test(label),
   )).toBe(true);
 
   await picker.locator("#privacy").selectOption("2");
-  await expect(picker.locator(".route-recommendation code").first()).toHaveText(
-    "trustedrouter/zdr",
-  );
+  await expect(picker.locator(".route-recommendation code")).toHaveText([
+    "trustedrouter/confidential", "trustedrouter/trusted",
+  ]);
+  await expect(picker.locator("#privacyNote")).toContainText("Provider policy filter");
   const zdrRouteLabels = await picker.locator(".provider-route").allTextContents();
   expect(zdrRouteLabels.every((label) => !label.endsWith("· Open"))).toBe(true);
+});
+
+test("model picker shows each provider once with the quoted offer's privacy, not the sibling offer's", async ({ page }) => {
+  await page.route("**/choose/catalog.json", async (route) => {
+    const payload = await (await route.fetch()).json();
+    const model = payload.models[0];
+    const base = model.endpoints[0];
+    const offer = (usage, tier, time) => ({
+      ...base, provider: "example", provider_name: "Example", usage_type: usage,
+      privacy_tier: tier, confidential_compute: tier >= 3, e2ee: tier >= 3, zero_data_retention: tier >= 2,
+      performance: { p50_ttft_ms: time, estimated_ttlt_ms: time * 10 },
+    });
+    model.endpoints = [offer("Credits", 3, 500), offer("BYOK", 0, 100)];
+    payload.models = [model];
+    await route.fulfill({ json: payload });
+  });
+  await page.goto("/static/choose-app.html");
+  const providers = page.locator(".provider-route");
+  await expect(providers).toHaveText(["Example · Open"]);
+  await expect(page.locator(".privacy-badge")).toHaveCount(0);
+  await page.locator("#routeRows button").click();
+  await expect(page.locator("#tooltip")).toContainText("Open");
+  await expect(page.locator("body")).not.toContainText(/\b(BYOK|Credits)\b/);
+  await page.locator("#privacy").selectOption("3");
+  await expect(providers).toHaveText(["Example · Verified Confidential"]);
+  await expect(page.locator(".route-latency")).toContainText("500 ms TTFT");
+  await expect(page.locator(".privacy-badge")).toHaveText("Verified Confidential");
+  await expect(page.locator("body")).not.toContainText(/\b(BYOK|Credits)\b/);
 });
 
 test("model picker separates first token from task time and respects route filters", async ({ page }) => {
@@ -763,6 +793,7 @@ test("model picker compares every timed model and only highlights same-route val
   await expect(tooltip).toHaveClass(/visible/);
   await expect(tooltip).toContainText("~2.0 s TTLT (1K) · 650 ms TTFT via Expensive");
   await expect(tooltip).toContainText("$1/M blended");
+  await expect(page.locator(".model-card.top .privacy-badge")).toHaveCount(0);
   await page.locator('#routeRows button[title="boundary"]').press("Enter");
   await expect(page.locator("#routeRows tr.active")).toContainText("boundary");
   await expect(tooltip).toContainText("~1.0 s TTLT (1K) · 650 ms TTFT via Premium");
@@ -1176,7 +1207,7 @@ test("model picker Confidential requires ZDR even when compute and E2EE are veri
         endpoint.confidential_compute = true;
         endpoint.e2ee = true;
         endpoint.zero_data_retention = index % 2 === 0 ? null : false;
-        endpoint.privacy_tier = 3; // Stale tier must not override the retention facts.
+        endpoint.privacy_tier = index % 2 ? 3 : 4; // Stale tiers must not override the retention facts.
       });
     });
     await route.fulfill({ json: payload });
@@ -1186,7 +1217,10 @@ test("model picker Confidential requires ZDR even when compute and E2EE are veri
   await page.getByRole("button", { name: /All tiers/ }).click();
   await page.getByRole("button", { name: /Any/ }).click();
   await expect(page.locator(".model-card").first()).toBeVisible();
+  await expect(page.locator(".provider-route.tier-3")).toHaveCount(0);
   await page.locator("#privacy").selectOption("3");
+  await expect(page.locator(".model-card")).toHaveCount(0);
+  await page.locator("#privacy").selectOption("4");
   await expect(page.locator(".model-card")).toHaveCount(0);
 });
 

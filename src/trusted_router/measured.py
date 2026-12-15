@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import logging
+import math
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from threading import Lock
 from typing import Any
@@ -25,6 +27,43 @@ from trusted_router.synthetic.leaderboard import aggregate_leaderboard
 _TTL_SECONDS = 300
 _EVIDENCE_RETRY_SECONDS = 60
 logger = logging.getLogger(__name__)
+TASK_OUTPUT_TOKENS = 1_000
+
+
+@dataclass(frozen=True)
+class RouteTiming:
+    ttft_ms: int | None
+    estimated_ttlt_ms: int | None
+    tokens_per_second: float | None
+
+
+def route_timing(measured: Mapping[str, object]) -> RouteTiming:
+    """Use the same sample floors and answer length for the picker and provider table."""
+    def median(key: str, count: str) -> float | None:
+        value = measured.get(key)
+        samples = measured.get(count)
+        if (
+            not isinstance(samples, int)
+            or samples < 2
+            or isinstance(value, bool)
+            or not isinstance(value, (float, int))
+            or not math.isfinite(value)
+            or value <= 0
+        ):
+            return None
+        return float(value)
+
+    ttft = median("p50_ttft_ms", "ttft_sample_count")
+    if ttft is None:
+        ttft = median("p50_probe_ttft_ms", "probe_ttft_sample_count")
+    speed = median("p50_tokens_per_second", "throughput_sample_count")
+    # The effective long-probe rate already includes startup. Do not add TTFT.
+    estimate = 1000 * TASK_OUTPUT_TOKENS / speed if speed else None
+    return RouteTiming(
+        ttft_ms=round(ttft) if ttft else None,
+        estimated_ttlt_ms=round(estimate) if estimate and math.isfinite(estimate) and estimate >= (ttft or 0) else None,
+        tokens_per_second=speed,
+    )
 
 
 def _empty_snapshot() -> dict[str, Any]:

@@ -16,9 +16,11 @@ from scripts.pricing.providers._direct_openai import (
     DirectOpenAIProvider,
     DirectOpenAIProviderSpec,
 )
+from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214
 from trusted_router.provider_lifecycle import provider_model_retired
 
 SLUG = "wandb"
+_MODEL_IDS = {"deepseek-ai/DeepSeek-V4.1-Flash-1214": DEEPSEEK_FLASH_1214}
 BASE_URL = "https://api.inference.wandb.ai/v1"
 URL = f"{BASE_URL}/models"
 MODEL_DOCS_URL = "https://docs.wandb.ai/inference/models"
@@ -182,7 +184,7 @@ def _parse_prices(
     for label, cells_text in price_rows:
         native_id = label_to_native_id.get(label)
         model_id = (
-            mapped_or_canonical_model_id(native_id, {})
+            mapped_or_canonical_model_id(native_id, _MODEL_IDS)
             if native_id is not None
             else _PRICE_LABEL_MODEL_IDS.get(label)
         )
@@ -236,7 +238,7 @@ def _include_active_model(row: dict[str, Any]) -> bool:
     native_id = row.get("id")
     if not isinstance(native_id, str):
         return False
-    model_id = mapped_or_canonical_model_id(native_id, {})
+    model_id = mapped_or_canonical_model_id(native_id, _MODEL_IDS)
     return model_id is not None and not provider_model_retired(SLUG, model_id, native_id)
 
 
@@ -246,11 +248,11 @@ CATALOG = DirectOpenAIProvider(
         base_url=BASE_URL,
         catalog_url=URL,
         api_key_env="WANDB_API_KEY",
-        explicit_model_map={},
+        explicit_model_map=_MODEL_IDS,
         preserve_unpriced_model_ids=_PRESERVE_UNPRICED_MODEL_IDS,
-        # Observed in /models on 2026-10-16, but neither the model docs nor
-        # the hosted pricing page publishes its tariff. Do not borrow Flash's.
-        reviewed_unpriced_model_ids=frozenset({"z-ai/glm-5.3"}),
+        # Inventory leads published prices. Never borrow Flash's tariff for
+        # GLM-5.3 or a previous checkpoint's tariff for 1214.
+        reviewed_unpriced_model_ids=frozenset({"z-ai/glm-5.3", DEEPSEEK_FLASH_1214}),
         pricing_source_url=PRICING_URL,
         price_loader=_load_prices,
         normalize_rows=_normalize_rows,

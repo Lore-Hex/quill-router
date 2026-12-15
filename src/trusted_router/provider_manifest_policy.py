@@ -8,6 +8,7 @@ from typing import Any
 
 from trusted_router.pricing import provider_manifest_price_profile_is_valid
 from trusted_router.provider_contracts import (
+    DEEPSEEK_FLASH_1214,
     DREX_DECISIONS,
     KEV_DECISION,
     KEV_NATIVE,
@@ -53,6 +54,9 @@ EXPIRING_PROVIDER_MANIFEST_SLUGS = frozenset(
         "hixtube",
         "muna",
         "negbeta",
+        "particle",
+        "primalabs",
+        "liquid",
         "lyber",
         "doubleword",
         "coralbricks",
@@ -76,10 +80,14 @@ EXPIRING_PROVIDER_MANIFEST_SLUGS = frozenset(
         "decisionmodelsio-eu",
     }
 )
-# These providers do not expire as a whole. Only the specified promotional
-# offers need a row deadline, and a missing deadline cannot extend an offer.
-ROW_ONLY_PRICE_DEADLINES = {"deepinfra": DREX_DECISIONS, "siliconflow": frozenset({KEV_DECISION}),
-                            "bfl": frozenset({"black-forest-labs/flux-3-1-image"})}
+# Only these offers need a row deadline, not their entire provider. This
+# includes the dated release mapped to DeepSeek's rolling Flash tariff.
+ROW_ONLY_PRICE_DEADLINES = {
+    "deepinfra": DREX_DECISIONS,
+    "siliconflow": frozenset({KEV_DECISION}),
+    "bfl": frozenset({"black-forest-labs/flux-3-1-image"}),
+    "deepseek": frozenset({DEEPSEEK_FLASH_1214}),
+}
 PROVIDER_MANIFEST_MAX_AGE_DAYS = 14
 EXPIRED_PROVIDER_MANIFEST = datetime.min.replace(tzinfo=UTC)
 # The price refresh holds one listed route the provider has refused to serve

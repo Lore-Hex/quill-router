@@ -180,7 +180,7 @@
     {% endfor %}
   </ul>
   {% endif %}
-  <p class="muted-copy">Provider selection alone is not a region pin. TrustedRouter's US provider filter selects company jurisdiction, not GPU location. A regional gateway hostname does not pin a downstream GPU. For a binding residency requirement, confirm the model, region, failover scope and enforced controls before sending sensitive data.</p>
+  <p class="muted-copy">Provider selection alone is not a region pin. TrustedRouter's US provider filter selects company jurisdiction, not GPU location. A regional gateway hostname does not pin a downstream GPU. For a binding residency requirement, confirm the model, region, failover scope and enforced controls before sending confidential data.</p>
 </section>
 {% endif %}
 
@@ -218,7 +218,7 @@
       </table>
     </div>
     {% endif %}
-    <p class="muted-copy" style="margin-top:10px"><a href="/providers/{{ provider.id }}/performance">{{ provider.name }} performance history</a> · <a href="/leaderboard">Full provider &amp; model leaderboard</a>.</p>
+    <p class="muted-copy" style="margin-top:10px"><a href="/providers/{{ provider_page_slug(provider.id) }}/performance">{{ provider.name }} performance history</a> · <a href="/leaderboard">Full provider &amp; model leaderboard</a>.</p>
   </div>
 </section>
 {% endif %}

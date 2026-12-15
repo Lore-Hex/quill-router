@@ -297,10 +297,10 @@ for monitor_region in "${_REGION_LIST[@]}"; do
     # Short random provider/model probes feed uptime and TTFT. Sustained
     # throughput is deliberately disabled in these health jobs.
     "TR_SYNTHETIC_ROTATION_ENABLED=true"
-    # The three-minute cadence keeps regional health inside the five-minute
-    # freshness contract despite Cloud Run startup latency. Two rotations per
-    # pass keeps provider probe volume close to the old 4-per-5-minute rate.
+    # Run the short pair at 0, 60 and 120 seconds. Keep the rest of the
+    # health job (including ledger probes) at one pass per three minutes.
     "TR_SYNTHETIC_ROTATION_PER_PASS=2"
+    "TR_SYNTHETIC_MINUTE_ROTATION=true"
     "TR_SYNTHETIC_THROUGHPUT_ENABLED=false"
     "TR_SYNTHETIC_THROUGHPUT_ONLY=false"
   )
@@ -435,7 +435,6 @@ throughput_env_vars=(
   "TR_SYNTHETIC_THROUGHPUT_ROUTES_PER_RUN=2"
   "TR_SYNTHETIC_THROUGHPUT_HOT_PER_RUN=0"
   "TR_SYNTHETIC_THROUGHPUT_MAX_TOKENS=2000"
-  "TR_SYNTHETIC_THROUGHPUT_MINIMUM_OUTPUT_TOKENS=768"
   "TR_SYNTHETIC_THROUGHPUT_TIMEOUT_SECONDS=90"
   "TR_SYNTHETIC_THROUGHPUT_TIMEOUT_CEILING_SECONDS=210"
   "TR_SYNTHETIC_THROUGHPUT_INTERVAL_SECONDS=300"

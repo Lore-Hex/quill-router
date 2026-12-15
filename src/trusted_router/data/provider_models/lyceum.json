@@ -881,11 +881,41 @@
       "upstream_id": "cloudflare/clef-flash",
       "routable": false,
       "routable_reason": "upstream-model-alias"
+    },
+    {
+      "display_name": "DeepSeek V4.1 Flash 1214",
+      "title": "deepseek/deepseek-v4.1-flash-1214",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash-1214",
+      "upstream_id": "deepseek/deepseek-v4.1-flash-1214",
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "limits_source": "api",
+      "supported_features": [
+        "tools",
+        "streaming",
+        "prompt_caching"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 165000,
+      "output_token_price_per_m": 650000,
+      "cached_input_token_price_per_m": 16500
     }
   ],
   "source": "https://api.lyceum.technology/openai/v1/models",
   "pricing_source": "https://api.lyceum.technology/openai/v1/models",
-  "generated_at": "2026-12-13T02:52:31Z",
+  "generated_at": "2026-12-15T03:30:59Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 36
+  "model_count": 37
 }

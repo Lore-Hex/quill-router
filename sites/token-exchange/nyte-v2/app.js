@@ -66,6 +66,7 @@ if(landing && landing!==document.body && landing.tagName!=='DIALOG' && navType==
 }
 // Menu "Buyer deck": open the form over the current page instead of going to the home page.
 nav.querySelector('a[href="/#deck"]')?.addEventListener('click',e=>{if(!dialog)return;e.preventDefault();closeMenu();dialog.showModal();});
+// Only the pre-v3 rollback bodies (home.html, api.html) still have a data-open="deck" button.
 document.querySelectorAll('[data-open="deck"]').forEach(b=>b.addEventListener('click',()=>dialog.showModal()));
 dialog?.querySelector('[data-close]')?.addEventListener('click',()=>dialog.close());
 dialog?.addEventListener('click',e=>{if(e.target===dialog)dialog.close();});

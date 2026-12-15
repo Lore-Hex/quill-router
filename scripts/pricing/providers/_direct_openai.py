@@ -80,6 +80,7 @@ class DirectOpenAIProviderSpec:
     canary_require_usage: bool = False
     canary_require_message: bool = False
     canary_require_model_match: bool = False
+    stream_check: Callable[[str, str, str, int], bool] | None = None
     canary_batch_limit: int | None = None
     canary_model_busy_code: str | None = None
     canary_require_visible_content: bool = False
@@ -276,6 +277,10 @@ class DirectOpenAIProvider:
                     extra_body=self.spec.canary_extra_body,
                     prompt=self.spec.canary_prompt,
                 )
+                if passed and self.spec.stream_check is not None:
+                    passed = self.spec.stream_check(
+                        self.spec.base_url, api_key, self.upstream_id_map[model_id], self.spec.canary_max_tokens,
+                    )
             except ProviderCanaryRateLimited as exc:
                 # A model-only throttle defers this ID, never counts it as a pass.
                 if self.spec.canary_model_busy_code and exc.code == self.spec.canary_model_busy_code:

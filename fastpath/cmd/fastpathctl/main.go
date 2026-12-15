@@ -20,6 +20,8 @@
 //	fastpathctl -database projects/P/instances/I/databases/D release-stamped TS [-yes]
 //	fastpathctl -database projects/P/instances/I/databases/D hold-backfill
 //	fastpathctl -database projects/P/instances/I/databases/D holds
+//	fastpathctl -database projects/P/instances/I/databases/D lease-id-backfill -checked-at TS (-key FILE | -key-secret V [-accept-key-secrets V,...]) [-yes]
+//	fastpathctl -database projects/P/instances/I/databases/D lease-census -t TS [-yes]
 //
 // disable revokes the workspace's open leases with the switch, and
 // disable-all turns every workspace off and revokes every open lease, the one
@@ -30,9 +32,11 @@
 // time, the at it prints, is the changed_at of every row it turned off.
 // enable removes the workspace's hold with the switch. status reads
 // the workspace's rows by its keys, read only, and exits 0 once it is off
-// with no lease open or draining, nothing its leases' donors hold, no pack's
-// work pending and no staged record, and 3 until then: turning a workspace
-// off waits on it before any node stops (W2). node reads a node's row and the
+// with no lease open or draining, no closed lease not yet retired, nothing
+// its leases' donors hold, no pack's work pending and no staged record, and
+// 3 until then: turning a workspace off waits on it before any node stops
+// (W2). When a closed lease is not yet retired, status lists it and the
+// authorization id of an open row that keeps it, if any. node reads a node's row and the
 // open leases it owns, and exits 0 once it is marked leaving and owns none,
 // so a deploy may stop it, and 3 until then (W8). audit reads a workspace's
 // rows in one snapshot and holds them to the design's identity (§4.7: each
@@ -124,18 +128,149 @@
 // (unheld_disabled, under_kill and other as the enabler's report has them),
 // read only: exit 0 when there is none of the last, 3 while there is.
 //
-// Flags go before the command, or for decide and ready after the workspace
-// too: Go's flags end at the command, so a word after it is the workspace or
+// lease-id-backfill walks every open reservation through
+// tr_reservation_by_expiry (settled = false) in bounded pages. The first page
+// read fixes a Spanner read timestamp, and every later page in both phases
+// reads at that exact timestamp so each reservation is counted once; rows
+// inserted after it are new writers' rows once the old-writer wait passed. It
+// refuses, exit 2 and nothing written, when -checked-at is later than the
+// walk's read timestamp. For each walked open reservation, a NULL or empty authorization_id or an
+// authorization_id absent from tr_gateway_authorization fails closed into
+// linkage_mismatch_ids by reservation id. For each found authorization, it
+// checks tr_gateway_authorization.reservation_id,
+// tr_gateway_authorization.key_hash, tr_reservation.workspace_id,
+// tr_reservation.key_hash, and (for open authorizations)
+// tr_reservation_by_authorization at that snapshot to confirm the walked
+// reservation is its own, shares its workspace_id and key_hash, and is the only
+// reservation pointing at it, and requires payload.id, payload.workspace_id,
+// payload.key_hash, and payload.credit_reservation_id to equal the
+// authorization id, typed authorization and reservation workspace_id, typed
+// authorization and reservation key_hash, typed reservation_id, and walked
+// reservation id (all four required on a leased payload with non-null
+// fastpath_envelope; on an unleased payload every present identity field must
+// match while genuinely absent legacy fields stay compatible). For an open authorization whose lease_id is already set, it
+// also opens payload.fastpath_envelope (checking workspace and
+// store.LeaseOfAuthorization(env.Auth)), requires lease_id to equal the
+// envelope's lease and any present payload.fastpath_end_of_life to match the
+// envelope's signed EndOfLife at microsecond precision (matching the writers'
+// truncation), and reads tr_lease by primary key (once per distinct
+// (workspace_id, lease_id) per page snapshot) to verify the lease exists with
+// retire_at IS NULL; unreadable payloads or unopenable envelopes go to
+// unopenable_ids, unleased payloads or disagreeing lease_id values go to
+// linkage_mismatch_ids, missing lease rows go to missing_lease_ids, and leases
+// with retire_at set go to retired_lease_ids (never rewritten, and the reported
+// row's own action does not clear retire_at) rather than already_set. A payload
+// carrying fastpath_end_of_life while fastpath_envelope is missing or null goes
+// to unopenable_ids (early or late, in snapshot or candidate transaction; not
+// unleased, and excluded from after_checked_at only when fastpath_envelope is
+// absent or null at the snapshot). Every verified owner hold identity (env.Auth)
+// opened in any phase (snapshot including already-set and otherwise ineligible
+// rows, fresh candidate reads, and replacement checks whether valid or rejected)
+// is recorded across all pages of one run with all claimants kept (never
+// overwritten or dropped; a valid replacement adds its own observation without
+// erasing the snapshot claimant); if distinct open gateway authorizations share
+// one hold, every colliding gateway authorization id (never env.Auth) goes to
+// linkage_mismatch_ids and the later row is not written or counted in
+// already_set (an earlier row's already_set count or a prior replacement's
+// changed_before_write count is also removed), while distinct holds on one lease
+// stay valid. Rows with
+// missing or inconsistent linkage are listed in linkage_mismatch_ids and never
+// written. Stated limit:
+// because tr_gateway_authorization has no index enumerating open rows lacking
+// lease_id and a full table scan is not allowed, an open leased authorization
+// whose reservation is already settled or instead points to another
+// authorization pointing back to that reservation is not reachable by this
+// walk; from consistent rows, no production writer (including a crash between
+// the two commits of the two-commit fallback or the leased settle path) can
+// produce them. Starting from a hand-made payload_only inconsistency, the
+// Python refund path can settle one authorization together with another's
+// reservation; that state is likewise outside the walk. Those states are
+// reachable only by a hand-made inconsistency, are not enumerable without a
+// full table scan, and are invisible to every existing reservation-driven
+// reaper too. For each open authorization missing
+// lease_id at the walk's snapshot whose payload holds a non-null
+// fastpath_envelope, if its own reservation committed at or after -checked-at
+// (or tr_reservation.created_at is NULL or unreadable), its authorization id is
+// recorded in after_checked_at_ids directly from the snapshot regardless of
+// payload binding or opening the envelope (so an unopenable envelope can appear
+// in both after_checked_at_ids and unopenable_ids, and a mismatched leased row
+// in both after_checked_at_ids and linkage_mismatch_ids) and whatever the fresh
+// per-row transaction later finds (settled, given a lease_id, or gone), and it
+// is left untouched in dry run and apply alike, so a rerun or lost commit reply
+// can never turn it into already_set. It opens payload.fastpath_envelope using
+// the front door's current and accepted keys (-key, development only, or
+// -key-secret with optional -accept-key-secrets, pinned versions only) and
+// verifies that its workspace matches the row, its lease matches
+// store.LeaseOfAuthorization(env.Auth), and any present fastpath_end_of_life
+// matches the envelope's signed EndOfLife at microsecond precision. Otherwise, with -yes, one
+// LOW-priority read-write transaction per row (bounded by store.DefaultTxnTimeout
+// inside -timeout) re-reads the authorization (if gone, reading the walked
+// reservation by primary key and listing that reservation id in
+// linkage_mismatch_ids whenever it is still open, whatever its authorization_id
+// says, unless it names an open authorization whose own pairing and lease/hold
+// checks verify), its reservation by primary key (checking settled, created_at,
+// workspace_id, key_hash and authorization_id against the snapshot), index
+// uniqueness, payload binding (including key_hash, and present fields on
+// unleased payloads), and its lease. A still-open candidate must retain its
+// snapshot-verified envelope identity (losing fastpath_envelope, changing
+// fastpath_end_of_life away from the signed instant, or opening to another
+// lease, hold authorization, or end-of-life goes to linkage_mismatch_ids and is
+// never written; a concurrent settlement
+// still counts as changed_before_write). If lease_id was filled concurrently on
+// an open row with the matching lease, a missing or retired tr_lease row goes
+// to missing_lease_ids or retired_lease_ids (without clearing retire_at) rather
+// than changed_before_write. Otherwise it writes lease_id, and clears
+// retire_at if the lease was retired but not yet deleted. Without -yes it
+// writes nothing and reports what it would write. Rows whose lease is already
+// gone, already-set or concurrently filled rows whose lease has retire_at set,
+// rows whose reservation linkage or payload binding is missing or inconsistent,
+// or whose envelope cannot be opened or fails the workspace/lease check are
+// listed by authorization id alone (or reservation id when an open reservation
+// has no authorization_id or names an absent authorization). It exits 0 when
+// clean, 4 when any late row exists (winning over 3 and 0), 3 when any row is
+// listed for a person (and no late row exists), 2 on invalid arguments or
+// refusal, and 1 on a read or write error (sanitized to omit workspace ids,
+// keys and raw row keys). -checked-at and lease-census's -t require UTC RFC
+// 3339 timestamps ending in Z.
+//
+// lease-census checks whether any open leased authorization row was created
+// before T plus one minute (docs/design/fast-admission-terminals.md, section
+// 4.1). It refuses, exit 2, earlier than an hour after T. One read-only
+// transaction lists every unretired lease via tr_lease_by_retirement, one state
+// at a time. Then for each listed lease, with -yes, one LOW-priority read-write
+// transaction (bounded by store.DefaultTxnTimeout inside -timeout) skips a
+// lease retired since, raises admit_floor to the cutoff (never lowers it), and
+// reads tr_gateway_authorization_by_lease by the full (lease_id, false) prefix
+// with no limit, stopping at the first open row with created_at < cutoff.
+// Without -yes it reads only and raises no floor. Because
+// tr_gateway_authorization_by_lease stores only created_at (not payload) and
+// lease-census takes no envelope keys, it cannot verify fastpath_envelope
+// against lease_id or check retired leases; run lease-id-backfill -yes to exit
+// 0 beforehand. Both lease-id-backfill and
+// lease-census refuse (exit 2) before loading keys or opening Spanner when
+// debug logging variables (GOOGLE_SDK_GO_LOGGING_LEVEL, GODEBUG with
+// http2debug=1 or http2debug=2, or GRPC_GO_LOG_*) are set, or when -timeout
+// exceeds 6 hours. It exits 0 when no listed lease's seek found a row, 3
+// listing the matching lease ids, 2 on invalid arguments or refusal, and 1 on
+// a read or write error (sanitized to omit workspace ids, keys and raw row
+// keys).
+//
+// Flags go before the command, except that decide and ready also accept their
+// flags after the workspace, decide-restore, lease-id-backfill and lease-census
+// accept their flags after the command, and release-stamped accepts -yes after
+// TS: Go's flags end at the command, so a word after it is the workspace or
 // address however it looks. A WORKSPACE is a workspace's id as the routing
 // snapshot takes one, beginning with a letter or digit, and an ADDRESS a
 // node's host:port; anything else, a flag such as -h among them, is refused
 // with the usage, exit 2, before the store is opened. decide delete alone
 // takes any workspace the table can hold, so a row written under a malformed
 // one can be removed, and '*', the wildcard row. -follow-wildcard is decide
-// delete's alone, -at decide-restore's, after the command, and -yes
-// release-stamped's, after TS. enable and release take a workspace's id
-// alone, so never '*', '#pause' or '#armed', the hold table's own rows.
-// With SPANNER_EMULATOR_HOST set, the client reaches the emulator instead.
+// delete's alone, -at decide-restore's, -yes belongs to release-stamped,
+// lease-id-backfill and lease-census, -checked-at, -key, -key-secret and
+// -accept-key-secrets belong to lease-id-backfill, and -t is lease-census's
+// alone. enable and release take a workspace's id alone, so never '*', '#pause'
+// or '#armed', the hold table's own rows. With SPANNER_EMULATOR_HOST set, the
+// client reaches the emulator instead.
 package main
 
 import (
@@ -152,7 +287,9 @@ import (
 	"time"
 
 	"cloud.google.com/go/spanner"
+	"google.golang.org/api/option"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/service"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
@@ -161,6 +298,15 @@ import (
 // the fast path left of it, decide status's for a workspace that decides,
 // and ready's for a workspace a grant would refuse.
 const notDone = 3
+
+// keptLeasesLimit bounds the unretired closed leases status lists.
+const keptLeasesLimit = 100
+
+// maxLeaseCommandTimeout caps -timeout for lease-id-backfill and lease-census
+// well inside the database's one-day version retention period
+// (scripts/deploy/infra.sh) so a fixed read timestamp stays readable. Other
+// commands are not capped here.
+const maxLeaseCommandTimeout = 6 * time.Hour
 
 func main() {
 	code, err := run(context.Background(), os.Args[1:], os.Stdout, open)
@@ -248,9 +394,32 @@ func decideStatus(all []store.DecideRow, read time.Time, workspace, cloud, regio
 	return answer, decide
 }
 
+// runEnv holds the clock, environment reader, Secret Manager options, page
+// size, and per-transaction timeout overrides used by (runEnv).run in tests;
+// production defaults are set by run.
+type runEnv struct {
+	now              func() time.Time
+	getenv           func(string) string
+	secretOpts       []option.ClientOption
+	backfillPageSize int
+	censusPageSize   int
+	txnTimeout       time.Duration
+}
+
 // run is the command, its exit code and what went wrong.
 func run(ctx context.Context, args []string, out io.Writer,
 	open func(context.Context, string, store.Config) (*store.Store, func(), error)) (int, error) {
+	return runEnv{now: time.Now, getenv: os.Getenv}.run(ctx, args, out, open)
+}
+
+func (e runEnv) run(ctx context.Context, args []string, out io.Writer,
+	open func(context.Context, string, store.Config) (*store.Store, func(), error)) (int, error) {
+	if e.now == nil {
+		e.now = time.Now
+	}
+	if e.getenv == nil {
+		e.getenv = os.Getenv
+	}
 	fs := flag.NewFlagSet("fastpathctl", flag.ContinueOnError)
 	database := fs.String("database", "", "the database: projects/P/instances/I/databases/D")
 	timeout := fs.Duration("timeout", 30*time.Second, "how long the command may take")
@@ -260,7 +429,17 @@ func run(ctx context.Context, args []string, out io.Writer,
 	followWildcard := fs.Bool("follow-wildcard", false,
 		"decide delete: remove an off row though the wildcard is on, so the workspace follows it")
 	restoreAt := fs.String("at", "", "decide-restore: the commit timestamp decide-off-all printed (RFC 3339)")
-	yes := fs.Bool("yes", false, "release-stamped: release the holds it finds, rather than only print them")
+	yes := fs.Bool("yes", false, "release-stamped, lease-id-backfill, lease-census: write changes rather than only report what would change")
+	checkedAtFlag := fs.String("checked-at", "",
+		"lease-id-backfill: end of the verified old-writer check window (UTC RFC 3339, ending in Z)")
+	censusTFlag := fs.String("t", "",
+		"lease-census: anchor timestamp T; the cutoff is T plus one minute (UTC RFC 3339, ending in Z)")
+	keyPath := fs.String("key", "",
+		"lease-id-backfill: development only: a file with the fleet's envelope key, at least 32 bytes")
+	keySecret := fs.String("key-secret", "",
+		"lease-id-backfill: the fleet's envelope key as a Secret Manager version pinned by its number: projects/P/secrets/S/versions/N")
+	acceptSecrets := fs.String("accept-key-secrets", "",
+		"lease-id-backfill: keys also accepted when opening envelopes, as comma-separated full pinned secret versions: projects/P/secrets/S/versions/N")
 	cfg := service.Defaults()
 	fs.Var(service.Money{P: &cfg.Store.RequiredTier}, "required-tier",
 		"ready: the trust tier the fleet's leases need (the node's -required-tier)")
@@ -270,6 +449,13 @@ func run(ctx context.Context, args []string, out io.Writer,
 		"ready: a tier-2 workspace's allowance, in microdollars, 0 for none (the node's -allowance-tier2)")
 	fs.Var(service.Money{P: &cfg.Store.AllowanceTier1}, "allowance-tier1",
 		"ready: a tier-1 workspace's allowance, in microdollars, 0 for none (the node's -allowance-tier1)")
+	fs.Usage = func() {
+		w := fs.Output()
+		fmt.Fprintln(w, "Usage of fastpathctl:")
+		fs.PrintDefaults()
+		fmt.Fprintln(w, "lease-id-backfill limit: walks open rows of tr_reservation (settled = false) without scanning tr_gateway_authorization. An open leased authorization whose reservation is settled, or whose open reservation instead points to another authorization pointing back to that reservation, is not visited. Starting from a hand-made payload_only inconsistency, the Python refund path can settle one authorization together with another's reservation; that state is likewise outside the walk. Those states are reachable only by a hand-made inconsistency, not enumerable without a full table scan, and invisible to every existing reservation-driven reaper too.")
+		fmt.Fprintln(w, "lease-id-backfill live-lease check: an open authorization whose lease_id is already set (or filled concurrently) and matches its envelope is read against tr_lease by primary key (workspace_id, lease_id). If the lease row is missing it is listed in missing_lease_ids, and if retire_at is set it is listed in retired_lease_ids (left untouched, not counted in already_set or changed_before_write), both contributing to needs_review and exiting 3 when no late row exists.")
+	}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0, nil
@@ -281,7 +467,8 @@ func run(ctx context.Context, args []string, out io.Writer,
 		"[-follow-wildcard], decide wildcard on|off|status [-cloud C] [-region R], " +
 		"ready WORKSPACE [-required-tier N] [-floor F] [-allowance-tier2 A2] [-allowance-tier1 A1], " +
 		"release WORKSPACE, enabler pause|resume|arm, " +
-		"release-stamped TS [-yes], disable-all, release-all, hold-backfill, holds, decide-off-all or decide-restore -at TS")
+		"release-stamped TS [-yes], lease-id-backfill -checked-at TS (-key FILE | -key-secret V [-accept-key-secrets V,...]) [-yes], " +
+		"lease-census -t TS [-yes], disable-all, release-all, hold-backfill, holds, decide-off-all or decide-restore -at TS")
 	if *database == "" || fs.NArg() < 1 {
 		return 2, usage
 	}
@@ -304,40 +491,14 @@ func run(ctx context.Context, args []string, out io.Writer,
 			return 2, usage
 		}
 	}
-	if command == "decide-restore" {
-		// -at follows the command.
+	if command == "decide-restore" || command == "lease-id-backfill" || command == "lease-census" {
+		// Flags follow the command.
 		if err := fs.Parse(fs.Args()[1:]); err != nil {
 			return 2, err
 		}
 		if fs.NArg() != 0 {
 			return 2, usage
 		}
-	}
-	// Without -region, the stop direction (decide off, decide wildcard off)
-	// and status cover every region the wildcard may name, so an operator's
-	// first stop is whole once the wildcard decides beyond us-central1; on,
-	// delete and an explicit -region name one region. Visit sees the flags
-	// either parse set.
-	regionGiven := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "region" {
-			regionGiven = true
-		}
-	})
-	// -follow-wildcard is decide delete's and -at decide-restore's: on any
-	// other command each would be ignored, which an operator could misread.
-	if *followWildcard && (command != "decide" || verb != "delete") {
-		return 2, fmt.Errorf("-follow-wildcard is decide delete's alone: %w", usage)
-	}
-	var restore time.Time
-	if command == "decide-restore" {
-		at, err := time.Parse(time.RFC3339Nano, *restoreAt)
-		if err != nil || at.IsZero() {
-			return 2, fmt.Errorf("decide-restore -at %q is not decide-off-all's printed at: %w", *restoreAt, usage)
-		}
-		restore = at
-	} else if *restoreAt != "" {
-		return 2, fmt.Errorf("-at is decide-restore's alone: %w", usage)
 	}
 	var stamp time.Time
 	if command == "release-stamped" {
@@ -357,10 +518,6 @@ func run(ctx context.Context, args []string, out io.Writer,
 			return 2, usage
 		}
 	}
-	// -yes is release-stamped's: on any other command it would be ignored.
-	if *yes && command != "release-stamped" {
-		return 2, fmt.Errorf("-yes is release-stamped's alone: %w", usage)
-	}
 	if command == "ready" {
 		if fs.NArg() < 2 {
 			return 2, usage
@@ -373,10 +530,74 @@ func run(ctx context.Context, args []string, out io.Writer,
 			return 2, usage
 		}
 	}
+	// Without -region, the stop direction (decide off, decide wildcard off)
+	// and status cover every region the wildcard may name, so an operator's
+	// first stop is whole once the wildcard decides beyond us-central1; on,
+	// delete and an explicit -region name one region. Visit sees the flags
+	// either parse set.
+	seen := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) {
+		seen[f.Name] = true
+	})
+	regionGiven := seen["region"]
+	// -follow-wildcard is decide delete's and -at decide-restore's: on any
+	// other command each would be ignored, which an operator could misread.
+	if *followWildcard && (command != "decide" || verb != "delete") {
+		return 2, fmt.Errorf("-follow-wildcard is decide delete's alone: %w", usage)
+	}
+	var restore time.Time
+	if command == "decide-restore" {
+		at, err := time.Parse(time.RFC3339Nano, *restoreAt)
+		if err != nil || at.IsZero() {
+			return 2, fmt.Errorf("decide-restore -at %q is not decide-off-all's printed at: %w", *restoreAt, usage)
+		}
+		restore = at
+	} else if *restoreAt != "" {
+		return 2, fmt.Errorf("-at is decide-restore's alone: %w", usage)
+	}
+	// -yes belongs to release-stamped, lease-id-backfill and lease-census alone.
+	if *yes && command != "release-stamped" && command != "lease-id-backfill" && command != "lease-census" {
+		return 2, fmt.Errorf("-yes is release-stamped's, lease-id-backfill's or lease-census's alone: %w", usage)
+	}
+	if command != "lease-id-backfill" {
+		for _, name := range []string{"checked-at", "key", "key-secret", "accept-key-secrets"} {
+			if seen[name] {
+				return 2, fmt.Errorf("-%s is lease-id-backfill's alone: %w", name, usage)
+			}
+		}
+	}
+	if command != "lease-census" && seen["t"] {
+		return 2, fmt.Errorf("-t is lease-census's alone: %w", usage)
+	}
+	var checkedAt time.Time
+	if command == "lease-id-backfill" {
+		at, err := parseUTCRFC3339(*checkedAtFlag)
+		if err != nil {
+			return 2, fmt.Errorf("lease-id-backfill -checked-at %q %w: %w", *checkedAtFlag, err, usage)
+		}
+		checkedAt = at
+		if *keyPath == "" && *keySecret == "" {
+			return 2, fmt.Errorf("lease-id-backfill needs -key or -key-secret: %w", usage)
+		}
+		if err := frontdoor.CheckKeySources(*keyPath, *keySecret, *acceptSecrets); err != nil {
+			return 2, fmt.Errorf("lease-id-backfill: %w", err)
+		}
+	}
+	var censusT time.Time
+	if command == "lease-census" {
+		at, err := parseUTCRFC3339(*censusTFlag)
+		if err != nil {
+			return 2, fmt.Errorf("lease-census -t %q %w: %w", *censusTFlag, err, usage)
+		}
+		censusT = at
+	}
 	// The money settings are ready's, and held to the node's bounds whatever
 	// the command, so none opens a store the node would refuse.
 	if err := service.CheckMoney(cfg); err != nil {
 		return 2, err
+	}
+	if (command == "lease-id-backfill" || command == "lease-census") && *timeout > maxLeaseCommandTimeout {
+		return 2, fmt.Errorf("%s: -timeout %v exceeds maximum %v", command, *timeout, maxLeaseCommandTimeout)
 	}
 	switch {
 	case command == "disable-all" || command == "decide-off-all" || command == "release-all" ||
@@ -388,7 +609,8 @@ func run(ctx context.Context, args []string, out io.Writer,
 		if fs.NArg() != 2 || fs.Arg(1) != "pause" && fs.Arg(1) != "resume" && fs.Arg(1) != "arm" {
 			return 2, fmt.Errorf("enabler takes pause, resume or arm: %w", usage)
 		}
-	case command == "decide-restore" || command == "release-stamped":
+	case command == "decide-restore" || command == "release-stamped" || command == "lease-id-backfill" ||
+		command == "lease-census":
 	case command == "decide" && verb == "wildcard":
 		if wildcardVerb != "on" && wildcardVerb != "off" && wildcardVerb != "status" {
 			return 2, fmt.Errorf("decide wildcard %q is not on, off or status: %w", wildcardVerb, usage)
@@ -417,7 +639,7 @@ func run(ctx context.Context, args []string, out io.Writer,
 	case command != "enable" && command != "disable" && command != "status" && command != "node" && command != "leave" &&
 		command != "closed" && command != "audit" && command != "release":
 		return 2, fmt.Errorf("%q is not enable, disable, release, status, audit, node, leave, closed, decide, ready, "+
-			"enabler, release-stamped, disable-all, release-all, hold-backfill, holds, decide-off-all or decide-restore",
+			"enabler, release-stamped, lease-id-backfill, lease-census, disable-all, release-all, hold-backfill, holds, decide-off-all or decide-restore",
 			command)
 	case fs.NArg() != 2 || workspace == "":
 		return 2, usage
@@ -426,10 +648,46 @@ func run(ctx context.Context, args []string, out io.Writer,
 	case command != "node" && command != "leave" && command != "closed" && !workspaceForm.MatchString(workspace):
 		return 2, fmt.Errorf("%q is not a workspace's id: %w", workspace, usage)
 	}
+	if command == "lease-id-backfill" || command == "lease-census" {
+		if why := disallowedLoggingEnv(e.getenv); why != "" {
+			return 2, errors.New(why)
+		}
+	}
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
+	var envelopeKeys [][]byte
+	if command == "lease-id-backfill" {
+		key, accepted, err := frontdoor.LoadKeys(ctx, *keyPath, *keySecret, *acceptSecrets,
+			service.StartDeadline, e.secretOpts...)
+		if err != nil {
+			return 1, sanitizeKeyLoadErr(err)
+		}
+		if err := frontdoor.CheckKeys(key, accepted); err != nil {
+			return 2, err
+		}
+		envelopeKeys = append([][]byte{key}, accepted...)
+	}
+	var censusNow time.Time
+	if command == "lease-census" {
+		censusNow = e.now().UTC()
+		earliest := censusT.Add(store.CensusMinDelay)
+		if censusNow.Before(earliest) {
+			return writeCensusResult(out, store.LeaseCensusResult{
+				T:             censusT,
+				Cutoff:        censusT.Add(store.CensusCutoffSkew),
+				Earliest:      earliest,
+				Applied:       *yes,
+				Refused:       true,
+				RefusedReason: "earlier than one hour after T",
+				FoundLeaseIDs: []string{},
+			})
+		}
+	}
 	s, closeStore, err := open(ctx, *database, cfg.Store)
 	if err != nil {
+		if command == "lease-id-backfill" || command == "lease-census" {
+			return 1, sanitizeOpenErr(command, err)
+		}
 		return 1, err
 	}
 	defer closeStore()
@@ -446,6 +704,10 @@ func run(ctx context.Context, args []string, out io.Writer,
 			"kill_at": at, "at": at}
 	case "release", "release-all", "enabler", "release-stamped", "hold-backfill", "holds":
 		return holdCommand(ctx, s, command, fs.Arg(1), stamp, *yes, out)
+	case "lease-id-backfill":
+		return leaseIDBackfillCommand(ctx, s, checkedAt, envelopeKeys, *yes, e.backfillPageSize, e.txnTimeout, out)
+	case "lease-census":
+		return leaseCensusCommand(ctx, s, censusT, censusNow, *yes, e.censusPageSize, e.txnTimeout, out)
 	case "decide-off-all":
 		off, at, err := s.DecideOffAll(ctx)
 		if err != nil {
@@ -617,7 +879,26 @@ func run(ctx context.Context, args []string, out io.Writer,
 			return 1, err
 		}
 		done, why := st.Done()
+		var kept []store.KeptLease
+		if st.ClosedUnretired > 0 {
+			var more bool
+			kept, more, err = s.WorkspaceKeptLeasesAt(ctx, workspace, keptLeasesLimit, st.ReadTS)
+			if err != nil {
+				return 1, err
+			}
+			for _, k := range kept {
+				if k.OpenAuthorizationID != "" {
+					why = append(why, fmt.Sprintf("closed lease %s is kept by open row %s", k.LeaseID, k.OpenAuthorizationID))
+				}
+			}
+			if more {
+				why = append(why, fmt.Sprintf("and more than %d closed leases are not retired", keptLeasesLimit))
+			}
+		}
 		answer = map[string]any{"status": st, "done": done, "why_not": why}
+		if len(kept) > 0 {
+			answer["kept_leases"] = kept
+		}
 		if !done {
 			code = notDone
 		}

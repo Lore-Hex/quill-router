@@ -48,7 +48,7 @@ ROUTE_COVERAGE: tuple[RouteCoverage, ...] = (
         "/embeddings",
         "POST",
         "real",
-        "OpenAI/Gemini/Together/Cohere embeddings via the attested gateway.",
+        "OpenAI/Gemini/DeepInfra/Cohere embeddings via the attested gateway.",
     ),
     RouteCoverage("/embeddings/models", "GET", "real", "Embedding-capable model catalog."),
     RouteCoverage("/endpoints/zdr", "GET", "real", "No-retention/attested eligibility report."),

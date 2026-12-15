@@ -46,15 +46,18 @@ import (
 
 // The §3 reasons the decide path names after the pipeline's.
 const (
-	PassInFlightKey      = "inflight.key"
-	PassOwnerOff         = "owner.off"
-	PassOwnerBusy        = "owner.busy"
-	PassOwnerInvalid     = "owner.invalid"
-	PassOwnerFailed      = "owner.failed"
-	PassOwnerUnreachable = "owner.unreachable"
-	PassBudgetSpent      = "budget.spent"
-	PassInsertScopeTaken = "insert.scope_taken"
-	PassInsertFailed     = "insert.failed"
+	PassInFlightKey        = "inflight.key"
+	PassOwnerOff           = "owner.off"
+	PassOwnerBusy          = "owner.busy"
+	PassOwnerInvalid       = "owner.invalid"
+	PassOwnerFailed        = "owner.failed"
+	PassOwnerUnreachable   = "owner.unreachable"
+	PassBudgetSpent        = "budget.spent"
+	PassInsertScopeTaken   = "insert.scope_taken"
+	PassInsertFailed       = "insert.failed"
+	PassInsertLeaseMissing = "insert.lease_missing"
+	PassInsertLeaseRetired = "insert.lease_retired"
+	PassInsertAdmitFloor   = "insert.admit_floor"
 )
 
 // The budgets of decision 12. With the store's, an answer comes at most
@@ -100,8 +103,10 @@ const (
 	// SlowInAll after its arrival (decision 12). The message's counts name
 	// each pass slow at the edge's phase too (at_edge.<phase>, slowPhase).
 	// A pass slow at the edge only by its body's read raises it only beside
-	// another at_edge.body pass on the node within SlowBodyPeriods
-	// (decideTally's slowOwn says which passes are the edge's own).
+	// another at_edge.body pass on the node within SlowBodyPeriods, and one
+	// slow at the edge only by its boot read raises it only beside another
+	// at_edge.boot pass on the node within SlowBootPeriods; the two do not
+	// pair (decideTally's slowOwn says which passes are the edge's own).
 	AlertSlowPass = "edge_decide_pass_slow"
 	// AlertWindowUnread: more than WindowUnreadShare of the period's window
 	// reads (at least WindowUnreadMin of them) failed or ran past their
@@ -129,6 +134,20 @@ const (
 	// raise it. Lone ones this many periods apart or more never raise it,
 	// however often they come; the decide line counts each.
 	SlowBodyPeriods = 10
+	// SlowBootPeriods is how many periods, the current one included, a pass
+	// slow at the edge only by its boot read looks back over for another
+	// at_edge.boot pass on the node. On a cache miss the boot check reads
+	// the boot from Spanner for up to BootWait: a lone slow read is taken
+	// for a single slow Spanner read (the pass goes to Python, as
+	// boot.unread past BootWait, so nothing is admitted unchecked), with
+	// nothing on the edge to act on, and is counted (at_edge.boot) but
+	// raises no AlertSlowPass. Two within these periods are a pattern,
+	// pointing at Spanner's read latency, and raise it. This window is
+	// separate from SlowBodyPeriods because body and boot passes have
+	// different causes and do not pair. Lone ones this many periods apart
+	// or more never raise it, however often they come; the decide line
+	// counts each.
+	SlowBootPeriods = 10
 	// WindowUnreadShare and WindowUnreadMin make AlertWindowUnread: ten
 	// times the rollout gate's 0.1% (key-windows section 8.3), and not for
 	// one or two slow reads in a quiet minute.
@@ -272,11 +291,15 @@ type decider struct {
 	// total is the counts since the edge started, period the period's;
 	// unavailableRun counts the periods with an unavailable answer since
 	// the last with a 200 and none; bodySlow holds the at_edge.body counts
-	// of the last SlowBodyPeriods periods, bodyAt the slot the next goes in.
+	// of the last SlowBodyPeriods periods, bodyAt the slot the next goes in;
+	// bootSlow holds the at_edge.boot counts of the last SlowBootPeriods
+	// periods, bootAt the slot the next goes in.
 	total, period  decideTally
 	unavailableRun int
 	bodySlow       [SlowBodyPeriods]int64
 	bodyAt         int
+	bootSlow       [SlowBootPeriods]int64
+	bootAt         int
 }
 
 // decideTally is the decide path's counts: the requests answered (of which
@@ -291,8 +314,10 @@ type decider struct {
 // wildcard, Decided.Via; logged as decided_via, docs/design/
 // fast-admission-widening.md section 6.1). slowOwn, not logged, counts the
 // at_edge passes the edge's own time made slow: each counted under the
-// boot, decide or admit phase, and each counted under the body's whose time
-// after the body's read alone was over SlowAtEdge.
+// decide or admit phase, each counted under the body's whose time after the
+// body's read alone was over SlowAtEdge, and each counted under the boot's
+// whose time outside the boot read alone (the body's read plus what
+// followed the boot check) was over SlowAtEdge.
 //
 // The pass mix (pendingMix) is counted each pass once, by a worker off the
 // request's goroutine, handed it once the forward to Python has returned
@@ -417,11 +442,20 @@ func slowPhase(m edgeMarks, routed, forwarded time.Time) string {
 }
 
 // ownSlow reports a pass slow at the edge, counted under phase, as the
-// edge's own (decideTally's slowOwn): its time is all but the body's read,
-// so any phase but the body's is, and the body's is when what followed the
-// read (marks.read to forwarded) was over threshold by itself.
+// edge's own (decideTally's slowOwn): the decide and admit phases always
+// are; the body's is when what followed the body's read (m.read to
+// forwarded) was over threshold by itself; and the boot's is when its time
+// outside the boot read ((m.read - m.arrived) + (forwarded - m.checked))
+// was over threshold by itself.
 func ownSlow(phase string, m edgeMarks, forwarded time.Time, threshold time.Duration) bool {
-	return phase != SlowPhaseBody || forwarded.Sub(m.read) > threshold
+	switch phase {
+	case SlowPhaseBody:
+		return forwarded.Sub(m.read) > threshold
+	case SlowPhaseBoot:
+		return m.read.Sub(m.arrived)+forwarded.Sub(m.checked) > threshold
+	default:
+		return true
+	}
 }
 
 // decidePassed is what the proxy carries of a request the decide path
@@ -588,12 +622,17 @@ func (e *Edge) decide(w http.ResponseWriter, r *http.Request, at time.Time, mark
 	case got.Envelope == "":
 		// Admitted with nothing to settle against, or to refund with.
 		return pass(PassOwnerInvalid)
+	case got.Lease == "":
+		// Admitted without a lease id: refund the hold and pass to Python.
+		dp.refund(admitter, got.Envelope, d.Kid)
+		return pass(PassOwnerInvalid)
 	}
 	composed, err := d.Finish(got.Envelope, got.EndOfLife)
 	if err != nil {
 		dp.refund(admitter, got.Envelope, d.Kid)
 		return pass(PassCompose)
 	}
+	composed.Authorization.LeaseID = got.Lease
 	insertStarted := time.Now()
 	// From here the row may exist, so a capped key's charge stays, also if
 	// the insert does not return; it is given back only on the insert's own
@@ -632,15 +671,16 @@ func (e *Edge) decide(w http.ResponseWriter, r *http.Request, at time.Time, mark
 	}
 	switch outcome {
 	case store.Inserted:
+		// One keyed tr_lease read and one commit in the insert transaction.
 		dp.count(func(t *decideTally) { t.answered++; t.via[decided.Via]++ })
-		writeAnswer(w, http.StatusOK, composed.Render(timing(rpcs+1), false))
+		writeAnswer(w, http.StatusOK, composed.Render(timing(rpcs+2), false))
 		dp.recordProviderChoice(d, composed.GenerationID)
 		return true, passed
 	case store.Landed:
 		// The commit's answer was lost or AlreadyExists, and the row read
 		// back is ours: Python's bytes after a read-back (§6).
 		dp.count(func(t *decideTally) { t.answered++; t.readBack++; t.via[decided.Via]++ })
-		writeAnswer(w, http.StatusOK, composed.Render(timing(rpcs+2), true))
+		writeAnswer(w, http.StatusOK, composed.Render(timing(rpcs+3), true))
 		dp.recordProviderChoice(d, composed.GenerationID)
 		return true, passed
 	case store.Unknown:
@@ -648,11 +688,20 @@ func (e *Edge) decide(w http.ResponseWriter, r *http.Request, at time.Time, mark
 		// hold kept; the enclave's retry finds the row through Python's
 		// replay, or inserts. Counted by the insert's code.
 		dp.count(func(t *decideTally) { t.unavailable[codeName(code)]++; t.via[decided.Via]++ })
-		writeAnswer(w, gwauth.UnavailableStatus, gwauth.Unavailable(timing(rpcs+2)))
+		writeAnswer(w, gwauth.UnavailableStatus, gwauth.Unavailable(timing(rpcs+3)))
 		return true, passed
 	case store.ScopeTaken:
 		dp.refund(admitter, got.Envelope, d.Kid)
 		return pass(PassInsertScopeTaken)
+	case store.LeaseMissing:
+		dp.refund(admitter, got.Envelope, d.Kid)
+		return pass(PassInsertLeaseMissing)
+	case store.LeaseRetired:
+		dp.refund(admitter, got.Envelope, d.Kid)
+		return pass(PassInsertLeaseRetired)
+	case store.AdmitFloor:
+		dp.refund(admitter, got.Envelope, d.Kid)
+		return pass(PassInsertAdmitFloor)
 	}
 	dp.refund(admitter, got.Envelope, d.Kid)
 	return pass(PassInsertFailed)
@@ -1321,6 +1370,13 @@ func (dp *decider) flush() {
 	for _, n := range dp.bodySlow {
 		bodyRecent += n
 	}
+	boot := p.slow["at_edge."+SlowPhaseBoot]
+	dp.bootSlow[dp.bootAt] = boot
+	dp.bootAt = (dp.bootAt + 1) % SlowBootPeriods
+	bootRecent := int64(0)
+	for _, n := range dp.bootSlow {
+		bootRecent += n
+	}
 	dp.mu.Unlock()
 	// The pass mix goes after every field a reader of the line before it
 	// knew, the cache's counts after it, the cap checks' after those, and
@@ -1347,12 +1403,14 @@ func (dp *decider) flush() {
 	}
 	// A pass slow in all, or by the edge's own time, alerts at once; one
 	// slow only by its body's read alerts beside another within
-	// SlowBodyPeriods (whose comment says why).
-	if p.slow["in_all"] > 0 || p.slowOwn > 0 || (body > 0 && bodyRecent > 1) {
+	// SlowBodyPeriods, and one slow only by its boot read alerts beside
+	// another within SlowBootPeriods, separately (their comments say why).
+	if p.slow["in_all"] > 0 || p.slowOwn > 0 || (body > 0 && bodyRecent > 1) || (boot > 0 && bootRecent > 1) {
 		dp.alert(AlertSlowPass, fmt.Sprintf("forwarded passes over %v at the edge (at_edge) or over %v in all "+
 			"(in_all): %s; each at_edge pass is counted again under the phase it spent the most time in "+
 			"(at_edge.body, at_edge.boot, at_edge.decide or at_edge.admit); at_edge.body in the last %d "+
-			"periods: %d", dp.slowAtEdge, dp.slowInAll, jsonOf(p.slow), SlowBodyPeriods, bodyRecent))
+			"periods: %d; at_edge.boot in the last %d periods: %d", dp.slowAtEdge, dp.slowInAll, jsonOf(p.slow),
+			SlowBodyPeriods, bodyRecent, SlowBootPeriods, bootRecent))
 	}
 	if unread, reads := p.windows["unread"], p.windows["reads"]; unread >= WindowUnreadMin &&
 		float64(unread) > WindowUnreadShare*float64(max(reads, unread)) {

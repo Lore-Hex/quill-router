@@ -197,6 +197,7 @@ from trusted_router.storage_gcp_operational_analytics_outbox import (
 )
 from trusted_router.storage_gcp_rate_limits import SpannerRateLimits
 from trusted_router.storage_gcp_request_records import (
+    AuthorizationDataError,
     read_gateway_authorization,
     read_gateway_authorization_by_gateway_request_id,
 )
@@ -289,6 +290,7 @@ from trusted_router.workspace_billing_gate import GatePass, ungated, workspace_b
 
 T = TypeVar("T")
 log = logging.getLogger(__name__)
+_LEASED_REPLAY_MISMATCH_LOCK = threading.Lock()
 
 
 class _AuthorizationReplay(Exception):
@@ -606,6 +608,7 @@ class SpannerStore(OperationalAnalyticsReads):
         )
         self._rebalance_last_attempt: dict[str, float] = {}
         self._rebalance_last_attempt_lock = threading.Lock()
+        self.leased_replay_reservation_mismatches = 0
         io = SpannerIO(
             database=self._database,
             spanner_module=self._spanner,
@@ -3540,11 +3543,13 @@ class SpannerStore(OperationalAnalyticsReads):
         lease_owner: str,
         limit: int,
         lease_seconds: int,
+        excluded_models: frozenset[str] = frozenset(),
     ) -> list[VideoJob]:
         return self.video_job_store.claim_due(
             lease_owner=lease_owner,
             limit=limit,
             lease_seconds=lease_seconds,
+            excluded_models=excluded_models,
         )
 
     def update_video_job(
@@ -5328,7 +5333,12 @@ class SpannerStore(OperationalAnalyticsReads):
             trust_eligibility_enabled=bool(self.trust_settings is not None and self.trust_settings.spend_lease_trust_eligibility_enabled),
         )
 
-    def get_gateway_authorization(self, authorization_id: str) -> GatewayAuthorization | None:
+    def _get_gateway_authorization(
+        self,
+        authorization_id: str,
+        *,
+        require_reservation_match: bool = False,
+    ) -> GatewayAuthorization | None:
         # Settlement and durable-outbox recovery consume this state. A stale
         # authorization could replay terminal work, so this point read is strong.
         with self._database.snapshot() as snapshot:
@@ -5336,10 +5346,14 @@ class SpannerStore(OperationalAnalyticsReads):
                 snapshot,
                 self._param_types,
                 authorization_id,
+                require_reservation_match=require_reservation_match,
             )
         if typed is not None:
             return typed
         return self.api_keys.get_gateway_authorization(authorization_id)
+
+    def get_gateway_authorization(self, authorization_id: str) -> GatewayAuthorization | None:
+        return self._get_gateway_authorization(authorization_id)
 
     def get_gateway_authorization_by_gateway_request_id(
         self, gateway_request_id: str
@@ -5582,6 +5596,72 @@ class SpannerStore(OperationalAnalyticsReads):
             activity_indexed=False,
         )  # already_settled / not_found
 
+    leased_replay_reservation_mismatches: int = 0
+
+    def _record_leased_replay_reservation_mismatch(
+        self,
+        *,
+        workspace_id: str,
+        authorization_id: str,
+        scope_reservation_id: str | None,
+        stored_reservation_id: str | None,
+    ) -> None:
+        with _LEASED_REPLAY_MISMATCH_LOCK:
+            self.leased_replay_reservation_mismatches = (
+                getattr(self, "leased_replay_reservation_mismatches", 0) + 1
+            )
+        log.error(
+            "authorization replay reservation mismatch workspace_id=%s "
+            "authorization_id=%s scope_reservation_id=%s stored_reservation_id=%s",
+            workspace_id,
+            authorization_id,
+            scope_reservation_id,
+            stored_reservation_id,
+        )
+
+    def _read_checked_replay_authorization(
+        self,
+        *,
+        workspace_id: str,
+        authorization_id: str,
+        scope_reservation_id: str | None,
+        commit_could_be_sent: bool = True,
+    ) -> GatewayAuthorization | None:
+        """Read a replayed authorization strictly and verify its typed column,
+        payload, and idempotency scope all name the same reservation."""
+        try:
+            stored = self._get_gateway_authorization(
+                authorization_id,
+                require_reservation_match=True,
+            )
+        except AuthorizationDataError as data_exc:
+            self._record_leased_replay_reservation_mismatch(
+                workspace_id=workspace_id,
+                authorization_id=authorization_id,
+                scope_reservation_id=scope_reservation_id,
+                stored_reservation_id=None,
+            )
+            raise LeasedOutcomeUnknown(
+                authorization_id,
+                reason="replay_reservation_mismatch",
+                commit_could_be_sent=commit_could_be_sent,
+            ) from data_exc
+        if stored is None:
+            return None
+        if not scope_reservation_id or stored.credit_reservation_id != scope_reservation_id:
+            self._record_leased_replay_reservation_mismatch(
+                workspace_id=workspace_id,
+                authorization_id=authorization_id,
+                scope_reservation_id=scope_reservation_id,
+                stored_reservation_id=stored.credit_reservation_id,
+            )
+            raise LeasedOutcomeUnknown(
+                authorization_id,
+                reason="replay_reservation_mismatch",
+                commit_could_be_sent=commit_could_be_sent,
+            )
+        return stored
+
     def _authorize_gateway_leased(
         self,
         *,
@@ -5595,6 +5675,7 @@ class SpannerStore(OperationalAnalyticsReads):
         expires_at: Any,
         fastpath_envelope: str,
         fastpath_end_of_life: str | None,
+        fastpath_lease_id: str | None = None,
         created_at: dt.datetime | None,
         window_decision: Any,
     ) -> tuple[Any, GatewayAuthorization | None]:
@@ -5607,16 +5688,29 @@ class SpannerStore(OperationalAnalyticsReads):
         answers the stored authorization as today's does, REPLAY or
         IDEMPOTENCY_MISMATCH by fingerprint, and two attempts at once
         conflict on the scope's unique index. The caller gives back the
-        hold it took for a replay. The row expires as today's does, so a
+        hold it took for a replay; a conflict with this attempt's own rows
+        (a commit the client ran again after losing the first answer) is
+        no replay but this authorization, ACCEPTED with its hold kept. Any
+        other failure once a commit could have been sent reads our row back
+        the same way: ACCEPTED if our row landed and is not settled,
+        LeasedOutcomeUnknown (hold kept) otherwise; a failure before then is
+        raised, and the caller gives the hold back. The
+        row expires as today's does, so a
         leased authorization abandoned with no terminal gets today's
         lifecycle (the reaper finalizes it released, holding nothing; the
-        lease ends the hold at its end of life), while a pending outbox
+        lease's owner releases the hold uncharged once its end of life and
+        the owner's grace have passed with no terminal and no heartbeat
+        record), while a pending outbox
         intent keeps the reaper off it; the leased finalize claims it with
         the records.
         """
         from google.api_core.exceptions import AlreadyExists
 
-        from trusted_router.storage_gcp_authorize import AuthorizeOutcome, AuthorizeVerdict
+        from trusted_router.storage_gcp_authorize import (
+            AuthorizeOutcome,
+            AuthorizeVerdict,
+            _LeaseRefused,
+        )
         from trusted_router.storage_gcp_batch_dml import execute_batch_dml
         from trusted_router.storage_gcp_counter_dml import (
             read_reservation_by_idempotency,
@@ -5624,6 +5718,7 @@ class SpannerStore(OperationalAnalyticsReads):
         )
         from trusted_router.storage_gcp_keys import _gateway_authorization_idempotency_index_id
         from trusted_router.storage_gcp_request_records import (
+            check_lease_admit_tx,
             gateway_authorization_insert_statement,
         )
 
@@ -5638,7 +5733,7 @@ class SpannerStore(OperationalAnalyticsReads):
         )
         pt = self._param_types
 
-        def replay() -> tuple[Any, GatewayAuthorization | None] | None:
+        def replay(*, commit_could_be_sent: bool) -> tuple[Any, GatewayAuthorization | None] | None:
             if scope is None:
                 return None
             with self._database.snapshot() as snapshot:
@@ -5647,12 +5742,23 @@ class SpannerStore(OperationalAnalyticsReads):
                 return None
             if existing["idempotency_fingerprint"] != idempotency_fingerprint:
                 return AuthorizeVerdict(AuthorizeOutcome.IDEMPOTENCY_MISMATCH, rate_limit=window_decision), None
-            stored = self.get_gateway_authorization(str(existing["authorization_id"]))
+            existing_auth_id = str(existing["authorization_id"])
+            scope_reservation_id = (
+                str(existing["reservation_id"])
+                if existing["reservation_id"] is not None
+                else None
+            )
+            stored = self._read_checked_replay_authorization(
+                workspace_id=workspace_id,
+                authorization_id=existing_auth_id,
+                scope_reservation_id=scope_reservation_id,
+                commit_could_be_sent=commit_could_be_sent,
+            )
             if stored is None:
                 return None
             return AuthorizeVerdict(AuthorizeOutcome.REPLAY, rate_limit=window_decision), stored
 
-        replayed = replay()
+        replayed = replay(commit_could_be_sent=False)
         if replayed is not None:
             return replayed
         when = created_at if created_at is not None else dt.datetime.now(dt.UTC)
@@ -5661,7 +5767,35 @@ class SpannerStore(OperationalAnalyticsReads):
         authorization.fastpath_envelope = fastpath_envelope
         authorization.fastpath_end_of_life = fastpath_end_of_life
         authorization.created_at = when.isoformat().replace("+00:00", "Z")
+        # Whether a run of the callback has finished its statements. The
+        # client sends a commit only after a run returns, so until one has,
+        # nothing of ours can have applied and a failure is the request's
+        # alone. Once one has, a commit may have applied whatever the error
+        # (a lost answer, a resent commit refused, a code that leaves the
+        # outcome open), and a later run's error proves nothing about it. The
+        # mark is conservative: a run can finish its statements and still
+        # send no commit (the call's RPC budget spent first, refused by the
+        # client locally); that failure reads back too, and its 503 keeps a
+        # hold nothing used. The lease guard reads first in each run, so the
+        # same mark decides its refusals and its failed reads: before any run
+        # finished its statements they are the request's alone, and the
+        # caller gives the hold back; after one has, an earlier run's commit
+        # may have applied before a census raised admit_floor or the lease
+        # retired, so our row is read back before deciding.
+        commit_could_be_sent = False
+
         def txn(transaction: Any) -> None:
+            nonlocal commit_could_be_sent
+            if fastpath_lease_id is not None:
+                refusal = check_lease_admit_tx(
+                    transaction,
+                    pt,
+                    workspace_id=workspace_id,
+                    lease_id=fastpath_lease_id,
+                    created_at=when,
+                )
+                if refusal is not None:
+                    raise _LeaseRefused(refusal)
             statements = [
                 reservation_insert_statement(
                     pt,
@@ -5679,34 +5813,93 @@ class SpannerStore(OperationalAnalyticsReads):
                     idempotency_fingerprint=idempotency_fingerprint,
                     expires_at=expires_at,
                 ),
-                gateway_authorization_insert_statement(pt, authorization, created_at=when),
+                gateway_authorization_insert_statement(
+                    pt, authorization, created_at=when, lease_id=fastpath_lease_id,
+                ),
             ]
             execute_batch_dml(transaction, statements, [(1,)] * len(statements))
+            commit_could_be_sent = True
+
+        def own_row() -> GatewayAuthorization | None:
+            """This attempt's authorization, if a commit of ours applied: the
+            row under our id that names the reservation this call wrote (a
+            fresh id no other insert writes) and is not settled, as Go's
+            own-id check reads it (docs/design/fast-admission-e2-decide.md
+            section 8.4). A leased authorization is a typed row only, so one
+            strong read of it, not get_gateway_authorization's fallback to
+            the legacy entity store, which cannot hold our row and whose
+            failure would keep the hold of an attempt that lost. The read is
+            strict: a row whose typed reservation_id and payload
+            credit_reservation_id disagree, or whose payload cannot be read,
+            is not known to be ours. A read that fails, or a row the strict
+            read refuses, leaves the outcome unknown: LeasedOutcomeUnknown,
+            and the caller keeps the hold, as for any outcome not known.
+            """
+            try:
+                with self._database.snapshot() as snapshot:
+                    landed = read_gateway_authorization(
+                        snapshot, pt, authorization_id, require_reservation_match=True,
+                    )
+            except Exception as read_exc:
+                raise LeasedOutcomeUnknown(authorization_id) from read_exc
+            if landed is None or landed.credit_reservation_id != reservation_id or landed.settled:
+                return None
+            return landed
 
         try:
             run_in_transaction_with_retry(self._database, txn, transaction_tag="tr_authorize_leased")
+        except _LeaseRefused as refused:
+            if not commit_could_be_sent:
+                # No run finished its statements, so nothing of ours applied:
+                # the refusal answers, and the caller gives the hold back.
+                return AuthorizeVerdict(refused.outcome, rate_limit=window_decision), None
+            landed = own_row()
+            if landed is None:
+                raise LeasedOutcomeUnknown(authorization_id) from refused
+            return AuthorizeVerdict(AuthorizeOutcome.ACCEPTED, rate_limit=window_decision), landed
         except AlreadyExists:
-            # The scope's row landed first (a concurrent attempt, on either
-            # path): its authorization answers, and the caller gives this
-            # hold back.
-            replayed = replay()
+            # Either our own rows, landed by a run of the callback before
+            # this one whose commit applied (this run's inserts meet what it
+            # wrote), or the scope's row of another attempt (a concurrent
+            # one, on either path), landed first. Our own rows are this
+            # authorization, admitted: it goes on, keeping its hold (Go's
+            # Landed). Another attempt's row answers as a replay, and the
+            # caller gives this hold back; our insert can never apply
+            # beside it. Before any commit could be sent, the row is not ours,
+            # so a failed checked replay lets the caller release this attempt's
+            # fresh hold; after the mark, our own row may exist, so it stays.
+            if commit_could_be_sent:
+                landed = own_row()
+                if landed is not None:
+                    return AuthorizeVerdict(AuthorizeOutcome.ACCEPTED, rate_limit=window_decision), landed
+            replayed = replay(commit_could_be_sent=commit_could_be_sent)
             if replayed is None:
                 raise
             return replayed
         except Exception as exc:
-            if not is_transient_store_error(exc):
+            if not commit_could_be_sent:
+                # No commit was sent, so nothing of ours applied: the caller
+                # gives the hold back (a transient error answers 503). This
+                # covers a failed lease guard read too.
                 raise
-            # The commit's outcome is unknown: a deadline or a lost answer
-            # can follow a commit that applied, or one still in flight. A
-            # row read back is this authorization, admitted. No row proves
+            # A commit may have applied, so its outcome is unknown, whatever
+            # the error: a deadline or a lost answer can follow a commit that
+            # applied, or one still in flight; the client resends a commit
+            # whose stream broke, and a resend refused (NotFound,
+            # FailedPrecondition, PermissionDenied, Unauthenticated) may
+            # follow a first commit that applied; Spanner answers UNKNOWN
+            # when it has lost track of a commit's outcome (read to learn
+            # it, its Commit reference says); and a run of the callback
+            # after a lost answer may fail on its own, its lease guard read
+            # included. Go reads back or answers Unknown for all of these
+            # (docs/design/fast-admission-e2-decide.md section 8.4). A row of
+            # ours read back is this authorization, admitted. No row proves
             # nothing (a read does not fence a commit that lands after it),
-            # and a read that fails (the route's budget spent at a deadline)
-            # neither: the caller keeps the hold, which a row that lands
-            # uses and the lease ends uncharged at its end of life otherwise.
-            try:
-                landed = self.get_gateway_authorization(authorization_id)
-            except Exception as read_exc:
-                raise LeasedOutcomeUnknown(authorization_id) from read_exc
+            # nor does a row that is not ours, nor a read that fails (the
+            # route's budget spent at a deadline): the caller keeps the hold,
+            # which a row that lands uses; otherwise the lease's owner
+            # releases it uncharged after its end of life and grace.
+            landed = own_row()
             if landed is None:
                 raise LeasedOutcomeUnknown(authorization_id) from exc
             return AuthorizeVerdict(AuthorizeOutcome.ACCEPTED, rate_limit=window_decision), landed
@@ -5780,8 +5973,9 @@ class SpannerStore(OperationalAnalyticsReads):
         the generation record, the activity row and the benchmark, and
         resolves the pending settle-outbox intent of kind `mark_intent` (the
         route's own; the drain resolves its row itself afterwards), which
-        arms the row's retention as the outbox does; it claims no
-        reservation, releases no hold, books no credit usage and pays no
+        arms retention on the authorization and its zero-hold scope row as
+        the outbox does; it claims the zero-hold scope row (when present),
+        releases no credit or key hold, books no credit usage and pays no
         markup, since the lease did the booking and the pilot's cohort has
         no markups. It books the charge to the key's usage and window
         counters, as today's settle does for a key that held nothing (the
@@ -5896,10 +6090,10 @@ class SpannerStore(OperationalAnalyticsReads):
                     missing_key_releases.append(warning)
             if mark_intent is not None:
                 # The route's pending intent, resolved in this commit, and
-                # with it the row's retention as the outbox keeps it: armed
-                # only once no sibling intent is outstanding, and no
-                # reservation retention, since a lease has none. The drain's
-                # row is its own to mark, afterwards, by the same rule.
+                # with it retention on the authorization and its zero-hold
+                # scope reservation as the outbox keeps it: armed only once
+                # no sibling intent is outstanding. The drain's row is its
+                # own to mark, afterwards, by the same rule.
                 if not mark_done_unleased_tx(
                     transaction, pt, authorization_id=authorization_id, intent_kind=mark_intent,
                 ):
@@ -6154,6 +6348,7 @@ class SpannerStore(OperationalAnalyticsReads):
         created_at: dt.datetime | None = None,
         fastpath_envelope: str | None = None,
         fastpath_end_of_life: str | None = None,
+        fastpath_lease_id: str | None = None,
         lease_headroom_503: bool = False,
         lease_headroom_floor: int = 0,
     ) -> tuple[str, GatewayAuthorization | None]:
@@ -6184,6 +6379,8 @@ class SpannerStore(OperationalAnalyticsReads):
         (AuthorizeVerdict.lease_under_floor). Zero compares nothing. It
         changes which refusal is returned and nothing else: both write no
         row and hold nothing, and both keep the workspace remembered."""
+        if fastpath_envelope is None and fastpath_lease_id is not None:
+            raise ValueError("fastpath_lease_id requires fastpath_envelope")
         from trusted_router.storage_gcp_authorize import (
             EXHAUSTED,
             HEADROOM,
@@ -6338,11 +6535,12 @@ class SpannerStore(OperationalAnalyticsReads):
 
         if fastpath_envelope is not None:
             # The fast path's pilot: the request is held under a lease the
-            # front door granted (the envelope), so no credit or key is
-            # reserved and no tr_reservation row exists; the authorization
-            # row alone is written, for the settle to price and record. It
-            # skips the synchronous headroom check below too: the lease's
-            # room, not the unleased balance, admitted it.
+            # front door granted (the envelope), so no credit or key counter
+            # hold is taken in Spanner; _authorize_gateway_leased inserts the
+            # zero-hold tr_reservation scope row alongside the authorization
+            # row, for the settle to price and record. It skips the
+            # synchronous headroom check below too: the lease's room, not the
+            # unleased balance, admitted it.
             return self._authorize_gateway_leased(
                 build_authorization=build_authorization,
                 authorization_id=authorization_id,
@@ -6354,6 +6552,7 @@ class SpannerStore(OperationalAnalyticsReads):
                 expires_at=expires_at,
                 fastpath_envelope=fastpath_envelope,
                 fastpath_end_of_life=fastpath_end_of_life,
+                fastpath_lease_id=fastpath_lease_id,
                 created_at=created_at,
                 window_decision=window_decision,
             )
@@ -6803,8 +7002,19 @@ class SpannerStore(OperationalAnalyticsReads):
             authorization = built_authorizations[result["authorization_id"]]
         elif outcome == AuthorizeOutcome.REPLAY:
             # A replay must respond from the winner's stored authorization, not
-            # this call's provisional object.
-            authorization = self.get_gateway_authorization(result["authorization_id"])
+            # this call's provisional object, and its typed column, payload, and
+            # scope reservation must all agree.
+            scope_reservation_id = (
+                str(result["reservation_id"])
+                if result.get("reservation_id") is not None
+                else None
+            )
+            authorization = self._read_checked_replay_authorization(
+                workspace_id=workspace_id,
+                authorization_id=str(result["authorization_id"]),
+                scope_reservation_id=scope_reservation_id,
+                commit_could_be_sent=False,
+            )
         from trusted_router.storage_gcp_authorize import AuthorizeVerdict
 
         verdict = AuthorizeVerdict(
@@ -7140,7 +7350,17 @@ class SpannerStore(OperationalAnalyticsReads):
             existing = read_reservation_by_idempotency(snapshot, self._param_types, scope)
         if existing is None:
             return None
-        return self.get_gateway_authorization(existing["authorization_id"])
+        scope_reservation_id = (
+            str(existing["reservation_id"])
+            if existing["reservation_id"] is not None
+            else None
+        )
+        return self._read_checked_replay_authorization(
+            workspace_id=workspace_id,
+            authorization_id=str(existing["authorization_id"]),
+            scope_reservation_id=scope_reservation_id,
+            commit_could_be_sent=False,
+        )
 
     def reserve_key_limit(
         self,

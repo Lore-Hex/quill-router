@@ -152,7 +152,7 @@ def _list_model_shape(shape: dict[str, Any]) -> dict[str, Any]:
     trustedrouter = shape.get("trustedrouter")
     if not isinstance(trustedrouter, dict):
         return shape
-    # A plain model repeats 106 bytes of null placeholders. Keep the block
+    # A plain model repeats null routing placeholders. Keep the block
     # intact on pools, proxies and aliases, including an empty candidate list.
     omitted = _LIST_OMITTED_TRUSTEDROUTER_FIELDS
     if trustedrouter.get("route_kind") == "model" and all(

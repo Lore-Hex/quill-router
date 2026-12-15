@@ -45,7 +45,9 @@ from trusted_router.catalog import (
     MONITOR_MODEL_ID,
     NATIVE_DECISION_MODEL_IDS,
     PRIVACY_TIER_CONFIDENTIAL,
+    PRIVACY_TIER_STANDARD,
     PRIVACY_TIER_TRUSTED,
+    PRIVACY_TIER_ZERO_RETENTION,
     PROVIDERS,
     TRUSTED_MODEL_ID,
     TRUSTED_PROVIDER_SLUGS,
@@ -59,6 +61,7 @@ from trusted_router.catalog import (
     endpoint_confidential_compute,
     endpoint_e2ee,
     endpoint_meets_privacy_requirement,
+    endpoint_privacy_tier,
     endpoint_provider_policy,
     endpoint_provider_policy_url,
     endpoint_retention_metadata,
@@ -130,11 +133,13 @@ from trusted_router.fortanix_launch import (
     launch_offer_facts,
 )
 from trusted_router.gateway_processing import GATEWAY_HOP_CLAIM, gateway_processing_claim
+from trusted_router.image_generation import IMAGE_JOB_COUNTS
 from trusted_router.marketing_experiments import GoogleSearchExperimentCell
 from trusted_router.measured import (
     measured_for_model,
     measured_for_provider,
     performance_snapshot,
+    route_timing,
     validated_model_snapshot,
 )
 from trusted_router.middleware import current_csp_nonce
@@ -163,7 +168,9 @@ from trusted_router.provider_contract import (
     PROVIDER_MODEL_DOCUMENTATION_EXAMPLE,
 )
 from trusted_router.provider_contracts import (
+    CONFIDENTIAL_AI_MODEL,
     INPUT_ONLY_PROVIDER_MODELS,
+    PHALA_QWEN_EMBED,
 )
 from trusted_router.provider_lifecycle import provider_pricing_schedule
 from trusted_router.provider_locations import (
@@ -173,7 +180,7 @@ from trusted_router.provider_locations import (
 )
 from trusted_router.provider_precision import endpoint_precision_metadata
 from trusted_router.public_analytics_snapshots import snapshot_time_utc
-from trusted_router.public_catalog_aliases import canonical_public_provider_slug
+from trusted_router.public_catalog_aliases import canonical_public_provider_slug, provider_page_slug
 from trusted_router.public_model_history import (
     HISTORY_PAGES,
     SEARCH_VISIBLE_PAIRS,
@@ -1478,17 +1485,17 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         faq_items=(
             (
                 "How do you decide which model fits?",
-                "We suggest a model tier and latency target based on the task. "
-                "We keep only models with an exact provider route that clears "
-                "the selected floor, then rank them by the smart/cheap/fast tradeoff.",
+                "We compare intelligence, price and speed for routes that meet your requirements. "
+                "When you move your point on the triangle, the nearest plotted chat model "
+                "becomes your first match.",
             ),
             (
                 "What do the privacy tiers mean?",
-                "The TrustedRouter gateway hop is attested on every request. Open permits any "
-                "upstream posture. Zero-retention (ZDR) requires a provider endpoint whose "
-                "verified policy or contract retains no prompt or output content. Confidential "
-                "requires verified provider confidential compute, provider-side end-to-end "
-                "encryption, and explicit ZDR on the same route.",
+                "Open allows any upstream provider. Zero data retention (ZDR) is a provider "
+                "commitment, not independent proof of how inference runs. For privacy, choose "
+                "Verified Confidential or Trusted. Both require verified confidential compute, "
+                "end-to-end encryption and ZDR on the same route. Trusted also restricts operators "
+                "to those reviewed for physical security and reliability.",
             ),
             (
                 "Which models are fastest?",
@@ -1501,9 +1508,9 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
                 "No. trustedrouter/auto provides general rollover without an implicit upstream "
                 "privacy floor, trustedrouter/cheap chooses low-cost paid candidates, "
                 "trustedrouter/frontier, trustedrouter/advanced, trustedrouter/professional, and "
-                "trustedrouter/efficient use fixed ordered pools without synthesis or a privacy floor, "
-                "trustedrouter/zdr enforces zero retention, and trustedrouter/e2e enforces "
-                "confidential compute plus provider-side encryption.",
+                "trustedrouter/efficient use fixed ordered pools without synthesis or a privacy floor. "
+                "For verified privacy on every attempt, including fallbacks, use "
+                "trustedrouter/confidential or trustedrouter/trusted.",
             ),
         ),
     ),
@@ -1865,7 +1872,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "Does the Batch API retain prompts and outputs?",
-                "Batch is an opt-in encrypted-retention mode. Artifacts are encrypted inside the attested gateway and automatically deleted after 30 days. Eligible provider-native execution has an additional provider retention boundary; review the retention and eligibility details on this page before submitting sensitive content.",
+                "Batch is an opt-in encrypted-retention mode. Artifacts are encrypted inside the attested gateway and automatically deleted after 30 days. Eligible provider-native execution has an additional provider retention boundary; review the retention and eligibility details on this page before submitting confidential content.",
             ),
         ),
     ),
@@ -2502,7 +2509,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     ),
     "new-york-token-exchange": PublicPage(
         template="public/new_york_token_exchange.html",
-        title="New York Token Exchange (NYTE) for Enterprise AI",
+        title="NY Token Exchange (NYTE) for Enterprise AI",
         description=(
             "Learn how the New York Token Exchange helps financial, legal, and enterprise "
             "teams compare AI models, pricing, privacy, and inference providers."
@@ -2915,7 +2922,7 @@ def _model_page(
     offer: LaunchOfferFacts | None = None,
 ) -> dict[str, object]:
     """Presentation data for the public model page: short name, hero stats,
-    provider rows with positive privacy badges and cost bars, the agent
+    provider rows with privacy badges and cost bars, the agent
     prompt, and the facts the About paragraph is built from."""
     short_name = _hero_model_name(model)
     # An orchestration's endpoint is its internal selector; the page lists
@@ -2951,16 +2958,11 @@ def _model_page(
     min_total = min(totals, default=0)
     rows: list[dict[str, object]] = []
     for row, total in zip(endpoints, totals, strict=True):
-        zdr = row["provider_zero_data_retention"] is True
-        confidential = (
-            zdr
-            and row["provider_confidential_compute"] is True
-            and row["provider_e2ee"] is True
-        )
+        tier = cast(int, row["privacy_tier"])
+        zdr = tier >= PRIVACY_TIER_ZERO_RETENTION
         cached = cast(list[int], row["cached_prompt_microdollars_per_million_tokens"])
         measured = cast(Mapping[str, object] | None, row["measured"]) or {}
-        ttft = measured.get("p50_ttft_ms")
-        throughput = measured.get("p50_tokens_per_second")
+        timing = route_timing(measured)
         prompt = cast(int, row["prompt_microdollars_per_million_tokens"])
         completion = cast(int, row["completion_microdollars_per_million_tokens"])
         rows.append(
@@ -2969,7 +2971,10 @@ def _model_page(
                 # Every row at the lowest total, unless all rows cost the same.
                 "cheapest": total == min_total and min_total != max_total,
                 "zdr": zdr,
-                "confidential": confidential,
+                "confidential": tier >= PRIVACY_TIER_CONFIDENTIAL,
+                "trusted": tier == PRIVACY_TIER_TRUSTED,
+                # No-store alone is not a ZDR commitment. Group it with Open.
+                "sort_privacy": tier if zdr else PRIVACY_TIER_STANDARD,
                 "input": (
                     _short_dollars(prompt, digits=3) if token_priced
                     else (media_price(model, [str(row["provider_slug"])]) or "Not published") if media
@@ -2987,19 +2992,11 @@ def _model_page(
                 "total": _short_dollars(total, digits=2),
                 "bar_pct": max(6, round(total * 100 / max_total)) if max_total > 0 else 0,
                 "sort_price": total,
-                # Measured p50s with at least two samples, as the row shows.
-                "sort_latency": (
-                    round(cast(float, ttft))
-                    if ttft is not None and cast(int, measured.get("ttft_sample_count") or 0) >= 2
-                    else None
-                ),
-                "sort_throughput": (
-                    round(cast(float, throughput), 1)
-                    if throughput is not None and cast(int, measured.get("throughput_sample_count") or 0) >= 2
-                    else None
-                ),
+                "timing": timing,
             }
         )
+    # Stable sort preserves the detail view's price/name order within each tier.
+    rows.sort(key=lambda row: cast(int, row["sort_privacy"]), reverse=True)
     zdr_count = sum(1 for row in rows if row["zdr"])
     confidential_names = [
         str(cast(dict[str, object], row["endpoint"])["provider"]) for row in rows if row["confidential"]
@@ -3075,8 +3072,6 @@ def _model_page(
         "launch_offer": _launch_offer_lede(offer) if offer is not None and token_priced else None,
         "funded": funded,
         "rows": rows,
-        "sort_speed": any(row["sort_throughput"] is not None for row in rows),
-        "sort_latency": any(row["sort_latency"] is not None for row in rows),
         "provider_logos": list(
             {
                 str(row["provider_slug"]): {"name": row["provider"], "logo_url": row["provider_logo_url"]}
@@ -3160,7 +3155,7 @@ def _provider_hero_figures(
     if provider.slug != "trustedrouter":
         if view.get("zero_data_retention_scope_label") == "All routes":
             figures.append(("Zero retention", "All routes"))
-        if view.get("confidential_inference_verified"):
+        if view.get("confidential_inference_verified") and not view.get("verified_route_model"):
             figures.append(("Verified", "Attested"))
     return figures
 
@@ -3402,6 +3397,7 @@ def _env() -> Environment:
     env.filters["provider_link_rel"] = provider_link_rel
     env.filters["seo_meta_description"] = seo_meta_description
     env.globals["provider_logo_url"] = provider_logo_url
+    env.globals["provider_page_slug"] = provider_page_slug
     env.globals["page_header_icon"] = page_header_icon
     env.globals["page_header_short_line"] = page_header_short_line
     env.globals["page_header_title_size"] = page_header_title_size
@@ -3739,6 +3735,8 @@ def _organization_node(settings: Settings) -> dict[str, object]:
     vulnerability" and "who do I email about an invoice" are different
     questions with different answers.
     """
+    from trusted_router.homepage import public_catalog_claim
+
     domain = settings.trusted_domain
     return {
         "@type": "Organization",
@@ -3759,7 +3757,7 @@ def _organization_node(settings: Settings) -> dict[str, object]:
         "duns": settings.legal_entity_duns,
         "description": (
             "An OpenAI-compatible AI router with an attested prompt path: one API "
-            "for 600+ models across many providers, with provider fallback, "
+            f"for {public_catalog_claim()} across many providers, with provider fallback, "
             "zero-retention routing, and a gateway whose running source commit and "
             "image digest can be verified."
         ),
@@ -3887,7 +3885,7 @@ def _catalog_evidence_item_list_node(
 
 
 def _provider_page_node(settings: Settings, provider: Provider) -> dict[str, object]:
-    page_url = f"https://{settings.trusted_domain}/providers/{provider.slug}"
+    page_url = f"https://{settings.trusted_domain}/providers/{provider_page_slug(provider.slug)}"
     organization: dict[str, object] = {
         "@type": "Organization",
         "name": provider.name,
@@ -4517,7 +4515,7 @@ def public_legal_html(settings: Settings) -> str:
             heading="Legal and procurement packet",
             description=(
                 "Review TrustedRouter's legal and procurement packet, operating entity, DPA, BAA, "
-                "subprocessors, security controls, and compliance readiness for sensitive workloads."
+                "subprocessors, security controls, and compliance readiness for confidential workloads."
             ),
             packet=packet,
             entity=legal_entity(settings),
@@ -4984,7 +4982,7 @@ _CATALOG_PRIVACY_OPTIONS: tuple[dict[str, str], ...] = (
     {
         "id": "trusted",
         "label": "Trusted",
-        "use": "For the most sensitive work.",
+        "use": "For confidential work with selected operators.",
         "detail": "Verified routes only from operators selected for physical security and reliability history.",
     },
     {
@@ -5544,6 +5542,8 @@ def public_providers_html(settings: Settings) -> str:
         for provider in providers_for_display()
         if provider.slug != "trustedrouter"
     ]
+    # Retain the catalog's pinned order within each group, including scoped routes.
+    providers.sort(key=lambda view: not view["confidential_inference_verified"])
     return (
         _env()
         .get_template("public/providers.html")
@@ -5630,9 +5630,12 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
     test_mode = settings.environment == "test"
     served_models = _provider_model_rows(provider_slug, test_mode=test_mode)
     measured = measured_for_provider(provider.slug, test_mode=test_mode)
-    provider_faq_items = _provider_faq_items(provider, model_count=len(served_models))
     hero_label, hero_pitch = _provider_hero(provider, len(served_models))
     provider_view = _provider_detail_view(provider, served_models=served_models)
+    provider_faq_items = _provider_faq_items(
+        provider, model_count=len(served_models),
+        verified_route_model=cast(str | None, provider_view["verified_route_model"]),
+    )
     pricing_example = None
     if provider_slug == "byteplus":
         # Quote a row priced per token on both sides. A zero price (a model
@@ -5651,7 +5654,7 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
         .get_template("public/provider_detail.html")
         .render(
             api_base_url=settings.api_base_url,
-            site_url=f"https://{settings.trusted_domain}/providers/{provider.slug}",
+            site_url=f"https://{settings.trusted_domain}/providers/{provider_page_slug(provider.slug)}",
             title=f"{provider.name} Models, Pricing & Privacy | TrustedRouter",
             heading=provider.name,
             hero_label=hero_label,
@@ -5676,7 +5679,7 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
                     (
                         ("Home", "/"),
                         ("Providers", "/providers"),
-                        (provider.name, f"/providers/{provider.slug}"),
+                        (provider.name, f"/providers/{provider_page_slug(provider.slug)}"),
                     ),
                 ),
                 _item_list_node(
@@ -5777,7 +5780,7 @@ def public_provider_performance_html(settings: Settings, provider_slug: str) -> 
     provider_row = measured.get("provider_row")
     sample_count = int(provider_row.get("sample_count") or 0) if provider_row else 0
     indexable = sample_count >= PROVIDER_PERFORMANCE_INDEX_MIN_SAMPLES
-    site_path = f"/providers/{provider.slug}/performance"
+    site_path = f"/providers/{provider_page_slug(provider.slug)}/performance"
     return (
         _env()
         .get_template("public/provider_performance.html")
@@ -5786,7 +5789,7 @@ def public_provider_performance_html(settings: Settings, provider_slug: str) -> 
             site_url=(
                 f"https://{settings.trusted_domain}{site_path}"
                 if indexable
-                else f"https://{settings.trusted_domain}/providers/{provider.slug}"
+                else f"https://{settings.trusted_domain}/providers/{provider_page_slug(provider.slug)}"
             ),
             robots_meta=None if indexable else "noindex,follow",
             title=f"{provider.name} Speed, Uptime and Throughput | TrustedRouter",
@@ -5810,7 +5813,7 @@ def public_provider_performance_html(settings: Settings, provider_slug: str) -> 
                     (
                         ("Home", "/"),
                         ("Providers", "/providers"),
-                        (provider.name, f"/providers/{provider.slug}"),
+                        (provider.name, f"/providers/{provider_page_slug(provider.slug)}"),
                         ("Performance", site_path),
                     ),
                 ),
@@ -6420,7 +6423,7 @@ def sitemap_core_xml(settings: Settings) -> str:
 def sitemap_providers_xml(settings: Settings) -> str:
     domain = settings.trusted_domain
     paths = [
-        (f"/providers/{provider.slug}", "weekly", "0.7") for provider in providers_for_display()
+        (f"/providers/{provider_page_slug(provider.slug)}", "weekly", "0.7") for provider in providers_for_display()
     ]
     paths.append(("/providers/featherless/models", "monthly", "0.6"))
     for provider in providers_for_display():
@@ -6430,7 +6433,7 @@ def sitemap_providers_xml(settings: Settings) -> str:
             provider_row
             and int(provider_row.get("sample_count") or 0) >= PROVIDER_PERFORMANCE_INDEX_MIN_SAMPLES
         ):
-            paths.append((f"/providers/{provider.slug}/performance", "daily", "0.7"))
+            paths.append((f"/providers/{provider_page_slug(provider.slug)}/performance", "daily", "0.7"))
     return _sitemap_urlset(domain, paths)
 
 
@@ -7535,10 +7538,32 @@ def _endpoint_provider_views(
     )
 
 
+def _verified_route_model(provider: Provider) -> str | None:
+    """A single verified endpoint is not an operator-wide endorsement."""
+    scoped = {"confidential-ai": CONFIDENTIAL_AI_MODEL, "phala": PHALA_QWEN_EMBED}
+    if provider.slug not in scoped:
+        return None
+    from trusted_router.gateway_confidential_routes import gateway_supports_floor
+
+    model = MODELS.get(scoped[provider.slug])
+    if not model or not is_publicly_listed(model) or is_listing_alias(model.id, MODELS):
+        return None
+    for endpoint in endpoints_for_model(model.id):
+        if (
+            endpoint.provider == provider.slug
+            and endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_CONFIDENTIAL)
+            and gateway_supports_floor(endpoint, (PRIVACY_TIER_CONFIDENTIAL,))
+        ):
+            return model.id
+    return None
+
+
 def _provider_view(provider: Provider) -> dict[str, object]:
     from trusted_router.managed_retention import provider_retention_notice
 
     routing_status = "active" if provider_is_routable(provider) else "blocked"
+    verified_route_model = _verified_route_model(provider)
+    route_kind = "embedding" if verified_route_model == PHALA_QWEN_EMBED else "text"
     confidential_verified = (
         provider.slug != "trustedrouter"
         and provider_confidential_inference(provider, prepaid=True)
@@ -7579,13 +7604,20 @@ def _provider_view(provider: Provider) -> dict[str, object]:
         ),
         "confidential_compute_label": _policy_label(provider.provider_confidential_compute),
         "provider_e2ee_label": _policy_label(provider.provider_e2ee),
-        "confidential_inference_verified": confidential_verified,
+        "verified_route_model": verified_route_model,
+        "confidential_inference_verified": confidential_verified or verified_route_model is not None,
         "trusted_provider": confidential_verified and provider.slug in TRUSTED_PROVIDER_SLUGS,
-        "confidential_inference_label": "Verified" if confidential_verified else "Not verified",
+        "confidential_inference_label": (
+            f"Verified on one managed {route_kind} route" if verified_route_model
+            else "Verified" if confidential_verified else "Not verified"
+        ),
         "policy": provider.provider_policy,
         "policy_url": provider.provider_policy_url,
-        "privacy_tier": _provider_privacy_tier(provider),
-        "detail_href": f"/providers/{provider.slug}",
+        "privacy_tier": (
+            f"Verified (managed {verified_route_model} {route_kind} only)" if verified_route_model
+            else _provider_privacy_tier(provider)
+        ),
+        "detail_href": f"/providers/{provider_page_slug(provider.slug)}",
     }
 
 
@@ -7614,6 +7646,7 @@ def _provider_faq_items(
     provider: Provider,
     *,
     model_count: int,
+    verified_route_model: str | None = None,
 ) -> tuple[tuple[str, str], ...]:
     if provider.slug == "trustedrouter":
         zdr_answer = (
@@ -7653,6 +7686,20 @@ def _provider_faq_items(
             "TrustedRouter's attestation verifies the gateway, not every downstream model "
             "provider. Check the selected provider's verified confidential inference status "
             "and require provider.min_privacy=confidential for the full provider path."
+        )
+    elif verified_route_model == PHALA_QWEN_EMBED:
+        e2ee_answer = (
+            f"Yes, only for the managed {PHALA_QWEN_EMBED} embedding route. "
+            "TrustedRouter checks the gateway and worker before sending input and verifies "
+            "the signed receipt before returning vectors. This does not cover Phala chat. "
+            "Set provider.min_privacy=confidential to require verified inference."
+        )
+    elif verified_route_model:
+        e2ee_answer = (
+            f"Yes, but only for the managed {verified_route_model} text route. "
+            f"TrustedRouter verifies {provider.name}'s attested compute and serving TLS "
+            "certificate before sending the request. This does not apply to other routes. "
+            "Set provider.min_privacy=confidential to require verified inference."
         )
     elif provider.provider_e2ee and provider.provider_confidential_compute:
         e2ee_answer = (
@@ -7776,7 +7823,7 @@ def _model_detail_view(
             {
                 "provider": ep_provider.name if ep_provider else endpoint.provider,
                 "provider_slug": endpoint.provider,
-                "provider_href": f"/providers/{endpoint.provider}",
+                "provider_href": f"/providers/{provider_page_slug(endpoint.provider)}",
                 "provider_logo_url": provider_logo_url(endpoint.provider),
                 "prompt_price": fetch_price_label() if model.id == FETCH_MODEL_ID else transcription.price_label if transcription else speech.non_token_price_label if speech and not speech.token_billed else _price(endpoint.prompt_price_microdollars_per_million_tokens, include_zero=model_kind(model) in ("image", "video")),
                 "cached_prompt_price": "Not applicable" if speech or transcription or model.id == FETCH_MODEL_ID else _cached_prompt_price_range((endpoint,)),
@@ -7792,6 +7839,7 @@ def _model_detail_view(
                     endpoint.model_id,
                 ),
                 "attested_gateway": ep_provider.attested_gateway if ep_provider else False,
+                "privacy_tier": endpoint_privacy_tier(endpoint) if ep_provider else PRIVACY_TIER_STANDARD,
                 "provider_zero_data_retention": (
                     endpoint_zero_data_retention(endpoint) if ep_provider else None
                 ),
@@ -7808,10 +7856,8 @@ def _model_detail_view(
                 "measured": measured_by_provider.get(endpoint.provider),
             }
         )
-    # Sort cheapest-first by total prompt+completion price; ties broken by
-    # provider name. This server order is the model page's default; its
-    # sort control (model-detail.js) can reorder the rows by measured
-    # throughput or latency.
+    # Keep shared endpoint data price-first. Only the comparison table
+    # groups these rows by privacy, using this order to break ties.
     endpoint_views.sort(
         key=lambda view: (
             cast(int, view["prompt_microdollars_per_million_tokens"])
@@ -8458,6 +8504,8 @@ def _model_faq_items(
         media_unit = {"image": "per image", "video": "per second of video"}.get(
             str(route_evidence.get("media_kind") or "")
         )
+        if count := IMAGE_JOB_COUNTS.get(model.id):
+            media_unit = f"per set of {count} images"
         media_lowest = route_evidence["lowest_prompt_price"]
         price_answer = (
             f"The current Credits price is {fetch_price_label()}. No token charge applies."

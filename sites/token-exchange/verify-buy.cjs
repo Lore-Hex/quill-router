@@ -65,7 +65,7 @@ async function localHtml(context) {
           }
         };
         await check(1);
-        assert.equal(await page.title(), 'Reserved tokens | New York Token Exchange');
+        assert.equal(await page.title(), 'Reserved tokens | NY Token Exchange');
         assert.equal(await page.locator('.buy-unit-list li').count(), 3);
         assert.equal(await page.locator('[data-step="1"] .buy-choice, [data-step="1"] .buy-grid').count(), 0);
         assert.equal(await page.locator('#buy-blocks').inputValue(), '1');

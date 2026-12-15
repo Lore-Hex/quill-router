@@ -43,16 +43,60 @@ for (const width of [360,1280]) {
  assert.equal(await page.locator('.n-ticker-set:visible').count(),1);
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,`still ticker fits at ${width}px`);
 }
+// The ticker and the daily index file. Each case loads the home page with its own series.json.
+{
+ // Price is the last day; the change compares it with the day seven before.
+ const week=(before,last)=>[1,1,before,1,1,1,1,1,1,last];
+ const file=(as_of,series)=>({as_of,unit:'USD per billion tokens',start:'2025-10-01',series});
+ const madeUp={ALL:week(1000,1500),AAA:week(2000,2000),A:week(100,90),B:week(50,50.02),C:week(20,18.6)};
+ // Reads the ticker on the page, or the one in the given HTML.
+ const snapshot=(tp,html)=>tp.evaluate(html=>{const el=(html?new DOMParser().parseFromString(html,'text/html'):document).querySelector('.n-ticker');
+  return {sets:[...el.querySelectorAll('.n-ticker-set')].map(s=>s.textContent),date:el.querySelector('time').dateTime,day:el.querySelector('time').textContent,moves:[...el.querySelectorAll('[data-change]')].map(e=>e.className)};},html||null);
+ // Loads the home page with this answer for the file, and waits until ticker.js has asked for it.
+ const load=async respond=>{
+  const tp=await browser.newPage({viewport:{width:1440,height:900}});let asked=0;
+  await tp.route('**/assets/token-index/series.json',r=>{asked++;return respond(r);});
+  const request=tp.waitForRequest('**/assets/token-index/series.json');
+  await tp.goto(base+'/');await request;await tp.waitForTimeout(300);
+  assert.equal(asked,1,'ticker.js asks for the index file once');
+  return tp;
+ };
+ const builtHtml=await (await page.request.get(base+'/')).text();
+ const built=await snapshot(page,builtHtml);
+
+ // A newer file: its figures show in every copy of the loop.
+ let tp=await load(r=>r.fulfill({json:file('2027-01-05',madeUp)}));
+ let now=await snapshot(tp);
+ assert.equal(now.date,'2027-01-05');assert.equal(now.day,'Jan 5');assert.equal(now.sets.length,4);
+ for (const text of now.sets) for (const part of ['$1,500 / 1B tokens +50.0% 7D','$2,000 0.0%','$90 -10.0%','$50 0.0%','$19 -7.0%']) assert(text.includes(part),`ticker copy shows ${part}`);
+ assert.deepEqual(now.moves.slice(0,5),['dn up','dn flat','dn down','dn flat','dn down']);
+ assert.equal(await tp.locator('.n-ticker-set').first().locator('[data-change="A"] .n-ticker-sr').textContent(),', down 10.0% over seven days');
+ await tp.close();
+
+ // The ticker keeps the figures it was built with when the file cannot be read, is no newer
+ // than the build, or carries a date that is not a real day.
+ for (const [why,respond] of [['unreadable',r=>r.abort()],['same day as the build',r=>r.fulfill({json:file(built.date,madeUp)})],
+   ['older than the build',r=>r.fulfill({json:file('2020-01-01',madeUp)})],['bad date',r=>r.fulfill({json:file('2099-13-01',madeUp)})],
+   ['one grade missing',r=>r.fulfill({json:file('2099-01-01',{...madeUp,C:[18]})})]]) {
+  tp=await load(respond);assert.deepEqual(await snapshot(tp),built,`ticker keeps its built figures: ${why}`);await tp.close();
+ }
+
+ // ticker.js formats figures the way index_ticker() does: a newer file holding the build's
+ // own prices and changes leaves every copy reading exactly as it was built.
+ const figures=await page.evaluate(html=>{const el=new DOMParser().parseFromString(html,'text/html').querySelector('.n-ticker-set');
+  return Object.fromEntries(['ALL','AAA','A','B','C'].map(code=>[code,[Number(el.querySelector(`[data-price="${code}"]`).textContent.replace(/[$,]/g,'')),parseFloat(el.querySelector(`[data-change="${code}"] [aria-hidden]`).textContent)]]));},builtHtml);
+ tp=await load(r=>r.fulfill({json:file('2099-01-01',Object.fromEntries(Object.entries(figures).map(([code,[price,change]])=>[code,week(price/(1+change/100),price)])))}));
+ now=await snapshot(tp);
+ assert.equal(now.day,'Jan 1');assert.deepEqual(now.sets,built.sets);assert.deepEqual(now.moves,built.moves);
+ await tp.close();
+}
 await page.emulateMedia({reducedMotion:'no-preference'});
 for (const width of [1440,390]) {
  await page.setViewportSize({width,height:844});
  const heroActions=page.locator('.hero .btns, .v3-hero .btns');
- assert.deepEqual(await heroActions.locator('a,button').allTextContents(),['Start free','Get the buyer deck']);
+ // One hero action, Start free, to TrustedRouter.
+ assert.deepEqual(await heroActions.locator('a,button').allTextContents(),['Start free']);
  assert.match(await heroActions.getByRole('link',{name:'Start free',exact:true}).getAttribute('href'),/^https:\/\/trustedrouter\.com\/console\/api-keys\?/);
- assert.equal(await heroActions.getByRole('button',{name:'Get the buyer deck',exact:true}).getAttribute('data-open'),'deck');
- // Both hero buttons are the same size.
- const sizes=await heroActions.locator('.btn').evaluateAll(els=>els.map(el=>Math.round(el.getBoundingClientRect().width)+'x'+Math.round(el.getBoundingClientRect().height)));
- assert.equal(sizes[0],sizes[1]);
  assert(await page.locator('header').getByRole('link',{name:'Start building',exact:true}).isVisible());
  // The body is the hero, the Band and the press quote beside the case study; nothing else.
  assert.deepEqual(await page.locator('main > section').evaluateAll(els=>els.map(el=>el.className)),['hero-home v3-hero','v3-social']);
@@ -65,10 +109,8 @@ for (const [name,href,cta] of heroLinks) {
  assert.match(await link.getAttribute('href'),href);
  await link.evaluate(el=>{el.addEventListener('click',e=>e.preventDefault(),{once:true});el.click();});
 }
-await page.locator('.v3-hero').getByRole('button',{name:'Get the buyer deck',exact:true}).click();assert(await page.locator('dialog').isVisible());await page.keyboard.press('Escape');
 await page.waitForTimeout(200);
 for (const [,,cta] of heroLinks) assert(events.some(e=>e.event==='nyte.cta_clicked'&&e.cta===cta&&e.position==='hero'),cta);
-assert(events.some(e=>e.event==='nyte.cta_clicked'&&e.cta==='buyer_deck'&&e.position==='hero'));
 await page.getByRole('button',{name:'Menu',exact:true}).click();
 await page.keyboard.press('Tab');assert.equal(await page.evaluate(()=>document.activeElement.getAttribute('href')),'/confidential');
 await page.keyboard.press('Escape');assert.equal(await page.evaluate(()=>document.activeElement.id),'menuBtn');
@@ -346,6 +388,7 @@ if(process.argv[2]){
    assert.equal(await cityPage.locator('.hdr .brand-by').innerText(),'by NYTE');
    assert.equal(await cityPage.locator('.buy-intro a, a[href*="manage-reservation"]').first().getAttribute('href'),'https://nytokenexchange.com/manage-reservation');
    assert.equal(await cityPage.evaluate(()=>document.documentElement.dataset.billedBy),'New York Token Exchange (NYTE)','city checkout names who bills the card');
+   assert.equal(await cityPage.title(),`Reserved tokens | ${market.name} · by NYTE`);
    assert.equal(await cityPage.locator('[data-exchange-name]').textContent(),`${market.name} · by NYTE`);
    assert.equal(await cityPage.locator('.market-links').count(),0,'shared pages list no other markets');
    assert.equal(await cityPage.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,`${slug} /buy fits at ${width}px`);

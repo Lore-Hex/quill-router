@@ -628,6 +628,11 @@ Touchpoints, in order:
    - `GATEWAY_PREPAID_PROVIDER_SLUGS` — add the slug
 2. Register a scheduled adapter in `scripts/pricing/refresh.py` and wire
    provider-specific inventory checks in `scripts/check_price_coverage.py`.
+   Prefer first-party API rates for each exact model, region and service
+   tier. Validate currency, billing units, cache and tier boundaries. Fetch
+   first-party published tables only for rates the API omits. Never let
+   HTML override a valid API price or mask conflicting or malformed API
+   data. Record the source on mixed-source routes and test both paths.
    Read all pages through the catalog fetcher. Check every supported model
    type against real rates and the matching serving API, including input-only
    billing where applicable. Test that an unseen ID can enter discovery
@@ -3239,7 +3244,8 @@ debited until someone returns them by hand.
     `auction_overload.announce_send_failed`,
     `auction_overload.announce_not_sent`,
     `auction_overload.announce_out_of_time`,
-    `auction_overload.announce_not_attempted` and
+    `auction_overload.announce_not_attempted`,
+    `auction_overload.announce_interrupted` and
     `auction_overload.announce_no_recipients`;
   - from the service: `auction.announce_failed` and
     `auction.announce_sweep_failed`.
@@ -3248,10 +3254,14 @@ debited until someone returns them by hand.
   minute's run tries again until the pause is a day old, except
   after `auction_overload.announce_no_recipients`, which is final. What is
   unsent then, tell the provider by hand: no line says that the day ended.
-  Three lines are not errors: `auction_tick.announced`,
+  Four lines are not errors: `auction_tick.announced`,
   `auction_overload.announce_stopped` (the offer was turned back on, so
-  nothing more is owed) and `auction_overload.announce_claim_lost` (another
-  process took the delivery over).
+  nothing more is owed), `auction_overload.announce_claim_lost` (another
+  process took the delivery over) and `auction.announce_sweep_retry` (the
+  server dropped the connection, for example during the database's weekly
+  maintenance, and a later sweep retries automatically; if the connection
+  dropped while an email was owed, `auction_overload.announce_interrupted` is
+  logged as an error too and pages).
 - **The oldest unapplied ledger instruction.** Nothing reports its age yet.
   Until something does: `"reached_end":false` minute after minute means the
   drain is not getting through the queue inside its budget.

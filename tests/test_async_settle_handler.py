@@ -962,26 +962,50 @@ def test_sync_fallback_does_not_impersonate_worker_lease(env):
     assert outbox.mark(auth.id, 'settle', done=True, lease_owner=claimed.lease_owner) == 'done'
 
 
-def test_sync_undecided_leased_intent_is_retryable_and_writes_no_row(env, monkeypatch, caplog):
-    # The shape of a sync settle whose fast-path terminal the front door
-    # answered `failed`: the frozen apply is undecided, nothing is durable
-    # (the sync path enqueues no row), so the answer is the retryable 503 and
-    # no log line may claim the intent was parked for the drain.
+@pytest.mark.parametrize(
+    ('outcome_kind', 'expected_reason', 'expected_frontdoor_failed'),
+    [
+        ('lease_recorded', 'lease_recorded', False),
+        ('undecided', 'finish_unconfirmed', False),
+        ('frontdoor_failed', 'finish_unconfirmed', True),
+    ],
+)
+def test_sync_undecided_leased_intent_is_retryable_and_writes_no_row(
+    env, monkeypatch, caplog, outcome_kind, expected_reason, expected_frontdoor_failed,
+):
+    # The shape of a sync settle whose fast-path terminal the front door has
+    # not decided: the frozen apply is undecided and no router outbox row is
+    # durable (the sync path enqueues no row, even when the fast path already
+    # acknowledged `recorded` for the lease to decide), so the answer is the
+    # retryable 503 and no log line may claim the intent was parked for the
+    # drain. Only a `recorded` answer yields `lease_recorded`; every other
+    # pending outcome stays `finish_unconfirmed`.
     from trusted_router.services import settle_outbox_apply as apply_mod
+
+    outcomes = {
+        'lease_recorded': apply_mod.LeaseRecordedOutcome(apply_mod.ApplyOutcome.PARK_LEASED_UNDECIDED),
+        'undecided': apply_mod.ApplyOutcome.PARK_LEASED_UNDECIDED,
+        'frontdoor_failed': apply_mod.FrontDoorFailedOutcome(apply_mod.ApplyOutcome.PARK_LEASED_UNDECIDED),
+    }
+    outcome = outcomes[outcome_kind]
+    assert outcome == apply_mod.ApplyOutcome.PARK_LEASED_UNDECIDED
+    assert isinstance(outcome, apply_mod.LeaseRecordedOutcome) is (outcome_kind == 'lease_recorded')
+    assert isinstance(outcome, apply_mod.FrontDoorFailedOutcome) is expected_frontdoor_failed
 
     body, auth, _ = prepare(env)
     real_apply = apply_mod.apply_frozen_settle
-    monkeypatch.setattr(apply_mod, 'apply_frozen_settle',
-                        lambda row: apply_mod.ApplyOutcome.PARK_LEASED_UNDECIDED)
-    caplog.set_level('WARNING', logger='trusted_router.services')
+    monkeypatch.setattr(apply_mod, 'apply_frozen_settle', lambda row: outcome)
+    caplog.set_level('INFO', logger='trusted_router.services')
     with pytest.raises(HTTPException) as raised:
         call(env, body, synchronous=True)
     assert raised.value.status_code == 503
     assert raised.value.headers == {'Retry-After': '1'}
     assert isinstance(raised.value, ExpectedHTTPException)
+    assert isinstance(raised.value, handler.SettleFrontDoorFailed) is expected_frontdoor_failed
     assert not env[1].settle_outbox
     messages = [r.getMessage() for r in caplog.records]
-    assert 'async_settle.unavailable reason=finish_unconfirmed' in messages
+    assert f'async_settle.unavailable reason={expected_reason}' in messages
+    assert f'metric=async_settle_unavailable reason={expected_reason} value=1' in messages
     assert not any('parked undecided leased intent' in m for m in messages)
     assert any(m.startswith('settle outbox did not park undecided leased intent: ')
                and f'authorization_id={auth.id} ' in m for m in messages)
@@ -992,6 +1016,81 @@ def test_sync_undecided_leased_intent_is_retryable_and_writes_no_row(env, monkey
     assert not env[1].settle_outbox
 
 
+@pytest.mark.parametrize('outcome_name', ['PARK_TYPED_UNAVAILABLE', 'ACTIVITY_PENDING', 'ERROR'])
+def test_sync_other_pending_outcomes_stay_finish_unconfirmed(env, monkeypatch, caplog, outcome_name):
+    from trusted_router.services import settle_outbox_apply as apply_mod
+
+    body, _, _ = prepare(env)
+    monkeypatch.setattr(apply_mod, 'apply_frozen_settle', lambda row: getattr(apply_mod.ApplyOutcome, outcome_name))
+    caplog.set_level('INFO', logger='trusted_router.services')
+    with pytest.raises(HTTPException) as raised:
+        call(env, body, synchronous=True)
+    assert raised.value.status_code == 503
+    assert raised.value.headers == {'Retry-After': '1'}
+    assert not isinstance(raised.value, handler.SettleFrontDoorFailed)
+    messages = [r.getMessage() for r in caplog.records]
+    assert 'async_settle.unavailable reason=finish_unconfirmed' in messages
+    assert 'metric=async_settle_unavailable reason=finish_unconfirmed value=1' in messages
+
+
+def test_sync_aged_or_other_leased_undecided_stays_finish_unconfirmed(env, monkeypatch, caplog):
+    from tests.test_fastpath_frontdoor import _Door, _transport
+    from trusted_router.routes.internal import gateway
+    from trusted_router.services import fastpath_frontdoor as fd
+    from trusted_router.services import settle_outbox_apply as apply_mod
+
+    _, db, _, cfg = env
+    cfg.fastpath_pilot_workspaces = 'ws-v1'
+    cfg.parse_fastpath_pilot()
+    cfg.async_settle_fastpath_overlap_workspaces = 'ws-v1'
+    cfg.parse_fastpath_overlap_workspaces()
+    body, auth, _ = prepare(env, authorize=LEASED)
+    door = _Door({'/v1/settle': {'Status': 'recorded', 'Kind': '', 'Charge': 0, 'Outcome': '',
+                                 'Cost': 0, 'CostKnown': False}})
+    client = fd.FrontDoorClient(lambda _budget: ('10.0.0.1:8080',), timeout_seconds=1.5,
+                                clock=lambda: 0.0, transport=_transport({'10.0.0.1:8080': door}))
+    monkeypatch.setattr(gateway, '_fastpath_front_door', lambda _s: client)
+
+    # Fresh recorded answer -> lease_recorded.
+    caplog.set_level('INFO', logger='trusted_router.services')
+    with pytest.raises(HTTPException) as fresh:
+        call(env, body, synchronous=True)
+    assert fresh.value.status_code == 503
+    assert 'async_settle.unavailable reason=lease_recorded' in [r.getMessage() for r in caplog.records]
+
+    # Other undecided front-door answers (lost to sibling kind, explicit
+    # pending, closed with pending or empty outcome) stay finish_unconfirmed.
+    for answer in (
+        {'Status': 'won', 'Kind': 'refund', 'Charge': 0, 'Outcome': '', 'Cost': 0, 'CostKnown': False},
+        {'Status': 'pending', 'Kind': '', 'Charge': 0, 'Outcome': '', 'Cost': 0, 'CostKnown': False},
+        {'Status': 'settled', 'Kind': '', 'Charge': 0, 'Outcome': 'pending', 'Cost': 0, 'CostKnown': False},
+        {'Status': 'settled', 'Kind': '', 'Charge': 0, 'Outcome': '', 'Cost': 0, 'CostKnown': False},
+    ):
+        door.answers['/v1/settle'] = answer
+        caplog.clear()
+        with pytest.raises(HTTPException) as other:
+            call(env, body, synchronous=True)
+        assert other.value.status_code == 503
+        assert 'async_settle.unavailable reason=finish_unconfirmed' in [r.getMessage() for r in caplog.records]
+
+    # An aged existing outbox row (> 3h) returns ApplyOutcome.ERROR, not
+    # LeaseRecordedOutcome, so finish keeps reporting finish_unconfirmed.
+    assert call(env, body).status_code == 202
+    db.settle_outbox[(auth.id, 'settle')]['created_at'] = '2020-01-01T00:00:00Z'
+    door.answers['/v1/settle'] = {'Status': 'recorded', 'Kind': '', 'Charge': 0, 'Outcome': '',
+                                  'Cost': 0, 'CostKnown': False}
+    row = _outbox(env[0]).get(auth.id, 'settle')
+    assert row is not None
+    aged_outcome = apply_mod.apply_frozen_settle(row)
+    assert aged_outcome == apply_mod.ApplyOutcome.ERROR
+    assert not isinstance(aged_outcome, apply_mod.LeaseRecordedOutcome)
+    caplog.clear()
+    with pytest.raises(HTTPException) as aged:
+        call(env, body, synchronous=True)
+    assert aged.value.status_code == 503
+    assert 'async_settle.unavailable reason=finish_unconfirmed' in [r.getMessage() for r in caplog.records]
+
+
 @pytest.mark.parametrize(
     ('scenario', 'route_kind', 'expected_marked'),
     [
@@ -999,6 +1098,7 @@ def test_sync_undecided_leased_intent_is_retryable_and_writes_no_row(env, monkey
         ('frontdoor_failed_no_trace', 'settle', False),
         ('frontdoor_invalid', 'settle', False),
         ('frontdoor_recorded', 'settle', False),
+        ('frontdoor_recorded', 'refund', False),
         ('no_client', 'settle', False),
         ('unreachable', 'settle', False),
         ('frontdoor_failed', 'refund', False),
@@ -1089,6 +1189,7 @@ def test_frontdoor_outcomes_mark_only_failed_settle_503(
     assert resp.headers.get('Retry-After') == '1'
     # async_settle.unavailable keeps its baseline form without a trace.
     expected_reason = {
+        'frontdoor_recorded': 'lease_recorded',
         'enqueue_type_error': 'enqueue_unconfirmed',
         'transient_store_error': 'transient_store_error',
         'route_deadline': 'route_deadline',

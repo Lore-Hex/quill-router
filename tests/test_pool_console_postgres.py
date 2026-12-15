@@ -26,6 +26,9 @@ from trusted_router.token_auction.service import (
     reset_auction_service_for_tests,
 )
 
+# Pool's money path with made-up sellers: see pool_sells_any_model in tests/conftest.py.
+pytestmark = pytest.mark.usefixtures("pool_sells_any_model")
+
 
 @pytest.fixture()
 def pg_pool_console_env() -> Iterator[tuple[Settings, str]]:

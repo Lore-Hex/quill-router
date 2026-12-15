@@ -6,9 +6,14 @@ own per-workload rules.
 """
 
 _GCP = frozenset({"us-central1", "us-east4", "us-west1", "europe-west4"})
-PROVIDER_REGIONS = dict.fromkeys(("doubleword", "juice", "lyber"), _GCP)
+PROVIDER_REGIONS = dict.fromkeys(
+    ("doubleword", "juice", "lyber", "particle", "primalabs", "liquid", "sail-research"), _GCP,
+)
 PROVIDER_REGIONS["confidential-ai"] = frozenset()
 _GCP_ROUTES = {
+    ("atlas-cloud", "midjourney/niji-8"),
+    ("atlas-cloud", "midjourney/v8.1"),
+    ("atlas-cloud", "midjourney/v8.2"),
     ("alibaba", "qwen/qwen-image-2.1-pro"),
     ("alibaba", "qwen/qwen-image-2.1-turbo"),
     ("alibaba", "qwen/qwen-image-3"),
@@ -42,7 +47,30 @@ _GCP_ROUTES = {
     ("deepinfra", "qwen/qwen3-asr-1.7b"),
     ("deepinfra", "qwen/qwen3-reranker-0.6b"),
     ("deepinfra", "qwen/qwen3-reranker-8b"),
+    ("deepinfra", "qwen/qwen3-reranker-4b"),
+    ("deepinfra", "nvidia/nemotron-3.5-rerank-8b-bf16"),
+    ("deepinfra", "nvidia/llama-nemotron-rerank-vl-1b-v2"),
+    ("fal", "black-forest-labs/flux-1-dev"),
+    ("fal", "black-forest-labs/flux-2-dev"),
+    ("fal", "black-forest-labs/flux-1-krea-dev"),
+    ("fal", "krea/krea-3"),
+    ("fal", "qwen/qwen-image"),
+    ("fal", "qwen/qwen-image-2512"),
+    ("fal", "tongyi-mai/z-image-turbo"),
+    ("fal", "fal/flux-2-flash"),
+    ("fal", "fal/flux-2-turbo"),
+    ("fal", "krea/krea-2-turbo"),
+    ("fal", "black-forest-labs/flux-2-klein-4b-base"),
+    ("fal", "black-forest-labs/flux-2-klein-9b-base"),
+    ("fal", "fal/flux-1-srpo"),
+    ("fal", "ideogram/ideogram-v4"),
+    ("fal", "ideogram/ideogram-v4-fast"),
+    ("fal", "ideogram/ideogram-v4-instant"),
+    ("fal", "tongyi-mai/z-image-turbo-tiling"),
     ("deepinfra", "sesame/csm-1b"),
+    ("deepinfra", "inworld-ai/realtime-tts-2"),
+    ("deepinfra", "resembleai/chatterbox-turbo"),
+    ("deepinfra", "nace-ai/drex-max-v2"),
     ("elevenlabs", "elevenlabs/eleven-flash-v2"),
     ("elevenlabs", "elevenlabs/eleven-v3-conversational"),
     ("elevenlabs", "elevenlabs/eleven-v4"),
@@ -83,6 +111,7 @@ _GCP_ROUTES = {
     ("openai", "openai/gpt-image-2.6-sunburst"),
     ("openai", "openai/gpt-transcribe"),
     ("perceptron-inc", "perceptron/perceptron-mk1.5"),
+    ("phala", "qwen/qwen3-embedding-8b-phala"),
     ("recraft", "recraft/recraft-v4.1-flash-v2"),
     ("regolo", "cloudflare/clef-flash"),
     ("scaledown", "scaledown/toolcall"),

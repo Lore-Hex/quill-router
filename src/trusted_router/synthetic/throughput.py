@@ -8,6 +8,7 @@ import time
 from collections import defaultdict
 from collections.abc import Callable
 from functools import lru_cache
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +61,10 @@ THROUGHPUT_ALL_HOSTS_MODELS = (
     "z-ai/glm-5.4",
     "minimax/minimax-m4",
 )
+# The live sweep does not use the optional hot tier. Include its reviewed
+# comparisons in the regular sweep without buying extra turns for them.
+THROUGHPUT_COMPARISON_MODELS = tuple(dict.fromkeys((*THROUGHPUT_ALL_HOSTS_MODELS, *THROUGHPUT_ANCHOR_MODELS)))
+
 # Reviewed catalog slugs. Groq has no current catalog manifest/callable route.
 # Current measured top-ten providers are included independently below.
 THROUGHPUT_FAST_PROVIDERS = ("cerebras", "sambanova")
@@ -86,7 +91,12 @@ def _text_routes() -> dict[str, list[str]]:
 
     # A text benchmark must not trigger an image, decision or task API.
     pool: dict[str, list[str]] = {}
-    for provider, models in rotation_candidates(include_task_input=False).items():
+    # Only the sustained benchmark gets the additional reviewed Featherless
+    # comparisons. Do not expand uptime probes or unserved-route price holds.
+    candidates = rotation_candidates(
+        include_task_input=False, extra_featherless_models=frozenset(THROUGHPUT_COMPARISON_MODELS),
+    )
+    for provider, models in candidates.items():
         for model in models:
             item = MODELS.get(model)
             if (item and offers_chat(item) and not item.hidden_public_metadata
@@ -140,6 +150,16 @@ def throughput_candidates(*, limit: int | None = THROUGHPUT_SWEEP_LIMIT) -> list
         if route[1] not in covered:
             selected.append(route)
             covered.add(route[1])
+
+    # Protect comparisons before generic alias-ranked repeats. Interleave
+    # additional hosts so one large family cannot consume all remaining slots.
+    taken = set(selected)
+    comparisons: dict[str, list[tuple[str, str]]] = {m: [] for m in THROUGHPUT_COMPARISON_MODELS}
+    for route in ordered:
+        if route[1] in comparisons and route not in taken:
+            comparisons[route[1]].append(route)
+    for layer in zip_longest(*comparisons.values()):
+        selected.extend(route for route in layer if route is not None)
     return list(dict.fromkeys([*selected, *ordered]))[:limit]
 
 

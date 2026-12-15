@@ -1,5 +1,6 @@
 """Pinned provider contract identifiers shared by runtime and refresh code."""
 
+DEEPSEEK_FLASH_1214 = "deepseek/deepseek-v4.1-flash-1214"
 MAPLE_MODEL_ID = "dealignai/deepseek-v4.1-flash-1017-uncensored"
 MAPLE_NATIVE_ID = "deepseek-v4-1-flash-1017-uncensored"
 MAPLE_ERGO_MODEL_ID = "amazon/ergo"
@@ -312,7 +313,8 @@ BASETEN_SYSTEMONE_MODEL_IDS: frozenset[str] = frozenset({
 # to a fleet before it can serve these. Older gateways send hosted decisions to
 # /evaluate, which Baseten does not serve.
 BASETEN_SYSTEMONE_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-DREX_DECISIONS = frozenset({"nace-ai/drex-max", "nace-ai/drex-max-finance"})
+DREX_MAX_V2 = "nace-ai/drex-max-v2"
+DREX_DECISIONS = frozenset({"nace-ai/drex-max", "nace-ai/drex-max-finance", DREX_MAX_V2})
 SOLAR_DECISIONS = frozenset({"upstage/solar-decide", "upstage/solar-decide-flash"})
 KEV_DECISION = "jaredpalmer/kev-4b"
 KEV_NATIVE = "Kev-4B"
@@ -335,6 +337,8 @@ DEEPINFRA_TTS_NATIVE = {
     "hexgrad/kokoro-82m": "hexgrad/Kokoro-82M",
     "canopylabs/orpheus-3b-0.1-ft": "canopylabs/orpheus-3b-0.1-ft",
     "sesame/csm-1b": "sesame/csm-1b",
+    "resembleai/chatterbox-turbo": "ResembleAI/chatterbox-turbo",
+    "inworld-ai/realtime-tts-2": "inworld-ai/realtime-tts-2",
 }
 DEEPINFRA_ADDITIONAL_AUDIO = frozenset({
     *DEEPINFRA_TTS_NATIVE, "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b",
@@ -364,8 +368,35 @@ GCP_METERED_ASR_ROUTES = frozenset({
     ("fish-audio", "fish-audio/transcribe-2-pro"), ("grok", "x-ai/grok-stt-2.0"),
     ("meta", "meta/muse-voice-transcribe-1.0"), ("google-ai-studio", "google/gemini-3.5-transcribe"),
 })
+FAL_SQUARE_IMAGES = {
+    # Public ID: (exact endpoint, name, measured billable units at 1K, base USD micros).
+    "black-forest-labs/flux-1-dev": ("fal-ai/flux/dev", "FLUX.1 Dev", "1", 25_000),
+    "black-forest-labs/flux-2-dev": ("fal-ai/flux-2", "FLUX.2 Dev", "1", 12_000),
+    "black-forest-labs/flux-1-krea-dev": ("fal-ai/flux/krea", "FLUX.1 Krea Dev", "1", 25_000),
+    "krea/krea-3": ("krea/v3/text-to-image", "Krea 3", "1.2", 30_000),
+    "qwen/qwen-image": ("fal-ai/qwen-image", "Qwen Image", "1", 20_000),
+    "qwen/qwen-image-2512": ("fal-ai/qwen-image-2512", "Qwen Image 2512", "1", 20_000),
+    "tongyi-mai/z-image-turbo": ("fal-ai/z-image/turbo", "Z-Image Turbo", "1", 5_000),
+    "fal/flux-2-flash": ("fal-ai/flux-2/flash", "FLUX.2 Flash", "1", 5_000),
+    "fal/flux-2-turbo": ("fal-ai/flux-2/turbo", "FLUX.2 Turbo", "1", 8_000),
+    "krea/krea-2-turbo": ("fal-ai/krea-2/turbo", "Krea 2 Turbo", "1", 8_000),
+    "black-forest-labs/flux-2-klein-4b-base": ("fal-ai/flux-2/klein/4b/base", "FLUX.2 Klein 4B Base", "1", 9_000),
+    "black-forest-labs/flux-2-klein-9b-base": ("fal-ai/flux-2/klein/9b/base", "FLUX.2 Klein 9B Base", "1", 11_000),
+    "fal/flux-1-srpo": ("fal-ai/flux-1/srpo", "FLUX.1 SRPO Dev", "1", 25_000),
+    "ideogram/ideogram-v4": ("ideogram/v4", "Ideogram V4", "1.5", 15_000),
+    "ideogram/ideogram-v4-fast": ("ideogram/v4/fast", "Ideogram V4 Fast", "1.5", 10_500),
+    "ideogram/ideogram-v4-instant": ("ideogram/v4/instant", "Ideogram V4 Instant", "1.5", 7_500),
+    "tongyi-mai/z-image-turbo-tiling": ("fal-ai/z-image/turbo/tiling", "Z-Image Turbo Tiling", "1", 20_000),
+}
+DEEPINFRA_RERANK_ADDITIONS = {
+    "qwen/qwen3-reranker-4b": "Qwen/Qwen3-Reranker-4B",
+    "nvidia/nemotron-3.5-rerank-8b-bf16": "nvidia/Nemotron-3.5-Rerank-8B-BF16",
+    "nvidia/llama-nemotron-rerank-vl-1b-v2": "nvidia/llama-nemotron-rerank-vl-1b-v2",
+}
 # QCP #1044 runs these exact new or repaired native routes on GCP only.
 QCP_1044_GCP_ROUTES = frozenset({
+    *(("fal", mid) for mid in FAL_SQUARE_IMAGES),
+    *(("deepinfra", mid) for mid in DEEPINFRA_RERANK_ADDITIONS),
     *(("cohere", "cohere/" + native) for native in COHERE_COMMAND_NATIVE),
     ("deepinfra", "qwen/qwen3-reranker-0.6b"),
     ("elevenlabs", "elevenlabs/eleven-v4"),
@@ -402,17 +433,27 @@ MISTRAL_TYPED_MODELS = frozenset({
 })
 TINFOIL_INKLING_SMALL = "thinkingmachines/inkling-2-small"
 TINFOIL_QWEN_EMBED_TEXT = "qwen/qwen3-embedding-0.6b-tinfoil"
-# Lyber requires both the new gateway adapter and a cloud-local credential.
+PHALA_QWEN_NATIVE = "qwen/qwen3-embedding-8b"
+PHALA_QWEN_EMBED = PHALA_QWEN_NATIVE + "-phala"
+# Require the actual gateway origin, not the authorizer's default region.
+# Sail's replacement key is provisioned on GCP only. Nitro's sealed bundle
+# has the rejected key and Azure's bundle has no Sail entry (QUILL-ROUTER-NM).
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
     slug: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-    for slug in ("lyber", "juice", "doubleword")
+    for slug in ("lyber", "juice", "doubleword", "particle", "primalabs", "liquid", "sail-research")
 }
 # No discovered sibling inherits the attested gateway contract.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER["confidential-ai"] = frozenset()
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
 OPENAI_IMAGE_26 = ("openai/gpt-image-2.6-flare", "openai/gpt-image-2.6-sunburst")
+ATLAS_IMAGES = {
+    f"midjourney/{version}": f"midjourney/{version}/text-to-image"
+    for version in ("niji-8", "v8.1", "v8.2")
+}
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
+    **{("atlas-cloud", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for model in ATLAS_IMAGES},
     ("confidential-ai", CONFIDENTIAL_AI_MODEL): qualified_gateway_origin_names(frozenset({
         "us-central1", "us-east4", "europe-west4", "us-west1",
         "aws-eu-west-1", "aws-eu-west-3", "azure-uaenorth", "azure-australiaeast",
@@ -449,6 +490,7 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     # QCP #1092 admits Tinfoil's Qwen3 embedding identity; only the GCP fleet
     # runs it until the AWS/Azure gateways are rolled.
     ("tinfoil", TINFOIL_QWEN_EMBED_TEXT): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    ("phala", PHALA_QWEN_EMBED): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     # Publish only after the normal QCP #968 rollout completes on these fleets.
     ("scaledown", "scaledown/toolcall"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     ("cloudflare-workers-ai", "cloudflare/clairic"): CLAIRIC_GATEWAY_REGIONS,

@@ -119,6 +119,15 @@ assert hashlib.sha256(_MULTI_REGISTRATION).hexdigest() == "883c779e0607ae3831325
 )
 _PRIVATE_IDENTITIES.add((*_managed_identity, "Credits"))
 
+# Separate GCP embedding-only registry, not an auction/chat route.
+_PHALA_REGISTRATION = (FROZEN.parent / "phala_multi_dd08b893.go.txt").read_bytes()
+assert hashlib.sha256(_PHALA_REGISTRATION).hexdigest() == "dd08b893f5ab3472eb67c20649f1315b8f7eebdb0eb0fceba62dce8eceead8f6"
+(_phala_identity,) = re.findall(
+    r'confidentialEmbeddingRoutes\[\[3\]string\{"([^"]+)", "([^"]+)", "([^"]+)"\}\] = false',
+    _PHALA_REGISTRATION.decode(),
+)
+_PRIVATE_IDENTITIES.add((*_phala_identity, "Credits"))
+
 
 def test_router_admission_table_matches_the_pinned_gateway() -> None:
     from trusted_router.gateway_confidential_routes import _GATEWAY_ROUTES
@@ -631,8 +640,16 @@ def test_doubleword_zdr_requires_a_qualified_origin(monkeypatch, caplog, tmp_pat
 
 @pytest.mark.parametrize("region,expected", [(None, 400), ("eu-west-1", 400), ("us-central1", 200)])
 def test_lyber_ergo_requires_a_qualified_origin(monkeypatch, caplog, tmp_path, region, expected):
-    serve_committed_route(monkeypatch, tmp_path, "lyber/ergo-abliterated@lyber/prepaid")
-    case = {"model": "lyber/ergo-abliterated", "route_type": "chat.completions", "region": region,
+    # Exercise origin qualification against the last priced offer. A refresh
+    # can withhold Ergo entirely when Lyber's two billing policies conflict.
+    model = "lyber/ergo-abliterated"
+    serve_manifest_rows(monkeypatch, tmp_path, "lyber", [{
+        "id": model, "upstream_id": "ergo-abliterated", "model_type": "chat", "routable": True,
+        "context_length": 1048576, "max_output_tokens": 524288, "endpoints": ["chat/completions"],
+        "input_modalities": ["text"], "output_modalities": ["text"], "supported_sampling_parameters": ["max_tokens"],
+        "input_token_price_per_m": 1100000, "output_token_price_per_m": 3330000, "cached_input_token_price_per_m": 330000,
+    }])
+    case = {"model": model, "route_type": "chat.completions", "region": region,
             "provider": {"only": ["lyber"], "allow_fallbacks": False, "usage": "credits"}}
     assert _compare([case], "memory", monkeypatch, caplog) == {expected: 1}
 

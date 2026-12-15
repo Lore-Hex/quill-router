@@ -26,6 +26,18 @@ AZURE_SPIKE_TARGET = "x-ai/grok-4.20-reasoning"
 
 
 @pytest.mark.parametrize(("route", "dimension", "old", "new"), [
+    ("deepseek/deepseek-v4.1-flash [engy:engy:deepseek-v4.1-flash]", "prompt", "3e-8", "6e-8"),
+    ("deepseek/deepseek-v4.1-flash [engy:engy:deepseek-v4.1-flash]", "completion", "1.2e-7", "2.4e-7"),
+    ("deepseek/deepseek-v4.1-flash-1017 [engy:engy:deepseek-v4.1-flash-1017]", "prompt", "3e-8", "6e-8"),
+    ("deepseek/deepseek-v4.1-flash-1017 [engy:engy:deepseek-v4.1-flash-1017]", "completion", "1.2e-7", "2.4e-7"),
+    ("xiaomi/mimo-v2.6-flash-rl [makora:makora:XiaomiMiMo/MiMo-V2.6-Flash-RL]",
+     "prompt", "1.4e-7", "3e-7"),
+    ("xiaomi/mimo-v2.6-flash-rl [makora:makora:XiaomiMiMo/MiMo-V2.6-Flash-RL] cached-input",
+     "prompt", "3e-9", "5e-8"),
+    ("coder3101/gemma-4-31b-it-heretic [chutes:chutes:coder3101/gemma-4-31B-it-heretic-TEE]",
+     "completion", "3.7e-7", "1.2e-6"),
+    ("orcarouter/qwen3.8-27b-uncensored [chutes:chutes:orcarouter/Qwen3.8-27B-Uncensored-TEE] cached-input",
+     "prompt", "3.9e-9", "3e-8"),
     ("sakana-ai/sakana-namazu-v1.0 [sakana:sakana:sakana-namazu-v1.0]", "prompt", "9.5e-7", "1.9e-6"),
     ("sakana-ai/sakana-namazu-v1.0 [sakana:sakana:sakana-namazu-v1.0] cached-input",
      "prompt", "1.5e-7", "3e-7"),

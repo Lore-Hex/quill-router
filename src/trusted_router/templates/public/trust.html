@@ -30,7 +30,7 @@
     </section>
     {% if release_metadata_status == "stale" %}
     <section class="panel warn trust-notice"><h2>Release record temporarily stale</h2>
-      <p>This page is showing the last validated gateway release record and returns HTTP 503. Verify the canonical trust record before sending sensitive data.</p></section>
+      <p>This page is showing the last validated gateway release record and returns HTTP 503. Verify the canonical trust record before sending confidential data.</p></section>
     {% elif release_metadata_status == "unavailable" %}
     <section class="panel warn trust-notice"><h2>Live release record unavailable</h2>
       <p>This page cannot currently verify the running gateway digest and returns HTTP 503. Do not rely on an older embedded digest.</p></section>

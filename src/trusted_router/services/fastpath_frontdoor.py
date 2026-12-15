@@ -26,6 +26,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -98,14 +99,25 @@ DECIDED = "decided"
 PENDING = "pending"
 UNSERVED = "unserved"
 
+# A lease ID is 16 random bytes encoded with unpadded base64url: 22 ASCII
+# characters (fastpath/internal/store/ids.go, isID).
+LEASE_ID_LENGTH = 22
+_LEASE_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{22}\Z")
+
+
+def is_valid_lease_id(value: Any) -> bool:
+    """True when value is a string of the lease id's exact form and length."""
+    return type(value) is str and bool(_LEASE_ID_RE.match(value))
+
 
 @dataclass(frozen=True)
 class Admitted:
     """An admitted authorize: the sealed envelope its terminal must carry,
-    and the hold's end of life."""
+    the hold's end of life, and the lease id when the front door sent one."""
 
     envelope: str
     end_of_life: datetime
+    lease_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -148,6 +160,19 @@ class Disposition:
 class FrontDoorUnavailable(RuntimeError):
     """No front door answered a terminal. The caller keeps the terminal for
     a retry; a terminal is never dropped."""
+
+
+class MalformedLeaseId(RuntimeError):
+    """The front door answered `admitted` with a present but malformed `Lease`.
+
+    Carries the admission's envelope and end of life so the caller can release
+    the hold and answer 503 instead of writing an unguarded row with NULL
+    lease_id.
+    """
+
+    def __init__(self, *, envelope: str, end_of_life: datetime) -> None:
+        super().__init__("fastpath authorize admitted with a malformed lease id")
+        self.admitted = Admitted(envelope=envelope, end_of_life=end_of_life)
 
 
 @dataclass
@@ -335,6 +360,7 @@ class FrontDoorClient:
         self._breakers: dict[str, _Breaker] = {}
         self._turn = 0
         self._lock = threading.Lock()
+        self.malformed_lease_ids = 0
         # The whole call, the membership read included, runs on a thread of
         # its own so the caller's wait is bounded by the budget whatever the
         # SDK or the socket do; a call left behind ends on its own timeouts.
@@ -353,9 +379,19 @@ class FrontDoorClient:
         self, *, workspace_id: str, request: str, estimate: int, stream: bool, boot: bytes, ceiling: int = 0,
     ) -> Admitted | None:
         """An admission under a lease, or None: today's path. None covers
-        `off`, `busy`, `invalid`, a front door that failed, and no front door
-        at all; the reason is logged, never raised, since a request must not
-        fail for a fast path that is not there.
+        `off`, `busy`, `invalid`, a front door that failed, no front door at
+        all, and an `admitted` answer missing a usable `Envelope` or
+        `EndOfLife`; those reasons are logged, never raised, since a request
+        must not fail for a fast path that is not there.
+
+        Once `Envelope` and `EndOfLife` are valid, an absent `Lease` returns
+        an ``Admitted`` with ``lease_id=None`` (an older front door), while a
+        present but malformed `Lease` increments ``malformed_lease_ids``,
+        logs a warning, and raises ``MalformedLeaseId`` carrying the envelope
+        and end of life so the caller can release the hold and refuse rather
+        than write an unguarded row. Invalid-envelope or end-of-life fallback
+        takes precedence over ``MalformedLeaseId``: if either is missing or
+        unusable, the method returns None without inspecting `Lease`.
 
         ``ceiling`` is a stream's spend ceiling above its hold
         (``stream_ceiling``), sent as ``Ceiling`` only when set, so an
@@ -388,7 +424,17 @@ class FrontDoorClient:
         if not isinstance(envelope, str) or not envelope or end_of_life is None:
             logger.warning("fastpath authorize admitted without an envelope or end of life")
             return None
-        return Admitted(envelope=envelope, end_of_life=end_of_life)
+        lease_id: str | None = None
+        if "Lease" in answer:
+            raw_lease = answer["Lease"]
+            if is_valid_lease_id(raw_lease):
+                lease_id = raw_lease
+            else:
+                with self._lock:
+                    self.malformed_lease_ids += 1
+                logger.warning("fastpath authorize admitted with a malformed lease id workspace=%s", workspace_id)
+                raise MalformedLeaseId(envelope=envelope, end_of_life=end_of_life)
+        return Admitted(envelope=envelope, end_of_life=end_of_life, lease_id=lease_id)
 
     # -- terminals --------------------------------------------------------
 

@@ -160,7 +160,8 @@ def test_china_page_shows_a_chinese_model_with_its_us_operated_routes(
         for operator in model["highlight_operators"]:
             slug = str(operator["slug"])
             assert PROVIDERS[slug].provider_headquarters_country == PROVIDER_JURISDICTION_US
-            assert f'href="/providers/{slug}"' in response.text, (model["id"], slug)
+            page = "coreweave" if slug == "wandb" else slug
+            assert f'href="/providers/{page}"' in response.text, (model["id"], slug)
             # The same weights, served by a company registered outside China.
             assert any(
                 endpoint.provider == slug for endpoint in endpoints_for_model(str(model["id"]))

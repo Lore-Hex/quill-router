@@ -105,7 +105,6 @@ PENDING = {
     "perceptron",
     "modal",
     "riverflow",
-    "liquid",
 }
 MODULES = (
     upstage,
@@ -124,6 +123,8 @@ MODULES = (
 
 
 def test_wave3_ready_and_pending_providers_are_fail_closed() -> None:
+    assert "liquid" in GATEWAY_PREPAID_PROVIDER_SLUGS
+    assert PROVIDERS["liquid"].supports_prepaid and not PROVIDERS["liquid"].supports_byok
     assert IMPLEMENTED <= GATEWAY_PREPAID_PROVIDER_SLUGS
     assert PENDING.isdisjoint(GATEWAY_PREPAID_PROVIDER_SLUGS)
     for slug in IMPLEMENTED:
@@ -360,6 +361,22 @@ def test_reka_uses_model_api_rates_without_the_retired_html_table(
         100_000, 100_000, prompt_cached_micro_per_m=0,
     )
     assert result.fetched_url == reka.URL
+
+
+def test_sail_requires_a_gateway_with_the_rotated_credential(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.fixture_routes import serve_on_fixture_route
+    from trusted_router.provider_contracts import provider_model_available_from_gateway_region
+    from trusted_router.routing_snapshot import _gateway_regions
+
+    endpoint = serve_on_fixture_route(monkeypatch, "moonshotai/kimi-k3", "sail-research", author="moonshotai")
+    rule = _gateway_regions(endpoint)
+    assert rule.requires_explicit_origin
+    assert rule.only == ("europe-west4", "us-central1", "us-east4", "us-west1")
+    for region in ("", "unknown", "eu-west-1", "eu-west-3", "aws-eu-west-1", "aws-eu-west-3",
+                   "uaenorth", "australiaeast", "azure-uaenorth", "azure-australiaeast", *rule.only):
+        assert provider_model_available_from_gateway_region(
+            endpoint.provider, endpoint.model_id, region,
+        ) == (region in rule.only)
 
 
 def test_sail_parser_uses_asap_not_discounted_completion_windows() -> None:

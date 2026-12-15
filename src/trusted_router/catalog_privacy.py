@@ -29,7 +29,10 @@ from trusted_router.catalog_data import (
     Provider,
     model_vendor_provider_slugs,
 )
-from trusted_router.gateway_confidential_routes import confidential_ai_managed_endpoint
+from trusted_router.gateway_confidential_routes import (
+    confidential_ai_managed_endpoint,
+    phala_managed_embedding,
+)
 from trusted_router.managed_retention import managed_retention_policy
 from trusted_router.provider_contracts import (
     MAPLE_ERGO_MODEL_ID,
@@ -186,7 +189,19 @@ def _endpoint_privacy_override(
             provider_policy_url=retention.source_url,
         )
     if endpoint.provider == "phala":
-        # Only the exact phala/* upstream namespace selects Phala's
+        if phala_managed_embedding(endpoint):
+            return ModelProviderPrivacyOverride(
+                privacy_tier=PRIVACY_TIER_CONFIDENTIAL,
+                provider_confidential_compute=PROVIDERS["phala"].provider_confidential_compute,
+                provider_e2ee=True,
+                provider_policy=(
+                    "Managed text embeddings only. The gateway pins Phala's attested front "
+                    "and worker session, checks measured GPU boot evidence, and verifies "
+                    "the signed request and response hashes before returning vectors."
+                ),
+                provider_policy_url="https://phala.com/confidential-ai-models/verification",
+            )
+        # For chat, only the exact phala/* upstream namespace selects Phala's
         # Confidential AI route. Fail closed for missing or upstream-author
         # IDs so a newly discovered pass-through model cannot inherit the
         # provider-wide TEE/ZDR posture before a human reviews it.

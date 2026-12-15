@@ -28,7 +28,7 @@
     {% set value = r.p50_completion_ms if completion else r.p50_tokens_per_second %}
     <div class="performance-row">
       {% set provider = public_provider(r.provider) %}
-      <span class="performance-provider">{% if provider %}<a href="/providers/{{ provider.slug }}">{{ provider.name }}</a>{% else %}{{ r.provider }}{% endif %}</span>
+      <span class="performance-provider">{% if provider %}<a href="/providers/{{ provider_page_slug(provider.slug) }}">{{ provider.name }}</a>{% else %}{{ r.provider }}{% endif %}</span>
       <span class="rollup-bar-track" aria-hidden="true">
         {% if completion %}<span class="rollup-bar-fill performance-p95" style="width: {{ bar_width(r.p95_completion_ms, scale) }}"></span>{% endif %}
         <span class="rollup-bar-fill" style="width: {{ bar_width(value, scale) }}"></span>
@@ -154,7 +154,7 @@
           {% for r in measured %}
           <tr>
             {% set provider = public_provider(r.provider) %}
-            <td>{% if provider %}{{ provider_identity(provider.slug, r.provider, "/providers/" ~ provider.slug) }}{% else %}{{ r.provider }}{% endif %}</td>
+            <td>{% if provider %}{{ provider_identity(provider.slug, r.provider, "/providers/" ~ provider_page_slug(provider.slug)) }}{% else %}{{ r.provider }}{% endif %}</td>
             <td>{% if r.p50_ttft_ms is not none and r.ttft_sample_count|default(0) >= 2 %}{{ r.p50_ttft_ms }} ms{% else %}—{% endif %}</td>
             <td>{% if r.p95_ttft_ms is not none and r.ttft_sample_count|default(0) >= 2 %}{{ r.p95_ttft_ms }} ms{% else %}—{% endif %}</td>
             <td>{% if measured_throughput(r) is not none %}{{ '%.0f'|format(r.p50_tokens_per_second) }} tok/s <span class="lb-sample-count">n={{ r.throughput_sample_count }}</span>{% else %}—{% endif %}</td>
@@ -224,6 +224,10 @@
             <time datetime="{{ schedule.ends_at }}">{{ schedule.ends_at }}</time> (exclusive, UTC).
             {{ 'Promotion' if schedule.current_period == 'promotion' else 'List' }} rates currently apply,
             locked at authorization.
+            {% elif schedule.kind == 'time_of_day' and not schedule.weekend_off_peak %}
+            Daily peak: {{ schedule.peak_windows[0].start }} to {{ schedule.peak_windows[0].end }}
+            ({{ schedule.timezone }}). {{ 'Peak' if schedule.current_period == 'peak' else 'Off-peak' }}
+            rates currently apply, locked at authorization.
             {% else %}
             {{ endpoint.provider }} authorization-time pricing. Rates effective {{ schedule.effective_at }}.
             {% if schedule.kind == 'time_of_day' %}
@@ -268,7 +272,7 @@
         <p class="muted-copy">{{ model.endpoint_count }} endpoint{{ '' if model.endpoint_count == 1 else 's' }} across {{ model.providers|length }} provider{{ '' if model.providers|length == 1 else 's' }}.</p>
         <ul class="link-list">
           {% for provider in model.providers %}
-          <li>{{ provider_identity(provider.slug, provider.name, "/providers/" ~ provider.slug, subtitle=provider.slug) }}</li>
+          <li>{{ provider_identity(provider.slug, provider.name, "/providers/" ~ provider_page_slug(provider.slug), subtitle=provider.slug) }}</li>
           {% endfor %}
         </ul>
       </div>

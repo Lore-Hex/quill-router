@@ -1570,7 +1570,8 @@
       "title": "us.anthropic.claude-haiku-5-5",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -1584,7 +1585,9 @@
       "context_length": 1000000,
       "max_output_tokens": 128000,
       "supported_features": [
-        "streaming"
+        "streaming",
+        "function-calling",
+        "tool-choice"
       ],
       "routable": true,
       "input_token_price_per_m": 110000,
@@ -1636,7 +1639,8 @@
       "title": "us.anthropic.claude-opus-5-5",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -1650,7 +1654,9 @@
       "context_length": 1000000,
       "max_output_tokens": 128000,
       "supported_features": [
-        "streaming"
+        "streaming",
+        "function-calling",
+        "tool-choice"
       ],
       "routable": true,
       "input_token_price_per_m": 4400000,
@@ -1662,7 +1668,8 @@
       "title": "us.anthropic.claude-sonnet-5-5",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -1676,7 +1683,9 @@
       "context_length": 1000000,
       "max_output_tokens": 128000,
       "supported_features": [
-        "streaming"
+        "streaming",
+        "function-calling",
+        "tool-choice"
       ],
       "routable": true,
       "input_token_price_per_m": 2200000,
@@ -1790,7 +1799,7 @@
   ],
   "source": "https://bedrock-mantle.us-east-1.api.aws/v1/models",
   "pricing_source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/current/us-east-1/index.json",
-  "generated_at": "2026-12-13T20:56:35Z",
+  "generated_at": "2026-12-15T16:51:57Z",
   "price_scale": "microdollars_per_million",
   "model_count": 68
 }

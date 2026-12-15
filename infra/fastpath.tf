@@ -471,7 +471,82 @@ locals {
   # Off switch: pin 835a33c5e again, one node at a time. It reads every
   # policy member the control plane publishes today, so no switch moves
   # first; going further back follows 835a33c5e's notes above.
-  fastpath_release        = "99b622bb7cfdeb2ee92a8f012ecb521dbef990bc"
+  # 6cca24c2e: main after #3491. Its fastpath/ changes since 99b622bb7:
+  #   - #3492: a lease is retired only when no unsettled authorization row
+  #     names it: the auditor's close and the mark of its last pending pack,
+  #     the two places either release retires a lease, read
+  #     tr_gateway_authorization_by_lease in their own transaction. Each
+  #     auditor also sweeps the closed leases not yet retired
+  #     (tr_lease_by_retirement, on state and retire_at), retiring each in a
+  #     transaction of its own once no pack is pending and no open row names
+  #     it. A closed lease an open row keeps past DrainOverdue raises
+  #     retire_overdue. fastpathctl status counts the closed leases not yet
+  #     retired and names the open row that keeps each (first 100), and its
+  #     shutdown check no longer reports the workspace closed, exiting 3,
+  #     while one is left; fastpathctl audit's JSON gains
+  #     status.ClosedUnretired. Nothing writes lease_id yet, so every close
+  #     retires as before; the sweep's first pass retires any lease that
+  #     closed earlier and was never retired, once no pack of its is
+  #     pending. The ones in production were checked before this pin: each
+  #     closed by the auditor, with no gap, no hold, no pending pack, and
+  #     consumed plus returned equal to granted.
+  #   - #3445: the schema file carries tr_gateway_authorization.lease_id,
+  #     zero_reap_at and finalized_generation_id, tr_lease.admit_floor, and
+  #     their indexes, applied in production before this release.
+  #   - test vectors (the model publications and the price refreshes).
+  # No policy member, flag, startup attribute or node protocol changes (the
+  # node's requests, the settle log's records and the winners' encoding). A
+  # node on 99b622bb7 retires at close and at the last pack's mark as
+  # before, which is the same answer while no row carries lease_id, so the
+  # nodes may run either release while one is replaced. This release must
+  # be on every node before anything writes lease_id (the next step of the
+  # plan, section 4.1).
+  # Off switch: pin 99b622bb7 again, one node at a time, before any writer
+  # of lease_id is turned on. It reads every policy member the control
+  # plane publishes today, so no switch moves first; going further back
+  # follows 99b622bb7's notes above.
+  # ff038f48c (#3505): keep the BYOK twin with a last-resort prepaid host
+  # during candidate ordering. Other fastpath changes since 6cca24c2e are
+  # tests/vectors only. No schema, policy field or lease protocol changes.
+  # Both versions consume the signed prepaid floors; mixed BYOK admissions
+  # pass to Python. Roll back to 6cca24c2e one drained node at a time.
+  # 8175510a1 (#3517): every leased row keeps its lease's id. The edge's
+  #   leased insert writes tr_gateway_authorization.lease_id, reading the
+  #   lease's retire_at and admit_floor under a keyed guard on tr_lease in
+  #   the same transaction, and refuses the row if the lease is gone or
+  #   retired, or the authorization's created_at precedes admit_floor
+  #   (compared in nanoseconds); an unleased authorize names no lease. The
+  #   front door always opens the owner's sealed envelope and answers with
+  #   Lease, or failed when OpenWith fails, never admitted without Lease,
+  #   and the is-ours read-back checks the lease id. Python's leased
+  #   admission writes lease_id only when the front door's answer carries
+  #   Lease, so the first node on this release turns on both writers; while
+  #   a node is on ff038f48c its admissions write NULL lease_id as before,
+  #   and the retirement guard (6cca24c2e) on every release here keeps a
+  #   named lease until no open row names it. Other fastpath changes since
+  #   ff038f48c are tests and vectors only. No schema, policy field, flag or
+  #   startup attribute changes. The load generator takes this pin too, and
+  #   is reset onto it before the first node: its Go client rejects an
+  #   unknown Lease field from a node on this release, while this release's
+  #   client reads an older node's answer without Lease. Applying the
+  #   metadata alone leaves its installed tools unchanged.
+  # Off switch: pin ff038f48c again, one drained node at a time; it stops new
+  # lease_id writes and keeps the retirement guard and sweep for rows
+  # already written. Once any node has run this release, never pin any node
+  # below 6cca24c2e: an older release retires a lease that an open row still
+  # names. Rolling forward again repeats the wait for old writers and the
+  # final backfill (docs/runbooks/fastpath-deploy.md, "Writing lease_id on
+  # leased rows: the release order").
+  # 3d7a85424 (#3524, #3536): two fixes on 8175510a1, no wire, schema, flag
+  #   or startup attribute changes. #3524: a lone slow boot read on the edge's
+  #   decide path is counted but pages edge_decide_pass_slow only beside
+  #   another within ten periods on the node. #3536: the store treats only
+  #   spanner.ErrRowNotFound as an absent row; any other read error is
+  #   returned as an error instead of being taken for a missing row. Other
+  #   fastpath changes since 8175510a1 are tests and test vectors. Roll back
+  #   to 8175510a1 one drained node at a time; the 6cca24c2e floor above
+  #   still applies.
+  fastpath_release        = "3d7a85424ecc07d4e4d6fe334825b64596cdaf29"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -489,6 +564,22 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "3d7a85424ecc07d4e4d6fe334825b64596cdaf29" = {
+      fastpath   = "fb6785899946341d0851391aeae28611277dfe2721de4d9a95204d970ad951a4"
+      sha256sums = "89af1f72e9e07e07804f5e967dc12d67b21b411bb27806855e56bf8045ab3e40"
+    }
+    "8175510a1f430c8f0368503bd8da2884775cbabc" = {
+      fastpath   = "e691e60d9891bcd54302e503e7fa52e168796a89779aed12cb77fb95faed9853"
+      sha256sums = "26a4289fe05e2d3f867a528b7d2d1bc28275342a19ce968aa8558b41ba43f152"
+    }
+    "ff038f48c139faec20c7b22bd4fa277039e0a6c2" = {
+      fastpath   = "abeb4dbd7be925fd15a38c6693ee7f4eaf463b641b37d4dab731500a32943f1e"
+      sha256sums = "0894a45eee6ec5ddd6b9d8441e841d27656cca3ff76f2d393d5b8a3971cc94f8"
+    }
+    "6cca24c2e59bb1e62a4f22e26d0169be6b538fc4" = {
+      fastpath   = "560d4cbe18c619df281f564c94a45933277d6bfba35e904fae3e6f27089f0921"
+      sha256sums = "dd7c28537e2de7829530d3fb3a4bddd086f226acb93eadd5bfebf63b12b7c0d3"
+    }
     "99b622bb7cfdeb2ee92a8f012ecb521dbef990bc" = {
       fastpath   = "9b6a34ccb4920040ce0ed7152bfb767a416a6857f433622e18cf9567f9d27c4d"
       sha256sums = "70927cd39901fe4b57f2df6c2334822cff46e27896c2ea43b7874fca590365e6"

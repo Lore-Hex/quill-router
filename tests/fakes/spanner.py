@@ -2783,6 +2783,10 @@ _FASTPATH_LEASE_STATEMENTS = {
         "JOIN tr_lease_donor AS d ON d.workspace_id = l.workspace_id AND d.lease_id = l.lease_id "
         "WHERE l.state IN ('open', 'draining') AND l.workspace_id=@ws"
     ),
+    "/* fastpath_lease_admit_check */": (
+        "SELECT retire_at, admit_floor FROM tr_lease "
+        "WHERE workspace_id=@workspace_id AND lease_id=@lease_id"
+    ),
 }
 
 
@@ -3459,6 +3463,12 @@ def _execute_sql(
             if lease["workspace_id"] == params["ws"]
             and (not live_only or lease.get("state") in ("open", "draining"))
         )]]
+    if "/* fastpath_lease_admit_check */" in sql:
+        _require_lease_statement(sql, "/* fastpath_lease_admit_check */")
+        lease = db.fastpath_leases.get(str(params["lease_id"]))
+        if lease is None or str(lease.get("workspace_id", "")) != str(params["workspace_id"]):
+            return []
+        return [[lease.get("retire_at"), lease.get("admit_floor")]]
     if "SELECT workspace_id, shard, total_usage FROM tr_credit_balance" in sql:
         return [
             [pk[0], pk[1], int(rec.get("total_usage") or 0)]
@@ -4859,6 +4869,7 @@ def make_fake_store(
     store._lifetime_cap_exhausted_keys = ExhaustedKeyCache()
     store._insufficient_credit_workspaces = ExhaustedKeyCache()
     store._credit_shard_counts = CreditShardCountCache()
+    store.leased_replay_reservation_mismatches = 0
     io = SpannerIO(
         database=db,
         spanner_module=_SpannerModule,

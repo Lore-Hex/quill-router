@@ -80,11 +80,14 @@ for entry in "${jobs[@]}"; do
   # Bigtable analytics are retired: every job runs spanner-clickhouse and
   # carries none of the retired generation-table or read-mode settings.
   env_updates="^|^TR_RELEASE=${release}|TR_REGIONS=${TR_REGIONS}|TR_STORAGE_BACKEND=spanner-clickhouse"
+  env_removals="TR_BIGTABLE_INSTANCE_ID,TR_BIGTABLE_GENERATION_TABLE,TR_BIGTABLE_APP_PROFILE_ID,TR_ANALYTICS_READ_MODE,TR_BIGTABLE_MIRROR_WRITES_ENABLED"
   if [ "$job_kind" = "health" ]; then
     env_updates="${env_updates}|TR_SYNTHETIC_CONTROL_PLANE_HEALTH_URL=https://trustedrouter.com"
+    env_updates="${env_updates}|TR_SYNTHETIC_MINUTE_ROTATION=true"
   elif [ "$job_name" = "trusted-router-throughput-us-central1" ]; then
     env_updates="${env_updates}|TR_SYNTHETIC_THROUGHPUT_ROUTE_LIMIT=800|TR_SYNTHETIC_THROUGHPUT_ROUTES_PER_RUN=2|TR_SYNTHETIC_THROUGHPUT_HOT_PER_RUN=0"
-    env_updates="${env_updates}|TR_SYNTHETIC_THROUGHPUT_MAX_TOKENS=2000|TR_SYNTHETIC_THROUGHPUT_MINIMUM_OUTPUT_TOKENS=768"
+    env_updates="${env_updates}|TR_SYNTHETIC_THROUGHPUT_MAX_TOKENS=2000"
+    env_removals="${env_removals},TR_SYNTHETIC_THROUGHPUT_MINIMUM_OUTPUT_TOKENS"
   fi
 
   log "refreshing existing synthetic job ${job_name} in ${job_region}"
@@ -92,7 +95,7 @@ for entry in "${jobs[@]}"; do
     --region "$job_region" \
     --image "$IMAGE" \
     --update-env-vars "$env_updates" \
-    --remove-env-vars TR_BIGTABLE_INSTANCE_ID,TR_BIGTABLE_GENERATION_TABLE,TR_BIGTABLE_APP_PROFILE_ID,TR_ANALYTICS_READ_MODE,TR_BIGTABLE_MIRROR_WRITES_ENABLED \
+    --remove-env-vars "$env_removals" \
     --quiet >/dev/null
 
   after="$(gc run jobs describe "$job_name" --region "$job_region" --format=json)"

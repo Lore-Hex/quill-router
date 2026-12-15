@@ -26,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"cloud.google.com/go/spanner"
@@ -146,7 +147,8 @@ func newDecideEdgeWith(t *testing.T, f authorizeFile, c authorizeCase, py *fakeP
 	eol := endOfLifeOf(t, c)
 	h := &decideEdge{python: py, holder: &LateAdmitter{}, logs: &logLines{},
 		admitter: &fakeAdmitter{authorize: func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
-			return frontdoor.Authorized{Status: frontdoor.Admitted, Envelope: c.Admitted.Envelope, EndOfLife: eol}
+			return frontdoor.Authorized{Status: frontdoor.Admitted, Envelope: c.Admitted.Envelope, EndOfLife: eol,
+				Lease: "test-lease-0123456789a"}
 		}},
 		rows: &fakeInserter{insert: func(context.Context) store.InsertOutcome { return store.Inserted }}}
 	upstream, _ := url.Parse(py.server.URL)
@@ -181,6 +183,7 @@ func newDecideEdgeWith(t *testing.T, f authorizeFile, c authorizeCase, py *fakeP
 		NotAfter: h.policy.NotAfter, SHA256: "golden-policy"}})
 	view := decideAll(h.policy, c.Facts.Key.WorkspaceID, c.at())
 	e.decider.decides.current.Store(&view)
+	t.Cleanup(e.FlushPasses)
 	if e.full != nil {
 		e.full.decides.current.Store(&view)
 		t.Cleanup(e.WaitDecideShadow)
@@ -454,12 +457,13 @@ func TestOnlyARowOfOursIsAnswered(t *testing.T) {
 		status   int
 		refunds  int
 		toPython bool
+		wantRPCs string
 	}{
-		{store.Inserted, http.StatusOK, 0, false},
-		{store.Landed, http.StatusOK, 0, false},
-		{store.Unknown, http.StatusServiceUnavailable, 0, false},
-		{store.ScopeTaken, http.StatusTeapot, 1, true},
-		{store.Failed, http.StatusTeapot, 1, true},
+		{store.Inserted, http.StatusOK, 0, false, `"spanner_rpcs":2,`},
+		{store.Landed, http.StatusOK, 0, false, `"spanner_rpcs":3,`},
+		{store.Unknown, http.StatusServiceUnavailable, 0, false, `"spanner_rpcs":3,`},
+		{store.ScopeTaken, http.StatusTeapot, 1, true, ""},
+		{store.Failed, http.StatusTeapot, 1, true, ""},
 	} {
 		h, c := baseDecide(t)
 		h.rows.insert = func(context.Context) store.InsertOutcome { return tc.outcome }
@@ -467,6 +471,9 @@ func TestOnlyARowOfOursIsAnswered(t *testing.T) {
 		_, refunds, _ := h.admitter.seen()
 		if rec.Code != tc.status || len(refunds) != tc.refunds || (h.python.hits.Load() == 1) != tc.toPython {
 			t.Errorf("%v: %d, %d refunds, Python reached %d", tc.outcome, rec.Code, len(refunds), h.python.hits.Load())
+		}
+		if tc.wantRPCs != "" && !bytes.Contains(rec.Body.Bytes(), []byte(tc.wantRPCs)) {
+			t.Errorf("%v: want %s in %s", tc.outcome, tc.wantRPCs, rec.Body.Bytes())
 		}
 		if tc.outcome == store.Unknown && !bytes.HasPrefix(rec.Body.Bytes(),
 			[]byte(`{"error":{"code":503,"message":"Authorization unavailable; retry","type":"service_unavailable",`)) {
@@ -787,7 +794,8 @@ func TestAnEnclaveThatHangsUpDoesNotCancelTheAdmitOrTheInsert(t *testing.T) {
 		hangUp()
 		time.Sleep(50 * time.Millisecond)
 		admitLive.Store(actx.Err() == nil)
-		return frontdoor.Authorized{Status: frontdoor.Admitted, Envelope: c.Admitted.Envelope, EndOfLife: eol}
+		return frontdoor.Authorized{Status: frontdoor.Admitted, Envelope: c.Admitted.Envelope, EndOfLife: eol,
+			Lease: "test-lease-0123456789a"}
 	}
 	h.rows.insert = func(ictx context.Context) store.InsertOutcome {
 		time.Sleep(50 * time.Millisecond)
@@ -1818,87 +1826,111 @@ func (b *slowBody) Read(p []byte) (int, error) {
 // even when the pass is the pipeline's own (boot.signature, a body that is
 // not the one signed), with no owner, insert or budget reason beside it;
 // the next request reads the boot from the cache and counts nothing. A
-// body read slowly is the body's. A fast pass counts nothing.
+// body read slowly is the body's. A fast pass counts nothing. Runs inside
+// a synctest bubble with newLocalPython (requests sent sequentially) so
+// every phase's duration is exact and zero outside the delayed step.
 func TestASlowPassIsCountedUnderItsPhase(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	const threshold = 100 * time.Millisecond
-	unsigned := func(body io.Reader) *http.Request {
+	synctest.Test(t, func(t *testing.T) {
+		const threshold = 100 * time.Millisecond
+		unsigned := func(body io.Reader) *http.Request {
+			req := request(c, context.Background())
+			req.Body, req.ContentLength = io.NopCloser(body), -1
+			return req
+		}
+		send := func(h *decideEdge, req *http.Request) int {
+			rec := httptest.NewRecorder()
+			h.edge.ServeHTTP(rec, req)
+			h.edge.decider.refunds.Wait()
+			return rec.Code
+		}
+
+		// A fast pass: the insert fails, the boot read and the body take no
+		// time, and the contract's threshold holds.
+		h := newDecideEdge(t, f, c, newLocalPython())
+		h.rows.insert = func(context.Context) store.InsertOutcome { return store.Failed }
+		if code := h.send(t, c).Code; code != http.StatusTeapot || h.edge.DecideCounts().Passed[PassInsertFailed] != 1 {
+			t.Fatalf("a failed insert: %d, counts %+v", code, h.edge.DecideCounts())
+		}
+		if got := h.edge.DecideCounts().Slow; len(got) != 0 {
+			t.Fatalf("a fast pass is slow: %v", got)
+		}
+
+		// A cold boot read twice the threshold, the pipeline passing on the
+		// signature: the boot's, with zero fake-clock time outside the boot read.
+		h = newDecideEdge(t, f, c, newLocalPython())
+		var raised alerts
+		h.edge.decider.cfg.Alert = raised.raise
+		b := bootsOf(t, f, c)
+		second := b.by[c.Boot.Kid]
+		second.Kid = "other-boot"
+		b.by[second.Kid] = second
+		b.slow = 2 * threshold
+		h.edge.cfg.Boots, h.edge.decider.slowAtEdge = b, threshold
+		body := append(c.body(), ' ')
+		if code := send(h, unsigned(bytes.NewReader(body))); code != http.StatusTeapot {
+			t.Fatalf("a cold boot read: %d", code)
+		}
+		counts := h.edge.DecideCounts()
+		if !maps.Equal(counts.Passed, map[string]int64{PassBootSignature: 1}) || b.reads.Load() != 1 ||
+			!maps.Equal(counts.Slow, map[string]int64{"at_edge": 1, "at_edge.boot": 1}) ||
+			slowOwnTotal(h.edge.decider) != 0 {
+			t.Fatalf("a cold boot read: %d reads, own %d, counts %+v", b.reads.Load(),
+				slowOwnTotal(h.edge.decider), counts)
+		}
+		// The boot is cached now (BootTTL): the same request is fast.
+		send(h, unsigned(bytes.NewReader(body)))
+		counts = h.edge.DecideCounts()
+		if counts.Passed[PassBootSignature] != 2 || b.reads.Load() != 1 ||
+			!maps.Equal(counts.Slow, map[string]int64{"at_edge": 1, "at_edge.boot": 1}) ||
+			slowOwnTotal(h.edge.decider) != 0 {
+			t.Fatalf("a cached boot: %d reads, own %d, counts %+v", b.reads.Load(),
+				slowOwnTotal(h.edge.decider), counts)
+		}
+		h.edge.decider.flush()
+		if !strings.Contains(h.logs.all(), `passed={"boot.signature":2} slow={"at_edge":1,"at_edge.boot":1}`) {
+			t.Fatalf("the period's line: %s", h.logs.all())
+		}
+		// Slow only by the boot read, alone in its window: counted, not the
+		// edge's own, and no alert.
+		expectSlowBootAlert(t, &raised, "a lone slow boot read", false, 0)
+		h.edge.decider.flush()
+		expectSlowBootAlert(t, &raised, "the period after a slow boot read", false, 0)
+		// A second cold boot read (a fresh boot, not cached) in a later period
+		// within ten alerts, counting both at_edge.boot passes in the window.
+		other := unsigned(bytes.NewReader(body))
+		other.Header.Set(BootHeader, "kid="+second.Kid+",sig="+
+			base64.RawURLEncoding.EncodeToString(make([]byte, ed25519.SignatureSize)))
+		if code := send(h, other); code != http.StatusTeapot {
+			t.Fatalf("a second cold boot read: %d", code)
+		}
+		counts = h.edge.DecideCounts()
+		if counts.Passed[PassBootSignature] != 3 || b.reads.Load() != 2 ||
+			!maps.Equal(counts.Slow, map[string]int64{"at_edge": 2, "at_edge.boot": 2}) ||
+			slowOwnTotal(h.edge.decider) != 0 {
+			t.Fatalf("a second cold boot read: %d reads, own %d, counts %+v", b.reads.Load(),
+				slowOwnTotal(h.edge.decider), counts)
+		}
+		h.edge.decider.flush()
+		expectSlowBootAlert(t, &raised, "a second slow boot read", true, 2)
+
+		// A body whose read takes twice the threshold, the insert failing: the
+		// body's.
+		h = newDecideEdge(t, f, c, newLocalPython())
+		h.rows.insert = func(context.Context) store.InsertOutcome { return store.Failed }
+		h.edge.decider.slowAtEdge = threshold
 		req := request(c, context.Background())
-		req.Body, req.ContentLength = io.NopCloser(body), -1
-		return req
-	}
-	send := func(h *decideEdge, req *http.Request) int {
-		rec := httptest.NewRecorder()
-		h.edge.ServeHTTP(rec, req)
-		h.edge.decider.refunds.Wait()
-		return rec.Code
-	}
-
-	// A fast pass: the insert fails, the boot read and the body take no
-	// time, and the contract's threshold holds.
-	h := newDecideEdge(t, f, c, nil)
-	h.rows.insert = func(context.Context) store.InsertOutcome { return store.Failed }
-	if code := h.send(t, c).Code; code != http.StatusTeapot || h.edge.DecideCounts().Passed[PassInsertFailed] != 1 {
-		t.Fatalf("a failed insert: %d, counts %+v", code, h.edge.DecideCounts())
-	}
-	if got := h.edge.DecideCounts().Slow; len(got) != 0 {
-		t.Fatalf("a fast pass is slow: %v", got)
-	}
-
-	// A cold boot read twice the threshold, the pipeline passing on the
-	// signature: the boot's.
-	h = newDecideEdge(t, f, c, nil)
-	var raised alerts
-	h.edge.decider.cfg.Alert = raised.raise
-	b := bootsOf(t, f, c)
-	b.slow = 2 * threshold
-	h.edge.cfg.Boots, h.edge.decider.slowAtEdge = b, threshold
-	body := append(c.body(), ' ')
-	if code := send(h, unsigned(bytes.NewReader(body))); code != http.StatusTeapot {
-		t.Fatalf("a cold boot read: %d", code)
-	}
-	counts := h.edge.DecideCounts()
-	if !maps.Equal(counts.Passed, map[string]int64{PassBootSignature: 1}) || b.reads.Load() != 1 ||
-		!maps.Equal(counts.Slow, map[string]int64{"at_edge": 1, "at_edge.boot": 1}) {
-		t.Fatalf("a cold boot read: %d reads, counts %+v", b.reads.Load(), counts)
-	}
-	// The boot is cached now (BootTTL): the same request is fast.
-	send(h, unsigned(bytes.NewReader(body)))
-	counts = h.edge.DecideCounts()
-	if counts.Passed[PassBootSignature] != 2 || b.reads.Load() != 1 ||
-		!maps.Equal(counts.Slow, map[string]int64{"at_edge": 1, "at_edge.boot": 1}) {
-		t.Fatalf("a cached boot: %d reads, counts %+v", b.reads.Load(), counts)
-	}
-	h.edge.decider.flush()
-	if !strings.Contains(h.logs.all(), `passed={"boot.signature":2} slow={"at_edge":1,"at_edge.boot":1}`) {
-		t.Fatalf("the period's line: %s", h.logs.all())
-	}
-	// The edge's own time, alone in its period: alerted, and not again in
-	// the next.
-	if got := raised.taken(); len(got) != 1 || len(got[AlertSlowPass]) != 1 {
-		t.Fatalf("a lone slow boot read's alerts: %v", got)
-	}
-	h.edge.decider.flush()
-	if got := raised.taken(); len(got) != 0 {
-		t.Fatalf("the period after a slow boot read: %v", got)
-	}
-
-	// A body whose read takes twice the threshold, the insert failing: the
-	// body's.
-	h = newDecideEdge(t, f, c, nil)
-	h.rows.insert = func(context.Context) store.InsertOutcome { return store.Failed }
-	h.edge.decider.slowAtEdge = threshold
-	req := request(c, context.Background())
-	req.Body = io.NopCloser(&slowBody{r: bytes.NewReader(c.body()), delay: 2 * threshold})
-	if code := send(h, req); code != http.StatusTeapot {
-		t.Fatalf("a slow body: %d", code)
-	}
-	counts = h.edge.DecideCounts()
-	if !maps.Equal(counts.Passed, map[string]int64{PassInsertFailed: 1}) ||
-		!maps.Equal(counts.Slow, map[string]int64{"at_edge": 1, "at_edge.body": 1}) {
-		t.Fatalf("a slow body: counts %+v", counts)
-	}
+		req.Body = io.NopCloser(&slowBody{r: bytes.NewReader(c.body()), delay: 2 * threshold})
+		if code := send(h, req); code != http.StatusTeapot {
+			t.Fatalf("a slow body: %d", code)
+		}
+		counts = h.edge.DecideCounts()
+		if !maps.Equal(counts.Passed, map[string]int64{PassInsertFailed: 1}) ||
+			!maps.Equal(counts.Slow, map[string]int64{"at_edge": 1, "at_edge.body": 1}) {
+			t.Fatalf("a slow body: counts %+v", counts)
+		}
+	})
 }
 
 // TestTheSlowPhaseIsTheLongest: slowPhase names the phase between two
@@ -1928,27 +1960,32 @@ func TestTheSlowPhaseIsTheLongest(t *testing.T) {
 	}
 }
 
-// TestAPassIsTheEdgesOwnButForItsBody: a pass slow at the edge is the
-// edge's own unless its time went to the body's read: any phase but the
-// body's is, and the body's is when what followed the read was over the
-// threshold by itself.
-func TestAPassIsTheEdgesOwnButForItsBody(t *testing.T) {
+// TestAPassIsTheEdgesOwnButForItsBodyOrBoot: a pass slow at the edge is the
+// edge's own unless its time went to the body's read or the boot read:
+// decide and admit always are; the body's is when what followed the read
+// was over the threshold by itself; and the boot's is when its time outside
+// the boot read (the body's read plus what followed the boot check) was
+// over the threshold by itself.
+func TestAPassIsTheEdgesOwnButForItsBodyOrBoot(t *testing.T) {
 	t0 := time.Unix(1_800_000_000, 0)
 	at := func(ms int) time.Time { return t0.Add(time.Duration(ms) * time.Millisecond) }
 	for _, tc := range []struct {
-		name            string
-		phase           string
-		read, forwarded int
-		own             bool
+		name                     string
+		phase                    string
+		read, checked, forwarded int
+		own                      bool
 	}{
-		{"the body's, little after it", SlowPhaseBody, 1100, 1150, false},
-		{"the body's, the threshold after it", SlowPhaseBody, 1100, 2100, false},
-		{"the body's, more after it", SlowPhaseBody, 1500, 2501, true},
-		{"the admission's, under the threshold after the read", SlowPhaseAdmit, 450, 1050, true},
-		{"the boot's", SlowPhaseBoot, 1, 1300, true},
-		{"the decide pipeline's", SlowPhaseDecide, 1, 1200, true},
+		{"the body's, little after it", SlowPhaseBody, 1100, 1120, 1150, false},
+		{"the body's, the threshold after it", SlowPhaseBody, 1100, 1500, 2100, false},
+		{"the body's, more after it", SlowPhaseBody, 1500, 1550, 2501, true},
+		{"the boot's, little outside it", SlowPhaseBoot, 1, 1300, 1310, false},
+		{"the boot's, the threshold outside it", SlowPhaseBoot, 400, 1500, 2100, false},
+		{"the boot's, more outside it, split around the check", SlowPhaseBoot, 600, 2000, 2401, true},
+		{"the boot's, more outside it, all after the check", SlowPhaseBoot, 0, 1500, 2501, true},
+		{"the admission's, under the threshold after the read", SlowPhaseAdmit, 450, 460, 1050, true},
+		{"the decide pipeline's", SlowPhaseDecide, 1, 2, 1200, true},
 	} {
-		m := edgeMarks{arrived: t0, read: at(tc.read)}
+		m := edgeMarks{arrived: t0, read: at(tc.read), checked: at(tc.checked)}
 		if got := ownSlow(tc.phase, m, at(tc.forwarded), time.Second); got != tc.own {
 			t.Errorf("%s: %t, want %t", tc.name, got, tc.own)
 		}
@@ -1968,6 +2005,24 @@ func expectSlowAlert(t *testing.T, raised *alerts, step string, alerted bool, re
 	}
 	if len(got) != 1 || len(got[AlertSlowPass]) != 1 || !strings.Contains(got[AlertSlowPass][0],
 		fmt.Sprintf("; at_edge.body in the last 10 periods: %d", recent)) {
+		t.Fatalf("%s: the alerts %v", step, got)
+	}
+}
+
+// expectSlowBootAlert checks what a flush raised: nothing, or one
+// AlertSlowPass whose message counts recent at_edge.boot passes in the last
+// ten periods.
+func expectSlowBootAlert(t *testing.T, raised *alerts, step string, alerted bool, recent int) {
+	t.Helper()
+	got := raised.taken()
+	if !alerted {
+		if len(got) != 0 {
+			t.Fatalf("%s: alerted %v", step, got)
+		}
+		return
+	}
+	if len(got) != 1 || len(got[AlertSlowPass]) != 1 || !strings.HasSuffix(got[AlertSlowPass][0],
+		fmt.Sprintf("; at_edge.boot in the last 10 periods: %d", recent)) {
 		t.Fatalf("%s: the alerts %v", step, got)
 	}
 }
@@ -2051,6 +2106,83 @@ func TestALoneSlowBodyReadRaisesNoAlert(t *testing.T) {
 	expectSlowAlert(t, &raised, "slow in all", true, 0)
 }
 
+// TestALoneSlowBootReadRaisesNoAlert: a cold boot read that runs past
+// BootWait is counted at_edge and at_edge.boot with passed carrying
+// boot.unread, not as the edge's own, and alone raises no AlertSlowPass.
+// A pass whose boot read is its longest phase but whose time outside it
+// (here a slow body read) is over the threshold is the edge's own and
+// raises AlertSlowPass at once, with slowOwn 1, and only in its period.
+// Runs inside a synctest bubble with newLocalPython (requests sent
+// sequentially) so phase durations are exact under the fake clock.
+func TestALoneSlowBootReadRaisesNoAlert(t *testing.T) {
+	f := authorizeGoldens(t)
+	c := authorizeCaseNamed(t, "answer:app_categories_empty")
+	synctest.Test(t, func(t *testing.T) {
+		const threshold = 150 * time.Millisecond
+		var raised alerts
+		edge := func() (*decideEdge, *boots) {
+			h := newDecideEdge(t, f, c, newLocalPython())
+			h.edge.decider.cfg.Alert = raised.raise
+			h.edge.decider.slowAtEdge = threshold
+			b := bootsOf(t, f, c)
+			h.edge.cfg.Boots = b
+			return h, b
+		}
+
+		// End-to-end boot.unread: under the fake clock the read hits BootWait
+		// (2*threshold = 300 ms) with zero time outside the boot phase.
+		h, b := edge()
+		h.edge.cfg.BootWait = 2 * threshold
+		b.slow = 5 * threshold
+		if rec := h.send(t, c); rec.Code != http.StatusTeapot {
+			t.Fatalf("a boot read past BootWait: %d", rec.Code)
+		}
+		counts := h.edge.DecideCounts()
+		if b.reads.Load() != 1 || !maps.Equal(counts.Passed, map[string]int64{PassBootUnread: 1}) ||
+			!maps.Equal(counts.Slow, map[string]int64{"at_edge": 1, "at_edge.boot": 1}) ||
+			slowOwnTotal(h.edge.decider) != 0 {
+			t.Fatalf("a boot read past BootWait: %d reads, own %d, counts %+v", b.reads.Load(),
+				slowOwnTotal(h.edge.decider), counts)
+		}
+		h.edge.decider.flush()
+		if !strings.Contains(h.logs.all(), `passed={"boot.unread":1} slow={"at_edge":1,"at_edge.boot":1}`) {
+			t.Fatalf("the period's line: %s", h.logs.all())
+		}
+		expectSlowBootAlert(t, &raised, "a lone boot read past BootWait", false, 0)
+
+		// End-to-end own boot: under the fake clock the body read takes
+		// 2*threshold (300 ms, clearly over threshold), the boot read takes
+		// 4*threshold (600 ms, clearly longer than the body read), and the
+		// rest takes 0, so it alerts at once with slowOwn 1. The 900 ms total
+		// also passes SlowPass (500 ms), starting the pass-log writer that
+		// newDecideEdgeWith's FlushPasses cleanup closes.
+		h, b = edge()
+		b.slow = 4 * threshold
+		req := request(c, context.Background())
+		req.Body = io.NopCloser(&slowBody{r: bytes.NewReader(append(c.body(), ' ')), delay: 2 * threshold})
+		req.ContentLength = -1
+		rec := httptest.NewRecorder()
+		h.edge.ServeHTTP(rec, req)
+		h.edge.decider.refunds.Wait()
+		h.edge.decider.mixPending.Wait()
+		h.edge.decider.choices.pending.Wait()
+		if rec.Code != http.StatusTeapot {
+			t.Fatalf("an own slow boot read: %d", rec.Code)
+		}
+		counts = h.edge.DecideCounts()
+		if b.reads.Load() != 1 || !maps.Equal(counts.Passed, map[string]int64{PassBootSignature: 1}) ||
+			!maps.Equal(counts.Slow, map[string]int64{"at_edge": 1, "at_edge.boot": 1}) ||
+			slowOwnTotal(h.edge.decider) != 1 {
+			t.Fatalf("an own slow boot read: %d reads, own %d, counts %+v", b.reads.Load(),
+				slowOwnTotal(h.edge.decider), counts)
+		}
+		h.edge.decider.flush()
+		expectSlowBootAlert(t, &raised, "an own slow boot read", true, 1)
+		h.edge.decider.flush()
+		expectSlowBootAlert(t, &raised, "the period after an own slow boot read", false, 0)
+	})
+}
+
 // TestSlowBodyReadsAlertInPairsWithinTenPeriods: the window, on counts made
 // as a pass makes them, with no timing. A lone at_edge.body raises nothing;
 // another within ten periods raises AlertSlowPass, the current period and
@@ -2104,6 +2236,72 @@ func TestSlowBodyReadsAlertInPairsWithinTenPeriods(t *testing.T) {
 	quiet(2)
 	body(1)
 	step("a lone body read after the edge's own", false, 0)
+}
+
+// TestSlowBootReadsAlertInPairsWithinTenPeriods: the boot window, on counts
+// made as a pass makes them, with no timing. A lone at_edge.boot raises
+// nothing; another (and a third) within ten periods raises AlertSlowPass,
+// the current period and the nine before counted and not one ten before;
+// two in one period raise it. Body and boot passes do not pair with each
+// other, in separate periods or in the same period. An own boot pass
+// (slowOwn set) still raises AlertSlowPass at once and only in its period.
+func TestSlowBootReadsAlertInPairsWithinTenPeriods(t *testing.T) {
+	h, _ := baseDecide(t)
+	dp := h.edge.decider
+	var raised alerts
+	dp.cfg.Alert = raised.raise
+	body := func(n int) {
+		for range n {
+			dp.count(func(t *decideTally) { t.slow["at_edge"]++; t.slow["at_edge."+SlowPhaseBody]++ })
+		}
+	}
+	boot := func(n int) {
+		for range n {
+			dp.count(func(t *decideTally) { t.slow["at_edge"]++; t.slow["at_edge."+SlowPhaseBoot]++ })
+		}
+	}
+	own := func(phase string) {
+		dp.count(func(t *decideTally) { t.slow["at_edge"]++; t.slow["at_edge."+phase]++; t.slowOwn++ })
+	}
+	quiet := func(periods int) {
+		for range periods {
+			dp.flush()
+		}
+	}
+	step := func(name string, alerted bool, recent int) {
+		t.Helper()
+		dp.flush()
+		expectSlowBootAlert(t, &raised, name, alerted, recent)
+	}
+
+	boot(1)
+	step("a lone boot read", false, 0)
+	boot(1)
+	step("a second in the next period", true, 2)
+	boot(1)
+	step("a third in the next period", true, 3)
+	quiet(8)
+	boot(1)
+	step("a second nine periods on", true, 2)
+	quiet(9)
+	boot(1)
+	step("one ten periods on", false, 0)
+	quiet(10)
+	boot(2)
+	step("two in one period", true, 2)
+	quiet(10)
+	body(1)
+	step("a lone body read before a boot read", false, 0)
+	boot(1)
+	step("a lone boot read after a body read", false, 0)
+	quiet(10)
+	body(1)
+	boot(1)
+	step("a body and a boot in the same period", false, 0)
+	quiet(10)
+	own(SlowPhaseBoot)
+	step("the edge's own boot read", true, 1)
+	step("the period after it", false, 0)
 }
 
 // TestTheDecideLineCountsItsPeriodAlone: each period's line carries that
@@ -2345,7 +2543,7 @@ func TestTheWindowCheckDecidesAnEnforcingKey(t *testing.T) {
 			continue
 		}
 		if rec.Code != http.StatusOK || len(admits) != 1 || counts.Answered != 1 ||
-			!bytes.Contains(rec.Body.Bytes(), []byte(`"spanner_rpcs":2,`)) {
+			!bytes.Contains(rec.Body.Bytes(), []byte(`"spanner_rpcs":3,`)) {
 			t.Errorf("%s: %d, %d admits, passed %v: %s", v.name, rec.Code, len(admits), counts.Passed, rec.Body.Bytes())
 		}
 	}
@@ -2468,4 +2666,65 @@ func TestUnreadWindowChecksAreAlerted(t *testing.T) {
 			t.Errorf("%d unread of %d: %d alerts", v.unread, v.reads, got)
 		}
 	}
+}
+
+// TestLeaseRefusalsRefundPassAndCountByReason verifies that each tr_lease
+// refusal outcome from the store refunds the admitted hold, passes the
+// request to Python, counts under its own PassInsert* reason, and passes the
+// admitted lease id through to the composed AuthorizationRow. It also checks
+// that an admitted answer without a lease id refunds its hold and passes as
+// owner.invalid without calling the store.
+func TestLeaseRefusalsRefundPassAndCountByReason(t *testing.T) {
+	for _, tc := range []struct {
+		outcome store.InsertOutcome
+		reason  string
+	}{
+		{store.LeaseMissing, PassInsertLeaseMissing},
+		{store.LeaseRetired, PassInsertLeaseRetired},
+		{store.AdmitFloor, PassInsertAdmitFloor},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			h, c := baseDecide(t)
+			h.rows.insert = func(context.Context) store.InsertOutcome { return tc.outcome }
+			rec := h.send(t, c)
+			h.edge.WaitDecide()
+			_, refunds, live := h.admitter.seen()
+			counts := h.edge.DecideCounts()
+			inserted := h.rows.inserted()
+			if rec.Code != http.StatusTeapot || h.python.hits.Load() != 1 {
+				t.Fatalf("code=%d python_hits=%d, want 418 and 1", rec.Code, h.python.hits.Load())
+			}
+			if len(inserted) != 1 || inserted[0].Authorization.LeaseID != "test-lease-0123456789a" {
+				t.Fatalf("inserted=%+v, want 1 with LeaseID test-lease-0123456789a", inserted)
+			}
+			if len(refunds) != 1 || refunds[0].Envelope != c.Admitted.Envelope || !live[0] {
+				t.Fatalf("refunds=%+v live=%v, want 1 live refund for admitted envelope", refunds, live)
+			}
+			if counts.Passed[tc.reason] != 1 || counts.Refunded != 1 || counts.Answered != 0 || counts.Unavailable != 0 {
+				t.Fatalf("counts=%+v, want Passed[%s]=1 Refunded=1", counts, tc.reason)
+			}
+			if n := h.edge.decider.inflight.inFlight(lookupHashOf(c.body())); n != 0 {
+				t.Fatalf("in-flight slot leaked: %d", n)
+			}
+		})
+	}
+
+	t.Run("admitted without lease id refunds and passes owner.invalid", func(t *testing.T) {
+		h, c := baseDecide(t)
+		eol := endOfLifeOf(t, c)
+		h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
+			return frontdoor.Authorized{Status: frontdoor.Admitted, Envelope: c.Admitted.Envelope, EndOfLife: eol}
+		}
+		rec := h.send(t, c)
+		h.edge.WaitDecide()
+		_, refunds, live := h.admitter.seen()
+		counts := h.edge.DecideCounts()
+		if rec.Code != http.StatusTeapot || h.python.hits.Load() != 1 || len(h.rows.inserted()) != 0 {
+			t.Fatalf("code=%d python=%d inserts=%d, want 418, 1, 0", rec.Code, h.python.hits.Load(), len(h.rows.inserted()))
+		}
+		if len(refunds) != 1 || refunds[0].Envelope != c.Admitted.Envelope || !live[0] ||
+			counts.Passed[PassOwnerInvalid] != 1 || counts.Refunded != 1 {
+			t.Fatalf("refunds=%+v live=%v counts=%+v", refunds, live, counts)
+		}
+	})
 }

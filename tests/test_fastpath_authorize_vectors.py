@@ -566,7 +566,8 @@ def test_an_insert_whose_outcome_is_unknown_and_not_landed_is_pythons_exact_503(
                                                                     "service_unavailable"), insert
         assert list(response["data"]) == ["timing"] and response["data"]["timing"] == expect["timing"], insert
         assert list(response["data"]["timing"]) == TIMING, insert
-    # Python fails a FailedPrecondition outright, where Go keeps the hold.
+    # Python fails a FailedPrecondition from the statements (before a commit
+    # could be sent) outright, where Go keeps the hold.
     assert cases["failed_precondition"]["expect"]["python"]["status"] == 500
     assert "python" not in cases["aborted"]["expect"]
 

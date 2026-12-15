@@ -944,6 +944,9 @@ GATEWAY_METRIC_ENTRIES = {
     "SETTLE_UNAVAILABLE_METRIC_NAME": run_line(
         "WARNING trusted_router.services.async_settle_handler async_settle.unavailable reason=finish_unconfirmed"
     ),
+    "SETTLE_UNAVAILABLE_SURGE_METRIC_NAME": run_line(
+        "WARNING trusted_router.services.async_settle_handler async_settle.unavailable reason=finish_unconfirmed"
+    ),
     "POOL_ROUND_COMPLETED_METRIC_NAME": run_line(
         'INFO:trusted_router.token_auction.tick_cli:auction_tick.report {"fence":{"outcome":"open"},"rounds":[{"outcome":"cleared"}]}',
         "stderr",
@@ -965,6 +968,13 @@ def test_no_exclusion_matches_a_line_a_gateway_log_metric_counts() -> None:
         assert matches(metric_filter, entry), f"the fixture for {name} no longer matches its metric"
         for exclusion in EXCLUSIONS:
             assert not matches(_filter(exclusion), entry), (name, exclusion)
+    recorded = run_line(
+        "WARNING trusted_router.services.async_settle_handler async_settle.unavailable reason=lease_recorded"
+    )
+    assert matches(metrics["SETTLE_UNAVAILABLE_METRIC_NAME"], recorded)
+    assert not matches(metrics["SETTLE_UNAVAILABLE_SURGE_METRIC_NAME"], recorded)
+    for exclusion in EXCLUSIONS:
+        assert not matches(_filter(exclusion), recorded), ("lease_recorded", exclusion)
 
 
 def test_no_exclusion_matches_a_line_a_gateway_alert_reads() -> None:

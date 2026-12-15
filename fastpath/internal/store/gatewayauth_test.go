@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,10 +17,12 @@ import (
 	"time"
 
 	"cloud.google.com/go/spanner"
+	"cloud.google.com/go/spanner/apiv1/spannerpb"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
@@ -107,17 +110,63 @@ func TestClassifyInsertIsTheContractTable(t *testing.T) {
 
 // --- rows ----------------------------------------------------------------
 
-// leasedRows are an authorization's two rows with ids no other test uses.
+// seedLeaseOn inserts a tr_lease row on db, open when retireAt is nil and
+// closed+retired otherwise, with an optional admit_floor.
+func seedLeaseOn(t *testing.T, db *spanner.Client, ws, leaseID string, retireAt, admitFloor *time.Time) {
+	t.Helper()
+	if err := seedLeaseErr(context.Background(), db, ws, leaseID, retireAt, admitFloor); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func seedLeaseErr(ctx context.Context, db *spanner.Client, ws, leaseID string, retireAt, admitFloor *time.Time) error {
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	row := map[string]any{
+		"workspace_id":       ws,
+		"lease_id":           leaseID,
+		"region":             "us-central1",
+		"workspace_shard":    int64(0),
+		"owner_node":         "node-1",
+		"owner_epoch":        int64(1),
+		"state":              "open",
+		"granted":            int64(100),
+		"allocation":         int64(100),
+		"expiry":             now.Add(time.Hour),
+		"key_status_version": int64(1),
+	}
+	if retireAt != nil {
+		row["state"] = "closed"
+		row["expiry"] = now
+		row["fence_time"] = now
+		row["drained_by"] = "auditor"
+		row["closed_at"] = *retireAt
+		row["close_kind"] = "auditor"
+		row["retire_at"] = *retireAt
+	}
+	if admitFloor != nil {
+		row["admit_floor"] = *admitFloor
+	}
+	_, err := db.Apply(ctx, []*spanner.Mutation{spanner.InsertMap("tr_lease", row)})
+	return err
+}
+
+// leasedRows are an authorization's two rows with ids no other test uses,
+// backed by an open lease row on the shared emulator database when available.
 func leasedRows(scope string) (gwauth.AuthorizationRow, gwauth.ReservationRow) {
 	ws, kh := storetest.UniqueID("ws"), storetest.UniqueID("kh")
-	aid, rid := storetest.UniqueID("gwa"), storetest.UniqueID("res")
+	aid, rid, lid := storetest.UniqueID("gwa"), storetest.UniqueID("res"), NewLeaseID()
 	if scope == "" {
 		scope = ws + "#" + kh + "#" + storetest.UniqueID("idem")
+	}
+	if shared != nil {
+		if err := seedLeaseErr(context.Background(), shared, ws, lid, nil, nil); err != nil {
+			panic(err)
+		}
 	}
 	at := time.Date(2026, 10, 19, 2, 0, 0, 123456000, time.UTC)
 	return gwauth.AuthorizationRow{AuthorizationID: aid, WorkspaceID: ws, KeyHash: kh, ReservationID: rid,
 			ModelID: "z-ai/glm-5.3", Provider: "wafer", UsageType: "Credits", EstimatedMicrodollars: 2640, CreatedAt: at,
-			Payload: `{"id":"` + aid + `"}`, IdempotencyFingerprint: "fp", StageDBootKid: "kid"},
+			Payload: `{"id":"` + aid + `"}`, IdempotencyFingerprint: "fp", StageDBootKid: "kid", LeaseID: lid},
 		gwauth.ReservationRow{ReservationID: rid, WorkspaceID: ws, KeyHash: kh, HoldUsageType: "Credits",
 			AuthorizationID: aid, IdempotencyScope: scope, IdempotencyFingerprint: "fp",
 			ExpiresAt: at.Add(7200 * time.Second)}
@@ -145,13 +194,13 @@ func landed(t *testing.T, a gwauth.AuthorizationRow) bool {
 	return errA == nil
 }
 
-// moneySafe fails the test if an outcome that refunds (ScopeTaken, Failed)
-// follows a commit that applied, or one that answers (Inserted, Landed)
-// follows one that did not.
+// moneySafe fails the test if an outcome that refunds (ScopeTaken, Failed,
+// LeaseMissing, LeaseRetired, AdmitFloor) follows a commit that applied, or
+// one that answers (Inserted, Landed) follows one that did not.
 func moneySafe(t *testing.T, name string, out InsertOutcome, applied bool) {
 	t.Helper()
 	switch {
-	case applied && (out == ScopeTaken || out == Failed):
+	case applied && (out == ScopeTaken || out == Failed || out == LeaseMissing || out == LeaseRetired || out == AdmitFloor):
 		t.Errorf("%s: the rows landed and the outcome is %v, which refunds their hold", name, out)
 	case !applied && (out == Inserted || out == Landed):
 		t.Errorf("%s: nothing landed and the outcome is %v, which answers", name, out)
@@ -177,14 +226,14 @@ const (
 		"terminal_at, payload, idempotency_fingerprint, finalization_outcome, " +
 		"finalized_cost_microdollars, started_at, heartbeat_seq, heartbeat_at, " +
 		"heartbeat_hash, selected_endpoint_id, delivered_usage, pricing_snapshot, " +
-		"stage_d_boot_kid, invocation_nonce, gateway_request_id" +
+		"stage_d_boot_kid, invocation_nonce, gateway_request_id, lease_id" +
 		") VALUES (" +
 		"@authorization_id, @workspace_id, @key_hash, @reservation_id, @model_id, " +
 		"@provider, @usage_type, @estimated_microdollars, false, @created_at, " +
 		"NULL, @payload, @idempotency_fingerprint, @finalization_outcome, " +
 		"@finalized_cost_microdollars, @started_at, @heartbeat_seq, @heartbeat_at, " +
 		"@heartbeat_hash, @selected_endpoint_id, @delivered_usage, @pricing_snapshot, " +
-		"@stage_d_boot_kid, @invocation_nonce, @gateway_request_id" +
+		"@stage_d_boot_kid, @invocation_nonce, @gateway_request_id, @lease_id" +
 		")"
 )
 
@@ -224,6 +273,7 @@ func pythonInsert(ctx context.Context, c *spanner.Client, a gwauth.Authorization
 				"stage_d_boot_kid":            spanner.NullString{StringVal: a.StageDBootKid, Valid: true},
 				"invocation_nonce":            nonce,
 				"gateway_request_id":          nullString(a.GatewayRequestID),
+				"lease_id":                    spanner.NullString{StringVal: a.LeaseID, Valid: a.LeaseID != ""},
 			}},
 		})
 		return err
@@ -492,11 +542,19 @@ func TestLeasedInsertWritesP1sRowsByteForByte(t *testing.T) {
 		t.Fatal(err)
 	}
 	nonces, streams, requestIDs := 0, 0, 0
+	leases := map[string]string{}
 	for _, g := range goldenAnswered(t) {
 		if g.Expect.ReservationRow.CreatedAt != "commit_timestamp" {
 			t.Fatalf("%s: the golden reservation's created_at is %q, not the commit's timestamp", g.Name, g.Expect.ReservationRow.CreatedAt)
 		}
 		a, r := g.rows()
+		leaseID, ok := leases[a.WorkspaceID]
+		if !ok {
+			leaseID = NewLeaseID()
+			seedLeaseOn(t, goClient, a.WorkspaceID, leaseID, nil, nil)
+			leases[a.WorkspaceID] = leaseID
+		}
+		a.LeaseID = leaseID
 		if a.InvocationNonce != nil {
 			nonces++
 		}
@@ -514,7 +572,9 @@ func TestLeasedInsertWritesP1sRowsByteForByte(t *testing.T) {
 		if err != nil || !found {
 			t.Fatalf("%s: read back: %v %v", g.Name, found, err)
 		}
-		compareStored(t, g.Name+" (the edge's insert)", got, g.want())
+		want := g.want()
+		want.Authorization.LeaseID = someString(leaseID)
+		compareStored(t, g.Name+" (the edge's insert)", got, want)
 		committedAt(t, g.Name+" (the edge's insert)", got.Reservation.CreatedAt, a.CreatedAt, before)
 		typedColumnsWritten(t, g.Name, got.Authorization, a)
 		before = time.Now()
@@ -655,6 +715,7 @@ func TestRowsThatAreNotOneAuthorizationsSendNothing(t *testing.T) {
 		"workspace":        func(a *gwauth.AuthorizationRow, r *gwauth.ReservationRow) { r.WorkspaceID = "ws-other" },
 		"key":              func(a *gwauth.AuthorizationRow, r *gwauth.ReservationRow) { r.KeyHash = "kh-other" },
 		"scope":            func(a *gwauth.AuthorizationRow, r *gwauth.ReservationRow) { r.IdempotencyScope = "" },
+		"lease id":         func(a *gwauth.AuthorizationRow, r *gwauth.ReservationRow) { a.LeaseID = "" },
 	} {
 		a, r := leasedRows("")
 		change(&a, &r)
@@ -996,29 +1057,71 @@ func TestTheInsertOutlivesTheRequest(t *testing.T) {
 // than the insert has left.
 func TestTheDeadlinesAreTheInsertsOwn(t *testing.T) {
 	ctx := context.Background()
-	var hold, ignore atomic.Bool
+	var holdCommit, holdReadBack, holdLeaseRead, ignore atomic.Bool
+	var commitCalls, commitStalls, readBackStalls, leaseReadStalls atomic.Int32
 	s, _ := faultStore(t, func(ctx context.Context, method string, call int, invoke func() error) error {
+		if method == commitMethod {
+			commitCalls.Add(1)
+		}
 		if ignore.Load() && method == commitMethod {
 			time.Sleep(InsertDeadline + time.Second)
 			return status.Error(codes.Unavailable, "late")
 		}
-		if hold.Load() && (method == commitMethod || method == streamingReadMethod) {
+		if holdCommit.Load() && method == commitMethod {
+			commitStalls.Add(1)
+			<-ctx.Done()
+			return status.FromContextError(ctx.Err()).Err()
+		}
+		// Stall only the read-back after commit was reached, leaving the
+		// transaction's initial tr_lease read unblocked.
+		if holdReadBack.Load() && method == streamingReadMethod && commitStalls.Load() > 0 {
+			readBackStalls.Add(1)
+			<-ctx.Done()
+			return status.FromContextError(ctx.Err()).Err()
+		}
+		// Separate fault: stall the initial tr_lease read before commit.
+		if holdLeaseRead.Load() && method == streamingReadMethod && leaseReadStalls.Add(1) == 1 {
 			<-ctx.Done()
 			return status.FromContextError(ctx.Err()).Err()
 		}
 		return invoke()
 	})
-	hold.Store(true)
+	holdCommit.Store(true)
+	holdReadBack.Store(true)
 	a, r := leasedRows("")
 	start := time.Now()
 	out, _ := s.InsertLeasedAuthorization(ctx, a, r)
 	took := time.Since(start)
-	if out != Unknown || took < InsertDeadline+ReadBackDeadline || took > InsertDeadline+ReadBackDeadline+250*time.Millisecond {
-		t.Errorf("a commit and a read-back that never answer: %v in %v", out, took)
+	if out != Unknown || commitCalls.Load() != 1 || commitStalls.Load() != 1 || readBackStalls.Load() != 1 ||
+		took < InsertDeadline+ReadBackDeadline || took > InsertDeadline+ReadBackDeadline+250*time.Millisecond {
+		t.Errorf("a commit and a read-back that never answer: %v in %v (commitCalls=%d commitStalls=%d readBackStalls=%d)",
+			out, took, commitCalls.Load(), commitStalls.Load(), readBackStalls.Load())
 	}
-	hold.Store(false)
+	holdCommit.Store(false)
+	holdReadBack.Store(false)
 	if landed(t, a) {
 		t.Error("the held commit applied")
+	}
+
+	// Separate fault: when the initial tr_lease read itself stalls until the
+	// insert deadline, commit is never reached and the insert still bounds to
+	// its deadline (followed by a quick read-back).
+	commitCalls.Store(0)
+	commitStalls.Store(0)
+	leaseReadStalls.Store(0)
+	holdLeaseRead.Store(true)
+	a, r = leasedRows("")
+	start = time.Now()
+	out, _ = s.InsertLeasedAuthorization(ctx, a, r)
+	took = time.Since(start)
+	holdLeaseRead.Store(false)
+	if out != Unknown || leaseReadStalls.Load() < 1 || commitCalls.Load() != 0 ||
+		took < InsertDeadline || took > InsertDeadline+ReadBackDeadline+250*time.Millisecond {
+		t.Errorf("a tr_lease read that never answers: %v in %v (leaseReadStalls=%d commitCalls=%d)",
+			out, took, leaseReadStalls.Load(), commitCalls.Load())
+	}
+	if landed(t, a) {
+		t.Error("an insert whose tr_lease read stalled applied")
 	}
 
 	ignore.Store(true)
@@ -1037,15 +1140,19 @@ func TestTheDeadlinesAreTheInsertsOwn(t *testing.T) {
 	if out, _ := s.InsertLeasedAuthorization(ctx, a, r); out != Inserted {
 		t.Fatal(out)
 	}
+	var sawCommit atomic.Bool
 	late, _ := faultStore(t, func(ctx context.Context, method string, call int, invoke func() error) error {
 		switch method {
 		case commitMethod:
+			sawCommit.Store(true)
 			if d, ok := ctx.Deadline(); ok {
 				time.Sleep(time.Until(d) - 150*time.Millisecond)
 			}
 			return status.Error(codes.AlreadyExists, "row already exists")
 		case streamingReadMethod:
-			time.Sleep(300 * time.Millisecond)
+			if sawCommit.Load() {
+				time.Sleep(300 * time.Millisecond)
+			}
 		}
 		return invoke()
 	})
@@ -1067,12 +1174,12 @@ func TestALostAnswerThenARefusalIsNeverFailed(t *testing.T) {
 		code    codes.Code
 		message string
 	}{{codes.Aborted, "lost"}, {codes.Internal, "stream terminated by RST_STREAM"}} {
-		for _, second := range []string{beginTransactionMethod, commitMethod} {
+		for _, second := range []string{streamingReadMethod, commitMethod} {
 			for _, code := range []codes.Code{codes.Unauthenticated, codes.PermissionDenied,
 				codes.FailedPrecondition, codes.NotFound, codes.InvalidArgument, codes.OutOfRange,
 				codes.Unimplemented} {
 				name := fmt.Sprintf("lost as %v, then %s %v", lost.code, second, code)
-				var committed atomic.Bool
+				var committed, refused atomic.Bool
 				s, _ := faultStore(t, func(ctx context.Context, method string, call int, invoke func() error) error {
 					if method == commitMethod && !committed.Load() {
 						committed.Store(true)
@@ -1081,13 +1188,19 @@ func TestALostAnswerThenARefusalIsNeverFailed(t *testing.T) {
 						}
 						return status.Error(lost.code, lost.message)
 					}
-					if method == second && committed.Load() {
+					if method == second && committed.Load() && !refused.Swap(true) {
 						return status.Error(code, "refused")
 					}
 					return invoke()
 				})
 				a, r := leasedRows("")
 				out, _ := s.InsertLeasedAuthorization(context.Background(), a, r)
+				if !committed.Load() {
+					t.Errorf("%s: the first commit fault did not fire", name)
+				}
+				if !refused.Load() {
+					t.Errorf("%s: the retry refusal fault did not fire", name)
+				}
 				applied := landed(t, a)
 				if !applied {
 					t.Errorf("%s: the first commit did not apply", name)
@@ -1204,7 +1317,7 @@ func (l *lateSession) fault(ctx context.Context, method string, call int, invoke
 		l.made = l.made || err == nil
 		l.mu.Unlock()
 		return err
-	case beginTransactionMethod, commitMethod:
+	case beginTransactionMethod, commitMethod, streamingReadMethod:
 		l.mu.Lock()
 		l.sent = append(l.sent, method)
 		l.mu.Unlock()
@@ -1595,7 +1708,9 @@ func TestARetryAfterUnknownNeverHoldsTwice(t *testing.T) {
 					return status.Error(codes.DeadlineExceeded, "lost")
 				}
 			case streamingReadMethod:
-				return status.Error(codes.Unavailable, "read-back lost")
+				if commits.Load() > 0 {
+					return status.Error(codes.Unavailable, "read-back lost")
+				}
 			}
 			return invoke()
 		})
@@ -1649,4 +1764,891 @@ func TestPythonAndTheEdgeRaceForAScope(t *testing.T) {
 			t.Errorf("round %d: %d reservations, %d authorizations of the scope", round, res, auths)
 		}
 	}
+}
+
+// --- lease_id, tr_lease guard, run-count classification, and retirement race ---
+
+// leasedRowsFor builds an authorization and reservation pair targeting an
+// existing lease ref without creating a new tr_lease row.
+func leasedRowsFor(ref LeaseRef) (gwauth.AuthorizationRow, gwauth.ReservationRow) {
+	kh := storetest.UniqueID("kh")
+	aid, rid := storetest.UniqueID("gwa"), storetest.UniqueID("res")
+	scope := ref.Workspace + "#" + kh + "#" + storetest.UniqueID("idem")
+	at := time.Date(2026, 10, 19, 2, 0, 0, 123456000, time.UTC)
+	return gwauth.AuthorizationRow{
+			AuthorizationID: aid, WorkspaceID: ref.Workspace, KeyHash: kh, ReservationID: rid,
+			ModelID: "z-ai/glm-5.3", Provider: "wafer", UsageType: "Credits", EstimatedMicrodollars: 2640,
+			CreatedAt: at, Payload: `{"id":"` + aid + `"}`, IdempotencyFingerprint: "fp",
+			StageDBootKid: "kid", LeaseID: ref.LeaseID,
+		},
+		gwauth.ReservationRow{
+			ReservationID: rid, WorkspaceID: ref.Workspace, KeyHash: kh, HoldUsageType: "Credits",
+			AuthorizationID: aid, IdempotencyScope: scope, IdempotencyFingerprint: "fp",
+			ExpiresAt: at.Add(7200 * time.Second),
+		}
+}
+
+// TestLeasedInsertWritesLeaseIDAndChecksLease verifies that InsertLeasedAuthorization:
+//   - writes lease_id on the row and indexes it in tr_gateway_authorization_by_lease;
+//   - admits when admit_floor equals or precedes created_at;
+//   - refuses with LeaseMissing, LeaseRetired, or AdmitFloor with nothing written
+//     when the lease row is absent, retire_at is set, or admit_floor is after created_at;
+//   - performs one keyed read of tr_lease(retire_at, admit_floor) in the same
+//     read-write transaction as the commit, and sends no commit when refused.
+func TestLeasedInsertWritesLeaseIDAndChecksLease(t *testing.T) {
+	s := spikeStore(t)
+	ctx := context.Background()
+
+	t.Run("open lease writes lease_id and index entry", func(t *testing.T) {
+		a, r := leasedRows("")
+		if out, code := s.InsertLeasedAuthorization(ctx, a, r); out != Inserted || code != codes.OK {
+			t.Fatalf("open lease insert: %v (%v), want inserted", out, code)
+		}
+		got, found, err := s.ReadAuthorizationForCompare(ctx, a.AuthorizationID)
+		if err != nil || !found {
+			t.Fatalf("read back: found=%v err=%v", found, err)
+		}
+		if !got.Authorization.LeaseID.Valid || got.Authorization.LeaseID.StringVal != a.LeaseID {
+			t.Fatalf("stored lease_id = %+v, want %q", got.Authorization.LeaseID, a.LeaseID)
+		}
+		var idxAuth string
+		var idxCreated time.Time
+		var count int
+		if err := shared.Single().ReadWithOptions(ctx, "tr_gateway_authorization",
+			spanner.Key{a.LeaseID, false}.AsPrefix(), []string{"authorization_id", "created_at"},
+			&spanner.ReadOptions{Index: authByLeaseIndex}).Do(func(row *spanner.Row) error {
+			count++
+			return row.Columns(&idxAuth, &idxCreated)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if count != 1 || idxAuth != a.AuthorizationID || !idxCreated.Equal(a.CreatedAt) {
+			t.Fatalf("index entry: count=%d auth=%q created=%v, want 1 %q %v",
+				count, idxAuth, idxCreated, a.AuthorizationID, a.CreatedAt)
+		}
+	})
+
+	t.Run("admit_floor equal to or before created_at admits", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			created time.Time
+			offset  time.Duration
+		}{
+			{"equal", time.Date(2026, 10, 19, 2, 0, 0, 123456000, time.UTC), 0},
+			{"equal sub-microsecond", time.Date(2026, 10, 19, 2, 0, 0, 123456789, time.UTC), 0},
+			{"before", time.Date(2026, 10, 19, 2, 0, 0, 123456000, time.UTC), -time.Nanosecond},
+		} {
+			ref := LeaseRef{Workspace: storetest.UniqueID("ws"), LeaseID: NewLeaseID()}
+			a, r := leasedRowsFor(ref)
+			a.CreatedAt = tc.created
+			floor := a.CreatedAt.Add(tc.offset)
+			seedLeaseOn(t, shared, ref.Workspace, ref.LeaseID, nil, &floor)
+			out, code := s.InsertLeasedAuthorization(ctx, a, r)
+			if out != Inserted || code != codes.OK || !landed(t, a) {
+				t.Fatalf("%s: out=%v code=%v landed=%v, want inserted", tc.name, out, code, landed(t, a))
+			}
+			got, found, err := s.ReadAuthorizationForCompare(ctx, a.AuthorizationID)
+			if err != nil || !found || !got.Authorization.LeaseID.Valid || got.Authorization.LeaseID.StringVal != ref.LeaseID {
+				t.Fatalf("%s: read back lease_id=%+v found=%v err=%v", tc.name, got.Authorization.LeaseID, found, err)
+			}
+			if !got.Authorization.CreatedAt.Equal(tc.created) || got.Authorization.CreatedAt.Nanosecond() != tc.created.Nanosecond() {
+				t.Fatalf("%s: persisted created_at=%s (ns=%d), want %s (ns=%d)",
+					tc.name, got.Authorization.CreatedAt.Format(time.RFC3339Nano), got.Authorization.CreatedAt.Nanosecond(),
+					tc.created.Format(time.RFC3339Nano), tc.created.Nanosecond())
+			}
+			if tc.offset == 0 && !got.Authorization.CreatedAt.Equal(floor) {
+				t.Fatalf("%s: persisted created_at=%s != floor=%s",
+					tc.name, got.Authorization.CreatedAt.Format(time.RFC3339Nano), floor.Format(time.RFC3339Nano))
+			}
+		}
+	})
+
+	t.Run("missing, retired, and floor after created_at refuse with nothing written", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			created time.Time
+			seed    func(ref LeaseRef, createdAt time.Time)
+			want    InsertOutcome
+		}{
+			{
+				name: "missing lease",
+				seed: func(LeaseRef, time.Time) {},
+				want: LeaseMissing,
+			},
+			{
+				name: "retired lease",
+				seed: func(ref LeaseRef, createdAt time.Time) {
+					ret := createdAt.Add(-time.Minute)
+					seedLeaseOn(t, shared, ref.Workspace, ref.LeaseID, &ret, nil)
+				},
+				want: LeaseRetired,
+			},
+			{
+				name: "floor 1us after created_at",
+				seed: func(ref LeaseRef, createdAt time.Time) {
+					floor := createdAt.Add(time.Microsecond)
+					seedLeaseOn(t, shared, ref.Workspace, ref.LeaseID, nil, &floor)
+				},
+				want: AdmitFloor,
+			},
+			{
+				name: "floor 1ns after created_at",
+				seed: func(ref LeaseRef, createdAt time.Time) {
+					floor := createdAt.Add(time.Nanosecond)
+					seedLeaseOn(t, shared, ref.Workspace, ref.LeaseID, nil, &floor)
+				},
+				want: AdmitFloor,
+			},
+			{
+				name:    "floor 1ns after sub-microsecond created_at",
+				created: time.Date(2026, 10, 19, 2, 0, 0, 123456789, time.UTC),
+				seed: func(ref LeaseRef, createdAt time.Time) {
+					floor := createdAt.Add(time.Nanosecond)
+					seedLeaseOn(t, shared, ref.Workspace, ref.LeaseID, nil, &floor)
+				},
+				want: AdmitFloor,
+			},
+		} {
+			ref := LeaseRef{Workspace: storetest.UniqueID("ws"), LeaseID: NewLeaseID()}
+			a, r := leasedRowsFor(ref)
+			if !tc.created.IsZero() {
+				a.CreatedAt = tc.created
+			}
+			tc.seed(ref, a.CreatedAt)
+			out, _ := s.InsertLeasedAuthorization(ctx, a, r)
+			applied := landed(t, a)
+			moneySafe(t, tc.name, out, applied)
+			if out != tc.want || applied {
+				t.Errorf("%s: out=%v landed=%v, want %v and nothing written", tc.name, out, applied, tc.want)
+			}
+		}
+	})
+
+	t.Run("one keyed tr_lease read in the same transaction", func(t *testing.T) {
+		var mu sync.Mutex
+		var reads []*spannerpb.ReadRequest
+		var readTxnIDs [][]byte
+		var commits []*spannerpb.CommitRequest
+		note := func(m any) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch req := m.(type) {
+			case *spannerpb.ReadRequest:
+				if req.GetRequestOptions().GetRequestTag() == LeasedEdgeTag {
+					reads = append(reads, proto.Clone(req).(*spannerpb.ReadRequest))
+				}
+			case *spannerpb.CommitRequest:
+				commits = append(commits, proto.Clone(req).(*spannerpb.CommitRequest))
+			}
+		}
+		reset := func() ([]*spannerpb.ReadRequest, [][]byte, []*spannerpb.CommitRequest) {
+			mu.Lock()
+			defer mu.Unlock()
+			r, ids, c := reads, readTxnIDs, commits
+			reads, readTxnIDs, commits = nil, nil, nil
+			return r, ids, c
+		}
+		client, err := emulator.Client(ctx, "spike",
+			option.WithGRPCDialOption(grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string,
+				req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+				note(req)
+				return invoker(ctx, method, req, reply, cc, opts...)
+			})),
+			option.WithGRPCDialOption(grpc.WithChainStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc,
+				cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+				st, err := streamer(ctx, desc, cc, method, opts...)
+				if err != nil {
+					return st, err
+				}
+				var taggedRead atomic.Bool
+				return &rpcStream{
+					ClientStream: st,
+					note: func(m any) {
+						if req, ok := m.(*spannerpb.ReadRequest); ok && req.GetRequestOptions().GetRequestTag() == LeasedEdgeTag {
+							taggedRead.Store(true)
+						}
+						note(m)
+					},
+					noteRecv: func(m any) {
+						if !taggedRead.Load() {
+							return
+						}
+						if prs, ok := m.(*spannerpb.PartialResultSet); ok {
+							if tid := prs.GetMetadata().GetTransaction().GetId(); len(tid) > 0 {
+								mu.Lock()
+								readTxnIDs = append(readTxnIDs, append([]byte(nil), tid...))
+								mu.Unlock()
+							}
+						}
+					},
+				}, nil
+			})))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(client.Close)
+		traced, err := New(client, testConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Admitted path: one keyed tr_lease read (inline begin) + one commit
+		// carrying the exact transaction ID returned by the streaming read.
+		a, r := leasedRows("")
+		reset()
+		if out, _ := traced.InsertLeasedAuthorization(ctx, a, r); out != Inserted {
+			t.Fatalf("traced open insert: %v", out)
+		}
+		gotReads, gotReadTxnIDs, gotCommits := reset()
+		if len(gotReads) != 1 || len(gotReadTxnIDs) != 1 || len(gotCommits) != 1 {
+			t.Fatalf("open insert: %d reads, %d read txn ids, %d commits, want 1, 1, 1",
+				len(gotReads), len(gotReadTxnIDs), len(gotCommits))
+		}
+		rd := gotReads[0]
+		if rd.GetTable() != "tr_lease" || strings.Join(rd.GetColumns(), ",") != "retire_at,admit_floor" {
+			t.Fatalf("read table=%q cols=%v, want tr_lease [retire_at admit_floor]", rd.GetTable(), rd.GetColumns())
+		}
+		keys := rd.GetKeySet().GetKeys()
+		if len(keys) != 1 || len(keys[0].GetValues()) != 2 ||
+			keys[0].GetValues()[0].GetStringValue() != a.WorkspaceID ||
+			keys[0].GetValues()[1].GetStringValue() != a.LeaseID {
+			t.Fatalf("read key=%v, want [%q %q]", keys, a.WorkspaceID, a.LeaseID)
+		}
+		commitTxnID := gotCommits[0].GetTransactionId()
+		if rd.GetTransaction().GetBegin().GetReadWrite() == nil ||
+			len(gotReadTxnIDs[0]) == 0 ||
+			!bytes.Equal(gotReadTxnIDs[0], commitTxnID) {
+			t.Fatalf("read txn=%v readTxnID=%x commitTxnID=%x, want inline RW begin and identical txn id",
+				rd.GetTransaction(), gotReadTxnIDs[0], commitTxnID)
+		}
+		if gotCommits[0].GetRequestOptions().GetTransactionTag() != LeasedEdgeTag ||
+			len(gotCommits[0].GetMutations()) != 2 {
+			t.Fatalf("commit tag=%q mutations=%d, want %q and 2",
+				gotCommits[0].GetRequestOptions().GetTransactionTag(), len(gotCommits[0].GetMutations()), LeasedEdgeTag)
+		}
+
+		// Refused path: one keyed tr_lease read and zero commits.
+		ref := LeaseRef{Workspace: storetest.UniqueID("ws"), LeaseID: NewLeaseID()}
+		ra, rr := leasedRowsFor(ref)
+		ret := ra.CreatedAt
+		seedLeaseOn(t, shared, ref.Workspace, ref.LeaseID, &ret, nil)
+		reset()
+		if out, _ := traced.InsertLeasedAuthorization(ctx, ra, rr); out != LeaseRetired {
+			t.Fatalf("traced retired insert: %v", out)
+		}
+		gotReads, gotReadTxnIDs, gotCommits = reset()
+		if len(gotReads) != 1 || len(gotReadTxnIDs) != 1 || len(gotCommits) != 0 {
+			t.Fatalf("refused insert: %d reads, %d read txn ids, %d commits, want 1, 1, 0",
+				len(gotReads), len(gotReadTxnIDs), len(gotCommits))
+		}
+	})
+}
+
+// TestLeaseRefusalClassificationByRunCount verifies that a lease refusal on
+// callback run 1 returns its refusal outcome directly, while a refusal on a
+// later run is classified Unknown and read back so a commit from an earlier
+// run is never refunded.
+func TestLeaseRefusalClassificationByRunCount(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want InsertOutcome
+	}{
+		{"lease_missing", errLeaseMissing, LeaseMissing},
+		{"lease_retired", errLeaseRetired, LeaseRetired},
+		{"admit_floor", errAdmitFloor, AdmitFloor},
+	} {
+		for form, err := range map[string]error{
+			"raw":     tc.err,
+			"spanner": spanner.ToSpannerError(tc.err),
+			"wrapped": fmt.Errorf("tx: %w", tc.err),
+		} {
+			if got, ae := ClassifyInsert(err, 0); got != Failed || ae {
+				t.Errorf("%s %s run 0: (%v, %v), want (failed, false)", tc.name, form, got, ae)
+			}
+			if got, ae := ClassifyInsert(err, 1); got != tc.want || ae {
+				t.Errorf("%s %s run 1: (%v, %v), want (%v, false)", tc.name, form, got, ae, tc.want)
+			}
+			for _, runs := range []int32{2, 3} {
+				if got, ae := ClassifyInsert(err, runs); got != Unknown || ae {
+					t.Errorf("%s %s run %d: (%v, %v), want (unknown, false)", tc.name, form, runs, got, ae)
+				}
+			}
+		}
+	}
+
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	ctx := context.Background()
+
+	type retryCounts struct {
+		runs      atomic.Int32
+		commits   atomic.Int32
+		guardRead atomic.Int32
+		readBack  atomic.Int32
+	}
+	countedStore := func(t *testing.T, onFirstCommit func(invoke func() error) error) (*Store, *retryCounts) {
+		t.Helper()
+		counts := &retryCounts{}
+		prevBegun := leasedBegun
+		leasedBegun = func() {
+			counts.runs.Add(1)
+			prevBegun()
+		}
+		client, err := emulator.Client(ctx, "spike",
+			option.WithGRPCDialOption(grpc.WithUnaryInterceptor(func(ictx context.Context, method string,
+				req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+				invoke := func() error { return invoker(ictx, method, req, reply, cc, opts...) }
+				if method == commitMethod && counts.commits.Add(1) == 1 {
+					return onFirstCommit(invoke)
+				}
+				return invoke()
+			})),
+			option.WithGRPCDialOption(grpc.WithStreamInterceptor(func(ictx context.Context, desc *grpc.StreamDesc,
+				cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+				st, err := streamer(ictx, desc, cc, method, opts...)
+				if err != nil {
+					return st, err
+				}
+				return &rpcStream{
+					ClientStream: st,
+					note: func(m any) {
+						req, ok := m.(*spannerpb.ReadRequest)
+						if !ok || req.GetRequestOptions().GetRequestTag() != LeasedEdgeTag {
+							return
+						}
+						switch req.GetTable() {
+						case "tr_lease":
+							counts.guardRead.Add(1)
+						case "tr_gateway_authorization":
+							counts.readBack.Add(1)
+						}
+					},
+				}, nil
+			})))
+		if err != nil {
+			leasedBegun = prevBegun
+			t.Fatal(err)
+		}
+		s, err := New(client, testConfig())
+		if err != nil {
+			leasedBegun = prevBegun
+			client.Close()
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			s.WaitLeasedInserts()
+			leasedBegun = prevBegun
+			client.Close()
+		})
+		return s, counts
+	}
+	assertCounts := func(t *testing.T, s *Store, c *retryCounts, wantRuns, wantCommits, wantGuard, wantReadBack int32) {
+		t.Helper()
+		s.WaitLeasedInserts()
+		if got := c.runs.Load(); got != wantRuns {
+			t.Errorf("callback runs=%d, want %d (retries=%d)", got, wantRuns, wantRuns-1)
+		}
+		if got := c.commits.Load(); got != wantCommits {
+			t.Errorf("commits=%d, want %d", got, wantCommits)
+		}
+		if got := c.guardRead.Load(); got != wantGuard {
+			t.Errorf("guard reads=%d, want %d", got, wantGuard)
+		}
+		if got := c.readBack.Load(); got != wantReadBack {
+			t.Errorf("read-back reads=%d, want %d", got, wantReadBack)
+		}
+	}
+
+	// Run 1 commits and its reply is lost as Aborted; before run 2, a census
+	// raises admit_floor past created_at. Run 2 hits errAdmitFloor -> Unknown
+	// -> read-back finds our open row -> Landed (never AdmitFloor).
+	t.Run("run 1 lands then census raises floor before run 2", func(t *testing.T) {
+		a, r := leasedRows("")
+		s, counts := countedStore(t, func(invoke func() error) error {
+			if err := invoke(); err != nil {
+				return err
+			}
+			if _, err := shared.Apply(ctx, []*spanner.Mutation{spanner.Update("tr_lease",
+				[]string{"workspace_id", "lease_id", "admit_floor"},
+				[]any{a.WorkspaceID, a.LeaseID, a.CreatedAt.Add(time.Second)})}); err != nil {
+				return err
+			}
+			return status.Error(codes.Aborted, "lost commit reply")
+		})
+		out, _ := s.InsertLeasedAuthorization(ctx, a, r)
+		applied := landed(t, a)
+		moneySafe(t, "floor after run 1 commit", out, applied)
+		if !applied || out != Landed {
+			t.Fatalf("got out=%v applied=%v, want landed and applied", out, applied)
+		}
+		assertCounts(t, s, counts, 2, 1, 2, 1)
+	})
+
+	// Run 1 commits and its reply is lost as Aborted; before run 2, the row
+	// settles and the lease retires. Run 2 hits errLeaseRetired -> Unknown ->
+	// read-back sees settled row (!isOurs) -> Unknown (never LeaseRetired).
+	t.Run("run 1 lands, row settles and lease retires before run 2", func(t *testing.T) {
+		a, r := leasedRows("")
+		s, counts := countedStore(t, func(invoke func() error) error {
+			if err := invoke(); err != nil {
+				return err
+			}
+			settleAuthRowOn(t, shared, a.AuthorizationID)
+			if _, err := shared.Apply(ctx, []*spanner.Mutation{spanner.Update("tr_lease",
+				[]string{"workspace_id", "lease_id", "retire_at"},
+				[]any{a.WorkspaceID, a.LeaseID, a.CreatedAt.Add(time.Minute)})}); err != nil {
+				return err
+			}
+			return status.Error(codes.Aborted, "lost commit reply")
+		})
+		out, _ := s.InsertLeasedAuthorization(ctx, a, r)
+		applied := landed(t, a)
+		moneySafe(t, "settled and retired after run 1 commit", out, applied)
+		if !applied || out != Unknown {
+			t.Fatalf("got out=%v applied=%v, want unknown and applied", out, applied)
+		}
+		assertCounts(t, s, counts, 2, 1, 2, 1)
+	})
+
+	// Run 1 aborts before applying, then the lease retires before run 2. Run 2
+	// hits errLeaseRetired -> Unknown -> read-back finds nothing -> Unknown.
+	t.Run("run 1 aborts without applying then lease retires before run 2", func(t *testing.T) {
+		a, r := leasedRows("")
+		s, counts := countedStore(t, func(_ func() error) error {
+			if _, err := shared.Apply(ctx, []*spanner.Mutation{spanner.Update("tr_lease",
+				[]string{"workspace_id", "lease_id", "retire_at"},
+				[]any{a.WorkspaceID, a.LeaseID, a.CreatedAt.Add(time.Minute)})}); err != nil {
+				return err
+			}
+			return status.Error(codes.Aborted, "aborted before commit")
+		})
+		out, _ := s.InsertLeasedAuthorization(ctx, a, r)
+		applied := landed(t, a)
+		moneySafe(t, "retired after run 1 abort", out, applied)
+		if applied || out != Unknown {
+			t.Fatalf("got out=%v applied=%v, want unknown and not applied", out, applied)
+		}
+		assertCounts(t, s, counts, 2, 1, 2, 1)
+	})
+}
+
+// TestIsOursChecksLeaseID verifies that isOurs requires lease_id to match and
+// rejects rows with a different or NULL lease_id both directly and on
+// read-back in InsertLeasedAuthorization.
+func TestIsOursChecksLeaseID(t *testing.T) {
+	a, r := leasedRows("")
+	match := StoredAuthorization{
+		AuthorizationID:        a.AuthorizationID,
+		WorkspaceID:            a.WorkspaceID,
+		KeyHash:                a.KeyHash,
+		ReservationID:          spanner.NullString{StringVal: a.ReservationID, Valid: true},
+		ModelID:                a.ModelID,
+		Provider:               a.Provider,
+		UsageType:              a.UsageType,
+		EstimatedMicrodollars:  a.EstimatedMicrodollars,
+		Settled:                false,
+		CreatedAt:              a.CreatedAt,
+		Payload:                spanner.NullString{StringVal: a.Payload, Valid: true},
+		IdempotencyFingerprint: spanner.NullString{StringVal: a.IdempotencyFingerprint, Valid: true},
+		StageDBootKid:          spanner.NullString{StringVal: a.StageDBootKid, Valid: true},
+		LeaseID:                spanner.NullString{StringVal: a.LeaseID, Valid: true},
+	}
+	if !isOurs(a, match) {
+		t.Fatal("identical stored row was not ours")
+	}
+	diff := match
+	diff.LeaseID = spanner.NullString{StringVal: NewLeaseID(), Valid: true}
+	if isOurs(a, diff) {
+		t.Fatal("row with different lease_id read as ours")
+	}
+	nullLease := match
+	nullLease.LeaseID = spanner.NullString{Valid: false}
+	if isOurs(a, nullLease) {
+		t.Fatal("row with NULL lease_id read as ours")
+	}
+
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	s := spikeStore(t)
+	ctx := context.Background()
+
+	// Seed a row with our AuthorizationID and ReservationID but a different
+	// lease_id; readOurRow classifies it rowDoubt (not rowOurs), so both
+	// AlreadyExists and Unknown read-back return Unknown (never Landed).
+	theirs := a
+	theirs.LeaseID = NewLeaseID()
+	if err := pythonInsert(ctx, shared, theirs, r); err != nil {
+		t.Fatal(err)
+	}
+	if row, err := s.readOurRow(a); err != nil || row != rowDoubt {
+		t.Fatalf("readOurRow with different lease_id: row=%v err=%v, want rowDoubt", row, err)
+	}
+	if out, _ := s.InsertLeasedAuthorization(ctx, a, r); out != Unknown {
+		t.Fatalf("AlreadyExists with different lease_id: %v, want unknown", out)
+	}
+
+	// Same differing lease_id on Unknown read-back must remain Unknown (not Landed).
+	faulty, _ := faultStore(t, func(ctx context.Context, method string, call int, invoke func() error) error {
+		if method == commitMethod {
+			return status.Error(codes.Internal, "injected")
+		}
+		return invoke()
+	})
+	if out, _ := faulty.InsertLeasedAuthorization(ctx, a, r); out != Unknown {
+		t.Fatalf("Unknown read-back with different lease_id: %v, want unknown", out)
+	}
+
+	// Positive control: a row with our exact lease_id reads back as rowOurs / Landed.
+	oursA, oursR := leasedRows("")
+	if err := pythonInsert(ctx, shared, oursA, oursR); err != nil {
+		t.Fatal(err)
+	}
+	if row, err := s.readOurRow(oursA); err != nil || row != rowOurs {
+		t.Fatalf("readOurRow with matching lease_id: row=%v err=%v, want rowOurs", row, err)
+	}
+	if out, _ := s.InsertLeasedAuthorization(ctx, oursA, oursR); out != Landed {
+		t.Fatalf("AlreadyExists with matching lease_id: %v, want landed", out)
+	}
+	if out, _ := faulty.InsertLeasedAuthorization(ctx, oursA, oursR); out != Landed {
+		t.Fatalf("Unknown read-back with matching lease_id: %v, want landed", out)
+	}
+}
+
+// TestRetirementRacingLeasedInsert orders Store.InsertLeasedAuthorization
+// against CloseLease, MarkPackDone, and RetireLease using channels (never
+// sleeps), asserting both serializable outcomes and conflict-retry races end
+// in strictly one of "row written, lease not retired" or "lease retired, no row".
+func TestRetirementRacingLeasedInsert(t *testing.T) {
+	s := spikeStore(t)
+	ctx := context.Background()
+
+	type retirePath struct {
+		name  string
+		setup func(t *testing.T) (LeaseRef, func() error)
+	}
+	paths := []retirePath{
+		{
+			name: "CloseLease",
+			setup: func(t *testing.T) (LeaseRef, func() error) {
+				ref, v, read := withPacks(t, s, 2)
+				for pv := int64(1); pv <= 2; pv++ {
+					if ok, err := s.MarkPackDone(ctx, ref, pv); err != nil || !ok {
+						t.Fatalf("mark pack %d: %v %v", pv, ok, err)
+					}
+				}
+				return ref, func() error {
+					c, err := s.CloseLease(ctx, ref, v, read, time.Now())
+					if err != nil {
+						return err
+					}
+					if c.Refused != "" {
+						return status.Errorf(codes.FailedPrecondition, "refused: %s", c.Refused)
+					}
+					return nil
+				}
+			},
+		},
+		{
+			name: "MarkPackDone",
+			setup: func(t *testing.T) (LeaseRef, func() error) {
+				ref, v, read := withPacks(t, s, 2)
+				if ok, err := s.MarkPackDone(ctx, ref, 1); err != nil || !ok {
+					t.Fatalf("mark pack 1: %v %v", ok, err)
+				}
+				closeOf(t, s, ref, v, read)
+				return ref, func() error {
+					ok, err := s.MarkPackDone(ctx, ref, 2)
+					if err != nil {
+						return err
+					}
+					if !ok {
+						return status.Error(codes.FailedPrecondition, "pack not marked")
+					}
+					return nil
+				}
+			},
+		},
+		{
+			name: "RetireLease",
+			setup: func(t *testing.T) (LeaseRef, func() error) {
+				ref, v, read := withPacks(t, s, 2)
+				tmp := storetest.UniqueID("gwa")
+				insertAuthRowOn(t, shared, tmp, ref.Workspace, &ref.LeaseID, false)
+				closeOf(t, s, ref, v, read)
+				for pv := int64(1); pv <= 2; pv++ {
+					if ok, err := s.MarkPackDone(ctx, ref, pv); err != nil || !ok {
+						t.Fatalf("mark pack %d: %v %v", pv, ok, err)
+					}
+				}
+				settleAuthRowOn(t, shared, tmp)
+				return ref, func() error {
+					_, err := s.RetireLease(ctx, ref)
+					return err
+				}
+			},
+		},
+	}
+
+	for _, p := range paths {
+		t.Run(p.name+"/insert before retirement", func(t *testing.T) {
+			ref, retire := p.setup(t)
+			a, r := leasedRowsFor(ref)
+			insertDone := make(chan struct{})
+			var mu sync.Mutex
+			var order []string
+			var out InsertOutcome
+			var retireErr error
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				out, _ = s.InsertLeasedAuthorization(ctx, a, r)
+				mu.Lock()
+				order = append(order, "insert")
+				mu.Unlock()
+				close(insertDone)
+			}()
+			go func() {
+				defer wg.Done()
+				<-insertDone
+				retireErr = retire()
+				mu.Lock()
+				order = append(order, "retire")
+				mu.Unlock()
+			}()
+			wg.Wait()
+			if retireErr != nil {
+				t.Fatalf("retireErr=%v", retireErr)
+			}
+			if len(order) != 2 || order[0] != "insert" || order[1] != "retire" {
+				t.Fatalf("order=%v, want [insert retire]", order)
+			}
+			rowWritten := landed(t, a)
+			retired := leaseRetireAt(t, shared, ref).Valid
+			moneySafe(t, p.name+" insert first", out, rowWritten)
+			if out != Inserted || !rowWritten || retired {
+				t.Fatalf("out=%v rowWritten=%v retired=%v, want inserted, row written, lease not retired",
+					out, rowWritten, retired)
+			}
+		})
+
+		t.Run(p.name+"/retirement before insert", func(t *testing.T) {
+			ref, retire := p.setup(t)
+			a, r := leasedRowsFor(ref)
+			retireDone := make(chan struct{})
+			var mu sync.Mutex
+			var order []string
+			var out InsertOutcome
+			var retireErr error
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				retireErr = retire()
+				mu.Lock()
+				order = append(order, "retire")
+				mu.Unlock()
+				close(retireDone)
+			}()
+			go func() {
+				defer wg.Done()
+				<-retireDone
+				out, _ = s.InsertLeasedAuthorization(ctx, a, r)
+				mu.Lock()
+				order = append(order, "insert")
+				mu.Unlock()
+			}()
+			wg.Wait()
+			if retireErr != nil {
+				t.Fatalf("retireErr=%v", retireErr)
+			}
+			if len(order) != 2 || order[0] != "retire" || order[1] != "insert" {
+				t.Fatalf("order=%v, want [retire insert]", order)
+			}
+			rowWritten := landed(t, a)
+			retired := leaseRetireAt(t, shared, ref).Valid
+			moneySafe(t, p.name+" retire first", out, rowWritten)
+			if out != LeaseRetired || rowWritten || !retired {
+				t.Fatalf("out=%v rowWritten=%v retired=%v, want lease_retired, no row, lease retired",
+					out, rowWritten, retired)
+			}
+		})
+	}
+
+	// Conflict-retry order A: RetireLease sees no open row on attempt 1, aborts
+	// on conflict, InsertLeasedAuthorization commits before attempt 2, and
+	// attempt 2 finds the open row and refuses to retire.
+	t.Run("retire aborts on conflict then sees edge insert", func(t *testing.T) {
+		iso, db := ownStore(t, "raceins")
+		ref := grantOn(t, iso, db, storetest.UniqueID("ws"))
+		v, read := drainAndCommitOn(t, iso, ref)
+		tmp := storetest.UniqueID("gwa")
+		insertAuthRowOn(t, db, tmp, ref.Workspace, &ref.LeaseID, false)
+		if c, err := iso.CloseLease(ctx, ref, v, read, time.Now()); err != nil || c.Refused != "" {
+			t.Fatalf("close: %+v %v", c, err)
+		}
+		if ok, err := iso.MarkPackDone(ctx, ref, v); err != nil || !ok {
+			t.Fatalf("mark pack: %v %v", ok, err)
+		}
+		settleAuthRowOn(t, db, tmp)
+
+		a, r := leasedRowsFor(ref)
+		var attempts atomic.Int32
+		runInsert := make(chan bool, 1)
+		insertDone := make(chan InsertOutcome, 1)
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if !<-runInsert {
+				return
+			}
+			out, _ := iso.InsertLeasedAuthorization(ctx, a, r)
+			insertDone <- out
+		}()
+		iso.retireChecked = func() error {
+			if attempts.Load() == 1 {
+				return status.Error(codes.Aborted, "simulated conflict")
+			}
+			return nil
+		}
+		var insertOut InsertOutcome
+		iso.retireAttempt = func() error {
+			if attempts.Add(1) == 2 {
+				runInsert <- true
+				insertOut = <-insertDone
+			}
+			return nil
+		}
+		t.Cleanup(func() {
+			iso.retireAttempt = nil
+			iso.retireChecked = nil
+		})
+		res, err := iso.RetireLease(ctx, ref)
+		close(runInsert)
+		wg.Wait()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, readErr := db.Single().ReadRow(ctx, "tr_gateway_authorization",
+			spanner.Key{a.AuthorizationID}, []string{"authorization_id"})
+		rowWritten := readErr == nil
+		retired := leaseRetireAt(t, db, ref).Valid
+		if attempts.Load() != 2 || insertOut != Inserted || !rowWritten || retired ||
+			res.Outcome != RetireOpenRow || res.OpenAuthorizationID != a.AuthorizationID {
+			t.Fatalf("attempts=%d insertOut=%v rowWritten=%v retired=%v retireRes=%+v",
+				attempts.Load(), insertOut, rowWritten, retired, res)
+		}
+	})
+
+	// Conflict-retry order B: InsertLeasedAuthorization passes tr_lease read on
+	// attempt 1, aborts before commit, RetireLease commits before attempt 2,
+	// and attempt 2 sees retire_at set and writes nothing.
+	t.Run("insert aborts on conflict then sees retirement", func(t *testing.T) {
+		ref, v, read := withPacks(t, s, 2)
+		tmp := storetest.UniqueID("gwa")
+		insertAuthRowOn(t, shared, tmp, ref.Workspace, &ref.LeaseID, false)
+		closeOf(t, s, ref, v, read)
+		for pv := int64(1); pv <= 2; pv++ {
+			if ok, err := s.MarkPackDone(ctx, ref, pv); err != nil || !ok {
+				t.Fatalf("mark pack %d: %v %v", pv, ok, err)
+			}
+		}
+		settleAuthRowOn(t, shared, tmp)
+
+		waitCtx, cancelWait := context.WithTimeout(ctx, 30*time.Second)
+		defer cancelWait()
+		runRetire := make(chan struct{}, 1)
+		retireDone := make(chan RetireResult, 1)
+		retireErrCh := make(chan error, 1)
+		var retireRan atomic.Bool
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case <-runRetire:
+			case <-waitCtx.Done():
+				retireErrCh <- waitCtx.Err()
+				return
+			}
+			retireRan.Store(true)
+			res, err := s.RetireLease(waitCtx, ref)
+			retireErrCh <- err
+			retireDone <- res
+		}()
+
+		var leaseReads, commitCalls atomic.Int32
+		client, err := emulator.Client(ctx, "spike",
+			option.WithGRPCDialOption(grpc.WithChainUnaryInterceptor(func(fctx context.Context, method string,
+				req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+				if method == commitMethod && commitCalls.Add(1) == 1 {
+					// Roll back attempt 1's transaction on the emulator before
+					// starting RetireLease: the emulator allows only one active
+					// read-write transaction per database at a time, so leaving
+					// attempt 1 open while waiting for RetireLease deadlocks
+					// until InsertDeadline cancels attempt 1.
+					if cr, ok := req.(*spannerpb.CommitRequest); ok && len(cr.GetTransactionId()) > 0 {
+						_, _ = spannerpb.NewSpannerClient(cc).Rollback(waitCtx, &spannerpb.RollbackRequest{
+							Session:       cr.GetSession(),
+							TransactionId: cr.GetTransactionId(),
+						})
+					}
+					runRetire <- struct{}{}
+					select {
+					case <-retireDone:
+					case <-fctx.Done():
+						return status.FromContextError(fctx.Err()).Err()
+					case <-waitCtx.Done():
+						return status.Error(codes.DeadlineExceeded, "retire wait timed out")
+					}
+					return status.Error(codes.Aborted, "simulated conflict")
+				}
+				return invoker(fctx, method, req, reply, cc, opts...)
+			})),
+			option.WithGRPCDialOption(grpc.WithChainStreamInterceptor(func(fctx context.Context, desc *grpc.StreamDesc,
+				cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+				st, err := streamer(fctx, desc, cc, method, opts...)
+				if err != nil {
+					return st, err
+				}
+				return &rpcStream{ClientStream: st, note: func(m any) {
+					if rd, ok := m.(*spannerpb.ReadRequest); ok && rd.GetTable() == "tr_lease" {
+						leaseReads.Add(1)
+					}
+				}}, nil
+			})))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(client.Close)
+		fs, err := New(client, testConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, r := leasedRowsFor(ref)
+		out, _ := fs.InsertLeasedAuthorization(ctx, a, r)
+		cancelWait()
+		wg.Wait()
+		if !retireRan.Load() {
+			t.Fatal("commit interceptor never ran; RetireLease was not triggered")
+		}
+		if err := <-retireErrCh; err != nil {
+			t.Fatal(err)
+		}
+		if leaseReads.Load() != 2 || commitCalls.Load() != 1 {
+			t.Fatalf("leaseReads=%d commitCalls=%d, want 2 lease reads and 1 commit attempt",
+				leaseReads.Load(), commitCalls.Load())
+		}
+		rowWritten := landed(t, a)
+		retired := leaseRetireAt(t, shared, ref).Valid
+		moneySafe(t, "insert aborted then retired", out, rowWritten)
+		if out != Unknown || rowWritten || !retired {
+			t.Fatalf("out=%v rowWritten=%v retired=%v, want unknown, no row, lease retired",
+				out, rowWritten, retired)
+		}
+	})
 }

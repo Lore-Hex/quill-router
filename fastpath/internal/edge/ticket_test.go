@@ -42,7 +42,8 @@ func ticketEdge(t *testing.T, f authorizeFile, c authorizeCase, transport http.R
 	h := &decideEdge{holder: &LateAdmitter{}, logs: &logLines{}, policy: policyOf(t, f, c),
 		rows: &fakeInserter{insert: func(context.Context) store.InsertOutcome { return store.Inserted }},
 		admitter: &fakeAdmitter{authorize: func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
-			return frontdoor.Authorized{Status: frontdoor.Admitted, Envelope: c.Admitted.Envelope, EndOfLife: endOfLifeOf(t, c)}
+			return frontdoor.Authorized{Status: frontdoor.Admitted, Envelope: c.Admitted.Envelope,
+				EndOfLife: endOfLifeOf(t, c), Lease: "test-lease-0123456789a"}
 		}}}
 	h.cache = &recordingCache{KeyCache: warmCache(t, &fakeWorld{c: c}, lookupHashOf(c.body()), c.at())}
 	upstream, _ := url.Parse("https://python.invalid")

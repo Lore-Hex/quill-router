@@ -256,12 +256,19 @@ type AuthorizeOf struct {
 	Ceiling int64 `json:",omitempty"`
 }
 
-// Authorized is an authorize's answer: Admitted with the sealed envelope and
-// the hold's end of life, Busy, Invalid or Failed.
+// Authorized is an authorize's answer: Admitted with the sealed envelope,
+// the hold's end of life, and the lease id that admitted it; or Busy,
+// Invalid, Off or Failed.
 type Authorized struct {
 	Status    Status
 	Envelope  string
 	EndOfLife time.Time
+	// Lease is the lease id that admitted the hold, read from the sealed
+	// envelope so older owners need no new wire field. Production Python
+	// ignores unknown fields; Go clients decode answers with
+	// DisallowUnknownFields (http.go), so the load generator takes the same
+	// release pin as the nodes.
+	Lease string `json:",omitempty"`
 }
 
 // keys are the keys an envelope may be sealed with: the fleet's, then those
@@ -328,7 +335,17 @@ func (f *FrontDoor) Authorize(ctx context.Context, a AuthorizeOf) Authorized {
 		switch {
 		case err != nil, got.Status == Busy:
 		case got.Status == Admitted:
-			return Authorized{Status: Admitted, Envelope: got.Envelope, EndOfLife: got.EndOfLife}
+			env, err := OpenWith(f.keys(), got.Envelope)
+			if err != nil {
+				// An upgraded front door never answers Admitted without its
+				// lease id. Because OpenWith failed, neither Auth nor Lease
+				// is authenticated, so no refund can be sent to the owner;
+				// the hold ends uncharged at its lease's close, as when the
+				// owner cannot seal it (Local.Authorize).
+				f.tally.failed(failedAdmitEnvelope)
+				return Authorized{Status: Failed}
+			}
+			return Authorized{Status: Admitted, Envelope: got.Envelope, EndOfLife: got.EndOfLife, Lease: env.Lease}
 		default:
 			return Authorized{Status: got.Status}
 		}

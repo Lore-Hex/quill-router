@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import json
+from datetime import date
+from html import escape
 from pathlib import Path
 
 import pytest
@@ -17,6 +19,7 @@ from scripts.pricing.base import (
     _coerce_to_model_prices,
     normalize_parser_input,
 )
+from scripts.pricing.gemini_prices import current_price_source
 from scripts.pricing.parsers import gemini as parser
 from scripts.pricing.providers import gemini as provider
 
@@ -171,6 +174,55 @@ def test_official_page_omni_video_models_are_not_priced_as_chat() -> None:
     prices = parser.parse(source)
     assert not [model_id for model_id in prices if "omni" in model_id]
     assert "google/gemini-3.8-flash" in prices
+
+
+def _studio_table(*rows: tuple[str, str]) -> str:
+    return (
+        "<table><thead><tr><th>Feature</th><th>Free Tier</th><th>Paid Tier, per 1M tokens in USD</th></tr></thead>"
+        "<tbody>" + "".join(
+            f"<tr><td>{label}</td><td>Not available</td><td>\n{value}\n</td></tr>"
+            for label, value in rows
+        ) + "</tbody></table>\n"
+    )
+
+
+def test_embedded_standard_table_only_dates_and_cache() -> None:
+    table = _studio_table(
+        ("Input price", "$0.75 through December 31, 2026.\n$1.50 starting January 1, 2027."),
+        ("Output price", "$3.75"), ("Context caching price", "$0.075"),
+    )
+    section = "## Gemini 3.6 Flash {#gemini-3.6-flash}\nBatch\n" + table.replace("0.75", "0.01")
+    section += "\nStandard\n\n" + table
+    shell = "<html><script>Standard</script><noscript><pre>" + escape(section) + "</pre></noscript></html>"
+    for day, prompt in [(date(2026, 12, 31), 750000), (date(2027, 1, 1), 1500000)]:
+        assert parser.parse(current_price_source(shell, today=day)) == {"google/gemini-3.6-flash": {
+            "prompt_micro_per_m": prompt, "completion_micro_per_m": 3750000,
+            "prompt_cached_micro_per_m": 75000,
+        }}
+    with pytest.raises(ValueError, match="ambiguous Standard"):
+        current_price_source(section + "Standard\n" + table)
+
+
+def test_embedded_image_and_input_only_standard_tables() -> None:
+    table = _studio_table(
+        ("Input price", "$1.50 (text/image/video)"),
+        ("Output price", "$7.50 (text and thinking)\n$30.00 (images)\n$0.0336 per 1K image, $0.0504 per 2K image"),
+    )
+    source = "# Gemini Nano Banana 3\n## Pricing {#pricing}\nStandard\n" + table
+    assert provider._nano_price(source) == ModelPrice(1500000, 30000000)
+    square = "## Gemini 3.1 Flash Lite Image {#gemini-3.1-flash-lite-image}\nStandard\n" + table
+    assert provider._square_image_price(
+        square + "1K images consume 1120 tokens", "google/gemini-3.1-flash-lite-image",
+    ) == ModelPrice(1500000, 30000000)
+    decision = "## Pricing {#pricing}\nStandard\n" + _studio_table(
+        ("Input price (text, image, video, audio, PDF)", "$0.10"), ("Output price", "Not applicable (0 output tokens)"),
+    )
+    assert provider._decision_price(decision) == ModelPrice(100000, 0)
+    for bad in ("Batch", "Flex"):
+        with pytest.raises(ValueError):
+            provider._nano_price(source.replace("Standard", bad))
+    with pytest.raises(ValueError):
+        provider._decision_price(decision.replace("USD", "EUR"))
 
 
 def test_ai_studio_omni_routes_are_not_routable_chat() -> None:

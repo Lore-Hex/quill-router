@@ -838,6 +838,7 @@ class Store(Protocol):
         lease_owner: str,
         limit: int,
         lease_seconds: int,
+        excluded_models: frozenset[str] = ...,
     ) -> list[VideoJob]: ...
     def update_video_job(
         self,
@@ -1549,6 +1550,7 @@ class TypedBillingStore(Protocol):
         created_at: datetime | None = ...,
         fastpath_envelope: str | None = ...,
         fastpath_end_of_life: str | None = ...,
+        fastpath_lease_id: str | None = ...,
         lease_headroom_503: bool = ...,
         lease_headroom_floor: int = ...,
     ) -> tuple[str, GatewayAuthorization | None]: ...

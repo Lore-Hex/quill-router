@@ -22,7 +22,7 @@
     "storage_gcp_generation_records:generation_insert_statement": "487437595bca87fd1a20593f66747ac09dea89d49c3465a189e73e0b21d7c0a5",
     "storage_gcp_operational_analytics_outbox:activity_insert_statement": "d7b110b4ca24df2c42f74552e88e51766d2d78ea15c6ae38cdb114813c5a659c",
     "storage_gcp_operational_analytics_outbox:_insert_statement": "d7a1c8970c6a4cab59bf187c34dec4737ed877ab005c160f707b4b70f2ce3870",
-    "storage_gcp_request_records:gateway_authorization_insert_statement": "8702c8c49d10278cfb5d65b91c5ff517ad066a306ea6f652b61116c7e200ffe3",
+    "storage_gcp_request_records:gateway_authorization_insert_statement": "365cde18a31c5bb94c4bfe22a68aa1b0c1589ae4bf57480de6830d9921724efe",
     "storage_gcp_request_records:_current_heartbeat_json_sql": "62f48c68b3ff763ec576e6dc98150e0c0965913bdb1f085733d2a635410785f7",
     "storage_gcp_request_records:_settled_payload_sql": "88f98045ea34ac1b01647e7f0b512d0f27a0430cbaab6852d003d0f9f45df1f3",
     "storage_gcp_request_records:gateway_authorization_settled_statement": "ae5e93de4af73f80e254209da33db4f523641496d30a61d994dce60f137f1952",
@@ -2404,8 +2404,54 @@
         }
       ]
     },
+    "storage_gcp_request_records:constants:4": {
+      "fingerprint": "8536fe61ffe25584e158bfb3826dd3b05c987f57213a7c0c029fd400f9abf31e",
+      "scenarios": [
+        {
+          "bindings": {},
+          "types": {
+            "authorization_id": "STRING",
+            "created_at": "TIMESTAMP",
+            "delivered_usage": "STRING",
+            "estimated_microdollars": "INT64",
+            "finalization_outcome": "STRING",
+            "finalized_cost_microdollars": "INT64",
+            "gateway_request_id": "STRING",
+            "heartbeat_at": "TIMESTAMP",
+            "heartbeat_hash": "STRING",
+            "heartbeat_seq": "INT64",
+            "idempotency_fingerprint": "STRING",
+            "invocation_nonce": "STRING",
+            "key_hash": "STRING",
+            "lease_id": "STRING",
+            "model_id": "STRING",
+            "payload": "STRING",
+            "pricing_snapshot": "STRING",
+            "provider": "STRING",
+            "reservation_id": "STRING",
+            "selected_endpoint_id": "STRING",
+            "stage_d_boot_kid": "STRING",
+            "started_at": "TIMESTAMP",
+            "usage_type": "STRING",
+            "workspace_id": "STRING"
+          }
+        }
+      ]
+    },
+    "storage_gcp_request_records:constants:5": {
+      "fingerprint": "191bc7d194e3e6078e543ab2abfe3cd2c3ed68846eafbc52706702fb60728ed1",
+      "scenarios": [
+        {
+          "bindings": {},
+          "types": {
+            "lease_id": "STRING",
+            "workspace_id": "STRING"
+          }
+        }
+      ]
+    },
     "storage_gcp_request_records:read_gateway_authorization:1": {
-      "fingerprint": "63bc4a77b3a4a0c71c80f190e6cb62d9f35b264bba1f97b8e9c3f998d21b38c4",
+      "fingerprint": "56f1201b93e2cf5b43260e9bc20f757052554e6c8ad58e95e7f1dcf7b7efecab",
       "scenarios": [
         {
           "bindings": {},
@@ -5137,7 +5183,7 @@
     "storage_gcp:SpannerStore.reserve_earnings_cashout.txn": "c9bb2c5a837c6a90cae7533db1eca0eb04a70fba0690783a89f27bdc7ae22ebc",
     "storage_gcp:SpannerStore.release_earnings_cashout.txn": "388a70c4eb9250f38b3c0de6fd47ef656942e170b28cbc44f2aded31a08cbddd",
     "storage_gcp:SpannerStore.ensure_earnings_account.txn": "3b8b24a33d9fd21c48fd2874d95cdb2180d64242ecb2319c151d41603bf75a20",
-    "storage_gcp:SpannerStore._authorize_gateway_leased.txn": "e0d7dd393533de8693295ae4b7428ce8de6a5ef93822ba3f0840a58c0830c657",
+    "storage_gcp:SpannerStore._authorize_gateway_leased.txn": "d212acec06c0a7ed03c10a91f0b8993cd1febf70578630e953c84b417444e20d",
     "storage_gcp:SpannerStore.typed_finalize_leased_result.txn": "f77ee92a6773c3a162d63dbb91e0f4e59667a76ebca3b408d0d44ba2a5802137",
     "storage_gcp:SpannerStore.list_trust_tier_workspace_ids": "23274f4aadb7fb256a7d77dceeb8cc3eea2a821cfc5b57bc85ef38e3c20c7d49",
     "storage_gcp:SpannerStore.list_receipt_keys": "034fc4c2aa0e3f4e61b560cf0918985acb48d2df2ac8deeef6fa8bce0e0b4638",
@@ -5180,11 +5226,11 @@
     "storage_gcp_authorize:typed_finalize_atomic.speculative_batch": "1b8803d8c43dd8699f32d77df1322ad36429a38cf4ca93a1f17ca1aa95fccd51",
     "storage_gcp_authorize:key_window_limit_decision": "c3a6a446d41d22101d05f45a45017f26d4e033b012295550785b6dc5e92d332b",
     "storage_gcp_authorize:reap_expired_reservations_result": "fc7b95b37a88dff8e4ed2e1cc873d868298d14cfdf59d031bcf9395ca19cb758",
-    "storage_gcp_authorize:typed_finalize_atomic.txn": "e2878f7b195cfca1739b344d3190a8d098243095540be148d1bde9c4f4f1f442",
+    "storage_gcp_authorize:typed_finalize_atomic.txn": "4ecb8ebe206493a666daae59527a441f6601d525ae05bb0be7aed81e91028b1e",
     "storage_gcp_authorize:key_lifetime_cap_precheck": "4e9ee17c7e9363a1fc3a9d614f15148ad6fb20ff04d272785809beef92ab0b4c",
     "storage_gcp_authorize:credit_exhaustion_precheck": "2b74957c929a595d7177fa13c738d8758ef91c89e40d2c1dfd3a307857ef739b",
-    "storage_gcp_authorize:_finalize_reaped_reservation_atomic.txn": "92d671b3970bd78e14f65f8a6ab0c743b43b43e889a99ec31a9d6eebb557ebf5",
-    "storage_gcp_authorize:settle_atomic.txn": "5415d0c16b4dd6fc436ca4e86128d9173d00879624bb16f236b578b00a7935d8",
+    "storage_gcp_authorize:_finalize_reaped_reservation_atomic.txn": "5c9a7311f1cd6e71700e219e1f3ef50a7056a021bafe1015045114b156f610fe",
+    "storage_gcp_authorize:settle_atomic.txn": "28dfef7573354b7fd4d5372cbbb25de7380245418ff4ee21f31d8a1a67d4147a",
     "storage_gcp_authorize:_outbox_table_available": "40f44f259524be5dc275f8a3400fc40fc5b8fe850c0482362de0382296e3f910",
     "storage_gcp_batch_dml:execute_batch_dml": "cf69cc8e1a62f4028bd2370e9d3d22e5f6f28856795ef05514f1f8dbc5130169",
     "storage_gcp_counter_dml:reserve_credit": "918d7a73492b0dbee6d859c244f96ba9a90b4c25f049dcd90d4cad292794fbb9",
@@ -5244,11 +5290,12 @@
     "storage_gcp_legacy_reservations:legacy_reservation_snapshot": "c5b3818e113170d5fda5422e9c83441ee7119014e4a74afd80330cf735b965d7",
     "storage_gcp_operational_analytics_outbox:SpannerOperationalAnalyticsOutbox._enqueue_tx": "99d2a2f669e53e54014e83d8f1ed598c6003b63d010c06adcaf2250e497dd92f",
     "storage_gcp_operational_analytics_outbox:SpannerOperationalAnalyticsOutbox.oldest_enqueued_at": "178dbad6786105bf7dd13e736189503a4df7c3df9cde6f7d136c6896bc3baafc",
-    "storage_gcp_request_records:insert_gateway_authorization": "e547302283bdfc7c831a1506268696f600c4548d1d2bf56c6b45a66dacadc247",
+    "storage_gcp_request_records:check_lease_admit_tx": "ddbd25e7661d3cb4f3837d5aa7f1d8b0c91830c22b7c8f5f6531ee4a6ca43885",
+    "storage_gcp_request_records:insert_gateway_authorization": "60a87aad8d7077d3682bbfa18eaf10d4e6a7209bdef1f44e8e788d16bfbe199d",
     "storage_gcp_request_records:mark_gateway_authorization_settled": "e889d9811b28a018f96d51a27c17d5adea64f85f03cdd65f262470e182414a7a",
     "storage_gcp_request_records:complete_gateway_authorization_retention": "e3b9c853d68ba2f1f5900a9d15e1cac6f8a526692414f5590be4c685c2b6328c",
     "storage_gcp_request_records:clear_gateway_authorization_retention": "314e768b1b786335aedac687a810f1047c91a543c951f84d1a2232d9efb0c648",
-    "storage_gcp_request_records:read_gateway_authorization": "63bc4a77b3a4a0c71c80f190e6cb62d9f35b264bba1f97b8e9c3f998d21b38c4",
+    "storage_gcp_request_records:read_gateway_authorization": "56f1201b93e2cf5b43260e9bc20f757052554e6c8ad58e95e7f1dcf7b7efecab",
     "storage_gcp_request_records:read_gateway_authorization_by_gateway_request_id": "35327f025b4c16f9c73c53adc04fb1f9d78da8dcb1cceb1edc16ada6a77baf90",
     "storage_gcp_settle_outbox:_resolve_done_retention_tx": "5f60121b3a9a6040d4c5db3d01b32da0b28bb49a716a5a2fb3386a43d5416de7",
     "storage_gcp_settle_outbox:_mark_done_tx": "d18c2a9ba8bf5498d523f66de836eb28463f3f4fc86d62509d69d0da31c31d4f",

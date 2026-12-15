@@ -399,7 +399,8 @@ func pythonOfCase(t *testing.T, f authorizeFile, c authorizeCase) (func(http.Res
 	case "unavailable":
 		if e.Python.Status != 0 {
 			// Python failed outright where Go answers the 503 (a
-			// FailedPrecondition it counts permanent, §8.4).
+			// FailedPrecondition from the statements, before Python's
+			// client could send a commit, §8.4).
 			return answerWith(e.Python.Status, []byte(`{"detail":"Internal Server Error"}`)),
 				ClassPythonError + "." + fmt.Sprint(e.Python.Status)
 		}

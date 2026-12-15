@@ -49,6 +49,7 @@ DAILY_VIDEO_PROFILES: tuple[DailyVideoProfile, ...] = (
         480_000,
         True,
     ),
+    DailyVideoProfile("sand-ai/magi-2", "fal", 4, "1080p", 480_000),
 )
 _VIDEO_ROTATION_EPOCH = date(2026, 8, 3)
 
