@@ -1318,14 +1318,20 @@ Python, a row whose hold was given back; so nothing that can follow an
 applied commit refunds. Every read is by primary key on
 `tr_gateway_authorization`, so no extra index is needed.
 
-**Where Go differs from Python on purpose.** A `FailedPrecondition` with
-the callback run once is `Unknown` in Go (the 503, hold kept); Python
-counts it permanent and fails the request with a 500. An `Aborted` from a
-transaction whose callback ran once is `Failed` in Go (refund, pass);
-Python counts it transient and answers 503 after an empty read-back.
-`ABORTED` never applies a commit, so the refund is safe and the pass serves
-the request. In practice the client retries `Aborted` until the deadline,
-which then ends the insert as `Unknown`.
+**Where Go differs from Python on purpose.** Python's leased insert
+classifies a failure by whether a run of its callback finished its
+statements, so that its client could have sent a commit (the client sends
+one only after a run returns); Go counts a callback run when it begins.
+Before a commit could be sent, Python raises the failure whatever the code
+(nothing of ours applied) and the route gives the hold back; Go answers a
+code after the callback began `Unknown`. So a `FailedPrecondition` from the
+statements fails the request with a 500 in Python, after a refund, and is
+`Unknown` in Go. An `Aborted` from a transaction whose callback ran once is
+`Failed` in Go (refund, pass); in Python, once a commit could have been
+sent, it answers 503 after an empty read-back. `ABORTED` never applies a
+commit, so the refund is safe and the pass serves the request. In practice
+the client retries `Aborted` until the deadline, which then ends the insert
+as `Unknown`.
 An `AlreadyExists` whose row is our own authorization is `Landed` in Go.
 Python's leased authorize checks for its own row too, more narrowly: it
 reads the typed row under its own authorization id (one strong read,
@@ -1333,8 +1339,11 @@ without `get_gateway_authorization`'s fallback to the legacy entity store,
 which never holds a leased row), and a row naming the reservation id this
 attempt wrote, not settled, is `ACCEPTED` with the hold kept. Python
 compares only the id, that reservation id (fresh to the call, so only our
-own insert writes it) and `settled`; Go compares every column and answers
-a row naming our reservation with other content `Unknown`. Any other row
+own insert writes it) and `settled`; Go compares every column but the
+retired spend-lease ones and answers a row naming our reservation with
+other content `Unknown`. Python reads only once a commit could have been
+sent: before then the row is not ours, and the `AlreadyExists` goes
+straight to `replay()`. Any other row
 goes to `replay()`, as before, whose `REPLAY` the route answers by
 releasing this attempt's hold; a read that fails is `LeasedOutcomeUnknown`
 (the 503, hold kept). Our own row already settled is `rowDoubt`, so
@@ -1352,16 +1361,21 @@ commit's answer; `tests/test_fastpath_leased_own_row.py` holds Python's by
 answering an applied commit `Aborted` inside the real Spanner client's
 transaction runner.
 
-The read-back after an outcome left open uses the same check in Python:
-our row, not settled, is `ACCEPTED`; no row, another row under our id, our
-row settled, or a read that fails is `LeasedOutcomeUnknown`, as Go answers
-them. Python reads back after the codes it counts transient (the six of
-`is_transient_store_error`) and after `Unknown`, `DataLoss` and
-`Cancelled`, which leave a commit's outcome open too (Spanner answers
-`UNKNOWN` when it has lost track of a commit's outcome) and which Go's
-table above reads back. Before, those three reached the route's catch-all,
-which released the hold of a row that may have landed, and a settled row
-of ours read back after a deadline was `ACCEPTED`.
+Once a commit could have been sent, every other failure reads back by the
+same check in Python, whatever its code: our row, not settled, is
+`ACCEPTED`; no row, another row under our id, our row settled, or a read
+that fails is `LeasedOutcomeUnknown` (the 503, hold kept), as Go answers
+them. That covers a lost answer or a deadline, `Unknown` (Spanner answers
+it when it has lost track of a commit's outcome), `DataLoss`, `Cancelled`,
+and a commit the client resent after its stream broke (`Internal`,
+`RST_STREAM`) whose resend was refused (`NotFound`, `FailedPrecondition`,
+`PermissionDenied`, `Unauthenticated`), the table's rows above. Before,
+Python read back only after the six codes of `is_transient_store_error`:
+any other code reached the route's catch-all, which released the hold of a
+row that may have landed; a transient code before any commit kept the hold
+until the lease's owner released it uncharged (its end of life and grace
+passed); and a settled row of ours read back after a deadline was
+`ACCEPTED`.
 
 **G9 notes.** Classify with `spanner.ErrCode(err)`, which unwraps the
 client's error types, not a raw `status.FromError`. Run the admit, the
