@@ -16,6 +16,7 @@ EMBED_NATIVE = frozenset({
     "BAAI/bge-m3-multi",
     "BAAI/bge-m3-multi-8k",
     "google/embeddinggemma-2",
+    "intfloat/multilingual-e5-large-instruct",
     "nvidia/llama-nemotron-embed-vl-1b-v2",
     "nvidia/Nemotron-3-Embed-1B-NVFP4",
     "nvidia/Nemotron-3.5-Embed-1B-BF16",
