@@ -133,6 +133,7 @@ from trusted_router.fortanix_launch import (
     launch_offer_facts,
 )
 from trusted_router.gateway_processing import GATEWAY_HOP_CLAIM, gateway_processing_claim
+from trusted_router.image_generation import IMAGE_JOB_COUNTS
 from trusted_router.marketing_experiments import GoogleSearchExperimentCell
 from trusted_router.measured import (
     measured_for_model,
@@ -8408,6 +8409,8 @@ def _model_faq_items(
         media_unit = {"image": "per image", "video": "per second of video"}.get(
             str(route_evidence.get("media_kind") or "")
         )
+        if count := IMAGE_JOB_COUNTS.get(model.id):
+            media_unit = f"per set of {count} images"
         media_lowest = route_evidence["lowest_prompt_price"]
         price_answer = (
             f"The current Credits price is {fetch_price_label()}. No token charge applies."

@@ -6,7 +6,10 @@ from tests.fixture_routes import serve_on_fixture_route
 from tests.lifecycle_clock import pin_request_clock_before
 from trusted_router.catalog_deployment import apply_gateway_admission_holds
 from trusted_router.image_generation import ALIBABA_IMAGES
-from trusted_router.provider_contracts import provider_model_available_from_gateway_region
+from trusted_router.provider_contracts import (
+    ATLAS_IMAGES,
+    provider_model_available_from_gateway_region,
+)
 from trusted_router.provider_lifecycle import DEEPINFRA_DREX_MAX_RETIREMENT_AT
 
 # Routes with a scheduled retirement: the gateway contract is checked on the
@@ -18,6 +21,7 @@ _RETIRES_AT = dict.fromkeys(
 
 
 @pytest.mark.parametrize("provider,model", [
+    *(("atlas-cloud", model) for model in ATLAS_IMAGES),
     ("tencent", "tencent/hy-image-v3.5-preview"),
     ("deepinfra", "nace-ai/drex-max"),
     ("deepinfra", "nace-ai/drex-max-finance"),
@@ -130,6 +134,7 @@ def test_exact_native_routes_require_a_qualified_gateway(monkeypatch, provider, 
         "upstage/solar-decide": "solar-decide",
         "upstage/solar-decide-flash": "solar-decide-flash",
         **{mid: spec[0] for mid, spec in ALIBABA_IMAGES.items()},
+        **ATLAS_IMAGES,
         "bytedance-seed/seedream-4.5": "seedream-4-5-251128",
         "bytedance-seed/seedream-5-0-flash": "dola-seedream-5-0-flash-260915",
         "bytedance-seed/seedream-5-0-pro": "dola-seedream-5-0-pro-260628",

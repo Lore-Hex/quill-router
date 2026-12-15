@@ -222,11 +222,16 @@ def test_wave2_manifests_publish_only_live_eligible_routes() -> None:
         for row in manifests["atlas-cloud"]["models"]
         if "image" in row["upstream_id"].casefold()
     ]
-    assert atlas_image_rows
+    native_images = [row for row in atlas_image_rows if row["id"] in atlas_cloud.ATLAS_IMAGES]
+    assert {row["id"]: row["upstream_id"] for row in native_images} == atlas_cloud.ATLAS_IMAGES
+    assert all(row["endpoints"] == ["images"] and row["model_type"] == "image"
+               and row["fixed_output_price_microdollars"] == {"1k": 85_714} for row in native_images)
+    legacy = [row for row in atlas_image_rows if row["id"] not in atlas_cloud.ATLAS_IMAGES]
+    assert legacy
     assert all(
         row.get("routable") is False
         and row.get("routable_reason") == "delisted-upstream"
-        for row in atlas_image_rows
+        for row in legacy
     )
     assert all(row["upstream_id"] for raw in manifests.values() for row in raw["models"])
     built = catalog_vehicles.registry_endpoints()

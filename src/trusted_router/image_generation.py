@@ -12,7 +12,16 @@ from decimal import Decimal
 from typing import Final
 
 from trusted_router.pricing import customer_fixed_price_microdollars
-from trusted_router.provider_contracts import FAL_SQUARE_IMAGES, GEMINI_1K_IMAGES, OPENAI_IMAGE_26
+from trusted_router.provider_contracts import (
+    ATLAS_IMAGES,
+    FAL_SQUARE_IMAGES,
+    GEMINI_1K_IMAGES,
+    OPENAI_IMAGE_26,
+)
+
+# These variants are priced per indivisible four-image job, not per PNG.
+ATLAS_JOB_PRICES: Final = {"1k": 85_714}
+IMAGE_JOB_COUNTS: Final = {model: 4 for model in ATLAS_IMAGES}
 
 XAI_IMAGINE_2: Final = "x-ai/grok-imagine-image-2.0"
 HY_IMAGE_NATIVE: Final = "hy-image-v3.5-preview"
@@ -34,6 +43,7 @@ ALIBABA_IMAGES: Final = {
 }
 
 IMAGE_MODEL_IDS: Final[tuple[str, ...]] = (
+    *ATLAS_IMAGES,
     *OPENAI_IMAGE_26,
     *ALIBABA_IMAGES,
     *GOOGLE_SQUARE_IMAGES,
@@ -91,6 +101,7 @@ GEMINI_IMAGE_MODEL_IDS: Final[frozenset[str]] = frozenset(
 )
 
 FIXED_IMAGE_PRICES_MICRODOLLARS: Final[dict[str, dict[str, int]]] = {
+    **{model: ATLAS_JOB_PRICES for model in ATLAS_IMAGES},
     XAI_IMAGINE_2: XAI_IMAGE_PRICES,
     HY_IMAGE: HY_IMAGE_PRICES,
     **{model: {"1k": price} for model, (_, price) in ALIBABA_IMAGES.items()},
@@ -218,8 +229,9 @@ IMAGE_NATIVE_SIZES: Final[dict[str, tuple[str, str]]] = {
 def image_supported_parameters(model_id: str) -> dict[str, dict[str, object]]:
     """OpenRouter-compatible machine-readable capability descriptors."""
 
+    n = IMAGE_JOB_COUNTS.get(model_id, 1)
     parameters: dict[str, dict[str, object]] = {
-        "n": {"type": "range", "min": 1, "max": 1, "default": 1},
+        "n": {"type": "range", "min": n, "max": n, "default": n},
     }
     if model_id in OPENAI_IMAGE_26:
         parameters.update({
@@ -308,6 +320,11 @@ def image_supported_parameters(model_id: str) -> dict[str, dict[str, object]]:
                 "input_references": {"type": "range", "min": 0, "max": 0},
             }
         )
+    if model_id in ATLAS_IMAGES:
+        parameters.update({
+            "size": {"type": "enum", "values": ["1024x1024"], "default": "1024x1024"},
+            "output_format": {"type": "enum", "values": ["png"], "default": "png"},
+        })
     return parameters
 
 
@@ -339,7 +356,7 @@ def image_pricing_by_resolution(
         return [
             {
                 "billable": "output_image",
-                "unit": "image",
+                "unit": "request" if model_id in IMAGE_JOB_COUNTS else "image",
                 "variant": variant,
                 "cost_usd": customer_fixed_price_microdollars(cost) / 1_000_000,
             }

@@ -4614,6 +4614,16 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
             "stating a location."
         ),
     ),
+    "midjourney": ModelOrigin(
+        country=None,
+        lab_name="Midjourney",
+        source_url="https://docs.midjourney.com/hc/en-us/articles/32199405667853-Version",
+        note=(
+            "Midjourney publishes the V series and develops Niji with Spellbrush. "
+            "Its version guide does not identify a single development country. "
+            "Distribution via Youchuan or Atlas Cloud does not establish model origin."
+        ),
+    ),
     "microsoft": ModelOrigin(
         country=PROVIDER_JURISDICTION_US,
         lab_name="Microsoft Research",
