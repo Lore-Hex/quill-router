@@ -138,8 +138,6 @@ from trusted_router.measured import (
     validated_model_snapshot,
 )
 from trusted_router.middleware import current_csp_nonce
-from trusted_router.model_changes import last_route_changes
-from trusted_router.model_changes import timestamp as model_change_timestamp
 from trusted_router.model_kinds import MODEL_KINDS, media_price, model_kind, model_kind_view
 from trusted_router.model_regions import (
     EU_MEMBER_COUNTRIES,
@@ -6465,18 +6463,16 @@ def sitemap_models_xml(settings: Settings) -> str:
     domain = settings.trusted_domain
     paths: list[tuple[str, str, str]] = []
     by_model = _performance_by_model(settings)
-    changed = _model_lastmods()
+    # Live model pages carry no lastmod: they show prices and measurements that
+    # change without a recorded date, and a date that misses those changes
+    # would cost the trust the dated pages below depend on.
     lastmods: dict[str, str] = {}
     for model in _public_models_for_seo():
-        model_paths = [f"/models/{model.id}"]
+        paths.append((f"/models/{model.id}", "daily", "0.8"))
         measured = by_model.get(model.id, [])
-        paths.append((model_paths[0], "daily", "0.8"))
         for section in MODEL_SEO_SECTIONS:
             if _model_section_indexable(model, section, measured):
-                model_paths.append(f"/models/{model.id}/{section}")
-                paths.append((model_paths[-1], "daily", "0.7"))
-        if model.id in changed:
-            lastmods.update(dict.fromkeys(model_paths, changed[model.id]))
+                paths.append((f"/models/{model.id}/{section}", "daily", "0.7"))
     for mid in HISTORY_PAGES:
         history = model_history(mid)
         if history and archive_indexable((mid,), {mid: history}):
@@ -6493,34 +6489,15 @@ def sitemap_comparisons_xml(settings: Settings) -> str:
     paths: list[tuple[str, str, str]] = [
         (f"/compare/models/page/{page}", "weekly", "0.4") for page in range(2, page_count + 1)
     ]
-    changed = _model_lastmods()
+    # Live pairs show current prices, so like live model pages they carry no lastmod.
+    paths.extend((f"/compare/models/{left.id}/vs/{right.id}", "weekly", "0.5") for left, right in pairs)
     lastmods: dict[str, str] = {}
-    for left, right in pairs:
-        path = f"/compare/models/{left.id}/vs/{right.id}"
-        paths.append((path, "weekly", "0.5"))
-        # A pair changes when either side's routes or prices do. A side with no
-        # recorded change has been stable since the history began.
-        if dates := [changed[mid] for mid in (left.id, right.id) if mid in changed]:
-            lastmods[path] = max(dates)
     for pair in history_pairs:
         path = "/compare/models/" + "/vs/".join(pair)
         paths.append((path, "monthly", "0.4"))
         if dates := [h.removed for mid in pair if (h := model_history(mid))]:
             lastmods[path] = max(dates)
     return _sitemap_urlset(domain, paths, lastmods)
-
-
-def _model_lastmods() -> dict[str, str]:
-    """Date of each model's latest recorded route or privacy change (not price).
-
-    Hourly price refreshes are left out so lastmod moves only when the page's
-    substance changes; a model with no recorded change gets no lastmod instead
-    of today's date.
-    """
-    return {
-        model_id: effective_at[:10]
-        for model_id, effective_at in last_route_changes(model_change_timestamp(datetime.now(UTC))).items()
-    }
 
 
 def _sitemap_urlset(

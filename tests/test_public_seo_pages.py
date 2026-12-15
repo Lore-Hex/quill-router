@@ -192,19 +192,28 @@ def test_sitemap_lastmod_is_a_real_content_date(client: TestClient) -> None:
     post = published_posts()[0]
     assert f"<loc>https://trustedrouter.com{post.href}</loc><lastmod>{post.published_date}</lastmod>" in core
 
+    # Live model and comparison pages show prices and measurements that change
+    # without a recorded date, so they carry no lastmod. Archives keep the
+    # date the model left the catalog.
+    today = datetime.now(UTC).date().isoformat()
     models = client.get("/sitemap-models.xml").text
-    changed = dashboard._model_lastmods()
-    assert changed
-    assert max(changed.values()) <= datetime.now(UTC).date().isoformat()
-    checked = 0
-    for model_id, day in changed.items():
-        loc = f"<loc>https://trustedrouter.com/models/{model_id}</loc>"
-        if loc in models:
-            archive = model_history(model_id)
-            expected_date = archive.removed if archive else day
-            assert f"{loc}<lastmod>{expected_date}</lastmod>" in models
-            checked += 1
-    assert checked >= 100
+    archived = live = 0
+    for loc, lastmod in re.findall(r"<loc>https://trustedrouter\.com/models/([^<]+)</loc>(?:<lastmod>([^<]+)</lastmod>)?", models):
+        history = model_history(loc)
+        if history:
+            assert lastmod == history.removed <= today
+            archived += 1
+        else:
+            assert lastmod == "", loc
+            live += 1
+    assert archived >= 50 and live >= 100
+    comparisons = client.get("/sitemap-comparisons.xml").text
+    dated = re.findall(r"<loc>https://trustedrouter\.com/compare/models/([^<]+)</loc><lastmod>([^<]+)</lastmod>", comparisons)
+    assert dated
+    for path, lastmod in dated:
+        pair = tuple(path.split("/vs/"))
+        removed = [h.removed for mid in pair if (h := model_history(mid))]
+        assert removed and lastmod == max(removed) <= today, path
 
 
 @pytest.mark.provider_health
