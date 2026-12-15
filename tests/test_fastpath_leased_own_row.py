@@ -1,17 +1,25 @@
 """A leased authorize (SpannerStore._authorize_gateway_leased, tag
-tr_authorize_leased) whose first commit applied but whose answer was lost:
-the Spanner client runs the transaction again by itself, and the second
-run's inserts meet the first run's rows (AlreadyExists). Those rows are this
-attempt's own authorization, admitted, so the answer is ACCEPTED and the
-lease's hold is kept, as Go's own-id check answers it (Landed,
-docs/design/fast-admission-e2-decide.md section 8.4). Another attempt's row
-under the same idempotency scope still answers as a replay, and the hold
-this attempt took goes back.
+tr_authorize_leased) that meets its own rows: the transaction callback runs
+again after a run whose commit applied, so the second run's inserts fail
+with AlreadyExists on the rows the first run wrote. Those rows are this
+attempt's own authorization, admitted: ACCEPTED, the lease's hold kept, as
+Go's own-id check answers it (Landed, docs/design/fast-admission-e2-decide.md
+section 8.4). Another attempt's row under the same idempotency scope, or any
+row under our id that is not ours, still answers as today, and the hold this
+attempt took goes back.
 
-The transaction runs through the real google-cloud-spanner Session and
-Transaction (run_in_transaction, batch_update, commit, rollback), with only
-the RPCs answered from the fake database: the second run, and the
-AlreadyExists it meets, are the client library's own.
+The fault is injected: the first commit applies on the fake server and the
+client is answered Aborted, which the client library's runner retries by
+running the callback again. Spanner documents that an Aborted commit applied
+nothing, and the Python client resends a commit that met a transport error
+as the same transaction rather than running the callback again, so for
+Python this is the defensive case the check covers; section 8.4 lists the
+codes after which Go's client runs again a callback whose commit may have
+applied. Everything after the injected answer is real: the transactions run
+through the google-cloud-spanner Session and Transaction (inline begin on
+batch DML, commit, the retry on Aborted, rollback, storage_gcp_io's RPC
+deadlines), on a plain and a multiplexed session, with only the RPCs
+answered from the fake database.
 """
 
 from __future__ import annotations
@@ -51,7 +59,10 @@ from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.storage import _STORE_PROXY, configure_store
 from trusted_router.storage_gcp_authorize import AuthorizeOutcome
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
-from trusted_router.storage_gcp_keys import _gateway_authorization_idempotency_index_id
+from trusted_router.storage_gcp_keys import (
+    SpannerApiKeys,
+    _gateway_authorization_idempotency_index_id,
+)
 from trusted_router.storage_models import CreditAccount, Workspace
 
 WORKSPACE = "ws-leased-own-row"
@@ -178,7 +189,7 @@ class _SdkDatabase:
         _client=SimpleNamespace(project="offline", _client_context=None, _query_options=None),
     )
 
-    def __init__(self, fake_db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    def __init__(self, fake_db: Any, monkeypatch: pytest.MonkeyPatch, *, multiplexed: bool) -> None:
         self._fake_db = fake_db
         self._tx_seq = 0
         self._staged: dict[bytes, _FakeTransaction] = {}
@@ -196,7 +207,10 @@ class _SdkDatabase:
             commit=self._commit,
             rollback=self._rollback,
         )
-        self.session = Session(self)
+        # Production's read-write transactions may run on a multiplexed
+        # session (the client then carries the aborted run's transaction id
+        # into the retry); the tests run both kinds.
+        self.session = Session(self, is_multiplexed=multiplexed)
         self.session._session_id = "offline"
         gcp_io.configure_spanner_rpc_deadlines(self)
 
@@ -275,16 +289,22 @@ class _SdkDatabase:
         return self.session.run_in_transaction(callback, **kwargs)
 
 
-def _attach_sdk_runner(store: Any, database: Any, monkeypatch: pytest.MonkeyPatch) -> _SdkDatabase:
-    sdk_db = _SdkDatabase(database, monkeypatch)
+def _attach_sdk_runner(
+    store: Any, database: Any, monkeypatch: pytest.MonkeyPatch, *, multiplexed: bool = False,
+) -> _SdkDatabase:
+    sdk_db = _SdkDatabase(database, monkeypatch, multiplexed=multiplexed)
     store._param_types = spanner_param_types
     monkeypatch.setattr(database, "run_in_transaction", sdk_db.run_in_transaction)
     return sdk_db
 
 
+SESSIONS = pytest.mark.parametrize("multiplexed", [False, True], ids=["session", "multiplexed"])
+
+
 def _commit_then_lose_the_answer(database: Any) -> Callable[[_FakeTransaction | None], None]:
-    """The first commit applies on the server; its answer is lost, and the
-    client sees Aborted, which its own runner retries."""
+    """The injected fault: the first commit applies on the server and the
+    client is answered Aborted, which its own runner retries by running the
+    callback again."""
 
     def action(staged: _FakeTransaction | None) -> None:
         assert staged is not None and database._try_commit(staged)
@@ -298,12 +318,37 @@ def _scope_row(database: Any, key_hash: str, idempotency_key: str) -> dict[str, 
     return dict(database.reservations[database.reservation_idemp[scope]])
 
 
+def _land_with_the_fake_runner(
+    store: Any, database: Any, sdk_db: _SdkDatabase, fake_run: Any, **kwargs: Any,
+) -> Any:
+    """Another authorize, committed through the fake database's own runner
+    while this attempt's transaction is in flight."""
+    database.run_in_transaction = fake_run
+    try:
+        outcome, landed = _ORIGINAL_AUTHORIZE(store, **kwargs)
+    finally:
+        database.run_in_transaction = sdk_db.run_in_transaction
+    assert outcome == AuthorizeOutcome.ACCEPTED and landed is not None
+    return landed
+
+
+def _fail_legacy_authorization_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The legacy entity store (get_gateway_authorization's fallback) is
+    away: a leased row is never there, so no answer may depend on it."""
+
+    def unavailable(self: Any, authorization_id: str) -> Any:
+        raise ServiceUnavailable("legacy authorization store unavailable")
+
+    monkeypatch.setattr(SpannerApiKeys, "get_gateway_authorization", unavailable)
+
+
+@SESSIONS
 @pytest.mark.parametrize("presented", [ENCLAVE_KEY, None], ids=["enclave_key", "minted_key"])
 def test_own_rows_landed_by_a_lost_commit_answer_are_accepted_and_keep_the_hold(
-    seeded: Any, monkeypatch: pytest.MonkeyPatch, presented: str | None,
+    seeded: Any, monkeypatch: pytest.MonkeyPatch, presented: str | None, multiplexed: bool,
 ) -> None:
     store, database, key = seeded
-    sdk_db = _attach_sdk_runner(store, database, monkeypatch)
+    sdk_db = _attach_sdk_runner(store, database, monkeypatch, multiplexed=multiplexed)
     door = _install_door(monkeypatch)
     calls = _record_authorize_calls(monkeypatch)
     sdk_db.commit_actions.append(_commit_then_lose_the_answer(database))
@@ -331,41 +376,43 @@ def test_own_rows_landed_by_a_lost_commit_answer_are_accepted_and_keep_the_hold(
     assert stored.fastpath_envelope == ADMIT["Envelope"] and not stored.settled
     # Accepted: this attempt's own authorization answers, not as a replay.
     assert data["authorization_id"] == own_id
-    assert not data.get("idempotent_replay")
+    assert data["idempotent_replay"] is False
     # The hold is kept: the front door admitted it and was never asked to
     # refund it.
     assert [path for path, _sent in door.seen] == ["/v1/authorize"]
 
 
+@SESSIONS
+@pytest.mark.parametrize("legacy_reads", ["legacy_up", "legacy_down"])
 @pytest.mark.parametrize(
     "lands",
     ["before_the_first_statement", "while_the_commit_answer_is_lost"],
 )
 def test_another_attempts_row_still_replays_and_gives_this_hold_back(
-    seeded: Any, monkeypatch: pytest.MonkeyPatch, lands: str,
+    seeded: Any, monkeypatch: pytest.MonkeyPatch, lands: str, legacy_reads: str, multiplexed: bool,
 ) -> None:
     """The control: the same AlreadyExists, from the scope's unique index,
     for a row another attempt of the same request (the same key and body,
-    its own authorization id and lease) committed first."""
+    its own authorization id and lease) committed first. The legacy entity
+    store being away changes nothing: the own-id check reads the typed row
+    only."""
     store, database, key = seeded
     fake_run = database.run_in_transaction
-    sdk_db = _attach_sdk_runner(store, database, monkeypatch)
+    sdk_db = _attach_sdk_runner(store, database, monkeypatch, multiplexed=multiplexed)
     door = _install_door(monkeypatch)
     calls = _record_authorize_calls(monkeypatch)
+    if legacy_reads == "legacy_down":
+        _fail_legacy_authorization_reads(monkeypatch)
     other_id = "auth-other-attempt"
     other_envelope = "sealed-other-attempt"
 
     def other_attempt_lands() -> None:
         (call,) = calls
-        database.run_in_transaction = fake_run
-        try:
-            outcome, other = _ORIGINAL_AUTHORIZE(
-                store, **{**call, "authorization_id": other_id, "fastpath_envelope": other_envelope},
-            )
-        finally:
-            database.run_in_transaction = sdk_db.run_in_transaction
-        assert outcome == AuthorizeOutcome.ACCEPTED
-        assert other is not None and other.id == other_id
+        other = _land_with_the_fake_runner(
+            store, database, sdk_db, fake_run,
+            **{**call, "authorization_id": other_id, "fastpath_envelope": other_envelope},
+        )
+        assert other.id == other_id
 
     if lands == "before_the_first_statement":
         sdk_db.batch_hooks.append(other_attempt_lands)
@@ -399,11 +446,142 @@ def test_another_attempts_row_still_replays_and_gives_this_hold_back(
     assert door.seen[1][1]["Envelope"] == ADMIT["Envelope"]
 
 
+@SESSIONS
+def test_a_row_under_our_id_naming_another_reservation_is_not_ours_and_replays(
+    seeded: Any, monkeypatch: pytest.MonkeyPatch, multiplexed: bool,
+) -> None:
+    """Pins the reservation id in the own-id check: a row under our
+    authorization id that names a reservation this attempt did not write is
+    not ours, even unsettled, and answers as today (the route cannot mint a
+    second request with our id; the test lands one directly)."""
+    store, database, key = seeded
+    fake_run = database.run_in_transaction
+    sdk_db = _attach_sdk_runner(store, database, monkeypatch, multiplexed=multiplexed)
+    door = _install_door(monkeypatch)
+    calls = _record_authorize_calls(monkeypatch)
+    same_id_envelope = "sealed-same-id"
+
+    def same_id_lands_then_lose_the_answer(_staged: _FakeTransaction | None) -> None:
+        # This attempt's commit did not apply. A row under our id, through
+        # the same scope and with its own reservation id, landed meanwhile.
+        (call,) = calls
+        _land_with_the_fake_runner(
+            store, database, sdk_db, fake_run, **{**call, "fastpath_envelope": same_id_envelope},
+        )
+        raise Aborted("lost commit answer")
+
+    sdk_db.commit_actions.append(same_id_lands_then_lose_the_answer)
+    data = gateway._authorize_gateway_sync(
+        _request(), _body(key.hash, idempotency_key=ENCLAVE_KEY), _pilot(),
+    )["data"]
+
+    assert sdk_db.calls == ["batch_dml", "commit", "batch_dml"]
+    assert sdk_db.batch_codes == [code_pb2.OK, code_pb2.ALREADY_EXISTS]
+    (call,) = calls
+    stored = store.get_gateway_authorization(call["authorization_id"])
+    assert stored is not None and not stored.settled
+    assert stored.fastpath_envelope == same_id_envelope
+    assert stored.credit_reservation_id == _scope_row(database, key.hash, ENCLAVE_KEY)["reservation_id"]
+    # Not accepted: the stored row answers as a replay, and this attempt's
+    # hold goes back.
+    assert data["idempotent_replay"] is True
+    assert [path for path, _sent in door.seen] == ["/v1/authorize", "/v1/refund"]
+    assert door.seen[1][1]["Envelope"] == ADMIT["Envelope"]
+
+
+@SESSIONS
+def test_our_own_row_settled_before_the_read_answers_as_a_replay(
+    seeded: Any, monkeypatch: pytest.MonkeyPatch, multiplexed: bool,
+) -> None:
+    """Pins `not settled` in the own-id check: our own row, settled before
+    the second run's AlreadyExists is read, is answered as before (replay
+    and release). Go answers this row Unknown (hold kept); the release here
+    moves no money, since the lease's owner answers a request's later
+    terminal with its first (docs/design/fast-admission-e2-decide.md 8.4)."""
+    store, database, key = seeded
+    sdk_db = _attach_sdk_runner(store, database, monkeypatch, multiplexed=multiplexed)
+    door = _install_door(monkeypatch)
+    calls = _record_authorize_calls(monkeypatch)
+
+    def commit_settle_then_lose_the_answer(staged: _FakeTransaction | None) -> None:
+        assert staged is not None and database._try_commit(staged)
+        (call,) = calls
+        database.gateway_authorizations[call["authorization_id"]]["settled"] = True
+        raise Aborted("lost commit answer")
+
+    sdk_db.commit_actions.append(commit_settle_then_lose_the_answer)
+    data = gateway._authorize_gateway_sync(
+        _request(), _body(key.hash, idempotency_key=ENCLAVE_KEY), _pilot(),
+    )["data"]
+
+    assert sdk_db.calls == ["batch_dml", "commit", "batch_dml"]
+    assert sdk_db.batch_codes == [code_pb2.OK, code_pb2.ALREADY_EXISTS]
+    (call,) = calls
+    stored = store.get_gateway_authorization(call["authorization_id"])
+    assert stored is not None and stored.settled
+    assert stored.fastpath_envelope == ADMIT["Envelope"]
+    assert data["authorization_id"] == call["authorization_id"]
+    assert data["idempotent_replay"] is True
+    assert [path for path, _sent in door.seen] == ["/v1/authorize", "/v1/refund"]
+
+
+def test_a_row_under_our_id_in_another_scope_leaves_already_exists_and_rolls_back(
+    seeded: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A conflict on the second statement: our reservation insert is staged
+    and the authorization insert meets a row under our id that names another
+    reservation in another scope. The client rolls back (a Rollback RPC: the
+    inline begin had returned a transaction), the row is not ours, the scope
+    holds nothing to replay, and the AlreadyExists stands, as before."""
+    store, database, key = seeded
+    fake_run = database.run_in_transaction
+    sdk_db = _attach_sdk_runner(store, database, monkeypatch)
+    shared_id = "auth-shared-id"
+    common: dict[str, Any] = {
+        "workspace_id": WORKSPACE,
+        "key_hash": key.hash,
+        "authorization_id": shared_id,
+        "estimate": 1_000,
+        "has_credit_candidate": True,
+        "reservation_usage_type": "Credits",
+        "model_id": MODEL,
+        "provider": "anthropic",
+        "requested_model_id": None,
+        "candidate_model_ids": [MODEL],
+        "region": "us-central1",
+        "endpoint_id": "ep-1",
+        "candidate_endpoint_ids": ["ep-1"],
+        "skip_key_limit": True,
+        "created_at": COMMIT_TIMESTAMP,
+        "fastpath_end_of_life": "2026-12-14T20:00:00Z",
+    }
+    _land_with_the_fake_runner(
+        store, database, sdk_db, fake_run,
+        **common, idempotency_key="key-other", idempotency_fingerprint="fp-other",
+        fastpath_envelope="sealed-other-scope",
+    )
+    (other_reservation,) = database.reservations
+
+    with pytest.raises(AlreadyExists):
+        store.authorize_gateway_typed(
+            **common, idempotency_key="key-ours", idempotency_fingerprint="fp-ours",
+            fastpath_envelope="sealed-ours",
+        )
+
+    assert sdk_db.calls == ["batch_dml", "rollback"]
+    assert sdk_db.batch_codes == [code_pb2.ALREADY_EXISTS]
+    assert list(database.reservations) == [other_reservation]
+    ours = _gateway_authorization_idempotency_index_id(WORKSPACE, key.hash, "key-ours")
+    assert ours not in database.reservation_idemp
+    stored = store.get_gateway_authorization(shared_id)
+    assert stored is not None and stored.fastpath_envelope == "sealed-other-scope"
+
+
 def test_an_own_row_check_that_cannot_read_keeps_the_hold_and_answers_503(
     seeded: Any, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """After AlreadyExists, the row under our id cannot be read: it may be
-    our own, so the hold is kept (503, Retry-After), never refunded."""
+    """After AlreadyExists, the typed row under our id cannot be read: it may
+    be our own, so the hold is kept (503, Retry-After), never refunded."""
     store, database, key = seeded
     sdk_db = _attach_sdk_runner(store, database, monkeypatch)
     door = _install_door(monkeypatch)
@@ -415,14 +593,14 @@ def test_an_own_row_check_that_cannot_read_keeps_the_hold_and_answers_503(
         answer_lost.append(True)
         lost(staged)
 
-    original_get = storage_gcp.SpannerStore.get_gateway_authorization
+    original_read = storage_gcp.read_gateway_authorization
 
-    def get_after_the_lost_answer(self: Any, authorization_id: str) -> Any:
+    def read_after_the_lost_answer(snapshot: Any, param_types: Any, authorization_id: str) -> Any:
         if answer_lost:
             raise ServiceUnavailable("read unavailable")
-        return original_get(self, authorization_id)
+        return original_read(snapshot, param_types, authorization_id)
 
-    monkeypatch.setattr(storage_gcp.SpannerStore, "get_gateway_authorization", get_after_the_lost_answer)
+    monkeypatch.setattr(storage_gcp, "read_gateway_authorization", read_after_the_lost_answer)
     sdk_db.commit_actions.append(commit_then_lose_the_answer)
 
     with pytest.raises(HTTPException) as caught:

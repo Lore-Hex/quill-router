@@ -1327,17 +1327,26 @@ Python counts it transient and answers 503 after an empty read-back.
 the request. In practice the client retries `Aborted` until the deadline,
 which then ends the insert as `Unknown`.
 An `AlreadyExists` whose row is our own authorization is `Landed` in Go.
-Python answers it the same way: its leased authorize first reads the row
-under its own authorization id, and a row naming the reservation id this
-attempt wrote, not settled, is `ACCEPTED` with the hold kept; only
-another attempt's row goes to `replay()`, whose `REPLAY` the route answers
-by releasing this attempt's hold. (Python once sent its own row to
-`replay()` too, and the route released the hold of a request it was
-admitting.) The case is a commit the client library retries by itself
-after losing the first answer: Spanner then reports the second attempt's
-`AlreadyExists`, which the own-id check turns into `Landed`; G9 holds it
-with a fault-injection test that drops the first commit's answer, and
-`tests/test_fastpath_leased_own_row.py` holds Python's through the real
+Python's leased authorize checks the same way: on `AlreadyExists` it reads
+the typed row under its own authorization id (one strong read, without
+`get_gateway_authorization`'s fallback to the legacy entity store, which
+never holds a leased row), and a row naming the reservation id this attempt
+wrote, not settled, is `ACCEPTED` with the hold kept. Any other row goes to
+`replay()`, as before, whose `REPLAY` the route answers by releasing this
+attempt's hold; a read that fails is `LeasedOutcomeUnknown` (the 503, hold
+kept). One row is answered differently from Go: our own row already
+settled is `rowDoubt`, so `Unknown`, in Go, while Python replays it and
+releases the hold; that release moves no money, since the lease's owner
+answers a request's later terminal with its first. (Before the check,
+Python sent its own unsettled row to `replay()` as well, and the route
+released the hold of a request it was admitting.) The case is a callback
+run again after a commit that applied. Go's client runs a callback again
+after codes that can follow such a commit (above). Python's runs it again
+only after `Aborted`, which Spanner documents as applying nothing, and
+resends a commit that met a transport error as the same transaction, so
+for Python the check is defensive. G9 holds Go's with a fault-injection
+test that drops the first commit's answer; `tests/test_fastpath_leased_own_row.py`
+holds Python's by answering an applied commit `Aborted` inside the real
 Spanner client's transaction runner.
 
 **G9 notes.** Classify with `spanner.ErrCode(err)`, which unwraps the

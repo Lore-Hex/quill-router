@@ -5698,8 +5698,13 @@ class SpannerStore(OperationalAnalyticsReads):
             # docs/design/fast-admission-e2-decide.md section 8.4).
             # Another attempt's row answers as a replay, and the caller gives
             # this hold back; our insert can never apply beside it.
+            # A leased authorization is a typed row only: one strong read of
+            # it, not get_gateway_authorization's fallback to the legacy
+            # entity store, which cannot hold our row and whose failure would
+            # keep the hold of an attempt that lost.
             try:
-                landed = self.get_gateway_authorization(authorization_id)
+                with self._database.snapshot() as snapshot:
+                    landed = read_gateway_authorization(snapshot, pt, authorization_id)
             except Exception as read_exc:
                 # Not known to be another attempt's row: a refund could give
                 # back the hold of our own row. Keep it, as for an outcome
