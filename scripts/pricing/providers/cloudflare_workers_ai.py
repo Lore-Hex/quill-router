@@ -260,7 +260,9 @@ def _price_amount(item: dict[str, Any]) -> int | None:
     return None
 
 
-def _model_price(properties: dict[str, Any], *, input_only: bool = False) -> ModelPrice | None:
+def _model_price(properties: dict[str, Any], *, input_only: bool = False, table_chat: bool = False) -> ModelPrice | None:
+    if table_chat and "price" in properties and "pricing" in properties:
+        return None
     raw = properties.get("price") or properties.get("pricing")
     if isinstance(raw, dict):
         raw = raw.get("items") or raw.get("prices") or raw.get("value")
@@ -269,16 +271,25 @@ def _model_price(properties: dict[str, Any], *, input_only: bool = False) -> Mod
     prompt: int | None = None
     cached: int | None = None
     completion: int | None = None
+    units: set[str] = set()
     for item in raw:
         if not isinstance(item, dict):
+            if table_chat:
+                return None
             continue
         unit = str(item.get("unit") or item.get("name") or "").lower()
+        if table_chat:
+            if unit in units or unit not in {"per m input tokens", "per m cached input tokens", "per m output tokens"}:
+                return None
+            units.add(unit)
         if input_only and unit not in {"per m input tokens", "per m output tokens"}:
             return None
         if item.get("currency", "USD") != "USD":
             return None
         amount = _price_amount(item)
         if amount is None:
+            if table_chat:
+                return None
             continue
         if "cached" in unit and "input" in unit:
             cached = amount
@@ -297,6 +308,8 @@ def _model_price(properties: dict[str, Any], *, input_only: bool = False) -> Mod
             return None
         completion = 0
     if prompt is None or completion is None:
+        return None
+    if table_chat and (not prompt or not completion or (cached is not None and cached > prompt)):
         return None
     return ModelPrice(
         prompt_micro_per_m=prompt,
@@ -428,16 +441,18 @@ def fetch() -> ProviderPricingResult:
                 continue
             row.update(_clef_row(model_id))
         discovered[model_id] = row
-        price = _model_price(properties, input_only=model_id == CLAIRIC_MODEL or model_id in CLEF_MODELS)
+        price = _model_price(properties, input_only=model_id == CLAIRIC_MODEL or model_id in CLEF_MODELS,
+                             table_chat=native_id in _TABLE_CHAT)
         if native_id in _TABLE_CHAT:
-            if table is None:
-                # No account headers on the public pricing origin.
-                table = _table_chat_prices(fetch_html(PRICE_TABLE))
-            published = table.get(native_id)
             if "price" not in properties and "pricing" not in properties:
-                price = published
-            elif price is None or price != published:
-                price = None
+                if table is None:
+                    # No account headers on the public pricing origin.
+                    table = _table_chat_prices(fetch_html(PRICE_TABLE))
+                price = table.get(native_id)
+                row["pricing_source"] = PRICE_TABLE
+            else:
+                # Never mask malformed account pricing with scraped prices.
+                row["pricing_source"] = "Workers AI account API"
             native_health[model_id] = bool(
                 account_enabled and price and context and probe_openai_chat(
                     base_url=base_url + "/ai/v1", api_key=token, model=native_id,
