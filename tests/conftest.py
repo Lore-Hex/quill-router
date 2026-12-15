@@ -436,10 +436,14 @@ def shadow_deadline_clock(monkeypatch):
 # test_settle_drain_recovery.py and test_missing_key_usage.py enqueue through
 # test_async_settle_handler's call(); on main's run 43661558442 a slow shard
 # spent the handoff inside the outbox enqueue, before its transaction
-# callback, and the setup call answered 503.
+# callback, and the setup call answered 503. The hosted-decide edge-row test
+# posts directly to the async-v1 route, bypassing call()'s clock pin. Under
+# eight-worker load it answered 503 (enqueue_unconfirmed). A 0.7 s delay
+# before enqueue reproduces the failure without this pin.
 _SETTLE_HANDLER_BUDGET_FILES = frozenset({
     'test_async_settle_handler.py', 'test_async_settle_proof.py', 'test_async_settle_proof_faults.py',
     'test_async_settle_tier_caps.py', 'test_settle_drain_recovery.py', 'test_missing_key_usage.py',
+    'test_fastpath_edge_rows_settle.py',
 })
 
 
