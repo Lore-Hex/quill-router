@@ -582,6 +582,20 @@ def test_console_credits_refuses_to_enable_without_payment_method() -> None:
     assert account.auto_refill_enabled is False
 
 
+def _capture_reconcile_alerts(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, list[str]]]:
+    """Fresh per-workspace throttle; collect (message, fingerprint) alerts."""
+    from collections import OrderedDict
+
+    import trusted_router.services.auto_refill as auto_refill_mod
+
+    monkeypatch.setattr(auto_refill_mod, "_reconcile_alerted", OrderedDict())
+    alerts: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(
+        auto_refill_mod, "ops_alert", lambda message, **kwargs: alerts.append((message, kwargs["fingerprint"])),
+    )
+    return alerts
+
+
 def _check_again_after(
     monkeypatch: pytest.MonkeyPatch, configured_workspace: str, stripe_settings: Settings, *, minutes: int,
 ) -> tuple[AutoRefillOutcome, list[tuple[str, list[str]]]]:
@@ -593,10 +607,7 @@ def _check_again_after(
     import trusted_router.storage as storage_mod
 
     STORE.settle(STORE.reserve(configured_workspace, "k", 9_000_000).id, 9_000_000)
-    alerts: list[tuple[str, list[str]]] = []
-    monkeypatch.setattr(
-        auto_refill_mod, "ops_alert", lambda message, **kwargs: alerts.append((message, kwargs["fingerprint"])),
-    )
+    alerts = _capture_reconcile_alerts(monkeypatch)
     with patch("stripe.PaymentIntent.create", return_value=MagicMock(id="pi_accepted")):
         first = maybe_charge_after_settle(configured_workspace, settings=stripe_settings)
     assert first.fired is True
@@ -627,3 +638,44 @@ def test_an_accepted_charge_waiting_for_its_webhook_does_not_alert(
 
     assert second.reason == "pending"
     assert alerts == []
+
+
+@pytest.mark.parametrize("status", ["pending", "failed:card_error"])
+def test_an_unreadable_last_refill_time_alerts_for_reconciliation(
+    monkeypatch: pytest.MonkeyPatch, configured_workspace: str, stripe_settings: Settings, status: str,
+) -> None:
+    from dataclasses import replace
+
+    alerts = _capture_reconcile_alerts(monkeypatch)
+    STORE.settle(STORE.reserve(configured_workspace, "k", 9_000_000).id, 9_000_000)
+    account = STORE.get_credit_account(configured_workspace)
+    assert account is not None
+    STORE.credits[configured_workspace] = replace(
+        account, last_auto_refill_status=status, last_auto_refill_at="not-a-time",
+    )
+
+    with patch("stripe.PaymentIntent.create") as create:
+        outcome = maybe_charge_after_settle(
+            configured_workspace, settings=stripe_settings,
+            idempotency_key="auto-refill-settlement:gwa-trigger",
+        )
+
+    create.assert_not_called()
+    assert outcome.reason == "reconcile_required" and outcome.retryable
+    assert len(alerts) == 1
+    assert f"workspace_id={configured_workspace} trigger_authorization_id=gwa-trigger;" in alerts[0][0]
+
+
+def test_reconcile_alert_is_sent_once_per_workspace_per_interval(monkeypatch: pytest.MonkeyPatch) -> None:
+    import trusted_router.services.auto_refill as auto_refill_mod
+
+    alerts = _capture_reconcile_alerts(monkeypatch)
+    now = [1000.0]
+    for _ in range(60):
+        auto_refill_mod.alert_reconcile_required("ws-burst-a", idempotency_key=None, clock=lambda: now[0])
+    auto_refill_mod.alert_reconcile_required("ws-burst-b", idempotency_key=None, clock=lambda: now[0])
+    now[0] += auto_refill_mod.RECONCILE_ALERT_INTERVAL_SECONDS
+    auto_refill_mod.alert_reconcile_required("ws-burst-a", idempotency_key=None, clock=lambda: now[0])
+
+    assert [fingerprint[-1] for _message, fingerprint in alerts] == ["ws-burst-a", "ws-burst-b", "ws-burst-a"]
+    assert "trigger_authorization_id=none;" in alerts[0][0]

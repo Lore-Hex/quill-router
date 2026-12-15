@@ -1549,10 +1549,22 @@ def test_one_workspaces_reconcile_alerts_do_not_hide_another(
         workspace = message.split("workspace_id=")[1].split(" ")[0]
         admitted.append((workspace, gate.allow({"fingerprint": kwargs["fingerprint"]})))
 
+    from collections import OrderedDict
+
     monkeypatch.setattr(auto_refill_mod, "ops_alert", capture)
+    monkeypatch.setattr(auto_refill_mod, "_reconcile_alerted", OrderedDict())
+    # Each repeat a throttle interval apart, so every one is sent.
+    now = [0.0]
+
+    def later() -> float:
+        now[0] += auto_refill_mod.RECONCILE_ALERT_INTERVAL_SECONDS
+        return now[0]
+
     for _retry in range(SentryFloodgateConfig().max_events_per_fingerprint + 1):
-        auto_refill_mod.alert_reconcile_required("ws-reconcile-a", idempotency_key="auto-refill-settlement:a")
-    auto_refill_mod.alert_reconcile_required("ws-reconcile-b", idempotency_key=None)
+        auto_refill_mod.alert_reconcile_required(
+            "ws-reconcile-a", idempotency_key="auto-refill-settlement:a", clock=later,
+        )
+    auto_refill_mod.alert_reconcile_required("ws-reconcile-b", idempotency_key=None, clock=later)
 
     assert admitted[-1] == ("ws-reconcile-b", True)
     assert [ok for workspace, ok in admitted if workspace == "ws-reconcile-a"][-1] is False
