@@ -45,9 +45,9 @@ PAGES = {
         "route": "/confidential",
         "label": "Confidential API",
         "title": "Confidential API · New York Token Exchange",
-        "description": "Frontier AI for sensitive work. Confidential compute, end-to-end encryption and live evidence.",
+        "description": "Frontier AI for confidential work. Confidential compute, end-to-end encryption and live evidence.",
         "group": "buy",
-        "menu_description": "Frontier AI for sensitive work",
+        "menu_description": "Frontier AI for confidential work",
     },
     "cowork": {
         "route": "/trusted-cowork",
@@ -55,7 +55,7 @@ PAGES = {
         "title": "Trusted Cowork · New York Token Exchange",
         "description": "Trusted Cowork by NYTE. A desktop agent for your Mac using only trusted tokens: confidential inference, explicit tool approvals, and no standard-provider fallback.",
         "group": "buy",
-        "menu_description": "A desktop agent for sensitive work",
+        "menu_description": "A desktop agent for confidential work",
     },
     "buy": {
         "route": "/buy",
