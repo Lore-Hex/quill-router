@@ -2,10 +2,14 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"math/rand"
 	"reflect"
+	"slices"
 	"testing"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/creditdebt"
 )
 
 func lease(donors ...donorMoney) leaseMoney {
@@ -196,6 +200,396 @@ func TestACheckpointReturnsThenAudits(t *testing.T) {
 	for _, op := range []MoneyOp{Checkpoint(0, 0, 1), Checkpoint(1, -1, 0), Checkpoint(1, 0, -1)} {
 		if _, err := applyMoney(lease(donorMoney{0, 100, 0}), []MoneyOp{op}); err == nil {
 			t.Errorf("a checkpoint %+v", op)
+		}
+	}
+}
+
+func donorsOfCount(n int, alloc int64) []donorMoney {
+	out := make([]donorMoney, n)
+	for i := range out {
+		out[i] = donorMoney{Shard: int64(i), Allocation: alloc}
+	}
+	return out
+}
+
+func TestClassifyMoneyOpAndMixedFlags(t *testing.T) {
+	cases := []struct {
+		name      string
+		op        MoneyOp
+		wantRet   bool
+		wantBook  bool
+		validFlag bool
+	}{
+		{"check+book return wins", MoneyOp{Check: true, Book: true, Seq: 1, Amount: 64, Charge: 10, ShortfallTotal: 5}, true, false, false},
+		{"check+book zero amount", MoneyOp{Check: true, Book: true, Seq: 1, Charge: 10, ShortfallTotal: 5}, false, false, false},
+		{"check positive return with ignored fields", MoneyOp{Check: true, Seq: 1, Amount: 7, Charge: 99, ShortfallTotal: -5}, true, false, true},
+		{"check zero return with open sum and ignored fields", MoneyOp{Check: true, Seq: 1, Amount: 0, OpenSum: 50, Charge: 99, ShortfallTotal: 12}, false, false, true},
+		{"book charge with ignored amount", MoneyOp{Book: true, Charge: 5, Amount: 99, Seq: -1, OpenSum: -2}, false, true, true},
+		{"book shortfall with ignored amount", MoneyOp{Book: true, ShortfallTotal: 5, Amount: 99}, false, true, true},
+		{"book zero with ignored amount", MoneyOp{Book: true, Amount: 99}, false, false, true},
+		{"return positive with ignored fields", MoneyOp{Amount: 3, Charge: -7, ShortfallTotal: 11, Seq: -2, OpenSum: -3}, true, false, true},
+		{"return zero with ignored fields", MoneyOp{Charge: 7, ShortfallTotal: 11, Seq: 5, OpenSum: 100}, false, false, true},
+	}
+	ref := LeaseRef{Workspace: "ws", LeaseID: "l"}
+	for _, c := range cases {
+		gotRet, gotBook := ClassifyMoneyOp(c.op)
+		if gotRet != c.wantRet || gotBook != c.wantBook {
+			t.Errorf("%s: ClassifyMoneyOp = (%v, %v), want (%v, %v)", c.name, gotRet, gotBook, c.wantRet, c.wantBook)
+		}
+		err := (CommitRequest{Ref: ref, Money: []MoneyOp{c.op}}).validate()
+		if c.validFlag && err != nil {
+			t.Errorf("%s: validate rejected accepted shape: %v", c.name, err)
+		}
+		if !c.validFlag {
+			assertLocalSentinel(t, c.name, err, errInvalidCommit)
+		}
+	}
+
+	// Regression: unvalidated mixed Check && Book op over 64 donors follows
+	// Check-over-Book precedence across ClassifyMoneyOp, applyMoney, and WriteMutations.
+	mixed := MoneyOp{Check: true, Book: true, Seq: 1, Amount: MaxCreditShards, Charge: 500, ShortfallTotal: 500}
+	isRet, isBook := ClassifyMoneyOp(mixed)
+	if !isRet || isBook {
+		t.Fatalf("mixed 64-donor op classified as (%v, %v), want (true, false)", isRet, isBook)
+	}
+	eff, err := applyMoney(lease(donorsOfCount(MaxCreditShards, 1)...), []MoneyOp{mixed})
+	if err != nil {
+		t.Fatalf("applyMoney mixed 64-donor op: %v", err)
+	}
+	if len(eff.Releases) != MaxCreditShards || eff.ExecutedReturns != 1 || len(eff.Shards) != 0 || eff.AuditFault != 0 {
+		t.Fatalf("unexpected mixed 64-donor effect: releases=%d executed=%d shards=%v fault=%d",
+			len(eff.Releases), eff.ExecutedReturns, eff.Shards, eff.AuditFault)
+	}
+	req := CommitRequest{Ref: ref, Money: []MoneyOp{mixed}}
+	wantMut := LeaseBaseWriteMutations + 384 + 33 + 4895
+	if got := req.WriteMutations(); got != wantMut {
+		t.Fatalf("WriteMutations = %d, want %d", got, wantMut)
+	}
+	actualMut := LeaseBaseWriteMutations + MaxCreditShards*6 + MaxCreditShards*11
+	if actualMut > wantMut {
+		t.Fatalf("actual mutations %d exceeded estimate %d", actualMut, wantMut)
+	}
+
+	// Accepted zero-effect ops with nonzero ignored fields write nothing.
+	base := lease(donorMoney{0, 50, 10})
+	zeroOps := []MoneyOp{
+		{Check: true, Seq: 1, Amount: 0, OpenSum: 99, Charge: 50, ShortfallTotal: 50},
+		{Book: true, Charge: 0, ShortfallTotal: 0, Amount: 50, Seq: 2, OpenSum: 99},
+		{Amount: 0, Charge: 50, ShortfallTotal: 50, Seq: 3, OpenSum: 99},
+	}
+	eff, err = applyMoney(base, zeroOps)
+	if err != nil {
+		t.Fatalf("zero-effect ops: %v", err)
+	}
+	if len(eff.Shards) != 0 || len(eff.Releases) != 0 || eff.ExecutedReturns != 0 ||
+		!slices.Equal(eff.After.Donors, base.Donors) || eff.AuditFault != 1 {
+		t.Fatalf("zero-effect ops changed money: %+v", eff)
+	}
+}
+
+func TestApplyMoneyExecutedReturns(t *testing.T) {
+	five := []MoneyOp{
+		Return(1),
+		Checkpoint(1, 2, 0),
+		Return(3),
+		Checkpoint(2, 4, 10_000), // executes return before failing OpenSum audit
+		Return(5),
+	}
+	eff, err := applyMoney(lease(donorMoney{0, 100, 0}), five)
+	if err != nil || eff.ExecutedReturns != 5 || eff.AuditFault != 2 {
+		t.Fatalf("five effective returns: executed=%d fault=%d err=%v", eff.ExecutedReturns, eff.AuditFault, err)
+	}
+	eff, err = applyMoney(lease(donorMoney{0, 100, 0}), five[:4])
+	if err != nil || eff.ExecutedReturns != 4 {
+		t.Fatalf("four effective returns: executed=%d err=%v", eff.ExecutedReturns, err)
+	}
+
+	// Five rejected checkpoint returns execute 0 returns while WriteMutations
+	// still conservatively counts all 5.
+	rejected := []MoneyOp{
+		Checkpoint(1, 11, 0),
+		Checkpoint(2, 12, 0),
+		Checkpoint(3, 13, 0),
+		Checkpoint(4, 14, 0),
+		Checkpoint(5, 15, 0),
+	}
+	eff, err = applyMoney(lease(donorMoney{0, 10, 0}), rejected)
+	if err != nil || eff.ExecutedReturns != 0 || len(eff.Releases) != 0 || eff.AuditFault != 1 {
+		t.Fatalf("five rejected checkpoints: executed=%d releases=%d fault=%d err=%v",
+			eff.ExecutedReturns, len(eff.Releases), eff.AuditFault, err)
+	}
+	wantMut := LeaseBaseWriteMutations + 384 + 33*5 + 4895
+	if got := (CommitRequest{Ref: LeaseRef{"w", "l"}, Money: rejected}).WriteMutations(); got != wantMut {
+		t.Fatalf("rejected checkpoints WriteMutations = %d, want %d", got, wantMut)
+	}
+
+	// One return spanning 3 or 64 donors still counts as 1 executed return.
+	for _, n := range []int{3, MaxCreditShards} {
+		for _, op := range []MoneyOp{Return(int64(n)), Checkpoint(1, int64(n), 0)} {
+			eff, err := applyMoney(lease(donorsOfCount(n, 1)...), []MoneyOp{op})
+			if err != nil || len(eff.Releases) != n || eff.ExecutedReturns != 1 {
+				t.Fatalf("n=%d op=%+v: releases=%d executed=%d err=%v", n, op, len(eff.Releases), eff.ExecutedReturns, err)
+			}
+		}
+	}
+
+	// Zero-amount return and zero-amount checkpoint count as 0.
+	eff, err = applyMoney(lease(donorMoney{0, 10, 0}), []MoneyOp{Return(0), Checkpoint(1, 0, 5), Checkpoint(2, 0, 20), Book(5, 0)})
+	if err != nil || eff.ExecutedReturns != 0 {
+		t.Fatalf("zero returns: executed=%d err=%v", eff.ExecutedReturns, err)
+	}
+}
+
+func TestApplyMoneyLocalErrorWrapping(t *testing.T) {
+	cases := []struct {
+		name     string
+		before   leaseMoney
+		ops      []MoneyOp
+		sentinel error
+	}{
+		{"no donors", leaseMoney{}, []MoneyOp{Book(1, 0)}, errCommitMoney},
+		{"checkpoint seq 0", lease(donorMoney{0, 10, 0}), []MoneyOp{Checkpoint(0, 0, 0)}, errCommitMoney},
+		{"checkpoint negative return", lease(donorMoney{0, 10, 0}), []MoneyOp{Checkpoint(1, -1, 0)}, errCommitMoney},
+		{"checkpoint negative open sum", lease(donorMoney{0, 10, 0}), []MoneyOp{Checkpoint(1, 0, -1)}, errCommitMoney},
+		{"negative return", lease(donorMoney{0, 10, 0}), []MoneyOp{Return(-1)}, errCommitMoney},
+		{"return past lease room", lease(donorMoney{0, 10, 0}), []MoneyOp{Return(11)}, errCommitMoney},
+		{"negative charge", lease(donorMoney{0, 10, 0}), []MoneyOp{Book(-1, 0)}, errCommitMoney},
+		{"negative shortfall", lease(donorMoney{0, 10, 0}), []MoneyOp{Book(0, -1)}, errCommitMoney},
+		{"checkpoint return past donors room", leaseMoney{Allocation: 100, Donors: []donorMoney{{0, 10, 0}}}, []MoneyOp{Checkpoint(1, 50, 0)}, errCommitMoney},
+		{"usage overflow", lease(donorMoney{0, 30, 0}), []MoneyOp{Book(math.MaxInt64, 0), Book(1, 0)}, errMoneyRange},
+		{"rise overflow", lease(donorMoney{0, 30, 0}), []MoneyOp{Book(0, math.MaxInt64)}, errMoneyRange},
+		{"return overflow", leaseMoney{Allocation: 30, Returned: math.MaxInt64, Donors: []donorMoney{{0, 30, 0}}}, []MoneyOp{Return(1)}, errMoneyRange},
+		{"checkpoint returned overflow", leaseMoney{Allocation: 30, Returned: math.MaxInt64, Donors: []donorMoney{{0, 30, 0}}}, []MoneyOp{Checkpoint(1, 1, 0)}, errMoneyRange},
+	}
+	for _, c := range cases {
+		_, err := applyMoney(c.before, c.ops)
+		assertLocalSentinel(t, c.name, err, c.sentinel)
+	}
+}
+
+func assertLocalSentinel(t *testing.T, name string, err, sentinel error) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("%s: got nil error, want LocalError wrapping %v", name, sentinel)
+	}
+	for label, candidate := range map[string]error{"bare": err, "wrapped": fmt.Errorf("outer: %w", err)} {
+		var local LocalError
+		if !errors.As(candidate, &local) {
+			t.Errorf("%s (%s): %v does not match LocalError", name, label, candidate)
+		}
+		if !errors.Is(candidate, sentinel) {
+			t.Errorf("%s (%s): %v does not match %v", name, label, candidate, sentinel)
+		}
+	}
+}
+
+func TestApplyMoneyAccountingBoundRandomDomain(t *testing.T) {
+	rng := rand.New(rand.NewSource(20261215))
+	ref := LeaseRef{Workspace: "ws-random", LeaseID: "lease-random"}
+	for trial := range 3000 {
+		numShards := 1 + rng.Intn(MaxCreditShards)
+		numDonors := 1 + rng.Intn(numShards)
+		var before leaseMoney
+		reserved := make([]int64, numShards)
+		for shard := range numDonors {
+			alloc := rng.Int63n(40)
+			consumed := rng.Int63n(alloc + 1)
+			before.Donors = append(before.Donors, donorMoney{Shard: int64(shard), Allocation: alloc, Consumed: consumed})
+			before.Allocation += alloc
+			before.Consumed += consumed
+			reserved[shard] = alloc - consumed
+		}
+		before.ShortfallTotal = rng.Int63n(15)
+		headroom := make([]int64, numShards)
+		marks := make([]bool, numShards)
+		startMarked := rng.Intn(2) == 0
+		for s := range numShards {
+			if startMarked {
+				headroom[s] = rng.Int63n(120) - 90
+			} else {
+				headroom[s] = rng.Int63n(100) - 20
+			}
+			marks[s] = startMarked
+		}
+		var ops []MoneyOp
+		hasBookWrite := false
+		returnOps := 0
+		nOps := rng.Intn(16)
+		for i := range nOps {
+			var op MoneyOp
+			switch rng.Intn(3) {
+			case 0: // Checkpoint (Check=true, Book=false) with arbitrary ignored fields
+				amt := int64(0)
+				if rng.Intn(3) != 0 {
+					amt = rng.Int63n(200)
+				}
+				op = MoneyOp{
+					Check:          true,
+					Seq:            int64(i + 1),
+					Amount:         amt,
+					OpenSum:        rng.Int63n(200),
+					Charge:         rng.Int63n(200) - 100,
+					ShortfallTotal: rng.Int63n(200) - 100,
+				}
+			case 1: // Book (Check=false, Book=true) with arbitrary ignored fields
+				var ch, sf int64
+				if rng.Intn(4) != 0 {
+					ch = rng.Int63n(60)
+				}
+				if rng.Intn(4) != 0 {
+					sf = rng.Int63n(40)
+				}
+				op = MoneyOp{
+					Book:           true,
+					Charge:         ch,
+					ShortfallTotal: sf,
+					Amount:         rng.Int63n(200) - 100,
+					Seq:            rng.Int63n(20) - 10,
+					OpenSum:        rng.Int63n(200) - 100,
+				}
+			case 2: // Plain Return (Check=false, Book=false) with arbitrary ignored fields
+				amt := int64(0)
+				if rng.Intn(3) != 0 {
+					amt = rng.Int63n(100)
+				}
+				op = MoneyOp{
+					Amount:         amt,
+					Charge:         rng.Int63n(200) - 100,
+					ShortfallTotal: rng.Int63n(200) - 100,
+					Seq:            rng.Int63n(20) - 10,
+					OpenSum:        rng.Int63n(200) - 100,
+				}
+			}
+			ops = append(ops, op)
+			isRet, isBook := ClassifyMoneyOp(op)
+			if isRet {
+				returnOps++
+			}
+			if isBook {
+				hasBookWrite = true
+			}
+		}
+		req := CommitRequest{Ref: ref, Money: ops}
+		if err := req.validate(); err != nil {
+			t.Fatalf("trial %d: valid domain rejected: %v", trial, err)
+		}
+		eff, err := applyMoney(before, ops)
+		if err != nil {
+			continue // plain return past remaining room
+		}
+		r := len(eff.Releases)
+		if returnOps == 0 && (r != 0 || eff.ExecutedReturns != 0) {
+			t.Fatalf("trial %d: returnOps=0 but releases=%d executed=%d", trial, r, eff.ExecutedReturns)
+		}
+		if returnOps >= 1 && r > returnOps+MaxCreditShards-1 {
+			t.Fatalf("trial %d: releases=%d > returnOps+63=%d", trial, r, returnOps+MaxCreditShards-1)
+		}
+		if eff.ExecutedReturns > returnOps {
+			t.Fatalf("trial %d: executed=%d > returnOps=%d", trial, eff.ExecutedReturns, returnOps)
+		}
+		if !hasBookWrite {
+			for shard, sm := range eff.Shards {
+				if sm != (shardMoney{}) {
+					t.Fatalf("trial %d: !hasBookWrite yet shard %d delta %+v", trial, shard, sm)
+				}
+			}
+		}
+		changedDonors := 0
+		for i, d := range eff.After.Donors {
+			if d.Consumed < 0 || d.Consumed > d.Allocation {
+				t.Fatalf("trial %d: donor %+v invalid", trial, d)
+			}
+			if d != before.Donors[i] {
+				changedDonors++
+			}
+		}
+		if !hasBookWrite && returnOps == 0 && changedDonors != 0 {
+			t.Fatalf("trial %d: zero-effect ops changed %d donors", trial, changedDonors)
+		}
+
+		// Simulate settleCreditRows and count exact row updates and mark sweeps.
+		aggRows := 0
+		negative := false
+		for shard, sm := range eff.Shards {
+			if sm == (shardMoney{}) {
+				continue
+			}
+			reserved[shard] += sm.Reserved
+			headroom[shard] -= sm.Reserved + sm.Usage
+			aggRows++
+			negative = negative || headroom[shard] < 0
+		}
+		squareRows := 0
+		if negative {
+			sq, err := creditdebt.Square(headroom)
+			if err != nil {
+				t.Fatalf("trial %d: Square: %v", trial, err)
+			}
+			deltas, err := creditdebt.CreditDeltas(headroom, sq.Headroom)
+			if err != nil {
+				t.Fatalf("trial %d: CreditDeltas: %v", trial, err)
+			}
+			for _, d := range deltas {
+				if d != 0 {
+					squareRows++
+				}
+			}
+			headroom = sq.Headroom
+			if slices.Contains(marks, !sq.Marked) {
+				squareRows += len(marks)
+				for i := range marks {
+					marks[i] = sq.Marked
+				}
+			}
+		}
+		releaseRows := 0
+		releaseSweeps := 0
+		for _, rel := range eff.Releases {
+			reserved[rel.Shard] -= rel.Amount
+			headroom[rel.Shard] += rel.Amount
+			releaseRows++
+			hasNeg := false
+			for _, h := range headroom {
+				hasNeg = hasNeg || h < 0
+			}
+			if !slices.Contains(marks, true) && !hasNeg {
+				continue
+			}
+			without := slices.Clone(headroom)
+			without[rel.Shard] -= rel.Amount
+			in, err := creditdebt.TakeInflow(without, rel.Amount)
+			if err != nil {
+				t.Fatalf("trial %d: TakeInflow: %v", trial, err)
+			}
+			after := slices.Clone(in.Headroom)
+			after[rel.Shard] += in.Left
+			deltas, err := creditdebt.CreditDeltas(headroom, after)
+			if err != nil {
+				t.Fatalf("trial %d: CreditDeltas: %v", trial, err)
+			}
+			for _, d := range deltas {
+				if d != 0 {
+					releaseRows++
+				}
+			}
+			headroom = after
+			if slices.Contains(marks, !in.Marked) {
+				releaseSweeps++
+				releaseRows += len(marks)
+				for i := range marks {
+					marks[i] = in.Marked
+				}
+			}
+		}
+		if releaseRows > 3*r+256 {
+			t.Fatalf("trial %d: releaseRows=%d > 3*R+256=%d (R=%d)", trial, releaseRows, 3*r+256, r)
+		}
+		if releaseSweeps > 2 {
+			t.Fatalf("trial %d: releaseSweeps=%d > 2", trial, releaseSweeps)
+		}
+		actualMut := LeaseBaseWriteMutations + changedDonors*6 + aggRows*12 + squareRows*11 + releaseRows*11
+		if estMut := req.WriteMutations(); actualMut > estMut {
+			t.Fatalf("trial %d: actualMut=%d > WriteMutations=%d", trial, actualMut, estMut)
 		}
 	}
 }

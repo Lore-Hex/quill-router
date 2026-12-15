@@ -1,17 +1,32 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"cloud.google.com/go/spanner"
+	sppb "cloud.google.com/go/spanner/apiv1/spannerpb"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/structpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
 )
 
 func commitOne(t *testing.T, s *Store, r CommitRequest) CommitResult {
@@ -382,6 +397,10 @@ func TestACommitsMoneyNeverWraps(t *testing.T) {
 	if !errors.Is(err, errMoneyRange) {
 		t.Fatalf("a commit whose usage passes int64's range: %v", err)
 	}
+	var local LocalError
+	if !errors.As(err, &local) {
+		t.Fatalf("cross-lease errMoneyRange did not match LocalError: %v", err)
+	}
 	if after := readRows(t, ws); !slices.Equal(after, rows) {
 		t.Fatalf("the credit rows changed: %+v, then %+v", rows, after)
 	}
@@ -391,6 +410,16 @@ func TestACommitsMoneyNeverWraps(t *testing.T) {
 		}
 	}
 	identityHolds(t, s, ws)
+	// Each singleton succeeds independently on its own fresh workspace row
+	// (committing both sequentially onto one row overflows Spanner INT64 total_usage).
+	for _, charge := range []int64{math.MaxInt64, 200} {
+		solo := grantLease(t, s, 30, 100)
+		dropWorkspace(t, solo.Workspace)
+		got := commitOne(t, s, CommitRequest{Ref: solo, AppliedSeq: 1, Money: []MoneyOp{Book(charge, 0)}})
+		if got.Refused != "" || got.NewVersion != 1 {
+			t.Fatalf("solo charge %d: %+v", charge, got)
+		}
+	}
 }
 
 func TestADrainingLeaseLoadsItsWinners(t *testing.T) {
@@ -505,4 +534,1670 @@ func TestAHandOffsChunksAreStoredUntilItEnds(t *testing.T) {
 			t.Errorf("chunks %+v at progress 6", c)
 		}
 	}
+}
+
+type fakeLease struct {
+	lease  Lease
+	donors []donorMoney
+}
+
+type fakeCredit struct {
+	shard    int64
+	credits  int64
+	usage    int64
+	reserved int64
+	marked   bool
+}
+
+type fakeDMLCounts struct {
+	leaseUpdates         int
+	donorUpdates         int
+	creditAggUpdates     int
+	creditSquareRows     int
+	creditReleaseRows    int
+	creditReleaseSweeps  int
+	creditReleaseUpdates int
+}
+
+type fakeTxState struct {
+	leases    map[LeaseRef]*fakeLease
+	credits   map[string][]*fakeCredit
+	inRelease map[string]bool
+	counts    fakeDMLCounts
+}
+
+type fakeCommitDB struct {
+	mu                sync.Mutex
+	fake              *storetest.FakeSpanner
+	leases            map[LeaseRef]*fakeLease
+	credits           map[string][]*fakeCredit
+	members           map[string]int64
+	enabled           map[string]bool
+	txs               map[string]*fakeTxState
+	lastCounts        fakeDMLCounts
+	leaseUpdateRows   *int
+	donorUpdateRows   *int64
+	creditAggRows     *int
+	creditReleaseRows *int64
+}
+
+func newFakeCommitDB(fake *storetest.FakeSpanner) *fakeCommitDB {
+	db := &fakeCommitDB{
+		fake:    fake,
+		leases:  map[LeaseRef]*fakeLease{},
+		credits: map[string][]*fakeCredit{},
+		members: map[string]int64{},
+		enabled: map[string]bool{},
+		txs:     map[string]*fakeTxState{},
+	}
+	fake.SetHandlers(storetest.FakeHandlers{
+		StreamingRead:       db.streamingRead,
+		ExecuteStreamingSql: db.executeStreamingSQL,
+		ExecuteSql:          db.executeSQL,
+		Commit:              db.commit,
+		Rollback:            db.rollback,
+	})
+	return db
+}
+
+func (db *fakeCommitDB) setCreditShards(ws string, shards []int64, credits int64) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	rows := make([]*fakeCredit, len(shards))
+	for i, sh := range shards {
+		rows[i] = &fakeCredit{shard: sh, credits: credits}
+	}
+	db.credits[ws] = rows
+}
+
+func (db *fakeCommitDB) setCreditRows(ws string, rows []fakeCredit) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	out := make([]*fakeCredit, len(rows))
+	for i := range rows {
+		cp := rows[i]
+		out[i] = &cp
+	}
+	db.credits[ws] = out
+}
+
+func (db *fakeCommitDB) addLease(ref LeaseRef, state string, donorShards []int64, allocPerDonor, consumedPerDonor int64) *fakeLease {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	donors := make([]donorMoney, len(donorShards))
+	var totalAlloc, totalConsumed int64
+	for i, sh := range donorShards {
+		donors[i] = donorMoney{Shard: sh, Allocation: allocPerDonor, Consumed: consumedPerDonor}
+		totalAlloc += allocPerDonor
+		totalConsumed += consumedPerDonor
+	}
+	fl := &fakeLease{
+		lease: Lease{
+			Ref:        ref,
+			Region:     "us-central1",
+			Owner:      Owner{Node: "node-a", Epoch: 1},
+			State:      state,
+			Granted:    totalAlloc,
+			Allocation: totalAlloc,
+			Consumed:   totalConsumed,
+			Expiry:     time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC),
+		},
+		donors: donors,
+	}
+	db.leases[ref] = fl
+	return fl
+}
+
+func (db *fakeCommitDB) snapshotLocked() *fakeTxState {
+	st := &fakeTxState{
+		leases:    make(map[LeaseRef]*fakeLease, len(db.leases)),
+		credits:   make(map[string][]*fakeCredit, len(db.credits)),
+		inRelease: map[string]bool{},
+	}
+	for k, v := range db.leases {
+		cp := *v
+		cp.donors = slices.Clone(v.donors)
+		st.leases[k] = &cp
+	}
+	for ws, rows := range db.credits {
+		cp := make([]*fakeCredit, len(rows))
+		for i, r := range rows {
+			rc := *r
+			cp[i] = &rc
+		}
+		st.credits[ws] = cp
+	}
+	return st
+}
+
+func (db *fakeCommitDB) txForLocked(sel *sppb.TransactionSelector, meta *sppb.ResultSetMetadata) *fakeTxState {
+	var id string
+	if sel.GetId() != nil {
+		id = string(sel.GetId())
+	} else if meta.GetTransaction().GetId() != nil {
+		id = string(meta.GetTransaction().GetId())
+	}
+	if id == "" {
+		return db.snapshotLocked()
+	}
+	st, ok := db.txs[id]
+	if !ok {
+		st = db.snapshotLocked()
+		db.txs[id] = st
+	}
+	return st
+}
+
+func nullInt64Val(v spanner.NullInt64) *structpb.Value {
+	if !v.Valid {
+		return storetest.NullVal()
+	}
+	return storetest.Int64Val(v.Int64)
+}
+
+func nullTimeVal(v spanner.NullTime) *structpb.Value {
+	if !v.Valid {
+		return storetest.NullVal()
+	}
+	return storetest.TimeVal(v.Time)
+}
+
+func nullStrVal(v spanner.NullString) *structpb.Value {
+	if !v.Valid {
+		return storetest.NullVal()
+	}
+	return storetest.StrVal(v.StringVal)
+}
+
+func leaseCol(l Lease, name string) (sppb.TypeCode, *structpb.Value) {
+	switch name {
+	case "region":
+		return sppb.TypeCode_STRING, storetest.StrVal(l.Region)
+	case "workspace_shard":
+		return sppb.TypeCode_INT64, storetest.Int64Val(l.WorkspaceShard)
+	case "owner_node":
+		return sppb.TypeCode_STRING, storetest.StrVal(l.Owner.Node)
+	case "owner_epoch":
+		return sppb.TypeCode_INT64, storetest.Int64Val(l.Owner.Epoch)
+	case "state":
+		return sppb.TypeCode_STRING, storetest.StrVal(l.State)
+	case "granted":
+		return sppb.TypeCode_INT64, storetest.Int64Val(l.Granted)
+	case "allocation":
+		return sppb.TypeCode_INT64, storetest.Int64Val(l.Allocation)
+	case "consumed":
+		return sppb.TypeCode_INT64, storetest.Int64Val(l.Consumed)
+	case "shortfall_total":
+		return sppb.TypeCode_INT64, storetest.Int64Val(l.ShortfallTotal)
+	case "door_raised":
+		return sppb.TypeCode_INT64, storetest.Int64Val(l.DoorRaised)
+	case "returned":
+		return sppb.TypeCode_INT64, storetest.Int64Val(l.Returned)
+	case "fault_usage":
+		return sppb.TypeCode_INT64, storetest.Int64Val(l.FaultUsage)
+	case "expiry":
+		return sppb.TypeCode_TIMESTAMP, storetest.TimeVal(l.Expiry)
+	case "revoked":
+		return sppb.TypeCode_BOOL, storetest.BoolVal(l.Revoked)
+	case "key_status_version":
+		return sppb.TypeCode_INT64, storetest.Int64Val(l.KeyStatusVersion)
+	case "commit_version":
+		return sppb.TypeCode_INT64, storetest.Int64Val(l.CommitVersion)
+	case "applied_seq":
+		return sppb.TypeCode_INT64, storetest.Int64Val(l.AppliedSeq)
+	case "last_tick":
+		return sppb.TypeCode_INT64, storetest.Int64Val(l.LastTick)
+	case "audit_osum":
+		return sppb.TypeCode_INT64, storetest.Int64Val(l.AuditOsum)
+	case "holds_listed_seq":
+		return sppb.TypeCode_INT64, nullInt64Val(l.HoldsListedSeq)
+	case "audit_fault_seq":
+		return sppb.TypeCode_INT64, nullInt64Val(l.AuditFaultSeq)
+	case "gap_seq":
+		return sppb.TypeCode_INT64, nullInt64Val(l.GapSeq)
+	case "fence_time":
+		return sppb.TypeCode_TIMESTAMP, nullTimeVal(l.FenceTime)
+	case "boundary_seq":
+		return sppb.TypeCode_INT64, nullInt64Val(l.BoundarySeq)
+	case "boundary_publish_time":
+		return sppb.TypeCode_TIMESTAMP, nullTimeVal(l.BoundaryPublishTime)
+	case "drained_by":
+		return sppb.TypeCode_STRING, nullStrVal(l.DrainedBy)
+	case "closed_at":
+		return sppb.TypeCode_TIMESTAMP, nullTimeVal(l.ClosedAt)
+	case "close_kind":
+		return sppb.TypeCode_STRING, nullStrVal(l.CloseKind)
+	default:
+		panic("unexpected lease column: " + name)
+	}
+}
+
+func (db *fakeCommitDB) streamingRead(req *sppb.ReadRequest, stream sppb.Spanner_StreamingReadServer) error {
+	db.mu.Lock()
+	var fields []*sppb.StructType_Field
+	var rows [][]*structpb.Value
+	meta := db.fake.BeginMetadata(req.GetTransaction(), nil)
+	st := db.txForLocked(req.GetTransaction(), meta)
+	keys := req.GetKeySet().GetKeys()
+	switch req.GetTable() {
+	case "tr_lease":
+		for _, col := range req.GetColumns() {
+			tc, _ := leaseCol(Lease{}, col)
+			fields = append(fields, storetest.Field(col, tc))
+		}
+		if len(keys) == 1 && len(keys[0].GetValues()) == 2 {
+			ref := LeaseRef{Workspace: keys[0].GetValues()[0].GetStringValue(), LeaseID: keys[0].GetValues()[1].GetStringValue()}
+			if fl, ok := st.leases[ref]; ok {
+				vals := make([]*structpb.Value, len(req.GetColumns()))
+				for i, col := range req.GetColumns() {
+					_, vals[i] = leaseCol(fl.lease, col)
+				}
+				rows = append(rows, vals)
+			}
+		}
+	case "tr_fastpath_member":
+		fields = []*sppb.StructType_Field{
+			storetest.Field("state", sppb.TypeCode_STRING),
+			storetest.Field("epoch", sppb.TypeCode_INT64),
+		}
+		if len(keys) == 1 && len(keys[0].GetValues()) == 1 {
+			if epoch, ok := db.members[keys[0].GetValues()[0].GetStringValue()]; ok {
+				rows = append(rows, []*structpb.Value{storetest.StrVal(Serving), storetest.Int64Val(epoch)})
+			}
+		}
+	case "tr_fastpath_workspace":
+		fields = []*sppb.StructType_Field{storetest.Field("enabled", sppb.TypeCode_BOOL)}
+		if len(keys) == 1 && len(keys[0].GetValues()) == 1 {
+			if on, ok := db.enabled[keys[0].GetValues()[0].GetStringValue()]; ok {
+				rows = append(rows, []*structpb.Value{storetest.BoolVal(on)})
+			}
+		}
+	}
+	meta.RowType = &sppb.StructType{Fields: fields}
+	db.mu.Unlock()
+	return storetest.SendRows(stream, meta, rows, nil)
+}
+
+func paramStr(req *sppb.ExecuteSqlRequest, name string) string {
+	return req.GetParams().GetFields()[name].GetStringValue()
+}
+
+func paramInt64(req *sppb.ExecuteSqlRequest, name string) int64 {
+	v, err := strconv.ParseInt(req.GetParams().GetFields()[name].GetStringValue(), 10, 64)
+	if err != nil {
+		panic(fmt.Sprintf("param %s=%q: %v", name, req.GetParams().GetFields()[name].GetStringValue(), err))
+	}
+	return v
+}
+
+func (db *fakeCommitDB) executeStreamingSQL(req *sppb.ExecuteSqlRequest, stream sppb.Spanner_ExecuteStreamingSqlServer) error {
+	sql := strings.TrimSpace(req.GetSql())
+	db.mu.Lock()
+	meta := db.fake.BeginMetadata(req.GetTransaction(), nil)
+	st := db.txForLocked(req.GetTransaction(), meta)
+	var fields []*sppb.StructType_Field
+	var rows [][]*structpb.Value
+	var dmlRows *int64
+
+	switch {
+	case strings.Contains(sql, "FROM tr_lease_donor"):
+		withConsumed := strings.Contains(sql, "consumed")
+		fields = []*sppb.StructType_Field{
+			storetest.Field("credit_shard", sppb.TypeCode_INT64),
+			storetest.Field("allocation", sppb.TypeCode_INT64),
+		}
+		if withConsumed {
+			fields = append(fields, storetest.Field("consumed", sppb.TypeCode_INT64))
+		}
+		ref := LeaseRef{Workspace: paramStr(req, "w"), LeaseID: paramStr(req, "l")}
+		if fl, ok := st.leases[ref]; ok {
+			for _, d := range fl.donors {
+				r := []*structpb.Value{storetest.Int64Val(d.Shard), storetest.Int64Val(d.Allocation)}
+				if withConsumed {
+					r = append(r, storetest.Int64Val(d.Consumed))
+				}
+				rows = append(rows, r)
+			}
+		}
+	case strings.Contains(sql, "FROM tr_credit_balance"):
+		fields = []*sppb.StructType_Field{
+			storetest.Field("shard", sppb.TypeCode_INT64),
+			storetest.Field("headroom", sppb.TypeCode_INT64),
+			storetest.Field("in_debt", sppb.TypeCode_BOOL),
+			storetest.Field("trust_tier", sppb.TypeCode_INT64),
+			storetest.Field("latched", sppb.TypeCode_BOOL),
+			storetest.ArrayField("billing_pause_causes", sppb.TypeCode_STRING),
+		}
+		for _, c := range st.credits[paramStr(req, "w")] {
+			rows = append(rows, []*structpb.Value{
+				storetest.Int64Val(c.shard),
+				storetest.Int64Val(c.credits - c.usage - c.reserved),
+				storetest.BoolVal(c.marked),
+				storetest.Int64Val(3),
+				storetest.BoolVal(false),
+				storetest.ListVal(),
+			})
+		}
+	case strings.HasPrefix(sql, "UPDATE tr_lease"):
+		fields = []*sppb.StructType_Field{
+			storetest.Field("state", sppb.TypeCode_STRING),
+			storetest.Field("commit_version", sppb.TypeCode_INT64),
+		}
+		st.counts.leaseUpdates++
+		n := int64(1)
+		if db.leaseUpdateRows != nil {
+			n = int64(*db.leaseUpdateRows)
+		}
+		dmlRows = &n
+		ref := LeaseRef{Workspace: paramStr(req, "w"), LeaseID: paramStr(req, "l")}
+		if fl, ok := st.leases[ref]; ok && n == 1 {
+			fl.lease.CommitVersion++
+			rows = append(rows, []*structpb.Value{storetest.StrVal(fl.lease.State), storetest.Int64Val(fl.lease.CommitVersion)})
+		}
+	case strings.HasPrefix(sql, "UPDATE tr_credit_balance"):
+		fields = []*sppb.StructType_Field{storetest.Field("headroom", sppb.TypeCode_INT64)}
+		st.counts.creditAggUpdates++
+		n := int64(1)
+		if db.creditAggRows != nil {
+			n = int64(*db.creditAggRows)
+		}
+		dmlRows = &n
+		if n == 1 {
+			ws := paramStr(req, "w")
+			sh := paramInt64(req, "shard")
+			dr, du := paramInt64(req, "r"), paramInt64(req, "u")
+			if c := findCredit(st.credits[ws], sh); c != nil {
+				c.reserved += dr
+				c.usage += du
+				rows = append(rows, []*structpb.Value{storetest.Int64Val(c.credits - c.usage - c.reserved)})
+			} else {
+				rows = append(rows, []*structpb.Value{storetest.Int64Val(0)})
+			}
+		}
+	case strings.Contains(sql, "FROM tr_lease_hold") && strings.Contains(sql, "COUNT(*)"):
+		fields = []*sppb.StructType_Field{
+			storetest.Field("holds", sppb.TypeCode_INT64),
+			storetest.Field("beyond", sppb.TypeCode_INT64),
+			storetest.Field("pending", sppb.TypeCode_INT64),
+		}
+		rows = append(rows, []*structpb.Value{storetest.Int64Val(0), storetest.Int64Val(0), storetest.Int64Val(0)})
+	case strings.Contains(sql, "FROM tr_lease_winners"):
+		fields = []*sppb.StructType_Field{
+			storetest.Field("commit_version", sppb.TypeCode_INT64),
+			storetest.Field("pack", sppb.TypeCode_BYTES),
+			storetest.Field("work_done_at", sppb.TypeCode_TIMESTAMP),
+		}
+	case strings.Contains(sql, "FROM tr_lease_drain"):
+		fields = []*sppb.StructType_Field{storetest.Field("authorization_id", sppb.TypeCode_STRING)}
+	}
+	meta.RowType = &sppb.StructType{Fields: fields}
+	db.mu.Unlock()
+	return storetest.SendRows(stream, meta, rows, dmlRows)
+}
+
+func (db *fakeCommitDB) executeSQL(_ context.Context, req *sppb.ExecuteSqlRequest) (*sppb.ResultSet, error) {
+	sql := strings.TrimSpace(req.GetSql())
+	db.mu.Lock()
+	meta := db.fake.BeginMetadata(req.GetTransaction(), nil)
+	st := db.txForLocked(req.GetTransaction(), meta)
+	n := int64(1)
+	switch {
+	case strings.HasPrefix(sql, "UPDATE tr_lease_donor"):
+		st.counts.donorUpdates++
+		if db.donorUpdateRows != nil {
+			n = *db.donorUpdateRows
+		}
+	case strings.Contains(sql, "SET total_credits = total_credits + @delta"):
+		ws := paramStr(req, "w")
+		sh := paramInt64(req, "shard")
+		delta := paramInt64(req, "delta")
+		if c := findCredit(st.credits[ws], sh); c != nil {
+			c.credits += delta
+		}
+		if st.inRelease[ws] {
+			st.counts.creditReleaseRows++
+		} else {
+			st.counts.creditSquareRows++
+		}
+	case strings.Contains(sql, "SET in_debt = @marked"):
+		ws := paramStr(req, "w")
+		marked := req.GetParams().GetFields()["marked"].GetBoolValue()
+		count := paramInt64(req, "n")
+		for _, c := range st.credits[ws] {
+			if c.shard >= 0 && c.shard < count {
+				c.marked = marked
+			}
+		}
+		n = count
+		if st.inRelease[ws] {
+			st.counts.creditReleaseSweeps++
+			st.counts.creditReleaseRows += int(count)
+		} else {
+			st.counts.creditSquareRows += int(count)
+		}
+	case strings.Contains(sql, "SET reserved = reserved - @x"):
+		ws := paramStr(req, "w")
+		st.inRelease[ws] = true
+		sh := paramInt64(req, "shard")
+		x := paramInt64(req, "x")
+		if c := findCredit(st.credits[ws], sh); c != nil {
+			c.reserved -= x
+		}
+		st.counts.creditReleaseUpdates++
+		st.counts.creditReleaseRows++
+		if db.creditReleaseRows != nil {
+			n = *db.creditReleaseRows
+		}
+	}
+	db.mu.Unlock()
+	return storetest.DMLResult(n, meta), nil
+}
+
+func (db *fakeCommitDB) commit(_ context.Context, req *sppb.CommitRequest) (*sppb.CommitResponse, error) {
+	db.mu.Lock()
+	if st, ok := db.txs[string(req.GetTransactionId())]; ok {
+		db.leases = st.leases
+		db.credits = st.credits
+		db.lastCounts = st.counts
+		delete(db.txs, string(req.GetTransactionId()))
+	}
+	db.mu.Unlock()
+	return &sppb.CommitResponse{CommitTimestamp: timestamppb.New(time.Now().UTC())}, nil
+}
+
+func (db *fakeCommitDB) rollback(_ context.Context, req *sppb.RollbackRequest) error {
+	db.mu.Lock()
+	delete(db.txs, string(req.GetTransactionId()))
+	db.mu.Unlock()
+	return nil
+}
+
+func findCredit(rows []*fakeCredit, shard int64) *fakeCredit {
+	for _, r := range rows {
+		if r.shard == shard {
+			return r
+		}
+	}
+	return nil
+}
+
+func makePackWinners(t *testing.T, count, targetBytes int) []Winner {
+	t.Helper()
+	ws := make([]Winner, count)
+	for i := range ws {
+		ws[i] = Winner{
+			AuthorizationID: fmt.Sprintf("a%d", i),
+			Kind:            "settle",
+			Charge:          0,
+			RecordID:        fmt.Sprintf("r%d", i),
+		}
+	}
+	ws[0].Work = json.RawMessage(`{"p":""}`)
+	base, err := marshalPack(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pad := targetBytes - len(base)
+	if pad < 0 {
+		t.Fatalf("target %d smaller than base pack %d", targetBytes, len(base))
+	}
+	ws[0].Work = json.RawMessage(`{"p":"` + strings.Repeat("x", pad) + `"}`)
+	got, err := marshalPack(ws)
+	if err != nil || len(got) != targetBytes {
+		t.Fatalf("got pack len %d, want %d (err=%v)", len(got), targetBytes, err)
+	}
+	return ws
+}
+
+func TestPackMarshalFormula(t *testing.T) {
+	for name, ws := range map[string][]Winner{"nil": nil, "empty": {}} {
+		body, err := marshalPack(ws)
+		if err != nil || len(body) != 20 || string(body) != `{"v":1,"winners":[]}` {
+			t.Fatalf("%s: got %q (%d) err=%v", name, body, len(body), err)
+		}
+	}
+	reapWork := json.RawMessage(`{"v":1,"digest":"abc","money":{"charge":0,"est":1}}`)
+	for _, n := range []int{1, 2, 10} {
+		ws := make([]Winner, n)
+		sum := 0
+		for i := range ws {
+			ws[i] = Winner{
+				AuthorizationID: fmt.Sprintf("auth-%d", i),
+				Kind:            "reap",
+				Charge:          int64(i),
+				FromDrain:       i%2 == 0,
+				RecordID:        fmt.Sprintf("rec-%d", i),
+				Work:            reapWork,
+			}
+			if i == n-1 {
+				ws[i].Charge = math.MaxInt64
+			}
+			b, err := json.Marshal(ws[i])
+			if err != nil {
+				t.Fatal(err)
+			}
+			sum += len(b)
+		}
+		body, err := marshalPack(ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := 20 + sum + (n - 1); len(body) != want {
+			t.Fatalf("n=%d: len=%d, want %d", n, len(body), want)
+		}
+	}
+}
+
+func TestSaturatingArithmeticAndEstimatorExamples(t *testing.T) {
+	for _, c := range []struct{ a, b, want int }{
+		{0, 0, 0},
+		{0, 42, 42},
+		{42, 0, 42},
+		{0, math.MaxInt, math.MaxInt},
+		{math.MaxInt, 0, math.MaxInt},
+		{math.MaxInt - 1, 1, math.MaxInt},
+		{math.MaxInt - 1, 2, math.MaxInt},
+		{math.MaxInt, 1, math.MaxInt},
+		{math.MaxInt, math.MaxInt, math.MaxInt},
+	} {
+		if got := SatAdd(c.a, c.b); got != c.want {
+			t.Errorf("SatAdd(%d, %d) = %d, want %d", c.a, c.b, got, c.want)
+		}
+	}
+	for _, c := range []struct{ a, b, want int }{
+		{0, math.MaxInt, 0},
+		{math.MaxInt, 0, 0},
+		{-1, 5, 0},
+		{5, -1, 0},
+		{-1, -1, 0},
+		{3, 4, 12},
+		{math.MaxInt, 1, math.MaxInt},
+		{math.MaxInt, 2, math.MaxInt},
+	} {
+		if got := satMul(c.a, c.b); got != c.want {
+			t.Errorf("satMul(%d, %d) = %d, want %d", c.a, c.b, got, c.want)
+		}
+	}
+	for _, c := range []struct{ n, want int }{
+		{0, 0},
+		{-1, 0},
+		{1, 4},
+		{3, 4},
+		{4, 8},
+		{20, 28},
+		{math.MaxInt, math.MaxInt},
+	} {
+		if got := b64Len(c.n); got != c.want {
+			t.Errorf("b64Len(%d) = %d, want %d", c.n, got, c.want)
+		}
+	}
+	if got := (LocalError{}).Error(); got != "store: local error" {
+		t.Fatalf("zero LocalError.Error() = %q", got)
+	}
+	if (LocalError{}).Unwrap() != nil {
+		t.Fatal("zero LocalError.Unwrap() != nil")
+	}
+
+	ws64 := strings.Repeat("w", 64)
+	ws256 := strings.Repeat("\U0001F600", 64)
+	l32 := strings.Repeat("l", 32)
+	r64 := CommitRequest{Ref: LeaseRef{ws64, l32}, DropChunks: true}
+	if got := r64.WriteMutations(); got != 39 {
+		t.Fatalf("ws64 DropChunks mut = %d, want 39", got)
+	}
+	if got := r64.WriteBytes(20); got != 12_508 || r64.WriteBytes(-1) != 12_508 {
+		t.Fatalf("ws64 DropChunks bytes = %d (auto %d), want 12508", got, r64.WriteBytes(-1))
+	}
+	r256 := CommitRequest{Ref: LeaseRef{ws256, l32}, DropChunks: true}
+	if got := r256.WriteBytes(20); got != 13_276 {
+		t.Fatalf("ws256 DropChunks bytes = %d, want 13276", got)
+	}
+	rNoDrop := CommitRequest{Ref: LeaseRef{ws64, l32}}
+	if got := rNoDrop.WriteMutations(); got != 38 {
+		t.Fatalf("no DropChunks mut = %d, want 38", got)
+	}
+
+	rBook := r64
+	rBook.Money = []MoneyOp{Book(1, 0), Book(2, 0)}
+	if got := rBook.WriteMutations() - 39; got != 2_560 {
+		t.Fatalf("book mut delta = %d, want 2560", got)
+	}
+	if got := rBook.WriteBytes(20) - 12_508; got != 917_504 {
+		t.Fatalf("book byte delta = %d, want 917504", got)
+	}
+	rRet1 := r64
+	rRet1.Money = []MoneyOp{Return(1)}
+	if got := rRet1.WriteMutations() - 39; got != 5_312 {
+		t.Fatalf("first return mut delta = %d, want 5312", got)
+	}
+	if got := rRet1.WriteBytes(20) - 12_508; got != 1_966_080 {
+		t.Fatalf("first return byte delta = %d, want 1966080", got)
+	}
+	rRet2 := r64
+	rRet2.Money = []MoneyOp{Return(1), Return(2)}
+	if got := rRet2.WriteMutations() - rRet1.WriteMutations(); got != 33 {
+		t.Fatalf("second return mut delta = %d, want 33", got)
+	}
+	if got := rRet2.WriteBytes(20) - rRet1.WriteBytes(20); got != 12_288 {
+		t.Fatalf("second return byte delta = %d, want 12288", got)
+	}
+	rBoth := r64
+	rBoth.Money = []MoneyOp{Book(1, 0), Return(1)}
+	if got := rBoth.WriteMutations() - 39; got != 384+2_176+4_928 {
+		t.Fatalf("book+return mut delta = %d, want %d", got, 384+2_176+4_928)
+	}
+
+	// Verify exported per-item helpers compose identically to CommitRequest methods.
+	ref := LeaseRef{ws64, l32}
+	h := hold(strings.Repeat("a", 64), 10)
+	h.SnapshotHash = make([]byte, 32)
+	h.SnapshotUsage = make([]byte, 1077)
+	h.ReapBasis = make([]byte, 100)
+	h.Boot = make([]byte, 1024)
+	ws := []Winner{{AuthorizationID: "w1", Kind: "settle", Charge: 5, RecordID: "r1"}}
+	packBody, err := marshalPack(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := CommitRequest{
+		Ref:        ref,
+		DropChunks: true,
+		PutHolds:   []HoldRow{h},
+		Winners:    ws,
+		PutChunks:  []Chunk{{Seq: 1, Holds: make([]byte, 55)}},
+		Money:      []MoneyOp{Book(5, 0), Return(1)},
+	}
+	composedBytes := satSum(
+		LeaseBaseWriteBytes(ref),
+		PackWriteBytes(ref, len(packBody)),
+		HoldWriteBytes(ref, h.AuthorizationID, len(h.SnapshotHash), len(h.SnapshotUsage), len(h.ReapBasis), len(h.Boot)),
+		HoldDeleteWriteBytes(ref, "w1"),
+		DropChunksWriteBytes(ref),
+		ChunkWriteBytes(ref, 55),
+		MoneyWriteBytes(ref, true, 1),
+	)
+	if got := full.WriteBytes(-1); got != composedBytes {
+		t.Fatalf("WriteBytes = %d, composed = %d", got, composedBytes)
+	}
+	if got := full.BufferedWriteBytes(-1); got != full.BufferedWriteBytes(len(packBody)) {
+		t.Fatalf("BufferedWriteBytes(-1) = %d, want %d", got, full.BufferedWriteBytes(len(packBody)))
+	}
+	composedMut := LeaseBaseWriteMutations + HoldWriteMutations + HoldDeleteWriteMutations +
+		DropChunksWriteMutations + ChunkWriteMutations + MoneyWriteMutations(true, 1)
+	if got := full.WriteMutations(); got != composedMut {
+		t.Fatalf("WriteMutations = %d, composed = %d", got, composedMut)
+	}
+
+	// Unmarshalable Winner.Work fails closed to math.MaxInt when packBytes < 0.
+	bad := CommitRequest{Ref: ref, Winners: []Winner{{AuthorizationID: "a1", Kind: "refund", RecordID: "r1", Work: json.RawMessage("{")}}}
+	if bad.WriteBytes(-1) != math.MaxInt || bad.BufferedWriteBytes(-1) != math.MaxInt {
+		t.Fatalf("bad pack did not saturate to MaxInt: %d %d", bad.WriteBytes(-1), bad.BufferedWriteBytes(-1))
+	}
+	if MoneyWriteBytes(ref, true, math.MaxInt) != math.MaxInt || MoneyWriteMutations(true, math.MaxInt) != math.MaxInt {
+		t.Fatal("MoneyWrite* did not saturate on MaxInt returnOps")
+	}
+}
+
+func TestCommitWireSizeAndTags(t *testing.T) {
+	ctx := context.Background()
+	fake, client := storetest.StartFakeSpanner(t)
+	db := newFakeCommitDB(fake)
+	s, err := New(client, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitTS := time.Date(2026, 10, 8, 15, 30, 0, 123_456_789, time.UTC)
+	fake.Configure(func(h *storetest.FakeHandlers) {
+		orig := h.Commit
+		h.Commit = func(ctx context.Context, req *sppb.CommitRequest) (*sppb.CommitResponse, error) {
+			resp, err := orig(ctx, req)
+			if err != nil {
+				return nil, err
+			}
+			resp.CommitTimestamp = timestamppb.New(commitTS)
+			return resp, nil
+		}
+	})
+
+	ws64 := strings.Repeat("w", 64)
+	ws256 := strings.Repeat("\U0001F600", 64)
+	l32 := strings.Repeat("l", 32)
+	nano := time.Date(2026, 12, 31, 23, 59, 59, 999_999_999, time.UTC)
+	smallBasis := []byte("basis")
+	basis782k := bytes.Repeat([]byte("b"), 782_109)
+	basis1M := bytes.Repeat([]byte("m"), 1<<20)
+	wrappedUsage := append([]byte{0x01, 0x01}, bytes.Repeat([]byte("u"), 1075)...)
+	chunk1M := bytes.Repeat([]byte("c"), 1<<20)
+
+	makeHolds := func(n int, basis, usage []byte) []HoldRow {
+		out := make([]HoldRow, n)
+		for i := range out {
+			out[i] = HoldRow{
+				AuthorizationID: fmt.Sprintf("a-%060d", i),
+				Estimate:        100,
+				Deadline:        nano,
+				Listed:          true,
+				ReapBasis:       basis,
+				SnapshotUsage:   usage,
+			}
+		}
+		return out
+	}
+
+	runFixture := func(t *testing.T, state string, reqs []CommitRequest) {
+		t.Helper()
+		fake.Reset()
+		db.mu.Lock()
+		db.leases = map[LeaseRef]*fakeLease{}
+		db.credits = map[string][]*fakeCredit{}
+		db.mu.Unlock()
+		for _, r := range reqs {
+			fl := db.addLease(r.Ref, state, []int64{0}, math.MaxInt64/2, 0)
+			fl.lease.CommitVersion = r.ReadVersion
+		}
+		got, ts, err := s.Commit(ctx, reqs)
+		if err != nil {
+			t.Fatalf("Commit failed: %v", err)
+		}
+		if len(got) != len(reqs) || !ts.Equal(commitTS) {
+			t.Fatalf("got len=%d ts=%v, want len=%d ts=%v", len(got), ts, len(reqs), commitTS)
+		}
+		commits := fake.Commits()
+		if len(commits) != 1 {
+			t.Fatalf("expected 1 Commit RPC, got %d", len(commits))
+		}
+		creq := commits[0]
+		if !creq.GetReturnCommitStats() {
+			t.Fatal("ReturnCommitStats is false")
+		}
+		if tagGot := creq.GetRequestOptions().GetTransactionTag(); tagGot != "fastpath-commit-v2" {
+			t.Fatalf("TransactionTag = %q, want %q", tagGot, "fastpath-commit-v2")
+		}
+		reads := fake.Reads()
+		if len(reads) != len(reqs) {
+			t.Fatalf("expected %d StreamingRead RPCs, got %d", len(reqs), len(reads))
+		}
+		for _, rr := range reads {
+			if rr.GetTable() != "tr_lease" {
+				continue
+			}
+			if rt := rr.GetRequestOptions().GetRequestTag(); rt != "fastpath-commit" {
+				t.Fatalf("StreamingRead RequestTag = %q, want %q", rt, "fastpath-commit")
+			}
+			if !slices.Equal(rr.GetColumns(), commitLeaseColumns) {
+				t.Fatalf("StreamingRead columns = %v, want %v", rr.GetColumns(), commitLeaseColumns)
+			}
+			if slices.Contains(rr.GetColumns(), "expiry") || slices.Contains(rr.GetColumns(), "revoked") {
+				t.Fatalf("StreamingRead read forbidden renewal column: %v", rr.GetColumns())
+			}
+		}
+		for _, sq := range fake.StreamingSQLs() {
+			if strings.HasPrefix(strings.TrimSpace(sq.GetSql()), "UPDATE tr_lease") {
+				if rt := sq.GetRequestOptions().GetRequestTag(); rt != "fastpath-commit" {
+					t.Fatalf("UPDATE tr_lease RequestTag = %q, want %q", rt, "fastpath-commit")
+				}
+			}
+		}
+		var sumBuf, sumWrite int
+		for _, r := range reqs {
+			body, err := marshalPack(r.Winners)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sumBuf = SatAdd(sumBuf, r.BufferedWriteBytes(len(body)))
+			sumWrite = SatAdd(sumWrite, r.WriteBytes(len(body)))
+		}
+		wire := proto.Size(creq)
+		if wire > sumBuf+1024 {
+			t.Fatalf("proto.Size=%d > sum(BufferedWriteBytes)+1024=%d", wire, sumBuf+1024)
+		}
+		if sumBuf+1024 > sumWrite {
+			t.Fatalf("sum(BufferedWriteBytes)+1024=%d > sum(WriteBytes)=%d", sumBuf+1024, sumWrite)
+		}
+	}
+
+	t.Run("100 holds", func(t *testing.T) {
+		runFixture(t, "open", []CommitRequest{{Ref: LeaseRef{ws64, l32}, AppliedSeq: 1, PutHolds: makeHolds(100, smallBasis, nil)}})
+	})
+	t.Run("3331 holds", func(t *testing.T) {
+		runFixture(t, "open", []CommitRequest{{Ref: LeaseRef{ws64, l32}, AppliedSeq: 1, PutHolds: makeHolds(3331, smallBasis, nil)}})
+	})
+	t.Run("64 holds at 782109 B basis", func(t *testing.T) {
+		runFixture(t, "open", []CommitRequest{{Ref: LeaseRef{ws64, l32}, AppliedSeq: 1, PutHolds: makeHolds(64, basis782k, nil)}})
+	})
+	t.Run("1 hold at 1 MiB basis", func(t *testing.T) {
+		runFixture(t, "open", []CommitRequest{{Ref: LeaseRef{ws64, l32}, AppliedSeq: 1, PutHolds: makeHolds(1, basis1M, nil)}})
+	})
+	t.Run("1077 B wrapped usage", func(t *testing.T) {
+		runFixture(t, "open", []CommitRequest{{Ref: LeaseRef{ws64, l32}, AppliedSeq: 1, PutHolds: makeHolds(1, smallBasis, wrappedUsage)}})
+	})
+	t.Run("4 MiB multi-winner pack", func(t *testing.T) {
+		runFixture(t, "open", []CommitRequest{{Ref: LeaseRef{ws64, l32}, AppliedSeq: 1, Winners: makePackWinners(t, 2, MaxPackBytes)}})
+	})
+	t.Run("10 MiB single-winner pack", func(t *testing.T) {
+		runFixture(t, "open", []CommitRequest{{Ref: LeaseRef{ws64, l32}, AppliedSeq: 1, Winners: makePackWinners(t, 1, MaxPackCellBytes)}})
+	})
+	t.Run("1 MiB chunk", func(t *testing.T) {
+		runFixture(t, "open", []CommitRequest{{Ref: LeaseRef{ws64, l32}, AppliedSeq: 1, PutChunks: []Chunk{{Seq: 1, Holds: chunk1M}}}})
+	})
+	t.Run("256 B non-ASCII workspace", func(t *testing.T) {
+		runFixture(t, "open", []CommitRequest{{Ref: LeaseRef{ws256, l32}, AppliedSeq: 1, PutHolds: makeHolds(2, smallBasis, wrappedUsage)}})
+	})
+	t.Run("DropChunks ws=64", func(t *testing.T) {
+		runFixture(t, "open", []CommitRequest{{Ref: LeaseRef{ws64, l32}, AppliedSeq: 1, DropChunks: true}})
+	})
+	t.Run("DropChunks ws=256", func(t *testing.T) {
+		runFixture(t, "open", []CommitRequest{{Ref: LeaseRef{ws256, l32}, AppliedSeq: 1, DropChunks: true}})
+	})
+	t.Run("MaxInt64 scalars and RFC3339Nano", func(t *testing.T) {
+		maxHold := HoldRow{
+			AuthorizationID:  strings.Repeat("a", 64),
+			Estimate:         math.MaxInt64 - 1,
+			Ceiling:          spanner.NullInt64{Int64: math.MaxInt64, Valid: true},
+			Deadline:         nano,
+			Listed:           true,
+			SnapshotSeq:      spanner.NullInt64{Int64: math.MaxInt64, Valid: true},
+			SnapshotHash:     bytes.Repeat([]byte{0xff}, 32),
+			SnapshotUsage:    wrappedUsage,
+			RunningCharge:    spanner.NullInt64{Int64: math.MaxInt64, Valid: true},
+			SnapshotOwnerSeq: spanner.NullInt64{Int64: math.MaxInt64, Valid: true},
+			ReapBasis:        smallBasis,
+			Boot:             bytes.Repeat([]byte{0xaa}, 1024),
+		}
+		listed := int64(math.MaxInt64)
+		runFixture(t, "draining", []CommitRequest{{
+			Ref:            LeaseRef{ws256, l32},
+			ReadVersion:    math.MaxInt64 - 1,
+			AppliedSeq:     math.MaxInt64,
+			LastTick:       math.MaxInt64,
+			AuditOsum:      math.MaxInt64,
+			PutHolds:       []HoldRow{maxHold},
+			Winners:        []Winner{{AuthorizationID: strings.Repeat("z", 64), Kind: "settle", Charge: math.MaxInt64, RecordID: strings.Repeat("r", 64)}},
+			Boundary:       &Boundary{S: math.MaxInt64, T: nano},
+			HoldsListedSeq: &listed,
+			DropChunks:     true,
+			PutChunks:      []Chunk{{Seq: math.MaxInt64, Holds: []byte("[]")}},
+		}})
+	})
+	t.Run("multi-lease 64 MiB batch", func(t *testing.T) {
+		reqs := make([]CommitRequest, 0, 48)
+		sum := 0
+		for i := range 60 {
+			r := CommitRequest{
+				Ref:        LeaseRef{ws64, fmt.Sprintf("lease-%026d", i)},
+				AppliedSeq: 1,
+				PutHolds:   makeHolds(1, basis1M, nil),
+			}
+			wb := r.WriteBytes(-1)
+			if sum+wb > MaxCommitBytes {
+				break
+			}
+			sum += wb
+			reqs = append(reqs, r)
+		}
+		if len(reqs) < 40 || sum < MaxCommitBytes-2<<20 {
+			t.Fatalf("unexpected multi-lease fixture: count=%d sum=%d", len(reqs), sum)
+		}
+		runFixture(t, "open", reqs)
+	})
+	fake.Reset()
+}
+
+func TestCommitStatSinkAndExecutedReturns(t *testing.T) {
+	ctx := context.Background()
+	fake, client := storetest.StartFakeSpanner(t)
+	db := newFakeCommitDB(fake)
+	s, err := New(client, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var nextStats *sppb.CommitResponse_CommitStats
+	var abortFirst atomic.Bool
+	var failCommitErr error
+	var statsMu sync.Mutex
+	fake.Configure(func(h *storetest.FakeHandlers) {
+		orig := h.Commit
+		h.Commit = func(ctx context.Context, req *sppb.CommitRequest) (*sppb.CommitResponse, error) {
+			statsMu.Lock()
+			cerr := failCommitErr
+			failCommitErr = nil
+			statsMu.Unlock()
+			if cerr != nil {
+				return nil, cerr
+			}
+			if abortFirst.CompareAndSwap(true, false) {
+				st, _ := status.New(codes.Aborted, "injected retry").WithDetails(&errdetails.RetryInfo{
+					RetryDelay: durationpb.New(time.Millisecond),
+				})
+				return nil, st.Err()
+			}
+			resp, err := orig(ctx, req)
+			if err != nil {
+				return nil, err
+			}
+			statsMu.Lock()
+			if nextStats != nil {
+				resp.CommitStats = proto.Clone(nextStats).(*sppb.CommitResponse_CommitStats)
+			}
+			statsMu.Unlock()
+			return resp, nil
+		}
+	})
+	setStats := func(st *sppb.CommitResponse_CommitStats) {
+		statsMu.Lock()
+		nextStats = st
+		statsMu.Unlock()
+	}
+
+	ws := "ws-stat"
+	resetDB := func() {
+		db.mu.Lock()
+		db.leases = map[LeaseRef]*fakeLease{}
+		db.credits = map[string][]*fakeCredit{}
+		db.mu.Unlock()
+		db.setCreditShards(ws, contiguousShards(MaxCreditShards), 1000)
+	}
+
+	// Synchronous invocation, CommitStats populated vs nil, and child context inheritance.
+	t.Run("sync and stats presence", func(t *testing.T) {
+		resetDB()
+		ref := LeaseRef{ws, "l-sync"}
+		db.addLease(ref, "open", []int64{0}, 100, 0)
+		setStats(&sppb.CommitResponse_CommitStats{MutationCount: 42})
+		var calls int
+		var got CommitStat
+		var returned atomic.Bool
+		sctx := WithCommitStatSink(ctx, func(st CommitStat) {
+			if returned.Load() {
+				t.Error("sink invoked after Store.Commit returned")
+			}
+			calls++
+			got = st
+		})
+		tctx, cancel := context.WithTimeout(sctx, 5*time.Second)
+		defer cancel()
+		req := CommitRequest{Ref: ref, AppliedSeq: 1}
+		if _, _, err := s.Commit(tctx, []CommitRequest{req}); err != nil {
+			t.Fatal(err)
+		}
+		returned.Store(true)
+		if calls != 1 || got.FirstLease != "l-sync" || got.Committed != 1 || got.Refused != 0 ||
+			!got.StatsPresent || got.ActualMutations != 42 || got.EstBytes != req.WriteBytes(20) ||
+			got.BufBytes != req.BufferedWriteBytes(20) || got.EstMutations != req.WriteMutations() {
+			t.Fatalf("unexpected stat: calls=%d %+v", calls, got)
+		}
+
+		setStats(nil)
+		calls = 0
+		returned.Store(false)
+		if _, _, err := s.Commit(sctx, []CommitRequest{{Ref: ref, ReadVersion: 1, AppliedSeq: 2}}); err != nil {
+			t.Fatal(err)
+		}
+		returned.Store(true)
+		if calls != 1 || got.StatsPresent || got.ActualMutations != 0 {
+			t.Fatalf("nil CommitStats: calls=%d %+v", calls, got)
+		}
+
+		// Passing nil clears inherited sink.
+		calls = 0
+		if _, _, err := s.Commit(WithCommitStatSink(sctx, nil), []CommitRequest{{Ref: ref, ReadVersion: 2, AppliedSeq: 3}}); err != nil {
+			t.Fatal(err)
+		}
+		if calls != 0 {
+			t.Fatalf("nil sink override still fired %d times", calls)
+		}
+	})
+
+	// Wholly refused batch still fires sink with zero sums and maxima.
+	t.Run("wholly refused", func(t *testing.T) {
+		resetDB()
+		for _, id := range []string{"r1", "r2"} {
+			fl := db.addLease(LeaseRef{ws, id}, "open", []int64{0}, 100, 0)
+			fl.lease.CommitVersion = 5
+		}
+		setStats(&sppb.CommitResponse_CommitStats{MutationCount: 7})
+		var calls int
+		var got CommitStat
+		sctx := WithCommitStatSink(ctx, func(st CommitStat) { calls++; got = st })
+		listed := int64(1)
+		reqs := []CommitRequest{
+			{Ref: LeaseRef{ws, "r1"}, ReadVersion: 0, AppliedSeq: 1, HoldsListedSeq: &listed, PutHolds: []HoldRow{hold("a1", 5)},
+				Winners: []Winner{{AuthorizationID: "w1", Kind: "settle", Charge: 5, RecordID: "x1"}}, Money: []MoneyOp{Return(1)}},
+			{Ref: LeaseRef{ws, "r2"}, ReadVersion: 0, AppliedSeq: 1, Money: []MoneyOp{Return(1)}},
+		}
+		res, _, err := s.Commit(sctx, reqs)
+		if err != nil || len(res) != 2 || res[0].Refused != RefusedVersion || res[1].Refused != RefusedVersion {
+			t.Fatalf("wholly refused: %+v %v", res, err)
+		}
+		want := CommitStat{Refused: 2, StatsPresent: true, ActualMutations: 7}
+		if calls != 1 || got != want {
+			t.Fatalf("calls=%d got=%+v want=%+v", calls, got, want)
+		}
+	})
+
+	// Mixed committed and refused leases: refused sibling excluded from all sums/maxima.
+	t.Run("mixed committed and refused", func(t *testing.T) {
+		resetDB()
+		refused := db.addLease(LeaseRef{ws, "l-refused"}, "open", []int64{0}, 100, 0)
+		refused.lease.CommitVersion = 9
+		db.addLease(LeaseRef{ws, "l-a"}, "open", []int64{0}, 100, 0)
+		db.addLease(LeaseRef{ws, "l-b"}, "open", []int64{0}, 100, 0)
+		db.addLease(LeaseRef{ws, "l-c"}, "open", []int64{0}, 100, 0)
+		setStats(&sppb.CommitResponse_CommitStats{MutationCount: 99})
+		listed := int64(2)
+		manyHolds := make([]HoldRow, 5)
+		for i := range manyHolds {
+			manyHolds[i] = hold(fmt.Sprintf("h%d", i), 1)
+		}
+		reqRefused := CommitRequest{Ref: LeaseRef{ws, "l-refused"}, ReadVersion: 0, AppliedSeq: 1, HoldsListedSeq: &listed,
+			PutHolds: manyHolds, Winners: []Winner{{AuthorizationID: "wr", Kind: "settle", Charge: 10, RecordID: "rr"}},
+			Money: []MoneyOp{Return(1), Return(1), Return(1), Return(1), Return(1), Return(1), Return(1), Return(1), Return(1), Return(1)}}
+		reqA := CommitRequest{Ref: LeaseRef{ws, "l-a"}, AppliedSeq: 1, PutHolds: manyHolds, // HoldsListedSeq nil -> ignored for MaxManifestHolds
+			Winners: []Winner{
+				{AuthorizationID: "wa1", Kind: "refund", Charge: 0, RecordID: "ra1"},
+				{AuthorizationID: "wa2", Kind: "settle", Charge: 5, RecordID: "ra2"},
+			}}
+		reqB := CommitRequest{Ref: LeaseRef{ws, "l-b"}, AppliedSeq: 1, HoldsListedSeq: &listed} // final checkpoint with 0 holds
+		reqC := CommitRequest{Ref: LeaseRef{ws, "l-c"}, AppliedSeq: 1, HoldsListedSeq: &listed, PutHolds: manyHolds[:3],
+			Winners: []Winner{
+				{AuthorizationID: "wc1", Kind: "settle", Charge: 1, RecordID: "rc1"},
+				{AuthorizationID: "wc2", Kind: "reap", Charge: 2, RecordID: "rc2"},
+			}}
+		var got CommitStat
+		sctx := WithCommitStatSink(ctx, func(st CommitStat) { got = st })
+		if _, _, err := s.Commit(sctx, []CommitRequest{reqRefused, reqA, reqB, reqC}); err != nil {
+			t.Fatal(err)
+		}
+		wantEst := reqA.WriteBytes(-1) + reqB.WriteBytes(-1) + reqC.WriteBytes(-1)
+		wantBuf := reqA.BufferedWriteBytes(-1) + reqB.BufferedWriteBytes(-1) + reqC.BufferedWriteBytes(-1)
+		wantMut := reqA.WriteMutations() + reqB.WriteMutations() + reqC.WriteMutations()
+		if got.FirstLease != "l-a" || got.Committed != 3 || got.Refused != 1 ||
+			got.EstBytes != wantEst || got.BufBytes != wantBuf || got.EstMutations != wantMut ||
+			got.MaxManifestHolds != 3 || got.ChargedWinners != 3 || got.ExecutedReturns != 0 {
+			t.Fatalf("mixed stat: %+v", got)
+		}
+
+		// Final checkpoint with 0 holds reports MaxManifestHolds == 0.
+		resetDB()
+		db.addLease(LeaseRef{ws, "l-final"}, "open", []int64{0}, 10, 0)
+		if _, _, err := s.Commit(sctx, []CommitRequest{{Ref: LeaseRef{ws, "l-final"}, AppliedSeq: 1, HoldsListedSeq: &listed}}); err != nil {
+			t.Fatal(err)
+		}
+		if got.MaxManifestHolds != 0 {
+			t.Fatalf("final checkpoint MaxManifestHolds = %d, want 0", got.MaxManifestHolds)
+		}
+	})
+
+	// Sink does not fire on pre-tx or in-tx error.
+	t.Run("no sink on error", func(t *testing.T) {
+		resetDB()
+		calls := 0
+		sctx := WithCommitStatSink(ctx, func(CommitStat) { calls++ })
+		if _, _, err := s.Commit(sctx, []CommitRequest{{Ref: LeaseRef{ws, "bad"}, Winners: makePackWinners(t, 2, MaxPackBytes+1)}}); err == nil {
+			t.Fatal("expected pre-tx error")
+		}
+		db.addLease(LeaseRef{ws, "empty-donors"}, "open", nil, 0, 0)
+		if _, _, err := s.Commit(sctx, []CommitRequest{{Ref: LeaseRef{ws, "empty-donors"}}}); err == nil {
+			t.Fatal("expected in-tx error")
+		}
+		db.addLease(LeaseRef{ws, "rpc-fail"}, "open", []int64{0}, 10, 0)
+		statsMu.Lock()
+		failCommitErr = status.Error(codes.Internal, "injected commit failure")
+		statsMu.Unlock()
+		if _, _, err := s.Commit(sctx, []CommitRequest{{Ref: LeaseRef{ws, "rpc-fail"}}}); err == nil {
+			t.Fatal("expected commit RPC error")
+		}
+		if calls != 0 {
+			t.Fatalf("sink fired %d times on errors", calls)
+		}
+	})
+
+	// Executed-return fixtures: 5 effective, 4 effective, 5 rejected checkpoints
+	// (including pre-existing AuditFaultSeq), refused sibling, multi-donor (3 & 64),
+	// zero returns, and reset on SDK retry.
+	t.Run("executed returns", func(t *testing.T) {
+		for _, want := range []int{5, 4} {
+			resetDB()
+			reqs := make([]CommitRequest, want)
+			for i := range want {
+				ref := LeaseRef{ws, fmt.Sprintf("eff-%d", i)}
+				db.addLease(ref, "open", []int64{0}, 100, 0)
+				op := Return(5)
+				if i%2 == 1 {
+					op = Checkpoint(1, 5, 0)
+				}
+				reqs[i] = CommitRequest{Ref: ref, AppliedSeq: 1, Money: []MoneyOp{op}}
+			}
+			var got CommitStat
+			if _, _, err := s.Commit(WithCommitStatSink(ctx, func(st CommitStat) { got = st }), reqs); err != nil {
+				t.Fatal(err)
+			}
+			if got.ExecutedReturns != want {
+				t.Fatalf("want=%d effective returns: got %d", want, got.ExecutedReturns)
+			}
+		}
+
+		// Five rejected checkpoint returns (one with pre-existing AuditFaultSeq).
+		resetDB()
+		reqs := make([]CommitRequest, 5)
+		wantMut := 0
+		for i := range 5 {
+			ref := LeaseRef{ws, fmt.Sprintf("rej-%d", i)}
+			fl := db.addLease(ref, "open", []int64{0}, 10, 0)
+			if i == 0 {
+				fl.lease.AuditFaultSeq = spanner.NullInt64{Int64: 1, Valid: true}
+			}
+			reqs[i] = CommitRequest{Ref: ref, AppliedSeq: 2, Money: []MoneyOp{Checkpoint(2, 11, 0)}}
+			wantMut += reqs[i].WriteMutations()
+		}
+		var got CommitStat
+		res, _, err := s.Commit(WithCommitStatSink(ctx, func(st CommitStat) { got = st }), reqs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res[0].AuditFault != nil || res[1].AuditFault == nil {
+			t.Fatalf("fault suppression mismatch: r0=%v r1=%v", res[0].AuditFault, res[1].AuditFault)
+		}
+		if got.ExecutedReturns != 0 || got.EstMutations != wantMut {
+			t.Fatalf("rejected checkpoints: executed=%d estMut=%d wantEstMut=%d", got.ExecutedReturns, got.EstMutations, wantMut)
+		}
+
+		// Refused sibling with 10 positive returns beside 2 accepted leases.
+		resetDB()
+		stale := db.addLease(LeaseRef{ws, "stale"}, "open", []int64{0}, 100, 0)
+		stale.lease.CommitVersion = 3
+		db.addLease(LeaseRef{ws, "ok1"}, "open", []int64{0}, 100, 0)
+		db.addLease(LeaseRef{ws, "ok2"}, "open", []int64{0}, 100, 0)
+		ten := make([]MoneyOp, 10)
+		for i := range ten {
+			ten[i] = Return(1)
+		}
+		if _, _, err := s.Commit(WithCommitStatSink(ctx, func(st CommitStat) { got = st }), []CommitRequest{
+			{Ref: LeaseRef{ws, "stale"}, ReadVersion: 0, AppliedSeq: 1, Money: ten},
+			{Ref: LeaseRef{ws, "ok1"}, AppliedSeq: 1, Money: []MoneyOp{Return(1)}},
+			{Ref: LeaseRef{ws, "ok2"}, AppliedSeq: 1, Money: []MoneyOp{Checkpoint(1, 1, 0)}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got.ExecutedReturns != 2 || got.Refused != 1 || got.Committed != 2 {
+			t.Fatalf("refused sibling: %+v", got)
+		}
+
+		// One return spanning 3 and 64 donors, plus zero-amount return/checkpoint.
+		for _, n := range []int{3, MaxCreditShards} {
+			resetDB()
+			ref := LeaseRef{ws, fmt.Sprintf("md-%d", n)}
+			db.addLease(ref, "open", contiguousShards(n), 1, 0)
+			if _, _, err := s.Commit(WithCommitStatSink(ctx, func(st CommitStat) { got = st }), []CommitRequest{
+				{Ref: ref, AppliedSeq: 1, Money: []MoneyOp{Return(int64(n)), Return(0), Checkpoint(1, 0, 0)}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if got.ExecutedReturns != 1 {
+				t.Fatalf("n=%d donors: executed=%d, want 1", n, got.ExecutedReturns)
+			}
+		}
+
+		// SDK retry resets executedReturns and reuses the once-marshalled pack bytes.
+		resetDB()
+		fake.Reset()
+		ref := LeaseRef{ws, "retry"}
+		db.addLease(ref, "open", []int64{0}, 100, 0)
+		setStats(&sppb.CommitResponse_CommitStats{MutationCount: 50})
+		abortFirst.Store(true)
+		calls := 0
+		if _, _, err := s.Commit(WithCommitStatSink(ctx, func(st CommitStat) { calls++; got = st }), []CommitRequest{
+			{
+				Ref:        ref,
+				AppliedSeq: 1,
+				Money:      []MoneyOp{Return(1), Checkpoint(1, 1, 0), Return(1)},
+				Winners:    []Winner{{AuthorizationID: "w1", Kind: "refund", RecordID: "r1"}},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if calls != 1 || got.ExecutedReturns != 3 {
+			t.Fatalf("retry stat: calls=%d executed=%d, want 1 and 3", calls, got.ExecutedReturns)
+		}
+		commits := fake.Commits()
+		if len(commits) != 2 {
+			t.Fatalf("expected 2 Commit RPCs across retry, got %d", len(commits))
+		}
+		packOf := func(c *sppb.CommitRequest) string {
+			for _, m := range c.GetMutations() {
+				if ins := m.GetInsert(); ins != nil && ins.GetTable() == "tr_lease_winners" {
+					return ins.GetValues()[0].GetValues()[3].GetStringValue()
+				}
+			}
+			return ""
+		}
+		if p0, p1 := packOf(commits[0]), packOf(commits[1]); p0 == "" || p0 != p1 {
+			t.Fatalf("pack bytes differed across retry: %q vs %q", p0, p1)
+		}
+	})
+}
+
+func TestCommitPreTxCeilingsAndDuplicates(t *testing.T) {
+	ctx := context.Background()
+	fake, client := storetest.StartFakeSpanner(t)
+	newFakeCommitDB(fake) // empty DB: entering tx yields RefusedClosed cleanly
+	s, err := New(client, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := "ws-ceil"
+	basis1M := bytes.Repeat([]byte("m"), 1<<20)
+	tinyHolds := func(n int) []HoldRow {
+		out := make([]HoldRow, n)
+		for i := range out {
+			out[i] = hold(fmt.Sprintf("a%d", i), 1)
+		}
+		return out
+	}
+	bigHolds := func(n int) []HoldRow {
+		out := make([]HoldRow, n)
+		for i := range out {
+			out[i] = HoldRow{AuthorizationID: fmt.Sprintf("b%d", i), Estimate: 1, ReapBasis: basis1M}
+		}
+		return out
+	}
+	winners := func(n int) []Winner {
+		out := make([]Winner, n)
+		for i := range out {
+			out[i] = Winner{AuthorizationID: fmt.Sprintf("w%d", i), Kind: "refund", RecordID: fmt.Sprintf("r%d", i)}
+		}
+		return out
+	}
+
+	expectPreTxErr := func(name string, reqs []CommitRequest, sentinel error) {
+		t.Helper()
+		fake.Reset()
+		_, _, err := s.Commit(ctx, reqs)
+		assertLocalSentinel(t, name, err, sentinel)
+		if n := fake.RPCCount(); n != 0 {
+			t.Errorf("%s: expected 0 RPCs before tx, got %d", name, n)
+		}
+	}
+	expectEntersTx := func(name string, reqs []CommitRequest) {
+		t.Helper()
+		fake.Reset()
+		res, _, err := s.Commit(ctx, reqs)
+		if err != nil {
+			t.Fatalf("%s: unexpected error entering tx: %v", name, err)
+		}
+		if len(res) != len(reqs) || fake.RPCCount() == 0 {
+			t.Fatalf("%s: expected tx RPCs, got res=%d rpcs=%d", name, len(res), fake.RPCCount())
+		}
+	}
+
+	expectEntersTx("2 winners at MaxPackBytes", []CommitRequest{{Ref: LeaseRef{ws, "l1"}, Winners: makePackWinners(t, 2, MaxPackBytes)}})
+	expectPreTxErr("2 winners past MaxPackBytes", []CommitRequest{{Ref: LeaseRef{ws, "l1"}, Winners: makePackWinners(t, 2, MaxPackBytes+1)}}, errPackTooLarge)
+	expectEntersTx("1 winner at MaxPackBytes+1", []CommitRequest{{Ref: LeaseRef{ws, "l1"}, Winners: makePackWinners(t, 1, MaxPackBytes+1)}})
+	expectEntersTx("1 winner at MaxPackCellBytes", []CommitRequest{{Ref: LeaseRef{ws, "l1"}, Winners: makePackWinners(t, 1, MaxPackCellBytes)}})
+	expectPreTxErr("1 winner past MaxPackCellBytes", []CommitRequest{{Ref: LeaseRef{ws, "l1"}, Winners: makePackWinners(t, 1, MaxPackCellBytes+1)}}, errPackTooLarge)
+	expectPreTxErr("2 winners past MaxPackCellBytes", []CommitRequest{{Ref: LeaseRef{ws, "l1"}, Winners: makePackWinners(t, 2, MaxPackCellBytes+1)}}, errPackTooLarge)
+
+	// Multi-lease byte ceiling (> MaxCommitBytes, mutations <= MaxCommitMutations).
+	rBig1 := CommitRequest{Ref: LeaseRef{ws, "b1"}, PutHolds: bigHolds(26)}
+	rBig2 := CommitRequest{Ref: LeaseRef{ws, "b2"}, PutHolds: bigHolds(26)}
+	if rBig1.WriteBytes(-1)+rBig2.WriteBytes(-1) <= MaxCommitBytes || rBig1.WriteMutations()+rBig2.WriteMutations() > MaxCommitMutations {
+		t.Fatalf("bad big-batch fixture: bytes=%d mut=%d", rBig1.WriteBytes(-1)+rBig2.WriteBytes(-1), rBig1.WriteMutations()+rBig2.WriteMutations())
+	}
+	expectPreTxErr("2 leases past MaxCommitBytes", []CommitRequest{rBig1, rBig2}, errCommitTooLarge)
+
+	// Multi-lease mutation ceiling exact boundary: MaxCommitMutations vs +1.
+	rM1 := CommitRequest{Ref: LeaseRef{ws, "m1"}, PutHolds: tinyHolds(1664)} // 38 + 29952 = 29990
+	rM2 := CommitRequest{Ref: LeaseRef{ws, "m2"}, PutHolds: tinyHolds(1664)} // 29990; sum = 59980
+	rem := MaxCommitMutations - (rM1.WriteMutations() + rM2.WriteMutations())
+	rM2Exact := rM2
+	rM2Exact.Winners = winners(rem)
+	if rM1.WriteMutations()+rM2Exact.WriteMutations() != MaxCommitMutations {
+		t.Fatalf("bad exact-mut fixture: %d", rM1.WriteMutations()+rM2Exact.WriteMutations())
+	}
+	expectEntersTx("2 leases at exact MaxCommitMutations", []CommitRequest{rM1, rM2Exact})
+	rM2Over := rM2
+	rM2Over.Winners = winners(rem + 1)
+	expectPreTxErr("2 leases at MaxCommitMutations+1", []CommitRequest{rM1, rM2Over}, errCommitTooLarge)
+
+	// Duplicate LeaseRef.
+	expectPreTxErr("duplicate LeaseRef", []CommitRequest{{Ref: LeaseRef{ws, "dup"}}, {Ref: LeaseRef{ws, "dup"}}}, errDuplicateCommitLease)
+
+	// Solo lease past MaxCommitBytes (bytes only) or MaxCommitMutations (mutations only) is allowed through.
+	soloBytes := CommitRequest{Ref: LeaseRef{ws, "solo-b"}, PutHolds: bigHolds(52)}
+	if soloBytes.WriteBytes(-1) <= MaxCommitBytes || soloBytes.WriteMutations() > MaxCommitMutations {
+		t.Fatalf("bad solo-bytes fixture: bytes=%d mut=%d", soloBytes.WriteBytes(-1), soloBytes.WriteMutations())
+	}
+	expectEntersTx("solo past MaxCommitBytes", []CommitRequest{soloBytes})
+	soloMut := CommitRequest{Ref: LeaseRef{ws, "solo-m"}, PutHolds: tinyHolds(3400)}
+	if soloMut.WriteMutations() <= MaxCommitMutations || soloMut.WriteBytes(-1) > MaxCommitBytes {
+		t.Fatalf("bad solo-mut fixture: bytes=%d mut=%d", soloMut.WriteBytes(-1), soloMut.WriteMutations())
+	}
+	expectEntersTx("solo past MaxCommitMutations", []CommitRequest{soloMut})
+
+	// Unmarshalable Winner.Work and Check && Book combinations rejected before tx.
+	expectPreTxErr("invalid Winner.Work JSON", []CommitRequest{{Ref: LeaseRef{ws, "badw"},
+		Winners: []Winner{{AuthorizationID: "a1", Kind: "refund", RecordID: "r1", Work: json.RawMessage("{")}}}}, errInvalidCommit)
+	for i, op := range []MoneyOp{
+		{Check: true, Book: true},
+		{Check: true, Book: true, Seq: 1, Amount: 64},
+		{Check: true, Book: true, Charge: 10, ShortfallTotal: 5},
+		{Check: true, Book: true, Seq: -1, Amount: -1, Charge: -1, ShortfallTotal: -1, OpenSum: -1},
+	} {
+		expectPreTxErr(fmt.Sprintf("Check&&Book #%d", i), []CommitRequest{{Ref: LeaseRef{ws, "cb"}, Money: []MoneyOp{op}}}, errInvalidCommit)
+	}
+}
+
+func TestCommitLocalAndNonLocalErrors(t *testing.T) {
+	ctx := context.Background()
+	fake, client := storetest.StartFakeSpanner(t)
+	db := newFakeCommitDB(fake)
+	s, err := New(client, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := "ws-err"
+	reset := func() {
+		db.mu.Lock()
+		db.leases = map[LeaseRef]*fakeLease{}
+		db.credits = map[string][]*fakeCredit{}
+		db.leaseUpdateRows = nil
+		db.donorUpdateRows = nil
+		db.creditAggRows = nil
+		db.creditReleaseRows = nil
+		db.mu.Unlock()
+	}
+
+	// 1. errInvalidCommit (validate branches + bad pack JSON).
+	for name, req := range map[string]CommitRequest{
+		"empty lease":       {},
+		"negative version":  {Ref: LeaseRef{ws, "l"}, ReadVersion: -1},
+		"boundary mismatch": {Ref: LeaseRef{ws, "l"}, AppliedSeq: 2, Boundary: &Boundary{S: 1}},
+		"check and book":    {Ref: LeaseRef{ws, "l"}, Money: []MoneyOp{{Check: true, Book: true, Seq: 1, Amount: 1}}},
+		"bad winner":        {Ref: LeaseRef{ws, "l"}, Winners: []Winner{{AuthorizationID: "a1", Kind: "settle", Charge: -1, RecordID: "r1"}}},
+		"bad winner kind":   {Ref: LeaseRef{ws, "l"}, Winners: []Winner{{AuthorizationID: "a1", Kind: "bogus", RecordID: "r1"}}},
+		"bad hold":          {Ref: LeaseRef{ws, "l"}, PutHolds: []HoldRow{{AuthorizationID: "a1", Estimate: -1}}},
+		"bad chunk":         {Ref: LeaseRef{ws, "l"}, AppliedSeq: 1, PutChunks: []Chunk{{Seq: 2, Holds: []byte("[]")}}},
+		"bad pack json":     {Ref: LeaseRef{ws, "l"}, Winners: []Winner{{AuthorizationID: "a1", Kind: "refund", RecordID: "r1", Work: json.RawMessage("{")}}},
+	} {
+		_, _, err := s.Commit(ctx, []CommitRequest{req})
+		assertLocalSentinel(t, "errInvalidCommit/"+name, err, errInvalidCommit)
+	}
+
+	// 2. errDuplicateCommitLease.
+	_, _, err = s.Commit(ctx, []CommitRequest{{Ref: LeaseRef{ws, "d"}}, {Ref: LeaseRef{ws, "d"}}})
+	assertLocalSentinel(t, "errDuplicateCommitLease", err, errDuplicateCommitLease)
+
+	// 3. errPackTooLarge.
+	_, _, err = s.Commit(ctx, []CommitRequest{{Ref: LeaseRef{ws, "p"}, Winners: makePackWinners(t, 2, MaxPackBytes+1)}})
+	assertLocalSentinel(t, "errPackTooLarge", err, errPackTooLarge)
+
+	// 4. errCommitTooLarge.
+	holds := make([]HoldRow, 2000)
+	for i := range holds {
+		holds[i] = hold(fmt.Sprintf("h%d", i), 1)
+	}
+	_, _, err = s.Commit(ctx, []CommitRequest{{Ref: LeaseRef{ws, "c1"}, PutHolds: holds}, {Ref: LeaseRef{ws, "c2"}, PutHolds: holds}})
+	assertLocalSentinel(t, "errCommitTooLarge", err, errCommitTooLarge)
+
+	// 5. errCommitState.
+	reset()
+	db.addLease(LeaseRef{ws, "open"}, "open", []int64{0}, 10, 0)
+	_, _, err = s.Commit(ctx, []CommitRequest{{Ref: LeaseRef{ws, "open"}, AppliedSeq: 1, Boundary: &Boundary{S: 1, T: time.Now().UTC()}}})
+	assertLocalSentinel(t, "errCommitState/open-boundary", err, errCommitState)
+	_, _, err = s.Commit(ctx, []CommitRequest{{Ref: LeaseRef{ws, "open"}, AppliedSeq: 1,
+		Winners: []Winner{{AuthorizationID: "a1", Kind: "refund", FromDrain: true, RecordID: "r1"}}}})
+	assertLocalSentinel(t, "errCommitState/drain-before-S", err, errCommitState)
+
+	// 6. errCommitMoney via Store.Commit.
+	reset()
+	db.addLease(LeaseRef{ws, "nodonor"}, "open", nil, 0, 0)
+	_, _, err = s.Commit(ctx, []CommitRequest{{Ref: LeaseRef{ws, "nodonor"}}})
+	assertLocalSentinel(t, "errCommitMoney/nodonor", err, errCommitMoney)
+	db.addLease(LeaseRef{ws, "overret"}, "open", []int64{0}, 10, 0)
+	_, _, err = s.Commit(ctx, []CommitRequest{{Ref: LeaseRef{ws, "overret"}, Money: []MoneyOp{Return(11)}}})
+	assertLocalSentinel(t, "errCommitMoney/overret", err, errCommitMoney)
+
+	// 7. errMoneyRange via Store.Commit (cross-lease Usage and Reserved overflow).
+	reset()
+	db.addLease(LeaseRef{ws, "u1"}, "open", []int64{0}, 10, 0)
+	db.addLease(LeaseRef{ws, "u2"}, "open", []int64{0}, 10, 0)
+	_, _, err = s.Commit(ctx, []CommitRequest{
+		{Ref: LeaseRef{ws, "u1"}, Money: []MoneyOp{Book(math.MaxInt64, 0)}},
+		{Ref: LeaseRef{ws, "u2"}, Money: []MoneyOp{Book(1, 0)}},
+	})
+	assertLocalSentinel(t, "errMoneyRange/cross-usage", err, errMoneyRange)
+	reset()
+	db.addLease(LeaseRef{ws, "r1"}, "open", []int64{0}, 10, 0)
+	db.addLease(LeaseRef{ws, "r2"}, "open", []int64{0}, 10, 0)
+	_, _, err = s.Commit(ctx, []CommitRequest{
+		{Ref: LeaseRef{ws, "r1"}, Money: []MoneyOp{Book(0, math.MaxInt64-10)}},
+		{Ref: LeaseRef{ws, "r2"}, Money: []MoneyOp{Book(0, 20)}},
+	})
+	assertLocalSentinel(t, "errMoneyRange/cross-reserved", err, errMoneyRange)
+
+	// 8. LocalError-wrapped errTooManyCreditShards from readLeaseMoney.
+	reset()
+	db.addLease(LeaseRef{ws, "badshard"}, "open", []int64{MaxCreditShards}, 10, 0)
+	_, _, err = s.Commit(ctx, []CommitRequest{{Ref: LeaseRef{ws, "badshard"}}})
+	assertLocalSentinel(t, "errTooManyCreditShards/readLeaseMoney", err, errTooManyCreditShards)
+	if st, ok := status.FromError(err); ok && st != nil {
+		t.Fatalf("in-tx LocalError unexpectedly carries gRPC status %v", st.Code())
+	}
+
+	// Non-local errors must NOT match LocalError.
+	// store/close.go:90 stays bare errMoneyRange.
+	reset()
+	fl := db.addLease(LeaseRef{ws, "close-ovf"}, "draining", nil, 0, 0)
+	fl.lease.BoundarySeq = spanner.NullInt64{Int64: 1, Valid: true}
+	fl.lease.HoldsListedSeq = spanner.NullInt64{Int64: 1, Valid: true}
+	fl.lease.Expiry = time.Now().UTC().Add(-time.Hour)
+	fl.donors = []donorMoney{{Shard: 0, Allocation: math.MaxInt64}, {Shard: 1, Allocation: 1}}
+	_, err = s.CloseLease(ctx, LeaseRef{ws, "close-ovf"}, 0, time.Time{}, time.Now().UTC())
+	assertNonLocalSentinel(t, "close.go:90 errMoneyRange", err, errMoneyRange)
+
+	// ErrCreditRowsIncomplete during Commit release.
+	reset()
+	db.addLease(LeaseRef{ws, "inc"}, "open", []int64{0}, 10, 0)
+	db.setCreditShards(ws, []int64{0, 2}, 100)
+	_, _, err = s.Commit(ctx, []CommitRequest{{Ref: LeaseRef{ws, "inc"}, Money: []MoneyOp{Return(1)}}})
+	assertNonLocalSentinel(t, "ErrCreditRowsIncomplete", err, ErrCreditRowsIncomplete)
+
+	// Bare errTooManyCreditShards from readCreditRows during Commit release.
+	reset()
+	db.addLease(LeaseRef{ws, "many"}, "open", []int64{0}, 10, 0)
+	db.setCreditShards(ws, contiguousShards(MaxCreditShards+1), 100)
+	_, _, err = s.Commit(ctx, []CommitRequest{{Ref: LeaseRef{ws, "many"}, Money: []MoneyOp{Return(1)}}})
+	assertNonLocalSentinel(t, "readCreditRows errTooManyCreditShards", err, errTooManyCreditShards)
+
+	// ErrCreditRowsChanged in settleCreditRows (rows != 1) and release (n != 1).
+	reset()
+	zeroInt := 0
+	db.creditAggRows = &zeroInt
+	db.addLease(LeaseRef{ws, "chg-agg"}, "open", []int64{0}, 10, 0)
+	_, _, err = s.Commit(ctx, []CommitRequest{{Ref: LeaseRef{ws, "chg-agg"}, Money: []MoneyOp{Book(1, 0)}}})
+	assertNonLocalSentinel(t, "ErrCreditRowsChanged/agg", err, ErrCreditRowsChanged)
+
+	reset()
+	zeroInt64 := int64(0)
+	db.creditReleaseRows = &zeroInt64
+	db.addLease(LeaseRef{ws, "chg-rel"}, "open", []int64{0}, 10, 0)
+	_, _, err = s.Commit(ctx, []CommitRequest{{Ref: LeaseRef{ws, "chg-rel"}, Money: []MoneyOp{Return(1)}}})
+	assertNonLocalSentinel(t, "ErrCreditRowsChanged/release", err, ErrCreditRowsChanged)
+
+	// writeLeaseCommit rows != 1 and n != 1.
+	assertNoLocalErr := func(name string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s: got nil error", name)
+		}
+		var local LocalError
+		if errors.As(err, &local) {
+			t.Fatalf("%s: %v unexpectedly wrapped in LocalError", name, err)
+		}
+	}
+	reset()
+	db.leaseUpdateRows = &zeroInt
+	db.addLease(LeaseRef{ws, "lr0"}, "open", []int64{0}, 10, 0)
+	_, _, err = s.Commit(ctx, []CommitRequest{{Ref: LeaseRef{ws, "lr0"}}})
+	assertNoLocalErr("writeLeaseCommit rows!=1", err)
+
+	reset()
+	db.donorUpdateRows = &zeroInt64
+	db.addLease(LeaseRef{ws, "dr0"}, "open", []int64{0}, 10, 0)
+	_, _, err = s.Commit(ctx, []CommitRequest{{Ref: LeaseRef{ws, "dr0"}, Money: []MoneyOp{Book(1, 0)}}})
+	assertNoLocalErr("writeLeaseCommit donor n!=1", err)
+}
+
+func TestCommitEstimatorAgainstCountedDML(t *testing.T) {
+	ctx := context.Background()
+	fake, client := storetest.StartFakeSpanner(t)
+	db := newFakeCommitDB(fake)
+	s, err := New(client, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws256 := strings.Repeat("\U0001F600", 64)
+	l32 := strings.Repeat("l", 32)
+
+	check := func(t *testing.T, setup func() ([]CommitRequest, int, int)) {
+		t.Helper()
+		fake.Reset()
+		db.mu.Lock()
+		db.leases = map[LeaseRef]*fakeLease{}
+		db.credits = map[string][]*fakeCredit{}
+		db.lastCounts = fakeDMLCounts{}
+		db.mu.Unlock()
+		reqs, wantReleases, totalReturnOps := setup()
+		if _, _, err := s.Commit(ctx, reqs); err != nil {
+			t.Fatalf("Commit failed: %v", err)
+		}
+		db.mu.Lock()
+		c := db.lastCounts
+		db.mu.Unlock()
+		if c.creditReleaseUpdates != wantReleases {
+			t.Fatalf("release updates = %d, want %d", c.creditReleaseUpdates, wantReleases)
+		}
+		if totalReturnOps == 0 && c.creditReleaseUpdates != 0 {
+			t.Fatalf("returnOps=0 yet %d releases", c.creditReleaseUpdates)
+		}
+		if totalReturnOps >= 1 && len(reqs) == 1 && c.creditReleaseUpdates > totalReturnOps+MaxCreditShards-1 {
+			t.Fatalf("R=%d > returnOps+63=%d", c.creditReleaseUpdates, totalReturnOps+MaxCreditShards-1)
+		}
+		if c.creditReleaseRows > 3*c.creditReleaseUpdates+256 {
+			t.Fatalf("releaseRows=%d > 3*R+256=%d", c.creditReleaseRows, 3*c.creditReleaseUpdates+256)
+		}
+		if c.creditReleaseSweeps > 2 {
+			t.Fatalf("releaseSweeps=%d > 2", c.creditReleaseSweeps)
+		}
+		var estBuf, estBytes, estMut, bufMut int
+		for _, r := range reqs {
+			body, err := marshalPack(r.Winners)
+			if err != nil {
+				t.Fatal(err)
+			}
+			estBuf = SatAdd(estBuf, r.BufferedWriteBytes(len(body)))
+			estBytes = SatAdd(estBytes, r.WriteBytes(len(body)))
+			estMut = SatAdd(estMut, r.WriteMutations())
+			bufMut += len(r.PutHolds)*HoldWriteMutations + len(r.Winners)*HoldDeleteWriteMutations + len(r.PutChunks)*ChunkWriteMutations + 12
+			if r.DropChunks {
+				bufMut++
+			}
+		}
+		actualMut := bufMut + c.leaseUpdates*26 + c.donorUpdates*6 + c.creditAggUpdates*12 +
+			c.creditSquareRows*11 + c.creditReleaseRows*11
+		if actualMut > estMut {
+			t.Fatalf("actualMut=%d > estMut=%d (counts=%+v)", actualMut, estMut, c)
+		}
+		wire := proto.Size(fake.Commits()[0])
+		if wire > estBuf+1024 || estBuf+1024 > estBytes {
+			t.Fatalf("wire=%d estBuf=%d estBytes=%d", wire, estBuf, estBytes)
+		}
+	}
+
+	t.Run("256 B workspace book and return", func(t *testing.T) {
+		check(t, func() ([]CommitRequest, int, int) {
+			db.setCreditRows(ws256, []fakeCredit{{shard: 0, credits: 100, reserved: 50}})
+			ref := LeaseRef{ws256, l32}
+			db.addLease(ref, "open", []int64{0}, 50, 0)
+			return []CommitRequest{{Ref: ref, AppliedSeq: 1, Money: []MoneyOp{Book(20, 0), Return(10)}}}, 1, 1
+		})
+	})
+
+	t.Run("64-donor drain all and clear debt", func(t *testing.T) {
+		check(t, func() ([]CommitRequest, int, int) {
+			rows := make([]fakeCredit, MaxCreditShards)
+			for i := range rows {
+				// Shard 0 starts slightly negative; releasing 10 per shard (640 total) crosses >= 0.
+				rows[i] = fakeCredit{shard: int64(i), credits: 10, reserved: 10, marked: true}
+			}
+			rows[0].usage = 50
+			db.setCreditRows(ws256, rows)
+			ref := LeaseRef{ws256, l32}
+			db.addLease(ref, "open", contiguousShards(MaxCreditShards), 10, 0)
+			return []CommitRequest{{Ref: ref, AppliedSeq: 1, Money: []MoneyOp{Return(640)}}}, MaxCreditShards, 1
+		})
+	})
+
+	t.Run("one-lease repeated-return accounting regression", func(t *testing.T) {
+		check(t, func() ([]CommitRequest, int, int) {
+			rows := make([]fakeCredit, MaxCreditShards)
+			for i := range rows {
+				rows[i] = fakeCredit{shard: int64(i), credits: 20, reserved: 20, marked: true}
+			}
+			rows[0].usage = 300
+			rows[1].usage = 200
+			db.setCreditRows(ws256, rows)
+			ref := LeaseRef{ws256, l32}
+			db.addLease(ref, "open", contiguousShards(MaxCreditShards), 20, 0)
+			// 10 positive returns totaling 1280 across 64 donors, gradually repaying debt and clearing the mark.
+			ops := make([]MoneyOp, 10)
+			for i := range ops {
+				if i%2 == 0 {
+					ops[i] = Return(128)
+				} else {
+					ops[i] = Checkpoint(int64(i+1), 128, 0)
+				}
+			}
+			return []CommitRequest{{Ref: ref, AppliedSeq: 10, Money: ops}}, 72, 10
+		})
+	})
+
+	t.Run("booking triggers mark then releases clear it", func(t *testing.T) {
+		check(t, func() ([]CommitRequest, int, int) {
+			rows := make([]fakeCredit, 4)
+			for i := range rows {
+				rows[i] = fakeCredit{shard: int64(i), credits: 100, reserved: 100, marked: false}
+			}
+			db.setCreditRows(ws256, rows)
+			ref := LeaseRef{ws256, l32}
+			db.addLease(ref, "open", contiguousShards(4), 100, 0)
+			// Shortfall rise of 20 on shard 0 makes headroom [-20, 0, 0, 0], triggering mark;
+			// subsequent returns of 10, 10, 10 repay and clear the mark (2 sweeps during commit).
+			ops := []MoneyOp{Book(0, 20), Return(10), Return(10), Return(10)}
+			return []CommitRequest{{Ref: ref, AppliedSeq: 4, Money: ops}}, 3, 3
+		})
+	})
+
+	t.Run("multi-lease shared 64-shard workspace", func(t *testing.T) {
+		check(t, func() ([]CommitRequest, int, int) {
+			rows := make([]fakeCredit, MaxCreditShards)
+			for i := range rows {
+				rows[i] = fakeCredit{shard: int64(i), credits: 40, reserved: 40, marked: true}
+			}
+			rows[0].usage = 250
+			db.setCreditRows(ws256, rows)
+			rBook := LeaseRef{ws256, "lease-book-000000000000000000001"}
+			rRet := LeaseRef{ws256, "lease-ret-0000000000000000000002"}
+			db.addLease(rBook, "open", contiguousShards(MaxCreditShards), 20, 0)
+			db.addLease(rRet, "open", contiguousShards(MaxCreditShards), 20, 0)
+			retOps := make([]MoneyOp, 10)
+			for i := range retOps {
+				retOps[i] = Return(128)
+			}
+			return []CommitRequest{
+				{Ref: rBook, AppliedSeq: 1, Money: []MoneyOp{Book(64*20+50, 0)}},
+				{Ref: rRet, AppliedSeq: 10, Money: retOps},
+			}, 72, 10
+		})
+	})
 }

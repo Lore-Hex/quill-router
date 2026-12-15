@@ -5,10 +5,63 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"time"
 
 	"cloud.google.com/go/spanner"
+)
+
+// Authoritative pack and whole-transaction commit budgets.
+const (
+	// MaxPackBytes is the multi-winner ceiling on tr_lease_winners.pack (4 MiB,
+	// 6 MiB below the 10 MiB single-cell limit). A single winner in
+	// (MaxPackBytes, MaxPackCellBytes] is still allowed alone.
+	MaxPackBytes = 4 << 20
+	// MaxPackCellBytes is the hard single-cell limit on tr_lease_winners.pack.
+	MaxPackCellBytes = 10 << 20
+	// MaxCommitBytes is the provisional whole-transaction byte budget for
+	// multi-lease commits (64 MiB, 36 MiB below the 100 MiB transaction limit).
+	MaxCommitBytes = 64 << 20
+	// MaxCommitMutations is the combined buffered-mutation and DML write budget
+	// for multi-lease commits (20,000 below the 80,000 per-limit ceiling).
+	MaxCommitMutations = 60_000
+
+	// Per-write mutation counts under the supplied + defaulted + PK model,
+	// shared with the auditor's incremental preflight.
+	HoldWriteMutations       = 18 // tr_lease_hold: 14 supplied + 1 default + 3 PK
+	HoldDeleteWriteMutations = 1  // unindexed point delete
+	DropChunksWriteMutations = 1  // unindexed contiguous prefix delete
+	ChunkWriteMutations      = 7  // tr_lease_handoff: 4 supplied + 0 default + 3 PK
+	LeaseBaseWriteMutations  = 38 // tr_lease UPDATE (14+10+2=26) + tr_lease_winners insert and index (5+0+3+4=12)
+)
+
+// LocalError marks a request-local, lease-local, or batch-shape error raised by
+// the store itself, distinct from shared-credit, in-transaction anomaly, and
+// transport errors. Always construct it as a value, never a pointer.
+type LocalError struct {
+	Err error
+}
+
+// Error returns the wrapped error text, or a default message when Err is nil.
+func (e LocalError) Error() string {
+	if e.Err == nil {
+		return "store: local error"
+	}
+	return e.Err.Error()
+}
+
+// Unwrap returns the underlying error.
+func (e LocalError) Unwrap() error {
+	return e.Err
+}
+
+var (
+	errInvalidCommit        = errors.New("store: invalid commit")
+	errDuplicateCommitLease = errors.New("store: duplicate lease in commit")
+	errPackTooLarge         = errors.New("store: winner pack too large")
+	errCommitTooLarge       = errors.New("store: commit exceeds budget")
+	errCommitState          = errors.New("store: invalid lease state for commit")
 )
 
 // Why the auditor's writes to a lease are refused. Every one of them is
@@ -135,21 +188,250 @@ type CommitResult struct {
 	AuditFault *int64
 }
 
+// CommitStat records transaction-level facts for one successful Store.Commit
+// call (excluding refused sibling leases from all sums and maxima).
+type CommitStat struct {
+	FirstLease       string
+	Committed        int
+	Refused          int
+	EstBytes         int
+	BufBytes         int
+	EstMutations     int
+	StatsPresent     bool
+	ActualMutations  int64
+	MaxManifestHolds int
+	ChargedWinners   int
+	ExecutedReturns  int
+}
+
+type commitStatSinkKey struct{}
+
+// WithCommitStatSink attaches fn to ctx so Store.Commit invokes it
+// synchronously once right before returning a nil error. Passing a nil fn
+// clears any sink inherited from ctx.
+func WithCommitStatSink(ctx context.Context, fn func(CommitStat)) context.Context {
+	return context.WithValue(ctx, commitStatSinkKey{}, fn)
+}
+
+// SatAdd adds two non-negative integers, clamping at math.MaxInt on overflow.
+func SatAdd(a, b int) int {
+	if a > math.MaxInt-b {
+		return math.MaxInt
+	}
+	return a + b
+}
+
+func satMul(a, b int) int {
+	if a <= 0 || b <= 0 {
+		return 0
+	}
+	if a > math.MaxInt/b {
+		return math.MaxInt
+	}
+	return a * b
+}
+
+func b64Len(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	return satMul((n-1)/3+1, 4)
+}
+
+func satSum(vals ...int) int {
+	total := 0
+	for _, v := range vals {
+		if v > 0 {
+			total = SatAdd(total, v)
+		}
+	}
+	return total
+}
+
+func marshalPack(winners []Winner) ([]byte, error) {
+	return json.Marshal(pack{Version: 1, Winners: append([]Winner{}, winners...)})
+}
+
+func (r CommitRequest) resolvePackBytes(packBytes int) int {
+	if packBytes >= 0 {
+		return packBytes
+	}
+	body, err := marshalPack(r.Winners)
+	if err != nil {
+		return math.MaxInt
+	}
+	return len(body)
+}
+
+// HoldWriteBytes returns the conservative buffered wire-byte estimate for one
+// tr_lease_hold upsert mutation.
+func HoldWriteBytes(ref LeaseRef, authID string, hashLen, usageLen, basisLen, bootLen int) int {
+	return satSum(len(ref.Workspace), len(ref.LeaseID), len(authID), 512,
+		b64Len(hashLen), b64Len(usageLen), b64Len(basisLen), b64Len(bootLen))
+}
+
+// HoldDeleteWriteBytes returns the conservative buffered wire-byte estimate for
+// one tr_lease_hold point delete mutation.
+func HoldDeleteWriteBytes(ref LeaseRef, authID string) int {
+	return satSum(len(ref.Workspace), len(ref.LeaseID), len(authID), 96)
+}
+
+// DropChunksWriteBytes returns the conservative buffered wire-byte estimate for
+// one tr_lease_handoff prefix delete mutation.
+func DropChunksWriteBytes(ref LeaseRef) int {
+	return SatAdd(satMul(2, SatAdd(len(ref.Workspace), len(ref.LeaseID))), 128)
+}
+
+// ChunkWriteBytes returns the conservative buffered wire-byte estimate for one
+// tr_lease_handoff upsert mutation.
+func ChunkWriteBytes(ref LeaseRef, holdsLen int) int {
+	return satSum(len(ref.Workspace), len(ref.LeaseID), 192, b64Len(holdsLen))
+}
+
+func packBufferedWriteBytes(ref LeaseRef, packBytes int) int {
+	return satSum(len(ref.Workspace), len(ref.LeaseID), 256, b64Len(packBytes))
+}
+
+// PackWriteBytes returns the conservative byte estimate for one
+// tr_lease_winners insert mutation plus its tr_lease_winners_by_work index.
+func PackWriteBytes(ref LeaseRef, packBytes int) int {
+	return satSum(packBufferedWriteBytes(ref, packBytes), len(ref.Workspace), len(ref.LeaseID), 128)
+}
+
+// LeaseBaseWriteBytes returns the conservative byte estimate for one tr_lease
+// UPDATE DML statement plus the CommitRequest envelope overhead.
+func LeaseBaseWriteBytes(ref LeaseRef) int {
+	wsKey := max(len(ref.Workspace), 256)
+	leaseKey := max(len(ref.LeaseID), 32)
+	return SatAdd(satMul(26, SatAdd(wsKey, leaseKey)), 4096)
+}
+
+// MoneyWriteBytes returns the conservative DML byte estimate for a lease's
+// tr_lease_donor and tr_credit_balance updates given ClassifyMoneyOp counts.
+func MoneyWriteBytes(ref LeaseRef, hasBookWrite bool, returnOps int) int {
+	if !hasBookWrite && returnOps <= 0 {
+		return 0
+	}
+	wsKey := max(len(ref.Workspace), 256)
+	leaseKey := max(len(ref.LeaseID), 32)
+	keySum := SatAdd(wsKey, leaseKey)
+	total := satMul(MaxCreditShards, SatAdd(satMul(6, keySum), 320))
+	creditRow := SatAdd(satMul(12, wsKey), 1024)
+	if hasBookWrite {
+		total = SatAdd(total, satMul(3*MaxCreditShards, creditRow))
+	}
+	if returnOps >= 1 {
+		relRows := SatAdd(satMul(3, returnOps), 445)
+		total = SatAdd(total, satMul(relRows, creditRow))
+	}
+	return total
+}
+
+// MoneyWriteMutations returns the conservative DML mutation estimate for a
+// lease's tr_lease_donor and tr_credit_balance updates.
+func MoneyWriteMutations(hasBookWrite bool, returnOps int) int {
+	if !hasBookWrite && returnOps <= 0 {
+		return 0
+	}
+	total := 384 // 64 * (2+1+3) tr_lease_donor updates
+	if hasBookWrite {
+		total = SatAdd(total, 2176) // 64*12 agg + 128*11 square/in_debt
+	}
+	if returnOps >= 1 {
+		total = SatAdd(total, SatAdd(satMul(33, returnOps), 4895)) // 11 * (3*k + 445)
+	}
+	return total
+}
+
+func countMoneyOps(ops []MoneyOp) (hasBookWrite bool, returnOps int) {
+	for _, op := range ops {
+		isReturn, isBooking := ClassifyMoneyOp(op)
+		if isBooking {
+			hasBookWrite = true
+		}
+		if isReturn {
+			returnOps = SatAdd(returnOps, 1)
+		}
+	}
+	return hasBookWrite, returnOps
+}
+
+// BufferedWriteBytes returns the conservative protobuf wire-byte estimate for
+// this request's buffered mutations in CommitRequest. When packBytes < 0, the
+// winner pack is marshalled to measure its exact length.
+func (r CommitRequest) BufferedWriteBytes(packBytes int) int {
+	packBytes = r.resolvePackBytes(packBytes)
+	total := packBufferedWriteBytes(r.Ref, packBytes)
+	for _, h := range r.PutHolds {
+		total = SatAdd(total, HoldWriteBytes(r.Ref, h.AuthorizationID,
+			len(h.SnapshotHash), len(h.SnapshotUsage), len(h.ReapBasis), len(h.Boot)))
+	}
+	for _, w := range r.Winners {
+		total = SatAdd(total, HoldDeleteWriteBytes(r.Ref, w.AuthorizationID))
+	}
+	if r.DropChunks {
+		total = SatAdd(total, DropChunksWriteBytes(r.Ref))
+	}
+	for _, c := range r.PutChunks {
+		total = SatAdd(total, ChunkWriteBytes(r.Ref, len(c.Holds)))
+	}
+	return total
+}
+
+func (r CommitRequest) writeBytesWithBuffered(packBytes int) (est, buf int) {
+	packBytes = r.resolvePackBytes(packBytes)
+	buf = r.BufferedWriteBytes(packBytes)
+	est = satSum(buf, len(r.Ref.Workspace), len(r.Ref.LeaseID), 128, LeaseBaseWriteBytes(r.Ref))
+	hasBookWrite, returnOps := countMoneyOps(r.Money)
+	est = SatAdd(est, MoneyWriteBytes(r.Ref, hasBookWrite, returnOps))
+	return est, buf
+}
+
+// WriteBytes returns the conservative whole-transaction byte estimate for this
+// request (buffered mutations, winner index, lease DML, envelope, and money
+// DML). When packBytes < 0, the winner pack is marshalled to measure its exact
+// length.
+func (r CommitRequest) WriteBytes(packBytes int) int {
+	est, _ := r.writeBytesWithBuffered(packBytes)
+	return est
+}
+
+// WriteMutations returns the conservative combined buffered-mutation and DML
+// write estimate for this request.
+func (r CommitRequest) WriteMutations() int {
+	total := LeaseBaseWriteMutations
+	total = SatAdd(total, satMul(len(r.PutHolds), HoldWriteMutations))
+	total = SatAdd(total, satMul(len(r.Winners), HoldDeleteWriteMutations))
+	if r.DropChunks {
+		total = SatAdd(total, DropChunksWriteMutations)
+	}
+	total = SatAdd(total, satMul(len(r.PutChunks), ChunkWriteMutations))
+	hasBookWrite, returnOps := countMoneyOps(r.Money)
+	return SatAdd(total, MoneyWriteMutations(hasBookWrite, returnOps))
+}
+
 // validate checks what a request says of itself.
 func (r CommitRequest) validate() error {
 	if r.Ref.Workspace == "" || r.Ref.LeaseID == "" || r.ReadVersion < 0 || r.AppliedSeq < 0 || r.LastTick < 0 {
-		return errors.New("store: a commit names its lease, and its version and progress are not negative")
+		return LocalError{Err: fmt.Errorf("%w: a commit names its lease, and its version and progress are not negative",
+			errInvalidCommit)}
 	}
 	if r.Boundary != nil && r.Boundary.S != r.AppliedSeq {
-		return fmt.Errorf("store: S %d is stored with the progress it ends, not %d (§4.8)", r.Boundary.S, r.AppliedSeq)
+		return LocalError{Err: fmt.Errorf("%w: S %d is stored with the progress it ends, not %d (§4.8)",
+			errInvalidCommit, r.Boundary.S, r.AppliedSeq)}
+	}
+	for _, op := range r.Money {
+		if op.Check && op.Book {
+			return LocalError{Err: fmt.Errorf("%w: a money operation cannot set both Check and Book", errInvalidCommit)}
+		}
 	}
 	won := map[string]bool{}
 	for _, w := range r.Winners {
 		if w.AuthorizationID == "" || w.RecordID == "" || w.Charge < 0 || won[w.AuthorizationID] {
-			return fmt.Errorf("store: winner %+v is not one winner of an authorization", w)
+			return LocalError{Err: fmt.Errorf("%w: winner %+v is not one winner of an authorization", errInvalidCommit, w)}
 		}
 		if w.Kind != "settle" && w.Kind != "refund" && w.Kind != "reap" && w.Kind != "release" {
-			return fmt.Errorf("store: winner of kind %q", w.Kind)
+			return LocalError{Err: fmt.Errorf("%w: winner of kind %q", errInvalidCommit, w.Kind)}
 		}
 		won[w.AuthorizationID] = true
 	}
@@ -157,14 +439,14 @@ func (r CommitRequest) validate() error {
 	for _, h := range r.PutHolds {
 		if h.AuthorizationID == "" || h.Estimate < 0 || put[h.AuthorizationID] || won[h.AuthorizationID] ||
 			h.SnapshotSeq.Valid != h.RunningCharge.Valid || (h.Ceiling.Valid && h.Ceiling.Int64 <= h.Estimate) {
-			return fmt.Errorf("store: hold %s is not one open hold", h.AuthorizationID)
+			return LocalError{Err: fmt.Errorf("%w: hold %s is not one open hold", errInvalidCommit, h.AuthorizationID)}
 		}
 		put[h.AuthorizationID] = true
 	}
 	chunks := map[int64]bool{}
 	for _, c := range r.PutChunks {
 		if c.Seq < 1 || c.Seq > r.AppliedSeq || chunks[c.Seq] || len(c.Holds) == 0 {
-			return fmt.Errorf("store: chunk %d is not one applied record's holds", c.Seq)
+			return LocalError{Err: fmt.Errorf("%w: chunk %d is not one applied record's holds", errInvalidCommit, c.Seq)}
 		}
 		chunks[c.Seq] = true
 	}
@@ -192,18 +474,43 @@ func (r CommitRequest) validate() error {
 // written.
 func (s *Store) Commit(ctx context.Context, reqs []CommitRequest) ([]CommitResult, time.Time, error) {
 	leases := map[LeaseRef]bool{}
-	for _, r := range reqs {
+	bodies := make([][]byte, len(reqs))
+	estBytes := make([]int, len(reqs))
+	bufBytes := make([]int, len(reqs))
+	estMutations := make([]int, len(reqs))
+	var sumBytes, sumMutations int
+	for i, r := range reqs {
 		if err := r.validate(); err != nil {
 			return nil, time.Time{}, err
 		}
 		if leases[r.Ref] {
-			return nil, time.Time{}, fmt.Errorf("store: lease %v twice in one commit", r.Ref)
+			return nil, time.Time{}, LocalError{Err: fmt.Errorf("%w: lease %v twice in one commit",
+				errDuplicateCommitLease, r.Ref)}
 		}
 		leases[r.Ref] = true
+		body, err := marshalPack(r.Winners)
+		if err != nil {
+			return nil, time.Time{}, LocalError{Err: fmt.Errorf("%w: lease %v pack: %v", errInvalidCommit, r.Ref, err)}
+		}
+		if (len(r.Winners) > 1 && len(body) > MaxPackBytes) || len(body) > MaxPackCellBytes {
+			return nil, time.Time{}, LocalError{Err: fmt.Errorf("%w: lease %v pack is %d bytes (%d winners)",
+				errPackTooLarge, r.Ref, len(body), len(r.Winners))}
+		}
+		bodies[i] = body
+		estBytes[i], bufBytes[i] = r.writeBytesWithBuffered(len(body))
+		estMutations[i] = r.WriteMutations()
+		sumBytes = SatAdd(sumBytes, estBytes[i])
+		sumMutations = SatAdd(sumMutations, estMutations[i])
+	}
+	if len(reqs) > 1 && (sumBytes > MaxCommitBytes || sumMutations > MaxCommitMutations) {
+		return nil, time.Time{}, LocalError{Err: fmt.Errorf("%w: %d leases need %d bytes and %d mutations",
+			errCommitTooLarge, len(reqs), sumBytes, sumMutations)}
 	}
 	var out []CommitResult
+	var executedReturns int
 	resp, err := s.client.ReadWriteTransactionWithOptions(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 		out = make([]CommitResult, len(reqs))
+		executedReturns = 0
 		shards := map[string]map[int64]shardMoney{}
 		releases := map[string][]creditRelease{}
 		var mutations []*spanner.Mutation
@@ -233,11 +540,13 @@ func (s *Store) Commit(ctx context.Context, reqs []CommitRequest) ([]CommitResul
 				continue
 			}
 			if r.Boundary != nil && l.State == "open" {
-				return fmt.Errorf("store: S is stored on a draining lease, and %v is open", r.Ref)
+				return LocalError{Err: fmt.Errorf("%w: S is stored on a draining lease, and %v is open",
+					errCommitState, r.Ref)}
 			}
 			for _, w := range r.Winners {
 				if w.FromDrain && !l.BoundarySeq.Valid {
-					return fmt.Errorf("store: a winner from the drain log of %v before S is stored (§4.8)", r.Ref)
+					return LocalError{Err: fmt.Errorf("%w: a winner from the drain log of %v before S is stored (§4.8)",
+						errCommitState, r.Ref)}
 				}
 			}
 			eff, err := applyMoney(money, r.Money)
@@ -262,14 +571,15 @@ func (s *Store) Commit(ctx context.Context, reqs []CommitRequest) ([]CommitResul
 			for shard, d := range eff.Shards {
 				t := shards[r.Ref.Workspace][shard]
 				if t.Reserved, err = plus(t.Reserved, d.Reserved); err != nil {
-					return err
+					return LocalError{Err: err}
 				}
 				if t.Usage, err = plus(t.Usage, d.Usage); err != nil {
-					return err
+					return LocalError{Err: err}
 				}
 				shards[r.Ref.Workspace][shard] = t
 			}
 			releases[r.Ref.Workspace] = append(releases[r.Ref.Workspace], eff.Releases...)
+			executedReturns = SatAdd(executedReturns, eff.ExecutedReturns)
 			for _, h := range r.PutHolds {
 				mutations = append(mutations, spanner.InsertOrUpdate("tr_lease_hold", holdColumns, h.values(r.Ref)))
 			}
@@ -287,13 +597,9 @@ func (s *Store) Commit(ctx context.Context, reqs []CommitRequest) ([]CommitResul
 					[]string{"workspace_id", "lease_id", "chunk_seq", "holds"},
 					[]any{r.Ref.Workspace, r.Ref.LeaseID, c.Seq, c.Holds}))
 			}
-			body, err := json.Marshal(pack{Version: 1, Winners: append([]Winner{}, r.Winners...)})
-			if err != nil {
-				return err
-			}
 			mutations = append(mutations, spanner.Insert("tr_lease_winners",
 				[]string{"workspace_id", "lease_id", "commit_version", "pack", "winner_count"},
-				[]any{r.Ref.Workspace, r.Ref.LeaseID, out[i].NewVersion, body, int64(len(r.Winners))}))
+				[]any{r.Ref.Workspace, r.Ref.LeaseID, out[i].NewVersion, bodies[i], int64(len(r.Winners))}))
 		}
 		workspaces := make([]string, 0, len(shards))
 		for w := range shards {
@@ -306,9 +612,41 @@ func (s *Store) Commit(ctx context.Context, reqs []CommitRequest) ([]CommitResul
 			}
 		}
 		return txn.BufferWrite(mutations)
-	}, spanner.TransactionOptions{TransactionTag: tag("commit")})
+	}, spanner.TransactionOptions{
+		TransactionTag: tag("commit-v2"),
+		CommitOptions:  spanner.CommitOptions{ReturnCommitStats: true},
+	})
 	if err != nil {
 		return nil, time.Time{}, err
+	}
+	if sink, _ := ctx.Value(commitStatSinkKey{}).(func(CommitStat)); sink != nil {
+		stat := CommitStat{
+			StatsPresent:    resp.CommitStats != nil,
+			ActualMutations: resp.CommitStats.GetMutationCount(),
+			ExecutedReturns: executedReturns,
+		}
+		for i, r := range reqs {
+			if out[i].Refused != "" {
+				stat.Refused++
+				continue
+			}
+			if stat.Committed == 0 {
+				stat.FirstLease = r.Ref.LeaseID
+			}
+			stat.Committed++
+			stat.EstBytes = SatAdd(stat.EstBytes, estBytes[i])
+			stat.BufBytes = SatAdd(stat.BufBytes, bufBytes[i])
+			stat.EstMutations = SatAdd(stat.EstMutations, estMutations[i])
+			if r.HoldsListedSeq != nil && len(r.PutHolds) > stat.MaxManifestHolds {
+				stat.MaxManifestHolds = len(r.PutHolds)
+			}
+			for _, w := range r.Winners {
+				if w.Charge > 0 {
+					stat.ChargedWinners = SatAdd(stat.ChargedWinners, 1)
+				}
+			}
+		}
+		sink(stat)
 	}
 	return out, resp.CommitTs.UTC(), nil
 }
@@ -345,6 +683,9 @@ func readLeaseMoney(ctx context.Context, txn *spanner.ReadWriteTransaction, ref 
 		var d donorMoney
 		if err := row.Columns(&d.Shard, &d.Allocation, &d.Consumed); err != nil {
 			return err
+		}
+		if d.Shard < 0 || d.Shard >= MaxCreditShards {
+			return LocalError{Err: fmt.Errorf("%w: %v donor shard %d", errTooManyCreditShards, ref, d.Shard)}
 		}
 		money.Donors = append(money.Donors, d)
 		return nil

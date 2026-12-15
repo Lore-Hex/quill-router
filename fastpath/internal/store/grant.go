@@ -277,6 +277,9 @@ func readGranted(ctx context.Context, txn *spanner.ReadWriteTransaction, req Gra
 		if err := row.Columns(&d.Shard, &d.Allocation); err != nil {
 			return err
 		}
+		if d.Shard < 0 || d.Shard >= MaxCreditShards {
+			return errTooManyCreditShards
+		}
 		out.Donors = append(out.Donors, d)
 		return nil
 	})
