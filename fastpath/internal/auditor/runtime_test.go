@@ -10,7 +10,6 @@ import (
 	"math"
 	"os"
 	"reflect"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -2673,16 +2672,15 @@ func TestBatching101LeaseOversizeSatAddAndBadSuffix(t *testing.T) {
 	}
 	dMan := digestOf(t, hh250...)
 
-	var suffix98Bytes, suffix98Mut, tiny1Bytes int
+	var suffix98Bytes, tiny1Bytes int
 	for i := 1; i <= 98; i++ {
 		id := fmt.Sprintf("L%03d", i)
 		r := store.LeaseRef{Workspace: "ws-" + id, LeaseID: id}
-		b, m := measureOpenLease(t, r, refund(1, "t"))
+		b, _ := measureOpenLease(t, r, refund(1, "t"))
 		if i == 1 {
 			tiny1Bytes = b
 		}
 		suffix98Bytes += b
-		suffix98Mut += m
 	}
 	r99 := store.LeaseRef{Workspace: "ws-L099", LeaseID: "L099"}
 	r100 := store.LeaseRef{Workspace: "ws-L100", LeaseID: "L100"}
@@ -3054,42 +3052,162 @@ func TestBatching101LeaseOversizeSatAddAndBadSuffix(t *testing.T) {
 		})
 	}
 
-	// (c) commitAll uses store.SatAdd so near-MaxInt byte sums cannot wrap negative.
-	// Note: commitAll reads req.WriteMutations() directly from CommitRequest slice lengths,
-	// so reqMut > math.MaxInt/2 is unreachable in memory on 64-bit without altering production
-	// code; Lease.preflight mutation saturation is exercised in member_test.go and store.SatAdd
-	// itself is verified below.
-	if got := store.SatAdd(math.MaxInt/2+10000, math.MaxInt/2+10000); got != math.MaxInt {
+	// (c) commitBudget (shared by commitAll and Lease.preflight) saturates both
+	// byte and mutation totals via store.SatAdd so near-MaxInt sums cannot wrap
+	// negative. In commitAll itself, req.WriteMutations() sums CommitRequest slice
+	// lengths (largest multiplier is 33 per 56-byte return MoneyOp, so reaching
+	// > math.MaxInt/2 on 64-bit requires ~1.40e17 elements), so commitAll is tested
+	// directly with near-MaxInt bytes and at the exact default store.MaxCommitMutations
+	// boundary (60,000 vs 60,001), while commitBudget proves near-MaxInt saturation
+	// for both axes in wouldExceed and add.
+	const half = math.MaxInt/2 + 10000
+	if got := store.SatAdd(half, half); got != math.MaxInt {
 		t.Fatalf("store.SatAdd overflow = %d, want math.MaxInt", got)
 	}
-	ms3 := newMemStore()
-	rt3, alerts3, _ := newOfflineRuntime(t, ms3, clock)
-	rt3.cfg.maxCommitBytes = math.MaxInt - 10
-	rt3.cfg.maxCommitMutations = math.MaxInt
-	var satDs []*fakeDelivery
-	for _, id := range []string{"S1", "S2"} {
-		r := store.LeaseRef{Workspace: "ws-" + id, LeaseID: id}
-		ms3.addLease(store.Lease{Ref: r, State: "open", Allocation: 1000, Granted: 1000})
-		h, ds := makeHeldLease(t, r, store.Lease{State: "open", Allocation: 1000, Granted: 1000}, refund(1, "a"))
-		h.lease.wonBytes = (math.MaxInt/2 + 10000) * 3 / 4
-		req := h.lease.Request()
-		if reqB := req.WriteBytes(h.lease.packBytes()); reqB <= math.MaxInt/2 || reqB > rt3.cfg.maxCommitBytes {
-			t.Fatalf("unexpected reqB = %d", reqB)
+	t.Run("commitBudget saturation", func(t *testing.T) {
+		if !(commitBudget{mutations: half}).wouldExceed(0, half, math.MaxInt, math.MaxInt-1) {
+			t.Fatal("mutation-only saturation did not exceed MaxInt-1")
 		}
-		if reqM := req.WriteMutations(); reqM > math.MaxInt/2 {
-			t.Fatalf("unexpected reqM = %d", reqM)
+		if (commitBudget{mutations: half}).wouldExceed(0, half, math.MaxInt, math.MaxInt) {
+			t.Fatal("mutation-only saturation exceeded MaxInt")
 		}
-		rt3.leases[id] = h
-		accountPending(rt3, h)
-		satDs = append(satDs, ds...)
+		if !(commitBudget{bytes: half}).wouldExceed(half, 0, math.MaxInt-1, math.MaxInt) {
+			t.Fatal("byte-only saturation did not exceed MaxInt-1")
+		}
+		if (commitBudget{bytes: half}).wouldExceed(half, 0, math.MaxInt, math.MaxInt) {
+			t.Fatal("byte-only saturation exceeded MaxInt")
+		}
+		if (commitBudget{bytes: 5, mutations: 13}).wouldExceed(5, 7, 10, 20) {
+			t.Fatal("exact non-overflow boundary reported exceed")
+		}
+		if !(commitBudget{bytes: 5, mutations: 13}).wouldExceed(6, 7, 10, 20) {
+			t.Fatal("byte boundary +1 did not exceed")
+		}
+		if !(commitBudget{bytes: 5, mutations: 13}).wouldExceed(5, 8, 10, 20) {
+			t.Fatal("mutation boundary +1 did not exceed")
+		}
+		var bm commitBudget
+		bm.add(0, half)
+		bm.add(0, half)
+		if bm.bytes != 0 || bm.mutations != math.MaxInt {
+			t.Fatalf("mutation add saturation = %+v, want {0 %d}", bm, math.MaxInt)
+		}
+		bm.add(0, 1)
+		if bm.mutations != math.MaxInt || !bm.wouldExceed(0, 1, math.MaxInt, math.MaxInt-1) ||
+			bm.wouldExceed(0, 0, math.MaxInt, math.MaxInt) {
+			t.Fatalf("post-saturation mutation budget = %+v", bm)
+		}
+		var bb commitBudget
+		bb.add(half, 0)
+		bb.add(half, 0)
+		if bb.bytes != math.MaxInt || bb.mutations != 0 {
+			t.Fatalf("byte add saturation = %+v, want {%d 0}", bb, math.MaxInt)
+		}
+		bb.add(1, 0)
+		if bb.bytes != math.MaxInt || !bb.wouldExceed(1, 0, math.MaxInt-1, math.MaxInt) {
+			t.Fatalf("post-saturation byte budget = %+v", bb)
+		}
+	})
+	for _, tc := range []struct {
+		name      string
+		maxB      int
+		wantCalls [][]string
+	}{
+		{"split below MaxInt", math.MaxInt - 10, [][]string{{"S1"}, {"S2"}}},
+		{"fit at MaxInt", math.MaxInt, [][]string{{"S1", "S2"}}},
+	} {
+		t.Run("commitAll byte saturation/"+tc.name, func(t *testing.T) {
+			ms3 := newMemStore()
+			rt3, alerts3, _ := newOfflineRuntime(t, ms3, clock)
+			rt3.cfg.maxCommitBytes = tc.maxB
+			rt3.cfg.maxCommitMutations = math.MaxInt
+			var satDs []*fakeDelivery
+			for _, id := range []string{"S1", "S2"} {
+				r := store.LeaseRef{Workspace: "ws-" + id, LeaseID: id}
+				ms3.addLease(store.Lease{Ref: r, State: "open", Allocation: 1000, Granted: 1000})
+				h, ds := makeHeldLease(t, r, store.Lease{State: "open", Allocation: 1000, Granted: 1000}, refund(1, "a"))
+				h.lease.wonBytes = half * 3 / 4
+				req := h.lease.Request()
+				if reqB := req.WriteBytes(h.lease.packBytes()); reqB <= math.MaxInt/2 || reqB > rt3.cfg.maxCommitBytes {
+					t.Fatalf("unexpected reqB = %d", reqB)
+				}
+				if reqM := req.WriteMutations(); reqM > math.MaxInt/2 {
+					t.Fatalf("unexpected reqM = %d", reqM)
+				}
+				rt3.leases[id] = h
+				accountPending(rt3, h)
+				satDs = append(satDs, ds...)
+			}
+			round(rt3)
+			if got := batchLeaseIDs(ms3.getCommits()); !reflect.DeepEqual(got, tc.wantCalls) {
+				t.Fatalf("SatAdd batch layout = %v, want %v", got, tc.wantCalls)
+			}
+			if !slices.Equal(acks(satDs...), []int{1, 1}) || len(*alerts3) != 0 {
+				t.Fatalf("SatAdd acks=%v alerts=%+v", acks(satDs...), *alerts3)
+			}
+		})
 	}
-	round(rt3)
-	if got := batchLeaseIDs(ms3.getCommits()); !reflect.DeepEqual(got, [][]string{{"S1"}, {"S2"}}) {
-		t.Fatalf("SatAdd batch split = %v, want [[S1] [S2]]", got)
-	}
-	if !slices.Equal(acks(satDs...), []int{1, 1}) || len(*alerts3) != 0 {
-		t.Fatalf("SatAdd acks=%v alerts=%+v", acks(satDs...), *alerts3)
-	}
+	t.Run("commitAll default MaxCommitMutations boundary", func(t *testing.T) {
+		makeHolds := func(n int) []record.HeldHold {
+			out := make([]record.HeldHold, n)
+			for i := range n {
+				out[i] = record.HeldHold{Auth: fmt.Sprintf("m%04d", i), Estimate: 1, Deadline: deadline, Boot: boot}
+			}
+			return out
+		}
+		hh1, hh2 := makeHolds(1664), makeHolds(1665)
+		recs1 := []record.Record{chunkRec(1, hh1...), manifestRec(2, digestOf(t, hh1...), 1)}
+		recs2Fit := []record.Record{
+			chunkRec(1, hh2...),
+			manifestRec(2, digestOf(t, hh2...), 1),
+			refund(3, "extra-unknown-1"),
+			refund(4, "extra-unknown-2"),
+		}
+		recs2Over := append(slices.Clone(recs2Fit), refund(5, "extra-unknown-3"))
+		for _, tc := range []struct {
+			name      string
+			recs2     []record.Record
+			wantSumM  int
+			wantCalls [][]string
+		}{
+			{"exact 60000", recs2Fit, store.MaxCommitMutations, [][]string{{"M1", "M2"}}},
+			{"over 60001", recs2Over, store.MaxCommitMutations + 1, [][]string{{"M1"}, {"M2"}}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				msCap := newMemStore()
+				rtCap, alertsCap, _ := newOfflineRuntime(t, msCap, clock)
+				r1 := store.LeaseRef{Workspace: "ws-mcap1", LeaseID: "M1"}
+				r2 := store.LeaseRef{Workspace: "ws-mcap2", LeaseID: "M2"}
+				msCap.addLease(store.Lease{Ref: r1, State: "open", Allocation: 10000, Granted: 10000})
+				msCap.addLease(store.Lease{Ref: r2, State: "open", Allocation: 10000, Granted: 10000})
+				h1, ds1 := makeHeldLease(t, r1, store.Lease{State: "open", Allocation: 10000, Granted: 10000}, recs1...)
+				h2, ds2 := makeHeldLease(t, r2, store.Lease{State: "open", Allocation: 10000, Granted: 10000}, tc.recs2...)
+				b1, m1 := heldCommitCost(h1)
+				b2, m2 := heldCommitCost(h2)
+				if b1+b2 > store.MaxCommitBytes || m1+m2 != tc.wantSumM ||
+					m1 > store.MaxCommitMutations || m2 > store.MaxCommitMutations {
+					t.Fatalf("cap precondition: M1=(%d,%d) M2=(%d,%d) sumM=%d wantSumM=%d maxB=%d",
+						b1, m1, b2, m2, m1+m2, tc.wantSumM, store.MaxCommitBytes)
+				}
+				rtCap.leases["M1"] = h1
+				rtCap.leases["M2"] = h2
+				accountPending(rtCap, h1)
+				accountPending(rtCap, h2)
+				round(rtCap)
+				if got := batchLeaseIDs(msCap.getCommits()); !reflect.DeepEqual(got, tc.wantCalls) {
+					t.Fatalf("batches = %v, want %v", got, tc.wantCalls)
+				}
+				for _, d := range append(ds1, ds2...) {
+					if d.acked() != 1 {
+						t.Fatalf("delivery %s not acked", d.lease)
+					}
+				}
+				if len(*alertsCap) != 0 {
+					t.Fatalf("unexpected alerts: %+v", *alertsCap)
+				}
+			})
+		}
+	})
 
 	// (d) replay with all-bad trailing suffix sets h.applied == len(h.pending).
 	ms4 := newMemStore()
@@ -4262,43 +4380,54 @@ func TestAcceptCommitResultsAndS41StateValidation(t *testing.T) {
 	}
 }
 
-func waitForMutexWaiter(t *testing.T, frameSub string, earlyDone <-chan struct{}, what string) {
-	t.Helper()
-	waitForMutexWaiters(t, frameSub, 1, earlyDone, what)
+type leaseLockWatcher struct {
+	mu     sync.Mutex
+	events []string
+	notify chan struct{}
 }
 
-func waitForMutexWaiters(t *testing.T, frameSub string, want int, earlyDone <-chan struct{}, what string) {
+func newLeaseLockWatcher() *leaseLockWatcher {
+	return &leaseLockWatcher{notify: make(chan struct{}, 1)}
+}
+
+func (w *leaseLockWatcher) hook(caller, leaseID string) {
+	w.mu.Lock()
+	w.events = append(w.events, caller+":"+leaseID)
+	w.mu.Unlock()
+	select {
+	case w.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (w *leaseLockWatcher) reset() {
+	w.mu.Lock()
+	w.events = w.events[:0]
+	w.mu.Unlock()
+}
+
+func (w *leaseLockWatcher) wait(t *testing.T, caller, leaseID string, earlyDone <-chan struct{}, what string) {
 	t.Helper()
-	limit := time.Now().Add(5 * time.Second)
-	buf := make([]byte, 64<<10)
+	key := caller + ":" + leaseID
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
 	for {
+		w.mu.Lock()
+		for i, ev := range w.events {
+			if ev == key {
+				w.events = slices.Delete(w.events, i, i+1)
+				w.mu.Unlock()
+				return
+			}
+		}
+		w.mu.Unlock()
 		select {
+		case <-w.notify:
 		case <-earlyDone:
 			t.Fatalf("%s returned before contending on mutex", what)
-		default:
+		case <-timer.C:
+			t.Fatalf("%s did not contend on %s within 5s", what, key)
 		}
-		for {
-			n := runtime.Stack(buf, true)
-			if n < len(buf) {
-				found := 0
-				for _, g := range strings.Split(string(buf[:n]), "\n\n") {
-					hdr, _, _ := strings.Cut(g, "\n")
-					if strings.Contains(g, frameSub) &&
-						(strings.Contains(hdr, "sync.Mutex.Lock") || strings.Contains(hdr, "semacquire")) {
-						found++
-					}
-				}
-				if found >= want {
-					return
-				}
-				break
-			}
-			buf = make([]byte, len(buf)*2)
-		}
-		if time.Now().After(limit) {
-			t.Fatalf("%s did not reach %d mutex waiter(s) within 5s", what, want)
-		}
-		runtime.Gosched()
 	}
 }
 
@@ -4342,8 +4471,10 @@ func TestDrainCapacityPauseDeterministic(t *testing.T) {
 			}
 
 			clock := &fakeClock{t: start}
+			lockW := newLeaseLockWatcher()
 			rt, _, _ := newOfflineRuntime(t, ms, clock, func(c *Config) {
 				c.maxPackBytes = packCap
+				c.onLeaseLockWait = lockW.hook
 			})
 			t1 := on(t, r, tick(1, fence.Add(3*time.Second)))
 			t2 := on(t, r, tick(2, fence.Add(4*time.Second)))
@@ -4400,7 +4531,7 @@ func TestDrainCapacityPauseDeterministic(t *testing.T) {
 				round(rt)
 				close(done)
 			}()
-			waitForMutexWaiter(t, "(*Runtime).commitAll", done, "contended commitAll")
+			lockW.wait(t, "commitAll", r.LeaseID, done, "contended commitAll")
 			if got := len(ms.getCommits()); got != 0 {
 				t.Fatalf("commit ran while h.mu was held: %d calls", got)
 			}
@@ -4613,7 +4744,10 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 		for _, id := range []string{"A", "B", "W"} {
 			ms.addLease(store.Lease{Ref: store.LeaseRef{Workspace: "ws-" + id, LeaseID: id}, State: "open", Allocation: 1000, Granted: 1000})
 		}
-		rt, _, _ := newOfflineRuntime(t, ms, clock)
+		lockW := newLeaseLockWatcher()
+		rt, _, _ := newOfflineRuntime(t, ms, clock, func(c *Config) {
+			c.onLeaseLockWait = lockW.hook
+		})
 		rt.InitTally(clock.now())
 		for _, id := range []string{"A", "B", "W"} {
 			handleAll(rt, on(t, store.LeaseRef{Workspace: "ws-" + id, LeaseID: id}, refund(1, "x")))
@@ -4625,16 +4759,19 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 		hW.mu.Unlock()
 
 		var commitStep atomic.Int32
-		inPreflush := make(chan struct{})
-		releasePreflush := make(chan struct{})
+		barriers := [4]*commitBarrier{newCommitBarrier(), newCommitBarrier(), newCommitBarrier(), newCommitBarrier()}
+		for _, b := range barriers {
+			defer b.open()
+		}
 		handleEntered := make(chan struct{})
 		handleDone := make(chan struct{})
 		ms.onCommit = func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
-			step := commitStep.Add(1)
+			step := int(commitStep.Add(1))
 			clock.advance(5 * time.Millisecond)
+			if step <= len(barriers) {
+				barriers[step-1].enter()
+			}
 			if step == 1 { // [A, B] primary preflush while W.mu is held
-				close(inPreflush)
-				<-releasePreflush
 				return nil, time.Time{}, status.Error(codes.InvalidArgument, "preflush"), true
 			}
 			ms.mu.Lock()
@@ -4648,7 +4785,7 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 			rt.round(context.Background())
 			close(roundDone)
 		}()
-		within(t, 5*time.Second, "enter preflush", func() { <-inPreflush })
+		barriers[0].wait(t, "primary preflush [A B]")
 		// Start concurrent handle on W while W.mu is held by commitAll.
 		go func() {
 			close(handleEntered)
@@ -4656,22 +4793,38 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 			close(handleDone)
 		}()
 		within(t, 5*time.Second, "handleEntered", func() { <-handleEntered })
-		waitForMutexWaiter(t, "(*Runtime).handle", handleDone, "handle on W during preflush")
+		lockW.wait(t, "handle", "W", handleDone, "handle on W during preflush")
 		// Advance clock while W.mu is held and check non-destructive PendingSnapshot.
 		clock.advance(12 * time.Millisecond)
 		_, _, ageMs := rt.PendingSnapshot(clock.now())
 		if ageMs <= 0 {
 			t.Fatalf("expected oldestAgeMs > 0 while blocked, got %d", ageMs)
 		}
-		select {
-		case <-handleDone:
-			t.Fatal("handle returned while W.mu held during preflush")
-		default:
+		// Prove W.mu stays held and handle stays blocked through primary preflush,
+		// both solo retries, and W's own commit.
+		phaseNames := [4]string{"primary preflush [A B]", "solo retry [A]", "solo retry [B]", "waiting lease commit [W]"}
+		for i, name := range phaseNames {
+			if i > 0 {
+				barriers[i].wait(t, name)
+			}
+			if hW.mu.TryLock() {
+				hW.mu.Unlock()
+				t.Fatalf("W.mu released during %s", name)
+			}
+			select {
+			case <-handleDone:
+				t.Fatalf("handle returned while W.mu held during %s", name)
+			default:
+			}
+			barriers[i].open()
 		}
-		close(releasePreflush)
 		within(t, 5*time.Second, "roundDone", func() { <-roundDone })
 		within(t, 5*time.Second, "handleDone", func() { <-handleDone })
 		rt.workers.Wait()
+		wantCommits := [][]string{{"A", "B"}, {"A"}, {"B"}, {"W"}}
+		if got := batchLeaseIDs(ms.getCommits()); !reflect.DeepEqual(got, wantCommits) {
+			t.Fatalf("preflush commits = %v, want %v", got, wantCommits)
+		}
 
 		tl := rt.TakeTally(time.Date(2026, 12, 16, 1, 6, 0, 0, time.UTC),
 			time.Date(2026, 12, 16, 1, 6, 20, 0, time.UTC), 50, false)
@@ -4744,10 +4897,14 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 					}
 				}
 				var recoverCalled atomic.Bool
+				var recoverSpawns atomic.Int32
+				lockW := newLeaseLockWatcher()
 				rt, alerts, alertsMu := newOfflineRuntime(t, ms, clock, func(c *Config) {
 					c.maxCommitBytes = capB
 					c.maxCommitMutations = capM
 					c.beforeRecover = func() { recoverCalled.Store(true) }
+					c.onRecoverSpawn = func() { recoverSpawns.Add(1) }
+					c.onLeaseLockWait = lockW.hook
 				})
 				recFor := func(id string) record.Record {
 					if (mode == "mut_preflush" && id == "C") || (mode == "oversize_preflush" && id == "B") {
@@ -4770,25 +4927,82 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 				loadsBefore := ms.getLoadCalls()
 				ctx, cancel := context.WithCancel(context.Background())
 				if mode == "trailing" {
+					// Hold C while capacity-paused so commitAll buffers [A, B], blocks on
+					// C.mu, observes cancellation on wakeup, and exits through the real
+					// trailing flushBatch and releaseBatch path.
+					hA, hB, hC := rt.held("A"), rt.held("B"), rt.held("C")
+					hC.mu.Lock()
+					hC.setPaused(true, false)
+					var inv int
+					done := make(chan struct{})
+					go func() {
+						inv = rt.commitAll(ctx)
+						close(done)
+					}()
+					lockW.wait(t, "commitAll", "C", done, "trailing commitAll on C")
 					cancel()
-					hA, hB := rt.held("A"), rt.held("B")
-					hA.mu.Lock()
-					hB.mu.Lock()
-					inv := rt.commit(ctx, []*held{hA, hB}, []store.CommitRequest{hA.lease.Request(), hB.lease.Request()})
-					aNil, bNil := hA.lease == nil, hB.lease == nil
-					hA.mu.Unlock()
-					hB.mu.Unlock()
+					hC.mu.Unlock()
+					within(t, 5*time.Second, "trailing commitAll", func() { <-done })
 					rt.workers.Wait()
-					if inv != 0 || len(ms.getCommits()) != 0 || !aNil || !bNil || !slices.Equal(acks(ds...), []int{0, 0, 0}) {
-						t.Fatalf("trailing: inv=%d calls=%d nil=[%v %v] acks=%v",
-							inv, len(ms.getCommits()), aNil, bNil, acks(ds...))
+					for _, h := range []*held{hA, hB, hC} {
+						if !h.mu.TryLock() {
+							t.Fatalf("trailing left %s.mu locked", h.id)
+						}
+						if h.recovering {
+							h.mu.Unlock()
+							t.Fatalf("trailing left %s.recovering set", h.id)
+						}
+						if h != hC && (h.paused || h.drainPaused) {
+							h.mu.Unlock()
+							t.Fatalf("trailing left %s paused=%v drainPaused=%v", h.id, h.paused, h.drainPaused)
+						}
+						h.mu.Unlock()
 					}
-					if recoverCalled.Load() || ms.getLoadCalls() != loadsBefore {
-						t.Fatalf("trailing spawned recovery: called=%v loads=%d->%d", recoverCalled.Load(), loadsBefore, ms.getLoadCalls())
+					if inv != 0 || len(ms.getCommits()) != 0 || hA.lease != nil || hB.lease != nil || hC.lease == nil ||
+						!slices.Equal(acks(ds...), []int{0, 0, 0}) {
+						t.Fatalf("trailing: inv=%d calls=%d nil=[%v %v %v] acks=%v",
+							inv, len(ms.getCommits()), hA.lease == nil, hB.lease == nil, hC.lease == nil, acks(ds...))
+					}
+					if recoverCalled.Load() || recoverSpawns.Load() != 0 || ms.getLoadCalls() != loadsBefore {
+						t.Fatalf("trailing spawned recovery: called=%v spawns=%d loads=%d->%d",
+							recoverCalled.Load(), recoverSpawns.Load(), loadsBefore, ms.getLoadCalls())
 					}
 					tl := rt.TakeTally(minuteEnd(t0), t0.Add(time.Minute), 60, true)
 					if tl.Attempts != 1 || tl.Skipped != 1 || tl.Successes != 0 || tl.Failures != 0 {
 						t.Fatalf("trailing tally = %+v", tl)
+					}
+					// Also verify flushBatch directly clears all trailing batch accumulators
+					// and releases locks without spawning recovery on a canceled context.
+					msF := newMemStore()
+					var fCalled atomic.Bool
+					var fSpawns atomic.Int32
+					rtF, _, _ := newOfflineRuntime(t, msF, &fakeClock{t: t0}, func(c *Config) {
+						c.beforeRecover = func() { fCalled.Store(true) }
+						c.onRecoverSpawn = func() { fSpawns.Add(1) }
+					})
+					h1, _ := makeHeldLease(t, rA, store.Lease{State: "open", Allocation: 1000, Granted: 1000}, refund(1, "r"))
+					h2, _ := makeHeldLease(t, rB, store.Lease{State: "open", Allocation: 1000, Granted: 1000}, refund(1, "r"))
+					h1.mu.Lock()
+					h2.mu.Lock()
+					batch := []*held{h1, h2}
+					reqs := []store.CommitRequest{h1.lease.Request(), h2.lease.Request()}
+					budget := commitBudget{bytes: 1234, mutations: 56}
+					fInv := rtF.flushBatch(ctx, &batch, &reqs, &budget)
+					rtF.workers.Wait()
+					if fInv != 0 || len(batch) != 0 || len(reqs) != 0 || budget != (commitBudget{}) {
+						t.Fatalf("flushBatch reset: inv=%d batch=%d reqs=%d budget=%+v",
+							fInv, len(batch), len(reqs), budget)
+					}
+					if !h1.mu.TryLock() || !h2.mu.TryLock() {
+						t.Fatal("flushBatch left mutex locked on canceled flush")
+					}
+					h1Nil, h2Nil := h1.lease == nil, h2.lease == nil
+					h1Rec, h2Rec := h1.recovering, h2.recovering
+					h1.mu.Unlock()
+					h2.mu.Unlock()
+					if !h1Nil || !h2Nil || h1Rec || h2Rec || fCalled.Load() || fSpawns.Load() != 0 {
+						t.Fatalf("flushBatch state: nil=[%v %v] rec=[%v %v] called=%v spawns=%d",
+							h1Nil, h2Nil, h1Rec, h2Rec, fCalled.Load(), fSpawns.Load())
 					}
 					return
 				}
@@ -4807,8 +5021,9 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 				}
 				rt.commitAll(ctx)
 				rt.workers.Wait()
-				if recoverCalled.Load() || ms.getLoadCalls() != loadsBefore {
-					t.Fatalf("%s spawned recovery: called=%v loads=%d->%d", mode, recoverCalled.Load(), loadsBefore, ms.getLoadCalls())
+				if recoverCalled.Load() || recoverSpawns.Load() != 0 || ms.getLoadCalls() != loadsBefore {
+					t.Fatalf("%s spawned recovery: called=%v spawns=%d loads=%d->%d",
+						mode, recoverCalled.Load(), recoverSpawns.Load(), loadsBefore, ms.getLoadCalls())
 				}
 				tl := rt.TakeTally(minuteEnd(t0), t0.Add(time.Minute), 60, true)
 				rt.tallyMu.Lock()
@@ -4872,8 +5087,10 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 				ms.now = clock.now
 				r := store.LeaseRef{Workspace: "ws-g", LeaseID: "LG"}
 				ms.addLease(store.Lease{Ref: r, State: "open", Allocation: 1000, Granted: 1000})
+				lockW := newLeaseLockWatcher()
 				rt, alerts, alertsMu := newOfflineRuntime(t, ms, clock, func(c *Config) {
 					c.maxCommitMutations = 10 // dirty lease would be oversized if alertOversize fired
+					c.onLeaseLockWait = lockW.hook
 				})
 				var d1 *fakeDelivery
 				if gmode == "dirty" || gmode == "after_commit" {
@@ -4922,7 +5139,7 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 					rt.handle(ctx, dGap)
 					close(done)
 				}()
-				waitForMutexWaiter(t, "(*Runtime).handle", done, "queued gap handle")
+				lockW.wait(t, "handle", r.LeaseID, done, "queued gap handle")
 				cancel()
 				h.mu.Unlock()
 				within(t, 5*time.Second, "gap handle", func() { <-done })
@@ -4953,48 +5170,115 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 			})
 		}
 
-		// Cancel between claimRecovery+unlock and rt.recover via beforeRecover hook.
-		clockR := &fakeClock{t: t0}
-		msR := newMemStore()
-		rR := store.LeaseRef{Workspace: "ws-r", LeaseID: "LR"}
-		msR.addLease(store.Lease{Ref: rR, State: "open", Allocation: 1000, Granted: 1000})
-		msR.onCommit = func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
-			return nil, time.Time{}, errInjected, true
-		}
-		ctxR, cancelR := context.WithCancel(context.Background())
-		var hookCalled atomic.Bool
-		rtR, _, _ := newOfflineRuntime(t, msR, clockR, func(c *Config) {
-			c.beforeRecover = func() {
-				hookCalled.Store(true)
-				cancelR()
+		// Cancel between claimRecovery+unlock and rt.recover across every beforeRecover
+		// call site, observing worker creation directly with a live positive control.
+		for _, site := range []string{"releaseBatch", "clean_member", "dropped_member"} {
+			for _, doCancel := range []bool{true, false} {
+				label := "beforeRecover/" + site + "/live"
+				if doCancel {
+					label = "beforeRecover/" + site + "/canceled"
+				}
+				t.Run(label, func(t *testing.T) {
+					clockR := &fakeClock{t: t0}
+					msR := newMemStore()
+					rR := store.LeaseRef{Workspace: "ws-r", LeaseID: "LR"}
+					msR.addLease(store.Lease{Ref: rR, State: "open", Allocation: 1000, Granted: 1000})
+					ctxR, cancelR := context.WithCancel(context.Background())
+					defer cancelR()
+					var hookCalled atomic.Bool
+					var recoverSpawns atomic.Int32
+					rtR, _, _ := newOfflineRuntime(t, msR, clockR, func(c *Config) {
+						c.beforeRecover = func() {
+							hookCalled.Store(true)
+							if doCancel {
+								cancelR()
+							}
+						}
+						c.onRecoverSpawn = func() {
+							recoverSpawns.Add(1)
+						}
+					})
+					var dR *fakeDelivery
+					switch site {
+					case "releaseBatch":
+						msR.onCommit = func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
+							return nil, time.Time{}, errInjected, true
+						}
+						dR = on(t, rR, refund(1, "a"))
+						handleAll(rtR, dR)
+					case "clean_member":
+						loaded, err := msR.Load(context.Background(), rR)
+						if err != nil {
+							t.Fatal(err)
+						}
+						l, err := Load(rR, loaded, rtR.cfg.Skew)
+						if err != nil {
+							t.Fatal(err)
+						}
+						rec := refund(1, "a")
+						rec.Lease = rR.LeaseID
+						dR = on(t, rR, refund(1, "a"))
+						h := &held{id: rR.LeaseID, ref: rR, lease: l, pending: []*handled{{d: dR, r: rec, receivedAt: t0}}}
+						rtR.leases[rR.LeaseID] = h
+						accountPending(rtR, h)
+					case "dropped_member":
+						h, ds := makeHeldLease(t, rR, store.Lease{State: "open", Allocation: 1000, Granted: 1000}, refund(1, "a"))
+						dR = ds[0]
+						h.lease = nil
+						rtR.leases[rR.LeaseID] = h
+						accountPending(rtR, h)
+					}
+					loadsBeforeR := msR.getLoadCalls()
+					rtR.commitAll(ctxR)
+					rtR.workers.Wait()
+					if !hookCalled.Load() {
+						t.Fatal("beforeRecover not called")
+					}
+					wantSpawns := int32(1)
+					if doCancel {
+						wantSpawns = 0
+					}
+					if got := recoverSpawns.Load(); got != wantSpawns {
+						t.Fatalf("recovery worker spawns = %d, want %d", got, wantSpawns)
+					}
+					wantLoads := loadsBeforeR
+					if !doCancel && site != "clean_member" {
+						wantLoads = loadsBeforeR + 1
+					}
+					if msR.getLoadCalls() != wantLoads {
+						t.Fatalf("loads = %d, want %d (before=%d)", msR.getLoadCalls(), wantLoads, loadsBeforeR)
+					}
+					if dR.acked() != 0 {
+						t.Fatalf("uncommitted delivery acked = %d, want 0", dR.acked())
+					}
+					if cnt, _, _ := rtR.PendingSnapshot(clockR.now()); cnt != 1 {
+						t.Fatalf("pending count = %d, want 1", cnt)
+					}
+					hR := rtR.held(rR.LeaseID)
+					if !hR.mu.TryLock() {
+						t.Fatal("hR.mu left locked")
+					}
+					defer hR.mu.Unlock()
+					if hR.recovering || hR.paused || hR.drainPaused || hR.capacityPaused.Load() {
+						t.Fatalf("hR flags after recover: recov=%v paused=%v drain=%v cap=%v",
+							hR.recovering, hR.paused, hR.drainPaused, hR.capacityPaused.Load())
+					}
+					if doCancel {
+						if site == "clean_member" {
+							if hR.lease == nil || hR.lease.Dirty() || hR.applied != 0 {
+								t.Fatalf("canceled clean_member state: lease=%v dirty=%v applied=%d",
+									hR.lease, hR.lease != nil && hR.lease.Dirty(), hR.applied)
+							}
+						} else if hR.lease != nil {
+							t.Fatalf("canceled %s lease = %v, want nil", site, hR.lease)
+						}
+					} else if hR.lease == nil || !hR.lease.Dirty() || hR.applied != 1 {
+						t.Fatalf("live %s state: lease=%v dirty=%v applied=%d",
+							site, hR.lease, hR.lease != nil && hR.lease.Dirty(), hR.applied)
+					}
+				})
 			}
-		})
-		dR := on(t, rR, refund(1, "a"))
-		handleAll(rtR, dR)
-		loadsBeforeR := msR.getLoadCalls()
-		rtR.commitAll(ctxR)
-		rtR.workers.Wait()
-		if !hookCalled.Load() {
-			t.Fatal("beforeRecover not called")
 		}
-		if msR.getLoadCalls() != loadsBeforeR {
-			t.Fatalf("canceled recover spawned worker: loads %d -> %d", loadsBeforeR, msR.getLoadCalls())
-		}
-		if dR.acked() != 0 {
-			t.Fatalf("uncommitted delivery acked = %d, want 0", dR.acked())
-		}
-		if cnt, _, _ := rtR.PendingSnapshot(clockR.now()); cnt != 1 {
-			t.Fatalf("pending count = %d, want 1", cnt)
-		}
-		hR := rtR.held(rR.LeaseID)
-		if !hR.mu.TryLock() {
-			t.Fatal("hR.mu left locked")
-		}
-		if hR.recovering || hR.paused || hR.drainPaused || hR.capacityPaused.Load() || hR.lease != nil {
-			t.Fatalf("hR state after canceled recover: recov=%v paused=%v drain=%v cap=%v lease=%v",
-				hR.recovering, hR.paused, hR.drainPaused, hR.capacityPaused.Load(), hR.lease)
-		}
-		hR.mu.Unlock()
 	})
 
 	// (e) Shutdown while paused (owner path; drainPaused covered in TestS1OfflineOpenToDrainingAndPausedEdgeCases).
@@ -7668,8 +7952,10 @@ func runRedeliveryLapseRaceScenario(t *testing.T, baseStore Store, ref store.Lea
 	clock := &fakeClock{t: start}
 	bs1 := newBarrierStore(baseStore)
 	bs2 := newBarrierStore(baseStore)
-	rt1, alerts1, alerts1Mu := newOfflineRuntime(t, bs1, clock)
-	rt2, alerts2, alerts2Mu := newOfflineRuntime(t, bs2, clock)
+	lockW1 := newLeaseLockWatcher()
+	lockW2 := newLeaseLockWatcher()
+	rt1, alerts1, alerts1Mu := newOfflineRuntime(t, bs1, clock, func(c *Config) { c.onLeaseLockWait = lockW1.hook })
+	rt2, alerts2, alerts2Mu := newOfflineRuntime(t, bs2, clock, func(c *Config) { c.onLeaseLockWait = lockW2.hook })
 
 	acksLog := &ackRecorder{}
 	handled1 := make(chan string, 32)
@@ -7747,8 +8033,9 @@ func runRedeliveryLapseRaceScenario(t *testing.T, baseStore Store, ref store.Lea
 	}()
 	b1Pre.wait(t, "rt1 commit 1 pre-barrier")
 
+	lockW1.reset()
 	d1_2 := src1.lapse("msg1")
-	waitForMutexWaiter(t, "(*Runtime).handle", r1Done, "rt1 handle d1_2 during suspended commit 1")
+	lockW1.wait(t, "handle", ref.LeaseID, r1Done, "rt1 handle d1_2 during suspended commit 1")
 	d1_3 := src1.lapseTo("msg1", src2)
 	d2_1 := src2.send("msg2", ref.LeaseID, b2, start)
 	waitHandled(handled2, "msg1", "msg2")
@@ -7778,10 +8065,11 @@ func runRedeliveryLapseRaceScenario(t *testing.T, baseStore Store, ref store.Lea
 	}()
 	b2Pre.wait(t, "rt2 commit 1 pre-barrier")
 
+	lockW2.reset()
 	d1_4 := src1.lapseTo("msg1", src2)
 	d2_2 := src2.lapse("msg2")
 	d3_1 := src2.send("msg3", ref.LeaseID, b3, start)
-	waitForMutexWaiters(t, "(*Runtime).handle", 2, r2Done, "rt2 handle d1_4 while both commits suspended")
+	lockW2.wait(t, "handle", ref.LeaseID, r2Done, "rt2 handle d1_4 while both commits suspended")
 	if acksLog.count() != 0 {
 		t.Fatalf("premature ack while both commits suspended: m1=%+v m2=%+v", acksLog.forMember("m1"), acksLog.forMember("m2"))
 	}
@@ -7847,9 +8135,10 @@ func runRedeliveryLapseRaceScenario(t *testing.T, baseStore Store, ref store.Lea
 	if len(acksLog.forMember("m2")) != 2 {
 		t.Fatalf("rt2 acked while commit 2 reply suspended: %+v", acksLog.forMember("m2"))
 	}
+	lockW2.reset()
 	d3_2 := src2.lapse("msg3")
 	d4_1 := src2.send("msg4", ref.LeaseID, b4, start)
-	waitForMutexWaiter(t, "(*Runtime).handle", r2bDone, "rt2 handle d3_2 during post-barrier")
+	lockW2.wait(t, "handle", ref.LeaseID, r2bDone, "rt2 handle d3_2 during post-barrier")
 	d3_3 := src2.lapseTo("msg3", src1)
 	waitHandled(handled1, "msg3")
 	if len(acksLog.forMember("m2")) != 2 || len(acksLog.forMember("m1")) != 2 {
@@ -7991,6 +8280,7 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 		be       ambiguousBackend
 		bs       *barrierStore
 		rt       *Runtime
+		lockW    *leaseLockWatcher
 		alerts   *[]alertEntry
 		alertsMu *sync.Mutex
 		dA1, dA2 *fakeDelivery
@@ -8013,7 +8303,11 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 		}
 		bs := newBarrierStore(be.base)
 		clock := &fakeClock{t: start}
-		rt, alerts, alertsMu := newOfflineRuntime(t, bs, clock, func(c *Config) { c.maxPackBytes = packCap })
+		lockW := newLeaseLockWatcher()
+		rt, alerts, alertsMu := newOfflineRuntime(t, bs, clock, func(c *Config) {
+			c.maxPackBytes = packCap
+			c.onLeaseLockWait = lockW.hook
+		})
 		var omu sync.Mutex
 		var order []int
 		dA1 := trackDelivery(on(t, be.rA, recA1), 1, &omu, &order)
@@ -8025,7 +8319,7 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 		assertHeldPaused(t, rt.held(be.rB.LeaseID), false, 1, 1, "B applied b1")
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		t.Cleanup(cancel)
-		return setupResult{be: be, bs: bs, rt: rt, alerts: alerts, alertsMu: alertsMu,
+		return setupResult{be: be, bs: bs, rt: rt, lockW: lockW, alerts: alerts, alertsMu: alertsMu,
 			dA1: dA1, dA2: dA2, dA3: dA3, dB1: dB1, orderA: &order, orderAMu: &omu, ctx: ctx, cancel: cancel}
 	}
 	countQuarantine := func(alerts []alertEntry, leaseID string) int {
@@ -8066,7 +8360,7 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 			s.rt.handle(s.ctx, s.dA3)
 			close(a3Done)
 		}()
-		waitForMutexWaiter(t, "(*Runtime).handle", a3Done, "fresh dA3 during suspended primary")
+		s.lockW.wait(t, "handle", s.be.rA.LeaseID, a3Done, "fresh dA3 during suspended primary")
 		if got := acks(s.dA1, s.dA2, s.dA3, s.dB1); !slices.Equal(got, []int{0, 0, 0, 0}) {
 			t.Fatalf("acked while primary suspended: %v", got)
 		}
@@ -8110,8 +8404,15 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 
 	// (2) Primary fails before commit with InvalidArgument; solo A lands and reply is
 	// suspended then lost (Unavailable or InvalidArgument); solo B fails and is quarantined once.
-	for _, soloErr := range []error{status.Error(codes.Unavailable, "lost"), status.Error(codes.InvalidArgument, "lost")} {
-		t.Run("solo A lost with "+errorClass(soloErr), func(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		soloErr   error
+		wantAQuar bool
+	}{
+		{"Unavailable", status.Error(codes.Unavailable, "lost"), false},
+		{"InvalidArgument", status.Error(codes.InvalidArgument, "lost"), true},
+	} {
+		t.Run("solo A lost with "+tc.name, func(t *testing.T) {
 			s := setup(t)
 			post := newCommitBarrier()
 			defer post.open()
@@ -8129,7 +8430,7 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 						return nil, time.Time{}, err, true
 					}
 					post.enter()
-					return nil, time.Time{}, soloErr, true
+					return nil, time.Time{}, tc.soloErr, true
 				}
 				return nil, time.Time{}, nil, false
 			})
@@ -8145,7 +8446,7 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 				s.rt.handle(s.ctx, s.dA3)
 				close(a3Done)
 			}()
-			waitForMutexWaiter(t, "(*Runtime).handle", a3Done, "fresh dA3 during suspended solo A")
+			s.lockW.wait(t, "handle", s.be.rA.LeaseID, a3Done, "fresh dA3 during suspended solo A")
 			if got := acks(s.dA1, s.dA2, s.dA3, s.dB1); !slices.Equal(got, []int{0, 0, 0, 0}) {
 				t.Fatalf("acked while solo A suspended: %v", got)
 			}
@@ -8159,7 +8460,6 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 			if got := batchLeaseIDs(s.bs.commitCalls()); !reflect.DeepEqual(got, wantBatches) {
 				t.Fatalf("batches = %v, want %v", got, wantBatches)
 			}
-			wantAQuar := isRequestLocalCommitErr(soloErr)
 			hA, hB := s.rt.held(s.be.rA.LeaseID), s.rt.held(s.be.rB.LeaseID)
 			hA.mu.Lock()
 			qA := hA.quarantined
@@ -8167,8 +8467,8 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 			hB.mu.Lock()
 			qB := hB.quarantined
 			hB.mu.Unlock()
-			if qA != wantAQuar || !qB {
-				t.Fatalf("quarantine after round 1: A=%v (want %v) B=%v (want true)", qA, wantAQuar, qB)
+			if qA != tc.wantAQuar || !qB {
+				t.Fatalf("quarantine after round 1: A=%v (want %v) B=%v (want true)", qA, tc.wantAQuar, qB)
 			}
 			assertHeldPaused(t, hA, true, 2, 2, "A recovered suffix a2 and paused a3")
 			s.be.checkState(t, "mid", moneyA1, winsA1, 1, 1, false)
@@ -8194,7 +8494,7 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 			}
 			al := snapshotAlerts(s.alerts, s.alertsMu)
 			wantAAlerts := 0
-			if wantAQuar {
+			if tc.wantAQuar {
 				wantAAlerts = 1
 			}
 			if countQuarantine(al, s.be.rB.LeaseID) != 1 || countQuarantine(al, s.be.rA.LeaseID) != wantAAlerts {
@@ -8232,7 +8532,7 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 			s.rt.handle(s.ctx, s.dA3)
 			close(a3Done)
 		}()
-		waitForMutexWaiter(t, "(*Runtime).handle", a3Done, "fresh dA3 during suspended errInjected primary")
+		s.lockW.wait(t, "handle", s.be.rA.LeaseID, a3Done, "fresh dA3 during suspended errInjected primary")
 		if got := acks(s.dA1, s.dA2, s.dA3, s.dB1); !slices.Equal(got, []int{0, 0, 0, 0}) {
 			t.Fatalf("acked while errInjected primary suspended: %v", got)
 		}
@@ -8274,7 +8574,11 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 		be := makeBackend(t)
 		bs1 := newBarrierStore(be.base)
 		bs2 := newBarrierStore(be.base)
-		rt1, alerts1, alerts1Mu := newOfflineRuntime(t, bs1, &fakeClock{t: start}, func(c *Config) { c.maxPackBytes = packCap })
+		lockW1 := newLeaseLockWatcher()
+		rt1, alerts1, alerts1Mu := newOfflineRuntime(t, bs1, &fakeClock{t: start}, func(c *Config) {
+			c.maxPackBytes = packCap
+			c.onLeaseLockWait = lockW1.hook
+		})
 		rt2, alerts2, alerts2Mu := newOfflineRuntime(t, bs2, &fakeClock{t: start})
 		var omu sync.Mutex
 		var ord1, ord2 []int
@@ -8344,7 +8648,7 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 			rt1.handle(ctx, dA3)
 			close(a3Done)
 		}()
-		waitForMutexWaiter(t, "(*Runtime).handle", a3Done, "fresh dA3 during peer takeover")
+		lockW1.wait(t, "handle", be.rA.LeaseID, a3Done, "fresh dA3 during peer takeover")
 		if len(readOrder(&omu, &ord1)) != 0 || dB1.acked() != 0 {
 			t.Fatalf("rt1 acked while suspended: ord1=%v dB1=%d", readOrder(&omu, &ord1), dB1.acked())
 		}

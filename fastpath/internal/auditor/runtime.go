@@ -154,6 +154,8 @@ type Config struct {
 	maxCommitMutations         int
 	afterCommit                func()
 	beforeRecover              func()
+	onRecoverSpawn             func()
+	onLeaseLockWait            func(caller, leaseID string)
 }
 
 // CommitStall is how long one Store call of the auditor may be under way,
@@ -473,7 +475,12 @@ func (rt *Runtime) exit() {
 func (rt *Runtime) handle(ctx context.Context, d Delivery) {
 	receivedAt := rt.cfg.Clock()
 	h := rt.held(d.Lease())
-	h.mu.Lock()
+	if rt.cfg.onLeaseLockWait == nil {
+		h.mu.Lock()
+	} else if !h.mu.TryLock() {
+		rt.cfg.onLeaseLockWait("handle", h.id)
+		h.mu.Lock()
+	}
 	defer h.mu.Unlock()
 	if h.done {
 		d.Ack()
@@ -1058,8 +1065,25 @@ func (rt *Runtime) claimRecovery(ctx context.Context, h *held) bool {
 	return true
 }
 
+// commitBudget tracks the saturated byte and mutation totals accumulated for
+// one commit batch and is shared with Lease.preflight.
+type commitBudget struct {
+	bytes     int
+	mutations int
+}
+
+func (b commitBudget) wouldExceed(addBytes, addMutations, maxBytes, maxMutations int) bool {
+	return store.SatAdd(b.bytes, addBytes) > maxBytes ||
+		store.SatAdd(b.mutations, addMutations) > maxMutations
+}
+
+func (b *commitBudget) add(addBytes, addMutations int) {
+	b.bytes = store.SatAdd(b.bytes, addBytes)
+	b.mutations = store.SatAdd(b.mutations, addMutations)
+}
+
 func (rt *Runtime) releaseBatch(ctx context.Context, batch *[]*held, reqs *[]store.CommitRequest,
-	batchBytes, batchMutations *int) {
+	budget *commitBudget) {
 	var again []*held
 	for _, h := range *batch {
 		if rt.claimRecovery(ctx, h) {
@@ -1067,7 +1091,7 @@ func (rt *Runtime) releaseBatch(ctx context.Context, batch *[]*held, reqs *[]sto
 		}
 		h.mu.Unlock()
 	}
-	*batch, *reqs, *batchBytes, *batchMutations = (*batch)[:0], (*reqs)[:0], 0, 0
+	*batch, *reqs, *budget = (*batch)[:0], (*reqs)[:0], commitBudget{}
 	if len(again) > 0 && rt.cfg.beforeRecover != nil {
 		rt.cfg.beforeRecover()
 	}
@@ -1077,12 +1101,12 @@ func (rt *Runtime) releaseBatch(ctx context.Context, batch *[]*held, reqs *[]sto
 }
 
 func (rt *Runtime) flushBatch(ctx context.Context, batch *[]*held, reqs *[]store.CommitRequest,
-	batchBytes, batchMutations *int) int {
+	budget *commitBudget) int {
 	var invoked int
 	if len(*batch) > 0 {
 		invoked = rt.commit(ctx, *batch, *reqs)
 	}
-	rt.releaseBatch(ctx, batch, reqs, batchBytes, batchMutations)
+	rt.releaseBatch(ctx, batch, reqs, budget)
 	return invoked
 }
 
@@ -1188,10 +1212,9 @@ func (rt *Runtime) commitAll(ctx context.Context) (commits int) {
 	rt.mu.Unlock()
 	slices.SortFunc(hs, func(a, b *held) int { return strings.Compare(a.id, b.id) })
 	var (
-		batch          []*held
-		reqs           []store.CommitRequest
-		batchBytes     int
-		batchMutations int
+		batch  []*held
+		reqs   []store.CommitRequest
+		budget commitBudget
 	)
 	for _, h := range hs {
 		if ctx.Err() != nil {
@@ -1200,6 +1223,9 @@ func (rt *Runtime) commitAll(ctx context.Context) (commits int) {
 		if !h.mu.TryLock() {
 			if !h.capacityPaused.Load() {
 				continue
+			}
+			if rt.cfg.onLeaseLockWait != nil {
+				rt.cfg.onLeaseLockWait("commitAll", h.id)
 			}
 			h.mu.Lock()
 			if ctx.Err() != nil {
@@ -1215,9 +1241,8 @@ func (rt *Runtime) commitAll(ctx context.Context) (commits int) {
 			oversize := reqBytes > rt.cfg.maxCommitBytes || reqMut > rt.cfg.maxCommitMutations
 			solo := oversize || h.quarantined
 			if len(batch) > 0 && (solo ||
-				store.SatAdd(batchBytes, reqBytes) > rt.cfg.maxCommitBytes ||
-				store.SatAdd(batchMutations, reqMut) > rt.cfg.maxCommitMutations) {
-				commits += rt.flushBatch(ctx, &batch, &reqs, &batchBytes, &batchMutations)
+				budget.wouldExceed(reqBytes, reqMut, rt.cfg.maxCommitBytes, rt.cfg.maxCommitMutations)) {
+				commits += rt.flushBatch(ctx, &batch, &reqs, &budget)
 				if ctx.Err() != nil {
 					h.mu.Unlock()
 					return commits
@@ -1225,13 +1250,12 @@ func (rt *Runtime) commitAll(ctx context.Context) (commits int) {
 			}
 			batch = append(batch, h)
 			reqs = append(reqs, req)
-			batchBytes = store.SatAdd(batchBytes, reqBytes)
-			batchMutations = store.SatAdd(batchMutations, reqMut)
+			budget.add(reqBytes, reqMut)
 			if oversize {
 				rt.alertOversize(h)
 			}
 			if solo || len(batch) == rt.cfg.MaxBatch {
-				commits += rt.flushBatch(ctx, &batch, &reqs, &batchBytes, &batchMutations)
+				commits += rt.flushBatch(ctx, &batch, &reqs, &budget)
 			}
 			continue
 		case h.lease != nil:
@@ -1259,7 +1283,7 @@ func (rt *Runtime) commitAll(ctx context.Context) (commits int) {
 		}
 		h.mu.Unlock()
 	}
-	commits += rt.flushBatch(ctx, &batch, &reqs, &batchBytes, &batchMutations)
+	commits += rt.flushBatch(ctx, &batch, &reqs, &budget)
 	return commits
 }
 
@@ -1323,6 +1347,9 @@ func (rt *Runtime) recover(ctx context.Context, h *held) {
 		return
 	}
 	rt.workers.Add(1)
+	if rt.cfg.onRecoverSpawn != nil {
+		rt.cfg.onRecoverSpawn()
+	}
 	go func() {
 		defer rt.workers.Done()
 		h.mu.Lock()

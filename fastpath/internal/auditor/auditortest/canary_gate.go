@@ -114,7 +114,11 @@ func ParseTallyLine(line string) (Tally, error) {
 			if err != nil {
 				return Tally{}, fmt.Errorf("window_end %q: %w", v, err)
 			}
-			out.WindowEnd = ts.UTC()
+			ts = ts.UTC()
+			if !ts.Equal(ts.Truncate(time.Minute)) || v != ts.Format(time.RFC3339) {
+				return Tally{}, fmt.Errorf("window_end %q is not minute-aligned", v)
+			}
+			out.WindowEnd = ts
 		case "failure_classes":
 			if v != "none" {
 				if strings.ContainsAny(v, " \t") || v == "" {
@@ -327,7 +331,8 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 		fail("missing FREEZE_UTC")
 	}
 	decUTC := in.DecisionUTC.UTC()
-	if in.DecisionUTC.IsZero() || !decUTC.Equal(decUTC.Truncate(time.Minute)) {
+	decAligned := !in.DecisionUTC.IsZero() && decUTC.Equal(decUTC.Truncate(time.Minute))
+	if !decAligned {
 		fail("DECISION_UTC not minute-aligned")
 	}
 	if !in.DecisionUTC.IsZero() && in.CollectUTC.UTC().Before(decUTC.Add(time.Minute)) {
@@ -396,20 +401,24 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 			if tl.LateTotal != tl.LateAttempts {
 				fail("L0 late_total")
 			}
-		} else if tl.LateTotal != parsed[i-1].LateTotal+tl.LateAttempts {
-			fail("late_total monotonicity")
+		} else {
+			wantEnd := parsed[i-1].WindowEnd.Add(time.Minute)
+			if !tl.WindowEnd.Equal(wantEnd) {
+				fail("unexpected window_end " + tl.WindowEnd.Format(time.RFC3339) + ", want " + wantEnd.Format(time.RFC3339))
+			}
+			if tl.PeriodSeconds != 60 {
+				fail("non-startup period_s != 60")
+			}
+			if tl.LateTotal != parsed[i-1].LateTotal+tl.LateAttempts {
+				fail("late_total monotonicity")
+			}
 		}
 		byEnd[tl.WindowEnd] = tl
 	}
-	if !in.DecisionUTC.IsZero() {
+	if decAligned {
 		for end := l0.WindowEnd; !end.After(decUTC); end = end.Add(time.Minute) {
-			tl, ok := byEnd[end]
-			if !ok {
+			if _, ok := byEnd[end]; !ok {
 				fail("missing line " + end.Format(time.RFC3339))
-				continue
-			}
-			if end.After(l0.WindowEnd) && tl.PeriodSeconds != 60 {
-				fail("non-startup period_s != 60")
 			}
 		}
 	}
@@ -428,6 +437,19 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 		} else {
 			if in.CutoffEmit.IsZero() {
 				fail("missing cutoff_emit_timestamp")
+			} else if in.CutoffEmit.UTC().Before(cutoff) {
+				fail("cutoff_emit_timestamp before CUTOFF_UTC")
+			}
+			if !in.FreezeUTC.IsZero() {
+				if in.FreezeUTC.UTC().Before(cutoff) {
+					fail("FREEZE_UTC before CUTOFF_UTC")
+				}
+				if !in.CutoffEmit.IsZero() && in.FreezeUTC.UTC().Before(in.CutoffEmit.UTC()) {
+					fail("FREEZE_UTC before cutoff_emit_timestamp")
+				}
+				if !in.PriorDecUTC.IsZero() && in.FreezeUTC.UTC().Before(in.PriorDecUTC.UTC()) {
+					fail("FREEZE_UTC before prior DECISION_UTC")
+				}
 			}
 			minDec := cutoff.Add(time.Minute)
 			if !in.CutoffEmit.IsZero() && MinuteEnd(in.CutoffEmit).After(minDec) {
@@ -447,12 +469,17 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 			}
 		}
 	}
-	if dec, ok := byEnd[decUTC]; ok {
-		if dec.InFlight != 0 {
-			fail("DECISION_UTC in_flight > 0")
-		}
-		if dec.LateTotal != 0 && !lateFailed {
-			fail("late_total > 0")
+	if decAligned {
+		dec, ok := byEnd[decUTC]
+		if !ok {
+			fail("missing DECISION_UTC line")
+		} else {
+			if dec.InFlight != 0 {
+				fail("DECISION_UTC in_flight > 0")
+			}
+			if dec.LateTotal != 0 && !lateFailed {
+				fail("late_total > 0")
+			}
 		}
 	}
 
@@ -506,13 +533,22 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 	if windowValid {
 		for bEnd := startUTC.Add(10 * time.Minute); !bEnd.After(endUTC); bEnd = bEnd.Add(10 * time.Minute) {
 			var bSucc, bInv, bEstBytes int64
+			bucketComplete := true
 			for end := bEnd.Add(-9 * time.Minute); !end.After(bEnd); end = end.Add(time.Minute) {
-				tl := byEnd[end]
+				tl, ok := byEnd[end]
+				if !ok {
+					bucketComplete = false
+					continue
+				}
 				bSucc += tl.Successes
 				bInv += tl.Attempts - tl.Skipped
 				bEstBytes += tl.EstBytesSum
 				shapeCharged += tl.ShapeChargedAccounting
 				shapeReturn += tl.ShapeReturnHeavy
+			}
+			if !bucketComplete {
+				fail("incomplete bucket " + bEnd.Format(time.RFC3339))
+				continue
 			}
 			totalSucc += bSucc
 			rows := rowsByEnd[bEnd]

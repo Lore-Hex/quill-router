@@ -354,8 +354,8 @@ func (l *Lease) preflight(c itemCost) error {
 		store.SatAdd(store.SatAdd(l.packBytes(), 1), c.packBytes) > l.maxPackBytes {
 		return ErrPackFull
 	}
-	if l.dirty && (store.SatAdd(l.commitBytes(), c.bytes) > l.maxCommitBytes ||
-		store.SatAdd(l.commitMutations(), c.mutations) > l.maxCommitMutations) {
+	if l.dirty && (commitBudget{bytes: l.commitBytes(), mutations: l.commitMutations()}).
+		wouldExceed(c.bytes, c.mutations, l.maxCommitBytes, l.maxCommitMutations) {
 		return ErrPackFull
 	}
 	return nil

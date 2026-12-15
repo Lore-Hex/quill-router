@@ -2525,7 +2525,7 @@ Because `Store.Commit` sets the fixed transaction tag `fastpath-commit-v2`
 `DB=projects/$PROJECT/instances/$INSTANCE/databases/$DATABASE`, `CANARY_NODE`
 and `CANARY_ZONE` (first serving node to roll), `PEER_NODE` and `PEER_ZONE`
 (second serving node, held on the predecessor release), `LOADGEN_NODE` (the
-load-generator VM), and `ADDRESS` (the node's serving address). Inside
+load-generator VM), and `ADDRESS` (the serving address of the node being rolled). Inside
 single-quoted `gcloud logging read` filters below, substitute `PROJECT`,
 `CANARY_NODE`, `CHUNK_START_UTC`, and `CHUNK_END_UTC` with their literal values.
 
@@ -2890,11 +2890,18 @@ pin revert (below).
   `sum(node_successes) == 0`.
 - **Clear:** only when no void or stop condition holds, the extend rule is
   satisfied, and both nodes' process identities (step 2) pass an immediate
-  pre-rollout recheck, roll `$PEER_NODE` using every sub-step of step 1
-  (including waiting, before both the reset and any second restart, for
-  `fastpathctl -database $DB node ADDRESS` to exit 0 and for
+  pre-rollout recheck, roll `$PEER_NODE` (`$PEER_ZONE`) using every sub-step of
+  step 1. Before repeating step 1's commands for the peer, apply these role
+  substitutions: replace `$CANARY_NODE` with `$PEER_NODE`, `$CANARY_ZONE` with
+  `$PEER_ZONE`, `ADDRESS` with `$PEER_NODE`'s serving address, and run sub-step
+  6's verification from `$CANARY_NODE` instead of `$PEER_NODE` (the canary-only
+  `PROC_START_UTC` and `PROC_PID` capture after step 1 is not needed). Wait,
+  before both the reset
+  (`gcloud compute instances reset $PEER_NODE --zone=$PEER_ZONE --project=$PROJECT`)
+  and any second restart, for `fastpathctl -database $DB node ADDRESS` to exit 0
+  and for
   `gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=$PROJECT`
-  to report `UNHEALTHY` followed by a further 24 seconds) and update
+  to report `UNHEALTHY` followed by a further 24 seconds. Then update
   `$LOADGEN_NODE`.
 
 ### 8. Update `$LOADGEN_NODE` and rollback note
@@ -2920,10 +2927,12 @@ To roll back a standalone prerequisite pin before later step-4 releases run,
 open a pin PR setting `local.fastpath_release` back to the deployed
 `NotFound`-fix predecessor release (never below `6cca24c2e` or the `NotFound`
 fix; keep the predecessor entry in `local.fastpath_release_digests`), apply
-Terraform, and roll the serving nodes one at a time (following step 1's
-`fastpathctl -database $DB node ADDRESS` exit 0, edge backend `UNHEALTHY` plus
-24 seconds wait before each reset and any second restart) plus
-`$LOADGEN_NODE`.
+Terraform, and roll each serving node on the new pin one at a time using step 1
+(substituting that node's name for `$CANARY_NODE`, its zone for `$CANARY_ZONE`,
+its serving address for `ADDRESS`, and the other serving node as the sub-step 6
+verifier, and waiting for `fastpathctl -database $DB node ADDRESS` exit 0 plus
+edge backend `UNHEALTHY` and a further 24 seconds before each reset and any
+second restart) plus `$LOADGEN_NODE`.
 Multi-pack `tr_lease_winners` rows remain readable by the predecessor release.
 Keep the four new alert policies in `infra/fastpath_alerts.tf` until the source
 change is reverted (they are inert when unemitted).

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -257,5 +258,215 @@ func TestEvalCanaryGateQuietWindowException(t *testing.T) {
 	withAlert.AlertKinds = []string{"audit_fault"}
 	if res := EvalCanaryGate(withAlert); res.Cleared || !res.HasReason("unresolved alert: audit_fault") {
 		t.Fatalf("60m with alert: %+v", res)
+	}
+}
+
+func TestEvalCanaryGateCompletenessAndOrdering(t *testing.T) {
+	at := func(h, m, s int) time.Time { return time.Date(2026, 12, 16, h, m, s, 0, time.UTC) }
+	base := makeWindowInput(1, 1, 1, 0, 1)
+	cutoff := at(1, 11, 0)
+
+	// Direct ParseTallyLine alignment checks (nonzero seconds and fractional seconds).
+	alignedLine := formatTallyLine(Tally{WindowEnd: at(1, 5, 0), PeriodSeconds: 60})
+	if _, err := ParseTallyLine(alignedLine); err != nil {
+		t.Fatalf("aligned line rejected: %v", err)
+	}
+	for _, ts := range []string{"2026-12-16T01:05:30Z", "2026-12-16T01:05:00.5Z", "2026-12-16T01:05:00.000Z"} {
+		badLine := strings.Replace(alignedLine, "2026-12-16T01:05:00Z", ts, 1)
+		if _, err := ParseTallyLine(badLine); err == nil || !strings.Contains(err.Error(), "not minute-aligned") {
+			t.Fatalf("ParseTallyLine(%s) err = %v, want not minute-aligned", ts, err)
+		}
+	}
+
+	// Positive controls: unsorted input lines and a contiguous clean post-decision line.
+	reversed := base
+	reversed.Lines = slices.Clone(base.Lines)
+	slices.Reverse(reversed.Lines)
+	if res := EvalCanaryGate(reversed); !res.Cleared {
+		t.Fatalf("reversed valid lines did not clear: %+v", res)
+	}
+	withTrailing := base
+	withTrailing.Lines = append(slices.Clone(base.Lines), formatTallyLine(Tally{WindowEnd: at(1, 13, 0), PeriodSeconds: 60}))
+	if res := EvalCanaryGate(withTrailing); !res.Cleared {
+		t.Fatalf("contiguous clean post-decision line did not clear: %+v", res)
+	}
+
+	// Positive boundary controls for cutoff-emission and freeze ordering.
+	eqCutoff := base
+	eqCutoff.CutoffEmit = cutoff
+	eqCutoff.FreezeUTC = cutoff
+	if res := EvalCanaryGate(eqCutoff); !res.Cleared {
+		t.Fatalf("CutoffEmit == FreezeUTC == CUTOFF_UTC did not clear: %+v", res)
+	}
+	eqEmit := base
+	eqEmit.CutoffEmit = cutoff.Add(20 * time.Second)
+	eqEmit.FreezeUTC = cutoff.Add(20 * time.Second)
+	if res := EvalCanaryGate(eqEmit); !res.Cleared {
+		t.Fatalf("FreezeUTC == CutoffEmit did not clear: %+v", res)
+	}
+	eqPrior := base
+	eqPrior.PriorDecUTC = at(1, 12, 0)
+	eqPrior.DecisionUTC = at(1, 13, 0)
+	eqPrior.CollectUTC = at(1, 14, 5)
+	eqPrior.FreezeUTC = at(1, 12, 0)
+	eqPrior.Lines = append(slices.Clone(base.Lines), formatTallyLine(Tally{WindowEnd: at(1, 13, 0), PeriodSeconds: 60}))
+	if res := EvalCanaryGate(eqPrior); !res.Cleared {
+		t.Fatalf("FreezeUTC == PriorDecUTC did not clear: %+v", res)
+	}
+
+	dropAt := func(in CanaryGateInput, ts string) CanaryGateInput {
+		out := in
+		out.Lines = nil
+		for _, l := range in.Lines {
+			if !strings.Contains(l, "window_end="+ts+" ") {
+				out.Lines = append(out.Lines, l)
+			}
+		}
+		return out
+	}
+
+	failCases := []struct {
+		name  string
+		in    CanaryGateInput
+		wants []string
+	}{
+		{
+			name: "off-minute quiet partial line appended",
+			in: func() CanaryGateInput {
+				c := base
+				c.Lines = append(slices.Clone(base.Lines), formatTallyLine(Tally{WindowEnd: at(1, 5, 30), PeriodSeconds: 0}))
+				return c
+			}(),
+			wants: []string{"not minute-aligned"},
+		},
+		{
+			name: "fractional-second line appended",
+			in: func() CanaryGateInput {
+				c := base
+				c.Lines = append(slices.Clone(base.Lines),
+					strings.Replace(alignedLine, "2026-12-16T01:05:00Z", "2026-12-16T01:05:00.5Z", 1))
+				return c
+			}(),
+			wants: []string{"not minute-aligned"},
+		},
+		{
+			name: "in-window non-startup partial line",
+			in: func() CanaryGateInput {
+				c := dropAt(base, "2026-12-16T01:05:00Z")
+				c.Lines = append(c.Lines, formatTallyLine(Tally{WindowEnd: at(1, 5, 0), PeriodSeconds: 59}))
+				return c
+			}(),
+			wants: []string{"non-startup period_s != 60"},
+		},
+		{
+			name: "post-decision partial line",
+			in: func() CanaryGateInput {
+				c := base
+				c.Lines = append(slices.Clone(base.Lines), formatTallyLine(Tally{WindowEnd: at(1, 13, 0), PeriodSeconds: 0}))
+				return c
+			}(),
+			wants: []string{"non-startup period_s != 60"},
+		},
+		{
+			name: "post-decision sequence gap",
+			in: func() CanaryGateInput {
+				c := base
+				c.Lines = append(slices.Clone(base.Lines), formatTallyLine(Tally{WindowEnd: at(1, 14, 0), PeriodSeconds: 60}))
+				return c
+			}(),
+			wants: []string{"unexpected window_end 2026-12-16T01:14:00Z, want 2026-12-16T01:13:00Z"},
+		},
+		{
+			name: "in-window sequence gap",
+			in:   dropAt(base, "2026-12-16T01:05:00Z"),
+			wants: []string{
+				"unexpected window_end 2026-12-16T01:06:00Z, want 2026-12-16T01:05:00Z",
+				"missing line 2026-12-16T01:05:00Z",
+				"incomplete bucket 2026-12-16T01:10:00Z",
+			},
+		},
+		{
+			name: "incomplete bucket when DecisionUTC is zero",
+			in: func() CanaryGateInput {
+				c := dropAt(base, "2026-12-16T01:05:00Z")
+				c.DecisionUTC = time.Time{}
+				return c
+			}(),
+			wants: []string{"incomplete bucket 2026-12-16T01:10:00Z"},
+		},
+		{
+			name:  "missing DECISION_UTC line at tail",
+			in:    dropAt(base, "2026-12-16T01:12:00Z"),
+			wants: []string{"missing DECISION_UTC line", "missing line 2026-12-16T01:12:00Z"},
+		},
+		{
+			name: "missing DECISION_UTC line when L0 is after DECISION_UTC",
+			in: func() CanaryGateInput {
+				c := base
+				c.Lines = []string{formatTallyLine(Tally{WindowEnd: at(1, 13, 0), PeriodSeconds: 30})}
+				return c
+			}(),
+			wants: []string{"missing DECISION_UTC line", "L0 window_end out of range"},
+		},
+		{
+			name: "cutoff_emit_timestamp before CUTOFF_UTC",
+			in: func() CanaryGateInput {
+				c := base
+				c.CutoffEmit = cutoff.Add(-time.Second)
+				return c
+			}(),
+			wants: []string{"cutoff_emit_timestamp before CUTOFF_UTC"},
+		},
+		{
+			name: "FREEZE_UTC before CUTOFF_UTC",
+			in: func() CanaryGateInput {
+				c := base
+				c.FreezeUTC = cutoff.Add(-time.Second)
+				return c
+			}(),
+			wants: []string{"FREEZE_UTC before CUTOFF_UTC", "FREEZE_UTC before cutoff_emit_timestamp"},
+		},
+		{
+			name: "both cutoff_emit_timestamp and FREEZE_UTC before CUTOFF_UTC",
+			in: func() CanaryGateInput {
+				c := base
+				c.CutoffEmit = cutoff.Add(-10 * time.Second)
+				c.FreezeUTC = cutoff.Add(-5 * time.Second)
+				return c
+			}(),
+			wants: []string{"cutoff_emit_timestamp before CUTOFF_UTC", "FREEZE_UTC before CUTOFF_UTC"},
+		},
+		{
+			name: "FREEZE_UTC before cutoff_emit_timestamp after CUTOFF_UTC",
+			in: func() CanaryGateInput {
+				c := base
+				c.CutoffEmit = cutoff.Add(20 * time.Second)
+				c.FreezeUTC = cutoff.Add(10 * time.Second)
+				return c
+			}(),
+			wants: []string{"FREEZE_UTC before cutoff_emit_timestamp"},
+		},
+		{
+			name: "FREEZE_UTC before prior DECISION_UTC",
+			in: func() CanaryGateInput {
+				c := eqPrior
+				c.FreezeUTC = at(1, 11, 59)
+				return c
+			}(),
+			wants: []string{"FREEZE_UTC before prior DECISION_UTC"},
+		},
+	}
+	for _, tc := range failCases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := EvalCanaryGate(tc.in)
+			if res.Cleared {
+				t.Fatalf("unexpectedly cleared: %+v", res)
+			}
+			for _, want := range tc.wants {
+				if !res.HasReason(want) {
+					t.Fatalf("reasons = %v, want substring %q", res.Reasons, want)
+				}
+			}
+		})
 	}
 }
