@@ -23,11 +23,17 @@ documentation:
     applied. Settle 503s are excluded here for the same reason: "TR
     Gateway: settle 503 not marked retryable" pages on every one the app
     did not mark as designed and retryable with its async_settle.unavailable
-    line (finish_unconfirmed, transient_store_error and the other reasons
-    the snapshot settle answers 503 with Retry-After, which the gateway
-    retries on the same settlement identity until the charge lands), and
-    "TR Gateway: settle unavailable surge" bounds the marked ones; both must
-    exist before this filter is applied. Refund 503s and every settle 5xx
+    line (finish_unconfirmed, lease_recorded, transient_store_error and the
+    other reasons the snapshot settle answers 503 with Retry-After, which the
+    gateway retries on the same settlement identity until the outcome is
+    confirmed), and "TR Gateway: settle unavailable surge" bounds the marked
+    ones except reason=lease_recorded (which stays in the not-marked
+    comparison above; the fast path acknowledged the terminal durably for the
+    lease to decide, and the lease's auditor books the winning outcome in
+    lease order; the submitted terminal's charge is not guaranteed to win, as
+    an earlier refund or reap can, and the outcome is decided by the lease
+    rather than lost); both must exist before this filter is applied.
+    Refund 503s and every settle 5xx
     other than a 503 still page here at once. Inspect Cloud Run request logs, Spanner transaction contention,
     and billing invariants. Do not silence the alert merely because Spanner is
     otherwise healthy. Runbook: docs/spanner-reliability.md.

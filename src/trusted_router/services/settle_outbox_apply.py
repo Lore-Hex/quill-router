@@ -81,6 +81,19 @@ class FrontDoorFailedOutcome(str):
     front door answered `failed` to the terminal."""
 
 
+class LeaseRecordedOutcome(str):
+    """PARK_LEASED_UNDECIDED carrying positive evidence that the fast-path
+    front door answered `recorded` to the terminal: the fast path acknowledged
+    it durably for the lease to decide (through the drain log, or the owner's
+    own record acknowledged after its cutoff, or a peer path that appended),
+    and the lease's auditor books the winning outcome in lease order; the
+    submitted terminal's charge is not guaranteed to win (an earlier refund or
+    reap can), and the outcome is decided by the lease rather than lost. The
+    router's own outbox row, if one exists, resolves once the lease reports the
+    outcome; a fresh synchronous attempt has no row yet (the gateway's retry
+    resolves it or a later enqueue makes one)."""
+
+
 class ApplyOutcome:
     SETTLED_NOW = "settled_now"
     ACTIVITY_PENDING = "activity_pending"
@@ -543,6 +556,8 @@ def _apply_leased(
         if age is not None and age <= _LEASED_UNDECIDED_MAX_AGE_SECONDS:
             if undecided.frontdoor_failed:
                 return FrontDoorFailedOutcome(ApplyOutcome.PARK_LEASED_UNDECIDED)
+            if undecided.frontdoor_recorded:
+                return LeaseRecordedOutcome(ApplyOutcome.PARK_LEASED_UNDECIDED)
             return ApplyOutcome.PARK_LEASED_UNDECIDED
         return ApplyOutcome.ERROR
     try:
