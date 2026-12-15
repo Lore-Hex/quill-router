@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"cloud.google.com/go/spanner"
-	"google.golang.org/grpc/codes"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/switchsql"
 )
@@ -21,7 +20,7 @@ import (
 func workspaceEnabled(ctx context.Context, txn rowReader, workspace string) (bool, error) {
 	row, err := txn.ReadRowWithOptions(ctx, "tr_fastpath_workspace", spanner.Key{workspace}, []string{"enabled"},
 		&spanner.ReadOptions{RequestTag: tag("grant")})
-	if spanner.ErrCode(err) == codes.NotFound {
+	if errors.Is(err, spanner.ErrRowNotFound) {
 		return false, nil
 	}
 	if err != nil {
@@ -256,7 +255,7 @@ func (s *Store) WorkspaceStatus(ctx context.Context, workspace string) (Workspac
 	row, err := ro.ReadRowWithOptions(ctx, "tr_fastpath_workspace", spanner.Key{workspace}, []string{"enabled"},
 		&spanner.ReadOptions{RequestTag: tag("status")})
 	switch {
-	case spanner.ErrCode(err) == codes.NotFound:
+	case errors.Is(err, spanner.ErrRowNotFound):
 	case err != nil:
 		return WorkspaceStatus{}, err
 	default:

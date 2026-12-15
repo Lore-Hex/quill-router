@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"cloud.google.com/go/spanner"
-	"google.golang.org/grpc/codes"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/switchsql"
 )
@@ -259,7 +258,7 @@ func (s *Store) Holds(ctx context.Context) (HoldReport, error) {
 func paused(ctx context.Context, txn rowReader, operation string) (time.Time, bool, error) {
 	row, err := txn.ReadRowWithOptions(ctx, "tr_fastpath_workspace_hold", spanner.Key{PauseRow}, []string{"held_at"},
 		&spanner.ReadOptions{RequestTag: tag(operation)})
-	if spanner.ErrCode(err) == codes.NotFound {
+	if errors.Is(err, spanner.ErrRowNotFound) {
 		return time.Time{}, false, nil
 	}
 	if err != nil {
@@ -277,7 +276,7 @@ func paused(ctx context.Context, txn rowReader, operation string) (time.Time, bo
 func present(ctx context.Context, txn rowReader, row, operation string) (bool, error) {
 	_, err := txn.ReadRowWithOptions(ctx, "tr_fastpath_workspace_hold", spanner.Key{row}, []string{"reason"},
 		&spanner.ReadOptions{RequestTag: tag(operation)})
-	if spanner.ErrCode(err) == codes.NotFound {
+	if errors.Is(err, spanner.ErrRowNotFound) {
 		return false, nil
 	}
 	return err == nil, err
