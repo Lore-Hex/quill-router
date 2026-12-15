@@ -1445,6 +1445,26 @@
       "limits_source": "placeholder"
     },
     {
+      "display_name": "Voxtral-Small-24B-2507",
+      "title": "mistralai/Voxtral-Small-24B-2507",
+      "model_type": "audio",
+      "input_modalities": [
+        "audio"
+      ],
+      "output_modalities": [
+        "transcription"
+      ],
+      "endpoints": [
+        "audio/transcriptions"
+      ],
+      "status": 1,
+      "id": "mistralai/voxtral-small-24b-2507",
+      "upstream_id": "mistralai/Voxtral-Small-24B-2507",
+      "pricing_source": "https://api.deepinfra.com/models/list",
+      "billing_unit": "audio_minute",
+      "audio_minute_price_microdollars": 3000
+    },
+    {
       "display_name": "moonshotai/Kimi-K2.5",
       "title": "moonshotai/Kimi-K2.5",
       "model_type": "chat",

@@ -96,6 +96,7 @@ if _PRICES["unit"] != "microdollars":
 
 
 DEEPINFRA_AUDIO = {
+    "mistralai/voxtral-small-24b-2507": "mistralai/Voxtral-Small-24B-2507",
     "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b": "nvidia/Nemotron-3.5-ASR-Streaming-Multilingual-0.6b",
     "qwen/qwen3-asr-0.6b": "Qwen/Qwen3-ASR-0.6B",
     "qwen/qwen3-asr-1.7b": "Qwen/Qwen3-ASR-1.7B",
