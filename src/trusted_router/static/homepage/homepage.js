@@ -112,16 +112,28 @@ document.addEventListener('DOMContentLoaded',()=>window.TRCode?.wireCopy($('[dat
  fallback:'Clipboard unavailable. Select the text and copy it manually.',resetAfter:1600,
  onCopy:()=>track(lang==='agent'?'home.agent_prompt_copied':'home.code_copied',{tab:lang,from:source})}));
 renderCode();
-// Hero "Use your agent": copy the agent prompt in place, as a copy button
-// does. The button reads "Copied" for a moment. Only if the clipboard is
-// unavailable, open the prompt in the migration block so it can be copied by hand.
+// Hero "Use your agent": copy the agent prompt in place, like a copy button.
+// It keeps focus (no disabled state) and its width while it reads "Copied".
+// Only if the clipboard is unavailable, open the prompt in the migration
+// block so it can be copied by hand.
 const heroAgent=$('[data-hero-agent-prompt]');
+let heroAgentBusy=false;
 heroAgent?.addEventListener('click',async()=>{
- if(await copyText(AGENT,heroAgent)){
+ if(heroAgentBusy)return;
+ heroAgentBusy=true;
+ let copied=false;
+ // Start the clipboard write inside the click gesture.
+ try{await navigator.clipboard.writeText(AGENT);copied=true;}catch{}
+ if(copied){
+  const label=heroAgent.innerHTML;
+  heroAgent.style.minWidth=heroAgent.offsetWidth+'px';
+  heroAgent.textContent='Copied';
   feedback('Agent prompt copied. Paste it into your coding agent.');
   track('home.hero_agent_prompt_copied');
+  setTimeout(()=>{heroAgent.innerHTML=label;heroAgent.style.minWidth='';heroAgentBusy=false;},1600);
   return;
  }
+ heroAgentBusy=false;
  const example=$('#migration-example');
  if(example)example.open=true;
  setLang('agent');

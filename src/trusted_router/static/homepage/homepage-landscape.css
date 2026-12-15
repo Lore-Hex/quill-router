@@ -222,7 +222,7 @@ footer{border-top:1px solid var(--tr-legacy-2a3b32, #2a3b32);background:var(--tr
  .trh .hero>.copy{position:static;top:auto;padding-top:min(var(--hero-lower-target),max(0px,calc(var(--hero-bottom-room) + var(--hero-marquee-room) - 16px)))}
  :root .trh .hero .labs{position:absolute;left:0;right:0;bottom:max(28px,calc(env(safe-area-inset-bottom) + 16px));width:auto;max-width:none;margin:0}
 }
-/* The hero migration shortcut lands on the migration block. */
+/* If the hero "Use your agent" copy fails, it lands on the migration block. */
 #migrate{scroll-margin-top:24px}
 
 /* Homepage v2 catalog. No routing-promise strip on phones. */
