@@ -124,6 +124,7 @@ def test_recorded_answers_match_real_handler(
         "body",
         "memory_intent.settle_body",
         "outbox_row.settle_body",
+        "enqueued_outbox_row.settle_body",
         "front_door_requests.full",
         "front_door_requests.money",
         "authorization.terminal_at",
@@ -454,6 +455,8 @@ def test_deferred_storage_faults_hit_intended_reasons(
         "finish_credit_under_hold_payment_claim_partial_recovery": None,
         "finish_credit_under_hold_payment_claim_recovery_keeps_abuse_pause": None,
         "finish_credit_under_hold_payment_claim_recovery_abuse_during_lookup": None,
+        "finish_credit_independent_checkout_topup_during_lookup": None,
+        "finish_credit_independent_operator_grant_during_lookup": None,
         "finish_credit_under_hold_payment_claim_recovery_keeps_doc_pause": None,
         "finish_credit_under_hold_payment_claim_recovery_prior_clock_ahead": None,
         "finish_sync_decide_zero_credit_hold_positive_charge": None,
@@ -471,6 +474,10 @@ def test_deferred_storage_faults_hit_intended_reasons(
         "finish_sync_refund_sequential_with_pending_settle_sibling": None,
         "finish_sync_settle_overrun_with_pending_refund_sibling": None,
         "finish_sync_settle_overrun_with_pending_refund_sibling_debt_read_unavailable": None,
+        "finish_sync_settle_overrun_exact_zero_headroom_debt_read_unavailable": None,
+        "finish_credit_overrun_already_marked_debt_read_unavailable": None,
+        "finish_credit_refund_unmarked_debt_read_and_debit_unavailable": None,
+        "finish_sync_settle_speculative_zero_key_hold_current_windows_sequential_unavailable": None,
         "finish_leased_settle_missing_shard_falls_back_to_shard_zero": None,
         "finish_ordinary_settle_skip_key_limit_missing_shard": None,
         "finish_ordinary_settle_skip_key_limit_missing_shard_payment_read_unavailable": None,
@@ -507,6 +514,9 @@ def test_deferred_storage_faults_hit_intended_reasons(
         "finish_leased_refund_closed_settled_parks": "finish_unconfirmed",
         "finish_leased_settle_closed_refund_finalizes": None,
         "finish_leased_frontdoor_failed_parks_pending_row": "finish_unconfirmed",
+        "finish_leased_frontdoor_recorded_parks_pending_row": "lease_recorded",
+        "finish_leased_frontdoor_recorded_past_3h_errors": "finish_unconfirmed",
+        "finish_leased_frontdoor_recorded_no_outbox_row": "lease_recorded",
         "finish_leased_typed_finalize_unavailable": "finish_unconfirmed",
         "finish_leased_paid_settle_finalizes": None,
         "finish_leased_paid_settle_sharded_finalizes": None,
@@ -550,9 +560,14 @@ def test_deferred_storage_faults_hit_intended_reasons(
     for fault in async_v1_refused.REPLAY_STORAGE_FAULTS:
         with (
             _instrument_calls(monkeypatch, handler, "unavailable") as unavail_calls,
+            _instrument_calls(monkeypatch, handler, "SettleFrontDoorFailed") as fd_failed_calls,
             _instrument_calls(monkeypatch, timing, "measure") as measure_calls,
         ):
             rec = async_v1_answers.record_storage_fault(fault.fault_id)
+        if fault.fault_id in ("finish_leased_frontdoor_failed_parks_pending_row", "finish_leased_undecided_at_60s_parks"):
+            assert len(fd_failed_calls) == 1, (fault.fault_id, fd_failed_calls)
+        else:
+            assert fd_failed_calls == [], (fault.fault_id, fd_failed_calls)
         expected_reason = expected_unavailable_reasons[fault.fault_id]
         assert len(rec["count_calls"]) == 1, fault.fault_id
         if expected_reason is None:
@@ -954,7 +969,30 @@ def test_deferred_storage_faults_hit_intended_reasons(
             assert base64.b64decode(fd_req["full"]["boot"]) == b"boot-corpus-v1"
             (fd_dec,) = rec["front_door_decisions"]
             assert fd_dec["kind"] == "undecided" and fd_dec["frontdoor_failed"] is True
+            assert "frontdoor_recorded" not in fd_dec
             assert fd_dec["owner_responses"][0]["body"]["Status"] == "failed"
+        if fault.fault_id == "finish_leased_frontdoor_recorded_parks_pending_row":
+            assert rec["status"] == 503 and rec["handoff"] is None and rec["booked_by"] == "none"
+            assert rec["authorization"]["settled"] is False
+            ob = rec["outbox_row"]
+            assert ob["status"] == "pending" and ob["attempts"] == 0
+            assert ob["last_error"] == "fast path undecided" and isinstance(ob["settle_body"], dict)
+            (fd_dec,) = rec["front_door_decisions"]
+            assert fd_dec["kind"] == "undecided" and fd_dec["frontdoor_failed"] is False
+            assert fd_dec["frontdoor_recorded"] is True
+            assert fd_dec["owner_responses"][0]["body"]["Status"] == "recorded"
+        if fault.fault_id == "finish_leased_frontdoor_recorded_past_3h_errors":
+            assert rec["status"] == 503 and rec["handoff"] is None and rec["booked_by"] == "none"
+            ob = rec["outbox_row"]
+            assert ob["status"] == "pending" and ob["attempts"] == 1
+            assert ob["last_error"] == "apply_frozen_settle error"
+            (fd_dec,) = rec["front_door_decisions"]
+            assert fd_dec["frontdoor_recorded"] is True
+        if fault.fault_id == "finish_leased_frontdoor_recorded_no_outbox_row":
+            assert rec["status"] == 503 and rec["handoff"] is None and rec["booked_by"] == "none"
+            assert "outbox_row" not in rec and rec["authorization"]["settled"] is False
+            (fd_dec,) = rec["front_door_decisions"]
+            assert fd_dec["frontdoor_recorded"] is True
         if fault.fault_id == "finish_leased_typed_finalize_unavailable":
             assert rec["status"] == 503 and rec["handoff"] is None and rec["booked_by"] == "none"
             assert rec["authorization"]["settled"] is False
@@ -2039,22 +2077,26 @@ def test_answers_exact_storage_extraction_regressions(
     assert async_v1_answers.diff_answers({"c": observed_variants["null"]}, {"c": observed_variants["zero"]})[2] == [("c", ["charge", "reservation"])]
 
     # 3. A synchronous response with no settled storage neither infers handoff="sync" nor substitutes settlement_view.
-    from trusted_router.storage_gcp_counters import KEY_LIMIT_TABLE
+    # Capture a genuine 200 synchronous response on an isolated run and replay it without
+    # executing any commit, rather than mutating fake tables in place after typed_finalize.
+    captured_sync_resp: list[Any] = []
 
-    def _unsettled_sync_response(*args: Any, **kwargs: Any) -> Any:
+    def _capture_sync_response(*args: Any, **kwargs: Any) -> Any:
         resp = real_handle(*args, **kwargs)
-        store: Any = _STORE_PROXY.target
-        res = store._database.reservations[async_v1.RESERVATION_ID]
-        res.update(settled=False, terminal_at=None)
-        store._database.typed[KEY_LIMIT_TABLE][(res["key_hash"], res["key_shard"])].update(
-            day_start=None, week_start=None, month_start=None,
-        )
+        captured_sync_resp.append(resp)
         return resp
 
     with monkeypatch.context() as mp:
-        mp.setattr(handler, "handle", _unsettled_sync_response)
+        mp.setattr(handler, "handle", _capture_sync_response)
+        _collect([sync_case])
+    assert len(captured_sync_resp) == 1 and captured_sync_resp[0].status_code == 200
+
+    with monkeypatch.context() as mp:
+        mp.setattr(handler, "handle", lambda *_args, **_kwargs: captured_sync_resp[0])
         unsettled = _collect([sync_case])[0]
-    assert unsettled["handoff"] is None and "charge" not in unsettled
+    assert unsettled["status"] == 200
+    assert isinstance(unsettled["body"]["data"].get("trusted_router_settlement"), dict)
+    assert unsettled["handoff"] is None and "charge" not in unsettled and unsettled["booked_by"] == "none"
 
     # 4. Present non-null settle_body must be exact str before decoding, unresolved intents must
     # decode to a dict, missing and null stay distinct on resolved rows, and raw bytes are hashed.
@@ -2283,7 +2325,12 @@ def test_answers_observer_isolation_headers_and_layout_regressions(
     err_handler = _ErrHandler()
     fp_logger.addHandler(err_handler)
     try:
-        for fid in ("finish_leased_frontdoor_failed_parks_pending_row", "finish_leased_typed_finalize_unavailable"):
+        for fid in (
+            "finish_leased_frontdoor_failed_parks_pending_row",
+            "finish_leased_frontdoor_recorded_parks_pending_row",
+            "finish_leased_frontdoor_recorded_no_outbox_row",
+            "finish_leased_typed_finalize_unavailable",
+        ):
             async_v1_answers.record_storage_fault(fid)
     finally:
         fp_logger.removeHandler(err_handler)
@@ -2433,6 +2480,9 @@ def test_answers_observer_isolation_headers_and_layout_regressions(
         for fid in (
             "finish_leased_undecided_at_60s_parks",
             "finish_leased_frontdoor_failed_parks_pending_row",
+            "finish_leased_frontdoor_recorded_parks_pending_row",
+            "finish_leased_frontdoor_recorded_past_3h_errors",
+            "finish_leased_frontdoor_recorded_no_outbox_row",
             "finish_leased_typed_finalize_unavailable",
             "finish_leased_paid_settle_finalizes",
             "finish_leased_paid_settle_sharded_finalizes",
@@ -2944,3 +2994,391 @@ def test_zero_estimate_clamp_and_gateway_request_id_preservation() -> None:
         fake_db.gateway_authorizations["a1"] = {**row, "gateway_request_id": mutated, "payload": json.dumps(mut_payload)}
         with pytest.raises(AssertionError, match="gateway_request_id changed"):
             async_v1_answers._extract_authorization(fake_db, "a1", expected_gateway_request_id=expected_pre)
+
+
+def test_handler_enqueue_owned_and_rejects_credit_timestamp_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Handler enqueues (including retries) carry distinct tags and fail on hidden credit writes."""
+    from tests.terminal_corpus import _async_v1_test_helpers
+    from trusted_router import storage_gcp_async_settle, storage_gcp_credit_debt, storage_models
+    from trusted_router.storage_gcp_counters import (
+        CREDIT_BALANCE_COLUMNS,
+        CREDIT_BALANCE_TABLE,
+        credit_balance_seed_rows,
+    )
+
+    def _collect_enqueue_owners(fault_id: str) -> list[str | None]:
+        owners: list[str | None] = []
+        orig_observe = async_v1_answers.make_fake_store
+
+        def _tracking_store(*args: Any, **kwargs: Any) -> Any:
+            store, db = orig_observe(*args, **kwargs)
+            db._commit_observers.append(
+                lambda ev: owners.append(ev.owner)
+                if any(op[0] == "insert_settle_outbox" for op in ev.writes)
+                else None
+            )
+            return store, db
+
+        with monkeypatch.context() as mp:
+            mp.setattr(async_v1_answers, "make_fake_store", _tracking_store)
+            mp.setattr(_async_v1_test_helpers, "make_fake_store", _tracking_store)
+            async_v1_answers.record_storage_fault(fault_id)
+        return owners
+
+    # J:609 and retry path must both commit as owned handler enqueues.
+    assert _collect_enqueue_owners("outbox_enqueue_commit_elapsed_499ms") == ["tr_async_settle_enqueue"]
+    assert _collect_enqueue_owners("outbox_enqueue_uncertain_commit_retry_succeeds") == ["tr_async_settle_enqueue"]
+    assert _collect_enqueue_owners("outbox_enqueue_uncertain_commit_lost_reply") == ["tr_async_settle_enqueue"]
+    # Competing interleaved enqueue must stay unowned.
+    assert _collect_enqueue_owners("outbox_already_exists_duplicate_race") == [None]
+
+    # Refund enqueue gets its distinct tag.
+    refund_case = async_v1.build_case(
+        raw_usage={"input_tokens": 0, "output_tokens": 0}, observed={}, kind="refund", fixture="outbox",
+        tag="ctrl:refund_enqueue_owner",
+    )
+    r_rt, r_stg = refund_case.handler_runtime(), refund_case.handler_settings()
+    r_store, r_db, _ = seed_open_reservation_for_case(refund_case, runtime=r_rt, settings=r_stg)
+    r_events: list[Any] = []
+    with r_db.observe_commits(r_events.append):
+        r_rec = async_v1_answers._record_handle_call(
+            case_id="ctrl_refund_enqueue_owner", group="fault", raw=refund_case.wire_bytes(), kind="refund",
+            runtime=r_rt, settings=r_stg, synchronous=False, now=async_v1.NOW, store=r_store, db=r_db,
+        )
+    assert r_rec["status"] == 202
+    assert [ev.owner for ev in r_events] == ["tr_async_refund_enqueue"]
+
+    # Zero-delta _MOVE_SQL with a year-2000 updated_at inside handler enqueue fails loudly.
+    now_dt = dt.datetime.fromtimestamp(async_v1.NOW, dt.UTC)
+    case = async_v1.build_case(
+        raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, fixture="outbox",
+        tag="ctrl:enqueue_move_sql_2000",
+    )
+    rt, stg = case.handler_runtime(), case.handler_settings()
+
+    def _seed_stamped_credit(st: Any, d: Any, ws: str) -> None:
+        st._write_entity("workspace", ws, storage_models.Workspace(id=ws, name="corpus", owner_user_id="owner-corpus-v1"))
+        with d.batch() as batch:
+            batch.insert_or_update(
+                table=CREDIT_BALANCE_TABLE, columns=CREDIT_BALANCE_COLUMNS,
+                values=credit_balance_seed_rows(ws, 0, None, shard_count=1),
+            )
+        assert st.credit_workspace_typed_direct(
+            ws, 150, "evt_stamp_ctrl_v1",
+            provenance=storage_models.CreditProvenance("checkout", "stripe", "pi_stamp_ctrl_v1", now_dt),
+            payment_amount_microdollars=150, currency="usd",
+        ) is True
+
+    store, db, _ = seed_open_reservation_for_case(
+        case, runtime=rt, settings=stg, initial_credits=0, before_authorize=_seed_stamped_credit,
+    )
+    orig_batch_dml = storage_gcp_async_settle.execute_batch_dml
+
+    def _batch_plus_move(tx: Any, statements: Any, counts: Any, **kwargs: Any) -> Any:
+        res = orig_batch_dml(tx, statements, counts, **kwargs)
+        pt = store._param_types
+        updated = tx.execute_update(
+            storage_gcp_credit_debt._MOVE_SQL,
+            params={
+                "delta": 0, "now": dt.datetime(2000, 1, 1, tzinfo=dt.UTC),
+                "ws": async_v1.WORKSPACE_ID, "shard": 0, "before": 75,
+            },
+            param_types={
+                "delta": pt.INT64, "now": pt.TIMESTAMP, "ws": pt.STRING, "shard": pt.INT64, "before": pt.INT64,
+            },
+        )
+        assert updated == 1
+        return res
+
+    with monkeypatch.context() as mp:
+        mp.setattr(storage_gcp_async_settle, "execute_batch_dml", _batch_plus_move)
+        with pytest.raises(AssertionError, match="credit updated_at written outside release_credit"):
+            async_v1_answers._record_handle_call(
+                case_id="ctrl_enqueue_move_sql", group="fault", raw=case.wire_bytes(), kind="settle",
+                runtime=rt, settings=stg, synchronous=False, now=async_v1.NOW, store=store, db=db,
+            )
+
+
+def test_copied_context_abuse_demotion_before_first_money_commit_stays_unowned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An independent writer launched via copy_context().run on another thread must not inherit typed_finalize."""
+    import contextvars
+    import threading
+
+    from trusted_router import storage_models
+    from trusted_router.storage_gcp_counters import (
+        CREDIT_BALANCE_COLUMNS,
+        CREDIT_BALANCE_TABLE,
+        credit_balance_seed_rows,
+    )
+
+    def _run(use_copied_context: bool) -> tuple[dict[str, Any], list[Any], int]:
+        case = async_v1.build_case(
+            raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, mode="sync",
+            authorization_requirement=async_v1.AuthorizationRequirement(hold_relation="under"),
+            tag=f"ctrl:abuse_before_commit_{use_copied_context}",
+        )
+        rt, stg = case.handler_runtime(), case.handler_settings()
+        now_dt = dt.datetime.fromtimestamp(async_v1.NOW, dt.UTC)
+
+        def _seed(st: Any, d: Any, ws: str) -> None:
+            st._write_entity("workspace", ws, storage_models.Workspace(id=ws, name="corpus", owner_user_id="owner-corpus-v1"))
+            with d.batch() as batch:
+                batch.insert_or_update(
+                    table=CREDIT_BALANCE_TABLE, columns=CREDIT_BALANCE_COLUMNS,
+                    values=credit_balance_seed_rows(ws, 0, None, shard_count=1),
+                )
+            with monkeypatch.context() as mp:
+                mp.setattr(type(st), "_alert_unrecovered_principal", lambda *_a, **_kw: None)
+                assert st.credit_workspace_typed_direct(
+                    ws, 76, "evt_payment_corpus_v1",
+                    provenance=storage_models.CreditProvenance("checkout", "stripe", "pi_corpus_v1", now_dt),
+                    payment_amount_microdollars=76, currency="usd",
+                ) is True
+
+        store, db, _ = seed_open_reservation_for_case(
+            case, runtime=rt, settings=stg, initial_credits=0, before_authorize=_seed,
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(type(store), "_alert_unrecovered_principal", lambda *_a, **_kw: None)
+            adv = store.record_adverse_trust_event(storage_models.AdverseTrustEvent(
+                event_id="evt_refund_corpus_v1", provider="stripe", kind="refund",
+                adverse_ref="re_corpus_v1", original_payment_ref="pi_corpus_v1",
+                amount_micro=1, provider_subtype="charge.refund.updated", lifecycle_status="succeeded",
+                occurred_at=now_dt, provider_ordering_watermark="00000000000000000001:evt_refund_corpus_v1",
+                payload="{}",
+            ))
+        assert adv.outcome == "applied" and adv.unrecovered_micro == 1
+
+        orig_try_commit = db._try_commit
+        fired = [False]
+        errors: list[BaseException] = []
+        seen: list[Any] = []
+
+        def _demote() -> None:
+            try:
+                assert store.record_workspace_abuse_and_demote(
+                    async_v1.WORKSPACE_ID, abuse_ref="abuse-corpus-v1",
+                    operator_identity="operator-corpus-v1", reason="policy_abuse",
+                ) is True
+            except BaseException as exc:
+                errors.append(exc)
+
+        def _wrapped_try_commit(txn: Any) -> bool:
+            if not fired[0] and txn.owner == "typed_finalize":
+                fired[0] = True
+                ctx = contextvars.copy_context() if use_copied_context else contextvars.Context()
+                t = threading.Thread(target=ctx.run, args=(_demote,))
+                t.start()
+                t.join(timeout=10)
+                assert not t.is_alive() and not errors, errors
+            return orig_try_commit(txn)
+
+        aborts_before = db.aborts
+        with monkeypatch.context() as mp, db.observe_commits(seen.append):
+            mp.setattr(db, "_try_commit", _wrapped_try_commit)
+            rec = async_v1_answers._record_handle_call(
+                case_id="ctrl_abuse_ctx", group="fault", raw=case.wire_bytes(), kind="settle",
+                runtime=rt, settings=stg, synchronous=True, now=async_v1.NOW, store=store, db=db,
+            )
+        assert fired[0] is True
+        return rec, seen, db.aborts - aborts_before
+
+    for copied in (True, False):
+        rec, seen, aborts = _run(copied)
+        assert aborts >= 1, copied
+        assert rec["status"] == 200 and rec["charge"] == 75 and len(rec["count_calls"]) == 1
+        assert rec["reservation"]["billing_pause_causes"] == ["abuse"]
+        assert rec["reservation"]["pause_epoch"] == 3
+        credit_events = [
+            ev for ev in seen
+            if any(op[0] in ("update_typed", "insert_typed_dml") and op[1] == CREDIT_BALANCE_TABLE for op in ev.writes)
+        ]
+        assert [ev.owner for ev in credit_events] == [None, "typed_finalize"], (copied, [ev.owner for ev in seen])
+
+
+def test_conservation_checked_per_owned_commit_and_detects_unexplained_changes() -> None:
+    """Independent top-up and grant interleavings pass; non-conserving owned commits and direct DB edits fail."""
+    from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
+
+    topup_rec = async_v1_answers.record_storage_fault("finish_credit_independent_checkout_topup_during_lookup")
+    grant_rec = async_v1_answers.record_storage_fault("finish_credit_independent_operator_grant_during_lookup")
+    for rec in (topup_rec, grant_rec):
+        assert rec["status"] == 200 and rec["charge"] == 75 and len(rec["count_calls"]) == 1
+        assert rec["reservation"]["credit_total_credits"] == 160
+        assert rec["reservation"]["credit_total_usage"] == 75
+        assert rec["reservation"]["credit_reserved"] == 0
+        assert rec["reservation"]["actual_micro"] == 75
+    assert [c["event_id"] for c in topup_rec["reservation"]["payment_claims"]] == ["evt_topup_lookup_corpus_v1"]
+    assert "payment_claims" not in grant_rec["reservation"]
+
+    t0 = dt.datetime(2026, 10, 6, 0, 0, 1, tzinfo=dt.UTC)
+    pre_cr = {0: {
+        "total_credits": 150, "total_usage": 0, "reserved": 75,
+        "in_debt": False, "billing_pause_causes": [], "pause_epoch": 0, "updated_at": None,
+    }}
+    post_cr_bad = {**pre_cr[0], "total_credits": 155, "total_usage": 75, "reserved": 0}
+    bad_db = SimpleNamespace(
+        reservations={"r1": {"workspace_id": "w1", "credit_shard": 0}},
+        typed={CREDIT_BALANCE_TABLE: {("w1", 0): dict(post_cr_bad)}, "tr_trust_event": {}},
+    )
+    bad_commit = async_v1_answers._ObservedCommit(
+        seq=1, owner="typed_finalize",
+        credit_pre={("w1", 0): dict(pre_cr[0])},
+        credit_post={("w1", 0): dict(post_cr_bad)},
+        release_credit_calls=(async_v1_answers._ReleaseCreditCall("w1", 0, 75, 75, (t0, t0)),),
+    )
+    with pytest.raises(AssertionError, match="credit total not conserved"):
+        async_v1_answers._verify_credit_updated_at(
+            bad_db, res_id="r1", pre_credit_rows=pre_cr, pre_payment_claims={},
+            case_id="ctrl_bad_conserve", commits=[bad_commit],
+        )
+    # Unexplained payment claim inserted without an observed commit must fail final-state consistency.
+    claim_db = SimpleNamespace(
+        reservations={"r1": {"workspace_id": "w1", "credit_shard": 0}},
+        typed={
+            CREDIT_BALANCE_TABLE: {("w1", 0): dict(pre_cr[0])},
+            "tr_trust_event": {("w1", "evt_ghost"): {
+                "kind": "payment", "recovered_micro": 0, "unrecovered_micro": 0, "recovery_target": 0, "debit_status": None,
+            }},
+        },
+    )
+    with pytest.raises(AssertionError, match="payment claim set changed without commit"):
+        async_v1_answers._verify_credit_updated_at(
+            claim_db, res_id="r1", pre_credit_rows=pre_cr, pre_payment_claims={},
+            case_id="ctrl_ghost_claim", commits=[],
+        )
+
+
+def test_overwritten_pending_outbox_enqueue_is_preserved(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When a worker resolves a handler-owned pending intent, the inserted due time and body hash stay recorded."""
+    from trusted_router import storage_gcp_async_settle
+
+    base_617 = async_v1_answers.record_storage_fault("outbox_enqueue_uncertain_commit_worker_settled")
+    assert base_617["status"] == 200 and base_617["outbox_row"]["status"] == "done"
+    assert base_617["outbox_row"]["settle_body"] is None
+    assert base_617["outbox_row"]["next_attempt_at"] is None
+    enq = base_617["enqueued_outbox_row"]
+    assert enq["status"] == "pending"
+    assert enq["next_attempt_at"] == "2026-10-06T00:00:01Z"
+    assert isinstance(enq["settle_body_raw_sha256"], str) and len(enq["settle_body_raw_sha256"]) == 64
+
+    base_635 = async_v1_answers.record_storage_fault("outbox_reservation_not_open_worker_settled")
+    assert "enqueued_outbox_row" in base_635 and base_635["enqueued_outbox_row"]["status"] == "pending"
+
+    # Unmodified pending enqueue and unowned competing enqueue do not emit enqueued_outbox_row.
+    base_609 = async_v1_answers.record_storage_fault("outbox_enqueue_commit_elapsed_499ms")
+    assert "enqueued_outbox_row" not in base_609
+    raced = async_v1_answers.record_storage_fault("outbox_already_exists_duplicate_race")
+    assert "enqueued_outbox_row" not in raced
+
+    orig_insert_stmts = storage_gcp_async_settle.intent_insert_statements
+
+    # Control 1: change only the pending INSERT's next_attempt_at binding to 2099.
+    def _due_2099(*args: Any, **kwargs: Any) -> Any:
+        stmts = orig_insert_stmts(*args, **kwargs)
+        sql, params, ptypes = stmts[0]
+        return [(sql, {**params, "next_attempt_at": "2099-01-01T00:00:00Z"}, ptypes), *stmts[1:]]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(storage_gcp_async_settle, "intent_insert_statements", _due_2099)
+        mut_due = async_v1_answers.record_storage_fault("outbox_enqueue_uncertain_commit_worker_settled")
+    assert mut_due["enqueued_outbox_row"]["next_attempt_at"] == "2099-01-01T00:00:00Z"
+    assert async_v1_answers._serialize_record(mut_due) != async_v1_answers._serialize_record(base_617)
+
+    # Control 2: append one trailing space to settle_body (same JSON meaning, different raw bytes).
+    def _body_space(*args: Any, **kwargs: Any) -> Any:
+        stmts = orig_insert_stmts(*args, **kwargs)
+        sql, params, ptypes = stmts[0]
+        return [(sql, {**params, "settle_body": str(params["settle_body"]) + " "}, ptypes), *stmts[1:]]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(storage_gcp_async_settle, "intent_insert_statements", _body_space)
+        mut_body = async_v1_answers.record_storage_fault("outbox_enqueue_uncertain_commit_worker_settled")
+    assert mut_body["enqueued_outbox_row"]["settle_body"] == enq["settle_body"]
+    assert mut_body["enqueued_outbox_row"]["settle_body_raw_sha256"] != enq["settle_body_raw_sha256"]
+    assert async_v1_answers._serialize_record(mut_body) != async_v1_answers._serialize_record(base_617)
+
+
+def test_refund_availability_witness_separating_controls_and_param_matcher(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each of the two unavailable operations on the unmarked refund witness is separately observable."""
+    from trusted_router import storage_gcp_counter_dml, storage_gcp_credit_debt
+    from trusted_router.storage_errors import StoreUnavailable
+
+    # Separating controls: each single fault leaves the unchanged refund at 200/0.
+    base_refund = async_v1_answers.record_storage_fault(
+        "finish_credit_refund_unmarked_debt_read_and_debit_unavailable",
+    )
+    assert base_refund["status"] == 200 and base_refund["charge"] == 0 and len(base_refund["count_calls"]) == 1
+
+    # When release_credit takes take_inflow (headroom - free -> actual - free), only the all-shard read fault fires.
+    # When release_credit forces `if absorbed:` true, only the principal debit fault fires with amount=0.
+    orig_release = storage_gcp_counter_dml.release_credit
+    orig_read_rows = storage_gcp_credit_debt.read_credit_rows
+    def _make_mut_release(mode: str, faults_seen: list[tuple[str, dict[str, Any]]]) -> Any:
+        def _mut_release(tx: Any, pt: Any, ws: str, hold: int, actual: int, **kwargs: Any) -> int:
+            shard = int(kwargs.get("shard", storage_gcp_counter_dml.UNSHARDED))
+            try:
+                if mode == "take_inflow":
+                    orig_read_rows(tx, pt, ws)
+                else:
+                    debit_params = {"amount": 0, "ws": ws, "shard": shard}
+                    try:
+                        tx.execute_update(
+                            "UPDATE tr_credit_balance SET total_credits=total_credits-@amount "
+                            "WHERE workspace_id=@ws AND shard=@shard "
+                            "AND (total_credits-total_usage-reserved)>=@amount",
+                            params=debit_params,
+                            param_types={"amount": pt.INT64, "ws": pt.STRING, "shard": pt.INT64},
+                        )
+                    except StoreUnavailable as exc:
+                        faults_seen.append((str(exc), debit_params))
+                        raise
+            except StoreUnavailable as exc:
+                if mode == "take_inflow":
+                    faults_seen.append((str(exc), {}))
+                raise
+            return orig_release(tx, pt, ws, hold, actual, **kwargs)
+
+        return _mut_release
+
+    for mode, expected_msg in (
+        ("take_inflow", "all-credit-shards read unavailable"),
+        ("zero_debit", "principal recovery debit unavailable"),
+    ):
+        faults_seen: list[tuple[str, dict[str, Any]]] = []
+        with monkeypatch.context() as mp:
+            mp.setattr(storage_gcp_counter_dml, "release_credit", _make_mut_release(mode, faults_seen))
+            rec = async_v1_answers.record_storage_fault(
+                "finish_credit_refund_unmarked_debt_read_and_debit_unavailable",
+            )
+        assert rec["status"] == 503, (mode, rec["status"])
+        assert faults_seen and all(msg == expected_msg for msg, _p in faults_seen), (mode, faults_seen)
+        if mode == "zero_debit":
+            assert all(params.get("amount") == 0 for _m, params in faults_seen), faults_seen
+
+    # J:452 stays 503 for shard 6 and flips to 200/0 when key_limit_exists queries shard 0 instead.
+    base_452 = async_v1_answers.record_storage_fault(
+        "finish_ordinary_refund_skip_key_limit_missing_shard_exists_read_unavailable",
+    )
+    assert base_452["status"] == 503
+    orig_exists = storage_gcp_counter_dml.key_limit_exists
+
+    def _exists_shard_zero(tx: Any, pt: Any, kh: str, *, shard: int = 0) -> bool:
+        _ = shard
+        return orig_exists(tx, pt, kh, shard=0)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(storage_gcp_counter_dml, "key_limit_exists", _exists_shard_zero)
+        mut_452 = async_v1_answers.record_storage_fault(
+            "finish_ordinary_refund_skip_key_limit_missing_shard_exists_read_unavailable",
+        )
+    assert mut_452["status"] == 200 and mut_452["charge"] == 0
+
+    spec_rec = async_v1_answers.record_storage_fault(
+        "finish_sync_settle_speculative_zero_key_hold_current_windows_sequential_unavailable",
+    )
+    assert spec_rec["status"] == 200 and spec_rec["charge"] == 75 and spec_rec["reservation"]["key_usage"] == 76

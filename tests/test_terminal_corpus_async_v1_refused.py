@@ -1915,6 +1915,14 @@ _PINNED_DEFERRED_STORAGE_FAULTS: dict[str, tuple[str, tuple[str, ...]]] = {
         "settle_outbox_apply._apply_typed",
         ("unrelated record_workspace_abuse_and_demote", "first synchronous outbox lookup miss", "unowned demotion commit", "pause_epoch=3"),
     ),
+    "finish_credit_independent_checkout_topup_during_lookup": (
+        "settle_outbox_apply._apply_typed",
+        ("checkout top-up of 10", "first synchronous outbox lookup miss", "160", "charge 75"),
+    ),
+    "finish_credit_independent_operator_grant_during_lookup": (
+        "settle_outbox_apply._apply_typed",
+        ("operator grant of 10", "first synchronous outbox lookup miss", "160", "charge 75"),
+    ),
     "finish_credit_under_hold_payment_claim_recovery_keeps_doc_pause": (
         "settle_outbox_apply._apply_typed",
         ("update_workspace(billing_paused=True)", "migration pause", "pause_epoch=2", "billing_paused=True"),
@@ -1983,6 +1991,22 @@ _PINNED_DEFERRED_STORAGE_FAULTS: dict[str, tuple[str, tuple[str, ...]]] = {
         "settle_outbox_apply._apply_typed",
         ("74-to-75 overrun", "all-credit-shards SELECT", "cover_or_mark is skipped", "charge 75"),
     ),
+    "finish_sync_settle_overrun_exact_zero_headroom_debt_read_unavailable": (
+        "settle_outbox_apply._apply_typed",
+        ("initial credits 75", "exact-zero remaining headroom", "all-credit-shards SELECT", "charge 75"),
+    ),
+    "finish_credit_overrun_already_marked_debt_read_unavailable": (
+        "settle_outbox_apply._apply_typed",
+        ("initial credits 174", "already marked in_debt=True", "all-credit-shards SELECT", "charge 75"),
+    ),
+    "finish_credit_refund_unmarked_debt_read_and_debit_unavailable": (
+        "settle_outbox_apply._apply_typed",
+        ("1-microdollar hold", "all-credit-shards SELECT", "principal recovery debit UPDATE", "charge 0"),
+    ),
+    "finish_sync_settle_speculative_zero_key_hold_current_windows_sequential_unavailable": (
+        "settle_outbox_apply._apply_typed",
+        ("skip_key_limit=True", "current key windows", "sequential release_credit RETURNING", "1 to 76"),
+    ),
     "finish_leased_settle_missing_shard_falls_back_to_shard_zero": (
         "settle_outbox_apply._apply_leased",
         ("stale count 16", "reshard_key_usage", "falls back to shard 0", "usage 75 once"),
@@ -2001,7 +2025,7 @@ _PINNED_DEFERRED_STORAGE_FAULTS: dict[str, tuple[str, tuple[str, ...]]] = {
     ),
     "finish_ordinary_refund_skip_key_limit_missing_shard_exists_read_unavailable": (
         "settle_outbox_apply._apply_typed",
-        ("key_limit_exists SELECT", "rolls back", "503 finish_unconfirmed"),
+        ("key_limit_exists SELECT", "bound shard 6", "rolls back", "503 finish_unconfirmed"),
     ),
     "finish_worker_books_across_midnight_during_lookup": (
         "settle_outbox_apply._apply_typed",
@@ -2130,6 +2154,18 @@ _PINNED_DEFERRED_STORAGE_FAULTS: dict[str, tuple[str, tuple[str, ...]]] = {
     "finish_leased_frontdoor_failed_parks_pending_row": (
         "settle_outbox_apply._apply_leased",
         ("front door answers failed", "fast path undecided", "attempts=0"),
+    ),
+    "finish_leased_frontdoor_recorded_parks_pending_row": (
+        "settle_outbox_apply._apply_leased",
+        ("front door answers recorded", "LeaseRecordedOutcome", "503 lease_recorded"),
+    ),
+    "finish_leased_frontdoor_recorded_past_3h_errors": (
+        "settle_outbox_apply._apply_leased",
+        ("10801 seconds", "ApplyOutcome.ERROR", "503 finish_unconfirmed"),
+    ),
+    "finish_leased_frontdoor_recorded_no_outbox_row": (
+        "async_settle_handler.finish",
+        ("no prior outbox row", "front door answers recorded", "503 lease_recorded"),
     ),
     "finish_leased_typed_finalize_unavailable": (
         "settle_outbox_apply._apply_leased",

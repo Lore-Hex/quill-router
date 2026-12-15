@@ -44,7 +44,7 @@ from fastapi import HTTPException
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import Request
 
-from tests.fakes.spanner import FakeAlreadyExists, FakeCommit, make_fake_store, transaction_owner
+from tests.fakes.spanner import FakeAlreadyExists, FakeCommit, make_fake_store
 from tests.settle_budget_clock import pinned_settle_handler_budgets
 from tests.terminal_corpus import _async_v1_test_helpers, async_v1, async_v1_refused
 from tests.terminal_corpus._async_v1_test_helpers import (
@@ -86,7 +86,11 @@ from trusted_router.services import (
 from trusted_router.services.async_settle import Admission, DrainHealth, parse_health_record
 from trusted_router.services.async_settle_memory import MemoryHandoff
 from trusted_router.storage_errors import StoreUnavailable
-from trusted_router.storage_gcp_analytics_outbox import analytics_outbox_shard
+from trusted_router.storage_gcp import SpannerStore
+from trusted_router.storage_gcp_analytics_outbox import (
+    SpannerAnalyticsOutbox,
+    analytics_outbox_shard,
+)
 from trusted_router.storage_gcp_async_settle import ReservationNotOpen
 from trusted_router.storage_gcp_counters import (
     CREDIT_BALANCE_COLUMNS,
@@ -132,6 +136,10 @@ NORMALIZED_FIELDS: dict[str, str] = {
     "outbox_row.settle_body": (
         "parsed JSON compared canonically with sorted keys; "
         "exact raw string hashed in outbox_row.settle_body_raw_sha256"
+    ),
+    "enqueued_outbox_row.settle_body": (
+        "parsed JSON compared canonically with sorted keys when a handler-owned pending intent is overwritten "
+        "before extraction; exact raw string hashed in enqueued_outbox_row.settle_body_raw_sha256"
     ),
     "front_door_requests.full": (
         "base64-decoded JSON compared canonically with sorted keys; "
@@ -581,6 +589,8 @@ def _verify_retention_timestamps(
 _TRUST_EVENT_TABLE = "tr_trust_event"
 _CREDIT_COUNTER_COLS: tuple[str, ...] = ("total_credits", "total_usage", "reserved")
 _CREDIT_SNAPSHOT_COLS: tuple[str, ...] = (*_CREDIT_COUNTER_COLS, "in_debt", "updated_at")
+_CLAIM_COLS: tuple[str, ...] = ("recovered_micro", "unrecovered_micro", "recovery_target", "debit_status")
+_CREDIT_BALANCE_OWNERS: frozenset[str] = frozenset({"typed_finalize", "reap_finalize", "settle_atomic"})
 
 
 def _read_credit_in_debt(cr: Mapping[str, Any], *, context: tuple[Any, ...]) -> bool | None:
@@ -599,6 +609,25 @@ def _read_credit_pause_state(cr: Mapping[str, Any], *, context: tuple[Any, ...])
     return list(causes), epoch
 
 
+def _normalize_payment_claim(row: Mapping[str, Any], *, context: tuple[Any, ...]) -> dict[str, Any]:
+    raw_rec = row.get("recovered_micro")
+    raw_unrec = row.get("unrecovered_micro")
+    raw_target = row.get("recovery_target")
+    assert raw_rec is None or type(raw_rec) is int, (*context, "recovered_micro", raw_rec)
+    assert raw_unrec is None or type(raw_unrec) is int, (*context, "unrecovered_micro", raw_unrec)
+    assert raw_target is None or type(raw_target) is int, (*context, "recovery_target", raw_target)
+    return {
+        "recovered_micro": 0 if raw_rec is None else raw_rec,
+        "unrecovered_micro": 0 if raw_unrec is None else raw_unrec,
+        "recovery_target": 0 if raw_target is None else raw_target,
+        "debit_status": row.get("debit_status"),
+    }
+
+
+def _claim_same(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    return all(_strict_same(left.get(col), right.get(col)) for col in _CLAIM_COLS)
+
+
 def _snapshot_payment_claims(db: Any, res_id: str | None) -> dict[str, dict[str, Any]] | None:
     if db is None or res_id is None or res_id not in db.reservations:
         return None
@@ -610,21 +639,7 @@ def _snapshot_payment_claims(db: Any, res_id: str | None) -> dict[str, dict[str,
     for (row_ws, event_id), row in trust_table.items():
         if row_ws != ws or row.get("kind") != "payment":
             continue
-        raw_rec = row.get("recovered_micro")
-        raw_unrec = row.get("unrecovered_micro")
-        raw_target = row.get("recovery_target")
-        assert raw_rec is None or type(raw_rec) is int, (res_id, event_id, "recovered_micro", raw_rec)
-        assert raw_unrec is None or type(raw_unrec) is int, (res_id, event_id, "unrecovered_micro", raw_unrec)
-        assert raw_target is None or type(raw_target) is int, (res_id, event_id, "recovery_target", raw_target)
-        recovered = 0 if raw_rec is None else raw_rec
-        unrecovered = 0 if raw_unrec is None else raw_unrec
-        target = 0 if raw_target is None else raw_target
-        snap[str(event_id)] = {
-            "recovered_micro": recovered,
-            "unrecovered_micro": unrecovered,
-            "recovery_target": target,
-            "debit_status": row.get("debit_status"),
-        }
+        snap[str(event_id)] = _normalize_payment_claim(row, context=(res_id, event_id))
     return snap
 
 
@@ -692,20 +707,29 @@ def _verify_credit_updated_at(
     case_id: str,
     commits: Sequence[_ObservedCommit],
     pre_workspace_row: Any = _MISSING,
+    pre_payment_claims: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> None:
-    """Validate `tr_credit_balance.updated_at` and workspace writes over observed commits."""
+    """Validate `tr_credit_balance.updated_at`, workspace writes, and credit conservation over observed commits."""
     if db is None or res_id is None or res_id not in db.reservations:
         return
-    ws = db.reservations[res_id].get("workspace_id")
+    res_row = db.reservations[res_id]
+    ws = res_row.get("workspace_id")
     if ws is None:
         return
     ws_str = str(ws)
+    raw_credit_shard = res_row.get("credit_shard")
+    credit_shard = raw_credit_shard if raw_credit_shard is not None else res_row.get("ws_shard", 0)
     credit_table = db.typed.get(CREDIT_BALANCE_TABLE, {})
     ws_rows = getattr(db, "rows", None)
     ws_ctx = (case_id, "workspace", ws_str, "updated_at")
     tracked_credit: dict[int, dict[str, Any]] | None = (
         {int(s): dict(row) for s, row in pre_credit_rows.items()}
         if pre_credit_rows is not None
+        else None
+    )
+    tracked_claims: dict[str, dict[str, Any]] | None = (
+        {str(eid): dict(row) for eid, row in pre_payment_claims.items()}
+        if pre_credit_rows is not None and pre_payment_claims is not None
         else None
     )
     has_tracked_ws = pre_workspace_row is not _MISSING
@@ -718,17 +742,38 @@ def _verify_credit_updated_at(
         prev_seq = commit.seq
         ws_credit_pre = {shard: row for (c_ws, shard), row in commit.credit_pre.items() if c_ws == ws_str}
         ws_credit_post = {shard: row for (c_ws, shard), row in commit.credit_post.items() if c_ws == ws_str}
+        ws_claims_pre = {
+            eid: _normalize_payment_claim(row, context=(case_id, res_id, eid))
+            for (c_ws, eid), row in commit.payment_claims_pre.items()
+            if c_ws == ws_str
+        }
+        ws_claims_post = {
+            eid: _normalize_payment_claim(row, context=(case_id, res_id, eid))
+            for (c_ws, eid), row in commit.payment_claims_post.items()
+            if c_ws == ws_str
+        }
         ws_credit_ua = {shard: vals for (c_ws, shard), vals in commit.credit_updated_at_written.items() if c_ws == ws_str}
         ws_written = ws_str in commit.ws_entity_written
         ws_ua = commit.ws_updated_at_written.get(ws_str, ())
         ws_rc_calls = [rc for rc in commit.release_credit_calls if rc.workspace_id == ws_str]
         if tracked_credit is not None:
             for shard, pre_row in ws_credit_pre.items():
-                if shard in tracked_credit:
-                    assert _credit_row_same(tracked_credit[shard], pre_row), (
-                        case_id, "credit_balance", shard, "changed between commits",
-                        tracked_credit[shard], pre_row,
-                    )
+                assert shard in tracked_credit, (case_id, "credit_balance", shard, "created without commit")
+                assert _credit_row_same(tracked_credit[shard], pre_row), (
+                    case_id, "credit_balance", shard, "changed between commits",
+                    tracked_credit[shard], pre_row,
+                )
+            for shard in set(ws_credit_post) - set(ws_credit_pre):
+                assert shard not in tracked_credit, (case_id, "credit_balance", shard, "deleted without commit")
+        if tracked_claims is not None:
+            for eid, pre_claim in ws_claims_pre.items():
+                assert eid in tracked_claims, (case_id, "payment_claims", eid, "created without commit")
+                assert _claim_same(tracked_claims[eid], pre_claim), (
+                    case_id, "payment_claims", eid, "changed between commits",
+                    tracked_claims[eid], pre_claim,
+                )
+            for eid in set(ws_claims_post) - set(ws_claims_pre):
+                assert eid not in tracked_claims, (case_id, "payment_claims", eid, "deleted without commit")
         if has_tracked_ws and ws_str in commit.ws_pre:
             assert _ws_pair_same(tracked_ws, commit.ws_pre[ws_str]), (
                 *ws_ctx, "workspace row changed between commits", tracked_ws, commit.ws_pre[ws_str],
@@ -862,6 +907,41 @@ def _verify_credit_updated_at(
                     assert _ws_pair_same(commit.ws_pre[ws_str], commit.ws_post[ws_str]), (
                         *ws_ctx, "workspace row changed without write", commit.ws_pre[ws_str], commit.ws_post[ws_str],
                     )
+            if tracked_claims is not None:
+                credit_deltas: dict[int, int] = {}
+                for shard in all_shards:
+                    pre_r, post_r = ws_credit_pre[shard], ws_credit_post[shard]
+                    if shard != credit_shard or (not ws_rc_calls and commit.owner not in _CREDIT_BALANCE_OWNERS):
+                        for col in ("total_usage", "reserved"):
+                            assert _strict_same(post_r.get(col), pre_r.get(col)), (
+                                res_id, shard, col, "unexpected write to non-target credit shard",
+                                pre_r.get(col), post_r.get(col), commit.owner,
+                            )
+                    assert type(post_r.get("total_credits")) is int and type(pre_r.get("total_credits")) is int, (
+                        res_id, shard,
+                    )
+                    credit_deltas[shard] = post_r["total_credits"] - pre_r["total_credits"]
+                assert set(ws_claims_pre) == set(ws_claims_post), (
+                    res_id, "payment claim set changed", sorted(ws_claims_pre), sorted(ws_claims_post),
+                )
+                recovered_delta = 0
+                for eid in sorted(ws_claims_post):
+                    pre_c, post_c = ws_claims_pre[eid], ws_claims_post[eid]
+                    assert post_c["recovered_micro"] + post_c["unrecovered_micro"] == post_c["recovery_target"], (
+                        res_id, eid, "payment claim recovery sum mismatch", post_c,
+                    )
+                    delta_rec = post_c["recovered_micro"] - pre_c["recovered_micro"]
+                    delta_unrec = pre_c["unrecovered_micro"] - post_c["unrecovered_micro"]
+                    assert delta_rec == delta_unrec, (res_id, eid, delta_rec, delta_unrec)
+                    recovered_delta += delta_rec
+                if not ws_rc_calls:
+                    assert all(_claim_same(ws_claims_post[eid], ws_claims_pre[eid]) for eid in ws_claims_post), (
+                        res_id, "payment claim changed outside release_credit", commit.owner,
+                    )
+                assert sum(credit_deltas.values()) + recovered_delta == 0, (
+                    res_id, "credit total not conserved across shards and payment recovery",
+                    credit_deltas, recovered_delta,
+                )
             external_shards.difference_update(actual_ts_shards)
         else:
             external_shards.update(ws_credit_post)
@@ -870,6 +950,11 @@ def _verify_credit_updated_at(
                 tracked_credit.pop(shard, None)
             for shard, post_row in ws_credit_post.items():
                 tracked_credit[shard] = dict(post_row)
+        if tracked_claims is not None:
+            for eid in set(ws_claims_pre) - set(ws_claims_post):
+                tracked_claims.pop(eid, None)
+            for eid, post_claim in ws_claims_post.items():
+                tracked_claims[eid] = dict(post_claim)
         if has_tracked_ws and ws_str in commit.ws_post:
             tracked_ws = commit.ws_post[ws_str]
     if tracked_credit is not None:
@@ -890,6 +975,19 @@ def _verify_credit_updated_at(
         assert seen_final == set(tracked_credit), (
             case_id, "credit_balance", "shard set changed without commit", sorted(tracked_credit), sorted(seen_final),
         )
+    if tracked_claims is not None:
+        cur_claims = _snapshot_payment_claims(db, res_id) or {}
+        assert set(cur_claims) == set(tracked_claims), (
+            case_id, "payment_claims", "payment claim set changed without commit",
+            sorted(tracked_claims), sorted(cur_claims),
+        )
+        for eid, cur_claim in cur_claims.items():
+            assert _claim_same(tracked_claims[eid], cur_claim), (
+                case_id, "payment_claims", eid, "changed without commit", tracked_claims[eid], cur_claim,
+            )
+            assert cur_claim["recovered_micro"] + cur_claim["unrecovered_micro"] == cur_claim["recovery_target"], (
+                res_id, eid, "payment claim recovery sum mismatch", cur_claim,
+            )
     if has_tracked_ws:
         ws_entity = ws_rows.get(("workspace", ws_str)) if isinstance(ws_rows, Mapping) else None
         cur_ws_pair = (
@@ -1065,6 +1163,7 @@ def _extract_reservation(
     expect_key_booking: bool = True,
     leased_shard_count: int | None = None,
     expected_window_floors: tuple[Mapping[str, dt.datetime], Mapping[str, dt.datetime]] | None = None,
+    commits: Sequence[_ObservedCommit] | None = None,
 ) -> dict[str, Any] | None:
     if db is None or res_id is None or res_id not in db.reservations:
         return None
@@ -1091,21 +1190,16 @@ def _extract_reservation(
         result["credit_in_debt"] = _read_credit_in_debt(cr, context=(res_id, credit_shard))
         result["credit_updated_at_set"] = cr.get("updated_at") is not None
     if ws is not None and pre_credit_rows is not None:
-        assert set(ws_credit_rows) == set(pre_credit_rows), (
-            res_id, "credit shard set changed", sorted(pre_credit_rows), sorted(ws_credit_rows),
-        )
-        credit_deltas: dict[int, int] = {}
+        # Credit-shard conservation, non-target shard isolation, and payment-claim
+        # continuity are verified per commit in _verify_credit_updated_at.
         touched_shards: list[int] = []
         for shard in sorted(ws_credit_rows):
-            cr, pre_cr = ws_credit_rows[shard], pre_credit_rows[shard]
+            cr = ws_credit_rows[shard]
+            pre_cr = pre_credit_rows.get(shard)
             cur_in_debt = _read_credit_in_debt(cr, context=(res_id, shard))
-            if shard != credit_shard:
-                for col in ("total_usage", "reserved"):
-                    assert _strict_same(cr[col], pre_cr[col]), (
-                        res_id, shard, col, "unexpected write to non-target credit shard", pre_cr[col], cr[col],
-                    )
-            assert type(cr["total_credits"]) is int and type(pre_cr["total_credits"]) is int, (res_id, shard)
-            credit_deltas[shard] = cr["total_credits"] - pre_cr["total_credits"]
+            if pre_cr is None:
+                touched_shards.append(shard)
+                continue
             cur_snap = {
                 **{col: cr[col] for col in _CREDIT_COUNTER_COLS},
                 "in_debt": cur_in_debt,
@@ -1114,23 +1208,6 @@ def _extract_reservation(
             if any(not _strict_same(cur_snap[col], pre_cr[col]) for col in _CREDIT_SNAPSHOT_COLS):
                 touched_shards.append(shard)
         cur_payment_claims = _snapshot_payment_claims(db, res_id) or {}
-        recovered_delta = 0
-        if pre_payment_claims is not None:
-            assert set(cur_payment_claims) == set(pre_payment_claims), (
-                res_id, "payment claim set changed", sorted(pre_payment_claims), sorted(cur_payment_claims),
-            )
-            for event_id, cur_claim in cur_payment_claims.items():
-                pre_claim = pre_payment_claims[event_id]
-                assert cur_claim["recovered_micro"] + cur_claim["unrecovered_micro"] == cur_claim["recovery_target"], (
-                    res_id, event_id, "payment claim recovery sum mismatch", cur_claim,
-                )
-                delta_rec = cur_claim["recovered_micro"] - pre_claim["recovered_micro"]
-                delta_unrec = pre_claim["unrecovered_micro"] - cur_claim["unrecovered_micro"]
-                assert delta_rec == delta_unrec, (res_id, event_id, delta_rec, delta_unrec)
-                recovered_delta += delta_rec
-        assert sum(credit_deltas.values()) + recovered_delta == 0, (
-            res_id, "credit total not conserved across shards and payment recovery", credit_deltas, recovered_delta,
-        )
         pause_states = {
             (tuple(causes), epoch)
             for shard, cr in ws_credit_rows.items()
@@ -1199,20 +1276,82 @@ def _extract_reservation(
         usage_shard = 0
     else:
         usage_shard = key_shard
+    target_key_pre_baseline: Mapping[str, Any] | None = (
+        pre_key_windows.get(usage_shard) if pre_key_windows is not None else None
+    )
     if kh is not None and pre_key_windows is not None:
-        for (row_kh, shard), other_kr in key_table.items():
-            if row_kh != kh or int(shard) == usage_shard:
-                continue
-            assert int(shard) in pre_key_windows, (res_id, shard, "unexpected key shard created")
-            pre_other = pre_key_windows[int(shard)]
-            for col in _KEY_SNAPSHOT_COLS:
-                assert _strict_same(other_kr.get(col), pre_other.get(col)), (
-                    res_id, shard, col, "unexpected write to non-target key shard",
-                    pre_other.get(col), other_kr.get(col),
-                )
-        for shard in pre_key_windows:
-            if shard != usage_shard:
-                assert (kh, shard) in key_table, (res_id, shard, "non-target key shard removed")
+        if commits is not None:
+            tracked_keys: dict[int, dict[str, Any]] = {int(s): dict(row) for s, row in pre_key_windows.items()}
+            saw_owned_key_write = False
+            for commit in commits:
+                kh_pre = {shard: row for (c_kh, shard), row in commit.key_pre.items() if c_kh == kh}
+                kh_post = {shard: row for (c_kh, shard), row in commit.key_post.items() if c_kh == kh}
+                for shard, pre_row in kh_pre.items():
+                    assert shard in tracked_keys, (res_id, shard, "key shard created without commit")
+                    for col in _KEY_SNAPSHOT_COLS:
+                        assert _strict_same(tracked_keys[shard].get(col), pre_row.get(col)), (
+                            res_id, shard, col, "key shard changed between commits",
+                            tracked_keys[shard].get(col), pre_row.get(col),
+                        )
+                for shard in set(kh_post) - set(kh_pre):
+                    assert shard not in tracked_keys, (res_id, shard, "key shard deleted without commit")
+                if commit.owner is not None:
+                    for shard in sorted(set(kh_pre) | set(kh_post)):
+                        if shard == usage_shard:
+                            continue
+                        assert shard in kh_pre, (res_id, shard, "unexpected key shard created")
+                        assert shard in kh_post, (res_id, shard, "non-target key shard removed")
+                        for col in _KEY_SNAPSHOT_COLS:
+                            assert _strict_same(kh_post[shard].get(col), kh_pre[shard].get(col)), (
+                                res_id, shard, col, "unexpected write to non-target key shard",
+                                kh_pre[shard].get(col), kh_post[shard].get(col),
+                            )
+                    if not (res_row.get("settled") is True and not pre_res_settled and expect_key_booking):
+                        if usage_shard in kh_pre and usage_shard in kh_post:
+                            for _wn, col_name in _KEY_WINDOW_COLS:
+                                assert _strict_same(kh_post[usage_shard].get(col_name), kh_pre[usage_shard].get(col_name)), (
+                                    res_id, usage_shard, col_name,
+                                    "operation without key booking altered key window start",
+                                    kh_pre[usage_shard].get(col_name), kh_post[usage_shard].get(col_name),
+                                )
+                    elif usage_shard in kh_pre and not saw_owned_key_write:
+                        target_key_pre_baseline = dict(kh_pre[usage_shard])
+                        saw_owned_key_write = True
+                elif usage_shard in kh_post and not saw_owned_key_write:
+                    target_key_pre_baseline = dict(kh_post[usage_shard])
+                for shard in set(kh_pre) - set(kh_post):
+                    tracked_keys.pop(shard, None)
+                for shard, post_row in kh_post.items():
+                    tracked_keys[shard] = dict(post_row)
+            seen_key_shards: set[int] = set()
+            for (row_kh, shard), cur_kr in key_table.items():
+                if row_kh != kh:
+                    continue
+                shard_idx = int(shard)
+                seen_key_shards.add(shard_idx)
+                assert shard_idx in tracked_keys, (res_id, shard_idx, "key shard created without commit")
+                for col in _KEY_SNAPSHOT_COLS:
+                    assert _strict_same(tracked_keys[shard_idx].get(col), cur_kr.get(col)), (
+                        res_id, shard_idx, col, "key shard changed without commit",
+                        tracked_keys[shard_idx].get(col), cur_kr.get(col),
+                    )
+            assert seen_key_shards == set(tracked_keys), (
+                res_id, "key shard set changed without commit", sorted(tracked_keys), sorted(seen_key_shards),
+            )
+        else:
+            for (row_kh, shard), other_kr in key_table.items():
+                if row_kh != kh or int(shard) == usage_shard:
+                    continue
+                assert int(shard) in pre_key_windows, (res_id, shard, "unexpected key shard created")
+                pre_other = pre_key_windows[int(shard)]
+                for col in _KEY_SNAPSHOT_COLS:
+                    assert _strict_same(other_kr.get(col), pre_other.get(col)), (
+                        res_id, shard, col, "unexpected write to non-target key shard",
+                        pre_other.get(col), other_kr.get(col),
+                    )
+            for shard in pre_key_windows:
+                if shard != usage_shard:
+                    assert (kh, shard) in key_table, (res_id, shard, "non-target key shard removed")
     if kh is not None and (kh, usage_shard) in key_table:
         kr = key_table[(kh, usage_shard)]
         if usage_shard != key_shard:
@@ -1230,13 +1369,13 @@ def _extract_reservation(
         else:
             floors_low, floors_high = expected_window_floors
         newly_settled = res_row.get("settled") is True and not pre_res_settled
-        pre_target = pre_key_windows.get(usage_shard) if pre_key_windows is not None else None
+        pre_target = target_key_pre_baseline
         for window_name, col_name in _KEY_WINDOW_COLS:
             start_val = kr.get(col_name)
             must_match_floor = newly_settled and expect_key_booking
             if must_match_floor:
                 assert start_val is not None, (res_id, usage_shard, col_name, "missing window start on newly settled reservation")
-            elif pre_target is not None:
+            elif commits is None and pre_target is not None:
                 assert _strict_same(start_val, pre_target.get(col_name)), (
                     res_id, usage_shard, col_name, "operation without key booking altered key window start",
                     pre_target.get(col_name), start_val,
@@ -1402,6 +1541,15 @@ def _parse_identity(raw: bytes, *, runtime: Any, now: int) -> tuple[str | None, 
 
 _BOOKING_ACTOR: ContextVar[str | None] = ContextVar("async_v1_booking_actor", default=None)
 _IN_REQUEST_HANDLER: ContextVar[bool] = ContextVar("async_v1_in_request_handler", default=False)
+_ENQUEUE_SCOPE = threading.local()
+_HANDLER_ENQUEUE_TAGS: frozenset[str] = frozenset({"tr_async_settle_enqueue", "tr_async_refund_enqueue"})
+_HANDLER_ENQUEUE_OWNERS: frozenset[str] = _HANDLER_ENQUEUE_TAGS | {"async_settle_enqueue"}
+_OWNER_TO_OP_KIND: dict[str, str] = {
+    "typed_finalize": "typed",
+    "leased_finalize": "leased",
+    "reap_finalize": "reap",
+    "repair_delivery": "repair",
+}
 _VALID_BOOKING_ACTORS: frozenset[str] = frozenset({"request", "worker"})
 # Production modules remain unchanged under the corpus-only boundary, so real
 # worker entry points (including drain leased reconciliation) are wrapped on
@@ -1426,11 +1574,14 @@ _WORKER_ENTRY_POINTS: tuple[tuple[Any, str], ...] = (
 )
 
 
-def _nested_code(fn: Any, name: str) -> CodeType:
-    for const in inspect.unwrap(fn).__code__.co_consts:
-        if isinstance(const, CodeType) and const.co_name == name:
-            return const
-    raise AssertionError(f"nested code {name!r} not found in {fn!r}")
+def _nested_code(fn: Any, *names: str) -> CodeType:
+    code = inspect.unwrap(fn).__code__
+    for name in names:
+        matched = next((const for const in code.co_consts if isinstance(const, CodeType) and const.co_name == name), None)
+        if matched is None:
+            raise AssertionError(f"nested code {name!r} not found in {fn!r}")
+        code = matched
+    return code
 
 
 def _wrapper_codes(fn: Any, *, stop_files: frozenset[str | None]) -> frozenset[CodeType]:
@@ -1480,12 +1631,17 @@ class _ObservedCommit:
     seq: int = 0
     owner: str | None = None
     done_outbox: dict[tuple[str, str], Any] = field(default_factory=dict)
+    enqueued_outbox: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     done_iso_window: tuple[str, str] | None = None
     auth_changes: dict[str, tuple[Any, Any, bool, bool]] = field(default_factory=dict)
     res_changes: dict[str, tuple[Any, Any, bool, bool]] = field(default_factory=dict)
     gen_written: dict[str, Any] = field(default_factory=dict)
     credit_pre: dict[tuple[str, int], dict[str, Any]] = field(default_factory=dict)
     credit_post: dict[tuple[str, int], dict[str, Any]] = field(default_factory=dict)
+    payment_claims_pre: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+    payment_claims_post: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+    key_pre: dict[tuple[str, int], dict[str, Any]] = field(default_factory=dict)
+    key_post: dict[tuple[str, int], dict[str, Any]] = field(default_factory=dict)
     credit_updated_at_written: dict[tuple[str, int], tuple[Any, ...]] = field(default_factory=dict)
     ws_pre: dict[str, tuple[int, Any] | None] = field(default_factory=dict)
     ws_post: dict[str, tuple[int, Any] | None] = field(default_factory=dict)
@@ -1520,13 +1676,18 @@ def _request_handler_scope() -> Iterator[None]:
 
 @contextmanager
 def _clear_booking_actor() -> Iterator[None]:
-    """Clear any inherited booking actor, request-handler scope, and transaction owner at an interleaving boundary."""
+    """Clear any inherited booking actor, request-handler scope, and enqueue binding at an interleaving boundary."""
     actor_token = _BOOKING_ACTOR.set(None)
     req_token = _IN_REQUEST_HANDLER.set(False)
+    prev_active = getattr(_ENQUEUE_SCOPE, "active", False)
+    prev_suppressed = getattr(_ENQUEUE_SCOPE, "suppressed", False)
+    _ENQUEUE_SCOPE.active = False
+    _ENQUEUE_SCOPE.suppressed = True
     try:
-        with transaction_owner(None):
-            yield
+        yield
     finally:
+        _ENQUEUE_SCOPE.active = prev_active
+        _ENQUEUE_SCOPE.suppressed = prev_suppressed
         _IN_REQUEST_HANDLER.reset(req_token)
         _BOOKING_ACTOR.reset(actor_token)
 
@@ -1661,12 +1822,15 @@ def _observe_front_door() -> Iterator[tuple[list[dict[str, Any]], list[dict[str,
         except fastpath_settle.Undecided as exc:
             with lock:
                 owner_responses = list(responses_log[resp_start:])
-                decisions_log.append({
+                undec_entry: dict[str, Any] = {
                     "kind": "undecided",
                     "frontdoor_failed": exc.frontdoor_failed,
                     "reason": str(exc),
                     "owner_responses": owner_responses,
-                })
+                }
+                if exc.frontdoor_recorded:
+                    undec_entry["frontdoor_recorded"] = True
+                decisions_log.append(undec_entry)
             raise
         with lock:
             owner_responses = list(responses_log[resp_start:])
@@ -1690,6 +1854,34 @@ def _observe_front_door() -> Iterator[tuple[list[dict[str, Any]], list[dict[str,
         yield requests_log, decisions_log
 
 
+_CALLBACK_OWNERS: dict[CodeType, str] = {
+    _nested_code(storage_gcp_authorize.typed_finalize_atomic, "txn"): "typed_finalize",
+    _nested_code(storage_gcp_authorize.typed_finalize_atomic, "run", "tracked"): "typed_finalize",
+    _nested_code(SpannerStore.typed_finalize_leased_result, "txn"): "leased_finalize",
+    _nested_code(storage_gcp_authorize._finalize_reaped_reservation_atomic, "txn"): "reap_finalize",
+    _nested_code(storage_gcp_authorize.settle_atomic, "txn"): "settle_atomic",
+    _nested_code(SpannerStore.extend_reservation_expiry, "extend"): "extend_reservation_expiry",
+    _nested_code(SpannerGenerations.add, "txn"): "generation_add",
+    _nested_code(SpannerGenerations.record_prepaid, "txn"): "generation_record_prepaid",
+    _nested_code(SpannerAnalyticsOutbox.enqueue, "txn"): "post_commit_analytics",
+    _nested_code(SpannerGenerations._repair_durable_delivery, "txn"): "repair_delivery",
+    _nested_code(SpannerSettleOutbox.enqueue, "insert_txn"): "outbox_enqueue",
+    _nested_code(SpannerSettleOutbox.enqueue, "refresh_txn"): "outbox_enqueue",
+    _nested_code(SpannerSettleOutbox._claim_one, "txn"): "outbox_claim",
+    _nested_code(SpannerSettleOutbox.release_claim, "release_txn"): "outbox_release_claim",
+    _nested_code(SpannerSettleOutbox.mark, "txn"): "outbox_mark",
+    _nested_code(SpannerSettleOutbox.park, "txn"): "outbox_park",
+    _nested_code(SpannerSettleOutbox.attach_auto_refill, "txn"): "outbox_attach_refill",
+    _nested_code(SpannerSettleOutbox._claim_auto_refill_one, "txn"): "outbox_claim_refill",
+    _nested_code(SpannerSettleOutbox.resolve_auto_refill, "txn"): "outbox_resolve_refill",
+}
+_ENQUEUE_TXN_CODE: CodeType = _nested_code(storage_gcp_async_settle.enqueue, "transaction")
+_ENQUEUE_CALLERS: frozenset[CodeType] = frozenset({
+    inspect.unwrap(handler._handle).__code__,
+    inspect.unwrap(handler.enqueue_outcome).__code__,
+})
+
+
 @contextmanager
 def _observe_money_bookings(
     *,
@@ -1700,7 +1892,6 @@ def _observe_money_bookings(
     """Observe committed money transactions and writing-operation clocks on the target store."""
     from trusted_router import storage_gcp, storage_gcp_generations
     from trusted_router.async_settle_fence import frozen_apply as fence_frozen_apply
-    from trusted_router.storage_gcp import SpannerStore
 
     bookings: list[_ObservedBooking] = []
     unknown_errors: list[AssertionError] = []
@@ -1714,19 +1905,22 @@ def _observe_money_bookings(
     orig_mark = SpannerSettleOutbox.mark
     orig_mark_done_tx = storage_gcp_settle_outbox._mark_done_tx
     orig_repair_delivery = SpannerGenerations._repair_durable_delivery
-    active_shard_counts: ContextVar[tuple[Any, list[tuple[str, int]]] | None] = ContextVar(
-        "async_v1_leased_shard_counts", default=None,
-    )
-    active_apply_before: ContextVar[dt.datetime | None] = ContextVar("async_v1_apply_before", default=None)
-    active_housekeeping_before: ContextVar[dt.datetime | None] = ContextVar("async_v1_hk_before", default=None)
-    active_reap_pass: ContextVar[tuple[dt.datetime, tuple[dt.datetime, dt.datetime] | None] | None] = ContextVar(
-        "async_v1_reap_pass", default=None,
-    )
-    active_mark_iso: ContextVar[str | None] = ContextVar("async_v1_mark_iso", default=None)
-    # (op_kind, op_now, fixed_window, open_window_start, clock_fn)
-    active_op: ContextVar[tuple[str, dt.datetime | None, tuple[dt.datetime, dt.datetime] | None, dt.datetime | None, Callable[[], dt.datetime] | None] | None] = ContextVar(
-        "async_v1_active_op", default=None,
-    )
+    orig_handler_enqueue = handler.enqueue
+    # Thread-local (not ContextVar) so copied contexts cannot inherit active operation clocks or scopes.
+    op_tls = threading.local()
+
+    @contextmanager
+    def _tls_attr(name: str, value: Any) -> Iterator[None]:
+        prev = getattr(op_tls, name, _MISSING)
+        setattr(op_tls, name, value)
+        try:
+            yield
+        finally:
+            if prev is _MISSING:
+                delattr(op_tls, name)
+            else:
+                setattr(op_tls, name, prev)
+
     txn_rc_calls: weakref.WeakKeyDictionary[Any, list[_ReleaseCreditCall]] = weakref.WeakKeyDictionary()
     txn_mark_iso: weakref.WeakKeyDictionary[Any, tuple[str, str]] = weakref.WeakKeyDictionary()
     apply_typed_code = inspect.unwrap(orig_apply_typed).__code__
@@ -1763,11 +1957,8 @@ def _observe_money_bookings(
                     unknown_errors.append(err)
                 raise err
             if is_typed:
-                tok = active_apply_before.set(settle_outbox_apply.dt.datetime.now(dt.UTC))
-                try:
+                with _tls_attr("apply_before", settle_outbox_apply.dt.datetime.now(dt.UTC)):
                     return fn(row, *args, **kwargs)
-                finally:
-                    active_apply_before.reset(tok)
             return fn(row, *args, **kwargs)
 
         return _wrapped
@@ -1857,19 +2048,15 @@ def _observe_money_bookings(
     def _wrapped_typed_finalize(*args: Any, **kwargs: Any) -> dict[str, Any]:
         database = args[0] if args else kwargs.get("database")
         tx_now = kwargs.get("now")
-        apply_before = active_apply_before.get()
+        apply_before = getattr(op_tls, "apply_before", None)
         apply_win = (
             (apply_before, settle_outbox_apply.dt.datetime.now(dt.UTC))
             if apply_before is not None
             else None
         )
         utc_before = storage_gcp_authorize.utcnow()
-        op_tok = active_op.set(("typed", tx_now, apply_win, None, None))
-        try:
-            with transaction_owner("typed_finalize"):
-                result = orig_typed_finalize(*args, **kwargs)
-        finally:
-            active_op.reset(op_tok)
+        with _tls_attr("active_op", ("typed", tx_now, apply_win, None, None)):
+            result = orig_typed_finalize(*args, **kwargs)
         utc_after = storage_gcp_authorize.utcnow()
         if (
             target_db is not None
@@ -1889,7 +2076,7 @@ def _observe_money_bookings(
 
     def _wrapped_leased_shard_count(self: Any, key_hash: str) -> int:
         count = orig_leased_shard_count(self, key_hash)
-        slot = active_shard_counts.get()
+        slot = getattr(op_tls, "shard_counts", None)
         if slot is not None and slot[0] is self:
             slot[1].append((key_hash, int(count)))
         return count
@@ -1900,14 +2087,11 @@ def _observe_money_bookings(
         captured: list[tuple[str, int]] = []
         leased_before = storage_gcp.dt.datetime.now(dt.UTC)
         utc_before = storage_gcp_authorize.utcnow()
-        token = active_shard_counts.set((self, captured))
-        op_tok = active_op.set(("leased", None, None, leased_before, lambda: storage_gcp.dt.datetime.now(dt.UTC)))
-        try:
-            with transaction_owner("leased_finalize"):
-                result = orig_leased_finalize(self, *args, **kwargs)
-        finally:
-            active_op.reset(op_tok)
-            active_shard_counts.reset(token)
+        with (
+            _tls_attr("shard_counts", (self, captured)),
+            _tls_attr("active_op", ("leased", None, None, leased_before, lambda: storage_gcp.dt.datetime.now(dt.UTC))),
+        ):
+            result = orig_leased_finalize(self, *args, **kwargs)
         utc_after = storage_gcp_authorize.utcnow()
         matches_store = (
             (target_store is not None and self is target_store)
@@ -1938,16 +2122,12 @@ def _observe_money_bookings(
         tx_res_id = kwargs.get("reservation_id")
         reap_now = kwargs.get("reap_now")
         reap_ts = storage_gcp_authorize._reap_datetime(reap_now)
-        pass_info = active_reap_pass.get()
+        pass_info = getattr(op_tls, "reap_pass", None)
         pass_ts = pass_info[0] if pass_info is not None else None
         pass_win = pass_info[1] if pass_info is not None else None
         utc_before = storage_gcp_authorize.utcnow()
-        op_tok = active_op.set(("reap", reap_ts, pass_win, None, None))
-        try:
-            with transaction_owner("reap_finalize"):
-                result = orig_reap_finalize(*args, **kwargs)
-        finally:
-            active_op.reset(op_tok)
+        with _tls_attr("active_op", ("reap", reap_ts, pass_win, None, None)):
+            result = orig_reap_finalize(*args, **kwargs)
         utc_after = storage_gcp_authorize.utcnow()
         if (
             database is not None
@@ -1988,15 +2168,11 @@ def _observe_money_bookings(
         return int(count)
 
     def _wrapped_mark(self: Any, *args: Any, **kwargs: Any) -> Any:
-        tok = active_mark_iso.set(storage_gcp_settle_outbox._iso_now())
-        try:
-            with transaction_owner("outbox_mark"):
-                return orig_mark(self, *args, **kwargs)
-        finally:
-            active_mark_iso.reset(tok)
+        with _tls_attr("mark_iso", storage_gcp_settle_outbox._iso_now()):
+            return orig_mark(self, *args, **kwargs)
 
     def _wrapped_mark_done_tx(transaction: Any, *args: Any, **kwargs: Any) -> Any:
-        if commits is not None and active_mark_iso.get() is None and getattr(transaction, "db", None) is target_db:
+        if commits is not None and getattr(op_tls, "mark_iso", None) is None and getattr(transaction, "db", None) is target_db:
             iso_before = storage_gcp_settle_outbox._iso_now()
             res = orig_mark_done_tx(transaction, *args, **kwargs)
             iso_after = storage_gcp_settle_outbox._iso_now()
@@ -2008,22 +2184,24 @@ def _observe_money_bookings(
 
     def _wrapped_repair_delivery(self: Any, *args: Any, **kwargs: Any) -> Any:
         rep_before = storage_gcp_generations.dt.datetime.now(dt.UTC)
-        op_tok = active_op.set(("repair", None, None, rep_before, lambda: storage_gcp_generations.dt.datetime.now(dt.UTC)))
+        with _tls_attr("active_op", ("repair", None, None, rep_before, lambda: storage_gcp_generations.dt.datetime.now(dt.UTC))):
+            return orig_repair_delivery(self, *args, **kwargs)
+
+    @functools.wraps(orig_handler_enqueue)
+    def _wrapped_handler_enqueue(*args: Any, **kwargs: Any) -> Any:
+        caller = sys._getframe(1).f_code
+        prev_active = getattr(_ENQUEUE_SCOPE, "active", False)
+        _ENQUEUE_SCOPE.active = caller in _ENQUEUE_CALLERS and not getattr(_ENQUEUE_SCOPE, "suppressed", False)
         try:
-            with transaction_owner("repair_delivery"):
-                return orig_repair_delivery(self, *args, **kwargs)
+            return orig_handler_enqueue(*args, **kwargs)
         finally:
-            active_op.reset(op_tok)
+            _ENQUEUE_SCOPE.active = prev_active
 
     def _wrap_housekeeping(fn: Callable[..., Any]) -> Callable[..., Any]:
         @functools.wraps(fn)
         def _wrapped(*args: Any, **kwargs: Any) -> Any:
-            hk_tok = active_housekeeping_before.set(settle_outbox_drain.dt.datetime.now(dt.UTC))
-            try:
-                with _booking_actor("worker"):
-                    return fn(*args, **kwargs)
-            finally:
-                active_housekeeping_before.reset(hk_tok)
+            with _tls_attr("housekeeping_before", settle_outbox_drain.dt.datetime.now(dt.UTC)), _booking_actor("worker"):
+                return fn(*args, **kwargs)
 
         return _wrapped
 
@@ -2031,28 +2209,25 @@ def _observe_money_bookings(
         @functools.wraps(fn)
         def _wrapped(*args: Any, **kwargs: Any) -> Any:
             supplied = kwargs.get("now")
-            tok = None
-            if supplied is not None and active_reap_pass.get() is None:
+            pass_ctx: Any = nullcontext()
+            if supplied is not None and getattr(op_tls, "reap_pass", None) is None:
                 pass_ts = storage_gcp_authorize._reap_datetime(supplied)
-                hk_before = active_housekeeping_before.get()
+                hk_before = getattr(op_tls, "housekeeping_before", None)
                 hk_win = (hk_before, settle_outbox_drain.dt.datetime.now(dt.UTC)) if hk_before is not None else None
-                tok = active_reap_pass.set((pass_ts, hk_win))
-            try:
-                with _booking_actor("worker"):
-                    return fn(*args, **kwargs)
-            finally:
-                if tok is not None:
-                    active_reap_pass.reset(tok)
-
-        return _wrapped
-
-    def _wrap_owner(owner_tag: str, fn: Callable[..., Any]) -> Callable[..., Any]:
-        @functools.wraps(fn)
-        def _wrapped(*args: Any, **kwargs: Any) -> Any:
-            with transaction_owner(owner_tag):
+                pass_ctx = _tls_attr("reap_pass", (pass_ts, hk_win))
+            with pass_ctx, _booking_actor("worker"):
                 return fn(*args, **kwargs)
 
         return _wrapped
+
+    def _resolve_owner(fn: Any, transaction_tag: str | None) -> str | None:
+        inner = inspect.unwrap(fn)
+        code = getattr(inner, "__code__", None)
+        if code is _ENQUEUE_TXN_CODE or transaction_tag in _HANDLER_ENQUEUE_TAGS:
+            if not getattr(_ENQUEUE_SCOPE, "active", False):
+                return None
+            return transaction_tag or "async_settle_enqueue"
+        return _CALLBACK_OWNERS.get(code) if isinstance(code, CodeType) else None
 
     def _make_commit_observer(out_commits: list[_ObservedCommit]) -> Callable[[FakeCommit], None]:
         guard_statuses = set(storage_gcp_settle_outbox.GUARD_STATUSES)
@@ -2103,11 +2278,14 @@ def _observe_money_bookings(
                 return any(r.get("status") in guard_statuses for (a, _ik), r in post_ob.items() if a == aid)
 
             done_outbox: dict[tuple[str, str], Any] = {}
+            enqueued_outbox: dict[tuple[str, str], dict[str, Any]] = {}
             for ob_k in outbox_keys:
                 row = post_ob.get(ob_k)
                 prev_status = pre_ob.get(ob_k, {}).get("status")
                 if row is not None and row.get("status") == "done" and prev_status != "done":
                     done_outbox[ob_k] = row.get("terminal_at")
+                if event.owner in _HANDLER_ENQUEUE_OWNERS and ob_k not in pre_ob and row is not None:
+                    enqueued_outbox[ob_k] = dict(row)
             auth_changes: dict[str, tuple[Any, Any, bool, bool]] = {}
             for a_k in auth_keys:
                 row = post_auth_tbl.get(a_k)
@@ -2140,12 +2318,21 @@ def _observe_money_bookings(
 
             credit_pre: dict[tuple[str, int], dict[str, Any]] = {}
             credit_post: dict[tuple[str, int], dict[str, Any]] = {}
-            for (tbl, pk), row in pre_typed.items():
-                if tbl == CREDIT_BALANCE_TABLE:
-                    credit_pre[(str(pk[0]), int(pk[1]))] = _copy_credit_fields(row)
-            for (tbl, pk), row in post_typed.items():
-                if tbl == CREDIT_BALANCE_TABLE:
-                    credit_post[(str(pk[0]), int(pk[1]))] = _copy_credit_fields(row)
+            payment_claims_pre: dict[tuple[str, str], dict[str, Any]] = {}
+            payment_claims_post: dict[tuple[str, str], dict[str, Any]] = {}
+            key_pre: dict[tuple[str, int], dict[str, Any]] = {}
+            key_post: dict[tuple[str, int], dict[str, Any]] = {}
+            for src_typed, dst_cr, dst_cl, dst_key in (
+                (pre_typed, credit_pre, payment_claims_pre, key_pre),
+                (post_typed, credit_post, payment_claims_post, key_post),
+            ):
+                for (tbl, pk), row in src_typed.items():
+                    if tbl == CREDIT_BALANCE_TABLE:
+                        dst_cr[(str(pk[0]), int(pk[1]))] = _copy_credit_fields(row)
+                    elif tbl == _TRUST_EVENT_TABLE and row.get("kind") == "payment":
+                        dst_cl[(str(pk[0]), str(pk[1]))] = {col: row.get(col) for col in _CLAIM_COLS}
+                    elif tbl == KEY_LIMIT_TABLE:
+                        dst_key[(str(pk[0]), int(pk[1]))] = {col: row.get(col) for col in _KEY_SNAPSHOT_COLS}
             credit_ua_lists: dict[tuple[str, int], list[Any]] = {}
             ws_ua_lists: dict[str, list[Any]] = {}
             for tbl, pk, ts_val in event.updated_at_writes:
@@ -2166,19 +2353,20 @@ def _observe_money_bookings(
                 ws_pre[w_k] = (int(ent_pre.version), getattr(ent_pre, "updated_at", None)) if ent_pre is not None else None
                 ws_post[w_k] = (int(ent_post.version), getattr(ent_post, "updated_at", None)) if ent_post is not None else None
             if not (
-                done_outbox or auth_changes or res_changes or gen_written
-                or credit_pre or credit_post or ws_written
+                done_outbox or enqueued_outbox or auth_changes or res_changes or gen_written
+                or credit_pre or credit_post or payment_claims_pre or payment_claims_post
+                or key_pre or key_post or ws_written
                 or credit_updated_at_written or ws_updated_at_written or rc_calls
             ):
                 return
-            iso_start = active_mark_iso.get()
+            iso_start = getattr(op_tls, "mark_iso", None) if event.owner == "outbox_mark" else None
             done_iso_window = (
                 (iso_start, storage_gcp_settle_outbox._iso_now())
                 if iso_start is not None
-                else tx_iso
+                else (tx_iso if event.owner is not None else None)
             )
-            op_info = active_op.get()
-            if op_info is None:
+            op_info = getattr(op_tls, "active_op", None) if event.owner is not None else None
+            if op_info is None or _OWNER_TO_OP_KIND.get(event.owner or "") != op_info[0]:
                 op_kind, op_now, op_win = None, None, None
             else:
                 op_kind, op_now, fixed_win, open_start, clock_fn = op_info
@@ -2186,10 +2374,12 @@ def _observe_money_bookings(
             with lock:
                 out_commits.append(_ObservedCommit(
                     seq=event.seq, owner=event.owner,
-                    done_outbox=done_outbox, done_iso_window=done_iso_window,
+                    done_outbox=done_outbox, enqueued_outbox=enqueued_outbox, done_iso_window=done_iso_window,
                     auth_changes=auth_changes, res_changes=res_changes,
                     gen_written=gen_written,
                     credit_pre=credit_pre, credit_post=credit_post,
+                    payment_claims_pre=payment_claims_pre, payment_claims_post=payment_claims_post,
+                    key_pre=key_pre, key_post=key_post,
                     credit_updated_at_written=credit_updated_at_written,
                     ws_pre=ws_pre, ws_post=ws_post,
                     ws_entity_written=frozenset(ws_written),
@@ -2212,21 +2402,6 @@ def _observe_money_bookings(
         (settle_outbox_drain, "apply_frozen_settle"),
         (settle_outbox_apply, "_apply_typed"),
     )
-    owner_points: tuple[tuple[Any, str, str], ...] = (
-        (storage_gcp_authorize, "settle_atomic", "settle_atomic"),
-        (SpannerGenerations, "add", "generation_add"),
-        (SpannerGenerations, "record_prepaid", "generation_record_prepaid"),
-        (SpannerGenerations, "post_commit_analytics", "post_commit_analytics"),
-        (SpannerSettleOutbox, "enqueue", "outbox_enqueue"),
-        (SpannerSettleOutbox, "_claim_one", "outbox_claim"),
-        (SpannerSettleOutbox, "release_claim", "outbox_release_claim"),
-        (SpannerSettleOutbox, "park", "outbox_park"),
-        (SpannerSettleOutbox, "attach_auto_refill", "outbox_attach_refill"),
-        (SpannerSettleOutbox, "_claim_auto_refill_one", "outbox_claim_refill"),
-        (SpannerSettleOutbox, "resolve_auto_refill", "outbox_resolve_refill"),
-        (storage_gcp_async_settle, "enqueue", "async_settle_enqueue"),
-        (SpannerStore, "extend_reservation_expiry", "extend_reservation_expiry"),
-    )
     with ExitStack() as stack:
         stack.enter_context(_patch_attr(storage_gcp_authorize, "typed_finalize_atomic", _wrapped_typed_finalize))
         stack.enter_context(_patch_attr(SpannerStore, "typed_finalize_leased_result", _wrapped_leased_finalize))
@@ -2238,8 +2413,9 @@ def _observe_money_bookings(
         stack.enter_context(_patch_attr(SpannerSettleOutbox, "mark", _wrapped_mark))
         stack.enter_context(_patch_attr(storage_gcp_settle_outbox, "_mark_done_tx", _wrapped_mark_done_tx))
         stack.enter_context(_patch_attr(SpannerGenerations, "_repair_durable_delivery", _wrapped_repair_delivery))
-        for owner, attr, owner_tag in owner_points:
-            stack.enter_context(_patch_attr(owner, attr, _wrap_owner(owner_tag, getattr(owner, attr))))
+        stack.enter_context(_patch_attr(handler, "enqueue", _wrapped_handler_enqueue))
+        if target_db is not None and hasattr(target_db, "transaction_owners"):
+            stack.enter_context(target_db.transaction_owners(_resolve_owner))
         if commits is not None and target_db is not None and hasattr(target_db, "observe_commits"):
             stack.enter_context(target_db.observe_commits(_make_commit_observer(commits)))
         for owner, attr in apply_points:
@@ -2357,6 +2533,7 @@ def _record_handle_call(
     _verify_credit_updated_at(
         db, res_id=res_id, pre_credit_rows=pre_credit_rows,
         case_id=case_id, commits=commit_events, pre_workspace_row=pre_workspace_row,
+        pre_payment_claims=pre_payment_claims,
     )
     auth_record = _extract_authorization(db, auth_id, expected_gateway_request_id=pre_gateway_request_id)
     is_leased = auth_record is not None and auth_record.get("fastpath_envelope") is not None
@@ -2401,6 +2578,7 @@ def _record_handle_call(
         pre_key_windows=pre_key_windows, expect_key_booking=expect_key_booking,
         leased_shard_count=observed_leased_shard_count,
         expected_window_floors=booking_floors,
+        commits=commit_events,
     )
     auth_settled = auth_record is not None and auth_record.get("settled") is True
     res_settled = res_row is not None and res_row.get("settled") is True
@@ -2541,8 +2719,21 @@ def _record_handle_call(
     ):
         if v:
             record[k] = v
+    extracted_outbox = _extract_outbox_row(outbox_row)
+    enqueued_outbox_row: dict[str, Any] | None = None
+    if auth_id is not None:
+        raw_enqueued = [
+            ev.enqueued_outbox[(auth_id, kind)] for ev in commit_events if (auth_id, kind) in ev.enqueued_outbox
+        ]
+        assert len(raw_enqueued) <= 1, (case_id, "multiple handler-owned enqueue inserts observed", len(raw_enqueued))
+        if raw_enqueued:
+            candidate_enqueued = _extract_outbox_row(raw_enqueued[0])
+            if _canonical_json(candidate_enqueued) != _canonical_json(extracted_outbox):
+                enqueued_outbox_row = candidate_enqueued
     for k, v in (
-        ("memory_intent", _extract_memory_intent(mem_row)), ("outbox_row", _extract_outbox_row(outbox_row)),
+        ("memory_intent", _extract_memory_intent(mem_row)),
+        ("outbox_row", extracted_outbox),
+        ("enqueued_outbox_row", enqueued_outbox_row),
         ("authorization", auth_record), ("reservation", res_record),
         ("generation", _extract_generation(db)), ("catalog_lifecycle", catalog_lifecycle),
     ):
@@ -2772,19 +2963,56 @@ def _raiser(exc: Exception) -> Any:
 
 
 @contextmanager
-def _fail_txn_execute_sql(db: Any, predicate: Callable[[str], bool], message: str) -> Iterator[None]:
-    """Raise StoreUnavailable when fake transaction execute_sql matches `predicate` on `db`."""
+def _fail_txn_method(
+    db: Any,
+    method: Literal["execute_sql", "execute_update"],
+    predicate: Callable[[str], bool],
+    message: str,
+    *,
+    params_predicate: Callable[[Mapping[str, Any]], bool] | None = None,
+) -> Iterator[None]:
+    """Raise StoreUnavailable when a fake transaction SQL or DML call matches predicates on `db`."""
     from tests.fakes.spanner import _FakeTransaction
 
-    orig_execute_sql = _FakeTransaction.execute_sql
+    orig = getattr(_FakeTransaction, method)
 
     def _wrapped(self: Any, sql: str, *args: Any, **kwargs: Any) -> Any:
-        if self.db is db and predicate(sql):
+        params = kwargs.get("params") or {}
+        if self.db is db and predicate(sql) and (params_predicate is None or params_predicate(params)):
             raise StoreUnavailable(message)
-        return orig_execute_sql(self, sql, *args, **kwargs)
+        return orig(self, sql, *args, **kwargs)
 
-    with _patch_attr(_FakeTransaction, "execute_sql", _wrapped):
+    with _patch_attr(_FakeTransaction, method, _wrapped):
         yield
+
+
+def _fail_txn_execute_sql(
+    db: Any,
+    predicate: Callable[[str], bool],
+    message: str,
+    *,
+    params_predicate: Callable[[Mapping[str, Any]], bool] | None = None,
+) -> Any:
+    """Raise StoreUnavailable when fake transaction execute_sql matches predicates on `db`."""
+    return _fail_txn_method(db, "execute_sql", predicate, message, params_predicate=params_predicate)
+
+
+def _fail_txn_execute_update(
+    db: Any,
+    predicate: Callable[[str], bool],
+    message: str,
+    *,
+    params_predicate: Callable[[Mapping[str, Any]], bool] | None = None,
+) -> Any:
+    """Raise StoreUnavailable when fake transaction execute_update matches predicates on `db`."""
+    return _fail_txn_method(db, "execute_update", predicate, message, params_predicate=params_predicate)
+
+
+def _is_principal_recovery_debit_update(sql: str) -> bool:
+    return (
+        sql.startswith("UPDATE tr_credit_balance SET total_credits=total_credits-@amount ")
+        and "WHERE workspace_id=@ws AND shard=@shard" in sql
+    )
 
 
 def _is_unrecovered_payment_select(sql: str) -> bool:
@@ -2882,6 +3110,9 @@ def _record_leased_disposition_fault(fault_id: str, ctx: _FaultContext) -> dict[
         "finish_leased_settle_won_refund_parks",
         "finish_leased_settle_closed_refund_finalizes",
         "finish_leased_frontdoor_failed_parks_pending_row",
+        "finish_leased_frontdoor_recorded_parks_pending_row",
+        "finish_leased_frontdoor_recorded_past_3h_errors",
+        "finish_leased_frontdoor_recorded_no_outbox_row",
         "finish_leased_typed_finalize_unavailable",
         "finish_leased_paid_settle_finalizes",
         "finish_leased_paid_settle_sharded_finalizes",
@@ -3008,9 +3239,11 @@ def _record_leased_disposition_fault(fault_id: str, ctx: _FaultContext) -> dict[
                 heartbeat_hash="hb-corpus-v1-seq1", stream=True, grace_seconds=60, now=now_dt,
             )
             assert hb.accepted is True and hb.running_micro == 70, hb
-        with _swap_store(store):
-            r_acc, e_acc = _setup_invoke(leased_raw, kind=leased_kind, runtime=rt, settings=stg, now=async_v1.NOW)
-        assert e_acc is None and r_acc is not None and r_acc.status_code == 202, (fault_id, r_acc, e_acc)
+        skip_outbox_accept = fault_id == "finish_leased_frontdoor_recorded_no_outbox_row"
+        if not skip_outbox_accept:
+            with _swap_store(store):
+                r_acc, e_acc = _setup_invoke(leased_raw, kind=leased_kind, runtime=rt, settings=stg, now=async_v1.NOW)
+            assert e_acc is None and r_acc is not None and r_acc.status_code == 202, (fault_id, r_acc, e_acc)
         if finalize_reap_in_setup:
             reap_fd = _make_front_door_client({"Status": "won", "Kind": "reap", "Charge": 70})
             with (
@@ -3043,9 +3276,13 @@ def _record_leased_disposition_fault(fault_id: str, ctx: _FaultContext) -> dict[
             "finish_leased_undecided_at_60s_parks": 60,
             "finish_leased_undecided_at_3h_boundary": 10_800,
             "finish_leased_undecided_past_3h_errors": 10_801,
+            "finish_leased_frontdoor_recorded_past_3h_errors": 10_801,
         }
         target_now = async_v1.NOW + leased_age_offsets.get(fault_id, 0)
         pinned_apply_dt = _pinned_dt_module(dt.datetime.fromtimestamp(target_now, dt.UTC))
+        recorded_fd_answer: dict[str, Any] = {
+            "Status": "recorded", "Kind": "", "Charge": 0, "Outcome": "", "Cost": 0, "CostKnown": False,
+        }
         leased_fd_answers: dict[str, dict[str, Any]] = {
             "finish_leased_undecided_at_60s_parks": {
                 "Status": "failed", "Kind": "", "Charge": 0, "Outcome": "", "Cost": 0, "CostKnown": False,
@@ -3053,6 +3290,9 @@ def _record_leased_disposition_fault(fault_id: str, ctx: _FaultContext) -> dict[
             "finish_leased_frontdoor_failed_parks_pending_row": {
                 "Status": "failed", "Kind": "", "Charge": 0, "Outcome": "", "Cost": 0, "CostKnown": False,
             },
+            "finish_leased_frontdoor_recorded_parks_pending_row": dict(recorded_fd_answer),
+            "finish_leased_frontdoor_recorded_past_3h_errors": dict(recorded_fd_answer),
+            "finish_leased_frontdoor_recorded_no_outbox_row": dict(recorded_fd_answer),
             "finish_leased_typed_finalize_unavailable": {
                 "Status": "won", "Kind": "settle", "Charge": 75, "Outcome": "", "Cost": 0, "CostKnown": False,
             },
@@ -3386,6 +3626,45 @@ def _record_credit_and_debt_fault(fault_id: str, ctx: _FaultContext) -> dict[str
             assert db.rows[("workspace", async_v1.WORKSPACE_ID)].updated_at == now_dt
         return rec
     if fault_id in (
+        "finish_credit_independent_checkout_topup_during_lookup",
+        "finish_credit_independent_operator_grant_during_lookup",
+    ):
+        is_topup = fault_id == "finish_credit_independent_checkout_topup_during_lookup"
+        credit_case = async_v1.build_case(
+            raw_usage={"input_tokens": 100, "output_tokens": 50},
+            observed={},
+            mode="sync",
+            tag=f"fault_replay:{fault_id.removeprefix('finish_')}",
+        )
+        rt, stg = credit_case.handler_runtime(), credit_case.handler_settings()
+        now_dt = dt.datetime.fromtimestamp(async_v1.NOW, dt.UTC)
+        store, db, _ = _async_v1_test_helpers.seed_open_reservation_for_case(
+            credit_case, runtime=rt, settings=stg, initial_credits=150,
+        )
+        assert db.reservations[async_v1.RESERVATION_ID]["credit_reserved_micro"] == 75
+        assert db.typed[CREDIT_BALANCE_TABLE][(async_v1.WORKSPACE_ID, 0)]["total_credits"] == 150
+        credit_runs = [0]
+
+        def _credit_during_lookup() -> None:
+            with _patch_attr(type(store), "_alert_unrecovered_principal", lambda *_a, **_kw: None):
+                if is_topup:
+                    assert store.credit_workspace_typed_direct(
+                        async_v1.WORKSPACE_ID, 10, "evt_topup_lookup_corpus_v1",
+                        provenance=storage_models.CreditProvenance("checkout", "stripe", "pi_topup_lookup_v1", now_dt),
+                        payment_amount_microdollars=10, currency="usd",
+                    ) is True
+                else:
+                    assert store.credit_workspace_typed_direct(
+                        async_v1.WORKSPACE_ID, 10, "evt_grant_lookup_corpus_v1",
+                        provenance=storage_models.CreditProvenance("grant", "operator", None, now_dt),
+                    ) is True
+            credit_runs[0] += 1
+
+        with _interleave_outbox_lookup(after_miss=1, post_insert=_credit_during_lookup) as credit_trace:
+            rec = ctx.record(credit_case.wire_bytes(), rt, stg, store, db, synchronous=True)
+        assert credit_runs[0] == 1 and credit_trace.inserted_after_lookup == 1, credit_trace
+        return rec
+    if fault_id in (
         "finish_credit_overrun_three_shard_exact_zero_sum",
         "finish_credit_refund_multi_shard_partial_repay",
         "finish_credit_under_hold_multi_shard_stays_in_debt",
@@ -3536,6 +3815,133 @@ def _record_credit_and_debt_fault(fault_id: str, ctx: _FaultContext) -> dict[str
         assert db.gateway_authorizations[async_v1.AUTH_ID]["terminal_at"] is None
         assert db.reservations[async_v1.RESERVATION_ID]["terminal_at"] is None
         return rec
+    if fault_id in (
+        "finish_sync_settle_overrun_exact_zero_headroom_debt_read_unavailable",
+        "finish_credit_overrun_already_marked_debt_read_unavailable",
+    ):
+        is_marked = fault_id == "finish_credit_overrun_already_marked_debt_read_unavailable"
+        overrun_case = async_v1.build_case(
+            raw_usage={"input_tokens": 100, "output_tokens": 50},
+            observed={},
+            mode="sync",
+            authorization_requirement=async_v1.AuthorizationRequirement(hold_relation="over"),
+            tag=f"fault_replay:{fault_id.removeprefix('finish_')}",
+        )
+        rt, stg = overrun_case.handler_runtime(), overrun_case.handler_settings()
+        now_dt = dt.datetime.fromtimestamp(async_v1.NOW, dt.UTC)
+        store, db, claims = _async_v1_test_helpers.seed_open_reservation_for_case(
+            overrun_case, runtime=rt, settings=stg, initial_credits=174 if is_marked else 75,
+        )
+        if is_marked:
+            cand = handler.parse(overrun_case.wire_bytes()).snapshot.candidates[0]
+            with _swap_store(store), _pinned_wall_time(async_v1.NOW):
+                out_s, auth_s = store.authorize_gateway_typed(
+                    workspace_id=async_v1.WORKSPACE_ID, key_hash=claims.key_id,
+                    authorization_id="auth-setup-already-marked-0", estimate=100, has_credit_candidate=True,
+                    reservation_usage_type="Credits", model_id=cand.model_id, provider=cand.provider,
+                    requested_model_id=cand.model_id, candidate_model_ids=[cand.model_id],
+                    region=claims.journal_region, endpoint_id=cand.endpoint_id,
+                    candidate_endpoint_ids=[cand.endpoint_id], idempotency_key=None, idempotency_fingerprint=None,
+                    app_id=None, tags=None, expires_at="2099-01-01T00:00:00Z", created_at=now_dt,
+                )
+                assert out_s == "accepted" and auth_s is not None and auth_s.credit_reservation_id is not None
+                settled_s = replace(auth_s)
+                settled_s.record_finalization(
+                    success=True, actual_microdollars=101, selected_usage_type=UsageType.CREDITS, generation=None,
+                )
+                fin = store.typed_finalize_gateway(
+                    reservation_id=auth_s.credit_reservation_id, authorization_id=auth_s.id,
+                    success=True, actual_micro=101, settled_usage_type="Credits", now=now_dt,
+                    authorization=settled_s, auth_body_settled=json.dumps(asdict(settled_s), sort_keys=True, default=str),
+                    generation_writes=[], generation=None,
+                )
+                assert fin["outcome"] == storage_gcp_authorize.SettleOutcome.SETTLED, fin
+            assert not db.generation_records
+        cr0 = db.typed[CREDIT_BALANCE_TABLE][(async_v1.WORKSPACE_ID, 0)]
+        assert cr0["reserved"] == 74 and db.reservations[async_v1.RESERVATION_ID]["credit_reserved_micro"] == 74
+        if is_marked:
+            assert cr0["total_credits"] == 174 and cr0["total_usage"] == 101 and cr0.get("in_debt") is True, cr0
+        else:
+            assert cr0["total_credits"] == 75 and cr0["total_usage"] == 0 and not cr0.get("in_debt"), cr0
+        with _fail_txn_execute_sql(
+            db,
+            lambda sql: sql == storage_gcp_credit_debt._READ_ROWS_SQL,
+            "all-credit-shards read unavailable",
+        ):
+            return ctx.record(overrun_case.wire_bytes(), rt, stg, store, db, synchronous=True)
+    if fault_id == "finish_credit_refund_unmarked_debt_read_and_debit_unavailable":
+        refund_case = async_v1.build_case(
+            raw_usage={"input_tokens": 0, "output_tokens": 0},
+            observed={},
+            kind="refund",
+            mode="sync",
+            tag="fault_replay:credit_refund_unmarked_debt_read_and_debit_unavailable",
+        )
+        rt, stg = refund_case.handler_runtime(), refund_case.handler_settings()
+        store, db, _ = _async_v1_test_helpers.seed_open_reservation_for_case(
+            refund_case, runtime=rt, settings=stg, initial_credits=100, estimate_override=1,
+        )
+        cr0 = db.typed[CREDIT_BALANCE_TABLE][(async_v1.WORKSPACE_ID, 0)]
+        assert cr0["total_credits"] == 100 and cr0["reserved"] == 1 and not cr0.get("in_debt"), cr0
+        assert not db.typed.get(_TRUST_EVENT_TABLE)
+        with (
+            _fail_txn_execute_sql(
+                db,
+                lambda sql: sql == storage_gcp_credit_debt._READ_ROWS_SQL,
+                "all-credit-shards read unavailable",
+            ),
+            _fail_txn_execute_update(
+                db,
+                _is_principal_recovery_debit_update,
+                "principal recovery debit unavailable",
+            ),
+        ):
+            return ctx.record(refund_case.wire_bytes(), rt, stg, store, db, kind="refund", synchronous=True)
+    if fault_id == "finish_sync_settle_speculative_zero_key_hold_current_windows_sequential_unavailable":
+        spec_case = async_v1.build_case(
+            raw_usage={"input_tokens": 100, "output_tokens": 50},
+            observed={},
+            mode="sync",
+            tag="fault_replay:sync_settle_speculative_zero_key_hold_current_windows",
+        )
+        rt, stg = spec_case.handler_runtime(), spec_case.handler_settings()
+        now_dt = dt.datetime.fromtimestamp(async_v1.NOW, dt.UTC)
+        cand = handler.parse(spec_case.wire_bytes()).snapshot.candidates[0]
+        store, db, claims = _async_v1_test_helpers.seed_open_reservation_for_case(
+            spec_case, runtime=rt, settings=stg, initial_credits=1000,
+            key_limit_microdollars=None, skip_key_limit=True,
+        )
+        with _swap_store(store), _pinned_wall_time(async_v1.NOW):
+            out_s, auth_s = store.authorize_gateway_typed(
+                workspace_id=async_v1.WORKSPACE_ID, key_hash=claims.key_id,
+                authorization_id="auth-setup-current-win-0", estimate=1, has_credit_candidate=True,
+                reservation_usage_type="Credits", model_id=cand.model_id, provider=cand.provider,
+                requested_model_id=cand.model_id, candidate_model_ids=[cand.model_id],
+                region=claims.journal_region, endpoint_id=cand.endpoint_id,
+                candidate_endpoint_ids=[cand.endpoint_id], idempotency_key=None, idempotency_fingerprint=None,
+                app_id=None, tags=None, expires_at="2099-01-01T00:00:00Z", created_at=now_dt,
+                skip_key_limit=True,
+            )
+            assert out_s == "accepted" and auth_s is not None and auth_s.credit_reservation_id is not None
+            settled_s = replace(auth_s)
+            settled_s.record_finalization(
+                success=True, actual_microdollars=1, selected_usage_type=UsageType.CREDITS, generation=None,
+            )
+            fin = store.typed_finalize_gateway(
+                reservation_id=auth_s.credit_reservation_id, authorization_id=auth_s.id,
+                success=True, actual_micro=1, settled_usage_type="Credits", now=now_dt,
+                authorization=settled_s, auth_body_settled=json.dumps(asdict(settled_s), sort_keys=True, default=str),
+                generation_writes=[], generation=None,
+            )
+            assert fin["outcome"] == storage_gcp_authorize.SettleOutcome.SETTLED, fin
+        assert not db.generation_records
+        floors = spend_windows.window_floors(now_dt)
+        kr0 = db.typed[KEY_LIMIT_TABLE][(claims.key_id, 0)]
+        res_before = db.reservations[async_v1.RESERVATION_ID]
+        assert res_before["credit_reserved_micro"] == 75 and res_before["key_reserved_micro"] == 0, res_before
+        assert kr0["usage"] == 1 and kr0["day_start"] == floors["daily"], kr0
+        with _fail_txn_execute_sql(db, _is_release_credit_update, "sequential credit release unavailable"):
+            return ctx.record(spec_case.wire_bytes(), rt, stg, store, db, synchronous=True)
     if fault_id == "finish_credit_under_hold_payment_claim_after_dispute_won_restore":
         case = async_v1.build_case(
             raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, mode="sync",
@@ -3619,6 +4025,7 @@ def _record_credit_and_debt_fault(fault_id: str, ctx: _FaultContext) -> dict[str
                 db,
                 lambda sql: sql == "SELECT 1 FROM tr_key_limit WHERE key_hash=@kh AND shard=@shard",
                 "key limit existence read unavailable",
+                params_predicate=lambda params: type(params.get("shard")) is int and params["shard"] == 6,
             )
             if is_exists_fault
             else nullcontext()

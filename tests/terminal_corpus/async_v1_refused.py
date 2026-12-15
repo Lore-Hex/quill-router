@@ -2307,6 +2307,16 @@ REPLAY_STORAGE_FAULTS: tuple[ReplayStorageFault, ...] = (
         "Same payment-claim recovery setup with a 1-microdollar adverse refund where an unrelated record_workspace_abuse_and_demote runs after the first synchronous outbox lookup miss: the unowned demotion commit updates the input state to [abuse, principal_recovery] at epoch 2, then synchronous 75-microdollar settle recovers 1 microdollar, preserves abuse pause at pause_epoch=3 with workspace billing_paused=True, and answers 200 settled.",
     ),
     ReplayStorageFault(
+        "finish_credit_independent_checkout_topup_during_lookup",
+        "settle_outbox_apply._apply_typed",
+        "Ordinary synchronous 100/50 settle with a 75-microdollar reservation and initial credit balance 150 where an independent credit_workspace_typed_direct checkout top-up of 10 runs after the first synchronous outbox lookup miss: the unowned commit advances balance to 160 and adds its payment claim before settlement, so synchronous settle conserves across its owned commit and answers 200 at charge 75.",
+    ),
+    ReplayStorageFault(
+        "finish_credit_independent_operator_grant_during_lookup",
+        "settle_outbox_apply._apply_typed",
+        "Ordinary synchronous 100/50 settle with a 75-microdollar reservation and initial credit balance 150 where an independent credit_workspace_typed_direct operator grant of 10 runs after the first synchronous outbox lookup miss: the unowned commit advances balance to 160 with no payment claim before settlement, so synchronous settle conserves across its owned commit and answers 200 at charge 75.",
+    ),
+    ReplayStorageFault(
         "finish_credit_under_hold_payment_claim_recovery_keeps_doc_pause",
         "settle_outbox_apply._apply_typed",
         "Same payment-claim recovery setup with a 1-microdollar adverse refund followed by update_workspace(billing_paused=True): synchronous 75-microdollar settle recovers 1 microdollar, clears replicated shard causes to [] at pause_epoch=2 while preserving document-only migration pause with workspace billing_paused=True, and answers 200 settled.",
@@ -2392,6 +2402,26 @@ REPLAY_STORAGE_FAULTS: tuple[ReplayStorageFault, ...] = (
         "Same 74-to-75 overrun with pending refund sibling and ample remaining balance when the all-credit-shards SELECT is unavailable: headroom stays positive so cover_or_mark is skipped, answering 200 at charge 75.",
     ),
     ReplayStorageFault(
+        "finish_sync_settle_overrun_exact_zero_headroom_debt_read_unavailable",
+        "settle_outbox_apply._apply_typed",
+        "Synchronous 74-to-75 settle overrun on an unmarked workspace with initial credits 75 (exact-zero remaining headroom) when the all-credit-shards SELECT is unavailable: headroom is 0 so cover_or_mark is skipped, answering 200 at charge 75.",
+    ),
+    ReplayStorageFault(
+        "finish_credit_overrun_already_marked_debt_read_unavailable",
+        "settle_outbox_apply._apply_typed",
+        "Synchronous 74-to-75 settle overrun with initial credits 174 after a prior typed settlement (hold 100, actual 101) leaves the workspace already marked in_debt=True (total_usage 101, reserved 74) when the all-credit-shards SELECT is unavailable: cover_or_mark is skipped because marked is True, answering 200 at charge 75.",
+    ),
+    ReplayStorageFault(
+        "finish_credit_refund_unmarked_debt_read_and_debit_unavailable",
+        "settle_outbox_apply._apply_typed",
+        "Ordinary synchronous refund releasing a 1-microdollar hold on an unmarked workspace (initial credits 100, no payment claims) when both the all-credit-shards SELECT and the principal recovery debit UPDATE are unavailable: take_inflow and the zero-amount debit are both skipped, answering 200 at charge 0.",
+    ),
+    ReplayStorageFault(
+        "finish_sync_settle_speculative_zero_key_hold_current_windows_sequential_unavailable",
+        "settle_outbox_apply._apply_typed",
+        "Uncapped skip_key_limit=True synchronous 75-microdollar settle (credit hold 75, zero key hold) after an earlier 1-microdollar typed settlement established current key windows, with the sequential release_credit RETURNING update unavailable: the speculative batch succeeds and advances key usage from 1 to 76, answering 200 at charge 75.",
+    ),
+    ReplayStorageFault(
         "finish_leased_settle_missing_shard_falls_back_to_shard_zero",
         "settle_outbox_apply._apply_leased",
         "Paid leased settle whose warmed LeasedKeyUsageShardCache holds stale count 16 (selecting shard 6) after reshard_key_usage shrinks the key to 1 shard (removing shard 6 and keeping shard 0 with current windows): _release_key_or_skip_deleted falls back to shard 0 and books usage 75 once.",
@@ -2414,7 +2444,7 @@ REPLAY_STORAGE_FAULTS: tuple[ReplayStorageFault, ...] = (
     ReplayStorageFault(
         "finish_ordinary_refund_skip_key_limit_missing_shard_exists_read_unavailable",
         "settle_outbox_apply._apply_typed",
-        "Same skip_key_limit=True zero-hold refund on deleted key shard 6 when key_limit_exists SELECT is unavailable: the transaction rolls back with nothing booked and answers 503 finish_unconfirmed.",
+        "Same skip_key_limit=True zero-hold refund on deleted key shard 6 when key_limit_exists SELECT is unavailable specifically for bound shard 6: the transaction rolls back with nothing booked and answers 503 finish_unconfirmed.",
     ),
     ReplayStorageFault(
         "finish_worker_books_across_midnight_during_lookup",
@@ -2575,6 +2605,21 @@ REPLAY_STORAGE_FAULTS: tuple[ReplayStorageFault, ...] = (
         "finish_leased_frontdoor_failed_parks_pending_row",
         "settle_outbox_apply._apply_leased",
         "Overlap-authorized leased async-v1 75-microdollar pending settle intent retried synchronously when the front door answers failed parks the outbox row pending at attempts=0 with last_error='fast path undecided', no booking, and 503 finish_unconfirmed.",
+    ),
+    ReplayStorageFault(
+        "finish_leased_frontdoor_recorded_parks_pending_row",
+        "settle_outbox_apply._apply_leased",
+        "Overlap-authorized leased async-v1 75-microdollar pending settle intent retried synchronously when the front door answers recorded returns LeaseRecordedOutcome, parks the outbox row pending at attempts=0 with last_error='fast path undecided', no booking, and 503 lease_recorded.",
+    ),
+    ReplayStorageFault(
+        "finish_leased_frontdoor_recorded_past_3h_errors",
+        "settle_outbox_apply._apply_leased",
+        "Overlap-authorized leased async-v1 75-microdollar pending settle intent aged 10801 seconds (past the 3-hour leased-undecided limit) when the front door answers recorded returns ApplyOutcome.ERROR instead of LeaseRecordedOutcome, increments attempts to 1, and answers 503 finish_unconfirmed.",
+    ),
+    ReplayStorageFault(
+        "finish_leased_frontdoor_recorded_no_outbox_row",
+        "async_settle_handler.finish",
+        "Fresh synchronous overlap-authorized leased async-v1 75-microdollar settle with no prior outbox row when the front door answers recorded leaves the outbox empty (park returns false), logs no pending row, and answers 503 lease_recorded.",
     ),
     ReplayStorageFault(
         "finish_leased_typed_finalize_unavailable",

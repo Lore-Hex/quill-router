@@ -7,9 +7,9 @@ import json
 import re
 import sqlite3
 import threading
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -245,9 +245,9 @@ class FakeCommit:
     pre_state: dict[str, dict[Any, Any]]
     post_state: dict[str, dict[Any, Any]]
     updated_at_writes: tuple[tuple[str, Any, Any], ...]
+    transaction_tag: str | None = None
 
 
-_TRANSACTION_OWNER: ContextVar[str | None] = ContextVar("fake_spanner_transaction_owner", default=None)
 _UPDATE_SET_RE = re.compile(
     r"\bUPDATE\b.*?\bSET\b(.*?)(?:\bWHERE\b|\bTHEN\s+RETURN\b|$)",
     re.IGNORECASE | re.DOTALL,
@@ -258,16 +258,6 @@ _INSERT_COLS_RE = re.compile(
 )
 _UPDATED_AT_ASSIGN_RE = re.compile(r"\bupdated_at\s*=", re.IGNORECASE)
 _UPDATED_AT_COL_RE = re.compile(r"\bupdated_at\b", re.IGNORECASE)
-
-
-@contextmanager
-def transaction_owner(owner: str | None) -> Iterator[None]:
-    """Tag fake transactions and batches opened inside this block with `owner`."""
-    token = _TRANSACTION_OWNER.set(owner)
-    try:
-        yield
-    finally:
-        _TRANSACTION_OWNER.reset(token)
 
 
 def _sql_writes_updated_at(sql: str) -> bool:
@@ -424,6 +414,11 @@ class FakeSpannerDatabase:
         self._global_version = 0
         self._commit_seq = 0
         self._commit_observers: list[Callable[[FakeCommit], None]] = []
+        self._pending_commit_events: deque[
+            tuple[tuple[Callable[[FakeCommit], None], ...], FakeCommit]
+        ] = deque()
+        self._delivering_commits = False
+        self._owner_resolvers: list[Callable[[Any, str | None], str | None]] = []
         # Reentrant: reads take it too (see _holds_commit_lock), and commit-time
         # checks and batch_update re-enter read helpers on the same thread.
         self._commit_lock = threading.RLock()
@@ -470,7 +465,7 @@ class FakeSpannerDatabase:
 
     @contextmanager
     def observe_commits(self, observer: Callable[[FakeCommit], None]) -> Iterator[None]:
-        """Invoke `observer` inside `_commit_lock` for each subsequent non-empty commit."""
+        """Invoke `observer` inside `_commit_lock` for each subsequent non-empty commit in sequence order."""
         with self._commit_lock:
             self._commit_observers.append(observer)
         try:
@@ -478,6 +473,28 @@ class FakeSpannerDatabase:
         finally:
             with self._commit_lock:
                 self._commit_observers.remove(observer)
+
+    @contextmanager
+    def transaction_owners(
+        self, resolver: Callable[[Any, str | None], str | None],
+    ) -> Iterator[None]:
+        """Resolve `owner` at each `run_in_transaction` call from `(fn, transaction_tag)`."""
+        with self._commit_lock:
+            self._owner_resolvers.append(resolver)
+        try:
+            yield
+        finally:
+            with self._commit_lock:
+                self._owner_resolvers.remove(resolver)
+
+    def _resolve_transaction_owner(self, fn: Any, transaction_tag: str | None) -> str | None:
+        with self._commit_lock:
+            resolvers = tuple(self._owner_resolvers)
+        for resolver in reversed(resolvers):
+            owner = resolver(fn, transaction_tag)
+            if owner is not None:
+                return owner
+        return None
 
     def _commit_snapshot_keys(self, writes: Sequence[tuple[Any, ...]]) -> dict[str, set[Any]]:
         outbox_keys: set[tuple[Any, ...]] = set()
@@ -620,6 +637,7 @@ class FakeSpannerDatabase:
         keys: dict[str, set[Any]] | None,
         pre_state: dict[str, dict[Any, Any]] | None,
         updated_at_writes: Sequence[tuple[str, Any, Any]],
+        transaction_tag: str | None = None,
     ) -> None:
         if not observers or keys is None or pre_state is None:
             return
@@ -632,9 +650,26 @@ class FakeSpannerDatabase:
             pre_state=pre_state,
             post_state=self._snapshot_commit_state(keys),
             updated_at_writes=tuple(updated_at_writes),
+            transaction_tag=transaction_tag,
         )
-        for observer in observers:
-            observer(event)
+        self._pending_commit_events.append((observers, event))
+        if self._delivering_commits:
+            return
+        self._delivering_commits = True
+        first_error: BaseException | None = None
+        try:
+            while self._pending_commit_events:
+                batch_observers, batch_event = self._pending_commit_events.popleft()
+                for observer in batch_observers:
+                    try:
+                        observer(batch_event)
+                    except BaseException as exc:
+                        if first_error is None:
+                            first_error = exc
+        finally:
+            self._delivering_commits = False
+        if first_error is not None:
+            raise first_error
 
     def run_in_transaction(
         self,
@@ -653,8 +688,9 @@ class FakeSpannerDatabase:
         self.last_timeout_secs = timeout_secs
         self.last_read_lock_mode = read_lock_mode
         self.transaction_tags.append(transaction_tag)
+        owner = self._resolve_transaction_owner(fn, transaction_tag)
         for attempt in range(50):
-            txn = _FakeTransaction(self)
+            txn = _FakeTransaction(self, owner=owner, transaction_tag=transaction_tag)
             try:
                 result = fn(txn)
             except Aborted as exc:
@@ -836,6 +872,7 @@ class FakeSpannerDatabase:
                 keys=snap_keys,
                 pre_state=pre_state,
                 updated_at_writes=txn.updated_at_writes,
+                transaction_tag=txn.transaction_tag,
             )
             return True
 
@@ -850,8 +887,8 @@ class FakeSpannerDatabase:
         self.snapshot_calls.append(call)
         return _FakeSnapshot(self, multi_use=multi_use)
 
-    def batch(self) -> _FakeBatch:
-        return _FakeBatch(self)
+    def batch(self, *, owner: str | None = None) -> _FakeBatch:
+        return _FakeBatch(self, owner=owner)
 
 
 def _holds_commit_lock(method: Any) -> Any:
@@ -893,9 +930,16 @@ def _tracks_updated_at(method: Any) -> Any:
 
 
 class _FakeTransaction:
-    def __init__(self, db: FakeSpannerDatabase) -> None:
+    def __init__(
+        self,
+        db: FakeSpannerDatabase,
+        *,
+        owner: str | None = None,
+        transaction_tag: str | None = None,
+    ) -> None:
         self.db = db
-        self.owner: str | None = _TRANSACTION_OWNER.get()
+        self.owner: str | None = owner
+        self.transaction_tag: str | None = transaction_tag
         self.updated_at_writes: list[tuple[str, Any, Any]] = []
         self.read_versions: dict[tuple[str, str], int] = {}
         self.entity_prefix_reads: dict[tuple[str, str], tuple[tuple[str, int], ...]] = {}
@@ -2766,16 +2810,17 @@ class _FakeTransaction:
         raise NotImplementedError(sql)
 
     def insert_or_update(
-        self, *, table: str, columns: tuple[str, ...], values: list[tuple]
+        self, *, table: str, columns: tuple[str, ...], values: Iterable[tuple]
     ) -> None:
         if self._did_dml:
             raise RuntimeError(
                 "mutation after DML in the same transaction — DML+mutation "
                 "mixing is forbidden (see docs §5)"
             )
+        rows = list(values)
         self._did_mutation = True
-        _append_mutation_updated_at(self.updated_at_writes, table, columns, values)
-        for value_tuple in values:
+        _append_mutation_updated_at(self.updated_at_writes, table, columns, rows)
+        for value_tuple in rows:
             if table == "tr_entities":
                 kind, entity_id, body = value_tuple[0], value_tuple[1], value_tuple[2]
                 self.pending_writes.append(("upsert", table, kind, entity_id, body))
@@ -2791,7 +2836,7 @@ class _FakeTransaction:
                 )
 
     def insert(
-        self, *, table: str, columns: tuple[str, ...], values: list[tuple]
+        self, *, table: str, columns: tuple[str, ...], values: Iterable[tuple]
     ) -> None:
         """An INSERT mutation on a typed table: new rows only. Real Spanner
         fails the commit with ALREADY_EXISTS when a row is there; the fake
@@ -2799,36 +2844,38 @@ class _FakeTransaction:
         this transaction and the retry sees the row) and raises here."""
         if self._did_dml:
             raise RuntimeError("mutation after DML in the same transaction")
+        rows = list(values)
         key_columns = _TYPED_PRIMARY_KEYS[table]
         seen: set[tuple] = set()
-        for value in values:
+        for value in rows:
             record = dict(zip(columns, value, strict=True))
             pk = tuple(record[column] for column in key_columns)
             if pk in seen or self._typed_current(table, pk) is not None:
                 raise FakeAlreadyExists(f"{table}/{pk}")
             seen.add(pk)
         self._did_mutation = True
-        _append_mutation_updated_at(self.updated_at_writes, table, columns, values)
+        _append_mutation_updated_at(self.updated_at_writes, table, columns, rows)
         self.pending_writes.extend(
-            ("upsert_typed", table, columns, value) for value in values
+            ("upsert_typed", table, columns, value) for value in rows
         )
 
     def update(
-        self, *, table: str, columns: tuple[str, ...], values: list[tuple]
+        self, *, table: str, columns: tuple[str, ...], values: Iterable[tuple]
     ) -> None:
         from google.api_core.exceptions import NotFound
 
         if self._did_dml:
             raise RuntimeError("mutation after DML in the same transaction")
-        for value in values:
+        rows = list(values)
+        for value in rows:
             record = dict(zip(columns, value, strict=True))
             pk = tuple(record[column] for column in _TYPED_PRIMARY_KEYS[table])
             if self._typed_current(table, pk) is None:
                 raise NotFound("update mutation requires an existing row")
         self._did_mutation = True
-        _append_mutation_updated_at(self.updated_at_writes, table, columns, values)
+        _append_mutation_updated_at(self.updated_at_writes, table, columns, rows)
         self.pending_writes.extend(
-            ("upsert_typed", table, columns, value) for value in values
+            ("upsert_typed", table, columns, value) for value in rows
         )
 
     def delete(self, table: str, keyset: _KeySet) -> None:
@@ -2928,9 +2975,9 @@ class _FakeSnapshot:
 
 
 class _FakeBatch:
-    def __init__(self, db: FakeSpannerDatabase) -> None:
+    def __init__(self, db: FakeSpannerDatabase, *, owner: str | None = None) -> None:
         self.db = db
-        self.owner: str | None = _TRANSACTION_OWNER.get()
+        self.owner: str | None = owner
         self.pending_writes: list[tuple] = []
         self.updated_at_writes: list[tuple[str, Any, Any]] = []
 
@@ -2996,10 +3043,11 @@ class _FakeBatch:
         return None
 
     def insert_or_update(
-        self, *, table: str, columns: tuple[str, ...], values: list[tuple]
+        self, *, table: str, columns: tuple[str, ...], values: Iterable[tuple]
     ) -> None:
-        _append_mutation_updated_at(self.updated_at_writes, table, columns, values)
-        for value_tuple in values:
+        rows = list(values)
+        _append_mutation_updated_at(self.updated_at_writes, table, columns, rows)
+        for value_tuple in rows:
             if table == "tr_entities":
                 kind, entity_id, body = value_tuple[0], value_tuple[1], value_tuple[2]
                 self.pending_writes.append(("upsert", table, kind, entity_id, body))
@@ -3015,14 +3063,15 @@ class _FakeBatch:
                 )
 
     def insert(
-        self, *, table: str, columns: tuple[str, ...], values: list[tuple]
+        self, *, table: str, columns: tuple[str, ...], values: Iterable[tuple]
     ) -> None:
         """An INSERT mutation on a typed table, checked at commit: a row
         already there fails the whole batch with ALREADY_EXISTS."""
         _TYPED_PRIMARY_KEYS[table]  # a typed table, or KeyError
-        _append_mutation_updated_at(self.updated_at_writes, table, columns, values)
+        rows = list(values)
+        _append_mutation_updated_at(self.updated_at_writes, table, columns, rows)
         self.pending_writes.extend(
-            ("insert_typed", table, tuple(columns), tuple(value)) for value in values
+            ("insert_typed", table, tuple(columns), tuple(value)) for value in rows
         )
 
     def delete(self, table: str, keyset: _KeySet) -> None:

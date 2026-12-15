@@ -304,3 +304,145 @@ def test_concurrent_credit_movement_after_marker_read_retries_without_already_ex
 
     with pytest.raises(FakeAlreadyExists):
         db.run_in_transaction(fresh_read_then_duplicate_insert)
+
+
+def test_commit_observers_receive_nested_commits_in_sequence_order() -> None:
+    """Nested commits triggered inside an observer queue behind the current delivery."""
+    _store, db = make_fake_store()
+    seen_first: list[int] = []
+    seen_second: list[int] = []
+
+    def obs_first(event) -> None:
+        seen_first.append(event.seq)
+        if event.seq == 1:
+            with db.batch() as batch:
+                batch.insert_or_update(
+                    table="tr_entities",
+                    columns=("kind", "id", "body"),
+                    values=[("note", "n2", "{}")],
+                )
+        elif event.seq == 2:
+            def nested_txn(txn) -> None:
+                txn.insert_or_update(
+                    table="tr_entities",
+                    columns=("kind", "id", "body"),
+                    values=[("note", "n3", "{}")],
+                )
+
+            db.run_in_transaction(nested_txn)
+
+    def obs_second(event) -> None:
+        seen_second.append(event.seq)
+
+    with db.observe_commits(obs_first), db.observe_commits(obs_second):
+        with db.batch() as batch:
+            batch.insert_or_update(
+                table="tr_entities",
+                columns=("kind", "id", "body"),
+                values=[("note", "n1", "{}")],
+            )
+
+    assert seen_first == [1, 2, 3]
+    assert seen_second == [1, 2, 3]
+
+
+def test_throwing_commit_observer_does_not_hide_commit_from_other_observers() -> None:
+    """An exception in an earlier observer still lets later observers see committed rows."""
+    import pytest
+
+    _store, db = make_fake_store()
+    seen_second: list[int] = []
+    seen_third: list[int] = []
+    should_fail = [True]
+
+    def obs_fail(event) -> None:
+        if should_fail[0] and event.seq == 1:
+            raise RuntimeError("observer failure")
+
+    def obs_second(event) -> None:
+        seen_second.append(event.seq)
+        if event.seq == 1:
+            with db.batch() as batch:
+                batch.insert_or_update(
+                    table="tr_entities",
+                    columns=("kind", "id", "body"),
+                    values=[("note", "n2", "{}")],
+                )
+
+    def obs_third(event) -> None:
+        seen_third.append(event.seq)
+
+    with db.observe_commits(obs_fail), db.observe_commits(obs_second), db.observe_commits(obs_third):
+        with pytest.raises(RuntimeError, match="observer failure"):
+            with db.batch() as batch:
+                batch.insert_or_update(
+                    table="tr_entities",
+                    columns=("kind", "id", "body"),
+                    values=[("note", "n1", "{}")],
+                )
+        should_fail[0] = False
+        with db.batch() as batch:
+            batch.insert_or_update(
+                table="tr_entities",
+                columns=("kind", "id", "body"),
+                values=[("note", "n3", "{}")],
+            )
+
+    assert ("note", "n1") in db.rows and ("note", "n2") in db.rows and ("note", "n3") in db.rows
+    assert seen_second == [1, 2, 3]
+    assert seen_third == [1, 2, 3]
+
+
+def test_fake_mutations_accept_one_shot_iterables_with_updated_at() -> None:
+    """Mutation helpers materialize one-shot iterables once so rows and updated_at writes are both kept."""
+    import datetime as dt
+
+    _store, db = make_fake_store()
+    ts1 = dt.datetime(2026, 10, 6, 0, 0, 1, tzinfo=dt.UTC)
+    ts2 = dt.datetime(2026, 10, 6, 0, 0, 2, tzinfo=dt.UTC)
+    events: list = []
+    with db.observe_commits(events.append):
+        with db.batch() as batch:
+            batch.insert_or_update(
+                table="tr_entities",
+                columns=("kind", "id", "body", "updated_at"),
+                values=iter([("workspace", "ws-iter", "{}", ts1)]),
+            )
+            batch.insert(
+                table="tr_credit_balance",
+                columns=("workspace_id", "shard", "total_credits", "total_usage", "reserved", "updated_at"),
+                values=(row for row in [("ws-iter", 0, 10, 0, 0, ts1)]),
+            )
+
+        def txn_ops(txn) -> None:
+            txn.insert_or_update(
+                table="tr_entities",
+                columns=("kind", "id", "body", "updated_at"),
+                values=iter([("workspace", "ws-iter-2", "{}", ts2)]),
+            )
+            txn.insert(
+                table="tr_credit_balance",
+                columns=("workspace_id", "shard", "total_credits", "total_usage", "reserved", "updated_at"),
+                values=iter([("ws-iter-2", 0, 20, 0, 0, ts2)]),
+            )
+            txn.update(
+                table="tr_credit_balance",
+                columns=("workspace_id", "shard", "total_credits", "updated_at"),
+                values=iter([("ws-iter", 0, 15, ts2)]),
+            )
+
+        db.run_in_transaction(txn_ops)
+
+    assert ("workspace", "ws-iter") in db.rows and ("workspace", "ws-iter-2") in db.rows
+    assert db.typed["tr_credit_balance"][("ws-iter", 0)]["total_credits"] == 15
+    assert db.typed["tr_credit_balance"][("ws-iter-2", 0)]["total_credits"] == 20
+    assert len(events) == 2
+    assert events[0].updated_at_writes == (
+        ("tr_entities", ("workspace", "ws-iter"), ts1),
+        ("tr_credit_balance", ("ws-iter", 0), ts1),
+    )
+    assert events[1].updated_at_writes == (
+        ("tr_entities", ("workspace", "ws-iter-2"), ts2),
+        ("tr_credit_balance", ("ws-iter-2", 0), ts2),
+        ("tr_credit_balance", ("ws-iter", 0), ts2),
+    )
