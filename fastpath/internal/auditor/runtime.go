@@ -173,10 +173,12 @@ type Config struct {
 // The watchdog reads the age of each call under way, wherever it was made
 // (processCalls), not the length of a round or of a handler's work: a round
 // of many batches, or a drain of many reaps, each call under its deadline,
-// is long and healthy. Every call is bounded by StoreDeadline (15 s), a
-// quarter of this, so only a call that does not heed its context reaches
-// it, as on 2026-10-26, when one commit sat 37 minutes in a read no
-// deadline reached.
+// is long and healthy. Every call's child context is bounded by StoreDeadline
+// (15 s), and on a read-write transaction-body failure the client also runs a
+// synchronous Rollback RPC with its own 30 s timeout on a background context
+// (up to about 45 s total, still under CommitStall), so only a call that does
+// not heed its context or hangs past that reaches it, as on 2026-10-26, when
+// one commit sat 37 minutes in a read no deadline reached.
 const CommitStall = 60 * time.Second
 
 // SlowCommitRound is how long a round of commits may take before it is

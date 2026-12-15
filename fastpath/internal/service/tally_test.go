@@ -23,6 +23,7 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor/auditortest"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/owner"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/settlelog"
@@ -54,156 +55,52 @@ func TestTheOwnerLineStatesTheTally(t *testing.T) {
 }
 
 func tallyMinuteEnd(t time.Time) time.Time {
-	return t.UTC().Truncate(time.Minute).Add(time.Minute)
-}
-
-func parseStrictInt64Token(v string) (int64, error) {
-	if v == "" || strings.ContainsAny(v, ".+-eE") {
-		return 0, fmt.Errorf("non-canonical integer %q", v)
-	}
-	if len(v) > 1 && v[0] == '0' {
-		return 0, fmt.Errorf("leading zero in %q", v)
-	}
-	return strconv.ParseInt(v, 10, 64)
-}
-
-var auditorTallyFieldOrder = []string{
-	"window_end", "period_s", "rounds", "attempts", "successes", "failures", "skipped",
-	"failure_classes", "stats_callbacks", "stats_missing_callbacks", "stats_nil", "underestimates",
-	"late_attempts", "late_total", "in_flight", "accepted_entries", "committed_leases", "refusals",
-	"malformed", "pending_count", "pending_bytes", "oldest_delivery_age_ms", "max_batch", "max_batch_ms",
-	"max_round_ms", "est_bytes_sum", "est_bytes_max", "est_mut_sum", "est_mut_max", "actual_mut_sum",
-	"actual_mut_max", "shape_manifest_100", "shape_charged_accounting", "shape_return_heavy",
+	return auditortest.MinuteEnd(t)
 }
 
 // parseAuditorTallyLine parses the exact 34-field single-line output of
-// auditorTallyLine.
+// auditorTallyLine via the shared auditortest parser.
 func parseAuditorTallyLine(line string) (auditor.Tally, error) {
-	const prefix = "fastpath auditor: "
-	if !strings.HasPrefix(line, prefix) {
-		return auditor.Tally{}, fmt.Errorf("missing prefix in %q", line)
+	t, err := auditortest.ParseTallyLine(line)
+	if err != nil {
+		return auditor.Tally{}, err
 	}
-	if strings.ContainsAny(line, "\r\n") {
-		return auditor.Tally{}, errors.New("tally line contains newline")
-	}
-	parts := strings.Split(strings.TrimPrefix(line, prefix), " ")
-	if len(parts) != len(auditorTallyFieldOrder) {
-		return auditor.Tally{}, fmt.Errorf("got %d fields, want %d in %q", len(parts), len(auditorTallyFieldOrder), line)
-	}
-	var out auditor.Tally
-	for i, part := range parts {
-		k, v, ok := strings.Cut(part, "=")
-		if !ok || k != auditorTallyFieldOrder[i] {
-			return auditor.Tally{}, fmt.Errorf("field %d is %q, want %s=...", i, part, auditorTallyFieldOrder[i])
-		}
-		switch k {
-		case "window_end":
-			if !strings.HasSuffix(v, "Z") {
-				return auditor.Tally{}, fmt.Errorf("window_end %q is not UTC Z", v)
-			}
-			ts, err := time.Parse(time.RFC3339, v)
-			if err != nil {
-				return auditor.Tally{}, fmt.Errorf("window_end %q: %w", v, err)
-			}
-			out.WindowEnd = ts.UTC()
-		case "failure_classes":
-			if v != "none" {
-				if strings.ContainsAny(v, " \t") || v == "" {
-					return auditor.Tally{}, fmt.Errorf("bad failure_classes %q", v)
-				}
-				entries := strings.Split(v, ",")
-				out.FailureClasses = make(map[string]int64, len(entries))
-				prev := ""
-				for j, entry := range entries {
-					ck, cv, ok := strings.Cut(entry, ":")
-					if !ok || ck == "" || strings.ContainsAny(ck, " \t") {
-						return auditor.Tally{}, fmt.Errorf("bad failure_classes entry %q", entry)
-					}
-					if j > 0 && ck <= prev {
-						return auditor.Tally{}, fmt.Errorf("unsorted or duplicate failure_classes in %q", v)
-					}
-					prev = ck
-					n, err := parseStrictInt64Token(cv)
-					if err != nil || n <= 0 {
-						return auditor.Tally{}, fmt.Errorf("bad failure_classes count in %q", entry)
-					}
-					out.FailureClasses[ck] = n
-				}
-			}
-		default:
-			n, err := parseStrictInt64Token(v)
-			if err != nil {
-				return auditor.Tally{}, fmt.Errorf("field %s: %w", k, err)
-			}
-			switch k {
-			case "period_s":
-				out.PeriodSeconds = n
-			case "rounds":
-				out.Rounds = n
-			case "attempts":
-				out.Attempts = n
-			case "successes":
-				out.Successes = n
-			case "failures":
-				out.Failures = n
-			case "skipped":
-				out.Skipped = n
-			case "stats_callbacks":
-				out.StatsCallbacks = n
-			case "stats_missing_callbacks":
-				out.StatsMissingCallbacks = n
-			case "stats_nil":
-				out.StatsNil = n
-			case "underestimates":
-				out.Underestimates = n
-			case "late_attempts":
-				out.LateAttempts = n
-			case "late_total":
-				out.LateTotal = n
-			case "in_flight":
-				out.InFlight = n
-			case "accepted_entries":
-				out.AcceptedEntries = n
-			case "committed_leases":
-				out.CommittedLeases = n
-			case "refusals":
-				out.Refusals = n
-			case "malformed":
-				out.Malformed = n
-			case "pending_count":
-				out.PendingCount = n
-			case "pending_bytes":
-				out.PendingBytes = n
-			case "oldest_delivery_age_ms":
-				out.OldestDeliveryAgeMs = n
-			case "max_batch":
-				out.MaxBatch = n
-			case "max_batch_ms":
-				out.MaxBatchMs = n
-			case "max_round_ms":
-				out.MaxRoundMs = n
-			case "est_bytes_sum":
-				out.EstBytesSum = n
-			case "est_bytes_max":
-				out.EstBytesMax = n
-			case "est_mut_sum":
-				out.EstMutSum = n
-			case "est_mut_max":
-				out.EstMutMax = n
-			case "actual_mut_sum":
-				out.ActualMutSum = n
-			case "actual_mut_max":
-				out.ActualMutMax = n
-			case "shape_manifest_100":
-				out.ShapeManifest100 = n
-			case "shape_charged_accounting":
-				out.ShapeChargedAccounting = n
-			case "shape_return_heavy":
-				out.ShapeReturnHeavy = n
-			}
-		}
-	}
-	return out, nil
+	return auditor.Tally{
+		WindowEnd:              t.WindowEnd,
+		PeriodSeconds:          t.PeriodSeconds,
+		Rounds:                 t.Rounds,
+		Attempts:               t.Attempts,
+		Successes:              t.Successes,
+		Failures:               t.Failures,
+		Skipped:                t.Skipped,
+		FailureClasses:         t.FailureClasses,
+		StatsCallbacks:         t.StatsCallbacks,
+		StatsMissingCallbacks:  t.StatsMissingCallbacks,
+		StatsNil:               t.StatsNil,
+		Underestimates:         t.Underestimates,
+		LateAttempts:           t.LateAttempts,
+		LateTotal:              t.LateTotal,
+		InFlight:               t.InFlight,
+		AcceptedEntries:        t.AcceptedEntries,
+		CommittedLeases:        t.CommittedLeases,
+		Refusals:               t.Refusals,
+		Malformed:              t.Malformed,
+		PendingCount:           t.PendingCount,
+		PendingBytes:           t.PendingBytes,
+		OldestDeliveryAgeMs:    t.OldestDeliveryAgeMs,
+		MaxBatch:               t.MaxBatch,
+		MaxBatchMs:             t.MaxBatchMs,
+		MaxRoundMs:             t.MaxRoundMs,
+		EstBytesSum:            t.EstBytesSum,
+		EstBytesMax:            t.EstBytesMax,
+		EstMutSum:              t.EstMutSum,
+		EstMutMax:              t.EstMutMax,
+		ActualMutSum:           t.ActualMutSum,
+		ActualMutMax:           t.ActualMutMax,
+		ShapeManifest100:       t.ShapeManifest100,
+		ShapeChargedAccounting: t.ShapeChargedAccounting,
+		ShapeReturnHeavy:       t.ShapeReturnHeavy,
+	}, nil
 }
 
 func extractAuditorTallyLines(logText string) ([]string, []auditor.Tally, error) {
@@ -382,9 +279,10 @@ func (c *stepClock) set(t time.Time) {
 }
 
 type timerReq struct {
-	d       time.Duration
-	ch      chan time.Time
-	stopped *atomic.Bool
+	d         time.Duration
+	ch        chan time.Time
+	stopped   *atomic.Bool
+	stoppedCh chan struct{}
 }
 
 type fakeTimerQueue struct {
@@ -398,8 +296,13 @@ func newFakeTimerQueue() *fakeTimerQueue {
 func (q *fakeTimerQueue) newTimer(d time.Duration) (<-chan time.Time, func()) {
 	ch := make(chan time.Time, 1)
 	stopped := &atomic.Bool{}
-	q.created <- timerReq{d: d, ch: ch, stopped: stopped}
-	return ch, func() { stopped.Store(true) }
+	stoppedCh := make(chan struct{})
+	var once sync.Once
+	q.created <- timerReq{d: d, ch: ch, stopped: stopped, stoppedCh: stoppedCh}
+	return ch, func() {
+		stopped.Store(true)
+		once.Do(func() { close(stoppedCh) })
+	}
 }
 
 func (q *fakeTimerQueue) next(t *testing.T) timerReq {
@@ -896,7 +799,7 @@ func TestAuditorTallyShutdownWaitsForAuditorDoneAndFlushes(t *testing.T) {
 	req1 := q.next(t)
 	clock.set(time.Date(2026, 12, 16, 1, 10, 20, 0, time.UTC))
 	req1.ch <- clock.now()
-	_ = q.next(t)
+	req2 := q.next(t)
 
 	// Start a commit in minute 01:11:00Z and block inside Commit.
 	clock.set(time.Date(2026, 12, 16, 1, 10, 49, 0, time.UTC))
@@ -912,13 +815,18 @@ func TestAuditorTallyShutdownWaitsForAuditorDoneAndFlushes(t *testing.T) {
 	clock.set(time.Date(2026, 12, 16, 1, 11, 10, 0, time.UTC))
 	cancel()
 
-	// While the commit is still blocked, auditorDone stays open and
-	// runAuditorTally must not flush yet.
-	time.Sleep(50 * time.Millisecond)
+	// Wait until runAuditorTally observes ctx.Done() and stops its pending timer,
+	// entering flush(); while the commit is still blocked, auditorDone stays open
+	// and no flush line is emitted.
+	select {
+	case <-req2.stoppedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("runAuditorTally did not stop timer after cancel")
+	}
 	select {
 	case <-auditorDone:
 		t.Fatal("auditorDone closed before in-flight commit finished")
-	default:
+	case <-time.After(20 * time.Millisecond):
 	}
 	mu.Lock()
 	midCount := len(emitted)
@@ -1088,23 +996,19 @@ func TestAuditorTallyWedgedStoreDoesNotBlockFlushAndFailStopExits(t *testing.T) 
 	}
 }
 
-type canaryBucketStat struct {
-	commitAttempts int64
-	avgBytes       float64
-}
-
 type canaryGateInput struct {
-	procStart   time.Time
-	startUTC    time.Time
-	endUTC      time.Time
-	cutoffEmit  time.Time
-	freezeUTC   time.Time
-	decisionUTC time.Time
-	collectUTC  time.Time
-	priorDecUTC time.Time
-	lines       []string
-	alertLines  []string
-	buckets     map[time.Time]canaryBucketStat
+	procStart           time.Time
+	startUTC            time.Time
+	endUTC              time.Time
+	cutoffEmit          time.Time
+	freezeUTC           time.Time
+	decisionUTC         time.Time
+	collectUTC          time.Time
+	priorDecUTC         time.Time
+	lines               []string
+	alertLines          []string
+	bucketRows          []auditortest.BucketRow
+	notObservedRecorded bool
 }
 
 type canaryGateResult struct {
@@ -1117,175 +1021,37 @@ func (r canaryGateResult) hasReason(sub string) bool {
 }
 
 func evalCanaryGate(in canaryGateInput) canaryGateResult {
-	var reasons []string
-	fail := func(msg string) { reasons = append(reasons, msg) }
-	done := func() canaryGateResult { return canaryGateResult{cleared: len(reasons) == 0, reasons: reasons} }
-	if len(in.lines) == 0 {
-		fail("missing lines")
-		return done()
-	}
-	if in.freezeUTC.IsZero() {
-		fail("missing FREEZE_UTC")
-	}
-	if in.decisionUTC.IsZero() || !in.decisionUTC.UTC().Equal(in.decisionUTC.UTC().Truncate(time.Minute)) {
-		fail("DECISION_UTC not minute-aligned")
-	}
-	if !in.decisionUTC.IsZero() && in.collectUTC.Before(in.decisionUTC.Add(time.Minute)) {
-		fail("COLLECT_UTC before DECISION_UTC + 1m")
-	}
-	if !in.priorDecUTC.IsZero() && in.decisionUTC.Before(in.priorDecUTC.Add(time.Minute)) {
-		fail("DECISION_UTC before prior DECISION_UTC + 1m")
-	}
+	var extraReasons []string
+	var alertKinds []string
 	for _, al := range in.alertLines {
 		labels, _, _, err := parseAlertLine(al)
 		if err != nil {
-			fail("alert parse error: " + err.Error())
+			extraReasons = append(extraReasons, "alert parse error: "+err.Error())
 			continue
 		}
 		kind := labels["fastpath_alert"]
 		if kind == "" {
-			fail("alert missing labels.fastpath_alert")
+			extraReasons = append(extraReasons, "alert missing labels.fastpath_alert")
 			continue
 		}
-		fail("unresolved alert: " + kind)
+		alertKinds = append(alertKinds, kind)
 	}
-	parsed := make([]auditor.Tally, 0, len(in.lines))
-	seen := map[time.Time]bool{}
-	for _, line := range in.lines {
-		tl, err := parseAuditorTallyLine(line)
-		if err != nil {
-			fail("parse error: " + err.Error())
-			return done()
-		}
-		if seen[tl.WindowEnd] {
-			fail("duplicate window_end")
-			continue
-		}
-		seen[tl.WindowEnd] = true
-		if tl.Attempts != tl.Successes+tl.Failures+tl.Skipped {
-			fail("attempts identity")
-		}
-		var classSum int64
-		for _, v := range tl.FailureClasses {
-			classSum += v
-		}
-		if classSum != tl.Failures {
-			fail("failure_classes identity")
-		}
-		if tl.StatsCallbacks != tl.Successes {
-			fail("stats_callbacks identity")
-		}
-		if tl.StatsMissingCallbacks != 0 || tl.StatsNil != 0 {
-			fail("stats_nil or missing callback")
-		}
-		if tl.AcceptedEntries != tl.CommittedLeases+tl.Refusals+tl.Malformed {
-			fail("accepted_entries identity")
-		}
-		if tl.LateAttempts < 0 || tl.InFlight < 0 {
-			fail("negative late or in_flight")
-		}
-		if tl.Underestimates > 0 || tl.Failures > 0 || tl.Malformed > 0 || tl.Skipped > 0 || tl.Refusals > 0 {
-			fail("disqualifying failure or refusal")
-		}
-		parsed = append(parsed, tl)
-	}
-	slices.SortFunc(parsed, func(a, b auditor.Tally) int { return a.WindowEnd.Compare(b.WindowEnd) })
-	l0 := parsed[0]
-	if l0.PeriodSeconds < 0 || l0.PeriodSeconds > 59 {
-		fail("missing startup-partial line")
-	}
-	minStart := tallyMinuteEnd(in.procStart)
-	if l0.WindowEnd.Before(minStart) || l0.WindowEnd.After(in.startUTC) {
-		fail("L0 window_end out of range")
-	}
-	byEnd := make(map[time.Time]auditor.Tally, len(parsed))
-	for i, tl := range parsed {
-		if i == 0 {
-			if tl.LateTotal != tl.LateAttempts {
-				fail("L0 late_total")
-			}
-		} else if tl.LateTotal != parsed[i-1].LateTotal+tl.LateAttempts {
-			fail("late_total monotonicity")
-		}
-		byEnd[tl.WindowEnd] = tl
-	}
-	for end := l0.WindowEnd; !end.After(in.decisionUTC); end = end.Add(time.Minute) {
-		tl, ok := byEnd[end]
-		if !ok {
-			fail("missing line " + end.Format(time.RFC3339))
-			continue
-		}
-		if end.After(l0.WindowEnd) && tl.PeriodSeconds != 60 {
-			fail("non-startup period_s != 60")
-		}
-	}
-	var cutoff time.Time
-	firstAfterEnd := in.endUTC.Add(time.Minute)
-	for _, tl := range parsed {
-		if !tl.WindowEnd.Before(firstAfterEnd) && tl.InFlight == 0 {
-			cutoff = tl.WindowEnd
-			break
-		}
-	}
-	if cutoff.IsZero() {
-		fail("missing CUTOFF_UTC")
-	} else {
-		minDec := cutoff.Add(time.Minute)
-		if !in.cutoffEmit.IsZero() && tallyMinuteEnd(in.cutoffEmit).After(minDec) {
-			minDec = tallyMinuteEnd(in.cutoffEmit)
-		}
-		if !in.freezeUTC.IsZero() {
-			if ft := in.freezeUTC.UTC().Truncate(time.Minute); ft.After(minDec) {
-				minDec = ft
-			}
-		}
-		if in.decisionUTC.Before(minDec) {
-			fail("DECISION_UTC below freeze/cutoff bound")
-		}
-	}
-	if dec, ok := byEnd[in.decisionUTC]; ok {
-		if dec.InFlight != 0 {
-			fail("DECISION_UTC in_flight > 0")
-		}
-		if dec.LateTotal != 0 {
-			fail("late_total > 0")
-		}
-	} else if !cutoff.IsZero() && byEnd[cutoff].LateTotal != 0 {
-		fail("late_total > 0")
-	}
-	var totalSucc, shapeCharged, shapeReturn int64
-	for bEnd := in.startUTC.Add(10 * time.Minute); !bEnd.After(in.endUTC); bEnd = bEnd.Add(10 * time.Minute) {
-		var bSucc, bInv, bEstBytes int64
-		for end := bEnd.Add(-9 * time.Minute); !end.After(bEnd); end = end.Add(time.Minute) {
-			tl := byEnd[end]
-			bSucc += tl.Successes
-			bInv += tl.Attempts - tl.Skipped
-			bEstBytes += tl.EstBytesSum
-			shapeCharged += tl.ShapeChargedAccounting
-			shapeReturn += tl.ShapeReturnHeavy
-		}
-		totalSucc += bSucc
-		st, has := in.buckets[bEnd]
-		if bInv == 0 {
-			if has && st.commitAttempts != 0 {
-				fail("unexpected bucket row")
-			}
-			continue
-		}
-		if !has || st.commitAttempts < bSucc || st.commitAttempts > bInv {
-			fail("bucket count mismatch")
-		}
-		if bSucc > 0 && st.avgBytes*float64(bSucc) > float64(bEstBytes) {
-			fail("avg_bytes exceeds estimate")
-		}
-	}
-	if totalSucc == 0 {
-		fail("zero active buckets")
-	}
-	if shapeCharged == 0 || shapeReturn == 0 {
-		fail("missing live-gate shape")
-	}
-	return done()
+	res := auditortest.EvalCanaryGate(auditortest.CanaryGateInput{
+		ProcStart:           in.procStart,
+		StartUTC:            in.startUTC,
+		EndUTC:              in.endUTC,
+		CutoffEmit:          in.cutoffEmit,
+		FreezeUTC:           in.freezeUTC,
+		DecisionUTC:         in.decisionUTC,
+		CollectUTC:          in.collectUTC,
+		PriorDecUTC:         in.priorDecUTC,
+		Lines:               in.lines,
+		AlertKinds:          alertKinds,
+		BucketRows:          in.bucketRows,
+		NotObservedRecorded: in.notObservedRecorded,
+	})
+	reasons := append(extraReasons, res.Reasons...)
+	return canaryGateResult{cleared: len(reasons) == 0, reasons: reasons}
 }
 
 func buildEligibleCanaryInput(startUTC, endUTC, cutoffUTC, cutoffEmit, freezeUTC, decisionUTC, collectUTC time.Time,
@@ -1294,7 +1060,7 @@ func buildEligibleCanaryInput(startUTC, endUTC, cutoffUTC, cutoffEmit, freezeUTC
 	l0End := tallyMinuteEnd(procStart) // 00:59:00Z
 	shapeMinute := startUTC.Add(2 * time.Minute)
 	var rawLines []string
-	buckets := map[time.Time]canaryBucketStat{}
+	bucketCounts := map[time.Time]int64{}
 	for end := l0End; !end.After(decisionUTC); end = end.Add(time.Minute) {
 		tl := auditor.Tally{WindowEnd: end, PeriodSeconds: 60, Rounds: 60}
 		if end.Equal(l0End) {
@@ -1324,17 +1090,20 @@ func buildEligibleCanaryInput(startUTC, endUTC, cutoffUTC, cutoffEmit, freezeUTC
 		if end.After(startUTC) && !end.After(endUTC) {
 			offset := end.Sub(startUTC) - time.Minute
 			bEnd := startUTC.Add((offset/(10*time.Minute) + 1) * 10 * time.Minute)
-			st := buckets[bEnd]
-			st.commitAttempts += tl.Successes
-			st.avgBytes = 100
-			buckets[bEnd] = st
+			bucketCounts[bEnd] += tl.Successes
 		}
 		rawLines = append(rawLines, auditorTallyLine(tl))
 	}
-	for bEnd, st := range buckets {
-		if st.commitAttempts == 0 {
-			delete(buckets, bEnd)
+	var bucketEnds []time.Time
+	for bEnd, cnt := range bucketCounts {
+		if cnt > 0 {
+			bucketEnds = append(bucketEnds, bEnd)
 		}
+	}
+	slices.SortFunc(bucketEnds, time.Time.Compare)
+	bucketRows := make([]auditortest.BucketRow, 0, len(bucketEnds))
+	for _, bEnd := range bucketEnds {
+		bucketRows = append(bucketRows, auditortest.ValidBucketRow(bEnd, bucketCounts[bEnd], 100))
 	}
 	return canaryGateInput{
 		procStart:   procStart,
@@ -1345,7 +1114,7 @@ func buildEligibleCanaryInput(startUTC, endUTC, cutoffUTC, cutoffEmit, freezeUTC
 		decisionUTC: decisionUTC,
 		collectUTC:  collectUTC,
 		lines:       rawLines,
-		buckets:     buckets,
+		bucketRows:  bucketRows,
 	}
 }
 
@@ -1740,8 +1509,8 @@ func TestCanaryGateS45RejectedCheckpointAlertHold(t *testing.T) {
 	// live-gate shapes supplied on sibling minute 01:02 (matching bucket total = 2).
 	base := buildEligibleCanaryInput(at(1, 0, 0), at(1, 10, 0), at(1, 11, 0), at(1, 11, 20), at(1, 11, 25), at(1, 12, 0), at(1, 13, 0),
 		map[time.Time]auditor.Tally{at(1, 6, 0): tl})
-	if base.buckets[at(1, 10, 0)].commitAttempts != 2 {
-		t.Fatalf("bucket commitAttempts = %d, want 2", base.buckets[at(1, 10, 0)].commitAttempts)
+	if len(base.bucketRows) != 1 || *base.bucketRows[0].CommitAttemptCount != 2 {
+		t.Fatalf("bucketRows = %+v, want single row with commitAttempts=2", base.bucketRows)
 	}
 	if res := evalCanaryGate(base); !res.cleared {
 		t.Fatalf("alert-free control failed to clear: %v", res.reasons)

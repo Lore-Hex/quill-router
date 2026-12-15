@@ -1184,6 +1184,10 @@ def test_no_exclusion_matches_a_line_a_fast_path_alert_or_log_metric_reads() -> 
     assert not matches(reads[3][0], reads[5][1])
 
 
+SYNTHETIC_CANARY_NODE = "node-canary"
+SYNTHETIC_PEER_NODE = "node-peer"
+
+
 def _canary_deploy_filters() -> list[str]:
     """The three single-quoted gcloud logging read filters in the canary gate
     section of docs/runbooks/fastpath-deploy.md, normalized for _Parser."""
@@ -1195,19 +1199,24 @@ def _canary_deploy_filters() -> list[str]:
     section = deploy[start : start + len(marker) + nxt.start()] if nxt else deploy[start:]
     raw = re.findall(r"gcloud logging read \\\n\s*'([^']+)'", section)
     assert len(raw) == 3, raw
+    for f in raw:
+        assert "projects/PROJECT/logs/" in f, f
+        assert '"CANARY_NODE"' in f, f
     return [
-        f.replace('labels."unit"', "labels.unit")
+        f.replace("projects/PROJECT/logs/", PROJECT_LOGS)
+        .replace('labels."unit"', "labels.unit")
         .replace('labels."compute.googleapis.com/resource_name"', "labels.resource_name")
+        .replace('"CANARY_NODE"', f'"{SYNTHETIC_CANARY_NODE}"')
         .replace("CHUNK_START_UTC", "2001-02-03T04:00:00Z")
         .replace("CHUNK_END_UTC", "2001-02-03T05:00:00Z")
         for f in raw
     ]
 
 
-def _on_canary_node(entry: dict[str, Any]) -> dict[str, Any]:
+def _on_node(entry: dict[str, Any], node: str = SYNTHETIC_CANARY_NODE) -> dict[str, Any]:
     labels = dict(entry["labels"])
-    labels["resource_name"] = "tr-fastpath-17"
-    labels["compute.googleapis.com/resource_name"] = "tr-fastpath-17"
+    labels["resource_name"] = node
+    labels["compute.googleapis.com/resource_name"] = node
     return {**entry, "labels": labels, "timestamp": "2001-02-03T04:06:20Z"}
 
 
@@ -1236,17 +1245,19 @@ def test_no_exclusion_matches_the_auditor_summary_or_canary_deploy_lines() -> No
                 assert not matches(_agent_rule(), _as_the_agent_reads_it(variant)), severity
 
     summary_filter, alert_filter, diag_filter = _canary_deploy_filters()
-    warning = _on_canary_node(SAMPLED[AGENT_WARNINGS][0])
+    warning = _on_node(SAMPLED[AGENT_WARNINGS][0])
 
     for entry in (AUDITOR_SUMMARY_QUIET, AUDITOR_SUMMARY_ACTIVE):
-        assert matches(summary_filter, _on_canary_node(entry)), entry
-    assert not matches(summary_filter, _on_canary_node(FLEET_AUDIT_LINE))
-    assert not matches(summary_filter, _on_canary_node(COMMIT_BUDGET_ALERTS[0]))
+        assert matches(summary_filter, _on_node(entry)), entry
+        assert not matches(summary_filter, _on_node(entry, SYNTHETIC_PEER_NODE)), entry
+    assert not matches(summary_filter, _on_node(FLEET_AUDIT_LINE))
+    assert not matches(summary_filter, _on_node(COMMIT_BUDGET_ALERTS[0]))
     assert not matches(summary_filter, warning)
 
     for entry in COMMIT_BUDGET_ALERTS:
-        assert matches(alert_filter, _on_canary_node(entry)), entry
-    assert not matches(alert_filter, _on_canary_node(AUDITOR_SUMMARY_QUIET))
+        assert matches(alert_filter, _on_node(entry)), entry
+        assert not matches(alert_filter, _on_node(entry, SYNTHETIC_PEER_NODE)), entry
+    assert not matches(alert_filter, _on_node(AUDITOR_SUMMARY_QUIET))
     assert not matches(alert_filter, warning)
 
     diagnostics = [
@@ -1262,11 +1273,12 @@ def test_no_exclusion_matches_the_auditor_summary_or_canary_deploy_lines() -> No
         ),
     ]
     for entry in diagnostics:
-        assert matches(diag_filter, _on_canary_node(entry)), entry
+        assert matches(diag_filter, _on_node(entry)), entry
+        assert not matches(diag_filter, _on_node(entry, SYNTHETIC_PEER_NODE)), entry
         for exclusion in EXCLUSIONS:
             assert not matches_either_way(_filter(exclusion), entry), (exclusion, entry)
         assert not matches(_agent_rule(), _as_the_agent_reads_it(entry)), entry
-    assert not matches(diag_filter, _on_canary_node(AUDITOR_SUMMARY_QUIET))
+    assert not matches(diag_filter, _on_node(AUDITOR_SUMMARY_QUIET))
     assert not matches(diag_filter, warning)
 
 

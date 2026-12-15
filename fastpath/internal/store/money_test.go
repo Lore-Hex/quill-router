@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/creditdebt"
@@ -386,6 +387,7 @@ func assertLocalSentinel(t *testing.T, name string, err, sentinel error) {
 func TestApplyMoneyAccountingBoundRandomDomain(t *testing.T) {
 	rng := rand.New(rand.NewSource(20261215))
 	ref := LeaseRef{Workspace: "ws-random", LeaseID: "lease-random"}
+	var succeeded, rejectedExcess int
 	for trial := range 3000 {
 		numShards := 1 + rng.Intn(MaxCreditShards)
 		numDonors := 1 + rng.Intn(numShards)
@@ -473,10 +475,54 @@ func TestApplyMoneyAccountingBoundRandomDomain(t *testing.T) {
 		if err := req.validate(); err != nil {
 			t.Fatalf("trial %d: valid domain rejected: %v", trial, err)
 		}
-		eff, err := applyMoney(before, ops)
-		if err != nil {
-			continue // plain return past remaining room
+		// Independently predict the sole valid-domain rejection: a plain Return
+		// exceeding remaining lease room (allocation - consumed).
+		simAlloc, simConsumed, simShortfall := before.Allocation, before.Consumed, before.ShortfallTotal
+		var wantExcess bool
+		var wantExcessAmt, wantExcessOver int64
+		for _, op := range ops {
+			switch {
+			case op.Check:
+				if op.Amount > 0 && op.Amount <= simAlloc-simConsumed {
+					simAlloc -= op.Amount
+				}
+			case !op.Book:
+				if op.Amount > simAlloc-simConsumed {
+					wantExcess = true
+					wantExcessAmt = op.Amount
+					wantExcessOver = op.Amount - (simAlloc - simConsumed)
+				} else {
+					simAlloc -= op.Amount
+				}
+			default:
+				if op.ShortfallTotal > simShortfall {
+					simAlloc += op.ShortfallTotal - simShortfall
+					simShortfall = op.ShortfallTotal
+				}
+				simConsumed += min(simAlloc-simConsumed, op.Charge)
+			}
+			if wantExcess {
+				break
+			}
 		}
+		eff, err := applyMoney(before, ops)
+		if wantExcess {
+			assertLocalSentinel(t, fmt.Sprintf("trial %d excessive plain return", trial), err, errCommitMoney)
+			wantMsg := fmt.Sprintf("a return of %d is %d more than the lease holds", wantExcessAmt, wantExcessOver)
+			if !strings.Contains(err.Error(), wantMsg) {
+				t.Fatalf("trial %d: err = %q, want substring %q", trial, err.Error(), wantMsg)
+			}
+			rejectedExcess++
+			continue
+		}
+		if err != nil {
+			t.Fatalf("trial %d: unexpected applyMoney error: %v (ops=%+v)", trial, err, ops)
+		}
+		if eff.After.Allocation != simAlloc || eff.After.Consumed != simConsumed || eff.After.ShortfallTotal != simShortfall {
+			t.Fatalf("trial %d: after=(%d,%d,%d) want=(%d,%d,%d)",
+				trial, eff.After.Allocation, eff.After.Consumed, eff.After.ShortfallTotal, simAlloc, simConsumed, simShortfall)
+		}
+		succeeded++
 		r := len(eff.Releases)
 		if returnOps == 0 && (r != 0 || eff.ExecutedReturns != 0) {
 			t.Fatalf("trial %d: returnOps=0 but releases=%d executed=%d", trial, r, eff.ExecutedReturns)
@@ -591,5 +637,8 @@ func TestApplyMoneyAccountingBoundRandomDomain(t *testing.T) {
 		if estMut := req.WriteMutations(); actualMut > estMut {
 			t.Fatalf("trial %d: actualMut=%d > WriteMutations=%d", trial, actualMut, estMut)
 		}
+	}
+	if succeeded < 500 || rejectedExcess < 100 {
+		t.Fatalf("unexpected trial split: succeeded=%d rejectedExcess=%d", succeeded, rejectedExcess)
 	}
 }

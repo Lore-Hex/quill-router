@@ -1140,6 +1140,10 @@ func TestPreflightEveryKindBoundariesAndInvariants(t *testing.T) {
 			if cost.bytes > 0 {
 				l, r := tc.setup(t)
 				exact := l.commitBytes() + cost.bytes
+				if l.commitMutations()+cost.mutations > l.maxCommitMutations ||
+					(cost.packBytes > 0 && l.packBytes()+1+cost.packBytes > l.maxPackBytes) {
+					t.Fatalf("bytes precondition: other cap also exceeded")
+				}
 				if err := l.setMaxCommitBytes(exact - 1); err != nil {
 					t.Fatal(err)
 				}
@@ -1164,6 +1168,10 @@ func TestPreflightEveryKindBoundariesAndInvariants(t *testing.T) {
 			if cost.mutations > 0 {
 				l, r := tc.setup(t)
 				exact := l.commitMutations() + cost.mutations
+				if l.commitBytes()+cost.bytes > l.maxCommitBytes ||
+					(cost.packBytes > 0 && l.packBytes()+1+cost.packBytes > l.maxPackBytes) {
+					t.Fatalf("mut precondition: other cap also exceeded")
+				}
 				if err := l.setMaxCommitMutations(exact - 1); err != nil {
 					t.Fatal(err)
 				}
@@ -1187,6 +1195,9 @@ func TestPreflightEveryKindBoundariesAndInvariants(t *testing.T) {
 			if cost.packBytes > 0 {
 				l, r := tc.setup(t)
 				exact := l.packBytes() + 1 + cost.packBytes
+				if l.commitBytes()+cost.bytes > l.maxCommitBytes || l.commitMutations()+cost.mutations > l.maxCommitMutations {
+					t.Fatalf("pack precondition: other cap also exceeded")
+				}
 				if err := l.setMaxPackBytes(exact - 1); err != nil {
 					t.Fatal(err)
 				}
@@ -1203,10 +1214,10 @@ func TestPreflightEveryKindBoundariesAndInvariants(t *testing.T) {
 				}
 				assertIncrementalExact(t, l, tc.name+" pack exact")
 
-				// Pack cell limit exact & -1.
+				// Pack cell limit exact & -1 (dirty: ErrWinnerTooLarge vs Full; clean: ErrWinnerTooLarge vs Applied).
 				l2, r2 := tc.setup(t)
 				cellExact := emptyPackBytes + cost.packBytes
-				if err := l2.setMaxPackBytes(10); err != nil {
+				if err := l2.setMaxPackBytes(cellExact - 1); err != nil {
 					t.Fatal(err)
 				}
 				if err := l2.setMaxPackCellBytes(cellExact - 1); err != nil {
@@ -1214,18 +1225,76 @@ func TestPreflightEveryKindBoundariesAndInvariants(t *testing.T) {
 				}
 				snap2 := cloneLease(l2)
 				if _, err := l2.Apply(r2, start); !errors.Is(err, ErrWinnerTooLarge) {
-					t.Fatalf("cell-1: got %v, want ErrWinnerTooLarge", err)
+					t.Fatalf("dirty cell-1: got %v, want ErrWinnerTooLarge", err)
 				}
-				assertLeaseUnchanged(t, tc.name+" cell-1", snap2, l2)
+				assertLeaseUnchanged(t, tc.name+" dirty cell-1", snap2, l2)
+				if err := l2.setMaxPackCellBytes(cellExact); err != nil {
+					t.Fatal(err)
+				}
+				snap2eq := cloneLease(l2)
+				if out, err := l2.Apply(r2, start); err != nil || out != Full {
+					t.Fatalf("dirty cell exact: got (%v, %v), want (Full, nil)", out, err)
+				}
+				assertLeaseUnchanged(t, tc.name+" dirty cell exact", snap2eq, l2)
+
+				lClean := load(t, "open")
+				if err := lClean.LoadWinners(loaded("open").Lease, nil); err != nil {
+					t.Fatal(err)
+				}
+				rClean := r2
+				rClean.Seq = 1
+				cleanCost, err := lClean.recordCost(rClean)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cleanCellExact := emptyPackBytes + cleanCost.packBytes
+				if err := lClean.setMaxPackBytes(cleanCellExact - 1); err != nil {
+					t.Fatal(err)
+				}
+				if err := lClean.setMaxPackCellBytes(cleanCellExact - 1); err != nil {
+					t.Fatal(err)
+				}
+				if err := lClean.setMaxCommitBytes(1); err != nil {
+					t.Fatal(err)
+				}
+				if err := lClean.setMaxCommitMutations(1); err != nil {
+					t.Fatal(err)
+				}
+				snapClean := cloneLease(lClean)
+				if _, err := lClean.Apply(rClean, start); !errors.Is(err, ErrWinnerTooLarge) {
+					t.Fatalf("clean cell-1: got %v, want ErrWinnerTooLarge", err)
+				}
+				assertLeaseUnchanged(t, tc.name+" clean cell-1", snapClean, lClean)
+				if err := lClean.setMaxPackCellBytes(cleanCellExact); err != nil {
+					t.Fatal(err)
+				}
+				if out, err := lClean.Apply(rClean, start); err != nil || out != Applied {
+					t.Fatalf("clean cell exact: got (%v, %v), want (Applied, nil)", out, err)
+				}
+				assertIncrementalExact(t, lClean, tc.name+" clean cell exact")
 			}
-			// Solo oversized dirty lease rejects nonzero-cost items.
+			// Solo oversized dirty lease rejects nonzero-cost items on byte-only or mutation-only overflow.
 			lo, ro := tc.setup(t)
 			lo.maxCommitBytes = lo.commitBytes() - 1
+			if lo.commitMutations()+cost.mutations > lo.maxCommitMutations {
+				t.Fatalf("solo-oversized byte precondition: mutations also exceeded")
+			}
 			snapO := cloneLease(lo)
 			if out, err := lo.Apply(ro, start); err != nil || out != Full {
-				t.Fatalf("solo-oversized nonzero: got (%v, %v), want (Full, nil)", out, err)
+				t.Fatalf("solo-oversized bytes nonzero: got (%v, %v), want (Full, nil)", out, err)
 			}
-			assertLeaseUnchanged(t, tc.name+" solo-oversized", snapO, lo)
+			assertLeaseUnchanged(t, tc.name+" solo-oversized bytes", snapO, lo)
+
+			loM, roM := tc.setup(t)
+			loM.maxCommitMutations = loM.commitMutations() - 1
+			if loM.commitBytes()+cost.bytes > loM.maxCommitBytes {
+				t.Fatalf("solo-oversized mut precondition: bytes also exceeded")
+			}
+			snapOM := cloneLease(loM)
+			if out, err := loM.Apply(roM, start); err != nil || out != Full {
+				t.Fatalf("solo-oversized mut nonzero: got (%v, %v), want (Full, nil)", out, err)
+			}
+			assertLeaseUnchanged(t, tc.name+" solo-oversized mut", snapOM, loM)
 		})
 	}
 
@@ -1312,29 +1381,94 @@ func TestPreflightEveryKindBoundariesAndInvariants(t *testing.T) {
 	if err := ld2.setMaxCommitMutations(ld2.commitMutations() + dc.mutations - 1); err != nil {
 		t.Fatal(err)
 	}
+	if ld2.commitBytes()+dc.bytes > ld2.maxCommitBytes || ld2.packBytes()+1+dc.packBytes > ld2.maxPackBytes {
+		t.Fatal("drain mut precondition: other cap also exceeded")
+	}
+	snapD2 := cloneLease(ld2)
 	if err := ld2.ApplyRow(row); !errors.Is(err, ErrPackFull) {
 		t.Fatalf("drain mut-1: %v", err)
 	}
+	assertLeaseUnchanged(t, "drain mut-1", snapD2, ld2)
 	if err := ld2.setMaxCommitMutations(ld2.commitMutations() + dc.mutations); err != nil {
 		t.Fatal(err)
 	}
 	if err := ld2.ApplyRow(row); err != nil {
 		t.Fatalf("drain mut exact: %v", err)
 	}
+	assertIncrementalExact(t, ld2, "drain mut exact")
 	// Pack bytes.
 	ld3 := makeDraining(t)
 	if err := ld3.setMaxPackBytes(ld3.packBytes() + 1 + dc.packBytes - 1); err != nil {
 		t.Fatal(err)
 	}
+	if ld3.commitBytes()+dc.bytes > ld3.maxCommitBytes || ld3.commitMutations()+dc.mutations > ld3.maxCommitMutations {
+		t.Fatal("drain pack precondition: other cap also exceeded")
+	}
+	snapD3 := cloneLease(ld3)
 	if err := ld3.ApplyRow(row); !errors.Is(err, ErrPackFull) {
 		t.Fatalf("drain pack-1: %v", err)
 	}
+	assertLeaseUnchanged(t, "drain pack-1", snapD3, ld3)
 	if err := ld3.setMaxPackBytes(ld3.packBytes() + 1 + dc.packBytes); err != nil {
 		t.Fatal(err)
 	}
 	if err := ld3.ApplyRow(row); err != nil {
 		t.Fatalf("drain pack exact: %v", err)
 	}
+	assertIncrementalExact(t, ld3, "drain pack exact")
+	// Pack cell limit exact & -1 on draining lease (dirty and clean).
+	dCellExact := emptyPackBytes + dc.packBytes
+	ld4 := makeDraining(t)
+	if err := ld4.setMaxPackBytes(dCellExact - 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := ld4.setMaxPackCellBytes(dCellExact - 1); err != nil {
+		t.Fatal(err)
+	}
+	snapD4 := cloneLease(ld4)
+	if err := ld4.ApplyRow(row); !errors.Is(err, ErrWinnerTooLarge) {
+		t.Fatalf("drain dirty cell-1: %v, want ErrWinnerTooLarge", err)
+	}
+	assertLeaseUnchanged(t, "drain dirty cell-1", snapD4, ld4)
+	if err := ld4.setMaxPackCellBytes(dCellExact); err != nil {
+		t.Fatal(err)
+	}
+	snapD4eq := cloneLease(ld4)
+	if err := ld4.ApplyRow(row); !errors.Is(err, ErrPackFull) {
+		t.Fatalf("drain dirty cell exact: %v, want ErrPackFull", err)
+	}
+	assertLeaseUnchanged(t, "drain dirty cell exact", snapD4eq, ld4)
+	ld4cRaw := loaded("draining")
+	ld4cRaw.Lease.BoundarySeq = spanner.NullInt64{Int64: 1, Valid: true}
+	ld4cRaw.Lease.AppliedSeq = 1
+	ld4c, err := Load(ref, ld4cRaw, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ld4c.setMaxPackBytes(dCellExact - 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := ld4c.setMaxPackCellBytes(dCellExact - 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := ld4c.setMaxCommitBytes(1); err != nil {
+		t.Fatal(err)
+	}
+	if err := ld4c.setMaxCommitMutations(1); err != nil {
+		t.Fatal(err)
+	}
+	snapD4c := cloneLease(ld4c)
+	if err := ld4c.ApplyRow(row); !errors.Is(err, ErrWinnerTooLarge) {
+		t.Fatalf("drain clean cell-1: %v, want ErrWinnerTooLarge", err)
+	}
+	assertLeaseUnchanged(t, "drain clean cell-1", snapD4c, ld4c)
+	if err := ld4c.setMaxPackCellBytes(dCellExact); err != nil {
+		t.Fatal(err)
+	}
+	if err := ld4c.ApplyRow(row); err != nil {
+		t.Fatalf("drain clean cell exact: %v", err)
+	}
+	assertIncrementalExact(t, ld4c, "drain clean cell exact")
 	// Real 8 MiB Money on clean draining lease exceeds 10 MiB after base64 expansion.
 	ldRaw := loaded("draining")
 	ldRaw.Lease.BoundarySeq = spanner.NullInt64{Int64: 1, Valid: true}
@@ -1382,13 +1516,32 @@ func TestPreflightEveryKindBoundariesAndInvariants(t *testing.T) {
 		}
 		assertLeaseUnchanged(t, string(bad.Kind), snap, lg)
 	}
-	// Preflight mutation overflow check using SatAdd.
+	// Preflight mutation-only and byte-only overflow checks using SatAdd.
 	ls := makeDirtyOpen(t, false)
 	ls.returnOps = math.MaxInt / 33
+	ls.maxCommitBytes = math.MaxInt
 	ls.maxCommitMutations = math.MaxInt - 1
+	if ls.commitBytes() > ls.maxCommitBytes {
+		t.Fatal("mutation saturation precondition: bytes exceeded")
+	}
+	snapLS := cloneLease(ls)
 	if err := ls.preflight(itemCost{mutations: 33}); !errors.Is(err, ErrPackFull) {
 		t.Fatalf("mutation saturation preflight = %v, want ErrPackFull", err)
 	}
+	assertLeaseUnchanged(t, "mutation saturation", snapLS, ls)
+
+	lsB := makeDirtyOpen(t, false)
+	lsB.wonBytes = (math.MaxInt/2 + 10000) * 3 / 4
+	lsB.maxCommitBytes = math.MaxInt - 1
+	lsB.maxCommitMutations = math.MaxInt
+	if lsB.commitBytes() <= math.MaxInt/2 || lsB.commitBytes() > lsB.maxCommitBytes || lsB.commitMutations() > lsB.maxCommitMutations {
+		t.Fatalf("byte saturation precondition: bytes=%d mut=%d", lsB.commitBytes(), lsB.commitMutations())
+	}
+	snapLSB := cloneLease(lsB)
+	if err := lsB.preflight(itemCost{bytes: math.MaxInt/2 + 10000}); !errors.Is(err, ErrPackFull) {
+		t.Fatalf("byte saturation preflight = %v, want ErrPackFull", err)
+	}
+	assertLeaseUnchanged(t, "byte saturation", snapLSB, lsB)
 }
 
 func TestChangedHoldsOnlyAndHoldRowEqual(t *testing.T) {

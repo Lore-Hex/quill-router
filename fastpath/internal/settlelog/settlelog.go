@@ -621,8 +621,12 @@ type Subscription struct {
 	outstanding map[*pubsub.Message]bool
 }
 
-// Subscribe opens it. maxOutstanding bounds the records delivered and not
-// yet acknowledged; a negative one is no bound. When Receive ends, the
+// Subscribe opens it. maxOutstanding sets the client library's
+// MaxOutstandingMessages, which bounds only delivered, unacknowledged,
+// unexpired records inside the client; once maxExtension lapses while retained,
+// the client stops counting them even though Subscription and the caller still
+// retain them until acknowledged or shutdown (see maxExtension above). A
+// negative one is no bound. When Receive ends, the
 // records it delivered and was not asked to acknowledge are asked for again
 // at once, so another member can get them (assumption A1). One the log sends
 // back on this member's closing stream is held until its deadline,
@@ -747,8 +751,10 @@ type RecordSubscription struct {
 	outstanding map[*pubsub.Message]bool
 }
 
-// SubscribeRecords opens it. maxOutstanding bounds the messages delivered
-// and not yet settled; a negative one is no bound.
+// SubscribeRecords opens it. maxOutstanding sets the client library's
+// MaxOutstandingMessages, bounding only delivered, unsettled, unexpired
+// messages inside the client; messages retained past maxExtension are no longer
+// counted against it. A negative one is no bound.
 func SubscribeRecords(client *pubsub.Client, subscription string, maxOutstanding int) *RecordSubscription {
 	sub := client.Subscriber(subscription)
 	sub.ReceiveSettings.MaxOutstandingMessages = maxOutstanding

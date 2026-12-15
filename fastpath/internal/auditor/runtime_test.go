@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -1855,6 +1856,7 @@ type memStore struct {
 	byID             map[string]store.LeaseRef
 	now              func() time.Time
 	commitCalls      [][]store.CommitRequest
+	loadCalls        int
 	readDrainCalls   int
 	stopForGapCalls  int
 	loadWinnersCalls int
@@ -1903,6 +1905,24 @@ func (m *memStore) getCommits() [][]store.CommitRequest {
 	return slices.Clone(m.commitCalls)
 }
 
+func (m *memStore) getLoadCalls() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.loadCalls
+}
+
+func (m *memStore) getReadDrainCalls() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.readDrainCalls
+}
+
+func (m *memStore) getStopForGapCalls() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.stopForGapCalls
+}
+
 func (m *memStore) FindLease(_ context.Context, leaseID string) (store.LeaseRef, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1916,6 +1936,7 @@ func (m *memStore) FindLease(_ context.Context, leaseID string) (store.LeaseRef,
 func (m *memStore) Load(_ context.Context, ref store.LeaseRef) (store.Loaded, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.loadCalls++
 	ml, ok := m.leases[ref]
 	if !ok {
 		return store.Loaded{}, store.ErrNoLease
@@ -2082,13 +2103,19 @@ func (m *memStore) ReadDrainSince(ctx context.Context, ref store.LeaseRef, curso
 	var out []store.DrainRow
 	read := cursor
 	for _, r := range ml.drain {
-		if cursor.IsZero() || !r.CommitTS.Before(cursor) {
+		if r.CommitTS.After(cursor) {
 			out = append(out, r)
 		}
 		if r.CommitTS.After(read) {
 			read = r.CommitTS
 		}
 	}
+	slices.SortFunc(out, func(a, b store.DrainRow) int {
+		if c := a.CommitTS.Compare(b.CommitTS); c != 0 {
+			return c
+		}
+		return strings.Compare(a.RecordID, b.RecordID)
+	})
 	if read.IsZero() {
 		read = m.now()
 	}
@@ -2109,6 +2136,7 @@ func (m *memStore) RetireLease(context.Context, store.LeaseRef) (store.RetireRes
 }
 
 type lapsingDelivery struct {
+	msgID    string
 	lease    string
 	data     []byte
 	at       time.Time
@@ -2133,11 +2161,12 @@ func (d *lapsingDelivery) Ack() {
 }
 
 type redeliveringSource struct {
-	mu      sync.Mutex
-	msgs    map[string][]*lapsingDelivery
-	ch      chan *lapsingDelivery
-	closed  bool
-	closeCh chan struct{}
+	mu        sync.Mutex
+	msgs      map[string][]*lapsingDelivery
+	ch        chan *lapsingDelivery
+	closed    bool
+	closeCh   chan struct{}
+	onHandled func(*lapsingDelivery)
 }
 
 func newRedeliveringSource() *redeliveringSource {
@@ -2149,7 +2178,7 @@ func newRedeliveringSource() *redeliveringSource {
 }
 
 func (s *redeliveringSource) send(msgID, lease string, data []byte, at time.Time) *lapsingDelivery {
-	d := &lapsingDelivery{lease: lease, data: data, at: at}
+	d := &lapsingDelivery{msgID: msgID, lease: lease, data: data, at: at}
 	s.mu.Lock()
 	s.msgs[msgID] = append(s.msgs[msgID], d)
 	closed := s.closed
@@ -2165,7 +2194,7 @@ func (s *redeliveringSource) lapse(msgID string) *lapsingDelivery {
 	list := s.msgs[msgID]
 	last := list[len(list)-1]
 	last.lapsed.Store(true)
-	next := &lapsingDelivery{lease: last.lease, data: last.data, at: last.at}
+	next := &lapsingDelivery{msgID: last.msgID, lease: last.lease, data: last.data, at: last.at}
 	s.msgs[msgID] = append(list, next)
 	closed := s.closed
 	s.mu.Unlock()
@@ -2193,6 +2222,9 @@ func (s *redeliveringSource) Receive(ctx context.Context, handle func(context.Co
 			return nil
 		case d := <-s.ch:
 			handle(ctx, d)
+			if s.onHandled != nil {
+				s.onHandled(d)
+			}
 		}
 	}
 }
@@ -2241,7 +2273,9 @@ func TestUnderestimateAlertsShapesAndTallyLine(t *testing.T) {
 		[]fakeDonorRow{{shard: 0, alloc: 1000}}, 1)
 
 	var nextStats *spannerpb.CommitResponse_CommitStats
-	var dropSink, dupSink, corruptSibling bool
+	var dropSink, dupSink bool
+	corruptIdx := -1
+	var wrapCalls int
 	db.onCommit = func(call int, req *spannerpb.CommitRequest) (*spannerpb.CommitResponse, error) {
 		return &spannerpb.CommitResponse{
 			CommitTimestamp: timestamppb.New(ts),
@@ -2251,6 +2285,7 @@ func TestUnderestimateAlertsShapesAndTallyLine(t *testing.T) {
 	wrap := &funcStore{
 		Store: s,
 		commit: func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error) {
+			wrapCalls++
 			if dropSink {
 				ctx = store.WithCommitStatSink(ctx, nil)
 			}
@@ -2258,8 +2293,8 @@ func TestUnderestimateAlertsShapesAndTallyLine(t *testing.T) {
 			if dupSink && err == nil {
 				_, _, _ = s.Commit(ctx, reqs)
 			}
-			if corruptSibling && err == nil && len(res) > 0 {
-				res[0].State = "bogus"
+			if corruptIdx >= 0 && err == nil && corruptIdx < len(res) {
+				res[corruptIdx].State = "bogus"
 			}
 			return res, cts, err
 		},
@@ -2268,6 +2303,7 @@ func TestUnderestimateAlertsShapesAndTallyLine(t *testing.T) {
 	runOne := func(t *testing.T, rt *Runtime, recs ...record.Record) {
 		t.Helper()
 		h, _ := makeHeldLease(t, r, store.Lease{State: "open", Allocation: 1000, Granted: 1000}, recs...)
+		accountPending(rt, h)
 		rt.runCommit(context.Background(), []*held{h}, []store.CommitRequest{h.lease.Request()},
 			func(h *held) int { return h.applied })
 	}
@@ -2318,6 +2354,7 @@ func TestUnderestimateAlertsShapesAndTallyLine(t *testing.T) {
 	// (4) Exact equality ActualMutations == EstMutations -> no alert, underestimates == 0.
 	ts = ts.Add(time.Minute)
 	hEq, _ := makeHeldLease(t, r, store.Lease{State: "open", Allocation: 1000, Granted: 1000}, refund(1, "a1"))
+	accountPending(rt, hEq)
 	est := hEq.lease.Request().WriteMutations()
 	nextStats = &spannerpb.CommitResponse_CommitStats{MutationCount: int64(est)}
 	rt.runCommit(context.Background(), []*held{hEq}, []store.CommitRequest{hEq.lease.Request()},
@@ -2367,21 +2404,48 @@ func TestUnderestimateAlertsShapesAndTallyLine(t *testing.T) {
 	*alerts = nil
 	alertsMu.Unlock()
 
-	// (7) Underestimate still alerts on malformed-sibling commit when valid CommitStat arrived.
+	// (7) Mixed 2-lease batch: valid sibling commits and acks while malformed sibling drops,
+	// no solo fanout occurs, and underestimate still alerts when valid CommitStat arrived.
 	ts = ts.Add(time.Minute)
+	rSib := store.LeaseRef{Workspace: "ws-secret-sib", LeaseID: "lease-u1-sib"}
 	addFakeLease(db, r, store.Lease{State: "open", Allocation: 1000, Granted: 1000, CommitVersion: 0},
 		[]fakeDonorRow{{shard: 0, alloc: 1000}}, 1)
-	corruptSibling = true
-	nextStats = &spannerpb.CommitResponse_CommitStats{MutationCount: int64(est) + 9}
-	runOne(t, rt, refund(1, "a1"))
-	corruptSibling = false
+	addFakeLease(db, rSib, store.Lease{State: "open", Allocation: 1000, Granted: 1000, CommitVersion: 0},
+		[]fakeDonorRow{{shard: 0, alloc: 1000}}, 1)
+	hOk, dOk := makeHeldLease(t, r, store.Lease{State: "open", Allocation: 1000, Granted: 1000}, refund(1, "a1"))
+	hBad, dBad := makeHeldLease(t, rSib, store.Lease{State: "open", Allocation: 1000, Granted: 1000}, refund(1, "b1"))
+	accountPending(rt, hOk, hBad)
+	reqOk, reqBad := hOk.lease.Request(), hBad.lease.Request()
+	estPair := reqOk.WriteMutations() + reqBad.WriteMutations()
+	corruptIdx = 1
+	wrapCalls = 0
+	nextStats = &spannerpb.CommitResponse_CommitStats{MutationCount: int64(estPair) + 9}
+	hOk.mu.Lock()
+	hBad.mu.Lock()
+	inv := rt.commit(context.Background(), []*held{hOk, hBad}, []store.CommitRequest{reqOk, reqBad})
+	hOk.mu.Unlock()
+	hBad.mu.Unlock()
+	corruptIdx = -1
+	if inv != 1 || wrapCalls != 1 {
+		t.Fatalf("malformed sibling triggered fanout: inv=%d calls=%d", inv, wrapCalls)
+	}
+	if hOk.lease == nil || hOk.lease.version != 1 || dOk[0].acked() != 1 || hOk.quarantined {
+		t.Fatalf("valid sibling not preserved: lease=%v ack=%d q=%v", hOk.lease, dOk[0].acked(), hOk.quarantined)
+	}
+	if hBad.lease != nil || dBad[0].acked() != 0 || hBad.quarantined {
+		t.Fatalf("malformed sibling not cleanly dropped: lease=%v ack=%d q=%v", hBad.lease, dBad[0].acked(), hBad.quarantined)
+	}
 	tl = rt.TakeTally(minuteEnd(ts), ts.Add(time.Minute), 60, true)
-	if tl.Malformed != 1 || tl.Failures != 1 || tl.FailureClasses["malformed"] != 1 || tl.Successes != 0 || tl.StatsCallbacks != 0 {
+	if tl.AcceptedEntries != 2 || tl.CommittedLeases != 1 || tl.Refusals != 0 || tl.Malformed != 1 ||
+		tl.Failures != 1 || !reflect.DeepEqual(tl.FailureClasses, map[string]int64{"malformed": 1}) ||
+		tl.Successes != 0 || tl.StatsCallbacks != 0 || tl.Underestimates != 0 {
 		t.Fatalf("malformed sibling tally = %+v", tl)
 	}
 	alertsMu.Lock()
-	if len(*alerts) != 1 || (*alerts)[0].what != AlertCommitMutationUnderestimate {
-		t.Fatalf("malformed sibling underestimate alert = %+v", *alerts)
+	wantSub := fmt.Sprintf("lease=%s committed=2 estimated=%d actual=%d", r.LeaseID, estPair, estPair+9)
+	if len(*alerts) != 1 || (*alerts)[0].what != AlertCommitMutationUnderestimate ||
+		(*alerts)[0].subject != wantSub || strings.Contains((*alerts)[0].subject, "ws-secret") {
+		t.Fatalf("malformed sibling underestimate alert = %+v, want %q", *alerts, wantSub)
 	}
 	*alerts = nil
 	alertsMu.Unlock()
@@ -2440,6 +2504,7 @@ func TestUnderestimateAlertsShapesAndTallyLine(t *testing.T) {
 		}
 		h1, _ := makeHeldLease(t, r, store.Lease{State: "open", Allocation: 1000, Granted: 1000}, recs1...)
 		h2, _ := makeHeldLease(t, r2, store.Lease{State: "open", Allocation: 1000, Granted: 1000}, recs2...)
+		accountPending(rt, h1, h2)
 		rt.runCommit(context.Background(), []*held{h1, h2},
 			[]store.CommitRequest{h1.lease.Request(), h2.lease.Request()},
 			func(h *held) int { return h.applied })
@@ -2515,8 +2580,36 @@ func TestUnderestimateAlertsShapesAndTallyLine(t *testing.T) {
 	}
 }
 
+func batchLeaseIDs(calls [][]store.CommitRequest) [][]string {
+	out := make([][]string, len(calls))
+	for i, call := range calls {
+		ids := make([]string, len(call))
+		for j, req := range call {
+			ids[j] = req.Ref.LeaseID
+		}
+		out[i] = ids
+	}
+	return out
+}
+
+func measureOpenLease(t *testing.T, r store.LeaseRef, recs ...record.Record) (int, int) {
+	t.Helper()
+	h, _ := makeHeldLease(t, r, store.Lease{State: "open", Allocation: 1000, Granted: 1000}, recs...)
+	req := h.lease.Request()
+	return req.WriteBytes(h.lease.packBytes()), req.WriteMutations()
+}
+
+func heldCommitCost(h *held) (int, int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	req := h.lease.Request()
+	return req.WriteBytes(h.lease.packBytes()), req.WriteMutations()
+}
+
 func TestBatching101LeaseOversizeSatAddAndBadSuffix(t *testing.T) {
-	// (a) 101-lease regression (scaled): 1 lease near maxCommitBytes, 98 tiny, 2 manifest leases.
+	// (a) 101-lease regression: L000 splits strictly on bytes; the 100-lease suffix
+	// L001..L100 (98 tiny refunds + two 250-hold manifests) fits maxCommitBytes and
+	// splits strictly on maxCommitMutations between L099 and L100.
 	ms := newMemStore()
 	clock := &fakeClock{t: start}
 	addOpen := func(id string, recs ...record.Record) (store.LeaseRef, []*fakeDelivery) {
@@ -2528,183 +2621,432 @@ func TestBatching101LeaseOversizeSatAddAndBadSuffix(t *testing.T) {
 		}
 		return r, ds
 	}
-	// Measure one 30-hold manifest mutation cost (scaled from 3000) and one large heartbeat byte cost.
-	bigHB := hb(1, "big", 1, 1)
-	bigHB.Basis = bytes.Repeat([]byte("b"), 40000)
-	hh30 := make([]record.HeldHold, 30)
-	for i := range 30 {
-		hh30[i] = record.HeldHold{Auth: fmt.Sprintf("h%02d", i), Estimate: 1, Deadline: deadline, Boot: boot}
+	const manifestHolds = 250
+	hh250 := make([]record.HeldHold, manifestHolds)
+	wantManifestAuths := make([]string, manifestHolds)
+	for i := range manifestHolds {
+		auth := fmt.Sprintf("h%03d", i)
+		hh250[i] = record.HeldHold{Auth: auth, Estimate: 1, Deadline: deadline, Boot: boot}
+		wantManifestAuths[i] = auth
 	}
-	probeMan := load(t, "open")
-	_ = probeMan.LoadWinners(loaded("open").Lease, nil)
-	apply(t, probeMan, Applied, chunkRec(1, hh30...), manifestRec(2, digestOf(t, hh30...), 1))
-	manMut := probeMan.commitMutations() // 38 + 30*18 = 578
-	probeBig := load(t, "open")
-	apply(t, probeBig, Applied, bigHB)
-	bigBytes := probeBig.commitBytes()
-	probeTiny := load(t, "open")
-	apply(t, probeTiny, Applied, refund(1, "t"))
-	tinyBytes := probeTiny.commitBytes()
+	dMan := digestOf(t, hh250...)
 
-	// Pick maxCommitBytes so L000 + L001 exceeds bytes (early preflush after L000),
-	// 98 tiny leases fit in batches, and maxCommitMutations allows 1 manifest (not 2).
-	maxB := bigBytes + tinyBytes - 1
-	if maxB < 98*tinyBytes {
-		maxB = 98 * tinyBytes
-		bigHB.Basis = bytes.Repeat([]byte("b"), (maxB-tinyBytes)*3/4)
-		probeBig2 := load(t, "open")
-		apply(t, probeBig2, Applied, bigHB)
-		maxB = probeBig2.commitBytes() + tinyBytes - 1
-	}
-	maxM := manMut + 100 // 1 manifest fits, 2 manifests (2*manMut) exceed cap, 98 tiny (98*39) > maxM so scale down or raise 98 tiny? Wait:
-	// Use MaxBatch = 100 and set maxM so 2 manifests exceed maxM while 98 tiny + 1 manifest fit.
-	maxM = manMut*2 - 1
-	if 98*probeTiny.commitMutations()+manMut > maxM {
-		// Use larger manifest (250 holds -> 4538 mut) so 98*39 + 4538 < 2*4538!
-		hh250 := make([]record.HeldHold, 250)
-		for i := range 250 {
-			hh250[i] = record.HeldHold{Auth: fmt.Sprintf("h%03d", i), Estimate: 1, Deadline: deadline, Boot: boot}
+	var suffix98Bytes, suffix98Mut, tiny1Bytes int
+	for i := 1; i <= 98; i++ {
+		id := fmt.Sprintf("L%03d", i)
+		r := store.LeaseRef{Workspace: "ws-" + id, LeaseID: id}
+		b, m := measureOpenLease(t, r, refund(1, "t"))
+		if i == 1 {
+			tiny1Bytes = b
 		}
-		hh30 = hh250
-		pm := load(t, "open")
-		_ = pm.LoadWinners(loaded("open").Lease, nil)
-		apply(t, pm, Applied, chunkRec(1, hh30...), manifestRec(2, digestOf(t, hh30...), 1))
-		manMut = pm.commitMutations()
-		maxM = manMut*2 - 1
-		if maxB < pm.commitBytes()*3 {
-			maxB = pm.commitBytes() * 3
-			bigHB.Basis = bytes.Repeat([]byte("b"), (maxB-tinyBytes)*3/4)
-			pb := load(t, "open")
-			apply(t, pb, Applied, bigHB)
-			maxB = pb.commitBytes() + tinyBytes - 1
-		}
+		suffix98Bytes += b
+		suffix98Mut += m
 	}
-	rt, _, _ := newOfflineRuntime(t, ms, clock, func(c *Config) {
+	r99 := store.LeaseRef{Workspace: "ws-L099", LeaseID: "L099"}
+	r100 := store.LeaseRef{Workspace: "ws-L100", LeaseID: "L100"}
+	manRecs := []record.Record{chunkRec(1, hh250...), manifestRec(2, dMan, 1)}
+	man99Bytes, man99Mut := measureOpenLease(t, r99, manRecs...)
+	man100Bytes, man100Mut := measureOpenLease(t, r100, manRecs...)
+	suffix100Bytes := suffix98Bytes + man99Bytes + man100Bytes
+
+	r0 := store.LeaseRef{Workspace: "ws-L000", LeaseID: "L000"}
+	bigHB := hb(1, "big", 1, 1)
+	bigBaseBytes, _ := measureOpenLease(t, r0, bigHB)
+	needBasis := suffix100Bytes + 1024 - bigBaseBytes
+	if needBasis > 0 {
+		bigHB.Basis = bytes.Repeat([]byte("b"), needBasis*3/4+3)
+	}
+	bigBytes, _ := measureOpenLease(t, r0, bigHB)
+
+	maxB := bigBytes + tiny1Bytes - 1
+	maxM := man99Mut + man100Mut - 1
+	if maxB > store.MaxCommitBytes || maxM > store.MaxCommitMutations {
+		t.Fatalf("scaled caps exceed store limits: maxB=%d/%d maxM=%d/%d",
+			maxB, store.MaxCommitBytes, maxM, store.MaxCommitMutations)
+	}
+
+	rt, alerts, alertsMu := newOfflineRuntime(t, ms, clock, func(c *Config) {
 		c.MaxBatch = 100
 		c.maxCommitBytes = maxB
 		c.maxCommitMutations = maxM
 	})
+	var allDeliveries []*fakeDelivery
 	_, ds0 := addOpen("L000", bigHB)
+	allDeliveries = append(allDeliveries, ds0...)
 	handleAll(rt, ds0...)
 	for i := 1; i <= 98; i++ {
 		_, ds := addOpen(fmt.Sprintf("L%03d", i), refund(1, "t"))
+		allDeliveries = append(allDeliveries, ds...)
 		handleAll(rt, ds...)
 	}
-	dMan := digestOf(t, hh30...)
-	_, ds99 := addOpen("L099", chunkRec(1, hh30...), manifestRec(2, dMan, 1))
-	_, ds100 := addOpen("L100", chunkRec(1, hh30...), manifestRec(2, dMan, 1))
+	_, ds99 := addOpen("L099", manRecs...)
+	_, ds100 := addOpen("L100", manRecs...)
+	allDeliveries = append(allDeliveries, ds99...)
+	allDeliveries = append(allDeliveries, ds100...)
 	handleAll(rt, ds99...)
 	handleAll(rt, ds100...)
-	// Pre-populate LoadWinners by marking leases open? handle calls apply -> Behind -> LoadWinners!
-	round(rt)
-	for _, call := range ms.getCommits() {
-		if len(call) > 1 {
-			var sumB, sumM int
-			for _, req := range call {
-				sumB += req.WriteBytes(-1)
-				sumM += req.WriteMutations()
-			}
-			if sumB > maxB || sumM > maxM {
-				t.Fatalf("multi-lease batch exceeded cap: len=%d bytes=%d/%d mut=%d/%d", len(call), sumB, maxB, sumM, maxM)
-			}
-			has99, has100 := false, false
-			for _, req := range call {
-				if req.Ref.LeaseID == "L099" {
-					has99 = true
-				}
-				if req.Ref.LeaseID == "L100" {
-					has100 = true
-				}
-			}
-			if has99 && has100 {
-				t.Fatal("two large manifests were combined in one batch")
-			}
+
+	// Verify exact isolation preconditions directly on the live held leases before round().
+	for i := 0; i <= 100; i++ {
+		id := fmt.Sprintf("L%03d", i)
+		h := rt.held(id)
+		h.mu.Lock()
+		dirty, paused := h.lease != nil && h.lease.Dirty(), h.paused
+		h.mu.Unlock()
+		if !dirty || paused {
+			t.Fatalf("lease %s precondition: dirty=%v paused=%v, want true false", id, dirty, paused)
+		}
+	}
+	gotBigB, gotBigM := heldCommitCost(rt.held("L000"))
+	gotTiny1B, gotTiny1M := heldCommitCost(rt.held("L001"))
+	var got98B, got98M int
+	for i := 1; i <= 98; i++ {
+		b, m := heldCommitCost(rt.held(fmt.Sprintf("L%03d", i)))
+		got98B += b
+		got98M += m
+	}
+	got99B, got99M := heldCommitCost(rt.held("L099"))
+	got100B, got100M := heldCommitCost(rt.held("L100"))
+	if gotBigB > maxB || gotBigM > maxM {
+		t.Fatalf("L000 must fit alone: bytes=%d/%d mut=%d/%d", gotBigB, maxB, gotBigM, maxM)
+	}
+	if gotBigB+gotTiny1B <= maxB {
+		t.Fatalf("L000+L001 must exceed maxB: %d+%d <= %d", gotBigB, gotTiny1B, maxB)
+	}
+	if gotBigM+gotTiny1M > maxM {
+		t.Fatalf("L000+L001 must fit maxM: %d+%d > %d", gotBigM, gotTiny1M, maxM)
+	}
+	if gotBigM+got98M+got99M > maxM {
+		t.Fatalf("L000..L099 must fit maxM so L000 splits strictly on bytes: %d > %d", gotBigM+got98M+got99M, maxM)
+	}
+	if got98B+got99B+got100B > maxB {
+		t.Fatalf("L001..L100 suffix must fit maxB: %d > %d", got98B+got99B+got100B, maxB)
+	}
+	if got98M+got99M > maxM {
+		t.Fatalf("L001..L099 must fit maxM: %d > %d", got98M+got99M, maxM)
+	}
+	if got98M+got99M+got100M <= maxM || got99M+got100M <= maxM {
+		t.Fatalf("L001..L100 and L099+L100 must exceed maxM: suffix=%d pair=%d maxM=%d",
+			got98M+got99M+got100M, got99M+got100M, maxM)
+	}
+	if got99B > maxB || got99M > maxM || got100B > maxB || got100M > maxM {
+		t.Fatalf("manifests must fit individually: L099=(%d,%d) L100=(%d,%d) cap=(%d,%d)",
+			got99B, got99M, got100B, got100M, maxB, maxM)
+	}
+	for i, d := range allDeliveries {
+		if d.acked() != 0 {
+			t.Fatalf("delivery %d acked before round", i)
 		}
 	}
 
-	// (b) Large PutChunks splits batches at maxCommitBytes; solo oversize fires AlertCommitTooLarge
-	// once across retries, clears on smaller commit, and stopAtGap alerts when oversized.
-	ms2 := newMemStore()
-	rt2, alerts2, alertsMu2 := newOfflineRuntime(t, ms2, clock, func(c *Config) {
-		c.maxCommitBytes = tinyBytes + 5000
-		c.maxCommitMutations = 100
+	round(rt)
+	calls := ms.getCommits()
+	wantMid := make([]string, 99)
+	for i := range 99 {
+		wantMid[i] = fmt.Sprintf("L%03d", i+1)
+	}
+	wantBatches := [][]string{{"L000"}, wantMid, {"L100"}}
+	if got := batchLeaseIDs(calls); !reflect.DeepEqual(got, wantBatches) {
+		t.Fatalf("batch layout = %v, want 3 batches ([L000], [L001..L099], [L100])", got)
+	}
+	for _, mc := range []struct {
+		id  string
+		req store.CommitRequest
+	}{
+		{"L099", calls[1][98]},
+		{"L100", calls[2][0]},
+	} {
+		if mc.req.Ref.LeaseID != mc.id || mc.req.HoldsListedSeq == nil || *mc.req.HoldsListedSeq != 2 ||
+			len(mc.req.PutChunks) != 0 || len(mc.req.PutHolds) != manifestHolds {
+			t.Fatalf("%s manifest header mismatch: id=%s listed=%v chunks=%d holds=%d",
+				mc.id, mc.req.Ref.LeaseID, mc.req.HoldsListedSeq, len(mc.req.PutChunks), len(mc.req.PutHolds))
+		}
+		gotAuths := make([]string, len(mc.req.PutHolds))
+		for i, hold := range mc.req.PutHolds {
+			if !hold.Listed || hold.Estimate != 1 || !bytes.Equal(hold.Boot, boot) {
+				t.Fatalf("%s hold %d unexpected: %+v", mc.id, i, hold)
+			}
+			gotAuths[i] = hold.AuthorizationID
+		}
+		if !slices.Equal(gotAuths, wantManifestAuths) {
+			t.Fatalf("%s manifest auths mismatch", mc.id)
+		}
+	}
+	if len(allDeliveries) != 103 {
+		t.Fatalf("expected 103 deliveries, got %d", len(allDeliveries))
+	}
+	for i, d := range allDeliveries {
+		if d.acked() != 1 {
+			t.Fatalf("delivery %d acked = %d, want 1", i, d.acked())
+		}
+	}
+	alertsMu.Lock()
+	if len(*alerts) != 0 {
+		t.Fatalf("unexpected alerts in 101-lease regression: %+v", *alerts)
+	}
+	alertsMu.Unlock()
+
+	// (b1) Large PutChunks splits batches strictly on maxCommitBytes (not maxCommitMutations).
+	msChunk := newMemStore()
+	okCRef := store.LeaseRef{Workspace: "ws-okc", LeaseID: "A-ok"}
+	chunkRef := store.LeaseRef{Workspace: "ws-chunk", LeaseID: "B-chunk"}
+	chunkHolds := []record.HeldHold{{Auth: "ch1", Estimate: 10, Deadline: deadline, Boot: bytes.Repeat([]byte("c"), 16000)}}
+	chunkRecord := chunkRec(1, chunkHolds...)
+	okCB, okCM := measureOpenLease(t, okCRef, refund(1, "ok"))
+	chCB, chCM := measureOpenLease(t, chunkRef, chunkRecord)
+	chunkMaxB := chCB + okCB - 1
+	chunkMaxM := okCM + chCM + 100
+	if okCB > chunkMaxB || chCB > chunkMaxB || okCB+chCB <= chunkMaxB || okCM+chCM > chunkMaxM {
+		t.Fatalf("PutChunks split precondition failed: ok=(%d,%d) ch=(%d,%d) cap=(%d,%d)",
+			okCB, okCM, chCB, chCM, chunkMaxB, chunkMaxM)
+	}
+	msChunk.addLease(store.Lease{Ref: okCRef, State: "open", Allocation: 1000, Granted: 1000})
+	msChunk.addLease(store.Lease{Ref: chunkRef, State: "open", Allocation: 1000, Granted: 1000})
+	rtChunk, alertsChunk, _ := newOfflineRuntime(t, msChunk, clock, func(c *Config) {
+		c.maxCommitBytes = chunkMaxB
+		c.maxCommitMutations = chunkMaxM
 	})
-	overRef := store.LeaseRef{Workspace: "ws-over", LeaseID: "B-over"}
-	okRef := store.LeaseRef{Workspace: "ws-ok", LeaseID: "A-ok"}
-	ms2.addLease(store.Lease{Ref: overRef, State: "open", Allocation: 1000, Granted: 1000})
-	ms2.addLease(store.Lease{Ref: okRef, State: "open", Allocation: 1000, Granted: 1000})
+	dOkC := on(t, okCRef, refund(1, "ok"))
+	dChC := on(t, chunkRef, chunkRecord)
+	handleAll(rtChunk, dOkC, dChC)
+	round(rtChunk)
+	chCalls := msChunk.getCommits()
+	if got := batchLeaseIDs(chCalls); !reflect.DeepEqual(got, [][]string{{"A-ok"}, {"B-chunk"}}) {
+		t.Fatalf("PutChunks split batches = %v, want [[A-ok] [B-chunk]]", got)
+	}
+	wantChunkJSON := encoded(chunkHolds)
+	if len(chCalls[1][0].PutChunks) != 1 || chCalls[1][0].PutChunks[0].Seq != 1 ||
+		!bytes.Equal(chCalls[1][0].PutChunks[0].Holds, wantChunkJSON) {
+		t.Fatalf("PutChunks payload mismatch: %+v", chCalls[1][0].PutChunks)
+	}
+	if dOkC.acked() != 1 || dChC.acked() != 1 || len(*alertsChunk) != 0 {
+		t.Fatalf("PutChunks acks/alerts: ok=%d ch=%d alerts=%+v", dOkC.acked(), dChC.acked(), *alertsChunk)
+	}
+
+	// (b1m) Independent mutation-only batch split vs exact fit.
+	for _, tc := range []struct {
+		name      string
+		delta     int
+		wantCalls [][]string
+	}{
+		{"split at cap-1", -1, [][]string{{"A-m1"}, {"B-m2"}}},
+		{"fit at exact cap", 0, [][]string{{"A-m1", "B-m2"}}},
+	} {
+		t.Run("mutation batch "+tc.name, func(t *testing.T) {
+			msM := newMemStore()
+			r1 := store.LeaseRef{Workspace: "ws-m1", LeaseID: "A-m1"}
+			r2 := store.LeaseRef{Workspace: "ws-m2", LeaseID: "B-m2"}
+			b1, m1 := measureOpenLease(t, r1, refund(1, "x"))
+			b2, m2 := measureOpenLease(t, r2, refund(1, "y"))
+			capM := m1 + m2 + tc.delta
+			if b1+b2 > store.MaxCommitBytes || m1 > capM || m2 > capM {
+				t.Fatalf("precondition failed: b=(%d,%d) m=(%d,%d) capM=%d", b1, b2, m1, m2, capM)
+			}
+			msM.addLease(store.Lease{Ref: r1, State: "open", Allocation: 1000, Granted: 1000})
+			msM.addLease(store.Lease{Ref: r2, State: "open", Allocation: 1000, Granted: 1000})
+			rtM, alertsM, _ := newOfflineRuntime(t, msM, clock, func(c *Config) {
+				c.maxCommitBytes = store.MaxCommitBytes
+				c.maxCommitMutations = capM
+			})
+			d1, d2 := on(t, r1, refund(1, "x")), on(t, r2, refund(1, "y"))
+			handleAll(rtM, d1, d2)
+			round(rtM)
+			if got := batchLeaseIDs(msM.getCommits()); !reflect.DeepEqual(got, tc.wantCalls) {
+				t.Fatalf("batches = %v, want %v", got, tc.wantCalls)
+			}
+			if d1.acked() != 1 || d2.acked() != 1 || len(*alertsM) != 0 {
+				t.Fatalf("acks=[%d %d] alerts=%+v", d1.acked(), d2.acked(), *alertsM)
+			}
+		})
+	}
+
+	// (b2) Solo oversize (byte-only and mutation-only) isolates solo, fires AlertCommitTooLarge
+	// once across retries, clears on a smaller commit, and re-fires on the next oversize.
 	overHB := hb(1, "o", 1, 1)
 	overHB.Basis = bytes.Repeat([]byte("x"), 20000)
-	dOk := on(t, okRef, refund(1, "ok"))
-	dOver := on(t, overRef, overHB)
-	handleAll(rt2, dOk, dOver)
-	// First attempt on B-over fails with non-local Unavailable; A-ok succeeds; alert fires once.
-	var failOver atomic.Bool
-	failOver.Store(true)
-	ms2.onCommit = func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
-		if len(reqs) == 1 && reqs[0].Ref == overRef && failOver.Load() {
-			return nil, time.Time{}, status.Error(codes.Unavailable, "retry"), true
-		}
-		return nil, time.Time{}, nil, false
-	}
-	round(rt2)
-	if dOk.acked() != 1 || dOver.acked() != 0 {
-		t.Fatalf("after first round: ok=%d over=%d", dOk.acked(), dOver.acked())
-	}
-	round(rt2) // retry B-over still fails: alert must not repeat
-	alertsMu2.Lock()
-	if len(*alerts2) != 1 || (*alerts2)[0].what != AlertCommitTooLarge || (*alerts2)[0].subject != overRef.LeaseID {
-		t.Fatalf("oversize alerts = %+v, want 1", *alerts2)
-	}
-	alertsMu2.Unlock()
-	failOver.Store(false)
-	round(rt2) // B-over succeeds: clears oversizeTold
-	if dOver.acked() != 1 {
-		t.Fatalf("B-over not acked after recovery")
-	}
-	// Smaller commit then another oversize fires again.
-	handleAll(rt2, on(t, overRef, refund(2, "small")))
-	round(rt2)
 	overHB2 := hb(3, "o2", 1, 1)
 	overHB2.Basis = bytes.Repeat([]byte("y"), 20000)
-	handleAll(rt2, on(t, overRef, overHB2))
-	round(rt2)
-	alertsMu2.Lock()
-	if len(*alerts2) != 2 {
-		t.Fatalf("expected oversize alert to re-fire after clearing, got %d", len(*alerts2))
+	for _, tc := range []struct {
+		name     string
+		overRec1 record.Record
+		overRec2 record.Record
+		byteOnly bool
+	}{
+		{"byte-only", overHB, overHB2, true},
+		{"mutation-only", settle(1, "s1", 1, 0), settle(3, "s2", 1, 0), false},
+	} {
+		t.Run("solo oversize "+tc.name, func(t *testing.T) {
+			ms2 := newMemStore()
+			okRef := store.LeaseRef{Workspace: "ws-ok", LeaseID: "A-ok"}
+			overRef := store.LeaseRef{Workspace: "ws-over", LeaseID: "B-over"}
+			okB, okM := measureOpenLease(t, okRef, refund(1, "ok"))
+			ovB, ovM := measureOpenLease(t, overRef, tc.overRec1)
+			capB, capM := store.MaxCommitBytes, store.MaxCommitMutations
+			if tc.byteOnly {
+				capB = ovB - 1
+				if okB > capB || ovB <= capB || ovM > capM {
+					t.Fatalf("byte-only precondition: ok=(%d,%d) ov=(%d,%d) cap=(%d,%d)", okB, okM, ovB, ovM, capB, capM)
+				}
+			} else {
+				capM = ovM - 1
+				if okM > capM || ovM <= capM || okB+ovB > capB {
+					t.Fatalf("mutation-only precondition: ok=(%d,%d) ov=(%d,%d) cap=(%d,%d)", okB, okM, ovB, ovM, capB, capM)
+				}
+			}
+			rt2, alerts2, alertsMu2 := newOfflineRuntime(t, ms2, clock, func(c *Config) {
+				c.maxCommitBytes = capB
+				c.maxCommitMutations = capM
+			})
+			ms2.addLease(store.Lease{Ref: overRef, State: "open", Allocation: 1000, Granted: 1000})
+			ms2.addLease(store.Lease{Ref: okRef, State: "open", Allocation: 1000, Granted: 1000})
+			dOk := on(t, okRef, refund(1, "ok"))
+			dOver := on(t, overRef, tc.overRec1)
+			handleAll(rt2, dOk, dOver)
+			var failOver atomic.Bool
+			failOver.Store(true)
+			ms2.onCommit = func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
+				if len(reqs) == 1 && reqs[0].Ref == overRef && failOver.Load() {
+					return nil, time.Time{}, status.Error(codes.Unavailable, "retry"), true
+				}
+				return nil, time.Time{}, nil, false
+			}
+			round(rt2)
+			if got := batchLeaseIDs(ms2.getCommits()); !reflect.DeepEqual(got, [][]string{{"A-ok"}, {"B-over"}}) {
+				t.Fatalf("first round batches = %v, want [[A-ok] [B-over]]", got)
+			}
+			if dOk.acked() != 1 || dOver.acked() != 0 {
+				t.Fatalf("after first round: ok=%d over=%d", dOk.acked(), dOver.acked())
+			}
+			round(rt2) // retry B-over still fails: alert must not repeat
+			alertsMu2.Lock()
+			if len(*alerts2) != 1 || (*alerts2)[0].what != AlertCommitTooLarge || (*alerts2)[0].subject != overRef.LeaseID {
+				t.Fatalf("oversize alerts = %+v, want 1", *alerts2)
+			}
+			alertsMu2.Unlock()
+			failOver.Store(false)
+			round(rt2) // B-over succeeds: clears oversizeTold
+			if dOver.acked() != 1 {
+				t.Fatalf("B-over not acked after recovery")
+			}
+			handleAll(rt2, on(t, overRef, refund(2, "small")))
+			round(rt2)
+			dOver2 := on(t, overRef, tc.overRec2)
+			handleAll(rt2, dOver2)
+			round(rt2)
+			if dOver2.acked() != 1 {
+				t.Fatalf("second oversize not acked")
+			}
+			alertsMu2.Lock()
+			if len(*alerts2) != 2 || (*alerts2)[1].what != AlertCommitTooLarge || (*alerts2)[1].subject != overRef.LeaseID {
+				t.Fatalf("expected oversize alert to re-fire after clearing, got %+v", *alerts2)
+			}
+			alertsMu2.Unlock()
+		})
 	}
-	*alerts2 = nil
-	alertsMu2.Unlock()
-	// stopAtGap fires AlertCommitTooLarge when oversized on mutations.
-	gapRef := store.LeaseRef{Workspace: "ws-gap", LeaseID: "C-gap"}
-	ms2.addLease(store.Lease{Ref: gapRef, State: "open", Allocation: 1000, Granted: 1000})
-	// settle with Charge=1 adds 2560 money mutations > 100.
-	handleAll(rt2, on(t, gapRef, settle(1, "s", 1, 0)), on(t, gapRef, settle(3, "gap", 1, 0)))
-	alertsMu2.Lock()
-	foundOver := slices.ContainsFunc(*alerts2, func(a alertEntry) bool { return a.what == AlertCommitTooLarge && a.subject == gapRef.LeaseID })
-	alertsMu2.Unlock()
-	if !foundOver {
-		t.Fatalf("stopAtGap did not emit AlertCommitTooLarge")
+
+	// (b3) stopAtGap fires AlertCommitTooLarge independently on byte-only or mutation-only
+	// oversize, and stays silent at exact equality on both axes.
+	gapHB := hb(1, "gh", 1, 1)
+	gapHB.Basis = bytes.Repeat([]byte("g"), 20000)
+	for _, tc := range []struct {
+		name      string
+		rec       record.Record
+		mode      string
+		wantAlert bool
+	}{
+		{"byte-only oversize", gapHB, "byte", true},
+		{"mutation-only oversize", settle(1, "gs", 1, 0), "mut", true},
+		{"exact equality", settle(1, "ge", 1, 0), "exact", false},
+	} {
+		t.Run("stopAtGap "+tc.name, func(t *testing.T) {
+			msG := newMemStore()
+			gapRef := store.LeaseRef{Workspace: "ws-gap", LeaseID: "C-gap"}
+			recB, recM := measureOpenLease(t, gapRef, tc.rec)
+			capB, capM := store.MaxCommitBytes, store.MaxCommitMutations
+			switch tc.mode {
+			case "byte":
+				capB = recB - 1
+				if recB <= capB || recM > capM {
+					t.Fatalf("byte precondition: (%d,%d) cap=(%d,%d)", recB, recM, capB, capM)
+				}
+			case "mut":
+				capM = recM - 1
+				if recB > capB || recM <= capM {
+					t.Fatalf("mut precondition: (%d,%d) cap=(%d,%d)", recB, recM, capB, capM)
+				}
+			case "exact":
+				capB, capM = recB, recM
+			}
+			msG.addLease(store.Lease{Ref: gapRef, State: "open", Allocation: 1000, Granted: 1000})
+			rtG, alertsG, alertsMuG := newOfflineRuntime(t, msG, clock, func(c *Config) {
+				c.maxCommitBytes = capB
+				c.maxCommitMutations = capM
+			})
+			d1 := on(t, gapRef, tc.rec)
+			dGap := on(t, gapRef, refund(3, "gap"))
+			handleAll(rtG, d1, dGap)
+			if d1.acked() != 1 || dGap.acked() != 1 || msG.stopForGapCalls != 1 {
+				t.Fatalf("stopAtGap outcome: d1=%d dGap=%d stopForGap=%d", d1.acked(), dGap.acked(), msG.stopForGapCalls)
+			}
+			alertsMuG.Lock()
+			overCount, gapCount := 0, 0
+			for _, a := range *alertsG {
+				if a.subject != gapRef.LeaseID {
+					t.Fatalf("unexpected alert subject: %+v", a)
+				}
+				switch a.what {
+				case AlertCommitTooLarge:
+					overCount++
+				case AlertGap:
+					gapCount++
+				}
+			}
+			alertsMuG.Unlock()
+			wantOver := 0
+			if tc.wantAlert {
+				wantOver = 1
+			}
+			if overCount != wantOver || gapCount != 1 {
+				t.Fatalf("alerts: over=%d (want %d) gap=%d (want 1)", overCount, wantOver, gapCount)
+			}
+		})
 	}
 
 	// (c) commitAll uses store.SatAdd so near-MaxInt byte sums cannot wrap negative.
+	// Note: commitAll reads req.WriteMutations() directly from CommitRequest slice lengths,
+	// so reqMut > math.MaxInt/2 is unreachable in memory on 64-bit without altering production
+	// code; Lease.preflight mutation saturation is exercised in member_test.go and store.SatAdd
+	// itself is verified below.
+	if got := store.SatAdd(math.MaxInt/2+10000, math.MaxInt/2+10000); got != math.MaxInt {
+		t.Fatalf("store.SatAdd overflow = %d, want math.MaxInt", got)
+	}
 	ms3 := newMemStore()
-	rt3, _, _ := newOfflineRuntime(t, ms3, clock)
+	rt3, alerts3, _ := newOfflineRuntime(t, ms3, clock)
 	rt3.cfg.maxCommitBytes = math.MaxInt - 10
 	rt3.cfg.maxCommitMutations = math.MaxInt
+	var satDs []*fakeDelivery
 	for _, id := range []string{"S1", "S2"} {
 		r := store.LeaseRef{Workspace: "ws-" + id, LeaseID: id}
 		ms3.addLease(store.Lease{Ref: r, State: "open", Allocation: 1000, Granted: 1000})
-		h, _ := makeHeldLease(t, r, store.Lease{State: "open", Allocation: 1000, Granted: 1000}, refund(1, "a"))
+		h, ds := makeHeldLease(t, r, store.Lease{State: "open", Allocation: 1000, Granted: 1000}, refund(1, "a"))
 		h.lease.wonBytes = (math.MaxInt/2 + 10000) * 3 / 4
-		if reqB := h.lease.Request().WriteBytes(h.lease.packBytes()); reqB <= math.MaxInt/2 || reqB > rt3.cfg.maxCommitBytes {
+		req := h.lease.Request()
+		if reqB := req.WriteBytes(h.lease.packBytes()); reqB <= math.MaxInt/2 || reqB > rt3.cfg.maxCommitBytes {
 			t.Fatalf("unexpected reqB = %d", reqB)
 		}
+		if reqM := req.WriteMutations(); reqM > math.MaxInt/2 {
+			t.Fatalf("unexpected reqM = %d", reqM)
+		}
 		rt3.leases[id] = h
+		accountPending(rt3, h)
+		satDs = append(satDs, ds...)
 	}
 	round(rt3)
-	if calls := ms3.getCommits(); len(calls) != 2 || len(calls[0]) != 1 || len(calls[1]) != 1 {
-		t.Fatalf("SatAdd batch split failed: got %d calls (%v)", len(calls), calls)
+	if got := batchLeaseIDs(ms3.getCommits()); !reflect.DeepEqual(got, [][]string{{"S1"}, {"S2"}}) {
+		t.Fatalf("SatAdd batch split = %v, want [[S1] [S2]]", got)
+	}
+	if !slices.Equal(acks(satDs...), []int{1, 1}) || len(*alerts3) != 0 {
+		t.Fatalf("SatAdd acks=%v alerts=%+v", acks(satDs...), *alerts3)
 	}
 
 	// (d) replay with all-bad trailing suffix sets h.applied == len(h.pending).
@@ -2851,69 +3193,116 @@ func TestFanoutQuarantineAndNonLocalFailures(t *testing.T) {
 	// (d) finish(B) clears quarantine; non-local error drops without fanout/quarantine;
 	// solo fallback RefusedVersion/non-local does not quarantine; stopAtGap quarantines only on local.
 	msNL := newMemStore()
-	rtNL, alertsNL, alertsMuNL := newOfflineRuntime(t, msNL, clock)
+	clockNL := &fakeClock{t: time.Date(2026, 12, 16, 1, 0, 10, 0, time.UTC)}
+	rtNL, alertsNL, alertsMuNL := newOfflineRuntime(t, msNL, clockNL)
+	rtNL.TakeTally(rtNL.InitTally(clockNL.now().Add(-10*time.Second)), clockNL.now().Add(time.Minute), 10, false)
 	rA := store.LeaseRef{Workspace: "ws-a", LeaseID: "A"}
 	rB := store.LeaseRef{Workspace: "ws-b", LeaseID: "B"}
 	msNL.addLease(store.Lease{Ref: rA, State: "open", Allocation: 1000, Granted: 1000})
 	msNL.addLease(store.Lease{Ref: rB, State: "open", Allocation: 1000, Granted: 1000})
-	nonLocalList := []error{
-		errors.New("plain"),
-		fmt.Errorf("wrap: %w", errors.New("plain")),
-		nilGRPCStatusErr{},
-		fmt.Errorf("wrap: %w", nilGRPCStatusErr{}),
-		store.ErrCreditRowsIncomplete,
-		store.ErrCreditRowsChanged,
-		status.Error(codes.Aborted, "a"),
-		status.Error(codes.Unavailable, "u"),
-		status.Error(codes.ResourceExhausted, "r"),
-		status.Error(codes.DeadlineExceeded, "d"),
-		status.Error(codes.Canceled, "c"),
-		status.Error(codes.Internal, "i"),
-		status.Error(codes.Unknown, "uk"),
-		spanner.ToSpannerError(errors.New("uk2")),
-		status.Error(codes.PermissionDenied, "p"),
-		status.Error(codes.Unauthenticated, "ua"),
-		status.Error(codes.NotFound, "nf"),
-		status.Error(codes.AlreadyExists, "ae"),
-		status.Error(codes.DataLoss, "dl"),
-		status.Error(codes.Unimplemented, "ui"),
-		okGRPCStatusErr{},
-		context.Canceled,
-		context.DeadlineExceeded,
-		fmt.Errorf("wrap: %w", context.DeadlineExceeded),
-		spanner.ToSpannerError(context.Canceled),
+	nonLocalList := []struct {
+		err       error
+		wantClass string
+	}{
+		{errors.New("plain"), "other"},
+		{fmt.Errorf("wrap: %w", errors.New("plain")), "other"},
+		{nilGRPCStatusErr{}, "other"},
+		{fmt.Errorf("wrap: %w", nilGRPCStatusErr{}), "other"},
+		{store.ErrCreditRowsIncomplete, "other"},
+		{store.ErrCreditRowsChanged, "other"},
+		{status.Error(codes.Aborted, "a"), "Aborted"},
+		{status.Error(codes.Unavailable, "u"), "Unavailable"},
+		{status.Error(codes.ResourceExhausted, "r"), "ResourceExhausted"},
+		{status.Error(codes.DeadlineExceeded, "d"), "DeadlineExceeded"},
+		{status.Error(codes.Canceled, "c"), "Canceled"},
+		{status.Error(codes.Internal, "i"), "Internal"},
+		{status.Error(codes.Unknown, "uk"), "Unknown"},
+		{spanner.ToSpannerError(errors.New("uk2")), "Unknown"},
+		{status.Error(codes.PermissionDenied, "p"), "PermissionDenied"},
+		{status.Error(codes.Unauthenticated, "ua"), "Unauthenticated"},
+		{status.Error(codes.NotFound, "nf"), "NotFound"},
+		{status.Error(codes.AlreadyExists, "ae"), "AlreadyExists"},
+		{status.Error(codes.DataLoss, "dl"), "DataLoss"},
+		{status.Error(codes.Unimplemented, "ui"), "Unimplemented"},
+		{okGRPCStatusErr{}, "OK"},
+		{context.Canceled, "Canceled"},
+		{context.DeadlineExceeded, "DeadlineExceeded"},
+		{fmt.Errorf("wrap: %w", context.DeadlineExceeded), "DeadlineExceeded"},
+		{spanner.ToSpannerError(context.Canceled), "Canceled"},
 	}
-	handleAll(rtNL, on(t, rA, refund(1, "a")), on(t, rB, refund(1, "b")))
-	for _, nlErr := range nonLocalList {
+	dNLA := on(t, rA, refund(1, "a"))
+	dNLB := on(t, rB, refund(1, "b"))
+	handleAll(rtNL, dNLA, dNLB)
+	for i, tc := range nonLocalList {
+		clockNL.advance(time.Minute)
 		msNL.mu.Lock()
 		msNL.commitCalls = nil
 		msNL.mu.Unlock()
 		msNL.onCommit = func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
-			return nil, time.Time{}, nlErr, true
+			return nil, time.Time{}, tc.err, true
 		}
 		round(rtNL)
-		if got := len(msNL.getCommits()); got != 1 {
-			t.Fatalf("non-local %v triggered %d commit calls, want 1", nlErr, got)
+		if got := batchLeaseIDs(msNL.getCommits()); !reflect.DeepEqual(got, [][]string{{"A", "B"}}) {
+			t.Fatalf("non-local %v batches = %v, want [[A B]]", tc.err, got)
+		}
+		if dNLA.acked() != 0 || dNLB.acked() != 0 {
+			t.Fatalf("non-local %v acked deliveries: [%d %d]", tc.err, dNLA.acked(), dNLB.acked())
+		}
+		if rtNL.held("A").quarantined || rtNL.held("B").quarantined {
+			t.Fatalf("non-local %v quarantined a lease", tc.err)
+		}
+		tl := rtNL.TakeTally(minuteEnd(clockNL.now()), clockNL.now().Add(time.Minute), 60, true)
+		wantClasses := map[string]int64{tc.wantClass: 1}
+		if tl.Attempts != 1 || tl.Failures != 1 || tl.Successes != 0 || tl.Skipped != 0 ||
+			tl.AcceptedEntries != 0 || tl.Malformed != 0 || !reflect.DeepEqual(tl.FailureClasses, wantClasses) {
+			t.Fatalf("non-local %v tally = %+v, want Failures=1 classes=%v", tc.err, tl, wantClasses)
+		}
+		rtNL.tallyMu.Lock()
+		streak := rtNL.failStreak
+		rtNL.tallyMu.Unlock()
+		if streak != i+1 {
+			t.Fatalf("non-local %v streak = %d, want %d", tc.err, streak, i+1)
+		}
+		alertsMuNL.Lock()
+		gotAlerts := slices.Clone(*alertsNL)
+		*alertsNL = nil
+		alertsMuNL.Unlock()
+		if i+1 < SustainedCommitFailurePeriods {
+			if len(gotAlerts) != 0 {
+				t.Fatalf("non-local %v alerts before threshold = %+v", tc.err, gotAlerts)
+			}
+		} else {
+			wantSub := fmt.Sprintf("periods=%d classes=%s:1", i+1, tc.wantClass)
+			if len(gotAlerts) != 1 || gotAlerts[0].what != AlertCommitFailuresRepeated || gotAlerts[0].subject != wantSub {
+				t.Fatalf("non-local %v alerts = %+v, want %s (%q)", tc.err, gotAlerts, AlertCommitFailuresRepeated, wantSub)
+			}
 		}
 	}
-	alertsMuNL.Lock()
-	if len(*alertsNL) != 0 {
-		t.Fatalf("non-local alerts = %+v, want none", *alertsNL)
-	}
-	alertsMuNL.Unlock()
 	// RefusedVersion or Unavailable during solo fallback does not quarantine.
+	clockNL.advance(time.Minute)
+	msNL.mu.Lock()
+	msNL.commitCalls = nil
+	msNL.mu.Unlock()
 	msNL.onCommit = func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
 		if len(reqs) == 2 {
 			return nil, time.Time{}, status.Error(codes.InvalidArgument, "primary"), true
 		}
 		if reqs[0].Ref == rA {
-			return []store.CommitResult{{Ref: rA, Refused: store.RefusedVersion}}, clock.now(), nil, true
+			return []store.CommitResult{{Ref: rA, Refused: store.RefusedVersion}}, clockNL.now(), nil, true
 		}
 		return nil, time.Time{}, status.Error(codes.Unavailable, "solo"), true
 	}
 	round(rtNL)
+	if got := batchLeaseIDs(msNL.getCommits()); !reflect.DeepEqual(got, [][]string{{"A", "B"}, {"A"}, {"B"}}) {
+		t.Fatalf("solo fallback batches = %v, want [[A B] [A] [B]]", got)
+	}
 	if rtNL.held("A").quarantined || rtNL.held("B").quarantined {
 		t.Fatal("RefusedVersion/Unavailable during solo fallback quarantined a lease")
+	}
+	tlSF := rtNL.TakeTally(minuteEnd(clockNL.now()), clockNL.now().Add(time.Minute), 60, false)
+	if tlSF.Attempts != 3 || tlSF.Successes != 1 || tlSF.Failures != 2 || tlSF.Refusals != 1 || tlSF.AcceptedEntries != 1 ||
+		!reflect.DeepEqual(tlSF.FailureClasses, map[string]int64{"InvalidArgument": 1, "Unavailable": 1}) {
+		t.Fatalf("solo fallback tally = %+v", tlSF)
 	}
 	// finish clears quarantine.
 	hA := rtNL.held("A")
@@ -2925,9 +3314,11 @@ func TestFanoutQuarantineAndNonLocalFailures(t *testing.T) {
 	}
 	hA.mu.Unlock()
 
-	// Sustained non-local failure streak (AlertCommitFailuresRepeated) outside tallyMu.
+	// Sustained non-local failure streak (AlertCommitFailuresRepeated) driven through the
+	// real commit path, firing outside tallyMu.
 	msS := newMemStore()
 	cS := &fakeClock{t: time.Date(2026, 12, 16, 2, 0, 10, 0, time.UTC)}
+	msS.now = cS.now
 	var lockFreeDuringAlert bool
 	var repAlerts []alertEntry
 	var repMu sync.Mutex
@@ -2955,53 +3346,155 @@ func TestFanoutQuarantineAndNonLocalFailures(t *testing.T) {
 	msS.addLease(store.Lease{Ref: rS, State: "open", Allocation: 1000, Granted: 1000})
 	tBase := time.Date(2026, 12, 16, 2, 1, 0, 0, time.UTC)
 	rtS.InitTally(tBase.Add(-30 * time.Second))
+	nextSeq := int64(1)
+	commitOne := func(ctx context.Context, hook func(context.Context, []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool)) {
+		h := rtS.held(rS.LeaseID)
+		h.mu.Lock()
+		empty := len(h.pending) == 0
+		if !empty && h.lease == nil {
+			rtS.replay(context.Background(), h, 0)
+		}
+		h.mu.Unlock()
+		if empty {
+			handleAll(rtS, on(t, rS, refund(nextSeq, fmt.Sprintf("s%d", nextSeq))))
+			nextSeq++
+		}
+		msS.mu.Lock()
+		msS.onCommit = hook
+		msS.mu.Unlock()
+		rtS.commitAll(ctx)
+		rtS.workers.Wait()
+	}
+	getStreak := func() int {
+		rtS.tallyMu.Lock()
+		defer rtS.tallyMu.Unlock()
+		return rtS.failStreak
+	}
+	checkStreak := func(label string, wantStreak, wantAlerts int) {
+		t.Helper()
+		if got := getStreak(); got != wantStreak {
+			t.Fatalf("%s: streak = %d, want %d", label, got, wantStreak)
+		}
+		repMu.Lock()
+		n := len(repAlerts)
+		repMu.Unlock()
+		if n != wantAlerts {
+			t.Fatalf("%s: repAlerts = %d, want %d (%+v)", label, n, wantAlerts, repAlerts)
+		}
+	}
+	failWith := func(e error) func(context.Context, []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
+		return func(context.Context, []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
+			return nil, time.Time{}, e, true
+		}
+	}
+	succeedHook := func(context.Context, []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
+		return nil, time.Time{}, nil, false
+	}
+
 	// Period 1: non-local failure (streak 1).
-	rtS.beginAttempt()
-	rtS.recordAttempt(tBase, attemptRecord{attempts: 1, failures: 1, failureClass: "Unavailable", nonLocal: true})
-	rtS.TakeTally(tBase, tBase.Add(20*time.Second), 60, true)
+	commitOne(context.Background(), failWith(status.Error(codes.Unavailable, "down")))
+	tlS := rtS.TakeTally(tBase, tBase.Add(20*time.Second), 60, true)
+	if tlS.Failures != 1 || !reflect.DeepEqual(tlS.FailureClasses, map[string]int64{"Unavailable": 1}) {
+		t.Fatalf("period 1 tally = %+v", tlS)
+	}
+	checkStreak("period 1", 1, 0)
+
 	// Quiet period: streak preserved (1).
+	cS.advance(time.Minute)
 	tBase = tBase.Add(time.Minute)
 	rtS.TakeTally(tBase, tBase.Add(20*time.Second), 60, true)
+	checkStreak("quiet", 1, 0)
+
 	// Period with recordStreak=false: ignored (still 1).
+	cS.advance(time.Minute)
 	tBase = tBase.Add(time.Minute)
-	rtS.beginAttempt()
-	rtS.recordAttempt(tBase, attemptRecord{attempts: 1, failures: 1, failureClass: "Unavailable", nonLocal: true})
+	commitOne(context.Background(), failWith(status.Error(codes.Unavailable, "down")))
 	rtS.TakeTally(tBase, tBase.Add(20*time.Second), 30, false)
+	checkStreak("recordStreak=false", 1, 0)
+
 	// Mixed period with success + malformed non-local (streak 2).
+	cS.advance(time.Minute)
 	tBase = tBase.Add(time.Minute)
-	rtS.beginAttempt()
-	rtS.recordAttempt(tBase, attemptRecord{attempts: 1, successes: 1})
-	rtS.beginAttempt()
-	rtS.recordAttempt(tBase, attemptRecord{attempts: 1, failures: 1, failureClass: "malformed", nonLocal: true, malformed: 1})
-	rtS.TakeTally(tBase, tBase.Add(20*time.Second), 60, true)
-	// Period with ctx-canceled shutdown failure (nonLocal=false): does not increment or reset (still 2).
-	tBase = tBase.Add(time.Minute)
-	rtS.beginAttempt()
-	rtS.recordAttempt(tBase, attemptRecord{attempts: 1, failures: 1, failureClass: "Canceled", nonLocal: false})
-	rtS.TakeTally(tBase, tBase.Add(20*time.Second), 60, true)
-	if len(repAlerts) != 0 {
-		t.Fatalf("alert fired early: %+v", repAlerts)
+	commitOne(context.Background(), succeedHook)
+	commitOne(context.Background(), func(context.Context, []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
+		return []store.CommitResult{{Ref: rS, NewVersion: 2, State: "bogus"}}, cS.now(), nil, true
+	})
+	tlS = rtS.TakeTally(tBase, tBase.Add(20*time.Second), 60, true)
+	if tlS.Successes != 1 || tlS.Failures != 1 || tlS.Malformed != 1 || !reflect.DeepEqual(tlS.FailureClasses, map[string]int64{"malformed": 1}) {
+		t.Fatalf("mixed period tally = %+v", tlS)
 	}
-	// Period 3 non-local: streak 3 -> alert fires outside tallyMu!
+	checkStreak("mixed", 2, 0)
+
+	// Shutdown-canceled failure (ctx.Err() != nil -> nonLocal=false): streak stays 2.
+	cS.advance(time.Minute)
 	tBase = tBase.Add(time.Minute)
-	rtS.beginAttempt()
-	rtS.recordAttempt(tBase, attemptRecord{attempts: 1, failures: 1, failureClass: "DeadlineExceeded", nonLocal: true})
-	rtS.TakeTally(tBase, tBase.Add(20*time.Second), 60, true)
-	if len(repAlerts) != 1 || repAlerts[0].subject != "periods=3 classes=DeadlineExceeded:1" || !lockFreeDuringAlert {
-		t.Fatalf("repAlerts = %+v, lockFree=%v", repAlerts, lockFreeDuringAlert)
+	cctx, ccancel := context.WithCancel(context.Background())
+	commitOne(cctx, func(context.Context, []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
+		ccancel()
+		return nil, time.Time{}, context.Canceled, true
+	})
+	tlS = rtS.TakeTally(tBase, tBase.Add(20*time.Second), 60, true)
+	if tlS.Failures != 1 || !reflect.DeepEqual(tlS.FailureClasses, map[string]int64{"Canceled": 1}) {
+		t.Fatalf("canceled period tally = %+v", tlS)
 	}
+	checkStreak("canceled", 2, 0)
+
+	// Request-local failure only (InvalidArgument): streak stays 2.
+	cS.advance(time.Minute)
+	tBase = tBase.Add(time.Minute)
+	commitOne(context.Background(), failWith(status.Error(codes.InvalidArgument, "bad")))
+	tlS = rtS.TakeTally(tBase, tBase.Add(20*time.Second), 60, true)
+	if tlS.Failures != 1 || !reflect.DeepEqual(tlS.FailureClasses, map[string]int64{"InvalidArgument": 1}) {
+		t.Fatalf("local period tally = %+v", tlS)
+	}
+	checkStreak("local-only", 2, 0)
+
+	// Period 3 non-local: streak 3 -> alert fires outside tallyMu.
+	cS.advance(time.Minute)
+	tBase = tBase.Add(time.Minute)
+	commitOne(context.Background(), failWith(status.Error(codes.DeadlineExceeded, "slow")))
+	tlS = rtS.TakeTally(tBase, tBase.Add(20*time.Second), 60, true)
+	if tlS.Failures != 1 || !reflect.DeepEqual(tlS.FailureClasses, map[string]int64{"DeadlineExceeded": 1}) {
+		t.Fatalf("period 3 tally = %+v", tlS)
+	}
+	checkStreak("period 3", 3, 1)
+	if repAlerts[0].subject != "periods=3 classes=DeadlineExceeded:1" || !lockFreeDuringAlert {
+		t.Fatalf("repAlerts[0] = %+v, lockFree=%v", repAlerts[0], lockFreeDuringAlert)
+	}
+
+	// Period 4 non-local: alert continues firing.
+	cS.advance(time.Minute)
+	tBase = tBase.Add(time.Minute)
+	commitOne(context.Background(), failWith(status.Error(codes.Unavailable, "still down")))
+	rtS.TakeTally(tBase, tBase.Add(20*time.Second), 60, true)
+	checkStreak("period 4", 4, 2)
+	if repAlerts[1].subject != "periods=4 classes=Unavailable:1" {
+		t.Fatalf("repAlerts[1] = %+v", repAlerts[1])
+	}
+
 	// Success-only period resets streak to 0.
+	cS.advance(time.Minute)
 	tBase = tBase.Add(time.Minute)
-	rtS.beginAttempt()
-	rtS.recordAttempt(tBase, attemptRecord{attempts: 1, successes: 1})
-	rtS.TakeTally(tBase, tBase.Add(20*time.Second), 60, true)
-	tBase = tBase.Add(time.Minute)
-	rtS.beginAttempt()
-	rtS.recordAttempt(tBase, attemptRecord{attempts: 1, failures: 1, failureClass: "Unavailable", nonLocal: true})
-	rtS.TakeTally(tBase, tBase.Add(20*time.Second), 60, true)
-	if len(repAlerts) != 1 {
-		t.Fatalf("streak did not reset on success: %+v", repAlerts)
+	commitOne(context.Background(), succeedHook)
+	tlS = rtS.TakeTally(tBase, tBase.Add(20*time.Second), 60, true)
+	if tlS.Successes != 1 || tlS.Failures != 0 {
+		t.Fatalf("success period tally = %+v", tlS)
 	}
+	checkStreak("success reset", 0, 2)
+
+	// FlushTally with a non-local failure does not advance streak.
+	cS.advance(time.Minute)
+	tBase = tBase.Add(time.Minute)
+	commitOne(context.Background(), failWith(status.Error(codes.Unavailable, "flush fail")))
+	rtS.FlushTally(tBase.Add(-time.Second), time.Date(2026, 12, 16, 2, 0, 30, 0, time.UTC))
+	checkStreak("FlushTally", 0, 2)
+
+	// Next non-local period advances streak to 1 with no new alert.
+	cS.advance(time.Minute)
+	tBase = tBase.Add(time.Minute)
+	commitOne(context.Background(), failWith(status.Error(codes.Unavailable, "after reset")))
+	rtS.TakeTally(tBase, tBase.Add(20*time.Second), 60, true)
+	checkStreak("after reset", 1, 2)
 }
 
 func TestCellBlockedAndRestartExit(t *testing.T) {
@@ -3103,182 +3596,677 @@ func TestCellBlockedAndRestartExit(t *testing.T) {
 			de2.acked(), len(ms.getCommits()), *alerts3)
 	}
 
-	// Drain path: valid prefix + huge drain row, prefix commits solo, ticks up to h.applied acked,
-	// subsequent ticks perform 0 ReadDrainSince, and restart after repair succeeds.
+	// Drain path (1): nonempty prefix + oversized drain row, repeated prefix failure and reload
+	// without re-alerting, solo isolation beside a healthy sibling, exact persisted winners,
+	// unchanged cursor, tick acks, suppressed reads, and restart after repair.
+	dRowSmall := store.DrainRow{AuthorizationID: "d1", RecordID: "rd1", Kind: "refund", Estimate: 1, Money: []byte(`{}`), Cause: "c"}
+	dRowBig := store.DrainRow{AuthorizationID: "d2", RecordID: "rd2", Kind: "refund", Estimate: 1, Money: bytes.Repeat([]byte("a"), 500), Cause: "c"}
+	drainSmallLen := len(encoded(load(t, "draining").drainWinner(dRowSmall)))
+	drainBigLen := len(encoded(load(t, "draining").drainWinner(dRowBig)))
+	drainCellCap := emptyPackBytes + drainSmallLen + 10
+	if emptyPackBytes+drainBigLen <= drainCellCap {
+		t.Fatalf("big drain winner %d must exceed drainCellCap %d", emptyPackBytes+drainBigLen, drainCellCap)
+	}
 	msD := newMemStore()
 	rD := store.LeaseRef{Workspace: "ws-cbd", LeaseID: "L-cbd"}
+	rDSib := store.LeaseRef{Workspace: "ws-cbs", LeaseID: "A-cbs"}
 	msD.addLease(store.Lease{
 		Ref: rD, State: "draining", Allocation: 1000, Granted: 1000, AppliedSeq: 1,
 		FenceTime:   spanner.NullTime{Time: fence, Valid: true},
 		BoundarySeq: spanner.NullInt64{Int64: 1, Valid: true},
 	})
-	dRowSmall := store.DrainRow{AuthorizationID: "d1", RecordID: "rd1", Kind: "refund", Estimate: 1, Money: []byte(`{}`), Cause: "c"}
-	dRowBig := store.DrainRow{AuthorizationID: "d2", RecordID: "rd2", Kind: "refund", Estimate: 1, Money: bytes.Repeat([]byte("a"), 500), Cause: "c"}
+	msD.addLease(store.Lease{Ref: rDSib, State: "open", Allocation: 1000, Granted: 1000})
 	msD.addDrain(rD, dRowSmall, dRowBig)
-	drainSmallLen := len(encoded(load(t, "draining").drainWinner(dRowSmall)))
-	drainCellCap := emptyPackBytes + drainSmallLen + 10
 	rtD, alertsD, alertsMuD := newOfflineRuntime(t, msD, clock, func(c *Config) {
 		c.maxPackBytes = drainCellCap
 		c.maxPackCellBytes = drainCellCap
 	})
+	var failDrainPrefix atomic.Int32
+	failDrainPrefix.Store(2)
+	msD.onCommit = func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
+		if len(reqs) == 1 && reqs[0].Ref == rD && failDrainPrefix.Add(-1) >= 0 {
+			return nil, time.Time{}, status.Error(codes.Unavailable, "prefix fail"), true
+		}
+		return nil, time.Time{}, nil, false
+	}
 	t1 := on(t, rD, tick(1, fence.Add(3*time.Second)))
 	t2 := on(t, rD, tick(2, fence.Add(4*time.Second)))
 	handleAll(rtD, t1, t2)
-	if msD.readDrainCalls != 1 {
-		t.Fatalf("readDrainCalls = %d, want 1", msD.readDrainCalls)
+	if msD.getReadDrainCalls() != 1 {
+		t.Fatalf("readDrainCalls = %d, want 1", msD.getReadDrainCalls())
 	}
+	hD := rtD.held(rD.LeaseID)
+	hD.mu.Lock()
+	if !hD.cellBlocked || !hD.drainPaused || !hD.quarantined || !hD.cursor.IsZero() {
+		t.Fatalf("drain cellBlocked state: cell=%v drainPaused=%v q=%v cursor=%v",
+			hD.cellBlocked, hD.drainPaused, hD.quarantined, hD.cursor)
+	}
+	hD.mu.Unlock()
+	if t1.acked() != 0 || t2.acked() != 0 {
+		t.Fatalf("ticks acked before prefix commit: [%d %d]", t1.acked(), t2.acked())
+	}
+	// Failure 1 -> dropLease and reload; ticks stay unacked until clean round; no pack persisted.
 	round(rtD)
-	if len(msD.leases[rD].packs) != 1 {
-		t.Fatalf("expected 1 pack for drain prefix before restart, got %d", len(msD.leases[rD].packs))
+	if t1.acked() != 0 || t2.acked() != 0 || len(msD.leases[rD].packs) != 0 {
+		t.Fatalf("after fail 1: t1=%d t2=%d packs=%d", t1.acked(), t2.acked(), len(msD.leases[rD].packs))
 	}
+	round(rtD) // clean round acks skipped t1, t2 once each
 	if t1.acked() != 1 || t2.acked() != 1 {
-		t.Fatalf("drain prefix ticks acked = [%d %d], want [1 1]", t1.acked(), t2.acked())
+		t.Fatalf("after fail 1 clean round: t1=%d t2=%d", t1.acked(), t2.acked())
 	}
+	// Failure 2 -> re-reads drain, hits cellBlocked again without re-alerting, fails and reloads again.
 	t3 := on(t, rD, tick(3, fence.Add(5*time.Second)))
 	handleAll(rtD, t3)
-	if msD.readDrainCalls != 1 {
-		t.Fatalf("subsequent tick read drain: %d", msD.readDrainCalls)
+	if msD.getReadDrainCalls() != 2 {
+		t.Fatalf("readDrainCalls = %d, want 2", msD.getReadDrainCalls())
+	}
+	round(rtD)
+	if t3.acked() != 0 || len(msD.leases[rD].packs) != 0 {
+		t.Fatalf("after fail 2: t3=%d packs=%d", t3.acked(), len(msD.leases[rD].packs))
+	}
+	round(rtD)
+	if t3.acked() != 1 {
+		t.Fatalf("after fail 2 clean round: t3=%d", t3.acked())
+	}
+	// Third attempt succeeds solo alongside healthy sibling A-cbs.
+	msD.mu.Lock()
+	msD.commitCalls = nil
+	msD.mu.Unlock()
+	dSib := on(t, rDSib, refund(1, "sib"))
+	t4 := on(t, rD, tick(4, fence.Add(6*time.Second)))
+	handleAll(rtD, dSib, t4)
+	if msD.getReadDrainCalls() != 3 {
+		t.Fatalf("readDrainCalls = %d, want 3", msD.getReadDrainCalls())
+	}
+	round(rtD)
+	if got := batchLeaseIDs(msD.getCommits()); !reflect.DeepEqual(got, [][]string{{"A-cbs"}, {"L-cbd"}}) {
+		t.Fatalf("drain prefix isolation batches = %v, want [[A-cbs] [L-cbd]]", got)
+	}
+	assertPacksWinners(t, "drain persisted prefix", msD.leases[rD].packs, 1, map[string]string{"d1": "rd1"})
+	if dSib.acked() != 1 || t4.acked() != 1 {
+		t.Fatalf("after prefix persist: sib=%d t4=%d", dSib.acked(), t4.acked())
+	}
+	hD.mu.Lock()
+	if !hD.cellBlocked || !hD.drainPaused || !hD.cursor.IsZero() {
+		t.Fatalf("post-prefix state: cell=%v drainPaused=%v cursor=%v", hD.cellBlocked, hD.drainPaused, hD.cursor)
+	}
+	hD.mu.Unlock()
+	t5 := on(t, rD, tick(5, fence.Add(7*time.Second)))
+	handleAll(rtD, t5)
+	if msD.getReadDrainCalls() != 3 {
+		t.Fatalf("subsequent tick read drain: %d, want 3", msD.getReadDrainCalls())
+	}
+	msD.mu.Lock()
+	msD.commitCalls = nil
+	msD.mu.Unlock()
+	round(rtD)
+	if len(msD.getCommits()) != 0 || t5.acked() != 1 {
+		t.Fatalf("suppressed tick round: commits=%d t5=%d", len(msD.getCommits()), t5.acked())
 	}
 	alertsMuD.Lock()
 	if len(*alertsD) != 1 || (*alertsD)[0].subject != "lease=L-cbd code=pack_cell_limit" {
-		t.Fatalf("drain cellBlocked alerts = %+v", *alertsD)
+		t.Fatalf("drain cellBlocked alerts = %+v, want single pack_cell_limit", *alertsD)
 	}
 	alertsMuD.Unlock()
-	// Restart after repair.
+	// Restart after repair applies offending d2 without duplicating d1.
 	rtD2, alertsD2, _ := newOfflineRuntime(t, msD, clock)
-	t4 := on(t, rD, tick(4, fence.Add(6*time.Second)))
-	handleAll(rtD2, t4)
+	t6 := on(t, rD, tick(6, fence.Add(8*time.Second)))
+	handleAll(rtD2, t6)
 	round(rtD2)
-	if t4.acked() != 1 || len(*alertsD2) != 0 {
-		t.Fatalf("drain restart failed: ack=%d alerts=%+v", t4.acked(), *alertsD2)
+	if t6.acked() != 1 || len(*alertsD2) != 0 {
+		t.Fatalf("drain restart failed: ack=%d alerts=%+v", t6.acked(), *alertsD2)
 	}
-	if len(msD.leases[rD].packs) != 2 {
-		t.Fatalf("expected 2 packs persisted on drain restart, got %d", len(msD.leases[rD].packs))
+	assertPacksWinners(t, "drain after repair", msD.leases[rD].packs, 2, map[string]string{"d1": "rd1", "d2": "rd2"})
+
+	// Drain path (2): empty prefix (only oversized drain row) + restart after external closure.
+	msDE := newMemStore()
+	rDE := store.LeaseRef{Workspace: "ws-cbde", LeaseID: "L-cbde"}
+	msDE.addLease(store.Lease{
+		Ref: rDE, State: "draining", Allocation: 1000, Granted: 1000, AppliedSeq: 1,
+		FenceTime:   spanner.NullTime{Time: fence, Valid: true},
+		BoundarySeq: spanner.NullInt64{Int64: 1, Valid: true},
+	})
+	msDE.addDrain(rDE, dRowBig)
+	rtDE, alertsDE, alertsMuDE := newOfflineRuntime(t, msDE, clock, func(c *Config) {
+		c.maxPackBytes = drainCellCap
+		c.maxPackCellBytes = drainCellCap
+	})
+	te1 := on(t, rDE, tick(1, fence.Add(3*time.Second)))
+	handleAll(rtDE, te1)
+	hDE := rtDE.held(rDE.LeaseID)
+	hDE.mu.Lock()
+	if !hDE.cellBlocked || !hDE.drainPaused || hDE.lease.Dirty() || !hDE.cursor.IsZero() {
+		t.Fatalf("empty drain cellBlocked state: cell=%v drainPaused=%v dirty=%v cursor=%v",
+			hDE.cellBlocked, hDE.drainPaused, hDE.lease.Dirty(), hDE.cursor)
 	}
+	hDE.mu.Unlock()
+	round(rtDE)
+	if len(msDE.getCommits()) != 0 || len(msDE.leases[rDE].packs) != 0 || te1.acked() != 1 {
+		t.Fatalf("empty drain round: commits=%d packs=%d te1=%d",
+			len(msDE.getCommits()), len(msDE.leases[rDE].packs), te1.acked())
+	}
+	te2 := on(t, rDE, tick(2, fence.Add(4*time.Second)))
+	handleAll(rtDE, te2)
+	round(rtDE)
+	if msDE.getReadDrainCalls() != 1 || te2.acked() != 1 || len(msDE.getCommits()) != 0 {
+		t.Fatalf("empty drain suppressed tick: reads=%d te2=%d commits=%d",
+			msDE.getReadDrainCalls(), te2.acked(), len(msDE.getCommits()))
+	}
+	alertsMuDE.Lock()
+	if len(*alertsDE) != 1 || (*alertsDE)[0].subject != "lease=L-cbde code=pack_cell_limit" {
+		t.Fatalf("empty drain alerts = %+v", *alertsDE)
+	}
+	alertsMuDE.Unlock()
+	msDE.mu.Lock()
+	msDE.leases[rDE].lease.State = "closed"
+	msDE.mu.Unlock()
+	rtDE2, alertsDE2, _ := newOfflineRuntime(t, msDE, clock, func(c *Config) {
+		c.maxPackBytes = drainCellCap
+		c.maxPackCellBytes = drainCellCap
+	})
+	te3 := on(t, rDE, tick(3, fence.Add(5*time.Second)))
+	handleAll(rtDE2, te3)
+	round(rtDE2)
+	if te3.acked() != 1 || len(msDE.getCommits()) != 0 || len(msDE.leases[rDE].packs) != 0 ||
+		len(*alertsDE2) != 0 || !rtDE2.held(rDE.LeaseID).done {
+		t.Fatalf("empty drain restart after close: te3=%d commits=%d packs=%d alerts=%+v done=%v",
+			te3.acked(), len(msDE.getCommits()), len(msDE.leases[rDE].packs), *alertsDE2, rtDE2.held(rDE.LeaseID).done)
+	}
+
+	// Drain path (3): nonempty persisted prefix followed by restart after external closure.
+	msDC := newMemStore()
+	rDC := store.LeaseRef{Workspace: "ws-cbdc", LeaseID: "L-cbdc"}
+	msDC.addLease(store.Lease{
+		Ref: rDC, State: "draining", Allocation: 1000, Granted: 1000, AppliedSeq: 1,
+		FenceTime:   spanner.NullTime{Time: fence, Valid: true},
+		BoundarySeq: spanner.NullInt64{Int64: 1, Valid: true},
+	})
+	msDC.addDrain(rDC, dRowSmall, dRowBig)
+	rtDC, _, _ := newOfflineRuntime(t, msDC, clock, func(c *Config) {
+		c.maxPackBytes = drainCellCap
+		c.maxPackCellBytes = drainCellCap
+	})
+	tc1 := on(t, rDC, tick(1, fence.Add(3*time.Second)))
+	handleAll(rtDC, tc1)
+	round(rtDC)
+	assertPacksWinners(t, "drain close prefix", msDC.leases[rDC].packs, 1, map[string]string{"d1": "rd1"})
+	msDC.mu.Lock()
+	msDC.commitCalls = nil
+	msDC.leases[rDC].lease.State = "closed"
+	msDC.mu.Unlock()
+	rtDC2, alertsDC2, _ := newOfflineRuntime(t, msDC, clock, func(c *Config) {
+		c.maxPackBytes = drainCellCap
+		c.maxPackCellBytes = drainCellCap
+	})
+	tc2 := on(t, rDC, tick(2, fence.Add(4*time.Second)))
+	handleAll(rtDC2, tc2)
+	round(rtDC2)
+	if tc2.acked() != 1 || len(msDC.getCommits()) != 0 || len(*alertsDC2) != 0 || !rtDC2.held(rDC.LeaseID).done {
+		t.Fatalf("nonempty drain restart after close: tc2=%d commits=%d alerts=%+v done=%v",
+			tc2.acked(), len(msDC.getCommits()), *alertsDC2, rtDC2.held(rDC.LeaseID).done)
+	}
+	assertPacksWinners(t, "drain close unchanged", msDC.leases[rDC].packs, 1, map[string]string{"d1": "rd1"})
 }
 
 func TestAcceptCommitResultsAndS41StateValidation(t *testing.T) {
 	ts := time.Date(2026, 12, 16, 1, 5, 10, 0, time.UTC)
-	clock := &fakeClock{t: ts}
 	r := store.LeaseRef{Workspace: "ws-acc", LeaseID: "L-acc"}
-
-	runCase := func(t *testing.T, lease store.Lease, req store.CommitRequest, res []store.CommitResult,
-		cts time.Time, hookErr error) (commitOutcome, Tally, *held, *fakeDelivery) {
-		t.Helper()
-		ms := newMemStore()
-		ms.onCommit = func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
-			return res, cts, nil, true
-		}
-		rt, _, _ := newOfflineRuntime(t, ms, clock)
-		h, ds := makeHeldLease(t, r, lease, refund(lease.AppliedSeq+1, "a"))
-		if lease.State == "draining" && !h.lease.draining {
-			h.lease.draining = true
-		}
-		if hookErr != nil {
-			h.lease.onCommitted = func(store.CommitResult) error { return hookErr }
-		}
-		out := rt.runCommit(context.Background(), []*held{h}, []store.CommitRequest{req},
-			func(h *held) int { return h.applied })
-		tl := rt.TakeTally(minuteEnd(ts), ts.Add(time.Minute), 60, true)
-		return out, tl, h, ds[0]
-	}
-
-	openL := store.Lease{Ref: r, State: "open", CommitVersion: 3, Allocation: 100, Granted: 100}
-	drainL := store.Lease{Ref: r, State: "draining", CommitVersion: 3, Allocation: 100, Granted: 100,
-		FenceTime: spanner.NullTime{Time: fence, Valid: true}}
-	baseReq := store.CommitRequest{Ref: r, ReadVersion: 3, AppliedSeq: 1}
+	rSib := store.LeaseRef{Workspace: "ws-sib", LeaseID: "L-sib"}
 	faultSeq := int64(1)
 
-	malformedCases := []struct {
-		name  string
-		lease store.Lease
-		req   store.CommitRequest
-		res   []store.CommitResult
-		cts   time.Time
-		hook  error
-	}{
-		{"wrong cardinality empty", openL, baseReq, nil, ts, nil},
-		{"wrong cardinality extra", openL, baseReq, []store.CommitResult{{Ref: r, NewVersion: 4, State: "open"}, {}}, ts, nil},
-		{"zero commitTs", openL, baseReq, []store.CommitResult{{Ref: r, NewVersion: 4, State: "open"}}, time.Time{}, nil},
-		{"mismatched ref", openL, baseReq, []store.CommitResult{{Ref: store.LeaseRef{Workspace: "w", LeaseID: "other"}, NewVersion: 4, State: "open"}}, ts, nil},
-		{"unrecognized refusal bogus", openL, baseReq, []store.CommitResult{{Ref: r, Refused: "bogus"}}, ts, nil},
-		{"unrecognized refusal RefusedNoHold", openL, baseReq, []store.CommitResult{{Ref: r, Refused: store.RefusedNoHold}}, ts, nil},
-		{"refusal nonzero NewVersion", openL, baseReq, []store.CommitResult{{Ref: r, Refused: store.RefusedVersion, NewVersion: 4}}, ts, nil},
-		{"refusal nonempty State", openL, baseReq, []store.CommitResult{{Ref: r, Refused: store.RefusedVersion, State: "open"}}, ts, nil},
-		{"refusal nonempty Faults", openL, baseReq, []store.CommitResult{{Ref: r, Refused: store.RefusedVersion, Faults: []int64{1}}}, ts, nil},
-		{"refusal non-nil AuditFault", openL, baseReq, []store.CommitResult{{Ref: r, Refused: store.RefusedVersion, AuditFault: &faultSeq}}, ts, nil},
-		{"success state closed", openL, baseReq, []store.CommitResult{{Ref: r, NewVersion: 4, State: "closed"}}, ts, nil},
-		{"success state empty", openL, baseReq, []store.CommitResult{{Ref: r, NewVersion: 4, State: ""}}, ts, nil},
-		{"success state bogus", openL, baseReq, []store.CommitResult{{Ref: r, NewVersion: 4, State: "bogus"}}, ts, nil},
-		{"S41 boundary with open", openL, store.CommitRequest{Ref: r, ReadVersion: 3, Boundary: &store.Boundary{S: 1, T: ts}}, []store.CommitResult{{Ref: r, NewVersion: 4, State: "open"}}, ts, nil},
-		{"S41 FromDrain with open", openL, store.CommitRequest{Ref: r, ReadVersion: 3, Winners: []store.Winner{{AuthorizationID: "a", FromDrain: true}}}, []store.CommitResult{{Ref: r, NewVersion: 4, State: "open"}}, ts, nil},
-		{"S41 already draining with open", drainL, baseReq, []store.CommitResult{{Ref: r, NewVersion: 4, State: "open"}}, ts, nil},
-		{"NewVersion 0", openL, baseReq, []store.CommitResult{{Ref: r, NewVersion: 0, State: "open"}}, ts, nil},
-		{"NewVersion == ReadVersion", openL, baseReq, []store.CommitResult{{Ref: r, NewVersion: 3, State: "open"}}, ts, nil},
-		{"NewVersion == ReadVersion+2", openL, baseReq, []store.CommitResult{{Ref: r, NewVersion: 5, State: "open"}}, ts, nil},
-		{"ReadVersion MaxInt64", openL, store.CommitRequest{Ref: r, ReadVersion: math.MaxInt64}, []store.CommitResult{{Ref: r, NewVersion: math.MinInt64, State: "open"}}, ts, nil},
-		{"Committed hook error", openL, baseReq, []store.CommitResult{{Ref: r, NewVersion: 4, State: "open"}}, ts, errors.New("boom")},
+	type leaseSetup string
+	const (
+		setupOpen       leaseSetup = "open"
+		setupDraining   leaseSetup = "draining"
+		setupBoundary   leaseSetup = "boundary"
+		setupFromDrain  leaseSetup = "from_drain"
+		setupMaxVersion leaseSetup = "max_version"
+	)
+
+	makeTarget := func(t *testing.T, ms *memStore, kind leaseSetup, hookErr error) (*held, *fakeDelivery, store.Lease) {
+		t.Helper()
+		l := store.Lease{Ref: r, State: "open", CommitVersion: 3, Allocation: 100, Granted: 100}
+		switch kind {
+		case setupDraining, setupBoundary:
+			l.State = "draining"
+			l.FenceTime = spanner.NullTime{Time: fence, Valid: true}
+		case setupFromDrain:
+			l.State = "draining"
+			l.AppliedSeq = 1
+			l.FenceTime = spanner.NullTime{Time: fence, Valid: true}
+			l.BoundarySeq = spanner.NullInt64{Int64: 1, Valid: true}
+		case setupMaxVersion:
+			l.CommitVersion = math.MaxInt64
+		}
+		ms.addLease(l)
+		mem, err := Load(r, store.Loaded{Lease: l}, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mem.LoadWinners(l, nil); err != nil {
+			t.Fatal(err)
+		}
+		var rec record.Record
+		switch kind {
+		case setupBoundary:
+			rec = tick(1, fence.Add(3*time.Second))
+			rec.Lease = r.LeaseID
+			if out, err := mem.Apply(rec, start); err != nil || out != Applied {
+				t.Fatalf("apply boundary tick: (%v, %v)", out, err)
+			}
+			if mem.Request().Boundary == nil {
+				t.Fatal("expected non-nil Boundary")
+			}
+			// Clear draining so acceptCommitResults's req.Boundary != nil guard is tested in isolation.
+			mem.draining = false
+		case setupFromDrain:
+			if err := mem.ApplyRow(store.DrainRow{AuthorizationID: "da", RecordID: "dr1", Kind: "refund",
+				Estimate: 1, Money: []byte(`{}`), Cause: "c"}); err != nil {
+				t.Fatal(err)
+			}
+			rec = tick(1, fence.Add(3*time.Second))
+			rec.Lease = r.LeaseID
+			if len(mem.Request().Winners) != 1 || !mem.Request().Winners[0].FromDrain {
+				t.Fatal("expected FromDrain winner")
+			}
+			// Clear draining so acceptCommitResults's FromDrain guard is tested in isolation.
+			mem.draining = false
+		default:
+			rec = refund(l.AppliedSeq+1, "a")
+			rec.Lease = r.LeaseID
+			if out, err := mem.Apply(rec, start); err != nil || out != Applied {
+				t.Fatalf("apply refund: (%v, %v)", out, err)
+			}
+		}
+		if hookErr != nil {
+			mem.onCommitted = func(store.CommitResult) error { return hookErr }
+		}
+		d := on(t, r, rec)
+		h := &held{
+			id:      r.LeaseID,
+			ref:     r,
+			lease:   mem,
+			pending: []*handled{{d: d, r: rec, receivedAt: start}},
+			applied: 1,
+		}
+		return h, d, l
 	}
+
+	malformedCases := []struct {
+		name      string
+		kind      leaseSetup
+		singleRes []store.CommitResult // result slice for a 1-lease request of r
+		batchWide bool                 // wrong cardinality or zero commitTs: drops entire batch
+		cts       time.Time
+		hook      error
+	}{
+		{"wrong cardinality empty", setupOpen, nil, true, ts, nil},
+		{"wrong cardinality extra", setupOpen, []store.CommitResult{{Ref: r, NewVersion: 4, State: "open"}, {}}, true, ts, nil},
+		{"zero commitTs", setupOpen, []store.CommitResult{{Ref: r, NewVersion: 4, State: "open"}}, true, time.Time{}, nil},
+		{"mismatched ref", setupOpen, []store.CommitResult{{Ref: store.LeaseRef{Workspace: "w", LeaseID: "other"}, NewVersion: 4, State: "open"}}, false, ts, nil},
+		{"unrecognized refusal bogus", setupOpen, []store.CommitResult{{Ref: r, Refused: "bogus"}}, false, ts, nil},
+		{"unrecognized refusal RefusedNoHold", setupOpen, []store.CommitResult{{Ref: r, Refused: store.RefusedNoHold}}, false, ts, nil},
+		{"refusal nonzero NewVersion", setupOpen, []store.CommitResult{{Ref: r, Refused: store.RefusedVersion, NewVersion: 4}}, false, ts, nil},
+		{"refusal nonempty State", setupOpen, []store.CommitResult{{Ref: r, Refused: store.RefusedVersion, State: "open"}}, false, ts, nil},
+		{"refusal nonempty Faults", setupOpen, []store.CommitResult{{Ref: r, Refused: store.RefusedVersion, Faults: []int64{1}}}, false, ts, nil},
+		{"refusal non-nil AuditFault", setupOpen, []store.CommitResult{{Ref: r, Refused: store.RefusedVersion, AuditFault: &faultSeq}}, false, ts, nil},
+		{"success state closed", setupOpen, []store.CommitResult{{Ref: r, NewVersion: 4, State: "closed"}}, false, ts, nil},
+		{"success state empty", setupOpen, []store.CommitResult{{Ref: r, NewVersion: 4, State: ""}}, false, ts, nil},
+		{"success state bogus", setupOpen, []store.CommitResult{{Ref: r, NewVersion: 4, State: "bogus"}}, false, ts, nil},
+		{"S41 boundary with open", setupBoundary, []store.CommitResult{{Ref: r, NewVersion: 4, State: "open"}}, false, ts, nil},
+		{"S41 FromDrain with open", setupFromDrain, []store.CommitResult{{Ref: r, NewVersion: 4, State: "open"}}, false, ts, nil},
+		{"S41 already draining with open", setupDraining, []store.CommitResult{{Ref: r, NewVersion: 4, State: "open"}}, false, ts, nil},
+		{"NewVersion 0", setupOpen, []store.CommitResult{{Ref: r, NewVersion: 0, State: "open"}}, false, ts, nil},
+		{"NewVersion == ReadVersion", setupOpen, []store.CommitResult{{Ref: r, NewVersion: 3, State: "open"}}, false, ts, nil},
+		{"NewVersion == ReadVersion+2", setupOpen, []store.CommitResult{{Ref: r, NewVersion: 5, State: "open"}}, false, ts, nil},
+		{"ReadVersion MaxInt64", setupMaxVersion, []store.CommitResult{{Ref: r, NewVersion: math.MinInt64, State: "open"}}, false, ts, nil},
+		{"Committed hook error", setupOpen, []store.CommitResult{{Ref: r, NewVersion: 4, State: "open"}}, false, ts, errors.New("boom")},
+	}
+
+	// Exercise the full malformed matrix through primary commitAll, solo fallback, and stopAtGap.
 	for _, tc := range malformedCases {
-		t.Run("malformed/"+tc.name, func(t *testing.T) {
-			out, tl, h, d := runCase(t, tc.lease, tc.req, tc.res, tc.cts, tc.hook)
-			if out.malformed != 1 || out.committed != 0 || out.refused != 0 {
-				t.Fatalf("out = %+v", out)
+		t.Run("primary/"+tc.name, func(t *testing.T) {
+			clock := &fakeClock{t: ts}
+			ms := newMemStore()
+			h, d, _ := makeTarget(t, ms, tc.kind, tc.hook)
+			ms.addLease(store.Lease{Ref: rSib, State: "open", CommitVersion: 0, Allocation: 100, Granted: 100})
+			hSib, dSibs := makeHeldLease(t, rSib, store.Lease{State: "open", CommitVersion: 0, Allocation: 100, Granted: 100}, refund(1, "s"))
+			dSib := dSibs[0]
+			var sawRecover, targetDropped, sibDropped bool
+			var targetQ, sibQ bool
+			var sibVer int64
+			rt, alerts, alertsMu := newOfflineRuntime(t, ms, clock, func(c *Config) {
+				c.beforeRecover = func() {
+					sawRecover = true
+					h.mu.Lock()
+					targetDropped, targetQ = h.lease == nil, h.quarantined
+					h.mu.Unlock()
+					hSib.mu.Lock()
+					sibDropped, sibQ = hSib.lease == nil, hSib.quarantined
+					if hSib.lease != nil {
+						sibVer = hSib.lease.version
+					}
+					hSib.mu.Unlock()
+				}
+			})
+			rt.leases[r.LeaseID] = h
+			rt.leases[rSib.LeaseID] = hSib
+			ms.onCommit = func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
+				if tc.batchWide && len(tc.singleRes) != 1 {
+					if len(tc.singleRes) == 0 {
+						return nil, tc.cts, nil, true
+					}
+					return []store.CommitResult{
+						{Ref: r, NewVersion: 4, State: "open"},
+						{Ref: rSib, NewVersion: 1, State: "open"},
+						{},
+					}, tc.cts, nil, true
+				}
+				return []store.CommitResult{
+					tc.singleRes[0],
+					{Ref: rSib, NewVersion: 1, State: "open"},
+				}, tc.cts, nil, true
 			}
-			if h.lease != nil || d.acked() != 0 {
-				t.Fatalf("expected drop and 0 acks: lease=%v ack=%d", h.lease, d.acked())
+			rt.commitAll(context.Background())
+			rt.workers.Wait()
+			if !sawRecover {
+				t.Fatal("expected recovery claim for dropped lease")
 			}
-			if tl.Malformed != 1 || tl.Refusals != 0 || tl.Failures != 1 || tl.FailureClasses["malformed"] != 1 ||
-				tl.Successes != 0 || tl.StatsCallbacks != 0 || tl.AcceptedEntries != 1 {
-				t.Fatalf("tally = %+v", tl)
+			if got := batchLeaseIDs(ms.getCommits()); !reflect.DeepEqual(got, [][]string{{"L-acc", "L-sib"}}) {
+				t.Fatalf("primary malformed triggered fanout: %v", got)
 			}
+			if !targetDropped || targetQ || d.acked() != 0 {
+				t.Fatalf("target state: dropped=%v q=%v ack=%d", targetDropped, targetQ, d.acked())
+			}
+			tl := rt.TakeTally(minuteEnd(ts), ts.Add(time.Minute), 60, true)
+			if tc.batchWide {
+				if !sibDropped || sibQ || dSib.acked() != 0 {
+					t.Fatalf("batch-wide malformed did not drop sibling: dropped=%v q=%v ack=%d", sibDropped, sibQ, dSib.acked())
+				}
+				if tl.AcceptedEntries != 2 || tl.CommittedLeases != 0 || tl.Malformed != 2 {
+					t.Fatalf("batch-wide tally = %+v", tl)
+				}
+			} else {
+				if sibDropped || sibQ || sibVer != 1 || dSib.acked() != 1 {
+					t.Fatalf("valid sibling not committed independently: dropped=%v q=%v ver=%d ack=%d", sibDropped, sibQ, sibVer, dSib.acked())
+				}
+				if tl.AcceptedEntries != 2 || tl.CommittedLeases != 1 || tl.Malformed != 1 {
+					t.Fatalf("per-entry tally = %+v", tl)
+				}
+			}
+			if tl.Refusals != 0 || tl.Failures != 1 || tl.Successes != 0 || tl.StatsCallbacks != 0 ||
+				!reflect.DeepEqual(tl.FailureClasses, map[string]int64{"malformed": 1}) {
+				t.Fatalf("primary tally = %+v", tl)
+			}
+			alertsMu.Lock()
+			if len(*alerts) != 0 {
+				t.Fatalf("unexpected alerts: %+v", *alerts)
+			}
+			alertsMu.Unlock()
+		})
+
+		t.Run("solo_fallback/"+tc.name, func(t *testing.T) {
+			clock := &fakeClock{t: ts}
+			ms := newMemStore()
+			h, d, _ := makeTarget(t, ms, tc.kind, tc.hook)
+			ms.addLease(store.Lease{Ref: rSib, State: "open", CommitVersion: 0, Allocation: 100, Granted: 100})
+			hSib, dSibs := makeHeldLease(t, rSib, store.Lease{State: "open", CommitVersion: 0, Allocation: 100, Granted: 100}, refund(1, "s"))
+			dSib := dSibs[0]
+			var sawRecover, targetDropped, targetQ bool
+			rt, alerts, alertsMu := newOfflineRuntime(t, ms, clock, func(c *Config) {
+				c.beforeRecover = func() {
+					sawRecover = true
+					h.mu.Lock()
+					targetDropped, targetQ = h.lease == nil, h.quarantined
+					h.mu.Unlock()
+				}
+			})
+			rt.leases[r.LeaseID] = h
+			rt.leases[rSib.LeaseID] = hSib
+			ms.onCommit = func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
+				if len(reqs) == 2 {
+					return nil, time.Time{}, status.Error(codes.InvalidArgument, "primary"), true
+				}
+				if reqs[0].Ref == r {
+					return tc.singleRes, tc.cts, nil, true
+				}
+				return []store.CommitResult{{Ref: rSib, NewVersion: 1, State: "open"}}, ts, nil, true
+			}
+			rt.commitAll(context.Background())
+			rt.workers.Wait()
+			if !sawRecover {
+				t.Fatal("expected recovery claim in solo fallback")
+			}
+			if got := batchLeaseIDs(ms.getCommits()); !reflect.DeepEqual(got, [][]string{{"L-acc", "L-sib"}, {"L-acc"}, {"L-sib"}}) {
+				t.Fatalf("solo fallback calls = %v", got)
+			}
+			if !targetDropped || targetQ || d.acked() != 0 || dSib.acked() != 1 || hSib.quarantined {
+				t.Fatalf("solo fallback state: dropped=%v q=%v dAck=%d sibAck=%d sibQ=%v",
+					targetDropped, targetQ, d.acked(), dSib.acked(), hSib.quarantined)
+			}
+			tl := rt.TakeTally(minuteEnd(ts), ts.Add(time.Minute), 60, true)
+			if tl.Attempts != 3 || tl.Successes != 1 || tl.Failures != 2 || tl.AcceptedEntries != 2 ||
+				tl.CommittedLeases != 1 || tl.Malformed != 1 || tl.Refusals != 0 ||
+				!reflect.DeepEqual(tl.FailureClasses, map[string]int64{"InvalidArgument": 1, "malformed": 1}) {
+				t.Fatalf("solo fallback tally = %+v", tl)
+			}
+			alertsMu.Lock()
+			if len(*alerts) != 0 {
+				t.Fatalf("unexpected alerts: %+v", *alerts)
+			}
+			alertsMu.Unlock()
+		})
+
+		t.Run("stopAtGap/"+tc.name, func(t *testing.T) {
+			clock := &fakeClock{t: ts}
+			ms := newMemStore()
+			h, d, _ := makeTarget(t, ms, tc.kind, tc.hook)
+			gapRec := refund(h.lease.applied+5, "gap")
+			gapRec.Lease = r.LeaseID
+			dGap := on(t, r, gapRec)
+			h.pending = append(h.pending, &handled{d: dGap, r: gapRec, receivedAt: start})
+			ms.onCommit = func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
+				return tc.singleRes, tc.cts, nil, true
+			}
+			rt, alerts, alertsMu := newOfflineRuntime(t, ms, clock)
+			h.mu.Lock()
+			ok := rt.stopAtGap(context.Background(), h, 1)
+			dropped, q := h.lease == nil, h.quarantined
+			h.mu.Unlock()
+			if ok || !dropped || q || ms.getStopForGapCalls() != 0 || d.acked() != 0 || dGap.acked() != 0 {
+				t.Fatalf("stopAtGap: ok=%v dropped=%v q=%v stopCalls=%d acks=[%d %d]",
+					ok, dropped, q, ms.getStopForGapCalls(), d.acked(), dGap.acked())
+			}
+			if got := batchLeaseIDs(ms.getCommits()); !reflect.DeepEqual(got, [][]string{{"L-acc"}}) {
+				t.Fatalf("stopAtGap commits = %v", got)
+			}
+			tl := rt.TakeTally(minuteEnd(ts), ts.Add(time.Minute), 60, true)
+			if tl.Attempts != 1 || tl.Successes != 0 || tl.Failures != 1 || tl.Malformed != 1 ||
+				tl.AcceptedEntries != 1 || !reflect.DeepEqual(tl.FailureClasses, map[string]int64{"malformed": 1}) {
+				t.Fatalf("stopAtGap tally = %+v", tl)
+			}
+			alertsMu.Lock()
+			if len(*alerts) != 0 {
+				t.Fatalf("unexpected alerts: %+v", *alerts)
+			}
+			alertsMu.Unlock()
 		})
 	}
 
-	// Recognized refusals increment refusals, not malformed.
+	// Positive stopAtGap control: valid prefix commit stops the lease and acks both deliveries.
+	t.Run("stopAtGap/valid", func(t *testing.T) {
+		clock := &fakeClock{t: ts}
+		ms := newMemStore()
+		h, d, _ := makeTarget(t, ms, setupOpen, nil)
+		gapRec := refund(h.lease.applied+5, "gap")
+		gapRec.Lease = r.LeaseID
+		dGap := on(t, r, gapRec)
+		h.pending = append(h.pending, &handled{d: dGap, r: gapRec, receivedAt: start})
+		rt, alerts, _ := newOfflineRuntime(t, ms, clock)
+		h.mu.Lock()
+		ok := rt.stopAtGap(context.Background(), h, 1)
+		h.mu.Unlock()
+		if !ok || ms.getStopForGapCalls() != 1 || d.acked() != 1 || dGap.acked() != 1 ||
+			len(*alerts) != 1 || (*alerts)[0].what != AlertGap {
+			t.Fatalf("valid stopAtGap: ok=%v stopCalls=%d acks=[%d %d] alerts=%+v",
+				ok, ms.getStopForGapCalls(), d.acked(), dGap.acked(), *alerts)
+		}
+	})
+
+	// Mixed 3-lease batch: valid sibling commits, clean refusal drops, malformed drops, no fanout.
+	t.Run("mixed batch valid refused malformed", func(t *testing.T) {
+		clock := &fakeClock{t: ts}
+		ms := newMemStore()
+		r1 := store.LeaseRef{Workspace: "w", LeaseID: "L1-ok"}
+		r2 := store.LeaseRef{Workspace: "w", LeaseID: "L2-ref"}
+		r3 := store.LeaseRef{Workspace: "w", LeaseID: "L3-bad"}
+		for _, lr := range []store.LeaseRef{r1, r2, r3} {
+			ms.addLease(store.Lease{Ref: lr, State: "open", Allocation: 100, Granted: 100})
+		}
+		var dropped [3]bool
+		var rtM *Runtime
+		rtM, alertsM, _ := newOfflineRuntime(t, ms, clock, func(c *Config) {
+			c.beforeRecover = func() {
+				for i, id := range []string{"L1-ok", "L2-ref", "L3-bad"} {
+					hi := rtM.held(id)
+					hi.mu.Lock()
+					dropped[i] = hi.lease == nil
+					hi.mu.Unlock()
+				}
+			}
+		})
+		d1, d2, d3 := on(t, r1, refund(1, "a")), on(t, r2, refund(1, "b")), on(t, r3, refund(1, "c"))
+		handleAll(rtM, d1, d2, d3)
+		ms.onCommit = func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
+			return []store.CommitResult{
+				{Ref: r1, NewVersion: 1, State: "open"},
+				{Ref: r2, Refused: store.RefusedVersion},
+				{Ref: r3, NewVersion: 1, State: "bogus"},
+			}, ts, nil, true
+		}
+		rtM.commitAll(context.Background())
+		rtM.workers.Wait()
+		if got := batchLeaseIDs(ms.getCommits()); !reflect.DeepEqual(got, [][]string{{"L1-ok", "L2-ref", "L3-bad"}}) {
+			t.Fatalf("mixed batch calls = %v", got)
+		}
+		if dropped != [3]bool{false, true, true} || !slices.Equal(acks(d1, d2, d3), []int{1, 0, 0}) {
+			t.Fatalf("mixed batch dropped=%v acks=%v", dropped, acks(d1, d2, d3))
+		}
+		if len(*alertsM) != 0 {
+			t.Fatalf("mixed batch alerts = %+v", *alertsM)
+		}
+		tl := rtM.TakeTally(minuteEnd(ts), ts.Add(time.Minute), 60, true)
+		if tl.AcceptedEntries != 3 || tl.CommittedLeases != 1 || tl.Refusals != 1 || tl.Malformed != 1 ||
+			tl.Failures != 1 || tl.Successes != 0 || !reflect.DeepEqual(tl.FailureClasses, map[string]int64{"malformed": 1}) {
+			t.Fatalf("mixed batch tally = %+v", tl)
+		}
+	})
+
+	// Recognized refusals increment refusals, not malformed, through commitAll.
 	for _, refCode := range []store.Refusal{store.RefusedVersion, store.RefusedClosed, store.RefusedGap, store.RefusedBoundary} {
-		out, tl, h, d := runCase(t, openL, baseReq, []store.CommitResult{{Ref: r, Refused: refCode}}, ts, nil)
-		if out.refused != 1 || out.malformed != 0 || h.lease != nil || d.acked() != 0 || tl.Refusals != 1 || tl.Malformed != 0 {
-			t.Fatalf("refusal %q: out=%+v tl=%+v", refCode, out, tl)
+		clock := &fakeClock{t: ts}
+		ms := newMemStore()
+		h, d, _ := makeTarget(t, ms, setupOpen, nil)
+		var dropped bool
+		rt, _, _ := newOfflineRuntime(t, ms, clock, func(c *Config) {
+			c.beforeRecover = func() {
+				h.mu.Lock()
+				dropped = h.lease == nil
+				h.mu.Unlock()
+			}
+		})
+		rt.leases[r.LeaseID] = h
+		ms.onCommit = func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
+			return []store.CommitResult{{Ref: r, Refused: refCode}}, ts, nil, true
+		}
+		rt.commitAll(context.Background())
+		rt.workers.Wait()
+		tl := rt.TakeTally(minuteEnd(ts), ts.Add(time.Minute), 60, true)
+		if !dropped || d.acked() != 0 || tl.Refusals != 1 || tl.Malformed != 0 || tl.Successes != 1 || tl.Failures != 0 {
+			t.Fatalf("refusal %q: dropped=%v ack=%d tl=%+v", refCode, dropped, d.acked(), tl)
 		}
 	}
 
-	// S41 positive cases: all three draining-only succeed with "draining", open accepts "open" or "draining".
+	// S41 positive cases through commitAll: open accepts open/draining; draining-only accept draining.
 	for _, st := range []string{"open", "draining"} {
-		out, _, _, d := runCase(t, openL, baseReq, []store.CommitResult{{Ref: r, NewVersion: 4, State: st}}, ts, nil)
-		if out.committed != 1 || d.acked() != 1 {
-			t.Fatalf("open -> %s: out=%+v ack=%d", st, out, d.acked())
+		clock := &fakeClock{t: ts}
+		ms := newMemStore()
+		h, d, _ := makeTarget(t, ms, setupOpen, nil)
+		rt, _, _ := newOfflineRuntime(t, ms, clock)
+		rt.leases[r.LeaseID] = h
+		ms.onCommit = func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
+			return []store.CommitResult{{Ref: r, NewVersion: 4, State: st}}, ts, nil, true
+		}
+		rt.commitAll(context.Background())
+		tl := rt.TakeTally(minuteEnd(ts), ts.Add(time.Minute), 60, true)
+		if tl.CommittedLeases != 1 || tl.Malformed != 0 || d.acked() != 1 {
+			t.Fatalf("open -> %s: tl=%+v ack=%d", st, tl, d.acked())
 		}
 	}
-	for _, tc := range []struct {
-		name  string
-		lease store.Lease
-		req   store.CommitRequest
-	}{
-		{"boundary", openL, store.CommitRequest{Ref: r, ReadVersion: 3, Boundary: &store.Boundary{S: 1, T: ts}}},
-		{"FromDrain", openL, store.CommitRequest{Ref: r, ReadVersion: 3, Winners: []store.Winner{{AuthorizationID: "a", FromDrain: true}}}},
-		{"already draining", drainL, baseReq},
-	} {
-		out, _, _, d := runCase(t, tc.lease, tc.req, []store.CommitResult{{Ref: r, NewVersion: 4, State: "draining"}}, ts, nil)
-		if out.committed != 1 || d.acked() != 1 {
-			t.Fatalf("S41 %s -> draining: out=%+v ack=%d", tc.name, out, d.acked())
+	for _, kind := range []leaseSetup{setupBoundary, setupFromDrain, setupDraining} {
+		clock := &fakeClock{t: ts}
+		ms := newMemStore()
+		h, d, _ := makeTarget(t, ms, kind, nil)
+		rt, _, _ := newOfflineRuntime(t, ms, clock)
+		rt.leases[r.LeaseID] = h
+		ms.onCommit = func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
+			return []store.CommitResult{{Ref: r, NewVersion: 4, State: "draining"}}, ts, nil, true
+		}
+		rt.commitAll(context.Background())
+		tl := rt.TakeTally(minuteEnd(ts), ts.Add(time.Minute), 60, true)
+		if tl.CommittedLeases != 1 || tl.Malformed != 0 || d.acked() != 1 {
+			t.Fatalf("S41 %s -> draining: tl=%+v ack=%d", kind, tl, d.acked())
 		}
 	}
+}
 
-	// Malformed does NOT trigger solo fanout in commit(), and stopAtGap returns false.
-	msF := newMemStore()
-	r1 := store.LeaseRef{Workspace: "w", LeaseID: "L1"}
-	r2 := store.LeaseRef{Workspace: "w", LeaseID: "L2"}
-	msF.addLease(store.Lease{Ref: r1, State: "open", Allocation: 100, Granted: 100})
-	msF.addLease(store.Lease{Ref: r2, State: "open", Allocation: 100, Granted: 100})
-	msF.onCommit = func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
-		return []store.CommitResult{{Ref: reqs[0].Ref, NewVersion: 1, State: "closed"}}, ts, nil, true
+func waitForMutexWaiter(t *testing.T, frameSub string, earlyDone <-chan struct{}, what string) {
+	t.Helper()
+	limit := time.Now().Add(5 * time.Second)
+	buf := make([]byte, 64<<10)
+	for {
+		select {
+		case <-earlyDone:
+			t.Fatalf("%s returned before contending on mutex", what)
+		default:
+		}
+		for {
+			n := runtime.Stack(buf, true)
+			if n < len(buf) {
+				for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+					hdr, _, _ := strings.Cut(g, "\n")
+					if strings.Contains(g, frameSub) &&
+						(strings.Contains(hdr, "sync.Mutex.Lock") || strings.Contains(hdr, "semacquire")) {
+						return
+					}
+				}
+				break
+			}
+			buf = make([]byte, len(buf)*2)
+		}
+		if time.Now().After(limit) {
+			t.Fatalf("%s did not block on mutex within 5s", what)
+		}
+		runtime.Gosched()
 	}
-	rtF, _, _ := newOfflineRuntime(t, msF, clock)
-	handleAll(rtF, on(t, r1, refund(1, "a")), on(t, r2, refund(1, "b")))
-	rtF.commitAll(context.Background())
-	if len(msF.getCommits()) != 1 {
-		t.Fatalf("malformed triggered fanout: %d calls", len(msF.getCommits()))
+}
+
+func assertPacksWinners(t *testing.T, label string, packs []store.Pack, wantPacks int, want map[string]string) {
+	t.Helper()
+	if len(packs) != wantPacks {
+		t.Fatalf("%s: packs = %d, want %d", label, len(packs), wantPacks)
+	}
+	got := map[string]string{}
+	for _, p := range packs {
+		for _, w := range p.Winners {
+			if prev, dup := got[w.AuthorizationID]; dup {
+				t.Fatalf("%s: duplicate winner for %s (%s and %s)", label, w.AuthorizationID, prev, w.RecordID)
+			}
+			got[w.AuthorizationID] = w.RecordID
+		}
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s: winners = %v, want %v", label, got, want)
 	}
 }
 
@@ -3295,9 +4283,12 @@ func TestDrainCapacityPauseDeterministic(t *testing.T) {
 			row1 := store.DrainRow{AuthorizationID: "a1", RecordID: "d1", Kind: "refund", Estimate: 1, Money: []byte(`{}`), Cause: "c"}
 			row2 := store.DrainRow{AuthorizationID: "a2", RecordID: "d2", Kind: "refund", Estimate: 1, Money: []byte(`{}`), Cause: "c"}
 			ms.addDrain(r, row1, row2)
-			w1Len := len(encoded(store.Winner{AuthorizationID: "a1", Kind: "refund", FromDrain: true, RecordID: "d1",
-				Work: encoded(Work{V: 1, Estimate: 1, Money: []byte(`{}`), Cause: "c"})}))
+			w1Len := len(encoded(load(t, "draining").drainWinner(row1)))
+			w2Len := len(encoded(load(t, "draining").drainWinner(row2)))
 			packCap := emptyPackBytes + w1Len + 1 // fits 1 winner, not 2
+			if emptyPackBytes+w1Len > packCap || emptyPackBytes+w1Len+1+w2Len <= packCap || emptyPackBytes+w2Len > packCap {
+				t.Fatalf("packCap precondition: w1=%d w2=%d cap=%d", w1Len, w2Len, packCap)
+			}
 
 			clock := &fakeClock{t: start}
 			rt, _, _ := newOfflineRuntime(t, ms, clock, func(c *Config) {
@@ -3318,8 +4309,8 @@ func TestDrainCapacityPauseDeterministic(t *testing.T) {
 				}
 			}
 			handleAll(rt, t1, t2, t3, t4)
-			if ms.readDrainCalls != 1 {
-				t.Fatalf("readDrainCalls = %d, want 1", ms.readDrainCalls)
+			if ms.getReadDrainCalls() != 1 {
+				t.Fatalf("readDrainCalls = %d, want 1", ms.getReadDrainCalls())
 			}
 			h := rt.held(r.LeaseID)
 			h.mu.Lock()
@@ -3351,47 +4342,48 @@ func TestDrainCapacityPauseDeterministic(t *testing.T) {
 				return nil, time.Time{}, errInjected, true
 			}
 
-			// Force TryLock contention while holding h.mu briefly; commitAll must acquire h.mu via capacityPaused.
+			// Force TryLock contention while holding h.mu; wait until commitAll is actually parked
+			// on h.mu.Lock() via capacityPaused before releasing h.mu.
 			done := make(chan struct{})
 			go func() {
 				round(rt)
 				close(done)
 			}()
-			time.Sleep(5 * time.Millisecond)
+			waitForMutexWaiter(t, "(*Runtime).commitAll", done, "contended commitAll")
+			if got := len(ms.getCommits()); got != 0 {
+				t.Fatalf("commit ran while h.mu was held: %d calls", got)
+			}
 			h.mu.Unlock()
 			within(t, 5*time.Second, "contended commitAll", func() { <-done })
 
 			if mode == "success" {
-				if !slices.Equal(ackOrder, []int{1, 2, 3, 4}) {
-					t.Fatalf("ack order = %v, want [1 2 3 4]", ackOrder)
+				if !slices.Equal(acks(t1, t2, t3, t4), []int{1, 1, 1, 1}) || !slices.Equal(ackOrder, []int{1, 2, 3, 4}) {
+					t.Fatalf("ack order = %v acks = %v, want [1 2 3 4]", ackOrder, acks(t1, t2, t3, t4))
 				}
+				assertPacksWinners(t, "success prefix", ms.leases[r].packs, 1, map[string]string{"a1": "d1"})
 			} else {
+				// Immediately after refusal or lost reply, zero ticks may be acknowledged.
+				if got := acks(t1, t2, t3, t4); !slices.Equal(got, []int{0, 0, 0, 0}) {
+					t.Fatalf("%s acked immediately after %s: %v, want [0 0 0 0]", mode, mode, got)
+				}
+				assertPacksWinners(t, mode+" prefix", ms.leases[r].packs, 1, map[string]string{"a1": "d1"})
 				// Clean round acks skipped T1..T4 after recovery reload.
 				round(rt)
-				if !slices.Equal(ackOrder, []int{1, 2, 3, 4}) {
-					t.Fatalf("%s ack order after clean round = %v, want [1 2 3 4]", mode, ackOrder)
+				if !slices.Equal(acks(t1, t2, t3, t4), []int{1, 1, 1, 1}) || !slices.Equal(ackOrder, []int{1, 2, 3, 4}) {
+					t.Fatalf("%s ack order after clean round = %v acks = %v, want [1 2 3 4]", mode, ackOrder, acks(t1, t2, t3, t4))
 				}
 			}
 			// Next tick T5 advances suffix with ReadDrainSince #2.
 			t5 := on(t, r, tick(5, fence.Add(7*time.Second)))
 			handleAll(rt, t5)
-			if ms.readDrainCalls != 2 {
-				t.Fatalf("readDrainCalls after T5 = %d, want 2", ms.readDrainCalls)
+			if ms.getReadDrainCalls() != 2 {
+				t.Fatalf("readDrainCalls after T5 = %d, want 2", ms.getReadDrainCalls())
 			}
 			round(rt)
 			if t5.acked() != 1 {
 				t.Fatal("T5 not acked")
 			}
-			// Verify zero duplicate winners across packs.
-			seen := map[string]int{}
-			for _, p := range ms.leases[r].packs {
-				for _, w := range p.Winners {
-					seen[w.AuthorizationID]++
-				}
-			}
-			if len(seen) != 2 || seen["a1"] != 1 || seen["a2"] != 1 {
-				t.Fatalf("winners = %v, want a1:1 a2:1", seen)
-			}
+			assertPacksWinners(t, mode+" final", ms.leases[r].packs, 2, map[string]string{"a1": "d1", "a2": "d2"})
 		})
 	}
 }
@@ -3551,65 +4543,89 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 	// (a) Slow-success serial split batches exceeding stall while each call is under deadline.
 	t.Run("slow-success multi-batch round does not stall", func(t *testing.T) {
 		ms := newMemStore()
-		clock := &fakeClock{t: start}
+		t0 := time.Date(2026, 12, 16, 1, 5, 10, 0, time.UTC)
+		clock := &fakeClock{t: t0}
+		ms.now = clock.now
 		const nLeases = 6
+		const perCall = 20 * time.Millisecond
+		const stall = 80 * time.Millisecond
 		for i := range nLeases {
 			r := store.LeaseRef{Workspace: "ws-ss", LeaseID: fmt.Sprintf("L%d", i)}
 			ms.addLease(store.Lease{Ref: r, State: "open", Allocation: 1000, Granted: 1000})
 		}
-		var commitsDone atomic.Int32
-		allAcked := make(chan struct{})
 		ms.onCommit = func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
-			// Each call finishes in 15ms (< stall=50ms, < deadline=200ms); 6 calls = 90ms > stall.
-			time.Sleep(15 * time.Millisecond)
+			// Each call finishes in 20ms (< stall=80ms, < deadline=500ms); 6 serial calls = 120ms > stall.
+			timer := time.NewTimer(perCall)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, time.Time{}, ctx.Err(), true
+			case <-timer.C:
+			}
+			clock.advance(perCall)
 			ms.mu.Lock()
 			res, ts := ms.applyCommitLocked(reqs)
 			ms.mu.Unlock()
-			if commitsDone.Add(1) == nLeases {
-				defer func() {
-					select {
-					case allAcked <- struct{}{}:
-					default:
-					}
-				}()
-			}
 			return res, ts, nil, true
 		}
 		rt, _, _ := newOfflineRuntime(t, ms, clock, func(c *Config) {
-			c.CommitEvery = 5 * time.Millisecond
-			c.deadline = 200 * time.Millisecond
-			c.stall = 50 * time.Millisecond
+			c.CommitEvery = 10 * time.Millisecond
+			c.deadline = 500 * time.Millisecond
+			c.stall = stall
 			c.maxCommitMutations = 50 // force 1 lease per batch
 		})
-		src := newRedeliveringSource()
+		rt.InitTally(t0.Add(-10 * time.Second))
+		ackedCh := make(chan string, nLeases)
 		var ds []*lapsingDelivery
+		var wantBatches [][]string
 		for i := range nLeases {
-			r := store.LeaseRef{Workspace: "ws-ss", LeaseID: fmt.Sprintf("L%d", i)}
+			id := fmt.Sprintf("L%d", i)
+			wantBatches = append(wantBatches, []string{id})
 			rec := settle(1, "a", 1, 0)
-			rec.Lease = r.LeaseID
+			rec.Lease = id
 			b, _ := record.Encode(rec)
-			ds = append(ds, src.send(r.LeaseID, r.LeaseID, b, start))
+			d := &lapsingDelivery{msgID: id, lease: id, data: b, at: t0, onAck: func() { ackedCh <- id }}
+			ds = append(ds, d)
+			// Pre-apply synchronously before Run so all 6 leases execute in the same first round.
+			rt.handle(context.Background(), d)
 		}
+		src := newRedeliveringSource()
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
+		wallStart := time.Now()
 		go func() { done <- rt.Run(ctx, src) }()
-		within(t, 5*time.Second, "all commits", func() { <-allAcked })
-		// Wait briefly for acks to complete after commit returns, then cancel.
-		for _, d := range ds {
-			for d.acked.Load() == 0 {
-				time.Sleep(time.Millisecond)
+		seenAcks := map[string]bool{}
+		within(t, 5*time.Second, "all acks", func() {
+			for range nLeases {
+				id := <-ackedCh
+				seenAcks[id] = true
 			}
-		}
+		})
+		wallElapsed := time.Since(wallStart)
 		cancel()
 		var err error
 		within(t, 5*time.Second, "Run exit", func() { err = <-done })
 		if err != nil {
 			t.Fatalf("Run returned %v, want nil (no ErrCommitStalled)", err)
 		}
+		if wallElapsed < stall {
+			t.Fatalf("wallElapsed = %v < stall %v; watchdog was not spanned", wallElapsed, stall)
+		}
+		if len(seenAcks) != nLeases {
+			t.Fatalf("distinct acked leases = %v, want %d", seenAcks, nLeases)
+		}
 		for i, d := range ds {
 			if d.acked.Load() != 1 {
-				t.Fatalf("delivery %d acked %d", i, d.acked.Load())
+				t.Fatalf("delivery %d acked %d, want 1", i, d.acked.Load())
 			}
+		}
+		if got := batchLeaseIDs(ms.getCommits()); !reflect.DeepEqual(got, wantBatches) {
+			t.Fatalf("commits = %v, want %v", got, wantBatches)
+		}
+		tl := rt.TakeTally(minuteEnd(t0), t0.Add(time.Minute), 60, false)
+		if tl.Attempts != nLeases || tl.Successes != nLeases || tl.Failures != 0 || tl.Skipped != 0 ||
+			tl.MaxBatch != 1 || tl.MaxRoundMs != (nLeases*perCall).Milliseconds() {
+			t.Fatalf("slow-success tally = %+v", tl)
 		}
 	})
 
@@ -3711,7 +4727,8 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 			rt.handle(context.Background(), on(t, store.LeaseRef{Workspace: "ws-W", LeaseID: "W"}, refund(2, "y")))
 			close(handleDone)
 		}()
-		<-handleEntered
+		within(t, 5*time.Second, "handleEntered", func() { <-handleEntered })
+		waitForMutexWaiter(t, "(*Runtime).handle", handleDone, "handle on W during preflush")
 		// Advance clock while W.mu is held and check non-destructive PendingSnapshot.
 		clock.advance(12 * time.Millisecond)
 		_, _, ageMs := rt.PendingSnapshot(clock.now())
@@ -3760,64 +4777,92 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 
 	// (d) Cancellation invariants, queued-handler gap, and beforeRecover spawn gate (S34).
 	t.Run("cancellation invariants", func(t *testing.T) {
-		clock := &fakeClock{t: time.Date(2026, 12, 16, 1, 5, 10, 0, time.UTC)}
-		probe := load(t, "open")
-		apply(t, probe, Applied, settle(1, "s", 1, 0))
-		oneB, oneM := probe.commitBytes(), probe.commitMutations()
+		t0 := time.Date(2026, 12, 16, 1, 5, 10, 0, time.UTC)
+		rA := store.LeaseRef{Workspace: "ws-A", LeaseID: "A"}
+		rB := store.LeaseRef{Workspace: "ws-B", LeaseID: "B"}
+		rC := store.LeaseRef{Workspace: "ws-C", LeaseID: "C"}
+		refB, refM := measureOpenLease(t, rA, refund(1, "r"))
+		refBB, refBM := measureOpenLease(t, rB, refund(1, "r"))
+		setB, setM := measureOpenLease(t, rB, settle(1, "s", 1, 0))
+		setCB, setCM := measureOpenLease(t, rC, settle(1, "s", 1, 0))
+		if refB != refBB || refM != refBM {
+			t.Fatalf("refund cost mismatch: A=(%d,%d) B=(%d,%d)", refB, refM, refBB, refBM)
+		}
 
-		// Cancel during byte-triggered preflush, mutation-triggered preflush, and preflush solo fallback.
-		for _, mode := range []string{"byte_preflush", "mut_preflush", "solo_fallback", "trailing"} {
+		for _, mode := range []string{"byte_preflush", "mut_preflush", "oversize_preflush", "solo_fallback", "trailing"} {
 			t.Run(mode, func(t *testing.T) {
+				clock := &fakeClock{t: t0}
 				ms := newMemStore()
-				for _, id := range []string{"A", "B", "C"} {
-					ms.addLease(store.Lease{Ref: store.LeaseRef{Workspace: "ws-" + id, LeaseID: id}, State: "open", Allocation: 1000, Granted: 1000})
+				ms.now = clock.now
+				for _, r := range []store.LeaseRef{rA, rB, rC} {
+					ms.addLease(store.Lease{Ref: r, State: "open", Allocation: 1000, Granted: 1000})
 				}
-				rt, alerts, _ := newOfflineRuntime(t, ms, clock, func(c *Config) {
-					switch mode {
-					case "byte_preflush":
-						c.maxCommitBytes = oneB
-					case "mut_preflush":
-						c.maxCommitMutations = oneM
+				capB, capM := store.MaxCommitBytes, store.MaxCommitMutations
+				switch mode {
+				case "byte_preflush":
+					capB = refB
+					if 2*refB <= capB || 3*refM > capM {
+						t.Fatalf("byte_preflush precondition failed")
 					}
+				case "mut_preflush":
+					capM = refM
+					if 2*refB+setCB > capB || 2*refM <= capM || setCM <= capM {
+						t.Fatalf("mut_preflush precondition failed")
+					}
+				case "oversize_preflush":
+					capM = refM
+					if refB+setB > capB || setM <= capM {
+						t.Fatalf("oversize_preflush precondition failed")
+					}
+				}
+				var recoverCalled atomic.Bool
+				rt, alerts, alertsMu := newOfflineRuntime(t, ms, clock, func(c *Config) {
+					c.maxCommitBytes = capB
+					c.maxCommitMutations = capM
+					c.beforeRecover = func() { recoverCalled.Store(true) }
 				})
-				var ds []*fakeDelivery
-				for _, id := range []string{"A", "B", "C"} {
-					r := store.LeaseRef{Workspace: "ws-" + id, LeaseID: id}
-					rec := settle(1, "s", 1, 0)
-					if id == "B" && mode == "byte_preflush" {
-						// Make C oversized (skipped after cancel -> no AlertCommitTooLarge).
+				recFor := func(id string) record.Record {
+					if (mode == "mut_preflush" && id == "C") || (mode == "oversize_preflush" && id == "B") {
+						return settle(1, "s", 1, 0)
 					}
-					d := on(t, r, rec)
+					return refund(1, "r")
+				}
+				var ds []*fakeDelivery
+				for _, r := range []store.LeaseRef{rA, rB, rC} {
+					d := on(t, r, recFor(r.LeaseID))
 					ds = append(ds, d)
 					handleAll(rt, d)
 				}
 				if mode == "solo_fallback" {
-					// Make C quarantined so [A, B] preflushes before C.
-					rt.held("C").quarantined = true
+					hC := rt.held("C")
+					hC.mu.Lock()
+					hC.quarantined = true
+					hC.mu.Unlock()
 				}
+				loadsBefore := ms.getLoadCalls()
 				ctx, cancel := context.WithCancel(context.Background())
 				if mode == "trailing" {
 					cancel()
-					// Put A, B in batch by calling commit directly with canceled ctx.
 					hA, hB := rt.held("A"), rt.held("B")
 					hA.mu.Lock()
 					hB.mu.Lock()
 					inv := rt.commit(ctx, []*held{hA, hB}, []store.CommitRequest{hA.lease.Request(), hB.lease.Request()})
+					aNil, bNil := hA.lease == nil, hB.lease == nil
 					hA.mu.Unlock()
 					hB.mu.Unlock()
-					if inv != 0 || len(ms.getCommits()) != 0 {
-						t.Fatalf("trailing canceled called Store.Commit: inv=%d calls=%d", inv, len(ms.getCommits()))
+					rt.workers.Wait()
+					if inv != 0 || len(ms.getCommits()) != 0 || !aNil || !bNil || !slices.Equal(acks(ds...), []int{0, 0, 0}) {
+						t.Fatalf("trailing: inv=%d calls=%d nil=[%v %v] acks=%v",
+							inv, len(ms.getCommits()), aNil, bNil, acks(ds...))
 					}
-					tl := rt.TakeTally(minuteEnd(clock.now()), clock.now().Add(time.Minute), 60, true)
-					if tl.Skipped != 1 {
-						t.Fatalf("trailing skipped = %d, want 1", tl.Skipped)
+					if recoverCalled.Load() || ms.getLoadCalls() != loadsBefore {
+						t.Fatalf("trailing spawned recovery: called=%v loads=%d->%d", recoverCalled.Load(), loadsBefore, ms.getLoadCalls())
+					}
+					tl := rt.TakeTally(minuteEnd(t0), t0.Add(time.Minute), 60, true)
+					if tl.Attempts != 1 || tl.Skipped != 1 || tl.Successes != 0 || tl.Failures != 0 {
+						t.Fatalf("trailing tally = %+v", tl)
 					}
 					return
-				}
-				// Make B huge in byte_preflush/mut_preflush so if AlertCommitTooLarge ran after cancel we'd catch it.
-				if mode == "byte_preflush" {
-					hB := rt.held("B")
-					hB.lease.wonBytes = oneB + 100
 				}
 				var calls int
 				ms.onCommit = func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
@@ -3833,21 +4878,58 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 					return nil, time.Time{}, nil, false
 				}
 				rt.commitAll(ctx)
-				if mode == "solo_fallback" && len(ms.getCommits()) != 2 {
-					t.Fatalf("solo_fallback calls = %d, want 2 (1 primary + 1 solo before cancel)", len(ms.getCommits()))
+				rt.workers.Wait()
+				if recoverCalled.Load() || ms.getLoadCalls() != loadsBefore {
+					t.Fatalf("%s spawned recovery: called=%v loads=%d->%d", mode, recoverCalled.Load(), loadsBefore, ms.getLoadCalls())
 				}
-				if (mode == "byte_preflush" || mode == "mut_preflush") && len(ms.getCommits()) != 1 {
-					t.Fatalf("%s calls = %d, want 1", mode, len(ms.getCommits()))
-				}
-				for _, a := range *alerts {
-					if a.what == AlertCommitTooLarge {
-						t.Fatalf("AlertCommitTooLarge fired on canceled lease: %+v", a)
+				tl := rt.TakeTally(minuteEnd(t0), t0.Add(time.Minute), 60, true)
+				rt.tallyMu.Lock()
+				streak := rt.failStreak
+				rt.tallyMu.Unlock()
+				if mode == "solo_fallback" {
+					if got := batchLeaseIDs(ms.getCommits()); !reflect.DeepEqual(got, [][]string{{"A", "B"}, {"A"}}) {
+						t.Fatalf("solo_fallback calls = %v, want [[A B] [A]]", got)
+					}
+					if !slices.Equal(acks(ds...), []int{0, 0, 0}) {
+						t.Fatalf("solo_fallback acks = %v, want [0 0 0]", acks(ds...))
+					}
+					if tl.Attempts != 3 || tl.Failures != 2 || tl.Skipped != 1 || tl.Successes != 0 || streak != 0 ||
+						!reflect.DeepEqual(tl.FailureClasses, map[string]int64{"InvalidArgument": 1, "Unavailable": 1}) {
+						t.Fatalf("solo_fallback tally = %+v streak=%d", tl, streak)
+					}
+					for _, id := range []string{"A", "B"} {
+						if rt.held(id).lease != nil {
+							t.Fatalf("solo_fallback %s lease not dropped", id)
+						}
+					}
+				} else {
+					if got := batchLeaseIDs(ms.getCommits()); !reflect.DeepEqual(got, [][]string{{"A"}}) {
+						t.Fatalf("%s calls = %v, want [[A]]", mode, got)
+					}
+					if !slices.Equal(acks(ds...), []int{1, 0, 0}) {
+						t.Fatalf("%s acks = %v, want [1 0 0]", mode, acks(ds...))
+					}
+					if tl.Attempts != 1 || tl.Successes != 1 || tl.Failures != 0 || tl.Skipped != 0 || streak != 0 {
+						t.Fatalf("%s tally = %+v streak=%d", mode, tl, streak)
+					}
+					if rt.held("A").lease == nil {
+						t.Fatalf("%s committed A lease unexpectedly nil", mode)
 					}
 				}
+				alertsMu.Lock()
+				for _, a := range *alerts {
+					if a.what == AlertCommitTooLarge || a.what == AlertLeaseQuarantined {
+						t.Fatalf("%s unexpected alert: %+v", mode, a)
+					}
+				}
+				alertsMu.Unlock()
 				for _, id := range []string{"A", "B", "C"} {
 					h := rt.held(id)
 					if !h.mu.TryLock() {
 						t.Fatalf("%s mutex left locked", id)
+					}
+					if h.recovering || h.paused || h.drainPaused {
+						t.Fatalf("%s flags: recovering=%v paused=%v drainPaused=%v", id, h.recovering, h.paused, h.drainPaused)
 					}
 					h.mu.Unlock()
 				}
@@ -3857,7 +4939,9 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 		// Queued-handler gap fixture: (1) dirty, (2) clean, (3) cancel after dirty commit before StopForGap.
 		for _, gmode := range []string{"dirty", "clean", "after_commit"} {
 			t.Run("gap/"+gmode, func(t *testing.T) {
+				clock := &fakeClock{t: t0}
 				ms := newMemStore()
+				ms.now = clock.now
 				r := store.LeaseRef{Workspace: "ws-g", LeaseID: "LG"}
 				ms.addLease(store.Lease{Ref: r, State: "open", Allocation: 1000, Granted: 1000})
 				rt, alerts, alertsMu := newOfflineRuntime(t, ms, clock, func(c *Config) {
@@ -3870,6 +4954,8 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 				} else {
 					handleAll(rt, on(t, r, refund(1, "a1")))
 					round(rt)
+					rt.TakeTally(minuteEnd(t0), t0.Add(time.Minute), 60, false)
+					clock.advance(time.Minute)
 					alertsMu.Lock()
 					*alerts = nil
 					alertsMu.Unlock()
@@ -3885,12 +4971,22 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 						return res, ts, nil, true
 					}
 					rt.handle(ctx, dGap)
-					if d1.acked() != 1 || dGap.acked() != 0 || ms.stopForGapCalls != 0 {
-						t.Fatalf("after_commit: d1=%d dGap=%d stopForGap=%d", d1.acked(), dGap.acked(), ms.stopForGapCalls)
+					if d1.acked() != 1 || dGap.acked() != 0 || ms.getStopForGapCalls() != 0 || rt.held(r.LeaseID).lease != nil {
+						t.Fatalf("after_commit: d1=%d dGap=%d stopForGap=%d lease=%v",
+							d1.acked(), dGap.acked(), ms.getStopForGapCalls(), rt.held(r.LeaseID).lease)
 					}
+					tl := rt.TakeTally(minuteEnd(clock.now()), clock.now().Add(time.Minute), 60, true)
+					if tl.Attempts != 1 || tl.Successes != 1 || tl.Skipped != 0 {
+						t.Fatalf("after_commit tally = %+v", tl)
+					}
+					alertsMu.Lock()
+					if slices.ContainsFunc(*alerts, func(a alertEntry) bool { return a.what == AlertGap }) {
+						t.Fatalf("after_commit emitted AlertGap: %+v", *alerts)
+					}
+					alertsMu.Unlock()
 					return
 				}
-				cancel()
+				// Start handler while ctx is live, wait until it is actually blocked on h.mu, then cancel.
 				h := rt.held(r.LeaseID)
 				h.mu.Lock()
 				done := make(chan struct{})
@@ -3898,30 +4994,39 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 					rt.handle(ctx, dGap)
 					close(done)
 				}()
-				time.Sleep(2 * time.Millisecond)
+				waitForMutexWaiter(t, "(*Runtime).handle", done, "queued gap handle")
+				cancel()
 				h.mu.Unlock()
 				within(t, 5*time.Second, "gap handle", func() { <-done })
-				if ms.stopForGapCalls != 0 || h.lease != nil || dGap.acked() != 0 {
-					t.Fatalf("%s: stopForGap=%d lease=%v dGap=%d", gmode, ms.stopForGapCalls, h.lease, dGap.acked())
+				if !h.mu.TryLock() {
+					t.Fatalf("%s left h.mu locked", gmode)
 				}
-				for _, a := range *alerts {
-					if a.what == AlertCommitTooLarge || a.what == AlertGap {
-						t.Fatalf("%s unexpected alert: %+v", gmode, a)
-					}
+				leaseNil, recov, paused := h.lease == nil, h.recovering, h.paused
+				h.mu.Unlock()
+				if ms.getStopForGapCalls() != 0 || !leaseNil || recov || paused || dGap.acked() != 0 {
+					t.Fatalf("%s: stopForGap=%d leaseNil=%v recov=%v paused=%v dGap=%d",
+						gmode, ms.getStopForGapCalls(), leaseNil, recov, paused, dGap.acked())
 				}
+				alertsMu.Lock()
+				if len(*alerts) != 0 {
+					t.Fatalf("%s unexpected alerts: %+v", gmode, *alerts)
+				}
+				alertsMu.Unlock()
+				tl := rt.TakeTally(minuteEnd(clock.now()), clock.now().Add(time.Minute), 60, true)
 				if gmode == "dirty" {
-					if len(ms.getCommits()) != 0 || d1.acked() != 0 {
-						t.Fatalf("dirty gap: commits=%d d1=%d", len(ms.getCommits()), d1.acked())
+					if len(ms.getCommits()) != 0 || d1.acked() != 0 || tl.Attempts != 1 || tl.Skipped != 1 || tl.Failures != 0 || tl.Successes != 0 {
+						t.Fatalf("dirty gap: commits=%d d1=%d tl=%+v", len(ms.getCommits()), d1.acked(), tl)
 					}
-					tl := rt.TakeTally(minuteEnd(clock.now()), clock.now().Add(time.Minute), 60, true)
-					if tl.Skipped != 1 {
-						t.Fatalf("dirty gap skipped = %d, want 1", tl.Skipped)
+				} else {
+					if len(ms.getCommits()) != 1 || tl.Attempts != 0 || tl.Skipped != 0 {
+						t.Fatalf("clean gap: commits=%d tl=%+v", len(ms.getCommits()), tl)
 					}
 				}
 			})
 		}
 
 		// Cancel between claimRecovery+unlock and rt.recover via beforeRecover hook.
+		clockR := &fakeClock{t: t0}
 		msR := newMemStore()
 		rR := store.LeaseRef{Workspace: "ws-r", LeaseID: "LR"}
 		msR.addLease(store.Lease{Ref: rR, State: "open", Allocation: 1000, Granted: 1000})
@@ -3930,38 +5035,56 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 		}
 		ctxR, cancelR := context.WithCancel(context.Background())
 		var hookCalled atomic.Bool
-		rtR, _, _ := newOfflineRuntime(t, msR, clock, func(c *Config) {
+		rtR, _, _ := newOfflineRuntime(t, msR, clockR, func(c *Config) {
 			c.beforeRecover = func() {
 				hookCalled.Store(true)
 				cancelR()
 			}
 		})
-		handleAll(rtR, on(t, rR, refund(1, "a")))
+		dR := on(t, rR, refund(1, "a"))
+		handleAll(rtR, dR)
+		loadsBeforeR := msR.getLoadCalls()
 		rtR.commitAll(ctxR)
+		rtR.workers.Wait()
 		if !hookCalled.Load() {
 			t.Fatal("beforeRecover not called")
+		}
+		if msR.getLoadCalls() != loadsBeforeR {
+			t.Fatalf("canceled recover spawned worker: loads %d -> %d", loadsBeforeR, msR.getLoadCalls())
+		}
+		if dR.acked() != 0 {
+			t.Fatalf("uncommitted delivery acked = %d, want 0", dR.acked())
+		}
+		if cnt, _, _ := rtR.PendingSnapshot(clockR.now()); cnt != 1 {
+			t.Fatalf("pending count = %d, want 1", cnt)
 		}
 		hR := rtR.held(rR.LeaseID)
 		if !hR.mu.TryLock() {
 			t.Fatal("hR.mu left locked")
 		}
-		if hR.recovering {
-			t.Fatal("hR.recovering remained true after canceled recover")
+		if hR.recovering || hR.paused || hR.drainPaused || hR.capacityPaused.Load() || hR.lease != nil {
+			t.Fatalf("hR state after canceled recover: recov=%v paused=%v drain=%v cap=%v lease=%v",
+				hR.recovering, hR.paused, hR.drainPaused, hR.capacityPaused.Load(), hR.lease)
 		}
 		hR.mu.Unlock()
-		rtR.workers.Wait()
 	})
 
-	// (e) Shutdown while paused (paused and drainPaused).
+	// (e) Shutdown while paused (owner path; drainPaused covered in TestS1OfflineOpenToDrainingAndPausedEdgeCases).
 	t.Run("shutdown while paused", func(t *testing.T) {
 		clock := &fakeClock{t: start}
 		w1Len := len(encoded(load(t, "open").terminalWinner(settle(1, "a1", 10, 0))))
+		w2Len := len(encoded(load(t, "open").terminalWinner(settle(2, "a2", 10, 0))))
 		packCap := emptyPackBytes + w1Len + 1
+		if emptyPackBytes+w1Len > packCap || emptyPackBytes+w1Len+1+w2Len <= packCap {
+			t.Fatalf("packCap precondition: w1=%d w2=%d cap=%d", w1Len, w2Len, packCap)
+		}
 		ms := newMemStore()
 		r := store.LeaseRef{Workspace: "ws-sp", LeaseID: "L-sp"}
 		ms.addLease(store.Lease{Ref: r, State: "open", Allocation: 1000, Granted: 1000})
 		rt, _, _ := newOfflineRuntime(t, ms, clock, func(c *Config) { c.maxPackBytes = packCap })
 		src := newRedeliveringSource()
+		handled := make(chan string, 4)
+		src.onHandled = func(d *lapsingDelivery) { handled <- d.msgID }
 		enc := func(seq int64, auth string) []byte {
 			rec := settle(seq, auth, 10, 0)
 			rec.Lease = r.LeaseID
@@ -3972,29 +5095,45 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 		d2 := src.send("m2", r.LeaseID, enc(2, "a2"), start)
 		done := make(chan error, 1)
 		go func() { done <- rt.Run(context.Background(), src) }()
-		for {
-			cnt, _, _ := rt.PendingSnapshot(clock.now())
-			if cnt >= 2 {
-				break
-			}
-			time.Sleep(time.Millisecond)
+		var gotHandled []string
+		within(t, 5*time.Second, "both deliveries handled", func() {
+			gotHandled = append(gotHandled, <-handled, <-handled)
+		})
+		if !slices.Equal(gotHandled, []string{"m1", "m2"}) {
+			t.Fatalf("handled = %v, want [m1 m2]", gotHandled)
+		}
+		h := rt.held(r.LeaseID)
+		h.mu.Lock()
+		if !h.paused || h.drainPaused || !h.capacityPaused.Load() || h.applied != 1 || len(h.pending) != 2 {
+			t.Fatalf("owner paused state before shutdown: paused=%v drain=%v cap=%v applied=%d pending=%d",
+				h.paused, h.drainPaused, h.capacityPaused.Load(), h.applied, len(h.pending))
+		}
+		h.mu.Unlock()
+		if len(ms.getCommits()) != 0 {
+			t.Fatalf("unexpected commit before shutdown: %d", len(ms.getCommits()))
 		}
 		src.stop()
 		within(t, 5*time.Second, "Run shutdown", func() {
 			if err := <-done; err != nil {
-				t.Fatalf("Run: %v", err)
+				t.Errorf("Run: %v", err)
 			}
 		})
-		if d1.acked.Load() != 0 || d2.acked.Load() != 0 {
-			t.Fatalf("uncommitted deliveries acked on shutdown: %d %d", d1.acked.Load(), d2.acked.Load())
+		if d1.acked.Load() != 0 || d2.acked.Load() != 0 || len(ms.getCommits()) != 0 ||
+			len(ms.leases[r].packs) != 0 || ms.leases[r].lease.Consumed != 0 {
+			t.Fatalf("shutdown side effects: acks=[%d %d] commits=%d packs=%d consumed=%d",
+				d1.acked.Load(), d2.acked.Load(), len(ms.getCommits()), len(ms.leases[r].packs), ms.leases[r].lease.Consumed)
 		}
 		// Fresh Runtime completes on redelivery with zero double booking.
 		rt2, _, _ := newOfflineRuntime(t, ms, clock)
-		handleAll(rt2, on(t, r, settle(1, "a1", 10, 0)), on(t, r, settle(2, "a2", 10, 0)))
+		d1b := on(t, r, settle(1, "a1", 10, 0))
+		d2b := on(t, r, settle(2, "a2", 10, 0))
+		handleAll(rt2, d1b, d2b)
 		round(rt2)
-		if ms.leases[r].lease.Consumed != 20 {
-			t.Fatalf("consumed = %d, want 20", ms.leases[r].lease.Consumed)
+		if !slices.Equal(acks(d1b, d2b), []int{1, 1}) || rt2.held(r.LeaseID).paused || ms.leases[r].lease.Consumed != 20 {
+			t.Fatalf("recovery after shutdown: acks=%v paused=%v consumed=%d",
+				acks(d1b, d2b), rt2.held(r.LeaseID).paused, ms.leases[r].lease.Consumed)
 		}
+		assertPacksWinners(t, "shutdown paused recovery", ms.leases[r].packs, 1, map[string]string{"a1": "o1", "a2": "o2"})
 	})
 
 	// (g) Shutdown flush ordering & FlushTally never blocks on wedged h.mu.
@@ -4076,6 +5215,7 @@ func TestTallyRotationAndM29M30DecisionBoundaries(t *testing.T) {
 			})
 			rt.InitTally(time.Date(2026, 12, 16, 1, 9, 30, 0, time.UTC))
 			h, _ := makeHeldLease(t, r, store.Lease{State: "open", Allocation: 1000, Granted: 1000}, settle(1, "a", 10, 0))
+			accountPending(rt, h)
 			done := make(chan struct{})
 			go func() {
 				rt.runCommit(context.Background(), []*held{h}, []store.CommitRequest{h.lease.Request()},
@@ -4146,16 +5286,19 @@ func TestTallyRotationAndM29M30DecisionBoundaries(t *testing.T) {
 			t.Fatalf("startupEnd = %v", startupEnd)
 		}
 		h, _ := makeHeldLease(t, r, store.Lease{State: "open", Allocation: 1000, Granted: 1000}, refund(1, "a"))
+		accountPending(rt, h)
 		rt.runCommit(context.Background(), []*held{h}, []store.CommitRequest{h.lease.Request()},
 			func(h *held) int { return h.applied })
 		// Also commit at 01:10:01Z -> lands in 01:11:00Z.
 		cts = time.Date(2026, 12, 16, 1, 10, 1, 0, time.UTC)
 		h2, _ := makeHeldLease(t, r, store.Lease{State: "open", Allocation: 1000, Granted: 1000}, refund(1, "b"))
+		accountPending(rt, h2)
 		rt.runCommit(context.Background(), []*held{h2}, []store.CommitRequest{h2.lease.Request()},
 			func(h *held) int { return h.applied })
 		// Lost reply after sink invocation -> failures == 1, stats_callbacks == 0.
 		loseReply = true
 		h3, _ := makeHeldLease(t, r, store.Lease{State: "open", Allocation: 1000, Granted: 1000}, refund(1, "c"))
+		accountPending(rt, h3)
 		rt.runCommit(context.Background(), []*held{h3}, []store.CommitRequest{h3.lease.Request()},
 			func(h *held) int { return h.applied })
 		loseReply = false
@@ -4249,6 +5392,7 @@ func TestTallyRotationAndM29M30DecisionBoundaries(t *testing.T) {
 			rt, _, _ := newOfflineRuntime(t, ms, clock)
 			rt.InitTally(time.Date(2026, 12, 16, 0, 58, 30, 0, time.UTC))
 			h, _ := makeHeldLease(t, r, store.Lease{State: "open", Allocation: 1000, Granted: 1000}, refund(1, "a"))
+			accountPending(rt, h)
 			rt.runCommit(context.Background(), []*held{h}, []store.CommitRequest{h.lease.Request()},
 				func(h *held) int { return h.applied })
 
@@ -4322,6 +5466,7 @@ func TestTallyRotationAndM29M30DecisionBoundaries(t *testing.T) {
 		clock.t = time.Date(2026, 12, 16, 1, 11, 58, 0, time.UTC)
 		clock.mu.Unlock()
 		h, _ := makeHeldLease(t, r, store.Lease{State: "open", Allocation: 1000, Granted: 1000}, refund(1, "a"))
+		accountPending(rt, h)
 		done := make(chan struct{})
 		go func() {
 			rt.runCommit(context.Background(), []*held{h}, []store.CommitRequest{h.lease.Request()},
@@ -4568,7 +5713,7 @@ func TestS1OfflineOpenToDrainingAndPausedEdgeCases(t *testing.T) {
 	}
 	ms.mu.Unlock()
 
-	// Shutdown while drainPaused + equal commit_ts straddling commits.
+	// Shutdown while drainPaused + equal commit_ts straddling commits with duplicates across the split.
 	msD := newMemStore()
 	rD := store.LeaseRef{Workspace: "ws-eq", LeaseID: "L-eq"}
 	eqTS := fence.Add(3 * time.Second)
@@ -4577,43 +5722,108 @@ func TestS1OfflineOpenToDrainingAndPausedEdgeCases(t *testing.T) {
 		FenceTime:   spanner.NullTime{Time: fence, Valid: true},
 		BoundarySeq: spanner.NullInt64{Int64: 1, Valid: true},
 	})
-	msD.addDrain(rD,
-		store.DrainRow{AuthorizationID: "x1", RecordID: "r1", Kind: "settle", Charge: 10, Estimate: 10, Digest: sum("r1"), Money: []byte(`{}`), Cause: "c", CommitTS: eqTS},
-		store.DrainRow{AuthorizationID: "x1", RecordID: "r1-dup", Kind: "settle", Charge: 50, Estimate: 10, Digest: sum("r1d"), Money: []byte(`{}`), Cause: "c", CommitTS: eqTS},
-		store.DrainRow{AuthorizationID: "x2", RecordID: "r2", Kind: "settle", Charge: 20, Estimate: 10, Digest: sum("r2"), Money: []byte(`{}`), Cause: "c", CommitTS: eqTS},
-	)
-	rtD, _, _ := newOfflineRuntime(t, msD, clock, func(c *Config) { c.maxPackBytes = packCap })
+	eqR1 := store.DrainRow{AuthorizationID: "x1", RecordID: "r1", Kind: "settle", Charge: 10, Estimate: 10, Digest: sum("r1"), Money: []byte(`{}`), Cause: "c", CommitTS: eqTS}
+	eqR2 := store.DrainRow{AuthorizationID: "x2", RecordID: "r2", Kind: "settle", Charge: 20, Estimate: 10, Digest: sum("r2"), Money: []byte(`{}`), Cause: "c", CommitTS: eqTS}
+	eqR3Dup := store.DrainRow{AuthorizationID: "x1", RecordID: "r3-dup-x1", Kind: "settle", Charge: 50, Estimate: 10, Digest: sum("r1d"), Money: []byte(`{}`), Cause: "c", CommitTS: eqTS}
+	eqR4Dup := store.DrainRow{AuthorizationID: "x2", RecordID: "r4-dup-x2", Kind: "settle", Charge: 70, Estimate: 10, Digest: sum("r2d"), Money: []byte(`{}`), Cause: "c", CommitTS: eqTS}
+	msD.addDrain(rD, eqR1, eqR2, eqR3Dup, eqR4Dup)
+	// Confirm fake ReadDrainSince uses strict commit_ts > cursor and (commit_ts, record_id) order.
+	if rowsEq, _, err := msD.ReadDrainSince(context.Background(), rD, eqTS); err != nil || len(rowsEq) != 0 {
+		t.Fatalf("ReadDrainSince(eqTS) = (%d rows, %v), want 0 rows (strict > cursor)", len(rowsEq), err)
+	}
+	msD.mu.Lock()
+	msD.readDrainCalls = 0
+	msD.mu.Unlock()
+	eqW1Len := len(encoded(load(t, "draining").drainWinner(eqR1)))
+	eqW2Len := len(encoded(load(t, "draining").drainWinner(eqR2)))
+	drainPackCap := emptyPackBytes + eqW1Len + 1
+	if emptyPackBytes+eqW1Len > drainPackCap || emptyPackBytes+eqW1Len+1+eqW2Len <= drainPackCap || emptyPackBytes+eqW2Len > drainPackCap {
+		t.Fatalf("drainPackCap precondition: w1=%d w2=%d cap=%d", eqW1Len, eqW2Len, drainPackCap)
+	}
+	rtD, _, _ := newOfflineRuntime(t, msD, clock, func(c *Config) { c.maxPackBytes = drainPackCap })
 	srcD := newRedeliveringSource()
+	handledD := make(chan string, 4)
+	srcD.onHandled = func(d *lapsingDelivery) { handledD <- d.msgID }
 	tb, _ := record.Encode(record.Record{Version: record.Version, Lease: rD.LeaseID, Kind: record.Tick, TickNumber: 1, TickAt: eqTS})
 	td1 := srcD.send("t1", rD.LeaseID, tb, start)
 	doneD := make(chan error, 1)
 	go func() { doneD <- rtD.Run(context.Background(), srcD) }()
-	for {
-		if hD := rtD.held(rD.LeaseID); hD.capacityPaused.Load() {
-			break
+	within(t, 5*time.Second, "drainPaused tick handled", func() {
+		if id := <-handledD; id != "t1" {
+			t.Errorf("handled %q, want t1", id)
 		}
-		time.Sleep(time.Millisecond)
+	})
+	hD := rtD.held(rD.LeaseID)
+	hD.mu.Lock()
+	if !hD.drainPaused || !hD.capacityPaused.Load() || hD.paused || !hD.cursor.IsZero() || hD.applied != 1 {
+		t.Fatalf("drainPaused state before shutdown: drain=%v cap=%v owner=%v cursor=%v applied=%d",
+			hD.drainPaused, hD.capacityPaused.Load(), hD.paused, hD.cursor, hD.applied)
+	}
+	hD.mu.Unlock()
+	if msD.getReadDrainCalls() != 1 || len(msD.getCommits()) != 0 {
+		t.Fatalf("before shutdown: reads=%d commits=%d", msD.getReadDrainCalls(), len(msD.getCommits()))
 	}
 	srcD.stop()
 	within(t, 5*time.Second, "drainPaused shutdown", func() {
 		if err := <-doneD; err != nil {
-			t.Fatalf("Run: %v", err)
+			t.Errorf("Run: %v", err)
 		}
 	})
-	if td1.acked.Load() != 0 {
-		t.Fatal("drainPaused uncommitted tick acked on shutdown")
+	if td1.acked.Load() != 0 || len(msD.getCommits()) != 0 || len(msD.leases[rD].packs) != 0 {
+		t.Fatalf("drainPaused shutdown side effects: ack=%d commits=%d packs=%d",
+			td1.acked.Load(), len(msD.getCommits()), len(msD.leases[rD].packs))
 	}
-	// Fresh Runtime drains equal-commit_ts rows across two packs without double booking.
-	rtD2, _, _ := newOfflineRuntime(t, msD, clock, func(c *Config) { c.maxPackBytes = packCap })
-	handleAll(rtD2, on(t, rD, tick(1, eqTS)))
+	// Fresh Runtime drains equal-commit_ts rows across two packs; duplicates r3-dup-x1 and r4-dup-x2
+	// sit after the split and must not double book or replace r1/r2.
+	rtD2, _, _ := newOfflineRuntime(t, msD, clock, func(c *Config) { c.maxPackBytes = drainPackCap })
+	dt1 := on(t, rD, tick(1, eqTS))
+	handleAll(rtD2, dt1)
+	hD2 := rtD2.held(rD.LeaseID)
+	hD2.mu.Lock()
+	if !hD2.drainPaused || !hD2.cursor.IsZero() {
+		t.Fatalf("rtD2 before pack 1: drainPaused=%v cursor=%v", hD2.drainPaused, hD2.cursor)
+	}
+	hD2.mu.Unlock()
 	round(rtD2)
-	handleAll(rtD2, on(t, rD, tick(2, eqTS.Add(time.Second))))
-	round(rtD2)
+	if dt1.acked() != 1 {
+		t.Fatalf("dt1 acked = %d, want 1", dt1.acked())
+	}
+	hD2.mu.Lock()
+	if hD2.drainPaused || !hD2.cursor.IsZero() {
+		t.Fatalf("rtD2 after pack 1: drainPaused=%v cursor=%v", hD2.drainPaused, hD2.cursor)
+	}
+	hD2.mu.Unlock()
 	msD.mu.Lock()
+	assertPacksWinners(t, "equal commit_ts pack 1", msD.leases[rD].packs, 1, map[string]string{"x1": "r1"})
+	if msD.leases[rD].lease.Consumed != 10 {
+		t.Fatalf("after pack 1 consumed = %d, want 10", msD.leases[rD].lease.Consumed)
+	}
+	msD.mu.Unlock()
+
+	dt2 := on(t, rD, tick(2, eqTS.Add(time.Second)))
+	handleAll(rtD2, dt2)
+	round(rtD2)
+	if dt2.acked() != 1 {
+		t.Fatalf("dt2 acked = %d, want 1", dt2.acked())
+	}
+	hD2.mu.Lock()
+	if hD2.drainPaused || !hD2.cursor.Equal(eqTS) {
+		t.Fatalf("rtD2 after pack 2: drainPaused=%v cursor=%v (want %v)", hD2.drainPaused, hD2.cursor, eqTS)
+	}
+	hD2.mu.Unlock()
+	msD.mu.Lock()
+	assertPacksWinners(t, "equal commit_ts final", msD.leases[rD].packs, 2, map[string]string{"x1": "r1", "x2": "r2"})
 	if msD.leases[rD].lease.Consumed != 30 {
 		t.Fatalf("equal commit_ts consumed = %d, want 30", msD.leases[rD].lease.Consumed)
 	}
 	msD.mu.Unlock()
+
+	dt3 := on(t, rD, tick(3, eqTS.Add(2*time.Second)))
+	handleAll(rtD2, dt3)
+	round(rtD2)
+	if dt3.acked() != 1 || len(msD.leases[rD].packs) != 2 {
+		t.Fatalf("post-drain tick: ack=%d packs=%d", dt3.acked(), len(msD.leases[rD].packs))
+	}
 
 	// stopAtGap quarantines only on local/allow-listed errors, not non-local.
 	for _, tc := range []struct {

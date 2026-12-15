@@ -77,7 +77,9 @@ type Config struct {
 	// before its batch is sent again beside it (settlelog.Settings.Hedge);
 	// zero sends each batch once.
 	SettleHedge time.Duration
-	// MaxOutstanding bounds the messages a subscription holds at once.
+	// MaxOutstanding sets MaxOutstandingMessages on each subscription, bounding
+	// only unacknowledged, unexpired messages inside the client library;
+	// messages retained past maxExtension are not counted against it.
 	MaxOutstanding int
 
 	// Store's times are the ones every part agrees on.

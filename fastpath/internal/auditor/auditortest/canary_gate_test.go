@@ -1,0 +1,261 @@
+package auditortest
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"testing"
+	"time"
+)
+
+func formatTallyLine(t Tally) string {
+	classes := "none"
+	if len(t.FailureClasses) > 0 {
+		keys := make([]string, 0, len(t.FailureClasses))
+		for k := range t.FailureClasses {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		parts := make([]string, len(keys))
+		for i, k := range keys {
+			parts[i] = fmt.Sprintf("%s:%d", k, t.FailureClasses[k])
+		}
+		classes = ""
+		for i, p := range parts {
+			if i > 0 {
+				classes += ","
+			}
+			classes += p
+		}
+	}
+	return fmt.Sprintf(
+		"fastpath auditor: window_end=%s period_s=%d rounds=%d attempts=%d successes=%d failures=%d skipped=%d "+
+			"failure_classes=%s stats_callbacks=%d stats_missing_callbacks=%d stats_nil=%d underestimates=%d "+
+			"late_attempts=%d late_total=%d in_flight=%d accepted_entries=%d committed_leases=%d refusals=%d "+
+			"malformed=%d pending_count=%d pending_bytes=%d oldest_delivery_age_ms=%d max_batch=%d max_batch_ms=%d "+
+			"max_round_ms=%d est_bytes_sum=%d est_bytes_max=%d est_mut_sum=%d est_mut_max=%d actual_mut_sum=%d "+
+			"actual_mut_max=%d shape_manifest_100=%d shape_charged_accounting=%d shape_return_heavy=%d",
+		t.WindowEnd.UTC().Format(time.RFC3339), t.PeriodSeconds, t.Rounds, t.Attempts, t.Successes, t.Failures,
+		t.Skipped, classes, t.StatsCallbacks, t.StatsMissingCallbacks, t.StatsNil, t.Underestimates,
+		t.LateAttempts, t.LateTotal, t.InFlight, t.AcceptedEntries, t.CommittedLeases, t.Refusals,
+		t.Malformed, t.PendingCount, t.PendingBytes, t.OldestDeliveryAgeMs, t.MaxBatch, t.MaxBatchMs,
+		t.MaxRoundMs, t.EstBytesSum, t.EstBytesMax, t.EstMutSum, t.EstMutMax, t.ActualMutSum, t.ActualMutMax,
+		t.ShapeManifest100, t.ShapeChargedAccounting, t.ShapeReturnHeavy,
+	)
+}
+
+func makeWindowInput(buckets int, charged, ret, manifest int64, activeSucc int64) CanaryGateInput {
+	procStart := time.Date(2026, 12, 16, 0, 58, 30, 0, time.UTC)
+	l0End := MinuteEnd(procStart)
+	startUTC := time.Date(2026, 12, 16, 1, 0, 0, 0, time.UTC)
+	endUTC := startUTC.Add(time.Duration(buckets) * 10 * time.Minute)
+	cutoffUTC := endUTC.Add(time.Minute)
+	cutoffEmit := cutoffUTC.Add(20 * time.Second)
+	freezeUTC := cutoffUTC.Add(25 * time.Second)
+	decisionUTC := cutoffUTC.Add(time.Minute)
+	collectUTC := decisionUTC.Add(time.Minute + 5*time.Second)
+	activeMin := startUTC.Add(2 * time.Minute)
+
+	var lines []string
+	for end := l0End; !end.After(decisionUTC); end = end.Add(time.Minute) {
+		tl := Tally{WindowEnd: end, PeriodSeconds: 60, Rounds: 60}
+		if end.Equal(l0End) {
+			tl.PeriodSeconds = 30
+		}
+		if end.Equal(activeMin) && activeSucc > 0 {
+			tl.Attempts = activeSucc
+			tl.Successes = activeSucc
+			tl.StatsCallbacks = activeSucc
+			tl.AcceptedEntries = activeSucc
+			tl.CommittedLeases = activeSucc
+			tl.EstBytesSum = 20_000 * activeSucc
+			tl.EstBytesMax = 20_000
+			tl.EstMutSum = 5000 * activeSucc
+			tl.EstMutMax = 5000
+			tl.ActualMutSum = 200 * activeSucc
+			tl.ActualMutMax = 200
+			tl.ShapeManifest100 = manifest
+			tl.ShapeChargedAccounting = charged
+			tl.ShapeReturnHeavy = ret
+		}
+		lines = append(lines, formatTallyLine(tl))
+	}
+	var rows []BucketRow
+	if activeSucc > 0 {
+		rows = append(rows, ValidBucketRow(startUTC.Add(10*time.Minute), activeSucc, 100))
+	}
+	return CanaryGateInput{
+		ProcStart:   procStart,
+		StartUTC:    startUTC,
+		EndUTC:      endUTC,
+		CutoffEmit:  cutoffEmit,
+		FreezeUTC:   freezeUTC,
+		DecisionUTC: decisionUTC,
+		CollectUTC:  collectUTC,
+		Lines:       lines,
+		BucketRows:  rows,
+	}
+}
+
+func TestEvalCanaryGateCutoffEmitAndSQLEvidence(t *testing.T) {
+	base := makeWindowInput(1, 1, 1, 0, 1)
+	if res := EvalCanaryGate(base); !res.Cleared {
+		t.Fatalf("baseline did not clear: %+v", res)
+	}
+
+	// Absent cutoff_emit_timestamp must hold.
+	noEmit := base
+	noEmit.CutoffEmit = time.Time{}
+	if res := EvalCanaryGate(noEmit); res.Cleared || !res.HasReason("missing cutoff_emit_timestamp") {
+		t.Fatalf("absent CutoffEmit: %+v, want missing cutoff_emit_timestamp", res)
+	}
+
+	// Duplicated SQL bucket row on active bucket must hold.
+	dupActive := base
+	dupActive.BucketRows = append(slices.Clone(base.BucketRows), base.BucketRows[0])
+	if res := EvalCanaryGate(dupActive); res.Cleared || !res.HasReason("duplicate bucket row") {
+		t.Fatalf("duplicate active row: %+v, want duplicate bucket row", res)
+	}
+
+	// Duplicated SQL bucket row on quiet bucket must hold.
+	twoBucket := makeWindowInput(2, 1, 1, 0, 1)
+	quietEnd := twoBucket.StartUTC.Add(20 * time.Minute)
+	twoBucket.BucketRows = append(twoBucket.BucketRows, ValidBucketRow(quietEnd, 0, 0), ValidBucketRow(quietEnd, 0, 0))
+	if res := EvalCanaryGate(twoBucket); res.Cleared || !res.HasReason("duplicate bucket row") {
+		t.Fatalf("duplicate quiet row: %+v, want duplicate bucket row", res)
+	}
+
+	// Quiet bucket with nonzero commit_attempt_count must hold.
+	quietNonZero := makeWindowInput(2, 1, 1, 0, 1)
+	quietNonZero.BucketRows = append(quietNonZero.BucketRows, ValidBucketRow(quietEnd, 1, 10))
+	if res := EvalCanaryGate(quietNonZero); res.Cleared || !res.HasReason("unexpected bucket row") {
+		t.Fatalf("quiet nonzero row: %+v, want unexpected bucket row", res)
+	}
+
+	// Missing SQL bucket row on active bucket must hold.
+	missingRow := base
+	missingRow.BucketRows = nil
+	if res := EvalCanaryGate(missingRow); res.Cleared || !res.HasReason("missing bucket row") {
+		t.Fatalf("missing active row: %+v, want missing bucket row", res)
+	}
+
+	// Wrong transaction_tag must hold.
+	wrongTag := base
+	rowWT := ValidBucketRow(base.StartUTC.Add(10*time.Minute), 1, 100)
+	oldTag := "fastpath-commit"
+	rowWT.TransactionTag = &oldTag
+	wrongTag.BucketRows = []BucketRow{rowWT}
+	if res := EvalCanaryGate(wrongTag); res.Cleared || !res.HasReason("unexpected bucket transaction_tag") {
+		t.Fatalf("wrong tag: %+v", res)
+	}
+
+	// NULL in each of the 10 selected SQL columns must hold.
+	nullCases := []struct {
+		col   string
+		clear func(*BucketRow)
+	}{
+		{"interval_end", func(r *BucketRow) { r.IntervalEnd = nil }},
+		{"fprint", func(r *BucketRow) { r.Fprint = nil }},
+		{"transaction_tag", func(r *BucketRow) { r.TransactionTag = nil }},
+		{"commit_attempt_count", func(r *BucketRow) { r.CommitAttemptCount = nil }},
+		{"commit_abort_count", func(r *BucketRow) { r.CommitAbortCount = nil }},
+		{"commit_retry_count", func(r *BucketRow) { r.CommitRetryCount = nil }},
+		{"commit_failed_precondition_count", func(r *BucketRow) { r.CommitFailedPrecond = nil }},
+		{"avg_bytes", func(r *BucketRow) { r.AvgBytes = nil }},
+		{"avg_participants", func(r *BucketRow) { r.AvgParticipants = nil }},
+		{"avg_commit_latency_seconds", func(r *BucketRow) { r.AvgCommitLatencySeconds = nil }},
+	}
+	for _, tc := range nullCases {
+		t.Run("null/"+tc.col, func(t *testing.T) {
+			in := base
+			row := ValidBucketRow(base.StartUTC.Add(10*time.Minute), 1, 100)
+			tc.clear(&row)
+			in.BucketRows = []BucketRow{row}
+			if res := EvalCanaryGate(in); res.Cleared || !res.HasReason("null bucket column: "+tc.col) {
+				t.Fatalf("null %s: %+v", tc.col, res)
+			}
+		})
+	}
+
+	// Non-finite avg_bytes must hold; unrounded boundary just above estimate must hold while exact passes.
+	for _, bad := range []float64{math.NaN(), math.Inf(1), -1} {
+		in := base
+		in.BucketRows = []BucketRow{ValidBucketRow(base.StartUTC.Add(10*time.Minute), 1, bad)}
+		if res := EvalCanaryGate(in); res.Cleared || !res.HasReason("invalid avg_bytes") {
+			t.Fatalf("bad avg_bytes %v: %+v", bad, res)
+		}
+	}
+	exact := makeWindowInput(1, 1, 1, 0, 1) // EstBytesSum = 20_000
+	exact.BucketRows = []BucketRow{ValidBucketRow(exact.StartUTC.Add(10*time.Minute), 1, 20_000)}
+	if res := EvalCanaryGate(exact); !res.Cleared {
+		t.Fatalf("exact avg_bytes failed: %+v", res)
+	}
+	over := exact
+	over.BucketRows = []BucketRow{ValidBucketRow(exact.StartUTC.Add(10*time.Minute), 1, 20_000.0001)}
+	if res := EvalCanaryGate(over); res.Cleared || !res.HasReason("avg_bytes exceeds estimate") {
+		t.Fatalf("fractional over avg_bytes cleared: %+v", res)
+	}
+
+	// Truncated SQL and log chunks must hold.
+	truncSQL := base
+	truncSQL.TruncatedSQLChunk = true
+	if res := EvalCanaryGate(truncSQL); res.Cleared || !res.HasReason("truncated SQL chunk") {
+		t.Fatalf("truncated SQL: %+v", res)
+	}
+	truncLog := base
+	truncLog.TruncatedLogChunk = true
+	if res := EvalCanaryGate(truncLog); res.Cleared || !res.HasReason("truncated log chunk") {
+		t.Fatalf("truncated log: %+v", res)
+	}
+}
+
+func TestEvalCanaryGateQuietWindowException(t *testing.T) {
+	// 50 minutes (5 buckets) with a missing shape holds even if NotObservedRecorded is true.
+	short := makeWindowInput(5, 0, 1, 0, 1)
+	short.NotObservedRecorded = true
+	if res := EvalCanaryGate(short); res.Cleared || !res.HasReason("missing live-gate shape: shape_charged_accounting") {
+		t.Fatalf("50m missing shape: %+v", res)
+	}
+
+	// 60 minutes (6 buckets) with missing shape holds until "not observed" is recorded.
+	unrecorded := makeWindowInput(6, 0, 1, 0, 1)
+	if res := EvalCanaryGate(unrecorded); res.Cleared || !res.HasReason("missing not observed record") ||
+		!slices.Equal(res.NotObservedShapes, []string{"shape_charged_accounting"}) {
+		t.Fatalf("60m unrecorded: %+v", res)
+	}
+
+	// 60 minutes with missing charged, missing return, or missing both clears once recorded.
+	for _, tc := range []struct {
+		name         string
+		charged, ret int64
+		wantShapes   []string
+	}{
+		{"missing charged", 0, 1, []string{"shape_charged_accounting"}},
+		{"missing return", 1, 0, []string{"shape_return_heavy"}},
+		{"missing both", 0, 0, []string{"shape_charged_accounting", "shape_return_heavy"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := makeWindowInput(6, tc.charged, tc.ret, 0, 1)
+			in.NotObservedRecorded = true
+			res := EvalCanaryGate(in)
+			if !res.Cleared || !slices.Equal(res.NotObservedShapes, tc.wantShapes) {
+				t.Fatalf("got %+v, want cleared with shapes %v", res, tc.wantShapes)
+			}
+		})
+	}
+
+	// 60 minutes never waives zero active buckets (sum(node_successes) == 0).
+	zeroSucc := makeWindowInput(6, 0, 0, 0, 0)
+	zeroSucc.NotObservedRecorded = true
+	if res := EvalCanaryGate(zeroSucc); res.Cleared || !res.HasReason("zero active buckets") {
+		t.Fatalf("60m zero successes: %+v", res)
+	}
+
+	// 60 minutes never waives a stop condition (e.g. unresolved alert).
+	withAlert := makeWindowInput(6, 0, 0, 0, 1)
+	withAlert.NotObservedRecorded = true
+	withAlert.AlertKinds = []string{"audit_fault"}
+	if res := EvalCanaryGate(withAlert); res.Cleared || !res.HasReason("unresolved alert: audit_fault") {
+		t.Fatalf("60m with alert: %+v", res)
+	}
+}

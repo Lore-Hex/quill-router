@@ -2519,12 +2519,20 @@ full step-4 reader release), after:
 Because `Store.Commit` sets the fixed transaction tag `fastpath-commit-v2`
 (the predecessor keeps `fastpath-commit`; statement request tags remain
 `fastpath-commit`), Spanner hashes `fprint` from `transaction_tag` and isolates
-`tr-fastpath-17`'s commits in `SPANNER_SYS.TXN_STATS_TOP_10MINUTE`.
+`$CANARY_NODE`'s commits in `SPANNER_SYS.TXN_STATS_TOP_10MINUTE`.
+
+**Placeholders in this section.** Set `PROJECT`, `INSTANCE`, `DATABASE`,
+`DB=projects/$PROJECT/instances/$INSTANCE/databases/$DATABASE`, `CANARY_NODE`
+and `CANARY_ZONE` (first serving node to roll), `PEER_NODE` and `PEER_ZONE`
+(second serving node, held on the predecessor release), `LOADGEN_NODE` (the
+load-generator VM), and `ADDRESS` (the node's serving address). Inside
+single-quoted `gcloud logging read` filters below, substitute `PROJECT`,
+`CANARY_NODE`, `CHUNK_START_UTC`, and `CHUNK_END_UTC` with their literal values.
 
 **No per-node Terraform pin.** `infra/fastpath.tf` supplies one
 `fastpath-release` pin to both nodes, and the startup script installs it on
-boot. An unplanned reboot or restart of `tr-fastpath-18` can take the new
-release mid-window, so the gate records and rechecks `tr-fastpath-18`'s running
+boot. An unplanned reboot or restart of `$PEER_NODE` can take the new
+release mid-window, so the gate records and rechecks `$PEER_NODE`'s running
 executable digest and `boot_id` at both ends.
 
 **Live forced-handoff coverage is not observed.** Because normal rollouts wait
@@ -2537,38 +2545,45 @@ production (monitored by `commit_mutation_underestimate`, `underestimates`, and
 informational `shape_manifest_100`). **Never induce a production exit or bypass
 draining to zero open leases for this gate.**
 
-### 1. Roll `tr-fastpath-17` first
+### 1. Roll `$CANARY_NODE` first
 
-Leave `tr-fastpath-18` (`us-central1-b`) on the deployed `NotFound`-fix
-predecessor release. Roll `tr-fastpath-17` (`us-central1-a`) using "Taking a
-pinned release":
+Leave `$PEER_NODE` (`$PEER_ZONE`) on the deployed `NotFound`-fix
+predecessor release. Roll `$CANARY_NODE` (`$CANARY_ZONE`) using "Taking a
+pinned release" and the edge balancer drain rule in "Turning the edge on":
 
-1. Mark it leaving (`sudo systemctl kill -s USR1 fastpath`) and wait for
-   `fastpathctl -database $DB node ADDRESS` to exit 0.
+1. Mark it leaving (`sudo systemctl kill -s USR1 fastpath`), wait for
+   `fastpathctl -database $DB node ADDRESS` to exit 0 (zero open leases), and
+   then wait for
+   `gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=$PROJECT`
+   to report the node `UNHEALTHY` followed by a further 24 seconds (the
+   authorize route's timeout).
 2. Reset it:
-   `gcloud compute instances reset tr-fastpath-17 --zone=us-central1-a --project=quill-cloud-proxy`.
+   `gcloud compute instances reset $CANARY_NODE --zone=$CANARY_ZONE --project=$PROJECT`.
 3. Wait for `systemctl show google-startup-scripts -p ActiveState` to be
    inactive and `/opt/fastpath/release` to match the pinned commit.
 4. Compare
    `sudo sha256sum /proc/$(systemctl show fastpath -p MainPID --value)/exe /opt/fastpath/fastpath`
    and confirm the hash equals the pinned release's `fastpath` digest.
-5. If they differ (systemd started the prior binary at boot), send `SIGUSR1`,
-   wait for `fastpathctl node ADDRESS` to exit 0, run
-   `sudo systemctl restart fastpath`, and compare again.
-6. Verify from `tr-fastpath-18` that `fastpathctl node ADDRESS` reports
-   `"State": "serving"` and `"Live": true` at a new epoch and
+5. If they differ (systemd started the prior binary at boot), send `SIGUSR1`
+   (`sudo systemctl kill -s USR1 fastpath`), wait for
+   `fastpathctl -database $DB node ADDRESS` to exit 0, and wait for
+   `gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=$PROJECT`
+   to report the node `UNHEALTHY` followed by a further 24 seconds before
+   running `sudo systemctl restart fastpath`, then compare again.
+6. Verify from `$PEER_NODE` that `fastpathctl -database $DB node ADDRESS`
+   reports `"State": "serving"` and `"Live": true` at a new epoch and
    `curl -sS -o /dev/null -w '%{http_code}\n' http://ADDRESS/owner/ping` returns
    `204`.
-7. Verify `/opt/fastpath/loadgen` on `tr-fastpath-17` matches the pinned
+7. Verify `/opt/fastpath/loadgen` on `$CANARY_NODE` matches the pinned
    release's verified `SHA256SUMS` and confirm no older `loadgen` process is
    running on the node.
 
 Record `PROC_START_UTC` (`fastpath.service`'s UTC `ExecMainStartTimestamp`
-truncated down to the second) and `PROC_PID` (`MainPID`) on `tr-fastpath-17`.
+truncated down to the second) and `PROC_PID` (`MainPID`) on `$CANARY_NODE`.
 
-### 2. Record `tr-fastpath-18` identity at `START_UTC` and recheck before proceeding
+### 2. Record `$PEER_NODE` identity at `START_UTC` and recheck before proceeding
 
-On `tr-fastpath-18`, run:
+On `$PEER_NODE`, run:
 
 ```bash
 sudo sha256sum /proc/$(systemctl show fastpath -p MainPID --value)/exe && cat /proc/sys/kernel/random/boot_id
@@ -2577,11 +2592,11 @@ sudo sha256sum /proc/$(systemctl show fastpath -p MainPID --value)/exe && cat /p
 Confirm the start digest equals the deployed `NotFound`-fix predecessor's
 `fastpath` digest (not the new pin). Recheck that both the digest and `boot_id`
 still match the original start values at `COLLECT_UTC` **and again immediately
-before resetting `tr-fastpath-18`** (including after any retry-excess fresh
+before resetting `$PEER_NODE`** (including after any retry-excess fresh
 observation or window extension). If either changed, or the start digest
 already matched the new pin, the observation is **void**.
 
-Also recheck that `tr-fastpath-17`'s `MainPID` and `ExecMainStartTimestamp`
+Also recheck that `$CANARY_NODE`'s `MainPID` and `ExecMainStartTimestamp`
 still match `PROC_PID` and `PROC_START_UTC` at `COLLECT_UTC` and immediately
 before proceeding.
 
@@ -2593,7 +2608,7 @@ its UTC minute (`:00Z`), and `minuteEnd(t) = truncate_to_minute(t) + 1m`.
 
 1. **`[START_UTC, END_UTC)`:** pick exact 10-minute UTC boundaries (`:00:00Z`,
    `:10:00Z`, `:20:00Z`, `:30:00Z`, `:40:00Z`, `:50:00Z`) with `START_UTC`
-   strictly after `tr-fastpath-17` began serving (so the startup-partial minute
+   strictly after `$CANARY_NODE` began serving (so the startup-partial minute
    ends at or before `START_UTC`) and `END_UTC - START_UTC = 10m * K`
    (`K >= 1`). Each bucket `B_j` (`j = 1..K`) has
    `bucket_end_j = START_UTC + 10m * j` and owns the exact 10 minute-summary
@@ -2641,8 +2656,8 @@ at low priority with `--timeout=15s` and `--format=json` (preserving unrounded
 `avg_bytes`; do not use `ROUND()`):
 
 ```bash
-gcloud spanner databases execute-sql trusted-router \
-  --instance=trusted-router-nam6 --project=quill-cloud-proxy \
+gcloud spanner databases execute-sql $DATABASE \
+  --instance=$INSTANCE --project=$PROJECT \
   --priority=low --timeout=15s --format=json --sql="
 SELECT interval_end, fprint, transaction_tag,
        commit_attempt_count, commit_abort_count,
@@ -2669,7 +2684,7 @@ so one successful node attempt can legitimately produce
 `commit_attempt_count = 2` (or `commit_attempt_count > 0` in an earlier bucket
 where `node_invocations == 0` when a retry crosses a 10-minute boundary).
 
-### 5. Query `tr-fastpath-17` logs from `PROC_START_UTC` to `COLLECT_UTC`
+### 5. Query `$CANARY_NODE` logs from `PROC_START_UTC` to `COLLECT_UTC`
 
 Run all three queries in contiguous non-overlapping bounded chunks of at most 1
 hour (`--limit=200` each), and assert **strictly fewer than 200 entries** per
@@ -2681,23 +2696,23 @@ not sampled by `infra/logging_sampling.tf`.
 # through DECISION_UTC; read to COLLECT_UTC so the window_end=DECISION_UTC line
 # emitted after the 20 s grace plus ingestion delay is included; match by parsed window_end=)
 gcloud logging read \
-  'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels."unit"="fastpath.service" AND labels."compute.googleapis.com/resource_name"="tr-fastpath-17" AND jsonPayload.MESSAGE:"fastpath auditor: window_end=" AND timestamp>="CHUNK_START_UTC" AND timestamp<"CHUNK_END_UTC"' \
-  --project=quill-cloud-proxy --limit=200 --format='table(insertId,timestamp,jsonPayload.MESSAGE)'
+  'logName="projects/PROJECT/logs/fastpath_journal" AND labels."unit"="fastpath.service" AND labels."compute.googleapis.com/resource_name"="CANARY_NODE" AND jsonPayload.MESSAGE:"fastpath auditor: window_end=" AND timestamp>="CHUNK_START_UTC" AND timestamp<"CHUNK_END_UTC"' \
+  --project=$PROJECT --limit=200 --format='table(insertId,timestamp,jsonPayload.MESSAGE)'
 
 # (b) Structured alerts from PROC_START_UTC to COLLECT_UTC
 gcloud logging read \
-  'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels."unit"="fastpath.service" AND labels."compute.googleapis.com/resource_name"="tr-fastpath-17" AND labels.fastpath_alert:* AND timestamp>="CHUNK_START_UTC" AND timestamp<"CHUNK_END_UTC"' \
-  --project=quill-cloud-proxy --limit=200 --format='table(timestamp,labels.fastpath_alert,jsonPayload.subject,jsonPayload.message)'
+  'logName="projects/PROJECT/logs/fastpath_journal" AND labels."unit"="fastpath.service" AND labels."compute.googleapis.com/resource_name"="CANARY_NODE" AND labels.fastpath_alert:* AND timestamp>="CHUNK_START_UTC" AND timestamp<"CHUNK_END_UTC"' \
+  --project=$PROJECT --limit=200 --format='table(timestamp,labels.fastpath_alert,jsonPayload.subject,jsonPayload.message)'
 
 # (c) Diagnostic slow-round, commit-failure, and watchdog lines from PROC_START_UTC to COLLECT_UTC
 gcloud logging read \
-  'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels."unit"="fastpath.service" AND labels."compute.googleapis.com/resource_name"="tr-fastpath-17" AND (jsonPayload.MESSAGE:"auditor: a round of commits took " OR jsonPayload.MESSAGE:"auditor: spanner commit failed:" OR jsonPayload.MESSAGE:"has been under way " OR jsonPayload.MESSAGE:"service: the process had not stopped") AND timestamp>="CHUNK_START_UTC" AND timestamp<"CHUNK_END_UTC"' \
-  --project=quill-cloud-proxy --limit=200 --format='table(timestamp,jsonPayload.MESSAGE)'
+  'logName="projects/PROJECT/logs/fastpath_journal" AND labels."unit"="fastpath.service" AND labels."compute.googleapis.com/resource_name"="CANARY_NODE" AND (jsonPayload.MESSAGE:"auditor: a round of commits took " OR jsonPayload.MESSAGE:"auditor: spanner commit failed:" OR jsonPayload.MESSAGE:"has been under way " OR jsonPayload.MESSAGE:"service: the process had not stopped") AND timestamp>="CHUNK_START_UTC" AND timestamp<"CHUNK_END_UTC"' \
+  --project=$PROJECT --limit=200 --format='table(timestamp,jsonPayload.MESSAGE)'
 ```
 
 Also run query (b) without
-`AND labels."compute.googleapis.com/resource_name"="tr-fastpath-17"` in 1-hour
-chunks (strictly fewer than 200 entries each) so alerts on `tr-fastpath-18` are
+`AND labels."compute.googleapis.com/resource_name"="CANARY_NODE"` in 1-hour
+chunks (strictly fewer than 200 entries each) so alerts on `$PEER_NODE` are
 visible. Query (c)'s failure and slow-round lines are rate-limited to 1 per
 30 s per key; query (a)'s exact integer counters and query (b)'s alerts are
 authoritative. Because query (a) filters by log-entry `timestamp`, deduplicate
@@ -2744,15 +2759,15 @@ invocations). A bucket `B_j` is **reconciled** iff:
 
 ### 7. Decision rule
 
-Roll `tr-fastpath-18` only when **Clear** holds. On active failures or quota
-rejections, roll `tr-fastpath-17` back to the `NotFound`-fix predecessor via
+Roll `$PEER_NODE` only when **Clear** holds. On active failures or quota
+rejections, roll `$CANARY_NODE` back to the `NotFound`-fix predecessor via
 pin revert (below).
 
-- **Void:** `tr-fastpath-18`'s executable digest or `boot_id` changed between
+- **Void:** `$PEER_NODE`'s executable digest or `boot_id` changed between
   the original `START_UTC` and the recheck at `COLLECT_UTC` or immediately
-  before resetting `tr-fastpath-18`, or its start digest already matched the
+  before resetting `$PEER_NODE`, or its start digest already matched the
   new pin.
-- **Stop (hold on `tr-fastpath-17`):**
+- **Stop (hold on `$CANARY_NODE`):**
   - *(a) Mutation underestimate:* on any summary line from `L_0` through
     `DECISION_UTC` (inclusive, including the startup-partial minute, or any
     later line returned before `COLLECT_UTC`), `underestimates > 0`, or any
@@ -2762,7 +2777,7 @@ pin revert (below).
     startup-partial, trailing-to-`CUTOFF_UTC`, and
     `CUTOFF_UTC + 1m .. DECISION_UTC` lines, plus any later line returned before
     `COLLECT_UTC`) and alerts from `PROC_START_UTC` through `COLLECT_UTC`:
-    `tr-fastpath-17`'s `MainPID` or `ExecMainStartTimestamp` changed;
+    `$CANARY_NODE`'s `MainPID` or `ExecMainStartTimestamp` changed;
     `failures > 0`, `malformed > 0`, `skipped > 0`; any `lease_quarantined`
     alert (including `code=pack_cell_limit`), any `commit_failures_repeated`
     alert, any unexplained `commit_too_large` alert, any unexplained
@@ -2775,7 +2790,8 @@ pin revert (below).
     `AuditFault` or `Faults`, and `stopAtGap` can raise `gap` after a
     dirty-prefix commit succeeds, without incrementing `failures`, `malformed`,
     `underestimates`, or `refusals`. Follow the incident procedures in
-    `fastpath-alerts.md` (`fastpathctl status` and `audit`, turning off the
+    `fastpath-alerts.md` (`fastpathctl -database $DB status WORKSPACE` and
+    `fastpathctl -database $DB audit WORKSPACE`, turning off the
     affected workspace where required); **write down in the rollout log any
     determination that a historical or unrelated alert does not implicate the
     candidate before proceeding.**
@@ -2827,7 +2843,7 @@ pin revert (below).
   `commit_attempt_count > node_invocations` (including `node_invocations == 0`
   with `commit_attempt_count > 0` from a boundary-crossing retry), confirm
   `commit_abort_count`/`commit_retry_count` (or a multiplexed-session retry)
-  explains the excess, `tr-fastpath-18` identity is unchanged, and no other void
+  explains the excess, `$PEER_NODE` identity is unchanged, and no other void
   or stop condition fired (`commit_attempt_count < node_successes` and
   `late_total > 0` are **not** eligible). Record the investigation in the
   rollout log, then start a **fresh aligned observation**
@@ -2842,11 +2858,11 @@ pin revert (below).
   `in_flight > 0` while keeping `[START_UTC_2, END_UTC_2)` and `CUTOFF_UTC_2`,
   plus `underestimates`, `failures`, `malformed`, `skipped`, identities, alerts
   including integrity alerts, diagnostics through `COLLECT_UTC_2`, and
-  `tr-fastpath-17` `PROC_PID`/`PROC_START_UTC`), and `tr-fastpath-18` identity
+  `$CANARY_NODE` `PROC_PID`/`PROC_START_UTC`), and `$PEER_NODE` identity
   still spans from the original `START_UTC` through the final pre-rollout
   recheck. Active reconciled buckets, shape sums, and the 60-minute extension
   cap below apply to `[START_UTC_2, END_UTC_2)`.
-- **Extend and 60-minute quiet-window cap (do not roll `tr-fastpath-18` yet):**
+- **Extend and 60-minute quiet-window cap (do not roll `$PEER_NODE` yet):**
   no void or stop condition fired (so `sum(node_successes) >= 1`), but summing
   **only inside reconciled buckets `B_1..B_K`** of the current window yields `0`
   for either `shape_charged_accounting` (transaction with at least one accepted
@@ -2874,14 +2890,18 @@ pin revert (below).
   `sum(node_successes) == 0`.
 - **Clear:** only when no void or stop condition holds, the extend rule is
   satisfied, and both nodes' process identities (step 2) pass an immediate
-  pre-rollout recheck, roll `tr-fastpath-18` (same steps as step 1) and update
-  `tr-fastpath-loadgen`.
+  pre-rollout recheck, roll `$PEER_NODE` using every sub-step of step 1
+  (including waiting, before both the reset and any second restart, for
+  `fastpathctl -database $DB node ADDRESS` to exit 0 and for
+  `gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=$PROJECT`
+  to report `UNHEALTHY` followed by a further 24 seconds) and update
+  `$LOADGEN_NODE`.
 
-### 8. Update `tr-fastpath-loadgen` and rollback note
+### 8. Update `$LOADGEN_NODE` and rollback note
 
-`tr-fastpath-loadgen` runs no `fastpath` systemd unit and joins no membership:
+`$LOADGEN_NODE` runs no `fastpath` systemd unit and joins no membership:
 do not run `systemctl show fastpath -p MainPID`, `SIGUSR1`, or
-`fastpathctl node` on it. Because `ignore_changes = [metadata_startup_script]`
+`fastpathctl -database $DB node` on it. Because `ignore_changes = [metadata_startup_script]`
 means it may hold an older startup script that skips digest verification,
 checking `/opt/fastpath/release` alone is not enough:
 
@@ -2900,7 +2920,10 @@ To roll back a standalone prerequisite pin before later step-4 releases run,
 open a pin PR setting `local.fastpath_release` back to the deployed
 `NotFound`-fix predecessor release (never below `6cca24c2e` or the `NotFound`
 fix; keep the predecessor entry in `local.fastpath_release_digests`), apply
-Terraform, and roll the serving nodes one at a time plus `tr-fastpath-loadgen`.
+Terraform, and roll the serving nodes one at a time (following step 1's
+`fastpathctl -database $DB node ADDRESS` exit 0, edge backend `UNHEALTHY` plus
+24 seconds wait before each reset and any second restart) plus
+`$LOADGEN_NODE`.
 Multi-pack `tr_lease_winners` rows remain readable by the predecessor release.
 Keep the four new alert policies in `infra/fastpath_alerts.tf` until the source
 change is reverted (they are inert when unemitted).

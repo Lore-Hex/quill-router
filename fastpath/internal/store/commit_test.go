@@ -557,6 +557,7 @@ type fakeDMLCounts struct {
 	creditReleaseRows    int
 	creditReleaseSweeps  int
 	creditReleaseUpdates int
+	dmlRowBytes          int
 }
 
 type fakeTxState struct {
@@ -890,6 +891,13 @@ func (db *fakeCommitDB) executeStreamingSQL(req *sppb.ExecuteSqlRequest, stream 
 		}
 		dmlRows = &n
 		ref := LeaseRef{Workspace: paramStr(req, "w"), LeaseID: paramStr(req, "l")}
+		leaseCols := 25 // 13 SET + 10 default + 2 PK
+		if strings.Contains(sql, "revoked = TRUE") {
+			leaseCols = 26 // + revoked
+		}
+		if n > 0 {
+			st.counts.dmlRowBytes += int(n) * leaseCols * (len(ref.Workspace) + len(ref.LeaseID))
+		}
 		if fl, ok := st.leases[ref]; ok && n == 1 {
 			fl.lease.CommitVersion++
 			rows = append(rows, []*structpb.Value{storetest.StrVal(fl.lease.State), storetest.Int64Val(fl.lease.CommitVersion)})
@@ -904,6 +912,7 @@ func (db *fakeCommitDB) executeStreamingSQL(req *sppb.ExecuteSqlRequest, stream 
 		dmlRows = &n
 		if n == 1 {
 			ws := paramStr(req, "w")
+			st.counts.dmlRowBytes += 12*len(ws) + 1024
 			sh := paramInt64(req, "shard")
 			dr, du := paramInt64(req, "r"), paramInt64(req, "u")
 			if c := findCredit(st.credits[ws], sh); c != nil {
@@ -947,8 +956,14 @@ func (db *fakeCommitDB) executeSQL(_ context.Context, req *sppb.ExecuteSqlReques
 		if db.donorUpdateRows != nil {
 			n = *db.donorUpdateRows
 		}
+		if n > 0 {
+			ws := paramStr(req, "w")
+			l := paramStr(req, "l")
+			st.counts.dmlRowBytes += int(n) * (6*(len(ws)+len(l)) + 320)
+		}
 	case strings.Contains(sql, "SET total_credits = total_credits + @delta"):
 		ws := paramStr(req, "w")
+		st.counts.dmlRowBytes += 12*len(ws) + 1024
 		sh := paramInt64(req, "shard")
 		delta := paramInt64(req, "delta")
 		if c := findCredit(st.credits[ws], sh); c != nil {
@@ -969,6 +984,7 @@ func (db *fakeCommitDB) executeSQL(_ context.Context, req *sppb.ExecuteSqlReques
 			}
 		}
 		n = count
+		st.counts.dmlRowBytes += int(count) * (12*len(ws) + 1024)
 		if st.inRelease[ws] {
 			st.counts.creditReleaseSweeps++
 			st.counts.creditReleaseRows += int(count)
@@ -987,6 +1003,9 @@ func (db *fakeCommitDB) executeSQL(_ context.Context, req *sppb.ExecuteSqlReques
 		st.counts.creditReleaseRows++
 		if db.creditReleaseRows != nil {
 			n = *db.creditReleaseRows
+		}
+		if n > 0 {
+			st.counts.dmlRowBytes += int(n) * (12*len(ws) + 1024)
 		}
 	}
 	db.mu.Unlock()
@@ -2089,7 +2108,7 @@ func TestCommitEstimatorAgainstCountedDML(t *testing.T) {
 		if c.creditReleaseSweeps > 2 {
 			t.Fatalf("releaseSweeps=%d > 2", c.creditReleaseSweeps)
 		}
-		var estBuf, estBytes, estMut, bufMut int
+		var estBuf, estBytes, estMut, bufMut, winnerIndexBytes int
 		for _, r := range reqs {
 			body, err := marshalPack(r.Winners)
 			if err != nil {
@@ -2098,6 +2117,7 @@ func TestCommitEstimatorAgainstCountedDML(t *testing.T) {
 			estBuf = SatAdd(estBuf, r.BufferedWriteBytes(len(body)))
 			estBytes = SatAdd(estBytes, r.WriteBytes(len(body)))
 			estMut = SatAdd(estMut, r.WriteMutations())
+			winnerIndexBytes += len(r.Ref.Workspace) + len(r.Ref.LeaseID) + 128
 			bufMut += len(r.PutHolds)*HoldWriteMutations + len(r.Winners)*HoldDeleteWriteMutations + len(r.PutChunks)*ChunkWriteMutations + 12
 			if r.DropChunks {
 				bufMut++
@@ -2112,7 +2132,36 @@ func TestCommitEstimatorAgainstCountedDML(t *testing.T) {
 		if wire > estBuf+1024 || estBuf+1024 > estBytes {
 			t.Fatalf("wire=%d estBuf=%d estBytes=%d", wire, estBuf, estBytes)
 		}
+		var dmlProtoBytes, dmlRPCs int
+		for _, req := range append(fake.StreamingSQLs(), fake.SQLs()...) {
+			sql := strings.TrimSpace(req.GetSql())
+			if strings.HasPrefix(sql, "UPDATE tr_lease") || strings.HasPrefix(sql, "UPDATE tr_credit_balance") {
+				dmlRPCs++
+				dmlProtoBytes += proto.Size(req)
+			}
+		}
+		if dmlRPCs == 0 || dmlProtoBytes == 0 || c.dmlRowBytes == 0 {
+			t.Fatalf("expected captured DML writes: rpcs=%d protoBytes=%d rowBytes=%d", dmlRPCs, dmlProtoBytes, c.dmlRowBytes)
+		}
+		if wire+dmlProtoBytes > estBytes {
+			t.Fatalf("wire(%d) + dmlProtoBytes(%d) = %d > estBytes(%d)", wire, dmlProtoBytes, wire+dmlProtoBytes, estBytes)
+		}
+		if wire+winnerIndexBytes+c.dmlRowBytes > estBytes {
+			t.Fatalf("wire(%d) + winnerIndex(%d) + dmlRowBytes(%d) = %d > estBytes(%d)",
+				wire, winnerIndexBytes, c.dmlRowBytes, wire+winnerIndexBytes+c.dmlRowBytes, estBytes)
+		}
+		if c.creditReleaseSweeps > 0 && c.dmlRowBytes <= dmlProtoBytes {
+			t.Fatalf("multi-row sweep dmlRowBytes(%d) did not exceed dmlProtoBytes(%d)", c.dmlRowBytes, dmlProtoBytes)
+		}
 	}
+
+	t.Run("no-money 256 B workspace", func(t *testing.T) {
+		check(t, func() ([]CommitRequest, int, int) {
+			ref := LeaseRef{ws256, l32}
+			db.addLease(ref, "open", []int64{0}, 50, 0)
+			return []CommitRequest{{Ref: ref, AppliedSeq: 1}}, 0, 0
+		})
+	})
 
 	t.Run("256 B workspace book and return", func(t *testing.T) {
 		check(t, func() ([]CommitRequest, int, int) {

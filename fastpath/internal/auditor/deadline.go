@@ -20,9 +20,11 @@ import (
 // 2026-10-26 one of them held a member's commit loop, and with it every
 // acknowledgement of its records, for 37 minutes. A commit of a full batch
 // (MaxBatch leases) takes well under a second; Spanner retries an aborted
-// transaction inside the call, and 15 s leaves room for many such retries
-// while staying a quarter of CommitStall, so a round that meets one slow
-// call still finishes before the watchdog's limit.
+// transaction inside the call, and 15 s leaves room for many such retries;
+// note that on a read-write transaction-body failure the client also runs a
+// synchronous Rollback RPC with its own 30 s timeout on a background context
+// (up to about 45 s total), still below CommitStall, so a round that meets one
+// slow call still finishes before the watchdog's limit.
 //
 // A call that runs out of time fails as any Spanner failure does, and each
 // caller treats a failed write as one whose outcome is unknown: the

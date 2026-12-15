@@ -2435,10 +2435,136 @@ type reconstructedLease struct {
 	hasPack   bool
 }
 
+var expectedFaultFreeLeaseSetCols = []string{
+	"commit_version",
+	"applied_seq",
+	"last_tick",
+	"audit_osum",
+	"allocation",
+	"consumed",
+	"shortfall_total",
+	"returned",
+	"fault_usage",
+	"boundary_seq",
+	"boundary_publish_time",
+	"holds_listed_seq",
+	"audit_fault_seq",
+}
+
+var expectedRevokedLeaseSetCols = append(slices.Clone(expectedFaultFreeLeaseSetCols), "revoked")
+
+// parseUpdateSetColumns parses the top-level "col = expr" assignment targets
+// between SET and WHERE (or THEN RETURN) in a captured UPDATE statement.
+func parseUpdateSetColumns(sql string) ([]string, error) {
+	upper := strings.ToUpper(sql)
+	findKeyword := func(from int, kw string) int {
+		isIdent := func(b byte) bool {
+			return (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+		}
+		depth := 0
+		inQuote := false
+		for i := from; i <= len(upper)-len(kw); i++ {
+			ch := upper[i]
+			if inQuote {
+				if ch == '\'' {
+					if i+1 < len(upper) && upper[i+1] == '\'' {
+						i++
+						continue
+					}
+					inQuote = false
+				}
+				continue
+			}
+			switch ch {
+			case '\'':
+				inQuote = true
+			case '(':
+				depth++
+			case ')':
+				depth--
+			}
+			if depth == 0 && strings.HasPrefix(upper[i:], kw) {
+				beforeOK := i == 0 || !isIdent(upper[i-1])
+				afterOK := i+len(kw) == len(upper) || !isIdent(upper[i+len(kw)])
+				if beforeOK && afterOK {
+					return i
+				}
+			}
+		}
+		return -1
+	}
+	setIdx := findKeyword(0, "SET")
+	if setIdx < 0 {
+		return nil, fmt.Errorf("UPDATE missing SET clause: %s", sql)
+	}
+	bodyStart := setIdx + len("SET")
+	bodyEnd := findKeyword(bodyStart, "WHERE")
+	if thenIdx := findKeyword(bodyStart, "THEN"); thenIdx >= 0 && (bodyEnd < 0 || thenIdx < bodyEnd) {
+		bodyEnd = thenIdx
+	}
+	if bodyEnd < 0 {
+		return nil, fmt.Errorf("UPDATE missing WHERE/THEN terminator: %s", sql)
+	}
+	body := sql[bodyStart:bodyEnd]
+	var parts []string
+	depth := 0
+	inQuote := false
+	segStart := 0
+	for i := 0; i < len(body); i++ {
+		ch := body[i]
+		if inQuote {
+			if ch == '\'' {
+				if i+1 < len(body) && body[i+1] == '\'' {
+					i++
+					continue
+				}
+				inQuote = false
+			}
+			continue
+		}
+		switch ch {
+		case '\'':
+			inQuote = true
+		case '(':
+			depth++
+		case ')':
+			depth--
+		case ',':
+			if depth == 0 {
+				parts = append(parts, body[segStart:i])
+				segStart = i + 1
+			}
+		}
+	}
+	if depth != 0 || inQuote {
+		return nil, fmt.Errorf("unbalanced SET clause: %s", sql)
+	}
+	parts = append(parts, body[segStart:])
+	cols := make([]string, 0, len(parts))
+	seen := make(map[string]bool, len(parts))
+	for _, p := range parts {
+		lhs, _, ok := strings.Cut(p, "=")
+		if !ok {
+			return nil, fmt.Errorf("malformed SET assignment %q", strings.TrimSpace(p))
+		}
+		col := strings.ToLower(strings.Trim(strings.TrimSpace(lhs), "`"))
+		if col == "" || strings.ContainsAny(col, " \t\r\n") {
+			return nil, fmt.Errorf("invalid SET column %q", col)
+		}
+		if seen[col] {
+			return nil, fmt.Errorf("duplicate SET column %q", col)
+		}
+		seen[col] = true
+		cols = append(cols, col)
+	}
+	return cols, nil
+}
+
 type reconstructedTx struct {
 	leases              map[store.LeaseRef]*reconstructedLease
 	leaseUpdates        int
 	revokedLeaseUpdates int
+	leaseSetCols        [][]string
 	donorUpdates        int
 	creditUpdates       int
 	holdUpserts         int
@@ -2522,8 +2648,13 @@ func reconstructCommitTx(tx capturedTx) (reconstructedTx, error) {
 			if !strings.Contains(strings.ToUpper(sql), "THEN RETURN") {
 				return out, fmt.Errorf("UPDATE tr_lease missing THEN RETURN: %s", sql)
 			}
+			setCols, err := parseUpdateSetColumns(sql)
+			if err != nil {
+				return out, err
+			}
 			out.leaseUpdates++
-			if strings.Contains(strings.ToLower(sql), "revoked") {
+			out.leaseSetCols = append(out.leaseSetCols, setCols)
+			if slices.Contains(setCols, "revoked") {
 				out.revokedLeaseUpdates++
 			}
 			w, wok := sqlParamString(req, "w")
@@ -2881,6 +3012,14 @@ func TestAuditorTxTrackerOffline(t *testing.T) {
 				rec.dropChunkDeletes != btoi(dropChunks) || rec.chunkUpserts != 0 {
 				t.Fatalf("unexpected reconstructed counts: %+v", rec)
 			}
+			if len(rec.leaseSetCols) != 1 || !slices.Equal(rec.leaseSetCols[0], expectedFaultFreeLeaseSetCols) {
+				t.Fatalf("captured tr_lease SET cols = %v, want %v", rec.leaseSetCols, expectedFaultFreeLeaseSetCols)
+			}
+			leaseUpdateWrites := len(rec.leaseSetCols[0]) + 10 + 2
+			observedWrites := 18*rec.holdUpserts + leaseUpdateWrites + 12 + btoi(dropChunks) + 7*rec.chunkUpserts
+			if observedWrites != 18*100+25+12+btoi(dropChunks) || observedWrites > rec.estMut {
+				t.Fatalf("observedWrites = %d (leaseUpdateWrites=%d) estMut = %d", observedWrites, leaseUpdateWrites, rec.estMut)
+			}
 			if rec.estMut != wantMut || rec.estMut != gotStat.EstMutations || rec.estBytes != gotStat.EstBytes {
 				t.Fatalf("est=(%d mut, %d B) want=(%d mut) stat=(%d mut, %d B)",
 					rec.estMut, rec.estBytes, wantMut, gotStat.EstMutations, gotStat.EstBytes)
@@ -2889,11 +3028,57 @@ func TestAuditorTxTrackerOffline(t *testing.T) {
 				t.Fatalf("tx metadata: tag=%q returnStats=%v reads=%d",
 					tx.txTag, tx.commitReq.GetReturnCommitStats(), len(tx.reads))
 			}
-			if wire := proto.Size(tx.commitReq); wire > rec.estBytes {
-				t.Fatalf("proto.Size(commitReq) = %d > estBytes = %d", wire, rec.estBytes)
+			dmlProtoBytes := 0
+			for _, sq := range append(slices.Clone(tx.streamSQLs), tx.sqls...) {
+				if isSQLUpdateOf(sq.GetSql(), "tr_lease") || isSQLUpdateOf(sq.GetSql(), "tr_lease_donor") ||
+					isSQLUpdateOf(sq.GetSql(), "tr_credit_balance") {
+					dmlProtoBytes += proto.Size(sq)
+				}
+			}
+			if wire := proto.Size(tx.commitReq); wire+dmlProtoBytes > rec.estBytes || dmlProtoBytes == 0 {
+				t.Fatalf("wire=%d dmlProtoBytes=%d estBytes=%d", wire, dmlProtoBytes, rec.estBytes)
 			}
 			if gotStat.MaxManifestHolds != 100 {
 				t.Fatalf("MaxManifestHolds = %d, want 100", gotStat.MaxManifestHolds)
+			}
+
+			// Verify AuditFault appends revoked as the 14th captured SET column (14 + 10 + 2 = 26).
+			if !dropChunks {
+				trFault := newAuditorTxTracker()
+				_, sFault := newFakeCommitStore(t, ref, 4_000,
+					option.WithGRPCDialOption(grpc.WithChainUnaryInterceptor(trFault.unary)),
+					option.WithGRPCDialOption(grpc.WithChainStreamInterceptor(trFault.stream)),
+				)
+				faultSeq := int64(5)
+				if _, _, err := sFault.Commit(context.Background(), []store.CommitRequest{{
+					Ref: ref, ReadVersion: 0, AppliedSeq: 5, AuditFault: &faultSeq,
+				}}); err != nil {
+					t.Fatalf("fault commit: %v", err)
+				}
+				ftxs := trFault.committedFastpathTxs()
+				if len(ftxs) != 1 {
+					t.Fatalf("fault committed txs = %d, want 1", len(ftxs))
+				}
+				frec, err := reconstructCommitTx(ftxs[0])
+				if err != nil {
+					t.Fatalf("reconstruct fault tx: %v", err)
+				}
+				if frec.revokedLeaseUpdates != 1 || len(frec.leaseSetCols) != 1 ||
+					!slices.Equal(frec.leaseSetCols[0], expectedRevokedLeaseSetCols) {
+					t.Fatalf("fault tr_lease SET cols = %v (revoked=%d), want %v",
+						frec.leaseSetCols, frec.revokedLeaseUpdates, expectedRevokedLeaseSetCols)
+				}
+				if got := len(frec.leaseSetCols[0]) + 10 + 2; got != 26 {
+					t.Fatalf("fault leaseUpdateWrites = %d, want 26", got)
+				}
+				// Verify parseUpdateSetColumns ignores revoked inside WHERE and rejects duplicates.
+				whereCols, err := parseUpdateSetColumns("UPDATE tr_lease SET a = COALESCE(a, 1), b = 'revoked,x' WHERE revoked = FALSE")
+				if err != nil || !slices.Equal(whereCols, []string{"a", "b"}) {
+					t.Fatalf("parseUpdateSetColumns(WHERE) = (%v, %v), want [a b]", whereCols, err)
+				}
+				if _, err := parseUpdateSetColumns("UPDATE tr_lease SET a = 1, a = 2 WHERE id = 1"); err == nil {
+					t.Fatal("parseUpdateSetColumns accepted duplicate column")
+				}
 			}
 
 			// Also verify explicit BeginTransaction correlation (reply.(*sppb.Transaction).GetId()).
@@ -3251,10 +3436,15 @@ func TestForcedHandoff100OpenHolds(t *testing.T) {
 		t.Fatalf("manifest dropChunkDeletes=%d chunkUpserts=%d, want 0|1 and 0",
 			rec.dropChunkDeletes, rec.chunkUpserts)
 	}
+	if len(rec.leaseSetCols) != 1 || !slices.Equal(rec.leaseSetCols[0], expectedFaultFreeLeaseSetCols) {
+		t.Fatalf("captured tr_lease SET cols = %v, want %v", rec.leaseSetCols, expectedFaultFreeLeaseSetCols)
+	}
 	hasDropChunks := rec.dropChunkDeletes == 1
-	// Observed documented write total uses 25 for the fault-free 13-SET-column
-	// UPDATE tr_lease (13 + 10 default + 2 PK); the estimator uses 26 (14 + 10 + 2).
-	observedWrites := 18*rec.holdUpserts + 25 + 12 + btoi(hasDropChunks) + 7*rec.chunkUpserts
+	// Observed documented write total derives the UPDATE tr_lease mutation count
+	// from the captured SET column list (len + 10 default + 2 PK); the estimator
+	// reserves 26 (14 + 10 + 2).
+	leaseUpdateWrites := len(rec.leaseSetCols[0]) + 10 + 2
+	observedWrites := 18*rec.holdUpserts + leaseUpdateWrites + 12 + btoi(hasDropChunks) + 7*rec.chunkUpserts
 	wantEstMut := 18*rec.holdUpserts + 26 + 12 + btoi(hasDropChunks) + 7*rec.chunkUpserts
 	if rec.estMut != wantEstMut {
 		t.Fatalf("txEstMut = %d, want %d (hasDropChunks=%v)", rec.estMut, wantEstMut, hasDropChunks)

@@ -127,7 +127,7 @@ resource "google_monitoring_alert_policy" "fastpath_alert" {
   }
 
   documentation {
-    content   = "A fast path node wrote a `${each.key}` alert; the entry's `subject` names the lease, the authorization or, for the fleet audit's, the workspace. What it means and what to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
+    content   = "A fast path node wrote a `${each.key}` alert; the entry's `subject` identifies what triggered it (a lease, an authorization, a workspace for the fleet audit, or aggregate counts and classes such as `commit_failures_repeated` and `commit_mutation_underestimate`). What it means and what to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
     mime_type = "text/markdown"
   }
 

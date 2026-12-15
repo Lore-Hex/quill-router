@@ -1,0 +1,568 @@
+// Package auditortest holds test-only helpers shared by auditor and service
+// tests without importing package auditor (avoiding test import cycles and
+// keeping production binaries unchanged).
+package auditortest
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"math/big"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Tally is the parsed 34-field representation of an auditor minute summary line.
+type Tally struct {
+	WindowEnd              time.Time
+	PeriodSeconds          int64
+	Rounds                 int64
+	Attempts               int64
+	Successes              int64
+	Failures               int64
+	Skipped                int64
+	FailureClasses         map[string]int64
+	StatsCallbacks         int64
+	StatsMissingCallbacks  int64
+	StatsNil               int64
+	Underestimates         int64
+	LateAttempts           int64
+	LateTotal              int64
+	InFlight               int64
+	AcceptedEntries        int64
+	CommittedLeases        int64
+	Refusals               int64
+	Malformed              int64
+	PendingCount           int64
+	PendingBytes           int64
+	OldestDeliveryAgeMs    int64
+	MaxBatch               int64
+	MaxBatchMs             int64
+	MaxRoundMs             int64
+	EstBytesSum            int64
+	EstBytesMax            int64
+	EstMutSum              int64
+	EstMutMax              int64
+	ActualMutSum           int64
+	ActualMutMax           int64
+	ShapeManifest100       int64
+	ShapeChargedAccounting int64
+	ShapeReturnHeavy       int64
+}
+
+// CommitTransactionTag is the fixed transaction_tag expected in
+// SPANNER_SYS.TXN_STATS_TOP_10MINUTE rows for the canary gate.
+const CommitTransactionTag = "fastpath-commit-v2"
+
+// QuietWindowCap is the aligned window duration (6 buckets of 10 minutes)
+// after which missing optional live traffic shapes may be recorded as
+// "not observed" and cleared, provided at least one commit succeeded and no
+// stop condition fired.
+const QuietWindowCap = 60 * time.Minute
+
+var tallyFieldOrder = []string{
+	"window_end", "period_s", "rounds", "attempts", "successes", "failures", "skipped",
+	"failure_classes", "stats_callbacks", "stats_missing_callbacks", "stats_nil", "underestimates",
+	"late_attempts", "late_total", "in_flight", "accepted_entries", "committed_leases", "refusals",
+	"malformed", "pending_count", "pending_bytes", "oldest_delivery_age_ms", "max_batch", "max_batch_ms",
+	"max_round_ms", "est_bytes_sum", "est_bytes_max", "est_mut_sum", "est_mut_max", "actual_mut_sum",
+	"actual_mut_max", "shape_manifest_100", "shape_charged_accounting", "shape_return_heavy",
+}
+
+// MinuteEnd returns the exclusive UTC 1-minute boundary containing t.
+func MinuteEnd(t time.Time) time.Time {
+	return t.UTC().Truncate(time.Minute).Add(time.Minute)
+}
+
+func parseStrictInt64Token(v string) (int64, error) {
+	if v == "" || strings.ContainsAny(v, ".+-eE") {
+		return 0, fmt.Errorf("non-canonical integer %q", v)
+	}
+	if len(v) > 1 && v[0] == '0' {
+		return 0, fmt.Errorf("leading zero in %q", v)
+	}
+	return strconv.ParseInt(v, 10, 64)
+}
+
+// ParseTallyLine parses the exact 34-field single-line output of Tally.Line().
+func ParseTallyLine(line string) (Tally, error) {
+	const prefix = "fastpath auditor: "
+	if !strings.HasPrefix(line, prefix) {
+		return Tally{}, fmt.Errorf("missing prefix in %q", line)
+	}
+	if strings.ContainsAny(line, "\r\n") {
+		return Tally{}, errors.New("tally line contains newline")
+	}
+	parts := strings.Split(strings.TrimPrefix(line, prefix), " ")
+	if len(parts) != len(tallyFieldOrder) {
+		return Tally{}, fmt.Errorf("got %d fields, want %d in %q", len(parts), len(tallyFieldOrder), line)
+	}
+	var out Tally
+	for i, part := range parts {
+		k, v, ok := strings.Cut(part, "=")
+		if !ok || k != tallyFieldOrder[i] {
+			return Tally{}, fmt.Errorf("field %d is %q, want %s=...", i, part, tallyFieldOrder[i])
+		}
+		switch k {
+		case "window_end":
+			if !strings.HasSuffix(v, "Z") {
+				return Tally{}, fmt.Errorf("window_end %q is not UTC Z", v)
+			}
+			ts, err := time.Parse(time.RFC3339, v)
+			if err != nil {
+				return Tally{}, fmt.Errorf("window_end %q: %w", v, err)
+			}
+			out.WindowEnd = ts.UTC()
+		case "failure_classes":
+			if v != "none" {
+				if strings.ContainsAny(v, " \t") || v == "" {
+					return Tally{}, fmt.Errorf("bad failure_classes %q", v)
+				}
+				entries := strings.Split(v, ",")
+				out.FailureClasses = make(map[string]int64, len(entries))
+				prev := ""
+				for j, entry := range entries {
+					ck, cv, ok := strings.Cut(entry, ":")
+					if !ok || ck == "" || strings.ContainsAny(ck, " \t") {
+						return Tally{}, fmt.Errorf("bad failure_classes entry %q", entry)
+					}
+					if j > 0 && ck <= prev {
+						return Tally{}, fmt.Errorf("unsorted or duplicate failure_classes in %q", v)
+					}
+					prev = ck
+					n, err := parseStrictInt64Token(cv)
+					if err != nil || n <= 0 {
+						return Tally{}, fmt.Errorf("bad failure_classes count in %q", entry)
+					}
+					out.FailureClasses[ck] = n
+				}
+			}
+		default:
+			n, err := parseStrictInt64Token(v)
+			if err != nil {
+				return Tally{}, fmt.Errorf("field %s: %w", k, err)
+			}
+			switch k {
+			case "period_s":
+				out.PeriodSeconds = n
+			case "rounds":
+				out.Rounds = n
+			case "attempts":
+				out.Attempts = n
+			case "successes":
+				out.Successes = n
+			case "failures":
+				out.Failures = n
+			case "skipped":
+				out.Skipped = n
+			case "stats_callbacks":
+				out.StatsCallbacks = n
+			case "stats_missing_callbacks":
+				out.StatsMissingCallbacks = n
+			case "stats_nil":
+				out.StatsNil = n
+			case "underestimates":
+				out.Underestimates = n
+			case "late_attempts":
+				out.LateAttempts = n
+			case "late_total":
+				out.LateTotal = n
+			case "in_flight":
+				out.InFlight = n
+			case "accepted_entries":
+				out.AcceptedEntries = n
+			case "committed_leases":
+				out.CommittedLeases = n
+			case "refusals":
+				out.Refusals = n
+			case "malformed":
+				out.Malformed = n
+			case "pending_count":
+				out.PendingCount = n
+			case "pending_bytes":
+				out.PendingBytes = n
+			case "oldest_delivery_age_ms":
+				out.OldestDeliveryAgeMs = n
+			case "max_batch":
+				out.MaxBatch = n
+			case "max_batch_ms":
+				out.MaxBatchMs = n
+			case "max_round_ms":
+				out.MaxRoundMs = n
+			case "est_bytes_sum":
+				out.EstBytesSum = n
+			case "est_bytes_max":
+				out.EstBytesMax = n
+			case "est_mut_sum":
+				out.EstMutSum = n
+			case "est_mut_max":
+				out.EstMutMax = n
+			case "actual_mut_sum":
+				out.ActualMutSum = n
+			case "actual_mut_max":
+				out.ActualMutMax = n
+			case "shape_manifest_100":
+				out.ShapeManifest100 = n
+			case "shape_charged_accounting":
+				out.ShapeChargedAccounting = n
+			case "shape_return_heavy":
+				out.ShapeReturnHeavy = n
+			}
+		}
+	}
+	return out, nil
+}
+
+// BucketRow represents one row returned by the canary gate's
+// SPANNER_SYS.TXN_STATS_TOP_10MINUTE query. Pointer fields allow tests to
+// represent NULL columns explicitly, and passing a slice allows detecting
+// duplicated interval_end rows.
+type BucketRow struct {
+	IntervalEnd             *time.Time
+	Fprint                  *int64
+	TransactionTag          *string
+	CommitAttemptCount      *int64
+	CommitAbortCount        *int64
+	CommitRetryCount        *int64
+	CommitFailedPrecond     *int64
+	AvgBytes                *float64
+	AvgParticipants         *float64
+	AvgCommitLatencySeconds *float64
+}
+
+// ValidBucketRow builds a non-null BucketRow for CommitTransactionTag.
+func ValidBucketRow(intervalEnd time.Time, commitAttempts int64, avgBytes float64) BucketRow {
+	end := intervalEnd.UTC()
+	fprint := int64(1)
+	tag := CommitTransactionTag
+	attempts := commitAttempts
+	zero := int64(0)
+	zero2 := int64(0)
+	zero3 := int64(0)
+	ab := avgBytes
+	parts := 1.0
+	lat := 0.005
+	return BucketRow{
+		IntervalEnd:             &end,
+		Fprint:                  &fprint,
+		TransactionTag:          &tag,
+		CommitAttemptCount:      &attempts,
+		CommitAbortCount:        &zero,
+		CommitRetryCount:        &zero2,
+		CommitFailedPrecond:     &zero3,
+		AvgBytes:                &ab,
+		AvgParticipants:         &parts,
+		AvgCommitLatencySeconds: &lat,
+	}
+}
+
+// CanaryGateInput is the evidence evaluated by the documented one-node canary
+// gate (docs/runbooks/fastpath-deploy.md, steps 3 to 7).
+type CanaryGateInput struct {
+	ProcStart           time.Time
+	StartUTC            time.Time
+	EndUTC              time.Time
+	CutoffEmit          time.Time
+	FreezeUTC           time.Time
+	DecisionUTC         time.Time
+	CollectUTC          time.Time
+	PriorDecUTC         time.Time
+	Lines               []string
+	AlertKinds          []string
+	BucketRows          []BucketRow
+	TruncatedSQLChunk   bool
+	TruncatedLogChunk   bool
+	NotObservedRecorded bool
+}
+
+// CanaryGateResult is the outcome of EvalCanaryGate.
+type CanaryGateResult struct {
+	Cleared           bool
+	Reasons           []string
+	NotObservedShapes []string
+}
+
+// HasReason reports whether any recorded hold reason contains sub.
+func (r CanaryGateResult) HasReason(sub string) bool {
+	return slices.ContainsFunc(r.Reasons, func(s string) bool { return strings.Contains(s, sub) })
+}
+
+func isTenMinuteAligned(t time.Time) bool {
+	u := t.UTC()
+	return !u.IsZero() && u.Equal(u.Truncate(10*time.Minute))
+}
+
+// EvalCanaryGate evaluates the documented one-node canary gate against minute
+// summary lines, unresolved alert kinds, freeze timestamps, and raw
+// SPANNER_SYS.TXN_STATS_TOP_10MINUTE rows.
+func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
+	var reasons []string
+	var notObserved []string
+	fail := func(msg string) { reasons = append(reasons, msg) }
+	done := func() CanaryGateResult {
+		return CanaryGateResult{
+			Cleared:           len(reasons) == 0,
+			Reasons:           reasons,
+			NotObservedShapes: notObserved,
+		}
+	}
+	if len(in.Lines) == 0 {
+		fail("missing lines")
+		return done()
+	}
+	if in.TruncatedSQLChunk {
+		fail("truncated SQL chunk")
+	}
+	if in.TruncatedLogChunk {
+		fail("truncated log chunk")
+	}
+	windowValid := true
+	if !isTenMinuteAligned(in.StartUTC) || !isTenMinuteAligned(in.EndUTC) || !in.EndUTC.UTC().After(in.StartUTC.UTC()) {
+		fail("window not aligned to 10-minute UTC boundaries")
+		windowValid = false
+	}
+	if in.FreezeUTC.IsZero() {
+		fail("missing FREEZE_UTC")
+	}
+	decUTC := in.DecisionUTC.UTC()
+	if in.DecisionUTC.IsZero() || !decUTC.Equal(decUTC.Truncate(time.Minute)) {
+		fail("DECISION_UTC not minute-aligned")
+	}
+	if !in.DecisionUTC.IsZero() && in.CollectUTC.UTC().Before(decUTC.Add(time.Minute)) {
+		fail("COLLECT_UTC before DECISION_UTC + 1m")
+	}
+	if !in.PriorDecUTC.IsZero() && !in.DecisionUTC.IsZero() && decUTC.Before(in.PriorDecUTC.UTC().Add(time.Minute)) {
+		fail("DECISION_UTC before prior DECISION_UTC + 1m")
+	}
+	for _, k := range in.AlertKinds {
+		fail("unresolved alert: " + k)
+	}
+	parsed := make([]Tally, 0, len(in.Lines))
+	seen := map[time.Time]bool{}
+	for _, line := range in.Lines {
+		tl, err := ParseTallyLine(line)
+		if err != nil {
+			fail("parse error: " + err.Error())
+			return done()
+		}
+		if seen[tl.WindowEnd] {
+			fail("duplicate window_end")
+			continue
+		}
+		seen[tl.WindowEnd] = true
+		if tl.Attempts != tl.Successes+tl.Failures+tl.Skipped {
+			fail("attempts identity")
+		}
+		var classSum int64
+		for _, v := range tl.FailureClasses {
+			classSum += v
+		}
+		if classSum != tl.Failures {
+			fail("failure_classes identity")
+		}
+		if tl.StatsCallbacks != tl.Successes {
+			fail("stats_callbacks identity")
+		}
+		if tl.StatsMissingCallbacks != 0 || tl.StatsNil != 0 {
+			fail("stats_nil or missing callback")
+		}
+		if tl.AcceptedEntries != tl.CommittedLeases+tl.Refusals+tl.Malformed {
+			fail("accepted_entries identity")
+		}
+		if tl.LateAttempts < 0 || tl.InFlight < 0 {
+			fail("negative late or in_flight")
+		}
+		if tl.Underestimates > 0 || tl.Failures > 0 || tl.Malformed > 0 || tl.Skipped > 0 || tl.Refusals > 0 {
+			fail("disqualifying failure or refusal")
+		}
+		parsed = append(parsed, tl)
+	}
+	slices.SortFunc(parsed, func(a, b Tally) int { return a.WindowEnd.Compare(b.WindowEnd) })
+	l0 := parsed[0]
+	if l0.PeriodSeconds < 0 || l0.PeriodSeconds > 59 {
+		fail("missing startup-partial line")
+	}
+	startUTC := in.StartUTC.UTC()
+	endUTC := in.EndUTC.UTC()
+	minStart := MinuteEnd(in.ProcStart)
+	if windowValid && (l0.WindowEnd.Before(minStart) || l0.WindowEnd.After(startUTC)) {
+		fail("L0 window_end out of range")
+	}
+	byEnd := make(map[time.Time]Tally, len(parsed))
+	for i, tl := range parsed {
+		if i == 0 {
+			if tl.LateTotal != tl.LateAttempts {
+				fail("L0 late_total")
+			}
+		} else if tl.LateTotal != parsed[i-1].LateTotal+tl.LateAttempts {
+			fail("late_total monotonicity")
+		}
+		byEnd[tl.WindowEnd] = tl
+	}
+	if !in.DecisionUTC.IsZero() {
+		for end := l0.WindowEnd; !end.After(decUTC); end = end.Add(time.Minute) {
+			tl, ok := byEnd[end]
+			if !ok {
+				fail("missing line " + end.Format(time.RFC3339))
+				continue
+			}
+			if end.After(l0.WindowEnd) && tl.PeriodSeconds != 60 {
+				fail("non-startup period_s != 60")
+			}
+		}
+	}
+	var cutoff time.Time
+	lateFailed := false
+	if windowValid {
+		firstAfterEnd := endUTC.Add(time.Minute)
+		for _, tl := range parsed {
+			if !tl.WindowEnd.Before(firstAfterEnd) && tl.InFlight == 0 {
+				cutoff = tl.WindowEnd
+				break
+			}
+		}
+		if cutoff.IsZero() {
+			fail("missing CUTOFF_UTC")
+		} else {
+			if in.CutoffEmit.IsZero() {
+				fail("missing cutoff_emit_timestamp")
+			}
+			minDec := cutoff.Add(time.Minute)
+			if !in.CutoffEmit.IsZero() && MinuteEnd(in.CutoffEmit).After(minDec) {
+				minDec = MinuteEnd(in.CutoffEmit)
+			}
+			if !in.FreezeUTC.IsZero() {
+				if ft := in.FreezeUTC.UTC().Truncate(time.Minute); ft.After(minDec) {
+					minDec = ft
+				}
+			}
+			if !in.DecisionUTC.IsZero() && decUTC.Before(minDec) {
+				fail("DECISION_UTC below freeze/cutoff bound")
+			}
+			if byEnd[cutoff].LateTotal != 0 {
+				fail("late_total > 0")
+				lateFailed = true
+			}
+		}
+	}
+	if dec, ok := byEnd[decUTC]; ok {
+		if dec.InFlight != 0 {
+			fail("DECISION_UTC in_flight > 0")
+		}
+		if dec.LateTotal != 0 && !lateFailed {
+			fail("late_total > 0")
+		}
+	}
+
+	rowsByEnd := make(map[time.Time][]BucketRow, len(in.BucketRows))
+	for _, row := range in.BucketRows {
+		if row.IntervalEnd == nil {
+			fail("null bucket column: interval_end")
+		}
+		if row.Fprint == nil {
+			fail("null bucket column: fprint")
+		}
+		if row.TransactionTag == nil {
+			fail("null bucket column: transaction_tag")
+		} else if *row.TransactionTag != CommitTransactionTag {
+			fail("unexpected bucket transaction_tag: " + *row.TransactionTag)
+		}
+		if row.CommitAttemptCount == nil {
+			fail("null bucket column: commit_attempt_count")
+		}
+		if row.CommitAbortCount == nil {
+			fail("null bucket column: commit_abort_count")
+		}
+		if row.CommitRetryCount == nil {
+			fail("null bucket column: commit_retry_count")
+		}
+		if row.CommitFailedPrecond == nil {
+			fail("null bucket column: commit_failed_precondition_count")
+		}
+		if row.AvgBytes == nil {
+			fail("null bucket column: avg_bytes")
+		} else if math.IsNaN(*row.AvgBytes) || math.IsInf(*row.AvgBytes, 0) || *row.AvgBytes < 0 {
+			fail("invalid avg_bytes")
+		}
+		if row.AvgParticipants == nil {
+			fail("null bucket column: avg_participants")
+		} else if math.IsNaN(*row.AvgParticipants) || math.IsInf(*row.AvgParticipants, 0) {
+			fail("invalid avg_participants")
+		}
+		if row.AvgCommitLatencySeconds == nil {
+			fail("null bucket column: avg_commit_latency_seconds")
+		} else if math.IsNaN(*row.AvgCommitLatencySeconds) || math.IsInf(*row.AvgCommitLatencySeconds, 0) {
+			fail("invalid avg_commit_latency_seconds")
+		}
+		if row.IntervalEnd != nil {
+			k := row.IntervalEnd.UTC()
+			rowsByEnd[k] = append(rowsByEnd[k], row)
+		}
+	}
+
+	var totalSucc, shapeCharged, shapeReturn int64
+	if windowValid {
+		for bEnd := startUTC.Add(10 * time.Minute); !bEnd.After(endUTC); bEnd = bEnd.Add(10 * time.Minute) {
+			var bSucc, bInv, bEstBytes int64
+			for end := bEnd.Add(-9 * time.Minute); !end.After(bEnd); end = end.Add(time.Minute) {
+				tl := byEnd[end]
+				bSucc += tl.Successes
+				bInv += tl.Attempts - tl.Skipped
+				bEstBytes += tl.EstBytesSum
+				shapeCharged += tl.ShapeChargedAccounting
+				shapeReturn += tl.ShapeReturnHeavy
+			}
+			totalSucc += bSucc
+			rows := rowsByEnd[bEnd]
+			if len(rows) > 1 {
+				fail("duplicate bucket row for " + bEnd.Format(time.RFC3339))
+				continue
+			}
+			if bInv == 0 {
+				if len(rows) == 1 && rows[0].CommitAttemptCount != nil && *rows[0].CommitAttemptCount != 0 {
+					fail("unexpected bucket row")
+				}
+				continue
+			}
+			if len(rows) == 0 {
+				fail("missing bucket row for " + bEnd.Format(time.RFC3339))
+				continue
+			}
+			row := rows[0]
+			if row.CommitAttemptCount != nil && (*row.CommitAttemptCount < bSucc || *row.CommitAttemptCount > bInv) {
+				fail("bucket count mismatch")
+			}
+			if bSucc > 0 && row.AvgBytes != nil && !math.IsNaN(*row.AvgBytes) && !math.IsInf(*row.AvgBytes, 0) {
+				avgRat := new(big.Rat).SetFloat64(*row.AvgBytes)
+				lhs := new(big.Rat).Mul(avgRat, big.NewRat(bSucc, 1))
+				rhs := big.NewRat(bEstBytes, 1)
+				if lhs.Cmp(rhs) > 0 {
+					fail("avg_bytes exceeds estimate")
+				}
+			}
+		}
+	}
+	if totalSucc == 0 {
+		fail("zero active buckets")
+	}
+	var missingShapes []string
+	if shapeCharged == 0 {
+		missingShapes = append(missingShapes, "shape_charged_accounting")
+	}
+	if shapeReturn == 0 {
+		missingShapes = append(missingShapes, "shape_return_heavy")
+	}
+	if len(missingShapes) > 0 {
+		if !windowValid || endUTC.Sub(startUTC) < QuietWindowCap {
+			fail("missing live-gate shape: " + strings.Join(missingShapes, ","))
+		} else {
+			notObserved = missingShapes
+			if !in.NotObservedRecorded {
+				fail("missing not observed record for " + strings.Join(missingShapes, ","))
+			}
+		}
+	}
+	return done()
+}
