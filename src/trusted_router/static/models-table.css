@@ -256,10 +256,12 @@ html:has(.tbar--catalog){scroll-padding-top:0}
 }
 
 /* Pinned routes: "from $0.633" stays on one line (narrow phones put "from" above the price).
-   On tablets the route's model list gives the model name room beside its three prices. */
+   On tablets the route's model list gives the model name room beside its three prices.
+   On tight desktops (901-1279px) the table has no spare width, so "from" also goes above the
+   price there: a route price such as "from $0.0106" would otherwise push the table past the page. */
 .models-pinned-row .models-price{white-space:nowrap}
 
-@media (max-width:520px){.models-pinned-row .models-price small{display:block;margin:0 0 2px}}
+@media (max-width:520px),(min-width:901px) and (max-width:1279px){.models-pinned-row .models-price small{display:block;margin:0 0 2px}}
 
 @media (min-width:740px) and (max-width:900px){
   .models-pinned-row .models-routes-table tbody>tr{grid-template-columns:2fr repeat(3,minmax(0,1fr))}
