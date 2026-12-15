@@ -39,7 +39,7 @@ STALE_AFTER_SECONDS = 5 * 60
 HELD_AFTER_SECONDS = 30 * 60
 RETRY_AFTER_SECONDS = 5 * 60
 # A settle whose charge is not booked yet is read again after this, with no
-# attempt spent; the stale alert tells one that never is.
+# attempt spent; the held alert tells one that never is.
 UNBOOKED_RETRY_AFTER_SECONDS = 60
 TRANSIENT_FAILURE_ALERT_THRESHOLD = 3
 TRANSIENT_FAILURE_REMINDER_INTERVAL = 20
@@ -219,11 +219,15 @@ def _age_seconds(value: str | None) -> float | None:
 def _alert_reconcile(authorization_id: str, workspace_id: str) -> None:
     # A stop condition for an operator (docs/runbooks/auto-refill-reconciliation.md):
     # the drain keeps the check and retries it, but no retry can resolve it.
+    # Fingerprinted per workspace: each workspace is reconciled on its own, and
+    # Sentry's per-fingerprint event cap (sentry_config.SentryFloodgateConfig)
+    # must not let one workspace's repeats, one per retry, hide another's
+    # first alert.
     ops_alert(
         "ALERT auto-refill outbox reconcile required "
         f"authorization_id={authorization_id} workspace_id={workspace_id}; "
         "see docs/runbooks/auto-refill-reconciliation.md",
-        fingerprint=["auto-refill-outbox", "reconcile"],
+        fingerprint=["auto-refill-outbox", "reconcile", workspace_id],
         tags={"authorization_id": authorization_id, "workspace_id": workspace_id},
     )
 

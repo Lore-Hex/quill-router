@@ -1532,6 +1532,30 @@ def test_reconcile_required_alerts_at_once(
     assert queued["auto_refill_status"] == "pending"
 
 
+def test_one_workspaces_reconcile_alerts_do_not_hide_another(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trusted_router.sentry_config import SentryFloodgateConfig, _SentryFloodgate
+
+    # Sentry's per-process cap admits a few events per fingerprint an hour.
+    # One workspace's alert repeats on every retry; another workspace's first
+    # alert must still be admitted.
+    gate = _SentryFloodgate(SentryFloodgateConfig(), clock=lambda: 0.0)
+    admitted: list[tuple[str, bool]] = []
+
+    def capture(message: str, **kwargs: Any) -> None:
+        workspace = message.split("workspace_id=")[1].split(";")[0]
+        admitted.append((workspace, gate.allow({"fingerprint": kwargs["fingerprint"]})))
+
+    monkeypatch.setattr(auto_refill_drain_mod, "ops_alert", capture)
+    for _retry in range(SentryFloodgateConfig().max_events_per_fingerprint + 1):
+        auto_refill_drain_mod._alert_reconcile("gwa-reconcile-a", "ws-reconcile-a")
+    auto_refill_drain_mod._alert_reconcile("gwa-reconcile-b", "ws-reconcile-b")
+
+    assert admitted[-1] == ("ws-reconcile-b", True)
+    assert [ok for workspace, ok in admitted if workspace == "ws-reconcile-a"][-1] is False
+
+
 def test_auto_refill_freshness_minima_are_chronological_across_formats(
     fake_store: tuple[Any, Any],
 ) -> None:
