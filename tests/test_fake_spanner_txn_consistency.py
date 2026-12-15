@@ -16,6 +16,10 @@ credit-shard stress flake under coverage on CI.
 
 from __future__ import annotations
 
+from typing import Any
+
+import pytest
+
 from tests.fakes.spanner import make_fake_store
 
 _DONOR_TRANSFER_SQL = (
@@ -645,3 +649,54 @@ def test_commit_observer_capture_runs_at_boundary_and_isolates_events() -> None:
     with pytest.raises(ValueError, match="phase"):
         with db.on_transaction_run(lambda *_a: None, phase="unknown"):  # type: ignore[arg-type]
             pass
+
+
+def test_capture_phase_depth_tracks_nested_capture_entries() -> None:
+    """capture_phase_depth distinguishes outermost capture hooks (1) from nested runs started inside them (>=2)."""
+    from contextlib import contextmanager
+
+    from tests.fakes.spanner import FakeSpannerDatabase
+
+    db = FakeSpannerDatabase()
+    assert db.capture_phase_depth() == 0
+    seen: list[tuple[str, int]] = []
+    fired = [False]
+
+    @contextmanager
+    def _cap_outer(_rid: object, _fn: Any, _tag: str | None) -> Any:
+        seen.append(("cap1", db.capture_phase_depth()))
+        if not fired[0]:
+            fired[0] = True
+            db.run_in_transaction(lambda _tx: seen.append(("nested_fn", db.capture_phase_depth())))
+            with db.batch():
+                seen.append(("nested_batch", db.capture_phase_depth()))
+        yield
+
+    def _resolver(_fn: Any, _tag: str | None) -> str | None:
+        seen.append(("resolver", db.capture_phase_depth()))
+        return None
+
+    with (
+        db.on_transaction_run(_cap_outer, phase="capture"),
+        db.on_transaction_run(lambda _rid, _fn, _tag: seen.append(("cap2", db.capture_phase_depth())), phase="capture"),
+        db.on_transaction_run(lambda _rid, _fn, _tag: seen.append(("run", db.capture_phase_depth()))),
+        db.transaction_owners(_resolver),
+    ):
+        db.run_in_transaction(lambda _tx: seen.append(("outer_fn", db.capture_phase_depth())))
+    assert db.capture_phase_depth() == 0
+    assert seen == [
+        ("cap1", 1),
+        ("cap1", 2), ("cap2", 2), ("run", 1), ("resolver", 1), ("nested_fn", 1),
+        ("cap1", 2), ("cap2", 2), ("run", 1), ("nested_batch", 1),
+        ("cap2", 1), ("run", 0), ("resolver", 0), ("outer_fn", 0),
+    ], seen
+
+    # Depth is restored if a capture hook raises.
+    def _boom(_rid: object, _fn: Any, _tag: str | None) -> None:
+        assert db.capture_phase_depth() == 1
+        raise RuntimeError("capture boom")
+
+    with db.on_transaction_run(_boom, phase="capture"):
+        with pytest.raises(RuntimeError, match="capture boom"):
+            db.run_in_transaction(lambda _tx: None)
+    assert db.capture_phase_depth() == 0

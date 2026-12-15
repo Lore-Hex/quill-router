@@ -17,9 +17,11 @@ Regenerate after an intentional, reviewed change:
 from __future__ import annotations
 
 import argparse
+import ast
 import asyncio
 import base64
 import datetime as dt
+import dis
 import functools
 import hashlib
 import inspect
@@ -37,8 +39,9 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from types import CodeType, FrameType, SimpleNamespace
+from types import CodeType, FrameType, MethodType, SimpleNamespace
 from typing import Any, Generic, Literal, TypeVar
+from unittest.mock import NonCallableMock
 
 import httpx
 from fastapi import HTTPException
@@ -46,6 +49,7 @@ from google.api_core.exceptions import ServiceUnavailable
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import Request
 
+from tests.fakes import spanner as fake_spanner
 from tests.fakes.spanner import (
     FakeAlreadyExists,
     FakeCommit,
@@ -619,17 +623,42 @@ def _verify_retention_timestamps(
                     commit.op_now, commit.op_clock_window[0], commit.op_clock_window[1],
                     context=(case_id, f"{commit.op_kind}_finalize", "now"),
                 )
+            if commit.done_outbox and commit.owner not in _RETENTION_DONE_OUTBOX_OWNERS:
+                raise AssertionError((case_id, "unexpected owner wrote done_outbox", commit.owner, commit.seq))
+            if commit.owner not in _RETENTION_RES_ID_MUTABLE_OWNERS:
+                for ob_k, post_r in commit.outbox_post.items():
+                    pre_r = commit.outbox_pre.get(ob_k)
+                    if pre_r is not None:
+                        assert _strict_same(pre_r.get("reservation_id"), post_r.get("reservation_id")), (
+                            case_id, "outbox", ob_k, commit.owner, "reservation_id changed",
+                            pre_r.get("reservation_id"), post_r.get("reservation_id"),
+                        )
+            for r_k, post_res in commit.res_post.items():
+                pre_res = commit.res_pre.get(r_k)
+                if pre_res is not None:
+                    assert _strict_same(pre_res.get("authorization_id"), post_res.get("authorization_id")), (
+                        case_id, "reservation", r_k, commit.owner, "authorization_id changed",
+                        pre_res.get("authorization_id"), post_res.get("authorization_id"),
+                    )
             done_ts_by_auth: dict[str, set[str]] = {}
             done_ts_by_res: dict[str, set[str]] = {}
             done_aids_by_res: dict[str, set[str]] = {}
-            done_res_unresolved_by_row: dict[str, set[str]] = {}
             for (aid, ik), d_ta in commit.done_outbox.items():
-                ob_row = commit.outbox_post.get((aid, ik))
-                if ob_row is None:
-                    ob_row = commit.outbox_pre.get((aid, ik))
-                ob_rid = ob_row.get("reservation_id") if ob_row is not None else None
-                if ob_rid:
-                    done_aids_by_res.setdefault(str(ob_rid), set()).add(aid)
+                pre_row = commit.outbox_pre.get((aid, ik))
+                post_row = commit.outbox_post.get((aid, ik))
+                if pre_row is not None:
+                    assert pre_row.get("status") == "pending", (
+                        case_id, "outbox", (aid, ik), commit.owner, "non-pending row marked done", pre_row.get("status"),
+                    )
+                    ob_rid = pre_row.get("reservation_id")
+                elif commit.owner == "typed_finalize" and post_row is not None:
+                    # One-commit typed_finalize inserts a resolved row with no pre-update row.
+                    ob_rid = post_row.get("reservation_id")
+                else:
+                    # Standalone outbox_mark and leased_finalize only update an existing row.
+                    ob_rid = None
+                if type(ob_rid) is str and ob_rid:
+                    done_aids_by_res.setdefault(ob_rid, set()).add(aid)
                 if d_ta is None:
                     continue
                 ctx_d = (case_id, aid, ik, "outbox terminal_at")
@@ -638,49 +667,79 @@ def _verify_retention_timestamps(
                 else:
                     _parse_utc_iso(d_ta, context=ctx_d)
                 done_ts_by_auth.setdefault(aid, set()).add(d_ta)
-                if ob_row is not None:
-                    if ob_rid:
-                        done_ts_by_res.setdefault(str(ob_rid), set()).add(d_ta)
-                else:
-                    done_res_unresolved_by_row.setdefault(aid, set()).add(d_ta)
-            reservations = getattr(db, "reservations", None)
+                if type(ob_rid) is str and ob_rid:
+                    done_ts_by_res.setdefault(ob_rid, set()).add(d_ta)
             ret_entries: list[tuple[str, str, tuple[Any, Any, bool, bool], set[str]]] = []
             if is_unrelated:
                 for aid_k in sorted(commit.auth_changes):
                     ret_entries.append(("authorization", aid_k, commit.auth_changes[aid_k], done_ts_by_auth.get(aid_k, set())))
                 for rid_k in sorted(commit.res_changes):
-                    res_done_ts = set(done_ts_by_res.get(rid_k, ()))
-                    if not res_done_ts and done_res_unresolved_by_row:
-                        res_aid = commit.res_post.get(rid_k, {}).get("authorization_id")
-                        if res_aid is None and isinstance(reservations, Mapping):
-                            res_aid = reservations.get(rid_k, {}).get("authorization_id")
-                        if res_aid is not None:
-                            res_done_ts = set(done_res_unresolved_by_row.get(str(res_aid), ()))
-                    ret_entries.append(("reservation", rid_k, commit.res_changes[rid_k], res_done_ts))
+                    ret_entries.append(("reservation", rid_k, commit.res_changes[rid_k], set(done_ts_by_res.get(rid_k, ()))))
             else:
                 target_done_ts = done_ts_by_auth.get(auth_id, set()) if auth_id is not None else set()
                 if auth_id is not None and auth_id in commit.auth_changes:
                     ret_entries.append(("authorization", auth_id, commit.auth_changes[auth_id], target_done_ts))
                 if res_id is not None and res_id in commit.res_changes:
-                    target_res_done_ts = set(done_ts_by_res.get(res_id, ()))
-                    if not target_res_done_ts and auth_id is not None and auth_id in done_res_unresolved_by_row:
-                        target_res_done_ts = set(done_res_unresolved_by_row[auth_id])
-                    ret_entries.append(("reservation", res_id, commit.res_changes[res_id], target_res_done_ts))
+                    ret_entries.append(("reservation", res_id, commit.res_changes[res_id], set(done_ts_by_res.get(res_id, ()))))
+            defer_auths: set[str] = set()
+            defer_res: set[str] = set()
+            if commit.owner == "outbox_park":
+                for ob_k, post_r in commit.outbox_post.items():
+                    pre_r = commit.outbox_pre.get(ob_k)
+                    if pre_r is not None and pre_r.get("status") == "pending" and post_r.get("status") == "pending":
+                        defer_auths.add(ob_k[0])
+                        pre_rid = pre_r.get("reservation_id")
+                        if type(pre_rid) is str and pre_rid and _strict_same(pre_rid, post_r.get("reservation_id")):
+                            defer_res.add(pre_rid)
+            elif commit.owner in _HANDLER_ENQUEUE_OWNERS:
+                for ob_k, post_r in commit.outbox_post.items():
+                    if ob_k not in commit.outbox_pre and post_r.get("status") in _OUTBOX_GUARD_STATUSES:
+                        defer_auths.add(ob_k[0])
+            elif commit.owner == "outbox_enqueue":
+                for ob_k, post_r in commit.outbox_post.items():
+                    pre_r = commit.outbox_pre.get(ob_k)
+                    if (pre_r is None or pre_r.get("status") == "pending") and post_r.get("status") in _OUTBOX_GUARD_STATUSES:
+                        defer_auths.add(ob_k[0])
+                        post_rid = post_r.get("reservation_id")
+                        if type(post_rid) is str and post_rid:
+                            defer_res.add(post_rid)
+            elif commit.owner == "outbox_mark":
+                for ob_k, post_r in commit.outbox_post.items():
+                    pre_r = commit.outbox_pre.get(ob_k)
+                    if (
+                        ob_k not in commit.done_outbox
+                        and pre_r is not None
+                        and pre_r.get("status") == "pending"
+                        and post_r.get("status") in _OUTBOX_GUARD_STATUSES
+                    ):
+                        defer_auths.add(ob_k[0])
+                        pre_rid = pre_r.get("reservation_id")
+                        if type(pre_rid) is str and pre_rid and _strict_same(pre_rid, post_r.get("reservation_id")):
+                            defer_res.add(pre_rid)
             for label, row_id, (pre_ta, post_ta, post_settled, guarded_after), done_ts_set in ret_entries:
                 if not post_settled:
                     assert post_ta is None, (case_id, label, "unsettled row has terminal_at", post_ta)
                 elif pre_ta is not None:
                     if post_ta is None:
-                        if label == "reservation":
-                            ref_done_aids = done_aids_by_res.get(row_id)
-                            if commit.owner == "outbox_mark" and ref_done_aids:
-                                can_clear = any(aid in commit.done_outbox_guarded_auths for aid in ref_done_aids)
-                            else:
-                                can_clear = guarded_after or (row_id in commit.res_ref_guarded)
+                        ref_done_aids = done_aids_by_res.get(row_id) if label == "reservation" else None
+                        done_guarded = (
+                            bool(ref_done_aids and any(aid in commit.done_outbox_guarded_auths for aid in ref_done_aids))
+                            if label == "reservation"
+                            else row_id in commit.done_outbox_guarded_auths
+                        )
+                        if commit.owner == "outbox_mark":
+                            can_clear = done_guarded or (row_id in (defer_res if label == "reservation" else defer_auths))
+                        elif commit.owner in _RETENTION_DEFER_OUTBOX_OWNERS:
+                            can_clear = row_id in (defer_res if label == "reservation" else defer_auths)
+                        elif commit.owner == "leased_finalize":
+                            can_clear = done_guarded
+                        elif commit.owner == "typed_finalize":
+                            can_clear = done_guarded if commit.done_outbox else guarded_after
                         else:
-                            can_clear = guarded_after
+                            can_clear = False
                         assert can_clear, (
-                            case_id, label, "preexisting terminal_at cleared without outstanding sibling", pre_ta,
+                            case_id, label, "preexisting terminal_at cleared without outstanding sibling",
+                            pre_ta, commit.owner,
                         )
                     else:
                         assert _strict_same(post_ta, pre_ta), (
@@ -699,6 +758,16 @@ def _verify_retention_timestamps(
                             post_ta, sorted(done_ts_set),
                         )
                     else:
+                        has_legacy_auth = any(ek == "gateway_authorization" for ek, _ in commit.entity_post)
+                        can_op_arm = commit.owner in _RETENTION_OP_CLOCK_ARM_OWNERS and not (
+                            commit.owner == "typed_finalize" and commit.done_outbox and not has_legacy_auth
+                        )
+                        if not can_op_arm:
+                            raise AssertionError((
+                                case_id, label, row_id, commit.owner,
+                                "armed unreferenced retention terminal_at on non-arming or outbox-bound owner",
+                                post_ta,
+                            ))
                         _verify_commit_op_timestamp(
                             post_ta, commit, commit_before=commit_before, commit_after=commit_after,
                             context=(case_id, label, row_id, "terminal_at"),
@@ -3073,6 +3142,77 @@ def _verify_auth_res_transitions(
         )
 
 
+def _verify_outbox_row_transition(
+    commit: _ObservedCommit,
+    ob_k: tuple[str, str],
+    pre_row: Mapping[str, Any] | None,
+    post_row: Mapping[str, Any] | None,
+    *,
+    ctx: tuple[Any, ...],
+) -> None:
+    if pre_row is None and post_row is not None:
+        if commit.owner not in _OUTBOX_INSERT_OWNERS:
+            raise AssertionError((*ctx, "unexpected insert on update-only outbox owner"))
+        if commit.owner == "typed_finalize" and post_row.get("status") != "done":
+            raise AssertionError((*ctx, "typed_finalize inserted non-done outbox row", post_row.get("status")))
+        return
+    if pre_row is None or post_row is None:
+        return
+    if commit.owner == "outbox_claim":
+        _assert_only_allowed_row_changes(pre_row, post_row, _OUTBOX_CLAIM_COLS, context=ctx)
+        assert pre_row.get("status") == "pending" and post_row.get("status") == "pending", (
+            *ctx, pre_row.get("status"), post_row.get("status"),
+        )
+        if commit.claim_args is not None:
+            assert commit.claim_args[:2] == ob_k, (*ctx, commit.claim_args)
+            assert _strict_same(post_row.get("lease_owner"), commit.claim_args[2]), (
+                *ctx, "lease_owner mismatch", commit.claim_args[2], post_row.get("lease_owner"),
+            )
+            assert _strict_same(post_row.get("leased_until"), commit.claim_args[3]), (
+                *ctx, "leased_until mismatch", commit.claim_args[3], post_row.get("leased_until"),
+            )
+    elif commit.owner == "outbox_release_claim":
+        _assert_only_allowed_row_changes(pre_row, post_row, _OUTBOX_CLAIM_COLS, context=ctx)
+        assert post_row.get("lease_owner") is None and post_row.get("leased_until") is None, ctx
+    elif commit.owner == "outbox_attach_refill":
+        _assert_only_allowed_row_changes(pre_row, post_row, _AUTO_REFILL_OUTBOX_COLS, context=ctx)
+    elif commit.owner == "outbox_park":
+        _assert_only_allowed_row_changes(pre_row, post_row, _OUTBOX_PARK_COLS, context=ctx)
+        assert pre_row.get("status") == "pending" and post_row.get("status") == "pending", (
+            *ctx, pre_row.get("status"), post_row.get("status"),
+        )
+    elif commit.owner == "outbox_mark":
+        assert pre_row.get("status") == "pending", (*ctx, "non-pending row marked", pre_row.get("status"))
+        if post_row.get("status") == "done":
+            _assert_only_allowed_row_changes(pre_row, post_row, _OUTBOX_DONE_COLS, context=ctx)
+            expected_attempts = int(pre_row.get("attempts") or 0) + 1
+            assert post_row.get("attempts") == expected_attempts, (
+                *ctx, "attempts mismatch", expected_attempts, post_row.get("attempts"),
+            )
+        else:
+            _assert_only_allowed_row_changes(
+                pre_row, post_row, _OUTBOX_DONE_COLS - {"settle_body"}, context=ctx,
+            )
+    elif commit.owner in ("outbox_claim_refill", "outbox_resolve_refill"):
+        _assert_only_allowed_row_changes(
+            pre_row, post_row, _AUTO_REFILL_OUTBOX_COLS | {"updated_at"}, context=ctx,
+        )
+    elif commit.owner in _FINALIZER_OWNERS and post_row.get("status") == "done":
+        _assert_only_allowed_row_changes(pre_row, post_row, _OUTBOX_DONE_COLS, context=ctx)
+    elif commit.owner in _HANDLER_ENQUEUE_OWNERS or commit.owner == "outbox_enqueue":
+        _assert_only_allowed_row_changes(
+            pre_row, post_row,
+            frozenset({"actual_cost_micro", "selected_endpoint_id", "model_id", "selected_usage_type",
+                       "settle_body", "updated_at", "next_attempt_at", "status", "attempts",
+                       "last_error", "terminal_at", "snapshot_hash", "payload_hash"})
+            | _AUTO_REFILL_OUTBOX_COLS,
+            context=ctx,
+        )
+    else:
+        raise AssertionError((*ctx, "unexpected owner wrote outbox row"))
+    _verify_outbox_row_clocks(commit, post_row, ctx=ctx)
+
+
 def _verify_outbox_transitions(
     commits: Sequence[_ObservedCommit],
     *,
@@ -3086,16 +3226,14 @@ def _verify_outbox_transitions(
     scope: _TargetScope | None = None,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], list[dict[str, Any]]]:
     """Verify per-commit owned outbox transitions and capture overwritten and sibling rows."""
-    if auth_id is None:
-        return None, [], []
     resolved_scope = _ensure_target_scope(scope, auth_id, res_id)
-    target_key = (auth_id, kind)
+    target_key = (auth_id, kind) if auth_id is not None else None
     raw_enqueued: list[dict[str, Any]] = []
     target_writes: list[tuple[int, _ObservedCommit, Mapping[str, Any] | None, Mapping[str, Any] | None]] = []
     sibling_changes: list[dict[str, Any]] = []
     tracked_outbox: dict[tuple[str, str], dict[str, Any]] | None = (
         {ob_k: dict(row) for ob_k, row in pre_outbox_rows.items() if ob_k[0] == auth_id}
-        if pre_outbox_rows is not None
+        if auth_id is not None and pre_outbox_rows is not None
         else None
     )
     for commit in commits:
@@ -3114,23 +3252,26 @@ def _verify_outbox_transitions(
                     tracked_outbox[ob_k] = dict(post_t)
                 else:
                     tracked_outbox.pop(ob_k, None)
-        if target_key in commit.outbox_pre or target_key in commit.outbox_post:
+        if target_key is not None and (target_key in commit.outbox_pre or target_key in commit.outbox_post):
             target_writes.append((
                 len(target_writes), commit, commit.outbox_pre.get(target_key), commit.outbox_post.get(target_key),
             ))
         if commit.owner is None and not commit.independent:
-            assert not any(ob_k[0] == auth_id for ob_k in set(commit.outbox_pre) | set(commit.outbox_post)), (
-                case_id, "unrecognized transaction wrote target outbox row", commit.seq,
-            )
+            if auth_id is not None:
+                assert not any(ob_k[0] == auth_id for ob_k in set(commit.outbox_pre) | set(commit.outbox_post)), (
+                    case_id, "unrecognized transaction wrote target outbox row", commit.seq,
+                )
             continue
         if commit.independent:
             continue
         if _is_unrelated_commit(commit, resolved_scope):
-            for ob_k, post_u in sorted(commit.outbox_post.items()):
-                if ob_k in commit.outbox_pre:
-                    _verify_outbox_row_clocks(
-                        commit, post_u, ctx=(case_id, "outbox", ob_k, commit.owner, commit.seq),
-                    )
+            for ob_k in sorted(set(commit.outbox_pre) | set(commit.outbox_post)):
+                _verify_outbox_row_transition(
+                    commit, ob_k, commit.outbox_pre.get(ob_k), commit.outbox_post.get(ob_k),
+                    ctx=(case_id, "outbox", ob_k, commit.owner, commit.seq),
+                )
+            continue
+        if auth_id is None:
             continue
         for ob_k in sorted(set(commit.outbox_pre) | set(commit.outbox_post)):
             if ob_k[0] != auth_id:
@@ -3152,59 +3293,12 @@ def _verify_outbox_transitions(
             if pre_row is None and post_row is not None and commit.owner in _HANDLER_ENQUEUE_OWNERS and ob_k == target_key:
                 raw_enqueued.append(dict(post_row))
                 continue
-            if pre_row is None or post_row is None:
-                continue
-            ctx = (case_id, "outbox", ob_k, commit.owner, commit.seq)
-            if commit.owner == "outbox_claim":
-                _assert_only_allowed_row_changes(pre_row, post_row, _OUTBOX_CLAIM_COLS, context=ctx)
-                assert pre_row.get("status") == "pending" and post_row.get("status") == "pending", (
-                    *ctx, pre_row.get("status"), post_row.get("status"),
-                )
-                if commit.claim_args is not None:
-                    assert commit.claim_args[:2] == ob_k, (*ctx, commit.claim_args)
-                    assert _strict_same(post_row.get("lease_owner"), commit.claim_args[2]), (
-                        *ctx, "lease_owner mismatch", commit.claim_args[2], post_row.get("lease_owner"),
-                    )
-                    assert _strict_same(post_row.get("leased_until"), commit.claim_args[3]), (
-                        *ctx, "leased_until mismatch", commit.claim_args[3], post_row.get("leased_until"),
-                    )
-            elif commit.owner == "outbox_release_claim":
-                _assert_only_allowed_row_changes(pre_row, post_row, _OUTBOX_CLAIM_COLS, context=ctx)
-                assert post_row.get("lease_owner") is None and post_row.get("leased_until") is None, ctx
-            elif commit.owner == "outbox_attach_refill":
-                _assert_only_allowed_row_changes(pre_row, post_row, _AUTO_REFILL_OUTBOX_COLS, context=ctx)
-            elif commit.owner == "outbox_park":
-                _assert_only_allowed_row_changes(pre_row, post_row, _OUTBOX_PARK_COLS, context=ctx)
-                assert post_row.get("status") == "pending", (*ctx, post_row.get("status"))
-            elif commit.owner == "outbox_mark":
-                if post_row.get("status") == "done":
-                    _assert_only_allowed_row_changes(pre_row, post_row, _OUTBOX_DONE_COLS, context=ctx)
-                    expected_attempts = int(pre_row.get("attempts") or 0) + 1
-                    assert post_row.get("attempts") == expected_attempts, (
-                        *ctx, "attempts mismatch", expected_attempts, post_row.get("attempts"),
-                    )
-                else:
-                    _assert_only_allowed_row_changes(
-                        pre_row, post_row, _OUTBOX_DONE_COLS - {"settle_body"}, context=ctx,
-                    )
-            elif commit.owner in ("outbox_claim_refill", "outbox_resolve_refill"):
-                _assert_only_allowed_row_changes(
-                    pre_row, post_row, _AUTO_REFILL_OUTBOX_COLS | {"updated_at"}, context=ctx,
-                )
-            elif commit.owner in _FINALIZER_OWNERS and post_row.get("status") == "done":
-                _assert_only_allowed_row_changes(pre_row, post_row, _OUTBOX_DONE_COLS, context=ctx)
-            elif commit.owner in _HANDLER_ENQUEUE_OWNERS or commit.owner == "outbox_enqueue":
-                _assert_only_allowed_row_changes(
-                    pre_row, post_row,
-                    frozenset({"actual_cost_micro", "selected_endpoint_id", "model_id", "selected_usage_type",
-                               "settle_body", "updated_at", "next_attempt_at", "status", "attempts",
-                               "last_error", "terminal_at", "snapshot_hash", "payload_hash"})
-                    | _AUTO_REFILL_OUTBOX_COLS,
-                    context=ctx,
-                )
-            else:
-                raise AssertionError((*ctx, "unexpected owner wrote outbox row"))
-            _verify_outbox_row_clocks(commit, post_row, ctx=ctx)
+            _verify_outbox_row_transition(
+                commit, ob_k, pre_row, post_row,
+                ctx=(case_id, "outbox", ob_k, commit.owner, commit.seq),
+            )
+    if auth_id is None:
+        return None, [], []
     if tracked_outbox is not None and db is not None and hasattr(db, "settle_outbox"):
         cur_outbox = {ob_k: row for ob_k, row in db.settle_outbox.items() if ob_k[0] == auth_id}
         assert set(cur_outbox) == set(tracked_outbox), (
@@ -3552,6 +3646,12 @@ _SLOT_RELEASE_SCOPE: _LocalScope[_ScopedClaim | None] = _LocalScope("async_v1_sl
 _USER_MODEL_SLOT_RELEASE_OWNER = "user_model_slot_release"
 _HANDLER_ENQUEUE_TAGS: frozenset[str] = frozenset({"tr_async_settle_enqueue", "tr_async_refund_enqueue"})
 _HANDLER_ENQUEUE_OWNERS: frozenset[str] = _HANDLER_ENQUEUE_TAGS | {"async_settle_enqueue"}
+_RETENTION_DEFER_OUTBOX_OWNERS: frozenset[str] = frozenset({"outbox_enqueue", "outbox_park"}) | _HANDLER_ENQUEUE_OWNERS
+_RETENTION_DONE_OUTBOX_OWNERS: frozenset[str] = frozenset({"outbox_mark", "typed_finalize", "leased_finalize"})
+_RETENTION_OP_CLOCK_ARM_OWNERS: frozenset[str] = frozenset({"typed_finalize", "reap_finalize", "settle_atomic"})
+_RETENTION_RES_ID_MUTABLE_OWNERS: frozenset[str] = frozenset({"outbox_enqueue"})
+_OUTBOX_INSERT_OWNERS: frozenset[str] = _HANDLER_ENQUEUE_OWNERS | frozenset({"outbox_enqueue", "typed_finalize"})
+_OUTBOX_GUARD_STATUSES: frozenset[str] = frozenset(storage_gcp_settle_outbox.GUARD_STATUSES)
 _FINALIZER_OWNERS: frozenset[str] = frozenset({
     "typed_finalize", "leased_finalize", "reap_finalize", "settle_atomic",
 })
@@ -3591,7 +3691,9 @@ _WORKER_ENTRY_POINTS: tuple[tuple[Any, str], ...] = (
 
 
 def _nested_code(fn: Any, *names: str) -> CodeType:
-    code = inspect.unwrap(fn).__code__
+    code = getattr(_unwrap_callable(fn), "__code__", None)
+    if not isinstance(code, CodeType):
+        raise AssertionError(f"no code object for {fn!r}")
     for name in names:
         matched = next((const for const in code.co_consts if isinstance(const, CodeType) and const.co_name == name), None)
         if matched is None:
@@ -3600,19 +3702,220 @@ def _nested_code(fn: Any, *names: str) -> CodeType:
     return code
 
 
-def _wrapper_codes(fn: Any, *, stop_files: frozenset[str | None]) -> frozenset[CodeType]:
-    codes: set[CodeType] = set()
-    cur: Any = fn
+def _unwrap_callable(obj: Any) -> Any:
+    cur = obj
     seen: set[int] = set()
     while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
-        code = getattr(cur, "__code__", None)
-        if isinstance(code, CodeType):
-            if code.co_filename in stop_files:
-                break
-            codes.add(code)
-        cur = getattr(cur, "__wrapped__", None)
+        if isinstance(cur, functools.partial):
+            cur = cur.func
+            continue
+        if isinstance(cur, MethodType):
+            cur = cur.__func__
+            continue
+        if isinstance(cur, NonCallableMock) and cur._mock_wraps is not None:
+            cur = cur._mock_wraps
+            continue
+        wrapped = getattr(cur, "__wrapped__", None)
+        if wrapped is not None:
+            cur = wrapped
+            continue
+        break
+    return cur
+
+
+def _matches_retry_callback(fn: Any, rolled_back: Any) -> bool:
+    if fn is rolled_back or _unwrap_callable(fn) is _unwrap_callable(rolled_back):
+        return True
+    stack: list[tuple[Any, int]] = [(fn, 0)]
+    seen: set[int] = set()
+    while stack and len(seen) < 64:
+        cur, depth = stack.pop()
+        if cur is rolled_back:
+            return True
+        if cur is None or depth >= 16 or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        nxt = depth + 1
+        if isinstance(cur, functools.partial):
+            stack.append((cur.func, nxt))
+            for arg in cur.args:
+                stack.append((arg, nxt))
+            for val in cur.keywords.values():
+                stack.append((val, nxt))
+        elif isinstance(cur, MethodType):
+            stack.append((cur.__func__, nxt))
+        elif isinstance(cur, NonCallableMock):
+            if cur._mock_wraps is not None:
+                stack.append((cur._mock_wraps, nxt))
+        else:
+            wrapped = getattr(cur, "__wrapped__", None)
+            if wrapped is not None:
+                stack.append((wrapped, nxt))
+            closure = getattr(cur, "__closure__", None)
+            if isinstance(closure, tuple):
+                for cell in closure:
+                    try:
+                        stack.append((cell.cell_contents, nxt))
+                    except ValueError:
+                        pass
+    return False
+
+
+_CallSpan = tuple[int | None, int | None, int | None, int | None]
+
+
+@functools.lru_cache(maxsize=64)
+def _resolved_filename(filename: str) -> str | None:
+    if not filename or (filename.startswith("<") and filename.endswith(">")):
+        return None
+    try:
+        return str(Path(filename).resolve())
+    except OSError:
+        return None
+
+
+@functools.lru_cache(maxsize=16)
+def _file_call_spans(resolved_path: str) -> dict[str, frozenset[_CallSpan]]:
+    try:
+        source = Path(resolved_path).read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=resolved_path)
+    except (OSError, SyntaxError):
+        return {}
+    grouped: dict[str, set[_CallSpan]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            callee = node.func
+            if isinstance(callee, ast.Name):
+                name = callee.id
+            elif isinstance(callee, ast.Attribute):
+                name = callee.attr
+            else:
+                continue
+            grouped.setdefault(name, set()).add((node.lineno, node.end_lineno, node.col_offset, node.end_col_offset))
+    return {name: frozenset(spans) for name, spans in grouped.items()}
+
+
+@functools.lru_cache(maxsize=128)
+def _code_positions(code: CodeType) -> tuple[_CallSpan, ...]:
+    return tuple(code.co_positions())
+
+
+@functools.lru_cache(maxsize=64)
+def _bytecode_call_targets(code: CodeType) -> dict[int, str | None]:
+    """Map CALL / CALL_FUNCTION_EX (and trailing CACHE) offsets to the loaded callee name."""
+    states: dict[int, list[str | None]] = {}
+    out: dict[int, str | None] = {}
+    stack: list[str | None] = []
+    last_call_name: str | None = None
+    for ins in dis.get_instructions(code, show_caches=True):
+        if ins.opname == "CACHE":
+            if last_call_name is not None:
+                out[ins.offset] = last_call_name
+            continue
+        last_call_name = None
+        if ins.offset in states:
+            stack = list(states[ins.offset])
+        op = ins.opname
+        if op == "CALL":
+            argc = ins.arg or 0
+            fn_idx = len(stack) - argc - 1
+            fn_name = stack[fn_idx] if 0 <= fn_idx < len(stack) else None
+            if fn_name is None and 0 <= fn_idx - 1 < len(stack):
+                fn_name = stack[fn_idx - 1]
+            out[ins.offset] = fn_name
+            last_call_name = fn_name
+        elif op == "CALL_FUNCTION_EX":
+            n_extra = 2 if (ins.arg or 0) & 1 else 1
+            fn_idx = len(stack) - n_extra - 1
+            fn_name = stack[fn_idx] if 0 <= fn_idx < len(stack) else None
+            if fn_name is None and 0 <= fn_idx - 1 < len(stack):
+                fn_name = stack[fn_idx - 1]
+            out[ins.offset] = fn_name
+            last_call_name = fn_name
+        eff = dis.stack_effect(ins.opcode, ins.arg, jump=False)
+        if op.startswith(("POP_JUMP", "JUMP_FORWARD", "FOR_ITER")) and isinstance(ins.argval, int):
+            je = dis.stack_effect(ins.opcode, ins.arg, jump=True)
+            js = stack[: max(0, len(stack) + je)] if je < 0 else stack + [None] * je
+            states.setdefault(ins.argval, js)
+        if eff < 0:
+            del stack[max(0, len(stack) + eff) :]
+        elif eff > 0:
+            if op in ("LOAD_GLOBAL", "LOAD_FAST", "LOAD_FAST_CHECK", "LOAD_DEREF", "LOAD_NAME", "LOAD_CLASSDEREF"):
+                if eff == 2:
+                    stack.extend([None, ins.argval if isinstance(ins.argval, str) else None])
+                else:
+                    stack.append(ins.argval if isinstance(ins.argval, str) else None)
+            elif op == "LOAD_ATTR" and eff == 1:
+                if stack:
+                    stack[-1] = None
+                stack.append(ins.argval if isinstance(ins.argval, str) else None)
+            else:
+                stack.extend([None] * eff)
+        elif op == "LOAD_ATTR" and stack:
+            stack[-1] = ins.argval if isinstance(ins.argval, str) else None
+    return out
+
+
+def _prod_code_set(base: CodeType, *fns: Any) -> frozenset[CodeType]:
+    """Return `base` plus any same-file, same-name replacement code (e.g. in-memory exec mutations)."""
+    codes: set[CodeType] = {base}
+    base_file = _resolved_filename(base.co_filename)
+    for fn in fns:
+        cur = fn if isinstance(fn, CodeType) else getattr(_unwrap_callable(fn), "__code__", None)
+        if isinstance(cur, CodeType) and cur.co_name == base.co_name and _resolved_filename(cur.co_filename) == base_file:
+            codes.add(cur)
     return frozenset(codes)
+
+
+def _is_at_call_site(frame: FrameType, call_name: str, *, base_codes: frozenset[CodeType] | None = None) -> bool:
+    lasti = frame.f_lasti
+    if lasti < 0:
+        return False
+    code = frame.f_code
+    if base_codes is not None and code not in base_codes:
+        return _bytecode_call_targets(code).get(lasti) == call_name
+    resolved = _resolved_filename(code.co_filename)
+    if resolved is None:
+        return False
+    spans = _file_call_spans(resolved).get(call_name)
+    if not spans:
+        return False
+    positions = _code_positions(code)
+    idx = lasti // 2
+    return idx < len(positions) and positions[idx] in spans
+
+
+assert storage_gcp_authorize.__file__ is not None and fake_spanner.__file__ is not None
+_PROD_PACKAGE_PREFIX: str = str(Path(storage_gcp_authorize.__file__).resolve().parent) + os.sep
+_FAKE_SPANNER_FILE: str = str(Path(fake_spanner.__file__).resolve())
+_CHECKER_FILE: str = str(Path(__file__).resolve())
+
+
+def _find_direct_caller(
+    start_frame: FrameType | None,
+    *,
+    allowed_codes: frozenset[CodeType],
+    call_name: str,
+    base_codes: frozenset[CodeType] | None = None,
+    allowed_internal_skips: frozenset[CodeType] = frozenset(),
+) -> FrameType | None:
+    """Walk upward across external wrappers to `allowed_codes` paused at `call_name`."""
+    frame = start_frame
+    while frame is not None:
+        code = frame.f_code
+        if code in allowed_codes:
+            return frame if _is_at_call_site(frame, call_name, base_codes=base_codes) else None
+        if code not in allowed_internal_skips:
+            resolved = _resolved_filename(code.co_filename)
+            if resolved is not None and (
+                resolved.startswith(_PROD_PACKAGE_PREFIX)
+                or resolved == _FAKE_SPANNER_FILE
+                or resolved == _CHECKER_FILE
+            ):
+                return None
+        frame = frame.f_back
+    return None
 
 
 def _is_claimed_row(row: Any) -> bool:
@@ -4077,7 +4380,6 @@ class _ObservedCommit:
     independent: bool = False
     done_outbox: dict[tuple[str, str], Any] = field(default_factory=dict)
     done_outbox_guarded_auths: frozenset[str] = frozenset()
-    res_ref_guarded: frozenset[str] = frozenset()
     outbox_pre: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     outbox_post: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     done_iso_window: tuple[str, str] | None = None
@@ -4381,6 +4683,7 @@ _FINISH_HERE_CODE: CodeType = _nested_code(handler._handle, "finish_here")
 _INNER_HANDLE_CODE: CodeType = inspect.unwrap(handler._handle).__code__
 _HANDLE_CODE: CodeType = inspect.unwrap(handler.handle).__code__
 _RETRY_TXN_CODE: CodeType = inspect.unwrap(storage_gcp_io.run_in_transaction_with_retry).__code__
+_ROLLBACK_TXN_CODE: CodeType = _nested_code(storage_gcp_io._rollback_on_api_error, "rolled_back")
 _FAKE_RUN_TXN_CODE: CodeType = inspect.unwrap(FakeSpannerDatabase.run_in_transaction).__code__
 _FAKE_BATCH_ENTER_CODE: CodeType = inspect.unwrap(_FakeBatch.__enter__).__code__
 
@@ -4452,25 +4755,28 @@ def _observe_money_bookings(
     def _find_retry_invocation(caller_frame: FrameType | None, fn: Any) -> _RetryInvocation | None:
         if fn is None or target_db is None:
             return None
-        cur_retry = getattr(inspect.unwrap(storage_gcp_io.run_in_transaction_with_retry), "__code__", None)
-        retry_codes = frozenset({_RETRY_TXN_CODE, cur_retry}) if isinstance(cur_retry, CodeType) else frozenset({_RETRY_TXN_CODE})
-        cur_fake_run = getattr(inspect.unwrap(type(target_db).run_in_transaction), "__code__", None)
-        fake_run_codes = frozenset({_FAKE_RUN_TXN_CODE, cur_fake_run}) if isinstance(cur_fake_run, CodeType) else frozenset({_FAKE_RUN_TXN_CODE})
-        fn_code = getattr(fn, "__code__", None)
         frame = caller_frame
         seen_run = 0
         while frame is not None:
             code = frame.f_code
-            if code in fake_run_codes and frame.f_locals.get("self") is target_db:
+            if code is _FAKE_RUN_TXN_CODE and frame.f_locals.get("self") is target_db:
                 seen_run += 1
                 if seen_run > 1:
                     return None
             elif code is _FAKE_BATCH_ENTER_CODE and getattr(frame.f_locals.get("self"), "db", None) is target_db:
                 return None
-            elif seen_run == 1 and fn_code is not None and code is fn_code:
+            elif seen_run == 1 and code is _ROLLBACK_TXN_CODE:
                 return None
-            elif seen_run >= 1 and code in retry_codes:
-                if frame.f_locals.get("database") is target_db and frame.f_locals.get("rolled_back_func") is fn:
+            elif seen_run >= 1 and code is _RETRY_TXN_CODE:
+                if not _is_at_call_site(frame, "run_in_transaction"):
+                    return None
+                retry_db = frame.f_locals.get("database")
+                rolled_back = frame.f_locals.get("rolled_back_func")
+                if (
+                    (retry_db is target_db or _unwrap_callable(retry_db) is target_db)
+                    and rolled_back is not None
+                    and _matches_retry_callback(fn, rolled_back)
+                ):
                     attempt = frame.f_locals.get("attempt")
                     attempts = frame.f_locals.get("attempts")
                     retryable = frame.f_locals.get("retryable_errors")
@@ -4480,7 +4786,7 @@ def _observe_money_bookings(
                         and isinstance(retryable, tuple)
                         and all(isinstance(err_t, type) and issubclass(err_t, BaseException) for err_t in retryable)
                     ):
-                        return (fn, attempt, attempts, retryable)
+                        return (rolled_back, attempt, attempts, retryable)
                 return None
             frame = frame.f_back
         return None
@@ -4488,24 +4794,49 @@ def _observe_money_bookings(
     @contextmanager
     def _on_transaction_run(run_id: object, _fn: Any, _transaction_tag: str | None) -> Iterator[None]:
         is_batch = _fn is None and _transaction_tag is None
-        retry_info = None if is_batch else _find_retry_invocation(sys._getframe(1), _fn)
-        ind_claim = _claim_for_run(_INDEPENDENT_TXN, retry_info)
-        enq_claim = _claim_for_run(_ENQUEUE_SCOPE, retry_info)
-        sr_claim = _claim_for_run(_SLOT_RELEASE_SCOPE, retry_info)
-        scope_obj = _TxnRunScope(
-            independent=ind_claim is not None,
-            enqueue_active=enq_claim is not None,
-            explicit_actor=_BOOKING_ACTOR.get(),
-            in_request_handler=_REQUEST_HANDLER.get(),
-            booking_call=_get_tls("booking_call"),
-            mark_iso=_get_tls("mark_iso"),
-            outbox_op_iso=_get_tls("outbox_op_iso"),
-            claim_args=_get_tls("claim_args"),
-            active_op=_get_tls("active_op"),
-            outbox_call=_get_tls("outbox_call"),
-            is_batch=is_batch,
-            slot_release=sr_claim.payload if (sr_claim is not None and is_batch) else None,
+        in_nested_capture = (
+            target_db is not None
+            and hasattr(target_db, "capture_phase_depth")
+            and target_db.capture_phase_depth() > 1
         )
+        if in_nested_capture:
+            retry_info = None
+            ind_claim = None
+            enq_claim = None
+            sr_claim = None
+            scope_obj = _TxnRunScope(
+                independent=False,
+                enqueue_active=False,
+                explicit_actor=None,
+                in_request_handler=False,
+                booking_call=None,
+                mark_iso=None,
+                outbox_op_iso=None,
+                claim_args=None,
+                active_op=None,
+                outbox_call=None,
+                is_batch=is_batch,
+                slot_release=None,
+            )
+        else:
+            retry_info = None if is_batch else _find_retry_invocation(sys._getframe(1), _fn)
+            ind_claim = _claim_for_run(_INDEPENDENT_TXN, retry_info)
+            enq_claim = _claim_for_run(_ENQUEUE_SCOPE, retry_info)
+            sr_claim = _claim_for_run(_SLOT_RELEASE_SCOPE, retry_info)
+            scope_obj = _TxnRunScope(
+                independent=ind_claim is not None,
+                enqueue_active=enq_claim is not None,
+                explicit_actor=_BOOKING_ACTOR.get(),
+                in_request_handler=_REQUEST_HANDLER.get(),
+                booking_call=_get_tls("booking_call"),
+                mark_iso=_get_tls("mark_iso"),
+                outbox_op_iso=_get_tls("outbox_op_iso"),
+                claim_args=_get_tls("claim_args"),
+                active_op=_get_tls("active_op"),
+                outbox_call=_get_tls("outbox_call"),
+                is_batch=is_batch,
+                slot_release=sr_claim.payload if (sr_claim is not None and is_batch) else None,
+            )
         with lock:
             run_scopes[run_id] = scope_obj
         exc_caught: BaseException | None = None
@@ -4531,38 +4862,6 @@ def _observe_money_bookings(
             _release_claim_after_run(sr_claim, retry_info, exc_caught)
             with lock:
                 run_scopes.pop(run_id, None)
-    def _code_set(base: CodeType, *fns: Any) -> frozenset[CodeType]:
-        codes: set[CodeType] = {base}
-        for fn in fns:
-            if fn is None:
-                continue
-            cur = getattr(inspect.unwrap(fn), "__code__", None)
-            if isinstance(cur, CodeType):
-                codes.add(cur)
-        return frozenset(codes)
-
-    def _collect_wrappers(*fns: Any, stop_files: frozenset[str | None]) -> frozenset[CodeType]:
-        codes: set[CodeType] = set()
-        for fn in fns:
-            if fn is not None:
-                codes.update(_wrapper_codes(fn, stop_files=stop_files))
-        return frozenset(codes)
-
-    orig_apply_leased = settle_outbox_apply._apply_leased
-    orig_apply_frozen = settle_outbox_apply.apply_frozen_settle
-    orig_drain_apply_frozen = settle_outbox_drain.apply_frozen_settle
-    orig_typed_gw = SpannerStore.typed_finalize_gateway
-    orig_inst_typed_gw = getattr(target_store, "typed_finalize_gateway", None) if target_store is not None else None
-    orig_inst_leased_fin = getattr(target_store, "typed_finalize_leased_result", None) if target_store is not None else None
-    orig_finish = handler.finish
-    orig_inner_handle = handler._handle
-    orig_handle = handler.handle
-    orig_enqueue_outcome = handler.enqueue_outcome
-    apply_files = frozenset({settle_outbox_apply.__file__, _APPLY_TYPED_CODE.co_filename})
-    handle_files = frozenset({handler.__file__, _INNER_HANDLE_CODE.co_filename})
-    storage_gcp_files = frozenset({storage_gcp.__file__, _TYPED_GW_CODE.co_filename, _LEASED_FINALIZE_CODE.co_filename})
-    auth_files = frozenset({storage_gcp_authorize.__file__, _TYPED_FINALIZE_CODE.co_filename})
-    enqueue_files = frozenset({storage_gcp_async_settle.__file__, handler.__file__})
 
     def _guard_apply(fn: Callable[..., Any]) -> Callable[..., Any]:
         is_typed = fn is orig_apply_typed
@@ -4604,85 +4903,90 @@ def _observe_money_bookings(
         return _wrapped
 
     guard_code = _nested_code(_guard_apply, "_wrapped")
-    base_post_apply_skips = frozenset({
+    apply_internal_skips = frozenset({
         guard_code,
         _nested_code(fence_frozen_apply, "apply"),
         _nested_code(_interleave_outbox_lookup, "_wrapped_apply"),
     })
-    try:
-        orig_finish_here = _nested_code(orig_inner_handle, "finish_here")
-    except AssertionError:
-        orig_finish_here = _FINISH_HERE_CODE
+    enqueue_internal_skips = frozenset({
+        _nested_code(_interleave_outbox_lookup, "_wrapped_enqueue"),
+    })
 
-    def _is_direct_handler_request_booking(caller_frame: FrameType | None, *, leased: bool) -> bool:
+    def _is_direct_handler_request_booking(
+        caller_frame: FrameType | None, *, leased: bool, expected_auth_id: Any = None,
+    ) -> bool:
         frame = caller_frame
+        try:
+            cur_finish_here: Any = _nested_code(handler._handle, "finish_here")
+        except AssertionError:
+            cur_finish_here = None
         cur_inst_gw = getattr(target_store, "typed_finalize_gateway", None) if target_store is not None else None
         cur_cls_gw = getattr(type(target_store), "typed_finalize_gateway", None) if target_store is not None else None
-        cur_inst_lf = getattr(target_store, "typed_finalize_leased_result", None) if target_store is not None else None
-        cur_cls_lf = getattr(type(target_store), "typed_finalize_leased_result", None) if target_store is not None else None
-        try:
-            cur_finish_here = _nested_code(handler._handle, "finish_here")
-        except AssertionError:
-            cur_finish_here = _FINISH_HERE_CODE
-        apply_typed_codes = _code_set(_APPLY_TYPED_CODE, orig_apply_typed, settle_outbox_apply._apply_typed)
-        apply_leased_codes = _code_set(_APPLY_LEASED_CODE, orig_apply_leased, settle_outbox_apply._apply_leased)
-        apply_frozen_codes = _code_set(
-            _APPLY_FROZEN_CODE, orig_apply_frozen, orig_drain_apply_frozen,
-            settle_outbox_apply.apply_frozen_settle, settle_outbox_drain.apply_frozen_settle,
+        steps: tuple[tuple[CodeType, frozenset[CodeType], str, bool, bool], ...] = (
+            (
+                _APPLY_LEASED_CODE if leased else _TYPED_GW_CODE,
+                _prod_code_set(_APPLY_LEASED_CODE, settle_outbox_apply._apply_leased)
+                if leased
+                else _prod_code_set(_TYPED_GW_CODE, SpannerStore.typed_finalize_gateway, cur_inst_gw, cur_cls_gw),
+                "typed_finalize_leased_result" if leased else "typed_finalize_atomic",
+                leased,
+                leased,
+            ),
+            (
+                _APPLY_TYPED_CODE,
+                _prod_code_set(_APPLY_TYPED_CODE, orig_apply_typed, settle_outbox_apply._apply_typed),
+                "_apply_leased" if leased else "typed_finalize_gateway",
+                True,
+                True,
+            ),
+            (
+                _APPLY_FROZEN_CODE,
+                _prod_code_set(_APPLY_FROZEN_CODE, settle_outbox_apply.apply_frozen_settle, settle_outbox_drain.apply_frozen_settle),
+                "_apply_typed",
+                True,
+                True,
+            ),
+            (_FINISH_CODE, _prod_code_set(_FINISH_CODE, handler.finish), "apply_frozen_settle", False, True),
+            (_FINISH_HERE_CODE, _prod_code_set(_FINISH_HERE_CODE, cur_finish_here), "finish", False, True),
+            (_INNER_HANDLE_CODE, _prod_code_set(_INNER_HANDLE_CODE, handler._handle), "finish_here", False, False),
+            (_HANDLE_CODE, _prod_code_set(_HANDLE_CODE, handler.handle), "_handle", False, False),
         )
-        typed_gw_codes = _code_set(
-            _TYPED_GW_CODE, orig_typed_gw, SpannerStore.typed_finalize_gateway, orig_inst_typed_gw, cur_inst_gw, cur_cls_gw,
-        )
-        finish_codes = _code_set(_FINISH_CODE, orig_finish, handler.finish)
-        inner_handle_codes = _code_set(_INNER_HANDLE_CODE, orig_inner_handle, handler._handle)
-        finish_here_codes = frozenset({_FINISH_HERE_CODE, orig_finish_here, cur_finish_here})
-        handle_codes = _code_set(_HANDLE_CODE, orig_handle, handler.handle)
-        typed_fin_skips = _collect_wrappers(orig_typed_finalize, storage_gcp_authorize.typed_finalize_atomic, stop_files=auth_files)
-        leased_fin_skips = _collect_wrappers(
-            orig_leased_finalize, SpannerStore.typed_finalize_leased_result, orig_inst_leased_fin, cur_inst_lf, cur_cls_lf,
-            stop_files=storage_gcp_files,
-        )
-        typed_gw_skips = _collect_wrappers(
-            orig_typed_gw, SpannerStore.typed_finalize_gateway, orig_inst_typed_gw, cur_inst_gw, cur_cls_gw,
-            stop_files=storage_gcp_files,
-        )
-        apply_leased_skips = _collect_wrappers(orig_apply_leased, settle_outbox_apply._apply_leased, stop_files=apply_files)
-        apply_typed_skips = _collect_wrappers(orig_apply_typed, settle_outbox_apply._apply_typed, stop_files=apply_files)
-        apply_frozen_skips = _collect_wrappers(
-            orig_apply_frozen, orig_drain_apply_frozen,
-            settle_outbox_apply.apply_frozen_settle, settle_outbox_drain.apply_frozen_settle,
-            stop_files=apply_files,
-        )
-        finish_skips = _collect_wrappers(orig_finish, handler.finish, stop_files=handle_files)
-        inner_handle_skips = _collect_wrappers(orig_inner_handle, handler._handle, stop_files=handle_files)
-        steps: tuple[tuple[frozenset[CodeType], frozenset[CodeType], bool], ...] = (
-            (apply_leased_codes if leased else typed_gw_codes, leased_fin_skips if leased else typed_fin_skips, leased),
-            (apply_typed_codes, apply_leased_skips if leased else typed_gw_skips, True),
-            (apply_frozen_codes, frozenset({guard_code}) | apply_typed_skips, True),
-            (finish_codes, base_post_apply_skips | apply_frozen_skips, False),
-            (finish_here_codes, finish_skips, False),
-            (inner_handle_codes, frozenset(), False),
-            (handle_codes, inner_handle_skips, False),
-        )
-        for allowed_codes, skips, reject_claimed in steps:
-            while frame is not None and frame.f_code in skips:
-                frame = frame.f_back
-            if frame is None or frame.f_code not in allowed_codes:
+        seen_row_key: tuple[Any, Any] | None = None
+        for base_code, allowed_codes, call_name, reject_claimed, check_row in steps:
+            matched = _find_direct_caller(
+                frame,
+                allowed_codes=allowed_codes,
+                call_name=call_name,
+                base_codes=frozenset({base_code}),
+                allowed_internal_skips=apply_internal_skips,
+            )
+            if matched is None:
                 return False
-            if reject_claimed and _is_claimed_row(frame.f_locals.get("row")):
-                return False
-            frame = frame.f_back
+            if reject_claimed or check_row:
+                row = matched.f_locals.get("row")
+                if reject_claimed and _is_claimed_row(row):
+                    return False
+                if check_row:
+                    row_aid = getattr(row, "authorization_id", None)
+                    row_kind = getattr(row, "intent_kind", None)
+                    if expected_auth_id is not None and row_aid != expected_auth_id:
+                        return False
+                    if seen_row_key is None:
+                        seen_row_key = (row_aid, row_kind)
+                    elif (row_aid, row_kind) != seen_row_key:
+                        return False
+            frame = matched.f_back
         return True
 
     def _resolve_call_actor(
-        caller_frame: FrameType | None, *, leased: bool, allow_direct_request: bool,
+        caller_frame: FrameType | None, *, leased: bool, allow_direct_request: bool, expected_auth_id: Any = None,
     ) -> str | None:
         actor = _BOOKING_ACTOR.get()
         if (
             actor is None
             and allow_direct_request
             and _REQUEST_HANDLER.get()
-            and _is_direct_handler_request_booking(caller_frame, leased=leased)
+            and _is_direct_handler_request_booking(caller_frame, leased=leased, expected_auth_id=expected_auth_id)
         ):
             return "request"
         return actor
@@ -4779,7 +5083,7 @@ def _observe_money_bookings(
             owner="typed_finalize",
             finalizer="typed",
             database=database,
-            actor=_resolve_call_actor(sys._getframe(1), leased=False, allow_direct_request=True),
+            actor=_resolve_call_actor(sys._getframe(1), leased=False, allow_direct_request=True, expected_auth_id=tx_auth_id),
             authorization_id=tx_auth_id,
             reservation_id=tx_res_id,
             utc_before=storage_gcp_authorize.utcnow(),
@@ -4851,7 +5155,7 @@ def _observe_money_bookings(
             owner="leased_finalize",
             finalizer="leased",
             database=target_db if matches_store else getattr(self, "_database", None),
-            actor=_resolve_call_actor(sys._getframe(1), leased=True, allow_direct_request=True),
+            actor=_resolve_call_actor(sys._getframe(1), leased=True, allow_direct_request=True, expected_auth_id=tx_auth_id),
             authorization_id=tx_auth_id,
             reservation_id=None,
             utc_before=storage_gcp_authorize.utcnow(),
@@ -5108,22 +5412,19 @@ def _observe_money_bookings(
 
     @functools.wraps(orig_handler_enqueue)
     def _wrapped_handler_enqueue(*args: Any, **kwargs: Any) -> Any:
-        caller: FrameType | None = sys._getframe(1)
-        cur_enq_skips = _collect_wrappers(
-            orig_handler_enqueue, handler.enqueue, storage_gcp_async_settle.enqueue, stop_files=enqueue_files,
-        )
-        while caller is not None and caller.f_code in cur_enq_skips:
-            caller = caller.f_back
-        cur_enq_callers = (
+        enq_codes = (
             _ENQUEUE_CALLERS
-            | _code_set(_INNER_HANDLE_CODE, orig_inner_handle, handler._handle)
-            | _code_set(_ENQUEUE_OUTCOME_CODE, orig_enqueue_outcome, handler.enqueue_outcome)
+            | _prod_code_set(_INNER_HANDLE_CODE, handler._handle)
+            | _prod_code_set(_ENQUEUE_OUTCOME_CODE, handler.enqueue_outcome)
         )
-        claim = (
-            _ScopedClaim()
-            if (caller is not None and caller.f_code in cur_enq_callers and _REQUEST_HANDLER.get())
-            else None
+        caller = _find_direct_caller(
+            sys._getframe(1),
+            allowed_codes=enq_codes,
+            call_name="enqueue",
+            base_codes=_ENQUEUE_CALLERS,
+            allowed_internal_skips=enqueue_internal_skips,
         )
+        claim = _ScopedClaim() if (caller is not None and _REQUEST_HANDLER.get()) else None
         with _ENQUEUE_SCOPE.bind(claim):
             return orig_handler_enqueue(*args, **kwargs)
 
@@ -5182,7 +5483,7 @@ def _observe_money_bookings(
         return _wrapped
 
     def _resolve_owner(fn: Any, transaction_tag: str | None) -> str | None:
-        inner = inspect.unwrap(fn)
+        inner = _unwrap_callable(fn)
         code = getattr(inner, "__code__", None)
         if code is _ENQUEUE_TXN_CODE or transaction_tag in _HANDLER_ENQUEUE_TAGS:
             cur_run_id = _get_tls("run_id")
@@ -5546,11 +5847,6 @@ def _observe_money_bookings(
                     if row is not None and row.get("status") == "done" and prev_status != "done":
                         done_outbox[ob_k] = row.get("terminal_at")
                 done_outbox_guarded_auths = frozenset(aid for aid, _ik in done_outbox if _guarded(aid))
-                res_ref_guarded = frozenset(
-                    str(ob_row["reservation_id"])
-                    for (ob_aid, _ob_ik), ob_row in outbox_post.items()
-                    if ob_row.get("reservation_id") and _guarded(ob_aid)
-                )
                 auth_changes: dict[str, tuple[Any, Any, bool, bool]] = {}
                 auth_pre: dict[str, dict[str, Any]] = {}
                 auth_post: dict[str, dict[str, Any]] = {}
@@ -5725,7 +6021,6 @@ def _observe_money_bookings(
                             seq=event.seq, owner=cap.owner, independent=cap.independent,
                             done_outbox=done_outbox,
                             done_outbox_guarded_auths=done_outbox_guarded_auths,
-                            res_ref_guarded=res_ref_guarded,
                             outbox_pre=outbox_pre, outbox_post=outbox_post,
                             done_iso_window=cap.done_iso_window,
                             outbox_iso_window=cap.outbox_iso_window,

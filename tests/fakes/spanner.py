@@ -445,6 +445,7 @@ class FakeSpannerDatabase:
         self._owner_resolvers: list[tuple[object, Callable[[Any, str | None], str | None]]] = []
         self._transaction_run_capture_hooks: list[tuple[object, Callable[[object, Any, str | None], Any]]] = []
         self._transaction_run_hooks: list[tuple[object, Callable[[object, Any, str | None], Any]]] = []
+        self._capture_phase_tls = threading.local()
         # Reentrant: reads take it too (see _holds_commit_lock), and commit-time
         # checks and batch_update re-enter read helpers on the same thread.
         self._commit_lock = threading.RLock()
@@ -536,7 +537,9 @@ class FakeSpannerDatabase:
         """Enter `hook(run_id, fn, transaction_tag)` around each `run_in_transaction` or `batch` invocation.
 
         `phase="capture"` reserves an initial FIFO phase for scope-capture observers ahead of all
-        `phase="run"` hooks (including later `prepend=True` hooks) and owner resolvers.
+        `phase="run"` hooks (including later `prepend=True` hooks) and owner resolvers. While
+        entering the outermost run's capture hooks, `capture_phase_depth()` is 1; any nested run
+        started during a capture hook entry sees `capture_phase_depth() >= 2`.
         """
         if phase not in ("capture", "run"):
             raise ValueError(f"unsupported transaction run hook phase: {phase!r}")
@@ -563,14 +566,29 @@ class FakeSpannerDatabase:
                         item for item in self._transaction_run_hooks if item[0] is not token
                     ]
 
+    def capture_phase_depth(self) -> int:
+        """Return active capture-phase hook entry depth on the current thread (1 outermost, >=2 nested)."""
+        return int(getattr(self._capture_phase_tls, "depth", 0))
+
     def _enter_transaction_run(
         self, stack: ExitStack, run_id: object, fn: Any, transaction_tag: str | None,
     ) -> None:
         with self._commit_lock:
             if not self._transaction_run_capture_hooks and not self._transaction_run_hooks:
                 return
-            hooks = (*self._transaction_run_capture_hooks, *self._transaction_run_hooks)
-        for _token, hook in hooks:
+            capture_hooks = tuple(self._transaction_run_capture_hooks)
+            run_hooks = tuple(self._transaction_run_hooks)
+        if capture_hooks:
+            prev_depth = int(getattr(self._capture_phase_tls, "depth", 0))
+            self._capture_phase_tls.depth = prev_depth + 1
+            try:
+                for _token, hook in capture_hooks:
+                    cm = hook(run_id, fn, transaction_tag)
+                    if cm is not None:
+                        stack.enter_context(cm)
+            finally:
+                self._capture_phase_tls.depth = prev_depth
+        for _token, hook in run_hooks:
             cm = hook(run_id, fn, transaction_tag)
             if cm is not None:
                 stack.enter_context(cm)
