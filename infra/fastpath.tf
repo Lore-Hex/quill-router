@@ -513,22 +513,30 @@ locals {
   # 8175510a1 (#3517): every leased row keeps its lease's id. The edge's
   #   leased insert writes tr_gateway_authorization.lease_id, reading the
   #   lease's retire_at and admit_floor under a keyed guard on tr_lease in
-  #   the same transaction and refusing the row if the lease is gone,
-  #   retired or above its floor (compared in nanoseconds); an unleased
-  #   authorize names no lease. The front door always opens the owner's
-  #   sealed envelope and answers with Lease, or failed when OpenWith fails,
-  #   never admitted without Lease, and the is-ours read-back checks the
-  #   lease id. Python's leased admission writes lease_id only when the
-  #   front door's answer carries Lease, so the first node on this release
-  #   turns on both writers; while a node is on ff038f48c its admissions
-  #   write NULL lease_id as before, and the retirement guard (6cca24c2e)
-  #   on every release here keeps a named lease until no open row names it.
-  #   Other fastpath changes since ff038f48c are tests and vectors only.
-  #   No schema, policy field, flag or startup attribute changes. The load
-  #   generator takes this pin with the nodes.
-  # Off switch: pin ff038f48c again, one drained node at a time. Never pin
-  # below 6cca24c2e once any row carries lease_id: an older release
-  # retires a lease that an open row still names.
+  #   the same transaction, and refuses the row if the lease is gone or
+  #   retired, or the authorization's created_at precedes admit_floor
+  #   (compared in nanoseconds); an unleased authorize names no lease. The
+  #   front door always opens the owner's sealed envelope and answers with
+  #   Lease, or failed when OpenWith fails, never admitted without Lease,
+  #   and the is-ours read-back checks the lease id. Python's leased
+  #   admission writes lease_id only when the front door's answer carries
+  #   Lease, so the first node on this release turns on both writers; while
+  #   a node is on ff038f48c its admissions write NULL lease_id as before,
+  #   and the retirement guard (6cca24c2e) on every release here keeps a
+  #   named lease until no open row names it. Other fastpath changes since
+  #   ff038f48c are tests and vectors only. No schema, policy field, flag or
+  #   startup attribute changes. The load generator takes this pin too, and
+  #   is reset onto it before the first node: its Go client rejects an
+  #   unknown Lease field from a node on this release, while this release's
+  #   client reads an older node's answer without Lease. Applying the
+  #   metadata alone leaves its installed tools unchanged.
+  # Off switch: pin ff038f48c again, one drained node at a time; it stops new
+  # lease_id writes and keeps the retirement guard and sweep for rows
+  # already written. Once any node has run this release, never pin any node
+  # below 6cca24c2e: an older release retires a lease that an open row still
+  # names. Rolling forward again repeats the wait for old writers and the
+  # final backfill (docs/runbooks/fastpath-deploy.md, "Writing lease_id on
+  # leased rows: the release order").
   fastpath_release        = "8175510a1f430c8f0368503bd8da2884775cbabc"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
