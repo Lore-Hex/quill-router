@@ -6,7 +6,10 @@ test("provider privacy separates retention from verified inference", async ({ pa
   await expect(page.locator('[data-provider-id="trustedrouter"]')).toHaveCount(0);
   const phala = page.locator('[data-provider-id="phala"]');
   await expect(phala.locator(".provider-card-trust")).toContainText("ZDR");
-  await expect(phala.locator(".provider-card-facts")).toContainText("Not verified");
+  await expect(phala.locator(".provider-card-facts")).toContainText("Verified on one managed embedding route");
+  await expect(phala.locator('.provider-card-trust [data-privacy="confidential"]')).toContainText("one route");
+  await expect(phala).toHaveAttribute("data-trusted", "false");
+  await expect(page.locator('[data-provider-id="cerebras"] .provider-card-facts')).toContainText("Not verified");
   await expect(phala.getByText("Confidential compute", { exact: true })).toHaveCount(0);
   await expect(page.locator('[data-provider-id="tinfoil"] .provider-card-facts')).toContainText("Verified");
   const search = page.getByRole("searchbox", { name: "Search providers" });
@@ -14,7 +17,8 @@ test("provider privacy separates retention from verified inference", async ({ pa
   await expect(phala).toBeVisible();
   await expect(page.locator("[data-provider-result-count]")).toHaveText("1 entry");
   await phala.getByRole("link", { name: /Phala/ }).click();
-  await expect(page.getByRole("row", { name: "Verified confidential inference Not verified" })).toBeVisible();
+  await expect(page.getByRole("row", { name: "Verified confidential inference Verified on one managed embedding route" })).toBeVisible();
+  await expect(page.locator('.catalog-privacy-summary [data-privacy="confidential"]')).toContainText("one route");
 });
 
 test("provider catalog searches and expands policy notes", async ({ page }) => {
@@ -62,14 +66,17 @@ test("privacy filters match verified flags, preserve search, and survive reload"
   await expect(tinfoil.locator('.provider-card-trust [data-privacy="confidential"]')).toBeVisible();
   await expect(tinfoil.locator('.provider-card-trust [data-privacy="zdr"]')).toBeVisible();
   await expect(page.locator('[data-confidential="false"]:visible')).toHaveCount(0);
-  await page.getByRole("searchbox", { name: "Search providers" }).fill("phala");
+  const search = page.getByRole("searchbox", { name: "Search providers" });
+  await search.fill("phala");
+  await expect(page.locator('[data-provider-id="phala"]')).toBeVisible();
+  await search.fill("cerebras");
   await expect(page.locator("[data-provider-empty]")).toBeVisible();
   await privacy.selectOption("zdr");
-  await expect(page.locator('[data-provider-id="phala"]')).toBeVisible();
+  await expect(page.locator('[data-provider-id="cerebras"]')).toBeVisible();
   await expect(page.locator('[data-zdr="false"]:visible')).toHaveCount(0);
   await page.reload();
   await expect(privacy).toHaveValue("zdr");
-  await expect(page.getByRole("searchbox", { name: "Search providers" })).toHaveValue("phala");
+  await expect(search).toHaveValue("cerebras");
   await expect(page.locator("[data-provider-result-count]")).toHaveText("1 entry");
 });
 

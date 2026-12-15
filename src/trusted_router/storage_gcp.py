@@ -3540,11 +3540,13 @@ class SpannerStore(OperationalAnalyticsReads):
         lease_owner: str,
         limit: int,
         lease_seconds: int,
+        excluded_models: frozenset[str] = frozenset(),
     ) -> list[VideoJob]:
         return self.video_job_store.claim_due(
             lease_owner=lease_owner,
             limit=limit,
             lease_seconds=lease_seconds,
+            excluded_models=excluded_models,
         )
 
     def update_video_job(

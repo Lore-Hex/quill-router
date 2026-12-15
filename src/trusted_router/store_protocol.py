@@ -838,6 +838,7 @@ class Store(Protocol):
         lease_owner: str,
         limit: int,
         lease_seconds: int,
+        excluded_models: frozenset[str] = ...,
     ) -> list[VideoJob]: ...
     def update_video_job(
         self,

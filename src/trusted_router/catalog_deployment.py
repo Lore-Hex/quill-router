@@ -6,7 +6,10 @@ import os
 from dataclasses import replace
 
 from trusted_router.catalog_data import Model, ModelEndpoint
-from trusted_router.gateway_confidential_routes import confidential_ai_managed_endpoint
+from trusted_router.gateway_confidential_routes import (
+    confidential_ai_managed_endpoint,
+    phala_managed_embedding,
+)
 from trusted_router.image_generation import (
     ALIBABA_IMAGES,
     GOOGLE_SQUARE_IMAGES,
@@ -28,6 +31,7 @@ from trusted_router.provider_contracts import (
     MINIMAX_SPEECH_28,
     MISTRAL_TYPED_MODELS,
     OPENAI_IMAGE_26,
+    PHALA_QWEN_EMBED,
     QCP_1044_GCP_ROUTES,
     QCP_1066_ASR_ROUTES,
     SYSTEM_ONE_ROUTES,
@@ -141,6 +145,8 @@ def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: st
         return False
     if endpoint.provider == "confidential-ai" and not confidential_ai_managed_endpoint(endpoint):
         return False
+    if (endpoint.provider, endpoint.model_id) == ("phala", PHALA_QWEN_EMBED) and not phala_managed_embedding(endpoint):
+        return False
     if endpoint.provider == "maple" and not maple_managed_endpoint(
         endpoint.model_id, endpoint.upstream_id, endpoint.usage_type,
     ):
@@ -189,7 +195,7 @@ def apply_gateway_admission_holds(
         xai_image = route == ("grok", XAI_IMAGINE_2)
         runtime_unavailable = (
             (endpoint.provider in {"maple", "confidential-ai"} or bedrock_runtime or google_decision
-             or tinfoil_inkling or xai_image
+             or tinfoil_inkling or xai_image or route == ("phala", PHALA_QWEN_EMBED)
              or mistral_typed or gcp_native or alibaba_image or deepinfra_audio
              or endpoint.model_id in DREX_DECISIONS or endpoint.model_id in SYSTEM_ONE_ROUTES
              or endpoint.model_id == HY_IMAGE or endpoint.model_id in GOOGLE_SQUARE_IMAGES
