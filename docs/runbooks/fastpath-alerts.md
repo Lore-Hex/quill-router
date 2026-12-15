@@ -103,6 +103,10 @@ page names does not change.
 | `drain_overdue` | A lease is still draining past its holds' longest life and the grace. | Find why with `status`. A fleet must not stop while it drains (`fastpath-turn-off.md`). |
 | `pending_work_overdue` | A pack's pending work was not done in time. | The pending worker logs a failed Spanner call by its class alone (`auditor: spanner write records failed: Unavailable`, see [The auditor's own lines](#the-auditors-own-lines)), not the error's text; a pack waiting on a record not yet staged logs nothing. The alerts above, on the same subject or lease, name the causes it knows. `status` shows the workspace's pending packs and staged records; a winner whose full record is not staged waits for it. |
 | `retire_overdue` | A closed lease is kept from retiring past its overdue allowance by an open authorization row: the subject names the lease and one open row that keeps it, never a workspace. See [Retirement overdue](#retirement-overdue). | Check the authorization row named in the subject, whether its settle or reap is stuck, and run `fastpathctl status` for the workspace. |
+| `commit_too_large` | A single lease's conservative commit estimate exceeded `store.MaxCommitBytes` (64 MiB, provisional whole-transaction byte budget) or `store.MaxCommitMutations` (60,000 combined buffered-mutation and DML writes), for example an indivisible hand-off manifest with more than 3,331 changed holds. The auditor isolates the lease as a solo one-lease commit (including from `stopAtGap`) so it cannot fail neighboring leases, and alerts once per lease across retries until a later commit succeeds or the lease finishes. The subject is `<lease_id>`. See [Commit budgets, quarantine and repeated commit failures](#commit-budgets-quarantine-and-repeated-commit-failures). | Resolve `<lease_id>` to `workspace_id` via `tr_lease_by_id`, run `fastpathctl status WORKSPACE`, and check `fastpath auditor:` (`est_bytes_max`, `est_mut_max`, `actual_mut_max`, `failures`, `failure_classes`, `shape_manifest_100`, `pending_count`, `oldest_delivery_age_ms`) and any `lease_quarantined` alert. If the solo commit landed, money is unaffected; inspect why the lease grew so large. If Spanner rejects it, stop any canary rollout and turn the workspace off (`fastpath-turn-off.md`) if a persistent rejection leaves the lease stuck. |
+| `commit_mutation_underestimate` | A successful `Store.Commit` (`err == nil`, transaction tag `fastpath-commit-v2`, `ReturnCommitStats: true`) returned `CommitStats` whose `MutationCount` strictly exceeded the conservative `EstMutations` summed across committed (`Refused == ""`) leases in that batch (including `committed=0` with `actual > 0`, or a batch where another sibling was malformed). The subject is `lease=<id> committed=<n> estimated=<e> actual=<a>`. See [Commit budgets, quarantine and repeated commit failures](#commit-budgets-quarantine-and-repeated-commit-failures). | Treat as an estimator defect in `fastpath/internal/store/commit.go` (`WriteMutations`) and stop any canary rollout (`fastpath-deploy.md`). Resolve `lease` (when non-empty) via `tr_lease_by_id`, check `fastpath auditor:` (`underestimates`, `est_mut_max`, `actual_mut_max`, `max_batch`, `shape_*`) around the alert timestamp, and check for any other auditor alert or run `fastpathctl audit` if a fault appeared. |
+| `lease_quarantined` | A lease hit a request-local or allow-listed commit failure (solo, during solo fallback, or in `stopAtGap`) or an oversized single winner (`ErrWinnerTooLarge`, encoded pack `20 + len(w)` above `store.MaxPackCellBytes`, 10 MiB, on the owner or drain path). The subject is `lease=<id> code=<code>`, where `code` is `errorClass(err)` (`local`, `InvalidArgument`, `FailedPrecondition`, `OutOfRange`) or `pack_cell_limit`. The auditor keeps the lease quarantined in memory so it commits solo without failing sibling leases; transitioning from an ordinary quarantine into `pack_cell_limit` alerts once more with `code=pack_cell_limit`. See [Commit budgets, quarantine and repeated commit failures](#commit-budgets-quarantine-and-repeated-commit-failures). | Resolve `<id>` to `workspace_id` via the indexed low-priority `tr_lease_by_id` query and inspect `fastpathctl status WORKSPACE` (the alert carries no workspace ID). Check `code`: ordinary request-local codes clear on the next successful solo commit after repair; `code=pack_cell_limit` has no in-process recovery event once any valid prefix lands, so repair the cause or disable/close the lease, gracefully restart `fastpath` on the hosting node (`SIGUSR1`, drain to zero open leases, `sudo systemctl restart fastpath`, verify serving and `/owner/ping` 204), and confirm `pending_count` and `oldest_delivery_age_ms` clear. |
+| `commit_failures_repeated` | Auditor commits recorded non-local failures (`nonLocalFailures > 0`, including `malformed > 0` while the context is live, excluding shutdown-canceled calls and request-local errors) in `auditor.SustainedCommitFailurePeriods` (3) or more consecutive active aligned 1-minute `TakeTally` periods (including mixed periods that also had a success; quiet periods neither increment nor reset the streak; a period with `successes > 0` and no non-local failure resets it). Non-local failures drop the batch for recovery with no solo fanout and no quarantine. The subject is `periods=<n> classes=<Class:count,...>`. See [Commit budgets, quarantine and repeated commit failures](#commit-budgets-quarantine-and-repeated-commit-failures). | Read `failure_classes` on the alert and on `fastpath auditor:` (the rate-limited `auditor: spanner commit failed:` line can hide one class behind another), and check Spanner health, high-priority CPU, `fastpath_auditor_lag`, `pending_count`, `pending_bytes`, and `oldest_delivery_age_ms`. Note `DeadlineExceeded` does not fan out or shrink batches. Stop any canary rollout; if every member keeps failing or lag climbs, turn off affected workspaces (`fastpath-turn-off.md`). |
 | `fleet_audit_fault` | The fleet audit found a workspace whose rows do not keep one of `fastpathctl audit`'s checks: the subject is the workspace, the message the check (`identity`, `winners`, `booked_usage` or `sums`) and its first three problems. See [The fleet audit](#the-fleet-audit). | Money may be wrong: turn the workspace off (`fastpath-turn-off.md`) and run `fastpathctl audit` on it for every problem. `identity` is a credit shard's reservation that its live leases and synchronous holds do not sum to, a lease its donors do not sum to, or debt marks that disagree; `winners` an authorization decided twice, or a lease's packs charging other than it booked; `booked_usage` a shard's usage below what its retained leases booked on it; `sums` sums past int64. Credit rows that are not shards 0 to n-1 fail the `identity` and `booked_usage` checks. The `identity` problem `a row is negative and the rows are not marked`, on a workspace `fastpathctl audit` shows never had a lease, is not the fast path's: it is a shard a synchronous settle overran before the debt rules (2026-10-07), which stays negative until money comes into the workspace or a later settle squares its rows (two such workspaces were enabled on 2026-11-21 when the join balance came down, and faulted at the next pass). The enabler now leaves such a workspace out and turns an enabled one off (`debt_rules` in its report's `excluded` and `would_disable`), so a new fault of this kind on a workspace that has had leases is a writer breaking the rules. To repair one, `scripts/settle_negative_shards.py` (a dry run first; `--apply` is a write to customer credit rows, the owner's to run) covers the negative shard from the workspace's other shards, lowest first, moving `total_credits` alone; then `fastpathctl release WS` takes the `disable`'s hold off and the enabler enables it at its next run. |
 | `fleet_audit_stale` | A workspace with a lease open or draining that the fleet audit has not audited for three hours: each pass its checks failed (read the owner's `auditor: fleet audit:` lines) or the pass ran out of its hour before reaching it (its summary's `leased_audited` below `leased_due`). The policy of the same name with "no summary" is the audit itself silent: no line at all, neither a pass's start, its progress every 30 minutes nor its summary, for 90 minutes. | Read the summaries and the failure lines on the node that owns the key. A Spanner failure class repeated points at Spanner from that node; passes that never reach every leased workspace mean the fleet outgrew five workspaces a second. Until it is audited, run `fastpathctl audit` on the workspace by hand. |
 | `edge_would_admit_python_refused` | The edge's decide shadow (`-edge-decide-shadow`) would have answered an authorize Python refused (a 4xx or its pause 503); the subject names the routing snapshot and edge policy digests, the message the class (`would_admit_python_refused.<status>.<type>`). Nothing was answered: the shadow only observes. Python's credit refusal (402 `insufficient_credits`) has two causes its body cannot tell apart: a workspace whose available credit no longer covers the request's hold (Go has no balance check of its own: the front door's reservation under a lease holds what Go answers, and with no lease room the owner is Busy and the request passes), or a workspace marked in debt, which Go's `workspace.in_debt` gate should have refused within the facts' 15 s age (decision 17). The shadow tells them apart itself: after such a refusal of a request it would have answered, it reads the workspace's credit rows (strong, low priority, begun after the refusal, within its own limiter of five reads a second) and compares them with the hold its decision takes. A refusal that finds no token of the limiter waits up to two seconds for one, holding none of the shadow's jobs or bytes, and the workspace's refusals that come before that read begins share it, so a burst of one workspace's refusals is settled by a handful of reads; workspaces take turns at the tokens (the 2026-12-06 22:36Z pages, `funding=limiter`, were a burst of one workspace out of credit, before a refusal waited). No row marked, and neither a row's available credit nor their sum at or above the hold: the balance ran out, and the class is `funding_unchecked.402.insufficient_credits`, counted and never paged (the 2026-11-15 05:21Z and 2026-11-16 00:42Z pages were both this, each a single request of a workspace nearly out of credit, before the read existed). Anything else stays `would_admit_python_refused.402.insufficient_credits` and pages, the message ending `funding=<why>`, with a `fastpath edge decide shadow funding: class=... funding=<why> hold=... rows=... sum=... most=...` line on the node (`most` is the largest row). `funding=marked`: a row carried the debt mark when the shadow read. The shadow then re-reads the rows as they stood when Go read the facts it decided on. Unmarked then is the lag of decision 17, `funding_lag.402.insufficient_credits`, counted and never paged. Otherwise it pages, the message ending `funding=marked lag=<why>`, the funding line adding `lag=` and, after a re-read, `lag_at=<its instant> reread_rows=... reread_sum=... reread_most=...`. `lag=reread_marked`: marked then too, so Go's gate missed it; `fastpathctl decide off` the workspace and find why. `facts_aged`: Go's facts were over 15 s old by the time it had decided (a request body that came slowly, refreshes that fail), or their read has no known time, or one after the decision (neither should happen), so it made no re-read. `limiter` or `unread`: no re-read, as for `race=` below, but a workspace's waiting marked refusals share theirs. Check those by hand. The quickest sign of no miss is the workspace's next request on the same node passed as `workspace.in_debt` (its per-minute `fastpath edge decide:` line): that settled the 2026-12-07 01:43Z page as the lag, a retry one second later. Otherwise find Python's `billing.insufficient_credits` line at the alert's second (Cloud Run logs, `trusted_router.routes.internal.gateway`) for its `workspace_id`, then read the workspace's credit rows by key as they were 15 s before the alert, a stale read, which works only within the one-day version retention (make it within 24 h of the alert, or Spanner refuses it with FAILED_PRECONDITION): `gcloud spanner databases execute-sql ... --read-timestamp=T --sql="SELECT shard, total_credits - total_usage - reserved AS available, COALESCE(in_debt, FALSE) FROM tr_credit_balance WHERE workspace_id='WS' ORDER BY shard"`. Unmarked then: the expected 15 s lag of decision 17. Marked then too: Go's gate missed it; `fastpathctl decide off` the workspace and find why. `funding=covered`: unmarked, and a row or the sum covered the hold when the shadow read, moments after Python refused. Python's internal 402 names a read of the credit rows its refusal stands on (`X-TR-Credit-Refusal-Read`, `docs/design/fast-admission-e2-decide.md` §11): `read=remembered`, the snapshot that refused a workspace the process remembers as exhausted; `headroom`, the snapshot that proved several rows exhausted; `heal`, the debt-mark snapshot after a one-row workspace's refused transaction, which is not the read that decided (the conditional UPDATE decided at its own instant and reads nothing) but a read after it, before the answer; each with its `read_at`; or `rebalance`, the rebalance's locked read, which has none and reads no debt mark. With it come the hold it was held to and the rows' count, sum and largest row. The later lease read of `fastpath_lease_headroom_503` is never the one named. The shadow settles the refusal by it: Python's read counting the rows the shadow's read found, held to the same hold, neither a row nor the sum reaching it, and, for a snapshot, the same rows re-read at exactly its `read_at` as many, unmarked and short too, is a hold released or credit added between the two reads, `funding_race.402.insufficient_credits`, counted and never paged (the 2026-11-18 07:42Z page was this: 32 rows, a hold of 82,074, the shadow's sum 87,331, while the workspace's other requests' settles swung its sum by tens of thousands of microdollars a second; `edge_funding_race` watches their rate). Anything else still pages, the message ending `funding=covered race=<why>`, the funding line adding `race=`, `python=<read> python_at=... python_hold=... python_rows=... python_sum=... python_most=...` and, after a re-read, `reread_rows=... reread_sum=... reread_most=...`. `race=none`: the 402 named no read, a Python deploy without the header, a refusal no read followed (one retried after a stale debt mark was healed), or a snapshot whose read timestamp the client did not keep. `malformed`: not in Python's form, a read of a name Python does not write, or a locked read with a `read_at`. `read_at_none`: a snapshot named without its `read_at`, which Python never writes. `rows`: Python's read, or the re-read at its `read_at`, counted other rows than the shadow's read found; Python's `headroom` and `rebalance` reads cover only shards 0 to n-1 of the count it holds, so a cached count behind the rows, or rows left past it, shows here: compare `python_rows` with `rows` and read the workspace's rows and its credit account's `shard_count`. `hold`: Python held its read to another hold than Go's decision; compare `python_hold` with Python's `reserved_microdollars`, a parity difference in the reservation. `python_covers`: Python's own read reached the hold and it refused all the same; for `heal`, a hold released between the transaction and its snapshot, otherwise Python's first refusal of a workspace with several rows (it goes by their signed sum, so one row can cover the hold beside one that owes) or a Python-side refusal to investigate there. `reread_covers` or `reread_marked`: the rows at Python's own `read_at` are not what its figures say, a Python-side defect to investigate. `limiter` or `unread`: no re-read. `unread`: it failed, was late or panicked. `limiter`: it had not begun within two seconds of the refusal, or the node was stopping. The re-read takes a token of the same limiter, and since each refusal's is at its own `read_at`, none is shared, so a burst of more than about ten covered refusals still reaches `race=limiter`, and pages; so does a covered refusal whose first read outlasts the two seconds. `race=limiter` at a node's restart or deploy is the stop: look at the workspace's other refusals. Read the rows at the alert's second with the same statement, and Python's line's `reserved_microdollars`, the request's own hold (not a balance; the line logs none). Not Go's gate. `funding=unread`, `limiter` or `no_reader`: the shadow made no read (`unread`: a failed or late one, or one that panicked; `limiter`: its read had not begun within two seconds of the refusal, since about ten others were ahead of it, or the node already held 4,096 unsettled refusals or 512 of the one workspace's, or the node was stopping; `no_reader`: a node started without the reader); triage by hand as for `marked`, at the alert's second and 15 s before it. A 402 of another type, and one whose body the shadow did not read (`.402.unread`), are never read against the rows and page as before. Python's per-key in-flight 429 (`rate_limited`, "Too many concurrent requests for this API key" at the policy's `gateway_authorize_max_in_flight_per_key`, or "Too many concurrent reserves for this API key" while a reserve of the key runs around its workspace queue and Python narrows that limit to 2: one Python process's count of one key's authorizes), read through, is never this alert (one whose body the shadow did not read is never matched as this gate: it is `would_admit_python_refused.429.unread` and pages unless it is for an enforcing windowed key with no window verdict, which is `window_unchecked.429.unread`, or a window or cap pass supersedes it as `passed.<reason>`): for a comparison that would otherwise admit (after the pipeline, key window and key cap checks; a pipeline pass stays `passed.<reason>` or `stale.<reason>`, and a shadow key window pass `passed.key_window.*` or key cap pass `passed.key_cap.*`, with key cap also superseding key window, runs before `inFlightAgreed` and supersedes it even with the refusal read through), it is `passed.inflight.key` to a request the decide path passed at its own in-flight limit, and `inflight_unchecked.<pass>` (`inflight_unchecked.not_decided` with no decide path) to any other (passed at another step: after the gate, such as `owner.*`, `budget.spent`, a window or `insert.*`; before it, such as `decide.off`, or `workspace.not_enabled` when the node's copy of the switch turns the workspace off; or not decided), both counted and never paged, since Go answered nothing and holds a slot only while it decides a request, so the key's requests it passed were in Python's count and never in Go's (`docs/design/fast-admission-e2-decide.md` decision 14, §11; the 2026-12-13 00:55 UTC pages, 140 lines in three minutes, were the narrowed gate during one key's burst, before the shadow knew its message). Many of them are one hot key against busy Python instances, decision 14's per-process count; Python's `billing.authorize_admission_limited` and `billing.authorize_reserve_backpressure` lines by Cloud Run instance show which. A spend-window 429 (`key_window_limit_exceeded`) of a key whose rows the shadow read and would admit is a race candidate when the 429 names a window whose limit Go holds, with that limit, and a `RateLimit-Remaining` below what Go's rows leave there. That alone proves nothing, so the shadow re-reads the key's rows at Python's own read timestamp (`X-TR-Key-Window-Read-Timestamp`) after Python's answer. Only if Go's re-read at that timestamp leaves exactly Python's remaining is the race confirmed (a settle landed between Go's first read and Python's): `window_race.429.key_window_limit_exceeded`, counted and never paged here (`edge_window_race` watches its rate). Any other remaining, whether above or below Python's, refutes it (Go's reading or arithmetic differs from Python's on the same rows): this alert (`race.refuted`). If no re-read settles it (a missing or malformed read timestamp, the limiter, a failed or late re-read, rows that do not give the window, or a window reset at or before Python's read or now), it is `window_race_unconfirmed.429.key_window_limit_exceeded`, and it pages here too, since it cannot be told from a defect. Each candidate is traced on its own line (`fastpath edge decide shadow window race: class=... key=<first 8 of the key hash> window=... go=<first remaining> reread=<re-read remaining, -1 for none> python=... gap=...`). The message carries the window counts (`windows=`, `race.confirmed`, `race.refuted`, `race.unconfirmed.<why>`). | Before I2 this blocks turning decide on. A window refusal that pages, with `race.refuted` or the same inputs as Go, more remaining, another limit or a window Go holds none for, is a parity bug in the window check (`docs/design/fast-admission-e2-key-windows.md` §4.4, §8.3); set `fastpath_pilot_key_windows` back to off if it is `enforce`. With `race.unconfirmed.<why>`, read the race line and the window counts: `limiter` or `unread` repeated means the shadow's reads are starved or failing, and `reset` is a window boundary between the reads, which explains itself. A refusal for a key or workspace changed within the facts' 15 s age is the expected revocation lag (decision 17); otherwise find which gate Go missed (`docs/design/fast-admission-e2-decide.md` §3, §11) and, if any workspace decides already, `fastpathctl decide off` it. |
@@ -153,6 +157,170 @@ What to check:
    rows only among the first 100 closed leases not yet retired, in lease id
    order, so a kept lease past those 100 is not named until earlier ones
    retire.
+
+## Commit budgets, quarantine and repeated commit failures
+
+`fastpath/internal/store/commit.go`, `fastpath/internal/auditor/deadline.go`,
+`fastpath/internal/auditor/runtime.go`, and `fastpath/internal/auditor/tally.go`.
+The auditor packs commits within conservative per-pack and whole-transaction
+budgets (`store.MaxPackBytes` = 4 MiB for multi-winner packs,
+`store.MaxPackCellBytes` = 10 MiB hard single-cell limit,
+`store.MaxCommitBytes` = 64 MiB provisional byte budget, 36 MiB below 100 MiB,
+and `store.MaxCommitMutations` = 60,000 combined buffered-mutation and DML
+writes, 20,000 below 80,000), writes only changed `tr_lease_hold` rows, and
+isolates oversized or quarantined leases as solo commits. All four alert kinds
+below are notifying `ERROR` policies in `infra/fastpath_alerts.tf` (via
+`local.fastpath_alert_kinds`, using `condition_matched_log` like the other
+auditor alerts).
+
+### Looking up a workspace from a lease ID
+
+Because `commit_too_large`, `commit_mutation_underestimate`, and
+`lease_quarantined` carry a lease ID (never a workspace ID or raw error text)
+while `fastpathctl status WORKSPACE` requires a workspace ID, resolve the lease
+first using the indexed low-priority lookup on `tr_lease_by_id` (matching
+`findLease` in `fastpath/internal/store/lease.go`):
+
+```bash
+gcloud spanner databases execute-sql trusted-router \
+  --instance=trusted-router-nam6 --project=quill-cloud-proxy \
+  --priority=low --timeout=15s \
+  --sql="SELECT workspace_id, state FROM tr_lease@{FORCE_INDEX=tr_lease_by_id} WHERE lease_id = 'LEASE_ID' LIMIT 1"
+```
+
+Then inspect the workspace from a node:
+
+```bash
+/opt/fastpath/fastpathctl -database $DB status WORKSPACE
+```
+
+Note that `fastpathctl closed ADDRESS` checks node-level state only
+(`fastpath/cmd/fastpathctl/main.go`), not a single lease ID.
+
+### Commit too large (`commit_too_large`)
+
+`AlertCommitTooLarge` fires when a single lease's `WriteBytes` exceeds
+`MaxCommitBytes` (64 MiB) or `WriteMutations` exceeds `MaxCommitMutations`
+(60,000 combined mutations). A common cause is an indivisible hand-off manifest
+whose changed holds are all written in one commit: at 18 mutations per hold
+plus the 39-mutation empty-pack base with `DropChunks` (38 without), 3,331
+changed holds fit inside 60,000 combined mutations and 3,332 route solo with
+this alert. `commitAll` (and `stopAtGap` when oversized on either axis) commits
+the lease alone so it cannot fail neighboring leases, and `Store.Commit` still
+allows a solo request (`len(reqs) == 1`) through as long as its winner pack is
+at most `MaxPackCellBytes` (10 MiB).
+
+Check `fastpath auditor:` for `est_bytes_max`, `est_mut_max`, `actual_mut_max`,
+`shape_manifest_100`, `failures`, `failure_classes`, `pending_count`, and
+`oldest_delivery_age_ms`. The alert is suppressed per lease across retries until
+a later commit on that lease succeeds, the lease finishes, or the process
+restarts.
+
+### Mutation underestimate (`commit_mutation_underestimate`)
+
+`AlertCommitMutationUnderestimate` fires when a successful `Store.Commit`
+callback returns populated `CommitStats` with `ActualMutations > EstMutations`
+(summed over committed `Refused == ""` leases only). Note that on a batch where
+another sibling was malformed, this alert still fires if a valid stat reported
+an underestimate, while the summary line records `malformed` and leaves
+`underestimates=0`.
+
+Keep five limits of commit statistics in mind when investigating:
+
+1. A rejected commit returns an error without successful `CommitStats` (counted
+   under `failures` and `failure_classes`).
+2. A sufficiently large underestimate can cross Spanner's 80,000 limit on its
+   first occurrence and fail before alerting.
+3. Conservative overestimates on other committed leases in a multi-lease batch
+   can mask an underestimated component on one lease.
+4. A missing callback or nil `CommitStats` produces no alert; those are tracked
+   separately by `stats_missing_callbacks` and `stats_nil`.
+5. `CommitStats.MutationCount` counts mutations only, not transaction bytes
+   against 100 MiB (`SPANNER_SYS.TXN_STATS_TOP_10MINUTE.avg_bytes` is a bucket
+   average, not a per-transaction maximum).
+
+### Leaving quarantine (`lease_quarantined`)
+
+Quarantine is kept only in memory on the auditor member (not persisted in
+Spanner) and survives `dropLease` reloads so a failing lease continues to commit
+solo without re-alerting across retries.
+
+- **Ordinary request-local or allow-listed codes (`local`, `InvalidArgument`,
+  `FailedPrecondition`, `OutOfRange`):** `local` is an explicit
+  `store.LocalError` (the store's own request-local or lease-local errors, such
+  as `readLeaseMoney` seeing an out-of-range donor shard, invalid commit state
+  or money, or overflow). The three gRPC codes are a heuristic operational
+  allow-list, not proof of single-request provenance (for example,
+  `FailedPrecondition` can follow an incomplete read stream or a forgotten
+  re-sent commit, and an underlying shared-credit RPC returning one of those
+  codes follows the same rule). Resolve the workspace via `tr_lease_by_id`,
+  inspect `fastpathctl status WORKSPACE` and the node's logs, and repair the
+  underlying cause. Ordinary quarantine clears automatically on the next
+  successful solo commit for that lease (or when the lease finishes: closed,
+  stopped at a gap, or `ErrNoLease`).
+- **Oversized single winner (`code=pack_cell_limit`, `cellBlocked`):** raised
+  before any member mutation when a single winner's encoded pack
+  (`20 + len(w)`) exceeds `store.MaxPackCellBytes` (10 MiB) on either the owner
+  (`Apply`) or drain (`ApplyRow`) path. Any valid prefix is committed solo (on
+  the drain path, the prefix's winners are stored, eligible pending ticks up to
+  `h.applied` are acknowledged, and later ticks skip `ReadDrainSince`). If an
+  already-quarantined lease later hits `ErrWinnerTooLarge`, it emits one
+  `lease_quarantined` alert with `code=pack_cell_limit`. Once the valid prefix
+  lands or is empty, `cellBlocked` has **no in-process recovery event**. To
+  clear it:
+  1. Resolve `workspace_id` via `tr_lease_by_id` and run
+     `fastpathctl status WORKSPACE`.
+  2. Repair the underlying cause, or disable/close the affected lease or
+     workspace (`fastpath-turn-off.md`).
+  3. Gracefully restart `fastpath` on the hosting node (`fastpath-deploy.md`,
+     "Taking a pinned release"):
+     - Mark it leaving with `SIGUSR1`: `sudo systemctl kill -s USR1 fastpath`.
+     - Wait until `/opt/fastpath/fastpathctl -database $DB node ADDRESS` exits
+       0 (if the node serves the edge, also wait for the backend to report
+       `UNHEALTHY` plus 24 s before stopping, per `fastpath-deploy.md`).
+     - Restart the unit to discard the in-memory quarantine map and release
+       retained deliveries for redelivery: `sudo systemctl restart fastpath`.
+     - Confirm from the other node that `fastpathctl -database $DB node ADDRESS`
+       reports `"State": "serving"` and `"Live": true`, and
+       `curl -sS -o /dev/null -w '%{http_code}\n' http://ADDRESS/owner/ping`
+       returns `204`.
+  4. Confirm `pending_count` and `oldest_delivery_age_ms` clear on
+     `fastpath auditor:` and that no new `lease_quarantined` alert fires.
+
+### Repeated commit failures (`commit_failures_repeated`)
+
+`AlertCommitFailuresRepeated` fires outside `tallyMu` on the
+`auditor.SustainedCommitFailurePeriods` (3rd) and each subsequent consecutive
+active aligned 1-minute `TakeTally` period (`period_s=60`) that records
+`nonLocalFailures > 0` (including mixed periods that also had a success, and
+including `malformed > 0` while the context is live). Quiet periods
+(`attempts=0`) leave the streak unchanged; a period with `successes > 0` and no
+non-local failure resets it; shutdown flushes (`FlushTally`) do not advance it.
+
+Read `failure_classes` on the alert and on `fastpath auditor:` lines rather than
+relying solely on `auditor: spanner commit failed:`, which shares a 30 s per-key
+rate limiter and can hide a later error class behind an earlier one. Note:
+
+- `DeadlineExceeded` is non-local: it does **not** fan out to solo commits or
+  shrink batches. A slow sorted batch is dropped and deterministically
+  reassembled until latency clears or an operator intervenes.
+  `auditor.StoreDeadline` is a 15 s child-context deadline, and on a
+  transaction-body failure the client runs a background `Rollback` RPC with its
+  own 30 s timeout, so a failed attempt can run up to about 45 s before the
+  watchdog (`CommitStall` = 60 s) fires.
+- Non-local store-authored errors (such as `ErrCreditRowsIncomplete`,
+  `ErrCreditRowsChanged`, bare `errTooManyCreditShards` from `readCreditRows`,
+  and `writeLeaseCommit` `rows != 1` or `n != 1`), unrecognized statusless errors
+  (including nil `GRPCStatus()`), context errors, and all gRPC codes outside the
+  three-code heuristic allow-list drop the batch without fanout or quarantine.
+  A persistent shared-workspace defect can therefore repeatedly drop a sorted
+  multi-lease batch containing leases from unrelated workspaces until cleared.
+- `malformed` means `acceptCommitResults` rejected a commit result (wrong
+  cardinality, zero commit timestamp, mismatched `Ref`, unrecognized refusal or
+  a refusal carrying non-zero/non-empty fields, invalid state including `"open"`
+  when the lease must be draining, unexpected `NewVersion`, or a `Committed`
+  error). The batch is dropped without solo fanout or quarantine and without
+  acknowledging deliveries.
 
 ## The fleet audit
 
@@ -670,13 +838,116 @@ sudo journalctl -u fastpath --since '-1h' --no-pager | grep -E 'auditor:|stopped
 - `auditor: spanner OP [of lease ID] failed: CLASS`, a Spanner call of
   the runtime, the ticker, the pending work or the stager that failed,
   where `CLASS` is the gRPC code (`DeadlineExceeded` is the 15 s deadline
-  or Spanner's own, `Unavailable`, `Aborted`, ...) or `other` for the
-  store's own refusals. At most one line a kind every 30 s; the next says
+  or Spanner's own, `Unavailable`, `Aborted`, ...), `local` for an explicit
+  `store.LocalError` (the store's own request-local, lease-local, or
+  batch-shape error), or `other` for unrecognized statusless errors
+  (including non-local store errors and nil `GRPCStatus()`). On the auditor
+  summary line's `failure_classes`, `malformed` also appears when
+  `acceptCommitResults` rejects an `err == nil` result. At most one line a kind every 30 s; the next says
   how many more there were. The lines carry a lease ID at most, as the
   alerts do, never a workspace or the error's text.
 - `auditor: a round of commits took 7.2s (3 commits; slow past 5s)`, a
   round slower than five seconds, at most every 30 s.
 - the watchdog's lines above.
+
+### The auditor's minute summary line
+
+Each auditor node emits one plain-text 34-field single-line summary per aligned
+UTC minute to stderr via `log.Print` (`auditor.Tally.Line` in
+`fastpath/internal/auditor/tally.go`, scheduled by `runAuditorTally` in
+`fastpath/internal/service/service.go`), including completely quiet minutes
+(`attempts=0`). `InitTally` anchors the minute sequence to process start before
+either the runtime or tally goroutine begins. Each minute emits after
+`auditorTallyGrace` (20 s, past the 15 s `StoreDeadline` plus 5 s skew margin).
+The first (startup-partial) minute has `period_s` in `0..59`; full minutes have
+`period_s=60`. On shutdown, `runAuditorTally` waits for `auditorDone` and calls
+`FlushTally`, keeping `period_s=60` for any complete minute still inside its
+20 s grace window and `period_s` in `0..59` for a partial startup or final
+minute (without advancing the failure streak).
+
+Because the line is plain text, Cloud Logging keeps it in `jsonPayload.MESSAGE`
+with `labels.unit="fastpath.service"` (prefixed with Go's standard timestamp).
+No exclusion in `infra/logging_sampling.tf` and no rule in the Ops Agent config
+samples or drops it (checked by `tests/test_logging_sampling.py`). Every numeric
+field is an exact integer (no floats), and no workspace ID, lease ID, raw error
+text, or payload appears.
+
+```text
+fastpath auditor: window_end=%s period_s=%d rounds=%d attempts=%d successes=%d failures=%d skipped=%d failure_classes=%s stats_callbacks=%d stats_missing_callbacks=%d stats_nil=%d underestimates=%d late_attempts=%d late_total=%d in_flight=%d accepted_entries=%d committed_leases=%d refusals=%d malformed=%d pending_count=%d pending_bytes=%d oldest_delivery_age_ms=%d max_batch=%d max_batch_ms=%d max_round_ms=%d est_bytes_sum=%d est_bytes_max=%d est_mut_sum=%d est_mut_max=%d actual_mut_sum=%d actual_mut_max=%d shape_manifest_100=%d shape_charged_accounting=%d shape_return_heavy=%d
+```
+
+Read the lines for a node in bounded chunks:
+
+```bash
+gcloud logging read \
+  'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels."unit"="fastpath.service" AND labels."compute.googleapis.com/resource_name"="NODE" AND jsonPayload.MESSAGE:"fastpath auditor: window_end=" AND timestamp>="CHUNK_START_UTC" AND timestamp<"CHUNK_END_UTC"' \
+  --project=quill-cloud-proxy --limit=200 --format='table(insertId,timestamp,jsonPayload.MESSAGE)'
+```
+
+Successful commits bucket by `minuteEnd(commitTs)` (exclusive UTC minute end);
+failed, skipped, and zero-timestamp attempts bucket by `minuteEnd(clock)`. An
+attempt finishing for a bucket at or before `lastEmittedEnd` is routed whole
+(never split or dropped) into `lastEmittedEnd + 1m` and increments both
+`late_attempts` and `late_total`.
+
+Per-line invariants (checked by the one-node canary gate in
+`fastpath-deploy.md`):
+
+- `attempts == successes + failures + skipped` (`attempts` counts entries into
+  `runCommit`; actual `Store.Commit` invocations are `attempts - skipped`, and
+  each invocation may issue multiple Spanner RPCs via internal client retries).
+- `sum(failure_classes) == failures` (`none` when `failures == 0`, else sorted
+  comma-separated `Class:count` with no spaces).
+- `accepted_entries == committed_leases + refusals + malformed` (across
+  `err == nil` calls to `acceptCommitResults`).
+- `stats_callbacks == successes` whenever `stats_missing_callbacks == 0` and no
+  duplicate callback fired.
+- `late_attempts >= 0` and `in_flight >= 0`.
+- `late_total` is cumulative since process start and never resets:
+  `L_0.late_total == L_0.late_attempts`, and
+  `L_k.late_total == L_{k-1}.late_total + L_k.late_attempts`.
+
+Note that `MaxOutstanding = 1000` bounds only unacknowledged, unexpired messages
+inside the Pub/Sub client; once `maxExtension` (5 m) lapses while retained,
+retained deliveries are bounded only by time and memory and are monitored via
+`pending_count`, `pending_bytes`, and `oldest_delivery_age_ms`.
+
+| Field | Kind | Meaning | How the canary gate reads it (`fastpath-deploy.md`) |
+|---|---|---|---|
+| `window_end` | Timestamp (RFC3339 UTC) | Exclusive end boundary of the 1-minute bucket. | Deduplicate overlapping retries by `insertId`, sort by `window_end`, and require every 1-minute step from `L_0` through `DECISION_UTC` exactly once. Each 10-minute bucket `bucket_end_j` owns `bucket_end_j - 9m .. bucket_end_j`. |
+| `period_s` | Integer (`0..60`) | Whole seconds covered by the bucket (`0..59` for startup or shutdown partial; `60` for full minutes). | Require `L_0.period_s` in `0..59` and `period_s == 60` on every line after `L_0` through `DECISION_UTC` (including all 10 lines of each bucket). |
+| `rounds` | Counter (sum) | `Runtime.round` calls recorded in the minute. | Diagnostic activity count; quiet minutes still emit `rounds > 0` when the loop ticks. |
+| `attempts` | Counter (sum) | Entries into `runCommit` (primary, solo fallback, and `stopAtGap`), including `skipped`. | Checked against `successes + failures + skipped`; summed per 10-minute bucket to compute `node_invocations = node_attempts - node_skipped`. |
+| `successes` | Counter (sum) | `err == nil` commits with `malformed == 0`. | Checked against `attempts` and `stats_callbacks`; summed as `node_successes` for `node_successes <= commit_attempt_count <= node_invocations`, `avg_bytes` comparison, and requiring `sum(node_successes) >= 1`. |
+| `failures` | Counter (sum) | Commits returning `err != nil`, plus `err == nil` commits with `malformed > 0`. | Must be `0` across `L_0..DECISION_UTC` (and any later line returned before `COLLECT_UTC`). |
+| `skipped` | Counter (sum) | `runCommit` entries skipped because `ctx.Err() != nil` before calling `Store.Commit`. | Subtracted from `attempts` for `node_invocations`; must be `0` across `L_0..DECISION_UTC`. |
+| `failure_classes` | String (`none` or `Class:count,...`) | Failure counts by `errorClass(err)` (or `malformed`), sorted with no spaces. | Counts must sum to `failures`; must be `none` when `failures == 0`. |
+| `stats_callbacks` | Counter (sum) | `WithCommitStatSink` callback invocations on clean (`malformed == 0`) commits. | Must equal `successes` on every line (detects missing or duplicate callbacks). |
+| `stats_missing_callbacks` | Counter (sum) | Clean commits where no stats callback fired (`statsCalls == 0`). | Must be `0` on every line. |
+| `stats_nil` | Counter (sum) | Clean single-callback commits whose `CommitStats` was nil (`!StatsPresent`). | Must be `0` on every line (and forces a hold if a post-cutoff late attempt lands with nil stats). |
+| `underestimates` | Counter (sum) | Clean single-callback commits with `StatsPresent` and `ActualMutations > EstMutations`. | Must be `0` on every line from `L_0` through `DECISION_UTC` (and any later line before `COLLECT_UTC`). |
+| `late_attempts` | Counter (sum) | Attempts routed into this bucket because their target `window_end <= lastEmittedEnd`. | Must be `>= 0` and consistent with `late_total` increments. |
+| `late_total` | Cumulative (do not sum) | Cumulative `late_attempts` since process start (never reset). | Check monotonicity on every line; must be `0` on `CUTOFF_UTC` and `DECISION_UTC`. |
+| `in_flight` | Gauge (do not sum) | Attempts inside `runCommit` (between `beginAttempt` and `recordAttempt`) at emission. | Must be `>= 0` on every line; selects `CUTOFF_UTC` (first line `>= END_UTC + 1m` with `in_flight == 0`); must also be `0` on `DECISION_UTC` (else hold and advance `DECISION_UTC`). |
+| `accepted_entries` | Counter (sum) | Total `len(reqs)` processed by `acceptCommitResults` on `err == nil` commits. | Must equal `committed_leases + refusals + malformed`. |
+| `committed_leases` | Counter (sum) | Lease entries accepted as committed by `acceptCommitResults`. | Checked in the `accepted_entries` identity. |
+| `refusals` | Counter (sum) | Lease entries returning one of the 4 recognized conditional refusals (`RefusedVersion`, `RefusedClosed`, `RefusedGap`, `RefusedBoundary`) with zero/empty result fields. | Checked in `accepted_entries`; any unexplained `refusals > 0` stops the gate. |
+| `malformed` | Counter (sum) | Lease entries rejected as malformed by `acceptCommitResults` (also turns the attempt into `failures += 1`, `failure_classes` `malformed`). | Must be `0` on every line across `L_0..DECISION_UTC`. |
+| `pending_count` | Gauge (do not sum) | Retained unacknowledged deliveries across `rt.leases` at emit time. | Monotonic growth across the observation stops the gate (liveness regression). |
+| `pending_bytes` | Gauge (do not sum) | Total payload bytes of retained unacknowledged deliveries at emit time. | Monotonic growth across the observation stops the gate. |
+| `oldest_delivery_age_ms` | Gauge (do not sum) | Age in ms of the oldest retained unacknowledged delivery at emit time (`0` when empty). | Monotonic growth across the observation stops the gate. |
+| `max_batch` | Max (do not sum) | Largest `len(reqs)` attempted in the minute. | Diagnostic context (for batch sizing up to `MaxBatch = 100`). |
+| `max_batch_ms` | Max (do not sum) | Longest single `Store.Commit` duration in ms in the minute. | Diagnostic context (compare against 15 s `StoreDeadline` and ~45 s with rollback). |
+| `max_round_ms` | Max (do not sum) | Longest `Runtime.round` duration in ms in the minute (accumulated across rounds, not overwritten). | Diagnostic context for multi-batch rounds. |
+| `est_bytes_sum` | Counter (sum, clamped at `MaxInt64`) | Sum of `EstBytes` across clean single-callback committed transactions. | Summed per 10-minute bucket as `node_est_bytes_sum`; gate checks unrounded `avg_bytes <= node_est_bytes_sum / node_successes` (or `avg_bytes * node_successes <= node_est_bytes_sum`). |
+| `est_bytes_max` | Max (do not sum) | Maximum per-transaction `EstBytes` in the minute. | Diagnostic context (compare against `MaxCommitBytes`). |
+| `est_mut_sum` | Counter (sum, clamped at `MaxInt64`) | Sum of `EstMutations` across clean single-callback committed transactions. | Diagnostic context beside `actual_mut_sum`. |
+| `est_mut_max` | Max (do not sum) | Maximum per-transaction `EstMutations` in the minute. | Diagnostic context (compare against `MaxCommitMutations`). |
+| `actual_mut_sum` | Counter (sum, clamped at `MaxInt64`) | Sum of `CommitStats.MutationCount` across clean single-callback commits with `StatsPresent`. | Diagnostic context beside `est_mut_sum`. |
+| `actual_mut_max` | Max (do not sum) | Maximum per-transaction `CommitStats.MutationCount` in the minute. | Diagnostic context beside `est_mut_max`. |
+| `shape_manifest_100` | Counter (sum) | Clean single-callback commits where a committed lease with `HoldsListedSeq != nil` wrote `>= 100` holds (`MaxManifestHolds >= 100`). | Informational only; does **not** gate rollout. Record `"not observed"` unless organically `>= 1` inside reconciled buckets. |
+| `shape_charged_accounting` | Counter (sum) | Clean single-callback commits with at least one winner carrying `Charge > 0` across committed leases (`ChargedWinners >= 1`). | Summed only inside reconciled buckets `B_1..B_K`; required live-gate shape (`>= 1`, or extend up to 60 m and record `"not observed"`). |
+| `shape_return_heavy` | Counter (sum) | Clean single-callback commits with at least 5 executed positive return ops that actually released money in the winning callback, counted once per op even across multiple donors (`ExecutedReturns >= 5`). | Summed only inside reconciled buckets `B_1..B_K`; required live-gate shape (`>= 1`, or extend up to 60 m and record `"not observed"`). |
 
 ### A goroutine dump of a hung node
 
