@@ -855,11 +855,12 @@
       "cached_input_token_price_per_m": 40000
     },
     {
-      "display_name": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "display_name": "DeepSeek V4.1-Flash-1214",
       "title": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -872,12 +873,13 @@
       "upstream_id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
       "routable": false,
       "routable_reason": "price-unavailable",
-      "unresolved_since": "2026-12-15"
+      "unresolved_since": "2026-12-15",
+      "context_length": 1048576
     }
   ],
   "source": "https://api.inference.wandb.ai/v1/models",
   "pricing_source": "https://wandb.ai/site/pricing/inference/",
-  "generated_at": "2026-12-15T14:18:06Z",
+  "generated_at": "2026-12-15T16:51:57Z",
   "price_scale": "microdollars_per_million",
   "model_count": 38
 }

@@ -184,6 +184,58 @@ def test_an_overrun_past_the_balance_marks_every_shard_and_a_marked_shard_refuse
     assert _rows(database) == before
 
 
+def _settle_zero_hold(store: Any, held: Any, actual: int, finalizer: str) -> None:
+    if finalizer == "settle_atomic":
+        _settle(store, held, actual)
+        return
+    assert store.typed_finalize_gateway_authorization(
+        held.id,
+        success=True,
+        actual_microdollars=actual,
+        selected_usage_type="Credits",
+    ) is True
+
+
+@pytest.mark.parametrize("finalizer", ["settle_atomic", "typed_finalize"])
+def test_a_zero_hold_overrun_covers_from_donor_shards_and_preserves_hold(
+    monkeypatch: pytest.MonkeyPatch, finalizer: str,
+) -> None:
+    store, database, key = _seed([100, 100], reserved=[0, 10])
+    outcome, held = _authorize(store, key, monkeypatch, estimate=0, candidates=(1, 0))
+    assert outcome == AuthorizeOutcome.ACCEPTED
+    reservation = database.reservations[held.credit_reservation_id]
+    assert (reservation["credit_reserved_micro"], reservation["credit_shard"]) == (0, 1)
+
+    _settle_zero_hold(store, held, 180, finalizer)
+    assert _headrooms(database) == [10, 0]
+    assert _marks(database) == [False, False]
+    assert [int(row["reserved"]) for row in _rows(database)] == [0, 10]
+    assert int(_rows(database)[1]["total_usage"]) == 180
+    assert sum(int(row["total_credits"]) for row in _rows(database)) == 200
+
+
+@pytest.mark.parametrize("finalizer", ["settle_atomic", "typed_finalize"])
+def test_a_zero_hold_overrun_past_the_balance_marks_every_shard_and_refuses(
+    monkeypatch: pytest.MonkeyPatch, finalizer: str,
+) -> None:
+    store, database, key = _seed([100, 100], reserved=[0, 10])
+    outcome, held = _authorize(store, key, monkeypatch, estimate=0, candidates=(1, 0))
+    assert outcome == AuthorizeOutcome.ACCEPTED
+    reservation = database.reservations[held.credit_reservation_id]
+    assert (reservation["credit_reserved_micro"], reservation["credit_shard"]) == (0, 1)
+
+    _settle_zero_hold(store, held, 260, finalizer)
+    assert _headrooms(database) == [100, -170]
+    assert _marks(database) == [True, True]
+    assert [int(row["reserved"]) for row in _rows(database)] == [0, 10]
+    assert int(_rows(database)[1]["total_usage"]) == 260
+    before = _rows(database)
+    assert _authorize(store, key, monkeypatch, estimate=10, candidates=(0, 1)) == (
+        AuthorizeOutcome.INSUFFICIENT_CREDITS, None,
+    )
+    assert _rows(database) == before
+
+
 def test_money_in_repays_the_lowest_negative_shard_first_and_clears_the_mark(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
