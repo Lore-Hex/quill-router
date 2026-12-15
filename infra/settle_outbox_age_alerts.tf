@@ -24,11 +24,26 @@
 # rule it out: a truncated backlog, a missing, epoch or substantially future
 # creation timestamp on a pending row, an invalid row status, or a skipped or
 # failed grace or leased-wait lookup that leaves an old pending row unverified.
-# A row created between observation start and the snapshot read timestamp is
-# treated as age zero for alerting rather than inconclusive. A sustained
-# inconclusive count without an overdue notification indicates persistent
-# lookup failures, capped exclusions, or malformed timestamps that need
+# A row created between observation start and the snapshot's own read timestamp
+# (plus a 50 ms clock-skew tolerance when available, or response receipt time
+# otherwise) is treated as age zero for alerting rather than inconclusive. A
+# sustained inconclusive count without an overdue notification can coexist with
+# severe real lag (for example, more than 100 unresolved rows inside the
+# leased-wait range) and indicates persistent lookup failures, capped
+# exclusions, truncated backlogs, or malformed timestamps that need
 # investigation.
+#
+# Delivery semantics: at most one best-effort line per acknowledged winning
+# unhealthy publication (emitted only after the control-row commit returns).
+# Aborted attempts, retries that lose to a newer observation, and failures
+# before commit emit no line. A delayed line after a newer healthy commit is
+# possible when an earlier winning unhealthy commit returns to its caller after
+# the newer healthy commit lands; the line reflects a genuinely committed
+# observation, though not necessarily the latest durable record at emission
+# time. A line can be lost on a crash between commit and logging, on a
+# swallowed logging handler failure, or on an unknown commit outcome (commit
+# lands on the server while the client returns an unknown outcome). Sustained
+# incidents recover on later publications.
 #
 # The log-based metrics count each emitted line, and the alert policy watches
 # the overdue filter only, notifying at most once an hour while lines keep
@@ -38,17 +53,39 @@
 #
 # The control plane's application logger writes to stderr as
 # "LEVEL logger message" (trusted_router.main, _ApplicationConsoleFormatter),
-# which Cloud Run keeps as the entry's textPayload. The filter matches the
-# level, the logger and the counter's name with the space after it, so no
-# other line, and no longer name, matches. The settle drain worker's output
-# boundary keeps a listed counter's name in the same place
-# (services/settle_drain_observability.py), so the one filter matches the
-# line on an API service and on the worker.
+# which Cloud Run stores in run.googleapis.com%2Fstderr as textPayload.
+# Each filter below restricts entries to:
+#   - resource.type="cloud_run_revision"
+#   - logName="projects/<project>/logs/run.googleapis.com%2Fstderr" (stderr only)
+#   - resource.labels.service_name in local.settle_outbox_age_services:
+#     * "trusted-router-settle-drain" (scripts/deploy/settle_drain_worker.sh),
+#       the only service that currently sets TR_SETTLE_OUTBOX_FAST_DRAIN_ENABLED=true
+#       (scripts/deploy/settle_drain_config.py) and actively calls publish_health.
+#     * "trusted-router" (scripts/deploy/rollout.sh), which exposes
+#       /internal/gateway/settle-outbox/drain and declares the fast-drain env
+#       vars (currently TR_SETTLE_OUTBOX_FAST_DRAIN_ENABLED=false); included so
+#       enabling fast drain there stays covered.
+#     Other services (including trusted-router-public, trusted-router-pool-rounds,
+#     and trusted-router-internal, which omits fast-drain settings and leaves
+#     the flag at its false default) are excluded.
+#   - an anchored, case-sensitive RE2 match (textPayload=~"^...$") permitting
+#     only the exact API-service line shape or the exact scrubbed worker line
+#     shape (services/settle_drain_observability.py), using literal dots ([.])
+#     and unsigned decimal integers.
+# This rejects entries from other services, stdout, different case, INFO
+# wrappers, longer counter names, and extra leading or trailing text. It does
+# not prevent a match if code inside one of the two listed services writes that
+# exact full line directly to stderr.
 
 locals {
+  settle_outbox_age_services = [
+    "trusted-router",
+    "trusted-router-settle-drain",
+  ]
   settle_outbox_age_lines = {
     overdue = {
-      payload  = "WARNING trusted_router.storage_gcp_async_admission metric=settle_outbox_unresolved_overdue_total "
+      metric   = "settle_outbox_unresolved_overdue_total"
+      api_tail = "oldest_seconds=[0-9]+ backlog=[0-9]+"
       notify   = true
       title    = "TR Settle: unresolved outbox age overdue"
       severity = "WARNING"
@@ -56,15 +93,21 @@ locals {
       what     = "A winning, committed settle-drain health publication confirmed unresolved pending work older than 60 seconds after inline-grace and leased-wait exclusions. This catches rows parked under typed-store unavailability, overdue retries and overdue leased-wait parks even when a larger fresh backlog keeps admission p95 low. Dead rows do not trigger this policy. Inconclusive publications (lookup failures, read caps, truncated backlogs or unusable pending timestamps) are counted in `logging.googleapis.com/user/settle_outbox_unresolved_inconclusive` and are not notified."
     }
     inconclusive = {
-      payload = "WARNING trusted_router.storage_gcp_async_admission metric=settle_outbox_unresolved_inconclusive_total "
-      notify  = false
-      what    = "A winning, committed settle-drain health publication could not confirm whether unresolved pending work was within 60 seconds (lookup failure, read cap, truncated backlog, invalid status or unusable pending timestamp). Counted, not notified."
+      metric   = "settle_outbox_unresolved_inconclusive_total"
+      api_tail = "backlog=[0-9]+"
+      notify   = false
+      what     = "A winning, committed settle-drain health publication could not confirm whether unresolved pending work was within 60 seconds (lookup failure, read cap, truncated backlog, invalid status or unusable pending timestamp). Counted, not notified."
     }
   }
+  settle_outbox_age_service_clause = join(" OR ", [
+    for service in local.settle_outbox_age_services : "\"${service}\""
+  ])
   settle_outbox_age_filters = {
     for kind, line in local.settle_outbox_age_lines : kind => join(" AND ", [
       "resource.type=\"cloud_run_revision\"",
-      "textPayload:\"${line.payload}\"",
+      "logName=\"projects/${local.gcp_project_id}/logs/run.googleapis.com%2Fstderr\"",
+      "resource.labels.service_name=(${local.settle_outbox_age_service_clause})",
+      "textPayload=~\"^WARNING trusted_router[.]storage_gcp_async_admission metric=${line.metric} (${line.api_tail}|logger=trusted_router[.]storage_gcp_async_admission level=WARNING exception_class=none)$\"",
     ])
   }
 }

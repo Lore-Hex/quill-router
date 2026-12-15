@@ -5657,15 +5657,31 @@ def test_native_zero_reap_invalid_mark_intent_raises_value_error_before_capabili
             configure_store(InMemoryStore())
 
 
+_NATIVE_FROZEN_INTENT_INPUT_FIELDS = (
+    "settle_origin",
+    "reservation_id",
+    "actual_cost_micro",
+    "selected_endpoint_id",
+    "model_id",
+    "selected_usage_type",
+    "settle_body",
+)
+
+
 @pytest.mark.parametrize("backend", ["spanner-emulator"])
+@pytest.mark.parametrize("field_name", _NATIVE_FROZEN_INTENT_INPUT_FIELDS)
 def test_native_zero_reap_cost_only_correction_releases_instead_of_dead_before_failure_resolution(
     native_emulator_resources: tuple[Any, str],
     monkeypatch: pytest.MonkeyPatch,
     backend: str,
+    field_name: str,
 ) -> None:
-    """Native check: when the identical 40-token body refreshes only cost
-    (142 -> 306) before a 7-attempt failure resolution, the claimed row is
-    released at 7 attempts with no alert rather than marked dead at 8."""
+    """Native check: when a corrected delivery refreshes exactly one field of
+    frozen_intent_inputs before a 7-attempt failure resolution, the claimed row
+    is released at 7 attempts with no alert rather than marked dead at 8."""
+    from dataclasses import fields as dataclass_fields
+    from dataclasses import replace
+
     from trusted_router.services.settle_outbox_apply import ApplyOutcome, apply_frozen_settle
     from trusted_router.storage_gcp_settle_outbox import ENQ_INSERTED, ENQ_REFRESHED
 
@@ -5683,12 +5699,30 @@ def test_native_zero_reap_cost_only_correction_releases_instead_of_dead_before_f
         configure_store(store)
         auth, rid = _seed_leased_row(
             database,
-            suffix=f"costc-{uuid4().hex[:6]}",
+            suffix=f"f{field_name[-4:].replace('_', '')}-{uuid4().hex[:6]}",
             expires_at=dt.datetime(2099, 1, 1, tzinfo=dt.UTC),
         )
         try:
             outbox = SpannerSettleOutbox(database, pt)
-            assert outbox.enqueue(_native_older_row(auth, rid, 40, 142), initial_delay_seconds=0) == ENQ_INSERTED
+            valid_row = _native_older_row(auth, rid, 40, 306)
+            initial_overrides: dict[str, Any] = {
+                "settle_origin": "legacy",
+                "reservation_id": None,
+                "actual_cost_micro": 142,
+                "selected_endpoint_id": None,
+                "model_id": None,
+                "selected_usage_type": "BYOK",
+                "settle_body": _native_older_body(auth, 20).model_dump_json(exclude_none=True),
+            }
+            assert tuple(initial_overrides) == _NATIVE_FROZEN_INTENT_INPUT_FIELDS
+            initial_row = replace(valid_row, **{field_name: initial_overrides[field_name]})
+            differing = [
+                f.name
+                for f in dataclass_fields(SettleOutboxRow)
+                if getattr(initial_row, f.name) != getattr(valid_row, f.name)
+            ]
+            assert differing == [field_name]
+            assert outbox.enqueue(initial_row, initial_delay_seconds=0) == ENQ_INSERTED
             database.run_in_transaction(
                 lambda tx: tx.execute_update(
                     "UPDATE tr_settle_outbox SET attempts=7, last_error=@err, "
@@ -5699,6 +5733,7 @@ def test_native_zero_reap_cost_only_correction_releases_instead_of_dead_before_f
             )
             cands = [r for r in outbox.due(limit=100) if r.authorization_id == auth.id]
             [claimed] = outbox.claim_candidates(cands, lease_seconds=60)
+            assert getattr(claimed, field_name) == initial_overrides[field_name]
             _mark_zero_reap(database, auth, rid, mark=True)
             alerts: list[Any] = []
             monkeypatch.setattr(settle_outbox_drain, "ops_alert", lambda *a, **kw: alerts.append((a, kw)))
@@ -5707,7 +5742,7 @@ def test_native_zero_reap_cost_only_correction_releases_instead_of_dead_before_f
                 patch.setattr(
                     SpannerStore,
                     "get_gateway_authorization",
-                    lambda _self, _aid: (_ for _ in ()).throw(RuntimeError("read failure before cost correction")),
+                    lambda _self, _aid: (_ for _ in ()).throw(RuntimeError(f"read failure before {field_name} correction")),
                 )
                 try:
                     apply_frozen_settle(claimed)
@@ -5724,7 +5759,7 @@ def test_native_zero_reap_cost_only_correction_releases_instead_of_dead_before_f
                     param_types={"exp": pt.TIMESTAMP, "aid": pt.STRING},
                 )
             )
-            assert outbox.enqueue(_native_older_row(auth, rid, 40, 306), initial_delay_seconds=0) == ENQ_REFRESHED
+            assert outbox.enqueue(valid_row, initial_delay_seconds=0) == ENQ_REFRESHED
 
             settle_outbox_drain._resolve_row(
                 outbox, claimed, ApplyOutcome.ERROR, error_note=error_note, apply_error=apply_error,
@@ -5735,7 +5770,7 @@ def test_native_zero_reap_cost_only_correction_releases_instead_of_dead_before_f
             assert released is not None
             assert released.status == "pending"
             assert released.attempts == 7
-            assert released.actual_cost_micro == 306
+            assert getattr(released, field_name) == getattr(valid_row, field_name)
             assert released.last_error == "prior error"
             assert released.lease_owner is None
             expected_gid = generation_id_for_authorization(auth.id)
@@ -5935,13 +5970,23 @@ def test_native_zero_reap_replacement_owner_preserves_live_lease_and_attempts_on
 
 
 @pytest.mark.parametrize("backend", ["spanner-emulator"])
+@pytest.mark.parametrize(
+    ("field_name", "bad_value"),
+    [
+        ("selected_usage_type", None),
+        ("settle_origin", "invalid-origin"),
+        ("settle_body", "{not json"),
+    ],
+)
 def test_native_zero_reap_usage_only_correction_releases_instead_of_dead_after_invalid_validation(
     native_emulator_resources: tuple[Any, str],
     monkeypatch: pytest.MonkeyPatch,
     backend: str,
+    field_name: str,
+    bad_value: Any,
 ) -> None:
-    """Native check: correcting only selected_usage_type from NULL to Credits
-    after failed validation keeps the 7-attempt row pending instead of dead."""
+    """Native check: correcting only a single invalid frozen field after failed
+    validation keeps the 7-attempt row pending instead of dead."""
     from dataclasses import replace
 
     from trusted_router.services.settle_outbox_apply import ApplyOutcome, apply_frozen_settle
@@ -5961,14 +6006,14 @@ def test_native_zero_reap_usage_only_correction_releases_instead_of_dead_after_i
         configure_store(store)
         auth, rid = _seed_leased_row(
             database,
-            suffix=f"usagc-{uuid4().hex[:6]}",
+            suffix=f"iv{field_name[-3:]}-{uuid4().hex[:6]}",
             expires_at=dt.datetime(2099, 1, 1, tzinfo=dt.UTC),
         )
         try:
             outbox = SpannerSettleOutbox(database, pt)
             valid_row = _native_older_row(auth, rid, 40, 306)
-            null_usage_row = replace(valid_row, selected_usage_type=None)
-            assert outbox.enqueue(null_usage_row, initial_delay_seconds=0) == ENQ_INSERTED
+            invalid_row = replace(valid_row, **{field_name: bad_value})
+            assert outbox.enqueue(invalid_row, initial_delay_seconds=0) == ENQ_INSERTED
             database.run_in_transaction(
                 lambda tx: tx.execute_update(
                     "UPDATE tr_settle_outbox SET attempts=7, last_error=@err, "
@@ -5979,7 +6024,7 @@ def test_native_zero_reap_usage_only_correction_releases_instead_of_dead_after_i
             )
             cands = [r for r in outbox.due(limit=100) if r.authorization_id == auth.id]
             [claimed] = outbox.claim_candidates(cands, lease_seconds=60)
-            assert claimed.selected_usage_type is None
+            assert getattr(claimed, field_name) == bad_value
             _mark_zero_reap(database, auth, rid, mark=True)
             alerts: list[Any] = []
             monkeypatch.setattr(settle_outbox_drain, "ops_alert", lambda *a, **kw: alerts.append((a, kw)))
@@ -6004,7 +6049,7 @@ def test_native_zero_reap_usage_only_correction_releases_instead_of_dead_after_i
             assert released is not None
             assert released.status == "pending"
             assert released.attempts == 7
-            assert released.selected_usage_type == "Credits"
+            assert getattr(released, field_name) == getattr(valid_row, field_name)
             assert released.last_error == "prior error"
             assert released.lease_owner is None
             expected_gid = generation_id_for_authorization(auth.id)

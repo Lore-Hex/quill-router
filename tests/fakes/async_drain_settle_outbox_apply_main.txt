@@ -1,9 +1,9 @@
+# Source: src/trusted_router/services/settle_outbox_apply.py on main at 0890d16fa (identical at merge base 8a26f5130).
 from __future__ import annotations
 
 import datetime as dt
 import json
 import logging
-from contextvars import ContextVar
 from dataclasses import replace
 from typing import Any, cast
 
@@ -38,10 +38,7 @@ from trusted_router.partner_billing import PARTNER_OPERATOR_COST_SETTLE_FIELD
 from trusted_router.provider_contracts import provider_input_excludes_cache
 from trusted_router.schemas import GatewaySettleRequest
 from trusted_router.storage import STORE, Generation, typed_billing_store
-from trusted_router.storage_errors import (
-    ZeroReapAuthorizationSettled,
-    transient_store_error_types,
-)
+from trusted_router.storage_errors import transient_store_error_types
 from trusted_router.storage_gcp_authorize import SettleOutcome
 from trusted_router.storage_gcp_codec import (
     generation_workspace_id as _generation_workspace_id,
@@ -60,7 +57,7 @@ logger = logging.getLogger(__name__)
 
 # Retryable infra failures. Typed-origin rows PARK on these (MF4/§6: a
 # whole-backend outage must not burn attempts toward dead); legacy-origin rows
-# map to ERROR (drain backoff). Anything else propagates : an unrecognized
+# map to ERROR (drain backoff). Anything else propagates — an unrecognized
 # exception is a bug, and the drain's generic handler is the right place for it.
 # The concrete exception classes are backend-specific, so `storage_errors`
 # owns that mapping and this module stays free of cloud SDK imports. The set is
@@ -68,14 +65,6 @@ logger = logging.getLogger(__name__)
 # ResourceExhausted (session-pool and admission-control overload)/RetryError/
 # ServiceUnavailable, plus the backend-neutral StoreConflict/StoreUnavailable.
 _TRANSIENT_STORE_EXCS = transient_store_error_types()
-
-# Carries a committed (TypedFinalizeResult, GatewayAuthorization) out of
-# apply_frozen_settle when a synchronous caller records a zero-reap settle,
-# without changing the @frozen_apply 1-argument signature.
-ZERO_REAP_RECORDED: ContextVar[list[tuple[Any, GatewayAuthorization]] | None] = ContextVar(
-    "zero_reap_recorded",
-    default=None,
-)
 #: Settlement kinds written by the regional-quota and spend-lease pilots
 #: (removed 2026-09). Their escrow lived in a ledger that no longer exists, so
 #: nothing can apply them; every such reservation had expired before this code
@@ -574,25 +563,10 @@ def _apply_leased(
         # The store, not the row: parked, as the typed path parks it, with
         # no attempt spent.
         return ApplyOutcome.PARK_TYPED_UNAVAILABLE
-    except ZeroReapAuthorizationSettled as race:
-        if success:
-            return _apply_zero_reap_settle(row, race.authorization, typed_store, generation)
-        return ApplyOutcome.ALREADY_RELEASED_FREE
     if result is None:
-        reconciled = _reconcile_zero_reap_after_leased_race(
-            row,
-            auth,
-            typed_store,
-            success=success,
-            generation=generation,
-            default_outcome=(
-                ApplyOutcome.ALREADY_RELEASED_FREE
-                if not success and decision.charge == 0
-                else ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
-            ),
-        )
-        assert reconciled is not None
-        return reconciled
+        if not success and decision.charge == 0:
+            return ApplyOutcome.ALREADY_RELEASED_FREE
+        return ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
     if decision.success and decision.outcome is None:
         # A settle's own row: a refund's told the settle won is undecided
         # above, and a reap has an outcome. The settle arrived when its
@@ -602,70 +576,6 @@ def _apply_leased(
             settings=settings, arrived_at=row.created_at, closed=decision.closed,
         )
     return ApplyOutcome.SETTLED_NOW
-
-
-def _reconcile_zero_reap_after_leased_race(
-    row: SettleOutboxRow,
-    auth: GatewayAuthorization,
-    typed_store: Any,
-    *,
-    success: bool,
-    generation: Generation | None,
-    default_outcome: str | None,
-) -> str | None:
-    """Reread after a leased finalize lost a race and record zero-reap settle if marked."""
-    try:
-        refreshed = STORE.get_gateway_authorization(auth.id)
-    except _TRANSIENT_STORE_EXCS:
-        return ApplyOutcome.PARK_TYPED_UNAVAILABLE
-    if refreshed is not None and refreshed.settled and refreshed.zero_reap_at is not None:
-        if success:
-            return _apply_zero_reap_settle(row, refreshed, typed_store, generation)
-        return ApplyOutcome.ALREADY_RELEASED_FREE
-    return default_outcome
-
-
-def _apply_zero_reap_settle(
-    row: SettleOutboxRow,
-    auth: GatewayAuthorization,
-    typed_store: Any,
-    generation: Generation | None,
-) -> str:
-    """Record a delayed settle's zero-cost records on a zero-reaped row."""
-    if auth.finalized_generation_id is not None:
-        return ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
-    if generation is None:
-        return ApplyOutcome.INVALID_ROW
-    record_zero_reap = getattr(typed_store, "typed_record_zero_reap_settle", None)
-    if not callable(record_zero_reap):
-        return ApplyOutcome.PARK_TYPED_UNAVAILABLE
-    mark_intent = row.intent_kind if row.lease_owner is None else None
-    intent_payload_hash = (
-        row.payload_hash if mark_intent is not None and row.async_version == 1 else None
-    )
-    try:
-        recorded = record_zero_reap(
-            auth.id,
-            generation=generation,
-            mark_intent=mark_intent,
-            intent_payload_hash=intent_payload_hash,
-        )
-    except _TRANSIENT_STORE_EXCS:
-        return ApplyOutcome.PARK_TYPED_UNAVAILABLE
-    if recorded is not None:
-        sink = ZERO_REAP_RECORDED.get()
-        if sink is not None:
-            sink.append(recorded)
-        return ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
-    try:
-        winning = STORE.get_gateway_authorization(auth.id)
-    except _TRANSIENT_STORE_EXCS:
-        return ApplyOutcome.PARK_TYPED_UNAVAILABLE
-    if winning is not None and winning.settled and (
-        winning.zero_reap_at is None or winning.finalized_generation_id is not None
-    ):
-        return ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
-    return ApplyOutcome.PARK_TYPED_UNAVAILABLE
 
 
 def _apply_typed(
@@ -683,10 +593,6 @@ def _apply_typed(
         # MF4: park typed-origin work until typed storage is available. Returning
         # here is read-only: no legacy reroute, no auth mark, no hold release.
         return ApplyOutcome.PARK_TYPED_UNAVAILABLE
-    if auth.settled and auth.zero_reap_at is not None:
-        if success:
-            return _apply_zero_reap_settle(row, auth, typed_store, generation)
-        return ApplyOutcome.ALREADY_RELEASED_FREE
     if auth.fastpath_envelope is not None:
         return _apply_leased(row, auth, typed_store, success=success, usage_type=usage_type, generation=generation)
     if auth.credit_reservation_id is None:
@@ -790,7 +696,7 @@ def _apply_typed(
             # Deliberately index every available generation, including a genuine
             # zero-cost reaper/refund race. This writes no billing state: the
             # reservation already returned ALREADY_SETTLED, so no credit or key
-            # counter moves. It is not activity-ONLY though : index_after_commit
+            # counter moves. It is not activity-ONLY though — index_after_commit
             # also records a provider benchmark and, when enabled, enqueues an
             # analytics-outbox event. Both are non-billing and at-least-once by
             # design with stable ids, so a replay overwrites rather than
@@ -807,7 +713,7 @@ def _apply_typed(
         # Booked 0 while this row intended a real charge: the hold was resolved
         # WITHOUT our charge (reaper free-release, or a refund won the race).
         # For settle intent this is the §3 lost-charge signal; for refund intent
-        # it is a benign replay : Increment 4 interprets outcome × intent_kind.
+        # it is a benign replay — Increment 4 interprets outcome × intent_kind.
         return ApplyOutcome.ALREADY_RELEASED_FREE
     return ApplyOutcome.ERROR
 

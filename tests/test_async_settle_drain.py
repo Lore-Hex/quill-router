@@ -880,7 +880,9 @@ def test_inline_grace_not_read_past_the_row_bound(fake_store, monkeypatch):
     assert value['p95_age_seconds'] >= 31
 
 
-def test_inline_grace_not_read_from_a_truncated_backlog(fake_store, monkeypatch):
+def test_inline_grace_not_read_from_a_truncated_backlog(fake_store, monkeypatch, caplog):
+    import logging
+
     from trusted_router import storage_gcp_async_admission as adapter
     db = grace_rows(fake_store, (90, 60, 0, None, 'pending'), (30, 60, 0, None, 'pending'))
     reads = []
@@ -890,16 +892,24 @@ def test_inline_grace_not_read_from_a_truncated_backlog(fake_store, monkeypatch)
         return original(self, sql, **kwargs)
     monkeypatch.setattr(_FakeSnapshot, 'execute_sql', spy)
     monkeypatch.setattr(adapter, 'HEALTH_ROW_LIMIT', 2)
-    value = publish_health(db)  # exactly at the bound and complete: read, and the grace row recounted
+    with caplog.at_level(logging.WARNING):
+        value = publish_health(db)  # exactly at the bound and complete: read, and the grace row recounted
     # The 90-s row keeps the gate closed, so the rows parked for the fast path are looked for too.
     assert [sql.split(' FROM ')[0] for sql in reads] == [
         'SELECT unresolved_at, actual_cost_micro, status', 'SELECT unresolved_at, next_attempt_at',
-        'SELECT next_attempt_at, unresolved_at']
+        'SELECT next_attempt_at, unresolved_at', 'SELECT unresolved_at, next_attempt_at']
     assert value['complete'] is True and value['p50_age_seconds'] == 0
+    assert _age_metric_messages(caplog, adapter.UNRESOLVED_OVERDUE_METRIC) == []
+    assert _age_metric_messages(caplog, adapter.UNRESOLVED_INCONCLUSIVE_METRIC) == []
     reads.clear()
+    caplog.clear()
     monkeypatch.setattr(adapter, 'HEALTH_ROW_LIMIT', 1)
-    value = publish_health(db)  # the covering read is truncated: its count of the range proves nothing
+    with caplog.at_level(logging.WARNING):
+        value = publish_health(db)  # the covering read is truncated: its count of the range proves nothing
     assert len(reads) == 1 and value['complete'] is False
+    assert _age_metric_messages(caplog, adapter.UNRESOLVED_OVERDUE_METRIC) == []
+    assert _age_metric_messages(caplog, adapter.UNRESOLVED_INCONCLUSIVE_METRIC) == [
+        f'metric={adapter.UNRESOLVED_INCONCLUSIVE_METRIC} backlog=2']
 
 
 def test_inline_grace_read_failure_publishes_creation_ages(fake_store, monkeypatch, caplog):
@@ -946,17 +956,27 @@ def test_inline_grace_read_only_when_a_row_could_turn_the_gate(fake_store, monke
     assert (since, until) == pytest.approx((value['observed_at'] - 66, value['observed_at'] - 5), abs=1e-3)
     assert value['p50_age_seconds'] == 0 and value['p95_age_seconds'] >= 150  # the 150-s row still counts
 
-    # A 90-s row falls inside the alert's extended grace range (through 121 s), uses the same
-    # single snapshot, and preserves admission's 66 s semantics (p95 stays >= 90).
+    # A 90-s row falls inside the alert's extra grace range (66 to 121 s). Admission keeps its
+    # exact 5-to-66 s grace query (and leased-wait query since p95 >= 90); the alert reads 66 to
+    # 121 s separately after admission's values are fixed, all on the same snapshot.
     reads.clear()
     created_90 = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=90)
     db.settle_outbox[('fast-1', 'settle')].update(
         created_at=created_90.isoformat(), next_attempt_at=(created_90 + dt.timedelta(seconds=60)).isoformat())
     value_90 = publish_health(db)
-    assert len(reads) == 3 and reads[0][0] is reads[1][0] is reads[2][0]
-    since_90, until_90 = (dt.datetime.fromisoformat(reads[1][2][k].replace('Z', '+00:00')).timestamp()
-                          for k in ('since', 'until'))
-    assert (since_90, until_90) == pytest.approx((value_90['observed_at'] - 121, value_90['observed_at'] - 5), abs=1e-3)
+    assert len(reads) == 4 and reads[0][0] is reads[1][0] is reads[2][0] is reads[3][0]
+    assert [sql.split(' FROM ')[0] for _, sql, _ in reads] == [
+        'SELECT unresolved_at, actual_cost_micro, status',
+        'SELECT unresolved_at, next_attempt_at',
+        'SELECT next_attempt_at, unresolved_at',
+        'SELECT unresolved_at, next_attempt_at',
+    ]
+    adm_since, adm_until = (dt.datetime.fromisoformat(reads[1][2][k].replace('Z', '+00:00')).timestamp()
+                            for k in ('since', 'until'))
+    assert (adm_since, adm_until) == pytest.approx((value_90['observed_at'] - 66, value_90['observed_at'] - 5), abs=1e-3)
+    alert_since, alert_until = (dt.datetime.fromisoformat(reads[3][2][k].replace('Z', '+00:00')).timestamp()
+                                for k in ('since', 'until'))
+    assert (alert_since, alert_until) == pytest.approx((value_90['observed_at'] - 121, value_90['observed_at'] - 66), abs=1e-3)
     assert value_90['p50_age_seconds'] == 0 and value_90['p95_age_seconds'] >= 90
 
 
@@ -1050,41 +1070,66 @@ def test_leased_wait_takes_only_its_share_of_equal_ages(fake_store):
     assert publish_health(db)['p95_age_seconds'] == 0
 
 
-def test_leased_wait_not_read_past_the_row_bound(fake_store, monkeypatch):
+def test_leased_wait_not_read_past_the_row_bound(fake_store, monkeypatch, caplog):
+    import logging
+
     from trusted_router import storage_gcp_async_admission as adapter
     db = wait_rows(fake_store, (31, 200, WAITING), (30, 200, WAITING))
     reads = read_spy(monkeypatch)
     monkeypatch.setattr(adapter, 'LEASED_WAIT_ROW_LIMIT', 2)
-    assert publish_health(db)['p95_age_seconds'] == 0  # exactly at the bound: read
+    with caplog.at_level(logging.WARNING):
+        assert publish_health(db)['p95_age_seconds'] == 0  # exactly at the bound: read
     assert [sql for sql, _ in reads] == [BACKLOG_READ, GRACE_READ, WAIT_READ] and reads[2][1]['limit'] == 2
+    assert _age_metric_messages(caplog, adapter.UNRESOLVED_OVERDUE_METRIC) == []
+    assert _age_metric_messages(caplog, adapter.UNRESOLVED_INCONCLUSIVE_METRIC) == []
     reads.clear()
+    caplog.clear()
     monkeypatch.setattr(adapter, 'LEASED_WAIT_ROW_LIMIT', 1)
-    value = publish_health(db)  # two rows in range, bound one: not read, every age stands
+    with caplog.at_level(logging.WARNING):
+        value = publish_health(db)  # two rows in range, bound one: not read, every age stands
     assert [sql for sql, _ in reads] == [BACKLOG_READ, GRACE_READ] and value['p95_age_seconds'] >= 31
+    assert _age_metric_messages(caplog, adapter.UNRESOLVED_OVERDUE_METRIC) == []
+    assert _age_metric_messages(caplog, adapter.UNRESOLVED_INCONCLUSIVE_METRIC) == []
 
 
-def test_leased_wait_bound_counts_every_row_in_the_range(fake_store, monkeypatch):
+def test_leased_wait_bound_counts_every_row_in_the_range(fake_store, monkeypatch, caplog):
+    import logging
+
     # The bound is on the backlog's rows in the range, whatever they are: with a fast path
     # deciding nothing beside other work, every age stands.
     from trusted_router import storage_gcp_async_admission as adapter
     db = wait_rows(fake_store, (30, 200, WAITING), (3600, 0, None), (7200, 0, None))
     monkeypatch.setattr(adapter, 'LEASED_WAIT_ROW_LIMIT', 2)
     reads = read_spy(monkeypatch)
-    value = publish_health(db)
+    with caplog.at_level(logging.WARNING):
+        value = publish_health(db)
     assert WAIT_READ not in [sql for sql, _ in reads] and value['p50_age_seconds'] >= 3600
+    assert _age_metric_messages(caplog, adapter.UNRESOLVED_OVERDUE_METRIC) == []
+    assert _age_metric_messages(caplog, adapter.UNRESOLVED_INCONCLUSIVE_METRIC) == [
+        f'metric={adapter.UNRESOLVED_INCONCLUSIVE_METRIC} backlog=3']
 
 
-def test_leased_wait_not_read_from_a_truncated_backlog(fake_store, monkeypatch):
+def test_leased_wait_not_read_from_a_truncated_backlog(fake_store, monkeypatch, caplog):
+    import logging
+
     from trusted_router import storage_gcp_async_admission as adapter
     db = wait_rows(fake_store, (90, 200, WAITING), (30, 200, WAITING))
     reads = read_spy(monkeypatch)
     monkeypatch.setattr(adapter, 'HEALTH_ROW_LIMIT', 2)
-    value = publish_health(db)  # exactly at the bound and complete: read
+    with caplog.at_level(logging.WARNING):
+        value = publish_health(db)  # exactly at the bound and complete: read
     assert WAIT_READ in [sql for sql, _ in reads] and value['complete'] is True and value['p95_age_seconds'] == 0
+    assert _age_metric_messages(caplog, adapter.UNRESOLVED_OVERDUE_METRIC) == []
+    assert _age_metric_messages(caplog, adapter.UNRESOLVED_INCONCLUSIVE_METRIC) == []
     reads.clear()
+    caplog.clear()
     monkeypatch.setattr(adapter, 'HEALTH_ROW_LIMIT', 1)
-    value = publish_health(db)  # the covering read is truncated: its count of the range proves nothing
+    with caplog.at_level(logging.WARNING):
+        value = publish_health(db)  # the covering read is truncated: its count of the range proves nothing
     assert [sql for sql, _ in reads] == [BACKLOG_READ] and value['complete'] is False
+    assert _age_metric_messages(caplog, adapter.UNRESOLVED_OVERDUE_METRIC) == []
+    assert _age_metric_messages(caplog, adapter.UNRESOLVED_INCONCLUSIVE_METRIC) == [
+        f'metric={adapter.UNRESOLVED_INCONCLUSIVE_METRIC} backlog=2']
 
 
 def test_leased_wait_read_failure_publishes_the_ages_as_counted(fake_store, monkeypatch, caplog):
@@ -1692,11 +1737,25 @@ def test_unresolved_age_extended_inline_grace_counts_overdue_time_through_120s(
 
     raw_age = now.timestamp() - created.timestamp()
     with db.snapshot(multi_use=True) as snapshot:
-        adm_counted, alert_counted, _adj, inc = adapter._ages_from_due(
-            snapshot, now.timestamp(), [raw_age], ['pending'], [raw_age],
+        adm_counted, adm_grace_due, adm_grace_state = adapter._admission_ages_from_due(
+            snapshot, now.timestamp(), [raw_age],
+        )
+        assert adapter._ages_from_due(snapshot, now.timestamp(), [raw_age]) == adm_counted
+        alert_oldest, inc = adapter._classify_unresolved_age_for_alert(
+            snapshot,
+            observed=now.timestamp(),
+            read_ts_ns=None,
+            read_after=now.timestamp(),
+            ages=[raw_age],
+            statuses=['pending'],
+            stamps=[created.timestamp()],
+            adm_grace_due=adm_grace_due,
+            adm_grace_state=adm_grace_state,
+            adm_waits=None,
+            adm_waits_state='not_checked',
         )
     assert inc is False
-    assert alert_counted == [pytest.approx(expected_counted)]
+    assert alert_oldest == pytest.approx(expected_counted)
     # Admission keeps its 66 s inline-grace bound: rows > 66 s stay at creation age for p95.
     expected_adm = expected_counted if creation_age <= 66.0 else creation_age
     assert adm_counted == [pytest.approx(expected_adm)]
@@ -1737,8 +1796,8 @@ def test_unresolved_age_grace_failure_or_cap_marks_75s_row_inconclusive_not_over
             status='pending',
         )
 
-    # Cap exceeded: no grace read for alert, marks publication inconclusive (not overdue).
-    monkeypatch.setattr(adapter, 'GRACE_ROW_LIMIT', 1)
+    # Alert cap exceeded: no alert grace read, marks publication inconclusive (not overdue).
+    monkeypatch.setattr(adapter, 'ALERT_GRACE_ROW_LIMIT', 1)
     with caplog.at_level(logging.WARNING):
         value_capped = publish_health(db)
     assert value_capped['p95_age_seconds'] >= 76.0
@@ -1749,7 +1808,7 @@ def test_unresolved_age_grace_failure_or_cap_marks_75s_row_inconclusive_not_over
 
     # Grace read fails: admission keeps creation ages, alert marks publication inconclusive.
     caplog.clear()
-    monkeypatch.setattr(adapter, 'GRACE_ROW_LIMIT', 100)
+    monkeypatch.setattr(adapter, 'ALERT_GRACE_ROW_LIMIT', 100)
     monkeypatch.setattr(adapter, '_read_failure_logs', {})
     orig_exec = _FakeSnapshot.execute_sql
 
@@ -1892,3 +1951,482 @@ def test_unresolved_age_leased_wait_park_overdue_by_61s_counts_61s_and_emits_ove
         f'metric={adapter.UNRESOLVED_OVERDUE_METRIC} oldest_seconds=61 backlog=1'
     ]
     assert _age_metric_messages(caplog, adapter.UNRESOLVED_INCONCLUSIVE_METRIC) == []
+
+
+_FROZEN_ADMISSION_FIXTURE = 'async_drain_storage_gcp_async_admission_main.txt'
+_FROZEN_ADMISSION_AST_SHA256 = 'ec9a8fa09cbdbab4ae07f855577caddf9da053a4d918bc4036e6d719f58bd78f'
+
+
+def _load_frozen_admission() -> dict[str, object]:
+    from pathlib import Path
+
+    path = Path(__file__).parent / 'fakes' / _FROZEN_ADMISSION_FIXTURE
+    namespace: dict[str, object] = {'__name__': 'frozen_storage_gcp_async_admission', '__file__': str(path)}
+    exec(compile(path.read_text(encoding='utf-8'), str(path), 'exec'), namespace)  # noqa: S102
+    return namespace
+
+
+def test_frozen_admission_fixture_ast_pin() -> None:
+    import ast
+    from pathlib import Path
+
+    from tests.test_authorize_hold_time import _ast_sha256
+
+    path = Path(__file__).parent / 'fakes' / _FROZEN_ADMISSION_FIXTURE
+    assert _ast_sha256(ast.parse(path.read_text(encoding='utf-8'))) == _FROZEN_ADMISSION_AST_SHA256
+
+
+def _seed_admission_diff_db(base: float, rows: list[tuple[float, float, str | None, int | None]]):
+    store, db = make_fake_store()
+    now = dt.datetime.fromtimestamp(base, dt.UTC)
+    box = _outbox(store)
+    for idx, (age, due_offset, note, async_version) in enumerate(rows):
+        aid = f'diff-{idx}'
+        box.enqueue(_row(_bare_authorization(aid)))
+        created = now - dt.timedelta(seconds=age)
+        db.settle_outbox[(aid, 'settle')].update(
+            created_at=created.isoformat().replace('+00:00', 'Z'),
+            next_attempt_at=(created + dt.timedelta(seconds=due_offset)).isoformat().replace('+00:00', 'Z'),
+            attempts=0,
+            async_version=async_version,
+            status='pending',
+            last_error=note,
+        )
+    return db
+
+
+@pytest.mark.parametrize(
+    'case',
+    [
+        'low_p95_with_leased_waits',
+        'grace_30_and_75',
+        'grace_30_and_75_extended_timeout',
+        'grace_read_cap_100_and_100',
+        'grace_read_cap_100_and_101',
+        'fail_backlog',
+        'fail_admission_grace',
+        'fail_admission_grace_62s',
+        'fail_admission_leased_wait',
+        'fail_alert_leased_wait',
+    ],
+)
+def test_publish_health_matches_frozen_main_for_admission(monkeypatch, caplog, case):
+    import logging
+
+    from google.api_core.exceptions import DeadlineExceeded
+
+    from trusted_router import storage_gcp_async_admission as adapter
+
+    base = 1_791_244_801.0
+    monkeypatch.setattr(time, 'time', lambda: base)
+
+    # Row tuple: (creation_age_s, due_after_creation_s, last_error, async_version)
+    if case in ('low_p95_with_leased_waits', 'fail_alert_leased_wait'):
+        specs = [(1.0, 0.0, None, 1)] * 37 + [(4.0, 0.0, None, 1)] + [(3600.0, 3800.0, WAITING, 1)] * 2
+    elif case in ('grace_30_and_75', 'grace_30_and_75_extended_timeout', 'fail_admission_grace'):
+        specs = [(30.0, 60.0, None, None)] * 19 + [(75.0, 60.0, None, None)]
+    elif case == 'grace_read_cap_100_and_100':
+        specs = [(30.0, 60.0, None, None)] * 100 + [(75.0, 60.0, None, None)] * 100
+    elif case == 'grace_read_cap_100_and_101':
+        specs = [(30.0, 60.0, None, None)] * 100 + [(75.0, 60.0, None, None)] * 101
+    elif case == 'fail_backlog':
+        specs = [(75.0, 0.0, PARKED, 1)]
+    elif case == 'fail_admission_grace_62s':
+        specs = [(62.0, 60.0, None, None)]
+    elif case == 'fail_admission_leased_wait':
+        specs = [(3600.0, 3800.0, WAITING, 1)]
+    else:
+        raise AssertionError(case)
+
+    frozen_ns = _load_frozen_admission()
+    frozen_publish = frozen_ns['publish_health']
+    frozen_read = frozen_ns['read_health']
+    frozen_logs = frozen_ns['_read_failure_logs']
+    assert callable(frozen_publish) and callable(frozen_read) and isinstance(frozen_logs, dict)
+
+    def run_one(publisher, reader, clear_logs):
+        db = _seed_admission_diff_db(base, specs)
+        clear_logs()
+        reads = []
+        original = _FakeSnapshot.execute_sql
+
+        def wrapped(self, sql, **kwargs):
+            head = sql.split(' FROM ')[0]
+            params = kwargs.get('params') or {}
+            if head == BACKLOG_READ and case == 'fail_backlog':
+                raise DeadlineExceeded('backlog timeout')
+            if head == GRACE_READ:
+                since = dt.datetime.fromisoformat(params['since'].replace('Z', '+00:00')).timestamp()
+                until = dt.datetime.fromisoformat(params['until'].replace('Z', '+00:00')).timestamp()
+                if case == 'grace_30_and_75_extended_timeout' and since < base - 66.5:
+                    raise DeadlineExceeded('extended grace timeout')
+                if case in ('fail_admission_grace', 'fail_admission_grace_62s') and since >= base - 66.5 and until >= base - 5.5:
+                    raise DeadlineExceeded('admission grace timeout')
+            if head == WAIT_READ:
+                until = dt.datetime.fromisoformat(params['until'].replace('Z', '+00:00')).timestamp()
+                if case == 'fail_admission_leased_wait' and until >= base - 5.5:
+                    raise DeadlineExceeded('admission leased-wait timeout')
+                if case == 'fail_alert_leased_wait' and until < base - 5.5:
+                    raise DeadlineExceeded('alert leased-wait timeout')
+            result = list(original(self, sql, **kwargs))
+            reads.append((head, dict(params), len(result)))
+            return result
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(_FakeSnapshot, 'execute_sql', wrapped)
+            try:
+                returned = publisher(db)
+            except Exception as exc:  # noqa: BLE001
+                return ('error', type(exc), str(exc)), reader(db), reads
+        return ('ok', returned), reader(db), reads
+
+    main_outcome, main_stored, main_reads = run_one(frozen_publish, frozen_read, frozen_logs.clear)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        branch_outcome, branch_stored, branch_reads = run_one(
+            adapter.publish_health, adapter.read_health, lambda: adapter._read_failure_logs.clear(),
+        )
+
+    assert branch_outcome == main_outcome
+    assert branch_stored == main_stored
+    overdue = _age_metric_messages(caplog, adapter.UNRESOLVED_OVERDUE_METRIC)
+    inconclusive = _age_metric_messages(caplog, adapter.UNRESOLVED_INCONCLUSIVE_METRIC)
+    assert overdue == []
+
+    if case == 'low_p95_with_leased_waits':
+        assert branch_stored['p95_age_seconds'] == pytest.approx(4.0)
+        assert [head for head, _, _ in main_reads] == [BACKLOG_READ]
+        assert [head for head, _, _ in branch_reads] == [BACKLOG_READ, WAIT_READ]
+        assert inconclusive == []
+    elif case == 'grace_30_and_75':
+        assert branch_stored['p95_age_seconds'] == pytest.approx(0.0)
+        assert branch_reads[:2] == main_reads
+        assert len(branch_reads) == 3 and branch_reads[2][0] == GRACE_READ
+        assert inconclusive == []
+    elif case == 'grace_30_and_75_extended_timeout':
+        assert branch_stored['p95_age_seconds'] == pytest.approx(0.0)
+        assert decode_health(branch_stored, now=time.monotonic(), wall=base) is not None
+        assert branch_reads == main_reads
+        assert inconclusive == [f'metric={adapter.UNRESOLVED_INCONCLUSIVE_METRIC} backlog=20']
+    elif case == 'grace_read_cap_100_and_100':
+        main_grace = [r for r in main_reads if r[0] == GRACE_READ]
+        branch_grace = [r for r in branch_reads if r[0] == GRACE_READ]
+        assert len(main_grace) == 1 and main_grace[0][2] == 100
+        assert len(branch_grace) == 2 and branch_grace[0] == main_grace[0]
+        assert branch_grace[1][1]['limit'] == adapter.ALERT_GRACE_ROW_LIMIT and branch_grace[1][2] == 100
+        assert inconclusive == []
+    elif case == 'grace_read_cap_100_and_101':
+        main_grace = [r for r in main_reads if r[0] == GRACE_READ]
+        branch_grace = [r for r in branch_reads if r[0] == GRACE_READ]
+        assert len(main_grace) == 1 and branch_grace == main_grace
+        assert inconclusive == [f'metric={adapter.UNRESOLVED_INCONCLUSIVE_METRIC} backlog=201']
+    elif case == 'fail_backlog':
+        assert branch_outcome[0] == 'error' and branch_outcome[1] is DeadlineExceeded
+        assert branch_stored is None and inconclusive == []
+    elif case == 'fail_admission_grace':
+        assert branch_stored['p95_age_seconds'] == pytest.approx(30.0)
+        assert inconclusive == []
+    elif case == 'fail_admission_grace_62s':
+        assert branch_stored['p95_age_seconds'] == pytest.approx(62.0)
+        assert inconclusive == [f'metric={adapter.UNRESOLVED_INCONCLUSIVE_METRIC} backlog=1']
+    elif case == 'fail_admission_leased_wait':
+        assert branch_stored['p95_age_seconds'] == pytest.approx(3600.0)
+        assert inconclusive == [f'metric={adapter.UNRESOLVED_INCONCLUSIVE_METRIC} backlog=1']
+    elif case == 'fail_alert_leased_wait':
+        assert branch_stored['p95_age_seconds'] == pytest.approx(4.0)
+        assert inconclusive == [f'metric={adapter.UNRESOLVED_INCONCLUSIVE_METRIC} backlog=40']
+
+
+def _attach_rendered_admission_logger():
+    import logging
+    from contextlib import contextmanager
+
+    from trusted_router.main import _ApplicationConsoleFormatter
+
+    @contextmanager
+    def _ctx():
+        lines: list[str] = []
+
+        class _Handler(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                lines.append(self.format(record))
+
+        handler = _Handler(logging.DEBUG)
+        handler.setFormatter(_ApplicationConsoleFormatter('%(levelname)s %(name)s %(message)s'))
+        target = logging.getLogger('trusted_router.storage_gcp_async_admission')
+        prev_level = target.level
+        target.addHandler(handler)
+        target.setLevel(logging.DEBUG)
+        try:
+            yield lambda: [line for line in lines if 'metric=settle_outbox_unresolved_' in line]
+        finally:
+            target.setLevel(prev_level)
+            target.removeHandler(handler)
+
+    return _ctx()
+
+
+def test_unresolved_age_emits_once_after_abort_and_successful_retry(monkeypatch):
+    from trusted_router import storage_gcp_async_admission as adapter
+
+    _freeze_rpc_clocks(monkeypatch)
+    base = 1_791_244_801.0
+    monkeypatch.setattr(time, 'time', lambda: base)
+    backlog_db = _seed_admission_diff_db(base, [(75.0, 60.0, PARKED, 1)])
+    spanner = _ControlRowSpanner()
+    db = _SdkDatabase(backlog_db, api=spanner.api())
+
+    def bump_with_older_record():
+        older = healthy(observed_at=base - 10.0, worker_heartbeat=base - 10.0, backlog_count=0, sample_count=0, frozen_micro=0, p50_age_seconds=0.0, p95_age_seconds=0.0, oldest_unresolved_age_seconds=0.0)
+        spanner.rows[(HEALTH_KIND, HEALTH_ID)] = (json.dumps(older), 1)
+
+    spanner.on_read = bump_with_older_record
+    commit_boundary_counts: list[int] = []
+
+    with _attach_rendered_admission_logger() as metric_lines:
+        orig_commit = db.api.commit
+
+        def spy_commit(*args, **kwargs):
+            commit_boundary_counts.append(len(metric_lines()))
+            assert metric_lines() == []
+            return orig_commit(*args, **kwargs)
+
+        db.api.commit = spy_commit
+        value = publish_health(db)
+        final_lines = metric_lines()
+
+    assert commit_boundary_counts == [0, 0]
+    assert spanner.aborted == [b'txn-1']
+    assert spanner.commits == [b'txn-2']
+    assert spanner.live == {}
+    assert spanner.body(HEALTH_ID) == value
+    assert value['backlog_count'] == 1
+    assert value['oldest_unresolved_age_seconds'] == pytest.approx(75.0)
+    assert final_lines == [
+        f'WARNING trusted_router.storage_gcp_async_admission metric={adapter.UNRESOLVED_OVERDUE_METRIC} oldest_seconds=75 backlog=1'
+    ]
+
+
+def test_unresolved_age_emits_no_line_when_abort_loses_to_newer_healthy_publisher(monkeypatch):
+    _freeze_rpc_clocks(monkeypatch)
+    base = 1_791_244_801.0
+    clock = [base]
+    monkeypatch.setattr(time, 'time', lambda: clock[0])
+    spanner = _ControlRowSpanner()
+    older_db = _SdkDatabase(_seed_admission_diff_db(base, [(75.0, 60.0, PARKED, 1)]), api=spanner.api())
+    newer_db = _SdkDatabase(make_fake_store()[1], api=spanner.api())
+    published: dict[str, dict[str, object]] = {}
+
+    def publish_newer():
+        clock[0] = base + 10.0
+        published['newer'] = publish_health(newer_db)
+
+    spanner.on_read = publish_newer
+    commit_boundary_counts: list[int] = []
+
+    with _attach_rendered_admission_logger() as metric_lines:
+        orig_commit = older_db.api.commit
+
+        def spy_commit(*args, **kwargs):
+            commit_boundary_counts.append(len(metric_lines()))
+            assert metric_lines() == []
+            return orig_commit(*args, **kwargs)
+
+        older_db.api.commit = spy_commit
+        published['older'] = publish_health(older_db)
+        final_lines = metric_lines()
+
+    assert commit_boundary_counts == [0, 0]
+    assert spanner.aborted == [b'txn-1']
+    assert spanner.commits == [b'txn-2', b'txn-3']
+    assert spanner.live == {}
+    assert spanner.body(HEALTH_ID) == published['newer']
+    assert spanner.body(HEALTH_ID)['backlog_count'] == 0
+    assert final_lines == []
+
+
+def test_unresolved_age_emits_no_line_on_failure_before_commit(monkeypatch):
+    from google.api_core.exceptions import DeadlineExceeded
+
+    _freeze_rpc_clocks(monkeypatch)
+    base = 1_791_244_801.0
+    monkeypatch.setattr(time, 'time', lambda: base)
+    spanner = _ControlRowSpanner()
+    spanner.slow_commits = 1
+    db = _SdkDatabase(_seed_admission_diff_db(base, [(75.0, 60.0, PARKED, 1)]), api=spanner.api())
+    commit_boundary_counts: list[int] = []
+
+    with _attach_rendered_admission_logger() as metric_lines:
+        orig_commit = db.api.commit
+
+        def spy_commit(*args, **kwargs):
+            commit_boundary_counts.append(len(metric_lines()))
+            assert metric_lines() == []
+            return orig_commit(*args, **kwargs)
+
+        db.api.commit = spy_commit
+        with pytest.raises(DeadlineExceeded):
+            publish_health(db)
+        final_lines = metric_lines()
+
+    assert commit_boundary_counts == [0]
+    assert (HEALTH_KIND, HEALTH_ID) not in spanner.rows
+    assert spanner.commits == []
+    assert spanner.rollbacks == [b'txn-1']
+    assert spanner.live == {}
+    assert final_lines == []
+
+
+def test_unresolved_age_truncated_backlog_with_pending_older_than_11101s_emits_overdue(
+    fake_store, monkeypatch, caplog
+):
+    import logging
+
+    from trusted_router import storage_gcp_async_admission as adapter
+
+    db = wait_rows(fake_store, (11_102, 0, None), (30, 0, None), frozen=monkeypatch)
+    monkeypatch.setattr(adapter, 'HEALTH_ROW_LIMIT', 1)
+    with caplog.at_level(logging.WARNING):
+        value = publish_health(db)
+    assert value['complete'] is False
+    assert _age_metric_messages(caplog, adapter.UNRESOLVED_OVERDUE_METRIC) == [
+        f'metric={adapter.UNRESOLVED_OVERDUE_METRIC} oldest_seconds=11102 backlog=2'
+    ]
+    assert _age_metric_messages(caplog, adapter.UNRESOLVED_INCONCLUSIVE_METRIC) == []
+
+
+@pytest.mark.parametrize('alert_only', [False, True], ids=['admission-capped', 'alert-only-capped'])
+def test_unresolved_age_capped_leased_wait_over_old_legitimate_waits_emits_inconclusive(
+    fake_store, monkeypatch, caplog, alert_only
+):
+    import logging
+
+    from trusted_router import storage_gcp_async_admission as adapter
+
+    specs = [(3600, 200, WAITING), (7200, 200, WAITING)]
+    if alert_only:
+        specs.extend([(1, 0, None)] * 40)
+    db = wait_rows(fake_store, *specs, frozen=monkeypatch)
+    reads = read_spy(monkeypatch)
+    if alert_only:
+        monkeypatch.setattr(adapter, 'ALERT_LEASED_WAIT_ROW_LIMIT', 1)
+    else:
+        monkeypatch.setattr(adapter, 'LEASED_WAIT_ROW_LIMIT', 1)
+    with caplog.at_level(logging.WARNING):
+        publish_health(db)
+    assert WAIT_READ not in [sql for sql, _ in reads]
+    assert _age_metric_messages(caplog, adapter.UNRESOLVED_OVERDUE_METRIC) == []
+    assert _age_metric_messages(caplog, adapter.UNRESOLVED_INCONCLUSIVE_METRIC) == [
+        f'metric={adapter.UNRESOLVED_INCONCLUSIVE_METRIC} backlog={len(specs)}'
+    ]
+
+
+@pytest.mark.parametrize(
+    'park_spec',
+    [(61, 60, PARKED), (600, -61, WAITING)],
+    ids=['typed-unavailable-park', 'leased-wait-park-overdue'],
+)
+def test_unresolved_age_61s_overdue_park_beside_unusable_pending_timestamp_emits_overdue(
+    fake_store, monkeypatch, caplog, park_spec
+):
+    import logging
+
+    from trusted_router import storage_gcp_async_admission as adapter
+
+    db = wait_rows(fake_store, park_spec, (30, 0, None), frozen=monkeypatch)
+    db.settle_outbox[('fast-1', 'settle')]['created_at'] = None
+    with caplog.at_level(logging.WARNING):
+        value = publish_health(db)
+    assert value['complete'] is False
+    assert _age_metric_messages(caplog, adapter.UNRESOLVED_OVERDUE_METRIC) == [
+        f'metric={adapter.UNRESOLVED_OVERDUE_METRIC} oldest_seconds=61 backlog=2'
+    ]
+    assert _age_metric_messages(caplog, adapter.UNRESOLVED_INCONCLUSIVE_METRIC) == []
+
+
+@pytest.mark.parametrize('with_snapshot_ts', [False, True], ids=['no-snap-ts', 'with-snap-ts'])
+def test_unresolved_age_creation_10s_after_frozen_read_is_inconclusive(
+    fake_store, monkeypatch, caplog, with_snapshot_ts
+):
+    import logging
+
+    from trusted_router import storage_gcp_async_admission as adapter
+
+    base = 1_791_244_801.0
+    monkeypatch.setattr(time, 'time', lambda: base)
+    store, db = fake_store
+    box = _outbox(store)
+    box.enqueue(_row(_bare_authorization('future-10s')))
+    created = dt.datetime.fromtimestamp(base + 10.0, dt.UTC)
+    db.settle_outbox[('future-10s', 'settle')].update(
+        created_at=created.isoformat().replace('+00:00', 'Z'),
+        next_attempt_at=(created + dt.timedelta(seconds=60)).isoformat().replace('+00:00', 'Z'),
+        async_version=1,
+        attempts=0,
+        last_error=None,
+        status='pending',
+    )
+    if with_snapshot_ts:
+        orig_exec = _FakeSnapshot.execute_sql
+
+        def exec_with_read_ts(self, *args, **kwargs):
+            result = orig_exec(self, *args, **kwargs)
+            self._transaction_read_timestamp = dt.datetime.fromtimestamp(base, dt.UTC)
+            return result
+
+        monkeypatch.setattr(_FakeSnapshot, 'execute_sql', exec_with_read_ts)
+
+    with caplog.at_level(logging.WARNING):
+        value = publish_health(db)
+    assert value['complete'] is False
+    assert _age_metric_messages(caplog, adapter.UNRESOLVED_OVERDUE_METRIC) == []
+    assert _age_metric_messages(caplog, adapter.UNRESOLVED_INCONCLUSIVE_METRIC) == [
+        f'metric={adapter.UNRESOLVED_INCONCLUSIVE_METRIC} backlog=1'
+    ]
+
+
+@pytest.mark.parametrize(
+    ('created_offset_s', 'expect_inconclusive'),
+    [
+        (0.040, False),  # +10 ms snapshot + 50 ms skew tolerance covers +40 ms
+        (0.900, True),   # +10 ms snapshot, +900 ms creation, +1.2 s response receipt -> inconclusive
+    ],
+    ids=['within-skew-tolerance', 'past-snapshot-before-response'],
+)
+def test_unresolved_age_uses_snapshot_read_timestamp_cutoff_not_response_receipt(
+    fake_store, monkeypatch, caplog, created_offset_s, expect_inconclusive
+):
+    import logging
+
+    from trusted_router import storage_gcp_async_admission as adapter
+
+    base = 1_791_244_801.0
+    clock = [base]
+    monkeypatch.setattr(time, 'time', lambda: clock[0])
+    store, db = fake_store
+    box = _outbox(store)
+    box.enqueue(_row(_bare_authorization('snap-cutoff-0')))
+    created = dt.datetime.fromtimestamp(base + created_offset_s, dt.UTC)
+    db.settle_outbox[('snap-cutoff-0', 'settle')].update(
+        created_at=created.isoformat().replace('+00:00', 'Z'),
+        next_attempt_at=(created + dt.timedelta(seconds=60)).isoformat().replace('+00:00', 'Z'),
+        async_version=None,
+        attempts=0,
+        last_error=None,
+        status='pending',
+    )
+    orig_exec = _FakeSnapshot.execute_sql
+
+    def exec_with_read_ts(self, *args, **kwargs):
+        result = orig_exec(self, *args, **kwargs)
+        self._transaction_read_timestamp = dt.datetime.fromtimestamp(base + 0.010, dt.UTC)
+        clock[0] = base + 1.2
+        return result
+
+    monkeypatch.setattr(_FakeSnapshot, 'execute_sql', exec_with_read_ts)
+    with caplog.at_level(logging.WARNING):
+        value = publish_health(db)
+    assert value['complete'] is False
+    assert _age_metric_messages(caplog, adapter.UNRESOLVED_OVERDUE_METRIC) == []
+    expected = [f'metric={adapter.UNRESOLVED_INCONCLUSIVE_METRIC} backlog=1'] if expect_inconclusive else []
+    assert _age_metric_messages(caplog, adapter.UNRESOLVED_INCONCLUSIVE_METRIC) == expected

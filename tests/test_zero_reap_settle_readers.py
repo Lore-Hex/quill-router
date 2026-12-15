@@ -7165,18 +7165,75 @@ def test_zero_reap_invalid_mark_intent_raises_value_error_before_capability_chec
         )
 
 
+_FROZEN_INTENT_INPUT_FIELDS = (
+    "settle_origin",
+    "reservation_id",
+    "actual_cost_micro",
+    "selected_endpoint_id",
+    "model_id",
+    "selected_usage_type",
+    "settle_body",
+)
+
+
+def _frozen_intent_input_ast_fields() -> tuple[str, ...]:
+    import ast
+    import inspect
+
+    tree = ast.parse(inspect.getsource(storage_gcp_settle_outbox.frozen_intent_inputs))
+    fn = tree.body[0]
+    assert isinstance(fn, ast.FunctionDef)
+    ret = next(node for node in fn.body if isinstance(node, ast.Return))
+    assert isinstance(ret.value, ast.Tuple)
+    names: list[str] = []
+    for elt in ret.value.elts:
+        if isinstance(elt, ast.Call) and len(elt.args) == 1:
+            elt = elt.args[0]
+        assert isinstance(elt, ast.Attribute), ast.dump(elt)
+        names.append(elt.attr)
+    return tuple(names)
+
+
+def test_frozen_intent_inputs_matches_parameterized_fields() -> None:
+    assert _frozen_intent_input_ast_fields() == _FROZEN_INTENT_INPUT_FIELDS
+
+
+@pytest.mark.parametrize("field_name", _FROZEN_INTENT_INPUT_FIELDS)
 def test_zero_reap_cost_only_correction_releases_instead_of_dead_before_failure_resolution(
     monkeypatch: pytest.MonkeyPatch,
+    field_name: str,
 ) -> None:
-    """When the same 40-token body refreshes only actual_cost_micro (142 -> 306)
-    before a 7-attempt failure resolution, the claimed row is released at 7
-    attempts with no alert rather than marked dead at 8."""
+    """When a corrected delivery refreshes exactly one field of
+    frozen_intent_inputs before a 7-attempt failure resolution, the claimed row
+    is released at 7 attempts with no alert rather than marked dead at 8."""
+    from dataclasses import fields as dataclass_fields
+    from dataclasses import replace
+
     from trusted_router.services.settle_outbox_apply import ApplyOutcome, apply_frozen_settle
 
     env = _setup_env(monkeypatch, with_trace=True)
     outbox = SpannerSettleOutbox(env.db, _ParamTypes)
+    body_twenty = env.older_body.model_copy(update={"actual_output_tokens": 20})
     body_forty = env.older_body.model_copy(update={"actual_output_tokens": 40})
-    assert outbox.enqueue(_older_outbox_row(env.auth, body_forty, cost=142), initial_delay_seconds=0) == storage_gcp_settle_outbox.ENQ_INSERTED
+    valid_row = _older_outbox_row(env.auth, body_forty, cost=306)
+    initial_overrides: dict[str, Any] = {
+        "settle_origin": "legacy",
+        "reservation_id": None,
+        "actual_cost_micro": 142,
+        "selected_endpoint_id": None,
+        "model_id": None,
+        "selected_usage_type": "BYOK",
+        "settle_body": body_twenty.model_dump_json(exclude_none=True),
+    }
+    assert tuple(initial_overrides) == _FROZEN_INTENT_INPUT_FIELDS
+    initial_row = replace(valid_row, **{field_name: initial_overrides[field_name]})
+    differing = [
+        f.name
+        for f in dataclass_fields(SettleOutboxRow)
+        if getattr(initial_row, f.name) != getattr(valid_row, f.name)
+    ]
+    assert differing == [field_name]
+    assert outbox.enqueue(initial_row, initial_delay_seconds=0) == storage_gcp_settle_outbox.ENQ_INSERTED
     env.db.settle_outbox[(env.auth.id, "settle")].update(
         attempts=7,
         last_error="prior error",
@@ -7184,6 +7241,7 @@ def test_zero_reap_cost_only_correction_releases_instead_of_dead_before_failure_
     )
 
     [claimed] = outbox.claim(limit=10, lease_seconds=60)
+    assert getattr(claimed, field_name) == initial_overrides[field_name]
     env.mark_settled(mark=True, terminal_at=None)
     alerts: list[Any] = []
     monkeypatch.setattr(settle_outbox_drain, "ops_alert", lambda *a, **kw: alerts.append((a, kw)))
@@ -7192,7 +7250,7 @@ def test_zero_reap_cost_only_correction_releases_instead_of_dead_before_failure_
         patch.setattr(
             storage_gcp.SpannerStore,
             "get_gateway_authorization",
-            lambda _self, _aid: (_ for _ in ()).throw(RuntimeError("read failure before cost correction")),
+            lambda _self, _aid: (_ for _ in ()).throw(RuntimeError(f"read failure before {field_name} correction")),
         )
         try:
             apply_frozen_settle(claimed)
@@ -7201,9 +7259,9 @@ def test_zero_reap_cost_only_correction_releases_instead_of_dead_before_failure_
             apply_error = exc
             error_note = f"{type(exc).__name__}: {exc}"
 
-    # Lease expires and the identical 40-token body updates only cost from 142 to 306.
+    # Lease expires and the retry updates only the single tested frozen field.
     env.db.settle_outbox[(env.auth.id, "settle")]["leased_until"] = "2020-01-01T00:00:00Z"
-    assert outbox.enqueue(_older_outbox_row(env.auth, body_forty, cost=306), initial_delay_seconds=0) == storage_gcp_settle_outbox.ENQ_REFRESHED
+    assert outbox.enqueue(valid_row, initial_delay_seconds=0) == storage_gcp_settle_outbox.ENQ_REFRESHED
 
     settle_outbox_drain._resolve_row(
         outbox, claimed, ApplyOutcome.ERROR, error_note=error_note, apply_error=apply_error,
@@ -7214,7 +7272,7 @@ def test_zero_reap_cost_only_correction_releases_instead_of_dead_before_failure_
     assert released is not None
     assert released.status == "pending"
     assert released.attempts == 7
-    assert released.actual_cost_micro == 306
+    assert getattr(released, field_name) == getattr(valid_row, field_name)
     assert released.last_error == "prior error"
     assert released.lease_owner is None
     assert (len(_generations(env.db)), len(_activities(env.db, "ws-v1")), len(_benchmarks(env.db))) == (0, 0, 0)
@@ -7352,12 +7410,22 @@ def test_zero_reap_replacement_owner_preserves_live_lease_and_attempts_on_stale_
     assert live.leased_until == claimed_b.leased_until
 
 
+@pytest.mark.parametrize(
+    ("field_name", "bad_value"),
+    [
+        ("selected_usage_type", None),
+        ("settle_origin", "invalid-origin"),
+        ("settle_body", "{not json"),
+    ],
+)
 def test_zero_reap_usage_only_correction_releases_instead_of_dead_after_invalid_validation(
     monkeypatch: pytest.MonkeyPatch,
+    field_name: str,
+    bad_value: Any,
 ) -> None:
-    """When a 7-attempt row fails validation with selected_usage_type=None and
-    a corrected delivery refreshes only selected_usage_type to Credits before
-    resolution, the row stays pending at 7 attempts and drains cleanly."""
+    """When a 7-attempt row fails parsing/validation on a single frozen field
+    and a corrected delivery refreshes only that field before resolution, the
+    row stays pending at 7 attempts and drains cleanly."""
     from dataclasses import replace
 
     from trusted_router.services.settle_outbox_apply import ApplyOutcome, apply_frozen_settle
@@ -7366,8 +7434,8 @@ def test_zero_reap_usage_only_correction_releases_instead_of_dead_after_invalid_
     outbox = SpannerSettleOutbox(env.db, _ParamTypes)
     body_forty = env.older_body.model_copy(update={"actual_output_tokens": 40})
     valid_row = _older_outbox_row(env.auth, body_forty, cost=306)
-    null_usage_row = replace(valid_row, selected_usage_type=None)
-    assert outbox.enqueue(null_usage_row, initial_delay_seconds=0) == storage_gcp_settle_outbox.ENQ_INSERTED
+    invalid_row = replace(valid_row, **{field_name: bad_value})
+    assert outbox.enqueue(invalid_row, initial_delay_seconds=0) == storage_gcp_settle_outbox.ENQ_INSERTED
     env.db.settle_outbox[(env.auth.id, "settle")].update(
         attempts=7,
         last_error="prior error",
@@ -7375,7 +7443,7 @@ def test_zero_reap_usage_only_correction_releases_instead_of_dead_after_invalid_
     )
 
     [claimed] = outbox.claim(limit=10, lease_seconds=60)
-    assert claimed.selected_usage_type is None
+    assert getattr(claimed, field_name) == bad_value
     env.mark_settled(mark=True, terminal_at=None)
     alerts: list[Any] = []
     monkeypatch.setattr(settle_outbox_drain, "ops_alert", lambda *a, **kw: alerts.append((a, kw)))
@@ -7383,7 +7451,7 @@ def test_zero_reap_usage_only_correction_releases_instead_of_dead_after_invalid_
     outcome = apply_frozen_settle(claimed)
     assert outcome == ApplyOutcome.INVALID_ROW
 
-    # Lease expires and corrected delivery updates only selected_usage_type from NULL to Credits.
+    # Lease expires and corrected delivery updates only the single invalid field.
     env.db.settle_outbox[(env.auth.id, "settle")]["leased_until"] = "2020-01-01T00:00:00Z"
     assert outbox.enqueue(valid_row, initial_delay_seconds=0) == storage_gcp_settle_outbox.ENQ_REFRESHED
 
@@ -7394,7 +7462,7 @@ def test_zero_reap_usage_only_correction_releases_instead_of_dead_after_invalid_
     assert released is not None
     assert released.status == "pending"
     assert released.attempts == 7
-    assert released.selected_usage_type == "Credits"
+    assert getattr(released, field_name) == getattr(valid_row, field_name)
     assert released.last_error == "prior error"
     assert released.lease_owner is None
     assert (len(_generations(env.db)), len(_activities(env.db, "ws-v1")), len(_benchmarks(env.db))) == (0, 0, 0)

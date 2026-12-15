@@ -1273,15 +1273,23 @@ Counted from creation, one intent left to the drain closed admission
 fleet-wide for about 55 s, as it did in production on 2026-11-05. The due time
 is `next_attempt_at`, but never later than 60 s after creation. Async, dead,
 retried and parked rows keep their creation age; so does a contended
-one-commit intent, which is written due at once. Only a row created between 5
-and 66 seconds before the observation can be over the limit by creation age
-and not by due age. So the publisher reads base rows only for that range, in
+one-commit intent, which is written due at once. For admission, only a row created between 5
+and 66 seconds before the observation can be over the 5-second limit by creation age
+and not by due age; younger rows are under it either way and older ones over it.
+So admission reads base rows only for that 5-to-66-second range, in
 the same snapshot as the covering read, and only when that read was not cut
-short at its 10,000-row bound and shows between 1 and 100 rows there;
-otherwise every age stays a creation age. If
+short at its 10,000-row bound and shows between 1 and 100 rows there
+(`GRACE_ROW_LIMIT`); otherwise every admission age stays a creation age. If
 that read fails, the publisher logs `async admission read failed
 operation=drain_grace` and publishes creation ages, the evidence it had before
-this read existed:
+this read existed. Separately, after every published admission field is fixed,
+if the snapshot is not truncated and has at least one pending row created
+between 66 and 121 seconds before the observation (60 s inline grace plus the
+60 s overdue-alert threshold plus a 1 s margin), the publisher issues a second,
+disjoint grace lookup covering only `[observed - 121, observed - 66)` when that
+range holds at most `ALERT_GRACE_ROW_LIMIT` (100) rows. That extra lookup feeds
+only the 60-second overdue alert (a cap or failure there marks those unverified
+pending rows inconclusive and never alters any published admission field):
 
 ```sql
 SELECT unresolved_at, next_attempt_at FROM tr_settle_outbox@{FORCE_INDEX=tr_settle_outbox_unresolved} WHERE unresolved_at IS NOT NULL AND unresolved_at >= @since AND unresolved_at < @until AND status='pending' AND async_version IS NULL AND attempts=0 AND last_error IS NULL ORDER BY unresolved_at LIMIT @limit
@@ -1309,16 +1317,22 @@ created at most three hours and one park ago, and due at most five minutes
 ahead: the limits within which the drain parks such a row. A row parked for
 longer, due before it was written, or with no due time keeps its creation age,
 and past three hours the drain stops parking the row and spends its attempts,
-so it counts again, toward `dead`. The publisher reads these rows only when
-the p95 is over the 5-second admission limit without them or when any non-grace
-pending row's maximum alert age exceeds the 60-second alert threshold (so a
-healthy drain pays nothing), in
+so it counts again, toward `dead`. For admission, the publisher reads these rows only when
+the p95 is over the 5-second admission limit without them (so a healthy drain
+pays nothing), in
 the same snapshot as the covering read, and only when that read was not cut
-short and shows between 1 and 100 rows created in that range, whatever they
-are. With more, every age stands: a fast path deciding nothing for many
-requests still closes admission. If the read fails, the publisher logs
-`async admission read failed operation=drain_leased_wait` and publishes the
-ages as it had them:
+short and shows between 1 and 100 rows created in that range
+(`LEASED_WAIT_ROW_LIMIT`), whatever they are. With more, every age stands: a
+fast path deciding nothing for many requests still closes admission. If the
+read fails, the publisher logs `async admission read failed
+operation=drain_leased_wait` and publishes the ages as it had them. Separately,
+after every published admission field is fixed, if admission did not check
+leased waits (`p95 <= 5`), the snapshot is not truncated, and any non-grace
+pending row's alert age exceeds 60 s within the 11,101-second span, the alert
+issues a separate lookup covering `[observed - 11101, observed - 60)` when that
+range holds at most `ALERT_LEASED_WAIT_ROW_LIMIT` (100) rows; its results,
+caps, and failures feed only the alert (never changing published percentiles or
+admission fields):
 
 ```sql
 SELECT next_attempt_at, unresolved_at FROM tr_settle_outbox@{FORCE_INDEX=tr_settle_outbox_unresolved} WHERE unresolved_at IS NOT NULL AND unresolved_at >= @since AND unresolved_at < @until AND status='pending' AND last_error=@note ORDER BY unresolved_at LIMIT @limit

@@ -1103,9 +1103,19 @@ workspace, key, authorization or amount):
 
 `WARNING trusted_router.storage_gcp_async_admission metric=settle_outbox_unresolved_overdue_total `
 
-On an API service the tail records `oldest_seconds=N backlog=N`; behind the
-settle drain worker's output boundary (`services/settle_drain_observability.py`)
-the line keeps the counter name in the same position and scrubs the rest to
+On an API service the tail records `oldest_seconds=N backlog=N`, where
+`oldest_seconds` is the integer floor of the largest confirmed unresolved
+pending age after the bounded inline-grace and leased-wait adjustments. Because
+the inline-grace adjustment only reads creation ages through 121 s (60 s inline
+grace plus the 60 s alert threshold plus a 1 s margin), an untouched inline
+intent created 120.1 s ago and due 60 s after creation reports
+`oldest_seconds=60` (its 60.1 s due-time lag, floored), whereas one created
+122 s ago falls past that bounded lookup window (and is already over 60 s
+overdue either way) and reports `oldest_seconds=122` (its creation age rather
+than its 62 s due-time lag). Likewise, the threshold is strictly greater than
+60 s, so 60.1 s triggers and prints `oldest_seconds=60`. Behind the settle
+drain worker's output boundary (`services/settle_drain_observability.py`) the
+line keeps the counter name in the same position and scrubs the rest to
 `logger=trusted_router.storage_gcp_async_admission level=WARNING exception_class=none`.
 
 **Alert `TR Settle: unresolved outbox age overdue`**
@@ -1115,11 +1125,28 @@ lines keep coming, closing automatically 30 minutes after the last line. Cloud
 Monitoring tracks crossing, repeat cadence and recovery across processes and
 restarts, so the publisher keeps no process-local alert state.
 
+Delivery semantics: the counter line is written only after the control-row
+commit returns success, giving at most one best-effort line per acknowledged
+winning unhealthy publication (aborted attempts, retries that lose to a newer
+observation, and failures before commit emit no line). A delayed line after a
+newer healthy commit is possible if an earlier winning unhealthy commit returns
+after the newer healthy commit lands; the line reflects a genuinely committed
+observation, though not necessarily the latest durable state at emission time.
+A line can be lost on a crash between commit and logging, on a swallowed
+logging handler failure, or on an unknown commit outcome (the commit lands on
+the server while the client raises `Unknown`). Sustained incidents recover on
+later publications.
+
 What the email means: pending settle or refund work has stayed unresolved past
 60 s after inline-grace and leased-wait exclusions. This catches rows parked
 without an attempt limit under `PARK_TYPED_UNAVAILABLE` (so uncertain
 read/write failures or temporary capability outages do not push recoverable
-rows to `dead`), overdue retries, and expired leased-wait parks. Dead rows do
+rows to `dead`), overdue retries, and expired leased-wait parks. Note that a
+row leaves the leased-wait exclusion immediately when its `last_error` changes:
+one `PARK_TYPED_UNAVAILABLE` failure (or other non-leased-wait park) after an
+hour-long legitimate leased wait can report roughly `oldest_seconds=3600` at
+once, which reflects the row's total age since creation rather than an
+hour-long storage outage. Dead rows do
 not trigger this alert: they remain in the published health record and
 admission accounting, while existing `lost-charge` and `exhausted-retries`
 alerts cover actionable dead transitions and deterministic invalid rows are
@@ -1128,19 +1155,32 @@ unpaged (`docs/design/durable-settle-outbox.md`).
 When a winning publication has no confirmed pending row past 60 s but its
 evidence is inconclusive (a failed or capped inline-grace or leased-wait
 lookup that leaves an old pending row unverified, a truncated backlog, an
-invalid status, or a missing, epoch, or substantially future pending creation
-timestamp), it writes `metric=settle_outbox_unresolved_inconclusive_total`,
-counted by the log-based metric `settle_outbox_unresolved_inconclusive` and
-not notified (admission stays conservative). For the 60 s alert, inline grace
-is evaluated through 120 s of creation age (60 s inline grace plus the 60 s
-alert threshold, preserving admission's 66 s grace window and read caps), and
-a row created between observation start and the snapshot read timestamp is
-counted as age zero rather than inconclusive. A sustained
+invalid status, or a missing, epoch, or future pending creation timestamp), it
+writes `metric=settle_outbox_unresolved_inconclusive_total`, counted by the
+log-based metric `settle_outbox_unresolved_inconclusive` and not notified
+(admission stays conservative). Admission keeps its exact 5-to-66 s
+inline-grace lookup (`GRACE_ROW_LIMIT = 100`) and reads 5-to-11,101 s leased
+waits (`LEASED_WAIT_ROW_LIMIT = 100`) only when `p95_age_seconds > 5`. After
+every published admission field is fixed, the alert runs separate lookups with
+their own explicit caps: the (66 s, 121 s] inline-grace range past admission's
+(`ALERT_GRACE_ROW_LIMIT = 100`), and the (60 s, 11,101 s] leased-wait range
+(`ALERT_LEASED_WAIT_ROW_LIMIT = 100`) only when admission did not check leased
+waits (`p95_age_seconds <= 5`). Those alert-only lookups and their failures
+never alter any published admission field. When the snapshot's own read
+timestamp is available, the alert uses that timestamp plus a 50 ms clock-skew
+tolerance (`ALERT_SNAPSHOT_SKEW_TOLERANCE_SECONDS`) as the arrival cutoff
+instead of response receipt time, treating rows at or before that cutoff as age
+zero and rows beyond it as inconclusive (when unavailable, it falls back to
+`max(observed_at, worker_heartbeat)`). A sustained
 `settle_outbox_unresolved_inconclusive` count without an overdue notification
-means persistent exclusion-lookup failures (`drain_grace` or
-`drain_leased_wait`), capped exclusion reads, a truncated backlog, or
-malformed pending timestamps are preventing confirmation of pending lag and
-need investigation using the worker logs and the bounded lookup below.
+can coexist with severe real lag: for example, 101 typed-unavailable rows aged
+500 s exceed the 100-row leased-wait cap, so admission closes while the
+publisher skips the lookup and emits only the inconclusive counter (no overdue
+notification) for that range; a truncated backlog with no valid pending row
+past 11,101 s, persistent exclusion-lookup failures (`drain_grace` or
+`drain_leased_wait`), capped grace reads, or malformed pending timestamps
+likewise suppress confirmation and need investigation using the worker logs and
+the bounded lookup below.
 
 Async admission requires a fresh, valid, `complete=True` health record with
 `p95_age_seconds <= 5` (`services/async_settle.py`): an incomplete record

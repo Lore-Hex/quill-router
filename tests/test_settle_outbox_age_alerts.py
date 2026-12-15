@@ -1,11 +1,12 @@
 """The lines the health publisher writes for overdue pending outbox rows and
 inconclusive publications, held to the metrics and policy that watch them
-(infra/settle_outbox_age_alerts.tf): the filter's textPayload substring is read
-from the Terraform and matched against the line the publisher writes, rendered
-by the formatter Cloud Run's textPayload carries, on an API service and behind
-the settle drain worker's output boundary. Also verifies dead rows do not emit
-either counter, losing/stale publications emit neither, logging failures do not
-fail publication, and the runbook names the policy and bounded lookup."""
+(infra/settle_outbox_age_alerts.tf): each filter is rendered from the Terraform
+file and evaluated with the repository's Cloud Logging query evaluator against
+the lines the publisher writes, rendered by the formatter Cloud Run's
+textPayload carries, on an API service and behind the settle drain worker's
+output boundary, as well as negative entries. Also verifies dead rows do not
+emit either counter, losing/stale publications emit neither, logging failures
+do not fail publication, and the runbook names the policy and bounded lookup."""
 
 from __future__ import annotations
 
@@ -21,6 +22,8 @@ import pytest
 
 from tests.conformance import spanner_schema_source as schema
 from tests.fakes.spanner import make_fake_store
+from tests.test_logging_sampling import matches as log_filter_matches
+from tests.test_logging_sampling import run_line
 from tests.test_settle_outbox_drain import _bare_authorization, _outbox, _row
 from trusted_router import storage_gcp_async_admission as admission
 from trusted_router.main import _ApplicationConsoleFormatter
@@ -28,16 +31,80 @@ from trusted_router.services import settle_drain_observability
 
 ROOT = Path(__file__).resolve().parents[1]
 TERRAFORM = ROOT / "infra" / "settle_outbox_age_alerts.tf"
+VARIABLES = ROOT / "infra" / "variables.tf"
 RUNBOOK = ROOT / "docs" / "runbook.md"
 ADMISSION_LOGGER = "trusted_router.storage_gcp_async_admission"
 
 
+def _uncommented(text: str) -> str:
+    return re.sub(r"^\s*#.*$", "", text, flags=re.MULTILINE)
+
+
+def _hcl_string(literal: str) -> str:
+    return re.sub(r"\\(.)", r"\1", literal)
+
+
+def _line_defs() -> dict[str, dict[str, str]]:
+    tf = _uncommented(TERRAFORM.read_text(encoding="utf-8"))
+    found = re.findall(
+        r'\n    (\w+) = \{\n      metric += "([^"]+)"\n      api_tail += "([^"]+)"',
+        tf,
+    )
+    assert [kind for kind, _metric, _tail in found] == ["overdue", "inconclusive"], found
+    return {kind: {"metric": metric, "api_tail": api_tail} for kind, metric, api_tail in found}
+
+
 def _payloads() -> dict[str, str]:
-    """Each kind's textPayload substring, as the Terraform carries it."""
-    tf = TERRAFORM.read_text(encoding="utf-8")
-    found = re.findall(r'\n    (\w+) = \{\n      payload += "([^"]+)"', tf)
-    assert [kind for kind, _payload in found] == ["overdue", "inconclusive"], found
-    return dict(found)
+    """Each kind's rendered log prefix, derived from the Terraform metric names."""
+    return {
+        kind: f"WARNING {ADMISSION_LOGGER} metric={spec['metric']} "
+        for kind, spec in _line_defs().items()
+    }
+
+
+def _services() -> list[str]:
+    tf = _uncommented(TERRAFORM.read_text(encoding="utf-8"))
+    block = re.search(r"^  settle_outbox_age_services = \[\n(.*?)^  \]$", tf, re.MULTILINE | re.DOTALL)
+    assert block is not None, "local.settle_outbox_age_services not found"
+    return [_hcl_string(item) for item in re.findall(r'^\s*"((?:[^"\\]|\\.)*)",$', block.group(1), re.MULTILINE)]
+
+
+def _rendered_filters() -> dict[str, str]:
+    """Render local.settle_outbox_age_filters directly from the Terraform source."""
+    tf = _uncommented(TERRAFORM.read_text(encoding="utf-8"))
+    vars_tf = _uncommented(VARIABLES.read_text(encoding="utf-8"))
+    project_match = re.search(r'^\s*gcp_project_id\s*=\s*"([^"]+)"$', vars_tf, re.MULTILINE)
+    assert project_match is not None, "local.gcp_project_id not found"
+    project_id = project_match.group(1)
+    service_clause = " OR ".join(f'"{service}"' for service in _services())
+    block = re.search(
+        r'^  settle_outbox_age_filters = \{\n'
+        r'    for kind, line in local\.settle_outbox_age_lines : kind => join\(" AND ", \[\n'
+        r'(.*?)'
+        r'^    \]\)\n'
+        r'^  \}$',
+        tf,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert block is not None, "local.settle_outbox_age_filters block not found"
+    terms = [
+        _hcl_string(term)
+        for term in re.findall(r'^\s*"((?:[^"\\]|\\.)*)",$', block.group(1), re.MULTILINE)
+    ]
+    assert terms, "no filter terms parsed"
+    template = " AND ".join(terms)
+    out: dict[str, str] = {}
+    for kind, spec in _line_defs().items():
+        rendered = (
+            template
+            .replace("${local.gcp_project_id}", project_id)
+            .replace("${local.settle_outbox_age_service_clause}", service_clause)
+            .replace("${line.metric}", spec["metric"])
+            .replace("${line.api_tail}", spec["api_tail"])
+        )
+        assert "${" not in rendered, rendered
+        out[kind] = rendered
+    return out
 
 
 class _Rendered(logging.Handler):
@@ -97,36 +164,73 @@ def _seed_row(
 
 def test_the_filter_matches_the_overdue_line_and_no_other(rendered: _Rendered) -> None:
     payload = _payloads()["overdue"]
+    flt = _rendered_filters()["overdue"]
     assert admission.logger.name == ADMISSION_LOGGER
     admission._emit_unresolved_age_metric(75.0, inconclusive=False, backlog_count=3)
     assert rendered.lines == [payload + "oldest_seconds=75 backlog=3"]
     assert rendered.records[0].levelno == logging.WARNING
     assert rendered.records[0].metric == admission.UNRESOLVED_OVERDUE_METRIC  # type: ignore[attr-defined]
+    api_line = rendered.lines[0]
+    assert log_filter_matches(flt, run_line(api_line, log="stderr", service="trusted-router"))
+    assert log_filter_matches(
+        flt,
+        run_line(payload + "oldest_seconds=3600 backlog=0", log="stderr", service="trusted-router"),
+    )
+    assert not log_filter_matches(flt, run_line(api_line, log="stdout", service="trusted-router"))
+    assert not log_filter_matches(flt, run_line(api_line, log="stderr", service="unrelated-service"))
     # A longer name, another level, another logger, or the debug summary does not match.
-    assert payload not in f"WARNING {ADMISSION_LOGGER} metric={admission.UNRESOLVED_OVERDUE_METRIC}_x oldest_seconds=75 backlog=3"
-    assert payload not in f"INFO {ADMISSION_LOGGER} metric={admission.UNRESOLVED_OVERDUE_METRIC} oldest_seconds=75 backlog=3"
-    assert payload not in f"WARNING trusted_router.other metric={admission.UNRESOLVED_OVERDUE_METRIC} oldest_seconds=75 backlog=3"
-    assert payload not in f"DEBUG {ADMISSION_LOGGER} async_drain.health {{}}"
+    for bad in (
+        f"WARNING {ADMISSION_LOGGER} metric={admission.UNRESOLVED_OVERDUE_METRIC}_x oldest_seconds=75 backlog=3",
+        f"INFO {ADMISSION_LOGGER} metric={admission.UNRESOLVED_OVERDUE_METRIC} oldest_seconds=75 backlog=3",
+        f"INFO trusted_router.other saw: {api_line}",
+        f"WARNING trusted_router.other metric={admission.UNRESOLVED_OVERDUE_METRIC} oldest_seconds=75 backlog=3",
+        f"WARNING trusted_routerXstorage_gcp_async_admission metric={admission.UNRESOLVED_OVERDUE_METRIC} oldest_seconds=75 backlog=3",
+        f"DEBUG {ADMISSION_LOGGER} async_drain.health {{}}",
+        api_line.lower(),
+        api_line.upper(),
+        api_line + " extra=1",
+        api_line + " ",
+        api_line + "\ntrailing",
+        " " + api_line,
+        payload + "oldest_seconds=-1 backlog=3",
+        payload + "oldest_seconds=75 backlog=abc",
+        payload + "oldest_seconds=75 backlog=3.0",
+        payload + f"logger={ADMISSION_LOGGER} level=WARNING exception_class=RuntimeError",
+    ):
+        assert not log_filter_matches(flt, run_line(bad, log="stderr", service="trusted-router")), bad
 
 
 def test_the_inconclusive_line_is_counted_and_the_alert_does_not_match_it(rendered: _Rendered) -> None:
     payloads = _payloads()
+    filters = _rendered_filters()
     admission._emit_unresolved_age_metric(None, inconclusive=True, backlog_count=2)
     assert rendered.lines == [payloads["inconclusive"] + "backlog=2"]
-    assert payloads["overdue"].lower() not in rendered.lines[0].lower()
-    assert payloads["inconclusive"] not in payloads["overdue"] + "oldest_seconds=75 backlog=2"
+    inc_line = rendered.lines[0]
+    assert log_filter_matches(filters["inconclusive"], run_line(inc_line, log="stderr", service="trusted-router"))
+    assert not log_filter_matches(filters["overdue"], run_line(inc_line, log="stderr", service="trusted-router"))
+    overdue_line = payloads["overdue"] + "oldest_seconds=75 backlog=2"
+    assert not log_filter_matches(filters["inconclusive"], run_line(overdue_line, log="stderr", service="trusted-router"))
+    for bad in (
+        inc_line.lower(),
+        f"INFO trusted_router.other {inc_line}",
+        inc_line + " extra=1",
+        payloads["inconclusive"] + "backlog=x",
+        f"WARNING {ADMISSION_LOGGER} metric={admission.UNRESOLVED_INCONCLUSIVE_METRIC}_x backlog=2",
+    ):
+        assert not log_filter_matches(filters["inconclusive"], run_line(bad, log="stderr", service="trusted-router")), bad
 
 
 @pytest.mark.parametrize(
-    ("kind", "metric", "oldest", "inconclusive"),
+    ("kind", "other_kind", "metric", "oldest", "inconclusive"),
     [
-        ("overdue", admission.UNRESOLVED_OVERDUE_METRIC, 75.0, False),
-        ("inconclusive", admission.UNRESOLVED_INCONCLUSIVE_METRIC, None, True),
+        ("overdue", "inconclusive", admission.UNRESOLVED_OVERDUE_METRIC, 75.0, False),
+        ("inconclusive", "overdue", admission.UNRESOLVED_INCONCLUSIVE_METRIC, None, True),
     ],
 )
 def test_the_settle_drain_workers_boundary_keeps_the_counter(
-    rendered: _Rendered, kind: str, metric: str, oldest: float | None, inconclusive: bool
+    rendered: _Rendered, kind: str, other_kind: str, metric: str, oldest: float | None, inconclusive: bool
 ) -> None:
+    filters = _rendered_filters()
     assert metric in settle_drain_observability._COUNTED_METRICS
     remove = settle_drain_observability.install_logging()
     try:
@@ -134,7 +238,29 @@ def test_the_settle_drain_workers_boundary_keeps_the_counter(
     finally:
         remove()
     tail = f"logger={ADMISSION_LOGGER} level=WARNING exception_class=none"
-    assert rendered.lines == [_payloads()[kind] + tail]
+    worker_line = _payloads()[kind] + tail
+    assert rendered.lines == [worker_line]
+    assert log_filter_matches(filters[kind], run_line(worker_line, log="stderr", service="trusted-router-settle-drain"))
+    assert not log_filter_matches(filters[other_kind], run_line(worker_line, log="stderr", service="trusted-router-settle-drain"))
+    # Reject unrelated services, stdout, wrong resource type, case drift, and arbitrary tails.
+    for service in ("unrelated-service", "trusted-router-public", "trusted-router-pool-rounds", "trusted-router-internal"):
+        assert not log_filter_matches(filters[kind], run_line(worker_line, log="stderr", service=service)), service
+    for service in ("trusted-router", "trusted-router-settle-drain"):
+        assert not log_filter_matches(filters[kind], run_line(worker_line, log="stdout", service=service)), service
+    assert not log_filter_matches(
+        filters[kind],
+        {
+            "logName": "projects/quill-cloud-proxy/logs/run.googleapis.com%2Fstderr",
+            "resource": {"type": "cloud_run_job", "labels": {"service_name": "trusted-router-settle-drain"}},
+            "textPayload": worker_line,
+        },
+    )
+    assert not log_filter_matches(
+        filters[kind], run_line(worker_line + " extra=1", log="stderr", service="trusted-router-settle-drain")
+    )
+    assert not log_filter_matches(
+        filters[kind], run_line(worker_line.lower(), log="stderr", service="trusted-router-settle-drain")
+    )
 
 
 def test_publish_health_emits_overdue_and_inconclusive_lines_without_identifiers(
@@ -216,6 +342,16 @@ def test_the_metric_and_the_policy_read_one_filter_and_notify_hourly() -> None:
     assert tf.count("filter      = local.settle_outbox_age_filters[each.key]") == 1
     assert tf.count("filter = local.settle_outbox_age_filters[each.key]") == 1
     assert '"resource.type=\\"cloud_run_revision\\""' in tf
+    assert "textPayload:" not in _uncommented(tf)
+    worker_script = (ROOT / "scripts" / "deploy" / "settle_drain_worker.sh").read_text(encoding="utf-8")
+    deploy_lib = (ROOT / "scripts" / "deploy" / "_lib.sh").read_text(encoding="utf-8")
+    assert "WORKER_SERVICE=trusted-router-settle-drain" in worker_script
+    assert 'SERVICE="${SERVICE:-trusted-router}"' in deploy_lib
+    assert _services() == ["trusted-router", "trusted-router-settle-drain"]
+    for kind, flt in _rendered_filters().items():
+        assert 'logName="projects/quill-cloud-proxy/logs/run.googleapis.com%2Fstderr"' in flt, kind
+        assert 'resource.labels.service_name=("trusted-router" OR "trusted-router-settle-drain")' in flt, kind
+        assert 'textPayload=~"^WARNING ' in flt and flt.endswith(')$"'), kind
     assert 'metric_kind = "DELTA"' in tf and 'value_type  = "INT64"' in tf
     assert "notification_channels = local.fastpath_alert_channels" in tf
     assert re.search(
