@@ -1326,15 +1326,19 @@ Python counts it transient and answers 503 after an empty read-back.
 `ABORTED` never applies a commit, so the refund is safe and the pass serves
 the request. In practice the client retries `Aborted` until the deadline,
 which then ends the insert as `Unknown`.
-An `AlreadyExists` whose row is our own authorization is `Landed` in Go;
-Python's `replay()` answers it as a `REPLAY` and the route then releases
-the hold even though the row is its own (`gateway.py:1920-1926`), a latent Python bug, harmless
-only because Python's ids make the case near impossible (noted for a
-separate fix). The residual risk is a commit the client library retries
-by itself after losing the first answer: Spanner then reports the
-second attempt's `AlreadyExists`, which the own-id check turns into
-`Landed`; G9 holds it with a fault-injection test that drops the first
-commit's answer.
+An `AlreadyExists` whose row is our own authorization is `Landed` in Go.
+Python answers it the same way: its leased authorize first reads the row
+under its own authorization id, and a row naming the reservation id this
+attempt wrote, not settled, is `ACCEPTED` with the hold kept; only
+another attempt's row goes to `replay()`, whose `REPLAY` the route answers
+by releasing this attempt's hold. (Python once sent its own row to
+`replay()` too, and the route released the hold of a request it was
+admitting.) The case is a commit the client library retries by itself
+after losing the first answer: Spanner then reports the second attempt's
+`AlreadyExists`, which the own-id check turns into `Landed`; G9 holds it
+with a fault-injection test that drops the first commit's answer, and
+`tests/test_fastpath_leased_own_row.py` holds Python's through the real
+Spanner client's transaction runner.
 
 **G9 notes.** Classify with `spanner.ErrCode(err)`, which unwraps the
 client's error types, not a raw `status.FromError`. Run the admit, the

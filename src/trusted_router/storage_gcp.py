@@ -5607,7 +5607,10 @@ class SpannerStore(OperationalAnalyticsReads):
         answers the stored authorization as today's does, REPLAY or
         IDEMPOTENCY_MISMATCH by fingerprint, and two attempts at once
         conflict on the scope's unique index. The caller gives back the
-        hold it took for a replay. The row expires as today's does, so a
+        hold it took for a replay; a conflict with this attempt's own rows
+        (a commit the client ran again after losing the first answer) is
+        no replay but this authorization, ACCEPTED with its hold kept. The
+        row expires as today's does, so a
         leased authorization abandoned with no terminal gets today's
         lifecycle (the reaper finalizes it released, holding nothing; the
         lease ends the hold at its end of life), while a pending outbox
@@ -5686,9 +5689,28 @@ class SpannerStore(OperationalAnalyticsReads):
         try:
             run_in_transaction_with_retry(self._database, txn, transaction_tag="tr_authorize_leased")
         except AlreadyExists:
-            # The scope's row landed first (a concurrent attempt, on either
-            # path): its authorization answers, and the caller gives this
-            # hold back.
+            # Either our own rows, landed by a commit the client ran again
+            # after losing the first commit's answer (the second run's
+            # inserts meet what the first wrote), or the scope's row of
+            # another attempt (a concurrent one, on either path), landed
+            # first. Our own rows are this authorization, admitted: it goes
+            # on, keeping its hold, as Go's own-id check answers it (Landed,
+            # docs/design/fast-admission-e2-decide.md section 8.4).
+            # Another attempt's row answers as a replay, and the caller gives
+            # this hold back; our insert can never apply beside it.
+            try:
+                landed = self.get_gateway_authorization(authorization_id)
+            except Exception as read_exc:
+                # Not known to be another attempt's row: a refund could give
+                # back the hold of our own row. Keep it, as for an outcome
+                # not known.
+                raise LeasedOutcomeUnknown(authorization_id) from read_exc
+            if (
+                landed is not None
+                and landed.credit_reservation_id == reservation_id
+                and not landed.settled
+            ):
+                return AuthorizeVerdict(AuthorizeOutcome.ACCEPTED, rate_limit=window_decision), landed
             replayed = replay()
             if replayed is None:
                 raise
