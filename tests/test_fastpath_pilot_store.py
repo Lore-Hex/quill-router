@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from tests.fakes.spanner import make_fake_store
+from tests.fakes.spanner import _FakeTransaction, make_fake_store
 from trusted_router.storage_gcp_authorize import AuthorizeOutcome
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE, KEY_LIMIT_TABLE
 from trusted_router.storage_models import CreditProvenance, Generation
@@ -340,6 +340,9 @@ def test_a_leased_insert_whose_outcome_is_unknown_is_read_back() -> None:
     from trusted_router.storage_errors import LeasedOutcomeUnknown
 
     def lost_in_flight(database: Any, txn: Any, **kwargs: Any) -> Any:
+        # The statements ran and the commit was sent; its answer never came
+        # and it has not applied (yet).
+        txn(_FakeTransaction(database))
         raise DeadlineExceeded("no answer")
 
     with pytest.MonkeyPatch.context() as patch:
@@ -347,14 +350,23 @@ def test_a_leased_insert_whose_outcome_is_unknown_is_read_back() -> None:
         with pytest.raises(LeasedOutcomeUnknown):
             _authorize(store, workspace, key, envelope="sealed-2", authorization_id="auth-lost")
     assert "auth-lost" not in db.gateway_authorizations
-    # A failure that is not transient is a failure: the caller gives the hold back.
+    # A failure before any commit could be sent is a failure, transient or
+    # not: nothing of ours applied, and the caller gives the hold back.
     def refused(database: Any, txn: Any, **kwargs: Any) -> Any:
         raise ValueError("not a transient error")
 
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(storage_gcp, "run_in_transaction_with_retry", refused)
-        with pytest.raises(ValueError, match="not a transient"):
-            _authorize(store, workspace, key, envelope="sealed-4", authorization_id="auth-refused")
+    def deadline_before_the_commit(database: Any, txn: Any, **kwargs: Any) -> Any:
+        raise DeadlineExceeded("no session")
+
+    for runner, error, authorization_id in (
+        (refused, ValueError, "auth-refused"),
+        (deadline_before_the_commit, DeadlineExceeded, "auth-no-commit"),
+    ):
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(storage_gcp, "run_in_transaction_with_retry", runner)
+            with pytest.raises(error):
+                _authorize(store, workspace, key, envelope="sealed-4", authorization_id=authorization_id)
+        assert authorization_id not in db.gateway_authorizations
 
 
 def test_a_leased_insert_whose_read_back_fails_too_keeps_the_hold() -> None:
@@ -370,17 +382,28 @@ def test_a_leased_insert_whose_read_back_fails_too_keeps_the_hold() -> None:
     workspace, key = _funded_workspace(store)
 
     def lost(database: Any, txn: Any, **kwargs: Any) -> Any:
+        # The statements ran and the commit was sent; its answer was lost.
+        txn(_FakeTransaction(database))
         raise DeadlineExceeded("the answer was lost")
 
-    def budget_spent(self: Any, authorization_id: str) -> Any:
+    read_backs: list[str] = []
+
+    def budget_spent(snapshot: Any, param_types: Any, authorization_id: str) -> Any:
+        # The read-back is one strong read of the typed row (a leased row is
+        # never in the legacy store).
+        read_backs.append(authorization_id)
         raise DeadlineExceeded("the budget is spent")
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(storage_gcp, "run_in_transaction_with_retry", lost)
-        patch.setattr(storage_gcp.SpannerStore, "get_gateway_authorization", budget_spent)
+        patch.setattr(storage_gcp, "read_gateway_authorization", budget_spent)
         with pytest.raises(LeasedOutcomeUnknown) as caught:
             _authorize(store, workspace, key, envelope="sealed-3", authorization_id="auth-unknown")
     assert caught.value.authorization_id == "auth-unknown"
+    # The failing read-back is what answered: it ran, once, for our id.
+    assert read_backs == ["auth-unknown"]
+    assert isinstance(caught.value.__cause__, DeadlineExceeded)
+    assert str(caught.value.__cause__.message) == "the budget is spent"
 
 
 def test_a_second_leased_settle_is_a_replay_not_a_second_record() -> None:

@@ -5607,10 +5607,19 @@ class SpannerStore(OperationalAnalyticsReads):
         answers the stored authorization as today's does, REPLAY or
         IDEMPOTENCY_MISMATCH by fingerprint, and two attempts at once
         conflict on the scope's unique index. The caller gives back the
-        hold it took for a replay. The row expires as today's does, so a
+        hold it took for a replay; a conflict with this attempt's own rows
+        (a commit the client ran again after losing the first answer) is
+        no replay but this authorization, ACCEPTED with its hold kept. Any
+        other failure once a commit could have been sent reads our row back
+        the same way: ACCEPTED if our row landed and is not settled,
+        LeasedOutcomeUnknown (hold kept) otherwise; a failure before then is
+        raised, and the caller gives the hold back. The
+        row expires as today's does, so a
         leased authorization abandoned with no terminal gets today's
         lifecycle (the reaper finalizes it released, holding nothing; the
-        lease ends the hold at its end of life), while a pending outbox
+        lease's owner releases the hold uncharged once its end of life and
+        the owner's grace have passed with no terminal and no heartbeat
+        record), while a pending outbox
         intent keeps the reaper off it; the leased finalize claims it with
         the records.
         """
@@ -5661,7 +5670,20 @@ class SpannerStore(OperationalAnalyticsReads):
         authorization.fastpath_envelope = fastpath_envelope
         authorization.fastpath_end_of_life = fastpath_end_of_life
         authorization.created_at = when.isoformat().replace("+00:00", "Z")
+        # Whether a run of the callback has finished its statements. The
+        # client sends a commit only after a run returns, so until one has,
+        # nothing of ours can have applied and a failure is the request's
+        # alone. Once one has, a commit may have applied whatever the error
+        # (a lost answer, a resent commit refused, a code that leaves the
+        # outcome open), and a later run's error proves nothing about it. The
+        # mark is conservative: a run can finish its statements and still
+        # send no commit (the call's RPC budget spent first, refused by the
+        # client locally); that failure reads back too, and its 503 keeps a
+        # hold nothing used.
+        commit_could_be_sent = False
+
         def txn(transaction: Any) -> None:
+            nonlocal commit_could_be_sent
             statements = [
                 reservation_insert_statement(
                     pt,
@@ -5682,31 +5704,71 @@ class SpannerStore(OperationalAnalyticsReads):
                 gateway_authorization_insert_statement(pt, authorization, created_at=when),
             ]
             execute_batch_dml(transaction, statements, [(1,)] * len(statements))
+            commit_could_be_sent = True
+
+        def own_row() -> GatewayAuthorization | None:
+            """This attempt's authorization, if a commit of ours applied: the
+            row under our id that names the reservation this call wrote (a
+            fresh id no other insert writes) and is not settled, as Go's
+            own-id check reads it (docs/design/fast-admission-e2-decide.md
+            section 8.4). A leased authorization is a typed row only, so one
+            strong read of it, not get_gateway_authorization's fallback to
+            the legacy entity store, which cannot hold our row and whose
+            failure would keep the hold of an attempt that lost. A read that
+            fails leaves the outcome unknown: LeasedOutcomeUnknown, and the
+            caller keeps the hold, as for any outcome not known.
+            """
+            try:
+                with self._database.snapshot() as snapshot:
+                    landed = read_gateway_authorization(snapshot, pt, authorization_id)
+            except Exception as read_exc:
+                raise LeasedOutcomeUnknown(authorization_id) from read_exc
+            if landed is None or landed.credit_reservation_id != reservation_id or landed.settled:
+                return None
+            return landed
 
         try:
             run_in_transaction_with_retry(self._database, txn, transaction_tag="tr_authorize_leased")
         except AlreadyExists:
-            # The scope's row landed first (a concurrent attempt, on either
-            # path): its authorization answers, and the caller gives this
-            # hold back.
+            # Either our own rows, landed by a run of the callback before
+            # this one whose commit applied (this run's inserts meet what it
+            # wrote), or the scope's row of another attempt (a concurrent
+            # one, on either path), landed first. Our own rows are this
+            # authorization, admitted: it goes on, keeping its hold (Go's
+            # Landed). Another attempt's row answers as a replay, and the
+            # caller gives this hold back; our insert can never apply
+            # beside it. Before any commit could be sent, the row is not ours.
+            if commit_could_be_sent:
+                landed = own_row()
+                if landed is not None:
+                    return AuthorizeVerdict(AuthorizeOutcome.ACCEPTED, rate_limit=window_decision), landed
             replayed = replay()
             if replayed is None:
                 raise
             return replayed
         except Exception as exc:
-            if not is_transient_store_error(exc):
+            if not commit_could_be_sent:
+                # No commit was sent, so nothing of ours applied: the caller
+                # gives the hold back (a transient error answers 503).
                 raise
-            # The commit's outcome is unknown: a deadline or a lost answer
-            # can follow a commit that applied, or one still in flight. A
-            # row read back is this authorization, admitted. No row proves
-            # nothing (a read does not fence a commit that lands after it),
-            # and a read that fails (the route's budget spent at a deadline)
-            # neither: the caller keeps the hold, which a row that lands
-            # uses and the lease ends uncharged at its end of life otherwise.
-            try:
-                landed = self.get_gateway_authorization(authorization_id)
-            except Exception as read_exc:
-                raise LeasedOutcomeUnknown(authorization_id) from read_exc
+            # A commit may have applied, so its outcome is unknown, whatever
+            # the error: a deadline or a lost answer can follow a commit that
+            # applied, or one still in flight; the client resends a commit
+            # whose stream broke, and a resend refused (NotFound,
+            # FailedPrecondition, PermissionDenied, Unauthenticated) may
+            # follow a first commit that applied; Spanner answers UNKNOWN
+            # when it has lost track of a commit's outcome (read to learn
+            # it, its Commit reference says); and a run of the callback
+            # after a lost answer may fail on its own. Go reads back or
+            # answers Unknown for all of these (docs/design/
+            # fast-admission-e2-decide.md section 8.4). A row of ours read
+            # back is this authorization, admitted. No row proves nothing (a
+            # read does not fence a commit that lands after it), nor does a
+            # row that is not ours, nor a read that fails (the route's
+            # budget spent at a deadline): the caller keeps the hold, which a
+            # row that lands uses; otherwise the lease's owner releases it
+            # uncharged after its end of life and grace.
+            landed = own_row()
             if landed is None:
                 raise LeasedOutcomeUnknown(authorization_id) from exc
             return AuthorizeVerdict(AuthorizeOutcome.ACCEPTED, rate_limit=window_decision), landed

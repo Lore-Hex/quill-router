@@ -1318,23 +1318,73 @@ Python, a row whose hold was given back; so nothing that can follow an
 applied commit refunds. Every read is by primary key on
 `tr_gateway_authorization`, so no extra index is needed.
 
-**Where Go differs from Python on purpose.** A `FailedPrecondition` with
-the callback run once is `Unknown` in Go (the 503, hold kept); Python
-counts it permanent and fails the request with a 500. An `Aborted` from a
-transaction whose callback ran once is `Failed` in Go (refund, pass);
-Python counts it transient and answers 503 after an empty read-back.
-`ABORTED` never applies a commit, so the refund is safe and the pass serves
-the request. In practice the client retries `Aborted` until the deadline,
-which then ends the insert as `Unknown`.
-An `AlreadyExists` whose row is our own authorization is `Landed` in Go;
-Python's `replay()` answers it as a `REPLAY` and the route then releases
-the hold even though the row is its own (`gateway.py:1920-1926`), a latent Python bug, harmless
-only because Python's ids make the case near impossible (noted for a
-separate fix). The residual risk is a commit the client library retries
-by itself after losing the first answer: Spanner then reports the
-second attempt's `AlreadyExists`, which the own-id check turns into
-`Landed`; G9 holds it with a fault-injection test that drops the first
-commit's answer.
+**Where Go differs from Python on purpose.** Python's leased insert
+classifies a failure by whether a run of its callback finished its
+statements, so that its client could have sent a commit (the client sends
+one only after a run returns); Go counts a callback run when it begins.
+Before a commit could be sent, Python raises the failure whatever the code
+but `AlreadyExists` (nothing of ours applied), and the route gives the hold
+back; an `AlreadyExists` there goes to `replay()`, as below. Once the
+callback has begun, Go answers `Unknown` for every code but `AlreadyExists`
+and the four it counts the request's own with the callback run once
+(`Aborted`, `InvalidArgument`, `OutOfRange`, `Unimplemented`: `Failed`). So
+a `FailedPrecondition` from the statements fails the request with a 500 in
+Python, after a refund, and is `Unknown` in Go. An `Aborted` from a
+transaction whose callback ran once is `Failed` in Go (refund, pass); in
+Python, once a commit could have been sent, it answers 503 after an empty
+read-back. `ABORTED` never applies a commit, so Go's refund is safe and
+the pass serves the request. In practice the client retries `Aborted`
+until the deadline, which then ends the insert as `Unknown`. Python's mark
+is conservative in one case: a run that finished its statements and then
+sent no commit (the call's RPC budget spent first, so the client refuses
+the commit locally) still reads back, and its 503 keeps a hold that
+nothing used, which the lease's owner releases at its end of life and
+grace.
+An `AlreadyExists` whose row is our own authorization is `Landed` in Go.
+Python's leased authorize checks for its own row too, more narrowly: it
+reads the typed row under its own authorization id (one strong read,
+without `get_gateway_authorization`'s fallback to the legacy entity store,
+which never holds a leased row), and a row naming the reservation id this
+attempt wrote, not settled, is `ACCEPTED` with the hold kept. Python
+compares only the id, that reservation id (fresh to the call, so only our
+own insert writes it) and `settled`; Go compares every column but the
+retired spend-lease ones and answers a row naming our reservation with
+other content `Unknown`. Python reads only once a commit could have been
+sent: before then the row is not ours, and the `AlreadyExists` goes
+straight to `replay()`. Any other row
+goes to `replay()`, as before, whose `REPLAY` the route answers by
+releasing this attempt's hold; a read that fails is `LeasedOutcomeUnknown`
+(the 503, hold kept). Our own row already settled is `rowDoubt`, so
+`Unknown`, in Go, while Python replays it and releases the hold; that
+release moves no money, since the lease's owner answers a request's later
+terminal with its first. (Before the check, Python sent its own unsettled
+row to `replay()` as well, and the route released the hold of a request it
+was admitting.) The case is a callback run again after a commit that
+applied. Go's client runs a callback again after codes that can follow
+such a commit (above). Python's runs it again only after `Aborted`, which
+Spanner documents as applying nothing, and resends a commit that met a
+transport error as the same transaction, so for Python the check is
+defensive. G9 holds Go's with a fault-injection test that drops the first
+commit's answer; `tests/test_fastpath_leased_own_row.py` holds Python's by
+answering an applied commit `Aborted` inside the real Spanner client's
+transaction runner.
+
+Once a commit could have been sent, every other failure reads back by the
+same check in Python, whatever its code: our row, not settled, is
+`ACCEPTED`; no row, another row under our id, our row settled, or a read
+that fails is `LeasedOutcomeUnknown` (the 503, hold kept), as Go answers
+them once its callback has run more than once (with it run once, Go answers
+the four codes above `Failed`). That covers a lost answer or a deadline, `Unknown` (Spanner answers
+it when it has lost track of a commit's outcome), `DataLoss`, `Cancelled`,
+and a commit the client resent after its stream broke (`Internal`,
+`RST_STREAM`) whose resend was refused (`NotFound`, `FailedPrecondition`,
+`PermissionDenied`, `Unauthenticated`), the table's rows above. Before,
+Python read back only after the six codes of `is_transient_store_error`:
+any other code reached the route's catch-all, which released the hold of a
+row that may have landed; a transient code before any commit kept the hold
+until the lease's owner released it uncharged (its end of life and grace
+passed); and a settled row of ours read back after a deadline was
+`ACCEPTED`.
 
 **G9 notes.** Classify with `spanner.ErrCode(err)`, which unwraps the
 client's error types, not a raw `status.FromError`. Run the admit, the
