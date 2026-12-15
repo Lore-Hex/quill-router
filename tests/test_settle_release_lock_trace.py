@@ -23,12 +23,73 @@ FLOORS = {'daily': dt.datetime(2026, 10, 6, tzinfo=dt.UTC), 'weekly': dt.datetim
 OTHER: Record = ('_FakeTransaction', 'execute_update', ('UPDATE untouched SET value=@value',),
                  {'params': {'value': 7}, 'param_types': {'value': param_types.INT64}})
 SNAPSHOT: Record = ('_FakeSnapshot', 'execute_sql', ('SELECT 1',), {})
+CREDIT_HINT = '@{LOCK_SCANNED_RANGES=EXCLUSIVE} '
+CREDIT_USAGE_EXPR = 'total_usage = total_usage + @actual'
 CREDIT_SQL = ('UPDATE tr_credit_balance SET reserved = reserved - @hold, total_usage = total_usage + @actual '
               'WHERE workspace_id=@ws AND shard=@shard AND reserved >= @hold '
               'THEN RETURN total_credits - total_usage - reserved, COALESCE(in_debt, FALSE)')
 CREDIT_PARAMS = {'hold': 50, 'actual': 70, 'ws': 'ws-1', 'shard': 0}
-CREDIT_TYPES = {'hold': param_types.INT64, 'actual': param_types.INT64,
-                'ws': param_types.STRING, 'shard': param_types.INT64}
+CREDIT_TYPE_NAMES = {'hold': 'INT64', 'actual': 'INT64', 'ws': 'STRING', 'shard': 'INT64'}
+
+
+def credit_release_param_types(parameter_types: Any) -> dict[str, Any]:
+    """Return the pinned release_credit parameter-type map for a Spanner or fake namespace."""
+    return {name: getattr(parameter_types, kind) for name, kind in CREDIT_TYPE_NAMES.items()}
+
+
+CREDIT_TYPES = credit_release_param_types(param_types)
+
+
+def patch_zero_hold_credit_release_sql(
+    patch: pytest.MonkeyPatch,
+    replacement: str,
+    *,
+    fired: list[str],
+) -> None:
+    """Rewrite release_credit's usage clause in memory for zero-hold positive charges only."""
+    from trusted_router import storage_gcp_counter_dml as counters
+
+    assert CREDIT_USAGE_EXPR in CREDIT_SQL
+    assert replacement != CREDIT_USAGE_EXPR
+    original = counters.release_credit
+
+    class _MutatingTransaction:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def execute_sql(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+            if CREDIT_USAGE_EXPR in sql:
+                fired.append(type(self._inner).__name__)
+                sql = sql.replace(CREDIT_USAGE_EXPR, replacement, 1)
+            return self._inner.execute_sql(sql, *args, **kwargs)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    def mutated_release_credit(
+        transaction: Any,
+        parameter_types: Any,
+        workspace_id: str,
+        hold: int,
+        actual: int,
+        *,
+        shard: int = counters.UNSHARDED,
+    ) -> int:
+        if int(hold) == 0 and int(actual) > 0:
+            before = len(fired)
+            result = original(
+                _MutatingTransaction(transaction),
+                parameter_types,
+                workspace_id,
+                hold,
+                actual,
+                shard=shard,
+            )
+            assert len(fired) == before + 1, fired
+            return result
+        return original(transaction, parameter_types, workspace_id, hold, actual, shard=shard)
+
+    patch.setattr(counters, 'release_credit', mutated_release_credit)
 
 
 def update(statement: Statement) -> Record:

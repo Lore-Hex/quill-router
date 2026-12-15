@@ -9,7 +9,6 @@ import (
 
 	"cloud.google.com/go/spanner"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyb64"
-	"google.golang.org/grpc/codes"
 )
 
 // bootKind is the entity kind an attested enclave's boot registers as
@@ -53,7 +52,7 @@ func (s *Store) ReadBoot(ctx context.Context, kid string) (BootRecord, bool, err
 	defer ro.Close()
 	row, err := ro.ReadRowWithOptions(ctx, "tr_entities", spanner.Key{bootKind, kid}, []string{"body"},
 		&spanner.ReadOptions{RequestTag: tag("read-boot")})
-	if spanner.ErrCode(err) == codes.NotFound {
+	if errors.Is(err, spanner.ErrRowNotFound) {
 		return BootRecord{}, false, nil
 	}
 	if err != nil {

@@ -244,6 +244,11 @@ def test_four_path_billing_state(env, monkeypatch, case):
     run_four_paths(env, monkeypatch, case)
 
 
+def test_zero_hold_four_path_billing_state(env, monkeypatch):
+    case = {**SUPPORTED[0], 'name': 'zero_hold', 'reservation_estimate_micro': 0}
+    run_four_paths(env, monkeypatch, case)
+
+
 def run_four_paths(env, monkeypatch, case, scenario='ordinary'):
     body, auth, key = prepare(env, case)
     terminal_at = retention_clock(monkeypatch)

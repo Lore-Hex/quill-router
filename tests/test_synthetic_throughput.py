@@ -753,6 +753,7 @@ async def test_throughput_only_cli_skips_every_health_path(
     monkeypatch.setattr(cli_module.httpx, "AsyncClient", _Client)
     monkeypatch.setenv("TR_SYNTHETIC_MONITOR_REGION", "us-central1")
     monkeypatch.setenv("TR_SYNTHETIC_ROTATION_ENABLED", "true")
+    monkeypatch.setenv("TR_SYNTHETIC_MINUTE_ROTATION", "true")
     monkeypatch.setenv("TR_SYNTHETIC_THROUGHPUT_ENABLED", "true")
     monkeypatch.setenv("TR_SYNTHETIC_THROUGHPUT_ONLY", "true")
     monkeypatch.setenv("TR_SYNTHETIC_THROUGHPUT_ROUTES_PER_RUN", "4")

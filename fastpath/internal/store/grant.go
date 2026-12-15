@@ -216,7 +216,7 @@ func (s *Store) Grant(ctx context.Context, req GrantRequest) (GrantResult, error
 func memberServing(ctx context.Context, txn *spanner.ReadWriteTransaction, who Owner) (bool, error) {
 	row, err := txn.ReadRowWithOptions(ctx, "tr_fastpath_member", spanner.Key{who.Node}, []string{"state", "epoch"},
 		&spanner.ReadOptions{RequestTag: tag("grant")})
-	if spanner.ErrCode(err) == codes.NotFound {
+	if errors.Is(err, spanner.ErrRowNotFound) {
 		return false, nil
 	}
 	if err != nil {
@@ -244,7 +244,7 @@ func readGranted(ctx context.Context, txn *spanner.ReadWriteTransaction, req Gra
 		[]string{"owner_node", "owner_epoch", "granted", "region", "workspace_shard", "key_status_version", "expiry",
 			"state", "revoked"},
 		&spanner.ReadOptions{RequestTag: tag("grant")})
-	if spanner.ErrCode(err) == codes.NotFound {
+	if errors.Is(err, spanner.ErrRowNotFound) {
 		return nil, nil
 	}
 	if err != nil {

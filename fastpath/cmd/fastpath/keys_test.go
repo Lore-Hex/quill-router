@@ -52,18 +52,18 @@ func TestKeysAreReadFromPinnedVersions(t *testing.T) {
 		"projects/p/secrets/key/versions/2": next})
 	opts := []option.ClientOption{option.WithEndpoint(srv.URL + "/"), option.WithHTTPClient(srv.Client())}
 	ctx := context.Background()
-	key, accepted, err := readKeys(ctx, "projects/p/secrets/key/versions/2", "projects/p/secrets/key/versions/1", opts...)
+	key, accepted, err := keysOf(ctx, "", "projects/p/secrets/key/versions/2", "projects/p/secrets/key/versions/1", opts...)
 	if err != nil || !bytes.Equal(key, next) || len(accepted) != 1 || !bytes.Equal(accepted[0], old) {
 		t.Fatalf("the keys: %x %x %v", key, accepted, err)
 	}
 	// Every key accepted is read, in order.
-	key, accepted, err = readKeys(ctx, "projects/p/secrets/key/versions/2",
+	key, accepted, err = keysOf(ctx, "", "projects/p/secrets/key/versions/2",
 		"projects/p/secrets/key/versions/1,projects/p/secrets/key/versions/2", opts...)
 	if err != nil || !bytes.Equal(key, next) || len(accepted) != 2 || !bytes.Equal(accepted[0], old) ||
 		!bytes.Equal(accepted[1], next) {
 		t.Fatalf("two keys accepted: %x %x %v", key, accepted, err)
 	}
-	if key, accepted, err := readKeys(ctx, "projects/p/secrets/key/versions/1", "", opts...); err != nil ||
+	if key, accepted, err := keysOf(ctx, "", "projects/p/secrets/key/versions/1", "", opts...); err != nil ||
 		!bytes.Equal(key, old) || len(accepted) != 0 {
 		t.Fatalf("a key with none accepted beside it: %x %x %v", key, accepted, err)
 	}
@@ -80,9 +80,39 @@ func TestKeysAreReadFromPinnedVersions(t *testing.T) {
 	if _, err := readSecret(ctx, "projects/p/secrets/key/versions/3", opts...); err == nil {
 		t.Fatal("a version not held is read")
 	}
-	if _, _, err := readKeys(ctx, "projects/p/secrets/key/versions/2", "projects/p/secrets/key/versions/3",
+	if _, _, err := keysOf(ctx, "", "projects/p/secrets/key/versions/2", "projects/p/secrets/key/versions/3",
 		opts...); err == nil {
 		t.Fatal("an accepted version not held is read")
+	}
+}
+
+// TestKeysOfPreservesSequentialValidationOrder: keysOf validates and reads the
+// sealing version first, then each accepted version in order, so a missing
+// earlier pinned version is reported before an unpinned later version.
+func TestKeysOfPreservesSequentialValidationOrder(t *testing.T) {
+	v1 := "projects/p/secrets/key/versions/1"
+	missing := "projects/p/secrets/key/versions/3"
+	latest := "projects/p/secrets/key/versions/latest"
+	srv, calls := secrets(t, map[string][]byte{v1: bytes.Repeat([]byte{7}, 32)})
+	opts := []option.ClientOption{option.WithEndpoint(srv.URL + "/"), option.WithHTTPClient(srv.Client())}
+	ctx := context.Background()
+
+	before := calls.Load()
+	_, _, err := keysOf(ctx, "", missing, latest, opts...)
+	if err == nil || !strings.Contains(err.Error(), "reading "+missing) || calls.Load()-before != 1 {
+		t.Fatalf("missing sealing then unpinned accepted: calls=%d err=%v", calls.Load()-before, err)
+	}
+
+	before = calls.Load()
+	_, _, err = keysOf(ctx, "", v1, missing+","+latest, opts...)
+	if err == nil || !strings.Contains(err.Error(), "reading "+missing) || calls.Load()-before != 2 {
+		t.Fatalf("missing accepted then unpinned accepted: calls=%d err=%v", calls.Load()-before, err)
+	}
+
+	before = calls.Load()
+	_, _, err = keysOf(ctx, "", latest, missing, opts...)
+	if err == nil || !strings.Contains(err.Error(), "not a secret version pinned by its number") || calls.Load()-before != 0 {
+		t.Fatalf("unpinned sealing then missing accepted: calls=%d err=%v", calls.Load()-before, err)
 	}
 }
 
@@ -111,7 +141,7 @@ func TestNoKeyIsLogged(t *testing.T) {
 		t.Fatalf("the library's debug log does not show the payload, so this test would see nothing: %q", unquiet)
 	}
 	if out := logged(t, func() {
-		if _, _, err := readKeys(ctx, name, name, opts...); err != nil {
+		if _, _, err := keysOf(ctx, "", name, name, opts...); err != nil {
 			t.Fatal(err)
 		}
 	}); strings.Contains(out, encoded) {
