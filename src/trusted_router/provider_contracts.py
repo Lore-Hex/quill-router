@@ -387,7 +387,15 @@ FAL_SQUARE_IMAGES = {
     "ideogram/ideogram-v4-fast": ("ideogram/v4/fast", "Ideogram V4 Fast", "1.5", 10_500),
     "ideogram/ideogram-v4-instant": ("ideogram/v4/instant", "Ideogram V4 Instant", "1.5", 7_500),
     "tongyi-mai/z-image-turbo-tiling": ("fal-ai/z-image/turbo/tiling", "Z-Image Turbo Tiling", "1", 20_000),
+    "black-forest-labs/flux-1.1-pro": ("fal-ai/flux-pro/v1.1", "FLUX 1.1 Pro", "1", 40_000),
+    "black-forest-labs/flux-1-kontext-pro": ("fal-ai/flux-pro/kontext/text-to-image", "FLUX.1 Kontext Pro", "1", 40_000),
+    "black-forest-labs/flux-1-kontext-max": ("fal-ai/flux-pro/kontext/max/text-to-image", "FLUX.1 Kontext Max", "1", 80_000),
 }
+FAL_KONTEXT_IMAGES = frozenset({
+    "black-forest-labs/flux-1-kontext-pro",
+    "black-forest-labs/flux-1-kontext-max",
+})
+FAL_JPEG_IMAGES = FAL_KONTEXT_IMAGES | {"black-forest-labs/flux-1.1-pro"}
 DEEPINFRA_RERANK_ADDITIONS = {
     "qwen/qwen3-reranker-4b": "Qwen/Qwen3-Reranker-4B",
     "nvidia/nemotron-3.5-rerank-8b-bf16": "nvidia/Nemotron-3.5-Rerank-8B-BF16",

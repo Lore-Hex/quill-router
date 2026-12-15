@@ -14,6 +14,7 @@ from typing import Final
 from trusted_router.pricing import customer_fixed_price_microdollars
 from trusted_router.provider_contracts import (
     ATLAS_IMAGES,
+    FAL_JPEG_IMAGES,
     FAL_SQUARE_IMAGES,
     GEMINI_1K_IMAGES,
     OPENAI_IMAGE_26,
@@ -320,6 +321,11 @@ def image_supported_parameters(model_id: str) -> dict[str, dict[str, object]]:
                 "input_references": {"type": "range", "min": 0, "max": 0},
             }
         )
+    if model_id in FAL_JPEG_IMAGES:
+        parameters.update({
+            "size": {"type": "enum", "values": ["1024x1024"], "default": "1024x1024"},
+            "output_format": {"type": "enum", "values": ["jpeg"], "default": "jpeg"},
+        })
     if model_id in ATLAS_IMAGES:
         parameters.update({
             "size": {"type": "enum", "values": ["1024x1024"], "default": "1024x1024"},
