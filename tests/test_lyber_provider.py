@@ -5,6 +5,7 @@ import pytest
 
 from scripts.pricing.openai_catalog import openai_model_price
 from scripts.pricing.providers import lyber
+from tests.pinned_manifests import build_manifest_rows
 
 MODEL = "deepseek-v4.1-flash-1017-abliterated"
 
@@ -102,6 +103,9 @@ def test_disputed_ergo_offer_cannot_freeze_or_qualify_1214(tmp_path, monkeypatch
     published = {r["id"]: r for r in json.loads(adapter.manifest_path.read_text())["models"]}
     assert published["lyber/ergo-abliterated"]["routable"] is False
     assert published["lyber/" + native]["routable"] is True
+    assert published["lyber/ergo-abliterated"]["routable_reason"] == "price-unavailable"
+    _, endpoints = build_manifest_rows(monkeypatch, tmp_path, "lyber", published.values())
+    assert {endpoint.model_id for endpoint in endpoints.values()} == {"lyber/" + native}
     ergo["billing"]["price_version"] += "-unreviewed"
     with pytest.raises(ValueError, match="billing contract"):
         adapter.fetch()
