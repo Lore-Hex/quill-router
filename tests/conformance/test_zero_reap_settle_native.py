@@ -6063,6 +6063,7 @@ def test_native_aged_leased_settle_eighth_attempt_zero_reap_race(
     settle reconciles and marks done when a competing zero-reap refund commits
     during a recorded or ReadTimeout front-door call, when a competing writer
     already recorded the generation, or when the mark is visible beforehand."""
+    from tests.test_async_settle_ticket import settings as async_settings
     from trusted_router.services import settle_outbox_worker
     from trusted_router.services.settle_outbox_apply import ApplyOutcome
     from trusted_router.storage_gcp_settle_outbox import ENQ_INSERTED
@@ -6071,11 +6072,11 @@ def test_native_aged_leased_settle_eighth_attempt_zero_reap_race(
     with emulator_store(instance_id) as store:
         store.request_record_write_mode = "typed"
         store._generation_records_enabled = True
-        cfg = Settings(
-            environment="test",
+        cfg = async_settings(
             service_surface="combined",
             settle_outbox_enabled=True,
             settle_outbox_fast_drain_enabled=False,
+            async_settle_handoff_mode="outbox",
         )
         store.trust_settings = cfg
         configure_store(store)
@@ -6182,6 +6183,7 @@ def test_native_aged_leased_mark_guard_zero_reap_fence(
     LeasedUndecidedExpiredOutcome checks tr_gateway_authorization inside mark()'s
     transaction, releasing an unrecorded zero-reap settle to pending, marking an
     already-recorded one done, and keeping the dead transition when still open."""
+    from tests.test_async_settle_ticket import settings as async_settings
     from trusted_router.services.settle_outbox_apply import (
         ApplyOutcome,
         LeasedUndecidedExpiredOutcome,
@@ -6192,11 +6194,11 @@ def test_native_aged_leased_mark_guard_zero_reap_fence(
     with emulator_store(instance_id) as store:
         store.request_record_write_mode = "typed"
         store._generation_records_enabled = True
-        cfg = Settings(
-            environment="test",
+        cfg = async_settings(
             service_surface="combined",
             settle_outbox_enabled=True,
             settle_outbox_fast_drain_enabled=False,
+            async_settle_handoff_mode="outbox",
         )
         store.trust_settings = cfg
         configure_store(store)
@@ -6289,15 +6291,17 @@ def test_native_finish_failed_zero_reap_reconciliation_resolves_storage_park(
     from fastapi import HTTPException
     from google.api_core.exceptions import DeadlineExceeded
 
+    from tests.test_async_settle_ticket import settings as async_settings
+
     database, instance_id = native_emulator_resources
     with emulator_store(instance_id) as store:
         store.request_record_write_mode = "typed"
         store._generation_records_enabled = True
-        cfg = Settings(
-            environment="test",
+        cfg = async_settings(
             service_surface="combined",
             settle_outbox_enabled=True,
             settle_outbox_fast_drain_enabled=False,
+            async_settle_handoff_mode="outbox",
         )
         store.trust_settings = cfg
         configure_store(store)
