@@ -5527,13 +5527,22 @@ def test_independent_app_markup_payout_and_validation(monkeypatch: pytest.Monkey
 
     # Valid app, custom-model, and custom-model-markup payouts pass (and reap_finalize app markup passes).
     async_v1_answers._verify_commit_scope([_base_payout_commit()], scope=scope, case_id="ok_app", commit_before=t0, commit_after=t0)
-    async_v1_answers._verify_commit_scope([_base_payout_commit(owner="reap_finalize")], scope=scope, case_id="ok_reap_app", commit_before=t0, commit_after=t0)
     async_v1_answers._verify_commit_scope(
-        [_base_payout_commit(kind="custom_model_payout", cm_id="m-user", amount=100, earn_delta=100, bps=0, extra_auth={"user_provided_model_id": "m-user", "user_model_owner_user_id": "owner-1"})],
+        [_base_payout_commit(owner="reap_finalize", extra_auth={"finalization_outcome": "reaped_snapshot"})],
+        scope=scope, case_id="ok_reap_app", commit_before=t0, commit_after=t0,
+    )
+    async_v1_answers._verify_commit_scope(
+        [replace(
+            _base_payout_commit(kind="custom_model_payout", cm_id="m-user", amount=100, earn_delta=100, bps=0, extra_auth={"user_provided_model_id": "m-user", "user_model_owner_user_id": "owner-1"}),
+            frozen_payout_input=async_v1_answers._FrozenPayoutInput(authorization_id=other_aid, intent_kind="settle", actual_cost_micro=800_000, user_model=(100, "owner-1", "m-user")),
+        )],
         scope=scope, case_id="ok_um", commit_before=t0, commit_after=t0,
     )
     async_v1_answers._verify_commit_scope(
-        [_base_payout_commit(kind="custom_model_markup_payout", cm_id="m-wrap", amount=100, earn_delta=100, bps=0, extra_auth={"custom_model_id": "m-wrap", "custom_model_owner_user_id": "owner-1", "custom_model_markup_basis_points": 500})],
+        [replace(
+            _base_payout_commit(kind="custom_model_markup_payout", cm_id="m-wrap", amount=100, earn_delta=100, bps=0, extra_auth={"custom_model_id": "m-wrap", "custom_model_owner_user_id": "owner-1", "custom_model_markup_basis_points": 500}),
+            frozen_payout_input=async_v1_answers._FrozenPayoutInput(authorization_id=other_aid, intent_kind="settle", actual_cost_micro=800_000, custom_model_markup=(143, 100, "owner-1", "m-wrap")),
+        )],
         scope=scope, case_id="ok_cmm", commit_before=t0, commit_after=t0,
     )
 
@@ -5909,3 +5918,1224 @@ def test_nits_legacy_retry_return_contract_and_wrapper_attribution(monkeypatch: 
         t.start()
         t.join(timeout=5)
         assert child_seen == [False]
+
+
+def test_separate_request_accounting_transaction_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Round 28 step 1: unrecognized separate transactions cannot escape via non-target identities or dropped provenance."""
+    import contextvars
+    import functools
+    import threading
+
+    from tests.fakes.spanner import make_fake_store
+    from trusted_router import storage_gcp_counter_dml, storage_gcp_federated_settlement
+    from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE, KEY_LIMIT_TABLE
+
+    fid = "finish_sync_settle_legacy_entity_authorization_typed_zero_fallback"
+    now_dt = dt.datetime.fromtimestamp(async_v1.NOW, dt.UTC)
+    floors = spend_windows.window_floors(now_dt)
+    orig_finish = handler.finish
+    other_ws = "ws-other-separate-r28"
+
+    def _run_extra_after_finish(mode: str, *, seed_other_ws: bool = False) -> None:
+        fired = [False]
+
+        def _do_accounting(st: Any, db: Any) -> None:
+            if seed_other_ws:
+                db.typed.setdefault(CREDIT_BALANCE_TABLE, {})[(other_ws, 0)] = {
+                    "workspace_id": other_ws, "shard": 0, "total_credits": 0,
+                    "total_usage": 0, "reserved": 0, "in_debt": False, "updated_at": None,
+                }
+            other_keys = sorted(
+                kh for (kh, shard) in db.typed.get(KEY_LIMIT_TABLE, {})
+                if kh != async_v1.KEY_ID and shard == 0
+            )
+            assert other_keys, "fixture should contain a second key"
+
+            def _tx(tx: Any) -> None:
+                if mode in ("both", "ws_only", "empty_ctx", "thread", "worker_actor"):
+                    storage_gcp_federated_settlement._book_usage(tx, st._param_types, other_ws, 75, now_dt)
+                if mode in ("both", "key_only", "empty_ctx", "thread", "worker_actor"):
+                    storage_gcp_counter_dml.release_key(
+                        tx, st._param_types, other_keys[0], 0, 75, book_to_byok=False, window_floors=floors,
+                    )
+
+            if mode == "empty_ctx":
+                contextvars.Context().run(lambda: db.run_in_transaction(_tx))
+            elif mode == "thread":
+                err: list[BaseException] = []
+
+                def _runner() -> None:
+                    try:
+                        db.run_in_transaction(_tx)
+                    except BaseException as exc:  # noqa: BLE001
+                        err.append(exc)
+
+                t = threading.Thread(target=_runner)
+                t.start()
+                t.join(timeout=5)
+                assert not err, err[0]
+            elif mode == "worker_actor":
+                with async_v1_answers._booking_actor("worker"):
+                    db.run_in_transaction(_tx)
+            elif mode == "batch_credit":
+                with db.batch() as batch:
+                    batch.insert_or_update(
+                        table=CREDIT_BALANCE_TABLE,
+                        columns=("workspace_id", "shard", "total_credits", "total_usage", "reserved"),
+                        values=[(other_ws, 0, 0, 75, 0)],
+                    )
+            elif mode == "batch_entity":
+                with db.batch() as batch:
+                    batch.insert_or_update(
+                        table="tr_entities",
+                        columns=("kind", "id", "body"),
+                        values=[("workspace", other_ws, "{}")],
+                    )
+            else:
+                db.run_in_transaction(_tx)
+            fired[0] = True
+
+        @functools.wraps(orig_finish)
+        def _wrapped_finish(*args: Any, **kwargs: Any) -> Any:
+            resp = orig_finish(*args, **kwargs)
+            if not fired[0]:
+                st: Any = _STORE_PROXY.target
+                _do_accounting(st, st._database)
+            return resp
+
+        want_pat = (
+            "unrecognized request transaction wrote non-target managed rows"
+            if mode in ("both", "key_only", "ws_only", "batch_credit", "batch_entity")
+            else "unrecognized transaction wrote non-target managed rows"
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(handler, "finish", _wrapped_finish)
+            with pytest.raises(AssertionError, match=want_pat):
+                async_v1_answers.record_storage_fault(fid)
+        assert fired[0] is True
+
+    # 1. Reviewer reproduction (both real release_key and _book_usage in one extra transaction) plus single-table cases.
+    _run_extra_after_finish("both", seed_other_ws=False)
+    _run_extra_after_finish("both", seed_other_ws=True)
+    _run_extra_after_finish("key_only")
+    _run_extra_after_finish("ws_only", seed_other_ws=False)
+    _run_extra_after_finish("ws_only", seed_other_ws=True)
+
+    # 2. Whole class: Context().run, spawned thread, worker-actor unlabeled txn, and unlabeled db.batch writes.
+    for mode in ("empty_ctx", "thread", "worker_actor", "batch_credit", "batch_entity"):
+        _run_extra_after_finish(mode)
+
+    # 3. Unrecognized non-target write inside _interleave_outbox_lookup (after _clear_booking_actor) is also rejected.
+    case = async_v1.build_case(raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, mode="sync", tag="ctrl:r28_s1")
+    rt, stg = case.handler_runtime(), case.handler_settings()
+    st_i, db_i, _ = seed_open_reservation_for_case(case, runtime=rt, settings=stg)
+
+    def _undeclared_interleaved_other_ws() -> None:
+        db_i.run_in_transaction(
+            lambda tx: storage_gcp_federated_settlement._book_usage(tx, st_i._param_types, other_ws, 75, now_dt),
+        )
+
+    with async_v1_answers._interleave_outbox_lookup(after_miss=1, post_insert=_undeclared_interleaved_other_ws):
+        with pytest.raises(AssertionError, match="unrecognized transaction wrote non-target managed rows"):
+            async_v1_answers._record_handle_call(
+                case_id="ctrl_r28_s1_interleaved", group="fault", raw=case.wire_bytes(), kind="settle",
+                runtime=rt, settings=stg, synchronous=True, now=async_v1.NOW, store=st_i, db=db_i,
+            )
+
+    # 4. Request provenance is preserved on unrecognized commits when executed inside _request_handler_scope.
+    st_p, db_p = make_fake_store(request_record_write_mode="typed")
+    commits_p: list[Any] = []
+    with async_v1_answers._observe_money_bookings(target_store=st_p, target_db=db_p, commits=commits_p):
+        with async_v1_answers._request_handler_scope():
+            db_p.run_in_transaction(lambda tx: tx.pending_writes.append(("insert_entity_dml", "workspace", "w-req", "{}", now_dt)))
+            with async_v1_answers._clear_booking_actor():
+                db_p.run_in_transaction(lambda tx: tx.pending_writes.append(("insert_entity_dml", "workspace", "w-clr", "{}", now_dt)))
+            with async_v1_answers._booking_actor("worker"):
+                db_p.run_in_transaction(lambda tx: tx.pending_writes.append(("insert_entity_dml", "workspace", "w-wrk", "{}", now_dt)))
+    by_ws = {eid: (c.owner, c.call_actor, c.in_request_handler) for c in commits_p for ek, eid in c.entity_keys if ek == "workspace"}
+    assert by_ws == {
+        "w-req": (None, "request", True),
+        "w-clr": (None, None, False),
+        "w-wrk": (None, "worker", True),
+    }, by_ws
+
+    # 5. Direct _verify_commit_scope also rejects unrecognized request-attributed non-target writes across tables.
+    base_scope = async_v1_answers._TargetScope(auth_id="a1", res_id="r1", ws_id="w1", key_hash="k1", gen_id="g1", benchmark_id="b1")
+    for extra_kwargs in (
+        {"key_hashes": frozenset({"other-k"})},
+        {"credit_workspaces": frozenset({"other-w"})},
+        {"trust_workspaces": frozenset({"other-w"})},
+        {"auth_written": frozenset({"other-a"})},
+        {"res_written": frozenset({"other-r"})},
+        {"outbox_written": frozenset({("other-a", "settle")})},
+        {"gen_written": frozenset({"other-g"})},
+        {"activity_inserts": ({"event_id": "other-g", "payload": "{}"},)},
+        {"benchmark_inserts": ({"event_id": "other-b", "payload": "{}"},)},
+        {"entity_keys": frozenset({("api_key", "other-k")})},
+        {"entity_keys": frozenset({("generation_by_workspace", "other-w#2026-10-06#other-g")})},
+    ):
+        with pytest.raises(AssertionError, match="unrecognized request transaction wrote non-target managed rows"):
+            async_v1_answers._verify_commit_scope(
+                [async_v1_answers._ObservedCommit(seq=1, owner=None, call_actor="request", **extra_kwargs)],
+                scope=base_scope,
+                case_id="ctrl_r28_s1_scope",
+            )
+
+    # 6. Target-identity unrecognized writes keep their exact error, and declared independent non-target writes stay allowed.
+    st_ok, db_ok, _ = seed_open_reservation_for_case(case, runtime=rt, settings=stg)
+
+    def _declared_other_ws() -> None:
+        with async_v1_answers._independent_transaction():
+            db_ok.run_in_transaction(
+                lambda tx: storage_gcp_federated_settlement._book_usage(tx, st_ok._param_types, other_ws, 75, now_dt),
+            )
+
+    with async_v1_answers._interleave_outbox_lookup(after_miss=1, post_insert=_declared_other_ws):
+        ok_rec = async_v1_answers._record_handle_call(
+            case_id="ctrl_r28_s1_ind_ok", group="fault", raw=case.wire_bytes(), kind="settle",
+            runtime=rt, settings=stg, synchronous=True, now=async_v1.NOW, store=st_ok, db=db_ok,
+        )
+    assert ok_rec["status"] == 200 and ok_rec["charge"] == 75
+    assert db_ok.typed[CREDIT_BALANCE_TABLE][(other_ws, 0)]["total_usage"] == 75
+
+
+def test_payout_validator_enforces_exact_expected_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Round 28 step 2: unrelated payouts must match the exact expected set from auth, frozen input, and preexisting rows."""
+    from tests import test_settle_outbox_apply as apply_tests
+    from trusted_router.app_markup_billing import app_markup_payout_event_id
+    from trusted_router.custom_model_markup_billing import (
+        CUSTOM_MODEL_MARKUP_CHARGE_SETTLE_FIELD,
+        CUSTOM_MODEL_MARKUP_ID_SETTLE_FIELD,
+        CUSTOM_MODEL_MARKUP_OWNER_SETTLE_FIELD,
+        CUSTOM_MODEL_MARKUP_PAYOUT_SETTLE_FIELD,
+        custom_model_markup_microdollars,
+        custom_model_markup_owner_share_microdollars,
+        custom_model_markup_payout_event_id,
+    )
+    from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
+    from trusted_router.storage_models import (
+        AppMarkupPayout,
+        CustomModelMarkupPayout,
+        UserModelPayout,
+    )
+
+    fid_500 = "finish_credit_independent_other_auth_app_markup_500bps_during_lookup"
+    orig_app_tx = storage_gcp_authorize._apply_app_markup_payout_tx
+    orig_um_tx = storage_gcp_authorize._apply_user_model_payout_tx
+    orig_cmm_tx = storage_gcp_authorize._apply_custom_model_markup_payout_tx
+
+    # 1. Reviewer reproduction: retain ordinary app payout on J:400 and inject two extra real _apply_user_model_payout_tx calls.
+    injected_two = [0]
+
+    def _app_plus_two_user_models(tx: Any, pt: Any, *, authorization_id: str, payout: Any, now: Any) -> None:
+        orig_app_tx(tx, pt, authorization_id=authorization_id, payout=payout, now=now)
+        for extra_owner in ("synth-owner-1", "synth-owner-2"):
+            orig_um_tx(
+                tx, pt, authorization_id=authorization_id,
+                payout=UserModelPayout(
+                    owner_user_id=extra_owner,
+                    model_id="tr-user-model/synth",
+                    amount_microdollars=500_000,
+                    payer_workspace_id=payout.payer_workspace_id,
+                ),
+                now=now,
+            )
+            injected_two[0] += 1
+
+    with monkeypatch.context() as mp:
+        mp.setattr(storage_gcp_authorize, "_apply_app_markup_payout_tx", _app_plus_two_user_models)
+        with pytest.raises(AssertionError, match="user model|unexpected payout|expected payout"):
+            async_v1_answers.record_storage_fault(fid_500)
+    assert injected_two[0] == 2
+
+    # 2. Extra app payout to a second owner, extra custom-model markup payout, and silently dropped app payout on J:400.
+    def _app_plus_dup_owner(tx: Any, pt: Any, *, authorization_id: str, payout: Any, now: Any) -> None:
+        orig_app_tx(tx, pt, authorization_id=authorization_id, payout=payout, now=now)
+        orig_app_tx(
+            tx, pt, authorization_id=authorization_id,
+            payout=AppMarkupPayout("synth-owner-dup", payout.app_id, payout.amount_microdollars, payout.payer_workspace_id),
+            now=now,
+        )
+
+    def _app_plus_extra_cmm(tx: Any, pt: Any, *, authorization_id: str, payout: Any, now: Any) -> None:
+        orig_app_tx(tx, pt, authorization_id=authorization_id, payout=payout, now=now)
+        orig_cmm_tx(
+            tx, pt, authorization_id=authorization_id,
+            payout=CustomModelMarkupPayout("synth-owner-cmm", "tr-custom-model/x", 1_000, payout.payer_workspace_id),
+            now=now,
+        )
+
+    def _drop_app(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    for hook_fn, pat in (
+        (_app_plus_dup_owner, "app owner mismatch|expected payout"),
+        (_app_plus_extra_cmm, "missing custom model markup bps|expected payout"),
+        (_drop_app, "payout movements do not match expected"),
+    ):
+        with monkeypatch.context() as mp:
+            mp.setattr(storage_gcp_authorize, "_apply_app_markup_payout_tx", hook_fn)
+            with pytest.raises(AssertionError, match=pat):
+                async_v1_answers.record_storage_fault(fid_500)
+
+    # 3. Preexisting app-markup movement suppresses insert via INSERT OR IGNORE and is accepted; stray earnings update fails.
+    now_dt = dt.datetime.fromtimestamp(async_v1.NOW, dt.UTC)
+    for add_stray_earnings in (False, True):
+        t_case = async_v1.build_case(raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, mode="sync", tag=f"ctrl:r28_pre_mov_{add_stray_earnings}")
+        rt, stg = t_case.handler_runtime(), t_case.handler_settings()
+        st, db, claims = seed_open_reservation_for_case(t_case, runtime=rt, settings=stg, initial_credits=apply_tests.TOTAL_CREDIT)
+        with async_v1_answers._swap_store(st), async_v1_answers._pinned_wall_time(async_v1.NOW):
+            other_auth = apply_tests._typed_app_authorization(st, workspace_id=async_v1.WORKSPACE_ID, key_hash=claims.key_id, markup_basis_points=500)
+            other_row = apply_tests._row(other_auth, cost=800_000)
+            outbox = SpannerSettleOutbox(db, st._param_types)
+            outbox.enqueue(other_row)
+        mid = app_markup_payout_event_id(other_auth.id)
+        db.typed.setdefault("tr_credit_movement", {})[("user:owner-app-markup", mid)] = {
+            "account_id": "user:owner-app-markup", "movement_id": mid, "kind": "app_markup_payout",
+            "amount_microdollars": 26_666, "counterparty_account_id": async_v1.WORKSPACE_ID,
+            "custom_model_id": "app-markup", "authorization_id": other_auth.id, "created_at": now_dt,
+        }
+
+        def _stray_earn(tx: Any, pt: Any, *, authorization_id: str, payout: Any, now: Any) -> None:
+            orig_app_tx(tx, pt, authorization_id=authorization_id, payout=payout, now=now)
+            tx.execute_update(
+                "INSERT INTO tr_earnings_balance (user_id, shard, total_earned, total_transferred, updated_at) "
+                "VALUES (@user_id, 0, @amount, 0, PENDING_COMMIT_TIMESTAMP())",
+                params={"user_id": payout.owner_user_id, "amount": 26_666},
+                param_types={"user_id": pt.STRING, "amount": pt.INT64},
+            )
+
+        def _drain_pre(_ob: Any = outbox, _r: Any = other_row) -> None:
+            async_v1_answers._drain_complete_outbox_row(_ob, _r)
+
+        with (
+            monkeypatch.context() as mp,
+            async_v1_answers._interleave_outbox_lookup(after_miss=1, post_insert=_drain_pre),
+        ):
+            if add_stray_earnings:
+                mp.setattr(storage_gcp_authorize, "_apply_app_markup_payout_tx", _stray_earn)
+                with pytest.raises(AssertionError, match="do not match payout movements"):
+                    async_v1_answers._record_handle_call(
+                        case_id="ctrl_r28_pre_mov_bad", group="fault", raw=t_case.wire_bytes(), kind="settle",
+                        runtime=rt, settings=stg, synchronous=True, now=async_v1.NOW, store=st, db=db,
+                    )
+            else:
+                rec = async_v1_answers._record_handle_call(
+                    case_id="ctrl_r28_pre_mov_ok", group="fault", raw=t_case.wire_bytes(), kind="settle",
+                    runtime=rt, settings=stg, synchronous=True, now=async_v1.NOW, store=st, db=db,
+                )
+                assert rec["status"] == 200 and st.earnings_summary("owner-app-markup")["total_earned"] == 0
+
+    # 4. Real custom-model markup drain: exact match and preexisting movement pass; wrong amount, duplicate, or drop fail.
+    for variant in ("ok", "preexisting", "wrong_amt", "dup_owner", "drop"):
+        t_case = async_v1.build_case(raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, mode="sync", tag=f"ctrl:r28_cmm_{variant}")
+        rt, stg = t_case.handler_runtime(), t_case.handler_settings()
+        st, db, claims = seed_open_reservation_for_case(t_case, runtime=rt, settings=stg, initial_credits=apply_tests.TOTAL_CREDIT)
+        with async_v1_answers._swap_store(st), async_v1_answers._pinned_wall_time(async_v1.NOW):
+            other_auth = apply_tests._typed_custom_markup_authorization(st, workspace_id=async_v1.WORKSPACE_ID, key_hash=claims.key_id)
+            markup = custom_model_markup_microdollars(800_000, other_auth.custom_model_markup_basis_points)
+            payout_amt = custom_model_markup_owner_share_microdollars(markup)
+            assert payout_amt == 84_000
+            body = json.loads(apply_tests._settle_body(other_auth.id))
+            body.update({
+                CUSTOM_MODEL_MARKUP_CHARGE_SETTLE_FIELD: markup,
+                CUSTOM_MODEL_MARKUP_PAYOUT_SETTLE_FIELD: payout_amt,
+                CUSTOM_MODEL_MARKUP_OWNER_SETTLE_FIELD: other_auth.custom_model_owner_user_id,
+                CUSTOM_MODEL_MARKUP_ID_SETTLE_FIELD: other_auth.custom_model_id,
+            })
+            other_row = apply_tests._row(other_auth, cost=800_000 + markup, settle_body=json.dumps(body))
+            outbox = SpannerSettleOutbox(db, st._param_types)
+            outbox.enqueue(other_row)
+        if variant == "preexisting":
+            cmid = custom_model_markup_payout_event_id(other_auth.id)
+            db.typed.setdefault("tr_credit_movement", {})[(f"user:{other_auth.custom_model_owner_user_id}", cmid)] = {
+                "account_id": f"user:{other_auth.custom_model_owner_user_id}", "movement_id": cmid,
+                "kind": "custom_model_markup_payout", "amount_microdollars": payout_amt,
+                "counterparty_account_id": async_v1.WORKSPACE_ID, "custom_model_id": other_auth.custom_model_id,
+                "authorization_id": other_auth.id, "created_at": now_dt,
+            }
+
+        def _mut_cmm(tx: Any, pt: Any, *, authorization_id: str, payout: Any, now: Any, _v: str = variant) -> None:
+            if _v == "drop":
+                return
+            if _v == "wrong_amt":
+                orig_cmm_tx(
+                    tx, pt, authorization_id=authorization_id,
+                    payout=CustomModelMarkupPayout(payout.owner_user_id, payout.model_id, payout.amount_microdollars + 1, payout.payer_workspace_id),
+                    now=now,
+                )
+                return
+            orig_cmm_tx(tx, pt, authorization_id=authorization_id, payout=payout, now=now)
+            if _v == "dup_owner":
+                orig_cmm_tx(
+                    tx, pt, authorization_id=authorization_id,
+                    payout=CustomModelMarkupPayout("synth-cmm-2", payout.model_id, payout.amount_microdollars, payout.payer_workspace_id),
+                    now=now,
+                )
+
+        def _drain_pre(_ob: Any = outbox, _r: Any = other_row) -> None:
+            async_v1_answers._drain_complete_outbox_row(_ob, _r)
+
+        with (
+            monkeypatch.context() as mp,
+            async_v1_answers._interleave_outbox_lookup(after_miss=1, post_insert=_drain_pre),
+        ):
+            if variant in ("ok", "preexisting"):
+                rec = async_v1_answers._record_handle_call(
+                    case_id=f"ctrl_r28_cmm_{variant}", group="fault", raw=t_case.wire_bytes(), kind="settle",
+                    runtime=rt, settings=stg, synchronous=True, now=async_v1.NOW, store=st, db=db,
+                )
+                assert rec["status"] == 200
+                want_earned = 0 if variant == "preexisting" else 84_000
+                assert st.earnings_summary(other_auth.custom_model_owner_user_id)["total_earned"] == want_earned
+            else:
+                mp.setattr(storage_gcp_authorize, "_apply_custom_model_markup_payout_tx", _mut_cmm)
+                with pytest.raises(AssertionError):
+                    async_v1_answers._record_handle_call(
+                        case_id=f"ctrl_r28_cmm_{variant}", group="fault", raw=t_case.wire_bytes(), kind="settle",
+                        runtime=rt, settings=stg, synchronous=True, now=async_v1.NOW, store=st, db=db,
+                    )
+
+    # 5. Forged user_model_payout returned by _frozen_user_model_payout on J:401 (no frozen fields) fails.
+    orig_frozen_um = settle_outbox_apply._frozen_user_model_payout
+
+    def _forge_frozen_um(auth: Any, **kwargs: Any) -> Any:
+        if getattr(auth, "id", None) == "auth-independent-app-markup-0bps-v1":
+            return UserModelPayout("synth-1", "tr-user-model/synth", 1_000, async_v1.WORKSPACE_ID)
+        return orig_frozen_um(auth, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(settle_outbox_apply, "_frozen_user_model_payout", _forge_frozen_um)
+        with pytest.raises(AssertionError, match="missing user model owner|expected set"):
+            async_v1_answers.record_storage_fault("finish_credit_independent_other_auth_app_markup_zero_during_lookup")
+
+    # 6. Synthetic checks: missing user-model auth identity, refund with payout, non-snapshot reap with payout, forged auth_post config.
+    t0 = dt.datetime(2026, 10, 6, 0, 0, 1, tzinfo=dt.UTC)
+    other_aid = "auth-other-r28"
+    scope = async_v1_answers._TargetScope(
+        auth_id="auth-target", res_id="res-target", ws_id="ws-1", key_hash="key-1",
+        other_gen_ids=frozenset({async_v1.generation_id_for_authorization(other_aid)}),
+    )
+
+    def _mk_commit(kind: str, owner: str, auth_doc: dict[str, Any], *, pre_auth_doc: dict[str, Any] | None = None, amount: int = 100, user_id: str = "owner-1", cm_id: str = "app-1") -> async_v1_answers._ObservedCommit:
+        mid = f"{kind}:{other_aid}"
+        mpk = (f"user:{user_id}", mid)
+        epk = (user_id, 0)
+        return async_v1_answers._ObservedCommit(
+            seq=1, owner=owner, call_actor="worker",
+            auth_written=frozenset({other_aid}),
+            auth_pre=({other_aid: {"authorization_id": other_aid, "workspace_id": "ws-1", "key_hash": "key-1", "payload": json.dumps(pre_auth_doc)}} if pre_auth_doc is not None else {}),
+            auth_post={other_aid: {"authorization_id": other_aid, "workspace_id": "ws-1", "key_hash": "key-1", "payload": json.dumps(auth_doc)}},
+            transitions=(async_v1_answers._SettlementTransition(other_aid, "res-other"),),
+            other_writes=(("tr_credit_movement", mpk), ("tr_earnings_balance", epk)),
+            payout_ops=(("insert_typed_dml", "tr_credit_movement", mpk), ("insert_typed_dml", "tr_earnings_balance", epk)),
+            movement_post={mpk: {"account_id": mpk[0], "movement_id": mpk[1], "kind": kind, "amount_microdollars": amount, "counterparty_account_id": "ws-1", "custom_model_id": cm_id, "authorization_id": other_aid, "created_at": t0}},
+            earnings_post={epk: {"user_id": user_id, "shard": 0, "total_earned": amount, "total_transferred": 0, "updated_at": t0}},
+            earnings_updated_at_written={epk: (t0,)},
+            op_kind="typed" if owner == "typed_finalize" else "reap", op_now=t0,
+        )
+
+    base_doc = {"id": other_aid, "workspace_id": "ws-1", "key_hash": "key-1", "settled": True, "finalized_cost_microdollars": 800_000, "finalization_outcome": "settled"}
+    for label, bad_c in (
+        ("um_missing_auth_fields", _mk_commit("custom_model_payout", "typed_finalize", base_doc, cm_id="tr-user-model/x")),
+        ("um_missing_owner", _mk_commit("custom_model_payout", "typed_finalize", {**base_doc, "user_provided_model_id": "tr-user-model/x"}, cm_id="tr-user-model/x")),
+        ("refund_with_app_payout", _mk_commit("app_markup_payout", "typed_finalize", {**base_doc, "finalization_outcome": "refunded", "app_id": "app-1", "app_owner_user_id": "owner-1", "app_markup_basis_points": 500}, amount=26_666)),
+        ("reap_refund_with_app_payout", _mk_commit("app_markup_payout", "reap_finalize", {**base_doc, "finalization_outcome": "refunded", "app_id": "app-1", "app_owner_user_id": "owner-1", "app_markup_basis_points": 500}, amount=26_666)),
+        ("forged_auth_post_bps", _mk_commit("app_markup_payout", "typed_finalize", {**base_doc, "app_id": "app-1", "app_owner_user_id": "owner-1", "app_markup_basis_points": 500}, pre_auth_doc={**base_doc, "settled": False, "app_markup_basis_points": 0}, amount=26_666)),
+    ):
+        with pytest.raises(AssertionError):
+            async_v1_answers._verify_commit_scope([bad_c], scope=scope, case_id=f"r28_s2_{label}", commit_before=t0, commit_after=t0)
+
+
+def test_user_model_worker_settlement_and_slot_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Round 28 step 3: real end-to-end user-model worker drain and slot release pass; forged or request slot writes fail."""
+    import functools
+
+    from tests import test_settle_outbox_apply as apply_tests
+    from trusted_router.custom_model_billing import (
+        USER_MODEL_ID_SETTLE_FIELD,
+        USER_MODEL_OWNER_SETTLE_FIELD,
+        USER_MODEL_PAYOUT_SETTLE_FIELD,
+        user_model_payout_event_id,
+    )
+    from trusted_router.storage_gcp import SpannerStore
+    from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
+    from trusted_router.storage_models import UserModelPayout
+
+    now_dt = dt.datetime.fromtimestamp(async_v1.NOW, dt.UTC)
+    orig_um_tx = storage_gcp_authorize._apply_user_model_payout_tx
+
+    def _setup_user_model_case(
+        *, tag: str, separate_ws: bool = False, acquire_slot: bool = False,
+        pre_settled: bool = False, pre_movement: bool = False,
+    ) -> tuple[Any, Any, Any, Any, Any, Any, Any, SpannerSettleOutbox, str]:
+        t_case = async_v1.build_case(raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, mode="sync", tag=tag)
+        rt, stg = t_case.handler_runtime(), t_case.handler_settings()
+        st, db, claims = seed_open_reservation_for_case(t_case, runtime=rt, settings=stg, initial_credits=apply_tests.TOTAL_CREDIT)
+        if separate_ws:
+            other_ws = "ws-user-model-separate-r28"
+            apply_tests._seed_credit(st, other_ws)
+            other_kh = apply_tests._make_key(st, other_ws).hash
+        else:
+            other_ws = async_v1.WORKSPACE_ID
+            other_kh = claims.key_id
+        with async_v1_answers._swap_store(st), async_v1_answers._pinned_wall_time(async_v1.NOW):
+            other_auth = apply_tests._typed_user_model_authorization(st, workspace_id=other_ws, key_hash=other_kh)
+            body = {
+                "authorization_id": other_auth.id,
+                "actual_input_tokens": 1_000,
+                "actual_output_tokens": 2_000,
+                "request_id": f"req-{other_auth.id}",
+                "finish_reason": "stop",
+                "status": "success",
+                "elapsed_seconds": 0.2,
+                "selected_model": apply_tests.USER_MODEL_ID,
+                "selected_endpoint": apply_tests.USER_MODEL_ENDPOINT_ID,
+                USER_MODEL_PAYOUT_SETTLE_FIELD: 5_600,
+                USER_MODEL_OWNER_SETTLE_FIELD: "owner-user-model-payout",
+                USER_MODEL_ID_SETTLE_FIELD: apply_tests.USER_MODEL_ID,
+            }
+            other_row = apply_tests._row(
+                other_auth, cost=8_000,
+                endpoint_id=apply_tests.USER_MODEL_ENDPOINT_ID,
+                model_id=apply_tests.USER_MODEL_ID,
+                settle_body=json.dumps(body),
+            )
+            outbox = SpannerSettleOutbox(db, st._param_types)
+            outbox.enqueue(other_row)
+            if acquire_slot:
+                assert st.acquire_user_model_slot(apply_tests.USER_MODEL_ID, other_auth.id, limit=2, ttl_seconds=300) is True
+            if pre_movement:
+                mid = user_model_payout_event_id(other_auth.id)
+                db.typed.setdefault("tr_credit_movement", {})[("user:owner-user-model-payout", mid)] = {
+                    "account_id": "user:owner-user-model-payout", "movement_id": mid,
+                    "kind": "custom_model_payout", "amount_microdollars": 5_600,
+                    "counterparty_account_id": other_ws, "custom_model_id": apply_tests.USER_MODEL_ID,
+                    "authorization_id": other_auth.id, "created_at": now_dt,
+                }
+            if pre_settled:
+                assert settle_outbox_apply.apply_frozen_settle(other_row) == settle_outbox_apply.ApplyOutcome.SETTLED_NOW
+                if acquire_slot:
+                    assert st.acquire_user_model_slot(apply_tests.USER_MODEL_ID, other_auth.id, limit=2, ttl_seconds=300) is True
+        slot_id = f"{apply_tests.USER_MODEL_ID}#{other_auth.id}"
+        return t_case, rt, stg, st, db, other_auth, other_row, outbox, slot_id
+
+    # 1. Reviewer reproduction: shared and separate workspaces, with and without a preexisting acquired slot.
+    for separate_ws in (False, True):
+        for acquire_slot in (False, True):
+            t_case, rt, stg, st, db, other_auth, other_row, outbox, slot_id = _setup_user_model_case(
+                tag=f"ctrl:r28_s3_{separate_ws}_{acquire_slot}", separate_ws=separate_ws, acquire_slot=acquire_slot,
+            )
+            assert (("user_model_slot", slot_id) in db.rows) is acquire_slot
+            def _drain_loop(_ob: Any = outbox, _r: Any = other_row) -> None:
+                async_v1_answers._drain_complete_outbox_row(_ob, _r)
+
+            with async_v1_answers._interleave_outbox_lookup(after_miss=1, post_insert=_drain_loop):
+                rec = async_v1_answers._record_handle_call(
+                    case_id=f"ctrl_r28_s3_{separate_ws}_{acquire_slot}", group="fault",
+                    raw=t_case.wire_bytes(), kind="settle", runtime=rt, settings=stg,
+                    synchronous=True, now=async_v1.NOW, store=st, db=db,
+                )
+            assert rec["status"] == 200 and rec["charge"] == 75 and rec["booked_by"] == "request"
+            assert db.settle_outbox[(other_auth.id, "settle")]["status"] == "done"
+            assert st.earnings_summary("owner-user-model-payout")["total_earned"] == 5_600
+            assert ("user_model_slot", slot_id) not in db.rows
+
+    # 2. Already-settled replay and preexisting movement still pass and release the slot cleanly.
+    for pre_settled, pre_movement, want_earned in ((True, False, 5_600), (False, True, 0)):
+        t_case, rt, stg, st, db, other_auth, other_row, outbox, slot_id = _setup_user_model_case(
+            tag=f"ctrl:r28_s3_pre_{pre_settled}_{pre_movement}", acquire_slot=True,
+            pre_settled=pre_settled, pre_movement=pre_movement,
+        )
+        def _drain_um(_ob: Any = outbox, _r: Any = other_row) -> None:
+            async_v1_answers._drain_complete_outbox_row(_ob, _r)
+
+        with async_v1_answers._interleave_outbox_lookup(after_miss=1, post_insert=_drain_um):
+            rec = async_v1_answers._record_handle_call(
+                case_id=f"ctrl_r28_s3_pre_{pre_settled}_{pre_movement}", group="fault",
+                raw=t_case.wire_bytes(), kind="settle", runtime=rt, settings=stg,
+                synchronous=True, now=async_v1.NOW, store=st, db=db,
+            )
+        assert rec["status"] == 200 and st.earnings_summary("owner-user-model-payout")["total_earned"] == want_earned
+        assert ("user_model_slot", slot_id) not in db.rows
+
+    # 3. User-model payout tampering (wrong amount, extra owner, drop) fails even on a real user-model authorization.
+    for variant in ("wrong_amt", "dup_owner", "drop"):
+        t_case, rt, stg, st, db, other_auth, other_row, outbox, _slot_id = _setup_user_model_case(
+            tag=f"ctrl:r28_s3_pay_{variant}",
+        )
+
+        def _mut_um(tx: Any, pt: Any, *, authorization_id: str, payout: Any, now: Any, _v: str = variant) -> None:
+            if _v == "drop":
+                return
+            if _v == "wrong_amt":
+                orig_um_tx(tx, pt, authorization_id=authorization_id, payout=UserModelPayout(payout.owner_user_id, payout.model_id, payout.amount_microdollars + 1, payout.payer_workspace_id), now=now)
+                return
+            orig_um_tx(tx, pt, authorization_id=authorization_id, payout=payout, now=now)
+            orig_um_tx(tx, pt, authorization_id=authorization_id, payout=UserModelPayout("synth-um-2", payout.model_id, payout.amount_microdollars, payout.payer_workspace_id), now=now)
+
+        def _drain_pre(_ob: Any = outbox, _r: Any = other_row) -> None:
+            async_v1_answers._drain_complete_outbox_row(_ob, _r)
+
+        with (
+            monkeypatch.context() as mp,
+            async_v1_answers._interleave_outbox_lookup(after_miss=1, post_insert=_drain_pre),
+        ):
+            mp.setattr(storage_gcp_authorize, "_apply_user_model_payout_tx", _mut_um)
+            with pytest.raises(AssertionError):
+                async_v1_answers._record_handle_call(
+                    case_id=f"ctrl_r28_s3_pay_{variant}", group="fault",
+                    raw=t_case.wire_bytes(), kind="settle", runtime=rt, settings=stg,
+                    synchronous=True, now=async_v1.NOW, store=st, db=db,
+                )
+
+    # 4. Negative controls: wrong slot, extra slot, upsert instead of delete, target auth, direct bypass, request context.
+    orig_del = SpannerStore._delete_entities
+    orig_release_safely = settle_outbox_apply._release_user_model_slot_safely
+    for bad_mode in ("wrong_slot", "two_slots", "upsert_slot", "wrong_model_arg", "target_auth", "forged_auth_arg"):
+        t_case, rt, stg, st, db, other_auth, other_row, outbox, slot_id = _setup_user_model_case(
+            tag=f"ctrl:r28_s3_bad_{bad_mode}", acquire_slot=True,
+        )
+
+        bad_fired = [False]
+
+        def _bad_del(self: Any, kind: str, entity_ids: list[str], _m: str = bad_mode, _sid: str = slot_id, _f: list[bool] = bad_fired) -> None:
+            if kind == "user_model_slot" and _m == "wrong_slot":
+                _f[0] = True
+                return orig_del(self, kind, [f"{apply_tests.USER_MODEL_ID}#auth-someone-else"])
+            if kind == "user_model_slot" and _m == "two_slots":
+                _f[0] = True
+                return orig_del(self, kind, [*entity_ids, f"{apply_tests.USER_MODEL_ID}#{async_v1.AUTH_ID}"])
+            if kind == "user_model_slot" and _m == "upsert_slot":
+                _f[0] = True
+                with self._database.batch() as batch:
+                    batch.insert_or_update(table=self.entity_table, columns=("kind", "id", "body"), values=[(kind, _sid, "{}")])
+                return None
+            return orig_del(self, kind, entity_ids)
+
+        def _bad_release_safely(auth: Any, _m: str = bad_mode) -> None:
+            if _m == "wrong_model_arg":
+                orig_release_safely(replace(auth, user_provided_model_id="tr-user-model/other"))
+                return
+            if _m == "target_auth":
+                orig_release_safely(replace(auth, id=async_v1.AUTH_ID))
+                return
+            if _m == "forged_auth_arg":
+                return
+            orig_release_safely(auth)
+
+        def _post_insert_bad(_ob: Any = outbox, _r: Any = other_row, _m: str = bad_mode, _st: Any = st, _oa: Any = other_auth) -> None:
+            async_v1_answers._drain_complete_outbox_row(_ob, _r)
+            if _m == "forged_auth_arg":
+                with async_v1_answers._booking_actor("worker"):
+                    _st.release_user_model_slot(apply_tests.USER_MODEL_ID, _oa.id)
+
+        with (
+            monkeypatch.context() as mp,
+            async_v1_answers._interleave_outbox_lookup(after_miss=1, post_insert=_post_insert_bad),
+        ):
+            mp.setattr(
+                st.user_model_store, "_io",
+                replace(st.user_model_store._io, delete_entities=lambda kind, ids, _st=st: _bad_del(_st, kind, ids)),
+            )
+            if bad_mode in ("wrong_model_arg", "target_auth", "forged_auth_arg"):
+                mp.setattr(settle_outbox_apply, "_release_user_model_slot_safely", _bad_release_safely)
+            with pytest.raises(AssertionError):
+                async_v1_answers._record_handle_call(
+                    case_id=f"ctrl_r28_s3_bad_{bad_mode}", group="fault",
+                    raw=t_case.wire_bytes(), kind="settle", runtime=rt, settings=stg,
+                    synchronous=True, now=async_v1.NOW, store=st, db=db,
+                )
+        if bad_mode in ("wrong_slot", "two_slots", "upsert_slot"):
+            assert bad_fired[0] is True, bad_mode
+
+    # Request context calling _release_user_model_slot_safely directly is rejected.
+    t_case, rt, stg, st, db, other_auth, _other_row, _outbox, _slot_id = _setup_user_model_case(tag="ctrl:r28_s3_req")
+    orig_finish = handler.finish
+
+    @functools.wraps(orig_finish)
+    def _finish_releases_slot(*args: Any, **kwargs: Any) -> Any:
+        resp = orig_finish(*args, **kwargs)
+        settle_outbox_apply._release_user_model_slot_safely(other_auth)
+        return resp
+
+    with monkeypatch.context() as mp:
+        mp.setattr(handler, "finish", _finish_releases_slot)
+        with pytest.raises(AssertionError, match="uncaptured table|user_model_slot"):
+            async_v1_answers._record_handle_call(
+                case_id="ctrl_r28_s3_req", group="fault",
+                raw=t_case.wire_bytes(), kind="settle", runtime=rt, settings=stg,
+                synchronous=True, now=async_v1.NOW, store=st, db=db,
+            )
+
+
+def test_foreign_reservation_retention_clock_and_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Round 28 step 4: retention resolves timestamp by outbox reservation_id while keeping owner and sibling guards."""
+    from tests.fakes.spanner import FakeSpannerDatabase
+    from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
+
+    expected_iso = "2026-10-06T00:00:01Z"
+    prior_iso = "2026-10-05T00:00:00Z"
+    y2k_iso = "2000-01-01T00:00:00Z"
+    auth_a = "auth-foreign-a-r28"
+    auth_b = "auth-foreign-b-r28"
+    res_b = "res-foreign-b-r28"
+
+    def _run_foreign(
+        *,
+        res_owner: str = auth_b,
+        outbox_res_id: str | None = res_b,
+        guard_owner: bool = False,
+        sibling_on_a: bool = False,
+        pre_res_ta: str | None = None,
+        mutate_res_ta: Any = async_v1_answers._MISSING,
+        via_drain: bool = False,
+    ) -> tuple[dict[str, Any], Any]:
+        t_case = async_v1.build_case(raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, mode="sync", tag="ctrl:r28_s4")
+        rt, stg = t_case.handler_runtime(), t_case.handler_settings()
+        st, db, _claims = seed_open_reservation_for_case(t_case, runtime=rt, settings=stg)
+        now_dt = dt.datetime.fromtimestamp(async_v1.NOW, dt.UTC)
+        db.gateway_authorizations[auth_a] = {
+            "authorization_id": auth_a, "workspace_id": async_v1.WORKSPACE_ID, "key_hash": async_v1.KEY_ID,
+            "reservation_id": res_b, "settled": True, "finalization_outcome": "settled",
+            "finalized_cost_microdollars": 0, "terminal_at": None, "created_at": now_dt,
+            "payload": json.dumps({
+                "id": auth_a, "workspace_id": async_v1.WORKSPACE_ID, "key_hash": async_v1.KEY_ID,
+                "credit_reservation_id": res_b, "settled": True, "finalization_outcome": "settled",
+                "finalized_cost_microdollars": 0, "model_id": "test-provider/test-model",
+                "provider": "test-provider", "usage_type": "Credits", "estimated_microdollars": 0,
+            }),
+        }
+        if res_owner != auth_a:
+            db.gateway_authorizations[res_owner] = {
+                "authorization_id": res_owner, "workspace_id": async_v1.WORKSPACE_ID, "key_hash": async_v1.KEY_ID,
+                "reservation_id": res_b, "settled": True, "finalization_outcome": "settled",
+                "finalized_cost_microdollars": 0, "terminal_at": None, "created_at": now_dt,
+            }
+        db.reservations[res_b] = {
+            "reservation_id": res_b, "authorization_id": res_owner, "workspace_id": async_v1.WORKSPACE_ID,
+            "key_hash": async_v1.KEY_ID, "settled": True, "actual_micro": 0,
+            "credit_reserved_micro": 0, "key_reserved_micro": 0, "terminal_at": pre_res_ta,
+        }
+        ob_body = json.dumps({
+            "authorization_id": auth_a, "actual_input_tokens": 1, "actual_output_tokens": 1,
+            "request_id": f"req-{auth_a}", "finish_reason": "stop", "status": "success",
+            "elapsed_seconds": 0.1, "selected_model": "test-provider/test-model",
+            "selected_endpoint": "test-provider/test-model@test-provider/prepaid",
+        })
+        db.settle_outbox[(auth_a, "settle")] = {
+            "authorization_id": auth_a, "intent_kind": "settle", "settle_origin": "typed",
+            "reservation_id": outbox_res_id, "actual_cost_micro": 0, "selected_endpoint_id": "test-provider/test-model@test-provider/prepaid",
+            "model_id": "test-provider/test-model", "selected_usage_type": "Credits", "settle_body": ob_body,
+            "status": "pending", "attempts": 0, "last_error": None, "lease_owner": None, "leased_until": None,
+            "created_at": prior_iso, "next_attempt_at": prior_iso, "updated_at": prior_iso,
+            "terminal_at": None, "async_version": None, "workspace_id": async_v1.WORKSPACE_ID,
+        }
+        if guard_owner:
+            db.settle_outbox[(res_owner, "settle")] = {
+                **db.settle_outbox[(auth_a, "settle")], "authorization_id": res_owner,
+            }
+        if sibling_on_a:
+            db.settle_outbox[(auth_a, "refund")] = {
+                **db.settle_outbox[(auth_a, "settle")], "intent_kind": "refund",
+            }
+        outbox = SpannerSettleOutbox(db, st._param_types)
+        orig_try = FakeSpannerDatabase._try_commit
+        mutated = [False]
+
+        def _wrap_try(self: Any, txn: Any) -> bool:
+            if self is db and txn.owner == "outbox_mark" and mutate_res_ta is not async_v1_answers._MISSING and not mutated[0]:
+                mutated[0] = True
+                replaced = False
+                for idx, wop in enumerate(txn.pending_writes):
+                    if wop[0] == "update_reservation" and wop[1] == res_b:
+                        txn.pending_writes[idx] = (wop[0], wop[1], {**wop[2], "terminal_at": mutate_res_ta})
+                        replaced = True
+                if not replaced:
+                    txn.pending_writes.append(("update_reservation", res_b, {**db.reservations[res_b], "terminal_at": mutate_res_ta}))
+            return orig_try(self, txn)
+
+        def _resolve_foreign() -> None:
+            if via_drain:
+                row_obj = outbox.get(auth_a, "settle")
+                assert row_obj is not None
+                async_v1_answers._drain_complete_outbox_row(outbox, row_obj)
+            else:
+                with async_v1_answers._booking_actor("worker"):
+                    assert outbox.mark(auth_a, "settle", done=True, lease_owner=None) == "done"
+
+        with (
+            monkeypatch.context() as mp,
+            async_v1_answers._interleave_outbox_lookup(after_miss=1, post_insert=_resolve_foreign),
+        ):
+            mp.setattr(FakeSpannerDatabase, "_try_commit", _wrap_try)
+            rec = async_v1_answers._record_handle_call(
+                case_id="ctrl_r28_s4", group="fault", raw=t_case.wire_bytes(), kind="settle",
+                runtime=rt, settings=stg, synchronous=True, now=async_v1.NOW, store=st, db=db,
+            )
+        if mutate_res_ta is not async_v1_answers._MISSING:
+            assert mutated[0] is True
+        return rec, db
+
+    # 1. Reviewer reproduction: foreign unguarded reservation gets armed with the resolving outbox's timestamp.
+    rec_u, db_u = _run_foreign(guard_owner=False)
+    assert rec_u["status"] == 200 and db_u.reservations[res_b]["terminal_at"] == expected_iso
+    assert db_u.gateway_authorizations[auth_a]["terminal_at"] == expected_iso
+
+    # 2. Foreign guarded (by reservation's own auth), matching reservation, and sibling clear of armed foreign reservation.
+    rec_g, db_g = _run_foreign(guard_owner=True)
+    assert rec_g["status"] == 200 and db_g.reservations[res_b]["terminal_at"] is None
+    rec_m, db_m = _run_foreign(res_owner=auth_a, guard_owner=False)
+    assert rec_m["status"] == 200 and db_m.reservations[res_b]["terminal_at"] == expected_iso
+    rec_c, db_c = _run_foreign(guard_owner=False, sibling_on_a=True, pre_res_ta=prior_iso)
+    assert rec_c["status"] == 200 and db_c.reservations[res_b]["terminal_at"] is None
+
+    # 3. Full drain path (apply_frozen_settle + _resolve_row) for foreign unguarded reservation.
+    rec_d, db_d = _run_foreign(guard_owner=False, via_drain=True)
+    assert rec_d["status"] == 200 and db_d.reservations[res_b]["terminal_at"] == expected_iso
+
+    # 4. Negative controls: wrong timestamp, arming while owner guarded, arming while outbox sibling guarded,
+    # clearing armed foreign reservation without an outbox sibling, and arming an unreferenced reservation.
+    with pytest.raises(AssertionError, match="does not match resolving sibling"):
+        _run_foreign(guard_owner=False, mutate_res_ta=y2k_iso)
+    with pytest.raises(AssertionError, match="terminal_at armed while sibling outstanding"):
+        _run_foreign(guard_owner=True, mutate_res_ta=expected_iso)
+    with pytest.raises(AssertionError, match="terminal_at armed while sibling outstanding"):
+        _run_foreign(guard_owner=False, sibling_on_a=True, mutate_res_ta=expected_iso)
+    with pytest.raises(AssertionError, match="preexisting terminal_at cleared without outstanding sibling"):
+        _run_foreign(guard_owner=True, sibling_on_a=False, pre_res_ta=prior_iso, mutate_res_ta=None)
+    with pytest.raises(AssertionError, match="terminal_at"):
+        _run_foreign(outbox_res_id=None, guard_owner=False, mutate_res_ta=expected_iso)
+
+    # 5. Target branch also resolves reservation timestamp from outbox reservation_id when outbox_post is present.
+    t0 = dt.datetime(2026, 10, 6, 0, 0, 1, tzinfo=dt.UTC)
+    tgt_db = SimpleNamespace(
+        gateway_authorizations={"a1": {"settled": True, "terminal_at": expected_iso}},
+        reservations={"r1": {"authorization_id": "a1", "settled": True, "terminal_at": expected_iso}},
+        generation_records={},
+    )
+    async_v1_answers._verify_retention_timestamps(
+        tgt_db, auth_id="a1", res_id="r1", commit_before=t0, commit_after=t0, case_id="r28_s4_tgt_ok",
+        pre_shared_terminal_at={"authorization": None, "reservation": None},
+        commits=[async_v1_answers._ObservedCommit(
+            seq=1, owner="outbox_mark",
+            done_outbox={("a1", "settle"): expected_iso},
+            outbox_post={("a1", "settle"): {"authorization_id": "a1", "reservation_id": "r1", "status": "done", "terminal_at": expected_iso}},
+            done_iso_window=(expected_iso, expected_iso),
+            auth_changes={"a1": (None, expected_iso, True, False)},
+            res_changes={"r1": (None, expected_iso, True, False)},
+        )],
+    )
+    with pytest.raises(AssertionError, match="terminal_at"):
+        async_v1_answers._verify_retention_timestamps(
+            tgt_db, auth_id="a1", res_id="r1", commit_before=t0, commit_after=t0, case_id="r28_s4_tgt_other_res",
+            pre_shared_terminal_at={"authorization": None, "reservation": None},
+            commits=[async_v1_answers._ObservedCommit(
+                seq=1, owner="outbox_mark",
+                done_outbox={("a1", "settle"): expected_iso},
+                outbox_post={("a1", "settle"): {"authorization_id": "a1", "reservation_id": "r-different", "status": "done", "terminal_at": expected_iso}},
+                done_iso_window=(expected_iso, expected_iso),
+                auth_changes={"a1": (None, expected_iso, True, False)},
+                res_changes={"r1": (None, expected_iso, True, False)},
+            )],
+        )
+
+
+def test_scoped_claims_preserved_across_outer_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Round 28 step 5: outer run_in_transaction_with_retry keeps scoped claims on genuine retries without leaking."""
+    from contextlib import nullcontext
+
+    from google.api_core.exceptions import Aborted
+
+    from tests.fakes.spanner import FakeSpannerDatabase, make_fake_store
+    from trusted_router import storage_gcp_io
+    from trusted_router.storage_gcp_io import run_in_transaction_with_retry
+
+    monkeypatch.setattr(storage_gcp_io.time, "sleep", lambda _s: None)
+    orig_try = FakeSpannerDatabase._try_commit
+
+    # 1. Reviewer reproductions: J:399 (independent operator grant) and J:456 (stale-scan competing enqueue),
+    # plus checkout topup sibling.
+    for fid, predicate in (
+        (
+            "finish_credit_independent_operator_grant_during_lookup",
+            lambda txn: any(op[0] in ("insert_entity_dml", "upsert") and op[-3] == "stripe_event" for op in txn.pending_writes)
+            or any(op[0] == "insert_entity_dml" and op[1] == "stripe_event" for op in txn.pending_writes),
+        ),
+        (
+            "finish_credit_independent_checkout_topup_during_lookup",
+            lambda txn: any(op[0] == "insert_entity_dml" and op[1] == "stripe_event" for op in txn.pending_writes),
+        ),
+        (
+            "finish_ordinary_reaper_outbox_guarded_after_stale_scan",
+            lambda txn: txn.transaction_tag == "tr_async_settle_enqueue",
+        ),
+    ):
+        aborted = [0]
+
+        def _abort_once(self: Any, txn: Any, _pred: Any = predicate, _cnt: list[int] = aborted) -> bool:
+            if _cnt[0] == 0 and _pred(txn):
+                _cnt[0] += 1
+                raise Aborted("simulated inner retry exhaustion")
+            return orig_try(self, txn)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(FakeSpannerDatabase, "_try_commit", _abort_once)
+            rec = async_v1_answers.record_storage_fault(fid)
+        assert aborted[0] == 1, (fid, aborted)
+        assert rec["status"] == 200 and rec["charge"] == 75 and rec["booked_by"] == "request"
+
+    # 2. Sibling: handler enqueue scope (_ENQUEUE_SCOPE) also survives an outer Aborted retry.
+    async_case = async_v1.build_case(raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, fixture="outbox", mode="async", tag="ctrl:r28_s5_enq")
+    rt_a, stg_a = async_case.handler_runtime(), async_case.handler_settings()
+    st_a, db_a, _ = seed_open_reservation_for_case(async_case, runtime=rt_a, settings=stg_a)
+    enq_aborted = [0]
+
+    def _abort_enq_once(self: Any, txn: Any) -> bool:
+        if self is db_a and txn.transaction_tag == "tr_async_settle_enqueue" and enq_aborted[0] == 0:
+            enq_aborted[0] += 1
+            raise Aborted("simulated inner retry exhaustion on enqueue")
+        return orig_try(self, txn)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(FakeSpannerDatabase, "_try_commit", _abort_enq_once)
+        rec_a = async_v1_answers._record_handle_call(
+            case_id="ctrl_r28_s5_enq", group="fault", raw=async_case.wire_bytes(), kind="settle",
+            runtime=rt_a, settings=stg_a, synchronous=False, now=async_v1.NOW, store=st_a, db=db_a,
+        )
+    assert enq_aborted[0] == 1 and rec_a["status"] == 202 and rec_a["handoff"] == "outbox"
+
+    # 3. Direct isolation controls on run_in_transaction_with_retry.
+    def _write_note(tx: Any, note_id: str) -> None:
+        tx.pending_writes.append(("insert_entity_dml", "note", note_id, "{}", None))
+
+    def _run_ind(body: Any, *, on_sleep: Any = None, capture_fn: list[Any] | None = None) -> dict[str, bool]:
+        store, db = make_fake_store(request_record_write_mode="typed")
+        commits: list[Any] = []
+        hook_ctx: Any = nullcontext()
+        if capture_fn is not None:
+            def _cap_hook(_rid: object, fn: Any, _tag: str | None) -> None:
+                if not capture_fn and fn is not None:
+                    capture_fn.append(fn)
+            hook_ctx = db.on_transaction_run(_cap_hook)
+        with (
+            monkeypatch.context() as mp,
+            hook_ctx,
+            async_v1_answers._observe_money_bookings(target_store=store, target_db=db, commits=commits),
+        ):
+            if on_sleep is not None:
+                mp.setattr(storage_gcp_io.time, "sleep", lambda _s: on_sleep(db))
+            with async_v1_answers._independent_transaction():
+                body(db)
+        return {eid: c.independent for c in commits for ek, eid in c.entity_keys if ek == "note"}
+
+    # Retry succeeds on attempt 2; nested attempt-1 write and subsequent run stay False.
+    def _retry_ok(db: Any) -> None:
+        tries = [0]
+
+        def _abort_first(self: Any, txn: Any) -> bool:
+            if self is db and tries[0] == 1 and any(op[2] == "intended" for op in txn.pending_writes):
+                tries[0] += 1
+                raise Aborted("outer retry")
+            return orig_try(self, txn)
+
+        def _tx(tx: Any) -> None:
+            if tries[0] == 0:
+                tries[0] = 1
+                assert async_v1_answers._is_independent_transaction() is False
+                db.run_in_transaction(lambda inner: _write_note(inner, "nested"))
+                run_in_transaction_with_retry(db, lambda inner: _write_note(inner, "nested_retry"))
+            _write_note(tx, "intended")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(FakeSpannerDatabase, "_try_commit", _abort_first)
+            run_in_transaction_with_retry(db, _tx)
+        run_in_transaction_with_retry(db, lambda tx: _write_note(tx, "second"))
+
+    assert _run_ind(_retry_ok) == {"nested": False, "nested_retry": False, "intended": True, "second": False}
+
+    # Stray write during backoff sleep (and replaying captured rolled_back_func during sleep or after return) stay False.
+    saved_fns: list[Any] = []
+    sleep_ran = [0]
+
+    def _retry_with_sleep_replay(db: Any) -> None:
+        tries = [0]
+
+        def _abort_first(self: Any, txn: Any) -> bool:
+            if self is db and tries[0] == 0 and any(op[2] == "intended" for op in txn.pending_writes):
+                tries[0] += 1
+                raise Aborted("outer retry")
+            return orig_try(self, txn)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(FakeSpannerDatabase, "_try_commit", _abort_first)
+            run_in_transaction_with_retry(db, lambda tx: _write_note(tx, "intended"))
+
+    def _replay_during_sleep_txn(db: Any) -> None:
+        sleep_ran[0] += 1
+        db.run_in_transaction(lambda tx: _write_note(tx, "stray_sleep"))
+
+    assert _run_ind(_retry_with_sleep_replay, on_sleep=_replay_during_sleep_txn, capture_fn=saved_fns) == {
+        "stray_sleep": False, "intended": True,
+    }
+    assert sleep_ran[0] == 1 and len(saved_fns) == 1
+
+    # Re-calling a saved rolled_back_func from an aborted attempt during sleep or after exhaustion gets False.
+    saved2: list[Any] = []
+
+    def _replay_saved_in_sleep(db: Any) -> None:
+        if saved2:
+            db.run_in_transaction(saved2[0])
+
+    def _retry_saved_body(db: Any) -> None:
+        tries = [0]
+
+        def _abort_first(self: Any, txn: Any) -> bool:
+            if self is db and tries[0] == 0 and any(op[2] == "attempt" for op in txn.pending_writes):
+                tries[0] += 1
+                raise Aborted("outer retry")
+            return orig_try(self, txn)
+
+        idx = [0]
+
+        def _tx(tx: Any) -> None:
+            idx[0] += 1
+            _write_note(tx, "attempt" if idx[0] == 1 else f"attempt_{idx[0]}")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(FakeSpannerDatabase, "_try_commit", _abort_first)
+            run_in_transaction_with_retry(db, _tx)
+
+    assert _run_ind(_retry_saved_body, on_sleep=_replay_saved_in_sleep, capture_fn=saved2) == {
+        "attempt_2": False, "attempt_3": True,
+    }
+
+    # Empty retry run, non-retryable failure, and exhausted Aborted never transfer the claim to a later run.
+    assert _run_ind(lambda db: (
+        run_in_transaction_with_retry(db, lambda _tx: None),
+        run_in_transaction_with_retry(db, lambda tx: _write_note(tx, "after_empty")),
+    )) == {"after_empty": False}
+
+    def _fail_non_retryable(db: Any) -> None:
+        def _boom(_tx: Any) -> None:
+            raise RuntimeError("boom")
+        with pytest.raises(RuntimeError, match="boom"):
+            run_in_transaction_with_retry(db, _boom)
+        run_in_transaction_with_retry(db, lambda tx: _write_note(tx, "after_fail"))
+
+    assert _run_ind(_fail_non_retryable) == {"after_fail": False}
+
+    def _exhaust_aborted(db: Any) -> None:
+        def _always_abort(self: Any, txn: Any) -> bool:
+            if self is db and any(op[2] == "first" for op in txn.pending_writes):
+                raise Aborted("exhausted")
+            return orig_try(self, txn)
+        with monkeypatch.context() as mp:
+            mp.setattr(FakeSpannerDatabase, "_try_commit", _always_abort)
+            with pytest.raises(Aborted):
+                run_in_transaction_with_retry(db, lambda tx: _write_note(tx, "first"), attempts=1)
+        run_in_transaction_with_retry(db, lambda tx: _write_note(tx, "after_exhaust"))
+
+    assert _run_ind(_exhaust_aborted) == {"after_exhaust": False}
+
+    # Custom also_retry error also preserves the claim across genuine attempts.
+    class _CustomConflict(Exception):
+        pass
+
+    def _also_retry_body(db: Any) -> None:
+        tries = [0]
+
+        def _tx(tx: Any) -> None:
+            tries[0] += 1
+            if tries[0] == 1:
+                raise _CustomConflict()
+            _write_note(tx, "custom_ok")
+
+        run_in_transaction_with_retry(db, _tx, also_retry=(_CustomConflict,))
+        run_in_transaction_with_retry(db, lambda tx: _write_note(tx, "after_custom"))
+
+    assert _run_ind(_also_retry_body) == {"custom_ok": True, "after_custom": False}
+
+    # Exhausted _ENQUEUE_SCOPE never transfers, and genuine outer retry through _ENQUEUE_SCOPE succeeds.
+    store_e, db_e = make_fake_store(request_record_write_mode="typed")
+    enq_commits: list[Any] = []
+    with async_v1_answers._observe_money_bookings(target_store=store_e, target_db=db_e, commits=enq_commits):
+        with async_v1_answers._ENQUEUE_SCOPE.bind(async_v1_answers._ScopedClaim()):
+            def _abort_e1(self: Any, txn: Any) -> bool:
+                if self is db_e and any(op[2] == "e1" for op in txn.pending_writes):
+                    raise Aborted("exhausted")
+                return orig_try(self, txn)
+            with monkeypatch.context() as mp:
+                mp.setattr(FakeSpannerDatabase, "_try_commit", _abort_e1)
+                with pytest.raises(Aborted):
+                    run_in_transaction_with_retry(
+                        db_e, lambda tx: _write_note(tx, "e1"), attempts=1, transaction_tag="tr_async_settle_enqueue",
+                    )
+            run_in_transaction_with_retry(
+                db_e, lambda tx: _write_note(tx, "e_after"), transaction_tag="tr_async_settle_enqueue",
+            )
+    assert {eid: c.owner for c in enq_commits for ek, eid in c.entity_keys if ek == "note"} == {"e_after": None}
+
+
+def test_nit1_capture_phase_blocks_prepended_hook() -> None:
+    """Round 28 nit 1: reserved capture phase blocks later prepended hooks from stealing scoped claims."""
+    from tests.fakes.spanner import make_fake_store
+
+    def _write_note(tx: Any, note_id: str) -> None:
+        tx.pending_writes.append(("insert_entity_dml", "note", note_id, "{}", None))
+
+    # Nit 1: a later prepended hook registered after entering _observe_money_bookings cannot steal independent or enqueue scope.
+    for use_batch in (False, True):
+        store, db = make_fake_store(request_record_write_mode="typed")
+        commits: list[Any] = []
+        fired = [False]
+        saw_ind: list[bool] = []
+
+        def _later_prepended(_rid: object, _fn: Any, _tag: str | None, _db: Any = db, _f: list[bool] = fired, _s: list[bool] = saw_ind) -> None:
+            if not _f[0]:
+                _f[0] = True
+                _s.append(async_v1_answers._is_independent_transaction())
+                _db.run_in_transaction(lambda tx: _write_note(tx, "nested_stealer"))
+
+        with (
+            async_v1_answers._observe_money_bookings(target_store=store, target_db=db, commits=commits),
+            db.on_transaction_run(_later_prepended, prepend=True),
+            async_v1_answers._independent_transaction(),
+        ):
+            if use_batch:
+                with db.batch() as batch:
+                    batch.insert_or_update(table="tr_entities", columns=("kind", "id", "body"), values=[("note", "intended", "{}")])
+            else:
+                db.run_in_transaction(lambda tx: _write_note(tx, "intended"))
+        assert saw_ind == [False]
+        assert {eid: c.independent for c in commits for ek, eid in c.entity_keys if ek == "note"} == {
+            "nested_stealer": False, "intended": True,
+        }
+
+    # A later phase="capture" hook also runs after the observer (FIFO), and prepend=True with phase="capture" is refused.
+    store_c, db_c = make_fake_store(request_record_write_mode="typed")
+    commits_c: list[Any] = []
+    fired_c = [False]
+
+    def _later_capture(_rid: object, _fn: Any, _tag: str | None) -> None:
+        if not fired_c[0]:
+            fired_c[0] = True
+            db_c.run_in_transaction(lambda tx: _write_note(tx, "later_cap"))
+
+    with async_v1_answers._observe_money_bookings(target_store=store_c, target_db=db_c, commits=commits_c):
+        with pytest.raises(ValueError, match="capture"):
+            with db_c.on_transaction_run(_later_capture, phase="capture", prepend=True):
+                pass
+        with db_c.on_transaction_run(_later_capture, phase="capture"), async_v1_answers._independent_transaction():
+            db_c.run_in_transaction(lambda tx: _write_note(tx, "intended"))
+    assert {eid: c.independent for c in commits_c for ek, eid in c.entity_keys if ek == "note"} == {
+        "later_cap": False, "intended": True,
+    }
+
+    # Sibling: later prepended hook cannot steal _ENQUEUE_SCOPE either.
+    store_e, db_e = make_fake_store(request_record_write_mode="typed")
+    commits_e: list[Any] = []
+    fired_e = [False]
+
+    def _steal_enq(_rid: object, _fn: Any, tag: str | None) -> None:
+        if tag == "tr_async_settle_enqueue" and not fired_e[0]:
+            fired_e[0] = True
+            db_e.run_in_transaction(lambda tx: _write_note(tx, "enq_stealer"), transaction_tag="tr_async_settle_enqueue")
+
+    with (
+        async_v1_answers._observe_money_bookings(target_store=store_e, target_db=db_e, commits=commits_e),
+        db_e.on_transaction_run(_steal_enq, prepend=True),
+        async_v1_answers._ENQUEUE_SCOPE.bind(async_v1_answers._ScopedClaim()),
+    ):
+        db_e.run_in_transaction(lambda tx: _write_note(tx, "enq_intended"), transaction_tag="tr_async_settle_enqueue")
+    assert {eid: c.owner for c in commits_e for ek, eid in c.entity_keys if ek == "note"} == {
+        "enq_stealer": None, "enq_intended": "tr_async_settle_enqueue",
+    }
+
+
+def test_nit2_transparent_wrappers_preserve_attribution(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Round 28 nit 2: transparent wrappers across typed, leased, and enqueue request chains preserve attribution."""
+    import functools
+
+    from trusted_router.storage_gcp import SpannerStore
+    def _wrap_fn(fn: Any, *, layers: int = 1, use_wraps: bool = True) -> Any:
+        cur = fn
+        for _ in range(layers):
+            def _make(inner: Any) -> Any:
+                if use_wraps:
+                    @functools.wraps(inner)
+                    def _w(*args: Any, **kwargs: Any) -> Any:
+                        return inner(*args, **kwargs)
+                    return _w
+
+                def _plain(*args: Any, **kwargs: Any) -> Any:
+                    return inner(*args, **kwargs)
+                return _plain
+            cur = _make(cur)
+        return cur
+
+    typed_fid = "finish_sync_settle_legacy_entity_authorization_typed_zero_fallback"
+    leased_fid = "finish_leased_paid_settle_finalizes"
+    for target_obj, attr, fid, layers, use_wraps in (
+        (settle_outbox_apply, "_apply_typed", typed_fid, 1, True),
+        (SpannerStore, "typed_finalize_gateway", typed_fid, 1, True),
+        (settle_outbox_apply, "_apply_typed", typed_fid, 2, True),
+        (SpannerStore, "typed_finalize_gateway", typed_fid, 2, True),
+        (settle_outbox_apply, "_apply_typed", typed_fid, 1, False),
+        (SpannerStore, "typed_finalize_gateway", typed_fid, 1, False),
+        (settle_outbox_apply, "apply_frozen_settle", typed_fid, 2, True),
+        (storage_gcp_authorize, "typed_finalize_atomic", typed_fid, 2, True),
+        (handler, "finish", typed_fid, 2, True),
+        (handler, "_handle", typed_fid, 2, True),
+        (settle_outbox_apply, "_apply_leased", leased_fid, 2, True),
+        (SpannerStore, "typed_finalize_leased_result", leased_fid, 2, True),
+    ):
+        orig = getattr(target_obj, attr)
+        with monkeypatch.context() as mp:
+            mp.setattr(target_obj, attr, _wrap_fn(orig, layers=layers, use_wraps=use_wraps))
+            rec = async_v1_answers.record_storage_fault(fid)
+        assert rec["status"] == 200 and rec["booked_by"] == "request", (attr, layers, use_wraps, rec["booked_by"])
+
+    # Simultaneous wrapping of _apply_typed and SpannerStore.typed_finalize_gateway, plus instance-level wrapper.
+    case = async_v1.build_case(raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, mode="sync", tag="ctrl:r28_n2_inst")
+    rt, stg = case.handler_runtime(), case.handler_settings()
+    st_w, db_w, _ = seed_open_reservation_for_case(case, runtime=rt, settings=stg)
+    with monkeypatch.context() as mp:
+        mp.setattr(settle_outbox_apply, "_apply_typed", _wrap_fn(settle_outbox_apply._apply_typed, layers=2))
+        mp.setattr(st_w, "typed_finalize_gateway", _wrap_fn(st_w.typed_finalize_gateway, layers=2))
+        rec_i = async_v1_answers._record_handle_call(
+            case_id="ctrl_r28_n2_inst", group="fault", raw=case.wire_bytes(), kind="settle",
+            runtime=rt, settings=stg, synchronous=True, now=async_v1.NOW, store=st_w, db=db_w,
+        )
+    assert rec_i["status"] == 200 and rec_i["booked_by"] == "request"
+
+    # Dynamic wrapper installed on _apply_typed and typed_finalize_gateway after entering _observe_money_bookings.
+    st_d, db_d, _ = seed_open_reservation_for_case(case, runtime=rt, settings=stg)
+    orig_finish = handler.finish
+
+    @functools.wraps(orig_finish)
+    def _finish_dyn_wrap(*args: Any, **kwargs: Any) -> Any:
+        with monkeypatch.context() as mp_in:
+            mp_in.setattr(settle_outbox_apply, "_apply_typed", _wrap_fn(settle_outbox_apply._apply_typed, layers=1))
+            mp_in.setattr(SpannerStore, "typed_finalize_gateway", _wrap_fn(SpannerStore.typed_finalize_gateway, layers=1))
+            return orig_finish(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(handler, "finish", _finish_dyn_wrap)
+        rec_d = async_v1_answers._record_handle_call(
+            case_id="ctrl_r28_n2_dyn", group="fault", raw=case.wire_bytes(), kind="settle",
+            runtime=rt, settings=stg, synchronous=True, now=async_v1.NOW, store=st_d, db=db_d,
+        )
+    assert rec_d["status"] == 200 and rec_d["booked_by"] == "request"
+
+    # Wrapped handler.enqueue keeps enqueue owner recognition.
+    a_case = async_v1.build_case(raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, fixture="outbox", mode="async", tag="ctrl:r28_n2_enq")
+    rt_e, stg_e = a_case.handler_runtime(), a_case.handler_settings()
+    st_e, db_e2, _ = seed_open_reservation_for_case(a_case, runtime=rt_e, settings=stg_e)
+    with monkeypatch.context() as mp:
+        mp.setattr(handler, "enqueue", _wrap_fn(handler.enqueue, layers=2))
+        rec_e = async_v1_answers._record_handle_call(
+            case_id="ctrl_r28_n2_enq", group="fault", raw=a_case.wire_bytes(), kind="settle",
+            runtime=rt_e, settings=stg_e, synchronous=False, now=async_v1.NOW, store=st_e, db=db_e2,
+        )
+    assert rec_e["status"] == 202 and rec_e["handoff"] == "outbox"

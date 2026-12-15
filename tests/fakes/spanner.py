@@ -13,7 +13,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from google.api_core.exceptions import Aborted, GoogleAPICallError
 from google.rpc.status_pb2 import Status
@@ -443,6 +443,7 @@ class FakeSpannerDatabase:
         ] = deque()
         self._delivering_commits = False
         self._owner_resolvers: list[tuple[object, Callable[[Any, str | None], str | None]]] = []
+        self._transaction_run_capture_hooks: list[tuple[object, Callable[[object, Any, str | None], Any]]] = []
         self._transaction_run_hooks: list[tuple[object, Callable[[object, Any, str | None], Any]]] = []
         # Reentrant: reads take it too (see _holds_commit_lock), and commit-time
         # checks and batch_update re-enter read helpers on the same thread.
@@ -530,15 +531,22 @@ class FakeSpannerDatabase:
         hook: Callable[[object, Any, str | None], Any],
         *,
         prepend: bool = False,
+        phase: Literal["capture", "run"] = "run",
     ) -> Iterator[None]:
         """Enter `hook(run_id, fn, transaction_tag)` around each `run_in_transaction` or `batch` invocation.
 
-        `prepend=True` places scope-capture hooks ahead of earlier registered hooks so they bind at run
-        entry before other hooks or owner resolvers can start nested work.
+        `phase="capture"` reserves an initial FIFO phase for scope-capture observers ahead of all
+        `phase="run"` hooks (including later `prepend=True` hooks) and owner resolvers.
         """
+        if phase not in ("capture", "run"):
+            raise ValueError(f"unsupported transaction run hook phase: {phase!r}")
+        if phase == "capture" and prepend:
+            raise ValueError("capture phase does not support prepend")
         token = object()
         with self._commit_lock:
-            if prepend:
+            if phase == "capture":
+                self._transaction_run_capture_hooks.append((token, hook))
+            elif prepend:
                 self._transaction_run_hooks.insert(0, (token, hook))
             else:
                 self._transaction_run_hooks.append((token, hook))
@@ -546,17 +554,22 @@ class FakeSpannerDatabase:
             yield
         finally:
             with self._commit_lock:
-                self._transaction_run_hooks = [
-                    item for item in self._transaction_run_hooks if item[0] is not token
-                ]
+                if phase == "capture":
+                    self._transaction_run_capture_hooks = [
+                        item for item in self._transaction_run_capture_hooks if item[0] is not token
+                    ]
+                else:
+                    self._transaction_run_hooks = [
+                        item for item in self._transaction_run_hooks if item[0] is not token
+                    ]
 
     def _enter_transaction_run(
         self, stack: ExitStack, run_id: object, fn: Any, transaction_tag: str | None,
     ) -> None:
         with self._commit_lock:
-            if not self._transaction_run_hooks:
+            if not self._transaction_run_capture_hooks and not self._transaction_run_hooks:
                 return
-            hooks = tuple(self._transaction_run_hooks)
+            hooks = (*self._transaction_run_capture_hooks, *self._transaction_run_hooks)
         for _token, hook in hooks:
             cm = hook(run_id, fn, transaction_tag)
             if cm is not None:

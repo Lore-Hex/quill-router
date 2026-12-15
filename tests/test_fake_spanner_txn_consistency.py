@@ -622,3 +622,26 @@ def test_commit_observer_capture_runs_at_boundary_and_isolates_events() -> None:
             with db.on_transaction_run(lambda _rid, _fn, _tag: order.append("prepended-hook"), prepend=True):
                 db.run_in_transaction(lambda _tx: order.append("fn"))
     assert order == ["prepended-hook", "earlier-hook", "resolver", "fn"]
+
+    # 6. phase="capture" hooks enter FIFO ahead of any phase="run" hook (even later prepend=True) and reject prepend=True.
+    cap_order: list[str] = []
+    with (
+        db.on_transaction_run(lambda _rid, _fn, _tag: cap_order.append("run-early")),
+        db.on_transaction_run(lambda _rid, _fn, _tag: cap_order.append("cap-1"), phase="capture"),
+        db.on_transaction_run(lambda _rid, _fn, _tag: cap_order.append("cap-2"), phase="capture"),
+        db.on_transaction_run(lambda _rid, _fn, _tag: cap_order.append("run-prepend-late"), prepend=True),
+        db.transaction_owners(lambda _fn, _tag: cap_order.append("resolver") or None),
+    ):
+        db.run_in_transaction(lambda _tx: cap_order.append("fn"))
+        with db.batch():
+            cap_order.append("batch")
+    assert cap_order == [
+        "cap-1", "cap-2", "run-prepend-late", "run-early", "resolver", "fn",
+        "cap-1", "cap-2", "run-prepend-late", "run-early", "batch",
+    ]
+    with pytest.raises(ValueError, match="capture"):
+        with db.on_transaction_run(lambda *_a: None, phase="capture", prepend=True):
+            pass
+    with pytest.raises(ValueError, match="phase"):
+        with db.on_transaction_run(lambda *_a: None, phase="unknown"):  # type: ignore[arg-type]
+            pass

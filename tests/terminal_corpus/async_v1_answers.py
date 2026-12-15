@@ -46,7 +46,13 @@ from google.api_core.exceptions import ServiceUnavailable
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import Request
 
-from tests.fakes.spanner import FakeAlreadyExists, FakeCommit, make_fake_store
+from tests.fakes.spanner import (
+    FakeAlreadyExists,
+    FakeCommit,
+    FakeSpannerDatabase,
+    _FakeBatch,
+    make_fake_store,
+)
 from tests.settle_budget_clock import pinned_settle_handler_budgets
 from tests.terminal_corpus import _async_v1_test_helpers, async_v1, async_v1_refused
 from tests.terminal_corpus._async_v1_test_helpers import (
@@ -64,6 +70,7 @@ from trusted_router import (
     storage_gcp_authorize,
     storage_gcp_counter_dml,
     storage_gcp_credit_debt,
+    storage_gcp_io,
     storage_gcp_leased_key_usage,
     storage_gcp_settle_outbox,
     storage_models,
@@ -71,14 +78,30 @@ from trusted_router import (
 from trusted_router import billing_snapshot as billing
 from trusted_router import config as tr_config
 from trusted_router.app_markup_billing import (
+    APP_MARKUP_APP_ID_SETTLE_FIELD,
+    APP_MARKUP_OWNER_SETTLE_FIELD,
+    APP_MARKUP_PAYOUT_SETTLE_FIELD,
     app_markup_microdollars_from_charge,
     app_markup_owner_share_microdollars,
     app_markup_payout_event_id,
 )
 from trusted_router.async_settle_ticket import verify_lookup_ticket
 from trusted_router.config import Settings
-from trusted_router.custom_model_billing import user_model_payout_event_id
-from trusted_router.custom_model_markup_billing import custom_model_markup_payout_event_id
+from trusted_router.custom_model_billing import (
+    USER_MODEL_ID_SETTLE_FIELD,
+    USER_MODEL_OWNER_SETTLE_FIELD,
+    USER_MODEL_PAYOUT_SETTLE_FIELD,
+    owner_share_microdollars,
+    user_model_payout_event_id,
+)
+from trusted_router.custom_model_markup_billing import (
+    CUSTOM_MODEL_MARKUP_CHARGE_SETTLE_FIELD,
+    CUSTOM_MODEL_MARKUP_ID_SETTLE_FIELD,
+    CUSTOM_MODEL_MARKUP_OWNER_SETTLE_FIELD,
+    CUSTOM_MODEL_MARKUP_PAYOUT_SETTLE_FIELD,
+    custom_model_markup_owner_share_microdollars,
+    custom_model_markup_payout_event_id,
+)
 from trusted_router.routes.internal import gateway as internal_gateway
 from trusted_router.services import async_settle as async_settle_service
 from trusted_router.services import async_settle_handler as handler
@@ -94,6 +117,7 @@ from trusted_router.services import (
 )
 from trusted_router.services.async_settle import Admission, DrainHealth, parse_health_record
 from trusted_router.services.async_settle_memory import MemoryHandoff
+from trusted_router.storage_custom_models import normalize_user_provided_model_id
 from trusted_router.storage_errors import StoreUnavailable
 from trusted_router.storage_gcp import SpannerStore
 from trusted_router.storage_gcp_analytics_outbox import (
@@ -116,6 +140,11 @@ from trusted_router.storage_gcp_operational_analytics_outbox import (
     operational_analytics_shard,
 )
 from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
+from trusted_router.storage_gcp_user_models import (
+    _USER_MODEL_SLOT_KIND,
+    SpannerUserProvidedModels,
+    _user_model_slot_id,
+)
 from trusted_router.synthetic import alerts as synthetic_alerts
 from trusted_router.types import UsageType
 
@@ -591,7 +620,16 @@ def _verify_retention_timestamps(
                     context=(case_id, f"{commit.op_kind}_finalize", "now"),
                 )
             done_ts_by_auth: dict[str, set[str]] = {}
+            done_ts_by_res: dict[str, set[str]] = {}
+            done_aids_by_res: dict[str, set[str]] = {}
+            done_res_unresolved_by_row: dict[str, set[str]] = {}
             for (aid, ik), d_ta in commit.done_outbox.items():
+                ob_row = commit.outbox_post.get((aid, ik))
+                if ob_row is None:
+                    ob_row = commit.outbox_pre.get((aid, ik))
+                ob_rid = ob_row.get("reservation_id") if ob_row is not None else None
+                if ob_rid:
+                    done_aids_by_res.setdefault(str(ob_rid), set()).add(aid)
                 if d_ta is None:
                     continue
                 ctx_d = (case_id, aid, ik, "outbox terminal_at")
@@ -600,31 +638,48 @@ def _verify_retention_timestamps(
                 else:
                     _parse_utc_iso(d_ta, context=ctx_d)
                 done_ts_by_auth.setdefault(aid, set()).add(d_ta)
+                if ob_row is not None:
+                    if ob_rid:
+                        done_ts_by_res.setdefault(str(ob_rid), set()).add(d_ta)
+                else:
+                    done_res_unresolved_by_row.setdefault(aid, set()).add(d_ta)
             reservations = getattr(db, "reservations", None)
             ret_entries: list[tuple[str, str, tuple[Any, Any, bool, bool], set[str]]] = []
             if is_unrelated:
                 for aid_k in sorted(commit.auth_changes):
                     ret_entries.append(("authorization", aid_k, commit.auth_changes[aid_k], done_ts_by_auth.get(aid_k, set())))
                 for rid_k in sorted(commit.res_changes):
-                    res_aid = commit.res_post.get(rid_k, {}).get("authorization_id")
-                    if res_aid is None and isinstance(reservations, Mapping):
-                        res_aid = reservations.get(rid_k, {}).get("authorization_id")
-                    ret_entries.append((
-                        "reservation", rid_k, commit.res_changes[rid_k],
-                        done_ts_by_auth.get(str(res_aid), set()) if res_aid is not None else set(),
-                    ))
+                    res_done_ts = set(done_ts_by_res.get(rid_k, ()))
+                    if not res_done_ts and done_res_unresolved_by_row:
+                        res_aid = commit.res_post.get(rid_k, {}).get("authorization_id")
+                        if res_aid is None and isinstance(reservations, Mapping):
+                            res_aid = reservations.get(rid_k, {}).get("authorization_id")
+                        if res_aid is not None:
+                            res_done_ts = set(done_res_unresolved_by_row.get(str(res_aid), ()))
+                    ret_entries.append(("reservation", rid_k, commit.res_changes[rid_k], res_done_ts))
             else:
                 target_done_ts = done_ts_by_auth.get(auth_id, set()) if auth_id is not None else set()
                 if auth_id is not None and auth_id in commit.auth_changes:
                     ret_entries.append(("authorization", auth_id, commit.auth_changes[auth_id], target_done_ts))
                 if res_id is not None and res_id in commit.res_changes:
-                    ret_entries.append(("reservation", res_id, commit.res_changes[res_id], target_done_ts))
+                    target_res_done_ts = set(done_ts_by_res.get(res_id, ()))
+                    if not target_res_done_ts and auth_id is not None and auth_id in done_res_unresolved_by_row:
+                        target_res_done_ts = set(done_res_unresolved_by_row[auth_id])
+                    ret_entries.append(("reservation", res_id, commit.res_changes[res_id], target_res_done_ts))
             for label, row_id, (pre_ta, post_ta, post_settled, guarded_after), done_ts_set in ret_entries:
                 if not post_settled:
                     assert post_ta is None, (case_id, label, "unsettled row has terminal_at", post_ta)
                 elif pre_ta is not None:
                     if post_ta is None:
-                        assert guarded_after, (
+                        if label == "reservation":
+                            ref_done_aids = done_aids_by_res.get(row_id)
+                            if commit.owner == "outbox_mark" and ref_done_aids:
+                                can_clear = any(aid in commit.done_outbox_guarded_auths for aid in ref_done_aids)
+                            else:
+                                can_clear = guarded_after or (row_id in commit.res_ref_guarded)
+                        else:
+                            can_clear = guarded_after
+                        assert can_clear, (
                             case_id, label, "preexisting terminal_at cleared without outstanding sibling", pre_ta,
                         )
                     else:
@@ -633,6 +688,11 @@ def _verify_retention_timestamps(
                         )
                 elif post_ta is not None:
                     assert not guarded_after, (case_id, label, "terminal_at armed while sibling outstanding", post_ta)
+                    if label == "reservation" and done_ts_set:
+                        ref_done_aids = done_aids_by_res.get(row_id)
+                        assert not (ref_done_aids and all(aid in commit.done_outbox_guarded_auths for aid in ref_done_aids)), (
+                            case_id, label, "terminal_at armed while sibling outstanding", post_ta,
+                        )
                     if done_ts_set:
                         assert len(done_ts_set) == 1 and type(post_ta) is str and post_ta in done_ts_set, (
                             case_id, label, "newly armed terminal_at does not match resolving sibling",
@@ -689,6 +749,16 @@ _PAYOUT_KINDS: dict[str, Callable[[str], str]] = {
     "custom_model_payout": user_model_payout_event_id,
     "custom_model_markup_payout": custom_model_markup_payout_event_id,
 }
+_AUTH_PAYOUT_CONFIG_KEYS: tuple[str, ...] = (
+    "app_id",
+    "app_owner_user_id",
+    "app_markup_basis_points",
+    "custom_model_id",
+    "custom_model_owner_user_id",
+    "custom_model_markup_basis_points",
+    "user_provided_model_id",
+    "user_model_owner_user_id",
+)
 _CREDIT_MOVEMENT_COLS: frozenset[str] = frozenset({
     "account_id", "movement_id", "kind", "amount_microdollars",
     "counterparty_account_id", "custom_model_id", "authorization_id", "created_at",
@@ -2297,8 +2367,9 @@ def _verify_unrelated_commit_identities(commit: _ObservedCommit, *, ctx: tuple[A
         assert c_kh in allowed_keys, (*ctx, "unrelated commit wrote unexpected key", sorted(allowed_keys), c_kh)
 
 
-def _unrelated_auth_doc(commit: _ObservedCommit, auth_id: str) -> dict[str, Any] | None:
-    typed_row = commit.auth_post.get(auth_id)
+def _unrelated_auth_doc(commit: _ObservedCommit, auth_id: str, *, pre: bool = False) -> dict[str, Any] | None:
+    typed_tbl = commit.auth_pre if pre else commit.auth_post
+    typed_row = typed_tbl.get(auth_id)
     if typed_row is not None:
         raw_payload = typed_row.get("payload")
         if type(raw_payload) is str:
@@ -2306,12 +2377,177 @@ def _unrelated_auth_doc(commit: _ObservedCommit, auth_id: str) -> dict[str, Any]
             if isinstance(decoded, dict):
                 return decoded
         return dict(typed_row)
-    legacy_ent = commit.entity_post.get(("gateway_authorization", auth_id))
+    ent_tbl = commit.entity_pre if pre else commit.entity_post
+    legacy_ent = ent_tbl.get(("gateway_authorization", auth_id))
     if legacy_ent is not None and type(legacy_ent[2]) is str:
         decoded_l = json.loads(legacy_ent[2])
         if isinstance(decoded_l, dict):
             return decoded_l
     return None
+
+
+def _expected_unrelated_payouts(
+    commit: _ObservedCommit,
+    settled_other_auths: set[str],
+    *,
+    ctx: tuple[Any, ...],
+) -> dict[tuple[str, str], tuple[str, str, int, str, str]]:
+    """Compute the exact expected payout set from each settled authorization and its frozen/call input."""
+    expected: dict[tuple[str, str], tuple[str, str, int, str, str]] = {}
+    for m_aid in sorted(settled_other_auths):
+        auth_doc = _unrelated_auth_doc(commit, m_aid)
+        if auth_doc is None or auth_doc.get("settled") is not True:
+            continue
+        pre_doc = _unrelated_auth_doc(commit, m_aid, pre=True)
+        if pre_doc is not None:
+            for cfg_key in _AUTH_PAYOUT_CONFIG_KEYS:
+                if cfg_key in pre_doc or cfg_key in auth_doc:
+                    assert _strict_same(pre_doc.get(cfg_key), auth_doc.get(cfg_key)), (
+                        *ctx, m_aid, "authorization payout config changed during settle",
+                        cfg_key, pre_doc.get(cfg_key), auth_doc.get(cfg_key),
+                    )
+        outcome = auth_doc.get("finalization_outcome")
+        is_success = (outcome == "reaped_snapshot") if commit.owner == "reap_finalize" else (outcome != "refunded")
+        pcall = (
+            commit.payout_call
+            if (commit.payout_call is not None and commit.payout_call.authorization_id == m_aid)
+            else None
+        )
+        if commit.owner == "typed_finalize" and pcall is not None and pcall.success is not None:
+            assert pcall.success == is_success, (
+                *ctx, m_aid, "payout call success disagrees with authorization outcome", pcall.success, outcome,
+            )
+        if not is_success:
+            continue
+        finalized_cost = auth_doc.get("finalized_cost_microdollars")
+        assert type(finalized_cost) is int and finalized_cost >= 0, (
+            *ctx, m_aid, "invalid finalized_cost_microdollars", finalized_cost,
+        )
+        ws_id = auth_doc.get("workspace_id")
+        fpi = (
+            commit.frozen_payout_input
+            if (commit.frozen_payout_input is not None and commit.frozen_payout_input.authorization_id == m_aid)
+            else None
+        )
+        if commit.owner == "typed_finalize" and fpi is not None:
+            assert fpi.intent_kind == "settle", (
+                *ctx, m_aid, "frozen intent_kind disagrees with settled outcome", fpi.intent_kind,
+            )
+            assert fpi.actual_cost_micro == finalized_cost, (
+                *ctx, m_aid, "frozen actual_cost_micro disagrees with finalized cost",
+                fpi.actual_cost_micro, finalized_cost,
+            )
+
+        def _add(kind: str, owner_uid: Any, amount: int, cm_id: Any, _aid: str = m_aid, _ws: Any = ws_id) -> None:
+            if amount <= 0:
+                return
+            assert type(owner_uid) is str and owner_uid.strip(), (*ctx, _aid, kind, "missing payout owner", owner_uid)
+            assert type(cm_id) is str and bool(cm_id), (*ctx, _aid, kind, "missing payout model or app id", cm_id)
+            assert type(_ws) is str and bool(_ws), (*ctx, _aid, kind, "missing payout workspace", _ws)
+            pk = (f"user:{owner_uid}", _PAYOUT_KINDS[kind](_aid))
+            assert pk not in expected, (*ctx, _aid, "duplicate expected payout key", pk)
+            expected[pk] = (kind, owner_uid, amount, cm_id, _ws)
+
+        raw_app_bps = auth_doc.get("app_markup_basis_points")
+        app_bps = 0 if raw_app_bps is None else raw_app_bps
+        app_markup = 0
+        if type(app_bps) is int and app_bps > 0:
+            app_markup = app_markup_microdollars_from_charge(finalized_cost, app_bps)
+            derived_app = min(app_markup_owner_share_microdollars(app_markup), app_markup)
+            app_owner = auth_doc.get("app_owner_user_id")
+            app_id = auth_doc.get("app_id")
+            if commit.owner == "typed_finalize" and fpi is not None:
+                f_amt, f_owner, f_app = fpi.app_markup
+                if f_amt is not None:
+                    assert _strict_same(f_amt, derived_app), (*ctx, m_aid, "frozen app markup payout mismatch", derived_app, f_amt)
+                if f_owner is not None:
+                    assert _strict_same(f_owner, app_owner), (*ctx, m_aid, "frozen app owner mismatch", app_owner, f_owner)
+                if f_app is not None:
+                    assert _strict_same(f_app, app_id), (*ctx, m_aid, "frozen app id mismatch", app_id, f_app)
+            _add("app_markup_payout", app_owner, derived_app, app_id)
+        elif commit.owner == "typed_finalize" and fpi is not None:
+            assert fpi.app_markup == (None, None, None), (
+                *ctx, m_aid, "frozen app markup present without authorization bps", fpi.app_markup,
+            )
+        if commit.owner == "reap_finalize":
+            continue
+
+        auth_um_id = auth_doc.get("user_provided_model_id")
+        auth_um_owner = auth_doc.get("user_model_owner_user_id")
+        if fpi is not None:
+            if fpi.user_model != (None, None, None):
+                f_amt, f_owner, f_model = fpi.user_model
+                assert type(f_amt) is int and 0 <= f_amt <= max(0, finalized_cost - app_markup), (
+                    *ctx, m_aid, "invalid frozen user model payout amount", f_amt, finalized_cost, app_markup,
+                )
+                assert type(auth_um_owner) is str and auth_um_owner.strip() and _strict_same(f_owner, auth_um_owner), (
+                    *ctx, m_aid, "user model owner mismatch", auth_um_owner, f_owner,
+                )
+                assert type(auth_um_id) is str and auth_um_id.strip() and _strict_same(f_model, auth_um_id), (
+                    *ctx, m_aid, "user model id mismatch", auth_um_id, f_model,
+                )
+                _add("custom_model_payout", auth_um_owner, f_amt, auth_um_id)
+        elif pcall is not None and pcall.user_model is not None:
+            c_owner, c_model, c_amt, c_ws = pcall.user_model
+            assert type(c_amt) is int and c_amt >= 0, (*ctx, m_aid, "invalid user model payout call amount", c_amt)
+            if c_amt > 0:
+                assert type(auth_um_owner) is str and auth_um_owner.strip() and _strict_same(c_owner, auth_um_owner), (
+                    *ctx, m_aid, "user model owner mismatch", auth_um_owner, c_owner,
+                )
+                assert type(auth_um_id) is str and auth_um_id.strip() and _strict_same(c_model, auth_um_id), (
+                    *ctx, m_aid, "user model id mismatch", auth_um_id, c_model,
+                )
+                assert _strict_same(c_ws, ws_id), (*ctx, m_aid, "user model payout workspace mismatch", ws_id, c_ws)
+                want_um = owner_share_microdollars(max(0, finalized_cost - app_markup))
+                assert c_amt == want_um, (*ctx, m_aid, "user model payout amount mismatch", want_um, c_amt)
+                _add("custom_model_payout", auth_um_owner, c_amt, auth_um_id)
+
+        raw_cm_bps = auth_doc.get("custom_model_markup_basis_points")
+        cm_bps = 0 if raw_cm_bps is None else raw_cm_bps
+        auth_cm_id = auth_doc.get("custom_model_id")
+        auth_cm_owner = auth_doc.get("custom_model_owner_user_id")
+        if type(cm_bps) is int and cm_bps > 0:
+            if fpi is not None:
+                f_markup, f_amt, f_owner, f_model = fpi.custom_model_markup
+                assert type(f_markup) is int and 0 <= f_markup <= finalized_cost, (
+                    *ctx, m_aid, "invalid frozen custom model markup", f_markup, finalized_cost,
+                )
+                derived_cm = custom_model_markup_owner_share_microdollars(f_markup)
+                assert _strict_same(f_amt, derived_cm), (
+                    *ctx, m_aid, "frozen custom model markup payout mismatch", derived_cm, f_amt,
+                )
+                assert type(auth_cm_owner) is str and auth_cm_owner.strip() and _strict_same(f_owner, auth_cm_owner), (
+                    *ctx, m_aid, "custom model markup owner mismatch", auth_cm_owner, f_owner,
+                )
+                assert type(auth_cm_id) is str and auth_cm_id.strip() and _strict_same(f_model, auth_cm_id), (
+                    *ctx, m_aid, "custom model markup id mismatch", auth_cm_id, f_model,
+                )
+                _add("custom_model_markup_payout", auth_cm_owner, derived_cm, auth_cm_id)
+            elif pcall is not None and pcall.custom_model_markup is not None:
+                c_owner, c_model, c_amt, c_ws = pcall.custom_model_markup
+                assert type(c_amt) is int and c_amt >= 0, (*ctx, m_aid, "invalid custom model markup payout call amount", c_amt)
+                if c_amt > 0:
+                    assert type(auth_cm_owner) is str and auth_cm_owner.strip() and _strict_same(c_owner, auth_cm_owner), (
+                        *ctx, m_aid, "custom model markup owner mismatch", auth_cm_owner, c_owner,
+                    )
+                    assert type(auth_cm_id) is str and auth_cm_id.strip() and _strict_same(c_model, auth_cm_id), (
+                        *ctx, m_aid, "custom model markup id mismatch", auth_cm_id, c_model,
+                    )
+                    assert _strict_same(c_ws, ws_id), (*ctx, m_aid, "custom model markup payout workspace mismatch", ws_id, c_ws)
+                    assert c_amt <= custom_model_markup_owner_share_microdollars(finalized_cost), (
+                        *ctx, m_aid, "custom model markup payout exceeds bound", c_amt, finalized_cost,
+                    )
+                    _add("custom_model_markup_payout", auth_cm_owner, c_amt, auth_cm_id)
+        else:
+            if fpi is not None:
+                assert fpi.custom_model_markup == (None, None, None, None), (
+                    *ctx, m_aid, "frozen custom model markup present without authorization bps", fpi.custom_model_markup,
+                )
+            if pcall is not None and pcall.custom_model_markup is not None:
+                assert type(pcall.custom_model_markup[2]) is int and pcall.custom_model_markup[2] == 0, (
+                    *ctx, m_aid, "custom model markup payout call without authorization bps", pcall.custom_model_markup,
+                )
+    return expected
 
 
 def _verify_unrelated_payouts(
@@ -2323,17 +2559,27 @@ def _verify_unrelated_payouts(
     ctx: tuple[Any, ...],
 ) -> None:
     """Validate supported credit-movement and earnings-balance payout writes on a proven non-target settle."""
-    if not (
+    if commit.owner == _USER_MODEL_SLOT_RELEASE_OWNER and _is_valid_unrelated_slot_release(commit, scope):
+        return
+    has_payout_writes = bool(
         commit.other_writes or commit.payout_ops
         or commit.movement_pre or commit.movement_post
         or commit.earnings_pre or commit.earnings_post
-    ):
-        return
-    assert commit.owner in _PAYOUT_OWNERS, (*ctx, "unexpected owner wrote payout tables", commit.other_writes)
+    )
     settled_other_auths = {
         t.authorization_id for t in commit.transitions
         if t.authorization_id is not None and t.authorization_id != scope.auth_id
     }
+    if not has_payout_writes:
+        if commit.owner in _PAYOUT_OWNERS and settled_other_auths:
+            expected_all = _expected_unrelated_payouts(commit, settled_other_auths, ctx=ctx)
+            expected_new = {pk: exp for pk, exp in expected_all.items() if pk not in commit.pre_existing_movements}
+            assert not expected_new, (
+                *ctx, _CREDIT_MOVEMENT_TABLE, "payout movements do not match expected set",
+                sorted(expected_new, key=repr), [],
+            )
+        return
+    assert commit.owner in _PAYOUT_OWNERS, (*ctx, "unexpected owner wrote payout tables", commit.other_writes)
     assert settled_other_auths, (*ctx, "payout write without proven non-target settlement", commit.other_writes)
     for tag, tbl, pk in commit.payout_ops:
         if tbl == _CREDIT_MOVEMENT_TABLE:
@@ -2428,16 +2674,20 @@ def _verify_unrelated_payouts(
         else:
             cm_id = row.get("custom_model_id")
             assert type(cm_id) is str and bool(cm_id), (*ctx, _CREDIT_MOVEMENT_TABLE, pk, "missing custom_model_id")
-            if auth_doc.get("user_model_owner_user_id"):
-                assert _strict_same(user_id, auth_doc["user_model_owner_user_id"]), (
-                    *ctx, _CREDIT_MOVEMENT_TABLE, pk, "user model owner mismatch",
-                    auth_doc["user_model_owner_user_id"], user_id,
-                )
-            if auth_doc.get("user_provided_model_id"):
-                assert _strict_same(cm_id, auth_doc["user_provided_model_id"]), (
-                    *ctx, _CREDIT_MOVEMENT_TABLE, pk, "user model id mismatch",
-                    auth_doc["user_provided_model_id"], cm_id,
-                )
+            auth_um_owner = auth_doc.get("user_model_owner_user_id")
+            auth_um_id = auth_doc.get("user_provided_model_id")
+            assert type(auth_um_owner) is str and auth_um_owner.strip(), (
+                *ctx, _CREDIT_MOVEMENT_TABLE, pk, "missing user model owner on authorization", auth_um_owner,
+            )
+            assert _strict_same(user_id, auth_um_owner), (
+                *ctx, _CREDIT_MOVEMENT_TABLE, pk, "user model owner mismatch", auth_um_owner, user_id,
+            )
+            assert type(auth_um_id) is str and auth_um_id.strip(), (
+                *ctx, _CREDIT_MOVEMENT_TABLE, pk, "missing user model id on authorization", auth_um_id,
+            )
+            assert _strict_same(cm_id, auth_um_id), (
+                *ctx, _CREDIT_MOVEMENT_TABLE, pk, "user model id mismatch", auth_um_id, cm_id,
+            )
         created_at = row.get("created_at")
         if commit_before is not None and commit_after is not None:
             _verify_commit_op_timestamp(
@@ -2492,6 +2742,24 @@ def _verify_unrelated_payouts(
             )
         else:
             _assert_utc_datetime(ua_val, context=(*ctx, _EARNINGS_BALANCE_TABLE, epk, "updated_at"))
+    expected_all = _expected_unrelated_payouts(commit, settled_other_auths, ctx=ctx)
+    expected_new = {pk: exp for pk, exp in expected_all.items() if pk not in commit.pre_existing_movements}
+    assert raw_m_keys == set(expected_new), (
+        *ctx, _CREDIT_MOVEMENT_TABLE, "payout movements do not match expected set",
+        sorted(expected_new, key=repr), sorted(raw_m_keys, key=repr),
+    )
+    for pk, (exp_kind, exp_uid, exp_amt, exp_cm_id, exp_cp) in sorted(expected_new.items()):
+        row = commit.movement_post[pk]
+        assert (
+            _strict_same(row.get("kind"), exp_kind)
+            and _strict_same(row.get("account_id"), f"user:{exp_uid}")
+            and _strict_same(row.get("amount_microdollars"), exp_amt)
+            and _strict_same(row.get("custom_model_id"), exp_cm_id)
+            and _strict_same(row.get("counterparty_account_id"), exp_cp)
+        ), (
+            *ctx, _CREDIT_MOVEMENT_TABLE, pk, "payout row does not match expected payout",
+            (exp_kind, exp_uid, exp_amt, exp_cm_id, exp_cp), row,
+        )
 
 
 def _verify_commit_scope(
@@ -2502,9 +2770,12 @@ def _verify_commit_scope(
     commit_before: dt.datetime | None = None,
     commit_after: dt.datetime | None = None,
 ) -> None:
-    """Reject owned target commits writing uncaptured tables or non-target identities."""
+    """Reject owned target commits or unrecognized non-independent commits writing uncaptured tables or non-target identities."""
     for commit in commits:
-        if commit.owner is None or commit.independent:
+        if commit.independent:
+            continue
+        if commit.owner is None:
+            _verify_commit_ownership((commit,), scope=scope, case_id=case_id)
             continue
         ctx = (case_id, commit.owner, commit.seq)
         if _is_unrelated_commit(commit, scope):
@@ -2592,63 +2863,81 @@ def _verify_commit_ownership(
     scope: _TargetScope,
     case_id: str,
 ) -> None:
-    """Reject any unrecognized (non-independent, owner=None) commit touching the target's managed rows."""
+    """Reject any unrecognized (non-independent, owner=None) commit writing managed or uncaptured rows."""
     auth_id, res_id, ws_id, key_hash = scope.auth_id, scope.res_id, scope.ws_id, scope.key_hash
     gen_id, bench_id = scope.gen_id, scope.benchmark_id
     for commit in commits:
         if commit.owner is not None or commit.independent:
             continue
         touched: list[tuple[Any, ...]] = []
-        for a_k in commit.auth_written:
+        non_target: list[tuple[Any, ...]] = []
+        for a_k in set(commit.auth_written) | set(commit.auth_pre) | set(commit.auth_post):
             if auth_id is None or a_k == auth_id:
                 touched.append(("tr_gateway_authorization", a_k))
-        for r_k in commit.res_written:
+            else:
+                non_target.append(("tr_gateway_authorization", a_k))
+        for r_k in set(commit.res_written) | set(commit.res_pre) | set(commit.res_post):
             if res_id is None or r_k == res_id:
                 touched.append(("tr_reservation", r_k))
-        for ob_k in commit.outbox_written:
+            else:
+                non_target.append(("tr_reservation", r_k))
+        for ob_k in set(commit.outbox_written) | set(commit.outbox_pre) | set(commit.outbox_post):
             if auth_id is None or ob_k[0] == auth_id:
                 touched.append(("tr_settle_outbox", ob_k))
-        for gid, g_row in commit.gen_rows.items():
+            else:
+                non_target.append(("tr_settle_outbox", ob_k))
+        for gid in set(commit.gen_written) | set(commit.gen_rows):
+            g_row = commit.gen_rows.get(gid, {})
             if gen_id is None or gid == gen_id or (ws_id is not None and g_row.get("workspace_id") == ws_id):
                 touched.append(("tr_generation", gid))
+            else:
+                non_target.append(("tr_generation", gid))
         for row in commit.activity_inserts:
             eid = row.get("event_id")
             if gen_id is None or eid == gen_id:
                 touched.append(("tr_operational_analytics_outbox", eid))
-            elif ws_id is not None and type(row.get("payload")) is str:
-                try:
-                    decoded = json.loads(row["payload"])
-                except ValueError:
-                    decoded = None
-                if isinstance(decoded, dict) and decoded.get("workspace_id") == ws_id:
-                    touched.append(("tr_operational_analytics_outbox", eid))
+            else:
+                matched_ws = False
+                if ws_id is not None and type(row.get("payload")) is str:
+                    try:
+                        decoded = json.loads(row["payload"])
+                    except ValueError:
+                        decoded = None
+                    matched_ws = isinstance(decoded, dict) and decoded.get("workspace_id") == ws_id
+                (touched if matched_ws else non_target).append(("tr_operational_analytics_outbox", eid))
         for row in commit.benchmark_inserts:
             eid = row.get("event_id")
             if bench_id is None or eid == bench_id:
                 touched.append(("tr_analytics_outbox", eid))
-            elif type(row.get("payload")) is str:
-                try:
-                    decoded = json.loads(row["payload"])
-                except ValueError:
-                    decoded = None
-                if isinstance(decoded, dict) and ws_id is not None and decoded.get("workspace_id") == ws_id:
-                    touched.append(("tr_analytics_outbox", eid))
+            else:
+                matched_ws = False
+                if ws_id is not None and type(row.get("payload")) is str:
+                    try:
+                        decoded = json.loads(row["payload"])
+                    except ValueError:
+                        decoded = None
+                    matched_ws = isinstance(decoded, dict) and decoded.get("workspace_id") == ws_id
+                (touched if matched_ws else non_target).append(("tr_analytics_outbox", eid))
         for c_ws, shard in set(commit.credit_pre) | set(commit.credit_post) | set(commit.credit_updated_at_written):
-            if ws_id is None or c_ws == ws_id:
-                touched.append(("tr_credit_balance", c_ws, shard))
-        for c_ws in commit.credit_workspaces:
-            if ws_id is None or c_ws == ws_id:
-                touched.append(("tr_credit_balance", c_ws))
-        for c_ws in commit.trust_workspaces:
-            if ws_id is None or c_ws == ws_id:
-                touched.append(("tr_trust_event", c_ws))
+            (touched if (ws_id is None or c_ws == ws_id) else non_target).append(("tr_credit_balance", c_ws, shard))
         for c_kh, shard in set(commit.key_pre) | set(commit.key_post):
-            if key_hash is None or c_kh == key_hash:
-                touched.append(("tr_key_limit", c_kh, shard))
-        for c_kh in commit.key_hashes:
-            if key_hash is None or c_kh == key_hash:
-                touched.append(("tr_key_limit", c_kh))
-        for ekind, eid in commit.entity_keys:
+            (touched if (key_hash is None or c_kh == key_hash) else non_target).append(("tr_key_limit", c_kh, shard))
+        credit_ws, key_ids, trust_ws, ws_ids = _commit_counter_identities(commit)
+        for c_ws in credit_ws:
+            (touched if (ws_id is None or c_ws == ws_id) else non_target).append(("tr_credit_balance", c_ws))
+        for c_ws in trust_ws:
+            (touched if (ws_id is None or c_ws == ws_id) else non_target).append(("tr_trust_event", c_ws))
+        for c_kh in key_ids:
+            (touched if (key_hash is None or c_kh == key_hash) else non_target).append(("tr_key_limit", c_kh))
+        for c_ws in ws_ids:
+            (touched if (ws_id is None or c_ws == ws_id) else non_target).append(("tr_entities", "workspace", c_ws))
+        all_entities = (
+            set(commit.entity_keys)
+            | set(commit.entity_pre)
+            | set(commit.entity_post)
+            | set(commit.entity_updated_at_written)
+        )
+        for ekind, eid in all_entities:
             if ekind == "workspace" and (ws_id is None or eid == ws_id):
                 touched.append(("tr_entities", ekind, eid))
             elif ekind == "api_key" and (key_hash is None or eid == key_hash):
@@ -2663,12 +2952,33 @@ def _verify_commit_ownership(
                 or (gen_id is not None and gen_id in eid)
             ):
                 touched.append(("tr_entities", ekind, eid))
+            else:
+                non_target.append(("tr_entities", ekind, eid))
+        for mpk in set(commit.movement_pre) | set(commit.movement_post):
+            touched.append((_CREDIT_MOVEMENT_TABLE, mpk))
+        for epk in set(commit.earnings_pre) | set(commit.earnings_post) | set(commit.earnings_updated_at_written):
+            touched.append((_EARNINGS_BALANCE_TABLE, epk))
+        for op_tag, op_tbl, op_pk in commit.payout_ops:
+            touched.append((op_tag, op_tbl, op_pk))
         for item in commit.other_writes:
             touched.append(item)
         if touched:
             raise AssertionError((
                 case_id, "unrecognized transaction wrote target managed rows",
                 commit.seq, sorted({repr(item) for item in touched}),
+            ))
+        if non_target:
+            is_request = commit.call_actor == "request" or (
+                commit.in_request_handler and commit.call_actor is None and commit.booking_actor is None
+            )
+            reason = (
+                "unrecognized request transaction wrote non-target managed rows"
+                if is_request
+                else "unrecognized transaction wrote non-target managed rows"
+            )
+            raise AssertionError((
+                case_id, reason,
+                commit.seq, sorted({repr(item) for item in non_target}),
             ))
 
 
@@ -3227,6 +3537,10 @@ class _LocalScope(Generic[_T]):
 @dataclass
 class _ScopedClaim:
     consumed: bool = False
+    in_flight: bool = False
+    retry_token_ref: weakref.ReferenceType[Any] | None = None
+    last_retry_attempt: int = 0
+    payload: Any = None
 
 
 _BOOKING_ACTOR: ContextVar[str | None] = ContextVar("async_v1_booking_actor", default=None)
@@ -3234,6 +3548,8 @@ _TLS_TOKENS: ContextVar[frozenset[object]] = ContextVar("async_v1_tls_tokens", d
 _REQUEST_HANDLER: _LocalScope[bool] = _LocalScope("async_v1_request_handler_token", False)
 _ENQUEUE_SCOPE: _LocalScope[_ScopedClaim | None] = _LocalScope("async_v1_enqueue_scope_token", None)
 _INDEPENDENT_TXN: _LocalScope[_ScopedClaim | None] = _LocalScope("async_v1_independent_txn_token", None)
+_SLOT_RELEASE_SCOPE: _LocalScope[_ScopedClaim | None] = _LocalScope("async_v1_slot_release_scope_token", None)
+_USER_MODEL_SLOT_RELEASE_OWNER = "user_model_slot_release"
 _HANDLER_ENQUEUE_TAGS: frozenset[str] = frozenset({"tr_async_settle_enqueue", "tr_async_refund_enqueue"})
 _HANDLER_ENQUEUE_OWNERS: frozenset[str] = _HANDLER_ENQUEUE_TAGS | {"async_settle_enqueue"}
 _FINALIZER_OWNERS: frozenset[str] = frozenset({
@@ -3332,6 +3648,73 @@ class _SettlementTransition:
     reservation_id: str | None
 
 
+@dataclass(frozen=True)
+class _FrozenPayoutInput:
+    authorization_id: str
+    intent_kind: str
+    actual_cost_micro: int
+    user_model: tuple[Any, Any, Any] = (None, None, None)
+    app_markup: tuple[Any, Any, Any] = (None, None, None)
+    custom_model_markup: tuple[Any, Any, Any, Any] = (None, None, None, None)
+
+
+@dataclass(frozen=True)
+class _TypedPayoutCall:
+    authorization_id: str | None
+    success: bool | None
+    actual_micro: int | None
+    user_model: tuple[Any, Any, Any, Any] | None = None
+    app_markup: tuple[Any, Any, Any, Any] | None = None
+    custom_model_markup: tuple[Any, Any, Any, Any] | None = None
+
+
+def _extract_frozen_payout_input(row: Any) -> _FrozenPayoutInput | None:
+    auth_id = getattr(row, "authorization_id", None)
+    intent_kind = getattr(row, "intent_kind", None)
+    actual_cost = getattr(row, "actual_cost_micro", None)
+    raw_body = getattr(row, "settle_body", None)
+    if type(auth_id) is not str or type(intent_kind) is not str or type(actual_cost) is not int or type(raw_body) is not str:
+        return None
+    try:
+        parsed = json.loads(raw_body)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    return _FrozenPayoutInput(
+        authorization_id=auth_id,
+        intent_kind=intent_kind,
+        actual_cost_micro=actual_cost,
+        user_model=(
+            parsed.get(USER_MODEL_PAYOUT_SETTLE_FIELD),
+            parsed.get(USER_MODEL_OWNER_SETTLE_FIELD),
+            parsed.get(USER_MODEL_ID_SETTLE_FIELD),
+        ),
+        app_markup=(
+            parsed.get(APP_MARKUP_PAYOUT_SETTLE_FIELD),
+            parsed.get(APP_MARKUP_OWNER_SETTLE_FIELD),
+            parsed.get(APP_MARKUP_APP_ID_SETTLE_FIELD),
+        ),
+        custom_model_markup=(
+            parsed.get(CUSTOM_MODEL_MARKUP_CHARGE_SETTLE_FIELD),
+            parsed.get(CUSTOM_MODEL_MARKUP_PAYOUT_SETTLE_FIELD),
+            parsed.get(CUSTOM_MODEL_MARKUP_OWNER_SETTLE_FIELD),
+            parsed.get(CUSTOM_MODEL_MARKUP_ID_SETTLE_FIELD),
+        ),
+    )
+
+
+def _pack_payout_obj(obj: Any, id_attr: str) -> tuple[Any, Any, Any, Any] | None:
+    if obj is None:
+        return None
+    return (
+        getattr(obj, "owner_user_id", None),
+        getattr(obj, id_attr, None),
+        getattr(obj, "amount_microdollars", None),
+        getattr(obj, "payer_workspace_id", None),
+    )
+
+
 @dataclass
 class _BookingCallState:
     owner: str
@@ -3346,6 +3729,8 @@ class _BookingCallState:
     reap_clock_window: tuple[dt.datetime, dt.datetime] | None = None
     key_usage: int = 0
     expect_generation_at_commit: bool = False
+    frozen_payout_input: _FrozenPayoutInput | None = None
+    payout_call: _TypedPayoutCall | None = None
     shard_counts: list[tuple[str, int]] = field(default_factory=list)
     committed_transitions: list[_SettlementTransition] = field(default_factory=list)
 
@@ -3360,12 +3745,24 @@ class _CapturedBookingContext:
     reap_clock_window: tuple[dt.datetime, dt.datetime] | None = None
     key_usage: int = 0
     expect_generation_at_commit: bool = False
+    frozen_payout_input: _FrozenPayoutInput | None = None
+    payout_call: _TypedPayoutCall | None = None
     shard_counts: tuple[tuple[str, int], ...] = ()
+
+
+@dataclass(frozen=True)
+class _SlotReleaseInfo:
+    authorization_id: str
+    model_id: str
+    slot_id: str
+    stored_model_id: str | None
+    writes_exact: bool
 
 
 @dataclass(frozen=True)
 class _CommitCapture:
     independent: bool
+    owner: str | None
     rc_calls: tuple[_ReleaseCreditCall, ...]
     done_iso_window: tuple[str, str] | None
     outbox_iso_window: tuple[str, str] | None
@@ -3387,13 +3784,48 @@ class _CommitCapture:
     key_hashes: frozenset[str] = frozenset()
     other_writes: tuple[tuple[Any, ...], ...] = ()
     payout_ops: tuple[tuple[str, str, Any], ...] = ()
+    pre_existing_movements: frozenset[tuple[str, str]] = frozenset()
     call_actor: str | None = None
+    in_request_handler: bool = False
+    slot_release: _SlotReleaseInfo | None = None
 
 
 def _matches_target_identity(
     b_aid: str | None, b_rid: str | None, *, auth_id: str | None, res_id: str | None,
 ) -> bool:
     return (auth_id is not None and b_aid == auth_id) or (res_id is not None and b_rid == res_id)
+
+
+def _is_valid_unrelated_slot_release(commit: _ObservedCommit, scope: _TargetScope) -> bool:
+    sr = commit.slot_release
+    if commit.owner != _USER_MODEL_SLOT_RELEASE_OWNER or sr is None or not sr.writes_exact:
+        return False
+    if not sr.authorization_id or sr.authorization_id == scope.auth_id:
+        return False
+    if sr.stored_model_id is None or sr.stored_model_id != sr.model_id:
+        return False
+    if sr.slot_id != _user_model_slot_id(sr.model_id, sr.authorization_id):
+        return False
+    if async_v1.generation_id_for_authorization(sr.authorization_id) not in scope.other_gen_ids:
+        return False
+    credit_ws, key_ids, trust_ws, ws_ids = _commit_counter_identities(commit)
+    if credit_ws or key_ids or trust_ws or ws_ids:
+        return False
+    if (
+        commit.transitions or commit.unsettled_rows
+        or commit.auth_written or commit.auth_pre or commit.auth_post
+        or commit.res_written or commit.res_pre or commit.res_post
+        or commit.outbox_written or commit.outbox_pre or commit.outbox_post
+        or commit.gen_rows or commit.gen_written
+        or commit.activity_inserts or commit.benchmark_inserts
+        or commit.payout_ops or commit.movement_pre or commit.movement_post
+        or commit.earnings_pre or commit.earnings_post
+        or commit.entity_pre or commit.entity_post
+    ):
+        return False
+    if commit.entity_keys != frozenset({(_USER_MODEL_SLOT_KIND, sr.slot_id)}):
+        return False
+    return commit.other_writes == (("tr_entities", _USER_MODEL_SLOT_KIND, sr.slot_id),)
 
 
 def _is_unrelated_commit(commit: _ObservedCommit, scope: _TargetScope) -> bool:
@@ -3403,6 +3835,8 @@ def _is_unrelated_commit(commit: _ObservedCommit, scope: _TargetScope) -> bool:
     actor = commit.call_actor or commit.booking_actor
     if commit.owner is None or actor != "worker":
         return False
+    if commit.owner == _USER_MODEL_SLOT_RELEASE_OWNER:
+        return _is_valid_unrelated_slot_release(commit, scope)
     if scope.auth_id is not None:
         if scope.auth_id in commit.auth_written or any(aid == scope.auth_id for aid, _ik in commit.outbox_written):
             return False
@@ -3571,11 +4005,61 @@ class _TxnRunScope:
     claim_args: tuple[str, str, str, str] | None
     active_op: Any
     outbox_call: _OutboxCallTracker | None = None
+    is_batch: bool = False
+    slot_release: tuple[str, str, str] | None = None
 
 
 def _active_claim(scope: _LocalScope[_ScopedClaim | None]) -> _ScopedClaim | None:
     claim = scope.get()
     return None if claim is None or claim.consumed else claim
+
+
+_RetryInvocation = tuple[Any, int, int, tuple[type[BaseException], ...]]
+
+
+def _claim_for_run(
+    scope: _LocalScope[_ScopedClaim | None],
+    retry_info: _RetryInvocation | None,
+) -> _ScopedClaim | None:
+    claim = scope.get()
+    if claim is None:
+        return None
+    if not claim.consumed:
+        claim.consumed = True
+        claim.in_flight = True
+        if retry_info is not None:
+            claim.retry_token_ref = weakref.ref(retry_info[0])
+            claim.last_retry_attempt = retry_info[1]
+        return claim
+    if (
+        not claim.in_flight
+        and retry_info is not None
+        and claim.retry_token_ref is not None
+        and claim.retry_token_ref() is retry_info[0]
+        and retry_info[1] > claim.last_retry_attempt
+    ):
+        claim.in_flight = True
+        claim.last_retry_attempt = retry_info[1]
+        return claim
+    return None
+
+
+def _release_claim_after_run(
+    claim: _ScopedClaim | None,
+    retry_info: _RetryInvocation | None,
+    exc: BaseException | None,
+) -> None:
+    if claim is None:
+        return
+    claim.in_flight = False
+    if (
+        exc is not None
+        and retry_info is not None
+        and isinstance(exc, retry_info[3])
+        and retry_info[1] < retry_info[2]
+    ):
+        return
+    claim.retry_token_ref = None
 
 
 def _is_enqueue_scope_active() -> bool:
@@ -3592,6 +4076,8 @@ class _ObservedCommit:
     owner: str | None = None
     independent: bool = False
     done_outbox: dict[tuple[str, str], Any] = field(default_factory=dict)
+    done_outbox_guarded_auths: frozenset[str] = frozenset()
+    res_ref_guarded: frozenset[str] = frozenset()
     outbox_pre: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     outbox_post: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     done_iso_window: tuple[str, str] | None = None
@@ -3610,6 +4096,8 @@ class _ObservedCommit:
     unsettled_rows: tuple[tuple[str, str], ...] = ()
     booking_actor: str | None = None
     call_actor: str | None = None
+    in_request_handler: bool = False
+    slot_release: _SlotReleaseInfo | None = None
     gen_rows: dict[str, dict[str, Any]] = field(default_factory=dict)
     gen_written: frozenset[str] = frozenset()
     expect_generation_at_commit: bool = False
@@ -3638,6 +4126,9 @@ class _ObservedCommit:
     trust_nonclaim_writes: tuple[tuple[str, str, str], ...] = ()
     other_writes: tuple[tuple[Any, ...], ...] = ()
     payout_ops: tuple[tuple[str, str, Any], ...] = ()
+    pre_existing_movements: frozenset[tuple[str, str]] = frozenset()
+    frozen_payout_input: _FrozenPayoutInput | None = None
+    payout_call: _TypedPayoutCall | None = None
     movement_pre: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     movement_post: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     earnings_pre: dict[tuple[str, int], dict[str, Any]] = field(default_factory=dict)
@@ -3676,7 +4167,7 @@ def _clear_booking_actor() -> Iterator[None]:
     actor_token = _BOOKING_ACTOR.set(None)
     tls_token = _TLS_TOKENS.set(frozenset())
     try:
-        with _REQUEST_HANDLER.bind(False), _ENQUEUE_SCOPE.bind(None), _INDEPENDENT_TXN.bind(None):
+        with _REQUEST_HANDLER.bind(False), _ENQUEUE_SCOPE.bind(None), _INDEPENDENT_TXN.bind(None), _SLOT_RELEASE_SCOPE.bind(None):
             yield
     finally:
         _TLS_TOKENS.reset(tls_token)
@@ -3881,11 +4372,17 @@ _ENQUEUE_CALLERS: frozenset[CodeType] = frozenset({
 _APPLY_TYPED_CODE: CodeType = inspect.unwrap(settle_outbox_apply._apply_typed).__code__
 _APPLY_LEASED_CODE: CodeType = inspect.unwrap(settle_outbox_apply._apply_leased).__code__
 _APPLY_FROZEN_CODE: CodeType = inspect.unwrap(settle_outbox_apply.apply_frozen_settle).__code__
+_TYPED_FINALIZE_CODE: CodeType = inspect.unwrap(storage_gcp_authorize.typed_finalize_atomic).__code__
+_LEASED_FINALIZE_CODE: CodeType = inspect.unwrap(SpannerStore.typed_finalize_leased_result).__code__
 _TYPED_GW_CODE: CodeType = inspect.unwrap(SpannerStore.typed_finalize_gateway).__code__
+_ENQUEUE_OUTCOME_CODE: CodeType = inspect.unwrap(handler.enqueue_outcome).__code__
 _FINISH_CODE: CodeType = inspect.unwrap(handler.finish).__code__
 _FINISH_HERE_CODE: CodeType = _nested_code(handler._handle, "finish_here")
 _INNER_HANDLE_CODE: CodeType = inspect.unwrap(handler._handle).__code__
 _HANDLE_CODE: CodeType = inspect.unwrap(handler.handle).__code__
+_RETRY_TXN_CODE: CodeType = inspect.unwrap(storage_gcp_io.run_in_transaction_with_retry).__code__
+_FAKE_RUN_TXN_CODE: CodeType = inspect.unwrap(FakeSpannerDatabase.run_in_transaction).__code__
+_FAKE_BATCH_ENTER_CODE: CodeType = inspect.unwrap(_FakeBatch.__enter__).__code__
 
 
 @contextmanager
@@ -3919,6 +4416,8 @@ def _observe_money_bookings(
     orig_resolve_refill = SpannerSettleOutbox.resolve_auto_refill
     orig_repair_delivery = SpannerGenerations._repair_durable_delivery
     orig_handler_enqueue = handler.enqueue
+    orig_release_slot = SpannerUserProvidedModels.release_slot
+    orig_release_slot_safely = settle_outbox_apply._release_user_model_slot_safely
     observing_commits = target_db is not None and hasattr(target_db, "observe_commits")
     # Thread-local paired with _TLS_TOKENS so neither copied-context child threads
     # nor same-thread empty Context().run() calls can inherit active operation state.
@@ -3950,14 +4449,49 @@ def _observe_money_bookings(
     txn_mark_iso: weakref.WeakKeyDictionary[Any, tuple[str, str]] = weakref.WeakKeyDictionary()
     run_scopes: dict[object, _TxnRunScope] = {}
 
+    def _find_retry_invocation(caller_frame: FrameType | None, fn: Any) -> _RetryInvocation | None:
+        if fn is None or target_db is None:
+            return None
+        cur_retry = getattr(inspect.unwrap(storage_gcp_io.run_in_transaction_with_retry), "__code__", None)
+        retry_codes = frozenset({_RETRY_TXN_CODE, cur_retry}) if isinstance(cur_retry, CodeType) else frozenset({_RETRY_TXN_CODE})
+        cur_fake_run = getattr(inspect.unwrap(type(target_db).run_in_transaction), "__code__", None)
+        fake_run_codes = frozenset({_FAKE_RUN_TXN_CODE, cur_fake_run}) if isinstance(cur_fake_run, CodeType) else frozenset({_FAKE_RUN_TXN_CODE})
+        fn_code = getattr(fn, "__code__", None)
+        frame = caller_frame
+        seen_run = 0
+        while frame is not None:
+            code = frame.f_code
+            if code in fake_run_codes and frame.f_locals.get("self") is target_db:
+                seen_run += 1
+                if seen_run > 1:
+                    return None
+            elif code is _FAKE_BATCH_ENTER_CODE and getattr(frame.f_locals.get("self"), "db", None) is target_db:
+                return None
+            elif seen_run == 1 and fn_code is not None and code is fn_code:
+                return None
+            elif seen_run >= 1 and code in retry_codes:
+                if frame.f_locals.get("database") is target_db and frame.f_locals.get("rolled_back_func") is fn:
+                    attempt = frame.f_locals.get("attempt")
+                    attempts = frame.f_locals.get("attempts")
+                    retryable = frame.f_locals.get("retryable_errors")
+                    if (
+                        type(attempt) is int
+                        and type(attempts) is int
+                        and isinstance(retryable, tuple)
+                        and all(isinstance(err_t, type) and issubclass(err_t, BaseException) for err_t in retryable)
+                    ):
+                        return (fn, attempt, attempts, retryable)
+                return None
+            frame = frame.f_back
+        return None
+
     @contextmanager
     def _on_transaction_run(run_id: object, _fn: Any, _transaction_tag: str | None) -> Iterator[None]:
-        ind_claim = _active_claim(_INDEPENDENT_TXN)
-        enq_claim = _active_claim(_ENQUEUE_SCOPE)
-        if ind_claim is not None:
-            ind_claim.consumed = True
-        if enq_claim is not None:
-            enq_claim.consumed = True
+        is_batch = _fn is None and _transaction_tag is None
+        retry_info = None if is_batch else _find_retry_invocation(sys._getframe(1), _fn)
+        ind_claim = _claim_for_run(_INDEPENDENT_TXN, retry_info)
+        enq_claim = _claim_for_run(_ENQUEUE_SCOPE, retry_info)
+        sr_claim = _claim_for_run(_SLOT_RELEASE_SCOPE, retry_info)
         scope_obj = _TxnRunScope(
             independent=ind_claim is not None,
             enqueue_active=enq_claim is not None,
@@ -3969,9 +4503,12 @@ def _observe_money_bookings(
             claim_args=_get_tls("claim_args"),
             active_op=_get_tls("active_op"),
             outbox_call=_get_tls("outbox_call"),
+            is_batch=is_batch,
+            slot_release=sr_claim.payload if (sr_claim is not None and is_batch) else None,
         )
         with lock:
             run_scopes[run_id] = scope_obj
+        exc_caught: BaseException | None = None
         try:
             with (
                 _tls_attr("run_id", run_id),
@@ -3981,34 +4518,51 @@ def _observe_money_bookings(
                 _tls_attr("claim_args", None),
                 _tls_attr("active_op", None),
                 _tls_attr("outbox_call", None),
+                _tls_attr("frozen_payout_input", None),
+                _tls_attr("slot_release_auth", None),
             ):
                 yield
+        except BaseException as exc:
+            exc_caught = exc
+            raise
         finally:
+            _release_claim_after_run(ind_claim, retry_info, exc_caught)
+            _release_claim_after_run(enq_claim, retry_info, exc_caught)
+            _release_claim_after_run(sr_claim, retry_info, exc_caught)
             with lock:
                 run_scopes.pop(run_id, None)
-    def _code_pair(base: CodeType, fn: Any) -> frozenset[CodeType]:
-        cur = getattr(inspect.unwrap(fn), "__code__", None)
-        return frozenset({base, cur}) if isinstance(cur, CodeType) else frozenset({base})
+    def _code_set(base: CodeType, *fns: Any) -> frozenset[CodeType]:
+        codes: set[CodeType] = {base}
+        for fn in fns:
+            if fn is None:
+                continue
+            cur = getattr(inspect.unwrap(fn), "__code__", None)
+            if isinstance(cur, CodeType):
+                codes.add(cur)
+        return frozenset(codes)
 
-    apply_typed_codes = _code_pair(_APPLY_TYPED_CODE, orig_apply_typed)
-    apply_leased_codes = _code_pair(_APPLY_LEASED_CODE, settle_outbox_apply._apply_leased)
-    apply_frozen_codes = _code_pair(_APPLY_FROZEN_CODE, settle_outbox_apply.apply_frozen_settle)
-    typed_gw_codes = _code_pair(_TYPED_GW_CODE, SpannerStore.typed_finalize_gateway)
-    finish_codes = _code_pair(_FINISH_CODE, handler.finish)
-    inner_handle_codes = _code_pair(_INNER_HANDLE_CODE, handler._handle)
-    try:
-        cur_finish_here = _nested_code(handler._handle, "finish_here")
-    except AssertionError:
-        cur_finish_here = _FINISH_HERE_CODE
-    finish_here_codes = frozenset({_FINISH_HERE_CODE, cur_finish_here})
-    handle_codes = _code_pair(_HANDLE_CODE, handler.handle)
+    def _collect_wrappers(*fns: Any, stop_files: frozenset[str | None]) -> frozenset[CodeType]:
+        codes: set[CodeType] = set()
+        for fn in fns:
+            if fn is not None:
+                codes.update(_wrapper_codes(fn, stop_files=stop_files))
+        return frozenset(codes)
+
+    orig_apply_leased = settle_outbox_apply._apply_leased
+    orig_apply_frozen = settle_outbox_apply.apply_frozen_settle
+    orig_drain_apply_frozen = settle_outbox_drain.apply_frozen_settle
+    orig_typed_gw = SpannerStore.typed_finalize_gateway
+    orig_inst_typed_gw = getattr(target_store, "typed_finalize_gateway", None) if target_store is not None else None
+    orig_inst_leased_fin = getattr(target_store, "typed_finalize_leased_result", None) if target_store is not None else None
+    orig_finish = handler.finish
+    orig_inner_handle = handler._handle
+    orig_handle = handler.handle
+    orig_enqueue_outcome = handler.enqueue_outcome
     apply_files = frozenset({settle_outbox_apply.__file__, _APPLY_TYPED_CODE.co_filename})
     handle_files = frozenset({handler.__file__, _INNER_HANDLE_CODE.co_filename})
-    apply_wrapper_codes = _wrapper_codes(settle_outbox_apply.apply_frozen_settle, stop_files=apply_files)
-    finish_wrapper_codes = _wrapper_codes(handler.finish, stop_files=handle_files)
-    enqueue_wrapper_codes = _wrapper_codes(
-        orig_handler_enqueue, stop_files=frozenset({storage_gcp_async_settle.__file__, handler.__file__}),
-    )
+    storage_gcp_files = frozenset({storage_gcp.__file__, _TYPED_GW_CODE.co_filename, _LEASED_FINALIZE_CODE.co_filename})
+    auth_files = frozenset({storage_gcp_authorize.__file__, _TYPED_FINALIZE_CODE.co_filename})
+    enqueue_files = frozenset({storage_gcp_async_settle.__file__, handler.__file__})
 
     def _guard_apply(fn: Callable[..., Any]) -> Callable[..., Any]:
         is_typed = fn is orig_apply_typed
@@ -4032,32 +4586,83 @@ def _observe_money_bookings(
                 with lock:
                     unknown_errors.append(err)
                 raise err
-            if is_typed:
-                with _tls_attr("apply_before", settle_outbox_apply.dt.datetime.now(dt.UTC)):
-                    return fn(row, *args, **kwargs)
-            return fn(row, *args, **kwargs)
+            cur_fpi = _get_tls("frozen_payout_input")
+            row_aid = getattr(row, "authorization_id", None)
+            fpi_ctx: Any = (
+                _tls_attr("frozen_payout_input", _extract_frozen_payout_input(row))
+                if (cur_fpi is None or cur_fpi.authorization_id != row_aid)
+                else nullcontext()
+            )
+            typed_ctx: Any = (
+                _tls_attr("apply_before", settle_outbox_apply.dt.datetime.now(dt.UTC))
+                if is_typed
+                else nullcontext()
+            )
+            with fpi_ctx, typed_ctx:
+                return fn(row, *args, **kwargs)
 
         return _wrapped
 
     guard_code = _nested_code(_guard_apply, "_wrapped")
-    post_apply_skips = frozenset({
+    base_post_apply_skips = frozenset({
         guard_code,
         _nested_code(fence_frozen_apply, "apply"),
         _nested_code(_interleave_outbox_lookup, "_wrapped_apply"),
-        *apply_wrapper_codes,
     })
+    try:
+        orig_finish_here = _nested_code(orig_inner_handle, "finish_here")
+    except AssertionError:
+        orig_finish_here = _FINISH_HERE_CODE
 
     def _is_direct_handler_request_booking(caller_frame: FrameType | None, *, leased: bool) -> bool:
         frame = caller_frame
-        guard_skips: frozenset[CodeType] = frozenset({guard_code})
+        cur_inst_gw = getattr(target_store, "typed_finalize_gateway", None) if target_store is not None else None
+        cur_cls_gw = getattr(type(target_store), "typed_finalize_gateway", None) if target_store is not None else None
+        cur_inst_lf = getattr(target_store, "typed_finalize_leased_result", None) if target_store is not None else None
+        cur_cls_lf = getattr(type(target_store), "typed_finalize_leased_result", None) if target_store is not None else None
+        try:
+            cur_finish_here = _nested_code(handler._handle, "finish_here")
+        except AssertionError:
+            cur_finish_here = _FINISH_HERE_CODE
+        apply_typed_codes = _code_set(_APPLY_TYPED_CODE, orig_apply_typed, settle_outbox_apply._apply_typed)
+        apply_leased_codes = _code_set(_APPLY_LEASED_CODE, orig_apply_leased, settle_outbox_apply._apply_leased)
+        apply_frozen_codes = _code_set(
+            _APPLY_FROZEN_CODE, orig_apply_frozen, orig_drain_apply_frozen,
+            settle_outbox_apply.apply_frozen_settle, settle_outbox_drain.apply_frozen_settle,
+        )
+        typed_gw_codes = _code_set(
+            _TYPED_GW_CODE, orig_typed_gw, SpannerStore.typed_finalize_gateway, orig_inst_typed_gw, cur_inst_gw, cur_cls_gw,
+        )
+        finish_codes = _code_set(_FINISH_CODE, orig_finish, handler.finish)
+        inner_handle_codes = _code_set(_INNER_HANDLE_CODE, orig_inner_handle, handler._handle)
+        finish_here_codes = frozenset({_FINISH_HERE_CODE, orig_finish_here, cur_finish_here})
+        handle_codes = _code_set(_HANDLE_CODE, orig_handle, handler.handle)
+        typed_fin_skips = _collect_wrappers(orig_typed_finalize, storage_gcp_authorize.typed_finalize_atomic, stop_files=auth_files)
+        leased_fin_skips = _collect_wrappers(
+            orig_leased_finalize, SpannerStore.typed_finalize_leased_result, orig_inst_leased_fin, cur_inst_lf, cur_cls_lf,
+            stop_files=storage_gcp_files,
+        )
+        typed_gw_skips = _collect_wrappers(
+            orig_typed_gw, SpannerStore.typed_finalize_gateway, orig_inst_typed_gw, cur_inst_gw, cur_cls_gw,
+            stop_files=storage_gcp_files,
+        )
+        apply_leased_skips = _collect_wrappers(orig_apply_leased, settle_outbox_apply._apply_leased, stop_files=apply_files)
+        apply_typed_skips = _collect_wrappers(orig_apply_typed, settle_outbox_apply._apply_typed, stop_files=apply_files)
+        apply_frozen_skips = _collect_wrappers(
+            orig_apply_frozen, orig_drain_apply_frozen,
+            settle_outbox_apply.apply_frozen_settle, settle_outbox_drain.apply_frozen_settle,
+            stop_files=apply_files,
+        )
+        finish_skips = _collect_wrappers(orig_finish, handler.finish, stop_files=handle_files)
+        inner_handle_skips = _collect_wrappers(orig_inner_handle, handler._handle, stop_files=handle_files)
         steps: tuple[tuple[frozenset[CodeType], frozenset[CodeType], bool], ...] = (
-            (apply_leased_codes if leased else typed_gw_codes, frozenset(), leased),
-            (apply_typed_codes, frozenset(), True),
-            (apply_frozen_codes, guard_skips, True),
-            (finish_codes, post_apply_skips, False),
-            (finish_here_codes, finish_wrapper_codes, False),
+            (apply_leased_codes if leased else typed_gw_codes, leased_fin_skips if leased else typed_fin_skips, leased),
+            (apply_typed_codes, apply_leased_skips if leased else typed_gw_skips, True),
+            (apply_frozen_codes, frozenset({guard_code}) | apply_typed_skips, True),
+            (finish_codes, base_post_apply_skips | apply_frozen_skips, False),
+            (finish_here_codes, finish_skips, False),
             (inner_handle_codes, frozenset(), False),
-            (handle_codes, frozenset(), False),
+            (handle_codes, inner_handle_skips, False),
         )
         for allowed_codes, skips, reject_claimed in steps:
             while frame is not None and frame.f_code in skips:
@@ -4136,6 +4741,7 @@ def _observe_money_bookings(
                 unknown_errors.append(err)
             raise err
 
+    @functools.wraps(orig_typed_finalize)
     def _wrapped_typed_finalize(*args: Any, **kwargs: Any) -> dict[str, Any]:
         database = args[0] if args else kwargs.get("database")
         tx_now = kwargs.get("now")
@@ -4157,6 +4763,18 @@ def _observe_money_bookings(
             and kwargs.get("generation") is not None
             and (bool(kwargs.get("persist_generation_record", False)) or store_gen_enabled)
         )
+        active_fpi = _get_tls("frozen_payout_input")
+        matched_fpi = active_fpi if (isinstance(active_fpi, _FrozenPayoutInput) and active_fpi.authorization_id == tx_auth_id) else None
+        tx_success = kwargs.get("success")
+        tx_actual = kwargs.get("actual_micro")
+        tx_payout_call = _TypedPayoutCall(
+            authorization_id=tx_auth_id,
+            success=tx_success if type(tx_success) is bool else None,
+            actual_micro=tx_actual if type(tx_actual) is int else None,
+            user_model=_pack_payout_obj(kwargs.get("user_model_payout"), "model_id"),
+            app_markup=_pack_payout_obj(kwargs.get("app_markup_payout"), "app_id"),
+            custom_model_markup=_pack_payout_obj(kwargs.get("custom_model_markup_payout"), "model_id"),
+        )
         call_state = _BookingCallState(
             owner="typed_finalize",
             finalizer="typed",
@@ -4166,6 +4784,8 @@ def _observe_money_bookings(
             reservation_id=tx_res_id,
             utc_before=storage_gcp_authorize.utcnow(),
             expect_generation_at_commit=tx_expect_gen,
+            frozen_payout_input=matched_fpi,
+            payout_call=tx_payout_call,
         )
         with (
             _tls_attr("booking_call", call_state),
@@ -4217,6 +4837,7 @@ def _observe_money_bookings(
             slot[1].append((key_hash, int(count)))
         return count
 
+    @functools.wraps(orig_leased_finalize)
     def _wrapped_leased_finalize(self: Any, *args: Any, **kwargs: Any) -> Any:
         tx_auth_id = args[0] if args else kwargs.get("authorization_id")
         tx_key_usage = int(kwargs.get("actual_microdollars", 0)) if bool(kwargs.get("success", False)) else 0
@@ -4488,15 +5109,54 @@ def _observe_money_bookings(
     @functools.wraps(orig_handler_enqueue)
     def _wrapped_handler_enqueue(*args: Any, **kwargs: Any) -> Any:
         caller: FrameType | None = sys._getframe(1)
-        while caller is not None and caller.f_code in enqueue_wrapper_codes:
+        cur_enq_skips = _collect_wrappers(
+            orig_handler_enqueue, handler.enqueue, storage_gcp_async_settle.enqueue, stop_files=enqueue_files,
+        )
+        while caller is not None and caller.f_code in cur_enq_skips:
             caller = caller.f_back
+        cur_enq_callers = (
+            _ENQUEUE_CALLERS
+            | _code_set(_INNER_HANDLE_CODE, orig_inner_handle, handler._handle)
+            | _code_set(_ENQUEUE_OUTCOME_CODE, orig_enqueue_outcome, handler.enqueue_outcome)
+        )
         claim = (
             _ScopedClaim()
-            if (caller is not None and caller.f_code in _ENQUEUE_CALLERS and _REQUEST_HANDLER.get())
+            if (caller is not None and caller.f_code in cur_enq_callers and _REQUEST_HANDLER.get())
             else None
         )
         with _ENQUEUE_SCOPE.bind(claim):
             return orig_handler_enqueue(*args, **kwargs)
+
+    @functools.wraps(orig_release_slot_safely)
+    def _wrapped_release_slot_safely(auth: Any) -> None:
+        auth_id = getattr(auth, "id", None)
+        model_id = getattr(auth, "user_provided_model_id", None)
+        bound = (
+            (auth_id, normalize_user_provided_model_id(model_id))
+            if (type(auth_id) is str and auth_id and type(model_id) is str and model_id.strip())
+            else None
+        )
+        with _tls_attr("slot_release_auth", bound):
+            orig_release_slot_safely(auth)
+
+    @functools.wraps(orig_release_slot)
+    def _wrapped_release_slot(self: Any, model_id: str, authorization_id: str) -> None:
+        io_db = getattr(getattr(self, "_io", None), "database", None)
+        claim: _ScopedClaim | None = None
+        if (
+            io_db is target_db
+            and type(model_id) is str
+            and model_id.strip()
+            and type(authorization_id) is str
+            and authorization_id
+        ):
+            norm_model = normalize_user_provided_model_id(model_id)
+            if _get_tls("slot_release_auth") == (authorization_id, norm_model):
+                claim = _ScopedClaim(
+                    payload=(authorization_id, norm_model, _user_model_slot_id(norm_model, authorization_id)),
+                )
+        with _SLOT_RELEASE_SCOPE.bind(claim):
+            orig_release_slot(self, model_id, authorization_id)
 
     def _wrap_housekeeping(fn: Callable[..., Any]) -> Callable[..., Any]:
         @functools.wraps(fn)
@@ -4632,9 +5292,51 @@ def _observe_money_bookings(
             entity_fs = frozenset(entity_keys)
             pre = event.pre_state
             post = event.post_state
+            resolved_owner = event.owner
+            slot_release_info: _SlotReleaseInfo | None = None
+            if (
+                resolved_owner is None
+                and run_scope is not None
+                and run_scope.is_batch
+                and run_scope.slot_release is not None
+            ):
+                resolved_owner = _USER_MODEL_SLOT_RELEASE_OWNER
+                sr_aid, sr_model, sr_slot_id = run_scope.slot_release
+                stored_model: str | None = None
+                if target_db is not None:
+                    auth_map: dict[str, Any] | None = None
+                    raw_auth = getattr(target_db, "gateway_authorizations", {}).get(sr_aid)
+                    if isinstance(raw_auth, Mapping):
+                        raw_payload = raw_auth.get("payload")
+                        if type(raw_payload) is str:
+                            decoded = json.loads(raw_payload)
+                            if isinstance(decoded, dict):
+                                auth_map = decoded
+                        else:
+                            auth_map = dict(raw_auth)
+                    if auth_map is None:
+                        raw_ent = getattr(target_db, "rows", {}).get(("gateway_authorization", sr_aid))
+                        if raw_ent is not None and type(getattr(raw_ent, "body", None)) is str:
+                            decoded_e = json.loads(raw_ent.body)
+                            if isinstance(decoded_e, dict):
+                                auth_map = decoded_e
+                    if auth_map is not None:
+                        cand_model = auth_map.get("user_provided_model_id")
+                        if type(cand_model) is str and cand_model.strip():
+                            stored_model = normalize_user_provided_model_id(cand_model)
+                slot_release_info = _SlotReleaseInfo(
+                    authorization_id=sr_aid,
+                    model_id=sr_model,
+                    slot_id=sr_slot_id,
+                    stored_model_id=stored_model,
+                    writes_exact=(
+                        len(event.writes) == 1
+                        and event.writes[0] == ("delete", "tr_entities", _USER_MODEL_SLOT_KIND, sr_slot_id)
+                    ),
+                )
             existing_auths = getattr(target_db, "gateway_authorizations", {}) if target_db is not None else {}
             transitions, unsettled_rows = _extract_settlement_transitions(
-                owner=event.owner,
+                owner=resolved_owner,
                 auth_keys=auth_fs,
                 res_keys=res_fs,
                 pre_auth_tbl=pre["gateway_authorizations"],
@@ -4652,13 +5354,13 @@ def _observe_money_bookings(
             if transitions:
                 call_state = (
                     run_scope.booking_call
-                    if run_scope is not None and event.owner in _FINALIZER_OWNERS
+                    if run_scope is not None and resolved_owner in _FINALIZER_OWNERS
                     else None
                 )
                 utc_now = storage_gcp_authorize.utcnow()
                 if (
                     isinstance(call_state, _BookingCallState)
-                    and call_state.owner == event.owner
+                    and call_state.owner == resolved_owner
                     and call_state.database is target_db
                 ):
                     with lock:
@@ -4672,32 +5374,34 @@ def _observe_money_bookings(
                         reap_clock_window=call_state.reap_clock_window,
                         key_usage=call_state.key_usage,
                         expect_generation_at_commit=call_state.expect_generation_at_commit,
+                        frozen_payout_input=call_state.frozen_payout_input,
+                        payout_call=call_state.payout_call,
                         shard_counts=tuple(call_state.shard_counts),
                     )
                 else:
-                    fallback_fin = _OWNER_TO_OP_KIND.get(event.owner or "") or (event.owner or "unknown")
+                    fallback_fin = _OWNER_TO_OP_KIND.get(resolved_owner or "") or (resolved_owner or "unknown")
                     booking_ctx = _CapturedBookingContext(
                         actor=explicit_actor,
                         finalizer=fallback_fin,
                         window_utc_window=(utc_now, utc_now),
                     )
             iso_start = (
-                run_scope.mark_iso if (run_scope is not None and event.owner == "outbox_mark") else None
+                run_scope.mark_iso if (run_scope is not None and resolved_owner == "outbox_mark") else None
             )
             done_iso_window = (
                 (iso_start, storage_gcp_settle_outbox._iso_now())
                 if iso_start is not None
-                else (tx_iso if event.owner is not None else None)
+                else (tx_iso if resolved_owner is not None else None)
             )
-            ob_iso_info = run_scope.outbox_op_iso if (run_scope is not None and event.owner is not None) else None
+            ob_iso_info = run_scope.outbox_op_iso if (run_scope is not None and resolved_owner is not None) else None
             outbox_iso_window = (
                 (ob_iso_info[1], storage_gcp_settle_outbox._iso_now())
-                if ob_iso_info is not None and ob_iso_info[0] == event.owner
+                if ob_iso_info is not None and ob_iso_info[0] == resolved_owner
                 else None
             )
-            claim_args = run_scope.claim_args if (run_scope is not None and event.owner == "outbox_claim") else None
-            op_info = run_scope.active_op if (run_scope is not None and event.owner is not None) else None
-            if op_info is None or _OWNER_TO_OP_KIND.get(event.owner or "") != op_info[0]:
+            claim_args = run_scope.claim_args if (run_scope is not None and resolved_owner == "outbox_claim") else None
+            op_info = run_scope.active_op if (run_scope is not None and resolved_owner is not None) else None
+            if op_info is None or _OWNER_TO_OP_KIND.get(resolved_owner or "") != op_info[0]:
                 op_kind, op_now, op_win = None, None, None
             else:
                 op_kind, op_now, fixed_win, open_start, clock_fn = op_info
@@ -4709,12 +5413,27 @@ def _observe_money_bookings(
                 call_actor = "independent"
             elif explicit_actor is not None:
                 call_actor = explicit_actor
-            elif in_req and event.owner is not None:
+            elif in_req:
                 call_actor = "request"
             else:
                 call_actor = None
+            pre_existing_movements: set[tuple[str, str]] = set()
+            if transitions and target_db is not None:
+                settled_aids = {t.authorization_id for t in transitions if t.authorization_id is not None}
+                wanted_mids = {mid_fn(aid) for aid in settled_aids for mid_fn in _PAYOUT_KINDS.values()}
+                written_mpks = {
+                    pk for (tbl, pk) in (*pre["typed"], *post["typed"])
+                    if tbl == _CREDIT_MOVEMENT_TABLE and isinstance(pk, tuple) and len(pk) == 2
+                }
+                for pk in written_mpks:
+                    if (_CREDIT_MOVEMENT_TABLE, pk) in pre["typed"]:
+                        pre_existing_movements.add((str(pk[0]), str(pk[1])))
+                for pk in getattr(target_db, "typed", {}).get(_CREDIT_MOVEMENT_TABLE, {}):
+                    if isinstance(pk, tuple) and len(pk) == 2 and pk not in written_mpks and pk[1] in wanted_mids:
+                        pre_existing_movements.add((str(pk[0]), str(pk[1])))
             return _CommitCapture(
                 independent=is_independent,
+                owner=resolved_owner,
                 rc_calls=rc_calls,
                 done_iso_window=done_iso_window,
                 outbox_iso_window=outbox_iso_window,
@@ -4736,7 +5455,10 @@ def _observe_money_bookings(
                 key_hashes=frozenset(key_hashes),
                 other_writes=tuple(other_writes),
                 payout_ops=tuple(payout_ops),
+                pre_existing_movements=frozenset(pre_existing_movements),
                 call_actor=call_actor,
+                in_request_handler=in_req,
+                slot_release=slot_release_info,
             )
 
         def _on_commit(event: FakeCommit) -> None:
@@ -4823,6 +5545,12 @@ def _observe_money_bookings(
                     prev_status = pre_ob.get(ob_k, {}).get("status")
                     if row is not None and row.get("status") == "done" and prev_status != "done":
                         done_outbox[ob_k] = row.get("terminal_at")
+                done_outbox_guarded_auths = frozenset(aid for aid, _ik in done_outbox if _guarded(aid))
+                res_ref_guarded = frozenset(
+                    str(ob_row["reservation_id"])
+                    for (ob_aid, _ob_ik), ob_row in outbox_post.items()
+                    if ob_row.get("reservation_id") and _guarded(ob_aid)
+                )
                 auth_changes: dict[str, tuple[Any, Any, bool, bool]] = {}
                 auth_pre: dict[str, dict[str, Any]] = {}
                 auth_post: dict[str, dict[str, Any]] = {}
@@ -4852,7 +5580,7 @@ def _observe_money_bookings(
                 expect_gen = bool(
                     (cap.booking_context is not None and cap.booking_context.expect_generation_at_commit)
                     or (
-                        event.owner == "reap_finalize"
+                        cap.owner == "reap_finalize"
                         and any(
                             t.authorization_id is not None
                             and post_auth_tbl.get(t.authorization_id, {}).get("finalization_outcome") == "reaped_snapshot"
@@ -4990,12 +5718,15 @@ def _observe_money_bookings(
                     or movement_pre or movement_post or earnings_pre or earnings_post
                     or entity_pre or entity_post or credit_extra_changed_list or trust_nonclaim_list
                     or credit_updated_at_written or ws_updated_at_written or cap.rc_calls
-                    or event.owner is None
+                    or cap.owner is None
                 ):
                     with lock:
                         out_commits.append(_ObservedCommit(
-                            seq=event.seq, owner=event.owner, independent=cap.independent,
-                            done_outbox=done_outbox, outbox_pre=outbox_pre, outbox_post=outbox_post,
+                            seq=event.seq, owner=cap.owner, independent=cap.independent,
+                            done_outbox=done_outbox,
+                            done_outbox_guarded_auths=done_outbox_guarded_auths,
+                            res_ref_guarded=res_ref_guarded,
+                            outbox_pre=outbox_pre, outbox_post=outbox_post,
                             done_iso_window=cap.done_iso_window,
                             outbox_iso_window=cap.outbox_iso_window,
                             claim_args=cap.claim_args,
@@ -5007,6 +5738,8 @@ def _observe_money_bookings(
                             transitions=cap.transitions, unsettled_rows=cap.unsettled_rows,
                             booking_actor=booking_actor,
                             call_actor=cap.call_actor,
+                            in_request_handler=cap.in_request_handler,
+                            slot_release=cap.slot_release,
                             gen_rows=gen_rows,
                             gen_written=cap.gen_keys,
                             expect_generation_at_commit=expect_gen,
@@ -5027,6 +5760,11 @@ def _observe_money_bookings(
                             trust_nonclaim_writes=tuple(trust_nonclaim_list),
                             other_writes=cap.other_writes,
                             payout_ops=cap.payout_ops,
+                            pre_existing_movements=cap.pre_existing_movements,
+                            frozen_payout_input=(
+                                cap.booking_context.frozen_payout_input if cap.booking_context is not None else None
+                            ),
+                            payout_call=cap.booking_context.payout_call if cap.booking_context is not None else None,
                             movement_pre=movement_pre, movement_post=movement_post,
                             earnings_pre=earnings_pre, earnings_post=earnings_post,
                             earnings_updated_at_written=earnings_updated_at_written,
@@ -5078,10 +5816,12 @@ def _observe_money_bookings(
         )
         stack.enter_context(_patch_attr(SpannerGenerations, "_repair_durable_delivery", _wrapped_repair_delivery))
         stack.enter_context(_patch_attr(handler, "enqueue", _wrapped_handler_enqueue))
+        stack.enter_context(_patch_attr(settle_outbox_apply, "_release_user_model_slot_safely", _wrapped_release_slot_safely))
+        stack.enter_context(_patch_attr(SpannerUserProvidedModels, "release_slot", _wrapped_release_slot))
         if target_db is not None and hasattr(target_db, "transaction_owners"):
             stack.enter_context(target_db.transaction_owners(_resolve_owner))
         if target_db is not None and hasattr(target_db, "on_transaction_run"):
-            stack.enter_context(target_db.on_transaction_run(_on_transaction_run, prepend=True))
+            stack.enter_context(target_db.on_transaction_run(_on_transaction_run, phase="capture"))
         if observing_commits:
             capture_cb, observe_cb = _make_commit_hooks(commits)
             stack.enter_context(target_db.observe_commits(observe_cb, capture=capture_cb))
