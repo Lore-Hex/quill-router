@@ -341,8 +341,9 @@ DEEPINFRA_TTS_NATIVE = {
     "resembleai/chatterbox-multilingual": "ResembleAI/chatterbox-multilingual",
     "inworld-ai/realtime-tts-2": "inworld-ai/realtime-tts-2",
 }
+DEEPINFRA_VOXTRAL_NATIVE = "mistralai/Voxtral-Small-24B-2507"
 DEEPINFRA_ADDITIONAL_AUDIO = frozenset({
-    "mistralai/voxtral-small-24b-2507",
+    DEEPINFRA_VOXTRAL_NATIVE.lower(),
     *DEEPINFRA_TTS_NATIVE, "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b",
 })
 

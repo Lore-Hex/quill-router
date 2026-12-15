@@ -11,6 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from trusted_router.pricing import customer_fixed_price_microdollars
+from trusted_router.provider_contracts import DEEPINFRA_VOXTRAL_NATIVE
 
 MAX_INPUT_TOKENS = 28_672
 MAX_OUTPUT_TOKENS = 4_096
@@ -96,7 +97,7 @@ if _PRICES["unit"] != "microdollars":
 
 
 DEEPINFRA_AUDIO = {
-    "mistralai/voxtral-small-24b-2507": "mistralai/Voxtral-Small-24B-2507",
+    DEEPINFRA_VOXTRAL_NATIVE.lower(): DEEPINFRA_VOXTRAL_NATIVE,
     "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b": "nvidia/Nemotron-3.5-ASR-Streaming-Multilingual-0.6b",
     "qwen/qwen3-asr-0.6b": "Qwen/Qwen3-ASR-0.6B",
     "qwen/qwen3-asr-1.7b": "Qwen/Qwen3-ASR-1.7B",
