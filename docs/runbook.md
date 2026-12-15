@@ -628,6 +628,11 @@ Touchpoints, in order:
    - `GATEWAY_PREPAID_PROVIDER_SLUGS` — add the slug
 2. Register a scheduled adapter in `scripts/pricing/refresh.py` and wire
    provider-specific inventory checks in `scripts/check_price_coverage.py`.
+   Prefer first-party API rates for each exact model, region and service
+   tier. Validate currency, billing units, cache and tier boundaries. Fetch
+   first-party published tables only for rates the API omits. Never let
+   HTML override a valid API price or mask conflicting or malformed API
+   data. Record the source on mixed-source routes and test both paths.
    Read all pages through the catalog fetcher. Check every supported model
    type against real rates and the matching serving API, including input-only
    billing where applicable. Test that an unseen ID can enter discovery

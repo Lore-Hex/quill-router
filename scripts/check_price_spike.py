@@ -60,6 +60,35 @@ MIN_REMOVED_MODELS_FOR_MASS_REMOVAL = 10
 # route, dimension, old value, or new value still fails closed.
 APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
     {
+        # 2026-12-15: inference.makora.com/v1/models (USD/token) and
+        # llm.chutes.ai/v1/models (USD/M, TEE only). Only these exact
+        # before/after values crossed the threshold, mostly cache reads.
+        ("xiaomi/mimo-v2.6-flash-rl [makora:makora:XiaomiMiMo/MiMo-V2.6-Flash-RL]",
+         "prompt", Decimal("1.4e-7"), Decimal("3e-7")),
+        ("xiaomi/mimo-v2.6-flash-rl [makora:makora:XiaomiMiMo/MiMo-V2.6-Flash-RL] cached-input",
+         "prompt", Decimal("3e-9"), Decimal("5e-8")),
+        ("coder3101/gemma-4-31b-it-heretic [chutes:chutes:coder3101/gemma-4-31B-it-heretic-TEE]",
+         "prompt", Decimal("1.2e-7"), Decimal("4e-7")),
+        ("coder3101/gemma-4-31b-it-heretic [chutes:chutes:coder3101/gemma-4-31B-it-heretic-TEE]",
+         "completion", Decimal("3.7e-7"), Decimal("1.2e-6")),
+        ("coder3101/gemma-4-31b-it-heretic [chutes:chutes:coder3101/gemma-4-31B-it-heretic-TEE] cached-input",
+         "prompt", Decimal("1.2e-8"), Decimal("2e-7")),
+        ("google/gemma-4-31b-turbo [chutes:chutes:google/gemma-4-31B-turbo-TEE] cached-input",
+         "prompt", Decimal("1.2e-8"), Decimal("7.08e-8")),
+        ("qwen/qwen3.8-27b [chutes:chutes:Qwen/Qwen3.8-27B-TEE] cached-input",
+         "prompt", Decimal("3.4e-9"), Decimal("1.632e-8")),
+        ("z-ai/glm-5.1 [chutes:chutes:zai-org/GLM-5.1-TEE] cached-input",
+         "prompt", Decimal("8.5e-8"), Decimal("1.7014e-7")),
+        ("dealignai/glm-5.3-flash-uncensored [chutes:chutes:dealignai/GLM-5.3-Flash-UNCENSORED-TEE] cached-input",
+         "prompt", Decimal("1.2e-8"), Decimal("7.6065e-8")),
+        ("qwen/qwen3.5-27b [chutes:chutes:Qwen/Qwen3.5-27B-TEE] cached-input",
+         "prompt", Decimal("1.8e-8"), Decimal("4.5e-8")),
+        ("thinkingmachines/inkling-2-mini [chutes:chutes:thinkingmachines/Inkling-2-Mini-TEE] cached-input",
+         "prompt", Decimal("2.41e-9"), Decimal("1.1399e-8")),
+        ("qwen/qwen3.6-27b [chutes:chutes:Qwen/Qwen3.6-27B-TEE] cached-input",
+         "prompt", Decimal("2.49e-8"), Decimal("9.462e-8")),
+        ("orcarouter/qwen3.8-27b-uncensored [chutes:chutes:orcarouter/Qwen3.8-27B-Uncensored-TEE] cached-input",
+         "prompt", Decimal("3.9e-9"), Decimal("3e-8")),
         # 2026-12-12: console.sakana.ai/pricing lists sakana-namazu-v1.0 at
         # $1.90 input / $0.30 cached input / $6.00 output per million, effective
         # Dec 1, 2026 10:00 JST (already in provider_lifecycle). Output (x1.5)

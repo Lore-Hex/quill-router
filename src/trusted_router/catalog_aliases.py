@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 
 from trusted_router.catalog_data import Model, ModelEndpoint
+from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214
 
 MODEL_LISTING_ALIASES = {
     "qwen/qwen-3-8-27b": "qwen/qwen3.8-27b",
@@ -23,6 +24,8 @@ MODEL_LISTING_ALIASES = {
     "zai-org/GLM-5.2": "z-ai/glm-5.2",
     "MiniMaxAI/MiniMax-M3": "minimax/minimax-m3",
     "deepseek-ai/DeepSeek-V4-Pro": "deepseek/deepseek-v4-pro",
+    # Venice uses dashes in the version. Keep that ID valid for existing callers.
+    "deepseek/deepseek-v4-1-flash-1214": DEEPSEEK_FLASH_1214,
 }
 
 

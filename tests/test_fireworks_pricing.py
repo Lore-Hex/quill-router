@@ -85,6 +85,45 @@ def test_ember_requires_its_own_standard_price_and_authenticated_listing():
     }
 
 
+def test_negative_price_page_revalidated_once_and_still_checked(monkeypatch):
+    requests = []
+
+    def missing(url, **kwargs):
+        requests.append(kwargs)
+        return "<title>Model not found - Fireworks AI</title>"
+
+    monkeypatch.setattr(fireworks, "fetch_html", missing)
+    with pytest.raises(RuntimeError, match="does not identify"):
+        fireworks._parse_glm53_fast_price(fireworks._price_card(fireworks.GLM53_PRICING_URL))
+    assert requests == [{}, {"extra_headers": {"Cache-Control": "no-cache"}}]
+
+
+def test_1214_uses_each_live_modes_own_card(monkeypatch):
+    model = "deepseek/deepseek-v4.1-flash-1214"
+    ultra = model + "-ultrafast"
+    monkeypatch.setattr(fireworks, "UPSTREAM_ID_MAP", dict(fireworks.UPSTREAM_ID_MAP))
+    monkeypatch.setattr(fireworks, "_DISCOVERED_MANIFEST_ROWS", {})
+    monkeypatch.setattr(fireworks, "_live_model_rows", lambda: [
+        {"id": fireworks.UPSTREAM_ID_MAP[mid]} for mid in (*fireworks.EXPECTED_MODELS, model, ultra, model + "-us")
+    ])
+    monkeypatch.setattr(fireworks, "fetch_provider", lambda **kwargs: ProviderPricingResult(
+        slug="fireworks", prices={mid: _price() for mid in fireworks.EXPECTED_MODELS},
+        source="deterministic", fetched_url=fireworks.URL,
+    ))
+    html = (
+        f"{fireworks.UPSTREAM_ID_MAP[model]} {fireworks.UPSTREAM_ID_MAP[ultra]}"
+        "<button>Ultra-fast Uncached Input $0.375 /M Cached Input $0.0075 /M Output $1.50 /M</button>"
+        "<button>Standard Uncached Input $0.15 /M Cached Input $0.003 /M Output $0.60 /M</button>"
+    )
+    monkeypatch.setattr(fireworks, "fetch_html", {fireworks.FLASH_1214_URL: html}.__getitem__)
+    result = fireworks.fetch()
+    assert result.prices[model] == ModelPrice(150000, 600000, prompt_cached_micro_per_m=3000)
+    assert result.prices[ultra] == ModelPrice(375000, 1500000, prompt_cached_micro_per_m=7500)
+    assert model + "-us" not in result.prices
+    assert fireworks._DISCOVERED_MANIFEST_ROWS[ultra]["pricing_source"] == fireworks.FLASH_1214_URL
+    assert fireworks._DISCOVERED_MANIFEST_ROWS[model]["upstream_id"] == "accounts/fireworks/models/deepseek-v4p1-flash-1214"
+
+
 def test_fireworks_glm53_fast_uses_its_own_price_card_and_native_router(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

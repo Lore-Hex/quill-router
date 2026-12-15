@@ -406,6 +406,18 @@ def _table(headers, *rows):
     return f"<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
 
 
+def test_december_embedding_footnote_cannot_change_chat_terms():
+    page = _edited(
+        ('<p class="pr-further"><span class="pr-news-tag">New</span>Lower prices across most models, on every plan.</p>', ""),
+        ("<span>New, lower prices on every plan. The earlier price is crossed out.</span>", ""),
+        (FOOTNOTE, FOOTNOTE + " Embeddings (API only, per 1M input tokens): Qwen3 Embedding 0.6B"
+         " (qwen-embed-text) $0.03; Nomic Embed Text (nomic-embed-text) $0.02 until 15 December 2026."),
+    )
+    maple.verify_pricing_page(page)
+    with pytest.raises(RuntimeError, match=PIN_REFUSAL):
+        maple.verify_pricing_page(page.replace("per 1M input", "per 1K input"))
+
+
 def test_reviewed_pricing_section_is_the_live_text_and_states_the_unit():
     maple.verify_pricing_page(live_pricing_page())
     for text in (LEAD, CAPTION, "Model Input Cached input Output", FOOTNOTE,
