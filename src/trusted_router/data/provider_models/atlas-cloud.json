@@ -1619,6 +1619,78 @@
       "cached_input_token_price_per_m": 15000
     },
     {
+      "id": "midjourney/niji-8",
+      "upstream_id": "midjourney/niji-8/text-to-image",
+      "title": "midjourney/niji-8/text-to-image",
+      "pricing_source": "https://api.atlascloud.ai/api/v1/model/calculate",
+      "display_name": "Midjourney Niji 8 (Youchuan)",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 85714
+      },
+      "status": 1
+    },
+    {
+      "id": "midjourney/v8.1",
+      "upstream_id": "midjourney/v8.1/text-to-image",
+      "title": "midjourney/v8.1/text-to-image",
+      "pricing_source": "https://api.atlascloud.ai/api/v1/model/calculate",
+      "display_name": "Midjourney V8.1 (Youchuan)",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 85714
+      },
+      "status": 1
+    },
+    {
+      "id": "midjourney/v8.2",
+      "upstream_id": "midjourney/v8.2/text-to-image",
+      "title": "midjourney/v8.2/text-to-image",
+      "pricing_source": "https://api.atlascloud.ai/api/v1/model/calculate",
+      "display_name": "Midjourney V8.2 (Youchuan)",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 85714
+      },
+      "status": 1
+    },
+    {
       "display_name": "MiniMax M2.5",
       "title": "minimaxai/minimax-m2.5",
       "model_type": "chat",
@@ -6402,5 +6474,5 @@
     }
   ],
   "generated_at": "2026-11-24T02:36:58Z",
-  "model_count": 204
+  "model_count": 207
 }
