@@ -79,6 +79,12 @@ if [ "$POOL_DEPLOY_MODE" != "off" ]; then
   pool_resolve_database || exit 1
 fi
 
+# Deploy output may repeat a --set-env-vars argument; keep gcloud's HTTP log
+# (which would carry the addresses) off, and check the addresses before the
+# deploy mutex so a missing one stops the release with nothing reserved.
+export CLOUDSDK_CORE_LOG_HTTP=false
+deploy_address_preflight || exit 1
+
 WARM_PROBE_TAG="staged-probe"
 WARM_PROBE_REGIONS=()
 WARM_PROBE_CLEANUP_REQUIRED=0
@@ -1375,15 +1381,15 @@ for idx in "${!TARGETS[@]}"; do
   if ! wait "$pid"; then
     deploy_failed=1
     log "deploy log for failed region ${fanout_region}:"
-    if [ "$POOL_DEPLOY_MODE" = "off" ]; then
-      tail -20 "${REGION_LOGS[$idx]}" >&2 || true
-    else
-      # This deploy carried Pool's database settings, and gcloud's error
-      # text can repeat an argument: replace them in the whole log before
-      # its last lines are shown.
-      { pool_redact_text "$(cat "${REGION_LOGS[$idx]}" 2>/dev/null || true)" "$SET_ENV_VARS"; echo; } |
-        tail -20 >&2 || true
+    # gcloud's error text can repeat an argument: replace the deploy
+    # addresses, and Pool's database settings when this deploy carried them,
+    # in the whole log before its last lines are shown. Pool's whole-argument
+    # match runs first, while the argument is still intact.
+    region_text="$(cat "${REGION_LOGS[$idx]}" 2>/dev/null || true)"
+    if [ "$POOL_DEPLOY_MODE" != "off" ]; then
+      region_text="$(pool_redact_text "$region_text" "$SET_ENV_VARS")"
     fi
+    { deploy_address_redact_text "$region_text"; echo; } | tail -20 >&2 || true
   fi
 done
 

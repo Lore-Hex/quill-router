@@ -10,6 +10,7 @@ from collections.abc import Iterable
 from typing import Any
 
 import httpx
+from email_validator import EmailNotValidError, validate_email
 
 from trusted_router.job_exit import run_job
 from trusted_router.storage_gcp import SpannerStore
@@ -27,8 +28,10 @@ def ops_email() -> str:
     secret in the deploy, which the runner masks in logs), so no address lives in this
     public repository."""
     value = os.environ.get(EMAIL_ENV, "").strip().lower()
-    if not re.fullmatch(r"[^@\s]+@[^@\s.]+(?:\.[^@\s.]+)+", value):
-        raise ValueError(f"{EMAIL_ENV} must name the provider operations account")
+    try:
+        validate_email(value, check_deliverability=False)
+    except EmailNotValidError:
+        raise ValueError(f"{EMAIL_ENV} must name the provider operations account") from None
     return value
 
 

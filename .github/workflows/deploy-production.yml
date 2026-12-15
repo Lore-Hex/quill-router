@@ -191,6 +191,11 @@ jobs:
           TR_AUCTION_ALLOWED_WORKSPACES: ${{ secrets.TR_AUCTION_ALLOWED_WORKSPACES || '' }}
           TR_AUCTION_SELLING_PROVIDERS: ${{ secrets.TR_AUCTION_SELLING_PROVIDERS || '' }}
         run: bash scripts/deploy/pool_preflight.sh
+      - name: Deploy address preflight
+        # The operator and inbox addresses carry forward from the revision
+        # serving primary traffic; check they resolve before taking the
+        # mutex, so a missing one never strands the lease. Prints no value.
+        run: bash scripts/deploy/address_preflight.sh
       - name: Acquire production deployment mutex
         id: acquire_mutex
         env:

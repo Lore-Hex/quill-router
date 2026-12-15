@@ -153,5 +153,96 @@ sticky_address_env() {
     echo "refusing rollout: ${name} is not set and the serving primary revision has none; export it for this run" >&2
     return 1
   fi
+  # gcloud's env-var list is joined with "|" (^|^), so a "|" would split the
+  # value into another variable; a line break cannot pass either.
+  case "$value" in
+    *'|'* | *$'\n'* | *$'\r'*)
+      echo "refusing rollout: ${name} contains a character the deploy cannot pass (| or a line break)" >&2
+      return 1
+      ;;
+  esac
+  if [ -z "${value//[[:space:],]/}" ]; then
+    echo "refusing rollout: ${name} lists no address" >&2
+    return 1
+  fi
   printf '%s\n' "$value"
+}
+
+DEPLOY_ADDRESS_NAMES=(TR_OPERATOR_IDENTITIES TR_RETIREMENT_NOTICES_PREVIEW_EMAIL TR_PARTNER_INQUIRY_EMAIL)
+
+# Resolve every deploy address the way the rollout will, before the deploy
+# mutex is taken, so a release that cannot resolve one stops with nothing
+# reserved. Reads the primary revision only when an address is not exported.
+# The rollout's own read under the mutex stays authoritative.
+deploy_address_preflight() {
+  local name revision_json="" status=0 need_read=0
+  for name in "${DEPLOY_ADDRESS_NAMES[@]}"; do
+    local value="${!name:-}"
+    if [ -z "${value//[[:space:]]/}" ]; then
+      need_read=1
+    fi
+  done
+  if [ "$need_read" -eq 1 ]; then
+    revision_json="$(active_revision_json "$TR_PRIMARY_REGION" true)" || status=$?
+    if [ "$status" -eq 3 ]; then
+      revision_json=""
+    elif [ "$status" -ne 0 ]; then
+      return "$status"
+    fi
+  fi
+  for name in "${DEPLOY_ADDRESS_NAMES[@]}"; do
+    sticky_address_env "$name" "$revision_json" >/dev/null || return 1
+  done
+}
+
+# Print a text with every deploy address replaced by [redacted]: each
+# variable's whole value and each comma-separated entry on its own, longest
+# first. For gcloud output about to be shown, whose error text can repeat a
+# refused --set-env-vars argument in a public workflow log.
+deploy_address_redact_text() {
+  local text="${1-}"
+  local -a needles=()
+  local name value remaining entry
+  for name in "${DEPLOY_ADDRESS_NAMES[@]}"; do
+    value="${!name-}"
+    if [ -z "${value//[[:space:]]/}" ]; then
+      continue
+    fi
+    needles+=("$value")
+    remaining="${value},"
+    while [ -n "$remaining" ]; do
+      entry="${remaining%%,*}"
+      remaining="${remaining#*,}"
+      entry="${entry#"${entry%%[![:space:]]*}"}"
+      entry="${entry%"${entry##*[![:space:]]}"}"
+      if [ -n "$entry" ]; then
+        needles+=("$entry")
+      fi
+    done
+  done
+  if [ "${#needles[@]}" -gt 0 ]; then
+    while IFS= read -r entry; do
+      if [ -n "$entry" ]; then
+        text="${text//"$entry"/[redacted]}"
+      fi
+    done < <(
+      for entry in "${needles[@]}"; do
+        printf '%d\t%s\n' "${#entry}" "$entry"
+      done | sort -rn -k1,1 | cut -f2-
+    )
+  fi
+  printf '%s' "$text"
+}
+
+# gcloud, with its standard error shown only after the deploy addresses are
+# replaced (deploy_address_redact_text).
+gc_address_redacted() {
+  local err_file status=0
+  err_file="$(mktemp)"
+  gc "$@" 2>"$err_file" || status=$?
+  if [ -s "$err_file" ]; then
+    printf '%s\n' "$(deploy_address_redact_text "$(cat "$err_file")")" >&2
+  fi
+  rm -f "$err_file"
+  return "$status"
 }

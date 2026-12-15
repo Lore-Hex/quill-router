@@ -1306,15 +1306,165 @@ def test_rollout_refuses_a_deploy_address_neither_exported_nor_serving(
     isolated = _rollout_harness_with_live_primary(tmp_path, monkeypatch, {**_LIVE_PRIMARY_ENV, **live})
     run = isolated.run(
         "scripts/deploy/rollout.sh",
-        omit_env=tuple(DEPLOY_ADDRESS_ENV),
+        # No outer reservation: the rollout would take the deploy mutex itself.
+        omit_env=(*DEPLOY_ADDRESS_ENV, "TR_DEPLOY_MUTEX_OPERATION"),
         extra_env={} if exported is None else {name: exported},
     )
     assert run.returncode != 0
     assert f"refusing rollout: {name} is not set and the serving primary revision has none" in run.stderr
     assert not any(call[3:5] == ["run", "deploy"] for call in run.calls), run.calls
     assert not any("update-traffic" in call for call in run.calls), run.calls
+    # Refused before the mutex: nothing was reserved, so nothing is left blocked.
+    assert not _touched_the_deploy_mutex(run), run.calls
     for value in live.values():
         assert value not in run.stdout + run.stderr
+
+
+def _touched_the_deploy_mutex(run: HarnessRun) -> bool:
+    return any("trusted-router-production.json" in " ".join(call) for call in run.calls)
+
+
+def test_rollout_without_an_outer_reservation_takes_the_deploy_mutex(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The control for the refusal above: the same run with every address
+    # resolvable does reserve the mutex, so its absence there means something.
+    isolated = _rollout_harness_with_live_primary(
+        tmp_path, monkeypatch, {**_LIVE_PRIMARY_ENV, **_LIVE_ADDRESSES},
+    )
+    run = isolated.run(
+        "scripts/deploy/rollout.sh",
+        omit_env=(*DEPLOY_ADDRESS_ENV, "TR_DEPLOY_MUTEX_OPERATION"),
+    )
+    assert _touched_the_deploy_mutex(run), summarise(run)
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "reason"),
+    [
+        ("TR_PARTNER_INQUIRY_EMAIL", "partners|x@example.com", "contains a character the deploy cannot pass"),
+        ("TR_OPERATOR_IDENTITIES", "a@example.com|TR_FLAG=1", "contains a character the deploy cannot pass"),
+        ("TR_OPERATOR_IDENTITIES", ", ,", "lists no address"),
+        ("TR_RETIREMENT_NOTICES_PREVIEW_EMAIL", " , ", "lists no address"),
+    ],
+)
+def test_rollout_refuses_an_address_the_deploy_cannot_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, value: str, reason: str,
+) -> None:
+    # gcloud's env-var list is joined with "|", so a "|" would split the value
+    # into another variable; a list with no address would deploy no operator.
+    isolated = _rollout_harness_with_live_primary(
+        tmp_path, monkeypatch, {**_LIVE_PRIMARY_ENV, **_LIVE_ADDRESSES},
+    )
+    run = isolated.run(
+        "scripts/deploy/rollout.sh",
+        omit_env=(*DEPLOY_ADDRESS_ENV, "TR_DEPLOY_MUTEX_OPERATION"),
+        extra_env={name: value},
+    )
+    assert run.returncode != 0
+    assert f"refusing rollout: {name} {reason}" in run.stderr
+    assert not any(call[3:5] == ["run", "deploy"] for call in run.calls), run.calls
+    assert not _touched_the_deploy_mutex(run), run.calls
+    assert value.strip(" ,") == "" or value not in run.stdout + run.stderr
+
+
+def _address_preflight_harness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_env: dict[str, str],
+) -> DeployScriptHarness:
+    service = json.dumps(
+        {"status": {"traffic": [{"revisionName": "trusted-router-serving", "percent": 100}]}},
+        separators=(",", ":"),
+    )
+    revision = json.dumps(
+        {"spec": {"containers": [{"env": [{"name": k, "value": v} for k, v in live_env.items()]}]}},
+        separators=(",", ":"),
+    )
+    monkeypatch.setitem(
+        SCRIPT_FIXTURES,
+        "scripts/deploy/address_preflight.sh",
+        ScriptFixture(
+            responses=(
+                (r"run services describe trusted-router --region=us-central1 --format=json", service),
+                (r"run revisions describe trusted-router-serving --region=us-central1 --format=json", revision),
+            ),
+        ),
+    )
+    return DeployScriptHarness(tmp_path / "address-preflight")
+
+
+def test_address_preflight_resolves_from_the_serving_revision_and_prints_no_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    isolated = _address_preflight_harness(tmp_path, monkeypatch, _LIVE_ADDRESSES)
+    run = isolated.run("scripts/deploy/address_preflight.sh", omit_env=tuple(DEPLOY_ADDRESS_ENV))
+    assert run.returncode == 0, summarise(run)
+    assert "every deploy address resolves" in run.stderr
+    assert not _touched_the_deploy_mutex(run), run.calls
+    for value in _LIVE_ADDRESSES.values():
+        assert value not in run.stdout + run.stderr
+
+
+@pytest.mark.parametrize("name", sorted(DEPLOY_ADDRESS_ENV))
+def test_address_preflight_refuses_an_address_neither_exported_nor_serving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str,
+) -> None:
+    live = {key: value for key, value in _LIVE_ADDRESSES.items() if key != name}
+    isolated = _address_preflight_harness(tmp_path, monkeypatch, live)
+    run = isolated.run("scripts/deploy/address_preflight.sh", omit_env=tuple(DEPLOY_ADDRESS_ENV))
+    assert run.returncode != 0
+    assert f"refusing rollout: {name} is not set" in run.stderr
+    for value in live.values():
+        assert value not in run.stdout + run.stderr
+
+
+def test_address_preflight_reads_nothing_when_every_address_is_exported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    isolated = _address_preflight_harness(tmp_path, monkeypatch, {})
+    run = isolated.run("scripts/deploy/address_preflight.sh")
+    assert run.returncode == 0, summarise(run)
+    # Only _lib.sh's own project lookup; no service or revision is read.
+    assert not any(call[3:4] == ["run"] for call in run.calls), run.calls
+
+
+def test_the_workflow_checks_the_addresses_before_taking_the_mutex() -> None:
+    workflow = (ROOT / ".github/workflows/deploy-production.yml").read_text()
+    admit = workflow.split("\n  admit-cloud:\n", 1)[1].split("\n  select-release:\n", 1)[0]
+    assert "run: bash scripts/deploy/address_preflight.sh" in admit
+    assert admit.index("address_preflight.sh") < admit.index("deploy_mutex.sh acquire")
+    orchestrator = (ROOT / "scripts/deploy-gcp.sh").read_text()
+    assert orchestrator.index("address_preflight.sh") < orchestrator.index("deploy/infra.sh")
+
+
+def _redact(text: str, env: dict[str, str]) -> str:
+    script = (
+        'gc() { :; }\n'
+        'source scripts/deploy/_active_revision.sh\n'
+        'deploy_address_redact_text "$1"\n'
+    )
+    proc = subprocess.run(  # noqa: S603 - fixed argv, repo-local helper
+        ["bash", "-c", script, "redact", text],  # noqa: S607
+        capture_output=True, text=True, cwd=str(ROOT),
+        env={"PATH": os.environ["PATH"], **env}, check=True,
+    )
+    return proc.stdout
+
+
+def test_address_redaction_replaces_whole_values_and_each_entry_longest_first() -> None:
+    env = {
+        "TR_OPERATOR_IDENTITIES": "op@example.com, op@example.com.au",
+        "TR_RETIREMENT_NOTICES_PREVIEW_EMAIL": "preview@example.com",
+    }
+    text = (
+        "refused: ^|^A=1|TR_OPERATOR_IDENTITIES=op@example.com, op@example.com.au|B=2\n"
+        "alone op@example.com.au then op@example.com and preview@example.com"
+    )
+    assert _redact(text, env) == (
+        "refused: ^|^A=1|TR_OPERATOR_IDENTITIES=[redacted]|B=2\n"
+        "alone [redacted] then [redacted] and [redacted]"
+    )
+    # Nothing to replace leaves the text as it was.
+    assert _redact("plain text", {}) == "plain text"
 
 
 def test_rollout_renders_the_deploy_addresses_it_is_given(harness: DeployScriptHarness) -> None:
@@ -3657,17 +3807,97 @@ def test_synthetic_bridge_carries_operator_identities_from_the_serving_revision(
     assert value not in run.stdout + run.stderr
 
 
+@pytest.mark.parametrize("exported", ["", "   "])
+def test_synthetic_bridge_blank_operator_identities_carry_forward(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exported: str,
+) -> None:
+    value = _LIVE_ADDRESSES["TR_OPERATOR_IDENTITIES"]
+    isolated = _synthetic_bridge_with_serving_revision(
+        tmp_path, monkeypatch, {"TR_OPERATOR_IDENTITIES": value},
+    )
+    run = isolated.run(
+        "scripts/deploy/synthetic.sh", verifier_rc=0,
+        omit_env=("TR_BILLING_SERVICE",), extra_env={"TR_OPERATOR_IDENTITIES": exported},
+    )
+    assert run.returncode == 0, summarise(run)
+    deploys = [call for call in run.calls if call[3:6] == ["run", "jobs", "deploy"]]
+    assert deploys
+    for call in deploys:
+        assert _cloud_run_job_env(call)["TR_OPERATOR_IDENTITIES"] == value
+
+
+@pytest.mark.parametrize("exported", [None, "", "   "])
 def test_synthetic_bridge_refuses_without_operator_identities(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exported: str | None,
 ) -> None:
     isolated = _synthetic_bridge_with_serving_revision(tmp_path, monkeypatch, {})
     run = isolated.run(
         "scripts/deploy/synthetic.sh", verifier_rc=0,
         omit_env=("TR_BILLING_SERVICE", "TR_OPERATOR_IDENTITIES"),
+        extra_env={} if exported is None else {"TR_OPERATOR_IDENTITIES": exported},
     )
     assert run.returncode != 0
     assert "refusing rollout: TR_OPERATOR_IDENTITIES is not set" in run.stderr
     assert not any(call[3:6] == ["run", "jobs", "deploy"] for call in run.calls)
+
+
+def test_synthetic_bridge_refuses_a_pipe_in_operator_identities(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    isolated = _synthetic_bridge_with_serving_revision(
+        tmp_path, monkeypatch, {"TR_OPERATOR_IDENTITIES": "a@example.com|TR_FLAG=1"},
+    )
+    run = isolated.run(
+        "scripts/deploy/synthetic.sh", verifier_rc=0,
+        omit_env=("TR_BILLING_SERVICE", "TR_OPERATOR_IDENTITIES"),
+    )
+    assert run.returncode != 0
+    assert "refusing rollout: TR_OPERATOR_IDENTITIES contains a character the deploy cannot pass" in run.stderr
+    assert not any(call[3:6] == ["run", "jobs", "deploy"] for call in run.calls)
+    assert "a@example.com" not in run.stdout + run.stderr
+
+
+_REFUSING_JOBS_GCLOUD = r"""#!/usr/bin/env bash
+# Fails `run jobs deploy` and repeats its --set-env-vars argument, as gcloud's
+# error text can.
+generic="$(dirname "$0")/generic/gcloud"
+if [[ " $* " == *" run jobs deploy "* ]]; then
+  "$generic" "$@" >/dev/null 2>&1 || true
+  previous=""
+  for argument in "$@"; do
+    if [ "$previous" = "--set-env-vars" ]; then
+      echo "ERROR: (gcloud.run.jobs.deploy) argument --set-env-vars: refused: ${argument}" >&2
+    fi
+    previous="$argument"
+  done
+  exit 1
+fi
+exec "$generic" "$@"
+"""
+
+
+def test_synthetic_bridge_failed_job_deploy_shows_no_operator_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    value = _LIVE_ADDRESSES["TR_OPERATOR_IDENTITIES"]
+    isolated = _synthetic_bridge_with_serving_revision(
+        tmp_path, monkeypatch, {"TR_OPERATOR_IDENTITIES": value},
+    )
+    generic_dir = isolated.bin / "generic"
+    generic_dir.mkdir()
+    (isolated.bin / "gcloud").rename(generic_dir / "gcloud")
+    wrapper = isolated.bin / "gcloud"
+    wrapper.write_text(_REFUSING_JOBS_GCLOUD, encoding="utf-8")
+    wrapper.chmod(0o755)
+    run = isolated.run(
+        "scripts/deploy/synthetic.sh", verifier_rc=0,
+        omit_env=("TR_BILLING_SERVICE", "TR_OPERATOR_IDENTITIES"),
+    )
+    assert run.returncode != 0
+    assert "argument --set-env-vars: refused: ^|^" in run.stderr, run.stderr
+    assert "TR_OPERATOR_IDENTITIES=[redacted]" in run.stderr, run.stderr
+    for address in [value, *value.split(",")]:
+        assert address not in run.stdout + run.stderr
 
 
 def test_synthetic_combined_bridge_restores_legacy_job_deploys(

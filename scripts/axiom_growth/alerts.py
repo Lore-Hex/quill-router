@@ -1,7 +1,8 @@
 """Install an edge-triggered Axiom freshness alert using an operator login."""
 import json
 import os
-import re
+
+from email_validator import EmailNotValidError, validate_email
 
 from scripts.axiom_growth.admin_api import api
 
@@ -15,9 +16,17 @@ QUERY = """['trustedrouter-marketing']
 def recipients():
     # From the environment, so no address lives in this public repository.
     emails = [e.strip() for e in os.environ.get('AXIOM_ALERT_EMAILS', '').split(',') if e.strip()]
-    if not emails or not all(re.fullmatch(r'[^@\s]+@[^@\s.]+(?:\.[^@\s.]+)+', e) for e in emails):
+    if not emails or not all(_valid_email(e) for e in emails):
         raise SystemExit('Set AXIOM_ALERT_EMAILS to the comma-separated alert recipients')
     return emails
+
+
+def _valid_email(value):
+    try:
+        validate_email(value, check_deliverability=False)
+    except EmailNotValidError:
+        return False
+    return True
 
 
 def main():
