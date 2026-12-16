@@ -448,9 +448,13 @@ def test_flash_1214_uncensored_has_its_own_tariff_and_text_only_transport(monkey
     assert not variant["supports_tools"] and not variant["supports_reasoning"]
 
 
-def test_flash_1214_replaces_ergo_in_inventory_not_in_serving(monkeypatch, tmp_path):
+@pytest.mark.parametrize("qualified", [False, True])
+def test_flash_1214_qualification_is_independent_of_retired_ergo(monkeypatch, tmp_path, qualified):
+    from trusted_router import provider_contracts
     from trusted_router.unserved_route_hold_plan import lift_expired_unserved_holds
 
+    if not qualified:
+        monkeypatch.setattr(provider_contracts, "MAPLE_FLASH_1214_GATEWAY_REGIONS", frozenset())
     pages = live_maple_pages()
     prices = pages[maple.PRICING_URL]
     start = prices.index('<tr> <th scope="row">Amazon Ergo')
@@ -481,8 +485,14 @@ def test_flash_1214_replaces_ergo_in_inventory_not_in_serving(monkeypatch, tmp_p
     assert rows["amazon/ergo"]["missing_since"] == "2026-12-15"
     assert "unserved_held_at" not in rows["amazon/ergo"]
     assert not rows["amazon/ergo"]["routable"]
-    assert rows[model]["routable_reason"] == "attested-enclave-qualification-pending"
-    assert not rows[model]["routable"]
+    assert rows[model]["routable"] is qualified
+    if qualified:
+        assert "routable_reason" not in rows[model]
+        assert rows[model]["upstream_id"] == "deepseek-v4-1-flash-1214"
+        assert rows[model]["input_modalities"] == ["text"]
+        assert not rows[model]["supports_tools"] and not rows[model]["supports_reasoning"]
+    else:
+        assert rows[model]["routable_reason"] == "attested-enclave-qualification-pending"
     assert rows[maple.MODEL_ID]["upstream_id"] == maple.NATIVE_ID
     assert rows[maple.MODEL_ID]["routable"]
     assert rows[maple.MAPLE_INKLING_MODEL_ID]["routable"]
@@ -673,6 +683,8 @@ def test_expanded_discovery_does_not_reuse_state_after_a_price_failure(monkeypat
     ("amazon/ergo", "ergo", (1_055_000, 105_500, 3_165_000)),
     (maple.MAPLE_INKLING_MODEL_ID, maple.MAPLE_INKLING_NATIVE_ID, (474_750, 52_750, 1_582_500)),
     (maple.MAPLE_UNCENSORED_1214_MODEL_ID, maple.MAPLE_UNCENSORED_1214_NATIVE_ID, (316_500, 14_770, 1_688_000)),
+    # $0.007/M cached input hits the $0.01/M retail floor.
+    (maple.DEEPSEEK_FLASH_1214, maple.MAPLE_FLASH_1214_NATIVE_ID, (158_250, 10_000, 844_000)),
 ])
 def test_published_maple_route_uses_standard_retail_markup_without_request_minimum(
     monkeypatch, tmp_path, uncached, cached, output, model, native, tariff,
@@ -682,7 +694,10 @@ def test_published_maple_route_uses_standard_retail_markup_without_request_minim
 
     # The committed tariff of each published Maple route, whether or not the
     # hourly refresh holds one this hour because Maple refuses it.
-    expected_models = {maple.MODEL_ID, "amazon/ergo", maple.MAPLE_INKLING_MODEL_ID, maple.MAPLE_UNCENSORED_1214_MODEL_ID}
+    expected_models = {
+        maple.MODEL_ID, "amazon/ergo", maple.MAPLE_INKLING_MODEL_ID,
+        maple.DEEPSEEK_FLASH_1214, maple.MAPLE_UNCENSORED_1214_MODEL_ID,
+    }
     for published in sorted(expected_models):
         serve_committed_route(monkeypatch, tmp_path / published.replace("/", "_"), f"{published}@maple/prepaid")
     maple_rows = [row for row in MODEL_ENDPOINTS.values() if row.provider == "maple"]

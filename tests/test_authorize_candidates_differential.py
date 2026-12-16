@@ -412,8 +412,10 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
 
             def reference_available(provider: str, model: str, region: str) -> bool:
                 if provider == "maple":
-                    if model in {"amazon/ergo", "benthecarman/inkling-2-small-uncensored",
-                                 "benthecarman/deepseek-v4.1-flash-1214-uncensored"}:
+                    if model in {
+                        "amazon/ergo", "benthecarman/inkling-2-small-uncensored",
+                        "deepseek/deepseek-v4.1-flash-1214", "benthecarman/deepseek-v4.1-flash-1214-uncensored",
+                    }:
                         # Dedicated GCP-only workers never inherit the 1017 fleets.
                         return body.region in {"us-central1", "us-east4", "us-west1", "europe-west4"}
                     return model == "dealignai/deepseek-v4.1-flash-1017-uncensored" and body.region in {
@@ -661,13 +663,20 @@ def test_lyber_ergo_requires_a_qualified_origin(monkeypatch, caplog, tmp_path, r
     assert _compare([case], "memory", monkeypatch, caplog) == {expected: 1}
 
 
+@pytest.mark.parametrize("model,allows_tools", [
+    ("benthecarman/inkling-2-small-uncensored", True),
+    ("deepseek/deepseek-v4.1-flash-1214", False),
+    ("benthecarman/deepseek-v4.1-flash-1214-uncensored", False),
+])
 @pytest.mark.parametrize("backend", ["memory", "typed"])
 @pytest.mark.parametrize("region,expected", [
     (None, 400), ("unknown-region", 400), ("eu-west-1", 400), ("australiaeast", 400),
+    ("aws-eu-west-1", 400), ("azure-uaenorth", 400),
     ("us-central1", 200), ("us-east4", 200), ("us-west1", 200), ("europe-west4", 200),
 ])
-def test_dedicated_inkling_origin_contract_is_byte_identical(backend, region, expected, monkeypatch, caplog, tmp_path):
-    model = "benthecarman/inkling-2-small-uncensored"
+def test_dedicated_maple_origin_contract_is_byte_identical(
+    model, allows_tools, backend, region, expected, monkeypatch, caplog, tmp_path,
+):
     serve_committed_route(monkeypatch, tmp_path, f"{model}@maple/prepaid")
     case = {"model": model, "route_type": "chat.completions", "region": region,
             "provider": {"only": ["maple"], "allow_fallbacks": False, "usage": "credits",
@@ -675,7 +684,7 @@ def test_dedicated_inkling_origin_contract_is_byte_identical(backend, region, ex
     assert _compare([case], backend, monkeypatch, caplog) == {expected: 1}
     tools = {**case, "requested_parameters": ["tools", "tool_choice"],
              "provider": {**case["provider"], "require_parameters": True}}
-    assert _compare([tools], backend, monkeypatch, caplog) == {expected: 1}
+    assert _compare([tools], backend, monkeypatch, caplog) == {(expected if allows_tools else 400): 1}
 
 
 @pytest.mark.parametrize("region,expected", [

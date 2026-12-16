@@ -346,8 +346,8 @@
     "model_count": 5,
     "name": "FriendliAI",
     "privacy": "Policy documented",
-    "route_count": 5,
-    "route_mode": "BYOK",
+    "route_count": 10,
+    "route_mode": "Prepaid + BYOK",
     "slug": "friendli"
   },
   "gmi": {
