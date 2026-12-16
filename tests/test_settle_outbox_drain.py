@@ -1516,25 +1516,27 @@ def test_lost_refill_claim_waits_its_retry_without_an_alert(
     _ = outbox
 
 
-def test_reconcile_required_alerts_at_once(
+def test_reconcile_required_keeps_the_check_without_a_second_alert(
     fake_store: tuple[Any, Any],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # The charge check raises the reconcile alert itself, for every caller
+    # (tests/test_auto_refill.py); the drain keeps the check and adds none.
     _outbox_, alerts, queued = _drain_settled_refill_check_with_outcome(
         fake_store,
         monkeypatch,
         AutoRefillOutcome(False, "reconcile_required", retryable=True),
     )
 
-    assert [m.split(" authorization_id=")[0] for m in alerts] == [
-        "ALERT auto-refill outbox reconcile required"
-    ]
+    assert alerts == []
     assert queued["auto_refill_status"] == "pending"
+    assert int(queued["auto_refill_attempts"]) == 1
 
 
 def test_one_workspaces_reconcile_alerts_do_not_hide_another(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import trusted_router.services.auto_refill as auto_refill_mod
     from trusted_router.sentry_config import SentryFloodgateConfig, _SentryFloodgate
 
     # Sentry's per-process cap admits a few events per fingerprint an hour.
@@ -1544,13 +1546,25 @@ def test_one_workspaces_reconcile_alerts_do_not_hide_another(
     admitted: list[tuple[str, bool]] = []
 
     def capture(message: str, **kwargs: Any) -> None:
-        workspace = message.split("workspace_id=")[1].split(";")[0]
+        workspace = message.split("workspace_id=")[1].split(" ")[0]
         admitted.append((workspace, gate.allow({"fingerprint": kwargs["fingerprint"]})))
 
-    monkeypatch.setattr(auto_refill_drain_mod, "ops_alert", capture)
+    from collections import OrderedDict
+
+    monkeypatch.setattr(auto_refill_mod, "ops_alert", capture)
+    monkeypatch.setattr(auto_refill_mod, "_reconcile_alerted", OrderedDict())
+    # Each repeat a throttle interval apart, so every one is sent.
+    now = [0.0]
+
+    def later() -> float:
+        now[0] += auto_refill_mod.RECONCILE_ALERT_INTERVAL_SECONDS
+        return now[0]
+
     for _retry in range(SentryFloodgateConfig().max_events_per_fingerprint + 1):
-        auto_refill_drain_mod._alert_reconcile("gwa-reconcile-a", "ws-reconcile-a")
-    auto_refill_drain_mod._alert_reconcile("gwa-reconcile-b", "ws-reconcile-b")
+        auto_refill_mod.alert_reconcile_required(
+            "ws-reconcile-a", idempotency_key="auto-refill-settlement:a", clock=later,
+        )
+    auto_refill_mod.alert_reconcile_required("ws-reconcile-b", idempotency_key=None, clock=later)
 
     assert admitted[-1] == ("ws-reconcile-b", True)
     assert [ok for workspace, ok in admitted if workspace == "ws-reconcile-a"][-1] is False
