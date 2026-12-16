@@ -912,28 +912,67 @@ def test_a_failed_deploy_does_not_skip_the_check() -> None:
     assert "conclusion" not in workflow["jobs"]["drift"]["if"]
 
 
+_AZURE_FAILS = "[ok] gcp: matches\n[ok] aws: matches\n[GAP] azure: one region was not reached"
+_AWS_FAILS_TOO = "[ok] gcp: matches\n[DRIFT] aws: another PCR0\n[DRIFT] azure: timed out"
+
+
 @pytest.mark.parametrize(
-    ("passes_on", "status", "checks"), [(1, 0, 1), (3, 0, 3), (4, 0, 4), (9, 1, 4)]
+    ("report", "passes_on", "rollout_ends_after", "status", "checks"),
+    [
+        (_AZURE_FAILS, 1, 0, 0, 1),
+        (_AZURE_FAILS, 3, 0, 0, 3),
+        (_AZURE_FAILS, 4, 0, 0, 4),
+        (_AZURE_FAILS, 99, 0, 1, 4),
+        # During an Azure rollout Azure's own mismatch does not count...
+        (_AZURE_FAILS, 9, 8, 0, 9),
+        # ...and once it has ended, four more do.
+        (_AZURE_FAILS, 99, 8, 1, 12),
+        # Another plane's mismatch, and a checker that reported nothing, count.
+        (_AWS_FAILS_TOO, 99, 99, 1, 4),
+        ("", 99, 99, 1, 4),
+        # GitHub did not say whether a rollout runs.
+        (_AZURE_FAILS, 99, None, 1, 4),
+    ],
 )
 def test_the_workflow_rechecks_before_it_fails(
-    tmp_path: Path, passes_on: int, status: int, checks: int
+    tmp_path: Path,
+    report: str,
+    passes_on: int,
+    rollout_ends_after: int | None,
+    status: int,
+    checks: int,
 ) -> None:
-    """The step itself, run with a stand-in checker and no real waiting."""
+    """The step itself, run with stand-ins for the checker and GitHub and no
+    real waiting."""
     workflow = yaml.safe_load(
         (Path(__file__).resolve().parents[1] / ".github/workflows/trust-drift.yml").read_text()
     )
     job = workflow["jobs"]["drift"]
     (step,) = [s for s in job["steps"] if "verify_trust_measurements.py" in s.get("run", "")]
-    calls, waits = tmp_path / "calls", tmp_path / "waits"
+    calls, waits, asked = tmp_path / "calls", tmp_path / "waits", tmp_path / "asked"
+    (tmp_path / "report").write_text(report + "\n")
     (tmp_path / "uv").write_text(
-        f'#!/bin/sh\necho "$@" >> "{calls}"\n[ "$(wc -l < "{calls}")" -ge {passes_on} ]\n'
+        f'#!/bin/sh\necho "$@" >> "{calls}"\n'
+        f'[ "$(wc -l < "{calls}")" -ge {passes_on} ] || {{ cat "{tmp_path}/report"; exit 1; }}\n'
     )
     (tmp_path / "sleep").write_text(f'#!/bin/sh\necho "$1" >> "{waits}"\n')
-    for stub in ("uv", "sleep"):
+    (tmp_path / "gh").write_text(
+        f'#!/bin/sh\necho "$@" >> "{asked}"\n'
+        + (
+            "exit 1\n"
+            if rollout_ends_after is None
+            else f'[ "$(wc -l < "{calls}")" -le {rollout_ends_after} ] && echo true || echo false\n'
+        )
+    )
+    for stub in ("uv", "sleep", "gh"):
         (tmp_path / stub).chmod(0o755)
     run = subprocess.run(  # noqa: S603
         ["/bin/bash", "-e", "-c", step["run"]],
-        env={"PATH": f"{tmp_path}:/usr/bin:/bin", "CONTROL_PLANE": CONTROL_PLANE},
+        env={
+            "PATH": f"{tmp_path}:/usr/bin:/bin",
+            "CONTROL_PLANE": CONTROL_PLANE,
+            "RUNNER_TEMP": str(tmp_path),
+        },
         capture_output=True,
         text=True,
         check=False,
@@ -944,10 +983,26 @@ def test_the_workflow_rechecks_before_it_fails(
     assert lines == [
         f"run python scripts/verify_trust_measurements.py --strict --control-plane {CONTROL_PLANE}"
     ] * checks
-    waited = sum(int(line) for line in waits.read_text().splitlines()) if waits.exists() else 0
-    assert waited == 600 * (checks - 1)
-    assert waited < job["timeout-minutes"] * 60
+    waited = [int(line) for line in waits.read_text().splitlines()] if waits.exists() else []
+    assert waited == [600] * (checks - 1)
+    assert sum(waited) < job["timeout-minutes"] * 60
     assert ("::warning::" in run.stdout) == (status == 0 and checks > 1)
+    if asked.exists():
+        assert "--repo Lore-Hex/quill-cloud-proxy --workflow rollout-azure-gateway.yml" in (
+            asked.read_text()
+        )
+
+
+def test_the_workflow_reads_the_checkers_own_verdict_lines(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The step tells Azure's mismatch from another plane's by these lines."""
+    record = azure_record()
+    record.pop("regions")
+    argv = ["--control-plane", CONTROL_PLANE, "--strict"]
+    assert drift.main(argv, transport=whole_fleet(azure=record)) == 1
+    marks = [line.split()[:2] for line in capsys.readouterr().out.splitlines() if line[:1] == "["]
+    assert marks == [["[ok]", "gcp:"], ["[ok]", "aws:"], ["[GAP]", "azure:"]]
 
 
 # ---------------------------------------------------------------------------
