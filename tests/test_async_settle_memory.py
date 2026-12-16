@@ -1175,9 +1175,9 @@ def test_write_once_sets_rpc_deadline_to_attempt_not_full_retry_budget(env, ram,
     seen_rpc_deadlines = []
     real_enqueue_outcome = handler.enqueue_outcome
 
-    def capture_deadline(outbox, row, deadline):
+    def capture_deadline(outbox, row, deadline, **kwargs):
         seen_rpc_deadlines.append((storage_gcp_io._SPANNER_RPC_DEADLINE.get(), deadline))
-        return real_enqueue_outcome(outbox, row, deadline)
+        return real_enqueue_outcome(outbox, row, deadline, **kwargs)
 
     monkeypatch.setattr(handler, 'enqueue_outcome', capture_deadline)
     assert call(env, body).status_code == 202

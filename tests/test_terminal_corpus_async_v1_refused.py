@@ -2374,6 +2374,114 @@ _PINNED_DEFERRED_STORAGE_FAULTS: dict[str, tuple[str, tuple[str, ...]]] = {
         "async_settle.AdmissionCache.eligible",
         ("lock double", "0.2s", "nonblocking", "admission_stale"),
     ),
+    "zero_reap_sync_settle_records_once": (
+        "async_settle_handler._apply_with_zero_reap",
+        ("zero reap", "zero cost", "once", "200 refunded"),
+    ),
+    "zero_reap_sync_settle_pending_intent_marks_done": (
+        "async_settle_handler._finish",
+        ("unleased pending", "marks the intent done", "200 refunded"),
+    ),
+    "zero_reap_sync_settle_leased_pending_intent_leaves_pending": (
+        "async_settle_handler._finish",
+        ("leased pending", "leaves the leased intent pending", "200 refunded"),
+    ),
+    "zero_reap_sync_settle_dead_intent_records_and_keeps_dead": (
+        "async_settle_handler._finish",
+        ("dead async-v1", "leaves the dead intent unchanged", "200 refunded"),
+    ),
+    "zero_reap_sync_settle_duplicate_already_recorded": (
+        "settle_outbox_apply._apply_zero_reap_settle",
+        ("finalized_generation_id", "already set", "no new records"),
+    ),
+    "zero_reap_sync_settle_duplicate_after_generation_deleted": (
+        "settle_outbox_apply._apply_zero_reap_settle",
+        ("finalized_generation_id", "deleted", "writes nothing"),
+    ),
+    "zero_reap_sync_settle_conflict_different_payload": (
+        "async_settle_handler._handle",
+        ("different payload hash", "409 conflict"),
+    ),
+    "zero_reap_sync_settle_conflict_abandoned_intent": (
+        "async_settle_handler._finish",
+        ("release_approved", "409 conflict"),
+    ),
+    "zero_reap_sync_settle_conflict_legacy_async_version": (
+        "async_settle_handler._handle",
+        ("async_version=None", "409 conflict"),
+    ),
+    "zero_reap_sync_settle_conflict_raced_pending_insert": (
+        "async_settle_handler._apply_with_zero_reap",
+        ("ZeroReapIntentConflict", "409 conflict"),
+    ),
+    "zero_reap_async_duplicate_reconciles_outstanding": (
+        "async_settle_handler._resolve_duplicate",
+        ("finish_here", "finalized_generation_id", "200 refunded"),
+    ),
+    "zero_reap_async_duplicate_on_excluded_reconciles": (
+        "async_settle_handler._resolve_duplicate",
+        ("tool_cost=True", "reconciles", "200 refunded"),
+    ),
+    "zero_reap_async_duplicate_on_price_error_reconciles": (
+        "async_settle_handler._resolve_duplicate",
+        ("price evaluation disagrees", "reconciles", "200 refunded"),
+    ),
+    "zero_reap_async_duplicate_on_admission_disabled_reconciles": (
+        "async_settle_handler._handle",
+        ("admission disabled", "reconciles", "200 refunded"),
+    ),
+    "zero_reap_async_duplicate_already_recorded": (
+        "async_settle_handler._resolve_duplicate",
+        ("done settle intent", "already set", "writes nothing"),
+    ),
+    "zero_reap_async_fresh_settle_reservation_not_open": (
+        "async_settle_handler._handle",
+        ("sync_required", "reservation_not_open"),
+    ),
+    "zero_reap_sync_done_intent_outstanding_returns_503": (
+        "async_settle_handler._finish",
+        ("done async-v1", "503", "done_row_unreadable"),
+    ),
+    "zero_reap_sync_refund_no_generation": (
+        "settle_outbox_apply._apply_typed",
+        ("refund", "no generation", "200 refunded"),
+    ),
+    "zero_reap_sync_missing_generation_capability_503": (
+        "async_settle_handler._finish",
+        ("_generation_records_enabled", "503", "finish_unconfirmed"),
+    ),
+    "zero_reap_sync_settle_race_loser_rereads_winner": (
+        "settle_outbox_apply._apply_zero_reap_settle",
+        ("typed_record_zero_reap_settle", "rereads the winner", "200 refunded"),
+    ),
+    "zero_reap_sync_competing_zero_reap_after_initial_read": (
+        "async_settle_handler._finish",
+        ("_reconcile_outstanding_zero_reap", "zero cost", "200 refunded"),
+    ),
+    "zero_reap_sync_leased_finalize_race_recovers": (
+        "settle_outbox_apply._apply_leased",
+        ("leased", "_reconcile_zero_reap_after_leased_race", "200 refunded"),
+    ),
+    "zero_reap_sync_leased_undecided_recovers": (
+        "async_settle_handler._finish",
+        ("leased", "undecided", "before resolution", "200 refunded"),
+    ),
+    "zero_reap_sync_leased_undecided_expired_recovers": (
+        "settle_outbox_apply._apply_leased",
+        ("10,801s", "undecided", "expired", "200 refunded"),
+    ),
+    "zero_reap_memory_fresh_accept_does_not_resolve": (
+        "async_settle_memory.MemoryHandoff.accept",
+        ("MemoryHandoff", "202 accepted", "no Spanner writes"),
+    ),
+    "zero_reap_memory_duplicate_does_not_reconcile": (
+        "async_settle_memory.MemoryHandoff.accept",
+        ("MemoryHandoff", "202 duplicate", "reconcile_here=None"),
+    ),
+    "zero_reap_uncertain_sdk_unknown_maps_503": (
+        "async_settle_handler.finish",
+        ("Unknown", "uncertain_store_error_types", "transient_store_error"),
+    ),
 }
 
 

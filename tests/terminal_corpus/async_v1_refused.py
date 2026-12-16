@@ -2882,6 +2882,141 @@ REPLAY_STORAGE_FAULTS: tuple[ReplayStorageFault, ...] = (
         "async_settle.AdmissionCache.eligible",
         "Outbox admission whose lock double rejects timed (0.2s) and nonblocking acquisition fails closed without sleeping and answers 200 admission_stale with no durable intent.",
     ),
+    ReplayStorageFault(
+        "zero_reap_sync_settle_records_once",
+        "async_settle_handler._apply_with_zero_reap",
+        "First synchronous settle with no outbox row after a zero reap records generation, activity, and benchmark at zero cost once and answers 200 refunded.",
+    ),
+    ReplayStorageFault(
+        "zero_reap_sync_settle_pending_intent_marks_done",
+        "async_settle_handler._finish",
+        "Synchronous settle with a matching unleased pending async-v1 settle intent after a zero reap records zero-cost facts once, marks the intent done, and answers 200 refunded.",
+    ),
+    ReplayStorageFault(
+        "zero_reap_sync_settle_leased_pending_intent_leaves_pending",
+        "async_settle_handler._finish",
+        "Synchronous settle with a matching leased pending async-v1 settle intent after a zero reap records zero-cost facts once, leaves the leased intent pending, and answers 200 refunded.",
+    ),
+    ReplayStorageFault(
+        "zero_reap_sync_settle_dead_intent_records_and_keeps_dead",
+        "async_settle_handler._finish",
+        "Synchronous settle with a matching dead async-v1 settle intent after a zero reap records zero-cost facts once, leaves the dead intent unchanged, and answers 200 refunded.",
+    ),
+    ReplayStorageFault(
+        "zero_reap_sync_settle_duplicate_already_recorded",
+        "settle_outbox_apply._apply_zero_reap_settle",
+        "Duplicate synchronous settle after finalized_generation_id is already set on a zero-reaped authorization writes no new records and answers 200 refunded.",
+    ),
+    ReplayStorageFault(
+        "zero_reap_sync_settle_duplicate_after_generation_deleted",
+        "settle_outbox_apply._apply_zero_reap_settle",
+        "Duplicate synchronous settle when finalized_generation_id remains set on a zero-reaped authorization after its generation row is deleted writes nothing and answers 200 refunded.",
+    ),
+    ReplayStorageFault(
+        "zero_reap_sync_settle_conflict_different_payload",
+        "async_settle_handler._handle",
+        "Synchronous settle with a different payload hash against a pending async-v1 settle intent on a zero-reaped authorization returns 409 conflict without recording.",
+    ),
+    ReplayStorageFault(
+        "zero_reap_sync_settle_conflict_abandoned_intent",
+        "async_settle_handler._finish",
+        "Synchronous settle matching an abandoned release_approved async-v1 settle intent on a zero-reaped authorization returns 409 conflict without recording.",
+    ),
+    ReplayStorageFault(
+        "zero_reap_sync_settle_conflict_legacy_async_version",
+        "async_settle_handler._handle",
+        "Synchronous settle against a legacy settle intent with async_version=None on a zero-reaped authorization returns 409 conflict without recording.",
+    ),
+    ReplayStorageFault(
+        "zero_reap_sync_settle_conflict_raced_pending_insert",
+        "async_settle_handler._apply_with_zero_reap",
+        "Synchronous settle on a zero-reaped authorization whose initial outbox lookup misses while a competing commit inserts a conflicting pending async-v1 intent hits ZeroReapIntentConflict and returns 409 conflict.",
+    ),
+    ReplayStorageFault(
+        "zero_reap_async_duplicate_reconciles_outstanding",
+        "async_settle_handler._resolve_duplicate",
+        "Asynchronous outbox duplicate matching an unleased pending async-v1 settle intent while a zero-reaped authorization still lacks finalized_generation_id reconciles via finish_here and answers 200 refunded.",
+    ),
+    ReplayStorageFault(
+        "zero_reap_async_duplicate_on_excluded_reconciles",
+        "async_settle_handler._resolve_duplicate",
+        "Asynchronous outbox duplicate with billing exclusion (tool_cost=True) matching a pending async-v1 settle intent on an outstanding zero reap reconciles and answers 200 refunded.",
+    ),
+    ReplayStorageFault(
+        "zero_reap_async_duplicate_on_price_error_reconciles",
+        "async_settle_handler._resolve_duplicate",
+        "Asynchronous outbox duplicate whose price evaluation disagrees (400) while matching a pending async-v1 settle intent on an outstanding zero reap reconciles and answers 200 refunded.",
+    ),
+    ReplayStorageFault(
+        "zero_reap_async_duplicate_on_admission_disabled_reconciles",
+        "async_settle_handler._handle",
+        "Asynchronous outbox duplicate with admission disabled matching a pending async-v1 settle intent on an outstanding zero reap reconciles and answers 200 refunded.",
+    ),
+    ReplayStorageFault(
+        "zero_reap_async_duplicate_already_recorded",
+        "async_settle_handler._resolve_duplicate",
+        "Asynchronous outbox duplicate matching a done settle intent on a zero-reaped authorization with finalized_generation_id already set writes nothing and answers 200 refunded.",
+    ),
+    ReplayStorageFault(
+        "zero_reap_async_fresh_settle_reservation_not_open",
+        "async_settle_handler._handle",
+        "Fresh asynchronous outbox settle (without MemoryHandoff admission flag) after a zero reap fails reservation admission and answers 200 sync_required reservation_not_open.",
+    ),
+    ReplayStorageFault(
+        "zero_reap_sync_done_intent_outstanding_returns_503",
+        "async_settle_handler._finish",
+        "Synchronous settle matching a done async-v1 settle intent while a zero-reaped authorization still lacks finalized_generation_id returns 503 done_row_unreadable.",
+    ),
+    ReplayStorageFault(
+        "zero_reap_sync_refund_no_generation",
+        "settle_outbox_apply._apply_typed",
+        "Synchronous refund on a zero-reaped authorization writes no generation, activity, or benchmark records and answers 200 refunded.",
+    ),
+    ReplayStorageFault(
+        "zero_reap_sync_missing_generation_capability_503",
+        "async_settle_handler._finish",
+        "Synchronous settle on a zero-reaped authorization when _generation_records_enabled is false fails closed with 503 finish_unconfirmed and leaves finalized_generation_id unset.",
+    ),
+    ReplayStorageFault(
+        "zero_reap_sync_settle_race_loser_rereads_winner",
+        "settle_outbox_apply._apply_zero_reap_settle",
+        "Synchronous settle on a zero-reaped authorization where a worker records finalized_generation_id before the caller executes typed_record_zero_reap_settle loses the guard, rereads the winner, and answers 200 refunded.",
+    ),
+    ReplayStorageFault(
+        "zero_reap_sync_competing_zero_reap_after_initial_read",
+        "async_settle_handler._finish",
+        "Synchronous settle on an open authorization where a worker zero reap commits after the initial authorization read reconciles via _reconcile_outstanding_zero_reap and answers 200 refunded at zero cost.",
+    ),
+    ReplayStorageFault(
+        "zero_reap_sync_leased_finalize_race_recovers",
+        "settle_outbox_apply._apply_leased",
+        "Synchronous settle on an open leased authorization where the front door returns won settle while a competing zero reap settles the row before typed_finalize_leased_result recovers via _reconcile_zero_reap_after_leased_race and answers 200 refunded.",
+    ),
+    ReplayStorageFault(
+        "zero_reap_sync_leased_undecided_recovers",
+        "async_settle_handler._finish",
+        "Synchronous settle on an open leased authorization receiving an undecided front-door answer while a competing zero reap commits checks the authorization before resolution and reconciles to 200 refunded.",
+    ),
+    ReplayStorageFault(
+        "zero_reap_sync_leased_undecided_expired_recovers",
+        "settle_outbox_apply._apply_leased",
+        "Synchronous settle on an aged leased pending intent (10,801s) receiving an undecided front-door answer while a competing zero reap commits reconciles instead of failing as expired and answers 200 refunded.",
+    ),
+    ReplayStorageFault(
+        "zero_reap_memory_fresh_accept_does_not_resolve",
+        "async_settle_memory.MemoryHandoff.accept",
+        "Fresh asynchronous memory-mode settle on a zero-reaped authorization queues in MemoryHandoff with 202 accepted and performs no Spanner writes.",
+    ),
+    ReplayStorageFault(
+        "zero_reap_memory_duplicate_does_not_reconcile",
+        "async_settle_memory.MemoryHandoff.accept",
+        "Duplicate asynchronous memory-mode settle already queued in MemoryHandoff on an outstanding zero reap answers 202 duplicate without reconciling (reconcile_here=None).",
+    ),
+    ReplayStorageFault(
+        "zero_reap_uncertain_sdk_unknown_maps_503",
+        "async_settle_handler.finish",
+        "Synchronous settle encountering google.api_core.exceptions.Unknown (in uncertain_store_error_types) during finish outbox lookup returns 503 transient_store_error.",
+    ),
 )
 
 

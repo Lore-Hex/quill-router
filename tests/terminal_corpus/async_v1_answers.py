@@ -45,7 +45,7 @@ from unittest.mock import NonCallableMock
 
 import httpx
 from fastapi import HTTPException
-from google.api_core.exceptions import ServiceUnavailable
+from google.api_core.exceptions import ServiceUnavailable, Unknown
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import Request
 
@@ -69,8 +69,10 @@ from tests.terminal_corpus._async_v1_test_helpers import (
 )
 from trusted_router import (
     acquisition,
+    async_settle_fence,
     spend_windows,
     stage_d,
+    storage_gcp,
     storage_gcp_async_settle,
     storage_gcp_authorize,
     storage_gcp_counter_dml,
@@ -111,6 +113,7 @@ from trusted_router.routes.internal import gateway as internal_gateway
 from trusted_router.services import async_settle as async_settle_service
 from trusted_router.services import async_settle_handler as handler
 from trusted_router.services import (
+    async_settle_memory,
     fastpath_frontdoor,
     fastpath_settle,
     refill_followups,
@@ -403,6 +406,8 @@ _OUTBOX_ONLY_COLUMNS: tuple[str, ...] = (
     "auto_refill_updated_at", "auto_refill_terminal_at", "queue_shard",
 )
 _MEMORY_INTENT_FIELDS: tuple[str, ...] = _COMMON_INTENT_FIELDS
+# The zero-reap readers change added no writable columns to tr_settle_outbox;
+# unresolved_at is a stored generated column computed by Spanner and the fake.
 _OUTBOX_ROW_COLUMNS: tuple[str, ...] = (*_COMMON_INTENT_FIELDS, *_OUTBOX_ONLY_COLUMNS)
 
 
@@ -509,7 +514,7 @@ def _verify_commit_op_timestamp(
     commit_after: dt.datetime,
     context: tuple[Any, ...],
 ) -> None:
-    if commit.op_kind in ("reap", "typed") and commit.op_now is not None:
+    if commit.op_kind in ("reap", "typed", "zero_reap_settle") and commit.op_now is not None:
         assert type(ts_val) is dt.datetime and ts_val == commit.op_now, (*context, ts_val, commit.op_now)
     elif commit.op_clock_window is not None:
         _assert_utc_datetime_in_window(
@@ -546,7 +551,9 @@ def _verify_outbox_row_clocks(
                 commit.outbox_iso_window[0], commit.outbox_iso_window[1],
                 context=(*ctx, "auto_refill_updated_at"),
             )
-    elif commit.owner == "outbox_mark" or (commit.owner in _FINALIZER_OWNERS and post_row.get("status") == "done"):
+    elif commit.owner == "outbox_mark" or (
+        commit.owner in (_FINALIZER_OWNERS | {"zero_reap_settle"}) and post_row.get("status") == "done"
+    ):
         if commit.done_iso_window is not None and post_row.get("updated_at") is not None:
             _assert_utc_iso_in_window(
                 post_row.get("updated_at"), commit.done_iso_window[0], commit.done_iso_window[1],
@@ -619,7 +626,7 @@ def _verify_retention_timestamps(
             assert not touches_ret, (case_id, "unrecognized transaction wrote target retention rows", commit.seq)
         if not commit.independent and commit.owner is not None:
             is_unrelated = _is_unrelated_commit(commit, resolved_scope)
-            if commit.op_kind in ("typed", "reap") and commit.op_now is not None and commit.op_clock_window is not None:
+            if commit.op_kind in ("typed", "reap", "zero_reap_settle") and commit.op_now is not None and commit.op_clock_window is not None:
                 _assert_utc_datetime_in_window(
                     commit.op_now, commit.op_clock_window[0], commit.op_clock_window[1],
                     context=(case_id, f"{commit.op_kind}_finalize", "now"),
@@ -693,9 +700,24 @@ def _verify_retention_timestamps(
                         if type(pre_rid) is str and pre_rid and _strict_same(pre_rid, post_r.get("reservation_id")):
                             defer_res.add(pre_rid)
             elif commit.owner in _HANDLER_ENQUEUE_OWNERS:
+                admit_ok = (
+                    {
+                        aid
+                        for aid, settled, has_zr, has_gid in commit.zero_reap_admit_auth_states
+                        if settled and has_zr and not has_gid
+                    }
+                    if commit.admit_zero_reap and commit.call_actor == "worker"
+                    else set()
+                )
                 for ob_k, post_r in commit.outbox_post.items():
                     if ob_k not in commit.outbox_pre and post_r.get("status") in _OUTBOX_GUARD_STATUSES:
                         defer_auths.add(ob_k[0])
+                        if ob_k[1] == "settle" and ob_k[0] in admit_ok:
+                            post_rid = post_r.get("reservation_id")
+                            if type(post_rid) is str and post_rid:
+                                pre_res_row = commit.res_pre.get(post_rid)
+                                if pre_res_row is None or pre_res_row.get("authorization_id") == ob_k[0]:
+                                    defer_res.add(post_rid)
             elif commit.owner == "outbox_enqueue":
                 for ob_k, post_r in commit.outbox_post.items():
                     pre_r = commit.outbox_pre.get(ob_k)
@@ -732,7 +754,7 @@ def _verify_retention_timestamps(
                             can_clear = done_guarded or (row_id in (defer_res if label == "reservation" else defer_auths))
                         elif commit.owner in _RETENTION_DEFER_OUTBOX_OWNERS:
                             can_clear = row_id in (defer_res if label == "reservation" else defer_auths)
-                        elif commit.owner == "leased_finalize":
+                        elif commit.owner in ("leased_finalize", "zero_reap_settle"):
                             can_clear = done_guarded
                         elif commit.owner == "typed_finalize":
                             can_clear = done_guarded if commit.done_outbox else guarded_after
@@ -1443,6 +1465,20 @@ _CREDIT_HANDLED_COLS: frozenset[str] = frozenset({
 _AUTH_IMMUTABLE_COLS: frozenset[str] = frozenset({
     "authorization_id", "workspace_id", "key_hash", "reservation_id", "gateway_request_id",
 })
+# In the readers-only zero-reap release, no owned Python writer stamps zero_reap_at
+# or mutates lease_id, and only zero_reap_settle writes typed finalized_generation_id.
+_AUTH_TYPED_IMMUTABLE_COLS: frozenset[str] = frozenset({"zero_reap_at", "lease_id"})
+_AUTH_ZERO_REAP_TYPED_COLS: frozenset[str] = frozenset({
+    "payload", "finalized_generation_id", "gateway_request_id",
+})
+_AUTH_ZERO_REAP_PAYLOAD_KEYS: frozenset[str] = frozenset({
+    "finalized_generation_id", "finalized_model_id", "finalized_provider", "finalized_region",
+    "finalized_input_tokens", "finalized_output_tokens", "finalized_reasoning_tokens",
+    "finalized_cached_input_tokens", "gateway_request_id",
+})
+_ZERO_REAP_COST_KEYS: tuple[str, ...] = (
+    "total_cost_microdollars", "app_markup_microdollars", "custom_model_markup_microdollars",
+)
 _LEGACY_AUTH_IMMUTABLE_KEYS: frozenset[str] = frozenset({
     "id", "workspace_id", "key_hash", "credit_reservation_id", "gateway_request_id",
 })
@@ -1491,6 +1527,27 @@ def _extract_authorization_row(
     ):
         assert col_name in auth_row, (auth_id, col_name)
         assert _strict_same(auth_row[col_name], payload.get(payload_key)), (auth_id, col_name, auth_row[col_name], payload.get(payload_key))
+    assert "zero_reap_at" not in payload, (auth_id, "zero_reap_at must stay typed-only and absent from payload")
+    lease_id = auth_row.get("lease_id")
+    if lease_id is not None:
+        assert type(lease_id) is str and 1 <= len(lease_id) <= 32, (auth_id, "invalid lease_id", lease_id)
+    zero_reap_at = auth_row.get("zero_reap_at")
+    if zero_reap_at is not None:
+        _assert_utc_datetime(zero_reap_at, context=(auth_id, "zero_reap_at"))
+        assert auth_row.get("settled") is True, (auth_id, "zero_reap_at set on unsettled authorization", zero_reap_at)
+    typed_gid = auth_row.get("finalized_generation_id")
+    if typed_gid is not None:
+        assert type(typed_gid) is str and 1 <= len(typed_gid) <= 128, (
+            auth_id, "invalid typed finalized_generation_id", typed_gid,
+        )
+        assert auth_row.get("settled") is True, (
+            auth_id, "typed finalized_generation_id set on unsettled authorization", typed_gid,
+        )
+        if payload.get("finalized_generation_id") is not None:
+            assert _strict_same(typed_gid, payload["finalized_generation_id"]), (
+                auth_id, "finalized_generation_id column disagrees with payload",
+                typed_gid, payload["finalized_generation_id"],
+            )
     # Async-v1 wire omits gateway_request_id; settlement must preserve the authorization's stored value.
     if expected_gateway_request_id is not _MISSING:
         assert _strict_same(auth_row["gateway_request_id"], expected_gateway_request_id), (
@@ -1499,7 +1556,12 @@ def _extract_authorization_row(
         assert _strict_same(payload.get("gateway_request_id"), expected_gateway_request_id), (
             auth_id, "gateway_request_id payload changed", expected_gateway_request_id, payload.get("gateway_request_id"),
         )
-    return {**payload, "terminal_at_set": auth_row.get("terminal_at") is not None}
+    out = {**payload, "terminal_at_set": auth_row.get("terminal_at") is not None}
+    if zero_reap_at is not None:
+        out["zero_reap_at"] = zero_reap_at.isoformat().replace("+00:00", "Z")
+    if typed_gid is not None and "finalized_generation_id" not in out:
+        out["finalized_generation_id"] = typed_gid
+    return out
 
 
 def _extract_authorization(
@@ -3078,6 +3140,261 @@ def _row_dict_same(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
     return set(left) == set(right) and all(_strict_same(left[k], right[k]) for k in left)
 
 
+def _verify_zero_reap_auth_update(
+    auth_id: str,
+    pre_a: Mapping[str, Any] | None,
+    post_a: Mapping[str, Any],
+    *,
+    done_outbox: Mapping[tuple[str, str], Any],
+    ctx: tuple[Any, ...],
+) -> None:
+    """Verify the single allowed tr_gateway_authorization transition for zero_reap_settle."""
+    _extract_authorization_row(auth_id, post_a)
+    assert pre_a is not None, (*ctx, auth_id, "zero_reap_settle inserted authorization instead of updating")
+    assert pre_a.get("settled") is True and post_a.get("settled") is True, (
+        *ctx, auth_id, "zero_reap_settle requires settled=True", pre_a.get("settled"), post_a.get("settled"),
+    )
+    pre_zr = pre_a.get("zero_reap_at")
+    post_zr = post_a.get("zero_reap_at")
+    assert pre_zr is not None, (*ctx, auth_id, "zero_reap_settle updated authorization without zero_reap_at")
+    assert _strict_same(pre_zr, post_zr), (*ctx, auth_id, "zero_reap_settle changed zero_reap_at", pre_zr, post_zr)
+    assert pre_a.get("finalized_generation_id") is None, (
+        *ctx, auth_id, "zero_reap_settle overwrote typed finalized_generation_id", pre_a.get("finalized_generation_id"),
+    )
+    expected_gid = storage_models.generation_id_for_authorization(auth_id)
+    assert _strict_same(post_a.get("finalized_generation_id"), expected_gid), (
+        *ctx, auth_id, "zero_reap_settle finalized_generation_id mismatch",
+        expected_gid, post_a.get("finalized_generation_id"),
+    )
+    allowed_cols = _AUTH_ZERO_REAP_TYPED_COLS | (
+        frozenset({"terminal_at"}) if (auth_id, "settle") in done_outbox else frozenset()
+    )
+    _assert_only_allowed_row_changes(pre_a, post_a, allowed_cols, context=(*ctx, "authorization", auth_id))
+    pre_grid = pre_a.get("gateway_request_id")
+    post_grid = post_a.get("gateway_request_id")
+    if not _strict_same(pre_grid, post_grid):
+        assert pre_grid is None, (*ctx, auth_id, "zero_reap_settle overwrote gateway_request_id", pre_grid, post_grid)
+        assert type(post_grid) is str and len(post_grid) <= 37, (
+            *ctx, auth_id, "zero_reap_settle invalid gateway_request_id", post_grid,
+        )
+    pre_raw = pre_a.get("payload")
+    assert type(pre_raw) is str, (*ctx, auth_id, "pre authorization payload must be str", type(pre_raw))
+    pre_p = json.loads(pre_raw)
+    post_p = json.loads(post_a["payload"])
+    assert isinstance(pre_p, dict) and isinstance(post_p, dict), (*ctx, auth_id, "authorization payload must be dict")
+    assert "zero_reap_at" not in post_p, (*ctx, auth_id, "zero_reap_at leaked into payload")
+    assert pre_p.get("finalized_generation_id") is None, (
+        *ctx, auth_id, "zero_reap_settle overwrote payload finalized_generation_id",
+        pre_p.get("finalized_generation_id"),
+    )
+    assert _strict_same(post_p.get("finalized_generation_id"), expected_gid), (
+        *ctx, auth_id, "zero_reap_settle payload finalized_generation_id mismatch",
+        expected_gid, post_p.get("finalized_generation_id"),
+    )
+    for key in sorted((set(pre_p) | set(post_p)) - _AUTH_ZERO_REAP_PAYLOAD_KEYS):
+        assert (key in pre_p) == (key in post_p) and _strict_same(pre_p.get(key), post_p.get(key)), (
+            *ctx, auth_id, "zero_reap_settle changed immutable payload key", key, pre_p.get(key), post_p.get(key),
+        )
+
+
+def _verify_zero_reap_settle_commits(
+    commits: Sequence[_ObservedCommit],
+    *,
+    case_id: str,
+    pre_gen_ids: frozenset[str] = frozenset(),
+    pre_zero_reap_auth_ids: frozenset[str] = frozenset(),
+    pre_outbox_rows: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
+    target_auth_id: str | None = None,
+    response_status: int | None = None,
+) -> frozenset[str]:
+    """Verify zero-reap column ownership, zero-cost record writes, and once-only semantics across commits."""
+    recorded_auths: set[str] = set()
+    written_gen_ids: set[str] = set(pre_gen_ids)
+    known_zero_reap: set[str] = set(pre_zero_reap_auth_ids)
+    for commit in commits:
+        if commit.independent:
+            for aid_k, post_a in commit.auth_post.items():
+                if post_a.get("settled") is True and post_a.get("zero_reap_at") is not None:
+                    known_zero_reap.add(aid_k)
+            written_gen_ids.update(commit.gen_rows)
+            continue
+        ctx = (case_id, commit.owner, commit.seq)
+        if commit.owner == "zero_reap_settle":
+            assert not commit.transitions, (*ctx, "zero_reap_settle settled a reservation", commit.transitions)
+            assert not commit.unsettled_rows, (*ctx, "zero_reap_settle unsettled a reservation", commit.unsettled_rows)
+            assert not (
+                commit.credit_pre or commit.credit_post or commit.credit_workspaces
+                or commit.credit_updated_at_written or commit.credit_extra_changed
+                or commit.payment_claims_pre or commit.payment_claims_post
+                or commit.trust_workspaces or commit.trust_nonclaim_writes
+                or commit.ws_entity_written or commit.ws_updated_at_written
+                or commit.release_credit_calls
+            ), (*ctx, "zero_reap_settle wrote credit, trust, or workspace state")
+            assert not (
+                commit.key_pre or commit.key_post or commit.key_meta_pre
+                or commit.key_meta_post or commit.key_hashes
+            ), (*ctx, "zero_reap_settle wrote key usage state")
+            assert not (
+                commit.payout_ops or commit.movement_pre or commit.movement_post
+                or commit.earnings_pre or commit.earnings_post or commit.earnings_updated_at_written
+            ), (*ctx, "zero_reap_settle wrote payout or earnings state")
+            assert not (
+                commit.entity_keys or commit.entity_pre or commit.entity_post
+                or commit.entity_updated_at_written or commit.other_writes
+            ), (*ctx, "zero_reap_settle wrote entity or uncaptured table", commit.entity_keys, commit.other_writes)
+            has_write = bool(
+                commit.auth_pre or commit.auth_post or commit.auth_written
+                or commit.res_pre or commit.res_post or commit.res_written
+                or commit.outbox_pre or commit.outbox_post or commit.outbox_written
+                or commit.gen_rows or commit.gen_written
+                or commit.activity_inserts or commit.benchmark_inserts
+            )
+            if not has_write:
+                continue
+            assert commit.call_actor in _VALID_BOOKING_ACTORS, (
+                *ctx, "zero-reap settle committed outside request or worker context", commit.call_actor,
+            )
+            assert not (set(commit.auth_pre) - set(commit.auth_post)), (*ctx, "zero_reap_settle deleted authorization")
+            assert len(commit.auth_post) == 1, (
+                *ctx, "zero_reap_settle must update exactly one authorization", sorted(commit.auth_post),
+            )
+            aid = next(iter(commit.auth_post))
+            assert aid not in recorded_auths, (*ctx, aid, "zero_reap_settle recorded authorization more than once")
+            recorded_auths.add(aid)
+            _verify_zero_reap_auth_update(
+                aid, commit.auth_pre.get(aid), commit.auth_post[aid], done_outbox=commit.done_outbox, ctx=ctx,
+            )
+            expected_gid = storage_models.generation_id_for_authorization(aid)
+            assert set(commit.gen_rows) == {expected_gid}, (
+                *ctx, aid, "zero_reap_settle must insert exactly one generation", expected_gid, sorted(commit.gen_rows),
+            )
+            assert expected_gid not in written_gen_ids, (
+                *ctx, aid, "zero_reap_settle rewrote existing generation", expected_gid,
+            )
+            written_gen_ids.add(expected_gid)
+            gen_row = commit.gen_rows[expected_gid]
+            extra_g = sorted(set(gen_row) - _GENERATION_KNOWN_COLS)
+            assert not extra_g, (*ctx, "generation", expected_gid, "unexpected columns", extra_g)
+            gen_payload, _ = _extract_generation_row(expected_gid, gen_row)
+            for ck in _ZERO_REAP_COST_KEYS:
+                assert type(gen_payload.get(ck)) is int and gen_payload[ck] == 0, (
+                    *ctx, aid, "generation", ck, gen_payload.get(ck),
+                )
+            assert len(commit.activity_inserts) == 1, (
+                *ctx, aid, "zero_reap_settle must insert exactly one activity event", len(commit.activity_inserts),
+            )
+            act = commit.activity_inserts[0]
+            assert act.get("event_id") == expected_gid and act.get("event_kind") == "activity", (
+                *ctx, aid, "activity event mismatch", expected_gid, act.get("event_id"), act.get("event_kind"),
+            )
+            act_p = json.loads(act["payload"]) if type(act.get("payload")) is str else None
+            assert isinstance(act_p, dict), (*ctx, aid, "activity payload must be JSON object")
+            for ck in _ZERO_REAP_COST_KEYS:
+                assert type(act_p.get(ck)) is int and act_p[ck] == 0, (
+                    *ctx, aid, "activity", ck, act_p.get(ck),
+                )
+            assert len(commit.benchmark_inserts) <= 1, (
+                *ctx, aid, "zero_reap_settle inserted multiple benchmark events", len(commit.benchmark_inserts),
+            )
+            if commit.benchmark_inserts:
+                bench = commit.benchmark_inserts[0]
+                exp_bid = _benchmark_id_for_generation(expected_gid)
+                assert bench.get("event_id") == exp_bid, (
+                    *ctx, aid, "benchmark event mismatch", exp_bid, bench.get("event_id"),
+                )
+                bench_p = json.loads(bench["payload"]) if type(bench.get("payload")) is str else None
+                assert isinstance(bench_p, dict), (*ctx, aid, "benchmark payload must be JSON object")
+                assert type(bench_p.get("total_cost_microdollars")) is int and bench_p["total_cost_microdollars"] == 0, (
+                    *ctx, aid, "benchmark", bench_p.get("total_cost_microdollars"),
+                )
+            for ob_k in sorted(set(commit.outbox_pre) | set(commit.outbox_post)):
+                pre_ob = commit.outbox_pre.get(ob_k)
+                post_ob = commit.outbox_post.get(ob_k)
+                assert ob_k == (aid, "settle"), (*ctx, aid, "zero_reap_settle wrote unexpected outbox row", ob_k)
+                assert pre_ob is not None and post_ob is not None, (
+                    *ctx, aid, "zero_reap_settle must only update existing settle outbox row", ob_k,
+                )
+                assert pre_ob.get("status") == "pending", (
+                    *ctx, aid, "zero_reap_settle marked non-pending outbox row", pre_ob.get("status"),
+                )
+                assert pre_ob.get("lease_owner") is None, (
+                    *ctx, aid, "zero_reap_settle marked leased outbox row", pre_ob.get("lease_owner"),
+                )
+                assert post_ob.get("status") == "done", (
+                    *ctx, aid, "zero_reap_settle outbox row must transition to done", post_ob.get("status"),
+                )
+                _assert_only_allowed_row_changes(pre_ob, post_ob, _OUTBOX_DONE_COLS, context=(*ctx, "outbox", ob_k))
+                exp_att = int(pre_ob.get("attempts") or 0) + 1
+                assert type(post_ob.get("attempts")) is int and post_ob["attempts"] == exp_att, (
+                    *ctx, aid, "outbox attempts mismatch", exp_att, post_ob.get("attempts"),
+                )
+                assert (
+                    post_ob.get("settle_body") is None
+                    and post_ob.get("last_error") is None
+                    and post_ob.get("next_attempt_at") is None
+                ), (*ctx, aid, "outbox done cleanup mismatch", post_ob)
+            for r_k in sorted(set(commit.res_pre) | set(commit.res_post)):
+                pre_r = commit.res_pre.get(r_k)
+                post_r = commit.res_post.get(r_k)
+                assert pre_r is not None and post_r is not None, (
+                    *ctx, aid, "zero_reap_settle inserted or deleted reservation", r_k,
+                )
+                _assert_only_allowed_row_changes(
+                    pre_r, post_r, frozenset({"terminal_at"}), context=(*ctx, "reservation", r_k),
+                )
+                assert pre_r.get("authorization_id") == aid and (aid, "settle") in commit.done_outbox, (
+                    *ctx, aid, "zero_reap_settle touched reservation without marking settle intent done",
+                    r_k, pre_r.get("authorization_id"),
+                )
+            known_zero_reap.add(aid)
+            continue
+        if commit.owner is not None:
+            for aid_k, post_a in sorted(commit.auth_post.items()):
+                pre_a = commit.auth_pre.get(aid_k)
+                for col in sorted(_AUTH_TYPED_IMMUTABLE_COLS | {"finalized_generation_id"}):
+                    pre_v = pre_a.get(col) if pre_a is not None else None
+                    assert _strict_same(pre_v, post_a.get(col)), (
+                        *ctx, "authorization", aid_k, col, "unexpected typed column write", pre_v, post_a.get(col),
+                    )
+            if known_zero_reap:
+                known_zr_gids = {storage_models.generation_id_for_authorization(a): a for a in known_zero_reap}
+                known_zr_bids = {_benchmark_id_for_generation(g): a for g, a in known_zr_gids.items()}
+                for gid in sorted(commit.gen_rows):
+                    assert gid not in known_zr_gids, (
+                        *ctx, "non-zero-reap owner wrote generation for zero-reaped authorization",
+                        known_zr_gids[gid], gid,
+                    )
+                for act in commit.activity_inserts:
+                    act_id = act.get("event_id")
+                    assert act_id not in known_zr_gids, (
+                        *ctx, "non-zero-reap owner wrote activity for zero-reaped authorization",
+                        known_zr_gids[str(act_id)], act_id,
+                    )
+                for bench in commit.benchmark_inserts:
+                    bench_id = bench.get("event_id")
+                    assert bench_id not in known_zr_bids, (
+                        *ctx, "non-zero-reap owner wrote benchmark for zero-reaped authorization",
+                        known_zr_bids[str(bench_id)], bench_id,
+                    )
+        for aid_k, post_a in commit.auth_post.items():
+            if post_a.get("settled") is True and post_a.get("zero_reap_at") is not None:
+                known_zero_reap.add(aid_k)
+        written_gen_ids.update(commit.gen_rows)
+    if target_auth_id is not None:
+        if response_status == 409:
+            assert target_auth_id not in recorded_auths, (
+                case_id, "conflicting 409 response also recorded zero-reap settle", target_auth_id,
+            )
+        if (
+            pre_outbox_rows is not None
+            and (pre_outbox_rows.get((target_auth_id, "settle")) or {}).get("status") == "release_approved"
+        ):
+            assert target_auth_id not in recorded_auths, (
+                case_id, "abandoned release_approved intent was recorded by zero-reap settle", target_auth_id,
+            )
+    return frozenset(recorded_auths)
+
+
 def _verify_auth_res_transitions(
     commits: Sequence[_ObservedCommit],
     *,
@@ -3120,11 +3437,22 @@ def _verify_auth_res_transitions(
                                 assert col in post_a and _strict_same(pre_a[col], post_a[col]), (
                                     case_id, "authorization", commit.owner, col, pre_a[col], post_a.get(col),
                                 )
+                        for col in sorted(_AUTH_TYPED_IMMUTABLE_COLS | {"finalized_generation_id"}):
+                            assert _strict_same(pre_a.get(col), post_a.get(col)), (
+                                case_id, "authorization", commit.owner, col, pre_a.get(col), post_a.get(col),
+                            )
+                    elif commit.owner == "zero_reap_settle":
+                        _verify_zero_reap_auth_update(
+                            auth_id, pre_a, post_a, done_outbox=commit.done_outbox,
+                            ctx=(case_id, commit.owner, commit.seq),
+                        )
                     else:
                         _assert_only_allowed_row_changes(
                             pre_a, post_a, frozenset({"terminal_at"}),
                             context=(case_id, "authorization", commit.owner, commit.seq),
                         )
+                elif commit.owner == "zero_reap_settle":
+                    raise AssertionError((case_id, "authorization", "zero_reap_settle inserted authorization", commit.seq))
             tracked_auth = dict(post_a) if post_a is not None else _MISSING
         if touches_res and res_id is not None:
             pre_r = commit.res_pre.get(res_id)
@@ -3152,6 +3480,15 @@ def _verify_auth_res_transitions(
                             pre_r, post_r, frozenset({"terminal_at"}),
                             context=(case_id, "reservation", commit.owner, commit.seq),
                         )
+                        if commit.owner == "zero_reap_settle" and not _strict_same(
+                            pre_r.get("terminal_at"), post_r.get("terminal_at"),
+                        ):
+                            assert (pre_r.get("authorization_id"), "settle") in commit.done_outbox, (
+                                case_id, "reservation", "zero_reap_settle changed terminal_at without done settle intent",
+                                commit.seq,
+                            )
+                elif commit.owner == "zero_reap_settle":
+                    raise AssertionError((case_id, "reservation", "zero_reap_settle inserted reservation", commit.seq))
             tracked_res = dict(post_r) if post_r is not None else _MISSING
     if auth_id is not None and tracked_auth is not _MISSING and hasattr(db, "gateway_authorizations"):
         cur_a = db.gateway_authorizations.get(auth_id)
@@ -3206,22 +3543,71 @@ def _verify_outbox_row_transition(
         )
     elif commit.owner == "outbox_mark":
         assert pre_row.get("status") == "pending", (*ctx, "non-pending row marked", pre_row.get("status"))
+        pre_attempts = int(pre_row.get("attempts") or 0)
+        post_attempts = post_row.get("attempts")
         if post_row.get("status") == "done":
             _assert_only_allowed_row_changes(pre_row, post_row, _OUTBOX_DONE_COLS, context=ctx)
-            expected_attempts = int(pre_row.get("attempts") or 0) + 1
-            assert post_row.get("attempts") == expected_attempts, (
-                *ctx, "attempts mismatch", expected_attempts, post_row.get("attempts"),
+            if commit.mark_flags is not None:
+                done_flag, guard_zr, _has_exp = commit.mark_flags
+                if not done_flag:
+                    assert guard_zr, (*ctx, "outbox_mark transitioned to done with done=False and guard_zero_reap=False")
+                    auth_state = next((s for s in commit.mark_zero_reap_auth_states if s[0] == ob_k[0]), None)
+                    assert (
+                        auth_state is not None
+                        and auth_state[1]
+                        and auth_state[2]
+                        and (ob_k[1] == "refund" or auth_state[3])
+                    ), (
+                        *ctx,
+                        "guard_zero_reap marked done without settled zero-reap refund or recorded generation",
+                        ob_k,
+                        auth_state,
+                    )
+            expected_attempts = pre_attempts + 1
+            assert post_attempts == expected_attempts, (
+                *ctx, "attempts mismatch", expected_attempts, post_attempts,
             )
         else:
             _assert_only_allowed_row_changes(
                 pre_row, post_row, _OUTBOX_DONE_COLS - {"settle_body"}, context=ctx,
             )
+            if commit.mark_flags is not None:
+                done_flag, guard_zr, has_exp = commit.mark_flags
+                assert not done_flag, (*ctx, "outbox_mark with done=True left non-done status", post_row.get("status"))
+                if post_row.get("status") == "pending" and post_attempts == pre_attempts:
+                    assert guard_zr or has_exp, (
+                        *ctx, "outbox_mark preserved attempts without guard_zero_reap or expected_intent_inputs",
+                        pre_attempts, post_attempts,
+                    )
+                    assert post_row.get("lease_owner") is None and post_row.get("leased_until") is None, (
+                        *ctx, "outbox_mark preserved attempts without clearing lease",
+                    )
+                    if post_row.get("last_error") == "zero-reap reconciliation pending":
+                        assert guard_zr, (*ctx, "zero-reap pending note written without guard_zero_reap")
+                        auth_state = next((s for s in commit.mark_zero_reap_auth_states if s[0] == ob_k[0]), None)
+                        assert (
+                            auth_state is not None
+                            and auth_state[1]
+                            and auth_state[2]
+                            and not auth_state[3]
+                            and ob_k[1] == "settle"
+                        ), (
+                            *ctx, "guard_zero_reap deferred without unrecorded zero-reap settle", ob_k, auth_state,
+                        )
+                else:
+                    assert post_attempts == pre_attempts + 1, (
+                        *ctx, "attempts mismatch", pre_attempts + 1, post_attempts,
+                    )
     elif commit.owner in ("outbox_claim_refill", "outbox_resolve_refill"):
         _assert_only_allowed_row_changes(
             pre_row, post_row, _AUTO_REFILL_OUTBOX_COLS | {"updated_at"}, context=ctx,
         )
-    elif commit.owner in _FINALIZER_OWNERS and post_row.get("status") == "done":
+    elif commit.owner in (_FINALIZER_OWNERS | {"zero_reap_settle"}) and post_row.get("status") == "done":
         _assert_only_allowed_row_changes(pre_row, post_row, _OUTBOX_DONE_COLS, context=ctx)
+        if commit.owner == "zero_reap_settle":
+            assert ob_k[1] == "settle" and pre_row.get("status") == "pending" and pre_row.get("lease_owner") is None, (
+                *ctx, "zero_reap_settle may only mark an unleased pending settle row done", ob_k, pre_row,
+            )
     elif commit.owner == "outbox_enqueue":
         assert pre_row.get("status") == "pending" and post_row.get("status") == "pending", (
             *ctx, "non-pending row refreshed", pre_row.get("status"), post_row.get("status"),
@@ -3674,7 +4060,9 @@ _USER_MODEL_SLOT_RELEASE_OWNER = "user_model_slot_release"
 _HANDLER_ENQUEUE_TAGS: frozenset[str] = frozenset({"tr_async_settle_enqueue", "tr_async_refund_enqueue"})
 _HANDLER_ENQUEUE_OWNERS: frozenset[str] = _HANDLER_ENQUEUE_TAGS | {"async_settle_enqueue"}
 _RETENTION_DEFER_OUTBOX_OWNERS: frozenset[str] = frozenset({"outbox_enqueue", "outbox_park"}) | _HANDLER_ENQUEUE_OWNERS
-_RETENTION_DONE_OUTBOX_OWNERS: frozenset[str] = frozenset({"outbox_mark", "typed_finalize", "leased_finalize"})
+_RETENTION_DONE_OUTBOX_OWNERS: frozenset[str] = frozenset({
+    "outbox_mark", "typed_finalize", "leased_finalize", "zero_reap_settle",
+})
 _RETENTION_OP_CLOCK_ARM_OWNERS: frozenset[str] = frozenset({"typed_finalize", "reap_finalize", "settle_atomic"})
 _RETENTION_RES_ID_MUTABLE_OWNERS: frozenset[str] = frozenset({"outbox_enqueue"})
 _OUTBOX_INSERT_OWNERS: frozenset[str] = _HANDLER_ENQUEUE_OWNERS | frozenset({"outbox_enqueue", "typed_finalize"})
@@ -3688,6 +4076,7 @@ _OWNER_TO_OP_KIND: dict[str, str] = {
     "reap_finalize": "reap",
     "settle_atomic": "settle",
     "repair_delivery": "repair",
+    "zero_reap_settle": "zero_reap_settle",
 }
 _VALID_BOOKING_ACTORS: frozenset[str] = frozenset({"request", "worker"})
 _VALID_SETTLE_OUTCOMES: frozenset[str] = frozenset(
@@ -3695,13 +4084,17 @@ _VALID_SETTLE_OUTCOMES: frozenset[str] = frozenset(
     if name.isupper() and type(val) is str
 )
 # Production modules remain unchanged under the corpus-only boundary, so real
-# worker entry points (including drain leased reconciliation) are wrapped on
-# their module attributes while observing. `_record_handle_call` does not bind
-# a blanket "request" actor across `handler.handle`; instead, a booking with no
-# explicit actor is attributed to "request" only when reached directly from the
-# installed handler's unbroken synchronous finish chain on an unclaimed row.
-# Any other unwrapped or pre-bound call without an explicit actor fails loudly,
-# and the shared apply boundary rejects claimed worker rows outside "worker".
+# worker entry points (including drain leased reconciliation, reaper, and
+# memory-handoff flushing) are wrapped on their module attributes while
+# observing. `_record_handle_call` does not bind a blanket "request" actor
+# across `handler.handle`; instead, a booking or zero-reap record with no
+# explicit actor is attributed to "request" when reached from `handler.handle`
+# (the request entry point) through `apply_frozen_settle` across the production
+# handler, fence, apply, and finalizer modules on an unclaimed matching row.
+# New internal helpers inserted between the entry point and finalizer need no
+# allowlist edit, while hooks or external frames must enter through a matching
+# call site and unwrapped/pre-bound worker calls without an explicit actor
+# still fail loudly.
 _WORKER_ENTRY_POINTS: tuple[tuple[Any, str], ...] = (
     (settle_outbox_worker, "_apply_claimed"),
     (settle_outbox_worker, "_apply_slot"),
@@ -3762,25 +4155,30 @@ def _resolved_filename(filename: str) -> str | None:
 
 
 @functools.lru_cache(maxsize=16)
-def _file_call_lines(resolved_path: str) -> dict[str, frozenset[int]]:
+def _file_call_targets(resolved_path: str) -> dict[str, dict[str | None, frozenset[int]]]:
     try:
         source = Path(resolved_path).read_text(encoding="utf-8")
         tree = ast.parse(source, filename=resolved_path)
     except (OSError, SyntaxError):
         return {}
-    grouped: dict[str, set[int]] = {}
+    grouped: dict[str, dict[str | None, set[int]]] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             callee = node.func
             if isinstance(callee, ast.Name):
+                recv_name: str | None = None
                 name = callee.id
-            elif isinstance(callee, ast.Attribute):
+            elif isinstance(callee, ast.Attribute) and isinstance(callee.value, ast.Name):
+                recv_name = callee.value.id
                 name = callee.attr
             else:
                 continue
             end_line = node.end_lineno if node.end_lineno is not None else node.lineno
-            grouped.setdefault(name, set()).update(range(node.lineno, end_line + 1))
-    return {name: frozenset(lines) for name, lines in grouped.items()}
+            grouped.setdefault(name, {}).setdefault(recv_name, set()).update(range(node.lineno, end_line + 1))
+    return {
+        name: {recv: frozenset(lines) for recv, lines in recv_map.items()}
+        for name, recv_map in grouped.items()
+    }
 
 
 def _matches_bound_callee(callable_obj: Any, arg0: Any, expected: Any) -> bool:
@@ -3843,15 +4241,19 @@ def _matches_frame_target(
 
 
 class _CallSiteMonitor:
-    """Track active runtime calls in listed production frames via sys.monitoring."""
+    """Track active runtime calls in watched production frames via sys.monitoring."""
 
     def __init__(
         self,
-        specs: Mapping[tuple[str | None, str], tuple[tuple[str | None, str], ...]],
-        base_codes: Iterable[CodeType],
+        *,
+        watched_files: Iterable[str],
+        watched_pairs: Iterable[tuple[str | None, str]],
+        watched_prefixes: Iterable[tuple[str, tuple[str, ...]]] = (),
+        base_codes: Iterable[CodeType] = (),
     ) -> None:
-        self._specs = dict(specs)
-        self._names = frozenset(name for _path, name in specs)
+        self._watched_files = frozenset(watched_files)
+        self._watched_pairs = frozenset(watched_pairs)
+        self._watched_prefixes = tuple(watched_prefixes)
         self._base_codes = tuple(base_codes)
         self._lock = threading.Lock()
         self._tls = threading.local()
@@ -3860,12 +4262,22 @@ class _CallSiteMonitor:
         self._generation = 0
         self._tracked: weakref.WeakSet[CodeType] = weakref.WeakSet()
 
-    def _thread_calls(self) -> dict[int, tuple[CodeType, frozenset[str]]]:
+    def _should_watch(self, code: CodeType) -> bool:
+        resolved = _resolved_filename(code.co_filename)
+        if resolved is None:
+            return False
+        if resolved in self._watched_files:
+            return True
+        if (resolved, code.co_name) in self._watched_pairs:
+            return True
+        return any(resolved == path and code.co_name.startswith(prefixes) for path, prefixes in self._watched_prefixes)
+
+    def _thread_calls(self) -> dict[int, tuple[CodeType, Any, Any]]:
         gen = self._generation
         if getattr(self._tls, "gen", -1) != gen:
             self._tls.gen = gen
             self._tls.calls = {}
-        calls: dict[int, tuple[CodeType, frozenset[str]]] = self._tls.calls
+        calls: dict[int, tuple[CodeType, Any, Any]] = self._tls.calls
         return calls
 
     def _enable_code_locked(self, code: CodeType) -> None:
@@ -3878,11 +4290,9 @@ class _CallSiteMonitor:
         self._tracked.add(code)
 
     def _on_start(self, code: CodeType, _offset: int) -> Any:
-        if code.co_name in self._names:
-            key = (_resolved_filename(code.co_filename), code.co_name)
-            if key in self._specs:
-                with self._lock:
-                    self._enable_code_locked(code)
+        if self._should_watch(code):
+            with self._lock:
+                self._enable_code_locked(code)
         return sys.monitoring.DISABLE
 
     def _on_instruction(self, _code: CodeType, _offset: int) -> None:
@@ -3893,28 +4303,15 @@ class _CallSiteMonitor:
 
     def _on_call(self, code: CodeType, _offset: int, callable_obj: Any, arg0: Any) -> None:
         frame = sys._getframe(1)
-        targets = self._specs.get((_resolved_filename(code.co_filename), code.co_name))
-        if not targets:
-            self._thread_calls().pop(id(frame), None)
-            return
-        matched = frozenset(
-            call_name
-            for recv_name, call_name in targets
-            if _matches_frame_target(frame, recv_name, call_name, callable_obj, arg0)
-        )
-        calls = self._thread_calls()
-        if matched:
-            calls[id(frame)] = (code, matched)
-        else:
-            calls.pop(id(frame), None)
+        self._thread_calls()[id(frame)] = (code, callable_obj, arg0)
 
-    def active_calls(self, frame: FrameType) -> frozenset[str] | None:
+    def active_call(self, frame: FrameType) -> tuple[Any, Any] | None:
         if self._refcount <= 0:
             return None
         entry = self._thread_calls().get(id(frame))
         if entry is None or entry[0] is not frame.f_code:
             return None
-        return entry[1]
+        return entry[1], entry[2]
 
     @contextmanager
     def acquire(self) -> Iterator[None]:
@@ -3954,6 +4351,16 @@ class _CallSiteMonitor:
                         sys.monitoring.register_callback(tid, ev, None)
                     sys.monitoring.free_tool_id(tid)
                     self._generation += 1
+                    self._tls.calls = {}
+
+
+def _collect_nested_codes(root: CodeType, out: set[CodeType]) -> None:
+    if root in out:
+        return
+    out.add(root)
+    for const in root.co_consts:
+        if isinstance(const, CodeType):
+            _collect_nested_codes(const, out)
 
 
 def _prod_code_set(base: CodeType, *fns: Any) -> frozenset[CodeType]:
@@ -3967,22 +4374,57 @@ def _prod_code_set(base: CodeType, *fns: Any) -> frozenset[CodeType]:
     return frozenset(codes)
 
 
-def _is_at_call_site(frame: FrameType, call_name: str, *, base_codes: frozenset[CodeType] | None = None) -> bool:
-    code = frame.f_code
-    active = _CALL_SITE_MONITOR.active_calls(frame)
-    if active is None or call_name not in active:
+def _is_at_any_call_site(
+    frame: FrameType, call_names: Iterable[str], *, base_codes: frozenset[CodeType] | None = None,
+) -> bool:
+    active = _CALL_SITE_MONITOR.active_call(frame)
+    if active is None:
         return False
-    if base_codes is not None and code in base_codes:
-        resolved = _resolved_filename(code.co_filename)
-        if resolved is None:
-            return False
-        lines = _file_call_lines(resolved).get(call_name)
-        return bool(lines and frame.f_lineno in lines)
-    return True
+    callable_obj, arg0 = active
+    code = frame.f_code
+    resolved = _resolved_filename(code.co_filename)
+    if resolved is None:
+        return False
+    targets_by_name = _file_call_targets(resolved)
+    check_lines = code in (base_codes if base_codes is not None else _BASE_CALL_CODES)
+    for name in call_names:
+        recv_map = targets_by_name.get(name)
+        if recv_map:
+            for recv_name, lines in recv_map.items():
+                if check_lines and frame.f_lineno not in lines:
+                    continue
+                if _matches_frame_target(frame, recv_name, name, callable_obj, arg0):
+                    return True
+        elif not check_lines and _matches_frame_target(frame, None, name, callable_obj, arg0):
+            return True
+    return False
 
 
-assert storage_gcp_authorize.__file__ is not None and fake_spanner.__file__ is not None
+def _is_at_call_site(frame: FrameType, call_name: str, *, base_codes: frozenset[CodeType] | None = None) -> bool:
+    return _is_at_any_call_site(frame, (call_name,), base_codes=base_codes)
+
+
+assert (
+    storage_gcp_authorize.__file__ is not None
+    and fake_spanner.__file__ is not None
+    and handler.__file__ is not None
+    and settle_outbox_apply.__file__ is not None
+    and async_settle_fence.__file__ is not None
+    and storage_gcp.__file__ is not None
+    and async_settle_memory.__file__ is not None
+)
 _PROD_PACKAGE_PREFIX: str = str(Path(storage_gcp_authorize.__file__).resolve().parent) + os.sep
+_HANDLER_FILE: str = str(Path(handler.__file__).resolve())
+_APPLY_FILE: str = str(Path(settle_outbox_apply.__file__).resolve())
+_FENCE_FILE: str = str(Path(async_settle_fence.__file__).resolve())
+_STORAGE_GCP_FILE: str = str(Path(storage_gcp.__file__).resolve())
+_MEMORY_HANDOFF_FILE: str = str(Path(async_settle_memory.__file__).resolve())
+_REQUEST_FINISH_FILES: frozenset[str] = frozenset({_HANDLER_FILE, _APPLY_FILE})
+_STORAGE_GCP_FINALIZE_PREFIXES: tuple[str, ...] = ("typed_finalize", "typed_record_zero_reap")
+_CALL_ALIASES: dict[str, tuple[str, ...]] = {
+    "typed_record_zero_reap_settle": ("record_zero_reap",),
+    "finish_here": ("reconcile",),
+}
 _FAKE_SPANNER_FILE: str = str(Path(fake_spanner.__file__).resolve())
 _CHECKER_FILE: str = str(Path(__file__).resolve())
 
@@ -4131,6 +4573,7 @@ class _BookingCallState:
     payout_call: _TypedPayoutCall | None = None
     shard_counts: list[tuple[str, int]] = field(default_factory=list)
     committed_transitions: list[_SettlementTransition] = field(default_factory=list)
+    committed_zero_reap: list[tuple[str, bool]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -4187,6 +4630,10 @@ class _CommitCapture:
     call_actor: str | None = None
     in_request_handler: bool = False
     slot_release: _SlotReleaseInfo | None = None
+    admit_zero_reap: bool = False
+    zero_reap_admit_auth_states: tuple[tuple[str, bool, bool, bool], ...] = ()
+    mark_flags: tuple[bool, bool, bool] | None = None
+    mark_zero_reap_auth_states: tuple[tuple[str, bool, bool, bool], ...] = ()
 
 
 def _matches_target_identity(
@@ -4392,6 +4839,7 @@ class _OutboxCallTracker:
     status_field: str | None = None
     committed_updates: int = 0
     committed_statuses: list[Any] = field(default_factory=list)
+    mark_flags: tuple[bool, bool, bool] | None = None
 
 
 @dataclass
@@ -4417,6 +4865,7 @@ class _TxnRunScope:
     claimed_retry_info: _RetryInvocation | None = None
     invoked_txn: Any = None
     rb_succeeded: bool = False
+    admit_zero_reap: bool = False
 
 
 def _active_claim(scope: _LocalScope[_ScopedClaim | None]) -> _ScopedClaim | None:
@@ -4557,6 +5006,10 @@ class _ObservedCommit:
     op_kind: str | None = None
     op_now: dt.datetime | None = None
     op_clock_window: tuple[dt.datetime, dt.datetime] | None = None
+    admit_zero_reap: bool = False
+    zero_reap_admit_auth_states: tuple[tuple[str, bool, bool, bool], ...] = ()
+    mark_flags: tuple[bool, bool, bool] | None = None
+    mark_zero_reap_auth_states: tuple[tuple[str, bool, bool, bool], ...] = ()
 
 
 @contextmanager
@@ -4763,6 +5216,7 @@ _CALLBACK_OWNERS: dict[CodeType, str] = {
     _nested_code(storage_gcp_authorize.typed_finalize_atomic, "txn"): "typed_finalize",
     _nested_code(storage_gcp_authorize.typed_finalize_atomic, "run", "tracked"): "typed_finalize",
     _nested_code(SpannerStore.typed_finalize_leased_result, "txn"): "leased_finalize",
+    _nested_code(SpannerStore.typed_record_zero_reap_settle, "txn"): "zero_reap_settle",
     _nested_code(storage_gcp_authorize._finalize_reaped_reservation_atomic, "txn"): "reap_finalize",
     _nested_code(storage_gcp_authorize.settle_atomic, "txn"): "settle_atomic",
     _nested_code(SpannerStore.extend_reservation_expiry, "extend"): "extend_reservation_expiry",
@@ -4785,69 +5239,46 @@ _ENQUEUE_CALLERS: frozenset[CodeType] = frozenset({
     inspect.unwrap(handler._handle).__code__,
     inspect.unwrap(handler.enqueue_outcome).__code__,
 })
-_APPLY_TYPED_CODE: CodeType = inspect.unwrap(settle_outbox_apply._apply_typed).__code__
-_APPLY_LEASED_CODE: CodeType = inspect.unwrap(settle_outbox_apply._apply_leased).__code__
 _APPLY_FROZEN_CODE: CodeType = inspect.unwrap(settle_outbox_apply.apply_frozen_settle).__code__
-_TYPED_FINALIZE_CODE: CodeType = inspect.unwrap(storage_gcp_authorize.typed_finalize_atomic).__code__
-_LEASED_FINALIZE_CODE: CodeType = inspect.unwrap(SpannerStore.typed_finalize_leased_result).__code__
-_TYPED_GW_CODE: CodeType = inspect.unwrap(SpannerStore.typed_finalize_gateway).__code__
 _ENQUEUE_OUTCOME_CODE: CodeType = inspect.unwrap(handler.enqueue_outcome).__code__
-_FINISH_CODE: CodeType = inspect.unwrap(handler.finish).__code__
-_FINISH_HERE_CODE: CodeType = _nested_code(handler._handle, "finish_here")
 _INNER_HANDLE_CODE: CodeType = inspect.unwrap(handler._handle).__code__
-_HANDLE_CODE: CodeType = inspect.unwrap(handler.handle).__code__
+_MEMORY_WRITE_ONCE_CODE: CodeType = inspect.unwrap(MemoryHandoff.write_once).__code__
 _RETRY_TXN_CODE: CodeType = inspect.unwrap(storage_gcp_io.run_in_transaction_with_retry).__code__
 _ROLLBACK_TXN_CODE: CodeType = _nested_code(storage_gcp_io._rollback_on_api_error, "rolled_back")
 _FAKE_RUN_TXN_CODE: CodeType = inspect.unwrap(FakeSpannerDatabase.run_in_transaction).__code__
 _FAKE_BATCH_ENTER_CODE: CodeType = inspect.unwrap(_FakeBatch.__enter__).__code__
+
+
+def _build_base_call_codes() -> frozenset[CodeType]:
+    codes: set[CodeType] = set()
+    for mod in (handler, settle_outbox_apply):
+        for val in vars(mod).values():
+            unwrapped = _unwrap_callable(val)
+            code = getattr(unwrapped, "__code__", None)
+            if isinstance(code, CodeType) and _resolved_filename(code.co_filename) in _REQUEST_FINISH_FILES:
+                _collect_nested_codes(code, codes)
+    for fn in (
+        SpannerStore.typed_finalize_gateway,
+        SpannerStore.typed_finalize_leased_result,
+        SpannerStore.typed_record_zero_reap_settle,
+        storage_gcp_io.run_in_transaction_with_retry,
+        MemoryHandoff.write_once,
+    ):
+        code = getattr(_unwrap_callable(fn), "__code__", None)
+        if isinstance(code, CodeType):
+            _collect_nested_codes(code, codes)
+    return frozenset(codes)
+
+
+_BASE_CALL_CODES: frozenset[CodeType] = _build_base_call_codes()
 _CALL_SITE_MONITOR: _CallSiteMonitor = _CallSiteMonitor(
-    {
-        (_resolved_filename(_RETRY_TXN_CODE.co_filename), _RETRY_TXN_CODE.co_name): (
-            ("database", "run_in_transaction"),
-        ),
-        (_resolved_filename(_APPLY_LEASED_CODE.co_filename), _APPLY_LEASED_CODE.co_name): (
-            ("typed_store", "typed_finalize_leased_result"),
-        ),
-        (_resolved_filename(_TYPED_GW_CODE.co_filename), _TYPED_GW_CODE.co_name): (
-            (None, "typed_finalize_atomic"),
-        ),
-        (_resolved_filename(_APPLY_TYPED_CODE.co_filename), _APPLY_TYPED_CODE.co_name): (
-            (None, "_apply_leased"),
-            ("typed_store", "typed_finalize_gateway"),
-        ),
-        (_resolved_filename(_APPLY_FROZEN_CODE.co_filename), _APPLY_FROZEN_CODE.co_name): (
-            (None, "_apply_typed"),
-            (None, "_release_user_model_slot_safely"),
-        ),
-        (_resolved_filename(_FINISH_CODE.co_filename), _FINISH_CODE.co_name): (
-            (None, "apply_frozen_settle"),
-        ),
-        (_resolved_filename(_FINISH_HERE_CODE.co_filename), _FINISH_HERE_CODE.co_name): (
-            (None, "finish"),
-        ),
-        (_resolved_filename(_INNER_HANDLE_CODE.co_filename), _INNER_HANDLE_CODE.co_name): (
-            (None, "finish_here"),
-            (None, "enqueue"),
-        ),
-        (_resolved_filename(_ENQUEUE_OUTCOME_CODE.co_filename), _ENQUEUE_OUTCOME_CODE.co_name): (
-            (None, "enqueue"),
-        ),
-        (_resolved_filename(_HANDLE_CODE.co_filename), _HANDLE_CODE.co_name): (
-            (None, "_handle"),
-        ),
-    },
-    (
-        _RETRY_TXN_CODE,
-        _APPLY_LEASED_CODE,
-        _TYPED_GW_CODE,
-        _APPLY_TYPED_CODE,
-        _APPLY_FROZEN_CODE,
-        _FINISH_CODE,
-        _FINISH_HERE_CODE,
-        _INNER_HANDLE_CODE,
-        _ENQUEUE_OUTCOME_CODE,
-        _HANDLE_CODE,
+    watched_files=_REQUEST_FINISH_FILES,
+    watched_pairs=(
+        (_resolved_filename(_RETRY_TXN_CODE.co_filename), _RETRY_TXN_CODE.co_name),
+        (_MEMORY_HANDOFF_FILE, _MEMORY_WRITE_ONCE_CODE.co_name),
     ),
+    watched_prefixes=((_STORAGE_GCP_FILE, _STORAGE_GCP_FINALIZE_PREFIXES),),
+    base_codes=_BASE_CALL_CODES,
 )
 
 
@@ -4859,8 +5290,7 @@ def _observe_money_bookings(
     commits: list[_ObservedCommit] | None = None,
 ) -> Iterator[list[_ObservedBooking]]:
     """Observe committed money transactions and writing-operation clocks on the target store."""
-    from trusted_router import storage_gcp, storage_gcp_generations
-    from trusted_router.async_settle_fence import frozen_apply as fence_frozen_apply
+    from trusted_router import storage_gcp_generations
 
     bookings: list[_ObservedBooking] = []
     unknown_errors: list[AssertionError] = []
@@ -4868,6 +5298,7 @@ def _observe_money_bookings(
     orig_typed_finalize = storage_gcp_authorize.typed_finalize_atomic
     orig_settle_atomic = storage_gcp_authorize.settle_atomic
     orig_leased_finalize = SpannerStore.typed_finalize_leased_result
+    orig_zero_reap_settle = SpannerStore.typed_record_zero_reap_settle
     orig_leased_shard_count = SpannerStore._leased_key_usage_shard_count
     orig_reap_finalize = storage_gcp_authorize._finalize_reaped_reservation_atomic
     orig_apply_frozen = settle_outbox_apply.apply_frozen_settle
@@ -4955,6 +5386,7 @@ def _observe_money_bookings(
                             cur_scope.claimed_retry_info = r_info
                             cur_scope.independent = c_ind is not None
                             cur_scope.enqueue_active = c_enq is not None
+                            cur_scope.admit_zero_reap = bool(c_enq is not None and c_enq.payload)
                         cur_scope.invoked_txn = raw_txn
                         cur_scope.rb_succeeded = False
                         if cur_scope.enqueue_active and cur_scope.pending_enqueue_owner is not None and raw_txn.owner is None:
@@ -5081,6 +5513,7 @@ def _observe_money_bookings(
                 scope_obj = _TxnRunScope(
                     independent=ind_claim is not None,
                     enqueue_active=enq_claim is not None,
+                    admit_zero_reap=bool(enq_claim is not None and enq_claim.payload),
                     explicit_actor=_BOOKING_ACTOR.get(),
                     in_request_handler=_REQUEST_HANDLER.get(),
                     booking_call=_get_tls("booking_call"),
@@ -5178,7 +5611,6 @@ def _observe_money_bookings(
     guard_code = _nested_code(_guard_apply, "_wrapped")
     apply_internal_skips = frozenset({
         guard_code,
-        _nested_code(fence_frozen_apply, "apply"),
         _nested_code(_interleave_outbox_lookup, "_wrapped_apply"),
     })
     enqueue_internal_skips = frozenset({
@@ -5186,80 +5618,100 @@ def _observe_money_bookings(
     })
 
     def _is_direct_handler_request_booking(
-        caller_frame: FrameType | None, *, leased: bool, expected_auth_id: Any = None,
+        caller_frame: FrameType | None, *, entry_call_name: str, expected_auth_id: Any = None,
     ) -> bool:
+        """Attribute a finalizer call to the request when reached from handler.handle.
+
+        Walks upward across the production handler, fence, apply, and finalizer
+        modules without pinning each intermediate helper name. Any external
+        frame between two production frames must enter through a matching
+        runtime call site (allowing transparent wrappers while refusing hooks on
+        unrelated reads or responses), and every bound row on the stack must
+        match the target identity (and remain unclaimed inside settle_outbox_apply).
+        """
         frame = caller_frame
-        try:
-            cur_finish_here: Any = _nested_code(handler._handle, "finish_here")
-        except AssertionError:
-            cur_finish_here = None
-        cur_inst_gw = getattr(target_store, "typed_finalize_gateway", None) if target_store is not None else None
-        cur_cls_gw = getattr(type(target_store), "typed_finalize_gateway", None) if target_store is not None else None
-        steps: tuple[tuple[CodeType, frozenset[CodeType], str, bool, bool], ...] = (
-            (
-                _APPLY_LEASED_CODE if leased else _TYPED_GW_CODE,
-                _prod_code_set(_APPLY_LEASED_CODE, settle_outbox_apply._apply_leased)
-                if leased
-                else _prod_code_set(_TYPED_GW_CODE, SpannerStore.typed_finalize_gateway, cur_inst_gw, cur_cls_gw),
-                "typed_finalize_leased_result" if leased else "typed_finalize_atomic",
-                leased,
-                leased,
-            ),
-            (
-                _APPLY_TYPED_CODE,
-                _prod_code_set(_APPLY_TYPED_CODE, orig_apply_typed, settle_outbox_apply._apply_typed),
-                "_apply_leased" if leased else "typed_finalize_gateway",
-                True,
-                True,
-            ),
-            (
-                _APPLY_FROZEN_CODE,
-                _prod_code_set(_APPLY_FROZEN_CODE, settle_outbox_apply.apply_frozen_settle, settle_outbox_drain.apply_frozen_settle),
-                "_apply_typed",
-                True,
-                True,
-            ),
-            (_FINISH_CODE, _prod_code_set(_FINISH_CODE, handler.finish), "apply_frozen_settle", False, True),
-            (_FINISH_HERE_CODE, _prod_code_set(_FINISH_HERE_CODE, cur_finish_here), "finish", False, True),
-            (_INNER_HANDLE_CODE, _prod_code_set(_INNER_HANDLE_CODE, handler._handle), "finish_here", False, False),
-            (_HANDLE_CODE, _prod_code_set(_HANDLE_CODE, handler.handle), "_handle", False, False),
-        )
+        lower_names: tuple[str, ...] = (entry_call_name, *_CALL_ALIASES.get(entry_call_name, ()))
+        saw_external = False
+        saw_apply_frozen = False
         seen_row_key: tuple[Any, Any] | None = None
-        for base_code, allowed_codes, call_name, reject_claimed, check_row in steps:
-            matched = _find_direct_caller(
-                frame,
-                allowed_codes=allowed_codes,
-                call_name=call_name,
-                base_codes=frozenset({base_code}),
-                allowed_internal_skips=apply_internal_skips,
-            )
-            if matched is None:
+
+        def _check_row(obj: Any, *, reject_claimed: bool) -> bool:
+            nonlocal seen_row_key
+            if obj is None or not (hasattr(obj, "authorization_id") and hasattr(obj, "intent_kind")):
+                return True
+            if reject_claimed and _is_claimed_row(obj):
                 return False
-            if reject_claimed or check_row:
-                row = matched.f_locals.get("row")
-                if reject_claimed and _is_claimed_row(row):
+            row_aid = getattr(obj, "authorization_id", None)
+            row_kind = getattr(obj, "intent_kind", None)
+            if expected_auth_id is not None and row_aid != expected_auth_id:
+                return False
+            if seen_row_key is None:
+                seen_row_key = (row_aid, row_kind)
+            elif (row_aid, row_kind) != seen_row_key:
+                return False
+            return True
+
+        while frame is not None:
+            code = frame.f_code
+            if code in apply_internal_skips:
+                frame = frame.f_back
+                continue
+            resolved = _resolved_filename(code.co_filename)
+            if resolved == _FENCE_FILE:
+                frame = frame.f_back
+                continue
+            in_allowed_prod = resolved in _REQUEST_FINISH_FILES or (
+                resolved == _STORAGE_GCP_FILE and code.co_name.startswith(_STORAGE_GCP_FINALIZE_PREFIXES)
+            )
+            if not in_allowed_prod:
+                if resolved is not None and (
+                    resolved.startswith(_PROD_PACKAGE_PREFIX)
+                    or resolved == _FAKE_SPANNER_FILE
+                    or resolved == _CHECKER_FILE
+                ):
                     return False
-                if check_row:
-                    row_aid = getattr(row, "authorization_id", None)
-                    row_kind = getattr(row, "intent_kind", None)
-                    if expected_auth_id is not None and row_aid != expected_auth_id:
+                saw_external = True
+                frame = frame.f_back
+                continue
+            if saw_external:
+                if not _is_at_any_call_site(frame, lower_names, base_codes=_BASE_CALL_CODES):
+                    return False
+                saw_external = False
+            if resolved == _APPLY_FILE:
+                if code.co_name == "apply_frozen_settle":
+                    saw_apply_frozen = True
+                if not _check_row(frame.f_locals.get("row"), reject_claimed=True):
+                    return False
+            elif resolved == _HANDLER_FILE:
+                if not _check_row(frame.f_locals.get("row"), reject_claimed=False):
+                    return False
+                if not _check_row(frame.f_locals.get("existing"), reject_claimed=False):
+                    return False
+                if code.co_name == "_handle" and expected_auth_id is not None:
+                    claims = frame.f_locals.get("claims")
+                    if claims is not None and getattr(claims, "authorization_id", None) != expected_auth_id:
                         return False
-                    if seen_row_key is None:
-                        seen_row_key = (row_aid, row_kind)
-                    elif (row_aid, row_kind) != seen_row_key:
-                        return False
-            frame = matched.f_back
-        return True
+                if code.co_name == "handle":
+                    return saw_apply_frozen and (expected_auth_id is None or seen_row_key is not None)
+            lower_names = (code.co_name, *_CALL_ALIASES.get(code.co_name, ()))
+            frame = frame.f_back
+        return False
 
     def _resolve_call_actor(
-        caller_frame: FrameType | None, *, leased: bool, allow_direct_request: bool, expected_auth_id: Any = None,
+        caller_frame: FrameType | None,
+        *,
+        entry_call_name: str,
+        allow_direct_request: bool,
+        expected_auth_id: Any = None,
     ) -> str | None:
         actor = _BOOKING_ACTOR.get()
         if (
             actor is None
             and allow_direct_request
             and _REQUEST_HANDLER.get()
-            and _is_direct_handler_request_booking(caller_frame, leased=leased, expected_auth_id=expected_auth_id)
+            and _is_direct_handler_request_booking(
+                caller_frame, entry_call_name=entry_call_name, expected_auth_id=expected_auth_id,
+            )
         ):
             return "request"
         return actor
@@ -5356,7 +5808,9 @@ def _observe_money_bookings(
             owner="typed_finalize",
             finalizer="typed",
             database=database,
-            actor=_resolve_call_actor(sys._getframe(1), leased=False, allow_direct_request=True, expected_auth_id=tx_auth_id),
+            actor=_resolve_call_actor(
+                sys._getframe(1), entry_call_name="typed_finalize_atomic", allow_direct_request=True, expected_auth_id=tx_auth_id,
+            ),
             authorization_id=tx_auth_id,
             reservation_id=tx_res_id,
             utc_before=storage_gcp_authorize.utcnow(),
@@ -5387,7 +5841,7 @@ def _observe_money_bookings(
             owner="settle_atomic",
             finalizer="settle",
             database=database,
-            actor=_resolve_call_actor(sys._getframe(1), leased=False, allow_direct_request=False),
+            actor=_resolve_call_actor(sys._getframe(1), entry_call_name="settle_atomic", allow_direct_request=False),
             authorization_id=None,
             reservation_id=tx_res_id,
             utc_before=utc_before,
@@ -5428,7 +5882,9 @@ def _observe_money_bookings(
             owner="leased_finalize",
             finalizer="leased",
             database=target_db if matches_store else getattr(self, "_database", None),
-            actor=_resolve_call_actor(sys._getframe(1), leased=True, allow_direct_request=True, expected_auth_id=tx_auth_id),
+            actor=_resolve_call_actor(
+                sys._getframe(1), entry_call_name="typed_finalize_leased_result", allow_direct_request=True, expected_auth_id=tx_auth_id,
+            ),
             authorization_id=tx_auth_id,
             reservation_id=None,
             utc_before=storage_gcp_authorize.utcnow(),
@@ -5489,6 +5945,71 @@ def _observe_money_bookings(
         )
         return result
 
+    @functools.wraps(orig_zero_reap_settle)
+    def _wrapped_zero_reap_settle(self: Any, *args: Any, **kwargs: Any) -> Any:
+        tx_auth_id = args[0] if args else kwargs.get("authorization_id")
+        tx_now = kwargs.get("now")
+        mark_intent = kwargs.get("mark_intent")
+        zr_before = storage_gcp.dt.datetime.now(dt.UTC)
+        matches_store = (
+            (target_store is not None and self is target_store)
+            or (target_db is not None and getattr(self, "_database", None) is target_db)
+        )
+        call_state = _BookingCallState(
+            owner="zero_reap_settle",
+            finalizer="zero_reap_settle",
+            database=target_db if matches_store else getattr(self, "_database", None),
+            actor=_resolve_call_actor(
+                sys._getframe(1),
+                entry_call_name="typed_record_zero_reap_settle",
+                allow_direct_request=True,
+                expected_auth_id=tx_auth_id,
+            ),
+            authorization_id=tx_auth_id,
+            reservation_id=None,
+            utc_before=storage_gcp_authorize.utcnow(),
+        )
+        with (
+            _tls_attr("booking_call", call_state),
+            _tls_attr("active_op", ("zero_reap_settle", tx_now, None, zr_before, lambda: storage_gcp.dt.datetime.now(dt.UTC))),
+        ):
+            result = orig_zero_reap_settle(self, *args, **kwargs)
+        if observing_commits and matches_store:
+            with lock:
+                committed = tuple(call_state.committed_zero_reap)
+            zr_err: AssertionError | None = None
+            if result is None:
+                if committed:
+                    zr_err = AssertionError(
+                        f"zero_reap_settle committed writes but returned None (authorization_id={tx_auth_id!r}, committed={committed!r})"
+                    )
+            else:
+                if type(result) is not tuple or len(result) != 2:
+                    zr_err = AssertionError((tx_auth_id, "malformed zero_reap_settle return", type(result).__name__, result))
+                else:
+                    fin_res, cand_auth = result
+                    if not isinstance(fin_res, storage_models.TypedFinalizeResult) or fin_res.finalized is not True:
+                        zr_err = AssertionError((tx_auth_id, "malformed zero_reap_settle result", fin_res))
+                    elif not isinstance(cand_auth, storage_models.GatewayAuthorization):
+                        zr_err = AssertionError((tx_auth_id, "zero_reap_settle returned missing or invalid authorization", cand_auth))
+                    elif tx_auth_id is not None and cand_auth.id != tx_auth_id:
+                        zr_err = AssertionError((tx_auth_id, "zero_reap_settle authorization id mismatch", cand_auth.id))
+                    elif len(committed) != 1 or committed[0][0] != tx_auth_id:
+                        zr_err = AssertionError(
+                            f"zero_reap_settle reported recorded without matching commit (authorization_id={tx_auth_id!r}, committed={committed!r})"
+                        )
+                    else:
+                        expected_marked: bool | None = committed[0][1] if mark_intent == "settle" else None
+                        if not _strict_same(fin_res.outbox_marked, expected_marked):
+                            zr_err = AssertionError(
+                                (tx_auth_id, "zero_reap_settle outbox_marked mismatch", expected_marked, fin_res.outbox_marked)
+                            )
+            if zr_err is not None:
+                with lock:
+                    unknown_errors.append(zr_err)
+                raise zr_err
+        return result
+
     def _wrapped_reap_finalize(*args: Any, **kwargs: Any) -> Any:
         database = args[0] if args else kwargs.get("database")
         tx_res_id = kwargs.get("reservation_id")
@@ -5501,7 +6022,9 @@ def _observe_money_bookings(
             owner="reap_finalize",
             finalizer="reap",
             database=database,
-            actor=_resolve_call_actor(sys._getframe(1), leased=False, allow_direct_request=False),
+            actor=_resolve_call_actor(
+                sys._getframe(1), entry_call_name="_finalize_reaped_reservation_atomic", allow_direct_request=False,
+            ),
             authorization_id=None,
             reservation_id=tx_res_id,
             utc_before=storage_gcp_authorize.utcnow(),
@@ -5606,10 +6129,20 @@ def _observe_money_bookings(
             raise err
 
     def _wrapped_mark(self: Any, *args: Any, **kwargs: Any) -> Any:
-        tracker = _OutboxCallTracker("outbox_mark", status_field="status")
+        done_flag = kwargs.get("done", False) is True
+        guard_zr = bool(kwargs.get("guard_zero_reap", False))
+        has_exp_inputs = kwargs.get("expected_intent_inputs") is not None
+        tracker = _OutboxCallTracker(
+            "outbox_mark", status_field="status", mark_flags=(done_flag, guard_zr, has_exp_inputs),
+        )
         with _tls_attr("mark_iso", storage_gcp_settle_outbox._iso_now()), _tls_attr("outbox_call", tracker):
             res = orig_mark(self, *args, **kwargs)
-        want = ("done",) if kwargs.get("done", False) is True else ("pending", "dead")
+        if done_flag:
+            want: tuple[str, ...] = ("done",)
+        elif guard_zr:
+            want = ("done", "pending", "dead")
+        else:
+            want = ("pending", "dead")
         _reconcile_outbox_return(self, tracker, res, expected_statuses=want)
         return res
 
@@ -5697,7 +6230,19 @@ def _observe_money_bookings(
             base_codes=_ENQUEUE_CALLERS,
             allowed_internal_skips=enqueue_internal_skips,
         )
-        claim = _ScopedClaim() if (caller is not None and _REQUEST_HANDLER.get()) else None
+        allowed_enqueue = False
+        if caller is not None:
+            if caller.f_code.co_name == "enqueue_outcome" and _BOOKING_ACTOR.get() == "worker":
+                allowed_enqueue = _find_direct_caller(
+                    caller.f_back,
+                    allowed_codes=_prod_code_set(_MEMORY_WRITE_ONCE_CODE, MemoryHandoff.write_once),
+                    call_name="enqueue_outcome",
+                    base_codes=frozenset({_MEMORY_WRITE_ONCE_CODE}),
+                ) is not None
+            elif _REQUEST_HANDLER.get():
+                allowed_enqueue = True
+        admit_zr = bool(storage_gcp_async_settle._ADMIT_ZERO_REAP_SETTLE.get())
+        claim = _ScopedClaim(payload=admit_zr) if allowed_enqueue else None
         with _ENQUEUE_SCOPE.bind(claim):
             return orig_handler_enqueue(*args, **kwargs)
 
@@ -5815,6 +6360,7 @@ def _observe_money_bookings(
                     and not (run_scope.rb_succeeded and event.txn is run_scope.invoked_txn)
                 )
                 is_independent = bool(run_scope is not None and run_scope.independent and not retry_blocked)
+                is_admit_zero_reap = bool(run_scope is not None and run_scope.admit_zero_reap and not retry_blocked)
                 pending_enq_owner = run_scope.pending_enqueue_owner if run_scope is not None else None
                 if run_scope is not None and event.writes and run_scope.outbox_call is not None:
                     sf = run_scope.outbox_call.status_field
@@ -6018,8 +6564,47 @@ def _observe_money_bookings(
             else:
                 op_kind, op_now, fixed_win, open_start, clock_fn = op_info
                 op_win = (open_start, clock_fn()) if (open_start is not None and clock_fn is not None) else fixed_win
+            has_analytics_insert = any(
+                op[0] in ("insert_operational_analytics_outbox", "insert_analytics_outbox")
+                for op in event.writes
+            )
+            zr_actor: str | None = None
+            if resolved_owner == "zero_reap_settle":
+                zr_call = run_scope.booking_call if run_scope is not None else None
+                zr_matches = (
+                    isinstance(zr_call, _BookingCallState)
+                    and zr_call.owner == "zero_reap_settle"
+                    and zr_call.database is target_db
+                )
+                if isinstance(zr_call, _BookingCallState) and zr_matches:
+                    zr_actor = zr_call.actor
+                    if (
+                        auth_fs or res_fs or outbox_keys or gen_keys or entity_fs or other_writes or has_analytics_insert
+                    ):
+                        recorded_entries: list[tuple[str, bool]] = []
+                        for a_k in sorted(auth_fs):
+                            pre_a = pre["gateway_authorizations"].get(a_k)
+                            post_a = post["gateway_authorizations"].get(a_k)
+                            if (
+                                post_a is not None
+                                and post_a.get("finalized_generation_id") is not None
+                                and (pre_a is None or pre_a.get("finalized_generation_id") is None)
+                            ):
+                                marked_done = bool(
+                                    (post["settle_outbox"].get((a_k, "settle")) or {}).get("status") == "done"
+                                    and (pre["settle_outbox"].get((a_k, "settle")) or {}).get("status") != "done"
+                                )
+                                recorded_entries.append((a_k, marked_done))
+                        if not recorded_entries:
+                            recorded_entries.append(("", False))
+                        with lock:
+                            zr_call.committed_zero_reap.extend(recorded_entries)
+                else:
+                    zr_actor = explicit_actor
             if booking_ctx is not None:
                 call_actor = booking_ctx.actor if booking_ctx.actor is not None else ("independent" if is_independent else None)
+            elif resolved_owner == "zero_reap_settle":
+                call_actor = zr_actor if zr_actor is not None else ("independent" if is_independent else None)
             elif is_independent:
                 call_actor = "independent"
             elif explicit_actor is not None:
@@ -6028,6 +6613,43 @@ def _observe_money_bookings(
                 call_actor = "request"
             else:
                 call_actor = None
+            zr_admit_states: list[tuple[str, bool, bool, bool]] = []
+            if is_admit_zero_reap and resolved_owner in _HANDLER_ENQUEUE_OWNERS:
+                for aid in sorted({ob_k[0] for ob_k in outbox_keys if ob_k[1] == "settle"}):
+                    a_row = pre["gateway_authorizations"].get(aid)
+                    if a_row is None:
+                        a_row = existing_auths.get(aid)
+                    if a_row is not None:
+                        zr_admit_states.append((
+                            aid,
+                            a_row.get("settled") is True,
+                            a_row.get("zero_reap_at") is not None,
+                            a_row.get("finalized_generation_id") is not None,
+                        ))
+            mark_flags: tuple[bool, bool, bool] | None = (
+                run_scope.outbox_call.mark_flags
+                if (run_scope is not None and run_scope.outbox_call is not None and resolved_owner == "outbox_mark")
+                else None
+            )
+            mark_zr_states: list[tuple[str, bool, bool, bool]] = []
+            if resolved_owner == "outbox_mark" and mark_flags is not None and mark_flags[1]:
+                for aid in sorted({ob_k[0] for ob_k in outbox_keys}):
+                    a_row = pre["gateway_authorizations"].get(aid)
+                    if a_row is None:
+                        a_row = existing_auths.get(aid)
+                    if a_row is not None:
+                        has_gid = a_row.get("finalized_generation_id") is not None
+                        if not has_gid and type(a_row.get("payload")) is str:
+                            try:
+                                has_gid = json.loads(a_row["payload"]).get("finalized_generation_id") is not None
+                            except ValueError:
+                                has_gid = False
+                        mark_zr_states.append((
+                            aid,
+                            a_row.get("settled") is True,
+                            a_row.get("zero_reap_at") is not None,
+                            has_gid,
+                        ))
             pre_existing_movements: set[tuple[str, str]] = set()
             if transitions and target_db is not None:
                 settled_aids = {t.authorization_id for t in transitions if t.authorization_id is not None}
@@ -6070,6 +6692,10 @@ def _observe_money_bookings(
                 call_actor=call_actor,
                 in_request_handler=in_req,
                 slot_release=slot_release_info,
+                admit_zero_reap=is_admit_zero_reap,
+                zero_reap_admit_auth_states=tuple(zr_admit_states),
+                mark_flags=mark_flags,
+                mark_zero_reap_auth_states=tuple(mark_zr_states),
             )
 
         def _on_commit(event: FakeCommit) -> None:
@@ -6137,6 +6763,26 @@ def _observe_money_bookings(
                                 key_usage=bctx.key_usage,
                                 window_utc_window=bctx.window_utc_window,
                             ))
+
+            has_zr_write = bool(
+                cap.owner == "zero_reap_settle"
+                and (
+                    cap.auth_keys or cap.res_keys or cap.outbox_keys or cap.gen_keys
+                    or cap.entity_keys or cap.other_writes or cap.credit_workspaces
+                    or cap.key_hashes or cap.trust_workspaces or cap.payout_ops or cap.rc_calls
+                    or any(
+                        op[0] in ("insert_operational_analytics_outbox", "insert_analytics_outbox")
+                        for op in event.writes
+                    )
+                )
+            )
+            if has_zr_write and not cap.independent and cap.call_actor not in _VALID_BOOKING_ACTORS and booking_error is None:
+                booking_error = AssertionError(
+                    "zero-reap settle committed outside request or worker context "
+                    f"(actor={cap.call_actor!r}, auth_keys={sorted(cap.auth_keys)!r})"
+                )
+                with lock:
+                    unknown_errors.append(booking_error)
 
             def _guarded(aid: Any) -> bool:
                 if aid is None:
@@ -6378,6 +7024,10 @@ def _observe_money_bookings(
                             key_hashes=cap.key_hashes,
                             release_credit_calls=cap.rc_calls,
                             op_kind=cap.op_kind, op_now=cap.op_now, op_clock_window=cap.op_clock_window,
+                            admit_zero_reap=cap.admit_zero_reap,
+                            zero_reap_admit_auth_states=cap.zero_reap_admit_auth_states,
+                            mark_flags=cap.mark_flags,
+                            mark_zero_reap_auth_states=cap.mark_zero_reap_auth_states,
                         ))
             if booking_error is not None:
                 raise booking_error
@@ -6389,6 +7039,7 @@ def _observe_money_bookings(
         (SpannerStore, "reap_expired_reservations_result"),
         (SpannerStore, "reap_expired_reservations"),
         (MemoryHandoff, "write_once"),
+        (MemoryHandoff, "_finish_zero_reap"),
         (MemoryHandoff, "_run"),
     )
     apply_points = (
@@ -6402,6 +7053,7 @@ def _observe_money_bookings(
         stack.enter_context(_patch_attr(storage_gcp_authorize, "typed_finalize_atomic", _wrapped_typed_finalize))
         stack.enter_context(_patch_attr(storage_gcp_authorize, "settle_atomic", _wrapped_settle_atomic))
         stack.enter_context(_patch_attr(SpannerStore, "typed_finalize_leased_result", _wrapped_leased_finalize))
+        stack.enter_context(_patch_attr(SpannerStore, "typed_record_zero_reap_settle", _wrapped_zero_reap_settle))
         stack.enter_context(_patch_attr(SpannerStore, "_leased_key_usage_shard_count", _wrapped_leased_shard_count))
         stack.enter_context(
             _patch_attr(storage_gcp_authorize, "_finalize_reaped_reservation_atomic", _wrapped_reap_finalize)
@@ -6476,6 +7128,15 @@ def _record_handle_call(
         else {}
     )
     pre_generation_terminal_at = _snapshot_generation_retention(db)
+    pre_zero_reap_auth_ids = frozenset(
+        str(aid_k)
+        for aid_k, a_row in (
+            db.gateway_authorizations.items()
+            if db is not None and hasattr(db, "gateway_authorizations")
+            else ()
+        )
+        if a_row.get("settled") is True and a_row.get("zero_reap_at") is not None
+    )
     pre_other_auth_ids = _snapshot_other_auth_ids(db, auth_id)
     pre_gateway_request_id = _snapshot_gateway_request_id(db, auth_id)
     target_gen_id = pre_scope.gen_id
@@ -6629,6 +7290,15 @@ def _record_handle_call(
         commit_events, db=db, auth_id=auth_id, res_id=res_id,
         pre_gateway_request_id=pre_gateway_request_id, case_id=case_id,
         scope=scope,
+    )
+    _verify_zero_reap_settle_commits(
+        commit_events,
+        case_id=case_id,
+        pre_gen_ids=frozenset(pre_generation_terminal_at),
+        pre_zero_reap_auth_ids=pre_zero_reap_auth_ids,
+        pre_outbox_rows=pre_outbox_rows,
+        target_auth_id=auth_id,
+        response_status=rendered.status_code,
     )
     legacy_records = _verify_legacy_records(
         commit_events, db=db, auth_id=auth_id, res_id=res_id,
@@ -10139,12 +10809,345 @@ def _record_other_storage_fault(fault_id: str, ctx: _FaultContext) -> dict[str, 
     return None
 
 
+def _seed_zero_reaped_outbox(
+    case: async_v1.AsyncV1Case,
+    *,
+    settings: Settings | None = None,
+    reap_ts: dt.datetime | None = None,
+) -> tuple[Any, Any, Any, Settings, dt.datetime]:
+    """Seed an authorization, reap it through the real reaper, and stamp zero_reap_at."""
+    rt = case.handler_runtime()
+    stg = case.handler_settings() if settings is None else settings
+    store, db, _ = _async_v1_test_helpers.seed_open_reservation_for_case(case, runtime=rt, settings=stg)
+    ts = dt.datetime.fromtimestamp(async_v1.NOW - 5, dt.UTC) if reap_ts is None else reap_ts
+    db.reservations[async_v1.RESERVATION_ID]["expires_at"] = ts - dt.timedelta(seconds=1)
+    with _swap_store(store), _pinned_wall_time(int(ts.timestamp())):
+        store.reap_expired_reservations_result(now=ts, limit=200, snapshot_booking_enabled=False)
+    assert db.reservations[async_v1.RESERVATION_ID]["settled"] is True
+    assert db.gateway_authorizations[async_v1.AUTH_ID]["settled"] is True
+    db.gateway_authorizations[async_v1.AUTH_ID]["zero_reap_at"] = ts
+    db._global_version += 1
+    db.gateway_authorization_versions[async_v1.AUTH_ID] = db._global_version
+    return store, db, rt, stg, ts
+
+
+def _commit_zero_reap_stamp(db: Any, auth_id: str, reap_ts: dt.datetime) -> None:
+    """Stamp zero_reap_at in an independent transaction (the readers release has no writer yet)."""
+    def _stamp(txn: Any) -> None:
+        cur = txn._gateway_authorization_current(auth_id)
+        assert cur is not None and cur.get("settled") is True, cur
+        txn.pending_writes.append(("update_gateway_authorization", auth_id, dict(cur, zero_reap_at=reap_ts)))
+
+    with _independent_transaction():
+        db.run_in_transaction(_stamp)
+
+
+def _record_zero_reap_fault(fault_id: str, ctx: _FaultContext) -> dict[str, Any] | None:
+    """Record zero-reap reader, reconciliation, conflict, race, memory, and SDK-Unknown faults."""
+    if not fault_id.startswith("zero_reap_"):
+        return None
+    aid = async_v1.AUTH_ID
+    rid = async_v1.RESERVATION_ID
+    gid = storage_models.generation_id_for_authorization(aid)
+
+    def _enqueue_async_intent(store: Any, db: Any, rt: Any, raw: bytes, *, kind: str = "settle", amount: int | None = None) -> Any:
+        parsed = handler.parse(raw)
+        claims = handler.verify(parsed, rt, kind, async_v1.NOW)
+        priced = handler.price(parsed) if amount is None else amount
+        row = handler.intent(parsed, claims, priced)
+        outbox = SpannerSettleOutbox(db, store._param_types)
+        with _pinned_wall_time(async_v1.NOW), storage_gcp_async_settle.admit_zero_reap_settle(kind == "settle"):
+            storage_gcp_async_settle.enqueue(outbox, row, float("inf"))
+        return row
+
+    if fault_id in (
+        "zero_reap_sync_settle_records_once",
+        "zero_reap_sync_settle_pending_intent_marks_done",
+        "zero_reap_sync_settle_leased_pending_intent_leaves_pending",
+        "zero_reap_sync_settle_dead_intent_records_and_keeps_dead",
+        "zero_reap_sync_done_intent_outstanding_returns_503",
+        "zero_reap_sync_missing_generation_capability_503",
+        "zero_reap_async_fresh_settle_reservation_not_open",
+        "zero_reap_async_duplicate_reconciles_outstanding",
+    ):
+        case = async_v1.build_case(raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, fixture="outbox", tag=f"fault_replay:{fault_id}")
+        store, db, rt, stg, _ts = _seed_zero_reaped_outbox(case)
+        raw = case.wire_bytes()
+        if fault_id in (
+            "zero_reap_sync_settle_pending_intent_marks_done",
+            "zero_reap_sync_settle_leased_pending_intent_leaves_pending",
+            "zero_reap_sync_settle_dead_intent_records_and_keeps_dead",
+            "zero_reap_sync_done_intent_outstanding_returns_503",
+            "zero_reap_async_duplicate_reconciles_outstanding",
+        ):
+            _enqueue_async_intent(store, db, rt, raw)
+        if fault_id == "zero_reap_sync_settle_leased_pending_intent_leaves_pending":
+            db.settle_outbox[(aid, "settle")].update(lease_owner="drain", leased_until="2099-01-01T00:00:00Z")
+        elif fault_id == "zero_reap_sync_settle_dead_intent_records_and_keeps_dead":
+            db.settle_outbox[(aid, "settle")].update(status="dead", attempts=8, last_error="prior failure", next_attempt_at=None)
+        elif fault_id == "zero_reap_sync_done_intent_outstanding_returns_503":
+            db.settle_outbox[(aid, "settle")].update(
+                status="done", attempts=1, settle_body=None, next_attempt_at=None, terminal_at="2026-10-06T00:00:00Z",
+            )
+        elif fault_id == "zero_reap_sync_missing_generation_capability_503":
+            store._generation_records_enabled = False
+        synchronous = fault_id not in (
+            "zero_reap_async_fresh_settle_reservation_not_open",
+            "zero_reap_async_duplicate_reconciles_outstanding",
+        )
+        return ctx.record(raw, rt, stg, store, db, synchronous=synchronous)
+
+    if fault_id in (
+        "zero_reap_sync_settle_duplicate_already_recorded",
+        "zero_reap_sync_settle_duplicate_after_generation_deleted",
+        "zero_reap_async_duplicate_already_recorded",
+    ):
+        case = async_v1.build_case(raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, fixture="outbox", tag=f"fault_replay:{fault_id}")
+        store, db, rt, stg, _ts = _seed_zero_reaped_outbox(case)
+        raw = case.wire_bytes()
+        if fault_id == "zero_reap_async_duplicate_already_recorded":
+            _enqueue_async_intent(store, db, rt, raw)
+        with _swap_store(store):
+            first, exc = _setup_invoke(raw, runtime=rt, settings=stg, synchronous=True)
+            assert exc is None and first is not None and first.status_code == 200
+        assert db.gateway_authorizations[aid].get("finalized_generation_id") == gid
+        if fault_id == "zero_reap_sync_settle_duplicate_after_generation_deleted":
+            db.generation_records.pop(gid, None)
+        synchronous = fault_id != "zero_reap_async_duplicate_already_recorded"
+        pre_act_n = len(db.operational_analytics_outbox)
+        pre_bench_n = len(db.analytics_outbox)
+        pre_gen_keys = set(db.generation_records)
+        pre_auth_ver = db.gateway_authorization_versions.get(aid)
+        rec = ctx.record(raw, rt, stg, store, db, synchronous=synchronous)
+        assert len(db.operational_analytics_outbox) == pre_act_n
+        assert len(db.analytics_outbox) == pre_bench_n
+        assert set(db.generation_records) == pre_gen_keys
+        assert db.gateway_authorization_versions.get(aid) == pre_auth_ver
+        return rec
+
+    if fault_id in (
+        "zero_reap_sync_settle_conflict_different_payload",
+        "zero_reap_sync_settle_conflict_abandoned_intent",
+        "zero_reap_sync_settle_conflict_legacy_async_version",
+        "zero_reap_sync_settle_conflict_raced_pending_insert",
+    ):
+        case = async_v1.build_case(raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, fixture="outbox", tag=f"fault_replay:{fault_id}")
+        diff_case = async_v1.build_case(raw_usage={"input_tokens": 200, "output_tokens": 50}, observed={}, fixture="outbox", tag=f"fault_replay:{fault_id}:diff")
+        store, db, rt, stg, _ts = _seed_zero_reaped_outbox(case)
+        raw = case.wire_bytes()
+        diff_raw = diff_case.wire_bytes()
+        if fault_id == "zero_reap_sync_settle_conflict_different_payload":
+            _enqueue_async_intent(store, db, rt, diff_raw)
+            return ctx.record(raw, rt, stg, store, db, synchronous=True)
+        if fault_id == "zero_reap_sync_settle_conflict_abandoned_intent":
+            _enqueue_async_intent(store, db, rt, raw)
+            db.settle_outbox[(aid, "settle")].update(status="release_approved", next_attempt_at=None, terminal_at="2026-10-06T00:00:00Z")
+            return ctx.record(raw, rt, stg, store, db, synchronous=True)
+        if fault_id == "zero_reap_sync_settle_conflict_legacy_async_version":
+            parsed = handler.parse(raw)
+            row = handler.intent(parsed, handler.verify(parsed, rt, "settle", async_v1.NOW), handler.price(parsed))
+            with _pinned_wall_time(async_v1.NOW):
+                SpannerSettleOutbox(db, store._param_types).enqueue(replace(row, async_version=None, payload_hash=None))
+            return ctx.record(raw, rt, stg, store, db, synchronous=True)
+        # zero_reap_sync_settle_conflict_raced_pending_insert
+        orig_zr = SpannerStore.typed_record_zero_reap_settle
+        inserted = [False]
+
+        def _insert_conflict_then_zr(self: Any, *args: Any, **kwargs: Any) -> Any:
+            if not inserted[0] and self is store:
+                inserted[0] = True
+                parsed_d = handler.parse(diff_raw)
+                row_d = handler.intent(parsed_d, handler.verify(parsed_d, rt, "settle", async_v1.NOW), handler.price(parsed_d))
+                with _clear_booking_actor(), _independent_transaction(), storage_gcp_async_settle.admit_zero_reap_settle(True):
+                    storage_gcp_async_settle.enqueue(SpannerSettleOutbox(db, store._param_types), row_d, float("inf"))
+            return orig_zr(self, *args, **kwargs)
+
+        with _patch_attr(SpannerStore, "typed_record_zero_reap_settle", _insert_conflict_then_zr):
+            rec = ctx.record(raw, rt, stg, store, db, synchronous=True)
+        assert inserted[0] is True
+        return rec
+
+    if fault_id in (
+        "zero_reap_async_duplicate_on_excluded_reconciles",
+        "zero_reap_async_duplicate_on_price_error_reconciles",
+        "zero_reap_async_duplicate_on_admission_disabled_reconciles",
+    ):
+        case = async_v1.build_case(raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, fixture="outbox", tag=f"fault_replay:{fault_id}")
+        stg_override = (
+            async_v1_refused.make_settings(async_settle_handoff_mode="outbox", async_settle_enabled=False)
+            if fault_id == "zero_reap_async_duplicate_on_admission_disabled_reconciles"
+            else None
+        )
+        store, db, rt, stg, _ts = _seed_zero_reaped_outbox(case, settings=stg_override)
+        raw = case.wire_bytes()
+        _enqueue_async_intent(store, db, rt, raw)
+        if fault_id == "zero_reap_async_duplicate_on_excluded_reconciles":
+            replay_raw = async_v1_refused._mutate_retry_bytes(case, "exclusion")
+        elif fault_id == "zero_reap_async_duplicate_on_price_error_reconciles":
+            replay_raw = async_v1_refused._mutate_retry_bytes(case, "price")
+        else:
+            replay_raw = raw
+        return ctx.record(replay_raw, rt, stg, store, db, synchronous=False)
+
+    if fault_id == "zero_reap_sync_refund_no_generation":
+        case = async_v1.build_case(raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, kind="refund", fixture="outbox", tag=f"fault_replay:{fault_id}")
+        store, db, rt, stg, _ts = _seed_zero_reaped_outbox(case)
+        return ctx.record(case.wire_bytes(), rt, stg, store, db, kind="refund", synchronous=True)
+
+    if fault_id == "zero_reap_sync_settle_race_loser_rereads_winner":
+        case = async_v1.build_case(raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, fixture="outbox", tag=f"fault_replay:{fault_id}")
+        store, db, rt, stg, _ts = _seed_zero_reaped_outbox(case)
+        orig_zr = SpannerStore.typed_record_zero_reap_settle
+        state = {"fired": False, "in_winner": False}
+
+        def _winner_first(self: Any, *args: Any, **kwargs: Any) -> Any:
+            if state["in_winner"] or self is not store:
+                return orig_zr(self, *args, **kwargs)
+            if not state["fired"]:
+                state["fired"] = True
+                state["in_winner"] = True
+                try:
+                    with _clear_booking_actor(), _booking_actor("worker"):
+                        won = self.typed_record_zero_reap_settle(*args, **kwargs)
+                    assert won is not None and won[0].finalized is True
+                finally:
+                    state["in_winner"] = False
+            return orig_zr(self, *args, **kwargs)
+
+        with _patch_attr(SpannerStore, "typed_record_zero_reap_settle", _winner_first):
+            rec = ctx.record(case.wire_bytes(), rt, stg, store, db, synchronous=True)
+        assert state["fired"] is True
+        return rec
+
+    if fault_id == "zero_reap_sync_competing_zero_reap_after_initial_read":
+        case = async_v1.build_case(raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, fixture="outbox", tag=f"fault_replay:{fault_id}")
+        rt, stg = case.handler_runtime(), case.handler_settings()
+        store, db, _ = _async_v1_test_helpers.seed_open_reservation_for_case(case, runtime=rt, settings=stg)
+        reap_now = dt.datetime.fromtimestamp(async_v1.NOW, dt.UTC)
+        db.reservations[rid]["expires_at"] = reap_now - dt.timedelta(seconds=1)
+        orig_tfg = SpannerStore.typed_finalize_gateway
+        reaped = [False]
+
+        def _reap_before_finalize(self: Any, *args: Any, **kwargs: Any) -> Any:
+            if not reaped[0] and self is store:
+                reaped[0] = True
+                with _clear_booking_actor(), _booking_actor("worker"):
+                    store.reap_expired_reservations_result(now=reap_now, limit=200, snapshot_booking_enabled=False)
+                _commit_zero_reap_stamp(db, aid, reap_now)
+            return orig_tfg(self, *args, **kwargs)
+
+        with _patch_attr(SpannerStore, "typed_finalize_gateway", _reap_before_finalize):
+            rec = ctx.record(case.wire_bytes(), rt, stg, store, db, synchronous=True)
+        assert reaped[0] is True
+        return rec
+
+    if fault_id in (
+        "zero_reap_sync_leased_finalize_race_recovers",
+        "zero_reap_sync_leased_undecided_recovers",
+        "zero_reap_sync_leased_undecided_expired_recovers",
+    ):
+        case = async_v1.build_case(raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, fixture="outbox", tag=f"fault_replay:{fault_id}")
+        raw = case.wire_bytes()
+        rt = case.handler_runtime()
+        stg = async_v1_refused.make_settings(
+            async_settle_handoff_mode="outbox",
+            fastpath_pilot_workspaces=async_v1.WORKSPACE_ID,
+            async_settle_fastpath_overlap_workspaces=async_v1.WORKSPACE_ID,
+        )
+        store, db, _ = _async_v1_test_helpers.seed_open_reservation_for_case(
+            case, runtime=rt, settings=stg,
+            fastpath_envelope="sealed-overlap", fastpath_end_of_life="2099-01-01T00:00:00Z",
+            stage_d_boot_kid="boot-corpus-v1",
+        )
+        open_auth = store.get_gateway_authorization(aid)
+        assert open_auth is not None
+        if fault_id == "zero_reap_sync_leased_undecided_expired_recovers":
+            with _swap_store(store):
+                acc, exc = _setup_invoke(raw, runtime=rt, settings=stg, synchronous=False)
+                assert exc is None and acc is not None and acc.status_code == 202
+            target_now = async_v1.NOW + 10_801
+        else:
+            target_now = async_v1.NOW
+        reap_now = dt.datetime.fromtimestamp(target_now, dt.UTC)
+        pinned_apply_dt = _pinned_dt_module(reap_now)
+        fd_answer: dict[str, Any] = (
+            {"Status": "won", "Kind": "settle", "Charge": 75, "Outcome": "", "Cost": 0, "CostKnown": False}
+            if fault_id == "zero_reap_sync_leased_finalize_race_recovers"
+            else {"Status": "settled", "Outcome": "pending", "CostKnown": False, "Cost": 0}
+        )
+        fd_client = _make_front_door_client(fd_answer)
+        raced = [False]
+
+        def _do_leased_zero_reap() -> None:
+            if raced[0]:
+                return
+            raced[0] = True
+            with _clear_booking_actor(), _booking_actor("worker"):
+                fin = store.typed_finalize_leased_result(
+                    aid, success=False, actual_microdollars=0,
+                    selected_usage_type=UsageType.CREDITS, authorization_snapshot=open_auth, mark_intent=None,
+                )
+            assert fin is not None and fin[0].finalized is True
+            _commit_zero_reap_stamp(db, aid, reap_now)
+
+        orig_fwd = fastpath_settle.forward_terminal
+
+        def _fwd_then_reap(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return orig_fwd(*args, **kwargs)
+            finally:
+                _do_leased_zero_reap()
+
+        with (
+            _patch_attr(tr_config, "get_settings", lambda: stg),
+            _patch_attr(internal_gateway, "_fastpath_front_door", lambda _s: fd_client),
+            _patch_attr(settle_outbox_apply, "dt", pinned_apply_dt),
+            _patch_attr(fastpath_settle, "forward_terminal", _fwd_then_reap),
+        ):
+            rec = ctx.record(raw, rt, stg, store, db, synchronous=True, now=target_now)
+        assert raced[0] is True
+        return rec
+
+    if fault_id in (
+        "zero_reap_memory_fresh_accept_does_not_resolve",
+        "zero_reap_memory_duplicate_does_not_reconcile",
+    ):
+        case = async_v1.build_case(raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, fixture="memory", mode="async", tag=f"fault_replay:{fault_id}")
+        store, db, rt, stg, _ts = _seed_zero_reaped_outbox(case)
+        raw = case.wire_bytes()
+        if fault_id == "zero_reap_memory_duplicate_does_not_reconcile":
+            with _swap_store(store):
+                acc, exc = _setup_invoke(raw, runtime=rt, settings=stg, synchronous=False)
+                assert exc is None and acc is not None and acc.status_code == 202
+        return ctx.record(raw, rt, stg, store, db, synchronous=False)
+
+    if fault_id == "zero_reap_uncertain_sdk_unknown_maps_503":
+        case = async_v1.build_case(raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, fixture="outbox", tag=f"fault_replay:{fault_id}")
+        store, db, rt, stg, _ts = _seed_zero_reaped_outbox(case)
+        orig_get = SpannerSettleOutbox.get
+        hits = [0]
+
+        def _fail_second_get(self: Any, auth_id: str, intent_kind: str) -> Any:
+            hits[0] += 1
+            if hits[0] == 2:
+                raise Unknown("uncertain rpc status")
+            return orig_get(self, auth_id, intent_kind)
+
+        with _patch_attr(SpannerSettleOutbox, "get", _fail_second_get):
+            rec = ctx.record(case.wire_bytes(), rt, stg, store, db, synchronous=True)
+        assert hits[0] == 2
+        return rec
+
+    return None
+
+
 _FAULT_FAMILY_RECORDERS: tuple[Callable[[str, _FaultContext], dict[str, Any] | None], ...] = (
     _record_leased_disposition_fault,
     _record_credit_and_debt_fault,
     _record_activity_repair_fault,
     _record_admission_health_fault,
     _record_outbox_row_fault,
+    _record_zero_reap_fault,
     _record_other_storage_fault,
 )
 

@@ -375,6 +375,13 @@ class FakeAlreadyExists(_AlreadyExists):
         super().__init__(detail)
 
 
+class _CapturePhaseTls(threading.local):
+    """Per-thread capture-phase depth that yields a fresh slot when cloned via deepcopy."""
+
+    def __deepcopy__(self, _memo: dict[int, Any]) -> _CapturePhaseTls:
+        return _CapturePhaseTls()
+
+
 class FakeSpannerDatabase:
     """In-process Spanner replacement that simulates snapshot-isolation
     conflict-abort. Implements only the surface used by SpannerStore:
@@ -458,7 +465,7 @@ class FakeSpannerDatabase:
         self._owner_resolvers: list[tuple[object, Callable[[Any, str | None], str | None]]] = []
         self._transaction_run_capture_hooks: list[tuple[object, Callable[[object, Any, str | None], Any]]] = []
         self._transaction_run_hooks: list[tuple[object, Callable[[object, Any, str | None], Any]]] = []
-        self._capture_phase_tls = threading.local()
+        self._capture_phase_tls = _CapturePhaseTls()
         # Reentrant: reads take it too (see _holds_commit_lock), and commit-time
         # checks and batch_update re-enter read helpers on the same thread.
         self._commit_lock = threading.RLock()
