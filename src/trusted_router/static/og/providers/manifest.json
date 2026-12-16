@@ -46,10 +46,10 @@
   },
   "amazon-bedrock": {
     "card_version": 2,
-    "model_count": 39,
+    "model_count": 38,
     "name": "Amazon Bedrock",
     "privacy": "Policy documented",
-    "route_count": 78,
+    "route_count": 76,
     "route_mode": "Prepaid + BYOK",
     "slug": "amazon-bedrock"
   },
@@ -109,10 +109,10 @@
   },
   "bfl": {
     "card_version": 2,
-    "model_count": 8,
+    "model_count": 7,
     "name": "Black Forest Labs",
     "privacy": "Policy documented",
-    "route_count": 8,
+    "route_count": 7,
     "route_mode": "Prepaid",
     "slug": "bfl"
   },
@@ -181,10 +181,10 @@
   },
   "coralbricks": {
     "card_version": 2,
-    "model_count": 9,
+    "model_count": 13,
     "name": "CoralBricks",
     "privacy": "TR-funded ZDR",
-    "route_count": 9,
+    "route_count": 13,
     "route_mode": "Prepaid",
     "slug": "coralbricks"
   },
@@ -298,10 +298,10 @@
   },
   "fal": {
     "card_version": 2,
-    "model_count": 9,
+    "model_count": 19,
     "name": "fal.ai",
     "privacy": "Policy documented",
-    "route_count": 9,
+    "route_count": 19,
     "route_mode": "Prepaid",
     "slug": "fal"
   },
@@ -316,10 +316,10 @@
   },
   "fireworks": {
     "card_version": 2,
-    "model_count": 51,
+    "model_count": 52,
     "name": "Fireworks AI",
     "privacy": "Policy documented",
-    "route_count": 99,
+    "route_count": 101,
     "route_mode": "Prepaid + BYOK",
     "slug": "fireworks"
   },
@@ -649,10 +649,10 @@
   },
   "neurometric": {
     "card_version": 2,
-    "model_count": 4,
+    "model_count": 5,
     "name": "Neurometric AI",
     "privacy": "Policy documented",
-    "route_count": 4,
+    "route_count": 5,
     "route_mode": "Prepaid",
     "slug": "neurometric"
   },
@@ -694,10 +694,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 9,
+    "model_count": 11,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 9,
+    "route_count": 11,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -865,10 +865,10 @@
   },
   "sail-research": {
     "card_version": 2,
-    "model_count": 9,
+    "model_count": 11,
     "name": "Sail Research",
     "privacy": "Zero retention",
-    "route_count": 9,
+    "route_count": 11,
     "route_mode": "Prepaid",
     "slug": "sail-research"
   },
@@ -892,10 +892,10 @@
   },
   "scaledown": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 4,
     "name": "ScaleDown",
     "privacy": "Zero retention",
-    "route_count": 5,
+    "route_count": 4,
     "route_mode": "Prepaid",
     "slug": "scaledown"
   },
@@ -1045,10 +1045,10 @@
   },
   "wafer": {
     "card_version": 2,
-    "model_count": 11,
+    "model_count": 12,
     "name": "Wafer",
     "privacy": "Policy documented",
-    "route_count": 22,
+    "route_count": 24,
     "route_mode": "Prepaid + BYOK",
     "slug": "wafer"
   },

@@ -226,8 +226,13 @@ instance saturation, Spanner errors, and absence of requests on any one region.
 
 The payment-owning control plane (the legacy `combined` service during this
 cutover, and the future `control` service) claims auto-refill work every 30 seconds
-with leased, authorization-keyed idempotency. A pending request older than five minutes emits a
-fingerprinted `ops_alert`/Sentry issue (`auto-refill-outbox/stale`), and the worker
+with leased, authorization-keyed idempotency. A pending request whose due time
+passed five minutes ago without being resolved emits a fingerprinted
+`ops_alert`/Sentry issue (`auto-refill-outbox/stale`); the due time, not the queue
+time, because a request waits by design (60 s before its first check, a minute at a
+time while its settle lands, five minutes after a retryable outcome). A request still
+pending half an hour after it was queued emits `auto-refill-outbox/held`, and a
+`reconcile_required` outcome emits `auto-refill-outbox/reconcile` at once. The worker
 heartbeat is `scheduler:auto-refill-outbox`. Five minutes tolerates a short deploy
 or transient Stripe/control interruption but is far below the product timescale on
 which a customer expects the threshold refill to protect their remaining balance.

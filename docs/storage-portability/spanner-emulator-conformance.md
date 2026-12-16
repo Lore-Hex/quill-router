@@ -132,7 +132,7 @@ blanket exception. Other historical differences remain unexplained by design.
 For a local operator run, start the pinned emulator and select the operator's ADC:
 
 ```bash
-gcloud auth application-default login --account josephjavierperla@tt.live
+gcloud auth application-default login --account OPERATOR_ACCOUNT
 docker run --rm -d --name tr-schema-audit-emulator -p 127.0.0.1:9010:9010 \
   gcr.io/cloud-spanner-emulator/emulator@sha256:c6f3402f2599684f295a0fdefb6fbbbfb18a0e43e309ff5456ccb452a4570a79
 unset SPANNER_EMULATOR_HOST
