@@ -137,9 +137,9 @@ type Config struct {
 	RevokeEvery time.Duration
 	HoldLife    time.Duration
 	// AnswerReapSnapshot puts SnapshotSeq and Snapshot in a reap's answers,
-	// a terminal's and a disposition's. It is off until every gateway reads
-	// them. An owner's answer that a peer relays (RelayTerminal) has them
-	// either way.
+	// a terminal's and a disposition's. A gateway from before them passes
+	// over both. An owner's answer that a peer relays (RelayTerminal) has
+	// them either way.
 	AnswerReapSnapshot bool
 	Clock              func() time.Time
 }

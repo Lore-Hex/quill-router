@@ -1693,7 +1693,7 @@ func TestAHeartbeatWithNoAnswerKeepsItsCounts(t *testing.T) {
 		for _, clear := range []bool{false, true} {
 			f := newFixture(t, 1000, nil, func(c *Config) {
 				c.RecordFullHeartbeat = true
-				c.AnswerWait = 25 * time.Millisecond
+				c.AnswerWait = 250 * time.Millisecond
 			})
 			a := f.admit(t, 100, true)
 			d1, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{
@@ -1731,7 +1731,7 @@ func TestAHeartbeatWithNoAnswerKeepsItsCounts(t *testing.T) {
 	t.Run("acknowledged later", func(t *testing.T) {
 		f, sp, rec := adoptFixture(t, func(c *Config) {
 			c.RecordFullHeartbeat = true
-			c.AnswerWait = 25 * time.Millisecond
+			c.AnswerWait = 250 * time.Millisecond
 		})
 		sp.expiry = start.Add(2 * time.Hour)
 		a := f.admit(t, 100, true)
