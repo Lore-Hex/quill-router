@@ -331,7 +331,7 @@ def record_signup_attribution(
                 attribution_id=context.anonymous_id,
             )
         except Exception as exc:  # noqa: BLE001 - attribution never blocks signup.
-            log.warning(
+            _safe_warn(
                 "acquisition.google_click_encrypt_failed",
                 extra={
                     "event": "acquisition.google_click_encrypt_failed",
@@ -360,7 +360,7 @@ def record_signup_attribution(
     try:
         created = STORE.create_acquisition_attribution(record)
     except Exception as exc:  # noqa: BLE001 - analytics must never block signup.
-        log.warning(
+        _safe_warn(
             "acquisition.signup_write_failed",
             extra={
                 "workspace_fingerprint": _fingerprint(workspace_id),
@@ -486,7 +486,7 @@ def record_successful_api_call_safely(
             occurred_at=occurred_at,
         )
     except Exception as exc:  # noqa: BLE001 - analytics must never affect inference.
-        log.warning(
+        _safe_warn(
             "acquisition.milestone_write_failed",
             extra={
                 "workspace_fingerprint": _fingerprint(workspace_id),
@@ -515,6 +515,16 @@ def record_successful_api_call_safely(
     _defer_usage_check(workspace_id, remaining, anchor=anchor)
 
 
+def _safe_warn(event: str, *, extra: dict[str, object] | None = None) -> None:
+    try:
+        if extra is None:
+            log.warning(event)
+        else:
+            log.warning(event, extra=extra)
+    except Exception:  # noqa: S110 - analytics logging must never interrupt callers.
+        pass
+
+
 def record_credit_purchase(
     workspace_id: str,
     *,
@@ -522,33 +532,45 @@ def record_credit_purchase(
     payment_method: str,
 ) -> None:
     """Record a credited purchase. Call only after payment-ledger dedupe wins."""
-    occurred_at = iso_now()
     try:
-        record = STORE.record_acquisition_purchase(
-            workspace_id,
-            amount_microdollars=amount_microdollars,
-            occurred_at=occurred_at,
-        )
-    except Exception as exc:  # noqa: BLE001 - payment already committed; never fail webhook.
-        log.warning(
-            "acquisition.purchase_write_failed",
-            extra={
-                "workspace_fingerprint": _fingerprint(workspace_id),
-                "error": type(exc).__name__,
-            },
-        )
-        return
-    if record is None:
-        return
-    _log_conversion(
-        "acquisition.credit_purchase_completed",
-        record,
-        extra={
-            "amount_microdollars": amount_microdollars,
-            "payment_method": payment_method[:32],
-            "purchase_number": record.purchase_count,
-        },
-    )
+        occurred_at = iso_now()
+        try:
+            record = STORE.record_acquisition_purchase(
+                workspace_id,
+                amount_microdollars=amount_microdollars,
+                occurred_at=occurred_at,
+            )
+        except Exception as exc:  # noqa: BLE001 - payment already committed; never fail webhook.
+            _safe_warn(
+                "acquisition.purchase_write_failed",
+                extra={
+                    "workspace_fingerprint": _fingerprint(workspace_id),
+                    "error": type(exc).__name__,
+                },
+            )
+            return
+        if record is None:
+            return
+        try:
+            _log_conversion(
+                "acquisition.credit_purchase_completed",
+                record,
+                extra={
+                    "amount_microdollars": amount_microdollars,
+                    "payment_method": payment_method[:32],
+                    "purchase_number": record.purchase_count,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 - payment already committed; never fail webhook.
+            _safe_warn(
+                "acquisition.purchase_log_failed",
+                extra={
+                    "workspace_fingerprint": _fingerprint(workspace_id),
+                    "error": type(exc).__name__,
+                },
+            )
+    except Exception:  # noqa: S110 - analytics must never interrupt webhook callers.
+        pass
 
 
 def record_checkout_started(
@@ -556,17 +578,25 @@ def record_checkout_started(
     *,
     amount_microdollars: int,
     payment_method: str,
+    checkout_link_arm: str | None = None,
 ) -> bool:
     """Record the first successfully-created credit checkout for a workspace."""
-    record_free_credit_exhausted_safely(workspace_id)
-    return _record_post_signup_milestone_safely(
-        workspace_id,
-        "checkout_started",
-        extra={
+    try:
+        record_free_credit_exhausted_safely(workspace_id)
+        extra: dict[str, object] = {
             "amount_microdollars": max(0, amount_microdollars),
             "payment_method": payment_method[:32],
-        },
-    )
+        }
+        if checkout_link_arm:
+            extra["checkout_link_arm"] = checkout_link_arm
+        return _record_post_signup_milestone_safely(
+            workspace_id,
+            "checkout_started",
+            extra=extra,
+        )
+    except Exception:  # noqa: S110 - analytics must never interrupt checkout callers.
+        pass
+    return False
 
 
 def record_payment_method_saved(
@@ -575,11 +605,15 @@ def record_payment_method_saved(
     payment_method: str,
 ) -> bool:
     """Record the first reusable payment method confirmed by the processor."""
-    return _record_post_signup_milestone_safely(
-        workspace_id,
-        "payment_method_saved",
-        extra={"payment_method": payment_method[:32]},
-    )
+    try:
+        return _record_post_signup_milestone_safely(
+            workspace_id,
+            "payment_method_saved",
+            extra={"payment_method": payment_method[:32]},
+        )
+    except Exception:  # noqa: S110 - analytics must never interrupt billing callers.
+        pass
+    return False
 
 
 def record_free_credit_exhausted_safely(workspace_id: str) -> bool:
@@ -590,36 +624,40 @@ def record_free_credit_exhausted_safely(workspace_id: str) -> bool:
     successful inference hot path.
     """
     try:
-        record = STORE.get_acquisition_attribution(workspace_id)
-        if (
-            record is None
-            or record.starter_credit_microdollars <= 0
-            or "free_credit_exhausted" in record.milestones
-        ):
-            return False
-        from trusted_router.typed_balance import live_credit_summary
+        try:
+            record = STORE.get_acquisition_attribution(workspace_id)
+            if (
+                record is None
+                or record.starter_credit_microdollars <= 0
+                or "free_credit_exhausted" in record.milestones
+            ):
+                return False
+            from trusted_router.typed_balance import live_credit_summary
 
-        summary = live_credit_summary(workspace_id)
-        if summary is None:
+            summary = live_credit_summary(workspace_id)
+            if summary is None:
+                return False
+            if int(summary["total_usage"]) < record.starter_credit_microdollars:
+                return False
+        except Exception as exc:  # noqa: BLE001 - analytics never blocks billing.
+            _safe_warn(
+                "acquisition.free_credit_check_failed",
+                extra={
+                    "workspace_fingerprint": _fingerprint(workspace_id),
+                    "error": type(exc).__name__,
+                },
+            )
             return False
-        if int(summary["total_usage"]) < record.starter_credit_microdollars:
-            return False
-    except Exception as exc:  # noqa: BLE001 - analytics never blocks billing.
-        log.warning(
-            "acquisition.free_credit_check_failed",
+        return _record_post_signup_milestone_safely(
+            workspace_id,
+            "free_credit_exhausted",
             extra={
-                "workspace_fingerprint": _fingerprint(workspace_id),
-                "error": type(exc).__name__,
+                "starter_credit_microdollars": record.starter_credit_microdollars,
             },
         )
-        return False
-    return _record_post_signup_milestone_safely(
-        workspace_id,
-        "free_credit_exhausted",
-        extra={
-            "starter_credit_microdollars": record.starter_credit_microdollars,
-        },
-    )
+    except Exception:  # noqa: S110 - analytics never blocks billing or checkout.
+        pass
+    return False
 
 
 def _record_post_signup_milestone_safely(
@@ -638,7 +676,7 @@ def _record_post_signup_milestone_safely(
             occurred_at=occurred_at,
         )
     except Exception as exc:  # noqa: BLE001 - analytics never blocks product flows.
-        log.warning(
+        _safe_warn(
             "acquisition.milestone_write_failed",
             extra={
                 "workspace_fingerprint": _fingerprint(workspace_id),
@@ -649,7 +687,17 @@ def _record_post_signup_milestone_safely(
         return False
     if record is None or milestone not in claimed:
         return False
-    _log_conversion(f"acquisition.{milestone}", record, extra=extra)
+    try:
+        _log_conversion(f"acquisition.{milestone}", record, extra=extra)
+    except Exception as exc:  # noqa: BLE001 - analytics never blocks product flows.
+        _safe_warn(
+            "acquisition.milestone_log_failed",
+            extra={
+                "workspace_fingerprint": _fingerprint(workspace_id),
+                "milestone": milestone,
+                "error": type(exc).__name__,
+            },
+        )
     return True
 
 
@@ -742,7 +790,7 @@ def track_console(
             'observation_id': observation_id or str(uuid.uuid4()),
         })
     except Exception:  # noqa: BLE001 - observational analytics must fail open.
-        log.warning('console.telemetry_failed')
+        _safe_warn('console.telemetry_failed')
 
 
 def exchange_site_campaign(request: Request, campaign: object) -> dict[str, str]:

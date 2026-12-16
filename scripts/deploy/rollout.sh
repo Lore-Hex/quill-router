@@ -708,6 +708,11 @@ ENV_VARS=(
   "TR_ROUTABLE_ENABLED=false"
   "TR_ROUTABLE_API_BASE_URL=https://api.routable.com"
   "TR_CHECKOUT_CARD_FEE_MINIMUM_CENTS=80"
+  # Stripe Link on/off checkout test (plain Stripe PaymentMethodConfiguration
+  # id and 0-100 workspace percentage). Both default off so a routine rollout
+  # leaves Link enabled unless overridden at deploy time.
+  "TR_STRIPE_NO_LINK_PAYMENT_METHOD_CONFIGURATION=${TR_STRIPE_NO_LINK_PAYMENT_METHOD_CONFIGURATION:-}"
+  "TR_STRIPE_NO_LINK_TEST_PERCENT=${TR_STRIPE_NO_LINK_TEST_PERCENT:-0}"
   # Axiom log shipping. Token comes from Secret Manager via the
   # add_secret_env_if_exists block above; dataset name is plain config.
   # Empty AXIOM_API_TOKEN at runtime → handler is not registered (graceful no-op).

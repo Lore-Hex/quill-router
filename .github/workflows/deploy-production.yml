@@ -643,6 +643,8 @@ jobs:
         env:
           IMAGE_TAG: ${{ needs.select-release.outputs.sha }}
           TR_TRUST_STRIPE_ACCOUNT_ID: ${{ vars.TR_TRUST_STRIPE_ACCOUNT_ID || '' }}
+          TR_STRIPE_NO_LINK_PAYMENT_METHOD_CONFIGURATION: ${{ vars.TR_STRIPE_NO_LINK_PAYMENT_METHOD_CONFIGURATION || '' }}
+          TR_STRIPE_NO_LINK_TEST_PERCENT: ${{ vars.TR_STRIPE_NO_LINK_TEST_PERCENT || '' }}
           TR_POOL_DEPLOY: ${{ vars.TR_POOL_DEPLOY || '0' }}
           TR_AUCTION_ALLOWED_WORKSPACES: ${{ secrets.TR_AUCTION_ALLOWED_WORKSPACES || '' }}
           TR_AUCTION_SELLING_PROVIDERS: ${{ secrets.TR_AUCTION_SELLING_PROVIDERS || '' }}
