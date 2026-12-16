@@ -564,7 +564,28 @@ locals {
   #   back to 3d7a85424, never below it once a node has run this release: that
   #   release reads the several packs a lease may now have and tells an absent
   #   row from a failed read.
-  fastpath_release        = "65dd82ae5b8c925c6190f225aaa9b7d20b623767"
+  # 0a9419f01 (#3563, #3566): the first of two releases for a heartbeat's
+  #   token counts and endpoint (docs/runbooks/fastpath-deploy.md, "A record
+  #   field the auditors must read first"). Every reader takes them, and the
+  #   two defaults that write them (RecordFullHeartbeat, AnswerReapSnapshot)
+  #   are off, so ordinary traffic has the same records and answers as on
+  #   65dd82ae5. No schema, policy member, node flag or startup attribute
+  #   changes. What else changes on a node:
+  #   - the auditor refuses a commit that writes a hold whose snapshot is not
+  #     whole, never reaps a hold with no snapshot that no hand-off listed,
+  #     and stops a drain at a reap whose row disagrees with its hold.
+  #     fastpathctl audit lists such holds, so each workspace with a
+  #     lease is audited with this release's own fastpathctl before the pin;
+  #   - a front door refuses a heartbeat with a number missing or null, and
+  #     reads an owner's answer strictly: one that breaks the rules is an
+  #     owner not reached;
+  #   - a drain row the auditor cannot apply is logged once a lease.
+  #   Other fastpath changes since 65dd82ae5 are tests, the canary gate's test
+  #   package and test vectors. Both nodes and the load generator must run this
+  #   release before the next one, with both defaults on, is pinned. Roll back
+  #   to 65dd82ae5 one drained node at a time, and only until that next release
+  #   has run on any node.
+  fastpath_release        = "0a9419f019468072032e1ab501eba1b52c13c779"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -582,6 +603,10 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "0a9419f019468072032e1ab501eba1b52c13c779" = {
+      fastpath   = "5459587de7c5c17b4af6ab5ef03aba685ed3cc5b450176b5fa6840a3ca32b70b"
+      sha256sums = "3aceb8c2b1d394b487314f6ecfaca4cd3dbb8b722938ce9dc6822904e5136d7c"
+    }
     "65dd82ae5b8c925c6190f225aaa9b7d20b623767" = {
       fastpath   = "88740214f41bf597854f3aa60b81fe02a65fec0808dfa26062e8c2e86a34cb66"
       sha256sums = "4d48bcfc7b5a7e60a83812abe97a48261ae99a96a0bfc71eb1fb5cd747df659f"
