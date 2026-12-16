@@ -234,7 +234,7 @@ func (s *Store) WaitLeasedInserts() { s.leased.running.Wait() }
 // then the take's), so the take is never served on an ended context. An
 // error is a client with no session: the process does not start.
 func (s *Store) WarmSession() error {
-	ctx, cancel := context.WithTimeout(context.Background(), WarmSessionWait)
+	ctx, cancel := withTimeout(context.Background(), WarmSessionWait)
 	defer cancel()
 	ro := s.client.Single()
 	defer ro.Close()
@@ -249,6 +249,11 @@ const WarmSessionWait = 2 * time.Minute
 // leasedBegun runs once a callback has marked its transaction begun; a
 // test stretches the moment to the deadline.
 var leasedBegun = func() {}
+
+// withTimeout bounds the session's warm-up, an insert, its read-back, and a
+// transaction of the backfill or the census; a test ends those contexts
+// itself.
+var withTimeout = context.WithTimeout
 
 // errAbandoned is the callback's refusal once its insert has ended without
 // it: the transaction it would have committed was answered Failed.
@@ -301,7 +306,8 @@ func (s *Store) InsertLeasedAuthorization(ctx context.Context, a gwauth.Authoriz
 	if checkLeasedRows(a, r) != nil {
 		return Failed, codes.InvalidArgument
 	}
-	deadline := time.Now().Add(InsertDeadline)
+	deadline, stop := withTimeout(context.Background(), InsertDeadline)
+	defer stop()
 	mutations := leasedMutations(a, r)
 	// The transaction's context ends when its goroutine is done with it, or
 	// at the deadline once the callback has begun; never while its session
@@ -359,18 +365,16 @@ func (s *Store) InsertLeasedAuthorization(ctx context.Context, a gwauth.Authoriz
 				}, spanner.TransactionOptions{TransactionTag: LeasedEdgeTag})
 			// Retried once, only while nothing was sent and the deadline has
 			// not come: never a take for an insert already answered.
-			if err == nil || runs.Load() > 0 || state.Load() == txAbandoned || !time.Now().Before(deadline) {
+			if err == nil || runs.Load() > 0 || state.Load() == txAbandoned || deadline.Err() != nil {
 				break
 			}
 		}
 		done <- result{err, runs.Load(), leasedInsertReportCode(err, context.Cause(txCtx))}
 	}()
-	timer := time.NewTimer(time.Until(deadline))
-	defer timer.Stop()
 	var res result
 	select {
 	case res = <-done:
-	case <-timer.C:
+	case <-deadline.Done():
 		if state.CompareAndSwap(txPending, txAbandoned) {
 			// The callback never began: nothing was sent, and the callback
 			// refuses before it buffers anything if the session comes later.
@@ -523,7 +527,7 @@ const (
 // NULL told from an empty string: a 200 is answered only for a row whose
 // content is ours.
 func (s *Store) readOurRow(a gwauth.AuthorizationRow) (rowUnderOurID, error) {
-	readCtx, cancel := context.WithTimeout(context.Background(), ReadBackDeadline)
+	readCtx, cancel := withTimeout(context.Background(), ReadBackDeadline)
 	defer cancel()
 	row, err := s.client.Single().ReadRowWithOptions(readCtx, "tr_gateway_authorization",
 		spanner.Key{a.AuthorizationID}, storedAuthorizationColumns, &spanner.ReadOptions{RequestTag: LeasedEdgeTag})

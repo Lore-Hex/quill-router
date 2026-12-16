@@ -965,24 +965,18 @@ func TestBackfillLeaseIDsSameTransactionForRetiredLeaseAndIndexUsed(t *testing.T
 		tag      string
 		priority spannerpb.RequestOptions_Priority
 		txn      *spannerpb.TransactionSelector
-		hasDL    bool
-		dl       time.Time
-		at       time.Time
+		bounded  bool
 	}
 	type readEvent struct {
 		table    string
 		tag      string
 		priority spannerpb.RequestOptions_Priority
-		hasDL    bool
-		dl       time.Time
-		at       time.Time
+		bounded  bool
 	}
 	type commitEvent struct {
 		txnTag   string
 		priority spannerpb.RequestOptions_Priority
-		hasDL    bool
-		dl       time.Time
-		at       time.Time
+		bounded  bool
 	}
 	var mu sync.Mutex
 	var sqlEvs []sqlEvent
@@ -990,8 +984,7 @@ func TestBackfillLeaseIDsSameTransactionForRetiredLeaseAndIndexUsed(t *testing.T
 	var commitEvs []commitEvent
 	var roBegins []*spannerpb.TransactionOptions_ReadOnly
 	note := func(ictx context.Context, m any) {
-		dl, hasDL := ictx.Deadline()
-		now := time.Now()
+		bounded := ictx.Value(timeoutKey{}) == DefaultTxnTimeout && ictx.Value(callersKey{}) != nil
 		mu.Lock()
 		defer mu.Unlock()
 		switch r := m.(type) {
@@ -1003,18 +996,14 @@ func TestBackfillLeaseIDsSameTransactionForRetiredLeaseAndIndexUsed(t *testing.T
 			commitEvs = append(commitEvs, commitEvent{
 				txnTag:   r.GetRequestOptions().GetTransactionTag(),
 				priority: r.GetRequestOptions().GetPriority(),
-				hasDL:    hasDL,
-				dl:       dl,
-				at:       now,
+				bounded:  bounded,
 			})
 		case *spannerpb.ReadRequest:
 			readEvs = append(readEvs, readEvent{
 				table:    r.GetTable(),
 				tag:      r.GetRequestOptions().GetRequestTag(),
 				priority: r.GetRequestOptions().GetPriority(),
-				hasDL:    hasDL,
-				dl:       dl,
-				at:       now,
+				bounded:  bounded,
 			})
 		case *spannerpb.ExecuteSqlRequest:
 			if ro := r.GetTransaction().GetBegin().GetReadOnly(); ro != nil {
@@ -1026,9 +1015,7 @@ func TestBackfillLeaseIDsSameTransactionForRetiredLeaseAndIndexUsed(t *testing.T
 				tag:      r.GetRequestOptions().GetRequestTag(),
 				priority: r.GetRequestOptions().GetPriority(),
 				txn:      proto.Clone(r.GetTransaction()).(*spannerpb.TransactionSelector),
-				hasDL:    hasDL,
-				dl:       dl,
-				at:       now,
+				bounded:  bounded,
 			})
 		}
 	}
@@ -1078,9 +1065,7 @@ func TestBackfillLeaseIDsSameTransactionForRetiredLeaseAndIndexUsed(t *testing.T
 	sqlEvs, readEvs, commitEvs, roBegins = nil, nil, nil, nil
 	mu.Unlock()
 
-	parentCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
-	parentDL, _ := parentCtx.Deadline()
+	parentCtx := context.WithValue(context.Background(), callersKey{}, true)
 
 	res, err := s.BackfillLeaseIDs(parentCtx, LeaseIDBackfillOptions{
 		CheckedAt:    checkedAt,
@@ -1095,10 +1080,10 @@ func TestBackfillLeaseIDsSameTransactionForRetiredLeaseAndIndexUsed(t *testing.T
 		t.Fatalf("result=%+v attempts=%d", res, attempts.Load())
 	}
 
-	checkDL := func(label string, hasDL bool, dl, at time.Time) {
+	checkDL := func(label string, bounded bool) {
 		t.Helper()
-		if !hasDL || !dl.Before(parentDL.Add(-5*time.Minute)) || dl.Sub(at) > DefaultTxnTimeout+time.Second {
-			t.Fatalf("%s deadline not bounded by DefaultTxnTimeout inside parent: hasDL=%v rem=%v", label, hasDL, dl.Sub(at))
+		if !bounded {
+			t.Fatalf("%s is not bounded by DefaultTxnTimeout inside the caller's context", label)
 		}
 	}
 
@@ -1113,7 +1098,7 @@ func TestBackfillLeaseIDsSameTransactionForRetiredLeaseAndIndexUsed(t *testing.T
 		if e.priority != spannerpb.RequestOptions_PRIORITY_LOW {
 			t.Fatalf("SQL missing PRIORITY_LOW: %+v", e)
 		}
-		checkDL("sql "+e.sql, e.hasDL, e.dl, e.at)
+		checkDL("sql "+e.sql, e.bounded)
 		if strings.Contains(e.sql, "FROM tr_reservation") {
 			if !strings.Contains(e.sql, "FORCE_INDEX=tr_reservation_by_expiry") || !strings.Contains(e.sql, "LIMIT @limit") {
 				t.Fatalf("reservation page query missing index hint or limit: %+v", e)
@@ -1153,7 +1138,7 @@ func TestBackfillLeaseIDsSameTransactionForRetiredLeaseAndIndexUsed(t *testing.T
 		if e.tag != tag(backfillOp) || e.priority != spannerpb.RequestOptions_PRIORITY_LOW {
 			t.Fatalf("Read missing backfill tag or PRIORITY_LOW: %+v", e)
 		}
-		checkDL("read "+e.table, e.hasDL, e.dl, e.at)
+		checkDL("read "+e.table, e.bounded)
 	}
 	taggedCommits := 0
 	for _, e := range commitEvs {
@@ -1164,7 +1149,7 @@ func TestBackfillLeaseIDsSameTransactionForRetiredLeaseAndIndexUsed(t *testing.T
 		if e.priority != spannerpb.RequestOptions_PRIORITY_LOW {
 			t.Fatalf("Commit missing PRIORITY_LOW: %+v", e)
 		}
-		checkDL("commit", e.hasDL, e.dl, e.at)
+		checkDL("commit", e.bounded)
 	}
 	if taggedCommits < 6 {
 		t.Fatalf("expected at least 6 tagged Commit RPCs, got %d", taggedCommits)
@@ -1272,32 +1257,25 @@ func TestBackfillLeaseIDsNotFoundPropagatesAndErrorsSanitized(t *testing.T) {
 	})
 
 	t.Run("per_row_txn_timeout_enforced", func(t *testing.T) {
+		deadline := newDeadline()
 		s, rawDB, _ := interceptedStore(t, "bftmo", nil, func(ictx context.Context, _ string, msg any) error {
 			if r, ok := msg.(*spannerpb.ReadRequest); ok && r.GetTable() == "tr_lease" {
-				<-ictx.Done()
-				return status.FromContextError(ictx.Err()).Err()
+				return deadline.expire(ictx)
 			}
 			return nil
 		})
+		deadlinesAre(t, map[time.Duration]*manualDeadline{time.Minute: deadline})
 		seedLeaseOn(t, rawDB, ws, lease, nil, nil)
 		insertBackfillPair(t, rawDB, "r-1", "a-1", ws, false, false, &exp, &before, before, nil,
 			envelopePayload("a-1", "r-1", ws, "cur|"+ws+"|"+lease))
-		parentCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		began := time.Now()
-		_, err := s.BackfillLeaseIDs(parentCtx, LeaseIDBackfillOptions{
-			CheckedAt: checkedAt,
-			Apply:     true,
-			// The page read before the stuck row is bounded by this too, so it
-			// leaves room for a slow emulator.
-			TxnTimeout:   2 * time.Second,
+		_, err := s.BackfillLeaseIDs(ctx, LeaseIDBackfillOptions{
+			CheckedAt:    checkedAt,
+			Apply:        true,
+			TxnTimeout:   time.Minute,
 			OpenEnvelope: testOpener("cur"),
 		})
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("expected DeadlineExceeded, got %v", err)
-		}
-		if took := time.Since(began); took > 15*time.Second {
-			t.Fatalf("per-row timeout took too long: %v", took)
 		}
 		assertCleanErr(t, err, codes.DeadlineExceeded, "a-1")
 	})

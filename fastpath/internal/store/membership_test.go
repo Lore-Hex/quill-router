@@ -124,19 +124,18 @@ func TestMembersAreLiveBySpannersTime(t *testing.T) {
 		t.Fatalf("a member that joined at %v is not live within an hour", joined)
 	}
 	cfg := testConfig()
-	cfg.LiveFor = 50 * time.Millisecond
+	cfg.LiveFor = time.Nanosecond // Any later read is at least a microsecond later.
 	brief, err := New(shared, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(100 * time.Millisecond)
 	members, read, err := brief.Members(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, m := range members {
-		if m.Address == address && (m.Live || read.Sub(m.HeartbeatAt) < 50*time.Millisecond) {
-			t.Fatalf("a heartbeat %v before the read is live within 50 ms", read.Sub(m.HeartbeatAt))
+		if m.Address == address && (m.Live || read.Sub(m.HeartbeatAt) < cfg.LiveFor) {
+			t.Fatalf("a heartbeat %v before the read is live within %v", read.Sub(m.HeartbeatAt), cfg.LiveFor)
 		}
 	}
 }
