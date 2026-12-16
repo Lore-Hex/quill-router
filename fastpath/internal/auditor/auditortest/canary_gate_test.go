@@ -626,70 +626,78 @@ func TestEvalCanaryGateImpossibleMeasurements(t *testing.T) {
 // one commit under way at an edge, which the next bucket cancels.
 func TestEvalCanaryGateReconcilesBucketCounts(t *testing.T) {
 	const mismatch, inconsistent, bytes = "bucket count mismatch", "inconsistent bucket counts", "avg_bytes exceeds estimate"
-	type node struct{ minute, commits int64 } // of the window; 11 to 20 is the second bucket
+	// A minute of the window, where 11 to 20 is the second bucket, and the
+	// estimate of each of its commits.
+	type node struct {
+		minute int
+		est    []int64
+	}
+	n := func(commits int) []int64 { return slices.Repeat([]int64{10_000}, commits) }
 	type row struct {
 		attempts, commits, aborts, retries int64
 		avgBytes                           float64
 	}
 	// The first bucket holds one commit with the required shapes. The cases are
-	// about the three after it; each commit is estimated at 10,000 bytes, and at
-	// 4,000 in minute 18.
+	// about the three after it.
 	for _, tc := range []struct {
 		name string
 		node []node
 		rows [3]*row
 		want string
 	}{
-		{"equal", []node{{12, 5}}, [3]*row{{5, 5, 0, 0, 10}}, ""},
-		{"retries", []node{{12, 5}}, [3]*row{{8, 8, 3, 3, 10}}, ""},
-		{"a retry aborted before its commit", []node{{12, 5}}, [3]*row{{6, 5, 1, 1, 10}}, ""},
-		{"unreported commits beside aborts before commit", []node{{12, 5}}, [3]*row{{11, 8, 3, 3, 10}}, mismatch},
-		{"one fewer", []node{{12, 5}}, [3]*row{{4, 4, 0, 0, 10}}, mismatch},
-		{"one more", []node{{12, 5}}, [3]*row{{6, 6, 0, 0, 10}}, mismatch},
+		{"equal", []node{{12, n(5)}}, [3]*row{{5, 5, 0, 0, 10}}, ""},
+		{"retries", []node{{12, n(5)}}, [3]*row{{8, 8, 3, 3, 10}}, ""},
+		{"a retry aborted before its commit", []node{{12, n(5)}}, [3]*row{{6, 5, 1, 1, 10}}, ""},
+		{"unreported commits beside aborts before commit", []node{{12, n(5)}}, [3]*row{{11, 8, 3, 3, 10}}, mismatch},
+		{"one fewer", []node{{12, n(5)}}, [3]*row{{4, 4, 0, 0, 10}}, mismatch},
+		{"one more", []node{{12, n(5)}}, [3]*row{{6, 6, 0, 0, 10}}, mismatch},
 
-		{"finished after the edge", []node{{20, 5}, {22, 5}}, [3]*row{{4, 4, 0, 0, 10}, {6, 6, 0, 0, 10}}, ""},
-		{"finished after the edge, into a quiet bucket", []node{{20, 5}}, [3]*row{{4, 4, 0, 0, 10}, {1, 1, 0, 0, 10}}, ""},
-		{"aborted before the edge, retried after it", []node{{12, 5}, {21, 5}}, [3]*row{{6, 6, 1, 0, 10}, {5, 5, 0, 1, 10}}, inconsistent},
-		{"one more, then one fewer", []node{{12, 5}, {21, 5}}, [3]*row{{6, 6, 0, 0, 10}, {4, 4, 0, 0, 10}}, mismatch},
-		{"one fewer, none beside the edge", []node{{19, 5}, {22, 5}}, [3]*row{{4, 4, 0, 0, 10}, {6, 6, 0, 0, 10}}, mismatch},
-		{"never made up", []node{{20, 5}, {30, 5}}, [3]*row{{4, 4, 0, 0, 10}, {5, 5, 0, 0, 10}}, mismatch},
-		{"never made up, then quiet", []node{{20, 5}}, [3]*row{{4, 4, 0, 0, 10}}, mismatch},
-		{"one fewer in each bucket", []node{{20, 5}, {30, 5}, {40, 5}}, [3]*row{{4, 4, 0, 0, 10}, {4, 4, 0, 0, 10}, {4, 4, 0, 0, 10}}, mismatch},
-		{"one fewer twice, made up once", []node{{20, 5}, {30, 5}, {32, 5}}, [3]*row{{4, 4, 0, 0, 10}, {4, 4, 0, 0, 10}, {6, 6, 0, 0, 10}}, mismatch},
-		{"two over the edge", []node{{20, 5}, {22, 5}}, [3]*row{{3, 3, 0, 0, 10}, {7, 7, 0, 0, 10}}, mismatch},
-		{"two over the edge, one made up", []node{{20, 5}, {22, 5}}, [3]*row{{3, 3, 0, 0, 10}, {6, 6, 0, 0, 10}}, mismatch},
-		{"one more in each bucket", []node{{20, 5}, {22, 5}}, [3]*row{{6, 6, 0, 0, 10}, {6, 6, 0, 0, 10}}, mismatch},
-		{"made up twice over", []node{{20, 5}, {22, 5}}, [3]*row{{4, 4, 0, 0, 10}, {7, 7, 0, 0, 10}}, mismatch},
-		{"open at the end", []node{{40, 5}}, [3]*row{nil, nil, {4, 4, 0, 0, 10}}, mismatch},
+		{"finished after the edge", []node{{20, n(5)}, {22, n(5)}}, [3]*row{{4, 4, 0, 0, 10}, {6, 6, 0, 0, 10}}, ""},
+		{"finished after the edge, into a quiet bucket", []node{{20, n(5)}}, [3]*row{{4, 4, 0, 0, 10}, {1, 1, 0, 0, 10}}, ""},
+		{"aborted before the edge, retried after it", []node{{12, n(5)}, {21, n(5)}}, [3]*row{{6, 6, 1, 0, 10}, {5, 5, 0, 1, 10}}, inconsistent},
+		{"one more, then one fewer", []node{{12, n(5)}, {21, n(5)}}, [3]*row{{6, 6, 0, 0, 10}, {4, 4, 0, 0, 10}}, mismatch},
+		{"one fewer, none beside the edge", []node{{19, n(5)}, {22, n(5)}}, [3]*row{{4, 4, 0, 0, 10}, {6, 6, 0, 0, 10}}, mismatch},
+		{"never made up", []node{{20, n(5)}, {30, n(5)}}, [3]*row{{4, 4, 0, 0, 10}, {5, 5, 0, 0, 10}}, mismatch},
+		{"never made up, then quiet", []node{{20, n(5)}}, [3]*row{{4, 4, 0, 0, 10}}, mismatch},
+		{"one fewer in each bucket", []node{{20, n(5)}, {30, n(5)}, {40, n(5)}}, [3]*row{{4, 4, 0, 0, 10}, {4, 4, 0, 0, 10}, {4, 4, 0, 0, 10}}, mismatch},
+		{"one fewer twice, made up once", []node{{20, n(5)}, {30, n(5)}, {32, n(5)}}, [3]*row{{4, 4, 0, 0, 10}, {4, 4, 0, 0, 10}, {6, 6, 0, 0, 10}}, mismatch},
+		{"two over the edge", []node{{20, n(5)}, {22, n(5)}}, [3]*row{{3, 3, 0, 0, 10}, {7, 7, 0, 0, 10}}, mismatch},
+		{"two over the edge, one made up", []node{{20, n(5)}, {22, n(5)}}, [3]*row{{3, 3, 0, 0, 10}, {6, 6, 0, 0, 10}}, mismatch},
+		{"one more in each bucket", []node{{20, n(5)}, {22, n(5)}}, [3]*row{{6, 6, 0, 0, 10}, {6, 6, 0, 0, 10}}, mismatch},
+		{"made up twice over", []node{{20, n(5)}, {22, n(5)}}, [3]*row{{4, 4, 0, 0, 10}, {7, 7, 0, 0, 10}}, mismatch},
+		{"open at the end", []node{{40, n(5)}}, [3]*row{nil, nil, {4, 4, 0, 0, 10}}, mismatch},
 
-		{"bytes at the estimate", []node{{12, 2}}, [3]*row{{2, 2, 0, 0, 10_000}}, ""},
-		{"bytes over the estimate", []node{{12, 2}}, [3]*row{{2, 2, 0, 0, 10_001}}, bytes},
-		{"bytes over the estimate, averaged with an aborted attempt", []node{{12, 1}}, [3]*row{{2, 2, 1, 1, 5_000.5}}, bytes},
-		{"bytes over the estimate, past the edge", []node{{20, 2}}, [3]*row{{1, 1, 0, 0, 5_000}, {1, 1, 0, 0, 30_000}}, bytes},
-		{"bytes over the estimate, only with those past the edge", []node{{18, 1}, {20, 1}}, [3]*row{{1, 1, 0, 0, 4_000.5}, {1, 1, 0, 0, 10_000}}, bytes},
-		{"bytes over the estimate of any commit beside the edge", []node{{19, 1}, {20, 1}}, [3]*row{{1, 1, 0, 0, 5_000}, {1, 1, 0, 0, 10_000.5}}, bytes},
-		{"bytes over the estimate, made up past the edge", []node{{20, 2}, {22, 1}}, [3]*row{{1, 1, 0, 0, 10_000.5}, {2, 2, 0, 0, 4_000}}, bytes},
-		{"bytes at the estimate, past the edge", []node{{20, 2}}, [3]*row{{1, 1, 0, 0, 10_000}, {1, 1, 0, 0, 10_000}}, ""},
+		{"bytes at the estimate", []node{{12, n(2)}}, [3]*row{{2, 2, 0, 0, 10_000}}, ""},
+		{"bytes over the estimate", []node{{12, n(2)}}, [3]*row{{2, 2, 0, 0, 10_001}}, bytes},
+		{"bytes over the estimate, averaged with an aborted attempt", []node{{12, n(1)}}, [3]*row{{2, 2, 1, 1, 5_000.5}}, bytes},
+		{"bytes over the estimate, past the edge", []node{{20, n(2)}}, [3]*row{{1, 1, 0, 0, 5_000}, {1, 1, 0, 0, 30_000}}, bytes},
+		{"bytes over the estimate, only with those past the edge", []node{{20, []int64{4_000, 10_000}}}, [3]*row{{1, 1, 0, 0, 4_000.5}, {1, 1, 0, 0, 10_000}}, bytes},
+		{"bytes over the estimate of the commit that stayed", []node{{18, []int64{4_000}}, {20, n(1)}}, [3]*row{{1, 1, 0, 0, 4_000.5}, {1, 1, 0, 0, 8_000}}, bytes},
+		{"bytes at the estimate of the commit that stayed", []node{{18, []int64{4_000}}, {20, n(1)}}, [3]*row{{1, 1, 0, 0, 4_000}, {1, 1, 0, 0, 10_000}}, ""},
+		{"bytes at the estimate of the larger that stayed", []node{{20, []int64{4_000, 4_000, 10_000}}}, [3]*row{{2, 2, 0, 0, 6_000}, {1, 1, 0, 0, 4_000}}, ""},
+		{"bytes over the estimate of any commit beside the edge", []node{{19, n(1)}, {20, n(1)}}, [3]*row{{1, 1, 0, 0, 5_000}, {1, 1, 0, 0, 10_000.5}}, bytes},
+		{"bytes over the bucket's average estimate", []node{{18, n(1)}, {20, []int64{4_000}}}, [3]*row{{1, 1, 0, 0, 7_000.5}, {1, 1, 0, 0, 10}}, bytes},
+		{"bytes at the estimate, past the edge", []node{{20, n(2)}}, [3]*row{{1, 1, 0, 0, 10_000}, {1, 1, 0, 0, 10_000}}, ""},
 
-		{"a retry from before the window, beside an unreported commit", []node{{12, 1}}, [3]*row{{2, 2, 0, 1, 10}}, inconsistent},
-		{"an abort never retried", []node{{12, 6}}, [3]*row{{6, 6, 1, 0, 10}}, inconsistent},
+		{"a retry from before the window, beside an unreported commit", []node{{12, n(1)}}, [3]*row{{2, 2, 0, 1, 10}}, inconsistent},
+		{"an abort never retried", []node{{12, n(6)}}, [3]*row{{6, 6, 1, 0, 10}}, inconsistent},
 		{"negative attempts", nil, [3]*row{{-1, -1, 0, 0, 10}}, inconsistent},
-		{"negative retries", []node{{12, 5}}, [3]*row{{4, 5, -1, -1, 10}}, inconsistent},
+		{"negative retries", []node{{12, n(5)}}, [3]*row{{4, 5, -1, -1, 10}}, inconsistent},
 		{"nothing but a retry", nil, [3]*row{{1, 1, 1, 1, 0}}, inconsistent},
 		{"more retries than attempts", nil, [3]*row{{1, 1, 2, 2, 10}}, inconsistent},
-		{"more commits than attempts", []node{{12, 5}}, [3]*row{{5, 6, 0, 0, 10}}, inconsistent},
-		{"fewer commits than transactions", []node{{12, 5}}, [3]*row{{5, 4, 0, 0, 10}}, inconsistent},
+		{"more commits than attempts", []node{{12, n(5)}}, [3]*row{{5, 6, 0, 0, 10}}, inconsistent},
+		{"fewer commits than transactions", []node{{12, n(5)}}, [3]*row{{5, 4, 0, 0, 10}}, inconsistent},
 	} {
 		in := makeWindowInput(4, 1, 1, 1, 1)
 		for _, n := range tc.node {
 			end := in.StartUTC.Add(time.Duration(n.minute) * time.Minute)
-			est := int64(10_000)
-			if n.minute == 18 {
-				est = 4_000
+			commits, est := int64(len(n.est)), int64(0)
+			for _, b := range n.est {
+				est += b
 			}
 			i := slices.IndexFunc(in.Lines, func(l string) bool { return strings.Contains(l, "window_end="+end.Format(time.RFC3339)) })
-			in.Lines[i] = formatTallyLine(Tally{WindowEnd: end, PeriodSeconds: 60, Rounds: 60, Attempts: n.commits, Successes: n.commits,
-				StatsCallbacks: n.commits, AcceptedEntries: n.commits, CommittedLeases: n.commits, EstBytesSum: est * n.commits, EstBytesMax: est})
+			in.Lines[i] = formatTallyLine(Tally{WindowEnd: end, PeriodSeconds: 60, Rounds: 60, Attempts: commits, Successes: commits,
+				StatsCallbacks: commits, AcceptedEntries: commits, CommittedLeases: commits, EstBytesSum: est, EstBytesMax: slices.Max(n.est)})
 		}
 		for i, r := range tc.rows {
 			if r != nil {

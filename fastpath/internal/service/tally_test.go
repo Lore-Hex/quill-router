@@ -1222,7 +1222,7 @@ func TestCanaryGateCompletenessAndDecisionBoundary(t *testing.T) {
 			want: "DECISION_UTC in_flight > 0",
 		},
 		{
-			name: "in_flight > 0 on fresh retry-excess observation DECISION_UTC",
+			name: "in_flight > 0 on fresh observation DECISION_UTC",
 			in: buildEligibleCanaryInput(at(1, 10, 0), at(1, 20, 0), at(1, 21, 0), at(1, 21, 20), at(1, 21, 25), at(1, 22, 0), at(1, 23, 0),
 				map[time.Time]auditor.Tally{at(1, 22, 0): {WindowEnd: at(1, 22, 0), PeriodSeconds: 60, InFlight: 2}}),
 			want: "DECISION_UTC in_flight > 0",

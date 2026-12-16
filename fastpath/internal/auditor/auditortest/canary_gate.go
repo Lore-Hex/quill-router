@@ -659,15 +659,15 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 			// Every aborted attempt was retried within the bucket. So, without
 			// the retries, Spanner's count is of the transactions the node asked
 			// for, and a bucket with any attempts has a first one.
-			if retries < 0 || attempts < retries || attempts == retries && attempts > 0 ||
+			if bInv < 0 || retries < 0 || attempts < retries || attempts == retries && attempts > 0 ||
 				aborts != retries || commits < attempts-retries || commits > attempts {
 				fail("inconsistent bucket counts for " + bEnd.Format(time.RFC3339))
 				continue
 			}
-			diff, ok := sumChecked(attempts-retries, -bInv)
+			diff := attempts - retries - bInv
 			est, estOK := sumChecked(openEst, bEstBytes)
 			most, mostOK := sumChecked(openMax, bEstBytes)
-			if !ok || !estOK || !mostOK {
+			if !estOK || !mostOK {
 				fail("counter overflow in bucket " + bEnd.Format(time.RFC3339))
 				continue
 			}
@@ -684,14 +684,23 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 			// completes. So one under way at an edge can be missing from its bucket
 			// and extra in the next, and the two are then reconciled together.
 			// Any other difference holds.
+			last := byEnd[bEnd]
 			switch {
 			case diff == openDiff:
 				openDiff, openMax, openEst, openBytes = 0, 0, 0, new(big.Rat)
 				if written.Cmp(big.NewRat(est, 1)) > 0 {
 					fail("avg_bytes exceeds estimate")
 				}
-			case openDiff == 0 && diff == -1 && byEnd[bEnd].Successes > 0 && bEnd.Before(endUTC):
-				openDiff, openMax, openEst, openBytes = 1, byEnd[bEnd].EstBytesMax, est, written
+			case openDiff == 0 && diff == -1 && last.Successes > 0 && bEnd.Before(endUTC):
+				openDiff, openMax, openEst, openBytes = 1, last.EstBytesMax, est, written
+				// The commit that left takes its estimate with it: at least what
+				// the minute's others, at its largest estimate each, do not cover.
+				others := new(big.Int).Mul(big.NewInt(last.Successes-1), big.NewInt(last.EstBytesMax))
+				if left := others.Sub(big.NewInt(last.EstBytesSum), others); left.Sign() > 0 {
+					if stayed := left.Sub(big.NewInt(est), left); written.Cmp(new(big.Rat).SetInt(stayed)) > 0 {
+						fail("avg_bytes exceeds estimate")
+					}
+				}
 			default:
 				openDiff, openMax, openEst, openBytes = 0, 0, 0, new(big.Rat)
 				fail("bucket count mismatch at " + bEnd.Format(time.RFC3339))

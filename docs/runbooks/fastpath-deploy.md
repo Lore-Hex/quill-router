@@ -2762,13 +2762,14 @@ timestamp and Spanner when it completes, so one commit can be missing from its
 own bucket and extra in the next. Two neighbouring buckets `B_j` and `B_j+1`
 that meet items 1 to 4 but not 5 are reconciled together iff
 `transactions - node_invocations` is `-1` in `B_j` and `+1` in `B_j+1`, and the
-node's `bucket_end_j` line has `successes > 0`. Both meet item 6, except that
-the first comparison for `B_j+1` adds that line's `est_bytes_max`, the most the
-commit can have been estimated at, and the sums of the two buckets meet it too.
-These are totals, so they cannot prove that the missing commit and the extra one
-are the same. Every other difference holds: one in the other direction, one that
-the next bucket does not cancel, a larger one, and one at `START_UTC` or
-`END_UTC`.
+node's `bucket_end_j` line has `successes > 0`. Both meet item 6, and so do the
+sums of the two buckets. In its first comparison the commit's estimate moves
+with it: `B_j+1` adds that line's `est_bytes_max`, the most it can be, and `B_j`
+gives up `est_bytes_sum - (successes - 1) * est_bytes_max` of that line, the
+least it can be, if that is positive. These are totals, so they cannot prove
+that the missing commit and the extra one are the same. Every other difference
+holds: one in the other direction, one that the next bucket does not cancel, a
+larger one, and one at `START_UTC` or `END_UTC`.
 
 ### 7. Decision rule
 
@@ -2794,8 +2795,9 @@ pin revert (below).
     `failures > 0`, `malformed > 0`, `skipped > 0`; any `lease_quarantined`
     alert (including `code=pack_cell_limit`), any `commit_failures_repeated`
     alert, any unexplained `commit_too_large` alert, any unexplained
-    `refusals > 0` (recognized conditional refusals; the evaluator reports
-    every refusal, so write the explanation in the rollout log); or **any unresolved
+    `refusals > 0` (recognized conditional refusals; the evaluator holds on
+    every one, and that reason alone may be passed with the explanation in the
+    rollout log); or **any unresolved
     `audit_fault`, `fault_usage`, `gap`, or other existing auditor integrity
     alert** (`unreadable_record`, `unappliable_record`, `record_of_no_lease`,
     `unreadable_pending_work`, `fleet_audit_fault`, or `other`, including alerts
@@ -2818,7 +2820,8 @@ pin revert (below).
     `accepted_entries == committed_leases + refusals + malformed`,
     `late_attempts >= 0`, `in_flight >= 0`, or cumulative `late_total`
     monotonicity (`L_0.late_total == L_0.late_attempts`,
-    `L_k.late_total == L_{k-1}.late_total + L_k.late_attempts`); no `CUTOFF_UTC`
+    `L_k.late_total == L_{k-1}.late_total + L_k.late_attempts`, or more across
+    a line missing after `DECISION_UTC`); no `CUTOFF_UTC`
     line (first line with `window_end >= END_UTC + 1m` and `in_flight == 0`) is
     present (keep waiting, or hold and investigate if stalled); `FREEZE_UTC` is
     not recorded, or `DECISION_UTC` is not on an exact 1-minute UTC boundary
@@ -2851,9 +2854,10 @@ pin revert (below).
     work in flight), or Spanner high-priority CPU approaching or
     breaching the 45% alarm
     (`scripts/deploy/spanner-alerts/high-priority-cpu.yaml`).
-- **Count mismatch:** if only the last bucket is not reconciled, by `-1` with
-  `successes > 0` on its last line, a commit was under way at `END_UTC`: extend
-  `END_UTC` one bucket, past the cap below if need be, and evaluate again.
+- **Count mismatch:** if the only reason to hold is that the last bucket, which
+  has a row, differs by `-1` with `successes > 0` on its last line, a commit may
+  have been under way at `END_UTC`: extend `END_UTC` one bucket, past the cap
+  below if need be, and evaluate again.
   Otherwise hold and find the transaction that one side cannot account for.
   `SPANNER_SYS.TXN_STATS_TOP_MINUTE` has the same columns by the minute for 6
   hours. No mismatch is waived, and `START_UTC` never moves past a bucket that
