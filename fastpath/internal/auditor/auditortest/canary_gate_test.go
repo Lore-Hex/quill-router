@@ -418,7 +418,7 @@ func TestEvalCanaryGateCompletenessAndOrdering(t *testing.T) {
 				c.Lines = append(slices.Clone(base.Lines), formatTallyLine(Tally{WindowEnd: at(1, 14, 0), PeriodSeconds: 60, Failures: 1}))
 				return c
 			}(),
-			wants: []string{"disqualifying failure or refusal"},
+			wants: []string{"disqualifying failure"},
 		},
 		{
 			name: "missing PROC_START_UTC",
@@ -671,18 +671,24 @@ func TestEvalCanaryGateReconcilesBucketCounts(t *testing.T) {
 		{"bytes over the estimate", []node{{12, n(2)}}, [3]*row{{2, 2, 0, 0, 10_001}}, bytes},
 		{"bytes over the estimate, averaged with an aborted attempt", []node{{12, n(1)}}, [3]*row{{2, 2, 1, 1, 5_000.5}}, bytes},
 		{"bytes over the estimate, past the edge", []node{{20, n(2)}}, [3]*row{{1, 1, 0, 0, 5_000}, {1, 1, 0, 0, 30_000}}, bytes},
-		{"bytes over the estimate, only with those past the edge", []node{{20, []int64{4_000, 10_000}}}, [3]*row{{1, 1, 0, 0, 4_000.5}, {1, 1, 0, 0, 10_000}}, bytes},
-		{"bytes over the estimate of the commit that stayed", []node{{18, []int64{4_000}}, {20, n(1)}}, [3]*row{{1, 1, 0, 0, 4_000.5}, {1, 1, 0, 0, 8_000}}, bytes},
 		{"bytes at the estimate of the commit that stayed", []node{{18, []int64{4_000}}, {20, n(1)}}, [3]*row{{1, 1, 0, 0, 4_000}, {1, 1, 0, 0, 10_000}}, ""},
-		{"bytes at the estimate of the larger that stayed", []node{{20, []int64{4_000, 4_000, 10_000}}}, [3]*row{{2, 2, 0, 0, 6_000}, {1, 1, 0, 0, 4_000}}, ""},
-		{"bytes over the estimate of any commit beside the edge", []node{{19, n(1)}, {20, n(1)}}, [3]*row{{1, 1, 0, 0, 5_000}, {1, 1, 0, 0, 10_000.5}}, bytes},
+		{"bytes over the estimate of the commit that stayed", []node{{18, []int64{4_000}}, {20, n(1)}}, [3]*row{{1, 1, 0, 0, 4_000.5}, {1, 1, 0, 0, 8_000}}, bytes},
+		{"bytes over the estimate of the commit that left", []node{{19, n(1)}, {20, n(1)}}, [3]*row{{1, 1, 0, 0, 5_000}, {1, 1, 0, 0, 10_000.5}}, bytes},
+		{"bytes at the estimates, whichever commit left", []node{{20, []int64{4_000, 10_000}}}, [3]*row{{1, 1, 0, 0, 4_000}, {1, 1, 0, 0, 4_000}}, ""},
+		{"bytes over the estimate that stayed, if the largest left", []node{{20, []int64{4_000, 10_000}}}, [3]*row{{1, 1, 0, 0, 4_000.5}, {1, 1, 0, 0, 4_000}}, bytes},
+		{"bytes over the estimate that left, if the least did", []node{{20, []int64{4_000, 10_000}}}, [3]*row{{1, 1, 0, 0, 4_000}, {1, 1, 0, 0, 4_000.5}}, bytes},
+		{"bytes over the lesser estimate in both", []node{{20, []int64{20_000, 40_000}}}, [3]*row{{1, 1, 0, 0, 25_000}, {1, 1, 0, 0, 25_000}}, bytes},
+		{"the next bucket's own estimate, past the edge", []node{{20, n(2)}, {22, n(1)}}, [3]*row{{1, 1, 0, 0, 10_000}, {2, 2, 0, 0, 10_000}}, ""},
+		{"bytes at the next bucket's estimate, with none sure to have left", []node{{20, []int64{1_000, 1_000, 10_000}}, {22, n(1)}}, [3]*row{{2, 2, 0, 0, 1_000}, {2, 2, 0, 0, 5_000}}, ""},
+		{"bytes over the next bucket's estimate, with none sure to have left", []node{{20, []int64{1_000, 1_000, 10_000}}, {22, n(1)}}, [3]*row{{2, 2, 0, 0, 1_000}, {2, 2, 0, 0, 5_000.5}}, bytes},
+		{"bytes over the estimate, one bucket after the edge's two", []node{{20, n(2)}, {32, n(1)}}, [3]*row{{1, 1, 0, 0, 10}, {1, 1, 0, 0, 10}, {2, 2, 1, 1, 5_000.5}}, bytes},
 		{"bytes over the bucket's average estimate", []node{{18, n(1)}, {20, []int64{4_000}}}, [3]*row{{1, 1, 0, 0, 7_000.5}, {1, 1, 0, 0, 10}}, bytes},
 		{"bytes at the estimate, past the edge", []node{{20, n(2)}}, [3]*row{{1, 1, 0, 0, 10_000}, {1, 1, 0, 0, 10_000}}, ""},
 
 		{"a retry from before the window, beside an unreported commit", []node{{12, n(1)}}, [3]*row{{2, 2, 0, 1, 10}}, inconsistent},
 		{"an abort never retried", []node{{12, n(6)}}, [3]*row{{6, 6, 1, 0, 10}}, inconsistent},
 		{"negative attempts", nil, [3]*row{{-1, -1, 0, 0, 10}}, inconsistent},
-		{"negative retries", []node{{12, n(5)}}, [3]*row{{4, 5, -1, -1, 10}}, inconsistent},
+		{"negative retries", []node{{12, n(5)}}, [3]*row{{5, 5, math.MinInt64, math.MinInt64, 10}}, inconsistent},
 		{"nothing but a retry", nil, [3]*row{{1, 1, 1, 1, 0}}, inconsistent},
 		{"more retries than attempts", nil, [3]*row{{1, 1, 2, 2, 10}}, inconsistent},
 		{"more commits than attempts", []node{{12, n(5)}}, [3]*row{{5, 6, 0, 0, 10}}, inconsistent},
@@ -709,6 +715,29 @@ func TestEvalCanaryGateReconcilesBucketCounts(t *testing.T) {
 		res := EvalCanaryGate(in)
 		if res.Cleared != (tc.want == "") || tc.want != "" && !res.HasReason(tc.want) {
 			t.Errorf("%s: %+v, want %q", tc.name, res, tc.want)
+		}
+	}
+
+	// Node counts that are inconsistent hold, however they compare.
+	for _, tc := range []struct {
+		want string
+		edit func(*Tally)
+	}{
+		{"", func(*Tally) {}},
+		{inconsistent, func(tl *Tally) { tl.Skipped = 5 }},
+		{"conditional refusal", func(tl *Tally) { tl.Refusals, tl.AcceptedEntries = 1, 1 }},
+	} {
+		in := makeWindowInput(2, 1, 1, 1, 1)
+		tl := Tally{WindowEnd: in.EndUTC.Add(-5 * time.Minute), PeriodSeconds: 60, Rounds: 60}
+		tc.edit(&tl)
+		i := slices.IndexFunc(in.Lines, func(l string) bool { return strings.Contains(l, "window_end="+tl.WindowEnd.Format(time.RFC3339)) })
+		in.Lines[i] = formatTallyLine(tl)
+		res := EvalCanaryGate(in)
+		if res.Cleared != (tc.want == "") || tc.want != "" && !res.HasReason(tc.want) {
+			t.Errorf("%+v: %+v, want %q", tl, res, tc.want)
+		}
+		if tc.want == "conditional refusal" && len(res.Reasons) != 1 {
+			t.Errorf("a refusal alone gives %q, want one reason", res.Reasons)
 		}
 	}
 

@@ -2743,7 +2743,7 @@ invocations). A bucket `B_j` is **reconciled** iff:
    `transaction_tag == 'fastpath-commit-v2'`, or none if
    `node_invocations == 0`, with all selected columns non-null and every
    measurement finite and not negative.
-4. Every aborted attempt was retried within the bucket:
+4. Aborts and retries balance within the bucket:
    `commit_retry_count < attempt_count` (or both `0`),
    `commit_abort_count == commit_retry_count`, and
    `attempt_count - commit_retry_count <= commit_attempt_count <= attempt_count`.
@@ -2762,14 +2762,15 @@ timestamp and Spanner when it completes, so one commit can be missing from its
 own bucket and extra in the next. Two neighbouring buckets `B_j` and `B_j+1`
 that meet items 1 to 4 but not 5 are reconciled together iff
 `transactions - node_invocations` is `-1` in `B_j` and `+1` in `B_j+1`, and the
-node's `bucket_end_j` line has `successes > 0`. Both meet item 6, and so do the
-sums of the two buckets. In its first comparison the commit's estimate moves
-with it: `B_j+1` adds that line's `est_bytes_max`, the most it can be, and `B_j`
-gives up `est_bytes_sum - (successes - 1) * est_bytes_max` of that line, the
-least it can be, if that is positive. These are totals, so they cannot prove
-that the missing commit and the extra one are the same. Every other difference
-holds: one in the other direction, one that the next bucket does not cancel, a
-larger one, and one at `START_UTC` or `END_UTC`.
+node's `bucket_end_j` line has `successes > 0`. The commit takes its estimate
+with it, and any of that line's commits may be the one, so in item 6's first
+comparison `B_j` gives up the largest, that line's `est_bytes_max`, and `B_j+1`
+adds the least it can have been,
+`max(0, est_bytes_sum - (successes - 1) * est_bytes_max)`. Every other
+difference holds: one in the other direction, one that the next bucket does not
+cancel, a larger one, and one at `START_UTC` or `END_UTC`. These are totals, so
+they cannot prove that the missing commit and the extra one are the same, or
+that the aborts and retries of item 4 are.
 
 ### 7. Decision rule
 
@@ -2796,8 +2797,8 @@ pin revert (below).
     alert (including `code=pack_cell_limit`), any `commit_failures_repeated`
     alert, any unexplained `commit_too_large` alert, any unexplained
     `refusals > 0` (recognized conditional refusals; the evaluator holds on
-    every one, and that reason alone may be passed with the explanation in the
-    rollout log); or **any unresolved
+    every one, and its reason `conditional refusal` alone may be passed with
+    the explanation in the rollout log); or **any unresolved
     `audit_fault`, `fault_usage`, `gap`, or other existing auditor integrity
     alert** (`unreadable_record`, `unappliable_record`, `record_of_no_lease`,
     `unreadable_pending_work`, `fleet_audit_fault`, or `other`, including alerts
@@ -2832,7 +2833,7 @@ pin revert (below).
     sorting by `window_end`, the earliest line `L_0` does not have `period_s` in
     `0..59` and `minuteEnd(PROC_START_UTC) <= L_0.window_end <= START_UTC`; any
     1-minute step from `L_0.window_end` through `DECISION_UTC` (inclusive) is
-    missing or appears with two distinct `insertId` entries; any line after
+    missing; any minute appears with two distinct `insertId` entries; any line after
     `L_0` through `DECISION_UTC` has `period_s != 60`; `late_total > 0` on
     `CUTOFF_UTC` or `DECISION_UTC`; `in_flight > 0` on `DECISION_UTC`
     (intermediate lines need only `in_flight >= 0`; hold, record a new
@@ -2843,7 +2844,7 @@ pin revert (below).
     active reconciled buckets (`sum(node_successes) == 0` across `B_1..B_K`); or
     any bucket is not reconciled by step 6, alone or with one neighbour.
   - *(d) Per-bucket byte-model discrepancy:* step 6's item 6 fails in any
-    bucket, or in the sums of two buckets reconciled together.
+    bucket.
   - *(e) Liveness, watchdog, or CPU regression:* from `PROC_START_UTC` through
     `COLLECT_UTC` (covering `L_0..DECISION_UTC`), any watchdog termination
     (`has been under way `, `ErrCommitStalled`, or

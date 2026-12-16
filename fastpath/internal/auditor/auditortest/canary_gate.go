@@ -393,8 +393,11 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 		if tl.LateAttempts < 0 || tl.InFlight < 0 {
 			fail("negative late or in_flight")
 		}
-		if tl.Underestimates > 0 || tl.Failures > 0 || tl.Malformed > 0 || tl.Skipped > 0 || tl.Refusals > 0 {
-			fail("disqualifying failure or refusal")
+		if tl.Underestimates > 0 || tl.Failures > 0 || tl.Malformed > 0 || tl.Skipped > 0 {
+			fail("disqualifying failure")
+		}
+		if tl.Refusals > 0 {
+			fail("conditional refusal")
 		}
 		parsed = append(parsed, tl)
 	}
@@ -594,10 +597,9 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 	}
 
 	var totalSucc, shapeCharged, shapeReturn int64
-	// The commit the bucket before leaves for this one to make up, with the
-	// most it can have been estimated at, and the bytes of that bucket.
-	var openDiff, openMax, openEst int64
-	openBytes := new(big.Rat)
+	// The commit the bucket before leaves for this one to make up, and the
+	// least it can have been estimated at.
+	var openDiff, openLeast int64
 	if windowValid {
 		for bEnd := startUTC.Add(10 * time.Minute); !bEnd.After(endUTC); bEnd = bEnd.Add(10 * time.Minute) {
 			var bSucc, bInv, bEstBytes int64
@@ -656,18 +658,19 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 				attempts, commits, aborts, retries = *row.AttemptCount, *row.CommitAttemptCount, *row.CommitAbortCount, *row.CommitRetryCount
 				avgBytes = *row.AvgBytes
 			}
-			// Every aborted attempt was retried within the bucket. So, without
-			// the retries, Spanner's count is of the transactions the node asked
-			// for, and a bucket with any attempts has a first one.
+			// Aborts and retries balance in the bucket. So, without the retries,
+			// Spanner's count is of the transactions the node asked for, and a
+			// bucket with any attempts has a first one.
 			if bInv < 0 || retries < 0 || attempts < retries || attempts == retries && attempts > 0 ||
 				aborts != retries || commits < attempts-retries || commits > attempts {
 				fail("inconsistent bucket counts for " + bEnd.Format(time.RFC3339))
 				continue
 			}
 			diff := attempts - retries - bInv
-			est, estOK := sumChecked(openEst, bEstBytes)
-			most, mostOK := sumChecked(openMax, bEstBytes)
-			if !estOK || !mostOK {
+			owed := openDiff
+			room, ok := sumChecked(bEstBytes, openLeast)
+			openDiff, openLeast = 0, 0
+			if !ok {
 				fail("counter overflow in bucket " + bEnd.Format(time.RFC3339))
 				continue
 			}
@@ -675,35 +678,24 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 			if bSucc > 0 && new(big.Rat).Mul(avg, big.NewRat(bSucc, 1)).Cmp(big.NewRat(bEstBytes, 1)) > 0 {
 				fail("avg_bytes exceeds estimate")
 			}
-			written := avg.Mul(avg, big.NewRat(attempts, 1))
-			if written.Cmp(big.NewRat(most, 1)) > 0 {
-				fail("avg_bytes exceeds estimate")
-			}
-			written.Add(written, openBytes)
 			// The node counts a commit by its commit timestamp and Spanner when it
 			// completes. So one under way at an edge can be missing from its bucket
 			// and extra in the next, and the two are then reconciled together.
 			// Any other difference holds.
 			last := byEnd[bEnd]
 			switch {
-			case diff == openDiff:
-				openDiff, openMax, openEst, openBytes = 0, 0, 0, new(big.Rat)
-				if written.Cmp(big.NewRat(est, 1)) > 0 {
-					fail("avg_bytes exceeds estimate")
-				}
-			case openDiff == 0 && diff == -1 && last.Successes > 0 && bEnd.Before(endUTC):
-				openDiff, openMax, openEst, openBytes = 1, last.EstBytesMax, est, written
-				// The commit that left takes its estimate with it: at least what
-				// the minute's others, at its largest estimate each, do not cover.
-				others := new(big.Int).Mul(big.NewInt(last.Successes-1), big.NewInt(last.EstBytesMax))
-				if left := others.Sub(big.NewInt(last.EstBytesSum), others); left.Sign() > 0 {
-					if stayed := left.Sub(big.NewInt(est), left); written.Cmp(new(big.Rat).SetInt(stayed)) > 0 {
-						fail("avg_bytes exceeds estimate")
-					}
-				}
+			case diff == owed:
+			case owed == 0 && diff == -1 && last.Successes > 0 && bEnd.Before(endUTC):
+				// The commit took its estimate with it, and any of the last minute's
+				// may be the one. So this bucket gives up the largest, and the next
+				// gets the least that one can have been.
+				openDiff, openLeast = 1, leastEstimate(last)
+				room -= last.EstBytesMax
 			default:
-				openDiff, openMax, openEst, openBytes = 0, 0, 0, new(big.Rat)
 				fail("bucket count mismatch at " + bEnd.Format(time.RFC3339))
+			}
+			if avg.Mul(avg, big.NewRat(attempts, 1)).Cmp(big.NewRat(room, 1)) > 0 {
+				fail("avg_bytes exceeds estimate")
 			}
 		}
 	}
@@ -728,6 +720,17 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 		}
 	}
 	return done()
+}
+
+// leastEstimate is the least that one commit of the minute can have been
+// estimated at: what the others, at the largest estimate each, leave.
+func leastEstimate(tl Tally) int64 {
+	others := new(big.Int).Mul(big.NewInt(tl.Successes-1), big.NewInt(tl.EstBytesMax))
+	left := others.Sub(big.NewInt(tl.EstBytesSum), others)
+	if left.Sign() <= 0 {
+		return 0
+	}
+	return left.Int64()
 }
 
 // sumChecked adds int64 counters exactly, reporting false if any partial
