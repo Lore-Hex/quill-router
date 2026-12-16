@@ -2802,6 +2802,28 @@ func TestApplyRowReapGuards(t *testing.T) {
 	}
 }
 
+// Only a reap's work has a snapshot's counts. A settle states no snapshot, which
+// is not the same as a stored sequence of 0.
+func TestASettleTakesNoCountsFromItsHold(t *testing.T) {
+	wrapped := mustEncodeUsage(t, &record.Snapshot{GatewaySeq: 2, Hash: sum("w"), Usage: []byte(`{"tokens":11}`), Running: 10,
+		Deadline: deadline, Counts: sampleCounts(5, 6), Endpoint: "ep"})
+	for _, ownerSeq := range []int64{0, 5} {
+		ld := loaded("open")
+		ld.Lease.AppliedSeq = 9
+		ld.Holds = []store.HoldRow{{AuthorizationID: "a", Estimate: 100, Deadline: deadline, SnapshotUsage: wrapped,
+			SnapshotSeq: spanner.NullInt64{Int64: 2, Valid: true}, RunningCharge: spanner.NullInt64{Int64: 10, Valid: true},
+			SnapshotOwnerSeq: spanner.NullInt64{Int64: ownerSeq, Valid: true}}}
+		l, err := Load(ref, ld, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		apply(t, l, Applied, settle(10, "a", 7, 0))
+		if won := l.Request().Winners; len(won) != 1 || bytes.Contains(won[0].Work, []byte("counts")) {
+			t.Errorf("owner seq %d: winners = %+v", ownerSeq, won)
+		}
+	}
+}
+
 // Whatever snapshot columns a hold's stored row has, no record applied over it
 // makes a request that a commit refuses, loses a stored charge, or lists the
 // hold for a reap at zero.

@@ -3161,6 +3161,10 @@ func TestPartsAuditorEmitsTallyLineOnShutdownOffline(t *testing.T) {
 	t.Cleanup(func() { log.SetOutput(saved) })
 
 	cfg := startConfig(t, false, &stallingRing{})
+	// Run makes the Spanner client's session first, as in production. Without
+	// it the shutdown can leave a read waiting for a session for good, and
+	// closing the client under that read panics (store.WarmSession).
+	cfg.warm = nil
 	cfg.Region = "us-central1"
 	cfg.SettleTopic, cfg.RecordTopic = "projects/spike/topics/settle-log", "projects/spike/topics/records"
 	cfg.SettleSubscription, cfg.RecordSubscription = "projects/spike/subscriptions/auditor",

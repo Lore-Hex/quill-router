@@ -9157,10 +9157,13 @@ func TestRuntimeReapGuardsAndUnwrap(t *testing.T) {
 	}
 }
 
-func TestRuntimeDrainDropsLeaseOnInvalidReapRow(t *testing.T) {
+// A drain-log row that cannot be applied stops the drain there: the rows before
+// it are booked, none after it is, and a person is told once.
+func TestRuntimeDrainStopsAtAnInvalidReapRow(t *testing.T) {
 	t0 := start.Add(time.Minute)
 	t1 := start.Add(2 * time.Minute)
 	late := deadline.Add(10 * time.Minute)
+	var alerts, logged []string
 	newSetup := func(holds []store.HoldRow, rows []store.DrainRow) (*Runtime, *held, *captureReapStore, *fakeRecords) {
 		ms := newMemStore()
 		ms.addLease(store.Lease{
@@ -9176,6 +9179,8 @@ func TestRuntimeDrainDropsLeaseOnInvalidReapRow(t *testing.T) {
 			Store: cs, Skew: 2 * time.Second, CommitEvery: time.Hour, MaxBatch: 1,
 			Retry: time.Millisecond, Grace: time.Minute, MaxLife: 5 * time.Minute,
 			Records: recs, Wait: time.Second, Clock: func() time.Time { return late },
+			Alert: func(subject, what string) { alerts = append(alerts, subject+": "+what) },
+			logf:  func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) },
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -9208,11 +9213,26 @@ func TestRuntimeDrainDropsLeaseOnInvalidReapRow(t *testing.T) {
 		{"missing_hold", nil, store.DrainRow{AuthorizationID: "z1", RecordID: "reap-z1", Kind: "reap", Estimate: 100, Digest: sum("z"), Money: encoded(reapMoney{Estimate: 100}), Cause: "reap", SnapshotOwnerSeq: spanner.NullInt64{Int64: 0, Valid: true}}},
 		{"unlisted_hold", []store.HoldRow{unlistedHold}, store.DrainRow{AuthorizationID: "z1", RecordID: "reap-z1", Kind: "reap", Estimate: 100, Digest: sum("z"), Money: encoded(reapMoney{Estimate: 100}), Cause: "reap", SnapshotOwnerSeq: spanner.NullInt64{Int64: 0, Valid: true}}},
 	} {
-		rt, h, cs, recs := newSetup(tc.holds, []store.DrainRow{validSettle, tc.row})
-		rt.drain(context.Background(), h, late)
-		if h.lease != nil || !h.cursor.Equal(t0) || h.drainPaused || h.paused || h.cellBlocked || len(cs.rows) != 0 || len(recs.data) != 0 {
-			t.Errorf("%s: lease=%v cursor=%v paused=(%v,%v,%v) reaps=%d pubs=%d",
+		later := validSettle
+		later.AuthorizationID, later.RecordID = "z1", "ds2"
+		alerts, logged = nil, nil
+		rt, h, cs, recs := newSetup(tc.holds, []store.DrainRow{validSettle, tc.row, later})
+		for range 2 {
+			rt.drain(context.Background(), h, late)
+		}
+		if h.lease == nil || !h.cursor.Equal(t0) || h.drainPaused || h.paused || h.cellBlocked || len(cs.rows) != 0 || len(recs.data) != 0 {
+			t.Fatalf("%s: lease=%v cursor=%v paused=(%v,%v,%v) reaps=%d pubs=%d",
 				tc.name, h.lease != nil, h.cursor, h.paused, h.drainPaused, h.cellBlocked, len(cs.rows), len(recs.data))
+		}
+		if won := h.lease.Request().Winners; len(won) != 1 || won[0].RecordID != "ds1" {
+			t.Errorf("%s: winners = %+v, want the settle before the bad row", tc.name, won)
+		}
+		if want := []string{ref.LeaseID + ": " + AlertUnappliableRecord}; !slices.Equal(alerts, want) {
+			t.Errorf("%s: alerts = %q, want %q", tc.name, alerts, want)
+		}
+		if len(logged) != 1 || !strings.HasPrefix(logged[0],
+			"auditor: the drain of lease "+ref.LeaseID+" stops at a row it cannot apply: auditor: ") {
+			t.Errorf("%s: logged %q", tc.name, logged)
 		}
 	}
 

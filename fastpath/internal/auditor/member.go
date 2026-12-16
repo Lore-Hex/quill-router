@@ -411,7 +411,7 @@ func (l *Lease) winnerCost(auth string, wLen int, op store.MoneyOp) itemCost {
 // snapshot it charged, if the hold still has that snapshot and it has them.
 func (l *Lease) attachReapSnapshot(work *Work, auth string) {
 	h := l.holds[auth]
-	if h == nil || !h.row.SnapshotOwnerSeq.Valid || h.row.SnapshotOwnerSeq.Int64 != work.SnapshotSeq {
+	if h == nil || work.SnapshotSeq == 0 || h.row.SnapshotOwnerSeq.Int64 != work.SnapshotSeq {
 		return
 	}
 	if _, counts, endpoint, err := record.DecodeHoldUsage(h.row.SnapshotUsage); err == nil && counts != nil {

@@ -261,8 +261,9 @@ type held struct {
 	// the read before; endSince is when the member saw the drain's end
 	// condition hold, from when a tick may close the lease.
 	cursor, endSince time.Time
-	// overdueTold is set once the member has told of the drain overdue.
-	overdueTold bool
+	// overdueTold is set once the member has told of the drain overdue, and
+	// badRowTold once it has told of a drain-log row it cannot apply.
+	overdueTold, badRowTold bool
 
 	applied                int
 	paused                 bool
@@ -729,7 +730,14 @@ func (rt *Runtime) drain(ctx context.Context, h *held, at time.Time) {
 			case errors.Is(err, ErrPackFull):
 				h.setPaused(h.paused, true)
 			default:
-				rt.dropLease(h)
+				// The rows before it stay applied. None after it is, so the
+				// first terminal of an authorization still wins, once the row
+				// or its hold is put right.
+				rt.journal.printf("bad drain row", "auditor: the drain of lease %s stops at a row it cannot apply: %v", h.id, err)
+				if !h.badRowTold {
+					h.badRowTold = true
+					rt.cfg.Alert(h.id, AlertUnappliableRecord)
+				}
 			}
 			return
 		}
