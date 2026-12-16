@@ -1334,32 +1334,257 @@ def test_auto_refill_drain_is_idempotent_after_duplicate_enqueue(
     assert queued is not None and queued.status == "done"
 
 
-def test_stale_auto_refill_queue_emits_page_worthy_signal(
+def _iso_seconds_from_now(seconds: int) -> str:
+    moment = dt.datetime.now(dt.UTC).replace(microsecond=0) + dt.timedelta(seconds=seconds)
+    return moment.isoformat().replace("+00:00", "Z")
+
+
+def _drain_refill_row_with(
     fake_store: tuple[Any, Any],
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
+    *,
+    enqueued_at: str,
+    next_attempt_at: str,
+) -> tuple[dict[str, Any], list[str]]:
+    """Queue one refill check with the given queue and due times, run one
+    drain pass, and return its result and the alerts it raised."""
     store, db = fake_store
-    auth = _bare_authorization("gwa-stale-auto-refill")
+    auth = _bare_authorization("gwa-refill-freshness")
     row = _row(auth)
     row.auto_refill_workspace_id = auth.workspace_id
-    outbox = _outbox(store)
-    outbox.enqueue(row)
-    db.settle_outbox[(auth.id, "settle")]["auto_refill_enqueued_at"] = EXPIRED_AT
+    _outbox(store).enqueue(row)
+    queued = db.settle_outbox[(auth.id, "settle")]
+    queued["auto_refill_enqueued_at"] = enqueued_at
+    queued["auto_refill_next_attempt_at"] = next_attempt_at
     alerts: list[str] = []
     monkeypatch.setattr(
         auto_refill_drain_mod,
         "ops_alert",
         lambda message, **_kwargs: alerts.append(message),
     )
-
     result = auto_refill_drain_mod.drain_auto_refill_outbox(
         Settings(environment="test", service_surface="control"),
         limit=10,
     )
+    return result, alerts
 
-    assert result["oldest_age_seconds"] is not None
+
+def test_refill_check_the_drain_has_not_taken_for_five_minutes_is_stale(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result, alerts = _drain_refill_row_with(
+        fake_store,
+        monkeypatch,
+        enqueued_at=_iso_seconds_from_now(-7 * 60),
+        next_attempt_at=_iso_seconds_from_now(-6 * 60),
+    )
+
+    assert result["overdue_seconds"] >= auto_refill_drain_mod.STALE_AFTER_SECONDS
+    assert [m.split(" overdue_seconds=")[0] for m in alerts] == ["ALERT auto-refill outbox stale"]
+
+
+def test_refill_check_waiting_on_its_retry_is_not_stale(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A check whose claim lost to another check's charge (account_changed)
+    # waits RETRY_AFTER_SECONDS by design. Six minutes after it was queued it
+    # is older than five minutes but not yet due, and the drain is not behind.
+    result, alerts = _drain_refill_row_with(
+        fake_store,
+        monkeypatch,
+        enqueued_at=_iso_seconds_from_now(-6 * 60),
+        next_attempt_at=_iso_seconds_from_now(4 * 60),
+    )
+
     assert result["oldest_age_seconds"] >= auto_refill_drain_mod.STALE_AFTER_SECONDS
-    assert any("ALERT auto-refill outbox stale" in message for message in alerts)
+    assert result["overdue_seconds"] == 0
+    assert result["claimed"] == 0
+    assert alerts == []
+
+
+def test_refill_check_held_half_an_hour_raises_the_held_alert(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result, alerts = _drain_refill_row_with(
+        fake_store,
+        monkeypatch,
+        enqueued_at=_iso_seconds_from_now(-auto_refill_drain_mod.HELD_AFTER_SECONDS - 60),
+        next_attempt_at=_iso_seconds_from_now(60),
+    )
+
+    assert result["oldest_age_seconds"] >= auto_refill_drain_mod.HELD_AFTER_SECONDS
+    assert result["overdue_seconds"] == 0
+    assert [m.split(" oldest_age_seconds=")[0] for m in alerts] == ["ALERT auto-refill outbox held"]
+
+
+def test_refill_retry_a_few_seconds_overdue_is_not_stale(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The production case: the retry after a lost claim comes due and the
+    # next pass takes it a few seconds late, 374 s after it was queued.
+    result, alerts = _drain_refill_row_with(
+        fake_store,
+        monkeypatch,
+        enqueued_at=_iso_seconds_from_now(-374),
+        next_attempt_at=_iso_seconds_from_now(-14),
+    )
+
+    assert result["oldest_age_seconds"] >= auto_refill_drain_mod.STALE_AFTER_SECONDS
+    assert result["overdue_seconds"] < auto_refill_drain_mod.STALE_AFTER_SECONDS
+    assert alerts == []
+
+
+def _drain_settled_refill_check_with_outcome(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: AutoRefillOutcome,
+) -> tuple[Any, list[str], dict[str, Any]]:
+    """Run one pass over a due check whose settle is booked and whose charge
+    check returns `outcome`; return the outbox, the alerts and the row."""
+    store, db = fake_store
+    ws = "ws-auto-refill-outcome"
+    _seed_credit(store, ws)
+    key = _make_key(store, ws)
+    auth = _typed_authorization(store, workspace_id=ws, key_hash=key.hash)
+    row = _row(auth)
+    row.auto_refill_workspace_id = ws
+    outbox = _outbox(store)
+    assert outbox.enqueue(row) == "inserted"
+    queued = db.settle_outbox[(auth.id, "settle")]
+    queued["auto_refill_enqueued_at"] = _iso_seconds_from_now(-61)
+    queued["auto_refill_next_attempt_at"] = _iso_seconds_from_now(-1)
+    settled_auth = GatewayAuthorization(**{
+        **auth.__dict__,
+        "settled": True,
+        "finalization_outcome": "settled",
+        "finalized_cost_microdollars": row.actual_cost_micro,
+    })
+    monkeypatch.setattr(
+        type(store),
+        "get_gateway_authorization",
+        lambda _self, _authorization_id: settled_auth,
+    )
+    monkeypatch.setattr(
+        auto_refill_drain_mod,
+        "maybe_charge_after_settle",
+        lambda _workspace_id, **_kwargs: outcome,
+    )
+    alerts: list[str] = []
+    monkeypatch.setattr(
+        auto_refill_drain_mod,
+        "ops_alert",
+        lambda message, **_kwargs: alerts.append(message),
+    )
+    result = auto_refill_drain_mod.drain_auto_refill_outbox(
+        Settings(environment="test", service_surface="control"),
+        limit=10,
+    )
+    assert result["claimed"] == 1
+    return outbox, alerts, db.settle_outbox[(auth.id, "settle")]
+
+
+def test_lost_refill_claim_waits_its_retry_without_an_alert(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    outbox, alerts, queued = _drain_settled_refill_check_with_outcome(
+        fake_store,
+        monkeypatch,
+        AutoRefillOutcome(False, "account_changed", retryable=True),
+    )
+
+    assert alerts == []
+    assert queued["auto_refill_status"] == "pending"
+    retry_in = (
+        dt.datetime.fromisoformat(str(queued["auto_refill_next_attempt_at"]).replace("Z", "+00:00"))
+        - dt.datetime.now(dt.UTC)
+    ).total_seconds()
+    assert retry_in > auto_refill_drain_mod.RETRY_AFTER_SECONDS - 10
+    # Six minutes after it was queued the check is older than the stale
+    # threshold but not due, and a pass raises nothing.
+    queued["auto_refill_enqueued_at"] = _iso_seconds_from_now(-6 * 60)
+    second = auto_refill_drain_mod.drain_auto_refill_outbox(
+        Settings(environment="test", service_surface="control"),
+        limit=10,
+    )
+    assert second["claimed"] == 0
+    assert second["overdue_seconds"] == 0
+    assert alerts == []
+    _ = outbox
+
+
+def test_reconcile_required_alerts_at_once(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _outbox_, alerts, queued = _drain_settled_refill_check_with_outcome(
+        fake_store,
+        monkeypatch,
+        AutoRefillOutcome(False, "reconcile_required", retryable=True),
+    )
+
+    assert [m.split(" authorization_id=")[0] for m in alerts] == [
+        "ALERT auto-refill outbox reconcile required"
+    ]
+    assert queued["auto_refill_status"] == "pending"
+
+
+def test_one_workspaces_reconcile_alerts_do_not_hide_another(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trusted_router.sentry_config import SentryFloodgateConfig, _SentryFloodgate
+
+    # Sentry's per-process cap admits a few events per fingerprint an hour.
+    # One workspace's alert repeats on every retry; another workspace's first
+    # alert must still be admitted.
+    gate = _SentryFloodgate(SentryFloodgateConfig(), clock=lambda: 0.0)
+    admitted: list[tuple[str, bool]] = []
+
+    def capture(message: str, **kwargs: Any) -> None:
+        workspace = message.split("workspace_id=")[1].split(";")[0]
+        admitted.append((workspace, gate.allow({"fingerprint": kwargs["fingerprint"]})))
+
+    monkeypatch.setattr(auto_refill_drain_mod, "ops_alert", capture)
+    for _retry in range(SentryFloodgateConfig().max_events_per_fingerprint + 1):
+        auto_refill_drain_mod._alert_reconcile("gwa-reconcile-a", "ws-reconcile-a")
+    auto_refill_drain_mod._alert_reconcile("gwa-reconcile-b", "ws-reconcile-b")
+
+    assert admitted[-1] == ("ws-reconcile-b", True)
+    assert [ok for workspace, ok in admitted if workspace == "ws-reconcile-a"][-1] is False
+
+
+def test_auto_refill_freshness_minima_are_chronological_across_formats(
+    fake_store: tuple[Any, Any],
+) -> None:
+    store, db = fake_store
+    outbox = _outbox(store)
+    now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+    # Different rows hold the oldest queue time and the earliest due time,
+    # in mixed representations, plus a row with no queue time (SQL MIN skips it).
+    shapes = [
+        ("gwa-fresh-a", (now - dt.timedelta(minutes=9)).isoformat(), now + dt.timedelta(minutes=2)),
+        ("gwa-fresh-b", now - dt.timedelta(minutes=3), (now - dt.timedelta(minutes=1)).isoformat().replace("+00:00", "Z")),
+        ("gwa-fresh-c", (now - dt.timedelta(minutes=10, seconds=-1)).strftime("%Y-%m-%dT%H:%M:%S.%fZ"), now + dt.timedelta(minutes=4)),
+        ("gwa-fresh-d", None, now + dt.timedelta(minutes=1)),
+    ]
+    for auth_id, enqueued_at, next_attempt_at in shapes:
+        auth = _bare_authorization(auth_id)
+        row = _row(auth)
+        row.auto_refill_workspace_id = auth.workspace_id
+        outbox.enqueue(row)
+        queued = db.settle_outbox[(auth.id, "settle")]
+        queued["auto_refill_enqueued_at"] = enqueued_at
+        queued["auto_refill_next_attempt_at"] = next_attempt_at
+
+    oldest, earliest_due, depth = outbox.auto_refill_pending_freshness()
+
+    assert depth == 4
+    assert dt.datetime.fromisoformat(str(oldest).replace("Z", "+00:00")) == now - dt.timedelta(minutes=9, seconds=59)
+    assert dt.datetime.fromisoformat(str(earliest_due).replace("Z", "+00:00")) == now - dt.timedelta(minutes=1)
 
 
 def test_auto_refill_freshness_reads_only_the_sparse_pending_index(
@@ -1367,7 +1592,7 @@ def test_auto_refill_freshness_reads_only_the_sparse_pending_index(
 ) -> None:
     store, _db = fake_store
 
-    assert _outbox(store).auto_refill_pending_freshness() == (None, 0)
+    assert _outbox(store).auto_refill_pending_freshness() == (None, None, 0)
 
 
 def test_auto_refill_pass_debounces_transient_store_errors_until_sustained(

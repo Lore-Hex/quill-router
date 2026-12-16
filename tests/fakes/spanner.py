@@ -3732,7 +3732,9 @@ def _execute_settle_outbox_sql(
         if rec is None or rec.get("auto_refill_status") != "pending":
             return []
         return [[rec.get("auto_refill_attempts", 0), rec.get("auto_refill_lease_owner")]]
-    if sql.startswith("SELECT MIN(auto_refill_enqueued_at), COUNT(*)"):
+    if sql.startswith(
+        "SELECT MIN(auto_refill_enqueued_at), MIN(auto_refill_next_attempt_at), COUNT(*)"
+    ):
         _require_pred(
             sql,
             "FORCE_INDEX=tr_settle_outbox_auto_refill_due",
@@ -3752,11 +3754,19 @@ def _execute_settle_outbox_sql(
             and rec.get("queue_shard") is not None
             and rec.get("auto_refill_next_attempt_at") is not None
         ]
+        # SQL MIN: chronological, NULLs ignored, NULL when no value.
         oldest = min(
-            (rec.get("auto_refill_enqueued_at") for rec in pending),
+            (rec["auto_refill_enqueued_at"] for rec in pending
+             if rec.get("auto_refill_enqueued_at") is not None),
+            key=_utc_datetime,
             default=None,
         )
-        return [[oldest, len(pending)]]
+        earliest_due = min(
+            (rec["auto_refill_next_attempt_at"] for rec in pending),
+            key=_utc_datetime,
+            default=None,
+        )
+        return [[oldest, earliest_due, len(pending)]]
     if "FORCE_INDEX=tr_settle_outbox_auto_refill_due" in sql:
         _require_pred(sql, "queue_shard IS NOT NULL", "auto-due-shard")
         _require_pred(
@@ -3776,9 +3786,9 @@ def _execute_settle_outbox_sql(
             if rec.get("auto_refill_status") == "pending"
             and rec.get("queue_shard") is not None
             and rec.get("auto_refill_next_attempt_at") is not None
-            and rec["auto_refill_next_attempt_at"] <= p["now"]
+            and _utc_datetime(rec["auto_refill_next_attempt_at"]) <= _utc_datetime(p["now"])
         ]
-        rows.sort(key=lambda rec: rec.get("auto_refill_next_attempt_at") or "")
+        rows.sort(key=lambda rec: _utc_datetime(rec["auto_refill_next_attempt_at"]))
         return [
             [rec.get(column) for column in AUTO_REFILL_COLUMNS]
             for rec in rows[: int(p.get("limit", 100))]
