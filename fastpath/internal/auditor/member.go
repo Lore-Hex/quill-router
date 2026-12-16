@@ -139,13 +139,15 @@ type Lease struct {
 // hold's row; a reap charged the snapshot of the heartbeat record with
 // SnapshotSeq; a drain-log row's Money and Cause are its own.
 type Work struct {
-	V           int    `json:"v"`
-	Estimate    int64  `json:"est"`
-	Digest      []byte `json:"digest,omitempty"`
-	Boot        []byte `json:"boot,omitempty"`
-	SnapshotSeq int64  `json:"snap,omitempty"`
-	Money       []byte `json:"money,omitempty"`
-	Cause       string `json:"cause,omitempty"`
+	V           int            `json:"v"`
+	Estimate    int64          `json:"est"`
+	Digest      []byte         `json:"digest,omitempty"`
+	Boot        []byte         `json:"boot,omitempty"`
+	SnapshotSeq int64          `json:"snap,omitempty"`
+	Money       []byte         `json:"money,omitempty"`
+	Cause       string         `json:"cause,omitempty"`
+	Counts      *record.Counts `json:"counts,omitempty"`
+	Endpoint    string         `json:"endpoint,omitempty"`
 }
 
 // encoded is JSON of a value with no channel, function or cyclic part,
@@ -301,6 +303,7 @@ type preparedRecord struct {
 	winner    store.Winner
 	winnerLen int
 	holdsJSON []byte
+	usage     []byte
 }
 
 func satMulNonNeg(a, b int) int {
@@ -404,21 +407,39 @@ func (l *Lease) winnerCost(auth string, wLen int, op store.MoneyOp) itemCost {
 	return itemCost{bytes: b, mutations: m, packBytes: wLen}
 }
 
+// attachReapSnapshot adds to a reap's work the counts and endpoint of the
+// snapshot it charged, if the hold still has that snapshot and it has them.
+func (l *Lease) attachReapSnapshot(work *Work, auth string) {
+	h := l.holds[auth]
+	if h == nil || work.SnapshotSeq == 0 || h.row.SnapshotOwnerSeq.Int64 != work.SnapshotSeq {
+		return
+	}
+	if _, counts, endpoint, err := record.DecodeHoldUsage(h.row.SnapshotUsage); err == nil && counts != nil {
+		work.Counts = counts
+		work.Endpoint = endpoint
+	}
+}
+
 func (l *Lease) terminalWinner(r record.Record) store.Winner {
 	id := fmt.Sprintf("o%d", r.Seq)
 	if r.Drain != "" {
 		// An adopted row: its drain-log copy is recognized by its ID.
 		id = r.Drain
 	}
+	work := Work{V: 1, Estimate: r.Estimate, Digest: r.Digest, Boot: r.Boot, SnapshotSeq: r.SnapshotSeq}
+	// Only a reap states a snapshot (record.Record.SnapshotSeq).
+	l.attachReapSnapshot(&work, r.Auth)
 	return store.Winner{AuthorizationID: r.Auth, Kind: string(r.Kind), Charge: r.Charge,
-		RecordID: id, Work: encoded(Work{V: 1, Estimate: r.Estimate, Digest: r.Digest, Boot: r.Boot,
-			SnapshotSeq: r.SnapshotSeq})}
+		RecordID: id, Work: encoded(work)}
 }
 
 func (l *Lease) drainWinner(row store.DrainRow) store.Winner {
 	work := Work{V: 1, Estimate: row.Estimate, Digest: row.Digest, Money: row.Money, Cause: row.Cause}
 	if row.SnapshotOwnerSeq.Valid {
 		work.SnapshotSeq = row.SnapshotOwnerSeq.Int64
+	}
+	if row.Kind == "reap" {
+		l.attachReapSnapshot(&work, row.AuthorizationID)
 	}
 	if h := l.holds[row.AuthorizationID]; h != nil && row.Kind == "refund" {
 		// A refund has no full record to read a boot binding from: its
@@ -443,6 +464,10 @@ func (l *Lease) prepareRecordCost(r record.Record) (itemCost, preparedRecord, er
 		if r.Snapshot == nil {
 			return itemCost{}, preparedRecord{}, errors.New("auditor: heartbeat without snapshot")
 		}
+		usage, err := record.EncodeHoldUsage(r.Snapshot)
+		if err != nil {
+			return itemCost{}, preparedRecord{}, fmt.Errorf("auditor: heartbeat snapshot: %w", err)
+		}
 		if l.winners[r.Auth] {
 			return itemCost{}, preparedRecord{}, nil
 		}
@@ -452,8 +477,8 @@ func (l *Lease) prepareRecordCost(r record.Record) (itemCost, preparedRecord, er
 		} else if h := l.holds[r.Auth]; h != nil {
 			basisLen, bootLen = len(h.row.ReapBasis), len(h.row.Boot)
 		}
-		b := store.HoldWriteBytes(l.ref, r.Auth, len(r.Snapshot.Hash), len(r.Snapshot.Usage), basisLen, bootLen)
-		return itemCost{bytes: b, mutations: store.HoldWriteMutations}, preparedRecord{}, nil
+		b := store.HoldWriteBytes(l.ref, r.Auth, len(r.Snapshot.Hash), len(usage), basisLen, bootLen)
+		return itemCost{bytes: b, mutations: store.HoldWriteMutations}, preparedRecord{usage: usage}, nil
 	case record.Settle, record.Refund, record.Reap, record.Release:
 		if !l.winners[r.Auth] {
 			w := l.terminalWinner(r)
@@ -478,6 +503,11 @@ func (l *Lease) prepareRecordCost(r record.Record) (itemCost, preparedRecord, er
 		mBytes, mMut := l.moneyDelta(false, addRet)
 		return itemCost{bytes: mBytes, mutations: mMut}, preparedRecord{}, nil
 	case record.Handoff:
+		for _, held := range r.Holds {
+			if _, err := record.EncodeHoldUsage(held.Snapshot); err != nil {
+				return itemCost{}, preparedRecord{}, fmt.Errorf("auditor: handoff snapshot: %w", err)
+			}
+		}
 		holdsJSON := encoded(r.Holds)
 		return itemCost{bytes: store.ChunkWriteBytes(l.ref, len(holdsJSON)), mutations: store.ChunkWriteMutations},
 			preparedRecord{holdsJSON: holdsJSON}, nil
@@ -507,7 +537,11 @@ func (l *Lease) prepareRecordCost(r record.Record) (itemCost, preparedRecord, er
 					bootLen := len(held.Boot)
 					if held.Snapshot != nil {
 						hashLen = len(held.Snapshot.Hash)
-						usageLen = len(held.Snapshot.Usage)
+						if held.Snapshot.Counts != nil {
+							usageLen = record.MaxWrappedUsageBytes
+						} else {
+							usageLen = len(held.Snapshot.Usage)
+						}
 						basisLen = len(held.Basis)
 					}
 					if h := l.holds[held.Auth]; h != nil {
@@ -594,6 +628,7 @@ func (l *Lease) unput(auth string) {
 func (l *Lease) syncPut(auth string, h *hold) {
 	l.unput(auth)
 	if !h.hasStored || !holdRowEqual(h.row, h.stored) {
+		h.row = withoutRefusedBytes(h.row)
 		h.putBytes = l.holdRowWriteBytes(h.row)
 		l.put[auth] = true
 		l.putBytes = store.SatAdd(l.putBytes, h.putBytes)
@@ -645,7 +680,7 @@ func (l *Lease) Apply(r record.Record, published time.Time) (Outcome, error) {
 	}
 	switch r.Kind {
 	case record.Heartbeat:
-		l.heartbeat(r)
+		l.heartbeat(r, prep.usage)
 	case record.Settle, record.Refund, record.Reap, record.Release:
 		l.terminal(r, prep)
 	case record.Checkpoint:
@@ -663,7 +698,7 @@ func (l *Lease) Apply(r record.Record, published time.Time) (Outcome, error) {
 
 // heartbeat keeps an open hold's latest valid snapshot (the owner validated
 // it): a hold decided already keeps none.
-func (l *Lease) heartbeat(r record.Record) {
+func (l *Lease) heartbeat(r record.Record, usage []byte) {
 	if l.winners[r.Auth] {
 		return
 	}
@@ -681,7 +716,7 @@ func (l *Lease) heartbeat(r record.Record) {
 	// reap of the hold, the one the record states (record.Record.Ceiling).
 	h.row.Ceiling = ceilingOf(r.Ceiling)
 	h.row.SnapshotSeq = spanner.NullInt64{Int64: s.GatewaySeq, Valid: true}
-	h.row.SnapshotHash, h.row.SnapshotUsage = s.Hash, s.Usage
+	h.row.SnapshotHash, h.row.SnapshotUsage = s.Hash, usage
 	h.row.RunningCharge = spanner.NullInt64{Int64: s.Running, Valid: true}
 	h.row.SnapshotOwnerSeq = spanner.NullInt64{Int64: r.Seq, Valid: true}
 	if r.First {
@@ -776,7 +811,20 @@ func (l *Lease) manifest(r record.Record) {
 	if err != nil || !bytes.Equal(digest, m.HoldsDigest) {
 		return
 	}
-	for _, held := range holds {
+	// HoldsDigest checked every snapshot, so none fails to encode. If one did,
+	// no hold is changed yet.
+	usages := make([][]byte, len(holds))
+	for i, held := range holds {
+		if l.winners[held.Auth] || held.Snapshot == nil {
+			continue
+		}
+		u, err := record.EncodeHoldUsage(held.Snapshot)
+		if err != nil {
+			return
+		}
+		usages[i] = u
+	}
+	for i, held := range holds {
 		if l.winners[held.Auth] {
 			continue
 		}
@@ -784,7 +832,7 @@ func (l *Lease) manifest(r record.Record) {
 			Deadline: held.Deadline, Boot: held.Boot}
 		if s := held.Snapshot; s != nil {
 			row.SnapshotSeq = spanner.NullInt64{Int64: s.GatewaySeq, Valid: true}
-			row.SnapshotHash, row.SnapshotUsage = s.Hash, s.Usage
+			row.SnapshotHash, row.SnapshotUsage = s.Hash, usages[i]
 			row.RunningCharge = spanner.NullInt64{Int64: s.Running, Valid: true}
 			row.SnapshotOwnerSeq = spanner.NullInt64{Int64: held.SnapshotSeq, Valid: true}
 			row.ReapBasis = held.Basis
@@ -793,6 +841,11 @@ func (l *Lease) manifest(r record.Record) {
 		var stored store.HoldRow
 		var hasStored bool
 		if h := l.holds[held.Auth]; h != nil {
+			if !snapshotIsWhole(h.row) {
+				// Part of a snapshot says neither what to charge nor that
+				// nothing is owed: the hold stays as it is, and is not reaped.
+				continue
+			}
 			stored, hasStored = h.stored, h.hasStored
 			older := row
 			if h.row.SnapshotOwnerSeq.Valid &&
@@ -851,6 +904,57 @@ func (l *Lease) applyTick(r record.Record, published time.Time) Outcome {
 	return Applied
 }
 
+// holdHasSnapshotEvidence reports whether a hold row has any field that only a
+// snapshot brings. An empty value counts: it is not NULL.
+func holdHasSnapshotEvidence(h store.HoldRow) bool {
+	return h.SnapshotSeq.Valid || h.RunningCharge.Valid ||
+		h.SnapshotHash != nil || h.SnapshotUsage != nil || h.ReapBasis != nil
+}
+
+// snapshotIsWhole reports whether a hold row has no part of a snapshot, or the
+// sequences and charge that a reap needs.
+func snapshotIsWhole(h store.HoldRow) bool {
+	if !h.SnapshotOwnerSeq.Valid {
+		return !holdHasSnapshotEvidence(h)
+	}
+	return h.SnapshotOwnerSeq.Int64 > 0 && h.SnapshotSeq.Valid && h.RunningCharge.Valid
+}
+
+// withoutRefusedBytes is a hold row as a commit takes it: without empty bytes,
+// and without usage that does not decode. Neither was refused before, so a
+// stored row may have them. The charge and sequences stay.
+func withoutRefusedBytes(h store.HoldRow) store.HoldRow {
+	for _, b := range []*[]byte{&h.SnapshotHash, &h.SnapshotUsage, &h.ReapBasis} {
+		if len(*b) == 0 {
+			*b = nil
+		}
+	}
+	if record.ValidateStoredHoldUsage(h.SnapshotUsage) != nil {
+		h.SnapshotUsage = nil
+	}
+	return h
+}
+
+// validateReapRow checks the snapshot a drain-log reap says it charged. Zero
+// says the hold had none, so the row must charge nothing and the hold must
+// agree.
+func (l *Lease) validateReapRow(row store.DrainRow) error {
+	if !row.SnapshotOwnerSeq.Valid || row.SnapshotOwnerSeq.Int64 < 0 {
+		return errors.New("auditor: reap drain row lacks non-negative snapshot owner seq")
+	}
+	if row.SnapshotOwnerSeq.Int64 != 0 {
+		return nil
+	}
+	if row.Charge != 0 || row.DoorRaise != 0 {
+		return errors.New("auditor: zero-reap drain row carries non-zero charge or door raise")
+	}
+	h := l.holds[row.AuthorizationID]
+	if h == nil || !h.row.Listed || h.row.SnapshotOwnerSeq.Valid || holdHasSnapshotEvidence(h.row) {
+		return errors.New("auditor: zero-reap drain row requires a listed hold without snapshot evidence")
+	}
+	return nil
+}
+
 // ApplyRow applies a draining lease's next drain-log row, once S is stored
 // and every owner record up to it applied (§4.8, AuditorCommit's
 // StoredSFirst): the first terminal for its authorization wins, after the
@@ -863,6 +967,11 @@ func (l *Lease) ApplyRow(row store.DrainRow) error {
 	}
 	if l.winners[row.AuthorizationID] {
 		return nil
+	}
+	if row.Kind == "reap" {
+		if err := l.validateReapRow(row); err != nil {
+			return err
+		}
 	}
 	cost, w, wLen := l.prepareDrainRowCost(row)
 	if err := l.preflight(cost); err != nil {

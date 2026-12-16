@@ -221,6 +221,20 @@ func failWildcardDecideRead() streamFault {
 	}
 }
 
+func failTableQuery(table string) streamFault {
+	needle := "FROM " + table
+	return func(method string, msg any) error {
+		if method != spannerpb.Spanner_ExecuteStreamingSql_FullMethodName {
+			return nil
+		}
+		req, ok := msg.(*spannerpb.ExecuteSqlRequest)
+		if !ok || !strings.Contains(req.GetSql(), needle) {
+			return nil
+		}
+		return status.Errorf(codes.NotFound, "Table not found: %s (injected)", table)
+	}
+}
+
 func failFindLeaseQuery() streamFault {
 	return func(method string, msg any) error {
 		if method != spannerpb.Spanner_ExecuteStreamingSql_FullMethodName {
@@ -555,7 +569,7 @@ func TestOnlyRowNotFoundMeansAbsent(t *testing.T) {
 		if err != nil || refused != RefusedNoHold {
 			t.Fatalf("absent hold row: got %q %v, want RefusedNoHold", refused, err)
 		}
-		inj.set(failTableRead("tr_lease_hold"))
+		inj.set(failTableQuery("tr_lease_hold"))
 		refused, _, err = s.Reap(ctx, ref, v, due, reapOf("missing-auth", 3))
 		assertNonRowNotFound(t, err, inj)
 		if refused != "" {

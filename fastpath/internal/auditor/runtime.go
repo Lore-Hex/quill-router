@@ -261,8 +261,9 @@ type held struct {
 	// the read before; endSince is when the member saw the drain's end
 	// condition hold, from when a tick may close the lease.
 	cursor, endSince time.Time
-	// overdueTold is set once the member has told of the drain overdue.
-	overdueTold bool
+	// overdueTold is set once the member has told of the drain overdue, and
+	// badRowTold once it has told of a drain-log row it cannot apply.
+	overdueTold, badRowTold bool
 
 	applied                int
 	paused                 bool
@@ -728,6 +729,15 @@ func (rt *Runtime) drain(ctx context.Context, h *held, at time.Time) {
 				h.setPaused(h.paused, true)
 			case errors.Is(err, ErrPackFull):
 				h.setPaused(h.paused, true)
+			default:
+				// The rows before it stay applied. None after it is, so the
+				// first terminal of an authorization still wins, once the row
+				// or its hold is put right.
+				rt.journal.printf("bad drain row", "auditor: the drain of lease %s stops at a row it cannot apply: %v", h.id, err)
+				if !h.badRowTold {
+					h.badRowTold = true
+					rt.cfg.Alert(h.id, AlertUnappliableRecord)
+				}
 			}
 			return
 		}
@@ -748,19 +758,21 @@ func (rt *Runtime) drain(ctx context.Context, h *held, at time.Time) {
 // 1: the hold's latest snapshot and the basis its first heartbeat brought,
 // from which the request records are written if the reap wins.
 type reapRecord struct {
-	V          int       `json:"v"`
-	Lease      string    `json:"lease"`
-	Auth       string    `json:"a"`
-	Estimate   int64     `json:"est"`
-	Ceiling    int64     `json:"ceil,omitempty"`
-	Charge     int64     `json:"charge"`
-	At         time.Time `json:"at"`
-	GatewaySeq int64     `json:"gseq,omitempty"`
-	Hash       []byte    `json:"hash,omitempty"`
-	Usage      []byte    `json:"usage,omitempty"`
-	OwnerSeq   int64     `json:"snap,omitempty"`
-	Basis      []byte    `json:"basis,omitempty"`
-	Boot       []byte    `json:"boot,omitempty"`
+	V          int            `json:"v"`
+	Lease      string         `json:"lease"`
+	Auth       string         `json:"a"`
+	Estimate   int64          `json:"est"`
+	Ceiling    int64          `json:"ceil,omitempty"`
+	Charge     int64          `json:"charge"`
+	At         time.Time      `json:"at"`
+	GatewaySeq int64          `json:"gseq,omitempty"`
+	Hash       []byte         `json:"hash,omitempty"`
+	Usage      []byte         `json:"usage,omitempty"`
+	OwnerSeq   int64          `json:"snap,omitempty"`
+	Basis      []byte         `json:"basis,omitempty"`
+	Boot       []byte         `json:"boot,omitempty"`
+	Counts     *record.Counts `json:"counts,omitempty"`
+	Endpoint   string         `json:"endpoint,omitempty"`
 }
 
 // reapMoney is a reap row's money fields.
@@ -782,6 +794,15 @@ type reapMoney struct {
 // member applies as the hold's winner at a later tick unless a terminal was
 // there first. It reports false if the member was dropped to be read again.
 func (rt *Runtime) reap(ctx context.Context, h *held, hold store.HoldRow, at time.Time) bool {
+	if !snapshotIsWhole(hold) || (!hold.SnapshotOwnerSeq.Valid && !hold.Listed) {
+		rt.journal.printf("reap invalid hold", "auditor: refusing reap of lease %s: the hold has part of a snapshot, or none and is not listed", h.id)
+		return true
+	}
+	usage, counts, endpoint, err := record.DecodeHoldUsage(hold.SnapshotUsage)
+	if err != nil {
+		rt.journal.printf("reap invalid usage", "auditor: omitting undecodable snapshot usage on reap of lease %s", h.id)
+		usage, counts, endpoint = nil, nil, ""
+	}
 	bound, ceiling := hold.Estimate, int64(0)
 	if hold.Ceiling.Valid {
 		bound, ceiling = hold.Ceiling.Int64, hold.Ceiling.Int64
@@ -792,9 +813,10 @@ func (rt *Runtime) reap(ctx context.Context, h *held, hold store.HoldRow, at tim
 	}
 	full := encoded(reapRecord{V: 1, Lease: h.ref.LeaseID, Auth: hold.AuthorizationID, Estimate: hold.Estimate,
 		Ceiling: ceiling, Charge: charge, At: at, GatewaySeq: hold.SnapshotSeq.Int64, Hash: hold.SnapshotHash,
-		Usage: hold.SnapshotUsage, OwnerSeq: hold.SnapshotOwnerSeq.Int64, Basis: hold.ReapBasis, Boot: hold.Boot})
+		Usage: usage, OwnerSeq: hold.SnapshotOwnerSeq.Int64, Basis: hold.ReapBasis, Boot: hold.Boot,
+		Counts: counts, Endpoint: endpoint})
 	wctx, cancel := context.WithTimeout(ctx, rt.cfg.Wait)
-	_, err := rt.cfg.Records.Publish(hold.AuthorizationID, settlelog.FullRecord, full).Wait(wctx)
+	_, err = rt.cfg.Records.Publish(hold.AuthorizationID, settlelog.FullRecord, full).Wait(wctx)
 	cancel()
 	if err != nil {
 		return true

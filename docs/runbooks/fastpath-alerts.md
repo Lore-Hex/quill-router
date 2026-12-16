@@ -93,7 +93,7 @@ page names does not change.
 | `audit_fault` | An owner's checkpoint disagrees with its records. | Turn the workspace off and run the audit. |
 | `fault_usage` | A charge went past its lease's allocation. | Turn the workspace off and run the audit. |
 | `unreadable_record` | The auditor cannot read a record. | Turn the workspace off. Keep the archive's copy of the message for the fix. |
-| `unappliable_record` | The auditor cannot apply a record. | As `unreadable_record`. |
+| `unappliable_record` | The auditor cannot apply a record, or a row of a draining lease's drain log. | A record: as `unreadable_record`. A drain-log row: the rows before it are booked, and it and those after it wait, as do the lease's reaps and its close. [The auditor's own line](#the-auditors-own-lines) says what is wrong with the row. Find why the row and its hold in `tr_lease_hold` disagree before changing either. Once they agree, restart the lease's auditor, which reads both again. |
 | `record_of_no_lease` | A record names a lease the store does not have. | As `unreadable_record`. |
 | `unknown_record_kind` | The stager dropped a record topic message of no kind it knows. | A node on another release is one cause: check that every node runs the pinned release (`fastpath-deploy.md`). |
 | `full_record_of_no_authorization` | The stager dropped a full record that was empty or whose authorization names no lease. | Read the subject's records. A winner that needed the record leaves its pack's work waiting, and `pending_work_overdue` follows. |
@@ -862,6 +862,13 @@ sudo journalctl -u fastpath --since '-1h' --no-pager | grep -E 'auditor:|stopped
   alerts do, never a workspace or the error's text.
 - `auditor: a round of commits took 7.2s (3 commits; slow past 5s)`, a
   round slower than five seconds, at most every 30 s.
+- `auditor: the drain of lease ID stops at a row it cannot apply: WHY`, with
+  the `unappliable_record` alert.
+- `auditor: refusing reap of lease ID: ...`, a hold past its time that the
+  auditor leaves open because its stored snapshot is incomplete, or it has
+  none and is not listed. `drain_overdue` follows.
+- `auditor: omitting undecodable snapshot usage on reap of lease ID`, a reap
+  made at the stored charge, whose full record has no usage or counts.
 - the watchdog's lines above.
 
 ### The auditor's minute summary line

@@ -20,6 +20,7 @@ import (
 	"hash"
 	"math"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -119,6 +120,8 @@ type Record struct {
 // Deadline. A reader from before the field refuses a record carrying it, so
 // an owner writes it only once every auditor reads it (owner
 // Config.RecordReapFloor).
+// Counts and Endpoint are optional heartbeat snapshot fields that must be set
+// or omitted together. When set, Usage must carry canonical {"tokens":N}.
 type Snapshot struct {
 	GatewaySeq   int64     `json:"gseq"`
 	Hash         []byte    `json:"hash"`
@@ -126,6 +129,62 @@ type Snapshot struct {
 	Running      int64     `json:"run"`
 	Deadline     time.Time `json:"deadline"`
 	ReapDeadline time.Time `json:"reap_deadline,omitzero"`
+	Counts       *Counts   `json:"counts,omitempty"`
+	Endpoint     string    `json:"endpoint,omitempty"`
+}
+
+var snapshotKeys = [...]string{
+	"gseq", "hash", "usage", "run", "deadline", "reap_deadline", "counts", "endpoint",
+}
+
+// UnmarshalJSON decodes a Snapshot strictly: a single UTF-8 JSON object with no
+// duplicate, unknown, wrong-case (including Unicode EqualFold) or null known
+// keys, canonical non-negative integers for gseq and run, and paired, validated
+// counts and endpoint when present.
+func (s *Snapshot) UnmarshalJSON(data []byte) error {
+	fields, err := DecodeStrictObject(data)
+	if err != nil {
+		return err
+	}
+	for k, rawVal := range fields {
+		for _, want := range snapshotKeys {
+			if k == want {
+				if bytes.Equal(trimJSONSpace(rawVal), []byte("null")) {
+					return fmt.Errorf("record: snapshot field %q cannot be null", k)
+				}
+				break
+			}
+			if strings.EqualFold(k, want) {
+				return errors.New("record: snapshot field has wrong case")
+			}
+		}
+	}
+	for _, key := range [...]string{"gseq", "run"} {
+		if raw, ok := fields[key]; ok {
+			if _, err := ParseStrictUint63(raw); err != nil {
+				return err
+			}
+		}
+	}
+	_, hasCounts := fields["counts"]
+	rawEndpoint, hasEndpoint := fields["endpoint"]
+	if hasCounts != hasEndpoint {
+		return errors.New("record: snapshot counts and endpoint must be paired")
+	}
+	if hasEndpoint {
+		if _, err := DecodeStrictEndpoint(rawEndpoint); err != nil {
+			return err
+		}
+	}
+	type wireSnapshot Snapshot
+	var w wireSnapshot
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&w); err != nil {
+		return fmt.Errorf("record: %w", err)
+	}
+	*s = Snapshot(w)
+	return nil
 }
 
 // ReapAfter is the deadline a reap of the hold at this snapshot waits for,
@@ -345,7 +404,14 @@ func (s *Snapshot) validate(bound int64) error {
 	if !s.ReapDeadline.IsZero() && (!utc(s.ReapDeadline) || !s.ReapDeadline.After(s.Deadline)) {
 		return fmt.Errorf("snapshot %+v: a reap deadline is UTC and after the deadline", *s)
 	}
-	return nil
+	hasPair := s.Counts != nil
+	if hasPair != (s.Endpoint != "") {
+		return errors.New("snapshot counts and endpoint must be paired")
+	}
+	if hasPair && (!s.Counts.Valid() || !ValidEndpoint(s.Endpoint)) {
+		return errors.New("snapshot counts or endpoint is invalid")
+	}
+	return ValidateLogicalUsage(s.Usage, hasPair)
 }
 
 func (h HeldHold) validate(seq int64) error {

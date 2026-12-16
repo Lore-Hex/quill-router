@@ -244,7 +244,7 @@ func (w *memberWalk) step(tr ac.Transition) bool {
 		w.applyTick(m, from)
 	case "ApplyRow":
 		r := from.Drain[from.Dpos[m]-1]
-		if err := l.ApplyRow(w.row(r)); err != nil {
+		if err := l.ApplyRow(w.row(from, r)); err != nil {
 			w.fatalf("member %s applies row %+v: %v", args[0], r, err)
 		}
 		w.seen[name]++
@@ -353,7 +353,7 @@ func (w *memberWalk) commit(m int8, from, to ac.State) {
 	var won [ac.MaxAuths]bool
 	for _, win := range req.Winners {
 		a := index(w.c.Auths, win.AuthorizationID)
-		if a < 0 || won[a] || from.Win[a] != ac.NoWin || !reflect.DeepEqual(win, w.winner(to.Win[a])) {
+		if a < 0 || won[a] || from.Win[a] != ac.NoWin || !reflect.DeepEqual(win, w.winner(to, to.Win[a])) {
 			w.fatalf("member %s commits winner %+v, and the shadow's is %+v", w.c.Members[m], win, to.Win[a])
 		}
 		won[a] = true
@@ -456,11 +456,7 @@ func (w *memberWalk) record(r ac.Rec) record.Record {
 	return out
 }
 
-// holdRow is the row of a's hold at its heartbeat with running charge c:
-// the snapshot that heartbeat record carried, and the basis of the hold's
-// first, which every row has, since each began at its hold's first
-// heartbeat.
-func (w *memberWalk) holdRow(s ac.State, a, c int8) store.HoldRow {
+func (w *memberWalk) snapSeq(s ac.State, a, c int8) int64 {
 	w.t.Helper()
 	seq := int8(-1)
 	for _, r := range s.Log[:s.LogLen] {
@@ -471,30 +467,48 @@ func (w *memberWalk) holdRow(s ac.State, a, c int8) store.HoldRow {
 	if seq < 0 {
 		w.fatalf("no heartbeat of %s at %d in the log", w.c.Auths[a], c)
 	}
-	snap := hb(int64(seq), w.c.Auths[a], int64(c)+1, int64(c)).Snapshot
+	return int64(seq)
+}
+
+// holdRow is the row of a's hold at its heartbeat with running charge c:
+// the snapshot that heartbeat record carried, and the basis of the hold's
+// first, which every row has, since each began at its hold's first
+// heartbeat.
+func (w *memberWalk) holdRow(s ac.State, a, c int8) store.HoldRow {
+	w.t.Helper()
+	seq := w.snapSeq(s, a, c)
+	snap := hb(seq, w.c.Auths[a], int64(c)+1, int64(c)).Snapshot
 	return store.HoldRow{AuthorizationID: w.c.Auths[a], Estimate: 100, Deadline: snap.Deadline,
 		SnapshotSeq: spanner.NullInt64{Int64: snap.GatewaySeq, Valid: true}, SnapshotHash: snap.Hash,
 		SnapshotUsage: snap.Usage, RunningCharge: spanner.NullInt64{Int64: snap.Running, Valid: true},
-		SnapshotOwnerSeq: spanner.NullInt64{Int64: int64(seq), Valid: true}, ReapBasis: []byte("terms")}
+		SnapshotOwnerSeq: spanner.NullInt64{Int64: seq, Valid: true}, ReapBasis: []byte("terms")}
 }
 
 // row is the drain-log row of a shadow's: its record ID is its index.
-func (w *memberWalk) row(r ac.Rec) store.DrainRow {
+func (w *memberWalk) row(s ac.State, r ac.Rec) store.DrainRow {
 	kind := map[int8]string{ac.KSettle: "settle", ac.KReap: "reap"}[r.K]
 	if kind == "" {
 		w.fatalf("a drain row %+v", r)
 	}
-	return store.DrainRow{AuthorizationID: w.c.Auths[r.A], RecordID: fmt.Sprintf("d%d", r.Idx), Kind: kind,
+	out := store.DrainRow{AuthorizationID: w.c.Auths[r.A], RecordID: fmt.Sprintf("d%d", r.Idx), Kind: kind,
 		Charge: int64(r.C)}
+	if r.K == ac.KReap {
+		out.SnapshotOwnerSeq = spanner.NullInt64{Int64: w.snapSeq(s, r.A, r.C), Valid: true}
+	}
+	return out
 }
 
 // winner is the winner a commit stores for a shadow's: an owner terminal's
 // record ID is its sequence number, a drain row's its index.
-func (w *memberWalk) winner(r ac.Rec) store.Winner {
+func (w *memberWalk) winner(s ac.State, r ac.Rec) store.Winner {
 	if r.Idx > 0 {
-		row := w.row(r)
+		row := w.row(s, r)
+		work := Work{V: 1}
+		if row.SnapshotOwnerSeq.Valid {
+			work.SnapshotSeq = row.SnapshotOwnerSeq.Int64
+		}
 		return store.Winner{AuthorizationID: row.AuthorizationID, Kind: row.Kind, Charge: row.Charge, FromDrain: true,
-			RecordID: row.RecordID, Work: encoded(Work{V: 1})}
+			RecordID: row.RecordID, Work: encoded(work)}
 	}
 	return store.Winner{AuthorizationID: w.c.Auths[r.A], Kind: map[int8]string{ac.KSettle: "settle",
 		ac.KRefund: "refund"}[r.K], Charge: int64(r.C), RecordID: fmt.Sprintf("o%d", r.Seq), Work: workOf(w.record(r))}
@@ -525,7 +539,7 @@ func (w *memberWalk) packs(s ac.State) []store.Pack {
 	var p store.Pack
 	for a := range w.c.Auths {
 		if s.Win[a] != ac.NoWin {
-			p.Winners = append(p.Winners, w.winner(s.Win[a]))
+			p.Winners = append(p.Winners, w.winner(s, s.Win[a]))
 		}
 	}
 	return []store.Pack{p}
