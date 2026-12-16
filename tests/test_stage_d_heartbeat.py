@@ -1407,7 +1407,19 @@ def test_reaper_runs_and_books_for_either_kind_what_it_did_before_it_told_them_a
         db, _ParamTypes, now=reap_now, snapshot_booking_enabled=True
     )
 
-    assert statements == [
+    from tests.zero_reap_read_trace import normalize_zero_reap_read_sql
+
+    normalized_statements: list[Any] = []
+    normalized_reads = 0
+    for call_name, stmt in statements:
+        if isinstance(stmt, str):
+            norm_sql, changed = normalize_zero_reap_read_sql(stmt, parameter_types=_ParamTypes)
+            normalized_reads += int(changed)
+            normalized_statements.append([call_name, norm_sql])
+        else:
+            normalized_statements.append([call_name, stmt])
+    assert normalized_reads == 1
+    assert normalized_statements == [
         entry for entry in _json("reaper_one_hold_statements.json")
         if started or not entry[1].startswith("INSERT INTO tr_generation ")
     ]

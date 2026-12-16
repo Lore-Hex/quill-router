@@ -127,9 +127,9 @@
         "max_tokens"
       ],
       "routable": true,
-      "input_token_price_per_m": 2640000,
-      "output_token_price_per_m": 5280000,
-      "cached_input_token_price_per_m": 24000
+      "input_token_price_per_m": 1980000,
+      "output_token_price_per_m": 3960000,
+      "cached_input_token_price_per_m": 18000
     },
     {
       "display_name": "primalabs-ai/DeepSeek-V4.1-Flash-1214",
@@ -159,7 +159,7 @@
     }
   ],
   "source": "https://api.primalabs.ai/v1/models",
-  "generated_at": "2026-12-15T16:51:57Z",
+  "generated_at": "2026-12-16T02:10:46Z",
   "price_scale": "microdollars_per_million",
   "model_count": 6
 }
