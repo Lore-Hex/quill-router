@@ -32,7 +32,8 @@ _BLOCKED_CLASS_TOKENS = frozenset(
     {"promo", "badge", "discount", "discounted", "sale", "strike", "strikethrough", "hidden", "invisible"}
 )
 _BLOCKED_CLASSES = frozenset({"line-through", "d-none", "sr-only", "invisible"})
-_GRID_LABEL = re.compile(r"\d+(?:\.\d+)?K|\d+ [x×] \d+")
+# This card labels sizes only as 1K, 1.5K... A pixel size could repeat one of them.
+_GRID_LABEL = re.compile(r"[1-9]\d*(?:\.\d*[1-9])?K")
 _GRID_PRICE = re.compile(r"\$\d+(?:\.\d+)?\s*/img")
 _CARD_NOTE_PRICE = re.compile(
     r"[\d$%]|\b(?:off|until|sale|promo\w*|discount\w*|free|save|limited|price\w*)\b", re.IGNORECASE

@@ -394,7 +394,8 @@ def test_quality_regular_price_refuses_a_competing_price_anywhere(card: str) -> 
     notes = ("1K now $0.015/img until Dec 17", "Half price, limited time", "50% off", "On sale")
     for page in (
         *(card[:grid_end] + f"<div><dt>{label}</dt><dd>$0.015/img</dd></div>" + card[grid_end:]
-          for label in ("1<span>K</span>", "1 K", "1k", "1K (50% off until 17 Dec)", "Launch price")),
+          for label in ("1<span>K</span>", "1 K", "1k", "1K (50% off until 17 Dec)", "Launch price",
+                        "1024 × 1024", "1024x1024", "1.0K", "01K")),
         *(card[:grid_end] + f"<div><dt>{label}</dt><dd>{value}</dd></div>" + card[grid_end:]
           for label, value in (("Launch discount", "50% off until 17 Dec"), ("8K", "50% off until 17 Dec"),
                                ("8K", "$0.50/img until 17 Dec"), ("8K", ""))),
