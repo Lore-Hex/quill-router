@@ -10,7 +10,7 @@ import logging
 import random
 import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -523,31 +523,42 @@ def test_stale_public_refreshes_are_concurrency_bounded(
 
     def blocking_build() -> bytes:
         started.set()
-        assert unblock.wait(timeout=2)
+        assert unblock.wait(timeout=120)
         finished.set()
         return b"refreshed"
 
-    public_routes._schedule_cached_response_refresh(
-        key="refresh-first",
-        media_type="text/plain",
-        cache_control="public, max-age=1",
-        build=blocking_build,
-        background_tasks=BackgroundTasks(),
-    )
-    assert started.wait(timeout=2)
-    public_routes._schedule_cached_response_refresh(
-        key="refresh-second",
-        media_type="text/plain",
-        cache_control="public, max-age=1",
-        build=lambda: b"should-not-run",
-        background_tasks=BackgroundTasks(),
-    )
+    second_started = threading.Event()
 
-    with public_routes._STATUS_RESPONSE_CACHE_LOCK:
-        assert public_routes._STATUS_RESPONSE_REFRESHING == {"refresh-first"}
-    unblock.set()
-    assert finished.wait(timeout=2)
-    for _ in range(100):
+    def forbidden_build() -> bytes:
+        second_started.set()
+        unblock.wait(timeout=120)
+        return b"should-not-run"
+
+    try:
+        public_routes._schedule_cached_response_refresh(
+            key="refresh-first",
+            media_type="text/plain",
+            cache_control="public, max-age=1",
+            build=blocking_build,
+            background_tasks=BackgroundTasks(),
+        )
+        assert started.wait(timeout=120)
+        public_routes._schedule_cached_response_refresh(
+            key="refresh-second",
+            media_type="text/plain",
+            cache_control="public, max-age=1",
+            build=forbidden_build,
+            background_tasks=BackgroundTasks(),
+        )
+
+        with public_routes._STATUS_RESPONSE_CACHE_LOCK:
+            assert public_routes._STATUS_RESPONSE_REFRESHING == {"refresh-first"}
+        assert not second_started.is_set()
+    finally:
+        unblock.set()
+    assert finished.wait(timeout=120)
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
         with public_routes._STATUS_RESPONSE_CACHE_LOCK:
             if not public_routes._STATUS_RESPONSE_REFRESHING:
                 break
@@ -2435,7 +2446,7 @@ async def test_run_synthetic_once_fans_out_targets_and_probes(monkeypatch: pytes
         peak_in_flight = max(peak_in_flight, in_flight)
         if in_flight >= unmetered_probe_count:
             all_in_flight.set()
-        await asyncio.wait_for(all_in_flight.wait(), timeout=5)
+        await asyncio.wait_for(all_in_flight.wait(), timeout=120)
         in_flight -= 1
 
     def fake_probe(probe_type: str, *, unmetered: bool = True) -> Any:
@@ -2552,7 +2563,8 @@ async def test_run_synthetic_once_bounds_credit_bearing_probe_concurrency(
         nonlocal active, peak
         active += 1
         peak = max(peak, active)
-        await asyncio.sleep(0.01)
+        for _ in range(4):
+            await asyncio.sleep(0)
         active -= 1
         return _sample(
             id=f"billing-{target.name}",
@@ -2619,7 +2631,8 @@ async def test_rotation_pass_fans_out_model_samples(monkeypatch: pytest.MonkeyPa
         assert default_timeout_seconds == 20.0
         active += 1
         peak = max(peak, active)
-        await asyncio.sleep(0.005)
+        for _ in range(4):
+            await asyncio.sleep(0)
         active -= 1
         return (provider, model, monitor_region, api_key)
 
@@ -2661,7 +2674,7 @@ async def test_probe_and_rotation_pass_runs_independent_blocks_concurrently(
 
     async def fake_one_probe_pass(**_kwargs: Any) -> list[SyntheticProbeSample]:
         probe_started.set()
-        await asyncio.wait_for(rotation_started.wait(), timeout=5)
+        await asyncio.wait_for(rotation_started.wait(), timeout=120)
         return [
             _sample(id="tls", probe_type="tls_health", status="up"),
             _sample(id="settle", probe_type="gateway_authorize_settle", status="up"),
@@ -2669,7 +2682,7 @@ async def test_probe_and_rotation_pass_runs_independent_blocks_concurrently(
 
     async def fake_rotation_pass(**_kwargs: Any) -> list[str]:
         rotation_started.set()
-        await asyncio.wait_for(probe_started.wait(), timeout=5)
+        await asyncio.wait_for(probe_started.wait(), timeout=120)
         return ["rotation-a", "rotation-b"]
 
     monkeypatch.setattr(cli_module, "_one_probe_pass", fake_one_probe_pass)
@@ -2738,7 +2751,7 @@ async def test_minute_rotation_fills_only_the_two_intervening_minutes(
         checks.append("health")
         limits.append(kwargs["billing_semaphore"])
         # The first pass is slow: minute two must not wait for it.
-        await asyncio.wait_for(second.wait(), timeout=5)
+        await asyncio.wait_for(second.wait(), timeout=120)
         return []
 
     async def rotation(**kwargs: Any) -> list[str]:
@@ -2794,7 +2807,8 @@ async def test_probe_and_rotation_share_one_billing_concurrency_budget(
         async with semaphore:
             active += 1
             peak = max(peak, active)
-            await asyncio.sleep(0.01)
+            for _ in range(4):
+                await asyncio.sleep(0)
             active -= 1
 
     async def fake_one_probe_pass(**kwargs: Any) -> list[SyntheticProbeSample]:
@@ -2836,20 +2850,23 @@ async def test_one_probe_pass_keeps_gateway_accounting_probes_ordered(
 
     async def fake_run_synthetic_once(*_args: Any, **_kwargs: Any) -> list[SyntheticProbeSample]:
         events.append("synthetic-start")
-        await asyncio.sleep(0.05)
+        for _ in range(4):
+            await asyncio.sleep(0)
         events.append("synthetic-end")
         return [_sample(id="tls", probe_type="tls_health", status="up")]
 
     async def fake_billing_probe(*_args: Any, **_kwargs: Any) -> list[SyntheticProbeSample]:
         events.append("billing-start")
-        await asyncio.sleep(0.03)
+        for _ in range(2):
+            await asyncio.sleep(0)
         events.append("billing-end")
         return [_sample(id="billing", probe_type="gateway_authorize_settle", status="up")]
 
     async def fake_fallback_probe(*_args: Any, **_kwargs: Any) -> list[SyntheticProbeSample]:
         assert "billing-end" in events
         events.append("fallback-start")
-        await asyncio.sleep(0.03)
+        for _ in range(2):
+            await asyncio.sleep(0)
         events.append("fallback-end")
         return [_sample(id="fallback", probe_type="provider_fallback", status="up")]
 
@@ -3184,7 +3201,7 @@ async def test_primary_synthetic_job_invokes_scheduled_remediator(
         assert kwargs["internal_token"] is None
         # A sequential implementation deadlocks here until the test timeout;
         # the remediator must begin while independent probes are in flight.
-        await asyncio.wait_for(remediator_started.wait(), timeout=1.0)
+        await asyncio.wait_for(remediator_started.wait(), timeout=120)
         return [], []
 
     class _Response:
@@ -3721,9 +3738,16 @@ def test_gateway_server_timing_parser_is_bounded_and_optional() -> None:
     assert _server_timing_gateway({}) is None
 
 
-def test_gateway_latency_phase_probe_uses_one_total_deadline() -> None:
+def test_gateway_latency_phase_probe_uses_one_total_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from trusted_router.synthetic import probes as probes_module
+
+    monkeypatch.setattr(probes_module, "time", SimpleNamespace(perf_counter=lambda: 102.0))
     with pytest.raises(TimeoutError, match="deadline exceeded"):
-        _remaining_probe_seconds(time.perf_counter() - 2.0, 1.0)
+        _remaining_probe_seconds(100.0, 1.0)
 
 
 @pytest.mark.asyncio
@@ -4038,15 +4062,24 @@ async def test_provider_rotation_probe_has_total_deadline_for_trickling_stream(
     """An httpx read timeout resets on each chunk; total wall time must not."""
     from trusted_router.synthetic import probes as probes_module
 
+    loop = asyncio.get_running_loop()
+    now = [1_000.0]
+    monkeypatch.setattr(loop, "time", lambda: now[0])
+    chunks = 0
+
     class _Trickle(httpx.AsyncByteStream):
         async def __aiter__(self) -> AsyncIterator[bytes]:
-            while True:
-                await asyncio.sleep(0.005)
+            nonlocal chunks
+            while now[0] < 1_100.0:
+                now[0] += 1.0
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                chunks += 1
                 yield b" "
 
     class _Deadline:
-        first_token_seconds = 0.03
-        completion_seconds = 0.12
+        first_token_seconds = 3.0
+        completion_seconds = 12.0
 
     monkeypatch.setattr(
         probes_module,
@@ -4066,11 +4099,13 @@ async def test_provider_rotation_probe_has_total_deadline_for_trickling_stream(
             api_key="sk-test",  # noqa: S106 - test placeholder.
             provider="slow-provider",
             model="slow/model",
+            clock=lambda: now[0],
         )
 
     assert sample.status == "error"
     assert sample.error_type == "TimeoutError"
     assert sample.error_status is None
+    assert chunks == 2
 
 
 @pytest.mark.asyncio
@@ -5115,6 +5150,15 @@ async def test_provider_rotation_probe_classifies_unsupported_routes() -> None:
     assert sample.error_type == "unsupported_route"
     assert sample.error_status == 400
     assert sample.finish_reason == "unsupported"
+
+
+@pytest.fixture(autouse=True)
+def _reset_synthetic_operation_limits() -> Iterator[None]:
+    from trusted_router.routes.internal import synthetic as synthetic_routes
+
+    synthetic_routes._OPERATION_RATE_LIMITS.reset()  # noqa: SLF001
+    yield
+    synthetic_routes._OPERATION_RATE_LIMITS.reset()  # noqa: SLF001
 
 
 def _benchmark_ingest_settings() -> Settings:

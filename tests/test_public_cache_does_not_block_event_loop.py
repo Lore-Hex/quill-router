@@ -21,7 +21,8 @@ by a different route.
 from __future__ import annotations
 
 import asyncio
-import time
+import threading
+from contextlib import suppress
 
 import pytest
 from starlette.background import BackgroundTasks
@@ -29,56 +30,54 @@ from starlette.background import BackgroundTasks
 from trusted_router.config import Settings
 from trusted_router.routes import public as public_routes
 
-BUILD_SECONDS = 0.5
+HANG_GUARD_SECONDS = 120
 
 
 @pytest.mark.anyio
 async def test_slow_build_does_not_block_the_event_loop() -> None:
     settings = Settings(environment="test")
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
 
     def slow_build() -> bytes:
-        # Stands in for the blocking ClickHouse round trip.
-        time.sleep(BUILD_SECONDS)
+        # Stands in for the blocking query. It only returns after a coroutine on
+        # the event loop sets `release`, so blocking the loop stalls it until
+        # the hang guard fires.
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(timeout=HANG_GUARD_SECONDS), (
+            "event loop did not run while build was blocked"
+        )
         return b"payload"
 
-    ticks = 0
-    stop = False
+    async def releaser() -> None:
+        await asyncio.wait_for(entered.wait(), timeout=HANG_GUARD_SECONDS)
+        release.set()
 
-    async def heartbeat() -> None:
-        # A co-running task the event loop must keep servicing. It ticks until
-        # told to stop, and the assertion reads the count taken the moment the
-        # build returned -- NOT after awaiting this task, which would let the
-        # ticks accrue afterwards and make the test unable to fail.
-        nonlocal ticks
-        while not stop:
-            ticks += 1
-            await asyncio.sleep(0.01)
-
-    beat = asyncio.create_task(heartbeat())
-    # Let the heartbeat actually start before the build begins.
-    await asyncio.sleep(0.02)
-    ticks_before = ticks
-
-    response = await public_routes._cached_public_response(
-        settings,
-        key="test:evloop",
-        media_type="text/plain",
-        ttl_seconds=1,
-        stale_seconds=1,
-        background_tasks=BackgroundTasks(),
-        build=slow_build,
-    )
-    ticks_during_build = ticks - ticks_before
-
-    stop = True
-    await beat
+    task = asyncio.create_task(releaser())
+    try:
+        response = await asyncio.wait_for(
+            public_routes._cached_public_response(
+                settings,
+                key="test:evloop",
+                media_type="text/plain",
+                ttl_seconds=1,
+                stale_seconds=1,
+                background_tasks=BackgroundTasks(),
+                build=slow_build,
+            ),
+            timeout=HANG_GUARD_SECONDS,
+        )
+        await task
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
 
     assert response.status_code == 200
-    # A blocked loop yields ~0 ticks while the build runs; a healthy one
-    # yields tens (BUILD_SECONDS / 0.01).
-    assert ticks_during_build > 10, (
-        f"event loop was starved during build (ticks={ticks_during_build})"
-    )
+    assert response.body == b"payload"
 
 
 @pytest.mark.anyio
@@ -89,13 +88,14 @@ async def test_concurrent_slow_builds_overlap_instead_of_serializing() -> None:
     whole-instance stall.
     """
     settings = Settings(environment="test")
+    both_running = threading.Barrier(2, timeout=HANG_GUARD_SECONDS)
 
     def slow_build() -> bytes:
-        time.sleep(BUILD_SECONDS)
+        both_running.wait()
         return b"payload"
 
-    async def one(key: str) -> None:
-        await public_routes._cached_public_response(
+    async def one(key: str) -> bytes:
+        response = await public_routes._cached_public_response(
             settings,
             key=key,
             media_type="text/plain",
@@ -104,11 +104,15 @@ async def test_concurrent_slow_builds_overlap_instead_of_serializing() -> None:
             background_tasks=BackgroundTasks(),
             build=slow_build,
         )
+        assert response.status_code == 200
+        return bytes(response.body)
 
-    started = time.monotonic()
-    await asyncio.gather(one("test:a"), one("test:b"))
-    elapsed = time.monotonic() - started
+    try:
+        bodies = await asyncio.wait_for(
+            asyncio.gather(one("test:a"), one("test:b")),
+            timeout=HANG_GUARD_SECONDS,
+        )
+    finally:
+        both_running.abort()
 
-    assert elapsed < BUILD_SECONDS * 1.8, (
-        f"cold renders serialized ({elapsed:.2f}s for two {BUILD_SECONDS}s builds)"
-    )
+    assert bodies == [b"payload", b"payload"]
