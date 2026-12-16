@@ -312,6 +312,10 @@ def test_spanner_late_refund_update_returns_its_outcome_when_logging_breaks() ->
             "charge_amount_cents": "2137", "processing_fee_cents": "137",
             "credit_amount_microdollars": "20000000",
         }, True, id="explicit-fee"),
+        pytest.param((2137, 1500), {
+            "charge_amount_cents": "2137", "processing_fee_cents": "137",
+            "credit_amount_microdollars": "20000000",
+        }, False, id="explicit-fee-collected-less"),
         pytest.param(1_030_000, {
             "amount_microdollars": "10000000000", "charge_amount_cents": "1030000",
             "processing_fee_cents": "30000", "credit_amount_microdollars": "10000000000",
