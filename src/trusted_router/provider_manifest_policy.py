@@ -14,6 +14,7 @@ from trusted_router.provider_contracts import (
     KEV_NATIVE,
     NEMOTRON_DECISION,
     SOLAR_DECISIONS,
+    TINFOIL_DECISIONS,
     baseten_systemone_model_reviewed,
 )
 
@@ -136,6 +137,10 @@ def decision_manifest_price_is_valid(row: dict[str, Any]) -> bool:
         and (
             re.fullmatch(r"decisionmodelsio(?:-eu)?/[a-z0-9]+(?:-[a-z0-9]+)*", model_id) is not None
             or rune
+            or (model_id in TINFOIL_DECISIONS and row.get("upstream_id") == model_id.removeprefix("tinfoil/")
+                and row.get("hugging_face_id") == TINFOIL_DECISIONS[model_id]
+                and row.get("context_length") == 32_768 and image_price is None
+                and row.get("input_modalities") == ["text"] and row.get("output_modalities") == ["decision"])
             or (model_id == "cloudflare/clef-flash" and row.get("upstream_id") == "clef-flash")
             or (model_id in {"cloudflare/clef-2", "cloudflare/clef", "cloudflare/clef-omni"}
                 and row.get("upstream_id") == "@cf/" + model_id)

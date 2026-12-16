@@ -126,6 +126,10 @@
         {% endif %}
       </details>
       <p><strong><a href="/models/microsoft/microsoft-decision-1">Microsoft Decision-1</a>.</strong> Use <code>microsoft/microsoft-decision-1</code> for yes/no probabilities, category selection and ordered scores. Served directly by Azure Foundry, with a 32,768-token text context and free output. This preview model accepts <code>state</code> and <code>questions</code> on <code>POST {{ decide_path }}</code>, rather than chat messages. It does not generate prose, accept images or expose reasoning. See <a href="https://ai.azure.com/catalog/models/Microsoft-Decision-1" target="_blank" rel="nofollow noopener noreferrer">Microsoft's model card</a> and <a href="https://learn.microsoft.com/en-us/azure/foundry/foundry-models/how-to/use-foundry-models-microsoft-decision" target="_blank" rel="nofollow noopener noreferrer">protocol documentation</a>. It was not part of the eval below.</p>
+      <p><strong>Tinfoil Decisions.</strong> <a href="/models/tinfoil/decision-small">Small</a>,
+      <a href="/models/tinfoil/decision-medium">Medium</a> and <a href="/models/tinfoil/decision-large">Large</a>
+      take text only, with up to 26 choices per question and a 32,768-token context. These experimental models
+      charge for input tokens only.</p>
       <h3>Measured comparison</h3>
       <p>The table covers the four-question evaluation. For single-choice timings and Decision Index scores, see the <a href="/choose">model picker</a>.</p>
       <p>Every model below takes the same request and returns the same response, so switching is changing one string. A decision usually sits in the middle of a request, so speed comes first{% if decide_models.fast_sentence %}: <strong>{{ decide_models.fast_sentence }}</strong>{% else %}.{% endif %}{% if decide_models.start_with %} Start with <code>trustedrouter/trev-1.0</code>: {{ decide_models.start_with }}{% endif %}</p>
