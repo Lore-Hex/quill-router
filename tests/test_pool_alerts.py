@@ -215,8 +215,16 @@ def test_pool_pause_email_alert_matches_every_error_announce_call() -> None:
         (("src/trusted_router/token_auction/tick_cli.py", "auction_tick.announce_"), ("src/trusted_router/token_auction/overload.py", "auction_overload.announce_"), ("src/trusted_router/routes/internal/auction.py", "auction.announce_")),
         (_job_line, _svc_line, lambda s: _svc_line(s, service=MAIN_SERVICE)),
         (lambda s: _svc_line(s, service="trusted-router-public"), lambda s: _job_line(s, job="trusted-router-pool-schema")),
-        min_calls=10,
+        min_calls=11,
     )
+    flt = _policy("pool-pause-email.yaml")["conditions"][0]["conditionMatchedLog"]["filter"]
+    for sep in (":", " "):
+        err = f"ERROR{sep}trusted_router.routes.internal.auction{sep}auction.announce_sweep_failed error_type=RuntimeError"
+        warn = f"WARNING{sep}trusted_router.routes.internal.auction{sep}auction.announce_sweep_retry error_type=AdminShutdown"
+        interrupted = f"ERROR{sep}trusted_router.token_auction.overload{sep}auction_overload.announce_interrupted pauses=1 error_type=AdminShutdown"
+        assert matches(flt, _svc_line(err, service=MAIN_SERVICE))
+        assert not matches(flt, _svc_line(warn, service=MAIN_SERVICE))
+        assert matches(flt, _svc_line(interrupted, service=MAIN_SERVICE))
 
 
 def test_pool_fence_stopped_alert_matches_fence_stopped_call_alone() -> None:

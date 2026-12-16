@@ -108,7 +108,11 @@ operator command only after the separately reviewed four-service rollout patch
 has landed and its first-cutover ordering tests are green.
 
 After that integration, and after at least one representative peak window of
-preview logs has been reviewed, promote the GCP rules explicitly:
+preview logs has been reviewed, promote the GCP rules explicitly. `rollout.sh`
+binds the operator and inbox addresses (`TR_OPERATOR_IDENTITIES`,
+`TR_RETIREMENT_NOTICES_PREVIEW_EMAIL`, `TR_PARTNER_INQUIRY_EMAIL`) as Secret
+Manager references (`infra/deploy_address_secrets.tf`), so no address lives in
+this public repository; add a new secret version to change one.
 
 ```bash
 TR_CLOUD_ARMOR_PREVIEW=0 \

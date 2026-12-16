@@ -19,6 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from trusted_router.provider_og import ProviderOgFacts, all_provider_og_facts  # noqa: E402
+from trusted_router.public_catalog_aliases import provider_page_slug  # noqa: E402
 
 WIDTH = 1200
 HEIGHT = 630
@@ -58,7 +59,10 @@ def _contain_logo(path: Path, box: int = 154) -> Image.Image:
 
 
 def _manifest_row(facts: ProviderOgFacts) -> dict[str, object]:
-    return {"card_version": CARD_VERSION, **facts.as_dict()}
+    row = {"card_version": CARD_VERSION, **facts.as_dict()}
+    if provider_page_slug(facts.slug) != facts.slug:
+        row["page_slug"] = provider_page_slug(facts.slug)
+    return row
 
 
 def _read_manifest() -> dict[str, dict[str, object]]:
@@ -125,7 +129,7 @@ def render_card(facts: ProviderOgFacts, destination: Path) -> None:
     draw.line((64, 565, 1128, 565), fill=LINE, width=1)
     draw.text(
         (64, 580),
-        f"trustedrouter.com/providers/{facts.slug}",
+        f"trustedrouter.com/providers/{provider_page_slug(facts.slug)}",
         font=_font(18),
         fill=WHITE,
     )

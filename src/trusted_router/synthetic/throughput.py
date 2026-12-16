@@ -6,7 +6,9 @@ import datetime as dt
 import json
 import time
 from collections import defaultdict
+from collections.abc import Callable
 from functools import lru_cache
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -47,45 +49,73 @@ THROUGHPUT_ANCHOR_ROUTES = (
     ("anthropic", "anthropic/claude-haiku-5.5"),
     ("cerebras", "openai/gpt-oss-120b"),
 )
+# All callable hosts matter for comparisons of the same weights.
+THROUGHPUT_ALL_HOSTS_MODELS = (
+    "deepseek/deepseek-v4.1-flash-1017",
+    "deepseek/deepseek-v4.1-flash",
+    "deepseek/deepseek-v4-pro",
+    "openai/gpt-oss-120b",
+    "z-ai/glm-5.3-flash",
+    "qwen/qwen4-35b-a3b",
+    "moonshotai/kimi-k3.1-pro",
+    "z-ai/glm-5.4",
+    "minimax/minimax-m4",
+)
+# The live sweep does not use the optional hot tier. Include its reviewed
+# comparisons in the regular sweep without buying extra turns for them.
+THROUGHPUT_COMPARISON_MODELS = tuple(dict.fromkeys((*THROUGHPUT_ALL_HOSTS_MODELS, *THROUGHPUT_ANCHOR_MODELS)))
+
+# Reviewed catalog slugs. Groq has no current catalog manifest/callable route.
+# Current measured top-ten providers are included independently below.
+THROUGHPUT_FAST_PROVIDERS = ("cerebras", "sambanova")
+# Top alias models by route_key; older alias members stay in the full tier.
+THROUGHPUT_HOT_POPULAR_LIMIT = 24
+THROUGHPUT_HOT_LIMIT = 220
 THROUGHPUT_INTERVAL_SECONDS = 60
+THROUGHPUT_SWEEP_LIMIT = 800
+THROUGHPUT_BATCH_LIMIT = 4
 
 
-def throughput_candidates(*, limit: int = 200) -> list[tuple[str, str]]:
-    """Return the deterministic high-value provider/model throughput set.
+def _used_routes() -> set[tuple[str, str]]:
+    """Presence, not volume, in the reviewed seven-day non-synthetic Credits export."""
+    from trusted_router import model_ranking
 
-    A route is important when it participates in a public TrustedRouter alias
-    or named orchestration model, is a recent catalog launch, or is the best
-    available representative for a provider. Every active chat provider is
-    represented before the remaining highest-scored routes fill the budget.
-    """
-    if limit <= 0:
+    generated, rows = model_ranking.validate_evidence(json.loads(model_ranking.EVIDENCE_PATH.read_text()))
+    if not dt.timedelta(0) <= dt.datetime.now(dt.UTC) - generated < model_ranking.MAX_AGE:
+        return set()
+    return {(row["provider"], row["model"]) for row in rows}
+
+
+def _text_routes() -> dict[str, list[str]]:
+    from trusted_router.catalog import MODELS, offers_chat
+
+    # A text benchmark must not trigger an image, decision or task API.
+    pool: dict[str, list[str]] = {}
+    # Only the sustained benchmark gets the additional reviewed Featherless
+    # comparisons. Do not expand uptime probes or unserved-route price holds.
+    candidates = rotation_candidates(
+        include_task_input=False, extra_featherless_models=frozenset(THROUGHPUT_COMPARISON_MODELS),
+    )
+    for provider, models in candidates.items():
+        for model in models:
+            item = MODELS.get(model)
+            if (item and offers_chat(item) and not item.hidden_public_metadata
+                    and item.output_modalities == ("text",)):
+                pool.setdefault(provider, []).append(model)
+    return pool
+
+
+def throughput_candidates(*, limit: int | None = THROUGHPUT_SWEEP_LIMIT) -> list[tuple[str, str]]:
+    """Order eligible routes once. No traffic weighting or extra turns."""
+    if limit is not None and limit <= 0:
         return []
 
-    from trusted_router.provider_ranking import measured_provider_rank
-
-    # Task APIs answer only their own input, so they have no free-form token
-    # stream to benchmark. They remain covered by the availability rotation.
-    pool = rotation_candidates(include_task_input=False)
+    pool = _text_routes()
     routes = [(provider, model) for provider, models in pool.items() for model in models]
     if not routes:
         return []
 
-    importance = _model_importance(routes)
-    releases = _model_release_epochs()
-    prices = {route: credits_endpoint_prices(*route) or (2**63 - 1, 2**63 - 1) for route in routes}
-
-    def route_key(route: tuple[str, str]) -> tuple[int, int, int, int, int, str, str]:
-        provider, model = route
-        prompt_price, completion_price = prices[route]
-        return (
-            -importance.get(model, 0),
-            -releases.get(model, 0),
-            measured_provider_rank(provider, "throughput"),
-            completion_price,
-            prompt_price,
-            model,
-            provider,
-        )
+    route_key = _route_key(routes)
 
     selected: list[tuple[str, str]] = []
     # Preserve provider breadth even when one popular model has many hosts.
@@ -109,13 +139,152 @@ def throughput_candidates(*, limit: int = 200) -> list[tuple[str, str]]:
             if anchor not in selected:
                 selected.append(anchor)
 
-    for route in sorted(routes, key=route_key):
-        if route not in selected:
+    # After reviewed anchors, prioritize actual utility. Take one host per
+    # distinct model before extra alternatives, using alias utility, recency
+    # and provider rank as tie breakers. Traffic can never add a duplicate.
+    ordered = sorted(routes, key=route_key)
+    used = _used_routes()
+    selected.extend(route for route in ordered if route in used)
+    covered = {model for _, model in selected}
+    for route in ordered:
+        if route[1] not in covered:
             selected.append(route)
-        if len(selected) >= limit:
-            break
-    return selected[:limit]
+            covered.add(route[1])
 
+    # Protect comparisons before generic alias-ranked repeats. Interleave
+    # additional hosts so one large family cannot consume all remaining slots.
+    taken = set(selected)
+    comparisons: dict[str, list[tuple[str, str]]] = {m: [] for m in THROUGHPUT_COMPARISON_MODELS}
+    for route in ordered:
+        if route[1] in comparisons and route not in taken:
+            comparisons[route[1]].append(route)
+    for layer in zip_longest(*comparisons.values()):
+        selected.extend(route for route in layer if route is not None)
+    return list(dict.fromkeys([*selected, *ordered]))[:limit]
+
+
+def _fixed_slots(size: int) -> int:
+    return size - max(1, size // 5)
+
+
+def throughput_batch(
+    inventory: list[tuple[str, str]],
+    *,
+    limit: int,
+    batch_size: int,
+    interval_seconds: int,
+    now_epoch_seconds: float | None = None,
+) -> list[tuple[str, str]]:
+    """One visit per selected route per sweep, with bounded rotating overflow."""
+    if interval_seconds <= 0 or not 1 <= batch_size <= THROUGHPUT_BATCH_LIMIT:
+        raise ValueError("invalid throughput interval_seconds or batch_size")
+    size = min(len(inventory), limit, THROUGHPUT_SWEEP_LIMIT)
+    if size <= 0:
+        return []
+    now = time.time() if now_epoch_seconds is None else now_epoch_seconds
+    ticks = (size + batch_size - 1) // batch_size
+    sweep, tick = divmod(int(now // interval_seconds), ticks)
+    # Reserve the last fifth for a continuous rotation through the long tail.
+    # This also covers new/quiet routes below the usage export's privacy floor.
+    fixed = _fixed_slots(size)
+    tail_size = len(inventory) - fixed
+    offset = (sweep * (size - fixed)) % tail_size
+    # Interleave lanes so similarly ranked hosts are not probed in bursts.
+    return [
+        inventory[i if i < fixed else fixed + (i - fixed + offset) % tail_size]
+        for i in range(tick, size, ticks)
+    ]
+
+
+def _route_key(
+    routes: list[tuple[str, str]],
+) -> Callable[[tuple[str, str]], tuple[int, int, int, int, int, str, str]]:
+    """Share precisely the same route ordering across both tiers."""
+    from trusted_router.provider_ranking import measured_provider_rank
+
+    importance = _model_importance(routes)
+    releases = _model_release_epochs()
+    prices = {route: credits_endpoint_prices(*route) or (2**63 - 1, 2**63 - 1) for route in routes}
+
+    def route_key(route: tuple[str, str]) -> tuple[int, int, int, int, int, str, str]:
+        provider, model = route
+        prompt_price, completion_price = prices[route]
+        return (
+            -importance.get(model, 0),
+            -releases.get(model, 0),
+            measured_provider_rank(provider, "throughput"),
+            completion_price,
+            prompt_price,
+            model,
+            provider,
+        )
+
+    return route_key
+
+
+def throughput_hot_candidates(*, limit: int = THROUGHPUT_HOT_LIMIT) -> list[tuple[str, str]]:
+    """Reviewed hot tier, capped in anchor, popular, all-host, fast-host order."""
+    from trusted_router.provider_ranking import measured_provider_rank
+
+    if limit <= 0:
+        return []
+    pool = rotation_candidates(include_task_input=False)
+    routes = sorted({(provider, model) for provider, models in pool.items() for model in models})
+    route_key = _route_key(routes)
+    importance = _model_importance(routes)
+    by_model: defaultdict[str, list[tuple[str, str]]] = defaultdict(list)
+    for route in sorted(routes, key=route_key):
+        by_model[route[1]].append(route)
+    # Reviewed routes and one route per popular model come first, so the
+    # all-host comparisons (which can each have 20+ hosts) never crowd them out.
+    selected = [route for route in THROUGHPUT_ANCHOR_ROUTES if route in routes]
+    selected.extend(by_model[model][0] for model in THROUGHPUT_ANCHOR_MODELS if by_model[model])
+    popular = sorted(
+        (model for model in by_model if by_model[model] and importance.get(model, 0) >= 1_000),
+        key=lambda model: route_key(by_model[model][0]),
+    )[:THROUGHPUT_HOT_POPULAR_LIMIT]
+    selected.extend(by_model[model][0] for model in popular)
+    selected.extend(route for model in THROUGHPUT_ALL_HOSTS_MODELS for route in by_model[model])
+    comparison_models = set(THROUGHPUT_ALL_HOSTS_MODELS) | set(THROUGHPUT_ANCHOR_MODELS) | set(popular)
+    for provider in sorted(pool):
+        if provider not in THROUGHPUT_FAST_PROVIDERS and not 0 <= measured_provider_rank(provider, "throughput") < 10:
+            continue
+        provider_routes = sorted((route for route in routes if route[0] == provider), key=route_key)
+        selected.extend(route for route in provider_routes if route[1] in comparison_models)
+        selected.extend(provider_routes[:1])
+    return list(dict.fromkeys(selected))[:limit]
+
+
+def choose_throughput_targets(
+    candidates: list[tuple[str, str]],
+    *,
+    hot_candidates: list[tuple[str, str]] | None = None,
+    routes_per_run: int = 1,
+    hot_per_run: int = 0,
+    now_epoch_seconds: float | None = None,
+    interval_seconds: int = THROUGHPUT_INTERVAL_SECONDS,
+) -> list[tuple[str, str]]:
+    """Advance independent exact slot rotations, coalescing overlapping probes.
+
+    A shared hot/full slot is measured once for both tiers, without advancing
+    either cursor: backfilling would bias coverage and invalidate spend bounds.
+    Empty tiers donate their slots to the other tier.
+    """
+    if interval_seconds <= 0:
+        raise ValueError("interval_seconds must be positive")
+    if routes_per_run < 1 or not 0 <= hot_per_run <= routes_per_run:
+        raise ValueError("require routes_per_run >= 1 and 0 <= hot_per_run <= routes_per_run")
+    hot = hot_candidates or []
+    hot_count = hot_per_run if hot else 0
+    if not candidates and hot:
+        hot_count = routes_per_run
+    now = time.time() if now_epoch_seconds is None else now_epoch_seconds
+    slot = int(now // interval_seconds)
+    selected: list[tuple[str, str]] = []
+    for tier, count in ((hot, hot_count), (candidates, routes_per_run - hot_count)):
+        if tier:
+            selected.extend(tier[(slot * count + j) % len(tier)] for j in range(count))
+    return list(dict.fromkeys(selected))
 
 def choose_throughput_target(
     candidates: list[tuple[str, str]],
@@ -140,28 +309,65 @@ def projected_monthly_cost_microdollars(
     output_tokens: int = 512,
     interval_seconds: int = THROUGHPUT_INTERVAL_SECONDS,
     days: int = 30,
+    routes_per_run: int = 1,
+    sweep_limit: int | None = None,
 ) -> int:
     """Conservative full-cap monthly spend for the scheduled route rotation."""
-    if not candidates or days <= 0:
+    if not candidates or days <= 0 or sweep_limit == 0 or routes_per_run <= 0:
         return 0
-    if interval_seconds <= 0:
-        raise ValueError("interval_seconds must be positive")
+    if interval_seconds <= 0 or (sweep_limit is not None and sweep_limit < 0):
+        raise ValueError("interval_seconds, routes_per_run and sweep_limit must be positive")
 
     from trusted_router.money import token_cost_microdollars
 
-    cycle_cost = 0
+    costs = []
     for provider, model in candidates:
         prices = credits_endpoint_prices(provider, model)
         if prices is None:
+            costs.append(0)
             continue
         prompt_price, completion_price = prices
-        cycle_cost += token_cost_microdollars(input_tokens, prompt_price)
-        cycle_cost += token_cost_microdollars(output_tokens, completion_price)
+        costs.append(
+            token_cost_microdollars(input_tokens, prompt_price)
+            + token_cost_microdollars(output_tokens, completion_price)
+        )
 
-    invocations = days * 24 * 60 * 60 // interval_seconds
-    cycles = (invocations + len(candidates) - 1) // len(candidates)
-    return cycle_cost * cycles
+    invocations = days * 24 * 60 * 60 // interval_seconds * routes_per_run
+    if sweep_limit is None:
+        return sum(costs) * ((invocations + len(costs) - 1) // len(costs))
 
+    # Bound both partial edge sweeps, then charge the rotating slots for
+    # complete passes through the tail plus its most expensive remainder.
+    size = min(sweep_limit, len(costs), THROUGHPUT_SWEEP_LIMIT)
+    fixed = _fixed_slots(size)
+    sweeps = (invocations + size - 1) // size + 1
+    tail = costs[fixed:]
+    passes, remainder = divmod(sweeps * (size - fixed), len(tail))
+    return (sweeps * sum(costs[:fixed]) + passes * sum(tail)
+            + sum(sorted(tail, reverse=True)[:remainder]))
+
+
+def projected_monthly_schedule_cost_microdollars(
+    candidates: list[tuple[str, str]],
+    hot_candidates: list[tuple[str, str]],
+    *,
+    routes_per_run: int = 6,
+    hot_per_run: int = 5,
+    interval_seconds: int = 300,
+) -> int:
+    """Full 512-token cap, rounding each tier up to complete cycles.
+
+    Double-count shared slots conservatively; the actual probes coalesce them.
+    """
+    if routes_per_run < 1 or not 0 <= hot_per_run <= routes_per_run:
+        raise ValueError("invalid tier counts")
+    hot_count = hot_per_run if hot_candidates else 0
+    if not candidates and hot_candidates:
+        hot_count = routes_per_run
+    return sum(
+        projected_monthly_cost_microdollars(tier, interval_seconds=interval_seconds, routes_per_run=count)
+        for tier, count in ((hot_candidates, hot_count), (candidates, routes_per_run - hot_count))
+    )
 
 def _model_importance(routes: list[tuple[str, str]]) -> dict[str, int]:
     from trusted_router.catalog import META_MODEL_IDS, meta_candidate_models

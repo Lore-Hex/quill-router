@@ -44,8 +44,10 @@ MANIFEST = Path("public-docs-input.json")
 
 def command(*args: str, timeout: int = 120, env: dict[str, str] | None = None) -> str:
     # Never include captured cloud output in exceptions: revision env can be sensitive.
+    if args and args[0] == "gcloud":
+        env = {**(os.environ if env is None else env), "CLOUDSDK_CORE_LOG_HTTP": "false"}
     result = subprocess.run(args, capture_output=True, timeout=timeout, env=env)  # noqa: S603
-    require(result.returncode == 0, f"{args[0]} command failed")
+    require(result.returncode == 0, f"{args[0]} command failed (exit {result.returncode})")
     return result.stdout.decode()
 
 

@@ -1,4 +1,5 @@
 {% extends "public/_base.html" %}
+{% from "public/_optional_link.html" import optional_link %}
 {% from "public/_provider_identity.html" import provider_identity %}
 {% from "public/_catalog_privacy.html" import provider_privacy %}
 {% from "_free_tokens.html" import free_tokens_line %}
@@ -14,7 +15,11 @@
       <img class="pd-logo" src="{{ provider_logo_url(provider.id) }}" alt="{{ heading }} logo" width="60" height="60">
       <h1 id="pd-title">{{ heading }}</h1>
     </div>
+    {% if provider.id == 'byteplus' %}
+    <p class="pd-lead">Compare BytePlus ModelArk API prices by model. Check the billing unit first. Text rates are per million tokens, while media rates can be per image or second. <a href="#byteplus-models">Browse the price table</a>.</p>
+    {% else %}
     <p class="pd-lead">{{ hero_pitch }}</p>
+    {% endif %}
     {% if pricing_example %}<p>{{ pricing_example.name }} costs {{ pricing_example.prompt_price }} input and {{ pricing_example.completion_price }} output tokens. <a href="#model-{{ pricing_example.id }}">See the model pricing row</a>.</p>{% endif %}
     {% if provider_figures %}
     <dl class="pd-figures">
@@ -22,6 +27,7 @@
     </dl>
     {% endif %}
     <div class="pd-actions">
+      {% if provider.id == 'featherless' %}<a class="btn" href="/providers/featherless/models">Browse community models</a>{% endif %}
       <button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup" data-catalog-cta>Start building</button>
       {% if free_hero %}<p class="hero-free-note">{{ free_tokens_line() }}</p>{% endif %}
     </div>
@@ -31,7 +37,7 @@
 
 {% block body %}
 {% if served_models %}
-<section class="model-catalog">
+<section class="model-catalog" id="{{ provider.id }}-models">
   <div class="model-catalog-head">
     <div>
       <span class="eyebrow">Provider models</span>
@@ -174,7 +180,7 @@
     {% endfor %}
   </ul>
   {% endif %}
-  <p class="muted-copy">Provider selection alone is not a region pin. TrustedRouter's US provider filter selects company jurisdiction, not GPU location. A regional gateway hostname does not pin a downstream GPU. For a binding residency requirement, confirm the model, region, failover scope and enforced controls before sending sensitive data.</p>
+  <p class="muted-copy">Provider selection alone is not a region pin. TrustedRouter's US provider filter selects company jurisdiction, not GPU location. A regional gateway hostname does not pin a downstream GPU. For a binding residency requirement, confirm the model, region, failover scope and enforced controls before sending confidential data.</p>
 </section>
 {% endif %}
 
@@ -200,10 +206,10 @@
         <tbody>
           {% for m in measured.models %}
           <tr>
-            <td><a href="/models/{{ m.model }}/performance">{{ m.model }}</a></td>
+            <td>{{ optional_link(performance_hrefs.get(m.model), m.model) }}</td>
             <td>{% if m.p50_ttft_ms is not none %}{{ m.p50_ttft_ms }} ms{% else %}—{% endif %}</td>
-            <td>{% if m.p50_tokens_per_second is not none %}{{ '%.0f'|format(m.p50_tokens_per_second) }} tok/s <span class="lb-sample-count">n={{ m.throughput_sample_count }}</span>{% else %}—{% endif %}</td>
-            <td>{% if m.sample_count %}{{ '%.2f'|format(m.uptime * 100) }}%{% else %}—{% endif %}</td>
+            <td>{% if m.p50_tokens_per_second is number %}{{ '%.0f'|format(m.p50_tokens_per_second) }} tok/s <span class="lb-sample-count">n={{ m.throughput_sample_count }}</span>{% else %}—{% endif %}</td>
+            <td>{% if m.sample_count and m.uptime is number %}{{ '%.2f'|format(m.uptime * 100) }}%{% else %}—{% endif %}</td>
             <td>{% if m.excluded_count %}{{ m.excluded_count }}{% if m.top_excluded %} <code>{{ m.top_excluded }}</code>{% endif %}{% else %}—{% endif %}</td>
             <td>{{ m.sample_count }}</td>
           </tr>
@@ -212,7 +218,7 @@
       </table>
     </div>
     {% endif %}
-    <p class="muted-copy" style="margin-top:10px"><a href="/providers/{{ provider.id }}/performance">{{ provider.name }} performance history</a> · <a href="/leaderboard">Full provider &amp; model leaderboard</a>.</p>
+    <p class="muted-copy" style="margin-top:10px"><a href="/providers/{{ provider_page_slug(provider.id) }}/performance">{{ provider.name }} performance history</a> · <a href="/leaderboard">Full provider &amp; model leaderboard</a>.</p>
   </div>
 </section>
 {% endif %}

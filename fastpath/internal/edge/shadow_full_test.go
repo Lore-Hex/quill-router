@@ -399,7 +399,8 @@ func pythonOfCase(t *testing.T, f authorizeFile, c authorizeCase) (func(http.Res
 	case "unavailable":
 		if e.Python.Status != 0 {
 			// Python failed outright where Go answers the 503 (a
-			// FailedPrecondition it counts permanent, §8.4).
+			// FailedPrecondition from the statements, before Python's
+			// client could send a commit, §8.4).
 			return answerWith(e.Python.Status, []byte(`{"detail":"Internal Server Error"}`)),
 				ClassPythonError + "." + fmt.Sprint(e.Python.Status)
 		}
@@ -1629,27 +1630,29 @@ func TestOnlyAnInFlightPassAgreesWithAnInFlightRefusal(t *testing.T) {
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
 	in, _ := caseInputs(t, f, c)
 	d := Decide(in)
-	inFlight := errorBody(429, inFlightRefusal, inFlightMessage)
 	agreed := ClassGoPassed + "." + PassInFlightKey
 	unchecked := ClassInFlightUnchecked + "."
-	for _, v := range []struct {
-		a          pyAnswer
-		decidePass string
-		want       string
-	}{
-		{pyAnswer{status: 429, body: inFlight}, PassInFlightKey, agreed},
-		{pyAnswer{status: 429, body: inFlight}, "", unchecked + "not_decided"},
-		{pyAnswer{status: 429, body: inFlight}, PassOwnerOff, unchecked + "owner.off"},
-		{pyAnswer{status: 429, body: inFlight}, PassOwnerBusy, unchecked + "owner.busy"},
-		{pyAnswer{status: 429, body: inFlight}, PassBudgetSpent, unchecked + "budget.spent"},
-		{pyAnswer{status: 429, body: inFlight}, PassInsertFailed, unchecked + "insert.failed"},
-		// Before the gate: the decide path's own decision passed what the
-		// shadow's admits (its cache read went the other way).
-		{pyAnswer{status: 429, body: inFlight}, "cache.key", unchecked + "cache.key"},
-	} {
-		got := inFlightAgreed(compareWindowed(d, v.a, nil), v.a, v.decidePass)
-		if got.class != v.want || !got.decided || got.fields != nil || got.race != nil {
-			t.Errorf("%d %q after %q: %+v, want %s", v.a.status, v.a.body, v.decidePass, got, v.want)
+	for _, msg := range []string{inFlightMessage, inFlightReserveMessage} {
+		inFlight := errorBody(429, inFlightRefusal, msg)
+		for _, v := range []struct {
+			a          pyAnswer
+			decidePass string
+			want       string
+		}{
+			{pyAnswer{status: 429, body: inFlight}, PassInFlightKey, agreed},
+			{pyAnswer{status: 429, body: inFlight}, "", unchecked + "not_decided"},
+			{pyAnswer{status: 429, body: inFlight}, PassOwnerOff, unchecked + "owner.off"},
+			{pyAnswer{status: 429, body: inFlight}, PassOwnerBusy, unchecked + "owner.busy"},
+			{pyAnswer{status: 429, body: inFlight}, PassBudgetSpent, unchecked + "budget.spent"},
+			{pyAnswer{status: 429, body: inFlight}, PassInsertFailed, unchecked + "insert.failed"},
+			// Before the gate: the decide path's own decision passed what the
+			// shadow's admits (its cache read went the other way).
+			{pyAnswer{status: 429, body: inFlight}, "cache.key", unchecked + "cache.key"},
+		} {
+			got := inFlightAgreed(compareWindowed(d, v.a, nil), v.a, v.decidePass)
+			if got.class != v.want || !got.decided || got.fields != nil || got.race != nil {
+				t.Errorf("%d %q after %q: %+v, want %s", v.a.status, v.a.body, v.decidePass, got, v.want)
+			}
 		}
 	}
 	for _, pass := range []string{PassInFlightKey, PassOwnerOff, ""} {
@@ -1660,10 +1663,19 @@ func TestOnlyAnInFlightPassAgreesWithAnInFlightRefusal(t *testing.T) {
 			{pyAnswer{status: 429, why: "budget"}, ClassWouldAdmit + ".429.unread"},
 			{pyAnswer{status: 429, body: errorBody(429, inFlightRefusal, "Rate limit exceeded")},
 				ClassWouldAdmit + ".429.rate_limited"},
+			{pyAnswer{status: 429, body: errorBody(429, inFlightRefusal, "Too many concurrent writes for this API key")},
+				ClassWouldAdmit + ".429.rate_limited"},
+			{pyAnswer{status: 429, body: errorBody(429, inFlightRefusal, "Too many concurrent")},
+				ClassWouldAdmit + ".429.rate_limited"},
+			{pyAnswer{status: 429, body: errorBody(429, inFlightRefusal, inFlightReserveMessage+".")},
+				ClassWouldAdmit + ".429.rate_limited"},
 			{pyAnswer{status: 429, body: errorBody(429, "other_limit", inFlightMessage)}, ClassWouldAdmit + ".429.other_limit"},
+			{pyAnswer{status: 429, body: errorBody(429, "other_limit", inFlightReserveMessage)},
+				ClassWouldAdmit + ".429.other_limit"},
 			{pyAnswer{status: 402, body: errorBody(402, "payment_required", "Insufficient credits")},
 				ClassWouldAdmit + ".402.payment_required"},
 			{pyAnswer{status: 503, body: errorBody(503, inFlightRefusal, inFlightMessage)}, ClassPythonError + ".503"},
+			{pyAnswer{status: 503, body: errorBody(503, inFlightRefusal, inFlightReserveMessage)}, ClassPythonError + ".503"},
 		} {
 			got := inFlightAgreed(compareWindowed(d, v.a, nil), v.a, pass)
 			if got.class != v.want || !got.decided {
@@ -2509,4 +2521,254 @@ func TestTheRaceRateAndAKeysRepeatsAlert(t *testing.T) {
 	if got := a.taken()[AlertWindowRace]; len(got) != 0 {
 		t.Fatalf("the hour-old races still count: %q", got)
 	}
+}
+
+// TestWindowRaceAlertsOnlyWhenTheHourChanges: AlertWindowRace fires when the
+// rolling hour's condition newly holds or when the closing period added a
+// race that counts toward the rate or toward a key's repeats, not on every
+// quiet minute while the hour still holds.
+func TestWindowRaceAlertsOnlyWhenTheHourChanges(t *testing.T) {
+	race := func(key string) fullResult {
+		return fullResult{class: ClassWindowRace + ".429." + windowRefusal, windows: []string{"read.made"},
+			race: &raceCandidate{keyHashPrefix: key}}
+	}
+	read := fullResult{class: ClassAgreeFull, windows: []string{"read.made"}}
+	t0 := time.Date(2026, 12, 13, 0, 55, 0, 0, time.UTC)
+	closePeriod := func(sh *fullShadow, a *alerts, at time.Time) []string {
+		sh.raceAlerts(at)
+		return a.taken()[AlertWindowRace]
+	}
+
+	t.Run("burst_then_quiet_hour", func(t *testing.T) {
+		sh, a, _ := raceShadow(t, nil, time.Now)
+		for i := range 3 {
+			sh.races.count(race(fmt.Sprintf("kh%06d", i)), t0)
+		}
+		for range 4997 {
+			sh.races.count(read, t0)
+		}
+		got := closePeriod(sh, a, t0)
+		if len(got) != 1 || !strings.Contains(got[0], "3 window races of 5000 window reads") ||
+			!strings.Contains(got[0], "(races in 1 period)") {
+			t.Fatalf("burst period: %q", got)
+		}
+		for m := 1; m <= 59; m++ {
+			if again := closePeriod(sh, a, t0.Add(time.Duration(m)*time.Minute)); len(again) != 0 {
+				t.Fatalf("quiet minute %d raised %q", m, again)
+			}
+		}
+		if after := closePeriod(sh, a, t0.Add(raceWindow)); len(after) != 0 {
+			t.Fatalf("after hour passed: %q", after)
+		}
+	})
+
+	t.Run("later_period_adds_a_race", func(t *testing.T) {
+		sh, a, _ := raceShadow(t, nil, time.Now)
+		for i := range 3 {
+			sh.races.count(race(fmt.Sprintf("kh%06d", i)), t0)
+		}
+		for range 4997 {
+			sh.races.count(read, t0)
+		}
+		if got := closePeriod(sh, a, t0); len(got) != 1 || !strings.Contains(got[0], "(races in 1 period)") {
+			t.Fatalf("first period: %q", got)
+		}
+		for m := 1; m <= 9; m++ {
+			if again := closePeriod(sh, a, t0.Add(time.Duration(m)*time.Minute)); len(again) != 0 {
+				t.Fatalf("quiet minute %d raised %q", m, again)
+			}
+		}
+		at10 := t0.Add(10 * time.Minute)
+		sh.races.count(race("kh000003"), at10)
+		got := closePeriod(sh, a, at10)
+		if len(got) != 1 || !strings.Contains(got[0], "4 window races of 5001 window reads") ||
+			!strings.Contains(got[0], "(races in 2 periods)") {
+			t.Fatalf("period adding one race: %q", got)
+		}
+		if again := closePeriod(sh, a, t0.Add(11*time.Minute)); len(again) != 0 {
+			t.Fatalf("quiet minute after second race: %q", again)
+		}
+	})
+
+	t.Run("lapses_and_holds_again", func(t *testing.T) {
+		sh, a, _ := raceShadow(t, nil, time.Now)
+		for i := range 3 {
+			sh.races.count(race(fmt.Sprintf("kh%06d", i)), t0)
+		}
+		for range 4997 {
+			sh.races.count(read, t0)
+		}
+		if got := closePeriod(sh, a, t0); len(got) != 1 || !strings.Contains(got[0], "(races in 1 period)") {
+			t.Fatalf("first burst: %q", got)
+		}
+		if again := closePeriod(sh, a, t0.Add(time.Minute)); len(again) != 0 {
+			t.Fatalf("quiet minute while holding: %q", again)
+		}
+		if lapsed := closePeriod(sh, a, t0.Add(raceWindow)); len(lapsed) != 0 {
+			t.Fatalf("at lapse: %q", lapsed)
+		}
+		at61 := t0.Add(raceWindow + time.Minute)
+		for i := range 3 {
+			sh.races.count(race(fmt.Sprintf("kh%06d", i)), at61)
+		}
+		for range 4997 {
+			sh.races.count(read, at61)
+		}
+		if got := closePeriod(sh, a, at61); len(got) != 1 || !strings.Contains(got[0], "(races in 1 period)") {
+			t.Fatalf("second burst after lapse: %q", got)
+		}
+		if again := closePeriod(sh, a, t0.Add(raceWindow+2*time.Minute)); len(again) != 0 {
+			t.Fatalf("quiet minute after second burst: %q", again)
+		}
+	})
+
+	t.Run("older_reads_age_out", func(t *testing.T) {
+		sh, a, _ := raceShadow(t, nil, time.Now)
+		for range 10_000 {
+			sh.races.count(read, t0)
+		}
+		if got := closePeriod(sh, a, t0); len(got) != 0 {
+			t.Fatalf("initial non-race reads: %q", got)
+		}
+		at5 := t0.Add(5 * time.Minute)
+		for i := range 3 {
+			sh.races.count(race(fmt.Sprintf("kh%06d", i)), at5)
+		}
+		// 3 of 10,003 is below 0.05%.
+		if got := closePeriod(sh, a, at5); len(got) != 0 {
+			t.Fatalf("below share: %q", got)
+		}
+		for m := 6; m <= 59; m++ {
+			if got := closePeriod(sh, a, t0.Add(time.Duration(m)*time.Minute)); len(got) != 0 {
+				t.Fatalf("minute %d before old reads age out: %q", m, got)
+			}
+		}
+		// At +60m the 10,000 reads from t0 age out, leaving 3 races of 3 reads with no new race.
+		got := closePeriod(sh, a, t0.Add(raceWindow))
+		if len(got) != 1 || !strings.Contains(got[0], "3 window races of 3 window reads") ||
+			!strings.Contains(got[0], "(races in 1 period)") {
+			t.Fatalf("when older reads age out: %q", got)
+		}
+		for m := 61; m <= 64; m++ {
+			if again := closePeriod(sh, a, t0.Add(time.Duration(m)*time.Minute)); len(again) != 0 {
+				t.Fatalf("quiet minute %d after aged-out alert: %q", m, again)
+			}
+		}
+		if after := closePeriod(sh, a, t0.Add(65*time.Minute)); len(after) != 0 {
+			t.Fatalf("after races age out: %q", after)
+		}
+	})
+
+	t.Run("rate_newly_holds_while_repeats_already_alerting", func(t *testing.T) {
+		sh, a, _ := raceShadow(t, nil, time.Now)
+		for range 10_000 {
+			sh.races.count(read, t0)
+		}
+		if got := closePeriod(sh, a, t0); len(got) != 0 {
+			t.Fatalf("t0 ordinary reads: %q", got)
+		}
+		at5 := t0.Add(5 * time.Minute)
+		for range 4 {
+			sh.races.count(race("kh000000"), at5)
+		}
+		// 4 of 10,004 is below 0.05%, so +5m alerts on the key's repeats only.
+		got := closePeriod(sh, a, at5)
+		if len(got) != 1 || strings.Contains(got[0], "window races of") ||
+			!strings.Contains(got[0], "key kh000000 raced 4 times in the last hour (in 1 period)") {
+			t.Fatalf("+5m repeats only: %q", got)
+		}
+		if got := closePeriod(sh, a, t0.Add(59*time.Minute)); len(got) != 0 {
+			t.Fatalf("+59m before old reads age out: %q", got)
+		}
+		// At +60m the 10,000 reads from t0 age out, so the rate newly holds
+		// while the repeat alert was already active and no new race arrived.
+		got = closePeriod(sh, a, t0.Add(raceWindow))
+		if len(got) != 1 ||
+			!strings.Contains(got[0], "4 window races of 4 window reads in the last hour, above 0.05% (races in 1 period)") ||
+			!strings.Contains(got[0], "key kh000000 raced 4 times in the last hour (in 1 period)") {
+			t.Fatalf("+60m rate newly holds alongside repeats: %q", got)
+		}
+		if got := closePeriod(sh, a, t0.Add(61*time.Minute)); len(got) != 0 {
+			t.Fatalf("+61m quiet while both hold: %q", got)
+		}
+		if got := closePeriod(sh, a, t0.Add(65*time.Minute)); len(got) != 0 {
+			t.Fatalf("+65m after races age out: %q", got)
+		}
+		if sh.races.alerting || sh.races.rateAlerting {
+			t.Fatalf("+65m did not clear alert state: alerting=%v rateAlerting=%v",
+				sh.races.alerting, sh.races.rateAlerting)
+		}
+	})
+
+	t.Run("key_passes_repeats", func(t *testing.T) {
+		sh, a, _ := raceShadow(t, nil, time.Now)
+		for range 4 {
+			sh.races.count(race("kh000000"), t0)
+		}
+		for range 100_000 {
+			sh.races.count(read, t0)
+		}
+		got := closePeriod(sh, a, t0)
+		if len(got) != 1 || !strings.Contains(got[0], "key kh000000 raced 4 times in the last hour (in 1 period)") {
+			t.Fatalf("key passes repeats: %q", got)
+		}
+		for m := 1; m <= 5; m++ {
+			if again := closePeriod(sh, a, t0.Add(time.Duration(m)*time.Minute)); len(again) != 0 {
+				t.Fatalf("quiet minute %d raised %q", m, again)
+			}
+		}
+		// A single race of another key neither reaches the rate nor passes
+		// its own repeats, so it does not re-raise for kh000000.
+		at6 := t0.Add(6 * time.Minute)
+		sh.races.count(race("kh000001"), at6)
+		if again := closePeriod(sh, a, at6); len(again) != 0 {
+			t.Fatalf("unrelated key's single race raised %q", again)
+		}
+		// Another race of kh000000 counts toward its repeats and re-raises.
+		at7 := t0.Add(7 * time.Minute)
+		sh.races.count(race("kh000000"), at7)
+		got = closePeriod(sh, a, at7)
+		if len(got) != 1 || !strings.Contains(got[0], "key kh000000 raced 5 times in the last hour (in 2 periods)") {
+			t.Fatalf("same key adds a race: %q", got)
+		}
+		if again := closePeriod(sh, a, t0.Add(8*time.Minute)); len(again) != 0 {
+			t.Fatalf("quiet minute after fifth race: %q", again)
+		}
+		// kh000001 passes its repeats across two periods (at6 and at9).
+		at9 := t0.Add(9 * time.Minute)
+		for range 3 {
+			sh.races.count(race("kh000001"), at9)
+		}
+		got = closePeriod(sh, a, at9)
+		if len(got) != 1 || !strings.Contains(got[0], "key kh000000 raced 5 times in the last hour (in 2 periods)") ||
+			!strings.Contains(got[0], "key kh000001 raced 4 times in the last hour (in 2 periods)") {
+			t.Fatalf("second key passes repeats: %q", got)
+		}
+		// Keep the rate below RaceRateShare past +68m as t0's reads age out.
+		at10 := t0.Add(10 * time.Minute)
+		for range 20_000 {
+			sh.races.count(read, at10)
+		}
+		if again := closePeriod(sh, a, at10); len(again) != 0 {
+			t.Fatalf("quiet minute after second key: %q", again)
+		}
+		// At +60m kh000000's initial races age out, leaving kh000001 holding
+		// with no new race; at +66m kh000001 drops to 3 and the condition lapses.
+		if again := closePeriod(sh, a, t0.Add(raceWindow)); len(again) != 0 {
+			t.Fatalf("at +60m while kh000001 still holds: %q", again)
+		}
+		if lapsed := closePeriod(sh, a, t0.Add(66*time.Minute)); len(lapsed) != 0 {
+			t.Fatalf("at lapse: %q", lapsed)
+		}
+		// One more race puts kh000001 back over repeats (at9 and at67).
+		at67 := t0.Add(67 * time.Minute)
+		sh.races.count(race("kh000001"), at67)
+		got = closePeriod(sh, a, at67)
+		if len(got) != 1 || !strings.Contains(got[0], "key kh000001 raced 4 times in the last hour (in 2 periods)") {
+			t.Fatalf("after lapse, key passes repeats again: %q", got)
+		}
+		if again := closePeriod(sh, a, t0.Add(68*time.Minute)); len(again) != 0 {
+			t.Fatalf("quiet minute after second repeat alert: %q", again)
+		}
+	})
 }

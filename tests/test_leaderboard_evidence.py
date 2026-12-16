@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from clickhouse import build_public_snapshots as worker
+from trusted_router import measured
 from trusted_router.config import Settings
 from trusted_router.dashboard import public_leaderboard_html
 from trusted_router.operational_analytics import OperationalAnalyticsClient
@@ -170,7 +172,7 @@ def test_monthly_public_read_rejects_truncated_history(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(
-    "precomputed", [None, {"generated_at": "2026-09-05T00:00:00Z", "total_samples": 42}]
+    "precomputed", [None, {"total_samples": 42}]
 )
 def test_evidence_never_scans_raw_samples_and_keeps_separate_cache(
     monkeypatch, precomputed
@@ -179,14 +181,16 @@ def test_evidence_never_scans_raw_samples_and_keeps_separate_cache(
         raise AssertionError("seven-day page must not scan raw rows")
 
     names = []
-    monkeypatch.setattr(public, "_LEADERBOARD_EVIDENCE_CACHE", None)
+    monkeypatch.setattr(measured._EVIDENCE_CACHE, "entry", None)
     monkeypatch.setattr(public, "_LEADERBOARD_CACHE", (0, {"total_samples": 999}))
     monkeypatch.setattr(public, "public_benchmark_samples", no_scan)
-    monkeypatch.setattr(
-        public,
-        "_precomputed_public_analytics_snapshot",
-        lambda name: names.append(name) or precomputed,
-    )
+    monkeypatch.setattr(measured, "public_benchmark_samples", no_scan)
+
+    def read(name):
+        names.append(name)
+        return dict(precomputed, generated_at=datetime.now(UTC).isoformat()) if precomputed else None
+
+    monkeypatch.setattr(measured, "STORE", SimpleNamespace(public_analytics_snapshot=read))
     payload = public._leaderboard_snapshot(Settings(environment="local"), window="7d")
     assert payload["total_samples"] == (42 if precomputed else 0)
     assert names == ["leaderboard_evidence"]

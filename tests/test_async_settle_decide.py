@@ -307,6 +307,153 @@ def test_decide_four_path_billing_state(env, monkeypatch, native):
     run_four_paths(env, monkeypatch, decide_case(native))
 
 
+@pytest.mark.parametrize('path', ['snapshot_sync', 'async_drain', 'one_commit', 'two_commit_fallback'])
+def test_zero_hold_s1_fast_four_real_route_paths(monkeypatch, path):
+    from tests.test_settle_outbox_drain import _typed_credit, _typed_key
+    from trusted_router import provider_lifecycle
+    from trusted_router.storage import InMemoryStore, configure_store
+
+    base_endpoint = next(e for e in MODEL_ENDPOINTS.values() if e.id == 'decisionmodelsio/s1-fast@decisionmodelsio/prepaid')
+    pinned = replace(
+        base_endpoint,
+        prompt_price_microdollars_per_million_tokens=20_045,
+        completion_price_microdollars_per_million_tokens=0,
+        request_price_microdollars=0,
+        price_tiers=(),
+    )
+    monkeypatch.setitem(MODEL_ENDPOINTS, pinned.id, pinned)
+    monkeypatch.setattr(provider_lifecycle, 'provider_price_microdollars', lambda *_a, **_kw: None)
+
+    for estimated_input in (0, 1):
+        store, db, key = _seed_typed_gateway_store(
+            operational_analytics_outbox_enabled=True,
+            generation_records_enabled=True,
+        )
+        config = settings(
+            settle_outbox_enabled=True,
+            async_settle_decide_route=True,
+            async_settle_pilot_workspaces='ws-rpc',
+            regions='us-central1',
+            primary_region='us-central1',
+            serving_region='us-central1',
+        )
+        store.trust_settings = config
+        store.settle_outbox._async_fence = True
+        client = _client(config)
+        client.app.state.async_settle = runtime()
+        try:
+            auth_reply = client.post(
+                '/v1/internal/gateway/authorize',
+                json={
+                    'api_key_hash': key.hash,
+                    'model': pinned.model_id,
+                    'estimated_input_tokens': estimated_input,
+                    'max_output_tokens': 1,
+                    'region': 'us-central1',
+                    'route_type': 'decide',
+                    'idempotency_key': f's1-fast-zero-hold-{path}-{estimated_input}',
+                    'invocation_nonce': f'nonce-{path}-{estimated_input}',
+                },
+                headers={'X-TR-Settlement-Mode': 'async-v1'},
+            )
+            assert auth_reply.status_code == 200, auth_reply.text
+            auth_data = auth_reply.json()['data']
+            assert auth_data['async_eligible'] is True
+            rid = auth_data['credit_reservation_id']
+            assert db.reservations[rid]['credit_reserved_micro'] == estimated_input
+            assert db.reservations[rid]['key_reserved_micro'] == estimated_input
+
+            snapshot = billing.parse_snapshot(json.dumps(auth_data['billing_snapshot']))
+            raw = billing.RawUsage(input_tokens=100, output_tokens=0)
+            observed = billing.Eligibility(route_type='decide', streamed=False)
+            evaluated = billing.evaluate(snapshot, pinned.id, raw, observed)
+            assert evaluated.charge_micro == 2
+            claims = verify_lookup_ticket(auth_data['settlement_ticket'], [signer().trusted], int(time.time()) + 5)
+            shared = {k: v for k, v in claims.model_dump().items() if k in billing.TerminalEnvelope.model_fields}
+            terminal = billing.TerminalEnvelope(
+                **shared,
+                v=1,
+                selected_endpoint=pinned.id,
+                usage=evaluated.usage,
+                charge_micro=evaluated.charge_micro,
+                terminal_kind='settle',
+            )
+            signed_body = {
+                'billing_snapshot': auth_data['billing_snapshot'],
+                'settlement_ticket': auth_data['settlement_ticket'],
+                'terminal': terminal.model_dump(),
+                'raw_usage': raw.model_dump(),
+                'observed': observed.model_dump(),
+            }
+            plain_body = {
+                'authorization_id': auth_data['authorization_id'],
+                'selected_endpoint': pinned.id,
+                'actual_input_tokens': 100,
+                'actual_output_tokens': 0,
+                'route_type': 'decide',
+                'streamed': False,
+            }
+
+            if path == 'snapshot_sync':
+                replay_body: dict[str, object] = signed_body
+                replay_headers = {'X-TR-Settlement-Mode': 'sync'}
+                first = client.post(
+                    '/v1/internal/gateway/settle', json=replay_body, headers=replay_headers,
+                )
+                assert first.status_code == 200, first.text
+            elif path == 'async_drain':
+                replay_body = signed_body
+                replay_headers = {'X-TR-Settlement-Mode': 'async-v1'}
+                accepted = client.post(
+                    '/v1/internal/gateway/settle', json=replay_body, headers=replay_headers,
+                )
+                assert accepted.status_code == 202, accepted.text
+                pending_state = save(db)
+                dup = client.post(
+                    '/v1/internal/gateway/settle', json=replay_body, headers=replay_headers,
+                )
+                assert dup.status_code == 202, dup.text
+                assert dup.json()['data']['acceptance']['status'] == 'duplicate'
+                assert save(db) == pending_state
+                assert _drain_async()['outcomes'] == {'settled_now': 1}
+            elif path == 'one_commit':
+                replay_body = plain_body
+                replay_headers = {}
+                commits_before, tags_before = db.commits, len(db.transaction_tags)
+                first = client.post('/v1/internal/gateway/settle', json=replay_body)
+                assert first.status_code == 200, first.text
+                assert db.commits - commits_before == 1
+                assert 'tr_settle_one_commit' in db.transaction_tags[tags_before:]
+            else:
+                replay_body = plain_body
+                replay_headers = {}
+                with monkeypatch.context() as fallback_patch:
+                    fallback_patch.setattr(type(store), 'typed_settle_one_commit_result', lambda *_a, **_kw: None)
+                    commits_before, tags_before = db.commits, len(db.transaction_tags)
+                    first = client.post('/v1/internal/gateway/settle', json=replay_body)
+                    assert first.status_code == 200, first.text
+                    new_tags = db.transaction_tags[tags_before:]
+                    assert db.commits - commits_before == 2
+                    assert 'tr_settle_one_commit' not in new_tags
+                    assert 'tr_finalize' in new_tags
+
+            credit = _typed_credit(db, 'ws-rpc')
+            key_row = _typed_key(db, key.hash)
+            assert db.reservations[rid]['actual_micro'] == 2
+            assert (key_row['reserved'], key_row['usage']) == (0, 2)
+            assert (credit['reserved'], credit['total_usage']) == (0, 2)
+
+            before_replay = save(db)
+            replay = client.post(
+                '/v1/internal/gateway/settle', json=replay_body, headers=replay_headers,
+            )
+            assert replay.status_code == 200, replay.text
+            assert save(db) == before_replay
+        finally:
+            client.close()
+            configure_store(InMemoryStore())
+
+
 @pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('finalizer', ['sync', 'drain'])
 def test_decide_records_and_snapshot_sync_after_setting_off(env, monkeypatch, native, finalizer):

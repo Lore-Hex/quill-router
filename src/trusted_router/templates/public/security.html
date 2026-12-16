@@ -91,7 +91,7 @@
   <span class="pill warn">Honest limitations</span>
   <div>
     <p>TrustedRouter can verify the hosted gateway path and reduce what the control plane can see. It cannot make every upstream model provider confidential. Provider retention and training claims remain provider specific.</p>
-    <p>The opt-in Batch API uses temporary encrypted artifact storage backed by GCS, Cloud KMS, and an image-pinned IAM policy. That is a different trust and retention boundary from ordinary content-stateless inference. <a href="/docs/batch">Review it before submitting sensitive batches.</a></p>
+    <p>The opt-in Batch API uses temporary encrypted artifact storage backed by GCS, Cloud KMS, and an image-pinned IAM policy. That is a different trust and retention boundary from ordinary content-stateless inference. <a href="/docs/batch">Review it before submitting batches containing confidential data.</a></p>
   </div>
 </section>
 {% endblock %}

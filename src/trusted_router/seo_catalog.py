@@ -31,6 +31,7 @@ from trusted_router.catalog_aliases import is_listing_alias
 from trusted_router.measured import measured_snapshot
 from trusted_router.money import MICRODOLLARS_PER_DOLLAR
 from trusted_router.provider_branding import provider_logo_url
+from trusted_router.public_catalog_aliases import provider_page_slug
 
 _MAX_MODELS = 6
 # A hub page that exists to list a whole model family shows more of it.
@@ -48,7 +49,11 @@ _DEFAULT_MODEL_IDS: tuple[str, ...] = (
 
 _PAGE_FOCUS_TERMS: dict[str, tuple[str, ...]] = {
     "uncensored-ai-models": ("uncensored", "abliterated"),
-    "abliterated-deepseek": ("deepseek-v4.1-flash-1017-uncensored",),
+    "abliterated-deepseek": (
+        "deepseek-v4.1-flash-1017-uncensored",
+        "deepseek-v4-1-flash-1017-uncensored",
+        "deepseek-v4-1-flash-uncensored",
+    ),
     "azure-openai-alternative": ("gpt-5", "claude-opus", "gemini"),
     "aws-bedrock-alternative": ("claude", "llama", "mistral"),
     "china-ai-models": ("deepseek", "kimi", "glm", "qwen", "minimax"),
@@ -219,7 +224,7 @@ def _model_row(
                 "slug": endpoint.provider,
                 "name": provider.name if provider else endpoint.provider,
                 "logo_url": provider_logo_url(endpoint.provider),
-                "detail_href": f"/providers/{endpoint.provider}",
+                "detail_href": f"/providers/{provider_page_slug(endpoint.provider)}",
             }
         )
     representative = _representative_measurement(measured_rows)
@@ -322,7 +327,7 @@ def _provider_row(
     return {
         "slug": slug,
         "name": provider.name,
-        "detail_href": f"/providers/{slug}",
+        "detail_href": f"/providers/{provider_page_slug(slug)}",
         "logo_url": provider_logo_url(slug),
         "privacy": privacy,
         "model_count": model_count,

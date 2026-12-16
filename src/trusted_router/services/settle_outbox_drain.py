@@ -13,6 +13,8 @@ from trusted_router.config import Settings
 from trusted_router.services.settle_outbox_apply import (
     _ACTIVITY_PARK_NOTE,
     ApplyOutcome,
+    InvalidRowOutcome,
+    LeasedUndecidedExpiredOutcome,
     _row_age_seconds,
     apply_frozen_settle,
 )
@@ -20,7 +22,7 @@ from trusted_router.services.settle_outbox_audit import row_ref as _row_ref
 from trusted_router.storage import STORE
 from trusted_router.storage_errors import is_deterministic_store_error
 from trusted_router.storage_gcp_authorize import ReapPassResult
-from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
+from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox, frozen_intent_inputs
 from trusted_router.storage_models import SettleOutboxRow, generation_id_for_authorization
 from trusted_router.synthetic.alerts import ops_alert
 from trusted_router.types import UsageType
@@ -590,7 +592,16 @@ def _resolve_row(
                 error="activity_repair_expired",
                 lease_owner=lease_owner,
                 force_dead=True,
+                expected_intent_inputs=frozen_intent_inputs(row),
             )
+            if status == "pending":
+                logger.warning(
+                    "settle outbox activity repair escalation superseded before dead-letter; "
+                    "released authorization_id=%s intent_kind=%s",
+                    row.authorization_id,
+                    row.intent_kind,
+                )
+                return
             if status != "dead":
                 # The status='dead' monitor is the source of truth. A duplicate
                 # or contradictory page is worse than none; the worker that
@@ -631,7 +642,7 @@ def _resolve_row(
 
     if outcome == ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE:
         outbox.mark(row.authorization_id, row.intent_kind, done=True, lease_owner=lease_owner)
-        if row.intent_kind == "refund" and row.actual_cost_micro > 0:
+        if row.intent_kind == "refund":
             logger.warning(
                 "settle outbox review: kept charge beat refund intent authorization_id=%s",
                 row.authorization_id,
@@ -654,13 +665,14 @@ def _resolve_row(
         # Rare $0 race: the money path is unchanged and no alert is warranted.
         # Apply verified the idempotent activity delivery before resolving
         # without creating a Spanner billing Generation.
-        logger.warning(
-            "settle outbox warning: settle intent found reservation already zero-resolved "
-            "authorization_id=%s reservation_id=%s likely reaper race; "
-            "activity index verified without a Spanner billing write",
-            row.authorization_id,
-            row.reservation_id,
-        )
+        if row.intent_kind == "settle":
+            logger.warning(
+                "settle outbox warning: settle intent found reservation already zero-resolved "
+                "authorization_id=%s reservation_id=%s likely reaper race; "
+                "activity index verified without a Spanner billing write",
+                row.authorization_id,
+                row.reservation_id,
+            )
         return
 
     if outcome == ApplyOutcome.ALREADY_SETTLED_LEGACY:
@@ -682,7 +694,16 @@ def _resolve_row(
                 error=error,
                 lease_owner=lease_owner,
                 force_dead=True,
+                expected_intent_inputs=frozen_intent_inputs(row),
             )
+            if status == "pending":
+                logger.warning(
+                    "settle outbox lost-charge escalation superseded before dead-letter; "
+                    "released authorization_id=%s intent_kind=%s",
+                    row.authorization_id,
+                    row.intent_kind,
+                )
+                return
             if status != "dead":
                 # The winner re-derives the observation and alerts exactly once;
                 # a stale duplicate or contradictory page is worse than none.
@@ -711,7 +732,16 @@ def _resolve_row(
             error="reservation_missing",
             lease_owner=lease_owner,
             force_dead=True,
+            expected_intent_inputs=frozen_intent_inputs(row),
         )
+        if status == "pending":
+            logger.warning(
+                "settle outbox reservation-missing escalation superseded before dead-letter; "
+                "released authorization_id=%s intent_kind=%s",
+                row.authorization_id,
+                row.intent_kind,
+            )
+            return
         if status != "dead":
             # The winner re-derives the observation and alerts exactly once;
             # a stale duplicate or contradictory page is worse than none.
@@ -730,7 +760,23 @@ def _resolve_row(
         )
         return
 
+    if outcome == ApplyOutcome.CANDIDATE_SUPERSEDED:
+        released = outbox.release_claim(row) if lease_owner is not None else False
+        logger.warning(
+            "settle outbox invalid candidate superseded; released=%s "
+            "authorization_id=%s intent_kind=%s",
+            released,
+            row.authorization_id,
+            row.intent_kind,
+        )
+        return
+
     if outcome == ApplyOutcome.INVALID_ROW:
+        failed_inputs = (
+            outcome.failed_inputs
+            if isinstance(outcome, InvalidRowOutcome)
+            else frozen_intent_inputs(row)
+        )
         status = outbox.mark(
             row.authorization_id,
             row.intent_kind,
@@ -738,7 +784,16 @@ def _resolve_row(
             error="invalid_row",
             lease_owner=lease_owner,
             force_dead=True,
+            expected_intent_inputs=failed_inputs,
         )
+        if status == "pending":
+            logger.warning(
+                "settle outbox invalid candidate superseded before dead-letter; "
+                "released authorization_id=%s intent_kind=%s",
+                row.authorization_id,
+                row.intent_kind,
+            )
+            return
         if status != "dead":
             # The winner re-derives the observation and warns exactly once; a
             # stale duplicate or contradictory warning is worse than none.
@@ -816,12 +871,17 @@ def _resolve_row(
                 type(apply_error).__name__,
             )
             return
+        mark_kwargs: dict[str, Any] = {}
+        if isinstance(outcome, LeasedUndecidedExpiredOutcome):
+            mark_kwargs["guard_zero_reap"] = True
         status = outbox.mark(
             row.authorization_id,
             row.intent_kind,
             done=False,
             error=error_note or "apply_frozen_settle error",
             lease_owner=lease_owner,
+            expected_intent_inputs=frozen_intent_inputs(row),
+            **mark_kwargs,
         )
         if status == "dead":
             ops_alert(
@@ -838,6 +898,7 @@ def _resolve_row(
         done=False,
         error=f"unknown outcome: {outcome}",
         lease_owner=lease_owner,
+        expected_intent_inputs=frozen_intent_inputs(row),
     )
     if status == "dead":
         ops_alert(

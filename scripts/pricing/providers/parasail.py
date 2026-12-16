@@ -47,6 +47,7 @@ from scripts.pricing.base import (
 )
 from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.model_ids import mapped_or_canonical_model_id, remember_upstream_id
+from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214
 from trusted_router.provider_lifecycle import provider_model_retired
 
 SLUG = "parasail"
@@ -151,6 +152,7 @@ _NATIVE_TO_OR_ID = {
     "deepseek-ai/DeepSeek-V3.2": "deepseek/deepseek-v3.2",
     "parasail-deepseek-v4-flash": "deepseek/deepseek-v4-flash",
     "deepseek-ai/DeepSeek-V4-Flash": "deepseek/deepseek-v4-flash",
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214": DEEPSEEK_FLASH_1214,
     "parasail-deepseek-v4-pro": "deepseek/deepseek-v4-pro",
     "deepseek-ai/DeepSeek-V4-Pro": "deepseek/deepseek-v4-pro",
     # z-ai / GLM
@@ -166,6 +168,8 @@ _NATIVE_TO_OR_ID = {
     "zai-org/GLM-5.3-Flash": "z-ai/glm-5.3-flash",
     "parasail-glm-53-flash": "z-ai/glm-5.3-flash",
     "zai-org/GLM-5.3": "z-ai/glm-5.3",
+    "zai-org/GLM-5.3-fast": "z-ai/glm-5.3-fast",
+    "zai-org/GLM-5.3-Flash-fast": "z-ai/glm-5.3-flash-fast",
     "parasail-glm-53": "z-ai/glm-5.3",
     "parasail-glm47": "z-ai/glm-4.7",
     "zai-org/GLM-4.7": "z-ai/glm-4.7",
@@ -211,6 +215,7 @@ _NATIVE_TO_OR_ID = {
     "ByteDance-Seed/UI-TARS-1.5-7B": "bytedance/ui-tars-1.5-7b",
 }
 UPSTREAM_ID_MAP = {or_id: native_id for native_id, or_id in _NATIVE_TO_OR_ID.items()}
+_NEW_TIERS = {DEEPSEEK_FLASH_1214, "z-ai/glm-5.3-fast", "z-ai/glm-5.3-flash-fast"}
 _LIVE_MODEL_IDS: set[str] = set()
 
 # SKIPPED — not yet supported by TR's chat-completions path:
@@ -233,6 +238,8 @@ _LIVE_MODEL_IDS: set[str] = set()
 # operator adds it deliberately.
 _DISPLAY_TO_OR_ID = {
     "GLM-5.3 Flash": "z-ai/glm-5.3-flash",
+    "GLM-5.3 Fast": "z-ai/glm-5.3-fast",
+    "GLM-5.3 Flash Fast": "z-ai/glm-5.3-flash-fast",
     "GLM-5.3": "z-ai/glm-5.3",
     "GLM-5.2": "z-ai/glm-5.2",
     "GLM-5.1": "z-ai/glm-5.1",
@@ -243,6 +250,7 @@ _DISPLAY_TO_OR_ID = {
     "MiniMax M2.5": "minimax/minimax-m2.5",
     "DeepSeek V4 Pro": "deepseek/deepseek-v4-pro",
     "DeepSeek V4 Flash": "deepseek/deepseek-v4-flash",
+    "DeepSeek V4.1 Flash 1214": DEEPSEEK_FLASH_1214,
     "DeepSeek V3.2": "deepseek/deepseek-v3.2",
     "Kimi K2.7 Code": "moonshotai/kimi-k2.7-code",
     "Kimi K2.6": "moonshotai/kimi-k2.6",
@@ -265,6 +273,7 @@ _DISPLAY_TO_OR_ID = {
     "Gemma 4 31B": "google/gemma-4-31b-it",
     "Gemma 3 27B": "google/gemma-3-27b-it",
     "Skyfall 36B v2 (FP8)": "thedrummer/skyfall-36b-v2",
+    "Skyfall 36B v2": "thedrummer/skyfall-36b-v2",
     "Cydonia 24B v4.1": "thedrummer/cydonia-24b-v4.1",
     "gpt-oss-120b": "openai/gpt-oss-120b",
     "gpt-oss-20b": "openai/gpt-oss-20b",
@@ -387,28 +396,28 @@ def fetch() -> ProviderPricingResult:
             continue
         page_prices[or_id] = rates
 
-    # Liveness gate: /v1/models (auth optional). On failure, treat all
-    # known natives as live — same degraded behavior as the hand-table era.
+    # The page alone is not evidence of serving. On an API failure retain
+    # the previous snapshot via the normal stale-provider path.
     api_key = os.environ.get("PARASAIL_API_KEY")
     headers = {"User-Agent": PROVIDER_FETCH_UA, "Accept": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    live_native: set[str] = set()
-    try:
-        with _http_client() as client:
-            response = catalog_get(client, URL, headers=headers)
-            response.raise_for_status()
-            payload = response.json()
-        rows = payload.get("data") or []
-        live_native = {
-            str(r.get("id")) for r in rows if isinstance(r, dict) and r.get("id")
-        }
-    except Exception as exc:  # noqa: BLE001
-        notes.append(f"/v1/models fetch failed ({exc}); treating all known natives as live")
-        live_native = set(_NATIVE_TO_OR_ID.keys())
+    with _http_client() as client:
+        response = catalog_get(client, URL, headers=headers)
+        response.raise_for_status()
+        rows = response.json().get("data")
+    if not isinstance(rows, list):
+        raise ValueError("parasail: invalid model catalog")
+    live_native = {r["id"] for r in rows if isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"]}
+    if len(live_native) != len(rows):
+        raise ValueError("parasail: missing or duplicate model ID")
 
     or_ids_live: set[str] = set()
     for native_id in live_native:
+        # A retired FP8 alias alone cannot establish availability of the
+        # exact checkpoint in the manifest.
+        if native_id == "parasail-skyfall-36b-v2-fp8":
+            continue
         or_id = mapped_or_canonical_model_id(native_id, _NATIVE_TO_OR_ID)
         if or_id is None:
             continue
@@ -457,6 +466,30 @@ def fetch() -> ProviderPricingResult:
 # Metadata (context/modalities) mirrors the OR snapshot entries for
 # the same checkpoints served by other providers.
 _MANIFEST_ROW_TEMPLATES: dict[str, dict[str, Any]] = {
+    "thedrummer/skyfall-36b-v2": {
+        "id": "thedrummer/skyfall-36b-v2",
+        "upstream_id": "TheDrummer/Skyfall-36B-v2",
+        "display_name": "Skyfall 36B v2",
+        "title": "thedrummer/skyfall-36b-v2",
+        "context_length": 32_768,
+        "model_type": "chat",
+        "input_modalities": ["text"],
+        "output_modalities": ["text"],
+        "endpoints": ["chat/completions"],
+        "status": 1,
+    },
+    DEEPSEEK_FLASH_1214: {
+        "id": DEEPSEEK_FLASH_1214,
+        "upstream_id": UPSTREAM_ID_MAP[DEEPSEEK_FLASH_1214],
+        "display_name": "Parasail DeepSeek V4.1 Flash 1214",
+        "title": DEEPSEEK_FLASH_1214,
+        "context_length": 1_048_576,
+        "model_type": "chat",
+        "input_modalities": ["text"],
+        "output_modalities": ["text"],
+        "endpoints": ["chat/completions"],
+        "status": 1,
+    },
     "minimax/minimax-m3.1-flash": {
         "id": "minimax/minimax-m3.1-flash",
         "upstream_id": "MiniMaxAI/MiniMax-M3.1-Flash",
@@ -566,6 +599,18 @@ _MANIFEST_ROW_TEMPLATES: dict[str, dict[str, Any]] = {
     },
 }
 
+# The Fast tiers have distinct native IDs. Never borrow the standard or
+# NVFP4 prices even if the provider starts serving them at the same time.
+for _base in ("z-ai/glm-5.3", "z-ai/glm-5.3-flash"):
+    _fast = f"{_base}-fast"
+    _MANIFEST_ROW_TEMPLATES[_fast] = {
+        **_MANIFEST_ROW_TEMPLATES[_base],
+        "id": _fast,
+        "title": _fast,
+        "display_name": _MANIFEST_ROW_TEMPLATES[_base]["display_name"] + " Fast",
+        "upstream_id": UPSTREAM_ID_MAP[_fast],
+    }
+
 # Manifest rows that must always end up priced after a refresh.
 _MANIFEST_EXPECTED = [
     "z-ai/glm-5.3",
@@ -585,6 +630,8 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
     absent from the authenticated serving catalog is retained on its first
     fresh miss and marked unroutable on its second; a later reappearance
     clears that machine-owned tombstone."""
+    if not _LIVE_MODEL_IDS:
+        raise ValueError("parasail: refusing to tombstone routes from an empty catalog")
     raw = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     rows = raw.get("models")
     if not isinstance(rows, list):
@@ -621,7 +668,7 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
     for model_id, template in sorted(_MANIFEST_ROW_TEMPLATES.items()):
         if model_id in existing_by_id or model_id not in _LIVE_MODEL_IDS:
             continue
-        if model_id not in {"z-ai/glm-5.3", "z-ai/glm-5.3-flash"}:
+        if model_id not in _NEW_TIERS and model_id not in {"z-ai/glm-5.3", "z-ai/glm-5.3-flash"}:
             continue
         row = dict(template)
         if model_id not in result.prices:

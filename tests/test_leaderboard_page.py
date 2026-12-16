@@ -165,6 +165,15 @@ def test_status_page_separates_config_exclusions_from_provider_errors() -> None:
     assert "Unsupported route and probe-configuration rows" in html
 
 
+def test_status_page_links_wandb_samples_to_coreweave() -> None:
+    _seed("wandb", "openai/gpt-oss-120b", ttft=150, ttfb=100)
+
+    html = _status_page_html(_settings(), host="trustedrouter.com")
+
+    assert 'href="/providers/coreweave"' in html
+    assert 'href="/providers/wandb"' not in html
+
+
 def test_status_page_sorts_healthiest_provider_first() -> None:
     _seed("reliable", "reliable/model", ttft=500, ttfb=400)
     _seed("flaky", "flaky/model", ttft=50, ttfb=40)

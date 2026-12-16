@@ -11,8 +11,20 @@ from __future__ import annotations
 
 from trusted_router.provider_contracts import TASK_INPUT_PROVIDER_MODELS
 
+# Monitor our primary Featherless offering, not every community checkpoint.
+# Old catalog names remain callable even when outside this rotation.
+FEATHERLESS_MONITORED = frozenset({
+    "deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4-flash-0731",
+    "moonshotai/kimi-k3", "qwen/qwen3.8-flash-next",
+    "z-ai/glm-5.2", "z-ai/glm-5.3", "z-ai/glm-5.3-flash",
+    "minimax/minimax-m3.1-flash", "google/gemma-4-e4b-it",
+    "nousresearch/hermes-4-70b",
+})
 
-def rotation_candidates(*, include_task_input: bool = True) -> dict[str, list[str]]:
+
+def rotation_candidates(
+    *, include_task_input: bool = True, extra_featherless_models: frozenset[str] = frozenset(),
+) -> dict[str, list[str]]:
     """Map each provider to the model IDs it serves via a prepaid (Credits)
     endpoint. Iterates ENDPOINTS rather than Model.prepaid_available (a catalog
     dedup marker) so supplemental provider-native models are covered too."""
@@ -27,6 +39,9 @@ def rotation_candidates(*, include_task_input: bool = True) -> dict[str, list[st
         if not endpoint.catalog_is_current():
             continue
         if endpoint.usage_type != "Credits":
+            continue
+        if (endpoint.provider == "featherless" and endpoint.model_id not in FEATHERLESS_MONITORED
+                and endpoint.model_id not in extra_featherless_models):
             continue
         if (endpoint.provider, endpoint.model_id) == ("scaledown", "scaledown/toolcall"):
             # This probe streams text. Toolcall needs functions and cannot stream.

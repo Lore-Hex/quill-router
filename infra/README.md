@@ -389,13 +389,16 @@ state, whatever the switch says.
 
 ## Cloud Armor policies
 
-`cloud_armor.tf` declares the four live Cloud Armor policies:
+`cloud_armor.tf` declares the five live Cloud Armor policies:
 `trusted-router-legacy-edge` (on `trusted-router-control-backend`, which serves
 `/v1/*` and the key routes), `trusted-router-public-edge` (on
 `trusted-router-public-backend`), `trusted-router-internal-edge` (created for
 the internal surface split, not attached yet), and `lightning-router-funding`
 (on `lightning-router-web`). They were adopted on 2026-10-03 with a plan of
 4 imports, 0 to add, 0 to change, 0 to destroy, run as the deploy identity.
+The fifth, `token-exchange-not-found-edge`, was created by an owner on
+2026-12-12 for New York Token Exchange's 404 relay
+(`token-exchange-not-found` in `token_exchange_static.tf`).
 
 The deploy identity, `tr-deploy`, can read security policies and attach them to
 backends, but it cannot create or change them. That is deliberate: a

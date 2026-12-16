@@ -85,6 +85,7 @@ from trusted_router.routable_payouts import (
     payout_entity_id,
     validate_routable_release_status,
 )
+from trusted_router.safe_logging import safe_log
 from trusted_router.scopes import validate_api_key_scopes
 from trusted_router.security import (
     hash_api_key,
@@ -149,6 +150,8 @@ from trusted_router.storage_models import (
     EMAIL_ATTACH_TAKEN,
     FUTURE_SAMPLE_SKEW_SECONDS,
     MANAGER_ROLES,
+    TOPUP_FAILURE_EMAIL_USER_KIND,
+    TOPUP_FAILURE_NOTICE_KIND,
     AcquisitionAttribution,
     ActivationReminderTask,
     AdverseTrustEvent,
@@ -190,6 +193,9 @@ from trusted_router.storage_models import (
     SocialRewardEnrollment,
     SyntheticProbeSample,
     SyntheticRollup,
+    TopupFailureEmailClaim,
+    TopupFailureEmailUser,
+    TopupFailureNotice,
     TrustEvent,
     TrustInboxRow,
     TrustOverride,
@@ -201,14 +207,22 @@ from trusted_router.storage_models import (
     Workspace,
     _is_byok,
     _is_expired,
+    apply_topup_failure_email_claim,
+    apply_topup_failure_email_release,
+    apply_topup_failure_notice,
+    apply_topup_session_expired,
+    can_claim_topup_failure_notice,
     document_pause_causes,
     federated_api_key_from_record,
     federated_workspace_from_record,
+    format_topup_failure_timestamp,
     iso_now,
     normalize_provider_access_role,
     normalize_provider_access_slug,
+    owner_workspace_record,
     refreshed_shadow,
     shard_pause_causes,
+    topup_failure_recipient_eligible,
     utcnow,
 )
 from trusted_router.storage_oauth_apps import apply_oauth_app_patch
@@ -1929,6 +1943,9 @@ class PostgresStore(OperationalAnalyticsReads):
             return None
         return workspace
 
+    def get_workspace_for_owner_check(self, workspace_id: str) -> Workspace | None:
+        return owner_workspace_record(self._read_entity("workspace", workspace_id, Workspace))
+
     def update_workspace(
         self,
         workspace_id: str,
@@ -2422,8 +2439,13 @@ class PostgresStore(OperationalAnalyticsReads):
 
         return self._run_transaction(operation)
 
+    def _user_can_manage_tx(self, conn: Any, user_id: str, workspace_id: str) -> bool:
+        member = self._read_entity_tx(conn, "member", member_id(workspace_id, user_id), Member)
+        return member is not None and member.role in MANAGER_ROLES
+
     def user_can_manage(self, user_id: str, workspace_id: str) -> bool:
-        self._not_implemented("user_can_manage")
+        member = self._read_entity("member", member_id(workspace_id, user_id), Member)
+        return member is not None and member.role in MANAGER_ROLES
 
     def user_is_member(self, user_id: str, workspace_id: str) -> bool:
         self._not_implemented("user_is_member")
@@ -5014,6 +5036,7 @@ class PostgresStore(OperationalAnalyticsReads):
         lease_owner: str,
         limit: int,
         lease_seconds: int,
+        excluded_models: frozenset[str] = frozenset(),
     ) -> list[VideoJob]:
         # Lease claim. Correctness requirement: two pollers must never claim
         # the same job, or the provider is polled twice and a completion can be
@@ -5037,7 +5060,7 @@ class PostgresStore(OperationalAnalyticsReads):
 
             def claim(conn: Any, *, job_id: str = candidate_id) -> VideoJob | None:
                 job = self._read_entity_tx(conn, "video_job", job_id, VideoJob, for_update=True)
-                if job is None or not _is_due(job, now):
+                if job is None or not _is_due(job, now, excluded_models):
                     return None
                 job.lease_owner = lease_owner
                 job.leased_until = lease_until
@@ -5251,7 +5274,9 @@ class PostgresStore(OperationalAnalyticsReads):
                 fact_event_id = str(existing[0])
                 if self._read_entity_tx(conn, "stripe_event", fact_event_id, dict) is not None:
                     return False
-                log.warning(
+                safe_log(
+                    log,
+                    logging.WARNING,
                     "credit.uncredited_trust_fact_credited provider=%s payment_ref=%s "
                     "fact_event_id=%s event_id=%s",
                     provenance.provider,
@@ -6631,27 +6656,31 @@ class PostgresStore(OperationalAnalyticsReads):
 
         return self._run_transaction(add)
 
-    def typed_credit_snapshot(self, workspace_id: str) -> tuple[int, int, int] | None:
-        def read(conn: Any) -> tuple[int, int, int] | None:
-            account = self._read_entity_tx(conn, "credit", workspace_id, CreditAccount)
-            if account is None:
-                return None
-            shard_count = credit_shard_count(account)
-            rows = conn.execute(
-                "SELECT shard, total_credits, total_usage, reserved "
-                "FROM tr_credit_balance WHERE workspace_id = %s "
-                "AND shard >= 0 AND shard < %s ORDER BY shard",
-                (workspace_id, shard_count),
-            ).fetchall()
-            if [int(row[0]) for row in rows] != list(range(shard_count)):
-                raise ValueError("credit_balance_shard_missing")
-            return (
-                sum(int(row[1]) for row in rows),
-                sum(int(row[2]) for row in rows),
-                sum(int(row[3]) for row in rows),
-            )
+    def _typed_credit_snapshot_tx(
+        self, conn: Any, workspace_id: str
+    ) -> tuple[int, int, int] | None:
+        account = self._read_entity_tx(conn, "credit", workspace_id, CreditAccount)
+        if account is None:
+            return None
+        shard_count = credit_shard_count(account)
+        rows = conn.execute(
+            "SELECT shard, total_credits, total_usage, reserved "
+            "FROM tr_credit_balance WHERE workspace_id = %s "
+            "AND shard >= 0 AND shard < %s ORDER BY shard",
+            (workspace_id, shard_count),
+        ).fetchall()
+        if [int(row[0]) for row in rows] != list(range(shard_count)):
+            raise ValueError("credit_balance_shard_missing")
+        return (
+            sum(int(row[1]) for row in rows),
+            sum(int(row[2]) for row in rows),
+            sum(int(row[3]) for row in rows),
+        )
 
-        return self._run_transaction(read)
+    def typed_credit_snapshot(self, workspace_id: str) -> tuple[int, int, int] | None:
+        return self._run_transaction(
+            lambda conn: self._typed_credit_snapshot_tx(conn, workspace_id)
+        )
 
     def _read_reservation_idempotency_tx(
         self, conn: Any, workspace_id: str, key_hash: str, idempotency_key: str,
@@ -7226,6 +7255,270 @@ class PostgresStore(OperationalAnalyticsReads):
         attempt_key: str | None = None,
     ) -> CreditAccount | None:
         self._not_implemented("record_auto_refill_outcome")
+
+    def record_topup_failure(
+        self,
+        workspace_id: str,
+        *,
+        payment_intent_id: str | None,
+        failure_event_created: int,
+        failure_event_id: str | None,
+        credit_amount_microdollars: int | None,
+        credits_at_failure_microdollars: int,
+        reason: str,
+        initiating_user_id: str | None,
+        initiating_user_invalid: bool = False,
+        failed_at: str | None = None,
+    ) -> TopupFailureNotice | None:
+        stamp = failed_at or format_topup_failure_timestamp(failure_event_created)
+
+        def txn(conn: Any) -> TopupFailureNotice | None:
+            for _attempt in range(_MEMBER_INSERT_ATTEMPTS):
+                existing = self._read_entity_tx(
+                    conn,
+                    TOPUP_FAILURE_NOTICE_KIND,
+                    workspace_id,
+                    TopupFailureNotice,
+                    for_update=True,
+                )
+                if existing is not None:
+                    break
+                created = apply_topup_failure_notice(
+                    None,
+                    workspace_id,
+                    payment_intent_id=payment_intent_id,
+                    failure_event_created=failure_event_created,
+                    failure_event_id=failure_event_id,
+                    credit_amount_microdollars=credit_amount_microdollars,
+                    credits_at_failure_microdollars=credits_at_failure_microdollars,
+                    reason=reason,
+                    initiating_user_id=initiating_user_id,
+                    initiating_user_invalid=initiating_user_invalid,
+                    failed_at=stamp,
+                )
+                if created is None:
+                    return None
+                if self._insert_entity_once_tx(
+                    conn, TOPUP_FAILURE_NOTICE_KIND, workspace_id, created
+                ):
+                    return created
+            else:
+                raise StoreConflict("topup failure notice row kept vanishing between insert and read")
+            updated = apply_topup_failure_notice(
+                existing,
+                workspace_id,
+                payment_intent_id=payment_intent_id,
+                failure_event_created=failure_event_created,
+                failure_event_id=failure_event_id,
+                credit_amount_microdollars=credit_amount_microdollars,
+                credits_at_failure_microdollars=credits_at_failure_microdollars,
+                reason=reason,
+                initiating_user_id=initiating_user_id,
+                initiating_user_invalid=initiating_user_invalid,
+                failed_at=stamp,
+            )
+            if updated is None:
+                return None
+            self._write_entity_tx(conn, TOPUP_FAILURE_NOTICE_KIND, workspace_id, updated)
+            return updated
+
+        return self._run_transaction(txn)
+
+    def record_topup_session_expired(
+        self,
+        workspace_id: str,
+        *,
+        payment_intent_id: str,
+        now: dt.datetime,
+        current_credits_microdollars: int,
+    ) -> bool:
+        def txn(conn: Any) -> bool:
+            for _attempt in range(_MEMBER_INSERT_ATTEMPTS):
+                existing = self._read_entity_tx(
+                    conn,
+                    TOPUP_FAILURE_NOTICE_KIND,
+                    workspace_id,
+                    TopupFailureNotice,
+                    for_update=True,
+                )
+                if existing is not None:
+                    break
+                created, changed, should_enqueue = apply_topup_session_expired(
+                    None,
+                    workspace_id,
+                    payment_intent_id=payment_intent_id,
+                    now=now,
+                    current_credits_microdollars=current_credits_microdollars,
+                )
+                if not changed:
+                    return should_enqueue
+                if self._insert_entity_once_tx(
+                    conn, TOPUP_FAILURE_NOTICE_KIND, workspace_id, created
+                ):
+                    return should_enqueue
+            else:
+                raise StoreConflict("topup failure notice row kept vanishing between insert and read")
+            notice, changed, should_enqueue = apply_topup_session_expired(
+                existing,
+                workspace_id,
+                payment_intent_id=payment_intent_id,
+                now=now,
+                current_credits_microdollars=current_credits_microdollars,
+            )
+            if changed:
+                self._write_entity_tx(conn, TOPUP_FAILURE_NOTICE_KIND, workspace_id, notice)
+            return should_enqueue
+
+        return self._run_transaction(txn)
+
+    def get_topup_failure_notice(self, workspace_id: str) -> TopupFailureNotice | None:
+        return self._read_entity(TOPUP_FAILURE_NOTICE_KIND, workspace_id, TopupFailureNotice)
+
+    def claim_topup_failure_email(
+        self,
+        workspace_id: str,
+        user_id: str,
+        payment_intent_id: str,
+        now: dt.datetime,
+        *,
+        expected_failure_event_id: str | None,
+        expected_recipient_email: str,
+    ) -> TopupFailureEmailClaim | None:
+        def txn(conn: Any) -> TopupFailureEmailClaim | None:
+            notice = self._read_entity_tx(
+                conn,
+                TOPUP_FAILURE_NOTICE_KIND,
+                workspace_id,
+                TopupFailureNotice,
+                for_update=True,
+            )
+            if not can_claim_topup_failure_notice(
+                notice,
+                payment_intent_id=payment_intent_id,
+                expected_failure_event_id=expected_failure_event_id,
+                user_id=user_id,
+                now=now,
+            ):
+                return None
+            # Only this feature's own notice and cooldown rows are locked. The
+            # workspace, user, membership and balance reads are deliberately
+            # unlocked: a courtesy email must never block or deadlock account
+            # closure, a payment or a refund. A change committing between these
+            # reads and the claim's commit is an accepted race.
+            workspace = self._read_entity_tx(conn, "workspace", workspace_id, Workspace)
+            if workspace is None or workspace.deleted:
+                return None
+            user = self._read_entity_tx(conn, "user", user_id, User)
+            if not topup_failure_recipient_eligible(user, expected_recipient_email):
+                return None
+            if not self._user_can_manage_tx(conn, user_id, workspace_id):
+                return None
+            snapshot = self._typed_credit_snapshot_tx(conn, workspace_id)
+            if snapshot is None:
+                return None
+            current_credits = snapshot[0]
+            if not can_claim_topup_failure_notice(
+                notice,
+                payment_intent_id=payment_intent_id,
+                expected_failure_event_id=expected_failure_event_id,
+                user_id=user_id,
+                now=now,
+                current_credits_microdollars=current_credits,
+            ):
+                return None
+            for _attempt in range(_MEMBER_INSERT_ATTEMPTS):
+                existing_user = self._read_entity_tx(
+                    conn,
+                    TOPUP_FAILURE_EMAIL_USER_KIND,
+                    user_id,
+                    TopupFailureEmailUser,
+                    for_update=True,
+                )
+                if existing_user is not None:
+                    break
+                claimed = apply_topup_failure_email_claim(
+                    notice,
+                    None,
+                    user_id,
+                    payment_intent_id,
+                    now,
+                    current_credits,
+                    expected_failure_event_id=expected_failure_event_id,
+                )
+                if claimed is None:
+                    return None
+                updated_notice, created_user, claim = claimed
+                # Insert the per-user row first so losing an absent-row race
+                # never mutates the notice row before the cooldown re-check.
+                if self._insert_entity_once_tx(
+                    conn, TOPUP_FAILURE_EMAIL_USER_KIND, user_id, created_user
+                ):
+                    self._write_entity_tx(
+                        conn, TOPUP_FAILURE_NOTICE_KIND, workspace_id, updated_notice
+                    )
+                    return claim
+            else:
+                raise StoreConflict("topup failure email row kept vanishing between insert and read")
+            claimed = apply_topup_failure_email_claim(
+                notice,
+                existing_user,
+                user_id,
+                payment_intent_id,
+                now,
+                current_credits,
+                expected_failure_event_id=expected_failure_event_id,
+            )
+            if claimed is None:
+                return None
+            updated_notice, updated_user, claim = claimed
+            self._write_entity_tx(conn, TOPUP_FAILURE_NOTICE_KIND, workspace_id, updated_notice)
+            self._write_entity_tx(conn, TOPUP_FAILURE_EMAIL_USER_KIND, user_id, updated_user)
+            return claim
+
+        return self._run_transaction(txn)
+
+    def release_topup_failure_email_claim(
+        self,
+        workspace_id: str,
+        user_id: str,
+        payment_intent_id: str,
+        *,
+        claim_token: str,
+        previous_last_sent_at: str | None,
+    ) -> None:
+        def txn(conn: Any) -> None:
+            notice = self._read_entity_tx(
+                conn,
+                TOPUP_FAILURE_NOTICE_KIND,
+                workspace_id,
+                TopupFailureNotice,
+                for_update=True,
+            )
+            existing_user = self._read_entity_tx(
+                conn,
+                TOPUP_FAILURE_EMAIL_USER_KIND,
+                user_id,
+                TopupFailureEmailUser,
+                for_update=True,
+            )
+            updated_notice, updated_user = apply_topup_failure_email_release(
+                notice,
+                existing_user,
+                workspace_id=workspace_id,
+                payment_intent_id=payment_intent_id,
+                claim_token=claim_token,
+                previous_last_sent_at=previous_last_sent_at,
+            )
+            if updated_notice is not None:
+                self._write_entity_tx(
+                    conn, TOPUP_FAILURE_NOTICE_KIND, workspace_id, updated_notice
+                )
+            if updated_user is not None:
+                self._write_entity_tx(
+                    conn, TOPUP_FAILURE_EMAIL_USER_KIND, user_id, updated_user
+                )
+
+        self._run_transaction(txn)
 
     # Gateway authorizations -------------------------------------------------
 

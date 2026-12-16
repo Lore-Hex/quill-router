@@ -630,6 +630,28 @@
       ],
       "default_effort": "high"
     },
+    "deepseek/deepseek-v4.1-flash-1214": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low",
+        "none"
+      ],
+      "default_effort": "high"
+    },
+    "deepseek/deepseek-v4.1-flash-1214:batch": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low",
+        "none"
+      ],
+      "default_effort": "high"
+    },
     "deepseek/deepseek-v4.1-flash:batch": {
       "mandatory": false,
       "default_enabled": true,
@@ -1102,12 +1124,6 @@
       "supported_efforts": [],
       "default_effort": null
     },
-    "inclusionai/ling-3.0-flash-vl": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [],
-      "default_effort": null
-    },
     "inclusionai/ling-3.1-flash": {
       "mandatory": false,
       "default_enabled": true,
@@ -1169,7 +1185,7 @@
       ],
       "default_effort": "max"
     },
-    "meta/muse-ember-1.1:free": {
+    "meta/muse-ember-1.1": {
       "mandatory": true,
       "default_enabled": false,
       "supported_efforts": [
@@ -2650,6 +2666,12 @@
       "supported_efforts": [],
       "default_effort": null
     },
+    "qwen/qwen3.8-flash-next": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [],
+      "default_effort": null
+    },
     "qwen/qwen3.8-max-0902": {
       "mandatory": true,
       "default_enabled": true,
@@ -3247,6 +3269,16 @@
       ],
       "default_effort": "max"
     },
+    "z-ai/glm-5.3:free": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low"
+      ],
+      "default_effort": "max"
+    },
     "z-ai/glm-5.4": {
       "mandatory": true,
       "default_enabled": true,
@@ -3531,6 +3563,16 @@
       "default_effort": "max"
     },
     "~z-ai/glm-latest": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low"
+      ],
+      "default_effort": "max"
+    },
+    "~z-ai/glm-latest:free": {
       "mandatory": true,
       "default_enabled": true,
       "supported_efforts": [

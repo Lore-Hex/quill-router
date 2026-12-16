@@ -12,6 +12,8 @@ import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 
+from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214
+
 # Test-only clock override, e.g. TR_LIFECYCLE_CLOCK_OVERRIDE=2027-01-01T00:00:00Z.
 # Every effective-dated cutover below is a scheduled change of behaviour: a
 # test that fixtures a soon-to-retire id passes right up to the announced
@@ -310,6 +312,18 @@ class ProviderPrice:
     prompt_cached_microdollars_per_million_tokens: int | None = None
 
 
+# Model Studio Frankfurt, Global scope. Rounded independently, not a 2x
+# multiplier. The hourly adapter checks both periods and the cache tariff.
+ALIBABA_FLASH_1214_PRICES = {
+    "peak": ProviderPrice(283_000, 1_131_000, 6_000),
+    "off_peak": ProviderPrice(141_000, 565_000, 3_000),
+}
+
+
+def _alibaba_flash_period(at: datetime) -> str:
+    return "peak" if 8 <= at.astimezone(_BEIJING_TIME).hour < 22 else "off_peak"
+
+
 # Tencent Singapore prices its own routes independently of DeepSeek direct.
 # The refresh adapter verifies these against the official regional table.
 TENCENT_OFF_PEAK_PRICES = {
@@ -343,6 +357,7 @@ def _tencent_period(at: datetime) -> str:
 _DEEPSEEK_V4_FLASH_MODEL_IDS = frozenset(
     {
         "deepseek/deepseek-flash",
+        DEEPSEEK_FLASH_1214,
         "deepseek/deepseek-v4-flash",
         # This TrustedRouter alias resolves to the same first-party
         # `deepseek-v4-flash` upstream id and therefore the same bill.
@@ -2116,7 +2131,7 @@ _RETIREMENTS = (
         upstream_ids=frozenset({"openai/gpt-oss-120b"}),
         effective_at=SAIL_GPT_OSS_120B_RETIREMENT_AT,
     ),
-    # Atlas Cloud's November 13 notice (colin.mo@atlascloud.ai) takes
+    # Atlas Cloud's November 13 notice takes
     # minimaxai/minimax-m3 and minimaxai/minimax-m2.7 offline at the end of
     # Friday 2026-11-13 PT (midnight PST = 2026-11-14 08:00 UTC), citing
     # "abnormalities" under investigation, so this may be temporary; drop the
@@ -2985,6 +3000,14 @@ def provider_pricing_schedule(
     """Public timing metadata for a provider's variable token pricing."""
     effective_at = _effective_time(at)
 
+    if provider_slug == "alibaba" and model_id == DEEPSEEK_FLASH_1214:
+        return {
+            "kind": "time_of_day", "timezone": "Asia/Shanghai",
+            "current_period": _alibaba_flash_period(effective_at),
+            "peak_windows": [{"start": "08:00", "end": "22:00"}],
+            "rate_locked_at": "authorization",
+        }
+
     if provider_slug == "scaledown" and model_id == "scaledown/toolcall":
         return {
             "kind": "limited_time_discount", "timezone": "America/Los_Angeles",
@@ -3108,6 +3131,8 @@ def provider_price_microdollars(
     early and makes the exact advertised transition deterministic.
     """
     effective_at = _effective_time(at)
+    if provider_slug == "alibaba" and model_id == DEEPSEEK_FLASH_1214:
+        return ALIBABA_FLASH_1214_PRICES[_alibaba_flash_period(effective_at)]
     if provider_slug == "scaledown" and model_id == "scaledown/toolcall":
         return ProviderPrice(0, 0) if _toolcall_promotion(effective_at) else None
     if provider_slug == "tencent" and model_id == "tencent/hy4":

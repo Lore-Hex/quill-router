@@ -84,12 +84,30 @@ const maxHedges = 3
 //     one, so hedges stay within about a tenth of calls beyond a burst. A
 //     log starts with the burst banked.
 //
-// A hedge either bound withholds is counted (Calls.Withheld), and that
-// batch is sent no more copies.
+// The burst is for a stall on one node: its calls are held together, so
+// the lease keys with a batch under way ask for hedges at about the same
+// time, and a batch the bank cannot hedge gets no copy and, if its call
+// stays held, fails at its deadline. On 2026-12-11 one owner node's
+// records waited seconds to be acknowledged, over hours, while the other
+// node's did not (the owner's minute line times the wait from hand-over,
+// not each call). The hedges it sent nearly all won, nearly every publish
+// failure of the week before came in a minute in which a hedge was
+// withheld (a first hedge or a later one), and its busiest minute asked for
+// about ten times the hedges a bank of ten holds. Minute totals do not show
+// the order within a minute; they fit a bank of ten spent early in a
+// stall. The bank's hundred hedges carry at most
+// 6.25 MiB of messages beyond the first calls (each hedge spends one, a
+// batch's second and third included; the client library's own retries
+// within a call are apart); past the bank, the tenth of calls holds as
+// before. Every node starts with the bank full.
+//
+// A hedge either bound withholds is counted (Calls.Withheld; one withheld
+// for its size also in Calls.WithheldSize), and that batch is sent no more
+// copies.
 const (
 	maxHedgeBytes = 64 << 10
 	hedgeShare    = 10
-	hedgeBurst    = 10
+	hedgeBurst    = 100
 )
 
 // Pub/Sub's limits on one Publish call: its messages, and its request's
@@ -171,9 +189,9 @@ type Log struct {
 // Calls are a Log's Publish calls over a period: the batches sent (each
 // batch's first call), the calls a batch was sent again in, the batches a
 // hedge's answer acknowledged, and the batches a hedge was withheld from by
-// its size or the budget.
+// its size or the budget, and of those, the ones withheld for their size.
 type Calls struct {
-	Batches, Hedges, Won, Withheld int64
+	Batches, Hedges, Won, Withheld, WithheldSize int64
 }
 
 // hedgeBudget is the Log's hedge budget, in tenths of a hedge, and its
@@ -207,10 +225,12 @@ func (b *hedgeBudget) take() bool {
 	return true
 }
 
-func (b *hedgeBudget) withheld() {
+// tooLarge counts a hedge withheld for its batch's size.
+func (b *hedgeBudget) tooLarge() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.c.Withheld++
+	b.c.WithheldSize++
 }
 
 func (b *hedgeBudget) won() {
@@ -454,7 +474,7 @@ func (l *Log) sendBatch(batch []*Pending) ([]string, error) {
 				continue
 			}
 			if size > maxHedgeBytes {
-				l.calls.withheld()
+				l.calls.tooLarge()
 				next = nil
 				continue
 			}
@@ -575,18 +595,20 @@ const ackExtension = 10 * time.Second
 
 // maxExtension is how long the client library goes on extending a record's
 // deadline for a member that holds it unacknowledged; then the record lapses
-// and the log delivers it again (the library's default is an hour). A
-// healthy auditor acknowledges a record at the first commit of its lease
-// that lands after it: within a round, each of whose commits is bounded at
-// 15 s (auditor.StoreDeadline); the runtime fails a member any of whose
-// calls is under way a minute (auditor.CommitStall). Even a backlog of a
-// thousand dirty leases, ten batches at most 15 s each, is acknowledged
-// within three minutes, so only a member stuck past its own watchdog, or a
-// Spanner outage, holds a record five minutes; a redelivery is then
-// harmless, since a member skips what it has applied, and lets another
-// member take the lease's key. It is the backstop behind the watchdog, not
-// the cure: a lapsed record may come back to the same member. A test
-// shortens it.
+// and the log delivers it again (the library's default is an hour). It is a
+// redelivery backstop behind auditor.CommitStall (60 s), not a guarantee that
+// every delivery finishes before lapse: a delivery can remain retained past
+// 300 s while the member is healthy, across byte- or mutation-split batches,
+// solo fallbacks after request-local failures, paused prefixes, synchronous
+// rollbacks past auditor.StoreDeadline (15 s), drain reads and reaping, or an
+// inline gap-stop commit. maxOutstanding (MaxOutstandingMessages) bounds only
+// unacknowledged, unexpired messages inside the Pub/Sub client; once a
+// delivery lapses, the client drops extension tracking and stops counting it,
+// while Subscription and the auditor keep the retained delivery until
+// acknowledged or shutdown, so fresh deliveries and redeliveries can continue
+// arriving. Redelivery skips already-applied records or is refused on
+// conditional commit version, and lets another member take the lease's key,
+// though a lapsed record may come back to the same member. A test shortens it.
 var maxExtension = 5 * time.Minute
 
 // Subscription is the auditor's subscription to a region's settle log,
@@ -599,8 +621,12 @@ type Subscription struct {
 	outstanding map[*pubsub.Message]bool
 }
 
-// Subscribe opens it. maxOutstanding bounds the records delivered and not
-// yet acknowledged; a negative one is no bound. When Receive ends, the
+// Subscribe opens it. maxOutstanding sets the client library's
+// MaxOutstandingMessages, which bounds only delivered, unacknowledged,
+// unexpired records inside the client; once maxExtension lapses while retained,
+// the client stops counting them even though Subscription and the caller still
+// retain them until acknowledged or shutdown (see maxExtension above). A
+// negative one is no bound. When Receive ends, the
 // records it delivered and was not asked to acknowledge are asked for again
 // at once, so another member can get them (assumption A1). One the log sends
 // back on this member's closing stream is held until its deadline,
@@ -725,8 +751,10 @@ type RecordSubscription struct {
 	outstanding map[*pubsub.Message]bool
 }
 
-// SubscribeRecords opens it. maxOutstanding bounds the messages delivered
-// and not yet settled; a negative one is no bound.
+// SubscribeRecords opens it. maxOutstanding sets the client library's
+// MaxOutstandingMessages, bounding only delivered, unsettled, unexpired
+// messages inside the client; messages retained past maxExtension are no longer
+// counted against it. A negative one is no bound.
 func SubscribeRecords(client *pubsub.Client, subscription string, maxOutstanding int) *RecordSubscription {
 	sub := client.Subscriber(subscription)
 	sub.ReceiveSettings.MaxOutstandingMessages = maxOutstanding

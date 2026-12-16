@@ -2,8 +2,42 @@ from __future__ import annotations
 
 import pytest
 
-from scripts.pricing.deepinfra_native import RERANK_NATIVE, tariff
+from scripts.pricing.deepinfra_native import EMBED_NATIVE, RERANK_NATIVE, tariff
 from scripts.pricing.providers import deepinfra
+
+
+@pytest.mark.parametrize("native", sorted(EMBED_NATIVE))
+def test_native_embedding_refresh_preserves_text_only_identity(native, monkeypatch):
+    from trusted_router.catalog import MODELS
+
+    monkeypatch.setattr(deepinfra, "_DISCOVERED_MANIFEST_ROWS", {})
+    monkeypatch.setattr(deepinfra, "_native_rows", lambda client: {
+        native: {"model_name": native, "type": "embeddings", "max_tokens": 8192,
+                 "pricing": {"type": "input_tokens", "cents_per_input_token": 0.0000015,
+                             "cents_per_image_token": 0.0000035}},
+    })
+    monkeypatch.setattr(deepinfra, "catalog_get", lambda *a, **kw: deepinfra.httpx.Response(
+        200, json={"data": [{"id": native, "metadata": {"pricing": {"input_tokens": 1, "output_tokens": 1}}}]},
+        request=deepinfra.httpx.Request("GET", deepinfra.URL),
+    ))
+    mid = native.lower()
+    result = deepinfra.fetch()
+    assert mid not in result.price_index_model_ids
+    assert result.prices[mid].prompt_micro_per_m == 15_000
+    assert result.prices[mid].completion_micro_per_m == 0
+    row = deepinfra._DISCOVERED_MANIFEST_ROWS[mid]
+    assert row["input_modalities"] == ["text"]
+    assert row["endpoints"] == ["embeddings"]
+    assert row["upstream_id"] == MODELS[mid].upstream_id == native
+    assert MODELS[mid].supports_embeddings and not MODELS[mid].supports_chat
+
+
+@pytest.mark.parametrize("change", [{"type": "reranker"}, {"type": "text-generation"},
+                                    {"deprecated": True}, {"private": True}, {"replaced_by": "new"}])
+def test_native_embeddings_reject_changed_inventory(change):
+    with pytest.raises(ValueError):
+        tariff({"type": "embeddings", "pricing": {"type": "input_tokens", "cents_per_input_token": 1e-6}}
+               | change, audio=False, embedding=True)
 
 
 def test_deepinfra_llama_31_70b_deprecation_aliases_to_canonical_model() -> None:
@@ -22,6 +56,9 @@ def test_deepinfra_llama_31_70b_deprecation_aliases_to_canonical_model() -> None
 @pytest.mark.parametrize("native,cents,expected", [
     ("Qwen/Qwen3-Reranker-0.6B", 0.000001, 10_000),
     ("Qwen/Qwen3-Reranker-8B", 0.000005, 50_000),
+    ("Qwen/Qwen3-Reranker-4B", 0.0000025, 25_000),
+    ("nvidia/Nemotron-3.5-Rerank-8B-BF16", 0.000005, 50_000),
+    ("nvidia/llama-nemotron-rerank-vl-1b-v2", 0.000001, 10_000),
 ])
 def test_native_rerank_price_is_input_only(native, cents, expected):
     assert native in RERANK_NATIVE

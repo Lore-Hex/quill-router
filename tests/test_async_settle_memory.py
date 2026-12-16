@@ -3,8 +3,10 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import sys
 import threading
 import time
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
 from types import SimpleNamespace
@@ -16,12 +18,19 @@ from google.api_core.exceptions import AlreadyExists, DeadlineExceeded
 from pydantic import ValidationError
 
 from tests.test_async_settle_drain import healthy
-from tests.test_async_settle_handler import NOW, _drain_async, call, prepare, row_for
+from tests.test_async_settle_handler import (
+    NOW,
+    _drain_async,
+    assert_sync_call_budget_uses_only_injected_time,
+    call,
+    prepare,
+    row_for,
+)
 from tests.test_async_settle_handler import env as env  # noqa: F401
 from tests.test_async_settle_ticket import settings
 from tests.test_settle_outbox_drain import _typed_credit, _typed_key
 from trusted_router import billing_snapshot as billing
-from trusted_router import storage_gcp_io
+from trusted_router import storage_gcp_async_settle, storage_gcp_io
 from trusted_router.async_settle_ticket import verify_lookup_ticket
 from trusted_router.config import Settings
 from trusted_router.services import async_settle_handler as handler
@@ -49,15 +58,15 @@ class Clock:
 
 
 class SharedClockTime:
-    """``time`` for storage_gcp_io whose monotonic clock is the test's Clock.
+    """``time`` for storage_gcp_io and storage_gcp_async_settle on the test's Clock.
 
-    MemoryHandoff computes RPC deadlines from its injected clock, and
-    spanner_rpc_deadline checks them against storage_gcp_io's monotonic
-    clock. With a frozen fake clock and the real monotonic clock, a runner
-    stalled for more than ATTEMPT_SECONDS after the clock was created saw
-    every writer attempt expire before enqueue, which write_once records as
-    a retry. Installed only around the writer's calls: the request path
-    computes its own deadlines from the real clock.
+    MemoryHandoff computes RPC deadlines from its injected clock, and both
+    storage_gcp_io and storage_gcp_async_settle check them against their
+    monotonic clocks. With a frozen fake clock and the real monotonic clock, a
+    runner stalled for more than ATTEMPT_SECONDS after the clock was created
+    saw every writer attempt expire before enqueue, which write_once records as
+    a retry. Installed only around the writer's calls: the request path uses
+    its own clock domain.
     """
 
     def __init__(self, clock):
@@ -65,6 +74,24 @@ class SharedClockTime:
 
     def __getattr__(self, name):
         return getattr(time, name)
+
+
+@contextmanager
+def writer_clock(monkeypatch, clock):
+    """Scope SharedClockTime around MemoryHandoff writer calls for both storage modules."""
+    shared = SharedClockTime(clock)
+    # The background writer runs in its own Context in production, so a nested
+    # test call inside call() must not inherit the handler's RPC deadline.
+    deadline_token = storage_gcp_io._SPANNER_RPC_DEADLINE.set(None)
+    strict_token = storage_gcp_io._STRICT_RPC_DEADLINE.set(False)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(storage_gcp_io, 'time', shared)
+            patch.setattr(storage_gcp_async_settle, 'time', shared)
+            yield
+    finally:
+        storage_gcp_io._STRICT_RPC_DEADLINE.reset(strict_token)
+        storage_gcp_io._SPANNER_RPC_DEADLINE.reset(deadline_token)
 
 
 class ParkedThread:
@@ -75,14 +102,19 @@ class ParkedThread:
         return self.alive
 
 
-@pytest.fixture
-def ram(env):
-    body, _, _ = prepare(env)
+def _make_ram(env, *, kind='settle'):
+    body, auth, key = prepare(env, kind=kind)
     env[3].async_settle_handoff_mode = 'memory'
     clock = Clock()
     writer = memory.MemoryHandoff(clock=clock)
     writer.thread = ParkedThread()
     env[2].memory = writer
+    return body, auth, key, writer, clock
+
+
+@pytest.fixture
+def ram(env):
+    body, _, _, writer, clock = _make_ram(env)
     return body, writer, clock
 
 
@@ -397,7 +429,7 @@ def assert_settled_once(env, body):
 
 
 @pytest.mark.parametrize('different', [False, True])
-def test_two_memory_instances_share_one_durable_winner(env, ram, caplog, different):
+def test_two_memory_instances_share_one_durable_winner(env, ram, monkeypatch, caplog, different):
     body, first, clock = ram
     other_body = different_valid_payload(env, body) if different else copy.deepcopy(body)
     second = memory.MemoryHandoff(clock=clock)
@@ -407,9 +439,10 @@ def test_two_memory_instances_share_one_durable_winner(env, ram, caplog, differe
     assert call(env, body).status_code == 202
     assert call(other_env, other_body).status_code == 202
     assert not env[1].settle_outbox
-    assert first.write_once()
-    assert memory_commit_outcomes(caplog) == ['committed']
-    assert second.write_once()
+    with writer_clock(monkeypatch, clock):
+        assert first.write_once()
+        assert memory_commit_outcomes(caplog) == ['committed']
+        assert second.write_once()
     expected = ['committed', 'conflict' if different else 'duplicate']
     assert memory_commit_outcomes(caplog) == expected
     assert not first.index and not second.index
@@ -420,19 +453,22 @@ def test_two_memory_instances_share_one_durable_winner(env, ram, caplog, differe
     assert _typed_credit(env[1], 'ws-v1')['total_usage'] == 0  # enqueue never applies money
     assert _drain_async(concurrency=1)['outcomes'] == {'settled_now': 1}
     assert_settled_once(env, body)
-    assert not first.write_once() and not second.write_once()
+    with writer_clock(monkeypatch, clock):
+        assert not first.write_once() and not second.write_once()
     assert memory_commit_outcomes(caplog) == expected
 
 
-def test_evicted_acceptance_then_different_ram_payload(env, ram, caplog):
-    body, writer, _ = ram
+def test_evicted_acceptance_then_different_ram_payload(env, ram, monkeypatch, caplog):
+    body, writer, clock = ram
     alternate = different_valid_payload(env, body)
     caplog.set_level(logging.INFO, logger=memory.logger.name)
     assert call(env, body).status_code == 202
-    assert writer.write_once() and not writer.index
+    with writer_clock(monkeypatch, clock):
+        assert writer.write_once() and not writer.index
     accepted = call(env, alternate)
     assert accepted.status_code == 202 and status(accepted) == 'accepted'
-    assert writer.write_once() and not writer.index
+    with writer_clock(monkeypatch, clock):
+        assert writer.write_once() and not writer.index
     assert memory_commit_outcomes(caplog) == ['committed', 'conflict']
     assert len(env[1].settle_outbox) == 1
     durable = env[1].settle_outbox[(body['terminal']['authorization_id'], 'settle')]
@@ -440,28 +476,33 @@ def test_evicted_acceptance_then_different_ram_payload(env, ram, caplog):
     assert durable['actual_cost_micro'] == 2
     assert _drain_async(concurrency=1)['outcomes'] == {'settled_now': 1}
     assert_settled_once(env, body)
-    assert not writer.write_once()
+    with writer_clock(monkeypatch, clock):
+        assert not writer.write_once()
     assert memory_commit_outcomes(caplog) == ['committed', 'conflict']
 
 
 @pytest.mark.parametrize('different', [False, True])
-def test_synchronous_winner_before_memory_writer(env, ram, caplog, different):
-    body, writer, _ = ram
+def test_synchronous_winner_before_memory_writer(env, ram, monkeypatch, caplog, different):
+    body, writer, clock = ram
+    # Simulate a runner stalled past ATTEMPT_SECONDS between fixture setup and write_once.
+    clock.value -= memory.ATTEMPT_SECONDS + 1.0
     winner = different_valid_payload(env, body) if different else copy.deepcopy(body)
     caplog.set_level(logging.INFO, logger=memory.logger.name)
     assert call(env, body).status_code == 202
     assert call(env, winner, synchronous=True).status_code == 200
-    assert writer.write_once() and not writer.index
+    with writer_clock(monkeypatch, clock):
+        assert writer.write_once() and not writer.index
     assert not env[1].settle_outbox
     assert memory_commit_outcomes(caplog) == ['reservation_not_open']
     assert_settled_once(env, winner)
-    assert not writer.write_once()
+    with writer_clock(monkeypatch, clock):
+        assert not writer.write_once()
     assert memory_commit_outcomes(caplog) == ['reservation_not_open']
 
 
 @pytest.mark.parametrize('retry_reason', ['expired', 'disabled'])
 def test_duplicate_survives_writer_eviction(env, ram, monkeypatch, caplog, retry_reason):
-    body, writer, _ = ram
+    body, writer, clock = ram
     assert call(env, body).status_code == 202
     if retry_reason == 'expired':
         claims = verify_lookup_ticket(body['settlement_ticket'], [env[2].signer.trusted], NOW)
@@ -474,7 +515,8 @@ def test_duplicate_survives_writer_eviction(env, ram, monkeypatch, caplog, retry
         existing = original_get(*key)
         lookups.append(existing)
         if existing is not None:
-            assert writer.write_once() and not writer.index
+            with writer_clock(monkeypatch, clock):
+                assert writer.write_once() and not writer.index
         return existing
     monkeypatch.setattr(writer, 'get', get_then_evict)
     caplog.set_level(logging.INFO, logger=memory.logger.name)
@@ -486,18 +528,15 @@ def test_duplicate_survives_writer_eviction(env, ram, monkeypatch, caplog, retry
     assert memory_commit_outcomes(caplog) == ['committed']
 
 
-def test_memory_refund_acceptance_and_commit(env, caplog):
-    body, auth, key = prepare(env, kind='refund')
-    env[3].async_settle_handoff_mode = 'memory'
-    writer = memory.MemoryHandoff()
-    writer.thread = ParkedThread()
-    env[2].memory = writer
+def test_memory_refund_acceptance_and_commit(env, monkeypatch, caplog):
+    body, auth, key, writer, clock = _make_ram(env, kind='refund')
     caplog.set_level(logging.INFO, logger=memory.logger.name)
     result = call(env, body)
     assert result.status_code == 202 and status(result) == 'accepted'
     assert writer.get(auth.id, 'refund').actual_cost_micro == 0
     assert not env[1].settle_outbox
-    assert writer.write_once() and not writer.index
+    with writer_clock(monkeypatch, clock):
+        assert writer.write_once() and not writer.index
     assert memory_commit_outcomes(caplog) == ['committed']
     assert env[1].settle_outbox[(auth.id, 'refund')]['actual_cost_micro'] == 0
     assert _drain_async(concurrency=1)['outcomes'] == {'settled_now': 1}
@@ -518,7 +557,7 @@ def test_setting_strict(monkeypatch):
             Settings(environment='test')
 
 
-def test_accept_then_background_commit_and_wire(env, ram, caplog):
+def test_accept_then_background_commit_and_wire(env, ram, monkeypatch, caplog):
     body, writer, clock = ram
     row = row_for(env, body)
     before = copy.deepcopy(env[1].typed)
@@ -529,7 +568,8 @@ def test_accept_then_background_commit_and_wire(env, ram, caplog):
         assert not env[1].settle_outbox
         assert writer.pending('ws-v1') == row.actual_cost_micro
         clock.value += .003
-        assert writer.write_once()
+        with writer_clock(monkeypatch, clock):
+            assert writer.write_once()
     assert not writer.index
     assert env[1].typed == before
     assert len(env[1].settle_outbox) == 1
@@ -656,7 +696,7 @@ def test_queued_workspace_amount_counts_in_admission(env, ram):
 
 @pytest.mark.parametrize('outcome', ['committed', 'duplicate', 'conflict', 'reservation_not_open'])
 def test_background_outcomes(env, ram, monkeypatch, caplog, outcome):
-    body, writer, _ = ram
+    body, writer, clock = ram
     row = row_for(env, body)
     existing = replace(row, payload_hash='other') if outcome == 'conflict' else row
     writer.outbox = lambda: SimpleNamespace(get=lambda *args: existing)
@@ -667,7 +707,7 @@ def test_background_outcomes(env, ram, monkeypatch, caplog, outcome):
             raise ReservationNotOpen('private content must not be logged')
     monkeypatch.setattr(handler, 'enqueue', enqueue)
     assert call(env, body).status_code == 202
-    with caplog.at_level(logging.INFO):
+    with caplog.at_level(logging.INFO), writer_clock(monkeypatch, clock):
         assert writer.write_once()
     assert not writer.index and not writer.lost
     assert f'outcome={outcome}' in caplog.text
@@ -699,8 +739,7 @@ def test_transient_retry_or_budget_loss(env, ram, monkeypatch, caplog, recover, 
     monkeypatch.setattr(handler, 'enqueue', enqueue)
     assert call(env, body).status_code == 202
     # The writer's RPC deadlines are on the fake clock from here on.
-    monkeypatch.setattr(storage_gcp_io, 'time', SharedClockTime(clock))
-    with caplog.at_level(logging.INFO):
+    with caplog.at_level(logging.INFO), writer_clock(monkeypatch, clock):
         assert writer.write_once()
         assert len(writer.index) == 1
         assert not writer.write_once()  # backoff, no busy retry
@@ -717,11 +756,20 @@ def test_transient_retry_or_budget_loss(env, ram, monkeypatch, caplog, recover, 
 
 
 def test_unknown_already_exists_retries(env, ram, monkeypatch):
-    body, writer, _ = ram
+    body, writer, clock = ram
     writer.outbox = lambda: SimpleNamespace(get=lambda *args: None)
-    monkeypatch.setattr(handler, 'enqueue', lambda *args: (_ for _ in ()).throw(AlreadyExists('unknown')))
+    enqueues = 0
+
+    def already_exists(*args):
+        nonlocal enqueues
+        enqueues += 1
+        raise AlreadyExists('unknown')
+
+    monkeypatch.setattr(handler, 'enqueue', already_exists)
     call(env, body)
-    writer.write_once()
+    with writer_clock(monkeypatch, clock):
+        assert writer.write_once()
+    assert enqueues == 1
     assert len(writer.index) == 1
 
 
@@ -789,21 +837,52 @@ def test_shutdown_bound_logs_remaining_once(env, ram, monkeypatch, caplog):
         writer.thread.join(1)
 
 
-def test_memory_timing_fields(env, ram, caplog):
-    body, _, _ = ram
+def test_memory_timing_fields(env, ram, monkeypatch, caplog):
+    body, writer, _ = ram
+    now = [100.0]
+    monkeypatch.setattr(time, 'monotonic', lambda: now[0])
+    original_parse = handler.parse
+    original_eligible = env[2].admission.eligible
+    original_accept = writer.accept
+
+    def parse_with_time(raw):
+        now[0] += 0.002
+        return original_parse(raw)
+
+    def eligible_with_time(*args, **kwargs):
+        now[0] += 0.003
+        return original_eligible(*args, **kwargs)
+
+    def accept_with_time(row):
+        now[0] += 0.010
+        return original_accept(row)
+
+    monkeypatch.setattr(handler, 'parse', parse_with_time)
+    monkeypatch.setattr(env[2].admission, 'eligible', eligible_with_time)
+    monkeypatch.setattr(writer, 'accept', accept_with_time)
     with caplog.at_level(logging.INFO, logger='trusted_router.async_settle_timing'):
         assert call(env, body).status_code == 202
     line = next(r.message for r in caplog.records if 'metric=async_settle_handoff_phases' in r.message)
     fields = dict(part.split('=') for part in line.split())
     assert fields['outcome'] == 'accepted'
+    assert fields['validate_ms'] == '2.000'
+    assert fields['admission_ms'] == '3.000'
+    assert fields['enqueue_ms'] == '10.000'
     assert fields['callback_ms'] == fields['commit_ms'] == '0.000'
     assert fields['attempts'] == '0'
-    assert float(fields['enqueue_ms']) >= 0
+    assert fields['unclassified_ms'] == '0.000'
+    assert fields['total_ms'] == '15.000'
     from trusted_router.async_settle_timing import FIELDS, TOP_LEVEL
     assert list(fields)[2:] == list(FIELDS)
     assert abs(float(fields['total_ms']) - sum(float(fields[k]) for k in (*TOP_LEVEL, 'unclassified_ms'))) < .01
 
 
+# Installation invariant for async_settle_handler._handle
+# (`memory = runtime.memory if memory_mode else None`): a validly installed
+# outbox runtime never attaches a MemoryHandoff worker (runtime.memory stays
+# None whenever async_settle_handoff_mode != 'memory'), so the handler's
+# memory_mode guard on runtime.memory only differs under an inconsistent
+# runtime/settings pairing.
 @pytest.mark.asyncio
 @pytest.mark.parametrize('mode,surface,enabled,installed', [
     ('memory', 'combined', True, True), ('memory', 'internal', True, True),
@@ -853,19 +932,385 @@ def test_unattempted_budget_loss_records_queue_wait(env, ram, monkeypatch, caplo
     monkeypatch.setattr(handler, 'enqueue', forbidden)
     assert call(env, body).status_code == 202
     clock.value += memory.RETRY_SECONDS
-    with caplog.at_level(logging.INFO):
+    with caplog.at_level(logging.INFO), writer_clock(monkeypatch, clock):
         assert writer.write_once()
     assert writer.lost == 1 and not writer.index
     assert 'queue_wait_ms=120000.000 enqueue_ms=0.000 attempts=0 outcome=lost' in caplog.text
 
 
-def test_a_memory_handoff_on_the_internal_surface_commits_the_settles_refill(env, ram):
+def test_a_memory_handoff_on_the_internal_surface_commits_the_settles_refill(env, ram, monkeypatch):
     """The memory handoff inserts the same intent the direct mode does, so
     on the internal surface the settle's refill work is committed with it."""
     body, writer, clock = ram
     env[3].service_surface = 'internal'
     assert call(env, body).status_code == 202
     clock.value += .003
-    assert writer.write_once()
+    with writer_clock(monkeypatch, clock):
+        assert writer.write_once()
     [row] = env[1].settle_outbox.values()
     assert row['auto_refill_workspace_id'] == 'ws-v1' and row['auto_refill_status'] == 'pending'
+
+
+def test_outbox_factory_failure_retries_on_real_writer_thread(env, monkeypatch):
+    """One outbox factory exception must become a retry inside the writer thread,
+    not kill the thread after the request already got 202."""
+    from trusted_router.services.settle_outbox_drain import spanner_settle_outbox
+
+    body, _, _ = prepare(env)
+    env[3].async_settle_handoff_mode = 'memory'
+    clock = Clock()
+    first_failed = threading.Event()
+    factory_calls = 0
+
+    def flaky_outbox():
+        nonlocal factory_calls
+        assert storage_gcp_io._SPANNER_RPC_DEADLINE.get() is not None
+        factory_calls += 1
+        if factory_calls == 1:
+            first_failed.set()
+            raise RuntimeError('transient outbox factory failure')
+        return spanner_settle_outbox()
+
+    writer = memory.MemoryHandoff(outbox=flaky_outbox, clock=clock)
+    env[2].memory = writer
+    with writer_clock(monkeypatch, clock):
+        writer.thread.start()
+        try:
+            accepted = call(env, body)
+            assert accepted.status_code == 202
+            assert first_failed.wait(2)
+            wait_until = time.monotonic() + 2.0
+            while time.monotonic() < wait_until:
+                with writer.condition:
+                    entry = next(iter(writer.index.values()), None)
+                    if entry is None or entry.next_at > entry.accepted_at or not writer.thread.is_alive():
+                        break
+                    writer.condition.wait(timeout=0.01)
+            with writer.condition:
+                clock.value += 0.2
+                writer.condition.notify_all()
+        finally:
+            writer.close()
+
+    assert factory_calls == 2
+    assert len(env[1].settle_outbox) == 1
+    assert writer.lost == 0
+    assert not writer.index
+    assert not writer.thread.is_alive()
+
+
+@pytest.mark.parametrize('elapsed', ['runner', 'injected'])
+def test_sync_replay_budget_is_spent_only_by_injected_time(env, ram, monkeypatch, elapsed):
+    """Runner load cannot spend assert_settled_once's 2 s sync replay budget;
+    injected time still hits run_in_transaction_with_retry's DeadlineExceeded
+    and answers 503."""
+    body, writer, clock = ram
+    # Simulate a runner stalled past ATTEMPT_SECONDS between fixture setup and write_once.
+    clock.value -= memory.ATTEMPT_SECONDS + 1.0
+    winner = different_valid_payload(env, body)
+    assert call(env, body).status_code == 202
+    assert call(env, winner, synchronous=True).status_code == 200
+    with writer_clock(monkeypatch, clock):
+        assert writer.write_once() and not writer.index
+
+    assert_sync_call_budget_uses_only_injected_time(env, winner, monkeypatch, elapsed=elapsed)
+    if elapsed == 'runner':
+        assert_settled_once(env, winner)
+
+
+def test_writer_clock_covers_both_storage_modules_past_attempt_budget(env, ram, monkeypatch, caplog):
+    """Committing write_once() checks deadlines in both storage_gcp_io and
+    storage_gcp_async_settle, and writer_clock restores both afterwards."""
+    body, writer, clock = ram
+    clock.value -= memory.ATTEMPT_SECONDS + 1.0
+    caplog.set_level(logging.INFO, logger=memory.logger.name)
+    assert call(env, body).status_code == 202
+    with writer_clock(monkeypatch, clock):
+        assert writer.write_once() and not writer.index
+    assert storage_gcp_io.time is time and storage_gcp_async_settle.time is time
+    assert memory_commit_outcomes(caplog) == ['committed']
+    assert len(env[1].settle_outbox) == 1
+
+
+def _run_stalled_writer_case(env, monkeypatch, caplog, case):
+    """Run one fake-clock writer path with real time past ATTEMPT_SECONDS ahead."""
+    stall = memory.ATTEMPT_SECONDS + 1.0
+    real_clock = Clock
+    created = []
+
+    class BehindClock(real_clock):
+        def __init__(self):
+            super().__init__()
+            self.value -= stall
+            assert time.monotonic() - self.value > memory.ATTEMPT_SECONDS
+            created.append(self)
+
+    monkeypatch.setattr(sys.modules[__name__], 'Clock', BehindClock)
+
+    def stalled_ram():
+        body, _, _, writer, clock = _make_ram(env)
+        return body, writer, clock
+
+    if case == 'two_instances_same':
+        test_two_memory_instances_share_one_durable_winner(env, stalled_ram(), monkeypatch, caplog, different=False)
+    elif case == 'two_instances_different':
+        test_two_memory_instances_share_one_durable_winner(env, stalled_ram(), monkeypatch, caplog, different=True)
+    elif case == 'evicted_then_different':
+        test_evicted_acceptance_then_different_ram_payload(env, stalled_ram(), monkeypatch, caplog)
+    elif case == 'duplicate_eviction_expired':
+        test_duplicate_survives_writer_eviction(env, stalled_ram(), monkeypatch, caplog, retry_reason='expired')
+    elif case == 'duplicate_eviction_disabled':
+        test_duplicate_survives_writer_eviction(env, stalled_ram(), monkeypatch, caplog, retry_reason='disabled')
+    elif case == 'refund_commit':
+        test_memory_refund_acceptance_and_commit(env, monkeypatch, caplog)
+    elif case == 'accept_and_wire':
+        test_accept_then_background_commit_and_wire(env, stalled_ram(), monkeypatch, caplog)
+    elif case.startswith('background_'):
+        outcome = case.removeprefix('background_')
+        test_background_outcomes(env, stalled_ram(), monkeypatch, caplog, outcome=outcome)
+    elif case == 'unknown_already_exists':
+        test_unknown_already_exists_retries(env, stalled_ram(), monkeypatch)
+    elif case == 'internal_refill':
+        test_a_memory_handoff_on_the_internal_surface_commits_the_settles_refill(env, stalled_ram(), monkeypatch)
+    elif case == 'real_thread_factory_failure':
+        test_outbox_factory_failure_retries_on_real_writer_thread(env, monkeypatch)
+    else:
+        raise AssertionError(f'unknown stalled writer case: {case}')
+    assert created
+    assert storage_gcp_io.time is time and storage_gcp_async_settle.time is time
+
+
+@pytest.mark.parametrize('case', [
+    'two_instances_same',
+    'two_instances_different',
+    'evicted_then_different',
+    'duplicate_eviction_expired',
+    'duplicate_eviction_disabled',
+    'refund_commit',
+    'accept_and_wire',
+    'background_committed',
+    'background_duplicate',
+    'background_conflict',
+    'background_reservation_not_open',
+    'unknown_already_exists',
+    'internal_refill',
+    'real_thread_factory_failure',
+])
+def test_memory_writer_paths_ignore_real_clock_ahead_of_injected_clock(env, monkeypatch, caplog, case):
+    """Moving the injected clock past ATTEMPT_SECONDS behind real monotonic
+    time must not change any fake-clock writer path's outcome."""
+    _run_stalled_writer_case(env, monkeypatch, caplog, case)
+
+
+def test_enqueue_outcome_reraises_non_already_exists_without_readback(env, ram, monkeypatch):
+    body, _, clock = ram
+    row = row_for(env, body)
+    outbox = SimpleNamespace(get=forbidden)
+
+    def fail_uncertain(*_args):
+        raise DeadlineExceeded('uncertain')
+
+    monkeypatch.setattr(handler, 'enqueue', fail_uncertain)
+    with pytest.raises(DeadlineExceeded):
+        handler.enqueue_outcome(outbox, row, clock() + memory.ATTEMPT_SECONDS)
+
+
+def test_drop_ignores_already_removed_entry_without_raising(env, ram, caplog):
+    body, writer, _ = ram
+    assert call(env, body).status_code == 202
+    key, entry = next(iter(writer.index.items()))
+    del writer.index[key]
+    with caplog.at_level(logging.INFO, logger=memory.logger.name), writer.condition:
+        writer._drop(key, entry, 'lost')
+    assert writer.lost == 0
+    assert memory_commit_outcomes(caplog) == []
+
+
+def test_queue_wait_ms_captured_on_first_attempt_and_preserved_across_retry(env, ram, monkeypatch, caplog):
+    body, writer, clock = ram
+    attempts = 0
+    real_enqueue = handler.enqueue
+
+    def fail_once_then_commit(outbox, queued, deadline):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            clock.value += 0.05
+            raise DeadlineExceeded('transient')
+        clock.value += 0.02
+        return real_enqueue(outbox, queued, deadline)
+
+    monkeypatch.setattr(handler, 'enqueue', fail_once_then_commit)
+    assert call(env, body).status_code == 202
+    clock.value += 0.25
+    with caplog.at_level(logging.INFO, logger=memory.logger.name), writer_clock(monkeypatch, clock):
+        assert writer.write_once()
+        assert len(writer.index) == 1
+        clock.value += 0.50
+        assert writer.write_once()
+    assert not writer.index and attempts == 2
+    assert 'queue_wait_ms=250.000 enqueue_ms=70.000 attempts=2 outcome=committed' in caplog.text
+
+
+def test_write_once_drops_entry_when_attempt_reaches_exact_budget(env, ram, monkeypatch, caplog):
+    body, writer, clock = ram
+    accepted_at = clock.value
+
+    def exhaust_budget(*_args):
+        clock.value = accepted_at + memory.RETRY_SECONDS
+        raise DeadlineExceeded('budget reached')
+
+    monkeypatch.setattr(handler, 'enqueue', exhaust_budget)
+    assert call(env, body).status_code == 202
+    with caplog.at_level(logging.INFO, logger=memory.logger.name), writer_clock(monkeypatch, clock):
+        assert writer.write_once()
+    assert not writer.index and writer.lost == 1
+    assert memory_commit_outcomes(caplog) == ['lost']
+
+
+def test_write_once_sets_rpc_deadline_to_attempt_not_full_retry_budget(env, ram, monkeypatch):
+    from trusted_router import storage_gcp_io
+
+    body, writer, clock = ram
+    seen_rpc_deadlines = []
+    real_enqueue_outcome = handler.enqueue_outcome
+
+    def capture_deadline(outbox, row, deadline, **kwargs):
+        seen_rpc_deadlines.append((storage_gcp_io._SPANNER_RPC_DEADLINE.get(), deadline))
+        return real_enqueue_outcome(outbox, row, deadline, **kwargs)
+
+    monkeypatch.setattr(handler, 'enqueue_outcome', capture_deadline)
+    assert call(env, body).status_code == 202
+    expected_attempt_deadline = clock.value + memory.ATTEMPT_SECONDS
+    with writer_clock(monkeypatch, clock):
+        assert writer.write_once()
+    assert seen_rpc_deadlines == [(expected_attempt_deadline, expected_attempt_deadline)]
+
+
+def test_run_waits_when_idle_and_not_when_draining(ram, monkeypatch):
+    _, writer, _ = ram
+    events = []
+    outcomes = iter([True, False])
+
+    def fake_write_once():
+        result = next(outcomes)
+        events.append(('write', result))
+        if not result:
+            writer.accepting = False
+        return result
+
+    def fake_wait(timeout=None):
+        events.append(('wait', timeout))
+        return False
+
+    monkeypatch.setattr(writer, 'write_once', fake_write_once)
+    monkeypatch.setattr(writer.condition, 'wait', fake_wait)
+    writer._run()
+    assert events == [('write', True), ('write', False), ('wait', 0.05)]
+
+
+def test_close_on_unstarted_writer_drops_queued_entries(env, ram):
+    body, _, clock = ram
+    writer = memory.MemoryHandoff(clock=clock)
+    assert writer.thread.ident is None
+    row = row_for(env, body)
+    key = (row.authorization_id, row.intent_kind)
+    writer.index[key] = memory.Pending(row, clock(), clock())
+    writer.close()
+    assert not writer.accepting and not writer.index and writer.lost == 1
+
+
+@pytest.mark.asyncio
+async def test_memory_install_guards_duplicate_start_missing_runtime_and_idle_stop(env):
+    cfg = settings(async_settle_handoff_mode='memory', async_settle_enabled=True)
+    cfg.service_surface = 'combined'
+
+    app_outbox = FastAPI()
+    outbox_cfg = settings(async_settle_handoff_mode='outbox', async_settle_enabled=True)
+    outbox_cfg.service_surface = 'combined'
+    outbox_rt = replace(env[2], memory=None)
+    app_outbox.state.async_settle = outbox_rt
+    memory.install(app_outbox, outbox_cfg)
+    assert app_outbox.router.on_startup == [] and app_outbox.router.on_shutdown == []
+    assert outbox_rt.memory is None
+
+    app_missing = FastAPI()
+    memory.install(app_missing, cfg)
+    for start in app_missing.router.on_startup:
+        await start()
+    for stop in app_missing.router.on_shutdown:
+        await stop()
+
+    app_no_adm = FastAPI()
+    no_adm_rt = replace(env[2], admission=None, memory=None)
+    app_no_adm.state.async_settle = no_adm_rt
+    memory.install(app_no_adm, cfg)
+    for start in app_no_adm.router.on_startup:
+        await start()
+    assert no_adm_rt.memory is None
+    for stop in app_no_adm.router.on_shutdown:
+        await stop()
+
+    app_dup = FastAPI()
+    dup_rt = replace(env[2], memory=None)
+    app_dup.state.async_settle = dup_rt
+    memory.install(app_dup, cfg)
+    try:
+        for start in app_dup.router.on_startup:
+            await start()
+        first_worker = dup_rt.memory
+        assert first_worker is not None and first_worker.thread.is_alive()
+        for start in app_dup.router.on_startup:
+            await start()
+        assert dup_rt.memory is first_worker
+    finally:
+        for stop in app_dup.router.on_shutdown:
+            await stop()
+    assert not first_worker.thread.is_alive()
+    for stop in app_dup.router.on_shutdown:
+        await stop()
+
+
+def test_write_once_keeps_entry_after_attempt_deadline_and_times_from_started(env, ram, monkeypatch):
+    body, _, _ = ram
+    row = row_for(env, body)
+    key = (row.authorization_id, row.intent_kind)
+
+    # An attempt reaching its 5 s attempt deadline before the 120 s budget stays queued for retry.
+    clock1 = Clock()
+    clock1.value = 100.0
+    writer = memory.MemoryHandoff(outbox=lambda: object(), clock=clock1)
+    writer.index[key] = memory.Pending(row, 100.0, 100.0)
+
+    def slow_fail(*_args, **_kwargs):
+        clock1.value += 5.0
+        raise RuntimeError('attempt timed out')
+
+    monkeypatch.setattr(handler, 'enqueue_outcome', slow_fail)
+    with writer_clock(monkeypatch, clock1):
+        assert writer.write_once() is True
+    assert writer.lost == 0 and key in writer.index
+    assert writer.index[key].next_at == pytest.approx(105.1)
+
+    # enqueue_ms measures from `started` (after lock release), not the earlier `now` read.
+    ticks = iter([200.0, 200.25, 200.5])
+    last_tick = [200.0]
+
+    def stepping_clock():
+        last_tick[0] = next(ticks)
+        return last_tick[0]
+
+    timed_writer = memory.MemoryHandoff(outbox=lambda: object(), clock=stepping_clock)
+    timed_writer.index[key] = memory.Pending(row, 200.0, 200.0)
+    monkeypatch.setattr(handler, 'enqueue_outcome', lambda *_a, **_kw: ('committed', None))
+    recorded = []
+    orig_drop = timed_writer._drop
+
+    def capture_drop(k, entry, outcome):
+        recorded.append(entry.enqueue_ms)
+        orig_drop(k, entry, outcome)
+
+    monkeypatch.setattr(timed_writer, '_drop', capture_drop)
+    with writer_clock(monkeypatch, lambda: last_tick[0]):
+        assert timed_writer.write_once() is True
+    assert recorded == [pytest.approx(250.0)]

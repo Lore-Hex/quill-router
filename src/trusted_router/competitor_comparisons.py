@@ -1223,7 +1223,7 @@ COMPETITOR_COMPARISONS: tuple[CompetitorComparison, ...] = (
 
 <h2>Migration reality</h2>
 <p>If your app already uses Bedrock's OpenAI-compatible Chat Completions or Responses APIs, moving is mechanical: change the base URL and API key, then remap Bedrock model ids (such as <span class="mono">anthropic.claude-...</span> or inference-profile ARNs) to catalog names on <a href="/models">/models</a>. Apps built on Converse or InvokeModel need a request-shape rewrite first; those are AWS-native shapes no gateway speaks.</p>
-<p>What does not carry over: IAM and SCP enforcement, Guardrails, Knowledge Bases and Agents, PrivateLink, CloudWatch and CloudTrail wiring, and spend that counted toward AWS commitments all stay behind. Stateful Responses conversations created with <span class="mono">store=true</span> are pinned to the AWS region that served them, so export or reset that state before cutover. Start with one streamed request, compare output, latency, and billed usage, and read <a href="/security">/security</a> and the <a href="/status">status page</a> before routing anything sensitive.</p>""",
+<p>What does not carry over: IAM and SCP enforcement, Guardrails, Knowledge Bases and Agents, PrivateLink, CloudWatch and CloudTrail wiring, and spend that counted toward AWS commitments all stay behind. Stateful Responses conversations created with <span class="mono">store=true</span> are pinned to the AWS region that served them, so export or reset that state before cutover. Start with one streamed request, compare output, latency, and billed usage, and read <a href="/security">/security</a> and the <a href="/status">status page</a> before routing confidential data.</p>""",
     ),
     _comparison(
         slug="azure-ai-foundry",

@@ -4,7 +4,7 @@ every other settle 503, and every refund 5xx, still does.
 The snapshot settle (services/async_settle_handler.py, ``unavailable``)
 answers 503 with Retry-After for designed reasons (finish_unconfirmed,
 transient_store_error, ...), raised as ExpectedHTTPException; the gateway
-retries the same settlement identity until the charge lands. It writes one
+retries the same settlement identity until the outcome is confirmed. It writes one
 line for each, ``async_settle.unavailable reason=...``, for settle and refund
 alike. Following the authorize precedent (tests/test_billing_5xx_lease_headroom.py):
 
@@ -13,7 +13,8 @@ alike. Following the authorize precedent (tests/test_billing_5xx_lease_headroom.
 * "TR Gateway: settle 503 not marked retryable" pages when the settle and
   refund 503s in Cloud Run's request log and the app's marked lines differ;
 * "TR Gateway: settle unavailable surge" pages on more than two marked lines
-  in ten minutes or more than five in an hour.
+  (excluding reason=lease_recorded) in ten minutes or more than five in an
+  hour.
 
 The filters and queries are EVALUATED, with the evaluators of the authorize
 tests, not grepped.
@@ -24,7 +25,7 @@ from __future__ import annotations
 import logging
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 import yaml
@@ -38,6 +39,7 @@ from tests.test_billing_5xx_lease_headroom import (
     RACED_COUNTER,
     SETTLE_503_COUNTER,
     SETTLE_UNAVAILABLE_COUNTER,
+    SETTLE_UNAVAILABLE_SURGE_COUNTER,
     STRICT_COUNTER,
     Promql,
     _alert_5xx_filter,
@@ -56,29 +58,20 @@ from tests.test_billing_5xx_lease_headroom import (
 from trusted_router.errors import ExpectedHTTPException
 from trusted_router.main import _ApplicationConsoleFormatter
 from trusted_router.services import async_settle_handler
+from trusted_router.services.async_settle_handler import UnavailableReason
 
 ROOT = Path(__file__).resolve().parents[1]
 ALERT_5XX = DEPLOY / "gateway-alerts" / "billing-5xx.yaml"
 ALERT_SETTLE_503 = DEPLOY / "gateway-alerts" / "billing-settle-503.yaml"
 ALERT_SURGE = DEPLOY / "gateway-alerts" / "billing-settle-unavailable.yaml"
 ALERT_BUSY = DEPLOY / "gateway-alerts" / "billing-rebalance-busy.yaml"
-HANDLER = ROOT / "src" / "trusted_router" / "services" / "async_settle_handler.py"
-SETTLEMENTS = ROOT / "src" / "trusted_router" / "routes" / "settlements.py"
+RUNBOOK = ROOT / "docs" / "spanner-reliability.md"
 SERIES = 'monitored_resource="cloud_run_revision"'
+REASONS: tuple[UnavailableReason, ...] = get_args(UnavailableReason)
+SURGE_EXCLUSION_PATTERN = "(?m)async_settle[.]unavailable reason=lease_recorded( |$)"
 
 
-def _reasons() -> list[str]:
-    """Every reason the app answers a marked 503 with, from its source."""
-    found = sorted({
-        reason
-        for path in (HANDLER, SETTLEMENTS)
-        for reason in re.findall(r'unavailable\("([a-z_]+)"\)', path.read_text(encoding="utf-8"))
-    })
-    assert {"finish_unconfirmed", "transient_store_error", "route_deadline"} <= set(found), found
-    return found
-
-
-def _rendered(reason: str) -> tuple[list[str], Any]:
+def _rendered(reason: UnavailableReason) -> tuple[list[str], Any]:
     """Every line ``unavailable`` writes, as Cloud Run keeps them (the console
     formatter's text), and the exception it returns."""
     records: list[logging.LogRecord] = []
@@ -105,20 +98,76 @@ def _rendered(reason: str) -> tuple[list[str], Any]:
 # The line and its counter.
 
 
-@pytest.mark.parametrize("reason", _reasons())
-def test_each_marked_503_writes_exactly_one_counted_line(reason: str) -> None:
+def test_unavailable_reasons_are_non_empty_and_expected() -> None:
+    assert REASONS
+    assert all(isinstance(reason, str) and reason for reason in REASONS)
+    assert {
+        "finish_unconfirmed",
+        "lease_recorded",
+        "transient_store_error",
+        "route_deadline",
+        "endpoint_not_in_this_catalog",
+    } <= set(REASONS), REASONS
+
+
+@pytest.mark.parametrize("reason", REASONS)
+def test_each_marked_503_writes_exactly_one_counted_line(reason: UnavailableReason) -> None:
     lines, error = _rendered(reason)
     # The designed answer: 503, Retry-After, kept out of Sentry.
     assert isinstance(error, ExpectedHTTPException)
     assert error.status_code == 503
     assert (error.headers or {}).get("Retry-After") == "1"
-    counter = _metric_filters()[SETTLE_UNAVAILABLE_COUNTER]
+    filters = _metric_filters()
+    counter = filters[SETTLE_UNAVAILABLE_COUNTER]
+    surge_counter = filters[SETTLE_UNAVAILABLE_SURGE_COUNTER]
+    expected = f"WARNING trusted_router.services.async_settle_handler async_settle.unavailable reason={reason}"
     counted = [line for line in lines if matches(counter, app_line(line))]
+    surge_counted = [line for line in lines if matches(surge_counter, app_line(line))]
     # The INFO metric= line beside it is not the mark: one 503, one count.
     assert len(lines) == 2, lines
-    assert counted == [
-        f"WARNING trusted_router.services.async_settle_handler async_settle.unavailable reason={reason}"
-    ]
+    assert counted == [expected]
+    assert surge_counted == ([] if reason == "lease_recorded" else [expected])
+
+
+def test_the_surge_counter_is_the_unavailable_counter_minus_lease_recorded() -> None:
+    filters = _metric_filters()
+    old = filters[SETTLE_UNAVAILABLE_COUNTER]
+    surge = filters[SETTLE_UNAVAILABLE_SURGE_COUNTER]
+    assert surge == f'{old} AND NOT textPayload =~ "{SURGE_EXCLUSION_PATTERN}"'
+    (recorded_line,) = [text for text in _rendered("lease_recorded")[0] if text.startswith("WARNING ")]
+    for excluded in (
+        recorded_line,
+        f"{recorded_line}\n",
+        f"{recorded_line} extra=1",
+    ):
+        assert matches(old, app_line(excluded)), repr(excluded)
+        assert not matches(surge, app_line(excluded)), repr(excluded)
+    (unconfirmed_line,) = [text for text in _rendered("finish_unconfirmed")[0] if text.startswith("WARNING ")]
+    near_match_line = f"{recorded_line}_failed"
+    prior_reason_line = f"{unconfirmed_line} prior_reason=lease_recorded"
+    for counted in (
+        near_match_line,
+        unconfirmed_line,
+        prior_reason_line,
+    ):
+        assert matches(old, app_line(counted)), repr(counted)
+        assert matches(surge, app_line(counted)), repr(counted)
+    assert not matches(surge, app_line(unconfirmed_line, service="trusted-router-public"))
+    for path in ("/internal/gateway/settle", "/internal/gateway/refund"):
+        assert not matches(surge, request_log(503, path))
+
+
+def test_the_surge_exclusion_pattern_starts_with_multiline_flag() -> None:
+    # The test evaluator (matches) uses Python re.search, whose $ matches before
+    # a trailing newline even without (?m). Cloud Logging uses RE2, whose $
+    # matches only at the end of the text unless (?m) is enabled. With (?m),
+    # Python's $ and RE2's agree; pinning the prefix keeps a later edit from
+    # dropping it silently while the Python-re newline fixture still passes.
+    surge = _metric_filters()[SETTLE_UNAVAILABLE_SURGE_COUNTER]
+    match = re.search(r'AND NOT textPayload =~ "([^"]+)"$', surge)
+    assert match is not None, surge
+    pattern = match.group(1)
+    assert pattern.startswith("(?m)"), pattern
 
 
 def test_lines_that_are_not_the_settle_mark_are_not_counted() -> None:
@@ -273,10 +322,12 @@ def test_the_settle_503_policy_compares_the_503s_with_the_marked_lines() -> None
     document = " ".join(str(policy["documentation"]["content"]).split())
     for token in (
         "async_settle.unavailable", SETTLE_503_COUNTER, SETTLE_UNAVAILABLE_COUNTER,
-        "finish_unconfirmed", "transient_store_error", "TR Gateway: settle unavailable surge",
+        SETTLE_UNAVAILABLE_SURGE_COUNTER, "finish_unconfirmed", "lease_recorded",
+        "transient_store_error", "TR Gateway: settle unavailable surge",
         "TR Gateway: billing path 5xx", "docs/spanner-reliability.md",
     ):
         assert token in document, token
+    assert f"user_{SETTLE_UNAVAILABLE_SURGE_COUNTER}" not in ALERT_SETTLE_503.read_text(encoding="utf-8")
     doc_5xx = " ".join(str(yaml.safe_load(ALERT_5XX.read_text(encoding="utf-8"))["documentation"]["content"]).split())
     assert "TR Gateway: settle 503 not marked retryable" in doc_5xx
     assert "TR Gateway: settle unavailable surge" in doc_5xx
@@ -329,8 +380,8 @@ def _surge_fires(ten_minutes: float | None, hour: float | None, *, query: str | 
     assert (hour or 0) >= (ten_minutes or 0)
     text = _promql(ALERT_SURGE)["query"] if query is None else query
     counters: dict[Any, float | None] = {
-        (SETTLE_UNAVAILABLE_COUNTER, "10m"): ten_minutes,
-        (SETTLE_UNAVAILABLE_COUNTER, "1h"): hour,
+        (SETTLE_UNAVAILABLE_SURGE_COUNTER, "10m"): ten_minutes,
+        (SETTLE_UNAVAILABLE_SURGE_COUNTER, "1h"): hour,
     }
     return Promql(counters).evaluate(text) is not None
 
@@ -338,7 +389,17 @@ def _surge_fires(ten_minutes: float | None, hour: float | None, *, query: str | 
 def test_the_surge_policy_is_the_rebalance_policy_on_the_settle_counter() -> None:
     surge = _promql(ALERT_SURGE)
     busy = _promql(ALERT_BUSY)
-    assert surge["query"] == busy["query"].replace(BUSY_COUNTER, SETTLE_UNAVAILABLE_COUNTER)
+    assert surge["query"] == busy["query"].replace(BUSY_COUNTER, SETTLE_UNAVAILABLE_SURGE_COUNTER)
+    evaluation = Promql({
+        (SETTLE_UNAVAILABLE_SURGE_COUNTER, "10m"): 1,
+        (SETTLE_UNAVAILABLE_SURGE_COUNTER, "1h"): 1,
+    })
+    evaluation.evaluate(surge["query"])
+    assert evaluation.read == [
+        (SETTLE_UNAVAILABLE_SURGE_COUNTER, SERIES, "10m"),
+        (SETTLE_UNAVAILABLE_SURGE_COUNTER, SERIES, "1h"),
+    ]
+    assert f"user_{SETTLE_UNAVAILABLE_COUNTER}" not in ALERT_SURGE.read_text(encoding="utf-8")
     assert {k: v for k, v in surge.items() if k != "query"} == {k: v for k, v in busy.items() if k != "query"}
     policy = yaml.safe_load(ALERT_SURGE.read_text(encoding="utf-8"))
     rebalance = yaml.safe_load(ALERT_BUSY.read_text(encoding="utf-8"))
@@ -349,10 +410,46 @@ def test_the_surge_policy_is_the_rebalance_policy_on_the_settle_counter() -> Non
     document = " ".join(str(policy["documentation"]["content"]).split())
     for token in (
         "more than two designed, retryable 503s in ten minutes", "more than five in an hour",
-        "async_settle.unavailable", SETTLE_UNAVAILABLE_COUNTER, "finish_unconfirmed",
-        "transient_store_error", "docs/spanner-reliability.md",
+        "async_settle.unavailable", SETTLE_UNAVAILABLE_COUNTER, SETTLE_UNAVAILABLE_SURGE_COUNTER,
+        "finish_unconfirmed", "lease_recorded", "transient_store_error", "docs/spanner-reliability.md",
     ):
         assert token in document, token
+
+
+def test_alert_documentation_states_lease_recorded_and_refund_scope() -> None:
+    def _doc(path: Path) -> str:
+        return " ".join(str(yaml.safe_load(path.read_text(encoding="utf-8"))["documentation"]["content"]).split())
+
+    doc_5xx = _doc(ALERT_5XX)
+    doc_surge = _doc(ALERT_SURGE)
+    doc_settle = _doc(ALERT_SETTLE_503)
+
+    assert '"TR Gateway: settle unavailable surge" bounds the marked ones except reason=lease_recorded' in doc_5xx
+    assert "bounds the marked ones;" not in doc_5xx
+    assert "Refund 503s and every settle 5xx other than a 503 still page here at once." in doc_5xx
+
+    assert "this is the only page for counted settle 503s" in doc_surge
+    assert "this is the only page for them" not in doc_surge
+    assert 'refund 503s (including marked ones) still page at once on "TR Gateway: billing path 5xx"' in doc_surge
+    assert "route_deadline in routes/settlements.py" in doc_surge
+    assert "endpoint_not_in_this_catalog in routes/internal/gateway.py" in doc_surge
+
+    runbook = " ".join(RUNBOOK.read_text(encoding="utf-8").split())
+    for doc in (doc_5xx, doc_surge, doc_settle, runbook):
+        assert "no customer impact" not in doc.lower()
+        assert "auditor books it" not in doc
+        assert "charge lands" not in doc.lower()
+        assert "charge is recovered" not in doc.lower()
+        assert "charge is decided by the lease" not in doc.lower()
+        assert "the lease's auditor books the winning outcome in lease order" in doc
+        assert "submitted terminal's charge is not guaranteed to win" in doc
+        assert "earlier refund or reap can" in doc
+        assert "decided by the lease rather than lost" in doc
+    assert "retries on the same settlement identity until the outcome is confirmed" in doc_5xx
+    assert "retries the same settlement identity until the outcome is confirmed" in runbook
+    for doc in (doc_surge, doc_settle):
+        assert "fresh synchronous attempt has no row yet" in doc
+    assert "and the settle outbox, once written" in doc_settle
 
 
 def test_the_surge_policy_pages_on_more_than_two_in_ten_minutes_or_five_in_an_hour() -> None:
@@ -380,7 +477,7 @@ def test_reliability_applies_the_settle_policies_before_the_5xx_filter_narrows(t
     assert calls.index(authorize) < calls.index(surge) < calls.index(settle) < calls.index(narrowed)
     creates = [call for call in calls if "logging metrics create" in call]
     first_policy = min(calls.index(authorize), calls.index(surge))
-    for counter in (SETTLE_503_COUNTER, SETTLE_UNAVAILABLE_COUNTER):
+    for counter in (SETTLE_503_COUNTER, SETTLE_UNAVAILABLE_COUNTER, SETTLE_UNAVAILABLE_SURGE_COUNTER):
         (create,) = [call for call in creates if f"logging metrics create {counter} " in call]
         assert calls.index(create) < first_policy
 
@@ -410,7 +507,7 @@ def test_reliability_waits_for_the_new_settle_counter_before_the_policies_that_r
     status, calls = _run_reliability(
         tmp_path,
         metrics_exist=True,
-        new_metric=SETTLE_UNAVAILABLE_COUNTER,
+        new_metric=SETTLE_UNAVAILABLE_SURGE_COUNTER,
         missing_policy="TR Gateway: settle unavailable surge",
         not_ready={"billing-settle-unavailable.yaml": 2},
     )
@@ -420,3 +517,31 @@ def test_reliability_waits_for_the_new_settle_counter_before_the_policies_that_r
     (settle,) = _applies(calls, "billing-settle-503.yaml")
     (narrowed,) = _applies(calls, "billing-5xx.yaml")
     assert calls.index(surge[-1]) < calls.index(settle) < calls.index(narrowed)
+
+
+def test_reliability_retries_only_the_surge_counter_reader(tmp_path: Path) -> None:
+    # Only the surge policy reads the surge counter; billing-settle-503.yaml
+    # still reads the full unavailable counter.
+    settle_dir = tmp_path / "settle_not_retried"
+    settle_dir.mkdir()
+    status, calls = _run_reliability(
+        settle_dir,
+        metrics_exist=True,
+        new_metric=SETTLE_UNAVAILABLE_SURGE_COUNTER,
+        fail_policy="billing-settle-503.yaml",
+        retries=2,
+    )
+    assert status != 0
+    assert len(_applies(calls, "billing-settle-503.yaml")) == 1
+
+    surge_dir = tmp_path / "surge_not_retried"
+    surge_dir.mkdir()
+    status, calls = _run_reliability(
+        surge_dir,
+        metrics_exist=True,
+        new_metric=SETTLE_UNAVAILABLE_COUNTER,
+        fail_policy="billing-settle-unavailable.yaml",
+        retries=2,
+    )
+    assert status != 0
+    assert len(_applies(calls, "billing-settle-unavailable.yaml")) == 1

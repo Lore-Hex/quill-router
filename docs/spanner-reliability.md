@@ -100,7 +100,7 @@ policy:
   forced shard-count reload failed) or followed a failed debt-mark heal. More lines than 503s pages too,
   because a line written without its 503 could hide a real one. The deploy
   gate (`scripts/deploy/assert_no_billing_5xx.sh`) draws the same line per
-  request, by trace.
+  request, by trace and request lifetime.
 - "TR Gateway: credit rebalance busy" opens an incident when more than two
   rebalance-busy 503s land in ten minutes, or more than five in an hour. The
   policy above no longer pages on them, so this one bounds them. See "Credit
@@ -114,21 +114,49 @@ policy:
 - A settle `503` is counted rather than paged at once, as an authorize `503`
   is. The snapshot settle (`services/async_settle_handler.py`, `unavailable`)
   answers its designed 503s with `Retry-After: 1` (`finish_unconfirmed`,
-  `transient_store_error` and its other reasons) and writes one
-  `WARNING ... async_settle.unavailable reason=...` line for each, for
+  `lease_recorded`, `transient_store_error` and its other reasons) and writes
+  one `WARNING ... async_settle.unavailable reason=...` line for each, for
   settle and refund alike (`trustedrouter_gateway_settle_unavailable_503`).
-  The gateway retries the same settlement identity and the charge is
-  recovered. "TR Gateway: settle 503 not marked retryable" compares the
+  The gateway retries the same settlement identity until the outcome is
+  confirmed. "TR Gateway: settle 503 not marked retryable" compares the
   settle and refund 503s in Cloud Run's request log
-  (`trustedrouter_gateway_settle_503`) with those lines and opens an
-  incident when the two counts differ for three minutes: a settle 503 with
-  no line (Spanner outage, no instance, a crash, a legacy settle path's own
-  503) pages, and so do lines without 503s. A refund 503 is counted there
-  too, because its line is the same, and pages at once on the billing 5xx
-  policy as well. "TR Gateway: settle unavailable surge" opens an incident
-  when more than two marked settle 503s land in ten minutes, or more than
-  five in an hour (the baseline is about one a week); read the lines'
-  `reason=` first.
+  (`trustedrouter_gateway_settle_503`) with those lines (including
+  `lease_recorded`) and opens an incident when the two counts differ for three
+  minutes: a settle 503 with no line (Spanner outage, no instance, a crash, a
+  legacy settle path's own 503) pages, and so do lines without 503s. A refund
+  503 is counted there too, because its line is the same, and pages at once on
+  the billing 5xx policy as well. "TR Gateway: settle unavailable surge" reads
+  `trustedrouter_gateway_settle_unavailable_surge_503`, which uses the same
+  filter minus `reason=lease_recorded`, and opens an incident when more than
+  two other marked settle 503s land in ten minutes, or more than five in an
+  hour (the baseline is about one a week); read the lines' `reason=` first.
+  How to tell `lease_recorded` and `finish_unconfirmed` apart: `lease_recorded`
+  means the fast-path front door answered `recorded` to a leased terminal
+  within the undecided age window, logged beside
+  `settle outbox leased intent undecided ... why=settle: recorded` (or
+  `why=refund: recorded`). `recorded` means the fast path acknowledged the
+  terminal durably for the lease to decide (through the drain log, or the
+  owner's own record acknowledged after its cutoff, or a peer path that
+  appended), and the lease's auditor books the winning outcome in lease order;
+  the submitted terminal's charge is not guaranteed to win (an earlier refund
+  or reap can), and the outcome is decided by the lease rather than lost. The router's own outbox row, if one exists, resolves
+  once the lease reports the outcome (for a fresh synchronous attempt there is
+  no row yet: the gateway's retry resolves it or a later enqueue makes one).
+  `trustedrouter_gateway_settle_unavailable_503` counts it and
+  `trustedrouter_gateway_settle_unavailable_surge_503` leaves it out.
+  `finish_unconfirmed` means synchronous `finish` left the terminal
+  unsettled for any other reason, such as the front door answering `failed` or
+  `invalid`, no front door reachable, losing to the sibling terminal kind, an
+  undecided leased intent past the three-hour age window, a missing
+  reservation, or a parked or failed apply; both counters count it and it pages
+  the surge alert. The deploy gate (`scripts/deploy/assert_no_billing_5xx.sh`)
+  excuses a settle 503 only when paired by trace and request lifetime with
+  `billing.settle_frontdoor_failed` (written at the route boundary only when
+  the fast-path front door answered `failed` to a leased snapshot settle),
+  capped at three per region per rollout
+  (`TR_BILLING_5XX_SETTLE_UNAVAILABLE_ALLOWANCE`). An unmarked settle 503 gets
+  the mark-ingestion retries before failing; refund 503s and other settle 5xx
+  still fail at once.
 - A run of `503`s from one instance id, each with tens of seconds of latency
   and "connection to the instance had an error", while that instance's own
   output stops and its CPU stays flat, is a process whose event loop stopped

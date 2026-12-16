@@ -21,6 +21,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from trusted_router import measured
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.operational_analytics import (
@@ -638,6 +639,7 @@ def test_a_cold_status_page_waits_for_an_unreachable_cluster_only_once(
         "provider_benchmark_samples",
     ):
         monkeypatch.setattr(InMemoryStore, method, reader(method), raising=False)
+    monkeypatch.setattr(measured._EVIDENCE_CACHE, "entry", None)
     for cache in (
         "_STATUS_CACHE",
         "_STATUS_ANALYTICS_CACHE",
@@ -646,7 +648,6 @@ def test_a_cold_status_page_waits_for_an_unreachable_cluster_only_once(
         "_VIDEO_LEADERBOARD_CACHE",
         "_APPS_CACHE",
         "_ENCRYPTED_AI_CACHE",
-        "_LEADERBOARD_EVIDENCE_CACHE",
     ):
         monkeypatch.setattr(public_routes, cache, None)
     monkeypatch.setattr(public_routes, "_STATUS_RESPONSE_CACHE", OrderedDict())

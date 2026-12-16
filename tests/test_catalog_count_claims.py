@@ -166,6 +166,19 @@ def test_agent_text_builders_use_consistent_totals(builder) -> None:
     assert not invalid_claims(builder(Settings(environment="test", _env_file=None)))
 
 
+@pytest.mark.parametrize("total,claim", [(899, "800+ models"), (910, "900+ models")])
+def test_homepage_organization_matches_catalog_heading(client: TestClient, monkeypatch, total, claim) -> None:
+    monkeypatch.setattr("trusted_router.homepage.callable_catalog_counts", lambda: (820, total))
+    text = client.get("/").text
+    assert f"<h2>{claim}." in text
+    organizations = [
+        node for blob in re.findall(r"application/ld\+json[^>]*>(.*?)</script>", text, re.S)
+        for node in json.loads(blob).get("@graph", []) if node.get("@type") == "Organization"
+    ]
+    assert len(organizations) == 1
+    assert claim in organizations[0]["description"]
+
+
 def test_models_page_explains_callable_api_ids(client: TestClient, monkeypatch) -> None:
     monkeypatch.setattr("trusted_router.homepage.callable_catalog_counts", lambda: (711, 800))
     text = client.get("/models").text

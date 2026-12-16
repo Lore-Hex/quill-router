@@ -202,7 +202,7 @@
         <tbody>
           {% for p in provider_health %}
           <tr>
-            <td>{{ provider_identity(p.provider, p.provider, "/providers/" ~ p.provider) }}</td>
+            <td>{{ provider_identity(p.provider, p.provider, "/providers/" ~ provider_page_slug(p.provider)) }}</td>
             <td>{{ '%.2f'|format(p.uptime * 100) }}%</td>
             <td>{% if p.p50_ttft_ms is not none %}{{ p.p50_ttft_ms }} ms{% else %}—{% endif %}</td>
             <td>{% if p.error_rate and p.error_rate > 0 %}<span class="pill warn">{{ '%.1f'|format(p.error_rate * 100) }}%</span>{% else %}0%{% endif %}</td>

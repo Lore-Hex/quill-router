@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from scripts.pricing import quarantine
 from scripts.pricing import refresh_inputs as module
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -64,7 +65,8 @@ def test_every_published_path_is_a_refresh_input() -> None:
     staged = re.search(r"git add \\\n(.*?)\n\n", publication["run"], re.S)
     assert staged
     paths = [line.strip().rstrip("\\").strip() for line in staged.group(1).splitlines()]
-    assert len(paths) == 12
+    assert len(paths) == 13
+    assert "src/trusted_router/data/featherless_directory.json" in paths
     assert "src/trusted_router/data/model_routing_evidence.json" in paths
     specs = module.refresh_inputs()
     for path in paths:
@@ -307,8 +309,10 @@ def test_only_the_model_change_record_loads_the_checked_inputs() -> None:
     assert entries_reaching("src/trusted_router/catalog.py") == {
         "scripts/check_price_coverage.py", "scripts/fastpath/model_alias_vectors.py",
         "scripts/generate_provider_og.py", "scripts/pricing/unserved_route_holds.py",
-        "scripts/update_model_changes.py",
+        "scripts/update_model_changes.py", "scripts/pricing/refresh_inputs.py",
     }
+    # The carry verifier runs the same model-change check as CI.
+    assert Path("scripts/update_model_changes.py") in module.script_literals(Path("scripts/pricing/refresh_inputs.py"))
     steps = run_blocked(CATALOG_STEPS)
     assert steps.returncode == 0, steps.stderr
     control = run_blocked(MODEL_ROWS)
@@ -367,3 +371,85 @@ def test_a_quarantine_in_force_makes_every_testable_path_an_input(
             assert covered(changed, inputs), changed
     else:
         assert (inputs, checked) == listed()
+
+
+@pytest.fixture
+def lifted_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    state, record = tmp_path / "state.json", tmp_path / "lifted.json"
+    entries = [
+        {"slug": slug, "reason": "snapshot CI", "until": "2026-12-12T20:57:00+00:00",
+         "tests": [f"tests/test_{slug}.py::test_price", "tests/test_shared.py::test_full"]}
+        for slug in ("deepinfra", "featherless")
+    ]
+    state.write_text(json.dumps({"quarantined": entries}))
+    record.write_text(json.dumps({"quarantined": entries[::-1]}))
+    monkeypatch.setenv("TR_PRICE_QUARANTINE", str(state))
+    monkeypatch.setenv("TR_PRICE_QUARANTINE_LIFTED", str(record))
+    monkeypatch.setenv("TR_PRICE_QUARANTINE_AT", "2026-12-12T18:34:01+00:00")
+    return record
+
+
+def test_record_every_lift_for_a_carried_snapshot(lifted_state: Path) -> None:
+    directory = lifted_state.parent
+    assert module.main(["--record", str(directory)]) == 0
+    hard = (directory / "refresh-inputs.txt").read_text().splitlines()
+    # Run 49010531734: a website merge during CI is not a price change.
+    for path in ("src/trusted_router/middleware.py", "tests/test_token_exchange_not_found.py"):
+        assert not covered(path, hard)
+    assert (directory / "refresh-checked-inputs.partial").read_text() == ".\n"
+    for path in ("scripts/pricing/refresh.py", "src/trusted_router/data/provider_models/featherless.json",
+                 "src/trusted_router/catalog.py", "tests/test_featherless.py", "tests/test_shared.py",
+                 "tests/conftest.py", "pytest.ini", "setup.cfg", "conftest.py"):
+        assert covered(path, hard)
+    assert json.loads((directory / "refresh-lifts.json").read_text()) == [
+        "tests/test_deepinfra.py::test_price", "tests/test_featherless.py::test_price",
+        "tests/test_shared.py::test_full",
+    ]
+
+
+@pytest.mark.parametrize("fault", ["partial", "wrong", "invalid", "missing", "no_tests"])
+def test_unproven_lifts_still_force_recomputation(lifted_state: Path, fault: str) -> None:
+    entries = json.loads(lifted_state.read_text())["quarantined"]
+    if fault == "partial":
+        entries.pop()
+    elif fault == "wrong":
+        entries[0]["until"] = "2026-12-12T20:57:01+00:00"
+    elif fault == "invalid":
+        entries.append({})
+    elif fault == "no_tests":
+        entries[0]["tests"] = []
+        (lifted_state.parent / "state.json").write_text(json.dumps({"quarantined": entries}))
+    lifted_state.write_text(json.dumps({"quarantined": entries}))
+    if fault == "missing":
+        lifted_state.unlink()
+    assert module.refresh_inputs() == list(module.QUARANTINE_INPUTS)
+    assert module.checked_inputs() == []
+
+
+@pytest.mark.parametrize("result", ["pass", "failed", "stale", "model_change"])
+def test_carry_replays_the_full_plan_after_model_changes(
+    lifted_state: Path, monkeypatch: pytest.MonkeyPatch, result: str,
+) -> None:
+    plan = lifted_state.parent / "plan.json"
+    tests = module.lift_tests()
+    assert tests
+    plan.write_text(json.dumps(tests))
+    if result == "stale":
+        lifted_state.unlink()
+    checks = []
+
+    def run(cmd: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
+        assert cmd == [sys.executable, str(ROOT / "scripts/update_model_changes.py"), "--check"]
+        assert cwd == ROOT
+        checks.append("model")
+        return subprocess.CompletedProcess(cmd, int(result == "model_change"))
+
+    def replay(ids: list[str]) -> bool:
+        assert ids == tests
+        checks.append("lift")
+        return result == "pass"
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(quarantine, "tests_pass", replay)
+    assert module.main(["--verify-carry", str(plan)]) == (0 if result == "pass" else 1)
+    assert checks == ([] if result == "stale" else ["model"] if result == "model_change" else ["model", "lift"])

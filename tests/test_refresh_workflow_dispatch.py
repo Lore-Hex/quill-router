@@ -332,7 +332,7 @@ def stepped(point: int | str, wall: int | None) -> tuple[int | str, int] | None:
     """A run's wall_step: WALL seconds at POINT, or none."""
     return None if wall is None else (point, wall)
 
-# The wall-clock limit of a wait of hundreds of polls (up to 480). Each poll
+# The wall-clock limit of a wait of hundreds of polls. Each poll
 # runs about a dozen short processes (the step's jq, timeout and git, the
 # fake gh and sleep) and no real sleep: about 15 seconds for 182 polls and
 # 40 for 480 on an idle machine, about 45 for 480 beside three other test
@@ -412,6 +412,7 @@ class PublicationRepo:
         inputs: bool = True,
         checked: bool = True,
         quarantined: bool = False,
+        lifted: bool = False,
         model_changes: str | None = None,
         run_states: list[tuple[str, str | None] | tuple[str, str | None, int]] | None = None,
         status_fault: str | None = None,
@@ -551,10 +552,12 @@ class PublicationRepo:
         inputs_path = self.root / "refresh-inputs.txt"
         listing = list(QUARANTINE_INPUTS) if quarantined else REFRESH_INPUTS
         inputs_path.write_text("".join(f"{spec}\n" for spec in listing) if inputs else "")
+        (self.root / "refresh-lifts.json").write_text(
+            json.dumps(["tests/test_recovered.py::test_prices"] if lifted else []))
         if checked:
-            # Written but empty while a quarantine is in force.
+            paths = ["."] if lifted else ([] if quarantined else CHECKED_INPUTS)
             (self.root / "refresh-checked-inputs.txt").write_text(
-                "" if quarantined else "".join(f"{spec}\n" for spec in CHECKED_INPUTS))
+                "".join(f"{spec}\n" for spec in paths))
         if model_changes is not None:
             # The carried snapshot's model-change check (fake uv): passes (the default) or fails.
             scenario["model_changes"] = model_changes
@@ -579,7 +582,7 @@ class PublicationRepo:
         # polling iterations run verbatim; the fake sleep moves the fake
         # clock on instead of waiting.
         for name in ("spike-summary.txt", "refresh-summary.txt", "commit-msg.txt", "refresh-inputs.txt",
-                     "refresh-checked-inputs.txt"):
+                     "refresh-checked-inputs.txt", "refresh-lifts.json"):
             script = script.replace(
                 f"/tmp/{name}", shlex.quote(str(self.root / name)),  # noqa: S108 -- relocate workflow paths
             )
@@ -667,6 +670,7 @@ def publication_repo(tmp_path: Path, publication_script: str) -> PublicationRepo
     for name in (
         "src/trusted_router/data/openrouter_snapshot.json",
         "src/trusted_router/data/openrouter_reasoning.json",
+        "src/trusted_router/data/featherless_directory.json",
         "src/trusted_router/data/speech_pricing.json",
         "src/trusted_router/data/transcription_pricing.json",
         "src/trusted_router/data/provider_routing_evidence.json",
@@ -680,6 +684,7 @@ def publication_repo(tmp_path: Path, publication_script: str) -> PublicationRepo
         "scripts/pricing/parsers/fixture.py",
         "scripts/pricing/providers/fixture.py",
         "src/trusted_router/money.py",
+        "tests/test_token_exchange_not_found.py",
         "docs/unrelated.md",
     ):
         path = repo.clone / name
@@ -809,6 +814,42 @@ def test_snapshot_waits_for_ci_beyond_45_minutes(publication_repo: PublicationRe
     result = publication_repo.run(run_states=states, wall_seconds=LONG_WAIT_SECONDS)
     assert result.returncode == 0, result.stdout + result.stderr
     assert_ci_completed_before_publication(publication_repo, states)
+
+
+@pytest.mark.parametrize("queued", [1, 3, 4])
+def test_only_observed_queue_polls_extend_the_exact_snapshot_wait(
+    publication_repo: PublicationRepo, queued: int,
+) -> None:
+    # Scale the two counters down together, not the clock or the validation steps.
+    publication_repo.script = publication_repo.script.replace("ci_poll_limit=480", "ci_poll_limit=8").replace(
+        "ci_queue_allowance=240", "ci_queue_allowance=3")
+    states = [("queued", None)] * queued + [("in_progress", None)] * 7 + [("completed", "success")]
+    result = publication_repo.run(run_states=states)
+    if queued <= 3:
+        assert_snapshot_published(publication_repo, result)
+        assert_ci_completed_before_publication(publication_repo, states)
+    else:
+        assert_snapshot_withheld(publication_repo, result)
+        assert len(ci_polls(publication_repo)) == 11
+        assert_cancelled(publication_repo, result)
+
+
+def test_queue_allowance_never_moves_the_refresh_deadline(publication_repo: PublicationRepo) -> None:
+    result = publication_repo.run(run_states=[("queued", None)], started_minutes_ago=209)
+    assert_snapshot_withheld(publication_repo, result)
+    assert "CI did not pass within the refresh's time limit (minute 210)" in result.stdout
+    assert len(ci_polls(publication_repo)) == 4
+    assert_cancelled(publication_repo, result)
+
+
+def test_a_queued_rerun_cannot_refill_the_poll_budget(publication_repo: PublicationRepo) -> None:
+    # One failed poll and the 40 polls required to start a rerun.
+    publication_repo.script = publication_repo.script.replace("ci_poll_limit=480", "ci_poll_limit=41")
+    result = publication_repo.run(run_states=[("completed", "failure", 1), ("queued", None, 2)])
+    assert_snapshot_withheld(publication_repo, result)
+    assert len(reruns(publication_repo)) == 1
+    assert len(ci_polls(publication_repo)) == 41
+    assert_cancelled(publication_repo, result)
 
 
 def test_publication_promotes_only_the_successful_generated_sha(publication_repo: PublicationRepo) -> None:
@@ -1842,7 +1883,8 @@ def test_the_publication_time_limits_fit_the_job_timeout() -> None:
     # The loop runs the poll budget: a search fits it (rerun_time_left), so
     # neither the budget nor the loop's end can cut one off.
     assert script.count("ci_poll_limit=480\n") == 1
-    loop = script.index("for poll in $(seq 1 480); do")
+    assert script.count("ci_queue_allowance=240\n") == 1
+    loop = script.index("for poll in $(seq 1 $(( ci_poll_limit + ci_queue_allowance ))); do")
     checks = [script.index(check, loop) for check in (
         'if [ -n "${ci_rerun_requested_at}" ] && [ "$(since "${ci_rerun_requested_at}")" -ge $(( 10 * 60 )) ]; then',
         'if [ "${poll}" -gt "${ci_poll_limit}" ]; then',
@@ -1874,7 +1916,7 @@ def test_the_publication_time_limits_fit_the_job_timeout() -> None:
     # publication). The last starts before minute 292. At most a fetch and
     # three bounded calls follow: the next round's branch push, a dispatch
     # (the accepted snapshot's, or a recompute) and the branch's deletion.
-    check_bound = re.search(r'timeout -k (\d+) (\d+) \\\n\s+uv run python "\$\{scratch\}/tree/scripts/update_model_changes\.py"',
+    check_bound = re.search(r'timeout -k (\d+) (\d+) \\\n\s+uv run python "\$\{scratch\}/tree/scripts/pricing/refresh_inputs\.py" --verify-carry',
                             code)
     assert check_bound is not None
     check = Fraction(int(check_bound[1]) + int(check_bound[2]), 60)
@@ -2360,10 +2402,9 @@ def test_refresh_inputs_step_feeds_publication() -> None:
     assert steps.index(record) == steps.index(publication) - 1
     assert record["run"].splitlines() == [
         "set -euo pipefail",
-        "uv run python -m scripts.pricing.refresh_inputs > /tmp/refresh-inputs.txt",
+        "uv run python -m scripts.pricing.refresh_inputs --record /tmp",
         "# Renamed into place only once complete: publication reads the file,",
         "# which may be empty, as the list.",
-        "uv run python -m scripts.pricing.refresh_inputs --checked > /tmp/refresh-checked-inputs.partial",
         "mv /tmp/refresh-checked-inputs.partial /tmp/refresh-checked-inputs.txt",
     ]
     # A failed listing falls back to recomputation; it never blocks publication.
@@ -2598,6 +2639,17 @@ def test_refresh_still_requires_billing_proofs_in_exact_snapshot_ci() -> None:
     assert "continue-on-error" not in proof_steps[0]
 
 
+def test_requeued_snapshot_cannot_reconcile_published_coverage(tmp_path: Path) -> None:
+    step = job_scripts()["Reconcile model-discovery coverage issue"]
+    result = subprocess.run(  # noqa: S603 - run the actual workflow step without gh or credentials
+        ["/bin/bash", "-c", step], cwd=tmp_path, text=True, capture_output=True,
+        env={"JOB_STATUS": "success", "COVERAGE_OUTCOME": "success", "VALIDATED": "", "PATH": str(tmp_path)},
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Catalog publication deferred" in result.stdout
+
+
 def test_model_discovery_gap_alerts_without_freezing_safe_provider_updates() -> None:
     workflow = (ROOT / ".github/workflows/refresh-prices.yml").read_text(
         encoding="utf-8"
@@ -2640,6 +2692,7 @@ def test_model_discovery_gap_alerts_without_freezing_safe_provider_updates() -> 
     held_price = workflow.index("- name: Reconcile held-price issue")
     assert workflow.index(final_alert) < held_price < workflow.index(deploy_check)
     alert = workflow[workflow.index(final_alert) : workflow.index(deploy_check)]
+    assert "VALIDATED: ${{ steps.publication.outputs.validated }}" in alert
     assert "COVERAGE_OUTCOME: ${{ steps.coverage_audit.outcome }}" in alert
     assert 'title="[bot] Model discovery coverage gaps"' in alert
     assert "gh issue create" in alert
@@ -3050,7 +3103,7 @@ BLOCK_ACCESS_MERGE = {
 
 def model_change_checks(repo: PublicationRepo) -> list[list[str]]:
     return [event for event in repo.events
-            if event[0] == "uv" and event[-1] == "--check"]
+            if event[0] == "uv" and "--verify-carry" in event]
 
 
 @pytest.mark.parametrize("path, checked", BLOCK_ACCESS_MERGE.items())
@@ -3210,3 +3263,25 @@ def test_while_a_quarantine_is_in_force_only_untestable_paths_are_carried_over(
     else:
         assert_snapshot_withheld(publication_repo, result, rounds=1)
         assert "main gained changes to refresh inputs:" in result.stdout
+
+
+@pytest.mark.parametrize("outcome", ["passes", "fails", "timeout"])
+def test_recovered_providers_require_replay_before_carry(
+    publication_repo: PublicationRepo, outcome: str,
+) -> None:
+    repo = publication_repo
+    result = repo.run(advance_main={"dispatches": 1, "path": "tests/test_token_exchange_not_found.py"},
+                      lifted=True, model_changes=outcome, run_states=SLOW_RUN)
+    moved = (repo.root / "main-moved").read_text().strip()
+    assert moved != repo.base
+    checks = model_change_checks(repo)
+    assert checks and checks[0][-1] == str(repo.root / "refresh-lifts.json")
+    assert not cancels(repo)
+    if outcome == "passes":
+        assert_snapshot_accepted(repo, result)
+        assert_carried_onto(repo, moved)
+        assert repo.events.index(checks[0]) < next(
+            i for i, event in enumerate(repo.events) if event[:2] == ["gh", "api"])
+    else:
+        assert_snapshot_withheld(repo, result, rounds=1)
+        assert "quarantine lift failed verification" in result.stdout

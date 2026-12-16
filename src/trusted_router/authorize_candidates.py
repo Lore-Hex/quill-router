@@ -37,7 +37,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from trusted_router import catalog as model_catalog
-from trusted_router import design_billing
+from trusted_router import design_billing, openai_service_tiers
 from trusted_router.catalog import (
     DECIDE_PATH,
     MODELS,
@@ -62,6 +62,7 @@ from trusted_router.pricing import rampart_charge_microdollars
 from trusted_router.provider_contracts import (
     EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER,
     EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
+    credential_available_from_gateway_region,
     provider_model_available_from_gateway_region,
     provider_model_uses_passthrough_retail_price,
 )
@@ -213,6 +214,10 @@ def plan_route(request: CandidateRequest, settings: Settings, *, region: str) ->
         resolved_region=region,
     )
     route_preferences = normalized.preferences
+    if route_type != "chat.completions" and any(
+        mid.startswith("featherless/") for mid in normalized.model_ids
+    ):
+        raise api_error(400, "Featherless passthrough requires chat completions", ErrorType.MODEL_NOT_SUPPORTED)
     requested_model = MODELS.get(route_model_id) if route_model_id else None
     # Keep the dormant route's legacy behavior until a provider opts in.
     is_rerank = route_type == "rerank" and (
@@ -392,7 +397,9 @@ def resolve_candidates(
     candidates = [
         (candidate_model, candidate_endpoint)
         for candidate_model, candidate_endpoint in admitted
-        if provider_model_available_from_gateway_region(
+        if credential_available_from_gateway_region(
+            candidate_endpoint.provider, candidate_endpoint.usage_type, request.body_region,
+        ) and provider_model_available_from_gateway_region(
             candidate_endpoint.provider,
             candidate_endpoint.model_id,
             # New native adapters need an explicit, upgraded gateway origin;
@@ -700,6 +707,20 @@ def service_tier_endpoint_candidates_or_error(
     return openai_candidates
 
 
+def openai_priority_applies(
+    endpoint: ModelEndpoint,
+    service_tier: str | None,
+    *,
+    at: datetime | str | None,
+    reserve_auto: bool = False,
+) -> bool:
+    return (
+        endpoint.provider == "openai"
+        and (service_tier == "priority" or (service_tier == "auto" and reserve_auto))
+        and openai_service_tiers.openai_priority_pricing(endpoint.model_id, at=at) is not None
+    )
+
+
 def endpoint_cost_microdollars(
     endpoint: ModelEndpoint,
     input_tokens: int,
@@ -720,8 +741,11 @@ def endpoint_cost_microdollars(
     # A reseller may echo its upstream's tier; it does not change the
     # reseller's authorized catalog tariff. Only direct OpenAI routes use
     # OpenAI Priority prices, regardless of the publisher in model_id.
-    if endpoint.provider == "openai" and (
-        service_tier == "priority" or (service_tier == "auto" and reserve_auto)
+    if openai_priority_applies(
+        endpoint,
+        service_tier,
+        at=effective_at,
+        reserve_auto=reserve_auto,
     ):
         return openai_priority_cost_microdollars(
             endpoint.model_id,

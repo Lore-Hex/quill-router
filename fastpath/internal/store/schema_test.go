@@ -78,7 +78,10 @@ func TestSchemaIsAsWritten(t *testing.T) {
 		t.Fatal(err)
 	}
 	sort.Strings(indexes)
-	wantIndexes := "tr_lease_by_id ON tr_lease IN  UNIQUE, tr_lease_by_owner ON tr_lease IN , tr_lease_by_state ON tr_lease IN , " +
+	wantIndexes := "tr_gateway_authorization_by_lease ON tr_gateway_authorization IN  NULL_FILTERED, " +
+		"tr_gateway_authorization_by_zero_reap ON tr_gateway_authorization IN  NULL_FILTERED, " +
+		"tr_lease_by_id ON tr_lease IN  UNIQUE, tr_lease_by_owner ON tr_lease IN , " +
+		"tr_lease_by_retirement ON tr_lease IN , tr_lease_by_state ON tr_lease IN , " +
 		"tr_lease_drain_by_commit ON tr_lease_drain IN tr_lease, " +
 		"tr_lease_staged_by_lease ON tr_lease_staged IN , tr_lease_winners_by_work ON tr_lease_winners IN , " +
 		"tr_reservation_by_authorization ON tr_reservation IN  NULL_FILTERED, tr_reservation_by_expiry ON tr_reservation IN , " +

@@ -295,14 +295,15 @@ func checkEvents(t *testing.T, ev *events, want ...string) {
 // its boot binding, and whether that boot declares the heartbeat at stream
 // open.
 func TestAnAuthorizeGoesToItsShardsOwner(t *testing.T) {
+	e, sealed := envelope(t)
 	for _, k := range []int64{1, 4} {
 		for _, open := range []bool{false, true} {
 			f := newDoor(t, k)
 			shard := pick("request-1", k)
-			f.owners.admitted[shard] = OwnerAdmitted{Status: Admitted, Envelope: "sealed", EndOfLife: start.Add(time.Hour)}
+			f.owners.admitted[shard] = OwnerAdmitted{Status: Admitted, Envelope: sealed, EndOfLife: start.Add(time.Hour)}
 			got := f.door.Authorize(context.Background(), AuthorizeOf{Workspace: "ws-1", Request: "request-1",
 				Estimate: 40, Stream: open, Boot: []byte("boot"), OpenHeartbeat: open})
-			if want := (Authorized{Status: Admitted, Envelope: "sealed", EndOfLife: start.Add(time.Hour)}); got != want {
+			if want := (Authorized{Status: Admitted, Envelope: sealed, EndOfLife: start.Add(time.Hour), Lease: e.Lease}); got != want {
 				t.Fatalf("K=%d: %+v, want %+v", k, got, want)
 			}
 			checkEvents(t, f.ev, fmt.Sprintf("owner %s authorize %d", f.ownerOf(shard), shard))
@@ -331,10 +332,12 @@ func TestAShardWithoutRoomTriesOneOtherShard(t *testing.T) {
 	shard := pick(a.Request, 4)
 	other := (shard + 1) % 4
 
+	_, sealed := envelope(t)
+
 	f := newDoor(t, 4)
 	f.owners.admitted[shard] = OwnerAdmitted{Status: Busy}
-	f.owners.admitted[other] = OwnerAdmitted{Status: Admitted, Envelope: "sealed"}
-	if got := f.door.Authorize(ctx, a); got.Status != Admitted || got.Envelope != "sealed" {
+	f.owners.admitted[other] = OwnerAdmitted{Status: Admitted, Envelope: sealed}
+	if got := f.door.Authorize(ctx, a); got.Status != Admitted || got.Envelope != sealed {
 		t.Fatalf("the other shard's owner admitted it: %+v", got)
 	}
 	checkEvents(t, f.ev, fmt.Sprintf("owner %s authorize %d", f.ownerOf(shard), shard),
@@ -352,7 +355,7 @@ func TestAShardWithoutRoomTriesOneOtherShard(t *testing.T) {
 
 	f = newDoor(t, 4)
 	f.owners.unreachable[f.ownerOf(shard)] = true
-	f.owners.admitted[other] = OwnerAdmitted{Status: Admitted, Envelope: "sealed"}
+	f.owners.admitted[other] = OwnerAdmitted{Status: Admitted, Envelope: sealed}
 	if f.ownerOf(shard) == f.ownerOf(other) {
 		t.Fatal("the test needs the two shards at different owners")
 	}
@@ -377,7 +380,7 @@ func TestAShardWithoutRoomTriesOneOtherShard(t *testing.T) {
 		} else {
 			d.owners.unreachable[d.ownerOf(shard)] = true
 		}
-		d.owners.admitted[other] = OwnerAdmitted{Status: Admitted, Envelope: "sealed"}
+		d.owners.admitted[other] = OwnerAdmitted{Status: Admitted, Envelope: sealed}
 		if got := d.door.Authorize(ctx, declared); got.Status != Admitted {
 			t.Fatalf("a declared request at the other shard, the first reached %v: %+v", reached, got)
 		}
@@ -662,7 +665,8 @@ func TestAWorkspaceNotEnabledIsOff(t *testing.T) {
 	ctx := context.Background()
 	f := newDoor(t, 1)
 	f.door.cfg.Enabled = func(ws string) bool { return ws == "ws-1" }
-	f.owners.admitted[pick("request-1", 1)] = OwnerAdmitted{Status: Admitted, Envelope: "sealed",
+	_, sealed := envelope(t)
+	f.owners.admitted[pick("request-1", 1)] = OwnerAdmitted{Status: Admitted, Envelope: sealed,
 		EndOfLife: start.Add(time.Hour)}
 	off := f.door.Authorize(ctx, AuthorizeOf{Workspace: "ws-2", Request: "request-1", Estimate: 40, Boot: []byte("boot")})
 	if off != (Authorized{Status: Off}) {
@@ -780,5 +784,96 @@ func TestAnAcceptedKeyIsAWholeKey(t *testing.T) {
 	cfg.Accept = [][]byte{rotated}
 	if _, err := New(cfg); err != nil {
 		t.Fatalf("a whole accepted key: %v", err)
+	}
+}
+
+// TestAuthorizeReturnsLeaseFromEnvelope verifies that FrontDoor.Authorize
+// returns the lease id carried inside the owner's sealed envelope (sealed
+// with either the primary key or an accepted rotated key), omits Lease for
+// non-admitted statuses, and answers Failed (never Admitted without a lease,
+// counted under Failures.AdmitEnvelope) when OpenWith fails.
+//
+// This replaces the earlier expectation that an unopenable envelope answered
+// Admitted with an empty Lease: an upgraded front door must never emit an
+// unguarded admission whose envelope it cannot open, or Python would write a
+// NULL lease_id row after every writer upgraded and defeat section 4.1's
+// backfill guarantee.
+func TestAuthorizeReturnsLeaseFromEnvelope(t *testing.T) {
+	ctx := context.Background()
+	leaseID := store.NewLeaseID()
+	sealedPrimary, err := Seal(key, Envelope{
+		Auth: "gwa-1", Workspace: "ws-1", Lease: leaseID, Owner: "node-a",
+		Estimate: 40, EndOfLife: start.Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newDoor(t, 1)
+	f.owners.admitted[0] = OwnerAdmitted{Status: Admitted, Envelope: sealedPrimary, EndOfLife: start.Add(time.Hour)}
+	got := f.door.Authorize(ctx, AuthorizeOf{Workspace: "ws-1", Request: "req-1", Estimate: 40, Boot: []byte("boot")})
+	if got.Status != Admitted || got.Lease != leaseID {
+		t.Fatalf("primary key envelope: %+v, want lease %q", got, leaseID)
+	}
+
+	// Accepted rotated key: an owner still sealing with the previous key
+	// still populates Lease in the front door's answer.
+	sealedRotated, err := Seal(rotated, Envelope{
+		Auth: "gwa-2", Workspace: "ws-1", Lease: leaseID, Owner: "node-a",
+		Estimate: 40, EndOfLife: start.Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := f.door.cfg
+	cfg.Accept = [][]byte{rotated}
+	rotDoor, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.owners.admitted[0] = OwnerAdmitted{Status: Admitted, Envelope: sealedRotated, EndOfLife: start.Add(time.Hour)}
+	got = rotDoor.Authorize(ctx, AuthorizeOf{Workspace: "ws-1", Request: "req-2", Estimate: 40, Boot: []byte("boot")})
+	if got.Status != Admitted || got.Lease != leaseID {
+		t.Fatalf("accepted rotated key envelope: %+v, want lease %q", got, leaseID)
+	}
+
+	// Unopenable envelope (corrupt string or unknown key) answers Failed,
+	// never Admitted without a lease, and counts under Failures.AdmitEnvelope.
+	unknownKey := bytes.Repeat([]byte{13}, MinKeySize)
+	sealedUnknown, err := Seal(unknownKey, Envelope{
+		Auth: "gwa-3", Workspace: "ws-1", Lease: leaseID, Owner: "node-a",
+		Estimate: 40, EndOfLife: start.Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []struct {
+		name string
+		env  string
+	}{
+		{"corrupt", "not-an-envelope"},
+		{"unknown key", sealedUnknown},
+	} {
+		sharded := newDoor(t, 4)
+		shard := pick("req-3", 4)
+		other := (shard + 1) % 4
+		sharded.owners.admitted[shard] = OwnerAdmitted{Status: Admitted, Envelope: bad.env, EndOfLife: start.Add(time.Hour)}
+		sharded.owners.admitted[other] = OwnerAdmitted{Status: Admitted, Envelope: sealedPrimary, EndOfLife: start.Add(time.Hour)}
+		got = sharded.door.Authorize(ctx, AuthorizeOf{Workspace: "ws-1", Request: "req-3", Estimate: 40, Boot: []byte("boot")})
+		if got != (Authorized{Status: Failed}) {
+			t.Fatalf("%s envelope: %+v, want Failed with empty envelope and lease", bad.name, got)
+		}
+		if tl := sharded.door.TakeTally(); tl.Failed.AdmitEnvelope != 1 {
+			t.Fatalf("%s envelope tally: %+v, want AdmitEnvelope=1", bad.name, tl)
+		}
+		if n := len(sharded.owners.authorizes); n != 1 {
+			t.Fatalf("%s envelope asked %d owners, want 1", bad.name, n)
+		}
+	}
+
+	// Non-admitted status carries no lease id.
+	f.owners.admitted[0] = OwnerAdmitted{Status: Busy}
+	got = f.door.Authorize(ctx, AuthorizeOf{Workspace: "ws-1", Request: "req-4", Estimate: 40, Boot: []byte("boot")})
+	if got.Status != Busy || got.Lease != "" {
+		t.Fatalf("busy status: %+v, want empty lease", got)
 	}
 }

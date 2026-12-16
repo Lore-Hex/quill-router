@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/owner"
@@ -599,16 +600,20 @@ func TestDirectStartsNothingPastTheWait(t *testing.T) {
 	}
 }
 
-// TestDirectCopiesWhatItHandsTheOwner: a heartbeat's hash and basis and a
-// terminal's digest that the caller reuses once Direct has given up on the
-// owner reach the owner's records as the call stated them.
+// TestDirectCopiesWhatItHandsTheOwner: a heartbeat's hash, basis and counts and
+// a terminal's digest that the caller reuses once Direct has given up on the
+// owner reach the owner's records as the call stated them. The wait runs out on
+// synctest's clock.
 func TestDirectCopiesWhatItHandsTheOwner(t *testing.T) {
-	f := newLocal(t)
-	d := Direct{"node-a": f.local}
-	_, e := f.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 40, Stream: true, Boot: []byte("boot")})
-	last := func(kind record.Kind) record.Record {
-		t.Helper()
-		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newLocalWith(t, func(c *owner.Config) { c.RecordFullHeartbeat = true })
+		d := Direct{"node-a": f.local}
+		_, e := f.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 40, Stream: true, Boot: []byte("boot")})
+		// last waits for the owner to finish, its record's acknowledgement
+		// included, so that nothing holds its locks when the clock is held again.
+		last := func(kind record.Kind) record.Record {
+			t.Helper()
+			synctest.Wait()
 			f.log.mu.Lock()
 			records := slices.Clone(f.log.records[e.Lease])
 			f.log.mu.Unlock()
@@ -617,45 +622,47 @@ func TestDirectCopiesWhatItHandsTheOwner(t *testing.T) {
 					return r
 				}
 			}
+			t.Fatalf("no %s record", kind)
+			return record.Record{}
 		}
-		t.Fatalf("no %s record", kind)
-		return record.Record{}
-	}
-	call := func(f func(context.Context) error) {
-		t.Helper()
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-		defer cancel()
-		if err := f(ctx); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("a call held past its wait: %v", err)
+		call := func(f func(context.Context) error) {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if err := f(ctx); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("a call held past its wait: %v", err)
+			}
 		}
-	}
 
-	h, basis := hash("h1"), []byte("terms")
-	release := f.clock.hold()
-	call(func(ctx context.Context) error {
-		_, err := d.Heartbeat(ctx, "node-a", OwnerHeartbeat{Lease: e.Lease, Auth: e.Auth, GatewaySeq: 1, Hash: h,
-			Usage: 1, Running: 1, Basis: basis})
-		return err
-	})
-	copy(h, bytes.Repeat([]byte("x"), len(h)))
-	copy(basis, "XXXXX")
-	release()
-	if r := last(record.Heartbeat); !bytes.Equal(r.Snapshot.Hash, hash("h1")) || string(r.Basis) != "terms" {
-		t.Fatalf("the heartbeat's record: hash %x, basis %q", r.Snapshot.Hash, r.Basis)
-	}
+		h, basis, counts := hash("h1"), []byte("terms"), sampleCounts()
+		release := f.clock.hold()
+		call(func(ctx context.Context) error {
+			_, err := d.Heartbeat(ctx, "node-a", OwnerHeartbeat{Lease: e.Lease, Auth: e.Auth, GatewaySeq: 1, Hash: h,
+				Usage: 1, Running: 1, Basis: basis, Counts: &counts, Endpoint: "ep-1"})
+			return err
+		})
+		copy(h, bytes.Repeat([]byte("x"), len(h)))
+		copy(basis, "XXXXX")
+		counts.InputTokens++
+		release()
+		if r := last(record.Heartbeat); !bytes.Equal(r.Snapshot.Hash, hash("h1")) || string(r.Basis) != "terms" ||
+			r.Snapshot.Counts == nil || *r.Snapshot.Counts != sampleCounts() {
+			t.Fatalf("the heartbeat's record: hash %x, basis %q, counts %v", r.Snapshot.Hash, r.Basis, r.Snapshot.Counts)
+		}
 
-	digest := hash("full")
-	release = f.clock.hold()
-	call(func(ctx context.Context) error {
-		_, err := d.Terminal(ctx, "node-a", OwnerTerminal{Lease: e.Lease, Auth: e.Auth, Kind: record.Settle,
-			Charge: 3, Digest: digest})
-		return err
+		digest := hash("full")
+		release = f.clock.hold()
+		call(func(ctx context.Context) error {
+			_, err := d.Terminal(ctx, "node-a", OwnerTerminal{Lease: e.Lease, Auth: e.Auth, Kind: record.Settle,
+				Charge: 3, Digest: digest})
+			return err
+		})
+		copy(digest, bytes.Repeat([]byte("y"), len(digest)))
+		release()
+		if r := last(record.Settle); !bytes.Equal(r.Digest, hash("full")) {
+			t.Fatalf("the settle's record: digest %x", r.Digest)
+		}
 	})
-	copy(digest, bytes.Repeat([]byte("y"), len(digest)))
-	release()
-	if r := last(record.Settle); !bytes.Equal(r.Digest, hash("full")) {
-		t.Fatalf("the settle's record: digest %x", r.Digest)
-	}
 }
 
 // everyWorkspace is a switch that has every workspace enabled, for the tests

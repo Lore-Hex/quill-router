@@ -1,6 +1,7 @@
 {% extends "public/_base.html" %}
+{% from "public/_optional_link.html" import optional_link %}
 {% from "public/_provider_identity.html" import provider_identity %}
-{% macro percent(value) %}{% if value is not none %}{{ '%.2f'|format(value * 100) }}%{% else %}Not measured{% endif %}{% endmacro %}
+{% macro percent(value) %}{% if value is number %}{{ '%.2f'|format(value * 100) }}%{% else %}Not measured{% endif %}{% endmacro %}
 
 {% block head_extra %}<link rel="stylesheet" href="/static/leaderboard.css?v={{ static_version|default('local') }}">{% endblock %}
 {% block body_scripts %}<script src="/static/leaderboard.js?v={{ static_version|default('local') }}" defer></script>{% endblock %}
@@ -18,7 +19,7 @@
 <section class="lb-hero" aria-labelledby="choose-llm-performance">
   <h2 id="choose-llm-performance">How to choose an LLM API by speed and reliability</h2>
   <p>For interactive chat, compare <strong>time to first token (TTFT)</strong>: lower values mean the response starts sooner. For long answers, compare <strong>effective throughput</strong> in tokens per second. For production traffic, inspect <strong>completion rate, provider availability and sample counts</strong> together; a fast result from a small sample is limited evidence.</p>
-  <p>Use the model rows below to open each model's performance page and compare providers serving the same model. Different model mixes, workloads and measurement windows can change the ranking. Start with <a href="/models/abliteration/abliterated-model-large-flash/performance">Abliterated Large Flash performance</a> or <a href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored/performance">uncensored DeepSeek performance</a>, then evaluate your own workload.</p>
+  <p>Use the model rows below to open each model's performance page and compare providers serving the same model. Different model mixes, workloads and measurement windows can change the ranking. Start with {{ optional_link(performance_hrefs.get("abliteration/abliterated-model-large-flash"), "Abliterated Large Flash performance") }} or {{ optional_link(performance_hrefs.get("dealignai/deepseek-v4.1-flash-1017-uncensored"), "uncensored DeepSeek performance") }}, then evaluate your own workload.</p>
 </section>
 <section class="lb-explorer" data-leaderboard>
   <div class="lb-overview">
@@ -71,16 +72,16 @@
           data-qualified="{{ 'yes' if row.rank_eligible else 'no' }}" data-config="{{ row.excluded_count }}">
           <td class="lb-rank">{{ row.rank if row.rank is not none else '—' }}</td>
           <td class="lb-identity">
-            {% if kind == 'models' %}<a class="lb-model" href="/models/{{ row.model }}/performance">{{ row.model }}</a>{% endif %}
-            {{ provider_identity(row.provider, row.provider, "/providers/" ~ row.provider) }}
+            {% if kind == 'models' %}<span class="lb-model">{{ optional_link(performance_hrefs.get(row.model), row.model) }}</span>{% endif %}
+            {{ provider_identity(row.provider, row.provider, "/providers/" ~ provider_page_slug(row.provider)) }}
             {% if kind == 'providers' %}<small>{{ row.model_count }} models</small>{% endif %}
             {% if not row.rank_eligible %}<span class="lb-badge" title="Not enough measurements in this window to assign a rank. This does not disable routing.">Limited evidence</span>{% endif %}
             {% if row.excluded_count %}<span class="lb-badge lb-warning">{{ row.excluded_count }} excluded</span>{% endif %}
           </td>
           <td data-label="Completion">{{ percent(row.completion_rate) }}</td>
           <td data-label="p50 TTFT">{% if row.p50_ttft_ms is not none %}{{ row.p50_ttft_ms }} ms{% else %}Not measured{% endif %}</td>
-          <td data-label="Effective throughput">{% if row.p50_tokens_per_second is not none and row.throughput_sample_count %}{{ '%.0f'|format(row.p50_tokens_per_second) }} tok/s{% else %}Not measured{% endif %}
-            <small>{{ row.throughput_sample_count }} samples{% if row.throughput_sample_count < 3 %}, limited evidence{% endif %}</small></td>
+          <td data-label="Effective throughput">{% if row.p50_tokens_per_second is number and row.throughput_sample_count %}{{ '%.0f'|format(row.p50_tokens_per_second) }} tok/s{% else %}Not measured{% endif %}
+            <small>{{ row.throughput_sample_count }} samples{% if row.throughput_sample_count|default(0) < 3 %}, limited evidence{% endif %}</small></td>
           <td data-label="Availability samples">{{ row.sample_count }}<small>{{ row.ttft_sample_count }} with TTFT</small></td>
           <td class="lb-detail-cell"><details class="lb-details"><summary aria-label="Measurements for {{ row.model|default(row.provider) }}">More</summary>
             <dl>
@@ -88,9 +89,9 @@
               <dt>Within deadline</dt><dd>{{ percent(row.availability_within_deadline) }}</dd>
               <dt>Capacity accepted</dt><dd>{{ percent(row.capacity_acceptance_rate) }}</dd>
               <dt>p95 TTFT</dt><dd>{% if row.p95_ttft_ms is not none %}{{ row.p95_ttft_ms }} ms{% else %}Not measured{% endif %}</dd>
-              <dt>Failure owner</dt><dd>{% for owner, count in row.failure_owners.items() %}{{ owner }}: {{ count }}{% if not loop.last %}, {% endif %}{% else %}None{% endfor %}</dd>
-              <dt>Errors</dt><dd>{% for error, count in row.errors.items() %}{{ error }}: {{ count }}{% if not loop.last %}, {% endif %}{% else %}None{% endfor %}</dd>
-              <dt>Excluded from provider availability</dt><dd>{% for reason, count in row.excluded_reasons.items() %}{{ reason }}: {{ count }}{% if not loop.last %}, {% endif %}{% else %}None{% endfor %}</dd>
+              <dt>Failure owner</dt><dd>{% for owner, count in (row.failure_owners|default({})).items() %}{{ owner }}: {{ count }}{% if not loop.last %}, {% endif %}{% else %}None{% endfor %}</dd>
+              <dt>Errors</dt><dd>{% for error, count in (row.errors|default({})).items() %}{{ error }}: {{ count }}{% if not loop.last %}, {% endif %}{% else %}None{% endfor %}</dd>
+              <dt>Excluded from provider availability</dt><dd>{% for reason, count in (row.excluded_reasons|default({})).items() %}{{ reason }}: {{ count }}{% if not loop.last %}, {% endif %}{% else %}None{% endfor %}</dd>
               {% if kind == 'models' %}<dt>Last seen</dt><dd>{{ row.last_seen }}</dd>{% endif %}
             </dl>
           </details></td>

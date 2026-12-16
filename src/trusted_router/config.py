@@ -1071,6 +1071,11 @@ class Settings(BaseSettings):
     observer_internal_token: str | None = None
     stripe_webhook_secret: str | None = None
     stripe_secret_key: str | None = None
+    # Checkout A/B test disabling Stripe Link on dynamic-payment-method sessions
+    # via a Stripe PaymentMethodConfiguration ID. Empty ID or 0% leaves checkout
+    # behavior unchanged.
+    stripe_no_link_payment_method_configuration: str = ""
+    stripe_no_link_test_percent: int = 0
     # Standard US Stripe processing schedules. These are grossed up against
     # the complete charge so the requested credit principal remains intact.
     # They are explicit config because negotiated Stripe pricing can differ.
@@ -1659,6 +1664,12 @@ class Settings(BaseSettings):
     # node reads the policy member (docs/runbooks/fastpath-streams.md), since
     # a node from before refuses the whole policy.
     fastpath_stream_ceiling: bool = False
+    # A leased stream's heartbeat also tells the lease's owner the request's
+    # token counts so far and the endpoint serving it. Off until every node
+    # runs the release that keeps them and gives them back with a reap
+    # (docs/runbooks/fastpath-deploy.md). The one before it takes them and
+    # drops them, and any older one refuses the heartbeat.
+    fastpath_heartbeat_fields: bool = False
     # The front door answers an admitted authorize in a few milliseconds, and
     # any call within 1.2 s however slow its owner and peer are (its
     # AnswerWithin), which this budget, the connection's 0.25 s included,
@@ -2063,6 +2074,16 @@ class Settings(BaseSettings):
         if mode not in {"off", "observe", "act"}:
             raise ValueError("TR_REMEDIATOR_MODE must be one of: off, observe, act")
         return mode
+
+    @field_validator("stripe_no_link_payment_method_configuration")
+    @classmethod
+    def strip_stripe_no_link_payment_method_configuration(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("stripe_no_link_test_percent")
+    @classmethod
+    def clamp_stripe_no_link_test_percent(cls, value: int) -> int:
+        return max(0, min(100, value))
 
     @model_validator(mode="after")
     def turnstile_enforce_has_keys(self) -> Settings:

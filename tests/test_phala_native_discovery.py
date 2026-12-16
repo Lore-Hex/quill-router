@@ -11,8 +11,17 @@ import pytest
 
 from scripts import check_price_coverage
 from scripts.pricing.providers import phala
+from tests.pinned_manifests import build_manifest_rows
+from trusted_router.provider_contracts import provider_route_reviewed_hold
 
 CATALOG_URL = "https://inference.phala.com/v1/models"
+EMBEDDINGS_URL = "https://inference.phala.com/v1/embeddings/models"
+EMBEDDING = {
+    "id": "qwen/qwen3-embedding-8b", "is_tee": True, "providers": ["phala"],
+    "input_modalities": ["text", "embeddings"], "output_modalities": ["embeddings"],
+    "supported_endpoints": ["/v1/embeddings"], "context_length": 32768,
+    "pricing": {"prompt": "0.00000001", "completion": "0"},
+}
 MODEL_ID = "z-ai/glm-5.3"
 CATALOG = {
     "data": [
@@ -43,13 +52,16 @@ def mock_catalog(
     payload: Any = CATALOG,
     status: int = 200,
     headers: dict[str, str] | None = None,
+    embedding: Any = EMBEDDING,
 ) -> list[httpx.Request]:
     requests: list[httpx.Request] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        assert str(request.url) == CATALOG_URL
         assert "authorization" not in request.headers
+        if str(request.url) == EMBEDDINGS_URL:
+            return httpx.Response(200, json={"data": [embedding, {"id": "unreviewed"}]})
+        assert str(request.url) == CATALOG_URL
         return httpx.Response(status, content=json.dumps(payload), headers=headers)
 
     monkeypatch.setattr(
@@ -67,7 +79,9 @@ def test_phala_first_party_catalog_preserves_prices_and_route_posture(
     monkeypatch.setenv("PHALA_API_KEY", "unused-test-secret")
     requests = mock_catalog(monkeypatch)
     result = phala.fetch()
-    assert len(requests) == 1
+    assert [str(r.url) for r in requests] == [CATALOG_URL, EMBEDDINGS_URL]
+    assert result.prices[phala.PHALA_QWEN_EMBED] == phala.ModelPrice(10_000, 0)
+    assert "unreviewed" not in result.prices
     assert result.fetched_url == CATALOG_URL
     tier = result.prices[MODEL_ID].tiers[0]
     assert tier.prompt_micro_per_m == 1_400_000
@@ -84,7 +98,55 @@ def test_phala_first_party_catalog_preserves_prices_and_route_posture(
     phala.write_provider_manifest(result)
     manifest = json.loads(manifest_path.read_text())
     assert manifest["source"] == CATALOG_URL
-    assert manifest["models"][0]["cached_input_token_price_per_m"] == 260_000
+    by_id = {r["id"]: r for r in manifest["models"]}
+    assert by_id[MODEL_ID]["cached_input_token_price_per_m"] == 260_000
+    assert by_id[phala.PHALA_QWEN_EMBED]["endpoints"] == ["embeddings"]
+
+
+def test_discovered_glm_ids_need_reviewed_gateway_dispatch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    # The GLM family is auto-priced, but the enclave accepts exact native IDs only.
+    native_ids = {
+        "z-ai/glm-flash-latest": "z-ai/glm-flash-latest",
+        "z-ai/glm-uncensored-latest": "phala/glm-uncensored-latest",
+        "z-ai/glm-9.9": "phala/glm-9.9",
+        "z-ai/glm-5.2": "z-ai/glm-5.2",
+    }
+    mock_catalog(monkeypatch, payload={"data": [
+        {**CATALOG["data"][0], "id": native_id} for native_id in native_ids.values()
+    ]})
+    result = phala.fetch()
+    assert native_ids.keys() <= result.prices.keys()
+    manifest = tmp_path / "phala.json"
+    manifest.write_text(json.dumps({"provider": "phala", "models": []}))
+    monkeypatch.setattr(phala, "MANIFEST_PATH", manifest)
+    phala.write_provider_manifest(result)
+    rows = json.loads(manifest.read_text())["models"]
+    assert native_ids.items() <= {(row["id"], row["upstream_id"]) for row in rows}
+    _, endpoints = build_manifest_rows(monkeypatch, tmp_path, "phala", rows)
+    assert {(e.model_id, e.usage_type) for e in endpoints.values()} == {
+        ("z-ai/glm-5.2", "Credits"), ("z-ai/glm-5.2", "BYOK"),
+        (phala.PHALA_QWEN_EMBED, "Credits"),
+    }
+
+
+def test_phala_glm_dispatch_is_specific_to_both_ids_and_the_provider() -> None:
+    assert provider_route_reviewed_hold("phala", "z-ai/glm-5.2", "phala/glm-uncensored-latest")
+    assert provider_route_reviewed_hold("phala", "z-ai/glm-flash-latest", "z-ai/glm-5.2")
+    assert not provider_route_reviewed_hold("phala", "z-ai/glm-4.7", "phala/glm-4.7")
+    assert not provider_route_reviewed_hold("other-host", "z-ai/glm-flash-latest")
+
+
+@pytest.mark.parametrize("change", [
+    {"is_tee": False}, {"providers": ["other"]}, {"output_modalities": ["text"]},
+    {"pricing": {}}, {"pricing": {"prompt": "0.00000001", "completion": "0.1"}},
+])
+def test_phala_refuses_embedding_contract_drift(monkeypatch: pytest.MonkeyPatch, change: dict[str, Any]) -> None:
+    mock_catalog(monkeypatch, embedding={**EMBEDDING, **change})
+    with pytest.raises(RuntimeError, match="phala: .*embedding"):
+        phala.fetch()
+    assert phala._DISCOVERED_MANIFEST_ROWS == {}
 
 
 @pytest.mark.parametrize("status", [301, 302, 307, 308, 401, 429, 500, 503])

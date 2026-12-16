@@ -497,11 +497,12 @@ func TestTheCapCheckDecidesACappedKey(t *testing.T) {
 			continue
 		}
 		// Answered: the lease holds the reservation, the rows are the
-		// uncapped key's, and the read is one of the 200's two Spanner calls.
+		// uncapped key's, and the read is one of the 200's three Spanner calls
+		// (cap read, lease read, commit).
 		inserted := h.rows.inserted()
 		if rec.Code != http.StatusOK || len(admits) != 1 || counts.Answered != 1 || len(inserted) != 1 ||
 			admits[0].Estimate != hold || inserted[0].Reservation.KeyHash != c.Facts.Key.Hash ||
-			!bytes.Contains(rec.Body.Bytes(), []byte(`"spanner_rpcs":2,`)) {
+			!bytes.Contains(rec.Body.Bytes(), []byte(`"spanner_rpcs":3,`)) {
 			t.Errorf("%s: %d, %d admits, passed %v: %s", v.name, rec.Code, len(admits), counts.Passed, rec.Body.Bytes())
 		}
 	}
@@ -688,7 +689,7 @@ func TestACapAndWindowsAreCheckedOnOneRead(t *testing.T) {
 			}
 			continue
 		}
-		if rec.Code != http.StatusOK || len(admits) != 1 || !bytes.Contains(rec.Body.Bytes(), []byte(`"spanner_rpcs":2,`)) {
+		if rec.Code != http.StatusOK || len(admits) != 1 || !bytes.Contains(rec.Body.Bytes(), []byte(`"spanner_rpcs":3,`)) {
 			t.Errorf("%s: %d, %d admits, passed %v", v.name, rec.Code, len(admits), counts.Passed)
 		}
 	}
@@ -1115,6 +1116,21 @@ func TestTheShadowCountsACappedKeysComparisonsApart(t *testing.T) {
 	}
 	if r := compareCapped(fullResult{class: ClassAgreeFull}, shadow, ok, admit); !slices.Contains(r.caps, "admit.answered") {
 		t.Errorf("a check that admits, answered: %v", r.caps)
+	}
+	// The narrowed in-flight gate's 429 is classed as the first message is
+	// and never reaches Python's cap check; an unknown 429 rate_limited
+	// message stays a paging would-admit.
+	busyKeyReserve := pyAnswer{status: http.StatusTooManyRequests,
+		body: errorBody(http.StatusTooManyRequests, inFlightRefusal, inFlightReserveMessage)}
+	if r := sh.safeCompareCapped(shadow, busyKeyReserve, nil, admit, ""); r.class != ClassInFlightUnchecked+"."+inFlightNotDecided ||
+		!r.softCap || r.capRace != nil || slices.Contains(r.caps, "admit.answered") {
+		t.Errorf("narrowed in-flight gate 429 on a capped key: %+v", r)
+	}
+	unknownRateLimited := pyAnswer{status: http.StatusTooManyRequests,
+		body: errorBody(http.StatusTooManyRequests, inFlightRefusal, "Too many concurrent writes for this API key")}
+	if r := sh.safeCompareCapped(shadow, unknownRateLimited, nil, admit, ""); r.class != ClassWouldAdmit+".429."+inFlightRefusal ||
+		!r.softCap {
+		t.Errorf("unknown rate_limited 429 on a capped key: %+v", r)
 	}
 	// The would-admits page (four of a capped key's, one of the control's)
 	// and so does the unconfirmed cap race; the checks that admitted carry

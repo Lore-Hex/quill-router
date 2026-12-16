@@ -6,6 +6,10 @@ import os
 from dataclasses import replace
 
 from trusted_router.catalog_data import Model, ModelEndpoint
+from trusted_router.gateway_confidential_routes import (
+    confidential_ai_managed_endpoint,
+    phala_managed_embedding,
+)
 from trusted_router.image_generation import (
     ALIBABA_IMAGES,
     GOOGLE_SQUARE_IMAGES,
@@ -14,19 +18,25 @@ from trusted_router.image_generation import (
     XAI_IMAGINE_2,
 )
 from trusted_router.provider_contracts import (
+    ATLAS_IMAGES,
     BEDROCK_RUNTIME_PROFILES,
     COHERE_COMMAND_NATIVE,
     DEEPINFRA_ADDITIONAL_AUDIO,
-    DREX_DECISIONS,
+    DEEPINFRA_RERANK_ADDITIONS,
+    DEEPINFRA_TTS_NATIVE,
+    DEEPINFRA_VOXTRAL_NATIVE,
+    FAL_SQUARE_IMAGES,
     GCP_METERED_ASR_ROUTES,
     GCP_NATIVE_SPEECH,
     MINIMAX_SPEECH_28,
     MISTRAL_TYPED_MODELS,
     OPENAI_IMAGE_26,
+    PHALA_QWEN_EMBED,
     QCP_1044_GCP_ROUTES,
     QCP_1066_ASR_ROUTES,
     SYSTEM_ONE_ROUTES,
     TINFOIL_INKLING_SMALL,
+    credential_available_from_gateway_region,
     maple_managed_endpoint,
     provider_model_available_from_gateway_region,
 )
@@ -67,7 +77,11 @@ def unavailable_gateway_routes() -> frozenset[tuple[str, str]]:
     })
 
 
-_QUALIFIED_IMAGE_ORIGINS = {
+_QUALIFIED_NATIVE_ORIGINS = {
+    **{("fal", mid): spec[0] for mid, spec in FAL_SQUARE_IMAGES.items()},
+    **{("deepinfra", mid): native for mid, native in DEEPINFRA_RERANK_ADDITIONS.items()},
+    **{("deepinfra", mid): native for mid, native in DEEPINFRA_TTS_NATIVE.items()},
+    ("deepinfra", DEEPINFRA_VOXTRAL_NATIVE.lower()): DEEPINFRA_VOXTRAL_NATIVE,
     ("krea", "krea/krea-2-large"): "krea/krea-2/large",
     ("krea", "krea/krea-2-medium-turbo"): "krea/krea-2/medium-turbo",
     ("recraft", "recraft/recraft-v4.1-flash-v2"): "recraftv4_1_flash_v2",
@@ -78,13 +92,14 @@ _QUALIFIED_IMAGE_ORIGINS = {
 
 
 def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: str) -> bool:
+    if endpoint.model_id in ATLAS_IMAGES and (
+        endpoint.provider != "atlas-cloud" or endpoint.usage_type != "Credits"
+        or endpoint.upstream_id != ATLAS_IMAGES[endpoint.model_id]
+    ):
+        return False
     if endpoint.model_id in SYSTEM_ONE_ROUTES and (
         endpoint.usage_type != "Credits"
         or (endpoint.provider, endpoint.upstream_id) != SYSTEM_ONE_ROUTES[endpoint.model_id]
-    ):
-        return False
-    if endpoint.model_id in DREX_DECISIONS and (
-        endpoint.provider != "deepinfra" or endpoint.usage_type != "Credits" or endpoint.upstream_id != endpoint.model_id
     ):
         return False
     if endpoint.model_id in GCP_NATIVE_SPEECH and (
@@ -117,7 +132,7 @@ def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: st
     if endpoint.provider == "alibaba" and endpoint.model_id in ALIBABA_IMAGES:
         if endpoint.usage_type != "Credits" or endpoint.upstream_id != ALIBABA_IMAGES[endpoint.model_id][0]:
             return False
-    native = _QUALIFIED_IMAGE_ORIGINS.get((endpoint.provider, endpoint.model_id))
+    native = _QUALIFIED_NATIVE_ORIGINS.get((endpoint.provider, endpoint.model_id))
     if native is not None and (endpoint.usage_type != "Credits" or endpoint.upstream_id != native):
         return False
     if endpoint.provider == "cohere" and endpoint.model_id.removeprefix("cohere/") in COHERE_COMMAND_NATIVE:
@@ -125,6 +140,10 @@ def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: st
             return False
     if (endpoint.provider == "tinfoil" and endpoint.model_id == TINFOIL_INKLING_SMALL
             and (endpoint.usage_type != "Credits" or endpoint.upstream_id != "inkling-2-small")):
+        return False
+    if endpoint.provider == "confidential-ai" and not confidential_ai_managed_endpoint(endpoint):
+        return False
+    if (endpoint.provider, endpoint.model_id) == ("phala", PHALA_QWEN_EMBED) and not phala_managed_embedding(endpoint):
         return False
     if endpoint.provider == "maple" and not maple_managed_endpoint(
         endpoint.model_id, endpoint.upstream_id, endpoint.usage_type,
@@ -143,9 +162,11 @@ def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: st
         ("us-central1", "us-east4", "europe-west4", "us-west1")
         if region == "southamerica-east1" else (region,)
     )
-    return any(provider_model_available_from_gateway_region(
-        endpoint.provider, endpoint.model_id, gateway_region,
-    ) for gateway_region in gateway_regions)
+    return any(
+        credential_available_from_gateway_region(endpoint.provider, endpoint.usage_type, gateway_region)
+        and provider_model_available_from_gateway_region(endpoint.provider, endpoint.model_id, gateway_region)
+        for gateway_region in gateway_regions
+    )
 
 
 def apply_gateway_admission_holds(
@@ -173,10 +194,12 @@ def apply_gateway_admission_holds(
         deepinfra_audio = endpoint.provider == "deepinfra" and endpoint.model_id in DEEPINFRA_ADDITIONAL_AUDIO
         xai_image = route == ("grok", XAI_IMAGINE_2)
         runtime_unavailable = (
-            (endpoint.provider == "maple" or bedrock_runtime or google_decision or tinfoil_inkling or xai_image
+            (endpoint.provider in {"maple", "confidential-ai", "friendli"} or bedrock_runtime or google_decision
+             or tinfoil_inkling or xai_image or route == ("phala", PHALA_QWEN_EMBED)
              or mistral_typed or gcp_native or alibaba_image or deepinfra_audio
-             or endpoint.model_id in DREX_DECISIONS or endpoint.model_id in SYSTEM_ONE_ROUTES
+             or endpoint.model_id in SYSTEM_ONE_ROUTES
              or endpoint.model_id == HY_IMAGE or endpoint.model_id in GOOGLE_SQUARE_IMAGES
+             or endpoint.model_id in ATLAS_IMAGES
              or endpoint.model_id in GCP_NATIVE_SPEECH
              or endpoint.model_id in MINIMAX_SPEECH_28 or endpoint.model_id in OPENAI_IMAGE_26)
             and not _runtime_catalog_available(endpoint, region)

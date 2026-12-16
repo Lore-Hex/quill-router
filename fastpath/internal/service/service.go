@@ -77,7 +77,9 @@ type Config struct {
 	// before its batch is sent again beside it (settlelog.Settings.Hedge);
 	// zero sends each batch once.
 	SettleHedge time.Duration
-	// MaxOutstanding bounds the messages a subscription holds at once.
+	// MaxOutstanding sets MaxOutstandingMessages on each subscription, bounding
+	// only unacknowledged, unexpired messages inside the client library;
+	// messages retained past maxExtension are not counted against it.
 	MaxOutstanding int
 
 	// Store's times are the ones every part agrees on.
@@ -196,6 +198,12 @@ func Defaults() Config {
 			// as RecordReapFloor was). No gateway sends a ceiling until
 			// PR 4, so no hold has one until then.
 			RecordCeiling: true,
+			// A heartbeat's counts and endpoint, and a reap's answer with
+			// them (AnswerReapSnapshot, below): every auditor reads them
+			// since 0a9419f01, and this release is pinned only once every
+			// member runs that one or later, as for RecordReapFloor. No
+			// gateway sends them until TR_FASTPATH_HEARTBEAT_FIELDS is on.
+			RecordFullHeartbeat: true,
 			// Shadow mode for closing a starved shard's leases
 			// (docs/design/billing-503-reduction-2026-11.md, option A):
 			// each starved shard is logged, nothing is closed. -starved-leases
@@ -221,7 +229,7 @@ func Defaults() Config {
 			PublishMax: 700 * time.Millisecond, PeerWait: 250 * time.Millisecond,
 			AnswerWithin: 1200 * time.Millisecond, AppendWithin: 150 * time.Millisecond,
 			WithdrawWithin: 5 * time.Second, ProbeEvery: 2 * time.Second, RevokeAfter: 15 * time.Second,
-			RevokeEvery: time.Second},
+			RevokeEvery: time.Second, AnswerReapSnapshot: true},
 		Runtime: auditor.Config{CommitEvery: time.Second, MaxBatch: 100, Retry: time.Second, ForgetAfter: 10 * time.Minute,
 			Wait: 5 * time.Second, DrainOverdue: 10 * time.Minute},
 		Ticker: auditor.TickerConfig{Every: time.Second, Limit: 100, Wait: 5 * time.Second},
@@ -1245,6 +1253,9 @@ func (p *parts) auditor(cfg Config, c Clients, s *store.Store, settle *settlelog
 	if err != nil {
 		return err
 	}
+	startedAt := time.Now().UTC()
+	startupEnd := rt.InitTally(startedAt)
+	auditorDone := make(chan struct{})
 	sub := settlelog.Subscribe(c.PubSub, cfg.SettleSubscription, cfg.MaxOutstanding)
 	src := reporting{Source: auditor.FromSubscription(sub), fail: p.failing("auditor")}
 	// An auditor Spanner call under way past auditor.CommitStall, the
@@ -1254,7 +1265,15 @@ func (p *parts) auditor(cfg Config, c Clients, s *store.Store, settle *settlelog
 	// subscription asks again for every record the member held, so the other
 	// members take its leases, and the process exits (FailStop), which
 	// systemd starts again.
-	p.run("auditor", func(ctx context.Context) error { return rt.Run(ctx, src) })
+	p.run("auditor", func(ctx context.Context) error {
+		defer close(auditorDone)
+		return rt.Run(ctx, src)
+	})
+	p.run("auditor tally", func(ctx context.Context) error {
+		runAuditorTally(ctx, rt, startedAt, startupEnd, auditorDone, time.Now, newRealTimer,
+			func(line string) { log.Print(line) })
+		return nil
+	})
 
 	tc := cfg.Ticker
 	tc.Store, tc.Log, tc.Region, tc.Clock = s, auditor.FromLog(settle), cfg.Region, time.Now
@@ -1408,7 +1427,7 @@ func (lo *localOwner) Authorize(ctx context.Context, _ string, req frontdoor.Own
 
 func (lo *localOwner) Heartbeat(ctx context.Context, _ string, req frontdoor.OwnerHeartbeat) (frontdoor.HeartbeatAnswer,
 	error) {
-	req.Hash, req.Basis = slices.Clone(req.Hash), slices.Clone(req.Basis)
+	req.Hash, req.Basis, req.Counts = slices.Clone(req.Hash), slices.Clone(req.Basis), req.Counts.Clone()
 	return callLocal(ctx, lo, func(l *frontdoor.Local) frontdoor.HeartbeatAnswer { return l.Heartbeat(ctx, req) })
 }
 
@@ -1505,10 +1524,12 @@ func writeAlertOf(w io.Writer, subject, what, kind string) {
 // ownerTallyLine is the owner's period line: what its records waited from
 // hand-over to acknowledgement, the most a lease awaited at once, the
 // publishes that failed, and how long heartbeats and terminals took to
-// answer, each slow count past a second, the front door's wait for an owner;
+// answer, each slow count past 500 ms (owner's slowAnswer), the front
+// door's wait for an owner;
 // then the settle log's calls: the batches sent, so the hedges read as a
-// share of them, the hedges sent, the batches a hedge acknowledged, and
-// those a hedge was withheld from by its size or budget.
+// share of them, the hedges sent, the batches a hedge acknowledged, those
+// a hedge was withheld from by its size or budget, and of those, the ones
+// withheld for their size.
 func ownerTallyLine(t owner.Tally, c settlelog.Calls) string {
 	var avg time.Duration
 	if t.Acks > 0 {
@@ -1516,25 +1537,97 @@ func ownerTallyLine(t owner.Tally, c settlelog.Calls) string {
 	}
 	return fmt.Sprintf("fastpath owner: acks=%d ack_avg_ms=%d ack_max_ms=%d acks_slow=%d depth_max=%d "+
 		"publish_failures=%d heartbeats=%d heartbeat_max_ms=%d heartbeats_slow=%d terminals=%d "+
-		"terminal_max_ms=%d terminals_slow=%d publish_calls=%d publish_hedges=%d hedges_won=%d hedges_withheld=%d",
+		"terminal_max_ms=%d terminals_slow=%d publish_calls=%d publish_hedges=%d hedges_won=%d hedges_withheld=%d "+
+		"hedges_withheld_size=%d",
 		t.Acks, avg.Milliseconds(), t.AckMax.Milliseconds(), t.AcksSlow, t.DepthMax, t.PublishFailures, t.Heartbeats,
 		t.HeartbeatMax.Milliseconds(), t.HeartbeatsSlow, t.Terminals, t.TerminalMax.Milliseconds(), t.TerminalsSlow,
-		c.Batches, c.Hedges, c.Won, c.Withheld)
+		c.Batches, c.Hedges, c.Won, c.Withheld, c.WithheldSize)
 }
 
 // frontDoorTallyLine is the front door's period line: the settles whose
 // full record was acknowledged, the longest wait for one, and those past
 // the publish's share, which took from the owner's and the peer's waits;
 // the calls to owners and peers the budget left less than their wait that
-// did not answer, kept as no evidence; and the terminals answered Failed,
-// by why: the publish not acknowledged in time or failed, the gateway's
-// request ended, the owner answered Failed, the drain log's append failed,
-// or a refused append's disposition read failed.
+// did not answer, kept as no evidence; and the answers returned Failed, by
+// why: the publish not acknowledged in time or failed, the gateway's request
+// ended, the owner answered Failed, the drain log's append failed, a refused
+// append's disposition read failed, or an owner's admitted envelope failed
+// OpenWith.
 func frontDoorTallyLine(t frontdoor.Tally) string {
 	f := t.Failed
 	return fmt.Sprintf("fastpath front door: published=%d publish_max_ms=%d published_late=%d calls_short=%d "+
 		"failed_publish_timeout=%d failed_publish_error=%d failed_gone=%d failed_owner=%d failed_append=%d "+
-		"failed_disposition=%d",
+		"failed_disposition=%d failed_admit_envelope=%d",
 		t.Published, t.PublishMax.Milliseconds(), t.PublishedLate, t.Short, f.PublishTimeout, f.PublishError, f.Gone,
-		f.Owner, f.Append, f.Disposition)
+		f.Owner, f.Append, f.Disposition, f.AdmitEnvelope)
 }
+
+// auditorTallyGrace delays each aligned 1-minute auditor summary past
+// auditor.StoreDeadline (15 s) plus a 5 s skew margin so in-flight commits
+// from that minute normally publish before its bucket is emitted.
+const auditorTallyGrace = 20 * time.Second
+
+func newRealTimer(d time.Duration) (<-chan time.Time, func()) {
+	t := time.NewTimer(d)
+	return t.C, func() { t.Stop() }
+}
+
+// runAuditorTally emits each aligned 1-minute auditor summary after
+// auditorTallyGrace (including quiet minutes) using the startedAt and
+// startupEnd captured synchronously before starting Runtime.Run. When ctx ends
+// or auditorDone closes, it waits for auditorDone before flushing any
+// remaining buckets via FlushTally.
+func runAuditorTally(ctx context.Context, rt *auditor.Runtime, startedAt, startupEnd time.Time,
+	auditorDone <-chan struct{}, now func() time.Time,
+	newTimer func(time.Duration) (<-chan time.Time, func()), emit func(string)) {
+	flush := func() {
+		<-auditorDone
+		for _, t := range rt.FlushTally(now().UTC(), startedAt) {
+			emit(auditorTallyLine(t))
+		}
+	}
+	nextEnd := startupEnd
+	first := true
+	for {
+		due := nextEnd.Add(auditorTallyGrace)
+		for {
+			cur := now().UTC()
+			if !cur.Before(due) {
+				break
+			}
+			ch, stop := newTimer(due.Sub(cur))
+			select {
+			case <-ctx.Done():
+				stop()
+				flush()
+				return
+			case <-auditorDone:
+				stop()
+				flush()
+				return
+			case <-ch:
+				stop()
+			}
+		}
+		select {
+		case <-ctx.Done():
+			flush()
+			return
+		case <-auditorDone:
+			flush()
+			return
+		default:
+		}
+		periodS := int64(60)
+		if first {
+			periodS = min(59, max(0, int64(startupEnd.Sub(startedAt).Seconds())))
+			first = false
+		}
+		emit(auditorTallyLine(rt.TakeTally(nextEnd, now().UTC(), periodS, periodS == 60)))
+		nextEnd = nextEnd.Add(time.Minute)
+	}
+}
+
+// auditorTallyLine formats the auditor's aligned 1-minute summary line by
+// delegating directly to auditor.Tally.Line.
+func auditorTallyLine(t auditor.Tally) string { return t.Line() }

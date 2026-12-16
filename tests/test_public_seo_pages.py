@@ -9,6 +9,7 @@ from dataclasses import replace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 
 from tests.fixture_routes import drop_routes, serve_on_fixture_route
@@ -84,7 +85,8 @@ def test_robots_and_sitemap_are_public(client: TestClient) -> None:
         "/sitemap-comparisons.xml",
     ]:
         assert f"<loc>https://trustedrouter.com{child}</loc>" in sitemap.text
-    assert "<lastmod>" in sitemap.text
+    # Lastmod carries a real content date or nothing; the index cannot know one cheaply.
+    assert "<lastmod>" not in sitemap.text
 
     core = client.get("/sitemap-core.xml")
     assert core.status_code == 200
@@ -167,6 +169,52 @@ def test_robots_and_sitemap_are_public(client: TestClient) -> None:
     combined = sitemap.text + core.text + models.text + providers.text + comparisons.text
     assert "trustedrouter/monitor" not in combined
     assert "openrouter.ai" not in combined
+
+
+def test_sitemap_lastmod_is_a_real_content_date(client: TestClient) -> None:
+    from datetime import UTC, datetime
+
+    from trusted_router import dashboard
+    from trusted_router.content.blog import published_posts
+    from trusted_router.public_model_history import model_history
+
+    core = client.get("/sitemap-core.xml").text
+    # Pages without a recorded content date carry no lastmod rather than today's.
+    assert "<loc>https://trustedrouter.com/about</loc><changefreq>" in core
+    assert "<lastmod>" not in client.get("/sitemap-providers.xml").text
+    assert (
+        "<loc>https://trustedrouter.com/openrouter-alternative</loc>"
+        f"<lastmod>{dashboard.OPENROUTER_ALTERNATIVES_UPDATED_ON}</lastmod>"
+    ) in core
+    assert (
+        "<loc>https://trustedrouter.com/compare/openrouter</loc>"
+        f"<lastmod>{dashboard.COMPETITOR_COMPARISONS_VERIFIED_ON}</lastmod>"
+    ) in core
+    post = published_posts()[0]
+    assert f"<loc>https://trustedrouter.com{post.href}</loc><lastmod>{post.published_date}</lastmod>" in core
+
+    # Live model and comparison pages show prices and measurements that change
+    # without a recorded date, so they carry no lastmod. Archives keep the
+    # date the model left the catalog.
+    today = datetime.now(UTC).date().isoformat()
+    models = client.get("/sitemap-models.xml").text
+    archived = live = 0
+    for loc, lastmod in re.findall(r"<loc>https://trustedrouter\.com/models/([^<]+)</loc>(?:<lastmod>([^<]+)</lastmod>)?", models):
+        history = model_history(loc)
+        if history:
+            assert lastmod == history.removed <= today
+            archived += 1
+        else:
+            assert lastmod == "", loc
+            live += 1
+    assert archived >= 50 and live >= 100
+    comparisons = client.get("/sitemap-comparisons.xml").text
+    dated = re.findall(r"<loc>https://trustedrouter\.com/compare/models/([^<]+)</loc><lastmod>([^<]+)</lastmod>", comparisons)
+    assert dated
+    for path, lastmod in dated:
+        pair = tuple(path.split("/vs/"))
+        removed = [h.removed for mid in pair if (h := model_history(mid))]
+        assert removed and lastmod == max(removed) <= today, path
 
 
 @pytest.mark.provider_health
@@ -610,7 +658,7 @@ def test_homepage_has_plain_llm_seo_positioning(client: TestClient) -> None:
     # Plain-language positioning: every module heading names the job in words
     # a search for an AI router, gateway or private LLM API would use.
     assert "Encrypt all your" in response.text
-    assert "Every route labeled." in response.text
+    assert "Private routes available." in response.text
     assert "Move over with one" in response.text
     assert "Verify." in response.text
     assert "See what your AI bill is made of." in response.text
@@ -1297,7 +1345,12 @@ def test_model_overview_surfaces_cached_route_evidence(
             "uptime": 1.0,
         },
     ]
+    # Which hosts list the model today is provider state, not this test's subject.
+    drop_routes(monkeypatch, "minimax/minimax-m3")
+    for host in ("novita", "minimax"):
+        serve_on_fixture_route(monkeypatch, "minimax/minimax-m3", host, author="minimax")
     monkeypatch.setattr(dashboard, "measured_for_model", lambda *_args, **_kwargs: measured)
+    monkeypatch.setattr(dashboard, "performance_snapshot", lambda **kw: ({"models": measured}, "7d"))
 
     response = client.get("/models/minimax/minimax-m3")
 
@@ -1305,8 +1358,14 @@ def test_model_overview_surfaces_cached_route_evidence(
     # The route evidence panel left the overview; measured speed lives in each
     # provider row and on the performance page.
     assert "Current route evidence" not in response.text
-    assert 'href="/providers/novita"' in response.text
-    assert 'href="/providers/minimax"' in response.text
+    page = BeautifulSoup(response.text, "html.parser")
+    for host, speed in (("novita", 52.0), ("minimax", 91.0)):
+        row = page.select_one(f"#provider-{host}")
+        assert row is not None and float(str(row["data-sort-throughput"])) == speed
+        details = row.find_next_sibling("tr")
+        assert details is not None and details.get("id") == f"provider-{host}-details"
+        assert details.select_one(f'a[href="/providers/{host}"]')
+        assert f"{speed} tokens/s" in details.get_text(" ", strip=True)
     assert 'href="/models/minimax/minimax-m3/performance"' in response.text
     assert 'href="/models/minimax/minimax-m3/uptime"' not in response.text
     assert "n=12" not in response.text
@@ -1884,6 +1943,10 @@ def test_new_york_token_exchange_page_and_discovery_links(client: TestClient) ->
         '<link rel="canonical" href="https://trustedrouter.com/new-york-token-exchange">'
         in landing.text
     )
+    title = "NY Token Exchange (NYTE) for Enterprise AI | TrustedRouter"
+    assert f"<title>{title}</title>" in landing.text
+    assert f'<meta property="og:title" content="{title}">' in landing.text
+    assert f'<meta name="twitter:title" content="{title}">' in landing.text
     assert "New York Token Exchange, or NYTE" in landing.text
     assert "not a cryptocurrency, securities, or financial exchange" in landing.text
     assert landing.text.count('href="https://nytokenexchange.com/"') >= 2

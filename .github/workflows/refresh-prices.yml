@@ -29,7 +29,14 @@ on:
     # to 09-27 this cron (at :00) and provider-catalog-health.yml's (at :17)
     # each started 5 or 6 scheduled runs a day.
     - cron: "37 * * * *"
-  workflow_dispatch: {}
+    # Sunday 06:13 UTC. Only this trigger walks the Featherless long tail.
+    - cron: "13 6 * * 0"
+  workflow_dispatch:
+    inputs:
+      featherless_directory:
+        description: "Refresh the weekly Featherless directory on this run"
+        type: boolean
+        default: false
 
 # One run at a time: queueing plus the CI run it gates on can exceed an hour,
 # and a run re-dispatches this workflow when main advances. GitHub keeps one
@@ -227,6 +234,8 @@ jobs:
                       NEAR_API_KEY:trustedrouter-near-ai-api-key \
                       DIGITAL_OCEAN_API_KEY:trustedrouter-digitalocean-api-key \
                       DOUBLEWORD_API_KEY:trustedrouter-doubleword-api-key \
+                      HETZNER_API_KEY:trustedrouter-hetzner-api-key \
+                      LITHOS_API_KEY:trustedrouter-lithosai-api-key \
                       CLOUDFLARE_WORKERS_AI_API_TOKEN:trustedrouter-cloudflare-workers-ai-api-token \
                       INCEPTRON_API_KEY:trustedrouter-inceptron-api-key \
                       MORPH_API_KEY:trustedrouter-morph-api-key \
@@ -252,6 +261,9 @@ jobs:
                       HIXTUBE_API_KEY:trustedrouter-hixtube-api-key \
                       MUNA_API_KEY:trustedrouter-muna-api-key \
                       NEGBETA_API_KEY:trustedrouter-negbeta-api-key \
+                      PARTICLE_API_KEY:trustedrouter-particle-api-key \
+                      PRIMA_LABS_API_KEY:trustedrouter-primalabs-api-key \
+                      LIQUID_API_KEY:trustedrouter-liquid-api-key \
                       LYBER_API_KEY:trustedrouter-lyber-api-key \
                       CORALBRICKS_API_KEY:trustedrouter-coralbricks-api-key \
                       BOUNDLESS_API_KEY:trustedrouter-boundless-api-key \
@@ -428,6 +440,19 @@ jobs:
           uv run python -m scripts.pricing.refresh | tee /tmp/refresh-summary.txt
           uv run python -m scripts.pricing.openrouter_reasoning
 
+      - name: Refresh weekly Featherless directory
+        id: featherless_directory
+        if: ${{ github.event.schedule == '13 6 * * 0' || inputs.featherless_directory == true }}
+        timeout-minutes: 5
+        continue-on-error: true
+        run: uv run python -m scripts.pricing.featherless_directory --write
+
+      - name: Report retained Featherless directory
+        if: ${{ steps.featherless_directory.outcome == 'failure' }}
+        run: |
+          echo "::warning::Weekly Featherless update failed. Keeping the last good directory; check the inventory before retrying."
+          echo "Weekly Featherless update failed. Retained the last good directory." >> "$GITHUB_STEP_SUMMARY"
+
       - name: Hold listed routes the provider refuses to serve
         # Applies /route-health/unserved.json (sustained model-not-served
         # configured-route probes) to the provider manifests and lifts expired
@@ -542,10 +567,9 @@ jobs:
         continue-on-error: true
         run: |
           set -euo pipefail
-          uv run python -m scripts.pricing.refresh_inputs > /tmp/refresh-inputs.txt
+          uv run python -m scripts.pricing.refresh_inputs --record /tmp
           # Renamed into place only once complete: publication reads the file,
           # which may be empty, as the list.
-          uv run python -m scripts.pricing.refresh_inputs --checked > /tmp/refresh-checked-inputs.partial
           mv /tmp/refresh-checked-inputs.partial /tmp/refresh-checked-inputs.txt
 
       # No local test pass here. GitHub suppresses push-triggered CI for
@@ -574,6 +598,7 @@ jobs:
           git add \
             src/trusted_router/data/openrouter_snapshot.json \
             src/trusted_router/data/openrouter_reasoning.json \
+            src/trusted_router/data/featherless_directory.json \
             src/trusted_router/data/speech_pricing.json \
             src/trusted_router/data/transcription_pricing.json \
             src/trusted_router/data/provider_routing_evidence.json \
@@ -637,7 +662,9 @@ jobs:
           # reaches a snapshot only through its model-change record. When main
           # changed some of it, the carried commit must first pass CI's own
           # check of that record, run with the new main's code
-          # (model_changes_hold); a failed check recomputes.
+          # (model_changes_hold); a failed check recomputes. When every
+          # quarantined provider recovered, any change also requires the
+          # recorded tests to pass again on the carried tree.
           #
           # Accepting a carried data-only snapshot. Requiring a green run of
           # the exact SHA on top of the latest main meant any merge during the
@@ -776,7 +803,7 @@ jobs:
           if [ -s /tmp/refresh-inputs.txt ]; then
             mapfile -t refresh_inputs < /tmp/refresh-inputs.txt
           fi
-          # Empty while a quarantine is in force (refresh_inputs.py), but
+          # Empty while a quarantine remains unresolved (refresh_inputs.py), but
           # written: a missing file means the listing failed.
           checked_inputs=()
           checked_listed=""
@@ -813,19 +840,15 @@ jobs:
             fi
           }
 
-          # Whether carried snapshot $1 holds the model-change record that its
-          # own code (the new main's) computes from its own data: the check
-          # ci.yml's lint job makes, in a separate checkout. It is the whole
-          # effect of the checked inputs on a snapshot
-          # (scripts/pricing/refresh_inputs.py). Changes nothing here; any
-          # error answers no. PYTHONPATH puts that checkout's package before
-          # the installed one, which is this job's own tree.
+          # Verify the model-change record and any quarantine lifts in a
+          # separate checkout, sharing the same deadline. Use that checkout's
+          # package and scripts, never this job's original tree.
           model_changes_hold() {
             local commit=$1 scratch rc=0
             scratch=$(mktemp -d) || return 1
             if git worktree add -q --detach "${scratch}/tree" "${commit}"; then
-              PYTHONPATH="${scratch}/tree/src" timeout -k 10 170 \
-                uv run python "${scratch}/tree/scripts/update_model_changes.py" --check || rc=1
+              PYTHONPATH="${scratch}/tree/src:${scratch}/tree" timeout -k 10 170 \
+                uv run python "${scratch}/tree/scripts/pricing/refresh_inputs.py" --verify-carry /tmp/refresh-lifts.json || rc=1
             else
               rc=1
             fi
@@ -853,7 +876,7 @@ jobs:
                ! git diff --quiet "${REFRESH_BASE}" "${target}" -- "${checked_inputs[@]}"; then
               echo "  main gained changes to checked inputs; checking the snapshot's model-change record on ${target}"
               if ! model_changes_hold "${carried}"; then
-                echo "the snapshot's model-change record does not hold on ${target}"
+                echo "the snapshot's model-change record does not hold or a quarantine lift failed verification on ${target}"
                 return 1
               fi
             fi
@@ -1148,8 +1171,8 @@ jobs:
             # hour's snapshot (2026-11-10). The rerun is the same run and SHA;
             # the run must still conclude success over every job, and its jobs
             # rerun unchanged. Polls of the old attempt are ignored until the
-            # rerun's attempt appears. It shares this round's 120-minute poll
-            # budget, so MAX_ROUNDS and the round deadline bound it as before.
+            # rerun's attempt appears. It shares what remains of the round's
+            # poll budget, including any queue allowance already earned.
             # A failure that reproduces offline (failure_reproduces) is not
             # rerun: it goes straight to the quarantine step. The time the
             # reproduction takes comes out of the same poll budget.
@@ -1161,10 +1184,12 @@ jobs:
             # The main head this run was last kept for (accept_check passed).
             ci_kept_for=""
             ci_poll_limit=480
+            ci_queue_allowance=240
             ci_wait_limit="120 minutes"
-            # Keep exact-SHA completion mandatory, but allow the test matrix
-            # and runner queue to finish. The Oct 20 matrix passed after 54 minutes.
-            for poll in $(seq 1 480); do
+            # Run 49641084646 was still queued after 45 minutes. Reserve up
+            # to an hour for observed runner contention, never beyond minute
+            # 210 of the job. The loop bound includes all possible credits.
+            for poll in $(seq 1 $(( ci_poll_limit + ci_queue_allowance ))); do
               # A requested rerun that has not shown up 10 minutes after the
               # request returned never will. Checked first, before any read,
               # so polls that fail cannot keep the search going. The search
@@ -1268,6 +1293,13 @@ jobs:
                   # The loop's first check ends the search for the rerun.
                   sleep 15
                   continue
+                fi
+                # Only a confirmed queued poll of the selected first attempt
+                # earns back its 15 seconds. Never credit failed reads or reruns.
+                if [ "${status}" = "queued" ] && [ "${attempt}" = "1" ] && [ "${ci_queue_allowance}" -gt 0 ]; then
+                  ci_queue_allowance=$(( ci_queue_allowance - 1 ))
+                  ci_poll_limit=$(( ci_poll_limit + 1 ))
+                  ci_wait_limit="120 minutes plus observed queue time (up to 60 minutes)"
                 fi
                 if [ "${status}" = "completed" ]; then
                   if [ "${conclusion}" = "success" ]; then
@@ -1544,6 +1576,7 @@ jobs:
         if: always()
         env:
           JOB_STATUS: ${{ job.status }}
+          VALIDATED: ${{ steps.publication.outputs.validated }}
           COVERAGE_OUTCOME: ${{ steps.coverage_audit.outcome }}
           MANIFEST_ATTENTION: ${{ steps.coverage_audit.outputs.manifest_attention }}
           DISCOVERY_ATTENTION: ${{ steps.coverage_audit.outputs.discovery_attention }}
@@ -1551,6 +1584,12 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          # Requeuing a superseded snapshot succeeds but says nothing about
+          # the published catalog. Leave its issue for the replacement run.
+          if [ "${JOB_STATUS}" = "success" ] && [ "${COVERAGE_OUTCOME}" = "success" ] && [ "${VALIDATED}" != "true" ]; then
+            echo "::notice title=Catalog publication deferred::No validated snapshot; leaving the discovery issue unchanged."
+            exit 0
+          fi
           title="[bot] Model discovery coverage gaps"
           issue_number=$(gh issue list \
             --repo "${GITHUB_REPOSITORY}" \

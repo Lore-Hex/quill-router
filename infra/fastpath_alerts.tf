@@ -5,11 +5,13 @@
 # journal there, infra/fastpath_node_startup.sh.tftpl). A policy for each
 # kind opens an incident on its entries and, but for the few that need no
 # one (fastpath_alert_kinds_unnotified), notifies; one on the lag of the stager's subscription
-# and each topic's archive; and two on the auditor's, which a member whose
-# commits are wedged stops (2026-10-26): its oldest unacked message, at a
-# tighter threshold than the others', and messages waiting while none is
-# acked; and one on the fleet audit's summary line gone quiet. What each
-# means and what to do: docs/runbooks/fastpath-alerts.md.
+# and each topic's archive; two longer-lag pages on the stager's and the
+# records archive's subscriptions (one hour and seven days,
+# docs/design/fast-admission-terminals.md section 4.3); two on the auditor's,
+# which a member whose commits are wedged stops (2026-10-26): its oldest
+# unacked message, at a tighter threshold than the others', and messages
+# waiting while none is acked; and one on the fleet audit's summary line gone
+# quiet. What each means and what to do: docs/runbooks/fastpath-alerts.md.
 #
 # The channel exists already (the reliability scripts made it) and is
 # read here, not managed. The applying identity's role adds and changes
@@ -34,6 +36,16 @@ locals {
     ],
     [for subscription in google_pubsub_subscription.fastpath_archive : subscription.name],
   )
+  # The two subscriptions that hold a confirmed settle's published record until
+  # the stager stages it or the archive writes it (and, once Stage A's marked
+  # settles run, the full record the auditor writes generation records and key
+  # usage from; docs/design/fast-admission-terminals.md section 4.3): the
+  # stager's and the records archive's, not the settle log's archive or the
+  # auditor's.
+  fastpath_record_lag_subscriptions = [
+    google_pubsub_subscription.fastpath_stager.name,
+    google_pubsub_subscription.fastpath_archive["records"].name,
+  ]
   # Every kind of fastpath/internal/auditor/alerts.go, the fleet audit's
   # (the Kind constants of fastpath/internal/auditor/fleet.go), the edge's
   # (the Alert constants of fastpath/internal/edge: shadow_full.go's decide
@@ -55,6 +67,11 @@ locals {
     "no_boot_binding",
     "drain_overdue",
     "pending_work_overdue",
+    "retire_overdue",
+    "commit_too_large",
+    "commit_mutation_underestimate",
+    "lease_quarantined",
+    "commit_failures_repeated",
     "fleet_audit_fault",
     "fleet_audit_stale",
     "edge_would_admit_python_refused",
@@ -110,7 +127,7 @@ resource "google_monitoring_alert_policy" "fastpath_alert" {
   }
 
   documentation {
-    content   = "A fast path node wrote a `${each.key}` alert; the entry's `subject` names the lease, the authorization or, for the fleet audit's, the workspace. What it means and what to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
+    content   = "A fast path node wrote a `${each.key}` alert; the entry's `subject` identifies what triggered it (a lease, an authorization, a workspace for the fleet audit, or aggregate counts and classes such as `commit_failures_repeated` and `commit_mutation_underestimate`). What it means and what to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
     mime_type = "text/markdown"
   }
 
@@ -157,6 +174,149 @@ resource "google_monitoring_alert_policy" "fastpath_subscription_lag" {
 
   documentation {
     content   = "A fast path subscription is behind: the incident's resource names it (stager, settle-log-archive or records-archive). What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
+    mime_type = "text/markdown"
+  }
+
+  notification_channels = local.fastpath_alert_channels
+}
+
+resource "google_monitoring_alert_policy" "fastpath_record_lag_one_hour" {
+  project      = local.gcp_project_id
+  display_name = "TR Fast path: record subscription lag, one hour"
+  combiner     = "OR"
+  severity     = "ERROR"
+  enabled      = true
+
+  # docs/design/fast-admission-terminals.md section 4.3: the first of the two
+  # pages watching stager and records-archive (31-day retention). Today the
+  # router writes production generation records and key usage itself in
+  # typed_finalize_leased_result; stager stages full records for unretired
+  # leases so pending packs with settle or reap winners can write the
+  # tr_lease_record generation and activity stand-ins (outcome messages and
+  # retired leases need no staging, and refunds and releases need no staged
+  # body), while records-archive copies every topic message to Cloud Storage.
+  # Once Stage A's marked settles run, the auditor will write their production
+  # generation record and key usage from the staged full record. On a stalled
+  # subscription whose oldest message ages steadily with continuous telemetry,
+  # the ten-minute policy fires about fifty minutes earlier, though a backlog
+  # can sit above ten minutes for hours before reaching one hour (and a gap in
+  # the metric can delay either page). Duration is 300 s over 60 s aligned
+  # samples, matching fastpath_subscription_lag and staying well under Cloud
+  # Monitoring's 25-hour lookback limit because the metric itself reports the
+  # message's age. With evaluation_missing_data unset (Cloud Monitoring's
+  # default), a violation already underway can complete its 300 s duration
+  # during a metric gap (so a single violating sample followed by missing data
+  # can still trip the page), an open incident stays open through a gap until a
+  # nonviolating sample arrives or auto_close expires, and a gap before
+  # violating samples arrive delays discovery.
+  conditions {
+    display_name = "The stager or records archive subscription's oldest unacked message is over one hour old"
+    condition_threshold {
+      filter = join(" AND ", [
+        "resource.type = \"pubsub_subscription\"",
+        "metric.type = \"pubsub.googleapis.com/subscription/oldest_unacked_message_age\"",
+        "resource.labels.subscription_id = one_of(${join(", ", [for name in local.fastpath_record_lag_subscriptions : "\"${name}\""])})",
+      ])
+      comparison      = "COMPARISON_GT"
+      threshold_value = 3600
+      duration        = "300s"
+
+      aggregations {
+        alignment_period   = "60s"
+        per_series_aligner = "ALIGN_MAX"
+      }
+
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  # Once a sample at or below 3,600 s arrives, Cloud Monitoring closes the
+  # incident. With evaluation_missing_data unset, an open incident stays open
+  # through a telemetry gap until a nonviolating sample arrives or this 24-hour
+  # auto_close expires, avoiding a false resolved notice during a brief gap
+  # while the subscription is still behind.
+  alert_strategy {
+    auto_close = "86400s"
+  }
+
+  documentation {
+    content   = "The stager or records-archive subscription's oldest unacked message is over an hour old; the incident's resource names which. What to do: docs/runbooks/fastpath-alerts.md, \"Record subscription lag at one hour\"."
+    mime_type = "text/markdown"
+  }
+
+  notification_channels = local.fastpath_alert_channels
+}
+
+resource "google_monitoring_alert_policy" "fastpath_record_lag_seven_days" {
+  project      = local.gcp_project_id
+  display_name = "TR Fast path: record subscription lag, seven days"
+  combiner     = "OR"
+  severity     = "CRITICAL"
+  enabled      = true
+
+  # docs/design/fast-admission-terminals.md section 4.3: the louder page on
+  # stager and records-archive once a message has waited over seven days, when
+  # at most 24 days remain before Pub/Sub drops that message at 31 days.
+  # Duration is 300 s over 60 s aligned samples, well under Cloud Monitoring's
+  # 25-hour lookback limit because oldest_unacked_message_age already carries
+  # the cumulative age. With evaluation_missing_data unset (Cloud Monitoring's
+  # default), a violation already underway can complete its 300 s duration
+  # during a metric gap (so a single violating sample followed by missing data
+  # can still trip the page), an open incident stays open through a gap until a
+  # nonviolating sample arrives or auto_close expires, and a gap in the metric
+  # can delay the page so fewer than 24 days remain when it fires.
+  conditions {
+    display_name = "The stager or records archive subscription's oldest unacked message is over seven days old"
+    condition_threshold {
+      filter = join(" AND ", [
+        "resource.type = \"pubsub_subscription\"",
+        "metric.type = \"pubsub.googleapis.com/subscription/oldest_unacked_message_age\"",
+        "resource.labels.subscription_id = one_of(${join(", ", [for name in local.fastpath_record_lag_subscriptions : "\"${name}\""])})",
+      ])
+      comparison      = "COMPARISON_GT"
+      threshold_value = 604800
+      duration        = "300s"
+
+      aggregations {
+        alignment_period   = "60s"
+        per_series_aligner = "ALIGN_MAX"
+      }
+
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  # Cloud Monitoring's longest auto_close (seven days). With
+  # evaluation_missing_data unset, an open CRITICAL incident stays open through
+  # a telemetry gap until a nonviolating sample arrives or this seven-day
+  # auto_close expires, rather than silently closing when at most 24 days
+  # remain before Pub/Sub drops the observed unacknowledged message (the
+  # current age cannot show that no older message already expired). What an expiry
+  # costs depends on the subscription and message kind: in stager, outcome
+  # messages are acknowledged without staging and retired leases need no
+  # staging (fastpath/internal/auditor/staging.go), and refund or release
+  # winners need no staged body (fastpath/internal/auditor/pending.go), so
+  # dropping a message from stager sticks a pack only when it is a full record
+  # matching an active settle or reap winner (blocking its tr_lease_record
+  # generation and activity stand-in writes in fastpath/internal/store/records.go,
+  # outcome publishes and lease retirement, while today the router still writes
+  # production generation records and key usage in
+  # typed_finalize_leased_result); dropping a message from records-archive
+  # alone loses only its archived Avro copy without sticking packs. Once Stage
+  # A's marked settles run, a confirmed marked settle's production generation
+  # record and key usage are lost only if both stager and records-archive lose
+  # its winning full record. Once a sample at or below 604,800 s arrives, Cloud
+  # Monitoring closes the incident.
+  alert_strategy {
+    auto_close = "604800s"
+  }
+
+  documentation {
+    content   = "The stager or records-archive subscription's oldest unacked message is over seven days old; the incident's resource names which. At most 24 days remain before Pub/Sub drops that message at 31 days. What to do: docs/runbooks/fastpath-alerts.md, \"Record subscription lag at seven days\"."
     mime_type = "text/markdown"
   }
 

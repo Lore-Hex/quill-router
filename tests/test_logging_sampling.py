@@ -384,6 +384,32 @@ def fastpath_alert(kind: str, subject: str) -> dict[str, Any]:
 AGENT_WARNINGS = "sample_fastpath_agent_parse_warnings"
 OTHER_STATEMENT = '{"error": "expected string", "statement": "set(attributes[\\"unit\\"], body[\\"_SYSTEMD_UNIT\\"])"}'
 
+AUDITOR_SUMMARY_QUIET = journal(
+    "2001/02/03 04:05:20 fastpath auditor: window_end=2001-02-03T04:05:00Z period_s=60 rounds=60 "
+    "attempts=0 successes=0 failures=0 skipped=0 failure_classes=none stats_callbacks=0 "
+    "stats_missing_callbacks=0 stats_nil=0 underestimates=0 late_attempts=0 late_total=0 "
+    "in_flight=0 accepted_entries=0 committed_leases=0 refusals=0 malformed=0 pending_count=0 "
+    "pending_bytes=0 oldest_delivery_age_ms=0 max_batch=0 max_batch_ms=0 max_round_ms=0 "
+    "est_bytes_sum=0 est_bytes_max=0 est_mut_sum=0 est_mut_max=0 actual_mut_sum=0 "
+    "actual_mut_max=0 shape_manifest_100=0 shape_charged_accounting=0 shape_return_heavy=0"
+)
+AUDITOR_SUMMARY_ACTIVE = journal(
+    "2001/02/03 04:06:20 fastpath auditor: window_end=2001-02-03T04:06:00Z period_s=60 rounds=60 "
+    "attempts=6 successes=1 failures=5 skipped=0 "
+    "failure_classes=DeadlineExceeded:2,InvalidArgument:1,local:1,malformed:1 stats_callbacks=1 "
+    "stats_missing_callbacks=0 stats_nil=0 underestimates=0 late_attempts=0 late_total=0 "
+    "in_flight=0 accepted_entries=2 committed_leases=1 refusals=0 malformed=1 pending_count=0 "
+    "pending_bytes=0 oldest_delivery_age_ms=0 max_batch=2 max_batch_ms=12 max_round_ms=15 "
+    "est_bytes_sum=20000 est_bytes_max=20000 est_mut_sum=5000 est_mut_max=5000 actual_mut_sum=200 "
+    "actual_mut_max=200 shape_manifest_100=0 shape_charged_accounting=1 shape_return_heavy=1"
+)
+COMMIT_BUDGET_ALERTS = [
+    fastpath_alert("commit_too_large", "lease-1"),
+    fastpath_alert("commit_mutation_underestimate", "lease=lease-1 committed=1 estimated=38 actual=40"),
+    fastpath_alert("lease_quarantined", "lease=lease-1 code=pack_cell_limit"),
+    fastpath_alert("commit_failures_repeated", "periods=3 classes=DeadlineExceeded:3"),
+]
+
 # The fast path journal's lines that the agent warning exclusion keeps, and
 # that the agent's own rule on a node created from today's startup script
 # ships (test_the_agent_drops_what_the_exclusion_samples_and_ships_the_rest).
@@ -392,6 +418,8 @@ JOURNAL_KEPT = [
     # The service's lines that are not JSON, each the cause of one warning.
     journal("2001/02/03 04:05:06 fastpath edge policy: poll status=200 outcome=installed size=123"),
     journal("2001/02/03 04:05:06 fastpath owner: acks=12 ack_avg_ms=3 publish_failures=0"),
+    AUDITOR_SUMMARY_QUIET,
+    AUDITOR_SUMMARY_ACTIVE,
     # The warning's own text, from any other unit.
     journal(parse_warning()["jsonPayload"]["MESSAGE"]),
     journal(parse_warning()["jsonPayload"]["MESSAGE"], unit="google-guest-agent-manager.service"),
@@ -425,6 +453,7 @@ FLEET_AUDIT_LINE = journal("2001/02/03 04:05:06 fastpath fleet audit: due=3 audi
 JOURNAL_READ = [
     fastpath_alert("gap", "lease l"),
     fastpath_alert("edge_decide_unavailable", "authorization a"),
+    *COMMIT_BUDGET_ALERTS,
     FLEET_AUDIT_LINE,
     *EDGE_REPORT_LINES,
     EDGE_PASS_LINE,
@@ -581,9 +610,24 @@ KEPT = {
         run_line("INFO trusted_router.async_settle_timing metric=async_settle_projection_admission eligible=yes "
                  "admission_ms=1.0 lock_wait_ms=0.0 health=none health_ms=0.0 workspace_ms=0.4"),
         run_line("WARNING trusted_router.storage_gcp_authorize metric=key_usage_unbooked_total value=1"),
+        # docs/runbooks/fastpath-terminal-counts.md: at most one line a minute per tally.
+        run_line('INFO trusted_router.services.shape_counts metric=settle_shapes more=0 counts='
+                 '{"wire=older kind=settle again=0 endpoint=first route=chat.completions '
+                 'fields=ss--------pppf-p-nn--p-p-------p-------- extra=0":41}'),
+        run_line('INFO trusted_router.services.shape_counts metric=settle_shapes more=1 counts='
+                 '{"wire=async-v1 kind=settle mode=async candidates=1 route=chat.completions stream=f '
+                 'raw=11000 usage=111000 charge=s observed=----------------------":7}'),
+        run_line('INFO trusted_router.services.shape_counts metric=heartbeat_verdicts more=0 counts='
+                 '{"leased.accepted":12,"refused.owner.stale_seq":1}'),
+        run_line('INFO trusted_router.services.shape_counts metric=leased_wire more=0 counts='
+                 '{"authorize async=ticket":7,"settle wire=async-v1 age=live seq=0":7}'),
         run_line("WARNING trusted_router.services.settle_outbox_drain metric=gateway_hold_released_expired_total value=1"),
         run_line("WARNING trusted_router.services.settle_outbox_drain "
                  "metric=gateway_hold_released_expired_synthetic_total value=1"),
+        run_line("WARNING trusted_router.storage_gcp_async_admission "
+                 "metric=settle_outbox_unresolved_overdue_total oldest_seconds=75 backlog=1"),
+        run_line("WARNING trusted_router.storage_gcp_async_admission "
+                 "metric=settle_outbox_unresolved_inconclusive_total backlog=1"),
         # infra/email_verification_alerts.tf
         run_line("WARNING trusted_router.services.verification_send_guard email_verify.breaker_tripped "
                  "threshold=5 window_seconds=3600 pause_seconds=3600"),
@@ -933,6 +977,9 @@ GATEWAY_METRIC_ENTRIES = {
     "SETTLE_UNAVAILABLE_METRIC_NAME": run_line(
         "WARNING trusted_router.services.async_settle_handler async_settle.unavailable reason=finish_unconfirmed"
     ),
+    "SETTLE_UNAVAILABLE_SURGE_METRIC_NAME": run_line(
+        "WARNING trusted_router.services.async_settle_handler async_settle.unavailable reason=finish_unconfirmed"
+    ),
     "POOL_ROUND_COMPLETED_METRIC_NAME": run_line(
         'INFO:trusted_router.token_auction.tick_cli:auction_tick.report {"fence":{"outcome":"open"},"rounds":[{"outcome":"cleared"}]}',
         "stderr",
@@ -954,6 +1001,13 @@ def test_no_exclusion_matches_a_line_a_gateway_log_metric_counts() -> None:
         assert matches(metric_filter, entry), f"the fixture for {name} no longer matches its metric"
         for exclusion in EXCLUSIONS:
             assert not matches(_filter(exclusion), entry), (name, exclusion)
+    recorded = run_line(
+        "WARNING trusted_router.services.async_settle_handler async_settle.unavailable reason=lease_recorded"
+    )
+    assert matches(metrics["SETTLE_UNAVAILABLE_METRIC_NAME"], recorded)
+    assert not matches(metrics["SETTLE_UNAVAILABLE_SURGE_METRIC_NAME"], recorded)
+    for exclusion in EXCLUSIONS:
+        assert not matches(_filter(exclusion), recorded), ("lease_recorded", exclusion)
 
 
 def test_no_exclusion_matches_a_line_a_gateway_alert_reads() -> None:
@@ -1114,6 +1168,16 @@ def test_no_exclusion_matches_a_line_a_fast_path_alert_or_log_metric_reads() -> 
         (_fastpath_alerts_filter('resource "google_monitoring_alert_policy" "fastpath_alert"', "edge_decide_unavailable"),
          fastpath_alert("edge_decide_unavailable", "authorization a")),
         (_fastpath_alerts_filter("fastpath_fleet_audit_summary_filter = "), FLEET_AUDIT_LINE),
+        *[
+            (
+                _fastpath_alerts_filter(
+                    'resource "google_monitoring_alert_policy" "fastpath_alert"',
+                    entry["labels"]["fastpath_alert"],
+                ),
+                entry,
+            )
+            for entry in COMMIT_BUDGET_ALERTS
+        ],
     ]
     for read_filter, entry in reads:
         assert matches(read_filter, entry), f"the fixture no longer matches {read_filter}"
@@ -1121,6 +1185,105 @@ def test_no_exclusion_matches_a_line_a_fast_path_alert_or_log_metric_reads() -> 
             assert not matches_either_way(_filter(exclusion), entry), (read_filter, exclusion)
     # The fixture of each kind matches only its own policy.
     assert not matches(reads[0][0], reads[1][1])
+    assert not matches(reads[3][0], reads[5][1])
+
+
+SYNTHETIC_CANARY_NODE = "node-canary"
+SYNTHETIC_PEER_NODE = "node-peer"
+
+
+def _canary_deploy_filters() -> list[str]:
+    """The three single-quoted gcloud logging read filters in the canary gate
+    section of docs/runbooks/fastpath-deploy.md, normalized for _Parser."""
+    deploy = (ROOT / "docs/runbooks/fastpath-deploy.md").read_text(encoding="utf-8")
+    marker = "## One-node canary gate for auditor commit budgets\n"
+    start = deploy.index(marker)
+    rest = deploy[start + len(marker) :]
+    nxt = re.search(r"^## ", rest, re.M)
+    section = deploy[start : start + len(marker) + nxt.start()] if nxt else deploy[start:]
+    raw = re.findall(r"gcloud logging read \\\n\s*'([^']+)'", section)
+    assert len(raw) == 3, raw
+    for f in raw:
+        assert "projects/PROJECT/logs/" in f, f
+        assert '"CANARY_NODE"' in f, f
+    return [
+        f.replace("projects/PROJECT/logs/", PROJECT_LOGS)
+        .replace('labels."unit"', "labels.unit")
+        .replace('labels."compute.googleapis.com/resource_name"', "labels.resource_name")
+        .replace('"CANARY_NODE"', f'"{SYNTHETIC_CANARY_NODE}"')
+        .replace("CHUNK_START_UTC", "2001-02-03T04:00:00Z")
+        .replace("CHUNK_END_UTC", "2001-02-03T05:00:00Z")
+        for f in raw
+    ]
+
+
+def _on_node(entry: dict[str, Any], node: str = SYNTHETIC_CANARY_NODE) -> dict[str, Any]:
+    labels = dict(entry["labels"])
+    labels["resource_name"] = node
+    labels["compute.googleapis.com/resource_name"] = node
+    return {**entry, "labels": labels, "timestamp": "2001-02-03T04:06:20Z"}
+
+
+def test_no_exclusion_matches_the_auditor_summary_or_canary_deploy_lines() -> None:
+    """The 34-field auditor summary line and the three canary gate log queries
+    in docs/runbooks/fastpath-deploy.md match real line shapes and are never
+    dropped by any Cloud Logging exclusion or by the Ops Agent rule."""
+    tally = (ROOT / "fastpath/internal/auditor/tally.go").read_text(encoding="utf-8")
+    start = tally.index("func (t Tally) Line() string {")
+    end = tally.index("t.WindowEnd.UTC()", start)
+    fmt = "".join(re.findall(r'"([^"]*)"', tally[start:end]))
+    expected_fields = [tok.split("=", 1)[0] for tok in fmt.removeprefix("fastpath auditor: ").split(" ")]
+    assert len(expected_fields) == 34
+
+    for entry in (AUDITOR_SUMMARY_QUIET, AUDITOR_SUMMARY_ACTIVE):
+        msg = entry["jsonPayload"]["MESSAGE"]
+        assert "fastpath auditor: " in msg
+        body = msg.split("fastpath auditor: ", 1)[1]
+        got_fields = [tok.split("=", 1)[0] for tok in body.split(" ")]
+        assert got_fields == expected_fields
+        for severity in ("INFO", "DEFAULT", None):
+            variant = {**entry, "severity": severity}
+            for exclusion in EXCLUSIONS:
+                assert not matches_either_way(_filter(exclusion), variant), (exclusion, severity)
+            if severity is not None:
+                assert not matches(_agent_rule(), _as_the_agent_reads_it(variant)), severity
+
+    summary_filter, alert_filter, diag_filter = _canary_deploy_filters()
+    warning = _on_node(SAMPLED[AGENT_WARNINGS][0])
+
+    for entry in (AUDITOR_SUMMARY_QUIET, AUDITOR_SUMMARY_ACTIVE):
+        assert matches(summary_filter, _on_node(entry)), entry
+        assert not matches(summary_filter, _on_node(entry, SYNTHETIC_PEER_NODE)), entry
+    assert not matches(summary_filter, _on_node(FLEET_AUDIT_LINE))
+    assert not matches(summary_filter, _on_node(COMMIT_BUDGET_ALERTS[0]))
+    assert not matches(summary_filter, warning)
+
+    for entry in COMMIT_BUDGET_ALERTS:
+        assert matches(alert_filter, _on_node(entry)), entry
+        assert not matches(alert_filter, _on_node(entry, SYNTHETIC_PEER_NODE)), entry
+    assert not matches(alert_filter, _on_node(AUDITOR_SUMMARY_QUIET))
+    assert not matches(alert_filter, warning)
+
+    diagnostics = [
+        journal("2001/02/03 04:06:20 auditor: a round of commits took 7.2s (3 commits; slow past 5s)"),
+        journal("2001/02/03 04:06:20 auditor: spanner commit failed: DeadlineExceeded"),
+        journal(
+            "2001/02/03 04:06:20 auditor: a spanner commit has been under way 1m0.2s, "
+            "past 1m0s: the member stops so that the others take its leases"
+        ),
+        journal(
+            "2001/02/03 04:06:20 service: the process had not stopped 30s after its failure "
+            "(service: auditor: stalled); exiting"
+        ),
+    ]
+    for entry in diagnostics:
+        assert matches(diag_filter, _on_node(entry)), entry
+        assert not matches(diag_filter, _on_node(entry, SYNTHETIC_PEER_NODE)), entry
+        for exclusion in EXCLUSIONS:
+            assert not matches_either_way(_filter(exclusion), entry), (exclusion, entry)
+        assert not matches(_agent_rule(), _as_the_agent_reads_it(entry)), entry
+    assert not matches(diag_filter, _on_node(AUDITOR_SUMMARY_QUIET))
+    assert not matches(diag_filter, warning)
 
 
 def _edge_report_filter(since: str, until: str) -> str:

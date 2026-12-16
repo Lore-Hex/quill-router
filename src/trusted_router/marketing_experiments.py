@@ -188,7 +188,7 @@ AUDIENCES: tuple[Audience, ...] = (
         "sec",
         "For security-conscious AI teams",
         "Verify the gateway build handling each request and choose the downstream policy.",
-        "Sensitive prompts deserve evidence stronger than a policy page.",
+        "Confidential prompts deserve evidence stronger than a policy page.",
     ),
     Audience(
         "fin",

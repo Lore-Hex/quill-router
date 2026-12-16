@@ -138,6 +138,13 @@ def test_a_gated_burst_books_the_same_money_and_redoes_nothing(
     def client(_index: int) -> None:
         start.wait(timeout=30)
         for _round in range(ROUNDS):
+            # Each round gets its own allowance of gate waits, as a route
+            # call does. (In production the reserve and the finalize are
+            # separate calls; one shared allowance here is the stricter
+            # case.) A thread that played both rounds on one allowance could
+            # spend it in the first; its second then ran ungated by design
+            # (allowance_spent), overlapping another client on a slow emulator.
+            workspace_billing_gate.forget_request_waits()
             _request(native, workspace_id, key.hash)
 
     with ThreadPoolExecutor(max_workers=CLIENTS) as pool:

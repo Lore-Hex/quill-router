@@ -74,6 +74,14 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
     routes = sorted([path, sorted(getattr(route, "methods", []) or []),
                      getattr(getattr(route, "endpoint", None), "__qualname__", "")]
                     for path, route in effective_routes(app))
+    # The public directory and its slash alias must never be registered on
+    # the internal, control, actions or isolated settlement surfaces.
+    for path in ("/providers/featherless/models", "/providers/featherless/models/"):
+        directory = [path, ["GET", "HEAD"], "register_public_routes.<locals>.featherless_directory"]
+        published = evidence_surface in {"combined", "public", "observer"}
+        assert routes.count(directory) == int(published)
+        if published:
+            routes.remove(directory)
     # Pin these two public-document redirects to the observer only; all
     # remaining routes must still match the complete frozen inventory.
     for path in ("/openapi.json", "/bedrock-group-buy"):
@@ -156,6 +164,9 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
                           ("/docs/deepseek-harness", "deepseek_harness_docs"),
                           ("/docs/gomodel", "gomodel_docs"),
                           ("/docs/agentrun", "agentrun_docs"),
+                          ("/docs/term-llm", "term_llm_docs"),
+                          ("/docs/freefall", "freefall_docs"),
+                          ("/docs/open-multi-agent", "open_multi_agent_docs"),
                           ("/docs/cut-llm-api-costs", "cut_llm_api_costs_docs"),
                           ("/llm-gateway-pricing", "llm_gateway_pricing"),
                           ("/api/docs", "legacy_api_reference"),
@@ -287,8 +298,15 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
             ))
             routes.append(removed)
         routes.sort()
+    # Account for the reviewed shape_counts startup hook on counting surfaces only.
+    startup = [f.__qualname__ for f in app.router.on_startup]
+    shape_counts_hook = "create_app.<locals>._start_shape_counts"
+    counts_surface = evidence_surface in {"combined", "internal"}
+    assert startup.count(shape_counts_hook) == int(counts_surface)
+    if counts_surface:
+        startup.remove(shape_counts_hook)
     return dict(routes_sha256=hashlib.sha256(json.dumps(routes).encode()).hexdigest(),
-                route_count=len(routes), startup=[f.__qualname__ for f in app.router.on_startup],
+                route_count=len(routes), startup=startup,
                 shutdown=[f.__qualname__ for f in app.router.on_shutdown],
                 state=sorted(vars(app.state)["_state"]))
 
@@ -620,6 +638,29 @@ def test_existing_factory_code_matches_frozen_main_below_worker_branch():
     assert [ast.unparse(d) for d in started.decorator_list] == ["app.on_event('startup')"]
     assert not follow_ups.orelse
     node.body.remove(follow_ups)
+    # And the settle follow-up pass (services/settle_followups), started
+    # only where budget emails are sent.
+    settle_follow_ups, = [s for s in node.body if isinstance(s, ast.If)
+                          and ast.unparse(s.test) == "surface in {'combined', 'control'} and settings.ses_enabled"]
+    settle_started, = settle_follow_ups.body
+    assert isinstance(settle_started, ast.AsyncFunctionDef) and settle_started.name == "_start_settle_follow_ups"
+    assert [ast.unparse(d) for d in settle_started.decorator_list] == ["app.on_event('startup')"]
+    assert not settle_follow_ups.orelse
+    node.body.remove(settle_follow_ups)
+    # And the minute shape counts flusher (services/shape_counts), started in
+    # the serving lifecycle on counting surfaces only.
+    shape_counts_start, = [s for s in node.body if isinstance(s, ast.If)
+                           and ast.unparse(s.test) == "surface in {'combined', 'internal'}"
+                           and len(s.body) == 1
+                           and isinstance(s.body[0], ast.AsyncFunctionDef)
+                           and s.body[0].name == "_start_shape_counts"]
+    assert ast.dump(shape_counts_start) == ast.dump(ast.parse(
+        "if surface in {'combined', 'internal'}:\n"
+        "    @app.on_event('startup')\n"
+        "    async def _start_shape_counts() -> None:\n"
+        "        from trusted_router.services import shape_counts\n"
+        "        shape_counts.start()\n").body[0])
+    node.body.remove(shape_counts_start)
     # And New York Token Exchange's 404 relay, on the public surfaces only.
     public_only, = [s for s in node.body if isinstance(s, ast.If)
                     and ast.unparse(s.test) == "surface in {'combined', 'public'}"
@@ -1235,3 +1276,91 @@ def test_workspace_wait_timing_excludes_wait_and_capacity_parser_accepts_it(
     assert parsed['service_seconds'] == .625
     assert parsed['observed_at'] == 123.
     assert parsed['wait_seconds'] == '3.000000'
+
+
+def test_worker_registry_tracks_alive_finished_restart_and_start_failure(monkeypatch):
+    from trusted_router.services import settle_drain_observability as obs
+
+    monkeypatch.setattr(worker, '_STARTED_WORKERS', [])
+    monkeypatch.setattr(obs, 'install_logging', lambda: (lambda: None))
+    monkeypatch.setattr(obs, 'init_alerting', lambda _settings: (lambda: None))
+    monkeypatch.setattr(worker, 'monitor_worker', lambda *args: None)
+    monkeypatch.setattr(worker, 'run_worker', lambda _settings, stop, **_kw: stop.wait(5))
+
+    pre_start_checks: list[bool] = []
+    fail_start = False
+    real_start = threading.Thread.start
+
+    def intercepted_start(self: threading.Thread) -> None:
+        if self.name == 'settle-drain-loop':
+            pre_start_checks.append(worker.all_workers_finished())
+            if fail_start:
+                raise RuntimeError('cannot start worker')
+        real_start(self)
+
+    monkeypatch.setattr(threading.Thread, 'start', intercepted_start)
+    app = worker.create_worker_app(config())
+
+    # Cycle 1: before start() runs, thread is not alive and finished is unset.
+    with TestClient(app):
+        pass
+    assert worker.all_workers_finished() is True
+
+    # Cycle 2 on the same app: worker_finished.clear() resets the event before append,
+    # and a start() failure re-raises and removes the failed entry.
+    fail_start = True
+    with pytest.raises(RuntimeError, match='cannot start worker'), TestClient(app):
+        pass
+    assert pre_start_checks == [False, False]
+    assert worker.all_workers_finished() is True
+
+
+def test_worker_cleanup_runs_only_on_shutdown_including_late_exit(monkeypatch):
+    from trusted_router.services import settle_drain_observability as obs
+
+    cleaned: list[str] = []
+    monkeypatch.setattr(worker, '_STARTED_WORKERS', [])
+    monkeypatch.setattr(obs, 'install_logging', lambda: (lambda: cleaned.append('logging')))
+    monkeypatch.setattr(obs, 'init_alerting', lambda _settings: (lambda: cleaned.append('alerting')))
+    monkeypatch.setattr(worker, 'monitor_worker', lambda *args: None)
+
+    # 1. Early worker exit while stop is unset does not tear down logging/alerting before shutdown.
+    early_started = threading.Event()
+    early_threads: list[threading.Thread] = []
+
+    def early_exit(_settings, _stop, **_kw):
+        early_threads.append(threading.current_thread())
+        early_started.set()
+
+    monkeypatch.setattr(worker, 'run_worker', early_exit)
+    app_early = worker.create_worker_app(config())
+    with TestClient(app_early):
+        assert early_started.wait(5.0)
+        early_threads[0].join(5.0)
+        assert not early_threads[0].is_alive()
+        assert cleaned == []
+    assert cleaned == ['alerting', 'logging']
+
+    # 2. Worker that outlives SHUTDOWN_JOIN_SECONDS runs deferred cleanup on exit.
+    cleaned.clear()
+    entered, release = threading.Event(), threading.Event()
+    late_threads: list[threading.Thread] = []
+
+    def late_exit(_settings, _stop, **_kw):
+        late_threads.append(threading.current_thread())
+        entered.set()
+        release.wait()
+
+    monkeypatch.setattr(worker, 'run_worker', late_exit)
+    monkeypatch.setattr(worker, 'SHUTDOWN_JOIN_SECONDS', 0.0)
+    app_late = worker.create_worker_app(config())
+    try:
+        with TestClient(app_late):
+            assert entered.wait(5.0)
+        assert cleaned == []
+    finally:
+        release.set()
+        for t in late_threads:
+            t.join(5.0)
+    assert not late_threads[0].is_alive()
+    assert cleaned == ['alerting', 'logging']

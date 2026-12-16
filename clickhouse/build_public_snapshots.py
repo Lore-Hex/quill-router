@@ -10,6 +10,7 @@ import dataclasses
 import datetime as dt
 import json
 import os
+import statistics
 import subprocess
 import sys
 from typing import Any
@@ -481,6 +482,23 @@ def build_snapshots(
         provider_rank_min_samples=30,
         rank_min_ttft_samples=3,
     )
+    # Keep sustained calls out of uptime and the latency leaderboard. Their
+    # own first-token observations can still fill gaps in the picker, without
+    # a second probe or another ClickHouse query.
+    starts: dict[tuple[str, str], list[int]] = {}
+    for sample in evidence_samples or ():
+        first = sample.first_token_milliseconds
+        if (
+            sample.source == "synthetic_throughput" and sample.status == "success"
+            and sample.usage_type == "Credits" and sample.output_tokens >= 128
+            and first and 0 < first <= (sample.elapsed_milliseconds or 0)
+        ):
+            starts.setdefault((sample.provider, sample.model), []).append(first)
+    for row in evidence["models"]:
+        times = starts.get((row["provider"], row["model"]), [])
+        if len(times) >= 2:
+            row["p50_probe_ttft_ms"] = statistics.median(times)
+            row["probe_ttft_sample_count"] = len(times)
     evidence.update(
         {
             "generated_at": generated_at,

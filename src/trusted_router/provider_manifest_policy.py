@@ -8,9 +8,11 @@ from typing import Any
 
 from trusted_router.pricing import provider_manifest_price_profile_is_valid
 from trusted_router.provider_contracts import (
-    DREX_DECISIONS,
+    DEEPINFRA_DECISIONS,
+    DEEPSEEK_FLASH_1214,
     KEV_DECISION,
     KEV_NATIVE,
+    NEMOTRON_DECISION,
     SOLAR_DECISIONS,
     baseten_systemone_model_reviewed,
 )
@@ -53,6 +55,9 @@ EXPIRING_PROVIDER_MANIFEST_SLUGS = frozenset(
         "hixtube",
         "muna",
         "negbeta",
+        "particle",
+        "primalabs",
+        "liquid",
         "lyber",
         "doubleword",
         "coralbricks",
@@ -76,10 +81,14 @@ EXPIRING_PROVIDER_MANIFEST_SLUGS = frozenset(
         "decisionmodelsio-eu",
     }
 )
-# These providers do not expire as a whole. Only the specified promotional
-# offers need a row deadline, and a missing deadline cannot extend an offer.
-ROW_ONLY_PRICE_DEADLINES = {"deepinfra": DREX_DECISIONS, "siliconflow": frozenset({KEV_DECISION}),
-                            "bfl": frozenset({"black-forest-labs/flux-3-1-image"})}
+# Only these offers need a row deadline, not their entire provider. This
+# includes the dated release mapped to DeepSeek's rolling Flash tariff.
+ROW_ONLY_PRICE_DEADLINES = {
+    "deepinfra": frozenset(DEEPINFRA_DECISIONS),
+    "siliconflow": frozenset({KEV_DECISION}),
+    "bfl": frozenset({"black-forest-labs/flux-3-1-image"}),
+    "deepseek": frozenset({DEEPSEEK_FLASH_1214}),
+}
 PROVIDER_MANIFEST_MAX_AGE_DAYS = 14
 EXPIRED_PROVIDER_MANIFEST = datetime.min.replace(tzinfo=UTC)
 # The price refresh holds one listed route the provider has refused to serve
@@ -135,8 +144,13 @@ def decision_manifest_price_is_valid(row: dict[str, Any]) -> bool:
                 and row.get("azure_model_name") == "Microsoft-Decision-1.1" and row.get("azure_model_version") == "1"
                 and row.get("azure_model_format") == "Microsoft" and row.get("azure_deployment_sku") == "GlobalStandard")
             or (row.get("upstream_id") == model_id and baseten_systemone_model_reviewed(model_id, model_id))
-            or (model_id in DREX_DECISIONS and row.get("upstream_id") == model_id
-                and isinstance(row.get("pricing_valid_until"), str))
+            or (model_id in DEEPINFRA_DECISIONS and row.get("upstream_id") == DEEPINFRA_DECISIONS[model_id]
+                and isinstance(row.get("pricing_valid_until"), str)
+                and (model_id != NEMOTRON_DECISION or (
+                    row.get("pricing_source") == "https://api.deepinfra.com/models/list"
+                    and row.get("context_length") == 131072 and prompt == 42_000
+                    and row.get("input_modalities") == ["text"] and row.get("output_modalities") == ["decision"]
+                )))
             or (model_id in SOLAR_DECISIONS and row.get("upstream_id") == model_id.removeprefix("upstage/")
                 and row.get("pricing_source") == f"https://console.upstage.ai/docs/models/{row['upstream_id']}")
             or (model_id == KEV_DECISION and row.get("upstream_id") == KEV_NATIVE

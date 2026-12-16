@@ -417,7 +417,192 @@ locals {
   # Off switch: pin 94b6c4c62 again, one node at a time. It reads every
   # policy member the control plane publishes today, so no switch moves
   # first; going further back follows 94b6c4c62's notes above.
-  fastpath_release        = "ffb606338767788f81826e5d4922da951b4aaca5"
+  # 835a33c5e: main after #3431. Its fastpath/ changes since ffb606338:
+  #   - #3431: the settle log banks a hundred hedges, not ten. The long-run
+  #     share is the same: a first call still earns a tenth of one. On
+  #     2026-12-11 one owner's settle log records waited seconds for their
+  #     acknowledgement, over hours; the minute totals fit the bank of ten
+  #     being spent early in a stall, so later held batches got no second
+  #     copy, and the heartbeats waiting on them were answered "retry". The
+  #     bank's hundred carry at most 6.25 MiB beyond the first calls, and a
+  #     node starts with it full. The owner's minute line also says how many
+  #     hedges were withheld for their size (hedges_withheld_size). Live
+  #     once a node runs it.
+  #   - #3331: a refund the edge writes to the drain log carries its
+  #     authorization's boot, in the refund's money, as Python's refunds do
+  #     since #3331 (the load generator's settles and refunds carry it too).
+  #     And the auditor no longer holds a pack for a winner whose boot
+  #     nothing states: it writes the record without one, alerts, and marks
+  #     the pack done. On ffb606338 such a refund kept its pack's other
+  #     records unwritten and its lease unretired for good.
+  #   - #3401: the authorize request's speech_input_bytes is declared as
+  #     Python's schema declares it. A request that carries it passes to
+  #     Python as the other priced extras do, and the decide shadow does not
+  #     compare it. Audio routes already pass by their route type.
+  #   - #3283: fifteen more model names the alias table accepts, as
+  #     Python's does.
+  #   - test vectors (the model publications and the price refreshes).
+  # No policy member, flag, startup attribute or wire format changes. The
+  # boot is one more member of a refund's money, which ffb606338's auditor
+  # ignores: while a node still runs ffb606338, its auditor holds a pack
+  # for an unbound refund as before, and this release's auditor finishes
+  # that pack on its own sweep. So the switches stay as they are (soft caps
+  # shadow, strict keys and key windows enforce, hosted decide on), and the
+  # nodes may run either release while one is replaced.
+  # Off switch: for the hedges alone, fastpath_settle_hedge = "0"
+  # (docs/runbooks/fastpath-deploy.md, "The settle log's hedge"). For the
+  # release, pin ffb606338 again, one node at a time. It reads every policy
+  # member the control plane publishes today, so no switch moves first;
+  # going further back follows ffb606338's notes above.
+  # 99b622bb7: main after #3453. Its fastpath/ changes since 835a33c5e:
+  #   - #3454: the decide shadow reads the gate's narrowed in-flight
+  #     refusal as the gate's own, not a disagreement, and raises its race
+  #     alerts only when the count changes. The shadow answers nothing.
+  #   - #3453: the decide line counts, by a fixed name, why an answer asked
+  #     for no ticket. It answers nothing.
+  #   - #3414: a key or workspace with a batch restriction, or a key with
+  #     the batch:run scope, leaves the edge's cohort (key_scope,
+  #     workspace_unavailable), so Python decides it, as for any key the
+  #     edge does not admit.
+  #   - test vectors (the price refreshes and the key vectors of #3414).
+  # No policy member, flag, startup attribute or wire format changes, so
+  # the switches stay as they are and the nodes may run either release
+  # while one is replaced.
+  # Off switch: pin 835a33c5e again, one node at a time. It reads every
+  # policy member the control plane publishes today, so no switch moves
+  # first; going further back follows 835a33c5e's notes above.
+  # 6cca24c2e: main after #3491. Its fastpath/ changes since 99b622bb7:
+  #   - #3492: a lease is retired only when no unsettled authorization row
+  #     names it: the auditor's close and the mark of its last pending pack,
+  #     the two places either release retires a lease, read
+  #     tr_gateway_authorization_by_lease in their own transaction. Each
+  #     auditor also sweeps the closed leases not yet retired
+  #     (tr_lease_by_retirement, on state and retire_at), retiring each in a
+  #     transaction of its own once no pack is pending and no open row names
+  #     it. A closed lease an open row keeps past DrainOverdue raises
+  #     retire_overdue. fastpathctl status counts the closed leases not yet
+  #     retired and names the open row that keeps each (first 100), and its
+  #     shutdown check no longer reports the workspace closed, exiting 3,
+  #     while one is left; fastpathctl audit's JSON gains
+  #     status.ClosedUnretired. Nothing writes lease_id yet, so every close
+  #     retires as before; the sweep's first pass retires any lease that
+  #     closed earlier and was never retired, once no pack of its is
+  #     pending. The ones in production were checked before this pin: each
+  #     closed by the auditor, with no gap, no hold, no pending pack, and
+  #     consumed plus returned equal to granted.
+  #   - #3445: the schema file carries tr_gateway_authorization.lease_id,
+  #     zero_reap_at and finalized_generation_id, tr_lease.admit_floor, and
+  #     their indexes, applied in production before this release.
+  #   - test vectors (the model publications and the price refreshes).
+  # No policy member, flag, startup attribute or node protocol changes (the
+  # node's requests, the settle log's records and the winners' encoding). A
+  # node on 99b622bb7 retires at close and at the last pack's mark as
+  # before, which is the same answer while no row carries lease_id, so the
+  # nodes may run either release while one is replaced. This release must
+  # be on every node before anything writes lease_id (the next step of the
+  # plan, section 4.1).
+  # Off switch: pin 99b622bb7 again, one node at a time, before any writer
+  # of lease_id is turned on. It reads every policy member the control
+  # plane publishes today, so no switch moves first; going further back
+  # follows 99b622bb7's notes above.
+  # ff038f48c (#3505): keep the BYOK twin with a last-resort prepaid host
+  # during candidate ordering. Other fastpath changes since 6cca24c2e are
+  # tests/vectors only. No schema, policy field or lease protocol changes.
+  # Both versions consume the signed prepaid floors; mixed BYOK admissions
+  # pass to Python. Roll back to 6cca24c2e one drained node at a time.
+  # 8175510a1 (#3517): every leased row keeps its lease's id. The edge's
+  #   leased insert writes tr_gateway_authorization.lease_id, reading the
+  #   lease's retire_at and admit_floor under a keyed guard on tr_lease in
+  #   the same transaction, and refuses the row if the lease is gone or
+  #   retired, or the authorization's created_at precedes admit_floor
+  #   (compared in nanoseconds); an unleased authorize names no lease. The
+  #   front door always opens the owner's sealed envelope and answers with
+  #   Lease, or failed when OpenWith fails, never admitted without Lease,
+  #   and the is-ours read-back checks the lease id. Python's leased
+  #   admission writes lease_id only when the front door's answer carries
+  #   Lease, so the first node on this release turns on both writers; while
+  #   a node is on ff038f48c its admissions write NULL lease_id as before,
+  #   and the retirement guard (6cca24c2e) on every release here keeps a
+  #   named lease until no open row names it. Other fastpath changes since
+  #   ff038f48c are tests and vectors only. No schema, policy field, flag or
+  #   startup attribute changes. The load generator takes this pin too, and
+  #   is reset onto it before the first node: its Go client rejects an
+  #   unknown Lease field from a node on this release, while this release's
+  #   client reads an older node's answer without Lease. Applying the
+  #   metadata alone leaves its installed tools unchanged.
+  # Off switch: pin ff038f48c again, one drained node at a time; it stops new
+  # lease_id writes and keeps the retirement guard and sweep for rows
+  # already written. Once any node has run this release, never pin any node
+  # below 6cca24c2e: an older release retires a lease that an open row still
+  # names. Rolling forward again repeats the wait for old writers and the
+  # final backfill (docs/runbooks/fastpath-deploy.md, "Writing lease_id on
+  # leased rows: the release order").
+  # 3d7a85424 (#3524, #3536): two fixes on 8175510a1, no wire, schema, flag
+  #   or startup attribute changes. #3524: a lone slow boot read on the edge's
+  #   decide path is counted but pages edge_decide_pass_slow only beside
+  #   another within ten periods on the node. #3536: the store treats only
+  #   spanner.ErrRowNotFound as an absent row; any other read error is
+  #   returned as an error instead of being taken for a missing row. Other
+  #   fastpath changes since 8175510a1 are tests and test vectors. Roll back
+  #   to 8175510a1 one drained node at a time; the 6cca24c2e floor above
+  #   still applies.
+  # 65dd82ae5 (#3547, #3545): no wire, schema, node flag or startup attribute
+  #   changes. #3547 changes how the auditor sizes, retries and isolates its
+  #   commits and pauses a lease's drain; docs/runbooks/fastpath-alerts.md
+  #   ("Commit budgets, quarantine and repeated commit failures", "The
+  #   auditor's minute summary line") has the limits, the four new alert kinds
+  #   and what to do for each. infra/fastpath_alerts.tf is applied before this
+  #   pin. It also tags commits fastpath-commit-v2 and asks for their stats,
+  #   leaves unchanged holds unwritten, checks commit results more strictly
+  #   before acking, and refuses a shard past 63 (MAX_CREDIT_SHARDS) in the
+  #   store's readCreditRows, readLeaseMoney and readGranted. #3545 adds
+  #   fastpathctl lease-id-backfill and lease-census, run only by hand, and
+  #   moves the node's key loading to internal/frontdoor with the same checks.
+  #   Take it on ONE node first and pass the canary gate
+  #   (docs/runbooks/fastpath-deploy.md, "One-node canary gate for auditor
+  #   commit budgets") before the other node and then the load generator. Roll
+  #   back to 3d7a85424, never below it once a node has run this release: that
+  #   release reads the several packs a lease may now have and tells an absent
+  #   row from a failed read.
+  # 0a9419f01 (#3563, #3566): the first of two releases for a heartbeat's
+  #   token counts and endpoint (docs/runbooks/fastpath-deploy.md, "A record
+  #   field the auditors must read first"). Every reader takes them, and the
+  #   two defaults that write them (RecordFullHeartbeat, AnswerReapSnapshot)
+  #   are off, so ordinary traffic has the same records and answers as on
+  #   65dd82ae5. No schema, policy member, node flag or startup attribute
+  #   changes. What else changes on a node:
+  #   - the auditor refuses a commit that writes a hold whose snapshot is not
+  #     whole, never reaps a hold with no snapshot that no hand-off listed,
+  #     and stops a drain at a zero reap whose row disagrees with its hold.
+  #     It checks a winner pack and a stored reap more strictly, and reads
+  #     one more row by primary key to confirm a zero reap.
+  #     fastpathctl audit lists such holds, so each workspace with a
+  #     lease is audited with this release's own fastpathctl before the pin;
+  #   - a front door refuses a heartbeat with a number missing or null, and
+  #     reads an owner's answer strictly: one that breaks the rules is an
+  #     owner not reached;
+  #   - a drain row the auditor cannot apply is logged once a lease, and
+  #     raises the existing unappliable_record alert.
+  #   Other fastpath changes since 65dd82ae5 are tests, the canary gate's test
+  #   package and test vectors. Both nodes and the load generator must run this
+  #   release before the next one, with both defaults on, is pinned. Roll back
+  #   to 65dd82ae5 one drained node at a time, and only until that next release
+  #   has run on any node.
+  # 8e2c7e611 (#3569, #3578): the second of the two. What changes on a node:
+  #   - both defaults are on: an owner keeps a heartbeat's token counts and
+  #     endpoint in its records, and a front door answers a reap with
+  #     SnapshotSeq and, for a hold a heartbeat with counts reached, Snapshot.
+  #     The control plane reads both since #3568 and sends no counts until
+  #     TR_FASTPATH_HEARTBEAT_FIELDS is set, only once every node runs this;
+  #   - an owner that refuses a request for want of lease room asks for a
+  #     lease with twice the room the request needs, not once, on top of the
+  #     spend it counted before and within the same minimum and maximum
+  #     (docs/design/fast-admission-widening.md, "Amended 2026-12-16").
+  #   No schema, policy member, node flag or startup attribute changes. Once
+  #   any node has run this, no node goes below 0a9419f01. Roll back to
+  #   0a9419f01, one drained node at a time, and only while the control plane
+  #   does not send the counts.
+  fastpath_release        = "8e2c7e6117bf678a93a52836e8108487236eb143"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -435,6 +620,42 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "8e2c7e6117bf678a93a52836e8108487236eb143" = {
+      fastpath   = "00050954a206cf6fe1a98296fd0cd813bdb30b1560fc514e440fb1820d608105"
+      sha256sums = "811d53b38fc56630248142f98b7d508464c2c4d30385d0b1c96c5288898e42f0"
+    }
+    "0a9419f019468072032e1ab501eba1b52c13c779" = {
+      fastpath   = "5459587de7c5c17b4af6ab5ef03aba685ed3cc5b450176b5fa6840a3ca32b70b"
+      sha256sums = "3aceb8c2b1d394b487314f6ecfaca4cd3dbb8b722938ce9dc6822904e5136d7c"
+    }
+    "65dd82ae5b8c925c6190f225aaa9b7d20b623767" = {
+      fastpath   = "88740214f41bf597854f3aa60b81fe02a65fec0808dfa26062e8c2e86a34cb66"
+      sha256sums = "4d48bcfc7b5a7e60a83812abe97a48261ae99a96a0bfc71eb1fb5cd747df659f"
+    }
+    "3d7a85424ecc07d4e4d6fe334825b64596cdaf29" = {
+      fastpath   = "fb6785899946341d0851391aeae28611277dfe2721de4d9a95204d970ad951a4"
+      sha256sums = "89af1f72e9e07e07804f5e967dc12d67b21b411bb27806855e56bf8045ab3e40"
+    }
+    "8175510a1f430c8f0368503bd8da2884775cbabc" = {
+      fastpath   = "e691e60d9891bcd54302e503e7fa52e168796a89779aed12cb77fb95faed9853"
+      sha256sums = "26a4289fe05e2d3f867a528b7d2d1bc28275342a19ce968aa8558b41ba43f152"
+    }
+    "ff038f48c139faec20c7b22bd4fa277039e0a6c2" = {
+      fastpath   = "abeb4dbd7be925fd15a38c6693ee7f4eaf463b641b37d4dab731500a32943f1e"
+      sha256sums = "0894a45eee6ec5ddd6b9d8441e841d27656cca3ff76f2d393d5b8a3971cc94f8"
+    }
+    "6cca24c2e59bb1e62a4f22e26d0169be6b538fc4" = {
+      fastpath   = "560d4cbe18c619df281f564c94a45933277d6bfba35e904fae3e6f27089f0921"
+      sha256sums = "dd7c28537e2de7829530d3fb3a4bddd086f226acb93eadd5bfebf63b12b7c0d3"
+    }
+    "99b622bb7cfdeb2ee92a8f012ecb521dbef990bc" = {
+      fastpath   = "9b6a34ccb4920040ce0ed7152bfb767a416a6857f433622e18cf9567f9d27c4d"
+      sha256sums = "70927cd39901fe4b57f2df6c2334822cff46e27896c2ea43b7874fca590365e6"
+    }
+    "835a33c5e1e1c6d376dd4998970ef3428fb00fae" = {
+      fastpath   = "7cee62e9ce32da7749a104043e46388c5d7904d8eeebbac2425e2c13f6dbee0b"
+      sha256sums = "cc247a465582d7a4f4511606e011a335997304212995b23292774aaf6326ef59"
+    }
     "ffb606338767788f81826e5d4922da951b4aaca5" = {
       fastpath   = "5d2d12b144b697058fbc0237d502dc8da2dd33259d9853934574eebc92aeac6d"
       sha256sums = "db1e49cf39fa0dd24866ef8f36407ae03b8aaf6126be9098b26c2c6cd8d18e0a"
@@ -687,9 +908,14 @@ resource "google_pubsub_topic" "fastpath_settle_log" {
 # The record topic: each request's full record and each winner's outcome,
 # unordered.
 resource "google_pubsub_topic" "fastpath_records" {
+  # 31 days (Pub/Sub's most), so a settled request's published record stays on
+  # the topic until the stager stages it or the archive writes it; once Stage
+  # A's marked settles run, the auditor writes their generation record and key
+  # usage from that staged full record
+  # (docs/design/fast-admission-terminals.md section 4.3, step 6).
   project                    = local.gcp_project_id
   name                       = "records"
-  message_retention_duration = "604800s"
+  message_retention_duration = "2678400s"
 
   message_storage_policy {
     allowed_persistence_regions = [local.fastpath_region]
@@ -714,11 +940,18 @@ resource "google_pubsub_subscription" "fastpath_auditor" {
 
 # The record stager's subscription to the record topic.
 resource "google_pubsub_subscription" "fastpath_stager" {
+  # 31 days (Pub/Sub's most): today the router writes generation records and
+  # key usage itself in typed_finalize_leased_result and the stager stages the
+  # published record for pending packs' tr_lease_record writes; once Stage A's
+  # marked settles run, the auditor writes their generation record and key
+  # usage from the staged full record, so those are lost only if both the
+  # stager and the records archive stay behind 31 days
+  # (docs/design/fast-admission-terminals.md section 4.3, step 6).
   project                    = local.gcp_project_id
   name                       = "stager"
   topic                      = google_pubsub_topic.fastpath_records.id
   ack_deadline_seconds       = 10
-  message_retention_duration = "604800s"
+  message_retention_duration = "2678400s"
 
   expiration_policy {
     ttl = ""
@@ -753,19 +986,26 @@ resource "google_storage_bucket_iam_member" "fastpath_archive_writer" {
 }
 
 resource "google_pubsub_subscription" "fastpath_archive" {
+  # Each archive subscription keeps its topic's retention: settle-log stays
+  # at 7 days; records keeps 31 days (Pub/Sub's most). Today the router writes
+  # generation records and key usage itself in typed_finalize_leased_result;
+  # once Stage A's marked settles run, a confirmed marked settle's generation
+  # record and key usage are lost only if both the stager and the records
+  # archive stay behind 31 days
+  # (docs/design/fast-admission-terminals.md section 4.3, step 6).
   for_each = {
-    "settle-log" = google_pubsub_topic.fastpath_settle_log.id
-    "records"    = google_pubsub_topic.fastpath_records.id
+    "settle-log" = { topic = google_pubsub_topic.fastpath_settle_log.id, retention = "604800s" }
+    "records"    = { topic = google_pubsub_topic.fastpath_records.id, retention = "2678400s" }
   }
 
   project = local.gcp_project_id
   name    = "${each.key}-archive"
-  topic   = each.value
+  topic   = each.value.topic
   # Pub/Sub keeps a Cloud Storage subscription's deadline at its
   # max_duration whatever is asked for, so this says the same, and a plan is
   # clean. At 300 every apply asked again.
   ack_deadline_seconds       = 60
-  message_retention_duration = "604800s"
+  message_retention_duration = each.value.retention
 
   expiration_policy {
     ttl = ""

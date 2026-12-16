@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"cloud.google.com/go/spanner"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -109,6 +110,12 @@ func (b *blocking) Reap(ctx context.Context, _ store.LeaseRef, _ int64, _ time.T
 func (b *blocking) CloseLease(ctx context.Context, _ store.LeaseRef, _ int64, _, _ time.Time) (store.CloseResult, error) {
 	return store.CloseResult{}, b.block(ctx, "CloseLease")
 }
+func (b *blocking) ScanUnretired(ctx context.Context, _ store.LeaseRef, _ int) ([]store.LeaseRef, error) {
+	return nil, b.block(ctx, "ScanUnretired")
+}
+func (b *blocking) RetireLease(ctx context.Context, _ store.LeaseRef) (store.RetireResult, error) {
+	return store.RetireResult{}, b.block(ctx, "RetireLease")
+}
 func (b *blocking) ScanExpired(ctx context.Context, _ time.Time, _ int) ([]store.Expired, time.Time, error) {
 	return nil, time.Time{}, b.block(ctx, "ScanExpired")
 }
@@ -168,6 +175,8 @@ func TestEveryStoreCallHasADeadline(t *testing.T) {
 			_, err := rs.CloseLease(ctx, ref, 1, time.Time{}, time.Time{})
 			return err
 		},
+		"runtime ScanUnretired":      func() error { _, err := rs.ScanUnretired(ctx, store.LeaseRef{}, 1); return err },
+		"runtime RetireLease":        func() error { _, err := rs.RetireLease(ctx, ref); return err },
 		"ticker ScanExpired":         func() error { _, _, err := ts.ScanExpired(ctx, time.Time{}, 1); return err },
 		"ticker AuditorMarkDraining": func() error { _, _, err := ts.AuditorMarkDraining(ctx, ref, time.Time{}); return err },
 		"ticker ScanDraining":        func() error { _, err := ts.ScanDraining(ctx, "r", ref, 1); return err },
@@ -185,7 +194,7 @@ func TestEveryStoreCallHasADeadline(t *testing.T) {
 		},
 	}
 	// Every method of every store interface is called.
-	if n := 9 + 3 + 7 + 2; len(calls) != n {
+	if n := 11 + 3 + 7 + 2; len(calls) != n {
 		t.Fatalf("%d calls, of %d", len(calls), n)
 	}
 	for name, call := range calls {
@@ -348,6 +357,18 @@ func (h *hanging) CloseLease(ctx context.Context, ref store.LeaseRef, version in
 	ctx, cancel := relaxed(ctx)
 	defer cancel()
 	return h.flaky.CloseLease(ctx, ref, version, drainRead, now)
+}
+
+func (h *hanging) ScanUnretired(ctx context.Context, after store.LeaseRef, limit int) ([]store.LeaseRef, error) {
+	ctx, cancel := relaxed(ctx)
+	defer cancel()
+	return h.flaky.ScanUnretired(ctx, after, limit)
+}
+
+func (h *hanging) RetireLease(ctx context.Context, ref store.LeaseRef) (store.RetireResult, error) {
+	ctx, cancel := relaxed(ctx)
+	defer cancel()
+	return h.flaky.RetireLease(ctx, ref)
 }
 
 // TestACommitThatHangsEndsAtItsDeadline: a commit held on the client's
@@ -872,4 +893,154 @@ func TestEveryPartNotesItsCallsInTheProcessSet(t *testing.T) {
 			t.Fatalf("the %s notes its calls in %p, not the process's %p", name, got, processCalls)
 		}
 	}
+}
+
+type nilGRPCStatusErr struct{}
+
+func (nilGRPCStatusErr) Error() string              { return "nil grpc status" }
+func (nilGRPCStatusErr) GRPCStatus() *status.Status { return nil }
+
+type okGRPCStatusErr struct{}
+
+func (okGRPCStatusErr) Error() string              { return "non-nil ok status" }
+func (okGRPCStatusErr) GRPCStatus() *status.Status { return status.New(codes.OK, "ok") }
+
+func TestCommitErrorClassificationAndClass(t *testing.T) {
+	cases := []struct {
+		name      string
+		err       error
+		wantLocal bool
+		wantClass string
+	}{
+		{"nil", nil, false, "other"},
+		{"plain", errors.New("ws-secret boom"), false, "other"},
+		{"wrapped plain", fmt.Errorf("wrap: %w", errors.New("boom")), false, "other"},
+		{"nil grpc status bare", nilGRPCStatusErr{}, false, "other"},
+		{"nil grpc status wrapped", fmt.Errorf("wrap: %w", nilGRPCStatusErr{}), false, "other"},
+		{"local bare", store.LocalError{Err: errors.New("bad ws-secret")}, true, "local"},
+		{"local wrapped", fmt.Errorf("wrap: %w", store.LocalError{Err: errors.New("bad")}), true, "local"},
+		{"local nil err", store.LocalError{}, true, "local"},
+		{"credit rows incomplete", store.ErrCreditRowsIncomplete, false, "other"},
+		{"credit rows changed", store.ErrCreditRowsChanged, false, "other"},
+		{"write lease row anomaly", errors.New("store: lease changed inside its commit's transaction"), false, "other"},
+		{"context canceled", context.Canceled, false, "Canceled"},
+		{"context deadline", context.DeadlineExceeded, false, "DeadlineExceeded"},
+		{"wrapped deadline", fmt.Errorf("wrap: %w", context.DeadlineExceeded), false, "DeadlineExceeded"},
+		{"spanner canceled", spanner.ToSpannerError(context.Canceled), false, "Canceled"},
+		{"spanner deadline", spanner.ToSpannerError(context.DeadlineExceeded), false, "DeadlineExceeded"},
+		{"invalid argument", status.Error(codes.InvalidArgument, "bad"), true, "InvalidArgument"},
+		{"invalid argument wrapped", fmt.Errorf("wrap: %w", status.Error(codes.InvalidArgument, "bad")), true, "InvalidArgument"},
+		{"failed precondition", status.Error(codes.FailedPrecondition, "pre"), true, "FailedPrecondition"},
+		{"out of range", status.Error(codes.OutOfRange, "oor"), true, "OutOfRange"},
+		{"spanner invalid argument", spanner.ToSpannerError(status.Error(codes.InvalidArgument, "bad")), true, "InvalidArgument"},
+		{"aborted", status.Error(codes.Aborted, "abort"), false, "Aborted"},
+		{"unavailable", status.Error(codes.Unavailable, "down"), false, "Unavailable"},
+		{"resource exhausted", status.Error(codes.ResourceExhausted, "quota"), false, "ResourceExhausted"},
+		{"grpc deadline", status.Error(codes.DeadlineExceeded, "slow"), false, "DeadlineExceeded"},
+		{"grpc canceled", status.Error(codes.Canceled, "cancel"), false, "Canceled"},
+		{"internal", status.Error(codes.Internal, "int"), false, "Internal"},
+		{"grpc unknown", status.Error(codes.Unknown, "unk"), false, "Unknown"},
+		{"spanner unknown status", spanner.ToSpannerError(status.Error(codes.Unknown, "unk")), false, "Unknown"},
+		{"spanner unknown plain", spanner.ToSpannerError(errors.New("unk")), false, "Unknown"},
+		{"permission denied", status.Error(codes.PermissionDenied, "perm"), false, "PermissionDenied"},
+		{"unauthenticated", status.Error(codes.Unauthenticated, "auth"), false, "Unauthenticated"},
+		{"not found", status.Error(codes.NotFound, "nf"), false, "NotFound"},
+		{"already exists", status.Error(codes.AlreadyExists, "ae"), false, "AlreadyExists"},
+		{"data loss", status.Error(codes.DataLoss, "dl"), false, "DataLoss"},
+		{"unimplemented", status.Error(codes.Unimplemented, "ui"), false, "Unimplemented"},
+		{"non-nil ok", okGRPCStatusErr{}, false, "OK"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isRequestLocalCommitErr(tc.err); got != tc.wantLocal {
+				t.Errorf("isRequestLocalCommitErr(%v) = %v, want %v", tc.err, got, tc.wantLocal)
+			}
+			if got := errorClass(tc.err); got != tc.wantClass {
+				t.Errorf("errorClass(%v) = %q, want %q", tc.err, got, tc.wantClass)
+			}
+		})
+	}
+}
+
+func TestRealOutputAuditorFilterPredicates(t *testing.T) {
+	l := &lines{}
+	b := bound{d: time.Second, j: newJournal(l.logf)}
+	b.failed(context.Background(), "commit", "", store.LocalError{Err: errors.New("ws-secret payload")})
+	if got := l.with("auditor: spanner commit failed:"); len(got) != 1 || got[0] != "auditor: spanner commit failed: local" {
+		t.Fatalf("bound.failed output = %q", l.got)
+	}
+	if strings.Contains(l.got[0], "ws-secret") {
+		t.Fatalf("bound.failed leaked error text: %q", l.got[0])
+	}
+
+	// Slow-round diagnostic line from Runtime.round.
+	rl := &lines{}
+	base := time.Date(2026, 12, 16, 1, 5, 10, 0, time.UTC)
+	var step atomic.Int64
+	rt, err := New(Config{
+		Store:       &blocking{},
+		CommitEvery: time.Hour,
+		MaxBatch:    10,
+		Retry:       time.Millisecond,
+		MaxLife:     time.Minute,
+		Records:     &fakeRecords{},
+		Wait:        time.Second,
+		slowRound:   5 * time.Millisecond,
+		logf:        rl.logf,
+		calls:       newInFlight(),
+		Clock: func() time.Time {
+			if step.Add(1) == 1 {
+				return base
+			}
+			return base.Add(25 * time.Millisecond)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.round(context.Background())
+	if got := rl.with("auditor: a round of commits took "); len(got) != 1 || !strings.Contains(got[0], "(0 commits; slow past 5ms)") {
+		t.Fatalf("round output = %q", rl.got)
+	}
+
+	// Watchdog line from Runtime.watch.
+	wl := &lines{}
+	calls := newInFlight()
+	end := calls.start("commit")
+	defer end()
+	calls.mu.Lock()
+	for id, c := range calls.began {
+		c.at = time.Now().Add(-time.Second)
+		calls.began[id] = c
+	}
+	calls.mu.Unlock()
+	wrt, err := New(Config{
+		Store:       &blocking{},
+		CommitEvery: time.Hour,
+		MaxBatch:    1,
+		Retry:       time.Millisecond,
+		MaxLife:     time.Minute,
+		Records:     &fakeRecords{},
+		Wait:        time.Second,
+		stall:       5 * time.Millisecond,
+		logf:        wl.logf,
+		calls:       calls,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stalled, done := make(chan struct{}), make(chan struct{})
+	go wrt.watch(cancel, stalled, done)
+	select {
+	case <-stalled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("watch did not trigger")
+	}
+	close(done)
+	if got := wl.with("has been under way "); len(got) != 1 {
+		t.Fatalf("watch output = %q", wl.got)
+	}
+	_ = ctx
 }

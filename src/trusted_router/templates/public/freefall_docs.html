@@ -1,0 +1,54 @@
+{% extends "public/_base.html" %}
+{% block body_attributes %}data-docs-code{% endblock %}
+{% block body %}
+<div class="content-document" data-content-toc>
+<p><a href="https://github.com/walidboulanouar/freefall">Freefall</a> is an open-source voice and screen agent for macOS: it watches your screen, listens while you hold the talk shortcut, and clicks and types for you. It reaches TrustedRouter through its <code>openai-compatible</code> provider: set the base URL and a key, then name a TrustedRouter model. Setting names follow Freefall's README and <code>config.py</code> as of <time datetime="2026-12-16">December 16, 2026</time>.</p>
+<section class="content-section" id="why"><h2>Why run Freefall on TrustedRouter</h2>
+<p>Freefall sends screenshots of your screen, and the text of the app you're using, to the model on every step. That makes the question of who can read a request concrete. With TrustedRouter you choose which providers may see it: <a href="/who-can-see-your-data">Open, ZDR or TEE privacy tiers</a>, an EU-focused pool, or the end-to-end encrypted route, behind one key for {{ public_catalog_claim() }}. Keys carry <a href="/docs/spend-controls">daily, weekly and monthly spend limits</a>, which helps when an agent loops on a task.</p>
+</section>
+<section class="content-section" id="config"><h2>Set it up</h2>
+<ol>
+<li>Create a key in <a href="/console/api-keys">Console → API Keys</a> and export it as <code>TRUSTEDROUTER_API_KEY</code>.</li>
+<li>Add these lines to <code>~/.config/freefall/config.toml</code>:</li>
+</ol>
+<pre data-example="config-toml"><code>provider = "openai-compatible:google/gemini-3.1-flash-lite"
+decider = "structured:openai-compatible:google/gemini-3.1-flash-lite"
+
+[base_urls]
+openai-compatible = "{{ api_base_url }}"
+
+[keys]
+openai-compatible = "TRUSTEDROUTER_API_KEY"</code></pre>
+<p><code>provider</code> is the main model and <code>decider</code> the decision model, which answers short questions such as whether a step is done. Without these two lines Freefall keeps its defaults, an OpenRouter model and OpenAI's decision model. <code>[keys]</code> names the environment variable that holds the key; the key itself never enters the file. Freefall ignores <code>base_urls</code> and <code>keys</code> in a <code>freefall.toml</code> inside a project folder, so put them in the user config above. Without the file, set <code>FREEFALL_OPENAI_COMPATIBLE_BASE_URL={{ api_base_url }}</code> and <code>OPENAI_COMPATIBLE_API_KEY</code> instead.</p>
+<p>Then check the key and model, and try a task without acting on it:</p>
+<pre data-example="shell"><code>freefall doctor --ping --ping-spec openai-compatible:google/gemini-3.1-flash-lite
+freefall run --dry-run --provider openai-compatible:google/gemini-3.1-flash-lite \
+  --text "open a new browser tab"</code></pre>
+<p><code>freefall doctor</code> also lists where each part of Freefall sends data, so check its output before the first real task. <code>freefall doctor --ping</code> sends one short text request, so it checks the key and model before Freefall sees your screen. <code>--dry-run</code> shows what Freefall would do and clicks nothing.</p>
+</section>
+<section class="content-section" id="voice"><h2>Where your voice goes</h2>
+<p>The settings above move the screen and the decisions to TrustedRouter, not speech-to-text. Freefall transcribes push-to-talk audio with OpenAI's <code>gpt-4o-mini-transcribe</code> by default. To keep audio on your Mac, add <code>stt = "whisper-local"</code> to the config (or pass <code>--stt whisper-local</code>) and run a local Whisper server as Freefall's README describes. The text of your request then still goes to the model you picked.</p>
+</section>
+<section class="content-section" id="app"><h2>Use it with the macOS app</h2>
+<p>The app's model picker lists a fixed set of providers, so start Freefall's brain yourself with TrustedRouter, and the app connects to it instead of starting its own:</p>
+<pre data-example="serve"><code>export TRUSTEDROUTER_API_KEY=your-trustedrouter-key
+freefall serve --provider openai-compatible:google/gemini-3.1-flash-lite</code></pre>
+<p>Add <code>--decider</code> and <code>--stt</code> too if they aren't in your config. Start it before opening the app, or turn off "Start the brain automatically" in the app's Settings. A brain you start reads keys from its own environment, not from the app's Keychain, which is why the export comes first.</p>
+</section>
+<section class="content-section" id="models"><h2>Which model to choose</h2>
+<p>Freefall needs a model that reads images. Everything after <code>openai-compatible:</code> is the TrustedRouter model ID, slashes included.</p>
+<div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Model ID</th><th scope="col">What it does</th></tr></thead><tbody>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>google/gemini-3.1-flash-lite</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Fast and low-cost, the model Freefall's own examples use.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>anthropic/claude-haiku-5.5</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>A fast Claude model that reads screenshots.</td></tr>
+</tbody></table></div>
+<p>A specific model ID stays on that model but can be served by any provider on its model page in the <a href="/models">catalog</a>. To keep screenshots on providers with zero data retention, <code>trustedrouter/zdr</code> also works, but a pool chooses the model as well as the provider for each request, so it isn't guaranteed to pick one that reads images. Try a task in <code>--dry-run</code> first, and name a specific model if a step fails. Freefall's decision model (<code>--decider</code>) can use the same route, as <code>structured:openai-compatible:&lt;model id&gt;</code>.</p>
+</section>
+<section class="content-section" id="troubleshooting"><h2>Troubleshooting</h2>
+<ul>
+<li><strong>401:</strong> the key is wrong or disabled, or <code>TRUSTEDROUTER_API_KEY</code> is empty in the shell that starts Freefall. Check the key in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li><strong>Requests go to localhost:8000:</strong> the base URL isn't set, so Freefall used its default for <code>openai-compatible</code>. Check <code>[base_urls]</code> in the user config, not a project <code>freefall.toml</code>.</li>
+<li><strong>Model not found:</strong> use the full catalog ID with its vendor prefix, such as <code>google/gemini-3.1-flash-lite</code>.</li>
+</ul>
+</section>
+</div>
+{% endblock %}

@@ -137,7 +137,8 @@ func TestANodeServesItsGatewaysOverTheNetwork(t *testing.T) {
 // declaration of the heartbeat at stream open and a stream's ceiling too.
 func TestAGatewaysAuthorizeCrossesTheNetworkWhole(t *testing.T) {
 	f := newDoor(t, 1)
-	f.owners.admitted[0] = OwnerAdmitted{Status: Admitted, Envelope: "sealed", EndOfLife: start.Add(time.Hour)}
+	_, sealed := envelope(t)
+	f.owners.admitted[0] = OwnerAdmitted{Status: Admitted, Envelope: sealed, EndOfLife: start.Add(time.Hour)}
 	srv := httptest.NewServer(Handler(f.door, nil))
 	t.Cleanup(srv.Close)
 	gw := Gateway{Client: &http.Client{Timeout: 5 * time.Second}, Base: srv.URL}
@@ -324,7 +325,7 @@ func answering(t *testing.T, status int, body string) string {
 func TestAnOwnerNotReachedOverTheNetwork(t *testing.T) {
 	ctx := context.Background()
 	h := HTTPOwners{Client: &http.Client{Timeout: 2 * time.Second}, Scheme: "http"}
-	good := answering(t, http.StatusOK, `{"Status":"won"}`)
+	good := answering(t, http.StatusOK, `{"Status":"won","Charge":0}`)
 	// A connected socket owns its local port but does not listen on it.
 	// Closing a test listener instead lets a later server reuse its port.
 	held, err := net.DialTimeout("tcp", good, 2*time.Second)
@@ -347,7 +348,7 @@ func TestAnOwnerNotReachedOverTheNetwork(t *testing.T) {
 	cut := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", "100")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"Status":"won"}`))
+		_, _ = w.Write([]byte(`{"Status":"won","Charge":0}`))
 		w.(http.Flusher).Flush() // the client reads the value before the cut
 		panic(http.ErrAbortHandler)
 	}))
@@ -372,6 +373,10 @@ func TestAnOwnerNotReachedOverTheNetwork(t *testing.T) {
 		if _, err := h.Terminal(ctx, addr, OwnerTerminal{}); !errors.Is(err, ErrUnreachable) {
 			t.Fatalf("%s: a terminal: %v", name, err)
 		}
+	}
+	noCharge := answering(t, http.StatusOK, `{"Status":"won","Kind":"settle"}`)
+	if _, err := h.Terminal(ctx, noCharge, OwnerTerminal{}); !errors.Is(err, ErrUnreachable) {
+		t.Fatalf("a settle won with no charge: %v", err)
 	}
 	if got, err := h.Terminal(ctx, good, OwnerTerminal{}); err != nil || got.Status != Won {
 		t.Fatalf("an owner that answers: %+v %v", got, err)
@@ -626,5 +631,103 @@ func TestARequestCutShortOrLeftStartsNothing(t *testing.T) {
 	}
 	if got := authorize(context.Background()); got.Status != Admitted || m.held() != before+7 {
 		t.Fatalf("an authorize whose caller waits: %+v, held %d, before %d", got, m.held(), before)
+	}
+}
+
+// TestAuthorizeOverHTTPIncludesLease verifies that /v1/authorize includes the
+// Lease field in its JSON response for an admitted request, omits it on a
+// non-admitted answer, is ignored by permissive JSON decoders (production
+// Python), and is rejected by Go's real front door answer decoder (readOne,
+// which sets DisallowUnknownFields in http.go) when decoding into a pre-Lease
+// struct: an older Go client such as the load generator rejects Lease and
+// therefore takes the same release pin as the nodes.
+func TestAuthorizeOverHTTPIncludesLease(t *testing.T) {
+	ctx := context.Background()
+	leaseID := "abcdefghijklmnopqrstuv"
+	sealed, err := Seal(key, Envelope{
+		Auth: "gwa-http-1", Workspace: "ws-1", Lease: leaseID, Owner: "node-a",
+		Estimate: 40, EndOfLife: start.Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newDoor(t, 1)
+	f.owners.admitted[0] = OwnerAdmitted{Status: Admitted, Envelope: sealed, EndOfLife: start.Add(time.Hour)}
+	srv := httptest.NewServer(Handler(f.door, nil))
+	t.Cleanup(srv.Close)
+
+	reqBody := `{"Workspace":"ws-1","Request":"req-http-1","Estimate":40,"Stream":false,"Boot":"Ym9vdA=="}`
+	resp, err := http.Post(srv.URL+"/v1/authorize", "application/json", strings.NewReader(reqBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d: %s", resp.StatusCode, raw)
+	}
+
+	var rawMap map[string]any
+	if err := json.Unmarshal(raw, &rawMap); err != nil {
+		t.Fatal(err)
+	}
+	if rawMap["Lease"] != leaseID {
+		t.Fatalf("wire JSON Lease = %v, want %q (%s)", rawMap["Lease"], leaseID, raw)
+	}
+
+	// Production Python decodes JSON permissively and ignores unknown fields.
+	type preLeaseAuthorized struct {
+		Status    Status
+		Envelope  string
+		EndOfLife time.Time
+	}
+	var permissive preLeaseAuthorized
+	if err := json.Unmarshal(raw, &permissive); err != nil {
+		t.Fatalf("permissive decode (Python-like): %v", err)
+	}
+	if permissive.Status != Admitted || permissive.Envelope != sealed || !permissive.EndOfLife.Equal(start.Add(time.Hour)) {
+		t.Fatalf("permissive decode got %+v", permissive)
+	}
+
+	// Go clients (frontdoor.Gateway, used by the load generator) decode the
+	// front door's answer with readOne (DisallowUnknownFields in http.go), so
+	// an older Go client without Lease rejects an admitted answer carrying it.
+	var olderGo preLeaseAuthorized
+	if err := readOne(bytes.NewReader(raw), &olderGo); err == nil {
+		t.Fatalf("readOne with DisallowUnknownFields unexpectedly accepted unknown Lease field: %+v", olderGo)
+	}
+
+	// Gateway client decodes Lease too.
+	gw := Gateway{Client: &http.Client{Timeout: 5 * time.Second}, Base: srv.URL}
+	got, err := gw.Authorize(ctx, AuthorizeOf{Workspace: "ws-1", Request: "req-http-2", Estimate: 40, Boot: []byte("boot")})
+	if err != nil || got.Status != Admitted || got.Lease != leaseID {
+		t.Fatalf("Gateway.Authorize: %+v %v, want Lease %q", got, err, leaseID)
+	}
+
+	// Non-admitted response omits Lease on the wire, so even an older Go
+	// client's DisallowUnknownFields decoder accepts it.
+	f.owners.admitted[0] = OwnerAdmitted{Status: Busy}
+	resp2, err := http.Post(srv.URL+"/v1/authorize", "application/json", strings.NewReader(reqBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	raw2, err := io.ReadAll(resp2.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rawMap2 map[string]any
+	if err := json.Unmarshal(raw2, &rawMap2); err != nil {
+		t.Fatal(err)
+	}
+	if _, present := rawMap2["Lease"]; present {
+		t.Fatalf("non-admitted response carried Lease: %s", raw2)
+	}
+	var olderGoBusy preLeaseAuthorized
+	if err := readOne(bytes.NewReader(raw2), &olderGoBusy); err != nil || olderGoBusy.Status != Busy {
+		t.Fatalf("readOne on non-admitted answer: %+v %v", olderGoBusy, err)
 	}
 }

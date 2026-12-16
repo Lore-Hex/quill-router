@@ -31,6 +31,21 @@ behind the same normalized contract without changing callers.
 
 ## Generate an image
 
+### Midjourney and Niji via Youchuan on Atlas Cloud
+
+Use `midjourney/niji-8`, `midjourney/v8.2` or `midjourney/v8.1` with
+`POST /v1/images`. Each request returns four 1024x1024 PNGs. Omit `n` or
+set it to `4`. The price in `pricing.request` covers **all four** images.
+Check `/v1/images/models/midjourney/niji-8/endpoints` for the current rate.
+
+```json
+{"model":"midjourney/niji-8","prompt":"An orange paper boat on a pond at sunset","n":4}
+```
+
+These are managed Credits routes on the GCP gateways. Use plain text up to
+1,024 characters. Select the model by ID, not by adding command flags such as
+`--niji` or `--hd` to the prompt. Image references and edits are not supported.
+
 ### GPT Image 2.5
 
 `openai/gpt-image-2.5-flare` and `openai/gpt-image-2.5-sunburst` route directly
@@ -89,7 +104,7 @@ The buffered response contains one complete, validated image:
 `cost` is the exact settled USD amount; use live endpoint discovery for current
 prices rather than the illustrative value above.
 
-## Size, references, routing, and streaming
+### Gemini size, references, routing, and streaming
 
 - `resolution` accepts `512`, `1K`, `2K`, or `4K`.
 - `aspect_ratio` accepts the values advertised by the model catalog.
@@ -105,7 +120,7 @@ prices rather than the illustrative value above.
   byte-size, and decoded-dimension protections.
 - `provider.only`, `order`, `ignore`, `sort`, and `allow_fallbacks` use the same
   routing contract as other TrustedRouter endpoints.
-- The launch endpoint generates one image per request (`n: 1`).
+- This Gemini endpoint generates one image per request (`n: 1`).
 
 The current Google endpoint does not emit native partial renders, so discovery
 reports `supports_streaming: false`. For clients that request `stream: true`,
@@ -120,12 +135,13 @@ data: [DONE]
 ## Billing and failure semantics
 
 Image billing is all-or-nothing. TrustedRouter reserves a conservative maximum
-before generation, then replaces the hold with provider-reported usage only
-after exactly one complete image passes base64, media-type, byte-size, and
-dimension validation. Provider failures, malformed or truncated output, and
+before generation, then settles the usage or fixed charge only after every
+expected image passes base64, media-type, byte-size, and dimension validation.
+For Atlas Cloud, the quoted and final provider charges must also match the
+catalog rate for the four-image job. Provider failures, malformed or truncated output, and
 client cancellation are refunded and return an error instead of a partial
 image.
 
 The generated image is returned directly from enclave memory and is not stored
-by the TrustedRouter control plane. Google receives the prompt and references
+by the TrustedRouter control plane. The selected provider receives the prompt and any references
 under the provider policy published in the endpoint catalog.

@@ -46,7 +46,7 @@ FALLBACK = (
     b'<!doctype html><html lang="en"><head><meta charset="utf-8">'
     b'<meta name="viewport" content="width=device-width, initial-scale=1">'
     b'<meta name="robots" content="noindex">'
-    b"<title>Page not found | New York Token Exchange</title></head><body>"
+    b"<title>Page not found | NY Token Exchange</title></head><body>"
     b"<h1>Page not found</h1>"
     b'<p>This page doesn\xe2\x80\x99t exist. Start from the <a href="/">New York Token Exchange home page</a>.</p>'
     b"</body></html>"

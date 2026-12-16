@@ -238,7 +238,9 @@ def _assert_lead_log_local_only(
         and record.getMessage().startswith("trustedos_inquiry.lead ")
     ]
     assert len(lead_messages) == 1
-    assert f"recipient={recipient!r}" in lead_messages[0]
+    assert "recipient=" not in lead_messages[0]
+    if recipient is not None:
+        assert recipient not in lead_messages[0]
     assert "name='Ada Lovelace'" in lead_messages[0]
     assert "email='ada@example.com'" in lead_messages[0]
     assert f"company={company!r}" in lead_messages[0]
@@ -509,6 +511,15 @@ def test_trustedos_inquiry_without_ses_log_ships_lengths_not_free_text(
             )
 
     assert response.status_code == 200
+    raw_delivery = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("trustedos_inquiry.delivery_failed ")
+    ]
+    assert len(raw_delivery) == 1
+    assert "recipient=" not in raw_delivery[0]
+    assert "enterprise@trustedrouter.com" not in raw_delivery[0]
+    assert "leads@example.com" not in raw_delivery[0]
     shipped_messages = _scrubbed_trustedos_messages(caplog, "trustedos_inquiry.delivery_failed")
     assert len(shipped_messages) == 1
     _assert_inquiry_log_minimized(shipped_messages[0], company=company, message=message)
@@ -581,6 +592,15 @@ def test_trustedos_inquiry_delivery_failed_log_ships_lengths_not_free_text(
             )
 
     assert response.status_code == 200
+    raw_delivery = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("trustedos_inquiry.delivery_failed ")
+    ]
+    assert len(raw_delivery) == 1
+    assert "recipient=" not in raw_delivery[0]
+    assert "enterprise@trustedrouter.com" not in raw_delivery[0]
+    assert "leads@example.com" not in raw_delivery[0]
     shipped_messages = _scrubbed_trustedos_messages(caplog, "trustedos_inquiry.delivery_failed")
     assert len(shipped_messages) == 1
     _assert_inquiry_log_minimized(shipped_messages[0], company=company, message=message)

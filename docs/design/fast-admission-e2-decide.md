@@ -233,8 +233,8 @@ The flow, per request, in this order:
     G11 fails a test if any budget here grows, and G12 alerts on forwarded
     passes that spent more than 1 s at the edge and on any forwarded pass
     past 25 s in all. The 1 s at the edge runs from the request's arrival,
-    so it includes the body's read and the boot check's read of a boot not
-    cached (up to `BootWait`, 2 s) as well as the decision and the
+    so it includes the body's read and the boot check (which on a cache
+    miss reads the boot from Spanner for up to `BootWait`, 2 s) as well as the decision and the
     admission; each pass past it is counted `at_edge` and again under the
     longest of those four phases (`at_edge.body`, `at_edge.boot`,
     `at_edge.decide`, `at_edge.admit`). The body comes from the caller
@@ -245,9 +245,46 @@ The flow, per request, in this order:
     of a congested node or a path that keeps stalling; one alone is taken
     for a stall outside the edge (2026-11-05: a 4.2 s authorize from a
     europe-west4 enclave, while the node, at about 2% CPU, answered a
-    us-central1 caller in 0.18 s). Lone ones ten periods apart or more
-    never alert, however often they recur; the decide lines and
-    `fastpathwatch edge` show them. Every other slow pass alerts at once.
+    us-central1 caller in 0.18 s). The boot phase (`at_edge.boot`)
+    measures from the end of the body's read to the end of the boot check
+    (`read` to `checked` in `fastpath/internal/edge/edge.go:468-496`,
+    `{SlowPhaseBoot, m.read, m.checked}` in
+    `fastpath/internal/edge/decide_path.go:431-442`), which includes the
+    path check, boot header parsing, the boot cache lookup under `e.mu`,
+    the Ed25519 signature check, any scheduling or GC delay, and, on a
+    cache miss, the Spanner read (`verdictOf` and `boot` in
+    `fastpath/internal/edge/edge.go:693-751`; `ReadBoot` in
+    `fastpath/internal/store/boot.go:48-55`), so even a cache hit can
+    qualify. A pass slow only by that phase (its longest phase, with its
+    time outside that phase no more than 1 s; `ownSlow` in
+    `fastpath/internal/edge/decide_path.go:450-459`) is counted but alerts
+    only beside another `at_edge.boot` pass on the same node within ten
+    periods (`SlowBootPeriods`). A slow `at_edge.boot` pass is most likely
+    the Spanner read on a miss, not always; the pass goes to Python
+    (`boot.unread` once a miss runs out `BootWait`), so nothing is
+    admitted unchecked. Both ten-period windows (`bodySlow` and `bootSlow`
+    in `fastpath/internal/edge/decide_path.go:299-302`) are per node, and
+    body and boot passes do not pair: slow passes on different nodes do
+    not pair with each other (for example, one slow boot pass on each of
+    two nodes shows only in the decide lines and `fastpathwatch edge`),
+    though any one node with two of its own within ten periods still
+    pages. On
+    2026-12-15, one node's Spanner connection stalled about 2 s: its boot
+    read ran out `BootWait`, two inserts ran out their deadline and its
+    switch read timed out in the same seconds, while the other node was
+    normal. Lone ones of either phase at least ten periods apart never
+    alert, however often they recur (for each phase separately on a node,
+    at most six an hour on average over a sustained run, and up to seven
+    in a rolling hour, at the one-minute period; events 9 minutes
+    and 1 second apart can occupy periods ten apart and fail to pair); the
+    decide lines and `fastpathwatch edge` show them. A recurring single-node fault whose
+    slow boot reads come ten or more periods apart pages nothing through
+    this alert (the positive boot cache lasts ten minutes, `BootTTL` in
+    `fastpath/internal/edge/edge.go:225-227`, so that cadence is
+    plausible), and shows in the decide lines and `fastpathwatch edge`.
+    Every other slow pass (including a body or boot pass whose time
+    outside that phase exceeded 1 s, any `at_edge.decide` or
+    `at_edge.admit` pass, and any `in_all` pass) alerts at once.
 13. **Response encoding.** Identity-encoded JSON, `Content-Type:
     application/json`, `Content-Length`, and the bytes FastAPI's pydantic-core
     fast path writes for the 200 (§6): insertion order, raw UTF-8,
@@ -263,25 +300,39 @@ The flow, per request, in this order:
     its authorization id (in the body and both rows) is the handle instead.
 14. **Per-key in-flight limit** at the edge, from the policy's
     `gateway_authorize_max_in_flight_per_key`; over the limit passes. Go
-    never learns "exhausted" from `Busy`. Python's gate is the same count
-    with the same limit (`gateway.py` `authorize_gateway`,
-    `_AUTHORIZE_ADMISSION`, `services/keyed_admission.py`
-    `KeyedConcurrencyAdmission`; `TR_GATEWAY_AUTHORIZE_MAX_IN_FLIGHT_PER_KEY`,
-    4 by default, published in the edge policy): a dict in one Python
-    process's memory, keyed by the request's `api_key_lookup_hash` (or
-    `api_key_hash`), taken before the body is read and given back when the
-    authorize returns, so it counts authorizes being decided, never
-    generations until settle (settle has its own gate of 16). Past it Python
-    answers 429 `rate_limited`, "Too many concurrent requests for this API
-    key", `Retry-After: 1`. Nothing is shared between processes: the
-    `trusted-router` service runs 8 warm instances in each primary region
-    (up to 20), each with its own count, so Python alone already serves up
-    to 4 x its instances of one key at once, and which request it refuses
-    depends on the instance the load balancer picks. The edge's count is
-    the same per edge process (`inflight.go`, held from the pipeline's admit
-    to the answer or the pass), so a deciding edge adds at most 4 per edge
-    node to that bound and never answers more than 4 of a key at once on a
-    node. The gate is a worker bulkhead, not a spend or abuse control: what
+    never learns "exhausted" from `Busy`. Python's gate counts the same
+    authorizes against the same policy limit (`gateway.py`
+    `authorize_gateway`, `_AUTHORIZE_ADMISSION`,
+    `services/keyed_admission.py` `KeyedConcurrencyAdmission`;
+    `TR_GATEWAY_AUTHORIZE_MAX_IN_FLIGHT_PER_KEY`, 12 by default in
+    `config.py`, published in the edge policy), except that only Python
+    narrows its limit to 2 under reserve pressure (Go's limit stays at
+    `gateway_authorize_max_in_flight_per_key` and does not narrow): a dict
+    in one Python process's memory, keyed by the request's
+    `api_key_lookup_hash` (or `api_key_hash`), taken before the body is
+    read and given back when the authorize returns, so it counts authorizes
+    being decided, never generations until settle (settle has its own gate
+    of 16). Past it Python answers 429 `rate_limited`, `Retry-After: 1`,
+    with "Too many concurrent requests for this API key" at the policy's
+    limit, or "Too many concurrent reserves for this API key" when
+    `reserve_under_pressure` (`workspace_billing_gate.py`) narrows Python's
+    limit to 2 while a reserve of the key runs around its workspace queue.
+    Nothing is shared between processes: the `trusted-router` service runs
+    8 warm instances in each primary region (up to 12 per revision by
+    default in `scripts/deploy/_lib.sh`, whose first default of 12 is set
+    before its later fallback of 20 and wins), each with its own count,
+    so Python alone already serves up to 12 x its instances of one key at
+    once, and which request it refuses depends on the instance the load
+    balancer picks. Narrowing under reserve pressure does not cap already
+    admitted work at 2 x its instances: `KeyedConcurrencyAdmission.try_acquire`
+    (`services/keyed_admission.py`) checks new acquisitions only, so
+    narrowing stops new admissions of the key once two of its authorizes are
+    in flight in that process, while those already admitted run on. The edge's
+    count is the same per edge process (`inflight.go`, held from the
+    pipeline's admit to the answer or the pass), against the policy limit
+    without narrowing, so a deciding edge adds at most 12 per edge node to
+    that bound (by default) and never answers more than 12 of a key at once
+    on a node. The gate is a worker bulkhead, not a spend or abuse control: what
     Go answers is held by the front door's reservation of the estimate
     (`Busy` passes, and Python answers 402), and key caps and windows are
     the pipeline's gates (§3) or pass. The full shadow compares Python's
@@ -1304,23 +1355,73 @@ Python, a row whose hold was given back; so nothing that can follow an
 applied commit refunds. Every read is by primary key on
 `tr_gateway_authorization`, so no extra index is needed.
 
-**Where Go differs from Python on purpose.** A `FailedPrecondition` with
-the callback run once is `Unknown` in Go (the 503, hold kept); Python
-counts it permanent and fails the request with a 500. An `Aborted` from a
-transaction whose callback ran once is `Failed` in Go (refund, pass);
-Python counts it transient and answers 503 after an empty read-back.
-`ABORTED` never applies a commit, so the refund is safe and the pass serves
-the request. In practice the client retries `Aborted` until the deadline,
-which then ends the insert as `Unknown`.
-An `AlreadyExists` whose row is our own authorization is `Landed` in Go;
-Python's `replay()` answers it as a `REPLAY` and the route then releases
-the hold even though the row is its own (`gateway.py:1920-1926`), a latent Python bug, harmless
-only because Python's ids make the case near impossible (noted for a
-separate fix). The residual risk is a commit the client library retries
-by itself after losing the first answer: Spanner then reports the
-second attempt's `AlreadyExists`, which the own-id check turns into
-`Landed`; G9 holds it with a fault-injection test that drops the first
-commit's answer.
+**Where Go differs from Python on purpose.** Python's leased insert
+classifies a failure by whether a run of its callback finished its
+statements, so that its client could have sent a commit (the client sends
+one only after a run returns); Go counts a callback run when it begins.
+Before a commit could be sent, Python raises the failure whatever the code
+but `AlreadyExists` (nothing of ours applied), and the route gives the hold
+back; an `AlreadyExists` there goes to `replay()`, as below. Once the
+callback has begun, Go answers `Unknown` for every code but `AlreadyExists`
+and the four it counts the request's own with the callback run once
+(`Aborted`, `InvalidArgument`, `OutOfRange`, `Unimplemented`: `Failed`). So
+a `FailedPrecondition` from the statements fails the request with a 500 in
+Python, after a refund, and is `Unknown` in Go. An `Aborted` from a
+transaction whose callback ran once is `Failed` in Go (refund, pass); in
+Python, once a commit could have been sent, it answers 503 after an empty
+read-back. `ABORTED` never applies a commit, so Go's refund is safe and
+the pass serves the request. In practice the client retries `Aborted`
+until the deadline, which then ends the insert as `Unknown`. Python's mark
+is conservative in one case: a run that finished its statements and then
+sent no commit (the call's RPC budget spent first, so the client refuses
+the commit locally) still reads back, and its 503 keeps a hold that
+nothing used, which the lease's owner releases at its end of life and
+grace.
+An `AlreadyExists` whose row is our own authorization is `Landed` in Go.
+Python's leased authorize checks for its own row too, more narrowly: it
+reads the typed row under its own authorization id (one strong read,
+without `get_gateway_authorization`'s fallback to the legacy entity store,
+which never holds a leased row), and a row naming the reservation id this
+attempt wrote, not settled, is `ACCEPTED` with the hold kept. Python
+compares only the id, that reservation id (fresh to the call, so only our
+own insert writes it) and `settled`; Go compares every column but the
+retired spend-lease ones and answers a row naming our reservation with
+other content `Unknown`. Python reads only once a commit could have been
+sent: before then the row is not ours, and the `AlreadyExists` goes
+straight to `replay()`. Any other row
+goes to `replay()`, as before, whose `REPLAY` the route answers by
+releasing this attempt's hold; a read that fails is `LeasedOutcomeUnknown`
+(the 503, hold kept). Our own row already settled is `rowDoubt`, so
+`Unknown`, in Go, while Python replays it and releases the hold; that
+release moves no money, since the lease's owner answers a request's later
+terminal with its first. (Before the check, Python sent its own unsettled
+row to `replay()` as well, and the route released the hold of a request it
+was admitting.) The case is a callback run again after a commit that
+applied. Go's client runs a callback again after codes that can follow
+such a commit (above). Python's runs it again only after `Aborted`, which
+Spanner documents as applying nothing, and resends a commit that met a
+transport error as the same transaction, so for Python the check is
+defensive. G9 holds Go's with a fault-injection test that drops the first
+commit's answer; `tests/test_fastpath_leased_own_row.py` holds Python's by
+answering an applied commit `Aborted` inside the real Spanner client's
+transaction runner.
+
+Once a commit could have been sent, every other failure reads back by the
+same check in Python, whatever its code: our row, not settled, is
+`ACCEPTED`; no row, another row under our id, our row settled, or a read
+that fails is `LeasedOutcomeUnknown` (the 503, hold kept), as Go answers
+them once its callback has run more than once (with it run once, Go answers
+the four codes above `Failed`). That covers a lost answer or a deadline, `Unknown` (Spanner answers
+it when it has lost track of a commit's outcome), `DataLoss`, `Cancelled`,
+and a commit the client resent after its stream broke (`Internal`,
+`RST_STREAM`) whose resend was refused (`NotFound`, `FailedPrecondition`,
+`PermissionDenied`, `Unauthenticated`), the table's rows above. Before,
+Python read back only after the six codes of `is_transient_store_error`:
+any other code reached the route's catch-all, which released the hold of a
+row that may have landed; a transient code before any commit kept the hold
+until the lease's owner released it uncharged (its end of life and grace
+passed); and a settled row of ours read back after a deadline was
+`ACCEPTED`.
 
 **G9 notes.** Classify with `spanner.ErrCode(err)`, which unwraps the
 client's error types, not a raw `status.FromError`. Run the admit, the
@@ -1792,7 +1893,9 @@ counts, per snapshot and policy digest:
   it passes, and compares the pipeline's decision, which holds no in-flight
   count. A request the decide path passed at its own in-flight limit
   (decision 14) that Python refused at its own (429 `rate_limited`, "Too
-  many concurrent requests for this API key", read through) is this class
+  many concurrent requests for this API key" at the policy's limit or "Too
+  many concurrent reserves for this API key" when narrowed to 2 under
+  reserve pressure, read through) is this class
   (`inFlightAgreed`): both gates declined the key's request at that
   instant and Go answered nothing. Before this class, the 2026-10-31 ramp
   of one key to 20 requests a second paged 83 times: every request the
@@ -2024,7 +2127,8 @@ notifies no one since 2026-11-30: each answer is already Python's), three such p
 with no 200 between them `edge_decide_unavailable_sustained` (a period
 that answered nothing neither adds to the run nor ends it), and a pass past decision 12's 1 s at
 the edge or 25 s in all `edge_decide_pass_slow` (one slow only by its body's read, beside
-another `at_edge.body` within ten periods; decision 12); each kind has its policy
+another `at_edge.body` on the same node within ten periods, and one slow only by its boot
+phase, beside another `at_edge.boot` on the same node within ten periods; decision 12); each kind has its policy
 (`infra/fastpath_alerts.tf`) and runbook row
 (`docs/runbooks/fastpath-alerts.md`).
 

@@ -79,11 +79,12 @@ class InMemoryVideoJobs:
         lease_owner: str,
         limit: int,
         lease_seconds: int,
+        excluded_models: frozenset[str] = frozenset(),
     ) -> list[VideoJob]:
         now = iso_now()
         lease_until = _iso_after_seconds(lease_seconds)
         with self._lock:
-            jobs = [job for job in self.jobs.values() if _is_due(job, now)]
+            jobs = [job for job in self.jobs.values() if _is_due(job, now, excluded_models)]
             jobs.sort(key=lambda job: (job.next_poll_at, job.created_at, job.id))
             claimed = jobs[:limit]
             for job in claimed:
@@ -162,7 +163,11 @@ def _iso_after_seconds(seconds: int) -> str:
     )
 
 
-def _is_due(job: VideoJob, now: str) -> bool:
+def _is_due(job: VideoJob, now: str, excluded_models: frozenset[str]) -> bool:
+    # Interrupted submissions have no upstream handle and still need timeout
+    # recovery. Only a capable worker may poll or clean up a queued job.
+    if job.provider_job_id and job.model in excluded_models:
+        return False
     pollable = job.status in {"submitting", "pending", "in_progress"}
     cleanup_due = job.status == "completed" and job.cleaned_at is None
     if not (pollable or cleanup_due) or job.next_poll_at > now:

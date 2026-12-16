@@ -750,6 +750,32 @@ def test_an_undecided_leased_intents_wait_reads_the_rows_creation_time() -> None
     assert wait(ago(7200)) == 300
 
 
+@pytest.mark.parametrize("bad_created_at", ["", "not a time", None])
+def test_unreadable_creation_time_turns_undecided_leased_apply_into_error(
+    door: _Door, monkeypatch: pytest.MonkeyPatch, bad_created_at: Any,
+) -> None:
+    from dataclasses import replace
+
+    from trusted_router import config as tr_config
+    from trusted_router.services.settle_outbox_apply import ApplyOutcome, apply_frozen_settle
+    from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
+
+    store, database, key = _seed()
+    authorized = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
+    door.answers["/v1/settle"] = {"Status": "recorded"}
+    gateway._settle_gateway_authorization(_settle_body(authorized), success=True, settings=_pilot())
+    raw_row = _pending_intents(database, authorized["authorization_id"])[0]
+    raw_row["created_at"] = "" if bad_created_at is None else bad_created_at
+    persisted = SpannerSettleOutbox(database, store._param_types).get(authorized["authorization_id"], "settle")
+    assert persisted is not None
+    if bad_created_at is None:
+        persisted = replace(persisted, created_at=bad_created_at)
+    monkeypatch.setattr(tr_config, "get_settings", _pilot)
+    assert apply_frozen_settle(persisted) == ApplyOutcome.ERROR
+    auth = store.get_gateway_authorization(authorized["authorization_id"])
+    assert auth is not None and auth.settled is False
+
+
 def test_a_failed_insert_after_admission_gives_the_hold_back(door: _Door, monkeypatch: pytest.MonkeyPatch) -> None:
     """An insert that failed for certain (the store raised something other
     than an unknown outcome): the hold goes back at once."""

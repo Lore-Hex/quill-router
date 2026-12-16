@@ -11,6 +11,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import Response
 from pydantic import BaseModel
 
+from trusted_router import featherless_on_demand
 from trusted_router.auth import ManagementPrincipal, SettingsDep
 from trusted_router.catalog import (
     EU_FOCUSED_PROVIDER_ORDER,
@@ -79,9 +80,12 @@ _PUBLIC_CATALOG_CACHE_CONTROL = "public, max-age=300, s-maxage=300, stale-while-
 # was 2.87 MB of it. Clients that cap the decoded catalog at 4 MiB (OpenClaw)
 # reported TrustedRouter unavailable. provider_policy is provider prose
 # repeated on every row of that provider; its URL stays in the list.
-# ?include=endpoints restores both, byte for byte, and
+# ?include=endpoints returns the complete rows, byte for byte, and
 # GET /v1/models/{author}/{slug}/endpoints serves one model's routes.
 _LIST_OMITTED_TRUSTEDROUTER_FIELDS = frozenset({"endpoints", "provider_policy"})
+_ORCHESTRATION_FIELDS = frozenset({
+    "auto_candidates", "orchestration_primitive", "orchestration_role", "canonical_model_id",
+})
 _INCLUDE_ENDPOINTS = "endpoints"
 
 
@@ -148,12 +152,19 @@ def _list_model_shape(shape: dict[str, Any]) -> dict[str, Any]:
     trustedrouter = shape.get("trustedrouter")
     if not isinstance(trustedrouter, dict):
         return shape
+    # A plain model repeats null routing placeholders. Keep the block
+    # intact on pools, proxies and aliases, including an empty candidate list.
+    omitted = _LIST_OMITTED_TRUSTEDROUTER_FIELDS
+    if trustedrouter.get("route_kind") == "model" and all(
+        trustedrouter.get(key) is None for key in _ORCHESTRATION_FIELDS
+    ):
+        omitted = omitted | _ORCHESTRATION_FIELDS
     return {
         **shape,
         "trustedrouter": {
             key: value
             for key, value in trustedrouter.items()
-            if key not in _LIST_OMITTED_TRUSTEDROUTER_FIELDS
+            if key not in omitted
         },
     }
 
@@ -476,6 +487,7 @@ def _has_public_model_filters(request: Request) -> bool:
     return any(
         key in request.query_params
         for key in (
+            "featherless",
             "open_weights",
             "provider[jurisdiction]",
             "provider.jurisdiction",
@@ -618,6 +630,18 @@ def register_catalog_routes(router: APIRouter) -> None:
         }
 
     def _public_model_shapes(request: Request | None = None) -> list[dict[str, Any]]:
+        if request is not None and "featherless" in request.query_params:
+            names = request.query_params.getlist("featherless")
+            if len(names) != 1:
+                return []
+            with featherless_on_demand.quoted("featherless/" + names[0], discovery=True) as endpoint:
+                if endpoint is None:
+                    return []
+                shape = model_to_openrouter_shape(featherless_on_demand.as_model(endpoint))
+            metadata = shape.get("trustedrouter")
+            if isinstance(metadata, dict):
+                metadata["on_demand"] = True
+            return [shape] if _public_model_matches_filters(shape, request) else []
         # `internal_only` models (e.g. trustedrouter/monitor) must
         # never appear in the public catalog — they're system-internal
         # routing pools, not user-selectable. The shape itself carries
@@ -667,7 +691,9 @@ def register_catalog_routes(router: APIRouter) -> None:
             "holds the estimated prompt plus max_tokens. "
             "The list omits per-route detail: trustedrouter.endpoints and the model-level "
             "trustedrouter.provider_policy text (trustedrouter.provider_policy_url remains). "
-            "Add ?include=endpoints for rows with both. "
+            "For route_kind=model, the list also omits auto_candidates, orchestration_primitive, "
+            "orchestration_role and canonical_model_id from trustedrouter when all four are null. "
+            "Add ?include=endpoints for complete rows with explicit nulls. "
             "See https://trustedrouter.com/docs#model-capabilities for scope and routing rules."
         ),
         openapi_extra={
@@ -709,6 +735,8 @@ def register_catalog_routes(router: APIRouter) -> None:
         if not include_endpoints:
             shapes = [_list_model_shape(shape) for shape in shapes]
         body = _json_bytes(_model_list(shapes))
+        if "featherless" in request.query_params:
+            return Response(body, media_type="application/json", headers={"Cache-Control": "no-store"})
         compressed = gzip.compress(body, compresslevel=6, mtime=0)
         return _cached_json_response(
             request,

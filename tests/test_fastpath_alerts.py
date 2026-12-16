@@ -5,29 +5,103 @@ runbook)."""
 from __future__ import annotations
 
 import re
+from datetime import timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+FASTPATH = ROOT / "infra" / "fastpath.tf"
 POLICIES = ROOT / "infra" / "fastpath_alerts.tf"
+
+
+_TRAILING = r"\s*(?:(?:#|//).*)?"
 
 
 def _read(*parts: str) -> str:
     return ROOT.joinpath(*parts).read_text(encoding="utf-8")
 
 
-def _policy(name: str) -> str:
-    """One policy's resource block, through the next top-level block."""
-    tf = POLICIES.read_text(encoding="utf-8")
-    start = tf.index(f'resource "google_monitoring_alert_policy" "{name}" {{')
+def _tf(path: Path) -> str:
+    """Read a Terraform file, rejecting block comments and dropping comment lines."""
+    text = path.read_text(encoding="utf-8")
+    assert "/*" not in text, (
+        f"{path.name}: these files use # comments so the checks can read them "
+        "(a block comment can hide a resource or a meta-argument)"
+    )
+    lines = [line for line in text.splitlines() if not line.lstrip().startswith(("#", "//"))]
+    return "\n".join(lines) + "\n"
+
+
+def _resource(tf: str, kind: str, name: str) -> str:
+    """One resource's block, through the next top-level closing brace."""
+    start = tf.index(f'resource "{kind}" "{name}" {{')
     end = tf.find("\n}\n", start)
     assert end > start
     return tf[start:end]
 
 
+def _retention_seconds(block: str) -> int:
+    (seconds,) = re.findall(rf'^\s+message_retention_duration\s+=\s+"(\d+)s"{_TRAILING}$', block, re.M)
+    return int(seconds)
+
+
+def _topic_expr(block: str) -> str:
+    (topic,) = re.findall(r"^\s+topic\s+=\s+(.+)$", block, re.M)
+    return re.split(r"\s*(?:#|//)", topic, maxsplit=1)[0].strip()
+
+
+def _archive_retentions(fastpath: str) -> dict[str, tuple[str, int]]:
+    """Each entry of google_pubsub_subscription.fastpath_archive's for_each:
+    key -> (topic expression, retention seconds)."""
+    assert len(re.findall(r'^resource "google_pubsub_subscription" "fastpath_archive" \{', fastpath, re.M)) == 1
+    archive = _resource(fastpath, "google_pubsub_subscription", "fastpath_archive")
+    assert re.search(rf"^\s+topic\s+=\s+each\.value\.topic{_TRAILING}$", archive, re.M)
+    assert re.search(rf"^\s+message_retention_duration\s+=\s+each\.value\.retention{_TRAILING}$", archive, re.M)
+    match = re.search(r"^\s+for_each\s+=\s+\{(.*?)\n  \}\n", archive, re.S | re.M)
+    assert match, "fastpath_archive for_each parser expects one entry per line"
+    entries = re.findall(
+        rf'^\s+"([^"]+)"\s+=\s+\{{\s*topic\s+=\s+([^,]+),\s*retention\s+=\s+"(\d+)s"\s*\}}{_TRAILING}$',
+        match.group(1),
+        re.M,
+    )
+    non_empty_lines = [line for line in match.group(1).splitlines() if line.strip()]
+    assert len(entries) == len(non_empty_lines), (
+        "fastpath_archive for_each parser expects one entry per line"
+    )
+    return {key: (topic.strip(), int(seconds)) for key, topic, seconds in entries}
+
+
+def _threshold(policy: str) -> int:
+    (value,) = re.findall(rf"^\s+threshold_value\s+=\s+(\d+){_TRAILING}$", policy, re.M)
+    return int(value)
+
+
+def _policy_display_name(policy: str) -> str:
+    (value,) = re.findall(rf'^  display_name\s+=\s+"([^"]+)"{_TRAILING}$', policy, re.M)
+    return value
+
+
+def _policy_documentation(policy: str) -> str:
+    block = re.search(r"documentation \{\n(.*?)\n  \}", policy, re.S)
+    assert block
+    (content,) = re.findall(rf'^\s+content\s+=\s+"((?:[^"\\]|\\.)*)"{_TRAILING}$', block.group(1), re.M)
+    return re.sub(r"\\(.)", r"\1", content)
+
+
+def _local_list(tf: str, name: str) -> list[str]:
+    match = re.search(rf"^\s+{name}\s+=\s+\[\n(.*?)\n  \]", tf, re.S | re.M)
+    assert match
+    return [
+        re.split(r"\s*(?:#|//)", line, maxsplit=1)[0].strip().rstrip(",")
+        for line in match.group(1).splitlines()
+        if line.strip()
+    ]
+
+
 def test_the_alert_policy_matches_the_lines_the_nodes_write() -> None:
     import yaml
 
-    tf = _policy("fastpath_alert")
+    policies = _tf(POLICIES)
+    tf = _resource(policies, "google_monitoring_alert_policy", "fastpath_alert")
     startup = _read("infra", "fastpath_node_startup.sh.tftpl")
     service = _read("fastpath", "internal", "service", "service.go")
     # The agent's active pipeline reads the journal through the receiver
@@ -69,7 +143,6 @@ def test_the_alert_policy_matches_the_lines_the_nodes_write() -> None:
     assert '"severity>=ERROR"' in tf
     # Every kind notifies at ERROR but the unnotified ones, an incident at
     # WARNING each: one unavailable period, never the sustained kind.
-    policies = POLICIES.read_text(encoding="utf-8")
     unnotified = re.search(r"fastpath_alert_kinds_unnotified = toset\(\[(.*?)\]\)", policies, re.S)
     assert unnotified
     assert re.findall(r'"(\w+)"', unnotified.group(1)) == ["edge_decide_unavailable"]
@@ -88,7 +161,7 @@ def test_the_alert_policy_matches_the_lines_the_nodes_write() -> None:
 def test_every_alert_kind_has_a_policy_and_a_runbook_entry() -> None:
     alerts = _read("fastpath", "internal", "auditor", "alerts.go")
     kinds = re.findall(r'^\tAlert\w+:\s+"(\w+)",$', alerts, re.M)
-    assert len(kinds) == len(re.findall(r"^\tAlert\w+\s+= ", alerts, re.M)) == 13
+    assert len(kinds) == len(re.findall(r"^\tAlert\w+\s+= ", alerts, re.M)) == 18
     assert 'return "other"' in alerts
     # The edge's decide shadow and decide path raise their own kinds through
     # the service's alert line (writeAlertOf): a const line each, or a line
@@ -118,24 +191,26 @@ def test_every_alert_kind_has_a_policy_and_a_runbook_entry() -> None:
     kinds += fleet_kinds
     # Each kind its own policy, so a kind that keeps firing cannot use up
     # another's daily notifications.
-    listed = re.search(r"fastpath_alert_kinds = toset\(\[(.*?)\]\)", POLICIES.read_text(encoding="utf-8"), re.S)
+    policies = _tf(POLICIES)
+    listed = re.search(r"fastpath_alert_kinds = toset\(\[(.*?)\]\)", policies, re.S)
     assert listed
     assert sorted(re.findall(r'"(\w+)"', listed.group(1))) == sorted([*kinds, "other"])
     runbook = _read("docs", "runbooks", "fastpath-alerts.md")
     for kind in [*kinds, "other"]:
         assert re.search(rf"^\| `{kind}` \| ", runbook, re.M), kind
+    assert "## Retirement overdue" in runbook
     unavailable = re.search(r"^\| `edge_decide_unavailable` \| .*$", runbook, re.M)
     assert unavailable and "notifies no one (`fastpath_alert_kinds_unnotified`" in unavailable.group(0)
-    # The policies point at the runbook, and the service's comment names it.
-    assert POLICIES.read_text(encoding="utf-8").count("docs/runbooks/fastpath-alerts.md") == 6
+    # All seven alert policies point at the runbook, and the service's comment names it.
+    assert policies.count("docs/runbooks/fastpath-alerts.md") == 7
     assert "docs/runbooks/fastpath-alerts.md" in _read("fastpath", "internal", "service", "service.go")
 
 
 def test_the_lag_policy_watches_every_subscription_of_the_fast_path() -> None:
-    fastpath = _read("infra", "fastpath.tf")
+    fastpath = _tf(FASTPATH)
     subscriptions = re.findall(r'^resource "google_pubsub_subscription" "(\w+)"', fastpath, re.M)
     assert sorted(subscriptions) == ["fastpath_archive", "fastpath_auditor", "fastpath_stager"]
-    tf = POLICIES.read_text(encoding="utf-8")
+    tf = _tf(POLICIES)
     for subscription in subscriptions:
         assert f"google_pubsub_subscription.{subscription}" in tf, subscription
     # The metric's subscription_id label is the short name ("auditor"), not
@@ -148,7 +223,7 @@ def test_the_lag_policy_watches_every_subscription_of_the_fast_path() -> None:
     assert not re.search(r"(fastpath_auditor|fastpath_stager|subscription)\.id\b", tf)
     # The condition itself: the fast path's subscriptions only, their oldest
     # message's age past the threshold, held for the duration.
-    lag = _policy("fastpath_subscription_lag")
+    lag = _resource(tf, "google_monitoring_alert_policy", "fastpath_subscription_lag")
     assert lag.count("condition_threshold {") == 1
     assert '"resource.type = \\"pubsub_subscription\\""' in lag
     assert '"metric.type = \\"pubsub.googleapis.com/subscription/oldest_unacked_message_age\\""' in lag
@@ -165,17 +240,15 @@ def test_the_lag_policy_watches_every_subscription_of_the_fast_path() -> None:
     # (a 60 s window, the least Pub/Sub allows) holds that. Read from the
     # archive subscription's own block, as an assignment: a commented-out
     # line would leave the provider's default, 300 s.
-    (archive,) = re.findall(
-        r'^resource "google_pubsub_subscription" "fastpath_archive" \{.*?\n\}\n', fastpath, re.S | re.M
-    )
-    (max_duration,) = re.findall(r'^\s+max_duration\s+=\s+"(\d+)s"$', archive, re.M)
-    (threshold,) = re.findall(r"^\s+threshold_value\s+=\s+(\d+)$", lag, re.M)
-    assert int(threshold) == 600 > int(max_duration)
+    archive = _resource(fastpath, "google_pubsub_subscription", "fastpath_archive")
+    (max_duration,) = re.findall(r'^\s+max_duration\s+=\s+"(\d+)s"\s*$', archive, re.M)
+    threshold = _threshold(lag)
+    assert threshold == 600 > int(max_duration)
     assert int(max_duration) >= 60
-    assert int(threshold) - int(max_duration) >= 540
+    assert threshold - int(max_duration) >= 540
     # The writer acknowledges a file's messages only once it is written, so
     # the deadline must cover the window.
-    (deadline,) = re.findall(r"^\s+ack_deadline_seconds\s+=\s+(\d+)$", archive, re.M)
+    (deadline,) = re.findall(r"^\s+ack_deadline_seconds\s+=\s+(\d+)\s*$", archive, re.M)
     assert int(deadline) >= int(max_duration)
     # One series past the threshold is enough: the auditor's alone.
     assert re.search(r"trigger \{\n\s+count = 1\n\s+\}", lag)
@@ -184,20 +257,20 @@ def test_the_lag_policy_watches_every_subscription_of_the_fast_path() -> None:
 def test_the_channels_are_read_not_managed() -> None:
     """The channel is the reliability scripts'; a second manager would
     mint duplicates (gcp_security_baseline_check.sh flags them)."""
-    tf = POLICIES.read_text(encoding="utf-8")
+    tf = _tf(POLICIES)
     assert 'resource "google_monitoring_notification_channel"' not in tf
     assert tf.count('data "google_monitoring_notification_channel"') == 1
     for script in ("gateway_reliability.sh", "clickhouse_reliability.sh"):
         assert 'ALERT_CHANNEL_DISPLAY_NAME:-TrustedRouter Spanner on-call}' in _read("scripts", "deploy", script)
     assert 'display_name = "TrustedRouter Spanner on-call"' in tf
-    # The on-call channel alone is the list every policy notifies: four
+    # The on-call channel alone is the list every policy notifies: six
     # policies always, the per-kind one but for its unnotified kinds.
     assert (
         "fastpath_alert_channels = [\n"
         "    data.google_monitoring_notification_channel.fastpath_oncall.name,\n"
         "  ]"
     ) in tf
-    assert tf.count("notification_channels = local.fastpath_alert_channels") == 4
+    assert tf.count("notification_channels = local.fastpath_alert_channels") == 6
     assert (
         tf.count(
             "notification_channels = contains(local.fastpath_alert_kinds_unnotified, each.key)"
@@ -211,22 +284,23 @@ def test_the_auditor_has_its_own_tighter_policies() -> None:
     """A member whose commits are wedged holds its leases' keys shut
     (2026-10-26): the auditor's subscription is watched at two minutes, held
     for one, and for messages waiting while none is acked."""
-    fastpath = _read("infra", "fastpath.tf")
-    lag = _policy("fastpath_auditor_lag")
+    fastpath = _tf(FASTPATH)
+    tf = _tf(POLICIES)
+    lag = _resource(tf, "google_monitoring_alert_policy", "fastpath_auditor_lag")
     assert lag.count("condition_threshold {") == 1
     assert '"metric.type = \\"pubsub.googleapis.com/subscription/oldest_unacked_message_age\\""' in lag
     assert '"resource.labels.subscription_id = \\"${google_pubsub_subscription.fastpath_auditor.name}\\""' in lag
     assert re.search(r'^\s+comparison\s+= "COMPARISON_GT"$', lag, re.M)
-    (threshold,) = re.findall(r"^\s+threshold_value\s+=\s+(\d+)$", lag, re.M)
+    threshold = _threshold(lag)
     assert re.search(r'^\s+duration\s+= "60s"$', lag, re.M)
     # Past the commit watchdog's minute (auditor.CommitStall), after which
     # a wedged member's records go to the others, and well under the
     # ten minutes the archives need.
     stall = re.search(r"^const CommitStall = (\d+) \* time.Second$", _read("fastpath", "internal", "auditor", "runtime.go"), re.M)
-    assert stall and int(stall.group(1)) < int(threshold) == 120 < 600
+    assert stall and int(stall.group(1)) < threshold == 120 < 600
     assert re.search(r"trigger \{\n\s+count = 1\n\s+\}", lag)
 
-    no_acks = _policy("fastpath_auditor_no_acks")
+    no_acks = _resource(tf, "google_monitoring_alert_policy", "fastpath_auditor_no_acks")
     assert no_acks.count("conditions {") == 1 and "condition_prometheus_query_language {" in no_acks
     query = re.search(r"query\s+= <<-EOT\n(.*?)\n\s+EOT\n", no_acks, re.S)
     assert query
@@ -249,6 +323,353 @@ def test_the_auditor_has_its_own_tighter_policies() -> None:
         assert "docs/runbooks/fastpath-alerts.md" in policy
     # The ten-minute policy no longer watches the auditor's subscription.
     assert 'name                       = "auditor"' in fastpath
-    assert "fastpath_auditor" not in _policy("fastpath_subscription_lag")
+    assert "fastpath_auditor" not in _resource(tf, "google_monitoring_alert_policy", "fastpath_subscription_lag")
     runbook = _read("docs", "runbooks", "fastpath-alerts.md")
     assert "TR Fast path: auditor lag" in runbook and "TR Fast path: auditor acknowledges nothing" in runbook
+
+
+def test_record_resources_keep_31_days_and_settle_log_stays_at_seven_days() -> None:
+    """docs/design/fast-admission-terminals.md section 4.3, step 6: the record
+    topic, the stager's subscription and the records archive's subscription
+    keep 31 days (2,678,400 s), while the settle log's three stay at seven
+    days (604,800 s) with fastpath_archive kept as one for_each resource."""
+    fastpath = _tf(FASTPATH)
+    assert sorted(re.findall(r'^resource "google_pubsub_topic" "(\w+)"', fastpath, re.M)) == [
+        "fastpath_records",
+        "fastpath_settle_log",
+    ]
+    assert sorted(re.findall(r'^resource "google_pubsub_subscription" "(\w+)"', fastpath, re.M)) == [
+        "fastpath_archive",
+        "fastpath_auditor",
+        "fastpath_stager",
+    ]
+    assert _retention_seconds(_resource(fastpath, "google_pubsub_topic", "fastpath_records")) == 2_678_400
+    stager = _resource(fastpath, "google_pubsub_subscription", "fastpath_stager")
+    assert _retention_seconds(stager) == 2_678_400
+    assert _topic_expr(stager) == "google_pubsub_topic.fastpath_records.id"
+    assert "fastpath_settle_log" not in stager
+    assert _retention_seconds(_resource(fastpath, "google_pubsub_topic", "fastpath_settle_log")) == 604_800
+    auditor = _resource(fastpath, "google_pubsub_subscription", "fastpath_auditor")
+    assert _retention_seconds(auditor) == 604_800
+    assert _topic_expr(auditor) == "google_pubsub_topic.fastpath_settle_log.id"
+    archives = _archive_retentions(fastpath)
+    assert archives == {
+        "settle-log": ("google_pubsub_topic.fastpath_settle_log.id", 604_800),
+        "records": ("google_pubsub_topic.fastpath_records.id", 2_678_400),
+    }
+    runbook = _read("docs", "runbooks", "fastpath-alerts.md")
+    sub_lag_intro = runbook[
+        runbook.index("## Subscription lag\n") : runbook.index("### Record subscription lag at one hour\n")
+    ]
+    assert "which\n  keeps it seven days" not in sub_lag_intro
+    assert "`settle-log-archive`" in sub_lag_intro and "seven days" in sub_lag_intro
+    assert "`records-archive`" in sub_lag_intro and "31 days" in sub_lag_intro
+
+
+def test_the_record_lag_policies_watch_the_stager_and_records_archive() -> None:
+    """The one-hour (ERROR) and seven-day (CRITICAL) policies watch only
+    stager and records-archive, using oldest_unacked_message_age and the
+    shared on-call channel."""
+    overrides = sorted(
+        path.name
+        for path in (ROOT / "infra").iterdir()
+        if path.name in {"override.tf", "override.tf.json"}
+        or path.name.endswith(("_override.tf", "_override.tf.json"))
+    )
+    assert not overrides, overrides
+    tf = _tf(POLICIES)
+    record_subs = _local_list(tf, "fastpath_record_lag_subscriptions")
+    assert record_subs == [
+        "google_pubsub_subscription.fastpath_stager.name",
+        'google_pubsub_subscription.fastpath_archive["records"].name',
+    ]
+    assert not re.search(r'fastpath_archive\["[^"]+"\]\.id\b', tf)
+    expected_filter = (
+        '"resource.labels.subscription_id = one_of(${join(", ", '
+        '[for name in local.fastpath_record_lag_subscriptions : "\\"${name}\\""])})"'
+    )
+    for name, expected_threshold, expected_severity, expected_auto_close in (
+        ("fastpath_record_lag_one_hour", 3600, "ERROR", 86400),
+        ("fastpath_record_lag_seven_days", 604800, "CRITICAL", 604800),
+    ):
+        assert tf.count(f'resource "google_monitoring_alert_policy" "{name}" {{') == 1, name
+        policy = _resource(tf, "google_monitoring_alert_policy", name)
+        assert len(re.findall(r"\bcount\s*=", policy)) == 1, name
+        assert not re.search(r"\bfor_each\s*=", policy), name
+        assert not re.search(r'\bdynamic\s+"', policy), name
+        assert re.findall(r"\benabled\s*=\s*(\S+)", policy) == ["true"], name
+        assert re.search(rf"^  enabled\s*=\s*true{_TRAILING}$", policy, re.M), name
+        assert policy.count("conditions {") == 1
+        assert policy.count("condition_threshold {") == 1
+        assert "condition_absent" not in policy
+        assert "condition_prometheus_query_language" not in policy
+        assert '"resource.type = \\"pubsub_subscription\\""' in policy
+        assert '"metric.type = \\"pubsub.googleapis.com/subscription/oldest_unacked_message_age\\""' in policy
+        assert expected_filter in policy
+        assert "fastpath_lag_subscriptions" not in policy
+        assert "fastpath_auditor" not in policy
+        assert "settle-log" not in policy
+        assert re.search(r'^\s+comparison\s+= "COMPARISON_GT"$', policy, re.M)
+        assert _threshold(policy) == expected_threshold
+        assert re.search(rf'^  severity\s+= "{expected_severity}"$', policy, re.M)
+        assert re.search(r'^\s+alignment_period\s+= "60s"$', policy, re.M)
+        assert re.search(r'^\s+per_series_aligner\s+= "ALIGN_MAX"$', policy, re.M)
+        assert re.search(r"trigger \{\n\s+count = 1\n\s+\}", policy)
+        (duration,) = re.findall(r'^\s+duration\s+= "(\d+)s"$', policy, re.M)
+        assert 60 <= int(duration) == 300 < 86400
+        (auto_close,) = re.findall(r'^\s+auto_close\s+= "(\d+)s"$', policy, re.M)
+        assert int(auto_close) == expected_auto_close
+        assert "notification_channels = local.fastpath_alert_channels" in policy
+
+
+def test_the_record_lag_policies_match_the_runbook_headings_and_list() -> None:
+    """Each new policy's documentation names its own heading in the runbook
+    and not the other's, and the runbook's alert list at the top names both
+    policies' display names."""
+    tf = _tf(POLICIES)
+    runbook = _read("docs", "runbooks", "fastpath-alerts.md")
+    top_list = runbook[: runbook.index("\n## First, for any alert\n")]
+    headings = set(re.findall(r"^#{2,3} (.+)$", runbook, re.M))
+    expected_headings = {
+        "fastpath_record_lag_one_hour": "Record subscription lag at one hour",
+        "fastpath_record_lag_seven_days": "Record subscription lag at seven days",
+    }
+    for name, expected_heading in expected_headings.items():
+        policy = _resource(tf, "google_monitoring_alert_policy", name)
+        display_name = _policy_display_name(policy)
+        doc = _policy_documentation(policy)
+        assert "docs/runbooks/fastpath-alerts.md" in doc
+        (heading,) = re.findall(r'docs/runbooks/fastpath-alerts\.md,\s*"([^"]+)"', doc)
+        assert heading == expected_heading, (name, heading)
+        assert expected_heading in headings, (name, expected_heading)
+        for other_name, other_heading in expected_headings.items():
+            if other_name != name:
+                assert other_heading not in doc, (name, other_heading)
+        assert f"- **{display_name}**," in top_list
+
+
+def test_the_ten_minute_lag_policy_keeps_its_three_subscriptions_and_threshold() -> None:
+    """The ten-minute policy is unchanged: stager and both archives at 600 s."""
+    fastpath = _tf(FASTPATH)
+    tf = _tf(POLICIES)
+    lag_subs = re.search(r"fastpath_lag_subscriptions = concat\(\n(.*?)\n  \)", tf, re.S)
+    assert lag_subs
+    lag_parts = [line.strip().rstrip(",") for line in lag_subs.group(1).splitlines() if line.strip()]
+    assert lag_parts == [
+        "[",
+        "google_pubsub_subscription.fastpath_stager.name",
+        "]",
+        "[for subscription in google_pubsub_subscription.fastpath_archive : subscription.name]",
+    ]
+    # Three subscriptions in all: stager plus the two archive keys.
+    assert sorted(_archive_retentions(fastpath)) == ["records", "settle-log"]
+    lag = _resource(tf, "google_monitoring_alert_policy", "fastpath_subscription_lag")
+    assert (
+        '"resource.labels.subscription_id = one_of(${join(", ", '
+        '[for name in local.fastpath_lag_subscriptions : "\\"${name}\\""])})"'
+    ) in lag
+    assert _threshold(lag) == 600
+    assert re.search(r'^  severity\s+= "ERROR"$', lag, re.M)
+    assert re.search(r'^\s+duration\s+= "300s"$', lag, re.M)
+    assert re.search(r'^\s+auto_close\s+= "1800s"$', lag, re.M)
+    assert "notification_channels = local.fastpath_alert_channels" in lag
+
+
+def test_the_record_topics_31_days_and_its_two_pages_match_the_calendar() -> None:
+    """docs/design/fast-admission-terminals.md section 8.1 ("The calendar"):
+    "the record topic's 31 days and its two pages (section 4.3), by their
+    deployed values", computed from days and hours rather than copied as
+    seconds."""
+    plan = _read("docs", "design", "fast-admission-terminals.md")
+    assert "the record topic's 31 days and its two pages (§4.3), by their deployed" in plan
+    thirty_one_days = int(timedelta(days=31).total_seconds())
+    one_hour = int(timedelta(hours=1).total_seconds())
+    seven_days = int(timedelta(days=7).total_seconds())
+
+    fastpath = _tf(FASTPATH)
+    tf = _tf(POLICIES)
+    assert _retention_seconds(_resource(fastpath, "google_pubsub_topic", "fastpath_records")) == thirty_one_days
+    assert _retention_seconds(_resource(fastpath, "google_pubsub_subscription", "fastpath_stager")) == thirty_one_days
+    assert _archive_retentions(fastpath)["records"][1] == thirty_one_days
+    assert _threshold(_resource(tf, "google_monitoring_alert_policy", "fastpath_record_lag_one_hour")) == one_hour
+    assert _threshold(_resource(tf, "google_monitoring_alert_policy", "fastpath_record_lag_seven_days")) == seven_days
+
+
+_COMMIT_BUDGET_ALERT_KINDS = (
+    "commit_too_large",
+    "commit_mutation_underestimate",
+    "lease_quarantined",
+    "commit_failures_repeated",
+)
+
+
+def _markdown_section(doc: str, heading: str) -> str:
+    """One Markdown section from its heading through the next heading of same or higher level."""
+    level = len(heading) - len(heading.lstrip("#"))
+    heading_re = re.compile(rf"^#{{1,{level}}} ")
+    lines = doc.splitlines(keepends=True)
+    target = heading + "\n"
+    start = next(i for i, line in enumerate(lines) if line == target or (i == len(lines) - 1 and line == heading))
+    in_fence = False
+    for i in range(start + 1, len(lines)):
+        stripped = lines[i].lstrip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if not in_fence and heading_re.match(lines[i]):
+            return "".join(lines[start:i])
+    return "".join(lines[start:])
+
+
+def _auditor_summary_format() -> str:
+    """Tally.Line's format string as Go spells it, its literals joined."""
+    tally = _read("fastpath", "internal", "auditor", "tally.go")
+    start = tally.index("func (t Tally) Line() string {")
+    end = tally.index("t.WindowEnd.UTC()", start)
+    fmt = "".join(re.findall(r'"([^"]*)"', tally[start:end]))
+    assert fmt.startswith("fastpath auditor: window_end=%s "), fmt
+    return fmt
+
+
+def test_the_commit_budget_alerts_are_notifying_and_documented() -> None:
+    """The four commit-budget alert kinds are registered in auditor/alerts.go,
+    covered by the notifying ERROR condition_matched_log policy, and documented
+    with operator triage steps in docs/runbooks/fastpath-alerts.md."""
+    alerts = _read("fastpath", "internal", "auditor", "alerts.go")
+    alert_kinds = set(re.findall(r'^\tAlert\w+:\s+"(\w+)",$', alerts, re.M))
+    assert set(_COMMIT_BUDGET_ALERT_KINDS) <= alert_kinds
+
+    policies = _tf(POLICIES)
+    listed = re.search(r"fastpath_alert_kinds = toset\(\[(.*?)\]\)", policies, re.S)
+    unnotified = re.search(r"fastpath_alert_kinds_unnotified = toset\(\[(.*?)\]\)", policies, re.S)
+    assert listed and unnotified
+    listed_kinds = set(re.findall(r'"(\w+)"', listed.group(1)))
+    unnotified_kinds = set(re.findall(r'"(\w+)"', unnotified.group(1)))
+    assert set(_COMMIT_BUDGET_ALERT_KINDS) <= listed_kinds
+    assert not (set(_COMMIT_BUDGET_ALERT_KINDS) & unnotified_kinds)
+
+    policy = _resource(policies, "google_monitoring_alert_policy", "fastpath_alert")
+    assert "for_each = local.fastpath_alert_kinds" in policy
+    assert "condition_matched_log {" in policy
+
+    runbook = _read("docs", "runbooks", "fastpath-alerts.md")
+    for kind in _COMMIT_BUDGET_ALERT_KINDS:
+        row = re.search(rf"^\| `{kind}` \| (.+)$", runbook, re.M)
+        assert row, kind
+        cells = [cell.strip() for cell in row.group(0).strip().strip("|").split("|")]
+        assert len(cells) == 3 and all(cells), (kind, cells)
+
+    tally = _read("fastpath", "internal", "auditor", "tally.go")
+    (periods,) = re.findall(r"^const SustainedCommitFailurePeriods = (\d+)$", tally, re.M)
+    assert int(periods) == 3
+
+    section = _markdown_section(
+        runbook, "## Commit budgets, quarantine and repeated commit failures"
+    )
+    for token in (
+        "FORCE_INDEX=tr_lease_by_id",
+        "--priority=low",
+        "fastpathctl",
+        "pack_cell_limit",
+        "SIGUSR1",
+        "systemctl restart fastpath",
+        "/owner/ping",
+        "failure_classes",
+        "DeadlineExceeded",
+        "SustainedCommitFailurePeriods",
+        "pending_count",
+        "oldest_delivery_age_ms",
+    ):
+        assert token in section, token
+
+
+def test_the_auditor_summary_line_and_canary_filters_match_the_go_code() -> None:
+    """The 34-field auditor summary line and the one-node canary gate queries
+    stay pinned to the Go emitters and Terraform alert definitions."""
+    fmt = _auditor_summary_format()
+    pairs = fmt.removeprefix("fastpath auditor: ").split(" ")
+    assert len(pairs) == 34, len(pairs)
+    fields: list[str] = []
+    for pair in pairs:
+        name, verb = pair.split("=", 1)
+        fields.append(name)
+        expected_verb = "%s" if name in {"window_end", "failure_classes"} else "%d"
+        assert verb == expected_verb, (name, verb)
+    assert len(set(fields)) == 34
+
+    alerts_runbook = _read("docs", "runbooks", "fastpath-alerts.md")
+    summary_section = _markdown_section(alerts_runbook, "### The auditor's minute summary line")
+    assert fmt in summary_section
+    for field in fields:
+        assert f"`{field}`" in summary_section, field
+
+    service = _read("fastpath", "internal", "service", "service.go")
+    assert "const auditorTallyGrace = 20 * time.Second" in service
+    assert "func auditorTallyLine(t auditor.Tally) string { return t.Line() }" in service
+    assert "func(line string) { log.Print(line) }" in service
+
+    store_commit = _read("fastpath", "internal", "store", "commit.go")
+    store_root = _read("fastpath", "internal", "store", "store.go")
+    assert 'TransactionTag: tag("commit-v2")' in store_commit
+    assert 'return "fastpath-" + operation' in store_root
+
+    runtime = _read("fastpath", "internal", "auditor", "runtime.go")
+    deadline = _read("fastpath", "internal", "auditor", "deadline.go")
+    policies = _tf(POLICIES)
+
+    deploy = _read("docs", "runbooks", "fastpath-deploy.md")
+    canary = _markdown_section(deploy, "## One-node canary gate for auditor commit budgets")
+    for predicate, source, needle in (
+        ('jsonPayload.MESSAGE:"fastpath auditor: window_end="', fmt, "fastpath auditor: window_end="),
+        (
+            "labels.fastpath_alert:*",
+            policies,
+            '"labels.fastpath_alert=\\"${each.key}\\""',
+        ),
+        (
+            'jsonPayload.MESSAGE:"auditor: a round of commits took "',
+            runtime,
+            '"auditor: a round of commits took %v (%d commits; slow past %v)"',
+        ),
+        (
+            'jsonPayload.MESSAGE:"auditor: spanner commit failed:"',
+            deadline,
+            '"auditor: spanner %s%s failed: %s"',
+        ),
+        ('jsonPayload.MESSAGE:"has been under way "', runtime, " has been under way "),
+        (
+            'jsonPayload.MESSAGE:"service: the process had not stopped"',
+            service,
+            '"service: the process had not stopped ',
+        ),
+    ):
+        assert predicate in canary, predicate
+        assert needle in source, (predicate, needle)
+    assert 'call2(s.bound, ctx, "commit", "",' in deadline
+
+    for required in (
+        "SPANNER_SYS.TXN_STATS_TOP_10MINUTE",
+        "transaction_tag = 'fastpath-commit-v2'",
+        "LIMIT 50",
+        "--limit=200",
+        "PROC_START_UTC",
+        "PROC_PID",
+        "START_UTC",
+        "END_UTC",
+        "CUTOFF_UTC",
+        "FREEZE_UTC",
+        "DECISION_UTC",
+        "COLLECT_UTC",
+        "in_flight == 0",
+        "boot_id",
+        "audit_fault",
+        "fault_usage",
+        "gap",
+        "shape_charged_accounting",
+        "shape_return_heavy",
+        "shape_manifest_100",
+        '"not observed"',
+        "6cca24c2e",
+        "never induce",
+    ):
+        assert required.lower() in canary.lower(), required

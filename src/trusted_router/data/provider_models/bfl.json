@@ -205,15 +205,17 @@
       "fixed_output_price_microdollars": {
         "1k": 15000
       },
-      "routable": true,
+      "routable": false,
       "pricing_valid_until": "2026-12-16T00:00:00+00:00",
       "input_token_price_per_m": 0,
-      "output_token_price_per_m": 0
+      "output_token_price_per_m": 0,
+      "missing_since": "2026-12-16",
+      "routable_reason": "unqualified-tariff"
     }
   ],
   "source": "https://api.bfl.ai/openapi.json",
   "pricing_source": "https://bfl.ai/pricing",
-  "generated_at": "2026-12-12T12:02:16Z",
+  "generated_at": "2026-12-16T21:25:39Z",
   "price_scale": "microdollars_per_million",
   "model_count": 8
 }

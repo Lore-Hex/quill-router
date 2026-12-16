@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime
 from typing import Any
@@ -52,6 +53,7 @@ from trusted_router.catalog_data import (  # noqa: F401 - re-exported for back-c
     FUSION_CODE_MODEL_ID,
     FUSION_MODEL_ID,
     GATEWAY_PREPAID_PROVIDER_SLUGS,
+    GRADE_MEMBERS,
     IRIS_1_0_MODEL_ID,
     IRIS_2_0_MODEL_ID,
     IRIS_3_0_MODEL_ID,
@@ -226,7 +228,7 @@ from trusted_router.catalog_registry import (  # noqa: F401 - built there, re-ex
     MODELS,
 )
 from trusted_router.catalog_usage_policy import provider_usage_estimation_policy
-from trusted_router.image_generation import FIXED_IMAGE_PRICES_MICRODOLLARS
+from trusted_router.image_generation import FIXED_IMAGE_PRICES_MICRODOLLARS, IMAGE_JOB_COUNTS
 from trusted_router.managed_retention import provider_retention_notice
 from trusted_router.media_discovery import media_discovery, video_list_fields
 from trusted_router.model_aliases import router_model_aliases
@@ -452,9 +454,27 @@ def _announced_customer_tier(price: ProviderPrice, *, input_only: bool) -> tuple
     )
 
 
+# Only the request handler may fetch a quote. Offline catalog consumers
+# see no additional models and have no dependency on the pricing client.
+FEATHERLESS_QUOTE: ContextVar[tuple[Model, ModelEndpoint] | None] = ContextVar(
+    "featherless_quote", default=None,
+)
+
+
+def request_model(model_id: str) -> Model | None:
+    """Look up one user-selected model without adding it to automatic pools."""
+    pair = FEATHERLESS_QUOTE.get()
+    if pair is not None and pair[0].id == model_id:
+        return pair[0]
+    return MODELS.get(model_id)
+
+
 def endpoints_for_model(
     model_id: str, *, at: datetime | str | None = None,
 ) -> list[ModelEndpoint]:
+    pair = FEATHERLESS_QUOTE.get()
+    if pair is not None and pair[0].id == model_id:
+        return [pair[1]]
     endpoints: list[ModelEndpoint] = []
     for endpoint in MODEL_ENDPOINTS.values():
         if endpoint.model_id != model_id:
@@ -474,6 +494,9 @@ def endpoints_for_model(
 def endpoint_for_id(endpoint_id: str | None) -> ModelEndpoint | None:
     if endpoint_id is None:
         return None
+    pair = FEATHERLESS_QUOTE.get()
+    if pair is not None and pair[1].id == endpoint_id:
+        return pair[1]
     return MODEL_ENDPOINTS.get(endpoint_id)
 
 
@@ -1029,7 +1052,8 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
             customer_fixed_price_microdollars(microdollars)
             for microdollars in fixed_image_prices.values()
         ]
-        pricing["image"] = microdollars_to_decimal(min(customer_prices))
+        unit = "request" if model.id in IMAGE_JOB_COUNTS else "image"
+        pricing[unit] = microdollars_to_decimal(min(customer_prices))
         if max(customer_prices) != min(customer_prices):
             pricing["image_max"] = microdollars_to_decimal(max(customer_prices))
     if model.minimum_charge_microdollars:

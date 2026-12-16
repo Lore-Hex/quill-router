@@ -562,9 +562,11 @@
       "upstream_id": "Qwen/Qwen3-Embedding-8B",
       "retirement_at": "2026-12-11T00:00:00Z",
       "context_length": 32768,
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 40000,
-      "output_token_price_per_m": 0
+      "output_token_price_per_m": 0,
+      "missing_since": "2026-12-14",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Qwen3.8-27B",
@@ -605,9 +607,11 @@
       "upstream_id": "Qwen/Qwen3.8-Flash-Next-FP8",
       "retirement_at": "2026-12-11T00:00:00Z",
       "context_length": 1048576,
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 150000,
-      "output_token_price_per_m": 470000
+      "output_token_price_per_m": 470000,
+      "missing_since": "2026-12-14",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "GLM-5.3",
@@ -648,14 +652,16 @@
       "upstream_id": "mistralai/Mistral-Large-3-675B-Instruct-2512-NVFP4",
       "retirement_at": "2026-12-11T00:00:00Z",
       "context_length": 262144,
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 1000000,
-      "output_token_price_per_m": 2500000
+      "output_token_price_per_m": 2500000,
+      "missing_since": "2026-12-14",
+      "routable_reason": "delisted-upstream"
     }
   ],
   "source": "https://inference.api.nscale.com/v1/models",
   "pricing_source": "https://docs.nscale.com/docs/ai-services/models",
-  "generated_at": "2026-12-12T12:02:16Z",
+  "generated_at": "2026-12-16T21:25:39Z",
   "price_scale": "microdollars_per_million",
   "model_count": 27
 }

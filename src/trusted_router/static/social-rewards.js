@@ -42,7 +42,7 @@
     github: ["GitHub", "Star the repository", "Star"],
     x_trustedrouter: ["X", "Follow @TrustedRouter", "Follow"],
     x_founder: ["X", "Follow @jperla", "Follow"],
-    linkedin: ["LinkedIn", "Follow TrustedRouter", "Follow"],
+    linkedin: ["LinkedIn", "Follow NY Token Exchange", "Follow"],
     youtube: ["YouTube", "New York Token Exchange", "Subscribe"],
   };
   function platformIcon(id) {

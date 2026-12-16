@@ -385,7 +385,8 @@ def test_the_unit_passes_only_flags_the_pinned_release_takes() -> None:
     taken = _command_flags(_source_at(pinned.group(1), "fastpath/cmd/fastpath/main.go"))
     assert passed <= taken, sorted(passed - taken)
     deploy = (ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
-    assert "## A flag the unit passes" in deploy and "two releases, and no flag" in deploy
+    assert "## A flag the unit passes" in deploy
+    assert "two releases, and no flag" in " ".join(deploy.split())  # wherever its lines break
 
 
 _SNAPSHOT_ATTRIBUTES = (

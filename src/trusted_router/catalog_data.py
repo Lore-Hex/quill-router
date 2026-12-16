@@ -9,8 +9,10 @@ catalog.py re-exports these names for backward compatibility.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import NamedTuple, TypedDict
 
 from trusted_router.polyphemus import MODEL_ID as POLYPHEMUS_MODEL_ID
@@ -208,6 +210,8 @@ PROVIDER_JURISDICTION_UNVERIFIED: dict[str, str] = {
             "inception",
             "krea",
             "liquid",
+            "particle",
+            "primalabs",
             "mancer",
             "modal",
             "perceptron",
@@ -838,15 +842,15 @@ PROVIDERS: dict[str, Provider] = {
         slug="phala",
         name="Phala",
         supports_prepaid=True,
+        supports_embeddings=True,
         stores_content=False,
         provider_zero_data_retention=True,
         provider_confidential_compute=True,
         provider_e2ee=False,
         provider_policy=(
-            "Phala publishes TDX/GPU attestation and signed request receipts, "
-            "but TrustedRouter does not yet verify the complete receipt chain "
-            "on every routed request. The route is therefore not classified as "
-            "provider E2EE and is excluded from trustedrouter/e2e."
+            "Only the managed Qwen3 Embedding 8B route supports attested sessions "
+            "and signed receipt verification. TrustedRouter does not yet verify the complete "
+            "receipt chain for Phala chat, so chat routes are excluded from trustedrouter/e2e."
         ),
         provider_policy_url=("https://docs.phala.com/phala-cloud/confidential-ai/verify/overview"),
         # No country recorded: see PROVIDER_JURISDICTION_UNVERIFIED["phala"].
@@ -1412,7 +1416,7 @@ PROVIDERS: dict[str, Provider] = {
     ),
     "wandb": Provider(
         slug="wandb",
-        name="Weights & Biases",
+        name="CoreWeave",
         supports_prepaid=True,
         supports_byok=False,
         stores_content=True,
@@ -1420,13 +1424,12 @@ PROVIDERS: dict[str, Provider] = {
         provider_confidential_compute=False,
         provider_e2ee=False,
         provider_policy=(
-            "W&B Serverless Inference runs on CoreWeave infrastructure. W&B "
-            "does not publish a zero-retention, confidential-compute, or "
-            "end-to-end-encryption commitment for this service, so these "
-            "routes use the Open privacy tier. TrustedRouter does not "
-            "enable W&B Weave tracing for provider calls."
+            "CoreWeave Serverless Inference uses the Weights & Biases (W&B) API. "
+            "These routes use the Open privacy tier. TrustedRouter has not verified "
+            "zero retention, confidential compute or end-to-end encryption for this "
+            "service and does not enable Weave tracing."
         ),
-        provider_policy_url="https://wandb.ai/site/inference/",
+        provider_policy_url="https://docs.coreweave.com/products/inference/serverless",
         # Weights and Biases, LLC is the US entity identified by W&B's terms.
         # https://wandb.ai/site/terms/
         provider_headquarters_country=PROVIDER_JURISDICTION_US,
@@ -1445,11 +1448,9 @@ PROVIDERS: dict[str, Provider] = {
             "Confidential AI (Inexorable, Inc.) publishes zero prompt/completion "
             "retention and no training on customer data. Operational and billing "
             "metadata are retained. Inference is served in the US and El Salvador. "
-            "Its newer release provides TLS-bound attestation and measured GPU boot "
-            "checks. Our review of its serving policy and attested transport "
-            "integration is not complete. "
-            "TrustedRouter uses its HTTPS API; these routes are ZDR, not verified "
-            "end-to-end confidential inference and are excluded from the e2e filter."
+            "Only the managed DeepSeek V4.1 Flash 1017 text endpoint qualifies for "
+            "Confidential routing with verified, attestation-bound TLS. "
+            "This is not a provider-wide guarantee."
         ),
         provider_policy_url="https://confidential.ai/legal/privacy-policy",
         provider_headquarters_country=PROVIDER_JURISDICTION_US,
@@ -1554,6 +1555,7 @@ PROVIDERS: dict[str, Provider] = {
     "deepinfra": Provider(
         slug="deepinfra",
         name="DeepInfra",
+        supports_embeddings=True,
         supports_rerank=True,
         supports_prepaid=True,
         stores_content=False,
@@ -2384,15 +2386,27 @@ PROVIDERS: dict[str, Provider] = {
     "liquid": Provider(
         slug="liquid",
         name="Liquid AI",
-        supports_chat=False,
-        supports_prepaid=False,
+        supports_chat=True,
+        supports_prepaid=True,
         supports_byok=False,
-        provider_policy=(
-            "Liquid's configured developer credentials target model deployment and "
-            "bundling rather than a shared token-priced inference API. The provider "
-            "remains non-routable until a concrete hosted endpoint is configured."
-        ),
-        provider_policy_url="https://docs.liquid.ai/",
+        stores_content=True, provider_zero_data_retention=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy="Hosted Liquid AI text generation. No verified retention or compute guarantee.",
+        provider_policy_url="https://docs.liquid.ai/api/models",
+    ),
+    "particle": Provider(
+        slug="particle", name="Particle", supports_prepaid=True, supports_byok=False,
+        stores_content=True, provider_zero_data_retention=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy="Default-tier text chat only. No verified retention or compute guarantee.",
+        provider_policy_url="https://docs.particle.ai/models-endpoint",
+    ),
+    "primalabs": Provider(
+        slug="primalabs", name="PrimaLabs", supports_prepaid=True, supports_byok=False,
+        stores_content=True, provider_zero_data_retention=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy="Direct text chat. No verified retention or compute guarantee.",
+        provider_policy_url="https://docs.primalabs.ai/inference/models",
     ),
     **{
         slug: Provider(
@@ -2441,13 +2455,12 @@ PROVIDERS: dict[str, Provider] = {
         supports_prepaid=True,
         supports_byok=False,
         provider_policy=(
-            "TrustedRouter supports bounded fal image generation and MiniMax H3 "
-            "Max video generation with first-party pricing and paid generation "
-            "canaries. H3 Max video is returned inline through fal's fixed queue "
-            "host rather than a provider-selected download host. "
+            "TrustedRouter supports bounded fal image generation and Sand AI "
+            "MAGI-2 video generation. The gateway retrieves generated MP4 files "
+            "from fal's media host without sending API credentials. "
             "No contractual ZDR, confidential-compute, or E2EE claim is tracked."
         ),
-        provider_policy_url="https://fal.ai/models/minimax/h3-max/text-to-video/api",
+        provider_policy_url="https://fal.ai/models/sand-ai/magi-2/text-to-video/api",
     ),
     "tencent": Provider(
         slug="tencent",
@@ -2617,6 +2630,9 @@ GATEWAY_PREPAID_PROVIDER_SLUGS = frozenset(
         "muna",
         "negbeta",
         "lyber",
+        "liquid",
+        "particle",
+        "primalabs",
         "doubleword",
         "coralbricks",
         "boundless",
@@ -2763,32 +2779,33 @@ EFFICIENT_MODEL_ID = "trustedrouter/efficient"
 
 DEEPSEEK_V4_1_FLASH_1017_MODEL_ID = "deepseek/deepseek-v4.1-flash-1017"
 
-# Fixed routing pools: the first member is preferred, the rest are fallbacks.
-# These aliases do not synthesize responses or imply an upstream privacy floor.
+# Grade membership, written by the NYTE Token Index refresh
+# (nytokenexchange scripts/export_grade_members.py) into data/grade_members.json:
+# every model the index puts in each grade that day, most-traded first. Pool
+# sells a grade's members at that grade's index price (token_auction.offerable).
+GRADE_MEMBERS_PATH = Path(__file__).parent / "data" / "grade_members.json"
+_GRADE_ALIASES = {
+    "frontier": FRONTIER_MODEL_ID,
+    "advanced": ADVANCED_MODEL_ID,
+    "professional": PROFESSIONAL_MODEL_ID,
+    "efficient": EFFICIENT_MODEL_ID,
+}
+
+
+def _load_grade_members(path: Path = GRADE_MEMBERS_PATH) -> dict[str, tuple[str, ...]]:
+    grades = json.loads(path.read_text())["grades"]
+    return {alias: tuple(grades[grade]) for grade, alias in _GRADE_ALIASES.items()}
+
+
+GRADE_MEMBERS: dict[str, tuple[str, ...]] = _load_grade_members()
+
+# Fixed routing pools: the grade's most-traded members, the first preferred and
+# the rest fallbacks, so a call (or a Pool order that misses its deadline) never
+# falls back to an expensive older model the grade also holds. These aliases do
+# not synthesize responses or imply an upstream privacy floor.
+ROUTING_POOL_SIZE = 4
 TIER_MODEL_ORDERS: dict[str, tuple[str, ...]] = {
-    FRONTIER_MODEL_ID: (
-        "anthropic/claude-opus-5.5",
-        "openai/gpt-6-astra",
-        "anthropic/claude-fable-5.1",
-    ),
-    ADVANCED_MODEL_ID: (
-        "moonshotai/kimi-k3",
-        "anthropic/claude-opus-5",
-        "openai/gpt-6-sol",
-        "anthropic/claude-fable-5",
-    ),
-    PROFESSIONAL_MODEL_ID: (
-        DEEPSEEK_V4_1_FLASH_1017_MODEL_ID,
-        "z-ai/glm-5.3-flash",
-        "z-ai/glm-5.2",
-        "google/gemini-3.8-flash",
-    ),
-    EFFICIENT_MODEL_ID: (
-        "google/gemini-2.5-flash-lite",
-        "anthropic/claude-haiku-5.5",
-        "openai/gpt-6-luna",
-        "deepseek/deepseek-v4-flash-0731",
-    ),
+    alias: members[:ROUTING_POOL_SIZE] for alias, members in GRADE_MEMBERS.items()
 }
 
 EU_MODEL_ID = "trustedrouter/eu"
@@ -4408,6 +4425,28 @@ _MODEL_ORIGIN_INDEPENDENT_SAO10K = ModelOrigin(
 )
 
 MODEL_ORIGINS: dict[str, ModelOrigin] = {
+    "aisingapore": ModelOrigin(
+        country="SG",
+        lab_name="AI Singapore",
+        source_url="https://aisingapore.org/",
+        note="AI Singapore lists SEA-LION as a project of its national AI programme.",
+    ),
+    "swiss-ai": ModelOrigin(
+        country="CH",
+        lab_name="Swiss AI Initiative",
+        source_url="https://www.swiss-ai.org/swiss-ai-projects",
+        note="The initiative credits ETH Zurich and EPFL for the Apertus model project.",
+    ),
+    "fal": ModelOrigin(
+        country=None,
+        lab_name="fal (hosted variants)",
+        source_url="https://fal.ai/models/fal-ai/flux-2/flash",
+        note=(
+            "The fal namespace includes hosted variants of other labs' weights, "
+            "including Black Forest Labs' FLUX. The serving prefix alone "
+            "does not establish one development country for all variants."
+        ),
+    ),
     "cloudflare": ModelOrigin(
         country=None,
         lab_name="Cloudflare",
@@ -4425,6 +4464,12 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
             "Fireworks publishes the Rune decision model but does not establish a single "
             "development country. Hosted third-party weights keep their own origin."
         ),
+    ),
+    "ideogram": ModelOrigin(
+        country=PROVIDER_JURISDICTION_CA,
+        lab_name="Ideogram",
+        source_url="https://ideogram.ai/features/about/",
+        note="Ideogram identifies Toronto as its headquarters and lists its Ideogram 4.0 release.",
     ),
     "krea": ModelOrigin(
         country=PROVIDER_JURISDICTION_US,
@@ -4462,8 +4507,26 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
         source_url="https://www.sbert.net/docs/publications.html",
         note="This community namespace covers multiple collaborations, not a single legal entity.",
     ),
+    "tokyotech-llm": ModelOrigin(
+        country="JP",
+        lab_name="Swallow (Institute of Science Tokyo and AIST)",
+        source_url="https://swallow-llm.github.io/index.en.html",
+        note="The Swallow project identifies its Japanese research institutions and development in Japan.",
+    ),
     # --- United States ---
     "trustedrouter": _MODEL_ORIGIN_US_TRUSTEDROUTER,
+    "allenai": ModelOrigin(
+        country=PROVIDER_JURISDICTION_US,
+        lab_name="Allen Institute for AI (Ai2)",
+        source_url="https://allenai.org/about",
+        note="Ai2, the developer of the Tulu family, identifies itself as a Seattle-based research institute.",
+    ),
+    "arcee-ai": ModelOrigin(
+        country=PROVIDER_JURISDICTION_US,
+        lab_name="Arcee AI",
+        source_url="https://www.arcee.ai/about",
+        note="Arcee identifies itself as a US model lab and describes training models in San Francisco.",
+    ),
     "voyage": ModelOrigin(
         country=PROVIDER_JURISDICTION_US,
         lab_name="Voyage AI",
@@ -4499,6 +4562,15 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
         lab_name="ElevenLabs",
         source_url="https://elevenlabs.io/contact-legal",
         note="Eleven Labs Inc. lists its legal address in New York; this is not an inference-residency claim.",
+    ),
+    "liquid": ModelOrigin(
+        country=PROVIDER_JURISDICTION_US,
+        lab_name="Liquid AI",
+        source_url=(
+            "https://www.liquid.ai/press/"
+            "g42-and-liquid-ai-partner-to-deliver-private-local-and-efficient-ai-solutions-to-enterprises-at-scale"
+        ),
+        note="Liquid AI identifies its headquarters as Cambridge, Massachusetts. This is not a serving location.",
     ),
     "openai": ModelOrigin(
         country=PROVIDER_JURISDICTION_US,
@@ -4561,6 +4633,12 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
             "them."
         ),
     ),
+    "nace-ai": ModelOrigin(
+        country=PROVIDER_JURISDICTION_US,
+        lab_name="Nace.AI",
+        source_url="https://www.nace.ai/about",
+        note="Nace.AI identifies itself as the developer of Drex and lists Palo Alto, California as its headquarters.",
+    ),
     "nousresearch": _MODEL_ORIGIN_US_NOUS_RESEARCH,
     "NousResearch": _MODEL_ORIGIN_US_NOUS_RESEARCH,
     "nvidia": ModelOrigin(
@@ -4590,6 +4668,16 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
             "Thinking Machines Lab Inc. is a public benefit corporation based in "
             "San Francisco, California. Its own site names the company without "
             "stating a location."
+        ),
+    ),
+    "midjourney": ModelOrigin(
+        country=None,
+        lab_name="Midjourney",
+        source_url="https://docs.midjourney.com/hc/en-us/articles/32199405667853-Version",
+        note=(
+            "Midjourney publishes the V series and develops Niji with Spellbrush. "
+            "Its version guide does not identify a single development country. "
+            "Distribution via Youchuan or Atlas Cloud does not establish model origin."
         ),
     ),
     "microsoft": ModelOrigin(

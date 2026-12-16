@@ -1,5 +1,6 @@
 """Pinned provider contract identifiers shared by runtime and refresh code."""
 
+DEEPSEEK_FLASH_1214 = "deepseek/deepseek-v4.1-flash-1214"
 MAPLE_MODEL_ID = "dealignai/deepseek-v4.1-flash-1017-uncensored"
 MAPLE_NATIVE_ID = "deepseek-v4-1-flash-1017-uncensored"
 MAPLE_ERGO_MODEL_ID = "amazon/ergo"
@@ -12,6 +13,8 @@ MAPLE_NATIVE_IDS = {
 }
 BASETEN_SYSTEMONE_PREFIX = "decision-models/"
 BASETEN_SYSTEMONE_HOLD_REASON = "systemone-adapter-not-implemented"
+CONFIDENTIAL_AI_MODEL = "deepseek/deepseek-v4.1-flash-1017"
+CONFIDENTIAL_AI_NATIVE = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 CONFIDENTIAL_AI_RETIRED_MODEL_IDS = frozenset({
     "deepseek/deepseek-v4-flash-0731", "deepseek/deepseek-v4.1-flash",
 })
@@ -253,7 +256,8 @@ INPUT_ONLY_PROVIDER_MODELS = frozenset(
     # Input-only refers to pricing: Toolcall still reports generated tokens.
     for task in ("compress", "summarize", "extract", "classify", "toolcall")
 )
-INPUT_ONLY_PROVIDER_MODELS |= {("cloudflare-workers-ai", "cloudflare/clairic")}
+CLOUDFLARE_CLAIRIC_MODELS = frozenset({"cloudflare/clairic", "cloudflare/clairic-flash"})
+INPUT_ONLY_PROVIDER_MODELS |= {("cloudflare-workers-ai", mid) for mid in CLOUDFLARE_CLAIRIC_MODELS}
 EXACT_GLOBAL_SETTLEMENT_PROVIDER_MODELS |= INPUT_ONLY_PROVIDER_MODELS
 # Chat routes that answer only their own task input, never a free-form prompt.
 # The route probes send them the catalog's documented example input, and the
@@ -310,7 +314,11 @@ BASETEN_SYSTEMONE_MODEL_IDS: frozenset[str] = frozenset({
 # to a fleet before it can serve these. Older gateways send hosted decisions to
 # /evaluate, which Baseten does not serve.
 BASETEN_SYSTEMONE_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-DREX_DECISIONS = frozenset({"nace-ai/drex-max", "nace-ai/drex-max-finance"})
+DREX_MAX_V2 = "nace-ai/drex-max-v2"
+DREX_DECISIONS = frozenset({"nace-ai/drex-max", "nace-ai/drex-max-finance", DREX_MAX_V2})
+NEMOTRON_DECISION = "nvidia/nemotron-3.5-decision-8b"
+NEMOTRON_DECISION_NATIVE = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"
+DEEPINFRA_DECISIONS = {**{mid: mid for mid in DREX_DECISIONS}, NEMOTRON_DECISION: NEMOTRON_DECISION_NATIVE}
 SOLAR_DECISIONS = frozenset({"upstage/solar-decide", "upstage/solar-decide-flash"})
 KEV_DECISION = "jaredpalmer/kev-4b"
 KEV_NATIVE = "Kev-4B"
@@ -325,6 +333,7 @@ SYSTEM_ONE_ROUTES = {
     "cloudflare/clef-2": ("cloudflare-workers-ai", "@cf/cloudflare/clef-2"),
     "fireworks/rune": ("fireworks", "accounts/fireworks/models/rune"),
     "microsoft/microsoft-decision-1.1": ("azure", "tr-decision-1-1"),
+    **{mid: ("deepinfra", native) for mid, native in DEEPINFRA_DECISIONS.items()},
     **{mid: ("upstage", mid.removeprefix("upstage/")) for mid in SOLAR_DECISIONS},
     KEV_DECISION: ("siliconflow", KEV_NATIVE),
 }
@@ -333,8 +342,13 @@ DEEPINFRA_TTS_NATIVE = {
     "hexgrad/kokoro-82m": "hexgrad/Kokoro-82M",
     "canopylabs/orpheus-3b-0.1-ft": "canopylabs/orpheus-3b-0.1-ft",
     "sesame/csm-1b": "sesame/csm-1b",
+    "resembleai/chatterbox-turbo": "ResembleAI/chatterbox-turbo",
+    "resembleai/chatterbox-multilingual": "ResembleAI/chatterbox-multilingual",
+    "inworld-ai/realtime-tts-2": "inworld-ai/realtime-tts-2",
 }
+DEEPINFRA_VOXTRAL_NATIVE = "mistralai/Voxtral-Small-24B-2507"
 DEEPINFRA_ADDITIONAL_AUDIO = frozenset({
+    DEEPINFRA_VOXTRAL_NATIVE.lower(),
     *DEEPINFRA_TTS_NATIVE, "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b",
 })
 
@@ -362,8 +376,43 @@ GCP_METERED_ASR_ROUTES = frozenset({
     ("fish-audio", "fish-audio/transcribe-2-pro"), ("grok", "x-ai/grok-stt-2.0"),
     ("meta", "meta/muse-voice-transcribe-1.0"), ("google-ai-studio", "google/gemini-3.5-transcribe"),
 })
+FAL_SQUARE_IMAGES = {
+    # Public ID: (exact endpoint, name, measured billable units at 1K, base USD micros).
+    "black-forest-labs/flux-1-dev": ("fal-ai/flux/dev", "FLUX.1 Dev", "1", 25_000),
+    "black-forest-labs/flux-2-dev": ("fal-ai/flux-2", "FLUX.2 Dev", "1", 12_000),
+    "black-forest-labs/flux-1-krea-dev": ("fal-ai/flux/krea", "FLUX.1 Krea Dev", "1", 25_000),
+    "krea/krea-3": ("krea/v3/text-to-image", "Krea 3", "1.2", 30_000),
+    "qwen/qwen-image": ("fal-ai/qwen-image", "Qwen Image", "1", 20_000),
+    "qwen/qwen-image-2512": ("fal-ai/qwen-image-2512", "Qwen Image 2512", "1", 20_000),
+    "tongyi-mai/z-image-turbo": ("fal-ai/z-image/turbo", "Z-Image Turbo", "1", 5_000),
+    "fal/flux-2-flash": ("fal-ai/flux-2/flash", "FLUX.2 Flash", "1", 5_000),
+    "fal/flux-2-turbo": ("fal-ai/flux-2/turbo", "FLUX.2 Turbo", "1", 8_000),
+    "krea/krea-2-turbo": ("fal-ai/krea-2/turbo", "Krea 2 Turbo", "1", 8_000),
+    "black-forest-labs/flux-2-klein-4b-base": ("fal-ai/flux-2/klein/4b/base", "FLUX.2 Klein 4B Base", "1", 9_000),
+    "black-forest-labs/flux-2-klein-9b-base": ("fal-ai/flux-2/klein/9b/base", "FLUX.2 Klein 9B Base", "1", 11_000),
+    "fal/flux-1-srpo": ("fal-ai/flux-1/srpo", "FLUX.1 SRPO Dev", "1", 25_000),
+    "ideogram/ideogram-v4": ("ideogram/v4", "Ideogram V4", "1.5", 15_000),
+    "ideogram/ideogram-v4-fast": ("ideogram/v4/fast", "Ideogram V4 Fast", "1.5", 10_500),
+    "ideogram/ideogram-v4-instant": ("ideogram/v4/instant", "Ideogram V4 Instant", "1.5", 7_500),
+    "tongyi-mai/z-image-turbo-tiling": ("fal-ai/z-image/turbo/tiling", "Z-Image Turbo Tiling", "1", 20_000),
+    "black-forest-labs/flux-1.1-pro": ("fal-ai/flux-pro/v1.1", "FLUX 1.1 Pro", "1", 40_000),
+    "black-forest-labs/flux-1-kontext-pro": ("fal-ai/flux-pro/kontext/text-to-image", "FLUX.1 Kontext Pro", "1", 40_000),
+    "black-forest-labs/flux-1-kontext-max": ("fal-ai/flux-pro/kontext/max/text-to-image", "FLUX.1 Kontext Max", "1", 80_000),
+}
+FAL_KONTEXT_IMAGES = frozenset({
+    "black-forest-labs/flux-1-kontext-pro",
+    "black-forest-labs/flux-1-kontext-max",
+})
+FAL_JPEG_IMAGES = FAL_KONTEXT_IMAGES | {"black-forest-labs/flux-1.1-pro"}
+DEEPINFRA_RERANK_ADDITIONS = {
+    "qwen/qwen3-reranker-4b": "Qwen/Qwen3-Reranker-4B",
+    "nvidia/nemotron-3.5-rerank-8b-bf16": "nvidia/Nemotron-3.5-Rerank-8B-BF16",
+    "nvidia/llama-nemotron-rerank-vl-1b-v2": "nvidia/llama-nemotron-rerank-vl-1b-v2",
+}
 # QCP #1044 runs these exact new or repaired native routes on GCP only.
 QCP_1044_GCP_ROUTES = frozenset({
+    *(("fal", mid) for mid in FAL_SQUARE_IMAGES),
+    *(("deepinfra", mid) for mid in DEEPINFRA_RERANK_ADDITIONS),
     *(("cohere", "cohere/" + native) for native in COHERE_COMMAND_NATIVE),
     ("deepinfra", "qwen/qwen3-reranker-0.6b"),
     ("elevenlabs", "elevenlabs/eleven-v4"),
@@ -400,23 +449,52 @@ MISTRAL_TYPED_MODELS = frozenset({
 })
 TINFOIL_INKLING_SMALL = "thinkingmachines/inkling-2-small"
 TINFOIL_QWEN_EMBED_TEXT = "qwen/qwen3-embedding-0.6b-tinfoil"
-# Lyber requires both the new gateway adapter and a cloud-local credential.
+PHALA_QWEN_NATIVE = "qwen/qwen3-embedding-8b"
+PHALA_QWEN_EMBED = PHALA_QWEN_NATIVE + "-phala"
+# Discovery prices the whole GLM family. The enclave's phalaModelMap and
+# directModelID reject unreviewed IDs (QUILL-ROUTER-P3). Require an exact
+# pair: the native namespace also determines the route's privacy tier.
+_PHALA_GLM_DISPATCH = frozenset({
+    ("z-ai/glm-4.7", "phala/glm-4.7"),
+    ("z-ai/glm-4.7-flash", "phala/glm-4.7-flash"),
+    ("z-ai/glm-5", "phala/glm-5"),
+    ("z-ai/glm-5.2", "phala/glm-5.2"),
+    ("z-ai/glm-5.2", "z-ai/glm-5.2"),
+})
+# Require the actual gateway origin, not the authorizer's default region.
+# Sail's replacement key is provisioned on GCP only. Nitro's sealed bundle
+# has the rejected key and Azure's bundle has no Sail entry (QUILL-ROUTER-NM).
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
     slug: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-    for slug in ("lyber", "juice", "doubleword")
+    for slug in ("lyber", "juice", "doubleword", "particle", "primalabs", "liquid", "sail-research")
+}
+# No discovered sibling inherits the attested gateway contract.
+EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER["confidential-ai"] = frozenset()
+# The team-scoped Friendli credential is only provisioned on GCP. Customer
+# keys do not use the operator's team, so this is not a provider-wide rule.
+CREDENTIAL_GATEWAY_REGIONS = {
+    ("friendli", "Credits"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
 }
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
 OPENAI_IMAGE_26 = ("openai/gpt-image-2.6-flare", "openai/gpt-image-2.6-sunburst")
+ATLAS_IMAGES = {
+    f"midjourney/{version}": f"midjourney/{version}/text-to-image"
+    for version in ("niji-8", "v8.1", "v8.2")
+}
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
+    **{("atlas-cloud", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+       for model in ATLAS_IMAGES},
+    ("confidential-ai", CONFIDENTIAL_AI_MODEL): qualified_gateway_origin_names(frozenset({
+        "us-central1", "us-east4", "europe-west4", "us-west1",
+        "aws-eu-west-1", "aws-eu-west-3", "azure-uaenorth", "azure-australiaeast",
+    })),
     **{(provider, mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for mid, (provider, _) in GCP_NATIVE_SPEECH.items()},
     **{("google-ai-studio", mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for mid in GEMINI_1K_IMAGES},
     **{("fireworks", mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for mid in FIREWORKS_NATIVE_PROTOCOLS},
-    **{("deepinfra", mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-       for mid in DREX_DECISIONS},
     **{(provider, mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for mid, (provider, _) in SYSTEM_ONE_ROUTES.items()},
     ("grok", "x-ai/grok-imagine-image-2.0"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
@@ -441,9 +519,10 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     # QCP #1092 admits Tinfoil's Qwen3 embedding identity; only the GCP fleet
     # runs it until the AWS/Azure gateways are rolled.
     ("tinfoil", TINFOIL_QWEN_EMBED_TEXT): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    ("phala", PHALA_QWEN_EMBED): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     # Publish only after the normal QCP #968 rollout completes on these fleets.
     ("scaledown", "scaledown/toolcall"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
-    ("cloudflare-workers-ai", "cloudflare/clairic"): CLAIRIC_GATEWAY_REGIONS,
+    **{("cloudflare-workers-ai", mid): CLAIRIC_GATEWAY_REGIONS for mid in CLOUDFLARE_CLAIRIC_MODELS},
     ("regolo", "cloudflare/clef-flash"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     ("google-ai-studio", "google/gemini-decision-1"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     **{("baseten", model_id): BASETEN_SYSTEMONE_GATEWAY_REGIONS for model_id in BASETEN_SYSTEMONE_MODEL_IDS},
@@ -476,6 +555,10 @@ def provider_model_operator_held(
         return True
     native_prefix = _NATIVE_HOSTED_MODEL_PREFIXES.get(provider_slug)
     native_id = upstream_id or model_id
+    if provider_slug == "phala" and (
+        model_id.startswith("z-ai/glm-") or native_id.startswith(("phala/glm-", "z-ai/glm-"))
+    ) and (model_id, native_id) not in _PHALA_GLM_DISPATCH:
+        return True
     # November 6: the provider removed these IDs and returns 401
     # model_not_authorized. Do not silently substitute the new dated model.
     if provider_slug == "confidential-ai" and (
@@ -587,6 +670,11 @@ def provider_model_has_private_price_tier_basis(provider_slug: str, model_id: st
         provider_slug == provider and model_id == model
         for provider, model in PRIVATE_PRICE_TIER_BASIS_PROVIDER_MODELS
     )
+
+
+def credential_available_from_gateway_region(provider: str, usage_type: str, origin: str | None) -> bool:
+    regions = CREDENTIAL_GATEWAY_REGIONS.get((provider, usage_type))
+    return regions is None or origin in regions
 
 
 def provider_model_available_from_gateway_region(
