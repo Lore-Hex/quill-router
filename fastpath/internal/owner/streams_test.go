@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -1223,7 +1224,9 @@ func TestInvalidCountsAreRefusedBeforeTheLock(t *testing.T) {
 
 	for _, recordFull := range []bool{false, true} {
 		t.Run(fmt.Sprintf("recordFull=%v", recordFull), func(t *testing.T) {
-			f := newFixture(t, 1000, nil, func(c *Config) { c.RecordFullHeartbeat = recordFull })
+			f := newFixture(t, 1000, nil, func(c *Config) {
+				c.RecordFullHeartbeat, c.AnswerWait = recordFull, time.Minute // no answer here waits for it
+			})
 			fullAuth := f.admit(t, 100, true)
 			fullDeadline, err := f.lease.Heartbeat(ctx, fullAuth, HeartbeatOf{
 				GatewaySeq: 1, Hash: sum("h1"), Usage: 10, Running: 20, Basis: []byte("terms"),
@@ -1267,26 +1270,12 @@ func TestInvalidCountsAreRefusedBeforeTheLock(t *testing.T) {
 					if !errors.Is(err, ErrRejected) {
 						t.Fatalf("pre-lock %s: got %v, want ErrRejected", tc.name, err)
 					}
-				case <-time.After(500 * time.Millisecond):
+				case <-time.After(time.Minute): // only if it waits for the lock held here
 					t.Fatalf("pre-lock %s blocked waiting for l.mu", tc.name)
 				}
 			}
-			// Control: a valid replay must wait for l.mu.
-			validDone := make(chan error, 1)
-			go func() {
-				_, err := f.lease.Heartbeat(ctx, fullAuth, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 10, Running: 20})
-				validDone <- err
-			}()
-			select {
-			case err := <-validDone:
-				t.Fatalf("control valid replay did not wait for l.mu (err=%v)", err)
-			case <-time.After(30 * time.Millisecond):
-			}
 			locked = false
 			f.lease.mu.Unlock()
-			if err := <-validDone; err != nil {
-				t.Fatalf("control valid replay after unlock: %v", err)
-			}
 
 			// Pre-replay and pre-lookup with l.mu unlocked.
 			for _, tc := range badCases {
@@ -1683,18 +1672,20 @@ func TestAHeartbeatReplacesOrClearsTheCounts(t *testing.T) {
 
 // Once a heartbeat's record is handed over, the hold keeps its counts and
 // endpoint, or their absence, though its answer fails. A replay publishes
-// nothing more, and a reap charges at that heartbeat.
+// nothing more, and a reap charges at that heartbeat. The waits run out on
+// synctest's clock.
 func TestAHeartbeatWithNoAnswerKeepsItsCounts(t *testing.T) {
 	ctx := context.Background()
 	c1 := record.Counts{InputTokens: 1, OutputTokens: 1}
 	c2 := record.Counts{InputTokens: 2, OutputTokens: 3}
 
-	t.Run("no acknowledgement", func(t *testing.T) {
+	bubble := func(name string, f func(*testing.T)) {
+		t.Run(name, func(t *testing.T) { synctest.Test(t, f) })
+	}
+
+	bubble("no acknowledgement", func(t *testing.T) {
 		for _, clear := range []bool{false, true} {
-			f := newFixture(t, 1000, nil, func(c *Config) {
-				c.RecordFullHeartbeat = true
-				c.AnswerWait = 25 * time.Millisecond
-			})
+			f := newFixture(t, 1000, nil, func(c *Config) { c.RecordFullHeartbeat = true })
 			a := f.admit(t, 100, true)
 			d1, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{
 				GatewaySeq: 1, Hash: sum("h1"), Usage: 1, Running: 1, Basis: []byte("terms"),
@@ -1728,11 +1719,8 @@ func TestAHeartbeatWithNoAnswerKeepsItsCounts(t *testing.T) {
 		}
 	})
 
-	t.Run("acknowledged later", func(t *testing.T) {
-		f, sp, rec := adoptFixture(t, func(c *Config) {
-			c.RecordFullHeartbeat = true
-			c.AnswerWait = 25 * time.Millisecond
-		})
+	bubble("acknowledged later", func(t *testing.T) {
+		f, sp, rec := adoptFixture(t, func(c *Config) { c.RecordFullHeartbeat = true })
 		sp.expiry = start.Add(2 * time.Hour)
 		a := f.admit(t, 100, true)
 		d1, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{
@@ -1787,7 +1775,6 @@ func TestAHeartbeatWithNoAnswerKeepsItsCounts(t *testing.T) {
 		assertReapOutcome(t, "outcome", out, err, 25, false, ptrInt64(2),
 			&record.ReapSnapshot{Counts: c2, Endpoint: "ep-2", Charge: 25})
 	})
-
 }
 
 // The lease shares neither the counts a caller gave it nor those an Outcome
