@@ -272,7 +272,10 @@ def test_enclave_and_deploy_readers_come_from_the_one_provider_list() -> None:
     excluded = re.search(r'if !\(pair\[0\] == "deploy" && contains\(\[(.*?)\], pair\[1\]\)\)', block)
     assert excluded is not None
     ids = re.findall(r'"([^"]+)"', excluded[1])
-    assert set(ids) == {"trustedrouter-perceptron-inc-api-key", "trustedrouter-doubleword-api-key"}
+    assert set(ids) == {
+        "trustedrouter-perceptron-inc-api-key", "trustedrouter-doubleword-api-key",
+        "trustedrouter-hetzner-api-key", "trustedrouter-lithosai-api-key",
+    }
     grants = (ROOT / "scripts/deploy/secrets.sh").read_text()
     assert all(f'grant_tr_deploy_secret_access "{resource_id}"' not in grants for resource_id in ids)
     assert re.findall(r"^  role\s*=\s*(.+)$", block, re.MULTILINE) == ['"roles/secretmanager.secretAccessor"']
