@@ -6,6 +6,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/service"
 )
 
@@ -13,7 +14,7 @@ import (
 // and a stop after that says so, after the exit, so Run is never entered;
 // a watch stopped in time never exits.
 func TestAStartThatStallsExits(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		old := watchLog
 		watchLog = io.Discard
 		t.Cleanup(func() { watchLog = old })
@@ -64,7 +65,7 @@ var _ io.Writer = blocked{}
 // TestABlockedLogDoesNotHoldTheExit: the watch exits though its line cannot
 // be written, a second after it fired.
 func TestABlockedLogDoesNotHoldTheExit(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		release := make(chan struct{})
 		defer close(release)
 		old := watchLog

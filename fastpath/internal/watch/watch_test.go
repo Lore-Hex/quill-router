@@ -11,6 +11,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 )
 
 var start = time.Date(2026, 10, 9, 12, 0, 0, 0, time.UTC)
@@ -139,7 +141,7 @@ func TestPendingWorkIsOverdueOnceSeenLongEnough(t *testing.T) {
 // TestSpendIsFromTheStagesStart: what the stage spends is what the
 // workspace has booked since the watch began, not all it ever booked.
 func TestSpendIsFromTheStagesStart(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		release := make(chan struct{})
 		defer close(release)
 		f, c := &fake{booked: 5000, release: release}, &clock{now: start}
@@ -247,7 +249,7 @@ func TestABreachStopsThoughAnotherReadFails(t *testing.T) {
 // context, ends its look within the timeout as a miss, and the others are
 // still read; Misses such looks stop the stage.
 func TestAReadThatNeverAnswersIsAMiss(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		release := make(chan struct{})
 		defer close(release)
 		f, c := &fake{release: release}, &clock{now: start}
@@ -272,7 +274,7 @@ func TestAReadThatNeverAnswersIsAMiss(t *testing.T) {
 // while a look reads, its reads failing for that, stops nothing, though one
 // look missed would.
 func TestAWatchStoppedDuringALookStopsNothing(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		release := make(chan struct{})
 		defer close(release)
 		f, c := &fake{release: release}, &clock{now: start}
@@ -310,7 +312,7 @@ func TestABacklogBreachStopsThoughAnotherSubscriptionFails(t *testing.T) {
 // misses times the larger of the interval and the timeout, plus a timeout,
 // as the runbook states, with the interval shorter than the timeout.
 func TestAWatchThatCannotSeeStopsWithinItsBound(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		release := make(chan struct{})
 		defer close(release)
 		f := &fake{backlogs: map[string]Backlog{"auditor": {}}, release: release}

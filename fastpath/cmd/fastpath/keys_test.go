@@ -16,11 +16,12 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"google.golang.org/api/option"
 	secretmanager "google.golang.org/api/secretmanager/v1"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 )
 
 // secrets is a stand-in for Secret Manager's access call, with the versions
@@ -389,7 +390,7 @@ func (deafTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 // TestADeafSecretReadEnds: a secret read whose answer never comes ends at
 // secretDeadline with an error, so the start fails and systemd restarts it.
 func TestADeafSecretReadEnds(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		old := secretDeadline
 		secretDeadline = 50 * time.Millisecond
 		t.Cleanup(func() { secretDeadline = old })

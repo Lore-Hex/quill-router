@@ -8,9 +8,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
@@ -152,18 +152,6 @@ func newTestCache(t *testing.T, r *fakeReader, c *clock, change ...func(*CacheCo
 	}
 	t.Cleanup(cache.Close)
 	return cache
-}
-
-// bubble is synctest.Test with a limit of real time: a minute, which a passing
-// test never nears, after which the process stops with every goroutine's
-// stack. A goroutine at a mutex stops the bubble's clock and is no deadlock to
-// it, so code that holds a lock across a call a test is holding would
-// otherwise hang the test.
-func bubble(t *testing.T, f func(t *testing.T)) {
-	t.Helper()
-	guard := time.AfterFunc(time.Minute, func() { panic(t.Name() + " is not over after a minute") })
-	defer guard.Stop()
-	synctest.Test(t, f)
 }
 
 // receive waits for a read to begin, failing the test rather than hanging
@@ -881,7 +869,7 @@ func TestUsable(t *testing.T) {
 // older version, whatever reads ran across the eviction, with lookups,
 // evictions and refreshes at once.
 func TestNoEvictionIsUndone(t *testing.T) {
-	bubble(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		r, c := newFakeReader(), start()
 		r.afterRead = func() {
 			time.Sleep(time.Duration(rand.Int64N(int64(200 * time.Microsecond))))
@@ -1019,22 +1007,27 @@ func TestTheCacheUnderConcurrentUse(t *testing.T) {
 	// hang, of a refresh that gets no turn to read.
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
+	// The lookups begin after a refresh, and refreshes go on until they end.
 	begin := make(chan struct{})
 	var wg sync.WaitGroup
-	var lookups atomic.Int64
+	var lookups, looking atomic.Int64
+	looking.Store(8)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		<-begin
-		for range 100 {
+		for i := 0; ctx.Err() == nil && (i < 100 || looking.Load() > 0); i++ {
 			c.advance(time.Second)
 			cache.Refresh(ctx)
+			if i == 0 {
+				close(begin)
+			}
 		}
 	}()
 	for g := range 8 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer looking.Add(-1)
 			<-begin
 			rng := rand.New(rand.NewPCG(uint64(g), 7))
 			for range 400 {
@@ -1051,7 +1044,6 @@ func TestTheCacheUnderConcurrentUse(t *testing.T) {
 			}
 		}()
 	}
-	close(begin)
 	wg.Wait()
 	if ctx.Err() != nil {
 		t.Fatal("the refreshes were not over in a minute")

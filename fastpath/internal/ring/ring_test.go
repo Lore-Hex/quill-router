@@ -14,6 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
@@ -157,16 +158,6 @@ func atOnce[T any](t *testing.T, c <-chan T, otherwise string) T {
 		t.Fatal(otherwise)
 	}
 	panic("unreachable")
-}
-
-// endsWithinAMinute stops the process, with every goroutine's stack, if the test
-// is not over after a minute of real time. A bubble with a goroutine at a
-// mutex neither moves its clock nor sees a deadlock, so a test that holds
-// one there has no other limit. Called outside the bubble, whose timers are
-// not real.
-func endsWithinAMinute(t *testing.T) {
-	guard := time.AfterFunc(time.Minute, func() { panic(t.Name() + " is not over after a minute") })
-	t.Cleanup(func() { guard.Stop() })
 }
 
 const ringFrame = "github.com/Lore-Hex/quill-router/fastpath/internal/ring."
@@ -315,7 +306,7 @@ func TestShardsSpreadEvenly(t *testing.T) {
 }
 
 func TestANodeJoinsAndHeartbeats(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		f := newFake()
 		ctx := context.Background()
 		n, err := Start(ctx, f, "a:1", []string{OwnerRole}, time.Millisecond)
@@ -377,7 +368,7 @@ func TestLeavingIsForGood(t *testing.T) {
 // process's heartbeat is refused, and it stops: its loop ends, and it writes
 // no heartbeat after.
 func TestANodeStartedElsewhereIsLost(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		f := newFake()
 		ctx := context.Background()
 		ticks := make(chan time.Time)
@@ -414,7 +405,7 @@ func TestANodeStartedElsewhereIsLost(t *testing.T) {
 // TestAFailedHeartbeatIsTriedAgain: a heartbeat that fails is not a loss;
 // the next tick tries again, and lands once the store is back.
 func TestAFailedHeartbeatIsTriedAgain(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		f := newFake()
 		ctx := context.Background()
 		ticks := make(chan time.Time)
@@ -454,7 +445,7 @@ func TestAFailedHeartbeatIsTriedAgain(t *testing.T) {
 // TestAWatcherSeesAMemberGo: once a member's heartbeat is older than the
 // liveness window at a read, its shards go to the others.
 func TestAWatcherSeesAMemberGo(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		f := newFake()
 		ctx := context.Background()
 		a, err := Start(ctx, f, "a:1", []string{OwnerRole}, time.Millisecond)
@@ -577,7 +568,7 @@ func (g *gated) read(t *testing.T, ticks chan<- time.Time) error {
 // time, exactly as the last successful read left them; and the view a
 // caller gets is its own copy.
 func TestAWatcherKeepsItsLastView(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		f := newFake()
 		ctx := context.Background()
 		if _, _, err := f.Join(ctx, "a:1", []string{OwnerRole}); err != nil {
@@ -636,7 +627,7 @@ func TestAWatcherKeepsItsLastView(t *testing.T) {
 // TestStopCancelsAReadUnderWay: Stop ends a read the store has not answered,
 // well before the read's own deadline, an interval.
 func TestStopCancelsAReadUnderWay(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		f := newFake()
 		ctx := context.Background()
 		g := newGated(f)
@@ -715,7 +706,7 @@ func TestALoopsCallEndsAtAnInterval(t *testing.T) {
 		}
 	}
 	t.Run("heartbeat", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
 			b, ticks := &blocking{fake: newFake()}, make(chan time.Time)
 			n, err := start(context.Background(), b, "a:1", []string{OwnerRole}, interval, ticks)
 			if err != nil {
@@ -729,7 +720,7 @@ func TestALoopsCallEndsAtAnInterval(t *testing.T) {
 		})
 	})
 	t.Run("read", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
 			g, ticks := newGated(newFake()), make(chan time.Time)
 			g.next = make(chan struct{}, 1)
 			g.next <- struct{}{} // the first read is answered, no other
@@ -776,7 +767,7 @@ func (s *slowMembers) count() int {
 
 // TestAViewsTimeCountsItsRead and the watcher reads nothing after Stop.
 func TestAViewsTimeCountsItsReadAndNoReadFollowsStop(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		sm := &slowMembers{fake: newFake(), took: 30 * time.Millisecond}
 		ctx := context.Background()
 		began := time.Now()
@@ -808,7 +799,7 @@ func TestAViewsTimeCountsItsReadAndNoReadFollowsStop(t *testing.T) {
 // TestNoStateIsMeantThatIsNone: a state the store does not know is refused
 // before the node means it, so its heartbeats go on.
 func TestNoStateIsMeantThatIsNone(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		f := newFake()
 		ctx := context.Background()
 		n, err := Start(ctx, f, "a:1", []string{OwnerRole}, time.Millisecond)
@@ -878,7 +869,7 @@ func (b *blocking) Heartbeat(ctx context.Context, address string, epoch int64, s
 // answered with an error is not followed by a serving one, which the row
 // would refuse, losing the node; the node keeps saying it is leaving.
 func TestALeaveThatTimedOutStaysMeant(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		b := &blocking{fake: newFake()}
 		ctx := context.Background()
 		slow, err := Start(ctx, b, "b:1", []string{OwnerRole}, time.Hour)
@@ -944,8 +935,7 @@ func TestALeaveThatTimedOutStaysMeant(t *testing.T) {
 // TestStopEndsAWriteUnderWay: a state change stuck in its write does not
 // hold Stop, and once Stop has begun the node writes nothing more.
 func TestStopEndsAWriteUnderWay(t *testing.T) {
-	endsWithinAMinute(t) // Stop waits at a mutex here
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		b := &blocking{fake: newFake()}
 		ctx := context.Background()
 		ticks := make(chan time.Time)

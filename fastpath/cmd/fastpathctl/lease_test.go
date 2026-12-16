@@ -14,7 +14,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"cloud.google.com/go/spanner"
@@ -25,6 +24,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/service"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
@@ -429,7 +429,7 @@ func (d delayedSecretTransport) RoundTrip(r *http.Request) (*http.Response, erro
 }
 
 func TestLeaseIDBackfillTimeoutCoversKeyLoading(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		key := bytes.Repeat([]byte{6}, 32)
 		v1 := "projects/p/secrets/s/versions/1"
 		ts := "2026-10-19T10:00:00Z"

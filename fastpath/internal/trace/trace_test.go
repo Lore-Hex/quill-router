@@ -7,8 +7,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 )
 
 // TestEventsAreNumberedInTheirProcess: each event of a process takes the
@@ -113,7 +114,7 @@ func TestTheClocksAreTheProcesss(t *testing.T) {
 // TestTheElapsedClockIsTheRecorders: a recorder as New makes it counts the
 // time since it began, as the monotonic clock does.
 func TestTheElapsedClockIsTheRecorders(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		var buf bytes.Buffer
 		time.Sleep(5 * time.Millisecond)
 		r, err := New(&buf, "n", 1)

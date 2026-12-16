@@ -19,23 +19,12 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 )
 
 var key = bytes.Repeat([]byte("k"), frontdoor.MinKeySize)
-
-// bubble is synctest.Test with a limit of real time: a minute, which a passing
-// test never nears, after which the process stops with every goroutine's
-// stack. A goroutine at a mutex stops the bubble's clock and is no deadlock to
-// it, so code that holds a lock across a call a test is holding would
-// otherwise hang the test.
-func bubble(t *testing.T, f func(t *testing.T)) {
-	t.Helper()
-	guard := time.AfterFunc(time.Minute, func() { panic(t.Name() + " is not over after a minute") })
-	defer guard.Stop()
-	synctest.Test(t, f)
-}
 
 // fakeGateway answers as its functions say, and keeps what it was sent and
 // when: each call's own copy, so a sender that changes a slice it sent
@@ -550,7 +539,7 @@ func TestFailuresWalkTheFrontDoorsInTurn(t *testing.T) {
 // HeartbeatEvery × seq after it began, however long the answers before it
 // took.
 func TestHeartbeatsKeepTheirSchedule(t *testing.T) {
-	bubble(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		const every, answerTakes = 150 * time.Millisecond, 120 * time.Millisecond
 		gw := admitting(t)
 		accept := gw.heartbeat
@@ -590,7 +579,7 @@ func TestHeartbeatsKeepTheirSchedule(t *testing.T) {
 // answers before it took; and its last heartbeat delivers the bill. A
 // request that does not stream declares nothing.
 func TestADeclaredStreamHeartbeatsAsItOpens(t *testing.T) {
-	bubble(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		const every, answerTakes = 400 * time.Millisecond, 120 * time.Millisecond
 		gw := admitting(t)
 		accept, authorize := gw.heartbeat, gw.authorize
@@ -661,7 +650,7 @@ func TestADeclaredStreamHeartbeatsAsItOpens(t *testing.T) {
 // the attempt after the last delay goes unanswered it is lost; each
 // attempt's answer is counted. A refund is sent with no charge.
 func TestATerminalIsRetriedAsTheEnclaveDoes(t *testing.T) {
-	bubble(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		gw := admitting(t)
 		gw.terminal = func(attempt int) (frontdoor.TerminalAnswer, error) {
 			switch attempt {
@@ -825,7 +814,7 @@ func TestAnAuthorizeNotAdmittedEndsTheGeneration(t *testing.T) {
 // on the gateways in turn; one past MaxInFlight does not start and is
 // counted.
 func TestTheRateIsKept(t *testing.T) {
-	bubble(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		a, b := admitting(t), admitting(t)
 		cfg := config(a)
 		cfg.Gateways = []Gateway{a, b}
@@ -903,7 +892,7 @@ func TestAGenerationHoldsItsSlotToTheEnd(t *testing.T) {
 			}
 		},
 	} {
-		bubble(t, func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
 			gw := admitting(t)
 			cfg := config(gw)
 			cfg.Rate, cfg.Duration, cfg.MaxInFlight = 100, 100*time.Millisecond, 1
@@ -973,7 +962,7 @@ func TestABillIsWorkedWithoutOverflow(t *testing.T) {
 
 // TestTheLogHasEachGeneration: one JSON object a line, one a generation.
 func TestTheLogHasEachGeneration(t *testing.T) {
-	bubble(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		gw := admitting(t)
 		var log bytes.Buffer
 		cfg := config(gw)
@@ -1101,7 +1090,7 @@ func TestACancelledRunSendsNoMore(t *testing.T) {
 			}
 		}, "settle cancelled"},
 	} {
-		bubble(t, func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
 			gw := admitting(t)
 			cfg := config(gw)
 			ctx, cancel := context.WithCancel(context.Background())
@@ -1162,7 +1151,7 @@ func TestADrawLandsOnAWeight(t *testing.T) {
 // turns, the second not waiting out the first's: here the outage lasts
 // three attempts, and both are won.
 func TestTheRetryQueueServesInTurn(t *testing.T) {
-	bubble(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		gw := admitting(t)
 		serving, release := make(chan struct{}), make(chan struct{})
 		var mu sync.Mutex
@@ -1205,7 +1194,7 @@ func TestTheRetryQueueServesInTurn(t *testing.T) {
 // drops the queue's first, which ends dropped at once and is not sent
 // again; one that fails and joins the end again drops one too.
 func TestAFullRetryQueueDropsItsOldest(t *testing.T) {
-	bubble(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		gw := admitting(t)
 		serving, release := make(chan struct{}), make(chan struct{})
 		var mu sync.Mutex
@@ -1312,7 +1301,7 @@ func TestARateIsTheDecimalWritten(t *testing.T) {
 // HeartbeatWait from its first, however long each takes, and the stream
 // ends.
 func TestAHeartbeatsTriesShareItsWait(t *testing.T) {
-	bubble(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		gw := admitting(t)
 		var mu sync.Mutex
 		var deadlines []time.Time
@@ -1457,7 +1446,7 @@ func TestEachGenerationCarriesItsOwnEnvelope(t *testing.T) {
 // turn, and each enclave's queue has its own worker, so a queued settle
 // held in one enclave's attempt holds no other enclave's.
 func TestEachEnclaveRetriesOnItsOwn(t *testing.T) {
-	bubble(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		gw := admitting(t)
 		held, other, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
 		letGo := sync.OnceFunc(func() { close(release) })
@@ -1518,7 +1507,7 @@ func TestEachEnclaveRetriesOnItsOwn(t *testing.T) {
 // queued terminals in the order they joined, the second behind the one in
 // service, the third behind the second.
 func TestTheRetryQueueIsServedInItsOrder(t *testing.T) {
-	bubble(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		gw := admitting(t)
 		serving, release := make(chan struct{}), make(chan struct{})
 		var mu sync.Mutex
@@ -1602,7 +1591,7 @@ func TestABatchStopsWhenTheRunEnds(t *testing.T) {
 // does reports itself cancelled, whatever its generations reached; one that
 // runs its course does not.
 func TestACancelledRunSaysSo(t *testing.T) {
-	bubble(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		cfg := config(admitting(t))
 		cfg.Rate, cfg.Duration = 1, time.Minute
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
@@ -1621,7 +1610,7 @@ func TestACancelledRunSaysSo(t *testing.T) {
 // TestNoHeartbeatStartsOnceTheRunEnds: a heartbeat whose time comes as the
 // run ends is not sent.
 func TestNoHeartbeatStartsOnceTheRunEnds(t *testing.T) {
-	bubble(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		gw := admitting(t)
 		ctx, cancel := context.WithCancel(context.Background())
 		accept := gw.heartbeat

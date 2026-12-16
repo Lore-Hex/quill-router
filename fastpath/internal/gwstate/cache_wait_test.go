@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
@@ -45,7 +46,7 @@ func answer(t *testing.T, got <-chan Read) Read {
 // what it returns is usable, one read of each made, and the miss is named
 // for the key's first sighting.
 func TestLookupWithinDecidesAMissOnTheReadItWaitsFor(t *testing.T) {
-	bubble(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		r, c := newFakeReader(), start()
 		r.keys["lh"] = keyContext("lh", "ws", "")
 		r.credits["ws"] = funded
@@ -85,13 +86,14 @@ func TestLookupWithinDecidesAMissOnTheReadItWaitsFor(t *testing.T) {
 // the request cold (it passes, cache.key), the wait no longer than asked;
 // the read goes on and fills the entry for the next request.
 func TestLookupWithinPassesWhenItsWaitEnds(t *testing.T) {
-	bubble(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		r, c := newFakeReader(), start()
 		r.keys["lh"] = keyContext("lh", "ws", "")
 		r.credits["ws"] = funded
 		gate := make(chan struct{})
 		r.gate = gate
-		cache := newTestCache(t, r, c)
+		// The reads' own limit is production's, which no wait may outlast.
+		cache := newTestCache(t, r, c, func(cfg *CacheConfig) { cfg.ReadTimeout = 0 })
 		const wait = 30 * time.Millisecond
 		began := time.Now()
 		read := cache.LookupWithin("lh", c.Now(), wait)
@@ -234,7 +236,7 @@ func TestAReadLandingBeforeTheFirstLookIsHeldToTheDeadline(t *testing.T) {
 // the clock's instant the entry would be fresh: for a key held and for one
 // never seen.
 func TestLookupWithinJudgesFreshnessAtTheRequestsInstant(t *testing.T) {
-	bubble(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		setup := func() (*fakeReader, *clock, *Cache) {
 			r, c := newFakeReader(), start()
 			r.keys["held"], r.keys["new"] = keyContext("held", "ws", ""), keyContext("new", "ws2", "")
@@ -289,7 +291,7 @@ func TestAReadEndsAtItsTimeout(t *testing.T) {
 }
 
 func readEndsAt(t *testing.T, given, timeout time.Duration) {
-	bubble(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		r, c := newFakeReader(), start()
 		r.keys["lh"], r.credits["ws"] = keyContext("lh", "ws", ""), funded
 		cache := newTestCache(t, r, c, func(cfg *CacheConfig) { cfg.ReadTimeout = given })
@@ -312,7 +314,7 @@ func readEndsAt(t *testing.T, given, timeout time.Duration) {
 // workspace paused, in the store while its entry aged is read as it is now:
 // the wait returns the change, never the facts held before it.
 func TestLookupWithinReadsARevokedKeyAsRevoked(t *testing.T) {
-	bubble(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		r, c := newFakeReader(), start()
 		r.keys["lh"] = keyContext("lh", "ws", "")
 		r.keys["lh2"] = keyContext("lh2", "ws2", "")
@@ -344,7 +346,7 @@ func TestLookupWithinReadsARevokedKeyAsRevoked(t *testing.T) {
 // entry once read (Python's 401, key.missing), and read again, with the
 // miss named, once it lapses.
 func TestLookupWithinReadsALookupHashWithNoKey(t *testing.T) {
-	bubble(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		r, c := newFakeReader(), start()
 		cache := newTestCache(t, r, c)
 		got := cache.LookupWithin("nobody", c.Now(), 5*time.Second)
@@ -371,7 +373,7 @@ func TestLookupWithinAnEvictionWhileItWaitsLeavesItCold(t *testing.T) {
 		"key":       func(c *Cache) { c.Evict("lh") },
 		"workspace": func(c *Cache) { c.EvictWorkspace("ws") },
 	} {
-		bubble(t, func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
 			r, c := newFakeReader(), start()
 			r.keys["lh"] = keyContext("lh", "ws", "")
 			r.credits["ws"] = funded
@@ -394,7 +396,7 @@ func TestLookupWithinAnEvictionWhileItWaitsLeavesItCold(t *testing.T) {
 // wait leaves the entry as it was: cold, or stale and its facts never
 // usable.
 func TestLookupWithinAFailedReadLeavesItUnfilled(t *testing.T) {
-	bubble(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		r, c := newFakeReader(), start()
 		r.keys["lh"] = keyContext("lh", "ws", "")
 		r.credits["ws"] = funded
@@ -421,7 +423,7 @@ func TestLookupWithinAFailedReadLeavesItUnfilled(t *testing.T) {
 // TestLookupWithinWithEveryReadBusyWaitsForNothing: a miss that finds no
 // read free passes at once, as Lookup's does.
 func TestLookupWithinWithEveryReadBusyWaitsForNothing(t *testing.T) {
-	bubble(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		r, c := newFakeReader(), start()
 		gate, started := make(chan struct{}), make(chan string, 4)
 		r.gate, r.started = gate, started
@@ -445,7 +447,7 @@ func TestLookupWithinWithEveryReadBusyWaitsForNothing(t *testing.T) {
 // are read at once, and the lookup waits for both before it is usable; one
 // lookup waiting holds up neither another key's lookup nor its own key's.
 func TestLookupWithinWaitsForBothReads(t *testing.T) {
-	bubble(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		r, c := newFakeReader(), start()
 		r.keys["lh"] = keyContext("lh", "ws", "")
 		r.keys["hot"] = keyContext("hot", "ws-hot", "")
@@ -461,11 +463,15 @@ func TestLookupWithinWaitsForBothReads(t *testing.T) {
 		receive(t, started)
 		// While it waits: another key's fresh lookup, and its own key's plain
 		// lookup, return at once.
+		began := time.Now()
 		if other := cache.Lookup("hot", c.Now()); !other.Usable() {
 			t.Fatalf("another key while one waits: %+v", other)
 		}
 		if same := cache.Lookup("lh", c.Now()); same.Key != Stale || same.Credit != Stale {
 			t.Fatalf("its own key while it waits: %+v", same)
+		}
+		if took := time.Since(began); took != 0 {
+			t.Fatalf("the two plain lookups waited %v", took)
 		}
 		close(gate)
 		if read := answer(t, got); !read.Usable() || read.Wait != WaitFilled || read.KeyMiss != MissUnrefreshed {
@@ -512,7 +518,7 @@ func TestTheMissIsNamed(t *testing.T) {
 		look(t, cache, "nobody", c.advance(DefaultNegativeFor+time.Second), MissNegative)
 	})
 	t.Run("cold after a failed read", func(t *testing.T) {
-		bubble(t, func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
 			r, c := newFakeReader(), start()
 			r.keyErr = errors.New("spanner unavailable")
 			cache := newTestCache(t, r, c, func(cfg *CacheConfig) { cfg.ReadTimeout = 20 * time.Millisecond })
@@ -693,7 +699,7 @@ func TestTheReadThroughDecidesTheSparseKeys(t *testing.T) {
 	passedLookup, sparseLookup, denseLookup, readsLookup := replay(t, 0)
 	var passedWithin int
 	var readsWithin int64
-	bubble(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		passedWithin, _, _, readsWithin = replay(t, 100*time.Millisecond)
 	})
 	t.Logf("%d requests (%d sparse): Lookup passed %d (sparse %d, dense %d), %d reads; "+
