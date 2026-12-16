@@ -264,8 +264,8 @@ reconciler rather than at workspaces, the enabler raises
     reserved from the same balance as before ("Why that is accepted"
     above). What it cost at $20 was traffic. A grant is all or nothing,
     refused unless the headroom is at least the floor plus the lease asked
-    (`store/grant.go`, `RefusedFloor`), and an ask is about a minute of the
-    shard's spend, at least $0.01 and at most $10 (`owner/shard.go`,
+    (`store/grant.go`, `RefusedFloor`), and an ask was then about a minute of
+    the shard's spend, at least $0.01 and at most $10 (`owner/shard.go`,
     `TopUps`), so no balance under about $20 was ever leased. Read on
     2026-11-20 over seven days, from the request analytics and the credit
     rows by key: 55 workspaces at tier 1 or above with traffic were out
@@ -292,11 +292,13 @@ reconciler rather than at workspaces, the enabler raises
     lease of exactly one request's need took none of a conversation's
     requests, each a little larger than the one before: every turn was
     refused, was sent to Python and asked for one more lease, until the
-    floor refused it. A workspace with $3.50 and turns of $0.50 came to
-    three unused leases, $1.50, and $2.00 outside them; now it has one of
-    $1.00, which its next turns use, and $2.50 outside. A single request
-    with none after it leaves twice what it did in its lease, until the
-    lease has been idle ten minutes. Either way the floor is what a grant
+    floor refused it. Before any charge, a workspace with $3.50 and turns
+    that need $0.49, $0.50 and $0.51 came to three unused leases, $1.50,
+    and $2.00 outside them; now it has one of $0.98, which its next turns
+    use, and $2.52 outside. What it costs: a request with none after it, or
+    with only smaller ones, leaves up to twice what it did in its lease,
+    until the lease has been idle ten minutes or is an hour old. The size
+    stays within `Min` and `Max`, and either way the floor is what a grant
     leaves the workspace's synchronous requests.
   - **Amended 2026-11-21: under the floor the answer is the 402.** The
     floor is also what gives a stale lease time to close before a balance
