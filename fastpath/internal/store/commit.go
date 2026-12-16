@@ -412,10 +412,13 @@ func (r CommitRequest) WriteMutations() int {
 	return SatAdd(total, MoneyWriteMutations(hasBookWrite, returnOps))
 }
 
-// problem is what no commit writes of a hold, or "". Its ceiling, if any, is
-// above its estimate, it has a whole snapshot or none, and a column with no
-// bytes is NULL.
+// problem is what no commit writes of a hold, or "". It names an authorization,
+// its ceiling, if any, is above its estimate, it has a whole snapshot or none,
+// and a column with no bytes is NULL.
 func (h HoldRow) problem() string {
+	if h.AuthorizationID == "" {
+		return "has no authorization"
+	}
 	if h.Estimate < 0 || (h.Ceiling.Valid && h.Ceiling.Int64 <= h.Estimate) {
 		return "has an estimate below 0 or a ceiling not above it"
 	}
@@ -464,7 +467,7 @@ func (r CommitRequest) validate() error {
 	}
 	put := map[string]bool{}
 	for _, h := range r.PutHolds {
-		if h.AuthorizationID == "" || put[h.AuthorizationID] || won[h.AuthorizationID] {
+		if put[h.AuthorizationID] || won[h.AuthorizationID] {
 			return LocalError{Err: fmt.Errorf("%w: hold %s is not one open hold", errInvalidCommit, h.AuthorizationID)}
 		}
 		if why := h.problem(); why != "" {

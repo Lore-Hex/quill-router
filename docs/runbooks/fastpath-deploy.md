@@ -214,28 +214,35 @@ does not look at the holds. On a node, with the release's commit and the
 `sha256sums` of its entry ("Taking a pinned release"):
 
 ```bash
-AUDIT="$(mktemp -d)" && cd "$AUDIT"
+(
+set -euo pipefail
+AUDIT="$(mktemp -d)"
+cd "$AUDIT"
 gcloud storage cp gs://tr-fastpath-releases-quill-cloud-proxy/fastpath/COMMIT/SHA256SUMS .
 gcloud storage cp gs://tr-fastpath-releases-quill-cloud-proxy/fastpath/COMMIT/fastpathctl .
 echo "SHA256SUMS_DIGEST  SHA256SUMS" | sha256sum -c -
 sha256sum --ignore-missing -c SHA256SUMS
 chmod +x fastpathctl
 ./fastpathctl -database "$DB" audit WORKSPACE
+)
 ```
 
-Go on only if both checks print `OK`, and pin only once no workspace has a
-problem (exit 0; 3 with any). An auditor of that release refuses a commit
-that writes a hold whose snapshot is not whole, and never reaps a hold that
-has none and that no hand-off listed, so its lease cannot close.
+A digest that differs ends it before the audit, with exit 1. Pin only once
+every workspace's audit exits 0 (3 is a problem it lists). An auditor of
+that release refuses a commit that writes a hold whose snapshot is not
+whole, and never reaps a hold that has none and that no hand-off listed, so
+its lease cannot close.
 
 Once the second has run on any node, no node goes below the first: an
 auditor from before it refuses the records, which marks their lease stopped
 at a gap, and reads the column's new form as the old, so that a reap's
 record loses the counts and the endpoint. Turning the two defaults off
-again is safe until the router's reaper or a writer of its zero-reap mark
-has run: they take an answer without `SnapshotSeq` as a hold not yet
-decided. From then on, roll those back first, then the router's heartbeat
-senders, and only then these two ("Later step 4 rollback sequence", below).
+again is safe only while the router does not send the fields. Once it does,
+an owner with them off drops the counts, and a stream admitted then can be
+reaped without them; and the router's reaper takes an answer without
+`SnapshotSeq` as a hold not yet decided. So roll back in the order of "Later
+step 4 rollback sequence" (below), the senders before these two, and going
+forward again repeats its wait for older streams from the new start.
 
 The holds' tables are the same kind of gate, for the stops rather than
 the auditors: a release carrying holds is pinned, and its `fastpathctl`

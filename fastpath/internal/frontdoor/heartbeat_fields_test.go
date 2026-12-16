@@ -468,6 +468,9 @@ func TestAHeartbeatsCountsAndEndpointAreReadStrictly(t *testing.T) {
 			{"half a surrogate pair", func(o jsonObj) jsonObj { return o.set("Endpoint", `"ep\uD800"`) }, http.StatusBadRequest},
 			{"a negative count", counts("input_tokens", "-1"), http.StatusBadRequest},
 			// json.Unmarshal would leave the number 0.
+			{"no sequence", func(o jsonObj) jsonObj { return o.del("GatewaySeq") }, http.StatusBadRequest},
+			{"no usage", func(o jsonObj) jsonObj { return o.del("Usage") }, http.StatusBadRequest},
+			{"no running charge", func(o jsonObj) jsonObj { return o.del("Running") }, http.StatusBadRequest},
 			{"a null sequence", func(o jsonObj) jsonObj { return o.set("GatewaySeq", "null") }, http.StatusBadRequest},
 			{"a null usage", func(o jsonObj) jsonObj { return o.set("Usage", "null") }, http.StatusBadRequest},
 			{"a null running charge", func(o jsonObj) jsonObj { return o.set("Running", "null") }, http.StatusBadRequest},

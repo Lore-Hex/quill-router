@@ -122,15 +122,18 @@ func decodeStrictStruct[T any](data []byte, dst *T, knownKeys, noNullKeys []stri
 	return fields, nil
 }
 
-// checkHeartbeatFields requires a heartbeat's numbers to be plain non-negative
-// integers, not null, which would leave a running charge of 0. It requires
+// checkHeartbeatFields requires a heartbeat's numbers to be there, as plain
+// non-negative integers: one left out or null would be a running charge of 0.
+// It requires
 // Counts and Endpoint to appear together and checks the raw Endpoint string
 // token via record.DecodeStrictEndpoint. Counts itself is validated by
 // (*record.Counts).UnmarshalJSON during struct decode, because null Counts is
 // already rejected by heartbeatNoNullKeys.
 func checkHeartbeatFields(fields map[string]json.RawMessage) error {
-	if err := checkStrictUint63Fields(fields, "GatewaySeq", "Usage", "Running"); err != nil {
-		return err
+	for _, k := range []string{"GatewaySeq", "Usage", "Running"} {
+		if _, err := record.ParseStrictUint63(fields[k]); err != nil {
+			return fmt.Errorf("frontdoor: JSON field %q: %w", k, err)
+		}
 	}
 	_, hasCounts := fields["Counts"]
 	rawEndpoint, hasEndpoint := fields["Endpoint"]

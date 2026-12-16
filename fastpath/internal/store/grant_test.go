@@ -470,6 +470,8 @@ func TestCheckHolds(t *testing.T) {
 		{ws, nil, "has no snapshot, and no hand-off listed it"},
 		{ws, with("ceiling", int64(40)), bounds},
 		{ws, with("estimate", int64(-1)), bounds},
+		{ws, with("running_charge", int64(-1)), "has a running charge below 0"},
+		{ws, map[string]any{"listed": true, "authorization_id": ""}, "has no authorization"},
 		{ws, with("snapshot_hash", []byte{}), empty},
 		{ws, with("snapshot_usage", []byte{}), empty},
 		{ws, with("reap_basis", []byte{}), empty},
@@ -490,7 +492,7 @@ func TestCheckHolds(t *testing.T) {
 			t.Fatalf("hold %d: %v", i, err)
 		}
 		if tc.told != "" {
-			want["lease "+req.LeaseID+"'s hold a1 "] = tc.told
+			want["lease "+req.LeaseID+"'s hold "+hold["authorization_id"].(string)+" "] = tc.told
 		}
 	}
 	got, err := s.CheckHolds(ctx, ws)
