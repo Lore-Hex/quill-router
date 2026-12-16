@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -122,18 +123,35 @@ def _price_to_micro_per_m(value: object) -> int | None:
     return dollars_per_token_to_micro_per_m(value)
 
 
+def _catalog_headers() -> dict[str, str]:
+    headers = {"User-Agent": PROVIDER_FETCH_UA, "Accept": "application/json"}
+    key = os.environ.get("FRIENDLI_API_KEY", "").strip()
+    # The refresh workflow reads the same logical secret as the gateway.
+    if key.startswith("{"):
+        try:
+            config = json.loads(key)
+            key, team = config["api_key"], config["team_id"]
+        except (ValueError, KeyError, TypeError):
+            raise ValueError("Invalid Friendli billing configuration") from None
+        if not isinstance(team, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", team):
+            raise ValueError("Invalid Friendli billing team")
+        if not isinstance(key, str) or not key or not key.isascii() or not key.isprintable() or " " in key:
+            raise ValueError("Invalid Friendli credential")
+        headers["X-Friendli-Team"] = team
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    return headers
+
+
 def fetch() -> ProviderPricingResult:
     global _DISCOVERED_MANIFEST_ROWS  # noqa: PLW0603
 
     _DISCOVERED_MANIFEST_ROWS = {}
-    api_key = os.environ.get("FRIENDLI_API_KEY")
-    headers = {"User-Agent": PROVIDER_FETCH_UA, "Accept": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+    headers = _catalog_headers()
     transport = httpx.HTTPTransport(retries=PROVIDER_FETCH_TRANSPORT_RETRIES)
     with httpx.Client(
         timeout=PROVIDER_FETCH_TIMEOUT,
-        follow_redirects=True,
+        follow_redirects=False,
         transport=transport,
     ) as client:
         response = catalog_get(client, URL, headers=headers)
