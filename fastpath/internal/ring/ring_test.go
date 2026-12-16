@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -418,6 +419,11 @@ func TestAFailedHeartbeatIsTriedAgain(t *testing.T) {
 		if f.beatCount("a:1") != 1 {
 			t.Fatalf("%d heartbeats landed after the failure, want 1", f.beatCount("a:1"))
 		}
+		tick(t, ticks) // and the loop goes on
+		synctest.Wait()
+		if f.beatCount("a:1") != 2 {
+			t.Fatalf("%d heartbeats landed in two ticks, want 2", f.beatCount("a:1"))
+		}
 		select {
 		case <-n.Lost():
 			t.Fatal("failed heartbeats lost the node")
@@ -551,6 +557,7 @@ func (g *gated) read(t *testing.T, ticks chan<- time.Time) error {
 	case <-time.After(time.Minute):
 		t.Fatal("the read did not end")
 	}
+	time.Sleep(time.Second) // Fake: each read begins at a time of its own.
 	tick(t, ticks)
 	g.begun(t, time.Minute)
 	return err
@@ -649,7 +656,8 @@ func TestStopCancelsAReadUnderWay(t *testing.T) {
 		case <-time.After(time.Minute):
 			t.Fatal("Stop did not cancel the read under way")
 		}
-		// With the read still held, Stop stays blocked until the read returns.
+		// However long the read is held, Stop waits for it.
+		time.Sleep(time.Hour)
 		synctest.Wait()
 		select {
 		case <-stopped:
@@ -923,6 +931,8 @@ func TestALeaveThatTimedOutStaysMeant(t *testing.T) {
 // TestStopEndsAWriteUnderWay: a state change stuck in its write does not
 // hold Stop, and once Stop has begun the node writes nothing more.
 func TestStopEndsAWriteUnderWay(t *testing.T) {
+	var hung atomic.Bool
+	defer time.AfterFunc(time.Minute, func() { hung.Store(true) }).Stop()
 	synctest.Test(t, func(t *testing.T) {
 		b := &blocking{fake: newFake()}
 		ctx := context.Background()
@@ -960,13 +970,16 @@ func TestStopEndsAWriteUnderWay(t *testing.T) {
 		}
 		<-n.done
 		// The write is held until Stop is seen waiting for the state change
-		// that made it, at the node's lock. sync.Mutex.Lock is not durably
-		// blocking in synctest, so yield instead of calling synctest.Wait.
+		// that made it, at the node's lock. A wait for a mutex holds the
+		// bubble's clock still, so the limit for a hang is on the real one.
 		for !blockedIn("(*Node).Stop", "sync.Mutex.Lock") {
 			select {
 			case <-stopped:
 				t.Fatal("(*Node).Stop returned, and it was never seen waiting (sync.Mutex.Lock)")
 			default:
+			}
+			if hung.Load() {
+				t.Fatal("(*Node).Stop was not seen waiting (sync.Mutex.Lock) within a minute")
 			}
 			runtime.Gosched()
 		}

@@ -1092,11 +1092,14 @@ func TestACancelledRunSendsNoMore(t *testing.T) {
 			gw := admitting(t)
 			cfg := config(gw)
 			ctx, cancel := context.WithCancel(context.Background())
-			c.set(gw, &cfg, cancel)
+			var cancelled time.Time
+			c.set(gw, &cfg, func() {
+				cancelled = time.Now()
+				cancel()
+			})
 			rep, err := Run(ctx, cfg)
-			cancel()
-			if err != nil {
-				t.Fatal(err)
+			if late := time.Since(cancelled); err != nil || late != 0 {
+				t.Fatalf("%s: the run ended %v after it was cancelled: %v", c.name, late, err)
 			}
 			attempts := map[string]int{"in the retry queue": 1, "as the queue's last attempt is made": 2,
 				"as the only attempt is made": 1}[c.name]

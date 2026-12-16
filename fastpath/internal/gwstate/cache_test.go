@@ -1015,7 +1015,9 @@ func TestTheCacheUnderConcurrentUse(t *testing.T) {
 		go func() {
 			defer workers.Done()
 			rng := rand.New(rand.NewPCG(uint64(g), 7))
-			for i := 0; i < 400; i++ {
+			// At least 400 each, and on until the refresher has refreshed
+			// among them often enough for entries to come due.
+			for i := 0; i < 400 || refreshes.Load() < 100; i++ {
 				hash := fmt.Sprint("k", rng.IntN(keys))
 				switch rng.IntN(10) {
 				case 0:
@@ -1032,10 +1034,6 @@ func TestTheCacheUnderConcurrentUse(t *testing.T) {
 	workers.Wait()
 	cancel()
 	refresher.Wait()
-	if refreshes.Load() == 0 {
-		c.advance(time.Second)
-		cache.Refresh(context.Background())
-	}
 	cache.settle()
 	cache.checkIndexes(t)
 	if lookups.Load() == 0 {

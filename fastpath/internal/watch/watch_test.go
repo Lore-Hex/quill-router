@@ -341,8 +341,13 @@ func TestAWatchThatCannotSeeStopsWithinItsBound(t *testing.T) {
 		f.hang = map[string]bool{"cpu": true, "undelivered:auditor": true, "oldest:auditor": true, "pending": true,
 			"booked": true}
 		f.mu.Unlock()
-		if why := <-done; len(why) != 1 {
-			t.Fatalf("the watch returned %v", why)
+		select {
+		case why := <-done:
+			if len(why) != 1 {
+				t.Fatalf("the watch returned %v", why)
+			}
+		case <-time.After(time.Minute):
+			t.Fatal("the watch went on")
 		}
 		// The next look is half an interval on, and each takes its timeout.
 		want := every/2 + time.Duration(misses)*timeout

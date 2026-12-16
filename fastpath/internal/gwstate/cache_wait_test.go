@@ -278,7 +278,7 @@ func TestACreditReadTimeoutIsCounted(t *testing.T) {
 }
 
 // TestAReadEndsAtItsTimeout: a key's read and a credit entry's, made
-// together, that the store never answers end at ReadTimeout.
+// together, that the store never answers each end at ReadTimeout.
 func TestAReadEndsAtItsTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const timeout = 20 * time.Millisecond
@@ -288,11 +288,14 @@ func TestAReadEndsAtItsTimeout(t *testing.T) {
 		cache.Lookup("lh", c.Now())
 		cache.settle()
 		r.set(func(r *fakeReader) { r.gate = make(chan struct{}) })
-		began := time.Now()
 		cache.Lookup("lh", c.advance(2*time.Minute))
-		cache.settle()
-		if took := time.Since(began); took != timeout || cache.Counters().ReadTimeouts != 2 {
-			t.Fatalf("two reads never answered ended after %v, want %v: %+v", took, timeout, cache.Counters())
+		time.Sleep(timeout - 1)
+		synctest.Wait()
+		before := cache.Counters().ReadTimeouts
+		time.Sleep(1)
+		synctest.Wait()
+		if after := cache.Counters().ReadTimeouts; before != 0 || after != 2 {
+			t.Fatalf("%d reads had ended before their timeout, and %d at it, want none and two", before, after)
 		}
 	})
 }
