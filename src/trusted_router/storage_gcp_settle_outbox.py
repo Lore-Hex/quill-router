@@ -705,6 +705,8 @@ class SpannerSettleOutbox:
         for candidate in self.due(limit=limit * 2, legacy_only=True):
             if len(claimed) >= limit or (stop is not None and stop()):
                 break
+            if intent_lease_active(candidate, datetime.now(UTC)):
+                continue  # Not claimable: no transaction is spent on finding out.
             if self._claim_one(candidate, owner=owner, lease_until=lease_until):
                 candidate.lease_owner = owner
                 candidate.leased_until = lease_until

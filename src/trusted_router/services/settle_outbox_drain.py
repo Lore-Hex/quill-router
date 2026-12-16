@@ -326,12 +326,16 @@ def _released_at_expiry(reap_result: ReapPassResult) -> dict[str, int]:
     }
 
 
-def _claimed(outbox: SpannerSettleOutbox, *, limit: int, deadline: float) -> Iterator[SettleOutboxRow]:
-    """Up to `limit` due intents, claimed in rounds. A round claims for at most
-    half of the time left, so slow claims leave what they took as long again to
-    be applied, and only then does the next round read what is due. None starts
-    in the last _ROW_SECONDS: it could only lease rows it has no time to apply."""
-    while limit > 0 and (now := _monotonic()) + _ROW_SECONDS < deadline:
+def _claimed(
+    outbox: SpannerSettleOutbox, *, limit: int, started: float, deadline: float,
+) -> Iterator[SettleOutboxRow]:
+    """Due intents, claimed in rounds until `limit` are taken. A round claims
+    for at most half of the time left, so slow claims leave what they took as
+    long again to be applied, and only then does the next round read what is
+    due. Every lease ends with the pass's, so the next tick can take whatever
+    this one leaves."""
+    taken = 0
+    while taken < limit and (now := _monotonic()) < deadline:
         round_ends = now + (deadline - now) / 2
         out_of_time = False
 
@@ -340,12 +344,14 @@ def _claimed(outbox: SpannerSettleOutbox, *, limit: int, deadline: float) -> Ite
             out_of_time = _monotonic() >= ends
             return out_of_time
 
-        rows = outbox.claim(limit=limit, lease_seconds=_DRAIN_LEASE_SECONDS, stop=stop)
+        rows = outbox.claim(
+            limit=limit, lease_seconds=int(started + _DRAIN_LEASE_SECONDS - now), stop=stop,
+        )
         yield from rows
         if not out_of_time:
             return
         logger.warning("settle outbox drain claims were slow claimed=%s", len(rows))
-        limit -= len(rows)
+        taken += len(rows)
 
 
 def drain_settle_outbox(
@@ -370,7 +376,7 @@ def drain_settle_outbox(
 
     claimed = 0
     for row in chain(
-        _claimed(outbox, limit=limit, deadline=deadline),
+        _claimed(outbox, limit=limit, started=started, deadline=deadline),
         _recover_async(outbox, limit=limit, deadline=deadline, settings=settings),
     ):
         claimed += 1
