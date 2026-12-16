@@ -2835,7 +2835,9 @@ pin revert (below).
     (`has been under way `, `ErrCommitStalled`, or
     `service: the process had not stopped`), monotonically growing
     `pending_count`, `pending_bytes`, or `oldest_delivery_age_ms` (or
-    `fastpath_auditor_lag`), or Spanner high-priority CPU approaching or
+    `fastpath_auditor_lag`) (never falling across the observation and rising
+    in at least three minute-to-minute steps; one or two late upticks are
+    work in flight), or Spanner high-priority CPU approaching or
     breaching the 45% alarm
     (`scripts/deploy/spanner-alerts/high-priority-cpu.yaml`).
 - **Retry-excess recovery:** extending `END_UTC` keeps an already-failed bucket

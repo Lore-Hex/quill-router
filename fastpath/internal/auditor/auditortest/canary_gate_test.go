@@ -557,6 +557,15 @@ func TestEvalCanaryGateBacklogGrowthAndCounterOverflow(t *testing.T) {
 		if res := EvalCanaryGate(plateau); res.Cleared || !res.HasReason("monotonically growing "+name) {
 			t.Fatalf("%s growing after a plateau: %+v, want monotonically growing %s", name, res, name)
 		}
+		// One delivery pending at the last sample is work in flight, not growth.
+		uptick := withLines(t, base, func(i int, tl *Tally) {
+			if i == n-1 {
+				*gauge(tl) = 1
+			}
+		})
+		if res := EvalCanaryGate(uptick); !res.Cleared {
+			t.Fatalf("%s rising only at the last sample did not clear: %+v", name, res)
+		}
 		flat := withLines(t, base, func(_ int, tl *Tally) { *gauge(tl) = 5 })
 		if res := EvalCanaryGate(flat); !res.Cleared {
 			t.Fatalf("flat %s did not clear: %+v", name, res)

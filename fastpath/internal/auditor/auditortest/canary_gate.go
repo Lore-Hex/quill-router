@@ -301,6 +301,10 @@ func isTenMinuteAligned(t time.Time) bool {
 // EvalCanaryGate evaluates the documented one-node canary gate against minute
 // summary lines, unresolved alert kinds, freeze timestamps, and raw
 // SPANNER_SYS.TXN_STATS_TOP_10MINUTE rows.
+// backlogGrowthSteps is how many minute-to-minute rises, with no fall, make a
+// backlog gauge count as monotonically growing.
+const backlogGrowthSteps = 3
+
 func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 	var reasons []string
 	var notObserved []string
@@ -405,9 +409,13 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 	if windowValid && (l0.WindowEnd.Before(minStart) || l0.WindowEnd.After(startUTC)) {
 		fail("L0 window_end out of range")
 	}
-	// A backlog gauge that never falls across the observation and ends above
-	// where it started is a liveness regression (fastpath-deploy.md, stop
-	// condition (e)), plateaus included; flat and recovering backlogs are not.
+	// A backlog gauge that never falls across the observation and rises in at
+	// least backlogGrowthSteps of its steps is a liveness regression
+	// (fastpath-deploy.md, stop condition (e)), plateaus included. Flat and
+	// recovering backlogs are not, and neither is one or two late upticks: a
+	// delivery in flight at the last sample is work, not growth (in_flight
+	// covers it). A stuck delivery still counts, since its age rises every
+	// minute.
 	if len(parsed) >= 3 {
 		for _, g := range []struct {
 			name  string
@@ -417,11 +425,16 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 			{"pending_bytes", func(t Tally) int64 { return t.PendingBytes }},
 			{"oldest_delivery_age_ms", func(t Tally) int64 { return t.OldestDeliveryAgeMs }},
 		} {
-			growing := g.value(parsed[len(parsed)-1]) > g.value(parsed[0])
-			for i := 1; i < len(parsed) && growing; i++ {
-				growing = g.value(parsed[i]) >= g.value(parsed[i-1])
+			rises, falls := 0, false
+			for i := 1; i < len(parsed); i++ {
+				switch prev, cur := g.value(parsed[i-1]), g.value(parsed[i]); {
+				case cur > prev:
+					rises++
+				case cur < prev:
+					falls = true
+				}
 			}
-			if growing {
+			if !falls && rises >= backlogGrowthSteps {
 				fail("monotonically growing " + g.name)
 			}
 		}
