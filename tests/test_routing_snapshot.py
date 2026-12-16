@@ -25,7 +25,12 @@ import pytest
 from fastapi import HTTPException
 from pydantic import BaseModel
 
-from tests.gateway_origin_contract import MODEL_REGIONS, PROVIDER_REGIONS, requires_explicit_origin
+from tests.gateway_origin_contract import (
+    CREDENTIAL_REGIONS,
+    MODEL_REGIONS,
+    PROVIDER_REGIONS,
+    requires_explicit_origin,
+)
 from trusted_router import catalog_data, catalog_registry, provider_ranking, routing
 from trusted_router.billing_snapshot import raw_prices_valid
 from trusted_router.catalog import effective_endpoint
@@ -43,6 +48,7 @@ from trusted_router.pricing import (
 from trusted_router.provider_compat import byok_storage_provider_candidates
 from trusted_router.provider_contracts import (
     BEDROCK_GATEWAY_REGIONS,
+    CREDENTIAL_GATEWAY_REGIONS,
     EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER,
     EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
     UNSUPPORTED_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
@@ -441,6 +447,7 @@ def test_explicit_gateway_contract_before_first_price_refresh() -> None:
     # The live snapshot can't exercise a registered route until it has a price.
     # Check both membership and exact regions on the PR enabling the adapter.
     assert EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER == PROVIDER_REGIONS
+    assert CREDENTIAL_GATEWAY_REGIONS == CREDENTIAL_REGIONS
     assert EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL == MODEL_REGIONS
 
 
@@ -454,12 +461,13 @@ def test_gateway_regions_agree_with_the_provider_contract(live, settings) -> Non
     for entry in snapshot.endpoints:
         endpoint = raw[entry.id]
         rule = entry.gateway_regions
-        assert rule.requires_explicit_origin == requires_explicit_origin(endpoint.provider, endpoint.model_id)
+        assert rule.requires_explicit_origin == requires_explicit_origin(endpoint.provider, endpoint.model_id, endpoint.usage_type)
+        scope = CREDENTIAL_REGIONS.get((endpoint.provider, endpoint.usage_type))
         for region in sorted(regions):
             available = (rule.only is None or region in rule.only) and region not in rule.deny
-            assert available == provider_model_available_from_gateway_region(
+            assert available == ((scope is None or region in scope) and provider_model_available_from_gateway_region(
                 endpoint.provider, endpoint.model_id, region,
-            ), (entry.id, region)
+            )), (entry.id, region)
 
 
 def _gateway_region(settings: Any, rule: Any, body_region: str | None) -> str:
@@ -510,13 +518,14 @@ def test_the_request_region_is_checked_even_when_it_is_not_configured(live) -> N
         rule = entry.gateway_regions
         for body_region in (None, "", "europe-west4", "us-east4", "unknown-region"):
             checked = _gateway_region(settings, rule, body_region)
-            explicit_origin = requires_explicit_origin(endpoint.provider, endpoint.model_id)
+            explicit_origin = requires_explicit_origin(endpoint.provider, endpoint.model_id, endpoint.usage_type)
             python = body_region or ("" if explicit_origin else choose_region(us_only, body_region or None))
             assert checked == python
             available = (rule.only is None or checked in rule.only) and checked not in rule.deny
-            assert available == provider_model_available_from_gateway_region(
+            scope = CREDENTIAL_REGIONS.get((endpoint.provider, endpoint.usage_type))
+            assert available == ((scope is None or body_region in scope) and provider_model_available_from_gateway_region(
                 endpoint.provider, endpoint.model_id, python,
-            ), (entry.id, body_region)
+            )), (entry.id, body_region)
 
 
 def test_endpoint_routing_and_response_fields(live) -> None:

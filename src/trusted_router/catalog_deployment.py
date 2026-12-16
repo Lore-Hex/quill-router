@@ -36,6 +36,7 @@ from trusted_router.provider_contracts import (
     QCP_1066_ASR_ROUTES,
     SYSTEM_ONE_ROUTES,
     TINFOIL_INKLING_SMALL,
+    credential_available_from_gateway_region,
     maple_managed_endpoint,
     provider_model_available_from_gateway_region,
 )
@@ -161,9 +162,11 @@ def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: st
         ("us-central1", "us-east4", "europe-west4", "us-west1")
         if region == "southamerica-east1" else (region,)
     )
-    return any(provider_model_available_from_gateway_region(
-        endpoint.provider, endpoint.model_id, gateway_region, usage_type=endpoint.usage_type,
-    ) for gateway_region in gateway_regions)
+    return any(
+        credential_available_from_gateway_region(endpoint.provider, endpoint.usage_type, gateway_region)
+        and provider_model_available_from_gateway_region(endpoint.provider, endpoint.model_id, gateway_region)
+        for gateway_region in gateway_regions
+    )
 
 
 def apply_gateway_admission_holds(

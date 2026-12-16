@@ -4,7 +4,7 @@ import pytest
 
 from tests.fixture_routes import serve_on_fixture_route
 from trusted_router.catalog_deployment import apply_gateway_admission_holds
-from trusted_router.provider_contracts import provider_model_available_from_gateway_region
+from trusted_router.provider_contracts import credential_available_from_gateway_region
 from trusted_router.routing_snapshot import _gateway_regions
 
 GCP = ("europe-west4", "us-central1", "us-east4", "us-west1")
@@ -22,8 +22,9 @@ def test_only_managed_friendli_needs_the_upgraded_fleet(monkeypatch, region):
     apply_gateway_admission_holds({}, endpoints)
     assert (managed.id in endpoints) == (region in GCP or region == "southamerica-east1")
     assert byok.id in endpoints
-    assert provider_model_available_from_gateway_region("friendli", MODEL, region) == (region in GCP)
-    assert provider_model_available_from_gateway_region("friendli", MODEL, region, usage_type="BYOK")
+    assert credential_available_from_gateway_region("friendli", "Credits", region) == (region in GCP)
+    assert credential_available_from_gateway_region("friendli", "BYOK", region)
+    assert not credential_available_from_gateway_region("friendli", "Credits", None)
     assert _gateway_regions(managed).only == GCP
     assert _gateway_regions(managed).requires_explicit_origin
     assert _gateway_regions(byok).only is None

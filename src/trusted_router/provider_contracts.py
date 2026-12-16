@@ -456,10 +456,15 @@ PHALA_QWEN_EMBED = PHALA_QWEN_NATIVE + "-phala"
 # has the rejected key and Azure's bundle has no Sail entry (QUILL-ROUTER-NM).
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
     slug: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-    for slug in ("lyber", "juice", "doubleword", "particle", "primalabs", "liquid", "sail-research", "friendli")
+    for slug in ("lyber", "juice", "doubleword", "particle", "primalabs", "liquid", "sail-research")
 }
 # No discovered sibling inherits the attested gateway contract.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER["confidential-ai"] = frozenset()
+# The team-scoped Friendli credential is only provisioned on GCP. Customer
+# keys do not use the operator's team, so this is not a provider-wide rule.
+CREDENTIAL_GATEWAY_REGIONS = {
+    ("friendli", "Credits"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+}
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
 OPENAI_IMAGE_26 = ("openai/gpt-image-2.6-flare", "openai/gpt-image-2.6-sunburst")
@@ -653,20 +658,15 @@ def provider_model_has_private_price_tier_basis(provider_slug: str, model_id: st
     )
 
 
-def explicit_gateway_regions(provider_slug: str, model_id: str, usage_type: str) -> frozenset[str] | None:
-    # Only the managed Friendli credential needs the GCP billing-team upgrade.
-    provider_regions = EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER.get(provider_slug)
-    if provider_slug == "friendli" and usage_type == "BYOK":
-        provider_regions = None
-    return EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get((provider_slug, model_id), provider_regions)
+def credential_available_from_gateway_region(provider: str, usage_type: str, origin: str | None) -> bool:
+    regions = CREDENTIAL_GATEWAY_REGIONS.get((provider, usage_type))
+    return regions is None or origin in regions
 
 
 def provider_model_available_from_gateway_region(
     provider_slug: str,
     model_id: str,
     gateway_region: str,
-    *,
-    usage_type: str = "Credits",
 ) -> bool:
     if provider_slug == "maple":
         return gateway_region in qualified_gateway_origin_names(maple_gateway_regions(model_id))
@@ -675,7 +675,9 @@ def provider_model_available_from_gateway_region(
             qualified_gateway_origin_names(BEDROCK_RUNTIME_GATEWAY_REGIONS) if model_id in BEDROCK_RUNTIME_PROFILES
             else BEDROCK_GATEWAY_REGIONS
         )
-    required_regions = explicit_gateway_regions(provider_slug, model_id, usage_type)
+    required_regions = EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get(
+        (provider_slug, model_id), EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER.get(provider_slug),
+    )
     if required_regions is not None:
         return gateway_region in required_regions
     unsupported = UNSUPPORTED_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get(

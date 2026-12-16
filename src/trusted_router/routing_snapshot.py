@@ -69,8 +69,10 @@ from trusted_router.provider_contracts import (
     BEDROCK_GATEWAY_REGIONS,
     BEDROCK_RUNTIME_GATEWAY_REGIONS,
     BEDROCK_RUNTIME_PROFILES,
+    CREDENTIAL_GATEWAY_REGIONS,
+    EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER,
+    EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
     UNSUPPORTED_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
-    explicit_gateway_regions,
     maple_gateway_regions,
     maple_managed_endpoint,
     qualified_gateway_origin_names,
@@ -725,7 +727,15 @@ def _gateway_regions(endpoint: ModelEndpoint) -> GatewayRegions:
                 else BEDROCK_GATEWAY_REGIONS
             )), deny=(), requires_explicit_origin=True,
         )
-    required_regions = explicit_gateway_regions(endpoint.provider, endpoint.model_id, endpoint.usage_type)
+    required_regions = EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get(
+        (endpoint.provider, endpoint.model_id), EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER.get(endpoint.provider),
+    )
+    credential_regions = CREDENTIAL_GATEWAY_REGIONS.get((endpoint.provider, endpoint.usage_type))
+    if credential_regions is not None:
+        required_regions = credential_regions if required_regions is None else required_regions & credential_regions
+        required_regions = required_regions.difference(
+            UNSUPPORTED_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get((endpoint.provider, endpoint.model_id), ()),
+        )
     if required_regions is not None:
         return GatewayRegions(
             only=tuple(sorted(required_regions)), deny=(), requires_explicit_origin=True,
