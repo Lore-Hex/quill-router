@@ -2,12 +2,16 @@ package auditor
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -710,5 +714,984 @@ func TestAHoldsRowStatesTheBootBindingTheOwnerStated(t *testing.T) {
 	}
 	if !bytes.Equal(got["a"], []byte("boot-1")) || len(got["b"]) != 0 || req.PutHolds[0].RunningCharge.Int64 != 2 {
 		t.Fatalf("the holds' boot bindings: %q, %+v", got, req.PutHolds)
+	}
+}
+
+func cloneLease(l *Lease) *Lease {
+	cp := *l
+	cp.onCommitted = nil
+	cp.holds = make(map[string]*hold, len(l.holds))
+	for k, h := range l.holds {
+		hc := *h
+		hc.row.SnapshotHash = slices.Clone(h.row.SnapshotHash)
+		hc.row.SnapshotUsage = slices.Clone(h.row.SnapshotUsage)
+		hc.row.ReapBasis = slices.Clone(h.row.ReapBasis)
+		hc.row.Boot = slices.Clone(h.row.Boot)
+		hc.stored.SnapshotHash = slices.Clone(h.stored.SnapshotHash)
+		hc.stored.SnapshotUsage = slices.Clone(h.stored.SnapshotUsage)
+		hc.stored.ReapBasis = slices.Clone(h.stored.ReapBasis)
+		hc.stored.Boot = slices.Clone(h.stored.Boot)
+		cp.holds[k] = &hc
+	}
+	cp.winners = make(map[string]bool, len(l.winners))
+	for k, v := range l.winners {
+		cp.winners[k] = v
+	}
+	cp.chunks = make(map[int64][]record.HeldHold, len(l.chunks))
+	for k, v := range l.chunks {
+		cp.chunks[k] = slices.Clone(v)
+	}
+	cp.money = slices.Clone(l.money)
+	cp.won = slices.Clone(l.won)
+	cp.put = make(map[string]bool, len(l.put))
+	for k, v := range l.put {
+		cp.put[k] = v
+	}
+	if l.boundary != nil {
+		b := *l.boundary
+		cp.boundary = &b
+	}
+	if l.listedSeq != nil {
+		v := *l.listedSeq
+		cp.listedSeq = &v
+	}
+	if l.fault != nil {
+		v := *l.fault
+		cp.fault = &v
+	}
+	cp.putChunks = slices.Clone(l.putChunks)
+	return &cp
+}
+
+func assertLeaseUnchanged(t *testing.T, label string, before, after *Lease) {
+	t.Helper()
+	got := *after
+	got.onCommitted = nil
+	if !reflect.DeepEqual(before, &got) {
+		t.Fatalf("%s mutated Lease:\nbefore: %+v\nafter:  %+v", label, before, &got)
+	}
+}
+
+func assertIncrementalExact(t *testing.T, l *Lease, step string) {
+	t.Helper()
+	req := l.Request()
+	wantPack := req.WriteBytes(-1)
+	if got := l.commitBytes(); got != req.WriteBytes(l.packBytes()) || got != wantPack {
+		t.Fatalf("%s: commitBytes=%d, req.WriteBytes(packBytes)=%d, req.WriteBytes(-1)=%d",
+			step, got, req.WriteBytes(l.packBytes()), wantPack)
+	}
+	if got := l.commitMutations(); got != req.WriteMutations() {
+		t.Fatalf("%s: commitMutations=%d, req.WriteMutations()=%d", step, got, req.WriteMutations())
+	}
+}
+
+func TestLeaseBudgetSettersAndIncrementalAccounting(t *testing.T) {
+	l := load(t, "open")
+	for _, bad := range []int{0, -1, store.MaxPackBytes + 1} {
+		if err := l.setMaxPackBytes(bad); err == nil {
+			t.Errorf("setMaxPackBytes(%d) succeeded", bad)
+		}
+	}
+	for _, bad := range []int{0, -1, store.MaxPackCellBytes + 1} {
+		if err := l.setMaxPackCellBytes(bad); err == nil {
+			t.Errorf("setMaxPackCellBytes(%d) succeeded", bad)
+		}
+	}
+	for _, bad := range []int{0, -1, store.MaxCommitBytes + 1} {
+		if err := l.setMaxCommitBytes(bad); err == nil {
+			t.Errorf("setMaxCommitBytes(%d) succeeded", bad)
+		}
+	}
+	for _, bad := range []int{0, -1, store.MaxCommitMutations + 1} {
+		if err := l.setMaxCommitMutations(bad); err == nil {
+			t.Errorf("setMaxCommitMutations(%d) succeeded", bad)
+		}
+	}
+	// maxPackBytes > maxPackCellBytes rejected both ways.
+	if err := l.setMaxPackCellBytes(store.MaxPackBytes - 1); err == nil {
+		t.Fatal("setMaxPackCellBytes below default maxPackBytes succeeded")
+	}
+	if err := l.setMaxPackBytes(500); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.setMaxPackCellBytes(600); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.setMaxPackBytes(601); err == nil {
+		t.Fatal("setMaxPackBytes above maxPackCellBytes succeeded")
+	}
+	if err := l.setMaxPackCellBytes(499); err == nil {
+		t.Fatal("setMaxPackCellBytes below maxPackBytes succeeded")
+	}
+
+	// Incremental tracking matches Request().WriteBytes / WriteMutations across
+	// heartbeats, replacements, terminals, checkpoints, chunks, manifest, and commit.
+	ld := loaded("open")
+	ld.Holds = []store.HoldRow{{
+		AuthorizationID: "h0", Estimate: 100, Deadline: deadline,
+		SnapshotSeq: spanner.NullInt64{Int64: 1, Valid: true}, SnapshotHash: sum("h0@1"),
+		SnapshotUsage: []byte(`{"tokens":1}`), RunningCharge: spanner.NullInt64{Int64: 5, Valid: true},
+		SnapshotOwnerSeq: spanner.NullInt64{Int64: 1, Valid: true}, ReapBasis: []byte("terms"),
+	}}
+	ld.Lease.AppliedSeq = 1
+	ld.Chunks = []store.Chunk{{Seq: 1, Holds: []byte("[]")}}
+	m, err := Load(ref, ld, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertIncrementalExact(t, m, "initial")
+	apply(t, m, Applied, hb(2, "h1", 1, 10))
+	assertIncrementalExact(t, m, "hb new")
+	big := hb(3, "h1", 2, 20)
+	big.Snapshot.Usage = []byte(`{"tokens":200000000000}`)
+	apply(t, m, Applied, big)
+	assertIncrementalExact(t, m, "hb replace")
+	apply(t, m, Applied, settle(4, "h1", 20, 0))
+	assertIncrementalExact(t, m, "settle drops put hold")
+	apply(t, m, Applied, refund(5, "h2"))
+	assertIncrementalExact(t, m, "refund zero book")
+	apply(t, m, Applied, settle(6, "h2", 0, 50))
+	assertIncrementalExact(t, m, "dup terminal higher shortfall")
+	apply(t, m, Applied, ckpt(7, record.CheckpointOf{Consumed: 20, Open: 1, OpenSum: 10, LatestEnd: deadline, KeyStatus: 7}))
+	assertIncrementalExact(t, m, "ckpt zero return")
+	apply(t, m, Applied, ckpt(8, record.CheckpointOf{Consumed: 20, Return: 5, KeyStatus: 7}))
+	assertIncrementalExact(t, m, "ckpt return 1")
+	apply(t, m, Applied, ckpt(9, record.CheckpointOf{Consumed: 20, Return: 3, KeyStatus: 7}))
+	assertIncrementalExact(t, m, "ckpt return 2")
+	hh := []record.HeldHold{{Auth: "h3", Estimate: 50, Deadline: deadline, Boot: boot}}
+	apply(t, m, Applied, chunkRec(10, hh...))
+	assertIncrementalExact(t, m, "handoff chunk")
+	if err := m.LoadWinners(ld.Lease, nil); err != nil {
+		t.Fatal(err)
+	}
+	apply(t, m, Applied, manifestRec(11, digestOf(t, hh...), 10))
+	assertIncrementalExact(t, m, "manifest drops chunks and puts hold")
+	if err := m.Committed(store.CommitResult{Ref: ref, NewVersion: 4, State: "open"}); err != nil {
+		t.Fatal(err)
+	}
+	assertIncrementalExact(t, m, "after commit")
+	if m.packBytes() != 20 || m.hasBookWrite || m.returnOps != 0 || m.putBytes != 0 || m.wonBytes != 0 || m.chunkBytes != 0 || m.winDeleteBytes != 0 {
+		t.Fatalf("incremental counters not reset after commit: %+v", m)
+	}
+}
+
+func TestPackBytesMatchesPersistedPackOfflineAndEmulator(t *testing.T) {
+	t.Run("offline fake spanner", func(t *testing.T) {
+		fake, s := newFakeAuditorStore(t)
+		r1 := store.LeaseRef{Workspace: "ws-pack", LeaseID: "lease-pack"}
+		addFakeLease(fake, r1, store.Lease{
+			Ref:         r1,
+			State:       "draining",
+			Granted:     1000,
+			Allocation:  1000,
+			AppliedSeq:  2,
+			FenceTime:   spanner.NullTime{Time: fence, Valid: true},
+			BoundarySeq: spanner.NullInt64{Int64: 2, Valid: true},
+		}, []fakeDonorRow{{shard: 0, alloc: 1000}}, 1)
+		ld := store.Loaded{Lease: store.Lease{Ref: r1, State: "open", Granted: 1000, Allocation: 1000, FenceTime: spanner.NullTime{Time: fence, Valid: true}}}
+		ld.Lease.State = "draining"
+		ld.Lease.BoundarySeq = spanner.NullInt64{Int64: 2, Valid: true}
+		ld.Lease.AppliedSeq = 2
+		l, err := Load(r1, ld, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := l.ApplyRow(store.DrainRow{AuthorizationID: "a1", RecordID: "d1", Kind: "reap", Charge: 10, Estimate: 10,
+			Digest: sum("d1"), Money: encoded(reapMoney{Charge: 10, Estimate: 10}), Cause: "reap"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := l.ApplyRow(store.DrainRow{AuthorizationID: "a2", RecordID: "d2", Kind: "settle", Charge: 20, Estimate: 20,
+			Digest: sum("d2"), Money: []byte(`{"k":"v"}`), Cause: "past_cutoff"}); err != nil {
+			t.Fatal(err)
+		}
+		want := l.packBytes()
+		req := l.Request()
+		if _, _, err := s.Commit(context.Background(), []store.CommitRequest{req}); err != nil {
+			t.Fatal(err)
+		}
+		commits := fake.Commits()
+		if len(commits) != 1 {
+			t.Fatalf("expected 1 commit RPC, got %d", len(commits))
+		}
+		found := false
+		for _, mut := range commits[0].GetMutations() {
+			ins := mut.GetInsert()
+			if ins == nil || ins.GetTable() != "tr_lease_winners" {
+				continue
+			}
+			for i, col := range ins.GetColumns() {
+				if col == "pack" {
+					raw, err := base64.StdEncoding.DecodeString(ins.GetValues()[0].GetValues()[i].GetStringValue())
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(raw) != want {
+						t.Fatalf("persisted pack len = %d, l.packBytes() = %d", len(raw), want)
+					}
+					found = true
+				}
+			}
+		}
+		if !found {
+			t.Fatal("tr_lease_winners insert mutation not found")
+		}
+	})
+
+	t.Run("emulator persisted pack", func(t *testing.T) {
+		f := newRuntimeFixture(t)
+		ctx := context.Background()
+		ld, err := f.s.Load(ctx, f.ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l, err := Load(f.ref, ld, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r1 := settle(1, "a1", 10, 0)
+		r1.Lease = f.ref.LeaseID
+		r2 := refund(2, "a2")
+		r2.Lease = f.ref.LeaseID
+		apply(t, l, Applied, r1, r2)
+		want := l.packBytes()
+		if _, _, err := f.s.Commit(ctx, []store.CommitRequest{l.Request()}); err != nil {
+			t.Fatal(err)
+		}
+		row, err := f.db.Single().ReadRow(ctx, "tr_lease_winners",
+			spanner.Key{f.ref.Workspace, f.ref.LeaseID, int64(1)}, []string{"pack"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body []byte
+		if err := row.Column(0, &body); err != nil {
+			t.Fatal(err)
+		}
+		if len(body) != want {
+			t.Fatalf("emulator tr_lease_winners.pack len = %d, l.packBytes() = %d", len(body), want)
+		}
+	})
+}
+
+func TestPreflightEveryKindBoundariesAndInvariants(t *testing.T) {
+	reapRec := func(seq int64, auth string) record.Record {
+		r := owner(seq, record.Reap)
+		r.Auth, r.Estimate, r.Charge, r.Digest = auth, 100, 15, sum("reap "+auth)
+		return r
+	}
+	releaseRec := func(seq int64, auth string) record.Record {
+		r := owner(seq, record.Release)
+		r.Auth, r.Estimate, r.Boot = auth, 100, boot
+		return r
+	}
+
+	makeDirtyOpen := func(t *testing.T, withStoredChunks bool) *Lease {
+		t.Helper()
+		ld := loaded("open")
+		if withStoredChunks {
+			ld.Chunks = []store.Chunk{{Seq: 1, Holds: []byte("[]")}}
+			ld.Lease.AppliedSeq = 1
+		}
+		l, err := Load(ref, ld, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := l.LoadWinners(ld.Lease, nil); err != nil {
+			t.Fatal(err)
+		}
+		seq := l.applied + 1
+		apply(t, l, Applied, refund(seq, "seed"))
+		return l
+	}
+
+	type boundaryCase struct {
+		name  string
+		setup func(*testing.T) (*Lease, record.Record)
+	}
+	cases := []boundaryCase{
+		{"Heartbeat", func(t *testing.T) (*Lease, record.Record) {
+			l := makeDirtyOpen(t, false)
+			return l, hb(l.applied+1, "h1", 1, 10)
+		}},
+		{"Heartbeat replacing existing put", func(t *testing.T) (*Lease, record.Record) {
+			l := makeDirtyOpen(t, false)
+			apply(t, l, Applied, hb(l.applied+1, "h1", 1, 10))
+			return l, hb(l.applied+1, "h1", 2, 20)
+		}},
+		{"Settle", func(t *testing.T) (*Lease, record.Record) {
+			l := makeDirtyOpen(t, false)
+			return l, settle(l.applied+1, "s1", 10, 0)
+		}},
+		{"Refund", func(t *testing.T) (*Lease, record.Record) {
+			l := makeDirtyOpen(t, false)
+			return l, refund(l.applied+1, "rf1")
+		}},
+		{"Reap", func(t *testing.T) (*Lease, record.Record) {
+			l := makeDirtyOpen(t, false)
+			return l, reapRec(l.applied+1, "rp1")
+		}},
+		{"Release", func(t *testing.T) (*Lease, record.Record) {
+			l := makeDirtyOpen(t, false)
+			return l, releaseRec(l.applied+1, "rl1")
+		}},
+		{"Dup terminal higher shortfall", func(t *testing.T) (*Lease, record.Record) {
+			l := makeDirtyOpen(t, false)
+			return l, settle(l.applied+1, "seed", 0, 25)
+		}},
+		{"Dup terminal higher shortfall already booking", func(t *testing.T) (*Lease, record.Record) {
+			l := makeDirtyOpen(t, false)
+			apply(t, l, Applied, settle(l.applied+1, "s1", 10, 0))
+			return l, settle(l.applied+1, "s1", 0, 25)
+		}},
+		{"Dup terminal no shortfall rise", func(t *testing.T) (*Lease, record.Record) {
+			l := makeDirtyOpen(t, false)
+			return l, settle(l.applied+1, "seed", 0, 0)
+		}},
+		{"Checkpoint return 1", func(t *testing.T) (*Lease, record.Record) {
+			l := makeDirtyOpen(t, false)
+			return l, ckpt(l.applied+1, record.CheckpointOf{Return: 5, KeyStatus: 7})
+		}},
+		{"Checkpoint return 2", func(t *testing.T) (*Lease, record.Record) {
+			l := makeDirtyOpen(t, false)
+			apply(t, l, Applied, ckpt(l.applied+1, record.CheckpointOf{Return: 5, KeyStatus: 7}))
+			return l, ckpt(l.applied+1, record.CheckpointOf{Return: 3, KeyStatus: 7})
+		}},
+		{"Checkpoint zero return openSum", func(t *testing.T) (*Lease, record.Record) {
+			l := makeDirtyOpen(t, false)
+			return l, ckpt(l.applied+1, record.CheckpointOf{OpenSum: 50, KeyStatus: 7})
+		}},
+		{"Handoff", func(t *testing.T) (*Lease, record.Record) {
+			l := makeDirtyOpen(t, false)
+			return l, chunkRec(l.applied+1, record.HeldHold{Auth: "h1", Estimate: 10, Deadline: deadline, Boot: boot})
+		}},
+		{"Manifest without storedChunks and legacy usage > 1077", func(t *testing.T) (*Lease, record.Record) {
+			ld := loaded("open")
+			bigUsage := []byte(`{"pad":"` + strings.Repeat("x", 1500) + `"}`)
+			ld.Holds = []store.HoldRow{{
+				AuthorizationID: "h1", Estimate: 10, Deadline: deadline,
+				SnapshotSeq: spanner.NullInt64{Int64: 2, Valid: true}, SnapshotHash: sum("h1@2"),
+				SnapshotUsage: bigUsage, RunningCharge: spanner.NullInt64{Int64: 5, Valid: true},
+				SnapshotOwnerSeq: spanner.NullInt64{Int64: 2, Valid: true}, ReapBasis: []byte("terms"),
+			}}
+			ld.Lease.AppliedSeq = 2
+			l, err := Load(ref, ld, 2*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := l.LoadWinners(ld.Lease, nil); err != nil {
+				t.Fatal(err)
+			}
+			hh := []record.HeldHold{{Auth: "h1", Estimate: 10, Deadline: deadline, Boot: boot}}
+			apply(t, l, Applied, chunkRec(3, hh...))
+			return l, manifestRec(4, digestOf(t, hh...), 3)
+		}},
+		{"Manifest with storedChunks", func(t *testing.T) (*Lease, record.Record) {
+			l := makeDirtyOpen(t, true)
+			hh := []record.HeldHold{{Auth: "h1", Estimate: 10, Deadline: deadline, Boot: boot}}
+			apply(t, l, Applied, chunkRec(l.applied+1, hh...))
+			return l, manifestRec(l.applied+1, digestOf(t, hh...), l.applied)
+		}},
+		{"Fence tick with storedChunks", func(t *testing.T) (*Lease, record.Record) {
+			l := makeDirtyOpen(t, true)
+			if err := l.Drained(loaded("draining").Lease); err != nil {
+				t.Fatal(err)
+			}
+			return l, tick(1, fence.Add(2*time.Second))
+		}},
+		{"Fence tick without storedChunks", func(t *testing.T) (*Lease, record.Record) {
+			l := makeDirtyOpen(t, false)
+			if err := l.Drained(loaded("draining").Lease); err != nil {
+				t.Fatal(err)
+			}
+			return l, tick(1, fence.Add(2*time.Second))
+		}},
+		{"Non-fence tick", func(t *testing.T) (*Lease, record.Record) {
+			l := makeDirtyOpen(t, true)
+			if err := l.Drained(loaded("draining").Lease); err != nil {
+				t.Fatal(err)
+			}
+			return l, tick(1, fence.Add(time.Second))
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			probe, r := tc.setup(t)
+			cost, err := probe.recordCost(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cost == (itemCost{}) {
+				// Zero-cost record succeeds even on an already-full or solo-oversized lease.
+				l, r := tc.setup(t)
+				l.maxCommitBytes = 1
+				l.maxCommitMutations = 1
+				beforeB, beforeM := l.commitBytes(), l.commitMutations()
+				out, err := l.Apply(r, start)
+				if err != nil || out != Applied {
+					t.Fatalf("zero-cost Apply = (%v, %v), want (Applied, nil)", out, err)
+				}
+				if l.commitBytes() > beforeB || l.commitMutations() > beforeM {
+					t.Fatalf("zero-cost increased estimate: bytes %d->%d mut %d->%d",
+						beforeB, l.commitBytes(), beforeM, l.commitMutations())
+				}
+				return
+			}
+			// Bytes exact & -1.
+			if cost.bytes > 0 {
+				l, r := tc.setup(t)
+				exact := l.commitBytes() + cost.bytes
+				if l.commitMutations()+cost.mutations > l.maxCommitMutations ||
+					(cost.packBytes > 0 && l.packBytes()+1+cost.packBytes > l.maxPackBytes) {
+					t.Fatalf("bytes precondition: other cap also exceeded")
+				}
+				if err := l.setMaxCommitBytes(exact - 1); err != nil {
+					t.Fatal(err)
+				}
+				snap := cloneLease(l)
+				if out, err := l.Apply(r, start); err != nil || out != Full {
+					t.Fatalf("bytes-1: got (%v, %v), want (Full, nil)", out, err)
+				}
+				assertLeaseUnchanged(t, tc.name+" bytes-1", snap, l)
+				if err := l.setMaxCommitBytes(exact); err != nil {
+					t.Fatal(err)
+				}
+				if out, err := l.Apply(r, start); err != nil || out != Applied {
+					t.Fatalf("bytes exact: got (%v, %v), want (Applied, nil)", out, err)
+				}
+				if l.commitBytes() > l.maxCommitBytes || l.commitMutations() > l.maxCommitMutations {
+					t.Fatalf("bytes exact exceeded cap after accept: %d/%d %d/%d",
+						l.commitBytes(), l.maxCommitBytes, l.commitMutations(), l.maxCommitMutations)
+				}
+				assertIncrementalExact(t, l, tc.name+" bytes exact")
+			}
+			// Mutations exact & -1.
+			if cost.mutations > 0 {
+				l, r := tc.setup(t)
+				exact := l.commitMutations() + cost.mutations
+				if l.commitBytes()+cost.bytes > l.maxCommitBytes ||
+					(cost.packBytes > 0 && l.packBytes()+1+cost.packBytes > l.maxPackBytes) {
+					t.Fatalf("mut precondition: other cap also exceeded")
+				}
+				if err := l.setMaxCommitMutations(exact - 1); err != nil {
+					t.Fatal(err)
+				}
+				snap := cloneLease(l)
+				if out, err := l.Apply(r, start); err != nil || out != Full {
+					t.Fatalf("mut-1: got (%v, %v), want (Full, nil)", out, err)
+				}
+				assertLeaseUnchanged(t, tc.name+" mut-1", snap, l)
+				if err := l.setMaxCommitMutations(exact); err != nil {
+					t.Fatal(err)
+				}
+				if out, err := l.Apply(r, start); err != nil || out != Applied {
+					t.Fatalf("mut exact: got (%v, %v), want (Applied, nil)", out, err)
+				}
+				if l.commitBytes() > l.maxCommitBytes || l.commitMutations() > l.maxCommitMutations {
+					t.Fatalf("mut exact exceeded cap after accept")
+				}
+				assertIncrementalExact(t, l, tc.name+" mut exact")
+			}
+			// Pack bytes exact & -1 (when already 1 winner).
+			if cost.packBytes > 0 {
+				l, r := tc.setup(t)
+				exact := l.packBytes() + 1 + cost.packBytes
+				if l.commitBytes()+cost.bytes > l.maxCommitBytes || l.commitMutations()+cost.mutations > l.maxCommitMutations {
+					t.Fatalf("pack precondition: other cap also exceeded")
+				}
+				if err := l.setMaxPackBytes(exact - 1); err != nil {
+					t.Fatal(err)
+				}
+				snap := cloneLease(l)
+				if out, err := l.Apply(r, start); err != nil || out != Full {
+					t.Fatalf("pack-1: got (%v, %v), want (Full, nil)", out, err)
+				}
+				assertLeaseUnchanged(t, tc.name+" pack-1", snap, l)
+				if err := l.setMaxPackBytes(exact); err != nil {
+					t.Fatal(err)
+				}
+				if out, err := l.Apply(r, start); err != nil || out != Applied {
+					t.Fatalf("pack exact: got (%v, %v), want (Applied, nil)", out, err)
+				}
+				assertIncrementalExact(t, l, tc.name+" pack exact")
+
+				// Pack cell limit exact & -1 (dirty: ErrWinnerTooLarge vs Full; clean: ErrWinnerTooLarge vs Applied).
+				l2, r2 := tc.setup(t)
+				cellExact := emptyPackBytes + cost.packBytes
+				if err := l2.setMaxPackBytes(cellExact - 1); err != nil {
+					t.Fatal(err)
+				}
+				if err := l2.setMaxPackCellBytes(cellExact - 1); err != nil {
+					t.Fatal(err)
+				}
+				snap2 := cloneLease(l2)
+				if _, err := l2.Apply(r2, start); !errors.Is(err, ErrWinnerTooLarge) {
+					t.Fatalf("dirty cell-1: got %v, want ErrWinnerTooLarge", err)
+				}
+				assertLeaseUnchanged(t, tc.name+" dirty cell-1", snap2, l2)
+				if err := l2.setMaxPackCellBytes(cellExact); err != nil {
+					t.Fatal(err)
+				}
+				snap2eq := cloneLease(l2)
+				if out, err := l2.Apply(r2, start); err != nil || out != Full {
+					t.Fatalf("dirty cell exact: got (%v, %v), want (Full, nil)", out, err)
+				}
+				assertLeaseUnchanged(t, tc.name+" dirty cell exact", snap2eq, l2)
+
+				lClean := load(t, "open")
+				if err := lClean.LoadWinners(loaded("open").Lease, nil); err != nil {
+					t.Fatal(err)
+				}
+				rClean := r2
+				rClean.Seq = 1
+				cleanCost, err := lClean.recordCost(rClean)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cleanCellExact := emptyPackBytes + cleanCost.packBytes
+				if err := lClean.setMaxPackBytes(cleanCellExact - 1); err != nil {
+					t.Fatal(err)
+				}
+				if err := lClean.setMaxPackCellBytes(cleanCellExact - 1); err != nil {
+					t.Fatal(err)
+				}
+				if err := lClean.setMaxCommitBytes(1); err != nil {
+					t.Fatal(err)
+				}
+				if err := lClean.setMaxCommitMutations(1); err != nil {
+					t.Fatal(err)
+				}
+				snapClean := cloneLease(lClean)
+				if _, err := lClean.Apply(rClean, start); !errors.Is(err, ErrWinnerTooLarge) {
+					t.Fatalf("clean cell-1: got %v, want ErrWinnerTooLarge", err)
+				}
+				assertLeaseUnchanged(t, tc.name+" clean cell-1", snapClean, lClean)
+				if err := lClean.setMaxPackCellBytes(cleanCellExact); err != nil {
+					t.Fatal(err)
+				}
+				if out, err := lClean.Apply(rClean, start); err != nil || out != Applied {
+					t.Fatalf("clean cell exact: got (%v, %v), want (Applied, nil)", out, err)
+				}
+				assertIncrementalExact(t, lClean, tc.name+" clean cell exact")
+			}
+			// Solo oversized dirty lease rejects nonzero-cost items on byte-only or mutation-only overflow.
+			lo, ro := tc.setup(t)
+			lo.maxCommitBytes = lo.commitBytes() - 1
+			if lo.commitMutations()+cost.mutations > lo.maxCommitMutations {
+				t.Fatalf("solo-oversized byte precondition: mutations also exceeded")
+			}
+			snapO := cloneLease(lo)
+			if out, err := lo.Apply(ro, start); err != nil || out != Full {
+				t.Fatalf("solo-oversized bytes nonzero: got (%v, %v), want (Full, nil)", out, err)
+			}
+			assertLeaseUnchanged(t, tc.name+" solo-oversized bytes", snapO, lo)
+
+			loM, roM := tc.setup(t)
+			loM.maxCommitMutations = loM.commitMutations() - 1
+			if loM.commitBytes()+cost.bytes > loM.maxCommitBytes {
+				t.Fatalf("solo-oversized mut precondition: bytes also exceeded")
+			}
+			snapOM := cloneLease(loM)
+			if out, err := loM.Apply(roM, start); err != nil || out != Full {
+				t.Fatalf("solo-oversized mut nonzero: got (%v, %v), want (Full, nil)", out, err)
+			}
+			assertLeaseUnchanged(t, tc.name+" solo-oversized mut", snapOM, loM)
+		})
+	}
+
+	// Clean lease allows single winner in (maxPackBytes, maxPackCellBytes] and
+	// single record > maxCommitBytes / maxCommitMutations, while rejecting > maxPackCellBytes.
+	clean := load(t, "open")
+	r := settle(1, "solo", 10, 0)
+	c, err := clean.recordCost(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := clean.setMaxPackBytes(emptyPackBytes + c.packBytes - 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := clean.setMaxPackCellBytes(emptyPackBytes + c.packBytes); err != nil {
+		t.Fatal(err)
+	}
+	if err := clean.setMaxCommitBytes(1); err != nil {
+		t.Fatal(err)
+	}
+	if err := clean.setMaxCommitMutations(1); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := clean.Apply(r, start); err != nil || out != Applied {
+		t.Fatalf("clean solo over soft caps: got (%v, %v), want (Applied, nil)", out, err)
+	}
+
+	cleanTooBig := load(t, "open")
+	if err := cleanTooBig.setMaxPackBytes(emptyPackBytes + c.packBytes - 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanTooBig.setMaxPackCellBytes(emptyPackBytes + c.packBytes - 1); err != nil {
+		t.Fatal(err)
+	}
+	snapTB := cloneLease(cleanTooBig)
+	if _, err := cleanTooBig.Apply(r, start); !errors.Is(err, ErrWinnerTooLarge) {
+		t.Fatalf("clean over cell cap: got %v, want ErrWinnerTooLarge", err)
+	}
+	assertLeaseUnchanged(t, "clean over cell cap", snapTB, cleanTooBig)
+
+	// DrainRow exact boundaries + duplicate + 8 MiB Money against real store.MaxPackCellBytes.
+	makeDraining := func(t *testing.T) *Lease {
+		t.Helper()
+		ld := loaded("draining")
+		ld.Lease.BoundarySeq = spanner.NullInt64{Int64: 1, Valid: true}
+		ld.Lease.AppliedSeq = 1
+		l, err := Load(ref, ld, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := l.ApplyRow(store.DrainRow{AuthorizationID: "d0", RecordID: "rd0", Kind: "refund",
+			Estimate: 10, Money: []byte(`{}`), Cause: "c"}); err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	row := store.DrainRow{AuthorizationID: "d1", RecordID: "rd1", Kind: "settle", Charge: 5,
+		Estimate: 10, Digest: sum("rd1"), Money: []byte(`{}`), Cause: "past_cutoff"}
+	probe := makeDraining(t)
+	dc := probe.drainRowCost(row)
+	// Bytes.
+	ld1 := makeDraining(t)
+	if err := ld1.setMaxCommitBytes(ld1.commitBytes() + dc.bytes - 1); err != nil {
+		t.Fatal(err)
+	}
+	snapD1 := cloneLease(ld1)
+	if err := ld1.ApplyRow(row); !errors.Is(err, ErrPackFull) {
+		t.Fatalf("drain bytes-1: %v", err)
+	}
+	assertLeaseUnchanged(t, "drain bytes-1", snapD1, ld1)
+	if err := ld1.setMaxCommitBytes(ld1.commitBytes() + dc.bytes); err != nil {
+		t.Fatal(err)
+	}
+	if err := ld1.ApplyRow(row); err != nil {
+		t.Fatalf("drain bytes exact: %v", err)
+	}
+	// Duplicate DrainRow succeeds even when full.
+	ld1.maxCommitBytes = 1
+	if err := ld1.ApplyRow(row); err != nil {
+		t.Fatalf("duplicate drain row: %v", err)
+	}
+	// Mutations.
+	ld2 := makeDraining(t)
+	if err := ld2.setMaxCommitMutations(ld2.commitMutations() + dc.mutations - 1); err != nil {
+		t.Fatal(err)
+	}
+	if ld2.commitBytes()+dc.bytes > ld2.maxCommitBytes || ld2.packBytes()+1+dc.packBytes > ld2.maxPackBytes {
+		t.Fatal("drain mut precondition: other cap also exceeded")
+	}
+	snapD2 := cloneLease(ld2)
+	if err := ld2.ApplyRow(row); !errors.Is(err, ErrPackFull) {
+		t.Fatalf("drain mut-1: %v", err)
+	}
+	assertLeaseUnchanged(t, "drain mut-1", snapD2, ld2)
+	if err := ld2.setMaxCommitMutations(ld2.commitMutations() + dc.mutations); err != nil {
+		t.Fatal(err)
+	}
+	if err := ld2.ApplyRow(row); err != nil {
+		t.Fatalf("drain mut exact: %v", err)
+	}
+	assertIncrementalExact(t, ld2, "drain mut exact")
+	// Pack bytes.
+	ld3 := makeDraining(t)
+	if err := ld3.setMaxPackBytes(ld3.packBytes() + 1 + dc.packBytes - 1); err != nil {
+		t.Fatal(err)
+	}
+	if ld3.commitBytes()+dc.bytes > ld3.maxCommitBytes || ld3.commitMutations()+dc.mutations > ld3.maxCommitMutations {
+		t.Fatal("drain pack precondition: other cap also exceeded")
+	}
+	snapD3 := cloneLease(ld3)
+	if err := ld3.ApplyRow(row); !errors.Is(err, ErrPackFull) {
+		t.Fatalf("drain pack-1: %v", err)
+	}
+	assertLeaseUnchanged(t, "drain pack-1", snapD3, ld3)
+	if err := ld3.setMaxPackBytes(ld3.packBytes() + 1 + dc.packBytes); err != nil {
+		t.Fatal(err)
+	}
+	if err := ld3.ApplyRow(row); err != nil {
+		t.Fatalf("drain pack exact: %v", err)
+	}
+	assertIncrementalExact(t, ld3, "drain pack exact")
+	// Pack cell limit exact & -1 on draining lease (dirty and clean).
+	dCellExact := emptyPackBytes + dc.packBytes
+	ld4 := makeDraining(t)
+	if err := ld4.setMaxPackBytes(dCellExact - 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := ld4.setMaxPackCellBytes(dCellExact - 1); err != nil {
+		t.Fatal(err)
+	}
+	snapD4 := cloneLease(ld4)
+	if err := ld4.ApplyRow(row); !errors.Is(err, ErrWinnerTooLarge) {
+		t.Fatalf("drain dirty cell-1: %v, want ErrWinnerTooLarge", err)
+	}
+	assertLeaseUnchanged(t, "drain dirty cell-1", snapD4, ld4)
+	if err := ld4.setMaxPackCellBytes(dCellExact); err != nil {
+		t.Fatal(err)
+	}
+	snapD4eq := cloneLease(ld4)
+	if err := ld4.ApplyRow(row); !errors.Is(err, ErrPackFull) {
+		t.Fatalf("drain dirty cell exact: %v, want ErrPackFull", err)
+	}
+	assertLeaseUnchanged(t, "drain dirty cell exact", snapD4eq, ld4)
+	ld4cRaw := loaded("draining")
+	ld4cRaw.Lease.BoundarySeq = spanner.NullInt64{Int64: 1, Valid: true}
+	ld4cRaw.Lease.AppliedSeq = 1
+	ld4c, err := Load(ref, ld4cRaw, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ld4c.setMaxPackBytes(dCellExact - 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := ld4c.setMaxPackCellBytes(dCellExact - 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := ld4c.setMaxCommitBytes(1); err != nil {
+		t.Fatal(err)
+	}
+	if err := ld4c.setMaxCommitMutations(1); err != nil {
+		t.Fatal(err)
+	}
+	snapD4c := cloneLease(ld4c)
+	if err := ld4c.ApplyRow(row); !errors.Is(err, ErrWinnerTooLarge) {
+		t.Fatalf("drain clean cell-1: %v, want ErrWinnerTooLarge", err)
+	}
+	assertLeaseUnchanged(t, "drain clean cell-1", snapD4c, ld4c)
+	if err := ld4c.setMaxPackCellBytes(dCellExact); err != nil {
+		t.Fatal(err)
+	}
+	if err := ld4c.ApplyRow(row); err != nil {
+		t.Fatalf("drain clean cell exact: %v", err)
+	}
+	assertIncrementalExact(t, ld4c, "drain clean cell exact")
+	// Real 8 MiB Money on clean draining lease exceeds 10 MiB after base64 expansion.
+	ldRaw := loaded("draining")
+	ldRaw.Lease.BoundarySeq = spanner.NullInt64{Int64: 1, Valid: true}
+	ldRaw.Lease.AppliedSeq = 1
+	l8, err := Load(ref, ldRaw, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigRow := store.DrainRow{AuthorizationID: "huge", RecordID: "rhuge", Kind: "settle", Charge: 1,
+		Estimate: 1, Digest: sum("rhuge"), Money: make([]byte, 8<<20), Cause: "c"}
+	snap8 := cloneLease(l8)
+	if err := l8.ApplyRow(bigRow); !errors.Is(err, ErrWinnerTooLarge) {
+		t.Fatalf("8 MiB drain row: %v, want ErrWinnerTooLarge", err)
+	}
+	assertLeaseUnchanged(t, "8 MiB drain row", snap8, l8)
+	// And with a prior prefix, prefix stays intact.
+	if err := l8.ApplyRow(row); err != nil {
+		t.Fatal(err)
+	}
+	snap8p := cloneLease(l8)
+	if err := l8.ApplyRow(bigRow); !errors.Is(err, ErrWinnerTooLarge) {
+		t.Fatalf("8 MiB drain row with prefix: %v, want ErrWinnerTooLarge", err)
+	}
+	assertLeaseUnchanged(t, "8 MiB drain row with prefix", snap8p, l8)
+
+	// Ordering guards run before preflight, and nil bodies / unknown kinds error without mutation.
+	lg := makeDirtyOpen(t, false)
+	lg.maxCommitBytes = 1
+	lg.maxCommitMutations = 1
+	if out, err := lg.Apply(settle(1, "dup", 1, 0), start); err != nil || out != Skipped {
+		t.Fatalf("skipped before preflight: (%v, %v)", out, err)
+	}
+	if out, err := lg.Apply(settle(lg.applied+5, "gap", 1, 0), start); err != nil || out != Gap {
+		t.Fatalf("gap before preflight: (%v, %v)", out, err)
+	}
+	for _, bad := range []record.Record{
+		owner(lg.applied+1, record.Heartbeat),
+		owner(lg.applied+1, record.Checkpoint),
+		owner(lg.applied+1, record.Manifest),
+		owner(lg.applied+1, "mystery"),
+	} {
+		snap := cloneLease(lg)
+		if _, err := lg.Apply(bad, start); err == nil {
+			t.Fatalf("expected error for %+v", bad)
+		}
+		assertLeaseUnchanged(t, string(bad.Kind), snap, lg)
+	}
+	// Preflight mutation-only and byte-only overflow checks using SatAdd.
+	ls := makeDirtyOpen(t, false)
+	ls.returnOps = math.MaxInt / 33
+	ls.maxCommitBytes = math.MaxInt
+	ls.maxCommitMutations = math.MaxInt - 1
+	if ls.commitBytes() > ls.maxCommitBytes {
+		t.Fatal("mutation saturation precondition: bytes exceeded")
+	}
+	snapLS := cloneLease(ls)
+	if err := ls.preflight(itemCost{mutations: 33}); !errors.Is(err, ErrPackFull) {
+		t.Fatalf("mutation saturation preflight = %v, want ErrPackFull", err)
+	}
+	assertLeaseUnchanged(t, "mutation saturation", snapLS, ls)
+
+	lsB := makeDirtyOpen(t, false)
+	lsB.wonBytes = (math.MaxInt/2 + 10000) * 3 / 4
+	lsB.maxCommitBytes = math.MaxInt - 1
+	lsB.maxCommitMutations = math.MaxInt
+	if lsB.commitBytes() <= math.MaxInt/2 || lsB.commitBytes() > lsB.maxCommitBytes || lsB.commitMutations() > lsB.maxCommitMutations {
+		t.Fatalf("byte saturation precondition: bytes=%d mut=%d", lsB.commitBytes(), lsB.commitMutations())
+	}
+	snapLSB := cloneLease(lsB)
+	if err := lsB.preflight(itemCost{bytes: math.MaxInt/2 + 10000}); !errors.Is(err, ErrPackFull) {
+		t.Fatalf("byte saturation preflight = %v, want ErrPackFull", err)
+	}
+	assertLeaseUnchanged(t, "byte saturation", snapLSB, lsB)
+}
+
+func TestChangedHoldsOnlyAndHoldRowEqual(t *testing.T) {
+	plusTwo := time.FixedZone("UTC+2", 2*3600)
+	base := store.HoldRow{
+		AuthorizationID:  "a1",
+		Estimate:         100,
+		Ceiling:          spanner.NullInt64{Int64: 200, Valid: true},
+		Deadline:         deadline,
+		Listed:           true,
+		SnapshotSeq:      spanner.NullInt64{Int64: 1, Valid: true},
+		SnapshotHash:     sum("h"),
+		SnapshotUsage:    []byte(`{"tokens":1}`),
+		RunningCharge:    spanner.NullInt64{Int64: 10, Valid: true},
+		SnapshotOwnerSeq: spanner.NullInt64{Int64: 1, Valid: true},
+		ReapBasis:        []byte("terms"),
+		Boot:             []byte("boot"),
+	}
+	sameInstant := base
+	sameInstant.Deadline = deadline.In(plusTwo)
+	if !holdRowEqual(base, sameInstant) {
+		t.Fatal("holdRowEqual should use Deadline.Equal across locations")
+	}
+	// nil vs empty slice for all four byte fields.
+	for _, field := range []string{"hash", "usage", "basis", "boot"} {
+		a, b := base, base
+		switch field {
+		case "hash":
+			a.SnapshotHash, b.SnapshotHash = nil, []byte{}
+		case "usage":
+			a.SnapshotUsage, b.SnapshotUsage = nil, []byte{}
+		case "basis":
+			a.ReapBasis, b.ReapBasis = nil, []byte{}
+		case "boot":
+			a.Boot, b.Boot = nil, []byte{}
+		}
+		if holdRowEqual(a, b) {
+			t.Fatalf("holdRowEqual treated nil == []byte{} for %s", field)
+		}
+	}
+
+	// Unchanged already-stored hold omitted from PutHolds; unlisted lease first
+	// manifest sets HoldsListedSeq even when len(PutHolds) == 0; later manifest
+	// on already-listed lease emits HoldsListedSeq == nil.
+	ld := loaded("open")
+	ld.Holds = []store.HoldRow{sameInstant}
+	ld.Lease.AppliedSeq = 1
+	l, err := Load(ref, ld, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.LoadWinners(ld.Lease, nil); err != nil {
+		t.Fatal(err)
+	}
+	hh := []record.HeldHold{{
+		Auth: "a1", Estimate: 100, Ceiling: 200, Deadline: deadline,
+		SnapshotSeq: 1, Basis: []byte("terms"), Boot: []byte("boot"),
+		Snapshot: &record.Snapshot{GatewaySeq: 1, Hash: sum("h"), Usage: []byte(`{"tokens":1}`),
+			Running: 10, Deadline: deadline},
+	}}
+	apply(t, l, Applied, chunkRec(2, hh...), manifestRec(3, digestOf(t, hh...), 2))
+	req := l.Request()
+	if len(req.PutHolds) != 0 {
+		t.Fatalf("unchanged hold emitted: %+v", req.PutHolds)
+	}
+	if req.HoldsListedSeq == nil || *req.HoldsListedSeq != 3 {
+		t.Fatalf("HoldsListedSeq = %v, want 3", req.HoldsListedSeq)
+	}
+	if err := l.Committed(store.CommitResult{Ref: ref, NewVersion: 4, State: "open"}); err != nil {
+		t.Fatal(err)
+	}
+	// Already listed: later final checkpoint omits HoldsListedSeq.
+	apply(t, l, Applied, ckpt(4, record.CheckpointOf{Final: true, KeyStatus: 7}))
+	if req := l.Request(); req.HoldsListedSeq != nil {
+		t.Fatalf("already-listed lease emitted HoldsListedSeq = %d", *req.HoldsListedSeq)
+	}
+	if err := l.Committed(store.CommitResult{Ref: ref, NewVersion: 5, State: "open"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Newer snapshot emitted; refusal leaves stored and put intact.
+	apply(t, l, Applied, hb(5, "a1", 2, 20))
+	if req := l.Request(); len(req.PutHolds) != 1 || req.PutHolds[0].SnapshotSeq.Int64 != 2 {
+		t.Fatalf("newer snapshot PutHolds = %+v", req.PutHolds)
+	}
+	if err := l.Committed(store.CommitResult{Ref: ref, Refused: store.RefusedVersion}); !errors.Is(err, ErrReread) {
+		t.Fatalf("refused Committed = %v", err)
+	}
+	if !l.put["a1"] || l.holds["a1"].stored.SnapshotSeq.Int64 != 1 {
+		t.Fatal("refused Committed altered put or stored")
+	}
+	// Accepted commit updates stored so a matching manifest omits it.
+	if err := l.Committed(store.CommitResult{Ref: ref, NewVersion: 6, State: "open"}); err != nil {
+		t.Fatal(err)
+	}
+	if l.holds["a1"].stored.SnapshotSeq.Int64 != 2 || !l.holds["a1"].hasStored {
+		t.Fatal("accepted Committed did not update stored")
+	}
+
+	// Listed: false -> true still emitted by manifest.
+	ld2 := loaded("open")
+	unlisted := base
+	unlisted.Listed = false
+	ld2.Holds = []store.HoldRow{unlisted}
+	ld2.Lease.AppliedSeq = 1
+	l2, err := Load(ref, ld2, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l2.LoadWinners(ld2.Lease, nil); err != nil {
+		t.Fatal(err)
+	}
+	apply(t, l2, Applied, chunkRec(2, hh...), manifestRec(3, digestOf(t, hh...), 2))
+	if req := l2.Request(); len(req.PutHolds) != 1 || !req.PutHolds[0].Listed {
+		t.Fatalf("Listed false->true PutHolds = %+v", req.PutHolds)
+	}
+
+	// SnapshotUsage change and explicit clearing (Ceiling cleared) emitted.
+	hChanged := slices.Clone(hh)
+	hChanged[0].Snapshot = &record.Snapshot{GatewaySeq: 2, Hash: sum("h2"), Usage: []byte(`{"tokens":99}`),
+		Running: 10, Deadline: deadline}
+	hChanged[0].SnapshotSeq = 2
+	hChanged[0].Ceiling = 0
+	ld3 := loaded("open")
+	ld3.Holds = []store.HoldRow{sameInstant}
+	ld3.Lease.AppliedSeq = 2
+	l3, err := Load(ref, ld3, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l3.LoadWinners(ld3.Lease, nil); err != nil {
+		t.Fatal(err)
+	}
+	apply(t, l3, Applied, chunkRec(3, hChanged...), manifestRec(4, digestOf(t, hChanged...), 3))
+	if req := l3.Request(); len(req.PutHolds) != 1 || req.PutHolds[0].Ceiling.Valid || string(req.PutHolds[0].SnapshotUsage) != `{"tokens":99}` {
+		t.Fatalf("changed usage/cleared ceiling PutHolds = %+v", req.PutHolds)
+	}
+
+	// Heartbeat reverting a dirty hold back to stored removes it from l.put.
+	l4, err := Load(ref, ld, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply(t, l4, Applied, hb(2, "a1", 2, 20))
+	if !l4.put["a1"] {
+		t.Fatal("expected a1 in l.put after change")
+	}
+	l4.holds["a1"].stored = l4.holds["a1"].row
+	l4.syncPut("a1", l4.holds["a1"])
+	if l4.put["a1"] || l4.putBytes != 0 {
+		t.Fatalf("expected a1 removed from l.put, put=%v putBytes=%d", l4.put, l4.putBytes)
 	}
 }
