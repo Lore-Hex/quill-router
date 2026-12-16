@@ -21,7 +21,11 @@ async_settle_shadow_probe_jobs() {
     network_json="$(gc run jobs describe "trusted-router-synthetic-${region}" --region "$region" --format=json)" || return 1
     network_flags="$(printf '%s' "$network_json" | python3 -c '
 import json, sys
-annotations = json.load(sys.stdin)["spec"]["template"]["spec"]["template"]["metadata"].get("annotations", {})
+# A v1 job keeps its network annotations on the execution template. The task
+# template inside it has only a spec; reading that refuses any other document.
+execution = json.load(sys.stdin)["spec"]["template"]
+execution["spec"]["template"]["spec"]
+annotations = (execution.get("metadata") or {}).get("annotations") or {}
 interfaces = json.loads(annotations.get("run.googleapis.com/network-interfaces", "[]"))
 connector = annotations.get("run.googleapis.com/vpc-access-connector")
 if interfaces and connector: raise SystemExit("ambiguous monitor network")

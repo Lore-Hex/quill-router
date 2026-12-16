@@ -156,15 +156,25 @@ def test_missing_monitor_fails_before_any_mutation(harness, monkeypatch):
     assert all(any(verb in call for verb in ("describe", "list", "get")) for call in run.calls if call[0] == "gcloud")
 
 
-@pytest.mark.parametrize("mode", ["direct", "connector"])
+@pytest.mark.parametrize("mode", ["direct", "connector", "none", "no-annotations", "no-metadata"])
 def test_existing_monitor_egress_is_copied_read_only(harness, monkeypatch, mode):
     import json
     fixture = SCRIPT_FIXTURES[FULL]
     monkeypatch.setitem(SCRIPT_FIXTURES, STANDALONE, replace(fixture, failures=tuple(f for f in fixture.failures if SECRET not in f)))
     job = json.loads(_SYNTHETIC_COMBINED_JOB_JSON)
-    annotations = job["spec"]["template"]["spec"]["template"]["metadata"]["annotations"]
-    annotations["run.googleapis.com/vpc-access-egress"] = "all-traffic"
-    if mode == "direct":
+    execution = job["spec"]["template"]
+    assert set(execution["spec"]["template"]) == {"spec"}
+    annotations = execution["metadata"]["annotations"]
+    if mode in ("direct", "connector"):
+        annotations["run.googleapis.com/vpc-access-egress"] = "all-traffic"
+    if mode == "no-annotations":
+        del execution["metadata"]["annotations"]
+    elif mode == "no-metadata":
+        del execution["metadata"]
+    if mode in ("none", "no-annotations", "no-metadata"):
+        # A monitor on default egress: the probe drops any network of its own.
+        expected = {"--clear-network"}
+    elif mode == "direct":
         annotations["run.googleapis.com/network-interfaces"] = json.dumps([{"network": "existing-network", "subnetwork": "existing-subnet"}])
         expected = {"--network=existing-network", "--subnet=existing-subnet", "--vpc-egress=all-traffic"}
     else:
@@ -177,3 +187,15 @@ def test_existing_monitor_egress_is_copied_read_only(harness, monkeypatch, mode)
     for call in mutations:
         if "run" in call:
             assert expected <= set(call)
+            if expected == {"--clear-network"}:
+                assert not any(arg.startswith(("--network", "--subnet", "--vpc-")) for arg in call)
+
+
+def test_document_that_is_not_a_job_fails_before_any_mutation(harness, monkeypatch):
+    import json
+    fixture = SCRIPT_FIXTURES[FULL]
+    monkeypatch.setitem(SCRIPT_FIXTURES, STANDALONE, replace(fixture, failures=tuple(f for f in fixture.failures if SECRET not in f)))
+    for document in ({}, {"spec": {"template": {}}}, {"spec": {"template": {"metadata": {"annotations": {}}, "spec": {}}}}):
+        run = run_script(harness, STANDALONE, PROBE_JOB_JSON=json.dumps(document))
+        assert run.returncode != 0, document
+        assert cohort_mutations(run.calls) == []
