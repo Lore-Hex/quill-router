@@ -68,24 +68,37 @@ class _LineReader:
             if self._fill(0.0):
                 return
 
-    def read_next(self, needle: str, process: subprocess.Popen[bytes] | None = None) -> str:
+    def _find(
+        self, needle: str, process: subprocess.Popen[bytes] | None, *, advance: bool,
+    ) -> str:
         deadline = time.monotonic() + GUARD
+        index = self._cursor if advance else 0
         while True:
-            while self._cursor < len(self.lines):
-                line = self.lines[self._cursor]
-                self._cursor += 1
+            while index < len(self.lines):
+                line = self.lines[index]
+                index += 1
+                if advance:
+                    self._cursor = index
                 if needle in line:
                     return line
             remaining = deadline - time.monotonic()
             assert remaining > 0, f"timed out waiting for {needle!r}:\n{self.text()}"
             if self._fill(remaining):
-                while self._cursor < len(self.lines):
-                    line = self.lines[self._cursor]
-                    self._cursor += 1
+                while index < len(self.lines):
+                    line = self.lines[index]
+                    index += 1
+                    if advance:
+                        self._cursor = index
                     if needle in line:
                         return line
                 code = process.poll() if process is not None else None
                 raise AssertionError(f"EOF waiting for {needle!r} (rc={code}):\n{self.text()}")
+
+    def read_next(self, needle: str, process: subprocess.Popen[bytes] | None = None) -> str:
+        return self._find(needle, process, advance=True)
+
+    def read_any(self, needle: str, process: subprocess.Popen[bytes] | None = None) -> str:
+        return self._find(needle, process, advance=False)
 
     def read_all(self) -> str:
         deadline = time.monotonic() + GUARD
@@ -336,6 +349,7 @@ async def settle(request):
 class Server(serve.DrainingServer):
     async def startup(self, sockets=None):
         await super().startup(sockets=sockets)
+        print(f"timeout_graceful_shutdown={self.config.timeout_graceful_shutdown!r}", flush=True)
         print("listening", flush=True)
 
 config = serve.build_config({})
@@ -355,7 +369,12 @@ server.run(sockets=[socket.socket(fileno=int(sys.argv[1]))])
         reader = _LineReader(process.stdout)
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=GUARD)
         try:
+            timeout_line = reader.read_next("timeout_graceful_shutdown=", process)
             reader.read_next("listening", process)
+            # Keep uvicorn's graceful shutdown timeout unset so shutdown waits
+            # for an in-flight settlement longer than a short cap (such as 5 s)
+            # instead of cancelling it; the runtime's SIGKILL bounds the wait.
+            assert timeout_line.strip() == "timeout_graceful_shutdown=None", timeout_line
             if shutdown_signal == signal.SIGTERM:
                 process.send_signal(shutdown_signal)
                 reader.read_next("serve.sigterm_drain_started", process)
@@ -678,6 +697,163 @@ def test_real_stalled_loop_exits_with_every_stack(tmp_path: Path) -> None:
     assert returncode == 1, logs
     assert "Timeout (0:00:01)!" in logs
     assert "in wedged_call" in logs
+
+
+def test_real_server_rearms_stall_watchdog_across_requests(tmp_path: Path) -> None:
+    script = """
+import faulthandler
+import os
+import socket
+import sys
+import threading
+
+from starlette.applications import Starlette
+from starlette.responses import PlainTextResponse
+from starlette.routing import Route
+from trusted_router import serve
+
+lock = threading.Lock()
+now = [100.0]
+arms = [0]
+seen_requests = [0]
+state = {"step": 0, "arms_before": 0, "ticks": 0, "reported": -1}
+serve.monotonic = lambda: now[0]
+
+orig_arm = faulthandler.dump_traceback_later
+orig_cancel = faulthandler.cancel_dump_traceback_later
+
+def arm(timeout, repeat=False, file=None, exit=False):
+    arms[0] += 1
+    print(f"arm {arms[0]} {timeout} {exit}", flush=True)
+    if file is None:
+        return orig_arm(timeout, repeat=repeat, exit=exit)
+    return orig_arm(timeout, repeat=repeat, file=file, exit=exit)
+
+def cancel():
+    print("cancel", flush=True)
+    return orig_cancel()
+
+faulthandler.dump_traceback_later = arm
+faulthandler.cancel_dump_traceback_later = cancel
+
+async def health(request):
+    return PlainTextResponse("ok")
+
+class Server(serve.DrainingServer):
+    async def startup(self, sockets=None):
+        await super().startup(sockets=sockets)
+        print("listening", flush=True)
+
+    async def on_tick(self, counter):
+        result = await super().on_tick(counter)
+        total = self.server_state.total_requests
+        if total != seen_requests[0]:
+            seen_requests[0] = total
+            print(f"requests {total}", flush=True)
+        with lock:
+            step_id = state["step"]
+            if arms[0] == state["arms_before"]:
+                state["ticks"] += 1
+                if state["ticks"] >= 2 and state["reported"] != step_id:
+                    state["reported"] = step_id
+                    print(f"missed {step_id} {arms[0]}", flush=True)
+                    self.should_exit = True
+                    return True
+        return result
+
+config = serve.build_config({})
+config.app = Starlette(routes=[Route("/health", health)])
+server = Server(config, drain_seconds=0, stall_seconds=3600.0)
+
+def control():
+    buf = bytearray()
+    try:
+        while True:
+            chunk = os.read(0, 4096)
+            if not chunk:
+                return
+            buf.extend(chunk)
+            while (nl := buf.find(b"\\n")) != -1:
+                cmd = bytes(buf[:nl]).strip()
+                del buf[: nl + 1]
+                if cmd == b"stop":
+                    server.should_exit = True
+                    return
+                if cmd.startswith(b"clock "):
+                    value = float(cmd.split()[1])
+                    with lock:
+                        now[0] = value
+                        state["step"] += 1
+                        state["arms_before"] = arms[0]
+                        state["ticks"] = 0
+    finally:
+        server.should_exit = True
+
+threading.Thread(target=control, daemon=True).start()
+server.run(sockets=[socket.socket(fileno=int(sys.argv[1]))])
+if server._stall_diagnostics is not None:
+    server._stall_diagnostics._finished.wait(120)
+"""
+    err_path = tmp_path / "rearm-stderr.log"
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        with err_path.open("w") as err:
+            process = subprocess.Popen(  # noqa: S603 - fixed local test program
+                [sys.executable, "-c", script, str(listener.fileno())],
+                cwd=tmp_path, env=_child_env(), pass_fds=(listener.fileno(),),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
+            )
+        assert process.stdin is not None and process.stdout is not None
+        reader = _LineReader(process.stdout)
+
+        def get_health(expected_requests: int) -> None:
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=GUARD)
+            try:
+                connection.request("GET", "/health", headers={"Connection": "close"})
+                response = connection.getresponse()
+                body = response.read()
+                assert response.status == 200, (response.status, body)
+                assert body == b"ok", body
+            finally:
+                connection.close()
+            reader.read_next(f"requests {expected_requests}", process)
+
+        def step_clock(value: int, expected_arm: int) -> None:
+            assert process.stdin is not None
+            process.stdin.write(f"clock {value}\n".encode())
+            process.stdin.flush()
+            reader.read_next(f"arm {expected_arm} 3600.0 True", process)
+
+        try:
+            reader.read_next("listening", process)
+            reader.read_next("arm 1 3600.0 True", process)
+            step_clock(110, 2)
+            get_health(1)
+            step_clock(120, 3)
+            get_health(2)
+            step_clock(130, 4)
+            assert process.poll() is None
+            process.stdin.write(b"stop\n")
+            process.stdin.flush()
+            process.stdin.close()
+            reader.read_next("cancel", process)
+            out = reader.read_all()
+            process.wait(timeout=GUARD)
+            assert process.returncode == 0, err_path.read_text()
+            arm_lines = [line for line in out.splitlines() if line.startswith("arm ")]
+            assert arm_lines == [f"arm {i} 3600.0 True" for i in range(1, 5)], out
+        except AssertionError as exc:
+            if err_path.is_file():
+                exc.add_note(err_path.read_text())
+            raise
+        finally:
+            if not process.stdin.closed:
+                process.stdin.close()
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=GUARD)
+            process.stdout.close()
 
 
 @pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="the dump descriptor reopens stderr through /proc")
@@ -1066,18 +1242,52 @@ def test_pulse_reports_rearm_phase_inside_watchdog_wrapper(
     def reset_tick(clock: list[float], d: stall_dump.LoopStallDiagnostics) -> None:
         d.beat()
 
+    rearm_tids: list[int] = []
+    sampler_tids: list[int] = []
+
     def during_rearm(run: Callable[[], None]) -> None:
+        rearm_entered = threading.Event()
+        release_rearm = threading.Event()
+        errors: list[BaseException] = []
+        timed_out: list[str] = []
+
+        def run_sampler() -> None:
+            try:
+                if not rearm_entered.wait(GUARD):
+                    timed_out.append("sampler")
+                    return
+                sampler_tids.append(threading.get_ident())
+                run()
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                release_rearm.set()
+
         def blocked_rearm(*args: object, **kwargs: object) -> None:
-            run()
+            rearm_tids.append(threading.get_ident())
+            rearm_entered.set()
+            if not release_rearm.wait(GUARD):
+                timed_out.append("rearm")
 
         monkeypatch.setattr(serve.faulthandler, "dump_traceback_later", blocked_rearm)
         server._stall_armed_at = None
-        asyncio.run(server.on_tick(1))
+        sampler = threading.Thread(target=run_sampler, name="test-rearm-sampler")
+        sampler.start()
+        try:
+            asyncio.run(server.on_tick(1))
+        finally:
+            release_rearm.set()
+            sampler.join(timeout=GUARD)
+        assert not sampler.is_alive()
+        assert not timed_out, timed_out
+        if errors:
+            raise errors[0]
 
     _, _, _, logs, _ = _drive_pulse(
         monkeypatch, tmp_path / "rearm.log",
         on_wait=on_wait, before_pulse=reset_tick, wrap_call=during_rearm, diagnostics=diag,
     )
+    assert rearm_tids and sampler_tids and rearm_tids[0] != sampler_tids[0]
     samples = _sample_lines(logs)
     assert len(samples) == 2, logs
     assert all("loop_phase=rearm" in line for line in samples), logs
@@ -1210,7 +1420,6 @@ import errno
 import os
 import sys
 import threading
-import time
 from trusted_router import stall_dump
 
 gate_r, gate2_r, dump_w = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
@@ -1224,12 +1433,70 @@ libc.write.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
 libc.write.restype = ctypes.c_ssize_t
 
 sample_lock = threading.Lock()
+state_lock = threading.Lock()
+done = threading.Event()
+state = {"tick": None, "saw_tick": False, "saw_pulse": False, "wrong_kind": None, "waits": 0, "missing": False}
+samples = [0]
+
+orig_write = stall_dump._write
+
+def tracked_write(fd, data):
+    ok = orig_write(fd, data)
+    if ok and fd != dump_w and len(data) == stall_dump._BEAT.size:
+        kind, ts = stall_dump._BEAT.unpack(data)
+        with state_lock:
+            tick = state["tick"]
+            if tick is not None and not done.is_set():
+                if kind == b"P":
+                    if state["saw_tick"]:
+                        state["saw_pulse"] = True
+                        done.set()
+                elif ts == tick and not state["saw_tick"]:
+                    state["saw_tick"] = True
+                elif state["saw_tick"]:
+                    state["wrong_kind"] = kind
+                    done.set()
+    return ok
+
+class TrackingStop:
+    def __init__(self, inner):
+        self._inner = inner
+
+    def is_set(self):
+        return self._inner.is_set()
+
+    def set(self):
+        self._inner.set()
+
+    def wait(self, timeout=None):
+        with state_lock:
+            if state["tick"] is not None and not done.is_set():
+                state["waits"] += 1
+                if state["waits"] >= 2:
+                    state["missing"] = True
+                    done.set()
+        return self._inner.wait(timeout)
+
+orig_pulse = stall_dump.LoopStallDiagnostics._pulse
+
+def tracked_pulse(self, pulse_fd):
+    self._stopped = TrackingStop(self._stopped)
+    try:
+        return orig_pulse(self, pulse_fd)
+    finally:
+        done.set()
+
 orig_sample = stall_dump.LoopStallDiagnostics._sample
 
 def guarded_sample(self, *args):
     with sample_lock:
-        return orig_sample(self, *args)
+        result = orig_sample(self, *args)
+        with state_lock:
+            samples[0] += 1
+        return result
 
+stall_dump._write = tracked_write
+stall_dump.LoopStallDiagnostics._pulse = tracked_pulse
 stall_dump.LoopStallDiagnostics._sample = guarded_sample
 diagnostics = stall_dump.LoopStallDiagnostics(dump_w, 3600)
 assert diagnostics._ready.wait(120)
@@ -1238,14 +1505,17 @@ def blocked_main():
     buf = ctypes.create_string_buffer(1)
     held_marker = b"GIL_HELD\n"
     released_marker = b"GIL_RELEASED\n"
+    with state_lock:
+        samples_before = samples[0]
+        diagnostics.beat()
+        state["tick"] = diagnostics._last_tick[1]
+        state["waits"] = 0
+    assert done.wait(120)
+    assert state["wrong_kind"] is None, f"pulse thread sent non-pulse record: {state!r}"
+    assert state["saw_pulse"], f"pulse thread did not write tick and pulse: {state!r}"
     sys.setswitchinterval(1000)
     with sample_lock:
-        now = time.monotonic()
-        if now <= diagnostics._last_tick[1]:
-            now = diagnostics._last_tick[1] + 1e-6
-        diagnostics._last_tick = (b"T", now)
-        beats = stall_dump._BEAT.pack(b"T", now) + stall_dump._BEAT.pack(b"P", now)
-        assert libc.write(diagnostics._fd, beats, len(beats)) == len(beats)
+        already_sampled = samples[0] > samples_before
         assert libc.write(dump_w, held_marker, len(held_marker)) == len(held_marker)
         while True:
             n = libc.read(gate_r, buf, 1)
@@ -1254,6 +1524,8 @@ def blocked_main():
                 break
         assert libc.write(dump_w, released_marker, len(released_marker)) == len(released_marker)
     sys.setswitchinterval(0.005)
+    if already_sampled:
+        diagnostics.beat()
     os.read(gate2_r, 1)
 
 blocked_main()
@@ -1282,7 +1554,7 @@ os.close(gate2_r)
         gate_r = gate2_r = dump_w = -1
         reader = _LineReader(dump_r)
         reader.read_next("GIL_HELD", process)
-        stalled = reader.read_next("python_progress=stalled", process)
+        stalled = reader.read_any("python_progress=stalled", process)
         assert "serve.loop_stall_sample " in stalled and "threshold_seconds=0.2" in stalled, stalled
         os.close(gate_w)
         open_writers.remove(gate_w)
@@ -1298,6 +1570,10 @@ os.close(gate2_r)
         reader.read_all()
         process.wait(timeout=GUARD)
         assert process.returncode == 0, err_path.read_text()
+    except AssertionError as exc:
+        if err_path.is_file():
+            exc.add_note(err_path.read_text())
+        raise
     finally:
         for fd in open_writers:
             os.close(fd)
@@ -1315,6 +1591,7 @@ def test_c_timer_exits_after_early_samples(tmp_path: Path, backed_up: bool) -> N
     code = r'''
 import asyncio
 import faulthandler
+import math
 import os
 import sys
 import threading
@@ -1335,7 +1612,7 @@ else:
     fd = os.open(dump_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NONBLOCK, 0o600)
 serve.stall_dump_fd = lambda _: fd
 
-clock = [time.monotonic() + 1_000_000.0]
+clock = [float(math.floor(time.monotonic()) + 1_000_000)]
 stall_dump.time = SimpleNamespace(monotonic=lambda: clock[0])
 waiting = threading.Event()
 go = threading.Event()
@@ -1532,30 +1809,61 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
     fd = os.open(tmp_path / "dump", os.O_WRONLY | os.O_CREAT | os.O_NONBLOCK, 0o600)
     monkeypatch.setattr(serve, "stall_dump_fd", lambda _: fd)
     monkeypatch.setattr(stall_dump, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    monkeypatch.setattr(stall_dump, "PULSE_SECONDS", 0.01)
     entered = threading.Event()
     release = threading.Event()
     workers: list[int] = []
     events: list[str] = []
+    timed_out: list[str] = []
+    stop_waited: list[str] = []
+    procs: list[_FakeProcess] = []
+    stop_tid: int | None = None
     original_start = threading.Thread.start
+    original_event_wait = threading.Event.wait
+    original_cond_wait = threading.Condition.wait
+    original_join = threading.Thread.join
+
+    def wait_for_release() -> None:
+        if not release.wait(GUARD):
+            timed_out.append(mode)
 
     def on_wait() -> None:
         if mode in {"cleanup", "reap"}:
             workers.append(threading.get_ident())
             entered.set()
-            assert release.wait(GUARD)
+            wait_for_release()
 
     def fake_popen(*args: object, **kwargs: object) -> _FakeProcess:
         workers.append(threading.get_ident())
         events.append("popen")
         if mode == "spawn":
             entered.set()
-            assert release.wait(GUARD)
-        return _FakeProcess(on_wait=on_wait)
+            wait_for_release()
+        proc = _FakeProcess(on_wait=on_wait)
+        procs.append(proc)
+        return proc
 
     def fake_start(self: threading.Thread) -> None:
         if self.name == "loop-stall-pulse" and mode == "cleanup":
             raise RuntimeError("pulse startup failure")
         original_start(self)
+
+    def record_stop_wait(label: str) -> None:
+        if stop_tid is not None and threading.get_ident() == stop_tid and not release.is_set():
+            stop_waited.append(label)
+            release.set()
+
+    def tracked_event_wait(self: threading.Event, timeout: float | None = None) -> bool:
+        record_stop_wait("Event.wait")
+        return original_event_wait(self, timeout)
+
+    def tracked_cond_wait(self: threading.Condition, timeout: float | None = None) -> bool:
+        record_stop_wait("Condition.wait")
+        return original_cond_wait(self, timeout)
+
+    def tracked_join(self: threading.Thread, timeout: float | None = None) -> None:
+        record_stop_wait("Thread.join")
+        original_join(self, timeout)
 
     original_diag = serve.LoopStallDiagnostics
 
@@ -1566,6 +1874,9 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
     monkeypatch.setattr(serve, "LoopStallDiagnostics", tracked_diag)
     monkeypatch.setattr(stall_dump.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(threading.Thread, "start", fake_start)
+    monkeypatch.setattr(threading.Event, "wait", tracked_event_wait)
+    monkeypatch.setattr(threading.Condition, "wait", tracked_cond_wait)
+    monkeypatch.setattr(threading.Thread, "join", tracked_join)
     monkeypatch.setattr(
         serve.faulthandler, "dump_traceback_later", lambda *a, **kw: events.append("arm"),
     )
@@ -1586,18 +1897,34 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
         assert diagnostics is not None
         if mode == "reap":
             assert diagnostics._ready.wait(GUARD)
+            assert diagnostics._startup_finished.wait(GUARD)
             assert diagnostics._fd is not None and not os.get_blocking(diagnostics._fd)
-            asyncio.run(server.shutdown())
-            assert entered.wait(GUARD)
-        else:
-            assert entered.wait(GUARD)
-            diagnostics.beat()
-            asyncio.run(server.shutdown())
+            assert procs
+            procs[0].returncode = 0
+        assert entered.wait(GUARD)
+        diagnostics.beat()
+        orig_stop = diagnostics.stop
+
+        def tracked_stop() -> None:
+            nonlocal stop_tid
+            stop_tid = threading.get_ident()
+            try:
+                orig_stop()
+            finally:
+                stop_tid = None
+
+        monkeypatch.setattr(diagnostics, "stop", tracked_stop)
+        asyncio.run(server.shutdown())
+        returned_while_blocked = entered.is_set() and not release.is_set()
+        assert not stop_waited, f"stop() waited on worker while blocked: {stop_waited}"
+        assert not timed_out, f"worker wait guard expired: {timed_out}"
+        assert returned_while_blocked, (entered.is_set(), release.is_set())
         assert not release.is_set()
         release.set()
         assert diagnostics._finished.wait(GUARD)
         if diagnostics._thread is not None and mode == "reap":
             diagnostics._thread.join(timeout=GUARD)
+        assert not timed_out, f"worker wait guard expired: {timed_out}"
         assert events[:2] == ["arm", "init"], events
         assert "popen" in events[2:], events
         assert workers and all(tid != loop_tid for tid in workers), (loop_tid, workers)
@@ -1621,25 +1948,100 @@ def test_production_stall_thresholds_and_exit_budget(
     assert budget == 30
     assert stall_dump.SAMPLE_SECONDS == (5.0, 15.0)
 
-    calls = _record_arming(monkeypatch)
-    server = _stall_server(monkeypatch, budget)
-    asyncio.run(server.on_tick(0))
-    assert ("dump", (30.0, True, 99)) in calls
+    clock = [100.0]
+    arms: list[tuple[object, ...]] = []
+    bootstrap: list[tuple[Callable[..., Any], tuple[Any, ...]]] = []
+    pulse_calls: list[tuple[Callable[..., Any], tuple[Any, ...]]] = []
+    procs: list[_FakeProcess] = []
+    helper_reads: list[int] = []
+    original_thread = stall_dump.threading.Thread
 
-    def on_wait(wait: float, clock: list[float], diag: stall_dump.LoopStallDiagnostics) -> bool:
-        _advance(clock, wait)
-        return clock[0] >= 130.0
+    class _DeferredThread:
+        def __init__(
+            self, *, target: Callable[..., Any], args: tuple[Any, ...] = (), **kwargs: object,
+        ) -> None:
+            pulse_calls.append((target, args))
 
-    _, _, _, logs, _ = _drive_pulse(
-        monkeypatch, tmp_path / "production.log",
-        thresholds=stall_dump.SAMPLE_SECONDS, pulse_seconds=stall_dump.PULSE_SECONDS,
-        on_wait=on_wait,
+        def start(self) -> None:
+            pass
+
+    def fake_thread(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("name") == "loop-stall-pulse":
+            return _DeferredThread(target=kwargs["target"], args=kwargs.get("args", ()))
+        return original_thread(*args, **kwargs)
+
+    def fake_popen(*args: Any, **kwargs: Any) -> _FakeProcess:
+        stdin_fd = kwargs.get("stdin")
+        if isinstance(stdin_fd, int):
+            helper_reads.append(os.dup(stdin_fd))
+        proc = _FakeProcess()
+        procs.append(proc)
+        return proc
+
+    dump = tmp_path / "production.log"
+    dump_fd = os.open(dump, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NONBLOCK, 0o600)
+    monkeypatch.setattr(stall_dump, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(
+        stall_dump._thread, "start_new_thread",
+        lambda fn, args: bootstrap.append((fn, args)) or 1,
     )
-    samples = _sample_lines(logs)
-    assert len(samples) == 2, logs
-    assert "threshold_seconds=5 loop_age_seconds=5.000 " in samples[0]
-    assert "threshold_seconds=15 loop_age_seconds=15.000 " in samples[1]
-    assert all("python_progress=running" in line for line in samples), logs
+    monkeypatch.setattr(stall_dump.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(stall_dump.threading, "Thread", fake_thread)
+    monkeypatch.setattr(serve, "stall_dump_fd", lambda _: dump_fd)
+    monkeypatch.setattr(
+        serve.faulthandler, "dump_traceback_later",
+        lambda timeout, exit=False, file=None: arms.append((timeout, exit, file)),
+    )
+    monkeypatch.setattr(serve.faulthandler, "cancel_dump_traceback_later", lambda: None)
+
+    diag: stall_dump.LoopStallDiagnostics | None = None
+    ran_pulse = False
+    try:
+        server = _stall_server(monkeypatch, budget)
+        asyncio.run(server.on_tick(0))
+        assert arms == [(30.0, True, dump_fd)], arms
+        diag = server._stall_diagnostics
+        assert isinstance(diag, stall_dump.LoopStallDiagnostics)
+        assert len(bootstrap) == 1
+        start_fn, start_args = bootstrap.pop()
+        start_fn(*start_args)
+        assert diag._ready.is_set()
+        assert diag._startup_finished.is_set()
+        assert len(pulse_calls) == 1
+
+        def on_wait(wait: float) -> bool:
+            _advance(clock, wait)
+            return clock[0] >= 130.0
+
+        stop = _ScriptedStop(on_wait)
+        diag._stopped = stop  # type: ignore[assignment]
+        pulse_fn, pulse_args = pulse_calls.pop()
+        ran_pulse = True
+        pulse_fn(*pulse_args)
+
+        assert not stop.capped, "pulse loop hit iteration cap"
+        assert diag._finished.is_set()
+        assert len(procs) == 1 and procs[0].waited == 1
+        logs = dump.read_text()
+        samples = _sample_lines(logs)
+        assert len(samples) == 2, logs
+        assert "threshold_seconds=5 loop_age_seconds=5.000 " in samples[0]
+        assert "threshold_seconds=15 loop_age_seconds=15.000 " in samples[1]
+        assert all("python_progress=running" in line for line in samples), logs
+        assert diag._thresholds == (5.0, 15.0)
+    finally:
+        if diag is not None and not diag._finished.is_set():
+            diag.stop()
+            if pulse_calls and not ran_pulse:
+                pulse_fn, pulse_args = pulse_calls.pop()
+                pulse_fn(*pulse_args)
+            elif bootstrap:
+                start_fn, start_args = bootstrap.pop()
+                start_fn(*start_args)
+            diag._finished.wait(GUARD)
+        for fd in helper_reads:
+            os.close(fd)
+        os.close(dump_fd)
 
 
 @pytest.mark.parametrize("state", ["available", "failed", "stopped"])
@@ -1800,10 +2202,15 @@ def test_stall_sampler_installs_no_signal_handler(tmp_path: Path) -> None:
     # GIL, which can fault while those threads run. A sampler that registered
     # one would also take the signal away from the handler installed here.
     code = r'''
+import math
 import os
 import signal
 import sys
+import time
+from types import SimpleNamespace
 from trusted_router import stall_dump
+frozen = float(math.floor(time.monotonic()) + 1_000_000)
+stall_dump.time = SimpleNamespace(monotonic=lambda: frozen)
 received = []
 wake_r, wake_w = os.pipe()
 os.set_blocking(wake_w, False)
@@ -1946,3 +2353,132 @@ os.close(fd)
     assert logs.count("serve.loop_stall_sample ") == 50, logs[-2000:]
     assert logs.count("Current thread") == 50, logs[-2000:]
     assert "in recurse" in logs
+
+
+_LIVENESS_SERVER = r'''
+import socket
+import sys
+import threading
+
+import sentry_sdk
+from sentry_sdk.transport import HttpTransport
+from trusted_router import sentry_config, serve
+from trusted_router.config import Settings
+from trusted_router.main import create_app
+
+server_ref = [None]
+worker_missing = [False]
+
+# Retain the real integrations, sampling, transport queue and worker. Replace
+# only final envelope delivery so this regression cannot contact the network.
+def delivered(self, envelope):
+    if threading.current_thread() is not self._worker._thread:
+        print("LIVENESS_WRONG_THREAD", flush=True)
+        worker_missing[0] = True
+        if server_ref[0] is not None:
+            server_ref[0].should_exit = True
+        return
+    print("LIVENESS_ENVELOPE", flush=True)
+
+orig_capture = HttpTransport.capture_envelope
+
+def checked_capture(self, envelope):
+    orig_capture(self, envelope)
+    if not self._worker.is_alive and (server_ref[0] is None or not server_ref[0].should_exit):
+        print("LIVENESS_WORKER_NOT_STARTED", flush=True)
+        worker_missing[0] = True
+        if server_ref[0] is not None:
+            server_ref[0].should_exit = True
+
+HttpTransport._send_envelope = delivered
+HttpTransport.capture_envelope = checked_capture
+# Test environment disables unrelated background IO. Bypass only the pytest
+# suppression hook so the production init_sentry setup runs.
+sentry_config._running_under_pytest = lambda settings: False
+app = create_app(Settings(
+    environment="test", service_surface="internal", storage_backend="memory",
+    sentry_dsn="https://public@example.invalid/1", sentry_traces_sample_rate=1.0,
+), init_observability=True)
+client = sentry_sdk.get_client()
+assert client.is_active()
+assert {"fastapi", "starlette", "logging"} <= client.integrations.keys()
+print("LIVENESS_SENTRY_ACTIVE", flush=True)
+
+class Server(serve.DrainingServer):
+    async def startup(self, sockets=None):
+        await super().startup(sockets=sockets)
+        print("listening", flush=True)
+
+    async def on_tick(self, counter):
+        if worker_missing[0]:
+            self.should_exit = True
+            return True
+        return await super().on_tick(counter)
+
+config = serve.build_config({})
+config.app = app
+assert config.access_log  # Include synchronous uvicorn access logging.
+server = Server(config, drain_seconds=0, stall_seconds=3600.0)
+server_ref[0] = server
+server.run(sockets=[socket.socket(fileno=int(sys.argv[1]))])
+if server._stall_diagnostics is not None:
+    server._stall_diagnostics._finished.wait(120)
+'''
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX signals and inherited listener")
+def test_served_app_initializes_sentry_worker_and_access_log(tmp_path: Path) -> None:
+    env = {
+        key: value for key, value in os.environ.items()
+        if not key.startswith(("TR_", "UVICORN_", "AXIOM_", "SENTRY_"))
+        and key not in {"PYTEST_CURRENT_TEST", "WEB_CONCURRENCY", "FORWARDED_ALLOW_IPS"}
+    }
+    env.update({
+        "PYTHONPATH": str(ROOT / "src"),
+        "TR_STORAGE_BACKEND": "memory",
+        "TR_ENVIRONMENT": "test",
+        "TR_SYNTHETIC_SCHEDULER_INTERVAL_SECONDS": "0",
+        "TR_ACTIVATION_REMINDER_INTERVAL_SECONDS": "0",
+        "TR_REMEDIATOR_IN_PROCESS_ENABLED": "false",
+        "TR_SETTLE_OUTBOX_ENABLED": "false",
+        "TR_FEDERATION_DEFERRED_SETTLEMENT_ENABLED": "false",
+    })
+    with socket.socket() as listener:
+        try:
+            listener.bind(("127.0.0.1", 0))
+        except OSError as exc:
+            if exc.errno in {errno.EACCES, errno.EPERM}:
+                pytest.skip(f"local port binding is not permitted: {exc}")
+            raise
+        port = listener.getsockname()[1]
+        process = subprocess.Popen(  # noqa: S603 - fixed local regression program
+            [sys.executable, "-c", _LIVENESS_SERVER, str(listener.fileno())],
+            cwd=tmp_path, env=env, pass_fds=(listener.fileno(),),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        assert process.stdout is not None
+        reader = _LineReader(process.stdout)
+        try:
+            reader.read_next("LIVENESS_SENTRY_ACTIVE", process)
+            reader.read_next("listening", process)
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=GUARD)
+            try:
+                connection.request("GET", "/health", headers={"Connection": "close"})
+                response = connection.getresponse()
+                body = response.read()
+                assert response.status == 200, (response.status, body, reader.text())
+            finally:
+                connection.close()
+            reader.read_any("LIVENESS_ENVELOPE", process)
+            reader.read_any('"GET /health HTTP/1.1" 200', process)
+            process.send_signal(signal.SIGTERM)
+            logs = reader.read_all()
+            process.wait(timeout=GUARD)
+            assert process.returncode in {0, -signal.SIGTERM}, logs
+            assert "LIVENESS_WRONG_THREAD" not in logs, logs
+            assert "LIVENESS_WORKER_NOT_STARTED" not in logs, logs
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=GUARD)
+            process.stdout.close()
