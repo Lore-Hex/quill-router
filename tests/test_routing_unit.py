@@ -1221,9 +1221,9 @@ def test_same_preference_tier_keeps_catalog_order(monkeypatch) -> None:
     ("requested", "expected"),
     [
         ("gpt-4.1", "openai/gpt-4.1"),
-        ("gpt-4.1-2025-04-14", "openai/gpt-4.1"),  # dated snapshot
+        ("gpt-4.1-2025-04-15", "openai/gpt-4.1"),  # unlisted date falls back to family
         ("gpt-4.1-mini", "openai/gpt-4.1-mini"),
-        ("gpt-4.1-mini-2025-04-14", "openai/gpt-4.1-mini"),  # bare + dated
+        ("gpt-4.1-mini-2025-04-15", "openai/gpt-4.1-mini"),
         ("openai/gpt-4.1", "openai/gpt-4.1"),  # canonical id unchanged
     ],
 )
@@ -1235,6 +1235,22 @@ def test_chat_route_candidates_resolves_openai_aliases(
     serve_on_fixture_route(monkeypatch, expected, "openai", author="openai")
     candidates = chat_route_candidates({"model": requested}, _settings())
     assert [c.id for c in candidates] == [expected]
+
+
+@pytest.mark.parametrize("family", ["gpt-4.1", "gpt-4.1-mini"])
+def test_listed_snapshot_takes_precedence_over_family(family, monkeypatch) -> None:
+    from dataclasses import replace
+
+    from trusted_router.catalog import MODELS
+    from trusted_router.routing import resolve_model_alias
+
+    native = f"{family}-2025-04-14"
+    public = f"openai/{native}"
+    serve_on_fixture_route(monkeypatch, f"openai/{family}", "openai", author="openai")
+    # Exercise alias resolution independently of today's snapshot availability.
+    monkeypatch.setitem(MODELS, public, replace(MODELS[f"openai/{family}"], id=public))
+    assert resolve_model_alias(native) == public
+    assert resolve_model_alias(public) == public
 
 
 def test_chat_route_candidates_unknown_model_still_rejected() -> None:

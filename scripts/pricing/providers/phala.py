@@ -87,6 +87,8 @@ EXPECTED_MODELS = [
 # against the OR snapshot. Add entries when Phala publishes new
 # `phala/<bare>` aliases for OR-known models.
 _NATIVE_TO_OR_ID = {
+    # The enclave admits this derivative only under its own exact ID.
+    "phala/qwen4-35b-a3b-uncensored": "phala/qwen4-35b-a3b-uncensored",
     "phala/gpt-oss-120b": "openai/gpt-oss-120b",
     "phala/gpt-oss-20b": "openai/gpt-oss-20b",
     "phala/deepseek-v3.2": "deepseek/deepseek-v3.2",

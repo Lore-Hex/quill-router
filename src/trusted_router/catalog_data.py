@@ -1044,11 +1044,15 @@ PROVIDERS: dict[str, Provider] = {
         slug="friendli",
         name="FriendliAI",
         supports_prepaid=True,
+        stores_content=False,
+        provider_zero_data_retention=True,
         provider_policy=(
-            "No provider-ZDR claim is tracked here. Friendli's legal/privacy "
-            "terms are linked for users who need to review API data handling."
+            "FriendliAI states that its serverless Model API does not retain or log "
+            "prompts or responses after processing and does not use them for training. "
+            "TrustedRouter does not route through Dedicated Endpoints, where customers "
+            "can opt into content logging."
         ),
-        provider_policy_url="https://friendli.ai/terms",
+        provider_policy_url="https://learn.friendli.ai/articles/7463982206-zero-data-retention",
         # FriendliAI's own terms name FriendliAI Corp. with a San Francisco, CA
         # address, apply the laws of the State of California, and place
         # non-arbitrated disputes in San Francisco County courts.
