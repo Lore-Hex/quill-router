@@ -25,6 +25,7 @@ FLUX3 = "black-forest-labs/flux-3-image"
 FLUX31 = "black-forest-labs/flux-3-1-image"
 UNQUALIFIED_TARIFF = "unqualified-tariff"
 _QUALITY_TITLE = "FLUX 3.1 Image Quality"
+_FAMILY_TITLE = "FLUX 3.1 Image"
 _ALLOWED_CARD_TAGS = frozenset(
     {"article", "h3", "span", "a", "dl", "div", "dt", "dd", "ul", "li", "br"}
 )
@@ -35,9 +36,9 @@ _BLOCKED_CLASSES = frozenset({"line-through", "d-none", "sr-only", "invisible"})
 # This card labels sizes only as 1K, 1.5K... A pixel size could repeat one of them.
 _GRID_LABEL = re.compile(r"[1-9]\d*(?:\.\d*[1-9])?K")
 _GRID_PRICE = re.compile(r"\$\d+(?:\.\d+)?\s*/img")
-_CARD_NOTE_PRICE = re.compile(
-    r"[\d$%]|\b(?:off|until|sale|promo\w*|discount\w*|free|save|limited|price\w*)\b", re.IGNORECASE
-)
+_SALE_WORDS = r"\b(?:off|until|sale|promo\w*|discount\w*|free|save|limited)\b"
+_SALE_TERM = re.compile(r"[$%]|\bhalf\b|" + _SALE_WORDS, re.IGNORECASE)
+_CARD_NOTE_PRICE = re.compile(r"[\d$%]|\bprice\w*\b|" + _SALE_WORDS, re.IGNORECASE)
 GRID_MODELS = {"/models/flux-3-image-klein": KLEIN3, "/models/flux-3-image": FLUX3}
 MANIFEST_PATH = (
     Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/bfl.json"
@@ -180,6 +181,25 @@ def _has_blocked_marker(el: Tag) -> bool:
     )
 
 
+def _family_text_outside_cards(article: Tag) -> str:
+    """Headings and notes shared by the FLUX 3.1 Image cards, which can carry a sale."""
+    panel: Tag = article
+    for parent in article.parents:
+        if any(
+            not _squash(card.get_text()).startswith(_squash(_FAMILY_TITLE))
+            for card in parent.find_all("article")
+        ):
+            break
+        panel = parent
+        if "pricing-panel" in (parent.get("class") or ()):
+            break
+    return " ".join(
+        t
+        for t in panel.find_all(string=True)
+        if type(t) is NavigableString and t.find_parent("article") is None
+    )
+
+
 def _quality_regular_price(html: str) -> bool:
     soup = BeautifulSoup(html, "html.parser")
     for tag in soup.find_all(["script", "style"]):
@@ -230,6 +250,8 @@ def _quality_regular_price(html: str) -> bool:
     if article is None or article.find_parent("article") is not None:
         return False
     if any(_has_blocked_marker(el) for el in (article, *article.find_all(True))):
+        return False
+    if _SALE_TERM.search(_family_text_outside_cards(article)):
         return False
     children = article.find_all(True, recursive=False)
     if (

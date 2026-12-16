@@ -410,6 +410,28 @@ def test_quality_regular_price_refuses_a_competing_price_anywhere(card: str) -> 
         assert not bfl._quality_regular_price(page), page
 
 
+def test_quality_regular_price_refuses_a_sale_in_the_shared_panel() -> None:
+    sizes = (("1K", "0.03"), ("1.5K", "0.042"), ("2K", "0.06"), ("2.5K", "0.13"), ("3.5K", "0.203"), ("4K", "0.28"))
+    rows = "".join(f"<div><dt>{size}</dt><dd>${price}/img</dd></div>" for size, price in sizes)
+    card = f"<article><h3>FLUX 3.1 Image Quality</h3><dl>{rows}</dl></article>"
+    fast = card.replace("Quality", "Fast")
+    other = card.replace("FLUX 3.1 Image Quality", "FLUX 3 Image")
+
+    def page(panel_note: str = "", sibling: str = fast, elsewhere: str = "") -> str:
+        return (
+            f"<section><h2>FLUX 3.1 Image</h2><div class='pricing-panel'><p>Price per Image {panel_note}</p>"
+            f"<div>{sibling}{card}</div><a>Try now</a></div>"
+            f"<div class='pricing-panel'><p>{elsewhere}</p>{other}</div></section>"
+        )
+
+    assert bfl._quality_regular_price(page())
+    # Another family's sale, or one on the Fast card alone, says nothing about Quality.
+    assert bfl._quality_regular_price(page(elsewhere="50% off until 17 Dec"))
+    assert bfl._quality_regular_price(page(sibling=fast.replace("</h3>", " <b>50% off until 17 Dec</b></h3>")))
+    for note in ("50% off until 17 Dec", "Quality 1K now $0.015/img", "Half price this week", "Launch discount"):
+        assert not bfl._quality_regular_price(page(panel_note=note)), note
+
+
 def test_flux31_refresh_lifecycle_updates_manifest_and_catalog(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
