@@ -657,7 +657,7 @@ def test_homepage_has_plain_llm_seo_positioning(client: TestClient) -> None:
     # Plain-language positioning: every module heading names the job in words
     # a search for an AI router, gateway or private LLM API would use.
     assert "Encrypt all your" in response.text
-    assert "Every route labeled." in response.text
+    assert "Private routes available." in response.text
     assert "Move over with one" in response.text
     assert "Verify." in response.text
     assert "See what your AI bill is made of." in response.text
