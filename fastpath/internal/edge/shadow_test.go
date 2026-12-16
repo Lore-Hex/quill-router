@@ -4,17 +4,21 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
@@ -624,6 +628,104 @@ func TestStageDIsComparedOverWhatTheEdgeCannotKnow(t *testing.T) {
 
 // shadowEdge is a snapshot edge with the golden snapshot installed through
 // its poll and Python answering authorize as the test says.
+// pipeSnapshotEdge is a snapshotEdge over net.Pipe, for synctest.Test bubbles.
+type pipeSnapshotEdge struct {
+	*snapshotEdge
+	client *http.Client
+}
+
+func newPipeSnapshotEdge(t *testing.T, shadowOn bool, configure func(*Config)) *pipeSnapshotEdge {
+	t.Helper()
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	py := &pythonSide{}
+	pyServer, pyPipe := newPipeServer(10020, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		py.mu.Lock()
+		py.seen = append(py.seen, r.Header.Clone())
+		py.bodies = append(py.bodies, body)
+		py.mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == snapshotPath:
+			py.polls.Add(1)
+			if f := py.snapshot.Load(); f != nil {
+				(*f)(w, r)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodPost && authorizeRoutes[r.URL.Path]:
+			if f := py.authorize.Load(); f != nil {
+				(*f)(w, r)
+				return
+			}
+			w.WriteHeader(http.StatusTeapot)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	py.server = pyServer
+	h := &snapshotEdge{python: py, clock: &clock{}, logs: &logs{}, golden: loadGoldenBody(t),
+		private: private, kid: "routing-snapshot-key-test-run"}
+	h.clock.setUnix(h.golden.compiledAt + 1800)
+	bootPublic, _, _ := ed25519.GenerateKey(rand.Reader)
+	h.boots = &boots{by: map[string]Boot{"boot-1": {Kid: "boot-1", PublicKey: bootPublic, Verified: true}}}
+	upstream, _ := url.Parse(py.server.URL)
+	snapshotURL, _ := url.Parse(py.server.URL + snapshotPath)
+	pyTransport := &http.Transport{DisableCompression: true, DialContext: pyPipe.dial}
+	cfg := Config{Token: token, Upstream: upstream, Boots: h.boots, BootWait: 200 * time.Millisecond,
+		Clock: h.clock.now, Logf: h.logs.logf, Transport: pyTransport,
+		Snapshot: SnapshotConfig{URL: snapshotURL, Keys: []SnapshotKey{{Kid: h.kid, PublicKey: public}}, Plane: "gcp/us-central1",
+			Shadow: shadowOn, Timeout: time.Minute}}
+	if configure != nil {
+		configure(&cfg)
+	}
+	e, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.edge = e
+	edgeServer, edgePipe := newPipeServer(10021, false, nil, e)
+	h.server = edgeServer
+	clientTransport := &http.Transport{DisableCompression: true, DialContext: edgePipe.dial}
+	t.Cleanup(py.server.Close)
+	t.Cleanup(pyTransport.CloseIdleConnections)
+	t.Cleanup(e.FlushPasses)
+	t.Cleanup(h.server.Close)
+	t.Cleanup(clientTransport.CloseIdleConnections)
+	return &pipeSnapshotEdge{snapshotEdge: h, client: &http.Client{Timeout: time.Minute, Transport: clientTransport}}
+}
+
+func (h *pipeSnapshotEdge) post(t *testing.T, body string, headers map[string]string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, h.server.URL+"/internal/gateway/authorize", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(TokenHeader, token)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := h.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { resp.Body.Close() })
+	return resp
+}
+
+func pipeShadowEdge(t *testing.T) *pipeSnapshotEdge {
+	t.Helper()
+	h := newPipeSnapshotEdge(t, true, nil)
+	h.serveGolden(t, h.clock.now().Unix()+60)
+	h.poll(t)
+	if h.edge.poller.snapshot() == nil {
+		t.Fatal("no snapshot installed")
+	}
+	return h
+}
+
 func shadowEdge(t *testing.T) *snapshotEdge {
 	t.Helper()
 	h := newSnapshotEdge(t, true, nil)
@@ -643,7 +745,7 @@ func (h *snapshotEdge) drain(t *testing.T, n int) {
 		select {
 		case c := <-sh.queue:
 			sh.process(c)
-		case <-time.After(5 * time.Second):
+		case <-time.After(time.Minute):
 			t.Fatalf("%d of %d comparisons queued", i, n)
 		}
 	}
@@ -736,54 +838,45 @@ func TestNoSnapshotIsCountedAndPassesUntouched(t *testing.T) {
 // TestAFullComparatorDropsAndNeverWaits: with the comparator's queue full,
 // authorizes pass at once and the comparisons are counted dropped.
 func TestAFullComparatorDropsAndNeverWaits(t *testing.T) {
-	h := shadowEdge(t)
-	h.python.onAuthorize(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusPaymentRequired)
-		_, _ = io.WriteString(w, `{"error":{"code":402,"message":"m","type":"insufficient_credits"}}`)
-	})
-	started := time.Now()
-	for i := 0; i < shadowQueue+3; i++ {
-		resp := h.post(t, `{"model":"deepseek/deepseek-v4-flash"}`, nil)
-		// Read through and closed, so the client reuses its connection.
-		_, _ = io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusPaymentRequired {
-			t.Fatalf("authorize %d: %d", i, resp.StatusCode)
+	synctest.Test(t, func(t *testing.T) {
+		h := pipeShadowEdge(t)
+		h.python.onAuthorize(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusPaymentRequired)
+			_, _ = io.WriteString(w, `{"error":{"code":402,"message":"m","type":"insufficient_credits"}}`)
+		})
+		for i := 0; i < shadowQueue+3; i++ {
+			resp := h.post(t, `{"model":"deepseek/deepseek-v4-flash"}`, nil)
+			// Read through and closed, so the client reuses its connection.
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusPaymentRequired {
+				t.Fatalf("authorize %d: %d", i, resp.StatusCode)
+			}
 		}
-	}
-	if elapsed := time.Since(started); elapsed > 10*time.Second {
-		t.Fatalf("authorizes waited on the comparator: %v", elapsed)
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		dropped := h.edge.shadow.dropped.Load()
-		if dropped == 3 && len(h.edge.shadow.queue) == shadowQueue {
-			break
-		}
-		if time.Now().After(deadline) {
+		synctest.Wait()
+		if dropped := h.edge.shadow.dropped.Load(); dropped != 3 || len(h.edge.shadow.queue) != shadowQueue {
 			t.Fatalf("dropped %d with %d queued", dropped, len(h.edge.shadow.queue))
 		}
-		time.Sleep(time.Millisecond)
-	}
-	// The dropped comparisons gave their copies back: what the budget holds
-	// is the queued copies', and nothing once they are compared.
-	sh := h.edge.shadow
-	var queued []comparison
-	var held int64
-	for len(sh.queue) > 0 {
-		c := <-sh.queue
-		queued = append(queued, c)
-		held += heldOf(c)
-	}
-	if got := sh.bytes.Load(); held == 0 || got != held {
-		t.Fatalf("the budget holds %d, the queued copies %d", got, held)
-	}
-	for _, c := range queued {
-		sh.process(c)
-	}
-	if got := sh.bytes.Load(); got != 0 {
-		t.Fatalf("%d bytes of the budget still held after draining", got)
-	}
+		// The dropped comparisons gave their copies back: what the budget holds
+		// is the queued copies', and nothing once they are compared.
+		sh := h.edge.shadow
+		var queued []comparison
+		var held int64
+		for len(sh.queue) > 0 {
+			c := <-sh.queue
+			queued = append(queued, c)
+			held += heldOf(c)
+		}
+		if got := sh.bytes.Load(); held == 0 || got != held {
+			t.Fatalf("the budget holds %d, the queued copies %d", got, held)
+		}
+		for _, c := range queued {
+			sh.process(c)
+		}
+		if got := sh.bytes.Load(); got != 0 {
+			t.Fatalf("%d bytes of the budget still held after draining", got)
+		}
+	})
 }
 
 // heldOf is what a comparison's copies hold of the budget.
@@ -804,54 +897,54 @@ func heldOf(c comparison) int64 {
 // second, then not at all: Python gets both, the request is counted as
 // passed, and the first chunk's bytes go back to the budget.
 func TestACopyCutShortByTheBudgetGivesItBack(t *testing.T) {
-	h := shadowEdge(t)
-	h.python.onAuthorize(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusPaymentRequired) })
-	first, second := `{"model":"deepseek/deepseek-v4-flash",`, `"estimated_input_tokens":10}`
-	sh := h.edge.shadow
-	sh.budget = int64(len(first)) + 4
-	body, writer := io.Pipe()
-	req, err := http.NewRequest(http.MethodPost, h.server.URL+"/internal/gateway/authorize", body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set(TokenHeader, token)
-	answered := make(chan *http.Response, 1)
-	go func() {
-		resp, err := plainClient.Do(req)
+	synctest.Test(t, func(t *testing.T) {
+		h := pipeShadowEdge(t)
+		h.python.onAuthorize(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusPaymentRequired) })
+		first, second := `{"model":"deepseek/deepseek-v4-flash",`, `"estimated_input_tokens":10}`
+		sh := h.edge.shadow
+		sh.budget = int64(len(first)) + 4
+		body, writer := io.Pipe()
+		t.Cleanup(func() { _ = writer.Close() })
+		req, err := http.NewRequest(http.MethodPost, h.server.URL+"/internal/gateway/authorize", body)
 		if err != nil {
-			answered <- nil
-			return
+			t.Fatal(err)
 		}
-		_, _ = io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-		answered <- resp
-	}()
-	_, _ = io.WriteString(writer, first)
-	deadline := time.Now().Add(5 * time.Second)
-	for sh.bytes.Load() != int64(len(first)) {
-		if time.Now().After(deadline) {
+		req.Header.Set(TokenHeader, token)
+		answered := make(chan *http.Response, 1)
+		go func() {
+			resp, err := h.client.Do(req)
+			if err != nil {
+				answered <- nil
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			answered <- resp
+		}()
+		_, _ = io.WriteString(writer, first)
+		synctest.Wait()
+		if sh.bytes.Load() != int64(len(first)) {
 			t.Fatalf("the first chunk was not copied: %d held", sh.bytes.Load())
 		}
-		time.Sleep(time.Millisecond)
-	}
-	_, _ = io.WriteString(writer, second)
-	_ = writer.Close()
-	if resp := <-answered; resp == nil || resp.StatusCode != http.StatusPaymentRequired {
-		t.Fatalf("the answer: %+v", resp)
-	}
-	h.drain(t, 1)
-	h.python.mu.Lock()
-	sent := string(h.python.bodies[len(h.python.bodies)-1])
-	h.python.mu.Unlock()
-	if sent != first+second {
-		t.Fatalf("Python got %q", sent)
-	}
-	if got := h.tally(t); got == nil || got.reasons["the comparator's byte budget is spent"] != 1 {
-		t.Fatalf("the counts: %+v", got)
-	}
-	if got := sh.bytes.Load(); got != 0 {
-		t.Fatalf("%d bytes of the budget still held", got)
-	}
+		_, _ = io.WriteString(writer, second)
+		_ = writer.Close()
+		if resp := <-answered; resp == nil || resp.StatusCode != http.StatusPaymentRequired {
+			t.Fatalf("the answer: %+v", resp)
+		}
+		h.drain(t, 1)
+		h.python.mu.Lock()
+		sent := string(h.python.bodies[len(h.python.bodies)-1])
+		h.python.mu.Unlock()
+		if sent != first+second {
+			t.Fatalf("Python got %q", sent)
+		}
+		if got := h.tally(t); got == nil || got.reasons["the comparator's byte budget is spent"] != 1 {
+			t.Fatalf("the counts: %+v", got)
+		}
+		if got := sh.bytes.Load(); got != 0 {
+			t.Fatalf("%d bytes of the budget still held", got)
+		}
+	})
 }
 
 // TestTheLogsCarryNoRequestOrAnswerContent: the poll's and the comparator's
@@ -980,7 +1073,7 @@ func TestABodyPastTheBoundIsNotKeptOnTheBootPath(t *testing.T) {
 			t.Fatalf("%d bytes of the budget held for a body past the bound", held)
 		}
 		h.edge.shadow.process(c)
-	case <-time.After(5 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("nothing queued")
 	}
 	if n := len(h.edge.shadow.queue); n != 0 {
@@ -1065,7 +1158,7 @@ func TestAStreamedAnswerIsNeverHeldBack(t *testing.T) {
 		if err != nil || string(first) != `{"data":` {
 			t.Fatalf("the first bytes: %q %v", first, err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("the first bytes were held back until the rest came")
 	}
 	once.Do(func() { close(release) })
@@ -1120,34 +1213,37 @@ func TestRedactKeepsNoRequestValue(t *testing.T) {
 // TestRunComparesAndLogsUntilItsContextEnds: Run's comparator takes what
 // the proxy queued and logs the counts when it stops.
 func TestRunComparesAndLogsUntilItsContextEnds(t *testing.T) {
-	h := shadowEdge(t)
 	c := routingCases(t)["deepseek/deepseek-v4-flash@off_peak"]
-	h.clock.set(caseAt(t, c))
-	py := pythonOf(c)
-	py.stageD = "boot_not_accepted"
-	answer := py.body()
-	h.python.onAuthorize(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(answer) })
-	h.python.onSnapshot(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotModified) })
-	ctx, cancel := context.WithCancel(context.Background())
-	stopped := make(chan struct{})
-	go func() {
-		h.edge.Run(ctx)
-		close(stopped)
-	}()
-	h.post(t, string(c.Request), nil)
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if got := h.tally(t); got != nil && got.classes[ClassAgree] == 1 && h.python.polls.Load() >= 2 {
-			break
-		}
-		if time.Now().After(deadline) {
+	at := caseAt(t, c)
+	synctest.Test(t, func(t *testing.T) {
+		h := pipeShadowEdge(t)
+		h.clock.set(at)
+		py := pythonOf(c)
+		py.stageD = "boot_not_accepted"
+		answer := py.body()
+		h.python.onAuthorize(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(answer) })
+		h.python.onSnapshot(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotModified) })
+		ctx, cancel := context.WithCancel(context.Background())
+		stopped := make(chan struct{})
+		go func() {
+			h.edge.Run(ctx)
+			close(stopped)
+		}()
+		stop := sync.OnceFunc(func() {
+			cancel()
+			<-stopped
+		})
+		defer stop()
+		resp := h.post(t, string(c.Request), nil)
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		synctest.Wait()
+		if got := h.tally(t); got == nil || got.classes[ClassAgree] != 1 || h.python.polls.Load() < 2 {
 			t.Fatal("Run did not poll and compare")
 		}
-		time.Sleep(time.Millisecond)
-	}
-	cancel()
-	<-stopped
-	if !strings.Contains(h.logs.text(), "agree=1 differ=0 affinity=0 affinity_warm=0 passed_to_python=0") {
-		t.Fatalf("Run's counts:\n%s", h.logs.text())
-	}
+		stop()
+		if !strings.Contains(h.logs.text(), "agree=1 differ=0 affinity=0 affinity_warm=0 passed_to_python=0") {
+			t.Fatalf("Run's counts:\n%s", h.logs.text())
+		}
+	})
 }

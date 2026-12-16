@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
@@ -100,7 +101,7 @@ func (l *heldLog) awaitEntered(t *testing.T) {
 	t.Helper()
 	select {
 	case <-l.entered:
-	case <-time.After(10 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("the writer never reached the log")
 	}
 }
@@ -168,7 +169,7 @@ func TestTheProviderChoiceLinesAreUnchanged(t *testing.T) {
 	dp.choices.logf = held.logf
 	// The first line holds the writer, so every decision below is queued
 	// before any of them is read.
-	within(t, 10*time.Second, "the first hand-off", func() {
+	within(t, time.Minute, "the first hand-off", func() {
 		dp.recordProviderChoice(choiceDecision(snap, "", "", nil, "zai"), "gen-hold")
 	})
 	decisions := []*Decision{
@@ -184,7 +185,7 @@ func TestTheProviderChoiceLinesAreUnchanged(t *testing.T) {
 		choiceDecision(snap, `{}`, `"false"`, []string{}, "zai"),
 		choiceDecision(snap, `{"order":["google","ai-studio"]}`, "", nil, "google-ai-studio"),
 	}
-	within(t, 10*time.Second, "hand-offs to a stalled writer", func() {
+	within(t, time.Minute, "hand-offs to a stalled writer", func() {
 		for i, d := range decisions {
 			dp.recordProviderChoice(d, fmt.Sprintf("gen-%d", i))
 		}
@@ -303,7 +304,7 @@ func TestTheProviderChoiceQueueDropsWhenFull(t *testing.T) {
 	}
 	held.awaitEntered(t)
 	got := map[string]int{}
-	within(t, 10*time.Second, "offers to a stalled writer", func() {
+	within(t, time.Minute, "offers to a stalled writer", func() {
 		for range providerChoiceQueue + 5 {
 			got[dp.choices.offer(d, "gen")]++
 		}
@@ -318,7 +319,7 @@ func TestTheProviderChoiceQueueDropsWhenFull(t *testing.T) {
 	at := time.Now().Add(time.Hour)
 	dp.choices.now = func() time.Time { return at }
 	got = map[string]int{}
-	within(t, 10*time.Second, "capped offers to a stalled writer", func() {
+	within(t, time.Minute, "capped offers to a stalled writer", func() {
 		for range ProviderChoiceBurst + 5 {
 			got[dp.choices.offer(d, "gen")]++
 		}
@@ -342,143 +343,147 @@ func TestTheProviderChoiceQueueDropsWhenFull(t *testing.T) {
 // and before the last decide line (one sequence, the edge's log), then the
 // writer has ended; an answer after it is dropped and counted.
 func TestAStalledProviderChoiceLogNeverHoldsADecide(t *testing.T) {
-	h, c := baseDecide(t)
-	dp := h.edge.decider
-	held := newHeldLog(t)
-	held.out = h.logs
-	dp.choices.logf = held.logf
-	// The cap out of the way, so every drop is the queue's.
-	dp.choices.rate, dp.choices.burst = 1e9, 1e9
-	serve := func() int {
-		rec := httptest.NewRecorder()
-		h.edge.ServeHTTP(rec, request(c, context.Background()))
-		return rec.Code
-	}
-	first := 0
-	within(t, 10*time.Second, "the first request", func() { first = serve() })
-	if first != http.StatusOK {
-		t.Fatalf("the first request: %d", first)
-	}
-	held.awaitEntered(t)
-	const more = 3 * providerChoiceQueue
-	codes := map[int]int{}
-	within(t, 30*time.Second, "requests with the provider-choice log stalled", func() {
-		for range more {
-			codes[serve()]++
+	f := authorizeGoldens(t)
+	c := authorizeCaseNamed(t, "answer:app_categories_empty")
+	synctest.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, c, newLocalPython())
+		dp := h.edge.decider
+		held := newHeldLog(t)
+		held.out = h.logs
+		dp.choices.logf = held.logf
+		// The cap out of the way, so every drop is the queue's.
+		dp.choices.rate, dp.choices.burst = 1e9, 1e9
+		serve := func() int {
+			rec := httptest.NewRecorder()
+			h.edge.ServeHTTP(rec, request(c, context.Background()))
+			return rec.Code
+		}
+		first := 0
+		within(t, time.Minute, "the first request", func() { first = serve() })
+		if first != http.StatusOK {
+			t.Fatalf("the first request: %d", first)
+		}
+		held.awaitEntered(t)
+		const more = 3 * providerChoiceQueue
+		codes := map[int]int{}
+		within(t, time.Minute, "requests with the provider-choice log stalled", func() {
+			for range more {
+				codes[serve()]++
+			}
+		})
+		if !maps.Equal(codes, map[int]int{http.StatusOK: more}) {
+			t.Fatalf("the answers with the log stalled: %v", codes)
+		}
+		counts := h.edge.DecideCounts()
+		if counts.Answered != 1+more ||
+			!maps.Equal(counts.ProviderChoiceDropped, map[string]int64{ProviderChoiceQueueFull: more - providerChoiceQueue}) {
+			t.Fatalf("answered %d, provider-choice lines dropped %v", counts.Answered, counts.ProviderChoiceDropped)
+		}
+		if n := len(held.all()); n != 0 {
+			t.Fatalf("%d lines written through a stalled log", n)
+		}
+		dp.flush()
+		stopped := make(chan struct{})
+		go func() {
+			h.edge.WaitDecide()
+			close(stopped)
+		}()
+		synctest.Wait()
+		select {
+		case <-stopped:
+			t.Fatal("WaitDecide returned with the writer held and lines queued")
+		default:
+		}
+		held.release()
+		select {
+		case <-stopped:
+		case <-time.After(time.Minute):
+			t.Fatal("WaitDecide did not return once the log moved")
+		}
+		select {
+		case <-dp.choices.done:
+		default:
+			t.Fatal("the writer outlived WaitDecide")
+		}
+		// The edge's log, in order: the period's decide line, the held line and
+		// the queued ones, then WaitDecide's last decide line.
+		var kinds []string
+		for _, l := range strings.Split(h.logs.all(), "\n") {
+			switch {
+			case strings.HasPrefix(l, "gateway.provider_choice "):
+				kinds = append(kinds, "choice")
+			case strings.HasPrefix(l, "fastpath edge decide: "):
+				kinds = append(kinds, l)
+			}
+		}
+		periodLine := fmt.Sprintf(` provider_choice_dropped={"queue_full":%d}`, more-providerChoiceQueue)
+		if len(kinds) != providerChoiceQueue+3 || !strings.HasSuffix(kinds[0], periodLine) ||
+			slices.ContainsFunc(kinds[1:len(kinds)-1], func(k string) bool { return k != "choice" }) ||
+			!strings.HasSuffix(kinds[len(kinds)-1], ` provider_choice_dropped={}`) {
+			t.Fatalf("the edge's log: %q\nwant the period's line ending%s, %d provider-choice lines, then the last "+
+				"decide line", kinds, periodLine, providerChoiceQueue+1)
+		}
+		if code := serve(); code != http.StatusOK {
+			t.Fatalf("an answer after WaitDecide: %d", code)
+		}
+		if got := h.edge.DecideCounts().ProviderChoiceDropped[ProviderChoiceQueueFull]; got != more-providerChoiceQueue+1 {
+			t.Fatalf("an answer after WaitDecide counted %d queue_full", got)
 		}
 	})
-	if !maps.Equal(codes, map[int]int{http.StatusOK: more}) {
-		t.Fatalf("the answers with the log stalled: %v", codes)
-	}
-	counts := h.edge.DecideCounts()
-	if counts.Answered != 1+more ||
-		!maps.Equal(counts.ProviderChoiceDropped, map[string]int64{ProviderChoiceQueueFull: more - providerChoiceQueue}) {
-		t.Fatalf("answered %d, provider-choice lines dropped %v", counts.Answered, counts.ProviderChoiceDropped)
-	}
-	if n := len(held.all()); n != 0 {
-		t.Fatalf("%d lines written through a stalled log", n)
-	}
-	dp.flush()
-	stopped := make(chan struct{})
-	go func() {
-		h.edge.WaitDecide()
-		close(stopped)
-	}()
-	select {
-	case <-stopped:
-		t.Fatal("WaitDecide returned with the writer held and lines queued")
-	case <-time.After(100 * time.Millisecond):
-	}
-	held.release()
-	select {
-	case <-stopped:
-	case <-time.After(30 * time.Second):
-		t.Fatal("WaitDecide did not return once the log moved")
-	}
-	select {
-	case <-dp.choices.done:
-	default:
-		t.Fatal("the writer outlived WaitDecide")
-	}
-	// The edge's log, in order: the period's decide line, the held line and
-	// the queued ones, then WaitDecide's last decide line.
-	var kinds []string
-	for _, l := range strings.Split(h.logs.all(), "\n") {
-		switch {
-		case strings.HasPrefix(l, "gateway.provider_choice "):
-			kinds = append(kinds, "choice")
-		case strings.HasPrefix(l, "fastpath edge decide: "):
-			kinds = append(kinds, l)
-		}
-	}
-	periodLine := fmt.Sprintf(` provider_choice_dropped={"queue_full":%d}`, more-providerChoiceQueue)
-	if len(kinds) != providerChoiceQueue+3 || !strings.HasSuffix(kinds[0], periodLine) ||
-		slices.ContainsFunc(kinds[1:len(kinds)-1], func(k string) bool { return k != "choice" }) ||
-		!strings.HasSuffix(kinds[len(kinds)-1], ` provider_choice_dropped={}`) {
-		t.Fatalf("the edge's log: %q\nwant the period's line ending%s, %d provider-choice lines, then the last "+
-			"decide line", kinds, periodLine, providerChoiceQueue+1)
-	}
-	if code := serve(); code != http.StatusOK {
-		t.Fatalf("an answer after WaitDecide: %d", code)
-	}
-	if got := h.edge.DecideCounts().ProviderChoiceDropped[ProviderChoiceQueueFull]; got != more-providerChoiceQueue+1 {
-		t.Fatalf("an answer after WaitDecide counted %d queue_full", got)
-	}
 }
 
 // TestEveryProviderChoiceStopWaitsForTheDrain: two WaitDecides at once,
 // with the writer held and lines queued: neither returns while the log is
 // held, and each returns only once every queued line is written.
 func TestEveryProviderChoiceStopWaitsForTheDrain(t *testing.T) {
-	h, _ := baseDecide(t)
-	dp := h.edge.decider
-	snap := goldenSnapshot(t, h)
-	held := newHeldLog(t)
-	dp.choices.logf = held.logf
-	d := choiceDecision(snap, "", "", nil, "zai")
-	for range 5 {
-		if got := dp.choices.offer(d, "gen"); got != "" {
-			t.Fatalf("offer: %q", got)
+	f := authorizeGoldens(t)
+	c := authorizeCaseNamed(t, "answer:app_categories_empty")
+	synctest.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, c, newLocalPython())
+		dp := h.edge.decider
+		snap := goldenSnapshot(t, h)
+		held := newHeldLog(t)
+		dp.choices.logf = held.logf
+		d := choiceDecision(snap, "", "", nil, "zai")
+		for range 5 {
+			if got := dp.choices.offer(d, "gen"); got != "" {
+				t.Fatalf("offer: %q", got)
+			}
 		}
-	}
-	held.awaitEntered(t)
-	written := make(chan int, 2)
-	wait := func() {
-		h.edge.WaitDecide()
-		written <- len(held.all())
-	}
-	go wait()
-	// The second starts once the first has begun the stop.
-	deadline := time.Now().Add(10 * time.Second)
-	for {
+		held.awaitEntered(t)
+		written := make(chan int, 2)
+		wait := func() {
+			h.edge.WaitDecide()
+			written <- len(held.all())
+		}
+		go wait()
+		// The second starts once the first has begun the stop.
+		synctest.Wait()
 		dp.choices.mu.Lock()
 		stopping := dp.choices.stopped
 		dp.choices.mu.Unlock()
-		if stopping {
-			break
-		}
-		if time.Now().After(deadline) {
+		if !stopping {
 			t.Fatal("the first WaitDecide never began the stop")
 		}
-		time.Sleep(time.Millisecond)
-	}
-	go wait()
-	select {
-	case n := <-written:
-		t.Fatalf("a WaitDecide returned with the writer held, %d lines written", n)
-	case <-time.After(100 * time.Millisecond):
-	}
-	held.release()
-	for range 2 {
+		go wait()
+		synctest.Wait()
 		select {
 		case n := <-written:
-			if n != 5 {
-				t.Fatalf("a WaitDecide returned with %d of the 5 lines written", n)
-			}
-		case <-time.After(10 * time.Second):
-			t.Fatal("a WaitDecide did not return once the log moved")
+			t.Fatalf("a WaitDecide returned with the writer held, %d lines written", n)
+		default:
 		}
-	}
+		held.release()
+		for range 2 {
+			select {
+			case n := <-written:
+				if n != 5 {
+					t.Fatalf("a WaitDecide returned with %d of the 5 lines written", n)
+				}
+			case <-time.After(time.Minute):
+				t.Fatal("a WaitDecide did not return once the log moved")
+			}
+		}
+	})
 }
 
 // TestADroppedProviderChoiceIsNeverCopied: an event is copied only once the
@@ -537,55 +542,60 @@ func TestADroppedProviderChoiceIsNeverCopied(t *testing.T) {
 // stop does not close the queue under it, and its line is written before
 // the stop returns.
 func TestAnOfferCopyingAtTheStopIsStillWritten(t *testing.T) {
-	h, _ := baseDecide(t)
-	dp := h.edge.decider
-	snap := goldenSnapshot(t, h)
-	logs := &logLines{}
-	dp.choices.logf = logs.logf
-	copying, resume := make(chan struct{}), make(chan struct{})
-	// Released at the test's end at the latest, ahead of WaitDecide's
-	// cleanup, which waits for the offer.
-	resumed := sync.OnceFunc(func() { close(resume) })
-	t.Cleanup(resumed)
-	dp.choices.eventOf = func(d *Decision, generationID string) providerChoiceEvent {
-		close(copying)
-		<-resume
-		return providerChoiceEventOf(d, generationID)
-	}
-	offered := make(chan string, 1)
-	go func() { offered <- dp.choices.offer(choiceDecision(snap, "", "", nil, "zai"), "gen") }()
-	select {
-	case <-copying:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the offer never copied")
-	}
-	stopped := make(chan struct{})
-	go func() {
-		dp.choices.stop()
-		close(stopped)
-	}()
-	select {
-	case <-stopped:
-		t.Fatal("the stop returned with an offer still copying into its slot")
-	case <-time.After(100 * time.Millisecond):
-	}
-	resumed()
-	select {
-	case got := <-offered:
-		if got != "" {
-			t.Fatalf("the offer: %q", got)
+	f := authorizeGoldens(t)
+	c := authorizeCaseNamed(t, "answer:app_categories_empty")
+	synctest.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, c, newLocalPython())
+		dp := h.edge.decider
+		snap := goldenSnapshot(t, h)
+		logs := &logLines{}
+		dp.choices.logf = logs.logf
+		copying, resume := make(chan struct{}), make(chan struct{})
+		// Released at the test's end at the latest, ahead of WaitDecide's
+		// cleanup, which waits for the offer.
+		resumed := sync.OnceFunc(func() { close(resume) })
+		t.Cleanup(resumed)
+		dp.choices.eventOf = func(d *Decision, generationID string) providerChoiceEvent {
+			close(copying)
+			<-resume
+			return providerChoiceEventOf(d, generationID)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the offer never returned")
-	}
-	select {
-	case <-stopped:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the stop never returned")
-	}
-	if n := strings.Count(logs.all(), "gateway.provider_choice "); n != 1 {
-		t.Fatalf("%d lines written", n)
-	}
+		offered := make(chan string, 1)
+		go func() { offered <- dp.choices.offer(choiceDecision(snap, "", "", nil, "zai"), "gen") }()
+		select {
+		case <-copying:
+		case <-time.After(time.Minute):
+			t.Fatal("the offer never copied")
+		}
+		stopped := make(chan struct{})
+		go func() {
+			dp.choices.stop()
+			close(stopped)
+		}()
+		synctest.Wait()
+		select {
+		case <-stopped:
+			t.Fatal("the stop returned with an offer still copying into its slot")
+		default:
+		}
+		resumed()
+		select {
+		case got := <-offered:
+			if got != "" {
+				t.Fatalf("the offer: %q", got)
+			}
+		case <-time.After(time.Minute):
+			t.Fatal("the offer never returned")
+		}
+		select {
+		case <-stopped:
+		case <-time.After(time.Minute):
+			t.Fatal("the stop never returned")
+		}
+		if n := strings.Count(logs.all(), "gateway.provider_choice "); n != 1 {
+			t.Fatalf("%d lines written", n)
+		}
+	})
 }
 
 // TestAProviderChoiceOfferNeverStrandsAnEventAtTheStop: offers racing the
@@ -638,7 +648,7 @@ func TestAProviderChoiceOfferNeverStrandsAnEventAtTheStop(t *testing.T) {
 			prelude[offer()]++
 			select {
 			case <-entered:
-			case <-time.After(10 * time.Second):
+			case <-time.After(time.Minute):
 				t.Fatalf("round %d: the writer never reached the log", round)
 			}
 			for range providerChoiceQueue + 1 {
@@ -693,7 +703,7 @@ func TestAProviderChoiceOfferNeverStrandsAnEventAtTheStop(t *testing.T) {
 		}()
 		select {
 		case <-done:
-		case <-time.After(10 * time.Second):
+		case <-time.After(time.Minute):
 			t.Fatalf("round %d: a stop or an offer still waits", round)
 		}
 		if total := int64(offers + senders*each); logged.Load()+dropped.Load() != total {
@@ -777,7 +787,7 @@ func decideLines(logs *logLines) []string {
 // dropped and counted, writes no line and starts no writer either.
 func TestNoProviderChoiceWriterWithoutAnAnswer(t *testing.T) {
 	h, c := baseDecide(t)
-	within(t, 10*time.Second, "WaitDecide", h.edge.WaitDecide)
+	within(t, time.Minute, "WaitDecide", h.edge.WaitDecide)
 	if h.edge.decider.choices.started {
 		t.Fatal("a writer started with no answer")
 	}

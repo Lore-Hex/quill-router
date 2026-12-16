@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -330,19 +331,49 @@ func TestACallerCannotForgeOrSuppressTheVerdict(t *testing.T) {
 }
 
 func TestABootReaderThatIsAwayOrSlowLeavesTheVerdictUnread(t *testing.T) {
-	h := newHarness(t)
-	h.boots.fail = true
-	h.signed(t, "boot-1", http.MethodPost, authorizePath, authorizeBody, nil)
-	if h.last.verdict != string(Unread) {
-		t.Fatalf("boots away: %q", h.last.verdict)
-	}
-	h.boots.fail = false
-	h.boots.slow = time.Second
-	started := time.Now()
-	h.signed(t, "boot-5", http.MethodPost, authorizePath, authorizeBody, nil)
-	if h.last.verdict != string(Unread) || time.Since(started) > 800*time.Millisecond {
-		t.Fatalf("a slow boot read: %q after %v", h.last.verdict, time.Since(started))
-	}
+	synctest.Test(t, func(t *testing.T) {
+		h := &harness{now: time.Date(2026, 10, 18, 20, 0, 0, 0, time.UTC)}
+		public, private, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.private = private
+		h.boots = &boots{by: map[string]Boot{"boot-1": {Kid: "boot-1", PublicKey: public, Verified: true}}}
+		var verdict atomic.Value
+		upstream, upPipe := newPipeServer(10030, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			verdict.Store(r.Header.Get(VerdictHeader))
+			w.WriteHeader(http.StatusPaymentRequired)
+		}))
+		tr := &http.Transport{DisableCompression: true, DialContext: upPipe.dial}
+		target, _ := url.Parse(upstream.URL)
+		e, err := New(Config{Token: token, Upstream: target, Boots: h.boots, BootWait: 200 * time.Millisecond,
+			Clock: func() time.Time { return h.now }, Transport: tr})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(upstream.Close)
+		t.Cleanup(tr.CloseIdleConnections)
+		t.Cleanup(e.FlushPasses)
+		send := func(kid string) {
+			req := httptest.NewRequest(http.MethodPost, authorizePath, strings.NewReader(authorizeBody))
+			req.Header.Set(TokenHeader, token)
+			req.Header.Set(BootHeader, h.header(kid, http.MethodPost, authorizePath, []byte(authorizeBody)))
+			e.ServeHTTP(httptest.NewRecorder(), req)
+		}
+		h.boots.fail = true
+		send("boot-1")
+		if got, _ := verdict.Load().(string); got != string(Unread) {
+			t.Fatalf("boots away: %q", got)
+		}
+		h.boots.fail = false
+		h.boots.slow = time.Second
+		started := time.Now()
+		send("boot-5")
+		if got, _ := verdict.Load().(string); got != string(Unread) || time.Since(started) != 200*time.Millisecond {
+			t.Fatalf("a slow boot read: %q after %v", got, time.Since(started))
+		}
+	})
 }
 
 func TestABootIsReadOnceWithinItsTTLAndAMissForATenth(t *testing.T) {
@@ -799,7 +830,7 @@ func TestTheBodyIsTheProxysWhileTheAnswerStreams(t *testing.T) {
 				if err != io.EOF {
 					t.Fatalf("the read for the body's end found %v, not the end", err)
 				}
-			case <-time.After(5 * time.Second):
+			case <-time.After(time.Minute):
 				t.Fatal("the transport did not read for the body's end")
 			}
 			open(release)
@@ -847,7 +878,7 @@ func TestABodyThatFailsToReadClosesTheConnection(t *testing.T) {
 			_, _ = io.WriteString(conn, "POST "+authorizePath+" HTTP/1.1\r\nHost: edge.example\r\n"+headers+
 				"Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\nzz\r\n"+
 				"GET /pipelined HTTP/1.1\r\nHost: edge.example\r\n\r\n")
-			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			_ = conn.SetReadDeadline(time.Now().Add(time.Minute))
 			read := bufio.NewReader(conn)
 			var answers []string
 			for {

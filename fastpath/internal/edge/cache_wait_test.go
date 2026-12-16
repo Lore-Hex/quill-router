@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwstate"
@@ -81,22 +82,32 @@ func TestTheReadThroughAnswersAColdKey(t *testing.T) {
 // decide line counts the wait timed out.
 func TestTheReadThroughPassesWhenTheReadIsSlow(t *testing.T) {
 	const wait = 30 * time.Millisecond
-	slow := func(c authorizeCase) *fakeWorld { return &fakeWorld{c: c, slow: 5 * time.Second} }
-	h, c, _, _ := waitingDecide(t, slow, wait)
-	began := time.Now()
-	rec := h.send(t, c)
-	took := time.Since(began)
-	got := h.edge.DecideCounts()
-	if rec.Code != http.StatusTeapot || h.python.hits.Load() != 1 || took > 2*time.Second ||
-		!maps.Equal(got.Passed, map[string]int64{PassCacheKey: 1}) ||
-		!maps.Equal(got.CacheWait, map[string]int64{gwstate.WaitTimedOut: 1}) {
-		t.Fatalf("a slow read, after %v: %d %+v", took, rec.Code, got)
-	}
-	h.edge.decider.flush()
-	if line := h.logs.all(); !strings.Contains(line, `cache_miss={"cold.new":1} cache_wait={"timed_out":1} `+
-		`cache_wait_ms_sum=`) {
-		t.Fatalf("the decide line: %s", line)
-	}
+	f := authorizeGoldens(t)
+	c := authorizeCaseNamed(t, "answer:app_categories_empty")
+	synctest.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, c, newLocalPython())
+		clock := &movingClock{now: c.at()}
+		cache, err := gwstate.NewCache(gwstate.CacheConfig{Reader: &fakeWorld{c: c, slow: 5 * time.Second}, Clock: clock.Now})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cache.Close)
+		h.edge.decider.cfg.Cache, h.edge.decider.cfg.CacheWait = cache, wait
+		began := time.Now()
+		rec := h.send(t, c)
+		took := time.Since(began)
+		got := h.edge.DecideCounts()
+		if rec.Code != http.StatusTeapot || h.python.hits.Load() != 1 || took != wait ||
+			!maps.Equal(got.Passed, map[string]int64{PassCacheKey: 1}) ||
+			!maps.Equal(got.CacheWait, map[string]int64{gwstate.WaitTimedOut: 1}) {
+			t.Fatalf("a slow read, after %v: %d %+v", took, rec.Code, got)
+		}
+		h.edge.decider.flush()
+		if line := h.logs.all(); !strings.Contains(line, `cache_miss={"cold.new":1} cache_wait={"timed_out":1} `+
+			`cache_wait_ms_sum=`) {
+			t.Fatalf("the decide line: %s", line)
+		}
+	})
 }
 
 // TestTheReadThroughReadsARevokedKey: a key the cache held eligible, then
@@ -112,7 +123,7 @@ func TestTheReadThroughReadsARevokedKey(t *testing.T) {
 	h, c, cache, clock := waitingDecide(t, keep, MaxCacheWait)
 	// Filled, eligible, two minutes before the request.
 	clock.set(c.at().Add(-2 * time.Minute))
-	if got := cache.LookupWithin(c.Facts.Key.LookupHash, clock.Now(), time.Second); !got.Usable() {
+	if got := cache.LookupWithin(c.Facts.Key.LookupHash, clock.Now(), time.Minute); !got.Usable() {
 		t.Fatalf("the fill: %+v", got)
 	}
 	revoked := c

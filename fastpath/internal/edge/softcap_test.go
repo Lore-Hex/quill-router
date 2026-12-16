@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"cloud.google.com/go/spanner"
@@ -528,31 +529,48 @@ func TestTheCapCheckDecidesACappedKey(t *testing.T) {
 // the same way, well inside the decide budget.
 func TestACappedKeyIsNeverAdmittedUnread(t *testing.T) {
 	capped := map[string]any{"limit_microdollars": 10_000_000}
-	h, c, _ := softCapDecideEdge(t, capped, routingsnapshot.SoftCapsEnforce, nil)
-	h.edge.decider.cfg.Caps = nil
-	rec := h.send(t, c)
-	admits, _, _ := h.admitter.seen()
-	counts := h.edge.DecideCounts()
-	if rec.Code != http.StatusTeapot || len(admits) != 0 || counts.Passed[keycap.PassUnread] != 1 ||
-		counts.Caps["reads"] != 0 || counts.Caps["unread"] != 1 {
-		t.Fatalf("no reader: %d, %d admits, passed %v, caps %v", rec.Code, len(admits), counts.Passed, counts.Caps)
-	}
-	h, c, caps := softCapDecideEdge(t, capped, routingsnapshot.SoftCapsEnforce,
-		func(ctx context.Context) ([]keycap.Row, error) {
+	f := authorizeGoldens(t)
+	c := authorizeCaseNamed(t, "answer:app_categories_empty")
+	body := keyBodyWith(t, c, capped)
+	c.Key.KeyBody = &body
+	synctest.Test(t, func(t *testing.T) {
+		makeEdge := func(read func(context.Context) ([]keycap.Row, error)) (*decideEdge, *fakeCaps) {
+			h := newDecideEdge(t, f, c, newLocalPython())
+			mode := routingsnapshot.SoftCapsEnforce
+			h.policy.FastpathPilotSoftCaps = &mode
+			caps := &fakeCaps{read: read}
+			h.edge.decider.cfg.Caps = caps
+			seasonCaps(h)
+			return h, caps
+		}
+		h, _ := makeEdge(nil)
+		h.edge.decider.cfg.Caps = nil
+		rec := h.send(t, c)
+		admits, _, _ := h.admitter.seen()
+		counts := h.edge.DecideCounts()
+		if rec.Code != http.StatusTeapot || len(admits) != 0 || counts.Passed[keycap.PassUnread] != 1 ||
+			counts.Caps["reads"] != 0 || counts.Caps["unread"] != 1 {
+			t.Fatalf("no reader: %d, %d admits, passed %v, caps %v", rec.Code, len(admits), counts.Passed, counts.Caps)
+		}
+		h, caps := makeEdge(func(ctx context.Context) ([]keycap.Row, error) {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		})
-	start := time.Now()
-	rec = h.send(t, c)
-	took := time.Since(start)
-	admits, _, _ = h.admitter.seen()
-	if rec.Code != http.StatusTeapot || len(admits) != 0 || len(caps.seen()) != 1 ||
-		h.edge.DecideCounts().Passed[keycap.PassUnread] != 1 {
-		t.Fatalf("a slow read: %d, %d admits, passed %v", rec.Code, len(admits), h.edge.DecideCounts().Passed)
-	}
-	if took < WindowReadBudget || took > DecideBudget {
-		t.Fatalf("the pass came %v after the request", took)
-	}
+		start := time.Now()
+		rec = h.send(t, c)
+		took := time.Since(start)
+		admits, _, _ = h.admitter.seen()
+		if rec.Code != http.StatusTeapot || len(admits) != 0 || len(caps.seen()) != 1 ||
+			h.edge.DecideCounts().Passed[keycap.PassUnread] != 1 {
+			t.Fatalf("a slow read: %d, %d admits, passed %v", rec.Code, len(admits), h.edge.DecideCounts().Passed)
+		}
+		if took != WindowReadBudget {
+			t.Fatalf("the pass came %v after the request, want %v", took, WindowReadBudget)
+		}
+		if WindowReadBudget >= DecideBudget {
+			t.Fatal("the cap read's budget must end inside the decide budget")
+		}
+	})
 }
 
 // TestTheCapCheckIsAgainstTheEstimate (section 4.1): Python holds the model
