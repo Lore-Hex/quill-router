@@ -154,10 +154,10 @@
   },
   "cloudflare-workers-ai": {
     "card_version": 2,
-    "model_count": 21,
+    "model_count": 22,
     "name": "Cloudflare Workers AI",
     "privacy": "Zero retention",
-    "route_count": 21,
+    "route_count": 22,
     "route_mode": "Prepaid",
     "slug": "cloudflare-workers-ai"
   },
@@ -244,10 +244,10 @@
   },
   "deepinfra": {
     "card_version": 2,
-    "model_count": 119,
+    "model_count": 121,
     "name": "DeepInfra",
     "privacy": "Policy documented",
-    "route_count": 221,
+    "route_count": 223,
     "route_mode": "Prepaid + BYOK",
     "slug": "deepinfra"
   },
@@ -298,10 +298,10 @@
   },
   "fal": {
     "card_version": 2,
-    "model_count": 19,
+    "model_count": 22,
     "name": "fal.ai",
     "privacy": "Policy documented",
-    "route_count": 19,
+    "route_count": 22,
     "route_mode": "Prepaid",
     "slug": "fal"
   },
@@ -694,10 +694,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 11,
+    "model_count": 7,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 11,
+    "route_count": 7,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -730,10 +730,10 @@
   },
   "particle": {
     "card_version": 2,
-    "model_count": 1,
+    "model_count": 2,
     "name": "Particle",
     "privacy": "Policy documented",
-    "route_count": 1,
+    "route_count": 2,
     "route_mode": "Prepaid",
     "slug": "particle"
   },
@@ -946,10 +946,10 @@
   },
   "telnyx": {
     "card_version": 2,
-    "model_count": 11,
+    "model_count": 12,
     "name": "Telnyx",
     "privacy": "Zero retention",
-    "route_count": 22,
+    "route_count": 24,
     "route_mode": "Prepaid + BYOK",
     "slug": "telnyx"
   },
