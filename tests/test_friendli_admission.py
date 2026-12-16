@@ -1,0 +1,30 @@
+from dataclasses import replace
+
+import pytest
+
+from tests.fixture_routes import serve_on_fixture_route
+from trusted_router.catalog_deployment import apply_gateway_admission_holds
+from trusted_router.provider_contracts import provider_model_available_from_gateway_region
+from trusted_router.routing_snapshot import _gateway_regions
+
+GCP = ("europe-west4", "us-central1", "us-east4", "us-west1")
+MODEL = "z-ai/glm-5.3"
+
+
+@pytest.mark.parametrize("region", [*GCP, "southamerica-east1", "eu-west-1", "eu-west-3", "uaenorth", "australiaeast", ""])
+def test_only_managed_friendli_needs_the_upgraded_fleet(monkeypatch, region):
+    managed = serve_on_fixture_route(monkeypatch, MODEL, "friendli", author="z-ai", upstream_id="zai-org/GLM-5.3")
+    byok = replace(managed, id=f"{MODEL}@friendli/byok", usage_type="BYOK")
+    monkeypatch.setenv("TR_ENVIRONMENT", "production")
+    monkeypatch.delenv("TR_PRIMARY_REGION", raising=False)
+    monkeypatch.setenv("TR_SERVING_REGION", region)
+    endpoints = {managed.id: managed, byok.id: byok}
+    apply_gateway_admission_holds({}, endpoints)
+    assert (managed.id in endpoints) == (region in GCP or region == "southamerica-east1")
+    assert byok.id in endpoints
+    assert provider_model_available_from_gateway_region("friendli", MODEL, region) == (region in GCP)
+    assert provider_model_available_from_gateway_region("friendli", MODEL, region, usage_type="BYOK")
+    assert _gateway_regions(managed).only == GCP
+    assert _gateway_regions(managed).requires_explicit_origin
+    assert _gateway_regions(byok).only is None
+    assert not _gateway_regions(byok).requires_explicit_origin

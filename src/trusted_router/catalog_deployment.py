@@ -162,7 +162,7 @@ def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: st
         if region == "southamerica-east1" else (region,)
     )
     return any(provider_model_available_from_gateway_region(
-        endpoint.provider, endpoint.model_id, gateway_region,
+        endpoint.provider, endpoint.model_id, gateway_region, usage_type=endpoint.usage_type,
     ) for gateway_region in gateway_regions)
 
 
@@ -191,7 +191,7 @@ def apply_gateway_admission_holds(
         deepinfra_audio = endpoint.provider == "deepinfra" and endpoint.model_id in DEEPINFRA_ADDITIONAL_AUDIO
         xai_image = route == ("grok", XAI_IMAGINE_2)
         runtime_unavailable = (
-            (endpoint.provider in {"maple", "confidential-ai"} or bedrock_runtime or google_decision
+            (endpoint.provider in {"maple", "confidential-ai", "friendli"} or bedrock_runtime or google_decision
              or tinfoil_inkling or xai_image or route == ("phala", PHALA_QWEN_EMBED)
              or mistral_typed or gcp_native or alibaba_image or deepinfra_audio
              or endpoint.model_id in SYSTEM_ONE_ROUTES
