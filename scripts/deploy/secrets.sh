@@ -224,6 +224,8 @@ ensure_secret_from_env_file "PRIMA_LABS_API_KEY" "trustedrouter-primalabs-api-ke
 ensure_secret_from_env_file "LIQUID_API_KEY" "trustedrouter-liquid-api-key"
 ensure_secret_from_env_file "LYBER_API_KEY" "trustedrouter-lyber-api-key"
 ensure_secret_from_env_file "DOUBLEWORD_API_KEY" "trustedrouter-doubleword-api-key"
+ensure_secret_from_env_file "HETZNER_API_KEY" "trustedrouter-hetzner-api-key"
+ensure_secret_from_env_file "LITHOS_API_KEY" "trustedrouter-lithosai-api-key"
 ensure_secret_from_env_file "CORALBRICKS_API_KEY" "trustedrouter-coralbricks-api-key"
 ensure_secret_from_env_file "BOUNDLESS_API_KEY" "trustedrouter-boundless-api-key"
 ensure_secret_from_env_file "ZRO_API_KEY" "trustedrouter-zro-api-key"
