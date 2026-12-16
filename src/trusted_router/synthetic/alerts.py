@@ -20,6 +20,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
+from trusted_router.safe_logging import safe_log
+
 logger = logging.getLogger(__name__)
 
 STREAK_THRESHOLD = 3
@@ -116,7 +118,7 @@ def alert_claimed(fingerprint: list[str]) -> bool:
     try:
         return claim(fingerprint)
     except Exception:  # noqa: BLE001 - dedupe must never suppress an alert on its own failure
-        logger.warning("alert claim failed; emitting", exc_info=True)
+        safe_log(logger, logging.WARNING, "alert claim failed; emitting", exc_info=True)
         return True
 
 
@@ -153,9 +155,9 @@ def ops_alert(
     """
     claim_key = fingerprint if claim_detail is None else [*fingerprint, claim_detail]
     if not alert_claimed(claim_key):
-        logger.info("alert already emitted by a peer: %s", message)
+        safe_log(logger, logging.INFO, "alert already emitted by a peer: %s", message)
         return False
-    logger.error(message)
+    safe_log(logger, logging.ERROR, message)
     try:
         import sentry_sdk
 
@@ -167,6 +169,6 @@ def ops_alert(
                 scope.set_extra(key, value)
             sentry_sdk.capture_message(message, level="error")
     except Exception:  # noqa: BLE001 - Sentry unavailable must not break the caller
-        logger.exception("ops alert capture failed")
+        safe_log(logger, logging.ERROR, "ops alert capture failed", exc_info=True)
         return False
     return True
