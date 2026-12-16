@@ -455,6 +455,16 @@ TINFOIL_INKLING_SMALL = "thinkingmachines/inkling-2-small"
 TINFOIL_QWEN_EMBED_TEXT = "qwen/qwen3-embedding-0.6b-tinfoil"
 PHALA_QWEN_NATIVE = "qwen/qwen3-embedding-8b"
 PHALA_QWEN_EMBED = PHALA_QWEN_NATIVE + "-phala"
+# Discovery prices the whole GLM family. The enclave's phalaModelMap and
+# directModelID reject unreviewed IDs (QUILL-ROUTER-P3). Require an exact
+# pair: the native namespace also determines the route's privacy tier.
+_PHALA_GLM_DISPATCH = frozenset({
+    ("z-ai/glm-4.7", "phala/glm-4.7"),
+    ("z-ai/glm-4.7-flash", "phala/glm-4.7-flash"),
+    ("z-ai/glm-5", "phala/glm-5"),
+    ("z-ai/glm-5.2", "phala/glm-5.2"),
+    ("z-ai/glm-5.2", "z-ai/glm-5.2"),
+})
 # Require the actual gateway origin, not the authorizer's default region.
 # Sail's replacement key is provisioned on GCP only. Nitro's sealed bundle
 # has the rejected key and Azure's bundle has no Sail entry (QUILL-ROUTER-NM).
@@ -544,6 +554,10 @@ def provider_model_operator_held(
         return True
     native_prefix = _NATIVE_HOSTED_MODEL_PREFIXES.get(provider_slug)
     native_id = upstream_id or model_id
+    if provider_slug == "phala" and (
+        model_id.startswith("z-ai/glm-") or native_id.startswith(("phala/glm-", "z-ai/glm-"))
+    ) and (model_id, native_id) not in _PHALA_GLM_DISPATCH:
+        return True
     # November 6: the provider removed these IDs and returns 401
     # model_not_authorized. Do not silently substitute the new dated model.
     if provider_slug == "confidential-ai" and (
