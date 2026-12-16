@@ -3509,7 +3509,7 @@ def test_drain_clamps_limit_to_500(
     class SpyOutbox(SpannerSettleOutbox):
         seen_limit: int | None = None
 
-        def claim(self, *, limit: int, lease_seconds: int = 60, stop: Any = None) -> list[SettleOutboxRow]:
+        def claim(self, *, limit: int, lease_seconds: int = 60) -> list[SettleOutboxRow]:
             self.seen_limit = limit
             self.seen_lease_seconds = lease_seconds
             return []

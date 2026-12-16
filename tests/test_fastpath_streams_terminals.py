@@ -844,7 +844,8 @@ def test_the_drain_defers_what_its_budget_does_not_reach(fleet: _Fleet, monkeypa
     """Past the reads' budget a leased row is left unsettled, its expiry five
     minutes on from the reaper's renewal, for the next pass, and its lease is
     not asked."""
-    monkeypatch.setattr(settle_outbox_drain, "_RECONCILE_BUDGET_SECONDS", -1.0)
+    for budget in ("_RECONCILE_BUDGET_SECONDS", "_LEAST_SECONDS"):
+        monkeypatch.setattr(settle_outbox_drain, budget, -1.0)
     before = dt.datetime.now(dt.UTC)
     store, database, authorization, drained = _plain_reap_pass(
         fleet, {"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True},
@@ -995,82 +996,44 @@ def test_the_rows_are_read_in_a_shuffled_order_within_the_drains_time(
     assert seen["finish_by"] == 1000.0 + settle_outbox_drain._RECONCILE_BUDGET_SECONDS + settle_outbox_drain._ROW_SECONDS
 
 
-def test_slow_claims_leave_time_to_apply_them_and_for_the_reaper(
+def test_the_reaper_and_its_leases_have_time_however_late_they_start(
     fleet: _Fleet, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Every claim is a transaction, and here each is slow. A round of them ends
-    with half of the time left, what it claimed is applied, and the next round
-    reads what is due then, past the rows still leased. Every lease ends with
-    the pass's, so the next pass can take the row this one claimed too late,
-    and the reaper has its time. The limit of rows is over all the rounds."""
-    from tests.fakes.spanner import _ParamTypes
-    from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
-    from trusted_router.storage_models import SettleOutboxRow
-
+    """Claims or applies that took longer than the whole pass should: the rows
+    of this pass are still reaped and their leases still asked."""
     store, database, key = _seed()
     expired = _expired_plain(store, database, key)
-    outbox = SpannerSettleOutbox(database, _ParamTypes)
-    for idx in range(9):
-        aid = f"gwa-slow-{idx}"
-        outbox.enqueue(SettleOutboxRow(
-            authorization_id=aid, intent_kind="settle", settle_origin="typed",
-            actual_cost_micro=10, reservation_id=f"res-slow-{idx}",
-            selected_endpoint_id="m@p/default", model_id="m",
-            selected_usage_type="Credits", settle_body="{}",
-        ))
-        database.settle_outbox[(aid, "settle")]["next_attempt_at"] = f"2020-01-01T00:00:0{idx}Z"
     clock = {"now": 1000.0}
-    steps: list[tuple[str, str, int]] = []
-    leases: list[int] = []
-    claim, claim_one = SpannerSettleOutbox.claim, SpannerSettleOutbox._claim_one
-    resolve = settle_outbox_drain._resolve_row
+    seen: list[tuple[str, float, float]] = []
+    claim = settle_outbox_drain.SpannerSettleOutbox.claim
+    reap, reconcile = type(store).reap_expired_reservations_result, fastpath_settle.reconcile_each
 
-    def claim_round(self: Any, *, lease_seconds: int, **kwargs: Any) -> list[SettleOutboxRow]:
-        leases.append(lease_seconds)
-        return claim(self, lease_seconds=lease_seconds, **kwargs)
+    def slow_claim(self: Any, **kwargs: Any) -> Any:
+        clock["now"] += 400.0
+        return claim(self, **kwargs)
 
-    def slow_claim(self: Any, row: Any, **kwargs: Any) -> bool:
-        clock["now"] += 40.0
-        steps.append(("claim", row.authorization_id, row.actual_cost_micro))
-        return claim_one(self, row, **kwargs)
+    def watched_reap(self: Any, **kwargs: Any) -> Any:
+        seen.append(("reap", kwargs["deadline"], kwargs["finish_by"]))
+        result = reap(self, **kwargs)
+        clock["now"] += 3.0
+        return result
 
-    def apply(row: Any) -> str:
-        steps.append(("apply", row.authorization_id, row.actual_cost_micro))
-        # A later settle of another intent, while the pass is under way.
-        database.settle_outbox[("gwa-slow-3", "settle")]["actual_cost_micro"] = 25
-        return "settled_now"
+    def watched_reconcile(*args: Any, **kwargs: Any) -> Any:
+        seen.append(("reconcile", kwargs["deadline"], kwargs["finish_by"]))
+        return reconcile(*args, **kwargs)
 
-    def resolve_all_but_two(box: Any, row: Any, *args: Any, **kwargs: Any) -> None:
-        if row.authorization_id in {"gwa-slow-0", "gwa-slow-1"}:
-            raise RuntimeError("the mark failed: the row stays pending and leased")
-        resolve(box, row, *args, **kwargs)
-
-    monkeypatch.setattr(SpannerSettleOutbox, "claim", claim_round)
-    monkeypatch.setattr(settle_outbox_drain, "_resolve_row", resolve_all_but_two)
-    monkeypatch.setattr(SpannerSettleOutbox, "_claim_one", slow_claim)
+    monkeypatch.setattr(settle_outbox_drain.SpannerSettleOutbox, "claim", slow_claim)
+    monkeypatch.setattr(type(store), "reap_expired_reservations_result", watched_reap)
+    monkeypatch.setattr(fastpath_settle, "reconcile_each", watched_reconcile)
     monkeypatch.setattr(settle_outbox_drain, "_monotonic", lambda: clock["now"])
-    monkeypatch.setattr(settle_outbox_drain, "apply_frozen_settle", apply)
     fleet.answers["/v1/disposition"] = (200, {"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True})
 
-    def round_of(*rows: int, applied: bool = True) -> list[tuple[str, str, int]]:
-        return [
-            (step, f"gwa-slow-{idx}", 25 if idx == 3 else 10)
-            for step in (("claim", "apply") if applied else ("claim",)) for idx in rows
-        ]
-
     drained = settle_outbox_drain.drain_settle_outbox(10, reap_snapshot_booking_enabled=True)
-    assert steps == round_of(0, 1, 2) + round_of(3) + round_of(4, applied=False)
-    assert (drained["claimed"], drained["deferred"], drained["reaped"]) == (5, 1, 1)
-    assert leases == [300, 180, 140]
+
+    assert seen == [("reap", 1410.0, 1430.0), ("reconcile", 1413.0, 1433.0)]
+    assert drained["reaped"] == 1
     done = store.get_gateway_authorization(expired.id)
     assert done is not None and done.settled and done.finalization_outcome == "refunded"
-
-    steps.clear()
-    clock["now"] = 1300.0
-    database.settle_outbox[("gwa-slow-4", "settle")].update(lease_owner=None, leased_until=None)
-    drained = settle_outbox_drain.drain_settle_outbox(4, reap_snapshot_booking_enabled=True)
-    assert steps == round_of(4, 5, 6) + round_of(7)
-    assert (drained["claimed"], drained["deferred"]) == (4, 0)
 
 
 class _ScanReads:
@@ -1198,7 +1161,7 @@ def test_a_slow_reaper_pass_stops_at_its_limit_and_asks_what_it_took(
     fleet.seen.clear()
 
     drained = settle_outbox_drain.drain_settle_outbox(10, reap_snapshot_booking_enabled=True)
-    assert drained["deferred"] == 1
+    assert drained["deferred"] == 0
     assert reaped_rids == [rows[0].credit_reservation_id, rows[1].credit_reservation_id]
     assert fleet.paths().count("/v1/disposition") == 2
     assert drained["reaped"] == 2

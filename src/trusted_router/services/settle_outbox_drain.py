@@ -53,17 +53,21 @@ _REAP_BURST_ALERT_THRESHOLD = 20
 _RELEASED_EXPIRED_METRIC = "gateway_hold_released_expired_total"
 _RELEASED_EXPIRED_SYNTHETIC_METRIC = "gateway_hold_released_expired_synthetic_total"
 
-# One schedule measured from the drain's start on _monotonic, below the 300 s
-# request deadline:
-# - _DRAIN_BUDGET_SECONDS: no intent is claimed (_claimed) or applied from it on;
-# - _REAP_BUDGET_SECONDS: the reaper's pass starts no scan and no row from it on;
+# Wall-clock budget for the row loop, below the 300s Cloud Run / Cloud
+# Scheduler request deadline so a slow batch returns a partial result instead
+# of a 504 that hides which rows were resolved. Rows not reached are reported
+# as ``deferred`` and stay leased until the lease lapses.
+_DRAIN_BUDGET_SECONDS = 240.0
+# After the row loop, the reaper's pass, then the reads of its leased rows. Each
+# has until its limit, measured from the drain's start on _monotonic, and
+# _LEAST_SECONDS however late it starts:
+# - _REAP_BUDGET_SECONDS: the pass starts no scan and no row from it on;
 # - _RECONCILE_BUDGET_SECONDS: no leased row is started from it on;
-# - _ROW_SECONDS: every Spanner call of the last two ends by its phase's limit
-#   plus this, so the last ends by 285 s, and the lease read a row makes
-#   between its calls has 1.5 s of its own.
-_DRAIN_BUDGET_SECONDS = 200.0
+# - _ROW_SECONDS: every Spanner call of the two ends by its phase's limit plus
+#   this. The lease read a row makes between its calls has 1.5 s of its own.
 _REAP_BUDGET_SECONDS = 230.0
 _RECONCILE_BUDGET_SECONDS = 265.0
+_LEAST_SECONDS = 10.0
 _ROW_SECONDS = 20.0
 _shuffle = random.shuffle
 # The claim lease must cover the whole budget (plus the claim pass itself) so a
@@ -249,9 +253,12 @@ def _reap(*, reap_snapshot_booking_enabled: bool, started: float | None = None) 
             limit=200,
         )
         return ReapPassResult(count=int(reaped_count))
-    if started is None:
-        started = _monotonic()
-    reap_deadline = started + _REAP_BUDGET_SECONDS
+    began = _monotonic() if started is None else started
+
+    def until(budget: float) -> float:
+        return max(began + budget, _monotonic() + _LEAST_SECONDS)
+
+    reap_deadline = until(_REAP_BUDGET_SECONDS)
     reap_result = cast(
         ReapPassResult,
         rich_reaper(
@@ -265,7 +272,7 @@ def _reap(*, reap_snapshot_booking_enabled: bool, started: float | None = None) 
     )
     from trusted_router.services import fastpath_settle
 
-    outcomes = _reconcile_leased(reap_result, deadline=started + _RECONCILE_BUDGET_SECONDS)
+    outcomes = _reconcile_leased(reap_result, deadline=until(_RECONCILE_BUDGET_SECONDS))
     refunds = {fastpath_settle.RECONCILED_REFUND, fastpath_settle.RECONCILED_REFUND_SYNTHETIC}
     ended = [
         row for row in reap_result.leased_rows
@@ -326,34 +333,6 @@ def _released_at_expiry(reap_result: ReapPassResult) -> dict[str, int]:
     }
 
 
-def _claimed(
-    outbox: SpannerSettleOutbox, *, limit: int, started: float, deadline: float,
-) -> Iterator[SettleOutboxRow]:
-    """Due intents, claimed in rounds until `limit` are taken. A round claims
-    for at most half of the time left, so slow claims leave what they took as
-    long again to be applied, and only then does the next round read what is
-    due. Every lease ends with the pass's, so the next tick can take whatever
-    this one leaves."""
-    taken = 0
-    while taken < limit and (now := _monotonic()) < deadline:
-        round_ends = now + (deadline - now) / 2
-        out_of_time = False
-
-        def stop(ends: float = round_ends) -> bool:
-            nonlocal out_of_time
-            out_of_time = _monotonic() >= ends
-            return out_of_time
-
-        rows = outbox.claim(
-            limit=limit, lease_seconds=int(started + _DRAIN_LEASE_SECONDS - now), stop=stop,
-        )
-        yield from rows
-        if not out_of_time:
-            return
-        logger.warning("settle outbox drain claims were slow claimed=%s", len(rows))
-        taken += len(rows)
-
-
 def drain_settle_outbox(
     limit: int,
     *,
@@ -369,17 +348,15 @@ def drain_settle_outbox(
     surface = (settings or get_settings()).service_surface
     started = _monotonic()
     outbox = spanner_settle_outbox()
-    deadline = started + _DRAIN_BUDGET_SECONDS
+    rows = outbox.claim(limit=limit, lease_seconds=_DRAIN_LEASE_SECONDS)
+    deadline = _monotonic() + _DRAIN_BUDGET_SECONDS
     outcomes: Counter[str] = Counter()
     recovered_micro = 0
     deferred = 0
 
-    claimed = 0
-    for row in chain(
-        _claimed(outbox, limit=limit, started=started, deadline=deadline),
-        _recover_async(outbox, limit=limit, deadline=deadline, settings=settings),
-    ):
-        claimed += 1
+    async_claimed = 0
+    for row in chain(rows, _recover_async(outbox, limit=limit, deadline=deadline, settings=settings)):
+        async_claimed += int(row.async_version is not None)
         if _monotonic() >= deadline:
             # Out of budget: leave the row leased and untouched. Its lease
             # outlives this request, so the next tick reclaims it cleanly.
@@ -475,13 +452,13 @@ def drain_settle_outbox(
     if deferred:
         logger.warning(
             "settle outbox drain budget exhausted claimed=%s deferred=%s budget_seconds=%s",
-            claimed,
+            len(rows),
             deferred,
             _DRAIN_BUDGET_SECONDS,
         )
 
     return {
-        "claimed": claimed,
+        "claimed": len(rows) + async_claimed,
         "outcomes": dict(outcomes),
         "recovered_micro": recovered_micro,
         "purged": purged,

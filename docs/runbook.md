@@ -1336,8 +1336,8 @@ Legacy bulk candidate SQL adds `AND async_version IS NULL` **before** its
 `LIMIT @limit` (`2 * caller_limit`, at most 1000), retaining
 `FORCE_INDEX=tr_settle_outbox_due_v2`, sparse predicates and ordering. An async
 prefix can no longer hide NULL-version candidates. Bulk leases remain 300 s.
-After the NULL-row loop, a bounded recovery phase uses what is left of the
-pass's 200 s for intents. It scans the 16 shards with the same low-priority, no-retry,
+After the NULL-row loop, a bounded recovery phase uses the pass's remaining
+240 s budget. It scans the 16 shards with the same low-priority, no-retry,
 200 ms, limit-2 query mechanics, restricted to async versions. It reads
 `settle_drain_control / fleet-v1` by complete primary key only when needed.
 Ownership is fresh only if strict parsing succeeds and **both** observation
@@ -1506,13 +1506,11 @@ gcloud scheduler jobs resume trusted-router-settle-outbox-drain \
 Every 5 min it POSTs
 `/v1/internal/gateway/settle-outbox/drain?limit=100` with the internal-token
 header and returns `{claimed, outcomes, recovered_micro, purged, reaped, deferred}`
-(`deferred` counts claimed intents left leased and untouched because the pass hit
-the 200 s it has for them; the next tick reclaims them after the lease lapses). The
-pass has one schedule from its start (`services/settle_outbox_drain.py`): intents
-until 200 s, the reaper's holds until 230 s, and leased rows read from their leases
-until 265 s. It claims intents in rounds of at most half the time left for them and
-applies each round before the next; a round that time cut short is logged as `claims
-were slow`. A leased row it did not get to is not in `deferred`: it is
+(`deferred` counts claimed rows left leased and untouched because the pass hit
+its 240s wall-clock budget; the next tick reclaims them after the lease lapses).
+After the intents the pass has until 230 s from its start for the reaper's holds,
+then until 265 s for leased rows read from their leases, and at least 10 s for each
+however late it starts. A leased row it did not get to is not in `deferred`: it is
 `deferred` in the `fastpath leased reap reconciled` line, and stays open for a later
 tick. It also
 purges `done` rows older than 30 days; it never purges `pending`, `dead`, or
