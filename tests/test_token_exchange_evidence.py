@@ -4,9 +4,11 @@ from decimal import Decimal
 import httpx
 import pytest
 
+from tests.fixture_routes import drop_routes, serve_on_fixture_route
+from tests.pinned_manifests import TINFOIL_DEEPSEEK_V4_1_FLASH, serve_manifest_rows
 from trusted_router import token_exchange as exchange
 from trusted_router.catalog import endpoints_for_model
-from trusted_router.catalog_data import ModelEndpoint
+from trusted_router.catalog_data import DEEPSEEK_V4_1_FLASH_1017_MODEL_ID, ModelEndpoint
 
 
 @pytest.fixture
@@ -40,13 +42,79 @@ def test_catalog_parity():
 
 
 def test_1017_is_first_using_the_existing_confidential_route(monkeypatch, confidential_endpoint):
-    assert exchange.MODELS[0] == ('deepseek/deepseek-v4.1-flash', 'DeepSeek V4.1 Flash 1017')
+    assert exchange.MODELS[0] == ('deepseek/deepseek-v4.1-flash', 'DeepSeek V4.1 Flash')
     monkeypatch.setattr(exchange, 'endpoints_for_model', lambda _: [confidential_endpoint])
     rows = exchange.confidential_prices()
     assert rows[0]['model'] == 'deepseek/deepseek-v4.1-flash'
     assert rows[0]['label'] == 'DeepSeek V4.1 Flash 1017'
     assert rows[0]['provider'] == 'tinfoil'
     assert rows[0]['source'].endswith('/deepseek/deepseek-v4.1-flash#provider-tinfoil')
+
+
+@pytest.mark.parametrize('state', ['absent', 'byok', 'other-provider', 'non-e2ee'])
+def test_deepseek_label_tracks_tinfoil_1017_credit_route(monkeypatch, state):
+    base = 'deepseek/deepseek-v4.1-flash'
+    dated = DEEPSEEK_V4_1_FLASH_1017_MODEL_ID
+    drop_routes(monkeypatch, base)
+    drop_routes(monkeypatch, dated)
+    serve_on_fixture_route(
+        monkeypatch, base, 'tinfoil', author='deepseek',
+        prompt_price_microdollars_per_million_tokens=633_000,
+        completion_price_microdollars_per_million_tokens=1_529_750,
+    )
+    initial = next(r for r in exchange.confidential_prices() if r['model'] == base)
+    assert initial['label'] == 'DeepSeek V4.1 Flash'
+
+    serve_on_fixture_route(monkeypatch, dated, 'tinfoil', author='deepseek')
+    with_1017 = next(r for r in exchange.confidential_prices() if r['model'] == base)
+    assert with_1017 == {**initial, 'label': 'DeepSeek V4.1 Flash 1017'}
+    assert with_1017['input'] == '0.633'
+    assert with_1017['output'] == '1.52975'
+
+    drop_routes(monkeypatch, dated)
+    if state == 'byok':
+        serve_on_fixture_route(
+            monkeypatch, dated, 'tinfoil', author='deepseek', usage_type='BYOK',
+        )
+    elif state == 'other-provider':
+        serve_on_fixture_route(monkeypatch, dated, 'novita', author='deepseek')
+    elif state == 'non-e2ee':
+        serve_on_fixture_route(monkeypatch, dated, 'tinfoil', author='deepseek')
+        monkeypatch.setattr(exchange, 'endpoint_e2ee', lambda e: e.model_id != dated)
+
+    without_1017 = next(r for r in exchange.confidential_prices() if r['model'] == base)
+    assert without_1017 == initial
+
+
+@pytest.mark.parametrize('state', ['held', 'absent'])
+def test_deepseek_label_drops_1017_when_manifest_row_is_held(monkeypatch, tmp_path, state):
+    base = 'deepseek/deepseek-v4.1-flash'
+    dated = DEEPSEEK_V4_1_FLASH_1017_MODEL_ID
+    dated_row = {
+        **TINFOIL_DEEPSEEK_V4_1_FLASH,
+        'id': dated,
+        'title': dated,
+        'display_name': 'DeepSeek V4.1 Flash 1017',
+    }
+    drop_routes(monkeypatch, base)
+    drop_routes(monkeypatch, dated)
+    serve_manifest_rows(
+        monkeypatch, tmp_path / 'both', 'tinfoil', [TINFOIL_DEEPSEEK_V4_1_FLASH, dated_row],
+    )
+    with_1017 = next(r for r in exchange.confidential_prices() if r['model'] == base)
+    assert with_1017['label'] == 'DeepSeek V4.1 Flash 1017'
+    assert with_1017['endpoint_id'] == f'{base}@tinfoil/prepaid'
+    assert with_1017['input'] == '0.68575'
+    assert with_1017['output'] == '1.52975'
+
+    drop_routes(monkeypatch, base)
+    drop_routes(monkeypatch, dated)
+    rows = [TINFOIL_DEEPSEEK_V4_1_FLASH]
+    if state == 'held':
+        rows.append({**dated_row, 'routable': False, 'routable_reason': 'upstream-revision-unconfirmed'})
+    serve_manifest_rows(monkeypatch, tmp_path / state, 'tinfoil', rows)
+    without_1017 = next(r for r in exchange.confidential_prices() if r['model'] == base)
+    assert without_1017 == {**with_1017, 'label': 'DeepSeek V4.1 Flash'}
 
 
 def test_missing_ambiguous_or_nonconfidential_route_has_no_fallback(monkeypatch, confidential_endpoint):
