@@ -10,10 +10,12 @@ from trusted_router.catalog import endpoints_for_model
 from trusted_router.catalog_data import Model
 from trusted_router.catalog_registry import MODELS
 from trusted_router.image_generation import (
+    FIXED_IMAGE_PRICES_MICRODOLLARS,
     IMAGE_MODEL_ID_SET,
     OPENAI_IMAGE_MODEL_IDS,
     image_input_modalities,
 )
+from trusted_router.pricing import customer_fixed_price_microdollars
 from trusted_router.provider_contracts import ATLAS_IMAGES, FAL_JPEG_IMAGES
 from trusted_router.storage import STORE
 
@@ -335,6 +337,27 @@ def test_fixed_price_image_hold_settles_exactly_once(
     quote: int,
 ) -> None:
     _serve_image_models_on_fixture_routes(monkeypatch, model_id)
+    published_quotes = {
+        variant: customer_fixed_price_microdollars(cost)
+        for variant, cost in FIXED_IMAGE_PRICES_MICRODOLLARS[model_id].items()
+    }
+    if model_id != "x-ai/grok-imagine-image-2.0":
+        assert list(published_quotes) == ["1k"]
+        billed = published_quotes["1k"]
+    else:
+        assert quote in published_quotes.values()
+        billed = quote
+
+    endpoints_resp = client.get(f"/v1/images/models/{model_id}/endpoints")
+    assert endpoints_resp.status_code == 200, endpoints_resp.text
+    endpoint_prices = next(
+        ep["pricing"] for ep in endpoints_resp.json()["endpoints"] if ep["provider_slug"] == provider
+    )
+    assert any(
+        row["billable"] == "output_image" and row["cost_usd"] == billed / 1_000_000
+        for row in endpoint_prices
+    )
+
     created = client.post("/v1/keys", headers=user_headers, json={"name": "fixed-images"}).json()
     key_hash = created["data"]["hash"]
 
@@ -349,7 +372,7 @@ def test_fixed_price_image_hold_settles_exactly_once(
             "idempotency_key": "fixed-image-one",
             "region": "us-central1",
             "request_fingerprint": "b" * 64,
-            "additional_cost_reservation_microdollars": quote,
+            "additional_cost_reservation_microdollars": billed,
         },
     )
     assert authorize.status_code == 200, authorize.text
@@ -357,12 +380,16 @@ def test_fixed_price_image_hold_settles_exactly_once(
     assert auth["provider"] == provider
     assert auth["additional_cost_reservation_microdollars"] == quote
     assert auth["estimated_cost_microdollars"] == quote
+    authorization = STORE.get_gateway_authorization(auth["authorization_id"])
+    assert authorization is not None
+    assert authorization.additional_cost_reservation_microdollars == quote
+    assert authorization.estimated_microdollars == quote
 
     settle_body = {
         "authorization_id": auth["authorization_id"],
         "actual_input_tokens": 0,
         "actual_output_tokens": 0,
-        "additional_cost_microdollars": quote,
+        "additional_cost_microdollars": billed,
         "request_id": "fixed-image-request-one",
         "finish_reason": "stop",
         "route_type": "images",
@@ -372,7 +399,11 @@ def test_fixed_price_image_hold_settles_exactly_once(
     }
     settled = client.post("/v1/internal/gateway/settle", json=settle_body)
     assert settled.status_code == 200, settled.text
-    assert settled.json()["data"]["cost_microdollars"] == quote
+    settled_data = settled.json()["data"]
+    assert settled_data["cost_microdollars"] == quote
+    generation = STORE.get_generation(settled_data["generation_id"])
+    assert generation is not None
+    assert generation.total_cost_microdollars == quote
 
     replay = client.post("/v1/internal/gateway/settle", json=settle_body)
     assert replay.status_code == 200, replay.text

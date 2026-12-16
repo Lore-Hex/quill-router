@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -10,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString, Tag
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html, validate
 from scripts.pricing.manifest import guard_fixed_output_prices, write_discovered_chat_manifest
@@ -23,6 +24,14 @@ KLEIN3 = "black-forest-labs/flux-3-image-klein"
 FLUX3 = "black-forest-labs/flux-3-image"
 FLUX31 = "black-forest-labs/flux-3-1-image"
 UNQUALIFIED_TARIFF = "unqualified-tariff"
+_QUALITY_TITLE = "FLUX 3.1 Image Quality"
+_ALLOWED_CARD_TAGS = frozenset(
+    {"article", "h3", "span", "a", "dl", "div", "dt", "dd", "ul", "li", "br"}
+)
+_BLOCKED_CLASS_TOKENS = frozenset(
+    {"promo", "badge", "discount", "discounted", "sale", "strike", "strikethrough", "hidden", "invisible"}
+)
+_BLOCKED_CLASSES = frozenset({"line-through", "d-none", "sr-only", "invisible"})
 GRID_MODELS = {"/models/flux-3-image-klein": KLEIN3, "/models/flux-3-image": FLUX3}
 MANIFEST_PATH = (
     Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/bfl.json"
@@ -129,45 +138,161 @@ def _parse_calculator_pricing(html: str) -> dict[str, int]:
     return prices
 
 
-def _quality_regular_price(html: str) -> bool:
-    soup = BeautifulSoup(html, "html.parser")
-    headings = [
-        h for h in soup.select("h3")
-        if (h.a.get_text(" ", strip=True) if h.a else h.get_text(" ", strip=True))
-        == "FLUX 3.1 Image Quality"
-    ]
-    if len(headings) != 1:
-        return False
-    heading = headings[0]
-    article = heading.parent
-    badge_selector = ".pricing-badge, .pricing-badge--promo"
+def _norm_text(raw: str) -> str:
+    return " ".join(raw.split())
+
+
+def _has_blocked_marker(el: Tag) -> bool:
     if (
-        heading.select(badge_selector)
-        or heading.get_text(" ", strip=True) != "FLUX 3.1 Image Quality"
-        or (
-            article is not None
-            and article.name == "article"
-            and len(article.select("h3")) == 1
-            and article.select(badge_selector)
+        el.name not in _ALLOWED_CARD_TAGS
+        or el.has_attr("hidden")
+        or el.has_attr("inert")
+        or str(el.get("aria-hidden", "")).strip().lower() == "true"
+        or any(
+            set(re.split(r"[-_]+", key.lower())) & {"promo", "badge", "discount", "hidden"}
+            for key in el.attrs
         )
     ):
+        return True
+    for raw_cls in el.get("class") or ():
+        cls = str(raw_cls).lower()
+        if (
+            cls in _BLOCKED_CLASSES
+            or cls.endswith((":line-through", ":hidden", ":invisible", ":sr-only"))
+            or set(re.split(r"[:_-]+", cls)) & _BLOCKED_CLASS_TOKENS
+        ):
+            return True
+    # Real SSR cards use Framer Motion opacity:0; block only hidden/struck styles.
+    style = re.sub(r"\s+", "", str(el.get("style") or "")).lower()
+    return any(
+        token in style
+        for token in ("display:none", "visibility:hidden", "visibility:collapse", "line-through")
+    )
+
+
+def _quality_regular_price(html: str) -> bool:
+    soup = BeautifulSoup(html, "html.parser")
+    for tag in soup.find_all(["script", "style"]):
+        tag.decompose()
+    # Ignore calculator dropdown options outside cards (not card titles).
+    for opt in soup.find_all("option"):
+        if (
+            opt.parent is not None
+            and opt.parent.name in {"select", "optgroup"}
+            and opt.find_parent("article") is None
+        ):
+            opt.decompose()
+
+    target = _QUALITY_TITLE.casefold()
+    matches: list[Tag] = []
+    for el in reversed(soup.find_all(True)):
+        own = _norm_text(
+            " ".join(
+                t for t in el.find_all(string=True, recursive=False) if type(t) is NavigableString
+            )
+        )
+        if own.casefold() == target or (
+            not any(el is parent for match in matches for parent in match.parents)
+            and _norm_text(el.get_text(" ", strip=True)).casefold() == target
+        ):
+            matches.append(el)
+            if len(matches) > 1:
+                return False
+    if len(matches) != 1:
         return False
-    grid = heading.find_next_sibling()
-    if grid is None or grid.name != "dl" or grid.select(badge_selector):
+
+    title = matches[0]
+    if title.find(True) is not None or _norm_text(title.get_text(" ", strip=True)) != _QUALITY_TITLE:
         return False
-    cells = [t.find_next_sibling() for t in grid.select("dt") if t.get_text(" ", strip=True) == "1K"]
-    if len(cells) != 1 or cells[0] is None or cells[0].name != "dd":
+    if title.name == "h3":
+        heading = title
+    elif title.name == "a":
+        parent = title.parent
+        if parent is None or parent.find_all(True, recursive=False) != [title]:
+            return False
+        if parent.name == "h3":
+            heading = parent
+        elif (
+            parent.name == "span"
+            and parent.parent is not None
+            and parent.parent.name == "h3"
+            and parent.parent.find_all(True, recursive=False) == [parent]
+        ):
+            heading = parent.parent
+        else:
+            return False
+    else:
         return False
-    cell = cells[0]
-    next_cell = cell.find_next_sibling()
-    if next_cell is not None and next_cell.name == "dd":
+    if _norm_text(heading.get_text(" ", strip=True)) != _QUALITY_TITLE:
         return False
+
+    article = heading.find_parent("article")
+    if article is None or article.find_parent("article") is not None:
+        return False
+    if any(_has_blocked_marker(el) for el in (article, *article.find_all(True))):
+        return False
+    children = article.find_all(True, recursive=False)
     if (
-        cell.select("s, del, strike, .line-through, .pricing-price--promo")
-        or len(cell.select(".pricing-price")) > 1
+        heading.parent is not article
+        or [child.name for child in children] not in (["h3", "dl"], ["h3", "dl", "ul"])
+        or children[0] is not heading
+        or any(
+            type(t) is NavigableString and t.strip()
+            for t in article.find_all(string=True, recursive=False)
+        )
+        or article.find_all(["h1", "h2", "h3", "h4", "h5", "h6"]) != [heading]
+        or article.find_all("dl") != [children[1]]
+        or article.find("article") is not None
+        or any(el is not title for el in article.select(".pricing-model"))
     ):
         return False
-    return re.fullmatch(r"\$0\.03\s*/img", cell.get_text(" ", strip=True)) is not None
+
+    grid = children[1]
+    if grid.find("a") is not None or any(
+        type(t) is NavigableString and t.strip()
+        for t in grid.find_all(string=True, recursive=False)
+    ):
+        return False
+    grid_children = grid.find_all(True, recursive=False)
+    if not grid_children:
+        return False
+    pairs: list[tuple[Tag, Tag]] = []
+    if all(child.name == "div" for child in grid_children):
+        for item in grid_children:
+            if any(
+                type(t) is NavigableString and t.strip()
+                for t in item.find_all(string=True, recursive=False)
+            ):
+                return False
+            parts = item.find_all(True, recursive=False)
+            if len(parts) != 2 or parts[0].name != "dt" or parts[1].name != "dd":
+                return False
+            pairs.append((parts[0], parts[1]))
+    elif len(grid_children) % 2 == 0 and all(
+        grid_children[i].name == "dt" and grid_children[i + 1].name == "dd"
+        for i in range(0, len(grid_children), 2)
+    ):
+        pairs = [(grid_children[i], grid_children[i + 1]) for i in range(0, len(grid_children), 2)]
+    else:
+        return False
+    if (
+        article.find_all("dt") != [dt for dt, _ in pairs]
+        or article.find_all("dd") != [dd for _, dd in pairs]
+    ):
+        return False
+
+    labels = [_norm_text(dt.get_text(" ", strip=True)) for dt, _ in pairs]
+    if len({label.casefold() for label in labels}) != len(labels):
+        return False
+    k1_pairs = [(dt, dd) for (dt, dd), label in zip(pairs, labels, strict=True) if label == "1K"]
+    if len(k1_pairs) != 1:
+        return False
+    label_el, cell = k1_pairs[0]
+    if label_el.find(True) is not None or any(el.name != "span" for el in cell.find_all(True)):
+        return False
+    if sum("pricing-price" in (el.get("class") or ()) for el in (cell, *cell.find_all("span"))) > 1:
+        return False
+    return re.fullmatch(r"\$0\.03\s*/img", _norm_text(cell.get_text(" ", strip=True))) is not None
 
 
 def fetch() -> ProviderPricingResult:
@@ -225,17 +350,54 @@ def fetch() -> ProviderPricingResult:
     )
 
 
+def _existing_flux31_row() -> dict[str, Any] | None:
+    if not MANIFEST_PATH.exists():
+        return None
+    raw = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    rows = raw.get("models") if isinstance(raw, dict) else None
+    if not isinstance(rows, list):
+        return None
+    for row in rows:
+        if isinstance(row, dict) and row.get("id") == FLUX31:
+            return copy.deepcopy(row)
+    return None
+
+
+def _is_unrelated_hold(row: dict[str, Any] | None) -> bool:
+    return (
+        row is not None
+        and row.get("routable") is False
+        and row.get("routable_reason") != UNQUALIFIED_TARIFF
+    )
+
+
 def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
+    existing_flux31 = _existing_flux31_row()
+    unrelated_hold = _is_unrelated_hold(existing_flux31)
+    fresh_api = result.source == "api"
+    hold_flux31 = fresh_api and not unrelated_hold and FLUX31 not in _DISCOVERED_ROWS
+    just_held = (
+        hold_flux31
+        and existing_flux31 is not None
+        and existing_flux31.get("routable") is not False
+    )
+    discovered = (
+        {model_id: row for model_id, row in _DISCOVERED_ROWS.items() if model_id != FLUX31}
+        if unrelated_hold
+        else _DISCOVERED_ROWS
+    )
+
     def _prepare_rows(rows: list[Any]) -> None:
-        if result.source != "api":
-            return
-        # reconcile_manifest_tombstones keeps unknown routable_reason values as
-        # sticky operator holds and preserves existing pricing_valid_until fields.
-        for row in rows:
+        for index, row in enumerate(rows):
             if not isinstance(row, dict) or row.get("id") != FLUX31:
                 continue
-            if row.get("routable") is False and "routable_reason" not in row:
+            if unrelated_hold and existing_flux31 is not None:
+                rows[index] = copy.deepcopy(existing_flux31)
                 continue
+            if not fresh_api:
+                continue
+            # reconcile_manifest_tombstones keeps unknown routable_reason values as
+            # sticky operator holds and preserves existing pricing_valid_until fields.
             row.pop("pricing_valid_until", None)
             if FLUX31 in _DISCOVERED_ROWS and row.get("routable_reason") == UNQUALIFIED_TARIFF:
                 row["routable"] = True
@@ -244,9 +406,44 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
     return write_discovered_chat_manifest(
         result,
         manifest_path=MANIFEST_PATH,
-        discovered_rows=_DISCOVERED_ROWS,
+        discovered_rows=discovered,
         source_url=OPENAPI_URL,
         pricing_source_url=result.fetched_url,
         prepare_rows=_prepare_rows,
-        operator_hold_reasons={FLUX31: UNQUALIFIED_TARIFF} if FLUX31 not in _DISCOVERED_ROWS else {},
+        operator_hold_reasons={FLUX31: UNQUALIFIED_TARIFF} if hold_flux31 else {},
+        confirmed_disabled_ids=frozenset({FLUX31}) if just_held else (),
     )
+
+
+def confirmed_manifest_quarantines(
+    result: ProviderPricingResult, before_rows: list[Any], after_rows: list[Any],
+) -> frozenset[str]:
+    """Confirm FLUX 3.1 only when this fresh refresh just held it as unqualified-tariff."""
+    if (
+        result.source != "api"
+        or result.slug != SLUG
+        or result.fetched_url not in {PRICING_URL, CALCULATOR_URL}
+        or not _DISCOVERED_ROWS
+        or FLUX31 in _DISCOVERED_ROWS
+        or FLUX31 in result.prices
+        or set(result.prices) != set(_DISCOVERED_ROWS)
+    ):
+        return frozenset()
+    before = next(
+        (row for row in before_rows if isinstance(row, dict) and row.get("id") == FLUX31),
+        None,
+    )
+    after = next(
+        (row for row in after_rows if isinstance(row, dict) and row.get("id") == FLUX31),
+        None,
+    )
+    if (
+        before is None
+        or after is None
+        or before.get("routable") is False
+        or after.get("routable") is not False
+        or after.get("routable_reason") != UNQUALIFIED_TARIFF
+        or after.get("upstream_id") != before.get("upstream_id")
+    ):
+        return frozenset()
+    return frozenset({FLUX31})

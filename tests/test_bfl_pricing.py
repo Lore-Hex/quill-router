@@ -8,6 +8,8 @@ from typing import Any
 import httpx
 import pytest
 
+from scripts.pricing import refresh
+from scripts.pricing.base import ModelPrice, ProviderPricingResult
 from scripts.pricing.providers import bfl
 from trusted_router import catalog_ingest
 from trusted_router.catalog_data import ModelEndpoint
@@ -37,29 +39,91 @@ _FLUX31_REGULAR_CARD = (
     '<dl><div><dt>1K</dt><dd><span class="pricing-price"><span>$0.03</span><span>/img</span></span></dd></div>'
     '<div><dt>2K</dt><dd><span class="pricing-price"><span>$0.06</span><span>/img</span></span></dd></div></dl></article>'
 )
+# Trimmed from .tmp/bfl_pricing.html (1K and 2K rows retained, real attributes preserved).
+_REAL_FLUX31_DISCOUNT_CARD = (
+    '<article class="pricing-rule-b flex flex-col gap-4 px-5 py-6" role="listitem" '
+    'style="opacity:0;filter:blur(4px);transform:translateY(20px)">'
+    '<h3><span><a class="pricing-model" href="https://docs.bfl.ai" rel="noopener noreferrer" target="_blank">'
+    "FLUX 3.1 Image Quality</a>"
+    '<span class="pricing-badge mt-2 flex w-fit px-2 py-1 pricing-badge--promo">50% off until 17 Dec</span>'
+    "</span></h3>"
+    '<dl class="flex flex-col gap-2">'
+    '<div class="flex items-baseline justify-between gap-3">'
+    '<dt class="pricing-muted font-mono text-xs tracking-wider uppercase">1K</dt>'
+    '<dd><span class="inline-flex flex-col items-end gap-0.5 md:items-start">'
+    '<s class="pricing-muted text-[13px] tabular-nums">$0.03</s>'
+    '<span class="pricing-price inline-flex flex-wrap items-baseline pricing-price--promo">'
+    '<span class="whitespace-nowrap">$0.015</span><span class="pricing-muted text-[13px]">/img</span>'
+    "</span></span></dd></div>"
+    '<div class="flex items-baseline justify-between gap-3">'
+    '<dt class="pricing-muted font-mono text-xs tracking-wider uppercase">2K</dt>'
+    '<dd><span class="inline-flex flex-col items-end gap-0.5 md:items-start">'
+    '<s class="pricing-muted text-[13px] tabular-nums">$0.06</s>'
+    '<span class="pricing-price inline-flex flex-wrap items-baseline pricing-price--promo">'
+    '<span class="whitespace-nowrap">$0.03</span><span class="pricing-muted text-[13px]">/img</span>'
+    "</span></span></dd></div></dl>"
+    '<ul class="flex flex-col gap-1.5"><li class="flex gap-2 text-sm leading-snug text-black/55">'
+    '<span class="mt-[0.5em] size-1 shrink-0 rounded-full bg-black/30"></span>'
+    "<span><ul><li>Text to image and image editing, best for typography and fine detail</li></ul></span>"
+    "</li></ul></article>"
+)
+_REAL_FLUX31_REGULAR_CARD = (
+    '<article class="pricing-rule-b flex flex-col gap-4 px-5 py-6" role="listitem" '
+    'style="opacity:0;filter:blur(4px);transform:translateY(20px)">'
+    '<h3><span><a class="pricing-model" href="https://docs.bfl.ai" rel="noopener noreferrer" target="_blank">'
+    "FLUX 3.1 Image Quality</a></span></h3>"
+    '<dl class="flex flex-col gap-2">'
+    '<div class="flex items-baseline justify-between gap-3">'
+    '<dt class="pricing-muted font-mono text-xs tracking-wider uppercase">1K</dt>'
+    '<dd><span class="pricing-price inline-flex flex-wrap items-baseline">'
+    '<span class="whitespace-nowrap">$0.03</span><span class="pricing-muted text-[13px]">/img</span>'
+    "</span></dd></div>"
+    '<div class="flex items-baseline justify-between gap-3">'
+    '<dt class="pricing-muted font-mono text-xs tracking-wider uppercase">2K</dt>'
+    '<dd><span class="pricing-price inline-flex flex-wrap items-baseline">'
+    '<span class="whitespace-nowrap">$0.06</span><span class="pricing-muted text-[13px]">/img</span>'
+    "</span></dd></div></dl>"
+    '<ul class="flex flex-col gap-1.5"><li class="flex gap-2 text-sm leading-snug text-black/55">'
+    '<span class="mt-[0.5em] size-1 shrink-0 rounded-full bg-black/30"></span>'
+    "<span><ul><li>Text to image and image editing, best for typography and fine detail</li></ul></span>"
+    "</li></ul></article>"
+)
 
 
 def test_quality_regular_price_is_exact_and_has_no_required_row_deadline() -> None:
     assert not hasattr(bfl, "QUALITY_PROMO_END")
     assert "bfl" not in ROW_ONLY_PRICE_DEADLINES
 
-    plain = "<h3><a>FLUX 3.1 Image Quality</a></h3><dl><dt>1K</dt><dd>$0.03/img</dd></dl>"
+    plain = "<article><h3><a>FLUX 3.1 Image Quality</a></h3><dl><dt>1K</dt><dd>$0.03/img</dd></dl></article>"
     for valid in (
         plain,
         plain.replace("$0.03/img", "$0.03 /img"),
         plain.replace("<a>FLUX 3.1 Image Quality</a>", "FLUX 3.1 Image Quality"),
         _FLUX31_REGULAR_CARD,
+        _REAL_FLUX31_REGULAR_CARD,
         _VIDEO_PROMO_CARD + _FLUX31_REGULAR_CARD,
+        # Inactive SSR tab panel, responsive wrapper, calculator option, scripts, and prose stay allowed.
+        '<script>{"name":"FLUX 3.1 Image Quality"}</script>'
+        "<style>.x{content:'FLUX 3.1 Image Quality'}</style>"
+        f"{_VIDEO_PROMO_CARD}"
+        '<div class="pricing-panel overflow-hidden" hidden="">'
+        '<div class="flex flex-col xl:hidden"><div role="list">'
+        f"{_REAL_FLUX31_REGULAR_CARD}"
+        "</div></div></div>"
+        "<p>Rates for FLUX 3.1 Image Quality apply per image.</p>"
+        '<select><option value="tier:/v1/flux-3.1-image:1">FLUX 3.1 Image Quality</option></select>',
     ):
         assert bfl._quality_regular_price(valid), valid
 
     for invalid in (
         _FLUX31_DISCOUNT_CARD,
+        _REAL_FLUX31_DISCOUNT_CARD,
+        "<h3><a>FLUX 3.1 Image Quality</a></h3><dl><dt>1K</dt><dd>$0.03/img</dd></dl>",
         plain.replace("</h3>", '<span class="pricing-badge--promo">50% off until 17 Dec</span></h3>'),
         plain.replace("</h3>", '<span class="pricing-badge">New</span></h3>'),
         plain.replace("</h3>", '<span class="pricing-badge--promo"></span></h3>'),
         plain.replace("</h3>", "<span>50% off</span></h3>"),
-        f'<article>{plain}<span class="pricing-badge--promo">50% off</span></article>',
+        plain.replace("</article>", '<span class="pricing-badge--promo">50% off</span></article>'),
         plain.replace("</dl>", '<span class="pricing-badge--promo">50% off</span></dl>'),
         plain.replace("$0.03/img", "<s>$0.06</s>$0.03/img"),
         plain.replace("$0.03/img", "<s>$0.03/img</s>"),
@@ -91,6 +155,81 @@ def test_quality_regular_price_is_exact_and_has_no_required_row_deadline() -> No
     assert provider_manifest_row_pricing_deadlines(
         "bfl", {"models": [{"id": bfl.FLUX3}, {"id": bfl.FLUX31, "pricing_valid_until": past.isoformat()}]}
     ) == {bfl.FLUX31: past}
+
+
+@pytest.mark.parametrize(
+    "case_id,samples",
+    [
+        (
+            "dd-promo-or-marker",
+            (
+                '<article><h3><a>FLUX 3.1 Image Quality</a></h3><dl><dt>1K</dt><dd class="pricing-price--promo">$0.03/img</dd></dl></article>',
+                '<article><h3><a>FLUX 3.1 Image Quality</a></h3><dl><dt>1K</dt><dd class="pricing-price pricing-price--promo">$0.03/img</dd></dl></article>',
+                '<article><h3><a>FLUX 3.1 Image Quality</a></h3><dl><dt>1K</dt><dd class="pricing-badge">$0.03/img</dd></dl></article>',
+                '<article><h3><a>FLUX 3.1 Image Quality</a></h3><dl><dt>1K</dt><dd class="line-through">$0.03/img</dd></dl></article>',
+                "<article><h3><a>FLUX 3.1 Image Quality</a></h3><dl><dt>1K</dt><dd hidden>$0.03/img</dd></dl></article>",
+                '<article><h3><a>FLUX 3.1 Image Quality</a></h3><dl><dt>1K</dt><dd aria-hidden="true">$0.03/img</dd></dl></article>',
+                '<article><h3><a>FLUX 3.1 Image Quality</a></h3><dl><dt>1K</dt><dd style="display: none">$0.03/img</dd></dl></article>',
+                '<article><h3><a>FLUX 3.1 Image Quality</a></h3><dl><dt>1K</dt><dd style="visibility:hidden">$0.03/img</dd></dl></article>',
+                _FLUX31_REGULAR_CARD.replace(
+                    '<span class="pricing-price"><span>$0.06</span><span>/img</span></span>',
+                    '<s>$0.06</s><span class="pricing-price pricing-price--promo">$0.03/img</span>',
+                ),
+            ),
+        ),
+        (
+            "wrapped-heading-badge",
+            (
+                "<article><div><h3><a>FLUX 3.1 Image Quality</a></h3><dl><dt>1K</dt><dd>$0.03/img</dd></dl></div>"
+                '<span class="pricing-badge--promo">50% off</span></article>',
+                "<article><header><h3><a>FLUX 3.1 Image Quality</a></h3></header>"
+                '<dl><dt>1K</dt><dd>$0.03/img</dd></dl><span class="pricing-badge--promo">50% off</span></article>',
+            ),
+        ),
+        (
+            "hidden-next-to-other-heading",
+            (
+                "<article hidden><h3><a>FLUX 3.1 Image Quality</a></h3><dl><dt>1K</dt><dd>$0.03/img</dd></dl></article>"
+                '<div><h2>FLUX 3.1 Image Quality</h2><span class="pricing-badge--promo">50% off</span></div>',
+                '<div hidden><article><h3><a>FLUX 3.1 Image Quality</a></h3><dl><dt>1K</dt><dd>$0.03/img</dd></dl></article></div>'
+                '<section><div class="pricing-model">FLUX 3.1 Image Quality</div><dd>$0.015/img</dd></section>',
+                '<div hidden><article><h3><a>FLUX 3.1 Image Quality</a></h3><dl><dt>1K</dt><dd>$0.03/img</dd></dl></article></div>'
+                "<div><h2>FLUX <span>3.1</span> Image Quality</h2></div>",
+                '<div hidden><article><h3><a>FLUX 3.1 Image Quality</a></h3><dl><dt>1K</dt><dd>$0.03/img</dd></dl></article></div>'
+                '<div class="card">FLUX 3.1 Image Quality <span>50% off</span></div>',
+                '<div hidden><article><h3><a>FLUX 3.1 Image Quality</a></h3><dl><dt>1K</dt><dd>$0.03/img</dd></dl></article></div>'
+                "<option>FLUX 3.1 Image Quality</option>",
+                "<article hidden><h3><a>FLUX 3.1 Image Quality</a></h3><dl><dt>1K</dt><dd>$0.03/img</dd></dl></article>",
+                '<article class="hidden"><h3><a>FLUX 3.1 Image Quality</a></h3><dl><dt>1K</dt><dd>$0.03/img</dd></dl></article>',
+                '<article style="display:none"><h3><a>FLUX 3.1 Image Quality</a></h3><dl><dt>1K</dt><dd>$0.03/img</dd></dl></article>',
+                '<article aria-hidden="true"><h3><a>FLUX 3.1 Image Quality</a></h3><dl><dt>1K</dt><dd>$0.03/img</dd></dl></article>',
+            ),
+        ),
+        (
+            "nested-or-extra-grid",
+            (
+                "<article><h3><a>FLUX 3.1 Image Quality</a></h3><dl><dt>1K</dt><dd>$0.03/img</dd></dl>"
+                "<h3><a>Other Model</a></h3><dl><dt>1K</dt><dd>$0.01/img</dd></dl></article>",
+                "<article><h3><a>FLUX 3.1 Image Quality</a></h3><dl><dt>1K</dt><dd>$0.03/img</dd></dl>"
+                "<dl><dt>2K</dt><dd>$0.06/img</dd></dl></article>",
+                "<article><h3><a>FLUX 3.1 Image Quality</a></h3><dl><dt>1K</dt><dd>$0.03/img</dd>"
+                "<dd><dl><dt>2K</dt><dd>$0.06/img</dd></dl></dd></dl></article>",
+                "<article><h3><a>FLUX 3.1 Image Quality</a></h3><dl><div><dt>1K</dt><dd>$0.03/img</dd></div>"
+                "<div><dl><dt>2K</dt><dd>$0.06/img</dd></dl></div></dl></article>",
+                "<article><h3><a>FLUX 3.1 Image Quality</a></h3><dl><dt>1K</dt><dd>$0.03/img</dd></dl>"
+                '<ul><li><a class="pricing-model">FLUX 3 Image</a></li></ul></article>',
+                "<article><h3><a>FLUX 3.1 Image Quality</a></h3><dl><dt>1K</dt><dd>$0.03/img</dd>"
+                "<dt>2K</dt><dd>$0.06/img</dd><dt>2K</dt><dd>$0.04/img</dd></dl></article>",
+                "<article><article><h3><a>FLUX 3.1 Image Quality</a></h3><dl><dt>1K</dt><dd>$0.03/img</dd></dl></article></article>",
+            ),
+        ),
+    ],
+    ids=lambda val: val if isinstance(val, str) else None,
+)
+def test_quality_regular_price_refuses_ambiguous_cards(case_id: str, samples: tuple[str, ...]) -> None:
+    assert case_id
+    for html in samples:
+        assert not bfl._quality_regular_price(html), html
 
 
 def calculator_html(cards: list[dict[str, Any]]) -> str:
@@ -176,10 +315,32 @@ def test_fetch_uses_calculator_when_documentation_price_cells_are_empty(monkeypa
     ] == {"1k": 30_000}
 
 
-def test_flux31_refresh_lifecycle_updates_manifest_and_catalog(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
+def _flux31_row(**overrides: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "display_name": "FLUX 3.1 Image (Quality, 1K)",
+        "title": "flux-3.1-image",
+        "model_type": "image",
+        "input_modalities": ["text"],
+        "output_modalities": ["image"],
+        "endpoints": ["images"],
+        "status": 1,
+        "id": bfl.FLUX31,
+        "upstream_id": "flux-3.1-image",
+        "supported_features": ["image-generation"],
+        "fixed_output_price_microdollars": {"1k": 30_000},
+        "routable": False,
+        "routable_reason": bfl.UNQUALIFIED_TARIFF,
+        "input_token_price_per_m": 0,
+        "output_token_price_per_m": 0,
+        "missing_since": "2026-12-16",
+    }
+    row.update(overrides)
+    return row
+
+
+def _install_bfl_refresh_mocks(
+    monkeypatch: pytest.MonkeyPatch, manifest_path: Path, initial_card: str = _FLUX31_DISCOUNT_CARD,
+) -> list[str]:
     prices = [1.4, 1.5, 3, 7, 5]
     cards = [
         {"apiEndpoint": f"/v1/{upstream}", "firstMpPrice": price}
@@ -195,7 +356,7 @@ def test_flux31_refresh_lifecycle_updates_manifest_and_catalog(
         + klein_price("$0.009/img")
         + klein_price("$0.048/img").replace("flux-3-image-klein", "flux-3-image")
     )
-    active_card = [_FLUX31_DISCOUNT_CARD]
+    active_card = [initial_card]
 
     def fetch_html(url: str) -> str:
         if url == bfl.PRICING_URL:
@@ -216,23 +377,38 @@ def test_flux31_refresh_lifecycle_updates_manifest_and_catalog(
             return httpx.Response(200, json=body, request=httpx.Request("GET", url))
         return httpx.Response(200, json={"credits": 100}, request=httpx.Request("GET", url))
 
-    committed = json.loads(bfl.MANIFEST_PATH.read_text(encoding="utf-8"))
-    committed_flux31 = next(row for row in committed["models"] if row["id"] == bfl.FLUX31)
-    assert committed_flux31["fixed_output_price_microdollars"] == {"1k": 30_000}
-    assert committed_flux31["routable"] is False
-    assert committed_flux31["routable_reason"] == "unqualified-tariff"
-    assert "pricing_valid_until" not in committed_flux31
-
-    past = datetime(2026, 12, 16, tzinfo=UTC)
-    committed_flux31["pricing_valid_until"] = past.isoformat()
-    manifest_path = tmp_path / "bfl.json"
-    manifest_path.write_text(json.dumps(committed, indent=2) + "\n", encoding="utf-8")
-
     monkeypatch.setenv("BFL_API_KEY", "test-only")
     monkeypatch.setattr(bfl, "MANIFEST_PATH", manifest_path)
     monkeypatch.setattr(bfl, "_DISCOVERED_ROWS", {})
     monkeypatch.setattr(bfl, "fetch_html", fetch_html)
     monkeypatch.setattr(httpx.Client, "get", get)
+    return active_card
+
+
+def test_flux31_refresh_lifecycle_updates_manifest_and_catalog(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    committed = json.loads(bfl.MANIFEST_PATH.read_text(encoding="utf-8"))
+    committed_flux31 = next(row for row in committed["models"] if row["id"] == bfl.FLUX31)
+    if committed_flux31.get("routable") is False:
+        assert committed_flux31.get("routable_reason") == bfl.UNQUALIFIED_TARIFF
+    else:
+        assert committed_flux31["routable"] is True
+        assert committed_flux31["fixed_output_price_microdollars"] == {"1k": 30_000}
+        assert "routable_reason" not in committed_flux31
+        assert "missing_since" not in committed_flux31
+    assert "pricing_valid_until" not in committed_flux31
+
+    past = datetime(2026, 12, 16, tzinfo=UTC)
+    starting_flux31 = _flux31_row(pricing_valid_until=past.isoformat())
+    committed["models"] = [
+        starting_flux31 if row["id"] == bfl.FLUX31 else row for row in committed["models"]
+    ]
+    manifest_path = tmp_path / "bfl.json"
+    manifest_path.write_text(json.dumps(committed, indent=2) + "\n", encoding="utf-8")
+
+    active_card = _install_bfl_refresh_mocks(monkeypatch, manifest_path)
     monkeypatch.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", tmp_path)
 
     def read_manifest() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
@@ -331,3 +507,159 @@ def test_flux31_refresh_lifecycle_updates_manifest_and_catalog(
     assert bfl.FLUX31 not in models
     assert f"{bfl.FLUX31}@bfl/prepaid" not in endpoints
     assert_other_bfl_models_work(models, endpoints, provider_deadline)
+
+
+@pytest.mark.parametrize(
+    "hold_fields",
+    [
+        {
+            "routable": False,
+            "routable_reason": "operator-safety-hold",
+            "pricing_valid_until": "2026-12-20T00:00:00+00:00",
+        },
+        {"routable": False, "routable_reason": "provider-canary-failed"},
+        {"routable": False},
+        {"routable": False, "routable_reason": None},
+    ],
+)
+def test_flux31_unrelated_holds_survive_discount_regular_discount_cycle(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    hold_fields: dict[str, Any],
+) -> None:
+    raw = json.loads(bfl.MANIFEST_PATH.read_text(encoding="utf-8"))
+    initial_flux31 = _flux31_row()
+    initial_flux31.pop("routable_reason", None)
+    initial_flux31.pop("missing_since", None)
+    initial_flux31.update(hold_fields)
+    raw["models"] = [initial_flux31 if row["id"] == bfl.FLUX31 else row for row in raw["models"]]
+    manifest_path = tmp_path / "bfl.json"
+    manifest_path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+
+    active_card = _install_bfl_refresh_mocks(monkeypatch, manifest_path)
+    for card in (_FLUX31_DISCOUNT_CARD, _FLUX31_REGULAR_CARD, _FLUX31_DISCOUNT_CARD):
+        active_card[0] = card
+        bfl.write_provider_manifest(bfl.fetch())
+        rows = {row["id"]: row for row in json.loads(manifest_path.read_text(encoding="utf-8"))["models"]}
+        assert rows[bfl.FLUX31] == initial_flux31
+
+
+def test_refresh_allows_flux31_hold_with_two_active_routes_only(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    flux3_row = {
+        "display_name": "FLUX 3 Image",
+        "title": "flux-3-image",
+        "model_type": "image",
+        "input_modalities": ["text"],
+        "output_modalities": ["image"],
+        "endpoints": ["images"],
+        "status": 1,
+        "id": bfl.FLUX3,
+        "upstream_id": "flux-3-image",
+        "supported_features": ["image-generation"],
+        "fixed_output_price_microdollars": {"1k": 48_000},
+        "routable": True,
+        "input_token_price_per_m": 0,
+        "output_token_price_per_m": 0,
+    }
+    flux31_active = _flux31_row(routable=True)
+    flux31_active.pop("routable_reason", None)
+    flux31_active.pop("missing_since", None)
+    manifest_payload = {
+        "provider": bfl.SLUG,
+        "models": [flux3_row, flux31_active],
+        "source": bfl.OPENAPI_URL,
+        "pricing_source": bfl.CALCULATOR_URL,
+        "generated_at": "2026-12-16T15:08:31Z",
+        "price_scale": "microdollars_per_million",
+        "model_count": 2,
+    }
+    manifest_path = tmp_path / "bfl.json"
+    manifest_path.write_text(json.dumps(manifest_payload, indent=2) + "\n", encoding="utf-8")
+
+    _install_bfl_refresh_mocks(monkeypatch, manifest_path, initial_card=_FLUX31_DISCOUNT_CARD)
+    result = bfl.fetch()
+    notes, failures = refresh._write_provider_manifests({bfl.SLUG: result})
+    assert failures == []
+    assert not any("mass-prune" in note for note in notes)
+    rows = {row["id"]: row for row in json.loads(manifest_path.read_text(encoding="utf-8"))["models"]}
+    assert rows[bfl.FLUX31]["routable"] is False
+    assert rows[bfl.FLUX31]["routable_reason"] == bfl.UNQUALIFIED_TARIFF
+    assert rows[bfl.FLUX3]["routable"] is True
+
+    # The hook never excuses another route being disabled or a non-unqualified-tariff reason.
+    before_rows = [flux3_row, flux31_active]
+    after_held = [flux3_row, {**flux31_active, "routable": False, "routable_reason": bfl.UNQUALIFIED_TARIFF}]
+    both_disabled = [
+        {**flux3_row, "routable": False, "routable_reason": "delisted-upstream"},
+        after_held[1],
+    ]
+    assert bfl.confirmed_manifest_quarantines(result, before_rows, both_disabled) == frozenset({bfl.FLUX31})
+    for bad_after in (
+        both_disabled,
+        [flux3_row, {**flux31_active, "routable": False, "routable_reason": "delisted-upstream"}],
+    ):
+        manifest_path.write_text(json.dumps(manifest_payload, indent=2) + "\n", encoding="utf-8")
+        before_bytes = manifest_path.read_bytes()
+
+        def _fake_write(_res: ProviderPricingResult, rows_out: list[dict[str, Any]] = bad_after) -> list[str]:
+            manifest_path.write_text(
+                json.dumps({**manifest_payload, "models": rows_out, "model_count": len(rows_out)}),
+                encoding="utf-8",
+            )
+            return []
+
+        warnings: list[str] = []
+        monkeypatch.setattr("scripts.pricing.base.emit_workflow_warning", warnings.append)
+        monkeypatch.setattr(bfl, "write_provider_manifest", _fake_write)
+        _, bad_failures = refresh._write_provider_manifests({bfl.SLUG: result})
+        assert bad_failures == [(bfl.SLUG, "stage=manifest ValueError category=manifest_invalid")]
+        assert any("mass-prune guard" in warning for warning in warnings)
+        assert manifest_path.read_bytes() == before_bytes
+
+    # Negative evidence checks on confirmed_manifest_quarantines directly.
+    assert bfl.confirmed_manifest_quarantines(
+        ProviderPricingResult(slug=bfl.SLUG, prices=result.prices, source="manifest", fetched_url=bfl.CALCULATOR_URL),
+        before_rows,
+        after_held,
+    ) == frozenset()
+    assert bfl.confirmed_manifest_quarantines(
+        ProviderPricingResult(slug="fal", prices=result.prices, source="api", fetched_url=bfl.CALCULATOR_URL),
+        before_rows,
+        after_held,
+    ) == frozenset()
+    assert bfl.confirmed_manifest_quarantines(
+        ProviderPricingResult(slug=bfl.SLUG, prices=result.prices, source="api", fetched_url="https://example.com"),
+        before_rows,
+        after_held,
+    ) == frozenset()
+    assert bfl.confirmed_manifest_quarantines(result, after_held, after_held) == frozenset()
+    assert bfl.confirmed_manifest_quarantines(result, [flux3_row], after_held) == frozenset()
+    assert bfl.confirmed_manifest_quarantines(result, before_rows, [flux3_row]) == frozenset()
+    assert bfl.confirmed_manifest_quarantines(result, before_rows, before_rows) == frozenset()
+    assert bfl.confirmed_manifest_quarantines(
+        result,
+        before_rows,
+        [flux3_row, {**after_held[1], "upstream_id": "other"}],
+    ) == frozenset()
+    assert bfl.confirmed_manifest_quarantines(
+        result,
+        before_rows,
+        [flux3_row, {**flux31_active, "routable": False, "routable_reason": "operator-safety-hold"}],
+    ) == frozenset()
+    with_flux31 = {**result.prices, bfl.FLUX31: ModelPrice(0, 0)}
+    monkeypatch.setattr(bfl, "_DISCOVERED_ROWS", {**bfl._DISCOVERED_ROWS, bfl.FLUX31: flux31_active})
+    assert bfl.confirmed_manifest_quarantines(
+        ProviderPricingResult(slug=bfl.SLUG, prices=with_flux31, source="api", fetched_url=bfl.CALCULATOR_URL),
+        before_rows,
+        after_held,
+    ) == frozenset()
+    assert bfl.confirmed_manifest_quarantines(result, before_rows, after_held) == frozenset()
+    monkeypatch.setattr(bfl, "_DISCOVERED_ROWS", {})
+    assert bfl.confirmed_manifest_quarantines(
+        ProviderPricingResult(slug=bfl.SLUG, prices={}, source="api", fetched_url=bfl.CALCULATOR_URL),
+        before_rows,
+        after_held,
+    ) == frozenset()
