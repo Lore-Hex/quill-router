@@ -3,7 +3,7 @@
   "provider": "deepinfra",
   "source": "https://api.deepinfra.com/v1/openai/models",
   "generated_at": "2026-12-16T04:00:24Z",
-  "model_count": 157,
+  "model_count": 158,
   "models": [
     {
       "id": "z-ai/glm-5.2",
@@ -4383,6 +4383,30 @@
       "pricing_source": "https://api.deepinfra.com/models/list",
       "input_token_price_per_m": 10000,
       "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "NVIDIA Nemotron 3.5 Decision 8B",
+      "title": "nvidia/nemotron-3.5-decision-8b",
+      "model_type": "decision",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "decision"
+      ],
+      "endpoints": [
+        "decide"
+      ],
+      "status": 1,
+      "id": "nvidia/nemotron-3.5-decision-8b",
+      "upstream_id": "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4",
+      "context_length": 131072,
+      "supported_sampling_parameters": [],
+      "supported_features": [],
+      "input_token_price_per_m": 42000,
+      "output_token_price_per_m": 0,
+      "pricing_valid_until": "2026-12-17T00:00:00+00:00",
+      "pricing_source": "https://api.deepinfra.com/models/list"
     }
   ],
   "price_scale": "microdollars_per_million"
