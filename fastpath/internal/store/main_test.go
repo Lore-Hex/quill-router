@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"cloud.google.com/go/spanner"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
@@ -96,20 +97,26 @@ func underDefaultTxnTimeout(ctx context.Context) bool {
 
 // manualDeadline is a time that comes when the test ends it.
 type manualDeadline struct {
+	t *testing.T
 	// at is when a context under it says it ends.
 	at   time.Time
 	once sync.Once
 	done chan struct{}
 }
 
-func newDeadline() *manualDeadline {
-	return &manualDeadline{at: time.Now().Add(farOff), done: make(chan struct{})}
+func newDeadline(t *testing.T) *manualDeadline {
+	return &manualDeadline{t: t, at: time.Now().Add(farOff), done: make(chan struct{})}
 }
 
 func (d *manualDeadline) end() { d.once.Do(func() { close(d.done) }) }
 
 // expire ends the deadline a call is under, and answers as the call does then.
+// A call under another deadline, or none, fails the test.
 func (d *manualDeadline) expire(ctx context.Context) error {
+	if at, bounded := ctx.Deadline(); !bounded || !at.Equal(d.at) {
+		d.t.Errorf("the call is not under the deadline the test ends")
+		return status.Error(codes.FailedPrecondition, "under another deadline")
+	}
 	d.end()
 	<-ctx.Done()
 	return status.FromContextError(ctx.Err()).Err()

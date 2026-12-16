@@ -847,7 +847,9 @@ func TestLeaseCensusTransactionShape(t *testing.T) {
 		return ""
 	}
 
-	parentCtx := context.WithValue(context.Background(), callersKey{}, true)
+	// The caller's own deadline, as fastpathctl's, is later than any of ours.
+	parentCtx, cancel := context.WithTimeout(context.WithValue(context.Background(), callersKey{}, true), 2*farOff)
+	defer cancel()
 	checkDL := func(label string, e rpcEvent) {
 		t.Helper()
 		if !e.bounded {
@@ -1067,20 +1069,23 @@ func TestLeaseCensusNotFoundPropagatesAndErrorsSanitized(t *testing.T) {
 	})
 
 	t.Run("per_lease_txn_timeout_enforced", func(t *testing.T) {
-		deadline := newDeadline()
+		const timeout = 80 * time.Millisecond // Less than the default, which it replaces.
+		deadline := newDeadline(t)
 		s, rawDB, _ := interceptedStore(t, "centmo", nil, func(ictx context.Context, _ string, msg any) error {
 			if r, ok := msg.(*spannerpb.ReadRequest); ok && r.GetTable() == "tr_gateway_authorization" {
 				return deadline.expire(ictx)
 			}
 			return nil
 		})
-		deadlinesAre(t, map[time.Duration]*manualDeadline{time.Minute: deadline})
+		deadlinesAre(t, map[time.Duration]*manualDeadline{timeout: deadline})
 		seedLeaseState(t, rawDB, ws, lease, "open", nil, nil)
-		_, err := s.LeaseCensus(ctx, LeaseCensusOptions{
+		sctx, cancel := context.WithTimeout(ctx, 2*farOff)
+		defer cancel()
+		_, err := s.LeaseCensus(sctx, LeaseCensusOptions{
 			T:          anchor,
 			Now:        now,
 			Apply:      true,
-			TxnTimeout: time.Minute,
+			TxnTimeout: timeout,
 		})
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("expected DeadlineExceeded, got %v", err)

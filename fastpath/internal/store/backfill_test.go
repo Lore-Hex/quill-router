@@ -1065,7 +1065,9 @@ func TestBackfillLeaseIDsSameTransactionForRetiredLeaseAndIndexUsed(t *testing.T
 	sqlEvs, readEvs, commitEvs, roBegins = nil, nil, nil, nil
 	mu.Unlock()
 
-	parentCtx := context.WithValue(context.Background(), callersKey{}, true)
+	// The caller's own deadline, as fastpathctl's, is later than any of ours.
+	parentCtx, cancel := context.WithTimeout(context.WithValue(context.Background(), callersKey{}, true), 2*farOff)
+	defer cancel()
 
 	res, err := s.BackfillLeaseIDs(parentCtx, LeaseIDBackfillOptions{
 		CheckedAt:    checkedAt,
@@ -1257,21 +1259,24 @@ func TestBackfillLeaseIDsNotFoundPropagatesAndErrorsSanitized(t *testing.T) {
 	})
 
 	t.Run("per_row_txn_timeout_enforced", func(t *testing.T) {
-		deadline := newDeadline()
+		const timeout = 2 * time.Second // Less than the default, which it replaces.
+		deadline := newDeadline(t)
 		s, rawDB, _ := interceptedStore(t, "bftmo", nil, func(ictx context.Context, _ string, msg any) error {
 			if r, ok := msg.(*spannerpb.ReadRequest); ok && r.GetTable() == "tr_lease" {
 				return deadline.expire(ictx)
 			}
 			return nil
 		})
-		deadlinesAre(t, map[time.Duration]*manualDeadline{time.Minute: deadline})
+		deadlinesAre(t, map[time.Duration]*manualDeadline{timeout: deadline})
 		seedLeaseOn(t, rawDB, ws, lease, nil, nil)
 		insertBackfillPair(t, rawDB, "r-1", "a-1", ws, false, false, &exp, &before, before, nil,
 			envelopePayload("a-1", "r-1", ws, "cur|"+ws+"|"+lease))
-		_, err := s.BackfillLeaseIDs(ctx, LeaseIDBackfillOptions{
+		sctx, cancel := context.WithTimeout(ctx, 2*farOff)
+		defer cancel()
+		_, err := s.BackfillLeaseIDs(sctx, LeaseIDBackfillOptions{
 			CheckedAt:    checkedAt,
 			Apply:        true,
-			TxnTimeout:   time.Minute,
+			TxnTimeout:   timeout,
 			OpenEnvelope: testOpener("cur"),
 		})
 		if !errors.Is(err, context.DeadlineExceeded) {
