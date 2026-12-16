@@ -1362,7 +1362,10 @@ def test_model_overview_surfaces_cached_route_evidence(
     for host, speed in (("novita", 52.0), ("minimax", 91.0)):
         row = page.select_one(f"#provider-{host}")
         assert row is not None and float(str(row["data-sort-throughput"])) == speed
-        assert page.select_one(f'#provider-{host}-details a[href="/providers/{host}"]')
+        details = row.find_next_sibling("tr")
+        assert details is not None and details.get("id") == f"provider-{host}-details"
+        assert details.select_one(f'a[href="/providers/{host}"]')
+        assert f"{speed} tokens/s" in details.get_text(" ", strip=True)
     assert 'href="/models/minimax/minimax-m3/performance"' in response.text
     assert 'href="/models/minimax/minimax-m3/uptime"' not in response.text
     assert "n=12" not in response.text
