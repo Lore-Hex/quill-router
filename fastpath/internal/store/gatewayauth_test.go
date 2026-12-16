@@ -747,6 +747,7 @@ const (
 	createSessionMethod    = "/google.spanner.v1.Spanner/CreateSession"
 	beginTransactionMethod = "/google.spanner.v1.Spanner/BeginTransaction"
 	streamingReadMethod    = "/google.spanner.v1.Spanner/StreamingRead"
+	executeStreamingMethod = "/google.spanner.v1.Spanner/ExecuteStreamingSql"
 )
 
 // fault decides, for each call a client makes, what happens: it may
@@ -947,7 +948,7 @@ func TestEachRefusedCommitsOutcome(t *testing.T) {
 				return invoke()
 			}
 			if call > 1 {
-				return deadline.expire(ctx)
+				return deadline.expireInsert(ctx)
 			}
 			return status.Error(code, "refused")
 		})
@@ -1089,13 +1090,17 @@ func TestTheInsertOutlivesTheRequest(t *testing.T) {
 // ends at the read-back's: Unknown after the two deadlines. The read-back
 // after an AlreadyExists that arrives just before the insert's deadline has
 // a deadline of its own, so it still finds our row once the insert's is
-// spent.
+// spent; and a commit that lands with its answer lost past the deadline is
+// read back, so the insert is Landed.
 func TestTheDeadlinesAreTheInsertsOwn(t *testing.T) {
 	ctx := context.Background()
 	// insert runs one insert under two deadlines of its own, with its calls
 	// going through f, and waits for its transaction to end. A read after a
 	// commit is a read-back, which is under its own deadline and no other.
-	type calls struct{ commits, leaseStalls, readBackStalls atomic.Int32 }
+	type calls struct {
+		commits, leaseStalls, readBackStalls atomic.Int32
+		code                                 codes.Code // the insert's
+	}
 	insert := func(t *testing.T, a gwauth.AuthorizationRow, r gwauth.ReservationRow,
 		f func(c *calls, insert, readBack *manualDeadline) fault) (InsertOutcome, *calls) {
 		t.Helper()
@@ -1114,9 +1119,26 @@ func TestTheDeadlinesAreTheInsertsOwn(t *testing.T) {
 			return act(ctx, method, call, invoke)
 		})
 		t.Cleanup(s.WaitLeasedInserts) // Before faultStore's, which closes the client.
-		out, _ := s.InsertLeasedAuthorization(ctx, a, r)
+		out, code := s.InsertLeasedAuthorization(ctx, a, r)
+		c.code = code
 		return out, c
 	}
+
+	t.Run("a commit that lands, its answer lost past the deadline", func(t *testing.T) {
+		a, r := leasedRows("")
+		out, c := insert(t, a, r, func(_ *calls, insert, _ *manualDeadline) fault {
+			return func(ctx context.Context, method string, _ int, invoke func() error) error {
+				if err := invoke(); err != nil || method != commitMethod {
+					return err
+				}
+				return insert.expireInsert(ctx)
+			}
+		})
+		if out != Landed || c.code != codes.DeadlineExceeded || c.commits.Load() != 1 || !landed(t, a) {
+			t.Errorf("%v %v, commits=%d, landed %v; want landed, DeadlineExceeded and one",
+				out, c.code, c.commits.Load(), landed(t, a))
+		}
+	})
 
 	t.Run("a commit and a read-back that never answer", func(t *testing.T) {
 		a, r := leasedRows("")
@@ -1124,7 +1146,7 @@ func TestTheDeadlinesAreTheInsertsOwn(t *testing.T) {
 			return func(ctx context.Context, method string, _ int, invoke func() error) error {
 				switch {
 				case method == commitMethod:
-					return insert.expire(ctx)
+					return insert.expireInsert(ctx)
 				case method == streamingReadMethod && c.commits.Load() > 0:
 					c.readBackStalls.Add(1)
 					return readBack.expire(ctx)
@@ -1145,7 +1167,7 @@ func TestTheDeadlinesAreTheInsertsOwn(t *testing.T) {
 		out, c := insert(t, a, r, func(c *calls, insert, _ *manualDeadline) fault {
 			return func(ctx context.Context, method string, _ int, invoke func() error) error {
 				if method == streamingReadMethod && c.leaseStalls.Add(1) == 1 {
-					return insert.expire(ctx)
+					return insert.expireInsert(ctx)
 				}
 				return invoke()
 			}
@@ -1789,15 +1811,19 @@ func TestASessionAfterTheDeadlineSendsNothing(t *testing.T) {
 // its take can wait behind, so the session worker still runs; then every
 // insert takes the session at once and inserts, and none is left waiting.
 func TestAWarmedSessionNeverWaits(t *testing.T) {
-	var bound time.Duration
-	before := withTimeout
-	withTimeout = func(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
-		bound = d
-		return before(ctx, d)
-	}
-	t.Cleanup(func() { withTimeout = before })
+	// The warm-up's query is the one query here; no bound but the warm-up's
+	// own may cut it short.
+	var warmups, cut atomic.Int32
 	late := newLateSession()
-	s, c := openFaultStore(t, late.fault)
+	s, c := openFaultStore(t, func(ctx context.Context, method string, call int, invoke func() error) error {
+		if method == executeStreamingMethod {
+			warmups.Add(1)
+			if !underOnly(ctx, WarmSessionWait) {
+				cut.Add(1)
+			}
+		}
+		return late.fault(ctx, method, call, invoke)
+	})
 	var madeThen bool
 	var err error
 	warmed := make(chan struct{})
@@ -1816,10 +1842,12 @@ func TestAWarmedSessionNeverWaits(t *testing.T) {
 	if err != nil || !madeThen {
 		t.Fatalf("warmed: %v, session made %v", err, madeThen)
 	}
-	if bound <= 2*30*time.Second {
-		t.Errorf("the warm-up is bounded by %v, within the two creations it can wait behind", bound)
+	if warmups.Load() != 1 || cut.Load() != 0 {
+		t.Errorf("%d warm-up queries, %d not bounded by WarmSessionWait alone", warmups.Load(), cut.Load())
 	}
-	withTimeout = before
+	if WarmSessionWait <= 2*30*time.Second {
+		t.Errorf("the warm-up is bounded by %v, within the two creations it can wait behind", WarmSessionWait)
+	}
 	if !sessionWorkerRuns(c) {
 		t.Error("the session worker is gone")
 	}

@@ -84,15 +84,19 @@ func neverEnds(ctx context.Context, d time.Duration) (context.Context, context.C
 	return context.WithDeadline(context.WithValue(withBound(ctx, d), endKey{}, at), at)
 }
 
-// underDefaultTxnTimeout is whether a call ends by DefaultTxnTimeout and no
-// other bound, on the context its test passed in. The call's own deadline
-// must be that bound's: a context freed of its deadline keeps its values, and
-// the client then gives the call a deadline of its own.
-func underDefaultTxnTimeout(ctx context.Context) bool {
+// underOnly is whether a call ends by one bound, of d, and no other. The
+// call's own deadline must be that bound's: a context freed of its deadline
+// keeps its values, and the client then gives the call a deadline of its own.
+func underOnly(ctx context.Context, d time.Duration) bool {
 	at, bounded := ctx.Deadline()
 	end, _ := ctx.Value(endKey{}).(time.Time)
-	return bounded && at.Equal(end) && ctx.Value(callersKey{}) != nil &&
-		slices.Equal(boundsOf(ctx), []time.Duration{DefaultTxnTimeout})
+	return bounded && at.Equal(end) && slices.Equal(boundsOf(ctx), []time.Duration{d})
+}
+
+// underDefaultTxnTimeout is whether a call ends by DefaultTxnTimeout and no
+// other bound, on the context its test passed in.
+func underDefaultTxnTimeout(ctx context.Context) bool {
+	return ctx.Value(callersKey{}) != nil && underOnly(ctx, DefaultTxnTimeout)
 }
 
 // manualDeadline is a time that comes when the test ends it.
@@ -119,6 +123,19 @@ func (d *manualDeadline) expire(ctx context.Context) error {
 	}
 	d.end()
 	<-ctx.Done()
+	return status.FromContextError(ctx.Err()).Err()
+}
+
+// expireInsert ends an insert's deadline at a call of its transaction, whose
+// context is apart from the deadline's: the insert cancels it when the
+// deadline ends. A minute is the limit for an insert that does not.
+func (d *manualDeadline) expireInsert(ctx context.Context) error {
+	d.end()
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Minute):
+		d.t.Error("the insert's deadline did not end its transaction")
+	}
 	return status.FromContextError(ctx.Err()).Err()
 }
 
