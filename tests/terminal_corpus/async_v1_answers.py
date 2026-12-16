@@ -21,7 +21,6 @@ import ast
 import asyncio
 import base64
 import datetime as dt
-import dis
 import functools
 import hashlib
 import inspect
@@ -34,12 +33,13 @@ import time
 import uuid
 import weakref
 from collections import Counter, OrderedDict
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import MISSING as _DC_MISSING
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
-from types import CodeType, FrameType, MethodType, SimpleNamespace
+from types import CodeType, FrameType, FunctionType, MethodType, SimpleNamespace
 from typing import Any, Generic, Literal, TypeVar
 from unittest.mock import NonCallableMock
 
@@ -55,6 +55,7 @@ from tests.fakes.spanner import (
     FakeCommit,
     FakeSpannerDatabase,
     _FakeBatch,
+    _FakeTransaction,
     make_fake_store,
 )
 from tests.settle_budget_clock import pinned_settle_handler_budgets
@@ -828,6 +829,19 @@ _AUTH_PAYOUT_CONFIG_KEYS: tuple[str, ...] = (
     "user_provided_model_id",
     "user_model_owner_user_id",
 )
+_AUTH_PAYOUT_CONFIG_FIELDS = {
+    f.name: f for f in fields(storage_models.GatewayAuthorization) if f.name in _AUTH_PAYOUT_CONFIG_KEYS
+}
+assert set(_AUTH_PAYOUT_CONFIG_FIELDS) == set(_AUTH_PAYOUT_CONFIG_KEYS)
+
+
+def _auth_payout_config_default(key: str) -> Any:
+    field_def = _AUTH_PAYOUT_CONFIG_FIELDS[key]
+    if field_def.default is not _DC_MISSING:
+        return field_def.default
+    if field_def.default_factory is not _DC_MISSING:
+        return field_def.default_factory()
+    raise AssertionError(f"GatewayAuthorization payout field {key!r} has no default")
 _CREDIT_MOVEMENT_COLS: frozenset[str] = frozenset({
     "account_id", "movement_id", "kind", "amount_microdollars",
     "counterparty_account_id", "custom_model_id", "authorization_id", "created_at",
@@ -1449,6 +1463,12 @@ _OUTBOX_PARK_COLS: frozenset[str] = frozenset({
     "status", "last_error", "next_attempt_at", "lease_owner", "leased_until", "updated_at",
 })
 _OUTBOX_CLAIM_COLS: frozenset[str] = frozenset({"lease_owner", "leased_until", "updated_at"})
+_OUTBOX_ENQUEUE_COLS: frozenset[str] = frozenset({
+    "actual_cost_micro", "selected_endpoint_id", "model_id", "selected_usage_type",
+    "settle_body", "updated_at", "next_attempt_at", "status", "attempts",
+    "last_error", "terminal_at", "snapshot_hash", "payload_hash",
+}) | _AUTO_REFILL_OUTBOX_COLS
+_OUTBOX_REFRESH_COLS: frozenset[str] = _OUTBOX_ENQUEUE_COLS | frozenset({"reservation_id", "settle_origin"})
 _GENERATION_KNOWN_COLS: frozenset[str] = frozenset({
     "generation_id", "workspace_id", "key_hash", "created_at", "terminal_at", "payload",
 })
@@ -2471,9 +2491,12 @@ def _expected_unrelated_payouts(
         if pre_doc is not None:
             for cfg_key in _AUTH_PAYOUT_CONFIG_KEYS:
                 if cfg_key in pre_doc or cfg_key in auth_doc:
-                    assert _strict_same(pre_doc.get(cfg_key), auth_doc.get(cfg_key)), (
+                    default_val = _auth_payout_config_default(cfg_key)
+                    pre_val = pre_doc.get(cfg_key, default_val)
+                    post_val = auth_doc.get(cfg_key, default_val)
+                    assert _strict_same(pre_val, post_val), (
                         *ctx, m_aid, "authorization payout config changed during settle",
-                        cfg_key, pre_doc.get(cfg_key), auth_doc.get(cfg_key),
+                        cfg_key, pre_val, post_val,
                     )
         outcome = auth_doc.get("finalization_outcome")
         is_success = (outcome == "reaped_snapshot") if commit.owner == "reap_finalize" else (outcome != "refunded")
@@ -3199,15 +3222,19 @@ def _verify_outbox_row_transition(
         )
     elif commit.owner in _FINALIZER_OWNERS and post_row.get("status") == "done":
         _assert_only_allowed_row_changes(pre_row, post_row, _OUTBOX_DONE_COLS, context=ctx)
-    elif commit.owner in _HANDLER_ENQUEUE_OWNERS or commit.owner == "outbox_enqueue":
-        _assert_only_allowed_row_changes(
-            pre_row, post_row,
-            frozenset({"actual_cost_micro", "selected_endpoint_id", "model_id", "selected_usage_type",
-                       "settle_body", "updated_at", "next_attempt_at", "status", "attempts",
-                       "last_error", "terminal_at", "snapshot_hash", "payload_hash"})
-            | _AUTO_REFILL_OUTBOX_COLS,
-            context=ctx,
+    elif commit.owner == "outbox_enqueue":
+        assert pre_row.get("status") == "pending" and post_row.get("status") == "pending", (
+            *ctx, "non-pending row refreshed", pre_row.get("status"), post_row.get("status"),
         )
+        pre_leased = pre_row.get("leased_until")
+        post_updated = post_row.get("updated_at")
+        if pre_leased is not None and post_updated is not None:
+            assert _parse_utc_iso(pre_leased, context=(*ctx, "leased_until")) < _parse_utc_iso(
+                post_updated, context=(*ctx, "updated_at"),
+            ), (*ctx, "actively leased row refreshed", pre_leased, post_updated)
+        _assert_only_allowed_row_changes(pre_row, post_row, _OUTBOX_REFRESH_COLS, context=ctx)
+    elif commit.owner in _HANDLER_ENQUEUE_OWNERS:
+        _assert_only_allowed_row_changes(pre_row, post_row, _OUTBOX_ENQUEUE_COLS, context=ctx)
     else:
         raise AssertionError((*ctx, "unexpected owner wrote outbox row"))
     _verify_outbox_row_clocks(commit, post_row, ctx=ctx)
@@ -3724,47 +3751,6 @@ def _unwrap_callable(obj: Any) -> Any:
     return cur
 
 
-def _matches_retry_callback(fn: Any, rolled_back: Any) -> bool:
-    if fn is rolled_back or _unwrap_callable(fn) is _unwrap_callable(rolled_back):
-        return True
-    stack: list[tuple[Any, int]] = [(fn, 0)]
-    seen: set[int] = set()
-    while stack and len(seen) < 64:
-        cur, depth = stack.pop()
-        if cur is rolled_back:
-            return True
-        if cur is None or depth >= 16 or id(cur) in seen:
-            continue
-        seen.add(id(cur))
-        nxt = depth + 1
-        if isinstance(cur, functools.partial):
-            stack.append((cur.func, nxt))
-            for arg in cur.args:
-                stack.append((arg, nxt))
-            for val in cur.keywords.values():
-                stack.append((val, nxt))
-        elif isinstance(cur, MethodType):
-            stack.append((cur.__func__, nxt))
-        elif isinstance(cur, NonCallableMock):
-            if cur._mock_wraps is not None:
-                stack.append((cur._mock_wraps, nxt))
-        else:
-            wrapped = getattr(cur, "__wrapped__", None)
-            if wrapped is not None:
-                stack.append((wrapped, nxt))
-            closure = getattr(cur, "__closure__", None)
-            if isinstance(closure, tuple):
-                for cell in closure:
-                    try:
-                        stack.append((cell.cell_contents, nxt))
-                    except ValueError:
-                        pass
-    return False
-
-
-_CallSpan = tuple[int | None, int | None, int | None, int | None]
-
-
 @functools.lru_cache(maxsize=64)
 def _resolved_filename(filename: str) -> str | None:
     if not filename or (filename.startswith("<") and filename.endswith(">")):
@@ -3776,13 +3762,13 @@ def _resolved_filename(filename: str) -> str | None:
 
 
 @functools.lru_cache(maxsize=16)
-def _file_call_spans(resolved_path: str) -> dict[str, frozenset[_CallSpan]]:
+def _file_call_lines(resolved_path: str) -> dict[str, frozenset[int]]:
     try:
         source = Path(resolved_path).read_text(encoding="utf-8")
         tree = ast.parse(source, filename=resolved_path)
     except (OSError, SyntaxError):
         return {}
-    grouped: dict[str, set[_CallSpan]] = {}
+    grouped: dict[str, set[int]] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             callee = node.func
@@ -3792,69 +3778,182 @@ def _file_call_spans(resolved_path: str) -> dict[str, frozenset[_CallSpan]]:
                 name = callee.attr
             else:
                 continue
-            grouped.setdefault(name, set()).add((node.lineno, node.end_lineno, node.col_offset, node.end_col_offset))
-    return {name: frozenset(spans) for name, spans in grouped.items()}
+            end_line = node.end_lineno if node.end_lineno is not None else node.lineno
+            grouped.setdefault(name, set()).update(range(node.lineno, end_line + 1))
+    return {name: frozenset(lines) for name, lines in grouped.items()}
 
 
-@functools.lru_cache(maxsize=128)
-def _code_positions(code: CodeType) -> tuple[_CallSpan, ...]:
-    return tuple(code.co_positions())
+def _matches_bound_callee(callable_obj: Any, arg0: Any, expected: Any) -> bool:
+    if callable_obj is expected:
+        return True
+    if isinstance(expected, MethodType):
+        if callable_obj is expected.__func__ and arg0 is expected.__self__:
+            return True
+        if (
+            isinstance(callable_obj, MethodType)
+            and callable_obj.__func__ is expected.__func__
+            and callable_obj.__self__ is expected.__self__
+        ):
+            return True
+    return False
 
 
-@functools.lru_cache(maxsize=64)
-def _bytecode_call_targets(code: CodeType) -> dict[int, str | None]:
-    """Map CALL / CALL_FUNCTION_EX (and trailing CACHE) offsets to the loaded callee name."""
-    states: dict[int, list[str | None]] = {}
-    out: dict[int, str | None] = {}
-    stack: list[str | None] = []
-    last_call_name: str | None = None
-    for ins in dis.get_instructions(code, show_caches=True):
-        if ins.opname == "CACHE":
-            if last_call_name is not None:
-                out[ins.offset] = last_call_name
-            continue
-        last_call_name = None
-        if ins.offset in states:
-            stack = list(states[ins.offset])
-        op = ins.opname
-        if op == "CALL":
-            argc = ins.arg or 0
-            fn_idx = len(stack) - argc - 1
-            fn_name = stack[fn_idx] if 0 <= fn_idx < len(stack) else None
-            if fn_name is None and 0 <= fn_idx - 1 < len(stack):
-                fn_name = stack[fn_idx - 1]
-            out[ins.offset] = fn_name
-            last_call_name = fn_name
-        elif op == "CALL_FUNCTION_EX":
-            n_extra = 2 if (ins.arg or 0) & 1 else 1
-            fn_idx = len(stack) - n_extra - 1
-            fn_name = stack[fn_idx] if 0 <= fn_idx < len(stack) else None
-            if fn_name is None and 0 <= fn_idx - 1 < len(stack):
-                fn_name = stack[fn_idx - 1]
-            out[ins.offset] = fn_name
-            last_call_name = fn_name
-        eff = dis.stack_effect(ins.opcode, ins.arg, jump=False)
-        if op.startswith(("POP_JUMP", "JUMP_FORWARD", "FOR_ITER")) and isinstance(ins.argval, int):
-            je = dis.stack_effect(ins.opcode, ins.arg, jump=True)
-            js = stack[: max(0, len(stack) + je)] if je < 0 else stack + [None] * je
-            states.setdefault(ins.argval, js)
-        if eff < 0:
-            del stack[max(0, len(stack) + eff) :]
-        elif eff > 0:
-            if op in ("LOAD_GLOBAL", "LOAD_FAST", "LOAD_FAST_CHECK", "LOAD_DEREF", "LOAD_NAME", "LOAD_CLASSDEREF"):
-                if eff == 2:
-                    stack.extend([None, ins.argval if isinstance(ins.argval, str) else None])
-                else:
-                    stack.append(ins.argval if isinstance(ins.argval, str) else None)
-            elif op == "LOAD_ATTR" and eff == 1:
-                if stack:
-                    stack[-1] = None
-                stack.append(ins.argval if isinstance(ins.argval, str) else None)
-            else:
-                stack.extend([None] * eff)
-        elif op == "LOAD_ATTR" and stack:
-            stack[-1] = ins.argval if isinstance(ins.argval, str) else None
-    return out
+def _matches_frame_target(
+    frame: FrameType, recv_name: str | None, call_name: str, callable_obj: Any, arg0: Any,
+) -> bool:
+    if recv_name is None:
+        expected = frame.f_locals[call_name] if call_name in frame.f_locals else frame.f_globals.get(call_name, _MISSING)
+        return expected is not _MISSING and _matches_bound_callee(callable_obj, arg0, expected)
+    recv = frame.f_locals.get(recv_name, _MISSING)
+    if recv is _MISSING:
+        recv = frame.f_globals.get(recv_name, _MISSING)
+    if recv is _MISSING or recv is None:
+        return False
+    if isinstance(recv, NonCallableMock):
+        inst_dict = getattr(recv, "__dict__", None)
+        if isinstance(inst_dict, dict) and call_name in inst_dict:
+            return _matches_bound_callee(callable_obj, arg0, inst_dict[call_name])
+        child = recv._mock_children.get(call_name, _MISSING)
+        return child is not _MISSING and _matches_bound_callee(callable_obj, arg0, child)
+    cls = type(recv)
+    cls_attr = inspect.getattr_static(cls, call_name, _MISSING)
+    if cls_attr is not _MISSING and (hasattr(type(cls_attr), "__set__") or hasattr(type(cls_attr), "__delete__")):
+        expected = getattr(recv, call_name, _MISSING)
+        return expected is not _MISSING and _matches_bound_callee(callable_obj, arg0, expected)
+    inst_dict = getattr(recv, "__dict__", None)
+    if isinstance(inst_dict, dict) and call_name in inst_dict:
+        return _matches_bound_callee(callable_obj, arg0, inst_dict[call_name])
+    if isinstance(cls_attr, FunctionType):
+        return (callable_obj is cls_attr and arg0 is recv) or (
+            isinstance(callable_obj, MethodType)
+            and callable_obj.__func__ is cls_attr
+            and callable_obj.__self__ is recv
+        )
+    if isinstance(cls_attr, staticmethod):
+        return callable_obj is cls_attr.__func__
+    if isinstance(cls_attr, classmethod):
+        fn_obj = cls_attr.__func__
+        return (callable_obj is fn_obj and arg0 is cls) or (
+            isinstance(callable_obj, MethodType)
+            and callable_obj.__func__ is fn_obj
+            and callable_obj.__self__ is cls
+        )
+    expected = getattr(recv, call_name, _MISSING)
+    return expected is not _MISSING and _matches_bound_callee(callable_obj, arg0, expected)
+
+
+class _CallSiteMonitor:
+    """Track active runtime calls in listed production frames via sys.monitoring."""
+
+    def __init__(
+        self,
+        specs: Mapping[tuple[str | None, str], tuple[tuple[str | None, str], ...]],
+        base_codes: Iterable[CodeType],
+    ) -> None:
+        self._specs = dict(specs)
+        self._names = frozenset(name for _path, name in specs)
+        self._base_codes = tuple(base_codes)
+        self._lock = threading.Lock()
+        self._tls = threading.local()
+        self._refcount = 0
+        self._tool_id: int | None = None
+        self._generation = 0
+        self._tracked: weakref.WeakSet[CodeType] = weakref.WeakSet()
+
+    def _thread_calls(self) -> dict[int, tuple[CodeType, frozenset[str]]]:
+        gen = self._generation
+        if getattr(self._tls, "gen", -1) != gen:
+            self._tls.gen = gen
+            self._tls.calls = {}
+        calls: dict[int, tuple[CodeType, frozenset[str]]] = self._tls.calls
+        return calls
+
+    def _enable_code_locked(self, code: CodeType) -> None:
+        if self._tool_id is None or code in self._tracked:
+            return
+        events = sys.monitoring.events
+        sys.monitoring.set_local_events(
+            self._tool_id, code, events.CALL | events.INSTRUCTION | events.PY_RETURN,
+        )
+        self._tracked.add(code)
+
+    def _on_start(self, code: CodeType, _offset: int) -> Any:
+        if code.co_name in self._names:
+            key = (_resolved_filename(code.co_filename), code.co_name)
+            if key in self._specs:
+                with self._lock:
+                    self._enable_code_locked(code)
+        return sys.monitoring.DISABLE
+
+    def _on_instruction(self, _code: CodeType, _offset: int) -> None:
+        self._thread_calls().pop(id(sys._getframe(1)), None)
+
+    def _on_return(self, _code: CodeType, _offset: int, _retval: Any) -> None:
+        self._thread_calls().pop(id(sys._getframe(1)), None)
+
+    def _on_call(self, code: CodeType, _offset: int, callable_obj: Any, arg0: Any) -> None:
+        frame = sys._getframe(1)
+        targets = self._specs.get((_resolved_filename(code.co_filename), code.co_name))
+        if not targets:
+            self._thread_calls().pop(id(frame), None)
+            return
+        matched = frozenset(
+            call_name
+            for recv_name, call_name in targets
+            if _matches_frame_target(frame, recv_name, call_name, callable_obj, arg0)
+        )
+        calls = self._thread_calls()
+        if matched:
+            calls[id(frame)] = (code, matched)
+        else:
+            calls.pop(id(frame), None)
+
+    def active_calls(self, frame: FrameType) -> frozenset[str] | None:
+        if self._refcount <= 0:
+            return None
+        entry = self._thread_calls().get(id(frame))
+        if entry is None or entry[0] is not frame.f_code:
+            return None
+        return entry[1]
+
+    @contextmanager
+    def acquire(self) -> Iterator[None]:
+        events = sys.monitoring.events
+        with self._lock:
+            if self._refcount == 0:
+                tid = next(
+                    (cand for cand in (3, 4, 2, 5, 1, 0) if sys.monitoring.get_tool(cand) is None),
+                    None,
+                )
+                if tid is None:
+                    raise AssertionError("no free sys.monitoring tool id available for call-site attribution")
+                sys.monitoring.use_tool_id(tid, "async_v1_call_sites")
+                self._tool_id = tid
+                self._generation += 1
+                sys.monitoring.register_callback(tid, events.PY_START, self._on_start)
+                sys.monitoring.register_callback(tid, events.CALL, self._on_call)
+                sys.monitoring.register_callback(tid, events.INSTRUCTION, self._on_instruction)
+                sys.monitoring.register_callback(tid, events.PY_RETURN, self._on_return)
+                for code in self._base_codes:
+                    self._enable_code_locked(code)
+                sys.monitoring.set_events(tid, events.PY_START)
+            self._refcount += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._refcount -= 1
+                if self._refcount == 0 and self._tool_id is not None:
+                    tid = self._tool_id
+                    self._tool_id = None
+                    sys.monitoring.set_events(tid, 0)
+                    for code in tuple(self._tracked):
+                        sys.monitoring.set_local_events(tid, code, 0)
+                    self._tracked.clear()
+                    for ev in (events.PY_START, events.CALL, events.INSTRUCTION, events.PY_RETURN):
+                        sys.monitoring.register_callback(tid, ev, None)
+                    sys.monitoring.free_tool_id(tid)
+                    self._generation += 1
 
 
 def _prod_code_set(base: CodeType, *fns: Any) -> frozenset[CodeType]:
@@ -3869,21 +3968,17 @@ def _prod_code_set(base: CodeType, *fns: Any) -> frozenset[CodeType]:
 
 
 def _is_at_call_site(frame: FrameType, call_name: str, *, base_codes: frozenset[CodeType] | None = None) -> bool:
-    lasti = frame.f_lasti
-    if lasti < 0:
-        return False
     code = frame.f_code
-    if base_codes is not None and code not in base_codes:
-        return _bytecode_call_targets(code).get(lasti) == call_name
-    resolved = _resolved_filename(code.co_filename)
-    if resolved is None:
+    active = _CALL_SITE_MONITOR.active_calls(frame)
+    if active is None or call_name not in active:
         return False
-    spans = _file_call_spans(resolved).get(call_name)
-    if not spans:
-        return False
-    positions = _code_positions(code)
-    idx = lasti // 2
-    return idx < len(positions) and positions[idx] in spans
+    if base_codes is not None and code in base_codes:
+        resolved = _resolved_filename(code.co_filename)
+        if resolved is None:
+            return False
+        lines = _file_call_lines(resolved).get(call_name)
+        return bool(lines and frame.f_lineno in lines)
+    return True
 
 
 assert storage_gcp_authorize.__file__ is not None and fake_spanner.__file__ is not None
@@ -4060,6 +4155,7 @@ class _SlotReleaseInfo:
     slot_id: str
     stored_model_id: str | None
     writes_exact: bool
+    apply_authorization_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -4104,6 +4200,8 @@ def _is_valid_unrelated_slot_release(commit: _ObservedCommit, scope: _TargetScop
     if commit.owner != _USER_MODEL_SLOT_RELEASE_OWNER or sr is None or not sr.writes_exact:
         return False
     if not sr.authorization_id or sr.authorization_id == scope.auth_id:
+        return False
+    if sr.apply_authorization_id != sr.authorization_id:
         return False
     if sr.stored_model_id is None or sr.stored_model_id != sr.model_id:
         return False
@@ -4296,7 +4394,7 @@ class _OutboxCallTracker:
     committed_statuses: list[Any] = field(default_factory=list)
 
 
-@dataclass(frozen=True)
+@dataclass
 class _TxnRunScope:
     independent: bool
     enqueue_active: bool
@@ -4310,6 +4408,15 @@ class _TxnRunScope:
     outbox_call: _OutboxCallTracker | None = None
     is_batch: bool = False
     slot_release: tuple[str, str, str] | None = None
+    slot_release_apply_auth_id: str | None = None
+    retry_deferred: bool = False
+    retry_tokens: frozenset[object] = frozenset()
+    pending_retry: tuple[_RetryInvocation, _ScopedClaim | None, _ScopedClaim | None, _ScopedClaim | None] | None = None
+    pending_enqueue_owner: str | None = None
+    claimed: tuple[_ScopedClaim | None, _ScopedClaim | None, _ScopedClaim | None] = (None, None, None)
+    claimed_retry_info: _RetryInvocation | None = None
+    invoked_txn: Any = None
+    rb_succeeded: bool = False
 
 
 def _active_claim(scope: _LocalScope[_ScopedClaim | None]) -> _ScopedClaim | None:
@@ -4317,14 +4424,14 @@ def _active_claim(scope: _LocalScope[_ScopedClaim | None]) -> _ScopedClaim | Non
     return None if claim is None or claim.consumed else claim
 
 
-_RetryInvocation = tuple[Any, int, int, tuple[type[BaseException], ...]]
+_RetryInvocation = tuple[Any, int, int, tuple[type[BaseException], ...], str | None]
+_RETRY_RB_TOKENS: weakref.WeakKeyDictionary[Any, frozenset[object]] = weakref.WeakKeyDictionary()
 
 
-def _claim_for_run(
-    scope: _LocalScope[_ScopedClaim | None],
+def _claim_object(
+    claim: _ScopedClaim | None,
     retry_info: _RetryInvocation | None,
 ) -> _ScopedClaim | None:
-    claim = scope.get()
     if claim is None:
         return None
     if not claim.consumed:
@@ -4345,6 +4452,13 @@ def _claim_for_run(
         claim.last_retry_attempt = retry_info[1]
         return claim
     return None
+
+
+def _claim_for_run(
+    scope: _LocalScope[_ScopedClaim | None],
+    retry_info: _RetryInvocation | None,
+) -> _ScopedClaim | None:
+    return _claim_object(scope.get(), retry_info)
 
 
 def _release_claim_after_run(
@@ -4686,6 +4800,55 @@ _RETRY_TXN_CODE: CodeType = inspect.unwrap(storage_gcp_io.run_in_transaction_wit
 _ROLLBACK_TXN_CODE: CodeType = _nested_code(storage_gcp_io._rollback_on_api_error, "rolled_back")
 _FAKE_RUN_TXN_CODE: CodeType = inspect.unwrap(FakeSpannerDatabase.run_in_transaction).__code__
 _FAKE_BATCH_ENTER_CODE: CodeType = inspect.unwrap(_FakeBatch.__enter__).__code__
+_CALL_SITE_MONITOR: _CallSiteMonitor = _CallSiteMonitor(
+    {
+        (_resolved_filename(_RETRY_TXN_CODE.co_filename), _RETRY_TXN_CODE.co_name): (
+            ("database", "run_in_transaction"),
+        ),
+        (_resolved_filename(_APPLY_LEASED_CODE.co_filename), _APPLY_LEASED_CODE.co_name): (
+            ("typed_store", "typed_finalize_leased_result"),
+        ),
+        (_resolved_filename(_TYPED_GW_CODE.co_filename), _TYPED_GW_CODE.co_name): (
+            (None, "typed_finalize_atomic"),
+        ),
+        (_resolved_filename(_APPLY_TYPED_CODE.co_filename), _APPLY_TYPED_CODE.co_name): (
+            (None, "_apply_leased"),
+            ("typed_store", "typed_finalize_gateway"),
+        ),
+        (_resolved_filename(_APPLY_FROZEN_CODE.co_filename), _APPLY_FROZEN_CODE.co_name): (
+            (None, "_apply_typed"),
+            (None, "_release_user_model_slot_safely"),
+        ),
+        (_resolved_filename(_FINISH_CODE.co_filename), _FINISH_CODE.co_name): (
+            (None, "apply_frozen_settle"),
+        ),
+        (_resolved_filename(_FINISH_HERE_CODE.co_filename), _FINISH_HERE_CODE.co_name): (
+            (None, "finish"),
+        ),
+        (_resolved_filename(_INNER_HANDLE_CODE.co_filename), _INNER_HANDLE_CODE.co_name): (
+            (None, "finish_here"),
+            (None, "enqueue"),
+        ),
+        (_resolved_filename(_ENQUEUE_OUTCOME_CODE.co_filename), _ENQUEUE_OUTCOME_CODE.co_name): (
+            (None, "enqueue"),
+        ),
+        (_resolved_filename(_HANDLE_CODE.co_filename), _HANDLE_CODE.co_name): (
+            (None, "_handle"),
+        ),
+    },
+    (
+        _RETRY_TXN_CODE,
+        _APPLY_LEASED_CODE,
+        _TYPED_GW_CODE,
+        _APPLY_TYPED_CODE,
+        _APPLY_FROZEN_CODE,
+        _FINISH_CODE,
+        _FINISH_HERE_CODE,
+        _INNER_HANDLE_CODE,
+        _ENQUEUE_OUTCOME_CODE,
+        _HANDLE_CODE,
+    ),
+)
 
 
 @contextmanager
@@ -4707,6 +4870,8 @@ def _observe_money_bookings(
     orig_leased_finalize = SpannerStore.typed_finalize_leased_result
     orig_leased_shard_count = SpannerStore._leased_key_usage_shard_count
     orig_reap_finalize = storage_gcp_authorize._finalize_reaped_reservation_atomic
+    orig_apply_frozen = settle_outbox_apply.apply_frozen_settle
+    orig_drain_apply_frozen = settle_outbox_drain.apply_frozen_settle
     orig_apply_typed = settle_outbox_apply._apply_typed
     orig_release_credit = storage_gcp_counter_dml.release_credit
     orig_mark = SpannerSettleOutbox.mark
@@ -4721,6 +4886,8 @@ def _observe_money_bookings(
     orig_handler_enqueue = handler.enqueue
     orig_release_slot = SpannerUserProvidedModels.release_slot
     orig_release_slot_safely = settle_outbox_apply._release_user_model_slot_safely
+    orig_rollback_on_api_error = storage_gcp_io._rollback_on_api_error
+    orig_retry_txn = storage_gcp_io.run_in_transaction_with_retry
     observing_commits = target_db is not None and hasattr(target_db, "observe_commits")
     # Thread-local paired with _TLS_TOKENS so neither copied-context child threads
     # nor same-thread empty Context().run() calls can inherit active operation state.
@@ -4752,9 +4919,66 @@ def _observe_money_bookings(
     txn_mark_iso: weakref.WeakKeyDictionary[Any, tuple[str, str]] = weakref.WeakKeyDictionary()
     run_scopes: dict[object, _TxnRunScope] = {}
 
-    def _find_retry_invocation(caller_frame: FrameType | None, fn: Any) -> _RetryInvocation | None:
-        if fn is None or target_db is None:
+    @functools.wraps(orig_rollback_on_api_error)
+    def _wrapped_rollback_on_api_error(func: Any) -> Any:
+        rb = orig_rollback_on_api_error(func)
+        rb_token = object()
+        try:
+            prev_tokens = _RETRY_RB_TOKENS.get(rb, frozenset())
+        except TypeError:
+            prev_tokens = frozenset()
+
+        @functools.wraps(rb)
+        def _tracked_rb(transaction: Any, *args: Any, **kwargs: Any) -> Any:
+            raw_txn = _unwrap_callable(transaction)
+            cur_run_id = _get_tls("run_id")
+            activated_scope: _TxnRunScope | None = None
+            set_owner = False
+            if (
+                target_db is not None
+                and cur_run_id is not None
+                and isinstance(raw_txn, _FakeTransaction)
+                and raw_txn.db is target_db
+                and raw_txn.run_id is cur_run_id
+            ):
+                with lock:
+                    cur_scope = run_scopes.get(cur_run_id)
+                    if cur_scope is not None and rb_token in cur_scope.retry_tokens:
+                        activated_scope = cur_scope
+                        if cur_scope.pending_retry is not None:
+                            r_info, p_ind, p_enq, p_sr = cur_scope.pending_retry
+                            cur_scope.pending_retry = None
+                            c_ind = _claim_object(p_ind, r_info)
+                            c_enq = _claim_object(p_enq, r_info)
+                            c_sr = _claim_object(p_sr, r_info)
+                            cur_scope.claimed = (c_ind, c_enq, c_sr)
+                            cur_scope.claimed_retry_info = r_info
+                            cur_scope.independent = c_ind is not None
+                            cur_scope.enqueue_active = c_enq is not None
+                        cur_scope.invoked_txn = raw_txn
+                        cur_scope.rb_succeeded = False
+                        if cur_scope.enqueue_active and cur_scope.pending_enqueue_owner is not None and raw_txn.owner is None:
+                            raw_txn.owner = cur_scope.pending_enqueue_owner
+                            set_owner = True
+            try:
+                result = rb(transaction, *args, **kwargs)
+            except BaseException:
+                if set_owner:
+                    raw_txn.owner = None
+                raise
+            if activated_scope is not None:
+                with lock:
+                    if activated_scope.invoked_txn is raw_txn:
+                        activated_scope.rb_succeeded = True
+            return result
+
+        _RETRY_RB_TOKENS[_tracked_rb] = prev_tokens | {rb_token}
+        return _tracked_rb
+
+    def _find_retry_invocation(caller_frame: FrameType | None) -> _RetryInvocation | None:
+        if target_db is None:
             return None
+        retry_codes = _prod_code_set(_RETRY_TXN_CODE, orig_retry_txn, storage_gcp_io.run_in_transaction_with_retry)
         frame = caller_frame
         seen_run = 0
         while frame is not None:
@@ -4767,26 +4991,26 @@ def _observe_money_bookings(
                 return None
             elif seen_run == 1 and code is _ROLLBACK_TXN_CODE:
                 return None
-            elif seen_run >= 1 and code is _RETRY_TXN_CODE:
-                if not _is_at_call_site(frame, "run_in_transaction"):
+            elif seen_run >= 1 and code in retry_codes:
+                if not _is_at_call_site(frame, "run_in_transaction", base_codes=frozenset({_RETRY_TXN_CODE})):
                     return None
                 retry_db = frame.f_locals.get("database")
                 rolled_back = frame.f_locals.get("rolled_back_func")
                 if (
                     (retry_db is target_db or _unwrap_callable(retry_db) is target_db)
                     and rolled_back is not None
-                    and _matches_retry_callback(fn, rolled_back)
                 ):
                     attempt = frame.f_locals.get("attempt")
                     attempts = frame.f_locals.get("attempts")
                     retryable = frame.f_locals.get("retryable_errors")
+                    retry_tag = frame.f_locals.get("transaction_tag")
                     if (
                         type(attempt) is int
                         and type(attempts) is int
                         and isinstance(retryable, tuple)
                         and all(isinstance(err_t, type) and issubclass(err_t, BaseException) for err_t in retryable)
                     ):
-                        return (rolled_back, attempt, attempts, retryable)
+                        return (rolled_back, attempt, attempts, retryable, retry_tag if type(retry_tag) is str else None)
                 return None
             frame = frame.f_back
         return None
@@ -4800,10 +5024,6 @@ def _observe_money_bookings(
             and target_db.capture_phase_depth() > 1
         )
         if in_nested_capture:
-            retry_info = None
-            ind_claim = None
-            enq_claim = None
-            sr_claim = None
             scope_obj = _TxnRunScope(
                 independent=False,
                 enqueue_active=False,
@@ -4819,24 +5039,65 @@ def _observe_money_bookings(
                 slot_release=None,
             )
         else:
-            retry_info = None if is_batch else _find_retry_invocation(sys._getframe(1), _fn)
-            ind_claim = _claim_for_run(_INDEPENDENT_TXN, retry_info)
-            enq_claim = _claim_for_run(_ENQUEUE_SCOPE, retry_info)
-            sr_claim = _claim_for_run(_SLOT_RELEASE_SCOPE, retry_info)
-            scope_obj = _TxnRunScope(
-                independent=ind_claim is not None,
-                enqueue_active=enq_claim is not None,
-                explicit_actor=_BOOKING_ACTOR.get(),
-                in_request_handler=_REQUEST_HANDLER.get(),
-                booking_call=_get_tls("booking_call"),
-                mark_iso=_get_tls("mark_iso"),
-                outbox_op_iso=_get_tls("outbox_op_iso"),
-                claim_args=_get_tls("claim_args"),
-                active_op=_get_tls("active_op"),
-                outbox_call=_get_tls("outbox_call"),
-                is_batch=is_batch,
-                slot_release=sr_claim.payload if (sr_claim is not None and is_batch) else None,
-            )
+            retry_info = None if (is_batch or _fn is None) else _find_retry_invocation(sys._getframe(1))
+            p_ind = _INDEPENDENT_TXN.get()
+            p_enq = _ENQUEUE_SCOPE.get()
+            p_sr = _SLOT_RELEASE_SCOPE.get()
+            apply_auth_entry = _get_tls("apply_frozen_auth")
+            if retry_info is not None and (p_ind is not None or p_enq is not None or p_sr is not None):
+                try:
+                    r_tokens = _RETRY_RB_TOKENS.get(retry_info[0], frozenset())
+                except TypeError:
+                    r_tokens = frozenset()
+                rb_code = getattr(_unwrap_callable(retry_info[0]), "__code__", None)
+                retry_tag = retry_info[4]
+                pending_enq_owner = (
+                    (retry_tag or "async_settle_enqueue")
+                    if (rb_code is _ENQUEUE_TXN_CODE or retry_tag in _HANDLER_ENQUEUE_TAGS)
+                    else None
+                )
+                scope_obj = _TxnRunScope(
+                    independent=False,
+                    enqueue_active=False,
+                    explicit_actor=_BOOKING_ACTOR.get(),
+                    in_request_handler=_REQUEST_HANDLER.get(),
+                    booking_call=_get_tls("booking_call"),
+                    mark_iso=_get_tls("mark_iso"),
+                    outbox_op_iso=_get_tls("outbox_op_iso"),
+                    claim_args=_get_tls("claim_args"),
+                    active_op=_get_tls("active_op"),
+                    outbox_call=_get_tls("outbox_call"),
+                    is_batch=is_batch,
+                    slot_release=None,
+                    retry_deferred=True,
+                    retry_tokens=r_tokens,
+                    pending_retry=(retry_info, p_ind, p_enq, p_sr),
+                    pending_enqueue_owner=pending_enq_owner,
+                )
+            else:
+                ind_claim = _claim_object(p_ind, None)
+                enq_claim = _claim_object(p_enq, None)
+                sr_claim = _claim_object(p_sr, None)
+                scope_obj = _TxnRunScope(
+                    independent=ind_claim is not None,
+                    enqueue_active=enq_claim is not None,
+                    explicit_actor=_BOOKING_ACTOR.get(),
+                    in_request_handler=_REQUEST_HANDLER.get(),
+                    booking_call=_get_tls("booking_call"),
+                    mark_iso=_get_tls("mark_iso"),
+                    outbox_op_iso=_get_tls("outbox_op_iso"),
+                    claim_args=_get_tls("claim_args"),
+                    active_op=_get_tls("active_op"),
+                    outbox_call=_get_tls("outbox_call"),
+                    is_batch=is_batch,
+                    slot_release=sr_claim.payload if (sr_claim is not None and is_batch) else None,
+                    slot_release_apply_auth_id=(
+                        apply_auth_entry[0]
+                        if (sr_claim is not None and is_batch and apply_auth_entry is not None)
+                        else None
+                    ),
+                    claimed=(ind_claim, enq_claim, sr_claim),
+                )
         with lock:
             run_scopes[run_id] = scope_obj
         exc_caught: BaseException | None = None
@@ -4850,20 +5111,27 @@ def _observe_money_bookings(
                 _tls_attr("active_op", None),
                 _tls_attr("outbox_call", None),
                 _tls_attr("frozen_payout_input", None),
+                _tls_attr("apply_frozen_auth", None),
                 _tls_attr("slot_release_auth", None),
+                _INDEPENDENT_TXN.bind(None),
+                _ENQUEUE_SCOPE.bind(None),
+                _SLOT_RELEASE_SCOPE.bind(None),
             ):
                 yield
         except BaseException as exc:
             exc_caught = exc
             raise
         finally:
-            _release_claim_after_run(ind_claim, retry_info, exc_caught)
-            _release_claim_after_run(enq_claim, retry_info, exc_caught)
-            _release_claim_after_run(sr_claim, retry_info, exc_caught)
             with lock:
-                run_scopes.pop(run_id, None)
+                done_scope = run_scopes.pop(run_id, None)
+            if done_scope is not None:
+                c_ind, c_enq, c_sr = done_scope.claimed
+                c_retry = done_scope.claimed_retry_info
+                _release_claim_after_run(c_ind, c_retry, exc_caught)
+                _release_claim_after_run(c_enq, c_retry, exc_caught)
+                _release_claim_after_run(c_sr, c_retry, exc_caught)
 
-    def _guard_apply(fn: Callable[..., Any]) -> Callable[..., Any]:
+    def _guard_apply(fn: Callable[..., Any], *, is_apply_frozen: bool = False) -> Callable[..., Any]:
         is_typed = fn is orig_apply_typed
 
         @functools.wraps(fn)
@@ -4897,7 +5165,12 @@ def _observe_money_bookings(
                 if is_typed
                 else nullcontext()
             )
-            with fpi_ctx, typed_ctx:
+            apply_auth_ctx: Any = (
+                _tls_attr("apply_frozen_auth", (row_aid, [False]) if (type(row_aid) is str and row_aid) else None)
+                if is_apply_frozen
+                else _tls_attr("apply_frozen_auth", None)
+            )
+            with fpi_ctx, typed_ctx, apply_auth_ctx:
                 return fn(row, *args, **kwargs)
 
         return _wrapped
@@ -5432,11 +5705,36 @@ def _observe_money_bookings(
     def _wrapped_release_slot_safely(auth: Any) -> None:
         auth_id = getattr(auth, "id", None)
         model_id = getattr(auth, "user_provided_model_id", None)
-        bound = (
-            (auth_id, normalize_user_provided_model_id(model_id))
-            if (type(auth_id) is str and auth_id and type(model_id) is str and model_id.strip())
-            else None
-        )
+        bound: tuple[str, str, list[bool]] | None = None
+        if (
+            _BOOKING_ACTOR.get() == "worker"
+            and type(auth_id) is str
+            and auth_id
+            and type(model_id) is str
+            and model_id.strip()
+        ):
+            apply_entry = _get_tls("apply_frozen_auth")
+            if apply_entry is not None and not apply_entry[1][0] and apply_entry[0] == auth_id:
+                apply_codes = _prod_code_set(
+                    _APPLY_FROZEN_CODE,
+                    orig_apply_frozen,
+                    orig_drain_apply_frozen,
+                    settle_outbox_apply.apply_frozen_settle,
+                    settle_outbox_drain.apply_frozen_settle,
+                )
+                caller = _find_direct_caller(
+                    sys._getframe(1),
+                    allowed_codes=apply_codes,
+                    call_name="_release_user_model_slot_safely",
+                    base_codes=frozenset({_APPLY_FROZEN_CODE}),
+                )
+                if (
+                    caller is not None
+                    and getattr(caller.f_locals.get("row"), "authorization_id", None) == auth_id
+                    and caller.f_locals.get("auth") is auth
+                ):
+                    apply_entry[1][0] = True
+                    bound = (auth_id, normalize_user_provided_model_id(model_id), [False])
         with _tls_attr("slot_release_auth", bound):
             orig_release_slot_safely(auth)
 
@@ -5452,10 +5750,13 @@ def _observe_money_bookings(
             and authorization_id
         ):
             norm_model = normalize_user_provided_model_id(model_id)
-            if _get_tls("slot_release_auth") == (authorization_id, norm_model):
-                claim = _ScopedClaim(
-                    payload=(authorization_id, norm_model, _user_model_slot_id(norm_model, authorization_id)),
-                )
+            sr_entry = _get_tls("slot_release_auth")
+            if sr_entry is not None and not sr_entry[2][0]:
+                sr_entry[2][0] = True
+                if sr_entry[0] == authorization_id and sr_entry[1] == norm_model:
+                    claim = _ScopedClaim(
+                        payload=(authorization_id, norm_model, _user_model_slot_id(norm_model, authorization_id)),
+                    )
         with _SLOT_RELEASE_SCOPE.bind(claim):
             orig_release_slot(self, model_id, authorization_id)
 
@@ -5508,6 +5809,13 @@ def _observe_money_bookings(
                 rc_calls = tuple(txn_rc_calls.pop(event.txn, ()))
                 tx_iso = txn_mark_iso.pop(event.txn, None)
                 run_scope = run_scopes.get(run_id) if run_id is not None else None
+                retry_blocked = bool(
+                    run_scope is not None
+                    and run_scope.retry_deferred
+                    and not (run_scope.rb_succeeded and event.txn is run_scope.invoked_txn)
+                )
+                is_independent = bool(run_scope is not None and run_scope.independent and not retry_blocked)
+                pending_enq_owner = run_scope.pending_enqueue_owner if run_scope is not None else None
                 if run_scope is not None and event.writes and run_scope.outbox_call is not None:
                     sf = run_scope.outbox_call.status_field
                     for w_op in event.writes:
@@ -5594,6 +5902,8 @@ def _observe_money_bookings(
             pre = event.pre_state
             post = event.post_state
             resolved_owner = event.owner
+            if retry_blocked and pending_enq_owner is not None and resolved_owner == pending_enq_owner:
+                resolved_owner = None
             slot_release_info: _SlotReleaseInfo | None = None
             if (
                 resolved_owner is None
@@ -5634,6 +5944,7 @@ def _observe_money_bookings(
                         len(event.writes) == 1
                         and event.writes[0] == ("delete", "tr_entities", _USER_MODEL_SLOT_KIND, sr_slot_id)
                     ),
+                    apply_authorization_id=run_scope.slot_release_apply_auth_id,
                 )
             existing_auths = getattr(target_db, "gateway_authorizations", {}) if target_db is not None else {}
             transitions, unsettled_rows = _extract_settlement_transitions(
@@ -5707,7 +6018,6 @@ def _observe_money_bookings(
             else:
                 op_kind, op_now, fixed_win, open_start, clock_fn = op_info
                 op_win = (open_start, clock_fn()) if (open_start is not None and clock_fn is not None) else fixed_win
-            is_independent = bool(run_scope is not None and run_scope.independent)
             if booking_ctx is not None:
                 call_actor = booking_ctx.actor if booking_ctx.actor is not None else ("independent" if is_independent else None)
             elif is_independent:
@@ -6082,11 +6392,13 @@ def _observe_money_bookings(
         (MemoryHandoff, "_run"),
     )
     apply_points = (
-        (settle_outbox_apply, "apply_frozen_settle"),
-        (settle_outbox_drain, "apply_frozen_settle"),
-        (settle_outbox_apply, "_apply_typed"),
+        (settle_outbox_apply, "apply_frozen_settle", True),
+        (settle_outbox_drain, "apply_frozen_settle", True),
+        (settle_outbox_apply, "_apply_typed", False),
     )
     with ExitStack() as stack:
+        stack.enter_context(_CALL_SITE_MONITOR.acquire())
+        stack.enter_context(_patch_attr(storage_gcp_io, "_rollback_on_api_error", _wrapped_rollback_on_api_error))
         stack.enter_context(_patch_attr(storage_gcp_authorize, "typed_finalize_atomic", _wrapped_typed_finalize))
         stack.enter_context(_patch_attr(storage_gcp_authorize, "settle_atomic", _wrapped_settle_atomic))
         stack.enter_context(_patch_attr(SpannerStore, "typed_finalize_leased_result", _wrapped_leased_finalize))
@@ -6120,8 +6432,8 @@ def _observe_money_bookings(
         if observing_commits:
             capture_cb, observe_cb = _make_commit_hooks(commits)
             stack.enter_context(target_db.observe_commits(observe_cb, capture=capture_cb))
-        for owner, attr in apply_points:
-            stack.enter_context(_patch_attr(owner, attr, _guard_apply(getattr(owner, attr))))
+        for owner, attr, is_apply_frozen in apply_points:
+            stack.enter_context(_patch_attr(owner, attr, _guard_apply(getattr(owner, attr), is_apply_frozen=is_apply_frozen)))
         for owner, attr in entry_points:
             orig = getattr(owner, attr)
             if owner is settle_outbox_drain and attr in ("housekeeping", "drain_settle_outbox"):

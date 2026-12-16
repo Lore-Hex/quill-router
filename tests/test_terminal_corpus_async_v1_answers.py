@@ -6336,14 +6336,15 @@ def test_payout_validator_enforces_exact_expected_set(monkeypatch: pytest.Monkey
         )
 
     base_doc = {"id": other_aid, "workspace_id": "ws-1", "key_hash": "key-1", "settled": True, "finalized_cost_microdollars": 800_000, "finalization_outcome": "settled"}
-    for label, bad_c in (
-        ("um_missing_auth_fields", _mk_commit("custom_model_payout", "typed_finalize", base_doc, cm_id="tr-user-model/x")),
-        ("um_missing_owner", _mk_commit("custom_model_payout", "typed_finalize", {**base_doc, "user_provided_model_id": "tr-user-model/x"}, cm_id="tr-user-model/x")),
-        ("refund_with_app_payout", _mk_commit("app_markup_payout", "typed_finalize", {**base_doc, "finalization_outcome": "refunded", "app_id": "app-1", "app_owner_user_id": "owner-1", "app_markup_basis_points": 500}, amount=26_666)),
-        ("reap_refund_with_app_payout", _mk_commit("app_markup_payout", "reap_finalize", {**base_doc, "finalization_outcome": "refunded", "app_id": "app-1", "app_owner_user_id": "owner-1", "app_markup_basis_points": 500}, amount=26_666)),
-        ("forged_auth_post_bps", _mk_commit("app_markup_payout", "typed_finalize", {**base_doc, "app_id": "app-1", "app_owner_user_id": "owner-1", "app_markup_basis_points": 500}, pre_auth_doc={**base_doc, "settled": False, "app_markup_basis_points": 0}, amount=26_666)),
+    for label, bad_c, match_re in (
+        ("um_missing_auth_fields", _mk_commit("custom_model_payout", "typed_finalize", base_doc, cm_id="tr-user-model/x"), "missing user model owner"),
+        ("um_missing_owner", _mk_commit("custom_model_payout", "typed_finalize", {**base_doc, "user_provided_model_id": "tr-user-model/x"}, cm_id="tr-user-model/x"), "missing user model owner"),
+        ("refund_with_app_payout", _mk_commit("app_markup_payout", "typed_finalize", {**base_doc, "finalization_outcome": "refunded", "app_id": "app-1", "app_owner_user_id": "owner-1", "app_markup_basis_points": 500}, amount=26_666), "payout movements do not match expected set"),
+        ("reap_refund_with_app_payout", _mk_commit("app_markup_payout", "reap_finalize", {**base_doc, "finalization_outcome": "refunded", "app_id": "app-1", "app_owner_user_id": "owner-1", "app_markup_basis_points": 500}, amount=26_666), "payout movements do not match expected set"),
+        ("forged_auth_post_bps", _mk_commit("app_markup_payout", "typed_finalize", {**base_doc, "app_id": "app-1", "app_owner_user_id": "owner-1", "app_markup_basis_points": 500}, pre_auth_doc={**base_doc, "settled": False, "app_id": "app-1", "app_owner_user_id": "owner-1", "app_markup_basis_points": 0}, amount=26_666), "authorization payout config changed during settle.*app_markup_basis_points"),
+        ("forged_auth_post_bps_from_omitted", _mk_commit("app_markup_payout", "typed_finalize", {**base_doc, "app_id": "app-1", "app_owner_user_id": "owner-1", "app_markup_basis_points": 500}, pre_auth_doc={**base_doc, "settled": False, "app_id": "app-1", "app_owner_user_id": "owner-1"}, amount=26_666), "authorization payout config changed during settle.*app_markup_basis_points"),
     ):
-        with pytest.raises(AssertionError):
+        with pytest.raises(AssertionError, match=match_re):
             async_v1_answers._verify_commit_scope([bad_c], scope=scope, case_id=f"r28_s2_{label}", commit_before=t0, commit_after=t0)
 
 
@@ -7334,17 +7335,25 @@ def test_lease_claim_and_non_deferring_ops_cannot_clear_retention(monkeypatch: p
             )
 
     # outbox_enqueue (insert and refresh) clears its referenced foreign reservation; handler enqueue rejects settled reservation clear.
-    for pre_enq in ({}, {("a2", "settle"): {**pending_row, "reservation_id": "r-old"}}):
+    enq_post = {**pending_row, "settle_origin": "typed"}
+    for pre_enq in (
+        {},
+        {("a2", "settle"): {**pending_row, "reservation_id": "r-old", "settle_origin": "legacy"}},
+    ):
+        enq_commit = async_v1_answers._ObservedCommit(
+            seq=1, owner="outbox_enqueue", call_actor="worker",
+            outbox_written=frozenset({("a2", "settle")}),
+            outbox_pre=pre_enq, outbox_post={("a2", "settle"): dict(enq_post)},
+            res_written=frozenset({"r2"}),
+            res_changes={"r2": (prior_iso, None, True, False)},
+        )
         async_v1_answers._verify_retention_timestamps(
             empty_db, auth_id="a1", res_id="r1", commit_before=t0, commit_after=t0,
-            case_id="r29_s1_enq_ok", scope=scope,
-            commits=[async_v1_answers._ObservedCommit(
-                seq=1, owner="outbox_enqueue", call_actor="worker",
-                outbox_written=frozenset({("a2", "settle")}),
-                outbox_pre=pre_enq, outbox_post={("a2", "settle"): dict(pending_row)},
-                res_written=frozenset({"r2"}),
-                res_changes={"r2": (prior_iso, None, True, False)},
-            )],
+            case_id="r29_s1_enq_ok", scope=scope, commits=[enq_commit],
+        )
+        async_v1_answers._verify_outbox_transitions(
+            [enq_commit], auth_id="a1", res_id="r1", kind="settle",
+            extracted_outbox=None, case_id="r29_s1_enq_ok", scope=scope,
         )
     with pytest.raises(AssertionError, match="preexisting terminal_at cleared"):
         async_v1_answers._verify_retention_timestamps(
@@ -8315,3 +8324,1025 @@ def test_wrapper_attribution_mock_and_delegating_decorator(monkeypatch: pytest.M
                 runtime=rt_e, settings=stg_e, synchronous=True, now=async_v1.NOW, store=st_g, db=db_g,
             )
     assert sneaked[0] is True
+
+
+def test_payout_config_default_materialization_accepted() -> None:
+    """Round 30a should-fix 1: omitted authorization payout config compares against production reader defaults."""
+    import dataclasses
+
+    from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
+    from trusted_router.storage_models import GatewayAuthorization, SettleOutboxRow
+
+    all_keys = async_v1_answers._AUTH_PAYOUT_CONFIG_KEYS
+    field_defaults = {
+        f.name: f.default for f in dataclasses.fields(GatewayAuthorization) if f.name in all_keys
+    }
+    assert set(field_defaults) == set(all_keys)
+    now_dt = dt.datetime.fromtimestamp(async_v1.NOW, dt.UTC)
+
+    # 1. End-to-end reviewer reproduction: older payload omitting payout config passes on both settle and refund.
+    for intent_kind, strip_mode in (
+        ("refund", "custom_bps_only"),
+        ("settle", "custom_bps_only"),
+        ("refund", "all_payout_keys"),
+        ("settle", "all_payout_keys"),
+    ):
+        t_case = async_v1.build_case(
+            raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, mode="sync",
+            tag=f"ctrl:r30_s1_{intent_kind}_{strip_mode}",
+        )
+        rt, stg = t_case.handler_runtime(), t_case.handler_settings()
+        st, db, claims = seed_open_reservation_for_case(t_case, runtime=rt, settings=stg, initial_credits=1_000)
+        cand = handler.parse(t_case.wire_bytes()).snapshot.candidates[0]
+        other_aid = f"auth-legacy-defaults-{intent_kind}-{strip_mode}"
+        with async_v1_answers._swap_store(st), async_v1_answers._pinned_wall_time(async_v1.NOW):
+            out, other_auth = st.authorize_gateway_typed(
+                workspace_id=async_v1.WORKSPACE_ID, key_hash=claims.key_id,
+                authorization_id=other_aid, estimate=100, has_credit_candidate=True,
+                reservation_usage_type="Credits", model_id=cand.model_id, provider=cand.provider,
+                requested_model_id=cand.model_id, candidate_model_ids=[cand.model_id],
+                region=claims.journal_region, endpoint_id=cand.endpoint_id,
+                candidate_endpoint_ids=[cand.endpoint_id], idempotency_key=None, idempotency_fingerprint=None,
+                app_id="", tags=None, expires_at="2099-01-01T00:00:00Z",
+                invocation_nonce=f"nonce-{other_aid}", created_at=now_dt,
+            )
+            assert out == "accepted" and other_auth is not None and other_auth.credit_reservation_id is not None
+            stored_payload = json.loads(db.gateway_authorizations[other_aid]["payload"])
+            keys_to_strip = ("custom_model_markup_basis_points",) if strip_mode == "custom_bps_only" else all_keys
+            for key in keys_to_strip:
+                stored_payload.pop(key, None)
+            db.gateway_authorizations[other_aid]["payload"] = json.dumps(stored_payload, sort_keys=True)
+            other_row = SettleOutboxRow(
+                authorization_id=other_aid, intent_kind=intent_kind, settle_origin="typed",
+                actual_cost_micro=50 if intent_kind == "settle" else 0,
+                reservation_id=other_auth.credit_reservation_id,
+                selected_endpoint_id=cand.endpoint_id, model_id=cand.model_id,
+                selected_usage_type="Credits",
+                settle_body=json.dumps({
+                    "authorization_id": other_aid, "actual_input_tokens": 10, "actual_output_tokens": 10,
+                    "request_id": f"req-{other_aid}", "finish_reason": "stop",
+                    "status": "success" if intent_kind == "settle" else "error",
+                    "elapsed_seconds": 0.1, "selected_model": cand.model_id,
+                    "selected_endpoint": cand.endpoint_id,
+                }),
+                workspace_id=async_v1.WORKSPACE_ID,
+            )
+            outbox = SpannerSettleOutbox(db, st._param_types)
+            outbox.enqueue(other_row)
+
+        def _drain(_ob: Any = outbox, _r: Any = other_row) -> None:
+            async_v1_answers._drain_complete_outbox_row(_ob, _r)
+
+        with async_v1_answers._interleave_outbox_lookup(after_miss=1, post_insert=_drain):
+            rec = async_v1_answers._record_handle_call(
+                case_id=f"ctrl_r30_s1_{intent_kind}_{strip_mode}", group="fault",
+                raw=t_case.wire_bytes(), kind="settle", runtime=rt, settings=stg,
+                synchronous=True, now=async_v1.NOW, store=st, db=db,
+            )
+        assert rec["status"] == 200 and db.settle_outbox[(other_aid, intent_kind)]["status"] == "done"
+        final_payload = json.loads(db.gateway_authorizations[other_aid]["payload"])
+        assert final_payload["custom_model_markup_basis_points"] == 0
+
+    # 2. Whole class: synthetic typed (with and without pre payload), reap, and legacy default materialization.
+    other_aid = "auth-other-r30-s1"
+    scope = async_v1_answers._TargetScope(
+        auth_id="auth-target", res_id="res-target", ws_id="ws-1", key_hash="key-1",
+        other_gen_ids=frozenset({async_v1.generation_id_for_authorization(other_aid)}),
+    )
+    t0 = dt.datetime(2026, 10, 6, 0, 0, 1, tzinfo=dt.UTC)
+    base_doc = {
+        "id": other_aid, "workspace_id": "ws-1", "key_hash": "key-1",
+        "settled": True, "finalized_cost_microdollars": 0, "finalization_outcome": "refunded",
+    }
+    defaults_doc = {**base_doc, **field_defaults}
+
+    def _typed_commit(
+        pre_doc: dict[str, Any] | None, post_doc: dict[str, Any], *, owner: str = "typed_finalize",
+    ) -> async_v1_answers._ObservedCommit:
+        pre_row: dict[str, Any] = {"authorization_id": other_aid, "workspace_id": "ws-1", "key_hash": "key-1"}
+        if pre_doc is not None:
+            pre_row["payload"] = json.dumps(pre_doc)
+        return async_v1_answers._ObservedCommit(
+            seq=1, owner=owner, call_actor="worker",
+            auth_written=frozenset({other_aid}),
+            auth_pre={other_aid: pre_row},
+            auth_post={other_aid: {
+                "authorization_id": other_aid, "workspace_id": "ws-1", "key_hash": "key-1",
+                "payload": json.dumps(post_doc),
+            }},
+            transitions=(async_v1_answers._SettlementTransition(other_aid, "res-other"),),
+            op_kind="typed" if owner == "typed_finalize" else "reap", op_now=t0,
+        )
+
+    for owner, outcome in (("typed_finalize", "refunded"), ("typed_finalize", "settled"), ("reap_finalize", "refunded"), ("reap_finalize", "reaped_snapshot")):
+        post_d = {**defaults_doc, "finalization_outcome": outcome}
+        pre_omitted = {**base_doc, "settled": False, "finalization_outcome": None}
+        pre_single = {k: v for k, v in post_d.items() if k != "custom_model_markup_basis_points"}
+        pre_single["settled"] = False
+        for pre_d in (pre_omitted, pre_single, None):
+            async_v1_answers._verify_commit_scope(
+                [_typed_commit(pre_d, post_d, owner=owner)],
+                scope=scope, case_id=f"r30_s1_ok_{owner}_{outcome}", commit_before=t0, commit_after=t0,
+            )
+    # Explicit defaults in pre and omitted in post are also equivalent.
+    async_v1_answers._verify_commit_scope(
+        [_typed_commit({**defaults_doc, "settled": False}, base_doc)],
+        scope=scope, case_id="r30_s1_ok_reverse", commit_before=t0, commit_after=t0,
+    )
+    # Legacy entity authorization omitting payout config and serializing defaults.
+    legacy_c = async_v1_answers._ObservedCommit(
+        seq=1, owner="typed_finalize", call_actor="worker",
+        entity_keys=frozenset({("gateway_authorization", other_aid)}),
+        entity_pre={("gateway_authorization", other_aid): (1, t0, json.dumps({**base_doc, "settled": False}))},
+        entity_post={("gateway_authorization", other_aid): (2, t0, json.dumps(defaults_doc))},
+        transitions=(async_v1_answers._SettlementTransition(other_aid, "res-other"),),
+        op_kind="typed", op_now=t0,
+    )
+    async_v1_answers._verify_commit_scope([legacy_c], scope=scope, case_id="r30_s1_ok_legacy", commit_before=t0, commit_after=t0)
+
+    # 3. Genuine changes on any single payout config key (and null/bool mismatches) stay rejected.
+    non_defaults: dict[str, Any] = {
+        "app_id": "app-1",
+        "app_owner_user_id": "owner-1",
+        "app_markup_basis_points": 500,
+        "custom_model_id": "cm-1",
+        "custom_model_owner_user_id": "cm-owner-1",
+        "custom_model_markup_basis_points": 250,
+        "user_provided_model_id": "tr-user-model/x",
+        "user_model_owner_user_id": "um-owner-1",
+    }
+    for cfg_key, changed_val in non_defaults.items():
+        with pytest.raises(AssertionError, match=f"authorization payout config changed during settle.*{cfg_key}"):
+            async_v1_answers._verify_commit_scope(
+                [_typed_commit({**base_doc, "settled": False}, {**defaults_doc, cfg_key: changed_val})],
+                scope=scope, case_id=f"r30_s1_add_{cfg_key}", commit_before=t0, commit_after=t0,
+            )
+        with pytest.raises(AssertionError, match=f"authorization payout config changed during settle.*{cfg_key}"):
+            async_v1_answers._verify_commit_scope(
+                [_typed_commit({**defaults_doc, "settled": False, cfg_key: changed_val}, base_doc)],
+                scope=scope, case_id=f"r30_s1_drop_{cfg_key}", commit_before=t0, commit_after=t0,
+            )
+        if field_defaults[cfg_key] is not None:
+            with pytest.raises(AssertionError, match=f"authorization payout config changed during settle.*{cfg_key}"):
+                async_v1_answers._verify_commit_scope(
+                    [_typed_commit({**defaults_doc, "settled": False, cfg_key: None}, defaults_doc)],
+                    scope=scope, case_id=f"r30_s1_null_to_def_{cfg_key}", commit_before=t0, commit_after=t0,
+                )
+            with pytest.raises(AssertionError, match=f"authorization payout config changed during settle.*{cfg_key}"):
+                async_v1_answers._verify_commit_scope(
+                    [_typed_commit({**base_doc, "settled": False}, {**defaults_doc, cfg_key: None})],
+                    scope=scope, case_id=f"r30_s1_omit_to_null_{cfg_key}", commit_before=t0, commit_after=t0,
+                )
+    for bps_key in ("app_markup_basis_points", "custom_model_markup_basis_points"):
+        with pytest.raises(AssertionError, match=f"authorization payout config changed during settle.*{bps_key}"):
+            async_v1_answers._verify_commit_scope(
+                [_typed_commit({**base_doc, "settled": False}, {**defaults_doc, bps_key: False})],
+                scope=scope, case_id=f"r30_s1_bool_{bps_key}", commit_before=t0, commit_after=t0,
+            )
+
+
+def test_slot_release_bound_to_active_apply_authorization(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Round 30a should-fix 2: user-model slot release is bound to the authorization entering apply_frozen_settle."""
+    import functools
+    from unittest.mock import Mock
+
+    from tests import test_settle_outbox_apply as apply_tests
+    from trusted_router.custom_model_billing import (
+        USER_MODEL_ID_SETTLE_FIELD,
+        USER_MODEL_OWNER_SETTLE_FIELD,
+        USER_MODEL_PAYOUT_SETTLE_FIELD,
+    )
+    from trusted_router.services import settle_outbox_drain
+    from trusted_router.storage_gcp import SpannerStore
+    from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
+    from trusted_router.storage_gcp_user_models import _USER_MODEL_SLOT_KIND
+
+    def _setup_two(*, tag: str, a_reaped: bool = False) -> tuple[Any, Any, Any, Any, Any, Any, Any, Any, SpannerSettleOutbox, str, str]:
+        t_case = async_v1.build_case(raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, mode="sync", tag=tag)
+        rt, stg = t_case.handler_runtime(), t_case.handler_settings()
+        st, db, claims = seed_open_reservation_for_case(t_case, runtime=rt, settings=stg, initial_credits=apply_tests.TOTAL_CREDIT * 2)
+        with async_v1_answers._swap_store(st), async_v1_answers._pinned_wall_time(async_v1.NOW):
+            auth_a = apply_tests._typed_user_model_authorization(st, workspace_id=async_v1.WORKSPACE_ID, key_hash=claims.key_id)
+            out_b, auth_b = st.authorize_gateway_typed(
+                workspace_id=async_v1.WORKSPACE_ID, key_hash=claims.key_id,
+                authorization_id="auth-um-b-r30",
+                estimate=apply_tests.ESTIMATE, has_credit_candidate=True, reservation_usage_type="Credits",
+                model_id=apply_tests.USER_MODEL_ID, provider="trustedrouter",
+                requested_model_id=apply_tests.USER_MODEL_ID, candidate_model_ids=[apply_tests.USER_MODEL_ID],
+                region="us", endpoint_id=apply_tests.USER_MODEL_ENDPOINT_ID,
+                candidate_endpoint_ids=[apply_tests.USER_MODEL_ENDPOINT_ID],
+                idempotency_key="typed-user-model-payout-b", idempotency_fingerprint="typed-user-model-payout-b-fp",
+                user_provided_model_id=apply_tests.USER_MODEL_ID, user_provided_model_revision=3,
+                user_model_prompt_price_microdollars_per_m=2_000_000,
+                user_model_completion_price_microdollars_per_m=3_000_000,
+                user_model_owner_user_id="owner-user-model-payout",
+                expires_at="2099-01-01T00:00:00Z",
+            )
+            assert out_b == "accepted" and auth_b is not None and auth_a.id != auth_b.id
+            body_a = {
+                "authorization_id": auth_a.id, "actual_input_tokens": 1_000, "actual_output_tokens": 2_000,
+                "request_id": f"req-{auth_a.id}", "finish_reason": "stop", "status": "success",
+                "elapsed_seconds": 0.2, "selected_model": apply_tests.USER_MODEL_ID,
+                "selected_endpoint": apply_tests.USER_MODEL_ENDPOINT_ID,
+                USER_MODEL_PAYOUT_SETTLE_FIELD: 5_600,
+                USER_MODEL_OWNER_SETTLE_FIELD: "owner-user-model-payout",
+                USER_MODEL_ID_SETTLE_FIELD: apply_tests.USER_MODEL_ID,
+            }
+            row_a = apply_tests._row(
+                auth_a, cost=8_000,
+                endpoint_id=apply_tests.USER_MODEL_ENDPOINT_ID,
+                model_id=apply_tests.USER_MODEL_ID,
+                settle_body=json.dumps(body_a),
+            )
+            outbox = SpannerSettleOutbox(db, st._param_types)
+            outbox.enqueue(row_a)
+            assert st.acquire_user_model_slot(apply_tests.USER_MODEL_ID, auth_a.id, limit=4, ttl_seconds=300) is True
+            assert st.acquire_user_model_slot(apply_tests.USER_MODEL_ID, auth_b.id, limit=4, ttl_seconds=300) is True
+        if a_reaped:
+            arow = db.gateway_authorizations[auth_a.id]
+            arow["settled"] = True
+            arow["finalization_outcome"] = "reaped_snapshot"
+            apay = json.loads(arow["payload"])
+            apay["settled"] = True
+            apay["finalization_outcome"] = "reaped_snapshot"
+            arow["payload"] = json.dumps(apay)
+        slot_a = f"{apply_tests.USER_MODEL_ID}#{auth_a.id}"
+        slot_b = f"{apply_tests.USER_MODEL_ID}#{auth_b.id}"
+        assert auth_b.id in db.gateway_authorizations
+        return t_case, rt, stg, st, db, auth_a, auth_b, row_a, outbox, slot_a, slot_b
+
+    # 1. Reviewer reproduction and whole-class negative controls: worker on A cannot release B's slot or release outside line 298.
+    orig_apply_typed = settle_outbox_apply._apply_typed
+    orig_rel_safely = settle_outbox_apply._release_user_model_slot_safely
+    orig_get_auth = SpannerStore.get_gateway_authorization
+    for bad_mode in (
+        "release_b_via_helper_wrapper",
+        "release_b_after_apply",
+        "release_b_inside_apply_typed",
+        "release_b_direct_no_apply",
+        "release_a_from_apply_typed",
+        "release_a_after_apply",
+        "release_a_on_reaped_early_return",
+        "get_auth_returns_b",
+        "double_release_slot",
+        "double_release_safely",
+    ):
+        t_case, rt, stg, st, db, auth_a, auth_b, row_a, outbox, _slot_a, slot_b = _setup_two(
+            tag=f"ctrl:r30_s2_bad_{bad_mode}", a_reaped=(bad_mode == "release_a_on_reaped_early_return"),
+        )
+        fired = [False]
+
+        def _wrap_apply_typed(row: Any, auth: Any, *args: Any, _m: str = bad_mode, _aa: Any = auth_a, _ab: Any = auth_b, _f: list[bool] = fired, **kwargs: Any) -> str:
+            res = orig_apply_typed(row, auth, *args, **kwargs)
+            if getattr(row, "authorization_id", None) == _aa.id:
+                if _m == "release_b_inside_apply_typed":
+                    _f[0] = True
+                    settle_outbox_apply._release_user_model_slot_safely(_ab)
+                elif _m == "release_a_from_apply_typed":
+                    _f[0] = True
+                    settle_outbox_apply._release_user_model_slot_safely(_aa)
+            return res
+
+        def _wrap_rel_safely(auth: Any, _m: str = bad_mode, _aa: Any = auth_a, _ab: Any = auth_b, _f: list[bool] = fired) -> None:
+            if getattr(auth, "id", None) == _aa.id and not _f[0]:
+                if _m == "release_b_via_helper_wrapper":
+                    _f[0] = True
+                    settle_outbox_apply._release_user_model_slot_safely(_ab)
+                elif _m == "double_release_slot":
+                    _f[0] = True
+                    orig_rel_safely(auth)
+                    orig_rel_safely(auth)
+                    return
+                elif _m == "double_release_safely":
+                    _f[0] = True
+                    orig_rel_safely(auth)
+                    settle_outbox_apply._release_user_model_slot_safely(auth)
+                    return
+            orig_rel_safely(auth)
+
+        def _wrap_get_auth(self: Any, authorization_id: str, _st: Any = st, _m: str = bad_mode, _aa: Any = auth_a, _ab: Any = auth_b, _f: list[bool] = fired) -> Any:
+            res = orig_get_auth(self, authorization_id)
+            if self is _st and authorization_id == _aa.id:
+                if _m == "release_a_on_reaped_early_return" and res is not None:
+                    _f[0] = True
+                    settle_outbox_apply._release_user_model_slot_safely(res)
+                elif _m == "get_auth_returns_b":
+                    _f[0] = True
+                    return _ab
+            return res
+
+        def _post_insert(_ob: Any = outbox, _ra: Any = row_a, _aa: Any = auth_a, _ab: Any = auth_b, _m: str = bad_mode, _f: list[bool] = fired) -> None:
+            if _m == "release_b_direct_no_apply":
+                _f[0] = True
+                with async_v1_answers._booking_actor("worker"):
+                    settle_outbox_apply._release_user_model_slot_safely(_ab)
+                return
+            if _m in ("release_a_on_reaped_early_return", "get_auth_returns_b"):
+                with async_v1_answers._booking_actor("worker"):
+                    persisted = _ob.get(_ra.authorization_id, _ra.intent_kind)
+                    assert persisted is not None
+                    settle_outbox_apply.apply_frozen_settle(persisted)
+                return
+            async_v1_answers._drain_complete_outbox_row(_ob, _ra)
+            if _m == "release_b_after_apply":
+                _f[0] = True
+                with async_v1_answers._booking_actor("worker"):
+                    settle_outbox_apply._release_user_model_slot_safely(_ab)
+            elif _m == "release_a_after_apply":
+                _f[0] = True
+                with async_v1_answers._booking_actor("worker"):
+                    settle_outbox_apply._release_user_model_slot_safely(_aa)
+
+        with (
+            monkeypatch.context() as mp,
+            async_v1_answers._interleave_outbox_lookup(after_miss=1, post_insert=_post_insert),
+        ):
+            if bad_mode in ("release_b_inside_apply_typed", "release_a_from_apply_typed"):
+                mp.setattr(settle_outbox_apply, "_apply_typed", functools.wraps(orig_apply_typed)(_wrap_apply_typed))
+            if bad_mode in ("release_b_via_helper_wrapper", "double_release_slot", "double_release_safely"):
+                mp.setattr(settle_outbox_apply, "_release_user_model_slot_safely", _wrap_rel_safely)
+            if bad_mode in ("release_a_on_reaped_early_return", "get_auth_returns_b"):
+                mp.setattr(SpannerStore, "get_gateway_authorization", _wrap_get_auth)
+            with pytest.raises(AssertionError, match="user_model_slot"):
+                async_v1_answers._record_handle_call(
+                    case_id=f"ctrl_r30_s2_bad_{bad_mode}", group="fault",
+                    raw=t_case.wire_bytes(), kind="settle", runtime=rt, settings=stg,
+                    synchronous=True, now=async_v1.NOW, store=st, db=db,
+                )
+        assert fired[0] is True, bad_mode
+        if bad_mode.startswith("release_b_"):
+            assert (_USER_MODEL_SLOT_KIND, slot_b) not in db.rows, bad_mode
+
+    # 2. Positive controls: draining A (direct, via drain alias, or under Mock wrappers) releases only A and keeps B.
+    for ok_mode in ("direct", "drain_alias", "wrapped_helpers"):
+        t_case, rt, stg, st, db, auth_a, _auth_b, row_a, outbox, slot_a, slot_b = _setup_two(tag=f"ctrl:r30_s2_ok_{ok_mode}")
+
+        def _post_ok(_ob: Any = outbox, _ra: Any = row_a, _m: str = ok_mode) -> None:
+            if _m == "drain_alias":
+                persisted = _ob.get(_ra.authorization_id, _ra.intent_kind)
+                assert persisted is not None
+                with async_v1_answers._booking_actor("worker"), async_v1_answers._observe_followups():
+                    assert _ob._claim_one(persisted, owner="drain", lease_until="2099-01-01T00:00:00Z") is True
+                    claimed = replace(persisted, lease_owner="drain", leased_until="2099-01-01T00:00:00Z")
+                    outcome = settle_outbox_drain.apply_frozen_settle(claimed)
+                    settle_outbox_drain._resolve_row(_ob, claimed, outcome, error_note=None)
+                return
+            async_v1_answers._drain_complete_outbox_row(_ob, _ra)
+
+        with (
+            monkeypatch.context() as mp,
+            async_v1_answers._interleave_outbox_lookup(after_miss=1, post_insert=_post_ok),
+        ):
+            if ok_mode == "wrapped_helpers":
+                mp.setattr(settle_outbox_apply, "apply_frozen_settle", Mock(wraps=settle_outbox_apply.apply_frozen_settle))
+                mp.setattr(settle_outbox_apply, "_release_user_model_slot_safely", Mock(wraps=settle_outbox_apply._release_user_model_slot_safely))
+            rec = async_v1_answers._record_handle_call(
+                case_id=f"ctrl_r30_s2_ok_{ok_mode}", group="fault",
+                raw=t_case.wire_bytes(), kind="settle", runtime=rt, settings=stg,
+                synchronous=True, now=async_v1.NOW, store=st, db=db,
+            )
+        assert rec["status"] == 200, ok_mode
+        assert (_USER_MODEL_SLOT_KIND, slot_a) not in db.rows, ok_mode
+        assert (_USER_MODEL_SLOT_KIND, slot_b) in db.rows, ok_mode
+
+    # 3. Synthetic _SlotReleaseInfo requires apply_authorization_id matching authorization_id.
+    syn_slot = f"{apply_tests.USER_MODEL_ID}#auth-b"
+    syn_scope = async_v1_answers._TargetScope(
+        auth_id="auth-target", res_id="res-target",
+        other_gen_ids=frozenset({async_v1.generation_id_for_authorization("auth-b")}),
+    )
+    for apply_aid, want in ((None, False), ("auth-a", False), ("auth-b", True)):
+        syn_c = async_v1_answers._ObservedCommit(
+            seq=1, owner=async_v1_answers._USER_MODEL_SLOT_RELEASE_OWNER, call_actor="worker",
+            entity_keys=frozenset({(_USER_MODEL_SLOT_KIND, syn_slot)}),
+            other_writes=(("tr_entities", _USER_MODEL_SLOT_KIND, syn_slot),),
+            slot_release=async_v1_answers._SlotReleaseInfo(
+                authorization_id="auth-b", model_id=apply_tests.USER_MODEL_ID, slot_id=syn_slot,
+                stored_model_id=apply_tests.USER_MODEL_ID, writes_exact=True,
+                apply_authorization_id=apply_aid,
+            ),
+        )
+        assert async_v1_answers._is_valid_unrelated_slot_release(syn_c, syn_scope) is want, apply_aid
+
+
+def test_outbox_enqueue_refresh_allows_only_reservation_and_origin_on_pending() -> None:
+    """Round 30b should-fix 1: outbox_enqueue pending refreshes may update reservation_id and settle_origin only."""
+    from trusted_router.storage_gcp_settle_outbox import ENQ_REFRESHED, SpannerSettleOutbox
+    from trusted_router.storage_models import SettleOutboxRow
+
+    prior_iso = "2026-10-05T00:00:00Z"
+    expired_lease_iso = "2026-10-06T00:00:00Z"
+    t0 = dt.datetime(2026, 10, 6, 0, 0, 1, tzinfo=dt.UTC)
+    now_iso = "2026-10-06T00:00:01Z"
+
+    # 1. End-to-end production refresh_txn updating both reservation_id and settle_origin (unleased and expired lease).
+    for leased_until in (None, expired_lease_iso):
+        t_case = async_v1.build_case(raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, mode="sync", tag="ctrl:r30_s3")
+        rt, stg = t_case.handler_runtime(), t_case.handler_settings()
+        st, db, _ = seed_open_reservation_for_case(t_case, runtime=rt, settings=stg)
+        other_aid = "auth-refresh-r30"
+        old_rid = "res-refresh-old-r30"
+        new_rid = "res-refresh-new-r30"
+        db.reservations[new_rid] = {
+            "reservation_id": new_rid, "authorization_id": other_aid, "workspace_id": async_v1.WORKSPACE_ID,
+            "key_hash": async_v1.KEY_ID, "settled": True, "actual_micro": 0,
+            "credit_reserved_micro": 0, "key_reserved_micro": 0, "terminal_at": prior_iso,
+        }
+        db.settle_outbox[(other_aid, "settle")] = {
+            "authorization_id": other_aid, "intent_kind": "settle", "settle_origin": "legacy",
+            "reservation_id": old_rid, "actual_cost_micro": 10,
+            "selected_endpoint_id": "test-provider/test-model@test-provider/prepaid",
+            "model_id": "test-provider/test-model", "selected_usage_type": "Credits", "settle_body": "{}",
+            "status": "pending", "attempts": 0, "last_error": None,
+            "lease_owner": "old-worker" if leased_until else None, "leased_until": leased_until,
+            "created_at": prior_iso, "next_attempt_at": prior_iso, "updated_at": prior_iso,
+            "terminal_at": None, "async_version": None, "workspace_id": async_v1.WORKSPACE_ID,
+            "snapshot_hash": None, "payload_hash": None,
+        }
+        refreshed_row = SettleOutboxRow(
+            authorization_id=other_aid, intent_kind="settle", settle_origin="typed",
+            reservation_id=new_rid, actual_cost_micro=25,
+            selected_endpoint_id="test-provider/test-model@test-provider/prepaid",
+            model_id="test-provider/test-model", selected_usage_type="Credits",
+            settle_body='{"updated":true}', workspace_id=async_v1.WORKSPACE_ID,
+        )
+        outbox = SpannerSettleOutbox(db, st._param_types)
+        results: list[str] = []
+
+        def _do_refresh(_ob: Any = outbox, _r: Any = refreshed_row, _res: list[str] = results) -> None:
+            with async_v1_answers._booking_actor("worker"):
+                _res.append(_ob.enqueue(_r))
+
+        with async_v1_answers._interleave_outbox_lookup(after_miss=1, post_insert=_do_refresh):
+            rec = async_v1_answers._record_handle_call(
+                case_id="ctrl_r30_s3_e2e", group="fault", raw=t_case.wire_bytes(), kind="settle",
+                runtime=rt, settings=stg, synchronous=True, now=async_v1.NOW, store=st, db=db,
+            )
+        assert rec["status"] == 200 and results == [ENQ_REFRESHED]
+        stored = db.settle_outbox[(other_aid, "settle")]
+        assert stored["reservation_id"] == new_rid and stored["settle_origin"] == "typed"
+        assert db.reservations[new_rid]["terminal_at"] is None
+
+    # 2. Target-row refresh and None <-> str reservation_id changes pass both validators.
+    base_row = {
+        "authorization_id": "a2", "intent_kind": "settle", "settle_origin": "legacy",
+        "reservation_id": "r-old", "status": "pending", "attempts": 0, "actual_cost_micro": 10,
+        "lease_owner": None, "leased_until": None, "created_at": prior_iso, "updated_at": prior_iso,
+        "async_version": None, "workspace_id": "ws-1",
+    }
+    scope = async_v1_answers._TargetScope(auth_id="a1", res_id="r1", gen_id="g1")
+    empty_db = SimpleNamespace(gateway_authorizations={}, reservations={}, generation_records={})
+
+    for pre_rid, post_rid in ((None, "r-new"), ("r-old", None), ("r-old", "r-new")):
+        c_ok = async_v1_answers._ObservedCommit(
+            seq=1, owner="outbox_enqueue", call_actor="worker",
+            outbox_written=frozenset({("a2", "settle")}),
+            outbox_pre={("a2", "settle"): {**base_row, "reservation_id": pre_rid}},
+            outbox_post={("a2", "settle"): {**base_row, "reservation_id": post_rid, "settle_origin": "typed", "updated_at": now_iso}},
+        )
+        async_v1_answers._verify_outbox_transitions([c_ok], auth_id="a1", res_id="r1", kind="settle", extracted_outbox=None, case_id="r30_s3_rid", scope=scope)
+        async_v1_answers._verify_retention_timestamps(empty_db, auth_id="a1", res_id="r1", commit_before=t0, commit_after=t0, case_id="r30_s3_rid", scope=scope, commits=[c_ok])
+
+    tgt_pre = {**base_row, "authorization_id": "a1"}
+    tgt_post = {**tgt_pre, "reservation_id": "r1-new", "settle_origin": "typed", "updated_at": now_iso}
+    c_tgt = async_v1_answers._ObservedCommit(
+        seq=1, owner="outbox_enqueue", call_actor="worker",
+        outbox_written=frozenset({("a1", "settle")}),
+        outbox_pre={("a1", "settle"): tgt_pre},
+        outbox_post={("a1", "settle"): tgt_post},
+    )
+    async_v1_answers._verify_outbox_transitions([c_tgt], auth_id="a1", res_id="r1", kind="settle", extracted_outbox=None, case_id="r30_s3_tgt", scope=scope)
+
+    # 3. Negative controls: non-pending status, status transition, active lease, disallowed columns, and other owners.
+    for pre_st, post_st, post_delta in (
+        ("done", "done", {"reservation_id": "r-new"}),
+        ("dead", "dead", {"settle_origin": "typed"}),
+        ("release_approved", "release_approved", {"reservation_id": "r-new"}),
+        ("done", "done", {"actual_cost_micro": 20}),
+        ("pending", "dead", {"reservation_id": "r-new"}),
+        ("pending", "done", {"settle_origin": "typed"}),
+        ("pending", "pending", {"lease_owner": "w1"}),
+        ("pending", "pending", {"leased_until": "2099-01-01T00:00:00Z"}),
+        ("pending", "pending", {"created_at": now_iso}),
+        ("pending", "pending", {"async_version": 1}),
+        ("pending", "pending", {"workspace_id": "ws-other"}),
+        ("pending", "pending", {"authorization_id": "a-other"}),
+        ("pending", "pending", {"intent_kind": "refund"}),
+    ):
+        c_bad = async_v1_answers._ObservedCommit(
+            seq=1, owner="outbox_enqueue", call_actor="worker",
+            outbox_written=frozenset({("a2", "settle")}),
+            outbox_pre={("a2", "settle"): {**base_row, "status": pre_st}},
+            outbox_post={("a2", "settle"): {**base_row, "status": post_st, "updated_at": now_iso, **post_delta}},
+        )
+        with pytest.raises(AssertionError):
+            async_v1_answers._verify_outbox_transitions([c_bad], auth_id="a1", res_id="r1", kind="settle", extracted_outbox=None, case_id="r30_s3_bad", scope=scope)
+
+    for active_lease in (now_iso, "2099-01-01T00:00:00Z"):
+        c_leased = async_v1_answers._ObservedCommit(
+            seq=1, owner="outbox_enqueue", call_actor="worker",
+            outbox_written=frozenset({("a2", "settle")}),
+            outbox_pre={("a2", "settle"): {**base_row, "leased_until": active_lease}},
+            outbox_post={("a2", "settle"): {**base_row, "leased_until": active_lease, "reservation_id": "r-new", "updated_at": now_iso}},
+        )
+        with pytest.raises(AssertionError, match="leased"):
+            async_v1_answers._verify_outbox_transitions([c_leased], auth_id="a1", res_id="r1", kind="settle", extracted_outbox=None, case_id="r30_s3_leased", scope=scope)
+
+    other_owners = (
+        "tr_async_settle_enqueue", "tr_async_refund_enqueue", "async_settle_enqueue",
+        "outbox_claim", "outbox_release_claim", "outbox_park", "outbox_mark",
+        "outbox_attach_refill", "outbox_claim_refill", "outbox_resolve_refill",
+        "typed_finalize", "leased_finalize",
+    )
+    for owner in other_owners:
+        for col, new_val in (("reservation_id", "r-new"), ("settle_origin", "typed")):
+            extra = {"status": "done", "attempts": 1} if owner in ("outbox_mark", "typed_finalize", "leased_finalize") else {}
+            if owner == "outbox_release_claim":
+                extra = {"lease_owner": None, "leased_until": None}
+            c_other = async_v1_answers._ObservedCommit(
+                seq=1, owner=owner, call_actor="worker",
+                outbox_written=frozenset({("a2", "settle")}),
+                outbox_pre={("a2", "settle"): dict(base_row)},
+                outbox_post={("a2", "settle"): {**base_row, **extra, col: new_val}},
+            )
+            with pytest.raises(AssertionError, match=col):
+                async_v1_answers._verify_outbox_transitions([c_other], auth_id="a1", res_id="r1", kind="settle", extracted_outbox=None, case_id=f"r30_s3_{owner}_{col}", scope=scope)
+
+
+def test_retry_callback_must_actually_execute_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Round 30b nit 1: retry identity belongs only to the callback that actually invokes the attempt callback on its txn."""
+    import functools
+    from unittest.mock import Mock
+
+    from google.api_core.exceptions import Aborted
+
+    from tests.fakes.spanner import FakeAborted, FakeSpannerDatabase, make_fake_store
+    from trusted_router.storage_gcp_io import run_in_transaction_with_retry
+
+    monkeypatch.setattr(storage_gcp_io.time, "sleep", lambda _s: None)
+    orig_run = FakeSpannerDatabase.run_in_transaction
+    orig_try = FakeSpannerDatabase._try_commit
+
+    def _write_note(tx: Any, note_id: str) -> None:
+        tx.pending_writes.append(("insert_entity_dml", "note", note_id, "{}", None))
+
+    def _notes(commits: list[Any]) -> dict[str, bool]:
+        return {eid: c.independent for c in commits for ek, eid in c.entity_keys if ek == "note"}
+
+    # 1. Reviewer reproduction and whole-class stray callbacks before the real attempt-2 callback.
+    st, db = make_fake_store(request_record_write_mode="typed")
+    commits: list[Any] = []
+    aborted = [False]
+    strays_ran = [False]
+    logged_names: list[str] = []
+    seq = [0]
+
+    def _ignore_fn(_f: Any, tx: Any) -> None:
+        _write_note(tx, "stray_partial")
+
+    def _wrap_run_a2(self: Any, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        if self is db and aborted[0] and not strays_ran[0]:
+            strays_ran[0] = True
+
+            def _stray_name(tx: Any) -> None:
+                logged_names.append(getattr(fn, "__name__", ""))
+                _write_note(tx, "stray_name")
+
+            @functools.wraps(fn)
+            def _stray_wraps(tx: Any) -> None:
+                _write_note(tx, "stray_wraps")
+
+            def _stray_dead(tx: Any) -> None:
+                if False:
+                    fn(tx)
+                _write_note(tx, "stray_dead")
+
+            def _stray_fake_tx(tx: Any) -> None:
+                fn(SimpleNamespace(db=db, run_id=tx.run_id, pending_writes=[], rolled_back=False, rollback=lambda: None))
+                _write_note(tx, "stray_fake_tx")
+
+            def _stray_nested(tx: Any) -> None:
+                orig_run(db, lambda inner: fn(inner))
+                _write_note(tx, "stray_nested")
+
+            for stray in (
+                _stray_name,
+                _stray_wraps,
+                _stray_dead,
+                functools.partial(_ignore_fn, fn),
+                Mock(wraps=fn, side_effect=lambda tx: _write_note(tx, "stray_mock_se")),
+                _stray_fake_tx,
+                _stray_nested,
+            ):
+                orig_run(self, stray)
+            # Real callback wrapped transparently still receives attempt-2 identity.
+            return orig_run(self, lambda tx: fn(Mock(wraps=tx)), *args, **kwargs)
+        return orig_run(self, fn, *args, **kwargs)
+
+    def _abort_first(self: Any, txn: Any) -> bool:
+        if self is db and not aborted[0] and any(op[2] == "intended_1" for op in txn.pending_writes):
+            aborted[0] = True
+            raise Aborted("retry")
+        return orig_try(self, txn)
+
+    def _tx_body(tx: Any) -> None:
+        seq[0] += 1
+        _write_note(tx, f"intended_{seq[0]}")
+
+    with (
+        monkeypatch.context() as mp,
+        async_v1_answers._observe_money_bookings(target_store=st, target_db=db, commits=commits),
+        async_v1_answers._independent_transaction(),
+    ):
+        mp.setattr(FakeSpannerDatabase, "run_in_transaction", _wrap_run_a2)
+        mp.setattr(FakeSpannerDatabase, "_try_commit", _abort_first)
+        run_in_transaction_with_retry(db, _tx_body)
+    got = _notes(commits)
+    assert logged_names == ["_tx_body"]
+    assert got == {
+        "stray_name": False,
+        "stray_wraps": False,
+        "stray_dead": False,
+        "stray_partial": False,
+        "stray_mock_se": False,
+        "stray_fake_tx": False,
+        "intended_3": False,
+        "stray_nested": False,
+        "intended_4": True,
+    }, got
+
+    # 2. Attempt-1 stray before fn and nested run before fn inside wrapper cannot steal attempt-1 claim.
+    for mode in ("stray_a1", "pre_nested_a1"):
+        st2, db2 = make_fake_store(request_record_write_mode="typed")
+        c2: list[Any] = []
+        done2 = [False]
+
+        def _wrap_a1(self: Any, fn: Any, *args: Any, _db: Any = db2, _m: str = mode, _d: list[bool] = done2, **kwargs: Any) -> Any:
+            if self is _db and not _d[0]:
+                _d[0] = True
+                if _m == "stray_a1":
+                    orig_run(self, lambda tx: _write_note(tx, "stray_a1") if getattr(fn, "__name__", None) else None)
+                    return orig_run(self, fn, *args, **kwargs)
+                return orig_run(self, lambda tx: (_db.run_in_transaction(lambda inner: _write_note(inner, "pre_nested")), fn(tx))[1], *args, **kwargs)
+            return orig_run(self, fn, *args, **kwargs)
+
+        with (
+            monkeypatch.context() as mp,
+            async_v1_answers._observe_money_bookings(target_store=st2, target_db=db2, commits=c2),
+            async_v1_answers._independent_transaction(),
+        ):
+            mp.setattr(FakeSpannerDatabase, "run_in_transaction", _wrap_a1)
+            run_in_transaction_with_retry(db2, lambda tx: _write_note(tx, "intended"))
+        assert _notes(c2) == {("stray_a1" if mode == "stray_a1" else "pre_nested"): False, "intended": True}, (mode, _notes(c2))
+
+    # 3. Wrapper swallowing an exception from fn, and inner OCC retry skipping fn on the second txn, do not get claim.
+    st3, db3 = make_fake_store(request_record_write_mode="typed")
+    c3: list[Any] = []
+    ab3 = [False]
+
+    def _wrap_swallow(self: Any, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        if self is db3 and ab3[0]:
+            def _swallow(tx: Any) -> None:
+                try:
+                    fn(tx)
+                except RuntimeError:
+                    pass
+                _write_note(tx, "stray_swallow")
+            return orig_run(self, _swallow, *args, **kwargs)
+        return orig_run(self, fn, *args, **kwargs)
+
+    def _abort_3(self: Any, txn: Any) -> bool:
+        if self is db3 and not ab3[0] and any(op[2] == "a1" for op in txn.pending_writes):
+            ab3[0] = True
+            raise Aborted("retry")
+        return orig_try(self, txn)
+
+    def _tx3(tx: Any) -> None:
+        if ab3[0]:
+            raise RuntimeError("boom")
+        _write_note(tx, "a1")
+
+    with (
+        monkeypatch.context() as mp,
+        async_v1_answers._observe_money_bookings(target_store=st3, target_db=db3, commits=c3),
+        async_v1_answers._independent_transaction(),
+    ):
+        mp.setattr(FakeSpannerDatabase, "run_in_transaction", _wrap_swallow)
+        mp.setattr(FakeSpannerDatabase, "_try_commit", _abort_3)
+        run_in_transaction_with_retry(db3, _tx3)
+    assert _notes(c3) == {"stray_swallow": False}
+
+    st4, db4 = make_fake_store(request_record_write_mode="typed")
+    c4: list[Any] = []
+    inner_n = [0]
+
+    def _wrap_inner_skip(self: Any, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        if self is db4:
+            def _cb(tx: Any) -> None:
+                inner_n[0] += 1
+                if inner_n[0] == 1:
+                    fn(tx)
+                    return
+                _write_note(tx, "stray_inner2")
+            return orig_run(self, _cb, *args, **kwargs)
+        return orig_run(self, fn, *args, **kwargs)
+
+    def _occ_once(self: Any, txn: Any) -> bool:
+        if self is db4 and inner_n[0] == 1:
+            return False
+        return orig_try(self, txn)
+
+    with (
+        monkeypatch.context() as mp,
+        async_v1_answers._observe_money_bookings(target_store=st4, target_db=db4, commits=c4),
+        async_v1_answers._independent_transaction(),
+    ):
+        mp.setattr(FakeSpannerDatabase, "run_in_transaction", _wrap_inner_skip)
+        mp.setattr(FakeSpannerDatabase, "_try_commit", _occ_once)
+        run_in_transaction_with_retry(db4, lambda tx: _write_note(tx, "inner1"))
+    assert _notes(c4) == {"stray_inner2": False}
+
+    # 4. _ENQUEUE_SCOPE rejects stray on attempt 2 (even with transaction_tag), while real callback and inner FakeAborted retry pass.
+    st5, db5 = make_fake_store(request_record_write_mode="typed")
+    c5: list[Any] = []
+    ab5 = [False]
+    stray5 = [False]
+    inner5 = [0]
+
+    def _wrap_enq(self: Any, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        if self is db5 and ab5[0] and not stray5[0]:
+            stray5[0] = True
+            orig_run(self, lambda tx: (_write_note(tx, "stray_enq"), getattr(fn, "__name__", ""))[0], transaction_tag="tr_async_settle_enqueue")
+        return orig_run(self, fn, *args, **kwargs)
+
+    def _abort5(self: Any, txn: Any) -> bool:
+        if self is db5 and not ab5[0] and any(op[2] == "enq_real" for op in txn.pending_writes):
+            assert txn.owner == "tr_async_settle_enqueue"
+            ab5[0] = True
+            raise Aborted("retry")
+        return orig_try(self, txn)
+
+    def _tx5(tx: Any) -> None:
+        if ab5[0] and inner5[0] == 0:
+            inner5[0] += 1
+            raise FakeAborted("inner")
+        _write_note(tx, "enq_real")
+
+    with (
+        monkeypatch.context() as mp,
+        async_v1_answers._observe_money_bookings(target_store=st5, target_db=db5, commits=c5),
+        async_v1_answers._observe_money_bookings(target_store=st4, target_db=db4, commits=[]),
+        async_v1_answers._request_handler_scope(),
+        async_v1_answers._ENQUEUE_SCOPE.bind(async_v1_answers._ScopedClaim()),
+    ):
+        mp.setattr(FakeSpannerDatabase, "run_in_transaction", _wrap_enq)
+        mp.setattr(FakeSpannerDatabase, "_try_commit", _abort5)
+        run_in_transaction_with_retry(db5, _tx5, transaction_tag="tr_async_settle_enqueue")
+    assert {eid: c.owner for c in c5 for ek, eid in c.entity_keys if ek == "note"} == {
+        "stray_enq": None,
+        "enq_real": "tr_async_settle_enqueue",
+    }
+
+
+def test_call_site_attribution_independent_of_debug_ranges_and_bytecode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Round 30b nit 2: call-site attribution works under -X no_debug_ranges and in-memory exec without bytecode inspection."""
+    import dis
+    import inspect
+    import os
+    import subprocess
+    import sys
+
+    from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
+
+    typed_fid = "finish_sync_settle_legacy_entity_authorization_typed_zero_fallback"
+
+    # 1. Subprocess under -X no_debug_ranges covers unchanged production calls, exec replacements, retry, slot release, and negative controls.
+    probe = r"""
+import inspect, json, sys, datetime as dt
+from unittest.mock import patch
+from google.api_core.exceptions import Aborted
+from tests import test_settle_outbox_apply as apply_tests
+from tests.fakes.spanner import FakeSpannerDatabase, make_fake_store
+from tests.terminal_corpus import async_v1, async_v1_answers
+from tests.terminal_corpus._async_v1_test_helpers import seed_open_reservation_for_case
+from trusted_router import storage_gcp_io
+from trusted_router.custom_model_billing import (
+    USER_MODEL_ID_SETTLE_FIELD, USER_MODEL_OWNER_SETTLE_FIELD, USER_MODEL_PAYOUT_SETTLE_FIELD,
+)
+from trusted_router.services import async_settle_handler as handler, settle_outbox_apply
+from trusted_router.storage_gcp import SpannerStore
+from trusted_router.storage_gcp_io import run_in_transaction_with_retry
+from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
+
+typed_fid = "finish_sync_settle_legacy_entity_authorization_typed_zero_fallback"
+leased_fid = "finish_leased_paid_settle_finalizes"
+
+# Unchanged production calls (sync typed, sync leased, async enqueue).
+assert async_v1_answers.record_storage_fault(typed_fid)["booked_by"] == "request"
+assert async_v1_answers.record_storage_fault(leased_fid)["booked_by"] == "request"
+enq_rec = async_v1_answers.record_storage_fault("outbox_enqueue_commit_elapsed_499ms")
+assert enq_rec["status"] == 202 and enq_rec["handoff"] == "outbox"
+
+# Outer retry + sleep replay negative control.
+st, db = make_fake_store(request_record_write_mode="typed")
+commits = []
+saved = []
+aborted = [False]
+orig_run = FakeSpannerDatabase.run_in_transaction
+orig_try = FakeSpannerDatabase._try_commit
+def write_note(tx, nid):
+    tx.pending_writes.append(("insert_entity_dml", "note", nid, "{}", None))
+def cap(_rid, fn, _tag):
+    if not saved and fn is not None:
+        saved.append(fn)
+def abort_once(self, txn):
+    if self is db and not aborted[0] and any(op[2] == "n1" for op in txn.pending_writes):
+        aborted[0] = True
+        raise Aborted("retry")
+    return orig_try(self, txn)
+def sleep_replay(_s):
+    if saved:
+        orig_run(db, saved[0])
+step = [0]
+def tx_fn(tx):
+    step[0] += 1
+    write_note(tx, f"n{step[0]}")
+with (
+    db.on_transaction_run(cap),
+    async_v1_answers._observe_money_bookings(target_store=st, target_db=db, commits=commits),
+    async_v1_answers._independent_transaction(),
+    patch.object(FakeSpannerDatabase, "_try_commit", abort_once),
+    patch.object(storage_gcp_io.time, "sleep", sleep_replay),
+):
+    run_in_transaction_with_retry(db, tx_fn)
+got = {eid: c.independent for c in commits for ek, eid in c.entity_keys if ek == "note"}
+assert got == {"n2": False, "n3": True}, got
+
+# User-model worker slot release.
+t_case = async_v1.build_case(raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, mode="sync", tag="ctrl:r30_nodbg_slot")
+rt, stg = t_case.handler_runtime(), t_case.handler_settings()
+st_u, db_u, claims_u = seed_open_reservation_for_case(t_case, runtime=rt, settings=stg, initial_credits=apply_tests.TOTAL_CREDIT)
+with async_v1_answers._swap_store(st_u), async_v1_answers._pinned_wall_time(async_v1.NOW):
+    oa = apply_tests._typed_user_model_authorization(st_u, workspace_id=async_v1.WORKSPACE_ID, key_hash=claims_u.key_id)
+    orow = apply_tests._row(
+        oa, cost=8_000, endpoint_id=apply_tests.USER_MODEL_ENDPOINT_ID, model_id=apply_tests.USER_MODEL_ID,
+        settle_body=json.dumps({
+            "authorization_id": oa.id, "actual_input_tokens": 1_000, "actual_output_tokens": 2_000,
+            "request_id": f"req-{oa.id}", "finish_reason": "stop", "status": "success",
+            "elapsed_seconds": 0.2, "selected_model": apply_tests.USER_MODEL_ID,
+            "selected_endpoint": apply_tests.USER_MODEL_ENDPOINT_ID,
+            USER_MODEL_PAYOUT_SETTLE_FIELD: 5_600, USER_MODEL_OWNER_SETTLE_FIELD: "owner-user-model-payout",
+            USER_MODEL_ID_SETTLE_FIELD: apply_tests.USER_MODEL_ID,
+        }),
+    )
+    ob = SpannerSettleOutbox(db_u, st_u._param_types)
+    ob.enqueue(orow)
+    assert st_u.acquire_user_model_slot(apply_tests.USER_MODEL_ID, oa.id, limit=2, ttl_seconds=300) is True
+with async_v1_answers._interleave_outbox_lookup(after_miss=1, post_insert=lambda: async_v1_answers._drain_complete_outbox_row(ob, orow)):
+    rec_u = async_v1_answers._record_handle_call(
+        case_id="ctrl_r30_nodbg_slot", group="fault", raw=t_case.wire_bytes(), kind="settle",
+        runtime=rt, settings=stg, synchronous=True, now=async_v1.NOW, store=st_u, db=db_u,
+    )
+assert rec_u["status"] == 200 and ("user_model_slot", f"{apply_tests.USER_MODEL_ID}#{oa.id}") not in db_u.rows
+
+# In-memory exec replacements with an added pass across chain links (including dynamic install mid-call).
+def make_pass_copy(fn, ns_base, anchor, *, dedent=False):
+    src = inspect.getsource(fn)
+    if dedent:
+        src = "\n".join(line[4:] if line.startswith("    ") else line for line in src.splitlines()) + "\n"
+        anchor = "\n".join(line[4:] if line.startswith("    ") else line for line in anchor.splitlines()) + "\n"
+    assert src.count(anchor) == 1, (fn.__name__, anchor)
+    ns = dict(ns_base)
+    exec(compile(src.replace(anchor, "    pass\n" + anchor, 1), str(inspect.getsourcefile(fn)), "exec"), ns)
+    return ns[fn.__name__]
+
+at_mut = make_pass_copy(settle_outbox_apply._apply_typed, settle_outbox_apply.__dict__, "    typed_store = typed_billing_store()\n")
+al_mut = make_pass_copy(settle_outbox_apply._apply_leased, settle_outbox_apply.__dict__, "    if auth.settled:\n")
+af_mut = make_pass_copy(inspect.unwrap(settle_outbox_apply.apply_frozen_settle), settle_outbox_apply.__dict__, "    parsed_body = _parse_settle_body(row.settle_body)\n")
+fin_mut = make_pass_copy(handler.finish, handler.__dict__, "    assert outbox is not None\n")
+gw_mut = make_pass_copy(SpannerStore.typed_finalize_gateway, inspect.getmodule(SpannerStore).__dict__, "        from trusted_router.storage_gcp_authorize import typed_finalize_atomic\n", dedent=True)
+
+with patch.object(settle_outbox_apply, "_apply_typed", at_mut):
+    assert async_v1_answers.record_storage_fault(typed_fid)["booked_by"] == "request"
+with patch.object(settle_outbox_apply, "_apply_leased", al_mut):
+    assert async_v1_answers.record_storage_fault(leased_fid)["booked_by"] == "request"
+with patch.object(settle_outbox_apply, "apply_frozen_settle", af_mut):
+    assert async_v1_answers.record_storage_fault(typed_fid)["booked_by"] == "request"
+with patch.object(handler, "finish", fin_mut):
+    assert async_v1_answers.record_storage_fault(typed_fid)["booked_by"] == "request"
+with patch.object(SpannerStore, "typed_finalize_gateway", gw_mut):
+    assert async_v1_answers.record_storage_fault(typed_fid)["booked_by"] == "request"
+
+orig_fin = handler.finish
+def dyn_fin(*a, **kw):
+    with patch.object(settle_outbox_apply, "_apply_typed", at_mut):
+        return orig_fin(*a, **kw)
+with patch.object(handler, "finish", dyn_fin):
+    assert async_v1_answers.record_storage_fault(typed_fid)["booked_by"] == "request"
+print("NODBG_OK")
+"""
+    env = dict(os.environ, PYTHONPATH="src")
+    proc = subprocess.run(  # noqa: S603 - fixed local probe using sys.executable
+        [sys.executable, "-X", "no_debug_ranges", "-c", probe],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0 and "NODBG_OK" in proc.stdout, (proc.returncode, proc.stdout, proc.stderr)
+
+    # 2. In-process: exec-replaced _apply_typed with added pass works without touching dis.get_instructions.
+    orig_at = settle_outbox_apply._apply_typed
+    at_src = inspect.getsource(orig_at)
+    at_anchor = "    typed_store = typed_billing_store()\n"
+    assert at_src.count(at_anchor) == 1
+    ns = dict(settle_outbox_apply.__dict__)
+    exec(  # noqa: S102 - in-memory mutation control of local source
+        compile(at_src.replace(at_anchor, "    pass\n" + at_anchor, 1), str(inspect.getsourcefile(orig_at)), "exec"),
+        ns,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(dis, "get_instructions", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("bytecode inspected")))
+        mp.setattr(settle_outbox_apply, "_apply_typed", ns["_apply_typed"])
+        rec_nodis = async_v1_answers.record_storage_fault(typed_fid)
+    assert rec_nodis["status"] == 200 and rec_nodis["booked_by"] == "request"
+
+    # 3. Negative controls: wrong call site (timing.stop_validation), aliased metric/enqueue dispatcher, and same-line ternary.
+    a_case = async_v1.build_case(raw_usage={"input_tokens": 100, "output_tokens": 50}, observed={}, fixture="outbox", mode="async", tag="ctrl:r30_n2_alias")
+    rt_a, stg_a = a_case.handler_runtime(), a_case.handler_settings()
+    parsed_a = handler.parse(a_case.wire_bytes())
+    row_a = handler.intent(parsed_a, handler.verify(parsed_a, rt_a, "settle", async_v1.NOW), handler.price(parsed_a))
+
+    st_sv, db_sv, _ = seed_open_reservation_for_case(a_case, runtime=rt_a, settings=stg_a)
+    orig_stop = timing.stop_validation
+    sv_fired = [False]
+
+    def _sneak_stop() -> None:
+        orig_stop()
+        if not sv_fired[0]:
+            sv_fired[0] = True
+            handler.enqueue(SpannerSettleOutbox(db_sv, st_sv._param_types), row_a, float("inf"))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(timing, "stop_validation", _sneak_stop)
+        with pytest.raises(AssertionError, match="unrecognized"):
+            async_v1_answers._record_handle_call(
+                case_id="ctrl_r30_n2_stop", group="fault", raw=a_case.wire_bytes(), kind="settle",
+                runtime=rt_a, settings=stg_a, synchronous=True, now=async_v1.NOW, store=st_sv, db=db_sv,
+            )
+    assert sv_fired[0] is True
+
+    # Alias handler.metric and handler.enqueue to the same object; enqueue from metric("accepted") line is refused.
+    st_al, db_al, _ = seed_open_reservation_for_case(a_case, runtime=rt_a, settings=stg_a)
+    orig_metric = handler.metric
+    orig_handle = handler._handle
+    orig_enq_ref: list[Any] = []
+    alias_fired = [False]
+
+    def _shared_first(*args: Any, **kwargs: Any) -> Any:
+        if len(args) == 3 and isinstance(args[0], SpannerSettleOutbox):
+            return orig_enq_ref[0](*args, **kwargs)
+        if args == ("accepted",) and not alias_fired[0]:
+            alias_fired[0] = True
+            orig_enq_ref[0](SpannerSettleOutbox(db_al, st_al._param_types), replace(row_a, intent_kind="refund"), float("inf"))
+        return orig_metric(*args, **kwargs)
+
+    def _install_alias_first(*args: Any, **kwargs: Any) -> Any:
+        with monkeypatch.context() as mp_in:
+            orig_enq_ref[:] = [handler.enqueue]
+            mp_in.setattr(handler, "metric", _shared_first)
+            mp_in.setattr(handler, "enqueue", _shared_first)
+            return orig_handle(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(handler, "_handle", _install_alias_first)
+        with pytest.raises(AssertionError, match="unrecognized"):
+            async_v1_answers._record_handle_call(
+                case_id="ctrl_r30_n2_alias", group="fault", raw=a_case.wire_bytes(), kind="settle",
+                runtime=rt_a, settings=stg_a, synchronous=False, now=async_v1.NOW, store=st_al, db=db_al,
+            )
+    assert alias_fired[0] is True
+
+    # Same-line ternary in handler._handle: response(row) shares a line with finish_here(row); hooking it to call finish is refused.
+    st_tern, db_tern, _ = seed_open_reservation_for_case(a_case, runtime=rt_a, settings=stg_a)
+    orig_resp = handler.response
+    tern_fired = [False]
+
+    def _hook_resp(row: Any, *args: Any, **kwargs: Any) -> Any:
+        if not tern_fired[0]:
+            tern_fired[0] = True
+            handler.finish(row, SpannerSettleOutbox(db_tern, st_tern._param_types), surface="public")
+        return orig_resp(row, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(handler, "response", _hook_resp)
+        with pytest.raises(AssertionError, match="outside request or worker context"):
+            async_v1_answers._record_handle_call(
+                case_id="ctrl_r30_n2_ternary", group="fault", raw=a_case.wire_bytes(), kind="settle",
+                runtime=rt_a, settings=stg_a, synchronous=False, now=async_v1.NOW, store=st_tern, db=db_tern,
+            )
+    assert tern_fired[0] is True
+
+    # No sys.monitoring tool ID remains claimed by the checker after observation exits.
+    if hasattr(sys, "monitoring"):
+        assert not any(
+            (sys.monitoring.get_tool(tid) or "").startswith("async_v1")
+            for tid in range(6)
+        )
