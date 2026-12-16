@@ -48,6 +48,13 @@ def test_managed_inventory(mod, size):
     }
 
 
+def test_hetzner_embedding_is_additive_not_a_deepinfra_replacement():
+    model = "baai/bge-m3"
+    for suffix in ("deepinfra/byok", "deepinfra/prepaid", "hetzner/prepaid"):
+        assert MODEL_ENDPOINTS[f"{model}@{suffix}"].upstream_id == hetzner.EMBEDDING
+    assert f"{model}@hetzner/byok" not in MODEL_ENDPOINTS
+
+
 def test_hetzner_api_prices_aliases_and_separate_embedding(monkeypatch, tmp_path):
     rows = [{"id": n, "max_model_len": 8192} for n in (*hetzner.MODELS, *hetzner.ALIASES, "new/chat")]
     products = [
