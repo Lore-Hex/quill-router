@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 
 import yaml
@@ -328,6 +329,54 @@ remove_retired_spend_lease_soak
     assert soak_leak not in soak_res.stdout + soak_res.stderr
 
 
+def _redact(tmp_path: Path, text: str) -> str:
+    payload = tmp_path / "redact-input.txt"
+    payload.write_text(text, encoding="utf-8")
+    res = _run_bash(
+        tmp_path,
+        f"""
+set -euo pipefail
+TR_LIB_HELPERS_ONLY=1
+source "{ROOT}/scripts/deploy/_lib.sh"
+redact_addresses < "{payload}"
+""",
+    )
+    assert res.returncode == 0, res.stderr
+    return res.stdout
+
+
+def test_redact_addresses_masks_every_sendable_address_whole(tmp_path: Path) -> None:
+    from trusted_router.services.email import sendable_address
+
+    addresses = [f"a{ch}b@example.org" for ch in "!#$%&'*+-/=?^_`{|}~."]
+    addresses += ["legacy!@example.org", "oncall~@example.com", "first/last@example.org", "o'neil@example.org"]
+    assert all(sendable_address(value) for value in addresses)
+    assert _redact(tmp_path, "\n".join(addresses) + "\n") == "[address]\n" * len(addresses)
+
+    # Addresses joined by characters an address may hold, and quoted ones.
+    assert _redact(
+        tmp_path,
+        "a@example.com|b@example.org a@example.com/b@example.org 'ops@example.com' "
+        '{"value": "ops@example.com"} '
+        "projects/p/serviceAccounts/run@p.iam.gserviceaccount.com/keys "
+        "sa@p.iam.gserviceaccount.com|ops@example.com\n",
+    ) == (
+        "[address] [address] '[address]' "
+        '{"value": "[address]"} '
+        "projects/p/serviceAccounts/run@p.iam.gserviceaccount.com/keys "
+        "[address]\n"
+    )
+
+
+def test_redact_addresses_reads_a_long_token_in_linear_time(tmp_path: Path) -> None:
+    # 256 KiB without a break took about a minute when the pattern was retried
+    # from every character; the traffic watchdog waits for this filter.
+    token = "a" * (256 * 1024)
+    began = time.monotonic()
+    assert _redact(tmp_path, f"{token} {token}@example.com\n") == f"{token} [address]\n"
+    assert time.monotonic() - began < 15
+
+
 def test_redact_addresses_helper_masks_non_service_accounts_and_fails_closed(tmp_path: Path) -> None:
     lib_text = (ROOT / "scripts/deploy/_lib.sh").read_text(encoding="utf-8")
     assert "redact_addresses() {" in lib_text
@@ -367,7 +416,7 @@ redact_addresses < "{payload}"
         "sa1=44325983244-compute@developer.gserviceaccount.com "
         "sa2=tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com "
         "img=us-central1-docker.pkg.dev/p/r/s@sha256:0123456789abcdef "
-        "bad=\ufffd[address]\n"
+        "[address]\n"
     )
 
     # Failing filter cases must print only the fixed suppression line and no input.

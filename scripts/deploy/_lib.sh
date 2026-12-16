@@ -59,14 +59,25 @@ redact_addresses() {
   local filtered=""
   if ! filtered="$(
     python3 -c '
-import re, sys
-pattern = re.compile(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)")
+import re, string, sys
+# Each run of characters an address can hold is read once, so a long token
+# costs linear time, and a run holding any address is masked whole: the part
+# before @ may contain = / | and quotes, so it cannot be told from a prefix.
+run = re.compile(r"[^\s()<>\[\]\\,;:\x22]+")
+address = re.compile(r"[^@]@[\w-]+\.[\w-]")
+service = re.compile(r"[^@]+@[\w.-]+\.gserviceaccount\.com(?:/[^@]*)?", re.I)
 def mask(match):
-    if match.group(1).lower().endswith(".gserviceaccount.com"):
-        return match.group(0)
-    return "[address]"
+    text = match.group(0)
+    if not address.search(text):
+        return text
+    body = text.lstrip("\x27\x60")
+    core = body.rstrip(string.punctuation)
+    if service.fullmatch(core):
+        return text
+    return text[: len(text) - len(body)] + "[address]" + body[len(core) :]
 data = sys.stdin.buffer.read().decode("utf-8", "replace")
-sys.stdout.write(pattern.sub(mask, data).replace("\0", "\ufffd"))
+for line in data.splitlines(True):
+    sys.stdout.write((run.sub(mask, line) if "@" in line else line).replace("\0", "\ufffd"))
 sys.stdout.write("\n__TR_REDACT_EOF__")
 ' 2>/dev/null
   )" || [[ "$filtered" != *$'\n__TR_REDACT_EOF__' ]]; then
