@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import hashlib
+import time
 import uuid
-from typing import Any, cast
+from collections.abc import Mapping
+from typing import Any, Literal, cast
 
 import stripe
 
@@ -11,7 +14,12 @@ from trusted_router.acquisition import (
 )
 from trusted_router.config import Settings
 from trusted_router.errors import api_error
-from trusted_router.money import MAX_CHECKOUT_DOLLARS, dollars_to_cents, money_pair
+from trusted_router.money import (
+    MAX_CHECKOUT_DOLLARS,
+    MICRODOLLARS_PER_CENT,
+    dollars_to_cents,
+    money_pair,
+)
 from trusted_router.schemas import CheckoutRequest
 from trusted_router.services.checkout_fees import (
     FeeRail,
@@ -20,6 +28,11 @@ from trusted_router.services.checkout_fees import (
 )
 from trusted_router.services.email import sendable_address
 from trusted_router.services.paused_topup import refuse_topup_if_abuse_paused
+from trusted_router.services.stripe_outcome_log import (
+    CHECKOUT_LINK_ARM_METADATA_KEY,
+    valid_checkout_cents,
+    valid_principal_and_fee,
+)
 from trusted_router.services.stripe_radar import payment_account_signals
 from trusted_router.signup_gate import require_non_disposable_billing_email
 from trusted_router.storage import STORE
@@ -29,6 +42,16 @@ INVALID_CHECKOUT_EMAIL_MESSAGE = (
     "Stripe did not accept the email address on this account. "
     "Contact support to change it, then try again."
 )
+CARD_CHECKOUT_EXPIRY_MINUTES = 60
+_LINK_TEST_SALT = b"link-test-v1:"
+
+
+def assign_checkout_link_arm(
+    workspace_id: str, no_link_percent: int
+) -> Literal["link", "no_link"]:
+    """Deterministically assign a workspace to the Link on/off checkout arm."""
+    bucket = int(hashlib.sha256(_LINK_TEST_SALT + workspace_id.encode()).hexdigest(), 16) % 100
+    return "no_link" if bucket < no_link_percent else "link"
 
 
 def _stripe_prefill_email(account_email: str | None) -> str | None:
@@ -135,6 +158,7 @@ def create_checkout_session(
             "line_items": fee.checkout_line_items(),
             "metadata": payment_metadata,
         }
+        checkout_link_arm: Literal["link", "no_link"] | None = None
         prefill_email = _stripe_prefill_email(customer_email)
         if stablecoin_requested:
             session_args["payment_method_types"] = ["crypto"]
@@ -159,6 +183,15 @@ def create_checkout_session(
             else:
                 if body.payment_method == "card":
                     session_args["payment_method_types"] = ["card"]
+                else:
+                    link_config_id = settings.stripe_no_link_payment_method_configuration.strip()
+                    link_percent = max(0, min(100, settings.stripe_no_link_test_percent))
+                    if link_config_id and link_percent > 0:
+                        checkout_link_arm = assign_checkout_link_arm(workspace_id, link_percent)
+                        payment_metadata[CHECKOUT_LINK_ARM_METADATA_KEY] = checkout_link_arm
+                        if checkout_link_arm == "no_link":
+                            session_args["payment_method_configuration"] = link_config_id
+                session_args["expires_at"] = int(time.time()) + CARD_CHECKOUT_EXPIRY_MINUTES * 60
                 session_args["payment_intent_data"] = {
                     "setup_future_usage": "off_session",
                     "metadata": payment_metadata,
@@ -190,6 +223,7 @@ def create_checkout_session(
             workspace_id,
             amount_microdollars=amount_microdollars,
             payment_method=payment_method,
+            checkout_link_arm=checkout_link_arm,
         )
         return {
             "id": session["id"],
@@ -418,11 +452,19 @@ def list_workspace_payments(
         {
           "payment_intent": "pi_...",
           "created_at": <unix ts>,
-          "amount_cents": int,
+          "amount_cents": int | None,
           "credit_amount_cents": int | None,
           "processing_fee_cents": int | None,
           "currency": "usd",
           "status": "succeeded" | "processing" | "requires_payment_method" | ...,
+          "payment_status": (
+              "paid" | "processing" | "requires_action" | "requires_confirmation"
+              | "authorised" | "failed" | "canceled" | "not_completed" | ...
+          ),
+          "status_label": (
+              "Paid" | "Processing" | "Action required" | "Awaiting confirmation"
+              | "Authorised" | "Didn't go through" | "Canceled" | "Not completed" | ...
+          ),
           "receipt_url": str | None,
           "payment_method_type": "card" | "ach" | "stablecoin" | None,
           "card_brand": "visa" | "mastercard" | ... | None,
@@ -467,9 +509,11 @@ def list_workspace_payments(
             if isinstance(pi, dict)
             else cast(Any, pi)._to_dict_recursive()
         )
-        charge = pi_data.get("latest_charge")
-        if isinstance(charge, str):  # not expanded for some reason
-            charge = None
+        raw_charge = pi_data.get("latest_charge")
+        has_charge = (isinstance(raw_charge, str) and bool(raw_charge.strip())) or (
+            isinstance(raw_charge, Mapping) and bool(raw_charge)
+        )
+        charge = None if isinstance(raw_charge, str) else raw_charge
         card_brand: str | None = None
         card_last4: str | None = None
         bank_name: str | None = None
@@ -487,27 +531,39 @@ def list_workspace_payments(
                 bank_name = bank.get("bank_name")
                 bank_last4 = bank.get("last4")
         metadata = pi_data.get("metadata")
+        meta = metadata if isinstance(metadata, dict) else {}
+        amount_cents = valid_checkout_cents(pi_data.get("amount"))
+        credit_micro, processing_fee_cents = valid_principal_and_fee(
+            meta.get("credit_amount_microdollars"),
+            meta.get("processing_fee_cents"),
+            amount_cents=pi_data.get("amount"),
+        )
+        last_payment_error = pi_data.get("last_payment_error")
+        # Stripe clears last_payment_error when the intent is updated, so an
+        # expanded failed latest_charge is also evidence of a failed attempt.
+        has_payment_error = (
+            isinstance(last_payment_error, Mapping) and bool(last_payment_error)
+        ) or (isinstance(charge, Mapping) and charge.get("status") == "failed")
+        payment_status, status_label = _payment_history_status(
+            pi_data.get("status"),
+            has_payment_error=has_payment_error,
+            has_charge=has_charge,
+        )
         # PaymentIntent.amount is in cents already.
         out.append({
             "payment_intent": pi_data.get("id"),
             "created_at": pi_data.get("created"),
-            "amount_cents": int(pi_data.get("amount") or 0),
-            "credit_amount_cents": _metadata_microdollars_to_cents(
-                metadata,
-                key="credit_amount_microdollars",
+            "amount_cents": amount_cents,
+            "credit_amount_cents": (
+                credit_micro // MICRODOLLARS_PER_CENT if credit_micro is not None else None
             ),
-            "processing_fee_cents": _metadata_int(
-                metadata,
-                key="processing_fee_cents",
-            ),
+            "processing_fee_cents": processing_fee_cents,
             "currency": pi_data.get("currency") or "usd",
             "status": pi_data.get("status"),
-            # Display-shaped synonym so the template doesn't need to know
-            # the Stripe state machine — "succeeded" → "paid" reads
-            # natural alongside checkout-session-style status values.
-            "payment_status": (
-                "paid" if pi_data.get("status") == "succeeded" else pi_data.get("status")
-            ),
+            # Display-shaped synonyms so the template doesn't need raw
+            # last_payment_error payloads or the full Stripe state machine.
+            "payment_status": payment_status,
+            "status_label": status_label,
             "receipt_url": receipt_url,
             "payment_method_type": (
                 metadata.get("payment_method") if isinstance(metadata, dict) else None
@@ -520,21 +576,33 @@ def list_workspace_payments(
     return out
 
 
-def _metadata_int(metadata: Any, *, key: str) -> int | None:
-    if not isinstance(metadata, dict):
-        return None
-    raw = metadata.get(key)
-    if not isinstance(raw, str):
-        return None
-    try:
-        value = int(raw)
-    except ValueError:
-        return None
-    return value if value >= 0 else None
-
-
-def _metadata_microdollars_to_cents(metadata: Any, *, key: str) -> int | None:
-    value = _metadata_int(metadata, key=key)
-    if value is None or value % 10_000:
-        return None
-    return value // 10_000
+def _payment_history_status(
+    raw_status: Any,
+    *,
+    has_payment_error: bool = False,
+    has_charge: bool = False,
+) -> tuple[str | None, str]:
+    """Map a Stripe PaymentIntent status to ``(payment_status, status_label)``."""
+    if not isinstance(raw_status, str) or not raw_status:
+        return None, ""
+    if raw_status == "succeeded":
+        return "paid", "Paid"
+    if raw_status == "processing":
+        return "processing", "Processing"
+    if raw_status == "requires_action":
+        return raw_status, "Action required"
+    if raw_status == "requires_confirmation":
+        return raw_status, "Awaiting confirmation"
+    if raw_status == "requires_capture":
+        return "authorised", "Authorised"
+    if raw_status == "requires_payment_method":
+        if has_payment_error:
+            return "failed", "Didn't go through"
+        return "not_completed", "Not completed"
+    if raw_status == "canceled":
+        if has_payment_error or has_charge:
+            return "failed", "Didn't go through"
+        return "canceled", "Canceled"
+    if raw_status == "failed":
+        return "failed", "Didn't go through"
+    return raw_status, raw_status.replace("_", " ").capitalize()

@@ -1315,6 +1315,9 @@ def test_credits_page_renders_payment_rows_when_present(monkeypatch) -> None:
     assert "Test Bank" in details.text
     assert "6789" in details.text
     assert ">Processing<" in details.text
+    assert "$25.21" in details.text
+    assert "$25.00 credit" not in details.text
+    assert "$25.21 charged" not in details.text
     # Receipt links rendered
     assert "https://pay.stripe.com/receipts/test-receipt" in details.text
     # `paid` status pill
