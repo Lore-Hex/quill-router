@@ -156,15 +156,25 @@ def test_missing_monitor_fails_before_any_mutation(harness, monkeypatch):
     assert all(any(verb in call for verb in ("describe", "list", "get")) for call in run.calls if call[0] == "gcloud")
 
 
-@pytest.mark.parametrize("mode", ["direct", "connector"])
+@pytest.mark.parametrize("mode", ["direct", "connector", "none", "no-annotations", "no-metadata"])
 def test_existing_monitor_egress_is_copied_read_only(harness, monkeypatch, mode):
     import json
     fixture = SCRIPT_FIXTURES[FULL]
     monkeypatch.setitem(SCRIPT_FIXTURES, STANDALONE, replace(fixture, failures=tuple(f for f in fixture.failures if SECRET not in f)))
     job = json.loads(_SYNTHETIC_COMBINED_JOB_JSON)
-    annotations = job["spec"]["template"]["spec"]["template"]["metadata"]["annotations"]
-    annotations["run.googleapis.com/vpc-access-egress"] = "all-traffic"
-    if mode == "direct":
+    execution = job["spec"]["template"]
+    assert set(execution["spec"]["template"]) == {"spec"}
+    annotations = execution["metadata"]["annotations"]
+    if mode in ("direct", "connector"):
+        annotations["run.googleapis.com/vpc-access-egress"] = "all-traffic"
+    if mode == "no-annotations":
+        del execution["metadata"]["annotations"]
+    elif mode == "no-metadata":
+        del execution["metadata"]
+    if mode in ("none", "no-annotations", "no-metadata"):
+        # A monitor on default egress: the probe drops any direct VPC network.
+        expected = {"--clear-network"}
+    elif mode == "direct":
         annotations["run.googleapis.com/network-interfaces"] = json.dumps([{"network": "existing-network", "subnetwork": "existing-subnet"}])
         expected = {"--network=existing-network", "--subnet=existing-subnet", "--vpc-egress=all-traffic"}
     else:
@@ -177,3 +187,64 @@ def test_existing_monitor_egress_is_copied_read_only(harness, monkeypatch, mode)
     for call in mutations:
         if "run" in call:
             assert expected <= set(call)
+            if expected == {"--clear-network"}:
+                assert not any(arg.startswith(("--network", "--subnet", "--vpc-")) for arg in call)
+
+
+def _incomplete_monitor_documents() -> dict[str, object]:
+    import copy
+    import json
+
+    job = json.loads(_SYNTHETIC_COMBINED_JOB_JSON)
+    documents: dict[str, object] = {
+        "empty": {},
+        "no-execution-spec": {"spec": {"template": {}}},
+        "no-task-template": {"spec": {"template": {"metadata": {"annotations": {}}, "spec": {}}}},
+    }
+    for name, task_spec in (("null", None), ("object", {}), ("list", []), ("no-containers", {"containers": []})):
+        document = copy.deepcopy(job)
+        document["spec"]["template"]["spec"]["template"]["spec"] = task_spec
+        documents["task-spec-" + name] = document
+    for name, value in (("null", None), ("list", []), ("string", "x")):
+        document = copy.deepcopy(job)
+        document["spec"]["template"]["metadata"] = value
+        documents["metadata-" + name] = document
+        document = copy.deepcopy(job)
+        document["spec"]["template"]["metadata"]["annotations"] = value
+        documents["annotations-" + name] = document
+    prefix = "run.googleapis.com/"
+    interface = {"network": "existing-network", "subnetwork": "existing-subnet"}
+    egress = {"vpc-access-egress": "all-traffic"}
+    settings: dict[str, dict[str, object]] = {
+        "egress-only": egress,
+        "interfaces-without-egress": {"network-interfaces": json.dumps([interface])},
+        "connector-without-egress": {"vpc-access-connector": "existing-connector"},
+        "both-networks": {
+            "network-interfaces": json.dumps([interface]), "vpc-access-connector": "existing-connector", **egress,
+        },
+    }
+    for name, value in (("null", None), ("empty", ""), ("spaced", "a b")):
+        settings["connector-" + name] = {"vpc-access-connector": value}
+        settings["connector-" + name + "-with-egress"] = {"vpc-access-connector": value, **egress}
+    for name, value in (
+        ("null", "null"), ("object", "{}"), ("list", "[]"), ("empty", ""), ("null-item", "[null]"),
+        ("two", json.dumps([interface, interface])), ("blank-network", json.dumps([{**interface, "network": ""}])),
+        ("blank-tag", json.dumps([{**interface, "tags": [""]}])),
+    ):
+        settings["interfaces-" + name] = {"network-interfaces": value}
+        settings["interfaces-" + name + "-with-egress"] = {"network-interfaces": value, **egress}
+    for name, values in settings.items():
+        document = copy.deepcopy(job)
+        document["spec"]["template"]["metadata"]["annotations"].update({prefix + key: value for key, value in values.items()})
+        documents[name] = document
+    return documents
+
+
+@pytest.mark.parametrize("name", sorted(_incomplete_monitor_documents()))
+def test_incomplete_monitor_document_fails_before_any_mutation(harness, monkeypatch, name):
+    import json
+    fixture = SCRIPT_FIXTURES[FULL]
+    monkeypatch.setitem(SCRIPT_FIXTURES, STANDALONE, replace(fixture, failures=tuple(f for f in fixture.failures if SECRET not in f)))
+    run = run_script(harness, STANDALONE, PROBE_JOB_JSON=json.dumps(_incomplete_monitor_documents()[name]))
+    assert run.returncode != 0
+    assert cohort_mutations(run.calls) == []
