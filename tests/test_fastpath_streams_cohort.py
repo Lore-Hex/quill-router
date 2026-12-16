@@ -306,13 +306,15 @@ def test_rollout_renders_the_ceiling_setting_as_a_literal_on() -> None:
     assert re.findall(r'"TR_FASTPATH_STREAM_CEILING=[^"]*"', rollout) == ['"TR_FASTPATH_STREAM_CEILING=true"']
 
 
-def test_the_heartbeat_fields_setting_is_off_and_pinned_in_rollout(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_heartbeat_fields_setting_is_off_by_default_and_a_literal_on_in_rollout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.delenv("TR_FASTPATH_HEARTBEAT_FIELDS", raising=False)
     assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_heartbeat_fields is False  # type: ignore[call-arg]
     monkeypatch.setenv("TR_FASTPATH_HEARTBEAT_FIELDS", "true")
     assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_heartbeat_fields is True  # type: ignore[call-arg]
     rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
-    assert re.findall(r'"TR_FASTPATH_HEARTBEAT_FIELDS=[^"]*"', rollout) == ['"TR_FASTPATH_HEARTBEAT_FIELDS=false"']
+    assert re.findall(r'"TR_FASTPATH_HEARTBEAT_FIELDS=[^"]*"', rollout) == ['"TR_FASTPATH_HEARTBEAT_FIELDS=true"']
 
 
 def test_the_admission_passes_a_ceiling_only_when_there_is_one(monkeypatch: pytest.MonkeyPatch) -> None:

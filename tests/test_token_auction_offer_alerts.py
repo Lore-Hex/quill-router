@@ -91,28 +91,59 @@ def _offer(status: OfferStatus, paused_for: str = "", **changes: Any) -> Offer:
 
 
 @pytest.mark.parametrize(
-    ("after", "words"),
+    ("after", "timed_cooldown", "message"),
     [
-        (_offer(OfferStatus.PAUSED), "is paused"),
+        (
+            _offer(OfferStatus.PAUSED),
+            False,
+            "Pool offer turned off: acme-gpu acme/model-1 (professional-open) is paused",
+        ),
+        (
+            # A manual pause is never called a cooldown.
+            _offer(OfferStatus.PAUSED),
+            True,
+            "Pool offer turned off: acme-gpu acme/model-1 (professional-open) is paused",
+        ),
         (
             _offer(OfferStatus.PAUSED, OFFER_PAUSED_FOR_ERRORS),
+            True,
+            "Pool 15-minute cooldown: acme-gpu acme/model-1 (professional-open) "
+            "is paused after an upstream error and comes back on by itself",
+        ),
+        (
+            # An error pause with no cooldown deadline does not come back by itself.
+            _offer(OfferStatus.PAUSED, OFFER_PAUSED_FOR_ERRORS),
+            False,
+            "Pool offer turned off: acme-gpu acme/model-1 (professional-open) "
             "is paused by Pool after an upstream error",
         ),
-        (_offer(OfferStatus.SUSPENDED), "is suspended by the exchange"),
-        (_offer(OfferStatus.WITHDRAWN), "is withdrawn"),
+        (
+            _offer(OfferStatus.SUSPENDED),
+            False,
+            "Pool offer turned off: acme-gpu acme/model-1 (professional-open) "
+            "is suspended by the exchange",
+        ),
+        (
+            _offer(OfferStatus.WITHDRAWN),
+            False,
+            "Pool offer turned off: acme-gpu acme/model-1 (professional-open) is withdrawn",
+        ),
     ],
 )
 def test_live_offer_turned_off_sends_one_error_naming_offer_and_cause(
-    captured: list[_Captured], after: Offer, words: str
+    captured: list[_Captured], after: Offer, timed_cooldown: bool, message: str
 ) -> None:
-    assert alerts.report_offer_turned_off(_offer(OfferStatus.LIVE), after) is True
+    assert (
+        alerts.report_offer_turned_off(
+            _offer(OfferStatus.LIVE), after, timed_cooldown=timed_cooldown
+        )
+        is True
+    )
 
     assert len(captured) == 1
     event = captured[0]
     assert event.level == "error"
-    assert event.message == (
-        f"Pool offer turned off: acme-gpu acme/model-1 (professional-open) {words}"
-    )
+    assert event.message == message
     assert event.fingerprint == [
         "pool-offer-turned-off",
         "offer_abc",
@@ -375,14 +406,14 @@ def test_pg_the_error_is_sent_only_once_the_change_is_visible_to_others(
     seen_by_others: list[OfferStatus] = []
     original = book_module.report_offer_turned_off
 
-    def reading_report(before: Offer, after: Offer) -> bool:
+    def reading_report(before: Offer, after: Offer, *, timed_cooldown: bool = False) -> bool:
         with env.open_raw_connection(autocommit=True) as other:
             row = other.execute(
                 "SELECT status FROM auction_offers WHERE offer_id = %s", [after.offer_id]
             ).fetchone()
         assert row is not None
         seen_by_others.append(OfferStatus(row[0]))
-        return original(before, after)
+        return original(before, after, timed_cooldown=timed_cooldown)
 
     monkeypatch.setattr(book_module, "report_offer_turned_off", reading_report)
 
@@ -403,6 +434,7 @@ def test_pg_pool_pausing_for_errors_names_the_failures(
     env.book.pause_offer(live.offer_id, paused_for=OFFER_PAUSED_FOR_ERRORS)
 
     assert [c.message for c in captured] == [
+        # No cooldown row: a bare error pause is not a timed cooldown.
         "Pool offer turned off: acme-gpu acme/off-b (advanced) "
         "is paused by Pool after an upstream error"
     ]
