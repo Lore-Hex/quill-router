@@ -15,7 +15,7 @@ from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any, Literal
 
 import pytest
@@ -12215,13 +12215,16 @@ def _changed_attributes(
     for key in before.keys() | after.keys():
         mod_name, owner, attr = key
         was, now = before.get(key, missing), after.get(key, missing)
-        imported = was is missing and not owner and now is sys.modules.get(f"{mod_name}.{attr}", missing)
+        imported = (
+            was is missing and not owner and isinstance(now, ModuleType)
+            and now is sys.modules.get(f"{mod_name}.{attr}")
+        )
         if mod_name in loaded and was is not now and not imported:
             changed.append(key)
     return sorted(changed)
 
 
-def test_changed_attributes_reports_everything_but_a_submodule_import() -> None:
+def test_changed_attributes_reports_everything_but_a_submodule_import(monkeypatch: pytest.MonkeyPatch) -> None:
     mod = "trusted_router.storage_gcp"
     old, new = object(), object()
     before = {(mod, "", "kept"): old, (mod, "", "gone"): None, (mod, "Cls", "swapped"): old}
@@ -12245,6 +12248,10 @@ def test_changed_attributes_reports_everything_but_a_submodule_import() -> None:
     assert _changed_attributes(
         package, {**package, ("trusted_router", "", "storage_gcp"): sys.modules[mod]},
     ) == []
+    # None in sys.modules marks an import that must fail; it is not a module.
+    monkeypatch.setitem(sys.modules, "trusted_router.optional", None)
+    optional = ("trusted_router", "", "optional")
+    assert _changed_attributes(package, {**package, optional: None}) == [optional]
 
 
 def test_recording_every_answer_leaves_production_code_as_it_was() -> None:
