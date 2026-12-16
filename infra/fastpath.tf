@@ -546,7 +546,20 @@ locals {
   #   fastpath changes since 8175510a1 are tests and test vectors. Roll back
   #   to 8175510a1 one drained node at a time; the 6cca24c2e floor above
   #   still applies.
-  fastpath_release        = "3d7a85424ecc07d4e4d6fe334825b64596cdaf29"
+  # 65dd82ae5 (#3547, #3545): the auditor's commits stay inside Spanner's
+  #   per-commit limits, a lease that keeps failing commits alone and is then
+  #   quarantined, a commit in flight pauses the drain, and each node writes
+  #   one "fastpath auditor:" line a minute. Four alert kinds come with it
+  #   (infra/fastpath_alerts.tf, applied before this pin). fastpathctl gains
+  #   lease-id-backfill and lease-census, which run only by hand; the node's
+  #   key loading moved to internal/frontdoor unchanged. No wire, schema,
+  #   flag or startup attribute changes. Take it on ONE node first and pass
+  #   the canary gate (docs/runbooks/fastpath-deploy.md, "One-node canary
+  #   gate for auditor commit budgets") before the other node and the load
+  #   generator. Roll back to 3d7a85424, never below it once a node has run
+  #   this release: that release reads the several packs a lease may now
+  #   have and tells an absent row from a failed read.
+  fastpath_release        = "65dd82ae5b8c925c6190f225aaa9b7d20b623767"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -564,6 +577,10 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "65dd82ae5b8c925c6190f225aaa9b7d20b623767" = {
+      fastpath   = "88740214f41bf597854f3aa60b81fe02a65fec0808dfa26062e8c2e86a34cb66"
+      sha256sums = "4d48bcfc7b5a7e60a83812abe97a48261ae99a96a0bfc71eb1fb5cd747df659f"
+    }
     "3d7a85424ecc07d4e4d6fe334825b64596cdaf29" = {
       fastpath   = "fb6785899946341d0851391aeae28611277dfe2721de4d9a95204d970ad951a4"
       sha256sums = "89af1f72e9e07e07804f5e967dc12d67b21b411bb27806855e56bf8045ab3e40"
