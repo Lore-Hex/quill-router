@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"google.golang.org/api/option"
@@ -311,8 +312,8 @@ func TestTheNodeRefusesAnEnvironmentThatPrintsSecrets(t *testing.T) {
 // reachesItsDatabase starts the node, through main, with flags that take it
 // to its database, which is a listener the test holds (the client takes
 // SPANNER_EMULATOR_HOST for its database), with the environment's extra
-// settings, and says whether the node reached it before it exited or ten
-// seconds passed.
+// settings, and says whether the node reached it before it exited (failing if
+// a minute passes without either).
 func reachesItsDatabase(t *testing.T, env ...string) bool {
 	t.Helper()
 	keyFile := filepath.Join(t.TempDir(), "key")
@@ -331,7 +332,7 @@ func reachesItsDatabase(t *testing.T, env ...string) bool {
 			_ = conn.Close()
 		}
 	}()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHelperProcess$")
 	cmd.Env = append(os.Environ(), append([]string{"FASTPATH_TEST_HELPER=node-with-flags",
@@ -359,6 +360,7 @@ func reachesItsDatabase(t *testing.T, env ...string) bool {
 			return false
 		}
 	case <-ctx.Done():
+		t.Fatal("the node neither reached its database nor exited within a minute")
 		return false
 	}
 }
@@ -377,28 +379,31 @@ func TestTheNodeChecksItsEnvironmentBeforeAnything(t *testing.T) {
 	}
 }
 
+type deafTransport struct{}
+
+func (deafTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	<-r.Context().Done()
+	return nil, r.Context().Err()
+}
+
 // TestADeafSecretReadEnds: a secret read whose answer never comes ends at
 // secretDeadline with an error, so the start fails and systemd restarts it.
 func TestADeafSecretReadEnds(t *testing.T) {
-	release := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-r.Context().Done():
-		case <-release:
+	synctest.Test(t, func(t *testing.T) {
+		old := secretDeadline
+		secretDeadline = 50 * time.Millisecond
+		t.Cleanup(func() { secretDeadline = old })
+		opts := []option.ClientOption{
+			option.WithEndpoint("http://secret.invalid/"),
+			option.WithHTTPClient(&http.Client{Transport: deafTransport{}}),
 		}
-	}))
-	t.Cleanup(srv.Close)
-	t.Cleanup(func() { close(release) })
-	old := secretDeadline
-	secretDeadline = 50 * time.Millisecond
-	t.Cleanup(func() { secretDeadline = old })
-	opts := []option.ClientOption{option.WithEndpoint(srv.URL + "/"), option.WithHTTPClient(srv.Client())}
-	began := time.Now()
-	_, err := readSecret(context.Background(), "projects/p/secrets/key/versions/1", opts...)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("a deaf read: %v", err)
-	}
-	if took := time.Since(began); took > 5*time.Second {
-		t.Fatalf("a deaf read took %v", took)
-	}
+		began := time.Now()
+		_, err := readSecret(context.Background(), "projects/p/secrets/key/versions/1", opts...)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("a deaf read: %v", err)
+		}
+		if took := time.Since(began); took != secretDeadline {
+			t.Fatalf("a deaf read took %v, want %v", took, secretDeadline)
+		}
+	})
 }

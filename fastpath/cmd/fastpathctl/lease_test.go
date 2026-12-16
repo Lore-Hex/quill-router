@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"cloud.google.com/go/spanner"
@@ -406,74 +407,93 @@ func TestLeaseCommandsRefuseInvalidArgumentsBeforeOpeningStore(t *testing.T) {
 	}
 }
 
+type delayedSecretTransport struct {
+	delay time.Duration
+	body  string
+}
+
+func (d delayedSecretTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	timer := time.NewTimer(d.delay)
+	defer timer.Stop()
+	select {
+	case <-r.Context().Done():
+		return nil, r.Context().Err()
+	case <-timer.C:
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(d.body)),
+		Request:    r,
+	}, nil
+}
+
 func TestLeaseIDBackfillTimeoutCoversKeyLoading(t *testing.T) {
-	key := bytes.Repeat([]byte{6}, 32)
-	v1 := "projects/p/secrets/s/versions/1"
-	ts := "2026-10-19T10:00:00Z"
-	newDelayedOpts := func(delay time.Duration) []option.ClientOption {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			timer := time.NewTimer(delay)
-			defer timer.Stop()
-			select {
-			case <-r.Context().Done():
-				return
-			case <-timer.C:
+	synctest.Test(t, func(t *testing.T) {
+		key := bytes.Repeat([]byte{6}, 32)
+		v1 := "projects/p/secrets/s/versions/1"
+		ts := "2026-10-19T10:00:00Z"
+		payload, err := json.Marshal(map[string]any{
+			"name":    v1,
+			"payload": map[string]string{"data": base64.StdEncoding.EncodeToString(key)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		newDelayedOpts := func(delay time.Duration) []option.ClientOption {
+			return []option.ClientOption{
+				option.WithEndpoint("http://secret.invalid/"),
+				option.WithHTTPClient(&http.Client{Transport: delayedSecretTransport{delay: delay, body: string(payload)}}),
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"name":    v1,
-				"payload": map[string]string{"data": base64.StdEncoding.EncodeToString(key)},
-			})
-		}))
-		t.Cleanup(srv.Close)
-		return []option.ClientOption{option.WithEndpoint(srv.URL + "/"), option.WithHTTPClient(srv.Client())}
-	}
-	never := func(context.Context, string, store.Config) (*store.Store, func(), error) {
-		t.Fatal("the store was opened")
-		return nil, nil, nil
-	}
+		}
+		never := func(context.Context, string, store.Config) (*store.Store, func(), error) {
+			t.Fatal("the store was opened")
+			return nil, nil, nil
+		}
 
-	// A 100ms command timeout cuts off a 2s key read before opening the store.
-	env := runEnv{
-		now:        func() time.Time { return time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC) },
-		getenv:     func(string) string { return "" },
-		secretOpts: newDelayedOpts(2 * time.Second),
-	}
-	began := time.Now()
-	code, _, _, err := runEnvCmd(t, env, never, "-timeout", "100ms", "lease-id-backfill", "-checked-at", ts, "-key-secret", v1)
-	if code != 1 || err == nil || !strings.Contains(err.Error(), "DeadlineExceeded") {
-		t.Fatalf("slow key read: code=%d err=%v", code, err)
-	}
-	if took := time.Since(began); took > 1500*time.Millisecond {
-		t.Fatalf("slow key read ignored -timeout: took %v", took)
-	}
+		// A 100ms command timeout cuts off a 2s key read before opening the store.
+		env := runEnv{
+			now:        func() time.Time { return time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC) },
+			getenv:     func(string) string { return "" },
+			secretOpts: newDelayedOpts(2 * time.Second),
+		}
+		began := time.Now()
+		code, _, _, err := runEnvCmd(t, env, never, "-timeout", "100ms", "lease-id-backfill", "-checked-at", ts, "-key-secret", v1)
+		if code != 1 || err == nil || !strings.Contains(err.Error(), "DeadlineExceeded") {
+			t.Fatalf("slow key read: code=%d err=%v", code, err)
+		}
+		if took := time.Since(began); took != 100*time.Millisecond {
+			t.Fatalf("slow key read ignored -timeout: took %v, want 100ms", took)
+		}
 
-	// Time spent loading keys comes out of the single command deadline passed to open.
-	env.secretOpts = newDelayedOpts(150 * time.Millisecond)
-	var remAtOpen time.Duration
-	var hasDeadline bool
-	inspectOpen := func(octx context.Context, _ string, _ store.Config) (*store.Store, func(), error) {
-		var dl time.Time
-		dl, hasDeadline = octx.Deadline()
-		remAtOpen = time.Until(dl)
-		return nil, nil, status.Error(codes.Unavailable, "stop here")
-	}
-	if code, _, _, err := runEnvCmd(t, env, inspectOpen, "-timeout", "600ms", "lease-id-backfill", "-checked-at", ts, "-key-secret", v1); code != 1 || err == nil {
-		t.Fatalf("shared deadline run: code=%d err=%v", code, err)
-	}
-	if !hasDeadline || remAtOpen > 480*time.Millisecond {
-		t.Fatalf("open did not share key-loading deadline: hasDeadline=%v rem=%v", hasDeadline, remAtOpen)
-	}
+		// Time spent loading keys comes out of the single command deadline passed to open.
+		env.secretOpts = newDelayedOpts(150 * time.Millisecond)
+		var remAtOpen time.Duration
+		var hasDeadline bool
+		inspectOpen := func(octx context.Context, _ string, _ store.Config) (*store.Store, func(), error) {
+			var dl time.Time
+			dl, hasDeadline = octx.Deadline()
+			remAtOpen = time.Until(dl)
+			return nil, nil, status.Error(codes.Unavailable, "stop here")
+		}
+		if code, _, _, err := runEnvCmd(t, env, inspectOpen, "-timeout", "600ms", "lease-id-backfill", "-checked-at", ts, "-key-secret", v1); code != 1 || err == nil {
+			t.Fatalf("shared deadline run: code=%d err=%v", code, err)
+		}
+		if !hasDeadline || remAtOpen != 450*time.Millisecond {
+			t.Fatalf("open did not share key-loading deadline: hasDeadline=%v rem=%v, want 450ms", hasDeadline, remAtOpen)
+		}
 
-	// Each secret keeps its own shorter deadline inside a longer parent context.
-	parent, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	began = time.Now()
-	if _, _, err := frontdoor.LoadKeys(parent, "", v1, "", 80*time.Millisecond, newDelayedOpts(2*time.Second)...); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("per-secret deadline: got %v, want DeadlineExceeded", err)
-	}
-	if took := time.Since(began); took > 1500*time.Millisecond {
-		t.Fatalf("per-secret deadline took too long: %v", took)
-	}
+		// Each secret keeps its own shorter deadline inside a longer parent context.
+		parent, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		began = time.Now()
+		if _, _, err := frontdoor.LoadKeys(parent, "", v1, "", 80*time.Millisecond, newDelayedOpts(2*time.Second)...); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("per-secret deadline: got %v, want DeadlineExceeded", err)
+		}
+		if took := time.Since(began); took != 80*time.Millisecond {
+			t.Fatalf("per-secret deadline took %v, want 80ms", took)
+		}
+	})
 }
 
 func TestLoadKeysDoesNotLogSecretUnderSDKDebug(t *testing.T) {
@@ -500,7 +520,7 @@ func TestLoadKeysDoesNotLogSecretUnderSDKDebug(t *testing.T) {
 	var got []byte
 	var loadErr error
 	logged := captureStderr(t, func() {
-		got, _, loadErr = frontdoor.LoadKeys(context.Background(), "", name, "", 5*time.Second, opts...)
+		got, _, loadErr = frontdoor.LoadKeys(context.Background(), "", name, "", time.Minute, opts...)
 	})
 	if loadErr != nil || !bytes.Equal(got, key) {
 		t.Fatalf("LoadKeys: %x %v", got, loadErr)

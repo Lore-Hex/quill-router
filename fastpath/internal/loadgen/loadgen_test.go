@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
@@ -537,35 +538,37 @@ func TestFailuresWalkTheFrontDoorsInTurn(t *testing.T) {
 // HeartbeatEvery × seq after it began, however long the answers before it
 // took.
 func TestHeartbeatsKeepTheirSchedule(t *testing.T) {
-	const every, answerTakes = 150 * time.Millisecond, 120 * time.Millisecond
-	gw := admitting(t)
-	accept := gw.heartbeat
-	gw.heartbeat = func(hb frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error) {
-		time.Sleep(answerTakes)
-		return accept(hb)
-	}
-	cfg := config(gw)
-	cfg.HeartbeatEvery = every
-	if _, err := Run(context.Background(), cfg); err != nil {
-		t.Fatal(err)
-	}
-	gw.mu.Lock()
-	defer gw.mu.Unlock()
-	if len(gw.at["heartbeat"]) != 3 {
-		t.Fatalf("%d heartbeats", len(gw.at["heartbeat"]))
-	}
-	// The k-th heartbeat is due k × every after the authorize, each one,
-	// the first too; after each answer, a wait of HeartbeatEvery would send
-	// the third at 3 × every + 2 × answerTakes, 690 ms in.
-	for k, at := range gw.at["heartbeat"] {
-		due := time.Duration(k+1) * every
-		if since := at.Sub(gw.at["authorize"][0]); since < due || since >= due+100*time.Millisecond {
-			t.Fatalf("heartbeat %d %v after the authorize, due at %v", k+1, since, due)
+	synctest.Test(t, func(t *testing.T) {
+		const every, answerTakes = 150 * time.Millisecond, 120 * time.Millisecond
+		gw := admitting(t)
+		accept := gw.heartbeat
+		gw.heartbeat = func(hb frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error) {
+			time.Sleep(answerTakes)
+			return accept(hb)
 		}
-	}
-	if gw.authorizes[0].OpenHeartbeat {
-		t.Fatal("an authorize that declares the stream-open heartbeat, with none declared")
-	}
+		cfg := config(gw)
+		cfg.HeartbeatEvery = every
+		if _, err := Run(context.Background(), cfg); err != nil {
+			t.Fatal(err)
+		}
+		gw.mu.Lock()
+		defer gw.mu.Unlock()
+		if len(gw.at["heartbeat"]) != 3 {
+			t.Fatalf("%d heartbeats", len(gw.at["heartbeat"]))
+		}
+		// The k-th heartbeat is due k × every after the authorize, each one,
+		// the first too; after each answer, a wait of HeartbeatEvery would send
+		// the third at 3 × every + 2 × answerTakes, 690 ms in.
+		for k, at := range gw.at["heartbeat"] {
+			due := time.Duration(k+1) * every
+			if since := at.Sub(gw.at["authorize"][0]); since != due {
+				t.Fatalf("heartbeat %d %v after the authorize, due at %v", k+1, since, due)
+			}
+		}
+		if gw.authorizes[0].OpenHeartbeat {
+			t.Fatal("an authorize that declares the stream-open heartbeat, with none declared")
+		}
+	})
 }
 
 // TestADeclaredStreamHeartbeatsAsItOpens: with the stream-open heartbeat
@@ -575,69 +578,69 @@ func TestHeartbeatsKeepTheirSchedule(t *testing.T) {
 // answers before it took; and its last heartbeat delivers the bill. A
 // request that does not stream declares nothing.
 func TestADeclaredStreamHeartbeatsAsItOpens(t *testing.T) {
-	const every, answerTakes = 400 * time.Millisecond, 120 * time.Millisecond
-	gw := admitting(t)
-	accept, authorize := gw.heartbeat, gw.authorize
-	var opened time.Time
-	gw.authorize = func(a frontdoor.AuthorizeOf) (frontdoor.Authorized, error) {
-		got, err := authorize(a)
+	synctest.Test(t, func(t *testing.T) {
+		const every, answerTakes = 400 * time.Millisecond, 120 * time.Millisecond
+		gw := admitting(t)
+		accept, authorize := gw.heartbeat, gw.authorize
+		var opened time.Time
+		gw.authorize = func(a frontdoor.AuthorizeOf) (frontdoor.Authorized, error) {
+			got, err := authorize(a)
+			gw.mu.Lock()
+			opened = time.Now()
+			gw.mu.Unlock()
+			return got, err
+		}
+		gw.heartbeat = func(hb frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error) {
+			time.Sleep(answerTakes)
+			return accept(hb)
+		}
+		cfg := config(gw)
+		cfg.HeartbeatEvery, cfg.OpenHeartbeat = every, true
+		var log bytes.Buffer
+		cfg.Log = &log
+		if _, err := Run(context.Background(), cfg); err != nil {
+			t.Fatal(err)
+		}
+		var g Generation
+		if err := json.Unmarshal(bytes.TrimSpace(log.Bytes()), &g); err != nil {
+			t.Fatal(err)
+		}
 		gw.mu.Lock()
-		opened = time.Now()
-		gw.mu.Unlock()
-		return got, err
-	}
-	gw.heartbeat = func(hb frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error) {
-		time.Sleep(answerTakes)
-		return accept(hb)
-	}
-	cfg := config(gw)
-	cfg.HeartbeatEvery, cfg.OpenHeartbeat = every, true
-	var log bytes.Buffer
-	cfg.Log = &log
-	if _, err := Run(context.Background(), cfg); err != nil {
-		t.Fatal(err)
-	}
-	var g Generation
-	if err := json.Unmarshal(bytes.TrimSpace(log.Bytes()), &g); err != nil {
-		t.Fatal(err)
-	}
-	gw.mu.Lock()
-	defer gw.mu.Unlock()
-	if len(gw.heartbeats) != 3 || !gw.authorizes[0].OpenHeartbeat || !gw.authorizes[0].Stream || !g.OpenHeartbeat {
-		t.Fatalf("%d heartbeats; the authorize %+v; logged %+v", len(gw.heartbeats), gw.authorizes[0], g)
-	}
-	// Each is due (k-1) × every after the stream opened: an answer the
-	// authorize gave late moves none but the first, which is sent at once,
-	// and the margin, half of every, is for the scheduler.
-	for k, at := range gw.at["heartbeat"] {
-		due := time.Duration(k) * every
-		if since := at.Sub(opened); since < due || since >= due+every/2 {
-			t.Fatalf("heartbeat %d %v after the stream opened, due at %v", k+1, since, due)
+		defer gw.mu.Unlock()
+		if len(gw.heartbeats) != 3 || !gw.authorizes[0].OpenHeartbeat || !gw.authorizes[0].Stream || !g.OpenHeartbeat {
+			t.Fatalf("%d heartbeats; the authorize %+v; logged %+v", len(gw.heartbeats), gw.authorizes[0], g)
 		}
-	}
-	// The bill, 125, is delivered over the two heartbeats after the first.
-	for k, want := range []struct{ usage, running int64 }{{0, 0}, {10, 62}, {20, 100}} {
-		if hb := gw.heartbeats[k]; hb.Usage != want.usage || hb.Running != want.running {
-			t.Fatalf("heartbeat %d reports usage %d and running %d, want %d and %d", k+1, hb.Usage, hb.Running,
-				want.usage, want.running)
+		// Each is due (k-1) × every after the stream opened.
+		for k, at := range gw.at["heartbeat"] {
+			due := time.Duration(k) * every
+			if since := at.Sub(opened); since != due {
+				t.Fatalf("heartbeat %d %v after the stream opened, due at %v", k+1, since, due)
+			}
 		}
-	}
+		// The bill, 125, is delivered over the two heartbeats after the first.
+		for k, want := range []struct{ usage, running int64 }{{0, 0}, {10, 62}, {20, 100}} {
+			if hb := gw.heartbeats[k]; hb.Usage != want.usage || hb.Running != want.running {
+				t.Fatalf("heartbeat %d reports usage %d and running %d, want %d and %d", k+1, hb.Usage, hb.Running,
+					want.usage, want.running)
+			}
+		}
 
-	plain := admitting(t)
-	cfg = config(plain)
-	cfg.OpenHeartbeat, cfg.Mix.StreamShare = true, 0
-	log.Reset()
-	cfg.Log = &log
-	if _, err := Run(context.Background(), cfg); err != nil {
-		t.Fatal(err)
-	}
-	var pg Generation
-	if err := json.Unmarshal(bytes.TrimSpace(log.Bytes()), &pg); err != nil {
-		t.Fatal(err)
-	}
-	if len(plain.authorizes) != 1 || plain.authorizes[0].Stream || plain.authorizes[0].OpenHeartbeat || pg.OpenHeartbeat {
-		t.Fatalf("a request that does not stream: %+v; logged %+v", plain.authorizes, pg)
-	}
+		plain := admitting(t)
+		cfg = config(plain)
+		cfg.OpenHeartbeat, cfg.Mix.StreamShare = true, 0
+		log.Reset()
+		cfg.Log = &log
+		if _, err := Run(context.Background(), cfg); err != nil {
+			t.Fatal(err)
+		}
+		var pg Generation
+		if err := json.Unmarshal(bytes.TrimSpace(log.Bytes()), &pg); err != nil {
+			t.Fatal(err)
+		}
+		if len(plain.authorizes) != 1 || plain.authorizes[0].Stream || plain.authorizes[0].OpenHeartbeat || pg.OpenHeartbeat {
+			t.Fatalf("a request that does not stream: %+v; logged %+v", plain.authorizes, pg)
+		}
+	})
 }
 
 // TestATerminalIsRetriedAsTheEnclaveDoes: a terminal failed or not answered
@@ -645,76 +648,77 @@ func TestADeclaredStreamHeartbeatsAsItOpens(t *testing.T) {
 // the attempt after the last delay goes unanswered it is lost; each
 // attempt's answer is counted. A refund is sent with no charge.
 func TestATerminalIsRetriedAsTheEnclaveDoes(t *testing.T) {
-	gw := admitting(t)
-	gw.terminal = func(attempt int) (frontdoor.TerminalAnswer, error) {
-		switch attempt {
-		case 1:
-			return frontdoor.TerminalAnswer{Status: frontdoor.Failed}, nil
-		case 2:
-			return frontdoor.TerminalAnswer{}, errors.New("unreachable")
+	synctest.Test(t, func(t *testing.T) {
+		gw := admitting(t)
+		gw.terminal = func(attempt int) (frontdoor.TerminalAnswer, error) {
+			switch attempt {
+			case 1:
+				return frontdoor.TerminalAnswer{Status: frontdoor.Failed}, nil
+			case 2:
+				return frontdoor.TerminalAnswer{}, errors.New("unreachable")
+			}
+			return frontdoor.TerminalAnswer{Status: frontdoor.Recorded, Kind: record.Settle, Charge: 125}, nil
 		}
-		return frontdoor.TerminalAnswer{Status: frontdoor.Recorded, Kind: record.Settle, Charge: 125}, nil
-	}
-	rep, err := Run(context.Background(), config(gw))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(gw.settles) != 3 || rep.Outcomes["settle attempt failed"] != 1 || rep.Outcomes["settle attempt error"] != 1 ||
-		rep.Outcomes["settle attempt recorded"] != 1 || rep.Outcomes["settle recorded"] != 1 {
-		t.Fatalf("%d settles, %+v", len(gw.settles), rep.Outcomes)
-	}
-	echoed(t, gw)
-	// Each attempt is the first whole: its envelope, charge, full record
-	// and money.
-	for i, s := range gw.settles {
-		if !reflect.DeepEqual(s, gw.settles[0]) {
-			t.Fatalf("settle attempt %d is %+v, the first %+v", i+1, s, gw.settles[0])
+		rep, err := Run(context.Background(), config(gw))
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
+		if len(gw.settles) != 3 || rep.Outcomes["settle attempt failed"] != 1 || rep.Outcomes["settle attempt error"] != 1 ||
+			rep.Outcomes["settle attempt recorded"] != 1 || rep.Outcomes["settle recorded"] != 1 {
+			t.Fatalf("%d settles, %+v", len(gw.settles), rep.Outcomes)
+		}
+		echoed(t, gw)
+		// Each attempt is the first whole: its envelope, charge, full record
+		// and money.
+		for i, s := range gw.settles {
+			if !reflect.DeepEqual(s, gw.settles[0]) {
+				t.Fatalf("settle attempt %d is %+v, the first %+v", i+1, s, gw.settles[0])
+			}
+		}
 
-	lost := admitting(t)
-	lost.terminal = func(int) (frontdoor.TerminalAnswer, error) {
-		return frontdoor.TerminalAnswer{Status: frontdoor.Failed}, nil
-	}
-	cfg := config(lost)
-	cfg.RetryDelays = []time.Duration{0, 60 * time.Millisecond, 180 * time.Millisecond}
-	cfg.Mix.RefundShare = 1
-	var log bytes.Buffer
-	cfg.Log = &log
-	rep, err = Run(context.Background(), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n := len(lost.refunds); n != 4 || rep.Outcomes["refund attempt failed"] != 4 || rep.Outcomes["refund lost"] != 1 ||
-		len(lost.settles) != 0 {
-		t.Fatalf("%d refunds, %+v", n, rep.Outcomes)
-	}
-	var money map[string][]byte
-	if err := json.Unmarshal(lost.refunds[0].Money, &money); err != nil || len(money["boot"]) == 0 ||
-		!bytes.Equal(money["boot"], cfg.Boot) {
-		t.Fatalf("a refund's money %s, want the boot %q", lost.refunds[0].Money, cfg.Boot)
-	}
-	for i, r := range lost.refunds {
-		if !reflect.DeepEqual(r, lost.refunds[0]) {
-			t.Fatalf("refund attempt %d is %+v, the first %+v", i+1, r, lost.refunds[0])
+		lost := admitting(t)
+		lost.terminal = func(int) (frontdoor.TerminalAnswer, error) {
+			return frontdoor.TerminalAnswer{Status: frontdoor.Failed}, nil
 		}
-	}
-	// Each queued attempt waits its own delay, in order, after the one
-	// before it: at least its delay, and less than the next one's.
-	for k, d := range cfg.RetryDelays {
-		gap := lost.at["refund"][k+1].Sub(lost.at["refund"][k])
-		if gap < d || (k+1 < len(cfg.RetryDelays) && gap >= cfg.RetryDelays[k+1]) {
-			t.Fatalf("attempt %d %v after the one before it, its delay %v, the delays %v", k+2, gap, d,
-				cfg.RetryDelays)
+		cfg := config(lost)
+		cfg.RetryDelays = []time.Duration{0, 60 * time.Millisecond, 180 * time.Millisecond}
+		cfg.Mix.RefundShare = 1
+		var log bytes.Buffer
+		cfg.Log = &log
+		rep, err = Run(context.Background(), cfg)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	echoed(t, lost)
-	var g Generation
-	if err := json.Unmarshal(bytes.TrimSpace(log.Bytes()), &g); err != nil || g.Terminal == nil ||
-		g.Terminal.Kind != record.Refund || g.Terminal.Charge != 0 || g.Terminal.Status != "lost" ||
-		len(g.Terminal.Tries) != 4 {
-		t.Fatalf("the refund's record: %+v %v", g.Terminal, err)
-	}
+		if n := len(lost.refunds); n != 4 || rep.Outcomes["refund attempt failed"] != 4 || rep.Outcomes["refund lost"] != 1 ||
+			len(lost.settles) != 0 {
+			t.Fatalf("%d refunds, %+v", n, rep.Outcomes)
+		}
+		var money map[string][]byte
+		if err := json.Unmarshal(lost.refunds[0].Money, &money); err != nil || len(money["boot"]) == 0 ||
+			!bytes.Equal(money["boot"], cfg.Boot) {
+			t.Fatalf("a refund's money %s, want the boot %q", lost.refunds[0].Money, cfg.Boot)
+		}
+		for i, r := range lost.refunds {
+			if !reflect.DeepEqual(r, lost.refunds[0]) {
+				t.Fatalf("refund attempt %d is %+v, the first %+v", i+1, r, lost.refunds[0])
+			}
+		}
+		// Each queued attempt waits its exact delay, in order, after the one
+		// before it.
+		for k, d := range cfg.RetryDelays {
+			if gap := lost.at["refund"][k+1].Sub(lost.at["refund"][k]); gap != d {
+				t.Fatalf("attempt %d %v after the one before it, its delay %v, the delays %v", k+2, gap, d,
+					cfg.RetryDelays)
+			}
+		}
+		echoed(t, lost)
+		var g Generation
+		if err := json.Unmarshal(bytes.TrimSpace(log.Bytes()), &g); err != nil || g.Terminal == nil ||
+			g.Terminal.Kind != record.Refund || g.Terminal.Charge != 0 || g.Terminal.Status != "lost" ||
+			len(g.Terminal.Tries) != 4 {
+			t.Fatalf("the refund's record: %+v %v", g.Terminal, err)
+		}
+	})
 }
 
 // TestATerminalKeepsItsAnswer: the record keeps what the answer named, a
@@ -808,63 +812,62 @@ func TestAnAuthorizeNotAdmittedEndsTheGeneration(t *testing.T) {
 // on the gateways in turn; one past MaxInFlight does not start and is
 // counted.
 func TestTheRateIsKept(t *testing.T) {
-	a, b := admitting(t), admitting(t)
-	cfg := config(a)
-	cfg.Gateways = []Gateway{a, b}
-	cfg.Rate, cfg.Duration, cfg.Mix.StreamShare = 400, time.Second, 0
-	began := time.Now()
-	rep, err := Run(context.Background(), cfg)
-	took := time.Since(began)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rep.Started != 400 || rep.NotStarted != 0 || len(a.authorizes) != 200 || len(b.authorizes) != 200 {
-		t.Fatalf("started %d, not %d; %d and %d", rep.Started, rep.NotStarted, len(a.authorizes), len(b.authorizes))
-	}
-	// The k-th generation is due k / 400 seconds into the run, so the k-th
-	// authorize comes no sooner, and, answered at once, not long after; and
-	// the run lasts its duration, and not long past it. A pace a quarter
-	// slower is 250 ms late by the end.
-	const late = 200 * time.Millisecond
-	at := slices.Concat(a.at["authorize"], b.at["authorize"])
-	slices.SortFunc(at, func(x, y time.Time) int { return x.Compare(y) })
-	for k, when := range at {
-		due := time.Duration(k+1) * time.Second / 400
-		if since := when.Sub(began); since < due || since > due+late {
-			t.Fatalf("authorize %d %v into the run, due at %v", k+1, since, due)
+	synctest.Test(t, func(t *testing.T) {
+		a, b := admitting(t), admitting(t)
+		cfg := config(a)
+		cfg.Gateways = []Gateway{a, b}
+		cfg.Rate, cfg.Duration, cfg.Mix.StreamShare = 400, time.Second, 0
+		began := time.Now()
+		rep, err := Run(context.Background(), cfg)
+		took := time.Since(began)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	if took < cfg.Duration || took > cfg.Duration+late {
-		t.Fatalf("a run of %v ended after %v", cfg.Duration, took)
-	}
+		if rep.Started != 400 || rep.NotStarted != 0 || len(a.authorizes) != 200 || len(b.authorizes) != 200 {
+			t.Fatalf("started %d, not %d; %d and %d", rep.Started, rep.NotStarted, len(a.authorizes), len(b.authorizes))
+		}
+		// The k-th generation is due k / 400 seconds into the run and starts on
+		// the first millisecond tick at or after it; the run lasts its duration.
+		at := slices.Concat(a.at["authorize"], b.at["authorize"])
+		slices.SortFunc(at, func(x, y time.Time) int { return x.Compare(y) })
+		for k, when := range at {
+			due := time.Duration(k+1) * time.Second / 400
+			if since := when.Sub(began); since < due || since >= due+time.Millisecond {
+				t.Fatalf("authorize %d %v into the run, due at %v", k+1, since, due)
+			}
+		}
+		if took != cfg.Duration {
+			t.Fatalf("a run of %v ended after %v", cfg.Duration, took)
+		}
 
-	slow := admitting(t)
-	hold := make(chan struct{})
-	slow.authorize = func(frontdoor.AuthorizeOf) (frontdoor.Authorized, error) {
-		<-hold
-		return frontdoor.Authorized{Status: frontdoor.Busy}, nil
-	}
-	cfg = config(slow)
-	cfg.Rate, cfg.Duration, cfg.MaxInFlight = 400, 100*time.Millisecond, 1
-	go func() {
-		time.Sleep(200 * time.Millisecond)
-		close(hold)
-	}()
-	rep, err = Run(context.Background(), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rep.Started != 1 || rep.NotStarted != 39 {
-		t.Fatalf("started %d, not %d", rep.Started, rep.NotStarted)
-	}
+		slow := admitting(t)
+		hold := make(chan struct{})
+		slow.authorize = func(frontdoor.AuthorizeOf) (frontdoor.Authorized, error) {
+			<-hold
+			return frontdoor.Authorized{Status: frontdoor.Busy}, nil
+		}
+		cfg = config(slow)
+		cfg.Rate, cfg.Duration, cfg.MaxInFlight = 400, 100*time.Millisecond, 1
+		go func() {
+			time.Sleep(200 * time.Millisecond)
+			close(hold)
+		}()
+		rep, err = Run(context.Background(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Started != 1 || rep.NotStarted != 39 {
+			t.Fatalf("started %d, not %d", rep.Started, rep.NotStarted)
+		}
 
-	// 0.29 s × 100 a second is 29, which a product in floating point puts
-	// just below.
-	cfg = config(admitting(t))
-	cfg.Rate, cfg.Duration, cfg.MaxInFlight, cfg.Mix.StreamShare = 100, 290*time.Millisecond, 100, 0
-	if rep, err = Run(context.Background(), cfg); err != nil || rep.Started != 29 || rep.NotStarted != 0 {
-		t.Fatalf("started %d, not %d: %v", rep.Started, rep.NotStarted, err)
-	}
+		// 0.29 s × 100 a second is 29, which a product in floating point puts
+		// just below.
+		cfg = config(admitting(t))
+		cfg.Rate, cfg.Duration, cfg.MaxInFlight, cfg.Mix.StreamShare = 100, 290*time.Millisecond, 100, 0
+		if rep, err = Run(context.Background(), cfg); err != nil || rep.Started != 29 || rep.NotStarted != 0 {
+			t.Fatalf("started %d, not %d: %v", rep.Started, rep.NotStarted, err)
+		}
+	})
 }
 
 // TestAGenerationHoldsItsSlotToTheEnd: a generation keeps its place among
@@ -887,17 +890,19 @@ func TestAGenerationHoldsItsSlotToTheEnd(t *testing.T) {
 			}
 		},
 	} {
-		gw := admitting(t)
-		cfg := config(gw)
-		cfg.Rate, cfg.Duration, cfg.MaxInFlight = 100, 100*time.Millisecond, 1
-		set(gw, &cfg)
-		rep, err := Run(context.Background(), cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if rep.Started != 1 || rep.NotStarted != 9 {
-			t.Fatalf("%s: started %d, not %d", name, rep.Started, rep.NotStarted)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			gw := admitting(t)
+			cfg := config(gw)
+			cfg.Rate, cfg.Duration, cfg.MaxInFlight = 100, 100*time.Millisecond, 1
+			set(gw, &cfg)
+			rep, err := Run(context.Background(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep.Started != 1 || rep.NotStarted != 9 {
+				t.Fatalf("%s: started %d, not %d", name, rep.Started, rep.NotStarted)
+			}
+		})
 	}
 }
 
@@ -955,26 +960,28 @@ func TestABillIsWorkedWithoutOverflow(t *testing.T) {
 
 // TestTheLogHasEachGeneration: one JSON object a line, one a generation.
 func TestTheLogHasEachGeneration(t *testing.T) {
-	gw := admitting(t)
-	var log bytes.Buffer
-	cfg := config(gw)
-	cfg.Rate, cfg.Duration, cfg.Log = 400, 50*time.Millisecond, &log
-	rep, err := Run(context.Background(), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	seen := map[int64]bool{}
-	sc := bufio.NewScanner(&log)
-	for sc.Scan() {
-		var g Generation
-		if err := json.Unmarshal(sc.Bytes(), &g); err != nil || seen[g.N] {
-			t.Fatalf("a line %q: %v", sc.Text(), err)
+	synctest.Test(t, func(t *testing.T) {
+		gw := admitting(t)
+		var log bytes.Buffer
+		cfg := config(gw)
+		cfg.Rate, cfg.Duration, cfg.Log = 400, 50*time.Millisecond, &log
+		rep, err := Run(context.Background(), cfg)
+		if err != nil {
+			t.Fatal(err)
 		}
-		seen[g.N] = true
-	}
-	if int64(len(seen)) != rep.Started || rep.Started != 20 {
-		t.Fatalf("%d logged, %d started", len(seen), rep.Started)
-	}
+		seen := map[int64]bool{}
+		sc := bufio.NewScanner(&log)
+		for sc.Scan() {
+			var g Generation
+			if err := json.Unmarshal(sc.Bytes(), &g); err != nil || seen[g.N] {
+				t.Fatalf("a line %q: %v", sc.Text(), err)
+			}
+			seen[g.N] = true
+		}
+		if int64(len(seen)) != rep.Started || rep.Started != 20 {
+			t.Fatalf("%d logged, %d started", len(seen), rep.Started)
+		}
+	})
 }
 
 // TestAMixIsRead: a mix reads from JSON, one object with every field given
@@ -1081,21 +1088,23 @@ func TestACancelledRunSendsNoMore(t *testing.T) {
 			}
 		}, "settle cancelled"},
 	} {
-		gw := admitting(t)
-		cfg := config(gw)
-		ctx, cancel := context.WithCancel(context.Background())
-		c.set(gw, &cfg, cancel)
-		rep, err := Run(ctx, cfg)
-		cancel()
-		if err != nil {
-			t.Fatal(err)
-		}
-		attempts := map[string]int{"in the retry queue": 1, "as the queue's last attempt is made": 2,
-			"as the only attempt is made": 1}[c.name]
-		if rep.Outcomes[c.want] != 1 || len(gw.settles) != attempts || len(gw.refunds) != 0 ||
-			rep.Outcomes["settle lost"] != 0 {
-			t.Fatalf("%s: %d settles, %+v", c.name, len(gw.settles), rep.Outcomes)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			gw := admitting(t)
+			cfg := config(gw)
+			ctx, cancel := context.WithCancel(context.Background())
+			c.set(gw, &cfg, cancel)
+			rep, err := Run(ctx, cfg)
+			cancel()
+			if err != nil {
+				t.Fatal(err)
+			}
+			attempts := map[string]int{"in the retry queue": 1, "as the queue's last attempt is made": 2,
+				"as the only attempt is made": 1}[c.name]
+			if rep.Outcomes[c.want] != 1 || len(gw.settles) != attempts || len(gw.refunds) != 0 ||
+				rep.Outcomes["settle lost"] != 0 {
+				t.Fatalf("%s: %d settles, %+v", c.name, len(gw.settles), rep.Outcomes)
+			}
+		})
 	}
 }
 
@@ -1137,96 +1146,100 @@ func TestADrawLandsOnAWeight(t *testing.T) {
 // turns, the second not waiting out the first's: here the outage lasts
 // three attempts, and both are won.
 func TestTheRetryQueueServesInTurn(t *testing.T) {
-	gw := admitting(t)
-	serving, release := make(chan struct{}), make(chan struct{})
-	var mu sync.Mutex
-	var sent []string
-	gw.settle = func(s frontdoor.SettleOf) (frontdoor.TerminalAnswer, error) {
-		mu.Lock()
-		sent = append(sent, s.Envelope)
-		n := len(sent)
-		mu.Unlock()
-		if n == 1 {
-			// The first attempt waits for the second terminal to join.
-			close(serving)
-			<-release
+	synctest.Test(t, func(t *testing.T) {
+		gw := admitting(t)
+		serving, release := make(chan struct{}), make(chan struct{})
+		var mu sync.Mutex
+		var sent []string
+		gw.settle = func(s frontdoor.SettleOf) (frontdoor.TerminalAnswer, error) {
+			mu.Lock()
+			sent = append(sent, s.Envelope)
+			n := len(sent)
+			mu.Unlock()
+			if n == 1 {
+				// The first attempt waits for the second terminal to join.
+				close(serving)
+				<-release
+			}
+			if n <= 3 {
+				return frontdoor.TerminalAnswer{}, errors.New("unreachable")
+			}
+			return frontdoor.TerminalAnswer{Status: frontdoor.Won}, nil
 		}
-		if n <= 3 {
-			return frontdoor.TerminalAnswer{}, errors.New("unreachable")
+		_, e, job := queueOf(t, gw, 2, 0, 0, 0)
+		letGo := sync.OnceFunc(func() { close(release) })
+		t.Cleanup(letGo) // a test that fails lets the worker's attempt go before the worker stops
+		first, second := job("first"), job("second")
+		e.queue(first)
+		<-serving
+		e.queue(second)
+		letGo()
+		ended(t, first, second)
+		if !slices.Equal(sent, []string{"first", "second", "first", "second", "first"}) {
+			t.Fatalf("sent %v", sent)
 		}
-		return frontdoor.TerminalAnswer{Status: frontdoor.Won}, nil
-	}
-	_, e, job := queueOf(t, gw, 2, 0, 0, 0)
-	letGo := sync.OnceFunc(func() { close(release) })
-	t.Cleanup(letGo) // a test that fails lets the worker's attempt go before the worker stops
-	first, second := job("first"), job("second")
-	e.queue(first)
-	<-serving
-	e.queue(second)
-	letGo()
-	ended(t, first, second)
-	if !slices.Equal(sent, []string{"first", "second", "first", "second", "first"}) {
-		t.Fatalf("sent %v", sent)
-	}
-	if first.done.Status != "won" || !slices.Equal(first.done.Tries, []string{"error", "error", "won"}) ||
-		second.done.Status != "won" || !slices.Equal(second.done.Tries, []string{"error", "won"}) {
-		t.Fatalf("first %+v, second %+v", first.done, second.done)
-	}
+		if first.done.Status != "won" || !slices.Equal(first.done.Tries, []string{"error", "error", "won"}) ||
+			second.done.Status != "won" || !slices.Equal(second.done.Tries, []string{"error", "won"}) {
+			t.Fatalf("first %+v, second %+v", first.done, second.done)
+		}
+	})
 }
 
 // TestAFullRetryQueueDropsItsOldest: a terminal that joins a full queue
 // drops the queue's first, which ends dropped at once and is not sent
 // again; one that fails and joins the end again drops one too.
 func TestAFullRetryQueueDropsItsOldest(t *testing.T) {
-	gw := admitting(t)
-	serving, release := make(chan struct{}), make(chan struct{})
-	var mu sync.Mutex
-	var sent []string
-	gw.settle = func(s frontdoor.SettleOf) (frontdoor.TerminalAnswer, error) {
-		mu.Lock()
-		sent = append(sent, s.Envelope)
-		n := len(sent)
-		mu.Unlock()
-		if n == 1 {
-			// The first attempt fails once three more have joined.
-			close(serving)
-			<-release
-			return frontdoor.TerminalAnswer{}, errors.New("unreachable")
+	synctest.Test(t, func(t *testing.T) {
+		gw := admitting(t)
+		serving, release := make(chan struct{}), make(chan struct{})
+		var mu sync.Mutex
+		var sent []string
+		gw.settle = func(s frontdoor.SettleOf) (frontdoor.TerminalAnswer, error) {
+			mu.Lock()
+			sent = append(sent, s.Envelope)
+			n := len(sent)
+			mu.Unlock()
+			if n == 1 {
+				// The first attempt fails once three more have joined.
+				close(serving)
+				<-release
+				return frontdoor.TerminalAnswer{}, errors.New("unreachable")
+			}
+			return frontdoor.TerminalAnswer{Status: frontdoor.Won}, nil
 		}
-		return frontdoor.TerminalAnswer{Status: frontdoor.Won}, nil
-	}
-	r, e, job := queueOf(t, gw, 2, 0, 0)
-	letGo := sync.OnceFunc(func() { close(release) })
-	t.Cleanup(letGo) // a test that fails lets the worker's attempt go before the worker stops
-	inService, a, b, c := job("in service"), job("a"), job("b"), job("c")
-	e.queue(inService)
-	<-serving
-	e.queue(a)
-	e.queue(b)
-	// The queue holds two: c drops a.
-	e.queue(c)
-	ended(t, a)
-	// The one in service fails and joins the end again: it drops b.
-	letGo()
-	ended(t, b, c, inService)
-	for _, j := range []*queued{a, b} {
-		if j.done.Status != "dropped" || len(j.done.Tries) != 0 {
-			t.Fatalf("%s: %+v, not dropped unsent", j.envelope, j.done)
+		r, e, job := queueOf(t, gw, 2, 0, 0)
+		letGo := sync.OnceFunc(func() { close(release) })
+		t.Cleanup(letGo) // a test that fails lets the worker's attempt go before the worker stops
+		inService, a, b, c := job("in service"), job("a"), job("b"), job("c")
+		e.queue(inService)
+		<-serving
+		e.queue(a)
+		e.queue(b)
+		// The queue holds two: c drops a.
+		e.queue(c)
+		ended(t, a)
+		// The one in service fails and joins the end again: it drops b.
+		letGo()
+		ended(t, b, c, inService)
+		for _, j := range []*queued{a, b} {
+			if j.done.Status != "dropped" || len(j.done.Tries) != 0 {
+				t.Fatalf("%s: %+v, not dropped unsent", j.envelope, j.done)
+			}
 		}
-	}
-	for _, j := range []*queued{c, inService} {
-		if j.done.Status != "won" {
-			t.Fatalf("%s: %+v", j.envelope, j.done)
+		for _, j := range []*queued{c, inService} {
+			if j.done.Status != "won" {
+				t.Fatalf("%s: %+v", j.envelope, j.done)
+			}
 		}
-	}
-	if !slices.Equal(sent, []string{"in service", "c", "in service"}) {
-		t.Fatalf("sent %v", sent)
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.outcomes["settle dropped"] != 2 {
-		t.Fatalf("%+v", r.outcomes)
-	}
+		if !slices.Equal(sent, []string{"in service", "c", "in service"}) {
+			t.Fatalf("sent %v", sent)
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.outcomes["settle dropped"] != 2 {
+			t.Fatalf("%+v", r.outcomes)
+		}
+	})
 }
 
 // queueOf is a run of gw with one enclave, whose queue holds room terminals
@@ -1256,7 +1269,7 @@ func ended(t *testing.T, js ...*queued) {
 	for _, j := range js {
 		select {
 		case <-j.served:
-		case <-time.After(10 * time.Second):
+		case <-time.After(time.Minute):
 			t.Fatalf("%s never ended", j.envelope)
 		}
 	}
@@ -1281,50 +1294,51 @@ func TestARateIsTheDecimalWritten(t *testing.T) {
 // HeartbeatWait from its first, however long each takes, and the stream
 // ends.
 func TestAHeartbeatsTriesShareItsWait(t *testing.T) {
-	gw := admitting(t)
-	var mu sync.Mutex
-	var deadlines []time.Time
-	var firstAt time.Time
-	hold := &blockingGateway{fakeGateway: gw, heartbeat: func(ctx context.Context) (frontdoor.HeartbeatAnswer, error) {
-		d, _ := ctx.Deadline()
-		mu.Lock()
-		deadlines = append(deadlines, d)
-		n := len(deadlines)
-		if n == 1 {
-			firstAt = time.Now()
+	synctest.Test(t, func(t *testing.T) {
+		gw := admitting(t)
+		var mu sync.Mutex
+		var deadlines []time.Time
+		var firstAt time.Time
+		hold := &blockingGateway{fakeGateway: gw, heartbeat: func(ctx context.Context) (frontdoor.HeartbeatAnswer, error) {
+			d, _ := ctx.Deadline()
+			mu.Lock()
+			deadlines = append(deadlines, d)
+			n := len(deadlines)
+			if n == 1 {
+				firstAt = time.Now()
+			}
+			mu.Unlock()
+			if n == 1 {
+				// The first takes part of the wait, then is answered Retry.
+				time.Sleep(60 * time.Millisecond)
+				return frontdoor.HeartbeatAnswer{Status: frontdoor.Retry}, nil
+			}
+			<-ctx.Done()
+			return frontdoor.HeartbeatAnswer{}, ctx.Err()
+		}}
+		cfg := config(gw)
+		cfg.Gateways, cfg.HeartbeatWait = []Gateway{hold}, 150*time.Millisecond
+		var log bytes.Buffer
+		cfg.Log = &log
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		began := time.Now()
+		if _, err := Run(ctx, cfg); err != nil {
+			t.Fatal(err)
 		}
-		mu.Unlock()
-		if n == 1 {
-			// The first takes part of the wait, then is answered Retry.
-			time.Sleep(60 * time.Millisecond)
-			return frontdoor.HeartbeatAnswer{Status: frontdoor.Retry}, nil
+		var g Generation
+		if err := json.Unmarshal(bytes.TrimSpace(log.Bytes()), &g); err != nil {
+			t.Fatal(err)
 		}
-		<-ctx.Done()
-		return frontdoor.HeartbeatAnswer{}, ctx.Err()
-	}}
-	cfg := config(gw)
-	cfg.Gateways, cfg.HeartbeatWait = []Gateway{hold}, 150*time.Millisecond
-	var log bytes.Buffer
-	cfg.Log = &log
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	began := time.Now()
-	if _, err := Run(ctx, cfg); err != nil {
-		t.Fatal(err)
-	}
-	var g Generation
-	if err := json.Unmarshal(bytes.TrimSpace(log.Bytes()), &g); err != nil {
-		t.Fatal(err)
-	}
-	if took := time.Since(began); took > 2*time.Second || g.Streamed != "refused" || len(deadlines) != 2 ||
-		!deadlines[0].Equal(deadlines[1]) {
-		t.Fatalf("after %v, %+v, the tries' deadlines %v", took, g, deadlines)
-	}
-	// The deadline is HeartbeatWait from the first attempt's start, which
-	// came just after it was set.
-	if early := firstAt.Add(cfg.HeartbeatWait).Sub(deadlines[0]); early < 0 || early > 50*time.Millisecond {
-		t.Fatalf("the tries' deadline %v before the first attempt's start and the wait", early)
-	}
+		wantTook := cfg.Duration + cfg.HeartbeatEvery + cfg.HeartbeatWait
+		if took := time.Since(began); took != wantTook || g.Streamed != "refused" || len(deadlines) != 2 ||
+			!deadlines[0].Equal(deadlines[1]) {
+			t.Fatalf("after %v (want %v), %+v, the tries' deadlines %v", took, wantTook, g, deadlines)
+		}
+		if want := firstAt.Add(cfg.HeartbeatWait); !deadlines[0].Equal(want) {
+			t.Fatalf("the tries' deadline %v, want %v", deadlines[0], want)
+		}
+	})
 }
 
 // blockingGateway is a fake whose heartbeats see their call's context.
@@ -1425,95 +1439,99 @@ func TestEachGenerationCarriesItsOwnEnvelope(t *testing.T) {
 // turn, and each enclave's queue has its own worker, so a queued settle
 // held in one enclave's attempt holds no other enclave's.
 func TestEachEnclaveRetriesOnItsOwn(t *testing.T) {
-	gw := admitting(t)
-	held, other, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	letGo := sync.OnceFunc(func() { close(release) })
-	t.Cleanup(letGo)
-	var mu sync.Mutex
-	sends := map[string]int{}
-	queued := 0
-	gw.settle = func(s frontdoor.SettleOf) (frontdoor.TerminalAnswer, error) {
-		mu.Lock()
-		sends[s.Envelope]++
-		n := sends[s.Envelope]
-		if n > 1 {
-			queued++
+	synctest.Test(t, func(t *testing.T) {
+		gw := admitting(t)
+		held, other, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		letGo := sync.OnceFunc(func() { close(release) })
+		t.Cleanup(letGo)
+		var mu sync.Mutex
+		sends := map[string]int{}
+		queued := 0
+		gw.settle = func(s frontdoor.SettleOf) (frontdoor.TerminalAnswer, error) {
+			mu.Lock()
+			sends[s.Envelope]++
+			n := sends[s.Envelope]
+			if n > 1 {
+				queued++
+			}
+			q := queued
+			mu.Unlock()
+			switch {
+			case n == 1:
+				// Each generation's own send fails, so it joins its enclave's
+				// queue.
+				return frontdoor.TerminalAnswer{}, errors.New("unreachable")
+			case q == 1:
+				// The first queued attempt is held until the other enclave's
+				// has been sent.
+				close(held)
+				<-release
+			default:
+				close(other)
+			}
+			return frontdoor.TerminalAnswer{Status: frontdoor.Won}, nil
 		}
-		q := queued
-		mu.Unlock()
-		switch {
-		case n == 1:
-			// Each generation's own send fails, so it joins its enclave's
-			// queue.
-			return frontdoor.TerminalAnswer{}, errors.New("unreachable")
-		case q == 1:
-			// The first queued attempt is held until the other enclave's
-			// has been sent.
-			close(held)
-			<-release
-		default:
-			close(other)
+		cfg := config(gw)
+		cfg.Rate, cfg.Duration, cfg.Enclaves, cfg.Mix.StreamShare = 2000, time.Millisecond, 2, 0
+		done := make(chan Report, 1)
+		go func() {
+			rep, err := Run(context.Background(), cfg)
+			if err != nil {
+				t.Error(err)
+			}
+			done <- rep
+		}()
+		<-held
+		select {
+		case <-other:
+		case <-time.After(time.Minute):
+			t.Fatal("one enclave's held attempt held the other enclave's queue")
 		}
-		return frontdoor.TerminalAnswer{Status: frontdoor.Won}, nil
-	}
-	cfg := config(gw)
-	cfg.Rate, cfg.Duration, cfg.Enclaves, cfg.Mix.StreamShare = 2000, time.Millisecond, 2, 0
-	done := make(chan Report, 1)
-	go func() {
-		rep, err := Run(context.Background(), cfg)
-		if err != nil {
-			t.Error(err)
+		letGo()
+		if rep := <-done; rep.Started != 2 || rep.Outcomes["settle won"] != 2 {
+			t.Fatalf("%+v", rep)
 		}
-		done <- rep
-	}()
-	<-held
-	select {
-	case <-other:
-	case <-time.After(10 * time.Second):
-		t.Fatal("one enclave's held attempt held the other enclave's queue")
-	}
-	letGo()
-	if rep := <-done; rep.Started != 2 || rep.Outcomes["settle won"] != 2 {
-		t.Fatalf("%+v", rep)
-	}
+	})
 }
 
 // TestTheRetryQueueIsServedInItsOrder: an enclave's one worker serves its
 // queued terminals in the order they joined, the second behind the one in
 // service, the third behind the second.
 func TestTheRetryQueueIsServedInItsOrder(t *testing.T) {
-	gw := admitting(t)
-	serving, release := make(chan struct{}), make(chan struct{})
-	var mu sync.Mutex
-	var served []string
-	gw.settle = func(s frontdoor.SettleOf) (frontdoor.TerminalAnswer, error) {
-		if s.Envelope == "first" {
-			close(serving)
-			<-release
+	synctest.Test(t, func(t *testing.T) {
+		gw := admitting(t)
+		serving, release := make(chan struct{}), make(chan struct{})
+		var mu sync.Mutex
+		var served []string
+		gw.settle = func(s frontdoor.SettleOf) (frontdoor.TerminalAnswer, error) {
+			if s.Envelope == "first" {
+				close(serving)
+				<-release
+			}
+			mu.Lock()
+			served = append(served, s.Envelope)
+			mu.Unlock()
+			return frontdoor.TerminalAnswer{Status: frontdoor.Won}, nil
 		}
-		mu.Lock()
-		served = append(served, s.Envelope)
-		mu.Unlock()
-		return frontdoor.TerminalAnswer{Status: frontdoor.Won}, nil
-	}
-	_, e, job := queueOf(t, gw, 1024, 0)
-	letGo := sync.OnceFunc(func() { close(release) })
-	t.Cleanup(letGo) // a test that fails lets the worker's attempt go before the worker stops
-	first, second, third := job("first"), job("second"), job("third")
-	e.queue(first)
-	<-serving
-	e.queue(second)
-	e.queue(third)
-	letGo()
-	ended(t, first, second, third)
-	for _, j := range []*queued{first, second, third} {
-		if j.done.Status != "won" {
-			t.Fatalf("%s: %+v", j.envelope, j.done)
+		_, e, job := queueOf(t, gw, 1024, 0)
+		letGo := sync.OnceFunc(func() { close(release) })
+		t.Cleanup(letGo) // a test that fails lets the worker's attempt go before the worker stops
+		first, second, third := job("first"), job("second"), job("third")
+		e.queue(first)
+		<-serving
+		e.queue(second)
+		e.queue(third)
+		letGo()
+		ended(t, first, second, third)
+		for _, j := range []*queued{first, second, third} {
+			if j.done.Status != "won" {
+				t.Fatalf("%s: %+v", j.envelope, j.done)
+			}
 		}
-	}
-	if !slices.Equal(served, []string{"first", "second", "third"}) {
-		t.Fatalf("served %v", served)
-	}
+		if !slices.Equal(served, []string{"first", "second", "third"}) {
+			t.Fatalf("served %v", served)
+		}
+	})
 }
 
 // TestACancelledGenerationCallsNothing: a generation the run's end reaches
@@ -1564,40 +1582,45 @@ func TestABatchStopsWhenTheRunEnds(t *testing.T) {
 // does reports itself cancelled, whatever its generations reached; one that
 // runs its course does not.
 func TestACancelledRunSaysSo(t *testing.T) {
-	cfg := config(admitting(t))
-	cfg.Rate, cfg.Duration = 1, time.Minute
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
-	defer cancel()
-	rep, err := Run(ctx, cfg)
-	if err != nil || !rep.Cancelled {
-		t.Fatalf("a run cut short: %+v %v", rep, err)
-	}
-	if rep, err = Run(context.Background(), config(admitting(t))); err != nil || rep.Cancelled {
-		t.Fatalf("a run that ran its course: %+v %v", rep, err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		cfg := config(admitting(t))
+		cfg.Rate, cfg.Duration = 1, time.Minute
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+		defer cancel()
+		began := time.Now()
+		rep, err := Run(ctx, cfg)
+		if err != nil || !rep.Cancelled || time.Since(began) != 5*time.Millisecond {
+			t.Fatalf("a run cut short: %+v %v after %v", rep, err, time.Since(began))
+		}
+		if rep, err = Run(context.Background(), config(admitting(t))); err != nil || rep.Cancelled {
+			t.Fatalf("a run that ran its course: %+v %v", rep, err)
+		}
+	})
 }
 
 // TestNoHeartbeatStartsOnceTheRunEnds: a heartbeat whose time comes as the
 // run ends is not sent.
 func TestNoHeartbeatStartsOnceTheRunEnds(t *testing.T) {
-	gw := admitting(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	accept := gw.heartbeat
-	gw.heartbeat = func(hb frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error) {
-		if hb.GatewaySeq == 1 {
-			// The run ends as the first heartbeat is answered, and the
-			// second's time comes at once.
-			cancel()
-			time.Sleep(20 * time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		gw := admitting(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		accept := gw.heartbeat
+		gw.heartbeat = func(hb frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error) {
+			if hb.GatewaySeq == 1 {
+				// The run ends as the first heartbeat is answered, and the
+				// second's time comes at once.
+				cancel()
+				time.Sleep(20 * time.Millisecond)
+			}
+			return accept(hb)
 		}
-		return accept(hb)
-	}
-	cfg := config(gw)
-	cfg.HeartbeatEvery = time.Nanosecond
-	if _, err := Run(ctx, cfg); err != nil {
-		t.Fatal(err)
-	}
-	if len(gw.heartbeats) != 1 {
-		t.Fatalf("%d heartbeats sent, the run ended after the first", len(gw.heartbeats))
-	}
+		cfg := config(gw)
+		cfg.HeartbeatEvery = time.Nanosecond
+		if _, err := Run(ctx, cfg); err != nil {
+			t.Fatal(err)
+		}
+		if len(gw.heartbeats) != 1 {
+			t.Fatalf("%d heartbeats sent, the run ended after the first", len(gw.heartbeats))
+		}
+	})
 }

@@ -7,7 +7,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -25,16 +27,21 @@ type fake struct {
 	fail     map[string]bool
 	hang     map[string]bool
 	during   func()
+	release  <-chan struct{} // when set, a hung read returns once closed instead of leaking forever
 }
 
 func (f *fake) err(what string) error {
 	f.mu.Lock()
-	during, hang, fail := f.during, f.hang[what], f.fail[what]
+	during, hang, fail, release := f.during, f.hang[what], f.fail[what], f.release
 	f.mu.Unlock()
 	if during != nil {
 		during()
 	}
 	if hang {
+		if release != nil {
+			<-release
+			return errors.New(what + " released")
+		}
 		select {} // a read that never answers
 	}
 	if fail {
@@ -71,7 +78,7 @@ var ceilings = Ceilings{SpannerCPU: 0.3, Undelivered: 100, OldestAge: time.Minut
 func watcher(t *testing.T, f *fake, c *clock, misses int) *Watcher {
 	t.Helper()
 	w, err := New(context.Background(), Config{Ceilings: ceilings, Sources: f, Every: time.Second,
-		Timeout: 100 * time.Millisecond, Misses: misses, Clock: c.Now})
+		Timeout: time.Minute, Misses: misses, Clock: c.Now})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,27 +139,32 @@ func TestPendingWorkIsOverdueOnceSeenLongEnough(t *testing.T) {
 // TestSpendIsFromTheStagesStart: what the stage spends is what the
 // workspace has booked since the watch began, not all it ever booked.
 func TestSpendIsFromTheStagesStart(t *testing.T) {
-	f, c := &fake{booked: 5000}, &clock{now: start}
-	w := watcher(t, f, c, 1)
-	f.booked = 6000
-	if r, why := w.Look(context.Background()); r.Spend != 1000 || len(why) != 0 {
-		t.Fatalf("spent as much as the ceiling: %+v %v", r, why)
-	}
-	f.booked = 6001
-	if r, why := w.Look(context.Background()); r.Spend != 1001 || len(why) != 1 {
-		t.Fatalf("spent past the ceiling: %+v %v", r, why)
-	}
-	f.fail = map[string]bool{"booked": true}
-	if _, err := New(context.Background(), Config{Ceilings: ceilings, Sources: f, Every: time.Second,
-		Timeout: time.Second, Misses: 1, Clock: c.Now}); err == nil {
-		t.Fatal("a watch that cannot read what was booked as the stage begins began")
-	}
-	f.fail, f.hang = nil, map[string]bool{"booked": true}
-	began := time.Now()
-	if _, err := New(context.Background(), Config{Ceilings: ceilings, Sources: f, Every: time.Second,
-		Timeout: 100 * time.Millisecond, Misses: 1, Clock: c.Now}); err == nil || time.Since(began) > 5*time.Second {
-		t.Fatalf("a watch whose first read never answers: %v after %v", err, time.Since(began))
-	}
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		defer close(release)
+		f, c := &fake{booked: 5000, release: release}, &clock{now: start}
+		w := watcher(t, f, c, 1)
+		f.booked = 6000
+		if r, why := w.Look(context.Background()); r.Spend != 1000 || len(why) != 0 {
+			t.Fatalf("spent as much as the ceiling: %+v %v", r, why)
+		}
+		f.booked = 6001
+		if r, why := w.Look(context.Background()); r.Spend != 1001 || len(why) != 1 {
+			t.Fatalf("spent past the ceiling: %+v %v", r, why)
+		}
+		f.fail = map[string]bool{"booked": true}
+		if _, err := New(context.Background(), Config{Ceilings: ceilings, Sources: f, Every: time.Second,
+			Timeout: time.Second, Misses: 1, Clock: c.Now}); err == nil {
+			t.Fatal("a watch that cannot read what was booked as the stage begins began")
+		}
+		f.fail, f.hang = nil, map[string]bool{"booked": true}
+		const timeout = 100 * time.Millisecond
+		began := time.Now()
+		if _, err := New(context.Background(), Config{Ceilings: ceilings, Sources: f, Every: time.Second,
+			Timeout: timeout, Misses: 1, Clock: c.Now}); err == nil || time.Since(began) != timeout {
+			t.Fatalf("a watch whose first read never answers: %v after %v", err, time.Since(began))
+		}
+	})
 }
 
 // TestAWatchThatCannotSeeStops: looks that fail stop the stage once Misses
@@ -235,36 +247,48 @@ func TestABreachStopsThoughAnotherReadFails(t *testing.T) {
 // context, ends its look within the timeout as a miss, and the others are
 // still read; Misses such looks stop the stage.
 func TestAReadThatNeverAnswersIsAMiss(t *testing.T) {
-	f, c := &fake{}, &clock{now: start}
-	w := watcher(t, f, c, 2)
-	f.hang, f.booked = map[string]bool{"pending": true}, 1001
-	began := time.Now()
-	if r, why := w.Look(context.Background()); len(why) != 1 || r.Spend != 1001 || time.Since(began) > 5*time.Second {
-		t.Fatalf("a look with a read that never answers, the spend past its ceiling: %v %+v after %v", why, r,
-			time.Since(began))
-	}
-	f.booked = 0
-	if _, why := w.Look(context.Background()); len(why) != 0 {
-		t.Fatalf("the first look missed stops: %v", why)
-	}
-	if _, why := w.Look(context.Background()); len(why) != 1 || !strings.Contains(why[0], "within") {
-		t.Fatalf("the second look missed: %v", why)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		defer close(release)
+		f, c := &fake{release: release}, &clock{now: start}
+		w := watcher(t, f, c, 2)
+		f.hang, f.booked = map[string]bool{"pending": true}, 1001
+		began := time.Now()
+		if r, why := w.Look(context.Background()); len(why) != 1 || r.Spend != 1001 || time.Since(began) != time.Minute {
+			t.Fatalf("a look with a read that never answers, the spend past its ceiling: %v %+v after %v", why, r,
+				time.Since(began))
+		}
+		f.booked = 0
+		if _, why := w.Look(context.Background()); len(why) != 0 {
+			t.Fatalf("the first look missed stops: %v", why)
+		}
+		if _, why := w.Look(context.Background()); len(why) != 1 || !strings.Contains(why[0], "within") {
+			t.Fatalf("the second look missed: %v", why)
+		}
+	})
 }
 
 // TestAWatchStoppedDuringALookStopsNothing: the watch's own context ending
 // while a look reads, its reads failing for that, stops nothing, though one
 // look missed would.
 func TestAWatchStoppedDuringALookStopsNothing(t *testing.T) {
-	f, c := &fake{}, &clock{now: start}
-	w := watcher(t, f, c, 1)
-	ctx, cancel := context.WithCancel(context.Background())
-	var once sync.Once
-	f.during = func() { once.Do(cancel) }
-	f.hang = map[string]bool{"cpu": true}
-	if why := w.Watch(ctx, func(why []string) { t.Errorf("stopped: %v", why) }); why != nil {
-		t.Fatalf("a watch stopped during a look: %v", why)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		defer close(release)
+		f, c := &fake{release: release}, &clock{now: start}
+		w := watcher(t, f, c, 1)
+		ctx, cancel := context.WithCancel(context.Background())
+		var once sync.Once
+		f.during = func() { once.Do(cancel) }
+		f.hang = map[string]bool{"cpu": true}
+		began := time.Now()
+		if why := w.Watch(ctx, func(why []string) { t.Errorf("stopped: %v", why) }); why != nil {
+			t.Fatalf("a watch stopped during a look: %v", why)
+		}
+		if took := time.Since(began); took != 0 {
+			t.Fatalf("a watch stopped during a look waited %v", took)
+		}
+	})
 }
 
 // TestABacklogBreachStopsThoughAnotherSubscriptionFails: one subscription's
@@ -286,30 +310,45 @@ func TestABacklogBreachStopsThoughAnotherSubscriptionFails(t *testing.T) {
 // misses times the larger of the interval and the timeout, plus a timeout,
 // as the runbook states, with the interval shorter than the timeout.
 func TestAWatchThatCannotSeeStopsWithinItsBound(t *testing.T) {
-	f := &fake{backlogs: map[string]Backlog{"auditor": {}}}
-	every, timeout, misses := 10*time.Millisecond, 60*time.Millisecond, 3
-	w, err := New(context.Background(), Config{Ceilings: ceilings, Sources: f, Every: every, Timeout: timeout,
-		Misses: misses, Clock: time.Now})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var stoppedAt time.Time
-	var failedAt time.Time
-	done := make(chan []string, 1)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() { done <- w.Watch(ctx, func([]string) { stoppedAt = time.Now() }) }()
-	time.Sleep(5 * every)
-	failedAt = time.Now()
-	f.mu.Lock()
-	f.hang = map[string]bool{"cpu": true, "undelivered:auditor": true, "oldest:auditor": true, "pending": true,
-		"booked": true}
-	f.mu.Unlock()
-	if why := <-done; len(why) != 1 {
-		t.Fatalf("the watch returned %v", why)
-	}
-	bound := time.Duration(misses)*max(every, timeout) + timeout
-	if took := stoppedAt.Sub(failedAt); took > bound+300*time.Millisecond {
-		t.Fatalf("decided to stop %v after the reads stopped answering, past its bound of %v", took, bound)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		defer close(release)
+		f := &fake{backlogs: map[string]Backlog{"auditor": {}}, release: release}
+		every, timeout, misses := 10*time.Millisecond, 60*time.Millisecond, 3
+		w, err := New(context.Background(), Config{Ceilings: ceilings, Sources: f, Every: every, Timeout: timeout,
+			Misses: misses, Clock: time.Now})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stoppedAt time.Time
+		var failedAt time.Time
+		done := make(chan []string, 1)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		// Half an interval past the fifth look: each made its five reads.
+		var reads atomic.Int64
+		f.mu.Lock()
+		f.during = func() { reads.Add(1) }
+		f.mu.Unlock()
+		go func() { done <- w.Watch(ctx, func([]string) { stoppedAt = time.Now() }) }()
+		time.Sleep(4*every + every/2)
+		synctest.Wait()
+		if got := reads.Load(); got != 5*5 {
+			t.Fatalf("%d reads in the first %v, want five looks' 25", got, 4*every+every/2)
+		}
+		failedAt = time.Now()
+		f.mu.Lock()
+		f.hang = map[string]bool{"cpu": true, "undelivered:auditor": true, "oldest:auditor": true, "pending": true,
+			"booked": true}
+		f.mu.Unlock()
+		if why := <-done; len(why) != 1 {
+			t.Fatalf("the watch returned %v", why)
+		}
+		// The next look is half an interval on, and each takes its timeout.
+		want := every/2 + time.Duration(misses)*timeout
+		bound := time.Duration(misses)*max(every, timeout) + timeout
+		if took := stoppedAt.Sub(failedAt); took != want || took > bound {
+			t.Fatalf("decided to stop %v after the reads stopped answering, want %v, and within %v", took, want, bound)
+		}
+	})
 }
