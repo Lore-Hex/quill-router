@@ -24,7 +24,7 @@ from scripts.pricing.manifest import (
     models_requiring_canary,
     write_discovered_chat_manifest,
 )
-from trusted_router.provider_contracts import FAL_SQUARE_IMAGES
+from trusted_router.provider_contracts import FAL_JPEG_IMAGES, FAL_KONTEXT_IMAGES, FAL_SQUARE_IMAGES
 
 SLUG = "fal"
 API_BASE = "https://api.fal.ai/v1"
@@ -81,7 +81,12 @@ def _price_for_1024_square(
 ) -> int:
     # Schnell uses literal megapixels. Other endpoints meter the same
     # 1024px square differently, as confirmed by X-Fal-Billable-Units.
-    unit = "units" if endpoint in {"ideogram/v4", "ideogram/v4/fast", "ideogram/v4/instant"} else "megapixels"
+    if endpoint in {"ideogram/v4", "ideogram/v4/fast", "ideogram/v4/instant"}:
+        unit = "units"
+    elif endpoint in {FAL_SQUARE_IMAGES[mid][0] for mid in FAL_KONTEXT_IMAGES}:
+        unit = "images"
+    else:
+        unit = "megapixels"
     microdollars = _unit_price(payload, endpoint, unit) * units * 1_000_000
     return int(microdollars.to_integral_value(ROUND_CEILING))
 
@@ -173,26 +178,29 @@ def _h3_max_standard_rates(page: str) -> dict[str, int]:
     }
 
 
-def _valid_canary_image(payload: object) -> bool:
+def _valid_canary_image(payload: object, image_format: str = "png") -> bool:
     if not isinstance(payload, dict):
         return False
     images = payload.get("images")
     nsfw = payload.get("has_nsfw_concepts")
-    if not isinstance(images, list) or len(images) != 1 or nsfw != [False]:
+    if not isinstance(images, list) or len(images) != 1 or not isinstance(nsfw, list) or len(nsfw) != 1 or nsfw[0] is not False:
         return False
     image = images[0]
     if not isinstance(image, dict) or image.get("width") != 1024 or image.get("height") != 1024:
         return False
-    if image.get("content_type") != "image/png":
+    if image_format not in {"png", "jpeg"} or image.get("content_type") != f"image/{image_format}":
         return False
     url = image.get("url")
-    prefix = "data:image/png;base64,"
+    prefix = f"data:image/{image_format};base64,"
     if not isinstance(url, str) or not url.startswith(prefix):
         return False
     try:
         raw = base64.b64decode(url[len(prefix) :], validate=True)
         with Image.open(BytesIO(raw)) as decoded:
-            return decoded.format == "PNG" and decoded.size == (1024, 1024)
+            if decoded.format != image_format.upper() or decoded.size != (1024, 1024):
+                return False
+            decoded.load()
+            return True
     except (binascii.Error, OSError, ValueError):
         return False
 
@@ -229,6 +237,12 @@ def _probe_generation(api_key: str, mid: str = MODEL_ID) -> bool:
         url = f"https://fal.run/{FAL_SQUARE_IMAGES[mid][0]}"
         if mid == "krea/krea-3":
             del body["num_images"]
+        if mid in FAL_JPEG_IMAGES:
+            del body["enable_safety_checker"]
+            body.update(safety_tolerance="1", output_format="jpeg")
+        if mid in FAL_KONTEXT_IMAGES:
+            del body["image_size"]
+            body["aspect_ratio"] = "1:1"
     try:
         response = httpx.post(
             url,
@@ -241,7 +255,7 @@ def _probe_generation(api_key: str, mid: str = MODEL_ID) -> bool:
             units = response.headers.get_list("X-Fal-Billable-Units")
             if len(units) != 1 or Decimal(units[0]) != Decimal(FAL_SQUARE_IMAGES[mid][2]):
                 return False
-        return response.status_code == 200 and _valid_canary_image(response.json())
+        return response.status_code == 200 and _valid_canary_image(response.json(), body["output_format"])
     except (httpx.HTTPError, InvalidOperation, TypeError, ValueError):
         return False
 
