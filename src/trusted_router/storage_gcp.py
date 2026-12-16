@@ -67,6 +67,7 @@ from trusted_router.routable_payouts import (
     payout_entity_id,
     validate_routable_release_status,
 )
+from trusted_router.safe_logging import safe_log
 from trusted_router.scopes import batch_marked
 from trusted_router.security import lookup_hash_api_key, verify_api_key
 from trusted_router.spend_windows import KeyLimitReserveResult
@@ -3664,7 +3665,9 @@ class SpannerStore(OperationalAnalyticsReads):
                     is not None
                 ):
                     return False, ()
-                log.warning(
+                safe_log(
+                    log,
+                    logging.WARNING,
                     "credit.uncredited_trust_fact_credited provider=%s payment_ref=%s "
                     "fact_event_id=%s event_id=%s",
                     trust_event.provider,
@@ -3776,7 +3779,9 @@ class SpannerStore(OperationalAnalyticsReads):
 
         result = self._run_in_transaction(txn)
         if result.outcome in {"stale", "illegal"}:
-            log.warning(
+            safe_log(
+                log,
+                logging.WARNING,
                 "trust.adverse_transition_%s provider=%s adverse_ref=%s status=%s",
                 result.outcome,
                 event.provider,

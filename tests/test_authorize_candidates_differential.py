@@ -50,7 +50,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 from starlette.requests import Request
 
-from tests.gateway_origin_contract import MODEL_REGIONS, PROVIDER_REGIONS
+from tests.gateway_origin_contract import CREDENTIAL_REGIONS, MODEL_REGIONS, PROVIDER_REGIONS
 from tests.lifecycle_clock import CATALOG_CLOCK
 from tests.pinned_manifests import serve_committed_route, serve_manifest_rows
 from tests.test_gateway_authorize_spanner_operations import _seed_typed_gateway_store
@@ -398,7 +398,14 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
                     candidates = old_chat(normalized, *args[1:], **kwargs)
                 except HTTPException as exc:
                     raise _reference_decide_refusal(exc, body) from None
-                return _reference_private_candidates(_reference_context_candidates(candidates, body))
+                admitted = _reference_private_candidates(_reference_context_candidates(candidates, body))
+                # The frozen provider-only region predicate cannot distinguish
+                # a customer's key from a managed one. Check the raw origin here.
+                return RoutingCandidates([
+                    (m, e) for m, e in admitted
+                    if (e.provider, e.usage_type) not in CREDENTIAL_REGIONS
+                    or body.region in CREDENTIAL_REGIONS[e.provider, e.usage_type]
+                ], admitted.effective_preferences)
 
             scope.setattr(module, "chat_route_endpoint_candidates", reference_chat)
             old_available = module.provider_model_available_from_gateway_region

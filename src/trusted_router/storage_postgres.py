@@ -85,6 +85,7 @@ from trusted_router.routable_payouts import (
     payout_entity_id,
     validate_routable_release_status,
 )
+from trusted_router.safe_logging import safe_log
 from trusted_router.scopes import validate_api_key_scopes
 from trusted_router.security import (
     hash_api_key,
@@ -5273,7 +5274,9 @@ class PostgresStore(OperationalAnalyticsReads):
                 fact_event_id = str(existing[0])
                 if self._read_entity_tx(conn, "stripe_event", fact_event_id, dict) is not None:
                     return False
-                log.warning(
+                safe_log(
+                    log,
+                    logging.WARNING,
                     "credit.uncredited_trust_fact_credited provider=%s payment_ref=%s "
                     "fact_event_id=%s event_id=%s",
                     provenance.provider,

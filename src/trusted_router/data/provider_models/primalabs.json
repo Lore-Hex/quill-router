@@ -154,15 +154,42 @@
       "supported_sampling_parameters": [
         "max_tokens"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 135000,
       "output_token_price_per_m": 540000,
       "cached_input_token_price_per_m": 2700,
-      "missing_since": "2026-12-16"
+      "missing_since": "2026-12-16",
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "primalabs-ai/Kimi-K3.1-Pro",
+      "title": "primalabs-ai/Kimi-K3.1-Pro",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "moonshotai/kimi-k3.1-pro",
+      "upstream_id": "primalabs-ai/Kimi-K3.1-Pro",
+      "context_length": 1048576,
+      "max_output_tokens": 32768,
+      "supported_sampling_parameters": [
+        "max_tokens"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 189000,
+      "output_token_price_per_m": 7200000,
+      "cached_input_token_price_per_m": 180000
     }
   ],
   "source": "https://api.primalabs.ai/v1/models",
-  "generated_at": "2026-12-16T19:04:46Z",
+  "generated_at": "2026-12-16T22:45:40Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 6
+  "model_count": 7
 }
