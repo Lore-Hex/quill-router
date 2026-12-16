@@ -1316,6 +1316,9 @@ func localStore(t *testing.T, answer func(ctx context.Context, call string) erro
 // session, and otherwise Unknown at InsertDeadline and ReadBackDeadline
 // together, the read-back's time starting when the insert's is spent.
 func TestAnInsertTakesItsTwoDeadlinesAndNoMore(t *testing.T) {
+	// With an emulator named the client does not ask where it runs, which on
+	// a cloud machine is a request over connections made outside the bubble.
+	t.Setenv("SPANNER_EMULATOR_HOST", "local.invalid:1")
 	before := withTimeout
 	withTimeout = context.WithTimeout
 	defer func() { withTimeout = before }()
