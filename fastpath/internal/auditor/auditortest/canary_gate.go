@@ -595,8 +595,8 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 
 	var totalSucc, shapeCharged, shapeReturn int64
 	// The commit the bucket before leaves for this one to make up, with the
-	// bytes of that bucket.
-	var openDiff, openEst int64
+	// most it can have been estimated at, and the bytes of that bucket.
+	var openDiff, openMax, openEst int64
 	openBytes := new(big.Rat)
 	if windowValid {
 		for bEnd := startUTC.Add(10 * time.Minute); !bEnd.After(endUTC); bEnd = bEnd.Add(10 * time.Minute) {
@@ -657,14 +657,17 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 				avgBytes = *row.AvgBytes
 			}
 			// Every aborted attempt was retried within the bucket. So, without
-			// the retries, Spanner's count is of the transactions the node asked for.
-			if retries < 0 || attempts < retries || aborts != retries || commits < attempts-retries || commits > attempts {
+			// the retries, Spanner's count is of the transactions the node asked
+			// for, and a bucket with any attempts has a first one.
+			if retries < 0 || attempts < retries || attempts == retries && attempts > 0 ||
+				aborts != retries || commits < attempts-retries || commits > attempts {
 				fail("inconsistent bucket counts for " + bEnd.Format(time.RFC3339))
 				continue
 			}
 			diff, ok := sumChecked(attempts-retries, -bInv)
 			est, estOK := sumChecked(openEst, bEstBytes)
-			if !ok || !estOK {
+			most, mostOK := sumChecked(openMax, bEstBytes)
+			if !ok || !estOK || !mostOK {
 				fail("counter overflow in bucket " + bEnd.Format(time.RFC3339))
 				continue
 			}
@@ -673,6 +676,9 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 				fail("avg_bytes exceeds estimate")
 			}
 			written := avg.Mul(avg, big.NewRat(attempts, 1))
+			if written.Cmp(big.NewRat(most, 1)) > 0 {
+				fail("avg_bytes exceeds estimate")
+			}
 			written.Add(written, openBytes)
 			// The node counts a commit by its commit timestamp and Spanner when it
 			// completes. So one under way at an edge can be missing from its bucket
@@ -680,14 +686,14 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 			// Any other difference holds.
 			switch {
 			case diff == openDiff:
-				openDiff, openEst, openBytes = 0, 0, new(big.Rat)
+				openDiff, openMax, openEst, openBytes = 0, 0, 0, new(big.Rat)
 				if written.Cmp(big.NewRat(est, 1)) > 0 {
 					fail("avg_bytes exceeds estimate")
 				}
 			case openDiff == 0 && diff == -1 && byEnd[bEnd].Successes > 0 && bEnd.Before(endUTC):
-				openDiff, openEst, openBytes = 1, est, written
+				openDiff, openMax, openEst, openBytes = 1, byEnd[bEnd].EstBytesMax, est, written
 			default:
-				openDiff, openEst, openBytes = 0, 0, new(big.Rat)
+				openDiff, openMax, openEst, openBytes = 0, 0, 0, new(big.Rat)
 				fail("bucket count mismatch at " + bEnd.Format(time.RFC3339))
 			}
 		}

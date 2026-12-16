@@ -2592,9 +2592,9 @@ sudo sha256sum /proc/$(systemctl show fastpath -p MainPID --value)/exe && cat /p
 Confirm the start digest equals the deployed `NotFound`-fix predecessor's
 `fastpath` digest (not the new pin). Recheck that both the digest and `boot_id`
 still match the original start values at `COLLECT_UTC` **and again immediately
-before resetting `$PEER_NODE`** (including after any count-mismatch fresh
-observation or window extension). If either changed, or the start digest
-already matched the new pin, the observation is **void**.
+before resetting `$PEER_NODE`** (including after any window extension). If
+either changed, or the start digest already matched the new pin, the
+observation is **void**.
 
 Also recheck that `$CANARY_NODE`'s `MainPID` and `ExecMainStartTimestamp`
 still match `PROC_PID` and `PROC_START_UTC` at `COLLECT_UTC` and immediately
@@ -2602,10 +2602,10 @@ before proceeding.
 
 ### 3. Choose the aligned window and freeze timestamps
 
-Compare aligned 10-minute UTC buckets only (do not use `TXN_STATS_TOP_MINUTE`,
-except in count-mismatch recovery, or a byte aggregate, except of two buckets
-that step 6 reconciles together). Let `truncate_to_minute(t)` truncate `t` down to
-its UTC minute (`:00Z`), and `minuteEnd(t) = truncate_to_minute(t) + 1m`.
+Compare aligned 10-minute UTC buckets only (do not decide on
+`TXN_STATS_TOP_MINUTE` or a byte aggregate, except of two buckets that step 6
+reconciles together). Let `truncate_to_minute(t)` truncate `t` down to its UTC
+minute (`:00Z`), and `minuteEnd(t) = truncate_to_minute(t) + 1m`.
 
 1. **`[START_UTC, END_UTC)`:** pick exact 10-minute UTC boundaries (`:00:00Z`,
    `:10:00Z`, `:20:00Z`, `:30:00Z`, `:40:00Z`, `:50:00Z`) with `START_UTC`
@@ -2741,9 +2741,10 @@ invocations). A bucket `B_j` is **reconciled** iff:
 3. `TXN_STATS_TOP_10MINUTE` has **exactly 1** row with
    `interval_end == bucket_end_j` and
    `transaction_tag == 'fastpath-commit-v2'`, or none if
-   `node_invocations == 0`, with all selected columns non-null.
+   `node_invocations == 0`, with all selected columns non-null and every
+   measurement finite and not negative.
 4. Every aborted attempt was retried within the bucket:
-   `0 <= commit_retry_count <= attempt_count`,
+   `commit_retry_count < attempt_count` (or both `0`),
    `commit_abort_count == commit_retry_count`, and
    `attempt_count - commit_retry_count <= commit_attempt_count <= attempt_count`.
 5. `transactions == node_invocations`, where
@@ -2761,11 +2762,13 @@ timestamp and Spanner when it completes, so one commit can be missing from its
 own bucket and extra in the next. Two neighbouring buckets `B_j` and `B_j+1`
 that meet items 1 to 4 but not 5 are reconciled together iff
 `transactions - node_invocations` is `-1` in `B_j` and `+1` in `B_j+1`, and the
-node's `bucket_end_j` line has `successes > 0`. Check the first comparison of
-item 6 on the sums of the two buckets, and the second on each. These are
-totals, so they cannot prove that the missing commit and the extra one are the
-same. Every other difference holds: one in the other direction, one that the
-next bucket does not cancel, a larger one, and one at `START_UTC` or `END_UTC`.
+node's `bucket_end_j` line has `successes > 0`. Both meet item 6, except that
+the first comparison for `B_j+1` adds that line's `est_bytes_max`, the most the
+commit can have been estimated at, and the sums of the two buckets meet it too.
+These are totals, so they cannot prove that the missing commit and the extra one
+are the same. Every other difference holds: one in the other direction, one that
+the next bucket does not cancel, a larger one, and one at `START_UTC` or
+`END_UTC`.
 
 ### 7. Decision rule
 
@@ -2848,36 +2851,15 @@ pin revert (below).
     work in flight), or Spanner high-priority CPU approaching or
     breaching the 45% alarm
     (`scripts/deploy/spanner-alerts/high-priority-cpu.yaml`).
-- **Count-mismatch recovery:** a difference left by a commit under way at
-  `END_UTC` may be cancelled by extending `END_UTC` one bucket. Otherwise,
-  extending keeps an already-failed bucket inside `B_1..B_K` forever. If a
-  bucket `B_fail` fails **solely** step 6's items 4 and 5, apply step 6's items
-  3 to 6 to its ten minutes and one minute either side, each minute in place of
-  a bucket: one line of the node, and one row of step 4's query on
-  `SPANNER_SYS.TXN_STATS_TOP_MINUTE` (kept for 6 hours) with
-  `interval_end >= bucket_start AND interval_end < bucket_end + 2m`. `B_fail` is
-  recoverable only if every one of the twelve minutes is reconciled, alone or
-  with one neighbour, bytes included. Otherwise hold: a transaction that one
-  side cannot account for is a fault to find, not noise. `$PEER_NODE` identity
-  must be unchanged and no other void or stop condition may have fired
-  (`late_total > 0` is **not** eligible). Record the rows in the rollout log,
-  then start
-  a **fresh aligned observation**
-  `[START_UTC_2, END_UTC_2)` with `START_UTC_2 >= bucket_end(B_fail)` on an
-  exact 10-minute UTC boundary. Wait for `CUTOFF_UTC_2`, record `FREEZE_UTC_2`,
-  freeze aligned
-  `DECISION_UTC_2 >= max(CUTOFF_UTC_2 + 1m, minuteEnd(cutoff2_emit_timestamp), truncate_to_minute(FREEZE_UTC_2))`
-  (evaluated against the recorded `FREEZE_UTC_2`), and wait until
-  `COLLECT_UTC_2 >= DECISION_UTC_2 + 1m`. All startup-to-decision checks still
-  cover the entire process life `L_0..DECISION_UTC_2` (with `late_total == 0`
-  and `in_flight == 0` on `DECISION_UTC_2`, advancing the decision boundary if
-  `in_flight > 0` while keeping `[START_UTC_2, END_UTC_2)` and `CUTOFF_UTC_2`,
-  plus `underestimates`, `failures`, `malformed`, `skipped`, identities, alerts
-  including integrity alerts, diagnostics through `COLLECT_UTC_2`, and
-  `$CANARY_NODE` `PROC_PID`/`PROC_START_UTC`), and `$PEER_NODE` identity
-  still spans from the original `START_UTC` through the final pre-rollout
-  recheck. Active reconciled buckets, shape sums, and the 60-minute extension
-  cap below apply to `[START_UTC_2, END_UTC_2)`.
+- **Count mismatch:** if only the last bucket is not reconciled, by `-1` with
+  `successes > 0` on its last line, a commit was under way at `END_UTC`: extend
+  `END_UTC` one bucket, past the cap below if need be, and evaluate again.
+  Otherwise hold and find the transaction that one side cannot account for.
+  `SPANNER_SYS.TXN_STATS_TOP_MINUTE` has the same columns by the minute for 6
+  hours. No mismatch is waived, and `START_UTC` never moves past a bucket that
+  failed. If the investigation clears the release, record it in the rollout
+  log, repeat step 1 on `$CANARY_NODE`, and observe from its new
+  `PROC_START_UTC`.
 - **Extend and 60-minute quiet-window cap (do not roll `$PEER_NODE` yet):**
   no void or stop condition fired (so `sum(node_successes) >= 1`), but summing
   **only inside reconciled buckets `B_1..B_K`** of the current window yields `0`

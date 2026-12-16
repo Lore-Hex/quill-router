@@ -956,7 +956,7 @@ retained deliveries are bounded only by time and memory and are monitored via
 | `max_batch_ms` | Max (do not sum) | Longest single `Store.Commit` duration in ms in the minute. | Diagnostic context (compare against 15 s `StoreDeadline` and ~45 s with rollback). |
 | `max_round_ms` | Max (do not sum) | Longest `Runtime.round` duration in ms in the minute (accumulated across rounds, not overwritten). | Diagnostic context for multi-batch rounds. |
 | `est_bytes_sum` | Counter (sum, clamped at `MaxInt64`) | Sum of `EstBytes` across clean single-callback committed transactions. | Summed per 10-minute bucket as `node_est_bytes_sum`; gate checks unrounded `avg_bytes` times `attempt_count`, and times `node_successes`, against it (step 6, also for two buckets reconciled together). |
-| `est_bytes_max` | Max (do not sum) | Maximum per-transaction `EstBytes` in the minute. | Diagnostic context (compare against `MaxCommitBytes`). |
+| `est_bytes_max` | Max (do not sum) | Maximum per-transaction `EstBytes` in the minute. | Diagnostic context (compare against `MaxCommitBytes`); on a bucket's last line, the most a commit under way at that edge can add to the next bucket's estimate (step 6). |
 | `est_mut_sum` | Counter (sum, clamped at `MaxInt64`) | Sum of `EstMutations` across clean single-callback committed transactions. | Diagnostic context beside `actual_mut_sum`. |
 | `est_mut_max` | Max (do not sum) | Maximum per-transaction `EstMutations` in the minute. | Diagnostic context (compare against `MaxCommitMutations`). |
 | `actual_mut_sum` | Counter (sum, clamped at `MaxInt64`) | Sum of `CommitStats.MutationCount` across clean single-callback commits with `StatsPresent`. | Diagnostic context beside `est_mut_sum`. |

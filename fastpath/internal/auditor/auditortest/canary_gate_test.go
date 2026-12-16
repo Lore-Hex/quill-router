@@ -632,7 +632,8 @@ func TestEvalCanaryGateReconcilesBucketCounts(t *testing.T) {
 		avgBytes                           float64
 	}
 	// The first bucket holds one commit with the required shapes. The cases are
-	// about the three after it; each commit is estimated at 10,000 bytes.
+	// about the three after it; each commit is estimated at 10,000 bytes, and at
+	// 4,000 in minute 18.
 	for _, tc := range []struct {
 		name string
 		node []node
@@ -665,14 +666,16 @@ func TestEvalCanaryGateReconcilesBucketCounts(t *testing.T) {
 		{"bytes over the estimate", []node{{12, 2}}, [3]*row{{2, 2, 0, 0, 10_001}}, bytes},
 		{"bytes over the estimate, averaged with an aborted attempt", []node{{12, 1}}, [3]*row{{2, 2, 1, 1, 5_000.5}}, bytes},
 		{"bytes over the estimate, past the edge", []node{{20, 2}}, [3]*row{{1, 1, 0, 0, 5_000}, {1, 1, 0, 0, 30_000}}, bytes},
-		{"bytes over the estimate, only with those past the edge", []node{{20, 3}}, [3]*row{{2, 2, 0, 0, 10_000}, {1, 1, 0, 0, 15_000}}, bytes},
-		{"bytes over the estimate, made up past the edge", []node{{20, 2}, {22, 1}}, [3]*row{{1, 1, 0, 0, 21_000}, {2, 2, 0, 0, 4_000}}, bytes},
-		{"bytes at the estimate, past the edge", []node{{20, 2}}, [3]*row{{1, 1, 0, 0, 5_000}, {1, 1, 0, 0, 15_000}}, ""},
+		{"bytes over the estimate, only with those past the edge", []node{{18, 1}, {20, 1}}, [3]*row{{1, 1, 0, 0, 4_000.5}, {1, 1, 0, 0, 10_000}}, bytes},
+		{"bytes over the estimate of any commit beside the edge", []node{{19, 1}, {20, 1}}, [3]*row{{1, 1, 0, 0, 5_000}, {1, 1, 0, 0, 10_000.5}}, bytes},
+		{"bytes over the estimate, made up past the edge", []node{{20, 2}, {22, 1}}, [3]*row{{1, 1, 0, 0, 10_000.5}, {2, 2, 0, 0, 4_000}}, bytes},
+		{"bytes at the estimate, past the edge", []node{{20, 2}}, [3]*row{{1, 1, 0, 0, 10_000}, {1, 1, 0, 0, 10_000}}, ""},
 
 		{"a retry from before the window, beside an unreported commit", []node{{12, 1}}, [3]*row{{2, 2, 0, 1, 10}}, inconsistent},
 		{"an abort never retried", []node{{12, 6}}, [3]*row{{6, 6, 1, 0, 10}}, inconsistent},
 		{"negative attempts", nil, [3]*row{{-1, -1, 0, 0, 10}}, inconsistent},
 		{"negative retries", []node{{12, 5}}, [3]*row{{4, 5, -1, -1, 10}}, inconsistent},
+		{"nothing but a retry", nil, [3]*row{{1, 1, 1, 1, 0}}, inconsistent},
 		{"more retries than attempts", nil, [3]*row{{1, 1, 2, 2, 10}}, inconsistent},
 		{"more commits than attempts", []node{{12, 5}}, [3]*row{{5, 6, 0, 0, 10}}, inconsistent},
 		{"fewer commits than transactions", []node{{12, 5}}, [3]*row{{5, 4, 0, 0, 10}}, inconsistent},
@@ -680,9 +683,13 @@ func TestEvalCanaryGateReconcilesBucketCounts(t *testing.T) {
 		in := makeWindowInput(4, 1, 1, 1, 1)
 		for _, n := range tc.node {
 			end := in.StartUTC.Add(time.Duration(n.minute) * time.Minute)
+			est := int64(10_000)
+			if n.minute == 18 {
+				est = 4_000
+			}
 			i := slices.IndexFunc(in.Lines, func(l string) bool { return strings.Contains(l, "window_end="+end.Format(time.RFC3339)) })
 			in.Lines[i] = formatTallyLine(Tally{WindowEnd: end, PeriodSeconds: 60, Rounds: 60, Attempts: n.commits, Successes: n.commits,
-				StatsCallbacks: n.commits, AcceptedEntries: n.commits, CommittedLeases: n.commits, EstBytesSum: 10_000 * n.commits})
+				StatsCallbacks: n.commits, AcceptedEntries: n.commits, CommittedLeases: n.commits, EstBytesSum: est * n.commits, EstBytesMax: est})
 		}
 		for i, r := range tc.rows {
 			if r != nil {
