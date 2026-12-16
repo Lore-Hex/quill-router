@@ -11,6 +11,7 @@ PROVIDER_REGIONS = dict.fromkeys(
      "hetzner", "lithosai"), _GCP,
 )
 PROVIDER_REGIONS["confidential-ai"] = frozenset()
+CREDENTIAL_REGIONS = {("friendli", "Credits"): _GCP}
 _GCP_ROUTES = {
     ("atlas-cloud", "midjourney/niji-8"),
     ("atlas-cloud", "midjourney/v8.1"),
@@ -141,9 +142,10 @@ MODEL_REGIONS = {
 }
 
 
-def requires_explicit_origin(provider: str, model: str) -> bool:
+def requires_explicit_origin(provider: str, model: str, usage_type: str) -> bool:
     return (
         provider in {"amazon-bedrock", "maple"}
+        or (provider, usage_type) in CREDENTIAL_REGIONS
         or provider in PROVIDER_REGIONS
         or (provider, model) in MODEL_REGIONS
     )

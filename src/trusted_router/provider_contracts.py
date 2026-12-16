@@ -117,10 +117,6 @@ _NATIVE_HOSTED_MODEL_EXCEPTIONS = frozenset({
 # own BYOK credentials. Crusoe (held October 3) was cleared on October 5 after
 # its replacement key passed paid-path canaries.
 PREPAID_PROVIDER_HOLD_REASONS: dict[str, str] = {
-    # Dec 16: Friendli's public /models still returns 200, but inference
-    # rejects the managed key as expired (HTTP 401, QUILL-ROUTER-NZ/P0).
-    # Lift after rotating the key and verifying managed inference.
-    "friendli": "operator-credential-rejected",
     # November 6: direct API HTTP 429 / code 1102, "Account balance not
     # enough". Joseph requested the managed route stay unavailable. Clear
     # only after funding and a successful paid-path recovery canary.
@@ -475,6 +471,11 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
 }
 # No discovered sibling inherits the attested gateway contract.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER["confidential-ai"] = frozenset()
+# The team-scoped Friendli credential is only provisioned on GCP. Customer
+# keys do not use the operator's team, so this is not a provider-wide rule.
+CREDENTIAL_GATEWAY_REGIONS = {
+    ("friendli", "Credits"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+}
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
 OPENAI_IMAGE_26 = ("openai/gpt-image-2.6-flare", "openai/gpt-image-2.6-sunburst")
@@ -670,6 +671,11 @@ def provider_model_has_private_price_tier_basis(provider_slug: str, model_id: st
         provider_slug == provider and model_id == model
         for provider, model in PRIVATE_PRICE_TIER_BASIS_PROVIDER_MODELS
     )
+
+
+def credential_available_from_gateway_region(provider: str, usage_type: str, origin: str | None) -> bool:
+    regions = CREDENTIAL_GATEWAY_REGIONS.get((provider, usage_type))
+    return regions is None or origin in regions
 
 
 def provider_model_available_from_gateway_region(

@@ -19,6 +19,7 @@ from typing import Any
 import stripe
 
 from trusted_router.config import Settings
+from trusted_router.safe_logging import safe_log
 from trusted_router.storage import STORE
 from trusted_router.storage_models import User, Workspace
 
@@ -66,7 +67,9 @@ def payment_account_signals(workspace: Workspace, user_id: str | None) -> dict[s
             # Strong read: a top-up seconds earlier must count as prior funding.
             prior_topup = STORE.get_lifetime_topup_microdollars(user_id)
         except Exception:  # noqa: BLE001 - signals are advisory; the payment goes on.
-            log.warning(
+            safe_log(
+                log,
+                logging.WARNING,
                 "stripe_radar.account_signals_partial workspace=%s",
                 workspace.id,
                 exc_info=True,
