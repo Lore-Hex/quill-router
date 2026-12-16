@@ -92,7 +92,7 @@
         "top_logprobs",
         "top_p"
       ],
-      "input_token_price_per_m": 798000,
+      "input_token_price_per_m": 769500,
       "output_token_price_per_m": 3500000,
       "cached_input_token_price_per_m": 160000
     },
@@ -367,11 +367,11 @@
         "top_p"
       ],
       "routable": true,
-      "input_token_price_per_m": 175000,
+      "input_token_price_per_m": 150000,
       "output_token_price_per_m": 800000,
       "cached_input_token_price_per_m": 6000
     }
   ],
-  "generated_at": "2026-12-16T13:06:05Z",
+  "generated_at": "2026-12-16T15:08:31Z",
   "model_count": 8
 }

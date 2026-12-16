@@ -46,10 +46,10 @@
   },
   "amazon-bedrock": {
     "card_version": 2,
-    "model_count": 39,
+    "model_count": 38,
     "name": "Amazon Bedrock",
     "privacy": "Policy documented",
-    "route_count": 78,
+    "route_count": 76,
     "route_mode": "Prepaid + BYOK",
     "slug": "amazon-bedrock"
   },
@@ -307,10 +307,10 @@
   },
   "featherless": {
     "card_version": 2,
-    "model_count": 217,
+    "model_count": 235,
     "name": "Featherless AI",
     "privacy": "Zero retention",
-    "route_count": 217,
+    "route_count": 235,
     "route_mode": "Prepaid",
     "slug": "featherless"
   },
@@ -694,10 +694,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 7,
+    "model_count": 8,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 7,
+    "route_count": 8,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -1018,10 +1018,10 @@
   },
   "venice": {
     "card_version": 2,
-    "model_count": 54,
+    "model_count": 56,
     "name": "Venice",
     "privacy": "Policy documented",
-    "route_count": 101,
+    "route_count": 105,
     "route_mode": "Prepaid + BYOK",
     "slug": "venice"
   },
@@ -1054,11 +1054,11 @@
   },
   "wandb": {
     "card_version": 2,
-    "model_count": 23,
+    "model_count": 24,
     "name": "CoreWeave",
     "page_slug": "coreweave",
     "privacy": "Policy documented",
-    "route_count": 23,
+    "route_count": 24,
     "route_mode": "Prepaid",
     "slug": "wandb"
   },
