@@ -11,23 +11,29 @@
 <li>Create a key in <a href="/console/api-keys">Console → API Keys</a> and export it as <code>TRUSTEDROUTER_API_KEY</code>.</li>
 <li>Add these lines to <code>~/.config/freefall/config.toml</code>:</li>
 </ol>
-<pre data-example="config-toml"><code>[base_urls]
+<pre data-example="config-toml"><code>provider = "openai-compatible:google/gemini-3.1-flash-lite"
+decider = "structured:openai-compatible:google/gemini-3.1-flash-lite"
+
+[base_urls]
 openai-compatible = "{{ api_base_url }}"
 
 [keys]
 openai-compatible = "TRUSTEDROUTER_API_KEY"</code></pre>
-<p><code>[keys]</code> names the environment variable that holds the key; the key itself never enters the file. Freefall ignores <code>base_urls</code> and <code>keys</code> in a <code>freefall.toml</code> inside a project folder, so put them in the user config above. Without the file, set <code>FREEFALL_OPENAI_COMPATIBLE_BASE_URL={{ api_base_url }}</code> and <code>OPENAI_COMPATIBLE_API_KEY</code> instead.</p>
+<p><code>provider</code> is the main model and <code>decider</code> the decision model, which answers short questions such as whether a step is done. Without these two lines Freefall keeps its defaults, an OpenRouter model and OpenAI's decision model. <code>[keys]</code> names the environment variable that holds the key; the key itself never enters the file. Freefall ignores <code>base_urls</code> and <code>keys</code> in a <code>freefall.toml</code> inside a project folder, so put them in the user config above. Without the file, set <code>FREEFALL_OPENAI_COMPATIBLE_BASE_URL={{ api_base_url }}</code> and <code>OPENAI_COMPATIBLE_API_KEY</code> instead.</p>
 <p>Then check the key and model, and try a task without acting on it:</p>
 <pre data-example="shell"><code>freefall doctor --ping --ping-spec openai-compatible:google/gemini-3.1-flash-lite
 freefall run --dry-run --provider openai-compatible:google/gemini-3.1-flash-lite \
   --text "open a new browser tab"</code></pre>
-<p><code>freefall doctor --ping</code> sends one short text request, so it checks the key and model before Freefall sees your screen. <code>--dry-run</code> shows what Freefall would do and clicks nothing.</p>
+<p><code>freefall doctor</code> also lists where each part of Freefall sends data, so check its output before the first real task. <code>freefall doctor --ping</code> sends one short text request, so it checks the key and model before Freefall sees your screen. <code>--dry-run</code> shows what Freefall would do and clicks nothing.</p>
+</section>
+<section class="content-section" id="voice"><h2>Where your voice goes</h2>
+<p>The settings above move the screen and the decisions to TrustedRouter, not speech-to-text. Freefall transcribes push-to-talk audio with OpenAI's <code>gpt-4o-mini-transcribe</code> by default. To keep audio on your Mac, add <code>stt = "whisper-local"</code> to the config (or pass <code>--stt whisper-local</code>) and run a local Whisper server as Freefall's README describes. The text of your request then still goes to the model you picked.</p>
 </section>
 <section class="content-section" id="app"><h2>Use it with the macOS app</h2>
 <p>The app's model picker lists a fixed set of providers, so start Freefall's brain yourself with TrustedRouter, and the app connects to it instead of starting its own:</p>
 <pre data-example="serve"><code>export TRUSTEDROUTER_API_KEY=your-trustedrouter-key
 freefall serve --provider openai-compatible:google/gemini-3.1-flash-lite</code></pre>
-<p>Start it before opening the app, or turn off "Start the brain automatically" in the app's Settings. A brain you start reads keys from its own environment, not from the app's Keychain, which is why the export comes first.</p>
+<p>Add <code>--decider</code> and <code>--stt</code> too if they aren't in your config. Start it before opening the app, or turn off "Start the brain automatically" in the app's Settings. A brain you start reads keys from its own environment, not from the app's Keychain, which is why the export comes first.</p>
 </section>
 <section class="content-section" id="models"><h2>Which model to choose</h2>
 <p>Freefall needs a model that reads images. Everything after <code>openai-compatible:</code> is the TrustedRouter model ID, slashes included.</p>
