@@ -133,8 +133,34 @@ _CARD_CHAT_FAMILIES = tuple(re.compile(pattern) for pattern in (
 ))
 
 
+# These four report an empty task list even on authenticated detail reads.
+# Only the exact checkpoints passed the native chat and usage canaries.
+_EMPTY_TASK_CHAT_CARDS = frozenset({
+    "mistralai/Devstral-Small-2505",
+    "mistralai/Devstral-Small-2507",
+    "mistralai/Magistral-Small-2506",
+    "mistralai/Magistral-Small-2507",
+})
+_REVIEWED_CHAT_CARDS = _EMPTY_TASK_CHAT_CARDS | {
+    "HuggingFaceH4/zephyr-7b-beta",
+    "Unbabel/Tower-Plus-2B",
+    "Unbabel/Tower-Plus-72B",
+    "aisingapore/Llama-SEA-LION-v3.5-8B-R",
+    "aisingapore/Qwen-SEA-LION-v4-32B-IT",
+    "arcee-ai/Arcee-Maestro-7B-Preview",
+    "deepcogito/cogito-v1-preview-llama-3B",
+    "deepcogito/cogito-v1-preview-llama-8B",
+    "microsoft/FrogBoss-32B-2510",
+    "nvidia/Llama3-ChatQA-1.5-8B",
+    "nvidia/OpenMath2-Llama3.1-8B",
+    "sarvamai/sarvam-m",
+    "swiss-ai/Apertus-70B-Instruct-2509",
+    "tokyotech-llm/Qwen3-Swallow-8B-RL-v0.2",
+}
+
+
 def _uses_chat_card(native: str) -> bool:
-    return any(pattern.fullmatch(native) for pattern in _CARD_CHAT_FAMILIES)
+    return native in _REVIEWED_CHAT_CARDS or any(pattern.fullmatch(native) for pattern in _CARD_CHAT_FAMILIES)
 
 
 # Shared serving is 256K; the API currently reports the base model's 1M.
@@ -194,6 +220,8 @@ def _priced_chat_family(native_id: str, row: dict[str, Any]) -> bool:
     if _uses_chat_card(native_id):
         # The paginated inventory can omit tasks; reject explicit non-chat listings.
         tasks = row.get("tasks")
+        if tasks == [] and native_id in _EMPTY_TASK_CHAT_CARDS:
+            tasks = None
         if tasks is not None and (not isinstance(tasks, list) or "conversational" not in tasks):
             return False
     elif not any(pattern.fullmatch(native_id) for pattern in _CHAT_FAMILIES):
@@ -510,6 +538,14 @@ CATALOG = DirectOpenAIProvider(
             "nvidia/nemotron-cascade-8b": 256,
             "nvidia/opencodereasoning-nemotron-1.1-32b": 256,
             "nvidia/openmath-nemotron-1.5b": 256,
+            "aisingapore/llama-sea-lion-v3.5-8b-r": 192,
+            "deepcogito/cogito-v1-preview-llama-3b": 192,
+            "deepcogito/cogito-v1-preview-llama-8b": 192,
+            "mistralai/magistral-small-2506": 192,
+            "mistralai/magistral-small-2507": 192,
+            "nvidia/openmath2-llama3.1-8b": 192,
+            "sarvamai/sarvam-m": 192,
+            "tokyotech-llm/qwen3-swallow-8b-rl-v0.2": 192,
         },
         canary_require_message=True,
         canary_require_usage=True,
