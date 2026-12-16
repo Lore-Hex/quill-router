@@ -5,6 +5,92 @@
 # partial deploys (`scripts/deploy/rollout.sh` to redeploy without
 # re-pushing secrets, etc.).
 
+# Replace email-shaped addresses with [address], keeping *.gserviceaccount.com
+# service accounts readable. Buffers output before printing and prints only a
+# fixed line if the filter fails. With no arguments, filters stdin to stdout.
+# With -- <cmd...> filters both stdout and stderr; with --stderr <cmd...>
+# leaves stdout unchanged and filters stderr.
+redact_addresses() {
+  if [ "${1-}" = "--" ] || [ "${1-}" = "--stderr" ]; then
+    local mode="$1"
+    shift
+    # Expand the repo's gc/gc_router_revision shell functions before applying
+    # redirections so bash forks and redirects only the external gcloud child,
+    # keeping the parent shell's stderr intact if a signal trap fires mid-call.
+    if [ "${1-}" = "gc" ]; then
+      shift
+      set -- gcloud --project "$PROJECT_ID" "$@"
+    elif [ "${1-}" = "gc_router_revision" ]; then
+      shift
+      if [[ "$(declare -f gc_router_revision 2>/dev/null)" == *"--execution-environment gen2"* ]]; then
+        set -- gcloud --project "$PROJECT_ID" "$@" --execution-environment gen2
+      else
+        set -- gcloud --project "$PROJECT_ID" "$@"
+      fi
+    fi
+    local err_file="" out_file="" status=0 filter_status=0
+    if ! err_file="$(mktemp "${TMPDIR:-/tmp}/tr-redact-err.XXXXXX" 2>/dev/null)"; then
+      printf '%s\n' "[output suppressed: address filter failed]" >&2
+      return 1
+    fi
+    if [ "$mode" = "--" ]; then
+      if ! out_file="$(mktemp "${TMPDIR:-/tmp}/tr-redact-out.XXXXXX" 2>/dev/null)"; then
+        rm -f "$err_file"
+        printf '%s\n' "[output suppressed: address filter failed]" >&2
+        return 1
+      fi
+      "$@" >"$out_file" 2>"$err_file" || status=$?
+      if [ -s "$out_file" ]; then
+        redact_addresses <"$out_file" || filter_status=1
+      fi
+      rm -f "$out_file"
+    else
+      "$@" 2>"$err_file" || status=$?
+    fi
+    if [ -s "$err_file" ]; then
+      redact_addresses <"$err_file" >&2 || filter_status=1
+    fi
+    rm -f "$err_file"
+    if [ "$status" -ne 0 ]; then
+      return "$status"
+    fi
+    return "$filter_status"
+  fi
+  local filtered=""
+  if ! filtered="$(
+    python3 -c '
+import re, string, sys
+# Each run of characters an address can hold is read once, so a long token
+# costs linear time, and a run holding any address is masked whole: the part
+# before @ may contain = / | and quotes, so it cannot be told from a prefix.
+run = re.compile(r"[^\s()<>\[\]\\,;:\x22]+")
+address = re.compile(r"[^@]@[\w-]+\.[\w-]")
+service = re.compile(r"[^@]+@[\w.-]+\.gserviceaccount\.com(?:/[^@]*)?", re.I)
+def mask(match):
+    text = match.group(0)
+    if not address.search(text):
+        return text
+    body = text.lstrip("\x27\x60")
+    core = body.rstrip(string.punctuation)
+    if service.fullmatch(core):
+        return text
+    return text[: len(text) - len(body)] + "[address]" + body[len(core) :]
+data = sys.stdin.buffer.read().decode("utf-8", "replace")
+for line in data.splitlines(True):
+    sys.stdout.write((run.sub(mask, line) if "@" in line else line).replace("\0", "\ufffd"))
+sys.stdout.write("\n__TR_REDACT_EOF__")
+' 2>/dev/null
+  )" || [[ "$filtered" != *$'\n__TR_REDACT_EOF__' ]]; then
+    printf '%s\n' "[output suppressed: address filter failed]"
+    return 1
+  fi
+  printf '%s' "${filtered%$'\n__TR_REDACT_EOF__'}"
+}
+
+if [ "${TR_LIB_HELPERS_ONLY:-0}" = "1" ]; then
+  return 0
+fi
+
 set -euo pipefail
 
 PROJECT_ID="${PROJECT_ID:-quill-cloud-proxy}"
@@ -139,6 +225,11 @@ gc_router_revision() {
 }
 
 PROJECT_NUMBER="$(gc projects describe "$PROJECT_ID" --format='value(projectNumber)')"
+# Keep gcloud HTTP tracing off so Cloud Run service, revision, and job
+# documents (including legacy plain-env values) are never printed to stderr.
+# Placed after PROJECT_NUMBER because that lookup does not read Cloud Run and
+# the Pool-armed rollout test checks the caller's setting on it.
+export CLOUDSDK_CORE_LOG_HTTP=false
 RUN_SERVICE_ACCOUNT="${RUN_SERVICE_ACCOUNT:-${PROJECT_NUMBER}-compute@developer.gserviceaccount.com}"
 # The regional control-plane services run under a dedicated identity. Keep it
 # separate from RUN_SERVICE_ACCOUNT, which still owns legacy jobs and

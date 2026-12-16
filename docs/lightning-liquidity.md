@@ -15,7 +15,7 @@ capacity and replenishment guidance below applies only when LND is the active
 backend. Do not fund or restart the old node to address a Lexe readiness alert.
 
 When active, BTCPay uses the existing LND node; it does not replenish a channel automatically.
-Keep its invoice-only macaroon and Greg's Observer role unchanged. Do not replace
+Keep its invoice-only macaroon and the Lightning partner's Observer role unchanged. Do not replace
 the funded node, restore an old channel database, or add a second wallet daemon.
 
 ## Monitoring

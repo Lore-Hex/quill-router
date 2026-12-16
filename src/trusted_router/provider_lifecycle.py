@@ -2131,7 +2131,7 @@ _RETIREMENTS = (
         upstream_ids=frozenset({"openai/gpt-oss-120b"}),
         effective_at=SAIL_GPT_OSS_120B_RETIREMENT_AT,
     ),
-    # Atlas Cloud's November 13 notice (colin.mo@atlascloud.ai) takes
+    # Atlas Cloud's November 13 notice takes
     # minimaxai/minimax-m3 and minimaxai/minimax-m2.7 offline at the end of
     # Friday 2026-11-13 PT (midnight PST = 2026-11-14 08:00 UTC), citing
     # "abnormalities" under investigation, so this may be temporary; drop the

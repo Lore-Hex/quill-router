@@ -4,25 +4,39 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import re
 from collections.abc import Iterable
 from typing import Any
 
 import httpx
+from email_validator import EmailNotValidError, validate_email
 
 from trusted_router.job_exit import run_job
 from trusted_router.storage_gcp import SpannerStore
 from trusted_router.storage_models import ProviderAccessGrant, User
 
-EMAIL = "provider.ops@nytex.com"
+EMAIL_ENV = "TR_PROVIDER_OPS_EMAIL"
 # Pin the verified principal as well as the primary email: do not follow a recycled address.
 USER_ID_SHA256 = "fdb07eadcf1084857cdf1b2758d3e2ff1d6fed54e4480fc05aab5c6aa7b818c1"
 DATABASE = ("quill-cloud-proxy", "trusted-router-nam6", "trusted-router")
 CATALOG = "https://trustedrouter.com/v1/providers"
 
 
+def ops_email() -> str:
+    """The operations account's address. It comes from the environment (a repository
+    secret in the deploy, which the runner masks in logs), so no address lives in this
+    public repository."""
+    value = os.environ.get(EMAIL_ENV, "").strip().lower()
+    try:
+        validate_email(value, check_deliverability=False)
+    except EmailNotValidError:
+        raise ValueError(f"{EMAIL_ENV} must name the provider operations account") from None
+    return value
+
+
 def valid_user(user: User | None) -> User:
-    if (user is None or user.email != EMAIL or not user.email_verified
+    if (user is None or user.email != ops_email() or not user.email_verified
             or user.suspended or user.disabled or user.account_closed_at
             or hashlib.sha256(user.id.encode()).hexdigest() != USER_ID_SHA256):
         raise ValueError("Expected the active, verified, pinned provider operations account")
@@ -49,7 +63,8 @@ def catalog_slugs() -> set[str]:
 
 def sync(store: SpannerStore, providers: Iterable[str], *, apply: bool) -> int:
     target = {checked_slug(p) for p in providers}
-    user = valid_user(store.find_user_by_email(EMAIL))
+    email = ops_email()
+    user = valid_user(store.find_user_by_email(email))
 
     def roles() -> dict[str, str]:
         return {g.provider: g.role for g in store.list_provider_access_for_user(user.id)}
@@ -65,7 +80,7 @@ def sync(store: SpannerStore, providers: Iterable[str], *, apply: bool) -> int:
         # Bind both identity rows and the destination grant to the same transaction.
         # A concurrent provisioner cannot overwrite a grant or upgrade its role here.
         read = store._read_entity_from
-        owner = read(transaction, "email_user", EMAIL, dict, timeout=7)
+        owner = read(transaction, "email_user", email, dict, timeout=7)
         if not owner or owner.get("user_id") != user.id:
             raise ValueError("Provider operations account mapping changed")
         valid_user(read(transaction, "user", user.id, User, timeout=7))

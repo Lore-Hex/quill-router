@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -49,6 +50,22 @@ const (
 	// needs them too, on any lease: its chunks list holds as they were
 	// when cut, and one may have a winner stored since.
 	Behind
+	// Full: applying the record would push a dirty lease past its pack byte,
+	// commit byte, or commit mutation budget; the member is left unchanged so
+	// the runtime can commit the applied prefix first.
+	Full
+)
+
+// emptyPackBytes is the encoded length of {"v":1,"winners":[]}.
+const emptyPackBytes = 20
+
+var (
+	// ErrPackFull reports that applying a drain-log row would exceed the
+	// lease's pack byte, commit byte, or commit mutation budget.
+	ErrPackFull = errors.New("auditor: lease commit budget is full")
+	// ErrWinnerTooLarge reports that a single winner exceeds the hard
+	// single-cell winner-pack byte ceiling on its own.
+	ErrWinnerTooLarge = errors.New("auditor: winner exceeds maximum pack cell size")
 )
 
 // Lease is a member's lease: the row as it loaded or last committed it, and
@@ -92,6 +109,25 @@ type Lease struct {
 	fault      *int64
 	putChunks  []store.Chunk
 	dropChunks bool
+
+	// Preflight budgets (defaulting to store.Max* in Load).
+	maxPackBytes       int
+	maxPackCellBytes   int
+	maxCommitBytes     int
+	maxCommitMutations int
+
+	// Incremental O(1) commit-size accounting kept in sync with the dirty
+	// fields above so packBytes, commitBytes, and commitMutations match
+	// store.CommitRequest's helpers exactly.
+	wonBytes       int
+	putBytes       int
+	chunkBytes     int
+	winDeleteBytes int
+	hasBookWrite   bool
+	returnOps      int
+
+	// Test hook invoked at the start of Committed when non-nil.
+	onCommitted func(store.CommitResult) error
 }
 
 // Work is a winner's pending work as its pack stores it (§4.8, §4.9),
@@ -122,9 +158,32 @@ func encoded(v any) []byte {
 	return b
 }
 
-// hold is an open hold the log has shown, as its row stores it.
+// hold is an open hold the log has shown, as its row stores it, together with
+// the last row known to be persisted in Spanner so unchanged holds are skipped.
 type hold struct {
-	row store.HoldRow
+	row       store.HoldRow
+	stored    store.HoldRow
+	hasStored bool
+	putBytes  int
+}
+
+func bytesEqualNil(a, b []byte) bool {
+	return (a == nil) == (b == nil) && bytes.Equal(a, b)
+}
+
+func holdRowEqual(a, b store.HoldRow) bool {
+	return a.AuthorizationID == b.AuthorizationID &&
+		a.Estimate == b.Estimate &&
+		a.Ceiling == b.Ceiling &&
+		a.Deadline.Equal(b.Deadline) &&
+		a.Listed == b.Listed &&
+		a.SnapshotSeq == b.SnapshotSeq &&
+		bytesEqualNil(a.SnapshotHash, b.SnapshotHash) &&
+		bytesEqualNil(a.SnapshotUsage, b.SnapshotUsage) &&
+		a.RunningCharge == b.RunningCharge &&
+		a.SnapshotOwnerSeq == b.SnapshotOwnerSeq &&
+		bytesEqualNil(a.ReapBasis, b.ReapBasis) &&
+		bytesEqualNil(a.Boot, b.Boot)
 }
 
 // Load is a member's lease as store.Load read it. skew is the skew
@@ -138,7 +197,11 @@ func Load(ref store.LeaseRef, l store.Loaded, skew time.Duration) (*Lease, error
 		listed: l.Lease.HoldsListedSeq.Valid, faulted: l.Lease.AuditFaultSeq.Valid, expiry: l.Lease.Expiry,
 		holds:   map[string]*hold{},
 		winners: map[string]bool{}, shortfall: l.Lease.ShortfallTotal, put: map[string]bool{},
-		chunks: map[int64][]record.HeldHold{}}
+		chunks:             map[int64][]record.HeldHold{},
+		maxPackBytes:       store.MaxPackBytes,
+		maxPackCellBytes:   store.MaxPackCellBytes,
+		maxCommitBytes:     store.MaxCommitBytes,
+		maxCommitMutations: store.MaxCommitMutations}
 	if l.Lease.FenceTime.Valid {
 		out.fence = l.Lease.FenceTime.Time
 	}
@@ -146,7 +209,7 @@ func Load(ref store.LeaseRef, l store.Loaded, skew time.Duration) (*Lease, error
 		out.s, out.sKnown, out.sStored = l.Lease.BoundarySeq.Int64, true, true
 	}
 	for _, h := range l.Holds {
-		out.holds[h.AuthorizationID] = &hold{row: h}
+		out.holds[h.AuthorizationID] = &hold{row: h, stored: h, hasStored: true}
 	}
 	for _, c := range l.Chunks {
 		// A chunk that does not read back counts as one not applied: its
@@ -196,6 +259,347 @@ func (l *Lease) loadWinners(packs []store.Pack) {
 	l.winnersLoaded = true
 }
 
+func (l *Lease) setMaxPackBytes(n int) error {
+	if n <= 0 || n > store.MaxPackBytes || n > l.maxPackCellBytes {
+		return fmt.Errorf("auditor: invalid maxPackBytes %d", n)
+	}
+	l.maxPackBytes = n
+	return nil
+}
+
+func (l *Lease) setMaxPackCellBytes(n int) error {
+	if n <= 0 || n > store.MaxPackCellBytes || l.maxPackBytes > n {
+		return fmt.Errorf("auditor: invalid maxPackCellBytes %d", n)
+	}
+	l.maxPackCellBytes = n
+	return nil
+}
+
+func (l *Lease) setMaxCommitBytes(n int) error {
+	if n <= 0 || n > store.MaxCommitBytes {
+		return fmt.Errorf("auditor: invalid maxCommitBytes %d", n)
+	}
+	l.maxCommitBytes = n
+	return nil
+}
+
+func (l *Lease) setMaxCommitMutations(n int) error {
+	if n <= 0 || n > store.MaxCommitMutations {
+		return fmt.Errorf("auditor: invalid maxCommitMutations %d", n)
+	}
+	l.maxCommitMutations = n
+	return nil
+}
+
+type itemCost struct {
+	bytes     int
+	mutations int
+	packBytes int
+}
+
+type preparedRecord struct {
+	winner    store.Winner
+	winnerLen int
+	holdsJSON []byte
+}
+
+func satMulNonNeg(a, b int) int {
+	if a <= 0 || b <= 0 {
+		return 0
+	}
+	if a > math.MaxInt/b {
+		return math.MaxInt
+	}
+	return a * b
+}
+
+func (l *Lease) packBytes() int {
+	if len(l.won) == 0 {
+		return emptyPackBytes
+	}
+	return store.SatAdd(store.SatAdd(emptyPackBytes, l.wonBytes), len(l.won)-1)
+}
+
+func (l *Lease) commitBytes() int {
+	total := store.PackWriteBytes(l.ref, l.packBytes())
+	total = store.SatAdd(total, l.putBytes)
+	total = store.SatAdd(total, l.winDeleteBytes)
+	if l.dropChunks {
+		total = store.SatAdd(total, store.DropChunksWriteBytes(l.ref))
+	}
+	total = store.SatAdd(total, l.chunkBytes)
+	total = store.SatAdd(total, store.LeaseBaseWriteBytes(l.ref))
+	return store.SatAdd(total, store.MoneyWriteBytes(l.ref, l.hasBookWrite, l.returnOps))
+}
+
+func (l *Lease) commitMutations() int {
+	total := store.LeaseBaseWriteMutations
+	total = store.SatAdd(total, satMulNonNeg(len(l.put), store.HoldWriteMutations))
+	total = store.SatAdd(total, satMulNonNeg(len(l.won), store.HoldDeleteWriteMutations))
+	if l.dropChunks {
+		total = store.SatAdd(total, store.DropChunksWriteMutations)
+	}
+	total = store.SatAdd(total, satMulNonNeg(len(l.putChunks), store.ChunkWriteMutations))
+	return store.SatAdd(total, store.MoneyWriteMutations(l.hasBookWrite, l.returnOps))
+}
+
+func (l *Lease) preflight(c itemCost) error {
+	if c.packBytes > 0 && store.SatAdd(emptyPackBytes, c.packBytes) > l.maxPackCellBytes {
+		return ErrWinnerTooLarge
+	}
+	if c.bytes == 0 && c.mutations == 0 && c.packBytes == 0 {
+		return nil
+	}
+	if c.packBytes > 0 && len(l.won) > 0 &&
+		store.SatAdd(store.SatAdd(l.packBytes(), 1), c.packBytes) > l.maxPackBytes {
+		return ErrPackFull
+	}
+	if l.dirty && (commitBudget{bytes: l.commitBytes(), mutations: l.commitMutations()}).
+		wouldExceed(c.bytes, c.mutations, l.maxCommitBytes, l.maxCommitMutations) {
+		return ErrPackFull
+	}
+	return nil
+}
+
+func (l *Lease) moneyDelta(addBookWrite bool, addReturnOps int) (int, int) {
+	if (!addBookWrite || l.hasBookWrite) && addReturnOps <= 0 {
+		return 0, 0
+	}
+	nextBook := l.hasBookWrite || addBookWrite
+	nextRet := store.SatAdd(l.returnOps, addReturnOps)
+	curBytes := store.MoneyWriteBytes(l.ref, l.hasBookWrite, l.returnOps)
+	nextBytes := store.MoneyWriteBytes(l.ref, nextBook, nextRet)
+	curMut := store.MoneyWriteMutations(l.hasBookWrite, l.returnOps)
+	nextMut := store.MoneyWriteMutations(nextBook, nextRet)
+	db := nextBytes - curBytes
+	if nextBytes == math.MaxInt {
+		db = math.MaxInt
+	}
+	dm := nextMut - curMut
+	if nextMut == math.MaxInt {
+		dm = math.MaxInt
+	}
+	return db, dm
+}
+
+func (l *Lease) packWireDelta(wLen int) int {
+	curPack := l.packBytes()
+	packDelta := wLen
+	if len(l.won) > 0 {
+		packDelta = store.SatAdd(wLen, 1)
+	}
+	curWire := store.PackWriteBytes(l.ref, curPack)
+	nextWire := store.PackWriteBytes(l.ref, store.SatAdd(curPack, packDelta))
+	if nextWire == math.MaxInt {
+		return math.MaxInt
+	}
+	return nextWire - curWire
+}
+
+func (l *Lease) winnerCost(auth string, wLen int, op store.MoneyOp) itemCost {
+	_, isBook := store.ClassifyMoneyOp(op)
+	mBytes, mMut := l.moneyDelta(isBook, 0)
+	b := store.SatAdd(store.SatAdd(l.packWireDelta(wLen), store.HoldDeleteWriteBytes(l.ref, auth)), mBytes)
+	m := store.SatAdd(store.HoldDeleteWriteMutations, mMut)
+	return itemCost{bytes: b, mutations: m, packBytes: wLen}
+}
+
+func (l *Lease) terminalWinner(r record.Record) store.Winner {
+	id := fmt.Sprintf("o%d", r.Seq)
+	if r.Drain != "" {
+		// An adopted row: its drain-log copy is recognized by its ID.
+		id = r.Drain
+	}
+	return store.Winner{AuthorizationID: r.Auth, Kind: string(r.Kind), Charge: r.Charge,
+		RecordID: id, Work: encoded(Work{V: 1, Estimate: r.Estimate, Digest: r.Digest, Boot: r.Boot,
+			SnapshotSeq: r.SnapshotSeq})}
+}
+
+func (l *Lease) drainWinner(row store.DrainRow) store.Winner {
+	work := Work{V: 1, Estimate: row.Estimate, Digest: row.Digest, Money: row.Money, Cause: row.Cause}
+	if row.SnapshotOwnerSeq.Valid {
+		work.SnapshotSeq = row.SnapshotOwnerSeq.Int64
+	}
+	if h := l.holds[row.AuthorizationID]; h != nil && row.Kind == "refund" {
+		// A refund has no full record to read a boot binding from: its
+		// disposition record states the hold's (§4.9), which the owner's
+		// refund record would carry, and the hold's row keeps the owner's
+		// statement of it, from the first heartbeat record or the hand-off.
+		work.Boot = h.row.Boot
+	}
+	return store.Winner{AuthorizationID: row.AuthorizationID, Kind: row.Kind, Charge: row.Charge,
+		FromDrain: true, RecordID: row.RecordID, Work: encoded(work)}
+}
+
+func (l *Lease) prepareRecordCost(r record.Record) (itemCost, preparedRecord, error) {
+	switch r.Kind {
+	case record.Tick:
+		if !l.sKnown && !r.TickAt.Before(l.fence.Add(l.skew)) && !l.dropChunks && l.storedChunks {
+			return itemCost{bytes: store.DropChunksWriteBytes(l.ref), mutations: store.DropChunksWriteMutations},
+				preparedRecord{}, nil
+		}
+		return itemCost{}, preparedRecord{}, nil
+	case record.Heartbeat:
+		if r.Snapshot == nil {
+			return itemCost{}, preparedRecord{}, errors.New("auditor: heartbeat without snapshot")
+		}
+		if l.winners[r.Auth] {
+			return itemCost{}, preparedRecord{}, nil
+		}
+		var basisLen, bootLen int
+		if r.First {
+			basisLen, bootLen = len(r.Basis), len(r.Boot)
+		} else if h := l.holds[r.Auth]; h != nil {
+			basisLen, bootLen = len(h.row.ReapBasis), len(h.row.Boot)
+		}
+		b := store.HoldWriteBytes(l.ref, r.Auth, len(r.Snapshot.Hash), len(r.Snapshot.Usage), basisLen, bootLen)
+		return itemCost{bytes: b, mutations: store.HoldWriteMutations}, preparedRecord{}, nil
+	case record.Settle, record.Refund, record.Reap, record.Release:
+		if !l.winners[r.Auth] {
+			w := l.terminalWinner(r)
+			wLen := len(encoded(w))
+			return l.winnerCost(r.Auth, wLen, store.Book(r.Charge, r.Shortfall)),
+				preparedRecord{winner: w, winnerLen: wLen}, nil
+		}
+		if r.Shortfall > l.shortfall {
+			_, isBook := store.ClassifyMoneyOp(store.Book(0, r.Shortfall))
+			mBytes, mMut := l.moneyDelta(isBook, 0)
+			return itemCost{bytes: mBytes, mutations: mMut}, preparedRecord{}, nil
+		}
+		return itemCost{}, preparedRecord{}, nil
+	case record.Checkpoint:
+		if r.Checkpoint == nil {
+			return itemCost{}, preparedRecord{}, errors.New("auditor: checkpoint without body")
+		}
+		addRet := 0
+		if isReturn, _ := store.ClassifyMoneyOp(store.Checkpoint(r.Seq, r.Checkpoint.Return, r.Checkpoint.OpenSum)); isReturn {
+			addRet = 1
+		}
+		mBytes, mMut := l.moneyDelta(false, addRet)
+		return itemCost{bytes: mBytes, mutations: mMut}, preparedRecord{}, nil
+	case record.Handoff:
+		holdsJSON := encoded(r.Holds)
+		return itemCost{bytes: store.ChunkWriteBytes(l.ref, len(holdsJSON)), mutations: store.ChunkWriteMutations},
+			preparedRecord{holdsJSON: holdsJSON}, nil
+	case record.Manifest:
+		if r.Manifest == nil {
+			return itemCost{}, preparedRecord{}, errors.New("auditor: manifest without body")
+		}
+		var totalBytes, totalMut int
+		if !l.dropChunks && l.storedChunks {
+			totalBytes = store.SatAdd(totalBytes, store.DropChunksWriteBytes(l.ref))
+			totalMut = store.SatAdd(totalMut, store.DropChunksWriteMutations)
+		}
+		allPresent := true
+		for _, seq := range r.Manifest.Seqs {
+			if _, ok := l.chunks[seq]; !ok {
+				allPresent = false
+				break
+			}
+		}
+		if allPresent {
+			for _, seq := range r.Manifest.Seqs {
+				for _, held := range l.chunks[seq] {
+					if l.winners[held.Auth] {
+						continue
+					}
+					var hashLen, usageLen, basisLen int
+					bootLen := len(held.Boot)
+					if held.Snapshot != nil {
+						hashLen = len(held.Snapshot.Hash)
+						usageLen = len(held.Snapshot.Usage)
+						basisLen = len(held.Basis)
+					}
+					if h := l.holds[held.Auth]; h != nil {
+						hashLen = max(hashLen, len(h.row.SnapshotHash))
+						usageLen = max(usageLen, len(h.row.SnapshotUsage))
+						basisLen = max(basisLen, len(h.row.ReapBasis))
+						bootLen = max(bootLen, len(h.row.Boot))
+					}
+					totalBytes = store.SatAdd(totalBytes,
+						store.HoldWriteBytes(l.ref, held.Auth, hashLen, usageLen, basisLen, bootLen))
+					totalMut = store.SatAdd(totalMut, store.HoldWriteMutations)
+				}
+			}
+		}
+		return itemCost{bytes: totalBytes, mutations: totalMut}, preparedRecord{}, nil
+	default:
+		return itemCost{}, preparedRecord{}, fmt.Errorf("auditor: a %s record of the owner", r.Kind)
+	}
+}
+
+func (l *Lease) recordCost(r record.Record) (itemCost, error) {
+	c, _, err := l.prepareRecordCost(r)
+	return c, err
+}
+
+func (l *Lease) prepareDrainRowCost(row store.DrainRow) (itemCost, store.Winner, int) {
+	w := l.drainWinner(row)
+	wLen := len(encoded(w))
+	return l.winnerCost(row.AuthorizationID, wLen, store.Book(row.Charge, 0)), w, wLen
+}
+
+func (l *Lease) drainRowCost(row store.DrainRow) itemCost {
+	c, _, _ := l.prepareDrainRowCost(row)
+	return c
+}
+
+func (l *Lease) appendWinner(w store.Winner, wLen int) {
+	l.won = append(l.won, w)
+	l.wonBytes = store.SatAdd(l.wonBytes, wLen)
+	l.winDeleteBytes = store.SatAdd(l.winDeleteBytes, store.HoldDeleteWriteBytes(l.ref, w.AuthorizationID))
+}
+
+func (l *Lease) appendMoney(op store.MoneyOp) {
+	l.money = append(l.money, op)
+	isReturn, isBooking := store.ClassifyMoneyOp(op)
+	if isBooking {
+		l.hasBookWrite = true
+	}
+	if isReturn {
+		l.returnOps = store.SatAdd(l.returnOps, 1)
+	}
+}
+
+func (l *Lease) holdRowWriteBytes(row store.HoldRow) int {
+	return store.HoldWriteBytes(l.ref, row.AuthorizationID,
+		len(row.SnapshotHash), len(row.SnapshotUsage), len(row.ReapBasis), len(row.Boot))
+}
+
+func (l *Lease) recomputePutBytes() {
+	total := 0
+	for auth := range l.put {
+		if h := l.holds[auth]; h != nil {
+			total = store.SatAdd(total, h.putBytes)
+		}
+	}
+	l.putBytes = total
+}
+
+func (l *Lease) unput(auth string) {
+	if !l.put[auth] {
+		return
+	}
+	delete(l.put, auth)
+	if h := l.holds[auth]; h != nil {
+		if l.putBytes == math.MaxInt {
+			l.recomputePutBytes()
+		} else {
+			l.putBytes -= h.putBytes
+		}
+		h.putBytes = 0
+	}
+}
+
+func (l *Lease) syncPut(auth string, h *hold) {
+	l.unput(auth)
+	if !h.hasStored || !holdRowEqual(h.row, h.stored) {
+		h.putBytes = l.holdRowWriteBytes(h.row)
+		l.put[auth] = true
+		l.putBytes = store.SatAdd(l.putBytes, h.putBytes)
+	}
+}
+
 // Apply applies a record of the lease, delivered in the lease's order, the
 // tick's publish time with it.
 func (l *Lease) Apply(r record.Record, published time.Time) (Outcome, error) {
@@ -203,7 +607,23 @@ func (l *Lease) Apply(r record.Record, published time.Time) (Outcome, error) {
 		return 0, fmt.Errorf("auditor: a record of lease %s applied to %s", r.Lease, l.ref.LeaseID)
 	}
 	if r.Kind == record.Tick {
-		return l.applyTick(r, published)
+		if r.TickNumber <= l.lastTick {
+			return Skipped, nil
+		}
+		if l.fence.IsZero() {
+			return Behind, nil
+		}
+		cost, _, err := l.prepareRecordCost(r)
+		if err != nil {
+			return 0, err
+		}
+		if err := l.preflight(cost); err != nil {
+			if errors.Is(err, ErrPackFull) {
+				return Full, nil
+			}
+			return 0, err
+		}
+		return l.applyTick(r, published), nil
 	}
 	switch {
 	case l.sKnown || r.Seq <= l.applied:
@@ -213,15 +633,25 @@ func (l *Lease) Apply(r record.Record, published time.Time) (Outcome, error) {
 	case !l.winnersLoaded && (l.draining || r.Kind == record.Manifest):
 		return Behind, nil
 	}
+	cost, prep, err := l.prepareRecordCost(r)
+	if err != nil {
+		return 0, err
+	}
+	if err := l.preflight(cost); err != nil {
+		if errors.Is(err, ErrPackFull) {
+			return Full, nil
+		}
+		return 0, err
+	}
 	switch r.Kind {
 	case record.Heartbeat:
 		l.heartbeat(r)
 	case record.Settle, record.Refund, record.Reap, record.Release:
-		l.terminal(r)
+		l.terminal(r, prep)
 	case record.Checkpoint:
 		l.checkpoint(r)
 	case record.Handoff:
-		l.handoff(r)
+		l.handoff(r, prep.holdsJSON)
 	case record.Manifest:
 		l.manifest(r)
 	default:
@@ -261,27 +691,20 @@ func (l *Lease) heartbeat(r record.Record) {
 		// does, for a reap of the hold to state.
 		h.row.Boot = r.Boot
 	}
-	l.put[r.Auth] = true
+	l.syncPut(r.Auth, h)
 }
 
 // terminal applies an owner terminal: the first for its authorization wins
 // and is booked, its record's shortfall total first (§4.2, §4.5), with its
 // pending work; a later one charges nothing, though its total, if higher,
 // is stored. The checkpoint audit's sum counts every one.
-func (l *Lease) terminal(r record.Record) {
+func (l *Lease) terminal(r record.Record, prep preparedRecord) {
 	if !l.winners[r.Auth] {
-		id := fmt.Sprintf("o%d", r.Seq)
-		if r.Drain != "" {
-			// An adopted row: its drain-log copy is recognized by its ID.
-			id = r.Drain
-		}
 		l.winners[r.Auth] = true
-		l.won = append(l.won, store.Winner{AuthorizationID: r.Auth, Kind: string(r.Kind), Charge: r.Charge,
-			RecordID: id, Work: encoded(Work{V: 1, Estimate: r.Estimate, Digest: r.Digest, Boot: r.Boot,
-				SnapshotSeq: r.SnapshotSeq})})
+		l.appendWinner(prep.winner, prep.winnerLen)
 		l.book(r.Charge, r.Shortfall)
+		l.unput(r.Auth)
 		delete(l.holds, r.Auth)
-		delete(l.put, r.Auth)
 	} else if r.Shortfall > l.shortfall {
 		l.book(0, r.Shortfall)
 	}
@@ -291,7 +714,7 @@ func (l *Lease) terminal(r record.Record) {
 // book books a charge once the shortfall total is raised to total, in the
 // commit (store.Book).
 func (l *Lease) book(charge, total int64) {
-	l.money = append(l.money, store.Book(charge, total))
+	l.appendMoney(store.Book(charge, total))
 	l.shortfall = max(l.shortfall, total)
 }
 
@@ -306,7 +729,7 @@ func (l *Lease) book(charge, total int64) {
 func (l *Lease) checkpoint(r record.Record) {
 	c := r.Checkpoint
 	if c.Return > 0 || c.OpenSum > 0 {
-		l.money = append(l.money, store.Checkpoint(r.Seq, c.Return, c.OpenSum))
+		l.appendMoney(store.Checkpoint(r.Seq, c.Return, c.OpenSum))
 	}
 	if c.Consumed != l.osum && !l.faulted {
 		seq := r.Seq
@@ -320,15 +743,16 @@ func (l *Lease) checkpoint(r record.Record) {
 // handoff keeps a forced exit's chunk of open holds until its manifest: in
 // memory, and in the lease's row from the next commit, so a member that
 // takes the lease over still has it.
-func (l *Lease) handoff(r record.Record) {
+func (l *Lease) handoff(r record.Record, holdsJSON []byte) {
 	l.chunks[r.Seq] = slices.Clone(r.Holds)
-	l.putChunks = append(l.putChunks, store.Chunk{Seq: r.Seq, Holds: encoded(r.Holds)})
+	l.putChunks = append(l.putChunks, store.Chunk{Seq: r.Seq, Holds: holdsJSON})
+	l.chunkBytes = store.SatAdd(l.chunkBytes, store.ChunkWriteBytes(l.ref, len(holdsJSON)))
 }
 
 // endHandoff ends a hand-off under way, complete or not: its chunks go, from
 // memory, and from the lease's row with the next commit.
 func (l *Lease) endHandoff() {
-	l.chunks, l.putChunks = map[int64][]record.HeldHold{}, nil
+	l.chunks, l.putChunks, l.chunkBytes = map[int64][]record.HeldHold{}, nil, 0
 	l.dropChunks = l.dropChunks || l.storedChunks
 }
 
@@ -366,7 +790,10 @@ func (l *Lease) manifest(r record.Record) {
 			row.ReapBasis = held.Basis
 			row.Deadline = s.ReapAfter()
 		}
+		var stored store.HoldRow
+		var hasStored bool
 		if h := l.holds[held.Auth]; h != nil {
+			stored, hasStored = h.stored, h.hasStored
 			older := row
 			if h.row.SnapshotOwnerSeq.Valid &&
 				(!row.SnapshotOwnerSeq.Valid || h.row.SnapshotOwnerSeq.Int64 > row.SnapshotOwnerSeq.Int64) {
@@ -384,8 +811,10 @@ func (l *Lease) manifest(r record.Record) {
 			// that states none bounds its running charge by the hold.
 		}
 		row.Listed = true
-		l.holds[held.Auth] = &hold{row: row}
-		l.put[held.Auth] = true
+		l.unput(held.Auth)
+		next := &hold{row: row, stored: stored, hasStored: hasStored}
+		l.holds[held.Auth] = next
+		l.syncPut(held.Auth, next)
 	}
 	l.list(r.Seq)
 }
@@ -409,13 +838,7 @@ func (l *Lease) list(seq int64) {
 // S (§4.8). Another tick changes nothing a commit must store: the next
 // commit carries it as the last, and one redelivered after a crash before
 // then changes nothing again.
-func (l *Lease) applyTick(r record.Record, published time.Time) (Outcome, error) {
-	if r.TickNumber <= l.lastTick {
-		return Skipped, nil
-	}
-	if l.fence.IsZero() {
-		return Behind, nil
-	}
+func (l *Lease) applyTick(r record.Record, published time.Time) Outcome {
 	l.lastTick = r.TickNumber
 	if !l.sKnown && !r.TickAt.Before(l.fence.Add(l.skew)) {
 		l.s, l.sKnown, l.dirty = l.applied, true, true
@@ -425,7 +848,7 @@ func (l *Lease) applyTick(r record.Record, published time.Time) (Outcome, error)
 		// this.
 		l.endHandoff()
 	}
-	return Applied, nil
+	return Applied
 }
 
 // ApplyRow applies a draining lease's next drain-log row, once S is stored
@@ -441,23 +864,15 @@ func (l *Lease) ApplyRow(row store.DrainRow) error {
 	if l.winners[row.AuthorizationID] {
 		return nil
 	}
-	work := Work{V: 1, Estimate: row.Estimate, Digest: row.Digest, Money: row.Money, Cause: row.Cause}
-	if row.SnapshotOwnerSeq.Valid {
-		work.SnapshotSeq = row.SnapshotOwnerSeq.Int64
-	}
-	if h := l.holds[row.AuthorizationID]; h != nil && row.Kind == "refund" {
-		// A refund has no full record to read a boot binding from: its
-		// disposition record states the hold's (§4.9), which the owner's
-		// refund record would carry, and the hold's row keeps the owner's
-		// statement of it, from the first heartbeat record or the hand-off.
-		work.Boot = h.row.Boot
+	cost, w, wLen := l.prepareDrainRowCost(row)
+	if err := l.preflight(cost); err != nil {
+		return err
 	}
 	l.winners[row.AuthorizationID] = true
-	l.won = append(l.won, store.Winner{AuthorizationID: row.AuthorizationID, Kind: row.Kind, Charge: row.Charge,
-		FromDrain: true, RecordID: row.RecordID, Work: encoded(work)})
+	l.appendWinner(w, wLen)
 	l.book(row.Charge, 0)
+	l.unput(row.AuthorizationID)
 	delete(l.holds, row.AuthorizationID)
-	delete(l.put, row.AuthorizationID)
 	l.dirty = true
 	return nil
 }
@@ -506,8 +921,18 @@ var ErrReread = errors.New("auditor: another member has the lease's newer state;
 // Committed takes the commit's result: the version it advanced to, the
 // lease's state, and nothing pending; or ErrReread.
 func (l *Lease) Committed(got store.CommitResult) error {
+	if l.onCommitted != nil {
+		if err := l.onCommitted(got); err != nil {
+			return err
+		}
+	}
 	if got.Refused != "" {
 		return fmt.Errorf("%w: %s", ErrReread, got.Refused)
+	}
+	for auth := range l.put {
+		if h := l.holds[auth]; h != nil {
+			h.stored, h.hasStored, h.putBytes = h.row, true, 0
+		}
 	}
 	l.version = got.NewVersion
 	l.draining = l.draining || got.State != "open"
@@ -516,5 +941,7 @@ func (l *Lease) Committed(got store.CommitResult) error {
 	l.storedChunks = (l.storedChunks && !l.dropChunks) || len(l.putChunks) > 0
 	l.dirty, l.money, l.won, l.put, l.boundary, l.listedSeq, l.fault = false, nil, nil, map[string]bool{}, nil, nil, nil
 	l.putChunks, l.dropChunks = nil, false
+	l.wonBytes, l.putBytes, l.chunkBytes, l.winDeleteBytes = 0, 0, 0, 0
+	l.hasBookWrite, l.returnOps = false, 0
 	return nil
 }

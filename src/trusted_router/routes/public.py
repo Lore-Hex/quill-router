@@ -690,8 +690,7 @@ async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSO
         # suppressed. Surface a metadata-only diagnostic so alerting sees the
         # delivery issue without logging submitted free text.
         log.error(
-            "trustedos_inquiry.delivery_failed recipient=%r name=%r email=%r company_len=%d message_len=%d",
-            recipient,
+            "trustedos_inquiry.delivery_failed name=%r email=%r company_len=%d message_len=%d",
             name,
             email,
             len(company or ""),
@@ -701,8 +700,7 @@ async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSO
         # the trusted_router namespace and propagate=False keeps it off the
         # root-attached third-party Axiom handler.
         _leads_log.error(
-            "trustedos_inquiry.lead recipient=%r name=%r email=%r company=%r message=%r",
-            recipient,
+            "trustedos_inquiry.lead name=%r email=%r company=%r message=%r",
             name,
             email,
             company,

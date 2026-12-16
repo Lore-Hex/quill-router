@@ -2459,9 +2459,10 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         template="public/provider_marketplace.html",
         title="TrustedRouter Provider Marketplace",
         description=(
-            "Apply to list your models in the TrustedRouter marketplace. Send "
-            "company, privacy, compliance, catalog, pricing, and API information "
-            "by email; credentials are exchanged separately through a secure channel."
+            "Apply to list your models in the TrustedRouter marketplace. Contact "
+            "provider operations, then send company, privacy, compliance, catalog, "
+            "pricing, and API information in reply to our email; credentials are "
+            "exchanged separately through a secure channel."
         ),
         faq_items=(
             (

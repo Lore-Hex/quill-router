@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -884,4 +885,204 @@ func TestARecordHeldPastMaxExtensionComesBack(t *testing.T) {
 	if n := deliveries.Load(); n != 2 {
 		t.Fatalf("a record held past maxExtension was delivered %d times", n)
 	}
+}
+
+// TestALapsedOrderedDeliveryRedeliversAndIgnoresLateAck holds an ordered
+// delivery d1 unacked past maxExtension until redelivered as d2, calls late
+// d1.Ack() after lapse, and then calls d2.Ack(). It verifies that ordered
+// redelivery succeeds (later records on the same key stay behind d1 until
+// acknowledged), that late d1.Ack() does not panic, block, or drop d2, and
+// that a second Subscription member can claim the lapsed ordered key cleanly.
+func TestALapsedOrderedDeliveryRedeliversAndIgnoresLateAck(t *testing.T) {
+	if maxExtension > 5*time.Minute {
+		t.Fatalf("maxExtension is %v: expected at most 5m", maxExtension)
+	}
+	defer func(was time.Duration) { maxExtension = was }(maxExtension)
+	maxExtension = 2 * time.Second
+
+	t.Run("same_member_late_ack_and_order", func(t *testing.T) {
+		f := newFakeLog(t, true)
+		l := f.log(t)
+		if err := wait(t, l.Publish("la", []byte("la#1"), nil)); err != nil {
+			t.Fatal(err)
+		}
+		if err := wait(t, l.Publish("la", []byte("la#2"), nil)); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), maxExtension+3*ackExtension)
+		defer cancel()
+		var (
+			mu    sync.Mutex
+			order []string
+			d1    *Delivery
+			d2    *Delivery
+		)
+		err := Subscribe(f.client, f.sub, -1).Receive(ctx, func(_ context.Context, d *Delivery) {
+			mu.Lock()
+			order = append(order, string(d.Data))
+			switch len(order) {
+			case 1:
+				d1 = d
+				mu.Unlock()
+				return // held unacked past maxExtension
+			case 2:
+				d2 = d
+				prev := d1
+				mu.Unlock()
+				// Late acknowledgement of the lapsed delivery after d2 arrived
+				// must not panic, block, or prevent d2 from being handled/acked.
+				prev.Ack()
+				prev.Ack()
+				d.Ack()
+				return
+			case 3:
+				mu.Unlock()
+				d.Ack()
+				cancel()
+				return
+			default:
+				mu.Unlock()
+				d.Ack()
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		want := []string{"la#1", "la#1", "la#2"}
+		if !slices.Equal(order, want) {
+			t.Fatalf("delivery order = %v, want %v", order, want)
+		}
+		if d1 == nil || d2 == nil || d1 == d2 {
+			t.Fatalf("expected distinct d1 and d2 deliveries, got d1=%p d2=%p", d1, d2)
+		}
+		if d1.ID != d2.ID {
+			t.Fatalf("redelivered ID = %q, want %q", d2.ID, d1.ID)
+		}
+		if m := f.srv.Message(d1.ID); m == nil || m.Deliveries < 2 || m.Acks != 1 {
+			t.Fatalf("la#1 server state = %+v, want deliveries>=2 acks=1", m)
+		}
+	})
+
+	t.Run("second_member_claims_lapsed_key", func(t *testing.T) {
+		var pulls atomic.Int32
+		twoPulls := make(chan struct{})
+		var twoOnce sync.Once
+		opt := grpc.WithChainStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn,
+			method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+			cs, err := streamer(ctx, desc, cc, method, opts...)
+			if err == nil && strings.HasSuffix(method, "/StreamingPull") {
+				if pulls.Add(1) >= 2 {
+					twoOnce.Do(func() { close(twoPulls) })
+				}
+			}
+			return cs, err
+		})
+		f := newFakeLog(t, true, opt)
+		l := f.log(t)
+		if err := wait(t, l.Publish("lb", []byte("lb#1"), nil)); err != nil {
+			t.Fatal(err)
+		}
+
+		sub1 := Subscribe(f.client, f.sub, -1)
+		sub1.sub.ReceiveSettings.NumGoroutines = 1
+		ctx1, cancel1 := context.WithTimeout(context.Background(), maxExtension+4*ackExtension)
+		defer cancel1()
+		gotD1 := make(chan *Delivery, 1)
+		var sub1Count atomic.Int32
+		err1 := make(chan error, 1)
+		go func() {
+			err1 <- sub1.Receive(ctx1, func(_ context.Context, d *Delivery) {
+				if sub1Count.Add(1) == 1 {
+					gotD1 <- d
+					return // hold unacked past maxExtension while staying connected
+				}
+				d.Ack()
+			})
+		}()
+
+		var d1 *Delivery
+		select {
+		case d1 = <-gotD1:
+		case <-time.After(5 * time.Second):
+			t.Fatal("first member did not receive lb#1")
+		}
+		if string(d1.Data) != "lb#1" {
+			t.Fatalf("first member got %q, want lb#1", d1.Data)
+		}
+
+		// Join a second Subscription member before d1's ack deadline lapses.
+		// Because pstest sets streamIndex to the stream after sub1's single
+		// stream, the lapsed message routes to sub2 while sub1 still holds d1.
+		sub2 := Subscribe(f.client, f.sub, -1)
+		sub2.sub.ReceiveSettings.NumGoroutines = 1
+		ctx2, cancel2 := context.WithTimeout(context.Background(), maxExtension+4*ackExtension)
+		defer cancel2()
+		gotD2 := make(chan *Delivery, 1)
+		gotNext := make(chan *Delivery, 1)
+		err2 := make(chan error, 1)
+		go func() {
+			err2 <- sub2.Receive(ctx2, func(_ context.Context, d *Delivery) {
+				switch string(d.Data) {
+				case "lb#1":
+					select {
+					case gotD2 <- d:
+					default:
+						d.Ack()
+					}
+				case "lb#2":
+					gotNext <- d
+					d.Ack()
+					cancel2()
+				default:
+					d.Ack()
+				}
+			})
+		}()
+
+		select {
+		case <-twoPulls:
+		case <-time.After(5 * time.Second):
+			t.Fatal("second member did not open StreamingPull")
+		}
+
+		var d2 *Delivery
+		select {
+		case d2 = <-gotD2:
+		case <-time.After(maxExtension + 3*ackExtension):
+			t.Fatalf("second member did not claim lapsed lb#1 (sub1 count=%d)", sub1Count.Load())
+		}
+		if d2.ID != d1.ID {
+			t.Fatalf("second member ID = %q, want %q", d2.ID, d1.ID)
+		}
+		// Late d1.Ack() on sub1's lapsed delivery while sub1 is still running,
+		// followed by d2.Ack() on sub2.
+		d1.Ack()
+		d2.Ack()
+		cancel1()
+		if err := <-err1; err != nil {
+			t.Fatalf("first member Receive: %v", err)
+		}
+		if sub1Count.Load() != 1 {
+			t.Fatalf("first member received %d deliveries, want 1", sub1Count.Load())
+		}
+		if err := wait(t, l.Publish("lb", []byte("lb#2"), nil)); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case dNext := <-gotNext:
+			if string(dNext.Data) != "lb#2" {
+				t.Fatalf("next delivery = %q, want lb#2", dNext.Data)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("second member did not receive lb#2 after claiming key")
+		}
+		if err := <-err2; err != nil {
+			t.Fatalf("second member Receive: %v", err)
+		}
+		if m := f.srv.Message(d1.ID); m == nil || m.Deliveries != 2 || m.Acks != 1 {
+			t.Fatalf("lb#1 server state = %+v, want deliveries=2 acks=1", m)
+		}
+	})
 }

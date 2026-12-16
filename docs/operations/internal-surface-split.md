@@ -232,7 +232,8 @@ passed five minutes ago without being resolved emits a fingerprinted
 time, because a request waits by design (60 s before its first check, a minute at a
 time while its settle lands, five minutes after a retryable outcome). A request still
 pending half an hour after it was queued emits `auto-refill-outbox/held`, and a
-`reconcile_required` outcome emits `auto-refill-outbox/reconcile` at once. The worker
+`reconcile_required` outcome emits `auto-refill/reconcile` (one issue per workspace)
+at once, from any caller of the refill check. The worker
 heartbeat is `scheduler:auto-refill-outbox`. Five minutes tolerates a short deploy
 or transient Stripe/control interruption but is far below the product timescale on
 which a customer expects the threshold refill to protect their remaining balance.
