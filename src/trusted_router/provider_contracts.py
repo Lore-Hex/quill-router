@@ -260,7 +260,8 @@ INPUT_ONLY_PROVIDER_MODELS = frozenset(
     # Input-only refers to pricing: Toolcall still reports generated tokens.
     for task in ("compress", "summarize", "extract", "classify", "toolcall")
 )
-INPUT_ONLY_PROVIDER_MODELS |= {("cloudflare-workers-ai", "cloudflare/clairic")}
+CLOUDFLARE_CLAIRIC_MODELS = frozenset({"cloudflare/clairic", "cloudflare/clairic-flash"})
+INPUT_ONLY_PROVIDER_MODELS |= {("cloudflare-workers-ai", mid) for mid in CLOUDFLARE_CLAIRIC_MODELS}
 EXACT_GLOBAL_SETTLEMENT_PROVIDER_MODELS |= INPUT_ONLY_PROVIDER_MODELS
 # Chat routes that answer only their own task input, never a free-form prompt.
 # The route probes send them the catalog's documented example input, and the
@@ -353,9 +354,12 @@ DEEPINFRA_TTS_NATIVE = {
     "canopylabs/orpheus-3b-0.1-ft": "canopylabs/orpheus-3b-0.1-ft",
     "sesame/csm-1b": "sesame/csm-1b",
     "resembleai/chatterbox-turbo": "ResembleAI/chatterbox-turbo",
+    "resembleai/chatterbox-multilingual": "ResembleAI/chatterbox-multilingual",
     "inworld-ai/realtime-tts-2": "inworld-ai/realtime-tts-2",
 }
+DEEPINFRA_VOXTRAL_NATIVE = "mistralai/Voxtral-Small-24B-2507"
 DEEPINFRA_ADDITIONAL_AUDIO = frozenset({
+    DEEPINFRA_VOXTRAL_NATIVE.lower(),
     *DEEPINFRA_TTS_NATIVE, "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b",
 })
 
@@ -402,7 +406,15 @@ FAL_SQUARE_IMAGES = {
     "ideogram/ideogram-v4-fast": ("ideogram/v4/fast", "Ideogram V4 Fast", "1.5", 10_500),
     "ideogram/ideogram-v4-instant": ("ideogram/v4/instant", "Ideogram V4 Instant", "1.5", 7_500),
     "tongyi-mai/z-image-turbo-tiling": ("fal-ai/z-image/turbo/tiling", "Z-Image Turbo Tiling", "1", 20_000),
+    "black-forest-labs/flux-1.1-pro": ("fal-ai/flux-pro/v1.1", "FLUX 1.1 Pro", "1", 40_000),
+    "black-forest-labs/flux-1-kontext-pro": ("fal-ai/flux-pro/kontext/text-to-image", "FLUX.1 Kontext Pro", "1", 40_000),
+    "black-forest-labs/flux-1-kontext-max": ("fal-ai/flux-pro/kontext/max/text-to-image", "FLUX.1 Kontext Max", "1", 80_000),
 }
+FAL_KONTEXT_IMAGES = frozenset({
+    "black-forest-labs/flux-1-kontext-pro",
+    "black-forest-labs/flux-1-kontext-max",
+})
+FAL_JPEG_IMAGES = FAL_KONTEXT_IMAGES | {"black-forest-labs/flux-1.1-pro"}
 DEEPINFRA_RERANK_ADDITIONS = {
     "qwen/qwen3-reranker-4b": "Qwen/Qwen3-Reranker-4B",
     "nvidia/nemotron-3.5-rerank-8b-bf16": "nvidia/Nemotron-3.5-Rerank-8B-BF16",
@@ -506,7 +518,7 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     ("phala", PHALA_QWEN_EMBED): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     # Publish only after the normal QCP #968 rollout completes on these fleets.
     ("scaledown", "scaledown/toolcall"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
-    ("cloudflare-workers-ai", "cloudflare/clairic"): CLAIRIC_GATEWAY_REGIONS,
+    **{("cloudflare-workers-ai", mid): CLAIRIC_GATEWAY_REGIONS for mid in CLOUDFLARE_CLAIRIC_MODELS},
     ("regolo", "cloudflare/clef-flash"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     ("google-ai-studio", "google/gemini-decision-1"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     **{("baseten", model_id): BASETEN_SYSTEMONE_GATEWAY_REGIONS for model_id in BASETEN_SYSTEMONE_MODEL_IDS},
