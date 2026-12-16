@@ -673,9 +673,8 @@ func newPipeSnapshotEdge(t *testing.T, shadowOn bool, configure func(*Config)) *
 	h.boots = &boots{by: map[string]Boot{"boot-1": {Kid: "boot-1", PublicKey: bootPublic, Verified: true}}}
 	upstream, _ := url.Parse(py.server.URL)
 	snapshotURL, _ := url.Parse(py.server.URL + snapshotPath)
-	pyTransport := &http.Transport{DisableCompression: true, DialContext: pyPipe.dial}
 	cfg := Config{Token: token, Upstream: upstream, Boots: h.boots, BootWait: 200 * time.Millisecond,
-		Clock: h.clock.now, Logf: h.logs.logf, Transport: pyTransport,
+		Clock: h.clock.now, Logf: h.logs.logf,
 		Snapshot: SnapshotConfig{URL: snapshotURL, Keys: []SnapshotKey{{Kid: h.kid, PublicKey: public}}, Plane: "gcp/us-central1",
 			Shadow: shadowOn, Timeout: time.Minute}}
 	if configure != nil {
@@ -686,6 +685,9 @@ func newPipeSnapshotEdge(t *testing.T, shadowOn bool, configure func(*Config)) *
 		t.Fatal(err)
 	}
 	h.edge = e
+	// The edge's own transport, as production runs it, over the pipe.
+	pyTransport := e.cfg.Transport.(*http.Transport)
+	pyTransport.DialContext = pyPipe.dial
 	edgeServer, edgePipe := newPipeServer(10021, false, nil, e)
 	h.server = edgeServer
 	clientTransport := &http.Transport{DisableCompression: true, DialContext: edgePipe.dial}
@@ -844,6 +846,7 @@ func TestAFullComparatorDropsAndNeverWaits(t *testing.T) {
 			w.WriteHeader(http.StatusPaymentRequired)
 			_, _ = io.WriteString(w, `{"error":{"code":402,"message":"m","type":"insufficient_credits"}}`)
 		})
+		began := time.Now()
 		for i := 0; i < shadowQueue+3; i++ {
 			resp := h.post(t, `{"model":"deepseek/deepseek-v4-flash"}`, nil)
 			// Read through and closed, so the client reuses its connection.
@@ -852,6 +855,9 @@ func TestAFullComparatorDropsAndNeverWaits(t *testing.T) {
 			if resp.StatusCode != http.StatusPaymentRequired {
 				t.Fatalf("authorize %d: %d", i, resp.StatusCode)
 			}
+		}
+		if took := time.Since(began); took != 0 {
+			t.Fatalf("the authorizes waited %v", took)
 		}
 		synctest.Wait()
 		if dropped := h.edge.shadow.dropped.Load(); dropped != 3 || len(h.edge.shadow.queue) != shadowQueue {

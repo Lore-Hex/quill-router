@@ -82,6 +82,16 @@ func newPipeListener(port int) *pipeListener {
 	}
 }
 
+// pipeConn is one end of a pipe with a socket's addresses, which a log line
+// must not name.
+type pipeConn struct {
+	net.Conn
+	local, remote net.Addr
+}
+
+func (c pipeConn) LocalAddr() net.Addr  { return c.local }
+func (c pipeConn) RemoteAddr() net.Addr { return c.remote }
+
 func (l *pipeListener) Accept() (net.Conn, error) {
 	select {
 	case c := <-l.conns:
@@ -114,9 +124,10 @@ func (l *pipeListener) dial(ctx context.Context, network, addr string) (conn net
 	default:
 	}
 	client, server := net.Pipe()
+	caller := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 20000}
 	select {
-	case l.conns <- server:
-		return client, nil
+	case l.conns <- pipeConn{Conn: server, local: l.addr, remote: caller}:
+		return pipeConn{Conn: client, local: caller, remote: l.addr}, nil
 	case <-l.closed:
 		_ = client.Close()
 		_ = server.Close()

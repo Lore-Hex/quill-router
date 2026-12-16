@@ -493,58 +493,103 @@ func TestOnlyARowOfOursIsAnswered(t *testing.T) {
 	}
 }
 
+// refundContexts is a front door that keeps what was left of each refund's
+// context when it was sent.
+type refundContexts struct {
+	*fakeAdmitter
+	left []time.Duration
+	errs []error
+}
+
+func (f *refundContexts) Refund(ctx context.Context, r frontdoor.RefundOf) frontdoor.TerminalAnswer {
+	var left time.Duration
+	if at, bounded := ctx.Deadline(); bounded {
+		left = time.Until(at)
+	}
+	f.left, f.errs = append(f.left, left), append(f.errs, ctx.Err())
+	return f.fakeAdmitter.Refund(ctx, r)
+}
+
+// TestARefundHasItsWholeBudget: a refund is sent on a live context with the
+// whole of RefundBudget left, whatever the request had spent, and though its
+// enclave has hung up.
+func TestARefundHasItsWholeBudget(t *testing.T) {
+	f := authorizeGoldens(t)
+	c := authorizeCaseNamed(t, "answer:app_categories_empty")
+	synctest.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, c, newLocalPython())
+		door := &refundContexts{fakeAdmitter: h.admitter}
+		h.holder.Bind(door)
+		ctx, hangUp := context.WithCancel(context.Background())
+		h.rows.insert = func(context.Context) store.InsertOutcome {
+			time.Sleep(DecideBudget) // Nothing of the request's budget is left.
+			hangUp()
+			return store.Failed
+		}
+		h.edge.ServeHTTP(httptest.NewRecorder(), request(c, ctx))
+		h.edge.WaitDecide()
+		if len(door.left) != 1 || door.left[0] != RefundBudget || door.errs[0] != nil {
+			t.Errorf("a refund with %v left, %v, want one with %v", door.left, door.errs, RefundBudget)
+		}
+	})
+}
+
 // TestTheInFlightLimitIsPerLookupHash (decision 14): with the policy's
 // limit of two and two of a key's requests between their admit and their
 // answer, a third passes (inflight.key) without asking the owner; once
 // they have answered, the key holds no entry and the next is admitted.
 func TestTheInFlightLimitIsPerLookupHash(t *testing.T) {
-	h, c := baseDecide(t)
-	h.policy.GatewayAuthorizeMaxInFlightPerKey = 2
-	release, entered := make(chan struct{}), make(chan struct{}, 2)
-	released := sync.OnceFunc(func() { close(release) })
-	defer released()
-	var blocked atomic.Int32
-	h.rows.insert = func(context.Context) store.InsertOutcome {
-		// The first two hold their slots; one past the limit that got this
-		// far answers at once, so the test fails rather than hangs.
-		if blocked.Add(1) <= 2 {
-			entered <- struct{}{}
-			<-release
+	f := authorizeGoldens(t)
+	c := authorizeCaseNamed(t, "answer:app_categories_empty")
+	synctest.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, c, newLocalPython())
+		h.policy.GatewayAuthorizeMaxInFlightPerKey = 2
+		release, entered := make(chan struct{}), make(chan struct{}, 2)
+		released := sync.OnceFunc(func() { close(release) })
+		defer released()
+		var blocked atomic.Int32
+		h.rows.insert = func(context.Context) store.InsertOutcome {
+			// The first two hold their slots; one past the limit that got this
+			// far answers at once, so the test fails rather than hangs.
+			if blocked.Add(1) <= 2 {
+				entered <- struct{}{}
+				<-release
+			}
+			return store.Inserted
 		}
-		return store.Inserted
-	}
-	recs := make([]*httptest.ResponseRecorder, 2)
-	var wg sync.WaitGroup
-	for i := range recs {
-		recs[i] = httptest.NewRecorder()
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			h.edge.ServeHTTP(recs[i], request(c, context.Background()))
-		}()
-	}
-	for range 2 {
-		<-entered
-	}
-	third := h.send(t, c)
-	asked, _, _ := h.admitter.seen()
-	if third.Code != http.StatusTeapot || h.edge.DecideCounts().Passed[PassInFlightKey] != 1 || len(asked) != 2 {
-		t.Errorf("the third: %d, counts %+v, admits %d", third.Code, h.edge.DecideCounts(), len(asked))
-	}
-	released()
-	wg.Wait()
-	for i, rec := range recs {
-		if rec.Code != http.StatusOK {
-			t.Errorf("request %d: %d", i, rec.Code)
+		recs := make([]*httptest.ResponseRecorder, 2)
+		var wg sync.WaitGroup
+		for i := range recs {
+			recs[i] = httptest.NewRecorder()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				h.edge.ServeHTTP(recs[i], request(c, context.Background()))
+			}()
 		}
-	}
-	if n := h.edge.decider.inflight.inFlight(lookupHashOf(c.body())); n != 0 {
-		t.Fatalf("%d still in flight", n)
-	}
-	h.rows.insert = func(context.Context) store.InsertOutcome { return store.Inserted }
-	if rec := h.send(t, c); rec.Code != http.StatusOK {
-		t.Errorf("after the two answered: %d", rec.Code)
-	}
+		for range 2 {
+			<-entered
+		}
+		third := h.send(t, c)
+		asked, _, _ := h.admitter.seen()
+		if third.Code != http.StatusTeapot || h.edge.DecideCounts().Passed[PassInFlightKey] != 1 || len(asked) != 2 {
+			t.Errorf("the third: %d, counts %+v, admits %d", third.Code, h.edge.DecideCounts(), len(asked))
+		}
+		released()
+		wg.Wait()
+		for i, rec := range recs {
+			if rec.Code != http.StatusOK {
+				t.Errorf("request %d: %d", i, rec.Code)
+			}
+		}
+		if n := h.edge.decider.inflight.inFlight(lookupHashOf(c.body())); n != 0 {
+			t.Fatalf("%d still in flight", n)
+		}
+		h.rows.insert = func(context.Context) store.InsertOutcome { return store.Inserted }
+		if rec := h.send(t, c); rec.Code != http.StatusOK {
+			t.Errorf("after the two answered: %d", rec.Code)
+		}
+	})
 	var k inFlightKeys
 	if k.enter("key", 0) || !k.enter("key", 1) || k.enter("key", 1) || !k.enter("other", 1) {
 		t.Error("enter does not hold the limit per key")
@@ -632,105 +677,107 @@ func TestPythonsInFlightRefusalOfAnInFlightPassIsAPass(t *testing.T) {
 			PassWorkspaceNotEnabled, ClassWouldAdmit + ".402.payment_required", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var mu sync.Mutex
-			var alerts []string
-			shadow := &DecideShadowConfig{Decides: &fakeDecides{}, Rows: &fakeRows{by: map[string]store.AuthorizationForCompare{}},
-				SampleEvery: 1, ReadsPerSecond: 1e9, Alert: func(kind, _, what string) {
-					mu.Lock()
-					defer mu.Unlock()
-					alerts = append(alerts, kind+"|"+what)
-				}}
-			h := newDecideEdgeWith(t, f, c, nil, shadow)
-			allow, read := make(chan struct{}), make(chan struct{})
-			h.edge.full.cfg.Cache = &orderedShadowCache{KeyCache: h.cache, allow: allow, read: read}
-			if !tc.late {
-				close(allow)
-			}
-			h.policy.GatewayAuthorizeMaxInFlightPerKey = 1
-			release := make(chan struct{})
-			var wg sync.WaitGroup
-			if tc.atLimit {
-				entered := make(chan struct{})
-				var held atomic.Int32
-				h.rows.insert = func(context.Context) store.InsertOutcome {
-					if held.Add(1) == 1 {
-						close(entered)
-						<-release
-					}
-					return store.Inserted
-				}
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					h.edge.ServeHTTP(httptest.NewRecorder(), request(c, context.Background()))
-				}()
-				<-entered
-			} else {
-				owner := frontdoor.Busy
-				if tc.pass == PassOwnerOff {
-					owner = frontdoor.Off
-				}
-				h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
-					return frontdoor.Authorized{Status: owner}
-				}
-				if tc.pass == PassWorkspaceNotEnabled {
-					// The node's copy of the switch turns the workspace off:
-					// a pass before the gate, with no slot taken.
-					h.admitter.mu.Lock()
-					h.admitter.off = map[string]bool{c.Facts.Key.WorkspaceID: true}
-					h.admitter.mu.Unlock()
-				}
-			}
-			answer := answerWith(tc.status, tc.body, "Retry-After", "1")
-			var during atomic.Int64 // Go's count of the key while Python answers
-			during.Store(-1)
-			respond := func(w http.ResponseWriter) {
+			synctest.Test(t, func(t *testing.T) {
+				var mu sync.Mutex
+				var alerts []string
+				shadow := &DecideShadowConfig{Decides: &fakeDecides{}, Rows: &fakeRows{by: map[string]store.AuthorizationForCompare{}},
+					SampleEvery: 1, ReadsPerSecond: 1e9, Alert: func(kind, _, what string) {
+						mu.Lock()
+						defer mu.Unlock()
+						alerts = append(alerts, kind+"|"+what)
+					}}
+				h := newDecideEdgeWith(t, f, c, newLocalPython(), shadow)
+				allow, read := make(chan struct{}), make(chan struct{})
+				h.edge.full.cfg.Cache = &orderedShadowCache{KeyCache: h.cache, allow: allow, read: read}
 				if !tc.late {
-					<-read
+					close(allow)
 				}
-				during.Store(h.edge.decider.inflight.inFlight(lookupHashOf(c.body())))
-				answer(w)
-			}
-			h.python.respond.Store(&respond)
-			rec := h.send(t, c)
-			if tc.late {
-				close(allow)
-			}
-			h.edge.WaitDecideShadow()
-			close(release)
-			wg.Wait()
-			got := h.edge.DecideShadowCounts().Classes
-			if rec.Code != tc.status || h.edge.DecideCounts().Passed[tc.pass] != 1 || got[tc.want] != 1 {
-				t.Fatalf("Python's %d to a pass: edge %d, passes %v, classes %v, want %s", tc.status, rec.Code,
-					h.edge.DecideCounts().Passed, got, tc.want)
-			}
-			// An owner pass gave its slot back before the request went on:
-			// while Python answered, Go's count of the key held nothing,
-			// which is what makes Python's in-flight 429 unchecked.
-			if !tc.atLimit && during.Load() != 0 {
-				t.Errorf("Go held %d slots of the key while Python answered a %s pass", during.Load(), tc.pass)
-			}
-			if asked, _, _ := h.admitter.seen(); tc.pass == PassWorkspaceNotEnabled && len(asked) != 0 {
-				t.Errorf("a workspace the switch copy turns off asked the owner %d times", len(asked))
-			}
-			// The period's line (WaitDecideShadow logs it) counts a
-			// would-admit and nothing else: its would_admit_python_refused is
-			// fastpathwatch's i2 figure, which the I2 gate needs at zero.
-			counted := regexp.MustCompile(` would_admit_python_refused=(\d+) `).FindAllStringSubmatch(h.logs.all(), -1)
-			want := "0"
-			if tc.pages {
-				want = "1"
-			}
-			if len(counted) != 1 || counted[0][1] != want {
-				t.Errorf("the period line's would-admit count %v, want %s", counted, want)
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			if paged := len(alerts) == 1 && alerts[0] == AlertWouldAdmit+
-				"|the edge would have answered an authorize Python refused: "+tc.want; paged != tc.pages ||
-				(!tc.pages && len(alerts) != 0) {
-				t.Errorf("alerts %q, want a page %v", alerts, tc.pages)
-			}
+				h.policy.GatewayAuthorizeMaxInFlightPerKey = 1
+				release := make(chan struct{})
+				var wg sync.WaitGroup
+				if tc.atLimit {
+					entered := make(chan struct{})
+					var held atomic.Int32
+					h.rows.insert = func(context.Context) store.InsertOutcome {
+						if held.Add(1) == 1 {
+							close(entered)
+							<-release
+						}
+						return store.Inserted
+					}
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						h.edge.ServeHTTP(httptest.NewRecorder(), request(c, context.Background()))
+					}()
+					<-entered
+				} else {
+					owner := frontdoor.Busy
+					if tc.pass == PassOwnerOff {
+						owner = frontdoor.Off
+					}
+					h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
+						return frontdoor.Authorized{Status: owner}
+					}
+					if tc.pass == PassWorkspaceNotEnabled {
+						// The node's copy of the switch turns the workspace off:
+						// a pass before the gate, with no slot taken.
+						h.admitter.mu.Lock()
+						h.admitter.off = map[string]bool{c.Facts.Key.WorkspaceID: true}
+						h.admitter.mu.Unlock()
+					}
+				}
+				answer := answerWith(tc.status, tc.body, "Retry-After", "1")
+				var during atomic.Int64 // Go's count of the key while Python answers
+				during.Store(-1)
+				respond := func(w http.ResponseWriter) {
+					if !tc.late {
+						<-read
+					}
+					during.Store(h.edge.decider.inflight.inFlight(lookupHashOf(c.body())))
+					answer(w)
+				}
+				h.python.respond.Store(&respond)
+				rec := h.send(t, c)
+				if tc.late {
+					close(allow)
+				}
+				h.edge.WaitDecideShadow()
+				close(release)
+				wg.Wait()
+				got := h.edge.DecideShadowCounts().Classes
+				if rec.Code != tc.status || h.edge.DecideCounts().Passed[tc.pass] != 1 || got[tc.want] != 1 {
+					t.Fatalf("Python's %d to a pass: edge %d, passes %v, classes %v, want %s", tc.status, rec.Code,
+						h.edge.DecideCounts().Passed, got, tc.want)
+				}
+				// An owner pass gave its slot back before the request went on:
+				// while Python answered, Go's count of the key held nothing,
+				// which is what makes Python's in-flight 429 unchecked.
+				if !tc.atLimit && during.Load() != 0 {
+					t.Errorf("Go held %d slots of the key while Python answered a %s pass", during.Load(), tc.pass)
+				}
+				if asked, _, _ := h.admitter.seen(); tc.pass == PassWorkspaceNotEnabled && len(asked) != 0 {
+					t.Errorf("a workspace the switch copy turns off asked the owner %d times", len(asked))
+				}
+				// The period's line (WaitDecideShadow logs it) counts a
+				// would-admit and nothing else: its would_admit_python_refused is
+				// fastpathwatch's i2 figure, which the I2 gate needs at zero.
+				counted := regexp.MustCompile(` would_admit_python_refused=(\d+) `).FindAllStringSubmatch(h.logs.all(), -1)
+				want := "0"
+				if tc.pages {
+					want = "1"
+				}
+				if len(counted) != 1 || counted[0][1] != want {
+					t.Errorf("the period line's would-admit count %v, want %s", counted, want)
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if paged := len(alerts) == 1 && alerts[0] == AlertWouldAdmit+
+					"|the edge would have answered an authorize Python refused: "+tc.want; paged != tc.pages ||
+					(!tc.pages && len(alerts) != 0) {
+					t.Errorf("alerts %q, want a page %v", alerts, tc.pages)
+				}
+			})
 		})
 	}
 }

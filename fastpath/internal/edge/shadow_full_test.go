@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -199,6 +200,19 @@ type fakePython struct {
 	respond   atomic.Pointer[func(http.ResponseWriter)]
 	// hits counts the requests that reached it.
 	hits atomic.Int64
+}
+
+// bubbleGoroutines counts the goroutines of the synctest bubble it runs in:
+// runtime.NumGoroutine counts the whole process's.
+func bubbleGoroutines(t *testing.T) int {
+	t.Helper()
+	buf := make([]byte, 1<<24)
+	stacks := string(buf[:runtime.Stack(buf, true)])
+	own := regexp.MustCompile(`synctest bubble \d+\]`).FindString(stacks)
+	if own == "" || !strings.HasSuffix(strings.SplitN(stacks, ":\n", 2)[0], own) {
+		t.Fatal("not in a bubble")
+	}
+	return strings.Count(stacks, own)
 }
 
 func newFakePython(t *testing.T) *fakePython {
@@ -1477,22 +1491,22 @@ func TestTheDecideShadowIsDark(t *testing.T) {
 		}
 		const requests = 20
 		synctest.Wait()
-		baseline := runtime.NumGoroutine()
+		baseline := bubbleGoroutines(t)
 		for range requests {
 			send(off)
 		}
 		synctest.Wait()
-		if n := runtime.NumGoroutine(); n > baseline+2 {
+		if n := bubbleGoroutines(t); n > baseline+2 {
 			t.Fatalf("%d goroutines after %d requests with the shadow off, %d before", n, requests, baseline)
 		}
 		// Positive control: on, with a slow cache, each followed request holds
 		// its goroutine until the cache answers.
 		on.cache.slow = 500 * time.Millisecond
-		baseline = runtime.NumGoroutine()
+		baseline = bubbleGoroutines(t)
 		for range requests {
 			send(on.edge)
 		}
-		if n := runtime.NumGoroutine(); n < baseline+requests {
+		if n := bubbleGoroutines(t); n < baseline+requests {
 			t.Fatalf("%d goroutines while %d requests are followed, %d before: the count does not see them", n, requests,
 				baseline)
 		}

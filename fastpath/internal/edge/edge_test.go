@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -430,6 +431,8 @@ func TestPythonsCompressedAnswerPassesAsItsBytes(t *testing.T) {
 
 func TestAPythonThatIsNotReachedAnswersInItsEnvelope(t *testing.T) {
 	h := newHarness(t)
+	logs := &logLines{}
+	h.edge.passes.logf, h.edge.passes.slow = logs.logf, -1
 	h.upstream.Close()
 	resp := h.send(t, http.MethodPost, authorizePath, authorizeBody, map[string]string{TokenHeader: token})
 	var body struct {
@@ -443,6 +446,12 @@ func TestAPythonThatIsNotReachedAnswersInItsEnvelope(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil || resp.StatusCode != http.StatusBadGateway ||
 		body.Error.Code != 502 || body.Error.Type != "bad_gateway" || body.Error.Message == "" || body.Error.Source != "router" {
 		t.Fatalf("python not reached: %d %+v %v", resp.StatusCode, body, err)
+	}
+	// A dial a real socket refuses is the pass's connect error.
+	h.server.Close() // Waits for the request's handler, which times the pass.
+	h.edge.FlushPasses()
+	if lines := logs.with(slowPrefix); len(lines) != 1 || ms(t, fields(t, lines[0]), "connect_errors") < 1 {
+		t.Fatalf("the refused dial's pass: %v", lines)
 	}
 }
 
@@ -883,6 +892,9 @@ func TestABodyThatFailsToReadClosesTheConnection(t *testing.T) {
 			var answers []string
 			for {
 				resp, err := http.ReadResponse(read, nil)
+				if errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Fatalf("the connection was left open after %v", answers)
+				}
 				if err != nil {
 					break
 				}
