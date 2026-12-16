@@ -205,7 +205,7 @@ func newSnapshotEdge(t *testing.T, shadowOn bool, configure func(*Config)) *snap
 	h.boots = &boots{by: map[string]Boot{"boot-1": {Kid: "boot-1", PublicKey: bootPublic, Verified: true}}}
 	upstream, _ := url.Parse(h.python.server.URL)
 	snapshotURL, _ := url.Parse(h.python.server.URL + snapshotPath)
-	cfg := Config{Token: token, Upstream: upstream, Boots: h.boots, BootWait: 200 * time.Millisecond,
+	cfg := Config{Token: token, Upstream: upstream, Boots: h.boots, BootWait: time.Minute,
 		Clock: h.clock.now, Logf: h.logs.logf,
 		Snapshot: SnapshotConfig{URL: snapshotURL, Keys: []SnapshotKey{{Kid: h.kid, PublicKey: public}}, Plane: "gcp/us-central1",
 			Shadow: shadowOn, Timeout: time.Minute}}
@@ -215,6 +215,9 @@ func newSnapshotEdge(t *testing.T, shadowOn bool, configure func(*Config)) *snap
 	e, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if cfg.Transport == nil {
+		dialPatiently(e)
 	}
 	h.edge = e
 	h.server = httptest.NewServer(e)
@@ -650,10 +653,12 @@ func TestThePollNeverHoldsUpTheProxy(t *testing.T) {
 		if elapsed := time.Since(started); elapsed != 0 {
 			t.Fatalf("authorizes waited on the hung poll: %v", elapsed)
 		}
+		// At once, not when the hung poll gives up.
 		cancel()
+		synctest.Wait()
 		select {
 		case <-stopped:
-		case <-time.After(time.Minute):
+		default:
 			t.Fatal("Run did not stop with its context")
 		}
 	})

@@ -1370,33 +1370,35 @@ func TestAStreamRowIsComparedInFull(t *testing.T) {
 // TestRowsAreSampledAndRateLimited: one comparable request in SampleEvery,
 // and no more than ReadsPerSecond a second.
 func TestRowsAreSampledAndRateLimited(t *testing.T) {
-	sh, err := newFullShadow(DecideShadowConfig{Cache: &recordingCache{}, Decides: &fakeDecides{}, Rows: &fakeRows{},
-		SampleEvery: 20}, func(string, ...any) {}, time.Now, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	n := 0
-	for range 100 {
-		if sh.sample() {
-			n++
+	synctest.Test(t, func(t *testing.T) {
+		sh, err := newFullShadow(DecideShadowConfig{Cache: &recordingCache{}, Decides: &fakeDecides{}, Rows: &fakeRows{},
+			SampleEvery: 20}, func(string, ...any) {}, time.Now, 0)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	if n != 5 {
-		t.Fatalf("%d of 100 sampled at one in 20", n)
-	}
-	sh.cfg.SampleEvery, sh.limiter.tokens, sh.limiter.at = 1, sh.cfg.ReadsPerSecond, time.Time{}
-	n = 0
-	for range 50 {
-		if sh.sample() {
-			n++
+		n := 0
+		for range 100 {
+			if sh.sample() {
+				n++
+			}
 		}
-	}
-	if n < 5 || n > 6 {
-		t.Fatalf("%d of 50 at once allowed at 5 a second", n)
-	}
-	if DefaultRowSampleEvery != 1 || DefaultRowReadsPerSecond != 5 {
-		t.Fatal("§11's sampling is every comparable request, at most 5 a second")
-	}
+		if n != 5 {
+			t.Fatalf("%d of 100 sampled at one in 20", n)
+		}
+		sh.cfg.SampleEvery, sh.limiter.tokens, sh.limiter.at = 1, sh.cfg.ReadsPerSecond, time.Time{}
+		n = 0
+		for range 50 {
+			if sh.sample() {
+				n++
+			}
+		}
+		if n != 5 {
+			t.Fatalf("%d of 50 at once allowed at 5 a second", n)
+		}
+		if DefaultRowSampleEvery != 1 || DefaultRowReadsPerSecond != 5 {
+			t.Fatal("§11's sampling is every comparable request, at most 5 a second")
+		}
+	})
 }
 
 // TestASlowShadowNeverDelaysTheAnswer: with every read of the cache
@@ -1833,18 +1835,23 @@ func TestRunEndsWhileRequestsAreServed(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
 	py := newFakePython(t)
+	respond := answerWith(200, []byte(c.Expect.Response))
+	py.respond.Store(&respond)
 	for round := range 100 {
-		h := newFullEdge(t, f, c, py, nil)
-		reached := make(chan struct{})
+		// One authorize, not a poll, is held on its way to Python until Run
+		// has returned.
+		reached, release := make(chan struct{}), make(chan struct{})
+		letGo := sync.OnceFunc(func() { close(release) })
 		target := int64(round%16 + 1)
 		var seen atomic.Int64
-		respond := answerWith(200, []byte(c.Expect.Response))
-		h.answer(func(w http.ResponseWriter) {
-			if seen.Add(1) == target {
-				close(reached)
-			}
-			respond(w)
-		})
+		h := newFullEdge(t, f, c, &fakePython{server: py.server,
+			transport: ticketTransport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == c.Request.Path && seen.Add(1) == target {
+					close(reached)
+					<-release
+				}
+				return py.transport.RoundTrip(r)
+			})}, nil)
 		ctx, cancel := context.WithCancel(context.Background())
 		ran := make(chan struct{})
 		go func() {
@@ -1865,7 +1872,13 @@ func TestRunEndsWhileRequestsAreServed(t *testing.T) {
 		}
 		<-reached
 		cancel()
-		<-ran
+		select {
+		case <-ran:
+		case <-time.After(time.Minute):
+			letGo()
+			t.Fatal("Run waited for a handler")
+		}
+		letGo()
 		serving.Wait()
 		h.edge.WaitDecideShadow()
 		got := h.edge.DecideShadowCounts()

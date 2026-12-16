@@ -118,13 +118,17 @@ func newPolicyEdge(t *testing.T, configure func(*Config)) *policyEdge {
 	upstream, _ := url.Parse(h.server.URL)
 	policyURL, _ := url.Parse(h.server.URL + policyPath)
 	cfg := Config{Token: token, Upstream: upstream, Boots: &boots{by: map[string]Boot{}}, Clock: h.clock.now, Logf: h.logs.logf,
-		Policy: PolicyConfig{URL: policyURL, Keys: []SnapshotKey{{Kid: h.kid, PublicKey: public}}, Plane: "gcp/us-central1"}}
+		Policy: PolicyConfig{URL: policyURL, Keys: []SnapshotKey{{Kid: h.kid, PublicKey: public}}, Plane: "gcp/us-central1",
+			Timeout: time.Minute}}
 	if configure != nil {
 		configure(&cfg)
 	}
 	e, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if cfg.Transport == nil {
+		dialPatiently(e)
 	}
 	h.edge = e
 	return h
@@ -638,10 +642,11 @@ func TestTheEdgePolicyIsDark(t *testing.T) {
 			h.edge.Run(context.Background())
 			close(done)
 		}()
+		synctest.Wait()
 		select {
 		case <-done:
-		case <-time.After(time.Minute):
-			t.Fatal("Run with nothing configured did not return")
+		default:
+			t.Fatal("Run with nothing configured did not return at once")
 		}
 		if p, digest := h.edge.Policy(); p != nil || digest != "" || h.polls.Load() != 0 ||
 			h.edge.PolicyCounts() != (PolicyCounts{}) {
@@ -665,10 +670,12 @@ func TestTheEdgePolicyIsDark(t *testing.T) {
 		if on.held(t) == "" {
 			t.Fatalf("Run did not install the policy:\n%s", on.logs.text())
 		}
+		// At once, not when its next poll comes.
 		cancel()
+		synctest.Wait()
 		select {
 		case <-stopped:
-		case <-time.After(time.Minute):
+		default:
 			t.Fatal("Run did not stop with its context")
 		}
 	})

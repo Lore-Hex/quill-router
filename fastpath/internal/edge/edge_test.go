@@ -78,6 +78,12 @@ type harness struct {
 
 var plainClient = &http.Client{Transport: &http.Transport{DisableCompression: true}}
 
+// dialPatiently gives the edge's own transport a minute to connect, for a
+// test over real sockets: its five seconds can pass on a slow machine.
+func dialPatiently(e *Edge) {
+	e.cfg.Transport.(*http.Transport).DialContext = (&net.Dialer{Timeout: time.Minute}).DialContext
+}
+
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	h := &harness{now: time.Date(2026, 10, 18, 20, 0, 0, 0, time.UTC)}
@@ -104,11 +110,12 @@ func newHarness(t *testing.T) *harness {
 	}))
 	t.Cleanup(h.upstream.Close)
 	upstream, _ := url.Parse(h.upstream.URL)
-	edge, err := New(Config{Token: token, Upstream: upstream, Boots: h.boots, BootWait: 200 * time.Millisecond,
+	edge, err := New(Config{Token: token, Upstream: upstream, Boots: h.boots, BootWait: time.Minute,
 		Clock: func() time.Time { return h.now }})
 	if err != nil {
 		t.Fatal(err)
 	}
+	dialPatiently(edge)
 	h.edge = edge
 	h.server = httptest.NewServer(edge)
 	t.Cleanup(h.server.Close)
@@ -369,6 +376,7 @@ func TestABootReaderThatIsAwayOrSlowLeavesTheVerdictUnread(t *testing.T) {
 		}
 		h.boots.fail = false
 		h.boots.slow = time.Second
+		verdict.Store("none sent")
 		started := time.Now()
 		send("boot-5")
 		if got, _ := verdict.Load().(string); got != string(Unread) || time.Since(started) != 200*time.Millisecond {
