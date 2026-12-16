@@ -825,14 +825,15 @@ func TestNoSnapshotIsCountedAndPassesUntouched(t *testing.T) {
 	}
 	// Only authorize is compared: another path is not counted.
 	h.edge.shadow.flush()
-	before := h.logs.count()
+	shadowLines := func() int { return strings.Count(h.logs.text(), "fastpath edge shadow: ") }
+	before := shadowLines()
 	req, _ := http.NewRequest(http.MethodPost, h.server.URL+"/internal/gateway/settle", strings.NewReader("{}"))
 	req.Header.Set(TokenHeader, token)
 	if resp, err := plainClient.Do(req); err == nil {
 		resp.Body.Close()
 	}
 	h.edge.shadow.flush()
-	if h.logs.count() != before {
+	if shadowLines() != before {
 		t.Fatalf("settle was counted:\n%s", h.logs.text())
 	}
 }

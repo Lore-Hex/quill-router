@@ -1854,11 +1854,17 @@ func TestSlowPassesAreCountedAndAlerted(t *testing.T) {
 			return &f
 		}())
 		h.send(t, c)
-		// Python not reached: the proxy's failure is the pass's end.
-		h.edge.proxy.Transport = tracedTransport{base: ticketTransport(func(*http.Request) (*http.Response, error) {
+		// Python not reached: it took the request and hung up with no answer,
+		// and the proxy's failure is the pass's end.
+		python, pl := newPipeServer(10041, false, nil, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
 			time.Sleep(time.Millisecond)
-			return nil, errors.New("connection refused")
-		})}
+			panic(http.ErrAbortHandler)
+		}))
+		defer python.Close()
+		transport := &http.Transport{DialContext: pl.dial}
+		defer transport.CloseIdleConnections()
+		h.edge.proxy.Transport = tracedTransport{base: transport}
 		if rec := h.send(t, c); rec.Code != http.StatusBadGateway {
 			t.Fatalf("Python not reached: %d", rec.Code)
 		}

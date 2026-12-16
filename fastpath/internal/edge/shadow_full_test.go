@@ -1887,6 +1887,7 @@ func TestRunEndsWhileRequestsAreServed(t *testing.T) {
 		letGo()
 		serving.Wait()
 		h.edge.WaitDecideShadow()
+		h.edge.FlushPasses()
 		got := h.edge.DecideShadowCounts()
 		if n := got.Classes[ClassAgreeFull] + int(got.Dropped); n != 40 {
 			t.Fatalf("%d of 40 requests compared or dropped: %+v", n, got)
@@ -2018,6 +2019,7 @@ func TestTheCacheClosesAfterTheLastLookup(t *testing.T) {
 	// The service's order: the handlers have returned, then the shadow's
 	// requests are compared, then the cache closes.
 	h.edge.WaitDecideShadow()
+	h.edge.FlushPasses()
 	reader.closed.Store(true)
 	cache.Close()
 	if n := lookups.afterward.Load(); n != 0 {
