@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"cloud.google.com/go/spanner"
@@ -23,8 +26,11 @@ import (
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
@@ -155,16 +161,23 @@ func seedLeaseErr(ctx context.Context, db *spanner.Client, ws, leaseID string, r
 // leasedRows are an authorization's two rows with ids no other test uses,
 // backed by an open lease row on the shared emulator database when available.
 func leasedRows(scope string) (gwauth.AuthorizationRow, gwauth.ReservationRow) {
-	ws, kh := storetest.UniqueID("ws"), storetest.UniqueID("kh")
-	aid, rid, lid := storetest.UniqueID("gwa"), storetest.UniqueID("res"), NewLeaseID()
-	if scope == "" {
-		scope = ws + "#" + kh + "#" + storetest.UniqueID("idem")
+	a, r := localRows()
+	if scope != "" {
+		r.IdempotencyScope = scope
 	}
 	if shared != nil {
-		if err := seedLeaseErr(context.Background(), shared, ws, lid, nil, nil); err != nil {
+		if err := seedLeaseErr(context.Background(), shared, a.WorkspaceID, a.LeaseID, nil, nil); err != nil {
 			panic(err)
 		}
 	}
+	return a, r
+}
+
+// localRows are leasedRows with no lease behind them.
+func localRows() (gwauth.AuthorizationRow, gwauth.ReservationRow) {
+	ws, kh := storetest.UniqueID("ws"), storetest.UniqueID("kh")
+	aid, rid, lid := storetest.UniqueID("gwa"), storetest.UniqueID("res"), NewLeaseID()
+	scope := ws + "#" + kh + "#" + storetest.UniqueID("idem")
 	at := time.Date(2026, 10, 19, 2, 0, 0, 123456000, time.UTC)
 	return gwauth.AuthorizationRow{AuthorizationID: aid, WorkspaceID: ws, KeyHash: kh, ReservationID: rid,
 			ModelID: "z-ai/glm-5.3", Provider: "wafer", UsageType: "Credits", EstimatedMicrodollars: 2640, CreatedAt: at,
@@ -1186,6 +1199,126 @@ func TestTheDeadlinesAreTheInsertsOwn(t *testing.T) {
 	})
 }
 
+// localStream is a server stream that answers messages without a server.
+type localStream struct {
+	ctx      context.Context
+	messages []proto.Message
+}
+
+func (s *localStream) Header() (metadata.MD, error) { return nil, nil }
+func (s *localStream) Trailer() metadata.MD         { return nil }
+func (s *localStream) CloseSend() error             { return nil }
+func (s *localStream) Context() context.Context     { return s.ctx }
+func (s *localStream) SendMsg(any) error            { return nil }
+func (s *localStream) RecvMsg(m any) error {
+	if len(s.messages) == 0 {
+		return io.EOF
+	}
+	proto.Merge(m.(proto.Message), s.messages[0])
+	s.messages = s.messages[1:]
+	return nil
+}
+
+// localStore is a store whose calls are answered here: none leaves the
+// process, so it runs in a synctest bubble. commit answers a Commit and
+// readBack the read of the authorization's row; a tr_lease read finds a lease
+// with neither column set.
+func localStore(t *testing.T, commit, readBack func(ctx context.Context) error) *Store {
+	t.Helper()
+	unary := func(ctx context.Context, method string, _, reply any, _ *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption) error {
+		switch method {
+		case createSessionMethod:
+			proto.Merge(reply.(proto.Message), &spannerpb.Session{Name: "projects/p/instances/i/databases/d/sessions/s", Multiplexed: true})
+			return nil
+		case commitMethod:
+			return commit(ctx)
+		}
+		return status.Error(codes.Unimplemented, method)
+	}
+	var reads atomic.Int32
+	stream := func(ctx context.Context, _ *grpc.StreamDesc, _ *grpc.ClientConn, method string, _ grpc.Streamer, _ ...grpc.CallOption) (grpc.ClientStream, error) {
+		if method != streamingReadMethod {
+			return nil, status.Error(codes.Unimplemented, method)
+		}
+		if reads.Add(1) > 1 {
+			return nil, readBack(ctx)
+		}
+		timestamp := &spannerpb.Type{Code: spannerpb.TypeCode_TIMESTAMP}
+		return &localStream{ctx: ctx, messages: []proto.Message{&spannerpb.PartialResultSet{
+			Metadata: &spannerpb.ResultSetMetadata{
+				RowType: &spannerpb.StructType{Fields: []*spannerpb.StructType_Field{
+					{Name: "retire_at", Type: timestamp}, {Name: "admit_floor", Type: timestamp}}},
+				Transaction: &spannerpb.Transaction{Id: []byte("t")},
+			},
+			Values: []*structpb.Value{structpb.NewNullValue(), structpb.NewNullValue()},
+		}}}, nil
+	}
+	c, err := spanner.NewClientWithConfig(context.Background(), "projects/p/instances/i/databases/d",
+		spanner.ClientConfig{DisableNativeMetrics: true},
+		option.WithEndpoint("passthrough:///local.invalid:1"), option.WithoutAuthentication(),
+		option.WithGRPCDialOption(grpc.WithTransportCredentials(insecure.NewCredentials())),
+		option.WithGRPCDialOption(grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			<-ctx.Done() // The client dials as it is made.
+			return nil, ctx.Err()
+		})),
+		option.WithGRPCDialOption(grpc.WithUnaryInterceptor(unary)),
+		option.WithGRPCDialOption(grpc.WithStreamInterceptor(stream)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+	s, err := New(c, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// TestAnInsertTakesItsTwoDeadlinesAndNoMore: an insert whose commit never
+// answers is answered Unknown at InsertDeadline and ReadBackDeadline together,
+// on a fake clock: the read-back's time starts when the insert's is spent, not
+// with it, and a commit that ignores the deadline gets no grace past it.
+func TestAnInsertTakesItsTwoDeadlinesAndNoMore(t *testing.T) {
+	before := withTimeout
+	withTimeout = context.WithTimeout
+	defer func() { withTimeout = before }()
+	waits := func(ctx context.Context) error {
+		<-ctx.Done()
+		return status.FromContextError(ctx.Err()).Err()
+	}
+	for _, ignores := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ignores the deadline %v", ignores), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				answered := make(chan struct{})
+				var commits, readBacks atomic.Int32
+				s := localStore(t, func(ctx context.Context) error {
+					commits.Add(1)
+					if ignores {
+						<-answered
+						return status.Error(codes.Unavailable, "late")
+					}
+					return waits(ctx)
+				}, func(ctx context.Context) error {
+					readBacks.Add(1)
+					return waits(ctx)
+				})
+				t.Cleanup(s.WaitLeasedInserts) // Before localStore's, which closes the client.
+				a, r := localRows()
+				began := time.Now()
+				out, _ := s.InsertLeasedAuthorization(context.Background(), a, r)
+				took := time.Since(began)
+				close(answered)
+				if out != Unknown || commits.Load() != 1 || readBacks.Load() != 1 {
+					t.Errorf("%v, commits=%d read-backs=%d", out, commits.Load(), readBacks.Load())
+				}
+				if want := InsertDeadline + ReadBackDeadline; took != want {
+					t.Errorf("answered after %v, want %v", took, want)
+				}
+			})
+		})
+	}
+}
+
 // TestALostAnswerThenARefusalIsNeverFailed: the first commit applies and
 // its answer is lost as an error after which the client re-runs the
 // transaction (Aborted, or Internal of a reset stream); the re-run's
@@ -1327,6 +1460,7 @@ func TestADeadlineAfterTheCallbackBeganIsNeverFailed(t *testing.T) {
 // made.
 type lateSession struct {
 	let  chan struct{} // closed: sessions are made
+	deaf bool          // a creation is held past its own deadline too
 	mu   sync.Mutex
 	made bool
 	sent []string
@@ -1339,9 +1473,13 @@ func newLateSession() *lateSession {
 func (l *lateSession) fault(ctx context.Context, method string, call int, invoke func() error) error {
 	switch method {
 	case createSessionMethod:
+		ended := ctx.Done()
+		if l.deaf {
+			ended = nil
+		}
 		select {
 		case <-l.let:
-		case <-ctx.Done():
+		case <-ended:
 			return status.FromContextError(ctx.Err()).Err()
 		}
 		err := invoke()
@@ -1698,6 +1836,9 @@ func TestTheClientClosesAfterItsWaitingInsert(t *testing.T) {
 		t.Skip(skipped)
 	}
 	late, deadline := newLateSession(), newDeadline()
+	// The control's first creation is held through the close, so its take is
+	// still a send on the channel that closes, however long this takes.
+	late.deaf = os.Getenv(closeEarly) == "1"
 	deadlinesAre(t, map[time.Duration]*manualDeadline{InsertDeadline: deadline})
 	s, c := openFaultStore(t, late.fault)
 	a, r := leasedRows("")
@@ -1707,7 +1848,7 @@ func TestTheClientClosesAfterItsWaitingInsert(t *testing.T) {
 	}); out != Failed {
 		t.Fatalf("%v, want failed", out)
 	}
-	if os.Getenv(closeEarly) == "1" {
+	if late.deaf {
 		c.Close()
 		select {} // The waiting insert's panic ends the process.
 	}

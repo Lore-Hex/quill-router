@@ -75,16 +75,22 @@ type callersKey struct{}
 // farOff is added to every bound no test ends, which a passing test never reaches.
 const farOff = time.Hour
 
+// endKey is where a context from neverEnds keeps the time it ends.
+type endKey struct{}
+
 func neverEnds(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(withBound(ctx, d), d+farOff)
+	at := time.Now().Add(d + farOff)
+	return context.WithDeadline(context.WithValue(withBound(ctx, d), endKey{}, at), at)
 }
 
 // underDefaultTxnTimeout is whether a call ends by DefaultTxnTimeout and no
-// other bound, on the context its test passed in. The context's deadline is
-// asked for too: one freed of its deadline keeps its values.
+// other bound, on the context its test passed in. The call's own deadline
+// must be that bound's: a context freed of its deadline keeps its values, and
+// the client then gives the call a deadline of its own.
 func underDefaultTxnTimeout(ctx context.Context) bool {
 	at, bounded := ctx.Deadline()
-	return bounded && time.Until(at) > DefaultTxnTimeout && ctx.Value(callersKey{}) != nil &&
+	end, _ := ctx.Value(endKey{}).(time.Time)
+	return bounded && at.Equal(end) && ctx.Value(callersKey{}) != nil &&
 		slices.Equal(boundsOf(ctx), []time.Duration{DefaultTxnTimeout})
 }
 
@@ -121,6 +127,9 @@ type manualContext struct {
 
 func (d *manualDeadline) under(ctx context.Context) (context.Context, context.CancelFunc) {
 	c := &manualContext{Context: ctx, at: d.at, done: make(chan struct{})}
+	if outer, bounded := ctx.Deadline(); bounded && outer.Before(c.at) {
+		c.at = outer
+	}
 	go func() {
 		select {
 		case <-d.done:
