@@ -246,6 +246,19 @@ except ImportError:  # pragma: no cover - google always present in the test venv
     _FailedPrecondition = Exception  # type: ignore[assignment,misc]
 
 
+try:  # subclass the real exception so batch DML converts to INVALID_ARGUMENT
+    from google.api_core.exceptions import InvalidArgument as _InvalidArgument
+except ImportError:  # pragma: no cover - google always present in the test venv
+    _InvalidArgument = Exception  # type: ignore[assignment,misc]
+
+
+class FakeInvalidArgument(_InvalidArgument):
+    """Non-retryable SQL/argument rejection matching Spanner InvalidArgument."""
+
+    def __init__(self, detail: str = "invalid argument") -> None:
+        super().__init__(detail)
+
+
 class FakeFailedPrecondition(_FailedPrecondition):
     """Non-retryable statement rejection (e.g. writing PENDING_COMMIT_TIMESTAMP()
     into a column without allow_commit_timestamp). run_in_transaction does NOT
@@ -631,6 +644,7 @@ class _FakeTransaction:
         self._did_mutation = False
         self._did_dml = False
         self._in_batch = False
+        self._batch_error: GoogleAPICallError | None = None
         self.rolled_back = False
         # Tables a statement of this transaction wrote PENDING_COMMIT_TIMESTAMP()
         # into. docs/design/billing-typed-counters.md §5 holds such a write the
@@ -664,6 +678,7 @@ class _FakeTransaction:
             assert rpc_options["retry"] is None
             assert rpc_options["request_options"] == {"priority": "PRIORITY_LOW"}
         self.db.transaction_execute_sql_calls += 1
+        self._refuse_after_batch_error()
         self._refuse_after_commit_timestamp(sql)
         self._scan_hinted = sql.startswith(_EXCLUSIVE_SCAN_HINT)
         sql = _without_scan_hint(sql)
@@ -893,6 +908,22 @@ class _FakeTransaction:
         self.rolled_back = True
         self.db.rollback_calls += 1
 
+    def _refuse_after_batch_error(self) -> None:
+        """Refuse further statements in this transaction after any failed batch.
+
+        This is intentionally stricter than native behavior for an unknown-column
+        batch error: native refuses subsequent reads after duplicate-key and
+        oversized-ID batch errors (matching this fake), allows reads after an
+        unknown-column error (this fake refuses them), and allows reads after a
+        successful zero-row update (matching this fake). On unchecked commit,
+        native rejects duplicate-key and oversized-ID commits while committing
+        the successful prefix after an unknown-column error; this fake leaves
+        the successful prefix staged across all failed batches. Production
+        settlement checks the batch status and rolls back on any error.
+        """
+        if self._batch_error is not None:
+            raise self._batch_error
+
     def _refuse_after_commit_timestamp(self, sql: str) -> None:
         for table in self._commit_timestamp_tables:
             if re.search(rf"\b{table}\b", sql):
@@ -911,6 +942,7 @@ class _FakeTransaction:
         the fake still raise rather than masquerading as server statuses.
         """
         self.db.transaction_batch_update_calls += 1
+        self._refuse_after_batch_error()
         row_counts: list[int] = []
         self._in_batch = True
         try:
@@ -921,6 +953,7 @@ class _FakeTransaction:
                         raise ValueError("Batch DML cannot return rows")
                     count = self.execute_update(sql, params=params, param_types=types)
                 except GoogleAPICallError as exc:
+                    self._batch_error = exc
                     return Status(code=exc.grpc_status_code.value[0], message=exc.message), row_counts
                 row_counts.append(count)
         finally:
@@ -940,6 +973,7 @@ class _FakeTransaction:
         _validate_json_arguments(sql)
         if not self._in_batch and not getattr(self, "_in_returning", False):
             self.db.transaction_execute_update_calls += 1
+        self._refuse_after_batch_error()
         if self._did_mutation:
             raise RuntimeError(
                 "DML after a mutation in the same transaction — DML+mutation "
@@ -1880,11 +1914,50 @@ class _FakeTransaction:
             self.pending_writes.append(("update_reservation", p["rid"], new))
             return 1
         if sql.startswith("UPDATE tr_reservation SET terminal_at=NULL") and "aid" in p:
-            _require_pred(sql, "WHERE reservation_id=@rid AND authorization_id=@aid AND settled=false",
-                          "async-admission")
+            normalized = " ".join(sql.split())
+            prefix = "UPDATE tr_reservation SET terminal_at=NULL WHERE "
+            if not normalized.startswith(prefix):
+                raise FakeInvalidArgument(f"unexpected reservation admission SQL: {sql!r}")
+            where_clause = normalized.removeprefix(prefix)
+            conjuncts = _split_top_level(where_clause, " AND ")
+            zero_reap_pred = (
+                "(settled=false OR EXISTS (SELECT 1 FROM tr_gateway_authorization "
+                "WHERE authorization_id=@aid AND settled=true "
+                "AND zero_reap_at IS NOT NULL AND finalized_generation_id IS NULL))"
+            )
+            allowed_conjuncts = {
+                "reservation_id=@rid",
+                "authorization_id=@aid",
+                "settled=false",
+                zero_reap_pred,
+            }
+            for conjunct in conjuncts:
+                if conjunct not in allowed_conjuncts:
+                    raise FakeInvalidArgument(
+                        f"unsupported reservation admission predicate: {conjunct!r}"
+                    )
+            if "reservation_id=@rid" not in conjuncts:
+                raise FakeInvalidArgument(f"unsupported reservation admission SQL: {sql!r}")
+            if "settled=false" not in conjuncts and zero_reap_pred not in conjuncts:
+                raise AssertionError(
+                    "async-admission query missing load-bearing predicate: 'settled=false'"
+                )
             rec = self._reservation_current(p["rid"])
-            if rec is None or rec.get("authorization_id") != p["aid"] or rec.get("settled"):
+            if rec is None:
                 return 0
+            if "authorization_id=@aid" in conjuncts and rec.get("authorization_id") != p["aid"]:
+                return 0
+            if "settled=false" in conjuncts and rec.get("settled"):
+                return 0
+            if zero_reap_pred in conjuncts and rec.get("settled"):
+                auth_rec = self._gateway_authorization_current(p["aid"])
+                if (
+                    auth_rec is None
+                    or not auth_rec.get("settled")
+                    or auth_rec.get("zero_reap_at") is None
+                    or auth_rec.get("finalized_generation_id") is not None
+                ):
+                    return 0
             self.pending_writes.append(("update_reservation", p["rid"], dict(rec, terminal_at=None)))
             return 1
         if sql.startswith("UPDATE tr_reservation SET terminal_at=NULL"):
@@ -1990,6 +2063,10 @@ class _FakeTransaction:
             return 1
         if sql.startswith("INSERT INTO tr_generation"):
             generation_id = str(p["generation_id"])
+            if len(generation_id) > 128:
+                raise FakeFailedPrecondition(
+                    "Value of type STRING cannot exceed 128 characters for generation_id"
+                )
             if any(
                 op[0] in ("insert_generation", "upsert_generation") and op[1] == generation_id
                 for op in self.pending_writes
@@ -2046,6 +2123,82 @@ class _FakeTransaction:
                 finalization_outcome=p.get("finalization_outcome"),
                 finalized_cost_microdollars=p.get("finalized_cost_microdollars"),
                 gateway_request_id=p.get("gateway_request_id"),
+            )
+            self.pending_writes.append(("update_gateway_authorization", authorization_id, new))
+            return 1
+        if (
+            sql.startswith("UPDATE tr_gateway_authorization SET ")
+            and "finalized_generation_id=" in sql
+        ):
+            normalized = " ".join(sql.split())
+            if " WHERE " not in normalized:
+                raise FakeInvalidArgument(f"zero-reap UPDATE missing WHERE clause: {sql!r}")
+            head, where_clause = normalized.split(" WHERE ", 1)
+            set_clause = head.removeprefix("UPDATE tr_gateway_authorization SET ").strip()
+            assignments = _split_top_level(set_clause, ",")
+            allowed_assignments = {
+                "payload": "payload=@payload",
+                "finalized_generation_id": "finalized_generation_id=@finalized_generation_id",
+                "gateway_request_id": (
+                    "gateway_request_id=COALESCE(gateway_request_id, @gateway_request_id)"
+                ),
+            }
+            seen_cols: set[str] = set()
+            for assignment in assignments:
+                if "=" not in assignment:
+                    raise FakeInvalidArgument(f"malformed zero-reap UPDATE assignment: {assignment!r}")
+                col = assignment.split("=", 1)[0].strip()
+                if col in seen_cols:
+                    raise FakeInvalidArgument(f"duplicate column assignment in UPDATE: {col}")
+                seen_cols.add(col)
+                expected = allowed_assignments.get(col)
+                if expected is None or assignment != expected:
+                    raise FakeInvalidArgument(
+                        f"unsupported zero-reap UPDATE assignment: {assignment!r}"
+                    )
+            if seen_cols != set(allowed_assignments):
+                missing = sorted(set(allowed_assignments) - seen_cols)
+                raise FakeInvalidArgument(f"missing zero-reap UPDATE assignments: {missing}")
+            predicates = set(_split_top_level(where_clause.strip(), " AND "))
+            allowed = {
+                "authorization_id=@authorization_id",
+                "settled=true",
+                "zero_reap_at IS NOT NULL",
+                "finalized_generation_id IS NULL",
+            }
+            if predicates - allowed or "authorization_id=@authorization_id" not in predicates:
+                raise FakeInvalidArgument(
+                    f"unexpected zero-reap settle WHERE clause: {where_clause!r}"
+                )
+            authorization_id = p["authorization_id"]
+            rec = self._gateway_authorization_current(authorization_id)
+            if (
+                rec is None
+                or ("settled=true" in predicates and not rec.get("settled"))
+                or ("zero_reap_at IS NOT NULL" in predicates and rec.get("zero_reap_at") is None)
+                or (
+                    "finalized_generation_id IS NULL" in predicates
+                    and rec.get("finalized_generation_id") is not None
+                )
+            ):
+                return 0
+            finalized_generation_id = p["finalized_generation_id"]
+            if finalized_generation_id is not None and len(str(finalized_generation_id)) > 128:
+                raise FakeFailedPrecondition(
+                    "Value of type STRING cannot exceed 128 characters for finalized_generation_id"
+                )
+            gateway_request_id = rec.get("gateway_request_id")
+            if gateway_request_id is None:
+                gateway_request_id = p.get("gateway_request_id")
+            if gateway_request_id is not None and len(str(gateway_request_id)) > 37:
+                raise FakeFailedPrecondition(
+                    "Value of type STRING cannot exceed 37 characters for gateway_request_id"
+                )
+            new = dict(
+                rec,
+                payload=p["payload"],
+                finalized_generation_id=finalized_generation_id,
+                gateway_request_id=gateway_request_id,
             )
             self.pending_writes.append(("update_gateway_authorization", authorization_id, new))
             return 1
@@ -2814,6 +2967,33 @@ def _without_scan_hint(sql: str) -> str:
     return body
 
 
+def _split_top_level(text: str, separator: str) -> list[str]:
+    """Split text on separator only at parenthesis depth 0."""
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    i = 0
+    sep_len = len(separator)
+    while i < len(text):
+        ch = text[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                raise FakeInvalidArgument(f"unbalanced parentheses in SQL: {text!r}")
+        elif depth == 0 and text[i : i + sep_len] == separator:
+            parts.append(text[start:i].strip())
+            i += sep_len
+            start = i
+            continue
+        i += 1
+    if depth != 0:
+        raise FakeInvalidArgument(f"unbalanced parentheses in SQL: {text!r}")
+    parts.append(text[start:].strip())
+    return parts
+
+
 def _require_pred(sql: str, needle: str, what: str) -> None:
     """Fail loudly if a load-bearing predicate is missing from the real SQL, so a
     predicate typo/drop FAILS a test instead of the fake silently enforcing the
@@ -3281,8 +3461,69 @@ def _execute_settle_outbox_sql(
             if rec.get("authorization_id") == aid and rec.get("status") in GUARD_STATUSES
         )
         return [[n]]
+    if "LEFT JOIN tr_gateway_authorization a" in sql:
+        normalized = " ".join(sql.split())
+        expected_select_from = (
+            "SELECT "
+            + ", ".join("o." + c for c in OUTBOX_COLUMNS)
+            + ", a.settled, a.zero_reap_at, a.finalized_generation_id "
+            "FROM tr_settle_outbox o "
+            "LEFT JOIN tr_gateway_authorization a ON "
+        )
+        if not normalized.startswith(expected_select_from) or " WHERE " not in normalized:
+            raise FakeInvalidArgument(f"unsupported outbox zero-reap join SQL: {sql!r}")
+        after_on = normalized.removeprefix(expected_select_from)
+        on_clause, where_clause = after_on.split(" WHERE ", 1)
+        on_conjuncts = [re.sub(r"\s*=\s*", "=", c.strip()) for c in _split_top_level(on_clause, " AND ")]
+        where_conjuncts = [re.sub(r"\s*=\s*", "=", c.strip()) for c in _split_top_level(where_clause, " AND ")]
+        allowed_on = {"a.authorization_id=o.authorization_id", "a.settled=true"}
+        allowed_where = {"o.authorization_id=@aid", "o.intent_kind=@kind", "a.settled=true"}
+        for conjunct in on_conjuncts:
+            if conjunct not in allowed_on:
+                raise FakeInvalidArgument(
+                    f"unsupported outbox zero-reap join ON predicate: {conjunct!r}"
+                )
+        for conjunct in where_conjuncts:
+            if conjunct not in allowed_where:
+                raise FakeInvalidArgument(
+                    f"unsupported outbox zero-reap join WHERE predicate: {conjunct!r}"
+                )
+        if (
+            "a.authorization_id=o.authorization_id" not in on_conjuncts
+            or "o.authorization_id=@aid" not in where_conjuncts
+            or "o.intent_kind=@kind" not in where_conjuncts
+        ):
+            raise FakeInvalidArgument(f"unsupported outbox zero-reap join SQL: {sql!r}")
+        pk = (p["aid"], p["kind"])
+        if txn is not None:
+            txn.read_versions.setdefault(("outbox", pk), db.settle_outbox_versions.get(pk, 0))
+            rec = txn._settle_outbox_current(pk)
+        else:
+            rec = db.settle_outbox.get(pk)
+        if rec is None:
+            return []
+        auth_rec = (
+            txn._gateway_authorization_current(p["aid"])
+            if txn is not None
+            else db.gateway_authorizations.get(p["aid"])
+        )
+        if "a.settled=true" in on_conjuncts and (auth_rec is None or not auth_rec.get("settled")):
+            auth_rec = None
+        if "a.settled=true" in where_conjuncts and (auth_rec is None or not auth_rec.get("settled")):
+            return []
+        return [[
+            *[rec.get(c) for c in OUTBOX_COLUMNS],
+            auth_rec.get("settled") if auth_rec is not None else None,
+            auth_rec.get("zero_reap_at") if auth_rec is not None else None,
+            auth_rec.get("finalized_generation_id") if auth_rec is not None else None,
+        ]]
     if "WHERE authorization_id=@aid AND intent_kind=@kind" in sql:  # get by PK
-        rec = db.settle_outbox.get((p["aid"], p["kind"]))
+        pk = (p["aid"], p["kind"])
+        if txn is not None:
+            txn.read_versions.setdefault(("outbox", pk), db.settle_outbox_versions.get(pk, 0))
+            rec = txn._settle_outbox_current(pk)
+        else:
+            rec = db.settle_outbox.get(pk)
         return [[rec.get(c) for c in OUTBOX_COLUMNS]] if rec is not None else []
     raise NotImplementedError(sql)
 

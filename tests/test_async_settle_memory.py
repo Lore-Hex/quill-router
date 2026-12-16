@@ -945,6 +945,54 @@ def test_a_memory_handoff_on_the_internal_surface_commits_the_settles_refill(env
     assert row['auto_refill_workspace_id'] == 'ws-v1' and row['auto_refill_status'] == 'pending'
 
 
+def test_outbox_factory_failure_retries_on_real_writer_thread(env, monkeypatch):
+    """One outbox factory exception must become a retry inside the writer thread,
+    not kill the thread after the request already got 202."""
+    from trusted_router.services.settle_outbox_drain import spanner_settle_outbox
+
+    body, _, _ = prepare(env)
+    env[3].async_settle_handoff_mode = 'memory'
+    clock = Clock()
+    first_failed = threading.Event()
+    factory_calls = 0
+
+    def flaky_outbox():
+        nonlocal factory_calls
+        assert storage_gcp_io._SPANNER_RPC_DEADLINE.get() is not None
+        factory_calls += 1
+        if factory_calls == 1:
+            first_failed.set()
+            raise RuntimeError('transient outbox factory failure')
+        return spanner_settle_outbox()
+
+    writer = memory.MemoryHandoff(outbox=flaky_outbox, clock=clock)
+    env[2].memory = writer
+    with writer_clock(monkeypatch, clock):
+        writer.thread.start()
+        try:
+            accepted = call(env, body)
+            assert accepted.status_code == 202
+            assert first_failed.wait(2)
+            wait_until = time.monotonic() + 2.0
+            while time.monotonic() < wait_until:
+                with writer.condition:
+                    entry = next(iter(writer.index.values()), None)
+                    if entry is None or entry.next_at > entry.accepted_at or not writer.thread.is_alive():
+                        break
+                    writer.condition.wait(timeout=0.01)
+            with writer.condition:
+                clock.value += 0.2
+                writer.condition.notify_all()
+        finally:
+            writer.close()
+
+    assert factory_calls == 2
+    assert len(env[1].settle_outbox) == 1
+    assert writer.lost == 0
+    assert not writer.index
+    assert not writer.thread.is_alive()
+
+
 @pytest.mark.parametrize('elapsed', ['runner', 'injected'])
 def test_sync_replay_budget_is_spent_only_by_injected_time(env, ram, monkeypatch, elapsed):
     """Runner load cannot spend assert_settled_once's 2 s sync replay budget;
@@ -1018,6 +1066,8 @@ def _run_stalled_writer_case(env, monkeypatch, caplog, case):
         test_unknown_already_exists_retries(env, stalled_ram(), monkeypatch)
     elif case == 'internal_refill':
         test_a_memory_handoff_on_the_internal_surface_commits_the_settles_refill(env, stalled_ram(), monkeypatch)
+    elif case == 'real_thread_factory_failure':
+        test_outbox_factory_failure_retries_on_real_writer_thread(env, monkeypatch)
     else:
         raise AssertionError(f'unknown stalled writer case: {case}')
     assert created
@@ -1038,6 +1088,7 @@ def _run_stalled_writer_case(env, monkeypatch, caplog, case):
     'background_reservation_not_open',
     'unknown_already_exists',
     'internal_refill',
+    'real_thread_factory_failure',
 ])
 def test_memory_writer_paths_ignore_real_clock_ahead_of_injected_clock(env, monkeypatch, caplog, case):
     """Moving the injected clock past ATTEMPT_SECONDS behind real monotonic
