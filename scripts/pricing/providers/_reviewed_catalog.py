@@ -35,6 +35,11 @@ class ReviewedCatalog(DirectOpenAIProvider):
     def model_id(self, native_id: str) -> str | None:
         return super().model_id(self.aliases.get(native_id, native_id))
 
+    def _price_reviewed_rows(
+        self, api_key: str, catalog_url: str, rows: list[dict[str, Any]],
+    ) -> ProviderPricingResult:
+        return super()._price_rows(api_key, catalog_url, rows)
+
     def _price_rows(
         self, api_key: str, catalog_url: str, rows: list[dict[str, Any]],
     ) -> ProviderPricingResult:
@@ -46,10 +51,27 @@ class ReviewedCatalog(DirectOpenAIProvider):
             inventory[name] = row
         known = self.spec.explicit_model_map
         unknown = inventory.keys() - known.keys() - self.aliases.keys()
-        result = super()._price_rows(
-            api_key, catalog_url, [row for name, row in inventory.items() if name in known],
-        )
-        # Alert on drift without sending inference to an unreviewed new endpoint.
+        reviewed = [row for name, row in inventory.items() if name in known]
+        # Neither /models currently specifies billing units. A new tariff
+        # contract needs validation before a separate table can be used.
+        if any({"pricing", "tariffs", "price", "prices"} & row.keys() for row in reviewed):
+            raise ValueError(f"{self.spec.slug}: unexpected API tariff; review price source")
+        # Persist discovery, but never infer modality, price or gateway support
+        # from a new name. The manifest writer preserves this non-routable hold.
+        pending: dict[str, dict[str, Any]] = {}
+        for name in sorted(unknown):
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,159}", name):
+                continue
+            mid = self.model_id(name)
+            if not mid or mid in known.values() or mid in pending:
+                raise ValueError(f"{self.spec.slug}: ambiguous new native model ID")
+            pending[mid] = {
+                "id": mid, "upstream_id": name, "routable": False,
+                "routable_reason": "awaiting-price", "endpoints": [],
+                "input_modalities": [], "output_modalities": [],
+            }
+        result = self._price_reviewed_rows(api_key, catalog_url, reviewed)
+        self.discovered_rows.update(pending)
         if unknown:
             result.notes.append(f"{len(unknown)} new native model ID(s) need review")
         return result

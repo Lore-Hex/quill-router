@@ -16,8 +16,15 @@ from trusted_router.provider_contracts import EXPLICIT_GATEWAY_REGIONS_BY_PROVID
 @pytest.mark.parametrize("mod, size", [(hetzner, 5), (lithosai, 10)])
 def test_managed_inventory(mod, size):
     manifest = json.loads(mod.MANIFEST_PATH.read_text())
-    rows = manifest["models"]
-    assert manifest["model_count"] == len(rows) == size
+    assert manifest["model_count"] == len(manifest["models"])
+    rows = []
+    for item in manifest["models"]:
+        if item["upstream_id"] in mod.MODELS:
+            rows.append(item)
+        else:
+            assert item["routable"] is False
+            assert f"{item['id']}@{mod.SLUG}/prepaid" not in MODEL_ENDPOINTS
+    assert len(rows) == size
     assert {r["upstream_id"]: r["id"] for r in rows} == mod.MODELS
     for row in rows:
         endpoint_id = f"{row['id']}@{mod.SLUG}/prepaid"
@@ -30,9 +37,10 @@ def test_managed_inventory(mod, size):
         if row.get("pricing_source") == "https://console.lithosai.cloud/models":
             assert row["pricing_valid_until"] == lithosai._CONSOLE_REVIEW_BY.isoformat()
     assert PROVIDERS[mod.SLUG].supports_prepaid and not PROVIDERS[mod.SLUG].supports_byok
-    assert all(r["input_token_price_per_m"] > 0 and r["context_length"] > 0 for r in rows)
-    assert all((r["model_type"] == "embedding") == (r["output_token_price_per_m"] == 0) for r in rows)
-    assert all(r["cached_input_token_price_per_m"] > 0 for r in rows if r["model_type"] == "chat")
+    priced = [r for r in rows if r.get("routable_reason") != "price-unavailable"]
+    assert all(r["input_token_price_per_m"] > 0 and r["context_length"] > 0 for r in priced)
+    assert all((r["model_type"] == "embedding") == (r["output_token_price_per_m"] == 0) for r in priced)
+    assert all(r["cached_input_token_price_per_m"] > 0 for r in priced if r["model_type"] == "chat")
     assert PROVIDERS[mod.SLUG].provider_confidential_compute is False
     assert PROVIDERS[mod.SLUG].provider_e2ee is False
     assert EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER[mod.SLUG] == {
@@ -69,7 +77,11 @@ def test_hetzner_api_prices_aliases_and_separate_embedding(monkeypatch, tmp_path
     assert any("1 new native" in note for note in result.notes)
     cat.write_provider_manifest(result)
     held = [r for r in json.loads(cat.manifest_path.read_text())["models"] if not r["routable"]]
-    assert [r["id"] for r in held] == ["z-ai/glm-5.3"]
+    assert {r["id"] for r in held} == {"z-ai/glm-5.3", "new/chat"}
+    pending = next(r for r in held if r["id"] == "new/chat")
+    assert pending["upstream_id"] == "new/chat" and pending["endpoints"] == []
+    assert "input_token_price_per_m" not in pending
+    assert pending["routable_reason"] == "awaiting-price"
     products.append(products[0])
     with pytest.raises(ValueError, match="duplicate"):
         cat.fetch()
@@ -123,6 +135,30 @@ def test_lithos_discounts_tiers_and_console_expiry():
     for invalid in (html + html, html.replace("1M cached", "1K cached"), html.replace("Fast", "Fastest")):
         with pytest.raises(ValueError):
             lithosai.parse_prices(invalid, now)
+
+
+def test_lithos_refresh_discovers_unknown_but_does_not_assume_rate(monkeypatch, tmp_path):
+    cat = lithosai.LithosCatalog(lithosai.CATALOG.spec, manifest_path=tmp_path / "inventory.json")
+    rows = [{"id": lithosai.GLM}, {"id": "New-Org/New-Model"}]
+    monkeypatch.setenv("LITHOS_API_KEY", "fixture")
+    monkeypatch.setattr(_direct_openai, "fetch_json", lambda url, **kw: {"data": rows})
+    monkeypatch.setattr(lithosai, "fetch_html", lambda url: _table())
+    probe = Mock(return_value=True)
+    monkeypatch.setattr(_direct_openai, "probe_openai_chat", probe)
+    result = cat.fetch()
+    assert set(result.prices) == {"z-ai/glm-5.3"}
+    assert probe.call_count == 1 and probe.call_args.kwargs["model"] == lithosai.GLM
+    pending = cat.discovered_rows["new-org/new-model"]
+    assert pending["upstream_id"] == "New-Org/New-Model" and pending["routable"] is False
+    rows[0]["pricing"] = {}
+    with pytest.raises(ValueError, match="unexpected API tariff"):
+        cat.fetch()
+    assert probe.call_count == 1
+    del rows[0]["pricing"]
+    rows[1]["id"] = "z-ai/glm-5.3"
+    with pytest.raises(ValueError, match="ambiguous new native"):
+        cat.fetch()
+    assert probe.call_count == 1
 
 
 @pytest.mark.parametrize("bad", ["", "NaN", "-0.12", "0.0000001", "0", "9.00", "1e-3"])

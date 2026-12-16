@@ -102,10 +102,10 @@ class LithosCatalog(ReviewedCatalog):
         prices, self.console_only = parse_prices(fetch_html(PRICING_URL), datetime.now(UTC))
         return prices
 
-    def _price_rows(
+    def _price_reviewed_rows(
         self, api_key: str, catalog_url: str, rows: list[dict[str, Any]],
     ) -> ProviderPricingResult:
-        result = super()._price_rows(api_key, catalog_url, rows)
+        result = super()._price_reviewed_rows(api_key, catalog_url, rows)
         for mid, row in self.discovered_rows.items():
             if mid in self.console_only:
                 row["pricing_valid_until"] = _CONSOLE_REVIEW_BY.isoformat()

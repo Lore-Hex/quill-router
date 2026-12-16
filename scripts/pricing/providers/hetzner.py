@@ -93,26 +93,21 @@ class HetznerCatalog(ReviewedCatalog):
         self._embedding_price = prices.pop(MODELS[EMBEDDING], None)
         return prices
 
-    def _price_rows(
+    def _price_reviewed_rows(
         self, api_key: str, catalog_url: str, rows: list[dict[str, Any]],
     ) -> ProviderPricingResult:
         chat = []
         embedding_context = None
         for item in rows:
             native = item["id"]
-            if native not in MODELS:
-                chat.append(item)
-                continue
             context = item.get("max_model_len")
             if type(context) is not int or context <= 0:
                 raise ValueError("hetzner: missing model context")
             if native == EMBEDDING:
-                if embedding_context is not None:
-                    raise ValueError("hetzner: duplicate embedding model")
                 embedding_context = context
                 continue
             chat.append({"id": native, "name": native.split("/")[-1], "context_length": context})
-        result = super()._price_rows(api_key, catalog_url, chat)
+        result = super()._price_reviewed_rows(api_key, catalog_url, chat)
         mid = MODELS[EMBEDDING]
         if embedding_context is not None and self._embedding_price is not None:
             result.price_index_model_ids = frozenset(result.prices)
