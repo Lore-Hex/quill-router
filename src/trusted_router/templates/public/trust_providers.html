@@ -1,0 +1,57 @@
+{% extends "public/_base.html" %}
+{# /trust/providers: what the attested gateway verifies about each confidential
+   upstream provider, and the gaps. Rows come from upstream_verification.py
+   (a mirror of the gateway source at a pinned commit); the same data is served
+   at /trust/providers.json. Styles: static/trust.css. #}
+{% block head_extra %}
+<link rel="stylesheet" href="/static/trust.css?v={{ static_version|default('local') }}">
+{% endblock %}
+{% block body_attributes %}class="trust-page"{% endblock %}
+{% block hero %}{% endblock %}
+{% block body %}
+    <section class="public-hero trust-hero" aria-labelledby="trust-providers-title">
+      <div class="trust-hero-copy">
+        <h1 id="trust-providers-title">What we verify about each confidential provider</h1>
+        <p class="lead">For each confidential provider it verifies, the gateway checks that provider's attestation before forwarding a request and refuses the request if the check fails. This page lists, for each provider, what is checked, how often, who you end up trusting, and what is not covered yet.</p>
+        <p>Described from the gateway source at <a href="{{ upstream.gateway_repo }}/tree/{{ upstream.gateway_commit }}"><code>{{ upstream.gateway_commit[:8] }}</code></a>, as of {{ upstream.as_of }}. Machine-readable: <a href="/trust/providers.json">/trust/providers.json</a>. How to verify the gateway itself: <a href="/trust">/trust</a>.</p>
+      </div>
+    </section>
+    <section class="panel trust-notice" aria-labelledby="trust-providers-common">
+      <h2 id="trust-providers-common">Limits that apply to every provider</h2>
+      <ul>
+        {% for gap in upstream.common_gaps %}<li>{{ gap }}</li>{% endfor %}
+      </ul>
+    </section>
+    <section class="marketing-grid two trust-strip" aria-label="Providers">
+      {% for row in upstream.providers %}
+      <div class="marketing-card" id="provider-{{ row.provider }}">
+        <h2>{{ row.name }}</h2>
+        <p>{{ row.scope }}</p>
+        {% if row.verified_by_gateway %}
+        <h3>What the gateway checks</h3>
+        <ul class="trust-checks">
+          {% for item in row.verified %}<li><span class="trust-check">OK</span><span>{{ item }}</span></li>{% endfor %}
+        </ul>
+        {% endif %}
+        <dl class="trust-kv">
+          <div><dt>How often</dt><dd>{{ row.cadence }}</dd></div>
+          <div><dt>You trust</dt><dd>{{ row.trust_root }}</dd></div>
+          <div><dt>If the check fails</dt><dd>{% if row.fails_closed %}Request refused{% else %}Not applicable{% endif %}</dd></div>
+          <div><dt>In signed receipt</dt><dd>{% if row.signed_verdict_in_receipt %}Yes, policy <code>{{ row.receipt_policy }}</code>{% else %}Not yet{% endif %}</dd></div>
+        </dl>
+        <h3>Known gaps</h3>
+        <ul>
+          {% for gap in row.gaps %}<li>{{ gap }}</li>{% endfor %}
+        </ul>
+        {% if row.sources %}
+        <p>Source: {% for src in row.sources %}<a href="{{ src.url }}">{{ src.label }}</a>{% if not loop.last %} · {% endif %}{% endfor %}</p>
+        {% endif %}
+      </div>
+      {% endfor %}
+    </section>
+    <section class="marketing-grid two trust-strip" aria-label="Verify it yourself">
+      {% for title, body in verify_yourself %}
+      <div class="marketing-card"><h2>{{ title }}</h2><p>{{ body }}</p></div>
+      {% endfor %}
+    </section>
+{% endblock %}

@@ -2312,6 +2312,14 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             "TrustedRouter's strongest confidential route, with live verification."
         ),
     ),
+    "trust/providers": PublicPage(
+        template="public/trust_providers.html",
+        title="What We Verify About Each Confidential Provider",
+        description=(
+            "For each confidential AI provider behind TrustedRouter: what the attested "
+            "gateway checks before forwarding, how often, who you trust, and known gaps."
+        ),
+    ),
     "tinfoil-alternative": PublicPage(
         template="public/seo_tinfoil_alternative.html",
         og_card="tinfoil-alternative.png",
@@ -3996,6 +4004,7 @@ def public_page_html(
             else _green_tokens_context() if page_key == "green-tokens"
             else {"performance_hrefs": _performance_hrefs(settings)}
             if page_key in {"uncensored-ai-models", "llm-provider-latency-benchmarks", "kimi-k2-api", "gemini-flash-alternative"}
+            else _upstream_verification_context() if page_key == "trust/providers"
             else token_index_context() if page_key == "index"
             else company_signin_context(page_key) if page_key in COMPANY_SIGNIN_PAGES
             else {"hero_price_bars": _popular_price_bars(test_mode=settings.environment == "test"),
@@ -4005,6 +4014,18 @@ def public_page_html(
             else None
         ),
     )
+
+
+def _upstream_verification_context() -> dict[str, Any]:
+    from trusted_router.upstream_verification import (
+        VERIFY_YOURSELF,
+        upstream_verification_payload,
+    )
+
+    return {
+        "upstream": upstream_verification_payload(),
+        "verify_yourself": VERIFY_YOURSELF,
+    }
 
 
 def _pool_index_context() -> dict[str, Any]:
