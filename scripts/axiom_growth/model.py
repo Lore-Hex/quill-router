@@ -267,9 +267,12 @@ def project_event(
             'stablecoin_api' if payment_method in {'usdc', 'stablecoin'} else 'checkout')
     if event in {"acquisition.credit_purchase_completed", "acquisition.reserved_tokens_recorded"}:
         amount = row.get("amount_microdollars")
-        if type(amount) is not int or not 0 < amount < 10**15:
-            raise ValueError("Purchase amount must be positive integer microdollars")
-        output["amount_microdollars"] = amount
+        # The server leaves a credit purchase's amount out when the provider's
+        # charge does not confirm it: the purchase still counts, the sum does not.
+        if amount is not None or event != "acquisition.credit_purchase_completed":
+            if type(amount) is not int or not 0 < amount < 10**15:
+                raise ValueError("Purchase amount must be positive integer microdollars")
+            output["amount_microdollars"] = amount
     identity = [source, output["_time"], event, fingerprint, output.get("amount_microdollars")]
     if event.startswith("acquisition.onboarding_call_"):
         attempt = row.get("attempt_id")
