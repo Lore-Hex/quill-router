@@ -1637,6 +1637,14 @@ class ScriptFixture:
     #: the last N lines" rule was reaching for.
     cleanup_after_gate: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        # The stub matches with ``grep -E``. macOS grep also takes Python's
+        # ``(?:...)`` and ``\d``; GNU grep does not, so such a fixture passes on
+        # a Mac and never matches on the Linux runners.
+        for pattern in (*(pattern for pattern, _ in self.responses), *self.failures):
+            if "(?" in pattern or r"\d" in pattern:
+                raise ValueError(f"not a POSIX extended regex: {pattern!r}")
+
 
 # The one legacy revision receiving 100% of primary traffic. rollout.sh reads
 # its sticky operator pins (the Stripe account id) and nothing else from it;
@@ -1718,7 +1726,7 @@ SCRIPT_FIXTURES: dict[str, ScriptFixture] = {
                 "\n".join(DEPLOY_ADDRESS_SECRETS.values()),
             ),
             (
-                r"secrets versions describe latest --secret=(?:"
+                r"secrets versions describe latest --secret=("
                 + "|".join(DEPLOY_ADDRESS_SECRETS.values())
                 + r") --format=value\(state\)",
                 "ENABLED",
@@ -2091,7 +2099,7 @@ SCRIPT_FIXTURES: dict[str, ScriptFixture] = {
                 "\n".join(DEPLOY_ADDRESS_SECRETS.values()),
             ),
             (
-                r"secrets versions describe latest --secret=(?:"
+                r"secrets versions describe latest --secret=("
                 + "|".join(DEPLOY_ADDRESS_SECRETS.values())
                 + r") --format=value\(state\)",
                 "ENABLED",

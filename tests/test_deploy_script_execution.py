@@ -1447,6 +1447,14 @@ def test_rollout_without_an_outer_reservation_takes_the_deploy_mutex(
     assert final_journal["leases"] == {}, final_journal
 
 
+@pytest.mark.parametrize("field", ["responses", "failures"])
+@pytest.mark.parametrize("pattern", [r"describe (?:a|b)", r"version \d"])
+def test_fixture_patterns_must_mean_the_same_to_gnu_and_macos_grep(field: str, pattern: str) -> None:
+    value = ((pattern, "reply"),) if field == "responses" else (pattern,)
+    with pytest.raises(ValueError, match="not a POSIX extended regex"):
+        ScriptFixture(**{field: value})
+
+
 @pytest.mark.parametrize("path_kind", ["direct", "workflow"])
 @pytest.mark.parametrize(
     ("case_id", "responses", "failures", "extra_env", "expected_stderr"),
