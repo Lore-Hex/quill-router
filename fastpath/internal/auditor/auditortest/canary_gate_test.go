@@ -412,6 +412,16 @@ func TestEvalCanaryGateCompletenessAndOrdering(t *testing.T) {
 			wants: []string{"non-startup period_s != 60"},
 		},
 		{
+			name: "duplicate line after the decision",
+			in: func() CanaryGateInput {
+				c := base
+				late := formatTallyLine(Tally{WindowEnd: at(1, 13, 0), PeriodSeconds: 60})
+				c.Lines = append(slices.Clone(base.Lines), late, late)
+				return c
+			}(),
+			wants: []string{"duplicate window_end"},
+		},
+		{
 			name: "post-decision line after a gap with a disqualifying counter",
 			in: func() CanaryGateInput {
 				c := base
@@ -637,8 +647,8 @@ func TestEvalCanaryGateReconcilesBucketCounts(t *testing.T) {
 		attempts, commits, aborts, retries int64
 		avgBytes                           float64
 	}
-	// The first bucket holds one commit with the required shapes. The cases are
-	// about the three after it.
+	// The first bucket has the required shapes, and enough commits for a few
+	// retries. The cases are about the three after it.
 	for _, tc := range []struct {
 		name string
 		node []node
@@ -653,7 +663,7 @@ func TestEvalCanaryGateReconcilesBucketCounts(t *testing.T) {
 		{"one more", []node{{12, n(5)}}, [3]*row{{6, 6, 0, 0, 10}}, mismatch},
 
 		{"finished after the edge", []node{{20, n(5)}, {22, n(5)}}, [3]*row{{4, 4, 0, 0, 10}, {6, 6, 0, 0, 10}}, ""},
-		{"finished after the edge, into a quiet bucket", []node{{20, n(5)}}, [3]*row{{4, 4, 0, 0, 10}, {1, 1, 0, 0, 10}}, ""},
+		{"finished after the edge, into a quiet bucket", []node{{20, n(5)}}, [3]*row{{4, 4, 0, 0, 10}, {1, 1, 0, 0, 10}}, bytes},
 		{"aborted before the edge, retried after it", []node{{12, n(5)}, {21, n(5)}}, [3]*row{{6, 6, 1, 0, 10}, {5, 5, 0, 1, 10}}, inconsistent},
 		{"one more, then one fewer", []node{{12, n(5)}, {21, n(5)}}, [3]*row{{6, 6, 0, 0, 10}, {4, 4, 0, 0, 10}}, mismatch},
 		{"one fewer, none beside the edge", []node{{19, n(5)}, {22, n(5)}}, [3]*row{{4, 4, 0, 0, 10}, {6, 6, 0, 0, 10}}, mismatch},
@@ -670,20 +680,18 @@ func TestEvalCanaryGateReconcilesBucketCounts(t *testing.T) {
 		{"bytes at the estimate", []node{{12, n(2)}}, [3]*row{{2, 2, 0, 0, 10_000}}, ""},
 		{"bytes over the estimate", []node{{12, n(2)}}, [3]*row{{2, 2, 0, 0, 10_001}}, bytes},
 		{"bytes over the estimate, averaged with an aborted attempt", []node{{12, n(1)}}, [3]*row{{2, 2, 1, 1, 5_000.5}}, bytes},
-		{"bytes over the estimate, past the edge", []node{{20, n(2)}}, [3]*row{{1, 1, 0, 0, 5_000}, {1, 1, 0, 0, 30_000}}, bytes},
-		{"bytes at the estimate of the commit that stayed", []node{{18, []int64{4_000}}, {20, n(1)}}, [3]*row{{1, 1, 0, 0, 4_000}, {1, 1, 0, 0, 10_000}}, ""},
-		{"bytes over the estimate of the commit that stayed", []node{{18, []int64{4_000}}, {20, n(1)}}, [3]*row{{1, 1, 0, 0, 4_000.5}, {1, 1, 0, 0, 8_000}}, bytes},
-		{"bytes over the estimate of the commit that left", []node{{19, n(1)}, {20, n(1)}}, [3]*row{{1, 1, 0, 0, 5_000}, {1, 1, 0, 0, 10_000.5}}, bytes},
-		{"bytes at the estimates, whichever commit left", []node{{20, []int64{4_000, 10_000}}}, [3]*row{{1, 1, 0, 0, 4_000}, {1, 1, 0, 0, 4_000}}, ""},
-		{"bytes over the estimate that stayed, if the largest left", []node{{20, []int64{4_000, 10_000}}}, [3]*row{{1, 1, 0, 0, 4_000.5}, {1, 1, 0, 0, 4_000}}, bytes},
-		{"bytes over the estimate that left, if the least did", []node{{20, []int64{4_000, 10_000}}}, [3]*row{{1, 1, 0, 0, 4_000}, {1, 1, 0, 0, 4_000.5}}, bytes},
-		{"bytes over the lesser estimate in both", []node{{20, []int64{20_000, 40_000}}}, [3]*row{{1, 1, 0, 0, 25_000}, {1, 1, 0, 0, 25_000}}, bytes},
-		{"the next bucket's own estimate, past the edge", []node{{20, n(2)}, {22, n(1)}}, [3]*row{{1, 1, 0, 0, 10_000}, {2, 2, 0, 0, 10_000}}, ""},
-		{"bytes at the next bucket's estimate, with none sure to have left", []node{{20, []int64{1_000, 1_000, 10_000}}, {22, n(1)}}, [3]*row{{2, 2, 0, 0, 1_000}, {2, 2, 0, 0, 5_000}}, ""},
-		{"bytes over the next bucket's estimate, with none sure to have left", []node{{20, []int64{1_000, 1_000, 10_000}}, {22, n(1)}}, [3]*row{{2, 2, 0, 0, 1_000}, {2, 2, 0, 0, 5_000.5}}, bytes},
-		{"bytes over the estimate, one bucket after the edge's two", []node{{20, n(2)}, {32, n(1)}}, [3]*row{{1, 1, 0, 0, 10}, {1, 1, 0, 0, 10}, {2, 2, 1, 1, 5_000.5}}, bytes},
-		{"bytes over the bucket's average estimate", []node{{18, n(1)}, {20, []int64{4_000}}}, [3]*row{{1, 1, 0, 0, 7_000.5}, {1, 1, 0, 0, 10}}, bytes},
-		{"bytes at the estimate, past the edge", []node{{20, n(2)}}, [3]*row{{1, 1, 0, 0, 10_000}, {1, 1, 0, 0, 10_000}}, ""},
+		{"bytes over the bucket's average estimate", []node{{18, n(1)}, {20, []int64{4_000}}, {22, n(1)}}, [3]*row{{1, 1, 0, 0, 7_000.5}, {2, 2, 0, 0, 10}}, bytes},
+
+		// The bucket a commit left, and the one it finished in.
+		{"bytes at the estimate that stayed", []node{{18, []int64{4_000}}, {20, n(1)}, {22, n(1)}}, [3]*row{{1, 1, 0, 0, 4_000}, {2, 2, 0, 0, 5_000}}, ""},
+		{"bytes over the estimate that stayed", []node{{18, []int64{4_000}}, {20, n(1)}, {22, n(1)}}, [3]*row{{1, 1, 0, 0, 4_000.5}, {2, 2, 0, 0, 10}}, bytes},
+		{"bytes over the estimate that stayed, if the largest left", []node{{20, []int64{4_000, 10_000}}, {22, n(1)}}, [3]*row{{1, 1, 0, 0, 4_000.5}, {2, 2, 0, 0, 10}}, bytes},
+		{"bytes over the lesser estimate in both", []node{{20, []int64{20_000, 40_000}}, {22, n(3)}}, [3]*row{{1, 1, 0, 0, 25_000}, {4, 4, 0, 0, 6_250}}, bytes},
+		{"bytes at the estimate of the bucket left", []node{{20, n(2)}, {22, n(2)}}, [3]*row{{1, 1, 0, 0, 5_000}, {3, 3, 0, 0, 5_000}}, ""},
+		{"bytes over the estimate of the bucket left", []node{{20, n(2)}, {22, n(3)}}, [3]*row{{1, 1, 0, 0, 5_000}, {4, 4, 0, 0, 3_750.125}}, bytes},
+		{"bytes over the next bucket's estimate", []node{{20, n(5)}, {22, n(1)}}, [3]*row{{4, 4, 0, 0, 10}, {2, 2, 0, 0, 5_000.5}}, bytes},
+		{"bytes over the estimate of a commit beside the one that left", []node{{12, []int64{20_000}}, {20, []int64{20_000}}, {22, []int64{20_000}}}, [3]*row{{1, 1, 0, 0, 400}, {2, 2, 0, 0, 11_200}}, bytes},
+		{"two edges in a row", []node{{20, n(3)}, {30, n(3)}, {32, n(3)}}, [3]*row{{2, 2, 0, 0, 10}, {3, 3, 0, 0, 10}, {4, 4, 0, 0, 10}}, mismatch},
 
 		{"a retry from before the window, beside an unreported commit", []node{{12, n(1)}}, [3]*row{{2, 2, 0, 1, 10}}, inconsistent},
 		{"an abort never retried", []node{{12, n(6)}}, [3]*row{{6, 6, 1, 0, 10}}, inconsistent},
@@ -694,7 +702,7 @@ func TestEvalCanaryGateReconcilesBucketCounts(t *testing.T) {
 		{"more commits than attempts", []node{{12, n(5)}}, [3]*row{{5, 6, 0, 0, 10}}, inconsistent},
 		{"fewer commits than transactions", []node{{12, n(5)}}, [3]*row{{5, 4, 0, 0, 10}}, inconsistent},
 	} {
-		in := makeWindowInput(4, 1, 1, 1, 1)
+		in := makeWindowInput(4, 1, 1, 1, 200)
 		for _, n := range tc.node {
 			end := in.StartUTC.Add(time.Duration(n.minute) * time.Minute)
 			commits, est := int64(len(n.est)), int64(0)
@@ -715,6 +723,31 @@ func TestEvalCanaryGateReconcilesBucketCounts(t *testing.T) {
 		res := EvalCanaryGate(in)
 		if res.Cleared != (tc.want == "") || tc.want != "" && !res.HasReason(tc.want) {
 			t.Errorf("%s: %+v, want %q", tc.name, res, tc.want)
+		}
+	}
+
+	// A few retries pass, wherever they are, and more than 1 in 50 hold.
+	for _, tc := range []struct {
+		first, second, retries int64
+		want                   string
+	}{
+		{100, 0, 2, ""}, {100, 0, 3, "retries exceed"}, {99, 0, 2, "retries exceed"},
+		{100, 100, 4, ""}, {100, 100, 5, "retries exceed"}, {1, 0, 1, "retries exceed"},
+	} {
+		in := makeWindowInput(2, 1, 1, 1, tc.first)
+		attempts := tc.first + tc.retries
+		in.BucketRows = []BucketRow{ValidBucketRow(in.StartUTC.Add(10*time.Minute), attempts, 100)}
+		in.BucketRows[0].CommitAbortCount, in.BucketRows[0].CommitRetryCount = &tc.retries, &tc.retries
+		if tc.second > 0 {
+			more := makeWindowInput(1, 0, 0, 0, tc.second)
+			line := strings.Replace(more.Lines[slices.IndexFunc(more.Lines, func(l string) bool { return !strings.Contains(l, " attempts=0 ") })],
+				"window_end=2026-12-16T01:02", "window_end=2026-12-16T01:12", 1)
+			in.Lines[slices.IndexFunc(in.Lines, func(l string) bool { return strings.Contains(l, "T01:12:") })] = line
+			in.BucketRows = append(in.BucketRows, ValidBucketRow(in.EndUTC, tc.second, 100))
+		}
+		res := EvalCanaryGate(in)
+		if res.Cleared != (tc.want == "") || tc.want != "" && !(len(res.Reasons) == 1 && res.HasReason(tc.want)) {
+			t.Errorf("%d retries of %d and %d: %+v, want %q", tc.retries, tc.first, tc.second, res, tc.want)
 		}
 	}
 

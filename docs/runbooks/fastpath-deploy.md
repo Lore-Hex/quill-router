@@ -2603,8 +2603,7 @@ before proceeding.
 ### 3. Choose the aligned window and freeze timestamps
 
 Compare aligned 10-minute UTC buckets only (do not decide on
-`TXN_STATS_TOP_MINUTE` or a byte aggregate, except of two buckets that step 6
-reconciles together). Let `truncate_to_minute(t)` truncate `t` down to its UTC
+`TXN_STATS_TOP_MINUTE` or a byte aggregate). Let `truncate_to_minute(t)` truncate `t` down to its UTC
 minute (`:00Z`), and `minuteEnd(t) = truncate_to_minute(t) + 1m`.
 
 1. **`[START_UTC, END_UTC)`:** pick exact 10-minute UTC boundaries (`:00:00Z`,
@@ -2713,8 +2712,7 @@ visible. Query (c)'s failure and slow-round lines are rate-limited to 1 per
 authoritative. Because query (a) filters by log-entry `timestamp`, deduplicate
 strictly by `insertId` only if a manual retry overlaps chunk edges, then match
 lines by their parsed `window_end=` through `DECISION_UTC`; two distinct
-`insertId` entries sharing any `window_end <= DECISION_UTC` fail the
-completeness check, and if any later summary line returned before `COLLECT_UTC`
+`insertId` entries sharing any `window_end` fail the completeness check, and if any later summary line returned before `COLLECT_UTC`
 shows a stop condition, hold as well. See `fastpath-alerts.md` ("The auditor's
 minute summary line") for every field's definition.
 
@@ -2762,15 +2760,24 @@ timestamp and Spanner when it completes, so one commit can be missing from its
 own bucket and extra in the next. Two neighbouring buckets `B_j` and `B_j+1`
 that meet items 1 to 4 but not 5 are reconciled together iff
 `transactions - node_invocations` is `-1` in `B_j` and `+1` in `B_j+1`, and the
-node's `bucket_end_j` line has `successes > 0`. The commit takes its estimate
-with it, and any of that line's commits may be the one, so in item 6's first
-comparison `B_j` gives up the largest, that line's `est_bytes_max`, and `B_j+1`
-adds the least it can have been,
-`max(0, est_bytes_sum - (successes - 1) * est_bytes_max)`. Every other
-difference holds: one in the other direction, one that the next bucket does not
-cancel, a larger one, and one at `START_UTC` or `END_UTC`. These are totals, so
-they cannot prove that the missing commit and the extra one are the same, or
-that the aborts and retries of item 4 are.
+node's `bucket_end_j` line has `successes > 0`. Each still meets item 6 alone.
+With `written = avg_bytes * attempt_count`, the commit that left `B_j` must also
+fit, whichever it was and whatever it wrote:
+
+- `written_j <= node_est_bytes_sum_j - est_bytes_max` of the `bucket_end_j`
+  line: what stayed fits without the largest estimate it can have lost.
+- `written_j + written_j+1 <= node_est_bytes_sum_j`: the bytes of the commit are
+  in `B_j+1`, so the two hold all that `B_j`'s own commits wrote.
+
+Every other difference holds: one in the other direction, one that the next
+bucket does not cancel, a larger one, and one at `START_UTC` or `END_UTC`. These
+are totals, so they cannot prove that the missing commit and the extra one are
+the same, or that the aborts and retries of item 4 are.
+
+**Retries over the window.** The sum of `commit_retry_count` must be at most 2%
+of the sum of `transactions`. Healthy auditors stayed under 0.5% in any hour of
+four days (measured 2026-12-16), and under 3% in any one bucket. More is lock
+contention, which the release may have caused.
 
 ### 7. Decision rule
 
@@ -2842,7 +2849,8 @@ pin revert (below).
     `COLLECT_UTC' >= DECISION_UTC' + 1m`, and re-check `L_0..DECISION_UTC'`,
     alerts/diagnostics through `COLLECT_UTC'`, and process identities); zero
     active reconciled buckets (`sum(node_successes) == 0` across `B_1..B_K`); or
-    any bucket is not reconciled by step 6, alone or with one neighbour.
+    any bucket is not reconciled by step 6, alone or with one neighbour; or
+    retries exceed 2% of transactions over the window.
   - *(d) Per-bucket byte-model discrepancy:* step 6's item 6 fails in any
     bucket.
   - *(e) Liveness, watchdog, or CPU regression:* from `PROC_START_UTC` through
@@ -2855,13 +2863,14 @@ pin revert (below).
     work in flight), or Spanner high-priority CPU approaching or
     breaching the 45% alarm
     (`scripts/deploy/spanner-alerts/high-priority-cpu.yaml`).
-- **Count mismatch:** if the only reason to hold is that the last bucket, which
+- **Count mismatch or retries:** if the only reason to hold is that the last bucket, which
   has a row, differs by `-1` with `successes > 0` on its last line, a commit may
   have been under way at `END_UTC`: extend `END_UTC` one bucket, past the cap
   below if need be, and evaluate again.
   Otherwise hold and find the transaction that one side cannot account for.
   `SPANNER_SYS.TXN_STATS_TOP_MINUTE` has the same columns by the minute for 6
-  hours. No mismatch is waived, and `START_UTC` never moves past a bucket that
+  hours. For retries above 2%, find what the commits contend with
+  (`SPANNER_SYS.LOCK_STATS_TOP_10MINUTE`). Neither is waived, and `START_UTC` never moves past a bucket that
   failed. If the investigation clears the release, record it in the rollout
   log, repeat step 1 on `$CANARY_NODE`, and observe from its new
   `PROC_START_UTC`.
