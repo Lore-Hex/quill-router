@@ -221,8 +221,10 @@ reconciler rather than at workspaces, the enabler raises
     alone by identity bypass, §8.2).
   - **It must not throttle honest traffic.** A lease's allocation is a
     top-up of at most `TopUps.Max`, $10 (`service.go:156`), sized to about
-    a minute of spend (`Horizon`), and a shard keeps several while holds
-    are open, so honest exposure is about a minute of a workspace's spend.
+    a minute of spend (`Horizon`) and, when a request found no lease to take
+    it, twice that request's hold, so that a conversation's next, slightly
+    larger request fits too. A shard keeps several while holds are open, so
+    honest exposure is about a minute of a workspace's spend.
     PR 1's precondition reads each pilot workspace's `LeaseReserved` with
     `fastpathctl status` (by its keys) at its busiest hour: if any is above
     a quarter of $1,000, the allowance is set to four times the highest
