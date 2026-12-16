@@ -10774,23 +10774,27 @@ def test_r33_zero_reap_atomic_done_mark_required(monkeypatch: pytest.MonkeyPatch
                 runtime=rt, settings=stg, synchronous=True, now=async_v1.NOW, store=st, db=db,
             )
 
-    # Also check via direct _verify_zero_reap_settle_commits when mark_intent="settle" skips a legacy (async_version=None) row.
+    # Observer rejects skipping a legacy (async_version=None) row, and direct _verify_zero_reap_settle_commits rejects it too.
     _cl, _rtl, _stgl, stl, dbl = _seed_zero_reaped_case(mode="sync", fixture="outbox", tag="ctrl:r33_zr_leg_skip")
     outbox_l = SpannerSettleOutbox(dbl, stl._param_types)
     with async_v1_answers._pinned_wall_time(async_v1.NOW):
         outbox_l.enqueue(replace(row, async_version=None, payload_hash=None))
+    commits_l: list[Any] = []
     with monkeypatch.context() as mp:
         mp.setattr(storage_gcp_settle_outbox, "mark_done_unleased_tx", lambda *_a, **_kw: False)
         with pytest.raises(AssertionError, match="outbox_marked|skipped marking"):
             with (
                 async_v1_answers._swap_store(stl),
                 async_v1_answers._pinned_wall_time(async_v1.NOW),
-                async_v1_answers._observe_money_bookings(target_store=stl, target_db=dbl),
+                async_v1_answers._observe_money_bookings(target_store=stl, target_db=dbl, commits=commits_l),
                 async_v1_answers._booking_actor("worker"),
             ):
                 stl.typed_record_zero_reap_settle(
                     aid, generation=_make_sample_generation(aid), mark_intent="settle",
                 )
+    assert len(commits_l) == 1
+    with pytest.raises(AssertionError, match="skipped marking eligible settle intent done"):
+        async_v1_answers._verify_zero_reap_settle_commits(commits_l, case_id="ctrl_r33_zr_leg_skip")
 
     # When mark_intent=None, an eligible row is intentionally left unmarked (outbox_marked=None).
     _cn, _rtn, _stgn, stn, dbn = _seed_zero_reaped_case(mode="sync", fixture="outbox", tag="ctrl:r33_zr_nomark")
@@ -10954,7 +10958,7 @@ def test_r33_409_allows_racing_worker_zero_reap_record(monkeypatch: pytest.Monke
     assert async_v1_answers._verify_zero_reap_settle_commits(
         (worker_commit,), case_id="r33_409_worker", target_auth_id=aid, response_status=409,
     ) == frozenset({aid})
-    with pytest.raises(AssertionError, match="409"):
+    with pytest.raises(AssertionError, match="conflicting 409 response also recorded zero-reap settle"):
         async_v1_answers._verify_zero_reap_settle_commits(
             (replace(worker_commit, call_actor="request"),),
             case_id="r33_409_request", target_auth_id=aid, response_status=409,
@@ -11129,6 +11133,9 @@ def test_r33_leased_finalize_race_description_and_branch(monkeypatch: pytest.Mon
     fid = "zero_reap_sync_leased_finalize_race_recovers"
     fault = next(f for f in async_v1_refused.REPLAY_STORAGE_FAULTS if f.fault_id == fid)
     assert "ZeroReapAuthorizationSettled" in fault.precondition
+    assert "typed_finalize_leased_result raises ZeroReapAuthorizationSettled" in fault.precondition
+    assert "_apply_leased catches" in fault.precondition
+    assert "typed_finalize_leased_result catches" not in fault.precondition
     assert "_apply_zero_reap_settle" in fault.precondition
     assert "_reconcile_zero_reap_after_leased_race" not in fault.precondition
 
@@ -11172,3 +11179,587 @@ def test_r33_zero_reap_seed_chronological() -> None:
             c_dt = async_v1_answers._parse_utc_iso(auth["created_at"], context=(cid, "created_at"))
             z_dt = async_v1_answers._parse_utc_iso(auth["zero_reap_at"], context=(cid, "zero_reap_at"))
             assert c_dt <= z_dt, (cid, auth["created_at"], auth["zero_reap_at"])
+
+
+def _recompile_equal_code(target: Any) -> Any:
+    """Recompile target's source file and return a structurally equal, distinct CodeType."""
+    import inspect
+    from pathlib import Path
+    from types import CodeType
+
+    orig = target if isinstance(target, CodeType) else inspect.unwrap(target).__code__
+    mod_code = compile(Path(orig.co_filename).read_text(encoding="utf-8"), orig.co_filename, "exec")
+    stack = [mod_code]
+    while stack:
+        cur = stack.pop()
+        if cur == orig and cur is not orig:
+            return cur
+        for const in cur.co_consts:
+            if isinstance(const, CodeType):
+                stack.append(const)
+    raise AssertionError(f"equal distinct code object not found for {orig!r}")
+
+
+def _clone_function_equal_code(fn: Any) -> Any:
+    """Build a detached function with a recompiled equal-but-distinct code object."""
+    import inspect
+    from types import FunctionType
+
+    unwrapped = inspect.unwrap(fn)
+    copied_code = _recompile_equal_code(unwrapped)
+    assert copied_code == unwrapped.__code__ and copied_code is not unwrapped.__code__
+    cloned = FunctionType(
+        copied_code, unwrapped.__globals__, unwrapped.__name__, unwrapped.__defaults__, unwrapped.__closure__,
+    )
+    cloned.__kwdefaults__ = unwrapped.__kwdefaults__
+    return cloned
+
+
+def test_r34_code_identity_tables_and_callback_owners_refuse_equal_copies() -> None:
+    """REVIEW10a 2: code sets, call-code tables, and _CALLBACK_OWNERS compare with `is`, not `==`."""
+    from trusted_router.storage_gcp import SpannerStore
+
+    handle_copy = _recompile_equal_code(handler.handle)
+    apply_copy = _recompile_equal_code(settle_outbox_apply.apply_frozen_settle)
+    write_once_copy = _recompile_equal_code(MemoryHandoff.write_once)
+    orig_txn = async_v1_answers._nested_code(SpannerStore.typed_record_zero_reap_settle, "txn")
+    txn_copy = _recompile_equal_code(orig_txn)
+
+    assert async_v1_answers._HANDLE_CODE in async_v1_answers._BASE_CALL_CODES
+    assert handle_copy not in async_v1_answers._BASE_CALL_CODES
+    assert apply_copy not in async_v1_answers._BASE_CALL_CODES
+    assert write_once_copy not in async_v1_answers._BASE_CALL_CODES
+
+    assert handle_copy not in async_v1_answers._prod_code_set(async_v1_answers._HANDLE_CODE)
+    assert apply_copy not in async_v1_answers._prod_code_set(async_v1_answers._APPLY_FROZEN_CODE)
+    assert write_once_copy not in async_v1_answers._prod_code_set(async_v1_answers._MEMORY_WRITE_ONCE_CODE)
+
+    assert not async_v1_answers._is_installed_prod_code(
+        handle_copy, async_v1_answers._HANDLER_FILE, storage_prefixes=async_v1_answers._STORAGE_GCP_FINALIZE_PREFIXES,
+    )
+    assert not async_v1_answers._is_installed_prod_code(
+        apply_copy, async_v1_answers._APPLY_FILE, storage_prefixes=async_v1_answers._STORAGE_GCP_FINALIZE_PREFIXES,
+    )
+    assert not async_v1_answers._is_installed_prod_code(
+        write_once_copy, async_v1_answers._MEMORY_HANDOFF_FILE, storage_prefixes=async_v1_answers._STORAGE_GCP_WORKER_PREFIXES,
+    )
+
+    inner_handle_copy = _recompile_equal_code(handler._handle)
+    assert inner_handle_copy not in async_v1_answers._ENQUEUE_CALLERS
+
+    assert orig_txn in async_v1_answers._CALLBACK_OWNERS
+    assert txn_copy not in async_v1_answers._CALLBACK_OWNERS
+    assert async_v1_answers._CALLBACK_OWNERS.get(txn_copy) is None
+    assert async_v1_answers._CALLBACK_OWNERS.pop(txn_copy, None) is None
+    assert async_v1_answers._CALLBACK_OWNERS.get(orig_txn) == "zero_reap_settle"
+
+
+def test_r34_code_identity_refuses_detached_equal_handle_apply_and_write_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REVIEW10a 2: detached equal copies of handle, apply_frozen_settle, and write_once are refused; installed copies work."""
+    import sys
+    from types import FunctionType
+
+    from trusted_router import storage_gcp_async_settle
+    from trusted_router.storage_gcp import SpannerStore
+    from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
+
+    aid = async_v1.AUTH_ID
+    handle_copy = _clone_function_equal_code(handler.handle)
+    apply_copy = _clone_function_equal_code(settle_outbox_apply.apply_frozen_settle)
+    write_once_copy = _clone_function_equal_code(MemoryHandoff.write_once)
+
+    def _local_events(code: Any) -> int:
+        tid = async_v1_answers._CALL_SITE_MONITOR._tool_id
+        assert tid is not None
+        return int(sys.monitoring.get_local_events(tid, code))
+
+    # 1. Detached equal copy of handler.handle is monitored yet refused; installed copy is accepted.
+    c_h, rt_h, stg_h, st_h, db_h = _seed_zero_reaped_case(mode="sync", fixture="outbox", tag="ctrl:r34_eq_handle")
+    monitored_h = [0]
+    with pytest.raises(AssertionError, match="outside request or worker context"):
+        with (
+            async_v1_answers._swap_store(st_h),
+            async_v1_answers._pinned_wall_time(async_v1.NOW),
+            async_v1_answers._observe_money_bookings(target_store=st_h, target_db=db_h),
+            async_v1_answers._request_handler_scope(),
+        ):
+            try:
+                handle_copy(
+                    c_h.wire_bytes(), kind="settle", runtime=rt_h, settings=stg_h,
+                    started=handler.time.monotonic(), synchronous=True,
+                )
+            finally:
+                monitored_h[0] = _local_events(handle_copy.__code__)
+    assert monitored_h[0] != 0
+
+    c_hi, rt_hi, stg_hi, st_hi, db_hi = _seed_zero_reaped_case(mode="sync", fixture="outbox", tag="ctrl:r34_eq_handle_ok")
+    with monkeypatch.context() as mp:
+        mp.setattr(handler, "handle", handle_copy)
+        rec_hi = async_v1_answers._record_handle_call(
+            case_id="ctrl_r34_eq_handle_ok", group="fault", raw=c_hi.wire_bytes(), kind="settle",
+            runtime=rt_hi, settings=stg_hi, synchronous=True, now=async_v1.NOW, store=st_hi, db=db_hi,
+        )
+    assert rec_hi["status"] == 200
+
+    # 2. Detached equal copy of apply_frozen_settle (invoked through wrapper) is refused; installed copy is accepted.
+    c_a, rt_a, stg_a, st_a, db_a = _seed_zero_reaped_case(mode="sync", fixture="outbox", tag="ctrl:r34_eq_apply")
+    with monkeypatch.context() as mp:
+        mp.setattr(settle_outbox_apply, "apply_frozen_settle", lambda r: apply_copy(r))
+        with pytest.raises(AssertionError, match="outside request or worker context"):
+            async_v1_answers._record_handle_call(
+                case_id="ctrl_r34_eq_apply", group="fault", raw=c_a.wire_bytes(), kind="settle",
+                runtime=rt_a, settings=stg_a, synchronous=True, now=async_v1.NOW, store=st_a, db=db_a,
+            )
+
+    c_ai, rt_ai, stg_ai, st_ai, db_ai = _seed_zero_reaped_case(mode="sync", fixture="outbox", tag="ctrl:r34_eq_apply_ok")
+    with monkeypatch.context() as mp:
+        mp.setattr(settle_outbox_apply, "apply_frozen_settle", apply_copy)
+        rec_ai = async_v1_answers._record_handle_call(
+            case_id="ctrl_r34_eq_apply_ok", group="fault", raw=c_ai.wire_bytes(), kind="settle",
+            runtime=rt_ai, settings=stg_ai, synchronous=True, now=async_v1.NOW, store=st_ai, db=db_ai,
+        )
+    assert rec_ai["status"] == 200
+
+    # 3. Detached equal copy of MemoryHandoff.write_once is refused on worker-entry and enqueue paths; installed copy works.
+    c_w, rt_w, stg_w, st_w, db_w = _seed_zero_reaped_case(mode="async", fixture="memory", tag="ctrl:r34_eq_wo_dead")
+    assert isinstance(rt_w.memory, MemoryHandoff)
+    raw_w = c_w.wire_bytes()
+    parsed_w = handler.parse(raw_w)
+    row_w = handler.intent(parsed_w, handler.verify(parsed_w, rt_w, "settle", async_v1.NOW), handler.price(parsed_w))
+    with async_v1_answers._pinned_wall_time(async_v1.NOW), storage_gcp_async_settle.admit_zero_reap_settle(True):
+        storage_gcp_async_settle.enqueue(SpannerSettleOutbox(db_w, st_w._param_types), row_w, float("inf"))
+    db_w.settle_outbox[(aid, "settle")].update(status="dead", attempts=8)
+    with async_v1_answers._swap_store(st_w), async_v1_answers._pinned_wall_time(async_v1.NOW):
+        assert handler.handle(raw_w, kind="settle", runtime=rt_w, settings=stg_w, started=handler.time.monotonic(), synchronous=False).status_code == 202
+    with monkeypatch.context() as mp:
+        mp.setattr(MemoryHandoff, "write_once", lambda self: write_once_copy(self))
+        with pytest.raises(AssertionError, match="outside request or worker context"):
+            with (
+                async_v1_answers._swap_store(st_w),
+                async_v1_answers._pinned_wall_time(async_v1.NOW),
+                async_v1_answers._observe_money_bookings(target_store=st_w, target_db=db_w),
+            ):
+                rt_w.memory.write_once()
+
+    c_we, rt_we, stg_we, st_we, db_we = _seed_zero_reaped_case(mode="async", fixture="memory", tag="ctrl:r34_eq_wo_enq")
+    assert isinstance(rt_we.memory, MemoryHandoff)
+    with async_v1_answers._swap_store(st_we), async_v1_answers._pinned_wall_time(async_v1.NOW):
+        assert handler.handle(c_we.wire_bytes(), kind="settle", runtime=rt_we, settings=stg_we, started=handler.time.monotonic(), synchronous=False).status_code == 202
+    commits_we: list[Any] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(MemoryHandoff, "write_once", lambda self: write_once_copy(self))
+        with (
+            async_v1_answers._swap_store(st_we),
+            async_v1_answers._pinned_wall_time(async_v1.NOW),
+            async_v1_answers._observe_money_bookings(target_store=st_we, target_db=db_we, commits=commits_we),
+        ):
+            assert rt_we.memory.write_once() is True
+    assert len(commits_we) == 1 and commits_we[0].owner is None, commits_we
+
+    c_wi, rt_wi, stg_wi, st_wi, db_wi = _seed_zero_reaped_case(mode="async", fixture="memory", tag="ctrl:r34_eq_wo_ok")
+    assert isinstance(rt_wi.memory, MemoryHandoff)
+    with async_v1_answers._swap_store(st_wi), async_v1_answers._pinned_wall_time(async_v1.NOW):
+        assert handler.handle(c_wi.wire_bytes(), kind="settle", runtime=rt_wi, settings=stg_wi, started=handler.time.monotonic(), synchronous=False).status_code == 202
+    commits_wi: list[Any] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(MemoryHandoff, "write_once", write_once_copy)
+        with (
+            async_v1_answers._swap_store(st_wi),
+            async_v1_answers._pinned_wall_time(async_v1.NOW),
+            async_v1_answers._observe_money_bookings(target_store=st_wi, target_db=db_wi, commits=commits_wi),
+        ):
+            assert rt_wi.memory.write_once() is True
+    assert len(commits_wi) == 1 and commits_wi[0].owner in async_v1_answers._HANDLER_ENQUEUE_OWNERS, commits_wi
+
+    # 4. Transaction callback with an equal-but-distinct code object does not inherit _CALLBACK_OWNERS.
+    orig_txn = async_v1_answers._nested_code(SpannerStore.typed_record_zero_reap_settle, "txn")
+    txn_copy = _recompile_equal_code(orig_txn)
+
+    def _empty_cell() -> Any:
+        val: Any = None
+        closure = (lambda: val).__closure__
+        assert closure is not None
+        return closure[0]
+
+    fake_cells = tuple(_empty_cell() for _ in txn_copy.co_freevars)
+    fake_txn_fn = FunctionType(txn_copy, {}, "txn", None, fake_cells)
+    seen_owners: list[Any] = []
+    with async_v1_answers._observe_money_bookings(target_store=st_wi, target_db=db_wi):
+        for _tok, resolver in db_wi._owner_resolvers:
+            seen_owners.append(resolver(fake_txn_fn, None))
+    assert seen_owners and all(o is None for o in seen_owners), seen_owners
+
+
+def test_r34_separate_worker_outbox_mark_retention_repair_reservation() -> None:
+    """REVIEW10b 1: standalone outbox_mark may arm retention on its outbox-returned repair reservation, not another."""
+    from trusted_router import storage_gcp_async_settle
+    from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
+
+    aid = async_v1.AUTH_ID
+    other_aid = "auth-repair-owner-r34"
+    repair_rid = "res-repair-r34"
+    prior_iso = "2026-10-05T00:00:00Z"
+
+    def _run_worker_mark(
+        *,
+        res_id_in_outbox: str = repair_rid,
+        guard_other_auth: bool = False,
+        sibling_refund_on_aid: bool = False,
+        pre_res_ta: Any = None,
+        tag: str,
+    ) -> tuple[Any, list[Any], Any, dt.datetime, dt.datetime]:
+        case, rt, _stg, st, db = _seed_zero_reaped_case(mode="async", fixture="outbox", tag=tag)
+        raw = case.wire_bytes()
+        parsed = handler.parse(raw)
+        row = handler.intent(parsed, handler.verify(parsed, rt, "settle", async_v1.NOW), handler.price(parsed))
+        outbox = SpannerSettleOutbox(db, st._param_types)
+        with async_v1_answers._pinned_wall_time(async_v1.NOW), storage_gcp_async_settle.admit_zero_reap_settle(True):
+            storage_gcp_async_settle.enqueue(outbox, row, float("inf"))
+        db.gateway_authorizations[other_aid] = {
+            **db.gateway_authorizations[aid], "authorization_id": other_aid, "reservation_id": res_id_in_outbox,
+        }
+        base_res = dict(db.reservations[async_v1.RESERVATION_ID])
+        db.reservations[res_id_in_outbox] = {
+            **base_res,
+            "reservation_id": res_id_in_outbox,
+            "authorization_id": other_aid,
+            "settled": True,
+            "terminal_at": pre_res_ta,
+        }
+        db.settle_outbox[(aid, "settle")]["reservation_id"] = res_id_in_outbox
+        if guard_other_auth:
+            db.settle_outbox[(other_aid, "settle")] = {
+                **db.settle_outbox[(aid, "settle")], "authorization_id": other_aid, "status": "pending",
+            }
+        if sibling_refund_on_aid:
+            db.settle_outbox[(aid, "refund")] = {
+                **db.settle_outbox[(aid, "settle")], "intent_kind": "refund", "status": "pending",
+            }
+        persisted = outbox.get(aid, "settle")
+        assert persisted is not None
+        assert outbox._claim_one(persisted, owner="drain-r34", lease_until="2099-01-01T00:00:00Z") is True
+        claimed = replace(persisted, lease_owner="drain-r34", leased_until="2099-01-01T00:00:00Z")
+        commits: list[Any] = []
+        t_before = dt.datetime.now(dt.UTC)
+        with (
+            async_v1_answers._swap_store(st),
+            async_v1_answers._pinned_wall_time(async_v1.NOW),
+            async_v1_answers._observe_money_bookings(target_store=st, target_db=db, commits=commits),
+            async_v1_answers._booking_actor("worker"),
+        ):
+            outcome = settle_outbox_apply.apply_frozen_settle(claimed)
+            settle_outbox_drain._resolve_row(outbox, claimed, outcome, error_note=None)
+        t_after = dt.datetime.now(dt.UTC)
+        assert [c.owner for c in commits] == ["zero_reap_settle", "outbox_mark"], [c.owner for c in commits]
+        scope = async_v1_answers._build_target_scope(db, aid, async_v1.RESERVATION_ID, commits=commits)
+        return db, commits, scope, t_before, t_after
+
+    # 1. Worker records claimed intent, then separate outbox_mark arms repair_rid owned by other_aid.
+    db1, c1, scope1, t0, t1 = _run_worker_mark(tag="ctrl:r34_om_arm")
+    assert db1.reservations[repair_rid]["terminal_at"] == "2026-10-06T00:00:01Z"
+    assert db1.settle_outbox[(aid, "settle")]["status"] == "done"
+    async_v1_answers._verify_commit_scope(c1, scope=scope1, case_id="r34_om_arm")
+    async_v1_answers._verify_retention_timestamps(
+        db1, auth_id=aid, res_id=async_v1.RESERVATION_ID, commit_before=t0, commit_after=t1,
+        case_id="r34_om_arm", commits=c1, scope=scope1,
+    )
+    async_v1_answers._verify_auth_res_transitions(
+        c1, db=db1, auth_id=aid, res_id=async_v1.RESERVATION_ID, pre_gateway_request_id=None,
+        case_id="r34_om_arm", scope=scope1,
+    )
+    async_v1_answers._verify_zero_reap_settle_commits(c1, case_id="r34_om_arm")
+
+    # 2. Sibling refund on aid clears pre-armed repair_rid; guarded other_aid leaves repair_rid unarmed.
+    db2, c2, scope2, t2a, t2b = _run_worker_mark(sibling_refund_on_aid=True, pre_res_ta=prior_iso, tag="ctrl:r34_om_clr")
+    assert db2.reservations[repair_rid]["terminal_at"] is None
+    async_v1_answers._verify_commit_scope(c2, scope=scope2, case_id="r34_om_clr")
+    async_v1_answers._verify_retention_timestamps(
+        db2, auth_id=aid, res_id=async_v1.RESERVATION_ID, commit_before=t2a, commit_after=t2b,
+        case_id="r34_om_clr", commits=c2, scope=scope2,
+    )
+    async_v1_answers._verify_auth_res_transitions(
+        c2, db=db2, auth_id=aid, res_id=async_v1.RESERVATION_ID, pre_gateway_request_id=None,
+        case_id="r34_om_clr", scope=scope2,
+    )
+
+    db3, c3, scope3, t3a, t3b = _run_worker_mark(guard_other_auth=True, tag="ctrl:r34_om_grd")
+    assert db3.reservations[repair_rid]["terminal_at"] is None
+    async_v1_answers._verify_commit_scope(c3, scope=scope3, case_id="r34_om_grd")
+    async_v1_answers._verify_retention_timestamps(
+        db3, auth_id=aid, res_id=async_v1.RESERVATION_ID, commit_before=t3a, commit_after=t3b,
+        case_id="r34_om_grd", commits=c3, scope=scope3,
+    )
+
+    # 3. Touching a reservation not named by the marked intent is refused (both another foreign ID and scope.res_id).
+    mark_c = c1[1]
+    for bad_rid in ("res-wrong-r34", async_v1.RESERVATION_ID):
+        bad_row = {"reservation_id": bad_rid, "authorization_id": aid, "settled": True, "terminal_at": None}
+        forged = replace(
+            mark_c,
+            res_written=frozenset({bad_rid}),
+            res_pre={bad_rid: bad_row},
+            res_post={bad_rid: {**bad_row, "terminal_at": "2026-10-06T00:00:01Z"}},
+            res_changes={bad_rid: (None, "2026-10-06T00:00:01Z", True, False)},
+        )
+        with pytest.raises(AssertionError, match="unexpected reservation"):
+            async_v1_answers._verify_commit_scope((forged,), scope=scope1, case_id=f"r34_om_bad_{bad_rid}")
+        with pytest.raises(AssertionError, match="matching done intent"):
+            async_v1_answers._verify_auth_res_transitions(
+                (forged,), db=SimpleNamespace(), auth_id=aid, res_id=async_v1.RESERVATION_ID,
+                pre_gateway_request_id=None, case_id=f"r34_om_bad_tr_{bad_rid}", scope=scope1,
+            )
+
+    # 4. Arming repair_rid while its own authorization is guarded, or with a wrong timestamp or column write, is refused.
+    forged_guarded = replace(mark_c, res_changes={repair_rid: (None, "2026-10-06T00:00:01Z", True, True)})
+    with pytest.raises(AssertionError, match="sibling outstanding"):
+        async_v1_answers._verify_retention_timestamps(
+            db1, auth_id=aid, res_id=async_v1.RESERVATION_ID, commit_before=t0, commit_after=t1,
+            case_id="r34_om_fg", commits=(forged_guarded,), scope=scope1,
+        )
+    forged_col = replace(
+        mark_c,
+        res_post={repair_rid: {**mark_c.res_post[repair_rid], "actual_micro": 1}},
+    )
+    with pytest.raises(AssertionError, match="actual_micro"):
+        async_v1_answers._verify_auth_res_transitions(
+            (forged_col,), db=SimpleNamespace(), auth_id=aid, res_id=async_v1.RESERVATION_ID,
+            pre_gateway_request_id=None, case_id="r34_om_fcol", scope=scope1,
+        )
+    forged_ts = replace(
+        mark_c,
+        res_post={repair_rid: {**mark_c.res_post[repair_rid], "terminal_at": "2000-01-01T00:00:00Z"}},
+        res_changes={repair_rid: (None, "2000-01-01T00:00:00Z", True, False)},
+    )
+    with pytest.raises(AssertionError, match="does not match resolving sibling"):
+        async_v1_answers._verify_retention_timestamps(
+            db1, auth_id=aid, res_id=async_v1.RESERVATION_ID, commit_before=t0, commit_after=t1,
+            case_id="r34_om_fts", commits=(forged_ts,), scope=scope1,
+        )
+
+
+def test_r34_zero_reap_leased_recording_enforces_lease_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """REVIEW10b 2: leased zero_reap_settle recording checks inclusive lease expiry at production's check time."""
+    from google.api_core.exceptions import Aborted
+
+    from tests.fakes.spanner import FakeSpannerDatabase
+    from trusted_router import storage_gcp_async_settle, storage_gcp_settle_outbox
+    from trusted_router.storage_errors import ZeroReapIntentLeaseLost
+    from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
+
+    aid = async_v1.AUTH_ID
+    pinned_iso = "2026-10-06T00:00:01Z"
+
+    def _seed_claimed(leased_until: Any, *, tag: str) -> tuple[Any, Any, Any]:
+        case, rt, _stg, st, db = _seed_zero_reaped_case(mode="async", fixture="outbox", tag=tag)
+        raw = case.wire_bytes()
+        parsed = handler.parse(raw)
+        row = handler.intent(parsed, handler.verify(parsed, rt, "settle", async_v1.NOW), handler.price(parsed))
+        outbox = SpannerSettleOutbox(db, st._param_types)
+        with async_v1_answers._pinned_wall_time(async_v1.NOW), storage_gcp_async_settle.admit_zero_reap_settle(True):
+            storage_gcp_async_settle.enqueue(outbox, row, float("inf"))
+        db.settle_outbox[(aid, "settle")].update(lease_owner="w1", leased_until=leased_until)
+        return st, db, row
+
+    # Production itself rejects expired and missing leases with ZeroReapIntentLeaseLost.
+    for label, lu in (("expired", "2026-10-06T00:00:00Z"), ("missing", None)):
+        st0, _db0, row0 = _seed_claimed(lu, tag=f"ctrl:r34_le_prod_{label}")
+        with async_v1_answers._swap_store(st0), async_v1_answers._pinned_wall_time(async_v1.NOW):
+            with pytest.raises(ZeroReapIntentLeaseLost):
+                st0.typed_record_zero_reap_settle(
+                    aid, generation=_make_sample_generation(aid),
+                    intent_payload_hash=row0.payload_hash, expected_lease_owner="w1",
+                )
+
+    # When intent_lease_active is bypassed, both observer and direct verifier reject expired and missing leases.
+    for label, lu, match_re in (
+        ("expired_sec", "2026-10-06T00:00:00Z", "expired lease"),
+        ("expired_us", "2026-10-06T00:00:00.999999Z", "expired lease"),
+        ("missing", None, "missing leased_until"),
+    ):
+        st, db, row = _seed_claimed(lu, tag=f"ctrl:r34_le_{label}")
+        commits: list[Any] = []
+        with monkeypatch.context() as mp:
+            mp.setattr(storage_gcp_settle_outbox, "intent_lease_active", lambda *_a, **_kw: True)
+            with pytest.raises(AssertionError, match=match_re):
+                with (
+                    async_v1_answers._swap_store(st),
+                    async_v1_answers._pinned_wall_time(async_v1.NOW),
+                    async_v1_answers._observe_money_bookings(target_store=st, target_db=db, commits=commits),
+                    async_v1_answers._booking_actor("worker"),
+                ):
+                    st.typed_record_zero_reap_settle(
+                        aid, generation=_make_sample_generation(aid),
+                        intent_payload_hash=row.payload_hash, expected_lease_owner="w1",
+                    )
+        assert len(commits) == 1
+        with pytest.raises(AssertionError, match=match_re):
+            async_v1_answers._verify_zero_reap_settle_commits(commits, case_id=f"r34_le_{label}")
+
+    # Inclusive boundary (leased_until == check_now) and strictly future lease are accepted via _iso_now.
+    for label, lu in (("boundary", pinned_iso), ("valid", "2026-10-06T00:00:02Z")):
+        st, db, row = _seed_claimed(lu, tag=f"ctrl:r34_le_{label}")
+        commits = []
+        with (
+            async_v1_answers._swap_store(st),
+            async_v1_answers._pinned_wall_time(async_v1.NOW),
+            async_v1_answers._observe_money_bookings(target_store=st, target_db=db, commits=commits),
+            async_v1_answers._booking_actor("worker"),
+        ):
+            res = st.typed_record_zero_reap_settle(
+                aid, generation=_make_sample_generation(aid),
+                intent_payload_hash=row.payload_hash, expected_lease_owner="w1",
+            )
+        assert res is not None and len(commits) == 1
+        async_v1_answers._verify_zero_reap_settle_commits(commits, case_id=f"r34_le_{label}")
+
+    # Explicit now (naive UTC and +09:00 offset) overrides _iso_now; 1us past leased_until is rejected.
+    tokyo_tz = dt.timezone(dt.timedelta(hours=9))
+    for label, explicit_now in (
+        ("naive_utc", dt.datetime(2026, 10, 6, 0, 0, 1)),
+        ("tokyo_offset", dt.datetime(2026, 10, 6, 9, 0, 1, tzinfo=tokyo_tz)),
+    ):
+        st, db, row = _seed_claimed(pinned_iso, tag=f"ctrl:r34_le_now_{label}")
+        commits = []
+        with (
+            async_v1_answers._swap_store(st),
+            async_v1_answers._pinned_wall_time(async_v1.NOW + 300),
+            async_v1_answers._observe_money_bookings(target_store=st, target_db=db, commits=commits),
+            async_v1_answers._booking_actor("worker"),
+        ):
+            res = st.typed_record_zero_reap_settle(
+                aid, generation=_make_sample_generation(aid),
+                intent_payload_hash=row.payload_hash, expected_lease_owner="w1", now=explicit_now,
+            )
+        assert res is not None and len(commits) == 1
+        async_v1_answers._verify_zero_reap_settle_commits(commits, case_id=f"r34_le_now_{label}")
+
+    st_p, db_p, row_p = _seed_claimed(pinned_iso, tag="ctrl:r34_le_now_past")
+    commits_p: list[Any] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(storage_gcp_settle_outbox, "intent_lease_active", lambda *_a, **_kw: True)
+        with pytest.raises(AssertionError, match="expired lease"):
+            with (
+                async_v1_answers._swap_store(st_p),
+                async_v1_answers._pinned_wall_time(async_v1.NOW - 60),
+                async_v1_answers._observe_money_bookings(target_store=st_p, target_db=db_p, commits=commits_p),
+                async_v1_answers._booking_actor("worker"),
+            ):
+                st_p.typed_record_zero_reap_settle(
+                    aid, generation=_make_sample_generation(aid),
+                    intent_payload_hash=row_p.payload_hash, expected_lease_owner="w1",
+                    now=dt.datetime(2026, 10, 6, 0, 0, 1, 1, tzinfo=dt.UTC),
+                )
+    assert len(commits_p) == 1
+
+    # On a transaction retry, the committing attempt's _iso_now is enforced.
+    st_r, db_r, row_r = _seed_claimed(pinned_iso, tag="ctrl:r34_le_retry")
+    clock_iso = [pinned_iso]
+    orig_run = FakeSpannerDatabase.run_in_transaction
+    attempts_seen = [0]
+
+    def _abort_first(self: Any, fn: Any, *a: Any, **kw: Any) -> Any:
+        if self is db_r:
+            attempts_seen[0] += 1
+            if attempts_seen[0] == 1:
+                clock_iso[0] = "2026-10-06T00:00:02Z"
+                raise Aborted("retry once")
+        return orig_run(self, fn, *a, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(storage_gcp_settle_outbox, "_iso_now", lambda: clock_iso[0])
+        mp.setattr(storage_gcp_settle_outbox, "intent_lease_active", lambda *_a, **_kw: True)
+        mp.setattr(FakeSpannerDatabase, "run_in_transaction", _abort_first)
+        with pytest.raises(AssertionError, match="expired lease"):
+            with (
+                async_v1_answers._swap_store(st_r),
+                async_v1_answers._observe_money_bookings(target_store=st_r, target_db=db_r),
+                async_v1_answers._booking_actor("worker"),
+            ):
+                st_r.typed_record_zero_reap_settle(
+                    aid, generation=_make_sample_generation(aid),
+                    intent_payload_hash=row_r.payload_hash, expected_lease_owner="w1",
+                )
+    assert attempts_seen[0] == 2
+
+
+def test_r34_neighbouring_guards_zero_reap_and_outbox_mark() -> None:
+    """Audit guards in typed_record_zero_reap_settle and SpannerSettleOutbox.mark."""
+    from trusted_router import storage_gcp_async_settle
+    from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
+
+    aid = async_v1.AUTH_ID
+    case, rt, _stg, st, db = _seed_zero_reaped_case(mode="async", fixture="outbox", tag="ctrl:r34_ng")
+    raw = case.wire_bytes()
+    parsed = handler.parse(raw)
+    row = handler.intent(parsed, handler.verify(parsed, rt, "settle", async_v1.NOW), handler.price(parsed))
+    outbox = SpannerSettleOutbox(db, st._param_types)
+    with async_v1_answers._pinned_wall_time(async_v1.NOW), storage_gcp_async_settle.admit_zero_reap_settle(True):
+        storage_gcp_async_settle.enqueue(outbox, row, float("inf"))
+    assert outbox._claim_one(row, owner="w1", lease_until="2099-01-01T00:00:00Z") is True
+    commits: list[Any] = []
+    with (
+        async_v1_answers._swap_store(st),
+        async_v1_answers._pinned_wall_time(async_v1.NOW),
+        async_v1_answers._observe_money_bookings(target_store=st, target_db=db, commits=commits),
+        async_v1_answers._booking_actor("worker"),
+    ):
+        res = st.typed_record_zero_reap_settle(
+            aid, generation=_make_sample_generation(aid),
+            intent_payload_hash=row.payload_hash, expected_lease_owner="w1",
+        )
+        assert res is not None
+        assert outbox.mark(aid, "settle", done=True, lease_owner="w1") == "done"
+    zr_c, mark_c = commits
+    assert zr_c.zero_reap_call is not None and zr_c.zero_reap_live_intent is not None
+    assert mark_c.mark_call is not None
+
+    # 1. Invalid mark_intent (storage_gcp.py:6186-6189).
+    with pytest.raises(AssertionError, match="invalid mark_intent"):
+        async_v1_answers._verify_zero_reap_settle_commits(
+            (replace(zr_c, zero_reap_call=replace(zr_c.zero_reap_call, mark_intent="refund")),),
+            case_id="r34_ng_mark_intent",
+        )
+
+    # 2. Corrupt pending intent body (storage_gcp.py:6292-6297).
+    bad_intent = {**zr_c.zero_reap_live_intent, "settle_body": "{not-json"}
+    with pytest.raises(AssertionError, match="invalid pending intent body"):
+        async_v1_answers._verify_zero_reap_settle_commits(
+            (replace(zr_c, zero_reap_live_intent=bad_intent),),
+            case_id="r34_ng_bad_body",
+        )
+
+    # 3. outbox.mark key predicate (storage_gcp_settle_outbox.py:333, 846-847, 866, 941-942).
+    ob_k = (aid, "settle")
+    with pytest.raises(AssertionError, match="wrong intent key"):
+        async_v1_answers._verify_outbox_row_transition(
+            mark_c, (aid, "refund"), mark_c.outbox_pre[ob_k], mark_c.outbox_post[ob_k], ctx=("r34_ng_key",),
+        )
+
+    # 4. Recording capability flags (storage_gcp.py:6199-6213, 6308-6311).
+    for field_name, match_re in (
+        ("persist_generation", "without recording capability"),
+        ("has_activity_outbox", "without recording capability"),
+        ("has_benchmark_outbox", "without benchmark outbox"),
+    ):
+        with pytest.raises(AssertionError, match=match_re):
+            async_v1_answers._verify_zero_reap_settle_commits(
+                (replace(zr_c, zero_reap_call=replace(zr_c.zero_reap_call, **{field_name: False})),),
+                case_id=f"r34_ng_{field_name}",
+            )
+    # Missing benchmark outbox is allowed for TrustedRouter Synthetic (benchmark_sample returns None).
+    gid = next(iter(zr_c.gen_rows))
+    synth_payload = json.dumps(
+        {**json.loads(zr_c.gen_rows[gid]["payload"]), "app": "TrustedRouter Synthetic"},
+        sort_keys=True, separators=(",", ":"),
+    )
+    async_v1_answers._verify_zero_reap_settle_commits(
+        (replace(
+            zr_c,
+            zero_reap_call=replace(zr_c.zero_reap_call, has_benchmark_outbox=False),
+            gen_rows={gid: {**zr_c.gen_rows[gid], "payload": synth_payload}},
+            benchmark_inserts=(),
+        ),),
+        case_id="r34_ng_synth_nobench",
+    )

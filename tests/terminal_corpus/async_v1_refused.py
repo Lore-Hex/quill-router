@@ -2990,7 +2990,7 @@ REPLAY_STORAGE_FAULTS: tuple[ReplayStorageFault, ...] = (
     ReplayStorageFault(
         "zero_reap_sync_leased_finalize_race_recovers",
         "settle_outbox_apply._apply_leased",
-        "Synchronous settle on an open leased authorization where the front door returns won settle while a competing zero reap settles the row before typed_finalize_leased_result catches ZeroReapAuthorizationSettled, recovers via _apply_zero_reap_settle, and answers 200 refunded.",
+        "Synchronous settle on an open leased authorization where the front door returns won settle while a competing zero reap settles the row before finalize; typed_finalize_leased_result raises ZeroReapAuthorizationSettled, _apply_leased catches it and recovers via _apply_zero_reap_settle, and the handler answers 200 refunded.",
     ),
     ReplayStorageFault(
         "zero_reap_sync_leased_undecided_recovers",
