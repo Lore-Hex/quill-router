@@ -69,7 +69,8 @@ func (l *Local) Heartbeat(ctx context.Context, req OwnerHeartbeat) HeartbeatAnsw
 		return HeartbeatAnswer{Status: Retry}
 	}
 	deadline, err := lease.Heartbeat(ctx, req.Auth, owner.HeartbeatOf{GatewaySeq: req.GatewaySeq, Hash: req.Hash,
-		Usage: req.Usage, Running: req.Running, Echoed: req.Echoed, EchoGranted: req.EchoGranted, Basis: req.Basis})
+		Usage: req.Usage, Running: req.Running, Echoed: req.Echoed, EchoGranted: req.EchoGranted, Basis: req.Basis,
+		Counts: req.Counts, Endpoint: req.Endpoint})
 	switch {
 	case err == nil:
 		return HeartbeatAnswer{Status: Accepted, Deadline: deadline}
@@ -110,7 +111,8 @@ func (l *Local) Terminal(ctx context.Context, req OwnerTerminal) OwnerTerminalAn
 	case err == nil && out.Recorded:
 		return OwnerTerminalAnswer{Status: Recorded}
 	case err == nil:
-		return OwnerTerminalAnswer{Status: Won, Kind: out.Kind, Charge: out.Charge}
+		return OwnerTerminalAnswer{Status: Won, Kind: out.Kind, Charge: out.Charge,
+			SnapshotSeq: out.SnapshotSeq, Snapshot: out.Snapshot}
 	case errors.Is(err, owner.ErrPastCutoff):
 		return OwnerTerminalAnswer{Status: PastCutoff}
 	case errors.Is(err, owner.ErrUnknownHold):

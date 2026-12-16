@@ -172,7 +172,7 @@ type DirectPeers map[string]*FrontDoor
 
 // Heartbeat has the front door at peer send a heartbeat to its owner.
 func (d DirectPeers) Heartbeat(ctx context.Context, peer, owner string, req OwnerHeartbeat) (HeartbeatAnswer, error) {
-	req.Hash, req.Basis = slices.Clone(req.Hash), slices.Clone(req.Basis)
+	req.Hash, req.Basis, req.Counts = slices.Clone(req.Hash), slices.Clone(req.Basis), req.Counts.Clone()
 	return relay(ctx, d, peer, func(f *FrontDoor) (HeartbeatAnswer, error) { return f.RelayHeartbeat(ctx, owner, req) })
 }
 

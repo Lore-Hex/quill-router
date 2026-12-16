@@ -198,6 +198,10 @@ func Defaults() Config {
 			// as RecordReapFloor was). No gateway sends a ceiling until
 			// PR 4, so no hold has one until then.
 			RecordCeiling: true,
+			// On in the release after the one whose auditors read what it
+			// records, as AnswerReapSnapshot below is (docs/runbooks/
+			// fastpath-deploy.md, "A record field the auditors must read first").
+			RecordFullHeartbeat: false,
 			// Shadow mode for closing a starved shard's leases
 			// (docs/design/billing-503-reduction-2026-11.md, option A):
 			// each starved shard is logged, nothing is closed. -starved-leases
@@ -223,7 +227,7 @@ func Defaults() Config {
 			PublishMax: 700 * time.Millisecond, PeerWait: 250 * time.Millisecond,
 			AnswerWithin: 1200 * time.Millisecond, AppendWithin: 150 * time.Millisecond,
 			WithdrawWithin: 5 * time.Second, ProbeEvery: 2 * time.Second, RevokeAfter: 15 * time.Second,
-			RevokeEvery: time.Second},
+			RevokeEvery: time.Second, AnswerReapSnapshot: false},
 		Runtime: auditor.Config{CommitEvery: time.Second, MaxBatch: 100, Retry: time.Second, ForgetAfter: 10 * time.Minute,
 			Wait: 5 * time.Second, DrainOverdue: 10 * time.Minute},
 		Ticker: auditor.TickerConfig{Every: time.Second, Limit: 100, Wait: 5 * time.Second},
@@ -1421,7 +1425,7 @@ func (lo *localOwner) Authorize(ctx context.Context, _ string, req frontdoor.Own
 
 func (lo *localOwner) Heartbeat(ctx context.Context, _ string, req frontdoor.OwnerHeartbeat) (frontdoor.HeartbeatAnswer,
 	error) {
-	req.Hash, req.Basis = slices.Clone(req.Hash), slices.Clone(req.Basis)
+	req.Hash, req.Basis, req.Counts = slices.Clone(req.Hash), slices.Clone(req.Basis), req.Counts.Clone()
 	return callLocal(ctx, lo, func(l *frontdoor.Local) frontdoor.HeartbeatAnswer { return l.Heartbeat(ctx, req) })
 }
 

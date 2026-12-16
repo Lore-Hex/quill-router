@@ -3,6 +3,7 @@ package owner
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -15,6 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"cloud.google.com/go/spanner"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
@@ -831,6 +835,126 @@ func TestEveryHeartbeatedHoldCanBeHandedOff(t *testing.T) {
 	if _, ok := g.owner.Lease("lease-1"); ok {
 		t.Fatal("the lease held after its hand-off")
 	}
+
+	t.Run("full_heartbeat_with_floor_and_ceiling", func(t *testing.T) {
+		newMaxFixture := func(t *testing.T) *fixture {
+			t.Helper()
+			sp := newFakeSpanner()
+			sp.expiry = start.Add(10 * time.Minute)
+			ff := newFixture(t, 1<<62, nil, func(c *Config) {
+				c.Spanner, c.Node, c.RenewEvery, c.Window, c.KeyStatus = sp, "owner-1", time.Hour, 30*time.Second, 7
+				c.Grace, c.Records, c.FirstHeartbeat = time.Minute, &fakeRecords{}, 10*time.Second
+				c.RecordFullHeartbeat = true
+				c.RecordReapFloor = true
+				c.RecordCeiling = true
+				c.StreamReap = StreamReap{AfterAdmission: 2 * time.Hour, AfterHeartbeat: 5 * time.Minute}
+			})
+			renew(t, ff)
+			return ff
+		}
+		// Find the largest HB1 basis accepted without Counts/Endpoint alongside
+		// ReapDeadline and Ceiling.
+		probe := newMaxFixture(t)
+		probeAdmit := func() string {
+			t.Helper()
+			a, err := probe.lease.Admit(Admission{Estimate: 1 << 55, Ceiling: math.MaxInt64, Stream: true, Boot: longBoot})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return a.Auth
+		}
+		pAuth := probeAdmit()
+		pLo, pHi := 1, maxRecord
+		for pHi-pLo > 1 {
+			mid := (pLo + pHi) / 2
+			_, err := probe.lease.Heartbeat(ctx, pAuth, HeartbeatOf{
+				GatewaySeq: 1, Hash: sum(pAuth), Usage: 1, Running: 1, Basis: bytes.Repeat([]byte{'b'}, mid),
+			})
+			switch {
+			case err == nil:
+				pLo = mid
+				pAuth = probeAdmit()
+			case errors.Is(err, ErrRejected):
+				pHi = mid
+			default:
+				t.Fatal(err)
+			}
+		}
+		maxCounts := record.Counts{
+			CacheCreationInputTokens: math.MaxInt64,
+			CacheReadInputTokens:     math.MaxInt64,
+			InputTokens:              math.MaxInt64,
+			OutputTokens:             math.MaxInt64,
+			PriceTierInputTokens:     math.MaxInt64,
+			ReasoningTokens:          math.MaxInt64,
+		}
+		endpoints := []struct {
+			name string
+			ep   string
+		}{
+			{"ascii_128", strings.Repeat("a", record.MaxEndpoint)},
+			{"utf8_4b_128", strings.Repeat("\U0001F600", record.MaxEndpoint)},
+			{"lt_128", strings.Repeat("<", record.MaxEndpoint)},
+			{"ctrl_128", strings.Repeat("\x1c", record.MaxEndpoint)},
+		}
+		for _, tc := range endpoints {
+			t.Run(tc.name, func(t *testing.T) {
+				ff := newMaxFixture(t)
+				adm, err := ff.lease.Admit(Admission{Estimate: 1 << 55, Ceiling: math.MaxInt64, Stream: true, Boot: longBoot})
+				if err != nil {
+					t.Fatal(err)
+				}
+				d1, err := ff.lease.Heartbeat(ctx, adm.Auth, HeartbeatOf{
+					GatewaySeq: 1, Hash: sum("max1"), Usage: 1, Running: 1, Basis: bytes.Repeat([]byte{'b'}, pLo),
+				})
+				if err != nil {
+					t.Fatalf("HB1 with basis %d: %v", pLo, err)
+				}
+				recs := ff.log.records(t, "lease-1")
+				var hb1Bytes []byte
+				for _, r := range recs {
+					if r.Kind == record.Heartbeat {
+						if r.Snapshot.ReapDeadline.IsZero() || r.Ceiling != math.MaxInt64 {
+							t.Fatalf("HB1 missing floor/ceiling: %+v", r)
+						}
+						hb1Bytes, err = record.Encode(r)
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if len(hb1Bytes) > maxHeartbeat || len(hb1Bytes) < maxHeartbeat-8 {
+					t.Fatalf("HB1 record size %d, want in [%d, %d]", len(hb1Bytes), maxHeartbeat-8, maxHeartbeat)
+				}
+				if _, err := ff.lease.Heartbeat(ctx, adm.Auth, HeartbeatOf{
+					GatewaySeq: math.MaxInt64, Hash: sum("max2"), Usage: math.MaxInt64, Running: math.MaxInt64,
+					Echoed: d1, Counts: maxCounts.Clone(), Endpoint: tc.ep,
+				}); err != nil {
+					t.Fatalf("HB2: %v", err)
+				}
+				if err := ff.owner.Handoff(ctx); err != nil {
+					t.Fatalf("Handoff: %v", err)
+				}
+				cs, man := handoffRecords(t, ff)
+				if len(cs) != 1 || man == nil || len(cs[0].Holds) != 1 {
+					t.Fatalf("got %d chunks, manifest=%v", len(cs), man != nil)
+				}
+				data, err := record.Encode(cs[0])
+				if err != nil || len(data) > maxRecord {
+					t.Fatalf("chunk size %d (max %d), err=%v", len(data), maxRecord, err)
+				}
+				held := cs[0].Holds[0]
+				if held.Ceiling != math.MaxInt64 || held.Snapshot == nil || held.Snapshot.ReapDeadline.IsZero() {
+					t.Fatalf("held missing ceiling/reap_deadline: %+v", held)
+				}
+				checkPair(t, "held max", held.Snapshot.Counts, held.Snapshot.Endpoint, &maxCounts, tc.ep)
+				dig, err := record.HoldsDigest(cs[0].Holds)
+				if err != nil || !bytes.Equal(dig, man.Manifest.HoldsDigest) {
+					t.Fatalf("HoldsDigest mismatch: err=%v", err)
+				}
+			})
+		}
+	})
 }
 
 // TestAHandOffLetsGoAtItsDeadline: a hand-off whose time is up lets its
@@ -1435,5 +1559,278 @@ func TestAHandOffInterruptsARepublish(t *testing.T) {
 	}
 	if took := time.Since(began); took > 50*time.Millisecond {
 		t.Fatalf("the hand-off let its lease go %v after it began", took)
+	}
+}
+
+// TestHandoffFullHeartbeatRoundTripMergeAndOldReader checks the owner's
+// hand-off records through record.Decode, record.HoldsDigest, and auditor
+// manifest merge (both adding a pair on R1->R2 and clearing a pair on R2->R1),
+// including reloading persisted chunk JSON, and confirms that an old reader
+// dropping counts/endpoint computes a different HoldsDigest and discards the
+// hand-off (while matching a dark-mode hand-off).
+func TestHandoffFullHeartbeatRoundTripMergeAndOldReader(t *testing.T) {
+	ctx := context.Background()
+	c1 := record.Counts{InputTokens: 1, OutputTokens: 2}
+	c2 := record.Counts{InputTokens: 3, OutputTokens: 4, ReasoningTokens: 5}
+
+	type legacySnapshot struct {
+		GatewaySeq   int64     `json:"gseq"`
+		Hash         []byte    `json:"hash"`
+		Usage        []byte    `json:"usage"`
+		Running      int64     `json:"run"`
+		Deadline     time.Time `json:"deadline"`
+		ReapDeadline time.Time `json:"reap_deadline,omitzero"`
+	}
+	type legacyHeldHold struct {
+		Auth        string          `json:"a"`
+		Estimate    int64           `json:"est"`
+		Ceiling     int64           `json:"ceil,omitempty"`
+		Deadline    time.Time       `json:"deadline"`
+		Boot        []byte          `json:"boot"`
+		Snapshot    *legacySnapshot `json:"hb,omitempty"`
+		SnapshotSeq int64           `json:"snap,omitempty"`
+		Basis       []byte          `json:"basis,omitempty"`
+	}
+	stripAsOldReader := func(t *testing.T, holdsJSON []byte) ([]record.HeldHold, []byte) {
+		t.Helper()
+		var old []legacyHeldHold
+		if err := json.Unmarshal(holdsJSON, &old); err != nil {
+			t.Fatal(err)
+		}
+		out := make([]record.HeldHold, len(old))
+		for i, h := range old {
+			hh := record.HeldHold{
+				Auth: h.Auth, Estimate: h.Estimate, Ceiling: h.Ceiling,
+				Deadline: h.Deadline, Boot: h.Boot, SnapshotSeq: h.SnapshotSeq, Basis: h.Basis,
+			}
+			if h.Snapshot != nil {
+				hh.Snapshot = &record.Snapshot{
+					GatewaySeq: h.Snapshot.GatewaySeq, Hash: h.Snapshot.Hash, Usage: h.Snapshot.Usage,
+					Running: h.Snapshot.Running, Deadline: h.Snapshot.Deadline, ReapDeadline: h.Snapshot.ReapDeadline,
+				}
+			}
+			out[i] = hh
+		}
+		stripped, err := json.Marshal(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out, stripped
+	}
+
+	buildOwner := func(recordFull bool) (*fixture, string, string, string, string, string) {
+		sp := newFakeSpanner()
+		sp.expiry = start.Add(10 * time.Minute)
+		f := newFixture(t, 10000, nil, func(c *Config) {
+			c.Spanner, c.Node, c.RenewEvery, c.Window, c.KeyStatus = sp, "owner-1", time.Hour, 30*time.Second, 7
+			c.Grace, c.Records = time.Minute, &fakeRecords{}
+			c.RecordFullHeartbeat = recordFull
+		})
+		renew(t, f)
+		aKeep := f.admit(t, 100, true)
+		if _, err := f.lease.Heartbeat(ctx, aKeep, HeartbeatOf{
+			GatewaySeq: 1, Hash: sum("ak1"), Usage: 10, Running: 10, Basis: []byte("t"),
+			Counts: c1.Clone(), Endpoint: "ep-1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		bAdd := f.admit(t, 100, true)
+		bd1, err := f.lease.Heartbeat(ctx, bAdd, HeartbeatOf{
+			GatewaySeq: 1, Hash: sum("ba1"), Usage: 10, Running: 10, Basis: []byte("t"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cClear := f.admit(t, 100, true)
+		cd1, err := f.lease.Heartbeat(ctx, cClear, HeartbeatOf{
+			GatewaySeq: 1, Hash: sum("cc1"), Usage: 10, Running: 10, Basis: []byte("t"),
+			Counts: c1.Clone(), Endpoint: "ep-1",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dLegacy := f.admit(t, 100, true)
+		if _, err := f.lease.Heartbeat(ctx, dLegacy, HeartbeatOf{
+			GatewaySeq: 1, Hash: sum("dl1"), Usage: 5, Running: 5, Basis: []byte("t"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.lease.Heartbeat(ctx, bAdd, HeartbeatOf{
+			GatewaySeq: 2, Hash: sum("ba2"), Usage: 20, Running: 20, Echoed: bd1,
+			Counts: c2.Clone(), Endpoint: "ep-2",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.lease.Heartbeat(ctx, cClear, HeartbeatOf{
+			GatewaySeq: 2, Hash: sum("cc2"), Usage: 20, Running: 20, Echoed: cd1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		eNone := f.admit(t, 100, true)
+		if err := f.owner.Handoff(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return f, aKeep, bAdd, cClear, dLegacy, eNone
+	}
+
+	f, aKeep, bAdd, cClear, dLegacy, eNone := buildOwner(true)
+	recs := f.log.records(t, "lease-1")
+	chunks, manifest := handoffRecords(t, f)
+	if len(chunks) != 1 || manifest == nil {
+		t.Fatalf("got %d chunks, manifest=%v", len(chunks), manifest != nil)
+	}
+	dig, err := record.HoldsDigest(chunks[0].Holds)
+	if err != nil || !bytes.Equal(dig, manifest.Manifest.HoldsDigest) {
+		t.Fatalf("HoldsDigest mismatch: err=%v", err)
+	}
+	byAuth := map[string]record.HeldHold{}
+	for _, h := range chunks[0].Holds {
+		byAuth[h.Auth] = h
+	}
+	checkPair(t, "chunk aKeep", byAuth[aKeep].Snapshot.Counts, byAuth[aKeep].Snapshot.Endpoint, &c1, "ep-1")
+	checkPair(t, "chunk bAdd", byAuth[bAdd].Snapshot.Counts, byAuth[bAdd].Snapshot.Endpoint, &c2, "ep-2")
+	checkPair(t, "chunk cClear", byAuth[cClear].Snapshot.Counts, byAuth[cClear].Snapshot.Endpoint, nil, "")
+	checkPair(t, "chunk dLegacy", byAuth[dLegacy].Snapshot.Counts, byAuth[dLegacy].Snapshot.Endpoint, nil, "")
+	if byAuth[eNone].Snapshot != nil {
+		t.Fatalf("chunk eNone unexpectedly has snapshot: %+v", byAuth[eNone].Snapshot)
+	}
+
+	// Build prior HB1 rows to verify auditor manifest merge (adding and clearing).
+	hb1Seq := map[string]int64{}
+	for _, r := range recs {
+		if r.Kind == record.Heartbeat && r.Snapshot.GatewaySeq == 1 {
+			hb1Seq[r.Auth] = r.Seq
+		}
+	}
+	wrappedC1, err := record.EncodeHoldUsage(&record.Snapshot{
+		GatewaySeq: 1, Hash: sum("cc1"), Usage: []byte(`{"tokens":10}`), Running: 10,
+		Deadline: start.Add(30 * time.Second), Counts: c1.Clone(), Endpoint: "ep-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	priorHolds := []store.HoldRow{
+		{
+			AuthorizationID: bAdd, Estimate: 100, Deadline: start.Add(30 * time.Second), Boot: boot,
+			SnapshotSeq: spanner.NullInt64{Int64: 1, Valid: true}, SnapshotHash: sum("ba1"),
+			SnapshotUsage: []byte(`{"tokens":10}`), RunningCharge: spanner.NullInt64{Int64: 10, Valid: true},
+			SnapshotOwnerSeq: spanner.NullInt64{Int64: hb1Seq[bAdd], Valid: true}, ReapBasis: []byte("t"),
+		},
+		{
+			AuthorizationID: cClear, Estimate: 100, Deadline: start.Add(30 * time.Second), Boot: boot,
+			SnapshotSeq: spanner.NullInt64{Int64: 1, Valid: true}, SnapshotHash: sum("cc1"),
+			SnapshotUsage: wrappedC1, RunningCharge: spanner.NullInt64{Int64: 10, Valid: true},
+			SnapshotOwnerSeq: spanner.NullInt64{Int64: hb1Seq[cClear], Valid: true}, ReapBasis: []byte("t"),
+		},
+	}
+	ref := store.LeaseRef{Workspace: "ws-1", LeaseID: "lease-1"}
+	checkMerged := func(t *testing.T, preloadedChunk []byte) {
+		t.Helper()
+		appliedSeq := chunks[0].Seq - 1
+		var storedChunks []store.Chunk
+		if preloadedChunk != nil {
+			appliedSeq = manifest.Seq - 1
+			storedChunks = []store.Chunk{{Seq: chunks[0].Seq, Holds: preloadedChunk}}
+		}
+		ld := store.Loaded{
+			Lease: store.Lease{
+				Ref: ref, State: "open", Granted: 10000, Allocation: 10000,
+				CommitVersion: 1, AppliedSeq: appliedSeq, Expiry: start.Add(10 * time.Minute),
+			},
+			Holds:  priorHolds,
+			Chunks: storedChunks,
+		}
+		al, err := auditor.Load(ref, ld, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := al.LoadWinners(ld.Lease, nil); err != nil {
+			t.Fatal(err)
+		}
+		if preloadedChunk == nil {
+			if out, err := al.Apply(chunks[0], start); err != nil || out != auditor.Applied {
+				t.Fatalf("apply chunk: %v %v", out, err)
+			}
+		}
+		if out, err := al.Apply(*manifest, start); err != nil || out != auditor.Applied {
+			t.Fatalf("apply manifest: %v %v", out, err)
+		}
+		req := al.Request()
+		if req.HoldsListedSeq == nil || *req.HoldsListedSeq != manifest.Seq {
+			t.Fatalf("auditor HoldsListedSeq=%v, want %d after valid manifest", req.HoldsListedSeq, manifest.Seq)
+		}
+		puts := map[string]store.HoldRow{}
+		for _, p := range req.PutHolds {
+			puts[p.AuthorizationID] = p
+		}
+		assertUsage := func(auth, wantUsage string, wantC *record.Counts, wantE string) {
+			t.Helper()
+			row, ok := puts[auth]
+			if !ok {
+				t.Fatalf("missing PutHold for %s", auth)
+			}
+			u, c, ep, err := record.DecodeHoldUsage(row.SnapshotUsage)
+			if err != nil {
+				t.Fatalf("DecodeHoldUsage(%s): %v", auth, err)
+			}
+			if string(u) != wantUsage {
+				t.Fatalf("%s usage=%q, want %q", auth, u, wantUsage)
+			}
+			checkPair(t, "merged "+auth, c, ep, wantC, wantE)
+		}
+		assertUsage(aKeep, `{"tokens":10}`, &c1, "ep-1")
+		assertUsage(bAdd, `{"tokens":20}`, &c2, "ep-2")
+		assertUsage(cClear, `{"tokens":20}`, nil, "")
+		assertUsage(dLegacy, `{"tokens":5}`, nil, "")
+		assertUsage(eNone, "", nil, "")
+	}
+	checkMerged(t, nil)
+	holdsJSON, err := json.Marshal(chunks[0].Holds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkMerged(t, holdsJSON)
+
+	// Old reader drops counts/endpoint -> HoldsDigest fails and manifest is discarded.
+	oldHolds, strippedJSON := stripAsOldReader(t, holdsJSON)
+	oldDig, err := record.HoldsDigest(oldHolds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(oldDig, manifest.Manifest.HoldsDigest) {
+		t.Fatal("old reader stripped counts/endpoint yet matched HoldsDigest")
+	}
+	ldOld := store.Loaded{
+		Lease: store.Lease{
+			Ref: ref, State: "open", Granted: 10000, Allocation: 10000,
+			CommitVersion: 1, AppliedSeq: manifest.Seq - 1, Expiry: start.Add(10 * time.Minute),
+		},
+		Chunks: []store.Chunk{{Seq: chunks[0].Seq, Holds: strippedJSON}},
+	}
+	alOld, err := auditor.Load(ref, ldOld, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := alOld.LoadWinners(ldOld.Lease, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := alOld.Apply(*manifest, start); err != nil {
+		t.Fatal(err)
+	}
+	if got := alOld.Request().HoldsListedSeq; got != nil {
+		t.Fatalf("auditor listed holds (%d) despite old-reader HoldsDigest mismatch", *got)
+	}
+
+	// Control: dark-mode hand-off (with pairs supplied) still matches an old reader.
+	fDark, _, _, _, _, _ := buildOwner(false)
+	dChunks, dManifest := handoffRecords(t, fDark)
+	dJSON, err := json.Marshal(dChunks[0].Holds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dOld, _ := stripAsOldReader(t, dJSON)
+	dOldDig, err := record.HoldsDigest(dOld)
+	if err != nil || !bytes.Equal(dOldDig, dManifest.Manifest.HoldsDigest) {
+		t.Fatalf("dark-mode hand-off failed old-reader HoldsDigest: err=%v", err)
 	}
 }

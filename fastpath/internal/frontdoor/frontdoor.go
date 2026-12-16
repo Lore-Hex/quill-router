@@ -136,7 +136,12 @@ type Config struct {
 	RevokeAfter time.Duration
 	RevokeEvery time.Duration
 	HoldLife    time.Duration
-	Clock       func() time.Time
+	// AnswerReapSnapshot puts SnapshotSeq and Snapshot in a reap's answers,
+	// a terminal's and a disposition's. It is off until every gateway reads
+	// them. An owner's answer that a peer relays (RelayTerminal) has them
+	// either way.
+	AnswerReapSnapshot bool
+	Clock              func() time.Time
 }
 
 // publishMax is the longest a settle waits for its full record's
@@ -403,7 +408,10 @@ func pick(request string, k int64) int64 {
 // EchoGranted (owner.HeartbeatOf) is sent only when set, here and to the
 // owner: a node from before it refuses a request carrying it, so owners
 // take it before front doors, and front doors before the control plane
-// sends it (docs/design/fast-admission-streams.md section 4.6).
+// sends it (docs/design/fast-admission-streams.md section 4.6). Counts and
+// Endpoint, the request's token counts so far and the endpoint serving it,
+// are sent both or neither. A node from before them refuses them as well, so
+// they are taken, and then sent, in the same order.
 type HeartbeatOf struct {
 	Envelope    string
 	GatewaySeq  int64
@@ -413,6 +421,8 @@ type HeartbeatOf struct {
 	Echoed      time.Time
 	EchoGranted bool `json:",omitempty"`
 	Basis       []byte
+	Counts      *record.Counts `json:",omitempty"`
+	Endpoint    string         `json:",omitempty"`
 }
 
 // Heartbeat sends a heartbeat to the owner its envelope names, through a
@@ -427,7 +437,7 @@ func (f *FrontDoor) Heartbeat(ctx context.Context, hb HeartbeatOf) HeartbeatAnsw
 	defer cancel()
 	got, ok := f.heartbeatAt(ctx, hops, env, OwnerHeartbeat{Lease: env.Lease, Auth: env.Auth,
 		GatewaySeq: hb.GatewaySeq, Hash: hb.Hash, Usage: hb.Usage, Running: hb.Running, Echoed: hb.Echoed,
-		EchoGranted: hb.EchoGranted, Basis: hb.Basis})
+		EchoGranted: hb.EchoGranted, Basis: hb.Basis, Counts: hb.Counts, Endpoint: hb.Endpoint})
 	if !ok {
 		return HeartbeatAnswer{Status: Retry}
 	}
@@ -443,12 +453,16 @@ type DispositionOf struct {
 // DispositionAnswer is a disposition's answer: Settled with the stored
 // outcome (settled, refunded, reaped_snapshot or released) and its cost
 // when known; Pending when no winner or record is found; Invalid for an
-// envelope whose seal does not hold; Failed when the store was not read.
+// envelope whose seal does not hold; Failed when the store was not read, or
+// holds what no reap can be.
 type DispositionAnswer struct {
 	Status    Status
 	Outcome   string `json:",omitempty"`
 	Cost      int64  `json:",omitempty"`
 	CostKnown bool   `json:",omitempty"`
+	// SnapshotSeq and Snapshot are a reap's (TerminalAnswer).
+	SnapshotSeq *int64               `json:",omitempty"`
+	Snapshot    *record.ReapSnapshot `json:",omitempty"`
 }
 
 // Disposition reads an authorization's disposition, the read a refused
@@ -471,7 +485,12 @@ func (f *FrontDoor) Disposition(ctx context.Context, d DispositionOf) Dispositio
 	case got.Outcome == "" || got.Outcome == string(Pending):
 		return DispositionAnswer{Status: Pending}
 	}
-	return DispositionAnswer{Status: Settled, Outcome: got.Outcome, Cost: got.Cost.Int64, CostKnown: got.Cost.Valid}
+	ans := DispositionAnswer{Status: Settled, Outcome: got.Outcome, Cost: got.Cost.Int64, CostKnown: got.Cost.Valid}
+	ans.SnapshotSeq, ans.Snapshot = f.reapSnapshot(got)
+	if ans.Validate() != nil {
+		return DispositionAnswer{Status: Failed}
+	}
+	return ans
 }
 
 // SettleOf is a gateway's settle: the envelope it echoes, its charge, its
@@ -502,6 +521,12 @@ type TerminalAnswer struct {
 	Outcome   string
 	Cost      int64
 	CostKnown bool
+	// SnapshotSeq is the owner's sequence of the heartbeat a reap charged
+	// at, 0 if the request never had one and was charged nothing, and
+	// Snapshot that heartbeat's counts, endpoint and charge. Without them a
+	// reap's answer does not say which (Config.AnswerReapSnapshot).
+	SnapshotSeq *int64               `json:",omitempty"`
+	Snapshot    *record.ReapSnapshot `json:",omitempty"`
 }
 
 // Settle records a settle (§4.5, §4.9): its full record is published to the
@@ -585,7 +610,15 @@ func (f *FrontDoor) terminal(ctx, answer, hops context.Context, env Envelope, re
 	case got.Status == PastCutoff:
 		cause = "past_cutoff"
 	case got.Status == Won:
-		return TerminalAnswer{Status: Won, Kind: got.Kind, Charge: got.Charge}
+		ans := TerminalAnswer{Status: Won, Kind: got.Kind, Charge: got.Charge}
+		if f.cfg.AnswerReapSnapshot && got.Kind == record.Reap {
+			ans.SnapshotSeq, ans.Snapshot = got.SnapshotSeq, got.Snapshot
+		}
+		if ans.Validate() != nil {
+			f.tally.failed(failedOwner)
+			return TerminalAnswer{Status: Failed}
+		}
+		return ans
 	default:
 		if got.Status == Failed {
 			f.tally.failed(failedOwner)
@@ -620,7 +653,26 @@ func (f *FrontDoor) appendTerminal(ctx context.Context, env Envelope, req OwnerT
 			f.tally.failed(failedDisposition)
 			return TerminalAnswer{Status: Failed}
 		}
-		return TerminalAnswer{Status: Settled, Outcome: d.Outcome, Cost: d.Cost.Int64, CostKnown: d.Cost.Valid}
+		ans := TerminalAnswer{Status: Settled, Outcome: d.Outcome, Cost: d.Cost.Int64, CostKnown: d.Cost.Valid}
+		ans.SnapshotSeq, ans.Snapshot = f.reapSnapshot(d)
+		if ans.Validate() != nil {
+			f.tally.failed(failedDisposition)
+			return TerminalAnswer{Status: Failed}
+		}
+		return ans
 	}
 	return TerminalAnswer{Status: Recorded}
+}
+
+// reapSnapshot is what a disposition's answer says of the heartbeat a reap
+// charged at, which is nothing unless Config.AnswerReapSnapshot.
+func (f *FrontDoor) reapSnapshot(d store.Disposition) (*int64, *record.ReapSnapshot) {
+	if !f.cfg.AnswerReapSnapshot || d.Outcome != outcomeReapedSnapshot {
+		return nil, nil
+	}
+	var seq *int64
+	if d.SnapshotSeq.Valid {
+		seq = &d.SnapshotSeq.Int64
+	}
+	return seq, d.Snapshot
 }

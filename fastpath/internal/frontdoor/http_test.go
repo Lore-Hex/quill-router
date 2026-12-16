@@ -374,6 +374,10 @@ func TestAnOwnerNotReachedOverTheNetwork(t *testing.T) {
 			t.Fatalf("%s: a terminal: %v", name, err)
 		}
 	}
+	noCharge := answering(t, http.StatusOK, `{"Status":"won","Kind":"reap"}`)
+	if _, err := h.Terminal(ctx, noCharge, OwnerTerminal{}); !errors.Is(err, ErrUnreachable) {
+		t.Fatalf("a reap with no charge: %v", err)
+	}
 	if got, err := h.Terminal(ctx, good, OwnerTerminal{}); err != nil || got.Status != Won {
 		t.Fatalf("an owner that answers: %+v %v", got, err)
 	}
