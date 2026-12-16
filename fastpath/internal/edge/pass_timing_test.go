@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -537,6 +538,28 @@ func TestAPythonNotReachedIsUnreachedWithNoConnection(t *testing.T) {
 	})
 }
 
+// TestAnAnswerThatBreaksOffOverTCPIsCountedAborted is the next test over real
+// connections: the timed harness's are pipes.
+func TestAnAnswerThatBreaksOffOverTCPIsCountedAborted(t *testing.T) {
+	h := newHarness(t)
+	h.respond = func(w http.ResponseWriter) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusPaymentRequired)
+		_, _ = w.Write([]byte(`{"error":`))
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler) // the connection closes 91 bytes short
+	}
+	resp := h.signed(t, "boot-1", http.MethodPost, authorizePath, authorizeBody, nil)
+	if body, err := io.ReadAll(resp.Body); err == nil {
+		t.Fatalf("the caller read %q whole", body)
+	}
+	_ = resp.Body.Close()
+	h.server.Close() // returns once the handler has, its pass counted
+	if c := h.edge.PassCounts(); c.Passes != 1 || c.Aborted != 1 || c.Connection[PassConnNew] != 1 {
+		t.Fatalf("counts: %+v", c)
+	}
+}
+
 func TestAnAnswerThatBreaksOffIsCountedAborted(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, logs := newTimedHarness(t, timedOpts{})
@@ -716,21 +739,20 @@ func TestASlowLogHoldsNoPass(t *testing.T) {
 		// next request behind it.
 		client := &http.Client{Timeout: time.Minute,
 			Transport: &http.Transport{DisableKeepAlives: true, DisableCompression: true, DialContext: pl.dial}}
-		for range 3 {
-			resp, err := client.Do(h.signedRequest(t, context.Background()))
-			if err != nil {
-				t.Fatal(err)
+		atNoCost(t, "three passes with the log held", func() {
+			for range 3 {
+				resp, err := client.Do(h.signedRequest(t, context.Background()))
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_, _ = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
 			}
-			_, _ = io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-		}
-		for range 3 {
-			select {
-			case <-returned:
-			case <-time.After(time.Minute):
-				t.Fatal("a handler waited for the log")
+			for range 3 {
+				<-returned
 			}
-		}
+		})
 		// One line is with the blocked writer, at most one in the queue, the
 		// rest dropped.
 		if c := h.edge.PassCounts(); c.Passes != 3 || c.Dropped < 1 {
@@ -939,8 +961,12 @@ func TestFlushPassesDrainsABacklogThenWritesTheCounts(t *testing.T) {
 		unblock := func() { releaseOnce.Do(func() { close(release) }) }
 		defer unblock()
 		logs := &logLines{}
+		// The counts are not held: a flush that gives the writer up is done
+		// as soon as it has logged them.
 		held := func(format string, args ...any) {
-			<-release
+			if !strings.HasPrefix(fmt.Sprintf(format, args...), countsPrefix) {
+				<-release
+			}
 			logs.logf(format, args...)
 		}
 		pt := newPassTimer(held, time.Hour)
@@ -954,18 +980,9 @@ func TestFlushPassesDrainsABacklogThenWritesTheCounts(t *testing.T) {
 			e.FlushPasses()
 			close(flushed)
 		}()
-		synctest.Wait()
-		select {
-		case <-flushed:
-			t.Fatal("FlushPasses returned with the writer held and lines queued")
-		default:
-		}
+		stillHeld(t, flushed, "FlushPasses returned with the writer held and lines queued")
 		unblock()
-		select {
-		case <-flushed:
-		case <-time.After(time.Minute):
-			t.Fatal("FlushPasses did not return once the writer was released")
-		}
+		atOnce(t, flushed, "FlushPasses did not return once the writer was released")
 		if got := logs.with(slowPrefix); len(got) != 5 || !strings.HasPrefix(logs.last(), countsPrefix) {
 			t.Fatalf("after the flush: %v", logs.all())
 		}

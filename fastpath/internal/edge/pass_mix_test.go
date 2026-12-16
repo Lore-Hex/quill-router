@@ -749,8 +749,8 @@ func (unreachable) RoundTrip(*http.Request) (*http.Response, error) {
 }
 
 // TestTheCountIsOffTheHandlersPath: with the mix worker held inside its
-// read of the cache, the edge, served over a real connection, answers the
-// pass, and then answers a second request on the same keep-alive
+// read of the cache, the edge, served over a connection (a pipe), answers
+// the pass, and then answers a second request on the same keep-alive
 // connection, which net/http reads only once the first handler has
 // returned; and a pass whose Python cannot be reached gets its 502 at once.
 // Each pass's mix is counted once the read is let go.
@@ -806,6 +806,7 @@ func TestTheCountIsOffTheHandlersPath(t *testing.T) {
 		h := newDecideEdge(t, f, c, newLocalPython())
 		cache, client, srv := serve(h)
 		url := srv.URL
+		began := time.Now()
 		if code, err := post(client, url, nil); err != nil || code != http.StatusTeapot {
 			t.Fatalf("the first pass: %d %v", code, err)
 		}
@@ -815,6 +816,9 @@ func TestTheCountIsOffTheHandlersPath(t *testing.T) {
 		if code, err := post(client, url, &reused); err != nil || code != http.StatusTeapot || !reused {
 			t.Fatalf("the second request on the connection, the first's count still running: %d %v (reused %v)",
 				code, err, reused)
+		}
+		if took := time.Since(began); took != 0 {
+			t.Fatalf("two passes took %v with the count held", took)
 		}
 		close(cache.release)
 		// A pass's mix is handed off as its handler returns, and the proxy
@@ -833,8 +837,9 @@ func TestTheCountIsOffTheHandlersPath(t *testing.T) {
 		h.edge.proxy.Transport = tracedTransport{base: unreachable{}}
 		cache, client, srv = serve(h)
 		url = srv.URL
-		if code, err := post(client, url, nil); err != nil || code != http.StatusBadGateway {
-			t.Fatalf("the unreachable pass: %d %v", code, err)
+		began = time.Now()
+		if code, err := post(client, url, nil); err != nil || code != http.StatusBadGateway || time.Since(began) != 0 {
+			t.Fatalf("the unreachable pass: %d %v after %v", code, err, time.Since(began))
 		}
 		waitEntered(cache)
 		close(cache.release)
@@ -886,43 +891,47 @@ func TestACohortPassCarriesNoLookupHash(t *testing.T) {
 func TestAFullMixQueueDropsAndCounts(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "pass:body.float")
-	h := newDecideEdge(t, f, c, nil)
-	cache := &blockingPeekCache{KeyCache: h.cache, held: map[string]string{"lh": "ws"},
-		entered: make(chan struct{}), release: make(chan struct{})}
-	h.edge.decider.cfg.Cache = cache
-	// A failure before the read is let go must not leave WaitDecide waiting
-	// on the held worker (cleanups run last first: this one before it).
-	released := sync.OnceFunc(func() { close(cache.release) })
-	t.Cleanup(released)
-	enabled := func(string) bool { return true }
-	mix := func() *pendingMix { return &pendingMix{reason: "r", lookupHash: "lh", enabled: enabled} }
-	dp := h.edge.decider
-	dp.handOff(mix())
-	select {
-	case <-cache.entered:
-	case <-time.After(time.Minute):
-		t.Fatal("the worker never read")
-	}
-	for range mixQueue + 2 {
+	synctest.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, c, newLocalPython())
+		cache := &blockingPeekCache{KeyCache: h.cache, held: map[string]string{"lh": "ws"},
+			entered: make(chan struct{}), release: make(chan struct{})}
+		h.edge.decider.cfg.Cache = cache
+		// A failure before the read is let go must not leave WaitDecide waiting
+		// on the held worker (cleanups run last first: this one before it).
+		released := sync.OnceFunc(func() { close(cache.release) })
+		t.Cleanup(released)
+		enabled := func(string) bool { return true }
+		mix := func() *pendingMix { return &pendingMix{reason: "r", lookupHash: "lh", enabled: enabled} }
+		dp := h.edge.decider
 		dp.handOff(mix())
-	}
-	if got := h.edge.DecideCounts(); got.MixDropped != 2 {
-		t.Fatalf("%d dropped with the queue full, want 2", got.MixDropped)
-	}
-	released()
-	dp.mixPending.Wait()
-	if got := h.edge.DecideCounts(); got.PassedEnabled["r"] != mixQueue+1 || got.MixDropped != 2 {
-		t.Fatalf("counted %d, dropped %d", got.PassedEnabled["r"], got.MixDropped)
-	}
-	dp.flush()
-	if !strings.Contains(h.logs.all(), " mix_dropped=2") {
-		t.Fatalf("the line: %s", h.logs.all())
-	}
-	h.edge.WaitDecide()
-	dp.handOff(mix())
-	if got := h.edge.DecideCounts(); got.MixDropped != 3 || got.PassedEnabled["r"] != mixQueue+1 {
-		t.Fatalf("after the stop: counted %d, dropped %d", got.PassedEnabled["r"], got.MixDropped)
-	}
+		select {
+		case <-cache.entered:
+		case <-time.After(time.Minute):
+			t.Fatal("the worker never read")
+		}
+		atNoCost(t, "hand-offs past a full queue", func() {
+			for range mixQueue + 2 {
+				dp.handOff(mix())
+			}
+		})
+		if got := h.edge.DecideCounts(); got.MixDropped != 2 {
+			t.Fatalf("%d dropped with the queue full, want 2", got.MixDropped)
+		}
+		released()
+		dp.mixPending.Wait()
+		if got := h.edge.DecideCounts(); got.PassedEnabled["r"] != mixQueue+1 || got.MixDropped != 2 {
+			t.Fatalf("counted %d, dropped %d", got.PassedEnabled["r"], got.MixDropped)
+		}
+		dp.flush()
+		if !strings.Contains(h.logs.all(), " mix_dropped=2") {
+			t.Fatalf("the line: %s", h.logs.all())
+		}
+		h.edge.WaitDecide()
+		dp.handOff(mix())
+		if got := h.edge.DecideCounts(); got.MixDropped != 3 || got.PassedEnabled["r"] != mixQueue+1 {
+			t.Fatalf("after the stop: counted %d, dropped %d", got.PassedEnabled["r"], got.MixDropped)
+		}
+	})
 }
 
 // TestAHandOffNeverStrandsAMixAtTheStop: hand-offs racing the stop, over
@@ -1027,18 +1036,9 @@ func TestWaitDecideCountsTheMixesStillQueued(t *testing.T) {
 			h.edge.WaitDecide()
 			close(done)
 		}()
-		synctest.Wait()
-		select {
-		case <-done:
-			t.Fatal("WaitDecide returned with mixes still queued")
-		default:
-		}
+		stillHeld(t, done, "WaitDecide returned with mixes still queued")
 		released()
-		select {
-		case <-done:
-		case <-time.After(time.Minute):
-			t.Fatal("WaitDecide did not return once the mixes were counted")
-		}
+		atOnce(t, done, "WaitDecide did not return once the mixes were counted")
 		var last string
 		for _, l := range strings.Split(h.logs.all(), "\n") {
 			if strings.Contains(l, "fastpath edge decide: ") {

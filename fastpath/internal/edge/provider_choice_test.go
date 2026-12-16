@@ -122,6 +122,44 @@ func within(t *testing.T, d time.Duration, what string, f func()) {
 	}
 }
 
+// atNoCost runs f in a bubble and requires that no time passed: code that
+// waits first, however briefly, fails. The minute is the limit for a hang.
+func atNoCost(t *testing.T, what string, f func()) {
+	t.Helper()
+	began := time.Now()
+	within(t, time.Minute, what, f)
+	if took := time.Since(began); took != 0 {
+		t.Fatalf("%s took %v", what, took)
+	}
+}
+
+// stillHeld requires that nothing comes on c in an hour of a bubble's time,
+// so a wait that gives up after any lesser time fails.
+func stillHeld[T any](t *testing.T, c <-chan T, what string) {
+	t.Helper()
+	time.Sleep(time.Hour)
+	synctest.Wait()
+	select {
+	case v := <-c:
+		t.Fatalf("%s: %v", what, v)
+	default:
+	}
+}
+
+// atOnce receives what c has once the bubble's goroutines are at rest, with
+// no time passing.
+func atOnce[T any](t *testing.T, c <-chan T, otherwise string) T {
+	t.Helper()
+	synctest.Wait()
+	select {
+	case v := <-c:
+		return v
+	default:
+		t.Fatal(otherwise)
+	}
+	panic("unreachable")
+}
+
 // choiceDecision is a decision as the provider-choice line reads one: its
 // candidates' providers, the body's provider object, top-level
 // allow_fallbacks and models list ("" and nil absent), and the snapshot.
@@ -359,14 +397,14 @@ func TestAStalledProviderChoiceLogNeverHoldsADecide(t *testing.T) {
 			return rec.Code
 		}
 		first := 0
-		within(t, time.Minute, "the first request", func() { first = serve() })
+		atNoCost(t, "the first request", func() { first = serve() })
 		if first != http.StatusOK {
 			t.Fatalf("the first request: %d", first)
 		}
 		held.awaitEntered(t)
 		const more = 3 * providerChoiceQueue
 		codes := map[int]int{}
-		within(t, time.Minute, "requests with the provider-choice log stalled", func() {
+		atNoCost(t, "requests with the provider-choice log stalled", func() {
 			for range more {
 				codes[serve()]++
 			}
@@ -388,18 +426,9 @@ func TestAStalledProviderChoiceLogNeverHoldsADecide(t *testing.T) {
 			h.edge.WaitDecide()
 			close(stopped)
 		}()
-		synctest.Wait()
-		select {
-		case <-stopped:
-			t.Fatal("WaitDecide returned with the writer held and lines queued")
-		default:
-		}
+		stillHeld(t, stopped, "WaitDecide returned with the writer held and lines queued")
 		held.release()
-		select {
-		case <-stopped:
-		case <-time.After(time.Minute):
-			t.Fatal("WaitDecide did not return once the log moved")
-		}
+		atOnce(t, stopped, "WaitDecide did not return once the log moved")
 		select {
 		case <-dp.choices.done:
 		default:
@@ -466,21 +495,11 @@ func TestEveryProviderChoiceStopWaitsForTheDrain(t *testing.T) {
 			t.Fatal("the first WaitDecide never began the stop")
 		}
 		go wait()
-		synctest.Wait()
-		select {
-		case n := <-written:
-			t.Fatalf("a WaitDecide returned with the writer held, %d lines written", n)
-		default:
-		}
+		stillHeld(t, written, "a WaitDecide returned with the writer held, so many lines written")
 		held.release()
 		for range 2 {
-			select {
-			case n := <-written:
-				if n != 5 {
-					t.Fatalf("a WaitDecide returned with %d of the 5 lines written", n)
-				}
-			case <-time.After(time.Minute):
-				t.Fatal("a WaitDecide did not return once the log moved")
+			if n := atOnce(t, written, "a WaitDecide did not return once the log moved"); n != 5 {
+				t.Fatalf("a WaitDecide returned with %d of the 5 lines written", n)
 			}
 		}
 	})

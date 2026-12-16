@@ -1870,7 +1870,13 @@ func TestRunEndsWhileRequestsAreServed(t *testing.T) {
 				}
 			}()
 		}
-		<-reached
+		select {
+		case <-reached:
+		case <-time.After(time.Minute):
+			cancel()
+			letGo()
+			t.Fatalf("the %d requests sent no authorize number %d to Python", 40, target)
+		}
 		cancel()
 		select {
 		case <-ran:
