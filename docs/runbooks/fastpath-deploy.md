@@ -234,9 +234,10 @@ whole, and never reaps a hold that has none and that no hand-off listed, so
 its lease cannot close.
 
 Once the second has run on any node, no node goes below the first: an
-auditor from before it refuses the records, which marks their lease stopped
-at a gap, and reads the column's new form as the old, so that a reap's
-record loses the counts and the endpoint. Turning the two defaults off
+auditor from before it cannot read the records and passes over them with an
+alert, so their lease stops at the gap or closes without them, and it reads
+the column's new form as the old, so that a reap's record loses the counts
+and the endpoint. Turning the two defaults off
 again is safe only while the router does not send the fields. Once it does,
 an owner with them off drops the counts, and a stream admitted then can be
 reaped without them; and the router's reaper takes an answer without
@@ -252,10 +253,14 @@ control-plane deploy's migration step ("Taking a pinned release").
 
 A field on a front door's or an owner's request (`EchoGranted`, or `Counts`
 and `Endpoint`, on a heartbeat) is refused by a node from before it, which
-decodes strictly. It is sent only when set, so nothing changes until a gateway sets it: owners
-take it before front doors, and the control plane sets it only once every
-owner and front door runs a release that takes it (check as "Taking a
-pinned release" below does).
+decodes strictly. It is sent only when set, so nothing changes until a
+gateway sets it: owners take it before front doors, and the control plane
+sets it only once every owner and front door runs a release that takes it
+(check as "Taking a pinned release" below does). `Counts` and `Endpoint`
+wait longer: the first release of the fourth case above takes them, and its
+owners drop them. The control plane sets `TR_FASTPATH_HEARTBEAT_FIELDS` only
+once every node runs the second, with both defaults on, and the control
+plane's own readers of the answers serve everywhere.
 
 ## Turning the edge on
 

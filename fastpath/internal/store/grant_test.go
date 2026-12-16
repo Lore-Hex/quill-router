@@ -472,6 +472,8 @@ func TestCheckHolds(t *testing.T) {
 		{ws, with("estimate", int64(-1)), bounds},
 		{ws, with("running_charge", int64(-1)), "has a running charge below 0"},
 		{ws, map[string]any{"listed": true, "authorization_id": ""}, "has no authorization"},
+		{ws, with("authorization_id", strings.Repeat("a", 59)), ""},
+		{ws, with("authorization_id", strings.Repeat("a", 60)), "has an authorization too long for its reap's record"},
 		{ws, with("snapshot_hash", []byte{}), empty},
 		{ws, with("snapshot_usage", []byte{}), empty},
 		{ws, with("reap_basis", []byte{}), empty},

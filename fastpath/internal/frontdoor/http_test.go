@@ -325,7 +325,7 @@ func answering(t *testing.T, status int, body string) string {
 func TestAnOwnerNotReachedOverTheNetwork(t *testing.T) {
 	ctx := context.Background()
 	h := HTTPOwners{Client: &http.Client{Timeout: 2 * time.Second}, Scheme: "http"}
-	good := answering(t, http.StatusOK, `{"Status":"won"}`)
+	good := answering(t, http.StatusOK, `{"Status":"won","Charge":0}`)
 	// A connected socket owns its local port but does not listen on it.
 	// Closing a test listener instead lets a later server reuse its port.
 	held, err := net.DialTimeout("tcp", good, 2*time.Second)
@@ -348,7 +348,7 @@ func TestAnOwnerNotReachedOverTheNetwork(t *testing.T) {
 	cut := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", "100")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"Status":"won"}`))
+		_, _ = w.Write([]byte(`{"Status":"won","Charge":0}`))
 		w.(http.Flusher).Flush() // the client reads the value before the cut
 		panic(http.ErrAbortHandler)
 	}))
@@ -374,9 +374,9 @@ func TestAnOwnerNotReachedOverTheNetwork(t *testing.T) {
 			t.Fatalf("%s: a terminal: %v", name, err)
 		}
 	}
-	noCharge := answering(t, http.StatusOK, `{"Status":"won","Kind":"reap"}`)
+	noCharge := answering(t, http.StatusOK, `{"Status":"won","Kind":"settle"}`)
 	if _, err := h.Terminal(ctx, noCharge, OwnerTerminal{}); !errors.Is(err, ErrUnreachable) {
-		t.Fatalf("a reap with no charge: %v", err)
+		t.Fatalf("a settle won with no charge: %v", err)
 	}
 	if got, err := h.Terminal(ctx, good, OwnerTerminal{}); err != nil || got.Status != Won {
 		t.Fatalf("an owner that answers: %+v %v", got, err)

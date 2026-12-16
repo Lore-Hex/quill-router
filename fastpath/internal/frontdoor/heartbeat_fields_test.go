@@ -173,8 +173,8 @@ func TestTheStrictDecodersKnowEveryField(t *testing.T) {
 		noNull     []string
 		wantNoNull []string
 	}{
-		{"HeartbeatOf", reflect.TypeOf(HeartbeatOf{}), heartbeatOfKnownKeys, heartbeatNoNullKeys, []string{"Counts", "Endpoint"}},
-		{"OwnerHeartbeat", reflect.TypeOf(OwnerHeartbeat{}), ownerHeartbeatKnownKeys, heartbeatNoNullKeys, []string{"Counts", "Endpoint"}},
+		{"HeartbeatOf", reflect.TypeOf(HeartbeatOf{}), heartbeatOfKnownKeys, heartbeatNoNullKeys, []string{"Echoed", "EchoGranted", "Counts", "Endpoint"}},
+		{"OwnerHeartbeat", reflect.TypeOf(OwnerHeartbeat{}), ownerHeartbeatKnownKeys, heartbeatNoNullKeys, []string{"Echoed", "EchoGranted", "Counts", "Endpoint"}},
 		{"relayHeartbeat", reflect.TypeOf(relayHeartbeat{}), relayHeartbeatKeys, relayHeartbeatKeys, []string{"Owner", "Request"}},
 		{"OwnerTerminalAnswer", reflect.TypeOf(OwnerTerminalAnswer{}), ownerTerminalAnswerKeys, ownerTerminalAnswerKeys, ownerTerminalAnswerKeys},
 		{"TerminalAnswer", reflect.TypeOf(TerminalAnswer{}), terminalAnswerKeys, terminalAnswerKeys, terminalAnswerKeys},
@@ -388,6 +388,8 @@ func TestTheStrictDecodersRefuse(t *testing.T) {
 		"duplicate Request": `{"Owner":"o","Request":{"Lease":"l"},"Request":{"Auth":"a"}}`,
 		"nested duplicate":  `{"Owner":"o","Request":{"Lease":"l","Lease":"m"}}`,
 		"null Request":      `{"Owner":"o","Request":null}`,
+		"no Request":        `{"Owner":"o"}`,
+		"no Owner":          `{"Request":` + ohbNull + `}`,
 	} {
 		var got relayHeartbeat
 		if err := readOne(strings.NewReader(raw), &got); err == nil {

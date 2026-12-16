@@ -657,8 +657,9 @@ func (s *Store) CheckWinners(ctx context.Context, workspace string) ([]string, e
 // CheckHolds reads every open hold of the workspace's leases, by the first part
 // of tr_lease_hold's primary key, and returns each one that a commit would
 // refuse to write or the auditor could not reap. The second is a hold whose
-// running charge is below 0, or one with no snapshot that no hand-off listed:
-// an auditor stores a hold from a heartbeat, with its snapshot, or from a
+// running charge is below 0, one whose reap would have a record id past its
+// column's 64 characters, or one with no snapshot that no hand-off listed: an
+// auditor stores a hold from a heartbeat, with its snapshot, or from a
 // hand-off, listed.
 func (s *Store) CheckHolds(ctx context.Context, workspace string) ([]string, error) {
 	var problems []string
@@ -678,6 +679,8 @@ func (s *Store) CheckHolds(ctx context.Context, workspace string) ([]string, err
 		case why != "":
 		case h.RunningCharge.Int64 < 0:
 			why = "has a running charge below 0"
+		case len("reap-"+h.AuthorizationID) > 64:
+			why = "has an authorization too long for its reap's record"
 		case !h.Listed && !h.SnapshotOwnerSeq.Valid:
 			why = "has no snapshot, and no hand-off listed it"
 		}

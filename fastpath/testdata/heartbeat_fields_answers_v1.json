@@ -2188,6 +2188,22 @@
       "reason": "Legacy won reap missing Charge is rejected."
     },
     {
+      "name": "terminal_reject_won_settle_missing_charge",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Outcome\":\"\",\"Cost\":306,\"CostKnown\":false}",
+      "accept": false,
+      "reason": "Won settle missing Charge is rejected."
+    },
+    {
+      "name": "terminal_reject_settled_settle_missing_cost",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":306,\"Outcome\":\"settled\",\"CostKnown\":true}",
+      "accept": false,
+      "reason": "Settled settle with a known cost missing Cost is rejected."
+    },
+    {
       "name": "terminal_reject_won_reap_missing_charge_snapshot",
       "type": "TerminalAnswer",
       "source": "raw",

@@ -459,6 +459,8 @@ func buildPublicAnswerVectors() answerVectorFile {
 	addRawTerm("terminal_reject_missing_status", termSettledBase.del("Status").bytes(), false, false, nil, "Missing Status is rejected.")
 	addRawTerm("terminal_reject_empty_status", jsonObj{{"Status", `""`}}.bytes(), false, false, nil, "Empty Status is rejected.")
 	addRawTerm("terminal_reject_won_reap_missing_charge_legacy", termWonBase.del("Snapshot").del("SnapshotSeq").del("Charge").bytes(), false, false, nil, "Legacy won reap missing Charge is rejected.")
+	addRawTerm("terminal_reject_won_settle_missing_charge", []byte(`{"Status":"won","Kind":"settle","Outcome":"","Cost":306,"CostKnown":false}`), false, false, nil, "Won settle missing Charge is rejected.")
+	addRawTerm("terminal_reject_settled_settle_missing_cost", []byte(`{"Status":"settled","Kind":"","Charge":306,"Outcome":"settled","CostKnown":true}`), false, false, nil, "Settled settle with a known cost missing Cost is rejected.")
 	addRawTerm("terminal_reject_won_reap_missing_charge_snapshot", termWonBase.del("Charge").bytes(), false, false, nil, "Won snapshot reap missing Charge is rejected.")
 	addRawTerm("terminal_reject_settled_reap_missing_cost_zero_reap", termZeroBase.del("Cost").bytes(), false, false, nil, "TerminalAnswer zero reap with CostKnown true missing Cost is rejected.")
 	addRawTerm("terminal_reject_settled_reap_missing_cost_legacy", termSettledBase.del("Snapshot").del("SnapshotSeq").del("Cost").bytes(), false, false, nil, "Legacy TerminalAnswer settled reap with CostKnown true missing Cost is rejected.")

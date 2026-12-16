@@ -85,7 +85,7 @@ const outcomeReapedSnapshot = "reaped_snapshot"
 var (
 	heartbeatOfKnownKeys    = []string{"Envelope", "GatewaySeq", "Hash", "Usage", "Running", "Echoed", "EchoGranted", "Basis", "Counts", "Endpoint"}
 	ownerHeartbeatKnownKeys = []string{"Lease", "Auth", "GatewaySeq", "Hash", "Usage", "Running", "Echoed", "EchoGranted", "Basis", "Counts", "Endpoint"}
-	heartbeatNoNullKeys     = []string{"Counts", "Endpoint"}
+	heartbeatNoNullKeys     = []string{"Echoed", "EchoGranted", "Counts", "Endpoint"}
 	relayHeartbeatKeys      = []string{"Owner", "Request"}
 	ownerTerminalAnswerKeys = []string{"Status", "Kind", "Charge", "SnapshotSeq", "Snapshot"}
 	terminalAnswerKeys      = []string{"Status", "Kind", "Charge", "Outcome", "Cost", "CostKnown", "SnapshotSeq", "Snapshot"}
@@ -197,8 +197,12 @@ func (h *OwnerHeartbeat) UnmarshalJSON(data []byte) error {
 func (r *relayHeartbeat) UnmarshalJSON(data []byte) error {
 	type wireRelayHeartbeat relayHeartbeat
 	var w wireRelayHeartbeat
-	if _, err := decodeStrictStruct(data, &w, relayHeartbeatKeys, relayHeartbeatKeys); err != nil {
+	fields, err := decodeStrictStruct(data, &w, relayHeartbeatKeys, relayHeartbeatKeys)
+	if err != nil {
 		return err
+	}
+	if len(fields) != len(relayHeartbeatKeys) {
+		return errors.New("frontdoor: a relayed heartbeat with no owner or no request")
 	}
 	*r = relayHeartbeat(w)
 	return nil
@@ -309,8 +313,11 @@ func validateOwnerTerminalContext(a OwnerTerminalAnswer, chargePresent bool) err
 	if a.Status == "" {
 		return errors.New("frontdoor: missing answer status")
 	}
+	if a.Status == Won && !chargePresent {
+		return errors.New("frontdoor: won answer requires charge")
+	}
 	if a.Kind == record.Reap {
-		return validateWonReap(a.Status, a.Charge, chargePresent, a.SnapshotSeq, a.Snapshot)
+		return validateWonReap(a.Status, a.Charge, a.SnapshotSeq, a.Snapshot)
 	}
 	if a.SnapshotSeq != nil || a.Snapshot != nil {
 		return errors.New("frontdoor: non-reap answer cannot carry snapshot fields")
@@ -322,11 +329,14 @@ func validateTerminalContext(a TerminalAnswer, chargePresent, costPresent bool) 
 	if a.Status == "" {
 		return errors.New("frontdoor: missing answer status")
 	}
+	if (a.Status == Won && !chargePresent) || (a.CostKnown && !costPresent) {
+		return errors.New("frontdoor: won answer requires charge, and a known cost its cost")
+	}
 	if a.Kind == record.Reap {
 		if a.Outcome != "" || a.CostKnown || a.Cost != 0 {
 			return errors.New("frontdoor: won reap cannot carry disposition fields")
 		}
-		return validateWonReap(a.Status, a.Charge, chargePresent, a.SnapshotSeq, a.Snapshot)
+		return validateWonReap(a.Status, a.Charge, a.SnapshotSeq, a.Snapshot)
 	}
 	if a.Outcome == outcomeReapedSnapshot {
 		if a.Status != Settled {
@@ -335,7 +345,7 @@ func validateTerminalContext(a TerminalAnswer, chargePresent, costPresent bool) 
 		if a.Kind != "" || a.Charge != 0 {
 			return errors.New("frontdoor: settled reap cannot carry terminal winner fields")
 		}
-		return validateSettledReap(a.Cost, a.CostKnown, costPresent, a.SnapshotSeq, a.Snapshot)
+		return validateSettledReap(a.Cost, a.CostKnown, a.SnapshotSeq, a.Snapshot)
 	}
 	if a.SnapshotSeq != nil || a.Snapshot != nil {
 		return errors.New("frontdoor: non-reap answer cannot carry snapshot fields")
@@ -357,8 +367,7 @@ func validateDispositionContext(a DispositionAnswer) error {
 		return nil
 	}
 	if a.Outcome == outcomeReapedSnapshot {
-		// It leaves a zero cost out, so an absent cost says nothing.
-		return validateSettledReap(a.Cost, a.CostKnown, true, a.SnapshotSeq, a.Snapshot)
+		return validateSettledReap(a.Cost, a.CostKnown, a.SnapshotSeq, a.Snapshot)
 	}
 	if a.SnapshotSeq != nil || a.Snapshot != nil {
 		return errors.New("frontdoor: non-reap answer cannot carry snapshot fields")
@@ -366,12 +375,9 @@ func validateDispositionContext(a DispositionAnswer) error {
 	return nil
 }
 
-func validateWonReap(status Status, charge int64, chargePresent bool, seq *int64, snap *record.ReapSnapshot) error {
+func validateWonReap(status Status, charge int64, seq *int64, snap *record.ReapSnapshot) error {
 	if status != Won {
 		return errors.New("frontdoor: reap kind requires won status")
-	}
-	if !chargePresent {
-		return errors.New("frontdoor: won reap requires charge")
 	}
 	if seq == nil {
 		if snap != nil {
@@ -388,12 +394,8 @@ func validateWonReap(status Status, charge int64, chargePresent bool, seq *int64
 	return nil
 }
 
-func validateSettledReap(cost int64, costKnown, costPresent bool, seq *int64, snap *record.ReapSnapshot) error {
-	if costKnown {
-		if !costPresent {
-			return errors.New("frontdoor: settled reap with known cost requires cost")
-		}
-	} else if cost != 0 {
+func validateSettledReap(cost int64, costKnown bool, seq *int64, snap *record.ReapSnapshot) error {
+	if !costKnown && cost != 0 {
 		return errors.New("frontdoor: settled reap with unknown cost cannot carry nonzero cost")
 	}
 	if seq == nil {
