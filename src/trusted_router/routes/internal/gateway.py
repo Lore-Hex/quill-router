@@ -762,6 +762,10 @@ def _heartbeat_gateway_sync(
     except (OverflowError, OSError, ValueError) as exc:
         shape_counts.heartbeat_not_taken("bad_started_at")
         raise api_error(400, "started_at_ms is invalid", ErrorType.BAD_REQUEST) from exc
+    counts = body.usage.canonical_counts()
+    if authorization.fastpath_envelope is not None and not _fastpath.counts_fit(counts):
+        shape_counts.heartbeat_not_taken("bad_usage")
+        raise api_error(400, "usage is too large", ErrorType.BAD_REQUEST)
     canonical_body = json.dumps(
         body.model_dump(exclude_none=True),
         sort_keys=True,
@@ -772,7 +776,7 @@ def _heartbeat_gateway_sync(
         seq=body.seq,
         started_at=started_at,
         selected_endpoint_id=body.selected_endpoint_id,
-        usage=body.usage.canonical_counts(),
+        usage=counts,
         heartbeat_hash=hashlib.sha256(canonical_body).hexdigest(),
         stream=body.stream,
         grace_seconds=settings.heartbeat_grace_seconds,
@@ -837,6 +841,7 @@ def _forward_leased_heartbeat(
         counts=body.usage.canonical_counts(),
         running=running,
         selected_endpoint_id=body.selected_endpoint_id,
+        send_fields=settings.fastpath_heartbeat_fields,
     )
     if forwarded.deadline is not None:
         return fastpath_heartbeat.epoch_millis(forwarded.deadline)

@@ -165,7 +165,7 @@ HEARTBEAT_REASONS = frozenset({
 # a test holds the two equal).
 OWNER_REASONS = frozenset({"stale_seq", "already_terminal", "out_of_cohort"})
 # A heartbeat the route answered and never gave to the row's transaction.
-HEARTBEAT_NOT_TAKEN = frozenset({"disabled", "bad_started_at"})
+HEARTBEAT_NOT_TAKEN = frozenset({"disabled", "bad_started_at", "bad_usage"})
 
 
 class _Out:
@@ -608,8 +608,9 @@ def heartbeat_owner_unavailable() -> None:
 
 def heartbeat_not_taken(why: str) -> None:
     """A heartbeat the route answered and never gave to the row's
-    transaction: heartbeats are off (a 503, before the row is read), or its
-    start time is no time (a 400, after)."""
+    transaction: heartbeats are off (a 503, before the row is read), its
+    start time is no time (a 400, after), or it is a leased stream's and has
+    counts the lease's owner could not keep (a 400, after)."""
     try:
         HEARTBEATS.add("not_taken." + (why if why in HEARTBEAT_NOT_TAKEN else OTHER))
     except Exception:  # noqa: BLE001, S110 - a count never fails a heartbeat

@@ -16,6 +16,7 @@ import json
 import threading
 import time
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -31,10 +32,12 @@ from trusted_router.routes.internal import gateway
 from trusted_router.schemas import GatewayHeartbeatRequest
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.services import fastpath_heartbeat as fh
+from trusted_router.services import shape_counts
 from trusted_router.storage import configure_store
 from trusted_router.storage_gcp_authorize import reap_expired_reservations_result
 from trusted_router.storage_gcp_counter_dml import insert_reservation
 from trusted_router.storage_gcp_request_records import insert_gateway_authorization
+from trusted_router.storage_gcp_stage_d import HeartbeatResult
 from trusted_router.storage_models import GatewayAuthorization
 from trusted_router.types import UsageType
 
@@ -834,3 +837,69 @@ def test_the_reaper_never_books_a_leased_stream() -> None:
     stored = db.gateway_authorizations[AUTH_ID]
     assert not stored["settled"] and stored.get("finalization_outcome") is None
     assert not db.generation_records
+
+
+# -- the counts and endpoint an owner keeps for a reap ------------------------
+
+
+def test_a_heartbeat_sends_its_counts_and_endpoint_only_with_the_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    for on in (False, True):
+        _db, private, boot = _store(leased=True)
+        door = _Door(ACCEPT)
+        _use(monkeypatch, _client(door))
+        _beat(private, boot, _raw(), Settings(environment="test", fastpath_heartbeat_fields=on))
+        [body] = door.bodies()
+        assert (body.get("Counts"), body.get("Endpoint")) == ((
+            {
+                "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "input_tokens": 100,
+                "output_tokens": 10, "price_tier_input_tokens": 0, "reasoning_tokens": 0,
+            },
+            "anthropic/test",
+        ) if on else (None, None))
+
+
+@pytest.mark.parametrize(("counts", "endpoint"), [({}, None), (None, "")])
+def test_a_client_is_never_given_counts_or_an_endpoint_alone(
+    counts: dict[str, int] | None, endpoint: str | None,
+) -> None:
+    door = _Door(ACCEPT)
+    with pytest.raises(ValueError, match="or neither"):
+        _client(door).heartbeat(
+            envelope="e", seq=1, digest=b"", usage=0, running=0, basis=None, counts=counts, endpoint=endpoint,
+        )
+    assert door.seen == []
+
+
+@pytest.mark.parametrize("leased", [True, False])
+@pytest.mark.parametrize(("usage", "fits"), [
+    ({"reasoning_tokens": (1 << 63) - 1}, True),
+    ({"reasoning_tokens": 1 << 63}, False),
+    ({"input_tokens": 1 << 62, "output_tokens": (1 << 62) - 1}, True),
+    ({"input_tokens": 1 << 62, "output_tokens": 1 << 62}, False),
+])
+def test_counts_an_owner_could_not_keep_are_refused_before_the_row_is_written(
+    monkeypatch: pytest.MonkeyPatch, leased: bool, usage: dict[str, int], fits: bool,
+) -> None:
+    """A stream without a lease has no owner, and is as it was."""
+    _db, private, boot = _store(leased=leased)
+    door = _Door(ACCEPT)
+    _use(monkeypatch, _client(door))
+    rows: list[dict[str, int]] = []
+
+    def row(**heartbeat: Any) -> HeartbeatResult:
+        rows.append(heartbeat["usage"])
+        return HeartbeatResult(accepted=True, seq=1, expires_at_ms=0, cap_micro=300, running_micro=1, replay=False)
+
+    typed = SimpleNamespace(request_record_write_mode="typed", heartbeat_gateway_typed=row)
+    monkeypatch.setattr(gateway, "typed_billing_store", lambda _store: typed)
+    shape_counts.HEARTBEATS.clear()
+    raw = json.dumps(json.loads(_raw()) | {"usage": usage}).encode()
+    if fits or not leased:
+        assert _beat(private, boot, raw)["accepted"] is True
+        assert len(rows) == 1 and len(door.seen) == int(leased)
+        return
+    with pytest.raises(HTTPException) as raised:
+        _beat(private, boot, raw)
+    assert raised.value.status_code == 400
+    assert not rows and not door.seen
+    assert shape_counts.HEARTBEATS.pending() == {"not_taken.bad_usage": 1}

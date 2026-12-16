@@ -29,7 +29,7 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -121,10 +121,21 @@ class Admitted:
 
 
 @dataclass(frozen=True)
+class ReapSnapshot:
+    """The heartbeat a reap charged at: its token counts, its endpoint and the
+    charge."""
+
+    counts: dict[str, int]
+    endpoint: str
+    charge: int
+
+
+@dataclass(frozen=True)
 class Terminal:
     """A terminal's answer: `won` with the charge the owner decided,
     `recorded` (durable, the lease's order decides), or `settled` (the lease
-    is closed; the disposition answers)."""
+    is closed; the disposition answers). A reap's may say which of the hold's
+    heartbeats it charged at, 0 for none, and have that one's snapshot."""
 
     status: str
     kind: str
@@ -132,6 +143,8 @@ class Terminal:
     outcome: str
     cost: int
     cost_known: bool
+    snapshot_seq: int | None = None
+    snapshot: ReapSnapshot | None = None
 
 
 @dataclass(frozen=True)
@@ -149,12 +162,14 @@ class HeartbeatAnswer:
 class Disposition:
     """A disposition read by envelope: `settled` with the stored outcome
     (settled, refunded, reaped_snapshot or released) and its cost when
-    known, or pending, failed or invalid."""
+    known, or pending, failed or invalid. A reap's snapshot is as Terminal's."""
 
     status: str
     outcome: str
     cost: int
     cost_known: bool
+    snapshot_seq: int | None = None
+    snapshot: ReapSnapshot | None = None
 
 
 class FrontDoorUnavailable(RuntimeError):
@@ -450,19 +465,12 @@ class FrontDoorClient:
         return self._terminal("/v1/refund", body)
 
     def _terminal(self, path: str, body: dict[str, Any]) -> Terminal:
-        answer = self._call(path, body)
+        answer = self._call(path, body, strict_json=True)
         if answer is None:
             raise FrontDoorUnavailable(path)
         try:
-            return Terminal(
-                status=str(answer["Status"]),
-                kind=str(answer.get("Kind") or ""),
-                charge=int(answer.get("Charge") or 0),
-                outcome=str(answer.get("Outcome") or ""),
-                cost=int(answer.get("Cost") or 0),
-                cost_known=bool(answer.get("CostKnown", False)),
-            )
-        except (KeyError, TypeError, ValueError) as exc:
+            return _read_answer(answer, disposition=False)
+        except ValueError as exc:
             raise FrontDoorUnavailable(f"{path}: malformed answer") from exc
 
     # -- heartbeats -------------------------------------------------------
@@ -476,11 +484,16 @@ class FrontDoorClient:
         usage: int,
         running: int,
         basis: bytes | None,
+        counts: Mapping[str, int] | None = None,
+        endpoint: str | None = None,
     ) -> HeartbeatAnswer:
         """A leased stream's heartbeat (docs/design/fast-admission-streams.md
         section 4.2), on the heartbeat permits. `digest` is the 32 bytes of
         the heartbeat's hash; `basis` is sent only on a hold's first
-        heartbeat. No echoed deadline is sent: Python keeps none, so every
+        heartbeat. `counts` and `endpoint` are the request's token counts so
+        far (counts_fit) and the endpoint serving it, both or neither: a front
+        door refuses one alone. No echoed deadline is sent: Python keeps none,
+        so every
         heartbeat after a hold's first carries EchoGranted, which has the owner
         take the deadline it last granted as the echo (section 4.6 item 1). A
         front door or owner from before increment 2 refuses the field, so the
@@ -492,6 +505,8 @@ class FrontDoorClient:
         the whole call, both sends and the wait between them, never takes
         longer than one call did. Raises FrontDoorUnavailable when no front
         door answered, or the answer does not parse."""
+        if (counts is None) != (endpoint is None):
+            raise ValueError("a heartbeat has counts and an endpoint, or neither")
         body: dict[str, Any] = {
             "Envelope": envelope,
             "GatewaySeq": int(seq),
@@ -503,6 +518,9 @@ class FrontDoorClient:
             body["Basis"] = _bytes(basis)
         if seq > 1:
             body["EchoGranted"] = True
+        if counts is not None:
+            body["Counts"] = dict(counts)
+            body["Endpoint"] = endpoint
         began = self._clock()
         deadline = began + self._budget
         answer = self._call("/v1/heartbeat", body, permits=self._heartbeat_permits, deadline=deadline)
@@ -536,21 +554,23 @@ class FrontDoorClient:
         when no front door answered, the answer does not parse, or the front
         doors do not serve the path (a release from before it): every one of
         them is pending to the caller, never a refund."""
-        answer = self._call("/v1/disposition", {"Envelope": envelope}, unserved_ok=True)
+        answer = self._call("/v1/disposition", {"Envelope": envelope}, unserved_ok=True, strict_json=True)
         if answer is None:
             raise FrontDoorUnavailable("/v1/disposition")
-        status = answer.get("Status")
-        if status == UNSERVED:
+        if answer.get("Status") == UNSERVED:
             raise FrontDoorUnavailable("/v1/disposition: not served")
         try:
-            return Disposition(
-                status=str(status),
-                outcome=str(answer.get("Outcome") or ""),
-                cost=int(answer.get("Cost") or 0),
-                cost_known=bool(answer.get("CostKnown", False)),
-            )
-        except (TypeError, ValueError) as exc:
+            got = _read_answer(answer, disposition=True)
+        except ValueError as exc:
             raise FrontDoorUnavailable("/v1/disposition: malformed answer") from exc
+        return Disposition(
+            status=got.status,
+            outcome=got.outcome,
+            cost=got.cost,
+            cost_known=got.cost_known,
+            snapshot_seq=got.snapshot_seq,
+            snapshot=got.snapshot,
+        )
 
     # -- transport --------------------------------------------------------
 
@@ -562,13 +582,15 @@ class FrontDoorClient:
         permits: threading.BoundedSemaphore | None = None,
         unserved_ok: bool = False,
         deadline: float | None = None,
+        strict_json: bool = False,
     ) -> dict[str, Any] | None:
         """One JSON call within one budget for the whole call, the membership
         read included: the caller waits at most the budget, or until
         `deadline` (on the client's clock) when one is given, a budget the
         caller has begun to spend. None when no front door answered 200 with
         a JSON object in time. `permits` is the pool the call's worker takes
-        from: the authorize and terminal one unless named."""
+        from: the authorize and terminal one unless named. `strict_json` reads
+        the answer with _strict_json."""
         pool = permits if permits is not None else self._permits
         if not pool.acquire(blocking=False):
             logger.warning("fastpath %s: every worker busy", path)
@@ -585,7 +607,7 @@ class FrontDoorClient:
 
         def run() -> None:
             try:
-                answer[0] = self._call_within(path, body, deadline, unserved_ok)
+                answer[0] = self._call_within(path, body, deadline, unserved_ok, strict_json)
             except Exception:  # noqa: BLE001 - a front door call must not fail the request
                 logger.exception("fastpath %s failed", path)
             finally:
@@ -609,7 +631,12 @@ class FrontDoorClient:
         return answer[0]
 
     def _call_within(
-        self, path: str, body: dict[str, Any], deadline: float, unserved_ok: bool = False,
+        self,
+        path: str,
+        body: dict[str, Any],
+        deadline: float,
+        unserved_ok: bool = False,
+        strict_json: bool = False,
     ) -> dict[str, Any] | None:
         """The call itself, tried on at most DOORS_PER_CALL front doors the
         breakers allow, in turn from a rotating start, each request given what
@@ -662,7 +689,7 @@ class FrontDoorClient:
                 logger.warning("fastpath %s via %s answered %d", path, address, response.status_code)
                 continue
             try:
-                answer = response.json()
+                answer = _strict_json(response.content) if strict_json else response.json()
             except ValueError:
                 self._failed(breaker, deadline)
                 logger.warning("fastpath %s via %s answered no JSON", path, address)
@@ -727,6 +754,132 @@ def records_durable(settle_outbox_enabled: bool, typed_store: Any) -> bool:
 
 
 _INT64_MIN, _INT64_MAX = -(1 << 63), (1 << 63) - 1
+
+
+def counts_fit(counts: Mapping[str, int]) -> bool:
+    """Whether a lease's owner can keep a heartbeat's counts: each of them, and
+    input plus output, its scalar usage, fits a signed 64-bit integer."""
+    return max(counts["input_tokens"] + counts["output_tokens"], *counts.values()) <= _INT64_MAX
+
+
+# -- reading a terminal's and a disposition's answer ----------------------------
+#
+# The rules are the front door's own (fastpath/internal/frontdoor/http.go), and
+# fastpath/testdata/heartbeat_fields_answers_v1.json holds both sides to them.
+
+_ANSWER_KEYS = {
+    key.lower(): key
+    for key in ("Status", "Kind", "Charge", "Outcome", "Cost", "CostKnown", "SnapshotSeq", "Snapshot")
+}
+_COUNT_KEYS = frozenset({
+    "cache_creation_input_tokens", "cache_read_input_tokens", "input_tokens",
+    "output_tokens", "price_tier_input_tokens", "reasoning_tokens",
+})
+# What Go's unicode.IsSpace and GatewayHeartbeatRequest trim from an endpoint's
+# ends. str.strip would trim 0x1c to 0x1f as well.
+_SPACES = frozenset("\t\n\v\f\r \x85\xa0\u1680\u2028\u2029\u202f\u205f\u3000").union(map(chr, range(0x2000, 0x200B)))
+
+
+def _unique_ascii_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out = dict(pairs)
+    if len(out) != len(pairs) or not all(key.isascii() for key in out):
+        raise ValueError("a JSON key repeated, or not ASCII")
+    return out
+
+
+def _plain_int(text: str) -> int:
+    if text == "-0":
+        raise ValueError("a JSON integer spelled -0")
+    return int(text)
+
+
+def _no_constant(text: str) -> Any:
+    raise ValueError(f"not JSON: {text}")
+
+
+def _strict_json(raw: bytes) -> Any:
+    """`raw` as json.loads reads it, but only as UTF-8 with no byte order mark,
+    and with no repeated or non-ASCII key, -0, NaN or Infinity at any depth."""
+    return json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=_unique_ascii_keys,
+        parse_int=_plain_int,
+        parse_constant=_no_constant,
+    )
+
+
+def _uint63(value: Any) -> int:
+    if type(value) is not int or not 0 <= value <= _INT64_MAX:
+        raise ValueError("not an integer from 0 to 2^63 - 1")
+    return value
+
+
+def _text(value: Any) -> str:
+    if type(value) is not str:
+        raise ValueError("not a string")
+    return value
+
+
+def _reap_snapshot(value: Any) -> ReapSnapshot:
+    if type(value) is not dict or value.keys() != {"counts", "endpoint", "charge"}:
+        raise ValueError("a snapshot's keys")
+    counts, endpoint = value["counts"], _text(value["endpoint"])
+    if type(counts) is not dict or counts.keys() != _COUNT_KEYS:
+        raise ValueError("a snapshot's counts")
+    if not 1 <= len(endpoint) <= 128 or endpoint[0] in _SPACES or endpoint[-1] in _SPACES:
+        raise ValueError("a snapshot's endpoint")
+    endpoint.encode("utf-8")  # a UnicodeEncodeError, so a ValueError, for a lone surrogate
+    return ReapSnapshot(
+        counts={key: _uint63(count) for key, count in counts.items()},
+        endpoint=endpoint,
+        charge=_uint63(value["charge"]),
+    )
+
+
+def _read_answer(answer: dict[str, Any], *, disposition: bool) -> Terminal:
+    """A terminal's answer, or a disposition's, which has no Kind or Charge and
+    leaves a zero Cost out. ValueError for one that no front door gives. A key
+    that is none of these in any case is skipped, so a front door can add one."""
+    for key in answer:
+        known = _ANSWER_KEYS.get(key.lower(), key)
+        if key != known or (disposition and known in ("Kind", "Charge")):
+            raise ValueError(f"an answer's key {key}")
+    got = Terminal(
+        status=_text(answer.get("Status")),
+        kind=_text(answer.get("Kind", "")),
+        charge=_uint63(answer.get("Charge", 0)),
+        outcome=_text(answer.get("Outcome", "")),
+        cost=_uint63(answer.get("Cost", 0)),
+        cost_known=answer.get("CostKnown", False),
+        snapshot_seq=_uint63(answer["SnapshotSeq"]) if "SnapshotSeq" in answer else None,
+        snapshot=_reap_snapshot(answer["Snapshot"]) if "Snapshot" in answer else None,
+    )
+    if not got.status or type(got.cost_known) is not bool:
+        raise ValueError("an answer's Status or CostKnown")
+    disposed = bool(got.outcome or got.cost_known or got.cost)
+    if disposition and (got.status == WON or (disposed and got.status != SETTLED)):
+        raise ValueError("a disposition's status")
+
+    charged: int | None = None  # what a reap's snapshot must say it charged
+    if got.kind == "reap":
+        ok = got.status == WON and not disposed and "Charge" in answer and got.snapshot_seq != 0
+        charged = got.charge
+    elif got.outcome == "reaped_snapshot":
+        ok = got.status == SETTLED and not got.kind and not got.charge
+        if got.cost_known:
+            ok = ok and (disposition or "Cost" in answer)
+            charged = got.cost
+        else:
+            ok = ok and not got.cost
+        if got.snapshot_seq == 0:  # a reap of a hold no heartbeat reached
+            ok = ok and charged == 0
+    else:
+        ok = got.snapshot_seq is None
+    if got.snapshot is not None:
+        ok = ok and bool(got.snapshot_seq) and got.snapshot.charge == charged
+    if not ok:
+        raise ValueError("an answer's fields do not go together")
+    return got
 
 
 def _window_limits(key: ApiKey) -> tuple[object, object, object]:

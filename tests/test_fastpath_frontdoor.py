@@ -859,3 +859,67 @@ def test_authorize_invalid_envelope_or_eol_takes_precedence_over_malformed_lease
     got = client.authorize(workspace_id="ws", request="req-precedence", estimate=42, stream=False, boot=b"boot-1")
     assert got is None
     assert client.malformed_lease_ids == 0
+
+
+def _answered(raw: bytes) -> fd.FrontDoorClient:
+    return _client({"10.0.0.1:8080": _Door(raw=raw)})
+
+
+def test_a_key_the_gateway_does_not_know_is_skipped() -> None:
+    """So that a front door can add one. Go's own readers refuse it, so the
+    shared cases (test_fastpath_heartbeat_vectors.py) cannot say so."""
+    later = b'{"Status":"recorded","Later":{"a":[1,-2,1.5,null,true]}}'
+    assert _answered(later).refund(envelope="sealed", money={}).status == "recorded"
+    later = b'{"Status":"pending","Later":{"a":[1,-2,1.5,null,true]}}'
+    assert _answered(later).disposition(envelope="sealed").status == "pending"
+
+
+@pytest.mark.parametrize("later", ['{"a":1,"a":2}', '{"\\u00e9":1}', "-0", "NaN"])
+def test_json_that_two_readers_could_read_differently_is_refused_at_any_depth(later: str) -> None:
+    raw = ('{"Status":"pending","Later":' + later + "}").encode()
+    with pytest.raises(fd.FrontDoorUnavailable):
+        _answered(raw).disposition(envelope="sealed")
+
+
+@pytest.mark.parametrize("wrong", [
+    {"Status": 1}, {"Kind": 1}, {"Outcome": 1}, {"Kind": "settle", "CostKnown": 1}, {"SnapshotSeq": 1, "Snapshot": []},
+    {"SnapshotSeq": 1, "Snapshot": {"counts": [], "endpoint": "e", "charge": 0}},
+    {"SnapshotSeq": 1, "Snapshot": {"counts": dict.fromkeys(fd._COUNT_KEYS, 0), "endpoint": 1, "charge": 0}},
+])
+def test_an_answers_field_of_the_wrong_type_is_refused(wrong: dict[str, Any]) -> None:
+    right = {"Status": "won", "Kind": "reap", "Charge": 0, "Outcome": "", "Cost": 0, "CostKnown": False}
+    assert _answered(json.dumps(right).encode()).refund(envelope="sealed", money={}).kind == "reap"
+    with pytest.raises(fd.FrontDoorUnavailable):
+        _answered(json.dumps(right | wrong).encode()).refund(envelope="sealed", money={})
+
+
+def test_an_answer_that_does_not_parse_counts_against_its_front_door() -> None:
+    door = _Door(raw=b'{"Status":"recorded","Status":"recorded"}')
+    client = _client({"10.0.0.1:8080": door})
+    for _ in range(fd.BREAKER_THRESHOLD + 1):
+        with pytest.raises(fd.FrontDoorUnavailable):
+            client.refund(envelope="sealed", money={})
+    assert len(door.seen) == fd.BREAKER_THRESHOLD
+
+
+def test_an_authorizes_and_a_heartbeats_answers_are_read_as_before() -> None:
+    twice = b'{"Status":"off","Status":"stale_seq","\\u00e9":1}'
+    beat = _answered(twice).heartbeat(envelope="sealed", seq=2, digest=b"", usage=0, running=0, basis=None)
+    assert beat.status == "stale_seq"
+    admitted = json.dumps(ADMIT).encode().replace(b"{", b'{"Status":"off",', 1)
+    assert _answered(admitted).authorize(
+        workspace_id="ws", request="r", estimate=1, stream=False, boot=b"boot",
+    ) is not None
+
+
+def test_an_endpoints_ends_are_trimmed_of_the_same_characters_everywhere() -> None:
+    """An endpoint the heartbeat's request model let through is one its reap's
+    answer may have: what the model trims is what _SPACES says."""
+    from trusted_router.schemas import GatewayHeartbeatRequest
+
+    body = {"authorization_id": "a", "seq": 1, "started_at_ms": 0, "usage": {}, "elapsed_ms": 0, "stream": True}
+    trimmed = {
+        ch for ch in map(chr, range(0x3100))
+        if GatewayHeartbeatRequest(**body, selected_endpoint_id="x" + ch).selected_endpoint_id == "x"
+    }
+    assert trimmed == fd._SPACES
