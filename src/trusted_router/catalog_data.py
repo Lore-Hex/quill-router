@@ -4425,6 +4425,18 @@ _MODEL_ORIGIN_INDEPENDENT_SAO10K = ModelOrigin(
 )
 
 MODEL_ORIGINS: dict[str, ModelOrigin] = {
+    "aisingapore": ModelOrigin(
+        country="SG",
+        lab_name="AI Singapore",
+        source_url="https://aisingapore.org/",
+        note="AI Singapore lists SEA-LION as a project of its national AI programme.",
+    ),
+    "swiss-ai": ModelOrigin(
+        country="CH",
+        lab_name="Swiss AI Initiative",
+        source_url="https://www.swiss-ai.org/swiss-ai-projects",
+        note="The initiative credits ETH Zurich and EPFL for the Apertus model project.",
+    ),
     "fal": ModelOrigin(
         country=None,
         lab_name="fal (hosted variants)",

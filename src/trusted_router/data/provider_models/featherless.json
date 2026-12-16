@@ -6920,11 +6920,455 @@
       "routable": true,
       "input_token_price_per_m": 100000,
       "output_token_price_per_m": 600000
+    },
+    {
+      "display_name": "aisingapore/Llama-SEA-LION-v3.5-8B-R",
+      "title": "aisingapore/Llama-SEA-LION-v3.5-8B-R",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "aisingapore/llama-sea-lion-v3.5-8b-r",
+      "upstream_id": "aisingapore/Llama-SEA-LION-v3.5-8B-R",
+      "context_length": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 200000,
+      "output_token_price_per_m": 320000,
+      "cached_input_token_price_per_m": 28000
+    },
+    {
+      "display_name": "aisingapore/Qwen-SEA-LION-v4-32B-IT",
+      "title": "aisingapore/Qwen-SEA-LION-v4-32B-IT",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "aisingapore/qwen-sea-lion-v4-32b-it",
+      "upstream_id": "aisingapore/Qwen-SEA-LION-v4-32B-IT",
+      "context_length": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 408000,
+      "output_token_price_per_m": 1972000,
+      "cached_input_token_price_per_m": 81600
+    },
+    {
+      "display_name": "arcee-ai/Arcee-Maestro-7B-Preview",
+      "title": "arcee-ai/Arcee-Maestro-7B-Preview",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "arcee-ai/arcee-maestro-7b-preview",
+      "upstream_id": "arcee-ai/Arcee-Maestro-7B-Preview",
+      "context_length": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 400000,
+      "output_token_price_per_m": 800000,
+      "cached_input_token_price_per_m": 80000
+    },
+    {
+      "display_name": "deepcogito/cogito-v1-preview-llama-3B",
+      "title": "deepcogito/cogito-v1-preview-llama-3B",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepcogito/cogito-v1-preview-llama-3b",
+      "upstream_id": "deepcogito/cogito-v1-preview-llama-3B",
+      "context_length": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 203600,
+      "output_token_price_per_m": 1340000
+    },
+    {
+      "display_name": "deepcogito/cogito-v1-preview-llama-8B",
+      "title": "deepcogito/cogito-v1-preview-llama-8B",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepcogito/cogito-v1-preview-llama-8b",
+      "upstream_id": "deepcogito/cogito-v1-preview-llama-8B",
+      "context_length": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 200000,
+      "output_token_price_per_m": 320000,
+      "cached_input_token_price_per_m": 28000
+    },
+    {
+      "display_name": "HuggingFaceH4/zephyr-7b-beta",
+      "title": "HuggingFaceH4/zephyr-7b-beta",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "huggingfaceh4/zephyr-7b-beta",
+      "upstream_id": "HuggingFaceH4/zephyr-7b-beta",
+      "context_length": 8192,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 400000,
+      "output_token_price_per_m": 800000,
+      "cached_input_token_price_per_m": 80000
+    },
+    {
+      "display_name": "microsoft/FrogBoss-32B-2510",
+      "title": "microsoft/FrogBoss-32B-2510",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "microsoft/frogboss-32b-2510",
+      "upstream_id": "microsoft/FrogBoss-32B-2510",
+      "context_length": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 408000,
+      "output_token_price_per_m": 1972000,
+      "cached_input_token_price_per_m": 81600
+    },
+    {
+      "display_name": "mistralai/Devstral-Small-2505",
+      "title": "mistralai/Devstral-Small-2505",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "mistralai/devstral-small-2505",
+      "upstream_id": "mistralai/Devstral-Small-2505",
+      "context_length": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 700000,
+      "output_token_price_per_m": 1160000,
+      "cached_input_token_price_per_m": 40000
+    },
+    {
+      "display_name": "mistralai/Devstral-Small-2507",
+      "title": "mistralai/Devstral-Small-2507",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "mistralai/devstral-small-2507",
+      "upstream_id": "mistralai/Devstral-Small-2507",
+      "context_length": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 700000,
+      "output_token_price_per_m": 1160000,
+      "cached_input_token_price_per_m": 40000
+    },
+    {
+      "display_name": "mistralai/Magistral-Small-2506",
+      "title": "mistralai/Magistral-Small-2506",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "mistralai/magistral-small-2506",
+      "upstream_id": "mistralai/Magistral-Small-2506",
+      "context_length": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 700000,
+      "output_token_price_per_m": 1160000,
+      "cached_input_token_price_per_m": 40000
+    },
+    {
+      "display_name": "mistralai/Magistral-Small-2507",
+      "title": "mistralai/Magistral-Small-2507",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "mistralai/magistral-small-2507",
+      "upstream_id": "mistralai/Magistral-Small-2507",
+      "context_length": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 700000,
+      "output_token_price_per_m": 1160000,
+      "cached_input_token_price_per_m": 40000
+    },
+    {
+      "display_name": "nvidia/Llama3-ChatQA-1.5-8B",
+      "title": "nvidia/Llama3-ChatQA-1.5-8B",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "nvidia/llama3-chatqa-1.5-8b",
+      "upstream_id": "nvidia/Llama3-ChatQA-1.5-8B",
+      "context_length": 8192,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 370000,
+      "output_token_price_per_m": 380000,
+      "cached_input_token_price_per_m": 74000
+    },
+    {
+      "display_name": "nvidia/OpenMath2-Llama3.1-8B",
+      "title": "nvidia/OpenMath2-Llama3.1-8B",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "nvidia/openmath2-llama3.1-8b",
+      "upstream_id": "nvidia/OpenMath2-Llama3.1-8B",
+      "context_length": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 200000,
+      "output_token_price_per_m": 320000,
+      "cached_input_token_price_per_m": 28000
+    },
+    {
+      "display_name": "sarvamai/sarvam-m",
+      "title": "sarvamai/sarvam-m",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "sarvamai/sarvam-m",
+      "upstream_id": "sarvamai/sarvam-m",
+      "context_length": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 700000,
+      "output_token_price_per_m": 1160000,
+      "cached_input_token_price_per_m": 40000
+    },
+    {
+      "display_name": "swiss-ai/Apertus-70B-Instruct-2509",
+      "title": "swiss-ai/Apertus-70B-Instruct-2509",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "swiss-ai/apertus-70b-instruct-2509",
+      "upstream_id": "swiss-ai/Apertus-70B-Instruct-2509",
+      "context_length": 32768,
+      "max_output_tokens": 32768,
+      "supported_features": [],
+      "routable": true,
+      "input_token_price_per_m": 875000,
+      "output_token_price_per_m": 2075000,
+      "cached_input_token_price_per_m": 175000
+    },
+    {
+      "display_name": "tokyotech-llm/Qwen3-Swallow-8B-RL-v0.2",
+      "title": "tokyotech-llm/Qwen3-Swallow-8B-RL-v0.2",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "tokyotech-llm/qwen3-swallow-8b-rl-v0.2",
+      "upstream_id": "tokyotech-llm/Qwen3-Swallow-8B-RL-v0.2",
+      "context_length": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 468000,
+      "output_token_price_per_m": 1820000
+    },
+    {
+      "display_name": "Unbabel/Tower-Plus-2B",
+      "title": "Unbabel/Tower-Plus-2B",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "unbabel/tower-plus-2b",
+      "upstream_id": "Unbabel/Tower-Plus-2B",
+      "context_length": 8192,
+      "supported_features": [],
+      "routable": true,
+      "input_token_price_per_m": 320000,
+      "output_token_price_per_m": 1600000,
+      "cached_input_token_price_per_m": 64000
+    },
+    {
+      "display_name": "Unbabel/Tower-Plus-72B",
+      "title": "Unbabel/Tower-Plus-72B",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "unbabel/tower-plus-72b",
+      "upstream_id": "Unbabel/Tower-Plus-72B",
+      "context_length": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 1480000,
+      "output_token_price_per_m": 1600000
     }
   ],
   "source": "https://api.featherless.ai/v1/models",
   "pricing_source": "https://featherless.ai/docs/request-pricing-and-credits",
-  "generated_at": "2026-12-16T13:06:05Z",
+  "generated_at": "2026-12-16T14:13:10Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 280
+  "model_count": 298
 }
