@@ -273,6 +273,7 @@ _DISPLAY_TO_OR_ID = {
     "Gemma 4 31B": "google/gemma-4-31b-it",
     "Gemma 3 27B": "google/gemma-3-27b-it",
     "Skyfall 36B v2 (FP8)": "thedrummer/skyfall-36b-v2",
+    "Skyfall 36B v2": "thedrummer/skyfall-36b-v2",
     "Cydonia 24B v4.1": "thedrummer/cydonia-24b-v4.1",
     "gpt-oss-120b": "openai/gpt-oss-120b",
     "gpt-oss-20b": "openai/gpt-oss-20b",
@@ -413,6 +414,10 @@ def fetch() -> ProviderPricingResult:
 
     or_ids_live: set[str] = set()
     for native_id in live_native:
+        # A retired FP8 alias alone cannot establish availability of the
+        # exact checkpoint in the manifest.
+        if native_id == "parasail-skyfall-36b-v2-fp8":
+            continue
         or_id = mapped_or_canonical_model_id(native_id, _NATIVE_TO_OR_ID)
         if or_id is None:
             continue
@@ -461,6 +466,18 @@ def fetch() -> ProviderPricingResult:
 # Metadata (context/modalities) mirrors the OR snapshot entries for
 # the same checkpoints served by other providers.
 _MANIFEST_ROW_TEMPLATES: dict[str, dict[str, Any]] = {
+    "thedrummer/skyfall-36b-v2": {
+        "id": "thedrummer/skyfall-36b-v2",
+        "upstream_id": "TheDrummer/Skyfall-36B-v2",
+        "display_name": "Skyfall 36B v2",
+        "title": "thedrummer/skyfall-36b-v2",
+        "context_length": 32_768,
+        "model_type": "chat",
+        "input_modalities": ["text"],
+        "output_modalities": ["text"],
+        "endpoints": ["chat/completions"],
+        "status": 1,
+    },
     DEEPSEEK_FLASH_1214: {
         "id": DEEPSEEK_FLASH_1214,
         "upstream_id": UPSTREAM_ID_MAP[DEEPSEEK_FLASH_1214],

@@ -68,8 +68,12 @@ def normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             and billing.get("price_version") == "ergo-abliterated-20261202-v1"
             and billing.get("billing_policy") == _OFFERING_POLICIES["self_hosted"]
         )
+        # The hosted service renamed its token meter. Keep the new version
+        # separate from self-hosted policies and validate the same three axes.
+        hosted_v1 = (offering == "hosted" and isinstance(billing, dict)
+                     and billing.get("billing_policy") == "lyber-hosted-usage-v1")
         if (not policy or not isinstance(billing, dict) or billing.get("currency") != "USDC"
-                or (billing.get("billing_policy") != policy and not conflicting)
+                or (billing.get("billing_policy") != policy and not hosted_v1 and not conflicting)
                 or not isinstance(billing.get("price_version"), str) or not billing["price_version"].strip()
                 or billing.keys() - (_RATES.keys() | {"currency", "billing_policy", "price_version", "reservation_preview_url"})):
             raise ValueError("lyber: unrecognized billing contract")
