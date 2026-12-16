@@ -21,8 +21,11 @@ by a different route.
 from __future__ import annotations
 
 import asyncio
+import sys
 import threading
+import time
 from contextlib import suppress
+from typing import Any
 
 import pytest
 from starlette.background import BackgroundTasks
@@ -33,8 +36,69 @@ from trusted_router.routes import public as public_routes
 HANG_GUARD_SECONDS = 120
 
 
+@pytest.fixture
+def waits_on_the_loop(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Who waited on the event loop's own thread, where every other request
+    waits with them, even if the wait had a limit. A future's result, an
+    event, a queue and a semaphore all wait on a Condition."""
+    found: list[str] = []
+
+    def on_the_loop() -> bool:
+        return asyncio._get_running_loop() is not None
+
+    condition_wait, join, sleep = threading.Condition.wait, threading.Thread.join, time.sleep
+
+    def watched_wait(self: threading.Condition, timeout: float | None = None) -> bool:
+        caller: Any = sys._getframe(1)
+        if caller.f_code is threading.Event.wait.__code__:
+            caller = caller.f_back
+        # A new thread says that it runs before start() returns.
+        if on_the_loop() and caller.f_code is not threading.Thread.start.__code__:
+            found.append(caller.f_code.co_name)
+        return condition_wait(self, timeout)
+
+    def watched_join(self: threading.Thread, timeout: float | None = None) -> None:
+        if on_the_loop():
+            found.append("Thread.join")
+        join(self, timeout)
+
+    def watched_sleep(seconds: float) -> None:
+        if on_the_loop():
+            found.append("time.sleep")
+        sleep(seconds)
+
+    monkeypatch.setattr(threading.Condition, "wait", watched_wait)
+    monkeypatch.setattr(threading.Thread, "join", watched_join)
+    monkeypatch.setattr(time, "sleep", watched_sleep)
+    return found
+
+
+def test_a_wait_on_the_loop_is_seen(waits_on_the_loop: list[str]) -> None:
+    """The fixture itself: each kind of wait is found on the loop's thread,
+    and none on another."""
+    from concurrent.futures import Future, ThreadPoolExecutor
+
+    def all_kinds() -> None:
+        with suppress(TimeoutError):
+            Future[None]().result(timeout=0)
+        threading.Event().wait(timeout=0)
+        thread = threading.Thread(target=lambda: None)
+        thread.start()
+        thread.join()
+        time.sleep(0)
+
+    async def scenario() -> None:
+        all_kinds()
+
+    with ThreadPoolExecutor(1) as pool:
+        pool.submit(all_kinds).result()
+    assert waits_on_the_loop == []
+    asyncio.run(scenario())
+    assert waits_on_the_loop == ["result", "all_kinds", "Thread.join", "time.sleep"]
+
+
 @pytest.mark.anyio
-async def test_slow_build_does_not_block_the_event_loop() -> None:
+async def test_slow_build_does_not_block_the_event_loop(waits_on_the_loop: list[str]) -> None:
     settings = Settings(environment="test")
     loop = asyncio.get_running_loop()
     entered = asyncio.Event()
@@ -78,10 +142,13 @@ async def test_slow_build_does_not_block_the_event_loop() -> None:
 
     assert response.status_code == 200
     assert response.body == b"payload"
+    assert waits_on_the_loop == []
 
 
 @pytest.mark.anyio
-async def test_concurrent_slow_builds_overlap_instead_of_serializing() -> None:
+async def test_concurrent_slow_builds_overlap_instead_of_serializing(
+    waits_on_the_loop: list[str],
+) -> None:
     """Two cold renders must run concurrently, not one-after-the-other.
 
     Serialization is what turned one slow ClickHouse query into a
@@ -116,3 +183,4 @@ async def test_concurrent_slow_builds_overlap_instead_of_serializing() -> None:
         both_running.abort()
 
     assert bodies == [b"payload", b"payload"]
+    assert waits_on_the_loop == []

@@ -108,9 +108,17 @@ def _client(
 def _patch_events(
     monkeypatch: pytest.MonkeyPatch,
     on_wait: Callable[[threading.Event, float | None], bool] | None = None,
+    joins: list[float | None] | None = None,
 ) -> list[threading.Event]:
-    """Intercept FrontDoorClient._call's done event without touching stdlib threading."""
+    """Intercept FrontDoorClient._call's done event, and any wait for its
+    worker to end, without touching stdlib threading."""
     events: list[threading.Event] = []
+
+    class _Worker(threading.Thread):
+        def join(self, timeout: float | None = None) -> None:
+            if joins is not None:
+                joins.append(timeout)
+            super().join(timeout)
 
     class _ControlledEvent(threading.Event):
         def wait(self, timeout: float | None = None) -> bool:
@@ -128,7 +136,7 @@ def _patch_events(
         SimpleNamespace(
             Event=make_event,
             Lock=threading.Lock,
-            Thread=threading.Thread,
+            Thread=_Worker,
             BoundedSemaphore=threading.BoundedSemaphore,
         ),
     )
@@ -554,6 +562,7 @@ def test_a_resend_the_budget_cuts_short_is_503_by_the_budget(monkeypatch: pytest
     clock = [0.0]
     second_entered, release = threading.Event(), threading.Event()
     waits: list[float | None] = []
+    joins: list[float | None] = []
 
     def advance(seconds: float) -> None:
         clock[0] += seconds
@@ -571,12 +580,13 @@ def test_a_resend_the_budget_cuts_short_is_503_by_the_budget(monkeypatch: pytest
             return threading.Event.wait(event, HANG_GUARD_SECONDS)
         assert second_entered.wait(HANG_GUARD_SECONDS)
         if timeout is not None and timeout < 0.7:
+            advance(timeout)
             return False
         advance(0.7)
         release.set()
         return threading.Event.wait(event, HANG_GUARD_SECONDS)
 
-    events = _patch_events(monkeypatch, wait)
+    events = _patch_events(monkeypatch, wait, joins)
     door = _Door(RETRY, ACCEPT, on_call=on_call)
     _use(monkeypatch, _client(door, timeout=1.0, clock=lambda: clock[0], sleep=advance))
     try:
@@ -585,7 +595,9 @@ def test_a_resend_the_budget_cuts_short_is_503_by_the_budget(monkeypatch: pytest
         assert raised.value.status_code == 503
         assert not release.is_set()
         assert len(door.seen) == 2
-        assert waits == [pytest.approx(1.0), pytest.approx(0.3)]
+        # Two waits, and the answer at the budget's end: nothing else took time.
+        assert waits == [pytest.approx(1.0), pytest.approx(0.3)] and joins == []
+        assert clock[0] == pytest.approx(1.0)
     finally:
         release.set()
         for event in events:
@@ -830,7 +842,12 @@ def test_a_basis_that_cannot_be_built_after_the_row_committed_is_503(monkeypatch
 def test_a_front_door_slower_than_the_budget_is_503(monkeypatch: pytest.MonkeyPatch) -> None:
     _db, private, boot = _store(leased=True)
     entered, release = threading.Event(), threading.Event()
+    clock = [0.0]
     waits: list[float | None] = []
+    joins: list[float | None] = []
+
+    def advance(seconds: float) -> None:
+        clock[0] += seconds
 
     def block(_n: int, _req: httpx.Request) -> None:
         entered.set()
@@ -840,19 +857,21 @@ def test_a_front_door_slower_than_the_budget_is_503(monkeypatch: pytest.MonkeyPa
         waits.append(timeout)
         assert entered.wait(HANG_GUARD_SECONDS)
         if timeout is not None and timeout < 0.5:
+            advance(timeout)
             return False
         release.set()
         return threading.Event.wait(event, HANG_GUARD_SECONDS)
 
-    events = _patch_events(monkeypatch, expire)
+    events = _patch_events(monkeypatch, expire, joins)
     door = _Door(ACCEPT, on_call=block)
-    _use(monkeypatch, _client(door, timeout=0.05))
+    _use(monkeypatch, _client(door, timeout=0.05, clock=lambda: clock[0], sleep=advance))
     try:
         with pytest.raises(HTTPException) as raised:
             _beat(private, boot, _raw())
         assert raised.value.status_code == 503
         assert not release.is_set()
-        assert waits == [pytest.approx(0.05)]
+        assert waits == [pytest.approx(0.05)] and joins == []
+        assert clock[0] == pytest.approx(0.05)
     finally:
         release.set()
         for event in events:

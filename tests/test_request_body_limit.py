@@ -5,7 +5,6 @@ import datetime as dt
 import json
 import socket
 import threading
-import time
 from collections.abc import Awaitable, Callable, Iterable, Iterator
 from contextlib import contextmanager
 from typing import Any, Literal
@@ -20,6 +19,7 @@ from trusted_router import storage_rate_limits
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.request_body_limit import (
+    _DISCARD_IDLE_SECONDS,
     RequestBodyLimitMiddleware,
     UnreadRequestBodyCloseMiddleware,
     _InFlightBodyBudget,
@@ -277,7 +277,7 @@ def test_total_body_read_deadline_rejects_a_drip_before_route_response(
         sent: list[Message] = []
 
         async def receive() -> Message:
-            await advance(10.0)
+            await advance(0.1)
             return {"type": "http.request", "body": b"x", "more_body": False}
 
         async def send(message: Message) -> None:
@@ -294,7 +294,7 @@ def test_total_body_read_deadline_rejects_a_drip_before_route_response(
                 max_bytes=8,
                 max_in_flight_bytes=8,
                 max_concurrent_bodies=1,
-                read_timeout_seconds=10.0,
+                read_timeout_seconds=0.1,
             ),
             discard_idle_seconds=HANG_GUARD_SECONDS,
             max_discard_seconds=HANG_GUARD_SECONDS,
@@ -316,7 +316,7 @@ def test_server_work_before_the_first_read_does_not_spend_the_upload_deadline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The whole body is already available. A route that is slow before it
-    # reads (here 20 s of fake time against a 10 s upload budget) must not turn
+    # reads (here 0.2 s of fake time against a 0.1 s upload budget) must not turn
     # that into a 408 that blames the upload.
     async def scenario() -> tuple[list[Message], list[bytes]]:
         advance = _fake_loop_clock(monkeypatch)
@@ -331,7 +331,7 @@ def test_server_work_before_the_first_read_does_not_spend_the_upload_deadline(
             sent.append(message)
 
         async def app(_scope: Scope, app_receive: Receive, app_send: Send) -> None:
-            await advance(20.0)
+            await advance(0.2)
             message = await app_receive()
             delivered.append(message.get("body", b""))
             await app_send({"type": "http.response.start", "status": 200, "headers": []})
@@ -342,7 +342,7 @@ def test_server_work_before_the_first_read_does_not_spend_the_upload_deadline(
             max_bytes=8,
             max_in_flight_bytes=8,
             max_concurrent_bodies=1,
-            read_timeout_seconds=10.0,
+            read_timeout_seconds=0.1,
         )
         await middleware(_scope([(b"content-length", b"1")]), receive, send)
         return sent, delivered
@@ -355,7 +355,7 @@ def test_server_work_before_the_first_read_does_not_spend_the_upload_deadline(
 def test_upload_deadline_is_total_across_reads_from_the_first(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Each chunk arrives well within the budget (3 s of 10 s), but together
+    # Each chunk arrives well within the budget (0.03 s of 0.1 s), but together
     # they do not. The clock starts at the first read and never restarts.
     async def scenario() -> tuple[list[Message], list[bytes]]:
         advance = _fake_loop_clock(monkeypatch)
@@ -363,7 +363,7 @@ def test_upload_deadline_is_total_across_reads_from_the_first(
         pending = [b"a", b"b", b"c", b"d", b"e", b"f", b"g", b"h"]
 
         async def receive() -> Message:
-            await advance(3.0)
+            await advance(0.03)
             body = pending.pop(0)
             return {"type": "http.request", "body": body, "more_body": bool(pending)}
 
@@ -383,7 +383,7 @@ def test_upload_deadline_is_total_across_reads_from_the_first(
             max_bytes=8,
             max_in_flight_bytes=8,
             max_concurrent_bodies=1,
-            read_timeout_seconds=10.0,
+            read_timeout_seconds=0.1,
         )
         await middleware(_scope([(b"transfer-encoding", b"chunked")]), receive, send)
         return sent, pending
@@ -895,8 +895,11 @@ def test_known_framed_get_body_still_reserves_before_receive(
     assert get_source_reads == 0
 
 
-def test_unread_safe_method_body_does_not_reserve_upload_capacity() -> None:
+def test_unread_safe_method_body_does_not_reserve_upload_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     async def scenario() -> tuple[int, int]:
+        advance = _fake_loop_clock(monkeypatch)
         get_started = asyncio.Event()
         release_get = asyncio.Event()
         get_messages: list[Message] = []
@@ -922,6 +925,8 @@ def test_unread_safe_method_body_does_not_reserve_upload_capacity() -> None:
         )
 
         async def unread_get_receive() -> Message:
+            # Never sent: the wrapper stops waiting for it after its second.
+            await advance(_DISCARD_IDLE_SECONDS)
             await asyncio.Future()
             raise AssertionError("unreachable")
 
@@ -1130,12 +1135,24 @@ def _serve(app: Any, http: Literal["h11", "httptools"]) -> Iterator[int]:
         server = uvicorn.Server(
             uvicorn.Config(app, http=http, lifespan="off", log_config=None, access_log=False)
         )
-        thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]})
+        started_or_over = threading.Event()
+        startup = server.startup
+
+        async def signalled_startup(sockets: list[socket.socket] | None = None) -> None:
+            await startup(sockets=sockets)
+            started_or_over.set()
+
+        def run() -> None:
+            try:
+                server.run(sockets=[listener])
+            finally:
+                started_or_over.set()
+
+        server.startup = signalled_startup  # type: ignore[method-assign]
+        thread = threading.Thread(target=run)
         thread.start()
         try:
-            deadline = time.monotonic() + HANG_GUARD_SECONDS
-            while not server.started and thread.is_alive() and time.monotonic() < deadline:
-                time.sleep(0.01)
+            assert started_or_over.wait(HANG_GUARD_SECONDS)
             assert server.started
             yield listener.getsockname()[1]
         finally:
