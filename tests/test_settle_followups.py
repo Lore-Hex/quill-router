@@ -910,6 +910,18 @@ def test_only_a_settle_accepted_or_charged_is_noted(
     assert clocked.follow_ups.pending() == int(noted)
 
 
+def test_note_followups_ignores_non_settlement_response_without_warning(
+    env: Any, clocked: SimpleNamespace, caplog: Any,
+) -> None:
+    body, _auth, _key_row = prepare(env)
+    value = handler.parse(json.dumps(body).encode())
+    claims = handler.verify(value, env[2], "settle", NOW)
+    with caplog.at_level(logging.WARNING, logger=handler.logger.name):
+        handler.note_followups(handler.sync_required("disabled"), {"claims": claims, "value": value})
+    assert clocked.follow_ups.pending() == 0
+    assert "async settle follow-up note failed" not in caplog.text
+
+
 def test_an_async_refund_is_not_noted(env: Any, clocked: SimpleNamespace) -> None:
     body, _auth, _key_row = prepare(env, kind="refund")
     result = call(env, body)

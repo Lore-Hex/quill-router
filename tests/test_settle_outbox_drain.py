@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from google.api_core.exceptions import DeadlineExceeded, InvalidArgument
+from google.api_core.exceptions import DeadlineExceeded, FailedPrecondition, InvalidArgument
 
 from tests.fakes.spanner import (
     FakeAborted,
@@ -34,6 +34,7 @@ from trusted_router.services.auto_refill import AutoRefillOutcome
 from trusted_router.services.auto_refill_outbox_drain import AutoRefillDrainPass
 from trusted_router.services.settle_outbox_apply import ApplyOutcome
 from trusted_router.storage import InMemoryStore, configure_store
+from trusted_router.storage_errors import StoreUnavailable
 from trusted_router.storage_gcp_authorize import (
     AuthorizeOutcome,
     ReapPassResult,
@@ -2528,6 +2529,119 @@ def test_activity_pending_malformed_or_naive_since_still_parks(
     assert not [record for record in caplog.records if record.levelno == logging.ERROR]
 
 
+def test_activity_pending_sync_retry_naive_since_restamps_and_parks(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A synchronous handler retry whose stored activity-repair since drops its timezone restamps and parks."""
+    from tests.terminal_corpus import _async_v1_test_helpers, async_v1, async_v1_answers
+    from trusted_router.services import async_settle_handler as handler
+    from trusted_router.storage_errors import StoreUnavailable
+    from trusted_router.storage_gcp_operational_analytics_outbox import (
+        SpannerOperationalAnalyticsOutbox,
+    )
+
+    case = async_v1.build_case(
+        raw_usage={"input_tokens": 100, "output_tokens": 50},
+        observed={},
+        fixture="outbox",
+        tag="focused:naive_activity_since",
+    )
+    raw = case.wire_bytes()
+    rt, stg = case.handler_runtime(), case.handler_settings()
+    store, db, _ = _async_v1_test_helpers.seed_open_reservation_for_case(case, runtime=rt, settings=stg)
+
+    with async_v1_answers._swap_store(store):
+        r_acc, e_acc = async_v1_answers._setup_invoke(raw, runtime=rt, settings=stg, now=async_v1.NOW)
+    assert e_acc is None and r_acc is not None and r_acc.status_code == 202
+
+    with (
+        async_v1_answers._swap_store(store),
+        async_v1_answers._pinned_wall_time(async_v1.NOW),
+        async_v1_answers._observe_followups(),
+    ):
+        ob = handler.spanner_settle_outbox()
+        persisted = ob.get(async_v1.AUTH_ID, "settle")
+        assert persisted is not None and persisted.status == "pending"
+        assert drain_mod.apply_frozen_settle(persisted) == ApplyOutcome.SETTLED_NOW
+
+    def _unavailable(*_args: Any, **_kwargs: Any) -> Any:
+        raise StoreUnavailable("activity repair unavailable")
+
+    monkeypatch.setattr(SpannerOperationalAnalyticsOutbox, "enqueue_activity_tx", _unavailable)
+    with async_v1_answers._swap_store(store):
+        r_first, e_first = async_v1_answers._setup_invoke(
+            raw, runtime=rt, settings=stg, synchronous=True, now=async_v1.NOW,
+        )
+    assert e_first is None and r_first is not None and r_first.status_code == 200
+    row = db.settle_outbox[(async_v1.AUTH_ID, "settle")]
+    assert row["last_error"] == f"{drain_mod._ACTIVITY_PARK_NOTE} since=2026-10-06T00:00:01Z"
+    assert row["next_attempt_at"] == "2026-10-06T00:01:01Z"
+    row["last_error"] = f"{drain_mod._ACTIVITY_PARK_NOTE} since=2026-10-06T00:00:01"
+
+    target_now = async_v1.NOW + 6 * 60 * 60
+    with (
+        async_v1_answers._swap_store(store),
+        async_v1_answers._pinned_wall_time(target_now),
+        async_v1_answers._observe_followups(),
+        caplog.at_level(logging.WARNING, logger=drain_mod.__name__),
+    ):
+        resp = handler.handle(
+            raw, kind="settle", runtime=rt, settings=stg,
+            started=handler.time.monotonic(), synchronous=True,
+        )
+
+    assert resp.status_code == 200
+    after = db.settle_outbox[(async_v1.AUTH_ID, "settle")]
+    assert after["status"] == "pending"
+    assert after["attempts"] == 0
+    assert after["last_error"] == f"{drain_mod._ACTIVITY_PARK_NOTE} since=2026-10-06T06:00:01Z"
+    assert after["next_attempt_at"] == "2026-10-06T06:01:01Z"
+    assert any(
+        f"authorization_id={async_v1.AUTH_ID}" in record.getMessage()
+        and "malformed since" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_activity_pending_equal_instant_plus_offset_since_is_preserved(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from tests.terminal_corpus import async_v1_answers
+    from trusted_router import storage_gcp_settle_outbox
+
+    store, db = fake_store
+    auth = _bare_authorization("gwa-activity-equal-offset")
+    ob = _outbox(store)
+    ob.enqueue(_row(auth))
+    pinned_now = dt.datetime(2026, 10, 6, 0, 0, 1, tzinfo=dt.UTC)
+    row = db.settle_outbox[(auth.id, "settle")]
+    row["created_at"] = "2026-10-06T00:00:01Z"
+    row["next_attempt_at"] = "2026-10-06T00:00:01Z"
+    row["last_error"] = f"{drain_mod._ACTIVITY_PARK_NOTE} since=2026-10-06T00:00:01+00:00"
+    monkeypatch.setattr(drain_mod, "dt", async_v1_answers._pinned_dt_module(pinned_now))
+    monkeypatch.setattr(storage_gcp_settle_outbox, "_iso_now", lambda: "2026-10-06T00:00:01Z")
+    monkeypatch.setattr(drain_mod, "apply_frozen_settle", lambda _r: ApplyOutcome.ACTIVITY_PENDING)
+
+    with caplog.at_level(logging.WARNING, logger=drain_mod.__name__):
+        result = drain_mod.drain_settle_outbox(10)
+
+    assert result["outcomes"] == {ApplyOutcome.ACTIVITY_PENDING: 1}
+    pending = ob.get(auth.id, "settle")
+    assert pending is not None and pending.status == "pending"
+    assert pending.last_error == f"{drain_mod._ACTIVITY_PARK_NOTE} since=2026-10-06T00:00:01+00:00"
+    assert not any("future since" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize("raw_body", ["[1,2]", "123", '"abc"', "true", "null"])
+def test_request_id_returns_none_for_non_object_json_body(raw_body: str) -> None:
+    auth = _bare_authorization("gwa-reqid-non-object")
+    row = _row(auth, settle_body=raw_body)
+    assert drain_mod._request_id(row) is None
+
+
 def test_activity_pending_future_since_is_clamped(
     fake_store: tuple[Any, Any],
     monkeypatch: pytest.MonkeyPatch,
@@ -3012,6 +3126,76 @@ def test_leased_refund_intent_reports_a_charge_only_when_the_winner_charged(
     assert outcome == expected
 
 
+def test_leased_apply_concurrent_finalizer_raises_failed_precondition(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On the installed SpannerStore, a losing leased finalizer carrying a stale
+    unsettled authorization snapshot raises FailedPrecondition from the
+    settled=false one-row update rather than returning None (so _apply_leased's
+    None branch is not reached by this race)."""
+    from trusted_router.services import fastpath_settle
+
+    store, db = fake_store
+    store.request_record_write_mode = "typed"
+    ws = "ws-drain-leased-race"
+    _seed_credit(store, ws)
+    key = _make_key(store, ws)
+    outcome, auth = store.authorize_gateway_typed(
+        workspace_id=ws,
+        key_hash=key.hash,
+        authorization_id="auth-leased-race",
+        estimate=ESTIMATE,
+        has_credit_candidate=True,
+        reservation_usage_type="Credits",
+        model_id=MODEL_ID,
+        provider=PROVIDER,
+        requested_model_id=MODEL_ID,
+        candidate_model_ids=[MODEL_ID],
+        region="us",
+        endpoint_id=ENDPOINT_ID,
+        candidate_endpoint_ids=[ENDPOINT_ID],
+        idempotency_key=None,
+        idempotency_fingerprint=None,
+        expires_at="2099-01-01T00:00:00Z",
+        fastpath_envelope="sealed-race",
+        fastpath_end_of_life="2099-01-01T00:00:00Z",
+    )
+    assert outcome == AuthorizeOutcome.ACCEPTED and auth is not None
+    stale_snapshot = store.get_gateway_authorization(auth.id)
+    assert stale_snapshot is not None and stale_snapshot.settled is False
+
+    winner = store.typed_finalize_leased_result(
+        auth.id,
+        success=False,
+        actual_microdollars=0,
+        selected_usage_type=UsageType.CREDITS,
+        authorization_snapshot=stale_snapshot,
+        mark_intent=None,
+    )
+    assert winner is not None and winner[0].finalized is True
+    assert stale_snapshot.settled is False
+    stored = store.get_gateway_authorization(auth.id)
+    assert stored is not None and stored.settled is True
+
+    decision = fastpath_settle.Decision(success=False, charge=0, generation=None, closed=True)
+    monkeypatch.setattr(fastpath_settle, "forward_terminal", lambda *_args, **_kwargs: decision)
+    row = SettleOutboxRow(
+        authorization_id=auth.id,
+        intent_kind="refund",
+        settle_origin="typed",
+        actual_cost_micro=0,
+        selected_usage_type="Credits",
+        async_version=1,
+    )
+    with pytest.raises(FailedPrecondition, match="Unexpected batch DML row counts"):
+        apply_mod._apply_leased(
+            row, stale_snapshot, store, success=False, usage_type=UsageType.CREDITS, generation=None,
+        )
+    assert auth.credit_reservation_id is not None
+    assert db.reservations[auth.credit_reservation_id]["settled"] is True
+
+
 def test_charged_settle_with_no_generation_dead_letters_as_invalid_row(
     fake_store: tuple[Any, Any],
     monkeypatch: pytest.MonkeyPatch,
@@ -3230,6 +3414,48 @@ def test_drain_resolves_recovery_outcomes_and_warning_gates(
         "ALERT settle outbox reservation missing authorization_id=gwa-missing" in msg
         for msg in messages
     )
+
+
+def test_legacy_resolve_marks_done_before_failing_sibling_lookup(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, _db = fake_store
+    ob = _outbox(store)
+    auth = _bare_authorization("gwa-legacy-order")
+    ob.enqueue(_row(auth, origin="legacy"))
+    persisted = ob.get(auth.id, "settle")
+    assert persisted is not None and persisted.status == "pending"
+    assert ob._claim_one(persisted, owner="drain-worker", lease_until="2099-01-01T00:00:00Z") is True
+    claimed = replace(persisted, lease_owner="drain-worker", leased_until="2099-01-01T00:00:00Z")
+
+    events: list[str] = []
+    orig_mark = SpannerSettleOutbox.mark
+    orig_get = SpannerSettleOutbox.get
+
+    def tracking_mark(
+        self: SpannerSettleOutbox, authorization_id: str, intent_kind: str, **kwargs: Any,
+    ) -> str | None:
+        events.append(f"mark:{intent_kind}:done={kwargs.get('done')}")
+        return orig_mark(self, authorization_id, intent_kind, **kwargs)
+
+    def failing_refund_get(
+        self: SpannerSettleOutbox, authorization_id: str, intent_kind: str,
+    ) -> SettleOutboxRow | None:
+        if authorization_id == auth.id and intent_kind == "refund":
+            events.append("get:refund")
+            raise StoreUnavailable("sibling lookup unavailable")
+        return orig_get(self, authorization_id, intent_kind)
+
+    monkeypatch.setattr(SpannerSettleOutbox, "mark", tracking_mark)
+    monkeypatch.setattr(SpannerSettleOutbox, "get", failing_refund_get)
+
+    with pytest.raises(StoreUnavailable, match="sibling lookup unavailable"):
+        drain_mod._resolve_row(ob, claimed, ApplyOutcome.ALREADY_SETTLED_LEGACY, error_note=None)
+
+    assert events == ["mark:settle:done=True", "get:refund"]
+    after = orig_get(ob, auth.id, "settle")
+    assert after is not None and after.status == "done" and after.settle_body is None
 
 
 def test_drain_resolve_errors_do_not_abort_later_rows(

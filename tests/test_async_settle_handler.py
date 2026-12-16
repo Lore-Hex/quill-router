@@ -1602,18 +1602,26 @@ def test_expired_handoff_attempts_one_rollback(monkeypatch):
     assert not io._STRICT_RPC_DEADLINE.get()
 
 
-@pytest.mark.parametrize('elapsed', [.499, .501])
+@pytest.mark.parametrize('elapsed', [.499, .5, .501])
 def test_commit_handoff_boundary(env, monkeypatch, elapsed):
     body, auth, _ = prepare(env)
     clock = [10.0]
     monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
     run = env[1].run_in_transaction
+    real_enqueue = handler.enqueue
+    enqueue_calls = 0
+
+    def counted_enqueue(*args, **kwargs):
+        nonlocal enqueue_calls
+        enqueue_calls += 1
+        return real_enqueue(*args, **kwargs)
 
     def commit(*args, **kwargs):
         result = run(*args, **kwargs)
         clock[0] = 10 + elapsed
         return result
 
+    monkeypatch.setattr(handler, 'enqueue', counted_enqueue)
     monkeypatch.setattr(env[1], 'run_in_transaction', commit)
     if elapsed < .5:
         assert call(env, body).status_code == 202
@@ -1621,6 +1629,7 @@ def test_commit_handoff_boundary(env, monkeypatch, elapsed):
         with pytest.raises(HTTPException) as exc:
             call(env, body)
         assert exc.value.status_code == 503
+    assert enqueue_calls == 1
     assert list(env[1].settle_outbox) == [(auth.id, 'settle')]
 
 
@@ -2715,3 +2724,23 @@ def test_partial_pins_follow_advancing_clock(env, monkeypatch, pinned_name):
     assert storage_gcp_async_settle.time is before[1]
     assert storage_gcp_io.time is before[2]
     assert timing.monotonic is before[3]
+
+
+def test_sync_retry_marks_non_object_settle_body_dead_and_retains_body(env):
+    body, auth, _ = prepare(env)
+    assert call(env, body).status_code == 202
+    env[1].settle_outbox[(auth.id, 'settle')]['settle_body'] = '[]'
+
+    with pytest.raises(HTTPException) as exc:
+        call(env, body, synchronous=True)
+
+    assert exc.value.status_code == 503
+    assert exc.value.headers == {'Retry-After': '1'}
+    after = env[1].settle_outbox[(auth.id, 'settle')]
+    assert after['status'] == 'dead'
+    assert after['last_error'] == 'invalid_row'
+    assert after['attempts'] == 1
+    assert after['settle_body'] == '[]'
+    assert after['next_attempt_at'] is None
+    assert env[1].reservations[auth.credit_reservation_id]['settled'] is False
+    assert env[1].gateway_authorizations[auth.id]['settled'] is False
