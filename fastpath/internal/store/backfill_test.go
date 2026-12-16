@@ -984,7 +984,7 @@ func TestBackfillLeaseIDsSameTransactionForRetiredLeaseAndIndexUsed(t *testing.T
 	var commitEvs []commitEvent
 	var roBegins []*spannerpb.TransactionOptions_ReadOnly
 	note := func(ictx context.Context, m any) {
-		bounded := ictx.Value(timeoutKey{}) == DefaultTxnTimeout && ictx.Value(callersKey{}) != nil
+		bounded := underDefaultTxnTimeout(ictx)
 		mu.Lock()
 		defer mu.Unlock()
 		switch r := m.(type) {

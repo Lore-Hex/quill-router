@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -52,46 +53,103 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// timeoutKey is where a context from withTimeout keeps the time it was asked
-// for, so a fault can tell which bound the call it sees is under.
-type timeoutKey struct{}
+// boundsKey is where a context from withTimeout keeps the time it was asked
+// for, after those of the contexts it is under.
+type boundsKey struct{}
+
+// boundsOf is every time withTimeout was asked for on the way to a call's
+// context, outermost first, so a fault can tell which bounds its call is under.
+func boundsOf(ctx context.Context) []time.Duration {
+	bounds, _ := ctx.Value(boundsKey{}).([]time.Duration)
+	return bounds
+}
+
+func withBound(ctx context.Context, d time.Duration) context.Context {
+	return context.WithValue(ctx, boundsKey{}, append(slices.Clone(boundsOf(ctx)), d))
+}
 
 // callersKey marks a context a test passes in, so a fault can tell that a
 // call is under it.
 type callersKey struct{}
 
+// farOff is added to every bound no test ends, which a passing test never reaches.
+const farOff = time.Hour
+
 func neverEnds(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
-	return context.WithCancel(context.WithValue(ctx, timeoutKey{}, d))
+	return context.WithTimeout(withBound(ctx, d), d+farOff)
 }
 
-// manualDeadline is a withTimeout context the test ends itself.
+// underDefaultTxnTimeout is whether a call ends by DefaultTxnTimeout and no
+// other bound, on the context its test passed in. The context's deadline is
+// asked for too: one freed of its deadline keeps its values.
+func underDefaultTxnTimeout(ctx context.Context) bool {
+	at, bounded := ctx.Deadline()
+	return bounded && time.Until(at) > DefaultTxnTimeout && ctx.Value(callersKey{}) != nil &&
+		slices.Equal(boundsOf(ctx), []time.Duration{DefaultTxnTimeout})
+}
+
+// manualDeadline is a time that comes when the test ends it.
 type manualDeadline struct {
-	context.Context
+	// at is when a context under it says it ends.
+	at   time.Time
 	once sync.Once
 	done chan struct{}
 }
 
 func newDeadline() *manualDeadline {
-	return &manualDeadline{Context: context.Background(), done: make(chan struct{})}
+	return &manualDeadline{at: time.Now().Add(farOff), done: make(chan struct{})}
 }
 
-func (d *manualDeadline) end()                  { d.once.Do(func() { close(d.done) }) }
-func (d *manualDeadline) Done() <-chan struct{} { return d.done }
-
-func (d *manualDeadline) Err() error {
-	select {
-	case <-d.done:
-		return context.DeadlineExceeded
-	default:
-		return nil
-	}
-}
+func (d *manualDeadline) end() { d.once.Do(func() { close(d.done) }) }
 
 // expire ends the deadline a call is under, and answers as the call does then.
 func (d *manualDeadline) expire(ctx context.Context) error {
 	d.end()
 	<-ctx.Done()
 	return status.FromContextError(ctx.Err()).Err()
+}
+
+// manualContext is a withTimeout context whose time is a manualDeadline: it
+// ends with that, with the context it is under, or when it is cancelled.
+type manualContext struct {
+	context.Context
+	at   time.Time
+	once sync.Once
+	done chan struct{}
+	err  error // Set before done is closed.
+}
+
+func (d *manualDeadline) under(ctx context.Context) (context.Context, context.CancelFunc) {
+	c := &manualContext{Context: ctx, at: d.at, done: make(chan struct{})}
+	go func() {
+		select {
+		case <-d.done:
+			c.finish(context.DeadlineExceeded)
+		case <-ctx.Done():
+			c.finish(ctx.Err())
+		case <-c.done:
+		}
+	}()
+	return c, func() { c.finish(context.Canceled) }
+}
+
+func (c *manualContext) finish(err error) {
+	c.once.Do(func() {
+		c.err = err
+		close(c.done)
+	})
+}
+
+func (c *manualContext) Deadline() (time.Time, bool) { return c.at, true }
+func (c *manualContext) Done() <-chan struct{}       { return c.done }
+
+func (c *manualContext) Err() error {
+	select {
+	case <-c.done:
+		return c.err
+	default:
+		return nil
+	}
 }
 
 // deadlinesAre gives the test's withTimeout contexts their deadlines, by the
@@ -102,7 +160,7 @@ func deadlinesAre(t *testing.T, by map[time.Duration]*manualDeadline) {
 	t.Cleanup(func() { withTimeout = before })
 	withTimeout = func(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
 		if deadline := by[d]; deadline != nil {
-			return context.WithValue(deadline, timeoutKey{}, d), func() {}
+			return deadline.under(withBound(ctx, d))
 		}
 		return neverEnds(ctx, d)
 	}

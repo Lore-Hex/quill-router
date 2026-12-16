@@ -255,6 +255,13 @@ var leasedBegun = func() {}
 // itself.
 var withTimeout = context.WithTimeout
 
+// ended is whether a bound has come, by the clock: its context learns of it
+// a moment after.
+func ended(ctx context.Context) bool {
+	at, bounded := ctx.Deadline()
+	return ctx.Err() != nil || bounded && !time.Now().Before(at)
+}
+
 // errAbandoned is the callback's refusal once its insert has ended without
 // it: the transaction it would have committed was answered Failed.
 var errAbandoned = errors.New("store: the insert ended before its transaction began")
@@ -365,7 +372,7 @@ func (s *Store) InsertLeasedAuthorization(ctx context.Context, a gwauth.Authoriz
 				}, spanner.TransactionOptions{TransactionTag: LeasedEdgeTag})
 			// Retried once, only while nothing was sent and the deadline has
 			// not come: never a take for an insert already answered.
-			if err == nil || runs.Load() > 0 || state.Load() == txAbandoned || deadline.Err() != nil {
+			if err == nil || runs.Load() > 0 || state.Load() == txAbandoned || ended(deadline) {
 				break
 			}
 		}

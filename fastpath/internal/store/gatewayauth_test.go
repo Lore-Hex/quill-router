@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -959,7 +960,7 @@ func TestEachRefusedCommitsOutcome(t *testing.T) {
 
 // TestNoSessionIsFailedAndRetriedOnce: before the callback runs nothing can
 // have been sent, so any error is Failed, after one retry within the
-// deadline; and a client that waits for a session past the deadline does
+// deadline, by the clock; and a client that waits for a session past the deadline does
 // not hold the insert past it.
 func TestNoSessionIsFailedAndRetriedOnce(t *testing.T) {
 	for _, tc := range []struct {
@@ -968,19 +969,28 @@ func TestNoSessionIsFailedAndRetriedOnce(t *testing.T) {
 		refused int
 		// expired: the deadline comes while the insert waits for a session.
 		expired bool
-		want    InsertOutcome
+		// past: the deadline has come by the clock, and its context is yet
+		// to learn of it.
+		past bool
+		want InsertOutcome
 	}{
 		// Refused when the client opens (it makes its session then, and
 		// again at its first transaction) and at the first attempt: the
 		// retry takes a session and inserts.
-		{"refused once", codes.PermissionDenied, 2, false, Inserted},
+		{"refused once", codes.PermissionDenied, 2, false, false, Inserted},
+		// The same with the deadline past at the first attempt's refusal:
+		// no retry, which would insert.
+		{"refused once, past the deadline", codes.PermissionDenied, 2, false, true, Failed},
 		// Refused always: Failed at once, after the retry.
-		{"refused always", codes.PermissionDenied, 1 << 30, false, Failed},
+		{"refused always", codes.PermissionDenied, 1 << 30, false, false, Failed},
 		// Unavailable always: the client retries the session for 30 s
 		// without the deadline; the insert ends at its deadline, Failed.
-		{"unavailable always", codes.Unavailable, 1 << 30, true, Failed},
+		{"unavailable always", codes.Unavailable, 1 << 30, true, false, Failed},
 	} {
 		deadline := newDeadline()
+		if tc.past {
+			deadline.at = time.Now()
+		}
 		deadlinesAre(t, map[time.Duration]*manualDeadline{InsertDeadline: deadline})
 		var answered atomic.Bool
 		s, c := openFaultStore(t, func(ctx context.Context, method string, call int, invoke func() error) error {
@@ -989,11 +999,17 @@ func TestNoSessionIsFailedAndRetriedOnce(t *testing.T) {
 			}
 			return invoke()
 		})
-		if tc.expired {
-			go deadline.endOnTake(c)
-		}
 		a, r := leasedRows("")
-		out, _ := s.InsertLeasedAuthorization(context.Background(), a, r)
+		insert := func() InsertOutcome {
+			out, _ := s.InsertLeasedAuthorization(context.Background(), a, r)
+			return out
+		}
+		var out InsertOutcome
+		if tc.expired {
+			out = deadline.endOnTake(c, insert)
+		} else {
+			out = insert()
+		}
 		answered.Store(true)
 		s.WaitLeasedInserts()
 		c.Close()
@@ -1064,8 +1080,9 @@ func TestTheInsertOutlivesTheRequest(t *testing.T) {
 func TestTheDeadlinesAreTheInsertsOwn(t *testing.T) {
 	ctx := context.Background()
 	// insert runs one insert under two deadlines of its own, with its calls
-	// going through f, and waits for its transaction to end.
-	type calls struct{ commits, reads atomic.Int32 }
+	// going through f, and waits for its transaction to end. A read after a
+	// commit is a read-back, which is under its own deadline and no other.
+	type calls struct{ commits, leaseStalls, readBackStalls atomic.Int32 }
 	insert := func(t *testing.T, a gwauth.AuthorizationRow, r gwauth.ReservationRow,
 		f func(c *calls, insert, readBack *manualDeadline) fault) (InsertOutcome, *calls) {
 		t.Helper()
@@ -1077,7 +1094,9 @@ func TestTheDeadlinesAreTheInsertsOwn(t *testing.T) {
 			case commitMethod:
 				c.commits.Add(1)
 			case streamingReadMethod:
-				c.reads.Add(1)
+				if bounds := boundsOf(ctx); c.commits.Load() > 0 && !slices.Equal(bounds, []time.Duration{ReadBackDeadline}) {
+					t.Errorf("the read-back is bounded by %v, not by its own deadline alone", bounds)
+				}
 			}
 			return act(ctx, method, call, invoke)
 		})
@@ -1094,14 +1113,14 @@ func TestTheDeadlinesAreTheInsertsOwn(t *testing.T) {
 				case method == commitMethod:
 					return insert.expire(ctx)
 				case method == streamingReadMethod && c.commits.Load() > 0:
+					c.readBackStalls.Add(1)
 					return readBack.expire(ctx)
 				}
 				return invoke()
 			}
 		})
-		// One read of the lease and one read-back.
-		if out != Unknown || c.commits.Load() != 1 || c.reads.Load() != 2 {
-			t.Errorf("%v, commits=%d reads=%d", out, c.commits.Load(), c.reads.Load())
+		if out != Unknown || c.commits.Load() != 1 || c.readBackStalls.Load() != 1 {
+			t.Errorf("%v, commits=%d read-backs=%d", out, c.commits.Load(), c.readBackStalls.Load())
 		}
 		if landed(t, a) {
 			t.Error("the held commit applied")
@@ -1111,15 +1130,15 @@ func TestTheDeadlinesAreTheInsertsOwn(t *testing.T) {
 	t.Run("a tr_lease read that never answers", func(t *testing.T) {
 		a, r := leasedRows("")
 		out, c := insert(t, a, r, func(c *calls, insert, _ *manualDeadline) fault {
-			return func(ctx context.Context, method string, call int, invoke func() error) error {
-				if method == streamingReadMethod && call == 1 {
+			return func(ctx context.Context, method string, _ int, invoke func() error) error {
+				if method == streamingReadMethod && c.leaseStalls.Add(1) == 1 {
 					return insert.expire(ctx)
 				}
 				return invoke()
 			}
 		})
-		if out != Unknown || c.commits.Load() != 0 {
-			t.Errorf("%v, commits=%d", out, c.commits.Load())
+		if out != Unknown || c.leaseStalls.Load() < 1 || c.commits.Load() != 0 {
+			t.Errorf("%v, lease reads=%d commits=%d", out, c.leaseStalls.Load(), c.commits.Load())
 		}
 		if landed(t, a) {
 			t.Error("an insert whose tr_lease read stalled applied")
@@ -1151,15 +1170,12 @@ func TestTheDeadlinesAreTheInsertsOwn(t *testing.T) {
 			t.Fatal(out)
 		}
 		out, c := insert(t, a, r, func(c *calls, insert, _ *manualDeadline) fault {
-			return func(ctx context.Context, method string, _ int, invoke func() error) error {
+			return func(_ context.Context, method string, _ int, invoke func() error) error {
 				switch {
 				case method == commitMethod:
 					return status.Error(codes.AlreadyExists, "row already exists")
 				case method == streamingReadMethod && c.commits.Load() > 0:
 					insert.end()
-					if bound := ctx.Value(timeoutKey{}); bound != ReadBackDeadline {
-						t.Errorf("the read-back is bounded by %v, not by its own deadline", bound)
-					}
 				}
 				return invoke()
 			}
@@ -1368,18 +1384,38 @@ func sessionWorkerRuns(c *spanner.Client) bool {
 	return clientGoroutine(c, "createMultiplexedSession") != ""
 }
 
-// awaitTake returns once a take of the client's session waits for the
-// session worker.
-func awaitTake(c *spanner.Client) {
-	for clientGoroutine(c, "takeMultiplexed") != "chan send" {
+// awaitTake returns once a take of the client's session waits: for the
+// session worker to hear it ("chan send"), while that makes the client's
+// first session or gives it up after 30 s, or for the session the worker then
+// makes for it ("select"). It returns too once the caller of the take, which
+// closes returned, is done and no take will wait.
+func awaitTake(c *spanner.Client, returned <-chan struct{}) {
+	for {
+		select {
+		case <-returned:
+			return
+		default:
+		}
+		if state := clientGoroutine(c, "takeMultiplexed"); state == "chan send" || state == "select" {
+			return
+		}
 		runtime.Gosched()
 	}
 }
 
-// endOnTake ends the deadline once a take of the client's session waits.
-func (d *manualDeadline) endOnTake(c *spanner.Client) {
-	awaitTake(c)
+// endOnTake runs an insert, ends its deadline once its take of the client's
+// session waits, and gives what it answered.
+func (d *manualDeadline) endOnTake(c *spanner.Client, insert func() InsertOutcome) InsertOutcome {
+	returned := make(chan struct{})
+	var out InsertOutcome
+	go func() {
+		defer close(returned)
+		out = insert()
+	}()
+	awaitTake(c, returned)
 	d.end()
+	<-returned
+	return out
 }
 
 // waitInserts is WaitLeasedInserts, bounded so a test cannot hang on it.
@@ -1553,13 +1589,16 @@ func TestASessionAfterTheDeadlineSendsNothing(t *testing.T) {
 	late, deadline := newLateSession(), newDeadline()
 	deadlinesAre(t, map[time.Duration]*manualDeadline{InsertDeadline: deadline})
 	s, c := openFaultStore(t, late.fault)
-	go deadline.endOnTake(c)
 	a, r := leasedRows("")
-	if out, _ := s.InsertLeasedAuthorization(context.Background(), a, r); out != Failed {
+	if out := deadline.endOnTake(c, func() InsertOutcome {
+		out, _ := s.InsertLeasedAuthorization(context.Background(), a, r)
+		return out
+	}); out != Failed {
 		t.Fatalf("%v, want failed", out)
 	}
 	close(late.let)
 	waitInserts(t, s)
+	defer c.Close()
 	made, sent := late.seen()
 	if !made || s.leased.refusedLate.Load() != 1 {
 		t.Fatalf("session made %v, late refusals %d: the waiting transaction never took its session",
@@ -1597,15 +1636,21 @@ func TestAWarmedSessionNeverWaits(t *testing.T) {
 	late := newLateSession()
 	s, c := openFaultStore(t, late.fault)
 	var madeThen bool
-	warmed := make(chan error, 1)
+	var err error
+	warmed := make(chan struct{})
 	go func() {
-		err := s.WarmSession()
+		defer close(warmed)
+		err = s.WarmSession()
 		madeThen, _ = late.seen()
-		warmed <- err
 	}()
-	awaitTake(c)
+	awaitTake(c, warmed)
 	close(late.let)
-	if err := <-warmed; err != nil || !madeThen {
+	<-warmed
+	defer func() {
+		waitInserts(t, s)
+		c.Close()
+	}()
+	if err != nil || !madeThen {
 		t.Fatalf("warmed: %v, session made %v", err, madeThen)
 	}
 	if bound <= 2*30*time.Second {
@@ -1655,9 +1700,11 @@ func TestTheClientClosesAfterItsWaitingInsert(t *testing.T) {
 	late, deadline := newLateSession(), newDeadline()
 	deadlinesAre(t, map[time.Duration]*manualDeadline{InsertDeadline: deadline})
 	s, c := openFaultStore(t, late.fault)
-	go deadline.endOnTake(c)
 	a, r := leasedRows("")
-	if out, _ := s.InsertLeasedAuthorization(context.Background(), a, r); out != Failed {
+	if out := deadline.endOnTake(c, func() InsertOutcome {
+		out, _ := s.InsertLeasedAuthorization(context.Background(), a, r)
+		return out
+	}); out != Failed {
 		t.Fatalf("%v, want failed", out)
 	}
 	if os.Getenv(closeEarly) == "1" {

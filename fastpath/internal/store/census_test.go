@@ -745,7 +745,7 @@ func TestLeaseCensusTransactionShape(t *testing.T) {
 	var mu sync.Mutex
 	var events []rpcEvent
 	note := func(ictx context.Context, m any) {
-		bounded := ictx.Value(timeoutKey{}) == DefaultTxnTimeout && ictx.Value(callersKey{}) != nil
+		bounded := underDefaultTxnTimeout(ictx)
 		mu.Lock()
 		defer mu.Unlock()
 		switch r := m.(type) {

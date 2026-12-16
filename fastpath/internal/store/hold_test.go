@@ -572,9 +572,10 @@ func TestAStopCommittedDuringArmIsSeenOrHeld(t *testing.T) {
 					if err != nil {
 						t.Error(err)
 					}
+					stopCalls()
 					stopped <- at
 				}()
-				<-stopping
+				<-stopping // Or the stop failed before its first call.
 				armWaits.Store(false)
 			})
 		}
