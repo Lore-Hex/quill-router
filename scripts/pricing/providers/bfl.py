@@ -27,8 +27,6 @@ UNQUALIFIED_TARIFF = "unqualified-tariff"
 _QUALITY_TITLE = "FLUX 3.1 Image Quality"
 _FAMILY = re.compile(r"FLUX 3\.1 Image\b", re.IGNORECASE)
 _OTHER_FAMILY = re.compile(r"FLUX(?! 3\.1 Image\b)", re.IGNORECASE)
-_ANY_MODEL = re.compile(r"FLUX(?:[ .]\d+(?:\.\d+)?)?(?: (?:Image|Video))?", re.IGNORECASE)
-_SITE_SALE = re.compile(r"\d\s*% (?:off|discount)|\bhalf[- ](?:price|off)\b|\bsale\b", re.IGNORECASE)
 _ALLOWED_CARD_TAGS = frozenset(
     {"article", "h3", "span", "a", "dl", "div", "dt", "dd", "ul", "li", "br"}
 )
@@ -40,6 +38,17 @@ _BLOCKED_CLASSES = frozenset({"line-through", "d-none", "sr-only", "invisible"})
 _GRID_LABEL = re.compile(r"[1-9]\d*(?:\.\d*[1-9])?K")
 _GRID_PRICE = re.compile(r"\$\d+(?:\.\d+)?\s*/img")
 _SALE_WORDS = r"\b(?:off|until|sale|promo\w*|discount\w*|free|save|limited)\b"
+# "50% off until 17 Dec" beside exactly one other model's name.
+_OTHER_MODEL_SALE = re.compile(
+    r"FLUX(?: 3\.1 Video(?: Quality| Fast)?| 3\.1 Image Fast| 3(?: Max| Action| Video| Image(?: Klein)?)?"
+    r"|\.2| Video Tools| Image Tools) \d+% off(?: until \d+ \w+)?",
+    re.IGNORECASE,
+)
+_SITE_SALE = re.compile(
+    r"%|\bhalf[- ](?:price|off)\b|\bsale\b|\bpromo\w*|(?<!volume )\bdiscount\w*|\blimited[- ]time\b"
+    r"|\boff until\b|\bnow (?:only |just )?\$",
+    re.IGNORECASE,
+)
 _SALE_TERM = re.compile(r"[$%]|\bhalf\b|" + _SALE_WORDS, re.IGNORECASE)
 _CARD_NOTE_PRICE = re.compile(r"[\d$%]|\bprice\w*\b|" + _SALE_WORDS, re.IGNORECASE)
 GRID_MODELS = {"/models/flux-3-image-klein": KLEIN3, "/models/flux-3-image": FLUX3}
@@ -184,55 +193,34 @@ def _has_blocked_marker(el: Tag) -> bool:
     )
 
 
-def _text_outside_cards(el: Tag) -> str:
-    return _norm_text(
-        " ".join(
-            t
-            for t in el.find_all(string=True)
-            if type(t) is NavigableString and t.find_parent("article") is None
-        )
-    )
+def _sale_outside_cards(page: BeautifulSoup) -> bool:
+    """Whether the page shows a sale that is not plainly another model's.
 
-
-def _sale_outside_cards(soup: BeautifulSoup) -> bool:
-    """Whether a sale outside the price cards could cover FLUX 3.1 Image.
-
-    Each text belongs to the models named in the smallest element around it:
-    a tab, a heading or a whole panel.
+    Unclear wording counts as a sale: holding the model is the safe mistake.
     """
-    for text in soup.find_all(string=True):
-        if type(text) is not NavigableString or text.find_parent("article") is not None:
-            continue
-        if _FAMILY.search(_norm_text(text)):
-            for parent in text.parents:
-                if _OTHER_FAMILY.search(_norm_text(parent.get_text(" "))):
-                    break
-                if _SALE_TERM.search(_text_outside_cards(parent)):
-                    return True
-        if _SITE_SALE.search(_norm_text(text)):
-            # The calculator shows the sale of whichever model is selected in it.
-            if any(
-                parent.find("select") is not None
-                for parent in text.parents
-                if "pricing-panel" in (parent.get("class") or ())
-            ):
-                continue
-            named = next(
-                (
-                    {m.casefold() for m in _ANY_MODEL.findall(around)}
-                    for around in (_norm_text(parent.get_text(" ")) for parent in text.parents)
-                    if _ANY_MODEL.search(around)
-                ),
-                set(),
-            )
-            if len(named) != 1 or _FAMILY.search(next(iter(named))):
+    soup = copy.copy(page)
+    for card in soup.find_all("article"):
+        if card.find("h3") is not None and card.find("dl") is not None:
+            card.decompose()  # A price card speaks for its own model only.
+    for el in soup.find_all(True):
+        if not el.decomposed and _OTHER_MODEL_SALE.fullmatch(_norm_text(el.get_text(" "))):
+            el.decompose()
+    if _SITE_SALE.search(_norm_text(soup.get_text(" "))):
+        return True
+    for text in soup.find_all(string=_FAMILY):
+        for parent in text.parents:
+            around = _norm_text(parent.get_text(" "))
+            if _OTHER_FAMILY.search(around):
+                break
+            if _SALE_TERM.search(around):
                 return True
     return False
 
 
 def _quality_regular_price(html: str) -> bool:
     soup = BeautifulSoup(html, "html.parser")
-    for tag in soup.find_all(["script", "style"]):
+    # The calculator shows the price and sale of whichever model is selected.
+    for tag in soup.select("script, style, .pricing-calculator"):
         tag.decompose()
     # Ignore calculator dropdown options outside cards (not card titles).
     for opt in soup.find_all("option"):

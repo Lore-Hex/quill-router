@@ -424,19 +424,23 @@ def test_quality_regular_price_refuses_a_sale_shown_outside_the_card() -> None:
             f"<section><div><h2>FLUX 3.1 Image</h2><div class='pricing-panel'><p>Price per Image {panel_note}</p>"
             f"<div>{sibling}{card}</div><a>Try now</a></div>"
             f"</div><div><h2>FLUX 3 Image</h2><div class='pricing-panel'><p>{elsewhere}</p>{other}</div></div>"
-            "<div class='pricing-panel'><select></select><p>50% off until 17 Dec</p></div>"
+            "<div class='pricing-calculator'><p>FLUX 3.1 Image Fast</p><p>50% off until 17 Dec</p></div>"
             "<div class='pricing-panel'><p>Custom pricing, volume discounts</p></div></section>"
         )
 
     assert bfl._quality_regular_price(page())
     # Another family's sale, or one on the Fast card alone, says nothing about Quality.
-    assert bfl._quality_regular_price(page(elsewhere="50% off until 17 Dec"))
+    for other in ("FLUX 3.1 Video", "FLUX 3.1 Image Fast", "FLUX 3 Image", "FLUX Video Tools"):
+        assert bfl._quality_regular_price(page(elsewhere=f"{other} <b>50% off until 17 Dec</b>")), other
     assert bfl._quality_regular_price(page(sibling=fast.replace("</h3>", " <b>50% off until 17 Dec</b></h3>")))
     for note in ("50% off until 17 Dec", "Quality 1K now $0.015/img", "Half price this week", "Launch discount"):
         assert not bfl._quality_regular_price(page(panel_note=note)), note
         assert not bfl._quality_regular_price(page(tab=f"<b>{note}</b>")), note
-    for banner in ("50% off all image models", "Half price this week", "Holiday sale"):
-        assert not bfl._quality_regular_price(page(top=f"<div><p>{banner}</p></div>")), banner
+    for banner in ("50% off all image models", "50% off all FLUX image models", "50% off all FLUX 3.1 models",
+                   "50% off FLUX 3.1 Video and Image", "Save 50% on all image models", "Half price this week",
+                   "<strong>50%</strong> off all image models", "Holiday sale", "FLUX 50% off", "FLUX 3.1 50% off"):
+        for tag in ("p", "article"):
+            assert not bfl._quality_regular_price(page(top=f"<div><{tag}>{banner}</{tag}></div>")), banner
 
 
 def test_flux31_refresh_lifecycle_updates_manifest_and_catalog(
