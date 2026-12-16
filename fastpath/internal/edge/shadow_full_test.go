@@ -2007,17 +2007,14 @@ func TestTheCacheClosesAfterTheLastLookup(t *testing.T) {
 		req.Header = c.header()
 		h.edge.ServeHTTP(httptest.NewRecorder(), req)
 	}()
-	<-answering
+	// The minutes are the limit for a hang: a passing test never nears them.
+	within(t, time.Minute, "the request reaching Python", func() { <-answering })
 	// The cold key's read is under way (blocked in the store) at the stop.
-	select {
-	case <-reader.started:
-	case <-time.After(time.Minute):
-		t.Fatal("the cold key's read never began")
-	}
+	within(t, time.Minute, "the cold key's read beginning", func() { <-reader.started })
 	cancel()
 	hangUp()
-	<-run
-	<-served
+	within(t, time.Minute, "Run ending with its context", func() { <-run })
+	within(t, time.Minute, "the request ending as its caller hangs up", func() { <-served })
 	// The service's order: the handlers have returned, then the shadow's
 	// requests are compared, then the cache closes.
 	h.edge.WaitDecideShadow()

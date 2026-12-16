@@ -591,12 +591,7 @@ func TestAnOfferCopyingAtTheStopIsStillWritten(t *testing.T) {
 			dp.choices.stop()
 			close(stopped)
 		}()
-		synctest.Wait()
-		select {
-		case <-stopped:
-			t.Fatal("the stop returned with an offer still copying into its slot")
-		default:
-		}
+		stillHeld(t, stopped, "the stop returned with an offer still copying into its slot")
 		resumed()
 		select {
 		case got := <-offered:

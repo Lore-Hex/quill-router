@@ -555,6 +555,7 @@ func TestAnAnswerThatBreaksOffOverTCPIsCountedAborted(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 	h.server.Close() // returns once the handler has, its pass counted
+	h.edge.FlushPasses()
 	if c := h.edge.PassCounts(); c.Passes != 1 || c.Aborted != 1 || c.Connection[PassConnNew] != 1 {
 		t.Fatalf("counts: %+v", c)
 	}
