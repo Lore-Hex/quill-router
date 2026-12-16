@@ -1266,14 +1266,16 @@ func queueOf(t *testing.T, gw Gateway, room int, delays ...time.Duration) (*run,
 	}
 }
 
-// ended waits for each terminal to end.
+// ended requires that each terminal ends with no time passing: the queues
+// of queueOf's callers try again with no delay.
 func ended(t *testing.T, js ...*queued) {
 	t.Helper()
+	synctest.Wait()
 	for _, j := range js {
 		select {
 		case <-j.served:
-		case <-time.After(time.Minute):
-			t.Fatalf("%s never ended", j.envelope)
+		default:
+			t.Fatalf("%s did not end at once", j.envelope)
 		}
 	}
 }
@@ -1485,9 +1487,11 @@ func TestEachEnclaveRetriesOnItsOwn(t *testing.T) {
 			done <- rep
 		}()
 		<-held
+		// Both generations are due at once, and so are their retries.
+		synctest.Wait()
 		select {
 		case <-other:
-		case <-time.After(time.Minute):
+		default:
 			t.Fatal("one enclave's held attempt held the other enclave's queue")
 		}
 		letGo()

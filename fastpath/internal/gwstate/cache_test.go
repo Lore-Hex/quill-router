@@ -998,26 +998,34 @@ func TestTheCacheUnderConcurrentUse(t *testing.T) {
 		r.keys[hash], r.credits[ws] = keyContext(hash, ws, ""), funded
 	}
 	cache := newTestCache(t, r, c, func(cfg *CacheConfig) { cfg.Size = 25; cfg.Reads = 4 })
-	ctx, cancel := context.WithCancel(context.Background())
-	var workers, refresher sync.WaitGroup
-	var lookups, refreshes atomic.Int64
-	refresher.Add(1)
+	// Entries to refresh from the start.
+	for i := range keys {
+		cache.Lookup(fmt.Sprint("k", i), c.Now())
+	}
+	cache.settle()
+	// Each goroutine does a fixed amount of work; a minute is the limit for a
+	// hang, of a refresh that gets no turn to read.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	begin := make(chan struct{})
+	var wg sync.WaitGroup
+	var lookups atomic.Int64
+	wg.Add(1)
 	go func() {
-		defer refresher.Done()
-		for ctx.Err() == nil {
+		defer wg.Done()
+		<-begin
+		for range 100 {
 			c.advance(time.Second)
 			cache.Refresh(ctx)
-			refreshes.Add(1)
 		}
 	}()
 	for g := range 8 {
-		workers.Add(1)
+		wg.Add(1)
 		go func() {
-			defer workers.Done()
+			defer wg.Done()
+			<-begin
 			rng := rand.New(rand.NewPCG(uint64(g), 7))
-			// At least 400 each, and on until the refresher has refreshed
-			// among them often enough for entries to come due.
-			for i := 0; i < 400 || refreshes.Load() < 100; i++ {
+			for range 400 {
 				hash := fmt.Sprint("k", rng.IntN(keys))
 				switch rng.IntN(10) {
 				case 0:
@@ -1031,9 +1039,11 @@ func TestTheCacheUnderConcurrentUse(t *testing.T) {
 			}
 		}()
 	}
-	workers.Wait()
-	cancel()
-	refresher.Wait()
+	close(begin)
+	wg.Wait()
+	if ctx.Err() != nil {
+		t.Fatal("the refreshes were not over in a minute")
+	}
 	cache.settle()
 	cache.checkIndexes(t)
 	if lookups.Load() == 0 {

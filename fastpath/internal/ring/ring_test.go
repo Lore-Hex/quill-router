@@ -10,7 +10,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -134,15 +133,40 @@ func (f *fake) attemptCount(address string) int {
 	return f.attempts[address]
 }
 
-// tick ticks a node's or a watcher's loop, and returns once the loop took
-// it: a loop takes a tick only once its step before has ended.
+// tick ticks a node's or a watcher's loop, which must be ready for it with
+// no time passing: a loop takes a tick only once its step before has ended.
 func tick(t *testing.T, ticks chan<- time.Time) {
 	t.Helper()
+	synctest.Wait()
 	select {
 	case ticks <- time.Now():
-	case <-time.After(time.Minute):
+	default:
 		t.Fatal("the loop took no tick")
 	}
+}
+
+// atOnce receives what c has once the bubble's goroutines are at rest, with
+// no time passing, so code that waits first, however briefly, fails.
+func atOnce[T any](t *testing.T, c <-chan T, otherwise string) T {
+	t.Helper()
+	synctest.Wait()
+	select {
+	case v := <-c:
+		return v
+	default:
+		t.Fatal(otherwise)
+	}
+	panic("unreachable")
+}
+
+// endsWithinAMinute stops the process, with every goroutine's stack, if the test
+// is not over after a minute of real time. A bubble with a goroutine at a
+// mutex neither moves its clock nor sees a deadlock, so a test that holds
+// one there has no other limit. Called outside the bubble, whose timers are
+// not real.
+func endsWithinAMinute(t *testing.T) {
+	guard := time.AfterFunc(time.Minute, func() { panic(t.Name() + " is not over after a minute") })
+	t.Cleanup(func() { guard.Stop() })
 }
 
 const ringFrame = "github.com/Lore-Hex/quill-router/fastpath/internal/ring."
@@ -366,16 +390,8 @@ func TestANodeStartedElsewhereIsLost(t *testing.T) {
 			t.Fatalf("the restart: %d %v", epoch, err)
 		}
 		tick(t, ticks) // a heartbeat, which the row refuses
-		select {
-		case <-old.Lost():
-		case <-time.After(time.Minute):
-			t.Fatal("the old process is not lost")
-		}
-		select {
-		case <-old.done:
-		case <-time.After(time.Minute):
-			t.Fatal("a lost node's loop goes on")
-		}
+		atOnce(t, old.Lost(), "the old process is not lost")
+		atOnce(t, old.done, "a lost node's loop goes on")
 		attempts := f.attemptCount("a:1")
 		synctest.Wait()
 		select {
@@ -408,10 +424,13 @@ func TestAFailedHeartbeatIsTriedAgain(t *testing.T) {
 		}
 		defer n.Stop()
 		f.setFail(errors.New("unavailable"))
-		tick(t, ticks)
-		synctest.Wait()
-		if f.attemptCount("a:1") != 1 || f.beatCount("a:1") != 0 {
-			t.Fatalf("%d heartbeats tried and %d landed while they fail", f.attemptCount("a:1"), f.beatCount("a:1"))
+		for tried := 1; tried <= 2; tried++ {
+			tick(t, ticks)
+			synctest.Wait()
+			if f.attemptCount("a:1") != tried || f.beatCount("a:1") != 0 {
+				t.Fatalf("%d heartbeats tried, want %d, and %d landed while they fail",
+					f.attemptCount("a:1"), tried, f.beatCount("a:1"))
+			}
 		}
 		f.setFail(nil)
 		tick(t, ticks)
@@ -524,17 +543,12 @@ func (g *gated) Members(ctx context.Context) ([]store.Member, time.Time, error) 
 	return members, at, err
 }
 
-// begun waits up to within for a read to begin, unless one has.
-func (g *gated) begun(t *testing.T, within time.Duration) {
+// begun requires that a read has begun, with no time passing.
+func (g *gated) begun(t *testing.T) {
 	t.Helper()
-	if g.waiting {
-		return
-	}
-	select {
-	case <-g.began:
+	if !g.waiting {
+		atOnce(t, g.began, "no read began")
 		g.waiting = true
-	case <-time.After(within):
-		t.Fatal("no read began")
 	}
 }
 
@@ -544,22 +558,18 @@ func (g *gated) begun(t *testing.T, within time.Duration) {
 // read made, or kept, and the next read is under way, held.
 func (g *gated) read(t *testing.T, ticks chan<- time.Time) error {
 	t.Helper()
-	g.begun(t, time.Minute)
+	g.begun(t)
 	g.waiting = false
+	synctest.Wait()
 	select {
 	case g.next <- struct{}{}:
-	case <-time.After(time.Minute):
+	default:
 		t.Fatal("the read under way ended unanswered")
 	}
-	var err error
-	select {
-	case err = <-g.finished:
-	case <-time.After(time.Minute):
-		t.Fatal("the read did not end")
-	}
+	err := atOnce(t, g.finished, "the read did not end")
 	time.Sleep(time.Second) // Fake: each read begins at a time of its own.
 	tick(t, ticks)
-	g.begun(t, time.Minute)
+	g.begun(t)
 	return err
 }
 
@@ -651,11 +661,7 @@ func TestStopCancelsAReadUnderWay(t *testing.T) {
 			w.Stop()
 			close(stopped)
 		}()
-		select {
-		case <-g.cancelled:
-		case <-time.After(time.Minute):
-			t.Fatal("Stop did not cancel the read under way")
-		}
+		atOnce(t, g.cancelled, "Stop did not cancel the read under way at once")
 		// However long the read is held, Stop waits for it.
 		time.Sleep(time.Hour)
 		synctest.Wait()
@@ -665,11 +671,7 @@ func TestStopCancelsAReadUnderWay(t *testing.T) {
 		default:
 		}
 		close(g.release)
-		select {
-		case <-stopped:
-		case <-time.After(time.Minute):
-			t.Fatal("Stop did not return once the read did")
-		}
+		atOnce(t, stopped, "Stop did not return once the read did")
 		select {
 		case <-g.returned:
 		default:
@@ -691,15 +693,20 @@ func TestStopCancelsAReadUnderWay(t *testing.T) {
 // again.
 func TestALoopsCallEndsAtAnInterval(t *testing.T) {
 	const interval = 10 * time.Millisecond
-	// second is how long the loop takes to take a second tick.
+	// second ticks the loop into the call, and again once it is ready, which
+	// must be at the interval and no sooner.
 	second := func(t *testing.T, ticks chan<- time.Time) {
 		t.Helper()
 		tick(t, ticks)
-		began := time.Now()
-		tick(t, ticks)
-		if took := time.Since(began); took != interval {
-			t.Fatalf("the loop's call ended after %v, want %v", took, interval)
+		time.Sleep(interval - 1)
+		synctest.Wait()
+		select {
+		case ticks <- time.Now():
+			t.Fatal("the loop's call ended before an interval")
+		default:
 		}
+		time.Sleep(1)
+		tick(t, ticks)
 	}
 	t.Run("heartbeat", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
@@ -931,8 +938,7 @@ func TestALeaveThatTimedOutStaysMeant(t *testing.T) {
 // TestStopEndsAWriteUnderWay: a state change stuck in its write does not
 // hold Stop, and once Stop has begun the node writes nothing more.
 func TestStopEndsAWriteUnderWay(t *testing.T) {
-	var hung atomic.Bool
-	defer time.AfterFunc(time.Minute, func() { hung.Store(true) }).Stop()
+	endsWithinAMinute(t) // Stop waits at a mutex here
 	synctest.Test(t, func(t *testing.T) {
 		b := &blocking{fake: newFake()}
 		ctx := context.Background()
@@ -953,42 +959,29 @@ func TestStopEndsAWriteUnderWay(t *testing.T) {
 		b.mu.Unlock()
 		result := make(chan error, 1)
 		go func() { result <- n.SetState(context.Background(), store.Withdrawn) }()
-		select {
-		case <-b.entered:
-		case <-time.After(time.Minute):
-			t.Fatal("the write did not begin")
-		}
+		atOnce(t, b.entered, "the write did not begin")
 		stopped := make(chan struct{})
 		go func() {
 			n.Stop()
 			close(stopped)
 		}()
-		select {
-		case <-b.cancelled:
-		case <-time.After(time.Minute):
-			t.Fatal("Stop did not cancel the write under way")
-		}
+		// Stop cancels the write first, then waits at the node's lock, so from
+		// here the clock stands still until the write is let go: a Stop that
+		// waits before it cancels never gets there.
+		<-b.cancelled
 		<-n.done
 		// The write is held until Stop is seen waiting for the state change
-		// that made it, at the node's lock. A wait for a mutex holds the
-		// bubble's clock still, so the limit for a hang is on the real one.
+		// that made it, at the node's lock.
 		for !blockedIn("(*Node).Stop", "sync.Mutex.Lock") {
 			select {
 			case <-stopped:
 				t.Fatal("(*Node).Stop returned, and it was never seen waiting (sync.Mutex.Lock)")
 			default:
 			}
-			if hung.Load() {
-				t.Fatal("(*Node).Stop was not seen waiting (sync.Mutex.Lock) within a minute")
-			}
 			runtime.Gosched()
 		}
 		close(b.release)
-		select {
-		case <-stopped:
-		case <-time.After(time.Minute):
-			t.Fatal("Stop did not return once the write did")
-		}
+		atOnce(t, stopped, "Stop did not return once the write did")
 		select {
 		case <-b.returned:
 		default:
