@@ -37,7 +37,7 @@
           <div><dt>How often</dt><dd>{{ row.cadence }}</dd></div>
           <div><dt>You trust</dt><dd>{{ row.trust_root }}</dd></div>
           <div><dt>If the check fails</dt><dd>{% if row.fails_closed %}Request refused{% else %}Not applicable{% endif %}</dd></div>
-          <div><dt>In signed receipt</dt><dd>{% if row.signed_verdict_in_receipt %}Yes, policy <code>{{ row.receipt_policy }}</code>{% else %}Not yet{% endif %}</dd></div>
+          <div><dt>In signed receipt</dt><dd>{% if row.signed_verdict_in_receipt %}Yes, policy <code>{{ row.receipt_policy }}</code>{% elif row.verified_by_gateway %}Not yet{% else %}Not applicable{% endif %}</dd></div>
         </dl>
         <h3>Known gaps</h3>
         <ul>
@@ -50,8 +50,7 @@
       {% endfor %}
     </section>
     <section class="marketing-grid two trust-strip" aria-label="Verify it yourself">
-      {% for title, body in verify_yourself %}
-      <div class="marketing-card"><h2>{{ title }}</h2><p>{{ body }}</p></div>
-      {% endfor %}
+      <div class="marketing-card"><h2>Ask for a signed receipt</h2><p>Send <code>X-Inference-Receipt</code> with a fresh nonce. On Tinfoil and Chutes the receipt names the policy above and when the provider was verified; add <code>X-Upstream-Attestation: true</code> to get the provider's own evidence stapled. See <a href="/docs/receipts">receipts</a>.</p></div>
+      <div class="marketing-card"><h2>Verify the receipt</h2><p>Check the receipt signature against <a href="/trust/receipt-keys.json">/trust/receipt-keys.json</a>, then verify the gateway itself on <a href="/trust">/trust</a>.</p></div>
     </section>
 {% endblock %}

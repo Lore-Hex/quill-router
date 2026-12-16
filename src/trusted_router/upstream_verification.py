@@ -23,8 +23,9 @@ REGISTRY_AS_OF = "2026-12-16"
 # Gateway-wide limits that apply to every row below.
 COMMON_GAPS: tuple[str, ...] = (
     "The TrustedRouter gateway decrypts your request inside its own attested "
-    "workload before forwarding it. Encryption is end to end to the gateway, "
-    "then from the gateway to the provider, not from your client to the model.",
+    "workload, then encrypts it again for the provider: to the provider's "
+    "attested key where the provider supports end-to-end encryption, otherwise "
+    "over TLS. Encryption is not end to end from your client to the model.",
     "On GCP the gateway proves itself with a Google Confidential Space token, "
     "which is Google's signed verdict about the hardware, not the raw Intel "
     "TDX quote. The Azure gateway serves its raw AMD SEV-SNP report.",
@@ -235,7 +236,10 @@ UPSTREAM_VERIFICATIONS: tuple[UpstreamVerification, ...] = (
             "pinned policy hash and a minimum revision.",
         ),
         cadence="Verdict reused for up to 1 minute.",
-        trust_root="Policy pinned by TrustedRouter",
+        trust_root=(
+            "Confidential AI's attestation verifier, shipped in the gateway image, "
+            "and a policy pinned by TrustedRouter"
+        ),
         fails_closed=True,
         signed_verdict=False,
         policy=None,
@@ -251,7 +255,7 @@ UPSTREAM_VERIFICATIONS: tuple[UpstreamVerification, ...] = (
         scope="0G routes.",
         verified=(),
         cadence="Not verified by TrustedRouter.",
-        trust_root="None",
+        trust_root="0G itself, unverified by TrustedRouter",
         fails_closed=False,
         signed_verdict=False,
         policy=None,
@@ -263,21 +267,6 @@ UPSTREAM_VERIFICATIONS: tuple[UpstreamVerification, ...] = (
 # Providers in the catalog's confidential-compute set that are not upstreams
 # the gateway forwards to. TrustedRouter's own gateway is covered on /trust.
 NOT_UPSTREAM_PROVIDERS = frozenset({"trustedrouter"})
-
-VERIFY_YOURSELF: tuple[tuple[str, str], ...] = (
-    (
-        "Ask for a signed receipt",
-        "Send X-Inference-Receipt with a fresh nonce. On Tinfoil and Chutes the "
-        "receipt names the policy above and when the provider was verified; add "
-        "X-Upstream-Attestation: true to get the provider's own evidence stapled.",
-    ),
-    (
-        "Verify the receipt",
-        "Check the receipt signature against /trust/receipt-keys.json, then the "
-        "gateway itself on /trust.",
-    ),
-)
-
 
 def by_provider() -> dict[str, UpstreamVerification]:
     return {row.provider: row for row in UPSTREAM_VERIFICATIONS}

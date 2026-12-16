@@ -4017,15 +4017,9 @@ def public_page_html(
 
 
 def _upstream_verification_context() -> dict[str, Any]:
-    from trusted_router.upstream_verification import (
-        VERIFY_YOURSELF,
-        upstream_verification_payload,
-    )
+    from trusted_router.upstream_verification import upstream_verification_payload
 
-    return {
-        "upstream": upstream_verification_payload(),
-        "verify_yourself": VERIFY_YOURSELF,
-    }
+    return {"upstream": upstream_verification_payload()}
 
 
 def _pool_index_context() -> dict[str, Any]:
