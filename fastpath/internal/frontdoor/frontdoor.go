@@ -137,9 +137,10 @@ type Config struct {
 	RevokeEvery time.Duration
 	HoldLife    time.Duration
 	// AnswerReapSnapshot puts SnapshotSeq and Snapshot in a reap's answers,
-	// a terminal's and a disposition's. A gateway from before them passes
-	// over both. An owner's answer that a peer relays (RelayTerminal) has
-	// them either way.
+	// a terminal's and a disposition's. A router from before them passes
+	// over both, but a Go client from before them refuses the answer, so the
+	// load generator takes the release too. An owner's answer that a peer
+	// relays (RelayTerminal) has them either way.
 	AnswerReapSnapshot bool
 	Clock              func() time.Time
 }
