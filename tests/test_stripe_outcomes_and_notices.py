@@ -6303,11 +6303,11 @@ def test_claim_binds_normalized_recipient_address_across_all_stores(backend: str
 @pytest.mark.parametrize("backend", ["memory", "spanner", "postgres"])
 @pytest.mark.parametrize(
     ("role", "disabled", "deleted"),
-    [("member", False, False), ("owner", True, False), ("owner", False, True)],
-    ids=["ordinary_member", "disabled_user", "deleted_workspace"],
+    [("member", False, False), (None, False, False), ("owner", True, False), ("owner", False, True)],
+    ids=["ordinary_member", "removed_member", "disabled_user", "deleted_workspace"],
 )
 def test_claim_rejects_unauthorized_recipient_across_all_stores(
-    backend: str, role: str, disabled: bool, deleted: bool
+    backend: str, role: str | None, disabled: bool, deleted: bool
 ) -> None:
     now = dt.datetime(2026, 12, 15, 12, 0, 0, tzinfo=dt.UTC)
     ws_id = str(uuid.uuid4())
@@ -6324,11 +6324,19 @@ def test_claim_rejects_unauthorized_recipient_across_all_stores(
         t_fail=int(now.timestamp()) - 60,
         disabled=seed_disabled,
         deleted=deleted,
-        role=role,
+        role=role or "admin",
     )
     if disabled and backend == "memory":
         store.users[user_id].disabled = True
     real_ws = meta["ws_id"]
+    if role is None:
+        # An admin removed after the recipient was resolved, before the claim.
+        if backend == "memory":
+            del store.members[(real_ws, user_id)]
+        elif backend == "spanner":
+            del meta["fake_db"].rows[("member", f"{real_ws}#{user_id}")]
+        else:
+            del meta["rows"][("member", f"{real_ws}#{user_id}")]
     claim = store.claim_topup_failure_email(
         real_ws,
         user_id,
@@ -6344,6 +6352,70 @@ def test_claim_rejects_unauthorized_recipient_across_all_stores(
         assert notice is not None and notice.emailed_payment_intent_ids == []
     elif backend == "spanner":
         assert sp_writes == []
+    else:
+        assert all(op not in {"insert_once", "upsert"} for op, _, _ in meta["ops"])
+
+
+@pytest.mark.parametrize("backend", ["memory", "spanner", "postgres"])
+@pytest.mark.parametrize(
+    ("missing", "notice_change"),
+    [
+        (None, {}),
+        ("workspace", {}),
+        ("user", {}),
+        (None, {"initiating_user_invalid": True}),
+        (None, {"initiating_user_id": "another-manager"}),
+        (None, {"credits_at_failure_microdollars": None}),
+    ],
+    ids=["control", "no_workspace", "no_user", "invalid_initiator", "other_initiator", "no_recorded_credits"],
+)
+def test_claim_refuses_missing_rows_and_unattributable_notices(
+    backend: str, missing: str | None, notice_change: dict[str, Any]
+) -> None:
+    now = dt.datetime(2026, 12, 15, 12, 0, 0, tzinfo=dt.UTC)
+    user_id = str(uuid.uuid4())
+    store, writes, meta = _seed_claim_store(
+        backend,
+        ws_id=str(uuid.uuid4()),
+        user_id=user_id,
+        email="alice@example.com",
+        pi_id="pi_missing",
+        event_id="evt_missing",
+        t_fail=int(now.timestamp()) - 60,
+    )
+    ws_id = meta["ws_id"]
+    notice = dataclasses.replace(store.get_topup_failure_notice(ws_id), **notice_change)
+    row = {"workspace": ("workspace", ws_id), "user": ("user", user_id)}.get(missing or "")
+    if backend == "memory":
+        store.topup_failure_notices[ws_id] = notice
+        if row is not None:
+            del {"workspace": store.workspaces, "user": store.users}[row[0]][row[1]]
+    elif backend == "spanner":
+        store._write_entity(TOPUP_FAILURE_NOTICE_KIND, ws_id, notice)
+        if row is not None:
+            del meta["fake_db"].rows[row]
+    else:
+        meta["rows"][(TOPUP_FAILURE_NOTICE_KIND, ws_id)] = json.dumps(dataclasses.asdict(notice))
+        if row is not None:
+            del meta["rows"][row]
+    writes.clear()
+    claim = store.claim_topup_failure_email(
+        ws_id,
+        user_id,
+        "pi_missing",
+        now,
+        expected_failure_event_id="evt_missing",
+        expected_recipient_email="alice@example.com",
+    )
+    if missing is None and not notice_change:
+        assert claim is not None
+        return
+    assert claim is None
+    assert store.get_topup_failure_notice(ws_id) == notice
+    if backend == "memory":
+        assert user_id not in store.topup_failure_email_users
+    elif backend == "spanner":
+        assert writes == []
     else:
         assert all(op not in {"insert_once", "upsert"} for op, _, _ in meta["ops"])
 
