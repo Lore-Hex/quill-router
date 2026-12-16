@@ -157,11 +157,12 @@
       "routable": true,
       "input_token_price_per_m": 135000,
       "output_token_price_per_m": 540000,
-      "cached_input_token_price_per_m": 2700
+      "cached_input_token_price_per_m": 2700,
+      "missing_since": "2026-12-16"
     }
   ],
   "source": "https://api.primalabs.ai/v1/models",
-  "generated_at": "2026-12-16T16:40:03Z",
+  "generated_at": "2026-12-16T19:04:46Z",
   "price_scale": "microdollars_per_million",
   "model_count": 6
 }
