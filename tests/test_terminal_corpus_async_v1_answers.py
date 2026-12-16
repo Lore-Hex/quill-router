@@ -7,6 +7,7 @@ import base64
 import datetime as dt
 import json
 import logging
+import sys
 import time
 import warnings
 from collections import Counter
@@ -14,7 +15,7 @@ from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any, Literal
 
 import pytest
@@ -26,6 +27,7 @@ from tests.terminal_corpus._async_v1_test_helpers import (
     _cached_corpus,
     _fake_typed_store,
     _instrument_calls,
+    _patch_attr,
     _replay_counted_case,
     observe_count_point,
     seed_open_reservation_for_case,
@@ -11763,3 +11765,90 @@ def test_r34_neighbouring_guards_zero_reap_and_outbox_mark() -> None:
         ),),
         case_id="r34_ng_synth_nobench",
     )
+
+
+def test_patch_attr_puts_back_what_the_object_held() -> None:
+    class Base:
+        def inherited(self) -> str:
+            return "base"
+
+    class Owner(Base):
+        plain = 1
+
+        @staticmethod
+        def static(value: int) -> int:
+            return value
+
+        @classmethod
+        def cls_method(cls) -> str:
+            return cls.__name__
+
+        @property
+        def prop(self) -> int:
+            return self._prop
+
+        @prop.setter
+        def prop(self, value: int) -> None:
+            self._prop = value
+
+    class Slotted:
+        __slots__ = ("slot",)
+
+    before = dict(vars(Owner))
+    for attr in ("plain", "static", "cls_method", "inherited"):
+        with pytest.raises(RuntimeError), _patch_attr(Owner, attr, "replaced"):
+            assert getattr(Owner, attr) == "replaced"
+            raise RuntimeError
+        assert dict(vars(Owner)) == before, attr
+    assert Owner().static(3) == 3
+    assert Owner.cls_method() == "Owner"
+
+    inst = Owner()
+    inst.prop = 5
+    held = dict(vars(inst))
+    for attr in ("plain", "static", "inherited", "prop"):
+        with _patch_attr(inst, attr, "replaced"):
+            assert getattr(inst, attr) == "replaced"
+        assert dict(vars(inst)) == held, attr
+
+    slotted = Slotted()
+    slotted.slot = 7
+    with _patch_attr(slotted, "slot", 8):
+        assert slotted.slot == 8
+    assert slotted.slot == 7
+
+    with pytest.raises(AttributeError), _patch_attr(Owner, "missing", 1):
+        pass
+    assert not hasattr(Owner, "missing")
+
+
+def _production_attributes() -> dict[tuple[str, str, str], Any]:
+    """Every attribute of every loaded trusted_router module and class."""
+    found: dict[tuple[str, str, str], Any] = {}
+    for mod_name, module in list(sys.modules.items()):
+        if module is None or mod_name.split(".")[0] != "trusted_router":
+            continue
+        for name, value in list(vars(module).items()):
+            found[mod_name, "", name] = value
+            if isinstance(value, type) and value.__module__ == mod_name:
+                for attr, held in list(vars(value).items()):
+                    if attr != "__slotnames__":  # copyreg's own cache, set by copying an instance
+                        found[mod_name, name, attr] = held
+    return found
+
+
+def test_recording_every_answer_leaves_production_code_as_it_was() -> None:
+    # The corpus replaces production functions while it records. One put back
+    # wrong breaks whichever test runs next in the same process.
+    before = _production_attributes()
+    loaded = {mod_name for mod_name, _owner, _attr in before}
+    async_v1_answers.collect_answers()
+    after = _production_attributes()
+    # A submodule imported on first use appears as a new attribute; nothing else may.
+    changed = sorted(
+        key for key in before.keys() | after.keys()
+        if key[0] in loaded
+        and before.get(key) is not after.get(key)
+        and not (key not in before and isinstance(after[key], ModuleType))
+    )
+    assert changed == []

@@ -70,15 +70,31 @@ class _CountPointCall:
     synchronous: bool
 
 
+_NOT_OWN: Any = object()
+
+
 @contextmanager
 def _patch_attr(obj: Any, attr: str, value: Any) -> Iterator[None]:
-    """Temporarily replace `obj.<attr>` without requiring pytest."""
+    """Temporarily replace `obj.<attr>` without requiring pytest.
+
+    Puts back what `obj` itself held. `getattr` unwraps a static or class
+    method, so restoring its result would leave a plain function on the class
+    for every later test in the process, and an attribute that `obj` only
+    inherited would stay behind as its own.
+    """
     original = getattr(obj, attr)
+    own = getattr(obj, "__dict__", {}).get(attr, _NOT_OWN)
     setattr(obj, attr, value)
     try:
         yield
     finally:
-        setattr(obj, attr, original)
+        if own is not _NOT_OWN:
+            setattr(obj, attr, own)
+        elif attr in getattr(obj, "__dict__", {}):
+            delattr(obj, attr)
+        else:
+            # A slot or a property: the value lives outside `__dict__`.
+            setattr(obj, attr, original)
 
 
 @contextmanager
