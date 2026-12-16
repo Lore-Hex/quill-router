@@ -904,6 +904,10 @@ ENV_VARS=(
   # node runs bd4398c21 (#2410), which reads the member and contains PR 3,
   # and the serving control plane release contains #2337.
   "TR_FASTPATH_STREAM_CEILING=true"
+  # A leased stream's heartbeat sends its token counts and endpoint. Off until
+  # every node runs the release that keeps them and gives them back with a
+  # reap: the one before it drops them, and any older one refuses the heartbeat.
+  "TR_FASTPATH_HEARTBEAT_FIELDS=false"
   # Arms the authorize-time billing-pause gate (trust_eligibility
   # .billing_paused_tx) on both the typed and legacy paths. The name predates
   # the spend-lease pilot's removal (2026-09); Settings keeps it False so only
