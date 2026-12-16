@@ -26,7 +26,6 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
-from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -81,7 +80,6 @@ from trusted_router.storage_gcp_io import (
     remaining_rpc_budget,
     run_in_transaction_with_retry,
     spanner_rpc_budget,
-    spanner_rpc_deadline,
 )
 from trusted_router.storage_gcp_request_records import (
     LEASE_ADMIT_FLOOR,
@@ -1523,9 +1521,6 @@ def reap_expired_reservations_result(
     snapshot_booking_enabled: bool = False,
     async_fence: bool = False,
     operational_analytics_outbox: Any | None = None,
-    deadline: float | None = None,
-    finish_by: float | None = None,
-    clock: Callable[[], float] = time.monotonic,
 ) -> ReapPassResult:
     """Reclaim crashed-before-settle reservations (settled=false AND expires_at<now).
 
@@ -1541,21 +1536,10 @@ def reap_expired_reservations_result(
     `release_approved` is the only human-set status that re-permits this free
     release. Returns the count reaped.
     """
-    if deadline is not None and clock() >= deadline:
-        return ReapPassResult()
-
-    def bounded() -> Any:
-        """Every Spanner call made in it ends by `finish_by`."""
-        return nullcontext() if finish_by is None else spanner_rpc_deadline(time.monotonic() + finish_by - clock())
-
-    def cut_off() -> bool:
-        """Whether a call that failed ran out of the pass's time."""
-        return finish_by is not None and clock() >= finish_by
-
     pt = param_types
     guard_active = True
     try:
-        with bounded(), database.snapshot() as snapshot:
+        with database.snapshot() as snapshot:
             list(
                 snapshot.execute_sql(
                     GUARD_COUNT_SQL,
@@ -1564,9 +1548,6 @@ def reap_expired_reservations_result(
                 )
             )
     except Exception as exc:
-        if cut_off():
-            log.warning("gateway reap scan cut off")
-            return ReapPassResult()
         if not _is_table_missing(exc):
             raise
         # Pre-migration: the table does not exist, so no intent rows can exist
@@ -1579,23 +1560,15 @@ def reap_expired_reservations_result(
         now=time.monotonic(),
     )
 
-    if deadline is not None and clock() >= deadline:
-        return ReapPassResult()
     scan_sql = _REAP_SCAN_GUARDED_SQL if guard_active else _REAP_SCAN_SQL
-    try:
-        with bounded(), database.snapshot() as snapshot:
-            rows = list(
-                snapshot.execute_sql(
-                    scan_sql,
-                    params={"now": now, "limit": int(limit)},
-                    param_types={"now": pt.TIMESTAMP, "limit": pt.INT64},
-                )
+    with database.snapshot() as snapshot:
+        rows = list(
+            snapshot.execute_sql(
+                scan_sql,
+                params={"now": now, "limit": int(limit)},
+                param_types={"now": pt.TIMESTAMP, "limit": pt.INT64},
             )
-    except Exception:
-        if not cut_off():
-            raise
-        log.warning("gateway reap scan cut off")
-        return ReapPassResult()
+        )
     count = 0
     released_hold_micro = 0
     started_markers = 0
@@ -1616,57 +1589,51 @@ def reap_expired_reservations_result(
         advisory_credit_hold_micro,
         advisory_key_hold_micro,
     ) in rows:
-        if deadline is not None and clock() >= deadline:
-            break
         # One reservation's failure is that reservation's error, never the
         # end of the pass: the rows after it still expire and still hold credit.
         try:
-            with bounded():
-                result = _finalize_reaped_reservation_atomic(
+            result = _finalize_reaped_reservation_atomic(
+                database,
+                pt,
+                reservation_id=str(reservation_id),
+                reap_now=now,
+                guard_outbox=guard_active,
+                snapshot_booking_enabled=snapshot_booking_enabled,
+                operational_analytics_outbox=operational_analytics_outbox,
+                async_fence=async_fence,
+            )
+            if result.outcome == SettleOutcome.AUTHORIZATION_NOT_TYPED:
+                # Rolling legacy authorizations have no heartbeat columns. Preserve
+                # their existing zero-release behavior, now with the same strong
+                # expiry predicate that protects typed Stage D reservations.
+                legacy = settle_atomic(
                     database,
                     pt,
                     reservation_id=str(reservation_id),
-                    reap_now=now,
+                    actual_micro=0,
+                    settled_usage_type="Credits",
+                    success=False,
                     guard_outbox=guard_active,
-                    snapshot_booking_enabled=snapshot_booking_enabled,
-                    operational_analytics_outbox=operational_analytics_outbox,
+                    outbox_available=guard_active,
+                    expires_before=now,
                     async_fence=async_fence,
                 )
-                if result.outcome == SettleOutcome.AUTHORIZATION_NOT_TYPED:
-                    # Rolling legacy authorizations have no heartbeat columns. Preserve
-                    # their existing zero-release behavior, now with the same strong
-                    # expiry predicate that protects typed Stage D reservations.
-                    legacy = settle_atomic(
-                        database,
-                        pt,
-                        reservation_id=str(reservation_id),
-                        actual_micro=0,
-                        settled_usage_type="Credits",
-                        success=False,
-                        guard_outbox=guard_active,
-                        outbox_available=guard_active,
-                        expires_before=now,
-                        async_fence=async_fence,
+                if legacy["outcome"] == SettleOutcome.SETTLED:
+                    result = _ReapOneResult(
+                        outcome=SettleOutcome.SETTLED,
+                        released_hold_micro=max(
+                            int(advisory_credit_hold_micro or 0),
+                            int(advisory_key_hold_micro or 0),
+                        ),
+                        out_of_cohort=True,
                     )
-                    if legacy["outcome"] == SettleOutcome.SETTLED:
-                        result = _ReapOneResult(
-                            outcome=SettleOutcome.SETTLED,
-                            released_hold_micro=max(
-                                int(advisory_credit_hold_micro or 0),
-                                int(advisory_key_hold_micro or 0),
-                            ),
-                            out_of_cohort=True,
-                        )
-                    elif legacy["outcome"] == SettleOutcome.OUTBOX_GUARDED:
-                        result = _ReapOneResult(SettleOutcome.OUTBOX_GUARDED)
-                    elif legacy["outcome"] == SettleOutcome.ERROR:
-                        result = _ReapOneResult(SettleOutcome.ERROR)
-                    else:
-                        result = _ReapOneResult(SettleOutcome.GUARD_LOST)
+                elif legacy["outcome"] == SettleOutcome.OUTBOX_GUARDED:
+                    result = _ReapOneResult(SettleOutcome.OUTBOX_GUARDED)
+                elif legacy["outcome"] == SettleOutcome.ERROR:
+                    result = _ReapOneResult(SettleOutcome.ERROR)
+                else:
+                    result = _ReapOneResult(SettleOutcome.GUARD_LOST)
         except Exception:
-            if cut_off():
-                log.warning("gateway reap cut off reservation_id=%s", reservation_id)
-                break
             log.exception(
                 "gateway reap failed reservation_id=%s; continuing the pass",
                 reservation_id,

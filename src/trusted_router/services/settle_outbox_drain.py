@@ -58,16 +58,13 @@ _RELEASED_EXPIRED_SYNTHETIC_METRIC = "gateway_hold_released_expired_synthetic_to
 # of a 504 that hides which rows were resolved. Rows not reached are reported
 # as ``deferred`` and stay leased until the lease lapses.
 _DRAIN_BUDGET_SECONDS = 240.0
-# After the row loop, the reaper's pass, then the reads of its leased rows. Each
-# has until its limit, measured from the drain's start on _monotonic, and
-# _LEAST_SECONDS however late it starts:
-# - _REAP_BUDGET_SECONDS: the pass starts no scan and no row from it on;
-# - _RECONCILE_BUDGET_SECONDS: no leased row is started from it on;
-# - _ROW_SECONDS: every Spanner call of the two ends by its phase's limit plus
-#   this. The lease read a row makes between its calls has 1.5 s of its own.
-_REAP_BUDGET_SECONDS = 230.0
+# After the row loop and the reaper's pass, each leased row the pass left is read
+# from its lease. Measured from the drain's start on _monotonic, no row is started
+# from _RECONCILE_BUDGET_SECONDS on, and every Spanner call of one ends within
+# _ROW_SECONDS after that (the lease read between them has 1.5 s of its own), so
+# the last ends inside the 300 s request. A row not reached waits for the next
+# pass, its expiry moved on.
 _RECONCILE_BUDGET_SECONDS = 265.0
-_LEAST_SECONDS = 10.0
 _ROW_SECONDS = 20.0
 _shuffle = random.shuffle
 # The claim lease must cover the whole budget (plus the claim pass itself) so a
@@ -253,26 +250,19 @@ def _reap(*, reap_snapshot_booking_enabled: bool, started: float | None = None) 
             limit=200,
         )
         return ReapPassResult(count=int(reaped_count))
-    began = _monotonic() if started is None else started
-
-    def until(budget: float) -> float:
-        return max(began + budget, _monotonic() + _LEAST_SECONDS)
-
-    reap_deadline = until(_REAP_BUDGET_SECONDS)
+    if started is None:
+        started = _monotonic()
     reap_result = cast(
         ReapPassResult,
         rich_reaper(
             now=reap_now,
             limit=200,
             snapshot_booking_enabled=reap_snapshot_booking_enabled,
-            deadline=reap_deadline,
-            finish_by=reap_deadline + _ROW_SECONDS,
-            clock=_monotonic,
         ),
     )
     from trusted_router.services import fastpath_settle
 
-    outcomes = _reconcile_leased(reap_result, deadline=until(_RECONCILE_BUDGET_SECONDS))
+    outcomes = _reconcile_leased(reap_result, deadline=started + _RECONCILE_BUDGET_SECONDS)
     refunds = {fastpath_settle.RECONCILED_REFUND, fastpath_settle.RECONCILED_REFUND_SYNTHETIC}
     ended = [
         row for row in reap_result.leased_rows

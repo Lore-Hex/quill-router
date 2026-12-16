@@ -1508,11 +1508,10 @@ Every 5 min it POSTs
 header and returns `{claimed, outcomes, recovered_micro, purged, reaped, deferred}`
 (`deferred` counts claimed rows left leased and untouched because the pass hit
 its 240s wall-clock budget; the next tick reclaims them after the lease lapses).
-After the intents the pass has until 230 s from its start for the reaper's holds,
-then until 265 s for leased rows read from their leases, and at least 10 s for each
-however late it starts. A leased row it did not get to is not in `deferred`: it is
-`deferred` in the `fastpath leased reap reconciled` line, and stays open for a later
-tick. It also
+After the reaper's holds, the leased rows the reaper took are read from their leases,
+none started later than 265 s after the pass began. One not reached is not in
+`deferred`: it is `deferred` in the `fastpath leased reap reconciled` line, and stays
+open for a later tick. It also
 purges `done` rows older than 30 days; it never purges `pending`, `dead`, or
 `release_approved`. The drain also reclaims expired abandoned reservation holds
 (limit 200/tick); frozen `pending`/`dead`-guarded holds are never reaped.

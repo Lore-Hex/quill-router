@@ -7581,9 +7581,6 @@ class SpannerStore(OperationalAnalyticsReads):
         now: Any,
         limit: int = 100,
         snapshot_booking_enabled: bool = False,
-        deadline: float | None = None,
-        finish_by: float | None = None,
-        clock: Callable[[], float] = time.monotonic,
     ) -> Any:
         from trusted_router.storage_gcp_authorize import (
             reap_expired_reservations_result as _reap_result,
@@ -7601,9 +7598,6 @@ class SpannerStore(OperationalAnalyticsReads):
                 "_operational_analytics_outbox",
                 None,
             ),
-            deadline=deadline,
-            finish_by=finish_by,
-            clock=clock,
         )
 
     def typed_key_usage(

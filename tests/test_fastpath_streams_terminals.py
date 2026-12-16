@@ -615,7 +615,6 @@ def test_a_rows_spanner_calls_share_the_reconciles_finish(monkeypatch: pytest.Mo
     write each end by it, however long each call before them took."""
     from types import SimpleNamespace
 
-    from trusted_router import storage_gcp_io
 
     clock = {"now": 5.0}
     fake_time = SimpleNamespace(monotonic=lambda: clock["now"])
@@ -844,8 +843,7 @@ def test_the_drain_defers_what_its_budget_does_not_reach(fleet: _Fleet, monkeypa
     """Past the reads' budget a leased row is left unsettled, its expiry five
     minutes on from the reaper's renewal, for the next pass, and its lease is
     not asked."""
-    for budget in ("_RECONCILE_BUDGET_SECONDS", "_LEAST_SECONDS"):
-        monkeypatch.setattr(settle_outbox_drain, budget, -1.0)
+    monkeypatch.setattr(settle_outbox_drain, "_RECONCILE_BUDGET_SECONDS", -1.0)
     before = dt.datetime.now(dt.UTC)
     store, database, authorization, drained = _plain_reap_pass(
         fleet, {"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True},
@@ -950,7 +948,6 @@ def test_a_leased_row_the_reaper_handed_on_does_not_lead_its_next_scan(fleet: _F
 def test_the_rows_are_read_in_a_shuffled_order_within_the_drains_time(
     fleet: _Fleet, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from types import SimpleNamespace
 
     store, database, key = _seed()
     envelopes: dict[str, str] = {}
@@ -960,13 +957,11 @@ def test_the_rows_are_read_in_a_shuffled_order_within_the_drains_time(
     ids = list(envelopes)
     clock = {"now": 1000.0}
     taken: list[str] = []
-    budgets: list[float | None] = []
     seen: dict[str, Any] = {}
     orig_finalize = storage_gcp_authorize._finalize_reaped_reservation_atomic
     orig_reconcile = fastpath_settle.reconcile_each
 
     def track_finalize(*args: Any, **kwargs: Any) -> Any:
-        budgets.append(storage_gcp_io.shared_rpc_budget_remaining())
         res = orig_finalize(*args, **kwargs)
         if res.authorization_id:
             taken.append(res.authorization_id)
@@ -981,13 +976,9 @@ def test_the_rows_are_read_in_a_shuffled_order_within_the_drains_time(
     monkeypatch.setattr(fastpath_settle, "reconcile_each", track_reconcile)
     monkeypatch.setattr(settle_outbox_drain, "_shuffle", lambda order: order.reverse())
     monkeypatch.setattr(settle_outbox_drain, "_monotonic", lambda: clock["now"])
-    monkeypatch.setattr(storage_gcp_authorize, "time", SimpleNamespace(monotonic=lambda: 500.0))
-    monkeypatch.setattr(storage_gcp_io, "time", SimpleNamespace(monotonic=lambda: 500.0))
     fleet.answers["/v1/disposition"] = (200, {"Status": "pending"})
 
     settle_outbox_drain.drain_settle_outbox(10, reap_snapshot_booking_enabled=True)
-    reap_finish = settle_outbox_drain._REAP_BUDGET_SECONDS + settle_outbox_drain._ROW_SECONDS
-    assert budgets == [reap_finish, reap_finish - 10.0, reap_finish - 20.0]
     assert sorted(taken) == sorted(ids)
     assert seen["order"] == list(reversed(taken))
     asked = [body["Envelope"] for path, body in fleet.seen if path == "/v1/disposition"]
@@ -996,242 +987,60 @@ def test_the_rows_are_read_in_a_shuffled_order_within_the_drains_time(
     assert seen["finish_by"] == 1000.0 + settle_outbox_drain._RECONCILE_BUDGET_SECONDS + settle_outbox_drain._ROW_SECONDS
 
 
-def test_the_reaper_and_its_leases_have_time_however_late_they_start(
+def test_a_late_pass_reaps_its_holds_and_asks_no_lease_past_its_time(
     fleet: _Fleet, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Claims or applies that took longer than the whole pass should: the rows
-    of this pass are still reaped and their leases still asked."""
+    """The reaper's own pass has no limit of its own, however late it starts; the
+    lease reads after it stop inside the request's time, and a row they do not
+    reach is moved on, for the next pass."""
     store, database, key = _seed()
-    expired = _expired_plain(store, database, key)
+    rows = [_expired_plain(store, database, key) for _ in range(3)]
+    answered = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot(fastpath_pilot_enabled=False))
+    unleased = store.get_gateway_authorization(answered["data"]["authorization_id"])
+    assert unleased is not None and unleased.fastpath_envelope is None
+    _expire(database, unleased)
     clock = {"now": 1000.0}
-    seen: list[tuple[str, float, float]] = []
     claim = settle_outbox_drain.SpannerSettleOutbox.claim
-    reap, reconcile = type(store).reap_expired_reservations_result, fastpath_settle.reconcile_each
 
-    def slow_claim(self: Any, **kwargs: Any) -> Any:
-        clock["now"] += 400.0
-        return claim(self, **kwargs)
+    def claims_until(now: float) -> None:
+        def slow_claim(self: Any, **kwargs: Any) -> Any:
+            clock["now"] = now
+            return claim(self, **kwargs)
 
-    def watched_reap(self: Any, **kwargs: Any) -> Any:
-        seen.append(("reap", kwargs["deadline"], kwargs["finish_by"]))
-        result = reap(self, **kwargs)
-        clock["now"] += 3.0
-        return result
+        monkeypatch.setattr(settle_outbox_drain.SpannerSettleOutbox, "claim", slow_claim)
 
-    def watched_reconcile(*args: Any, **kwargs: Any) -> Any:
-        seen.append(("reconcile", kwargs["deadline"], kwargs["finish_by"]))
-        return reconcile(*args, **kwargs)
-
-    monkeypatch.setattr(settle_outbox_drain.SpannerSettleOutbox, "claim", slow_claim)
-    monkeypatch.setattr(type(store), "reap_expired_reservations_result", watched_reap)
-    monkeypatch.setattr(fastpath_settle, "reconcile_each", watched_reconcile)
-    monkeypatch.setattr(settle_outbox_drain, "_monotonic", lambda: clock["now"])
-    fleet.answers["/v1/disposition"] = (200, {"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True})
-
-    drained = settle_outbox_drain.drain_settle_outbox(10, reap_snapshot_booking_enabled=True)
-
-    assert seen == [("reap", 1410.0, 1430.0), ("reconcile", 1413.0, 1433.0)]
-    assert drained["reaped"] == 1
-    done = store.get_gateway_authorization(expired.id)
-    assert done is not None and done.settled and done.finalization_outcome == "refunded"
-
-
-class _ScanReads:
-    """The reaper's two reads before its rows (the outbox's table, then the
-    scan), each as its rows are read: how long it has, then `takes` seconds."""
-
-    def __init__(self, database: Any, monkeypatch: pytest.MonkeyPatch, *takes: float) -> None:
-        from contextlib import contextmanager
-        from types import SimpleNamespace
-
-        self.now, self.budgets = 220.0, []  # type: float, list[float | None]
-        self.fails: dict[int, Exception] = {}
-        real = database.snapshot
-
-        @contextmanager
-        def snapshot(*args: Any, **kwargs: Any) -> Any:
-            with real(*args, **kwargs) as inner:
-                yield SimpleNamespace(execute_sql=lambda *a, **k: self._rows(inner, takes, a, k))
-
-        monkeypatch.setattr(database, "snapshot", snapshot)
-        for module in (storage_gcp_authorize, storage_gcp_io):
-            monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: self.now))
-
-    def _rows(self, inner: Any, takes: tuple[float, ...], args: Any, kwargs: Any) -> Any:
-        read = len(self.budgets)
-        self.budgets.append(storage_gcp_io.shared_rpc_budget_remaining())
-        self.now += takes[read]
-        if read in self.fails:
-            raise self.fails[read]
-        yield from inner.execute_sql(*args, **kwargs)
-
-    def reap(self, store: Any) -> Any:
-        return store.reap_expired_reservations_result(
-            now=dt.datetime.now(dt.UTC), limit=10, deadline=230.0, finish_by=250.0, clock=lambda: self.now,
-        )
-
-
-def test_the_reapers_two_reads_share_its_rows_limit(fleet: _Fleet, monkeypatch: pytest.MonkeyPatch) -> None:
-    store, database, _key = _seed()
-    reads = _ScanReads(database, monkeypatch, 5.0, 1.0)
-    reads.reap(store)
-    assert reads.budgets == [30.0, 25.0]
-
-
-def test_a_scan_past_the_reapers_time_is_not_made(fleet: _Fleet, monkeypatch: pytest.MonkeyPatch) -> None:
-    store, database, key = _seed()
-    _expired_plain(store, database, key)
-    reads = _ScanReads(database, monkeypatch, 10.0)
-    assert reads.reap(store) == storage_gcp_authorize.ReapPassResult()
-    assert reads.budgets == [30.0]
-
-
-@pytest.mark.parametrize("read", [0, 1])
-def test_a_read_cut_off_by_the_reapers_time_ends_its_pass_only(
-    fleet: _Fleet, monkeypatch: pytest.MonkeyPatch, read: int,
-) -> None:
-    """The drain's answer, and so its scheduler's heartbeat, is not lost with
-    it; a read that fails with time left is a failure, as before."""
-    from google.api_core.exceptions import DeadlineExceeded
-
-    store, database, key = _seed()
-    _expired_plain(store, database, key)
-    reads = _ScanReads(database, monkeypatch, *([30.0] if read == 0 else [5.0, 25.0]))
-    reads.fails[read] = DeadlineExceeded("cut off")
-    assert reads.reap(store) == storage_gcp_authorize.ReapPassResult()
-    assert len(reads.budgets) == read + 1
-
-    reads.now, reads.budgets = 190.0, []
-    with pytest.raises(DeadlineExceeded):
-        reads.reap(store)
-
-
-def test_a_slow_reaper_pass_stops_at_its_limit_and_asks_what_it_took(
-    fleet: _Fleet, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """After a busy row loop, a slow reaper pass stops at _REAP_BUDGET_SECONDS
-    from drain start, the rows it took are asked, and untouched rows keep their
-    original expiry; reconcile stops at _RECONCILE_BUDGET_SECONDS."""
-    from google.api_core.exceptions import DeadlineExceeded
-
-    from tests.fakes.spanner import _ParamTypes
-    from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
-    from trusted_router.storage_models import SettleOutboxRow
-
-    store, database, key = _seed()
-    base = dt.datetime.now(dt.UTC)
-    rows = [_expired_plain(store, database, key) for _ in range(4)]
-    original_expiries: dict[str, dt.datetime] = {}
-    for idx, row in enumerate(rows):
-        assert row.credit_reservation_id is not None
-        exp = base - dt.timedelta(seconds=40 - idx * 10)
-        database.reservations[row.credit_reservation_id]["expires_at"] = exp
-        original_expiries[row.id] = exp
-
-    outbox = SpannerSettleOutbox(database, _ParamTypes)
-    for idx in range(2):
-        aid = f"gwa-busy-{idx}"
-        outbox.enqueue(SettleOutboxRow(
-            authorization_id=aid, intent_kind="settle", settle_origin="typed",
-            actual_cost_micro=10, reservation_id=f"res-busy-{idx}",
-            selected_endpoint_id="m@p/default", model_id="m",
-            selected_usage_type="Credits", settle_body="{}",
-        ))
-        database.settle_outbox[(aid, "settle")]["next_attempt_at"] = "2020-01-01T00:00:00Z"
-
-    clock = {"now": 1000.0}
-    monkeypatch.setattr(settle_outbox_drain, "_monotonic", lambda: clock["now"])
-
-    def slow_apply(_row: Any) -> str:
-        clock["now"] = 1205.0
-        return "settled_now"
-
-    orig_finalize = storage_gcp_authorize._finalize_reaped_reservation_atomic
-    reaped_rids: list[str] = []
-
-    def slow_reap(*args: Any, **kwargs: Any) -> Any:
-        reaped_rids.append(kwargs["reservation_id"])
-        res = orig_finalize(*args, **kwargs)
-        clock["now"] += 15.0
-        return res
-
-    monkeypatch.setattr(settle_outbox_drain, "apply_frozen_settle", slow_apply)
-    monkeypatch.setattr(storage_gcp_authorize, "_finalize_reaped_reservation_atomic", slow_reap)
-    fleet.answers["/v1/disposition"] = (200, {"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True})
-    fleet.seen.clear()
-
-    drained = settle_outbox_drain.drain_settle_outbox(10, reap_snapshot_booking_enabled=True)
-    assert drained["deferred"] == 0
-    assert reaped_rids == [rows[0].credit_reservation_id, rows[1].credit_reservation_id]
-    assert fleet.paths().count("/v1/disposition") == 2
-    assert drained["reaped"] == 2
-    for row in rows[:2]:
-        done = store.get_gateway_authorization(row.id)
-        assert done is not None and done.settled and done.finalization_outcome == "refunded"
-    for row in rows[2:]:
-        assert row.credit_reservation_id is not None
-        still = store.get_gateway_authorization(row.id)
-        assert still is not None and not still.settled
-        assert database.reservations[row.credit_reservation_id]["expires_at"] == original_expiries[row.id]
-
-    # A row already past finish_by stops the reaper pass without counting an error.
-    clock["now"] = 1229.0
-
-    def cutoff_reap(*_args: Any, **_kwargs: Any) -> Any:
-        clock["now"] = 1250.0
-        raise DeadlineExceeded("cut off")
-
-    monkeypatch.setattr(storage_gcp_authorize, "_finalize_reaped_reservation_atomic", cutoff_reap)
-    cutoff = store.reap_expired_reservations_result(
-        now=base, limit=10, deadline=1230.0, finish_by=1250.0, clock=lambda: clock["now"],
-    )
-    assert cutoff.errors == 0 and cutoff.leased == ()
-    assert database.reservations[rows[3].credit_reservation_id]["expires_at"] == original_expiries[rows[3].id]
-
-    # Already past deadline before scanning leaves rows untouched without scanning.
-    clock["now"] = 1230.0
-    snaps_before = len(database.snapshot_calls)
-    skipped = store.reap_expired_reservations_result(
-        now=base, limit=10, deadline=1230.0, finish_by=1250.0, clock=lambda: clock["now"],
-    )
-    assert skipped == storage_gcp_authorize.ReapPassResult()
-    assert len(database.snapshot_calls) == snaps_before
-    assert database.reservations[rows[2].credit_reservation_id]["expires_at"] == original_expiries[rows[2].id]
-
-    # Reconcile stops asking leases past _RECONCILE_BUDGET_SECONDS from drain start.
-    monkeypatch.setattr(storage_gcp_authorize, "_finalize_reaped_reservation_atomic", orig_finalize)
-    monkeypatch.setattr(settle_outbox_drain, "_shuffle", lambda _order: None)
-    extra = _expired_plain(store, database, key)
-    assert extra.credit_reservation_id is not None
-    database.reservations[extra.credit_reservation_id]["expires_at"] = base - dt.timedelta(seconds=5)
-    clock["now"] = 1000.0
-
-    def handle_slow_disp(request: httpx.Request) -> httpx.Response:
+    def answer(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/disposition":
-            clock["now"] += 20.0
+            clock["now"] += 10.0
         return httpx.Response(200, json={"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True})
 
-    outbox_row = database.settle_outbox[("gwa-busy-1", "settle")]
-    outbox_row.update(status="pending", lease_owner=None, leased_until=None, next_attempt_at="2020-01-01T00:00:00Z")
-    # Jump straight to 1235 right after the reaper finishes taking rows[2], rows[3], extra.
-    monkeypatch.setattr(settle_outbox_drain, "apply_frozen_settle", lambda _r: "settled_now")
     monkeypatch.setattr(
         gateway, "_fastpath_client",
         fd.FrontDoorClient(lambda _b: (DOOR,), timeout_seconds=60.0, clock=lambda: 0.0,
-                           transport=httpx.MockTransport(handle_slow_disp)),
+                           transport=httpx.MockTransport(answer)),
     )
-    orig_reconcile_each = fastpath_settle.reconcile_each
+    monkeypatch.setattr(settle_outbox_drain, "_monotonic", lambda: clock["now"])
 
-    def start_reconcile_late(*args: Any, **kwargs: Any) -> dict[str, str]:
-        clock["now"] = 1235.0
-        return orig_reconcile_each(*args, **kwargs)
+    def settled() -> list[bool]:
+        found = [store.get_gateway_authorization(row.id) for row in (*rows, unleased)]
+        assert all(found)
+        return [row.settled for row in found if row is not None]
 
-    monkeypatch.setattr(fastpath_settle, "reconcile_each", start_reconcile_late)
-    second = settle_outbox_drain.drain_settle_outbox(10, reap_snapshot_booking_enabled=True)
-    assert second["reaped"] == 2
-    still_open = store.get_gateway_authorization(extra.id)
-    assert still_open is not None and not still_open.settled
-    assert database.reservations[extra.credit_reservation_id]["expires_at"] > base
+    # Past the lease reads' time before they start: only the hold of no lease.
+    claims_until(1265.0)
+    assert settle_outbox_drain.drain_settle_outbox(10, reap_snapshot_booking_enabled=True)["reaped"] == 1
+    assert settled() == [False, False, False, True]
+
+    # 15 s left of it: the read that starts in it is the last.
+    for row in rows:
+        assert row.credit_reservation_id is not None
+        expiry = database.reservations[row.credit_reservation_id]["expires_at"]
+        assert expiry > dt.datetime.now(dt.UTC)
+        database.reservations[row.credit_reservation_id]["expires_at"] = expiry - dt.timedelta(hours=1)
+    clock["now"] = 1000.0
+    claims_until(1250.0)
+    assert settle_outbox_drain.drain_settle_outbox(10, reap_snapshot_booking_enabled=True)["reaped"] == 2
+    assert sum(settled()) == 3
 
 
 def test_the_drain_leaves_the_expiry_its_reapers_pass_pushed(monkeypatch: pytest.MonkeyPatch) -> None:

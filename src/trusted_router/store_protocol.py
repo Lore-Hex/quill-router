@@ -1634,9 +1634,6 @@ class SnapshotReaperStore(Protocol):
         now: Any,
         limit: int = ...,
         snapshot_booking_enabled: bool = ...,
-        deadline: float | None = ...,
-        finish_by: float | None = ...,
-        clock: Callable[[], float] = ...,
     ) -> Any: ...
 
 
