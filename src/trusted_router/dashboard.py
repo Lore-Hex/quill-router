@@ -331,6 +331,9 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/docs/deepseek-harness",
     "/docs/gomodel",
     "/docs/agentrun",
+    "/docs/term-llm",
+    "/docs/freefall",
+    "/docs/open-multi-agent",
     "/docs/cut-llm-api-costs",
     "/llm-gateway-pricing",
     "/terms",
@@ -1776,6 +1779,49 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
              "Yes. Name the model agent-model/anthropic/claude-sonnet-5.5 so it goes through the "
              "gateway, or set ANTHROPIC_BASE_URL to https://api.trustedrouter.com and "
              "ANTHROPIC_API_KEY to a TrustedRouter key where AgentRun starts."),
+        ),
+    ),
+    "docs/term-llm": PublicPage(
+        template="public/term_llm_docs.html",
+        title="term-llm with TrustedRouter: config and models",
+        description="Add TrustedRouter to term-llm as an OpenAI-compatible provider: one config.yaml block, live model listing, and a choice of who sees your prompts.",
+        faq_items=(
+            ("How do I use TrustedRouter in term-llm?",
+             "Add a provider named trustedrouter to ~/.config/term-llm/config.yaml with type "
+             "openai_compatible, base_url https://api.trustedrouter.com/v1 and api_key "
+             "${TRUSTEDROUTER_API_KEY}, then run term-llm ask --provider trustedrouter."),
+            ("How do I pick a TrustedRouter model in term-llm?",
+             "Put the model ID after the provider name and a colon, as in "
+             "trustedrouter:anthropic/claude-sonnet-5.5 or trustedrouter:trustedrouter/zdr. "
+             "term-llm models --provider trustedrouter lists the live catalog."),
+        ),
+    ),
+    "docs/freefall": PublicPage(
+        template="public/freefall_docs.html",
+        title="Freefall with TrustedRouter: setup and models",
+        description="Run the Freefall voice and screen agent on TrustedRouter through its OpenAI-compatible provider, and choose which providers may see your screenshots.",
+        faq_items=(
+            ("How do I use TrustedRouter in Freefall?",
+             "In ~/.config/freefall/config.toml, set openai-compatible under [base_urls] to "
+             "https://api.trustedrouter.com/v1 and under [keys] to TRUSTEDROUTER_API_KEY, then run "
+             "Freefall with --provider openai-compatible:google/gemini-3.1-flash-lite."),
+            ("Does the Freefall macOS app work with TrustedRouter?",
+             "Yes. Start the brain yourself with freefall serve --provider "
+             "openai-compatible:<model id> and the app connects to it instead of starting its own."),
+        ),
+    ),
+    "docs/open-multi-agent": PublicPage(
+        template="public/open_multi_agent_docs.html",
+        title="open-multi-agent with TrustedRouter: setup and models",
+        description="Point open-multi-agent at TrustedRouter with provider openai and a baseURL, give each agent its own model, and lock egress to one endpoint.",
+        faq_items=(
+            ("How do I use TrustedRouter in open-multi-agent?",
+             "Create the orchestrator with defaultProvider 'openai', defaultBaseURL "
+             "https://api.trustedrouter.com/v1 and defaultApiKey set to your TrustedRouter key. "
+             "Every agent that doesn't set its own endpoint inherits it."),
+            ("Can each open-multi-agent agent use a different TrustedRouter model?",
+             "Yes. Set model on each agent, such as deepseek/deepseek-v4.1-flash for a writer and "
+             "openai/gpt-6.1-terra for a reviewer. They share the TrustedRouter endpoint and key."),
         ),
     ),
     "llm-gateway-pricing": PublicPage(
@@ -6782,6 +6828,12 @@ def _llms_agent_cost_guides(domain: str) -> list[str]:
         "environment variable or config.yaml setup, model selectors, privacy pools and cost tracking.",
         f"- [AgentRun with TrustedRouter](https://{domain}/docs/agentrun): "
         "model gateway setup for the pi, Codex, OpenCode and Claude harnesses.",
+        f"- [term-llm with TrustedRouter](https://{domain}/docs/term-llm): "
+        "OpenAI-compatible provider config, model selectors and privacy pools.",
+        f"- [Freefall with TrustedRouter](https://{domain}/docs/freefall): "
+        "OpenAI-compatible provider setup for the voice and screen agent, CLI and macOS app.",
+        f"- [open-multi-agent with TrustedRouter](https://{domain}/docs/open-multi-agent): "
+        "provider openai with a baseURL, per-agent models and an egress allowlist.",
         f"- [Cut LLM API costs](https://{domain}/docs/cut-llm-api-costs): "
         "cheaper models, fallback, quality escalation, prompt caching, and Batch examples.",
         "",

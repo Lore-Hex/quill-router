@@ -1,0 +1,68 @@
+{% extends "public/_base.html" %}
+{% block body_attributes %}data-docs-code{% endblock %}
+{% block body %}
+<div class="content-document" data-content-toc>
+<p><a href="https://github.com/open-multi-agent/open-multi-agent">open-multi-agent</a> (OMA) is an open-source TypeScript runtime for single agents, task pipelines and planned agent teams. It reaches TrustedRouter the way its docs connect any OpenAI-compatible service: <code>provider: 'openai'</code> with TrustedRouter's <code>baseURL</code> and key. Option names follow OMA's provider docs as of <time datetime="2026-12-16">December 16, 2026</time>.</p>
+<section class="content-section" id="why"><h2>Why run open-multi-agent on TrustedRouter</h2>
+<p>An OMA team can give each agent a different model. TrustedRouter puts {{ public_catalog_claim() }} from 100+ providers behind one key and one bill, so a planner, a worker and a reviewer can each use a different model family with no new accounts. You choose which providers may see a prompt: <a href="/who-can-see-your-data">Open, ZDR or TEE privacy tiers</a>, an EU-focused pool, or the end-to-end encrypted route. Keys carry <a href="/docs/spend-controls">daily, weekly and monthly spend limits</a>, which caps a team run that plans more work than you expected.</p>
+</section>
+<section class="content-section" id="setup"><h2>Set it up for a whole team</h2>
+<ol>
+<li>Create a key in <a href="/console/api-keys">Console → API Keys</a> and export it as <code>TRUSTEDROUTER_API_KEY</code>.</li>
+<li>Install OMA with <code>npm install @open-multi-agent/core</code> (Node.js 22 or newer).</li>
+<li>Set TrustedRouter as the orchestrator's default endpoint. Every agent that doesn't set its own inherits it:</li>
+</ol>
+<pre data-example="typescript"><code>import { OpenMultiAgent } from '@open-multi-agent/core'
+
+const oma = new OpenMultiAgent({
+  defaultProvider: 'openai',
+  defaultBaseURL: '{{ api_base_url }}',
+  defaultApiKey: process.env.TRUSTEDROUTER_API_KEY,
+  defaultModel: 'anthropic/claude-sonnet-5.5',
+})
+
+const result = await oma.runAgent(
+  { name: 'check', systemPrompt: 'You are terse.' },
+  'Reply with PONG only.',
+)
+console.log(result.output)</code></pre>
+<p>Pass the key explicitly. Without <code>apiKey</code> or <code>defaultApiKey</code>, the <code>openai</code> adapter falls back to <code>OPENAI_API_KEY</code>.</p>
+</section>
+<section class="content-section" id="per-agent"><h2>Pick a model per agent</h2>
+<pre data-example="team"><code>const team = oma.createTeam('review', {
+  name: 'review',
+  agents: [
+    { name: 'writer', systemPrompt: 'Write the draft.', model: 'deepseek/deepseek-v4.1-flash' },
+    { name: 'reviewer', systemPrompt: 'Find errors.', model: 'openai/gpt-6.1-terra' },
+  ],
+})
+const run = await oma.runTeam(team, 'Draft and review a release note for v2.')</code></pre>
+<p>Both agents still use TrustedRouter's endpoint and key; only the model changes. An agent that switches to another provider has to set its own <code>baseURL</code> and <code>apiKey</code> too, because OMA keeps inheriting the orchestrator's defaults for any field the agent leaves out.</p>
+</section>
+<section class="content-section" id="models"><h2>Which model to choose</h2>
+<div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Model ID</th><th scope="col">What it does</th></tr></thead><tbody>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/auto</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>TrustedRouter picks a model and provider for each request.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/zdr</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Routes only to providers with zero data retention.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/e2e</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Routes only to end-to-end encrypted providers.</td></tr>
+</tbody></table></div>
+<p>The <code>trustedrouter/</code> pools choose the model as well as the provider. For agents that call tools in a loop, a specific model from the <a href="/models">catalog</a> gives steadier behavior; it stays on that model but can be served by any provider on its model page.</p>
+</section>
+<section class="content-section" id="egress"><h2>Lock egress to TrustedRouter</h2>
+<p>OMA can refuse any model request that isn't to an allowed origin. Allow only TrustedRouter, and a misconfigured agent fails instead of sending a prompt somewhere else:</p>
+<pre data-example="egress"><code>const oma = new OpenMultiAgent({
+  defaultProvider: 'openai',
+  defaultBaseURL: '{{ api_base_url }}',
+  defaultApiKey: process.env.TRUSTEDROUTER_API_KEY,
+  egressPolicy: { mode: 'allowlist', allowedOrigins: ['https://api.trustedrouter.com'] },
+})</code></pre>
+<p>The policy covers OMA's own model calls; tools that run shell commands or call other services sit outside it. See OMA's <a href="https://github.com/open-multi-agent/open-multi-agent/blob/main/docs/egress-policy.md">egress policy docs</a>.</p>
+</section>
+<section class="content-section" id="troubleshooting"><h2>Troubleshooting</h2>
+<ul>
+<li><strong>401:</strong> the key is wrong or disabled, or <code>TRUSTEDROUTER_API_KEY</code> is empty in the process that runs OMA. Check the key in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li><strong>The request went to OpenAI:</strong> the agent or orchestrator has no <code>baseURL</code>. Set <code>defaultBaseURL</code>, or <code>baseURL</code> on the agent.</li>
+<li><strong><code>outputSchemaMode: 'auto'</code> changes nothing:</strong> OMA sends a provider-side response format only to OpenAI's own endpoint. Through any custom <code>baseURL</code> it uses its default prompt path, and still validates the reply against your <code>outputSchema</code>.</li>
+</ul>
+</section>
+</div>
+{% endblock %}
