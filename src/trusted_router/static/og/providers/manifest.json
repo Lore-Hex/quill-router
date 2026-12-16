@@ -701,6 +701,15 @@
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
+  "onton": {
+    "card_version": 2,
+    "model_count": 1,
+    "name": "Onton",
+    "privacy": "Policy documented",
+    "route_count": 1,
+    "route_mode": "Prepaid",
+    "slug": "onton"
+  },
   "openai": {
     "card_version": 2,
     "model_count": 42,

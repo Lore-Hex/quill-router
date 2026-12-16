@@ -124,6 +124,7 @@ OPENAI_COMPATIBLE_PROVIDERS: dict[str, tuple[tuple[str, ...], str]] = {
     "greenference": (("GREENFERENCE_API_KEY",), "https://llm.eu.greenference.com/trustedrouter/v1"),
     "muna": (("MUNA_API_KEY",), "https://inference.muna.ai/v1"),
     "negbeta": (("NEGBETA_API_KEY",), "https://inference.negbeta.com/v1"),
+    "onton": (("ONTON_API_KEY",), "https://2csff3s6ypgymlqa.ontology.onton.com/v1"),
     "particle": (("PARTICLE_API_KEY",), "https://api.particle.ai/v1"),
     "primalabs": (("PRIMA_LABS_API_KEY",), "https://api.primalabs.ai/v1"),
     "liquid": (("LIQUID_API_KEY",), "https://api.liquid.ai/openai/v1"),
