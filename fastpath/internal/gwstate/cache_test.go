@@ -154,6 +154,18 @@ func newTestCache(t *testing.T, r *fakeReader, c *clock, change ...func(*CacheCo
 	return cache
 }
 
+// bubble is synctest.Test with a limit of real time: a minute, which a passing
+// test never nears, after which the process stops with every goroutine's
+// stack. A goroutine at a mutex stops the bubble's clock and is no deadlock to
+// it, so code that holds a lock across a call a test is holding would
+// otherwise hang the test.
+func bubble(t *testing.T, f func(t *testing.T)) {
+	t.Helper()
+	guard := time.AfterFunc(time.Minute, func() { panic(t.Name() + " is not over after a minute") })
+	defer guard.Stop()
+	synctest.Test(t, f)
+}
+
 // receive waits for a read to begin, failing the test rather than hanging
 // it when none does.
 func receive(t *testing.T, started <-chan string) {
@@ -869,7 +881,7 @@ func TestUsable(t *testing.T) {
 // older version, whatever reads ran across the eviction, with lookups,
 // evictions and refreshes at once.
 func TestNoEvictionIsUndone(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble(t, func(t *testing.T) {
 		r, c := newFakeReader(), start()
 		r.afterRead = func() {
 			time.Sleep(time.Duration(rand.Int64N(int64(200 * time.Microsecond))))

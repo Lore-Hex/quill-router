@@ -694,9 +694,11 @@ func TestStopCancelsAReadUnderWay(t *testing.T) {
 func TestALoopsCallEndsAtAnInterval(t *testing.T) {
 	const interval = 10 * time.Millisecond
 	// second ticks the loop into the call, and again once it is ready, which
-	// must be at the interval and no sooner.
-	second := func(t *testing.T, ticks chan<- time.Time) {
+	// must be at the interval and no sooner, and make the call again. calls
+	// counts the calls begun.
+	second := func(t *testing.T, ticks chan<- time.Time, calls func() int) {
 		t.Helper()
+		before := calls()
 		tick(t, ticks)
 		time.Sleep(interval - 1)
 		synctest.Wait()
@@ -707,6 +709,10 @@ func TestALoopsCallEndsAtAnInterval(t *testing.T) {
 		}
 		time.Sleep(1)
 		tick(t, ticks)
+		synctest.Wait()
+		if n := calls() - before; n != 2 {
+			t.Fatalf("%d calls began on two ticks", n)
+		}
 	}
 	t.Run("heartbeat", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
@@ -717,9 +723,9 @@ func TestALoopsCallEndsAtAnInterval(t *testing.T) {
 			}
 			defer n.Stop()
 			b.mu.Lock()
-			b.block = make(chan struct{})
+			b.block, b.entered = make(chan struct{}), make(chan struct{}, 10)
 			b.mu.Unlock()
-			second(t, ticks)
+			second(t, ticks, func() int { return len(b.entered) })
 		})
 	})
 	t.Run("read", func(t *testing.T) {
@@ -732,7 +738,7 @@ func TestALoopsCallEndsAtAnInterval(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer w.Stop()
-			second(t, ticks)
+			second(t, ticks, func() int { return len(g.began) })
 		})
 	})
 }
@@ -957,19 +963,26 @@ func TestStopEndsAWriteUnderWay(t *testing.T) {
 		b.block, b.entered = make(chan struct{}), make(chan struct{}, 1)
 		b.cancelled, b.release, b.returned = make(chan struct{}), make(chan struct{}), make(chan struct{})
 		b.mu.Unlock()
+		// A test that fails lets the write go, so Stop can end.
+		letGo := sync.OnceFunc(func() { close(b.release) })
+		t.Cleanup(letGo)
 		result := make(chan error, 1)
 		go func() { result <- n.SetState(context.Background(), store.Withdrawn) }()
 		atOnce(t, b.entered, "the write did not begin")
 		stopped := make(chan struct{})
+		began := time.Now()
 		go func() {
 			n.Stop()
 			close(stopped)
 		}()
 		// Stop cancels the write first, then waits at the node's lock, so from
 		// here the clock stands still until the write is let go: a Stop that
-		// waits before it cancels never gets there.
+		// waits before it cancels never gets there, or gets there late.
 		<-b.cancelled
 		<-n.done
+		if took := time.Since(began); took != 0 {
+			t.Fatalf("Stop cancelled the write and ended the loop after %v, want at once", took)
+		}
 		// The write is held until Stop is seen waiting for the state change
 		// that made it, at the node's lock.
 		for !blockedIn("(*Node).Stop", "sync.Mutex.Lock") {
@@ -980,7 +993,7 @@ func TestStopEndsAWriteUnderWay(t *testing.T) {
 			}
 			runtime.Gosched()
 		}
-		close(b.release)
+		letGo()
 		atOnce(t, stopped, "Stop did not return once the write did")
 		select {
 		case <-b.returned:
