@@ -2185,7 +2185,7 @@ def test_provider_and_console_portal_handle_stopped_book(
         ttl_seconds=3600,
     )
     client.cookies.set("tr_session", raw_session)
-    STORE.grant_provider_access(user.id, "chutes", role="viewer")
+    STORE.grant_provider_access(user.id, "chutes", role="admin")
     ws = STORE.list_workspaces_for_user(user.id)[0]
 
     # Fetch real CSRF token from the offers page.
