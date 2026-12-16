@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from trusted_router.services import fastpath_frontdoor as frontdoor
-from trusted_router.storage_gcp_io import spanner_rpc_deadline
+from trusted_router.storage_gcp_io import SpannerTransportReset, spanner_rpc_deadline
 from trusted_router.storage_models import (
     GatewayAuthorization,
     Generation,
@@ -298,9 +298,8 @@ RECONCILED_REFUND_SYNTHETIC = "refunded_synthetic"
 RECONCILED_SETTLED_WITHOUT_INTENT = "settled_without_intent"
 RECONCILED_PENDING = "pending"
 RECONCILED_SKIPPED = "skipped"
-# Not reached within the pass's time, or cut off by it: left unsettled, its
-# expiry five minutes on from the reaper's renewal, so a pass after that finds
-# it again.
+# Not reached within the pass's time, or cut off by it or by a reset of its
+# commit: the next pass finds it, unless that commit had landed.
 RECONCILED_DEFERRED = "deferred"
 
 # Past the hold's end of life by this much, a disposition still pending is
@@ -334,7 +333,6 @@ def reconcile_reaped(
     now: dt.datetime,
     grace_seconds: int,
     has_intent: Callable[[str], bool] | None = None,
-    push_expiry: bool = True,
 ) -> str:
     """A leased row the reaper found expired (docs/design/fast-admission-
     streams.md section 6.4): its hold is the lease's, which ends it, so
@@ -352,9 +350,7 @@ def reconcile_reaped(
       told as fastpath.settled_without_intent and left;
     - anything else, a front door that does not answer, answers an error, or
       does not serve the read: pending, never refunded. The row's expiry is
-      pushed out by the grace (unless `push_expiry` is false: the reaper's
-      own pass already pushed it), so the next pass asks again, and a
-      pending disposition past the hold's end of life plus LEASED_REAP_OVERDUE
+      pushed out by the grace, so the next pass asks again, and a pending disposition past the hold's end of life plus LEASED_REAP_OVERDUE
       is told as fastpath.leased_reap_overdue.
     """
     authorization = store.get_gateway_authorization(authorization_id)
@@ -362,8 +358,8 @@ def reconcile_reaped(
         return RECONCILED_SKIPPED
 
     def push() -> None:
-        if push_expiry:
-            _push_expiry(store, authorization, now=now, grace_seconds=grace_seconds)
+        _push_expiry(store, authorization, now=now, grace_seconds=grace_seconds)
+
     answer: frontdoor.Disposition | None = None
     if client is not None:
         try:
@@ -511,31 +507,32 @@ def reconcile_each(
     grace_seconds: int,
     has_intent: Callable[[str], bool] | None = None,
     deadline: float | None = None,
-    finish_by: float | None = None,
     clock: Callable[[], float] = time.monotonic,
-    push_expiry: bool = True,
 ) -> dict[str, str]:
     """reconcile_reaped for each of a reaper pass's leased rows, in the order
     given, one's failure that one's error alone: each one's outcome. None is
-    started past `deadline` (of `clock`): those are deferred to the next
-    pass. Every Spanner call of a row, its re-reads included, ends by
-    `finish_by`, and a row cut off by it is deferred too: nothing it did is
-    partial, since each write is one transaction, and the row stays
-    unsettled for a later pass. Its front-door call has its own timeout.
-    `push_expiry` false leaves each row's expiry as the reaper's pass left
-    it, already pushed out (storage_gcp_authorize.LEASED_RESCAN_SECONDS)."""
+    started past `deadline` (of `clock`), and every Spanner call of a row,
+    its re-reads included, ends by it: a row not started or cut off is
+    deferred to the next pass. So is one whose commit Spanner's transport
+    reset, which the client would wait out in sleeps no deadline ends. Each
+    write is one transaction, so a deferred row is either as it was or, its
+    commit's answer lost, recorded in full, and then a later pass does not
+    find it. Its front-door call has its own timeout."""
     outcomes: dict[str, str] = {}
     for authorization_id in authorization_ids:
-        if deadline is not None and clock() >= deadline:
+        remaining = None if deadline is None else deadline - clock()
+        if remaining is not None and remaining <= 0:
             outcomes[authorization_id] = RECONCILED_DEFERRED
             continue
-        remaining = None if finish_by is None else finish_by - clock()
-        scope = nullcontext() if remaining is None else spanner_rpc_deadline(time.monotonic() + remaining)
+        # The cap on each call is the row's whole time: having one is what
+        # ends a reset commit at once (storage_gcp_io).
+        scope = nullcontext() if remaining is None else spanner_rpc_deadline(
+            time.monotonic() + remaining, max_rpc_seconds=remaining)
         try:
             with scope:
                 outcomes[authorization_id] = _reconcile_one(
                     client, store, authorization_id, now=now, grace_seconds=grace_seconds, has_intent=has_intent,
-                    spent=lambda: finish_by is not None and clock() >= finish_by, push_expiry=push_expiry,
+                    spent=lambda: deadline is not None and clock() >= deadline,
                 )
         except Exception:  # noqa: BLE001 - one row's failure must not end the pass
             # Only entering a scope already spent gets here (its first check
@@ -553,22 +550,21 @@ def _reconcile_one(
     grace_seconds: int,
     has_intent: Callable[[str], bool] | None,
     spent: Callable[[], bool],
-    push_expiry: bool = True,
 ) -> str:
     """One row's reconcile, whose failure is its outcome, never raised."""
     try:
         return reconcile_reaped(
             client, store, authorization_id, now=now, grace_seconds=grace_seconds, has_intent=has_intent,
-            push_expiry=push_expiry,
         )
-    except Exception:  # noqa: BLE001 - one row's failure must not end the pass
-        if spent():
+    except Exception as exc:  # noqa: BLE001 - one row's failure must not end the pass
+        if spent() or isinstance(exc, SpannerTransportReset):
             logger.warning("fastpath leased reap reconcile cut off authorization_id=%s", authorization_id)
             return RECONCILED_DEFERRED
         if _settled_now(store, authorization_id) is True:
             # Another writer's commit won the row (the records commit
-            # refuses a settled one): nothing was written here.
-            logger.info("fastpath leased reap reconcile lost to a settle authorization_id=%s", authorization_id)
+            # refuses a settled one), or this one's landed and its answer
+            # was lost.
+            logger.info("fastpath leased reap reconcile found its row settled authorization_id=%s", authorization_id)
             return RECONCILED_SKIPPED
         logger.exception("fastpath leased reap reconcile failed authorization_id=%s", authorization_id)
         return "error"

@@ -23,7 +23,7 @@ from trusted_router.services.settle_outbox_apply import (
 from trusted_router.services.settle_outbox_audit import row_ref as _row_ref
 from trusted_router.storage import STORE
 from trusted_router.storage_errors import is_deterministic_store_error
-from trusted_router.storage_gcp_authorize import LEASED_RESCAN_SECONDS, ReapPassResult
+from trusted_router.storage_gcp_authorize import ReapPassResult
 from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox, frozen_intent_inputs
 from trusted_router.storage_models import SettleOutboxRow, generation_id_for_authorization
 from trusted_router.synthetic.alerts import ops_alert
@@ -59,13 +59,11 @@ _RELEASED_EXPIRED_SYNTHETIC_METRIC = "gateway_hold_released_expired_synthetic_to
 # as ``deferred`` and stay leased until the lease lapses.
 _DRAIN_BUDGET_SECONDS = 240.0
 # After the row loop and the reaper's pass, each leased row the pass left is read
-# from its lease. Measured from the drain's start on _monotonic, no row is started
-# from _RECONCILE_BUDGET_SECONDS on, and every Spanner call of one ends within
-# _ROW_SECONDS after that (the lease read between them has 1.5 s of its own), so
-# the last ends inside the 300 s request. A row not reached waits for the next
-# pass, its expiry moved on.
-_RECONCILE_BUDGET_SECONDS = 265.0
-_ROW_SECONDS = 20.0
+# from its lease, until this long after the drain began on _monotonic: no row is
+# started and no Spanner call runs past it (a lease read has 1.5 s of its own).
+# The rest of the 300 s request is the job heartbeat's, a transaction of up to
+# 20 s. A row not reached is due at the next pass.
+_RECONCILE_BUDGET_SECONDS = 275.0
 _shuffle = random.shuffle
 # The claim lease must cover the whole budget (plus the claim pass itself) so a
 # row cannot lose its lease mid-run and be resolved by two workers at once.
@@ -223,11 +221,7 @@ def _reconcile_leased(reap_result: ReapPassResult, *, deadline: float) -> dict[s
         grace_seconds=settings.heartbeat_grace_seconds,
         has_intent=has_intent,
         deadline=deadline,
-        finish_by=deadline + _ROW_SECONDS,
         clock=_monotonic,
-        # The pass that found each row pushed its expiry out already; a
-        # second write would only move it a few seconds more.
-        push_expiry=settings.heartbeat_grace_seconds > LEASED_RESCAN_SECONDS,
     )
     counts = Counter(outcomes.values())
     logger.info("fastpath leased reap reconciled %s", json.dumps(counts, sort_keys=True, separators=(",", ":")))

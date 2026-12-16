@@ -576,8 +576,9 @@ Python's reaper:
 
 - never books or decides a row with `fastpath_envelope`: its pass returns
   such a row as `SettleOutcome.LEASED` before anything could be booked,
-  moves only its expiry five minutes on (`LEASED_RESCAN_SECONDS`), and
-  hands it to the reconcile below;
+  moves only its expiry up to the pass's own time, so a row the reconcile
+  does not reach is due at the next pass, behind every hold that expired
+  before this one, and hands it to the reconcile below;
 - reads `/v1/disposition` for every leased row, with or without
   `started_at` (until #3329's step 4 it finalized one with no `started_at`
   `refunded` without asking, which a settle the lease had won then found
@@ -592,8 +593,7 @@ Python's reaper:
   disagrees with itself, is left pending; `settled` leaves it to the row's
   intents, and alerts when none is pending or dead, a settle's or a refund's
   (a settle the lease booked that Python never recorded); `pending` pushes the expiry out by
-  the grace (a write the drain skips when the grace is no longer than the
-  reaper's own five-minute renewal) and alerts once the hold's end of life
+  the grace and alerts once the hold's end of life
   plus 2 h 40 min (`LEASED_REAP_OVERDUE`) has passed, for every leased row
   (`started_at` is this control plane's own commit and shows nothing about
   whether the lease ever learned of the hold, and an owner that stops without

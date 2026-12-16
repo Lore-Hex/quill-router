@@ -27,7 +27,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 from google.api_core.exceptions import AlreadyExists, GoogleAPICallError
@@ -1052,14 +1052,6 @@ class OneCommitSettleDeclined(Exception):
         self.reason = reason
 
 
-# A leased row the reaper finds expires again this long after the pass, the
-# drain's interval: the reconcile that reads its disposition may not reach it
-# within its budget, and a row it leaves would otherwise keep its old expiry,
-# first in the next scan, and enough of them would fill the scan's limit
-# with rows only the lease can end, ahead of holds the reaper ends itself.
-LEASED_RESCAN_SECONDS = 300
-
-
 def renew_leased_reservation_expiry(transaction: Any, pt: Any, reservation_id: str, until: datetime) -> int:
     """The open reservation expires again at `until`, never sooner than it
     would: SpannerStore.extend_reservation_expiry's statement, in the
@@ -1847,11 +1839,11 @@ def _finalize_reaped_reservation_atomic(
             # (docs/design/fast-admission-streams.md section 6.4). Never a
             # refund of its own: a stream would be charged and recorded
             # refunded, and a settle the lease took would have no record.
-            # Its expiry moves on, so a row the reconcile does not reach is
-            # not first in the next scan (LEASED_RESCAN_SECONDS).
-            if renew_leased_reservation_expiry(
-                transaction, pt, reservation_id, reap_timestamp + timedelta(seconds=LEASED_RESCAN_SECONDS),
-            ) != 1:
+            # Its expiry moves up to this pass: a row the reconcile does not
+            # reach is due at the next pass, behind every hold that expired
+            # before this one, so such rows cannot fill the scan's limit pass
+            # after pass ahead of holds the reaper ends itself.
+            if renew_leased_reservation_expiry(transaction, pt, reservation_id, reap_timestamp) != 1:
                 raise _ReapGuardLost("leased reservation renewal guard lost")
             return _ReapOneResult(
                 SettleOutcome.LEASED,
