@@ -1165,10 +1165,18 @@ _SYNTHETIC_COMBINED_JOB_JSON = json.dumps(
     {
         "metadata": {"name": "trusted-router-synthetic-harness"},
         "spec": {
+            # gcloud prints annotations on the execution template; the task
+            # template under it has only a spec.
             "template": {
+                "metadata": {
+                    "annotations": {
+                        "run.googleapis.com/client-name": "gcloud",
+                        "run.googleapis.com/client-version": "1.0.0",
+                        "run.googleapis.com/execution-environment": "gen2",
+                    }
+                },
                 "spec": {
                     "template": {
-                        "metadata": {"annotations": {}},
                         "spec": {
                             "serviceAccountName": (
                                 "44325983244-compute@developer.gserviceaccount.com"
