@@ -628,6 +628,7 @@ func (l *Lease) unput(auth string) {
 func (l *Lease) syncPut(auth string, h *hold) {
 	l.unput(auth)
 	if !h.hasStored || !holdRowEqual(h.row, h.stored) {
+		h.row = withoutRefusedBytes(h.row)
 		h.putBytes = l.holdRowWriteBytes(h.row)
 		l.put[auth] = true
 		l.putBytes = store.SatAdd(l.putBytes, h.putBytes)
@@ -840,16 +841,16 @@ func (l *Lease) manifest(r record.Record) {
 		var stored store.HoldRow
 		var hasStored bool
 		if h := l.holds[held.Auth]; h != nil {
+			if !snapshotIsWhole(h.row) {
+				// Part of a snapshot says neither what to charge nor that
+				// nothing is owed: the hold stays as it is, and is not reaped.
+				continue
+			}
 			stored, hasStored = h.stored, h.hasStored
 			older := row
 			if h.row.SnapshotOwnerSeq.Valid &&
 				(!row.SnapshotOwnerSeq.Valid || h.row.SnapshotOwnerSeq.Int64 > row.SnapshotOwnerSeq.Int64) {
 				row, older = h.row, row
-				// An earlier release stored any usage that was not empty. A
-				// commit refuses what does not decode, and a reap omits it.
-				if record.ValidateStoredHoldUsage(row.SnapshotUsage) != nil {
-					row.SnapshotUsage = nil
-				}
 			} else {
 				older = h.row
 			}
@@ -908,6 +909,30 @@ func (l *Lease) applyTick(r record.Record, published time.Time) Outcome {
 func holdHasSnapshotEvidence(h store.HoldRow) bool {
 	return h.SnapshotSeq.Valid || h.RunningCharge.Valid ||
 		h.SnapshotHash != nil || h.SnapshotUsage != nil || h.ReapBasis != nil
+}
+
+// snapshotIsWhole reports whether a hold row has no part of a snapshot, or the
+// sequences and charge that a reap needs.
+func snapshotIsWhole(h store.HoldRow) bool {
+	if !h.SnapshotOwnerSeq.Valid {
+		return !holdHasSnapshotEvidence(h)
+	}
+	return h.SnapshotOwnerSeq.Int64 > 0 && h.SnapshotSeq.Valid && h.RunningCharge.Valid
+}
+
+// withoutRefusedBytes is a hold row as a commit takes it: without empty bytes,
+// and without usage that does not decode. Neither was refused before, so a
+// stored row may have them. The charge and sequences stay.
+func withoutRefusedBytes(h store.HoldRow) store.HoldRow {
+	for _, b := range []*[]byte{&h.SnapshotHash, &h.SnapshotUsage, &h.ReapBasis} {
+		if len(*b) == 0 {
+			*b = nil
+		}
+	}
+	if record.ValidateStoredHoldUsage(h.SnapshotUsage) != nil {
+		h.SnapshotUsage = nil
+	}
+	return h
 }
 
 // validateReapRow checks the snapshot a drain-log reap says it charged. Zero

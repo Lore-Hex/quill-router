@@ -786,13 +786,8 @@ type reapMoney struct {
 // member applies as the hold's winner at a later tick unless a terminal was
 // there first. It reports false if the member was dropped to be read again.
 func (rt *Runtime) reap(ctx context.Context, h *held, hold store.HoldRow, at time.Time) bool {
-	if !hold.SnapshotOwnerSeq.Valid {
-		if !hold.Listed || holdHasSnapshotEvidence(hold) {
-			rt.journal.printf("reap invalid hold", "auditor: refusing reap of lease %s: zero-reap hold unlisted or has snapshot evidence", h.id)
-			return true
-		}
-	} else if hold.SnapshotOwnerSeq.Int64 < 1 || !hold.SnapshotSeq.Valid || !hold.RunningCharge.Valid {
-		rt.journal.printf("reap invalid hold", "auditor: refusing reap of lease %s: hold snapshot fields are inconsistent", h.id)
+	if !snapshotIsWhole(hold) || (!hold.SnapshotOwnerSeq.Valid && !hold.Listed) {
+		rt.journal.printf("reap invalid hold", "auditor: refusing reap of lease %s: the hold has part of a snapshot, or none and is not listed", h.id)
 		return true
 	}
 	usage, counts, endpoint, err := record.DecodeHoldUsage(hold.SnapshotUsage)

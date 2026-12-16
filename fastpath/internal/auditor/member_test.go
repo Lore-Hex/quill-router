@@ -20,6 +20,7 @@ import (
 
 	"cloud.google.com/go/spanner"
 	sppb "cloud.google.com/go/spanner/apiv1/spannerpb"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -2407,7 +2408,7 @@ func TestHeartbeatReplaceClearManifestMergeAndReapUnwrap(t *testing.T) {
 		}
 		hh := record.HeldHold{Auth: "a", Estimate: 100, Deadline: deadline, Boot: hhBoot}
 		if mc.chunkSnap != nil {
-			hh.Snapshot, hh.SnapshotSeq, hh.Basis = mc.chunkSnap, mc.chunkSeq, []byte("terms")
+			hh.Snapshot, hh.SnapshotSeq, hh.Basis = mc.chunkSnap, mc.chunkSeq, []byte("chunk terms")
 		}
 		apply(t, lm, Applied, chunkRec(4, hh), manifestRec(5, digestOf(t, hh), 4))
 		assertIncrementalExact(t, lm, mc.name)
@@ -2415,6 +2416,13 @@ func TestHeartbeatReplaceClearManifestMergeAndReapUnwrap(t *testing.T) {
 		if !gotRow.Listed || !bytesEqualNil(gotRow.SnapshotUsage, mc.wantUsage) || !bytes.Equal(gotRow.SnapshotHash, mc.wantHash) ||
 			gotRow.RunningCharge.Int64 != mc.wantRun || gotRow.SnapshotOwnerSeq.Int64 != mc.wantSeq {
 			t.Errorf("%s: got row %+v", mc.name, gotRow)
+		}
+		wantBasis := "terms"
+		if mc.chunkSnap != nil && mc.chunkSeq >= mc.curSeq {
+			wantBasis = "chunk terms"
+		}
+		if string(gotRow.ReapBasis) != wantBasis {
+			t.Errorf("%s: basis = %q, want %q", mc.name, gotRow.ReapBasis, wantBasis)
 		}
 		if mc.chunkBoot != nil && !bytes.Equal(gotRow.Boot, mc.wantBoot) {
 			t.Errorf("%s: boot = %q, want %q", mc.name, gotRow.Boot, mc.wantBoot)
@@ -2791,6 +2799,100 @@ func TestApplyRowReapGuards(t *testing.T) {
 			}
 			assertLeaseUnchanged(t, "guard precedence", before, l)
 		}
+	}
+}
+
+// Whatever snapshot columns a hold's stored row has, no record applied over it
+// makes a request that a commit refuses, loses a stored charge, or lists the
+// hold for a reap at zero.
+func TestNoStoredHoldStopsItsLeaseCommits(t *testing.T) {
+	_, client := storetest.StartFakeSpanner(t)
+	s, err := store.New(client, store.Config{LiveFor: time.Hour, Window: 30 * time.Second, Skew: 2 * time.Second,
+		PublishDeadline: 5 * time.Second, MaxLife: 5 * time.Minute, Grace: time.Minute, Allowance: 1_000_000, RequiredTier: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Commit checks its requests before it looks at its context.
+	done, cancel := context.WithCancel(t.Context())
+	cancel()
+	wrapped := mustEncodeUsage(t, &record.Snapshot{GatewaySeq: 2, Hash: sum("w"), Usage: []byte(`{"tokens":11}`), Running: 10,
+		Deadline: deadline, Counts: sampleCounts(5, 6), Endpoint: "ep"})
+	null := spanner.NullInt64{}
+	num := func(n int64) spanner.NullInt64 { return spanner.NullInt64{Int64: n, Valid: true} }
+	heldAt := func(seq int64) record.HeldHold {
+		h := record.HeldHold{Auth: "a", Estimate: 100, Deadline: deadline, Boot: boot}
+		if seq > 0 {
+			h.Snapshot, h.SnapshotSeq, h.Basis = hb(seq, "a", 1, 3).Snapshot, seq, []byte("chunk terms")
+		}
+		return h
+	}
+	other := record.HeldHold{Auth: "b", Estimate: 100, Deadline: deadline, Boot: boot}
+	manifest := func(h record.HeldHold) []record.Record {
+		return []record.Record{chunkRec(10, h, other), manifestRec(11, digestOf(t, h, other), 10)}
+	}
+	applied := map[string][]record.Record{
+		"heartbeat": {hb(10, "a", 3, 12)}, "no snapshot": manifest(heldAt(0)),
+		"older snapshot": manifest(heldAt(4)), "newer snapshot": manifest(heldAt(6)),
+	}
+	tried := 0
+	for _, owner := range []spanner.NullInt64{null, num(0), num(5)} {
+		for _, gseq := range []spanner.NullInt64{null, num(2)} {
+			for _, running := range []spanner.NullInt64{null, num(10)} {
+				for _, hash := range [][]byte{nil, {}, sum("w")} {
+					for _, usage := range [][]byte{nil, {}, {0x01, 0x02}, []byte(`{"tokens":7}`), wrapped} {
+						for _, basis := range [][]byte{nil, {}, []byte("terms")} {
+							stored := store.HoldRow{AuthorizationID: "a", Estimate: 100, Deadline: deadline, SnapshotSeq: gseq,
+								RunningCharge: running, SnapshotOwnerSeq: owner, SnapshotHash: hash, SnapshotUsage: usage, ReapBasis: basis}
+							bare := !owner.Valid && !gseq.Valid && !running.Valid && hash == nil && usage == nil && basis == nil
+							whole := owner.Int64 == 5 && gseq.Valid && running.Valid
+							for name, recs := range applied {
+								tried++
+								ld := loaded("open")
+								ld.Lease.AppliedSeq, ld.Holds = 9, []store.HoldRow{stored}
+								l, err := Load(ref, ld, 2*time.Second)
+								if err != nil {
+									t.Fatal(err)
+								}
+								if err := l.LoadWinners(ld.Lease, nil); err != nil {
+									t.Fatal(err)
+								}
+								apply(t, l, Applied, recs...)
+								assertIncrementalExact(t, l, name)
+								if _, _, err := s.Commit(done, []store.CommitRequest{l.Request()}); spanner.ErrCode(err) != codes.Canceled {
+									t.Fatalf("%s over %+v: commit refused: %v", name, stored, err)
+								}
+								got := l.holds["a"].row
+								switch {
+								case name == "heartbeat":
+									if got.RunningCharge != num(12) || got.SnapshotOwnerSeq != num(10) {
+										t.Fatalf("heartbeat over %+v: %+v", stored, got)
+									}
+									continue
+								case !bare && !whole:
+									if !holdRowEqual(got, stored) {
+										t.Fatalf("%s changed part of a snapshot %+v to %+v", name, stored, got)
+									}
+								case whole && name != "newer snapshot":
+									if !got.Listed || got.RunningCharge != running || got.SnapshotOwnerSeq != owner || got.SnapshotSeq != gseq {
+										t.Fatalf("%s over %+v lost the newer snapshot: %+v", name, stored, got)
+									}
+								default:
+									if !got.Listed || got.SnapshotOwnerSeq.Valid != (name != "no snapshot") {
+										t.Fatalf("%s over %+v: %+v", name, stored, got)
+									}
+								}
+								if b := l.holds["b"]; b == nil || !b.row.Listed {
+									t.Fatalf("%s over %+v: the other hold is not listed", name, stored)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if tried != 3*2*2*3*5*3*4 {
+		t.Fatalf("tried %d cases", tried)
 	}
 }
 
