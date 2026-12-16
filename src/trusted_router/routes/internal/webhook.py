@@ -35,6 +35,7 @@ from trusted_router.config import Settings
 from trusted_router.errors import api_error
 from trusted_router.money import MICRODOLLARS_PER_CENT
 from trusted_router.routes.helpers import json_body
+from trusted_router.safe_logging import safe_log
 from trusted_router.services.auto_refill import AUTO_REFILL_PAYMENT_METHOD_TYPES
 from trusted_router.services.paused_topup import alert_held_topup
 from trusted_router.services.reserved_tokens import KIND, handle_reservation_event
@@ -392,6 +393,11 @@ def _handle_stripe_event(
                     workspace_id,
                     amount_microdollars=amount_microdollars,
                     payment_method="stripe_auto_refill",
+                    log_amount=_auto_refill_amount_matches_charge(
+                        metadata=metadata,
+                        amount_microdollars=amount_microdollars,
+                        payment_intent_amount_cents=obj.get("amount"),
+                    ),
                 )
                 alert_held_topup(
                     STORE,
@@ -431,7 +437,9 @@ def _handle_stripe_event(
             if isinstance(payment_method, str) and isinstance(customer_id, str):
                 method_type = _auto_refill_ineligible_method_type(payment_method, settings)
                 if method_type is not None:
-                    log.info(
+                    safe_log(
+                        log,
+                        logging.INFO,
                         "stripe_webhook.payment_method_not_saved workspace=%s type=%s",
                         workspace_id,
                         method_type,
@@ -568,7 +576,12 @@ def _auto_refill_method_still_eligible(
     try:
         method_type = _auto_refill_ineligible_method_type(payment_method_id, settings)
     except stripe.StripeError:
-        log.warning("stripe_webhook.auto_refill_pm_lookup_failed workspace=%s", workspace_id)
+        safe_log(
+            log,
+            logging.WARNING,
+            "stripe_webhook.auto_refill_pm_lookup_failed workspace=%s",
+            workspace_id,
+        )
         return False
     return method_type is None
 
@@ -818,3 +831,26 @@ def _auto_refill_credit_amount_microdollars(
     ):
         raise api_error(400, "Invalid Stripe refill amount", ErrorType.BAD_REQUEST)
     return amount_microdollars
+
+
+def _auto_refill_amount_matches_charge(
+    *,
+    metadata: dict[str, Any],
+    amount_microdollars: int,
+    payment_intent_amount_cents: Any,
+) -> bool:
+    """Whether principal plus fee equals what Stripe charged.
+
+    ``_auto_refill_credit_amount_microdollars`` already enforces this when the
+    PaymentIntent carries ``charge_amount_cents``. A legacy PaymentIntent is
+    credited from its metadata alone, so its amount is logged only when the
+    charge confirms it. One without a recorded fee charged just the principal.
+    """
+    if metadata.get("charge_amount_cents") is not None:
+        return True
+    if type(payment_intent_amount_cents) is not int:
+        return False
+    fee_raw = metadata.get("processing_fee_cents", "0")
+    if not (isinstance(fee_raw, str) and len(fee_raw) <= 20 and fee_raw.isascii() and fee_raw.isdigit()):
+        return False
+    return amount_microdollars // MICRODOLLARS_PER_CENT + int(fee_raw) == payment_intent_amount_cents

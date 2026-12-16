@@ -530,8 +530,13 @@ def record_credit_purchase(
     *,
     amount_microdollars: int,
     payment_method: str,
+    log_amount: bool = True,
 ) -> None:
-    """Record a credited purchase. Call only after payment-ledger dedupe wins."""
+    """Record a credited purchase. Call only after payment-ledger dedupe wins.
+
+    ``log_amount=False`` leaves the amount out of the log event when the payment
+    provider's charge does not confirm it.
+    """
     try:
         occurred_at = iso_now()
         try:
@@ -551,16 +556,14 @@ def record_credit_purchase(
             return
         if record is None:
             return
+        extra: dict[str, object] = {
+            "payment_method": payment_method[:32],
+            "purchase_number": record.purchase_count,
+        }
+        if log_amount:
+            extra["amount_microdollars"] = amount_microdollars
         try:
-            _log_conversion(
-                "acquisition.credit_purchase_completed",
-                record,
-                extra={
-                    "amount_microdollars": amount_microdollars,
-                    "payment_method": payment_method[:32],
-                    "purchase_number": record.purchase_count,
-                },
-            )
+            _log_conversion("acquisition.credit_purchase_completed", record, extra=extra)
         except Exception as exc:  # noqa: BLE001 - payment already committed; never fail webhook.
             _safe_warn(
                 "acquisition.purchase_log_failed",
