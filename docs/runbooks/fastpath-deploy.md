@@ -2603,7 +2603,8 @@ before proceeding.
 ### 3. Choose the aligned window and freeze timestamps
 
 Compare aligned 10-minute UTC buckets only (do not decide on
-`TXN_STATS_TOP_MINUTE` or a byte aggregate). Let `truncate_to_minute(t)` truncate `t` down to its UTC
+`TXN_STATS_TOP_MINUTE`, or on a byte aggregate in place of a bucket's own
+comparison). Let `truncate_to_minute(t)` truncate `t` down to its UTC
 minute (`:00Z`), and `minuteEnd(t) = truncate_to_minute(t) + 1m`.
 
 1. **`[START_UTC, END_UTC)`:** pick exact 10-minute UTC boundaries (`:00:00Z`,
@@ -2760,7 +2761,8 @@ timestamp and Spanner when it completes, so one commit can be missing from its
 own bucket and extra in the next. Two neighbouring buckets `B_j` and `B_j+1`
 that meet items 1 to 4 but not 5 are reconciled together iff
 `transactions - node_invocations` is `-1` in `B_j` and `+1` in `B_j+1`, and the
-node's `bucket_end_j` line has `successes > 0`. Each still meets item 6 alone.
+node's `bucket_end_j` line has `successes > 0`, with `node_invocations > 0` in
+`B_j+1` too. Each still meets item 6 alone.
 With `written = avg_bytes * attempt_count`, the commit that left `B_j` must also
 fit, whichever it was and whatever it wrote:
 
@@ -2774,10 +2776,11 @@ bucket does not cancel, a larger one, and one at `START_UTC` or `END_UTC`. These
 are totals, so they cannot prove that the missing commit and the extra one are
 the same, or that the aborts and retries of item 4 are.
 
-**Retries over the window.** The sum of `commit_retry_count` must be at most 2%
-of the sum of `transactions`. Healthy auditors stayed under 0.5% in any hour of
-four days (measured 2026-12-16), and under 3% in any one bucket. More is lock
-contention, which the release may have caused.
+**Retries.** `commit_retry_count` must be at most 5% of `transactions` in each
+bucket, or 3 if that is more, and at most 2% over the window. Healthy auditors
+stayed under 3% in any bucket and under 0.5% in any hour of four days (measured
+2026-12-16). More means that the commits contend or that Spanner is in trouble,
+and the release may be the cause.
 
 ### 7. Decision rule
 
@@ -2826,6 +2829,7 @@ pin revert (below).
     `sum(failure_classes) == failures`, `stats_callbacks == successes`,
     `stats_missing_callbacks == 0`, `stats_nil == 0`,
     `accepted_entries == committed_leases + refusals + malformed`,
+    `est_bytes_max <= est_bytes_sum <= attempts * est_bytes_max`,
     `late_attempts >= 0`, `in_flight >= 0`, or cumulative `late_total`
     monotonicity (`L_0.late_total == L_0.late_attempts`,
     `L_k.late_total == L_{k-1}.late_total + L_k.late_attempts`, or more across
@@ -2850,7 +2854,7 @@ pin revert (below).
     alerts/diagnostics through `COLLECT_UTC'`, and process identities); zero
     active reconciled buckets (`sum(node_successes) == 0` across `B_1..B_K`); or
     any bucket is not reconciled by step 6, alone or with one neighbour; or
-    retries exceed 2% of transactions over the window.
+    retries exceed step 6's limit in a bucket or over the window.
   - *(d) Per-bucket byte-model discrepancy:* step 6's item 6 fails in any
     bucket.
   - *(e) Liveness, watchdog, or CPU regression:* from `PROC_START_UTC` through
@@ -2869,8 +2873,9 @@ pin revert (below).
   below if need be, and evaluate again.
   Otherwise hold and find the transaction that one side cannot account for.
   `SPANNER_SYS.TXN_STATS_TOP_MINUTE` has the same columns by the minute for 6
-  hours. For retries above 2%, find what the commits contend with
-  (`SPANNER_SYS.LOCK_STATS_TOP_10MINUTE`). Neither is waived, and `START_UTC` never moves past a bucket that
+  hours. For retries, find what aborted the commits: lock contention
+  (`SPANNER_SYS.LOCK_STATS_TOP_10MINUTE`), a schema change, high CPU or a network
+  fault. Neither is waived, and `START_UTC` never moves past a bucket that
   failed. If the investigation clears the release, record it in the rollout
   log, repeat step 1 on `$CANARY_NODE`, and observe from its new
   `PROC_START_UTC`.

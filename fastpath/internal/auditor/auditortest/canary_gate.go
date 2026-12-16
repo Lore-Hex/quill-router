@@ -390,6 +390,10 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 		} else if tl.AcceptedEntries != sum {
 			fail("accepted_entries identity")
 		}
+		most := new(big.Int).Mul(big.NewInt(tl.Attempts), big.NewInt(tl.EstBytesMax))
+		if tl.EstBytesMax > tl.EstBytesSum || big.NewInt(tl.EstBytesSum).Cmp(most) > 0 {
+			fail("est_bytes identity")
+		}
 		if tl.LateAttempts < 0 || tl.InFlight < 0 {
 			fail("negative late or in_flight")
 		}
@@ -676,6 +680,9 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 				fail("counter overflow in bucket " + bEnd.Format(time.RFC3339))
 				continue
 			}
+			if retries > max(3, transactions/20) {
+				fail("retries exceed 5% of transactions in bucket " + bEnd.Format(time.RFC3339))
+			}
 			avg := new(big.Rat).SetFloat64(avgBytes)
 			written := new(big.Rat).Mul(avg, big.NewRat(attempts, 1))
 			fits := func(bytes *big.Rat, est int64) {
@@ -696,7 +703,7 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 			last := byEnd[bEnd]
 			switch diff := transactions - bInv; {
 			case was == nil && diff == 0:
-			case was != nil && diff == 1:
+			case was != nil && diff == 1 && bInv > 0:
 				// Whatever that commit wrote is in this bucket's bytes, so with them
 				// the bucket it left has all of its own.
 				fits(was.written.Add(was.written, written), was.est)
@@ -710,9 +717,9 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 			}
 		}
 	}
-	// Healthy auditors retry well under 1 commit in 100 over an hour.
+	// Healthy auditors retry under 1 commit in 200 over an hour.
 	if totalRetries > totalTransactions/50 {
-		fail("retries exceed 2% of transactions")
+		fail("retries exceed 2% of transactions in the window")
 	}
 	if totalSucc == 0 {
 		fail("zero active buckets")

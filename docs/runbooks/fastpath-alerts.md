@@ -918,6 +918,7 @@ Per-line invariants (checked by the one-node canary gate in
   `err == nil` calls to `acceptCommitResults`).
 - `stats_callbacks == successes` whenever `stats_missing_callbacks == 0` and no
   duplicate callback fired.
+- `est_bytes_max <= est_bytes_sum <= attempts * est_bytes_max`.
 - `late_attempts >= 0` and `in_flight >= 0`.
 - `late_total` is cumulative since process start and never resets:
   `L_0.late_total == L_0.late_attempts`, and

@@ -663,7 +663,7 @@ func TestEvalCanaryGateReconcilesBucketCounts(t *testing.T) {
 		{"one more", []node{{12, n(5)}}, [3]*row{{6, 6, 0, 0, 10}}, mismatch},
 
 		{"finished after the edge", []node{{20, n(5)}, {22, n(5)}}, [3]*row{{4, 4, 0, 0, 10}, {6, 6, 0, 0, 10}}, ""},
-		{"finished after the edge, into a quiet bucket", []node{{20, n(5)}}, [3]*row{{4, 4, 0, 0, 10}, {1, 1, 0, 0, 10}}, bytes},
+		{"finished after the edge, into a quiet bucket", []node{{20, n(5)}}, [3]*row{{4, 4, 0, 0, 10}, {1, 1, 0, 0, 0}}, mismatch},
 		{"aborted before the edge, retried after it", []node{{12, n(5)}, {21, n(5)}}, [3]*row{{6, 6, 1, 0, 10}, {5, 5, 0, 1, 10}}, inconsistent},
 		{"one more, then one fewer", []node{{12, n(5)}, {21, n(5)}}, [3]*row{{6, 6, 0, 0, 10}, {4, 4, 0, 0, 10}}, mismatch},
 		{"one fewer, none beside the edge", []node{{19, n(5)}, {22, n(5)}}, [3]*row{{4, 4, 0, 0, 10}, {6, 6, 0, 0, 10}}, mismatch},
@@ -726,28 +726,36 @@ func TestEvalCanaryGateReconcilesBucketCounts(t *testing.T) {
 		}
 	}
 
-	// A few retries pass, wherever they are, and more than 1 in 50 hold.
+	// Few retries pass, and many hold, in one bucket or over the window.
 	for _, tc := range []struct {
-		first, second, retries int64
-		want                   string
+		commits, retries [2]int64
+		want             string
 	}{
-		{100, 0, 2, ""}, {100, 0, 3, "retries exceed"}, {99, 0, 2, "retries exceed"},
-		{100, 100, 4, ""}, {100, 100, 5, "retries exceed"}, {1, 0, 1, "retries exceed"},
+		{[2]int64{200, 200}, [2]int64{8, 0}, ""},
+		{[2]int64{200, 200}, [2]int64{5, 4}, "in the window"},
+		{[2]int64{200, 199}, [2]int64{4, 4}, "in the window"},
+		{[2]int64{200, 1000}, [2]int64{10, 0}, ""},
+		{[2]int64{200, 1000}, [2]int64{11, 0}, "in bucket 2026-12-16T01:10:00Z"},
+		{[2]int64{1000, 200}, [2]int64{0, 11}, "in bucket 2026-12-16T01:20:00Z"},
+		{[2]int64{1000, 5}, [2]int64{0, 3}, ""},
+		{[2]int64{1000, 5}, [2]int64{0, 4}, "in bucket 2026-12-16T01:20:00Z"},
 	} {
-		in := makeWindowInput(2, 1, 1, 1, tc.first)
-		attempts := tc.first + tc.retries
-		in.BucketRows = []BucketRow{ValidBucketRow(in.StartUTC.Add(10*time.Minute), attempts, 100)}
-		in.BucketRows[0].CommitAbortCount, in.BucketRows[0].CommitRetryCount = &tc.retries, &tc.retries
-		if tc.second > 0 {
-			more := makeWindowInput(1, 0, 0, 0, tc.second)
-			line := strings.Replace(more.Lines[slices.IndexFunc(more.Lines, func(l string) bool { return !strings.Contains(l, " attempts=0 ") })],
-				"window_end=2026-12-16T01:02", "window_end=2026-12-16T01:12", 1)
-			in.Lines[slices.IndexFunc(in.Lines, func(l string) bool { return strings.Contains(l, "T01:12:") })] = line
-			in.BucketRows = append(in.BucketRows, ValidBucketRow(in.EndUTC, tc.second, 100))
+		in := makeWindowInput(2, 1, 1, 1, tc.commits[0])
+		in.BucketRows = nil
+		for i, commits := range tc.commits {
+			end := in.StartUTC.Add(time.Duration(i)*10*time.Minute + 2*time.Minute)
+			l := slices.IndexFunc(in.Lines, func(l string) bool { return strings.Contains(l, "window_end="+end.Format(time.RFC3339)) })
+			if i > 0 {
+				in.Lines[l] = formatTallyLine(Tally{WindowEnd: end, PeriodSeconds: 60, Rounds: 60, Attempts: commits, Successes: commits,
+					StatsCallbacks: commits, AcceptedEntries: commits, CommittedLeases: commits, EstBytesSum: 20_000 * commits, EstBytesMax: 20_000})
+			}
+			b := ValidBucketRow(in.StartUTC.Add(time.Duration(i+1)*10*time.Minute), commits+tc.retries[i], 100)
+			b.CommitAbortCount, b.CommitRetryCount = &tc.retries[i], &tc.retries[i]
+			in.BucketRows = append(in.BucketRows, b)
 		}
 		res := EvalCanaryGate(in)
 		if res.Cleared != (tc.want == "") || tc.want != "" && !(len(res.Reasons) == 1 && res.HasReason(tc.want)) {
-			t.Errorf("%d retries of %d and %d: %+v, want %q", tc.retries, tc.first, tc.second, res, tc.want)
+			t.Errorf("%d retries of %d commits: %+v, want %q", tc.retries, tc.commits, res, tc.want)
 		}
 	}
 
@@ -759,6 +767,8 @@ func TestEvalCanaryGateReconcilesBucketCounts(t *testing.T) {
 		{"", func(*Tally) {}},
 		{inconsistent, func(tl *Tally) { tl.Skipped = 5 }},
 		{"conditional refusal", func(tl *Tally) { tl.Refusals, tl.AcceptedEntries = 1, 1 }},
+		{"est_bytes identity", func(tl *Tally) { tl.EstBytesMax = 1 }},
+		{"est_bytes identity", func(tl *Tally) { tl.EstBytesSum = 1 }},
 	} {
 		in := makeWindowInput(2, 1, 1, 1, 1)
 		tl := Tally{WindowEnd: in.EndUTC.Add(-5 * time.Minute), PeriodSeconds: 60, Rounds: 60}
