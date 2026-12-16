@@ -1178,12 +1178,16 @@ def test_pulse_samples_on_stall_recovers_and_stops_cleanly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     recovered = False
+    passes: list[float] = []
+    ticks = [100.0]
 
     def on_wait(wait: float, clock: list[float], diag: stall_dump.LoopStallDiagnostics) -> bool:
         nonlocal recovered
+        passes.append(clock[0])
         _advance(clock, wait)
         if not recovered and clock[0] >= 101.0:
             recovered = True
+            ticks.append(clock[0])
             diag.beat()
         return clock[0] >= 102.0
 
@@ -1207,7 +1211,13 @@ def test_pulse_samples_on_stall_recovers_and_stops_cleanly(
     assert "Timeout (" not in logs
     assert diag._finished.is_set()
     assert proc.waited == 1
-    assert len(beats) > 0 and len(beats) % stall_dump._BEAT.size == 0
+    # Each pass tells the helper two things: when the loop last ticked, and
+    # that Python ran just now, which is the pass's own time and not the
+    # tick's. With the tick's time there a blocked loop looks like a held GIL.
+    records = list(stall_dump._BEAT.iter_unpack(beats))
+    assert [at for kind, at in records if kind == b"P"] == passes
+    assert len(records) == 2 * len(passes)
+    assert sorted({at for kind, at in records if kind == b"T"}) == ticks
 
     def fail_wait(wait: float, clock: list[float], diag: stall_dump.LoopStallDiagnostics) -> bool:
         pytest.fail("stopped pulse must not wait")
