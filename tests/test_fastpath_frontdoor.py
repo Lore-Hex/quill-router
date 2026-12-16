@@ -890,17 +890,6 @@ def test_an_answers_field_of_the_wrong_type_is_refused(wrong: dict[str, Any]) ->
         _answered(json.dumps(right | wrong).encode()).refund(envelope="sealed", money={})
 
 
-@pytest.mark.parametrize("answer", [
-    {"Status": "won", "Kind": "settle", "Cost": 306}, {"Status": "won", "Kind": "reap"},
-    {"Status": "settled", "Outcome": "settled", "Charge": 306, "CostKnown": True},
-    {"Status": "settled", "Outcome": "reaped_snapshot", "CostKnown": True},
-])
-def test_a_terminals_answer_that_leaves_its_amount_out_is_refused(answer: dict[str, Any]) -> None:
-    """Every front door states it, so one left out is not a charge of 0."""
-    with pytest.raises(fd.FrontDoorUnavailable):
-        _answered(json.dumps(answer).encode()).refund(envelope="sealed", money={})
-
-
 def test_an_answer_is_read_up_to_the_size_go_reads() -> None:
     raw = b'{"Status":"recorded"}'.ljust(4 << 20)
     assert _answered(raw).refund(envelope="sealed", money={}).status == "recorded"

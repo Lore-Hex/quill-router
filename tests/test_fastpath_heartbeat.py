@@ -870,6 +870,7 @@ def test_a_client_is_never_given_counts_or_an_endpoint_alone(
     assert door.seen == []
 
 
+@pytest.mark.parametrize("on", [True, False])
 @pytest.mark.parametrize("leased", [True, False])
 @pytest.mark.parametrize(("usage", "fits"), [
     ({"reasoning_tokens": (1 << 63) - 1}, True),
@@ -878,9 +879,10 @@ def test_a_client_is_never_given_counts_or_an_endpoint_alone(
     ({"input_tokens": 1 << 62, "output_tokens": 1 << 62}, False),
 ])
 def test_counts_an_owner_could_not_keep_are_refused_before_the_row_is_written(
-    monkeypatch: pytest.MonkeyPatch, leased: bool, usage: dict[str, int], fits: bool,
+    monkeypatch: pytest.MonkeyPatch, on: bool, leased: bool, usage: dict[str, int], fits: bool,
 ) -> None:
-    """A stream without a lease has no owner, and is as it was."""
+    """Whether or not the counts are sent. A stream without a lease has no
+    owner, and is as it was."""
     _db, private, boot = _store(leased=leased)
     door = _Door(ACCEPT)
     _use(monkeypatch, _client(door))
@@ -893,13 +895,14 @@ def test_counts_an_owner_could_not_keep_are_refused_before_the_row_is_written(
     typed = SimpleNamespace(request_record_write_mode="typed", heartbeat_gateway_typed=row)
     monkeypatch.setattr(gateway, "typed_billing_store", lambda _store: typed)
     shape_counts.HEARTBEATS.clear()
+    settings = Settings(environment="test", fastpath_heartbeat_fields=on)
     raw = json.dumps(json.loads(_raw()) | {"usage": usage}).encode()
     if fits or not leased:
-        assert _beat(private, boot, raw)["accepted"] is True
+        assert _beat(private, boot, raw, settings)["accepted"] is True
         assert len(rows) == 1 and len(door.seen) == int(leased)
         return
     with pytest.raises(HTTPException) as raised:
-        _beat(private, boot, raw)
+        _beat(private, boot, raw, settings)
     assert raised.value.status_code == 400
     assert not rows and not door.seen
     assert shape_counts.HEARTBEATS.pending() == {"not_taken.bad_usage": 1}

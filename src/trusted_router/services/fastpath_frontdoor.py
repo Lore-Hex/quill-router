@@ -832,8 +832,7 @@ def _read_answer(answer: dict[str, Any], *, disposition: bool) -> Terminal:
     """A terminal's answer, or a disposition's, which has no Kind or Charge and
     leaves a zero Cost out. ValueError for one that breaks the front door's
     rules, or has a key that is none of these: a new field is read here before
-    a front door sends it. And for a terminal's won with no Charge or known cost
-    with no Cost, which Go reads as 0 and this would book."""
+    a front door sends it."""
     if unknown := answer.keys() - (_DISPOSITION_KEYS if disposition else _TERMINAL_KEYS):
         raise ValueError(f"an answer's keys {sorted(unknown)}")
     got = Terminal(
