@@ -728,6 +728,8 @@ func (rt *Runtime) drain(ctx context.Context, h *held, at time.Time) {
 				h.setPaused(h.paused, true)
 			case errors.Is(err, ErrPackFull):
 				h.setPaused(h.paused, true)
+			default:
+				rt.dropLease(h)
 			}
 			return
 		}
@@ -748,19 +750,21 @@ func (rt *Runtime) drain(ctx context.Context, h *held, at time.Time) {
 // 1: the hold's latest snapshot and the basis its first heartbeat brought,
 // from which the request records are written if the reap wins.
 type reapRecord struct {
-	V          int       `json:"v"`
-	Lease      string    `json:"lease"`
-	Auth       string    `json:"a"`
-	Estimate   int64     `json:"est"`
-	Ceiling    int64     `json:"ceil,omitempty"`
-	Charge     int64     `json:"charge"`
-	At         time.Time `json:"at"`
-	GatewaySeq int64     `json:"gseq,omitempty"`
-	Hash       []byte    `json:"hash,omitempty"`
-	Usage      []byte    `json:"usage,omitempty"`
-	OwnerSeq   int64     `json:"snap,omitempty"`
-	Basis      []byte    `json:"basis,omitempty"`
-	Boot       []byte    `json:"boot,omitempty"`
+	V          int            `json:"v"`
+	Lease      string         `json:"lease"`
+	Auth       string         `json:"a"`
+	Estimate   int64          `json:"est"`
+	Ceiling    int64          `json:"ceil,omitempty"`
+	Charge     int64          `json:"charge"`
+	At         time.Time      `json:"at"`
+	GatewaySeq int64          `json:"gseq,omitempty"`
+	Hash       []byte         `json:"hash,omitempty"`
+	Usage      []byte         `json:"usage,omitempty"`
+	OwnerSeq   int64          `json:"snap,omitempty"`
+	Basis      []byte         `json:"basis,omitempty"`
+	Boot       []byte         `json:"boot,omitempty"`
+	Counts     *record.Counts `json:"counts,omitempty"`
+	Endpoint   string         `json:"endpoint,omitempty"`
 }
 
 // reapMoney is a reap row's money fields.
@@ -782,6 +786,20 @@ type reapMoney struct {
 // member applies as the hold's winner at a later tick unless a terminal was
 // there first. It reports false if the member was dropped to be read again.
 func (rt *Runtime) reap(ctx context.Context, h *held, hold store.HoldRow, at time.Time) bool {
+	if !hold.SnapshotOwnerSeq.Valid {
+		if !hold.Listed || holdHasSnapshotEvidence(hold) {
+			rt.journal.printf("reap invalid hold", "auditor: refusing reap of lease %s: zero-reap hold unlisted or has snapshot evidence", h.id)
+			return true
+		}
+	} else if hold.SnapshotOwnerSeq.Int64 < 1 || !hold.SnapshotSeq.Valid || !hold.RunningCharge.Valid {
+		rt.journal.printf("reap invalid hold", "auditor: refusing reap of lease %s: hold snapshot fields are inconsistent", h.id)
+		return true
+	}
+	usage, counts, endpoint, err := record.DecodeHoldUsage(hold.SnapshotUsage)
+	if err != nil {
+		rt.journal.printf("reap invalid usage", "auditor: omitting undecodable snapshot usage on reap of lease %s", h.id)
+		usage, counts, endpoint = nil, nil, ""
+	}
 	bound, ceiling := hold.Estimate, int64(0)
 	if hold.Ceiling.Valid {
 		bound, ceiling = hold.Ceiling.Int64, hold.Ceiling.Int64
@@ -792,9 +810,10 @@ func (rt *Runtime) reap(ctx context.Context, h *held, hold store.HoldRow, at tim
 	}
 	full := encoded(reapRecord{V: 1, Lease: h.ref.LeaseID, Auth: hold.AuthorizationID, Estimate: hold.Estimate,
 		Ceiling: ceiling, Charge: charge, At: at, GatewaySeq: hold.SnapshotSeq.Int64, Hash: hold.SnapshotHash,
-		Usage: hold.SnapshotUsage, OwnerSeq: hold.SnapshotOwnerSeq.Int64, Basis: hold.ReapBasis, Boot: hold.Boot})
+		Usage: usage, OwnerSeq: hold.SnapshotOwnerSeq.Int64, Basis: hold.ReapBasis, Boot: hold.Boot,
+		Counts: counts, Endpoint: endpoint})
 	wctx, cancel := context.WithTimeout(ctx, rt.cfg.Wait)
-	_, err := rt.cfg.Records.Publish(hold.AuthorizationID, settlelog.FullRecord, full).Wait(wctx)
+	_, err = rt.cfg.Records.Publish(hold.AuthorizationID, settlelog.FullRecord, full).Wait(wctx)
 	cancel()
 	if err != nil {
 		return true

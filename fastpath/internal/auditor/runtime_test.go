@@ -3,6 +3,8 @@ package auditor
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,6 +29,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/settlelog"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
 )
@@ -8981,4 +8984,528 @@ func TestS1OfflineOpenToDrainingAndPausedEdgeCases(t *testing.T) {
 		t.Fatalf("readDrainCalls after next tick = %d, want 1", msT.readDrainCalls)
 	}
 	msT.mu.Unlock()
+}
+
+func TestRuntimeReapGuardsAndUnwrap(t *testing.T) {
+	wsRef := store.LeaseRef{Workspace: "ws-secret-private", LeaseID: "lease-reap-1"}
+	at := start.Add(5 * time.Minute)
+	newRT := func() (*Runtime, *captureReapStore, *fakeRecords, *[]string, *sync.Mutex) {
+		cs := &captureReapStore{}
+		recs := &fakeRecords{}
+		var logs []string
+		var logMu sync.Mutex
+		rt, err := New(Config{
+			Store: cs, Skew: 2 * time.Second, CommitEvery: time.Hour, MaxBatch: 1,
+			Retry: time.Millisecond, Grace: time.Minute, MaxLife: 5 * time.Minute,
+			Records: recs, Wait: time.Second,
+			logf: func(format string, args ...any) {
+				logMu.Lock()
+				logs = append(logs, fmt.Sprintf(format, args...))
+				logMu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rt, cs, recs, &logs, &logMu
+	}
+
+	// Valid wrapped hold (HTML-significant and 4-byte UTF-8) and zero-cost all-zero counts.
+	ep := "ep<a&b>-\U0001F600"
+	wantC := sampleCounts(20, 22)
+	wrap := mustEncodeUsage(t, &record.Snapshot{Usage: []byte(`{"tokens":42}`), Counts: wantC, Endpoint: ep})
+	zeroWrap := mustEncodeUsage(t, &record.Snapshot{Usage: []byte(`{"tokens":0}`), Counts: &record.Counts{}, Endpoint: "ep-z"})
+	for _, tc := range []struct {
+		name       string
+		hold       store.HoldRow
+		wantUsage  string
+		wantCounts *record.Counts
+		wantEP     string
+		wantCharge int64
+		wantSeq    int64
+	}{
+		{
+			name: "wrapped_unlisted_ok",
+			hold: store.HoldRow{
+				AuthorizationID: "a1", Estimate: 100, Deadline: deadline, Listed: false,
+				SnapshotSeq: spanner.NullInt64{Int64: 2, Valid: true}, SnapshotHash: sum("a1"),
+				SnapshotUsage: wrap, RunningCharge: spanner.NullInt64{Int64: 15, Valid: true},
+				SnapshotOwnerSeq: spanner.NullInt64{Int64: 3, Valid: true}, ReapBasis: []byte("terms"),
+			},
+			wantUsage: `{"tokens":42}`, wantCounts: wantC, wantEP: ep, wantCharge: 15, wantSeq: 3,
+		},
+		{
+			name: "wrapped_zero_cost_all_zero_counts",
+			hold: store.HoldRow{
+				AuthorizationID: "a2", Estimate: 100, Deadline: deadline, Listed: true,
+				SnapshotSeq: spanner.NullInt64{Int64: 1, Valid: true}, SnapshotHash: sum("a2"),
+				SnapshotUsage: zeroWrap, RunningCharge: spanner.NullInt64{Int64: 0, Valid: true},
+				SnapshotOwnerSeq: spanner.NullInt64{Int64: 1, Valid: true}, ReapBasis: []byte("terms"),
+			},
+			wantUsage: `{"tokens":0}`, wantCounts: &record.Counts{}, wantEP: "ep-z", wantCharge: 0, wantSeq: 1,
+		},
+		{
+			name: "zero_reap_listed_with_boot",
+			hold: store.HoldRow{AuthorizationID: "a3", Estimate: 100, Deadline: deadline, Listed: true, Boot: boot},
+		},
+		{
+			name: "zero_reap_listed_no_boot",
+			hold: store.HoldRow{AuthorizationID: "a4", Estimate: 100, Deadline: deadline, Listed: true},
+		},
+	} {
+		rt, cs, recs, logs, _ := newRT()
+		if !rt.reap(context.Background(), &held{id: wsRef.LeaseID, ref: wsRef, lease: &Lease{version: 2}}, tc.hold, at) {
+			t.Fatalf("%s: reap returned false", tc.name)
+		}
+		if len(recs.data) != 1 || len(cs.rows) != 1 || len(*logs) != 0 {
+			t.Fatalf("%s: pub=%d rows=%d logs=%v", tc.name, len(recs.data), len(cs.rows), *logs)
+		}
+		var rr reapRecord
+		if err := json.Unmarshal(recs.data[0], &rr); err != nil {
+			t.Fatalf("%s: unmarshal: %v", tc.name, err)
+		}
+		if rr.V != 1 || string(rr.Usage) != tc.wantUsage || !reflect.DeepEqual(rr.Counts, tc.wantCounts) ||
+			rr.Endpoint != tc.wantEP || rr.Charge != tc.wantCharge || rr.OwnerSeq != tc.wantSeq {
+			t.Errorf("%s: rr=%+v (usage=%q)", tc.name, rr, rr.Usage)
+		}
+		d := sha256.Sum256(recs.data[0])
+		if !bytes.Equal(cs.rows[0].Digest, d[:]) || cs.rows[0].SnapshotOwnerSeq != tc.wantSeq || cs.rows[0].Charge != tc.wantCharge {
+			t.Errorf("%s: row=%+v", tc.name, cs.rows[0])
+		}
+		if tc.wantSeq == 0 {
+			var m map[string]any
+			_ = json.Unmarshal(recs.data[0], &m)
+			for _, k := range []string{"gseq", "hash", "usage", "snap", "basis", "counts", "endpoint"} {
+				if _, ok := m[k]; ok {
+					t.Errorf("%s: zero reap leaked %q in %s", tc.name, k, recs.data[0])
+				}
+			}
+		}
+	}
+
+	// Refused holds: returns true, no publish, no Store.Reap, logs without workspace or payload.
+	secret := "SECRET_PAYLOAD_TOKEN"
+	badHolds := map[string]store.HoldRow{
+		"unlisted_no_snap":    {AuthorizationID: "b1", Estimate: 100, Deadline: deadline, Listed: false},
+		"listed_snap_seq":     {AuthorizationID: "b2", Estimate: 100, Deadline: deadline, Listed: true, SnapshotSeq: spanner.NullInt64{Int64: 1, Valid: true}},
+		"listed_running_zero": {AuthorizationID: "b3", Estimate: 100, Deadline: deadline, Listed: true, RunningCharge: spanner.NullInt64{Int64: 0, Valid: true}},
+		"listed_hash":         {AuthorizationID: "b4", Estimate: 100, Deadline: deadline, Listed: true, SnapshotHash: []byte(secret)},
+		"listed_hash_empty":   {AuthorizationID: "b5", Estimate: 100, Deadline: deadline, Listed: true, SnapshotHash: []byte{}},
+		"listed_usage":        {AuthorizationID: "b6", Estimate: 100, Deadline: deadline, Listed: true, SnapshotUsage: []byte(`{"s":"` + secret + `"}`)},
+		"listed_usage_empty":  {AuthorizationID: "b7", Estimate: 100, Deadline: deadline, Listed: true, SnapshotUsage: []byte{}},
+		"listed_basis":        {AuthorizationID: "b8", Estimate: 100, Deadline: deadline, Listed: true, ReapBasis: []byte(secret)},
+		"listed_basis_empty":  {AuthorizationID: "b9", Estimate: 100, Deadline: deadline, Listed: true, ReapBasis: []byte{}},
+		"owner_seq_zero":      {AuthorizationID: "b10", Estimate: 100, Deadline: deadline, Listed: true, SnapshotOwnerSeq: spanner.NullInt64{Int64: 0, Valid: true}, SnapshotSeq: spanner.NullInt64{Int64: 1, Valid: true}, RunningCharge: spanner.NullInt64{Int64: 0, Valid: true}},
+		"owner_seq_neg":       {AuthorizationID: "b11", Estimate: 100, Deadline: deadline, Listed: true, SnapshotOwnerSeq: spanner.NullInt64{Int64: -1, Valid: true}, SnapshotSeq: spanner.NullInt64{Int64: 1, Valid: true}, RunningCharge: spanner.NullInt64{Int64: 0, Valid: true}},
+		"owner_seq_no_gseq":   {AuthorizationID: "b12", Estimate: 100, Deadline: deadline, Listed: true, SnapshotOwnerSeq: spanner.NullInt64{Int64: 1, Valid: true}, RunningCharge: spanner.NullInt64{Int64: 0, Valid: true}},
+		"owner_seq_no_run":    {AuthorizationID: "b13", Estimate: 100, Deadline: deadline, Listed: true, SnapshotOwnerSeq: spanner.NullInt64{Int64: 1, Valid: true}, SnapshotSeq: spanner.NullInt64{Int64: 1, Valid: true}},
+	}
+	for name, h := range badHolds {
+		rt, cs, recs, logs, _ := newRT()
+		if !rt.reap(context.Background(), &held{id: wsRef.LeaseID, ref: wsRef, lease: &Lease{version: 2}}, h, at) {
+			t.Errorf("%s: reap returned false", name)
+		}
+		if len(recs.data) != 0 || len(cs.rows) != 0 {
+			t.Errorf("%s: expected refusal without publish/reap, got pub=%d rows=%d", name, len(recs.data), len(cs.rows))
+		}
+		if len(*logs) != 1 || strings.Contains((*logs)[0], wsRef.Workspace) || strings.Contains((*logs)[0], secret) {
+			t.Errorf("%s: unexpected logs: %v", name, *logs)
+		}
+	}
+
+	// Corrupt/undecodable SnapshotUsage: fails closed, omits usage/counts/endpoint, no raw bytes leak.
+	corrupts := map[string][]byte{
+		"bare_0x01": {0x01},
+		"ver_0x02":  append([]byte{0x01, 0x02}, []byte(secret)...),
+		"bad_json":  []byte("\x01\x01{" + secret),
+		"non_canon": append([]byte{0x01, 0x01}, []byte(`{"counts":{"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"input_tokens":0,"output_tokens":0,"price_tier_input_tokens":0,"reasoning_tokens":0},"endpoint":"\u003c","tokens":0}`)...),
+		"letter_u":  []byte("u" + secret),
+	}
+	for name, raw := range corrupts {
+		rt, cs, recs, logs, _ := newRT()
+		h := store.HoldRow{
+			AuthorizationID: "c1", Estimate: 100, Deadline: deadline,
+			SnapshotSeq: spanner.NullInt64{Int64: 1, Valid: true}, SnapshotHash: sum("c1"),
+			SnapshotUsage: raw, RunningCharge: spanner.NullInt64{Int64: 5, Valid: true},
+			SnapshotOwnerSeq: spanner.NullInt64{Int64: 4, Valid: true}, ReapBasis: []byte("terms"),
+		}
+		if !rt.reap(context.Background(), &held{id: wsRef.LeaseID, ref: wsRef, lease: &Lease{version: 2}}, h, at) {
+			t.Errorf("%s: reap returned false", name)
+		}
+		if len(recs.data) != 1 || len(cs.rows) != 1 {
+			t.Fatalf("%s: pub=%d rows=%d", name, len(recs.data), len(cs.rows))
+		}
+		body := recs.data[0]
+		var m map[string]any
+		if err := json.Unmarshal(body, &m); err != nil {
+			t.Fatalf("%s: unmarshal: %v", name, err)
+		}
+		for _, k := range []string{"usage", "counts", "endpoint"} {
+			if _, ok := m[k]; ok {
+				t.Errorf("%s: key %q present in %s", name, k, body)
+			}
+		}
+		if bytes.Contains(body, raw) || bytes.Contains(body, []byte(base64.StdEncoding.EncodeToString(raw))) || bytes.Contains(body, []byte(secret)) {
+			t.Errorf("%s: raw bytes leaked into reapRecord: %s", name, body)
+		}
+		if m["snap"] != float64(4) || cs.rows[0].SnapshotOwnerSeq != 4 {
+			t.Errorf("%s: snap = %v, row.SnapshotOwnerSeq = %d, want 4", name, m["snap"], cs.rows[0].SnapshotOwnerSeq)
+		}
+		if len(*logs) != 1 || strings.Contains((*logs)[0], wsRef.Workspace) || strings.Contains((*logs)[0], secret) {
+			t.Errorf("%s: unexpected logs: %v", name, *logs)
+		}
+	}
+}
+
+func TestRuntimeDrainDropsLeaseOnInvalidReapRow(t *testing.T) {
+	t0 := start.Add(time.Minute)
+	t1 := start.Add(2 * time.Minute)
+	late := deadline.Add(10 * time.Minute)
+	newSetup := func(holds []store.HoldRow, rows []store.DrainRow) (*Runtime, *held, *captureReapStore, *fakeRecords) {
+		ms := newMemStore()
+		ms.addLease(store.Lease{
+			Ref: ref, State: "draining", Granted: 1000, Allocation: 1000, CommitVersion: 3, AppliedSeq: 2,
+			FenceTime: spanner.NullTime{Time: fence, Valid: true}, BoundarySeq: spanner.NullInt64{Int64: 2, Valid: true},
+		})
+		ms.onReadDrain = func(context.Context, store.LeaseRef, time.Time) ([]store.DrainRow, time.Time, error, bool) {
+			return rows, t1, nil, true
+		}
+		cs := &captureReapStore{Store: ms}
+		recs := &fakeRecords{}
+		rt, err := New(Config{
+			Store: cs, Skew: 2 * time.Second, CommitEvery: time.Hour, MaxBatch: 1,
+			Retry: time.Millisecond, Grace: time.Minute, MaxLife: 5 * time.Minute,
+			Records: recs, Wait: time.Second, Clock: func() time.Time { return late },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ld := loaded("draining")
+		ld.Lease.AppliedSeq = 2
+		ld.Lease.BoundarySeq = spanner.NullInt64{Int64: 2, Valid: true}
+		ld.Holds = holds
+		l, err := Load(ref, ld, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := &held{id: ref.LeaseID, ref: ref, lease: l, cursor: t0}
+		return rt, h, cs, recs
+	}
+
+	validSettle := store.DrainRow{AuthorizationID: "s1", RecordID: "ds1", Kind: "settle", Charge: 5, Estimate: 10,
+		Digest: sum("s1"), Money: []byte(`{}`), Cause: "past_cutoff"}
+	listedHold := store.HoldRow{AuthorizationID: "z1", Estimate: 100, Deadline: deadline, Listed: true}
+	unlistedHold := store.HoldRow{AuthorizationID: "z1", Estimate: 100, Deadline: deadline, Listed: false}
+
+	for _, tc := range []struct {
+		name  string
+		holds []store.HoldRow
+		row   store.DrainRow
+	}{
+		{"null_seq", []store.HoldRow{listedHold}, store.DrainRow{AuthorizationID: "z1", RecordID: "reap-z1", Kind: "reap", Estimate: 100, Digest: sum("z"), Money: encoded(reapMoney{Estimate: 100}), Cause: "reap"}},
+		{"neg_seq", []store.HoldRow{listedHold}, store.DrainRow{AuthorizationID: "z1", RecordID: "reap-z1", Kind: "reap", Estimate: 100, Digest: sum("z"), Money: encoded(reapMoney{Estimate: 100}), Cause: "reap", SnapshotOwnerSeq: spanner.NullInt64{Int64: -1, Valid: true}}},
+		{"door_raise", []store.HoldRow{listedHold}, store.DrainRow{AuthorizationID: "z1", RecordID: "reap-z1", Kind: "reap", Estimate: 100, DoorRaise: 1, Digest: sum("z"), Money: encoded(reapMoney{Estimate: 100}), Cause: "reap", SnapshotOwnerSeq: spanner.NullInt64{Int64: 0, Valid: true}}},
+		{"missing_hold", nil, store.DrainRow{AuthorizationID: "z1", RecordID: "reap-z1", Kind: "reap", Estimate: 100, Digest: sum("z"), Money: encoded(reapMoney{Estimate: 100}), Cause: "reap", SnapshotOwnerSeq: spanner.NullInt64{Int64: 0, Valid: true}}},
+		{"unlisted_hold", []store.HoldRow{unlistedHold}, store.DrainRow{AuthorizationID: "z1", RecordID: "reap-z1", Kind: "reap", Estimate: 100, Digest: sum("z"), Money: encoded(reapMoney{Estimate: 100}), Cause: "reap", SnapshotOwnerSeq: spanner.NullInt64{Int64: 0, Valid: true}}},
+	} {
+		rt, h, cs, recs := newSetup(tc.holds, []store.DrainRow{validSettle, tc.row})
+		rt.drain(context.Background(), h, late)
+		if h.lease != nil || !h.cursor.Equal(t0) || h.drainPaused || h.paused || h.cellBlocked || len(cs.rows) != 0 || len(recs.data) != 0 {
+			t.Errorf("%s: lease=%v cursor=%v paused=(%v,%v,%v) reaps=%d pubs=%d",
+				tc.name, h.lease != nil, h.cursor, h.paused, h.drainPaused, h.cellBlocked, len(cs.rows), len(recs.data))
+		}
+	}
+
+	// Control 1: valid zero reap keeps lease, advances cursor, records winner.
+	validZero := store.DrainRow{AuthorizationID: "z1", RecordID: "reap-z1", Kind: "reap", Estimate: 100, Digest: sum("z"),
+		Money: encoded(reapMoney{Estimate: 100}), Cause: "reap", SnapshotOwnerSeq: spanner.NullInt64{Int64: 0, Valid: true}}
+	rt, h, _, _ := newSetup([]store.HoldRow{listedHold}, []store.DrainRow{validZero})
+	rt.drain(context.Background(), h, late)
+	if h.lease == nil || !h.cursor.Equal(t1) || len(h.lease.Request().Winners) != 1 {
+		t.Fatalf("control valid zero reap: lease=%v cursor=%v winners=%d", h.lease != nil, h.cursor, len(h.lease.Request().Winners))
+	}
+
+	// Control 2: ErrPackFull pauses drain without dropping lease.
+	rt2, h2, _, _ := newSetup([]store.HoldRow{listedHold}, []store.DrainRow{validSettle, validZero})
+	_ = h2.lease.setMaxCommitBytes(1)
+	rt2.drain(context.Background(), h2, late)
+	if h2.lease == nil || !h2.drainPaused || !h2.cursor.Equal(t0) {
+		t.Fatalf("control ErrPackFull: lease=%v drainPaused=%v cursor=%v", h2.lease != nil, h2.drainPaused, h2.cursor)
+	}
+}
+
+func TestAuditorSnapshotAndLegacyTransitionEmulator(t *testing.T) {
+	f := newRuntimeFixture(t)
+	ctx := context.Background()
+	newAuth := func(leaseID string) string {
+		a, err := store.NewAuthorizationID(leaseID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+
+	aOwnerWrap := newAuth(f.ref.LeaseID)
+	aOwnerZeroCost := newAuth(f.ref.LeaseID)
+	aDrainWrap := newAuth(f.ref.LeaseID)
+	aDrainZeroCost := newAuth(f.ref.LeaseID)
+	aDrainZero := newAuth(f.ref.LeaseID)
+	aDrainCorrupt := newAuth(f.ref.LeaseID)
+	neighborRef := f.grant()
+	aNeighbor := newAuth(neighborRef.LeaseID)
+
+	ep := "ep<a&b>-\U0001F600"
+	cWrap := sampleCounts(20, 22)
+	cZero := &record.Counts{}
+
+	var clock time.Time
+	rt := f.runtime(func(c *Config) { c.Clock = func() time.Time { return clock } })
+
+	hbOW := hb(1, aOwnerWrap, 1, 15)
+	hbOW.Snapshot.Usage, hbOW.Snapshot.Counts, hbOW.Snapshot.Endpoint = []byte(`{"tokens":42}`), cWrap, ep
+	hbOZC := hb(2, aOwnerZeroCost, 1, 0)
+	hbOZC.Snapshot.Usage, hbOZC.Snapshot.Counts, hbOZC.Snapshot.Endpoint = []byte(`{"tokens":0}`), cZero, "ep-oz"
+	hbDW := hb(3, aDrainWrap, 1, 12)
+	hbDW.Boot = boot
+	hbDW.Snapshot.Usage, hbDW.Snapshot.Counts, hbDW.Snapshot.Endpoint = []byte(`{"tokens":42}`), cWrap, ep
+	hbDZC := hb(4, aDrainZeroCost, 1, 0)
+	hbDZC.Boot = boot
+	hbDZC.Snapshot.Usage, hbDZC.Snapshot.Counts, hbDZC.Snapshot.Endpoint = []byte(`{"tokens":0}`), cZero, "ep-dz"
+	hbDC := hb(5, aDrainCorrupt, 1, 5)
+	hbDC.Boot = boot
+	hbDC.Snapshot.Usage = []byte(`{"tokens":5}`)
+
+	reapOW := owner(6, record.Reap)
+	reapOW.Auth, reapOW.Estimate, reapOW.Charge, reapOW.SnapshotSeq, reapOW.Digest = aOwnerWrap, 100, 15, 1, sum("ow")
+	reapOZC := owner(7, record.Reap)
+	reapOZC.Auth, reapOZC.Estimate, reapOZC.Charge, reapOZC.SnapshotSeq, reapOZC.Digest = aOwnerZeroCost, 100, 0, 2, sum("ozc")
+
+	listZero := []record.HeldHold{{Auth: aDrainZero, Estimate: 100, Deadline: deadline, Boot: boot}}
+	ch := chunkRec(8, listZero...)
+	mn := manifestRec(9, digestOf(t, listZero...), 8)
+
+	// Apply records to both f.ref and neighborRef and commit together (non-poisoning).
+	handleAll(rt,
+		on(t, f.ref, hbOW), on(t, f.ref, hbOZC), on(t, f.ref, hbDW), on(t, f.ref, hbDZC), on(t, f.ref, hbDC),
+		on(t, f.ref, reapOW), on(t, f.ref, reapOZC), on(t, f.ref, ch), on(t, f.ref, mn),
+		on(t, neighborRef, hb(1, aNeighbor, 1, 3)),
+	)
+	round(rt)
+	if nld, err := f.s.Load(ctx, neighborRef); err != nil || len(nld.Holds) != 1 || nld.Holds[0].AuthorizationID != aNeighbor {
+		t.Fatalf("neighbor hold did not commit alongside wrapped holds: %+v err=%v", nld.Holds, err)
+	}
+	corruptRaw := []byte{0x01, 0x02, 'b', 'a', 'd'}
+	if _, err := f.db.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
+		_, err := txn.Update(ctx, spanner.Statement{
+			SQL:    `UPDATE tr_lease_hold SET snapshot_usage = @u WHERE workspace_id = @w AND lease_id = @l AND authorization_id = @a`,
+			Params: map[string]any{"u": corruptRaw, "w": f.ref.Workspace, "l": f.ref.LeaseID, "a": aDrainCorrupt},
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hh := rt.held(f.ref.LeaseID)
+	hh.mu.Lock()
+	rt.dropLease(hh)
+	hh.mu.Unlock()
+
+	if ok, _, err := f.s.OwnerMarkDraining(ctx, grantee, f.ref); err != nil || !ok {
+		t.Fatalf("OwnerMarkDraining: %v %v", ok, err)
+	}
+	row, _, err := f.s.ReadLease(ctx, f.ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tickN := int64(0)
+	tickAt := func(at time.Time) {
+		tickN++
+		handleAll(rt, on(t, f.ref, tick(tickN, at)))
+	}
+	tickAt(row.FenceTime.Time.Add(2 * time.Second))
+	round(rt)
+
+	late := max(row.Expiry.UnixNano(), deadline.UnixNano())
+	lateT := time.Unix(0, late).UTC().Add(time.Hour)
+	clock = lateT
+	tickAt(lateT) // reaps aDrainWrap, aDrainZeroCost, aDrainZero, aDrainCorrupt
+	round(rt)
+	tickAt(lateT.Add(time.Second)) // applies drain rows
+	round(rt)
+
+	// Stage all published full records and persist them via Pending.work.
+	stager, err := NewStager(f.s, func(string, string) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.records.mu.Lock()
+	if len(f.records.got) != 4 {
+		t.Fatalf("expected 4 published reap records, got %v", f.records.got)
+	}
+	for i, key := range f.records.got {
+		auth, _, _ := strings.Cut(key, "/")
+		data := f.records.data[i]
+		if auth == aDrainCorrupt {
+			if bytes.Contains(data, corruptRaw) || bytes.Contains(data, []byte(base64.StdEncoding.EncodeToString(corruptRaw))) {
+				t.Fatalf("corrupt bytes leaked into published reapRecord: %s", data)
+			}
+			var m map[string]any
+			if err := json.Unmarshal(data, &m); err != nil {
+				t.Fatal(err)
+			}
+			for _, k := range []string{"usage", "counts", "endpoint"} {
+				if _, ok := m[k]; ok {
+					t.Fatalf("corrupt reapRecord kept key %q: %s", k, data)
+				}
+			}
+		}
+		if auth == aDrainWrap {
+			var rr reapRecord
+			if err := json.Unmarshal(data, &rr); err != nil || string(rr.Usage) != `{"tokens":42}` {
+				t.Fatalf("wrapped reapRecord usage = %q err=%v", rr.Usage, err)
+			}
+		}
+		msg := &fakeStaged{auth: auth, kind: settlelog.FullRecord, data: data}
+		stager.Handle(ctx, msg)
+		if msg.acked != 1 {
+			t.Fatalf("staged %s acked=%d, want 1", auth, msg.acked)
+		}
+	}
+	f.records.mu.Unlock()
+
+	p, err := NewPending(PendingConfig{Store: f.s, Records: &fakeTopic{}, Every: time.Hour, Limit: 10, Wait: time.Second,
+		Alert: func(auth, what string) { t.Errorf("unexpected pending alert %s: %s", auth, what) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	packs, _, err := f.s.LoadWinners(ctx, f.ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vers []int64
+	for _, pk := range packs {
+		if !pk.WorkDoneAt.Valid {
+			vers = append(vers, pk.CommitVersion)
+		}
+	}
+	// Owner reap winners (aOwnerWrap, aOwnerZeroCost) have synthetic digests not staged; check drain pack directly.
+	var drainVer int64
+	for _, pk := range packs {
+		for _, w := range pk.Winners {
+			if w.AuthorizationID == aDrainWrap {
+				drainVer = pk.CommitVersion
+			}
+		}
+	}
+	if drainVer == 0 {
+		t.Fatalf("drain pack not found in %+v (vers=%v)", packs, vers)
+	}
+	p.work(ctx, leaseWork{ref: f.ref, versions: []int64{drainVer}})
+
+	checkDisp := func(phase, auth string, wantSeq int64, wantSnap *record.ReapSnapshot) {
+		t.Helper()
+		d, err := f.s.Disposition(ctx, auth)
+		if err != nil {
+			t.Fatalf("%s %s: Disposition err=%v", phase, auth, err)
+		}
+		if d.Outcome != "reaped_snapshot" || !d.SnapshotSeq.Valid || d.SnapshotSeq.Int64 != wantSeq || !reflect.DeepEqual(d.Snapshot, wantSnap) {
+			t.Errorf("%s %s: got %+v, want seq=%d snap=%+v", phase, auth, d, wantSeq, wantSnap)
+		}
+	}
+	checkDisp("winner", aOwnerWrap, 1, &record.ReapSnapshot{Counts: *cWrap, Endpoint: ep, Charge: 15})
+	checkDisp("winner", aOwnerZeroCost, 2, &record.ReapSnapshot{Counts: *cZero, Endpoint: "ep-oz", Charge: 0})
+	checkDisp("winner", aDrainWrap, 3, &record.ReapSnapshot{Counts: *cWrap, Endpoint: ep, Charge: 12})
+	checkDisp("winner", aDrainZeroCost, 4, &record.ReapSnapshot{Counts: *cZero, Endpoint: "ep-dz", Charge: 0})
+	checkDisp("winner", aDrainZero, 0, nil)
+	checkDisp("winner", aDrainCorrupt, 5, nil)
+
+	// Delete tr_lease and verify identical Disposition from tr_lease_record fallback.
+	if _, err := f.db.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
+		_, err := txn.Update(ctx, spanner.Statement{
+			SQL:    `DELETE FROM tr_lease WHERE workspace_id = @w AND lease_id = @l`,
+			Params: map[string]any{"w": f.ref.Workspace, "l": f.ref.LeaseID},
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checkDisp("record", aDrainWrap, 3, &record.ReapSnapshot{Counts: *cWrap, Endpoint: ep, Charge: 12})
+	checkDisp("record", aDrainZeroCost, 4, &record.ReapSnapshot{Counts: *cZero, Endpoint: "ep-dz", Charge: 0})
+	checkDisp("record", aDrainZero, 0, nil)
+	checkDisp("record", aDrainCorrupt, 5, nil)
+
+	// Legacy-to-wrapped transition of 50 listed holds and unchanged manifest preserving holds_listed_seq.
+	tRef := f.grant()
+	const n = 50
+	ld, err := f.s.Load(ctx, tRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lt, err := Load(tRef, ld, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = lt.LoadWinners(ld.Lease, nil)
+	heldLegacy := make([]record.HeldHold, n)
+	for i := range n {
+		auth := fmt.Sprintf("a-%03d", i)
+		r := hb(int64(1+i), auth, 1, 1)
+		r.Lease = tRef.LeaseID
+		r.Boot = boot
+		apply(t, lt, Applied, r)
+		heldLegacy[i] = record.HeldHold{Auth: auth, Estimate: 100, Deadline: deadline, Boot: boot,
+			SnapshotSeq: int64(1 + i), Basis: []byte("terms"), Snapshot: r.Snapshot}
+	}
+	chL := chunkRec(int64(1+n), heldLegacy...)
+	chL.Lease = tRef.LeaseID
+	mnL := manifestRec(int64(2+n), digestOf(t, heldLegacy...), int64(1+n))
+	mnL.Lease = tRef.LeaseID
+	apply(t, lt, Applied, chL, mnL)
+	res, _, err := f.s.Commit(ctx, []store.CommitRequest{lt.Request()})
+	if err != nil || len(res) != 1 || res[0].Refused != "" {
+		t.Fatalf("commit legacy 50: res=%+v err=%v", res, err)
+	}
+	if err := lt.Committed(res[0]); err != nil {
+		t.Fatal(err)
+	}
+
+	heldWrapped := make([]record.HeldHold, n)
+	for i := range n {
+		auth := fmt.Sprintf("a-%03d", i)
+		r := hb(int64(3+n+i), auth, 2, 2)
+		r.Lease = tRef.LeaseID
+		r.Snapshot.Usage = []byte(`{"tokens":42}`)
+		r.Snapshot.Counts, r.Snapshot.Endpoint = cWrap, ep
+		apply(t, lt, Applied, r)
+		heldWrapped[i] = record.HeldHold{Auth: auth, Estimate: 100, Deadline: deadline, Boot: boot,
+			SnapshotSeq: int64(3 + n + i), Basis: []byte("terms"), Snapshot: r.Snapshot}
+	}
+	wReq := lt.Request()
+	if len(wReq.PutHolds) != n {
+		t.Fatalf("emulator transition PutHolds = %d, want %d", len(wReq.PutHolds), n)
+	}
+	res, _, err = f.s.Commit(ctx, []store.CommitRequest{wReq})
+	if err != nil || len(res) != 1 || res[0].Refused != "" {
+		t.Fatalf("commit wrapped 50: res=%+v err=%v", res, err)
+	}
+	if err := lt.Committed(res[0]); err != nil {
+		t.Fatal(err)
+	}
+
+	chW := chunkRec(int64(3+2*n), heldWrapped...)
+	chW.Lease = tRef.LeaseID
+	mnW := manifestRec(int64(4+2*n), digestOf(t, heldWrapped...), int64(3+2*n))
+	mnW.Lease = tRef.LeaseID
+	apply(t, lt, Applied, chW, mnW)
+	uReq := lt.Request()
+	if len(uReq.PutHolds) != 0 || uReq.HoldsListedSeq != nil {
+		t.Fatalf("emulator unchanged manifest: PutHolds=%d HoldsListedSeq=%v", len(uReq.PutHolds), uReq.HoldsListedSeq)
+	}
+	res, _, err = f.s.Commit(ctx, []store.CommitRequest{uReq})
+	if err != nil || len(res) != 1 || res[0].Refused != "" {
+		t.Fatalf("commit unchanged manifest: res=%+v err=%v", res, err)
+	}
+	afterLease, _, err := f.s.ReadLease(ctx, tRef)
+	if err != nil || !afterLease.HoldsListedSeq.Valid || afterLease.HoldsListedSeq.Int64 != int64(2+n) {
+		t.Fatalf("holds_listed_seq not preserved: %+v err=%v", afterLease.HoldsListedSeq, err)
+	}
 }

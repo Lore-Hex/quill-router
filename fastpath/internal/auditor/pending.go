@@ -356,11 +356,21 @@ type DispositionRecord struct {
 	Boot    []byte `json:"boot,omitempty"`
 }
 
+// pendingWork holds only the fields of Work that Pending needs, omitting
+// optional snapshot fields so a malformed snapshot cannot block a pack, a
+// later pack, or the lease's close.
+type pendingWork struct {
+	V      int    `json:"v"`
+	Digest []byte `json:"digest,omitempty"`
+	Boot   []byte `json:"boot,omitempty"`
+	Money  []byte `json:"money,omitempty"`
+}
+
 // winnerWork is a winner with its work read, its staged full record's body,
 // whether that was found, and its boot binding.
 type winnerWork struct {
 	store.Winner
-	work    Work
+	work    pendingWork
 	outcome string
 	body    []byte
 	found   bool
