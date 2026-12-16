@@ -244,6 +244,7 @@ func ValidBucketRow(intervalEnd time.Time, commitAttempts int64, avgBytes float6
 	fprint := int64(1)
 	tag := CommitTransactionTag
 	attempts := commitAttempts
+	commits := commitAttempts
 	zero := int64(0)
 	zero2 := int64(0)
 	zero3 := int64(0)
@@ -255,7 +256,7 @@ func ValidBucketRow(intervalEnd time.Time, commitAttempts int64, avgBytes float6
 		Fprint:                  &fprint,
 		TransactionTag:          &tag,
 		AttemptCount:            &attempts,
-		CommitAttemptCount:      &attempts,
+		CommitAttemptCount:      &commits,
 		CommitAbortCount:        &zero,
 		CommitRetryCount:        &zero2,
 		CommitFailedPrecond:     &zero3,
@@ -568,6 +569,8 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 		}
 		if row.CommitFailedPrecond == nil {
 			fail("null bucket column: commit_failed_precondition_count")
+		} else if *row.CommitFailedPrecond < 0 {
+			fail("invalid commit_failed_precondition_count")
 		}
 		if row.AvgBytes == nil {
 			fail("null bucket column: avg_bytes")
@@ -576,12 +579,12 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 		}
 		if row.AvgParticipants == nil {
 			fail("null bucket column: avg_participants")
-		} else if math.IsNaN(*row.AvgParticipants) || math.IsInf(*row.AvgParticipants, 0) {
+		} else if math.IsNaN(*row.AvgParticipants) || math.IsInf(*row.AvgParticipants, 0) || *row.AvgParticipants < 0 {
 			fail("invalid avg_participants")
 		}
 		if row.AvgCommitLatencySeconds == nil {
 			fail("null bucket column: avg_commit_latency_seconds")
-		} else if math.IsNaN(*row.AvgCommitLatencySeconds) || math.IsInf(*row.AvgCommitLatencySeconds, 0) {
+		} else if math.IsNaN(*row.AvgCommitLatencySeconds) || math.IsInf(*row.AvgCommitLatencySeconds, 0) || *row.AvgCommitLatencySeconds < 0 {
 			fail("invalid avg_commit_latency_seconds")
 		}
 		if row.IntervalEnd != nil {
@@ -591,7 +594,8 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 	}
 
 	var totalSucc, shapeCharged, shapeReturn int64
-	// What the bucket before leaves for the next to cancel, with its bytes.
+	// The commit the bucket before leaves for this one to make up, with the
+	// bytes of that bucket.
 	var openDiff, openEst int64
 	openBytes := new(big.Rat)
 	if windowValid {
@@ -636,7 +640,7 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 				fail("duplicate bucket row for " + bEnd.Format(time.RFC3339))
 				continue
 			}
-			var attempts, retries, commits int64
+			var attempts, commits, aborts, retries int64
 			var avgBytes float64
 			if len(rows) == 0 {
 				if bInv > 0 {
@@ -645,43 +649,45 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 				}
 			} else {
 				row := rows[0]
-				if row.AttemptCount == nil || row.CommitRetryCount == nil || row.CommitAttemptCount == nil ||
+				if row.AttemptCount == nil || row.CommitAttemptCount == nil || row.CommitAbortCount == nil || row.CommitRetryCount == nil ||
 					row.AvgBytes == nil || math.IsNaN(*row.AvgBytes) || math.IsInf(*row.AvgBytes, 0) {
 					continue // reported above
 				}
-				attempts, retries, commits, avgBytes = *row.AttemptCount, *row.CommitRetryCount, *row.CommitAttemptCount, *row.AvgBytes
+				attempts, commits, aborts, retries = *row.AttemptCount, *row.CommitAttemptCount, *row.CommitAbortCount, *row.CommitRetryCount
+				avgBytes = *row.AvgBytes
 			}
-			// Without the client's retries of aborted attempts, Spanner's count
-			// is of the transactions the node asked for, so the two must agree.
-			transactions := attempts - retries
-			if retries < 0 || attempts < retries || commits < transactions || commits > attempts {
+			// Every aborted attempt was retried within the bucket. So, without
+			// the retries, Spanner's count is of the transactions the node asked for.
+			if retries < 0 || attempts < retries || aborts != retries || commits < attempts-retries || commits > attempts {
 				fail("inconsistent bucket counts for " + bEnd.Format(time.RFC3339))
 				continue
 			}
-			diff, ok := sumChecked(transactions, -bInv)
+			diff, ok := sumChecked(attempts-retries, -bInv)
 			est, estOK := sumChecked(openEst, bEstBytes)
 			if !ok || !estOK {
 				fail("counter overflow in bucket " + bEnd.Format(time.RFC3339))
 				continue
 			}
-			// The node counts a commit by its commit timestamp and Spanner when it
-			// completes, so one under way at an edge can be in different buckets.
-			// That is a difference of one which the next bucket cancels, beside a
-			// minute in which the node did commit. Anything else holds.
-			firstMinute, lastMinute := byEnd[bEnd.Add(-9*time.Minute)], byEnd[bEnd]
-			written := new(big.Rat).Mul(new(big.Rat).SetFloat64(avgBytes), big.NewRat(attempts, 1))
+			avg := new(big.Rat).SetFloat64(avgBytes)
+			if bSucc > 0 && new(big.Rat).Mul(avg, big.NewRat(bSucc, 1)).Cmp(big.NewRat(bEstBytes, 1)) > 0 {
+				fail("avg_bytes exceeds estimate")
+			}
+			written := avg.Mul(avg, big.NewRat(attempts, 1))
 			written.Add(written, openBytes)
-			was := openDiff
-			openDiff, openEst, openBytes = 0, 0, new(big.Rat)
+			// The node counts a commit by its commit timestamp and Spanner when it
+			// completes. So one under way at an edge can be missing from its bucket
+			// and extra in the next, and the two are then reconciled together.
+			// Any other difference holds.
 			switch {
-			case was+diff == 0 && (was <= 0 || firstMinute.Successes > 0):
-				// The buckets an edge joins are compared together.
+			case diff == openDiff:
+				openDiff, openEst, openBytes = 0, 0, new(big.Rat)
 				if written.Cmp(big.NewRat(est, 1)) > 0 {
 					fail("avg_bytes exceeds estimate")
 				}
-			case was == 0 && bEnd.Before(endUTC) && (diff == 1 || diff == -1 && lastMinute.Successes > 0):
-				openDiff, openEst, openBytes = diff, est, written
+			case openDiff == 0 && diff == -1 && byEnd[bEnd].Successes > 0 && bEnd.Before(endUTC):
+				openDiff, openEst, openBytes = 1, est, written
 			default:
+				openDiff, openEst, openBytes = 0, 0, new(big.Rat)
 				fail("bucket count mismatch at " + bEnd.Format(time.RFC3339))
 			}
 		}

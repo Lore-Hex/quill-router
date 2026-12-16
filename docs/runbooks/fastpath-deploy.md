@@ -2602,8 +2602,9 @@ before proceeding.
 
 ### 3. Choose the aligned window and freeze timestamps
 
-Compare aligned 10-minute UTC buckets only (do not use `TXN_STATS_TOP_MINUTE` or
-a weighted byte aggregate). Let `truncate_to_minute(t)` truncate `t` down to
+Compare aligned 10-minute UTC buckets only (do not use `TXN_STATS_TOP_MINUTE`,
+except in count-mismatch recovery, or a byte aggregate, except of two buckets
+that step 6 reconciles together). Let `truncate_to_minute(t)` truncate `t` down to
 its UTC minute (`:00Z`), and `minuteEnd(t) = truncate_to_minute(t) + 1m`.
 
 1. **`[START_UTC, END_UTC)`:** pick exact 10-minute UTC boundaries (`:00:00Z`,
@@ -2741,28 +2742,30 @@ invocations). A bucket `B_j` is **reconciled** iff:
    `interval_end == bucket_end_j` and
    `transaction_tag == 'fastpath-commit-v2'`, or none if
    `node_invocations == 0`, with all selected columns non-null.
-4. Its counts are consistent:
-   `0 <= commit_retry_count <= attempt_count` and
+4. Every aborted attempt was retried within the bucket:
+   `0 <= commit_retry_count <= attempt_count`,
+   `commit_abort_count == commit_retry_count`, and
    `attempt_count - commit_retry_count <= commit_attempt_count <= attempt_count`.
 5. `transactions == node_invocations`, where
    `transactions = attempt_count - commit_retry_count` (both `0` without a
    row). The Spanner client retries an aborted attempt inside the node's one
    invocation, and Spanner counts each attempt; without the retries its count
    is of the transactions the node asked for.
-6. `avg_bytes * attempt_count <= node_est_bytes_sum` (unrounded; empirical
-   corroboration of the byte-estimation model, not proof of a per-transaction
-   maximum).
+6. `avg_bytes * attempt_count <= node_est_bytes_sum`, and, for
+   `node_successes > 0`, `avg_bytes * node_successes <= node_est_bytes_sum`
+   (unrounded; empirical corroboration of the byte-estimation model, not proof
+   of a per-transaction maximum).
 
 **A commit under way at an edge.** The node counts a commit by its commit
-timestamp and Spanner when it completes, so the two can put one commit in
-different buckets. Two neighbouring buckets `B_j` and `B_j+1` that meet items 1
-to 4 but not 5 are reconciled together iff their differences
-(`transactions - node_invocations`) are `-1` then `+1` and the node's
-`bucket_end_j` line has `successes > 0`, or `+1` then `-1` (an attempt that
-aborted before the edge and was retried after it) and its `bucket_end_j + 1m`
-line has `successes > 0`. Check item 6 on the sums of the two buckets, never on
-either alone. A difference that the next bucket does not cancel, any larger
-difference, and one at `START_UTC` or `END_UTC` are not reconciled.
+timestamp and Spanner when it completes, so one commit can be missing from its
+own bucket and extra in the next. Two neighbouring buckets `B_j` and `B_j+1`
+that meet items 1 to 4 but not 5 are reconciled together iff
+`transactions - node_invocations` is `-1` in `B_j` and `+1` in `B_j+1`, and the
+node's `bucket_end_j` line has `successes > 0`. Check the first comparison of
+item 6 on the sums of the two buckets, and the second on each. These are
+totals, so they cannot prove that the missing commit and the extra one are the
+same. Every other difference holds: one in the other direction, one that the
+next bucket does not cancel, a larger one, and one at `START_UTC` or `END_UTC`.
 
 ### 7. Decision rule
 
@@ -2788,7 +2791,8 @@ pin revert (below).
     `failures > 0`, `malformed > 0`, `skipped > 0`; any `lease_quarantined`
     alert (including `code=pack_cell_limit`), any `commit_failures_repeated`
     alert, any unexplained `commit_too_large` alert, any unexplained
-    `refusals > 0` (recognized conditional refusals); or **any unresolved
+    `refusals > 0` (recognized conditional refusals; the evaluator reports
+    every refusal, so write the explanation in the rollout log); or **any unresolved
     `audit_fault`, `fault_usage`, `gap`, or other existing auditor integrity
     alert** (`unreadable_record`, `unappliable_record`, `record_of_no_lease`,
     `unreadable_pending_work`, `fleet_audit_fault`, or `other`, including alerts
@@ -2844,18 +2848,20 @@ pin revert (below).
     work in flight), or Spanner high-priority CPU approaching or
     breaching the 45% alarm
     (`scripts/deploy/spanner-alerts/high-priority-cpu.yaml`).
-- **Count-mismatch recovery:** extending `END_UTC` keeps an already-failed
-  bucket inside `B_1..B_K` forever (except that a difference left by a commit
-  under way at `END_UTC` may be cancelled by the next bucket). If a bucket
-  `B_fail` fails **solely** on step 6's counts (items 4 and 5), compare the
-  node's lines with `SPANNER_SYS.TXN_STATS_TOP_MINUTE` (step 4's query and
-  columns, kept for 6 hours) for that bucket and one minute either side. It is
-  recoverable only if those rows account for every difference: each is one
-  commit on either side of one minute edge, or an attempt and its retry in
-  different minutes. Otherwise hold: a transaction one side cannot account for
-  is a fault to find, not noise. `$PEER_NODE` identity must be unchanged and no
-  other void or stop condition may have fired (`late_total > 0` is **not**
-  eligible). Record the rows and the explanation in the rollout log, then start
+- **Count-mismatch recovery:** a difference left by a commit under way at
+  `END_UTC` may be cancelled by extending `END_UTC` one bucket. Otherwise,
+  extending keeps an already-failed bucket inside `B_1..B_K` forever. If a
+  bucket `B_fail` fails **solely** step 6's items 4 and 5, apply step 6's items
+  3 to 6 to its ten minutes and one minute either side, each minute in place of
+  a bucket: one line of the node, and one row of step 4's query on
+  `SPANNER_SYS.TXN_STATS_TOP_MINUTE` (kept for 6 hours) with
+  `interval_end >= bucket_start AND interval_end < bucket_end + 2m`. `B_fail` is
+  recoverable only if every one of the twelve minutes is reconciled, alone or
+  with one neighbour, bytes included. Otherwise hold: a transaction that one
+  side cannot account for is a fault to find, not noise. `$PEER_NODE` identity
+  must be unchanged and no other void or stop condition may have fired
+  (`late_total > 0` is **not** eligible). Record the rows in the rollout log,
+  then start
   a **fresh aligned observation**
   `[START_UTC_2, END_UTC_2)` with `START_UTC_2 >= bucket_end(B_fail)` on an
   exact 10-minute UTC boundary. Wait for `CUTOFF_UTC_2`, record `FREEZE_UTC_2`,
