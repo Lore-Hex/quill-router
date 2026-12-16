@@ -51,7 +51,7 @@ def test_1017_is_first_using_the_existing_confidential_route(monkeypatch, confid
     assert rows[0]['source'].endswith('/deepseek/deepseek-v4.1-flash#provider-tinfoil')
 
 
-@pytest.mark.parametrize('state', ['absent', 'byok', 'other-provider', 'non-e2ee'])
+@pytest.mark.parametrize('state', ['absent', 'byok', 'other-provider', 'non-confidential', 'non-e2ee'])
 def test_deepseek_label_tracks_tinfoil_1017_credit_route(monkeypatch, state):
     base = 'deepseek/deepseek-v4.1-flash'
     dated = DEEPSEEK_V4_1_FLASH_1017_MODEL_ID
@@ -62,12 +62,15 @@ def test_deepseek_label_tracks_tinfoil_1017_credit_route(monkeypatch, state):
         prompt_price_microdollars_per_million_tokens=633_000,
         completion_price_microdollars_per_million_tokens=1_529_750,
     )
-    initial = next(r for r in exchange.confidential_prices() if r['model'] == base)
+    before = exchange.confidential_prices()
+    initial = next(r for r in before if r['model'] == base)
     assert initial['label'] == 'DeepSeek V4.1 Flash'
 
     serve_on_fixture_route(monkeypatch, dated, 'tinfoil', author='deepseek')
-    with_1017 = next(r for r in exchange.confidential_prices() if r['model'] == base)
+    after = exchange.confidential_prices()
+    with_1017 = next(r for r in after if r['model'] == base)
     assert with_1017 == {**initial, 'label': 'DeepSeek V4.1 Flash 1017'}
+    assert [r for r in after if r['model'] != base] == [r for r in before if r['model'] != base]
     assert with_1017['input'] == '0.633'
     assert with_1017['output'] == '1.52975'
 
@@ -77,13 +80,23 @@ def test_deepseek_label_tracks_tinfoil_1017_credit_route(monkeypatch, state):
             monkeypatch, dated, 'tinfoil', author='deepseek', usage_type='BYOK',
         )
     elif state == 'other-provider':
+        # Passes both privacy checks, so only the provider filter rejects it.
         serve_on_fixture_route(monkeypatch, dated, 'novita', author='deepseek')
+        for name in ('endpoint_confidential_compute', 'endpoint_e2ee'):
+            real = getattr(exchange, name)
+            monkeypatch.setattr(exchange, name, lambda e, real=real: e.model_id == dated or real(e))
+    elif state == 'non-confidential':
+        serve_on_fixture_route(monkeypatch, dated, 'tinfoil', author='deepseek')
+        real_confidential = exchange.endpoint_confidential_compute
+        monkeypatch.setattr(
+            exchange, 'endpoint_confidential_compute',
+            lambda e: e.model_id != dated and real_confidential(e),
+        )
     elif state == 'non-e2ee':
         serve_on_fixture_route(monkeypatch, dated, 'tinfoil', author='deepseek')
         monkeypatch.setattr(exchange, 'endpoint_e2ee', lambda e: e.model_id != dated)
 
-    without_1017 = next(r for r in exchange.confidential_prices() if r['model'] == base)
-    assert without_1017 == initial
+    assert exchange.confidential_prices() == before
 
 
 @pytest.mark.parametrize('state', ['held', 'absent'])
