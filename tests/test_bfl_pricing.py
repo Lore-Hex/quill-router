@@ -111,7 +111,8 @@ def test_quality_regular_price_is_exact_and_has_no_required_row_deadline() -> No
         f"{_REAL_FLUX31_REGULAR_CARD}"
         "</div></div></div>"
         "<p>Rates apply per image.</p>"
-        '<select><option value="tier:/v1/flux-3.1-image:1">FLUX 3.1 Image Quality</option></select>',
+        '<div class="pricing-panel pricing-calculator"><select><option value="tier:/v1/flux-3.1-image:1">'
+        "FLUX 3.1 Image Quality</option></select></div>",
     ):
         assert bfl._quality_regular_price(valid), valid
 
@@ -266,9 +267,9 @@ def test_calculator_rejects_conflicting_prices() -> None:
 
 
 def klein_price(value: str) -> str:
-    return ('<h3><a href="/models/flux-3-image-klein">Klein</a></h3><dl>'
+    return ('<article><h3><a href="/models/flux-3-image-klein">FLUX 3 Image Klein</a></h3><dl>'
             '<dt>768 × 768</dt><dd>$0.008/img</dd><dt>1K</dt><dd>'
-            + value + '</dd><dt>2K</dt><dd>$0.014/img</dd></dl>')
+            + value + '</dd><dt>2K</dt><dd>$0.014/img</dd></dl></article>')
 
 
 def test_klein_uses_only_its_exact_1k_per_image_quote() -> None:
@@ -438,9 +439,26 @@ def test_quality_regular_price_refuses_a_sale_shown_outside_the_card() -> None:
         assert not bfl._quality_regular_price(page(tab=f"<b>{note}</b>")), note
     for banner in ("50% off all image models", "50% off all FLUX image models", "50% off all FLUX 3.1 models",
                    "50% off FLUX 3.1 Video and Image", "Save 50% on all image models", "Half price this week",
-                   "<strong>50%</strong> off all image models", "Holiday sale", "FLUX 50% off", "FLUX 3.1 50% off"):
+                   "<strong>50%</strong> off all image models", "Holiday sale", "FLUX 50% off", "FLUX 3.1 50% off",
+                   "Save $0.015 on every image", "All image models 50 percent off", "All images free this week",
+                   "FLUX 3.1 Image and FLUX 3 Image both $0.015/img", "Launch offer", "All images $0.015 per image",
+                   "<select><option>FLUX 3.1 Image Quality 50% off</option></select>",
+                   "FLUX 3.1 Video 50% off until 17 Days", "<img alt='50% off all image models'>",
+                   "<b class='pricing-badge--promo'>New</b>",
+                   "<h3>50% off all images</h3><dl><dt>Ends</dt><dd>17 Dec</dd></dl>",
+                   "<h3>FLUX 3.1 Image (Quality)</h3><dl><dt>1K</dt><dd>$0.015/img</dd></dl>"):
         for tag in ("p", "article"):
             assert not bfl._quality_regular_price(page(top=f"<div><{tag}>{banner}</{tag}></div>")), banner
+
+
+@pytest.mark.parametrize(
+    "attr", ['title="50% off"', 'aria-label="Now $0.015/img"', 'data-sale="true"', 'class="line-through!"']
+)
+def test_quality_regular_price_refuses_a_marked_price_cell(attr: str) -> None:
+    card = '<article><h3>FLUX 3.1 Image Quality</h3><dl><dt>1K</dt><dd>$0.03/img</dd></dl><ul><li>Fine</li></ul></article>'
+    assert bfl._quality_regular_price(card)
+    assert not bfl._quality_regular_price(card.replace("<dd>", f"<dd {attr}>"))
+    assert not bfl._quality_regular_price(card.replace("Fine", "Half the usual rate"))
 
 
 def test_flux31_refresh_lifecycle_updates_manifest_and_catalog(

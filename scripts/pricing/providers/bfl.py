@@ -25,32 +25,35 @@ FLUX3 = "black-forest-labs/flux-3-image"
 FLUX31 = "black-forest-labs/flux-3-1-image"
 UNQUALIFIED_TARIFF = "unqualified-tariff"
 _QUALITY_TITLE = "FLUX 3.1 Image Quality"
-_FAMILY = re.compile(r"FLUX 3\.1 Image\b", re.IGNORECASE)
-_OTHER_FAMILY = re.compile(r"FLUX(?! 3\.1 Image\b)", re.IGNORECASE)
 _ALLOWED_CARD_TAGS = frozenset(
     {"article", "h3", "span", "a", "dl", "div", "dt", "dd", "ul", "li", "br"}
 )
 _BLOCKED_CLASS_TOKENS = frozenset(
     {"promo", "badge", "discount", "discounted", "sale", "strike", "strikethrough", "hidden", "invisible"}
 )
+_LABEL_ATTRS = ("alt", "title", "aria-label", "aria-description")
 _BLOCKED_CLASSES = frozenset({"line-through", "d-none", "sr-only", "invisible"})
 # This card labels sizes only as 1K, 1.5K... A pixel size could repeat one of them.
 _GRID_LABEL = re.compile(r"[1-9]\d*(?:\.\d*[1-9])?K")
 _GRID_PRICE = re.compile(r"\$\d+(?:\.\d+)?\s*/img")
-_SALE_WORDS = r"\b(?:off|until|sale|promo\w*|discount\w*|free|save|limited)\b"
+_SALE = re.compile(
+    r"%|\b(?:off|until|sale|promo\w*|(?<!volume )discount\w*|free|save|savings?|limited|half|percent"
+    r"|offers?|deals?|launch|reduced)\b|\bnow (?:only |just |at )?\$|\$[\d.]+ ?(?:/|per |an |a |each )? ?im(?:g|age)",
+    re.IGNORECASE,
+)
+_CARD_NOTE_PRICE = re.compile(r"[\d$]|\bprice\w*\b", re.IGNORECASE)
+_BADGE = (
+    r" \d+% off(?: until (?:[12]?\d|3[01]) (?:Jan|Feb|Mar|Apr|May|June?|July?|Aug|Sept?|Oct|Nov|Dec))?"
+)
 # "50% off until 17 Dec" beside exactly one other model's name.
 _OTHER_MODEL_SALE = re.compile(
     r"FLUX(?: 3\.1 Video(?: Quality| Fast)?| 3\.1 Image Fast| 3(?: Max| Action| Video| Image(?: Klein)?)?"
-    r"|\.2| Video Tools| Image Tools) \d+% off(?: until \d+ \w+)?",
+    r"|\.2| Video Tools| Image Tools)" + _BADGE,
     re.IGNORECASE,
 )
-_SITE_SALE = re.compile(
-    r"%|\bhalf[- ](?:price|off)\b|\bsale\b|\bpromo\w*|(?<!volume )\bdiscount\w*|\blimited[- ]time\b"
-    r"|\boff until\b|\bnow (?:only |just )?\$",
-    re.IGNORECASE,
+_OTHER_CARD_TITLE = re.compile(
+    r"(FLUX(?! 3\.1 Image(?! Fast\b))[ .][\w.\[\] ]+?)(?:" + _BADGE + ")?", re.IGNORECASE
 )
-_SALE_TERM = re.compile(r"[$%]|\bhalf\b|" + _SALE_WORDS, re.IGNORECASE)
-_CARD_NOTE_PRICE = re.compile(r"[\d$%]|\bprice\w*\b|" + _SALE_WORDS, re.IGNORECASE)
 GRID_MODELS = {"/models/flux-3-image-klein": KLEIN3, "/models/flux-3-image": FLUX3}
 MANIFEST_PATH = (
     Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/bfl.json"
@@ -172,13 +175,14 @@ def _has_blocked_marker(el: Tag) -> bool:
         or el.has_attr("inert")
         or str(el.get("aria-hidden", "")).strip().lower() == "true"
         or any(
-            set(re.split(r"[-_]+", key.lower())) & {"promo", "badge", "discount", "hidden"}
+            set(re.split(r"[-_]+", key.lower())) & {"promo", "badge", "discount", "sale", "hidden"}
             for key in el.attrs
         )
+        or any(el.has_attr(key) for key in _LABEL_ATTRS)
     ):
         return True
     for raw_cls in el.get("class") or ():
-        cls = str(raw_cls).lower()
+        cls = str(raw_cls).lower().strip("!")
         if (
             cls in _BLOCKED_CLASSES
             or cls.endswith((":line-through", ":hidden", ":invisible", ":sr-only"))
@@ -200,21 +204,20 @@ def _sale_outside_cards(page: BeautifulSoup) -> bool:
     """
     soup = copy.copy(page)
     for card in soup.find_all("article"):
-        if card.find("h3") is not None and card.find("dl") is not None:
-            card.decompose()  # A price card speaks for its own model only.
+        # A price card speaks for its own model only; Quality's is checked separately.
+        title = _norm_text(card.h3.get_text(" ")) if card.h3 else ""
+        other = _OTHER_CARD_TITLE.fullmatch(title)
+        if card.dl and (title == _QUALITY_TITLE or (other and not _SALE.search(other.group(1)))):
+            card.replace_with(" | ")
     for el in soup.find_all(True):
         if not el.decomposed and _OTHER_MODEL_SALE.fullmatch(_norm_text(el.get_text(" "))):
-            el.decompose()
-    if _SITE_SALE.search(_norm_text(soup.get_text(" "))):
-        return True
-    for text in soup.find_all(string=_FAMILY):
-        for parent in text.parents:
-            around = _norm_text(parent.get_text(" "))
-            if _OTHER_FAMILY.search(around):
-                break
-            if _SALE_TERM.search(around):
-                return True
-    return False
+            el.replace_with(" | ")
+    labels = [str(el.get(key) or "") for el in soup.find_all(True) for key in _LABEL_ATTRS]
+    return (
+        soup.select_one('[class*="badge--promo"]') is not None
+        or _SALE.search(_norm_text(soup.get_text(" "))) is not None
+        or any(_SALE.search(label) for label in labels)
+    )
 
 
 def _quality_regular_price(html: str) -> bool:
@@ -222,14 +225,6 @@ def _quality_regular_price(html: str) -> bool:
     # The calculator shows the price and sale of whichever model is selected.
     for tag in soup.select("script, style, .pricing-calculator"):
         tag.decompose()
-    # Ignore calculator dropdown options outside cards (not card titles).
-    for opt in soup.find_all("option"):
-        if (
-            opt.parent is not None
-            and opt.parent.name in {"select", "optgroup"}
-            and opt.find_parent("article") is None
-        ):
-            opt.decompose()
 
     # The page names this model once. A second mention, however it is marked up
     # or suffixed ("... (50% off)"), could be a competing card.
@@ -322,7 +317,9 @@ def _quality_regular_price(html: str) -> bool:
         return False
 
     # The description has no numbers or sale terms, so any there may be a price.
-    if len(children) == 3 and _CARD_NOTE_PRICE.search(children[2].get_text(" ")):
+    if len(children) == 3 and any(
+        rule.search(_norm_text(children[2].get_text(" "))) for rule in (_CARD_NOTE_PRICE, _SALE)
+    ):
         return False
     if any(dt.find(True) is not None for dt, _ in pairs):
         return False
