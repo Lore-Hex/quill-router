@@ -85,16 +85,17 @@ def _patch_attr(obj: Any, attr: str, value: Any) -> Iterator[None]:
     original = getattr(obj, attr)
     own = getattr(obj, "__dict__", {}).get(attr, _NOT_OWN)
     setattr(obj, attr, value)
+    added = own is _NOT_OWN and attr in getattr(obj, "__dict__", {})
     try:
         yield
     finally:
         if own is not _NOT_OWN:
             setattr(obj, attr, own)
-        elif attr in getattr(obj, "__dict__", {}):
-            delattr(obj, attr)
-        else:
+        elif not added:
             # A slot or a property: the value lives outside `__dict__`.
             setattr(obj, attr, original)
+        elif attr in getattr(obj, "__dict__", {}):
+            delattr(obj, attr)
 
 
 @contextmanager

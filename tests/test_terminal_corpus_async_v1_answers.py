@@ -15,7 +15,7 @@ from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from typing import Any, Literal
 
 import pytest
@@ -11800,6 +11800,9 @@ def test_patch_attr_puts_back_what_the_object_held() -> None:
             assert getattr(Owner, attr) == "replaced"
             raise RuntimeError
         assert dict(vars(Owner)) == before, attr
+    with _patch_attr(Owner, "inherited", "replaced"):
+        del Owner.inherited  # the block took its own replacement away
+    assert dict(vars(Owner)) == before
     assert Owner().static(3) == 3
     assert Owner.cls_method() == "Owner"
 
@@ -11837,18 +11840,54 @@ def _production_attributes() -> dict[tuple[str, str, str], Any]:
     return found
 
 
+def _changed_attributes(
+    before: dict[tuple[str, str, str], Any], after: dict[tuple[str, str, str], Any],
+) -> list[tuple[str, str, str]]:
+    """Attributes of the modules in `before` that were added, removed or replaced.
+
+    Importing a submodule binds it on its package; only that binding is allowed.
+    """
+    loaded = {mod_name for mod_name, _owner, _attr in before}
+    missing = object()
+    changed = []
+    for key in before.keys() | after.keys():
+        mod_name, owner, attr = key
+        was, now = before.get(key, missing), after.get(key, missing)
+        imported = was is missing and not owner and now is sys.modules.get(f"{mod_name}.{attr}", missing)
+        if mod_name in loaded and was is not now and not imported:
+            changed.append(key)
+    return sorted(changed)
+
+
+def test_changed_attributes_reports_everything_but_a_submodule_import() -> None:
+    mod = "trusted_router.storage_gcp"
+    old, new = object(), object()
+    before = {(mod, "", "kept"): old, (mod, "", "gone"): None, (mod, "Cls", "swapped"): old}
+    assert _changed_attributes(before, dict(before)) == []
+    after = {
+        (mod, "", "kept"): old,
+        (mod, "Cls", "swapped"): new,
+        (mod, "Cls", "added_none"): None,
+        (mod, "Cls", "added_module"): json,
+        (mod, "", "added_alias"): json,
+        ("trusted_router.loaded_later", "", "anything"): new,
+    }
+    assert _changed_attributes(before, after) == [
+        (mod, "", "added_alias"),
+        (mod, "", "gone"),
+        (mod, "Cls", "added_module"),
+        (mod, "Cls", "added_none"),
+        (mod, "Cls", "swapped"),
+    ]
+    package = {("trusted_router", "", "name"): old}
+    assert _changed_attributes(
+        package, {**package, ("trusted_router", "", "storage_gcp"): sys.modules[mod]},
+    ) == []
+
+
 def test_recording_every_answer_leaves_production_code_as_it_was() -> None:
     # The corpus replaces production functions while it records. One put back
     # wrong breaks whichever test runs next in the same process.
     before = _production_attributes()
-    loaded = {mod_name for mod_name, _owner, _attr in before}
     async_v1_answers.collect_answers()
-    after = _production_attributes()
-    # A submodule imported on first use appears as a new attribute; nothing else may.
-    changed = sorted(
-        key for key in before.keys() | after.keys()
-        if key[0] in loaded
-        and before.get(key) is not after.get(key)
-        and not (key not in before and isinstance(after[key], ModuleType))
-    )
-    assert changed == []
+    assert _changed_attributes(before, _production_attributes()) == []
