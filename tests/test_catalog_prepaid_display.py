@@ -399,7 +399,28 @@ def test_novita_july_2026_retirements_and_replacements_are_routable() -> None:
             assert endpoint_id in built or _delisted(endpoint_id), endpoint_id
 
 
+def test_friendli_expired_key_stops_managed_routes_only() -> None:
+    from trusted_router.catalog_registry import HELD_PREPAID_SETTLEMENT_ENDPOINTS
+    from trusted_router.provider_contracts import PREPAID_PROVIDER_HOLD_REASONS
+    from trusted_router.routes.internal.gateway import _endpoint_for_id_compat
+    from trusted_router.synthetic.probes import rotation_candidates
+
+    assert PREPAID_PROVIDER_HOLD_REASONS.get("friendli") == "operator-credential-rejected"
+    built = catalog_vehicles.registry_endpoints()
+    assert not any(e.provider == "friendli" and e.usage_type == "Credits" for e in built.values())
+    assert "friendli" not in rotation_candidates()
+    for model in ("z-ai/glm-5.3", "z-ai/glm-5.4"):
+        if _listed_row("friendli", model) is None:
+            continue
+        assert built[f"{model}@friendli/byok"].usage_type == "BYOK"
+        prepaid = f"{model}@friendli/prepaid"
+        assert _endpoint_for_id_compat(prepaid) == HELD_PREPAID_SETTLEMENT_ENDPOINTS[prepaid]
+        assert any(e.usage_type == "Credits" and e.provider != "friendli" for e in endpoints_for_model(model))
+
+
 def test_friendli_july_2026_glm_5_deprecation_does_not_remove_glm_53() -> None:
+    from trusted_router.catalog_registry import HELD_PREPAID_SETTLEMENT_ENDPOINTS
+
     deprecated = _PROVIDER_DEPRECATED_UPSTREAM_MODELS["friendli"]
     built = catalog_vehicles.registry_endpoints()
     friendli_endpoints = [
@@ -412,10 +433,11 @@ def test_friendli_july_2026_glm_5_deprecation_does_not_remove_glm_53() -> None:
 
     assert "z-ai/glm-5@friendli/prepaid" not in built
     assert "z-ai/glm-5@friendli/byok" not in built
-    # Provider-scoped deprecation: GLM 5.3 on Friendli and other GLM-5 routes
-    # remain available if their providers still serve them.
+    # An account hold archives a listed Credits tariff; it doesn't retire
+    # the model. BYOK and the other provider still have to be routable.
+    prepaid = "z-ai/glm-5.3@friendli/prepaid"
+    assert prepaid in built or prepaid in HELD_PREPAID_SETTLEMENT_ENDPOINTS or _delisted(prepaid)
     for endpoint_id in (
-        "z-ai/glm-5.3@friendli/prepaid",
         "z-ai/glm-5.3@friendli/byok",
         "z-ai/glm-5@zai/prepaid",
     ):

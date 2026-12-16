@@ -1217,7 +1217,7 @@ def report_catalog_freshness(
                 f"catalog-freshness: {provider} models {models} "
                 f"{'expired' if expired else f'expire within {window} hours'}; "
                 f"deadline={deadline.isoformat()}. Only these models' routes are affected; "
-                "the next price refresh after the deadline restores them at the current price."
+                "verify a current tariff and confirm the refreshed routes are eligible before resuming service."
             )
         ops_alert(message, fingerprint=["catalog-freshness", provider], tags={"route_provider": provider})
         flagged.append(provider)

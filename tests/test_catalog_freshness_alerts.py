@@ -55,6 +55,8 @@ def test_a_row_deadline_alert_names_only_the_expiring_models(monkeypatch):
         "decisionmodelsio/s1-pro-2 expire within 48 hours; deadline=2026-11-12T00:00:00+00:00."
     )
     assert "Only these models' routes are affected" in message
+    assert "verify a current tariff" in message
+    assert "restores them" not in message
     assert "s1-fast" not in message and "s1-pro-3" not in message
     events.clear()
     assert route_health.report_catalog_freshness(endpoints=endpoints, now=cutover) == ["decisionmodelsio"]
