@@ -619,8 +619,42 @@ possible causes:
 
 ## <a id="new-provider"></a>Adding a brand-new provider to TR
 
-Worked example: 2026-05-11 added Parasail, Lightning AI, GMI Cloud,
-DeepInfra in one batch (`f8823e8` chain).
+### Provider Operations: admission checklist
+
+Follow the [marketplace process](https://trustedrouter.com/providers/marketplace#after-approval)
+for **new providers**. Routine refreshes of existing listings are separate.
+
+1. Meet the operator, arrange secure delivery of a dedicated revocable
+   discovery/inference key, verify access and record written approval to
+   integrate. Never request credentials in email or run fork code with
+   production credentials. Approval is not permission to list.
+2. Require one provider per fork PR using the [provider template](../.github/PULL_REQUEST_TEMPLATE/new-provider.md).
+   Review the diff, gate on green checks for the final head and independently
+   repeat the provider-pinned, no-fallback staging tests. Require the checker
+   report, actual model identity, streaming where advertised, metering and
+   price reconciliation. Coordinate any separate gateway work before launch.
+3. Receive the private package via the agreed channel. Require independent
+   PASS reviews from at least two distinct frontier models agreed with
+   Provider Operations. Compare the actual selected model IDs, not aliases.
+   Each review must cover the same PR head SHA, diff, endpoint IDs, immutable
+   releases, evidence digests and results. Require a verdict per endpoint.
+   Reject duplicate receipts, missing evidence, FAIL or NOT TESTED. Repeat
+   both reviews on any change to the submitted code, evidence or release.
+4. [Verify each signed receipt](https://trustedrouter.com/docs/receipts#verify)
+   using the original request and response bytes, a distinct expected nonce,
+   the signing-key attestation and trusted roots. Check issuer, freshness at
+   submission, signature, key binding, model selected, body hashes and unique
+   response IDs. Read the authenticated review, not an unsigned summary.
+   Never include authorization headers or edit signed bytes. Keep evidence
+   out of public PRs. Record the checks and decision privately.
+5. Receipts authenticate the reviews, not confidential inference. Independently
+   verify ZDR and the complete attestation chain for every claimed confidential
+   endpoint, including all replicas and downstream operators. Verify signed
+   reference measurements, weights integrity and channel binding, and repeat
+   positive and fail-closed tests. At least one endpoint must qualify. No
+   review grants a badge or waives CI, release, or deployment requirements.
+
+### Implementation checklist
 
 Touchpoints, in order:
 1. `src/trusted_router/catalog.py`:
@@ -659,8 +693,8 @@ Touchpoints, in order:
 10. `tools/deploy-gcp-mig.sh` — `QUILL_<PROVIDER>_SECRET` default + tee-env entry.
 11. Add the key to `~/.quill_cloud_keys.private`, then run `scripts/deploy/secrets.sh`.
 
-Then commit, deploy. After the deploy, smoke a known-good model to
-verify routing.
+After the admission checks, use the protected merge and release process.
+Verify the live route with fallback disabled before publishing a listing.
 
 ---
 
@@ -1091,6 +1125,170 @@ router only stores the row, the worker is the first to ask the fast path, and
 no log carries the row's id or its reason. For such a row, and whenever the
 router lines are absent, read the fast-path owner's logs around the time of
 the park. With an id, read the row itself (`last_error`, `next_attempt_at`).
+
+#### <a id="unresolved-settle-outbox-age-overdue"></a>Unresolved settle outbox age overdue
+
+After a health publication wins its claim and its control-row commit returns
+success, the publisher classifies the committed snapshot solely from the
+evidence admission already holds in memory (the alert makes no database read of
+its own, so it never delays publication or changes admission's queries or
+published record). When a confirmed pending age exceeds 60 s (the
+healthy-worker completion objective in `docs/design/async-settle-outbox-v1.md`),
+it writes one WARNING counter line carrying aggregate counts only (no
+workspace, key, authorization or amount):
+
+`WARNING trusted_router.storage_gcp_async_admission metric=settle_outbox_unresolved_overdue_total `
+
+On an API service the tail records `oldest_seconds=N backlog=N`, where
+`oldest_seconds` is the integer floor of the largest confirmed unresolved
+pending age after admission's bounded inline-grace and leased-wait adjustments.
+Because the alert makes no database read of its own, it only has admission's
+5-to-66 s inline-grace lookup (`GRACE_ROW_LIMIT = 100`) and (only when
+`p95_age_seconds > 5`) its 5-to-11,101 s leased-wait lookup
+(`LEASED_WAIT_ROW_LIMIT = 100`). A pending row older than 66 s that admission's
+grace read did not cover and that is not a verified leased wait is marked
+inconclusive from 66 s through 121 s (it could be an untouched inline intent
+within its 60 s grace plus the 60 s alert threshold plus 1 s margin), and is
+confirmed overdue once its creation age is over 121 s (when even an untouched
+inline intent due 60 s after creation is over 61 s late) only when admission
+also ran a complete leased-wait lookup (requiring `p95_age_seconds > 5`, no
+truncation, and at most `LEASED_WAIT_ROW_LIMIT` rows in range) or the row has
+passed 11,101 s. Therefore the alert notices an untouched inline intent once it
+is over 121 s old (reporting its creation age, for example `oldest_seconds=121`
+at 121.1 s and `oldest_seconds=122` at 122 s) only when that leased-wait lookup
+rules out a leased wait; if the leased-wait lookup is skipped (for example, when
+a larger fresh backlog such as 19 one-second-old rows beside one old row keeps
+`p95_age_seconds <= 5`, as detailed below), capped, or fails, the row emits the
+inconclusive counter until either a complete leased-wait lookup runs or its
+creation age passes 11,101 s. Likewise, the threshold is
+strictly greater than 60 s, so a confirmed 60.1 s row (for instance, a parked
+row at 60.1 s covered by admission's 5-to-66 s grace lookup, or a leased-wait
+park 60.1 s past due) triggers and prints `oldest_seconds=60`. Behind the settle
+drain worker's output boundary (`services/settle_drain_observability.py`) the
+line keeps the counter name in the same position and scrubs the rest to
+`logger=trusted_router.storage_gcp_async_admission level=WARNING exception_class=none`.
+
+**Alert `TR Settle: unresolved outbox age overdue`**
+(`infra/settle_outbox_age_alerts.tf`) uses a log-based alert condition
+(`condition_matched_log`) sharing the same overdue filter as the
+`settle_outbox_unresolved_overdue` log-based metric (the policy does not watch
+the metric itself). It notifies at most once an hour while lines keep coming,
+closing automatically 30 minutes after the last line. The monitoring backend
+tracks crossing, repeat cadence and recovery across processes and restarts, so
+the publisher keeps no process-local alert state.
+
+Delivery semantics: the counter line is written only after the control-row
+commit returns success, giving at most one best-effort line per acknowledged
+winning unhealthy publication (aborted attempts, retries that lose to a newer
+observation, and failures before commit emit no line). A delayed line after a
+newer healthy commit is possible if an earlier winning unhealthy commit returns
+after the newer healthy commit lands; the line reflects a genuinely committed
+observation, though not necessarily the latest durable state at emission time.
+A line can be lost on a crash between commit and logging, on a swallowed
+logging handler failure, or on an unknown commit outcome (the commit lands on
+the server while the client raises `Unknown`). Sustained incidents recover on
+later publications.
+
+What the email means: pending settle or refund work has stayed unresolved past
+60 s after inline-grace and leased-wait exclusions. This catches rows parked
+without an attempt limit under `PARK_TYPED_UNAVAILABLE` (so uncertain
+read/write failures or temporary capability outages do not push recoverable
+rows to `dead`), overdue retries, and expired leased-wait parks. Note that a
+row leaves the leased-wait exclusion immediately when its `last_error` changes:
+one `PARK_TYPED_UNAVAILABLE` failure (or other non-leased-wait park) after an
+hour-long legitimate leased wait can report roughly `oldest_seconds=3600` at
+once, which reflects the row's total age since creation rather than an
+hour-long storage outage. Dead rows do
+not trigger this alert: they remain in the published health record and
+admission accounting, while existing `lost-charge` and `exhausted-retries`
+alerts cover actionable dead transitions and deterministic invalid rows are
+unpaged (`docs/design/durable-settle-outbox.md`).
+
+When a winning publication has no confirmed pending row past 60 s but its
+evidence is inconclusive (a skipped, failed, or capped inline-grace or
+leased-wait lookup that leaves an old pending row unverified, a non-leased-wait
+pending row between 66 s and 121 s not covered by admission's grace read, a
+truncated backlog, an invalid status, or a missing, epoch, or future pending
+creation timestamp), it writes
+`metric=settle_outbox_unresolved_inconclusive_total`, counted by the log-based
+metric `settle_outbox_unresolved_inconclusive` and not notified (admission stays
+conservative). Admission keeps its exact 5-to-66 s inline-grace lookup
+(`GRACE_ROW_LIMIT = 100`) and reads 5-to-11,101 s leased waits
+(`LEASED_WAIT_ROW_LIMIT = 100`) only when `p95_age_seconds > 5`. The alert
+issues no database reads of its own; after commit it classifies from those
+in-memory results using integer-microsecond arithmetic matching the serialized
+SQL `@since` and `@until` bounds (`>= @since` and `< @until`). Because inline
+grace (`last_error IS NULL`) and leased waits (`last_error='fast path
+undecided'`) are mutually exclusive, a failed, capped, or skipped read makes
+only the rows it would have decided inconclusive and never discards rows the
+other successful read already verified (reconciled by creation timestamp and
+multiplicity). Future creation timestamps are checked only when a pending row's
+creation timestamp is strictly later than `observed_at` (in integer
+microseconds); the intended clock ordering is `observed_at <=
+snapshot_read_timestamp <= worker_heartbeat`, and rows at or before
+`observed_at` are treated as non-negative ages without consulting the snapshot
+cutoff. When the snapshot's own read timestamp is available and at most 1.5 s
+(`HEALTH_BACKLOG_READ_SECONDS`) ahead of the fallback `max(observed_at,
+worker_heartbeat)`, the alert uses that snapshot timestamp plus a 50 ms
+clock-skew tolerance (`ALERT_SNAPSHOT_SKEW_TOLERANCE_SECONDS`, inclusive) as the
+arrival cutoff instead of response receipt time, treating rows at or before that
+cutoff as age zero and rows beyond it as inconclusive; a snapshot timestamp more
+than 1.5 s ahead of `max(observed_at, worker_heartbeat)` is discarded in favor
+of the fallback (and if reading the snapshot timestamp fails or returns
+unavailable, the publisher keeps the committed record unchanged and likewise
+uses the fallback). If post-commit alert classification raises an unexpected
+exception, the committed record and publication return value stay unchanged and
+the publisher emits `metric=settle_outbox_unresolved_inconclusive_total`. A
+sustained `settle_outbox_unresolved_inconclusive` count without an overdue
+notification can coexist with severe real lag: for example, 101
+typed-unavailable rows aged 500 s exceed the 100-row leased-wait cap, so
+admission closes while the publisher skips the lookup and emits only the
+inconclusive counter (no overdue notification) for that range; a truncated
+backlog with no valid pending row past 11,101 s, persistent exclusion-lookup
+failures (`drain_grace` or `drain_leased_wait`), capped grace reads, skipped
+leased-wait reads while `p95_age_seconds <= 5`, or malformed pending timestamps
+likewise suppress confirmation and need investigation using the worker logs and
+the bounded lookup below.
+
+Async admission requires a fresh, valid, `complete=True` health record with
+`p95_age_seconds <= 5` (`services/async_settle.py`): an incomplete record
+(truncated backlog, invalid field, or missing, epoch, or future creation
+timestamp) closes admission even when `p95_age_seconds` is low. When the
+record is complete and fresh, a larger fresh backlog (20 or more unresolved
+rows for a single old row) can keep `p95_age_seconds <= 5` and leave admission
+open; because admission skips its leased-wait lookup while `p95_age_seconds <= 5`
+and the alert makes no read of its own, an old pending row between 60 s and
+11,101 s that was not returned by admission's grace read emits the inconclusive
+counter until either `p95_age_seconds > 5` triggers admission's leased-wait
+lookup or the row passes 11,101 s (past which it cannot be a leased wait and
+triggers the overdue alert even while admission stays open). The alert also
+evaluates the exclusion-adjusted maximum unresolved pending age, which differs
+from the persisted raw `oldest_unresolved_age_seconds` in the health record
+(which keeps creation age for every row, including dead rows, inline-grace rows,
+and leased waits).
+
+What to do: locate the stuck pending rows safely without scanning
+`tr_settle_outbox` or filtering `last_error` on the base table. Use
+`PRIORITY_LOW`, short deadlines, bounded pages (`LIMIT`), and no retries: first
+seek a bounded creation-time range through
+`FORCE_INDEX=tr_settle_outbox_unresolved` selecting `unresolved_at`,
+`authorization_id`, `intent_kind`, and `status` with deterministic tie-breaker
+ordering (`WHERE unresolved_at IS NOT NULL AND unresolved_at >= @since AND
+unresolved_at < @until ORDER BY unresolved_at, authorization_id, intent_kind
+LIMIT @limit`). To page stably across rows that share a timestamp (especially
+the epoch sentinel `TIMESTAMP '1970-01-01T00:00:00Z'` for missing `created_at`
+values), continue each page with keyset predicates on the last returned row:
+`AND (unresolved_at > @last_unresolved_at OR (unresolved_at =
+@last_unresolved_at AND (authorization_id > @last_aid OR (authorization_id =
+@last_aid AND intent_kind > @last_kind))))`. Then read `last_error` for each
+returned pending candidate by both primary-key columns (`WHERE
+authorization_id=@aid AND intent_kind=@kind`) and inspect `last_error` locally. Check storage
+transport health for persistent uncertain RPC failures (`Unknown`,
+`Cancelled`, or availability errors) and verify that required typed recording
+capabilities (generation records, activity outbox, and benchmark outbox) are
+enabled on the worker. Fix the underlying store or capability outage and let
+the drain recover the pending rows automatically rather than deleting or
+force-dead-lettering them.
 
 The worker drains both NULL and async versions: an open
 reservation blocked by an accepted async sibling parks under protection; once
