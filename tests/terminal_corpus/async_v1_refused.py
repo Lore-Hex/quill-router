@@ -2990,7 +2990,7 @@ REPLAY_STORAGE_FAULTS: tuple[ReplayStorageFault, ...] = (
     ReplayStorageFault(
         "zero_reap_sync_leased_finalize_race_recovers",
         "settle_outbox_apply._apply_leased",
-        "Synchronous settle on an open leased authorization where the front door returns won settle while a competing zero reap settles the row before typed_finalize_leased_result recovers via _reconcile_zero_reap_after_leased_race and answers 200 refunded.",
+        "Synchronous settle on an open leased authorization where the front door returns won settle while a competing zero reap settles the row before typed_finalize_leased_result catches ZeroReapAuthorizationSettled, recovers via _apply_zero_reap_settle, and answers 200 refunded.",
     ),
     ReplayStorageFault(
         "zero_reap_sync_leased_undecided_recovers",
@@ -3001,6 +3001,11 @@ REPLAY_STORAGE_FAULTS: tuple[ReplayStorageFault, ...] = (
         "zero_reap_sync_leased_undecided_expired_recovers",
         "settle_outbox_apply._apply_leased",
         "Synchronous settle on an aged leased pending intent (10,801s) receiving an undecided front-door answer while a competing zero reap commits reconciles instead of failing as expired and answers 200 refunded.",
+    ),
+    ReplayStorageFault(
+        "zero_reap_sync_leased_undecided_expired_guarded_mark_recovers",
+        "settle_outbox_drain._resolve_row",
+        "Synchronous settle on an aged leased pending intent (10,801s, 7 attempts) receiving an undecided front-door answer where a competing zero reap commits between the pre-resolution read and outbox.mark (guard_zero_reap=True) keeps the intent pending with attempts preserved and then reconciles to 200 refunded.",
     ),
     ReplayStorageFault(
         "zero_reap_memory_fresh_accept_does_not_resolve",

@@ -2460,7 +2460,7 @@ _PINNED_DEFERRED_STORAGE_FAULTS: dict[str, tuple[str, tuple[str, ...]]] = {
     ),
     "zero_reap_sync_leased_finalize_race_recovers": (
         "settle_outbox_apply._apply_leased",
-        ("leased", "_reconcile_zero_reap_after_leased_race", "200 refunded"),
+        ("leased", "ZeroReapAuthorizationSettled", "_apply_zero_reap_settle", "200 refunded"),
     ),
     "zero_reap_sync_leased_undecided_recovers": (
         "async_settle_handler._finish",
@@ -2469,6 +2469,10 @@ _PINNED_DEFERRED_STORAGE_FAULTS: dict[str, tuple[str, tuple[str, ...]]] = {
     "zero_reap_sync_leased_undecided_expired_recovers": (
         "settle_outbox_apply._apply_leased",
         ("10,801s", "undecided", "expired", "200 refunded"),
+    ),
+    "zero_reap_sync_leased_undecided_expired_guarded_mark_recovers": (
+        "settle_outbox_drain._resolve_row",
+        ("10,801s", "pre-resolution read", "guard_zero_reap=True", "200 refunded"),
     ),
     "zero_reap_memory_fresh_accept_does_not_resolve": (
         "async_settle_memory.MemoryHandoff.accept",
