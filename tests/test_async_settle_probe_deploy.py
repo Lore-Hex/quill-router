@@ -172,7 +172,7 @@ def test_existing_monitor_egress_is_copied_read_only(harness, monkeypatch, mode)
     elif mode == "no-metadata":
         del execution["metadata"]
     if mode in ("none", "no-annotations", "no-metadata"):
-        # A monitor on default egress: the probe drops any network of its own.
+        # A monitor on default egress: the probe drops any direct VPC network.
         expected = {"--clear-network"}
     elif mode == "direct":
         annotations["run.googleapis.com/network-interfaces"] = json.dumps([{"network": "existing-network", "subnetwork": "existing-subnet"}])
@@ -191,11 +191,38 @@ def test_existing_monitor_egress_is_copied_read_only(harness, monkeypatch, mode)
                 assert not any(arg.startswith(("--network", "--subnet", "--vpc-")) for arg in call)
 
 
-def test_document_that_is_not_a_job_fails_before_any_mutation(harness, monkeypatch):
+def _incomplete_monitor_documents() -> dict[str, object]:
+    import copy
+    import json
+
+    job = json.loads(_SYNTHETIC_COMBINED_JOB_JSON)
+    documents: dict[str, object] = {
+        "empty": {},
+        "no-execution-spec": {"spec": {"template": {}}},
+        "no-task-template": {"spec": {"template": {"metadata": {"annotations": {}}, "spec": {}}}},
+    }
+    for name, task_spec in (("null", None), ("object", {}), ("list", []), ("no-containers", {"containers": []})):
+        document = copy.deepcopy(job)
+        document["spec"]["template"]["spec"]["template"]["spec"] = task_spec
+        documents["task-spec-" + name] = document
+    for name, value in (("null", None), ("list", []), ("string", "x")):
+        document = copy.deepcopy(job)
+        document["spec"]["template"]["metadata"] = value
+        documents["metadata-" + name] = document
+        document = copy.deepcopy(job)
+        document["spec"]["template"]["metadata"]["annotations"] = value
+        documents["annotations-" + name] = document
+    document = copy.deepcopy(job)
+    document["spec"]["template"]["metadata"]["annotations"]["run.googleapis.com/vpc-access-egress"] = "all-traffic"
+    documents["egress-without-network"] = document
+    return documents
+
+
+@pytest.mark.parametrize("name", sorted(_incomplete_monitor_documents()))
+def test_incomplete_monitor_document_fails_before_any_mutation(harness, monkeypatch, name):
     import json
     fixture = SCRIPT_FIXTURES[FULL]
     monkeypatch.setitem(SCRIPT_FIXTURES, STANDALONE, replace(fixture, failures=tuple(f for f in fixture.failures if SECRET not in f)))
-    for document in ({}, {"spec": {"template": {}}}, {"spec": {"template": {"metadata": {"annotations": {}}, "spec": {}}}}):
-        run = run_script(harness, STANDALONE, PROBE_JOB_JSON=json.dumps(document))
-        assert run.returncode != 0, document
-        assert cohort_mutations(run.calls) == []
+    run = run_script(harness, STANDALONE, PROBE_JOB_JSON=json.dumps(_incomplete_monitor_documents()[name]))
+    assert run.returncode != 0
+    assert cohort_mutations(run.calls) == []

@@ -21,11 +21,16 @@ async_settle_shadow_probe_jobs() {
     network_json="$(gc run jobs describe "trusted-router-synthetic-${region}" --region "$region" --format=json)" || return 1
     network_flags="$(printf '%s' "$network_json" | python3 -c '
 import json, sys
-# A v1 job keeps its network annotations on the execution template. The task
-# template inside it has only a spec; reading that refuses any other document.
+# A v1 job keeps its network annotations on the execution template; the task
+# template inside it has only a spec. Leaving out metadata or annotations means
+# default egress. Any other shape is not a job and must not clear the network.
 execution = json.load(sys.stdin)["spec"]["template"]
-execution["spec"]["template"]["spec"]
-annotations = (execution.get("metadata") or {}).get("annotations") or {}
+containers = execution["spec"]["template"]["spec"]["containers"]
+if not isinstance(containers, list) or not containers: raise SystemExit("monitor job has no container")
+metadata = execution.get("metadata", {})
+if not isinstance(metadata, dict): raise SystemExit("invalid monitor metadata")
+annotations = metadata.get("annotations", {})
+if not isinstance(annotations, dict): raise SystemExit("invalid monitor annotations")
 interfaces = json.loads(annotations.get("run.googleapis.com/network-interfaces", "[]"))
 connector = annotations.get("run.googleapis.com/vpc-access-connector")
 if interfaces and connector: raise SystemExit("ambiguous monitor network")
@@ -40,6 +45,8 @@ if interfaces:
     print("--network-tags=" + ",".join(tags) if tags else "--clear-network-tags")
 elif connector:
     print("--vpc-connector=" + connector)
+elif "run.googleapis.com/vpc-access-egress" in annotations:
+    raise SystemExit("monitor egress without a network")
 else:
     print("--clear-network")
 if interfaces or connector:
