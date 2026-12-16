@@ -84,7 +84,8 @@ def test_robots_and_sitemap_are_public(client: TestClient) -> None:
         "/sitemap-comparisons.xml",
     ]:
         assert f"<loc>https://trustedrouter.com{child}</loc>" in sitemap.text
-    assert "<lastmod>" in sitemap.text
+    # Lastmod carries a real content date or nothing; the index cannot know one cheaply.
+    assert "<lastmod>" not in sitemap.text
 
     core = client.get("/sitemap-core.xml")
     assert core.status_code == 200
@@ -167,6 +168,52 @@ def test_robots_and_sitemap_are_public(client: TestClient) -> None:
     combined = sitemap.text + core.text + models.text + providers.text + comparisons.text
     assert "trustedrouter/monitor" not in combined
     assert "openrouter.ai" not in combined
+
+
+def test_sitemap_lastmod_is_a_real_content_date(client: TestClient) -> None:
+    from datetime import UTC, datetime
+
+    from trusted_router import dashboard
+    from trusted_router.content.blog import published_posts
+    from trusted_router.public_model_history import model_history
+
+    core = client.get("/sitemap-core.xml").text
+    # Pages without a recorded content date carry no lastmod rather than today's.
+    assert "<loc>https://trustedrouter.com/about</loc><changefreq>" in core
+    assert "<lastmod>" not in client.get("/sitemap-providers.xml").text
+    assert (
+        "<loc>https://trustedrouter.com/openrouter-alternative</loc>"
+        f"<lastmod>{dashboard.OPENROUTER_ALTERNATIVES_UPDATED_ON}</lastmod>"
+    ) in core
+    assert (
+        "<loc>https://trustedrouter.com/compare/openrouter</loc>"
+        f"<lastmod>{dashboard.COMPETITOR_COMPARISONS_VERIFIED_ON}</lastmod>"
+    ) in core
+    post = published_posts()[0]
+    assert f"<loc>https://trustedrouter.com{post.href}</loc><lastmod>{post.published_date}</lastmod>" in core
+
+    # Live model and comparison pages show prices and measurements that change
+    # without a recorded date, so they carry no lastmod. Archives keep the
+    # date the model left the catalog.
+    today = datetime.now(UTC).date().isoformat()
+    models = client.get("/sitemap-models.xml").text
+    archived = live = 0
+    for loc, lastmod in re.findall(r"<loc>https://trustedrouter\.com/models/([^<]+)</loc>(?:<lastmod>([^<]+)</lastmod>)?", models):
+        history = model_history(loc)
+        if history:
+            assert lastmod == history.removed <= today
+            archived += 1
+        else:
+            assert lastmod == "", loc
+            live += 1
+    assert archived >= 50 and live >= 100
+    comparisons = client.get("/sitemap-comparisons.xml").text
+    dated = re.findall(r"<loc>https://trustedrouter\.com/compare/models/([^<]+)</loc><lastmod>([^<]+)</lastmod>", comparisons)
+    assert dated
+    for path, lastmod in dated:
+        pair = tuple(path.split("/vs/"))
+        removed = [h.removed for mid in pair if (h := model_history(mid))]
+        assert removed and lastmod == max(removed) <= today, path
 
 
 @pytest.mark.provider_health
@@ -610,7 +657,7 @@ def test_homepage_has_plain_llm_seo_positioning(client: TestClient) -> None:
     # Plain-language positioning: every module heading names the job in words
     # a search for an AI router, gateway or private LLM API would use.
     assert "Encrypt all your" in response.text
-    assert "Every route labeled." in response.text
+    assert "Private routes available." in response.text
     assert "Move over with one" in response.text
     assert "Verify." in response.text
     assert "See what your AI bill is made of." in response.text

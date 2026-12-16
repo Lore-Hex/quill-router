@@ -26,11 +26,20 @@ REDIRECTED_SLUGS = frozenset(runpy.run_path(str(REDIRECTS))["NOTE_REDIRECTS"] if
 md = MarkdownIt("commonmark", {"html": False}).enable("table").disable("image")
 
 
-def page(title, description, path, body, schema):
+def indexable(slug, meta):
+    override = meta.get("indexable")
+    if override is not None:
+        if type(override) is not bool:
+            raise ValueError(f"Expected boolean indexable: {slug}")
+        return override
+    return True
+
+
+def page(title, description, path, body, schema, robots=None):
     data = json.dumps(schema, ensure_ascii=False).replace("<", "\\u003c")
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{escape(title)} | TrustedRouter Notes</title><meta name="description" content="{escape(description)}">
-<link rel="canonical" href="{ORIGIN}{path}"><meta property="og:title" content="{escape(title)}">
+{f'<meta name="robots" content="{robots}">' if robots else ""}<link rel="canonical" href="{ORIGIN}{path}"><meta property="og:title" content="{escape(title)}">
 <meta property="og:description" content="{escape(description)}"><meta property="og:url" content="{ORIGIN}{path}">
 <style>{STYLE}</style><script type="application/ld+json">{data}</script></head>
 <body><nav aria-label="Primary"><div class="frame"><a class="brand" href="/">TrustedRouter</a><a href="/notes">Notes</a></div></nav>
@@ -60,6 +69,7 @@ def build(source, output, today):
         day = date.fromisoformat(str(meta["date"]))
         if day > today:
             continue
+        updated = min(date.fromisoformat(str(meta.get("updated") or day)), today)
         title, desc = meta["title"], meta["description"]
         if not all(isinstance(x, str) and x.strip() for x in (title, desc, front[2])):
             raise ValueError(f"Incomplete article: {file.name}")
@@ -69,16 +79,24 @@ def build(source, output, today):
         schema = {"@context": "https://schema.org", "@type": "BlogPosting", "headline": title,
                   "description": desc, "datePublished": day.isoformat(), "url": ORIGIN + path,
                   "author": {"@type": "Organization", "name": "TrustedRouter"}}
-        body = f'<time datetime="{day}">{day}</time><article>{md.render(front[2])}</article>'
-        (target / "index.html").write_text(page(title, desc, path, body, schema))
-        posts.append((day, path, title, desc))
+        article = md.render(front[2])
+        index = indexable(file.stem, meta)
+        body = f'<time datetime="{day}">{day}</time><article>{article}</article>'
+        (target / "index.html").write_text(page(title, desc, path, body, schema, None if index else "noindex,follow"))
+        posts.append((day, path, title, desc, max(day, updated), index))
     posts.sort(reverse=True)
-    items = "".join(f'<article><time datetime="{day}">{day}</time><div><h2><a href="{p}">{escape(t)}</a></h2><p>{escape(d)}</p></div></article>' for day, p, t, d in posts)
+    items = "".join(f'<article><time datetime="{day}">{day}</time><div><h2><a href="{p}">{escape(t)}</a></h2><p>{escape(d)}</p></div></article>' for day, p, t, d, _, _ in posts)
     (output / "index.html").write_text(page("TrustedRouter Notes", "Practical notes on comparing, routing and paying for AI models.", "/notes", items,
                                            {"@context": "https://schema.org", "@type": "Blog", "url": ORIGIN + "/notes"}))
     sitemap = ET.Element("urlset", xmlns="http://www.sitemaps.org/schemas/sitemap/0.9")
-    for path in ["/notes", *(p for _, p, _, _ in posts)]:
-        ET.SubElement(ET.SubElement(sitemap, "url"), "loc").text = ORIGIN + path
+    # Only indexable notes, each with its own date; the archive changes when its newest note does.
+    listed = [(p, changed) for _, p, _, _, changed, index in posts if index]
+    entries = [("/notes", max((post[4] for post in posts), default=None)), *listed]
+    for path, changed in entries:
+        url = ET.SubElement(sitemap, "url")
+        ET.SubElement(url, "loc").text = ORIGIN + path
+        if changed:
+            ET.SubElement(url, "lastmod").text = changed.isoformat()
     ET.ElementTree(sitemap).write(output / "sitemap.xml", encoding="utf-8", xml_declaration=True)
 
 
