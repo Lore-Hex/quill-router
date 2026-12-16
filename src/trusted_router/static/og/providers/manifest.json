@@ -550,10 +550,10 @@
   },
   "mancer": {
     "card_version": 2,
-    "model_count": 6,
+    "model_count": 9,
     "name": "Mancer",
     "privacy": "Policy documented",
-    "route_count": 6,
+    "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "mancer"
   },
@@ -676,10 +676,10 @@
   },
   "novita": {
     "card_version": 2,
-    "model_count": 54,
+    "model_count": 43,
     "name": "Novita AI",
     "privacy": "Policy documented",
-    "route_count": 108,
+    "route_count": 86,
     "route_mode": "Prepaid + BYOK",
     "slug": "novita"
   },
@@ -694,19 +694,19 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 9,
+    "model_count": 12,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 9,
+    "route_count": 12,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
   "openai": {
     "card_version": 2,
-    "model_count": 38,
+    "model_count": 42,
     "name": "OpenAI",
     "privacy": "TR-funded ZDR",
-    "route_count": 64,
+    "route_count": 72,
     "route_mode": "Prepaid + BYOK",
     "slug": "openai"
   },
@@ -721,10 +721,10 @@
   },
   "parasail": {
     "card_version": 2,
-    "model_count": 23,
+    "model_count": 24,
     "name": "Parasail",
     "privacy": "Zero retention",
-    "route_count": 46,
+    "route_count": 48,
     "route_mode": "Prepaid + BYOK",
     "slug": "parasail"
   },
@@ -775,10 +775,10 @@
   },
   "phala": {
     "card_version": 2,
-    "model_count": 4,
+    "model_count": 2,
     "name": "Phala",
     "privacy": "Zero retention",
-    "route_count": 7,
+    "route_count": 3,
     "route_mode": "Prepaid + BYOK",
     "slug": "phala"
   },
@@ -1018,10 +1018,10 @@
   },
   "venice": {
     "card_version": 2,
-    "model_count": 56,
+    "model_count": 57,
     "name": "Venice",
     "privacy": "Policy documented",
-    "route_count": 105,
+    "route_count": 107,
     "route_mode": "Prepaid + BYOK",
     "slug": "venice"
   },
