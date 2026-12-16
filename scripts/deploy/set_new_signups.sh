@@ -202,7 +202,7 @@ candidate_revisions=()
 signup_mutated=1
 for target in "${clean_targets[@]}"; do
   log "setting new_signups=${desired} on ${control_service}/${target}"
-  revision="$(gc_router_revision run services update "$control_service" \
+  revision="$(redact_addresses -- gc_router_revision run services update "$control_service" \
     --region="$target" \
     --liveness-probe 'httpGet.path=/health,httpGet.port=8080,initialDelaySeconds=0,periodSeconds=10,timeoutSeconds=9,failureThreshold=6' \
     --update-env-vars="TR_NEW_SIGNUPS_ENABLED=${desired}" \
@@ -252,7 +252,7 @@ rollback_promoted() {
   for ((rollback_index = count - 1; rollback_index >= 0; rollback_index--)); do
     rollback_target="${clean_targets[$rollback_index]}"
     rollback_revision="${original_revisions[$rollback_index]}"
-    if ! gc run services update-traffic "$control_service" \
+    if ! redact_addresses --stderr gc run services update-traffic "$control_service" \
       --region="$rollback_target" \
       --to-revisions="${rollback_revision}=100" \
       --quiet >/dev/null; then
@@ -265,7 +265,7 @@ promoted=0
 for index in "${!clean_targets[@]}"; do
   target="${clean_targets[$index]}"
   revision="${candidate_revisions[$index]}"
-  if ! gc run services update-traffic "$control_service" \
+  if ! redact_addresses --stderr gc run services update-traffic "$control_service" \
     --region="$target" \
     --to-revisions="${revision}=100" \
     --quiet >/dev/null; then

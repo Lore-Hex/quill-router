@@ -1288,7 +1288,14 @@ deploy_one_region() {
   # internal_surface.sh and set_new_signups.sh carry this same policy.
   # --ingress: this call is what keeps each region at TR_CLOUD_RUN_INGRESS (see
   # the check near the top); the rollout reads it back once the deploys return.
-  if gc_router_revision run deploy "$SERVICE" \
+  local -a deploy_prefix=()
+  if [ "$POOL_DEPLOY_MODE" = "off" ]; then
+    # When Pool is armed, keep raw output until pool_redact_text runs on the
+    # whole region log below so exact Pool settings match before addresses are
+    # masked.
+    deploy_prefix=(redact_addresses --)
+  fi
+  if ${deploy_prefix[@]+"${deploy_prefix[@]}"} gc_router_revision run deploy "$SERVICE" \
       --region "$target" \
       --image "$IMAGE" \
       --allow-unauthenticated \
@@ -1379,9 +1386,9 @@ for idx in "${!TARGETS[@]}"; do
       # gcloud's error text can repeat a --set-env-vars argument: replace
       # Pool's database settings in the whole log before its last lines are
       # shown.
-      { pool_redact_text "$(cat "${REGION_LOGS[$idx]}" 2>/dev/null || true)" "$SET_ENV_VARS"; echo; } | tail -20 >&2 || true
+      { pool_redact_text "$(cat "${REGION_LOGS[$idx]}" 2>/dev/null || true)" "$SET_ENV_VARS"; echo; } | tail -20 | redact_addresses >&2 || true
     else
-      tail -20 "${REGION_LOGS[$idx]}" >&2 || true
+      tail -20 "${REGION_LOGS[$idx]}" 2>/dev/null | redact_addresses >&2 || true
     fi
   fi
 done
@@ -1508,7 +1515,7 @@ if [ "${TR_DEPLOY_NO_TRAFFIC:-0}" != "1" ]; then
       exit 1
     fi
     log "routing ${traffic_region} traffic to newest Ready revision ${latest_rev}"
-    gc run services update-traffic "$SERVICE" \
+    redact_addresses --stderr gc run services update-traffic "$SERVICE" \
       --region="$traffic_region" \
       --to-revisions="${latest_rev}=100" \
       --quiet >/dev/null
@@ -1519,7 +1526,7 @@ log "Cloud Run URLs:"
 for url_region in "${TARGETS[@]}"; do
   url="$(gc run services describe "$SERVICE" --region "$url_region" --format='value(status.url)' 2>/dev/null || true)"
   if [ -n "$url" ]; then
-    printf '  %-28s %s\n' "$url_region" "$url"
+    printf '  %-28s %s\n' "$url_region" "$url" | redact_addresses || true
   fi
 done
 

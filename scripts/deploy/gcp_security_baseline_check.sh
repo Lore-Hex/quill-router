@@ -359,6 +359,12 @@ done
 # directly; the parser was correct but callers could bypass the overwriter.
 sec "public client-IP trust boundary"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if ! declare -F redact_addresses >/dev/null 2>&1; then
+  TR_LIB_HELPERS_ONLY=1
+  # shellcheck source=scripts/deploy/_lib.sh
+  source "${SCRIPT_DIR}/_lib.sh"
+  unset TR_LIB_HELPERS_ONLY
+fi
 if PROJECT_ID="$PROJECT" bash "${SCRIPT_DIR}/public_surface_edge.sh" check; then
   ok "public origins are LB-only and the backend overwrites client identity"
 else
@@ -400,7 +406,8 @@ elif read_project_json RUN_SERVICES "Cloud Run services in every region" \
   # incomplete." A service in such a region was never read, so the listing
   # is a checker failure. The rows that did arrive are still judged below.
   if grep -Eqi 'did not respond|may be incomplete|unreachable' <<<"$READ_PROJECT_STDERR"; then
-    drift "Cloud Run services listing is incomplete: ${READ_PROJECT_STDERR}"
+    redacted_stderr="$(printf '%s' "$READ_PROJECT_STDERR" | redact_addresses || true)"
+    drift "Cloud Run services listing is incomplete: ${redacted_stderr}"
   fi
   # jq -e fails on a listing that is not a list of services, and on an empty
   # one: every control-plane region runs at least one service.

@@ -95,6 +95,9 @@ record_rollback_target() {
     local revision
     revision="$(gc run services describe "$SERVICE" --region="$region" \
       --format='value(status.traffic[0].revisionName)' 2>/dev/null || echo "<unknown>")"
+    if [ -n "$revision" ]; then
+      revision="$(printf '%s' "$revision" | redact_addresses || true)"
+    fi
     log "  ${region}: ${revision}"
     log "    roll back with: gcloud run services update-traffic ${SERVICE} \\"
     log "      --region=${region} --project=${PROJECT_ID} --to-revisions=${revision}=100"

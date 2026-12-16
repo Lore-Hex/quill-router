@@ -326,3 +326,247 @@ remove_retired_spend_lease_soak
     assert soak_res.returncode == 1
     assert "(exit 12)" in soak_res.stderr, soak_res.stderr
     assert soak_leak not in soak_res.stdout + soak_res.stderr
+
+
+def test_redact_addresses_helper_masks_non_service_accounts_and_fails_closed(tmp_path: Path) -> None:
+    lib_text = (ROOT / "scripts/deploy/_lib.sh").read_text(encoding="utf-8")
+    assert "redact_addresses() {" in lib_text
+    assert ">(" not in lib_text and "<(" not in lib_text
+
+    # Helpers-only source must not invoke gcloud or call projects describe.
+    payload = tmp_path / "payload.bin"
+    payload.write_bytes(
+        b"decode failed for legacy-user@example.com, ALICE+ops@sub.example.com, "
+        b"fake@gserviceaccount.com, fake@gserviceaccount.com.example.com, "
+        b"mailto:bob@example.com. "
+        b"sa1=44325983244-compute@developer.gserviceaccount.com "
+        b"sa2=tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com "
+        b"img=us-central1-docker.pkg.dev/p/r/s@sha256:0123456789abcdef "
+        b"bad=\xff"
+        b"raw@example.com\n"
+    )
+    res = _run_bash(
+        tmp_path,
+        f"""
+set -euo pipefail
+gcloud() {{ echo "unexpected gcloud call" >&2; return 99; }}
+TR_LIB_HELPERS_ONLY=1
+source "{ROOT}/scripts/deploy/_lib.sh"
+unset TR_LIB_HELPERS_ONLY
+redact_addresses < "{payload}"
+""",
+    )
+    assert res.returncode == 0, res.stderr
+    assert res.stderr == ""
+    assert "example.com" not in res.stdout
+    assert "fake@gserviceaccount.com" not in res.stdout
+    assert res.stdout == (
+        "decode failed for [address], [address], "
+        "[address], [address], "
+        "mailto:[address]. "
+        "sa1=44325983244-compute@developer.gserviceaccount.com "
+        "sa2=tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com "
+        "img=us-central1-docker.pkg.dev/p/r/s@sha256:0123456789abcdef "
+        "bad=\ufffd[address]\n"
+    )
+
+    # Failing filter cases must print only the fixed suppression line and no input.
+    for label, setup in (
+        ("nonzero-after-echo", 'python3() { printf "LEAK:%s\\n" "$(cat)"; return 1; }'),
+        ("missing-python", 'PATH="/nonexistent"'),
+        ("zero-without-sentinel", "python3() { cat; return 0; }"),
+    ):
+        fail_res = _run_bash(
+            tmp_path,
+            f"""
+set -uo pipefail
+TR_LIB_HELPERS_ONLY=1
+source "{ROOT}/scripts/deploy/_lib.sh"
+unset TR_LIB_HELPERS_ONLY
+{setup}
+printf 'secret-detail legacy-fail@example.com\\n' | redact_addresses
+""",
+        )
+        assert fail_res.returncode != 0, (label, fail_res.stdout, fail_res.stderr)
+        assert fail_res.stdout == "[output suppressed: address filter failed]\n", (label, fail_res.stdout)
+        assert "legacy-fail@example.com" not in fail_res.stdout + fail_res.stderr, label
+        assert "secret-detail" not in fail_res.stdout + fail_res.stderr, label
+        assert "LEAK:" not in fail_res.stdout + fail_res.stderr, label
+
+    # Command-wrapper modes (-- and --stderr) fail closed when the filter fails.
+    cmd_fail = _run_bash(
+        tmp_path,
+        f"""
+set -uo pipefail
+TR_LIB_HELPERS_ONLY=1
+source "{ROOT}/scripts/deploy/_lib.sh"
+unset TR_LIB_HELPERS_ONLY
+python3() {{ printf "LEAK:%s\\n" "$(cat)"; return 1; }}
+emit() {{ echo "stdout-secret@example.com"; echo "stderr-secret@example.com" >&2; return 0; }}
+redact_addresses -- emit
+""",
+    )
+    assert cmd_fail.returncode != 0
+    assert cmd_fail.stdout == "[output suppressed: address filter failed]\n"
+    assert cmd_fail.stderr == "[output suppressed: address filter failed]\n"
+    assert "example.com" not in cmd_fail.stdout + cmd_fail.stderr
+
+
+def test_cloud_run_mutation_output_redacts_addresses(tmp_path: Path) -> None:
+    sa_compute = "44325983244-compute@developer.gserviceaccount.com"
+    sa_deploy = "tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com"
+
+    # 1. synthetic_image_refresh.sh: run jobs update decode error on stderr.
+    refresh_stub = tmp_path / "refresh-update-stub.sh"
+    refresh_stub.write_text(
+        f"""gcloud() {{
+  [ "$1" != --project ] || shift 2
+  case "$*" in
+    "projects describe "*) echo 44325983244 ;;
+    "artifacts docker images describe "*) echo ok ;;
+    "run jobs describe "*)
+      printf '%s\\n' '{{"spec":{{"template":{{"metadata":{{"annotations":{{}}}},"spec":{{"template":{{"spec":{{"containers":[{{"env":[{{"name":"TR_SERVICE_SURFACE","value":"combined"}}]}}]}}}}}}}}}}}}'
+      ;;
+    "run jobs update "*)
+      echo "ERROR: (gcloud.run.jobs.update) decode failed for legacy-job@example.com using {sa_compute}" >&2
+      return 7
+      ;;
+  esac
+}}
+""",
+        encoding="utf-8",
+    )
+    refresh_res = subprocess.run(  # noqa: S603 - repository-local shell script test
+        ["bash", str(ROOT / "scripts/deploy/synthetic_image_refresh.sh")],  # noqa: S607
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "BASH_ENV": str(refresh_stub),
+            "IMAGE": "us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/trusted-router:x",
+            "SHA": "1234567",
+            "TR_BILLING_SERVICE": "",
+            "TR_ALLOW_DEPLOYED_COMBINED_SURFACE": "",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert refresh_res.returncode == 7, (refresh_res.returncode, refresh_res.stderr)
+    assert "legacy-job@example.com" not in refresh_res.stdout + refresh_res.stderr
+    assert f"decode failed for [address] using {sa_compute}" in refresh_res.stderr, refresh_res.stderr
+
+    # 2. normalize_staged_traffic.sh: run services update-traffic decode error on stdout and stderr.
+    norm_stub = tmp_path / "norm-update-stub.sh"
+    norm_stub.write_text(
+        f"""gcloud() {{
+  [ "$1" != --project ] || shift 2
+  case "$*" in
+    "projects describe "*) echo 44325983244 ;;
+    "run services describe "*)
+      printf '%s\\n' '{{"status":{{"traffic":[{{"revisionName":"rev-1","percent":100}}]}}}}'
+      ;;
+    "run services update-traffic "*)
+      echo "stdout detail legacy-stdout@example.com"
+      echo "ERROR: (gcloud.run.services.update-traffic) decode failed for legacy-traffic@example.com using {sa_deploy}" >&2
+      return 5
+      ;;
+  esac
+}}
+""",
+        encoding="utf-8",
+    )
+    norm_res = subprocess.run(  # noqa: S603 - repository-local shell script test
+        ["bash", str(ROOT / "scripts/deploy/normalize_staged_traffic.sh"), "us-central1"],  # noqa: S607
+        cwd=ROOT,
+        env={**os.environ, "BASH_ENV": str(norm_stub)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert norm_res.returncode == 5, (norm_res.returncode, norm_res.stdout, norm_res.stderr)
+    assert "example.com" not in norm_res.stdout + norm_res.stderr
+    assert f"decode failed for [address] using {sa_deploy}" in norm_res.stderr, norm_res.stderr
+    assert "stdout detail [address]" in norm_res.stdout, norm_res.stdout
+
+    # 3. _cloud_run_revision_probe.sh update-traffic (shared by staged_traffic.sh and rollout.sh).
+    probe_res = _run_bash(
+        tmp_path,
+        f"""
+set -uo pipefail
+gcloud() {{
+  echo "ERROR: (gcloud.run.services.update-traffic) decode probe legacy-probe@example.com" >&2
+  return 6
+}}
+source "{ROOT}/scripts/deploy/_cloud_run_revision_probe.sh"
+cloud_run_probe_tag_reconcile trusted-router us-central1 p staged-probe rev-1
+""",
+    )
+    assert probe_res.returncode == 1
+    assert "legacy-probe@example.com" not in probe_res.stdout + probe_res.stderr
+    assert "decode probe [address]" in probe_res.stderr, probe_res.stderr
+
+    # 4. ramp_secondaries.sh rollback update-traffic redacts legacy addresses.
+    ramp_text = (ROOT / "scripts/deploy/ramp_secondaries.sh").read_text(encoding="utf-8")
+    ramp_fn = ramp_text.split("rollback_region() {", 1)[1].split("\n}\n", 1)[0]
+    ramp_res = _run_bash(
+        tmp_path,
+        f"""
+set -uo pipefail
+TR_LIB_HELPERS_ONLY=1
+source "{ROOT}/scripts/deploy/_lib.sh"
+unset TR_LIB_HELPERS_ONLY
+SERVICE=trusted-router PROJECT_ID=p RAMP_BASELINE=rev-old RAMP_NEW_REVISION=rev-new
+deploy_region_is_held() {{ return 1; }}
+resolve_current_revision() {{ return 1; }}
+deploy_mutex_assert() {{ return 0; }}
+gcloud() {{
+  echo "ERROR: (gcloud.run.services.update-traffic) decode ramp legacy-ramp@example.com" >&2
+  return 4
+}}
+rollback_region() {{{ramp_fn}
+}}
+rollback_region europe-west4
+""",
+    )
+    assert ramp_res.returncode == 4
+    assert "legacy-ramp@example.com" not in ramp_res.stdout + ramp_res.stderr
+    assert "decode ramp [address]" in ramp_res.stderr, ramp_res.stderr
+
+    # 5. Every Cloud Run gcloud/gc command in scripts/deploy/ either suppresses
+    # stderr/output (for silent reads/deletes), routes through redact_addresses,
+    # or is one of the three Pool/rollout captured mutations redacted via
+    # pool_redact_text followed by redact_addresses before printing.
+    captured_then_redacted = {"rollout.sh", "pool_jobs.sh", "pool_rounds_worker.sh"}
+    for script in sorted((ROOT / "scripts/deploy").glob("*.sh")):
+        if script.name == "_lib.sh":
+            continue
+        lines = script.read_text(encoding="utf-8").splitlines()
+        idx = 0
+        while idx < len(lines):
+            line = lines[idx]
+            stripped = line.lstrip()
+            if not stripped.startswith("#") and not re.match(r'(?:echo|log)\s+"', stripped):
+                m = re.search(
+                    r"\b(?:gcloud|gc|gc_router_revision)\s+run\s+(deploy|(?:services|revisions|jobs)\s+\S+)",
+                    line,
+                )
+                if m:
+                    block_lines = [line]
+                    while lines[idx].rstrip().endswith("\\") and idx + 1 < len(lines):
+                        idx += 1
+                        block_lines.append(lines[idx])
+                    block = "\n".join(block_lines)
+                    is_wrapped = "redact_addresses " in block
+                    is_silent_err = any(
+                        tok in block for tok in ("2>/dev/null", '2>"$err_file"', '2>"$error_file"', "2>&1")
+                    )
+                    if m.group(1).endswith(("describe", "list", "get-iam-policy", "delete")):
+                        assert is_wrapped or is_silent_err, (script.name, block)
+                    elif script.name in captured_then_redacted and "2>&1" in block:
+                        assert "redact_addresses" in script.read_text(encoding="utf-8"), script.name
+                    else:
+                        assert "redact_addresses --" in block, (script.name, block)
+            idx += 1
+    workflow_text = (ROOT / ".github/workflows/deploy-production.yml").read_text(encoding="utf-8")
+    for match in re.finditer(r"gcloud run services update-traffic[^\n]*(?:\n[^\n]*){0,12}", workflow_text):
+        assert "redact_addresses" in match.group(0), match.group(0)

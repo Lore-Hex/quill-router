@@ -34,7 +34,7 @@ active_revision="$(
 )"
 
 log "normalizing ${SERVICE}/${REGION} desired traffic to active revision ${active_revision}"
-gc run services update-traffic "$SERVICE" \
+redact_addresses -- gc run services update-traffic "$SERVICE" \
   --region="$REGION" \
   --to-revisions="${active_revision}=100" \
   --quiet

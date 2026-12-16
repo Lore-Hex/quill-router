@@ -75,7 +75,8 @@ for entry in "${jobs[@]}"; do
   sensitive_before="$(jq -cS '{
     serviceAccountName: (.spec.template.spec.template.spec.serviceAccountName // null),
     vpcAccess: (.spec.template.spec.template.spec.vpcAccess // null),
-    annotations: (.spec.template.spec.template.metadata.annotations // {}),
+    annotations: ((.spec.template.metadata.annotations // {})
+      | del(."run.googleapis.com/client-name", ."run.googleapis.com/client-version")),
     secrets: ([.spec.template.spec.template.spec.containers[0].env[]?
       | select(.valueFrom != null)
       | {name, valueFrom}] | sort_by(.name))
@@ -125,7 +126,7 @@ for entry in "${jobs[@]}"; do
   fi
 
   log "refreshing existing synthetic job ${job_name} in ${job_region}"
-  gc run jobs update "$job_name" \
+  redact_addresses --stderr gc run jobs update "$job_name" \
     --region "$job_region" \
     --image "$IMAGE" \
     --update-env-vars "$env_updates" \
@@ -151,7 +152,8 @@ for entry in "${jobs[@]}"; do
   sensitive_after="$(jq -cS '{
     serviceAccountName: (.spec.template.spec.template.spec.serviceAccountName // null),
     vpcAccess: (.spec.template.spec.template.spec.vpcAccess // null),
-    annotations: (.spec.template.spec.template.metadata.annotations // {}),
+    annotations: ((.spec.template.metadata.annotations // {})
+      | del(."run.googleapis.com/client-name", ."run.googleapis.com/client-version")),
     secrets: ([.spec.template.spec.template.spec.containers[0].env[]?
       | select(.valueFrom != null)
       | {name, valueFrom}] | sort_by(.name))
@@ -180,6 +182,6 @@ for shadow_region in "${shadow_regions[@]}"; do
   [ -n "$shadow_region" ] || continue
   shadow_job="trusted-router-async-settle-shadow-probe-${shadow_region}"
   if gc run jobs describe "$shadow_job" --region "$shadow_region" >/dev/null 2>&1; then
-    gc run jobs update "$shadow_job" --region "$shadow_region" --image "$IMAGE" --quiet >/dev/null
+    redact_addresses --stderr gc run jobs update "$shadow_job" --region "$shadow_region" --image "$IMAGE" --quiet >/dev/null
   fi
 done

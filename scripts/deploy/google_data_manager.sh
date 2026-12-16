@@ -46,7 +46,7 @@ fi
 if gc run jobs describe "$job_name" \
     --region "$region" >/dev/null 2>&1; then
   log "disabling retired Google Data Manager job"
-  gc run jobs update "$job_name" \
+  redact_addresses --stderr gc run jobs update "$job_name" \
     --region "$region" \
     --update-env-vars="TR_GOOGLE_DATA_MANAGER_ENABLED=false" \
     --quiet >/dev/null

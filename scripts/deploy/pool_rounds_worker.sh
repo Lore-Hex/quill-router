@@ -102,7 +102,7 @@ if ! deploy_output="$(
   redacted="$(pool_redact_text "$deploy_output" "$POOL_ROUND_SET_ENV_VARS")"
   echo "ERROR: failed to deploy Cloud Run service ${POOL_ROUNDS_SERVICE_NAME} in ${TR_POOL_REGION}" >&2
   if [ -n "$redacted" ]; then
-    printf '%s\n' "$redacted" >&2
+    printf '%s\n' "$redacted" | redact_addresses >&2 || true
   fi
   exit 1
 fi

@@ -11,8 +11,9 @@
 #   1. Each of the three deploy-address secrets exists in the inventory and has
 #      an ENABLED latest version (version metadata only, never a payload).
 #   2. The primary serving revision read that rollout.sh runs under the lock
-#      (active_revision_json with allow_fresh_environment=true) succeeds or
-#      reports an exact missing service.
+#      (active_revision_json) succeeds; any non-zero status, including the
+#      fresh-environment status 3, refuses because the service must already
+#      exist.
 #
 # Kept free of top-level set statements and cloud calls when sourced.
 
@@ -54,10 +55,15 @@ rollout_check_address_secrets() {
 rollout_check_primary_revision() {
   local status=0
   active_revision_json "$TR_PRIMARY_REGION" true >/dev/null || status=$?
-  if [ "$status" -eq 0 ] || [ "$status" -eq 3 ]; then
+  if [ "$status" -eq 0 ]; then
     return 0
   fi
-  return "$status"
+  if [ "$status" -eq 3 ]; then
+    echo "refusing rollout: primary service ${SERVICE} in ${TR_PRIMARY_REGION} was not found; the service must already exist" >&2
+  else
+    echo "refusing rollout: primary service ${SERVICE} in ${TR_PRIMARY_REGION} failed active-revision check; the service must already exist" >&2
+  fi
+  return 1
 }
 
 run_rollout_preflight() {

@@ -1524,6 +1524,46 @@ def test_rollout_without_an_outer_reservation_takes_the_deploy_mutex(
             {},
             "cannot read active revision trusted-router-active in us-central1",
         ),
+        (
+            "primary-missing-cannot-find",
+            (),
+            (
+                r"run services describe trusted-router .*--format=json"
+                "\tERROR: (gcloud.run.services.describe) Cannot find service [trusted-router]",
+            ),
+            {"HARNESS_PUBLIC_SURFACE_SMOKE": "0"},
+            "the service must already exist",
+        ),
+        (
+            "primary-missing-not-found-brackets",
+            (),
+            (
+                r"run services describe trusted-router .*--format=json"
+                "\tERROR: (gcloud.run.services.describe) NOT_FOUND: Service [trusted-router] was not found",
+            ),
+            {"HARNESS_PUBLIC_SURFACE_SMOKE": "0"},
+            "the service must already exist",
+        ),
+        (
+            "primary-missing-not-found-quotes",
+            (),
+            (
+                r"run services describe trusted-router .*--format=json"
+                "\tERROR: (gcloud.run.services.describe) NOT_FOUND: Service 'trusted-router' was not found",
+            ),
+            {"HARNESS_PUBLIC_SURFACE_SMOKE": "0"},
+            "the service must already exist",
+        ),
+        (
+            "primary-missing-could-not-be-found",
+            (),
+            (
+                r"run services describe trusted-router .*--format=json"
+                "\tERROR: (gcloud.run.services.describe) Service [trusted-router] could not be found.",
+            ),
+            {"HARNESS_PUBLIC_SURFACE_SMOKE": "0"},
+            "the service must already exist",
+        ),
     ],
 )
 def test_preflight_refuses_before_mutex_on_direct_and_workflow_paths(
@@ -1581,41 +1621,14 @@ def test_preflight_refuses_before_mutex_on_direct_and_workflow_paths(
     _assert_no_address_literal_in_calls(run, _address_tokens(_DEPLOY_ADDRESS_EXPORTED_SENTINELS))
 
 
-def test_workflow_preflight_allows_fresh_environment_and_succeeds_before_acquire(
+def test_workflow_preflight_succeeds_before_acquire(
     harness: DeployScriptHarness,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     base_fixture = SCRIPT_FIXTURES["scripts/deploy/rollout_preflight.sh"]
     runner_key = "scripts/deploy/_test_admit_cloud_preflight.sh"
-    # Fresh environment: exact NOT_FOUND for trusted-router is allowed, matching rollout.sh.
-    fresh_fixture = replace(
-        base_fixture,
-        failures=(
-            r"run services describe trusted-router .*--format=json"
-            "\tERROR: (gcloud.run.services.describe) NOT_FOUND: Service [trusted-router] was not found",
-            *base_fixture.failures,
-        ),
-    )
-    monkeypatch.setitem(SCRIPT_FIXTURES, runner_key, fresh_fixture)
-    fresh_out = tmp_path / "fresh-out.txt"
-    fresh_out.write_text("", encoding="utf-8")
-    fresh_mutex = tmp_path / "fresh-mutex.json"
-    fresh_run = _run_admit_cloud_preflight_then_acquire(
-        harness,
-        extra_env={
-            "HARNESS_PUBLIC_SURFACE_SMOKE": "0",
-            "HARNESS_DEPLOY_MUTEX_STATE": str(fresh_mutex),
-        },
-        github_output=fresh_out,
-    )
-    assert fresh_run.returncode == 0, summarise(fresh_run)
-    assert "TR_DEPLOY_MUTEX_OPERATION=" in fresh_out.read_text(encoding="utf-8")
-    assert _mutex_journal_writes(fresh_run), fresh_run.calls
-    assert fresh_mutex.is_file()
-    assert not any(call[3:6] == ["secrets", "versions", "access"] for call in fresh_run.calls)
-
-    # Normal 100%-traffic primary also succeeds and acquires the mutex.
+    # Normal 100%-traffic primary succeeds and acquires the mutex.
     monkeypatch.setitem(SCRIPT_FIXTURES, runner_key, base_fixture)
     ok_out = tmp_path / "ok-out.txt"
     ok_out.write_text("", encoding="utf-8")
@@ -1629,6 +1642,51 @@ def test_workflow_preflight_allows_fresh_environment_and_succeeds_before_acquire
     assert "TR_DEPLOY_MUTEX_OPERATION=" in ok_out.read_text(encoding="utf-8")
     assert any("--if-generation-match=0" in call for call in _mutex_journal_writes(ok_run))
     assert not any(call[3:6] == ["secrets", "versions", "access"] for call in ok_run.calls)
+
+
+def test_rollout_failed_run_deploy_and_traffic_redact_legacy_addresses(
+    tmp_path: Path,
+) -> None:
+    sa_compute = "44325983244-compute@developer.gserviceaccount.com"
+    harness = DeployScriptHarness(tmp_path / "rollout-redact-addr")
+    generic_dir = harness.bin / "generic"
+    generic_dir.mkdir()
+    (harness.bin / "gcloud").rename(generic_dir / "gcloud")
+    wrapper = harness.bin / "gcloud"
+    wrapper.write_text(
+        f"""#!/usr/bin/env bash
+generic="$(dirname "$0")/generic/gcloud"
+if [ "${{FAIL_MODE:-deploy}}" = "deploy" ] && [[ " $* " == *" run deploy "* ]]; then
+  "$generic" "$@" >/dev/null 2>&1 || true
+  echo "ERROR: (gcloud.run.deploy) decode failed for legacy-deploy@example.com with {sa_compute}" >&2
+  exit 1
+fi
+if [ "${{FAIL_MODE:-deploy}}" = "traffic" ] && [[ " $* " == *" run services update-traffic "* ]]; then
+  "$generic" "$@" >/dev/null 2>&1 || true
+  echo "ERROR: (gcloud.run.services.update-traffic) decode failed for legacy-promote@example.com with {sa_compute}" >&2
+  exit 1
+fi
+exec "$generic" "$@"
+""",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+
+    deploy_run = harness.run("scripts/deploy/rollout.sh", extra_env={"FAIL_MODE": "deploy"})
+    assert deploy_run.returncode != 0, summarise(deploy_run)
+    assert "legacy-deploy@example.com" not in deploy_run.stdout + deploy_run.stderr
+    assert f"decode failed for [address] with {sa_compute}" in deploy_run.stderr, deploy_run.stderr
+    log_match = re.search(r"see (\S+\.log)\)", deploy_run.stderr)
+    assert log_match is not None, deploy_run.stderr
+    assert "legacy-deploy@example.com" not in Path(log_match.group(1)).read_text(encoding="utf-8")
+
+    traffic_run = harness.run(
+        "scripts/deploy/rollout.sh",
+        extra_env={"FAIL_MODE": "traffic", "TR_DEPLOY_NO_TRAFFIC": "0"},
+    )
+    assert traffic_run.returncode != 0, summarise(traffic_run)
+    assert "legacy-promote@example.com" not in traffic_run.stdout + traffic_run.stderr
+    assert f"decode failed for [address] with {sa_compute}" in traffic_run.stderr, traffic_run.stderr
 
 
 def test_deploy_address_terraform_adopts_three_containers_without_iam_or_versions() -> None:
@@ -4067,6 +4125,10 @@ elif args[:3] == ["run", "jobs", "update"]:
         env.append({"name": "EXTRA_SECRET", "valueFrom": {"secretKeyRef": {"name": "extra-secret", "key": "latest"}}})
     elif mode == "changed-service-account":
         pod_spec["serviceAccountName"] = "other@example.com"
+    if "REFRESH_AFTER_EXEC_ANNOTATIONS" in os.environ:
+        doc.setdefault("spec", {}).setdefault("template", {}).setdefault("metadata", {})[
+            "annotations"
+        ] = json.loads(os.environ["REFRESH_AFTER_EXEC_ANNOTATIONS"])
     container["env"] = env
     state_file.write_text(json.dumps(doc), encoding="utf-8")
 else:
@@ -4169,6 +4231,166 @@ def test_combined_synthetic_refresh_rejects_unexpected_after_state(
     )
     assert run.returncode != 0, (after_mode, summarise(run))
     assert "ops-pre-migration@example.com" not in run.stdout + run.stderr
+
+
+def _real_v1_synthetic_job_doc(exec_annotations: dict[str, str]) -> dict[str, Any]:
+    return {
+        "apiVersion": "run.googleapis.com/v1",
+        "kind": "Job",
+        "metadata": {
+            "name": "trusted-router-synthetic-us-central1",
+            "namespace": "44325983244",
+        },
+        "spec": {
+            "template": {
+                "metadata": {"annotations": dict(exec_annotations)},
+                "spec": {
+                    "parallelism": 1,
+                    "taskCount": 1,
+                    "template": {
+                        "spec": {
+                            "maxRetries": 0,
+                            "serviceAccountName": "44325983244-compute@developer.gserviceaccount.com",
+                            "containers": [
+                                {
+                                    "image": "example.invalid/trusted-router:old",
+                                    "env": [
+                                        {"name": "TR_SERVICE_SURFACE", "value": "combined"},
+                                        {
+                                            "name": "TR_OPERATOR_TOKEN",
+                                            "valueFrom": {
+                                                "secretKeyRef": {
+                                                    "name": "trustedrouter-operator-token",
+                                                    "key": "latest",
+                                                }
+                                            },
+                                        },
+                                        {
+                                            "name": "TR_OPERATOR_IDENTITIES",
+                                            "valueFrom": {
+                                                "secretKeyRef": {
+                                                    "name": "trustedrouter-operator-identities",
+                                                    "key": "latest",
+                                                }
+                                            },
+                                        },
+                                    ],
+                                }
+                            ],
+                        }
+                    },
+                },
+            }
+        },
+    }
+
+
+_BASE_EXEC_ANNOTATIONS = {
+    "run.googleapis.com/client-name": "gcloud",
+    "run.googleapis.com/client-version": "590.0.0",
+    "run.googleapis.com/execution-environment": "gen2",
+    "run.googleapis.com/vpc-access-egress": "private-ranges-only",
+    "run.googleapis.com/secrets": (
+        "trustedrouter-operator-token:projects/44325983244/secrets/trustedrouter-operator-token"
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("before_annotations", "after_annotations", "should_accept"),
+    [
+        (
+            _BASE_EXEC_ANNOTATIONS,
+            {**_BASE_EXEC_ANNOTATIONS, "run.googleapis.com/vpc-access-egress": "all-traffic"},
+            False,
+        ),
+        (
+            _BASE_EXEC_ANNOTATIONS,
+            {k: v for k, v in _BASE_EXEC_ANNOTATIONS.items() if k != "run.googleapis.com/vpc-access-egress"},
+            False,
+        ),
+        (
+            _BASE_EXEC_ANNOTATIONS,
+            {
+                **_BASE_EXEC_ANNOTATIONS,
+                "run.googleapis.com/secrets": (
+                    "trustedrouter-operator-token:projects/99999/secrets/other"
+                ),
+            },
+            False,
+        ),
+        (
+            _BASE_EXEC_ANNOTATIONS,
+            {**_BASE_EXEC_ANNOTATIONS, "run.googleapis.com/client-extra": "unexpected"},
+            False,
+        ),
+        (
+            _BASE_EXEC_ANNOTATIONS,
+            {
+                **_BASE_EXEC_ANNOTATIONS,
+                "run.googleapis.com/client-name": "cloud-sdk",
+                "run.googleapis.com/client-version": "591.0.0",
+            },
+            True,
+        ),
+        (
+            _BASE_EXEC_ANNOTATIONS,
+            {
+                k: v
+                for k, v in _BASE_EXEC_ANNOTATIONS.items()
+                if k not in {"run.googleapis.com/client-name", "run.googleapis.com/client-version"}
+            },
+            True,
+        ),
+        (
+            {
+                k: v
+                for k, v in _BASE_EXEC_ANNOTATIONS.items()
+                if k not in {"run.googleapis.com/client-name", "run.googleapis.com/client-version"}
+            },
+            _BASE_EXEC_ANNOTATIONS,
+            True,
+        ),
+    ],
+    ids=[
+        "changed-vpc-egress",
+        "removed-vpc-egress",
+        "changed-secret-location",
+        "added-other-annotation",
+        "changed-client-metadata",
+        "removed-client-metadata",
+        "added-client-metadata",
+    ],
+)
+def test_combined_synthetic_refresh_checks_execution_template_annotations(
+    harness: DeployScriptHarness,
+    tmp_path: Path,
+    before_annotations: dict[str, str],
+    after_annotations: dict[str, str],
+    should_accept: bool,
+) -> None:
+    stub_path = _write_stateful_refresh_gcloud(harness)
+    before_file = tmp_path / "before.json"
+    before_file.write_text(
+        json.dumps(_real_v1_synthetic_job_doc(before_annotations)),
+        encoding="utf-8",
+    )
+    run = harness.run(
+        "scripts/deploy/synthetic_image_refresh.sh",
+        omit_env=("TR_BILLING_SERVICE", "TR_ALLOW_DEPLOYED_COMBINED_SURFACE"),
+        extra_env={
+            "BASH_ENV": str(stub_path),
+            "REFRESH_BEFORE_FILE": str(before_file),
+            "REFRESH_STATE_DIR": str(tmp_path / "state"),
+            "REFRESH_AFTER_MODE": "apply",
+            "REFRESH_AFTER_EXEC_ANNOTATIONS": json.dumps(after_annotations),
+        },
+    )
+    if should_accept:
+        assert run.returncode == 0, summarise(run)
+    else:
+        assert run.returncode != 0, summarise(run)
+        assert "identity, network, or secret bindings changed" in run.stderr, summarise(run)
 
 
 def test_combined_synthetic_refresh_is_a_visible_release_gate() -> None:

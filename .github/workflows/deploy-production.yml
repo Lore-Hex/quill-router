@@ -198,7 +198,7 @@ jobs:
         run: bash scripts/deploy/pool_preflight.sh
       - name: Rollout preflight
         # Check the three deploy-address secrets have ENABLED latest versions
-        # and the primary revision read succeeds (or reports a fresh service)
+        # and the primary revision read succeeds (the service must already exist)
         # before taking the mutex, so a refusal never strands the lease.
         run: bash scripts/deploy/rollout_preflight.sh
       - name: Acquire production deployment mutex
@@ -860,9 +860,20 @@ jobs:
             exit 1
           fi
           echo "us-central1 canary failed; rolling traffic back to ${RAMP_BASELINE_US}"
-          gcloud run services update-traffic "${SERVICE}" \
+          TR_LIB_HELPERS_ONLY=1
+          source scripts/deploy/_lib.sh
+          unset TR_LIB_HELPERS_ONLY
+          output=""
+          status=0
+          output="$(gcloud run services update-traffic "${SERVICE}" \
             --region=us-central1 --project="${PROJECT_ID}" \
-            --to-revisions="${RAMP_BASELINE_US}=100" --quiet
+            --to-revisions="${RAMP_BASELINE_US}=100" --quiet 2>&1)" || status=$?
+          if [ -n "${output}" ]; then
+            printf '%s\n' "${output}" | redact_addresses >&2 || true
+          fi
+          if [ "${status}" -ne 0 ]; then
+            exit "${status}"
+          fi
           echo "secondaries remain warm at zero traffic; safe."
           exit 1
 
@@ -883,9 +894,20 @@ jobs:
               exit 0
             fi
             echo "us-central1 emitted billing-path 5xx; rolling back to ${RAMP_BASELINE_US}"
-            gcloud run services update-traffic "${SERVICE}" \
+            TR_LIB_HELPERS_ONLY=1
+            source scripts/deploy/_lib.sh
+            unset TR_LIB_HELPERS_ONLY
+            output=""
+            status=0
+            output="$(gcloud run services update-traffic "${SERVICE}" \
               --region=us-central1 --project="${PROJECT_ID}" \
-              --to-revisions="${RAMP_BASELINE_US}=100" --quiet
+              --to-revisions="${RAMP_BASELINE_US}=100" --quiet 2>&1)" || status=$?
+            if [ -n "${output}" ]; then
+              printf '%s\n' "${output}" | redact_addresses >&2 || true
+            fi
+            if [ "${status}" -ne 0 ]; then
+              exit "${status}"
+            fi
             exit 1
           fi
 
@@ -992,15 +1014,27 @@ jobs:
         # a no-op.
         run: |
           source scripts/deploy/_deploy_hold.sh
+          TR_LIB_HELPERS_ONLY=1
+          source scripts/deploy/_lib.sh
+          unset TR_LIB_HELPERS_ONLY
           for region in us-central1 europe-west4 us-east4 southamerica-east1; do
             if deploy_region_is_held "$region"; then
               deploy_warn_region_held "$region"
               continue
             fi
-            gcloud run services update-traffic "trusted-router" \
+            output=""
+            status=0
+            output="$(gcloud run services update-traffic "trusted-router" \
               --region "$region" --project "$PROJECT_ID" \
-              --remove-tags staged-probe --quiet \
-              && echo "swept $region" || echo "sweep $region: nothing to remove or call failed (non-fatal)"
+              --remove-tags staged-probe --quiet 2>&1)" || status=$?
+            if [ -n "${output}" ]; then
+              printf '%s\n' "${output}" | redact_addresses >&2 || true
+            fi
+            if [ "${status}" -eq 0 ]; then
+              echo "swept $region"
+            else
+              echo "sweep $region: nothing to remove or call failed (non-fatal)"
+            fi
           done
 
   rollout-secondaries:
@@ -1389,11 +1423,23 @@ jobs:
         # Removal is idempotent, and a region whose ramp already cleaned up is
         # a no-op.
         run: |
+          TR_LIB_HELPERS_ONLY=1
+          source scripts/deploy/_lib.sh
+          unset TR_LIB_HELPERS_ONLY
           for region in us-central1 europe-west4 us-east4 southamerica-east1; do
-            gcloud run services update-traffic "trusted-router" \
+            output=""
+            status=0
+            output="$(gcloud run services update-traffic "trusted-router" \
               --region "$region" --project "$PROJECT_ID" \
-              --remove-tags staged-probe --quiet \
-              && echo "swept $region" || echo "sweep $region: nothing to remove or call failed (non-fatal)"
+              --remove-tags staged-probe --quiet 2>&1)" || status=$?
+            if [ -n "${output}" ]; then
+              printf '%s\n' "${output}" | redact_addresses >&2 || true
+            fi
+            if [ "${status}" -eq 0 ]; then
+              echo "swept $region"
+            else
+              echo "sweep $region: nothing to remove or call failed (non-fatal)"
+            fi
           done
 
       - name: Report full convergence timing

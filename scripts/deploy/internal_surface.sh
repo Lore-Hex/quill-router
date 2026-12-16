@@ -237,12 +237,12 @@ restore_promotion_history() {
     region="${HISTORY_REGIONS[$index]}"
     old_revision="${HISTORY_OLD_REVISIONS[$index]}"
     old_ingress="${HISTORY_OLD_INGRESSES[$index]}"
-    if ! gc run services update-traffic "$INTERNAL_SERVICE" --region "$region" \
+    if ! redact_addresses --stderr gc run services update-traffic "$INTERNAL_SERVICE" --region "$region" \
         --to-revisions="${old_revision}=100" --quiet >/dev/null; then
       echo "CRITICAL: restore traffic with: gcloud --project ${PROJECT_ID} run services update-traffic ${INTERNAL_SERVICE} --region ${region} --to-revisions=${old_revision}=100 --quiet" >&2
       restore_failed=1
     fi
-    if ! gc run services update "$INTERNAL_SERVICE" --region "$region" \
+    if ! redact_addresses --stderr gc run services update "$INTERNAL_SERVICE" --region "$region" \
         --ingress "$old_ingress" --quiet >/dev/null; then
       echo "CRITICAL: restore ingress with: gcloud --project ${PROJECT_ID} run services update ${INTERNAL_SERVICE} --region ${region} --ingress ${old_ingress} --quiet" >&2
       restore_failed=1
@@ -261,14 +261,14 @@ restore_in_flight_promotion() {
   [ "$marker_status" -ne 1 ] || return 0
   [ "$marker_status" -eq 0 ] || return 1
   if [ "$IN_FLIGHT_PHASE" = promotion-armed ]; then
-    if ! gc run services update-traffic "$INTERNAL_SERVICE" \
+    if ! redact_addresses --stderr gc run services update-traffic "$INTERNAL_SERVICE" \
         --region "$IN_FLIGHT_REGION" \
         --to-revisions="${IN_FLIGHT_OLD_REVISION}=100" --quiet >/dev/null; then
       echo "CRITICAL: restore traffic with: gcloud --project ${PROJECT_ID} run services update-traffic ${INTERNAL_SERVICE} --region ${IN_FLIGHT_REGION} --to-revisions=${IN_FLIGHT_OLD_REVISION}=100 --quiet" >&2
       restore_failed=1
     fi
   fi
-  if ! gc run services update "$INTERNAL_SERVICE" --region "$IN_FLIGHT_REGION" \
+  if ! redact_addresses --stderr gc run services update "$INTERNAL_SERVICE" --region "$IN_FLIGHT_REGION" \
       --ingress "$IN_FLIGHT_OLD_INGRESS" --quiet >/dev/null; then
     echo "CRITICAL: restore ingress with: gcloud --project ${PROJECT_ID} run services update ${INTERNAL_SERVICE} --region ${IN_FLIGHT_REGION} --ingress ${IN_FLIGHT_OLD_INGRESS} --quiet" >&2
     restore_failed=1
@@ -659,12 +659,12 @@ fail_routed_region() {
     old_revision="${ORIGINAL_REVISIONS[$index]}"
     old_ingress="${ORIGINAL_INGRESSES[$index]}"
     if [ "$index" != "$failed_index" ] || [ "$restore_current_traffic" -eq 1 ]; then
-      if ! gc run services update-traffic "$INTERNAL_SERVICE" --region "$region" \
+      if ! redact_addresses --stderr gc run services update-traffic "$INTERNAL_SERVICE" --region "$region" \
           --to-revisions="${old_revision}=100" --quiet >/dev/null; then
         restore_failed=1
       fi
     fi
-    if ! gc run services update "$INTERNAL_SERVICE" --region "$region" \
+    if ! redact_addresses --stderr gc run services update "$INTERNAL_SERVICE" --region "$region" \
         --ingress "$old_ingress" --quiet >/dev/null; then
       restore_failed=1
     fi
@@ -705,7 +705,7 @@ for index in "${!TARGET_REGIONS[@]}"; do
     --set-env-vars "$SET_ENV_VARS" --set-secrets "$SET_SECRETS"
   )
   if [ "$STAGE" = companion ]; then
-    gc_router_revision run deploy "$INTERNAL_SERVICE" "${deploy_args[@]}" --quiet
+    redact_addresses -- gc_router_revision run deploy "$INTERNAL_SERVICE" "${deploy_args[@]}" --quiet
     continue
   fi
 
@@ -715,7 +715,7 @@ for index in "${!TARGET_REGIONS[@]}"; do
     echo "ERROR: refusing to widen ingress without durable recovery state" >&2
     exit 1
   }
-  if ! new_revision="$(gc_router_revision run deploy "$INTERNAL_SERVICE" "${deploy_args[@]}" \
+  if ! new_revision="$(redact_addresses -- gc_router_revision run deploy "$INTERNAL_SERVICE" "${deploy_args[@]}" \
       --no-traffic --format 'value(status.latestCreatedRevisionName)' --quiet)"; then
     fail_routed_region "$index" "no-traffic deploy failed"
   fi
@@ -789,10 +789,10 @@ PY
   # Marker is durable before the mutation whose outcome can be ambiguous.
   arm_promotion "$target" "$old_revision" "$new_revision" "$old_ingress" || \
     fail_routed_region "$index" "promotion marker failed"
-  gc run services update-traffic "$INTERNAL_SERVICE" --region "$target" \
+  redact_addresses --stderr gc run services update-traffic "$INTERNAL_SERVICE" --region "$target" \
     --to-revisions="${new_revision}=100" --quiet >/dev/null || \
     fail_routed_region "$index" "promotion failed"
-  gc run services update "$INTERNAL_SERVICE" --region "$target" \
+  redact_addresses --stderr gc run services update "$INTERNAL_SERVICE" --region "$target" \
     --ingress internal-and-cloud-load-balancing --quiet >/dev/null || \
     fail_routed_region "$index" "ingress restriction failed"
   record_promotion_history "$target" "$old_revision" "$new_revision" "$old_ingress" || \

@@ -51,7 +51,7 @@ if interfaces or connector:
 ')" || return 1
     network_args=()
     while IFS= read -r flag; do network_args+=("$flag"); done <<< "$network_flags"
-    gc run jobs deploy "$job" --region "$region" --image "$IMAGE" \
+    redact_addresses --stderr gc run jobs deploy "$job" --region "$region" --image "$IMAGE" \
       --command=/app/.venv/bin/python \
       --args=-m,trusted_router.synthetic.cli,--async-settle-shadow-probe \
       --service-account "$RUN_SERVICE_ACCOUNT" "${network_args[@]}" \

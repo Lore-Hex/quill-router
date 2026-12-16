@@ -5,6 +5,81 @@
 # partial deploys (`scripts/deploy/rollout.sh` to redeploy without
 # re-pushing secrets, etc.).
 
+# Replace email-shaped addresses with [address], keeping *.gserviceaccount.com
+# service accounts readable. Buffers output before printing and prints only a
+# fixed line if the filter fails. With no arguments, filters stdin to stdout.
+# With -- <cmd...> filters both stdout and stderr; with --stderr <cmd...>
+# leaves stdout unchanged and filters stderr.
+redact_addresses() {
+  if [ "${1-}" = "--" ] || [ "${1-}" = "--stderr" ]; then
+    local mode="$1"
+    shift
+    # Expand the repo's gc/gc_router_revision shell functions before applying
+    # redirections so bash forks and redirects only the external gcloud child,
+    # keeping the parent shell's stderr intact if a signal trap fires mid-call.
+    if [ "${1-}" = "gc" ]; then
+      shift
+      set -- gcloud --project "$PROJECT_ID" "$@"
+    elif [ "${1-}" = "gc_router_revision" ]; then
+      shift
+      if [[ "$(declare -f gc_router_revision 2>/dev/null)" == *"--execution-environment gen2"* ]]; then
+        set -- gcloud --project "$PROJECT_ID" "$@" --execution-environment gen2
+      else
+        set -- gcloud --project "$PROJECT_ID" "$@"
+      fi
+    fi
+    local err_file="" out_file="" status=0 filter_status=0
+    if ! err_file="$(mktemp "${TMPDIR:-/tmp}/tr-redact-err.XXXXXX" 2>/dev/null)"; then
+      printf '%s\n' "[output suppressed: address filter failed]" >&2
+      return 1
+    fi
+    if [ "$mode" = "--" ]; then
+      if ! out_file="$(mktemp "${TMPDIR:-/tmp}/tr-redact-out.XXXXXX" 2>/dev/null)"; then
+        rm -f "$err_file"
+        printf '%s\n' "[output suppressed: address filter failed]" >&2
+        return 1
+      fi
+      "$@" >"$out_file" 2>"$err_file" || status=$?
+      if [ -s "$out_file" ]; then
+        redact_addresses <"$out_file" || filter_status=1
+      fi
+      rm -f "$out_file"
+    else
+      "$@" 2>"$err_file" || status=$?
+    fi
+    if [ -s "$err_file" ]; then
+      redact_addresses <"$err_file" >&2 || filter_status=1
+    fi
+    rm -f "$err_file"
+    if [ "$status" -ne 0 ]; then
+      return "$status"
+    fi
+    return "$filter_status"
+  fi
+  local filtered=""
+  if ! filtered="$(
+    python3 -c '
+import re, sys
+pattern = re.compile(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)")
+def mask(match):
+    if match.group(1).lower().endswith(".gserviceaccount.com"):
+        return match.group(0)
+    return "[address]"
+data = sys.stdin.buffer.read().decode("utf-8", "replace")
+sys.stdout.write(pattern.sub(mask, data).replace("\0", "\ufffd"))
+sys.stdout.write("\n__TR_REDACT_EOF__")
+' 2>/dev/null
+  )" || [[ "$filtered" != *$'\n__TR_REDACT_EOF__' ]]; then
+    printf '%s\n' "[output suppressed: address filter failed]"
+    return 1
+  fi
+  printf '%s' "${filtered%$'\n__TR_REDACT_EOF__'}"
+}
+
+if [ "${TR_LIB_HELPERS_ONLY:-0}" = "1" ]; then
+  return 0
+fi
+
 set -euo pipefail
 
 PROJECT_ID="${PROJECT_ID:-quill-cloud-proxy}"

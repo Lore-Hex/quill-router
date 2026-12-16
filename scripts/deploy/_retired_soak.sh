@@ -48,7 +48,7 @@ remove_retired_spend_lease_soak() {
   fi
   if [ "$job_present" = true ]; then
     log "deleting retired spend-lease soak job ${job_name}"
-    gc run jobs delete "$job_name" \
+    redact_addresses --stderr gc run jobs delete "$job_name" \
       --region "$region" \
       --quiet >/dev/null
   fi

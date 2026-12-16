@@ -236,7 +236,7 @@ shift_traffic() {
   if [ "$old_pct" -eq 0 ]; then
     # Mark pending before the API call: a timeout can mean traffic DID move.
     DRAIN_PENDING=1
-    if ! gcloud run services update-traffic "$SERVICE" \
+    if ! redact_addresses -- gcloud run services update-traffic "$SERVICE" \
         --region="$REGION" --project="$PROJECT_ID" \
         --to-revisions="${NEW_REV}=100" \
         --quiet; then
@@ -244,7 +244,7 @@ shift_traffic() {
       return 1
     fi
   else
-    if ! gcloud run services update-traffic "$SERVICE" \
+    if ! redact_addresses -- gcloud run services update-traffic "$SERVICE" \
         --region="$REGION" --project="$PROJECT_ID" \
         --to-revisions="${NEW_REV}=${new_pct},${OLD_REV}=${old_pct}" \
         --quiet; then
@@ -258,7 +258,7 @@ rollback_to_old() {
   local reason="$1"
   deploy_mutex_assert || return 1
   log "ROLLBACK — ${reason}; reverting to 100% ${OLD_REV}"
-  gcloud run services update-traffic "$SERVICE" \
+  redact_addresses -- gcloud run services update-traffic "$SERVICE" \
     --region="$REGION" --project="$PROJECT_ID" \
     --to-revisions="${OLD_REV}=100" \
     --quiet || return 1
@@ -454,7 +454,7 @@ if [ -z "$OLD_REV" ]; then
   # revision so the deploy completes. Subsequent deploys stage normally.
   log "no prior revision recorded; flipping straight to 100% ${NEW_REV}"
   start_final_baseline
-  if ! gcloud run services update-traffic "$SERVICE" \
+  if ! redact_addresses -- gcloud run services update-traffic "$SERVICE" \
       --region="$REGION" --project="$PROJECT_ID" \
       --to-revisions="${NEW_REV}=100" \
       --quiet; then

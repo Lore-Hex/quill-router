@@ -2,6 +2,19 @@
 # Shared Cloud Run revision-tag helpers. Callers own traps and probe policy.
 export CLOUDSDK_CORE_LOG_HTTP=false
 
+if ! declare -F redact_addresses >/dev/null 2>&1; then
+  _tr_probe_had_helpers_only="${TR_LIB_HELPERS_ONLY+1}"
+  _tr_probe_prev_helpers_only="${TR_LIB_HELPERS_ONLY-}"
+  TR_LIB_HELPERS_ONLY=1
+  # shellcheck source=scripts/deploy/_lib.sh
+  source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_lib.sh"
+  if [ -n "$_tr_probe_had_helpers_only" ]; then
+    TR_LIB_HELPERS_ONLY="$_tr_probe_prev_helpers_only"
+  else
+    unset TR_LIB_HELPERS_ONLY
+  fi
+fi
+
 cloud_run_probe_tag_revision() {
   local service="$1"
   local region="$2"
@@ -47,7 +60,7 @@ cloud_run_probe_tag_reconcile() {
   local revision="$5"
   local resolved
 
-  gcloud run services update-traffic "$service" \
+  redact_addresses -- gcloud run services update-traffic "$service" \
     --region="$region" \
     --project="$project" \
     --update-tags="${tag}=${revision}" \
@@ -76,7 +89,7 @@ cloud_run_probe_tag_remove() {
       ;;
   esac
   while [ "$attempt" -le "$attempts" ]; do
-    if gcloud run services update-traffic "$service" \
+    if redact_addresses -- gcloud run services update-traffic "$service" \
         --region="$region" \
         --project="$project" \
         --remove-tags="$tag" \
