@@ -62,6 +62,14 @@ def test_every_rollout_step_receives_the_repository_stripe_account_pin() -> None
             "\n          TR_TRUST_STRIPE_ACCOUNT_ID: "
             "${{ vars.TR_TRUST_STRIPE_ACCOUNT_ID || '' }}"
         ) in metadata, metadata
+        assert (
+            "\n          TR_STRIPE_NO_LINK_PAYMENT_METHOD_CONFIGURATION: "
+            "${{ vars.TR_STRIPE_NO_LINK_PAYMENT_METHOD_CONFIGURATION || '' }}"
+        ) in metadata, metadata
+        assert (
+            "\n          TR_STRIPE_NO_LINK_TEST_PERCENT: "
+            "${{ vars.TR_STRIPE_NO_LINK_TEST_PERCENT || '' }}"
+        ) in metadata, metadata
     assert invocations == ["name: Warm all four regions in parallel (no traffic)"]
 
 

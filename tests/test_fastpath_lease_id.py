@@ -3493,7 +3493,13 @@ def test_non_string_usage_type_answers_503_across_all_checked_replay_paths(
     assert database.reservations[video_res_id]["settled"] is False
     assert database.gateway_authorizations[video_auth_id]["settled"] is False
     assert len(read_errors) == 4
-    assert all("usage_type must be a string" in msg for msg in read_errors)
+    # The nested values sit at the JSON decoder's own depth limit. Which side of
+    # it they fall on depends on the interpreter and on whether coverage is
+    # recorded; the strict read refuses them either way.
+    refusals = ["usage_type must be a string"]
+    if len(chat_raw_usage_type) > 2:
+        refusals.append("payload unreadable")
+    assert all(any(refusal in msg for refusal in refusals) for msg in read_errors), read_errors
 
 
 _GATEWAY_AUTHORIZATION_REQUIRED_FIELDS: tuple[str, ...] = (

@@ -154,12 +154,13 @@ rebuild.
 ## A record field the auditors must read first
 
 A new field on a settle-log record is refused by an auditor from before
-it, which then marks the lease stopped at a gap: a heartbeat record it
-refuses leaves the settle after it acknowledged past a gap, its charge
-lost. So a new field takes two releases, and no flag. The first has every
-auditor read the field and the owner state nothing new; it is deployed as
-any release is, beside auditors from before it. The second has the owner
-state the field. It is pinned only once every member runs the first or a
+it, which passes over the record with an alert. The owner's next record
+that it can read shows the gap, and the lease stops there: a settle
+acknowledged past it has its charge lost. With no such record the lease
+can close without the one refused. So a new field takes two releases, and
+no flag. The first has every auditor read the field and the owner state
+nothing new; it is deployed as any release is, beside auditors from before
+it. The second has the owner state the field. It is pinned only once every member runs the first or a
 later one: check the release each node runs, as "Taking a pinned release"
 below does, before the pin, and if a node runs an earlier release, bring
 it to the first before the second is pinned anywhere. Nodes replaced by one apply, or one at a time,
@@ -200,22 +201,23 @@ overcharged (docs/design/fast-admission-streams.md section 12.4,
 "Rollback").
 The fourth is a heartbeat's token counts and endpoint
 (`record.Snapshot.Counts` and `Endpoint`), which a reap answers with
-beside its charge. The release that reads them leaves two of the service's
-defaults off, and the one after it, pinned as above, turns both on: the
-owner's `RecordFullHeartbeat`, which keeps them in its heartbeat, hand-off
+beside its charge. The release that reads them (#3566) leaves two of the
+service's defaults off, and the one after it, pinned as above, turns both
+on: the owner's `RecordFullHeartbeat`, which keeps them in its heartbeat, hand-off
 and reap records, and the front door's `AnswerReapSnapshot`, which gives a
-reap's answers `SnapshotSeq` (0 for a hold no heartbeat reached) and
-`Snapshot`. No column is added: an auditor keeps them in
-`tr_lease_hold.snapshot_usage`, behind two bytes that mark the new form.
+reap's answers `SnapshotSeq` (0 for a hold no heartbeat reached) and, for a
+heartbeat that had counts, `Snapshot`. No column is added: an auditor keeps
+them in `tr_lease_hold.snapshot_usage`, behind two bytes that mark the new form.
 Pin either release on the serving nodes, one at a time, and then on
 the load generator. Before the first, audit each workspace with a lease
 with that release's own `fastpathctl`, since the one a node has installed
 does not look at the holds. On a node, with the release's commit and the
-`sha256sums` of its entry ("Taking a pinned release"):
+`sha256sums` of its entry ("Pinning a release"):
 
 ```bash
 (
 set -euo pipefail
+DB=projects/quill-cloud-proxy/instances/trusted-router-nam6/databases/trusted-router
 AUDIT="$(mktemp -d)"
 cd "$AUDIT"
 gcloud storage cp gs://tr-fastpath-releases-quill-cloud-proxy/fastpath/COMMIT/SHA256SUMS .
@@ -240,10 +242,11 @@ the column's new form as the old, so that a reap's record loses the counts
 and the endpoint. Turning the two defaults off
 again is safe only while the router does not send the fields. Once it does,
 an owner with them off drops the counts, and a stream admitted then can be
-reaped without them; and the router's reaper takes an answer without
-`SnapshotSeq` as a hold not yet decided. So roll back in the order of "Later
-step 4 rollback sequence" (below), the senders before these two, and going
-forward again repeats its wait for older streams from the new start.
+reaped without them; and step 4's last router release, whose reaper
+records what the answers say, takes one without `SnapshotSeq` as a hold
+not yet decided. So roll back in the order of "Later step 4 rollback
+sequence" (below), the senders before these two, and going forward again
+repeats its wait for older streams from the new start.
 
 The holds' tables are the same kind of gate, for the stops rather than
 the auditors: a release carrying holds is pinned, and its `fastpathctl`

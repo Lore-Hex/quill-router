@@ -187,23 +187,12 @@ func TestTheOwnerTakesTheStoresSkewAllowance(t *testing.T) {
 	}
 }
 
-// TestTheDefaultsSendNoSnapshot: a node keeps no heartbeat's counts and
-// answers with none until the release after the one that reads them
-// (docs/runbooks/fastpath-deploy.md, "A record field the auditors must read
-// first").
-func TestTheDefaultsSendNoSnapshot(t *testing.T) {
-	if c := Defaults(); c.Owner.RecordFullHeartbeat || c.FrontDoor.AnswerReapSnapshot {
-		t.Fatalf("the defaults record full heartbeats, %v, and answer with snapshots, %v",
-			c.Owner.RecordFullHeartbeat, c.FrontDoor.AnswerReapSnapshot)
-	}
-}
-
-// TestAReapAnswersWithTheHeartbeatItChargedAt: two nodes with both switches
-// on, and the auditor, over HTTP. Four streams heartbeat and are abandoned: two
-// are reaped by their owner, which answers a late settle with the last
-// heartbeat's counts, endpoint and charge; two outlive their owner, which hands
-// them off, and the auditor reaps them, as it does a fifth that never sent a
-// heartbeat, at nothing. Every later answer, from the lease's winners and then
+// TestAReapAnswersWithTheHeartbeatItChargedAt: two nodes with a release's
+// defaults, and the auditor, over HTTP. Four streams heartbeat and are
+// abandoned: two are reaped by their owner, which answers a late settle with
+// the last heartbeat's counts, endpoint and charge; two outlive their owner,
+// which hands them off, and the auditor reaps them, as it does a fifth that
+// never sent a heartbeat, at nothing. Every later answer, from the lease's winners and then
 // from the records that outlast it, says the same of each.
 func TestAReapAnswersWithTheHeartbeatItChargedAt(t *testing.T) {
 	if emulator == nil {
@@ -219,7 +208,6 @@ func TestAReapAnswersWithTheHeartbeatItChargedAt(t *testing.T) {
 	a, b := listen(t), listen(t)
 	configured := func(ln net.Listener) Config {
 		cfg := short(config(ln))
-		cfg.Owner.RecordFullHeartbeat, cfg.FrontDoor.AnswerReapSnapshot = true, true
 		cfg.Owner.StreamReap = owner.StreamReap{}
 		cfg.Store.MaxLife = 15 * time.Second
 		return cfg
