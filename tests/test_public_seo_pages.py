@@ -9,6 +9,7 @@ from dataclasses import replace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 
 from tests.fixture_routes import drop_routes, serve_on_fixture_route
@@ -1344,6 +1345,10 @@ def test_model_overview_surfaces_cached_route_evidence(
             "uptime": 1.0,
         },
     ]
+    # Which hosts list the model today is provider state, not this test's subject.
+    drop_routes(monkeypatch, "minimax/minimax-m3")
+    for host in ("novita", "minimax"):
+        serve_on_fixture_route(monkeypatch, "minimax/minimax-m3", host, author="minimax")
     monkeypatch.setattr(dashboard, "measured_for_model", lambda *_args, **_kwargs: measured)
     monkeypatch.setattr(dashboard, "performance_snapshot", lambda **kw: ({"models": measured}, "7d"))
 
@@ -1353,8 +1358,14 @@ def test_model_overview_surfaces_cached_route_evidence(
     # The route evidence panel left the overview; measured speed lives in each
     # provider row and on the performance page.
     assert "Current route evidence" not in response.text
-    assert 'href="/providers/novita"' in response.text
-    assert 'href="/providers/minimax"' in response.text
+    page = BeautifulSoup(response.text, "html.parser")
+    for host, speed in (("novita", 52.0), ("minimax", 91.0)):
+        row = page.select_one(f"#provider-{host}")
+        assert row is not None and float(str(row["data-sort-throughput"])) == speed
+        details = row.find_next_sibling("tr")
+        assert details is not None and details.get("id") == f"provider-{host}-details"
+        assert details.select_one(f'a[href="/providers/{host}"]')
+        assert f"{speed} tokens/s" in details.get_text(" ", strip=True)
     assert 'href="/models/minimax/minimax-m3/performance"' in response.text
     assert 'href="/models/minimax/minimax-m3/uptime"' not in response.text
     assert "n=12" not in response.text
