@@ -22,13 +22,14 @@
       "supported_sampling_parameters": [
         "max_tokens"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 290000,
       "output_token_price_per_m": 990000,
       "cached_input_token_price_per_m": 29000,
       "unserved_hold_count": 1,
       "unserved_lifted_at": "2026-12-14T11:29:31Z",
-      "missing_since": "2026-12-16"
+      "missing_since": "2026-12-16",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "HY4 Abliterated",
@@ -51,11 +52,12 @@
       "supported_sampling_parameters": [
         "max_tokens"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 1350000,
       "output_token_price_per_m": 3750000,
       "cached_input_token_price_per_m": 100000,
-      "missing_since": "2026-12-16"
+      "missing_since": "2026-12-16",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Inkling 2 Mini Abliterated",
@@ -184,11 +186,12 @@
       "supported_sampling_parameters": [
         "max_tokens"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 232000,
       "output_token_price_per_m": 792000,
       "cached_input_token_price_per_m": 23200,
-      "missing_since": "2026-12-16"
+      "missing_since": "2026-12-16",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "DeepSeek V4.1 Flash 1214 Uncensored",
@@ -218,7 +221,7 @@
     }
   ],
   "source": "https://api.lyber.ai/v1/models",
-  "generated_at": "2026-12-16T19:04:46Z",
+  "generated_at": "2026-12-16T20:12:00Z",
   "price_scale": "microdollars_per_million",
   "model_count": 8
 }
