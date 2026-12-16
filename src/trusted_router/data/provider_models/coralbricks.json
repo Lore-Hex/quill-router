@@ -90,8 +90,7 @@
       "routable": true,
       "input_token_price_per_m": 190000,
       "output_token_price_per_m": 600000,
-      "cached_input_token_price_per_m": 8000,
-      "missing_since": "2026-12-16"
+      "cached_input_token_price_per_m": 8000
     },
     {
       "display_name": "deepseek-v4.1-flash-value",
@@ -121,8 +120,7 @@
       "routable": true,
       "input_token_price_per_m": 5000,
       "output_token_price_per_m": 570000,
-      "cached_input_token_price_per_m": 3000,
-      "missing_since": "2026-12-16"
+      "cached_input_token_price_per_m": 3000
     },
     {
       "display_name": "amazon-ergo-1.0-value",
@@ -270,8 +268,7 @@
       "routable": true,
       "input_token_price_per_m": 54000,
       "output_token_price_per_m": 324000,
-      "cached_input_token_price_per_m": 2700,
-      "missing_since": "2026-12-16"
+      "cached_input_token_price_per_m": 2700
     },
     {
       "display_name": "qwen4-35b-a3b-value",
@@ -301,8 +298,7 @@
       "routable": true,
       "input_token_price_per_m": 30000,
       "output_token_price_per_m": 180000,
-      "cached_input_token_price_per_m": 1500,
-      "missing_since": "2026-12-16"
+      "cached_input_token_price_per_m": 1500
     },
     {
       "display_name": "qwen4-35b-a3b-abliterated",
@@ -422,12 +418,11 @@
       "routable": true,
       "input_token_price_per_m": 105000,
       "output_token_price_per_m": 630000,
-      "cached_input_token_price_per_m": 5000,
-      "missing_since": "2026-12-16"
+      "cached_input_token_price_per_m": 5000
     }
   ],
   "source": "https://inference.coralbricks.ai/v1/models",
-  "generated_at": "2026-12-16T21:25:39Z",
+  "generated_at": "2026-12-16T22:03:49Z",
   "price_scale": "microdollars_per_million",
   "model_count": 14
 }

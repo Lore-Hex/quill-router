@@ -215,7 +215,7 @@
   ],
   "source": "https://api.bfl.ai/openapi.json",
   "pricing_source": "https://bfl.ai/pricing",
-  "generated_at": "2026-12-16T21:25:39Z",
+  "generated_at": "2026-12-16T22:03:49Z",
   "price_scale": "microdollars_per_million",
   "model_count": 8
 }
