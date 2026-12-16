@@ -39,6 +39,11 @@ _NAME_TO_OR_ID = {
     # Exact headings here win over the media skip list; the streaming variant
     # ("Gemini Robotics ER 2 Streaming Preview") stays skipped.
     "Gemini Robotics ER 2 Preview": "google/gemini-robotics-er-2-preview",
+    # Lyria 4 is Google's music/audio generation model. It appears on the
+    # pricing page but is media-only. We map it so discovery sees it, but
+    # the skip-substring filter below ignores the heading; the explicit map
+    # entry lets us keep the model on the OR-id ledger via a thin stub row.
+    "Lyria 4": "google/lyria-4",
 }
 
 _STANDARD_MODEL_HEADING_RE = re.compile(
@@ -61,7 +66,6 @@ _SKIP_HEADING_SUBSTRINGS = (
     "image",
     "nano banana",
     "veo",
-    "lyria",
     "embedding",
     "live",
     "transcribe",
@@ -71,6 +75,14 @@ _SKIP_HEADING_SUBSTRINGS = (
     "notes",
 )
 
+# Media-only models (music, video, images) that we still want to surface for
+# discovery completeness even though they don't have token-based pricing.
+# Headings here get mapped to OR ids and produce a placeholder price entry
+# (prompt/completion both 0) rather than being silently skipped.
+_MEDIA_ONLY_HEADINGS = {
+    "Lyria 4": "google/lyria-4",
+}
+
 
 def _model_id_from_heading(heading: str) -> str | None:
     """Map stable Gemini pricing headings without a per-release code edit."""
@@ -78,6 +90,9 @@ def _model_id_from_heading(heading: str) -> str | None:
     cleaned = re.sub(r'\s*\{%\s*id="[^"]+"\s*%\}\s*$', "", heading).strip()
     mapped = _NAME_TO_OR_ID.get(cleaned)
     if mapped is not None:
+        # Media-only entries must not go through the token-row pricing path.
+        if cleaned in _MEDIA_ONLY_HEADINGS:
+            return None
         return mapped
     lowered = cleaned.casefold()
     for banned in _SKIP_HEADING_SUBSTRINGS:
@@ -205,6 +220,30 @@ def _price_from_rows(rows: list[tuple[str, str]]) -> dict[str, object] | None:
     return price
 
 
+def _media_only_entries(source: str) -> dict[str, dict[str, object]]:
+    """Return placeholder price rows for media-only headings seen in source."""
+
+    out: dict[str, dict[str, object]] = {}
+    for heading, or_id in _MEDIA_ONLY_HEADINGS.items():
+        if re.search(r"(?m)^#{2,3}\s+" + re.escape(heading) + r"\b", source):
+            out[or_id] = {
+                "prompt_micro_per_m": 0,
+                "completion_micro_per_m": 0,
+            }
+            continue
+        # Also look for the heading inside rendered HTML.
+        if re.search(
+            r"<h[23][^>]*>\s*" + re.escape(heading) + r"\s*<",
+            source,
+            re.IGNORECASE,
+        ):
+            out[or_id] = {
+                "prompt_micro_per_m": 0,
+                "completion_micro_per_m": 0,
+            }
+    return out
+
+
 def _parse_markdown(md: str) -> dict[str, dict[str, object]]:
     """Walk every "## Heading" and consume the first markdown table under it.
 
@@ -240,6 +279,7 @@ def _parse_markdown(md: str) -> dict[str, dict[str, object]]:
         price = _price_from_rows(rows)
         if price is not None and or_id not in out:
             out[or_id] = price
+    out.update(_media_only_entries(md))
     return out
 
 
@@ -269,6 +309,7 @@ def _parse_markdoc(source: str) -> dict[str, dict[str, object]]:
         price = _price_from_rows(rows)
         if price is not None and or_id not in out:
             out[or_id] = price
+    out.update(_media_only_entries(source))
     return out
 
 
@@ -315,6 +356,7 @@ def _parse_html(html: str) -> dict[str, dict[str, object]]:
         price = _price_from_rows(rows)
         if price is not None and or_id not in out:
             out[or_id] = price
+    out.update(_media_only_entries(html))
     return out
 
 
