@@ -867,9 +867,10 @@ def _answered(raw: bytes) -> fd.FrontDoorClient:
 
 @pytest.mark.parametrize("key", ["Charge ", "Later", "\u00e9"])
 def test_an_answer_with_a_key_the_gateway_does_not_know_is_refused(key: str) -> None:
-    """Skipped, a misspelt Charge or Cost would be a charge of 0."""
+    won = {"Status": "won", "Kind": "settle", "Charge": 306}
+    assert _answered(json.dumps(won).encode()).refund(envelope="sealed", money={}).charge == 306
     with pytest.raises(fd.FrontDoorUnavailable):
-        _answered(json.dumps({"Status": "won", "Kind": "settle", key: 306}).encode()).refund(envelope="sealed", money={})
+        _answered(json.dumps(won | {key: 306}).encode()).refund(envelope="sealed", money={})
     settled = {"Status": "settled", "Outcome": "reaped_snapshot", "CostKnown": True, "SnapshotSeq": 2}
     assert _answered(json.dumps(settled).encode()).disposition(envelope="sealed").cost == 0
     for wrong in (key, "Kind"):
@@ -887,6 +888,24 @@ def test_an_answers_field_of_the_wrong_type_is_refused(wrong: dict[str, Any]) ->
     assert _answered(json.dumps(right).encode()).refund(envelope="sealed", money={}).kind == "reap"
     with pytest.raises(fd.FrontDoorUnavailable):
         _answered(json.dumps(right | wrong).encode()).refund(envelope="sealed", money={})
+
+
+@pytest.mark.parametrize("answer", [
+    {"Status": "won", "Kind": "settle", "Cost": 306}, {"Status": "won", "Kind": "reap"},
+    {"Status": "settled", "Outcome": "settled", "Charge": 306, "CostKnown": True},
+    {"Status": "settled", "Outcome": "reaped_snapshot", "CostKnown": True},
+])
+def test_a_terminals_answer_that_leaves_its_amount_out_is_refused(answer: dict[str, Any]) -> None:
+    """Every front door states it, so one left out is not a charge of 0."""
+    with pytest.raises(fd.FrontDoorUnavailable):
+        _answered(json.dumps(answer).encode()).refund(envelope="sealed", money={})
+
+
+def test_an_answer_is_read_up_to_the_size_go_reads() -> None:
+    raw = b'{"Status":"recorded"}'.ljust(4 << 20)
+    assert _answered(raw).refund(envelope="sealed", money={}).status == "recorded"
+    with pytest.raises(fd.FrontDoorUnavailable):
+        _answered(raw + b" ").refund(envelope="sealed", money={})
 
 
 def test_an_answer_that_does_not_parse_counts_against_its_front_door() -> None:

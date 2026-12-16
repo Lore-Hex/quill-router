@@ -792,8 +792,11 @@ def _plain_int(text: str) -> int:
 
 
 def _strict_json(raw: bytes) -> Any:
-    """`raw` as json.loads reads it, but only as UTF-8 with no byte order mark,
-    and with no repeated key or -0 at any depth."""
+    """`raw` as json.loads reads it, but only up to the 4 MiB Go's readers take,
+    as UTF-8 with no byte order mark, and with no repeated key or -0 at any
+    depth."""
+    if len(raw) > 4 << 20:
+        raise ValueError("an answer past 4 MiB")
     return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys, parse_int=_plain_int)
 
 
@@ -827,8 +830,10 @@ def _reap_snapshot(value: Any) -> ReapSnapshot:
 
 def _read_answer(answer: dict[str, Any], *, disposition: bool) -> Terminal:
     """A terminal's answer, or a disposition's, which has no Kind or Charge and
-    leaves a zero Cost out. ValueError for one that no front door gives, or
-    that has another key: a new field is read here before a front door sends it."""
+    leaves a zero Cost out. ValueError for one that breaks the front door's
+    rules, or has a key that is none of these: a new field is read here before
+    a front door sends it. And for a terminal's won with no Charge or known cost
+    with no Cost, which Go reads as 0 and this would book."""
     if unknown := answer.keys() - (_DISPOSITION_KEYS if disposition else _TERMINAL_KEYS):
         raise ValueError(f"an answer's keys {sorted(unknown)}")
     got = Terminal(
@@ -843,18 +848,19 @@ def _read_answer(answer: dict[str, Any], *, disposition: bool) -> Terminal:
     )
     if not got.status or type(got.cost_known) is not bool:
         raise ValueError("an answer's Status or CostKnown")
+    if not disposition and ((got.status == WON and "Charge" not in answer) or (got.cost_known and "Cost" not in answer)):
+        raise ValueError("an answer with no amount")
     disposed = bool(got.outcome or got.cost_known or got.cost)
     if disposition and (got.status == WON or (disposed and got.status != SETTLED)):
         raise ValueError("a disposition's status")
 
     charged: int | None = None  # what a reap's snapshot must say it charged
     if got.kind == "reap":
-        ok = got.status == WON and not disposed and "Charge" in answer and got.snapshot_seq != 0
+        ok = got.status == WON and not disposed and got.snapshot_seq != 0
         charged = got.charge
     elif got.outcome == "reaped_snapshot":
         ok = got.status == SETTLED and not got.kind and not got.charge
         if got.cost_known:
-            ok = ok and (disposition or "Cost" in answer)
             charged = got.cost
         else:
             ok = ok and not got.cost
