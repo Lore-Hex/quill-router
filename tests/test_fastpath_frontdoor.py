@@ -865,20 +865,16 @@ def _answered(raw: bytes) -> fd.FrontDoorClient:
     return _client({"10.0.0.1:8080": _Door(raw=raw)})
 
 
-def test_a_key_the_gateway_does_not_know_is_skipped() -> None:
-    """So that a front door can add one. Go's own readers refuse it, so the
-    shared cases (test_fastpath_heartbeat_vectors.py) cannot say so."""
-    later = b'{"Status":"recorded","Later":{"a":[1,-2,1.5,null,true]}}'
-    assert _answered(later).refund(envelope="sealed", money={}).status == "recorded"
-    later = b'{"Status":"pending","Later":{"a":[1,-2,1.5,null,true]}}'
-    assert _answered(later).disposition(envelope="sealed").status == "pending"
-
-
-@pytest.mark.parametrize("later", ['{"a":1,"a":2}', '{"\\u00e9":1}', "-0", "NaN"])
-def test_json_that_two_readers_could_read_differently_is_refused_at_any_depth(later: str) -> None:
-    raw = ('{"Status":"pending","Later":' + later + "}").encode()
+@pytest.mark.parametrize("key", ["Charge ", "Later", "\u00e9"])
+def test_an_answer_with_a_key_the_gateway_does_not_know_is_refused(key: str) -> None:
+    """Skipped, a misspelt Charge or Cost would be a charge of 0."""
     with pytest.raises(fd.FrontDoorUnavailable):
-        _answered(raw).disposition(envelope="sealed")
+        _answered(json.dumps({"Status": "won", "Kind": "settle", key: 306}).encode()).refund(envelope="sealed", money={})
+    settled = {"Status": "settled", "Outcome": "reaped_snapshot", "CostKnown": True, "SnapshotSeq": 2}
+    assert _answered(json.dumps(settled).encode()).disposition(envelope="sealed").cost == 0
+    for wrong in (key, "Kind"):
+        with pytest.raises(fd.FrontDoorUnavailable):
+            _answered(json.dumps(settled | {wrong: ""}).encode()).disposition(envelope="sealed")
 
 
 @pytest.mark.parametrize("wrong", [

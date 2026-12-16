@@ -1660,9 +1660,10 @@ class Settings(BaseSettings):
     # a node from before refuses the whole policy.
     fastpath_stream_ceiling: bool = False
     # A leased stream's heartbeat also tells the lease's owner the request's
-    # token counts so far and the endpoint serving it, which the owner gives
-    # back if it reaps the hold. Off until every node takes them
-    # (docs/runbooks/fastpath-deploy.md): one from before refuses the heartbeat.
+    # token counts so far and the endpoint serving it. Off until every node
+    # runs the release that keeps them and gives them back with a reap
+    # (docs/runbooks/fastpath-deploy.md). The one before it takes them and
+    # drops them, and any older one refuses the heartbeat.
     fastpath_heartbeat_fields: bool = False
     # The front door answers an admitted authorize in a few milliseconds, and
     # any call within 1.2 s however slow its owner and peer are (its

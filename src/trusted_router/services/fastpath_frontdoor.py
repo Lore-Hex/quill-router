@@ -767,10 +767,8 @@ def counts_fit(counts: Mapping[str, int]) -> bool:
 # The rules are the front door's own (fastpath/internal/frontdoor/http.go), and
 # fastpath/testdata/heartbeat_fields_answers_v1.json holds both sides to them.
 
-_ANSWER_KEYS = {
-    key.lower(): key
-    for key in ("Status", "Kind", "Charge", "Outcome", "Cost", "CostKnown", "SnapshotSeq", "Snapshot")
-}
+_DISPOSITION_KEYS = frozenset({"Status", "Outcome", "Cost", "CostKnown", "SnapshotSeq", "Snapshot"})
+_TERMINAL_KEYS = _DISPOSITION_KEYS | {"Kind", "Charge"}
 _COUNT_KEYS = frozenset({
     "cache_creation_input_tokens", "cache_read_input_tokens", "input_tokens",
     "output_tokens", "price_tier_input_tokens", "reasoning_tokens",
@@ -780,10 +778,10 @@ _COUNT_KEYS = frozenset({
 _SPACES = frozenset("\t\n\v\f\r \x85\xa0\u1680\u2028\u2029\u202f\u205f\u3000").union(map(chr, range(0x2000, 0x200B)))
 
 
-def _unique_ascii_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out = dict(pairs)
-    if len(out) != len(pairs) or not all(key.isascii() for key in out):
-        raise ValueError("a JSON key repeated, or not ASCII")
+    if len(out) != len(pairs):
+        raise ValueError("a JSON key repeated")
     return out
 
 
@@ -793,19 +791,10 @@ def _plain_int(text: str) -> int:
     return int(text)
 
 
-def _no_constant(text: str) -> Any:
-    raise ValueError(f"not JSON: {text}")
-
-
 def _strict_json(raw: bytes) -> Any:
     """`raw` as json.loads reads it, but only as UTF-8 with no byte order mark,
-    and with no repeated or non-ASCII key, -0, NaN or Infinity at any depth."""
-    return json.loads(
-        raw.decode("utf-8"),
-        object_pairs_hook=_unique_ascii_keys,
-        parse_int=_plain_int,
-        parse_constant=_no_constant,
-    )
+    and with no repeated key or -0 at any depth."""
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys, parse_int=_plain_int)
 
 
 def _uint63(value: Any) -> int:
@@ -838,12 +827,10 @@ def _reap_snapshot(value: Any) -> ReapSnapshot:
 
 def _read_answer(answer: dict[str, Any], *, disposition: bool) -> Terminal:
     """A terminal's answer, or a disposition's, which has no Kind or Charge and
-    leaves a zero Cost out. ValueError for one that no front door gives. A key
-    that is none of these in any case is skipped, so a front door can add one."""
-    for key in answer:
-        known = _ANSWER_KEYS.get(key.lower(), key)
-        if key != known or (disposition and known in ("Kind", "Charge")):
-            raise ValueError(f"an answer's key {key}")
+    leaves a zero Cost out. ValueError for one that no front door gives, or
+    that has another key: a new field is read here before a front door sends it."""
+    if unknown := answer.keys() - (_DISPOSITION_KEYS if disposition else _TERMINAL_KEYS):
+        raise ValueError(f"an answer's keys {sorted(unknown)}")
     got = Terminal(
         status=_text(answer.get("Status")),
         kind=_text(answer.get("Kind", "")),
