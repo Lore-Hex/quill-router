@@ -1170,6 +1170,7 @@ func TestParseRecordReapSnapshotAndDispositionFallback(t *testing.T) {
 
 	// Rejections on parseRecordReapSnapshot.
 	bZeroValid := reapRecBody(nil)
+	bOtherAuth := reapRecBody(map[string]any{"a": otherAuth})
 	type recCase struct {
 		name   string
 		auth   string
@@ -1191,7 +1192,7 @@ func TestParseRecordReapSnapshotAndDispositionFallback(t *testing.T) {
 		{"short digest", auth, nil, "generation", leaseID, []byte("short"), bZeroValid, spanner.NullInt64{Int64: 0, Valid: true}},
 		{"digest mismatch", auth, nil, "generation", leaseID, testDigest32("wrong"), bZeroValid, spanner.NullInt64{Int64: 0, Valid: true}},
 		{"row lease != lease arg", auth, &Lease{Ref: LeaseRef{Workspace: "w", LeaseID: otherLease}}, "generation", leaseID, digestOf(bZeroValid), bZeroValid, spanner.NullInt64{Int64: 0, Valid: true}},
-		{"encoded lease != row lease", otherAuth, nil, "generation", leaseID, digestOf(bZeroValid), bZeroValid, spanner.NullInt64{Int64: 0, Valid: true}},
+		{"encoded lease != row lease", otherAuth, nil, "generation", leaseID, digestOf(bOtherAuth), bOtherAuth, spanner.NullInt64{Int64: 0, Valid: true}},
 	}
 	addBodyBad := func(name string, a string, b []byte, cost int64) {
 		badRec = append(badRec, recCase{name, a, nil, "generation", leaseID, digestOf(b), b, spanner.NullInt64{Int64: cost, Valid: true}})
@@ -1228,6 +1229,8 @@ func TestParseRecordReapSnapshotAndDispositionFallback(t *testing.T) {
 	addBodyBad("rec zero at", auth, reapRecBody(map[string]any{"at": "0001-01-01T00:00:00Z"}), 0)
 	addBodyBad("rec with deadline", auth, reapRecBody(map[string]any{"deadline": ts}), 0)
 	addBodyBad("rec usage int", auth, reapRecBody(map[string]any{"snap": 1, "usage": 10}), 0)
+	addBodyBad("rec null gseq", auth, reapRecBody(map[string]any{"snap": 1, "gseq": nil}), 0)
+	addBodyBad("rec null usage", auth, reapRecBody(map[string]any{"snap": 1, "usage": nil}), 0)
 	addBodyBad("rec bad boot b64", auth, reapRecBody(map[string]any{"snap": 1, "boot": "!!!"}), 0)
 	addBodyBad("rec explicit zero snap", auth, reapRecBody(map[string]any{"snap": 0}), 0)
 	addBodyBad("rec zero non-lease auth", "gwa-legacy-id", reapRecBody(map[string]any{"a": "gwa-legacy-id"}), 0)

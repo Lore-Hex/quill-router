@@ -517,7 +517,6 @@ func parseRecordReapSnapshot(auth string, lease *Lease, rowKind, rowLeaseID stri
 	named, nameErr := LeaseOfAuthorization(auth)
 	sum := sha256.Sum256(body)
 	f := readStrict(body, reapRecordKeys)
-	f.noNulls(reapRecordKeys)
 	f.require(rowKind == "generation" || rowKind == "activity", "a record of kind %q", rowKind)
 	f.require(bytes.Equal(sum[:], winnerDigest), "the body is not its winner's")
 	f.require(record.ValidLease(rowLeaseID) && (lease == nil || lease.Ref.LeaseID == rowLeaseID) &&
