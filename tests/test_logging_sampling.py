@@ -624,6 +624,10 @@ KEPT = {
         run_line("WARNING trusted_router.services.settle_outbox_drain metric=gateway_hold_released_expired_total value=1"),
         run_line("WARNING trusted_router.services.settle_outbox_drain "
                  "metric=gateway_hold_released_expired_synthetic_total value=1"),
+        run_line("WARNING trusted_router.storage_gcp_async_admission "
+                 "metric=settle_outbox_unresolved_overdue_total oldest_seconds=75 backlog=1"),
+        run_line("WARNING trusted_router.storage_gcp_async_admission "
+                 "metric=settle_outbox_unresolved_inconclusive_total backlog=1"),
         # infra/email_verification_alerts.tf
         run_line("WARNING trusted_router.services.verification_send_guard email_verify.breaker_tripped "
                  "threshold=5 window_seconds=3600 pause_seconds=3600"),

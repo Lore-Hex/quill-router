@@ -332,7 +332,7 @@ def stepped(point: int | str, wall: int | None) -> tuple[int | str, int] | None:
     """A run's wall_step: WALL seconds at POINT, or none."""
     return None if wall is None else (point, wall)
 
-# The wall-clock limit of a wait of hundreds of polls (up to 480). Each poll
+# The wall-clock limit of a wait of hundreds of polls. Each poll
 # runs about a dozen short processes (the step's jq, timeout and git, the
 # fake gh and sleep) and no real sleep: about 15 seconds for 182 polls and
 # 40 for 480 on an idle machine, about 45 for 480 beside three other test
@@ -814,6 +814,42 @@ def test_snapshot_waits_for_ci_beyond_45_minutes(publication_repo: PublicationRe
     result = publication_repo.run(run_states=states, wall_seconds=LONG_WAIT_SECONDS)
     assert result.returncode == 0, result.stdout + result.stderr
     assert_ci_completed_before_publication(publication_repo, states)
+
+
+@pytest.mark.parametrize("queued", [1, 3, 4])
+def test_only_observed_queue_polls_extend_the_exact_snapshot_wait(
+    publication_repo: PublicationRepo, queued: int,
+) -> None:
+    # Scale the two counters down together, not the clock or the validation steps.
+    publication_repo.script = publication_repo.script.replace("ci_poll_limit=480", "ci_poll_limit=8").replace(
+        "ci_queue_allowance=240", "ci_queue_allowance=3")
+    states = [("queued", None)] * queued + [("in_progress", None)] * 7 + [("completed", "success")]
+    result = publication_repo.run(run_states=states)
+    if queued <= 3:
+        assert_snapshot_published(publication_repo, result)
+        assert_ci_completed_before_publication(publication_repo, states)
+    else:
+        assert_snapshot_withheld(publication_repo, result)
+        assert len(ci_polls(publication_repo)) == 11
+        assert_cancelled(publication_repo, result)
+
+
+def test_queue_allowance_never_moves_the_refresh_deadline(publication_repo: PublicationRepo) -> None:
+    result = publication_repo.run(run_states=[("queued", None)], started_minutes_ago=209)
+    assert_snapshot_withheld(publication_repo, result)
+    assert "CI did not pass within the refresh's time limit (minute 210)" in result.stdout
+    assert len(ci_polls(publication_repo)) == 4
+    assert_cancelled(publication_repo, result)
+
+
+def test_a_queued_rerun_cannot_refill_the_poll_budget(publication_repo: PublicationRepo) -> None:
+    # One failed poll and the 40 polls required to start a rerun.
+    publication_repo.script = publication_repo.script.replace("ci_poll_limit=480", "ci_poll_limit=41")
+    result = publication_repo.run(run_states=[("completed", "failure", 1), ("queued", None, 2)])
+    assert_snapshot_withheld(publication_repo, result)
+    assert len(reruns(publication_repo)) == 1
+    assert len(ci_polls(publication_repo)) == 41
+    assert_cancelled(publication_repo, result)
 
 
 def test_publication_promotes_only_the_successful_generated_sha(publication_repo: PublicationRepo) -> None:
@@ -1847,7 +1883,8 @@ def test_the_publication_time_limits_fit_the_job_timeout() -> None:
     # The loop runs the poll budget: a search fits it (rerun_time_left), so
     # neither the budget nor the loop's end can cut one off.
     assert script.count("ci_poll_limit=480\n") == 1
-    loop = script.index("for poll in $(seq 1 480); do")
+    assert script.count("ci_queue_allowance=240\n") == 1
+    loop = script.index("for poll in $(seq 1 $(( ci_poll_limit + ci_queue_allowance ))); do")
     checks = [script.index(check, loop) for check in (
         'if [ -n "${ci_rerun_requested_at}" ] && [ "$(since "${ci_rerun_requested_at}")" -ge $(( 10 * 60 )) ]; then',
         'if [ "${poll}" -gt "${ci_poll_limit}" ]; then',
