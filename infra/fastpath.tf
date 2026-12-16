@@ -573,19 +573,36 @@ locals {
   #   changes. What else changes on a node:
   #   - the auditor refuses a commit that writes a hold whose snapshot is not
   #     whole, never reaps a hold with no snapshot that no hand-off listed,
-  #     and stops a drain at a reap whose row disagrees with its hold.
+  #     and stops a drain at a zero reap whose row disagrees with its hold.
+  #     It checks a winner pack and a stored reap more strictly, and reads
+  #     one more row by primary key to confirm a zero reap.
   #     fastpathctl audit lists such holds, so each workspace with a
   #     lease is audited with this release's own fastpathctl before the pin;
   #   - a front door refuses a heartbeat with a number missing or null, and
   #     reads an owner's answer strictly: one that breaks the rules is an
   #     owner not reached;
-  #   - a drain row the auditor cannot apply is logged once a lease.
+  #   - a drain row the auditor cannot apply is logged once a lease, and
+  #     raises the existing unappliable_record alert.
   #   Other fastpath changes since 65dd82ae5 are tests, the canary gate's test
   #   package and test vectors. Both nodes and the load generator must run this
   #   release before the next one, with both defaults on, is pinned. Roll back
   #   to 65dd82ae5 one drained node at a time, and only until that next release
   #   has run on any node.
-  fastpath_release        = "0a9419f019468072032e1ab501eba1b52c13c779"
+  # 8e2c7e611 (#3569, #3578): the second of the two. What changes on a node:
+  #   - both defaults are on: an owner keeps a heartbeat's token counts and
+  #     endpoint in its records, and a front door answers a reap with
+  #     SnapshotSeq and, for a hold a heartbeat with counts reached, Snapshot.
+  #     The control plane reads both since #3568 and sends no counts until
+  #     TR_FASTPATH_HEARTBEAT_FIELDS is set, only once every node runs this;
+  #   - an owner that refuses a request for want of lease room asks for a
+  #     lease with twice the room the request needs, not once, on top of the
+  #     spend it counted before and within the same minimum and maximum
+  #     (docs/design/fast-admission-widening.md, "Amended 2026-12-16").
+  #   No schema, policy member, node flag or startup attribute changes. Once
+  #   any node has run this, no node goes below 0a9419f01. Roll back to
+  #   0a9419f01, one drained node at a time, and only while the control plane
+  #   does not send the counts.
+  fastpath_release        = "8e2c7e6117bf678a93a52836e8108487236eb143"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -603,6 +620,10 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "8e2c7e6117bf678a93a52836e8108487236eb143" = {
+      fastpath   = "00050954a206cf6fe1a98296fd0cd813bdb30b1560fc514e440fb1820d608105"
+      sha256sums = "811d53b38fc56630248142f98b7d508464c2c4d30385d0b1c96c5288898e42f0"
+    }
     "0a9419f019468072032e1ab501eba1b52c13c779" = {
       fastpath   = "5459587de7c5c17b4af6ab5ef03aba685ed3cc5b450176b5fa6840a3ca32b70b"
       sha256sums = "3aceb8c2b1d394b487314f6ecfaca4cd3dbb8b722938ce9dc6822904e5136d7c"
