@@ -2204,7 +2204,12 @@ PROVIDERS: dict[str, Provider] = {
         stores_content=True, provider_zero_data_retention=False,
         provider_confidential_compute=False, provider_e2ee=False,
         provider_headquarters_country="US", renewable_energy_inference=False,
-        provider_policy="Ontology Neural is an Open, text-only route. TrustedRouter has not verified zero retention or confidential compute for this endpoint.",
+        provider_policy=(
+            "Ontology Neural is an Open, text-only route. The linked policy covers onton.com "
+            "and does not establish model-specific retention terms. TrustedRouter has not "
+            "verified zero retention or confidential compute for this endpoint."
+        ),
+        provider_policy_url="https://www.iubenda.com/privacy-policy/77537026/full-legal",
     ),
     "negbeta": Provider(
         slug="negbeta", name="Negbeta", supports_prepaid=True, supports_byok=False,
