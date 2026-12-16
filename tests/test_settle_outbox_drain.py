@@ -4202,3 +4202,82 @@ def test_outbox_delayed_stamps_read_the_same_clock_as_now(monkeypatch):
     monkeypatch.setattr(outbox_module, "_iso_now", lambda: "2026-10-03T14:15:05Z")
     assert outbox_module._iso_after_seconds(0) == "2026-10-03T14:15:05Z"
     assert outbox_module._iso_after_seconds(60) == "2026-10-03T14:16:05Z"
+
+
+def test_typed_park_old_row_keeps_plain_note_without_per_row_alert(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, db = fake_store
+    auth = _bare_authorization("gwa-park-plain-note")
+    ob = _outbox(store)
+    ob.enqueue(_row(auth))
+    created_at = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=360)
+    db.settle_outbox[(auth.id, "settle")].update(
+        created_at=created_at.isoformat().replace("+00:00", "Z"),
+        attempts=7,
+    )
+    alerts: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    monkeypatch.setattr(drain_mod, "ops_alert", lambda *a, **kw: alerts.append((a, kw)))
+    monkeypatch.setattr(drain_mod, "apply_frozen_settle", lambda row: ApplyOutcome.PARK_TYPED_UNAVAILABLE)
+
+    for _ in range(4):
+        db.settle_outbox[(auth.id, "settle")]["next_attempt_at"] = "2020-01-01T00:00:00Z"
+        result = drain_mod.drain_settle_outbox(10)
+        assert result["outcomes"] == {ApplyOutcome.PARK_TYPED_UNAVAILABLE: 1}
+
+    assert alerts == []
+    pending = ob.get(auth.id, "settle")
+    assert pending is not None and pending.status == "pending" and pending.attempts == 7
+    assert pending.last_error == "typed store unavailable"
+
+    monkeypatch.setattr(drain_mod, "apply_frozen_settle", lambda row: ApplyOutcome.SETTLED_NOW)
+    db.settle_outbox[(auth.id, "settle")]["next_attempt_at"] = "2020-01-01T00:00:00Z"
+    recovered = drain_mod.drain_settle_outbox(10)
+    assert recovered["outcomes"] == {ApplyOutcome.SETTLED_NOW: 1}
+    assert alerts == []
+    done = ob.get(auth.id, "settle")
+    assert done is not None and done.status == "done" and done.last_error is None
+
+
+def test_typed_park_old_row_preserves_plain_activity_since_note_without_marker(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, db = fake_store
+    auth = _bare_authorization("gwa-park-plain-activity")
+    ob = _outbox(store)
+    ob.enqueue(_row(auth))
+    since = dt.datetime.now(dt.UTC) - dt.timedelta(
+        seconds=drain_mod._ACTIVITY_REPAIR_MAX_AGE_SECONDS + 1
+    )
+    created_at = since - dt.timedelta(hours=1)
+    since_text = since.isoformat().replace("+00:00", "Z")
+    expected_note = f"{drain_mod._ACTIVITY_PARK_NOTE} since={since_text}"
+    db.settle_outbox[(auth.id, "settle")].update(
+        created_at=created_at.isoformat().replace("+00:00", "Z"),
+        last_error=expected_note,
+    )
+    alerts: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    monkeypatch.setattr(drain_mod, "ops_alert", lambda *a, **kw: alerts.append((a, kw)))
+    outcomes = iter(
+        [
+            ApplyOutcome.PARK_TYPED_UNAVAILABLE,
+            ApplyOutcome.PARK_TYPED_UNAVAILABLE,
+            ApplyOutcome.ACTIVITY_PENDING,
+        ]
+    )
+    monkeypatch.setattr(drain_mod, "apply_frozen_settle", lambda row: next(outcomes))
+
+    for _ in range(2):
+        db.settle_outbox[(auth.id, "settle")]["next_attempt_at"] = "2020-01-01T00:00:00Z"
+        assert drain_mod.drain_settle_outbox(10)["outcomes"] == {ApplyOutcome.PARK_TYPED_UNAVAILABLE: 1}
+        pending = ob.get(auth.id, "settle")
+        assert pending is not None and pending.last_error == expected_note
+    assert alerts == []
+
+    db.settle_outbox[(auth.id, "settle")]["next_attempt_at"] = "2020-01-01T00:00:00Z"
+    assert drain_mod.drain_settle_outbox(10)["outcomes"] == {ApplyOutcome.ACTIVITY_PENDING: 1}
+    dead = ob.get(auth.id, "settle")
+    assert dead is not None and dead.status == "dead" and dead.last_error == "activity_repair_expired"
+    assert [kw["fingerprint"] for _, kw in alerts] == [["settle-outbox", "activity-repair-expired"]]

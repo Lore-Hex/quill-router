@@ -18,15 +18,19 @@ Two deliberate properties:
   hard-requires `google-api-core`. A non-GCP deployment should not need the
   Google client libraries installed at all, so the import sits behind a cached
   helper that degrades to "no Google types" when they are absent.
-* **Semantics are preserved exactly.** The transient set is the same six types
-  the drain already parks on, and `Aborted` remains the sole conflict type.
-  This is a refactor; the park-vs-error policy keys off exactly what it did
-  before.
+* **Retry vs. uncertain outcome semantics are explicit.** The transient set
+  contains the six retryable backend types (`Aborted` remains the sole conflict
+  type). Paths that must avoid consuming attempts or misclassifying ambiguous
+  outcomes (the settle outbox apply/drain and zero-reap paths) use
+  `uncertain_store_error_types()`, which extends `transient_store_error_types()`
+  with SDK `Unknown` and SDK `Cancelled` while keeping application cancellation
+  and deterministic store rejections separate.
 """
 
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Any
 
 
 class StoreError(Exception):
@@ -141,6 +145,38 @@ class DeferredSettlementCapReached(StoreError):
     """
 
 
+class ZeroReapIntentConflict(StoreError):
+    """A zero-reap settle transaction found a conflicting or abandoned outbox intent."""
+
+
+class ZeroReapAsyncIntentPresent(StoreError):
+    """An older-wire zero-reap settle found an accepted async-v1 intent that owns the generation."""
+
+    def __init__(self, intent: Any) -> None:
+        super().__init__("accepted async-v1 settlement intent owns this generation")
+        self.intent = intent
+
+
+class ZeroReapIntentSuperseded(StoreError):
+    """A drain zero-reap settle found newer frozen inputs in the claimed intent row."""
+
+    def __init__(self, intent: Any) -> None:
+        super().__init__("claimed settlement intent inputs were refreshed before claim")
+        self.intent = intent
+
+
+class ZeroReapIntentLeaseLost(StoreError):
+    """A drain zero-reap settle no longer holds an active pending lease on its intent."""
+
+
+class ZeroReapAuthorizationSettled(StoreError):
+    """A leased finalize missed its settled=false authorization guard against a marked zero-reap row."""
+
+    def __init__(self, authorization: Any) -> None:
+        super().__init__("leased authorization already settled with zero-reap mark")
+        self.authorization = authorization
+
+
 @lru_cache(maxsize=1)
 def _google_error_types() -> tuple[tuple[type[Exception], ...], tuple[type[Exception], ...]]:
     """`(transient, conflict)` types contributed by the GCP backend.
@@ -201,10 +237,13 @@ def _postgres_error_types() -> tuple[tuple[type[Exception], ...], tuple[type[Exc
 
 @lru_cache(maxsize=1)
 def transient_store_error_types() -> tuple[type[Exception], ...]:
-    """Types meaning "the write did not land; try again later".
+    """Retryable backend error types (transport unavailability, overload, or conflict).
 
-    Returned as a tuple so it can be used directly in an `except` clause,
-    which is how the settle-outbox drain consumes it.
+    Returned as a tuple so callers can use it directly in an `except` clause.
+    A transient error does not guarantee a write failed to commit; paths that
+    must treat ambiguous read/write outcomes as uncertain without spending
+    attempts (the settle-outbox apply/drain and zero-reap paths) use
+    `uncertain_store_error_types()` instead.
     """
     google_transient, _ = _google_error_types()
     postgres_transient, _ = _postgres_error_types()
@@ -214,6 +253,37 @@ def transient_store_error_types() -> tuple[type[Exception], ...]:
         *google_transient,
         *postgres_transient,
     )
+
+
+@lru_cache(maxsize=1)
+def _uncertain_store_sdk_types() -> tuple[type[Exception], ...]:
+    """SDK exception classes whose storage read or write outcome is uncertain.
+
+    Covers RPC-level Unknown and SDK Cancelled only; Python application
+    cancellation (asyncio.CancelledError, concurrent.futures.CancelledError)
+    is deliberately excluded.
+    """
+    try:
+        from google.api_core.exceptions import Cancelled, Unknown
+    except ImportError:  # pragma: no cover - only hit without SDK deps
+        return ()
+    return (Unknown, Cancelled)
+
+
+@lru_cache(maxsize=1)
+def uncertain_store_error_types() -> tuple[type[Exception], ...]:
+    """Single tuple of uncertain store errors for zero-reap and drain paths.
+
+    Includes transient_store_error_types() plus SDK Unknown and SDK Cancelled.
+    Preserves intentional conflicts, deterministic store rejections, and
+    genuine application cancellation semantics.
+    """
+    return (*transient_store_error_types(), *_uncertain_store_sdk_types())
+
+
+def is_uncertain_store_error(exc: BaseException) -> bool:
+    """True when a typed-store read or write failed with an uncertain outcome."""
+    return isinstance(exc, uncertain_store_error_types())
 
 
 @lru_cache(maxsize=1)
@@ -313,3 +383,23 @@ def is_duplicate_key_error(exc: BaseException) -> bool:
     # can import it and plain `Exception` when it cannot, and in the latter case
     # there is no type left to match on.
     return type(exc).__name__ in ("AlreadyExists", "FakeAlreadyExists")
+
+
+@lru_cache(maxsize=1)
+def precondition_store_error_types() -> tuple[type[Exception], ...]:
+    """Types meaning a conditional write failed its precondition (e.g. lost race)."""
+    types: list[type[Exception]] = []
+    try:
+        from google.api_core.exceptions import FailedPrecondition
+    except ImportError:  # pragma: no cover - only hit without GCP deps
+        pass
+    else:
+        types.append(FailedPrecondition)
+    return tuple(types)
+
+
+def is_precondition_error(exc: BaseException) -> bool:
+    """True when a conditional store write failed its row-count or state guard."""
+    if isinstance(exc, precondition_store_error_types()):
+        return True
+    return type(exc).__name__ in ("FailedPrecondition", "FakeFailedPrecondition")

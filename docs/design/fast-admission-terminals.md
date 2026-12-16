@@ -844,6 +844,20 @@ and a settle after it adds its records. And
 intent keeps the authorization row while its generation row is deleted, and a
 settle replayed then, on either wire and in the drain, writes nothing.
 
+When a zero-reap settle commits while a pending settle intent exists, the
+recording transaction reads that intent and derives the recorded generation,
+activity row and benchmark from the pending intent's current validated body,
+keeping permission to mark an unleased intent done separate from choosing the
+generation. That latest-delivery guarantee ends once recording commits
+(first-writer finality, `docs/design/durable-settle-outbox.md`): a later
+refresh that updates an expired pending intent after recording has already
+committed still leaves the committed generation intact, and the drain clears
+the superseded outbox row even though it temporarily remained pending. A
+malformed `async-v1` settle intent cannot be reconstructed automatically; once
+the drain marks it dead, matching retries fail closed and the memory handoff
+drops a queued duplicate with a warning log naming the intent id, so operator
+repair is required before records can be written.
+
 A write made once needs a guard that lasts as long as what it guards can still
 arrive. The design's other such writes have one:
 
@@ -965,8 +979,12 @@ The rollback tests:
 zero-reap refund writes the mark, the writers go back to the readers' release,
 a permitted rollback, and the delayed settle then writes exactly one
 generation and one activity row at no cost, with the refund outcome and no key
-usage; `test_zero_reap_gate_query_seeks_its_index`, which reads the query's
-plan; `test_reaper_reads_an_answer_without_a_sequence_as_undecided`; and, in
+usage; `test_native_zero_reap_commit_timestamp_index_and_settle_transaction`,
+which verifies null-filtered index membership on the emulator (verifying the
+zero-reap gate query's execution plan against
+`tr_gateway_authorization_by_zero_reap` is a manual step in the rollout, as
+the emulator exposes no optimizer query plan);
+`test_reaper_reads_an_answer_without_a_sequence_as_undecided`; and, in
 Go, `TestRollbackThenCloseKeepsALeaseAnOpenRowNames`,
 `TestRollbackThenLastPackDoneKeepsALeaseAnOpenRowNames` and
 `TestRollbackThenWorkspaceShutdownWaitsForAnOpenRow`: an open row names a

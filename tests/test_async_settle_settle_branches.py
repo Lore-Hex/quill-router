@@ -291,6 +291,7 @@ AUTHORIZATION_READS: dict[str, str] = {
     "estimated_microdollars": PLAIN,
     "id": IDENTITY, "workspace_id": IDENTITY, "key_hash": IDENTITY, "region": IDENTITY, "tags": IDENTITY,
     "credit_reservation_id": IDENTITY, "settled": IDENTITY, "fastpath_envelope": IDENTITY,
+    "zero_reap_at": IDENTITY, "finalized_generation_id": IDENTITY,
 }
 # Likewise for the selected endpoint: its id and provider price it by the
 # plain formula; its model is read for the selector alone.

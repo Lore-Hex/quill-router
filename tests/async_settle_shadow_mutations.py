@@ -178,8 +178,20 @@ MUTATIONS = [
         ('gap(day+":writer_coverage_gap", day)', 'pass')],
         'tests/test_async_settle_shadow_accounting.py::test_report_reviewer_same_boot_uncovered_day'),
     ('hash-replay-capture-removed','src/trusted_router/routes/internal/gateway.py',[
-        ('capture_prices(authorization, _select_authorized_endpoint(authorization, body),',
-         '(lambda *args, **kwargs: None)(authorization, _select_authorized_endpoint(authorization, body),')],
+        ('            capture_prices(\n'
+         '                authorization,\n'
+         '                _select_authorized_endpoint(authorization, body),\n'
+         '                billing_pricing_snapshot(authorization),\n'
+         '                model_catalog.MODEL_ENDPOINTS,\n'
+         '                prices_match_booking=False,\n'
+         '            )',
+         '            (lambda *args, **kwargs: None)(\n'
+         '                authorization,\n'
+         '                _select_authorized_endpoint(authorization, body),\n'
+         '                billing_pricing_snapshot(authorization),\n'
+         '                model_catalog.MODEL_ENDPOINTS,\n'
+         '                prices_match_booking=False,\n'
+         '            )')],
         'tests/test_async_settle_shadow_integration.py::test_reviewer_hash_only_replay'),
 
     ('counter-capture-blocks-worker', 'src/trusted_router/async_settle_shadow_evidence.py', [

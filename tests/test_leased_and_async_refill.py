@@ -1313,9 +1313,10 @@ def _settle_leased(
 def test_a_leased_settle_left_to_the_drain_is_noted(
     door: _Door, follow_ups: RefillFollowUps, monkeypatch: pytest.MonkeyPatch, deferral: str,
 ) -> None:
-    """Round 4: its records not written after a decided win, its row unread,
-    a drain already holding the row, or another finalizer (a drain that
-    owns no payments) writing it first."""
+    """Round 4 / Round 9: its records not written after a decided win, a drain
+    already holding a confirmed open row, another finalizer writing it first,
+    or an unreadable post-enqueue authorization (which still answers 503) all
+    note a refill keyed by authorization id."""
     store, _database, key = _seed()
     authorization = _authorized(store, key)
 
@@ -1328,6 +1329,12 @@ def test_a_leased_settle_left_to_the_drain_is_noted(
         monkeypatch.setattr(store, "typed_finalize_leased_result", lambda *_args, **_kwargs: None)
     elif deferral == "read":
         monkeypatch.setattr(store, "get_gateway_authorization", fail)
+        with pytest.raises(HTTPException) as caught:
+            _settle_leased(store, authorization)
+        assert caught.value.status_code == 503
+        assert (caught.value.headers or {}).get("Retry-After") == "1"
+        assert _noted(follow_ups) == {WORKSPACE: [authorization.id]}
+        return
     else:
         monkeypatch.setattr(gateway, "spanner_settle_outbox", lambda: SimpleNamespace(
             enqueue=lambda _intent, **_kwargs: ENQ_LEASED,

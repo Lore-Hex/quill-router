@@ -3,7 +3,8 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
-from dataclasses import replace
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from typing import Any, cast
 
 from pydantic import ValidationError
@@ -37,12 +38,22 @@ from trusted_router.partner_billing import PARTNER_OPERATOR_COST_SETTLE_FIELD
 from trusted_router.provider_contracts import provider_input_excludes_cache
 from trusted_router.schemas import GatewaySettleRequest
 from trusted_router.storage import STORE, Generation, typed_billing_store
-from trusted_router.storage_errors import transient_store_error_types
+from trusted_router.storage_errors import (
+    ZeroReapAuthorizationSettled,
+    ZeroReapIntentLeaseLost,
+    ZeroReapIntentSuperseded,
+    transient_store_error_types,
+    uncertain_store_error_types,
+)
 from trusted_router.storage_gcp_authorize import SettleOutcome
 from trusted_router.storage_gcp_codec import (
     generation_workspace_id as _generation_workspace_id,
 )
 from trusted_router.storage_gcp_codec import json_body as _json_body
+from trusted_router.storage_gcp_settle_outbox import (
+    SpannerSettleOutbox,
+    frozen_intent_inputs,
+)
 from trusted_router.storage_models import (
     AppMarkupPayout,
     CustomModelMarkupPayout,
@@ -54,16 +65,29 @@ from trusted_router.types import UsageType
 
 logger = logging.getLogger(__name__)
 
-# Retryable infra failures. Typed-origin rows PARK on these (MF4/§6: a
-# whole-backend outage must not burn attempts toward dead); legacy-origin rows
-# map to ERROR (drain backoff). Anything else propagates — an unrecognized
-# exception is a bug, and the drain's generic handler is the right place for it.
-# The concrete exception classes are backend-specific, so `storage_errors`
-# owns that mapping and this module stays free of cloud SDK imports. The set is
-# unchanged: Spanner's Aborted/DeadlineExceeded/InternalServerError/
-# ResourceExhausted (session-pool and admission-control overload)/RetryError/
-# ServiceUnavailable, plus the backend-neutral StoreConflict/StoreUnavailable.
+# Uncertain and retryable storage failures. Typed-origin rows PARK on
+# `_UNCERTAIN_STORE_EXCS` (MF4/§6: a backend outage or ambiguous RPC outcome
+# must not burn attempts toward dead); legacy-origin rows map to ERROR (drain
+# backoff). Anything else propagates because an unrecognized exception or
+# genuine application cancellation belongs to the caller's handler. The
+# concrete exception classes are backend-specific, so `storage_errors` owns
+# that mapping and this module stays free of cloud SDK imports:
+# `_UNCERTAIN_STORE_EXCS` extends `transient_store_error_types()`
+# (Aborted/DeadlineExceeded/InternalServerError/ResourceExhausted (session-pool
+# and admission-control overload)/RetryError/ServiceUnavailable, plus the
+# backend-neutral StoreConflict/StoreUnavailable) with SDK Unknown and SDK
+# Cancelled. `_TRANSIENT_STORE_EXCS` has no production consumer here and is
+# retained for existing StoreUnavailable subclass tests.
 _TRANSIENT_STORE_EXCS = transient_store_error_types()
+_UNCERTAIN_STORE_EXCS = uncertain_store_error_types()
+
+# Carries a committed (TypedFinalizeResult, GatewayAuthorization) out of
+# apply_frozen_settle when a synchronous caller records a zero-reap settle,
+# without changing the @frozen_apply 1-argument signature.
+ZERO_REAP_RECORDED: ContextVar[list[tuple[Any, GatewayAuthorization]] | None] = ContextVar(
+    "zero_reap_recorded",
+    default=None,
+)
 #: Settlement kinds written by the regional-quota and spend-lease pilots
 #: (removed 2026-09). Their escrow lived in a ledger that no longer exists, so
 #: nothing can apply them; every such reservation had expired before this code
@@ -81,6 +105,17 @@ class FrontDoorFailedOutcome(str):
     front door answered `failed` to the terminal."""
 
 
+class InvalidRowOutcome(str):
+    """INVALID_ROW carrying the frozen inputs that failed validation."""
+
+    failed_inputs: tuple[Any, ...]
+
+    def __new__(cls, failed_inputs: tuple[Any, ...]) -> InvalidRowOutcome:
+        value = super().__new__(cls, ApplyOutcome.INVALID_ROW)
+        value.failed_inputs = failed_inputs
+        return value
+
+
 class LeaseRecordedOutcome(str):
     """PARK_LEASED_UNDECIDED carrying positive evidence that the fast-path
     front door answered `recorded` to the terminal: the fast path acknowledged
@@ -92,6 +127,14 @@ class LeaseRecordedOutcome(str):
     router's own outbox row, if one exists, resolves once the lease reports the
     outcome; a fresh synchronous attempt has no row yet (the gateway's retry
     resolves it or a later enqueue makes one)."""
+
+
+class LeasedUndecidedExpiredOutcome(str):
+    """ERROR from an aged leased intent undecided past the three-hour limit.
+
+    Resolvers pass this outcome to mark() with the zero-reap guard so a
+    competing zero-reap refund committing before mark() commits cannot turn
+    the row dead with unrecorded generation state."""
 
 
 class ApplyOutcome:
@@ -117,6 +160,7 @@ class ApplyOutcome:
     # decides it, by the time the lease closes): parked, no attempt spent.
     PARK_LEASED_UNDECIDED = "park_leased_undecided"
     INVALID_ROW = "invalid_row"
+    CANDIDATE_SUPERSEDED = "candidate_superseded"
     ERROR = "error"
 
 
@@ -156,53 +200,62 @@ def normalized_prompt_accounting(
     return uncached_input, total_input, cache_read, cache_creation
 
 
-@frozen_apply
-def apply_frozen_settle(row: SettleOutboxRow) -> str:
-    """Apply one durable outbox row using only its frozen settle inputs.
+@dataclass(frozen=True)
+class _ParsedFrozenRow:
+    body: GatewaySettleRequest
+    body_dict: dict[str, Any]
+    usage_type: UsageType
 
-    SF7: this dormant primitive is intentionally narrower than the HTTP settle
-    handler. It must not import or call pricing, auto-refill, budget alert, or
-    metadata broadcast code. A new typed settlement atomically writes the
-    bounded generation record and ClickHouse delivery intent. Post-commit work
-    is limited to loss-tolerant benchmark delivery; rolling legacy rows still
-    use index_after_commit repair. Increment
-    4's drain interprets the rich §3 outcome and decides row status/alerting.
-    """
+
+@dataclass(frozen=True)
+class _ReconstructedFrozenSettle:
+    usage_type: UsageType
+    generation: Generation | None
+    user_model_payout: UserModelPayout | None
+    app_markup_payout: AppMarkupPayout | None
+    custom_model_markup_payout: CustomModelMarkupPayout | None
+
+
+def _parse_frozen_settle_row(row: SettleOutboxRow) -> _ParsedFrozenRow | None:
+    if row.intent_kind not in {"settle", "refund"}:
+        return None
+    if row.selected_usage_type is None:
+        return None
+    if row.settle_origin not in {"typed", "legacy"}:
+        return None
     parsed_body = _parse_settle_body(row.settle_body)
     if parsed_body is None:
-        return ApplyOutcome.INVALID_ROW
+        return None
     try:
         body = GatewaySettleRequest(**parsed_body)
     except ValidationError:
-        return ApplyOutcome.INVALID_ROW
-    body_dict = body.model_dump(exclude_none=True)
-    if row.intent_kind not in {"settle", "refund"}:
-        return ApplyOutcome.INVALID_ROW
-    if row.selected_usage_type is None:
-        return ApplyOutcome.INVALID_ROW
-    if row.settle_origin not in {"typed", "legacy"}:
-        return ApplyOutcome.INVALID_ROW
-
-    success = row.intent_kind == "settle"
+        return None
+    if body.authorization_id != row.authorization_id:
+        return None
     try:
-        auth = STORE.get_gateway_authorization(row.authorization_id)
-    except _TRANSIENT_STORE_EXCS:
-        if row.settle_origin == "typed":
-            return ApplyOutcome.PARK_TYPED_UNAVAILABLE
-        return ApplyOutcome.ERROR
-    if auth is None:
-        return ApplyOutcome.RESERVATION_MISSING
+        usage_type = UsageType.coerce(row.selected_usage_type)
+    except (ValueError, TypeError):
+        return None
+    return _ParsedFrozenRow(
+        body=body,
+        body_dict=body.model_dump(exclude_none=True),
+        usage_type=usage_type,
+    )
 
-    # Decision 70: a heartbeat snapshot is already the charged winner. Resolve
-    # a late settle/refund intent before any generation indexing. That repair
-    # step uses the late terminal payload and would overwrite the heartbeat
-    # generation even though money is fixed.
-    if auth.settled and auth.finalization_outcome == "reaped_snapshot":
-        return ApplyOutcome.REAPED_SNAPSHOT
 
-    # Do not short-circuit auth.settled here. The claim/finalize layer is the
-    # authority; this pre-read is only for body construction and is TOCTOU-prone.
-    usage_type = UsageType.coerce(row.selected_usage_type)
+def _reconstruct_frozen_settle(
+    auth: GatewayAuthorization,
+    row: SettleOutboxRow,
+    *,
+    parsed: _ParsedFrozenRow | None = None,
+) -> _ReconstructedFrozenSettle | None:
+    """Validate frozen payout/cost fields and rebuild the generation for a row."""
+    if auth.id != row.authorization_id:
+        return None
+    resolved = parsed if parsed is not None else _parse_frozen_settle_row(row)
+    if resolved is None:
+        return None
+    body_dict = dict(resolved.body_dict)
     operator_cost_raw = body_dict.pop(PARTNER_OPERATOR_COST_SETTLE_FIELD, None)
     payout_raw = body_dict.pop(USER_MODEL_PAYOUT_SETTLE_FIELD, None)
     owner_raw = body_dict.pop(USER_MODEL_OWNER_SETTLE_FIELD, None)
@@ -214,6 +267,7 @@ def apply_frozen_settle(row: SettleOutboxRow) -> str:
     custom_payout_raw = body_dict.pop(CUSTOM_MODEL_MARKUP_PAYOUT_SETTLE_FIELD, None)
     custom_owner_raw = body_dict.pop(CUSTOM_MODEL_MARKUP_OWNER_SETTLE_FIELD, None)
     custom_model_raw = body_dict.pop(CUSTOM_MODEL_MARKUP_ID_SETTLE_FIELD, None)
+    success = row.intent_kind == "settle"
     try:
         operator_cost = (
             _operator_cost_microdollars(operator_cost_raw)
@@ -247,9 +301,9 @@ def apply_frozen_settle(row: SettleOutboxRow) -> str:
             _frozen_generation(
                 auth,
                 row,
-                body,
+                resolved.body,
                 body_dict,
-                usage_type,
+                resolved.usage_type,
                 operator_cost_microdollars=operator_cost,
                 app_markup_microdollars=app_markup_microdollars_from_charge(
                     row.actual_cost_micro, auth.app_markup_basis_points
@@ -262,9 +316,102 @@ def apply_frozen_settle(row: SettleOutboxRow) -> str:
             else None
         )
     except (ValueError, TypeError):
+        return None
+    return _ReconstructedFrozenSettle(
+        usage_type=resolved.usage_type,
+        generation=generation,
+        user_model_payout=user_model_payout,
+        app_markup_payout=app_markup_payout,
+        custom_model_markup_payout=custom_model_markup_payout,
+    )
+
+
+def frozen_generation_for_row(
+    auth: GatewayAuthorization,
+    row: SettleOutboxRow,
+) -> Generation | None:
+    """Rebuild and validate the frozen generation for a settle intent row."""
+    if row.intent_kind != "settle":
+        return None
+    rebuilt = _reconstruct_frozen_settle(auth, row)
+    return rebuilt.generation if rebuilt is not None else None
+
+
+def _invalid_or_superseded(row: SettleOutboxRow) -> str:
+    """Before dead-lettering a candidate that failed parsing or frozen-input
+    validation, read the live intent's inputs; if they changed since the
+    advisory candidate was read, treat it as superseded so the drain releases
+    the claim instead of marking a valid replacement dead."""
+    failed = frozen_intent_inputs(row)
+    if row.lease_owner is None:
+        return InvalidRowOutcome(failed)
+    database = getattr(STORE, "_database", None)
+    param_types = getattr(STORE, "_param_types", None)
+    if database is None or param_types is None:
+        return InvalidRowOutcome(failed)
+    try:
+        live = SpannerSettleOutbox(database, param_types).get(
+            row.authorization_id,
+            row.intent_kind,
+        )
+    except _UNCERTAIN_STORE_EXCS:
+        if row.settle_origin == "typed":
+            return ApplyOutcome.PARK_TYPED_UNAVAILABLE
+        return ApplyOutcome.ERROR
+    if (
+        live is not None
+        and live.status == "pending"
+        and frozen_intent_inputs(live) != failed
+    ):
+        return ApplyOutcome.CANDIDATE_SUPERSEDED
+    return InvalidRowOutcome(failed)
+
+
+@frozen_apply
+def apply_frozen_settle(row: SettleOutboxRow) -> str:
+    """Apply one durable outbox row using only its frozen settle inputs.
+
+    SF7: this dormant primitive is intentionally narrower than the HTTP settle
+    handler. It must not import or call pricing, auto-refill, budget alert, or
+    metadata broadcast code. A new typed settlement atomically writes the
+    bounded generation record and ClickHouse delivery intent. Post-commit work
+    is limited to loss-tolerant benchmark delivery; rolling legacy rows still
+    use index_after_commit repair. Increment
+    4's drain interprets the rich §3 outcome and decides row status/alerting.
+    """
+    parsed = _parse_frozen_settle_row(row)
+    if parsed is None:
+        return _invalid_or_superseded(row)
+
+    success = row.intent_kind == "settle"
+    try:
+        auth = STORE.get_gateway_authorization(row.authorization_id)
+    except _UNCERTAIN_STORE_EXCS:
+        if row.settle_origin == "typed":
+            return ApplyOutcome.PARK_TYPED_UNAVAILABLE
+        return ApplyOutcome.ERROR
+    if auth is None:
+        return ApplyOutcome.RESERVATION_MISSING
+
+    # Decision 70: a heartbeat snapshot is already the charged winner. Resolve
+    # a late settle/refund intent before any generation indexing. That repair
+    # step uses the late terminal payload and would overwrite the heartbeat
+    # generation even though money is fixed.
+    if auth.settled and auth.finalization_outcome == "reaped_snapshot":
+        return ApplyOutcome.REAPED_SNAPSHOT
+
+    # Do not short-circuit auth.settled here. The claim/finalize layer is the
+    # authority; this pre-read is only for body construction and is TOCTOU-prone.
+    rebuilt = _reconstruct_frozen_settle(auth, row, parsed=parsed)
+    if rebuilt is None:
         # MF3: deterministic-bad frozen rows dead-letter cleanly. Inline would
         # 500 at request time where the enclave retries; the drain must classify.
-        return ApplyOutcome.INVALID_ROW
+        return _invalid_or_superseded(row)
+    usage_type = rebuilt.usage_type
+    generation = rebuilt.generation
+    user_model_payout = rebuilt.user_model_payout
+    app_markup_payout = rebuilt.app_markup_payout
+    custom_model_markup_payout = rebuilt.custom_model_markup_payout
 
     if row.settle_origin == "typed":
         outcome = _apply_typed(
@@ -559,7 +706,16 @@ def _apply_leased(
             if undecided.frontdoor_recorded:
                 return LeaseRecordedOutcome(ApplyOutcome.PARK_LEASED_UNDECIDED)
             return ApplyOutcome.PARK_LEASED_UNDECIDED
-        return ApplyOutcome.ERROR
+        reconciled = _reconcile_zero_reap_after_leased_race(
+            row,
+            auth,
+            typed_store,
+            success=success,
+            generation=generation,
+            default_outcome=LeasedUndecidedExpiredOutcome(ApplyOutcome.ERROR),
+        )
+        assert reconciled is not None
+        return reconciled
     try:
         result = typed_store.typed_finalize_leased_result(
             auth.id,
@@ -573,14 +729,29 @@ def _apply_leased(
             mark_intent=None,
             outcome=decision.outcome,
         )
-    except _TRANSIENT_STORE_EXCS:
+    except _UNCERTAIN_STORE_EXCS:
         # The store, not the row: parked, as the typed path parks it, with
         # no attempt spent.
         return ApplyOutcome.PARK_TYPED_UNAVAILABLE
+    except ZeroReapAuthorizationSettled as race:
+        if success:
+            return _apply_zero_reap_settle(row, race.authorization, typed_store, generation)
+        return ApplyOutcome.ALREADY_RELEASED_FREE
     if result is None:
-        if not success and decision.charge == 0:
-            return ApplyOutcome.ALREADY_RELEASED_FREE
-        return ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
+        reconciled = _reconcile_zero_reap_after_leased_race(
+            row,
+            auth,
+            typed_store,
+            success=success,
+            generation=generation,
+            default_outcome=(
+                ApplyOutcome.ALREADY_RELEASED_FREE
+                if not success and decision.charge == 0
+                else ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
+            ),
+        )
+        assert reconciled is not None
+        return reconciled
     if decision.success and decision.outcome is None:
         # A settle's own row: a refund's told the settle won is undecided
         # above, and a reap has an outcome. The settle arrived when its
@@ -590,6 +761,99 @@ def _apply_leased(
             settings=settings, arrived_at=row.created_at, closed=decision.closed,
         )
     return ApplyOutcome.SETTLED_NOW
+
+
+def _reconcile_zero_reap_after_leased_race(
+    row: SettleOutboxRow,
+    auth: GatewayAuthorization,
+    typed_store: Any,
+    *,
+    success: bool,
+    generation: Generation | None,
+    default_outcome: str | None,
+) -> str | None:
+    """Reread after a leased finalize lost a race and record zero-reap settle if marked."""
+    try:
+        refreshed = STORE.get_gateway_authorization(auth.id)
+    except _UNCERTAIN_STORE_EXCS:
+        return ApplyOutcome.PARK_TYPED_UNAVAILABLE
+    if refreshed is not None and refreshed.settled and refreshed.zero_reap_at is not None:
+        if success:
+            return _apply_zero_reap_settle(row, refreshed, typed_store, generation)
+        return ApplyOutcome.ALREADY_RELEASED_FREE
+    return default_outcome
+
+
+def _apply_zero_reap_settle(
+    row: SettleOutboxRow,
+    auth: GatewayAuthorization,
+    typed_store: Any,
+    generation: Generation | None,
+) -> str:
+    """Record a delayed settle's zero-cost records on a zero-reaped row."""
+    if auth.finalized_generation_id is not None:
+        return ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
+    if generation is None:
+        return ApplyOutcome.INVALID_ROW
+    record_zero_reap = getattr(typed_store, "typed_record_zero_reap_settle", None)
+    if not callable(record_zero_reap):
+        return ApplyOutcome.PARK_TYPED_UNAVAILABLE
+    current_row = row
+    current_generation = generation
+    recorded: tuple[Any, GatewayAuthorization] | None = None
+    for _ in range(2):
+        mark_intent = current_row.intent_kind if current_row.lease_owner is None else None
+        intent_payload_hash = (
+            current_row.payload_hash if current_row.async_version == 1 else None
+        )
+        expected_lease_owner = current_row.lease_owner
+        expected_intent_inputs = frozen_intent_inputs(current_row)
+        try:
+            recorded = record_zero_reap(
+                auth.id,
+                generation=current_generation,
+                mark_intent=mark_intent,
+                intent_payload_hash=intent_payload_hash,
+                expected_lease_owner=expected_lease_owner,
+                expected_intent_inputs=expected_intent_inputs,
+            )
+            break
+        except ZeroReapIntentSuperseded as exc:
+            refreshed_row = exc.intent
+            refreshed_gen = frozen_generation_for_row(auth, refreshed_row)
+            if refreshed_gen is None:
+                return _invalid_or_superseded(refreshed_row)
+            current_row = (
+                refreshed_row
+                if row.lease_owner is not None
+                else replace(refreshed_row, lease_owner=None, leased_until=None)
+            )
+            current_generation = refreshed_gen
+        except ZeroReapIntentLeaseLost:
+            return ApplyOutcome.PARK_TYPED_UNAVAILABLE
+        except _UNCERTAIN_STORE_EXCS as exc:
+            logger.warning(
+                "zero-reap settle record ambiguous (%s); confirming authorization_id=%s",
+                type(exc).__name__,
+                auth.id,
+            )
+            break
+    else:
+        return ApplyOutcome.PARK_TYPED_UNAVAILABLE
+    if recorded is not None:
+        sink = ZERO_REAP_RECORDED.get()
+        if sink is not None:
+            sink.append(recorded)
+        return ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
+    try:
+        winning = STORE.get_gateway_authorization(auth.id)
+    except _UNCERTAIN_STORE_EXCS:
+        return ApplyOutcome.PARK_TYPED_UNAVAILABLE
+    if winning is not None and winning.settled and (
+        winning.zero_reap_at is None or winning.finalized_generation_id is not None
+    ):
+        return ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
+    return ApplyOutcome.PARK_TYPED_UNAVAILABLE
 
 
 def _apply_typed(
@@ -607,6 +871,10 @@ def _apply_typed(
         # MF4: park typed-origin work until typed storage is available. Returning
         # here is read-only: no legacy reroute, no auth mark, no hold release.
         return ApplyOutcome.PARK_TYPED_UNAVAILABLE
+    if auth.settled and auth.zero_reap_at is not None:
+        if success:
+            return _apply_zero_reap_settle(row, auth, typed_store, generation)
+        return ApplyOutcome.ALREADY_RELEASED_FREE
     if auth.fastpath_envelope is not None:
         return _apply_leased(row, auth, typed_store, success=success, usage_type=usage_type, generation=generation)
     if auth.credit_reservation_id is None:
@@ -652,7 +920,7 @@ def _apply_typed(
             app_markup_payout=app_markup_payout,
             custom_model_markup_payout=custom_model_markup_payout,
         )
-    except _TRANSIENT_STORE_EXCS:
+    except _UNCERTAIN_STORE_EXCS:
         return ApplyOutcome.PARK_TYPED_UNAVAILABLE
     outcome = result.get("outcome")
     if outcome == SettleOutcome.SETTLED:
@@ -673,7 +941,7 @@ def _apply_typed(
     if outcome == SettleOutcome.ALREADY_SETTLED:
         try:
             reservation = typed_store.read_typed_reservation(auth.credit_reservation_id)
-        except _TRANSIENT_STORE_EXCS:
+        except _UNCERTAIN_STORE_EXCS:
             return ApplyOutcome.PARK_TYPED_UNAVAILABLE
         if reservation is None:
             return ApplyOutcome.RESERVATION_MISSING
@@ -687,7 +955,10 @@ def _apply_typed(
         if row.async_version == 1:
             from trusted_router.services.settle_outbox_drain import spanner_settle_outbox
 
-            persisted = spanner_settle_outbox().get(row.authorization_id, row.intent_kind)
+            try:
+                persisted = spanner_settle_outbox().get(row.authorization_id, row.intent_kind)
+            except _UNCERTAIN_STORE_EXCS:
+                return ApplyOutcome.PARK_TYPED_UNAVAILABLE
             if persisted is None:
                 # A direct snapshot-bearing sync fallback owns no durable repair
                 # intent. Its losing input cannot replace the winner's evidence.
@@ -751,7 +1022,7 @@ def _apply_legacy(
         )
     except ValueError:
         return ApplyOutcome.RESERVATION_MISSING
-    except _TRANSIENT_STORE_EXCS:
+    except _UNCERTAIN_STORE_EXCS:
         return ApplyOutcome.ERROR
     if finalized:
         if success and user_model_payout is not None and user_model_payout.amount_microdollars > 0:
