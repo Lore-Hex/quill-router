@@ -2474,7 +2474,11 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "How should we provide an API key?",
-                "Do not include any API key or credential in the application email. After review, TrustedRouter will arrange a separate secure handoff for a dedicated, revocable production key scoped only to inference and model discovery.",
+                "Meet with Provider Operations first. Before approval, use the secure channel we arrange to share a dedicated, revocable key scoped to inference and model discovery. Never include a key in email or a pull request.",
+            ),
+            (
+                "What happens after provider approval?",
+                "Fork Lore-Hex/quill-router and submit one complete PR for your provider only. Pass CI and end-to-end checks. Submit full endpoint attestations and at least two independent frontier model reviews with signed TrustedRouter receipts privately. We verify the evidence before listing.",
             ),
         ),
     ),
