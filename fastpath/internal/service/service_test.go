@@ -3161,6 +3161,9 @@ func TestPartsAuditorEmitsTallyLineOnShutdownOffline(t *testing.T) {
 	t.Cleanup(func() { log.SetOutput(saved) })
 
 	cfg := startConfig(t, false, &stallingRing{})
+	// Unlike the startup stubs, this client takes real sessions over bufconn.
+	// Warm it as in production before StreamingPull can cancel the first sweep.
+	cfg.warm = nil
 	cfg.Region = "us-central1"
 	cfg.SettleTopic, cfg.RecordTopic = "projects/spike/topics/settle-log", "projects/spike/topics/records"
 	cfg.SettleSubscription, cfg.RecordSubscription = "projects/spike/subscriptions/auditor",
