@@ -162,9 +162,29 @@ def test_text_inventory_excludes_image_outputs_and_task_requests() -> None:
         (provider, model) for provider, models in pool.items() for model in models
         if offers_chat(MODELS[model]) and not MODELS[model].hidden_public_metadata
         and MODELS[model].output_modalities == ("text",)
+        and model != "deepseek/deepseek-v4-1-flash-1214"
+        and (model != "deepseek/deepseek-v4.1-flash-1214" or provider in {"deepseek", "cloudflare-workers-ai"})
     }
     assert len(inventory) == len(set(inventory))
     assert throughput_candidates() == inventory[:THROUGHPUT_SWEEP_LIMIT]
+
+
+def test_flash_1214_only_measures_reviewed_hosts(monkeypatch: pytest.MonkeyPatch) -> None:
+    from trusted_router.catalog import MODELS
+
+    model = "deepseek/deepseek-v4.1-flash-1214"
+    dashed = "deepseek/deepseek-v4-1-flash-1214"
+    monkeypatch.setitem(MODELS, model, MODELS["deepseek/deepseek-v4.1-flash-1017"])
+    monkeypatch.setitem(MODELS, dashed, MODELS[model])
+    pool = {p: [model, dashed] for p in ("deepseek", "cloudflare-workers-ai", "new-host", "zro")}
+    monkeypatch.setattr(throughput_module, "rotation_candidates", lambda **_: pool)
+    monkeypatch.setattr(throughput_module, "_used_routes", lambda: {("new-host", model)})
+    expected = {("deepseek", model), ("cloudflare-workers-ai", model)}
+    assert expected <= set(THROUGHPUT_ANCHOR_ROUTES)
+    assert set(throughput_candidates(limit=None)) == expected
+    assert set(throughput_module.throughput_hot_candidates()) == expected
+    del pool["deepseek"]
+    assert throughput_candidates(limit=None) == [("cloudflare-workers-ai", model)]
 
 
 @pytest.mark.parametrize("batch_size", [2, 4])

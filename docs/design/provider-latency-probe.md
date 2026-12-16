@@ -52,7 +52,9 @@ non-synthetic usage evidence (presence, not volume), then one host per remaining
 model. Next, include other eligible hosts for the reviewed comparison and
 anchor models, taking one additional host per model at a time. This includes
 those exact Featherless models for sustained measurements only, without
-changing uptime or pricing probes. Alias utility, newness, provider speed and
+changing uptime or pricing probes. Flash 1214 is a two-host comparison:
+only DeepSeek and Cloudflare Workers AI are eligible for sustained probes.
+Alias utility, newness, provider speed and
 price order the remaining alternatives.
 The last 160 slots rotate through the remaining inventory so low-volume routes
 below the evidence threshold are not permanently omitted. Task and image-output
