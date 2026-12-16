@@ -1789,7 +1789,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ("How do I use TrustedRouter in term-llm?",
              "Add a provider named trustedrouter to ~/.config/term-llm/config.yaml with type "
              "openai_compatible, base_url https://api.trustedrouter.com/v1 and api_key "
-             "${TRUSTEDROUTER_API_KEY}, then run term-llm ask --provider trustedrouter."),
+             "${TRUSTEDROUTER_API_KEY}, then run term-llm ask --provider trustedrouter followed by a prompt."),
             ("How do I pick a TrustedRouter model in term-llm?",
              "Put the model ID after the provider name and a colon, as in "
              "trustedrouter:anthropic/claude-sonnet-5.5 or trustedrouter:trustedrouter/zdr. "

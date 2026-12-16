@@ -53,9 +53,10 @@ const run = await oma.runTeam(team, 'Draft and review a release note for v2.')</
   defaultProvider: 'openai',
   defaultBaseURL: '{{ api_base_url }}',
   defaultApiKey: process.env.TRUSTEDROUTER_API_KEY,
+  defaultModel: 'anthropic/claude-sonnet-5.5',
   egressPolicy: { mode: 'allowlist', allowedOrigins: ['https://api.trustedrouter.com'] },
 })</code></pre>
-<p>The policy covers OMA's own model calls; tools that run shell commands or call other services sit outside it. See OMA's <a href="https://github.com/open-multi-agent/open-multi-agent/blob/main/docs/egress-policy.md">egress policy docs</a>.</p>
+<p>Keep <code>defaultModel</code> set: without it, OMA falls back to its own built-in default model rather than one you chose. The policy covers OMA's own model calls; tools that run shell commands or call other services sit outside it. See OMA's <a href="https://github.com/open-multi-agent/open-multi-agent/blob/main/docs/egress-policy.md">egress policy docs</a>.</p>
 </section>
 <section class="content-section" id="troubleshooting"><h2>Troubleshooting</h2>
 <ul>

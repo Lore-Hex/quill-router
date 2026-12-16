@@ -21,7 +21,7 @@ providers:
     model: anthropic/claude-sonnet-5.5
     fast_model: google/gemini-3.1-flash-lite</code></pre>
 <p>term-llm appends <code>/chat/completions</code> to <code>base_url</code>. The key stays in the environment, not the file. If you leave out <code>api_key</code>, term-llm reads <code>TRUSTEDROUTER_API_KEY</code> by itself, because the provider is named <code>trustedrouter</code>. Leave out <code>default_provider</code> to keep your current default and pick TrustedRouter per command.</p>
-<p>Set <code>fast_model</code>: term-llm uses it for small tasks such as titles. Without it, a provider with a custom <code>base_url</code> borrows the default provider's fast model.</p>
+<p>Set <code>fast_model</code>: term-llm uses it for small tasks such as titles. A provider with a custom <code>base_url</code> has no built-in fast model, so without this line term-llm borrows the default provider's, and when TrustedRouter is the default there is none to borrow.</p>
 </section>
 <section class="content-section" id="call"><h2>Run a command</h2>
 <pre data-example="shell"><code>term-llm models --provider trustedrouter
