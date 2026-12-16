@@ -90,6 +90,7 @@ def test_venice_discovery_respects_retirement_and_preserves_replacement(
     ("qwen-4-35b-a3b", ("qwen/qwen4-35b-a3b", "qwen/qwen-4-35b-a3b")),
     ("venice-uncensored-role-play", ("dphnai/24b-3.2-rp-k2-final",)),
     ("obliteratus-kimi-k3-1-pro", ("obliteratus/kimi-k3.1-pro-obliterated",)),
+    ("olafangensan-glm-4.7-flash-heretic", ("olafangensan/glm-4.7-flash-heretic",)),
 ])
 def test_venice_refresh_preserves_public_ids_and_prices(monkeypatch, native, public_ids) -> None:
     monkeypatch.setenv("VENICE_API_KEY", "test-only")

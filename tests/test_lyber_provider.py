@@ -45,6 +45,15 @@ def test_unknown_billing_contract_is_not_published(field, value):
         lyber.normalize_rows([row])
 
 
+def test_hosted_meter_rename_is_not_valid_for_self_hosted():
+    row = model()
+    row["billing"]["billing_policy"] = "lyber-hosted-usage-v1"
+    assert lyber.normalize_rows([row]) == lyber.normalize_rows([model()])
+    row["lyber"]["offering"] = "self_hosted"
+    with pytest.raises(ValueError, match="unrecognized billing contract"):
+        lyber.normalize_rows([row])
+
+
 def test_absent_cache_rate_does_not_invent_a_discount():
     row = model()
     del row["billing"]["cached_input_micro_usdc_per_million_tokens"]
