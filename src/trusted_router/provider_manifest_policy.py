@@ -86,7 +86,6 @@ EXPIRING_PROVIDER_MANIFEST_SLUGS = frozenset(
 ROW_ONLY_PRICE_DEADLINES = {
     "deepinfra": frozenset(DEEPINFRA_DECISIONS),
     "siliconflow": frozenset({KEV_DECISION}),
-    "bfl": frozenset({"black-forest-labs/flux-3-1-image"}),
     "deepseek": frozenset({DEEPSEEK_FLASH_1214}),
 }
 PROVIDER_MANIFEST_MAX_AGE_DAYS = 14

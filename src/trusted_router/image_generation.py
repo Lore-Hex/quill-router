@@ -121,7 +121,7 @@ FIXED_IMAGE_PRICES_MICRODOLLARS: Final[dict[str, dict[str, int]]] = {
     "black-forest-labs/flux-2-flex": {"1k": 50_000},
     "black-forest-labs/flux-3-image-klein": {"1k": 9_000},
     "black-forest-labs/flux-3-image": {"1k": 48_000},
-    "black-forest-labs/flux-3-1-image": {"1k": 15_000},
+    "black-forest-labs/flux-3-1-image": {"1k": 30_000},
     "black-forest-labs/flux.1-schnell": {"1k": 1_364},
     "decart/lucy-image-2": {"480p": 10_000, "720p": 20_000},
     "krea/krea-2-medium": {"1k": 30_000},

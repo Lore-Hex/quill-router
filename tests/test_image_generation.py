@@ -323,7 +323,7 @@ def test_gateway_authorizes_and_settles_only_image_models(
     ("black-forest-labs/flux-2-klein-4b", "bfl", 14_770),
     ("black-forest-labs/flux-3-image-klein", "bfl", 9_495),
     ("black-forest-labs/flux-3-image", "bfl", 50_640),
-    ("black-forest-labs/flux-3-1-image", "bfl", 15_825),
+    ("black-forest-labs/flux-3-1-image", "bfl", 31_650),
     ("krea/krea-2-medium", "krea", 31_650),
 ])
 def test_fixed_price_image_hold_settles_exactly_once(
