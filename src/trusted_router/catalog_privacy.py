@@ -38,6 +38,7 @@ from trusted_router.provider_contracts import (
     MAPLE_ERGO_MODEL_ID,
     MAPLE_INKLING_MODEL_ID,
     MAPLE_MODEL_ID,
+    MAPLE_UNCENSORED_1214_MODEL_ID,
     maple_gateway_regions,
     maple_managed_endpoint,
 )
@@ -91,6 +92,16 @@ def _model_provider_privacy_override(
     if provider_slug == "maple":
         if model_id != MAPLE_MODEL_ID and not maple_gateway_regions(model_id):
             return _unqualified_maple_privacy()
+        if model_id == MAPLE_UNCENSORED_1214_MODEL_ID:
+            return ModelProviderPrivacyOverride(
+                privacy_tier=PRIVACY_TIER_CONFIDENTIAL,
+                stores_content=False, provider_zero_data_retention=True,
+                provider_confidential_compute=True, provider_e2ee=True,
+                provider_policy="Managed text uses encrypted Maple Transport V2. The verified Maple front "
+                "pins the dedicated i04 worker for Ben Carman's uncensored 1214 checkpoint. "
+                "No prompt or output retention, plaintext fallback or substitution of the stock model.",
+                provider_policy_url="https://github.com/Lore-Hex/quill-cloud-proxy/pull/1236",
+            )
         if model_id == MAPLE_INKLING_MODEL_ID:
             return ModelProviderPrivacyOverride(
                 privacy_tier=PRIVACY_TIER_CONFIDENTIAL,

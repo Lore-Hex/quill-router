@@ -17,6 +17,8 @@ from trusted_router.provider_contracts import (
     MAPLE_INKLING_NATIVE_ID,
     MAPLE_MODEL_ID,
     MAPLE_NATIVE_ID,
+    MAPLE_UNCENSORED_1214_MODEL_ID,
+    MAPLE_UNCENSORED_1214_NATIVE_ID,
     provider_model_available_from_gateway_region,
     qualified_gateway_origin_names,
 )
@@ -74,6 +76,7 @@ def test_control_plane_alias_does_not_admit_unqualified_fleet(monkeypatch, regio
     monkeypatch.setattr(provider_contracts, "MAPLE_ERGO_GATEWAY_REGIONS", qualified)
     monkeypatch.setattr(provider_contracts, "BEDROCK_RUNTIME_GATEWAY_REGIONS", qualified)
     monkeypatch.setattr(provider_contracts, "MAPLE_INKLING_GATEWAY_REGIONS", qualified)
+    monkeypatch.setattr(provider_contracts, "MAPLE_UNCENSORED_1214_GATEWAY_REGIONS", qualified)
     monkeypatch.delenv("TR_SERVING_REGION", raising=False)
     monkeypatch.setenv("TR_PRIMARY_REGION", region)
     monkeypatch.setenv("TR_ENVIRONMENT", "production")
@@ -133,6 +136,7 @@ def test_maple_checkpoint_names_its_weights_author_not_host():
 @pytest.mark.parametrize("privacy", ["confidential", "trusted"])
 @pytest.mark.parametrize("model,native", [
     (MAPLE_MODEL_ID, MAPLE_NATIVE_ID), ("amazon/ergo", "ergo"), (MAPLE_INKLING_MODEL_ID, MAPLE_INKLING_NATIVE_ID),
+    (MAPLE_UNCENSORED_1214_MODEL_ID, MAPLE_UNCENSORED_1214_NATIVE_ID),
 ])
 def test_maple_authorization_does_not_infer_the_gateways_origin(
     monkeypatch, tmp_path, origin, admitted, privacy, model, native,
@@ -164,7 +168,7 @@ def test_maple_authorization_does_not_infer_the_gateways_origin(
     resolved = resolve_candidates(
         plan, request, region="us-central1", at=datetime(2026, 10, 29, tzinfo=UTC),
     )
-    if model in {"amazon/ergo", MAPLE_INKLING_MODEL_ID}:
+    if model in {"amazon/ergo", MAPLE_INKLING_MODEL_ID, MAPLE_UNCENSORED_1214_MODEL_ID}:
         admitted = origin in {"us-central1", "us-east4", "europe-west4", "us-west1"}
     assert bool(resolved.candidates) is admitted
     if admitted:
@@ -317,3 +321,27 @@ def test_inkling_privacy_and_snapshot_require_exact_qualified_worker(monkeypatch
     assert endpoint_confidential_compute(endpoint) is admitted
     assert endpoint_zero_data_retention(endpoint) is admitted
     assert _gateway_regions(endpoint).only == (("us-central1",) if admitted else ())
+
+@pytest.mark.parametrize("provider,model,native,usage,allowed", [
+    ("tinfoil", "deepseek", "deepseek-v4-1-flash-1214", "Credits", True),
+    ("tinfoil", "deepseek", "deepseek-v4-1-flash-1214", "BYOK", True),
+    ("tinfoil", "deepseek", "deepseek-v4-1-flash", "Credits", False),
+    ("maple", "benthecarman", "deepseek-v4-1-flash-1214-uncensored", "Credits", True),
+    ("maple", "benthecarman", "deepseek-v4-1-flash-1214-uncensored", "BYOK", False),
+    ("maple", "benthecarman", "deepseek-v4-1-flash-1214", "Credits", False),
+    ("maple", "benthecarman", MAPLE_NATIVE_ID, "Credits", False),
+])
+@pytest.mark.parametrize("region", ["us-central1", "us-west1", "eu-west-1", "uaenorth", "unknown"])
+def test_flash_1214_scoped_to_reviewed_identity_and_fleet(monkeypatch, provider, model, native, usage, allowed, region):
+    from trusted_router.catalog_privacy import endpoint_confidential_compute, endpoint_e2ee
+
+    monkeypatch.setenv("TR_SERVING_REGION", region)
+    model_id = f"{model}/deepseek-v4.1-flash-1214" + ("-uncensored" if provider == "maple" else "")
+    endpoint = replace(next(iter(MODEL_ENDPOINTS.values())), provider=provider, model_id=model_id,
+                       upstream_id=native, usage_type=usage)
+    endpoints = {endpoint.id: endpoint}
+    apply_gateway_admission_holds({}, endpoints)
+    assert bool(endpoints) is (allowed and region in {"us-central1", "us-west1"})
+    if endpoints:
+        assert endpoint_confidential_compute(endpoint) and endpoint_e2ee(endpoint)
+        assert set(_gateway_regions(endpoint).only) == {"us-central1", "us-east4", "europe-west4", "us-west1"}

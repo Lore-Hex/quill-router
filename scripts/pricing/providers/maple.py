@@ -23,6 +23,8 @@ from trusted_router.provider_contracts import (
     MAPLE_INKLING_NATIVE_ID,
     MAPLE_MODEL_ID,
     MAPLE_NATIVE_ID,
+    MAPLE_UNCENSORED_1214_MODEL_ID,
+    MAPLE_UNCENSORED_1214_NATIVE_ID,
     maple_gateway_regions,
     maple_managed_endpoint,
 )
@@ -52,6 +54,7 @@ _CHAT_MODELS = {
     "kimi-k3-1-pro": ("moonshotai/kimi-k3.1-pro", "Kimi K3.1 Pro"),
     "deepseek-v4-1-flash": ("deepseek/deepseek-v4.1-flash", "DeepSeek V4.1 Flash"),
     "deepseek-v4-1-flash-1214": ("deepseek/deepseek-v4.1-flash-1214", "DeepSeek V4.1 Flash 1214"),
+    MAPLE_UNCENSORED_1214_NATIVE_ID: (MAPLE_UNCENSORED_1214_MODEL_ID, "DeepSeek V4.1 Flash 1214 Uncensored"),
     "gpt-oss-120b": ("openai/gpt-oss-120b", "OpenAI GPT-OSS 120B"),
     "gemma4-31b": ("google/gemma-4-31b-it", "Gemma 4 31B"),
     "llama3-3-70b": ("meta-llama/llama-3.3-70b-instruct", "Llama 3.3 70B"),

@@ -32,6 +32,7 @@ from scripts.pricing.catalog_pages import lists_endpoint
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import mapped_or_canonical_model_id, remember_upstream_id
 from scripts.pricing.tinfoil_audio import VOXTRAL_HOLD, VOXTRAL_ID, token_prices
+from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214, TINFOIL_FLASH_1214_NATIVE
 from trusted_router.provider_lifecycle import provider_model_retired
 
 SLUG = "tinfoil"
@@ -77,6 +78,7 @@ _NATIVE_TO_OR_ID = {
     "glm-5-3-flash": "z-ai/glm-5.3-flash",
     "deepseek-v4-flash": "deepseek/deepseek-v4-flash",
     "deepseek-v4-1-flash": "deepseek/deepseek-v4.1-flash",
+    TINFOIL_FLASH_1214_NATIVE: DEEPSEEK_FLASH_1214,
     "deepseek-v4-pro": "deepseek/deepseek-v4-pro",
     "gemma4-31b": "google/gemma-4-31b-it",
     "qwen3-vl-30b": "qwen/qwen3-vl-30b-a3b-instruct",
@@ -297,6 +299,12 @@ def fetch() -> ProviderPricingResult:
         if or_id is None:
             notes.append(f"unmapped native id: {native_id}")
             continue
+        if or_id == DEEPSEEK_FLASH_1214 and (
+            native_id != TINFOIL_FLASH_1214_NATIVE
+            or row.get("hugging_face_id") != "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+        ):
+            notes.append("held Tinfoil Flash 1214: unconfirmed checkpoint")
+            continue
         remember_upstream_id(UPSTREAM_ID_MAP, or_id, native_id)
         if provider_model_retired(SLUG, or_id, native_id):
             continue
@@ -442,6 +450,8 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
     holds = {} if _DEEPSEEK_1017_ID in _DISCOVERED_MANIFEST_ROWS else {
         _DEEPSEEK_1017_ID: "upstream-revision-unconfirmed",
     }
+    if DEEPSEEK_FLASH_1214 not in _DISCOVERED_MANIFEST_ROWS:
+        holds[DEEPSEEK_FLASH_1214] = "upstream-revision-unconfirmed"
     # A mass-prune guard may keep previously healthy rows, but it must not
     # reactivate an explicit media route with an unbillable tariff.
     voxtral = _NATIVE_TO_OR_ID[VOXTRAL_ID]

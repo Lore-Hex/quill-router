@@ -100,8 +100,8 @@ FROZEN_GATEWAY = _load_frozen()
 
 # Independent reference: the measured gateway's table, verbatim, not the
 # control-plane implementation. A catalog refresh may not extend this ceiling.
-_GATEWAY_TABLE = (FROZEN.parent / "confidential_routes_05833d33.go.txt").read_bytes()
-assert hashlib.sha256(_GATEWAY_TABLE).hexdigest() == "bdb3392de0ba06f55030f945c0e0f6580da848ec8d5963e2d1595a192a28879b"
+_GATEWAY_TABLE = (FROZEN.parent / "confidential_routes_8101b022.go.txt").read_bytes()
+assert hashlib.sha256(_GATEWAY_TABLE).hexdigest() == "2eb4515fbfc23091c36c115949a1f19c61d0400a9090fa9f657678b8da98d60e"
 _PRIVATE_IDENTITIES = {
     (provider, model, upstream, usage)
     for provider, model, upstream, byok in re.findall(
@@ -412,9 +412,9 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
 
             def reference_available(provider: str, model: str, region: str) -> bool:
                 if provider == "maple":
-                    if model in {"amazon/ergo", "benthecarman/inkling-2-small-uncensored"}:
-                        # These dedicated workers have GCP-only contracts
-                        # (#3101, #3176); neither inherits DeepSeek's fleets.
+                    if model in {"amazon/ergo", "benthecarman/inkling-2-small-uncensored",
+                                 "benthecarman/deepseek-v4.1-flash-1214-uncensored"}:
+                        # Dedicated GCP-only workers never inherit the 1017 fleets.
                         return body.region in {"us-central1", "us-east4", "us-west1", "europe-west4"}
                     return model == "dealignai/deepseek-v4.1-flash-1017-uncensored" and body.region in {
                         "us-central1", "us-east4", "us-west1", "europe-west4",

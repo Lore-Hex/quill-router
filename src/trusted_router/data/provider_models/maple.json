@@ -357,11 +357,35 @@
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 800000,
       "cached_input_token_price_per_m": 7000
+    },
+    {
+      "display_name": "DeepSeek V4.1 Flash 1214 Uncensored",
+      "title": "deepseek-v4-1-flash-1214-uncensored",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "benthecarman/deepseek-v4.1-flash-1214-uncensored",
+      "upstream_id": "deepseek-v4-1-flash-1214-uncensored",
+      "context_length": 1048576,
+      "supports_tools": false,
+      "supports_reasoning": false,
+      "routable": true,
+      "input_token_price_per_m": 300000,
+      "output_token_price_per_m": 1600000,
+      "cached_input_token_price_per_m": 14000
     }
   ],
   "source": "https://maple.ai/docs/proxy/models",
   "pricing_source": "https://maple.ai/pricing",
-  "generated_at": "2026-12-16T20:12:00Z",
+  "generated_at": "2026-12-16T21:39:56Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 14
+  "model_count": 15
 }

@@ -425,6 +425,29 @@ def test_reviewed_pricing_section_is_the_live_text_and_states_the_unit():
     assert {"Inkling 2 Small", "OpenAI GPT-OSS Safeguard 120B API only"} <= names
 
 
+def test_flash_1214_uncensored_has_its_own_tariff_and_text_only_transport(monkeypatch, tmp_path):
+    pages = live_maple_pages()
+    price = ('<tr><th scope="row">DeepSeek V4.1 Flash 1214 Uncensored</th>'
+             '<td>$0.30</td><td>$0.014</td><td>$1.60</td></tr>')
+    model = ('<tr><td>DeepSeek V4.1 Flash 1214 Uncensored<br/>'
+             '<code>deepseek-v4-1-flash-1214-uncensored</code></td>'
+             '<td>1,048,576</td><td>Yes</td><td>Yes</td><td>Yes</td></tr>')
+    for url, row in [(maple.PRICING_URL, price), (maple.MODEL_DOCS_URL, model)]:
+        pages[url] = pages[url].replace("<tbody>", "<tbody>" + row, 1)
+    monkeypatch.setattr(maple, "MANIFEST_PATH", tmp_path / "maple.json")
+    monkeypatch.setattr(maple, "_DISCOVERED", {})
+    monkeypatch.setattr(maple, "fetch_html", pages.__getitem__)
+    result = maple.fetch()
+    key = "benthecarman/deepseek-v4.1-flash-1214-uncensored"
+    assert result.prices[key] == ModelPrice(300_000, 1_600_000, prompt_cached_micro_per_m=14_000)
+    assert result.prices[key] != result.prices[maple.MODEL_ID]
+    maple.write_provider_manifest(result)
+    variant = next(row for row in json.loads(maple.MANIFEST_PATH.read_text())["models"] if row["id"] == key)
+    assert variant["upstream_id"] == "deepseek-v4-1-flash-1214-uncensored"
+    assert variant["routable"] and variant["input_modalities"] == ["text"]
+    assert not variant["supports_tools"] and not variant["supports_reasoning"]
+
+
 def test_flash_1214_replaces_ergo_in_inventory_not_in_serving(monkeypatch, tmp_path):
     from trusted_router.unserved_route_hold_plan import lift_expired_unserved_holds
 
@@ -649,6 +672,7 @@ def test_expanded_discovery_does_not_reuse_state_after_a_price_failure(monkeypat
     (maple.MODEL_ID, maple.NATIVE_ID, (685_750, 137_150, 1_529_750)),
     ("amazon/ergo", "ergo", (1_055_000, 105_500, 3_165_000)),
     (maple.MAPLE_INKLING_MODEL_ID, maple.MAPLE_INKLING_NATIVE_ID, (474_750, 52_750, 1_582_500)),
+    (maple.MAPLE_UNCENSORED_1214_MODEL_ID, maple.MAPLE_UNCENSORED_1214_NATIVE_ID, (316_500, 14_770, 1_688_000)),
 ])
 def test_published_maple_route_uses_standard_retail_markup_without_request_minimum(
     monkeypatch, tmp_path, uncached, cached, output, model, native, tariff,
@@ -658,10 +682,11 @@ def test_published_maple_route_uses_standard_retail_markup_without_request_minim
 
     # The committed tariff of each published Maple route, whether or not the
     # hourly refresh holds one this hour because Maple refuses it.
-    for published in (maple.MODEL_ID, "amazon/ergo", maple.MAPLE_INKLING_MODEL_ID):
+    expected_models = {maple.MODEL_ID, "amazon/ergo", maple.MAPLE_INKLING_MODEL_ID, maple.MAPLE_UNCENSORED_1214_MODEL_ID}
+    for published in sorted(expected_models):
         serve_committed_route(monkeypatch, tmp_path / published.replace("/", "_"), f"{published}@maple/prepaid")
     maple_rows = [row for row in MODEL_ENDPOINTS.values() if row.provider == "maple"]
-    assert {row.model_id for row in maple_rows} == {maple.MODEL_ID, "amazon/ergo", maple.MAPLE_INKLING_MODEL_ID}
+    assert {row.model_id for row in maple_rows} == expected_models
     endpoint, = [row for row in maple_rows if row.model_id == model]
     assert endpoint.upstream_id == native and endpoint.usage_type == "Credits"
     expected = sum(int((Decimal(count) * Decimal(rate) / 1_000_000).quantize(Decimal(1), rounding=ROUND_HALF_UP))
