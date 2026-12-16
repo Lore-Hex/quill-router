@@ -25,8 +25,9 @@ type ShardKey struct {
 // for another lease: one ask outstanding per shard, and none sooner than
 // Cooldown after the last. Its size is what the shard charged over the last
 // Horizon, plus what its leases' open holds hold and buffer, plus twice the
-// need of a request no lease took, between Min and Max. A lease that has admitted nothing for IdleAfter, or is MaxLife old,
-// admits nothing more (Close).
+// need of a request no lease took, between Min and Max. A lease that has
+// admitted nothing for IdleAfter, or is MaxLife old, admits nothing more
+// (Close).
 type TopUps struct {
 	LowWater  int64
 	Cooldown  time.Duration

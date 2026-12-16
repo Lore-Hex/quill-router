@@ -221,10 +221,10 @@ reconciler rather than at workspaces, the enabler raises
     alone by identity bypass, §8.2).
   - **It must not throttle honest traffic.** A lease's allocation is a
     top-up of at most `TopUps.Max`, $10 (`service.go:156`), sized to about
-    a minute of spend (`Horizon`) and, when a request found no lease to take
-    it, twice that request's hold, so that a conversation's next, slightly
-    larger request fits too. A shard keeps several while holds are open, so
-    honest exposure is about a minute of a workspace's spend.
+    a minute of spend (`Horizon`), plus what its shard's open holds hold and
+    buffer, plus twice the need of a request that found no lease to take it.
+    A shard keeps several while holds are open, so honest exposure is about
+    a minute of a workspace's spend.
     PR 1's precondition reads each pilot workspace's `LeaseReserved` with
     `fastpathctl status` (by its keys) at its busiest hour: if any is above
     a quarter of $1,000, the allowance is set to four times the highest
@@ -286,8 +286,18 @@ reconciler rather than at workspaces, the enabler raises
     only once it stops admitting (ten minutes idle, an hour old, or its
     workspace off), not as its holds settle, so the headroom may not be
     back within the enclave's retries. For a small spender the leases hold
-    about one request's hold, so this is the last request or two before
-    its credit runs out.
+    about two requests' holds, so this is the last few requests before its
+    credit runs out.
+  - **Amended 2026-12-16: twice the refused request's need, not once.** A
+    lease of exactly one request's need took none of a conversation's
+    requests, each a little larger than the one before: every turn was
+    refused, was sent to Python and asked for one more lease, until the
+    floor refused it. A workspace with $3.50 and turns of $0.50 came to
+    three unused leases, $1.50, and $2.00 outside them; now it has one of
+    $1.00, which its next turns use, and $2.50 outside. A single request
+    with none after it leaves twice what it did in its lease, until the
+    lease has been idle ten minutes. Either way the floor is what a grant
+    leaves the workspace's synchronous requests.
   - **Amended 2026-11-21: under the floor the answer is the 402.** The
     floor is also what gives a stale lease time to close before a balance
     runs out: no lease is topped up once the headroom is under the floor
