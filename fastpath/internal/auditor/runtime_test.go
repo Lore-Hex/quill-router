@@ -9164,12 +9164,32 @@ func TestRuntimeDrainStopsAtAnInvalidReapRow(t *testing.T) {
 	t1 := start.Add(2 * time.Minute)
 	late := deadline.Add(10 * time.Minute)
 	var alerts, logged []string
-	newSetup := func(holds []store.HoldRow, rows []store.DrainRow) (*Runtime, *held, *captureReapStore, *fakeRecords) {
-		ms := newMemStore()
+	// load has rt hold the lease at r as ms stores it, its drain log read up to t0.
+	load := func(rt *Runtime, ms *memStore, r store.LeaseRef) *held {
+		ld, err := ms.Load(context.Background(), r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l, err := Load(r, ld, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := &held{id: r.LeaseID, ref: r, lease: l, cursor: t0}
+		rt.leases[r.LeaseID] = h
+		return h
+	}
+	addLease := func(ms *memStore, r store.LeaseRef, holds []store.HoldRow) {
 		ms.addLease(store.Lease{
-			Ref: ref, State: "draining", Granted: 1000, Allocation: 1000, CommitVersion: 3, AppliedSeq: 2,
+			Ref: r, State: "draining", Granted: 1000, Allocation: 1000, CommitVersion: 3, AppliedSeq: 2,
 			FenceTime: spanner.NullTime{Time: fence, Valid: true}, BoundarySeq: spanner.NullInt64{Int64: 2, Valid: true},
 		})
+		for _, h := range holds {
+			ms.leases[r].holds[h.AuthorizationID] = h
+		}
+	}
+	newSetup := func(holds []store.HoldRow, rows []store.DrainRow) (*Runtime, *memStore, *held, *captureReapStore, *fakeRecords) {
+		ms := newMemStore()
+		addLease(ms, ref, holds)
 		ms.onReadDrain = func(context.Context, store.LeaseRef, time.Time) ([]store.DrainRow, time.Time, error, bool) {
 			return rows, t1, nil, true
 		}
@@ -9185,22 +9205,15 @@ func TestRuntimeDrainStopsAtAnInvalidReapRow(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ld := loaded("draining")
-		ld.Lease.AppliedSeq = 2
-		ld.Lease.BoundarySeq = spanner.NullInt64{Int64: 2, Valid: true}
-		ld.Holds = holds
-		l, err := Load(ref, ld, 2*time.Second)
-		if err != nil {
-			t.Fatal(err)
-		}
-		h := &held{id: ref.LeaseID, ref: ref, lease: l, cursor: t0}
-		return rt, h, cs, recs
+		return rt, ms, load(rt, ms, ref), cs, recs
 	}
 
 	validSettle := store.DrainRow{AuthorizationID: "s1", RecordID: "ds1", Kind: "settle", Charge: 5, Estimate: 10,
 		Digest: sum("s1"), Money: []byte(`{}`), Cause: "past_cutoff"}
 	listedHold := store.HoldRow{AuthorizationID: "z1", Estimate: 100, Deadline: deadline, Listed: true}
 	unlistedHold := store.HoldRow{AuthorizationID: "z1", Estimate: 100, Deadline: deadline, Listed: false}
+	validZero := store.DrainRow{AuthorizationID: "z1", RecordID: "reap-z1", Kind: "reap", Estimate: 100, Digest: sum("z"),
+		Money: encoded(reapMoney{Estimate: 100}), Cause: "reap", SnapshotOwnerSeq: spanner.NullInt64{Int64: 0, Valid: true}}
 
 	for _, tc := range []struct {
 		name  string
@@ -9210,13 +9223,14 @@ func TestRuntimeDrainStopsAtAnInvalidReapRow(t *testing.T) {
 		{"null_seq", []store.HoldRow{listedHold}, store.DrainRow{AuthorizationID: "z1", RecordID: "reap-z1", Kind: "reap", Estimate: 100, Digest: sum("z"), Money: encoded(reapMoney{Estimate: 100}), Cause: "reap"}},
 		{"neg_seq", []store.HoldRow{listedHold}, store.DrainRow{AuthorizationID: "z1", RecordID: "reap-z1", Kind: "reap", Estimate: 100, Digest: sum("z"), Money: encoded(reapMoney{Estimate: 100}), Cause: "reap", SnapshotOwnerSeq: spanner.NullInt64{Int64: -1, Valid: true}}},
 		{"door_raise", []store.HoldRow{listedHold}, store.DrainRow{AuthorizationID: "z1", RecordID: "reap-z1", Kind: "reap", Estimate: 100, DoorRaise: 1, Digest: sum("z"), Money: encoded(reapMoney{Estimate: 100}), Cause: "reap", SnapshotOwnerSeq: spanner.NullInt64{Int64: 0, Valid: true}}},
-		{"missing_hold", nil, store.DrainRow{AuthorizationID: "z1", RecordID: "reap-z1", Kind: "reap", Estimate: 100, Digest: sum("z"), Money: encoded(reapMoney{Estimate: 100}), Cause: "reap", SnapshotOwnerSeq: spanner.NullInt64{Int64: 0, Valid: true}}},
-		{"unlisted_hold", []store.HoldRow{unlistedHold}, store.DrainRow{AuthorizationID: "z1", RecordID: "reap-z1", Kind: "reap", Estimate: 100, Digest: sum("z"), Money: encoded(reapMoney{Estimate: 100}), Cause: "reap", SnapshotOwnerSeq: spanner.NullInt64{Int64: 0, Valid: true}}},
+		{"missing_hold", nil, validZero},
+		{"unlisted_hold", []store.HoldRow{unlistedHold}, validZero},
 	} {
 		later := validSettle
 		later.AuthorizationID, later.RecordID = "z1", "ds2"
 		alerts, logged = nil, nil
-		rt, h, cs, recs := newSetup(tc.holds, []store.DrainRow{validSettle, tc.row, later})
+		rows := []store.DrainRow{validSettle, tc.row, later}
+		rt, ms, h, cs, recs := newSetup(tc.holds, rows)
 		for range 2 {
 			rt.drain(context.Background(), h, late)
 		}
@@ -9234,19 +9248,46 @@ func TestRuntimeDrainStopsAtAnInvalidReapRow(t *testing.T) {
 			"auditor: the drain of lease "+ref.LeaseID+" stops at a row it cannot apply: auditor: ") {
 			t.Errorf("%s: logged %q", tc.name, logged)
 		}
+
+		// The settle is committed, the row and its hold are put right, and the
+		// lease is loaded again: the settle is not booked twice, and of z1's two
+		// terminals the first wins.
+		round(rt)
+		rows[1], ms.leases[ref].holds["z1"] = validZero, listedHold
+		rt.drain(context.Background(), load(rt, ms, ref), late)
+		round(rt)
+		_, packs, _, _ := ms.snapshot(ref)
+		var won []string
+		for _, p := range packs {
+			for _, w := range p.Winners {
+				won = append(won, w.RecordID)
+			}
+		}
+		if want := []string{"ds1", "reap-z1"}; !slices.Equal(won, want) {
+			t.Errorf("%s: put right, the lease's winners are %q, want %q", tc.name, won, want)
+		}
+	}
+
+	// Two leases that stop together are each told.
+	alerts, logged = nil, nil
+	rt, ms, h, _, _ := newSetup(nil, []store.DrainRow{validZero})
+	other := store.LeaseRef{Workspace: ref.Workspace, LeaseID: "lease-2"}
+	addLease(ms, other, nil)
+	rt.drain(context.Background(), h, late)
+	rt.drain(context.Background(), load(rt, ms, other), late)
+	if len(alerts) != 2 || len(logged) != 2 || !strings.Contains(logged[1], other.LeaseID) {
+		t.Errorf("two leases stopped: alerts %q, logged %q", alerts, logged)
 	}
 
 	// Control 1: valid zero reap keeps lease, advances cursor, records winner.
-	validZero := store.DrainRow{AuthorizationID: "z1", RecordID: "reap-z1", Kind: "reap", Estimate: 100, Digest: sum("z"),
-		Money: encoded(reapMoney{Estimate: 100}), Cause: "reap", SnapshotOwnerSeq: spanner.NullInt64{Int64: 0, Valid: true}}
-	rt, h, _, _ := newSetup([]store.HoldRow{listedHold}, []store.DrainRow{validZero})
+	rt, _, h, _, _ = newSetup([]store.HoldRow{listedHold}, []store.DrainRow{validZero})
 	rt.drain(context.Background(), h, late)
 	if h.lease == nil || !h.cursor.Equal(t1) || len(h.lease.Request().Winners) != 1 {
 		t.Fatalf("control valid zero reap: lease=%v cursor=%v winners=%d", h.lease != nil, h.cursor, len(h.lease.Request().Winners))
 	}
 
 	// Control 2: ErrPackFull pauses drain without dropping lease.
-	rt2, h2, _, _ := newSetup([]store.HoldRow{listedHold}, []store.DrainRow{validSettle, validZero})
+	rt2, _, h2, _, _ := newSetup([]store.HoldRow{listedHold}, []store.DrainRow{validSettle, validZero})
 	_ = h2.lease.setMaxCommitBytes(1)
 	rt2.drain(context.Background(), h2, late)
 	if h2.lease == nil || !h2.drainPaused || !h2.cursor.Equal(t0) {

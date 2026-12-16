@@ -8,12 +8,19 @@ package owner
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 )
@@ -778,4 +785,1070 @@ func TestRecordCeilingOffWritesTheRecordsOfPR1(t *testing.T) {
 	if bytes.Equal(run(true, 800), pr1) {
 		t.Fatal("RecordCeiling on with a ceiling of 800 wrote the records of a stream without one")
 	}
+}
+
+type ownerBaseline struct {
+	Version int                    `json:"version"`
+	Source  string                 `json:"source"`
+	Cases   map[string]baselineRun `json:"cases"`
+}
+
+type baselineRun struct {
+	ReapLog     []string          `json:"reap_log"`
+	FullRecords []string          `json:"full_records"`
+	HandoffLog  []string          `json:"handoff_log"`
+	Deadlines   map[string]string `json:"deadlines"`
+	Outcomes    map[string]string `json:"outcomes"`
+}
+
+func holdPair(l *Lease, auth string) (*record.Counts, string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	h := l.holds[auth]
+	if h == nil {
+		return nil, ""
+	}
+	return h.counts.Clone(), h.endpoint
+}
+
+func checkPair(t *testing.T, label string, gotC *record.Counts, gotE string, wantC *record.Counts, wantE string) {
+	t.Helper()
+	if (gotC == nil) != (wantC == nil) || (gotC != nil && *gotC != *wantC) || gotE != wantE {
+		t.Fatalf("%s: got (%+v, %q), want (%+v, %q)", label, gotC, gotE, wantC, wantE)
+	}
+}
+
+func assertReapOutcome(t *testing.T, label string, out Outcome, err error, wantCharge int64, wantRecorded bool,
+	wantSeq *int64, wantSnap *record.ReapSnapshot) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("%s: unexpected err %v", label, err)
+	}
+	if out.Kind != record.Reap || out.Charge != wantCharge || out.Recorded != wantRecorded {
+		t.Fatalf("%s: got outcome %+v, want kind=reap charge=%d recorded=%v", label, out, wantCharge, wantRecorded)
+	}
+	if (out.SnapshotSeq == nil) != (wantSeq == nil) || (wantSeq != nil && *out.SnapshotSeq != *wantSeq) {
+		t.Fatalf("%s: got SnapshotSeq=%v, want %v", label, out.SnapshotSeq, wantSeq)
+	}
+	if (out.Snapshot == nil) != (wantSnap == nil) || (wantSnap != nil && *out.Snapshot != *wantSnap) {
+		t.Fatalf("%s: got Snapshot=%+v, want %+v", label, out.Snapshot, wantSnap)
+	}
+}
+
+func ptrInt64(v int64) *int64 { return &v }
+
+func invalidHeartbeatPairs() []struct {
+	name     string
+	counts   *record.Counts
+	endpoint string
+} {
+	zero := func() *record.Counts { return &record.Counts{} }
+	return []struct {
+		name     string
+		counts   *record.Counts
+		endpoint string
+	}{
+		{"endpoint_513_with_counts", zero(), strings.Repeat("a", record.MaxEndpointBytes+1)},
+		{"endpoint_513_without_counts", nil, strings.Repeat("a", record.MaxEndpointBytes+1)},
+		{"counts_without_endpoint", zero(), ""},
+		{"endpoint_without_counts", nil, "ep-1"},
+		{"neg_cache_creation", &record.Counts{CacheCreationInputTokens: -1}, "ep-1"},
+		{"neg_cache_read", &record.Counts{CacheReadInputTokens: -1}, "ep-1"},
+		{"neg_input", &record.Counts{InputTokens: -1}, "ep-1"},
+		{"neg_output", &record.Counts{OutputTokens: -1}, "ep-1"},
+		{"neg_price_tier", &record.Counts{PriceTierInputTokens: -1}, "ep-1"},
+		{"neg_reasoning", &record.Counts{ReasoningTokens: -1}, "ep-1"},
+		{"endpoint_invalid_utf8", zero(), "ep-\xff"},
+		{"endpoint_leading_space", zero(), " ep-1"},
+		{"endpoint_trailing_space", zero(), "ep-1 "},
+		{"endpoint_blank", zero(), "   "},
+		{"endpoint_leading_u2028", zero(), "\u2028ep"},
+		{"endpoint_trailing_u2029", zero(), "ep\u2029"},
+		{"endpoint_129_runes", zero(), strings.Repeat("a", record.MaxEndpoint+1)},
+	}
+}
+
+// TestRecordFullHeartbeatDefaultAndDarkModeBaseline checks that
+// Config.RecordFullHeartbeat defaults to false, and that with the switch off
+// every settle-log record, hand-off, manifest, dueReap full record, deadline,
+// and Outcome matches bytes captured before the switch existed (even when callers
+// supply valid counts and endpoint, and without storing an unlogged pair on
+// the hold). With the switch on and no pair supplied, log and full-record bytes
+// stay unchanged while reap Outcomes carry SnapshotSeq with nil Snapshot; with
+// a pair supplied, records and Outcomes differ and carry the snapshot.
+func TestRecordFullHeartbeatDefaultAndDarkModeBaseline(t *testing.T) {
+	if (Config{}).RecordFullHeartbeat {
+		t.Fatal("Config.RecordFullHeartbeat defaulted to true, want false")
+	}
+	rawBaseline, err := os.ReadFile(filepath.Join("testdata", "baseline_owner_v1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var baseline ownerBaseline
+	if err := json.Unmarshal(rawBaseline, &baseline); err != nil {
+		t.Fatal(err)
+	}
+	if len(baseline.Cases) != 2 {
+		t.Fatalf("baseline has %d cases, want 2", len(baseline.Cases))
+	}
+
+	type baseOutcome struct {
+		Kind     string `json:"kind"`
+		Charge   int64  `json:"charge"`
+		Recorded bool   `json:"recorded"`
+	}
+	type runResult struct {
+		run      baselineRun
+		outcomes map[string]Outcome
+	}
+	toStrings := func(bs [][]byte) []string {
+		out := make([]string, len(bs))
+		for i, b := range bs {
+			if !utf8.Valid(b) {
+				t.Fatalf("non-UTF-8 record %x", b)
+			}
+			out[i] = string(b)
+		}
+		return out
+	}
+	c1 := record.Counts{CacheCreationInputTokens: 1, CacheReadInputTokens: 2, InputTokens: 3, OutputTokens: 4,
+		PriceTierInputTokens: 5, ReasoningTokens: 6}
+	c2 := record.Counts{InputTokens: 10, OutputTokens: 20, ReasoningTokens: 3}
+	cZero := record.Counts{}
+
+	runCase := func(recordFull, supplyPair, floor, ceilingOn bool, ceiling, running2 int64) runResult {
+		t.Helper()
+		ctx := context.Background()
+		var sr StreamReap
+		if floor {
+			sr = StreamReap{AfterAdmission: 2 * time.Minute, AfterHeartbeat: 90 * time.Second}
+		}
+		f, sp, rec := adoptFixture(t, func(c *Config) {
+			c.RecordFullHeartbeat = recordFull
+			c.RecordReapFloor = floor
+			c.RecordCeiling = ceilingOn
+			c.StreamReap = sr
+		})
+		sp.expiry = start.Add(2 * time.Hour)
+		admitStream := func(l *Lease) string {
+			got, err := l.Admit(Admission{Estimate: 100, Stream: true, Boot: boot, Ceiling: ceiling})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return got.Auth
+		}
+		withPair := func(hb HeartbeatOf, c *record.Counts, ep string) HeartbeatOf {
+			if supplyPair && c != nil {
+				hb.Counts = c.Clone()
+				hb.Endpoint = ep
+			}
+			return hb
+		}
+		checkHoldClearedWhenOff := func(l *Lease, auth, step string) {
+			if !recordFull {
+				gc, ge := holdPair(l, auth)
+				checkPair(t, step+" dark hold", gc, ge, nil, "")
+			}
+		}
+		deadlines := map[string]string{}
+		outcomes := map[string]string{}
+		rawOutcomes := map[string]Outcome{}
+		recOut := func(name string, o Outcome, err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			rawOutcomes[name] = o
+			b, err := json.Marshal(baseOutcome{Kind: string(o.Kind), Charge: o.Charge, Recorded: o.Recorded})
+			if err != nil {
+				t.Fatal(err)
+			}
+			outcomes[name] = string(b)
+		}
+
+		a1 := admitStream(f.lease)
+		d1, err := f.lease.Heartbeat(ctx, a1, withPair(HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 10, Running: 20, Basis: []byte("terms")}, &c1, "ep-1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkHoldClearedWhenOff(f.lease, a1, "a1_hb1")
+		deadlines["a1_hb1"] = d1.UTC().Format(time.RFC3339Nano)
+		d1r, err := f.lease.Heartbeat(ctx, a1, withPair(HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 10, Running: 20}, &c1, "ep-1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkHoldClearedWhenOff(f.lease, a1, "a1_hb1_replay")
+		deadlines["a1_hb1_replay"] = d1r.UTC().Format(time.RFC3339Nano)
+		f.clock.advance(5 * time.Second)
+		d2, err := f.lease.Heartbeat(ctx, a1, withPair(HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 30, Running: running2, Echoed: d1}, &c2, "ep-2"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkHoldClearedWhenOff(f.lease, a1, "a1_hb2")
+		deadlines["a1_hb2"] = d2.UTC().Format(time.RFC3339Nano)
+		d2r, err := f.lease.Heartbeat(ctx, a1, withPair(HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 30, Running: running2, Echoed: d1}, &c2, "ep-2"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkHoldClearedWhenOff(f.lease, a1, "a1_hb2_replay")
+		deadlines["a1_hb2_replay"] = d2r.UTC().Format(time.RFC3339Nano)
+
+		a2 := admitStream(f.lease)
+		if _, err := f.lease.Heartbeat(ctx, a2, withPair(HeartbeatOf{GatewaySeq: 1, Hash: sum("s1"), Usage: 5, Running: 15, Basis: []byte("terms-2")}, &c1, "ep-s")); err != nil {
+			t.Fatal(err)
+		}
+		checkHoldClearedWhenOff(f.lease, a2, "a2_hb1")
+		out, err := f.lease.Settle(ctx, a2, 25, sum("d2"))
+		recOut("a2_settle", out, err)
+		out, err = f.lease.Settle(ctx, a2, 99, sum("d2x"))
+		recOut("a2_settle_replay", out, err)
+
+		a3 := admitStream(f.lease)
+		if _, err := f.lease.Heartbeat(ctx, a3, withPair(HeartbeatOf{GatewaySeq: 1, Hash: sum("r1"), Usage: 7, Running: 12, Basis: []byte("terms-3")}, &c1, "ep-r")); err != nil {
+			t.Fatal(err)
+		}
+		checkHoldClearedWhenOff(f.lease, a3, "a3_hb1")
+		out, err = f.lease.Refund(ctx, a3)
+		recOut("a3_refund", out, err)
+		out, err = f.lease.Refund(ctx, a3)
+		recOut("a3_refund_replay", out, err)
+
+		a4 := admitStream(f.lease)
+		if _, err := f.lease.Heartbeat(ctx, a4, withPair(HeartbeatOf{GatewaySeq: 1, Hash: sum("z1"), Usage: 0, Running: 0, Basis: []byte("terms-4")}, &cZero, "ep-zero")); err != nil {
+			t.Fatal(err)
+		}
+		checkHoldClearedWhenOff(f.lease, a4, "a4_hb1")
+
+		f.clock.advance(5 * time.Minute)
+		renewAndReap(t, f)
+
+		out, err = f.lease.Settle(ctx, a1, 100, sum("late1"))
+		recOut("a1_reap_settle", out, err)
+		out, err = f.lease.Refund(ctx, a1)
+		recOut("a1_reap_refund", out, err)
+		out, err = f.lease.Settle(ctx, a4, 100, sum("late4"))
+		recOut("a4_reap_settle", out, err)
+		out, err = f.lease.Refund(ctx, a4)
+		recOut("a4_reap_refund", out, err)
+
+		a5 := admitStream(f.lease)
+		if _, err := f.lease.Heartbeat(ctx, a5, withPair(HeartbeatOf{GatewaySeq: 1, Hash: sum("rec1"), Usage: 4, Running: 8, Basis: []byte("terms-5")}, &c1, "ep-rec")); err != nil {
+			t.Fatal(err)
+		}
+		checkHoldClearedWhenOff(f.lease, a5, "a5_hb1")
+		f.clock.advance(5 * time.Minute)
+		due := f.lease.due(f.clock.Now(), time.Minute)
+		if len(due) != 1 || due[0].Auth != a5 {
+			t.Fatalf("unexpected due holds: %+v", due)
+		}
+		fullBytes, err := json.Marshal(due[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		dig := sha256.Sum256(fullBytes)
+		f.log.mu.Lock()
+		beforeRec := len(f.log.stored["lease-1"])
+		f.log.mu.Unlock()
+		f.log.hold()
+		if err := f.lease.reap(due[0], dig[:]); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "reap record", func() bool {
+			f.log.mu.Lock()
+			defer f.log.mu.Unlock()
+			return len(f.log.stored["lease-1"]) == beforeRec+1
+		})
+		f.clock.advance(2 * time.Hour)
+		f.log.letGo()
+		out, err = f.lease.Settle(ctx, a5, 1, sum("late5"))
+		recOut("a5_recorded_reap_settle", out, err)
+
+		g := newFixture(t, 1000, nil, func(c *Config) {
+			c.Grace = time.Minute
+			c.RecordFullHeartbeat = recordFull
+			c.RecordReapFloor = floor
+			c.RecordCeiling = ceilingOn
+			c.StreamReap = sr
+		})
+		l, err := g.owner.Take("lease-2", "ws-1", 1000, start.Add(3*time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b1 := admitStream(l)
+		bd1, err := l.Heartbeat(ctx, b1, withPair(HeartbeatOf{GatewaySeq: 1, Hash: sum("bh1"), Usage: 1, Running: 2, Basis: []byte("bt1")}, &c1, "ep-b1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkHoldClearedWhenOff(l, b1, "b1_hb1")
+		if _, err := l.Heartbeat(ctx, b1, withPair(HeartbeatOf{GatewaySeq: 2, Hash: sum("bh2"), Usage: 9, Running: running2, Echoed: bd1}, &c2, "ep-b2")); err != nil {
+			t.Fatal(err)
+		}
+		checkHoldClearedWhenOff(l, b1, "b1_hb2")
+		admitStream(l)
+		admitOn(t, l, 100, false)
+		if _, err := l.handoff(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		_, full := rec.published()
+		full = append(full, fullBytes)
+		f.log.mu.Lock()
+		reapLog := toStrings(f.log.stored["lease-1"])
+		f.log.mu.Unlock()
+		g.log.mu.Lock()
+		handoffLog := toStrings(g.log.stored["lease-2"])
+		g.log.mu.Unlock()
+		return runResult{
+			run: baselineRun{
+				ReapLog:     reapLog,
+				FullRecords: toStrings(full),
+				HandoffLog:  handoffLog,
+				Deadlines:   deadlines,
+				Outcomes:    outcomes,
+			},
+			outcomes: rawOutcomes,
+		}
+	}
+
+	assertEqualRun := func(t *testing.T, label string, got, want baselineRun) {
+		t.Helper()
+		gb, _ := json.Marshal(got)
+		wb, _ := json.Marshal(want)
+		if !bytes.Equal(gb, wb) {
+			t.Fatalf("%s mismatch:\ngot:  %s\nwant: %s", label, gb, wb)
+		}
+	}
+
+	specs := []struct {
+		name      string
+		floor     bool
+		ceilingOn bool
+		ceiling   int64
+		running2  int64
+	}{
+		{"plain", false, false, 0, 60},
+		{"floor_and_ceiling", true, true, 200, 150},
+	}
+	for _, sp := range specs {
+		want, ok := baseline.Cases[sp.name]
+		if !ok {
+			t.Fatalf("missing baseline case %q", sp.name)
+		}
+		t.Run(sp.name, func(t *testing.T) {
+			for _, supply := range []bool{false, true} {
+				res := runCase(false, supply, sp.floor, sp.ceilingOn, sp.ceiling, sp.running2)
+				label := fmt.Sprintf("off/supply=%v", supply)
+				assertEqualRun(t, label, res.run, want)
+				for name, o := range res.outcomes {
+					if o.SnapshotSeq != nil || o.Snapshot != nil {
+						t.Fatalf("%s outcome %s leaked snapshot fields: %+v", label, name, o)
+					}
+				}
+			}
+
+			// Switch on, legacy inputs (no pair): log, handoff, full records and
+			// base fields match baseline; reap outcomes expose SnapshotSeq with nil Snapshot.
+			legacyOn := runCase(true, false, sp.floor, sp.ceilingOn, sp.ceiling, sp.running2)
+			assertEqualRun(t, "on/legacy", legacyOn.run, want)
+			assertReapOutcome(t, "on/legacy a1_reap_settle", legacyOn.outcomes["a1_reap_settle"], nil, sp.running2, false, ptrInt64(2), nil)
+			assertReapOutcome(t, "on/legacy a1_reap_refund", legacyOn.outcomes["a1_reap_refund"], nil, sp.running2, false, ptrInt64(2), nil)
+			assertReapOutcome(t, "on/legacy a4_reap_settle", legacyOn.outcomes["a4_reap_settle"], nil, 0, false, ptrInt64(7), nil)
+			assertReapOutcome(t, "on/legacy a4_reap_refund", legacyOn.outcomes["a4_reap_refund"], nil, 0, false, ptrInt64(7), nil)
+			assertReapOutcome(t, "on/legacy a5_recorded_reap_settle", legacyOn.outcomes["a5_recorded_reap_settle"], nil, 8, true, ptrInt64(11), nil)
+			for _, nonReap := range []string{"a2_settle", "a2_settle_replay", "a3_refund", "a3_refund_replay"} {
+				if o := legacyOn.outcomes[nonReap]; o.SnapshotSeq != nil || o.Snapshot != nil {
+					t.Fatalf("on/legacy %s unexpected snapshot: %+v", nonReap, o)
+				}
+			}
+
+			// Positive control: switch on with paired inputs changes records and
+			// fills Snapshot on reap Outcomes (including all-zero counts) and dueReap.
+			fullOn := runCase(true, true, sp.floor, sp.ceilingOn, sp.ceiling, sp.running2)
+			if slices.Equal(fullOn.run.ReapLog, want.ReapLog) ||
+				slices.Equal(fullOn.run.FullRecords, want.FullRecords) ||
+				slices.Equal(fullOn.run.HandoffLog, want.HandoffLog) {
+				t.Fatal("positive control: switch on with pair matched baseline bytes")
+			}
+			for i, fr := range fullOn.run.FullRecords {
+				var fields map[string]json.RawMessage
+				if err := json.Unmarshal([]byte(fr), &fields); err != nil {
+					t.Fatalf("full record %d: %v", i, err)
+				}
+				if _, hasV := fields["v"]; hasV {
+					t.Fatalf("full record %d unexpectedly has v field: %s", i, fr)
+				}
+				if _, hasC := fields["counts"]; !hasC {
+					t.Fatalf("full record %d missing counts: %s", i, fr)
+				}
+				if _, hasE := fields["endpoint"]; !hasE {
+					t.Fatalf("full record %d missing endpoint: %s", i, fr)
+				}
+			}
+			// All-zero counts on a4 must emit all 6 zero keys.
+			var zFields map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(fullOn.run.FullRecords[1]), &zFields); err != nil {
+				t.Fatal(err)
+			}
+			var zCounts map[string]int64
+			if err := json.Unmarshal(zFields["counts"], &zCounts); err != nil || len(zCounts) != 6 {
+				t.Fatalf("zero-count full record counts = %s (err=%v), want 6 keys", zFields["counts"], err)
+			}
+			assertReapOutcome(t, "on/full a1_reap_settle", fullOn.outcomes["a1_reap_settle"], nil, sp.running2, false,
+				ptrInt64(2), &record.ReapSnapshot{Counts: c2, Endpoint: "ep-2", Charge: sp.running2})
+			assertReapOutcome(t, "on/full a1_reap_refund", fullOn.outcomes["a1_reap_refund"], nil, sp.running2, false,
+				ptrInt64(2), &record.ReapSnapshot{Counts: c2, Endpoint: "ep-2", Charge: sp.running2})
+			assertReapOutcome(t, "on/full a4_reap_settle", fullOn.outcomes["a4_reap_settle"], nil, 0, false,
+				ptrInt64(7), &record.ReapSnapshot{Counts: cZero, Endpoint: "ep-zero", Charge: 0})
+			assertReapOutcome(t, "on/full a4_reap_refund", fullOn.outcomes["a4_reap_refund"], nil, 0, false,
+				ptrInt64(7), &record.ReapSnapshot{Counts: cZero, Endpoint: "ep-zero", Charge: 0})
+			assertReapOutcome(t, "on/full a5_recorded_reap_settle", fullOn.outcomes["a5_recorded_reap_settle"], nil, 8, true,
+				ptrInt64(11), &record.ReapSnapshot{Counts: c1, Endpoint: "ep-rec", Charge: 8})
+			for _, nonReap := range []string{"a2_settle", "a2_settle_replay", "a3_refund", "a3_refund_replay"} {
+				if o := fullOn.outcomes[nonReap]; o.SnapshotSeq != nil || o.Snapshot != nil {
+					t.Fatalf("on/full %s unexpected snapshot: %+v", nonReap, o)
+				}
+			}
+		})
+	}
+}
+
+// Counts without an endpoint, an endpoint without counts, or either invalid is
+// refused before the lease's lock and before a replay is recognized, whatever
+// RecordFullHeartbeat is. A valid replay keeps what was first logged.
+func TestInvalidCountsAreRefusedBeforeTheLock(t *testing.T) {
+	ctx := context.Background()
+	c1 := record.Counts{InputTokens: 10, OutputTokens: 20}
+	c2 := record.Counts{InputTokens: 5, OutputTokens: 99, ReasoningTokens: 7}
+	badCases := invalidHeartbeatPairs()
+
+	for _, recordFull := range []bool{false, true} {
+		t.Run(fmt.Sprintf("recordFull=%v", recordFull), func(t *testing.T) {
+			f := newFixture(t, 1000, nil, func(c *Config) { c.RecordFullHeartbeat = recordFull })
+			fullAuth := f.admit(t, 100, true)
+			fullDeadline, err := f.lease.Heartbeat(ctx, fullAuth, HeartbeatOf{
+				GatewaySeq: 1, Hash: sum("h1"), Usage: 10, Running: 20, Basis: []byte("terms"),
+				Counts: c1.Clone(), Endpoint: "ep-1",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			legacyAuth := f.admit(t, 100, true)
+			legacyDeadline, err := f.lease.Heartbeat(ctx, legacyAuth, HeartbeatOf{
+				GatewaySeq: 1, Hash: sum("l1"), Usage: 10, Running: 20, Basis: []byte("terms"),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			decidedAuth := f.admit(t, 100, true)
+			if _, err := f.lease.Refund(ctx, decidedAuth); err != nil {
+				t.Fatal(err)
+			}
+			wantRecs := len(f.log.records(t, "lease-1"))
+
+			// Pre-lock: every bad case must return ErrRejected while l.mu is held.
+			f.lease.mu.Lock()
+			locked := true
+			defer func() {
+				if locked {
+					f.lease.mu.Unlock()
+				}
+			}()
+			for _, tc := range badCases {
+				done := make(chan error, 1)
+				go func() {
+					_, err := f.lease.Heartbeat(ctx, fullAuth, HeartbeatOf{
+						GatewaySeq: 1, Hash: sum("h1"), Usage: 10, Running: 20,
+						Counts: tc.counts.Clone(), Endpoint: tc.endpoint,
+					})
+					done <- err
+				}()
+				select {
+				case err := <-done:
+					if !errors.Is(err, ErrRejected) {
+						t.Fatalf("pre-lock %s: got %v, want ErrRejected", tc.name, err)
+					}
+				case <-time.After(500 * time.Millisecond):
+					t.Fatalf("pre-lock %s blocked waiting for l.mu", tc.name)
+				}
+			}
+			// Control: a valid replay must wait for l.mu.
+			validDone := make(chan error, 1)
+			go func() {
+				_, err := f.lease.Heartbeat(ctx, fullAuth, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 10, Running: 20})
+				validDone <- err
+			}()
+			select {
+			case err := <-validDone:
+				t.Fatalf("control valid replay did not wait for l.mu (err=%v)", err)
+			case <-time.After(30 * time.Millisecond):
+			}
+			locked = false
+			f.lease.mu.Unlock()
+			if err := <-validDone; err != nil {
+				t.Fatalf("control valid replay after unlock: %v", err)
+			}
+
+			// Pre-replay and pre-lookup with l.mu unlocked.
+			for _, tc := range badCases {
+				for _, target := range []struct {
+					label string
+					auth  string
+					seq   int64
+					hash  []byte
+				}{
+					{"full_replay", fullAuth, 1, sum("h1")},
+					{"legacy_replay", legacyAuth, 1, sum("l1")},
+					{"stale_hash", fullAuth, 1, sum("other")},
+					{"unknown_hold", "gwa-lease-1-missing", 1, sum("x")},
+					{"decided_hold", decidedAuth, 1, sum("x")},
+				} {
+					_, err := f.lease.Heartbeat(ctx, target.auth, HeartbeatOf{
+						GatewaySeq: target.seq, Hash: target.hash, Usage: 10, Running: 20,
+						Counts: tc.counts.Clone(), Endpoint: tc.endpoint,
+					})
+					if !errors.Is(err, ErrRejected) {
+						t.Fatalf("%s/%s: got %v, want ErrRejected", target.label, tc.name, err)
+					}
+				}
+			}
+
+			// Valid replays preserve the originally logged pair and deadline.
+			wantFullC, wantFullE := (*record.Counts)(nil), ""
+			if recordFull {
+				wantFullC, wantFullE = &c1, "ep-1"
+			}
+			f.clock.advance(5 * time.Second)
+			for _, rp := range []struct {
+				name string
+				c    *record.Counts
+				ep   string
+			}{
+				{"same_pair", c1.Clone(), "ep-1"},
+				{"different_valid_pair", c2.Clone(), "ep-2"},
+				{"nil_pair", nil, ""},
+			} {
+				d, err := f.lease.Heartbeat(ctx, fullAuth, HeartbeatOf{
+					GatewaySeq: 1, Hash: sum("h1"), Usage: 10, Running: 20, Counts: rp.c, Endpoint: rp.ep,
+				})
+				if err != nil || !d.Equal(fullDeadline) {
+					t.Fatalf("full replay %s: got (%v, %v), want (%v, nil)", rp.name, d, err, fullDeadline)
+				}
+				gc, ge := holdPair(f.lease, fullAuth)
+				checkPair(t, "full replay "+rp.name, gc, ge, wantFullC, wantFullE)
+			}
+			for _, rp := range []struct {
+				name string
+				c    *record.Counts
+				ep   string
+			}{
+				{"nil_pair", nil, ""},
+				{"valid_pair", c2.Clone(), "ep-2"},
+			} {
+				d, err := f.lease.Heartbeat(ctx, legacyAuth, HeartbeatOf{
+					GatewaySeq: 1, Hash: sum("l1"), Usage: 10, Running: 20, Counts: rp.c, Endpoint: rp.ep,
+				})
+				if err != nil || !d.Equal(legacyDeadline) {
+					t.Fatalf("legacy replay %s: got (%v, %v), want (%v, nil)", rp.name, d, err, legacyDeadline)
+				}
+				gc, ge := holdPair(f.lease, legacyAuth)
+				checkPair(t, "legacy replay "+rp.name, gc, ge, nil, "")
+			}
+			if got := len(f.log.records(t, "lease-1")); got != wantRecs {
+				t.Fatalf("replays/rejections published records: got %d, want %d", got, wantRecs)
+			}
+		})
+	}
+
+	// Valid boundary endpoints, MaxInt64/zero counts, and non-step-9 deltas.
+	f := newFixture(t, 10000, nil, func(c *Config) { c.RecordFullHeartbeat = true })
+	maxC := record.Counts{
+		CacheCreationInputTokens: math.MaxInt64,
+		CacheReadInputTokens:     math.MaxInt64,
+		InputTokens:              math.MaxInt64,
+		OutputTokens:             math.MaxInt64,
+		PriceTierInputTokens:     math.MaxInt64,
+		ReasoningTokens:          math.MaxInt64,
+	}
+	validCases := []struct {
+		name string
+		c    record.Counts
+		ep   string
+	}{
+		{"all_zero", record.Counts{}, "e"},
+		{"all_max", maxC, strings.Repeat("a", record.MaxEndpoint)},
+		{"utf8_4b_128", c1, strings.Repeat("\U0001F600", record.MaxEndpoint)},
+		{"lt_128", c1, strings.Repeat("<", record.MaxEndpoint)},
+		{"ctrl_128", c1, strings.Repeat("\x1c", record.MaxEndpoint)},
+		{"interior_cc", c1, "a\x00b\nb\tb"},
+		{"trailing_x1c", c1, "a\x1c"},
+		{"genuine_fffd", c1, "a\uFFFDb"},
+		{"interior_u2028_u2029", c1, "a\u2028\u2029b"},
+	}
+	for i, tc := range validCases {
+		a := f.admit(t, 100, true)
+		if _, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{
+			GatewaySeq: 1, Hash: sum(fmt.Sprintf("v-%d", i)), Usage: 1, Running: 1,
+			Basis: []byte("terms"), Counts: tc.c.Clone(), Endpoint: tc.ep,
+		}); err != nil {
+			t.Fatalf("valid case %s rejected: %v", tc.name, err)
+		}
+		gc, ge := holdPair(f.lease, a)
+		checkPair(t, "valid "+tc.name, gc, ge, &tc.c, tc.ep)
+	}
+	// A count may fall, the endpoint may change, and the usage need not be the counts' sum.
+	a := f.admit(t, 100, true)
+	d1, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{
+		GatewaySeq: 1, Hash: sum("m1"), Usage: 100, Running: 10, Basis: []byte("terms"),
+		Counts: c1.Clone(), Endpoint: "ep-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{
+		GatewaySeq: 2, Hash: sum("m2"), Usage: 100, Running: 10, Echoed: d1,
+		Counts: c2.Clone(), Endpoint: "ep-2",
+	}); err != nil {
+		t.Fatalf("a heartbeat with lower counts and another endpoint: %v", err)
+	}
+}
+
+// A heartbeat's counts and endpoint replace the last one's, and one without
+// them clears them: on the hold, in its record, its reap, a hand-off and the
+// reap's Outcome. A refused heartbeat changes nothing, and a settle's or a
+// refund's Outcome has none.
+func TestAHeartbeatReplacesOrClearsTheCounts(t *testing.T) {
+	ctx := context.Background()
+	c1 := record.Counts{InputTokens: 1, OutputTokens: 2}
+	c2 := record.Counts{InputTokens: 3, OutputTokens: 4, ReasoningTokens: 5}
+	cZero := record.Counts{}
+
+	type transition struct {
+		name     string
+		hb1C     *record.Counts
+		hb1E     string
+		hb2C     *record.Counts
+		hb2E     string
+		wantC    *record.Counts
+		wantE    string
+		wantKeys bool
+	}
+	for _, tr := range []transition{
+		{"r1_to_r2", nil, "", &c2, "ep-2", &c2, "ep-2", true},
+		{"r2_to_r2", &c1, "ep-1", &c2, "ep-2", &c2, "ep-2", true},
+		{"r2_to_zero", &c1, "ep-1", &cZero, "ep-0", &cZero, "ep-0", true},
+		{"r2_to_r1_clear", &c1, "ep-1", nil, "", nil, "", false},
+	} {
+		t.Run(tr.name, func(t *testing.T) {
+			// Reap path (hold, log record, dueReap, Outcome).
+			f, sp, rec := adoptFixture(t, func(c *Config) { c.RecordFullHeartbeat = true })
+			sp.expiry = start.Add(2 * time.Hour)
+			a := f.admit(t, 100, true)
+			d1, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{
+				GatewaySeq: 1, Hash: sum("h1"), Usage: 10, Running: 20, Basis: []byte("terms"),
+				Counts: tr.hb1C.Clone(), Endpoint: tr.hb1E,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			d2, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{
+				GatewaySeq: 2, Hash: sum("h2"), Usage: 20, Running: 30, Echoed: d1,
+				Counts: tr.hb2C.Clone(), Endpoint: tr.hb2E,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			gc, ge := holdPair(f.lease, a)
+			checkPair(t, "hold", gc, ge, tr.wantC, tr.wantE)
+
+			f.log.mu.Lock()
+			rawHB2 := slices.Clone(f.log.stored["lease-1"][1])
+			f.log.mu.Unlock()
+			hb2Rec, err := record.Decode(rawHB2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkPair(t, "hb2 record", hb2Rec.Snapshot.Counts, hb2Rec.Snapshot.Endpoint, tr.wantC, tr.wantE)
+			if bytes.Contains(rawHB2, []byte(`"counts"`)) != tr.wantKeys ||
+				bytes.Contains(rawHB2, []byte(`"endpoint"`)) != tr.wantKeys {
+				t.Fatalf("hb2 raw key presence mismatch (want %v): %s", tr.wantKeys, rawHB2)
+			}
+
+			f.clock.advance(d2.Add(time.Minute).Sub(start))
+			renewAndReap(t, f)
+			_, fulls := rec.published()
+			if len(fulls) != 1 {
+				t.Fatalf("got %d full records, want 1", len(fulls))
+			}
+			var full dueReap
+			if err := json.Unmarshal(fulls[0], &full); err != nil {
+				t.Fatal(err)
+			}
+			checkPair(t, "dueReap", full.Counts, full.Endpoint, tr.wantC, tr.wantE)
+			if bytes.Contains(fulls[0], []byte(`"counts"`)) != tr.wantKeys ||
+				bytes.Contains(fulls[0], []byte(`"endpoint"`)) != tr.wantKeys {
+				t.Fatalf("dueReap raw key presence mismatch (want %v): %s", tr.wantKeys, fulls[0])
+			}
+			var wantSnap *record.ReapSnapshot
+			if tr.wantC != nil {
+				wantSnap = &record.ReapSnapshot{Counts: *tr.wantC, Endpoint: tr.wantE, Charge: 30}
+			}
+			out, err := f.lease.Settle(ctx, a, 99, sum("late"))
+			assertReapOutcome(t, "settle after reap", out, err, 30, false, ptrInt64(hb2Rec.Seq), wantSnap)
+
+			// Hand-off path.
+			g := newFixture(t, 1000, nil, func(c *Config) { c.RecordFullHeartbeat = true })
+			b := g.admit(t, 100, true)
+			gd1, err := g.lease.Heartbeat(ctx, b, HeartbeatOf{
+				GatewaySeq: 1, Hash: sum("h1"), Usage: 10, Running: 20, Basis: []byte("terms"),
+				Counts: tr.hb1C.Clone(), Endpoint: tr.hb1E,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := g.lease.Heartbeat(ctx, b, HeartbeatOf{
+				GatewaySeq: 2, Hash: sum("h2"), Usage: 20, Running: 30, Echoed: gd1,
+				Counts: tr.hb2C.Clone(), Endpoint: tr.hb2E,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := g.lease.handoff(ctx); err != nil {
+				t.Fatal(err)
+			}
+			chunks, _ := handoffRecords(t, g)
+			if len(chunks) != 1 || len(chunks[0].Holds) != 1 {
+				t.Fatalf("unexpected chunks: %+v", chunks)
+			}
+			hs := chunks[0].Holds[0].Snapshot
+			checkPair(t, "handoff snapshot", hs.Counts, hs.Endpoint, tr.wantC, tr.wantE)
+			rawChunk, err := record.Encode(chunks[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(rawChunk, []byte(`"counts"`)) != tr.wantKeys ||
+				bytes.Contains(rawChunk, []byte(`"endpoint"`)) != tr.wantKeys {
+				t.Fatalf("handoff raw key presence mismatch (want %v): %s", tr.wantKeys, rawChunk)
+			}
+		})
+	}
+
+	// A heartbeat refused before its record is handed over changes nothing,
+	// whether the one before it had counts or not.
+	for _, startFull := range []bool{true, false} {
+		t.Run(fmt.Sprintf("failures_startFull=%v", startFull), func(t *testing.T) {
+			f := newFixture(t, 1000, nil, func(c *Config) { c.RecordFullHeartbeat = true })
+			a := f.admit(t, 100, true)
+			var initC *record.Counts
+			var initE string
+			if startFull {
+				initC, initE = &c1, "ep-1"
+			}
+			d1, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{
+				GatewaySeq: 2, Hash: sum("h2"), Usage: 10, Running: 20, Basis: []byte("terms"),
+				Counts: initC.Clone(), Endpoint: initE,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var altC *record.Counts
+			var altE string
+			if !startFull {
+				altC, altE = &c2, "ep-2"
+			}
+			assertIntact := func(label string, gotErr, wantErr error) {
+				t.Helper()
+				if !errors.Is(gotErr, wantErr) {
+					t.Fatalf("%s: got %v, want %v", label, gotErr, wantErr)
+				}
+				gc, ge := holdPair(f.lease, a)
+				checkPair(t, label, gc, ge, initC, initE)
+				f.lease.mu.Lock()
+				seq := f.lease.holds[a].gatewaySeq
+				f.lease.mu.Unlock()
+				if seq != 2 {
+					t.Fatalf("%s: gatewaySeq became %d, want 2", label, seq)
+				}
+			}
+
+			_, err = f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 1, Hash: sum("old"), Usage: 10, Running: 20, Counts: altC.Clone(), Endpoint: altE})
+			assertIntact("stale_lower_seq", err, ErrStale)
+			_, err = f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 2, Hash: sum("diff"), Usage: 10, Running: 20, Counts: altC.Clone(), Endpoint: altE})
+			assertIntact("stale_diff_hash", err, ErrStale)
+			_, err = f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 3, Hash: sum("h3"), Usage: 10, Running: 20, Echoed: d1, Counts: &c2})
+			assertIntact("prelock_unpaired", err, ErrRejected)
+			_, err = f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 3, Hash: sum("h3"), Usage: 10, Running: 20, Echoed: d1, Basis: make([]byte, maxRecord)})
+			assertIntact("prelock_huge_basis", err, ErrRejected)
+			_, err = f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 3, Hash: sum("h3"), Usage: 9, Running: 20, Echoed: d1, Counts: altC.Clone(), Endpoint: altE})
+			assertIntact("regressed_usage", err, ErrRejected)
+			_, err = f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 3, Hash: sum("h3"), Usage: 10, Running: -1, Echoed: d1, Counts: altC.Clone(), Endpoint: altE})
+			assertIntact("neg_running", err, ErrRejected)
+			_, err = f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 3, Hash: sum("h3"), Usage: 10, Running: 101, Echoed: d1, Counts: altC.Clone(), Endpoint: altE})
+			assertIntact("over_bound", err, ErrRejected)
+			_, err = f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 3, Hash: sum("h3"), Usage: 10, Running: 20, Counts: altC.Clone(), Endpoint: altE})
+			assertIntact("missing_echo", err, ErrRejected)
+			_, err = f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 3, Hash: sum("h3"), Usage: 10, Running: 20, Echoed: d1, EchoGranted: true, Counts: altC.Clone(), Endpoint: altE})
+			assertIntact("echo_and_echo_granted", err, ErrRejected)
+
+			validNext := HeartbeatOf{GatewaySeq: 3, Hash: sum("h3"), Usage: 11, Running: 21, Echoed: d1, Counts: altC.Clone(), Endpoint: altE}
+
+			f.lease.mu.Lock()
+			f.lease.unadopted = true
+			f.lease.mu.Unlock()
+			_, err = f.lease.Heartbeat(ctx, a, validNext)
+			assertIntact("unadopted", err, ErrRetry)
+			f.lease.mu.Lock()
+			f.lease.unadopted = false
+			f.lease.failed = true
+			f.lease.mu.Unlock()
+			_, err = f.lease.Heartbeat(ctx, a, validNext)
+			assertIntact("failed_pub", err, ErrRetry)
+			f.lease.mu.Lock()
+			f.lease.failed = false
+			f.lease.handedOff = true
+			f.lease.mu.Unlock()
+			_, err = f.lease.Heartbeat(ctx, a, validNext)
+			assertIntact("handed_off_in_handOver", err, ErrRetry)
+			f.lease.mu.Lock()
+			f.lease.handedOff = false
+			f.lease.mu.Unlock()
+
+			// Cutoff crosses between line 316 and handOver's recheck.
+			f.clock.advance(57 * time.Second) // expiry is +60s, skew 2s, cutoff +58s
+			f.clock.stepping(2 * time.Second) // first read +57s (within), second +59s (past)
+			beforeSeq := f.lease.Books().NextSeq
+			_, err = f.lease.Heartbeat(ctx, a, validNext)
+			f.clock.stepping(0)
+			assertIntact("cutoff_in_handOver", err, ErrRetry)
+			if got := f.lease.Books().NextSeq; got != beforeSeq {
+				t.Fatalf("cutoff_in_handOver consumed seq: %d -> %d", beforeSeq, got)
+			}
+
+			// Past cutoff before handOver (clock is now +61s).
+			_, err = f.lease.Heartbeat(ctx, a, validNext)
+			assertIntact("past_cutoff", err, ErrRetry)
+		})
+	}
+
+	// A first heartbeat whose basis fits but whose record does not is refused at
+	// the hand-over, and leaves the hold with no heartbeat and no counts.
+	f := newFixture(t, 1000, nil, func(c *Config) { c.RecordFullHeartbeat = true })
+	a := f.admit(t, 100, true)
+	justUnderBase64 := (maxHeartbeat / 4) * 3
+	beforeSeq := f.lease.Books().NextSeq
+	_, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{
+		GatewaySeq: 1, Hash: sum("big"), Usage: 1, Running: 1,
+		Basis: bytes.Repeat([]byte{'b'}, justUnderBase64), Counts: c1.Clone(), Endpoint: "ep-1",
+	})
+	if !errors.Is(err, ErrRejected) {
+		t.Fatalf("oversized encoded HB1: got %v, want ErrRejected", err)
+	}
+	f.lease.mu.Lock()
+	h := f.lease.holds[a]
+	hbFlag, hc, he, nextSeq := h.heartbeat, h.counts, h.endpoint, f.lease.nextSeq
+	f.lease.mu.Unlock()
+	if hbFlag || hc != nil || he != "" || nextSeq != beforeSeq {
+		t.Fatalf("oversized HB1 mutated state: heartbeat=%v counts=%+v ep=%q nextSeq=%d (want %d)", hbFlag, hc, he, nextSeq, beforeSeq)
+	}
+
+	// Non-reap Settle and Refund on a full-heartbeated stream leave decision.snap nil.
+	sAuth := f.admit(t, 100, true)
+	if _, err := f.lease.Heartbeat(ctx, sAuth, HeartbeatOf{
+		GatewaySeq: 1, Hash: sum("sh1"), Usage: 1, Running: 1, Basis: []byte("t"),
+		Counts: c1.Clone(), Endpoint: "ep-s",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := f.lease.Settle(ctx, sAuth, 1, sum("sd")); err != nil || out.SnapshotSeq != nil || out.Snapshot != nil {
+		t.Fatalf("settle on full stream: %+v %v", out, err)
+	}
+	if out, err := f.lease.Settle(ctx, sAuth, 2, sum("sd2")); err != nil || out.SnapshotSeq != nil || out.Snapshot != nil {
+		t.Fatalf("settle replay on full stream: %+v %v", out, err)
+	}
+	rAuth := f.admit(t, 100, true)
+	if _, err := f.lease.Heartbeat(ctx, rAuth, HeartbeatOf{
+		GatewaySeq: 1, Hash: sum("rh1"), Usage: 1, Running: 1, Basis: []byte("t"),
+		Counts: c1.Clone(), Endpoint: "ep-r",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := f.lease.Refund(ctx, rAuth); err != nil || out.SnapshotSeq != nil || out.Snapshot != nil {
+		t.Fatalf("refund on full stream: %+v %v", out, err)
+	}
+	f.lease.mu.Lock()
+	sd, rd := f.lease.decided[sAuth], f.lease.decided[rAuth]
+	f.lease.mu.Unlock()
+	if sd.snapSeq != 0 || sd.snap != nil || rd.snapSeq != 0 || rd.snap != nil {
+		t.Fatalf("non-reap decision retained snapshot: settle=%+v refund=%+v", sd, rd)
+	}
+}
+
+// Once a heartbeat's record is handed over, the hold keeps its counts and
+// endpoint, or their absence, though its answer fails. A replay publishes
+// nothing more, and a reap charges at that heartbeat.
+func TestAHeartbeatWithNoAnswerKeepsItsCounts(t *testing.T) {
+	ctx := context.Background()
+	c1 := record.Counts{InputTokens: 1, OutputTokens: 1}
+	c2 := record.Counts{InputTokens: 2, OutputTokens: 3}
+
+	t.Run("no acknowledgement", func(t *testing.T) {
+		for _, clear := range []bool{false, true} {
+			f := newFixture(t, 1000, nil, func(c *Config) {
+				c.RecordFullHeartbeat = true
+				c.AnswerWait = 25 * time.Millisecond
+			})
+			a := f.admit(t, 100, true)
+			d1, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{
+				GatewaySeq: 1, Hash: sum("h1"), Usage: 1, Running: 1, Basis: []byte("terms"),
+				Counts: c1.Clone(), Endpoint: "ep-1",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			hb2 := HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 2, Running: 2, Echoed: d1}
+			var wantC *record.Counts
+			var wantE string
+			if !clear {
+				hb2.Counts, hb2.Endpoint = c2.Clone(), "ep-2"
+				wantC, wantE = &c2, "ep-2"
+			}
+			f.log.hold()
+			if _, err := f.lease.Heartbeat(ctx, a, hb2); !errors.Is(err, ErrRetry) {
+				t.Fatalf("clear=%v first HB2: got %v, want ErrRetry", clear, err)
+			}
+			gc, ge := holdPair(f.lease, a)
+			checkPair(t, fmt.Sprintf("clear=%v after first", clear), gc, ge, wantC, wantE)
+			if _, err := f.lease.Heartbeat(ctx, a, hb2); !errors.Is(err, ErrRetry) {
+				t.Fatalf("clear=%v replay HB2: got %v, want ErrRetry", clear, err)
+			}
+			if n := len(f.log.records(t, "lease-1")); n != 2 {
+				t.Fatalf("clear=%v published %d records, want 2", clear, n)
+			}
+			gc, ge = holdPair(f.lease, a)
+			checkPair(t, fmt.Sprintf("clear=%v after replay", clear), gc, ge, wantC, wantE)
+			f.log.letGo()
+		}
+	})
+
+	t.Run("acknowledged later", func(t *testing.T) {
+		f, sp, rec := adoptFixture(t, func(c *Config) {
+			c.RecordFullHeartbeat = true
+			c.AnswerWait = 25 * time.Millisecond
+		})
+		sp.expiry = start.Add(2 * time.Hour)
+		a := f.admit(t, 100, true)
+		d1, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{
+			GatewaySeq: 1, Hash: sum("h1"), Usage: 1, Running: 10, Basis: []byte("terms"),
+			Counts: c1.Clone(), Endpoint: "ep-1",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.clock.advance(5 * time.Second)
+		wantD2 := start.Add(35 * time.Second)
+		hb2 := HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 2, Running: 25, Echoed: d1, Counts: c2.Clone(), Endpoint: "ep-2"}
+		f.log.hold()
+		if _, err := f.lease.Heartbeat(ctx, a, hb2); !errors.Is(err, ErrRetry) {
+			t.Fatalf("first HB2 timeout: got %v, want ErrRetry", err)
+		}
+		gc, ge := holdPair(f.lease, a)
+		checkPair(t, "hold before ack", gc, ge, &c2, "ep-2")
+		f.lease.mu.Lock()
+		s := f.lease.holds[a].sent
+		f.lease.mu.Unlock()
+
+		f.clock.advance(10 * time.Second) // +15s: before d1 (+30s) and cutoff (+58s)
+		f.log.letGo()
+		<-s.done
+
+		for _, rp := range []HeartbeatOf{hb2, {GatewaySeq: 2, Hash: sum("h2"), Usage: 2, Running: 25, Echoed: d1}} {
+			gotD, err := f.lease.Heartbeat(ctx, a, rp)
+			if err != nil || !gotD.Equal(wantD2) {
+				t.Fatalf("replay: got (%v, %v), want (%v, nil)", gotD, err, wantD2)
+			}
+		}
+		if n := len(f.log.records(t, "lease-1")); n != 2 {
+			t.Fatalf("replay published again: %d records, want 2", n)
+		}
+		gc, ge = holdPair(f.lease, a)
+		checkPair(t, "hold after replay", gc, ge, &c2, "ep-2")
+
+		// The reap charges at the second heartbeat.
+		f.clock.advance(5 * time.Minute)
+		renewAndReap(t, f)
+		_, fulls := rec.published()
+		if len(fulls) != 1 {
+			t.Fatalf("full records: %d, want 1", len(fulls))
+		}
+		var full dueReap
+		if err := json.Unmarshal(fulls[0], &full); err != nil {
+			t.Fatal(err)
+		}
+		checkPair(t, "dueReap", full.Counts, full.Endpoint, &c2, "ep-2")
+		out, err := f.lease.Settle(ctx, a, 99, sum("late"))
+		assertReapOutcome(t, "outcome", out, err, 25, false, ptrInt64(2),
+			&record.ReapSnapshot{Counts: c2, Endpoint: "ep-2", Charge: 25})
+	})
+
+}
+
+// The lease shares neither the counts a caller gave it nor those an Outcome
+// returns.
+func TestHeartbeatSnapshotCloning(t *testing.T) {
+	ctx := context.Background()
+	f, sp, _ := adoptFixture(t, func(c *Config) { c.RecordFullHeartbeat = true })
+	sp.expiry = start.Add(2 * time.Hour)
+	a := f.admit(t, 100, true)
+
+	in := &record.Counts{InputTokens: 11, OutputTokens: 22}
+	if _, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{
+		GatewaySeq: 1, Hash: sum("h1"), Usage: 33, Running: 44, Basis: []byte("terms"),
+		Counts: in, Endpoint: "ep-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	in.InputTokens = 999
+	f.lease.mu.Lock()
+	hPtr := f.lease.holds[a].counts
+	hVal := *hPtr
+	f.lease.mu.Unlock()
+	if hPtr == in || hVal.InputTokens != 11 {
+		t.Fatalf("Heartbeat aliased caller Counts: same=%v val=%+v", hPtr == in, hVal)
+	}
+
+	f.clock.advance(5 * time.Minute)
+	renewAndReap(t, f)
+
+	out1, err := f.lease.Settle(ctx, a, 1, sum("l1"))
+	if err != nil || out1.SnapshotSeq == nil || out1.Snapshot == nil {
+		t.Fatalf("out1: %+v %v", out1, err)
+	}
+	*out1.SnapshotSeq = 777
+	out1.Snapshot.Counts.InputTokens = 666
+	out1.Snapshot.Endpoint = "mutated"
+	out1.Snapshot.Charge = 555
+
+	out2, err := f.lease.Refund(ctx, a)
+	assertReapOutcome(t, "out2 after mutating out1", out2, err, 44, false, ptrInt64(1),
+		&record.ReapSnapshot{Counts: record.Counts{InputTokens: 11, OutputTokens: 22}, Endpoint: "ep-1", Charge: 44})
+	f.lease.mu.Lock()
+	dSnap := f.lease.decided[a].snap
+	f.lease.mu.Unlock()
+	if out1.SnapshotSeq == out2.SnapshotSeq || out1.Snapshot == out2.Snapshot || out2.Snapshot == dSnap {
+		t.Fatal("terminal() returned aliased SnapshotSeq or Snapshot pointers")
+	}
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			o, err := f.lease.Refund(ctx, a)
+			if err != nil || o.SnapshotSeq == nil || *o.SnapshotSeq != 1 || o.Snapshot == nil || o.Snapshot.Counts.InputTokens != 11 {
+				t.Errorf("concurrent refund: %+v %v", o, err)
+				return
+			}
+			*o.SnapshotSeq = -1
+			o.Snapshot.Counts.InputTokens = -1
+		}()
+	}
+	wg.Wait()
 }

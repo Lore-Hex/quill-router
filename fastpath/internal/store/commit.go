@@ -412,6 +412,34 @@ func (r CommitRequest) WriteMutations() int {
 	return SatAdd(total, MoneyWriteMutations(hasBookWrite, returnOps))
 }
 
+// problem is what no commit writes of a hold, or "". It names an authorization,
+// its ceiling, if any, is above its estimate, it has a whole snapshot or none,
+// and a column with no bytes is NULL.
+func (h HoldRow) problem() string {
+	if h.AuthorizationID == "" {
+		return "has no authorization"
+	}
+	if h.Estimate < 0 || (h.Ceiling.Valid && h.Ceiling.Int64 <= h.Estimate) {
+		return "has an estimate below 0 or a ceiling not above it"
+	}
+	has := h.SnapshotOwnerSeq.Valid
+	if h.SnapshotSeq.Valid != has || h.RunningCharge.Valid != has || (has && h.SnapshotOwnerSeq.Int64 < 1) {
+		return "has part of a snapshot"
+	}
+	for _, b := range [][]byte{h.SnapshotHash, h.SnapshotUsage, h.ReapBasis} {
+		switch {
+		case b != nil && !has:
+			return "has part of a snapshot"
+		case b != nil && len(b) == 0:
+			return "has empty snapshot bytes"
+		}
+	}
+	if err := record.ValidateStoredHoldUsage(h.SnapshotUsage); err != nil {
+		return fmt.Sprintf("has snapshot usage that does not decode: %v", err)
+	}
+	return ""
+}
+
 // validate checks what a request says of itself.
 func (r CommitRequest) validate() error {
 	if r.Ref.Workspace == "" || r.Ref.LeaseID == "" || r.ReadVersion < 0 || r.AppliedSeq < 0 || r.LastTick < 0 {
@@ -439,24 +467,11 @@ func (r CommitRequest) validate() error {
 	}
 	put := map[string]bool{}
 	for _, h := range r.PutHolds {
-		if h.AuthorizationID == "" || h.Estimate < 0 || put[h.AuthorizationID] || won[h.AuthorizationID] ||
-			h.SnapshotSeq.Valid != h.RunningCharge.Valid || (h.Ceiling.Valid && h.Ceiling.Int64 <= h.Estimate) {
+		if put[h.AuthorizationID] || won[h.AuthorizationID] {
 			return LocalError{Err: fmt.Errorf("%w: hold %s is not one open hold", errInvalidCommit, h.AuthorizationID)}
 		}
-		if h.SnapshotOwnerSeq.Valid != h.SnapshotSeq.Valid || (h.SnapshotOwnerSeq.Valid && h.SnapshotOwnerSeq.Int64 < 1) {
-			return LocalError{Err: fmt.Errorf("%w: hold %s snapshot owner seq must be positive beside snapshot",
-				errInvalidCommit, h.AuthorizationID)}
-		}
-		if !h.SnapshotOwnerSeq.Valid && (h.SnapshotHash != nil || h.SnapshotUsage != nil || h.ReapBasis != nil) {
-			return LocalError{Err: fmt.Errorf("%w: hold %s carries orphaned snapshot column", errInvalidCommit, h.AuthorizationID)}
-		}
-		if (h.SnapshotHash != nil && len(h.SnapshotHash) == 0) ||
-			(h.SnapshotUsage != nil && len(h.SnapshotUsage) == 0) ||
-			(h.ReapBasis != nil && len(h.ReapBasis) == 0) {
-			return LocalError{Err: fmt.Errorf("%w: hold %s has empty non-null snapshot bytes", errInvalidCommit, h.AuthorizationID)}
-		}
-		if err := record.ValidateStoredHoldUsage(h.SnapshotUsage); err != nil {
-			return LocalError{Err: fmt.Errorf("%w: hold %s snapshot usage: %v", errInvalidCommit, h.AuthorizationID, err)}
+		if why := h.problem(); why != "" {
+			return LocalError{Err: fmt.Errorf("%w: hold %s %s", errInvalidCommit, h.AuthorizationID, why)}
 		}
 		put[h.AuthorizationID] = true
 	}

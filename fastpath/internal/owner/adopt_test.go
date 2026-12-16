@@ -769,3 +769,95 @@ func TestAReapUnderWayWhenAdoptionIsLeftDecidesNothing(t *testing.T) {
 		t.Fatalf("the hold's row adopted: %+v", r)
 	}
 }
+
+// TestHeartbeatBetweenDueAndReapBothDirections verifies that a heartbeat
+// arriving between due() and reap() stops the stale reap and moves the final
+// reap snapshot to HB2 in R2->R1 (clear), R1->R2 (populate), and R2->R2
+// (replace) directions.
+func TestHeartbeatBetweenDueAndReapBothDirections(t *testing.T) {
+	ctx := context.Background()
+	c1 := record.Counts{InputTokens: 1, OutputTokens: 2}
+	c2 := record.Counts{InputTokens: 3, OutputTokens: 4}
+	cases := []struct {
+		name     string
+		hb1C     *record.Counts
+		hb1E     string
+		hb2C     *record.Counts
+		hb2E     string
+		wantKeys bool
+	}{
+		{"r2_to_r1", &c1, "ep-1", nil, "", false},
+		{"r1_to_r2", nil, "", &c2, "ep-2", true},
+		{"r2_to_r2", &c1, "ep-1", &c2, "ep-2", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, sp, rec := adoptFixture(t, func(c *Config) { c.RecordFullHeartbeat = true })
+			sp.expiry = start.Add(2 * time.Hour)
+			a := f.admit(t, 100, true)
+			d1, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{
+				GatewaySeq: 1, Hash: sum("h1"), Usage: 10, Running: 20, Basis: []byte("terms"),
+				Counts: tc.hb1C.Clone(), Endpoint: tc.hb1E,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			due1 := f.lease.due(start.Add(5*time.Minute), time.Minute)
+			if len(due1) != 1 || due1[0].OwnerSeq != 1 {
+				t.Fatalf("due1: %+v", due1)
+			}
+			checkPair(t, "due1", due1[0].Counts, due1[0].Endpoint, tc.hb1C, tc.hb1E)
+
+			if _, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{
+				GatewaySeq: 2, Hash: sum("h2"), Usage: 20, Running: 35, Echoed: d1,
+				Counts: tc.hb2C.Clone(), Endpoint: tc.hb2E,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.lease.reap(due1[0], sum("stale-full")); err != nil {
+				t.Fatal(err)
+			}
+			if ts := terminals(t, f); len(ts) != 0 {
+				t.Fatalf("stale reap was decided after HB2: %+v", ts)
+			}
+			gc, ge := holdPair(f.lease, a)
+			checkPair(t, "hold after ignored reap", gc, ge, tc.hb2C, tc.hb2E)
+
+			var hb2Seq int64
+			for _, r := range f.log.records(t, "lease-1") {
+				if r.Kind == record.Heartbeat && r.Snapshot.GatewaySeq == 2 {
+					hb2Seq = r.Seq
+				}
+			}
+			f.clock.advance(5 * time.Minute)
+			renewAndReap(t, f)
+			_, fulls := rec.published()
+			if len(fulls) != 1 {
+				t.Fatalf("got %d full records, want 1", len(fulls))
+			}
+			var full dueReap
+			if err := json.Unmarshal(fulls[0], &full); err != nil {
+				t.Fatal(err)
+			}
+			if full.OwnerSeq != hb2Seq {
+				t.Fatalf("reaped OwnerSeq=%d, want %d", full.OwnerSeq, hb2Seq)
+			}
+			checkPair(t, "final dueReap", full.Counts, full.Endpoint, tc.hb2C, tc.hb2E)
+			var m map[string]json.RawMessage
+			if err := json.Unmarshal(fulls[0], &m); err != nil {
+				t.Fatal(err)
+			}
+			_, hasC := m["counts"]
+			_, hasE := m["endpoint"]
+			if hasC != tc.wantKeys || hasE != tc.wantKeys {
+				t.Fatalf("final dueReap counts=%v endpoint=%v, want %v: %s", hasC, hasE, tc.wantKeys, fulls[0])
+			}
+			var wantSnap *record.ReapSnapshot
+			if tc.hb2C != nil {
+				wantSnap = &record.ReapSnapshot{Counts: *tc.hb2C, Endpoint: tc.hb2E, Charge: 35}
+			}
+			out, err := f.lease.Settle(ctx, a, 1, sum("late"))
+			assertReapOutcome(t, "final outcome", out, err, 35, false, ptrInt64(hb2Seq), wantSnap)
+		})
+	}
+}

@@ -732,10 +732,11 @@ func (rt *Runtime) drain(ctx context.Context, h *held, at time.Time) {
 			default:
 				// The rows before it stay applied. None after it is, so the
 				// first terminal of an authorization still wins, once the row
-				// or its hold is put right.
-				rt.journal.printf("bad drain row", "auditor: the drain of lease %s stops at a row it cannot apply: %v", h.id, err)
+				// or its hold is put right. Told once a lease, not through the
+				// journal's limit, which would drop a second lease's line.
 				if !h.badRowTold {
 					h.badRowTold = true
+					rt.journal.logf("auditor: the drain of lease %s stops at a row it cannot apply: %v", h.id, err)
 					rt.cfg.Alert(h.id, AlertUnappliableRecord)
 				}
 			}

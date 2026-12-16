@@ -198,6 +198,52 @@ past it, or the lease is closed), and while a hold may have a ceiling an
 owner below PR 3's cuts its stream at the hold, refused rather than
 overcharged (docs/design/fast-admission-streams.md section 12.4,
 "Rollback").
+The fourth is a heartbeat's token counts and endpoint
+(`record.Snapshot.Counts` and `Endpoint`), which a reap answers with
+beside its charge. The release that reads them leaves two of the service's
+defaults off, and the one after it, pinned as above, turns both on: the
+owner's `RecordFullHeartbeat`, which keeps them in its heartbeat, hand-off
+and reap records, and the front door's `AnswerReapSnapshot`, which gives a
+reap's answers `SnapshotSeq` (0 for a hold no heartbeat reached) and
+`Snapshot`. No column is added: an auditor keeps them in
+`tr_lease_hold.snapshot_usage`, behind two bytes that mark the new form.
+Pin either release on the serving nodes, one at a time, and then on
+the load generator. Before the first, audit each workspace with a lease
+with that release's own `fastpathctl`, since the one a node has installed
+does not look at the holds. On a node, with the release's commit and the
+`sha256sums` of its entry ("Taking a pinned release"):
+
+```bash
+(
+set -euo pipefail
+AUDIT="$(mktemp -d)"
+cd "$AUDIT"
+gcloud storage cp gs://tr-fastpath-releases-quill-cloud-proxy/fastpath/COMMIT/SHA256SUMS .
+gcloud storage cp gs://tr-fastpath-releases-quill-cloud-proxy/fastpath/COMMIT/fastpathctl .
+echo "SHA256SUMS_DIGEST  SHA256SUMS" | sha256sum -c -
+sha256sum --ignore-missing -c SHA256SUMS
+chmod +x fastpathctl
+./fastpathctl -database "$DB" audit WORKSPACE
+)
+```
+
+A digest that differs ends it before the audit, with exit 1. Pin only once
+every workspace's audit exits 0 (3 is a problem it lists). An auditor of
+that release refuses a commit that writes a hold whose snapshot is not
+whole, and never reaps a hold that has none and that no hand-off listed, so
+its lease cannot close.
+
+Once the second has run on any node, no node goes below the first: an
+auditor from before it cannot read the records and passes over them with an
+alert, so their lease stops at the gap or closes without them, and it reads
+the column's new form as the old, so that a reap's record loses the counts
+and the endpoint. Turning the two defaults off
+again is safe only while the router does not send the fields. Once it does,
+an owner with them off drops the counts, and a stream admitted then can be
+reaped without them; and the router's reaper takes an answer without
+`SnapshotSeq` as a hold not yet decided. So roll back in the order of "Later
+step 4 rollback sequence" (below), the senders before these two, and going
+forward again repeats its wait for older streams from the new start.
 
 The holds' tables are the same kind of gate, for the stops rather than
 the auditors: a release carrying holds is pinned, and its `fastpathctl`
@@ -205,12 +251,16 @@ and `fastpathwatch` used, only once `tr_fastpath_workspace_hold` and
 `tr_fastpath_kill` are found created or already present in a successful
 control-plane deploy's migration step ("Taking a pinned release").
 
-A field on a front door's or an owner's request (`EchoGranted` on a
-heartbeat) is refused by a node from before it, which decodes strictly. It
-is sent only when set, so nothing changes until a gateway sets it: owners
-take it before front doors, and the control plane sets it only once every
-owner and front door runs a release that takes it (check as "Taking a
-pinned release" below does).
+A field on a front door's or an owner's request (`EchoGranted`, or `Counts`
+and `Endpoint`, on a heartbeat) is refused by a node from before it, which
+decodes strictly. It is sent only when set, so nothing changes until a
+gateway sets it: owners take it before front doors, and the control plane
+sets it only once every owner and front door runs a release that takes it
+(check as "Taking a pinned release" below does). `Counts` and `Endpoint`
+wait longer: the first release of the fourth case above takes them, and its
+owners drop them. The control plane sets `TR_FASTPATH_HEARTBEAT_FIELDS` only
+once every node runs the second, with both defaults on, and the control
+plane's own readers of the answers serve everywhere.
 
 ## Turning the edge on
 

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
 // production is newPeers with the waits the nodes run (service.Defaults):
@@ -182,9 +183,10 @@ func TestNewTakesAPublishsLongestWaitOnlyWhereItFits(t *testing.T) {
 // TestATerminalAnsweredFailedSaysWhy: each terminal the front door answers
 // Failed is counted by why, so the node's line names the cause: a publish
 // not acknowledged within its longest wait, a publish that failed, the
-// gateway's request ending first, the owner's own Failed, an append that
-// failed, and a refused append's disposition read that failed; and taking
-// the tally starts the next.
+// gateway's request ending first, the owner's own Failed or an answer of its
+// that no reap can be, an append that failed, and a refused append's
+// disposition that was not read or no reap can be; and taking the tally
+// starts the next.
 func TestATerminalAnsweredFailedSaysWhy(t *testing.T) {
 	ctx := context.Background()
 	sealed := sealedAt(t, "node-b", "lease-1", "gwa-1")
@@ -227,6 +229,12 @@ func TestATerminalAnsweredFailedSaysWhy(t *testing.T) {
 	failed("an owner's Failed to a refund", func() TerminalAnswer {
 		return f.door.Refund(ctx, RefundOf{Envelope: sealed, Money: []byte("{}")})
 	})
+	f.door.cfg.AnswerReapSnapshot = true
+	f.owners.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Reap, Charge: 31, SnapshotSeq: int64Ptr(2),
+		Snapshot: sampleSnapshot(30)}
+	failed("a reap charged another amount than its snapshot", func() TerminalAnswer {
+		return f.door.Settle(ctx, settle(sealed))
+	})
 
 	f.owners.unreachable["node-b"], f.peers.unreachable["node-b"] = true, true
 	f.store.failAppend = true
@@ -235,11 +243,16 @@ func TestATerminalAnsweredFailedSaysWhy(t *testing.T) {
 	failed("a refused append's disposition read that fails", func() TerminalAnswer {
 		return f.door.Settle(ctx, settle(sealed))
 	})
+	f.store.failDisp = false
+	f.store.disposition = store.Disposition{Outcome: outcomeReapedSnapshot, Snapshot: sampleSnapshot(31)}
+	failed("a disposition with a snapshot and no sequence", func() TerminalAnswer {
+		return f.door.Settle(ctx, settle(sealed))
+	})
 
 	got := f.door.TakeTally()
-	want := Failures{PublishTimeout: 1, PublishError: 1, Gone: 2, Owner: 2, Append: 1, Disposition: 1}
-	if got.Failed != want || got.Published != 3 || got.PublishedLate != 0 || got.Short != 0 {
-		t.Fatalf("the tally: %+v, want %+v failed and 3 published", got, want)
+	want := Failures{PublishTimeout: 1, PublishError: 1, Gone: 2, Owner: 3, Append: 1, Disposition: 2}
+	if got.Failed != want || got.Published != 5 || got.PublishedLate != 0 || got.Short != 0 {
+		t.Fatalf("the tally: %+v, want %+v failed and 5 published", got, want)
 	}
 	if got := f.door.TakeTally(); got != (Tally{}) {
 		t.Fatalf("the next tally: %+v", got)

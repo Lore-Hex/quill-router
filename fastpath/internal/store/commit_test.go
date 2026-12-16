@@ -2434,6 +2434,9 @@ func TestCommitValidateHoldSnapshotGuardsAndWinnerKind(t *testing.T) {
 			h.SnapshotOwnerSeq, h.SnapshotHash, h.SnapshotUsage, h.ReapBasis = spanner.NullInt64{}, nil, nil, nil
 		}),
 		"owner seq without snap seq": mutatePlain(func(h *HoldRow) { h.SnapshotOwnerSeq = spanner.NullInt64{Int64: 1, Valid: true} }),
+		"one hold put twice":         {Ref: ref, PutHolds: []HoldRow{validSnap(), validSnap()}},
+		"missing snap seq":           mutateSnap(func(h *HoldRow) { h.SnapshotSeq = spanner.NullInt64{} }),
+		"missing running charge":     mutateSnap(func(h *HoldRow) { h.RunningCharge = spanner.NullInt64{} }),
 		"owner seq zero":             mutateSnap(func(h *HoldRow) { h.SnapshotOwnerSeq.Int64 = 0 }),
 		"owner seq negative":         mutateSnap(func(h *HoldRow) { h.SnapshotOwnerSeq.Int64 = -1 }),
 		"orphan hash":                mutatePlain(func(h *HoldRow) { h.SnapshotHash = []byte("h") }),
