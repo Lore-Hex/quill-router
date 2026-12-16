@@ -899,8 +899,9 @@ gcloud logging read \
   --project=$PROJECT --limit=200 --format='table(insertId,timestamp,jsonPayload.MESSAGE)'
 ```
 
-Successful commits bucket by `minuteEnd(commitTs)` (exclusive UTC minute end);
-failed, skipped, and zero-timestamp attempts bucket by `minuteEnd(clock)`. An
+Attempts with a commit timestamp bucket by `minuteEnd(commitTs)` (exclusive UTC
+minute end), malformed results included; the rest, failed and skipped, bucket by
+`minuteEnd(clock)`. An
 attempt finishing for a bucket at or before `lastEmittedEnd` is routed whole
 (never split or dropped) into `lastEmittedEnd + 1m` and increments both
 `late_attempts` and `late_total`.
@@ -932,8 +933,8 @@ retained deliveries are bounded only by time and memory and are monitored via
 | `window_end` | Timestamp (RFC3339 UTC) | Exclusive end boundary of the 1-minute bucket. | Deduplicate overlapping retries by `insertId`, sort by `window_end`, and require every 1-minute step from `L_0` through `DECISION_UTC` exactly once. Each 10-minute bucket `bucket_end_j` owns `bucket_end_j - 9m .. bucket_end_j`. |
 | `period_s` | Integer (`0..60`) | Whole seconds covered by the bucket (`0..59` for startup or shutdown partial; `60` for full minutes). | Require `L_0.period_s` in `0..59` and `period_s == 60` on every line after `L_0` through `DECISION_UTC` (including all 10 lines of each bucket). |
 | `rounds` | Counter (sum) | `Runtime.round` calls recorded in the minute. | Diagnostic activity count; quiet minutes still emit `rounds > 0` when the loop ticks. |
-| `attempts` | Counter (sum) | Entries into `runCommit` (primary, solo fallback, and `stopAtGap`), including `skipped`. | Checked against `successes + failures + skipped`; summed per 10-minute bucket to compute `node_invocations = node_attempts - node_skipped`. |
-| `successes` | Counter (sum) | `err == nil` commits with `malformed == 0`. | Checked against `attempts` and `stats_callbacks`; summed as `node_successes` for the lower bound on `commit_attempt_count`, the `avg_bytes` comparison, and requiring `sum(node_successes) >= 1`. |
+| `attempts` | Counter (sum) | Entries into `runCommit` (primary, solo fallback, and `stopAtGap`), including `skipped`. | Checked against `successes + failures + skipped`; summed per 10-minute bucket to compute `node_invocations = node_attempts - node_skipped`, which must equal Spanner's `attempt_count - commit_retry_count`. |
+| `successes` | Counter (sum) | `err == nil` commits with `malformed == 0`. | Checked against `attempts` and `stats_callbacks`; summed as `node_successes`, and requiring `sum(node_successes) >= 1`. |
 | `failures` | Counter (sum) | Commits returning `err != nil`, plus `err == nil` commits with `malformed > 0`. | Must be `0` across `L_0..DECISION_UTC` (and any later line returned before `COLLECT_UTC`). |
 | `skipped` | Counter (sum) | `runCommit` entries skipped because `ctx.Err() != nil` before calling `Store.Commit`. | Subtracted from `attempts` for `node_invocations`; must be `0` across `L_0..DECISION_UTC`. |
 | `failure_classes` | String (`none` or `Class:count,...`) | Failure counts by `errorClass(err)` (or `malformed`), sorted with no spaces. | Counts must sum to `failures`; must be `none` when `failures == 0`. |
@@ -954,7 +955,7 @@ retained deliveries are bounded only by time and memory and are monitored via
 | `max_batch` | Max (do not sum) | Largest `len(reqs)` attempted in the minute. | Diagnostic context (for batch sizing up to `MaxBatch = 100`). |
 | `max_batch_ms` | Max (do not sum) | Longest single `Store.Commit` duration in ms in the minute. | Diagnostic context (compare against 15 s `StoreDeadline` and ~45 s with rollback). |
 | `max_round_ms` | Max (do not sum) | Longest `Runtime.round` duration in ms in the minute (accumulated across rounds, not overwritten). | Diagnostic context for multi-batch rounds. |
-| `est_bytes_sum` | Counter (sum, clamped at `MaxInt64`) | Sum of `EstBytes` across clean single-callback committed transactions. | Summed per 10-minute bucket as `node_est_bytes_sum`; gate checks unrounded `avg_bytes <= node_est_bytes_sum / node_successes` (or `avg_bytes * node_successes <= node_est_bytes_sum`). |
+| `est_bytes_sum` | Counter (sum, clamped at `MaxInt64`) | Sum of `EstBytes` across clean single-callback committed transactions. | Summed per 10-minute bucket as `node_est_bytes_sum`; gate checks unrounded `avg_bytes * attempt_count <= node_est_bytes_sum`. |
 | `est_bytes_max` | Max (do not sum) | Maximum per-transaction `EstBytes` in the minute. | Diagnostic context (compare against `MaxCommitBytes`). |
 | `est_mut_sum` | Counter (sum, clamped at `MaxInt64`) | Sum of `EstMutations` across clean single-callback committed transactions. | Diagnostic context beside `actual_mut_sum`. |
 | `est_mut_max` | Max (do not sum) | Maximum per-transaction `EstMutations` in the minute. | Diagnostic context (compare against `MaxCommitMutations`). |
