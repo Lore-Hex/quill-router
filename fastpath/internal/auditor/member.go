@@ -845,6 +845,11 @@ func (l *Lease) manifest(r record.Record) {
 			if h.row.SnapshotOwnerSeq.Valid &&
 				(!row.SnapshotOwnerSeq.Valid || h.row.SnapshotOwnerSeq.Int64 > row.SnapshotOwnerSeq.Int64) {
 				row, older = h.row, row
+				// An earlier release stored any usage that was not empty. A
+				// commit refuses what does not decode, and a reap omits it.
+				if record.ValidateStoredHoldUsage(row.SnapshotUsage) != nil {
+					row.SnapshotUsage = nil
+				}
 			} else {
 				older = h.row
 			}

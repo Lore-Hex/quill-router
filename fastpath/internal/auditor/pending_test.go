@@ -1550,6 +1550,9 @@ func BenchmarkASweep(b *testing.B) {
 	}
 }
 
+// goodCounts is a valid counts field, so that only the endpoint beside it is bad.
+const goodCounts = `"counts":{"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"input_tokens":1,"output_tokens":0,"price_tier_input_tokens":0,"reasoning_tokens":0},`
+
 func TestPendingWorkIsolationOffline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -1579,8 +1582,8 @@ func TestPendingWorkIsolationOffline(t *testing.T) {
 	b64Good := base64.StdEncoding.EncodeToString(dGood[:])
 	b64Later := base64.StdEncoding.EncodeToString(dLater[:])
 
-	workRawFF := append([]byte(`{"v":1,"est":100,"digest":"`+b64Bad+`","snap":1,"endpoint":"bad`), 0xff, '"', '}')
-	workLoneSurr := []byte(`{"v":1,"est":100,"digest":"` + b64Bad + `","snap":1,"endpoint":"\uD800"}`)
+	workRawFF := append([]byte(`{"v":1,"est":100,"digest":"`+b64Bad+`","snap":1,`+goodCounts+`"endpoint":"bad`), 0xff, '"', '}')
+	workLoneSurr := []byte(`{"v":1,"est":100,"digest":"` + b64Bad + `","snap":1,` + goodCounts + `"endpoint":"\uD800"}`)
 	workBadCounts := []byte(`{"v":1,"est":100,"digest":"` + b64Bad + `","snap":1,"counts":"bad","endpoint":"ep-1"}`)
 	workNegCounts := []byte(`{"v":1,"est":100,"digest":"` + b64Bad + `","snap":1,"counts":{"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"input_tokens":-1,"output_tokens":0,"price_tier_input_tokens":0,"reasoning_tokens":0},"endpoint":"ep-1"}`)
 	workBadSnap := []byte(`{"v":1,"est":100,"digest":"` + b64Bad + `","snap":"bad"}`)
@@ -1957,12 +1960,12 @@ func TestPendingWorkIsolationEmulator(t *testing.T) {
 
 	t.Run("raw_0xff", func(t *testing.T) {
 		runVariant(t, func(d string) []byte {
-			return append([]byte(`{"v":1,"est":100,"digest":"`+d+`","snap":1,"endpoint":"bad`), 0xff, '"', '}')
+			return append([]byte(`{"v":1,"est":100,"digest":"`+d+`","snap":1,`+goodCounts+`"endpoint":"bad`), 0xff, '"', '}')
 		}, true)
 	})
 	t.Run("lone_surrogate", func(t *testing.T) {
 		runVariant(t, func(d string) []byte {
-			return []byte(`{"v":1,"est":100,"digest":"` + d + `","snap":1,"endpoint":"\uD800"}`)
+			return []byte(`{"v":1,"est":100,"digest":"` + d + `","snap":1,` + goodCounts + `"endpoint":"\uD800"}`)
 		}, true)
 	})
 	t.Run("bad_counts", func(t *testing.T) {

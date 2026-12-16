@@ -9251,6 +9251,7 @@ func TestAuditorSnapshotAndLegacyTransitionEmulator(t *testing.T) {
 	aDrainZeroCost := newAuth(f.ref.LeaseID)
 	aDrainZero := newAuth(f.ref.LeaseID)
 	aDrainCorrupt := newAuth(f.ref.LeaseID)
+	aListedCorrupt := newAuth(f.ref.LeaseID)
 	neighborRef := f.grant()
 	aNeighbor := newAuth(neighborRef.LeaseID)
 
@@ -9283,11 +9284,12 @@ func TestAuditorSnapshotAndLegacyTransitionEmulator(t *testing.T) {
 	listZero := []record.HeldHold{{Auth: aDrainZero, Estimate: 100, Deadline: deadline, Boot: boot}}
 	ch := chunkRec(8, listZero...)
 	mn := manifestRec(9, digestOf(t, listZero...), 8)
+	hbLC := hb(10, aListedCorrupt, 2, 10)
 
 	// Apply records to both f.ref and neighborRef and commit together (non-poisoning).
 	handleAll(rt,
 		on(t, f.ref, hbOW), on(t, f.ref, hbOZC), on(t, f.ref, hbDW), on(t, f.ref, hbDZC), on(t, f.ref, hbDC),
-		on(t, f.ref, reapOW), on(t, f.ref, reapOZC), on(t, f.ref, ch), on(t, f.ref, mn),
+		on(t, f.ref, reapOW), on(t, f.ref, reapOZC), on(t, f.ref, ch), on(t, f.ref, mn), on(t, f.ref, hbLC),
 		on(t, neighborRef, hb(1, aNeighbor, 1, 3)),
 	)
 	round(rt)
@@ -9297,8 +9299,9 @@ func TestAuditorSnapshotAndLegacyTransitionEmulator(t *testing.T) {
 	corruptRaw := []byte{0x01, 0x02, 'b', 'a', 'd'}
 	if _, err := f.db.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 		_, err := txn.Update(ctx, spanner.Statement{
-			SQL:    `UPDATE tr_lease_hold SET snapshot_usage = @u WHERE workspace_id = @w AND lease_id = @l AND authorization_id = @a`,
-			Params: map[string]any{"u": corruptRaw, "w": f.ref.Workspace, "l": f.ref.LeaseID, "a": aDrainCorrupt},
+			SQL: `UPDATE tr_lease_hold SET snapshot_usage = @u
+			       WHERE workspace_id = @w AND lease_id = @l AND authorization_id IN UNNEST(@a)`,
+			Params: map[string]any{"u": corruptRaw, "w": f.ref.Workspace, "l": f.ref.LeaseID, "a": []string{aDrainCorrupt, aListedCorrupt}},
 		})
 		return err
 	}); err != nil {
@@ -9308,6 +9311,28 @@ func TestAuditorSnapshotAndLegacyTransitionEmulator(t *testing.T) {
 	hh.mu.Lock()
 	rt.dropLease(hh)
 	hh.mu.Unlock()
+
+	// A chunk older than a stored snapshot that does not decode lists the hold
+	// without those bytes, and the neighbor's records commit too.
+	older := hb(9, aListedCorrupt, 1, 3)
+	listed := record.HeldHold{Auth: aListedCorrupt, Estimate: 100, Deadline: deadline, Boot: boot,
+		SnapshotSeq: 9, Basis: []byte("terms"), Snapshot: older.Snapshot}
+	handleAll(rt, on(t, f.ref, chunkRec(11, listed)), on(t, f.ref, manifestRec(12, digestOf(t, listed), 11)),
+		on(t, neighborRef, hb(2, aNeighbor, 2, 4)))
+	round(rt)
+	if nld, err := f.s.Load(ctx, neighborRef); err != nil || nld.Lease.AppliedSeq != 2 {
+		t.Fatalf("neighbor did not commit: %+v err=%v", nld.Lease, err)
+	}
+	lld, err := f.s.Load(ctx, f.ref)
+	if err != nil || lld.Lease.AppliedSeq != 12 {
+		t.Fatalf("manifest over an undecodable snapshot did not commit: %+v err=%v", lld.Lease, err)
+	}
+	for _, h := range lld.Holds {
+		if h.AuthorizationID == aListedCorrupt && (!h.Listed || h.SnapshotUsage != nil || h.SnapshotOwnerSeq.Int64 != 10 ||
+			h.RunningCharge.Int64 != 10 || !bytes.Equal(h.SnapshotHash, hbLC.Snapshot.Hash)) {
+			t.Fatalf("listed hold = %+v", h)
+		}
+	}
 
 	if ok, _, err := f.s.OwnerMarkDraining(ctx, grantee, f.ref); err != nil || !ok {
 		t.Fatalf("OwnerMarkDraining: %v %v", ok, err)
@@ -9327,7 +9352,7 @@ func TestAuditorSnapshotAndLegacyTransitionEmulator(t *testing.T) {
 	late := max(row.Expiry.UnixNano(), deadline.UnixNano())
 	lateT := time.Unix(0, late).UTC().Add(time.Hour)
 	clock = lateT
-	tickAt(lateT) // reaps aDrainWrap, aDrainZeroCost, aDrainZero, aDrainCorrupt
+	tickAt(lateT) // reaps aDrainWrap, aDrainZeroCost, aDrainZero, aDrainCorrupt, aListedCorrupt
 	round(rt)
 	tickAt(lateT.Add(time.Second)) // applies drain rows
 	round(rt)
@@ -9338,13 +9363,13 @@ func TestAuditorSnapshotAndLegacyTransitionEmulator(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.records.mu.Lock()
-	if len(f.records.got) != 4 {
-		t.Fatalf("expected 4 published reap records, got %v", f.records.got)
+	if len(f.records.got) != 5 {
+		t.Fatalf("expected 5 published reap records, got %v", f.records.got)
 	}
 	for i, key := range f.records.got {
 		auth, _, _ := strings.Cut(key, "/")
 		data := f.records.data[i]
-		if auth == aDrainCorrupt {
+		if auth == aDrainCorrupt || auth == aListedCorrupt {
 			if bytes.Contains(data, corruptRaw) || bytes.Contains(data, []byte(base64.StdEncoding.EncodeToString(corruptRaw))) {
 				t.Fatalf("corrupt bytes leaked into published reapRecord: %s", data)
 			}
@@ -9391,6 +9416,9 @@ func TestAuditorSnapshotAndLegacyTransitionEmulator(t *testing.T) {
 	var drainVer int64
 	for _, pk := range packs {
 		for _, w := range pk.Winners {
+			if w.AuthorizationID == aListedCorrupt && w.Charge != 10 {
+				t.Errorf("reap over an undecodable snapshot charged %d, want 10", w.Charge)
+			}
 			if w.AuthorizationID == aDrainWrap {
 				drainVer = pk.CommitVersion
 			}
@@ -9417,6 +9445,7 @@ func TestAuditorSnapshotAndLegacyTransitionEmulator(t *testing.T) {
 	checkDisp("winner", aDrainZeroCost, 4, &record.ReapSnapshot{Counts: *cZero, Endpoint: "ep-dz", Charge: 0})
 	checkDisp("winner", aDrainZero, 0, nil)
 	checkDisp("winner", aDrainCorrupt, 5, nil)
+	checkDisp("winner", aListedCorrupt, 10, nil)
 
 	// Delete tr_lease and verify identical Disposition from tr_lease_record fallback.
 	if _, err := f.db.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {

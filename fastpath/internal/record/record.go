@@ -166,23 +166,15 @@ func (s *Snapshot) UnmarshalJSON(data []byte) error {
 			}
 		}
 	}
-	rawCounts, hasCounts := fields["counts"]
+	_, hasCounts := fields["counts"]
 	rawEndpoint, hasEndpoint := fields["endpoint"]
 	if hasCounts != hasEndpoint {
 		return errors.New("record: snapshot counts and endpoint must be paired")
 	}
-	var counts *Counts
-	var endpoint string
-	if hasCounts {
-		c, err := DecodeCounts(rawCounts)
-		if err != nil {
+	if hasEndpoint {
+		if _, err := DecodeStrictEndpoint(rawEndpoint); err != nil {
 			return err
 		}
-		ep, err := DecodeStrictEndpoint(rawEndpoint)
-		if err != nil {
-			return err
-		}
-		counts, endpoint = &c, ep
 	}
 	type wireSnapshot Snapshot
 	var w wireSnapshot
@@ -191,8 +183,6 @@ func (s *Snapshot) UnmarshalJSON(data []byte) error {
 	if err := dec.Decode(&w); err != nil {
 		return fmt.Errorf("record: %w", err)
 	}
-	w.Counts = counts
-	w.Endpoint = endpoint
 	*s = Snapshot(w)
 	return nil
 }

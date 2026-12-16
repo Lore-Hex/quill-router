@@ -2378,6 +2378,7 @@ func TestHeartbeatReplaceClearManifestMergeAndReapUnwrap(t *testing.T) {
 		wantBoot  []byte
 	}{
 		{"existing_wrapped_higher", 3, wrapW, sum("w"), 10, []byte("terms"), nil, 2, snapL, boot, wrapW, sum("w"), 10, 3, boot},
+		{"existing_undecodable_higher", 3, []byte{0x01, 0x02}, sum("w"), 10, []byte("terms"), boot, 2, snapL, boot, nil, sum("w"), 10, 3, boot},
 		{"existing_legacy_higher", 3, legacyL, sum("l"), 12, []byte("terms"), boot, 2, snapW, []byte("b2"), legacyL, sum("l"), 12, 3, boot},
 		{"chunk_wrapped_higher", 2, legacyL, sum("l"), 12, []byte("terms"), boot, 3, snapW, nil, wrapW, sum("w"), 10, 3, boot},
 		{"chunk_legacy_higher", 2, wrapW, sum("w"), 10, []byte("terms"), boot, 3, snapL, nil, legacyL, sum("l"), 12, 3, boot},
@@ -2411,7 +2412,7 @@ func TestHeartbeatReplaceClearManifestMergeAndReapUnwrap(t *testing.T) {
 		apply(t, lm, Applied, chunkRec(4, hh), manifestRec(5, digestOf(t, hh), 4))
 		assertIncrementalExact(t, lm, mc.name)
 		gotRow := lm.holds["a"].row
-		if !gotRow.Listed || !bytes.Equal(gotRow.SnapshotUsage, mc.wantUsage) || !bytes.Equal(gotRow.SnapshotHash, mc.wantHash) ||
+		if !gotRow.Listed || !bytesEqualNil(gotRow.SnapshotUsage, mc.wantUsage) || !bytes.Equal(gotRow.SnapshotHash, mc.wantHash) ||
 			gotRow.RunningCharge.Int64 != mc.wantRun || gotRow.SnapshotOwnerSeq.Int64 != mc.wantSeq {
 			t.Errorf("%s: got row %+v", mc.name, gotRow)
 		}
@@ -2768,20 +2769,29 @@ func TestApplyRowReapGuards(t *testing.T) {
 		assertLeaseUnchanged(t, tc.name, before, l)
 	}
 
-	// Guard runs before ErrPackFull and ErrWinnerTooLarge.
-	lf := newDraining(withHold(func(h *store.HoldRow) { h.Listed = false }))
-	_ = lf.ApplyRow(store.DrainRow{AuthorizationID: "seed", RecordID: "s1", Kind: "refund", Money: []byte(`{}`), Cause: "c"})
-	_ = lf.setMaxCommitBytes(1)
-	_ = lf.setMaxPackCellBytes(10)
-	_ = lf.setMaxPackBytes(10)
-	bigInvalid := baseRow("a")
-	bigInvalid.Money = bytes.Repeat([]byte("m"), 100)
-	before := cloneLease(lf)
-	err := lf.ApplyRow(bigInvalid)
-	if err == nil || errors.Is(err, ErrPackFull) || errors.Is(err, ErrWinnerTooLarge) {
-		t.Fatalf("guard precedence: err=%v, want non-budget error before preflight", err)
+	// The guard runs before each size limit. The same row passes the guard
+	// with a listed hold, and the limit refuses it.
+	for _, tc := range []struct {
+		limit func(*Lease) error
+		want  error
+	}{
+		{func(l *Lease) error { return l.setMaxCommitBytes(1) }, ErrPackFull},
+		{func(l *Lease) error { return errors.Join(l.setMaxPackBytes(10), l.setMaxPackCellBytes(10)) }, ErrWinnerTooLarge},
+	} {
+		for _, listed := range []bool{true, false} {
+			l := newDraining(withHold(func(h *store.HoldRow) { h.Listed = listed }))
+			seed := store.DrainRow{AuthorizationID: "seed", RecordID: "s1", Kind: "refund", Money: []byte(`{}`), Cause: "c"}
+			if err := errors.Join(l.ApplyRow(seed), tc.limit(l)); err != nil {
+				t.Fatal(err)
+			}
+			before := cloneLease(l)
+			err := l.ApplyRow(baseRow("a"))
+			if errors.Is(err, tc.want) != listed || err == nil || !listed && (errors.Is(err, ErrPackFull) || errors.Is(err, ErrWinnerTooLarge)) {
+				t.Errorf("limit %v, listed %v: ApplyRow err = %v", tc.want, listed, err)
+			}
+			assertLeaseUnchanged(t, "guard precedence", before, l)
+		}
 	}
-	assertLeaseUnchanged(t, "guard precedence", before, lf)
 }
 
 func TestR1ReadsSerializedR2AndPreUpgradeFixtures(t *testing.T) {

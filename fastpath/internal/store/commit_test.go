@@ -2429,7 +2429,10 @@ func TestCommitValidateHoldSnapshotGuardsAndWinnerKind(t *testing.T) {
 		return CommitRequest{Ref: ref, PutHolds: []HoldRow{h}}
 	}
 	for name, bad := range map[string]CommitRequest{
-		"missing owner seq":          mutateSnap(func(h *HoldRow) { h.SnapshotOwnerSeq = spanner.NullInt64{} }),
+		"missing owner seq": mutateSnap(func(h *HoldRow) { h.SnapshotOwnerSeq = spanner.NullInt64{} }),
+		"missing owner seq, no bytes": mutateSnap(func(h *HoldRow) {
+			h.SnapshotOwnerSeq, h.SnapshotHash, h.SnapshotUsage, h.ReapBasis = spanner.NullInt64{}, nil, nil, nil
+		}),
 		"owner seq without snap seq": mutatePlain(func(h *HoldRow) { h.SnapshotOwnerSeq = spanner.NullInt64{Int64: 1, Valid: true} }),
 		"owner seq zero":             mutateSnap(func(h *HoldRow) { h.SnapshotOwnerSeq.Int64 = 0 }),
 		"owner seq negative":         mutateSnap(func(h *HoldRow) { h.SnapshotOwnerSeq.Int64 = -1 }),

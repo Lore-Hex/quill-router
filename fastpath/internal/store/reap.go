@@ -144,7 +144,7 @@ func (s *Store) Reap(ctx context.Context, ref LeaseRef, readVersion int64, tick 
 				return fmt.Errorf("store: a reap of %s has invalid snapshot state for record %d (hold %d)",
 					r.AuthorizationID, r.SnapshotOwnerSeq, seq.Int64)
 			}
-		} else if !listed || hasEvidence || r.SnapshotOwnerSeq != 0 || r.Charge != 0 {
+		} else if !listed || hasEvidence || r.SnapshotOwnerSeq != 0 {
 			return fmt.Errorf("store: a zero reap of %s requires a listed hold with no snapshot evidence",
 				r.AuthorizationID)
 		}
