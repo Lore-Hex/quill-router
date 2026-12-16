@@ -3,7 +3,7 @@ from typing import Any
 
 import pytest
 
-from scripts.pricing.deepinfra_native import drex_row
+from scripts.pricing.deepinfra_native import decision_row
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS
 from trusted_router.catalog_ingest import _apply_provider_manifest_expiry
 from trusted_router.provider_contracts import (
@@ -32,8 +32,8 @@ def test_typed_prepaid_only(model: str) -> None:
         offer["pricing"] = {**OFFER["pricing"], "discount": None, "short": "$0.06 / 1M tokens",
                             "cents_per_input_token": 0.000006}
         for bad in ({"discount": 0.5}, {"cents_per_input_token": 0.000012}, {"cents_per_output_token": 0.1}):
-            assert drex_row({**offer, "pricing": {**offer["pricing"], **bad}}, SEEN) is None
-    row = drex_row(offer, SEEN)
+            assert decision_row(model, {**offer, "pricing": {**offer["pricing"], **bad}}, SEEN) is None
+    row = decision_row(model, offer, SEEN)
     assert row and decision_manifest_price_is_valid(row)
     assert (row["input_token_price_per_m"], row["output_token_price_per_m"]) == (60_000 if v2 else 120_000, 0)
     assert not decision_manifest_price_is_valid({**row, "upstream_id": "other"})
@@ -68,7 +68,7 @@ def test_any_route_is_the_reviewed_decision_route(model: str) -> None:
     {"type": "image"}, {"table": []}, {"rate_per_input_token_cached": 0.5},
 ])
 def test_unreviewed_offer_cannot_renew(change: dict[str, Any]) -> None:
-    assert drex_row({**OFFER, "pricing": {**OFFER["pricing"], **change}}, SEEN) is None
+    assert decision_row(OFFER["model_name"], {**OFFER, "pricing": {**OFFER["pricing"], **change}}, SEEN) is None
 
 
 # The 2026-12 deprecation arrived as `deprecated` on DeepInfra's public list;
@@ -78,7 +78,7 @@ def test_unreviewed_offer_cannot_renew(change: dict[str, Any]) -> None:
     {"type": "text-generation"}, {"max_tokens": 131072}, {"model_name": "nace-ai/drex-max-v2"},
 ])
 def test_unreviewed_model_cannot_renew(change: dict[str, Any]) -> None:
-    assert drex_row({**OFFER, **change}, SEEN) is None
+    assert decision_row(OFFER["model_name"], {**OFFER, **change}, SEEN) is None
 
 
 def test_expiry_scope(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -89,7 +89,7 @@ def test_expiry_scope(monkeypatch: pytest.MonkeyPatch) -> None:
     routes = {k: e for k, e in MODEL_ENDPOINTS.items() if e.provider == "deepinfra"}
     assert len(routes) > 2
     for k, e in _apply_provider_manifest_expiry(routes).items():
-        if e.model_id in DREX_DECISIONS:
+        if e.model_id in DREX_DECISIONS or e.model_id == "nvidia/nemotron-3.5-decision-8b":
             assert not e.catalog_is_current(at=SEEN)
         else:
             assert e == routes[k]

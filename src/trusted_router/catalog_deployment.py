@@ -25,7 +25,6 @@ from trusted_router.provider_contracts import (
     DEEPINFRA_RERANK_ADDITIONS,
     DEEPINFRA_TTS_NATIVE,
     DEEPINFRA_VOXTRAL_NATIVE,
-    DREX_DECISIONS,
     FAL_SQUARE_IMAGES,
     GCP_METERED_ASR_ROUTES,
     GCP_NATIVE_SPEECH,
@@ -100,10 +99,6 @@ def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: st
     if endpoint.model_id in SYSTEM_ONE_ROUTES and (
         endpoint.usage_type != "Credits"
         or (endpoint.provider, endpoint.upstream_id) != SYSTEM_ONE_ROUTES[endpoint.model_id]
-    ):
-        return False
-    if endpoint.model_id in DREX_DECISIONS and (
-        endpoint.provider != "deepinfra" or endpoint.usage_type != "Credits" or endpoint.upstream_id != endpoint.model_id
     ):
         return False
     if endpoint.model_id in GCP_NATIVE_SPEECH and (
@@ -199,7 +194,7 @@ def apply_gateway_admission_holds(
             (endpoint.provider in {"maple", "confidential-ai"} or bedrock_runtime or google_decision
              or tinfoil_inkling or xai_image or route == ("phala", PHALA_QWEN_EMBED)
              or mistral_typed or gcp_native or alibaba_image or deepinfra_audio
-             or endpoint.model_id in DREX_DECISIONS or endpoint.model_id in SYSTEM_ONE_ROUTES
+             or endpoint.model_id in SYSTEM_ONE_ROUTES
              or endpoint.model_id == HY_IMAGE or endpoint.model_id in GOOGLE_SQUARE_IMAGES
              or endpoint.model_id in ATLAS_IMAGES
              or endpoint.model_id in GCP_NATIVE_SPEECH

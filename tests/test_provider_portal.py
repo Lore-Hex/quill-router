@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from trusted_router.storage import STORE
 
 
-def _login(client: TestClient, email: str = "rob@neurometric.ai") -> str:
+def _login(client: TestClient, email: str = "ops@provider.example") -> str:
     user = STORE.ensure_user(email, email=email, trial_credit_microdollars=0)
     raw, _ = STORE.create_auth_session(
         user_id=user.id,

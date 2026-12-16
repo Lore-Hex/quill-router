@@ -2510,21 +2510,15 @@
     {
       "display_name": "nvidia/nemotron-3.5-decision-8b",
       "title": "nvidia/nemotron-3.5-decision-8b",
-      "model_type": "chat",
-      "input_modalities": [
-        "text"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "endpoints": [
-        "chat/completions"
-      ],
+      "model_type": "discovery",
+      "input_modalities": [],
+      "output_modalities": [],
+      "endpoints": [],
       "status": 1,
       "id": "nvidia/nemotron-3.5-decision-8b",
       "upstream_id": "nvidia/nemotron-3.5-decision-8b",
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "unsupported-chat-endpoint",
       "input_token_price_per_m": 2000000,
       "output_token_price_per_m": 10000000
     }

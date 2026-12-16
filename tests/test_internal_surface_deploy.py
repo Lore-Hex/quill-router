@@ -22,6 +22,7 @@ EXPECTED_SECRETS = {
     "TR_STAGE_D_PROBE_API_KEY": "trustedrouter-stage-d-probe-api-key:latest",
     "TR_INTERNAL_GATEWAY_TOKEN": "trustedrouter-internal-gateway-token:latest",
     "TR_OPERATOR_TOKEN": "trustedrouter-operator-token:latest",
+    "TR_OPERATOR_IDENTITIES": "trustedrouter-operator-identities:latest",
     "TR_OBSERVER_INTERNAL_TOKEN": "trustedrouter-observer-internal-token:latest",
     "TR_SYNTHETIC_MONITOR_API_KEY": (
         "trustedrouter-synthetic-monitor-api-key:latest"
@@ -49,6 +50,7 @@ SECRET_VALUES = {
     "TR_STAGE_D_PROBE_API_KEY": "probe-" + "d" * 40,
     "TR_INTERNAL_GATEWAY_TOKEN": "gateway-" + "g" * 40,
     "TR_OPERATOR_TOKEN": "operator-" + "p" * 40,
+    "TR_OPERATOR_IDENTITIES": "ops@example.com",
     "TR_OBSERVER_INTERNAL_TOKEN": "observer-" + "o" * 40,
     "TR_SYNTHETIC_MONITOR_API_KEY": "monitor-" + "m" * 40,
     "TR_SENTRY_DSN": "https://example@example.ingest.sentry.io/1",
@@ -64,7 +66,6 @@ EXPECTED_ENV_NAMES = {
     "TR_ENVIRONMENT",
     "TR_SERVICE_SURFACE",
     "TR_WORKSPACE_ORIGIN_PEER_CHECKS_ENABLED",
-    "TR_OPERATOR_IDENTITIES",
     "TR_RELEASE",
     "TR_TRUSTED_DOMAIN",
     "TR_TRUSTED_DOMAIN_ALIASES",
@@ -528,3 +529,70 @@ def test_internal_refuses_a_legacy_revision_that_still_uses_bigtable(
     assert run.returncode != 0, summarise(run)
     assert message in run.stderr
     assert not any(call[3:5] == ["run", "deploy"] for call in run.calls)
+
+
+def test_internal_deploy_emits_no_address_literal_and_checks_secret_iam(
+    harness: DeployScriptHarness,
+) -> None:
+    run = harness.run(
+        SCRIPT,
+        args=("companion",),
+        extra_env={"TR_OPERATOR_IDENTITIES": "ops@example.com"},
+    )
+    assert run.returncode == 0, summarise(run)
+    for call in _deploy_calls(run):
+        assert "TR_OPERATOR_IDENTITIES" not in _mapping(call, "--set-env-vars", "|")
+        assert (
+            _mapping(call, "--set-secrets", ",")["TR_OPERATOR_IDENTITIES"]
+            == "trustedrouter-operator-identities:latest"
+        )
+    assert any(
+        call[3:6] == ["secrets", "describe", "trustedrouter-operator-identities"]
+        for call in run.calls
+    )
+    assert any(
+        call[3:6] == ["secrets", "get-iam-policy", "trustedrouter-operator-identities"]
+        for call in run.calls
+    )
+    assert "ops@example.com" not in run.stdout + run.stderr
+    for call in run.calls:
+        for argument in call:
+            assert "ops@example.com" not in argument, call
+            assert "@example.com" not in argument, call
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [{"name": "TR_OPERATOR_IDENTITIES", "value": "legacy-ops@example.com"}, None],
+    ids=["plain-env", "absent"],
+)
+def test_internal_deploy_refuses_legacy_revision_without_operator_identities_secret(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    replacement: dict[str, str] | None,
+) -> None:
+    original = SCRIPT_FIXTURES[SCRIPT]
+    responses: list[tuple[str, str]] = []
+    for pattern, response in original.responses:
+        if "revisions describe trusted-router-active" in pattern:
+            revision = json.loads(response)
+            env_items = [
+                item
+                for item in revision["spec"]["containers"][0]["env"]
+                if item.get("name") != "TR_OPERATOR_IDENTITIES"
+            ]
+            if replacement is not None:
+                env_items.append(replacement)
+            revision["spec"]["containers"][0]["env"] = env_items
+            response = json.dumps(revision, separators=(",", ":"))
+        responses.append((pattern, response))
+    monkeypatch.setitem(SCRIPT_FIXTURES, SCRIPT, replace(original, responses=tuple(responses)))
+    run = DeployScriptHarness(tmp_path / "internal-plain-operator-env").run(
+        SCRIPT, args=("companion",),
+    )
+    assert run.returncode != 0
+    assert "lacks required secret binding TR_OPERATOR_IDENTITIES" in run.stderr
+    assert not any(call[3:5] == ["run", "deploy"] for call in run.calls)
+    assert "legacy-ops@example.com" not in run.stdout + run.stderr
+    for call in run.calls:
+        assert not any("legacy-ops@example.com" in arg for arg in call), call

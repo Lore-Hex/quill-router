@@ -39,15 +39,15 @@ Index:
 
 ## <a id="retirement-notices"></a>Preview and enable route retirement notices
 
-`TR_RETIREMENT_NOTICES_MODE` defaults to `off`, including in
-`scripts/deploy/rollout.sh`. Change the checked-in rollout setting to `preview`
-first. The control/combined service runs the same in-process startup loop used
-by activation reminders: an initial pass after 5–30 seconds, then every 24
+`TR_RETIREMENT_NOTICES_MODE` defaults to `off` in application settings;
+production `scripts/deploy/rollout.sh` sets it to `preview`. The
+control/combined service runs the same in-process startup loop used by
+activation reminders: an initial pass after 5 to 30 seconds, then every 24
 hours. No additional cron or public route is needed.
 
 Preview sends one summary per UTC day to
-`TR_RETIREMENT_NOTICES_PREVIEW_EMAIL` (Joseph's operational-report address in
-the rollout), or logs it when the address is unset. It lists workspace IDs,
+`TR_RETIREMENT_NOTICES_PREVIEW_EMAIL` (bound from Secret Manager
+`trustedrouter-retirement-notices-preview-email` in the rollout), or logs it when the address is unset. It lists workspace IDs,
 eligible recipient counts, models, UTC cutovers and impact; it contains no
 customer addresses or workspace names. The daily report uses the existing
 durable event replay guard, so concurrent replicas do not each email a report.
@@ -743,7 +743,7 @@ If Phala 401s after a re-enable:
    with a `phala/<model>` id. If 200, secret is fine; rebuild enclave.
 2. If 401, get a fresh confidential-tier key from `cloud.phala.com` and
    follow [Rotate a key](#rotate-key).
-3. Email Yan @ Phala (`leechael@phala.network`) if Phala-side has issues.
+3. Email our Phala contact (kept with the operator's private contacts) if Phala-side has issues.
 
 Confidential AI docs:
 https://docs.phala.com/phala-cloud/confidential-ai/confidential-model/confidential-ai-api
@@ -2137,7 +2137,7 @@ Cloudflare:
 
 ```bash
 cd /Users/jperla/claude/quill-cloud-proxy
-gcloud config set account josephjavierperla@tt.live  # needs DNS admin
+gcloud config set account OPERATOR_ACCOUNT  # an account with DNS admin
 bash tools/fix-trustedrouter-dns.sh
 ```
 

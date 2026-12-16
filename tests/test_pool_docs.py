@@ -698,7 +698,7 @@ def test_pool_providers_page_metadata_links_and_sitemap(pool_client: TestClient)
     assert main is not None
     links = {str(a.get("href")) for a in main.find_all("a")}
     assert {
-        "/docs/pool", "/providers/marketplace", "/support#support-inquiry", "/provider", "/index"
+        "/docs/pool", "/providers/marketplace", "/support?category=provider#support-inquiry", "/provider", "/index"
     } <= links
     for link in ("/docs/pool", "/providers/marketplace", "/support", "/index"):
         assert pool_client.get(link).status_code == 200, link

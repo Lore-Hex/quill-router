@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 
 from tests.conftest import FROZEN_POOL_GRADES
 from tests.pool_fakes import FakeExchange, make_seller_day, make_seller_fill
-from trusted_router import pool_portal
+from trusted_router import pool_portal, storage_rate_limits
 from trusted_router.config import Settings, parse_auction_allowed_workspaces
 from trusted_router.main import create_app
 from trusted_router.routes import provider_pool
@@ -328,6 +328,13 @@ def test_c2_viewer_role_has_full_write_access(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_c2_authenticated_rate_limit_enforced(monkeypatch: pytest.MonkeyPatch) -> None:
+    # All three requests must land in one window. With the real clock, a run
+    # that crosses a minute between them correctly gets a fresh window and 200.
+    monkeypatch.setattr(
+        storage_rate_limits,
+        "utcnow",
+        lambda: datetime(2026, 7, 14, 20, 48, 30, tzinfo=UTC),
+    )
     fake = FakeExchange()
     _install_fake_exchange(monkeypatch, fake)
     client = _make_client(rate_limit_enabled=True, rate_limit_key_per_window=2)

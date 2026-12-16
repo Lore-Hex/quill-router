@@ -316,6 +316,9 @@ BASETEN_SYSTEMONE_MODEL_IDS: frozenset[str] = frozenset({
 BASETEN_SYSTEMONE_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
 DREX_MAX_V2 = "nace-ai/drex-max-v2"
 DREX_DECISIONS = frozenset({"nace-ai/drex-max", "nace-ai/drex-max-finance", DREX_MAX_V2})
+NEMOTRON_DECISION = "nvidia/nemotron-3.5-decision-8b"
+NEMOTRON_DECISION_NATIVE = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"
+DEEPINFRA_DECISIONS = {**{mid: mid for mid in DREX_DECISIONS}, NEMOTRON_DECISION: NEMOTRON_DECISION_NATIVE}
 SOLAR_DECISIONS = frozenset({"upstage/solar-decide", "upstage/solar-decide-flash"})
 KEV_DECISION = "jaredpalmer/kev-4b"
 KEV_NATIVE = "Kev-4B"
@@ -330,6 +333,7 @@ SYSTEM_ONE_ROUTES = {
     "cloudflare/clef-2": ("cloudflare-workers-ai", "@cf/cloudflare/clef-2"),
     "fireworks/rune": ("fireworks", "accounts/fireworks/models/rune"),
     "microsoft/microsoft-decision-1.1": ("azure", "tr-decision-1-1"),
+    **{mid: ("deepinfra", native) for mid, native in DEEPINFRA_DECISIONS.items()},
     **{mid: ("upstage", mid.removeprefix("upstage/")) for mid in SOLAR_DECISIONS},
     KEV_DECISION: ("siliconflow", KEV_NATIVE),
 }
@@ -476,8 +480,6 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
        for mid in GEMINI_1K_IMAGES},
     **{("fireworks", mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for mid in FIREWORKS_NATIVE_PROTOCOLS},
-    **{("deepinfra", mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-       for mid in DREX_DECISIONS},
     **{(provider, mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for mid, (provider, _) in SYSTEM_ONE_ROUTES.items()},
     ("grok", "x-ai/grok-imagine-image-2.0"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),

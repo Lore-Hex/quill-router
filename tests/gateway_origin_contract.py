@@ -43,6 +43,7 @@ _GCP_ROUTES = {
     ("deepinfra", "nace-ai/drex-max"),
     ("deepinfra", "nace-ai/drex-max-finance"),
     ("deepinfra", "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b"),
+    ("deepinfra", "nvidia/nemotron-3.5-decision-8b"),
     ("deepinfra", "nvidia/nemotron-3.5-transcribe"),
     ("deepinfra", "qwen/qwen3-asr-0.6b"),
     ("deepinfra", "qwen/qwen3-asr-1.7b"),
