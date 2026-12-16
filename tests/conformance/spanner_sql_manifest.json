@@ -36,7 +36,9 @@
     "storage_gcp_settle_outbox:shard_due_statement": "9f7f8898c774ed20030ce17b132181a045ac5732d840be4886d24d33f66a5bdb",
     "storage_gcp_shadow_observation:entity_point_statement": "55bfe94f7e7b088e014e23ecd096fdca691ac7a092a084ea1fadc43de8d22c8d",
     "storage_gcp_shadow_observation:read_shadow_health_statement": "128f680910723ba42df17187b92374b6bc5e76b43e719d962121553d25d80058",
-    "fastpath_enabler:switch_statements": "a66b1a13fcd51965551dbb2201e7001e895a2e3f1f841cad2bbe1fc62fb7a932"
+    "fastpath_enabler:switch_statements": "a66b1a13fcd51965551dbb2201e7001e895a2e3f1f841cad2bbe1fc62fb7a932",
+    "storage_gcp:_zero_reap_settle_record_statements": "03096603f93e5b48ec858573e53fbacc9130fbd12a3b84651650ce95abb46cb0",
+    "storage_gcp_request_records:gateway_authorization_zero_reap_mark_statement": "dd8c8dc4e9f57f7969e5678a706521f824ef885ee94e33b641aac3fb432ca85b"
   },
   "expressions": {
     "byok_aad_backfill:scan:1": {
@@ -925,7 +927,7 @@
       ]
     },
     "storage_gcp_authorize:constants:1": {
-      "fingerprint": "3b1c20d776c5b798a40eb0e9b2850381af191edb3625e49d3ae57049aca59f34",
+      "fingerprint": "386c8470c74001fe937862f1e4932c94a22826a757a586be6469e0dbb277f439",
       "scenarios": [
         {
           "bindings": {},
@@ -937,7 +939,7 @@
       ]
     },
     "storage_gcp_authorize:constants:2": {
-      "fingerprint": "4c2ab4aeec080847c4c41e9217c06d0b983a01aa1f1384ab04013e990f5e257e",
+      "fingerprint": "5e0c489b62181e4c4ba95927c7d4c0d125895ef70ad7b515af587a3bd95c3728",
       "scenarios": [
         {
           "bindings": {},
@@ -2492,6 +2494,17 @@
         }
       ]
     },
+    "storage_gcp_request_records:gateway_authorization_zero_reap_mark_statement:1": {
+      "fingerprint": "dd8c8dc4e9f57f7969e5678a706521f824ef885ee94e33b641aac3fb432ca85b",
+      "scenarios": [
+        {
+          "bindings": {},
+          "types": {
+            "authorization_id": "STRING"
+          }
+        }
+      ]
+    },
     "storage_gcp_request_records:read_gateway_authorization_by_gateway_request_id:1": {
       "fingerprint": "35327f025b4c16f9c73c53adc04fb1f9d78da8dcb1cceb1edc16ada6a77baf90",
       "scenarios": [
@@ -3972,6 +3985,18 @@
         }
       ]
     },
+    "storage_gcp_authorize:renew_leased_reservation_expiry:1": {
+      "fingerprint": "d2485bf19dea6a12e476eb4a32ea91653db3ff9d4b7eea3350bf353e57371559",
+      "scenarios": [
+        {
+          "bindings": {},
+          "types": {
+            "renewed_expires_at": "TIMESTAMP",
+            "rid": "STRING"
+          }
+        }
+      ]
+    },
     "storage_gcp_counter_dml:reserve_credit_with_pause:1": {
       "fingerprint": "b34bddd532fb04138962049f4e4b4b1802bcdc81321076f0bd758451aafd6142",
       "scenarios": [
@@ -5224,8 +5249,8 @@
     "storage_gcp:SpannerStore.release_earnings_cashout.txn": "388a70c4eb9250f38b3c0de6fd47ef656942e170b28cbc44f2aded31a08cbddd",
     "storage_gcp:SpannerStore.ensure_earnings_account.txn": "3b8b24a33d9fd21c48fd2874d95cdb2180d64242ecb2319c151d41603bf75a20",
     "storage_gcp:SpannerStore._authorize_gateway_leased.txn": "d212acec06c0a7ed03c10a91f0b8993cd1febf70578630e953c84b417444e20d",
-    "storage_gcp:SpannerStore.typed_finalize_leased_result.txn": "dfdfdc6f645bcbeea8c43da13a1af25996fd70bc3bd8118d680b8f97f4742944",
-    "storage_gcp:SpannerStore.typed_record_zero_reap_settle.txn": "5ad85f5c33350819b91017fc523f94661c7cd77a5d15625c2c5a1d6a8490c40b",
+    "storage_gcp:SpannerStore.typed_finalize_leased_result.txn": "ae5684732f95b2c26a21bdf82c992e547a295f294b5546aa050790f14a0ba8c5",
+    "storage_gcp:SpannerStore.typed_record_zero_reap_settle.txn": "4dbaf105f098af000af5547ef1b5974065f7286d2edb9f1e2492c93e25fba879",
     "storage_gcp:SpannerStore.list_trust_tier_workspace_ids": "23274f4aadb7fb256a7d77dceeb8cc3eea2a821cfc5b57bc85ef38e3c20c7d49",
     "storage_gcp:SpannerStore.list_receipt_keys": "034fc4c2aa0e3f4e61b560cf0918985acb48d2df2ac8deeef6fa8bce0e0b4638",
     "storage_gcp:SpannerStore.backfill_receipt_key_versions_page.txn": "71478382c5ed383a324b6f00d917d82b8947cc4ce0813cad3e00f5a4e9c22185",
@@ -5266,13 +5291,14 @@
     "storage_gcp_authorize:authorize_atomic.txn": "dfc082a7d9c136bf792bcd4e857744e93aac9d385199d930fee87cc09e415d25",
     "storage_gcp_authorize:typed_finalize_atomic.speculative_batch": "1b8803d8c43dd8699f32d77df1322ad36429a38cf4ca93a1f17ca1aa95fccd51",
     "storage_gcp_authorize:key_window_limit_decision": "c3a6a446d41d22101d05f45a45017f26d4e033b012295550785b6dc5e92d332b",
-    "storage_gcp_authorize:reap_expired_reservations_result": "fc7b95b37a88dff8e4ed2e1cc873d868298d14cfdf59d031bcf9395ca19cb758",
+    "storage_gcp_authorize:reap_expired_reservations_result": "754ce746d06837ba83f1829d6e69003edce4500abf42d3f97a0c032b7a125038",
     "storage_gcp_authorize:typed_finalize_atomic.txn": "4ecb8ebe206493a666daae59527a441f6601d525ae05bb0be7aed81e91028b1e",
     "storage_gcp_authorize:key_lifetime_cap_precheck": "4e9ee17c7e9363a1fc3a9d614f15148ad6fb20ff04d272785809beef92ab0b4c",
     "storage_gcp_authorize:credit_exhaustion_precheck": "2b74957c929a595d7177fa13c738d8758ef91c89e40d2c1dfd3a307857ef739b",
-    "storage_gcp_authorize:_finalize_reaped_reservation_atomic.txn": "5c9a7311f1cd6e71700e219e1f3ef50a7056a021bafe1015045114b156f610fe",
+    "storage_gcp_authorize:_finalize_reaped_reservation_atomic.txn": "a1ede5b69ead18224dd69fd077dacd46f4609387d11f7fc2eb6bde4c3b3156eb",
     "storage_gcp_authorize:settle_atomic.txn": "28dfef7573354b7fd4d5372cbbb25de7380245418ff4ee21f31d8a1a67d4147a",
     "storage_gcp_authorize:_outbox_table_available": "40f44f259524be5dc275f8a3400fc40fc5b8fe850c0482362de0382296e3f910",
+    "storage_gcp_authorize:renew_leased_reservation_expiry": "d2485bf19dea6a12e476eb4a32ea91653db3ff9d4b7eea3350bf353e57371559",
     "storage_gcp_batch_dml:execute_batch_dml": "cf69cc8e1a62f4028bd2370e9d3d22e5f6f28856795ef05514f1f8dbc5130169",
     "storage_gcp_counter_dml:reserve_credit": "918d7a73492b0dbee6d859c244f96ba9a90b4c25f049dcd90d4cad292794fbb9",
     "storage_gcp_counter_dml:debit_workspace_credit": "ecb5f2a550bafecf029f91f3e60e39d118419f887c326c7e88221195eb1a4a0d",

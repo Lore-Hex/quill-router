@@ -6274,19 +6274,23 @@ def _settle_leased_authorization(
         )
         refill(charge)
         return {"data": _intent_durable_gateway_data(authorization, intent)}
+    settle_zero_reap = decision.zero_reap and success
     try:
         result = typed_store.typed_finalize_leased_result(
             authorization.id,
             success=decision.success,
             actual_microdollars=decision.charge,
-            # A reap the lease decided books credits, whatever this
-            # terminal asked (docs/design/fast-admission-streams.md 6.3).
-            selected_usage_type=UsageType.CREDITS if decision.outcome is not None else selected_usage_type,
+            # A reap the lease decided records credits, whatever this terminal asked.
+            selected_usage_type=(
+                UsageType.CREDITS if decision.outcome is not None or decision.zero_reap else selected_usage_type
+            ),
             generation=decision.generation,
             authorization_snapshot=authorization,
-            refund_benchmark=refund_benchmark if not decision.success else None,
-            mark_intent=intent.intent_kind,
+            refund_benchmark=refund_benchmark if not decision.success and not settle_zero_reap else None,
+            mark_intent=None if settle_zero_reap else intent.intent_kind,
             outcome=decision.outcome,
+            zero_reap=decision.zero_reap,
+            reap_snapshot=decision.reap_snapshot,
         )
     except ZeroReapAuthorizationSettled as race:
         reread = race.authorization
@@ -6309,7 +6313,7 @@ def _settle_leased_authorization(
         )
         refill(decision.charge if decision.success and decision.outcome is None else 0)
         return {"data": _intent_durable_gateway_data(authorization, intent)}
-    if result is None:
+    if result is None or settle_zero_reap:
         refreshed = STORE.get_gateway_authorization(authorization.id) or authorization
         if refreshed.settled and refreshed.zero_reap_at is not None:
             if success and refreshed.finalized_generation_id is None:

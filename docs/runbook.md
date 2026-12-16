@@ -1336,8 +1336,8 @@ Legacy bulk candidate SQL adds `AND async_version IS NULL` **before** its
 `LIMIT @limit` (`2 * caller_limit`, at most 1000), retaining
 `FORCE_INDEX=tr_settle_outbox_due_v2`, sparse predicates and ordering. An async
 prefix can no longer hide NULL-version candidates. Bulk leases remain 300 s.
-After the NULL-row loop, a bounded recovery phase uses the pass's remaining
-240 s budget. It scans the 16 shards with the same low-priority, no-retry,
+After the NULL-row loop, a bounded recovery phase uses what is left of the
+pass's 200 s for intents. It scans the 16 shards with the same low-priority, no-retry,
 200 ms, limit-2 query mechanics, restricted to async versions. It reads
 `settle_drain_control / fleet-v1` by complete primary key only when needed.
 Ownership is fresh only if strict parsing succeeds and **both** observation
@@ -1506,8 +1506,15 @@ gcloud scheduler jobs resume trusted-router-settle-outbox-drain \
 Every 5 min it POSTs
 `/v1/internal/gateway/settle-outbox/drain?limit=100` with the internal-token
 header and returns `{claimed, outcomes, recovered_micro, purged, reaped, deferred}`
-(`deferred` counts claimed rows left leased and untouched because the pass hit
-its 240s wall-clock budget; the next tick reclaims them after the lease lapses). It also
+(`deferred` counts claimed intents left leased and untouched because the pass hit
+the 200 s it has for them; the next tick reclaims them after the lease lapses). The
+pass has one schedule from its start (`services/settle_outbox_drain.py`): intents
+until 200 s, the reaper's holds until 230 s, and leased rows read from their leases
+until 265 s. It claims intents in rounds of at most half the time left for them and
+applies each round before the next; a round that time cut short is logged as `claims
+were slow`. A leased row it did not get to is not in `deferred`: it is
+`deferred` in the `fastpath leased reap reconciled` line, and stays open for a later
+tick. It also
 purges `done` rows older than 30 days; it never purges `pending`, `dead`, or
 `release_approved`. The drain also reclaims expired abandoned reservation holds
 (limit 200/tick); frozen `pending`/`dead`-guarded holds are never reaped.
@@ -1707,18 +1714,27 @@ no Axiom handler, and in Cloud Logging every record from a logger other than
 its own is rewritten to `logger=... level=... exception_class=...` before it is
 written, with a counted metric's name kept in front
 (`services/settle_drain_observability.py`). Judge reap/drain health by state,
-never by log lines:
+never by log lines. This reads at most 200 rows by the reaper's own index, as its
+scan does; never count the whole table:
 
 ```bash
 gcloud spanner databases execute-sql trusted-router \
   --instance=trusted-router-nam6 --project=quill-cloud-proxy \
-  --sql="SELECT COUNTIF(settled=false) open_holds,
-         COUNTIF(settled=false AND expires_at < CURRENT_TIMESTAMP()) expired_open
-         FROM tr_reservation"
+  --sql="SELECT COUNT(*) expired_open, MIN(expires_at) oldest FROM (
+         SELECT expires_at FROM tr_reservation@{FORCE_INDEX=tr_reservation_by_expiry}
+         WHERE settled=false AND expires_at < CURRENT_TIMESTAMP()
+         ORDER BY expires_at, reservation_id LIMIT 200)"
 ```
 
-`expired_open` should trend to near zero and stay there. New expirations from
-abandoned requests are reclaimed within a few ticks.
+`expired_open` should trend to near zero and stay there (200 means at least 200).
+New expirations from abandoned requests are reclaimed within a few ticks; a hold
+with a `pending` or `dead` intent stays, and waits for its intent.
+
+It says nothing about leased holds, which the reaper moves five minutes on before it
+asks their leases. For those, read the `fastpath leased reap reconciled` counts: some
+of them must be other than `deferred`. The `fastpath.leased_reap_overdue` alert fires
+once the reaper reads a lease that has kept a hold open too long, so it too is silent
+while every row is `deferred`.
 
 Drain tick latency in request logs is a health signal: ~0.1s means nothing to
 do; 15-40s means it is actively reaping a backlog, one claim transaction per
@@ -1757,7 +1773,10 @@ released by the reaper at the reservation's expiry, two hours after the
 authorization, with nothing booked. Each one is nearly always a gateway exit
 that authorized and then sent no terminal. Until the release the customer's
 credit is locked: a small balance can be held whole by a handful of stranded
-requests, and its later requests are refused.
+requests, and its later requests are refused. A leased hold is ended by its
+lease; the reaper asks the lease what became of it, and counts one that the
+lease refunded, released, or reaped with no heartbeat of its own
+(`SnapshotSeq` 0, whatever the row holds) the same way.
 
 The drain writes one WARNING line for each hold released, naming the counter
 and nothing else (no workspace, key, authorization or amount):
@@ -1781,11 +1800,15 @@ metric `gateway_hold_release_expired_synthetic` counts and no alert reads;
 `gateway.reaped` and the burst alert count it as any other. A hold whose tag
 cannot be read is notified.
 
-What is counted: holds given back with nothing booked. A stream that had
-started (heartbeats on its row) and then lost its gateway is ended by the
+What is counted: holds given back with nothing booked. An unleased stream that
+had started (heartbeats on its row) and then lost its gateway is ended by the
 reaper at its last heartbeat's snapshot and charged that snapshot; it is not
 counted here, and the reaper's own line says how many
-(`gateway.reaped ... snapshot_bookings=N`).
+(`gateway.reaped ... snapshot_bookings=N`). A leased row, started or not,
+counts here when its lease ended it with nothing booked (a refund, a release, or
+a reap at snapshot sequence 0), and does not when the lease reaped it at a later
+snapshot, whatever that cost; that one is in `fastpath leased reap reconciled`, not
+in `snapshot_bookings`.
 
 What to do: find the gateway exit. The line names no customer on purpose, so
 start from the class of the released rows, an aggregate over the last hour by

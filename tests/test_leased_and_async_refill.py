@@ -1266,19 +1266,38 @@ def test_a_won_leased_settle_is_noted_only_with_a_charge(
 
 @pytest.mark.parametrize("answer", [
     {"Status": "recorded"},
-    # A winner of another kind: the drain asks again (fastpath_settle).
-    {"Status": "won", "Kind": "refund", "Charge": 0},
 ])
 def test_an_undecided_leased_settle_is_noted_for_the_drain(
     door: _Door, follow_ups: RefillFollowUps, answer: dict[str, Any],
 ) -> None:
-    """Round 4: left to the drain, which may run in a worker that owns no
-    payments, it is noted by the request's process; the pass drops it if
-    it ends with no charge."""
+    """Left to the drain, which may run in a worker that owns no payments, it
+    is noted by the request's process; the pass drops it if it ends with no
+    charge."""
     door.answers["/v1/settle"] = answer
     _store, _database, intent, data = _leased(_combined())
     assert data["disposition"] == "intent_durable"
     assert _noted(follow_ups) == {WORKSPACE: [intent["authorization_id"]]}
+
+
+def test_a_leased_settle_lost_to_a_refund_records_the_refund_and_is_not_noted(
+    door: _Door, follow_ups: RefillFollowUps,
+) -> None:
+    """A settle that finds the lease's refund won records that refund with no
+    generation, answers it, marks its intent done and notes no refill."""
+    door.answers["/v1/settle"] = {"Status": "won", "Kind": "refund", "Charge": 0}
+    store, database, intent, data = _leased(_combined())
+    assert data["already_settled"] is True and data["settled"] is False
+    assert data["finalization_outcome"] == "refunded" and data["cost_microdollars"] == 0
+    authorization = store.get_gateway_authorization(intent["authorization_id"])
+    assert authorization is not None and authorization.settled
+    assert authorization.finalization_outcome == "refunded"
+    assert authorization.finalized_cost_microdollars == 0
+    assert authorization.finalized_generation_id is None
+    assert authorization.zero_reap_at is None
+    assert not database.generation_records
+    assert database.reservations[authorization.credit_reservation_id]["settled"] is True
+    assert intent["status"] == "done"
+    assert _noted(follow_ups) == {}
 
 
 def test_a_leased_settle_decided_uncharged_is_not_noted(door: _Door, follow_ups: RefillFollowUps) -> None:
@@ -1529,7 +1548,10 @@ def test_a_settle_the_drain_applied_is_noted_though_its_resolve_failed_and_again
     assert set(follow_ups._unplaced) == {auth.id}
 
 
-_NOTED_AFTER = {ApplyOutcome.SETTLED_NOW, ApplyOutcome.ACTIVITY_PENDING, ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE}
+_NOTED_AFTER = {
+    ApplyOutcome.SETTLED_NOW, ApplyOutcome.ACTIVITY_PENDING, ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE,
+    ApplyOutcome.REAPED_SNAPSHOT,
+}
 
 
 @pytest.mark.parametrize("intent_kind", ["settle", "refund"])

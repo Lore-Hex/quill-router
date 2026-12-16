@@ -96,7 +96,7 @@ def door(monkeypatch: pytest.MonkeyPatch) -> _Door:
     door = _Door({"/v1/authorize": ADMIT, "/v1/settle": dict(WON), "/v1/refund": {"Status": "won", "Kind": "refund", "Charge": 0}})
     # Route tests use immediate mock responses; deadline behavior has its own
     # advancing-clock tests in test_fastpath_frontdoor.py.
-    client = fd.FrontDoorClient(lambda _budget: ("10.0.0.1:8080",), timeout_seconds=1.5, clock=lambda: 0.0, transport=_transport({"10.0.0.1:8080": door}))
+    client = fd.FrontDoorClient(lambda _budget: ("10.0.0.1:8080",), timeout_seconds=60.0, clock=lambda: 0.0, transport=_transport({"10.0.0.1:8080": door}))
     monkeypatch.setattr(gateway, "_fastpath_client", client)
     return door
 
@@ -363,14 +363,21 @@ def test_the_records_say_what_the_owner_decided_not_what_the_route_priced(door: 
 def test_a_lease_closed_before_the_terminal_records_the_disposition(door: _Door) -> None:
     store, database, key = _seed()
     authorized = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
-    door.answers["/v1/settle"] = {"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 5, "CostKnown": True}
+    door.answers["/v1/settle"] = {
+        "Status": "settled", "Outcome": "reaped_snapshot", "Cost": 5, "CostKnown": True, "SnapshotSeq": 1,
+        "Snapshot": {
+            "counts": {
+                "input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 0,
+                "cache_creation_input_tokens": 0, "price_tier_input_tokens": 0, "reasoning_tokens": 0,
+            },
+            "endpoint": authorized["endpoint_id"],
+            "charge": 5,
+        },
+    }
     gateway._settle_gateway_authorization(_settle_body(authorized), success=True, settings=_pilot())
     authorization = store.get_gateway_authorization(authorized["authorization_id"])
     assert authorization is not None and authorization.settled
-    # A row no heartbeat reached has no snapshot: a closed lease's reap of it
-    # keeps today's handling, the settle's own record at the lease's cost
-    # (docs/design/fast-admission-streams.md section 6.3).
-    assert authorization.finalization_outcome == "settled" and authorization.finalized_cost_microdollars == 5
+    assert authorization.finalization_outcome == "reaped_snapshot" and authorization.finalized_cost_microdollars == 5
     # A settle answered with a refunded disposition records a refund, no generation.
     second = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
     door.answers["/v1/settle"] = {"Status": "settled", "Outcome": "refunded", "Cost": 0, "CostKnown": True}
@@ -443,12 +450,13 @@ def test_a_reap_that_lands_before_the_intent_answers_the_refund_and_asks_no_fron
     door: _Door, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The settle read the leased authorization unsettled; the reaper then
-    finalized it, expired and holding nothing, before the intent was
-    enqueued. The settle answers the stored refund and forwards no charge
-    the records would never show; the drain marks its intent done."""
+    finalized it, expired and holding nothing, as the lease released it,
+    before the intent was enqueued. The settle answers the stored refund and
+    forwards no charge the records would never show; the drain marks its
+    intent done."""
     import datetime as dt
 
-    from trusted_router.services import settle_outbox_drain
+    from trusted_router.services import fastpath_settle, settle_outbox_drain
 
     store, database, key = _seed()
     authorized = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
@@ -457,21 +465,26 @@ def test_a_reap_that_lands_before_the_intent_answers_the_refund_and_asks_no_fron
     now = dt.datetime.now(dt.UTC)
     database.reservations[authorization.credit_reservation_id]["expires_at"] = now - dt.timedelta(seconds=1)
     outbox = gateway.spanner_settle_outbox()
-    reaped: list[int] = []
+    reaped: list[str] = []
+    door.answers["/v1/disposition"] = {"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True}
 
     class _ReapFirst:
         def __getattr__(self, name: str) -> Any:
             return getattr(outbox, name)
 
         def enqueue(self, *args: Any, **kwargs: Any) -> Any:
-            reaped.append(store.reap_expired_reservations_result(now=now, limit=10).count)
+            leased = store.reap_expired_reservations_result(now=now, limit=10).leased
+            reaped.extend(fastpath_settle.reconcile_reaped(
+                gateway._fastpath_front_door(_pilot()), store, aid, now=now, grace_seconds=300,
+            ) for aid in leased)
             return outbox.enqueue(*args, **kwargs)
 
     monkeypatch.setattr(gateway, "spanner_settle_outbox", lambda: _ReapFirst())
     doors_before = len(door.seen)
     data = gateway._settle_gateway_authorization(_settle_body(authorized), success=True, settings=_pilot())["data"]
-    assert reaped == [1], "the reaper finalized the leased authorization first"
-    assert [path for path, _sent in door.seen[doors_before:]] == [], "no charge is forwarded"
+    assert reaped == [fastpath_settle.RECONCILED_REFUND], "the reaper finalized the leased authorization first"
+    assert [path for path, _sent in door.seen[doors_before:]] == ["/v1/disposition"], "no charge is forwarded"
+    doors_before = len(door.seen)
     assert data["already_settled"] is True and data["finalization_outcome"] == "refunded"
     reaped_row = store.get_gateway_authorization(authorization.id)
     assert reaped_row is not None and reaped_row.finalization_outcome == "refunded"
@@ -493,9 +506,12 @@ def _expiry(row: dict[str, Any]) -> Any:
 
 def test_an_abandoned_leased_authorization_is_reaped_on_todays_schedule(door: _Door) -> None:
     """A leased authorization that never sees a terminal expires as today's
-    does: the reaper finalizes it released, holding nothing, so no unsettled
-    reservation outlives it (the resharders count those)."""
+    does: the reaper asks its lease, which released it, and finalizes it
+    refunded, holding nothing, so no unsettled reservation outlives it (the
+    resharders count those)."""
     import datetime as dt
+
+    from trusted_router.services import fastpath_settle
 
     store, database, key = _seed()
     leased = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
@@ -509,7 +525,13 @@ def test_an_abandoned_leased_authorization_is_reaped_on_todays_schedule(door: _D
     control_expiry = _expiry(database.reservations[control_auth.credit_reservation_id])
     assert abs(leased_expiry - control_expiry) < dt.timedelta(minutes=1)
     after = max(leased_expiry, control_expiry) + dt.timedelta(seconds=1)
-    assert store.reap_expired_reservations_result(now=after, limit=10).count == 2
+    result = store.reap_expired_reservations_result(now=after, limit=10)
+    assert result.count == 1 and result.leased == (leased_auth.id,)
+    door.answers["/v1/disposition"] = {"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True}
+    outcomes = fastpath_settle.reconcile_each(
+        gateway._fastpath_front_door(_pilot()), store, result.leased, now=after, grace_seconds=300,
+    )
+    assert outcomes == {leased_auth.id: fastpath_settle.RECONCILED_REFUND}
     for authorization_id in (leased_auth.id, control_auth.id):
         reaped = store.get_gateway_authorization(authorization_id)
         assert reaped is not None and reaped.settled and reaped.finalization_outcome == "refunded"
@@ -531,7 +553,9 @@ def test_a_pending_intent_keeps_the_reaper_off_a_leased_authorization(door: _Doo
     assert authorization is not None and not authorization.settled
     now = dt.datetime.now(dt.UTC)
     database.reservations[authorization.credit_reservation_id]["expires_at"] = now - dt.timedelta(seconds=1)
-    assert store.reap_expired_reservations_result(now=now, limit=10).count == 0
+    result = store.reap_expired_reservations_result(now=now, limit=10)
+    # Not even handed to the reconcile: the scan does not return it.
+    assert result.count == 0 and result.leased == () and result.not_eligible == 0
     still = store.get_gateway_authorization(authorization.id)
     assert still is not None and not still.settled
 

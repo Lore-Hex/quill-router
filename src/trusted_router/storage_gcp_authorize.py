@@ -26,8 +26,9 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from google.api_core.exceptions import AlreadyExists, GoogleAPICallError
@@ -80,6 +81,7 @@ from trusted_router.storage_gcp_io import (
     remaining_rpc_budget,
     run_in_transaction_with_retry,
     spanner_rpc_budget,
+    spanner_rpc_deadline,
 )
 from trusted_router.storage_gcp_request_records import (
     LEASE_ADMIT_FLOOR,
@@ -1024,7 +1026,7 @@ class SettleOutcome:
     NOT_ELIGIBLE = "not_eligible"  # reaper strong read found renewed/already-terminal state
     GUARD_LOST = "guard_lost"  # reaper candidate changed after its decisive read
     AUTHORIZATION_NOT_TYPED = "authorization_not_typed"
-    LEASED_STREAM = "leased_stream"  # reaper: a heartbeated leased row, the lease's to reap; nothing written
+    LEASED = "leased"  # reaper: a leased row, the lease's to end; only its expiry moved on
     ORPHAN_CLOSED = "orphan_closed"  # reaper: a zero-hold row its settled authorization never claimed
 
 
@@ -1052,6 +1054,38 @@ class OneCommitSettleDeclined(Exception):
         self.reason = reason
 
 
+# A leased row the reaper finds expires again this long after the pass, the
+# drain's interval: the reconcile that reads its disposition may not reach it
+# within its budget, and a row it leaves would otherwise keep its old expiry,
+# first in the next scan, and enough of them would fill the scan's limit
+# with rows only the lease can end, ahead of holds the reaper ends itself.
+LEASED_RESCAN_SECONDS = 300
+
+
+def renew_leased_reservation_expiry(transaction: Any, pt: Any, reservation_id: str, until: datetime) -> int:
+    """The open reservation expires again at `until`, never sooner than it
+    would: SpannerStore.extend_reservation_expiry's statement, in the
+    reaper's transaction."""
+    return int(transaction.execute_update(
+        "UPDATE tr_reservation SET expires_at=GREATEST(expires_at,@renewed_expires_at) "
+        "WHERE reservation_id=@rid AND settled=false",
+        params={"rid": reservation_id, "renewed_expires_at": until},
+        param_types={"rid": pt.STRING, "renewed_expires_at": pt.TIMESTAMP},
+    ))
+
+
+@dataclass(frozen=True, slots=True)
+class LeasedRow:
+    """A leased row the pass left to its lease, as the pass would have
+    counted it had it refunded the row itself, as it did one with no
+    heartbeat before it asked the lease."""
+
+    authorization_id: str
+    released_hold_micro: int = 0
+    started_marker: bool = False
+    out_of_cohort: bool = False
+
+
 @dataclass(frozen=True, slots=True)
 class ReapPassResult:
     count: int = 0
@@ -1067,9 +1101,10 @@ class ReapPassResult:
     # Of refunded, those tagged as our own synthetic monitor's.
     synthetic_refunded: int = 0
     orphans_closed: int = 0
-    # The heartbeated leased rows the pass left to their leases: the
-    # reconcile reads each one's disposition.
+    # The leased rows the pass left to their leases: the reconcile reads
+    # each one's disposition.
     leased: tuple[str, ...] = ()
+    leased_rows: tuple[LeasedRow, ...] = ()
 
     @property
     def outcome_counts(self) -> dict[str, int]:
@@ -1078,7 +1113,7 @@ class ReapPassResult:
             SettleOutcome.OUTBOX_GUARDED: self.guarded,
             SettleOutcome.GUARD_LOST: self.guard_lost,
             SettleOutcome.ERROR: self.errors,
-            SettleOutcome.LEASED_STREAM: len(self.leased),
+            SettleOutcome.LEASED: len(self.leased),
             SettleOutcome.ORPHAN_CLOSED: self.orphans_closed,
             "refunded": self.refunded,
             "snapshot_booked": self.snapshot_bookings,
@@ -1450,25 +1485,32 @@ def _outbox_table_available(database: Any, param_types: Any) -> bool:
         return available
 
 
-# Reaper scan, two forms. The guarded form excludes holds with an outbox row
-# whose status is in GUARD_STATUSES IN THE SCAN so frozen holds never consume @limit and cannot
-# starve unguarded expired holds behind them (PR #116 review P2). The NOT
+# Reaper scan, two forms, each taking the earliest expiry first, in the order
+# of tr_reservation_by_expiry (settled, expires_at, then the key), so a leased
+# row whose expiry the reaper renewed queues behind every hold that expired
+# before it is due again. The index does not store the columns read, so the
+# scan names it: the planner may not choose a non-covering index itself, and
+# a base-table scan would sort every retained row on each pass. The guarded
+# form excludes holds with an outbox row whose status is in GUARD_STATUSES IN
+# THE SCAN so frozen holds never consume @limit and cannot starve unguarded
+# expired holds behind them (PR #116 review P2). The NOT
 # EXISTS runs on a snapshot, so it is ADVISORY ONLY — the strong re-read
 # inside settle_atomic(guard_outbox=True) remains the MF2 interlock.
 _REAP_SCAN_SQL = (
     "SELECT reservation_id, authorization_id, credit_reserved_micro, key_reserved_micro "
-    "FROM tr_reservation "
-    "WHERE settled=false AND expires_at < @now LIMIT @limit"
+    "FROM tr_reservation@{FORCE_INDEX=tr_reservation_by_expiry} "
+    "WHERE settled=false AND expires_at < @now "
+    "ORDER BY expires_at, reservation_id LIMIT @limit"
 )
 _REAP_SCAN_GUARDED_SQL = (
     "SELECT reservation_id, authorization_id, credit_reserved_micro, "  # noqa: S608
     "key_reserved_micro "
-    "FROM tr_reservation "
+    "FROM tr_reservation@{FORCE_INDEX=tr_reservation_by_expiry} "
     "WHERE settled=false AND expires_at < @now "
     "AND NOT EXISTS (SELECT 1 FROM tr_settle_outbox o "
     "WHERE o.authorization_id = tr_reservation.authorization_id "
     f"AND o.status IN ({_GUARD_STATUS_SQL})) "
-    "LIMIT @limit"
+    "ORDER BY expires_at, reservation_id LIMIT @limit"
 )
 
 
@@ -1481,6 +1523,9 @@ def reap_expired_reservations_result(
     snapshot_booking_enabled: bool = False,
     async_fence: bool = False,
     operational_analytics_outbox: Any | None = None,
+    deadline: float | None = None,
+    finish_by: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> ReapPassResult:
     """Reclaim crashed-before-settle reservations (settled=false AND expires_at<now).
 
@@ -1496,10 +1541,21 @@ def reap_expired_reservations_result(
     `release_approved` is the only human-set status that re-permits this free
     release. Returns the count reaped.
     """
+    if deadline is not None and clock() >= deadline:
+        return ReapPassResult()
+
+    def bounded() -> Any:
+        """Every Spanner call made in it ends by `finish_by`."""
+        return nullcontext() if finish_by is None else spanner_rpc_deadline(time.monotonic() + finish_by - clock())
+
+    def cut_off() -> bool:
+        """Whether a call that failed ran out of the pass's time."""
+        return finish_by is not None and clock() >= finish_by
+
     pt = param_types
     guard_active = True
     try:
-        with database.snapshot() as snapshot:
+        with bounded(), database.snapshot() as snapshot:
             list(
                 snapshot.execute_sql(
                     GUARD_COUNT_SQL,
@@ -1508,6 +1564,9 @@ def reap_expired_reservations_result(
                 )
             )
     except Exception as exc:
+        if cut_off():
+            log.warning("gateway reap scan cut off")
+            return ReapPassResult()
         if not _is_table_missing(exc):
             raise
         # Pre-migration: the table does not exist, so no intent rows can exist
@@ -1520,15 +1579,23 @@ def reap_expired_reservations_result(
         now=time.monotonic(),
     )
 
+    if deadline is not None and clock() >= deadline:
+        return ReapPassResult()
     scan_sql = _REAP_SCAN_GUARDED_SQL if guard_active else _REAP_SCAN_SQL
-    with database.snapshot() as snapshot:
-        rows = list(
-            snapshot.execute_sql(
-                scan_sql,
-                params={"now": now, "limit": int(limit)},
-                param_types={"now": pt.TIMESTAMP, "limit": pt.INT64},
+    try:
+        with bounded(), database.snapshot() as snapshot:
+            rows = list(
+                snapshot.execute_sql(
+                    scan_sql,
+                    params={"now": now, "limit": int(limit)},
+                    param_types={"now": pt.TIMESTAMP, "limit": pt.INT64},
+                )
             )
-        )
+    except Exception:
+        if not cut_off():
+            raise
+        log.warning("gateway reap scan cut off")
+        return ReapPassResult()
     count = 0
     released_hold_micro = 0
     started_markers = 0
@@ -1542,57 +1609,64 @@ def reap_expired_reservations_result(
     synthetic_refunded = 0
     orphans_closed = 0
     leased: list[str] = []
+    leased_rows: list[LeasedRow] = []
     for (
         reservation_id,
         _authorization_id,
         advisory_credit_hold_micro,
         advisory_key_hold_micro,
     ) in rows:
+        if deadline is not None and clock() >= deadline:
+            break
         # One reservation's failure is that reservation's error, never the
         # end of the pass: the rows after it still expire and still hold credit.
         try:
-            result = _finalize_reaped_reservation_atomic(
-                database,
-                pt,
-                reservation_id=str(reservation_id),
-                reap_now=now,
-                guard_outbox=guard_active,
-                snapshot_booking_enabled=snapshot_booking_enabled,
-                operational_analytics_outbox=operational_analytics_outbox,
-                async_fence=async_fence,
-            )
-            if result.outcome == SettleOutcome.AUTHORIZATION_NOT_TYPED:
-                # Rolling legacy authorizations have no heartbeat columns. Preserve
-                # their existing zero-release behavior, now with the same strong
-                # expiry predicate that protects typed Stage D reservations.
-                legacy = settle_atomic(
+            with bounded():
+                result = _finalize_reaped_reservation_atomic(
                     database,
                     pt,
                     reservation_id=str(reservation_id),
-                    actual_micro=0,
-                    settled_usage_type="Credits",
-                    success=False,
+                    reap_now=now,
                     guard_outbox=guard_active,
-                    outbox_available=guard_active,
-                    expires_before=now,
+                    snapshot_booking_enabled=snapshot_booking_enabled,
+                    operational_analytics_outbox=operational_analytics_outbox,
                     async_fence=async_fence,
                 )
-                if legacy["outcome"] == SettleOutcome.SETTLED:
-                    result = _ReapOneResult(
-                        outcome=SettleOutcome.SETTLED,
-                        released_hold_micro=max(
-                            int(advisory_credit_hold_micro or 0),
-                            int(advisory_key_hold_micro or 0),
-                        ),
-                        out_of_cohort=True,
+                if result.outcome == SettleOutcome.AUTHORIZATION_NOT_TYPED:
+                    # Rolling legacy authorizations have no heartbeat columns. Preserve
+                    # their existing zero-release behavior, now with the same strong
+                    # expiry predicate that protects typed Stage D reservations.
+                    legacy = settle_atomic(
+                        database,
+                        pt,
+                        reservation_id=str(reservation_id),
+                        actual_micro=0,
+                        settled_usage_type="Credits",
+                        success=False,
+                        guard_outbox=guard_active,
+                        outbox_available=guard_active,
+                        expires_before=now,
+                        async_fence=async_fence,
                     )
-                elif legacy["outcome"] == SettleOutcome.OUTBOX_GUARDED:
-                    result = _ReapOneResult(SettleOutcome.OUTBOX_GUARDED)
-                elif legacy["outcome"] == SettleOutcome.ERROR:
-                    result = _ReapOneResult(SettleOutcome.ERROR)
-                else:
-                    result = _ReapOneResult(SettleOutcome.GUARD_LOST)
+                    if legacy["outcome"] == SettleOutcome.SETTLED:
+                        result = _ReapOneResult(
+                            outcome=SettleOutcome.SETTLED,
+                            released_hold_micro=max(
+                                int(advisory_credit_hold_micro or 0),
+                                int(advisory_key_hold_micro or 0),
+                            ),
+                            out_of_cohort=True,
+                        )
+                    elif legacy["outcome"] == SettleOutcome.OUTBOX_GUARDED:
+                        result = _ReapOneResult(SettleOutcome.OUTBOX_GUARDED)
+                    elif legacy["outcome"] == SettleOutcome.ERROR:
+                        result = _ReapOneResult(SettleOutcome.ERROR)
+                    else:
+                        result = _ReapOneResult(SettleOutcome.GUARD_LOST)
         except Exception:
+            if cut_off():
+                log.warning("gateway reap cut off reservation_id=%s", reservation_id)
+                break
             log.exception(
                 "gateway reap failed reservation_id=%s; continuing the pass",
                 reservation_id,
@@ -1601,8 +1675,14 @@ def reap_expired_reservations_result(
         if result.outcome == SettleOutcome.NOT_ELIGIBLE:
             not_eligible += 1
             continue
-        if result.outcome == SettleOutcome.LEASED_STREAM:
+        if result.outcome == SettleOutcome.LEASED:
             leased.append(result.authorization_id)
+            leased_rows.append(LeasedRow(
+                result.authorization_id,
+                released_hold_micro=result.released_hold_micro,
+                started_marker=result.started_marker,
+                out_of_cohort=result.out_of_cohort,
+            ))
             continue
         if result.outcome == SettleOutcome.OUTBOX_GUARDED:
             guarded += 1
@@ -1640,21 +1720,20 @@ def reap_expired_reservations_result(
         synthetic_refunded=synthetic_refunded,
         orphans_closed=orphans_closed,
         leased=tuple(leased),
+        leased_rows=tuple(leased_rows),
     )
 
 
-def snapshot_generation(authorization: Any, *, actual_micro: int) -> Generation | None:
-    """The generation a reap of a stream's last snapshot records, as the
-    reaper builds it below (streamed, usage estimated, finish reason
-    reaped_snapshot, settled from the heartbeat), at a charge given: a leased
-    stream's lease booked the reap, so its cost is the lease's
-    (docs/design/fast-admission-streams.md section 6.4). None when the row
-    has no snapshot to record."""
-    if authorization.selected_endpoint_id is None or authorization.delivered_usage is None:
-        return None
-    usage = delivered_usage_counts(authorization.delivered_usage)
+def snapshot_generation(authorization: Any, *, snapshot: Any) -> Generation:
+    """Build a leased stream reap's generation from the answer's snapshot.
+
+    Uses the snapshot's counts, endpoint and charge so the row's heartbeat
+    fields are never read, since they may hold a later unforwarded heartbeat.
+    """
+    usage = {name: int(snapshot.counts[name]) for name in delivered_usage_counts(None)}
+    actual_micro = int(snapshot.charge)
     selected_provider, selected_model_id = selected_endpoint_identity(
-        authorization, authorization.selected_endpoint_id
+        authorization, snapshot.endpoint
     )
     _uncached_input, total_input = normalized_delivered_prompt(
         selected_provider, usage, model_id=selected_model_id
@@ -1792,21 +1871,32 @@ def _finalize_reaped_reservation_atomic(
 
         started_marker = authorization.started_at is not None
         out_of_cohort = authorization.pricing_snapshot is None
-        # A leased authorization's hold is a lease's, which books its own
-        # reap at the snapshot the owner holds: the reaper never books one,
-        # or a leased stream would be charged twice
-        # (docs/design/fast-admission-streams.md section 6.4).
-        leased = authorization.fastpath_envelope is not None
-        if leased and started_marker:
-            # A leased stream with a heartbeat: the lease reaps it at the
-            # owner's snapshot, so nothing is decided or written here; the
-            # pass hands it to the reconcile, which reads the lease's
-            # disposition (docs/design/fast-admission-streams.md section
-            # 6.4). Never a refund.
-            return _ReapOneResult(SettleOutcome.LEASED_STREAM, authorization_id=authorization_id)
-        snapshot_booked = bool(
-            snapshot_booking_enabled and started_marker and not out_of_cohort and not leased
-        )
+        if authorization.fastpath_envelope is not None:
+            # A leased authorization's hold is its lease's, which ends it:
+            # charged at a stream's snapshot, released uncharged, or settled
+            # by a terminal the lease took and no intent of Python's records.
+            # So nothing is decided or written here; the pass hands it to the
+            # reconcile, which reads what the lease decided
+            # (docs/design/fast-admission-streams.md section 6.4). Never a
+            # refund of its own: a stream would be charged and recorded
+            # refunded, and a settle the lease took would have no record.
+            # Its expiry moves on, so a row the reconcile does not reach is
+            # not first in the next scan (LEASED_RESCAN_SECONDS).
+            if renew_leased_reservation_expiry(
+                transaction, pt, reservation_id, reap_timestamp + timedelta(seconds=LEASED_RESCAN_SECONDS),
+            ) != 1:
+                raise _ReapGuardLost("leased reservation renewal guard lost")
+            return _ReapOneResult(
+                SettleOutcome.LEASED,
+                authorization_id=authorization_id,
+                released_hold_micro=max(
+                    int(res["credit_reserved_micro"] or 0),
+                    int(res["key_reserved_micro"] or 0),
+                ),
+                started_marker=started_marker,
+                out_of_cohort=out_of_cohort,
+            )
+        snapshot_booked = bool(snapshot_booking_enabled and started_marker and not out_of_cohort)
         generation: Generation | None = None
         app_markup_payout: AppMarkupPayout | None = None
         actual_micro = 0

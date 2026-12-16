@@ -504,7 +504,9 @@ def build_world(
     if lease_id is not None:
         admitted["Lease"] = lease_id
     door.answers = _Answers(door, {"/v1/authorize": admitted, "/v1/settle": {"Status": "won", "Kind": "settle"},
-                                   "/v1/refund": dict(REFUND_WON)})
+                                   "/v1/refund": dict(REFUND_WON),
+                                   "/v1/disposition": {"Status": "settled", "Outcome": "released", "Cost": 0,
+                                                       "CostKnown": True}})
     if rows == "go":
         authorization, reservation = go_rows(case, lease_id=lease_id)
         if corrupt is not None:
@@ -901,7 +903,9 @@ def _expect_reap(case: dict[str, Any], steps: dict[str, dict[str, Any]]) -> None
     before, after = steps["drain_before_expiry"], steps["drain_after_expiry"]
     assert before["status"] == 200 and before["body"]["reaped"] == 0, before
     assert before["authorization"]["changed"] == {} and before["reservation"] == {}, before
-    assert after["status"] == 200 and after["body"]["reaped"] == 1 and after["door"] == [], after
+    assert after["status"] == 200 and after["body"]["reaped"] == 1, after
+    # The reaper asks the lease, which released the hold, and records that.
+    assert after["door"] == [["/v1/disposition", {"Envelope": case["admitted"]["envelope"]}]], after
     assert after["authorization"]["changed"]["finalization_outcome"] == "refunded", after
     assert after["reservation"]["settled"] is True, after
     _disposed(steps["disposition_reaped"], "already_finalized")

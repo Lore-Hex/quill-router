@@ -804,8 +804,16 @@ def _verify_retention_timestamps(
                         )
                     else:
                         has_legacy_auth = any(ek == "gateway_authorization" for ek, _ in commit.entity_post)
-                        can_op_arm = commit.owner in _RETENTION_OP_CLOCK_ARM_OWNERS and not (
-                            commit.owner == "typed_finalize" and commit.done_outbox and not has_legacy_auth
+                        can_op_arm = (
+                            (
+                                commit.owner in _RETENTION_OP_CLOCK_ARM_OWNERS
+                                and not (commit.owner == "typed_finalize" and commit.done_outbox and not has_legacy_auth)
+                            )
+                            or (
+                                commit.owner == "leased_finalize"
+                                and commit.leased_starts_retention
+                                and not commit.done_outbox
+                            )
                         )
                         if not can_op_arm:
                             raise AssertionError((
@@ -1487,8 +1495,8 @@ _CREDIT_HANDLED_COLS: frozenset[str] = frozenset({
 _AUTH_IMMUTABLE_COLS: frozenset[str] = frozenset({
     "authorization_id", "workspace_id", "key_hash", "reservation_id", "gateway_request_id",
 })
-# In the readers-only zero-reap release, no owned Python writer stamps zero_reap_at
-# or mutates lease_id, and only zero_reap_settle writes typed finalized_generation_id.
+# lease_id is never mutated by owned Python writers; zero_reap_at is stamped
+# only by leased_finalize when zero_reap=True on an open row's zero-cost refund.
 _AUTH_TYPED_IMMUTABLE_COLS: frozenset[str] = frozenset({"zero_reap_at", "lease_id"})
 _AUTH_ZERO_REAP_TYPED_COLS: frozenset[str] = frozenset({
     "payload", "finalized_generation_id", "gateway_request_id",
@@ -3501,6 +3509,52 @@ def _verify_zero_reap_auth_update(
         )
 
 
+def _verify_typed_auth_immutable_cols(
+    commit: _ObservedCommit,
+    aid: str,
+    pre_a: Mapping[str, Any] | None,
+    post_a: Mapping[str, Any],
+    *,
+    ctx: tuple[Any, ...],
+) -> None:
+    """Keep lease_id immutable and allow zero_reap_at and typed
+    finalized_generation_id writes on non-zero_reap_settle commits only when
+    leased_finalize settles an open row as a zero-cost Credits refund."""
+    is_zr_finalize = (
+        commit.owner == "leased_finalize"
+        and commit.leased_zero_reap
+        and pre_a is not None
+        and pre_a.get("settled") is not True
+        and post_a.get("settled") is True
+    )
+    for col in sorted(_AUTH_TYPED_IMMUTABLE_COLS | {"finalized_generation_id"}):
+        pre_v = pre_a.get(col) if pre_a is not None else None
+        post_v = post_a.get(col)
+        if _strict_same(pre_v, post_v):
+            continue
+        if is_zr_finalize and col == "zero_reap_at":
+            assert pre_v is None and post_v is not None, (*ctx, "authorization", aid, col, pre_v, post_v)
+            _assert_utc_datetime(post_v, context=(*ctx, "authorization", aid, col))
+            assert post_a.get("finalization_outcome") == "refunded", (
+                *ctx, "authorization", aid, "zero_reap_at requires refunded outcome", post_a.get("finalization_outcome"),
+            )
+            assert post_a.get("finalized_cost_microdollars") == 0, (
+                *ctx, "authorization", aid, "zero_reap_at requires zero cost", post_a.get("finalized_cost_microdollars"),
+            )
+            post_p = json.loads(post_a["payload"]) if isinstance(post_a.get("payload"), str) else {}
+            assert post_p.get("finalized_usage_type") == "Credits", (
+                *ctx, "authorization", aid, "zero_reap_at requires Credits usage type", post_p.get("finalized_usage_type"),
+            )
+            continue
+        if is_zr_finalize and col == "finalized_generation_id" and commit.leased_zero_reap_has_gen:
+            expected_gid = storage_models.generation_id_for_authorization(aid)
+            assert pre_v is None and _strict_same(post_v, expected_gid), (
+                *ctx, "authorization", aid, col, pre_v, post_v, expected_gid,
+            )
+            continue
+        raise AssertionError((*ctx, "authorization", aid, col, "unexpected typed column write", pre_v, post_v))
+
+
 def _verify_zero_reap_settle_commits(
     commits: Sequence[_ObservedCommit],
     *,
@@ -3707,11 +3761,7 @@ def _verify_zero_reap_settle_commits(
         if commit.owner is not None:
             for aid_k, post_a in sorted(commit.auth_post.items()):
                 pre_a = commit.auth_pre.get(aid_k)
-                for col in sorted(_AUTH_TYPED_IMMUTABLE_COLS | {"finalized_generation_id"}):
-                    pre_v = pre_a.get(col) if pre_a is not None else None
-                    assert _strict_same(pre_v, post_a.get(col)), (
-                        *ctx, "authorization", aid_k, col, "unexpected typed column write", pre_v, post_a.get(col),
-                    )
+                _verify_typed_auth_immutable_cols(commit, aid_k, pre_a, post_a, ctx=ctx)
             if known_zero_reap:
                 known_zr_gids = {storage_models.generation_id_for_authorization(a): a for a in known_zero_reap}
                 known_zr_bids = {_benchmark_id_for_generation(g): a for g, a in known_zr_gids.items()}
@@ -3794,10 +3844,9 @@ def _verify_auth_res_transitions(
                                 assert col in post_a and _strict_same(pre_a[col], post_a[col]), (
                                     case_id, "authorization", commit.owner, col, pre_a[col], post_a.get(col),
                                 )
-                        for col in sorted(_AUTH_TYPED_IMMUTABLE_COLS | {"finalized_generation_id"}):
-                            assert _strict_same(pre_a.get(col), post_a.get(col)), (
-                                case_id, "authorization", commit.owner, col, pre_a.get(col), post_a.get(col),
-                            )
+                        _verify_typed_auth_immutable_cols(
+                            commit, auth_id, pre_a, post_a, ctx=(case_id, commit.owner, commit.seq),
+                        )
                     elif commit.owner == "zero_reap_settle":
                         _verify_zero_reap_auth_update(
                             auth_id, pre_a, post_a, done_outbox=commit.done_outbox,
@@ -3831,6 +3880,21 @@ def _verify_auth_res_transitions(
                         _assert_only_allowed_row_changes(
                             pre_r, post_r, frozenset({"expires_at"}),
                             context=(case_id, "reservation", commit.owner, commit.seq),
+                        )
+                    elif commit.owner == "reap_finalize" and res_id in commit.reap_leased_res_ids:
+                        _assert_only_allowed_row_changes(
+                            pre_r, post_r, frozenset({"expires_at"}),
+                            context=(case_id, "reservation", commit.owner, commit.seq),
+                        )
+                        pre_exp = pre_r.get("expires_at")
+                        post_exp = post_r.get("expires_at")
+                        assert pre_exp is not None and post_exp is not None, (
+                            case_id, "reservation", commit.owner, commit.seq, "missing expires_at on leased renewal",
+                            pre_exp, post_exp,
+                        )
+                        assert storage_gcp_authorize._reap_datetime(post_exp) > storage_gcp_authorize._reap_datetime(pre_exp), (
+                            case_id, "reservation", commit.owner, commit.seq, "leased expires_at did not advance",
+                            pre_exp, post_exp,
                         )
                     else:
                         _assert_only_allowed_row_changes(
@@ -4539,7 +4603,7 @@ _WORKER_ENTRY_POINTS: tuple[tuple[Any, str], ...] = (
     (settle_outbox_drain, "_reconcile_leased"),
     (storage_gcp_authorize, "reap_expired_reservations_result"),
     (storage_gcp_authorize, "reap_expired_reservations"),
-    (fastpath_settle, "reconcile_reaped_leases"),
+    (fastpath_settle, "reconcile_each"),
     (fastpath_settle, "reconcile_reaped"),
     (internal_gateway, "drain_settle_outbox"),
 )
@@ -5121,6 +5185,9 @@ class _BookingCallState:
     committed_zero_reap: list[tuple[str, bool, dict[str, Any] | None, dt.datetime | None]] = field(default_factory=list)
     zero_reap_explicit_now: dt.datetime | None = None
     zero_reap_iso_fn: Callable[[], str] | None = None
+    leased_starts_retention: bool = False
+    leased_zero_reap: bool = False
+    leased_zero_reap_has_gen: bool = False
 
 
 @dataclass(frozen=True)
@@ -5183,6 +5250,10 @@ class _CommitCapture:
     mark_zero_reap_auth_states: tuple[tuple[str, bool, bool, bool], ...] = ()
     zero_reap_call: _ZeroReapCallArgs | None = None
     zero_reap_live_intent: dict[str, Any] | None = None
+    leased_starts_retention: bool = False
+    leased_zero_reap: bool = False
+    leased_zero_reap_has_gen: bool = False
+    reap_leased_res_ids: frozenset[str] = frozenset()
 
 
 def _matches_target_identity(
@@ -5566,6 +5637,10 @@ class _ObservedCommit:
     mark_zero_reap_auth_states: tuple[tuple[str, bool, bool, bool], ...] = ()
     zero_reap_call: _ZeroReapCallArgs | None = None
     zero_reap_live_intent: dict[str, Any] | None = None
+    leased_starts_retention: bool = False
+    leased_zero_reap: bool = False
+    leased_zero_reap_has_gen: bool = False
+    reap_leased_res_ids: frozenset[str] = frozenset()
 
 
 @contextmanager
@@ -5664,7 +5739,7 @@ def _make_front_door_client(answer: Mapping[str, Any]) -> fastpath_frontdoor.Fro
     payload = dict(answer)
     return _SyncFrontDoorClient(
         lambda _budget: ("10.0.0.1:8080",),
-        timeout_seconds=1.5,
+        timeout_seconds=60.0,
         clock=lambda: 0.0,
         transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=payload)),
     )
@@ -5811,6 +5886,7 @@ _INNER_FINISH_CODE: CodeType = inspect.unwrap(handler._finish).__code__
 _APPLY_FROZEN_CODE: CodeType = inspect.unwrap(settle_outbox_apply.apply_frozen_settle).__code__
 _FROZEN_APPLY_CODE: CodeType = _nested_code(async_settle_fence.frozen_apply, "apply")
 _RECONCILE_REAPED_CODE: CodeType = inspect.unwrap(fastpath_settle.reconcile_reaped).__code__
+_APPLY_LEASED_CODE: CodeType = inspect.unwrap(settle_outbox_apply._apply_leased).__code__
 _REAP_RESULT_CODE: CodeType = inspect.unwrap(storage_gcp_authorize.reap_expired_reservations_result).__code__
 _ENQUEUE_OUTCOME_CODE: CodeType = inspect.unwrap(handler.enqueue_outcome).__code__
 _INNER_HANDLE_CODE: CodeType = inspect.unwrap(handler._handle).__code__
@@ -6681,6 +6757,14 @@ def _observe_money_bookings(
             (target_store is not None and self is target_store)
             or (target_db is not None and getattr(self, "_database", None) is target_db)
         )
+        caller_code = sys._getframe(1).f_code
+        # Nothing else starts these rows' retention: the reaper's reconcile has
+        # no intent, and neither has a terminal the handler applied unqueued.
+        starts_retention = caller_code is _unwrap_callable(fastpath_settle.reconcile_reaped).__code__ or (
+            caller_code is _APPLY_LEASED_CODE
+            and not any(aid == tx_auth_id for aid, _kind in getattr(self._database, "settle_outbox", {}))
+        )
+        is_zero_reap = bool(kwargs.get("zero_reap", False))
         call_state = _BookingCallState(
             owner="leased_finalize",
             finalizer="leased",
@@ -6693,11 +6777,18 @@ def _observe_money_bookings(
             utc_before=storage_gcp_authorize.utcnow(),
             key_usage=tx_key_usage,
             expect_generation_at_commit=bool(
-                kwargs.get("success")
-                and (kwargs.get("generation") is not None or kwargs.get("outcome") == "reaped_snapshot")
+                (
+                    (kwargs.get("success") and (kwargs.get("generation") is not None or kwargs.get("outcome") == "reaped_snapshot"))
+                    or (is_zero_reap and kwargs.get("generation") is not None)
+                )
                 and getattr(self, "_generation_records_enabled", False)
             ),
             shard_counts=captured,
+            leased_starts_retention=bool(
+                starts_retention and kwargs.get("start_retention", False) and kwargs.get("mark_intent") is None
+            ),
+            leased_zero_reap=is_zero_reap,
+            leased_zero_reap_has_gen=bool(is_zero_reap and kwargs.get("generation") is not None),
         )
         with (
             _tls_attr("shard_counts", (self, captured)),
@@ -7544,6 +7635,27 @@ def _observe_money_bookings(
                 for pk in getattr(target_db, "typed", {}).get(_CREDIT_MOVEMENT_TABLE, {}):
                     if isinstance(pk, tuple) and len(pk) == 2 and pk not in written_mpks and pk[1] in wanted_mids:
                         pre_existing_movements.add((str(pk[0]), str(pk[1])))
+            leased_starts_retention = False
+            leased_zero_reap = False
+            leased_zero_reap_has_gen = False
+            if resolved_owner == "leased_finalize" and run_scope is not None:
+                lc = run_scope.booking_call
+                if isinstance(lc, _BookingCallState) and lc.owner == "leased_finalize" and lc.database is target_db:
+                    leased_starts_retention = lc.leased_starts_retention
+                    leased_zero_reap = lc.leased_zero_reap
+                    leased_zero_reap_has_gen = lc.leased_zero_reap_has_gen
+            reap_leased_res_ids: set[str] = set()
+            if resolved_owner == "reap_finalize" and not transitions:
+                for rid in res_fs:
+                    pre_r = pre["reservations"].get(rid)
+                    post_r = post["reservations"].get(rid)
+                    if pre_r is None or post_r is None or pre_r.get("settled") is True or post_r.get("settled") is True:
+                        continue
+                    r_aid = pre_r.get("authorization_id")
+                    a_row = pre["gateway_authorizations"].get(r_aid) or existing_auths.get(r_aid)
+                    raw_p = a_row.get("payload") if a_row is not None else None
+                    if type(raw_p) is str and json.loads(raw_p).get("fastpath_envelope") is not None:
+                        reap_leased_res_ids.add(rid)
             return _CommitCapture(
                 independent=is_independent,
                 owner=resolved_owner,
@@ -7578,6 +7690,10 @@ def _observe_money_bookings(
                 mark_zero_reap_auth_states=tuple(mark_zr_states),
                 zero_reap_call=zr_call_args,
                 zero_reap_live_intent=zr_live_intent,
+                leased_starts_retention=leased_starts_retention,
+                leased_zero_reap=leased_zero_reap,
+                leased_zero_reap_has_gen=leased_zero_reap_has_gen,
+                reap_leased_res_ids=frozenset(reap_leased_res_ids),
             )
 
         def _on_commit(event: FakeCommit) -> None:
@@ -7912,6 +8028,10 @@ def _observe_money_bookings(
                             mark_zero_reap_auth_states=cap.mark_zero_reap_auth_states,
                             zero_reap_call=cap.zero_reap_call,
                             zero_reap_live_intent=cap.zero_reap_live_intent,
+                            leased_starts_retention=cap.leased_starts_retention,
+                            leased_zero_reap=cap.leased_zero_reap,
+                            leased_zero_reap_has_gen=cap.leased_zero_reap_has_gen,
+                            reap_leased_res_ids=cap.reap_leased_res_ids,
                         ))
             if booking_error is not None:
                 raise booking_error
@@ -8956,8 +9076,18 @@ def _record_leased_disposition_fault(fault_id: str, ctx: _FaultContext) -> dict[
             with _swap_store(store):
                 r_acc, e_acc = _setup_invoke(leased_raw, kind=leased_kind, runtime=rt, settings=stg, now=async_v1.NOW)
             assert e_acc is None and r_acc is not None and r_acc.status_code == 202, (fault_id, r_acc, e_acc)
+        stream_snapshot: dict[str, Any] = {
+            "counts": {
+                "input_tokens": 100, "output_tokens": 40, "cache_read_input_tokens": 0,
+                "cache_creation_input_tokens": 0, "price_tier_input_tokens": 0, "reasoning_tokens": 0,
+            },
+            "endpoint": cand.endpoint_id,
+            "charge": 70,
+        }
         if finalize_reap_in_setup:
-            reap_fd = _make_front_door_client({"Status": "won", "Kind": "reap", "Charge": 70})
+            reap_fd = _make_front_door_client({
+                "Status": "won", "Kind": "reap", "Charge": 70, "SnapshotSeq": 1, "Snapshot": stream_snapshot,
+            })
             with (
                 _swap_store(store),
                 _pinned_wall_time(async_v1.NOW),
@@ -8968,7 +9098,7 @@ def _record_leased_disposition_fault(fault_id: str, ctx: _FaultContext) -> dict[
                 persisted = handler.spanner_settle_outbox().get(async_v1.AUTH_ID, "settle")
                 assert persisted is not None and persisted.status == "pending", persisted
                 reap_outcome = settle_outbox_apply.apply_frozen_settle(persisted)
-            assert reap_outcome == settle_outbox_apply.ApplyOutcome.SETTLED_NOW, reap_outcome
+            assert reap_outcome == settle_outbox_apply.ApplyOutcome.REAPED_SNAPSHOT, reap_outcome
             assert db.settle_outbox[(async_v1.AUTH_ID, "settle")]["status"] == "pending"
             reaped_auth = store.get_gateway_authorization(auth.id)
             assert reaped_auth is not None and reaped_auth.settled is True
@@ -9049,16 +9179,21 @@ def _record_leased_disposition_fault(fault_id: str, ctx: _FaultContext) -> dict[
                 "Status": "settled", "Outcome": "pending", "CostKnown": False, "Cost": 0,
             },
             "finish_leased_settle_closed_reaped_snapshot_no_snapshot_finalizes": {
-                "Status": "settled", "Outcome": "reaped_snapshot", "CostKnown": True, "Cost": 0,
+                "Status": "settled", "Outcome": "reaped_snapshot", "CostKnown": True, "Cost": 0, "SnapshotSeq": 0,
             },
             "finish_leased_stream_closed_reaped_snapshot_finalizes": {
                 "Status": "settled", "Outcome": "reaped_snapshot", "CostKnown": True, "Cost": 70,
+                "SnapshotSeq": 1, "Snapshot": stream_snapshot,
             },
-            "finish_leased_reaped_snapshot_retry": {"Status": "won", "Kind": "reap", "Charge": 70},
+            "finish_leased_reaped_snapshot_retry": {
+                "Status": "won", "Kind": "reap", "Charge": 70, "SnapshotSeq": 1, "Snapshot": stream_snapshot,
+            },
             "finish_leased_reaped_snapshot_retry_sibling_lookup_unavailable": {
-                "Status": "won", "Kind": "reap", "Charge": 70,
+                "Status": "won", "Kind": "reap", "Charge": 70, "SnapshotSeq": 1, "Snapshot": stream_snapshot,
             },
         }
+        if fault_id == "finish_leased_settle_closed_reaped_snapshot_no_snapshot_finalizes":
+            db.now = dt.datetime.fromtimestamp(target_now, dt.UTC)
         fd_client: Any = (
             _make_front_door_client(leased_fd_answers[fault_id]) if fault_id in leased_fd_answers else None
         )
@@ -11307,8 +11442,14 @@ def _record_other_storage_fault(fault_id: str, ctx: _FaultContext) -> dict[str, 
             if is_credit_release_fault
             else nullcontext()
         )
+        fd_ctx: Any = (
+            _patch_attr(internal_gateway, "_fastpath_front_door", lambda _s: None)
+            if is_leased_reap
+            else nullcontext()
+        )
         with (
             reap_fault_ctx,
+            fd_ctx,
             _patch_attr(tr_config, "get_settings", lambda: stg),
             _interleave_outbox_lookup(after_miss=1, post_insert=_run_reaper) as trace,
         ):
@@ -11317,7 +11458,7 @@ def _record_other_storage_fault(fault_id: str, ctx: _FaultContext) -> dict[str, 
         assert len(drain_results) == 1, (fault_id, drain_results)
         assert drain_results[0]["claimed"] == 0, (fault_id, drain_results)
         if not is_credit_release_fault:
-            assert drain_results[0]["reaped"] == 1, (fault_id, drain_results)
+            assert drain_results[0]["reaped"] == (0 if is_leased_reap else 1), (fault_id, drain_results)
         return rec
     if fault_id in (
         "finish_ordinary_reaper_started_before_request",

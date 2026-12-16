@@ -721,13 +721,19 @@ def _apply_leased(
             auth.id,
             success=decision.success,
             actual_microdollars=decision.charge,
-            # A reap the lease decided books credits, with the snapshot's
-            # records (docs/design/fast-admission-streams.md section 6.3).
-            selected_usage_type=UsageType.CREDITS if decision.outcome is not None else usage_type,
+            # A reap the lease decided records credits, whatever this terminal asked.
+            selected_usage_type=(
+                UsageType.CREDITS if decision.outcome is not None or decision.zero_reap else usage_type
+            ),
             generation=decision.generation,
             authorization_snapshot=auth,
             mark_intent=None,
+            # A claimed row is an unfinished intent, so retention waits for its
+            # done-mark; a row with no claim may have no intent to mark.
+            start_retention=row.lease_owner is None,
             outcome=decision.outcome,
+            zero_reap=decision.zero_reap,
+            reap_snapshot=decision.reap_snapshot,
         )
     except _UNCERTAIN_STORE_EXCS:
         # The store, not the row: parked, as the typed path parks it, with
@@ -737,7 +743,8 @@ def _apply_leased(
         if success:
             return _apply_zero_reap_settle(row, race.authorization, typed_store, generation)
         return ApplyOutcome.ALREADY_RELEASED_FREE
-    if result is None:
+    settle_zero_reap = decision.zero_reap and success
+    if result is None or settle_zero_reap:
         reconciled = _reconcile_zero_reap_after_leased_race(
             row,
             auth,
@@ -745,13 +752,21 @@ def _apply_leased(
             success=success,
             generation=generation,
             default_outcome=(
-                ApplyOutcome.ALREADY_RELEASED_FREE
+                ApplyOutcome.PARK_TYPED_UNAVAILABLE
+                if result is not None
+                else ApplyOutcome.ALREADY_RELEASED_FREE
                 if not success and decision.charge == 0
                 else ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
             ),
         )
         assert reconciled is not None
         return reconciled
+    if decision.outcome == fastpath_settle.REAPED_SNAPSHOT:
+        return ApplyOutcome.REAPED_SNAPSHOT
+    if decision.success != success:
+        return ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
+    if decision.zero_reap:
+        return ApplyOutcome.ALREADY_RELEASED_FREE
     if decision.success and decision.outcome is None:
         # A settle's own row: a refund's told the settle won is undecided
         # above, and a reap has an outcome. The settle arrived when its
@@ -760,6 +775,10 @@ def _apply_leased(
             auth, wire=leased_wire.WIRE_ASYNC if row.async_version is not None else leased_wire.WIRE_OLDER,
             settings=settings, arrived_at=row.created_at, closed=decision.closed,
         )
+    if decision.charge != charge:
+        # An earlier delivery of this settle won the lease, at its own price:
+        # that is what was recorded, and this row's price was not recovered.
+        return ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
     return ApplyOutcome.SETTLED_NOW
 
 

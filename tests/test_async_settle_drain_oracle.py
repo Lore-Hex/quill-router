@@ -441,8 +441,18 @@ def _run_flag_off_differential(
             for method in ('execute_sql', 'execute_update', 'batch_update', 'insert_or_update'):
                 record(_FakeTransaction, method)
             record(_FakeSnapshot, 'execute_sql')
+            # In 'budget' the time runs out just after the claims. The frozen
+            # drain starts its budget there; the current one, before them.
             ticks = chain([0.], repeat(241.)) if scenario == 'budget' else repeat(0.)
             monotonic = lambda ticks=ticks: next(ticks)  # noqa: E731
+            if scenario == 'budget' and not frozen:
+                claims: list[Any] = []
+                claim = drain.SpannerSettleOutbox.claim
+                def claim_then_run_out(self, claim=claim, claims=claims, **kwargs):
+                    claims.append(claim(self, **kwargs))
+                    return claims[-1]
+                patch.setattr(drain.SpannerSettleOutbox, 'claim', claim_then_run_out)
+                monotonic = lambda claims=claims: drain._DRAIN_BUDGET_SECONDS if claims else 0.  # noqa: E731
             patch.setattr(drain, '_monotonic', monotonic)
             old_drain['_monotonic'] = monotonic
             if scenario in ('error', 'park', 'dead'):

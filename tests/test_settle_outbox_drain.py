@@ -3118,7 +3118,9 @@ def test_leased_refund_intent_reports_a_charge_only_when_the_winner_charged(
     )
     monkeypatch.setattr(fastpath_settle, "forward_terminal", lambda *_args, **_kwargs: decision)
     typed_store = SimpleNamespace(typed_finalize_leased_result=lambda *_args, **_kwargs: None)
-    row = SimpleNamespace(authorization_id=auth.id, actual_cost_micro=0, async_version=1, created_at=None)
+    row = SimpleNamespace(
+        authorization_id=auth.id, actual_cost_micro=0, async_version=1, created_at=None, lease_owner=None,
+    )
 
     outcome = apply_mod._apply_leased(
         row, auth, typed_store, success=False, usage_type=UsageType.CREDITS, generation=None,  # type: ignore[arg-type]
@@ -3507,7 +3509,7 @@ def test_drain_clamps_limit_to_500(
     class SpyOutbox(SpannerSettleOutbox):
         seen_limit: int | None = None
 
-        def claim(self, *, limit: int, lease_seconds: int = 60) -> list[SettleOutboxRow]:
+        def claim(self, *, limit: int, lease_seconds: int = 60, stop: Any = None) -> list[SettleOutboxRow]:
             self.seen_limit = limit
             self.seen_lease_seconds = lease_seconds
             return []

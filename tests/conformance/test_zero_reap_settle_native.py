@@ -363,6 +363,140 @@ def test_native_zero_reap_commit_timestamp_index_and_settle_transaction(
         )
         assert _table_counts(database, expected_gid, bench_id) == (0, 1, 1)
 
+        # Exercise the mark transaction itself via typed_finalize_leased_result(zero_reap=True):
+        # settle-first with a pending intent, reaper with start_retention=True, and a plain refund,
+        # followed by a settle call after each.
+        def _zero_reap_indexed_ids() -> set[str]:
+            with database.snapshot() as snap:
+                return {
+                    row[0]
+                    for row in snap.execute_sql(
+                        "SELECT authorization_id FROM "
+                        "tr_gateway_authorization@{FORCE_INDEX=tr_gateway_authorization_by_zero_reap} "
+                        "WHERE zero_reap_at IS NOT NULL"
+                    )
+                }
+
+        for mode in ("settle_first", "reaper", "plain_refund"):
+            m_auth, m_rid = _seed_leased_row(database, suffix=uuid4().hex[:12])
+            m_gid = generation_id_for_authorization(m_auth.id)
+            m_trace = f"rlog_{uuid4().hex}" if mode == "settle_first" else None
+            m_gen = _sample_generation(m_auth, gateway_request_id=m_trace)
+            m_bench_id = _benchmark_id(store, m_auth, m_gen)
+            if mode == "settle_first":
+                outbox.enqueue(
+                    SettleOutboxRow(
+                        authorization_id=m_auth.id,
+                        intent_kind="settle",
+                        settle_origin="typed",
+                        actual_cost_micro=420,
+                        reservation_id=m_rid,
+                        selected_endpoint_id=m_auth.endpoint_id,
+                        model_id=m_auth.model_id,
+                        selected_usage_type="Credits",
+                        settle_body=_native_older_body(m_auth, 45).model_copy(
+                            update={"actual_input_tokens": 120, "gateway_request_id": m_trace}
+                        ).model_dump_json(exclude_none=True),
+                    ),
+                    initial_delay_seconds=60,
+                )
+            if mode == "settle_first":
+                with pytest.raises(ValueError, match="no generation"):
+                    store.typed_finalize_leased_result(
+                        m_auth.id,
+                        success=False,
+                        actual_microdollars=0,
+                        selected_usage_type=UsageType.CREDITS,
+                        generation=m_gen,
+                        mark_intent=None,
+                        zero_reap=True,
+                    )
+            marked = store.typed_finalize_leased_result(
+                m_auth.id,
+                success=False,
+                actual_microdollars=0,
+                selected_usage_type=UsageType.CREDITS,
+                generation=None,
+                mark_intent=None,
+                start_retention=(mode == "reaper"),
+                zero_reap=True,
+            )
+            assert marked is not None and marked[0].finalized is True
+            assert m_auth.id in _zero_reap_indexed_ids()
+            reread = store.get_gateway_authorization(m_auth.id)
+            assert reread is not None and reread.settled is True
+            assert reread.finalization_outcome == "refunded"
+            assert reread.finalized_cost_microdollars == 0
+            assert reread.finalized_usage_type == "Credits"
+            assert reread.zero_reap_at is not None and reread.zero_reap_at.endswith("Z")
+            assert reread.finalized_generation_id is None
+
+            with database.snapshot(multi_use=True) as snap:
+                (m_zra, m_typed_gid, m_auth_term, m_payload) = next(iter(snap.execute_sql(
+                    "SELECT zero_reap_at, finalized_generation_id, terminal_at, payload "
+                    "FROM tr_gateway_authorization WHERE authorization_id=@aid",
+                    params={"aid": m_auth.id},
+                    param_types={"aid": pt.STRING},
+                )))
+                (m_res_settled, m_res_actual, m_res_sut, m_res_term) = next(iter(snap.execute_sql(
+                    "SELECT settled, actual_micro, settled_usage_type, terminal_at "
+                    "FROM tr_reservation WHERE reservation_id=@rid",
+                    params={"rid": m_rid},
+                    param_types={"rid": pt.STRING},
+                )))
+                (m_ku, m_kbyok) = next(iter(snap.execute_sql(
+                    "SELECT usage, byok_usage FROM tr_key_limit WHERE key_hash=@kh AND shard=0",
+                    params={"kh": m_auth.key_hash},
+                    param_types={"kh": pt.STRING},
+                )))
+            assert m_zra is not None and "zero_reap_at" not in json.loads(m_payload)
+            assert m_typed_gid is None
+            assert (m_res_settled, m_res_actual, m_res_sut) == (True, 0, "Credits")
+            assert (m_ku, m_kbyok) == (0, 0)
+            expect_retention = mode == "reaper"
+            assert (m_auth_term is not None) is expect_retention
+            assert (m_res_term is not None) is expect_retention
+            assert _table_counts(database, m_gid, m_bench_id) == (0, 0, 0)
+
+            after = store.typed_record_zero_reap_settle(
+                m_auth.id,
+                generation=m_gen,
+                mark_intent="settle" if mode == "settle_first" else None,
+                now=FIXED_NOW,
+            )
+            assert after is not None and after[0].finalized is True
+            assert after[1].finalized_generation_id == m_gid
+            assert after[1].finalization_outcome == "refunded"
+            assert after[1].finalized_cost_microdollars == 0
+            if mode == "settle_first":
+                m_intent = outbox.get(m_auth.id, "settle")
+                assert m_intent is not None and m_intent.status == "done"
+                with database.snapshot(multi_use=True) as snap:
+                    (sf_gen_payload,) = next(iter(snap.execute_sql(
+                        "SELECT payload FROM tr_generation WHERE generation_id=@gid",
+                        params={"gid": m_gid},
+                        param_types={"gid": pt.STRING},
+                    )))
+                    (sf_auth_term,) = next(iter(snap.execute_sql(
+                        "SELECT terminal_at FROM tr_gateway_authorization WHERE authorization_id=@aid",
+                        params={"aid": m_auth.id},
+                        param_types={"aid": pt.STRING},
+                    )))
+                    (sf_res_term,) = next(iter(snap.execute_sql(
+                        "SELECT terminal_at FROM tr_reservation WHERE reservation_id=@rid",
+                        params={"rid": m_rid},
+                        param_types={"rid": pt.STRING},
+                    )))
+                assert json.loads(sf_gen_payload)["total_cost_microdollars"] == 0
+                assert sf_auth_term is not None and sf_res_term is not None
+            assert (
+                store.typed_record_zero_reap_settle(
+                    m_auth.id, generation=m_gen, mark_intent=None, now=FIXED_NOW
+                )
+                is None
+            )
+            assert _table_counts(database, m_gid, m_bench_id) == (1, 1, 1)
+
 
 @pytest.mark.parametrize("backend", ["spanner-emulator"])
 def test_native_zero_reap_guards_and_trace_preservation(
@@ -762,7 +896,7 @@ def _front_door_client(charge: int) -> fd.FrontDoorClient:
 
     return fd.FrontDoorClient(
         lambda _budget: ("10.0.0.1:8080",),
-        timeout_seconds=1.5,
+        timeout_seconds=60.0,
         clock=lambda: 0.0,
         transport=httpx.MockTransport(handle),
     )
@@ -4155,7 +4289,7 @@ def test_native_zero_reap_three_faulted_leased_deliveries_then_dedicated_drain_p
                 "_fastpath_client",
                 fd.FrontDoorClient(
                     lambda _b: ("10.0.0.1:8080",),
-                    timeout_seconds=1.5,
+                    timeout_seconds=60.0,
                     clock=lambda: 0.0,
                     transport=httpx.MockTransport(_handle_door),
                 ),
@@ -6135,7 +6269,7 @@ def test_native_aged_leased_settle_eighth_attempt_zero_reap_race(
 
             client = fd.FrontDoorClient(
                 lambda _budget: ("10.0.0.1:8080",),
-                timeout_seconds=1.5,
+                timeout_seconds=60.0,
                 clock=lambda: 0.0,
                 transport=httpx.MockTransport(handle_request),
             )
@@ -6332,7 +6466,7 @@ def test_native_finish_failed_zero_reap_reconciliation_resolves_storage_park(
 
             client = fd.FrontDoorClient(
                 lambda _budget: ("10.0.0.1:8080",),
-                timeout_seconds=1.5,
+                timeout_seconds=60.0,
                 clock=lambda: 0.0,
                 transport=httpx.MockTransport(handle_request),
             )

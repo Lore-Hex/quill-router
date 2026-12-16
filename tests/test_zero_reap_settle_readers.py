@@ -222,7 +222,7 @@ def _install_fleet(monkeypatch: pytest.MonkeyPatch) -> _Fleet:
     fleet = _Fleet()
     monkeypatch.setattr(
         gateway, "_fastpath_client",
-        fd.FrontDoorClient(lambda _b: ("10.0.0.1:8080",), timeout_seconds=1.5, clock=lambda: 0.0, transport=fleet.transport()),
+        fd.FrontDoorClient(lambda _b: ("10.0.0.1:8080",), timeout_seconds=60.0, clock=lambda: 0.0, transport=fleet.transport()),
     )
     return fleet
 
@@ -1087,9 +1087,38 @@ def test_read_zero_reap_at_and_finalized_generation_id_typed_and_payload_fallbac
 # -- Rollback tests (plan section 4.4) ----------------------------------------
 
 
+def _mark_via_refund(env: _Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Record the zero-reap mark through the refund path rather than seeding it."""
+    from tests.test_fastpath_streams_terminals import ZERO_REAP
+
+    env.db.now = FIXED_NOW
+    env.fleet.answers["/v1/refund"] = (200, ZERO_REAP)
+    refund_body = copy.deepcopy(env.body)
+    refund_body["terminal"].update(terminal_kind="refund", charge_micro=0)
+    prev_mode = env.cfg.async_settle_handoff_mode
+    env.cfg.async_settle_handoff_mode = "outbox"
+    try:
+        accepted = call(env.pair, refund_body, synchronous=False, monkeypatch=monkeypatch)
+        assert accepted.status_code == 202
+    finally:
+        env.cfg.async_settle_handoff_mode = prev_mode
+    settle_row = env.db.settle_outbox.get((env.auth.id, "settle"))
+    saved_settle_due = settle_row["next_attempt_at"] if settle_row is not None else None
+    if settle_row is not None and settle_row.get("status") == "pending":
+        settle_row["next_attempt_at"] = "2099-01-01T00:00:00Z"
+    env.db.settle_outbox[(env.auth.id, "refund")]["next_attempt_at"] = "2020-01-01T00:00:00Z"
+    _drain_async(concurrency=1)
+    if settle_row is not None:
+        settle_row["next_attempt_at"] = saved_settle_due
+    assert env.db.settle_outbox[(env.auth.id, "refund")]["status"] == "done"
+    stored = env.store.get_gateway_authorization(env.auth.id)
+    assert stored is not None and stored.settled and stored.finalization_outcome == "refunded"
+    assert stored.zero_reap_at == FIXED_ISO and stored.finalized_generation_id is None
+
+
 def test_rollback_zero_reap_refund_then_delayed_older_wire_settle(monkeypatch: pytest.MonkeyPatch) -> None:
     env = _setup_env(monkeypatch, with_trace=True)
-    env.mark_settled(mark=True)
+    _mark_via_refund(env, monkeypatch)
     env.fleet.seen.clear()
     money_before = env.money_snapshot()
 
@@ -1108,7 +1137,7 @@ def test_rollback_zero_reap_refund_then_delayed_older_wire_settle(monkeypatch: p
 @pytest.mark.parametrize("mode", ["sync", "outbox_then_sync", "memory"])
 def test_rollback_zero_reap_refund_then_delayed_async_v1_settle(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
     env = _setup_env(monkeypatch, handoff_mode="memory" if mode == "memory" else "outbox")
-    env.mark_settled(mark=True)
+    _mark_via_refund(env, monkeypatch)
     env.fleet.seen.clear()
     money_before = env.money_snapshot()
 
@@ -1143,7 +1172,8 @@ def test_rollback_zero_reap_refund_then_delayed_drained_settle(monkeypatch: pyte
     else:
         assert call(env.pair, env.body, synchronous=False).status_code == 202
         assert env.db.settle_outbox[(env.auth.id, "settle")]["async_version"] == 1
-    env.mark_settled(mark=True, terminal_at=None)
+    _mark_via_refund(env, monkeypatch)
+    assert env.db.gateway_authorizations[env.auth.id]["terminal_at"] is None
     env.fleet.seen.clear()
     outbox_row = env.db.settle_outbox[(env.auth.id, "settle")]
     outbox_row["next_attempt_at"] = "2020-01-01T00:00:00Z"
@@ -1896,13 +1926,16 @@ def test_zero_reap_settle_differential_against_todays_zero_cost_leased_settle(
         if attr not in ("_commit_lock", "_ready_barrier"):
             setattr(env_new.db, attr, copy.deepcopy(value))
 
-    # World A: today's zero-cost leased settle (closed lease zero reap -> settle).
+    # World A: settle-first zero reap (closed lease zero reap with SnapshotSeq 0 -> settle).
     configure_store(env_today.store)
+    env_today.db.now = FIXED_NOW
     monkeypatch.setattr(
         gateway, "_fastpath_client",
-        fd.FrontDoorClient(lambda _b: ("10.0.0.1:8080",), timeout_seconds=1.5, clock=lambda: 0.0, transport=env_today.fleet.transport()),
+        fd.FrontDoorClient(lambda _b: ("10.0.0.1:8080",), timeout_seconds=60.0, clock=lambda: 0.0, transport=env_today.fleet.transport()),
     )
-    env_today.fleet.answers["/v1/settle"] = (200, {"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 0, "CostKnown": True})
+    env_today.fleet.answers["/v1/settle"] = (
+        200, {"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 0, "CostKnown": True, "SnapshotSeq": 0},
+    )
     res_today = env_today.run_path(wire)
     if wire == "async_sync":
         assert res_today.status_code == 200
@@ -1922,12 +1955,11 @@ def test_zero_reap_settle_differential_against_todays_zero_cost_leased_settle(
     row_today = dict(env_today.db.gateway_authorizations[env_today.auth.id])
     row_new = dict(env_new.db.gateway_authorizations[env_new.auth.id])
     intended_diffs: dict[str, tuple[Any, Any]] = {
-        "finalization_outcome": ("settled", "refunded"),
-        "zero_reap_at": (None, FIXED_NOW),
-        "finalized_generation_id": (None, gid),
-        # Older-wire today arms terminal_at via its intent done-mark; delayed
-        # zero-reap settle with no intent leaves terminal_at as seeded (None).
-        "terminal_at": (FIXED_ISO if wire == "older" else None, None),
+        # Older-wire settle-first arms terminal_at via its intent done-mark (ISO
+        # string); unleased synchronous async-v1 with no intent arms it via
+        # start_retention=True (datetime). Delayed zero-reap settle with no
+        # intent leaves terminal_at as seeded (None).
+        "terminal_at": (FIXED_ISO if wire == "older" else FIXED_NOW, None),
     }
     for col in sorted((set(row_today) | set(row_new)) - {"payload"}):
         if col in intended_diffs:
@@ -1936,7 +1968,6 @@ def test_zero_reap_settle_differential_against_todays_zero_cost_leased_settle(
             assert row_today.get(col) == row_new.get(col), col
 
     p_today, p_new = json.loads(row_today["payload"]), json.loads(row_new["payload"])
-    assert (p_today.pop("finalization_outcome"), p_new.pop("finalization_outcome")) == ("settled", "refunded")
     assert p_new == p_today
     if case is RICH_USAGE_CASE:
         gen_payload = json.loads(env_new.db.generation_records[gid]["payload"])
@@ -2577,7 +2608,7 @@ def test_zero_reap_tools_fetch_preserves_frozen_operator_cost(
 
     if scenario == "todays_zero_cost":
         env.fleet.answers["/v1/settle"] = (
-            200, {"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 0, "CostKnown": True},
+            200, {"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 0, "CostKnown": True, "SnapshotSeq": 0},
         )
         gateway._settle_gateway_authorization(fetch_body, success=True, settings=env.cfg)
     elif scenario == "mark_at_first_read":
@@ -7518,7 +7549,7 @@ def _install_racing_front_door(
 
     client = fd.FrontDoorClient(
         lambda _budget: ("10.0.0.1:8080",),
-        timeout_seconds=1.5,
+        timeout_seconds=60.0,
         clock=lambda: 0.0,
         transport=httpx.MockTransport(handle),
     )
@@ -8258,7 +8289,7 @@ def _install_competing_front_door(
 
     client = fd.FrontDoorClient(
         lambda _budget: ("10.0.0.1:8080",),
-        timeout_seconds=1.5,
+        timeout_seconds=60.0,
         clock=lambda: 0.0,
         transport=httpx.MockTransport(handle),
     )

@@ -6,7 +6,9 @@
 # authorization (services/settle_outbox_drain.py), with nothing booked. Each
 # one is nearly always a gateway exit that authorized and then sent no
 # terminal, and until the release the customer's credit is locked, so it is
-# worth a person's look the same day.
+# worth a person's look the same day. A leased hold is ended by its lease:
+# the reaper asks the lease, and counts one that it refunded, released, or
+# reaped with no heartbeat (SnapshotSeq 0) the same way.
 #
 # The drain writes one line for each hold released, naming the counter and
 # nothing else: no workspace, key, authorization or amount. The log-based
@@ -23,9 +25,13 @@
 # gateway.reaped and the burst alert count it as any other. A hold whose tag
 # cannot be read is written as a customer's.
 #
-# Not counted: a stream that had started and then lost its gateway. The
-# reaper ends it at its last heartbeat's snapshot and charges that snapshot;
-# its own line says how many (gateway.reaped ... snapshot_bookings=N).
+# Not counted: an unleased stream that had started and then lost its gateway.
+# The reaper ends it at its last heartbeat's snapshot and charges that
+# snapshot; its own line says how many (gateway.reaped ... snapshot_bookings=N).
+# A leased row, started or not, counts when its lease ended it with nothing
+# booked (a refund, a release, or a reap at snapshot sequence 0), and does not
+# when the lease reaped it at a later snapshot, whatever that cost; that one is
+# in fastpath leased reap reconciled, not in snapshot_bookings.
 #
 # The control plane's application logger writes to stderr as
 # "LEVEL logger message" (trusted_router.main, _ApplicationConsoleFormatter),
@@ -44,7 +50,7 @@ locals {
       title    = "TR Holds: released at expiry"
       severity = "WARNING"
       period   = "3600s"
-      what     = "The reaper released a hold at its reservation's expiry, two hours after the authorization, with no settle or refund from the gateway and nothing booked. Expect tens a week until the gateway's exits are fixed; each is a hold a customer waited two hours for. Not notified: holds tagged `purpose=synthetic_monitoring`, as our own synthetic monitor's are. A customer who sets that tag on their own calls silences this email for their own holds only. Tagged holds still count in `logging.googleapis.com/user/gateway_hold_release_expired_synthetic`, in `gateway.reaped` and toward the burst alert."
+      what     = "The reaper released a hold at its reservation's expiry, two hours after the authorization, with no settle or refund from the gateway and nothing booked, or found that a fast-path lease had ended such a hold uncharged. Expect tens a week until the gateway's exits are fixed; each is a hold a customer waited two hours for. Not notified: holds tagged `purpose=synthetic_monitoring`, as our own synthetic monitor's are. A customer who sets that tag on their own calls silences this email for their own holds only. Tagged holds still count in `logging.googleapis.com/user/gateway_hold_release_expired_synthetic`, in `gateway.reaped` and toward the burst alert."
     }
     expired_synthetic = {
       payload = "WARNING trusted_router.services.settle_outbox_drain metric=gateway_hold_released_expired_synthetic_total "

@@ -16,6 +16,7 @@ called on the live settle/reaper path yet.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -693,12 +694,16 @@ class SpannerSettleOutbox:
             )
         return [_row_from_tuple(r) for r in rows]
 
-    def claim(self, *, limit: int = 100, lease_seconds: int = 60) -> list[SettleOutboxRow]:
+    def claim(
+        self, *, limit: int = 100, lease_seconds: int = 60, stop: Callable[[], bool] | None = None,
+    ) -> list[SettleOutboxRow]:
+        """Lease up to `limit` due rows, one transaction each, and none once
+        `stop` says the caller's time for them is up."""
         owner = f"soworker_{uuid.uuid4().hex}"
         lease_until = _iso_after_seconds(lease_seconds)
         claimed: list[SettleOutboxRow] = []
         for candidate in self.due(limit=limit * 2, legacy_only=True):
-            if len(claimed) >= limit:
+            if len(claimed) >= limit or (stop is not None and stop()):
                 break
             if self._claim_one(candidate, owner=owner, lease_until=lease_until):
                 candidate.lease_owner = owner
