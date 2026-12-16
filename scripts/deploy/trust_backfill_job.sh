@@ -53,7 +53,7 @@ if gc run jobs describe "$JOB_NAME" --region "$JOB_REGION" >/dev/null 2>&1; then
 else
   mutation=create
 fi
-gc run jobs "$mutation" "$JOB_NAME" \
+redact_addresses --stderr gc run jobs "$mutation" "$JOB_NAME" \
   --region="$JOB_REGION" \
   --image="$IMAGE" \
   --command="/app/.venv/bin/python" \

@@ -54,7 +54,7 @@ SET_SECRETS="$(python3 -c 'import json,sys; s=json.load(sys.stdin)["secrets"]["T
 deploy_mutex_assert
 # Only Sentry paging; no network reader credentials, LB routes, scheduler edits,
 # router env writes or unauthenticated invoker grants.
-gc run deploy "$WORKER_SERVICE" --region "$REGION" --image "$IMAGE" \
+redact_addresses -- gc run deploy "$WORKER_SERVICE" --region "$REGION" --image "$IMAGE" \
   --service-account "$RUNTIME_SA" --port 8080 --cpu 1 --memory 2Gi \
   --min 1 --max 1 --min-instances 1 --max-instances 1 --no-cpu-throttling \
   --concurrency 1 --timeout 10 --ingress internal --no-allow-unauthenticated \
@@ -77,7 +77,7 @@ assert {e["name"]: e["valueFrom"]["secretKeyRef"] for e in container["env"] if "
 assert len(container["env"])==len(plan["env"])+len(plan["secrets"])
 assert not spec.get("volumes")
 ' "$ACTUAL" <<<"$PLAN"
-POLICY="$(gc run services get-iam-policy "$WORKER_SERVICE" --region "$REGION" --format=json)"
+POLICY="$(redact_addresses --stderr gc run services get-iam-policy "$WORKER_SERVICE" --region "$REGION" --format=json)"
 python3 -c '
 import json,sys
 assert not any(m in {"allUsers","allAuthenticatedUsers"}

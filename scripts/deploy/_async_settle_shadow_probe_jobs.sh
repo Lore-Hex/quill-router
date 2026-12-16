@@ -1,6 +1,7 @@
 # shellcheck shell=bash
 # No shared infrastructure writes. Only dedicated jobs and their schedules.
 async_settle_shadow_probe_jobs() {
+  export CLOUDSDK_CORE_LOG_HTTP=false
   if ! gc secrets describe trustedrouter-async-settle-shadow-probe-api-key >/dev/null 2>&1; then
     echo "ERROR: dedicated shadow probe secret is required" >&2
     return 1
@@ -18,7 +19,12 @@ async_settle_shadow_probe_jobs() {
     job="trusted-router-async-settle-shadow-probe-${region}"
     # Existing monitor is the regional egress authority. Describe only; absent
     # or malformed prerequisites stop before any mutation in this region.
-    network_json="$(gc run jobs describe "trusted-router-synthetic-${region}" --region "$region" --format=json)" || return 1
+    local describe_status=0
+    network_json="$(gc run jobs describe "trusted-router-synthetic-${region}" --region "$region" --format=json 2>/dev/null)" || describe_status=$?
+    if [ "$describe_status" -ne 0 ]; then
+      echo "ERROR: cannot read synthetic job trusted-router-synthetic-${region} in ${region} (exit ${describe_status})" >&2
+      return 1
+    fi
     network_flags="$(printf '%s' "$network_json" | python3 -c '
 import json, sys
 # A v1 job keeps its network annotations on the execution template; the task
@@ -60,7 +66,7 @@ if interfaces_key in annotations or connector_key in annotations:
 ')" || return 1
     network_args=()
     while IFS= read -r flag; do network_args+=("$flag"); done <<< "$network_flags"
-    gc run jobs deploy "$job" --region "$region" --image "$IMAGE" \
+    redact_addresses --stderr gc run jobs deploy "$job" --region "$region" --image "$IMAGE" \
       --command=/app/.venv/bin/python \
       --args=-m,trusted_router.synthetic.cli,--async-settle-shadow-probe \
       --service-account "$RUN_SERVICE_ACCOUNT" "${network_args[@]}" \

@@ -1150,7 +1150,12 @@ _SYNTHETIC_INGEST_SERVICE_JSON = json.dumps(
                                 },
                                 {
                                     "name": "TR_OPERATOR_IDENTITIES",
-                                    "value": "joseph@jperla.com",
+                                    "valueFrom": {
+                                        "secretKeyRef": {
+                                            "name": "trustedrouter-operator-identities",
+                                            "key": "latest",
+                                        }
+                                    },
                                 },
                             ]
                         }
@@ -1211,7 +1216,14 @@ _SYNTHETIC_COMBINED_JOB_JSON = json.dumps(
                                         },
                                         {
                                             "name": "TR_OPERATOR_IDENTITIES",
-                                            "value": "joseph@jperla.com",
+                                            "valueFrom": {
+                                                "secretKeyRef": {
+                                                    "name": (
+                                                        "trustedrouter-operator-identities"
+                                                    ),
+                                                    "key": "latest",
+                                                }
+                                            },
                                         },
                                     ],
                                 }
@@ -1222,6 +1234,23 @@ _SYNTHETIC_COMBINED_JOB_JSON = json.dumps(
             }
         },
     }
+)
+
+_SYNTHETIC_COMBINED_JOB_PRE_MIGRATION_DOC = json.loads(_SYNTHETIC_COMBINED_JOB_JSON)
+_SYNTHETIC_COMBINED_JOB_PRE_MIGRATION_DOC["spec"]["template"]["spec"]["template"]["spec"][
+    "containers"
+][0]["env"] = [
+    (
+        {"name": "TR_OPERATOR_IDENTITIES", "value": "ops-pre-migration@example.com"}
+        if entry["name"] == "TR_OPERATOR_IDENTITIES"
+        else entry
+    )
+    for entry in _SYNTHETIC_COMBINED_JOB_PRE_MIGRATION_DOC["spec"]["template"]["spec"][
+        "template"
+    ]["spec"]["containers"][0]["env"]
+]
+SYNTHETIC_COMBINED_JOB_PRE_MIGRATION_JSON = json.dumps(
+    _SYNTHETIC_COMBINED_JOB_PRE_MIGRATION_DOC
 )
 
 _PUBLIC_SURFACE_LEGACY_SERVICE_JSON = json.dumps(
@@ -1413,9 +1442,19 @@ _PUBLIC_EDGE_ROUTED_SERVICE_JSON = json.dumps(
     separators=(",", ":"),
 )
 
+# Deploy-address bindings: each runtime env var references a Secret Manager
+# secret whose container is declared in infra/deploy_address_secrets.tf and
+# whose versions are added by hand, so no deploy script holds a literal address.
+DEPLOY_ADDRESS_SECRETS = {
+    "TR_OPERATOR_IDENTITIES": "trustedrouter-operator-identities",
+    "TR_RETIREMENT_NOTICES_PREVIEW_EMAIL": (
+        "trustedrouter-retirement-notices-preview-email"
+    ),
+    "TR_PARTNER_INQUIRY_EMAIL": "trustedrouter-partner-inquiry-email",
+}
+
 _INTERNAL_SURFACE_LEGACY_ENV = {
     **_PUBLIC_SURFACE_LEGACY_ENV,
-    "TR_OPERATOR_IDENTITIES": "joseph@jperla.com",
     "TR_GENERATION_RECORDS_ENABLED": "true",
     "TR_REQUEST_RECORD_WRITE_MODE": "typed",
     "TR_SETTLE_OUTBOX_ENABLED": "true",
@@ -1428,6 +1467,7 @@ _INTERNAL_SURFACE_LEGACY_ENV = {
 _INTERNAL_SECRET_BINDINGS = (
     ("TR_INTERNAL_GATEWAY_TOKEN", "trustedrouter-internal-gateway-token"),
     ("TR_OPERATOR_TOKEN", "trustedrouter-operator-token"),
+    ("TR_OPERATOR_IDENTITIES", "trustedrouter-operator-identities"),
     ("TR_OBSERVER_INTERNAL_TOKEN", "trustedrouter-observer-internal-token"),
     ("TR_SYNTHETIC_MONITOR_API_KEY", "trustedrouter-synthetic-monitor-api-key"),
     ("TR_STAGE_D_PROBE_API_KEY", "trustedrouter-stage-d-probe-api-key"),
@@ -1605,6 +1645,14 @@ class ScriptFixture:
     #: the last N lines" rule was reaching for.
     cleanup_after_gate: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        # The stub matches with ``grep -E``. macOS grep also takes Python's
+        # ``(?:...)`` and ``\d``; GNU grep does not, so such a fixture passes on
+        # a Mac and never matches on the Linux runners.
+        for pattern in (*(pattern for pattern, _ in self.responses), *self.failures):
+            if "(?" in pattern or r"\d" in pattern:
+                raise ValueError(f"not a POSIX extended regex: {pattern!r}")
+
 
 # The one legacy revision receiving 100% of primary traffic. rollout.sh reads
 # its sticky operator pins (the Stripe account id) and nothing else from it;
@@ -1681,6 +1729,16 @@ SCRIPT_FIXTURES: dict[str, ScriptFixture] = {
         },
         responses=(
             (r"projects describe.*projectNumber", "44325983244"),
+            (
+                r"secrets list --format=value\(name\)",
+                "\n".join(DEPLOY_ADDRESS_SECRETS.values()),
+            ),
+            (
+                r"secrets versions describe latest --secret=("
+                + "|".join(DEPLOY_ADDRESS_SECRETS.values())
+                + r") --format=value\(state\)",
+                "ENABLED",
+            ),
             # Readers go through the private ClickHouse load balancer, then each
             # replica in reverse name order; a failed or empty lookup fails the
             # rollout.
@@ -2035,6 +2093,28 @@ SCRIPT_FIXTURES: dict[str, ScriptFixture] = {
                 '{"dnsName":"run.app.","visibility":"private",'
                 '"privateVisibilityConfig":{"networks":['
                 '{"networkUrl":"projects/quill-cloud-proxy/global/networks/default"}]}}',
+            ),
+        ),
+    ),
+    "scripts/deploy/rollout_preflight.sh": ScriptFixture(
+        env={
+            "HARNESS_PUBLIC_SURFACE_SMOKE": "1",
+        },
+        responses=(
+            (r"projects describe.*projectNumber", "44325983244"),
+            (
+                r"secrets list --format=value\(name\)",
+                "\n".join(DEPLOY_ADDRESS_SECRETS.values()),
+            ),
+            (
+                r"secrets versions describe latest --secret=("
+                + "|".join(DEPLOY_ADDRESS_SECRETS.values())
+                + r") --format=value\(state\)",
+                "ENABLED",
+            ),
+            (
+                r"run revisions describe trusted-router-active .*--format=json",
+                _ROLLOUT_ACTIVE_REVISION_JSON,
             ),
         ),
     ),
@@ -2403,8 +2483,10 @@ class DeployScriptHarness:
             "HARNESS_VERIFIER_RC": str(verifier_rc),
             "TR_CLOUD_DEPLOY_MODE": "promote",
             **{k: v for k, v in fixture.env.items() if k not in omit_env},
-            **(extra_env or {}),
         }
+        for key in omit_env:
+            env.pop(key, None)
+        env.update(extra_env or {})
 
         if env.get("TR_DEPLOY_MUTEX_OPERATION"):
             # These callers inherit an outer workflow reservation.
