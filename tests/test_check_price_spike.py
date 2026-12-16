@@ -26,6 +26,9 @@ AZURE_SPIKE_TARGET = "x-ai/grok-4.20-reasoning"
 
 
 @pytest.mark.parametrize(("route", "dimension", "old", "new"), [
+    ("upstage/solar-mini-4-5 [upstage:upstage:solar-mini-4-5]", "prompt", "1e-8", "3e-8"),
+    ("upstage/solar-mini-4-5 [upstage:upstage:solar-mini-4-5]", "completion", "4e-8", "1.2e-7"),
+    ("upstage/solar-mini-4-5 [upstage:upstage:solar-mini-4-5] cached-input", "prompt", "1e-9", "3e-9"),
     ("deepseek/deepseek-v4.1-flash [engy:engy:deepseek-v4.1-flash]", "prompt", "3e-8", "6e-8"),
     ("deepseek/deepseek-v4.1-flash [engy:engy:deepseek-v4.1-flash]", "completion", "1.2e-7", "2.4e-7"),
     ("deepseek/deepseek-v4.1-flash-1017 [engy:engy:deepseek-v4.1-flash-1017]", "prompt", "3e-8", "6e-8"),
