@@ -1169,8 +1169,8 @@ jobs:
             # hour's snapshot (2026-11-10). The rerun is the same run and SHA;
             # the run must still conclude success over every job, and its jobs
             # rerun unchanged. Polls of the old attempt are ignored until the
-            # rerun's attempt appears. It shares this round's 120-minute poll
-            # budget, so MAX_ROUNDS and the round deadline bound it as before.
+            # rerun's attempt appears. It shares what remains of the round's
+            # poll budget, including any queue allowance already earned.
             # A failure that reproduces offline (failure_reproduces) is not
             # rerun: it goes straight to the quarantine step. The time the
             # reproduction takes comes out of the same poll budget.
@@ -1182,10 +1182,12 @@ jobs:
             # The main head this run was last kept for (accept_check passed).
             ci_kept_for=""
             ci_poll_limit=480
+            ci_queue_allowance=240
             ci_wait_limit="120 minutes"
-            # Keep exact-SHA completion mandatory, but allow the test matrix
-            # and runner queue to finish. The Oct 20 matrix passed after 54 minutes.
-            for poll in $(seq 1 480); do
+            # Run 49641084646 was still queued after 45 minutes. Reserve up
+            # to an hour for observed runner contention, never beyond minute
+            # 210 of the job. The loop bound includes all possible credits.
+            for poll in $(seq 1 $(( ci_poll_limit + ci_queue_allowance ))); do
               # A requested rerun that has not shown up 10 minutes after the
               # request returned never will. Checked first, before any read,
               # so polls that fail cannot keep the search going. The search
@@ -1289,6 +1291,13 @@ jobs:
                   # The loop's first check ends the search for the rerun.
                   sleep 15
                   continue
+                fi
+                # Only a confirmed queued poll of the selected first attempt
+                # earns back its 15 seconds. Never credit failed reads or reruns.
+                if [ "${status}" = "queued" ] && [ "${attempt}" = "1" ] && [ "${ci_queue_allowance}" -gt 0 ]; then
+                  ci_queue_allowance=$(( ci_queue_allowance - 1 ))
+                  ci_poll_limit=$(( ci_poll_limit + 1 ))
+                  ci_wait_limit="120 minutes plus observed queue time (up to 60 minutes)"
                 fi
                 if [ "${status}" = "completed" ]; then
                   if [ "${conclusion}" = "success" ]; then

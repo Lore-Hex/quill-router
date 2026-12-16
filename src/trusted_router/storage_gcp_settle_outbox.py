@@ -30,6 +30,7 @@ from trusted_router.storage_gcp_io import run_in_transaction_with_retry
 from trusted_router.storage_gcp_request_records import (
     clear_gateway_authorization_retention,
     gateway_authorization_retention_clear_statement,
+    read_gateway_authorization,
 )
 from trusted_router.storage_models import AutoRefillOutboxRow, SettleOutboxRow
 
@@ -361,6 +362,49 @@ def speculative_done_statements(
         param_types, authorization_id=authorization_id, intent_kind=intent_kind,
         reservation_id=reservation_id, now=now,
     )]
+
+
+def read_settle_outbox_row(
+    reader: Any,
+    param_types: Any,
+    *,
+    authorization_id: str,
+    intent_kind: str,
+) -> SettleOutboxRow | None:
+    """Read one settle outbox row by primary key on a snapshot or transaction."""
+    rows = list(
+        reader.execute_sql(
+            f"SELECT {', '.join(OUTBOX_COLUMNS)} FROM tr_settle_outbox "  # noqa: S608 - fixed column list
+            "WHERE authorization_id=@aid AND intent_kind=@kind",
+            params={"aid": authorization_id, "kind": intent_kind},
+            param_types={"aid": param_types.STRING, "kind": param_types.STRING},
+        )
+    )
+    return _row_from_tuple(rows[0]) if rows else None
+
+
+def frozen_intent_inputs(row: SettleOutboxRow) -> tuple[Any, ...]:
+    """Frozen settle inputs that determine an intent row's generation and charge."""
+    return (
+        row.settle_origin,
+        row.reservation_id,
+        int(row.actual_cost_micro),
+        row.selected_endpoint_id,
+        row.model_id,
+        row.selected_usage_type,
+        row.settle_body,
+    )
+
+
+def intent_lease_active(row: SettleOutboxRow, now: datetime) -> bool:
+    """True when the row is pending under an unexpired drain lease at now."""
+    if row.status != "pending" or row.lease_owner is None or row.leased_until is None:
+        return False
+    leased_until = datetime.fromisoformat(row.leased_until.replace("Z", "+00:00"))
+    if leased_until.tzinfo is None:
+        leased_until = leased_until.replace(tzinfo=UTC)
+    check_now = now if now.tzinfo is not None else now.replace(tzinfo=UTC)
+    return leased_until >= check_now
 
 
 def mark_done_unleased_tx(
@@ -757,19 +801,33 @@ class SpannerSettleOutbox:
         lease_owner: str | None = None,
         max_attempts: int = 8,
         force_dead: bool = False,
+        expected_intent_inputs: tuple[Any, ...] | None = None,
+        guard_zero_reap: bool = False,
     ) -> str | None:
         """Resolve a drained row in ONE lease-fenced conditional-DML transaction.
 
         `done=True` -> status='done' (terminal). `done=False` -> back off to
         'pending' with the next attempt time, or 'dead' at max_attempts (which
-        FREEZES the hold for a human — see GUARD_STATUSES). With
+        FREEZES the hold for a human -- see GUARD_STATUSES). With
         `done=False, force_dead=True`, the row goes straight to `dead` while
-        still incrementing attempts for the audit trail. Dead FREEZES the hold
-        (GUARD_STATUSES) until a human sets `release_approved`. Returns the new
-        status, or None if the row was not claimable by this owner (lost lease /
-        already resolved). A worker that lost its lease cannot resolve the row;
-        the winner (or next claimant) re-runs the idempotent apply to re-derive
-        the outcome. Only 'pending' rows are marked."""
+        still incrementing attempts for the audit trail. When
+        `expected_intent_inputs` is supplied (across all six failed-resolution
+        paths: activity-repair expiry, lost charge, reservation missing,
+        invalid row, ordinary apply error, and unknown outcome) and the live
+        pending row's frozen inputs differ from the candidate inputs that
+        produced the failure, release the claim back to 'pending' with attempts
+        and `last_error` preserved instead of advancing attempts or marking it
+        dead. When `guard_zero_reap` is true on a `done=False` call, the
+        transaction also reads the authorization row: if it is settled with a
+        non-null `zero_reap_at`, a refund or already-recorded settle transitions
+        to `done`, and an unrecorded settle is released back to `pending` (due
+        immediately, attempts preserved) instead of failing toward `dead`.
+        Dead FREEZES the hold (GUARD_STATUSES) until a human sets
+        `release_approved`. Returns the new status, or None if the row was not
+        claimable by this owner (lost lease / already resolved). A worker that
+        lost its lease cannot resolve the row; the winner (or next claimant)
+        re-runs the idempotent apply to re-derive the outcome. Only 'pending'
+        rows are marked."""
         now = _iso_now()
 
         def txn(transaction: Any) -> str | None:
@@ -778,45 +836,103 @@ class SpannerSettleOutbox:
                     transaction, self._pt, authorization_id=authorization_id,
                     intent_kind=intent_kind, lease_owner=lease_owner, now=now,
                 ) else None
-            rows = list(
-                transaction.execute_sql(
-                    "SELECT attempts, lease_owner, reservation_id FROM tr_settle_outbox "
-                    "WHERE authorization_id=@aid AND intent_kind=@kind AND status='pending'",
-                    params={"aid": authorization_id, "kind": intent_kind},
-                    param_types={"aid": self._pt.STRING, "kind": self._pt.STRING},
+            inputs_superseded = False
+            live_last_error: str | None = None
+            live_next_attempt_at: str | None = None
+            if expected_intent_inputs is not None:
+                live = read_settle_outbox_row(
+                    transaction,
+                    self._pt,
+                    authorization_id=authorization_id,
+                    intent_kind=intent_kind,
                 )
-            )
-            if not rows:
-                return None
-            attempts, cur_owner, reservation_id = (
-                int(rows[0][0] or 0),
-                rows[0][1],
-                rows[0][2],
-            )
-            # Issue #355: anonymous inline callers may touch only unleased rows,
-            # while drain workers may touch only rows they still own.
-            if cur_owner != lease_owner:
-                return None
-            next_attempts = attempts + 1
-            if force_dead:
-                new_status, next_at, err, terminal_at = (
-                    "dead",
-                    None,
-                    (error or "drain failed")[:1000],
-                    None,
+                if live is None or live.status != "pending":
+                    return None
+                attempts, cur_owner, reservation_id = (
+                    int(live.attempts or 0),
+                    live.lease_owner,
+                    live.reservation_id,
                 )
-            elif next_attempts >= max_attempts:
-                new_status, next_at, err, terminal_at = (
-                    "dead",
-                    None,
-                    (error or "drain failed")[:1000],
-                    None,
-                )
+                if cur_owner != lease_owner:
+                    return None
+                live_next_attempt_at = live.next_attempt_at
+                if frozen_intent_inputs(live) != expected_intent_inputs:
+                    inputs_superseded = True
+                    live_last_error = live.last_error
             else:
+                rows = list(
+                    transaction.execute_sql(
+                        "SELECT attempts, lease_owner, reservation_id FROM tr_settle_outbox "
+                        "WHERE authorization_id=@aid AND intent_kind=@kind AND status='pending'",
+                        params={"aid": authorization_id, "kind": intent_kind},
+                        param_types={"aid": self._pt.STRING, "kind": self._pt.STRING},
+                    )
+                )
+                if not rows:
+                    return None
+                attempts, cur_owner, reservation_id = (
+                    int(rows[0][0] or 0),
+                    rows[0][1],
+                    rows[0][2],
+                )
+                # Issue #355: anonymous inline callers may touch only unleased rows,
+                # while drain workers may touch only rows they still own.
+                if cur_owner != lease_owner:
+                    return None
+            zero_reap_pending = False
+            if guard_zero_reap and not inputs_superseded:
+                live_auth = read_gateway_authorization(
+                    transaction, self._pt, authorization_id,
+                )
+                if (
+                    live_auth is not None
+                    and live_auth.settled
+                    and live_auth.zero_reap_at is not None
+                ):
+                    if (
+                        intent_kind == "refund"
+                        or live_auth.finalized_generation_id is not None
+                    ):
+                        return "done" if _mark_done_tx(
+                            transaction, self._pt, authorization_id=authorization_id,
+                            intent_kind=intent_kind, lease_owner=lease_owner, now=now,
+                        ) else None
+                    zero_reap_pending = True
+            if inputs_superseded or zero_reap_pending:
                 new_status = "pending"
-                next_at = _iso_after_seconds(_backoff_seconds(next_attempts))
-                err = (error or "drain failed")[:1000]
-                terminal_at = None
+                next_attempts = attempts
+                next_at: str | None = (
+                    live_next_attempt_at
+                    if live_next_attempt_at is not None and live_next_attempt_at <= now
+                    else now
+                )
+                err: str | None = (
+                    live_last_error
+                    if inputs_superseded
+                    else "zero-reap reconciliation pending"
+                )
+                terminal_at: str | None = None
+            else:
+                next_attempts = attempts + 1
+                if force_dead:
+                    new_status, next_at, err, terminal_at = (
+                        "dead",
+                        None,
+                        (error or "drain failed")[:1000],
+                        None,
+                    )
+                elif next_attempts >= max_attempts:
+                    new_status, next_at, err, terminal_at = (
+                        "dead",
+                        None,
+                        (error or "drain failed")[:1000],
+                        None,
+                    )
+                else:
+                    new_status = "pending"
+                    next_at = _iso_after_seconds(_backoff_seconds(next_attempts))
+                    err = (error or "drain failed")[:1000]
+                    terminal_at = None
             updated = transaction.execute_update(
                 "UPDATE tr_settle_outbox SET status=@status, attempts=@attempts, "
                 "last_error=@err, next_attempt_at=@next_at, lease_owner=NULL, "
@@ -1187,15 +1303,39 @@ class SpannerSettleOutbox:
 
     def get(self, authorization_id: str, intent_kind: str) -> SettleOutboxRow | None:
         with self._database.snapshot() as snapshot:
+            return read_settle_outbox_row(
+                snapshot, self._pt, authorization_id=authorization_id, intent_kind=intent_kind,
+            )
+
+    def get_with_zero_reap_state(
+        self, authorization_id: str, intent_kind: str,
+    ) -> tuple[SettleOutboxRow | None, bool]:
+        """Read one outbox row and whether its authorization awaits a zero-reap generation."""
+        with self._database.snapshot() as snapshot:
             rows = list(
                 snapshot.execute_sql(
-                    f"SELECT {', '.join(OUTBOX_COLUMNS)} FROM tr_settle_outbox "  # noqa: S608 - fixed column list
-                    "WHERE authorization_id=@aid AND intent_kind=@kind",
+                    f"SELECT {', '.join('o.' + column for column in OUTBOX_COLUMNS)}, "  # noqa: S608 - fixed column list
+                    "a.settled, a.zero_reap_at, a.finalized_generation_id "
+                    "FROM tr_settle_outbox o "
+                    "LEFT JOIN tr_gateway_authorization a "
+                    "ON a.authorization_id=o.authorization_id "
+                    "WHERE o.authorization_id=@aid AND o.intent_kind=@kind",
                     params={"aid": authorization_id, "kind": intent_kind},
                     param_types={"aid": self._pt.STRING, "kind": self._pt.STRING},
                 )
             )
-        return _row_from_tuple(rows[0]) if rows else None
+        if not rows:
+            return None, False
+        row_tuple = rows[0]
+        ncols = len(OUTBOX_COLUMNS)
+        outbox_row = _row_from_tuple(row_tuple[:ncols])
+        settled, zero_reap_at, finalized_generation_id = row_tuple[ncols : ncols + 3]
+        outstanding = (
+            bool(settled)
+            and zero_reap_at is not None
+            and finalized_generation_id is None
+        )
+        return outbox_row, outstanding
 
     def purge_done(self, *, older_than_days: int = 30) -> int:
         """Compatibility no-op; Spanner TTL owns bounded terminal cleanup.

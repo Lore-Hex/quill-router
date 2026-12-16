@@ -83,6 +83,35 @@ def test_new_providers_can_find_confidential_qualification_and_setup_help(client
     assert "Required qualifying model ID" in soup.select_one(".provider-application-template").get_text()
 
 
+def test_provider_approval_precedes_scoped_pr_and_private_signed_reviews(client: TestClient) -> None:
+    soup = BeautifulSoup(client.get("/providers/marketplace").text, "html.parser")
+    steps = soup.select('[aria-label="Provider onboarding flow"] strong')
+    assert [step.get_text(strip=True) for step in steps] == [
+        "1. Apply", "2. Meet us", "3. Share a key", "4. Get approval",
+    ]
+    assert "before approval" in soup.select_one("#credential-handoff").get_text()
+    assert soup.select_one('.provider-hero-actions a[href="#after-approval"]')
+    section = soup.select_one("#after-approval")
+    assert section.select_one('a[href="https://github.com/Lore-Hex/quill-router/fork"]')
+    assert section.select_one('a[href$="/.github/PULL_REQUEST_TEMPLATE/new-provider.md"]')
+    assert section.select_one('a[href="/docs/receipts#quickstart"]')
+    for expected in (
+        "your provider only", "automatic catalog and pricing refresh", "fallback off",
+        "All required CI checks must pass", "at least two distinct frontier models",
+        "every claimed confidential endpoint", "x-inference-receipt", "fresh nonce",
+        "original request and response bytes", "private channel", "repeat the endpoint checks",
+    ):
+        assert expected in section.get_text()
+    for link in section.select('a[href^="#"]'):
+        assert soup.find(id=link["href"][1:]), link
+    submission = section.select_one("#provider-evidence-list").get_text()
+    for field in ("full commit SHA", "full attestation bundle", "per-endpoint verdicts", "Signed receipt"):
+        assert field in submission
+    prompt = soup.select_one("#provider-review-prompt").get_text()
+    assert "PASS, FAIL or NOT TESTED" in prompt
+    assert "Never request secrets" in prompt
+
+
 def test_provider_onboarding_page_has_machine_readable_requirements(
     client: TestClient,
 ) -> None:

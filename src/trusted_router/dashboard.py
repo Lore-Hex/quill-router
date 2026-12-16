@@ -184,6 +184,7 @@ from trusted_router.public_catalog_aliases import canonical_public_provider_slug
 from trusted_router.public_model_history import (
     HISTORY_PAGES,
     SEARCH_VISIBLE_PAIRS,
+    archive_indexable,
     model_history,
     reviewed_history_pair,
     visible_history_pairs,
@@ -2474,7 +2475,11 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "How should we provide an API key?",
-                "Do not include any API key or credential in the application email. After review, TrustedRouter will arrange a separate secure handoff for a dedicated, revocable production key scoped only to inference and model discovery.",
+                "Meet with Provider Operations first. Before approval, use the secure channel we arrange to share a dedicated, revocable key scoped to inference and model discovery. Never include a key in email or a pull request.",
+            ),
+            (
+                "What happens after provider approval?",
+                "Fork Lore-Hex/quill-router and submit one complete PR for your provider only. Pass CI and end-to-end checks. Submit full endpoint attestations and at least two independent frontier model reviews with signed TrustedRouter receipts privately. We verify the evidence before listing.",
             ),
         ),
     ),
@@ -6336,6 +6341,7 @@ def public_model_history_html(settings: Settings, model_ids: tuple[str, ...]) ->
         description=(f"Historical provider availability for {heading}. See when routes left the catalog, "
                      "which providers served these requests, and where to check current API availability."),
         histories=histories, comparison_links=comparison_links, api_base_url=settings.api_base_url,
+        robots_meta=None if archive_indexable(model_ids, histories) else "noindex,follow",
         google_enabled=settings.google_oauth_enabled, github_enabled=settings.github_oauth_enabled,
         wallet_signin_href=settings.wallet_signin_href, static_version=_static_version(settings),
     )
@@ -6390,11 +6396,11 @@ def sitemap_xml(settings: Settings) -> str:
         "/sitemap-models.xml",
         "/sitemap-comparisons.xml",
     ]
-    lastmod = _sitemap_lastmod()
+    # A child sitemap's lastmod would be the newest of its URLs; computing that
+    # means building every child, so leave it out rather than stamp "today".
     rows = "\n".join(
         "  <sitemap>"
         f"<loc>{xml_escape(f'https://{domain}{path}')}</loc>"
-        f"<lastmod>{lastmod}</lastmod>"
         "</sitemap>"
         for path in sitemaps
     )
@@ -6416,9 +6422,12 @@ def sitemap_core_xml(settings: Settings) -> str:
         doc_paths.extend(("/docs/pool", "/docs/pool/providers"))
     for path in dict.fromkeys((*SEO_CORE_PATHS, *doc_paths)):
         paths.append((path, "daily" if path in {"/models", "/providers"} else "weekly", "0.9"))
+    lastmods = {"/openrouter-alternative": OPENROUTER_ALTERNATIVES_UPDATED_ON}
+    lastmods.update((comparison.href, COMPETITOR_COMPARISONS_VERIFIED_ON) for comparison in COMPETITOR_COMPARISONS)
     for post in published_posts():
         paths.append((post.href, "monthly", "0.7"))
-    return _sitemap_urlset(domain, paths)
+        lastmods[post.href] = post.published_date
+    return _sitemap_urlset(domain, paths, lastmods)
 
 
 def sitemap_providers_xml(settings: Settings) -> str:
@@ -6462,14 +6471,22 @@ def sitemap_models_xml(settings: Settings) -> str:
     domain = settings.trusted_domain
     paths: list[tuple[str, str, str]] = []
     by_model = _performance_by_model(settings)
+    # Live model pages carry no lastmod: they show prices and measurements that
+    # change without a recorded date, and a date that misses those changes
+    # would cost the trust the dated pages below depend on.
+    lastmods: dict[str, str] = {}
     for model in _public_models_for_seo():
         paths.append((f"/models/{model.id}", "daily", "0.8"))
         measured = by_model.get(model.id, [])
         for section in MODEL_SEO_SECTIONS:
             if _model_section_indexable(model, section, measured):
                 paths.append((f"/models/{model.id}/{section}", "daily", "0.7"))
-    paths.extend((f"/models/{mid}", "monthly", "0.4") for mid in HISTORY_PAGES if model_history(mid))
-    return _sitemap_urlset(domain, paths)
+    for mid in HISTORY_PAGES:
+        history = model_history(mid)
+        if history and archive_indexable((mid,), {mid: history}):
+            paths.append((f"/models/{mid}", "monthly", "0.4"))
+            lastmods[f"/models/{mid}"] = history.removed
+    return _sitemap_urlset(domain, paths, lastmods)
 
 
 def sitemap_comparisons_xml(settings: Settings) -> str:
@@ -6480,19 +6497,26 @@ def sitemap_comparisons_xml(settings: Settings) -> str:
     paths: list[tuple[str, str, str]] = [
         (f"/compare/models/page/{page}", "weekly", "0.4") for page in range(2, page_count + 1)
     ]
-    for left, right in pairs:
-        paths.append((f"/compare/models/{left.id}/vs/{right.id}", "weekly", "0.5"))
-    paths.extend((f"/compare/models/{left}/vs/{right}", "monthly", "0.4") for left, right in history_pairs)
-    return _sitemap_urlset(domain, paths)
+    # Live pairs show current prices, so like live model pages they carry no lastmod.
+    paths.extend((f"/compare/models/{left.id}/vs/{right.id}", "weekly", "0.5") for left, right in pairs)
+    lastmods: dict[str, str] = {}
+    for pair in history_pairs:
+        path = "/compare/models/" + "/vs/".join(pair)
+        paths.append((path, "monthly", "0.4"))
+        if dates := [h.removed for mid in pair if (h := model_history(mid))]:
+            lastmods[path] = max(dates)
+    return _sitemap_urlset(domain, paths, lastmods)
 
 
-def _sitemap_urlset(domain: str, paths: Sequence[tuple[str, str, str]]) -> str:
-    lastmod = _sitemap_lastmod()
+def _sitemap_urlset(
+    domain: str, paths: Sequence[tuple[str, str, str]], lastmods: Mapping[str, str] | None = None,
+) -> str:
+    lastmods = lastmods or {}
     urls = "\n".join(
         "  <url>"
         f"<loc>{xml_escape(f'https://{domain}{path}')}</loc>"
-        f"<lastmod>{OPENROUTER_ALTERNATIVES_UPDATED_ON if path == '/openrouter-alternative' else lastmod}</lastmod>"
-        f"<changefreq>{changefreq}</changefreq>"
+        + (f"<lastmod>{lastmods[path]}</lastmod>" if path in lastmods else "")
+        + f"<changefreq>{changefreq}</changefreq>"
         f"<priority>{priority}</priority>"
         "</url>"
         for path, changefreq, priority in paths
@@ -6503,10 +6527,6 @@ def _sitemap_urlset(domain: str, paths: Sequence[tuple[str, str, str]]) -> str:
         f"{urls}\n"
         "</urlset>\n"
     )
-
-
-def _sitemap_lastmod() -> str:
-    return datetime.now(UTC).date().isoformat()
 
 
 def _llms_make_one_call(domain: str) -> list[str]:

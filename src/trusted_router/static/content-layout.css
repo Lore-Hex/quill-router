@@ -1151,8 +1151,9 @@ table.content-reference,
   color: var(--tr-code-muted);
 }
 
-/* The provider application is an email template: prose lines wrap. */
-:root .tr-code pre.provider-application-template {
+/* Provider onboarding templates and prompts contain prose, not source code. */
+:root .tr-code pre.provider-application-template,
+:root .tr-code pre.provider-review-text {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
