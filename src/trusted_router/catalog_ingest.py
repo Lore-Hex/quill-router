@@ -68,7 +68,7 @@ from trusted_router.provider_contract import (
 from trusted_router.provider_contracts import (
     BASETEN_SYSTEMONE_PREFIX,
     COHERE_COMMAND_NATIVE,
-    DREX_DECISIONS,
+    DEEPINFRA_DECISIONS,
     FIREWORKS_NATIVE_PROTOCOLS,
     INPUT_ONLY_PROVIDER_MODELS,
     PHALA_QWEN_EMBED,
@@ -1364,13 +1364,12 @@ def _supplemental_provider_models_and_endpoints(
                 continue
             embedding = raw_model.get("model_type") == "embedding"
             decision = raw_model.get("model_type") == "decision"
-            drex = provider_slug == "deepinfra" and model_id in DREX_DECISIONS and model_id == upstream_id
             native_route = (provider_slug, upstream_id)
             system_one = SYSTEM_ONE_ROUTES.get(model_id) == native_route
             rune = system_one and model_id == "fireworks/rune"
             if (model_id in SYSTEM_ONE_ROUTES or native_route in SYSTEM_ONE_ROUTES.values()) and not (decision and system_one):
                 continue
-            if (model_id in DREX_DECISIONS or upstream_id in DREX_DECISIONS) and not (decision and drex):
+            if upstream_id in DEEPINFRA_DECISIONS.values() and not (decision and system_one):
                 continue
             if model_id == "google/gemini-decision-1" and not (decision and provider_slug == "google-ai-studio"):
                 continue
@@ -1390,7 +1389,6 @@ def _supplemental_provider_models_and_endpoints(
                     or (provider_slug == "regolo" and model_id == "cloudflare/clef-flash" and upstream_id == "clef-flash")
                     or (provider_slug == "google-ai-studio" and model_id == "google/gemini-decision-1" and upstream_id == "gemini-decision-1")
                     or (provider_slug == "baseten" and baseten_systemone_model_reviewed(model_id, upstream_id))
-                    or drex
                     or system_one
                 )
                 or not decision_manifest_price_is_valid(raw_model)
@@ -1633,7 +1631,7 @@ def _supplemental_provider_models_and_endpoints(
             if (provider.supports_byok and model_id not in {"google/gemini-decision-1", *GOOGLE_SQUARE_IMAGES}
                     and model_id != PHALA_QWEN_EMBED
                     and not (provider_slug == "fireworks" and model_id in FIREWORKS_NATIVE_PROTOCOLS)
-                    and model_id not in OPENAI_IMAGE_26 and not (drex or system_one)):
+                    and model_id not in OPENAI_IMAGE_26 and not system_one):
                 byok_id = f"{model_id}@{provider_slug}/byok"
                 endpoints[byok_id] = ModelEndpoint(
                     id=byok_id,
