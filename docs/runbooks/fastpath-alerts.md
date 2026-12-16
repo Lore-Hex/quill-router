@@ -906,8 +906,9 @@ gcloud logging read \
   --project=$PROJECT --limit=200 --format='table(insertId,timestamp,jsonPayload.MESSAGE)'
 ```
 
-Successful commits bucket by `minuteEnd(commitTs)` (exclusive UTC minute end);
-failed, skipped, and zero-timestamp attempts bucket by `minuteEnd(clock)`. An
+Attempts with a commit timestamp bucket by `minuteEnd(commitTs)` (exclusive UTC
+minute end), malformed results included; the rest, failed and skipped, bucket by
+`minuteEnd(clock)`. An
 attempt finishing for a bucket at or before `lastEmittedEnd` is routed whole
 (never split or dropped) into `lastEmittedEnd + 1m` and increments both
 `late_attempts` and `late_total`.
@@ -924,10 +925,12 @@ Per-line invariants (checked by the one-node canary gate in
   `err == nil` calls to `acceptCommitResults`).
 - `stats_callbacks == successes` whenever `stats_missing_callbacks == 0` and no
   duplicate callback fired.
+- `est_bytes_max <= est_bytes_sum <= attempts * est_bytes_max`.
 - `late_attempts >= 0` and `in_flight >= 0`.
 - `late_total` is cumulative since process start and never resets:
   `L_0.late_total == L_0.late_attempts`, and
-  `L_k.late_total == L_{k-1}.late_total + L_k.late_attempts`.
+  `L_k.late_total == L_{k-1}.late_total + L_k.late_attempts`, or more across a
+  line missing after `DECISION_UTC`.
 
 Note that `MaxOutstanding = 1000` bounds only unacknowledged, unexpired messages
 inside the Pub/Sub client; once `maxExtension` (5 m) lapses while retained,
@@ -939,8 +942,8 @@ retained deliveries are bounded only by time and memory and are monitored via
 | `window_end` | Timestamp (RFC3339 UTC) | Exclusive end boundary of the 1-minute bucket. | Deduplicate overlapping retries by `insertId`, sort by `window_end`, and require every 1-minute step from `L_0` through `DECISION_UTC` exactly once. Each 10-minute bucket `bucket_end_j` owns `bucket_end_j - 9m .. bucket_end_j`. |
 | `period_s` | Integer (`0..60`) | Whole seconds covered by the bucket (`0..59` for startup or shutdown partial; `60` for full minutes). | Require `L_0.period_s` in `0..59` and `period_s == 60` on every line after `L_0` through `DECISION_UTC` (including all 10 lines of each bucket). |
 | `rounds` | Counter (sum) | `Runtime.round` calls recorded in the minute. | Diagnostic activity count; quiet minutes still emit `rounds > 0` when the loop ticks. |
-| `attempts` | Counter (sum) | Entries into `runCommit` (primary, solo fallback, and `stopAtGap`), including `skipped`. | Checked against `successes + failures + skipped`; summed per 10-minute bucket to compute `node_invocations = node_attempts - node_skipped`. |
-| `successes` | Counter (sum) | `err == nil` commits with `malformed == 0`. | Checked against `attempts` and `stats_callbacks`; summed as `node_successes` for `node_successes <= commit_attempt_count <= node_invocations`, `avg_bytes` comparison, and requiring `sum(node_successes) >= 1`. |
+| `attempts` | Counter (sum) | Entries into `runCommit` (primary, solo fallback, and `stopAtGap`), including `skipped`. | Checked against `successes + failures + skipped`; summed per 10-minute bucket to compute `node_invocations = node_attempts - node_skipped`, which must equal Spanner's `attempt_count - commit_retry_count`, apart from one commit under way at a bucket's edge (step 6). |
+| `successes` | Counter (sum) | `err == nil` commits with `malformed == 0`. | Checked against `attempts` and `stats_callbacks`; summed as `node_successes`, and requiring `sum(node_successes) >= 1`. |
 | `failures` | Counter (sum) | Commits returning `err != nil`, plus `err == nil` commits with `malformed > 0`. | Must be `0` across `L_0..DECISION_UTC` (and any later line returned before `COLLECT_UTC`). |
 | `skipped` | Counter (sum) | `runCommit` entries skipped because `ctx.Err() != nil` before calling `Store.Commit`. | Subtracted from `attempts` for `node_invocations`; must be `0` across `L_0..DECISION_UTC`. |
 | `failure_classes` | String (`none` or `Class:count,...`) | Failure counts by `errorClass(err)` (or `malformed`), sorted with no spaces. | Counts must sum to `failures`; must be `none` when `failures == 0`. |
@@ -953,7 +956,7 @@ retained deliveries are bounded only by time and memory and are monitored via
 | `in_flight` | Gauge (do not sum) | Attempts inside `runCommit` (between `beginAttempt` and `recordAttempt`) at emission. | Must be `>= 0` on every line; selects `CUTOFF_UTC` (first line `>= END_UTC + 1m` with `in_flight == 0`); must also be `0` on `DECISION_UTC` (else hold and advance `DECISION_UTC`). |
 | `accepted_entries` | Counter (sum) | Total `len(reqs)` processed by `acceptCommitResults` on `err == nil` commits. | Must equal `committed_leases + refusals + malformed`. |
 | `committed_leases` | Counter (sum) | Lease entries accepted as committed by `acceptCommitResults`. | Checked in the `accepted_entries` identity. |
-| `refusals` | Counter (sum) | Lease entries returning one of the 4 recognized conditional refusals (`RefusedVersion`, `RefusedClosed`, `RefusedGap`, `RefusedBoundary`) with zero/empty result fields. | Checked in `accepted_entries`; any unexplained `refusals > 0` stops the gate. |
+| `refusals` | Counter (sum) | Lease entries returning one of the 4 recognized conditional refusals (`RefusedVersion`, `RefusedClosed`, `RefusedGap`, `RefusedBoundary`) with zero/empty result fields. | Checked in `accepted_entries`; any unexplained `refusals > 0` stops the gate, and the evaluator holds on every one. |
 | `malformed` | Counter (sum) | Lease entries rejected as malformed by `acceptCommitResults` (also turns the attempt into `failures += 1`, `failure_classes` `malformed`; wrong cardinality or zero commit timestamp drops the entire batch, whereas a malformed individual entry drops only that lease while valid siblings still commit and acknowledge). | Must be `0` on every line across `L_0..DECISION_UTC`. |
 | `pending_count` | Gauge (do not sum) | Retained unacknowledged deliveries across `rt.leases` at emit time. | Monotonic growth across the observation stops the gate (liveness regression). |
 | `pending_bytes` | Gauge (do not sum) | Total payload bytes of retained unacknowledged deliveries at emit time. | Monotonic growth across the observation stops the gate. |
@@ -961,8 +964,8 @@ retained deliveries are bounded only by time and memory and are monitored via
 | `max_batch` | Max (do not sum) | Largest `len(reqs)` attempted in the minute. | Diagnostic context (for batch sizing up to `MaxBatch = 100`). |
 | `max_batch_ms` | Max (do not sum) | Longest single `Store.Commit` duration in ms in the minute. | Diagnostic context (compare against 15 s `StoreDeadline` and ~45 s with rollback). |
 | `max_round_ms` | Max (do not sum) | Longest `Runtime.round` duration in ms in the minute (accumulated across rounds, not overwritten). | Diagnostic context for multi-batch rounds. |
-| `est_bytes_sum` | Counter (sum, clamped at `MaxInt64`) | Sum of `EstBytes` across clean single-callback committed transactions. | Summed per 10-minute bucket as `node_est_bytes_sum`; gate checks unrounded `avg_bytes <= node_est_bytes_sum / node_successes` (or `avg_bytes * node_successes <= node_est_bytes_sum`). |
-| `est_bytes_max` | Max (do not sum) | Maximum per-transaction `EstBytes` in the minute. | Diagnostic context (compare against `MaxCommitBytes`). |
+| `est_bytes_sum` | Counter (sum, clamped at `MaxInt64`) | Sum of `EstBytes` across clean single-callback committed transactions. | Summed per 10-minute bucket as `node_est_bytes_sum`; gate checks unrounded `avg_bytes` times `attempt_count`, and times `node_successes`, against it (step 6, also for two buckets reconciled together). |
+| `est_bytes_max` | Max (do not sum) | Maximum per-transaction `EstBytes` in the minute. | Diagnostic context (compare against `MaxCommitBytes`); on a bucket's last line, it bounds the estimate that a commit under way at that edge took from the bucket (step 6). |
 | `est_mut_sum` | Counter (sum, clamped at `MaxInt64`) | Sum of `EstMutations` across clean single-callback committed transactions. | Diagnostic context beside `actual_mut_sum`. |
 | `est_mut_max` | Max (do not sum) | Maximum per-transaction `EstMutations` in the minute. | Diagnostic context (compare against `MaxCommitMutations`). |
 | `actual_mut_sum` | Counter (sum, clamped at `MaxInt64`) | Sum of `CommitStats.MutationCount` across clean single-callback commits with `StatsPresent`. | Diagnostic context beside `est_mut_sum`. |

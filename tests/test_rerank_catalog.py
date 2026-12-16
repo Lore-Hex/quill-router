@@ -395,7 +395,8 @@ def test_rerank_catalog_public_and_routing_differential(
             assert not outputs["internal_key"]
             picker = choose_catalog_payload(test_mode=True)
             # The site-wide milestone can cross a hundred without changing a single chat recommendation.
-            assert picker["catalog_breadth_label"] == public_catalog_claim()
+            claim = public_catalog_claim()
+            assert picker["catalog_breadth_label"] == claim
             outputs["choose"] = {key: value for key, value in picker.items() if key != "catalog_breadth_label"}
             outputs["provider_og"] = all_provider_og_facts()
             outputs["counts"] = seo_catalog_evidence("openrouter", test_mode=True)
@@ -418,10 +419,20 @@ def test_rerank_catalog_public_and_routing_differential(
             response = client.post("/v1/rerank", json={"model": RERANK_ID, "query": "q", "documents": ["d"]})
             assert response.status_code == 501
             outputs["rerank"] = response.json()
-            return outputs
+            return outputs, claim.encode()
 
     try:
-        before, after = observe(baseline), observe(extended)
+        before, old_claim = observe(baseline)
+        after, new_claim = observe(extended)
+        if old_claim != new_claim:
+            # Only the shared catalog label may change on these unrelated pages.
+            # Keep comparing the complete response, including status and ETag.
+            for url in ("/providers", "/compare/models", "/models/voyage/voyage-3-large"):
+                status, body, etag = before[url]
+                assert old_claim in body, url
+                before[url] = (status, body.replace(old_claim, new_claim), etag)
+            assert old_claim in before["providers_html"]
+            before["providers_html"] = before["providers_html"].replace(old_claim, new_claim)
         public_changes = {
             "/v1/models", "/v1/models?include=endpoints", "/v1/models/picker",
             "/v1/models/count", "/", "/models", "/providers/voyage",

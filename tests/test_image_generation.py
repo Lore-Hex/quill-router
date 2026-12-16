@@ -14,7 +14,7 @@ from trusted_router.image_generation import (
     OPENAI_IMAGE_MODEL_IDS,
     image_input_modalities,
 )
-from trusted_router.provider_contracts import ATLAS_IMAGES
+from trusted_router.provider_contracts import ATLAS_IMAGES, FAL_JPEG_IMAGES
 from trusted_router.storage import STORE
 
 # Image routes the tests below ride, priced as their hosts publish them today.
@@ -90,8 +90,13 @@ def test_image_catalog_is_machine_readable_and_matches_general_filter(
             "default": n,
         }
         assert ("output_format" in model["supported_parameters"]) == (
-            model["id"] in OPENAI_IMAGE_MODEL_IDS or model["id"] in ATLAS_IMAGES
+            model["id"] in OPENAI_IMAGE_MODEL_IDS or model["id"] in ATLAS_IMAGES or model["id"] in FAL_JPEG_IMAGES
         )
+        if model["id"] in FAL_JPEG_IMAGES:
+            assert model["supported_parameters"]["output_format"] == {
+                "type": "enum", "values": ["jpeg"], "default": "jpeg",
+            }
+            assert model["supported_parameters"]["size"]["values"] == ["1024x1024"]
         if model["id"] in ATLAS_IMAGES:
             assert model["pricing"]["request"] == "0.090429"
             assert "image" not in model["pricing"]

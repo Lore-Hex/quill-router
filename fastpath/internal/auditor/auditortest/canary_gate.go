@@ -227,6 +227,7 @@ type BucketRow struct {
 	IntervalEnd             *time.Time
 	Fprint                  *int64
 	TransactionTag          *string
+	AttemptCount            *int64
 	CommitAttemptCount      *int64
 	CommitAbortCount        *int64
 	CommitRetryCount        *int64
@@ -236,12 +237,14 @@ type BucketRow struct {
 	AvgCommitLatencySeconds *float64
 }
 
-// ValidBucketRow builds a non-null BucketRow for CommitTransactionTag.
+// ValidBucketRow builds a non-null BucketRow for CommitTransactionTag, of
+// transactions that each committed at the first attempt.
 func ValidBucketRow(intervalEnd time.Time, commitAttempts int64, avgBytes float64) BucketRow {
 	end := intervalEnd.UTC()
 	fprint := int64(1)
 	tag := CommitTransactionTag
 	attempts := commitAttempts
+	commits := commitAttempts
 	zero := int64(0)
 	zero2 := int64(0)
 	zero3 := int64(0)
@@ -252,7 +255,8 @@ func ValidBucketRow(intervalEnd time.Time, commitAttempts int64, avgBytes float6
 		IntervalEnd:             &end,
 		Fprint:                  &fprint,
 		TransactionTag:          &tag,
-		CommitAttemptCount:      &attempts,
+		AttemptCount:            &attempts,
+		CommitAttemptCount:      &commits,
 		CommitAbortCount:        &zero,
 		CommitRetryCount:        &zero2,
 		CommitFailedPrecond:     &zero3,
@@ -386,11 +390,18 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 		} else if tl.AcceptedEntries != sum {
 			fail("accepted_entries identity")
 		}
+		most := new(big.Int).Mul(big.NewInt(tl.Attempts), big.NewInt(tl.EstBytesMax))
+		if tl.EstBytesMax > tl.EstBytesSum || big.NewInt(tl.EstBytesSum).Cmp(most) > 0 {
+			fail("est_bytes identity")
+		}
 		if tl.LateAttempts < 0 || tl.InFlight < 0 {
 			fail("negative late or in_flight")
 		}
-		if tl.Underestimates > 0 || tl.Failures > 0 || tl.Malformed > 0 || tl.Skipped > 0 || tl.Refusals > 0 {
-			fail("disqualifying failure or refusal")
+		if tl.Underestimates > 0 || tl.Failures > 0 || tl.Malformed > 0 || tl.Skipped > 0 {
+			fail("disqualifying failure")
+		}
+		if tl.Refusals > 0 {
+			fail("conditional refusal")
 		}
 		parsed = append(parsed, tl)
 	}
@@ -551,6 +562,9 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 		} else if *row.TransactionTag != CommitTransactionTag {
 			fail("unexpected bucket transaction_tag: " + *row.TransactionTag)
 		}
+		if row.AttemptCount == nil {
+			fail("null bucket column: attempt_count")
+		}
 		if row.CommitAttemptCount == nil {
 			fail("null bucket column: commit_attempt_count")
 		}
@@ -562,6 +576,8 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 		}
 		if row.CommitFailedPrecond == nil {
 			fail("null bucket column: commit_failed_precondition_count")
+		} else if *row.CommitFailedPrecond < 0 {
+			fail("invalid commit_failed_precondition_count")
 		}
 		if row.AvgBytes == nil {
 			fail("null bucket column: avg_bytes")
@@ -570,12 +586,12 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 		}
 		if row.AvgParticipants == nil {
 			fail("null bucket column: avg_participants")
-		} else if math.IsNaN(*row.AvgParticipants) || math.IsInf(*row.AvgParticipants, 0) {
+		} else if math.IsNaN(*row.AvgParticipants) || math.IsInf(*row.AvgParticipants, 0) || *row.AvgParticipants < 0 {
 			fail("invalid avg_participants")
 		}
 		if row.AvgCommitLatencySeconds == nil {
 			fail("null bucket column: avg_commit_latency_seconds")
-		} else if math.IsNaN(*row.AvgCommitLatencySeconds) || math.IsInf(*row.AvgCommitLatencySeconds, 0) {
+		} else if math.IsNaN(*row.AvgCommitLatencySeconds) || math.IsInf(*row.AvgCommitLatencySeconds, 0) || *row.AvgCommitLatencySeconds < 0 {
 			fail("invalid avg_commit_latency_seconds")
 		}
 		if row.IntervalEnd != nil {
@@ -584,7 +600,13 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 		}
 	}
 
-	var totalSucc, shapeCharged, shapeReturn int64
+	var totalSucc, totalTransactions, totalRetries, shapeCharged, shapeReturn int64
+	// The bucket before, if one of its commits is for this one to make up.
+	type openEdge struct {
+		written *big.Rat
+		est     int64
+	}
+	var open *openEdge
 	if windowValid {
 		for bEnd := startUTC.Add(10 * time.Minute); !bEnd.After(endUTC); bEnd = bEnd.Add(10 * time.Minute) {
 			var bSucc, bInv, bEstBytes int64
@@ -627,29 +649,77 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 				fail("duplicate bucket row for " + bEnd.Format(time.RFC3339))
 				continue
 			}
-			if bInv == 0 {
-				if len(rows) == 1 && rows[0].CommitAttemptCount != nil && *rows[0].CommitAttemptCount != 0 {
-					fail("unexpected bucket row")
-				}
-				continue
-			}
+			var attempts, commits, aborts, retries int64
+			var avgBytes float64
 			if len(rows) == 0 {
-				fail("missing bucket row for " + bEnd.Format(time.RFC3339))
+				if bInv > 0 {
+					fail("missing bucket row for " + bEnd.Format(time.RFC3339))
+					continue
+				}
+			} else {
+				row := rows[0]
+				if row.AttemptCount == nil || row.CommitAttemptCount == nil || row.CommitAbortCount == nil || row.CommitRetryCount == nil ||
+					row.AvgBytes == nil || math.IsNaN(*row.AvgBytes) || math.IsInf(*row.AvgBytes, 0) {
+					continue // reported above
+				}
+				attempts, commits, aborts, retries = *row.AttemptCount, *row.CommitAttemptCount, *row.CommitAbortCount, *row.CommitRetryCount
+				avgBytes = *row.AvgBytes
+			}
+			// Aborts and retries balance in the bucket. So, without the retries,
+			// Spanner's count is of the transactions the node asked for, and a
+			// bucket with any attempts has a first one.
+			if bInv < 0 || retries < 0 || attempts < retries || attempts == retries && attempts > 0 ||
+				aborts != retries || commits < attempts-retries || commits > attempts {
+				fail("inconsistent bucket counts for " + bEnd.Format(time.RFC3339))
 				continue
 			}
-			row := rows[0]
-			if row.CommitAttemptCount != nil && (*row.CommitAttemptCount < bSucc || *row.CommitAttemptCount > bInv) {
-				fail("bucket count mismatch")
+			transactions := attempts - retries
+			add(&totalTransactions, transactions)
+			add(&totalRetries, retries)
+			if !exact {
+				fail("counter overflow in bucket " + bEnd.Format(time.RFC3339))
+				continue
 			}
-			if bSucc > 0 && row.AvgBytes != nil && !math.IsNaN(*row.AvgBytes) && !math.IsInf(*row.AvgBytes, 0) {
-				avgRat := new(big.Rat).SetFloat64(*row.AvgBytes)
-				lhs := new(big.Rat).Mul(avgRat, big.NewRat(bSucc, 1))
-				rhs := big.NewRat(bEstBytes, 1)
-				if lhs.Cmp(rhs) > 0 {
+			if retries > max(3, transactions/20) {
+				fail("retries exceed 5% of transactions in bucket " + bEnd.Format(time.RFC3339))
+			}
+			avg := new(big.Rat).SetFloat64(avgBytes)
+			written := new(big.Rat).Mul(avg, big.NewRat(attempts, 1))
+			fits := func(bytes *big.Rat, est int64) {
+				if bytes.Cmp(big.NewRat(est, 1)) > 0 {
 					fail("avg_bytes exceeds estimate")
 				}
 			}
+			fits(written, bEstBytes)
+			if bSucc > 0 {
+				fits(avg.Mul(avg, big.NewRat(bSucc, 1)), bEstBytes)
+			}
+			// The node counts a commit by its commit timestamp and Spanner when it
+			// completes. So one under way at an edge can be missing from its bucket
+			// and extra in the next, and the two are then reconciled together.
+			// Any other difference holds.
+			was := open
+			open = nil
+			last := byEnd[bEnd]
+			switch diff := transactions - bInv; {
+			case was == nil && diff == 0:
+			case was != nil && diff == 1 && bInv > 0:
+				// Whatever that commit wrote is in this bucket's bytes, so with them
+				// the bucket it left has all of its own.
+				fits(was.written.Add(was.written, written), was.est)
+			case was == nil && diff == -1 && last.Successes > 0 && bEnd.Before(endUTC):
+				// Any of the last minute's may be the commit that left, so the rest
+				// must fit without the largest estimate.
+				fits(written, bEstBytes-last.EstBytesMax)
+				open = &openEdge{written: written, est: bEstBytes}
+			default:
+				fail("bucket count mismatch at " + bEnd.Format(time.RFC3339))
+			}
 		}
+	}
+	// Healthy auditors retry under 1 commit in 200 over an hour.
+	if totalRetries > totalTransactions/50 {
+		fail("retries exceed 2% of transactions in the window")
 	}
 	if totalSucc == 0 {
 		fail("zero active buckets")

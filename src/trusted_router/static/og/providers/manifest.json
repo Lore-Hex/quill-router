@@ -145,19 +145,19 @@
   },
   "chutes": {
     "card_version": 2,
-    "model_count": 15,
+    "model_count": 14,
     "name": "Chutes",
     "privacy": "Verified",
-    "route_count": 30,
+    "route_count": 28,
     "route_mode": "Prepaid + BYOK",
     "slug": "chutes"
   },
   "cloudflare-workers-ai": {
     "card_version": 2,
-    "model_count": 20,
+    "model_count": 21,
     "name": "Cloudflare Workers AI",
     "privacy": "Zero retention",
-    "route_count": 20,
+    "route_count": 21,
     "route_mode": "Prepaid",
     "slug": "cloudflare-workers-ai"
   },
@@ -352,10 +352,10 @@
   },
   "gmi": {
     "card_version": 2,
-    "model_count": 45,
+    "model_count": 46,
     "name": "GMI Cloud",
     "privacy": "Policy documented",
-    "route_count": 52,
+    "route_count": 53,
     "route_mode": "Prepaid + BYOK",
     "slug": "gmi"
   },
@@ -694,10 +694,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 9,
+    "model_count": 11,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 9,
+    "route_count": 11,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -775,10 +775,10 @@
   },
   "phala": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 4,
     "name": "Phala",
     "privacy": "Zero retention",
-    "route_count": 5,
+    "route_count": 7,
     "route_mode": "Prepaid + BYOK",
     "slug": "phala"
   },
