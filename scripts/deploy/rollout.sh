@@ -912,7 +912,7 @@ ENV_VARS=(
   # A leased stream's heartbeat sends its token counts and endpoint. On since
   # every node runs 8e2c7e611 (#3586), which keeps them and gives them back with
   # a reap: the release before it drops them, and any older one refuses the
-  # heartbeat. Way back: false here, deployed, before any node goes back.
+  # heartbeat. Way back: revert #3592 and deploy, before any node goes back.
   "TR_FASTPATH_HEARTBEAT_FIELDS=true"
   # Arms the authorize-time billing-pause gate (trust_eligibility
   # .billing_paused_tx) on both the typed and legacy paths. The name predates
