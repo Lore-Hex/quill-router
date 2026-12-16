@@ -31,26 +31,30 @@ metadata = execution.get("metadata", {})
 if not isinstance(metadata, dict): raise SystemExit("invalid monitor metadata")
 annotations = metadata.get("annotations", {})
 if not isinstance(annotations, dict): raise SystemExit("invalid monitor annotations")
-interfaces = json.loads(annotations.get("run.googleapis.com/network-interfaces", "[]"))
-connector = annotations.get("run.googleapis.com/vpc-access-connector")
-if interfaces and connector: raise SystemExit("ambiguous monitor network")
-if interfaces:
-    if len(interfaces) != 1: raise SystemExit("ambiguous monitor network")
+# A setting that is present must be valid; only a monitor with none of the
+# three is on default egress.
+def clean(value): return isinstance(value, str) and value and not any(c.isspace() for c in value)
+interfaces_key, connector_key, egress_key = ("run.googleapis.com/" + name for name in ("network-interfaces", "vpc-access-connector", "vpc-access-egress"))
+if interfaces_key in annotations and connector_key in annotations: raise SystemExit("ambiguous monitor network")
+if interfaces_key in annotations:
+    interfaces = json.loads(annotations[interfaces_key])
+    if not isinstance(interfaces, list) or len(interfaces) != 1 or not isinstance(interfaces[0], dict): raise SystemExit("ambiguous monitor network")
     for field, flag in (("network", "--network"), ("subnetwork", "--subnet")):
         value = interfaces[0][field]
-        if not isinstance(value, str) or not value or any(c.isspace() for c in value): raise SystemExit("invalid monitor network")
+        if not clean(value): raise SystemExit("invalid monitor network")
         print(flag + "=" + value)
     tags = interfaces[0].get("tags", [])
-    if not isinstance(tags, list) or any(not isinstance(tag, str) or not tag or any(c.isspace() for c in tag) for tag in tags): raise SystemExit("invalid monitor network tags")
+    if not isinstance(tags, list) or not all(clean(tag) for tag in tags): raise SystemExit("invalid monitor network tags")
     print("--network-tags=" + ",".join(tags) if tags else "--clear-network-tags")
-elif connector:
-    print("--vpc-connector=" + connector)
-elif "run.googleapis.com/vpc-access-egress" in annotations:
+elif connector_key in annotations:
+    if not clean(annotations[connector_key]): raise SystemExit("invalid monitor connector")
+    print("--vpc-connector=" + annotations[connector_key])
+elif egress_key in annotations:
     raise SystemExit("monitor egress without a network")
 else:
     print("--clear-network")
-if interfaces or connector:
-    egress = annotations.get("run.googleapis.com/vpc-access-egress")
+if interfaces_key in annotations or connector_key in annotations:
+    egress = annotations.get(egress_key)
     if egress not in ("all-traffic", "private-ranges-only"): raise SystemExit("missing monitor egress")
     print("--vpc-egress=" + egress)
 ')" || return 1

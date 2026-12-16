@@ -212,9 +212,31 @@ def _incomplete_monitor_documents() -> dict[str, object]:
         document = copy.deepcopy(job)
         document["spec"]["template"]["metadata"]["annotations"] = value
         documents["annotations-" + name] = document
-    document = copy.deepcopy(job)
-    document["spec"]["template"]["metadata"]["annotations"]["run.googleapis.com/vpc-access-egress"] = "all-traffic"
-    documents["egress-without-network"] = document
+    prefix = "run.googleapis.com/"
+    interface = {"network": "existing-network", "subnetwork": "existing-subnet"}
+    egress = {"vpc-access-egress": "all-traffic"}
+    settings: dict[str, dict[str, object]] = {
+        "egress-only": egress,
+        "interfaces-without-egress": {"network-interfaces": json.dumps([interface])},
+        "connector-without-egress": {"vpc-access-connector": "existing-connector"},
+        "both-networks": {
+            "network-interfaces": json.dumps([interface]), "vpc-access-connector": "existing-connector", **egress,
+        },
+    }
+    for name, value in (("null", None), ("empty", ""), ("spaced", "a b")):
+        settings["connector-" + name] = {"vpc-access-connector": value}
+        settings["connector-" + name + "-with-egress"] = {"vpc-access-connector": value, **egress}
+    for name, value in (
+        ("null", "null"), ("object", "{}"), ("list", "[]"), ("empty", ""), ("null-item", "[null]"),
+        ("two", json.dumps([interface, interface])), ("blank-network", json.dumps([{**interface, "network": ""}])),
+        ("blank-tag", json.dumps([{**interface, "tags": [""]}])),
+    ):
+        settings["interfaces-" + name] = {"network-interfaces": value}
+        settings["interfaces-" + name + "-with-egress"] = {"network-interfaces": value, **egress}
+    for name, values in settings.items():
+        document = copy.deepcopy(job)
+        document["spec"]["template"]["metadata"]["annotations"].update({prefix + key: value for key, value in values.items()})
+        documents[name] = document
     return documents
 
 
