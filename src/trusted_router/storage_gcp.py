@@ -237,6 +237,8 @@ from trusted_router.storage_models import (
     EMAIL_ATTACH_MISSING_USER,
     EMAIL_ATTACH_TAKEN,
     MANAGER_ROLES,
+    TOPUP_FAILURE_EMAIL_USER_KIND,
+    TOPUP_FAILURE_NOTICE_KIND,
     ApiKeyAuthContext,
     AppMarkupPayout,
     BedrockGroupBuyAggregate,
@@ -250,12 +252,22 @@ from trusted_router.storage_models import (
     SessionAuthContext,
     SettleOutboxRow,
     SocialRewardEnrollment,
+    TopupFailureEmailClaim,
+    TopupFailureEmailUser,
+    TopupFailureNotice,
     TypedFinalizeResult,
     UserModelPayout,
     _is_expired,
+    apply_topup_failure_email_claim,
+    apply_topup_failure_email_release,
+    apply_topup_failure_notice,
+    apply_topup_session_expired,
+    can_claim_topup_failure_notice,
     document_pause_causes,
+    format_topup_failure_timestamp,
     owner_workspace_record,
     shard_pause_causes,
+    topup_failure_recipient_eligible,
 )
 from trusted_router.storage_models import decode_auth_record as _auth_record
 from trusted_router.storage_operational_analytics import (
@@ -2284,6 +2296,12 @@ class SpannerStore(OperationalAnalyticsReads):
 
     def list_members(self, workspace_id: str) -> list[Member]:
         return self._list_entities("member", prefix=f"{workspace_id}#", cls=Member)
+
+    def _user_can_manage_tx(self, transaction: Any, user_id: str, workspace_id: str) -> bool:
+        member = self._read_entity_tx(
+            transaction, "member", _member_id(workspace_id, user_id), Member
+        )
+        return member is not None and member.role in MANAGER_ROLES
 
     def user_can_manage(self, user_id: str, workspace_id: str) -> bool:
         member = self._read_entity("member", _member_id(workspace_id, user_id), Member)
@@ -5216,6 +5234,185 @@ class SpannerStore(OperationalAnalyticsReads):
             return account
 
         return self._run_in_transaction(txn)
+
+    def record_topup_failure(
+        self,
+        workspace_id: str,
+        *,
+        payment_intent_id: str | None,
+        failure_event_created: int,
+        failure_event_id: str | None,
+        credit_amount_microdollars: int | None,
+        credits_at_failure_microdollars: int,
+        reason: str,
+        initiating_user_id: str | None,
+        initiating_user_invalid: bool = False,
+        failed_at: str | None = None,
+    ) -> TopupFailureNotice | None:
+        stamp = failed_at or format_topup_failure_timestamp(failure_event_created)
+
+        def txn(transaction: Any) -> TopupFailureNotice | None:
+            existing = self._read_entity_tx(
+                transaction, TOPUP_FAILURE_NOTICE_KIND, workspace_id, TopupFailureNotice
+            )
+            updated = apply_topup_failure_notice(
+                existing,
+                workspace_id,
+                payment_intent_id=payment_intent_id,
+                failure_event_created=failure_event_created,
+                failure_event_id=failure_event_id,
+                credit_amount_microdollars=credit_amount_microdollars,
+                credits_at_failure_microdollars=credits_at_failure_microdollars,
+                reason=reason,
+                initiating_user_id=initiating_user_id,
+                initiating_user_invalid=initiating_user_invalid,
+                failed_at=stamp,
+            )
+            if updated is None:
+                return None
+            self._write_entity_tx(transaction, TOPUP_FAILURE_NOTICE_KIND, workspace_id, updated)
+            return updated
+
+        return self._run_in_transaction(txn)
+
+    def record_topup_session_expired(
+        self,
+        workspace_id: str,
+        *,
+        payment_intent_id: str,
+        now: dt.datetime,
+        current_credits_microdollars: int,
+    ) -> bool:
+        def txn(transaction: Any) -> bool:
+            existing = self._read_entity_tx(
+                transaction, TOPUP_FAILURE_NOTICE_KIND, workspace_id, TopupFailureNotice
+            )
+            notice, changed, should_enqueue = apply_topup_session_expired(
+                existing,
+                workspace_id,
+                payment_intent_id=payment_intent_id,
+                now=now,
+                current_credits_microdollars=current_credits_microdollars,
+            )
+            if changed:
+                self._write_entity_tx(transaction, TOPUP_FAILURE_NOTICE_KIND, workspace_id, notice)
+            return should_enqueue
+
+        return self._run_in_transaction(txn)
+
+    def get_topup_failure_notice(self, workspace_id: str) -> TopupFailureNotice | None:
+        return self._read_entity(TOPUP_FAILURE_NOTICE_KIND, workspace_id, TopupFailureNotice)
+
+    def claim_topup_failure_email(
+        self,
+        workspace_id: str,
+        user_id: str,
+        payment_intent_id: str,
+        now: dt.datetime,
+        *,
+        expected_failure_event_id: str | None,
+        expected_recipient_email: str,
+    ) -> TopupFailureEmailClaim | None:
+        def txn(transaction: Any) -> TopupFailureEmailClaim | None:
+            notice = self._read_entity_tx(
+                transaction, TOPUP_FAILURE_NOTICE_KIND, workspace_id, TopupFailureNotice
+            )
+            if not can_claim_topup_failure_notice(
+                notice,
+                payment_intent_id=payment_intent_id,
+                expected_failure_event_id=expected_failure_event_id,
+                user_id=user_id,
+                now=now,
+            ):
+                return None
+            workspace = self._read_entity_tx(transaction, "workspace", workspace_id, Workspace)
+            if workspace is None or workspace.deleted:
+                return None
+            if not self._user_can_manage_tx(transaction, user_id, workspace_id):
+                return None
+            user = self._read_entity_tx(transaction, "user", user_id, User)
+            if not topup_failure_recipient_eligible(user, expected_recipient_email):
+                return None
+            account = self._read_entity_tx(transaction, "credit", workspace_id, CreditAccount)
+            if account is None:
+                return None
+            current_credits, _, _ = self._refill_balance_from(transaction, workspace_id, account)
+            if not can_claim_topup_failure_notice(
+                notice,
+                payment_intent_id=payment_intent_id,
+                expected_failure_event_id=expected_failure_event_id,
+                user_id=user_id,
+                now=now,
+                current_credits_microdollars=current_credits,
+            ):
+                return None
+            existing_user = self._read_entity_tx(
+                transaction, TOPUP_FAILURE_EMAIL_USER_KIND, user_id, TopupFailureEmailUser
+            )
+            claimed = apply_topup_failure_email_claim(
+                notice,
+                existing_user,
+                user_id,
+                payment_intent_id,
+                now,
+                current_credits,
+                expected_failure_event_id=expected_failure_event_id,
+            )
+            if claimed is None:
+                return None
+            updated_notice, updated_user, claim = claimed
+            self._write_entity_tx(
+                transaction, TOPUP_FAILURE_NOTICE_KIND, workspace_id, updated_notice
+            )
+            self._write_entity_tx(
+                transaction, TOPUP_FAILURE_EMAIL_USER_KIND, user_id, updated_user
+            )
+            return claim
+
+        from google.cloud.spanner_v1 import TransactionOptions
+
+        # Optimistic: a courtesy email must not hold read locks that a payment,
+        # refund or settlement would wait on. A conflicting commit aborts and
+        # retries the claim instead.
+        return self._run_in_transaction(
+            txn,
+            read_lock_mode=TransactionOptions.ReadWrite.ReadLockMode.OPTIMISTIC,
+        )
+
+    def release_topup_failure_email_claim(
+        self,
+        workspace_id: str,
+        user_id: str,
+        payment_intent_id: str,
+        *,
+        claim_token: str,
+        previous_last_sent_at: str | None,
+    ) -> None:
+        def txn(transaction: Any) -> None:
+            notice = self._read_entity_tx(
+                transaction, TOPUP_FAILURE_NOTICE_KIND, workspace_id, TopupFailureNotice
+            )
+            existing_user = self._read_entity_tx(
+                transaction, TOPUP_FAILURE_EMAIL_USER_KIND, user_id, TopupFailureEmailUser
+            )
+            updated_notice, updated_user = apply_topup_failure_email_release(
+                notice,
+                existing_user,
+                workspace_id=workspace_id,
+                payment_intent_id=payment_intent_id,
+                claim_token=claim_token,
+                previous_last_sent_at=previous_last_sent_at,
+            )
+            if updated_notice is not None:
+                self._write_entity_tx(
+                    transaction, TOPUP_FAILURE_NOTICE_KIND, workspace_id, updated_notice
+                )
+            if updated_user is not None:
+                self._write_entity_tx(
+                    transaction, TOPUP_FAILURE_EMAIL_USER_KIND, user_id, updated_user
+                )
+
+        self._run_in_transaction(txn)
 
     def reserve(
         self,
@@ -8650,14 +8847,18 @@ class SpannerStore(OperationalAnalyticsReads):
         with self._database.snapshot() as snapshot:
             return self._read_entity_from(snapshot, kind, entity_id, cls)
 
-    def _run_in_transaction(self, func: Any, *, attempts: int = 8) -> Any:
+    def _run_in_transaction(
+        self, func: Any, *, attempts: int = 8, read_lock_mode: Any = None
+    ) -> Any:
         """Bounded ABORTED-retry wrapper around Spanner run_in_transaction.
 
         Thin instance shim over storage_gcp_io.run_in_transaction_with_retry so
         the store's many call sites stay terse; the shared helper documents the
         hot-row-contention rationale and the caller-idempotency contract.
         """
-        return run_in_transaction_with_retry(self._database, func, attempts=attempts)
+        return run_in_transaction_with_retry(
+            self._database, func, attempts=attempts, read_lock_mode=read_lock_mode
+        )
 
     def _read_entity_tx(
         self, transaction: Any, kind: str, entity_id: str, cls: type[T]

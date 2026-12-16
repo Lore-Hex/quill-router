@@ -62,6 +62,9 @@
       {% elif checkout_error_message and not paypal_phone_error %}
       <p class="credits-status" role="status">{{ icons.svg('alert', 18, 1.8) }}<span>{{ checkout_error_message }}</span></p>
       {% endif %}
+      {% if topup_failure_notice %}
+      <p class="credits-status" role="status" data-topup-failure-notice>{{ icons.svg('alert', 18, 1.8) }}<span>{{ topup_failure_notice.occurred_at_display }} · {{ topup_failure_notice.message }}</span></p>
+      {% endif %}
       {% if verification_topup_line %}
       <p class="credits-status" role="status">{{ icons.svg('shield', 18, 1.8) }}<span class="credits-num">Verification needs {{ verification_topup_remaining_display }} more in top-ups.</span></p>
       {% endif %}

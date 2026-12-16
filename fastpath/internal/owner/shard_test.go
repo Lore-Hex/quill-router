@@ -127,8 +127,8 @@ func TestATopUpIsSizedByTheShardsCharges(t *testing.T) {
 	f, sp := shardFixture(t)
 	f.owner.cfg.TopUps.Min = 1
 	ctx := context.Background()
-	_, _ = f.owner.Admit(key, Admission{Estimate: 50, Boot: boot})
-	a := f.waitLeases(t, 1)[0] // 50: for the request no lease took
+	_, _ = f.owner.Admit(key, Admission{Estimate: 25, Boot: boot})
+	a := f.waitLeases(t, 1)[0] // 50: twice the request no lease took
 	got, err := a.Admit(Admission{Estimate: 50, Boot: boot})
 	if err != nil {
 		t.Fatal(err)
@@ -162,7 +162,7 @@ func TestATopUpIsSizedByTheShardsCharges(t *testing.T) {
 
 // TestARequestNoLeaseTakesAsksForOneThatWill: the shard's room is above
 // the low-water mark, but no one lease has room for the request; the owner
-// asks for a lease that has, within the cooldown's rule.
+// asks for a lease that has, and as much again, within the cooldown's rule.
 func TestARequestNoLeaseTakesAsksForOneThatWill(t *testing.T) {
 	f, sp := shardFixture(t)
 	f.owner.cfg.TopUps.Min = 100
@@ -173,12 +173,50 @@ func TestARequestNoLeaseTakesAsksForOneThatWill(t *testing.T) {
 		t.Fatalf("a request of 101 under a lease of 100: %v", err)
 	}
 	b := f.waitLeases(t, 2)[1]
-	if got := sp.granted()[1].Amount; got != 101 {
+	if got := sp.granted()[1].Amount; got != 2*101 {
 		t.Fatalf("the lease asked for the request of 101: %d", got)
 	}
 	if got := admitTo(t, f, 101); got.Lease != b.id {
-		t.Fatalf("the request of 101 under %s, and the lease of 101 is %s", got.Lease, b.id)
+		t.Fatalf("the request of 101 under %s, and the lease asked for it is %s", got.Lease, b.id)
 	}
+}
+
+// TestAConversationThatGrowsKeepsItsLease: requests one at a time, each a
+// little larger than the last, as a conversation's are: the first finds no
+// lease, and every later one is admitted under the lease it asked for. A
+// lease of the first one's size would refuse the second, and each lease
+// after it the next.
+func TestAConversationThatGrowsKeepsItsLease(t *testing.T) {
+	f, sp := shardFixture(t)
+	ctx := context.Background()
+	if _, err := f.owner.Admit(key, Admission{Estimate: 100, Boot: boot}); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("a request with no lease: %v", err)
+	}
+	f.owner.grants.Wait()
+	l := f.leases(key)[0]
+	for e := int64(101); e <= 120; e++ {
+		f.clock.advance(10 * time.Second) // past the cooldown, so a refusal would ask again
+		got := admitTo(t, f, e)
+		if _, err := l.Settle(ctx, got.Auth, 1, sum("settled")); err != nil {
+			t.Fatalf("settling the request of %d: %v", e, err)
+		}
+	}
+	f.owner.grants.Wait() // an ask its admission began
+	if n := len(sp.granted()); n != 1 {
+		t.Fatalf("%d leases asked for, want 1", n)
+	}
+}
+
+// TestALeaseForALargeRequestIsAtMostTheLargest: twice the request is cut to
+// Max, which still takes the request.
+func TestALeaseForALargeRequestIsAtMostTheLargest(t *testing.T) {
+	f, sp := shardFixture(t)
+	_, _ = f.owner.Admit(key, Admission{Estimate: 600, Boot: boot})
+	f.waitLeases(t, 1)
+	if got := sp.granted()[0].Amount; got != 1000 {
+		t.Fatalf("the lease asked for a request of 600: %d, want Max, 1000", got)
+	}
+	admitTo(t, f, 600)
 }
 
 // TestALostGrantIsAskedForAgainTheSame: an ask whose answer is lost may have
@@ -523,9 +561,9 @@ func TestALeaseWhoseBuffersTookItsRoomHasNone(t *testing.T) {
 	if _, err := f.owner.Admit(key, Admission{Estimate: 4, Boot: boot}); !errors.Is(err, ErrNoRoom) {
 		t.Fatalf("a request under a lease with no room: %v", err)
 	}
-	b := f.waitLeases(t, 2)[1] // 7 charged, 5 held and buffered, 5 for the request: 17
+	b := f.waitLeases(t, 2)[1] // 7 charged, 5 held and buffered, twice 5 for the request: 22
 	f.clock.advance(10 * time.Second)
-	if got := admitTo(t, f, 4); got.Lease != b.id { // b's room 12, a's none
+	if got := admitTo(t, f, 4); got.Lease != b.id { // b's room 17, a's none
 		t.Fatalf("admitted under %s, and the lease with room is %s", got.Lease, b.id)
 	}
 	waitFor(t, "the ask below the low-water mark", func() bool { return len(sp.granted()) == 3 })
@@ -642,9 +680,9 @@ func TestAnIdleLeaseAddsNoRoom(t *testing.T) {
 	if _, err := f.owner.Admit(key, Admission{Estimate: 101, Boot: boot}); !errors.Is(err, ErrNoRoom) {
 		t.Fatalf("a request of 101 under a lease of 100: %v", err)
 	}
-	f.waitLeases(t, 2) // 101, which admits nothing from here on
+	f.waitLeases(t, 2) // 202, which admits nothing from here on
 	f.clock.advance(4 * time.Minute)
-	if got := admitTo(t, f, 1); got.Lease != a.id { // a's room 99, the other's 101
+	if got := admitTo(t, f, 1); got.Lease != a.id { // a's room 99, the other's 202
 		t.Fatalf("admitted under %s, and the oldest with room is %s", got.Lease, a.id)
 	}
 	f.clock.advance(time.Minute + time.Second) // the other idle, a busy a minute ago
@@ -692,7 +730,7 @@ func TestAnAskIsTimedOnceTheChargesAreRead(t *testing.T) {
 	f, sp := shardFixture(t)
 	f.owner.cfg.TopUps.Min = 1
 	_, _ = f.owner.Admit(key, Admission{Estimate: 5, Boot: boot})
-	a := f.waitLeases(t, 1)[0] // 5
+	a := f.waitLeases(t, 1)[0] // 10
 	got, err := a.Admit(Admission{Estimate: 5, Boot: boot})
 	if err != nil {
 		t.Fatal(err)
@@ -722,8 +760,8 @@ func TestAnAskIsTimedOnceTheChargesAreRead(t *testing.T) {
 		t.Fatalf("the ask is timed at %v, and it was made at %v", askedAt, want)
 	}
 	waitFor(t, "the second ask", func() bool { return len(sp.granted()) == 2 })
-	if got := sp.granted()[1].Amount; got != 1 {
-		t.Fatalf("an ask for the request of 1, with nothing charged within the horizon: %d", got)
+	if got := sp.granted()[1].Amount; got != 2 {
+		t.Fatalf("an ask for the request of 1, twice over, with nothing charged within the horizon: %d", got)
 	}
 }
 
@@ -739,8 +777,8 @@ func TestALeaseWhosePublishesFailAddsNoRoom(t *testing.T) {
 	if _, err := f.owner.Admit(key, Admission{Estimate: 101, Boot: boot}); !errors.Is(err, ErrNoRoom) {
 		t.Fatalf("a request of 101 under a lease of 100: %v", err)
 	}
-	b := f.waitLeases(t, 2)[1] // 101
-	f.owner.cfg.TopUps.Min = 1
+	b := f.waitLeases(t, 2)[1] // 202
+	f.owner.cfg.TopUps.Min, f.owner.cfg.TopUps.LowWater = 1, 150
 	f.owner.cfg.Overrun = func(e int64) int64 { return e / 4 }
 	if _, err := a.Admit(Admission{Estimate: 8, Boot: boot}); err != nil { // held through: 8 and a buffer of 2
 		t.Fatal(err)
@@ -757,10 +795,10 @@ func TestALeaseWhosePublishesFailAddsNoRoom(t *testing.T) {
 		return a.failed
 	})
 	f.clock.advance(10 * time.Second)
-	if got := admitTo(t, f, 60); got.Lease != b.id { // b's room 26, a's none
+	if got := admitTo(t, f, 60); got.Lease != b.id { // b's room 127, a's none
 		t.Fatalf("admitted under %s, and the lease whose publishes work is %s", got.Lease, b.id)
 	}
-	waitFor(t, "the ask with only b's room of 26", func() bool { return len(sp.granted()) == 3 })
+	waitFor(t, "the ask with only b's room of 127", func() bool { return len(sp.granted()) == 3 })
 	// 1 charged; a's hold of 8 and its buffer of 2; b's 60 and 15.
 	if got := sp.granted()[2].Amount; got != 1+10+75 {
 		t.Fatalf("a top-up for 1 charged and 85 held and buffered, a's 10 among them: %d", got)
@@ -790,8 +828,8 @@ func TestATopUpCountsTheHoldsBuffers(t *testing.T) {
 	f, sp := shardFixture(t)
 	f.owner.cfg.TopUps.Min = 1
 	f.owner.cfg.Overrun = func(e int64) int64 { return e / 4 }
-	_, _ = f.owner.Admit(key, Admission{Estimate: 40, Boot: boot})
-	f.waitLeases(t, 1) // 50: the request's 40 and its buffer of 10
+	_, _ = f.owner.Admit(key, Admission{Estimate: 20, Boot: boot})
+	f.waitLeases(t, 1) // 50: twice the request's 20 and its buffer of 5
 	f.clock.advance(10 * time.Second)
 	admitTo(t, f, 40) // room 0: an ask for 40 held and a buffer of 10
 	waitFor(t, "the second ask", func() bool { return len(sp.granted()) == 2 })

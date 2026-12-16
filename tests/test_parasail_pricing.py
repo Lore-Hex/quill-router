@@ -79,6 +79,21 @@ def _fake_clients(monkeypatch, page_html: str, models_payload: dict) -> None:  #
     monkeypatch.setattr(parasail, "_http_client", lambda: FakeClient(responses))
 
 
+def test_skyfall_requires_exact_current_native_id(monkeypatch):
+    monkeypatch.setattr(parasail, "_LIVE_MODEL_IDS", set())
+    monkeypatch.setattr(parasail, "UPSTREAM_ID_MAP", dict(parasail.UPSTREAM_ID_MAP))
+    native = "TheDrummer/Skyfall-36B-v2"
+    public = "thedrummer/skyfall-36b-v2"
+    page = _table_page(("Skyfall 36B v2", "0.55", "0.80", "0.25"),
+                       ("GLM-5.1", "1.40", "4.40", "0.26"))
+    for reported in ("parasail-skyfall-36b-v2-fp8", native):
+        _fake_clients(monkeypatch, page, {"data": [{"id": reported}, {"id": "zai-org/GLM-5.1"}]})
+        result = parasail.fetch()
+        assert (public in result.prices) == (reported == native)
+    assert result.prices[public].tiers[0].prompt_cached_micro_per_m == 250_000
+    assert parasail._MANIFEST_ROW_TEMPLATES[public]["upstream_id"] == native
+
+
 def test_1214_and_unpriced_speed_tiers_are_distinct(tmp_path, monkeypatch):
     monkeypatch.setattr(parasail, "_LIVE_MODEL_IDS", set())
     monkeypatch.setattr(parasail, "UPSTREAM_ID_MAP", dict(parasail.UPSTREAM_ID_MAP))

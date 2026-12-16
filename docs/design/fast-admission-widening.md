@@ -221,8 +221,10 @@ reconciler rather than at workspaces, the enabler raises
     alone by identity bypass, §8.2).
   - **It must not throttle honest traffic.** A lease's allocation is a
     top-up of at most `TopUps.Max`, $10 (`service.go:156`), sized to about
-    a minute of spend (`Horizon`), and a shard keeps several while holds
-    are open, so honest exposure is about a minute of a workspace's spend.
+    a minute of spend (`Horizon`), plus what its shard's open holds hold and
+    buffer, plus twice the need of a request that found no lease to take it.
+    A shard keeps several while holds are open, so honest exposure is about
+    a minute of a workspace's spend.
     PR 1's precondition reads each pilot workspace's `LeaseReserved` with
     `fastpathctl status` (by its keys) at its busiest hour: if any is above
     a quarter of $1,000, the allowance is set to four times the highest
@@ -262,8 +264,8 @@ reconciler rather than at workspaces, the enabler raises
     reserved from the same balance as before ("Why that is accepted"
     above). What it cost at $20 was traffic. A grant is all or nothing,
     refused unless the headroom is at least the floor plus the lease asked
-    (`store/grant.go`, `RefusedFloor`), and an ask is about a minute of the
-    shard's spend, at least $0.01 and at most $10 (`owner/shard.go`,
+    (`store/grant.go`, `RefusedFloor`), and an ask was then about a minute of
+    the shard's spend, at least $0.01 and at most $10 (`owner/shard.go`,
     `TopUps`), so no balance under about $20 was ever leased. Read on
     2026-11-20 over seven days, from the request analytics and the credit
     rows by key: 55 workspaces at tier 1 or above with traffic were out
@@ -284,8 +286,20 @@ reconciler rather than at workspaces, the enabler raises
     only once it stops admitting (ten minutes idle, an hour old, or its
     workspace off), not as its holds settle, so the headroom may not be
     back within the enclave's retries. For a small spender the leases hold
-    about one request's hold, so this is the last request or two before
-    its credit runs out.
+    about two requests' holds, so this is the last few requests before its
+    credit runs out.
+  - **Amended 2026-12-16: twice the refused request's need, not once.** A
+    lease of exactly one request's need took none of a conversation's
+    requests, each a little larger than the one before: every turn was
+    refused, was sent to Python and asked for one more lease, until the
+    floor refused it. Before any charge, a workspace with $3.50 and turns
+    that need $0.49, $0.50 and $0.51 came to three unused leases, $1.50,
+    and $2.00 outside them; now it has one of $0.98, which its next turns
+    use, and $2.52 outside. What it costs: a request with none after it, or
+    with only smaller ones, leaves up to twice what it did in its lease,
+    until the lease has been idle ten minutes or is an hour old. The size
+    stays within `Min` and `Max`, and either way the floor is what a grant
+    leaves the workspace's synchronous requests.
   - **Amended 2026-11-21: under the floor the answer is the 402.** The
     floor is also what gives a stale lease time to close before a balance
     runs out: no lease is topped up once the headroom is under the floor

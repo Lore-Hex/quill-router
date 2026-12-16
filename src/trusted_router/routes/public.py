@@ -1521,6 +1521,18 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def agentrun_docs() -> str:
         return public_page_html(settings, "docs/agentrun")
 
+    @public_html_route("/docs/term-llm")
+    def term_llm_docs() -> str:
+        return public_page_html(settings, "docs/term-llm")
+
+    @public_html_route("/docs/freefall")
+    def freefall_docs() -> str:
+        return public_page_html(settings, "docs/freefall")
+
+    @public_html_route("/docs/open-multi-agent")
+    def open_multi_agent_docs() -> str:
+        return public_page_html(settings, "docs/open-multi-agent")
+
     @public_html_route("/docs/cut-llm-api-costs")
     def cut_llm_api_costs_docs() -> str:
         return public_page_html(settings, "docs/cut-llm-api-costs")

@@ -770,6 +770,384 @@ class CreditAccount:
     last_auto_refill_status: str | None = None  # "succeeded" | "failed:<code>" | "pending"
 
 
+TOPUP_FAILURE_NOTICE_KIND = "topup_failure_notice"
+TOPUP_FAILURE_EMAIL_USER_KIND = "topup_failure_email_user"
+TOPUP_FAILURE_EMAIL_COOLDOWN = dt.timedelta(hours=6)
+TOPUP_FAILURE_NOTICE_TTL = dt.timedelta(hours=24)
+TOPUP_FAILURE_NOTICE_MAX_RECENT_IDS = 10
+
+
+@dataclass
+class TopupFailureNotice:
+    workspace_id: str
+    failed_at: str | None = None
+    failure_event_created: int | None = None
+    failure_event_id: str | None = None
+    payment_intent_id: str | None = None
+    credit_amount_microdollars: int | None = None
+    credits_at_failure_microdollars: int | None = None
+    reason: str | None = None
+    initiating_user_id: str | None = None
+    initiating_user_invalid: bool = False
+    expired_payment_intent_ids: list[str] = field(default_factory=list)
+    emailed_payment_intent_ids: list[str] = field(default_factory=list)
+    emailed_payment_intent_tokens: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class TopupFailureEmailUser:
+    user_id: str
+    last_sent_at: str | None = None
+    last_claim_token: str | None = None
+
+
+@dataclass(frozen=True)
+class TopupFailureEmailClaim:
+    """Token returned when a failure email claim succeeds, used to release unsent claims."""
+
+    claimed_at: str
+    previous_last_sent_at: str | None
+    token: str
+
+
+def _append_bounded_payment_intent_id(existing: list[str], payment_intent_id: str) -> list[str]:
+    deduped = [item for item in existing if item != payment_intent_id]
+    deduped.append(payment_intent_id)
+    return deduped[-TOPUP_FAILURE_NOTICE_MAX_RECENT_IDS:]
+
+
+def format_topup_failure_timestamp(epoch_seconds: int) -> str:
+    """Format a UTC Unix epoch timestamp (seconds) as ISO-8601 with trailing ``Z``."""
+    return (
+        dt.datetime.fromtimestamp(epoch_seconds, tz=dt.UTC)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+def active_topup_failure_time(
+    notice: TopupFailureNotice | None,
+    *,
+    now: dt.datetime,
+    current_credits_microdollars: int,
+) -> dt.datetime | None:
+    """Return the failure's Stripe event time if ``notice`` is still active, else ``None``.
+
+    A notice is active only while it is strictly less than 24 hours old (by the
+    failure event's ``created`` timestamp) and the workspace's total credited
+    amount is not greater than ``credits_at_failure_microdollars``.
+    """
+    if (
+        notice is None
+        or notice.failure_event_created is None
+        or notice.credits_at_failure_microdollars is None
+    ):
+        return None
+    if current_credits_microdollars > notice.credits_at_failure_microdollars:
+        return None
+    try:
+        failed_at = dt.datetime.fromtimestamp(notice.failure_event_created, tz=dt.UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
+    now_utc = now.astimezone(dt.UTC) if now.tzinfo is not None else now.replace(tzinfo=dt.UTC)
+    if now_utc - failed_at >= TOPUP_FAILURE_NOTICE_TTL:
+        return None
+    return failed_at
+
+
+def apply_topup_failure_notice(
+    existing: TopupFailureNotice | None,
+    workspace_id: str,
+    *,
+    payment_intent_id: str | None,
+    failure_event_created: int,
+    failure_event_id: str | None,
+    credit_amount_microdollars: int | None,
+    credits_at_failure_microdollars: int,
+    reason: str,
+    initiating_user_id: str | None,
+    initiating_user_invalid: bool,
+    failed_at: str,
+) -> TopupFailureNotice | None:
+    """Return an updated notice only when ``(created, event_id)`` is strictly newer."""
+    expired_payment_intent_ids: list[str] = []
+    emailed_payment_intent_ids: list[str] = []
+    emailed_payment_intent_tokens: dict[str, str] = {}
+    if existing is not None:
+        if existing.failure_event_created is not None:
+            incoming_key = (failure_event_created, failure_event_id or "")
+            existing_key = (existing.failure_event_created, existing.failure_event_id or "")
+            if incoming_key <= existing_key:
+                return None
+        expired_payment_intent_ids = list(existing.expired_payment_intent_ids)[
+            -TOPUP_FAILURE_NOTICE_MAX_RECENT_IDS:
+        ]
+        emailed_payment_intent_ids = list(existing.emailed_payment_intent_ids)[
+            -TOPUP_FAILURE_NOTICE_MAX_RECENT_IDS:
+        ]
+        emailed_id_set = set(emailed_payment_intent_ids)
+        emailed_payment_intent_tokens = {
+            key: value
+            for key, value in existing.emailed_payment_intent_tokens.items()
+            if key in emailed_id_set and isinstance(value, str) and value
+        }
+    return TopupFailureNotice(
+        workspace_id=workspace_id,
+        failed_at=failed_at,
+        failure_event_created=failure_event_created,
+        failure_event_id=failure_event_id,
+        payment_intent_id=payment_intent_id,
+        credit_amount_microdollars=credit_amount_microdollars,
+        credits_at_failure_microdollars=credits_at_failure_microdollars,
+        reason=reason,
+        initiating_user_id=initiating_user_id,
+        initiating_user_invalid=initiating_user_invalid,
+        expired_payment_intent_ids=expired_payment_intent_ids,
+        emailed_payment_intent_ids=emailed_payment_intent_ids,
+        emailed_payment_intent_tokens=emailed_payment_intent_tokens,
+    )
+
+
+def apply_topup_session_expired(
+    existing: TopupFailureNotice | None,
+    workspace_id: str,
+    *,
+    payment_intent_id: str,
+    now: dt.datetime,
+    current_credits_microdollars: int,
+) -> tuple[TopupFailureNotice, bool, bool]:
+    """Return ``(notice, changed, should_enqueue)`` for an unpaid session expiry."""
+    if (
+        existing is not None
+        and existing.payment_intent_id == payment_intent_id
+        and active_topup_failure_time(
+            existing,
+            now=now,
+            current_credits_microdollars=current_credits_microdollars,
+        )
+        is not None
+    ):
+        if payment_intent_id in existing.emailed_payment_intent_ids:
+            return existing, False, False
+        if payment_intent_id in existing.expired_payment_intent_ids:
+            return existing, False, True
+        return (
+            dataclasses.replace(
+                existing,
+                expired_payment_intent_ids=_append_bounded_payment_intent_id(
+                    existing.expired_payment_intent_ids, payment_intent_id
+                ),
+            ),
+            True,
+            True,
+        )
+    if existing is None:
+        return (
+            TopupFailureNotice(
+                workspace_id=workspace_id,
+                expired_payment_intent_ids=[payment_intent_id],
+            ),
+            True,
+            False,
+        )
+    if (
+        payment_intent_id in existing.expired_payment_intent_ids
+        or payment_intent_id in existing.emailed_payment_intent_ids
+    ):
+        return existing, False, False
+    return (
+        dataclasses.replace(
+            existing,
+            expired_payment_intent_ids=_append_bounded_payment_intent_id(
+                existing.expired_payment_intent_ids, payment_intent_id
+            ),
+        ),
+        True,
+        False,
+    )
+
+
+def topup_failure_recipient_eligible(user: User | None, expected_email: str) -> bool:
+    """Return True iff ``user`` is enabled, verified, and matches ``expected_email``."""
+    if user is None or user.disabled or not user.email_verified or not user.email:
+        return False
+    if not isinstance(expected_email, str):
+        return False
+    expected = expected_email.strip().lower()
+    if (
+        not expected
+        or "@" not in expected
+        or not expected.isascii()
+        or any(ch.isspace() or not ch.isprintable() for ch in expected)
+    ):
+        return False
+    return user.email.strip().lower() == expected
+
+
+def can_claim_topup_failure_notice(
+    notice: TopupFailureNotice | None,
+    *,
+    payment_intent_id: str,
+    expected_failure_event_id: str | None,
+    user_id: str,
+    now: dt.datetime,
+    current_credits_microdollars: int | None = None,
+) -> bool:
+    """Return whether ``notice`` itself is eligible to be claimed for ``payment_intent_id``.
+
+    Pass ``current_credits_microdollars=None`` only for the cheap pre-check
+    before reading the workspace's credited total inside the claim transaction.
+    """
+    if (
+        notice is None
+        or notice.payment_intent_id != payment_intent_id
+        or notice.failure_event_id != expected_failure_event_id
+        or payment_intent_id in notice.emailed_payment_intent_ids
+        or notice.initiating_user_invalid
+        or (notice.initiating_user_id is not None and notice.initiating_user_id != user_id)
+        or notice.credits_at_failure_microdollars is None
+    ):
+        return False
+    credits_for_check = (
+        notice.credits_at_failure_microdollars
+        if current_credits_microdollars is None
+        else current_credits_microdollars
+    )
+    return (
+        active_topup_failure_time(
+            notice,
+            now=now,
+            current_credits_microdollars=credits_for_check,
+        )
+        is not None
+    )
+
+
+def apply_topup_failure_email_claim(
+    notice: TopupFailureNotice | None,
+    existing_user: TopupFailureEmailUser | None,
+    user_id: str,
+    payment_intent_id: str,
+    now: dt.datetime,
+    current_credits_microdollars: int,
+    *,
+    expected_failure_event_id: str | None,
+) -> tuple[TopupFailureNotice, TopupFailureEmailUser, TopupFailureEmailClaim] | None:
+    """Return updated ``(notice, user, claim)``, or ``None`` if ineligible or cooling down."""
+    if not can_claim_topup_failure_notice(
+        notice,
+        payment_intent_id=payment_intent_id,
+        expected_failure_event_id=expected_failure_event_id,
+        user_id=user_id,
+        now=now,
+        current_credits_microdollars=current_credits_microdollars,
+    ):
+        return None
+    assert notice is not None
+    now_utc = now.astimezone(dt.UTC) if now.tzinfo is not None else now.replace(tzinfo=dt.UTC)
+    previous_last_sent_at = existing_user.last_sent_at if existing_user is not None else None
+    if previous_last_sent_at:
+        try:
+            parsed = dt.datetime.fromisoformat(previous_last_sent_at.replace("Z", "+00:00"))
+        except ValueError:
+            last_sent: dt.datetime | None = None
+        else:
+            last_sent = (
+                parsed.astimezone(dt.UTC)
+                if parsed.tzinfo is not None
+                else parsed.replace(tzinfo=dt.UTC)
+            )
+        if last_sent is not None and now_utc - last_sent < TOPUP_FAILURE_EMAIL_COOLDOWN:
+            return None
+    stamp = now_utc.isoformat().replace("+00:00", "Z")
+    token = f"{stamp}|{notice.workspace_id}|{payment_intent_id}|{uuid.uuid4().hex}"
+    updated_emailed_ids = _append_bounded_payment_intent_id(
+        notice.emailed_payment_intent_ids, payment_intent_id
+    )
+    updated_emailed_set = set(updated_emailed_ids)
+    updated_emailed_tokens = {
+        key: value
+        for key, value in notice.emailed_payment_intent_tokens.items()
+        if key in updated_emailed_set and isinstance(value, str) and value
+    }
+    updated_emailed_tokens[payment_intent_id] = token
+    return (
+        dataclasses.replace(
+            notice,
+            emailed_payment_intent_ids=updated_emailed_ids,
+            emailed_payment_intent_tokens=updated_emailed_tokens,
+        ),
+        TopupFailureEmailUser(user_id=user_id, last_sent_at=stamp, last_claim_token=token),
+        TopupFailureEmailClaim(
+            claimed_at=stamp,
+            previous_last_sent_at=previous_last_sent_at,
+            token=token,
+        ),
+    )
+
+
+def apply_topup_failure_email_release(
+    notice: TopupFailureNotice | None,
+    existing_user: TopupFailureEmailUser | None,
+    *,
+    workspace_id: str,
+    payment_intent_id: str,
+    claim_token: str,
+    previous_last_sent_at: str | None,
+) -> tuple[TopupFailureNotice | None, TopupFailureEmailUser | None]:
+    """Return updated ``(notice, user)`` (``None`` when unchanged) to release an unsent claim."""
+    if not isinstance(claim_token, str) or not claim_token:
+        return None, None
+    parts = claim_token.split("|")
+    if (
+        len(parts) != 4
+        or not parts[0]
+        or parts[1] != workspace_id
+        or parts[2] != payment_intent_id
+        or not parts[3]
+    ):
+        return None, None
+    claimed_at = parts[0]
+    marker_present = False
+    notice_token: str | None = None
+    if notice is not None and notice.workspace_id == workspace_id:
+        marker_present = payment_intent_id in notice.emailed_payment_intent_ids
+        notice_token = notice.emailed_payment_intent_tokens.get(payment_intent_id)
+    if (marker_present or notice_token is not None) and notice_token != claim_token:
+        return None, None
+    updated_notice: TopupFailureNotice | None = None
+    if (
+        notice is not None
+        and notice.workspace_id == workspace_id
+        and marker_present
+        and notice_token == claim_token
+    ):
+        updated_notice = dataclasses.replace(
+            notice,
+            emailed_payment_intent_ids=[
+                item for item in notice.emailed_payment_intent_ids if item != payment_intent_id
+            ],
+            emailed_payment_intent_tokens={
+                key: value
+                for key, value in notice.emailed_payment_intent_tokens.items()
+                if key != payment_intent_id
+            },
+        )
+    updated_user: TopupFailureEmailUser | None = None
+    if (
+        existing_user is not None
+        and existing_user.last_claim_token == claim_token
+        and existing_user.last_sent_at == claimed_at
+    ):
+        updated_user = TopupFailureEmailUser(
+            user_id=existing_user.user_id,
+            last_sent_at=previous_last_sent_at,
+            last_claim_token=None,
+        )
+    return updated_notice, updated_user
+
+
 @dataclass(frozen=True, slots=True)
 class CreditProvenance:
     """Provider-stable origin of one workspace credit operation.

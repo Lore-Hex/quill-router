@@ -30,6 +30,35 @@ def test_canary_backed_catalogs_are_fail_closed_authorities() -> None:
     assert "grok" in _AUTHORITATIVE_PROVIDER_MANIFEST_SLUGS
 
 
+def test_openai_snapshots_need_liveness_and_pricing_and_keep_exact_id(tmp_path, monkeypatch) -> None:
+    native = "gpt-5.5-2026-04-23"
+    public = f"openai/{native}"
+    rate = ModelPrice(tiers=[
+        PriceTier(272_000, 5_000_000, 30_000_000, 500_000),
+        PriceTier(None, 10_000_000, 45_000_000, 1_000_000),
+    ])
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(openai, "MANIFEST_PATH", tmp_path / "openai.json")
+    monkeypatch.setattr(openai, "UPSTREAM_ID_MAP", {})
+    monkeypatch.setattr(openai, "_DISCOVERED_MANIFEST_ROWS", {})
+    monkeypatch.setattr(openai, "fetch_provider", lambda **kwargs: ProviderPricingResult(
+        slug="openai", source="deterministic", fetched_url=openai.URL,
+        prices={"openai/gpt-5.5": rate, "openai/gpt-5.4": rate},
+    ))
+    monkeypatch.setattr(openai, "fetch_json", lambda *args, **kwargs: {"data": [
+        {"id": native}, {"id": "gpt-5.5-2026-04-24"}, {"id": "gpt-5.2-2025-12-11"},
+    ]})
+    probes = []
+    monkeypatch.setattr(openai, "probe_openai_chat", lambda **kwargs: probes.append(kwargs) is None)
+    result = openai.fetch()
+    assert set(openai._DISCOVERED_MANIFEST_ROWS) == {public}
+    assert openai.UPSTREAM_ID_MAP[public] == native
+    assert result.prices[public].tiers == rate.tiers
+    assert "openai/gpt-5.4-2026-03-05" not in result.prices
+    assert [p["model"] for p in probes] == [native]
+    assert probes[0]["require_model_match"] and probes[0]["require_usage"]
+
+
 def test_openai_discovers_only_live_priced_stable_chat_models(
     tmp_path,  # noqa: ANN001
     monkeypatch: pytest.MonkeyPatch,

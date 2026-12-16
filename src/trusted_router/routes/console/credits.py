@@ -84,6 +84,7 @@ from trusted_router.services.stripe_billing import (
     remove_saved_payment_method,
 )
 from trusted_router.services.stripe_fees import scale_processing_fee_cents
+from trusted_router.services.topup_failure_notice import get_active_topup_failure_notice
 from trusted_router.signup_gate import (
     CHECKOUT_GUARD_DISPOSABLE_EMAIL,
     DISPOSABLE_EMAIL_BILLING_MESSAGE,
@@ -279,6 +280,15 @@ def register(app: FastAPI) -> None:
                     paypal_amount_cap_message(settings.paypal_new_workspace_max_topup_cents)
                     if error == GUARD_CODE_AMOUNT_CAP
                     else _CHECKOUT_ERROR_COPY.get(error)
+                ),
+                topup_failure_notice=(
+                    get_active_topup_failure_notice(
+                        ctx.workspace.id,
+                        current_credits_microdollars=summary["total_credits"],
+                        wallet_only_billing=wallet_only_billing,
+                    )
+                    if summary is not None
+                    else None
                 ),
                 verification_topup_line=(
                     purpose == "identity_verification" and verification_remaining > 0

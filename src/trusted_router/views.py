@@ -131,7 +131,10 @@ def _env() -> Environment:
         autoescape=select_autoescape(["html"]),
         keep_trailing_newline=True,
     )
+    from trusted_router.services.stripe_outcome_log import valid_checkout_cents
+
     env.filters["uptime_pct"] = _format_uptime
+    env.filters["checkout_cents"] = valid_checkout_cents
     env.filters["datetime_iso"] = _format_datetime_iso
     env.filters["datetime_date"] = _format_datetime_date
     env.filters["datetime_iso8601"] = _format_datetime_iso8601

@@ -699,6 +699,7 @@ MEMBERSHIP_ROW_ACCESS = {
     ("storage_gcp.py", "SpannerStore.list_workspaces_for_user"): "reads",
     ("storage_gcp.py", "SpannerStore.session_auth_context"): "reads",
     ("storage_gcp.py", "SpannerStore.user_can_manage"): "reads",
+    ("storage_gcp.py", "SpannerStore._user_can_manage_tx"): "reads",
     ("storage_gcp.py", "SpannerStore.user_is_member"): "reads",
     ("storage_postgres.py", "PostgresStore.add_members"): "writes a role (through _add_member_tx)",
     ("storage_postgres.py", "PostgresStore._add_member_tx"): "writes a role",
@@ -706,6 +707,8 @@ MEMBERSHIP_ROW_ACCESS = {
     ("storage_postgres.py", "PostgresStore.transfer_workspace_ownership"): "writes the owner and an admin",
     ("storage_postgres.py", "PostgresStore.list_members"): "reads",
     ("storage_postgres.py", "PostgresStore.session_auth_context"): "reads",
+    ("storage_postgres.py", "PostgresStore.user_can_manage"): "reads",
+    ("storage_postgres.py", "PostgresStore._user_can_manage_tx"): "reads",
 }
 # The entity kind as a value, or quoted in SQL text.
 _MEMBER_KIND_SQL = re.compile(r"'member'")

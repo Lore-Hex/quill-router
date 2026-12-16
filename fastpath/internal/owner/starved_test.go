@@ -87,7 +87,7 @@ func TestAStarvedShardClosesItsLease(t *testing.T) {
 	}
 	got := logged.all()
 	if len(got) != 1 || !strings.Contains(got[0], "fastpath: owner starved shard workspace=ws-1 region=us-central1 shard=2 "+
-		"mode=close leases=1 free=2 kept=10 need=5 headroom=3 asked=13 refused=\""+string(store.RefusedFloor)+"\" admissions=1") {
+		"mode=close leases=1 free=2 kept=10 need=5 headroom=3 asked=18 refused=\""+string(store.RefusedFloor)+"\" admissions=1") {
 		t.Fatalf("the starved line: %q", got)
 	}
 	ctx := context.Background()
@@ -181,7 +181,7 @@ func TestCloseDoesNotWaitForTheLine(t *testing.T) {
 	answered(n + 1)
 	b := f.waitLeases(t, 2)[1]
 	admitTo(t, f, 5)
-	admitTo(t, f, 5) // b: 13, 3 free
+	admitTo(t, f, 10) // b: 18, 3 free
 	sp.mu.Lock()
 	sp.refuseGrants = true
 	sp.mu.Unlock()
@@ -315,7 +315,7 @@ func TestAGrantForgetsTheRefusal(t *testing.T) {
 		return sh.refusedAt, sh.refused, sh.refusedAsk
 	}
 	at, why, asked := refusal()
-	if at.IsZero() || why != store.RefusedFloor || asked != 13 {
+	if at.IsZero() || why != store.RefusedFloor || asked != 18 {
 		t.Fatalf("the refusal kept: %v %q %d", at, why, asked)
 	}
 	settled := func(n int) {
