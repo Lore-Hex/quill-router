@@ -83,10 +83,25 @@
     <div class="panel-head"><h2>What the work looks like</h2></div>
     <div class="panel-body">
       <ul class="check-list">
-        <li>Text requests only. They reach your endpoint the way your other TrustedRouter requests do.</li>
+        <li>Text requests only. They reach your endpoint the way your other TrustedRouter requests do, with two headers that mark them as Pool work.</li>
         <li>Each request has an output limit. It is 4,096 tokens unless the buyer sets another.</li>
         <li>The auction runs every minute, all day, so keep an offer on only while you have the capacity for it.</li>
       </ul>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head"><h2>Tell Pool requests from your other requests</h2></div>
+    <div class="panel-body">
+      <p>On an OpenAI-compatible endpoint, every Pool request carries these two headers. Your other TrustedRouter requests carry neither.</p>
+      <pre><code>X-TrustedRouter-Pool-Grant: grant-0000000000000012345-0000001-…
+X-TrustedRouter-Pool-Price: 71500000; unit=microdollars-per-billion-weighted-tokens</code></pre>
+      <ul class="check-list">
+        <li><strong>The grant</strong> is the <code>grant_id</code> in your Pool statement's CSV file. One grant can cover several requests, and each of them carries the same ID.</li>
+        <li><strong>The price</strong> is what the buyer pays, before Pool's fee. It is the same number as the price column of that CSV file.</li>
+        <li><strong>To read the price as dollars per 1M tokens,</strong> divide it by 1,000,000,000 for cached input, then multiply by 10 for input or by 40 for output. The price above is $0.0715 cached input, $0.715 input and $2.86 output.</li>
+      </ul>
+      <p>The headers say nothing about the buyer. Header names are not case-sensitive, so your server may log them in lower case.</p>
     </div>
   </div>
 </section>

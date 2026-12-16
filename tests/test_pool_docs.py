@@ -764,6 +764,43 @@ def test_pool_providers_page_states_the_fee_and_the_rate_card(
     ]
 
 
+def test_pool_providers_page_explains_the_request_headers(pool_client: TestClient) -> None:
+    """The gateway sends these two headers; the page's worked example follows the real weights."""
+    from trusted_router.routes.provider_pool import _CSV_HEADER
+    from trusted_router.token_auction import pricing
+
+    soup = BeautifulSoup(pool_client.get("/docs/pool/providers").text, "html.parser")
+    heading = soup.find("h2", string="Tell Pool requests from your other requests")
+    assert heading is not None
+    panel = heading.find_parent("div", class_="panel")
+    example = panel.find("pre").get_text()
+    sent = re.search(r"^X-TrustedRouter-Pool-Price: (\d+); unit=(\S+)$", example, re.MULTILINE)
+    assert sent is not None
+    assert "X-TrustedRouter-Pool-Grant: grant-" in example
+
+    # The two values are columns of the statement's CSV file, the price's unit included.
+    assert "grant_id" in _CSV_HEADER
+    assert f"price_{sent.group(2).replace('-', '_')}" in _CSV_HEADER
+
+    price = int(sent.group(1))
+    dollars_per_million = {
+        weight: Decimal(price * weight) / Decimal(10**9)
+        for weight in (pricing.CACHED_WEIGHT, pricing.INPUT_WEIGHT, pricing.OUTPUT_WEIGHT)
+    }
+    text = _collapsed_text(panel)
+    assert (
+        f"The price above is ${dollars_per_million[pricing.CACHED_WEIGHT].normalize()} cached input, "
+        f"${dollars_per_million[pricing.INPUT_WEIGHT].normalize()} input and "
+        f"${dollars_per_million[pricing.OUTPUT_WEIGHT].normalize()} output."
+    ) in text
+    assert pricing.CACHED_WEIGHT == 1
+    assert (
+        f"divide it by 1,000,000,000 for cached input, then multiply by {pricing.INPUT_WEIGHT} "
+        f"for input or by {pricing.OUTPUT_WEIGHT} for output"
+    ) in text
+    assert "before Pool's fee" in text
+
+
 def test_pool_providers_page_service_surface_isolation() -> None:
     control_client = _client(service_surface="control", auction_docs_enabled=True)
     assert control_client.get("/docs/pool/providers").status_code == 404
