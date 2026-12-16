@@ -110,7 +110,7 @@ def test_quality_regular_price_is_exact_and_has_no_required_row_deadline() -> No
         '<div class="flex flex-col xl:hidden"><div role="list">'
         f"{_REAL_FLUX31_REGULAR_CARD}"
         "</div></div></div>"
-        "<p>Rates for FLUX 3.1 Image Quality apply per image.</p>"
+        "<p>Rates apply per image.</p>"
         '<select><option value="tier:/v1/flux-3.1-image:1">FLUX 3.1 Image Quality</option></select>',
     ):
         assert bfl._quality_regular_price(valid), valid
@@ -385,20 +385,39 @@ def _install_bfl_refresh_mocks(
     return active_card
 
 
+@pytest.mark.parametrize("card", [_FLUX31_REGULAR_CARD, _REAL_FLUX31_REGULAR_CARD])
+def test_quality_regular_price_refuses_a_competing_price_anywhere(card: str) -> None:
+    assert bfl._quality_regular_price(card)
+    name = "FLUX 3.1 Image Quality"
+    rival = '<article><h3>{}</h3><dl><div><dt>1K</dt><dd>$0.015/img</dd></div></dl></article>'
+    grid_end = card.index("</dl>")
+    notes = ("1K now $0.015/img until Dec 17", "Half price, limited time", "50% off", "On sale")
+    for page in (
+        *(card[:grid_end] + f"<div><dt>{label}</dt><dd>$0.015/img</dd></div>" + card[grid_end:]
+          for label in ("1<span>K</span>", "1 K", "1k")),
+        *(f"<article>{card[card.index('<h3'):card.index('</dl>')]}</dl><ul><li>{note}</li></ul></article>"
+          for note in notes),
+        *(card + rival.format(title)
+          for title in (f"{name} (50% off)", f"New: {name}", "FLUX 3.1 Image <b>Quality</b> 50% off",
+                        "FLUX 3.1 Image Qual<b>ity</b>", name.upper())),
+        f"<p>{name}: $0.015 this week</p>" + card,
+        f"<p>Rates for {name} apply per image.</p>" + card,
+    ):
+        assert not bfl._quality_regular_price(page), page
+
+
 def test_flux31_refresh_lifecycle_updates_manifest_and_catalog(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     committed = json.loads(bfl.MANIFEST_PATH.read_text(encoding="utf-8"))
     committed_flux31 = next(row for row in committed["models"] if row["id"] == bfl.FLUX31)
-    if committed_flux31.get("routable") is False:
-        assert committed_flux31.get("routable_reason") == bfl.UNQUALIFIED_TARIFF
-    else:
-        assert committed_flux31["routable"] is True
+    # A refresh may commit it held, for any reason, or on sale.
+    if committed_flux31.get("routable") is not False:
         assert committed_flux31["fixed_output_price_microdollars"] == {"1k": 30_000}
         assert "routable_reason" not in committed_flux31
         assert "missing_since" not in committed_flux31
-    assert "pricing_valid_until" not in committed_flux31
+        assert "pricing_valid_until" not in committed_flux31
 
     past = datetime(2026, 12, 16, tzinfo=UTC)
     starting_flux31 = _flux31_row(pricing_valid_until=past.isoformat())

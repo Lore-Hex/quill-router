@@ -32,6 +32,9 @@ _BLOCKED_CLASS_TOKENS = frozenset(
     {"promo", "badge", "discount", "discounted", "sale", "strike", "strikethrough", "hidden", "invisible"}
 )
 _BLOCKED_CLASSES = frozenset({"line-through", "d-none", "sr-only", "invisible"})
+_CARD_NOTE_PRICE = re.compile(
+    r"[\d$%]|\b(?:off|until|sale|promo\w*|discount\w*|free|save|limited|price\w*)\b", re.IGNORECASE
+)
 GRID_MODELS = {"/models/flux-3-image-klein": KLEIN3, "/models/flux-3-image": FLUX3}
 MANIFEST_PATH = (
     Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/bfl.json"
@@ -142,6 +145,10 @@ def _norm_text(raw: str) -> str:
     return " ".join(raw.split())
 
 
+def _squash(raw: str) -> str:
+    return "".join(raw.split()).casefold()
+
+
 def _has_blocked_marker(el: Tag) -> bool:
     if (
         el.name not in _ALLOWED_CARD_TAGS
@@ -183,25 +190,15 @@ def _quality_regular_price(html: str) -> bool:
         ):
             opt.decompose()
 
-    target = _QUALITY_TITLE.casefold()
-    matches: list[Tag] = []
-    for el in reversed(soup.find_all(True)):
-        own = _norm_text(
-            " ".join(
-                t for t in el.find_all(string=True, recursive=False) if type(t) is NavigableString
-            )
-        )
-        if own.casefold() == target or (
-            not any(el is parent for match in matches for parent in match.parents)
-            and _norm_text(el.get_text(" ", strip=True)).casefold() == target
-        ):
-            matches.append(el)
-            if len(matches) > 1:
-                return False
-    if len(matches) != 1:
+    # The page names this model once. A second mention, however it is marked up
+    # or suffixed ("... (50% off)"), could be a competing card.
+    if _squash(soup.get_text()).count(_squash(_QUALITY_TITLE)) != 1:
         return False
-
-    title = matches[0]
+    title = next(
+        (t.parent for t in soup.find_all(string=True) if _norm_text(t) == _QUALITY_TITLE), None
+    )
+    if title is None:
+        return False
     if title.find(True) is not None or _norm_text(title.get_text(" ", strip=True)) != _QUALITY_TITLE:
         return False
     if title.name == "h3":
@@ -281,14 +278,19 @@ def _quality_regular_price(html: str) -> bool:
     ):
         return False
 
-    labels = [_norm_text(dt.get_text(" ", strip=True)) for dt, _ in pairs]
-    if len({label.casefold() for label in labels}) != len(labels):
+    # The description has no numbers or sale terms, so any there may be a price.
+    if len(children) == 3 and _CARD_NOTE_PRICE.search(children[2].get_text(" ")):
+        return False
+    if any(dt.find(True) is not None for dt, _ in pairs):
+        return False
+    labels = [_norm_text(dt.get_text()) for dt, _ in pairs]
+    if len({_squash(label) for label in labels}) != len(labels):
         return False
     k1_pairs = [(dt, dd) for (dt, dd), label in zip(pairs, labels, strict=True) if label == "1K"]
     if len(k1_pairs) != 1:
         return False
-    label_el, cell = k1_pairs[0]
-    if label_el.find(True) is not None or any(el.name != "span" for el in cell.find_all(True)):
+    _, cell = k1_pairs[0]
+    if any(el.name != "span" for el in cell.find_all(True)):
         return False
     if sum("pricing-price" in (el.get("class") or ()) for el in (cell, *cell.find_all("span"))) > 1:
         return False
