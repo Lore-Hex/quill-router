@@ -117,6 +117,10 @@ _NATIVE_HOSTED_MODEL_EXCEPTIONS = frozenset({
 # own BYOK credentials. Crusoe (held October 3) was cleared on October 5 after
 # its replacement key passed paid-path canaries.
 PREPAID_PROVIDER_HOLD_REASONS: dict[str, str] = {
+    # Dec 16: Friendli's public /models still returns 200, but inference
+    # rejects the managed key as expired (HTTP 401, QUILL-ROUTER-NZ/P0).
+    # Lift after rotating the key and verifying managed inference.
+    "friendli": "operator-credential-rejected",
     # November 6: direct API HTTP 429 / code 1102, "Account balance not
     # enough". Joseph requested the managed route stay unavailable. Clear
     # only after funding and a successful paid-path recovery canary.
