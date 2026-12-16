@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -276,6 +275,9 @@ func readGranted(ctx context.Context, txn *spanner.ReadWriteTransaction, req Gra
 		var d Donor
 		if err := row.Columns(&d.Shard, &d.Allocation); err != nil {
 			return err
+		}
+		if d.Shard < 0 || d.Shard >= MaxCreditShards {
+			return errTooManyCreditShards
 		}
 		out.Donors = append(out.Donors, d)
 		return nil
@@ -594,17 +596,17 @@ func (s *Store) CheckWinners(ctx context.Context, workspace string) ([]string, e
 	charged := map[string]*big.Int{}
 	var problems []string
 	err := ro.QueryWithOptions(ctx, spanner.Statement{
-		SQL: `SELECT lease_id, commit_version, pack FROM tr_lease_winners WHERE workspace_id = @w
+		SQL: `SELECT lease_id, commit_version, pack, winner_count FROM tr_lease_winners WHERE workspace_id = @w
 		       ORDER BY lease_id, commit_version`, Params: map[string]any{"w": workspace}},
 		lowPriority("audit")).Do(func(row *spanner.Row) error {
 		var lease string
-		var version int64
+		var version, winnerCount int64
 		var body []byte
-		if err := row.Columns(&lease, &version, &body); err != nil {
+		if err := row.Columns(&lease, &version, &body, &winnerCount); err != nil {
 			return err
 		}
-		var decoded pack
-		if err := json.Unmarshal(body, &decoded); err != nil {
+		winners, err := decodePackStrict(body, winnerCount)
+		if err != nil {
 			return fmt.Errorf("store: pack %d of lease %s: %w", version, lease, err)
 		}
 		if decided[lease] == nil {
@@ -613,7 +615,7 @@ func (s *Store) CheckWinners(ctx context.Context, workspace string) ([]string, e
 		if charged[lease] == nil {
 			charged[lease] = new(big.Int)
 		}
-		for _, w := range decoded.Winners {
+		for _, w := range winners {
 			charged[lease].Add(charged[lease], big.NewInt(w.Charge))
 			if prev, ok := decided[lease][w.AuthorizationID]; ok {
 				problems = append(problems, fmt.Sprintf("lease %s decides authorization %s twice: %s in pack %d and %s in pack %d",
@@ -650,6 +652,44 @@ func (s *Store) CheckWinners(ctx context.Context, workspace string) ([]string, e
 		return nil, err
 	}
 	return problems, nil
+}
+
+// CheckHolds reads every open hold of the workspace's leases, by the first part
+// of tr_lease_hold's primary key, and returns each one that a commit would
+// refuse to write or the auditor could not reap. The second is a hold whose
+// running charge is below 0, one whose reap would have a record id past its
+// column's 64 characters, or one with no snapshot that no hand-off listed: an
+// auditor stores a hold from a heartbeat, with its snapshot, or from a
+// hand-off, listed.
+func (s *Store) CheckHolds(ctx context.Context, workspace string) ([]string, error) {
+	var problems []string
+	err := s.client.Single().QueryWithOptions(ctx, spanner.Statement{
+		SQL: `SELECT lease_id, authorization_id, estimate, ceiling, listed, snapshot_seq, snapshot_hash,
+		             snapshot_usage, running_charge, snapshot_owner_seq, reap_basis
+		        FROM tr_lease_hold WHERE workspace_id = @w ORDER BY lease_id, authorization_id`,
+		Params: map[string]any{"w": workspace}}, lowPriority("audit")).Do(func(row *spanner.Row) error {
+		var lease string
+		var h HoldRow
+		if err := row.Columns(&lease, &h.AuthorizationID, &h.Estimate, &h.Ceiling, &h.Listed, &h.SnapshotSeq,
+			&h.SnapshotHash, &h.SnapshotUsage, &h.RunningCharge, &h.SnapshotOwnerSeq, &h.ReapBasis); err != nil {
+			return err
+		}
+		why := h.problem()
+		switch {
+		case why != "":
+		case h.RunningCharge.Int64 < 0:
+			why = "has a running charge below 0"
+		case len("reap-"+h.AuthorizationID) > 64:
+			why = "has an authorization too long for its reap's record"
+		case !h.Listed && !h.SnapshotOwnerSeq.Valid:
+			why = "has no snapshot, and no hand-off listed it"
+		}
+		if why != "" {
+			problems = append(problems, fmt.Sprintf("lease %s's hold %s %s", lease, h.AuthorizationID, why))
+		}
+		return nil
+	})
+	return problems, err
 }
 
 // saturated is v as an int64, the nearest bound when it does not fit.

@@ -28,6 +28,8 @@ MANIFEST_PATH = (
 EXPECTED_MODELS = ["z-ai/glm-5.2"]
 
 UPSTREAM_ID_MAP = {
+    "dphnai/24b-3.2-rp-k2-final": "venice-uncensored-role-play",
+    "obliteratus/kimi-k3.1-pro-obliterated": "obliteratus-kimi-k3-1-pro",
     "qwen/qwen4-35b-a3b": "qwen-4-35b-a3b",
     "minimax/minimax-m3.1-flash": "minimax-m3-1-flash",
     "z-ai/glm-5.2": "zai-org-glm-5-2",

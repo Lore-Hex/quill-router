@@ -22,7 +22,7 @@ on `main`.
    workspace, and the script is idempotent:
 
    ```bash
-   uv run python scripts/provision_fastpath_p1_workspace.py --email joseph@jperla.com --apply
+   uv run python scripts/provision_fastpath_p1_workspace.py --email operator@example.com --apply
    ```
 
    Tier 1 was P1's; the widening's WS0 reruns it with `--tier 3

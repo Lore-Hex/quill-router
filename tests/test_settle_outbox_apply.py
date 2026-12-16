@@ -1294,6 +1294,19 @@ def test_invalid_settle_body_is_invalid_row(fake_store: tuple[Any, Any]) -> None
     assert _typed_credit(db, ws)["reserved"] == ESTIMATE
 
 
+def test_none_settle_body_is_invalid_row(fake_store: tuple[Any, Any]) -> None:
+    store, db = fake_store
+    ws = "ws_apply_none_body"
+    _seed_credit(store, ws)
+    key = _make_key(store, ws)
+    auth = _typed_authorization(store, workspace_id=ws, key_hash=key.hash)
+
+    assert apply_frozen_settle(replace(_row(auth), settle_body=None)) == ApplyOutcome.INVALID_ROW
+    assert store.get_gateway_authorization(auth.id).settled is False
+    assert _typed_credit(db, ws)["total_usage"] == 0
+    assert _typed_credit(db, ws)["reserved"] == ESTIMATE
+
+
 def test_invalid_row_guards(fake_store: tuple[Any, Any]) -> None:
     store, db = fake_store
     ws = "ws_apply_invalid_guards"

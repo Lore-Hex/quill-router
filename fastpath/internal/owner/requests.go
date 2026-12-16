@@ -226,7 +226,10 @@ func (l *Lease) booksLocked() Books {
 // (docs/design/fast-admission-streams.md section 4.6 item 1): a gateway that
 // relays heartbeats and keeps no deadline of its own, the control plane,
 // asserts by it that its answer was the last one granted; one that lost an
-// answer sends the same sequence again, a replay.
+// answer sends the same sequence again, a replay. Counts and Endpoint, both
+// or neither, are the token counts and the endpoint so far, which a reap at
+// this heartbeat hands on; the owner checks their form, never their values
+// against the usage or the heartbeat before.
 type HeartbeatOf struct {
 	GatewaySeq  int64
 	Hash        []byte
@@ -235,6 +238,8 @@ type HeartbeatOf struct {
 	Echoed      time.Time
 	EchoGranted bool
 	Basis       []byte
+	Counts      *record.Counts
+	Endpoint    string
 }
 
 // Heartbeat validates a stream's heartbeat as today (§4.5), publishes the
@@ -248,8 +253,17 @@ func (l *Lease) Heartbeat(ctx context.Context, auth string, hb HeartbeatOf) (tim
 	// A basis whose encoding alone passes a heartbeat record's size is
 	// refused before the lease's lock, at a cost that does not grow with
 	// it: encoding it under the lock would keep a hand-off waiting. The
-	// record's own size is checked once it is encoded, as before.
+	// record's own size is checked once it is encoded, as before. So are
+	// counts without an endpoint, an endpoint without counts, and either
+	// invalid, a replay's too.
 	if base64.StdEncoding.EncodedLen(len(hb.Basis)) > maxHeartbeat {
+		return time.Time{}, ErrRejected
+	}
+	if hb.Counts != nil {
+		if !hb.Counts.Valid() || !record.ValidEndpoint(hb.Endpoint) {
+			return time.Time{}, ErrRejected
+		}
+	} else if hb.Endpoint != "" {
 		return time.Time{}, ErrRejected
 	}
 	l.mu.Lock()
@@ -327,9 +341,14 @@ func (l *Lease) Heartbeat(ctx context.Context, auth string, hb HeartbeatOf) (tim
 		return time.Time{}, err
 	}
 	reapDeadline := l.o.cfg.StreamReap.reapDeadline(h, now, deadline, l.o.cfg.Grace, l.o.cfg.Skew)
+	var counts *record.Counts
+	var endpoint string
+	if l.o.cfg.RecordFullHeartbeat && hb.Counts != nil {
+		counts, endpoint = hb.Counts.Clone(), hb.Endpoint
+	}
 	r := record.Record{Kind: record.Heartbeat, Auth: auth, Estimate: h.estimate,
 		Snapshot: &record.Snapshot{GatewaySeq: hb.GatewaySeq, Hash: hb.Hash, Usage: usage, Running: hb.Running,
-			Deadline: deadline.UTC()}}
+			Deadline: deadline.UTC(), Counts: counts, Endpoint: endpoint}}
 	if l.o.cfg.RecordReapFloor {
 		r.Snapshot.ReapDeadline = reapDeadline
 	}
@@ -361,6 +380,7 @@ func (l *Lease) Heartbeat(ctx context.Context, auth string, hb HeartbeatOf) (tim
 	h.heartbeat, h.echoed, h.gatewaySeq, h.hash, h.usage, h.running, h.deadline, h.snapSeq, h.sent = true, echoed,
 		hb.GatewaySeq, append([]byte(nil), hb.Hash...), hb.Usage, hb.Running, deadline, s.seq, s
 	h.reapDeadline = reapDeadline
+	h.counts, h.endpoint = counts, endpoint
 	l.mu.Unlock()
 	return l.heartbeatAnswer(ctx, s, deadline, echoed)
 }
@@ -389,11 +409,15 @@ func (l *Lease) heartbeatAnswer(ctx context.Context, s *sent, granted, echoed ti
 
 // Outcome is a terminal's answer: the winner's kind and charge, and whether
 // it is only recorded, its record acknowledged after the owner's cutoff, so
-// the lease's order decides (§4.5).
+// the lease's order decides (§4.5). With Config.RecordFullHeartbeat a reap's
+// also has the record sequence of the heartbeat it charged at, and that
+// heartbeat's counts and endpoint if it had any.
 type Outcome struct {
-	Kind     record.Kind
-	Charge   int64
-	Recorded bool
+	Kind        record.Kind
+	Charge      int64
+	Recorded    bool
+	SnapshotSeq *int64
+	Snapshot    *record.ReapSnapshot
 }
 
 // Settle decides a settle of charge for auth, its full record named by
@@ -419,6 +443,11 @@ func (l *Lease) terminal(ctx context.Context, auth string, kind record.Kind, cha
 	if d := l.decided[auth]; d != nil {
 		s := d.sent
 		out := Outcome{Kind: d.kind, Charge: d.charge}
+		if d.snapSeq != 0 {
+			seq := d.snapSeq
+			out.SnapshotSeq = &seq
+			out.Snapshot = d.snap.Clone()
+		}
 		l.mu.Unlock()
 		return l.terminalAnswer(ctx, s, out)
 	}
@@ -526,7 +555,14 @@ func (l *Lease) decide(auth string, t terminalOf) (*sent, error) {
 		default:
 		}
 	}
-	l.decided[auth] = &decision{kind: t.kind, charge: t.charge, sent: s}
+	d := &decision{kind: t.kind, charge: t.charge, sent: s}
+	if t.kind == record.Reap && l.o.cfg.RecordFullHeartbeat {
+		d.snapSeq = t.snapSeq
+		if h.counts != nil {
+			d.snap = &record.ReapSnapshot{Counts: *h.counts, Endpoint: h.endpoint, Charge: t.charge}
+		}
+	}
+	l.decided[auth] = d
 	return s, nil
 }
 

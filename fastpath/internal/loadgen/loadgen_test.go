@@ -61,7 +61,7 @@ func (f *fakeGateway) Authorize(_ context.Context, a frontdoor.AuthorizeOf) (fro
 }
 
 func (f *fakeGateway) Heartbeat(_ context.Context, hb frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error) {
-	hb.Hash, hb.Basis = slices.Clone(hb.Hash), slices.Clone(hb.Basis)
+	hb.Hash, hb.Basis, hb.Counts = slices.Clone(hb.Hash), slices.Clone(hb.Basis), hb.Counts.Clone()
 	f.mu.Lock()
 	f.heartbeats = append(f.heartbeats, hb)
 	f.called("heartbeat")

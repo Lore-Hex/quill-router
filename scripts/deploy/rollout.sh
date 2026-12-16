@@ -45,6 +45,9 @@ source "${SCRIPT_DIR}/fastpath_lists.sh"
 # Pool (token auction) opt-in mode, Cloud SQL lookup, and workspace allow-list.
 # shellcheck source=scripts/deploy/pool_settings.sh
 source "${SCRIPT_DIR}/pool_settings.sh"
+# Read-only pre-lock check shared with deploy-production.yml (admit-cloud).
+# shellcheck source=scripts/deploy/rollout_preflight.sh
+source "${SCRIPT_DIR}/rollout_preflight.sh"
 
 # Every deploy leaves the service at this ingress in each region it touches:
 # the deploy call below carries it. Ingress is a setting of the service, not
@@ -78,6 +81,23 @@ if [ "$POOL_DEPLOY_MODE" != "off" ]; then
   pool_resolve_selling_list || exit 1
   pool_resolve_database || exit 1
 fi
+
+# Read the metadata inventory once, before the deploy mutex, so a missing
+# required deploy-address secret stops the release with nothing reserved and
+# probing every optional name below avoids per-secret `secrets describe` ERROR
+# audit events. The inventory contains names only, never secret values. Failure
+# to list is fatal so an IAM or API outage cannot silently strip bindings.
+OPTIONAL_SECRET_NAMES=""
+if ! OPTIONAL_SECRET_NAMES="$(gc secrets list --format='value(name)')"; then
+  log "cannot list optional secret inventory"
+  exit 1
+fi
+
+# Reuse OPTIONAL_SECRET_NAMES so the inventory is listed once while verifying
+# each required deploy-address secret has an ENABLED latest version and the
+# primary revision read will succeed before acquiring the deploy mutex. The
+# authoritative primary read under the lock below remains unchanged.
+run_rollout_preflight "$OPTIONAL_SECRET_NAMES" 1 || exit 1
 
 WARM_PROBE_TAG="staged-probe"
 WARM_PROBE_REGIONS=()
@@ -144,6 +164,11 @@ SECRET_ENVS=(
   "TR_STRIPE_SECRET_KEY=trustedrouter-stripe-secret-key:latest"
   "TR_STRIPE_WEBHOOK_SECRET=trustedrouter-stripe-webhook-secret:latest"
   "TR_INTERNAL_GATEWAY_TOKEN=trustedrouter-internal-gateway-token:latest"
+  # Operator and inbox addresses from infra/deploy_address_secrets.tf; versions
+  # are added by hand, and presence is checked before the mutex above.
+  "TR_OPERATOR_IDENTITIES=trustedrouter-operator-identities:latest"
+  "TR_RETIREMENT_NOTICES_PREVIEW_EMAIL=trustedrouter-retirement-notices-preview-email:latest"
+  "TR_PARTNER_INQUIRY_EMAIL=trustedrouter-partner-inquiry-email:latest"
   # Async settle purpose key, design runbook step 2: the Ed25519 PEM is a Secret
   # Manager version mounted as a FILE at this path, never an environment value.
   # Mandatory on purpose: a missing secret must fail the deploy loudly instead of
@@ -226,17 +251,7 @@ case "$EDGE_POLICY_PUBLISH_ENABLED" in
     ;;
 esac
 
-# Read the metadata inventory once. Probing every optional name with
-# `secrets describe` records an ERROR audit event for each expected missing
-# secret, which obscures real Secret Manager failures and inflates logging
-# volume. The inventory contains names only, never secret values. Failure to
-# list is fatal so an IAM or API outage cannot silently strip bindings.
-OPTIONAL_SECRET_NAMES=""
-if ! OPTIONAL_SECRET_NAMES="$(gc secrets list --format='value(name)')"; then
-  log "cannot list optional secret inventory"
-  exit 1
-fi
-
+# Uses OPTIONAL_SECRET_NAMES read once before the deploy mutex above.
 add_secret_env_if_exists() {
   local env_name="$1"
   local secret_name="$2"
@@ -543,7 +558,6 @@ ENV_VARS=(
   "TR_WALLET_SIGNUP_ENABLED=${WALLET_SIGNUP_ENABLED}"
   "TR_WORKSPACE_ORIGIN_PEER_CHECKS_ENABLED=true"
   "TR_WORKSPACE_ORIGIN_CONTROLS_ENABLED=true"
-  "TR_OPERATOR_IDENTITIES=${TR_OPERATOR_IDENTITIES:-joseph@jperla.com}"
   "TR_ALLOW_DEPLOYED_COMBINED_SURFACE=${ALLOW_DEPLOYED_COMBINED_SURFACE}"
   # The legacy backend does not yet receive a trusted, edge-overwritten client
   # identity. The #714 process-local limiter would collapse all Internet users
@@ -677,7 +691,6 @@ ENV_VARS=(
   # Customer delivery starts in preview: one operator email per UTC day when
   # an announced retirement affects workspaces. Switch to send after review.
   "TR_RETIREMENT_NOTICES_MODE=preview"
-  "TR_RETIREMENT_NOTICES_PREVIEW_EMAIL=joseph@jperla.com"
   "TR_SUPPORT_EMAIL=help@trustedrouter.com"
   # Adyen ships dark. Activating checkout is an intentional one-line release
   # after the merchant, HMAC webhook, and test-payment canary are green.
@@ -700,9 +713,6 @@ ENV_VARS=(
   # leaves Link enabled unless overridden at deploy time.
   "TR_STRIPE_NO_LINK_PAYMENT_METHOD_CONFIGURATION=${TR_STRIPE_NO_LINK_PAYMENT_METHOD_CONFIGURATION:-}"
   "TR_STRIPE_NO_LINK_TEST_PERCENT=${TR_STRIPE_NO_LINK_TEST_PERCENT:-0}"
-  # /trustedos partner-inquiry form leads. Plain env (an address, not a
-  # secret); without it the handler falls back to the enterprise inbox.
-  "TR_PARTNER_INQUIRY_EMAIL=joseph@jperla.com"
   # Axiom log shipping. Token comes from Secret Manager via the
   # add_secret_env_if_exists block above; dataset name is plain config.
   # Empty AXIOM_API_TOKEN at runtime → handler is not registered (graceful no-op).
@@ -899,6 +909,10 @@ ENV_VARS=(
   # node runs bd4398c21 (#2410), which reads the member and contains PR 3,
   # and the serving control plane release contains #2337.
   "TR_FASTPATH_STREAM_CEILING=true"
+  # A leased stream's heartbeat sends its token counts and endpoint. Off until
+  # every node runs the release that keeps them and gives them back with a
+  # reap: the one before it drops them, and any older one refuses the heartbeat.
+  "TR_FASTPATH_HEARTBEAT_FIELDS=false"
   # Arms the authorize-time billing-pause gate (trust_eligibility
   # .billing_paused_tx) on both the typed and legacy paths. The name predates
   # the spend-lease pilot's removal (2026-09); Settings keeps it False so only
@@ -1283,7 +1297,14 @@ deploy_one_region() {
   # internal_surface.sh and set_new_signups.sh carry this same policy.
   # --ingress: this call is what keeps each region at TR_CLOUD_RUN_INGRESS (see
   # the check near the top); the rollout reads it back once the deploys return.
-  if gc_router_revision run deploy "$SERVICE" \
+  local -a deploy_prefix=()
+  if [ "$POOL_DEPLOY_MODE" = "off" ]; then
+    # When Pool is armed, keep raw output until pool_redact_text runs on the
+    # whole region log below so exact Pool settings match before addresses are
+    # masked.
+    deploy_prefix=(redact_addresses --)
+  fi
+  if ${deploy_prefix[@]+"${deploy_prefix[@]}"} gc_router_revision run deploy "$SERVICE" \
       --region "$target" \
       --image "$IMAGE" \
       --allow-unauthenticated \
@@ -1370,14 +1391,13 @@ for idx in "${!TARGETS[@]}"; do
   if ! wait "$pid"; then
     deploy_failed=1
     log "deploy log for failed region ${fanout_region}:"
-    if [ "$POOL_DEPLOY_MODE" = "off" ]; then
-      tail -20 "${REGION_LOGS[$idx]}" >&2 || true
+    if [ "$POOL_DEPLOY_MODE" != "off" ]; then
+      # gcloud's error text can repeat a --set-env-vars argument: replace
+      # Pool's database settings in the whole log before its last lines are
+      # shown.
+      { pool_redact_text "$(cat "${REGION_LOGS[$idx]}" 2>/dev/null || true)" "$SET_ENV_VARS"; echo; } | tail -20 | redact_addresses >&2 || true
     else
-      # This deploy carried Pool's database settings, and gcloud's error
-      # text can repeat an argument: replace them in the whole log before
-      # its last lines are shown.
-      { pool_redact_text "$(cat "${REGION_LOGS[$idx]}" 2>/dev/null || true)" "$SET_ENV_VARS"; echo; } |
-        tail -20 >&2 || true
+      tail -20 "${REGION_LOGS[$idx]}" 2>/dev/null | redact_addresses >&2 || true
     fi
   fi
 done
@@ -1504,7 +1524,7 @@ if [ "${TR_DEPLOY_NO_TRAFFIC:-0}" != "1" ]; then
       exit 1
     fi
     log "routing ${traffic_region} traffic to newest Ready revision ${latest_rev}"
-    gc run services update-traffic "$SERVICE" \
+    redact_addresses --stderr gc run services update-traffic "$SERVICE" \
       --region="$traffic_region" \
       --to-revisions="${latest_rev}=100" \
       --quiet >/dev/null
@@ -1515,7 +1535,7 @@ log "Cloud Run URLs:"
 for url_region in "${TARGETS[@]}"; do
   url="$(gc run services describe "$SERVICE" --region "$url_region" --format='value(status.url)' 2>/dev/null || true)"
   if [ -n "$url" ]; then
-    printf '  %-28s %s\n' "$url_region" "$url"
+    printf '  %-28s %s\n' "$url_region" "$url" | redact_addresses || true
   fi
 done
 

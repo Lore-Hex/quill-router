@@ -161,7 +161,7 @@ def test_the_alert_policy_matches_the_lines_the_nodes_write() -> None:
 def test_every_alert_kind_has_a_policy_and_a_runbook_entry() -> None:
     alerts = _read("fastpath", "internal", "auditor", "alerts.go")
     kinds = re.findall(r'^\tAlert\w+:\s+"(\w+)",$', alerts, re.M)
-    assert len(kinds) == len(re.findall(r"^\tAlert\w+\s+= ", alerts, re.M)) == 14
+    assert len(kinds) == len(re.findall(r"^\tAlert\w+\s+= ", alerts, re.M)) == 18
     assert 'return "other"' in alerts
     # The edge's decide shadow and decide path raise their own kinds through
     # the service's alert line (writeAlertOf): a const line each, or a line
@@ -493,3 +493,183 @@ def test_the_record_topics_31_days_and_its_two_pages_match_the_calendar() -> Non
     assert _archive_retentions(fastpath)["records"][1] == thirty_one_days
     assert _threshold(_resource(tf, "google_monitoring_alert_policy", "fastpath_record_lag_one_hour")) == one_hour
     assert _threshold(_resource(tf, "google_monitoring_alert_policy", "fastpath_record_lag_seven_days")) == seven_days
+
+
+_COMMIT_BUDGET_ALERT_KINDS = (
+    "commit_too_large",
+    "commit_mutation_underestimate",
+    "lease_quarantined",
+    "commit_failures_repeated",
+)
+
+
+def _markdown_section(doc: str, heading: str) -> str:
+    """One Markdown section from its heading through the next heading of same or higher level."""
+    level = len(heading) - len(heading.lstrip("#"))
+    heading_re = re.compile(rf"^#{{1,{level}}} ")
+    lines = doc.splitlines(keepends=True)
+    target = heading + "\n"
+    start = next(i for i, line in enumerate(lines) if line == target or (i == len(lines) - 1 and line == heading))
+    in_fence = False
+    for i in range(start + 1, len(lines)):
+        stripped = lines[i].lstrip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if not in_fence and heading_re.match(lines[i]):
+            return "".join(lines[start:i])
+    return "".join(lines[start:])
+
+
+def _auditor_summary_format() -> str:
+    """Tally.Line's format string as Go spells it, its literals joined."""
+    tally = _read("fastpath", "internal", "auditor", "tally.go")
+    start = tally.index("func (t Tally) Line() string {")
+    end = tally.index("t.WindowEnd.UTC()", start)
+    fmt = "".join(re.findall(r'"([^"]*)"', tally[start:end]))
+    assert fmt.startswith("fastpath auditor: window_end=%s "), fmt
+    return fmt
+
+
+def test_the_commit_budget_alerts_are_notifying_and_documented() -> None:
+    """The four commit-budget alert kinds are registered in auditor/alerts.go,
+    covered by the notifying ERROR condition_matched_log policy, and documented
+    with operator triage steps in docs/runbooks/fastpath-alerts.md."""
+    alerts = _read("fastpath", "internal", "auditor", "alerts.go")
+    alert_kinds = set(re.findall(r'^\tAlert\w+:\s+"(\w+)",$', alerts, re.M))
+    assert set(_COMMIT_BUDGET_ALERT_KINDS) <= alert_kinds
+
+    policies = _tf(POLICIES)
+    listed = re.search(r"fastpath_alert_kinds = toset\(\[(.*?)\]\)", policies, re.S)
+    unnotified = re.search(r"fastpath_alert_kinds_unnotified = toset\(\[(.*?)\]\)", policies, re.S)
+    assert listed and unnotified
+    listed_kinds = set(re.findall(r'"(\w+)"', listed.group(1)))
+    unnotified_kinds = set(re.findall(r'"(\w+)"', unnotified.group(1)))
+    assert set(_COMMIT_BUDGET_ALERT_KINDS) <= listed_kinds
+    assert not (set(_COMMIT_BUDGET_ALERT_KINDS) & unnotified_kinds)
+
+    policy = _resource(policies, "google_monitoring_alert_policy", "fastpath_alert")
+    assert "for_each = local.fastpath_alert_kinds" in policy
+    assert "condition_matched_log {" in policy
+
+    runbook = _read("docs", "runbooks", "fastpath-alerts.md")
+    for kind in _COMMIT_BUDGET_ALERT_KINDS:
+        row = re.search(rf"^\| `{kind}` \| (.+)$", runbook, re.M)
+        assert row, kind
+        cells = [cell.strip() for cell in row.group(0).strip().strip("|").split("|")]
+        assert len(cells) == 3 and all(cells), (kind, cells)
+
+    tally = _read("fastpath", "internal", "auditor", "tally.go")
+    (periods,) = re.findall(r"^const SustainedCommitFailurePeriods = (\d+)$", tally, re.M)
+    assert int(periods) == 3
+
+    section = _markdown_section(
+        runbook, "## Commit budgets, quarantine and repeated commit failures"
+    )
+    for token in (
+        "FORCE_INDEX=tr_lease_by_id",
+        "--priority=low",
+        "fastpathctl",
+        "pack_cell_limit",
+        "SIGUSR1",
+        "systemctl restart fastpath",
+        "/owner/ping",
+        "failure_classes",
+        "DeadlineExceeded",
+        "SustainedCommitFailurePeriods",
+        "pending_count",
+        "oldest_delivery_age_ms",
+    ):
+        assert token in section, token
+
+
+def test_the_auditor_summary_line_and_canary_filters_match_the_go_code() -> None:
+    """The 34-field auditor summary line and the one-node canary gate queries
+    stay pinned to the Go emitters and Terraform alert definitions."""
+    fmt = _auditor_summary_format()
+    pairs = fmt.removeprefix("fastpath auditor: ").split(" ")
+    assert len(pairs) == 34, len(pairs)
+    fields: list[str] = []
+    for pair in pairs:
+        name, verb = pair.split("=", 1)
+        fields.append(name)
+        expected_verb = "%s" if name in {"window_end", "failure_classes"} else "%d"
+        assert verb == expected_verb, (name, verb)
+    assert len(set(fields)) == 34
+
+    alerts_runbook = _read("docs", "runbooks", "fastpath-alerts.md")
+    summary_section = _markdown_section(alerts_runbook, "### The auditor's minute summary line")
+    assert fmt in summary_section
+    for field in fields:
+        assert f"`{field}`" in summary_section, field
+
+    service = _read("fastpath", "internal", "service", "service.go")
+    assert "const auditorTallyGrace = 20 * time.Second" in service
+    assert "func auditorTallyLine(t auditor.Tally) string { return t.Line() }" in service
+    assert "func(line string) { log.Print(line) }" in service
+
+    store_commit = _read("fastpath", "internal", "store", "commit.go")
+    store_root = _read("fastpath", "internal", "store", "store.go")
+    assert 'TransactionTag: tag("commit-v2")' in store_commit
+    assert 'return "fastpath-" + operation' in store_root
+
+    runtime = _read("fastpath", "internal", "auditor", "runtime.go")
+    deadline = _read("fastpath", "internal", "auditor", "deadline.go")
+    policies = _tf(POLICIES)
+
+    deploy = _read("docs", "runbooks", "fastpath-deploy.md")
+    canary = _markdown_section(deploy, "## One-node canary gate for auditor commit budgets")
+    for predicate, source, needle in (
+        ('jsonPayload.MESSAGE:"fastpath auditor: window_end="', fmt, "fastpath auditor: window_end="),
+        (
+            "labels.fastpath_alert:*",
+            policies,
+            '"labels.fastpath_alert=\\"${each.key}\\""',
+        ),
+        (
+            'jsonPayload.MESSAGE:"auditor: a round of commits took "',
+            runtime,
+            '"auditor: a round of commits took %v (%d commits; slow past %v)"',
+        ),
+        (
+            'jsonPayload.MESSAGE:"auditor: spanner commit failed:"',
+            deadline,
+            '"auditor: spanner %s%s failed: %s"',
+        ),
+        ('jsonPayload.MESSAGE:"has been under way "', runtime, " has been under way "),
+        (
+            'jsonPayload.MESSAGE:"service: the process had not stopped"',
+            service,
+            '"service: the process had not stopped ',
+        ),
+    ):
+        assert predicate in canary, predicate
+        assert needle in source, (predicate, needle)
+    assert 'call2(s.bound, ctx, "commit", "",' in deadline
+
+    for required in (
+        "SPANNER_SYS.TXN_STATS_TOP_10MINUTE",
+        "transaction_tag = 'fastpath-commit-v2'",
+        "LIMIT 50",
+        "--limit=200",
+        "PROC_START_UTC",
+        "PROC_PID",
+        "START_UTC",
+        "END_UTC",
+        "CUTOFF_UTC",
+        "FREEZE_UTC",
+        "DECISION_UTC",
+        "COLLECT_UTC",
+        "in_flight == 0",
+        "boot_id",
+        "audit_fault",
+        "fault_usage",
+        "gap",
+        "shape_charged_accounting",
+        "shape_return_heavy",
+        "shape_manifest_100",
+        '"not observed"',
+        "6cca24c2e",
+        "never induce",
+    ):
+        assert required.lower() in canary.lower(), required

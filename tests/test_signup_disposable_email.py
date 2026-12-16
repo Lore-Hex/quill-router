@@ -82,8 +82,8 @@ def test_vendored_list_loads_and_carries_local_additions() -> None:
     ("someone@example.com", False),
     ("someone@notqtymail.com", False),
     # The 2026-12 verification-probe campaign's throwaway domains.
-    ("probe1796328406@burnermail.io", True),
-    ("probe1796330289@mailtemp.net", True),
+    ("probe@burnermail.io", True),
+    ("probe@mailtemp.net", True),
     ("name1234@hiihuu.malam.or.id", True),
     ("x@edu.tmail.unduhin.my.id", True),
     ("x@voltmail.anti-spam.technology", True),

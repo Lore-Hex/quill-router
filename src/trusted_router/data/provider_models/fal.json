@@ -550,11 +550,92 @@
       "routable": true,
       "input_token_price_per_m": 0,
       "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "FLUX.1 Kontext Max on fal",
+      "title": "fal-ai/flux-pro/kontext/max/text-to-image",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "black-forest-labs/flux-1-kontext-max",
+      "upstream_id": "fal-ai/flux-pro/kontext/max/text-to-image",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 80000
+      },
+      "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=fal-ai/flux-pro/kontext/max/text-to-image",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "FLUX.1 Kontext Pro on fal",
+      "title": "fal-ai/flux-pro/kontext/text-to-image",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "black-forest-labs/flux-1-kontext-pro",
+      "upstream_id": "fal-ai/flux-pro/kontext/text-to-image",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 40000
+      },
+      "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=fal-ai/flux-pro/kontext/text-to-image",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "FLUX 1.1 Pro on fal",
+      "title": "fal-ai/flux-pro/v1.1",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "status": 1,
+      "id": "black-forest-labs/flux-1.1-pro",
+      "upstream_id": "fal-ai/flux-pro/v1.1",
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 40000
+      },
+      "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=fal-ai/flux-pro/v1.1",
+      "routable": true,
+      "input_token_price_per_m": 0,
+      "output_token_price_per_m": 0
     }
   ],
   "source": "https://api.fal.ai/v1/models",
   "pricing_source": "https://api.fal.ai/v1/models/pricing?endpoint_id=fal-ai%2Fflux%2Fschnell",
-  "generated_at": "2026-12-15T18:22:42Z",
+  "generated_at": "2026-12-16T15:08:31Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 20
+  "model_count": 23
 }

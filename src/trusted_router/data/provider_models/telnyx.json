@@ -2,9 +2,9 @@
   "_about": "Provider-native Telnyx inference routes, context windows, capabilities, and reconciled account-billable prices refreshed hourly from Telnyx-owned sources.",
   "provider": "telnyx",
   "source": "https://api.telnyx.com/v2/ai/openai/models",
-  "generated_at": "2026-12-15T16:51:57Z",
+  "generated_at": "2026-12-16T15:08:31Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 21,
+  "model_count": 22,
   "models": [
     {
       "display_name": "gemma-2b-it",
@@ -704,6 +704,37 @@
       ],
       "input_token_price_per_m": 2000000,
       "output_token_price_per_m": 10000000,
+      "cached_input_token_price_per_m": 200000
+    },
+    {
+      "display_name": "DeepSeek-V4.1-Flash-1214",
+      "title": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash-1214",
+      "upstream_id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "provider_service_tiers": [
+        "default"
+      ],
+      "pricing_source": "https://api.telnyx.com/v2/ai/openai/models",
+      "license": "mit",
+      "context_length": 1048576,
+      "max_output_tokens": 64000,
+      "provider_regions": [
+        "USA"
+      ],
+      "input_token_price_per_m": 200000,
+      "output_token_price_per_m": 200000,
       "cached_input_token_price_per_m": 200000
     }
   ]

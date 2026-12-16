@@ -71,8 +71,13 @@ preflight_routed_services() {
   read_regions
   local target service_json
   for target in "${REGIONS[@]}"; do
+    local describe_status=0
     service_json="$(gc run services describe "$INTERNAL_SERVICE" \
-      --region "$target" --format=json)" || return 1
+      --region "$target" --format=json 2>/dev/null)" || describe_status=$?
+    if [ "$describe_status" -ne 0 ]; then
+      echo "ERROR: cannot read service ${INTERNAL_SERVICE} in ${target} (exit ${describe_status})" >&2
+      return 1
+    fi
     if ! python3 -c '
 import json
 import sys

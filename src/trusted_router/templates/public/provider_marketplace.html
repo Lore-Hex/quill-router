@@ -1,7 +1,9 @@
 {% extends "public/_base.html" %}
 
-{% macro provider_contact(label, application=true, button=false) -%}
-<a{% if button %} class="btn primary"{% endif %} href="/support#support-inquiry" data-provider-contact="{{ 'application' if application else 'email' }}">{{ label }}</a>
+{# Provider operations is reached through the support form, so no mailbox is
+   published on the page or in this repository. #}
+{% macro provider_contact(label, button=false) -%}
+<a{% if button %} class="btn primary"{% endif %} href="/support?category=provider#support-inquiry" data-provider-contact>{{ label }}</a>
 {%- endmacro %}
 
 {% block hero %}
@@ -13,7 +15,7 @@
     <div class="page-header-title">{{ page_header_icon(header_url) }}<h1><span class="title-full">{{ provider_title }}</span></h1></div>
     <p class="lead"><span class="lead-full">Every new provider needs at least one model served with confidential compute that TrustedRouter can independently verify end to end. Not set up yet? <a href="#confidential-onboarding">We can help you get there.</a></span><span class="lead-short">{{ page_header_short_line(header_url) }}</span></p>
     <div class="hero-actions provider-hero-actions">
-      {{ provider_contact("Email provider operations", button=true) }}
+      {{ provider_contact("Contact provider operations", button=true) }}
       <a class="btn" href="#after-approval">Already approved?</a>
     </div>
     <p class="hero-free-note">Already a provider? <a href="/provider">Provider sign in</a></p>
@@ -23,7 +25,7 @@
 
 {% block body %}
 <section class="public-proof-strip" aria-label="Provider onboarding flow">
-  <div><strong>1. Apply</strong><span>Send your <a href="#integration-contract">company profile</a> and <a href="#provider-check-heading">test report</a>. No credentials.</span></div>
+  <div><strong>1. Apply</strong><span>Contact us, then reply to our email with your <a href="#integration-contract">company profile</a> and <a href="#provider-check-heading">test report</a>. No credentials.</span></div>
   <div><strong>2. Meet us</strong><span>Walk us through your service and the confidential endpoint you want to list.</span></div>
   <div><strong>3. Share a key</strong><span>Send a restricted API key through the <a href="#credential-handoff">secure channel</a> we arrange.</span></div>
   <div><strong>4. Get approval</strong><span>Wait for written approval from Provider Operations before starting your integration.</span></div>
@@ -74,7 +76,7 @@ Receipt verification result:</code></pre>
     <h2 id="confidential-onboarding-heading">Start with one verifiable confidential model.</h2>
     <p>Choose the exact model, endpoint and release you want us to verify. Other models may be listed without this designation. A chip name, ordinary HTTPS, or a zero-retention promise alone is not proof of confidential inference.</p>
     <h3>Need help setting up confidential compute?</h3>
-    <p><a href="/support#support-inquiry">Talk to provider operations</a> before you apply. Tell us which model you serve, your host CPU and GPUs, and where inference runs. We can work with you to choose a supported configuration, set up attestation, and test your first endpoint together. No keys or customer data, please.</p>
+    <p>{{ provider_contact("Talk to provider operations") }} before you apply. Tell us which model you serve, your host CPU and GPUs, and where inference runs. We can work with you to choose a supported configuration, set up attestation, and test your first endpoint together. No keys or customer data, please.</p>
     <p>Examples of capable hardware include H200 on supported Intel TDX hosts (protected PCIe for multi-GPU Hopper), Blackwell B200 and HGX B300. See <a href="https://docs.nvidia.com/confidential-computing/containers/v1.1.0/supported-platforms">NVIDIA's supported configurations</a>. <a href="https://www.nvidia.com/en-us/data-center/solutions/confidential-computing/">Vera Rubin NVL72</a> supports rack-scale confidential computing with Vera CPUs and Rubin GPUs. In each case we verify the deployed workload and its actual devices and connections, not the product family.</p>
   </div>
   <div class="marketing-copy">
@@ -128,7 +130,7 @@ Confidential compute: not claimed</code></pre>
   <div class="marketing-copy">
     <span class="eyebrow">Marketplace application</span>
     <h2>Tell us who operates the service.</h2>
-    <p>{{ provider_contact("Email provider operations", application=false) }} from your company domain. The application must identify the legal entity, responsible contacts, privacy terms, and service being offered.</p>
+    <p>{{ provider_contact("Contact provider operations") }} from your company email address with your company name, website and the models you serve. We reply by email; send the full application below, with your provider-checker report attached, as a reply to that email. The application must identify the legal entity, responsible contacts, privacy terms, and service being offered.</p>
     <p>Complete every section below. Use <strong>Unknown</strong>, <strong>Not applicable</strong>, or <strong>Available under NDA</strong> with an explanation instead of leaving blanks. Identify which claims apply to all routes and which apply only to named models, tiers, regions, or accounts. Date your answers and link to supporting evidence.</p>
     <ul class="check-list">
       <li><strong>Service and supply chain.</strong> Describe the tasks and modalities you serve, whether you operate the inference hardware or resell another service, and every downstream inference operator.</li>
@@ -415,8 +417,8 @@ curl --fail --silent --show-error \
       <li><code>usage.prompt_tokens</code>, <code>usage.completion_tokens</code>, and <code>usage.total_tokens</code> are integers</li>
       <li>The response <code>model</code> identifies the model that actually ran</li>
     </ul>
-    <p class="small-copy">If your API cannot implement this contract, email the same address with the incompatibility. Do not invent a second format.</p>
-    <p class="small-copy">Contract v1 covers chat-capable models. Include embeddings, image generation, audio, or other APIs in the email and we will map them separately.</p>
+    <p class="small-copy">If your API cannot implement this contract, describe the incompatibility in your application. Do not invent a second format.</p>
+    <p class="small-copy">Contract v1 covers chat-capable models. Include embeddings, image generation, audio, or other APIs in your application and we will map them separately.</p>
   </div>
 </section>
 
@@ -481,12 +483,8 @@ curl --fail --silent --show-error \
 <section class="panel">
   <div class="panel-head"><h2>Ready to connect?</h2></div>
   <div class="panel-body">
-    <p>Send your company and integration profile, without credentials, to {{ provider_contact("our provider operations team") }} to arrange a meeting. Already approved? <a href="#after-approval">Start your pull request.</a></p>
+    <p>{{ provider_contact("Contact our provider operations team") }} with your company name, website and the models you serve. We reply by email; send your company and integration profile, without credentials, in reply, and we will arrange a meeting. Already approved? <a href="#after-approval">Start your pull request.</a></p>
     {{ provider_contact("Apply to the marketplace", button=true) }}
   </div>
 </section>
-{% endblock %}
-
-{% block body_scripts %}
-  <script defer src="/static/provider-marketplace-contact.js?v={{ static_version|default('local') }}"></script>
 {% endblock %}

@@ -1394,14 +1394,46 @@
       "context_length": 1048576,
       "routable": false,
       "routable_reason": "provider-canary-failed",
-      "input_token_price_per_m": 900000,
-      "output_token_price_per_m": 2700000,
-      "cached_input_token_price_per_m": 75000
+      "input_token_price_per_m": 765000,
+      "output_token_price_per_m": 2295000,
+      "cached_input_token_price_per_m": 64000
+    },
+    {
+      "display_name": "DeepSeek V4.1 Flash 1214 Abliterated",
+      "title": "boundless/deepseek-v4.1-flash-1214-abliterated",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "boundless/deepseek-v4.1-flash-1214-abliterated",
+      "upstream_id": "boundless/deepseek-v4.1-flash-1214-abliterated",
+      "supported_features": [
+        "chat",
+        "completion",
+        "streaming",
+        "prompt_caching",
+        "reasoning",
+        "tools"
+      ],
+      "context_length": 1048576,
+      "routable": false,
+      "routable_reason": "provider-canary-failed",
+      "input_token_price_per_m": 160000,
+      "output_token_price_per_m": 480000,
+      "cached_input_token_price_per_m": 12000
     }
   ],
   "source": "https://api.inference.boundless.network/v1/models",
   "pricing_source": "https://inference.boundless.network/models",
-  "generated_at": "2026-12-15T16:51:57Z",
+  "generated_at": "2026-12-16T15:08:31Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 46
+  "model_count": 47
 }

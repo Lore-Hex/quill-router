@@ -666,6 +666,18 @@ func TestAuditHoldsTheRowsToTheIdentity(t *testing.T) {
 		!strings.Contains(problems[3].(string), "retained packs charge 40, and its rows book 50 (30 on the donors and 20 past them)") {
 		t.Fatalf("a booking apart from its winner's charge: exit %d, %v %v", code, got, err)
 	}
+	// A hold whose snapshot does not decode is told beside them.
+	if _, err := shared.Apply(ctx, []*spanner.Mutation{spanner.InsertMap("tr_lease_hold", map[string]any{
+		"workspace_id": ws, "lease_id": ref.LeaseID, "authorization_id": "a-hold", "estimate": int64(10),
+		"deadline": time.Now(), "snapshot_seq": int64(1), "running_charge": int64(5), "snapshot_owner_seq": int64(1),
+		"snapshot_usage": []byte("u")})}); err != nil {
+		t.Fatal(err)
+	}
+	code, got, err = audit("-funded", "100")
+	problems, _ = got["problems"].([]any)
+	if code != 3 || err != nil || len(problems) != 5 || !strings.Contains(problems[4].(string), "a-hold") {
+		t.Fatalf("a hold that does not decode: exit %d, %v %v", code, got, err)
+	}
 }
 
 // TestAuditHoldsEachShardAndSumsExactly: usage booked to the wrong shard

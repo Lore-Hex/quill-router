@@ -61,6 +61,7 @@ Through December 31, 2026 (until January 1, 2027, 00:00 PT / 08:00 UTC), `transc
                 {"model_name": native, "type": "automatic-speech-recognition",
                  "pricing": {"type": "input_length", "cents_per_input_sec": cents}}
                 for native, cents in (("Qwen/Qwen3-ASR-0.6B", 0.000333), ("Qwen/Qwen3-ASR-1.7B", 0.00075),
+                                      ("mistralai/Voxtral-Small-24B-2507", 0.005),
                                       ("nvidia/Nemotron-3.5-ASR-Streaming-Multilingual-0.6b", 0.000333),
                                       ("nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B", 0.00333333))
             ])

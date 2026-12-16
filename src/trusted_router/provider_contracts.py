@@ -117,6 +117,10 @@ _NATIVE_HOSTED_MODEL_EXCEPTIONS = frozenset({
 # own BYOK credentials. Crusoe (held October 3) was cleared on October 5 after
 # its replacement key passed paid-path canaries.
 PREPAID_PROVIDER_HOLD_REASONS: dict[str, str] = {
+    # Dec 16: Friendli's public /models still returns 200, but inference
+    # rejects the managed key as expired (HTTP 401, QUILL-ROUTER-NZ/P0).
+    # Lift after rotating the key and verifying managed inference.
+    "friendli": "operator-credential-rejected",
     # November 6: direct API HTTP 429 / code 1102, "Account balance not
     # enough". Joseph requested the managed route stay unavailable. Clear
     # only after funding and a successful paid-path recovery canary.
@@ -256,7 +260,8 @@ INPUT_ONLY_PROVIDER_MODELS = frozenset(
     # Input-only refers to pricing: Toolcall still reports generated tokens.
     for task in ("compress", "summarize", "extract", "classify", "toolcall")
 )
-INPUT_ONLY_PROVIDER_MODELS |= {("cloudflare-workers-ai", "cloudflare/clairic")}
+CLOUDFLARE_CLAIRIC_MODELS = frozenset({"cloudflare/clairic", "cloudflare/clairic-flash"})
+INPUT_ONLY_PROVIDER_MODELS |= {("cloudflare-workers-ai", mid) for mid in CLOUDFLARE_CLAIRIC_MODELS}
 EXACT_GLOBAL_SETTLEMENT_PROVIDER_MODELS |= INPUT_ONLY_PROVIDER_MODELS
 # Chat routes that answer only their own task input, never a free-form prompt.
 # The route probes send them the catalog's documented example input, and the
@@ -315,6 +320,9 @@ BASETEN_SYSTEMONE_MODEL_IDS: frozenset[str] = frozenset({
 BASETEN_SYSTEMONE_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
 DREX_MAX_V2 = "nace-ai/drex-max-v2"
 DREX_DECISIONS = frozenset({"nace-ai/drex-max", "nace-ai/drex-max-finance", DREX_MAX_V2})
+NEMOTRON_DECISION = "nvidia/nemotron-3.5-decision-8b"
+NEMOTRON_DECISION_NATIVE = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"
+DEEPINFRA_DECISIONS = {**{mid: mid for mid in DREX_DECISIONS}, NEMOTRON_DECISION: NEMOTRON_DECISION_NATIVE}
 SOLAR_DECISIONS = frozenset({"upstage/solar-decide", "upstage/solar-decide-flash"})
 KEV_DECISION = "jaredpalmer/kev-4b"
 KEV_NATIVE = "Kev-4B"
@@ -329,6 +337,7 @@ SYSTEM_ONE_ROUTES = {
     "cloudflare/clef-2": ("cloudflare-workers-ai", "@cf/cloudflare/clef-2"),
     "fireworks/rune": ("fireworks", "accounts/fireworks/models/rune"),
     "microsoft/microsoft-decision-1.1": ("azure", "tr-decision-1-1"),
+    **{mid: ("deepinfra", native) for mid, native in DEEPINFRA_DECISIONS.items()},
     **{mid: ("upstage", mid.removeprefix("upstage/")) for mid in SOLAR_DECISIONS},
     KEV_DECISION: ("siliconflow", KEV_NATIVE),
 }
@@ -338,9 +347,12 @@ DEEPINFRA_TTS_NATIVE = {
     "canopylabs/orpheus-3b-0.1-ft": "canopylabs/orpheus-3b-0.1-ft",
     "sesame/csm-1b": "sesame/csm-1b",
     "resembleai/chatterbox-turbo": "ResembleAI/chatterbox-turbo",
+    "resembleai/chatterbox-multilingual": "ResembleAI/chatterbox-multilingual",
     "inworld-ai/realtime-tts-2": "inworld-ai/realtime-tts-2",
 }
+DEEPINFRA_VOXTRAL_NATIVE = "mistralai/Voxtral-Small-24B-2507"
 DEEPINFRA_ADDITIONAL_AUDIO = frozenset({
+    DEEPINFRA_VOXTRAL_NATIVE.lower(),
     *DEEPINFRA_TTS_NATIVE, "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b",
 })
 
@@ -387,7 +399,15 @@ FAL_SQUARE_IMAGES = {
     "ideogram/ideogram-v4-fast": ("ideogram/v4/fast", "Ideogram V4 Fast", "1.5", 10_500),
     "ideogram/ideogram-v4-instant": ("ideogram/v4/instant", "Ideogram V4 Instant", "1.5", 7_500),
     "tongyi-mai/z-image-turbo-tiling": ("fal-ai/z-image/turbo/tiling", "Z-Image Turbo Tiling", "1", 20_000),
+    "black-forest-labs/flux-1.1-pro": ("fal-ai/flux-pro/v1.1", "FLUX 1.1 Pro", "1", 40_000),
+    "black-forest-labs/flux-1-kontext-pro": ("fal-ai/flux-pro/kontext/text-to-image", "FLUX.1 Kontext Pro", "1", 40_000),
+    "black-forest-labs/flux-1-kontext-max": ("fal-ai/flux-pro/kontext/max/text-to-image", "FLUX.1 Kontext Max", "1", 80_000),
 }
+FAL_KONTEXT_IMAGES = frozenset({
+    "black-forest-labs/flux-1-kontext-pro",
+    "black-forest-labs/flux-1-kontext-max",
+})
+FAL_JPEG_IMAGES = FAL_KONTEXT_IMAGES | {"black-forest-labs/flux-1.1-pro"}
 DEEPINFRA_RERANK_ADDITIONS = {
     "qwen/qwen3-reranker-4b": "Qwen/Qwen3-Reranker-4B",
     "nvidia/nemotron-3.5-rerank-8b-bf16": "nvidia/Nemotron-3.5-Rerank-8B-BF16",
@@ -464,8 +484,6 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
        for mid in GEMINI_1K_IMAGES},
     **{("fireworks", mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for mid in FIREWORKS_NATIVE_PROTOCOLS},
-    **{("deepinfra", mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-       for mid in DREX_DECISIONS},
     **{(provider, mid): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for mid, (provider, _) in SYSTEM_ONE_ROUTES.items()},
     ("grok", "x-ai/grok-imagine-image-2.0"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
@@ -493,7 +511,7 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     ("phala", PHALA_QWEN_EMBED): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     # Publish only after the normal QCP #968 rollout completes on these fleets.
     ("scaledown", "scaledown/toolcall"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
-    ("cloudflare-workers-ai", "cloudflare/clairic"): CLAIRIC_GATEWAY_REGIONS,
+    **{("cloudflare-workers-ai", mid): CLAIRIC_GATEWAY_REGIONS for mid in CLOUDFLARE_CLAIRIC_MODELS},
     ("regolo", "cloudflare/clef-flash"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     ("google-ai-studio", "google/gemini-decision-1"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     **{("baseten", model_id): BASETEN_SYSTEMONE_GATEWAY_REGIONS for model_id in BASETEN_SYSTEMONE_MODEL_IDS},

@@ -5,6 +5,10 @@ import (
 	"fmt"
 )
 
+// errCommitMoney marks a per-lease money operation rejected by applyMoney or
+// returned. Call sites wrap it in LocalError.
+var errCommitMoney = errors.New("store: invalid commit money")
+
 // errMoneyRange refuses a commit whose money would pass int64's range. No
 // lease's real figures come near it, and a sum that wrapped would read as
 // credit (§4.7), so the whole commit is refused instead.
@@ -56,6 +60,16 @@ func Checkpoint(seq, ret, openSum int64) MoneyOp {
 	return MoneyOp{Check: true, Seq: seq, Amount: ret, OpenSum: openSum}
 }
 
+// ClassifyMoneyOp classifies a money operation for the commit-size estimator,
+// applyMoney, and the auditor's incremental counters so they cannot drift.
+// Check takes precedence over Book even on an unvalidated struct;
+// CommitRequest.validate rejects ops with both flags set.
+func ClassifyMoneyOp(op MoneyOp) (isReturn, isBooking bool) {
+	isReturn = (op.Check || !op.Book) && op.Amount > 0
+	isBooking = !op.Check && op.Book && (op.Charge > 0 || op.ShortfallTotal > 0)
+	return isReturn, isBooking
+}
+
 // donorMoney is a donor's allocation and what is booked against it.
 type donorMoney struct {
 	Shard      int64
@@ -88,14 +102,16 @@ type creditRelease struct {
 
 // moneyEffect is what a commit's money records do: the lease after, each
 // credit shard's change, the returns to release, in order, each fault, the
-// part of a booking beyond the allocation, and the sequence number of the
-// first checkpoint whose audit failed, or 0.
+// part of a booking beyond the allocation, the sequence number of the first
+// checkpoint whose audit failed, or 0, and how many operations actually
+// emitted at least one credit release.
 type moneyEffect struct {
-	After      leaseMoney
-	Shards     map[int64]shardMoney
-	Releases   []creditRelease
-	Faults     []int64
-	AuditFault int64
+	After           leaseMoney
+	Shards          map[int64]shardMoney
+	Releases        []creditRelease
+	Faults          []int64
+	AuditFault      int64
+	ExecutedReturns int
 }
 
 // applyMoney runs a commit's money records against the lease as the commit
@@ -118,7 +134,7 @@ type moneyEffect struct {
 //     the lease counts.
 func applyMoney(before leaseMoney, ops []MoneyOp) (moneyEffect, error) {
 	if len(before.Donors) == 0 {
-		return moneyEffect{}, errors.New("store: a lease has at least one donor")
+		return moneyEffect{}, LocalError{Err: fmt.Errorf("%w: a lease has at least one donor", errCommitMoney)}
 	}
 	m := before
 	m.Donors = append([]donorMoney(nil), before.Donors...)
@@ -127,7 +143,13 @@ func applyMoney(before leaseMoney, ops []MoneyOp) (moneyEffect, error) {
 	var err error
 	add := func(to *int64, v int64) {
 		if err == nil {
-			*to, err = plus(*to, v)
+			var sum int64
+			sum, err = plus(*to, v)
+			if err != nil {
+				err = LocalError{Err: err}
+				return
+			}
+			*to = sum
 		}
 	}
 	addShard := func(shard, reserved, usage int64) {
@@ -142,17 +164,22 @@ func applyMoney(before leaseMoney, ops []MoneyOp) (moneyEffect, error) {
 		}
 	}
 	for _, op := range ops {
+		isReturn, isBooking := ClassifyMoneyOp(op)
 		if op.Check {
 			if op.Amount < 0 || op.OpenSum < 0 || op.Seq < 1 {
-				return moneyEffect{}, fmt.Errorf("store: checkpoint %d returning %d with %d open", op.Seq, op.Amount,
-					op.OpenSum)
+				return moneyEffect{}, LocalError{Err: fmt.Errorf("%w: checkpoint %d returning %d with %d open",
+					errCommitMoney, op.Seq, op.Amount, op.OpenSum)}
 			}
 			if op.Amount > m.Allocation-m.Consumed {
 				fault(op.Seq)
-			} else if op.Amount > 0 {
+			} else if isReturn {
+				beforeReleases := len(eff.Releases)
 				m, eff, err = returned(m, eff, op.Amount)
 				if err != nil {
 					return moneyEffect{}, err
+				}
+				if len(eff.Releases) > beforeReleases {
+					eff.ExecutedReturns++
 				}
 			}
 			if m.Allocation-m.Consumed < op.OpenSum {
@@ -162,8 +189,12 @@ func applyMoney(before leaseMoney, ops []MoneyOp) (moneyEffect, error) {
 		}
 		if !op.Book {
 			if op.Amount < 0 {
-				return moneyEffect{}, fmt.Errorf("store: a return of %d", op.Amount)
+				return moneyEffect{}, LocalError{Err: fmt.Errorf("%w: a return of %d", errCommitMoney, op.Amount)}
 			}
+			if !isReturn {
+				continue
+			}
+			beforeReleases := len(eff.Releases)
 			left := op.Amount
 			for i := len(m.Donors) - 1; i >= 0 && left > 0; i-- {
 				z := min(m.Donors[i].Allocation-m.Donors[i].Consumed, left)
@@ -180,12 +211,20 @@ func applyMoney(before leaseMoney, ops []MoneyOp) (moneyEffect, error) {
 				return moneyEffect{}, err
 			}
 			if left > 0 {
-				return moneyEffect{}, fmt.Errorf("store: a return of %d is %d more than the lease holds", op.Amount, left)
+				return moneyEffect{}, LocalError{Err: fmt.Errorf("%w: a return of %d is %d more than the lease holds",
+					errCommitMoney, op.Amount, left)}
+			}
+			if len(eff.Releases) > beforeReleases {
+				eff.ExecutedReturns++
 			}
 			continue
 		}
 		if op.Charge < 0 || op.ShortfallTotal < 0 {
-			return moneyEffect{}, fmt.Errorf("store: a booking of %d with a shortfall total of %d", op.Charge, op.ShortfallTotal)
+			return moneyEffect{}, LocalError{Err: fmt.Errorf("%w: a booking of %d with a shortfall total of %d",
+				errCommitMoney, op.Charge, op.ShortfallTotal)}
+		}
+		if !isBooking {
+			continue
 		}
 		if rise := op.ShortfallTotal - m.ShortfallTotal; rise > 0 {
 			m.ShortfallTotal = op.ShortfallTotal
@@ -230,14 +269,15 @@ func returned(m leaseMoney, eff moneyEffect, amount int64) (leaseMoney, moneyEff
 		m.Allocation -= z
 		r, err := plus(m.Returned, z)
 		if err != nil {
-			return m, eff, err
+			return m, eff, LocalError{Err: err}
 		}
 		m.Returned = r
 		eff.Releases = append(eff.Releases, creditRelease{m.Donors[i].Shard, z})
 		left -= z
 	}
 	if left > 0 {
-		return m, eff, fmt.Errorf("store: a return of %d is %d more than the lease's donors hold", amount, left)
+		return m, eff, LocalError{Err: fmt.Errorf("%w: a return of %d is %d more than the lease's donors hold",
+			errCommitMoney, amount, left)}
 	}
 	return m, eff, nil
 }

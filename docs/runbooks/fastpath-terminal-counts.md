@@ -216,6 +216,7 @@ the initial internal gateway credential check (`gateway.py`).
 | `refused.owner.<reason>` | the row took it and the lease's owner refused it (`stale_seq`, `already_terminal`, `out_of_cohort`, or `other`; 409) |
 | `not_taken.disabled` | heartbeats are off: a 503 before the row is read |
 | `not_taken.bad_started_at` | the heartbeat's start time is no time: a 400 after the row and boot-auth checks |
+| `not_taken.bad_usage` | a leased heartbeat has a count, or input plus output, above `2^63 - 1`, which the lease's owner could not keep: a 400 after the row and boot-auth checks |
 
 Not counted (in no line): requests rejected by `GatewayHeartbeatRequest`
 body validation (400), requests that fail the initial internal gateway

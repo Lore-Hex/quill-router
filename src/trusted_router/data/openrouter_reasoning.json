@@ -1185,7 +1185,7 @@
       ],
       "default_effort": "max"
     },
-    "meta/muse-ember-1.1:free": {
+    "meta/muse-ember-1.1": {
       "mandatory": true,
       "default_enabled": false,
       "supported_efforts": [
@@ -2661,6 +2661,12 @@
       "default_effort": "xhigh"
     },
     "qwen/qwen3.8-flash": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [],
+      "default_effort": null
+    },
+    "qwen/qwen3.8-flash-next": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [],

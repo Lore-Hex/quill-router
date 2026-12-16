@@ -599,11 +599,11 @@ func TestDirectStartsNothingPastTheWait(t *testing.T) {
 	}
 }
 
-// TestDirectCopiesWhatItHandsTheOwner: a heartbeat's hash and basis and a
-// terminal's digest that the caller reuses once Direct has given up on the
+// TestDirectCopiesWhatItHandsTheOwner: a heartbeat's hash, basis and counts and
+// a terminal's digest that the caller reuses once Direct has given up on the
 // owner reach the owner's records as the call stated them.
 func TestDirectCopiesWhatItHandsTheOwner(t *testing.T) {
-	f := newLocal(t)
+	f := newLocalWith(t, func(c *owner.Config) { c.RecordFullHeartbeat = true })
 	d := Direct{"node-a": f.local}
 	_, e := f.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 40, Stream: true, Boot: []byte("boot")})
 	last := func(kind record.Kind) record.Record {
@@ -623,25 +623,27 @@ func TestDirectCopiesWhatItHandsTheOwner(t *testing.T) {
 	}
 	call := func(f func(context.Context) error) {
 		t.Helper()
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 		defer cancel()
 		if err := f(ctx); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("a call held past its wait: %v", err)
 		}
 	}
 
-	h, basis := hash("h1"), []byte("terms")
+	h, basis, counts := hash("h1"), []byte("terms"), sampleCounts()
 	release := f.clock.hold()
 	call(func(ctx context.Context) error {
 		_, err := d.Heartbeat(ctx, "node-a", OwnerHeartbeat{Lease: e.Lease, Auth: e.Auth, GatewaySeq: 1, Hash: h,
-			Usage: 1, Running: 1, Basis: basis})
+			Usage: 1, Running: 1, Basis: basis, Counts: &counts, Endpoint: "ep-1"})
 		return err
 	})
 	copy(h, bytes.Repeat([]byte("x"), len(h)))
 	copy(basis, "XXXXX")
+	counts.InputTokens++
 	release()
-	if r := last(record.Heartbeat); !bytes.Equal(r.Snapshot.Hash, hash("h1")) || string(r.Basis) != "terms" {
-		t.Fatalf("the heartbeat's record: hash %x, basis %q", r.Snapshot.Hash, r.Basis)
+	if r := last(record.Heartbeat); !bytes.Equal(r.Snapshot.Hash, hash("h1")) || string(r.Basis) != "terms" ||
+		r.Snapshot.Counts == nil || *r.Snapshot.Counts != sampleCounts() {
+		t.Fatalf("the heartbeat's record: hash %x, basis %q, counts %v", r.Snapshot.Hash, r.Basis, r.Snapshot.Counts)
 	}
 
 	digest := hash("full")

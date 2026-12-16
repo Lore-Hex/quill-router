@@ -5,9 +5,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
@@ -145,6 +148,14 @@ type Config struct {
 	deadline, stall, slowRound time.Duration
 	logf                       func(format string, args ...any)
 	calls                      *inFlight
+	maxPackBytes               int
+	maxPackCellBytes           int
+	maxCommitBytes             int
+	maxCommitMutations         int
+	afterCommit                func()
+	beforeRecover              func()
+	onRecoverSpawn             func()
+	onLeaseLockWait            func(caller, leaseID string)
 }
 
 // CommitStall is how long one Store call of the auditor may be under way,
@@ -164,10 +175,12 @@ type Config struct {
 // The watchdog reads the age of each call under way, wherever it was made
 // (processCalls), not the length of a round or of a handler's work: a round
 // of many batches, or a drain of many reaps, each call under its deadline,
-// is long and healthy. Every call is bounded by StoreDeadline (15 s), a
-// quarter of this, so only a call that does not heed its context reaches
-// it, as on 2026-10-26, when one commit sat 37 minutes in a read no
-// deadline reached.
+// is long and healthy. Every call's child context is bounded by StoreDeadline
+// (15 s), and on a read-write transaction-body failure the client also runs a
+// synchronous Rollback RPC with its own 30 s timeout on a background context
+// (up to about 45 s total, still under CommitStall), so only a call that does
+// not heed its context or hangs past that reaches it, as on 2026-10-26, when
+// one commit sat 37 minutes in a read no deadline reached.
 const CommitStall = 60 * time.Second
 
 // SlowCommitRound is how long a round of commits may take before it is
@@ -211,6 +224,21 @@ type Runtime struct {
 	retireLast  time.Time
 	retireTold  map[string]bool
 	retireTotal RetireCounts
+
+	// Retained unacknowledged delivery volume across all leases, read without
+	// locking per-lease mutexes.
+	pendingCount atomic.Int64
+	pendingBytes atomic.Int64
+
+	// tallyMu is strictly a leaf lock guarding per-minute commit accounting:
+	// never acquire rt.mu, h.mu, or rt.hmu, and never call Store, Alert,
+	// Delivery, or log while holding it.
+	tallyMu        sync.Mutex
+	buckets        map[time.Time]*Tally
+	lastEmittedEnd time.Time
+	lateTotal      int64
+	inFlight       int64
+	failStreak     int
 }
 
 // held is a lease at the runtime: its member, and the records handled since
@@ -233,17 +261,35 @@ type held struct {
 	// the read before; endSince is when the member saw the drain's end
 	// condition hold, from when a tick may close the lease.
 	cursor, endSince time.Time
-	// overdueTold is set once the member has told of the drain overdue.
-	overdueTold bool
+	// overdueTold is set once the member has told of the drain overdue, and
+	// badRowTold once it has told of a drain-log row it cannot apply.
+	overdueTold, badRowTold bool
+
+	applied                int
+	paused                 bool
+	drainPaused            bool
+	capacityPaused         atomic.Bool
+	oversizeTold           bool
+	quarantined            bool
+	cellBlocked            bool
+	cellBlockedTold        bool
+	oldestReceivedUnixNano atomic.Int64
+}
+
+func (h *held) setPaused(owner, drain bool) {
+	h.paused = owner
+	h.drainPaused = drain
+	h.capacityPaused.Store(owner || drain)
 }
 
 // handled is a record handled, with its delivery. A bad one no member can
 // read or apply: it is never applied, so if it was an owner record, the
 // one after it is a gap.
 type handled struct {
-	d   Delivery
-	r   record.Record
-	bad bool
+	d          Delivery
+	r          record.Record
+	bad        bool
+	receivedAt time.Time
 }
 
 // New is a runtime with its configuration.
@@ -265,9 +311,21 @@ func New(cfg Config) (*Runtime, error) {
 	cfg.deadline = cmp.Or(cfg.deadline, StoreDeadline)
 	cfg.stall = cmp.Or(cfg.stall, CommitStall)
 	cfg.slowRound = cmp.Or(cfg.slowRound, SlowCommitRound)
+	cfg.maxPackBytes = cmp.Or(cfg.maxPackBytes, store.MaxPackBytes)
+	cfg.maxPackCellBytes = cmp.Or(cfg.maxPackCellBytes, store.MaxPackCellBytes)
+	cfg.maxCommitBytes = cmp.Or(cfg.maxCommitBytes, store.MaxCommitBytes)
+	cfg.maxCommitMutations = cmp.Or(cfg.maxCommitMutations, store.MaxCommitMutations)
+	if cfg.maxPackBytes < 0 || cfg.maxPackBytes > store.MaxPackBytes ||
+		cfg.maxPackCellBytes < 0 || cfg.maxPackCellBytes > store.MaxPackCellBytes ||
+		cfg.maxPackBytes > cfg.maxPackCellBytes ||
+		cfg.maxCommitBytes < 0 || cfg.maxCommitBytes > store.MaxCommitBytes ||
+		cfg.maxCommitMutations < 0 || cfg.maxCommitMutations > store.MaxCommitMutations {
+		return nil, errors.New("auditor: invalid commit budget bounds")
+	}
 	j, calls := newJournal(cfg.logf), cmp.Or(cfg.calls, processCalls)
 	cfg.Store = boundStore{s: cfg.Store, bound: bound{d: cfg.deadline, j: j, calls: calls}}
-	rt := &Runtime{cfg: cfg, leases: map[string]*held{}, calls: calls, journal: j, retireTold: map[string]bool{}}
+	rt := &Runtime{cfg: cfg, leases: map[string]*held{}, calls: calls, journal: j,
+		retireTold: map[string]bool{}, buckets: map[time.Time]*Tally{}}
 	rt.idle = sync.NewCond(&rt.hmu)
 	return rt, nil
 }
@@ -277,10 +335,11 @@ func New(cfg Config) (*Runtime, error) {
 // only once each has ended, though src returned first: what it has not
 // acknowledged then, src delivers again.
 //
-// A round of commits that runs past CommitStall fails the member: Run ends
+// watch fails the member when a single Store call (including any synchronous
+// rollback) runs past CommitStall, not when a multi-batch round does: Run ends
 // ctx, at which src asks again for every record it holds, and returns
-// ErrCommitStalled once src has returned, or after releaseWait if it has
-// not, without waiting for the round or for the handlers it holds up. The
+// ErrCommitStalled once src has returned, or after releaseWait if it has not,
+// without waiting for the stalled call or for the handlers it holds up. The
 // process then exits, which nothing wedged in it can stop.
 func (rt *Runtime) Run(ctx context.Context, src Source) error {
 	ctx, cancel := context.WithCancel(ctx)
@@ -356,9 +415,12 @@ func (rt *Runtime) Run(ctx context.Context, src Source) error {
 
 // round is one round of commits, timed: a slow one is logged.
 func (rt *Runtime) round(ctx context.Context) {
-	began := time.Now()
+	began := rt.cfg.Clock()
 	commits := rt.commitAll(ctx)
-	if took := time.Since(began); took > rt.cfg.slowRound {
+	now := rt.cfg.Clock()
+	took := now.Sub(began)
+	rt.recordRound(minuteEnd(now), max(0, took.Milliseconds()))
+	if took > rt.cfg.slowRound {
 		rt.journal.printf("slow round", "auditor: a round of commits took %v (%d commits; slow past %v)",
 			took.Round(time.Millisecond), commits, rt.cfg.slowRound)
 	}
@@ -412,21 +474,35 @@ func (rt *Runtime) exit() {
 // handle takes a lease's next record: it is applied to the lease's member,
 // read first if the runtime has none, and kept until a commit lands.
 func (rt *Runtime) handle(ctx context.Context, d Delivery) {
+	receivedAt := rt.cfg.Clock()
 	h := rt.held(d.Lease())
-	h.mu.Lock()
+	if rt.cfg.onLeaseLockWait == nil {
+		h.mu.Lock()
+	} else if !h.mu.TryLock() {
+		rt.cfg.onLeaseLockWait("handle", h.id)
+		h.mu.Lock()
+	}
 	defer h.mu.Unlock()
 	if h.done {
 		d.Ack()
 		return
 	}
 	r, err := record.Decode(d.Data())
-	x := &handled{d: d, r: r, bad: err != nil}
+	x := &handled{d: d, r: r, bad: err != nil, receivedAt: receivedAt}
 	if x.bad {
 		rt.cfg.Alert(h.id, AlertUnreadableRecord)
 	}
 	h.pending = append(h.pending, x)
-	rt.replay(ctx, h, len(h.pending)-1)
-	if !x.bad && x.r.Kind == record.Tick && h.lease != nil && !h.done {
+	rt.pendingCount.Add(1)
+	rt.pendingBytes.Add(int64(len(d.Data())))
+	if len(h.pending) == 1 {
+		h.oldestReceivedUnixNano.Store(receivedAt.UnixNano())
+	}
+	if h.paused {
+		return
+	}
+	rt.replay(ctx, h, h.applied)
+	if !h.paused && !x.bad && x.r.Kind == record.Tick && h.lease != nil && !h.done {
 		rt.drain(ctx, h, x.r.TickAt)
 	}
 }
@@ -466,18 +542,28 @@ func (rt *Runtime) replay(ctx context.Context, h *held, from int) {
 			out, ok := rt.apply(ctx, h, x)
 			if !ok {
 				if !h.done {
-					h.lease = nil
+					rt.dropLease(h)
 				}
+				return
+			}
+			if out == Full {
+				h.applied = i
+				h.setPaused(true, h.drainPaused)
 				return
 			}
 			if out == Gap {
 				gap = i
+				h.applied = i
 			}
 		}
-		if gap < 0 || rt.stopAtGap(ctx, h, gap) {
+		if gap < 0 {
+			h.applied = len(h.pending)
 			return
 		}
-		h.lease = nil
+		if rt.stopAtGap(ctx, h, gap) {
+			return
+		}
+		rt.dropLease(h)
 		if !rt.wait(ctx) {
 			return
 		}
@@ -490,6 +576,9 @@ func (rt *Runtime) apply(ctx context.Context, h *held, x *handled) (Outcome, boo
 	for {
 		out, err := h.lease.Apply(x.r, x.d.Published())
 		switch {
+		case errors.Is(err, ErrWinnerTooLarge):
+			rt.markCellBlocked(h)
+			return Full, true
 		case err != nil:
 			x.bad = true
 			rt.cfg.Alert(h.id, AlertUnappliableRecord)
@@ -548,11 +637,27 @@ func (rt *Runtime) load(ctx context.Context, h *held) bool {
 			rt.finish(h)
 			return false
 		case err == nil:
-			if h.lease, err = Load(h.ref, loaded, rt.cfg.Skew); err == nil {
+			var l *Lease
+			if l, err = Load(h.ref, loaded, rt.cfg.Skew); err == nil {
+				if err = l.setMaxPackBytes(rt.cfg.maxPackBytes); err == nil {
+					err = l.setMaxPackCellBytes(rt.cfg.maxPackCellBytes)
+				}
+				if err == nil {
+					err = l.setMaxCommitBytes(rt.cfg.maxCommitBytes)
+				}
+				if err == nil {
+					err = l.setMaxCommitMutations(rt.cfg.maxCommitMutations)
+				}
+			}
+			if err == nil {
+				h.lease = l
 				// A member read again reads the drain log from the first
 				// row, and sees the end afresh: what the one dropped
 				// applied of it was never committed.
 				h.cursor, h.endSince = time.Time{}, time.Time{}
+				h.applied = 0
+				h.cellBlocked = false
+				h.setPaused(false, false)
 				rt.told(h, loaded.Lease)
 				return true
 			}
@@ -599,6 +704,9 @@ func (rt *Runtime) drain(ctx context.Context, h *held, at time.Time) {
 	if !l.sStored {
 		return
 	}
+	if h.drainPaused {
+		return
+	}
 	if !l.winnersLoaded {
 		lease, _, err := rt.cfg.Store.ReadLease(ctx, h.ref)
 		if err != nil {
@@ -615,6 +723,23 @@ func (rt *Runtime) drain(ctx context.Context, h *held, at time.Time) {
 	}
 	for _, row := range rows {
 		if err := l.ApplyRow(row); err != nil {
+			switch {
+			case errors.Is(err, ErrWinnerTooLarge):
+				rt.markCellBlocked(h)
+				h.setPaused(h.paused, true)
+			case errors.Is(err, ErrPackFull):
+				h.setPaused(h.paused, true)
+			default:
+				// The rows before it stay applied. None after it is, so the
+				// first terminal of an authorization still wins, once the row
+				// or its hold is put right. Told once a lease, not through the
+				// journal's limit, which would drop a second lease's line.
+				if !h.badRowTold {
+					h.badRowTold = true
+					rt.journal.logf("auditor: the drain of lease %s stops at a row it cannot apply: %v", h.id, err)
+					rt.cfg.Alert(h.id, AlertUnappliableRecord)
+				}
+			}
 			return
 		}
 	}
@@ -634,19 +759,21 @@ func (rt *Runtime) drain(ctx context.Context, h *held, at time.Time) {
 // 1: the hold's latest snapshot and the basis its first heartbeat brought,
 // from which the request records are written if the reap wins.
 type reapRecord struct {
-	V          int       `json:"v"`
-	Lease      string    `json:"lease"`
-	Auth       string    `json:"a"`
-	Estimate   int64     `json:"est"`
-	Ceiling    int64     `json:"ceil,omitempty"`
-	Charge     int64     `json:"charge"`
-	At         time.Time `json:"at"`
-	GatewaySeq int64     `json:"gseq,omitempty"`
-	Hash       []byte    `json:"hash,omitempty"`
-	Usage      []byte    `json:"usage,omitempty"`
-	OwnerSeq   int64     `json:"snap,omitempty"`
-	Basis      []byte    `json:"basis,omitempty"`
-	Boot       []byte    `json:"boot,omitempty"`
+	V          int            `json:"v"`
+	Lease      string         `json:"lease"`
+	Auth       string         `json:"a"`
+	Estimate   int64          `json:"est"`
+	Ceiling    int64          `json:"ceil,omitempty"`
+	Charge     int64          `json:"charge"`
+	At         time.Time      `json:"at"`
+	GatewaySeq int64          `json:"gseq,omitempty"`
+	Hash       []byte         `json:"hash,omitempty"`
+	Usage      []byte         `json:"usage,omitempty"`
+	OwnerSeq   int64          `json:"snap,omitempty"`
+	Basis      []byte         `json:"basis,omitempty"`
+	Boot       []byte         `json:"boot,omitempty"`
+	Counts     *record.Counts `json:"counts,omitempty"`
+	Endpoint   string         `json:"endpoint,omitempty"`
 }
 
 // reapMoney is a reap row's money fields.
@@ -668,6 +795,15 @@ type reapMoney struct {
 // member applies as the hold's winner at a later tick unless a terminal was
 // there first. It reports false if the member was dropped to be read again.
 func (rt *Runtime) reap(ctx context.Context, h *held, hold store.HoldRow, at time.Time) bool {
+	if !snapshotIsWhole(hold) || (!hold.SnapshotOwnerSeq.Valid && !hold.Listed) {
+		rt.journal.printf("reap invalid hold", "auditor: refusing reap of lease %s: the hold has part of a snapshot, or none and is not listed", h.id)
+		return true
+	}
+	usage, counts, endpoint, err := record.DecodeHoldUsage(hold.SnapshotUsage)
+	if err != nil {
+		rt.journal.printf("reap invalid usage", "auditor: omitting undecodable snapshot usage on reap of lease %s", h.id)
+		usage, counts, endpoint = nil, nil, ""
+	}
 	bound, ceiling := hold.Estimate, int64(0)
 	if hold.Ceiling.Valid {
 		bound, ceiling = hold.Ceiling.Int64, hold.Ceiling.Int64
@@ -678,9 +814,10 @@ func (rt *Runtime) reap(ctx context.Context, h *held, hold store.HoldRow, at tim
 	}
 	full := encoded(reapRecord{V: 1, Lease: h.ref.LeaseID, Auth: hold.AuthorizationID, Estimate: hold.Estimate,
 		Ceiling: ceiling, Charge: charge, At: at, GatewaySeq: hold.SnapshotSeq.Int64, Hash: hold.SnapshotHash,
-		Usage: hold.SnapshotUsage, OwnerSeq: hold.SnapshotOwnerSeq.Int64, Basis: hold.ReapBasis, Boot: hold.Boot})
+		Usage: usage, OwnerSeq: hold.SnapshotOwnerSeq.Int64, Basis: hold.ReapBasis, Boot: hold.Boot,
+		Counts: counts, Endpoint: endpoint})
 	wctx, cancel := context.WithTimeout(ctx, rt.cfg.Wait)
-	_, err := rt.cfg.Records.Publish(hold.AuthorizationID, settlelog.FullRecord, full).Wait(wctx)
+	_, err = rt.cfg.Records.Publish(hold.AuthorizationID, settlelog.FullRecord, full).Wait(wctx)
 	cancel()
 	if err != nil {
 		return true
@@ -691,7 +828,7 @@ func (rt *Runtime) reap(ctx context.Context, h *held, hold store.HoldRow, at tim
 		Estimate: hold.Estimate, Ceiling: ceiling, SnapshotOwnerSeq: hold.SnapshotOwnerSeq.Int64, Digest: digest[:],
 		Money: encoded(reapMoney{Charge: charge, Estimate: hold.Estimate, Ceiling: ceiling})})
 	if err == nil && (refused == store.RefusedVersion || refused == store.RefusedGap) {
-		h.lease = nil
+		rt.dropLease(h)
 		return false
 	}
 	return true
@@ -729,7 +866,7 @@ func (rt *Runtime) closeAt(ctx context.Context, h *held, at time.Time) {
 		// Its outcome unknown, or another member wrote the lease or
 		// closed it: the member is read again, by the next round of
 		// commits, and a lease found closed is done.
-		h.lease = nil
+		rt.dropLease(h)
 	}
 }
 
@@ -747,6 +884,255 @@ func (rt *Runtime) told(h *held, l store.Lease) {
 	}
 }
 
+func (rt *Runtime) dropLease(h *held) {
+	h.lease = nil
+	h.applied = 0
+	h.cellBlocked = false
+	h.setPaused(false, false)
+}
+
+func (rt *Runtime) quarantine(h *held, code string) {
+	if !h.quarantined {
+		h.quarantined = true
+		rt.cfg.Alert(fmt.Sprintf("lease=%s code=%s", h.id, code), AlertLeaseQuarantined)
+	}
+}
+
+func (rt *Runtime) markCellBlocked(h *held) {
+	h.cellBlocked = true
+	h.quarantined = true
+	if !h.cellBlockedTold {
+		h.cellBlockedTold = true
+		rt.cfg.Alert(fmt.Sprintf("lease=%s code=pack_cell_limit", h.id), AlertLeaseQuarantined)
+	}
+}
+
+func (rt *Runtime) alertOversize(h *held) {
+	if !h.oversizeTold {
+		h.oversizeTold = true
+		rt.cfg.Alert(h.id, AlertCommitTooLarge)
+	}
+}
+
+func (rt *Runtime) commitSucceeded(h *held, got store.CommitResult, n int) {
+	h.oversizeTold = false
+	if !h.cellBlocked {
+		h.setPaused(false, false)
+		h.quarantined = false
+		h.cellBlockedTold = false
+	}
+	rt.landed(h, got, n)
+}
+
+func isCommitRefusal(r store.Refusal) bool {
+	switch r {
+	case store.RefusedVersion, store.RefusedClosed, store.RefusedGap, store.RefusedBoundary:
+		return true
+	default:
+		return false
+	}
+}
+
+type commitOutcome struct {
+	skipped   bool
+	err       error
+	committed int
+	refused   int
+	malformed int
+}
+
+// runCommit is the single entry point for Store.Commit (primary batches, solo
+// fallbacks, and stopAtGap). Every call increments inFlight before checking
+// ctx.Err and publishes one finished attemptRecord while decrementing inFlight
+// atomically under tallyMu.
+func (rt *Runtime) runCommit(ctx context.Context, batch []*held, reqs []store.CommitRequest,
+	ackCount func(*held) int) commitOutcome {
+	rt.beginAttempt()
+	if ctx.Err() != nil {
+		rt.recordAttempt(minuteEnd(rt.cfg.Clock()), attemptRecord{attempts: 1, skipped: 1})
+		return commitOutcome{skipped: true, err: ctx.Err()}
+	}
+	var (
+		statMu     sync.Mutex
+		stat       store.CommitStat
+		statsCalls int64
+	)
+	sctx := store.WithCommitStatSink(ctx, func(st store.CommitStat) {
+		statMu.Lock()
+		if statsCalls == 0 {
+			stat = st
+		}
+		statsCalls++
+		statMu.Unlock()
+	})
+	began := rt.cfg.Clock()
+	results, commitTs, err := rt.cfg.Store.Commit(sctx, reqs)
+	elapsedMs := max(0, rt.cfg.Clock().Sub(began).Milliseconds())
+	if rt.cfg.afterCommit != nil {
+		rt.cfg.afterCommit()
+	}
+	if err != nil {
+		rt.recordAttempt(minuteEnd(rt.cfg.Clock()), attemptRecord{
+			attempts:     1,
+			failures:     1,
+			failureClass: errorClass(err),
+			nonLocal:     ctx.Err() == nil && !isRequestLocalCommitErr(err),
+			batchLen:     len(reqs),
+			elapsedMs:    elapsedMs,
+		})
+		return commitOutcome{err: err}
+	}
+	committed, refused, malformed := rt.acceptCommitResults(batch, reqs, results, commitTs, ackCount)
+	statMu.Lock()
+	gotStat, gotCalls := stat, statsCalls
+	statMu.Unlock()
+	if gotCalls >= 1 && gotStat.StatsPresent && gotStat.ActualMutations > int64(gotStat.EstMutations) {
+		rt.cfg.Alert(fmt.Sprintf("lease=%s committed=%d estimated=%d actual=%d",
+			gotStat.FirstLease, gotStat.Committed, gotStat.EstMutations, gotStat.ActualMutations),
+			AlertCommitMutationUnderestimate)
+	}
+	rec := attemptRecord{
+		attempts:        1,
+		batchLen:        len(reqs),
+		elapsedMs:       elapsedMs,
+		acceptedEntries: int64(len(reqs)),
+		committedLeases: int64(committed),
+		refusals:        int64(refused),
+		malformed:       int64(malformed),
+	}
+	if malformed == 0 {
+		rec.successes = 1
+		rec.statsCallbacks = gotCalls
+		if gotCalls == 0 {
+			rec.statsMissingCallbacks = 1
+		} else if gotCalls == 1 {
+			if !gotStat.StatsPresent {
+				rec.statsNil = 1
+			} else {
+				rec.actualMut = gotStat.ActualMutations
+				if gotStat.ActualMutations > int64(gotStat.EstMutations) {
+					rec.underestimates = 1
+				}
+			}
+			rec.estBytes = int64(gotStat.EstBytes)
+			rec.estMut = int64(gotStat.EstMutations)
+			if gotStat.MaxManifestHolds >= canaryManifestHolds {
+				rec.shapeManifest100 = 1
+			}
+			if gotStat.ChargedWinners >= 1 {
+				rec.shapeChargedAccounting = 1
+			}
+			if gotStat.ExecutedReturns >= canaryReturnHeavyOps {
+				rec.shapeReturnHeavy = 1
+			}
+		}
+	} else {
+		rec.failures = 1
+		rec.failureClass = "malformed"
+		rec.nonLocal = ctx.Err() == nil
+	}
+	targetEnd := minuteEnd(rt.cfg.Clock())
+	if !commitTs.IsZero() {
+		targetEnd = minuteEnd(commitTs)
+	}
+	rt.recordAttempt(targetEnd, rec)
+	return commitOutcome{committed: committed, refused: refused, malformed: malformed}
+}
+
+func (rt *Runtime) acceptCommitResults(batch []*held, reqs []store.CommitRequest, results []store.CommitResult,
+	commitTs time.Time, ackCount func(*held) int) (committed, refused, malformed int) {
+	if len(results) != len(reqs) || commitTs.IsZero() {
+		for _, h := range batch {
+			rt.dropLease(h)
+		}
+		return 0, 0, len(reqs)
+	}
+	for i, h := range batch {
+		res := results[i]
+		req := reqs[i]
+		if res.Ref != req.Ref {
+			rt.dropLease(h)
+			malformed++
+			continue
+		}
+		if res.Refused != "" {
+			rt.dropLease(h)
+			if isCommitRefusal(res.Refused) && res.NewVersion == 0 && res.State == "" &&
+				len(res.Faults) == 0 && res.AuditFault == nil {
+				refused++
+			} else {
+				malformed++
+			}
+			continue
+		}
+		mustBeDraining := req.Boundary != nil || h.lease.draining ||
+			slices.ContainsFunc(req.Winners, func(w store.Winner) bool { return w.FromDrain })
+		stateOK := res.State == "draining" || (!mustBeDraining && res.State == "open")
+		versionOK := req.ReadVersion < math.MaxInt64 && res.NewVersion == req.ReadVersion+1
+		if !stateOK || !versionOK || h.lease.Committed(res) != nil {
+			rt.dropLease(h)
+			malformed++
+			continue
+		}
+		rt.commitSucceeded(h, res, ackCount(h))
+		committed++
+	}
+	return committed, refused, malformed
+}
+
+func (rt *Runtime) claimRecovery(ctx context.Context, h *held) bool {
+	if ctx.Err() != nil || h.done || h.recovering || len(h.pending) == 0 || (h.lease != nil && h.paused) {
+		return false
+	}
+	h.recovering = true
+	return true
+}
+
+// commitBudget tracks the saturated byte and mutation totals accumulated for
+// one commit batch and is shared with Lease.preflight.
+type commitBudget struct {
+	bytes     int
+	mutations int
+}
+
+func (b commitBudget) wouldExceed(addBytes, addMutations, maxBytes, maxMutations int) bool {
+	return store.SatAdd(b.bytes, addBytes) > maxBytes ||
+		store.SatAdd(b.mutations, addMutations) > maxMutations
+}
+
+func (b *commitBudget) add(addBytes, addMutations int) {
+	b.bytes = store.SatAdd(b.bytes, addBytes)
+	b.mutations = store.SatAdd(b.mutations, addMutations)
+}
+
+func (rt *Runtime) releaseBatch(ctx context.Context, batch *[]*held, reqs *[]store.CommitRequest,
+	budget *commitBudget) {
+	var again []*held
+	for _, h := range *batch {
+		if rt.claimRecovery(ctx, h) {
+			again = append(again, h)
+		}
+		h.mu.Unlock()
+	}
+	*batch, *reqs, *budget = (*batch)[:0], (*reqs)[:0], commitBudget{}
+	if len(again) > 0 && rt.cfg.beforeRecover != nil {
+		rt.cfg.beforeRecover()
+	}
+	for _, h := range again {
+		rt.recover(ctx, h)
+	}
+}
+
+func (rt *Runtime) flushBatch(ctx context.Context, batch *[]*held, reqs *[]store.CommitRequest,
+	budget *commitBudget) int {
+	var invoked int
+	if len(*batch) > 0 {
+		invoked = rt.commit(ctx, *batch, *reqs)
+	}
+	rt.releaseBatch(ctx, batch, reqs, budget)
+	return invoked
+}
+
 // stopAtGap stops the lease at the gap before pending[i] (AuditorCommit's
 // Gap): what the member applied before the gap is committed first, and the
 // lease is stopped at the version it read, so nothing after the gap is
@@ -755,12 +1141,27 @@ func (rt *Runtime) told(h *held, l store.Lease) {
 func (rt *Runtime) stopAtGap(ctx context.Context, h *held, i int) bool {
 	if h.lease.Dirty() {
 		req := h.lease.Request()
-		results, _, err := rt.cfg.Store.Commit(ctx, []store.CommitRequest{req})
-		if err != nil || len(results) != 1 || results[0].Ref != req.Ref || h.lease.Committed(results[0]) != nil {
+		if ctx.Err() == nil && (req.WriteBytes(h.lease.packBytes()) > rt.cfg.maxCommitBytes ||
+			req.WriteMutations() > rt.cfg.maxCommitMutations) {
+			rt.alertOversize(h)
+		}
+		out := rt.runCommit(ctx, []*held{h}, []store.CommitRequest{req}, func(*held) int { return i })
+		if out.skipped {
 			return false
 		}
-		rt.landed(h, results[0], i)
+		if out.err != nil {
+			if ctx.Err() == nil && isRequestLocalCommitErr(out.err) {
+				rt.quarantine(h, errorClass(out.err))
+			}
+			return false
+		}
+		if out.committed != 1 {
+			return false
+		}
 		i = 0
+	}
+	if ctx.Err() != nil {
+		return false
 	}
 	stopped, _, err := rt.cfg.Store.StopForGap(ctx, h.ref, h.lease.version, h.pending[i].r.Seq)
 	if err != nil || !stopped {
@@ -775,15 +1176,34 @@ func (rt *Runtime) stopAtGap(ctx context.Context, h *held, i int) bool {
 // acknowledged, those kept and those to come.
 func (rt *Runtime) finish(h *held) {
 	h.done, h.lease, h.doneAt = true, nil, time.Now()
+	h.applied = 0
+	h.cellBlocked = false
+	h.setPaused(false, false)
+	h.oversizeTold = false
+	h.quarantined = false
+	h.cellBlockedTold = false
 	rt.ack(h, len(h.pending))
 }
 
 // ack acknowledges the first n records kept.
 func (rt *Runtime) ack(h *held, n int) {
+	if n <= 0 {
+		return
+	}
+	var removedBytes int64
 	for _, x := range h.pending[:n] {
+		removedBytes += int64(len(x.d.Data()))
 		x.d.Ack()
 	}
 	h.pending = slices.Delete(h.pending, 0, n)
+	h.applied = max(0, h.applied-n)
+	rt.pendingCount.Add(-int64(n))
+	rt.pendingBytes.Add(-removedBytes)
+	if len(h.pending) > 0 {
+		h.oldestReceivedUnixNano.Store(h.pending[0].receivedAt.UnixNano())
+	} else {
+		h.oldestReceivedUnixNano.Store(0)
+	}
 }
 
 // landed acknowledges what a commit made durable, the first n records
@@ -800,10 +1220,12 @@ func (rt *Runtime) landed(h *held, got store.CommitResult, n int) {
 	rt.ack(h, n)
 }
 
-// commitAll commits what the leases applied, MaxBatch leases a commit, and
-// acknowledges the records of a lease with nothing to commit. A lease whose
-// handler holds it, reading Spanner, waits for the next round. It returns how
-// many commits it made.
+// commitAll commits what the leases applied, bounded by MaxBatch,
+// maxCommitBytes, and maxCommitMutations, isolating oversized or quarantined
+// leases solo, and acknowledges the applied records of a lease with nothing to
+// commit. A lease whose handler holds it without being capacity-paused waits
+// for the next round. It returns how many non-skipped Store.Commit invocations
+// it made.
 func (rt *Runtime) commitAll(ctx context.Context) (commits int) {
 	rt.mu.Lock()
 	hs := make([]*held, 0, len(rt.leases))
@@ -812,43 +1234,71 @@ func (rt *Runtime) commitAll(ctx context.Context) (commits int) {
 	}
 	rt.mu.Unlock()
 	slices.SortFunc(hs, func(a, b *held) int { return strings.Compare(a.id, b.id) })
-	var batch []*held
-	flush := func() {
-		rt.commit(ctx, batch)
-		commits++
-		var again []*held
-		for _, h := range batch {
-			// A lease to read again is claimed for its worker while the
-			// round holds it: the round never waits for it again.
-			if h.lease == nil && !h.recovering {
-				h.recovering = true
-				again = append(again, h)
-			}
-			h.mu.Unlock()
-		}
-		for _, h := range again {
-			rt.recover(ctx, h)
-		}
-		batch = batch[:0]
-	}
+	var (
+		batch  []*held
+		reqs   []store.CommitRequest
+		budget commitBudget
+	)
 	for _, h := range hs {
+		if ctx.Err() != nil {
+			break
+		}
 		if !h.mu.TryLock() {
-			continue
+			if !h.capacityPaused.Load() {
+				continue
+			}
+			if rt.cfg.onLeaseLockWait != nil {
+				rt.cfg.onLeaseLockWait("commitAll", h.id)
+			}
+			h.mu.Lock()
+			if ctx.Err() != nil {
+				h.mu.Unlock()
+				break
+			}
 		}
 		switch {
 		case h.lease != nil && h.lease.Dirty():
-			if batch = append(batch, h); len(batch) == rt.cfg.MaxBatch {
-				flush()
+			req := h.lease.Request()
+			reqBytes := req.WriteBytes(h.lease.packBytes())
+			reqMut := req.WriteMutations()
+			oversize := reqBytes > rt.cfg.maxCommitBytes || reqMut > rt.cfg.maxCommitMutations
+			solo := oversize || h.quarantined
+			if len(batch) > 0 && (solo ||
+				budget.wouldExceed(reqBytes, reqMut, rt.cfg.maxCommitBytes, rt.cfg.maxCommitMutations)) {
+				commits += rt.flushBatch(ctx, &batch, &reqs, &budget)
+				if ctx.Err() != nil {
+					h.mu.Unlock()
+					return commits
+				}
+			}
+			batch = append(batch, h)
+			reqs = append(reqs, req)
+			budget.add(reqBytes, reqMut)
+			if oversize {
+				rt.alertOversize(h)
+			}
+			if solo || len(batch) == rt.cfg.MaxBatch {
+				commits += rt.flushBatch(ctx, &batch, &reqs, &budget)
 			}
 			continue
 		case h.lease != nil:
-			rt.ack(h, len(h.pending))
-		case !h.done && len(h.pending) > 0 && !h.recovering:
+			rt.ack(h, h.applied)
+			if rt.claimRecovery(ctx, h) {
+				h.mu.Unlock()
+				if rt.cfg.beforeRecover != nil {
+					rt.cfg.beforeRecover()
+				}
+				rt.recover(ctx, h)
+				continue
+			}
+		case !h.done && len(h.pending) > 0 && rt.claimRecovery(ctx, h):
 			// A member dropped outside a commit, as by a close another
 			// member's write refused: no record may come that reads it
 			// again, so the round does.
-			h.recovering = true
 			h.mu.Unlock()
+			if rt.cfg.beforeRecover != nil {
+				rt.cfg.beforeRecover()
+			}
 			rt.recover(ctx, h)
 			continue
 		case h.done && len(h.pending) == 0 && time.Since(h.doneAt) >= rt.cfg.ForgetAfter:
@@ -856,46 +1306,99 @@ func (rt *Runtime) commitAll(ctx context.Context) (commits int) {
 		}
 		h.mu.Unlock()
 	}
-	if len(batch) > 0 {
-		flush()
-	}
+	commits += rt.flushBatch(ctx, &batch, &reqs, &budget)
 	return commits
 }
 
-// commit commits a batch of leases in one transaction. A lease the commit
-// refused, or all of them if its outcome is unknown (any failure, its deadline
-// run out included: the commit may have landed), loses its member, to
-// be read again with its records applied again (recover): what a commit
-// that landed made durable, they skip.
-func (rt *Runtime) commit(ctx context.Context, batch []*held) {
-	reqs := make([]store.CommitRequest, len(batch))
-	for i, h := range batch {
-		reqs[i] = h.lease.Request()
+// commit commits a batch of leases in one transaction, falling back to solo
+// commits only when a multi-lease batch fails with a request-local or
+// allow-listed error while ctx is still live. It returns the number of
+// non-skipped Store.Commit invocations.
+func (rt *Runtime) commit(ctx context.Context, batch []*held, reqs []store.CommitRequest) int {
+	ackApplied := func(h *held) int { return h.applied }
+	out := rt.runCommit(ctx, batch, reqs, ackApplied)
+	if out.skipped {
+		for _, h := range batch {
+			rt.dropLease(h)
+		}
+		return 0
 	}
-	results, _, err := rt.cfg.Store.Commit(ctx, reqs)
+	invoked := 1
+	if out.err == nil {
+		return invoked
+	}
+	if ctx.Err() != nil || !isRequestLocalCommitErr(out.err) {
+		for _, h := range batch {
+			rt.dropLease(h)
+		}
+		return invoked
+	}
+	if len(batch) == 1 {
+		rt.quarantine(batch[0], errorClass(out.err))
+		rt.dropLease(batch[0])
+		return invoked
+	}
 	for i, h := range batch {
-		if err == nil && len(results) == len(reqs) && results[i].Ref == reqs[i].Ref &&
-			h.lease.Committed(results[i]) == nil {
-			rt.landed(h, results[i], len(h.pending))
+		sout := rt.runCommit(ctx, batch[i:i+1], reqs[i:i+1], ackApplied)
+		if sout.skipped {
+			for _, bh := range batch[i:] {
+				rt.dropLease(bh)
+			}
+			return invoked
+		}
+		invoked++
+		if sout.err == nil {
 			continue
 		}
-		h.lease = nil
+		if ctx.Err() == nil && isRequestLocalCommitErr(sout.err) {
+			rt.quarantine(h, errorClass(sout.err))
+		}
+		rt.dropLease(h)
 	}
+	return invoked
 }
 
-// recover reads a lease that lost its member again, claimed for it
-// (recovering), and applies its kept records again, in a goroutine of its
-// own: a lease whose reads keep failing, or whose handler holds it, holds up
-// only its own records, and never the round that started it.
+// recover reads a lease that lost its member again (or resumes an unpaused
+// lease with pending suffix deliveries), claimed for it (recovering), in a
+// goroutine of its own: a lease whose reads keep failing, or whose handler
+// holds it, holds up only its own records, and never the round that started it.
 func (rt *Runtime) recover(ctx context.Context, h *held) {
+	if ctx.Err() != nil {
+		h.mu.Lock()
+		h.recovering = false
+		h.mu.Unlock()
+		return
+	}
 	rt.workers.Add(1)
+	if rt.cfg.onRecoverSpawn != nil {
+		rt.cfg.onRecoverSpawn()
+	}
 	go func() {
 		defer rt.workers.Done()
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		h.recovering = false
-		if h.lease == nil && !h.done && len(h.pending) > 0 {
-			rt.replay(ctx, h, 0)
+		wasNil := h.lease == nil
+		if ctx.Err() != nil || h.done || len(h.pending) == 0 || (!wasNil && h.paused) {
+			return
+		}
+		from := h.applied
+		if wasNil {
+			from = 0
+		}
+		rt.replay(ctx, h, from)
+		if !wasNil && !h.paused && !h.drainPaused && h.lease != nil && !h.done {
+			var latestTickAt time.Time
+			var hasTick bool
+			for _, x := range h.pending[min(from, h.applied):h.applied] {
+				if !x.bad && x.r.Kind == record.Tick && (!hasTick || x.r.TickAt.After(latestTickAt)) {
+					latestTickAt = x.r.TickAt
+					hasTick = true
+				}
+			}
+			if hasTick {
+				rt.drain(ctx, h, latestTickAt)
+			}
 		}
 	}()
 }

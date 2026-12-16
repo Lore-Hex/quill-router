@@ -73,6 +73,7 @@ def test_speech_catalog_voice_lists(client: TestClient, path: str) -> None:
         "canopylabs/orpheus-3b-0.1-ft": ["default"],
         "sesame/csm-1b": ["default"],
         "resembleai/chatterbox-turbo": ["default"],
+        "resembleai/chatterbox-multilingual": ["default"],
         "inworld-ai/realtime-tts-2": ["default"],
         "qwen/qwen3-tts": "aiden dylan eric ono_anna ryan serena sohee uncle_fu vivian".split(),
         "mistralai/voxtral-4b-tts-2603": "neutral_female neutral_male casual_female casual_male cheerful_female ar_male de_female de_male es_female es_male fr_female fr_male hi_female hi_male it_female it_male nl_female nl_male pt_female pt_male".split(),

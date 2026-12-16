@@ -60,6 +60,14 @@ MIN_REMOVED_MODELS_FOR_MASS_REMOVAL = 10
 # route, dimension, old value, or new value still fails closed.
 APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
     {
+        # https://www.upstage.ai/pricing/api: Solar Mini 4.5, Dec 16 UTC
+        # through Jan 6. USD/M: $0.03 input, $0.12 output, $0.003 cached.
+        ("upstage/solar-mini-4-5 [upstage:upstage:solar-mini-4-5]",
+         "prompt", Decimal("1e-8"), Decimal("3e-8")),
+        ("upstage/solar-mini-4-5 [upstage:upstage:solar-mini-4-5]",
+         "completion", Decimal("4e-8"), Decimal("1.2e-7")),
+        ("upstage/solar-mini-4-5 [upstage:upstage:solar-mini-4-5] cached-input",
+         "prompt", Decimal("1e-9"), Decimal("3e-9")),
         # 2026-12-15: authenticated api.engy.ai/v1/models, USD per token.
         # Base and 1017 doubled. Cache reads are unchanged; 1214 is new.
         ("deepseek/deepseek-v4.1-flash [engy:engy:deepseek-v4.1-flash]",

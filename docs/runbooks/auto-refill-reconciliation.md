@@ -5,6 +5,17 @@ time to recover from a missing response or webhook. `reconcile_required` is a
 stop condition, not permission to generate a fresh key. Other workspaces can
 continue refilling.
 
+A refill check that meets it raises the `auto-refill/reconcile` alert
+("ALERT auto-refill reconcile required"), one Sentry issue per workspace, at
+most once per workspace every 15 minutes in each instance. It names the
+workspace and the settlement that triggered the check
+(`trigger_authorization_id`), which may be later than the unresolved charge:
+start from the workspace's claim below, which holds the Stripe key. The alert
+repeats while settles keep triggering checks; the outbox drain retries each
+check up to its attempt limit and then dead-letters it, and the per-settle
+and follow-up checks retry a few times or not at all, so a quiet workspace can
+go quiet here while its claim is still unresolved.
+
 1. Start from the authenticated billing workspace. Use a point read of
    `tr_entities` at `(refill_claim, workspace_id)`. The claim contains the
    Stripe idempotency key, the first dispatch time, and whether the create

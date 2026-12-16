@@ -9,6 +9,7 @@ settles for it.
 from __future__ import annotations
 
 import datetime as dt
+import json
 import re
 from types import SimpleNamespace
 from typing import Any
@@ -445,6 +446,52 @@ def test_a_settle_the_drain_finishes_after_its_lease_closed_is_counted_apart(doo
     settle_outbox_drain.drain_settle_outbox(10)
     assert pilot._pending_intents(database, authorized["authorization_id"])[0]["status"] == "done"
     assert _settles() == {"settle_after_close wire=older age=live seq=0": 1}
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"Status": "won", "Kind": "reap", "Charge": 77},
+        REAPED_AT_CLOSE,
+    ],
+    ids=["won_reap", "closed_reap"],
+)
+def test_a_reaped_snapshot_the_drain_finishes_is_not_counted_as_a_settle(
+    door: Any, answer: dict[str, Any],  # noqa: F811
+) -> None:
+    """When a heartbeated stream is finalized via reaped_snapshot in the drain,
+    _apply_leased must not emit a leased_wire.settled telemetry count."""
+    from trusted_router.services import settle_outbox_drain
+
+    store, database, key = pilot._seed()
+    authorized = _authorize(key)
+    auth_row = database.gateway_authorizations[authorized["authorization_id"]]
+    auth_row["heartbeat_seq"] = 1
+    auth_row["started_at"] = dt.datetime.now(dt.UTC)
+    auth_row["selected_endpoint_id"] = authorized["endpoint_id"]
+    auth_row["delivered_usage"] = json.dumps(
+        {
+            "input_tokens": 100,
+            "output_tokens": 40,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "price_tier_input_tokens": 0,
+            "reasoning_tokens": 0,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    door.answers["/v1/settle"] = {"Status": "recorded"}
+    gateway._settle_gateway_authorization(pilot._settle_body(authorized), success=True, settings=pilot._pilot())
+    door.answers["/v1/settle"] = answer
+    row = pilot._pending_intents(database, authorized["authorization_id"])[0]
+    row["next_attempt_at"] = "2020-01-01T00:00:00Z"
+    row["lease_owner"] = row["leased_until"] = None
+    settle_outbox_drain.drain_settle_outbox(10)
+    assert pilot._pending_intents(database, authorized["authorization_id"])[0]["status"] == "done"
+    hold = store.get_gateway_authorization(authorized["authorization_id"])
+    assert hold is not None and hold.finalization_outcome == "reaped_snapshot"
+    assert _settles() == {}
 
 
 def test_the_leases_decision_says_when_the_lease_had_closed_first() -> None:

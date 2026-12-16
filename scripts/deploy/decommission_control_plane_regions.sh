@@ -57,7 +57,7 @@ for target in "${REMOVE_REGIONS[@]}"; do
 
   if gc run services describe "$SERVICE" --region "$target" >/dev/null 2>&1; then
     log "  deleting Cloud Run service ${SERVICE} in ${target}"
-    gc run services delete "$SERVICE" \
+    redact_addresses --stderr gc run services delete "$SERVICE" \
       --region "$target" \
       --quiet >/dev/null
   else
