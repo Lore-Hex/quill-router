@@ -396,7 +396,7 @@ def _handle_stripe_event(
                     log_amount=_auto_refill_amount_matches_charge(
                         metadata=metadata,
                         amount_microdollars=amount_microdollars,
-                        payment_intent_amount_cents=obj.get("amount"),
+                        payment_intent=obj,
                     ),
                 )
                 alert_held_topup(
@@ -837,20 +837,21 @@ def _auto_refill_amount_matches_charge(
     *,
     metadata: dict[str, Any],
     amount_microdollars: int,
-    payment_intent_amount_cents: Any,
+    payment_intent: dict[str, Any],
 ) -> bool:
-    """Whether principal plus fee equals what Stripe charged.
+    """Whether principal plus fee equals what Stripe collected.
 
-    ``_auto_refill_credit_amount_microdollars`` already enforces this when the
-    PaymentIntent carries ``charge_amount_cents``. A legacy PaymentIntent is
-    credited from its metadata alone, so its amount is logged only when the
-    charge confirms it. One without a recorded fee charged just the principal.
+    Only decides whether the amount may be logged; crediting does not use it. A
+    legacy PaymentIntent is credited from its metadata alone, which the charge
+    may not confirm. One without a recorded fee charged just the principal.
     """
-    if metadata.get("charge_amount_cents") is not None:
-        return True
-    if type(payment_intent_amount_cents) is not int:
-        return False
+    collected = payment_intent.get("amount_received")
+    if collected is None:
+        collected = payment_intent.get("amount")
     fee_raw = metadata.get("processing_fee_cents", "0")
     if not (isinstance(fee_raw, str) and len(fee_raw) <= 20 and fee_raw.isascii() and fee_raw.isdigit()):
         return False
-    return amount_microdollars // MICRODOLLARS_PER_CENT + int(fee_raw) == payment_intent_amount_cents
+    return (
+        type(collected) is int
+        and amount_microdollars // MICRODOLLARS_PER_CENT + int(fee_raw) == collected
+    )

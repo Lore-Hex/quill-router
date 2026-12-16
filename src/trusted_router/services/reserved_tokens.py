@@ -278,7 +278,6 @@ def handle_reservation_event(event: dict[str, Any], settings: Settings, backgrou
             and metadata["resale_fee_bps"] == "500"
             and int(metadata["list_price_cents"]) > 0
             and 0 <= int(metadata["discount_bps"]) < 10_000
-            and isinstance(metadata["index_as_of"], str)
             and isinstance(obj.get("id"), str) and obj["id"].startswith("cs_")
         )
     except (KeyError, TypeError, ValueError, OverflowError, OSError):
@@ -307,8 +306,9 @@ def handle_reservation_event(event: dict[str, Any], settings: Settings, backgrou
     refund_deadline = purchased_at + timedelta(days=int(WINDOW["refund_window_days"]))
     details = {key: metadata[key] for key in ("grade", "lots", "per_lot_cents", *WINDOW)}
     details.update({key: str(int(metadata[key])) for key in ("list_price_cents", "discount_bps")})
-    # Free text in Stripe: a value that is not a date stays out of the log and the email.
-    if (index_as_of := valid_index_date(metadata["index_as_of"])) is not None:
+    # Free text in Stripe, and not part of the price: a missing or invalid date is
+    # left out of the log and the email, and the paid order is still recorded.
+    if (index_as_of := valid_index_date(metadata.get("index_as_of"))) is not None:
         details["index_as_of"] = index_as_of
     details.update({key: str(int(metadata.get(key, "0"))) for key in FEE_FIELDS})
     details.update(subtotal_cents=str(subtotal), total_cents=str(total))

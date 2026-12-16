@@ -305,6 +305,9 @@ def test_spanner_late_refund_update_returns_its_outcome_when_logging_breaks() ->
         pytest.param(2000, {"processing_fee_cents": "free"}, False, id="legacy-fee-not-a-number"),
         pytest.param(2000, {"processing_fee_cents": "٠"}, False, id="legacy-fee-not-ascii"),
         pytest.param(None, {}, False, id="legacy-no-charge-amount"),
+        pytest.param((2137, 1500), {"processing_fee_cents": "137"}, False, id="legacy-collected-less"),
+        pytest.param((2137, 2137), {"processing_fee_cents": "137"}, True, id="legacy-collected-in-full"),
+        pytest.param((2137, 0), {"processing_fee_cents": "137"}, False, id="legacy-collected-nothing"),
         pytest.param(2137, {
             "charge_amount_cents": "2137", "processing_fee_cents": "137",
             "credit_amount_microdollars": "20000000",
@@ -319,7 +322,7 @@ def test_refill_logs_its_amount_only_when_the_charge_confirms_it(
     monkeypatch: pytest.MonkeyPatch,
     client: TestClient,
     user_headers: dict[str, str],
-    charged_cents: int | None,
+    charged_cents: int | tuple[int, int] | None,
     metadata: dict[str, str],
     logged: bool,
 ) -> None:
@@ -331,7 +334,10 @@ def test_refill_logs_its_amount_only_when_the_charge_confirms_it(
     monkeypatch.setattr(acquisition, "_log_conversion", emitted)
     event = _auto_refill_succeeded_event(workspace_id, "pm_card")
     obj = event["data"]["object"]
-    obj["amount"] = charged_cents
+    if isinstance(charged_cents, tuple):
+        obj["amount"], obj["amount_received"] = charged_cents
+    else:
+        obj["amount"] = charged_cents
     obj["metadata"].update(metadata)
     amount = int(obj["metadata"]["amount_microdollars"])
     before = _credit_summary(workspace_id)["total_credits"]
@@ -424,6 +430,32 @@ def test_free_text_reservation_metadata_reaches_neither_log_nor_email(
     assert "index_as_of" not in details and not hasattr(record, "index_as_of")
     assert (record.site_domain, record.market) == ("", "")  # type: ignore[attr-defined]
     assert details["total_cents"] == "1681"
+
+
+@pytest.mark.parametrize("index_as_of", ["deleted", None, 20261026, ["2026-10-26"], "October 26"])
+def test_paid_reservation_is_recorded_without_an_invalid_index_date(
+    client: TestClient, reservation_mail: Mock, index_as_of: Any
+) -> None:
+    event = fee_event()
+    metadata = event["data"]["object"]["metadata"]
+    if index_as_of == "deleted":
+        del metadata["index_as_of"]
+    else:
+        metadata["index_as_of"] = index_as_of
+    resp = client.post(WEBHOOK, json=event)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["data"]["recorded"] is True
+    assert "index_as_of" not in reservation_mail.call_args.args[0].text_body
+
+
+def test_reservation_numbers_are_written_as_plain_digits(
+    client: TestClient, reservation_mail: Mock, caplog: pytest.LogCaptureFixture
+) -> None:
+    record, details, _body = _reservation_outputs(
+        client, reservation_mail, caplog, list_price_cents=" 1_000 ", discount_bps="+2000",
+    )
+    for written in (details, vars(record)):
+        assert (written["list_price_cents"], written["discount_bps"]) == ("1000", "2000")
 
 
 def test_valid_reservation_metadata_is_kept(
