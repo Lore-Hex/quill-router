@@ -170,7 +170,7 @@ DATABRICKS_GLM_52_RETIREMENT_AT = datetime(2027, 2, 4, 0, 0, tzinfo=UTC)
 # OpenAI's November 11 reminder shuts down GPT-5, GPT-5 mini, GPT-5 nano, GPT-5
 # pro, o3 and o3-pro on 11 Dec 2026 (date only, so 00:00 UTC conservatively).
 OPENAI_GPT5_O3_RETIREMENT_AT = datetime(2026, 12, 11, 0, 0, tzinfo=UTC)
-# OpenAI's October 14 notice also covers the pinned snapshots, not Azure.
+# The direct OpenAI snapshots from the October 14 notice, not Azure.
 OPENAI_GPT4O_GPT41_RETIREMENT_AT = datetime(2027, 1, 14, 0, 0, tzinfo=UTC)
 # OpenAI's deprecations page section "2026-10-01: GPT-5.3-Codex, GPT-5.1,
 # GPT-5.4-Nano" shuts these down on 1 Apr 2027 (date only, so 00:00 UTC
@@ -2104,12 +2104,10 @@ _RETIREMENTS = (
     _Retirement(
         provider="openai",
         model_ids=frozenset({
-            "openai/gpt-4o", "openai/gpt-4o-mini", "openai/gpt-4.1", "openai/gpt-4.1-mini",
             "openai/gpt-4o-2024-08-06", "openai/gpt-4o-2024-11-20", "openai/gpt-4o-mini-2024-07-18",
             "openai/gpt-4.1-2025-04-14", "openai/gpt-4.1-mini-2025-04-14",
         }),
         upstream_ids=frozenset({
-            "gpt-4o", "gpt-4o-mini", "gpt-4.1", "gpt-4.1-mini",
             "gpt-4o-2024-08-06", "gpt-4o-2024-11-20", "gpt-4o-mini-2024-07-18",
             "gpt-4.1-2025-04-14", "gpt-4.1-mini-2025-04-14",
         }),

@@ -43,6 +43,7 @@ def test_canary_backed_catalogs_are_fail_closed_authorities() -> None:
 def test_openai_snapshots_need_liveness_and_pricing_and_keep_exact_id(
     tmp_path, monkeypatch, native, family, context, output, reasoning,
 ) -> None:
+    monkeypatch.setenv("TR_LIFECYCLE_CLOCK_OVERRIDE", "2026-12-16T00:00:00Z")
     public = f"openai/{native}"
     rate = ModelPrice(tiers=[
         PriceTier(272_000, 5_000_000, 30_000_000, 500_000),
@@ -73,6 +74,10 @@ def test_openai_snapshots_need_liveness_and_pricing_and_keep_exact_id(
     row = openai._DISCOVERED_MANIFEST_ROWS[public]
     assert (row["context_length"], row["max_output_tokens"]) == (context, output)
     assert ("reasoning-effort" in row["supported_features"]) is reasoning
+    if family != "gpt-5.5":
+        cutoff = "2027-01-14" if family.startswith("gpt-4") else "2027-04-01"
+        monkeypatch.setenv("TR_LIFECYCLE_CLOCK_OVERRIDE", f"{cutoff}T00:00:00Z")
+        assert not openai._is_stable_chat_model({"id": native})
 
 
 def test_openai_discovers_only_live_priced_stable_chat_models(
