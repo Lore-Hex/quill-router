@@ -32,6 +32,8 @@ _BLOCKED_CLASS_TOKENS = frozenset(
     {"promo", "badge", "discount", "discounted", "sale", "strike", "strikethrough", "hidden", "invisible"}
 )
 _BLOCKED_CLASSES = frozenset({"line-through", "d-none", "sr-only", "invisible"})
+_GRID_LABEL = re.compile(r"\d+(?:\.\d+)?K|\d+ [x×] \d+")
+_GRID_PRICE = re.compile(r"\$\d+(?:\.\d+)?\s*/img")
 _CARD_NOTE_PRICE = re.compile(
     r"[\d$%]|\b(?:off|until|sale|promo\w*|discount\w*|free|save|limited|price\w*)\b", re.IGNORECASE
 )
@@ -285,6 +287,13 @@ def _quality_regular_price(html: str) -> bool:
         return False
     labels = [_norm_text(dt.get_text()) for dt, _ in pairs]
     if len({_squash(label) for label in labels}) != len(labels):
+        return False
+    # Every row must be a plain resolution and price: no promotional rows.
+    if any(
+        _GRID_LABEL.fullmatch(label) is None
+        or _GRID_PRICE.fullmatch(_norm_text(dd.get_text(" ", strip=True))) is None
+        for label, (_, dd) in zip(labels, pairs, strict=True)
+    ):
         return False
     k1_pairs = [(dt, dd) for (dt, dd), label in zip(pairs, labels, strict=True) if label == "1K"]
     if len(k1_pairs) != 1:
