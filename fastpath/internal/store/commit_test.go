@@ -3,10 +3,13 @@ package store
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -26,6 +29,7 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
 )
 
@@ -243,6 +247,7 @@ func TestHoldsGoWithTheirWinners(t *testing.T) {
 	commitOne(t, s, CommitRequest{Ref: ref, AppliedSeq: 1, PutHolds: []HoldRow{hold("a1", 10), hold("a2", 5)}})
 	snap := hold("a2", 5)
 	snap.SnapshotSeq, snap.RunningCharge = spanner.NullInt64{Int64: 3, Valid: true}, spanner.NullInt64{Int64: 0, Valid: true}
+	snap.SnapshotOwnerSeq = spanner.NullInt64{Int64: 2, Valid: true}
 	commitOne(t, s, CommitRequest{Ref: ref, ReadVersion: 1, AppliedSeq: 2, Money: []MoneyOp{Book(7, 0)},
 		Winners: []Winner{{AuthorizationID: "a1", Kind: "settle", Charge: 7, RecordID: "o2"}}, PutHolds: []HoldRow{snap}})
 	loaded, err := s.Load(ctx, ref)
@@ -934,6 +939,7 @@ func (db *fakeCommitDB) executeStreamingSQL(req *sppb.ExecuteSqlRequest, stream 
 		fields = []*sppb.StructType_Field{
 			storetest.Field("commit_version", sppb.TypeCode_INT64),
 			storetest.Field("pack", sppb.TypeCode_BYTES),
+			storetest.Field("winner_count", sppb.TypeCode_INT64),
 			storetest.Field("work_done_at", sppb.TypeCode_TIMESTAMP),
 		}
 	case strings.Contains(sql, "FROM tr_lease_drain"):
@@ -1285,13 +1291,13 @@ func TestCommitWireSizeAndTags(t *testing.T) {
 	smallBasis := []byte("basis")
 	basis782k := bytes.Repeat([]byte("b"), 782_109)
 	basis1M := bytes.Repeat([]byte("m"), 1<<20)
-	wrappedUsage := append([]byte{0x01, 0x01}, bytes.Repeat([]byte("u"), 1075)...)
+	wrappedUsage := maxWrappedUsage(t)
 	chunk1M := bytes.Repeat([]byte("c"), 1<<20)
 
 	makeHolds := func(n int, basis, usage []byte) []HoldRow {
 		out := make([]HoldRow, n)
 		for i := range out {
-			out[i] = HoldRow{
+			h := HoldRow{
 				AuthorizationID: fmt.Sprintf("a-%060d", i),
 				Estimate:        100,
 				Deadline:        nano,
@@ -1299,6 +1305,12 @@ func TestCommitWireSizeAndTags(t *testing.T) {
 				ReapBasis:       basis,
 				SnapshotUsage:   usage,
 			}
+			if basis != nil || usage != nil {
+				h.SnapshotSeq = spanner.NullInt64{Int64: 1, Valid: true}
+				h.RunningCharge = spanner.NullInt64{Int64: 0, Valid: true}
+				h.SnapshotOwnerSeq = spanner.NullInt64{Int64: 1, Valid: true}
+			}
+			out[i] = h
 		}
 		return out
 	}
@@ -1816,7 +1828,14 @@ func TestCommitPreTxCeilingsAndDuplicates(t *testing.T) {
 	bigHolds := func(n int) []HoldRow {
 		out := make([]HoldRow, n)
 		for i := range out {
-			out[i] = HoldRow{AuthorizationID: fmt.Sprintf("b%d", i), Estimate: 1, ReapBasis: basis1M}
+			out[i] = HoldRow{
+				AuthorizationID:  fmt.Sprintf("b%d", i),
+				Estimate:         1,
+				SnapshotSeq:      spanner.NullInt64{Int64: 1, Valid: true},
+				RunningCharge:    spanner.NullInt64{Int64: 0, Valid: true},
+				SnapshotOwnerSeq: spanner.NullInt64{Int64: 1, Valid: true},
+				ReapBasis:        basis1M,
+			}
 		}
 		return out
 	}
@@ -2249,4 +2268,267 @@ func TestCommitEstimatorAgainstCountedDML(t *testing.T) {
 			}, 72, 10
 		})
 	})
+}
+
+func maxWrappedUsage(t testing.TB) []byte {
+	t.Helper()
+	counts := &record.Counts{
+		CacheCreationInputTokens: math.MaxInt64,
+		CacheReadInputTokens:     math.MaxInt64,
+		InputTokens:              math.MaxInt64,
+		OutputTokens:             math.MaxInt64,
+		PriceTierInputTokens:     math.MaxInt64,
+		ReasoningTokens:          math.MaxInt64,
+	}
+	raw, err := record.EncodeHoldUsage(&record.Snapshot{
+		Usage:    fmt.Appendf(nil, `{"tokens":%d}`, int64(math.MaxInt64)),
+		Counts:   counts,
+		Endpoint: strings.Repeat("\x1c", record.MaxEndpoint),
+	})
+	if err != nil || len(raw) != record.MaxWrappedUsageBytes {
+		t.Fatalf("maxWrappedUsage: len=%d err=%v, want %d", len(raw), err, record.MaxWrappedUsageBytes)
+	}
+	return raw
+}
+
+func TestCommitValidateSharedHoldUsageFixture(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "testdata", "hold_usage_cases_v1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Version int `json:"version"`
+		Cases   []struct {
+			Name         string  `json:"name"`
+			RawHex       *string `json:"raw_hex"`
+			AcceptStored bool    `json:"accept_stored"`
+			AcceptCommit bool    `json:"accept_commit"`
+			Reason       string  `json:"reason"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Version != 1 || len(doc.Cases) == 0 {
+		t.Fatalf("unexpected fixture version=%d len=%d", doc.Version, len(doc.Cases))
+	}
+
+	ref := LeaseRef{Workspace: "ws-fix", LeaseID: "lease-fix"}
+	var sawWrapperAccepted, sawEmptyNonNilRejected bool
+	for _, tc := range doc.Cases {
+		var raw []byte
+		if tc.RawHex != nil {
+			if *tc.RawHex == "" {
+				raw = []byte{}
+			} else {
+				raw, err = hex.DecodeString(*tc.RawHex)
+				if err != nil {
+					t.Fatalf("%s: decode hex: %v", tc.Name, err)
+				}
+			}
+		}
+		h := hold("a1", 10)
+		h.SnapshotUsage = raw
+		if raw != nil {
+			h.SnapshotSeq = spanner.NullInt64{Int64: 1, Valid: true}
+			h.RunningCharge = spanner.NullInt64{Int64: 0, Valid: true}
+			h.SnapshotOwnerSeq = spanner.NullInt64{Int64: 2, Valid: true}
+		}
+		err := (CommitRequest{Ref: ref, PutHolds: []HoldRow{h}}).validate()
+		if tc.AcceptCommit {
+			if err != nil {
+				t.Errorf("%s: got %v, want nil (%s)", tc.Name, err, tc.Reason)
+			}
+			if len(raw) >= 2 && raw[0] == record.HoldUsageMagic && raw[1] == record.HoldUsageVersion {
+				sawWrapperAccepted = true
+			}
+		} else {
+			assertLocalSentinel(t, tc.Name, err, errInvalidCommit)
+			if raw != nil && len(raw) == 0 && tc.AcceptStored {
+				sawEmptyNonNilRejected = true
+			}
+		}
+
+		// Without SnapshotOwnerSeq, only nil (SQL NULL) may pass.
+		orphan := hold("a1", 10)
+		orphan.SnapshotUsage = raw
+		oerr := (CommitRequest{Ref: ref, PutHolds: []HoldRow{orphan}}).validate()
+		if raw == nil {
+			if oerr != nil {
+				t.Errorf("%s (no seq): got %v, want nil", tc.Name, oerr)
+			}
+		} else {
+			assertLocalSentinel(t, tc.Name+"/orphan", oerr, errInvalidCommit)
+		}
+	}
+	if !sawWrapperAccepted {
+		t.Fatal("fixture did not cover an accepted canonical 0x01 0x01 wrapper")
+	}
+	if !sawEmptyNonNilRejected {
+		t.Fatal("fixture did not cover empty non-nil rejection")
+	}
+
+	// Nil SnapshotUsage is also accepted beside valid snapshot sequence columns.
+	hNilWithSeq := snapped("a1", 10, 0, 2)
+	if err := (CommitRequest{Ref: ref, PutHolds: []HoldRow{hNilWithSeq}}).validate(); err != nil {
+		t.Fatalf("nil SnapshotUsage with valid seq: %v", err)
+	}
+}
+
+func TestCommitValidateHoldSnapshotGuardsAndWinnerKind(t *testing.T) {
+	ctx := context.Background()
+	fake, client := storetest.StartFakeSpanner(t)
+	db := newFakeCommitDB(fake)
+	s, err := New(client, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := LeaseRef{Workspace: "ws-val", LeaseID: "lease-val"}
+	neighbor := LeaseRef{Workspace: "ws-val", LeaseID: "lease-ok"}
+
+	if len(holdColumns) != 14 || HoldWriteMutations != 18 {
+		t.Fatalf("holdColumns=%d HoldWriteMutations=%d, want 14 and 18", len(holdColumns), HoldWriteMutations)
+	}
+
+	wrapped := maxWrappedUsage(t)
+	validSnap := func() HoldRow {
+		h := snapped("a1", 10, 0, 2)
+		h.SnapshotHash = bytes.Repeat([]byte{0xab}, 32)
+		h.SnapshotUsage = []byte(`{"tokens":5}`)
+		h.ReapBasis = []byte("basis")
+		return h
+	}
+	withWrapped := validSnap()
+	withWrapped.SnapshotUsage = wrapped
+	unlistedBoot := hold("a2", 10)
+	unlistedBoot.Boot = []byte("boot")
+	for name, req := range map[string]CommitRequest{
+		"legacy snapshot":  {Ref: ref, PutHolds: []HoldRow{validSnap()}},
+		"wrapped snapshot": {Ref: ref, PutHolds: []HoldRow{withWrapped}},
+		"unlisted boot":    {Ref: ref, PutHolds: []HoldRow{unlistedBoot}},
+		"all valid winners": {Ref: ref, Winners: []Winner{
+			{AuthorizationID: "w1", Kind: "settle", Charge: 1, RecordID: "o1"},
+			{AuthorizationID: "w2", Kind: "refund", Charge: 0, RecordID: "o2"},
+			{AuthorizationID: "w3", Kind: "reap", Charge: 2, RecordID: "o3"},
+			{AuthorizationID: "w4", Kind: "release", Charge: 0, RecordID: "o4"},
+		}},
+	} {
+		if err := req.validate(); err != nil {
+			t.Errorf("valid case %q rejected: %v", name, err)
+		}
+	}
+
+	mutateSnap := func(fn func(*HoldRow)) CommitRequest {
+		h := validSnap()
+		fn(&h)
+		return CommitRequest{Ref: ref, PutHolds: []HoldRow{h}}
+	}
+	mutatePlain := func(fn func(*HoldRow)) CommitRequest {
+		h := hold("a1", 10)
+		fn(&h)
+		return CommitRequest{Ref: ref, PutHolds: []HoldRow{h}}
+	}
+	for name, bad := range map[string]CommitRequest{
+		"missing owner seq":          mutateSnap(func(h *HoldRow) { h.SnapshotOwnerSeq = spanner.NullInt64{} }),
+		"owner seq without snap seq": mutatePlain(func(h *HoldRow) { h.SnapshotOwnerSeq = spanner.NullInt64{Int64: 1, Valid: true} }),
+		"owner seq zero":             mutateSnap(func(h *HoldRow) { h.SnapshotOwnerSeq.Int64 = 0 }),
+		"owner seq negative":         mutateSnap(func(h *HoldRow) { h.SnapshotOwnerSeq.Int64 = -1 }),
+		"orphan hash":                mutatePlain(func(h *HoldRow) { h.SnapshotHash = []byte("h") }),
+		"orphan empty hash":          mutatePlain(func(h *HoldRow) { h.SnapshotHash = []byte{} }),
+		"orphan usage":               mutatePlain(func(h *HoldRow) { h.SnapshotUsage = []byte("{}") }),
+		"orphan empty usage":         mutatePlain(func(h *HoldRow) { h.SnapshotUsage = []byte{} }),
+		"orphan basis":               mutatePlain(func(h *HoldRow) { h.ReapBasis = []byte("b") }),
+		"orphan empty basis":         mutatePlain(func(h *HoldRow) { h.ReapBasis = []byte{} }),
+		"empty hash with seq":        mutateSnap(func(h *HoldRow) { h.SnapshotHash = []byte{} }),
+		"empty usage with seq":       mutateSnap(func(h *HoldRow) { h.SnapshotUsage = []byte{} }),
+		"empty basis with seq":       mutateSnap(func(h *HoldRow) { h.ReapBasis = []byte{} }),
+		"bad usage prefix":           mutateSnap(func(h *HoldRow) { h.SnapshotUsage = []byte("u") }),
+		"bad winner kind empty":      {Ref: ref, Winners: []Winner{{AuthorizationID: "w", Kind: "", RecordID: "r"}}},
+		"bad winner kind unknown":    {Ref: ref, Winners: []Winner{{AuthorizationID: "w", Kind: "unknown", RecordID: "r"}}},
+		"bad winner kind Settle":     {Ref: ref, Winners: []Winner{{AuthorizationID: "w", Kind: "Settle", RecordID: "r"}}},
+		"bad winner kind fold":       {Ref: ref, Winners: []Winner{{AuthorizationID: "w", Kind: "\u017fettle", RecordID: "r"}}},
+	} {
+		fake.Reset()
+		_, _, err := s.Commit(ctx, []CommitRequest{bad, {Ref: neighbor, AppliedSeq: 1}})
+		assertLocalSentinel(t, name, err, errInvalidCommit)
+		if n := fake.RPCCount(); n != 0 {
+			t.Errorf("%s: issued %d RPCs before rejecting", name, n)
+		}
+	}
+
+	// Verify wrapped commit emits 14 supplied columns per hold and stays within WriteBytes.
+	fake.Reset()
+	db.addLease(ref, "open", []int64{0}, 1000, 0)
+	holds := make([]HoldRow, 10)
+	for i := range holds {
+		h := withWrapped
+		h.AuthorizationID = fmt.Sprintf("w-%d", i)
+		holds[i] = h
+	}
+	req := CommitRequest{Ref: ref, AppliedSeq: 2, PutHolds: holds}
+	if _, _, err := s.Commit(ctx, []CommitRequest{req}); err != nil {
+		t.Fatalf("wrapped commit failed: %v", err)
+	}
+	commits := fake.Commits()
+	if len(commits) != 1 {
+		t.Fatalf("got %d commits, want 1", len(commits))
+	}
+	holdMuts := 0
+	for _, m := range commits[0].GetMutations() {
+		if w := m.GetInsertOrUpdate(); w != nil && w.GetTable() == "tr_lease_hold" {
+			holdMuts++
+			if len(w.GetColumns()) != 14 {
+				t.Fatalf("tr_lease_hold mutation supplied %d columns, want 14", len(w.GetColumns()))
+			}
+		}
+	}
+	if holdMuts != len(holds) {
+		t.Fatalf("got %d tr_lease_hold mutations, want %d", holdMuts, len(holds))
+	}
+	if wire, budget := proto.Size(commits[0]), req.WriteBytes(-1); wire > budget {
+		t.Fatalf("wire %d > WriteBytes %d", wire, budget)
+	}
+}
+
+func TestCommitWrappedHoldUsageEmulator(t *testing.T) {
+	s := spikeStore(t)
+	ctx := context.Background()
+	ref := grantLease(t, s, 30, 100)
+	wrapped := maxWrappedUsage(t)
+	h := snapped("a1", 10, 4, 2)
+	h.SnapshotHash = bytes.Repeat([]byte{0x11}, 32)
+	h.SnapshotUsage = wrapped
+	h.ReapBasis = []byte("terms")
+	got := commitOne(t, s, CommitRequest{Ref: ref, AppliedSeq: 2, PutHolds: []HoldRow{h}})
+	if got.Refused != "" {
+		t.Fatalf("commit wrapped: %+v", got)
+	}
+	loaded, err := s.Load(ctx, ref)
+	if err != nil || len(loaded.Holds) != 1 || !bytes.Equal(loaded.Holds[0].SnapshotUsage, wrapped) {
+		t.Fatalf("load wrapped: %+v %v", loaded.Holds, err)
+	}
+	// Replace wrapped back to legacy and verify.
+	h.SnapshotUsage = []byte(`{"tokens":9}`)
+	h.SnapshotOwnerSeq = spanner.NullInt64{Int64: 3, Valid: true}
+	got = commitOne(t, s, CommitRequest{Ref: ref, ReadVersion: got.NewVersion, AppliedSeq: 3, PutHolds: []HoldRow{h}})
+	if got.Refused != "" {
+		t.Fatalf("commit legacy: %+v", got)
+	}
+	loaded, err = s.Load(ctx, ref)
+	if err != nil || len(loaded.Holds) != 1 || string(loaded.Holds[0].SnapshotUsage) != `{"tokens":9}` {
+		t.Fatalf("load legacy: %+v %v", loaded.Holds, err)
+	}
+	// Invalid usage or missing SnapshotOwnerSeq is rejected as LocalError and leaves the row untouched.
+	bad := h
+	bad.SnapshotUsage = []byte{0x01, 0x02}
+	_, _, err = s.Commit(ctx, []CommitRequest{{Ref: ref, ReadVersion: got.NewVersion, AppliedSeq: 4, PutHolds: []HoldRow{bad}}})
+	assertLocalSentinel(t, "emulator bad usage", err, errInvalidCommit)
+	noSeq := h
+	noSeq.SnapshotOwnerSeq = spanner.NullInt64{}
+	_, _, err = s.Commit(ctx, []CommitRequest{{Ref: ref, ReadVersion: got.NewVersion, AppliedSeq: 4, PutHolds: []HoldRow{noSeq}}})
+	assertLocalSentinel(t, "emulator missing owner seq", err, errInvalidCommit)
+	loaded, err = s.Load(ctx, ref)
+	if err != nil || len(loaded.Holds) != 1 || string(loaded.Holds[0].SnapshotUsage) != `{"tokens":9}` {
+		t.Fatalf("row changed after rejected commit: %+v %v", loaded.Holds, err)
+	}
 }

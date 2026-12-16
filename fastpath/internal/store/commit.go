@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"cloud.google.com/go/spanner"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 )
 
 // Authoritative pack and whole-transaction commit budgets.
@@ -430,7 +432,7 @@ func (r CommitRequest) validate() error {
 		if w.AuthorizationID == "" || w.RecordID == "" || w.Charge < 0 || won[w.AuthorizationID] {
 			return LocalError{Err: fmt.Errorf("%w: winner %+v is not one winner of an authorization", errInvalidCommit, w)}
 		}
-		if w.Kind != "settle" && w.Kind != "refund" && w.Kind != "reap" && w.Kind != "release" {
+		if !validWinnerKind(w.Kind) {
 			return LocalError{Err: fmt.Errorf("%w: winner of kind %q", errInvalidCommit, w.Kind)}
 		}
 		won[w.AuthorizationID] = true
@@ -440,6 +442,21 @@ func (r CommitRequest) validate() error {
 		if h.AuthorizationID == "" || h.Estimate < 0 || put[h.AuthorizationID] || won[h.AuthorizationID] ||
 			h.SnapshotSeq.Valid != h.RunningCharge.Valid || (h.Ceiling.Valid && h.Ceiling.Int64 <= h.Estimate) {
 			return LocalError{Err: fmt.Errorf("%w: hold %s is not one open hold", errInvalidCommit, h.AuthorizationID)}
+		}
+		if h.SnapshotOwnerSeq.Valid != h.SnapshotSeq.Valid || (h.SnapshotOwnerSeq.Valid && h.SnapshotOwnerSeq.Int64 < 1) {
+			return LocalError{Err: fmt.Errorf("%w: hold %s snapshot owner seq must be positive beside snapshot",
+				errInvalidCommit, h.AuthorizationID)}
+		}
+		if !h.SnapshotOwnerSeq.Valid && (h.SnapshotHash != nil || h.SnapshotUsage != nil || h.ReapBasis != nil) {
+			return LocalError{Err: fmt.Errorf("%w: hold %s carries orphaned snapshot column", errInvalidCommit, h.AuthorizationID)}
+		}
+		if (h.SnapshotHash != nil && len(h.SnapshotHash) == 0) ||
+			(h.SnapshotUsage != nil && len(h.SnapshotUsage) == 0) ||
+			(h.ReapBasis != nil && len(h.ReapBasis) == 0) {
+			return LocalError{Err: fmt.Errorf("%w: hold %s has empty non-null snapshot bytes", errInvalidCommit, h.AuthorizationID)}
+		}
+		if err := record.ValidateStoredHoldUsage(h.SnapshotUsage); err != nil {
+			return LocalError{Err: fmt.Errorf("%w: hold %s snapshot usage: %v", errInvalidCommit, h.AuthorizationID, err)}
 		}
 		put[h.AuthorizationID] = true
 	}

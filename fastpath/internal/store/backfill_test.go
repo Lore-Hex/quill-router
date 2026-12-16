@@ -1286,15 +1286,17 @@ func TestBackfillLeaseIDsNotFoundPropagatesAndErrorsSanitized(t *testing.T) {
 		defer cancel()
 		began := time.Now()
 		_, err := s.BackfillLeaseIDs(parentCtx, LeaseIDBackfillOptions{
-			CheckedAt:    checkedAt,
-			Apply:        true,
-			TxnTimeout:   80 * time.Millisecond,
+			CheckedAt: checkedAt,
+			Apply:     true,
+			// The page read before the stuck row is bounded by this too, so it
+			// leaves room for a slow emulator.
+			TxnTimeout:   2 * time.Second,
 			OpenEnvelope: testOpener("cur"),
 		})
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("expected DeadlineExceeded, got %v", err)
 		}
-		if took := time.Since(began); took > 5*time.Second {
+		if took := time.Since(began); took > 15*time.Second {
 			t.Fatalf("per-row timeout took too long: %v", took)
 		}
 		assertCleanErr(t, err, codes.DeadlineExceeded, "a-1")

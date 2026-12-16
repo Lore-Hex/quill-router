@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -597,17 +596,17 @@ func (s *Store) CheckWinners(ctx context.Context, workspace string) ([]string, e
 	charged := map[string]*big.Int{}
 	var problems []string
 	err := ro.QueryWithOptions(ctx, spanner.Statement{
-		SQL: `SELECT lease_id, commit_version, pack FROM tr_lease_winners WHERE workspace_id = @w
+		SQL: `SELECT lease_id, commit_version, pack, winner_count FROM tr_lease_winners WHERE workspace_id = @w
 		       ORDER BY lease_id, commit_version`, Params: map[string]any{"w": workspace}},
 		lowPriority("audit")).Do(func(row *spanner.Row) error {
 		var lease string
-		var version int64
+		var version, winnerCount int64
 		var body []byte
-		if err := row.Columns(&lease, &version, &body); err != nil {
+		if err := row.Columns(&lease, &version, &body, &winnerCount); err != nil {
 			return err
 		}
-		var decoded pack
-		if err := json.Unmarshal(body, &decoded); err != nil {
+		winners, err := decodePackStrict(body, winnerCount)
+		if err != nil {
 			return fmt.Errorf("store: pack %d of lease %s: %w", version, lease, err)
 		}
 		if decided[lease] == nil {
@@ -616,7 +615,7 @@ func (s *Store) CheckWinners(ctx context.Context, workspace string) ([]string, e
 		if charged[lease] == nil {
 			charged[lease] = new(big.Int)
 		}
-		for _, w := range decoded.Winners {
+		for _, w := range winners {
 			charged[lease].Add(charged[lease], big.NewInt(w.Charge))
 			if prev, ok := decided[lease][w.AuthorizationID]; ok {
 				problems = append(problems, fmt.Sprintf("lease %s decides authorization %s twice: %s in pack %d and %s in pack %d",
