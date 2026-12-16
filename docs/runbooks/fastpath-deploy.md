@@ -212,11 +212,12 @@ Pin either release on the serving nodes, one at a time, and then on
 the load generator. Before the first, audit each workspace with a lease
 with that release's own `fastpathctl`, since the one a node has installed
 does not look at the holds. On a node, with the release's commit and the
-`sha256sums` of its entry ("Taking a pinned release"):
+`sha256sums` of its entry ("Pinning a release"):
 
 ```bash
 (
 set -euo pipefail
+DB=projects/quill-cloud-proxy/instances/trusted-router-nam6/databases/trusted-router
 AUDIT="$(mktemp -d)"
 cd "$AUDIT"
 gcloud storage cp gs://tr-fastpath-releases-quill-cloud-proxy/fastpath/COMMIT/SHA256SUMS .

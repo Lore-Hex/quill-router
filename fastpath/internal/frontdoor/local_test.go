@@ -609,16 +609,17 @@ func TestDirectCopiesWhatItHandsTheOwner(t *testing.T) {
 		f := newLocalWith(t, func(c *owner.Config) { c.RecordFullHeartbeat = true })
 		d := Direct{"node-a": f.local}
 		_, e := f.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 40, Stream: true, Boot: []byte("boot")})
+		// last waits for the owner to finish, its record's acknowledgement
+		// included, so that nothing holds its locks when the clock is held again.
 		last := func(kind record.Kind) record.Record {
 			t.Helper()
-			for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
-				f.log.mu.Lock()
-				records := slices.Clone(f.log.records[e.Lease])
-				f.log.mu.Unlock()
-				for i := len(records) - 1; i >= 0; i-- {
-					if r, err := record.Decode(records[i]); err == nil && r.Kind == kind {
-						return r
-					}
+			synctest.Wait()
+			f.log.mu.Lock()
+			records := slices.Clone(f.log.records[e.Lease])
+			f.log.mu.Unlock()
+			for i := len(records) - 1; i >= 0; i-- {
+				if r, err := record.Decode(records[i]); err == nil && r.Kind == kind {
+					return r
 				}
 			}
 			t.Fatalf("no %s record", kind)

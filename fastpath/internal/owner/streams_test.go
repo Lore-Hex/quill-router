@@ -1224,7 +1224,9 @@ func TestInvalidCountsAreRefusedBeforeTheLock(t *testing.T) {
 
 	for _, recordFull := range []bool{false, true} {
 		t.Run(fmt.Sprintf("recordFull=%v", recordFull), func(t *testing.T) {
-			f := newFixture(t, 1000, nil, func(c *Config) { c.RecordFullHeartbeat = recordFull })
+			f := newFixture(t, 1000, nil, func(c *Config) {
+				c.RecordFullHeartbeat, c.AnswerWait = recordFull, time.Minute // no answer here waits for it
+			})
 			fullAuth := f.admit(t, 100, true)
 			fullDeadline, err := f.lease.Heartbeat(ctx, fullAuth, HeartbeatOf{
 				GatewaySeq: 1, Hash: sum("h1"), Usage: 10, Running: 20, Basis: []byte("terms"),
