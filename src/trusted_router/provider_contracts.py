@@ -323,6 +323,11 @@ NEMOTRON_DECISION = "nvidia/nemotron-3.5-decision-8b"
 NEMOTRON_DECISION_NATIVE = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"
 DEEPINFRA_DECISIONS = {**{mid: mid for mid in DREX_DECISIONS}, NEMOTRON_DECISION: NEMOTRON_DECISION_NATIVE}
 SOLAR_DECISIONS = frozenset({"upstage/solar-decide", "upstage/solar-decide-flash"})
+TINFOIL_DECISIONS = {
+    "tinfoil/decision-small": "vllm-sr/d3-mini",
+    "tinfoil/decision-medium": "vllm-sr/d3-flash",
+    "tinfoil/decision-large": "vllm-sr/d3",
+}
 KEV_DECISION = "jaredpalmer/kev-4b"
 KEV_NATIVE = "Kev-4B"
 FIREWORKS_NATIVE_PROTOCOLS = {
@@ -338,6 +343,8 @@ SYSTEM_ONE_ROUTES = {
     "microsoft/microsoft-decision-1.1": ("azure", "tr-decision-1-1"),
     **{mid: ("deepinfra", native) for mid, native in DEEPINFRA_DECISIONS.items()},
     **{mid: ("upstage", mid.removeprefix("upstage/")) for mid in SOLAR_DECISIONS},
+    # Same single prepaid route contract. The gateway uses Tinfoil's native /decisions wire.
+    **{mid: ("tinfoil", mid.removeprefix("tinfoil/")) for mid in TINFOIL_DECISIONS},
     KEV_DECISION: ("siliconflow", KEV_NATIVE),
 }
 COHERE_COMMAND_NATIVE = frozenset({"command-r7b-12-2024", "command-r-08-2024", "command-r-plus-08-2024"})
