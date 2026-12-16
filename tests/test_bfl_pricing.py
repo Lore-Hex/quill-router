@@ -410,18 +410,22 @@ def test_quality_regular_price_refuses_a_competing_price_anywhere(card: str) -> 
         assert not bfl._quality_regular_price(page), page
 
 
-def test_quality_regular_price_refuses_a_sale_in_the_shared_panel() -> None:
+def test_quality_regular_price_refuses_a_sale_shown_outside_the_card() -> None:
     sizes = (("1K", "0.03"), ("1.5K", "0.042"), ("2K", "0.06"), ("2.5K", "0.13"), ("3.5K", "0.203"), ("4K", "0.28"))
     rows = "".join(f"<div><dt>{size}</dt><dd>${price}/img</dd></div>" for size, price in sizes)
     card = f"<article><h3>FLUX 3.1 Image Quality</h3><dl>{rows}</dl></article>"
     fast = card.replace("Quality", "Fast")
     other = card.replace("FLUX 3.1 Image Quality", "FLUX 3 Image")
 
-    def page(panel_note: str = "", sibling: str = fast, elsewhere: str = "") -> str:
+    def page(panel_note: str = "", sibling: str = fast, elsewhere: str = "", tab: str = "", top: str = "") -> str:
         return (
-            f"<section><h2>FLUX 3.1 Image</h2><div class='pricing-panel'><p>Price per Image {panel_note}</p>"
+            f"{top}<nav><a>FLUX 3.1 Image</a><a>FLUX 3 Image</a></nav><div><button>FLUX 3.1 Video <i>50% off</i></button>"
+            f"<button>FLUX 3.1 Image {tab}</button><button>FLUX 3 Image</button></div>"
+            f"<section><div><h2>FLUX 3.1 Image</h2><div class='pricing-panel'><p>Price per Image {panel_note}</p>"
             f"<div>{sibling}{card}</div><a>Try now</a></div>"
-            f"<div class='pricing-panel'><p>{elsewhere}</p>{other}</div></section>"
+            f"</div><div><h2>FLUX 3 Image</h2><div class='pricing-panel'><p>{elsewhere}</p>{other}</div></div>"
+            "<div class='pricing-panel'><select></select><p>50% off until 17 Dec</p></div>"
+            "<div class='pricing-panel'><p>Custom pricing, volume discounts</p></div></section>"
         )
 
     assert bfl._quality_regular_price(page())
@@ -430,6 +434,9 @@ def test_quality_regular_price_refuses_a_sale_in_the_shared_panel() -> None:
     assert bfl._quality_regular_price(page(sibling=fast.replace("</h3>", " <b>50% off until 17 Dec</b></h3>")))
     for note in ("50% off until 17 Dec", "Quality 1K now $0.015/img", "Half price this week", "Launch discount"):
         assert not bfl._quality_regular_price(page(panel_note=note)), note
+        assert not bfl._quality_regular_price(page(tab=f"<b>{note}</b>")), note
+    for banner in ("50% off all image models", "Half price this week", "Holiday sale"):
+        assert not bfl._quality_regular_price(page(top=f"<div><p>{banner}</p></div>")), banner
 
 
 def test_flux31_refresh_lifecycle_updates_manifest_and_catalog(

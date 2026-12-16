@@ -25,7 +25,10 @@ FLUX3 = "black-forest-labs/flux-3-image"
 FLUX31 = "black-forest-labs/flux-3-1-image"
 UNQUALIFIED_TARIFF = "unqualified-tariff"
 _QUALITY_TITLE = "FLUX 3.1 Image Quality"
-_FAMILY_TITLE = "FLUX 3.1 Image"
+_FAMILY = re.compile(r"FLUX 3\.1 Image\b", re.IGNORECASE)
+_OTHER_FAMILY = re.compile(r"FLUX(?! 3\.1 Image\b)", re.IGNORECASE)
+_ANY_MODEL = re.compile(r"FLUX(?:[ .]\d+(?:\.\d+)?)?(?: (?:Image|Video))?", re.IGNORECASE)
+_SITE_SALE = re.compile(r"\d\s*% (?:off|discount)|\bhalf[- ](?:price|off)\b|\bsale\b", re.IGNORECASE)
 _ALLOWED_CARD_TAGS = frozenset(
     {"article", "h3", "span", "a", "dl", "div", "dt", "dd", "ul", "li", "br"}
 )
@@ -181,23 +184,50 @@ def _has_blocked_marker(el: Tag) -> bool:
     )
 
 
-def _family_text_outside_cards(article: Tag) -> str:
-    """Headings and notes shared by the FLUX 3.1 Image cards, which can carry a sale."""
-    panel: Tag = article
-    for parent in article.parents:
-        if any(
-            not _squash(card.get_text()).startswith(_squash(_FAMILY_TITLE))
-            for card in parent.find_all("article")
-        ):
-            break
-        panel = parent
-        if "pricing-panel" in (parent.get("class") or ()):
-            break
-    return " ".join(
-        t
-        for t in panel.find_all(string=True)
-        if type(t) is NavigableString and t.find_parent("article") is None
+def _text_outside_cards(el: Tag) -> str:
+    return _norm_text(
+        " ".join(
+            t
+            for t in el.find_all(string=True)
+            if type(t) is NavigableString and t.find_parent("article") is None
+        )
     )
+
+
+def _sale_outside_cards(soup: BeautifulSoup) -> bool:
+    """Whether a sale outside the price cards could cover FLUX 3.1 Image.
+
+    Each text belongs to the models named in the smallest element around it:
+    a tab, a heading or a whole panel.
+    """
+    for text in soup.find_all(string=True):
+        if type(text) is not NavigableString or text.find_parent("article") is not None:
+            continue
+        if _FAMILY.search(_norm_text(text)):
+            for parent in text.parents:
+                if _OTHER_FAMILY.search(_norm_text(parent.get_text(" "))):
+                    break
+                if _SALE_TERM.search(_text_outside_cards(parent)):
+                    return True
+        if _SITE_SALE.search(_norm_text(text)):
+            # The calculator shows the sale of whichever model is selected in it.
+            if any(
+                parent.find("select") is not None
+                for parent in text.parents
+                if "pricing-panel" in (parent.get("class") or ())
+            ):
+                continue
+            named = next(
+                (
+                    {m.casefold() for m in _ANY_MODEL.findall(around)}
+                    for around in (_norm_text(parent.get_text(" ")) for parent in text.parents)
+                    if _ANY_MODEL.search(around)
+                ),
+                set(),
+            )
+            if len(named) != 1 or _FAMILY.search(next(iter(named))):
+                return True
+    return False
 
 
 def _quality_regular_price(html: str) -> bool:
@@ -251,7 +281,7 @@ def _quality_regular_price(html: str) -> bool:
         return False
     if any(_has_blocked_marker(el) for el in (article, *article.find_all(True))):
         return False
-    if _SALE_TERM.search(_family_text_outside_cards(article)):
+    if _sale_outside_cards(soup):
         return False
     children = article.find_all(True, recursive=False)
     if (
