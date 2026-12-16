@@ -77,6 +77,8 @@ from trusted_router import (
     storage_gcp_authorize,
     storage_gcp_counter_dml,
     storage_gcp_credit_debt,
+    storage_gcp_generation_records,
+    storage_gcp_generations,
     storage_gcp_io,
     storage_gcp_leased_key_usage,
     storage_gcp_request_records,
@@ -690,10 +692,27 @@ def _verify_retention_timestamps(
                     ret_entries.append(("authorization", auth_id, commit.auth_changes[auth_id], target_done_ts))
                 if res_id is not None and res_id in commit.res_changes:
                     ret_entries.append(("reservation", res_id, commit.res_changes[res_id], set(done_ts_by_res.get(res_id, ()))))
-                if commit.owner in _DONE_RETENTION_OWNERS and auth_id is not None:
-                    for done_rid in sorted(_done_outbox_reservation_ids(commit, auth_id)):
-                        if done_rid != res_id and done_rid in commit.res_changes:
-                            ret_entries.append(("reservation", done_rid, commit.res_changes[done_rid], set(done_ts_by_res.get(done_rid, ()))))
+                if commit.owner in _OUTBOX_ROW_RETENTION_OWNERS:
+                    for rid_k in sorted(commit.res_changes):
+                        if rid_k != res_id:
+                            ret_entries.append(("reservation", rid_k, commit.res_changes[rid_k], set(done_ts_by_res.get(rid_k, ()))))
+            owner_arm_rids: frozenset[str] = frozenset()
+            owner_clear_rids: frozenset[str] = frozenset()
+            if commit.owner in _OUTBOX_ROW_RETENTION_OWNERS:
+                if is_unrelated:
+                    ret_auths = {k[0] for k in commit.done_outbox} | {k[0] for k in commit.outbox_post}
+                elif auth_id is not None:
+                    ret_auths = {auth_id}
+                else:
+                    ret_auths = set()
+                arm_acc: set[str] = set()
+                clear_acc: set[str] = set()
+                for r_aid in ret_auths:
+                    r_arm, r_clear = _outbox_retention_reservations(commit, r_aid)
+                    arm_acc.update(r_arm)
+                    clear_acc.update(r_clear)
+                owner_arm_rids = frozenset(arm_acc)
+                owner_clear_rids = frozenset(clear_acc)
             defer_auths: set[str] = set()
             defer_res: set[str] = set()
             if commit.owner == "outbox_park":
@@ -701,9 +720,6 @@ def _verify_retention_timestamps(
                     pre_r = commit.outbox_pre.get(ob_k)
                     if pre_r is not None and pre_r.get("status") == "pending" and post_r.get("status") == "pending":
                         defer_auths.add(ob_k[0])
-                        pre_rid = pre_r.get("reservation_id")
-                        if type(pre_rid) is str and pre_rid and _strict_same(pre_rid, post_r.get("reservation_id")):
-                            defer_res.add(pre_rid)
             elif commit.owner in _HANDLER_ENQUEUE_OWNERS:
                 admit_ok = (
                     {
@@ -726,24 +742,17 @@ def _verify_retention_timestamps(
             elif commit.owner == "outbox_enqueue":
                 for ob_k, post_r in commit.outbox_post.items():
                     pre_r = commit.outbox_pre.get(ob_k)
-                    if (pre_r is None or pre_r.get("status") == "pending") and post_r.get("status") in _OUTBOX_GUARD_STATUSES:
+                    if (pre_r is None or pre_r.get("status") == "pending") and post_r.get("status") == "pending":
                         defer_auths.add(ob_k[0])
-                        post_rid = post_r.get("reservation_id")
-                        if type(post_rid) is str and post_rid:
-                            defer_res.add(post_rid)
-            elif commit.owner == "outbox_mark":
+            elif commit.owner == "outbox_mark" and not commit.done_outbox:
                 for ob_k, post_r in commit.outbox_post.items():
                     pre_r = commit.outbox_pre.get(ob_k)
                     if (
-                        ob_k not in commit.done_outbox
-                        and pre_r is not None
+                        pre_r is not None
                         and pre_r.get("status") == "pending"
                         and post_r.get("status") in _OUTBOX_GUARD_STATUSES
                     ):
                         defer_auths.add(ob_k[0])
-                        pre_rid = pre_r.get("reservation_id")
-                        if type(pre_rid) is str and pre_rid and _strict_same(pre_rid, post_r.get("reservation_id")):
-                            defer_res.add(pre_rid)
             for label, row_id, (pre_ta, post_ta, post_settled, guarded_after), done_ts_set in ret_entries:
                 if not post_settled:
                     assert post_ta is None, (case_id, label, "unsettled row has terminal_at", post_ta)
@@ -755,8 +764,10 @@ def _verify_retention_timestamps(
                             if label == "reservation"
                             else row_id in commit.done_outbox_guarded_auths
                         )
-                        if commit.owner == "outbox_mark":
-                            can_clear = done_guarded or (row_id in (defer_res if label == "reservation" else defer_auths))
+                        if label == "reservation" and commit.owner in _OUTBOX_ROW_RETENTION_OWNERS:
+                            can_clear = row_id in owner_clear_rids
+                        elif commit.owner == "outbox_mark":
+                            can_clear = done_guarded or (row_id in defer_auths)
                         elif commit.owner in _RETENTION_DEFER_OUTBOX_OWNERS:
                             can_clear = row_id in (defer_res if label == "reservation" else defer_auths)
                         elif commit.owner in ("leased_finalize", "zero_reap_settle"):
@@ -779,6 +790,12 @@ def _verify_retention_timestamps(
                         ref_done_aids = done_aids_by_res.get(row_id)
                         assert not (ref_done_aids and all(aid in commit.done_outbox_guarded_auths for aid in ref_done_aids)), (
                             case_id, label, "terminal_at armed while sibling outstanding", post_ta,
+                        )
+                    if label == "reservation" and commit.owner in _OUTBOX_ROW_RETENTION_OWNERS:
+                        assert row_id in owner_arm_rids, (
+                            case_id, label, row_id, commit.owner,
+                            "armed unreferenced retention terminal_at on non-arming or outbox-bound owner",
+                            post_ta,
                         )
                     if done_ts_set:
                         assert len(done_ts_set) == 1 and type(post_ta) is str and post_ta in done_ts_set, (
@@ -2949,19 +2966,17 @@ def _verify_commit_scope(
             assert scope.auth_id is not None and a_k == scope.auth_id, (
                 *ctx, "owned commit wrote unexpected authorization", scope.auth_id, a_k,
             )
-        # Both zero_reap_settle and outbox_mark resolve retention through _mark_done_tx on the
-        # outbox-returned reservation_id (storage_gcp_settle_outbox.py:142-169, 430-467,
-        # 834-838, 892-899; settle_outbox_apply.py:805-819; settle_outbox_drain.py:643-644).
-        done_res_ids = (
-            _done_outbox_reservation_ids(commit, scope.auth_id)
-            if commit.owner in _DONE_RETENTION_OWNERS and scope.auth_id is not None
-            else frozenset()
-        )
-        done_res_only = commit.owner == "zero_reap_settle" or (
-            commit.owner == "outbox_mark" and bool(commit.done_outbox)
-        )
+        # Outbox retention owners target the reservation_id named by their own outbox row
+        # rather than scope.res_id (storage_gcp_settle_outbox.py:103-109, 142-169, 284-285,
+        # 333-336, 430-467, 582-590, 610-663, 834-899, 972-994, 1011-1060).
+        use_outbox_res = commit.owner in _OUTBOX_ROW_RETENTION_OWNERS
+        if use_outbox_res and scope.auth_id is not None:
+            arm_res_ids, clear_res_ids = _outbox_retention_reservations(commit, scope.auth_id)
+            outbox_res_ids = arm_res_ids | clear_res_ids
+        else:
+            outbox_res_ids = frozenset()
         for r_k in sorted(set(commit.res_written) | set(commit.res_pre) | set(commit.res_post)):
-            allowed_res = r_k in done_res_ids if done_res_only else (scope.res_id is not None and r_k == scope.res_id)
+            allowed_res = r_k in outbox_res_ids if use_outbox_res else (scope.res_id is not None and r_k == scope.res_id)
             assert allowed_res, (
                 *ctx, "owned commit wrote unexpected reservation", scope.res_id, r_k,
             )
@@ -3195,22 +3210,23 @@ def _parse_zero_reap_check_iso(raw_iso: str) -> dt.datetime:
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=dt.UTC)
 
 
-def _pending_intent_has_valid_generation(
+def _rebuild_pending_intent_generation(
+    auth_id: str,
     pre_auth: Mapping[str, Any],
     live_intent: Mapping[str, Any],
-) -> bool:
-    """Mirror storage_gcp.py:6292-6297 using production's frozen generation helper."""
+) -> storage_models.Generation | None:
+    """Mirror storage_gcp.py:6292-6304 using production's frozen generation helper."""
     if live_intent.get("status") != "pending":
-        return True
+        return None
     raw_payload = pre_auth.get("payload")
     if type(raw_payload) is not str:
-        return False
+        return None
     try:
         decoded = json.loads(raw_payload)
     except ValueError:
-        return False
+        return None
     if not isinstance(decoded, Mapping):
-        return False
+        return None
     typed = {col: pre_auth.get(col) for col in storage_gcp_request_records.AUTHORIZATION_READ_TYPED_COLUMNS}
     auth = storage_gcp_request_records._authorization_from_payload(
         json.dumps(storage_gcp_request_records.merge_authorization_typed_columns(decoded, typed))
@@ -3221,12 +3237,21 @@ def _pending_intent_has_valid_generation(
         auth.created_at = storage_gcp_request_records._timestamp_string(created_at)
     zr_at = pre_auth.get("zero_reap_at")
     auth.zero_reap_at = storage_gcp_request_records._timestamp_string(zr_at) if zr_at is not None else None
-    if live_intent.get("actual_cost_micro") is None:
-        return False
+    if type(live_intent.get("actual_cost_micro")) is not int:
+        return None
     row = storage_gcp_settle_outbox._row_from_tuple(
         tuple(live_intent.get(col) for col in storage_gcp_settle_outbox.OUTBOX_COLUMNS)
     )
-    return settle_outbox_apply.frozen_generation_for_row(auth, row) is not None
+    rebuilt = settle_outbox_apply.frozen_generation_for_row(auth, row)
+    if rebuilt is None:
+        return None
+    return replace(
+        rebuilt,
+        id=storage_models.generation_id_for_authorization(auth_id),
+        total_cost_microdollars=0,
+        app_markup_microdollars=0,
+        custom_model_markup_microdollars=0,
+    )
 
 
 def _zero_reap_expected_mark_done(
@@ -3302,42 +3327,76 @@ def _zero_reap_expected_mark_done(
     return bool(mark_settle_intent and async_ver is None and status == "pending" and lease_owner is None)
 
 
-def _done_outbox_reservation_ids(commit: _ObservedCommit, auth_id: str) -> frozenset[str]:
-    """Return outbox-returned reservation_ids for pending intents of auth_id marked done.
+def _outbox_retention_reservations(
+    commit: _ObservedCommit,
+    auth_id: str,
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Return (arm_ids, clear_ids) for reservations an outbox retention owner may touch for auth_id.
 
-    Shared by zero_reap_settle (mark_done_unleased_tx, settle only) and outbox_mark
-    (SpannerSettleOutbox.mark via _mark_done_tx), both of which arm or clear retention on
-    the reservation_id returned by _DONE_ROW_SQL even when it names another authorization
-    (storage_gcp_settle_outbox.py:142-169, 333-336, 430-467, 834-838, 892-899;
-    settle_outbox_apply.py:805-819; settle_outbox_drain.py:643-644).
+    Covers zero_reap_settle (mark_done_unleased_tx, settle only), outbox_mark (done via
+    _mark_done_tx, or pending/dead via _defer_retention), outbox_park (_defer_retention),
+    and outbox_enqueue (intent_insert_statements or refresh_txn _defer_retention). Each
+    targets the reservation_id named by its own outbox row rather than scope.res_id
+    (storage_gcp_settle_outbox.py:103-109, 142-169, 284-285, 333-336, 430-467, 582-590,
+    610-663, 834-899, 972-994, 1011-1060).
     """
-    rids: set[str] = set()
-    for aid, ik in commit.done_outbox:
-        if aid != auth_id:
-            continue
-        if commit.owner == "zero_reap_settle" and ik != "settle":
-            continue
-        pre_ob = commit.outbox_pre.get((aid, ik))
-        if pre_ob is None or pre_ob.get("status") != "pending":
-            continue
-        ob_rid = pre_ob.get("reservation_id")
-        if type(ob_rid) is str and ob_rid:
-            rids.add(ob_rid)
-    return frozenset(rids)
+    arm_ids: set[str] = set()
+    clear_ids: set[str] = set()
+    if commit.owner == "zero_reap_settle" or (commit.owner == "outbox_mark" and commit.done_outbox):
+        has_sibling = auth_id in commit.done_outbox_guarded_auths
+        for aid, ik in commit.done_outbox:
+            if aid != auth_id:
+                continue
+            if commit.owner == "zero_reap_settle" and ik != "settle":
+                continue
+            pre_ob = commit.outbox_pre.get((aid, ik))
+            if pre_ob is None or pre_ob.get("status") != "pending":
+                continue
+            post_ob = commit.outbox_post.get((aid, ik))
+            if post_ob is not None and post_ob.get("status") != "done":
+                continue
+            ob_rid = pre_ob.get("reservation_id")
+            if (
+                type(ob_rid) is str
+                and ob_rid
+                and (post_ob is None or _strict_same(ob_rid, post_ob.get("reservation_id")))
+            ):
+                (clear_ids if has_sibling else arm_ids).add(ob_rid)
+    elif commit.owner in ("outbox_mark", "outbox_park"):
+        allowed_post = _OUTBOX_GUARD_STATUSES if commit.owner == "outbox_mark" else frozenset({"pending"})
+        for ob_k, post_ob in commit.outbox_post.items():
+            if ob_k[0] != auth_id or ob_k in commit.done_outbox:
+                continue
+            pre_ob = commit.outbox_pre.get(ob_k)
+            if pre_ob is None or pre_ob.get("status") != "pending":
+                continue
+            if post_ob.get("status") not in allowed_post:
+                continue
+            pre_rid = pre_ob.get("reservation_id")
+            if type(pre_rid) is str and pre_rid and _strict_same(pre_rid, post_ob.get("reservation_id")):
+                clear_ids.add(pre_rid)
+    elif commit.owner == "outbox_enqueue":
+        for ob_k, post_ob in commit.outbox_post.items():
+            if ob_k[0] != auth_id:
+                continue
+            pre_ob = commit.outbox_pre.get(ob_k)
+            if (pre_ob is None or pre_ob.get("status") == "pending") and post_ob.get("status") == "pending":
+                post_rid = post_ob.get("reservation_id")
+                if type(post_rid) is str and post_rid:
+                    clear_ids.add(post_rid)
+    return frozenset(arm_ids), frozenset(clear_ids)
 
 
-def _verify_done_reservation_writes(
+def _verify_outbox_reservation_writes(
     commit: _ObservedCommit,
     *,
     auth_id: str,
     ctx: tuple[Any, ...],
 ) -> None:
-    """Verify reservation retention writes match done_retention_statements on the outbox-returned ID.
-
-    Shared by zero_reap_settle and outbox_mark (storage_gcp_settle_outbox.py:142-169,
-    430-467, 834-838, 892-899; settle_outbox_apply.py:805-819; settle_outbox_drain.py:643-644).
-    """
-    done_rids = _done_outbox_reservation_ids(commit, auth_id)
+    """Verify reservation retention writes match the outbox-named IDs and arm/clear mode."""
+    arm_rids, clear_rids = _outbox_retention_reservations(commit, auth_id)
+    allowed_rids = arm_rids | clear_rids
+    is_done_mode = commit.owner == "zero_reap_settle" or (commit.owner == "outbox_mark" and bool(commit.done_outbox))
     for r_k in sorted(set(commit.res_pre) | set(commit.res_post)):
         pre_r = commit.res_pre.get(r_k)
         post_r = commit.res_post.get(r_k)
@@ -3347,20 +3406,24 @@ def _verify_done_reservation_writes(
         _assert_only_allowed_row_changes(
             pre_r, post_r, frozenset({"terminal_at"}), context=(*ctx, "reservation", r_k),
         )
-        assert r_k in done_rids, (
-            *ctx, auth_id, f"{commit.owner} touched reservation without matching done intent",
-            r_k, sorted(done_rids),
+        assert r_k in allowed_rids, (
+            *ctx, auth_id,
+            f"{commit.owner} touched reservation without matching {'done ' if is_done_mode else ''}intent",
+            r_k, sorted(allowed_rids),
         )
         pre_ta, post_ta = pre_r.get("terminal_at"), post_r.get("terminal_at")
         if not _strict_same(pre_ta, post_ta):
-            has_sibling = auth_id in commit.done_outbox_guarded_auths
             res_change = commit.res_changes.get(r_k)
             if post_ta is None:
-                assert pre_ta is not None and has_sibling, (
-                    *ctx, auth_id, f"{commit.owner} cleared reservation terminal_at without sibling guard", r_k,
+                assert pre_ta is not None and r_k in clear_rids, (
+                    *ctx, auth_id,
+                    f"{commit.owner} cleared reservation terminal_at without "
+                    f"{'sibling guard' if is_done_mode else 'clearing intent'}",
+                    r_k,
                 )
             else:
-                assert pre_ta is None and post_r.get("settled") is True and not has_sibling, (
+                has_sibling = auth_id in commit.done_outbox_guarded_auths
+                assert pre_ta is None and post_r.get("settled") is True and r_k in arm_rids, (
                     *ctx, auth_id, f"{commit.owner} armed reservation terminal_at when ineligible",
                     r_k, pre_ta, post_r.get("settled"), has_sibling,
                 )
@@ -3519,7 +3582,7 @@ def _verify_zero_reap_settle_commits(
             gen_row = commit.gen_rows[expected_gid]
             extra_g = sorted(set(gen_row) - _GENERATION_KNOWN_COLS)
             assert not extra_g, (*ctx, "generation", expected_gid, "unexpected columns", extra_g)
-            gen_payload, _ = _extract_generation_row(expected_gid, gen_row)
+            gen_payload, raw_gen_payload = _extract_generation_row(expected_gid, gen_row)
             for ck in _ZERO_REAP_COST_KEYS:
                 assert type(gen_payload.get(ck)) is int and gen_payload[ck] == 0, (
                     *ctx, aid, "generation", ck, gen_payload.get(ck),
@@ -3537,36 +3600,14 @@ def _verify_zero_reap_settle_commits(
                 assert type(act_p.get(ck)) is int and act_p[ck] == 0, (
                     *ctx, aid, "activity", ck, act_p.get(ck),
                 )
-            # Matches SpannerGenerations.benchmark_sample (storage_gcp_generations.py:204-212)
-            # and fail-closed batching in typed_record_zero_reap_settle (storage_gcp.py:6305-6311, 6327-6329).
-            expected_bench_count = 0 if gen_payload.get("app") == "TrustedRouter Synthetic" else 1
-            assert len(commit.benchmark_inserts) == expected_bench_count, (
-                *ctx, aid, "zero_reap_settle benchmark event count mismatch",
-                gen_payload.get("app"), expected_bench_count, len(commit.benchmark_inserts),
+            # Enforce atomic done-mark decision and rebuild a pending settle intent before checking
+            # benchmark eligibility or recorded generation fields (storage_gcp.py:6224-6335).
+            live_intent = (
+                commit.zero_reap_live_intent
+                if commit.zero_reap_live_intent is not None
+                else (commit.outbox_pre.get((aid, "settle")) if commit.zero_reap_call is not None else None)
             )
-            if expected_bench_count > 0 and commit.zero_reap_call is not None:
-                # storage_gcp.py:6305-6311
-                assert commit.zero_reap_call.has_benchmark_outbox is not False, (
-                    *ctx, aid, "zero_reap_settle committed benchmark without benchmark outbox",
-                )
-            if commit.benchmark_inserts:
-                bench = commit.benchmark_inserts[0]
-                exp_bid = _benchmark_id_for_generation(expected_gid)
-                assert bench.get("event_id") == exp_bid, (
-                    *ctx, aid, "benchmark event mismatch", exp_bid, bench.get("event_id"),
-                )
-                bench_p = json.loads(bench["payload"]) if type(bench.get("payload")) is str else None
-                assert isinstance(bench_p, dict), (*ctx, aid, "benchmark payload must be JSON object")
-                assert type(bench_p.get("total_cost_microdollars")) is int and bench_p["total_cost_microdollars"] == 0, (
-                    *ctx, aid, "benchmark", bench_p.get("total_cost_microdollars"),
-                )
-            # Enforce atomic done-mark decision against the live settle intent (storage_gcp.py:6224-6291, 6332-6335).
             if commit.zero_reap_call is not None:
-                live_intent = (
-                    commit.zero_reap_live_intent
-                    if commit.zero_reap_live_intent is not None
-                    else commit.outbox_pre.get((aid, "settle"))
-                )
                 should_mark_done = _zero_reap_expected_mark_done(commit.zero_reap_call, live_intent, ctx=ctx)
                 marked_done = (aid, "settle") in commit.done_outbox
                 assert marked_done == should_mark_done, (
@@ -3578,17 +3619,62 @@ def _verify_zero_reap_settle_commits(
                     should_mark_done,
                     marked_done,
                 )
-                pre_auth_row = commit.auth_pre.get(aid)
-                if (
-                    live_intent is not None
-                    and live_intent.get("status") == "pending"
-                    and "settle_body" in live_intent
-                    and pre_auth_row is not None
-                ):
-                    # storage_gcp.py:6292-6297
-                    assert _pending_intent_has_valid_generation(pre_auth_row, live_intent), (
-                        *ctx, aid, "zero_reap_settle committed against invalid pending intent body",
+            rebuilt_gen: storage_models.Generation | None = None
+            pre_auth_row = commit.auth_pre.get(aid)
+            if live_intent is not None and live_intent.get("status") == "pending" and pre_auth_row is not None:
+                # storage_gcp.py:6292-6304
+                rebuilt_gen = _rebuild_pending_intent_generation(aid, pre_auth_row, live_intent)
+                assert rebuilt_gen is not None, (
+                    *ctx, aid, "zero_reap_settle committed against invalid pending intent body",
+                )
+            # Matches SpannerGenerations.benchmark_sample (storage_gcp_generations.py:204-212)
+            # and fail-closed batching in typed_record_zero_reap_settle (storage_gcp.py:6305-6311, 6327-6329).
+            if rebuilt_gen is not None:
+                expected_bench_sample = storage_gcp_generations.SpannerGenerations.benchmark_sample(rebuilt_gen)
+                expected_bench_count = 0 if expected_bench_sample is None else 1
+                expected_bench_app: Any = rebuilt_gen.app
+            else:
+                expected_bench_app = gen_payload.get("app")
+                expected_bench_count = 0 if expected_bench_app == storage_models.SYNTHETIC_APP_NAME else 1
+            assert len(commit.benchmark_inserts) == expected_bench_count, (
+                *ctx, aid, "zero_reap_settle benchmark event count mismatch",
+                expected_bench_app, expected_bench_count, len(commit.benchmark_inserts),
+            )
+            if expected_bench_count > 0 and commit.zero_reap_call is not None:
+                # storage_gcp.py:6305-6311
+                assert commit.zero_reap_call.has_benchmark_outbox is not False, (
+                    *ctx, aid, "zero_reap_settle committed benchmark without benchmark outbox",
+                )
+            if rebuilt_gen is not None:
+                # storage_gcp.py:6298-6304, 6319-6322; storage_gcp_generation_records.py:22-28
+                expected_gen_payload = json.loads(storage_gcp_generation_records.generation_record_body(rebuilt_gen))
+                recorded_gen_payload = json.loads(raw_gen_payload)
+                assert set(recorded_gen_payload) == set(expected_gen_payload), (
+                    *ctx, aid, "zero_reap_settle recorded generation keys differ from rebuilt pending intent",
+                    sorted(set(expected_gen_payload) - set(recorded_gen_payload)),
+                    sorted(set(recorded_gen_payload) - set(expected_gen_payload)),
+                )
+                for field_name in sorted(expected_gen_payload):
+                    exp_val = expected_gen_payload[field_name]
+                    rec_val = recorded_gen_payload[field_name]
+                    assert _strict_same(rec_val, exp_val) and (
+                        json.dumps(rec_val, sort_keys=True, separators=(",", ":"))
+                        == json.dumps(exp_val, sort_keys=True, separators=(",", ":"))
+                    ), (
+                        *ctx, aid, "zero_reap_settle recorded generation field differs from rebuilt pending intent",
+                        field_name, exp_val, rec_val,
                     )
+            if commit.benchmark_inserts:
+                bench = commit.benchmark_inserts[0]
+                exp_bid = _benchmark_id_for_generation(expected_gid)
+                assert bench.get("event_id") == exp_bid, (
+                    *ctx, aid, "benchmark event mismatch", exp_bid, bench.get("event_id"),
+                )
+                bench_p = json.loads(bench["payload"]) if type(bench.get("payload")) is str else None
+                assert isinstance(bench_p, dict), (*ctx, aid, "benchmark payload must be JSON object")
+                assert type(bench_p.get("total_cost_microdollars")) is int and bench_p["total_cost_microdollars"] == 0, (
+                    *ctx, aid, "benchmark", bench_p.get("total_cost_microdollars"),
+                )
             for ob_k in sorted(set(commit.outbox_pre) | set(commit.outbox_post)):
                 pre_ob = commit.outbox_pre.get(ob_k)
                 post_ob = commit.outbox_post.get(ob_k)
@@ -3615,7 +3701,7 @@ def _verify_zero_reap_settle_commits(
                     and post_ob.get("last_error") is None
                     and post_ob.get("next_attempt_at") is None
                 ), (*ctx, aid, "outbox done cleanup mismatch", post_ob)
-            _verify_done_reservation_writes(commit, auth_id=aid, ctx=ctx)
+            _verify_outbox_reservation_writes(commit, auth_id=aid, ctx=ctx)
             known_zero_reap.add(aid)
             continue
         if commit.owner is not None:
@@ -3752,16 +3838,20 @@ def _verify_auth_res_transitions(
                             context=(case_id, "reservation", commit.owner, commit.seq),
                         )
                         if (
-                            commit.owner in _DONE_RETENTION_OWNERS
-                            and (commit.owner == "zero_reap_settle" or commit.done_outbox)
+                            commit.owner in _OUTBOX_ROW_RETENTION_OWNERS
+                            and auth_id is None
                             and not _strict_same(pre_r.get("terminal_at"), post_r.get("terminal_at"))
                         ):
-                            # storage_gcp_settle_outbox.py:142-169, 430-467, 834-838, 892-899
+                            owner_auths = {k[0] for k in commit.done_outbox} | {k[0] for k in commit.outbox_post}
+                            want_clear = post_r.get("terminal_at") is None
+                            is_done_mode = commit.owner == "zero_reap_settle" or bool(commit.done_outbox)
                             assert any(
-                                res_id in _done_outbox_reservation_ids(commit, d_aid)
-                                for d_aid, _d_ik in commit.done_outbox
+                                res_id in (c_ids if want_clear else a_ids)
+                                for o_aid in owner_auths
+                                for a_ids, c_ids in (_outbox_retention_reservations(commit, o_aid),)
                             ), (
-                                case_id, "reservation", f"{commit.owner} changed terminal_at without matching done intent",
+                                case_id, "reservation",
+                                f"{commit.owner} changed terminal_at without matching {'done ' if is_done_mode else ''}intent",
                                 commit.seq,
                             )
                 elif commit.owner == "zero_reap_settle":
@@ -3770,11 +3860,10 @@ def _verify_auth_res_transitions(
         if (
             not commit.independent
             and not _is_unrelated_commit(commit, resolved_scope)
-            and commit.owner == "outbox_mark"
-            and commit.done_outbox
+            and commit.owner in _OUTBOX_ROW_RETENTION_OWNERS
             and auth_id is not None
         ):
-            _verify_done_reservation_writes(commit, auth_id=auth_id, ctx=(case_id, commit.owner, commit.seq))
+            _verify_outbox_reservation_writes(commit, auth_id=auth_id, ctx=(case_id, commit.owner, commit.seq))
     if auth_id is not None and tracked_auth is not _MISSING and hasattr(db, "gateway_authorizations"):
         cur_a = db.gateway_authorizations.get(auth_id)
         assert cur_a is not None and _row_dict_same(tracked_auth, cur_a), (
@@ -4408,7 +4497,9 @@ _RETENTION_DEFER_OUTBOX_OWNERS: frozenset[str] = frozenset({"outbox_enqueue", "o
 _RETENTION_DONE_OUTBOX_OWNERS: frozenset[str] = frozenset({
     "outbox_mark", "typed_finalize", "leased_finalize", "zero_reap_settle",
 })
-_DONE_RETENTION_OWNERS: frozenset[str] = frozenset({"zero_reap_settle", "outbox_mark"})
+_OUTBOX_ROW_RETENTION_OWNERS: frozenset[str] = frozenset({
+    "zero_reap_settle", "outbox_mark", "outbox_park", "outbox_enqueue",
+})
 _RETENTION_OP_CLOCK_ARM_OWNERS: frozenset[str] = frozenset({"typed_finalize", "reap_finalize", "settle_atomic"})
 _RETENTION_RES_ID_MUTABLE_OWNERS: frozenset[str] = frozenset({"outbox_enqueue"})
 _OUTBOX_INSERT_OWNERS: frozenset[str] = _HANDLER_ENQUEUE_OWNERS | frozenset({"outbox_enqueue", "typed_finalize"})
@@ -5327,6 +5418,8 @@ class _TxnRunScope:
     admit_zero_reap: bool = False
     zero_reap_iso_slot: list[str | None] | None = None
     zero_reap_attempt_iso: str | None = None
+    zero_reap_rb_tokens: frozenset[object] = frozenset()
+    zero_reap_last_txn: Any = None
 
 
 def _active_claim(scope: _LocalScope[_ScopedClaim | None]) -> _ScopedClaim | None:
@@ -5916,6 +6009,7 @@ def _observe_money_bookings(
             raw_txn = _unwrap_callable(transaction)
             cur_run_id = _get_tls("run_id")
             activated_scope: _TxnRunScope | None = None
+            refresh_zr_scope: tuple[_TxnRunScope, Callable[[], str]] | None = None
             set_owner = False
             if (
                 target_db is not None
@@ -5926,6 +6020,23 @@ def _observe_money_bookings(
             ):
                 with lock:
                     cur_scope = run_scopes.get(cur_run_id)
+                    if (
+                        cur_scope is not None
+                        and cur_scope.zero_reap_iso_slot is not None
+                        and rb_token in cur_scope.zero_reap_rb_tokens
+                        and cur_scope.zero_reap_last_txn is not raw_txn
+                    ):
+                        # Discard an earlier attempt's lease-check clock on inner run_in_transaction retries.
+                        is_inner_retry = cur_scope.zero_reap_last_txn is not None
+                        cur_scope.zero_reap_iso_slot[0] = None
+                        cur_scope.zero_reap_last_txn = raw_txn
+                        if (
+                            is_inner_retry
+                            and isinstance(cur_scope.booking_call, _BookingCallState)
+                            and cur_scope.booking_call.zero_reap_iso_fn is not None
+                            and cur_scope.booking_call.zero_reap_iso_fn is not _wrapped_outbox_iso_now
+                        ):
+                            refresh_zr_scope = (cur_scope, cur_scope.booking_call.zero_reap_iso_fn)
                     if cur_scope is not None and rb_token in cur_scope.retry_tokens:
                         activated_scope = cur_scope
                         if cur_scope.pending_retry is not None:
@@ -5944,6 +6055,8 @@ def _observe_money_bookings(
                         if cur_scope.enqueue_active and cur_scope.pending_enqueue_owner is not None and raw_txn.owner is None:
                             raw_txn.owner = cur_scope.pending_enqueue_owner
                             set_owner = True
+            if refresh_zr_scope is not None:
+                refresh_zr_scope[0].zero_reap_attempt_iso = refresh_zr_scope[1]()
             try:
                 result = rb(transaction, *args, **kwargs)
             except BaseException:
@@ -6031,6 +6144,7 @@ def _observe_money_bookings(
             apply_auth_entry = _get_tls("apply_frozen_auth")
             cur_booking = _get_tls("booking_call")
             zr_attempt_iso: str | None = None
+            zr_rb_tokens: frozenset[object] = frozenset()
             if (
                 isinstance(cur_booking, _BookingCallState)
                 and cur_booking.owner == "zero_reap_settle"
@@ -6039,6 +6153,12 @@ def _observe_money_bookings(
                 and cur_booking.zero_reap_explicit_now is None
             ):
                 zr_iso_slot = [None]
+                zr_fn = retry_info[0] if retry_info is not None else _fn
+                if zr_fn is not None:
+                    try:
+                        zr_rb_tokens = _RETRY_RB_TOKENS.get(zr_fn, frozenset())
+                    except TypeError:
+                        zr_rb_tokens = frozenset()
                 iso_fn = cur_booking.zero_reap_iso_fn
                 if iso_fn is not None and iso_fn is not _wrapped_outbox_iso_now:
                     zr_attempt_iso = iso_fn()
@@ -6076,6 +6196,7 @@ def _observe_money_bookings(
                     actor_explicit=is_explicit,
                     zero_reap_iso_slot=zr_iso_slot,
                     zero_reap_attempt_iso=zr_attempt_iso,
+                    zero_reap_rb_tokens=zr_rb_tokens,
                 )
             else:
                 ind_claim = _claim_object(p_ind, None)
@@ -6106,6 +6227,7 @@ def _observe_money_bookings(
                     actor_explicit=is_explicit,
                     zero_reap_iso_slot=zr_iso_slot,
                     zero_reap_attempt_iso=zr_attempt_iso,
+                    zero_reap_rb_tokens=zr_rb_tokens,
                 )
         with lock:
             run_scopes[run_id] = scope_obj
