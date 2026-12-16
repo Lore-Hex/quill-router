@@ -627,19 +627,22 @@ func EvalCanaryGate(in CanaryGateInput) CanaryGateResult {
 				fail("duplicate bucket row for " + bEnd.Format(time.RFC3339))
 				continue
 			}
-			if bInv == 0 {
-				if len(rows) == 1 && rows[0].CommitAttemptCount != nil && *rows[0].CommitAttemptCount != 0 {
-					fail("unexpected bucket row")
+			if len(rows) == 0 {
+				if bInv > 0 {
+					fail("missing bucket row for " + bEnd.Format(time.RFC3339))
 				}
 				continue
 			}
-			if len(rows) == 0 {
-				fail("missing bucket row for " + bEnd.Format(time.RFC3339))
-				continue
-			}
 			row := rows[0]
-			if row.CommitAttemptCount != nil && (*row.CommitAttemptCount < bSucc || *row.CommitAttemptCount > bInv) {
-				fail("bucket count mismatch")
+			// The node counts a commit by its commit timestamp, Spanner when it
+			// completes, and the auditor runs one at a time: so one commit may
+			// cross each edge, out at the bucket's end and in at its start. The
+			// client's retries are attempts the node never sees.
+			if attempts, retries := row.CommitAttemptCount, row.CommitRetryCount; attempts != nil && retries != nil {
+				most, ok := sumChecked(bInv, *retries, 1)
+				if !ok || *retries < 0 || *attempts < bSucc-1 || *attempts > most {
+					fail("bucket count mismatch")
+				}
 			}
 			if bSucc > 0 && row.AvgBytes != nil && !math.IsNaN(*row.AvgBytes) && !math.IsInf(*row.AvgBytes, 0) {
 				avgRat := new(big.Rat).SetFloat64(*row.AvgBytes)

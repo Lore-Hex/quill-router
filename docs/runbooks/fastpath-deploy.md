@@ -2673,16 +2673,12 @@ LIMIT 50"
 
 Assert every chunk returns strictly fewer than 50 rows (else **hold**). Report
 raw `commit_abort_count`, `commit_retry_count`, and
-`commit_failed_precondition_count` alongside each bucket without subtracting
-them from `commit_attempt_count` (`commit_abort_count` includes transactions
-aborted before `Commit`, and `TXN_STATS_TOP_10MINUTE` has no mutation-count
-column and is top-N selective). Note that
-`commit_attempt_count <= node_invocations` is a conservative eligibility rule,
-not a Spanner invariant: the Spanner client retries aborted transactions
-internally and may issue a second `Commit` RPC on a multiplexed-session retry,
-so one successful node attempt can legitimately produce
-`commit_attempt_count = 2` (or `commit_attempt_count > 0` in an earlier bucket
-where `node_invocations == 0` when a retry crosses a 10-minute boundary).
+`commit_failed_precondition_count` alongside each bucket (`commit_abort_count`
+includes transactions aborted before `Commit`, so it can exceed the attempts
+the aborts added, and `TXN_STATS_TOP_10MINUTE` has no mutation-count column and
+is top-N selective). Step 6 allows for the attempts `commit_retry_count` shows.
+A second `Commit` RPC on a multiplexed-session retry is in neither count: see
+retry-excess recovery below.
 
 ### 5. Query `$CANARY_NODE` logs from `PROC_START_UTC` to `COLLECT_UTC`
 
@@ -2743,16 +2739,18 @@ invocations). A bucket `B_j` is **reconciled** iff:
    parseable `period_s=60` lines with no missing, partial, or duplicate lines.
 2. Every line passes all accounting identities and zero-error/zero-late checks
    (step 7, stop conditions (a) through (c)).
-3. If `node_invocations == 0`, `TXN_STATS_TOP_10MINUTE` has either no row for
-   `bucket_end_j` or `commit_attempt_count == 0` (else hold; see retry-excess
-   recovery below if a boundary-crossing retry explains it).
-4. If `node_invocations > 0`, `TXN_STATS_TOP_10MINUTE` has **exactly 1** row
-   with `interval_end == bucket_end_j` and
-   `transaction_tag == 'fastpath-commit-v2'` and all selected columns non-null,
-   satisfying `node_successes <= commit_attempt_count <= node_invocations`
-   (hold on either side; report raw abort/retry/failed-precondition counts
-   without subtracting; retry-excess recovery applies only to
-   `commit_attempt_count > node_invocations`), and, for `node_successes > 0`,
+3. `TXN_STATS_TOP_10MINUTE` has **exactly 1** row with
+   `interval_end == bucket_end_j` and
+   `transaction_tag == 'fastpath-commit-v2'`, or none if
+   `node_invocations == 0`, with all selected columns non-null.
+4. Its count agrees with the node's:
+   `node_successes - 1 <= commit_attempt_count <= node_invocations + commit_retry_count + 1`.
+   The node counts a commit by its commit timestamp and Spanner when it
+   completes, and the auditor runs one commit at a time, so at most one commit
+   leaves a bucket at its end and one arrives at its start. The Spanner client
+   retries an aborted attempt inside the node's one invocation, so a retry can
+   add an attempt the node never sees. Report the raw
+   abort/retry/failed-precondition counts. For `node_successes > 0`,
    unrounded `avg_bytes <= node_est_bytes_sum / node_successes` (empirical
    corroboration of the byte-estimation model, not proof of a per-transaction
    maximum).
@@ -2825,7 +2823,8 @@ pin revert (below).
     alerts/diagnostics through `COLLECT_UTC'`, and process identities); zero
     active reconciled buckets (`sum(node_successes) == 0` across `B_1..B_K`); or
     any bucket fails step 6's row-count, non-null, or
-    `node_successes <= commit_attempt_count <= node_invocations` check.
+    `node_successes - 1 <= commit_attempt_count <= node_invocations + commit_retry_count + 1`
+    check.
   - *(d) Per-bucket byte-model discrepancy:* in any active bucket `B_j`
     (`node_successes > 0`), unrounded
     `avg_bytes > node_est_bytes_sum / node_successes` (equivalently
@@ -2842,12 +2841,10 @@ pin revert (below).
     (`scripts/deploy/spanner-alerts/high-priority-cpu.yaml`).
 - **Retry-excess recovery:** extending `END_UTC` keeps an already-failed bucket
   inside `B_1..B_K` forever. If a bucket `B_fail` fails **solely** because
-  `commit_attempt_count > node_invocations` (including `node_invocations == 0`
-  with `commit_attempt_count > 0` from a boundary-crossing retry), confirm
-  `commit_abort_count`/`commit_retry_count` (or a multiplexed-session retry)
-  explains the excess, `$PEER_NODE` identity is unchanged, and no other void
-  or stop condition fired (`commit_attempt_count < node_successes` and
-  `late_total > 0` are **not** eligible). Record the investigation in the
+  `commit_attempt_count` is past step 6's upper bound, confirm that a
+  multiplexed-session retry explains the excess, `$PEER_NODE` identity is
+  unchanged, and no other void or stop condition fired (a count under step 6's
+  lower bound and `late_total > 0` are **not** eligible). Record the investigation in the
   rollout log, then start a **fresh aligned observation**
   `[START_UTC_2, END_UTC_2)` with `START_UTC_2 >= bucket_end(B_fail)` on an
   exact 10-minute UTC boundary. Wait for `CUTOFF_UTC_2`, record `FREEZE_UTC_2`,

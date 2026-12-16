@@ -126,11 +126,41 @@ func TestEvalCanaryGateCutoffEmitAndSQLEvidence(t *testing.T) {
 		t.Fatalf("duplicate quiet row: %+v, want duplicate bucket row", res)
 	}
 
-	// Quiet bucket with nonzero commit_attempt_count must hold.
-	quietNonZero := makeWindowInput(2, 1, 1, 0, 1)
-	quietNonZero.BucketRows = append(quietNonZero.BucketRows, ValidBucketRow(quietEnd, 1, 10))
-	if res := EvalCanaryGate(quietNonZero); res.Cleared || !res.HasReason("unexpected bucket row") {
-		t.Fatalf("quiet nonzero row: %+v, want unexpected bucket row", res)
+	// A bucket's count may differ from the node's by one commit at each edge
+	// and by the client's retries, and by nothing else.
+	for _, tc := range []struct {
+		name                         string
+		successes, attempts, retries int64
+		clears                       bool
+	}{
+		{"equal", 5, 5, 0, true},
+		{"one left at the end", 5, 4, 0, true},
+		{"two fewer", 5, 3, 0, false},
+		{"two fewer beside a retry", 5, 3, 4, false},
+		{"one arrived at the start", 5, 6, 0, true},
+		{"two more", 5, 7, 0, false},
+		{"two more, one a retry", 5, 7, 1, true},
+		{"three retries", 5, 8, 3, true},
+		{"past its retries", 5, 10, 3, false},
+		{"a retry aborted before its commit", 5, 5, 1, true},
+		{"a negative retry count", 5, 5, -1, false},
+		{"a retry count that overflows", 5, 5, math.MaxInt64, false},
+		{"quiet, nothing", 0, 0, 0, true},
+		{"quiet, one arrived at the start", 0, 1, 0, true},
+		{"quiet, two", 0, 2, 0, false},
+	} {
+		// The first bucket carries the required shapes; the second is the case.
+		in := makeWindowInput(2, 1, 1, 0, 1)
+		n, minute := tc.successes, in.StartUTC.Add(12*time.Minute)
+		i := slices.IndexFunc(in.Lines, func(l string) bool { return strings.Contains(l, "window_end="+minute.Format(time.RFC3339)) })
+		in.Lines[i] = formatTallyLine(Tally{WindowEnd: minute, PeriodSeconds: 60, Rounds: 60, Attempts: n, Successes: n,
+			StatsCallbacks: n, AcceptedEntries: n, CommittedLeases: n, EstBytesSum: 20_000 * n})
+		row := ValidBucketRow(quietEnd, tc.attempts, 10)
+		row.CommitRetryCount = &tc.retries
+		in.BucketRows = append(in.BucketRows[:1:1], row)
+		if res := EvalCanaryGate(in); res.Cleared != tc.clears || !tc.clears && !res.HasReason("bucket count mismatch") {
+			t.Errorf("%s: %+v, want cleared=%v", tc.name, res, tc.clears)
+		}
 	}
 
 	// Missing SQL bucket row on active bucket must hold.
