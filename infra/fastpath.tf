@@ -546,19 +546,34 @@ locals {
   #   fastpath changes since 8175510a1 are tests and test vectors. Roll back
   #   to 8175510a1 one drained node at a time; the 6cca24c2e floor above
   #   still applies.
-  # 65dd82ae5 (#3547, #3545): the auditor's commits stay inside Spanner's
-  #   per-commit limits, a lease that keeps failing commits alone and is then
-  #   quarantined, a commit in flight pauses the drain, and each node writes
-  #   one "fastpath auditor:" line a minute. Four alert kinds come with it
-  #   (infra/fastpath_alerts.tf, applied before this pin). fastpathctl gains
-  #   lease-id-backfill and lease-census, which run only by hand; the node's
-  #   key loading moved to internal/frontdoor unchanged. No wire, schema,
-  #   flag or startup attribute changes. Take it on ONE node first and pass
-  #   the canary gate (docs/runbooks/fastpath-deploy.md, "One-node canary
-  #   gate for auditor commit budgets") before the other node and the load
-  #   generator. Roll back to 3d7a85424, never below it once a node has run
-  #   this release: that release reads the several packs a lease may now
-  #   have and tells an absent row from a failed read.
+  # 65dd82ae5 (#3547, #3545), no wire, schema, node flag or startup attribute
+  #   changes. What changes on a running node:
+  #   - The auditor commits several leases together only while its estimate of
+  #     the commit is at most 64 MiB and 60,000 mutations. One lease over that
+  #     by itself raises commit_too_large and is still tried alone.
+  #   - A commit refused for what one lease asked (a store.LocalError or one of
+  #     three gRPC codes) is retried lease by lease. A lease refused that way
+  #     alone is quarantined: from then on it is committed only by itself. Any
+  #     other failure drops the batch's leases to be read again, as before,
+  #     with commit_failures_repeated when failures go on.
+  #   - A lease's drain pauses while that lease is at capacity or has a winner
+  #     too large for its pack; other leases go on.
+  #   - Holds that have not changed are not written again, and a commit's
+  #     results are checked more strictly before its records are acked.
+  #   - Credit and donor shards past 63 are refused wherever the store reads
+  #     them, the cap the control plane already keeps (MAX_CREDIT_SHARDS).
+  #   - Commits carry the transaction tag fastpath-commit-v2 and ask for commit
+  #     stats, and each node writes one "fastpath auditor:" line a minute; the
+  #     canary gate reads both.
+  #   Four alert kinds come with it (infra/fastpath_alerts.tf, applied before
+  #   this pin). fastpathctl gains lease-id-backfill and lease-census, which
+  #   run only by hand; the node's key loading moved to internal/frontdoor
+  #   with the same checks. Take it on ONE node first and pass the canary gate
+  #   (docs/runbooks/fastpath-deploy.md, "One-node canary gate for auditor
+  #   commit budgets") before the other node and then the load generator. Roll
+  #   back to 3d7a85424, never below it once a node has run this release: that
+  #   release reads the several packs a lease may now have and tells an absent
+  #   row from a failed read.
   fastpath_release        = "65dd82ae5b8c925c6190f225aaa9b7d20b623767"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
