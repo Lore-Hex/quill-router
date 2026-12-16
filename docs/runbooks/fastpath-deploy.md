@@ -263,7 +263,9 @@ sets it only once every owner and front door runs a release that takes it
 wait longer: the first release of the fourth case above takes them, and its
 owners drop them. The control plane sets `TR_FASTPATH_HEARTBEAT_FIELDS` only
 once every node runs the second, with both defaults on, and the control
-plane's own readers of the answers serve everywhere.
+plane's own readers of the answers serve everywhere. It is on (2026-12-16):
+before any node goes back to the release before the second, set it to false in
+`scripts/deploy/rollout.sh` and wait for that deploy in every region.
 
 ## Turning the edge on
 
