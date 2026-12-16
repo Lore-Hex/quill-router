@@ -467,6 +467,11 @@ func TestAHeartbeatsCountsAndEndpointAreReadStrictly(t *testing.T) {
 			// json.Unmarshal would read it as U+FFFD, a valid endpoint.
 			{"half a surrogate pair", func(o jsonObj) jsonObj { return o.set("Endpoint", `"ep\uD800"`) }, http.StatusBadRequest},
 			{"a negative count", counts("input_tokens", "-1"), http.StatusBadRequest},
+			// json.Unmarshal would leave the number 0.
+			{"a null sequence", func(o jsonObj) jsonObj { return o.set("GatewaySeq", "null") }, http.StatusBadRequest},
+			{"a null usage", func(o jsonObj) jsonObj { return o.set("Usage", "null") }, http.StatusBadRequest},
+			{"a null running charge", func(o jsonObj) jsonObj { return o.set("Running", "null") }, http.StatusBadRequest},
+			{"a negative running charge", func(o jsonObj) jsonObj { return o.set("Running", "-1") }, http.StatusBadRequest},
 			{"a seventh count", counts("other_tokens", "1"), http.StatusBadRequest},
 		} {
 			before := calls.Load()
@@ -935,48 +940,11 @@ func (b blockingHeartbeatOwner) Heartbeat(_ context.Context, _ string, req Owner
 	return HeartbeatAnswer{Status: Accepted}, nil
 }
 
-// TestACallersCountsAreItsOwn: a caller that stops waiting may reuse its counts
-// while the heartbeat it sent, to an owner or through a peer, is still under way.
-func TestACallersCountsAreItsOwn(t *testing.T) {
-	ctx := context.Background()
-	waitHeartbeat := func(lf *localFixture, lease string) record.Record {
-		t.Helper()
-		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
-			lf.log.mu.Lock()
-			recs := slices.Clone(lf.log.records[lease])
-			lf.log.mu.Unlock()
-			if len(recs) > 0 {
-				r, err := record.Decode(recs[len(recs)-1])
-				if err != nil {
-					t.Fatal(err)
-				}
-				return r
-			}
-		}
-		t.Fatal("no heartbeat record published")
-		return record.Record{}
-	}
-
-	lf := newLocalWith(t, func(c *owner.Config) { c.RecordFullHeartbeat = true })
-	_, e := lf.admit(t, OwnerAuthorize{Workspace: "ws-1", Shard: 0, Estimate: 100, Stream: true, Boot: []byte("boot")})
-	orig := sampleCounts()
-	c := orig
-	release := lf.clock.hold()
-	tctx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
-	_, err := (Direct{"node-a": lf.local}).Heartbeat(tctx, "node-a", OwnerHeartbeat{Lease: e.Lease, Auth: e.Auth,
-		GatewaySeq: 1, Hash: digestOf([]byte("h1")), Usage: 7, Running: 12, Basis: []byte("terms"), Counts: &c, Endpoint: "ep-1"})
-	cancel()
-	if !errors.Is(err, context.DeadlineExceeded) {
-		release()
-		t.Fatalf("Direct.Heartbeat: %v, want DeadlineExceeded", err)
-	}
-	c.InputTokens = 999999
-	release()
-	if r := waitHeartbeat(lf, e.Lease); r.Snapshot.Counts == nil || *r.Snapshot.Counts != orig {
-		t.Fatalf("Direct.Heartbeat saw mutated counts: %+v, want %+v", r.Snapshot.Counts, orig)
-	}
-
-	// Through a peer, to an owner that keeps no copy of its own.
+// TestAPeerKeepsItsOwnCopyOfTheCounts: a caller that stops waiting may reuse its
+// counts while the heartbeat it sent through a peer is still under way to an
+// owner that keeps no copy of its own. TestDirectCopiesWhatItHandsTheOwner is
+// the same for a heartbeat that goes to its owner.
+func TestAPeerKeepsItsOwnCopyOfTheCounts(t *testing.T) {
 	blk := blockingHeartbeatOwner{
 		entered: make(chan struct{}),
 		release: make(chan struct{}),
@@ -996,21 +964,20 @@ func TestACallersCountsAreItsOwn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c2 := orig
-	tctx2, cancel2 := context.WithCancel(ctx)
+	counts := sampleCounts()
+	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
 		<-blk.entered
-		cancel2()
+		cancel()
 	}()
-	_, err = (DirectPeers{"peer-a": peer}).Heartbeat(tctx2, "peer-a", "node-a", OwnerHeartbeat{Lease: "lease-1", Auth: "gwa-1",
-		GatewaySeq: 1, Hash: digestOf([]byte("h1")), Usage: 7, Running: 12, Basis: []byte("terms"), Counts: &c2, Endpoint: "ep-1"})
+	_, err = (DirectPeers{"peer-a": peer}).Heartbeat(ctx, "peer-a", "node-a", OwnerHeartbeat{Lease: "lease-1", Auth: "gwa-1",
+		GatewaySeq: 1, Hash: digestOf([]byte("h1")), Usage: 7, Running: 12, Basis: []byte("terms"), Counts: &counts, Endpoint: "ep-1"})
+	counts.OutputTokens = 888888
+	close(blk.release)
 	if !errors.Is(err, context.Canceled) {
-		close(blk.release)
 		t.Fatalf("DirectPeers.Heartbeat: %v, want context.Canceled", err)
 	}
-	c2.OutputTokens = 888888
-	close(blk.release)
-	if got := <-blk.seen; got != orig {
-		t.Fatalf("DirectPeers.Heartbeat saw mutated counts: %+v, want %+v", got, orig)
+	if got := <-blk.seen; got != sampleCounts() {
+		t.Fatalf("the owner was given %+v, want %+v", got, sampleCounts())
 	}
 }

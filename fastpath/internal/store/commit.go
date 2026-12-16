@@ -412,9 +412,13 @@ func (r CommitRequest) WriteMutations() int {
 	return SatAdd(total, MoneyWriteMutations(hasBookWrite, returnOps))
 }
 
-// snapshotProblem is what is wrong with the hold's snapshot, or "". A hold has
-// a whole snapshot or none, and a column with no bytes is NULL.
-func (h HoldRow) snapshotProblem() string {
+// problem is what no commit writes of a hold, or "". Its ceiling, if any, is
+// above its estimate, it has a whole snapshot or none, and a column with no
+// bytes is NULL.
+func (h HoldRow) problem() string {
+	if h.Estimate < 0 || (h.Ceiling.Valid && h.Ceiling.Int64 <= h.Estimate) {
+		return "has an estimate below 0 or a ceiling not above it"
+	}
 	has := h.SnapshotOwnerSeq.Valid
 	if h.SnapshotSeq.Valid != has || h.RunningCharge.Valid != has || (has && h.SnapshotOwnerSeq.Int64 < 1) {
 		return "has part of a snapshot"
@@ -460,11 +464,10 @@ func (r CommitRequest) validate() error {
 	}
 	put := map[string]bool{}
 	for _, h := range r.PutHolds {
-		if h.AuthorizationID == "" || h.Estimate < 0 || put[h.AuthorizationID] || won[h.AuthorizationID] ||
-			(h.Ceiling.Valid && h.Ceiling.Int64 <= h.Estimate) {
+		if h.AuthorizationID == "" || put[h.AuthorizationID] || won[h.AuthorizationID] {
 			return LocalError{Err: fmt.Errorf("%w: hold %s is not one open hold", errInvalidCommit, h.AuthorizationID)}
 		}
-		if why := h.snapshotProblem(); why != "" {
+		if why := h.problem(); why != "" {
 			return LocalError{Err: fmt.Errorf("%w: hold %s %s", errInvalidCommit, h.AuthorizationID, why)}
 		}
 		put[h.AuthorizationID] = true

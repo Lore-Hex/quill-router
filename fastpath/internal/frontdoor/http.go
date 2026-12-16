@@ -122,11 +122,16 @@ func decodeStrictStruct[T any](data []byte, dst *T, knownKeys, noNullKeys []stri
 	return fields, nil
 }
 
-// checkHeartbeatPair requires Counts and Endpoint to appear together and checks
-// the raw Endpoint string token via record.DecodeStrictEndpoint. Counts itself
-// is validated by (*record.Counts).UnmarshalJSON during struct decode, because
-// null Counts is already rejected by heartbeatNoNullKeys.
-func checkHeartbeatPair(fields map[string]json.RawMessage) error {
+// checkHeartbeatFields requires a heartbeat's numbers to be plain non-negative
+// integers, not null, which would leave a running charge of 0. It requires
+// Counts and Endpoint to appear together and checks the raw Endpoint string
+// token via record.DecodeStrictEndpoint. Counts itself is validated by
+// (*record.Counts).UnmarshalJSON during struct decode, because null Counts is
+// already rejected by heartbeatNoNullKeys.
+func checkHeartbeatFields(fields map[string]json.RawMessage) error {
+	if err := checkStrictUint63Fields(fields, "GatewaySeq", "Usage", "Running"); err != nil {
+		return err
+	}
 	_, hasCounts := fields["Counts"]
 	rawEndpoint, hasEndpoint := fields["Endpoint"]
 	if hasCounts != hasEndpoint {
@@ -160,7 +165,7 @@ func (h *HeartbeatOf) UnmarshalJSON(data []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := checkHeartbeatPair(fields); err != nil {
+	if err := checkHeartbeatFields(fields); err != nil {
 		return err
 	}
 	*h = HeartbeatOf(w)
@@ -176,7 +181,7 @@ func (h *OwnerHeartbeat) UnmarshalJSON(data []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := checkHeartbeatPair(fields); err != nil {
+	if err := checkHeartbeatFields(fields); err != nil {
 		return err
 	}
 	*h = OwnerHeartbeat(w)

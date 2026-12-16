@@ -656,28 +656,25 @@ func (s *Store) CheckWinners(ctx context.Context, workspace string) ([]string, e
 
 // CheckHolds reads every open hold of the workspace's leases, by the first part
 // of tr_lease_hold's primary key, and returns each one that a commit would
-// refuse or the auditor could not reap: its snapshot is not whole or does not
-// decode, or it has none, and its lease's hand-off listed the holds without it.
+// refuse to write or the auditor would not reap. The second is a hold with no
+// snapshot that no hand-off listed: an auditor stores a hold from a heartbeat,
+// with its snapshot, or from a hand-off, listed.
 func (s *Store) CheckHolds(ctx context.Context, workspace string) ([]string, error) {
 	var problems []string
 	err := s.client.Single().QueryWithOptions(ctx, spanner.Statement{
-		SQL: `SELECT h.lease_id, h.authorization_id, h.snapshot_seq, h.snapshot_hash, h.snapshot_usage,
-		             h.running_charge, h.snapshot_owner_seq, h.reap_basis,
-		             NOT h.listed AND EXISTS (SELECT 1 FROM tr_lease l
-		               WHERE l.workspace_id = h.workspace_id AND l.lease_id = h.lease_id
-		                 AND l.state = 'draining' AND l.holds_listed_seq IS NOT NULL)
-		        FROM tr_lease_hold h WHERE h.workspace_id = @w ORDER BY h.lease_id, h.authorization_id`,
+		SQL: `SELECT lease_id, authorization_id, estimate, ceiling, listed, snapshot_seq, snapshot_hash,
+		             snapshot_usage, running_charge, snapshot_owner_seq, reap_basis
+		        FROM tr_lease_hold WHERE workspace_id = @w ORDER BY lease_id, authorization_id`,
 		Params: map[string]any{"w": workspace}}, lowPriority("audit")).Do(func(row *spanner.Row) error {
 		var lease string
 		var h HoldRow
-		var leftOut bool
-		if err := row.Columns(&lease, &h.AuthorizationID, &h.SnapshotSeq, &h.SnapshotHash, &h.SnapshotUsage,
-			&h.RunningCharge, &h.SnapshotOwnerSeq, &h.ReapBasis, &leftOut); err != nil {
+		if err := row.Columns(&lease, &h.AuthorizationID, &h.Estimate, &h.Ceiling, &h.Listed, &h.SnapshotSeq,
+			&h.SnapshotHash, &h.SnapshotUsage, &h.RunningCharge, &h.SnapshotOwnerSeq, &h.ReapBasis); err != nil {
 			return err
 		}
-		why := h.snapshotProblem()
-		if why == "" && leftOut && !h.SnapshotOwnerSeq.Valid {
-			why = "has no snapshot, and its lease's hand-off did not list it"
+		why := h.problem()
+		if why == "" && !h.Listed && !h.SnapshotOwnerSeq.Valid {
+			why = "has no snapshot, and no hand-off listed it"
 		}
 		if why != "" {
 			problems = append(problems, fmt.Sprintf("lease %s's hold %s %s", lease, h.AuthorizationID, why))

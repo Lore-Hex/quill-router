@@ -456,41 +456,37 @@ func TestCheckHolds(t *testing.T) {
 		return row
 	}
 	const part, empty = "has part of a snapshot", "has empty snapshot bytes"
-	fence := time.Now().Add(24 * time.Hour)
-	draining := map[string]any{"state": "draining", "fence_time": fence, "drained_by": "owner"}
-	listed := map[string]any{"state": "draining", "fence_time": fence, "drained_by": "owner", "holds_listed_seq": int64(1)}
+	const bounds = "has an estimate below 0 or a ceiling not above it"
 	other := seedWorkspace(t, 1000)
 	want := map[string]string{} // each bad hold's lease, and what is said of it
 	for i, tc := range []struct {
-		workspace   string
-		lease, hold map[string]any
-		told        string
+		workspace string
+		hold      map[string]any
+		told      string
 	}{
-		{ws, listed, good, ""},
-		{ws, listed, map[string]any{"listed": true}, ""},
-		{ws, listed, nil, "has no snapshot, and its lease's hand-off did not list it"},
-		{ws, draining, nil, ""},
-		{ws, map[string]any{"holds_listed_seq": int64(1)}, nil, ""},
-		{ws, nil, with("snapshot_hash", []byte{}), empty},
-		{ws, nil, with("snapshot_usage", []byte{}), empty},
-		{ws, nil, with("reap_basis", []byte{}), empty},
-		{ws, nil, with("snapshot_usage", []byte("u")), "has snapshot usage that does not decode: "},
-		{ws, nil, with("snapshot_owner_seq", nil), part},
-		{ws, nil, with("snapshot_owner_seq", int64(0)), part},
-		{ws, nil, map[string]any{"listed": true, "reap_basis": []byte("basis")}, part},
-		{other, nil, with("snapshot_owner_seq", nil), ""},
+		{ws, good, ""},
+		{ws, with("ceiling", int64(41)), ""},
+		{ws, map[string]any{"listed": true}, ""},
+		{ws, nil, "has no snapshot, and no hand-off listed it"},
+		{ws, with("ceiling", int64(40)), bounds},
+		{ws, with("estimate", int64(-1)), bounds},
+		{ws, with("snapshot_hash", []byte{}), empty},
+		{ws, with("snapshot_usage", []byte{}), empty},
+		{ws, with("reap_basis", []byte{}), empty},
+		{ws, with("snapshot_usage", []byte("u")), "has snapshot usage that does not decode: "},
+		{ws, with("snapshot_owner_seq", nil), part},
+		{ws, with("snapshot_owner_seq", int64(0)), part},
+		{ws, map[string]any{"listed": true, "reap_basis": []byte("basis")}, part},
+		{other, with("snapshot_owner_seq", nil), ""},
 	} {
 		req := grantOf(tc.workspace, 10)
 		if got, err := s.Grant(ctx, req); err != nil || got.Refused != "" {
 			t.Fatalf("grant %d: %+v %v", i, got, err)
 		}
-		lease := map[string]any{"workspace_id": tc.workspace, "lease_id": req.LeaseID}
 		hold := map[string]any{"workspace_id": tc.workspace, "lease_id": req.LeaseID, "authorization_id": "a1",
 			"estimate": int64(40), "deadline": time.Now()}
-		maps.Copy(lease, tc.lease)
 		maps.Copy(hold, tc.hold)
-		if _, err := shared.Apply(ctx, []*spanner.Mutation{spanner.UpdateMap("tr_lease", lease),
-			spanner.InsertMap("tr_lease_hold", hold)}); err != nil {
+		if _, err := shared.Apply(ctx, []*spanner.Mutation{spanner.InsertMap("tr_lease_hold", hold)}); err != nil {
 			t.Fatalf("hold %d: %v", i, err)
 		}
 		if tc.told != "" {
