@@ -222,6 +222,7 @@ from trusted_router.services.receipt_key_collector import collect_receipt_keys
 from trusted_router.services.settle_outbox_apply import normalized_prompt_accounting
 from trusted_router.services.settle_outbox_drain import (
     drain_settle_outbox,
+    reconcile_expired_leases,
     spanner_settle_outbox,
 )
 from trusted_router.services.user_model_gateway_health import (
@@ -264,6 +265,7 @@ from trusted_router.storage_errors import (
     is_transient_store_error,
     transient_store_error_types,
 )
+from trusted_router.storage_gcp_authorize import ReapPassResult
 from trusted_router.storage_gcp_io import spanner_rpc_budget
 from trusted_router.storage_gcp_settle_outbox import (
     ENQ_EXISTS_TERMINAL,
@@ -2934,14 +2936,23 @@ def register(router: APIRouter) -> None:
     async def gateway_settle_outbox_drain(
         request: Request,
         settings: SettingsDep,
+        background_tasks: BackgroundTasks,
         limit: int = 100,
     ) -> dict[str, Any]:
         require_internal_gateway(request, settings)
+        unleased: list[ReapPassResult] = []
         result = await run_in_threadpool(
             drain_settle_outbox,
             limit,
             reap_snapshot_booking_enabled=settings.reap_snapshot_booking_enabled,
+            on_reaped=unleased.append,
             **({"settings": settings} if settings.settle_outbox_fast_drain_enabled else {}),
+        )
+        # Run the leased-row reconcile in a worker thread after the response is
+        # sent, outside the 300 s request deadline. Safe because the service
+        # runs with CPU always on (--no-cpu-throttling in scripts/deploy/rollout.sh).
+        background_tasks.add_task(
+            reconcile_expired_leases, settings, unleased=unleased[0] if unleased else None,
         )
         # Cloud Scheduler drives this on a cadence; the heartbeat makes that
         # cadence visible on /fleet so a silently-dead scheduler is seen.
@@ -6274,19 +6285,23 @@ def _settle_leased_authorization(
         )
         refill(charge)
         return {"data": _intent_durable_gateway_data(authorization, intent)}
+    settle_zero_reap = decision.zero_reap and success
     try:
         result = typed_store.typed_finalize_leased_result(
             authorization.id,
             success=decision.success,
             actual_microdollars=decision.charge,
-            # A reap the lease decided books credits, whatever this
-            # terminal asked (docs/design/fast-admission-streams.md 6.3).
-            selected_usage_type=UsageType.CREDITS if decision.outcome is not None else selected_usage_type,
+            # A reap the lease decided records credits, whatever this terminal asked.
+            selected_usage_type=(
+                UsageType.CREDITS if decision.outcome is not None or decision.zero_reap else selected_usage_type
+            ),
             generation=decision.generation,
             authorization_snapshot=authorization,
-            refund_benchmark=refund_benchmark if not decision.success else None,
-            mark_intent=intent.intent_kind,
+            refund_benchmark=refund_benchmark if not decision.success and not settle_zero_reap else None,
+            mark_intent=None if settle_zero_reap else intent.intent_kind,
             outcome=decision.outcome,
+            zero_reap=decision.zero_reap,
+            reap_snapshot=decision.reap_snapshot,
         )
     except ZeroReapAuthorizationSettled as race:
         reread = race.authorization
@@ -6309,7 +6324,7 @@ def _settle_leased_authorization(
         )
         refill(decision.charge if decision.success and decision.outcome is None else 0)
         return {"data": _intent_durable_gateway_data(authorization, intent)}
-    if result is None:
+    if result is None or settle_zero_reap:
         refreshed = STORE.get_gateway_authorization(authorization.id) or authorization
         if refreshed.settled and refreshed.zero_reap_at is not None:
             if success and refreshed.finalized_generation_id is None:
