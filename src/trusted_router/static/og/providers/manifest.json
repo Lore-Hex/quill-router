@@ -73,10 +73,10 @@
   },
   "atlas-cloud": {
     "card_version": 2,
-    "model_count": 36,
+    "model_count": 35,
     "name": "Atlas Cloud",
     "privacy": "Policy documented",
-    "route_count": 36,
+    "route_count": 35,
     "route_mode": "Prepaid",
     "slug": "atlas-cloud"
   },
@@ -181,10 +181,10 @@
   },
   "coralbricks": {
     "card_version": 2,
-    "model_count": 13,
+    "model_count": 14,
     "name": "CoralBricks",
     "privacy": "TR-funded ZDR",
-    "route_count": 13,
+    "route_count": 14,
     "route_mode": "Prepaid",
     "slug": "coralbricks"
   },
@@ -712,10 +712,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 11,
+    "model_count": 8,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 11,
+    "route_count": 8,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
