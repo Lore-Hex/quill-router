@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from trusted_router.config import Settings
 from trusted_router.content.blog import BLOG_POSTS, BLOG_POSTS_BY_SLUG, BlogPost
 from trusted_router.dashboard import docs_llms_full_txt, docs_llms_txt, llms_txt
-from trusted_router.homepage import public_catalog_claim
+from trusted_router.homepage import CATALOG_CLAIM_PLACEHOLDER, fill_catalog_claim, public_catalog_claim
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATES = ROOT / "src/trusted_router/templates"
@@ -42,7 +42,7 @@ def invalid_claims(text: str) -> list[str]:
     for phrase in EXEMPT:
         text = text.replace(phrase, "")
     return [match.group() for match in CLAIM.finditer(text)
-            if match.group() not in {"600+ models", "100+ providers"}]
+            if match.group() not in {"1,000+ models", "100+ providers"}]
 
 
 def invalid_rendered_claims(text: str) -> list[str]:
@@ -74,8 +74,8 @@ def test_python_blog_content_uses_consistent_totals(post: BlogPost) -> None:
 
 
 @pytest.mark.parametrize("slug,current,old", [
-    ("axios-tried-trustedrouter", "600+ models", "more than 550 models"),
-    ("we-raised-1-25m-seed", "600+ models", "More than 600 models"),
+    ("axios-tried-trustedrouter", CATALOG_CLAIM_PLACEHOLDER, "more than 550 models"),
+    ("we-raised-1-25m-seed", CATALOG_CLAIM_PLACEHOLDER, "More than 600 models"),
     ("we-raised-1-25m-seed", "100+ providers", "More than 81 providers"),
 ])
 def test_blog_scan_rejects_old_claims_in_memory(slug: str, current: str, old: str) -> None:
@@ -156,14 +156,29 @@ def test_static_svg_text_uses_consistent_totals(path: Path) -> None:
 
 def test_static_svg_scan_rejects_old_claim_in_memory() -> None:
     svg = (STATIC / "og/blog/axios-tried-trustedrouter.svg").read_text()
-    assert "600+ models" in svg
+    assert "1,000+ models" in svg
     with pytest.raises(AssertionError, match=r"550\+ models"):
-        assert_static_svg_totals(svg.replace("600+ models", "550+ models", 1))
+        assert_static_svg_totals(svg.replace("1,000+ models", "550+ models", 1))
 
 
 @pytest.mark.parametrize("builder", [llms_txt, docs_llms_txt, docs_llms_full_txt])
 def test_agent_text_builders_use_consistent_totals(builder) -> None:
-    assert not invalid_claims(builder(Settings(environment="test", _env_file=None)))
+    assert not invalid_rendered_claims(builder(Settings(environment="test", _env_file=None)))
+
+
+def test_placeholder_becomes_the_current_claim(monkeypatch) -> None:
+    monkeypatch.setattr("trusted_router.homepage.callable_catalog_counts", lambda: (900, 1234))
+    assert fill_catalog_claim(f"One key for {CATALOG_CLAIM_PLACEHOLDER}.") == "One key for 1,200+ models."
+    assert fill_catalog_claim(None) is None
+
+
+@pytest.mark.parametrize("path", [
+    "/private-llm-api", "/compare/litellm", "/groq-alternative", "/blog/axios-tried-trustedrouter",
+])
+def test_page_data_placeholder_renders_as_the_current_claim(client: TestClient, path: str) -> None:
+    text = client.get(path).text
+    assert CATALOG_CLAIM_PLACEHOLDER not in text
+    assert public_catalog_claim() in text
 
 
 @pytest.mark.parametrize("total,claim", [(899, "800+ models"), (910, "900+ models")])
