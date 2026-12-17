@@ -168,6 +168,8 @@
   /* Every cell sits 8px in, so the winner's box fits inside the row edges and labels and values share one left edge. */
   .compare-table tbody td { padding: 6px 8px; border: 0; }
   .compare-table tbody td.is-win { border-radius: var(--tr-square, 6px); }
+  /* The mono face is wide: a smaller size keeps "$0.16 / $0.63" on one line in a half-width column. */
+  .compare-table :is(.compare-row-rates, .compare-row-cached) .compare-val { font-size: 15px; letter-spacing: -0.03em; }
 }
 
 /* Table header cells: logo, name, best-for line, copyable id */
@@ -238,8 +240,9 @@
   background: var(--tr-color-accent-base);
   color: var(--tr-color-accent-ink);
 }
-/* Prices are set in the mono face. */
-.compare-table :is(.compare-row-price, .compare-row-rates, .compare-row-cached) .compare-val {
+/* Prices are set in the mono face. The headline price keeps the display
+   face: it is a headline figure, and the mono face spreads it too wide. */
+.compare-table :is(.compare-row-rates, .compare-row-cached) .compare-val {
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Consolas, monospace);
 }
 /* One link per line: a column often fits two or three of them, so a
