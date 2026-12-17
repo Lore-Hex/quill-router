@@ -89,7 +89,9 @@ def _existing_native_ids() -> dict[str, str]:
     return mapped
 
 
-def _known_manifest_model_ids(*, api_price_eligible_only: bool = False) -> set[str]:
+def _known_manifest_model_ids(
+    *, api_price_eligible_only: bool = False, account_quoted: frozenset[str] = frozenset(),
+) -> set[str]:
     if not MANIFEST_PATH.exists():
         return set()
     try:
@@ -107,6 +109,11 @@ def _known_manifest_model_ids(*, api_price_eligible_only: bool = False) -> set[s
         and model_id
         and (
             not api_price_eligible_only
+            # A relisting can recover in this same snapshot, but only with
+            # a fresh account quote. Never revive the old price or scrape one.
+            or (row.get("routable") is False
+                and row.get("routable_reason") == "delisted-upstream"
+                and model_id in account_quoted)
             or (row.get("routable") is False
                 and row.get("routable_reason") in {"awaiting-price", "price-unavailable"})
             or (
@@ -266,7 +273,9 @@ def fetch() -> ProviderPricingResult:
 
     discovered, api_prices = _live_catalog()
     required_price_ids = _new_required_price_ids(discovered)
-    eligible = required_price_ids | _known_manifest_model_ids(api_price_eligible_only=True) | set(EXPECTED_MODELS)
+    eligible = required_price_ids | _known_manifest_model_ids(
+        api_price_eligible_only=True, account_quoted=frozenset(api_prices),
+    ) | set(EXPECTED_MODELS)
     live = {mid for mid, row in discovered.items() if mid in eligible and row.get("routable") is not False}
     direct = {mid: price for mid, price in api_prices.items() if mid in live}
     missing = live - direct.keys()
