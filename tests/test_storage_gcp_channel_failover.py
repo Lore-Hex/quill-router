@@ -1065,8 +1065,7 @@ def rounds() -> Iterator[_Rounds]:
     started.end()
 
 
-def _fail_three_calls(channel: FailoverChannel) -> None:
-    call = channel.unary_unary("/test/Call")
+def _fail_three_calls(call: Callable[..., Any]) -> None:
     # One of them has no time at all, and its own deadline ends it.
     for request, timeout in ((b"during", GUARD), (NO_TIME, 0.0), (b"during", GUARD)):
         with pytest.raises(grpc.RpcError) as raised:
@@ -1075,10 +1074,11 @@ def _fail_three_calls(channel: FailoverChannel) -> None:
 
 
 def _stall_first_connection(server: _Server, channel: FailoverChannel) -> str:
-    assert channel.unary_unary("/test/Call")(b"before", timeout=GUARD) == b"before"
+    call = channel.unary_unary("/test/Call")
+    assert call(b"before", timeout=GUARD) == b"before"
     stuck = server.peers[-1]
     server.stuck.add(stuck)
-    _fail_three_calls(channel)
+    _fail_three_calls(call)
     return stuck
 
 
@@ -1158,7 +1158,7 @@ def test_real_grpc_server_wide_silence_keeps_the_connection(
         assert call(b"before", timeout=GUARD) == b"before"
         server.stuck_everywhere = True
         with caplog.at_level(logging.INFO, logger=LOGGER):
-            _fail_three_calls(channel)
+            _fail_three_calls(call)
             rounds.end()
 
         (message,) = _messages(caplog, rounds)
