@@ -235,13 +235,16 @@ def _emitted(caplog: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(handler, "emitted", emitted, raising=False)
 
 
-def _records(caplog: Any, rounds: _Rounds | None = None) -> list[logging.LogRecord]:
-    """What this thread has logged here, and the probe ``rounds`` on theirs."""
+def _records(
+    caplog: Any, rounds: _Rounds | None = None, *, any_logger: bool = False
+) -> list[logging.LogRecord]:
+    """What this thread has logged in this phase, and the probe ``rounds`` on theirs."""
     ours = [threading.current_thread(), *(rounds.threads if rounds else ())]
+    kept = {id(record) for record in caplog.records}
     return [
         record
         for thread, record in caplog.handler.emitted
-        if record.name == LOGGER and thread in ours
+        if thread in ours and id(record) in kept and (any_logger or record.name == LOGGER)
     ]
 
 
@@ -250,8 +253,8 @@ def _messages(caplog: Any, rounds: _Rounds | None = None) -> list[str]:
 
 
 def _text(caplog: Any) -> str:
-    """All that those records print, an exception's text with them."""
-    return "\n".join(caplog.handler.format(record) for record in _records(caplog))
+    """All that this thread's records print, from any logger, an exception's text with them."""
+    return "\n".join(caplog.handler.format(record) for record in _records(caplog, any_logger=True))
 
 
 def _fail(call: Any, times: int = 1, rig: _Rig | None = None) -> None:
