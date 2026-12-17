@@ -168,13 +168,14 @@ def test_numeric_limits_are_interpreter_independent() -> None:
 @contextmanager
 def equality_work_budget(limit: int = 100_000) -> Iterator[None]:
     """Bound each comparison's work by the lines it runs, not by how long it
-    takes: its own, and ten times as many with those of what it calls."""
+    takes: its own, and ten times as many with those of what it calls. All of
+    them together have five times that."""
     previous = sys.gettrace()
     code = protocol._equal.__code__
-    depth = own = lines = 0
+    depth = own = lines = total = 0
 
     def trace(frame: Any, event: str, arg: Any) -> Any:
-        nonlocal depth, own, lines
+        nonlocal depth, own, lines, total
         if not depth:
             if frame.f_code is not code or event != "call":
                 return None
@@ -186,7 +187,9 @@ def equality_work_budget(limit: int = 100_000) -> Iterator[None]:
         elif event == "line":
             own += frame.f_code is code
             lines += 1
+            total += 1
             assert own <= limit and lines <= 10 * limit, "comparison exceeded its linear work budget"
+            assert total <= 50 * limit, "the comparisons exceeded their work budget"
         return trace
 
     sys.settrace(trace)

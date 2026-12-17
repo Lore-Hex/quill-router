@@ -21,11 +21,16 @@ def equal_alone(module: ModuleType, shape: str, nodes: int) -> bool:
     An interpreter that never gets to the comparison is an OSError, as one that
     cannot be started is: that says nothing of the comparison."""
     assert module.__file__
-    done = subprocess.run(  # noqa: S603 - this file, in this interpreter
-        [sys.executable, __file__, module.__file__, shape, str(nodes)],
-        env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, sys.path))},
-        stdout=subprocess.PIPE, text=True, timeout=120, check=False,
-    )
+    try:
+        done = subprocess.run(  # noqa: S603 - this file, in this interpreter
+            [sys.executable, __file__, module.__file__, shape, str(nodes)],
+            env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, sys.path))},
+            stdout=subprocess.PIPE, text=True, timeout=120, check=False,
+        )
+    except subprocess.TimeoutExpired as late:
+        if "ready" not in str(late.stdout):
+            raise OSError("the interpreter did not get to the comparison") from late
+        raise
     ready, _, equal = done.stdout.partition("\n")
     if ready != "ready":
         raise OSError(f"the interpreter ended before the comparison, with {done.returncode}")
