@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from trusted_router.catalog import MODELS
 
@@ -91,7 +91,23 @@ def public_catalog_claim() -> str:
     """Count callable IDs accepted in the API's model field, rounded down."""
     _, listed = callable_catalog_counts()
     milestone = listed // 100 * 100
-    return f"{milestone}+ models" if milestone else "the model catalog"
+    return f"{milestone:,}+ models" if milestone else "the model catalog"
+
+
+# Copy held in module data (page titles, FAQ answers, comparison rows) is
+# written before the catalog is readable, so it carries this placeholder and
+# the renderer swaps in the current claim. Templates call the function instead.
+CATALOG_CLAIM_PLACEHOLDER = "[[catalog-models]]"
+
+
+_T = TypeVar("_T")
+
+
+def fill_catalog_claim(text: _T) -> _T:
+    """Swap the placeholder for the current claim; non-text passes through."""
+    if isinstance(text, str) and CATALOG_CLAIM_PLACEHOLDER in text:
+        return text.replace(CATALOG_CLAIM_PLACEHOLDER, public_catalog_claim())  # type: ignore[return-value]
+    return text
 
 
 @lru_cache(maxsize=1)

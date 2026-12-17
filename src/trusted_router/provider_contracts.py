@@ -166,6 +166,11 @@ PREPAID_PROVIDER_HOLD_REASONS: dict[str, str] = {
 PROVIDER_INCIDENT_HOLD_REASONS = {"lightning": "provider-security-incident"}
 OPERATOR_HELD_PROVIDER_MODELS = frozenset(
     {
+        # QUILL-ROUTER-PD: Atlas still lists this ID but rejects minimal JSON
+        # and streaming chat with HTTP 400, even without temperature. Require
+        # both canaries on this exact ID before restoring it. Other hosts and
+        # Atlas's other Qwen sizes are unaffected.
+        ("atlas-cloud", "qwen/qwen3.5-122b-a10b"),
         # QUILL-ROUTER-P8: the undated Particle route still returns 503 after
         # a timed hold. Require a successful canary on this exact ID. The
         # separately billed 1017 release works; never substitute it here.

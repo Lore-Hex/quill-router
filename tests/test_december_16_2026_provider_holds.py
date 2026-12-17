@@ -8,6 +8,15 @@ from trusted_router.provider_contracts import PHALA_QWEN_EMBED, provider_route_r
 from trusted_router.synthetic.probes import rotation_candidates
 
 FLASH = "deepseek/deepseek-v4.1-flash"
+QWEN_122B = "qwen/qwen3.5-122b-a10b"
+
+
+def test_atlas_listed_but_rejected_qwen_does_not_enter_rotation() -> None:
+    assert f"{QWEN_122B}@atlas-cloud/prepaid" not in MODEL_ENDPOINTS
+    assert provider_route_reviewed_hold("atlas-cloud", QWEN_122B)
+    assert QWEN_122B not in rotation_candidates().get("atlas-cloud", [])
+    assert not provider_route_reviewed_hold("atlas-cloud", "qwen/qwen3.5-27b")
+    assert not provider_route_reviewed_hold("siliconflow", QWEN_122B)
 
 
 def test_phala_operator_key_cannot_serve_or_enter_rotation() -> None:
@@ -28,6 +37,9 @@ def test_scoped_holds_even_with_routable_discovery(monkeypatch: pytest.MonkeyPat
         ("particle", FLASH, "Credits"),
         ("particle", FLASH + "-1017", "Credits"),
         ("other", FLASH, "Credits"),
+        ("atlas-cloud", QWEN_122B, "Credits"),
+        ("atlas-cloud", "qwen/qwen3.5-27b", "Credits"),
+        ("siliconflow", QWEN_122B, "Credits"),
     ):
         key = f"{model}@{provider}/" + ("prepaid" if usage == "Credits" else "byok")
         endpoints[key] = ModelEndpoint(
@@ -35,6 +47,7 @@ def test_scoped_holds_even_with_routable_discovery(monkeypatch: pytest.MonkeyPat
         )
     assert set(catalog_ingest._filter_unserved_provider_endpoints(endpoints)) == {
         "moonshotai/kimi-k3@phala/byok", FLASH + "-1017@particle/prepaid", FLASH + "@other/prepaid",
+        "qwen/qwen3.5-27b@atlas-cloud/prepaid", QWEN_122B + "@siliconflow/prepaid",
     }
     assert provider_route_reviewed_hold("particle", FLASH)
     assert not provider_route_reviewed_hold("particle", FLASH + "-1017")

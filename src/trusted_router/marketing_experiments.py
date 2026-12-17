@@ -122,7 +122,7 @@ class GoogleSearchExperimentCell:
     def proof_items(self) -> tuple[tuple[str, str], ...]:
         return (
             (self.proof.value, self.proof.label),
-            ("550+", "AI model routes."),
+            ("[[catalog-models]]", "One catalog."),
             ("One", "OpenAI-compatible interface."),
             ("$0", "Monthly subscription."),
         )
@@ -234,7 +234,7 @@ PROMISES: tuple[Promise, ...] = (
     ),
     Promise(
         "models",
-        "Use 600+ models through one API.",
+        "Use [[catalog-models]] through one API.",
         "Compare exact models and providers, then switch with one model string.",
         "trustedrouter/auto",
         "One integration for the model market.",
