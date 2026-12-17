@@ -54,7 +54,7 @@ func TestLookupWithinDecidesAMissOnTheReadItWaitsFor(t *testing.T) {
 		r.gate, r.started = gate, started
 		cache := newTestCache(t, r, c)
 		got := lookupWithin(cache, "lh", c.Now(), 5*time.Second)
-		receive(t, started)
+		receiveAtOnce(t, started)
 		synctest.Wait()
 		time.Sleep(time.Millisecond)
 		close(gate)
@@ -381,8 +381,8 @@ func TestLookupWithinAnEvictionWhileItWaitsLeavesItCold(t *testing.T) {
 			r.gate, r.started = gate, started
 			cache := newTestCache(t, r, c)
 			got := lookupWithin(cache, "lh", c.Now(), 5*time.Second)
-			receive(t, started)
-			evict(cache)
+			receiveAtOnce(t, started)
+			takesNoTime(t, func() { evict(cache) })
 			close(gate)
 			if read := answer(t, got); read.Key != Cold || read.Usable() || read.Wait != WaitUnfilled {
 				t.Fatalf("%s evicted during the wait: %+v", name, read)
@@ -429,7 +429,7 @@ func TestLookupWithinWithEveryReadBusyWaitsForNothing(t *testing.T) {
 		r.gate, r.started = gate, started
 		cache := newTestCache(t, r, c, func(cfg *CacheConfig) { cfg.Reads = 1 })
 		cache.Lookup("a", c.Now())
-		receive(t, started)
+		receiveAtOnce(t, started)
 		began := time.Now()
 		got := cache.LookupWithin("b", c.Now(), 5*time.Second)
 		if got.Key != Cold || got.Wait != "" || got.Waited != 0 || time.Since(began) != 0 {
@@ -459,8 +459,8 @@ func TestLookupWithinWaitsForBothReads(t *testing.T) {
 		gate, started := make(chan struct{}), make(chan string, 4)
 		r.set(func(r *fakeReader) { r.gate, r.started = gate, started })
 		got := lookupWithin(cache, "lh", c.Now(), 5*time.Second)
-		receive(t, started)
-		receive(t, started)
+		receiveAtOnce(t, started)
+		receiveAtOnce(t, started)
 		// While it waits: another key's fresh lookup, and its own key's plain
 		// lookup, return at once.
 		began := time.Now()

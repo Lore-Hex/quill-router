@@ -384,12 +384,10 @@ func TestANodeStartedElsewhereIsLost(t *testing.T) {
 		atOnce(t, old.Lost(), "the old process is not lost")
 		atOnce(t, old.done, "a lost node's loop goes on")
 		attempts := f.attemptCount("a:1")
-		time.Sleep(time.Minute) // no later try either
-		synctest.Wait()
 		select {
 		case ticks <- time.Now():
 			t.Fatal("a lost node's loop took a tick")
-		default:
+		case <-time.After(time.Minute): // nor is there a later try
 		}
 		if err := old.SetState(ctx, store.Withdrawn); !errors.Is(err, ErrLost) {
 			t.Fatalf("a lost node's state change: %v", err)
@@ -1010,12 +1008,10 @@ func TestStopEndsAWriteUnderWay(t *testing.T) {
 		if err := n.SetState(ctx, store.Serving); !errors.Is(err, ErrStopped) {
 			t.Fatalf("a stopped node's state change: %v", err)
 		}
-		time.Sleep(time.Minute) // no later try either
-		synctest.Wait()
 		select {
 		case ticks <- time.Now():
 			t.Fatal("a stopped node's loop took a tick")
-		default:
+		case <-time.After(time.Minute): // nor is there a later try
 		}
 		if b.beatCount("a:1") != beats {
 			t.Fatal("a stopped node wrote a heartbeat")

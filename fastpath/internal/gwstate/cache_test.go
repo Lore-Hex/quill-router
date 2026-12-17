@@ -176,6 +176,12 @@ func takesNoTime(t *testing.T, f func()) {
 	}
 }
 
+// receiveAtOnce is receive in a bubble, for a read that nothing may delay.
+func receiveAtOnce(t *testing.T, started <-chan string) {
+	t.Helper()
+	takesNoTime(t, func() { receive(t, started) })
+}
+
 // settle waits for the cache's background reads to answer.
 func (c *Cache) settle() { c.wg.Wait() }
 
@@ -559,7 +565,7 @@ func TestAnEvictionDiscardsAReadRunning(t *testing.T) {
 			r.gate, r.started = gate, started
 			cache := newTestCache(t, r, c)
 			cache.Lookup("lh", c.Now())
-			receive(t, started)
+			receiveAtOnce(t, started)
 			takesNoTime(t, func() { evict(cache) })
 			close(gate)
 			cache.settle()
@@ -579,7 +585,7 @@ func TestAnEvictionDiscardsAReadRunning(t *testing.T) {
 			r.gate, r.started = gate, started
 			cache := newTestCache(t, r, c)
 			cache.Lookup("lh", c.Now())
-			receive(t, started)
+			receiveAtOnce(t, started)
 			takesNoTime(t, func() { cache.EvictWorkspace("elsewhere") })
 			close(gate)
 			cache.settle()
@@ -601,8 +607,8 @@ func TestAnEvictionDiscardsAReadRunning(t *testing.T) {
 		gate, started := make(chan struct{}), make(chan string, 4)
 		r.set(func(r *fakeReader) { r.gate, r.started = gate, started })
 		cache.Lookup("lh", c.Now())
-		receive(t, started)
-		receive(t, started)
+		receiveAtOnce(t, started)
+		receiveAtOnce(t, started)
 		takesNoTime(t, func() { cache.EvictWorkspace("ws") })
 		close(gate)
 		cache.settle()

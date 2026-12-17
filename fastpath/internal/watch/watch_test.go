@@ -254,9 +254,10 @@ func TestAReadThatNeverAnswersIsAMiss(t *testing.T) {
 		defer close(release)
 		f, c := &fake{release: release}, &clock{now: start}
 		w := watcher(t, f, c, 2)
+		w.cfg.Timeout = 100 * time.Millisecond // well within the time between looks
 		f.hang, f.booked = map[string]bool{"pending": true}, 1001
 		began := time.Now()
-		if r, why := w.Look(context.Background()); len(why) != 1 || r.Spend != 1001 || time.Since(began) != time.Minute {
+		if r, why := w.Look(context.Background()); len(why) != 1 || r.Spend != 1001 || time.Since(began) != w.cfg.Timeout {
 			t.Fatalf("a look with a read that never answers, the spend past its ceiling: %v %+v after %v", why, r,
 				time.Since(began))
 		}
