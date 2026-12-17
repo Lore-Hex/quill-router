@@ -181,7 +181,12 @@ def test_refresh_and_customer_floor(monkeypatch, tmp_path):
     monkeypatch.setattr(onton, "MANIFEST_PATH", tmp_path / "onton.json")
     monkeypatch.setattr(onton, "_DISCOVERED_ROWS", {})
     monkeypatch.setattr(onton, "UPSTREAM_ID_MAP", {})
+    from scripts.pricing import refresh
+
     result = onton.fetch()
+    assert not result.include_in_price_index
+    assert refresh._result_slug_for_provider("stealth", STEALTH_RED_DOLPHIN) == "onton"
+    assert refresh._result_slug_for_provider("onton", ONTON_NEURAL) == "onton"
     assert not result.include_in_price_index
     onton.write_provider_manifest(result)
     manifest = json.loads(onton.MANIFEST_PATH.read_text())
