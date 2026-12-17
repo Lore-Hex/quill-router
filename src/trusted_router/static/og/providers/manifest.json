@@ -145,10 +145,10 @@
   },
   "chutes": {
     "card_version": 2,
-    "model_count": 14,
+    "model_count": 15,
     "name": "Chutes",
     "privacy": "Verified",
-    "route_count": 28,
+    "route_count": 30,
     "route_mode": "Prepaid + BYOK",
     "slug": "chutes"
   },
@@ -352,10 +352,10 @@
   },
   "gmi": {
     "card_version": 2,
-    "model_count": 45,
+    "model_count": 44,
     "name": "GMI Cloud",
     "privacy": "Policy documented",
-    "route_count": 52,
+    "route_count": 51,
     "route_mode": "Prepaid + BYOK",
     "slug": "gmi"
   },
@@ -712,10 +712,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 8,
+    "model_count": 9,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 8,
+    "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -802,10 +802,10 @@
   },
   "phala": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 4,
     "name": "Phala",
     "privacy": "Zero retention",
-    "route_count": 5,
+    "route_count": 7,
     "route_mode": "Prepaid + BYOK",
     "slug": "phala"
   },
@@ -820,10 +820,10 @@
   },
   "primalabs": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 4,
     "name": "PrimaLabs",
     "privacy": "Policy documented",
-    "route_count": 5,
+    "route_count": 4,
     "route_mode": "Prepaid",
     "slug": "primalabs"
   },

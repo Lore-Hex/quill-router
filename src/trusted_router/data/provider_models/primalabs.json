@@ -50,11 +50,12 @@
       "supported_sampling_parameters": [
         "max_tokens"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 600000,
       "cached_input_token_price_per_m": 3000,
-      "missing_since": "2026-12-17"
+      "missing_since": "2026-12-17",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "primalabs-ai/Nemotron-3.5-Lightning-NVFP4",
@@ -190,7 +191,7 @@
     }
   ],
   "source": "https://api.primalabs.ai/v1/models",
-  "generated_at": "2026-12-17T09:29:42Z",
+  "generated_at": "2026-12-17T10:57:19Z",
   "price_scale": "microdollars_per_million",
   "model_count": 7
 }
