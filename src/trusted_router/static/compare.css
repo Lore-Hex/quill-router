@@ -162,6 +162,9 @@
   .compare-table thead tr { border-bottom: 1px solid var(--tr-color-line-rule); }
   .compare-table thead th { padding: 8px 8px 12px; border: 0; }
   .compare-table thead th.compare-table-label { display: none; }
+  /* Names and ids share rows across the two columns, so a name that wraps leaves both ids on one line. */
+  .compare-table thead th.compare-table-item { display: grid; grid-template-rows: subgrid; grid-row: span 2; row-gap: 6px; align-items: start; }
+  .compare-table thead .compare-meta { margin-top: 0; }
   .compare-table tbody tr { padding: 20px 0; border-bottom: 1px solid var(--tr-color-line-rule-soft); }
   .compare-table tbody th { grid-column: 1 / -1; padding: 0 8px 6px; border: 0; }
   .compare-table tbody th:first-child { padding-left: 8px; }
@@ -186,7 +189,9 @@
 .compare-item:hover span { text-decoration: underline; text-underline-offset: 4px; }
 .compare-meta { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; margin-top: 6px; }
 .compare-best { color: var(--tr-color-text-primary); font-size: 15px; font-weight: 450; }
-.compare-id { display: inline-flex; align-items: center; gap: 2px; }
+/* The copy button sits on the id's first line, so two ids that wrap differently keep their buttons level. */
+.compare-id { display: inline-flex; align-items: flex-start; gap: 2px; }
+.compare-id .compare-copy { margin-top: calc((1lh - 36px) / 2); }
 .compare-id code { color: var(--tr-legacy-f2c879, #f2c879); font-size: 14px; overflow-wrap: anywhere; }
 .compare-copy {
   display: inline-flex;

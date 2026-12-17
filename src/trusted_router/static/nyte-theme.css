@@ -2502,12 +2502,13 @@
 @media (max-width: 700px) {
   :root[data-brand="nyte"] main > .compare-hero {
     padding-top: 24px;
-    padding-bottom: 40px;
+    padding-bottom: 72px;
   }
 
+  /* The band matches the model and provider pages on phones. */
   :root[data-brand="nyte"] main > .compare-hero::after {
-    height: 32px;
-    background-size: 100% 40px;
+    height: 64px;
+    background-size: 100% 80px;
   }
 }
 

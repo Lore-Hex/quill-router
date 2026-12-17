@@ -8884,7 +8884,7 @@ def _comparison_board(
     if both_routed:
         add(
             "rates",
-            "Input / output, 1M",
+            "Input / output, per 1M tokens",
             tuple(
                 cell(
                     f"{_compare_dollars(cast(ModelEndpoint, route).prompt_price_microdollars_per_million_tokens)}"
@@ -8895,7 +8895,7 @@ def _comparison_board(
         )
     cached = tuple(_compare_cached_price(view) for view in views)
     if any(cached):
-        add("cached", "Cached input, 1M", tuple(cell(value) if value else cell("Unlisted", muted=True) for value in cached))
+        add("cached", "Cached input, per 1M tokens", tuple(cell(value) if value else cell("Unlisted", muted=True) for value in cached))
     contexts = tuple(model.context_length or None for model in models)
     add(
         "context",
