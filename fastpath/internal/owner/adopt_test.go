@@ -11,8 +11,10 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
@@ -24,18 +26,16 @@ type fakeRecords struct {
 	failing int
 	auths   []string
 	data    [][]byte
-	// hold, when set, holds each acknowledgement until it closes, a wait
-	// whose context ends taking lag more; waited, when set, hears of each
-	// held wait's end.
-	hold, waited chan struct{}
-	lag          time.Duration
+	// hold, when set, holds each acknowledgement until it closes; afterHold,
+	// when set, holds a cancelled wait until it closes; waited, when set,
+	// hears of each held wait's end; begun, when set, hears of each publish.
+	hold, afterHold, waited, begun chan struct{}
 }
 
 type recordAnswer struct {
-	id           string
-	err          error
-	hold, waited chan struct{}
-	lag          time.Duration
+	id                      string
+	err                     error
+	hold, afterHold, waited chan struct{}
 }
 
 func (a recordAnswer) Wait(ctx context.Context) (string, error) {
@@ -46,7 +46,9 @@ func (a recordAnswer) Wait(ctx context.Context) (string, error) {
 		select {
 		case <-a.hold:
 		case <-ctx.Done():
-			time.Sleep(a.lag)
+			if a.afterHold != nil {
+				<-a.afterHold
+			}
 			return "", ctx.Err()
 		}
 	}
@@ -62,7 +64,13 @@ func (r *fakeRecords) Publish(authorization, kind string, data []byte) Waiter {
 	}
 	r.auths = append(r.auths, authorization+"/"+kind)
 	r.data = append(r.data, slices.Clone(data))
-	return recordAnswer{id: fmt.Sprintf("m%d", len(r.auths)), hold: r.hold, waited: r.waited, lag: r.lag}
+	if r.begun != nil {
+		select {
+		case r.begun <- struct{}{}:
+		default:
+		}
+	}
+	return recordAnswer{id: fmt.Sprintf("m%d", len(r.auths)), hold: r.hold, afterHold: r.afterHold, waited: r.waited}
 }
 
 func (r *fakeRecords) published() ([]string, [][]byte) {
@@ -401,58 +409,83 @@ func TestARenewalPastTheCutoffAdoptsBeforeDecidingAgain(t *testing.T) {
 // holds the acknowledgement; once the drain log's settle is adopted, the
 // hold is decided.
 func TestAHeartbeatAcknowledgedPastARenewalLeftToAdoptRetries(t *testing.T) {
-	f, sp, _ := adoptFixture(t)
-	ctx := context.Background()
-	s := f.admit(t, 10, true)
-	f.clock.advance(50 * time.Second) // the lease's cutoff is at 58 seconds
-	first, err := f.lease.Heartbeat(ctx, s, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 1, Running: 1,
-		Basis: []byte("terms")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.clock.advance(7900 * time.Millisecond)
-	f.log.hold()
-	got := make(chan error, 1)
-	go func() {
-		_, err := f.lease.Heartbeat(ctx, s, HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 2, Running: 2,
-			Echoed: first})
-		got <- err
-	}()
-	waitFor(t, "the second heartbeat's record", func() bool { return len(f.log.records(t, "lease-1")) == 2 })
-	f.clock.advance(200 * time.Millisecond)
-	sp.appendRow("lease-1", store.DrainRow{AuthorizationID: s, RecordID: "d1", Kind: "settle", Charge: 2, Estimate: 10,
-		Digest: sum("late")}, f.clock.Now())
-	sp.failReads = 1
-	renew(t, f)
-	f.log.letGo()
-	if err := <-got; !errors.Is(err, ErrRetry) {
-		t.Fatalf("a heartbeat acknowledged with the drain log left to adopt: %v", err)
-	}
-	renew(t, f)
-	if _, err := f.lease.Heartbeat(ctx, s, HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 2, Running: 2,
-		Echoed: first}); !errors.Is(err, ErrDecided) {
-		t.Fatalf("its replay once the settle is adopted: %v", err)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		f, sp, _ := adoptFixture(t)
+		ctx := context.Background()
+		s := f.admit(t, 10, true)
+		f.clock.advance(50 * time.Second) // the lease's cutoff is at 58 seconds
+		first, err := f.lease.Heartbeat(ctx, s, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 1, Running: 1,
+			Basis: []byte("terms")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.clock.advance(7900 * time.Millisecond)
+		f.log.hold()
+		got := make(chan error, 1)
+		go func() {
+			_, err := f.lease.Heartbeat(ctx, s, HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 2, Running: 2,
+				Echoed: first})
+			got <- err
+		}()
+		synctest.Wait()
+		if len(f.log.records(t, "lease-1")) != 2 {
+			t.Fatal("the second heartbeat's record did not happen")
+		}
+		f.clock.advance(200 * time.Millisecond)
+		sp.appendRow("lease-1", store.DrainRow{AuthorizationID: s, RecordID: "d1", Kind: "settle", Charge: 2, Estimate: 10,
+			Digest: sum("late")}, f.clock.Now())
+		sp.failReads = 1
+		renew(t, f)
+		f.log.letGo()
+		synctest.Wait()
+		select {
+		case err := <-got:
+			if !errors.Is(err, ErrRetry) {
+				t.Fatalf("a heartbeat acknowledged with the drain log left to adopt: %v", err)
+			}
+		default:
+			t.Fatal("the heartbeat did not return after acknowledgement")
+		}
+		renew(t, f)
+		if _, err := f.lease.Heartbeat(ctx, s, HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 2, Running: 2,
+			Echoed: first}); !errors.Is(err, ErrDecided) {
+			t.Fatalf("its replay once the settle is adopted: %v", err)
+		}
+	})
 }
 
 // TestRenewalRoundsRunOneAtATime: a round waits for the one under way, so
 // each reads the drain log from the last one's read.
 func TestRenewalRoundsRunOneAtATime(t *testing.T) {
+	endsWithinAMinute(t)
 	f, sp, _ := adoptFixture(t)
 	sp.appendRow("lease-1", store.DrainRow{AuthorizationID: "gone", RecordID: "d1", Kind: "refund"}, start.Add(time.Second))
 	sp.reading, sp.readGate = make(chan struct{}, 2), make(chan struct{})
+	openRead := sync.OnceFunc(func() { close(sp.readGate) })
+	defer openRead()
 	done := make(chan error, 2)
 	go func() { done <- f.owner.Renew(context.Background()) }()
 	<-sp.reading
 	go func() { done <- f.owner.Renew(context.Background()) }()
-	time.Sleep(100 * time.Millisecond)
-	sp.mu.Lock()
-	rounds := len(sp.rounds)
-	sp.mu.Unlock()
-	if rounds != 1 {
-		t.Fatalf("%d rounds renewed while the first read the drain log", rounds)
+	checkRounds := func() {
+		t.Helper()
+		sp.mu.Lock()
+		rounds := len(sp.rounds)
+		sp.mu.Unlock()
+		if rounds != 1 {
+			t.Fatalf("%d rounds renewed while the first read the drain log", rounds)
+		}
 	}
-	close(sp.readGate)
+	waitBlocked(t, "(*Owner).Renew", 1, func() {
+		checkRounds()
+		select {
+		case err := <-done:
+			t.Fatalf("a renewal round returned while the first read the drain log: %v", err)
+		default:
+		}
+	})
+	checkRounds()
+	openRead()
 	for range 2 {
 		if err := <-done; err != nil {
 			t.Fatal(err)
@@ -470,91 +503,126 @@ func TestRenewalRoundsRunOneAtATime(t *testing.T) {
 // the round has, though the read takes a while to end; Run ends with the
 // owner.
 func TestStoppingEndsARenewalRound(t *testing.T) {
-	f, sp, _ := adoptFixture(t)
-	sp.reading, sp.readsWait, sp.afterCancel = make(chan struct{}, 1), true, 200*time.Millisecond
-	sp.readEnded = make(chan struct{}, 1)
-	renewed := make(chan error, 1)
-	go func() { renewed <- f.owner.Renew(context.Background()) }()
-	<-sp.reading
-	ran := make(chan struct{})
-	go func() {
-		f.owner.Run(context.Background())
-		close(ran)
-	}()
-	stopped := make(chan struct{})
-	go func() {
-		f.owner.Stop()
-		close(stopped)
-	}()
-	select {
-	case <-stopped:
-	case <-time.After(10 * time.Second):
-		t.Fatal("Stop did not return")
-	}
-	select {
-	case <-sp.readEnded:
-	default:
-		t.Fatal("Stop returned while a round's read ran")
-	}
-	select {
-	case <-renewed:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the round did not end")
-	}
-	select {
-	case <-ran:
-	case <-time.After(10 * time.Second):
-		t.Fatal("Run did not end with the owner")
-	}
-	if err := f.owner.Renew(context.Background()); err == nil {
-		t.Fatal("a round after Stop")
-	}
+	bubble.Test(t, func(t *testing.T) {
+		f, sp, _ := adoptFixture(t)
+		sp.reading, sp.readsWait, sp.afterCancel = make(chan struct{}, 1), true, 200*time.Millisecond
+		sp.readEnded = make(chan struct{}, 1)
+		rctx, rcancel := context.WithCancel(context.Background())
+		defer rcancel()
+		renewed := make(chan error, 1)
+		go func() { renewed <- f.owner.Renew(rctx) }()
+		synctest.Wait()
+		select {
+		case <-sp.reading:
+		default:
+			t.Fatal("the renewal round did not start reading")
+		}
+		ran := make(chan struct{})
+		go func() {
+			f.owner.Run(rctx)
+			close(ran)
+		}()
+		synctest.Wait()
+		began := time.Now()
+		stopped := make(chan struct{})
+		go func() {
+			f.owner.Stop()
+			close(stopped)
+		}()
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-stopped:
+			t.Fatal("Stop returned while a round's read ran")
+		default:
+		}
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-stopped:
+		default:
+			t.Fatal("Stop did not return once the read unwound")
+		}
+		if took := time.Since(began); took != 200*time.Millisecond {
+			t.Fatalf("Stop returned after %v, want 200ms", took)
+		}
+		select {
+		case <-sp.readEnded:
+		default:
+			t.Fatal("Stop returned while a round's read ran")
+		}
+		select {
+		case <-renewed:
+		default:
+			t.Fatal("the round did not end")
+		}
+		select {
+		case <-ran:
+		default:
+			t.Fatal("Run did not end with the owner")
+		}
+		if err := f.owner.Renew(context.Background()); err == nil {
+			t.Fatal("a round after Stop")
+		}
+	})
 }
 
 // TestAReaperPassHoldsUpNoRenewal: a reap waiting on the record topic holds
 // up no renewal round, which runs apart; once acknowledged, it is decided.
 func TestAReaperPassHoldsUpNoRenewal(t *testing.T) {
-	f, sp, rec := adoptFixture(t)
-	ctx := context.Background()
-	a := f.admit(t, 100, true)
-	if _, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 10, Running: 20,
-		Basis: []byte("terms")}); err != nil {
-		t.Fatal(err)
-	}
-	f.clock.advance(5 * time.Minute)
-	renew(t, f) // renewed past its cutoff: the round adopts, and the lease decides again
-	rec.mu.Lock()
-	rec.hold = make(chan struct{})
-	rec.mu.Unlock()
-	reaped := make(chan error, 1)
-	go func() { reaped <- f.owner.Reap(ctx) }()
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
-		if got, _ := rec.published(); len(got) == 1 {
-			break
+	bubble.Test(t, func(t *testing.T) {
+		f, sp, rec := adoptFixture(t)
+		ctx := context.Background()
+		a := f.admit(t, 100, true)
+		if _, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 10, Running: 20,
+			Basis: []byte("terms")}); err != nil {
+			t.Fatal(err)
 		}
-		if time.Now().After(deadline) {
+		f.clock.advance(5 * time.Minute)
+		renew(t, f) // renewed past its cutoff: the round adopts, and the lease decides again
+		hold := make(chan struct{})
+		openHold := sync.OnceFunc(func() { close(hold) })
+		defer openHold()
+		rec.mu.Lock()
+		rec.hold = hold
+		rec.mu.Unlock()
+		reaped := make(chan error, 1)
+		go func() { reaped <- f.owner.Reap(ctx) }()
+		synctest.Wait()
+		if got, _ := rec.published(); len(got) != 1 {
 			t.Fatal("the reaper published no full record")
 		}
-	}
-	began := time.Now()
-	renew(t, f)
-	renew(t, f)
-	if took := time.Since(began); took > 500*time.Millisecond {
-		t.Fatalf("two renewal rounds took %v beside a reap held on the record topic", took)
-	}
-	sp.mu.Lock()
-	rounds := len(sp.rounds)
-	sp.mu.Unlock()
-	if rounds != 3 {
-		t.Fatalf("%d renewal rounds", rounds)
-	}
-	close(rec.hold)
-	if err := <-reaped; err != nil {
-		t.Fatal(err)
-	}
-	if r := lastTerminal(t, f); r.Kind != record.Reap || r.Auth != a {
-		t.Fatalf("the reap once acknowledged: %+v", r)
-	}
+		began := time.Now()
+		renew(t, f)
+		renew(t, f)
+		if took := time.Since(began); took != 0 {
+			t.Fatalf("two renewal rounds waited %v beside a reap held on the record topic", took)
+		}
+		select {
+		case err := <-reaped:
+			t.Fatalf("the reap ended while held on the record topic: %v", err)
+		default:
+		}
+		sp.mu.Lock()
+		rounds := len(sp.rounds)
+		sp.mu.Unlock()
+		if rounds != 3 {
+			t.Fatalf("%d renewal rounds", rounds)
+		}
+		openHold()
+		synctest.Wait()
+		select {
+		case err := <-reaped:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("the reap did not end after acknowledgement")
+		}
+		if r := lastTerminal(t, f); r.Kind != record.Reap || r.Auth != a {
+			t.Fatalf("the reap once acknowledged: %+v", r)
+		}
+	})
 }
 
 // TestARaiseTheAllocationCannotHoldIsNotAdopted: a drain-log row whose
@@ -636,7 +704,9 @@ func TestTheReaperSkipsALeaseThatDecidesNothing(t *testing.T) {
 // TestReaperPassesRunOneAtATime: a pass waits for the one under way, so a
 // hold due once is published once.
 func TestReaperPassesRunOneAtATime(t *testing.T) {
+	endsWithinAMinute(t)
 	f, _, rec := adoptFixture(t)
+	f.owner.cfg.AnswerWait = time.Hour
 	ctx := context.Background()
 	a := f.admit(t, 100, true)
 	if _, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 10, Running: 20,
@@ -645,25 +715,36 @@ func TestReaperPassesRunOneAtATime(t *testing.T) {
 	}
 	f.clock.advance(5 * time.Minute)
 	renew(t, f)
+	hold, begun := make(chan struct{}), make(chan struct{}, 2)
+	openHold := sync.OnceFunc(func() { close(hold) })
+	defer openHold()
 	rec.mu.Lock()
-	rec.hold = make(chan struct{})
+	rec.hold, rec.begun = hold, begun
 	rec.mu.Unlock()
 	done := make(chan error, 2)
 	go func() { done <- f.owner.Reap(ctx) }()
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
-		if got, _ := rec.published(); len(got) == 1 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the first pass published nothing")
-		}
+	select {
+	case <-begun:
+	case <-time.After(time.Minute):
+		t.Fatal("the first pass published nothing")
 	}
 	go func() { done <- f.owner.Reap(ctx) }()
-	time.Sleep(100 * time.Millisecond)
-	if got, _ := rec.published(); len(got) != 1 {
-		t.Fatalf("two passes at once published %v", got)
+	checkPublished := func() {
+		t.Helper()
+		if got, _ := rec.published(); len(got) != 1 {
+			t.Fatalf("two passes at once published %v", got)
+		}
 	}
-	close(rec.hold)
+	waitBlocked(t, "(*Owner).Reap", 1, func() {
+		checkPublished()
+		select {
+		case err := <-done:
+			t.Fatalf("a reaper pass returned while the first was held: %v", err)
+		default:
+		}
+	})
+	checkPublished()
+	openHold()
 	for range 2 {
 		if err := <-done; err != nil {
 			t.Fatal(err)
@@ -677,50 +758,64 @@ func TestReaperPassesRunOneAtATime(t *testing.T) {
 // TestStoppingEndsAReaperPass: Stop ends a pass waiting on the record topic
 // at once, though its wait is long, and returns once the pass has.
 func TestStoppingEndsAReaperPass(t *testing.T) {
-	f, _, rec := adoptFixture(t)
-	f.owner.cfg.AnswerWait = time.Hour
-	ctx := context.Background()
-	a := f.admit(t, 100, true)
-	if _, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 10, Running: 20,
-		Basis: []byte("terms")}); err != nil {
-		t.Fatal(err)
-	}
-	f.clock.advance(5 * time.Minute)
-	renew(t, f)
-	rec.mu.Lock()
-	rec.hold, rec.waited, rec.lag = make(chan struct{}), make(chan struct{}, 1), 200*time.Millisecond
-	rec.mu.Unlock()
-	defer close(rec.hold)
-	reaped := make(chan error, 1)
-	go func() { reaped <- f.owner.Reap(ctx) }()
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
-		if got, _ := rec.published(); len(got) == 1 {
-			break
+	bubble.Test(t, func(t *testing.T) {
+		f, _, rec := adoptFixture(t)
+		f.owner.cfg.AnswerWait = time.Hour
+		ctx := context.Background()
+		a := f.admit(t, 100, true)
+		if _, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 10, Running: 20,
+			Basis: []byte("terms")}); err != nil {
+			t.Fatal(err)
 		}
-		if time.Now().After(deadline) {
+		f.clock.advance(5 * time.Minute)
+		renew(t, f)
+		hold, afterHold := make(chan struct{}), make(chan struct{})
+		openHold := sync.OnceFunc(func() { close(hold) })
+		openAfterHold := sync.OnceFunc(func() { close(afterHold) })
+		defer openHold()
+		defer openAfterHold()
+		rec.mu.Lock()
+		rec.hold, rec.afterHold, rec.waited = hold, afterHold, make(chan struct{}, 1)
+		rec.mu.Unlock()
+		reaped := make(chan error, 1)
+		go func() { reaped <- f.owner.Reap(ctx) }()
+		synctest.Wait()
+		if got, _ := rec.published(); len(got) != 1 {
 			t.Fatal("the pass published nothing")
 		}
-	}
-	stopped := make(chan struct{})
-	go func() {
-		f.owner.Stop()
-		close(stopped)
-	}()
-	select {
-	case <-stopped:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Stop waited on a pass held on the record topic")
-	}
-	select {
-	case <-rec.waited:
-	default:
-		t.Fatal("Stop returned while a pass waited on the record topic")
-	}
-	select {
-	case <-reaped:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the pass did not end")
-	}
+		began := time.Now()
+		stopped := make(chan struct{})
+		go func() {
+			f.owner.Stop()
+			close(stopped)
+		}()
+		synctest.Wait()
+		select {
+		case <-stopped:
+			t.Fatal("Stop returned while a pass waited on the record topic")
+		default:
+		}
+		openAfterHold()
+		synctest.Wait()
+		select {
+		case <-stopped:
+		default:
+			t.Fatal("Stop did not return once the pass unwound")
+		}
+		if took := time.Since(began); took != 0 {
+			t.Fatalf("Stop waited %v on a pass held on the record topic", took)
+		}
+		select {
+		case <-rec.waited:
+		default:
+			t.Fatal("Stop returned while a pass waited on the record topic")
+		}
+		select {
+		case <-reaped:
+		default:
+			t.Fatal("the pass did not end")
+		}
+	})
 }
 
 // TestAReapUnderWayWhenAdoptionIsLeftDecidesNothing: a reap waiting on the
@@ -728,46 +823,53 @@ func TestStoppingEndsAReaperPass(t *testing.T) {
 // read its drain log decides nothing once acknowledged; the next round
 // adopts the hold's row from the drain log.
 func TestAReapUnderWayWhenAdoptionIsLeftDecidesNothing(t *testing.T) {
-	f, sp, rec := adoptFixture(t)
-	ctx := context.Background()
-	a := f.admit(t, 100, true)
-	if _, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 10, Running: 20,
-		Basis: []byte("terms")}); err != nil {
-		t.Fatal(err)
-	}
-	renew(t, f) // the lease expires at start+10m
-	f.clock.advance(2 * time.Minute)
-	rec.mu.Lock()
-	rec.hold = make(chan struct{})
-	rec.mu.Unlock()
-	reaped := make(chan error, 1)
-	go func() { reaped <- f.owner.Reap(ctx) }()
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
-		if got, _ := rec.published(); len(got) == 1 {
-			break
+	bubble.Test(t, func(t *testing.T) {
+		f, sp, rec := adoptFixture(t)
+		ctx := context.Background()
+		a := f.admit(t, 100, true)
+		if _, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 10, Running: 20,
+			Basis: []byte("terms")}); err != nil {
+			t.Fatal(err)
 		}
-		if time.Now().After(deadline) {
+		renew(t, f) // the lease expires at start+10m
+		f.clock.advance(2 * time.Minute)
+		hold := make(chan struct{})
+		openHold := sync.OnceFunc(func() { close(hold) })
+		defer openHold()
+		rec.mu.Lock()
+		rec.hold = hold
+		rec.mu.Unlock()
+		reaped := make(chan error, 1)
+		go func() { reaped <- f.owner.Reap(ctx) }()
+		synctest.Wait()
+		if got, _ := rec.published(); len(got) != 1 {
 			t.Fatal("the reap published no full record")
 		}
-	}
-	f.clock.advance(9 * time.Minute) // past the cutoff
-	sp.appendRow("lease-1", store.DrainRow{AuthorizationID: a, RecordID: "d1", Kind: "settle", Charge: 90, Estimate: 100,
-		Digest: sum("d1")}, start.Add(11*time.Minute))
-	sp.mu.Lock()
-	sp.expiry, sp.failReads = start.Add(30*time.Minute), 1
-	sp.mu.Unlock()
-	renew(t, f) // renewed past its cutoff; its drain log's read fails
-	close(rec.hold)
-	if err := <-reaped; err != nil {
-		t.Fatal(err)
-	}
-	if ts := terminals(t, f); len(ts) != 0 {
-		t.Fatalf("a reap decided with the drain log left to adopt: %+v", ts)
-	}
-	renew(t, f)
-	if r := lastTerminal(t, f); r.Kind != record.Settle || r.Drain != "d1" || r.Charge != 90 {
-		t.Fatalf("the hold's row adopted: %+v", r)
-	}
+		f.clock.advance(9 * time.Minute) // past the cutoff
+		sp.appendRow("lease-1", store.DrainRow{AuthorizationID: a, RecordID: "d1", Kind: "settle", Charge: 90, Estimate: 100,
+			Digest: sum("d1")}, start.Add(11*time.Minute))
+		sp.mu.Lock()
+		sp.expiry, sp.failReads = start.Add(30*time.Minute), 1
+		sp.mu.Unlock()
+		renew(t, f) // renewed past its cutoff; its drain log's read fails
+		openHold()
+		synctest.Wait()
+		select {
+		case err := <-reaped:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("the reap did not end after acknowledgement")
+		}
+		if ts := terminals(t, f); len(ts) != 0 {
+			t.Fatalf("a reap decided with the drain log left to adopt: %+v", ts)
+		}
+		renew(t, f)
+		if r := lastTerminal(t, f); r.Kind != record.Settle || r.Drain != "d1" || r.Charge != 90 {
+			t.Fatalf("the hold's row adopted: %+v", r)
+		}
+	})
 }
 
 // TestHeartbeatBetweenDueAndReapBothDirections verifies that a heartbeat
