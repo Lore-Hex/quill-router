@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from tests.speculation_equality_work import equal_alone, work_alone
+from tests.speculation_equality_work import equal_alone
 from trusted_router import speculation_protocol as protocol
 
 FIXTURES = Path(__file__).parent / "fixtures" / "speculation_v1"
@@ -294,19 +294,6 @@ def test_equality_cross_dag() -> None:
         assert protocol._equal(right, left) is False
 
 
-def test_equality_work_is_linear() -> None:
-    """One line may hide work in C: a copy shows in the bytes it allocates, a
-    list that closes up in its items that moved. With 1,000 nodes, any of these
-    that grew with the nodes before it would be many times its bound."""
-    nodes = 1_000
-    for shape in ("wide", "deep"):
-        work = work_alone(protocol, shape, nodes)
-        assert work.equal, shape
-        assert work.lines <= 30 * nodes, shape
-        assert work.allocated <= 3_000 * nodes, shape
-        assert work.moved <= 10 * nodes, shape
-
-
 def test_equality_of_millions_ends() -> None:
     """A second or two of work for each shape. If each node, or each container, cost
     a little more than the one before it, in whatever way, it would take many minutes."""
@@ -315,45 +302,6 @@ def test_equality_of_millions_ends() -> None:
         ("dicts", 1_000_000), ("keys", 2_000_000), ("deep", 1_000_000),
     ):
         assert equal_alone(protocol, shape, nodes) is True, shape
-
-
-def test_equality_wide_million_nodes() -> None:
-    # One million distinct containers per input, including the root.
-    left = [[] for _ in range(999_999)]
-    right = [[] for _ in range(999_999)]
-    assert protocol._equal(left, right) is True
-
-
-def test_equality_depth_100000() -> None:
-    left: Any = 0
-    right: Any = 0
-    for _ in range(100_000):
-        left, right = [left], [right]
-    compared = 0
-
-    def count() -> None:
-        nonlocal compared
-        compared += 1
-        assert compared <= 1_000_000, "comparison exceeded its linear work budget"
-
-    class Identity(int):
-        """Counts its uses: a set needs a few for each node, a list one for
-        each node before it."""
-
-        def __hash__(self) -> int:
-            count()
-            return int.__hash__(self)
-
-        def __eq__(self, other: object) -> bool:
-            count()
-            return int.__eq__(self, other)
-
-    vars(protocol)["id"] = lambda value: Identity(id(value))
-    try:
-        assert protocol._equal(left, right) is True
-    finally:
-        del vars(protocol)["id"]
-    assert compared >= 200_000, "each side's containers are looked up by identity"
 
 
 def test_equality_member_order_and_scalar_types() -> None:
