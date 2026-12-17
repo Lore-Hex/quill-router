@@ -8902,7 +8902,7 @@ def _comparison_board(
         "context",
         "Context window",
         tuple(
-            cell(_compare_tokens(length), f"{length:,} tokens") if length else cell("Unlisted", muted=True)
+            cell(_compare_tokens(length)) if length else cell("Unlisted", muted=True)
             for length in contexts
         ),
         contexts,
