@@ -200,6 +200,13 @@ rules keep the race winnable without ever pushing an untested tree:
   an earlier main, merged onto a newer one. A snapshot that changes a parser,
   or whose acceptance is refused, keeps the exact-SHA path above.
 
+CI run 49989033960 hit the proof job's 45-minute limit. GitHub reported a
+cancellation, not a failure. Each proof shard now runs under a 40-minute
+process deadline (30 seconds to stop after TERM) inside that job limit.
+On a responsive runner this gives a stalled test process time to fail the
+step and the normal failed-job retry a chance to run. A cancellation,
+including a lost runner, still cannot authorize a retry or count as a pass.
+
 Rounds are bounded: at most six exact-SHA CI dispatches. Their time limits
 count from the job's first step, which records `REFRESH_STARTED_UPTIME` before
 the checkout, so setup, the refresh and the quarantine re-check are all
