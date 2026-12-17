@@ -14,7 +14,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import IO, Any
@@ -735,6 +736,14 @@ from starlette.routing import Route
 from trusted_router import serve
 
 serve.monotonic = lambda: now[0]
+reopened = serve.stall_dump_fd
+
+def dump_fd(stderr_fd):
+    fd = reopened(stderr_fd)
+    # Without /proc it is stderr itself, which blocks, and nothing would sample.
+    return os.open(sys.argv[2], os.O_WRONLY | os.O_APPEND | os.O_NONBLOCK) if os.get_blocking(fd) else fd
+
+serve.stall_dump_fd = dump_fd
 
 async def health(request):
     return PlainTextResponse("ok")
@@ -748,6 +757,7 @@ class Server(serve.DrainingServer):
         with lock:
             began_in = state["step"]
         result = await super().on_tick(counter)
+        assert self._stall_diagnostics._ready.wait(120), "nothing samples"
         total = self.server_state.total_requests
         if total != seen_requests[0]:
             seen_requests[0] = total
@@ -798,8 +808,7 @@ def control():
 
 threading.Thread(target=control, daemon=True).start()
 server.run(sockets=[socket.socket(fileno=int(sys.argv[1]))])
-if server._stall_diagnostics is not None:
-    server._stall_diagnostics._finished.wait(120)
+assert server._stall_diagnostics._finished.wait(120), "the sampler goes on"
 """
     err_path = tmp_path / "rearm-stderr.log"
     with socket.socket() as listener:
@@ -807,7 +816,7 @@ if server._stall_diagnostics is not None:
         port = listener.getsockname()[1]
         with err_path.open("w") as err:
             process = subprocess.Popen(  # noqa: S603 - fixed local test program
-                [sys.executable, "-c", script, str(listener.fileno())],
+                [sys.executable, "-c", script, str(listener.fileno()), str(err_path)],
                 cwd=tmp_path, env=_child_env(), pass_fds=(listener.fileno(),),
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
             )
@@ -1043,12 +1052,19 @@ class _FakeProcess:
 
 
 class _ScriptedStop:
+    """The pulse's stop event. What fails in its wait ends the pulse, which
+    swallows it, so it is kept for check()."""
+
     def __init__(self, on_wait: Callable[[float], bool], *, limit: int = 1000) -> None:
         self._on_wait = on_wait
         self._limit = limit
         self._set = False
-        self.capped = False
+        self._raised: list[BaseException] = []
         self.waits: list[float] = []
+
+    def check(self) -> None:
+        if self._raised:
+            raise self._raised[0]
 
     def is_set(self) -> bool:
         return self._set
@@ -1057,15 +1073,32 @@ class _ScriptedStop:
         self._set = True
 
     def wait(self, timeout: float | None = None) -> bool:
-        assert timeout is not None
-        self.waits.append(timeout)
-        if len(self.waits) > self._limit:
-            self.capped = True
-            self._set = True
-            return True
-        if self._on_wait(timeout):
-            self._set = True
+        try:
+            assert timeout is not None
+            self.waits.append(timeout)
+            assert len(self.waits) <= self._limit, "the pulse goes on"
+            if self._on_wait(timeout):
+                self._set = True
+        except BaseException as exc:
+            self._raised.append(exc)
+            raise
         return self._set
+
+
+@contextmanager
+def _refusing_waits(
+    monkeypatch: pytest.MonkeyPatch, diag: stall_dump.LoopStallDiagnostics,
+) -> Iterator[None]:
+    """In here, a wait for the helper's pipe or for the pulse fails at once."""
+
+    def refused(*args: object, **kwargs: object) -> None:
+        raise AssertionError("waited for the sampler")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(stall_dump, "select", SimpleNamespace(select=refused, poll=refused))
+        for event in (diag._stopped, diag._ready, diag._startup_finished, diag._finished):
+            patch.setattr(event, "wait", refused)
+        yield
 
 
 def _drive_pulse(
@@ -1078,6 +1111,7 @@ def _drive_pulse(
     on_wait: Callable[[float, list[float], stall_dump.LoopStallDiagnostics], bool],
     process: _FakeProcess | None = None,
     fill_beat_pipe: bool = False,
+    helper_gone: bool = False,
     stop_before: bool = False,
     before_pulse: Callable[[list[float], stall_dump.LoopStallDiagnostics], None] | None = None,
     wrap_call: Callable[[Callable[[], None]], None] | None = None,
@@ -1099,6 +1133,8 @@ def _drive_pulse(
     try:
         if fill_beat_pipe:
             _fill_pipe(pipe_w)
+        if helper_gone:
+            os.close(pipe_r)
         diag = diagnostics if diagnostics is not None else stall_dump.LoopStallDiagnostics(dump_fd, 30)
         diag._dump_fd = dump_fd
         diag._thresholds = thresholds
@@ -1121,8 +1157,9 @@ def _drive_pulse(
             wrap_call(run)
         else:
             run()
+        stop.check()
         beats = bytearray()
-        while True:
+        while not helper_gone:
             try:
                 chunk = os.read(pipe_r, 4096)
             except BlockingIOError:
@@ -1132,14 +1169,25 @@ def _drive_pulse(
             beats.extend(chunk)
         _assert_closed(pipe_w)
         _assert_closed(pulse_fd)
-        assert not stop.capped, "pulse loop hit iteration cap"
         return diag, stop, proc, dump.read_text(), bytes(beats)
     finally:
         if not entered:
             os.close(pulse_fd)
             os.close(pipe_w)
-        os.close(pipe_r)
+        if not helper_gone:
+            os.close(pipe_r)
         os.close(dump_fd)
+
+
+def _ticking_server(monkeypatch: pytest.MonkeyPatch, now: list[float]) -> serve.DrainingServer:
+    """A server that has ticked once, whose sampler only a test's pulse runs."""
+    monkeypatch.setattr(stall_dump._thread, "start_new_thread", lambda fn, args: 1)
+    monkeypatch.setattr(serve, "monotonic", lambda: now[0])
+    monkeypatch.setattr(serve, "stall_dump_fd", lambda _: 99)
+    monkeypatch.setattr(serve.faulthandler, "dump_traceback_later", lambda *a, **kw: None)
+    server = _stall_server(monkeypatch, 30.0)
+    asyncio.run(server.on_tick(0))
+    return server
 
 
 def _drive_sample_parent(
@@ -1151,6 +1199,7 @@ def _drive_sample_parent(
     thresholds: tuple[float, ...] = (5.0, 15.0),
     start: float = 100.0,
 ) -> list[tuple[int, str]]:
+    """Run the helper over `steps`, the last of which must end it."""
     clock = [start]
     pending = list(steps)
     chunks: list[bytes] = []
@@ -1167,9 +1216,7 @@ def _drive_sample_parent(
         rlist: object, wlist: object, xlist: object, wait: float,
     ) -> tuple[list[int], list[int], list[int]]:
         assert rlist == [0]
-        if not pending:
-            chunks.append(b"")
-            return ([0], [], [])
+        assert pending, "the helper went on past its end"
         now, chunk, _ = pending.pop(0)
         clock[0] = now
         if chunk is None:
@@ -1332,12 +1379,7 @@ def test_pulse_skips_recovered_or_healthy_loop_and_collapses_overdue(
     # the one a second that re-arms the exit timer.
     now = [100.0]
     ticks: list[float] = []
-    monkeypatch.setattr(stall_dump._thread, "start_new_thread", lambda fn, args: 1)
-    monkeypatch.setattr(serve, "monotonic", lambda: now[0])
-    monkeypatch.setattr(serve, "stall_dump_fd", lambda _: 99)
-    monkeypatch.setattr(serve.faulthandler, "dump_traceback_later", lambda *a, **kw: None)
-    server = _stall_server(monkeypatch, 30.0)
-    asyncio.run(server.on_tick(0))
+    server = _ticking_server(monkeypatch, now)
     release = threading.Event()
     worker = threading.Thread(target=release.wait)
     worker.start()
@@ -1398,17 +1440,35 @@ def test_pulse_skips_recovered_or_healthy_loop_and_collapses_overdue(
     assert len(samples) == 1, jump_logs
     assert "threshold_seconds=0.8 " in samples[0]
 
-    # When the helper exits, the pulse exits cleanly and later beats still work.
-    exited_proc = _FakeProcess(polls=[None, -signal.SIGKILL])
-    exited_diag, exited_stop, _, exited_logs, _ = _drive_pulse(
-        monkeypatch, tmp_path / "helper-exit.log",
-        on_wait=lambda wait, clock, diag: False, process=exited_proc,
+
+
+def test_a_helper_that_died_fails_no_tick(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The server goes on ticking while nothing reads the pipe, where a write
+    fails with EPIPE, and once the pulse has seen the helper's exit."""
+    now = [100.0]
+    server = _ticking_server(monkeypatch, now)
+
+    def tick_with_no_reader(
+        wait: float, clock: list[float], diag: stall_dump.LoopStallDiagnostics,
+    ) -> bool:
+        assert diag.dropped_records == 2
+        with _refusing_waits(monkeypatch, diag):
+            _advance(clock, 0.1)
+            asyncio.run(server.on_tick(1))
+        assert diag._last_tick == (b"T", clock[0])
+        return False
+
+    diag, stop, proc, logs, _ = _drive_pulse(
+        monkeypatch, tmp_path / "helper-exit.log", on_wait=tick_with_no_reader, helper_gone=True,
+        process=_FakeProcess(polls=[None, -signal.SIGKILL]), diagnostics=server._stall_diagnostics,
     )
-    assert len(exited_stop.waits) == 1
-    assert exited_logs == ""
-    assert exited_diag._finished.is_set()
-    assert exited_proc.waited == 1
-    exited_diag.beat()
+    assert len(stop.waits) == 1
+    assert logs == ""
+    assert diag._finished.is_set()
+    assert proc.waited == 1
+    with _refusing_waits(monkeypatch, diag):
+        asyncio.run(server.on_tick(2))
+    assert not server.should_exit
 
 
 def test_helper_reports_only_when_pulses_stop(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1430,6 +1490,7 @@ def test_helper_reports_only_when_pulses_stop(monkeypatch: pytest.MonkeyPatch) -
         (145.0, None, 4242),
         (155.0, None, 4242),
         (160.0, None, 4242),
+        (160.0, b"", 4242),
     ]
     written = _drive_sample_parent(monkeypatch, steps)
     assert [fd for fd, _ in written] == [2, 2, 2, 2], written
@@ -1752,25 +1813,25 @@ asyncio.run(main())
 def test_full_pulse_pipe_never_blocks_tick_pulse_or_shutdown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    raised: list[BaseException] = []
+    now = [100.0]
+    server = _ticking_server(monkeypatch, now)
 
-    def stop_immediately(
+    def tick_and_stop(
         wait: float, clock: list[float], diag: stall_dump.LoopStallDiagnostics,
     ) -> bool:
-        # The pulse swallows what its own wait raises, so it is kept here.
-        try:
-            diag.beat()
+        assert diag.dropped_records == 2
+        with _refusing_waits(monkeypatch, diag):
+            _advance(clock, 0.1)
+            asyncio.run(server.on_tick(1))
+            assert diag._last_tick == (b"T", clock[0])
             diag.stop()
-        except BaseException as exc:
-            raised.append(exc)
         return False  # The pulse goes on unless stop() ended it.
 
     diag, stopped, proc, _, _ = _drive_pulse(
-        monkeypatch, tmp_path / "full-pipe.log",
-        on_wait=stop_immediately, fill_beat_pipe=True,
+        monkeypatch, tmp_path / "full-pipe.log", on_wait=tick_and_stop,
+        fill_beat_pipe=True, diagnostics=server._stall_diagnostics,
     )
-    assert raised == []
-    assert stopped.is_set() and not stopped.capped, "stop() did not end the pulse"
+    assert stopped.is_set(), "stop() did not end the pulse"
     assert diag.dropped_records == 2
     assert diag._finished.is_set()
     assert proc.waited == 1
@@ -2116,7 +2177,7 @@ def test_production_stall_thresholds_and_exit_budget(
         ran_pulse = True
         pulse_fn(*pulse_args)
 
-        assert not stop.capped, "pulse loop hit iteration cap"
+        stop.check()
         assert diag._finished.is_set()
         assert len(procs) == 1 and procs[0].waited == 1
         logs = dump.read_text()
@@ -2279,6 +2340,7 @@ def test_failed_second_sampler_cannot_stop_live_owner(
         owner._stopped = stop  # type: ignore[assignment]
         target, args = captured.pop()
         target(*args)
+        stop.check()
         assert owner._finished.is_set()
         assert procs[0].waited == 1
         logs = dump.read_text()
