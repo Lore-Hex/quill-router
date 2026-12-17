@@ -3,11 +3,15 @@ package service
 import (
 	"context"
 	"errors"
-	"net"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"google.golang.org/grpc/test/bufconn"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
@@ -61,10 +65,7 @@ func startConfig(t *testing.T, admission bool, r *stallingRing) Config {
 	cfg.ringStore, cfg.startDeadline = r, 100*time.Millisecond
 	cfg.warm = func() error { return nil }
 	if admission {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
+		ln := bufconn.Listen(1 << 10)
 		t.Cleanup(func() { _ = ln.Close() })
 		cfg.Listener = ln
 	}
@@ -95,17 +96,39 @@ func TestAStartWhoseRingCallStallsFails(t *testing.T) {
 		{"an admission node's read of the members", true, stallingRing{stallMembers: true}, "reading the members"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := startConfig(t, tc.admission, &tc.ring)
-			done := make(chan error, 1)
-			go func() { done <- lifecycle(context.Background(), func(p *parts) { startPart(p, cfg) }) }()
-			select {
-			case err := <-done:
-				if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), tc.what) {
-					t.Fatalf("a start whose call stalled: %v", err)
+			bubble.Test(t, func(t *testing.T) {
+				cfg := startConfig(t, tc.admission, &tc.ring)
+				ctx, cancel := context.WithCancel(context.Background())
+				done := make(chan error, 1)
+				finished := make(chan struct{})
+				began := time.Now()
+				go func() {
+					defer close(finished)
+					done <- lifecycle(ctx, func(p *parts) { startPart(p, cfg) })
+				}()
+				defer func() { <-finished }()
+				defer cancel()
+				time.Sleep(cfg.startDeadline - time.Millisecond)
+				synctest.Wait()
+				select {
+				case err := <-done:
+					t.Fatalf("a start ended before its deadline (%v): %v", time.Since(began), err)
+				default:
 				}
-			case <-time.After(10 * time.Second):
-				t.Fatal("the start did not end: its stalled call had no deadline")
-			}
+				time.Sleep(time.Millisecond)
+				synctest.Wait()
+				select {
+				case err := <-done:
+					if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), tc.what) {
+						t.Fatalf("a start whose call stalled: %v", err)
+					}
+				default:
+					t.Fatalf("the start did not end at its deadline (%v)", cfg.startDeadline)
+				}
+				if took := time.Since(began); took != cfg.startDeadline {
+					t.Fatalf("the start ended after %v, want %v", took, cfg.startDeadline)
+				}
+			})
 		})
 	}
 	if StartDeadline != 15*time.Second || StartStall != 4*StartDeadline {
@@ -118,41 +141,74 @@ func TestAStartWhoseRingCallStallsFails(t *testing.T) {
 // answers the balancer that it no longer serves, and the process exits
 // with code 1 within FailStop though the join still holds it.
 func TestAStartDeafToItsDeadlineExits(t *testing.T) {
-	release := make(chan struct{})
-	cfg := startConfig(t, false, &stallingRing{stallJoin: true, deaf: release})
-	exited := make(chan int, 2)
-	cfg.Exit, cfg.failStop, cfg.startStall = func(code int) { exited <- code }, 100*time.Millisecond,
-		300*time.Millisecond
-	started := make(chan *parts, 1)
-	done := make(chan error, 1)
-	go func() {
-		done <- lifecycle(context.Background(), func(p *parts) {
-			started <- p
-			startPart(p, cfg)
-		})
-	}()
-	p := <-started
-	select {
-	case code := <-exited:
-		if code != 1 {
-			t.Fatalf("exited with %d", code)
+	bubble.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		openRelease := sync.OnceFunc(func() { close(release) })
+		cfg := startConfig(t, false, &stallingRing{stallJoin: true, deaf: release})
+		exited := make(chan int, 2)
+		cfg.Exit, cfg.failStop, cfg.startStall = func(code int) { exited <- code }, 100*time.Millisecond,
+			300*time.Millisecond
+		started := make(chan *parts, 1)
+		done := make(chan error, 1)
+		finished := make(chan struct{})
+		began := time.Now()
+		go func() {
+			defer close(finished)
+			done <- lifecycle(context.Background(), func(p *parts) {
+				started <- p
+				startPart(p, cfg)
+			})
+		}()
+		defer func() { <-finished }()
+		defer openRelease()
+		synctest.Wait()
+		var p *parts
+		select {
+		case p = <-started:
+		default:
+			t.Fatal("the start did not begin")
 		}
-	case <-time.After(10 * time.Second):
-		close(release)
-		t.Fatal("the process did not exit: its start had no limit")
-	}
-	if p.serving() {
-		t.Fatal("the edge answers serving with the start stalled past its limit")
-	}
-	select {
-	case err := <-done:
-		t.Fatalf("the start ended though its join is deaf: %v", err)
-	default:
-	}
-	close(release)
-	if err := <-done; !errors.Is(err, ErrStartStalled) {
-		t.Fatalf("a stalled start: %v", err)
-	}
+		time.Sleep(399 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case code := <-exited:
+			t.Fatalf("exited early with %d after %v, want 400ms", code, time.Since(began))
+		default:
+		}
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		select {
+		case code := <-exited:
+			if code != 1 || time.Since(began) != 400*time.Millisecond {
+				t.Fatalf("exited with %d after %v, want 1 after 400ms", code, time.Since(began))
+			}
+		default:
+			t.Fatal("the process did not exit: its start had no limit")
+		}
+		if p.serving() {
+			t.Fatal("the edge answers serving with the start stalled past its limit")
+		}
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("the start ended though its join is deaf: %v", err)
+		default:
+		}
+		beganDone := time.Now()
+		openRelease()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if !errors.Is(err, ErrStartStalled) {
+				t.Fatalf("a stalled start: %v", err)
+			}
+		default:
+			t.Fatal("the start did not finish after release")
+		}
+		if took := time.Since(beganDone); took != 0 {
+			t.Fatalf("the start finished %v after release, want 0", took)
+		}
+	})
 }
 
 // TestAStartWhoseCallsAnswerRuns is the positive control: a session, a
@@ -160,71 +216,91 @@ func TestAStartDeafToItsDeadlineExits(t *testing.T) {
 // well past WarmStall and StartStall, serving, and stop cleanly when the
 // process does.
 func TestAStartWhoseCallsAnswerRuns(t *testing.T) {
-	cfg := startConfig(t, false, &stallingRing{})
-	exited := make(chan int, 2)
-	cfg.Exit, cfg.failStop, cfg.startStall, cfg.warmStall = func(code int) { exited <- code },
-		100*time.Millisecond, 200*time.Millisecond, 200*time.Millisecond
-	sw := &workspaceSwitch{every: time.Second, clock: time.Now,
-		read: func(context.Context) (map[string]bool, time.Time, error) {
-			return map[string]bool{"w": true}, time.Now(), nil
-		}}
-	ctx, cancel := context.WithCancel(context.Background())
-	started := make(chan *parts, 1)
-	done := make(chan error, 1)
-	go func() {
-		done <- lifecycle(ctx, func(p *parts) {
-			p.exit, p.failStop = cfg.Exit, cfg.failStop
-			if err := p.watch(cfg.warmStall, ErrWarmStalled, cfg.warm); err != nil {
-				p.startFailed(ctx, err)
-				return
-			}
-			defer p.watching(cfg.startStall, ErrStartStalled)()
-			node, err := p.join(cfg, nil)
-			if err != nil {
-				p.startFailed(ctx, err)
-				return
-			}
-			p.stop(node.Stop)
-			members, err := p.watchMembers(cfg, nil)
-			if err != nil {
-				p.startFailed(ctx, err)
-				return
-			}
-			p.stop(members.Stop)
-			if err := p.readSwitch(cfg, sw); err != nil {
-				p.startFailed(ctx, err)
-				return
-			}
-			if view, _ := members.View(); node.Epoch() != 1 || len(view.Members) != 1 || !sw.Enabled("w") {
-				p.startFailed(ctx, errors.New("the start's reads were not kept"))
-				return
-			}
-			p.run("part", func(ctx context.Context) error {
-				<-ctx.Done()
-				return nil
+	bubble.Test(t, func(t *testing.T) {
+		cfg := startConfig(t, false, &stallingRing{})
+		exited := make(chan int, 2)
+		cfg.Exit, cfg.failStop, cfg.startStall, cfg.warmStall = func(code int) { exited <- code },
+			100*time.Millisecond, 200*time.Millisecond, 200*time.Millisecond
+		sw := &workspaceSwitch{every: time.Second, clock: time.Now,
+			read: func(context.Context) (map[string]bool, time.Time, error) {
+				return map[string]bool{"w": true}, time.Now(), nil
+			}}
+		ctx, cancel := context.WithCancel(context.Background())
+		started := make(chan *parts, 1)
+		done := make(chan error, 1)
+		finished := make(chan struct{})
+		go func() {
+			defer close(finished)
+			done <- lifecycle(ctx, func(p *parts) {
+				p.exit, p.failStop = cfg.Exit, cfg.failStop
+				if err := p.watch(cfg.warmStall, ErrWarmStalled, cfg.warm); err != nil {
+					p.startFailed(ctx, err)
+					return
+				}
+				defer p.watching(cfg.startStall, ErrStartStalled)()
+				node, err := p.join(cfg, nil)
+				if err != nil {
+					p.startFailed(ctx, err)
+					return
+				}
+				p.stop(node.Stop)
+				members, err := p.watchMembers(cfg, nil)
+				if err != nil {
+					p.startFailed(ctx, err)
+					return
+				}
+				p.stop(members.Stop)
+				if err := p.readSwitch(cfg, sw); err != nil {
+					p.startFailed(ctx, err)
+					return
+				}
+				if view, _ := members.View(); node.Epoch() != 1 || len(view.Members) != 1 || !sw.Enabled("w") {
+					p.startFailed(ctx, errors.New("the start's reads were not kept"))
+					return
+				}
+				p.run("part", func(ctx context.Context) error {
+					<-ctx.Done()
+					return nil
+				})
+				started <- p
 			})
-			started <- p
-		})
-	}()
-	var p *parts
-	select {
-	case p = <-started:
-	case err := <-done:
-		t.Fatalf("a start whose calls answered: %v", err)
-	}
-	time.Sleep(3 * cfg.startStall)
-	if !p.serving() {
-		t.Fatalf("a process that started is not serving: %v", p.ctx.Err())
-	}
-	select {
-	case code := <-exited:
-		t.Fatalf("a process that started exited with %d", code)
-	default:
-	}
-	cancel()
-	if err := <-done; err != nil {
-		t.Fatalf("a process that started stopped with %v", err)
-	}
+		}()
+		defer func() { <-finished }()
+		defer cancel()
+		synctest.Wait()
+		var p *parts
+		select {
+		case p = <-started:
+		case err := <-done:
+			t.Fatalf("a start whose calls answered: %v", err)
+		default:
+			t.Fatal("a start whose calls answered did not start")
+		}
+		time.Sleep(3 * cfg.startStall)
+		synctest.Wait()
+		if !p.serving() {
+			t.Fatalf("a process that started is not serving: %v", p.ctx.Err())
+		}
+		select {
+		case code := <-exited:
+			t.Fatalf("a process that started exited with %d", code)
+		default:
+		}
+		beganStop := time.Now()
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("a process that started stopped with %v", err)
+			}
+		default:
+			t.Fatal("a process that started did not stop")
+		}
+		if took := time.Since(beganStop); took != 0 {
+			t.Fatalf("a process that started stopped after %v, want 0", took)
+		}
+	})
 }
 
 // TestADeafWarmupExits: warming the Spanner client's session, Run's first
@@ -232,48 +308,81 @@ func TestAStartWhoseCallsAnswerRuns(t *testing.T) {
 // node answers that it does not serve, and the process exits with code 1
 // within FailStop though the warming still holds it.
 func TestADeafWarmupExits(t *testing.T) {
-	release := make(chan struct{})
-	cfg := startConfig(t, true, &stallingRing{})
-	cfg.warm = func() error {
-		<-release // as a read that does not heed its deadline
-		return errors.New("released")
-	}
-	exited := make(chan int, 2)
-	cfg.Exit, cfg.failStop, cfg.warmStall = func(code int) { exited <- code }, 100*time.Millisecond,
-		300*time.Millisecond
-	started := make(chan *parts, 1)
-	done := make(chan error, 1)
-	go func() {
-		done <- lifecycle(context.Background(), func(p *parts) {
-			started <- p
-			startPart(p, cfg)
-		})
-	}()
-	p := <-started
-	select {
-	case code := <-exited:
-		if code != 1 {
-			t.Fatalf("exited with %d", code)
+	bubble.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		openRelease := sync.OnceFunc(func() { close(release) })
+		cfg := startConfig(t, true, &stallingRing{})
+		cfg.warm = func() error {
+			<-release // as a read that does not heed its deadline
+			return errors.New("released")
 		}
-	case <-time.After(10 * time.Second):
-		close(release)
-		t.Fatal("the process did not exit: its session's warming had no limit")
-	}
-	if p.serving() {
-		t.Fatal("the node answers serving with its session's warming stalled past its limit")
-	}
-	select {
-	case err := <-done:
-		t.Fatalf("the start ended though its warming is deaf: %v", err)
-	default:
-	}
-	close(release)
-	if err := <-done; !errors.Is(err, ErrWarmStalled) {
-		t.Fatalf("a stalled warming: %v", err)
-	}
-	if WarmStall != store.WarmSessionWait+StartDeadline || WarmStall+StartStall+FailStop >= 4*time.Minute {
-		t.Fatalf("WarmStall is %v", WarmStall)
-	}
+		exited := make(chan int, 2)
+		cfg.Exit, cfg.failStop, cfg.warmStall = func(code int) { exited <- code }, 100*time.Millisecond,
+			300*time.Millisecond
+		started := make(chan *parts, 1)
+		done := make(chan error, 1)
+		finished := make(chan struct{})
+		began := time.Now()
+		go func() {
+			defer close(finished)
+			done <- lifecycle(context.Background(), func(p *parts) {
+				started <- p
+				startPart(p, cfg)
+			})
+		}()
+		defer func() { <-finished }()
+		defer openRelease()
+		synctest.Wait()
+		var p *parts
+		select {
+		case p = <-started:
+		default:
+			t.Fatal("the start did not begin")
+		}
+		time.Sleep(399 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case code := <-exited:
+			t.Fatalf("exited early with %d after %v, want 400ms", code, time.Since(began))
+		default:
+		}
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		select {
+		case code := <-exited:
+			if code != 1 || time.Since(began) != 400*time.Millisecond {
+				t.Fatalf("exited with %d after %v, want 1 after 400ms", code, time.Since(began))
+			}
+		default:
+			t.Fatal("the process did not exit: its session's warming had no limit")
+		}
+		if p.serving() {
+			t.Fatal("the node answers serving with its session's warming stalled past its limit")
+		}
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("the start ended though its warming is deaf: %v", err)
+		default:
+		}
+		beganDone := time.Now()
+		openRelease()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if !errors.Is(err, ErrWarmStalled) {
+				t.Fatalf("a stalled warming: %v", err)
+			}
+		default:
+			t.Fatal("the start did not finish after release")
+		}
+		if took := time.Since(beganDone); took != 0 {
+			t.Fatalf("the start finished %v after release, want 0", took)
+		}
+		if WarmStall != store.WarmSessionWait+StartDeadline || WarmStall+StartStall+FailStop >= 4*time.Minute {
+			t.Fatalf("WarmStall is %v", WarmStall)
+		}
+	})
 }
 
 // TestAStalledSwitchReadEndsWithinItsDeadline: the first read of the
@@ -281,26 +390,44 @@ func TestADeafWarmupExits(t *testing.T) {
 // and the admission node goes on to serve, admitting for no workspace
 // until a later read succeeds.
 func TestAStalledSwitchReadEndsWithinItsDeadline(t *testing.T) {
-	cfg := startConfig(t, false, &stallingRing{})
-	sw := &workspaceSwitch{every: time.Second, clock: time.Now,
-		read: func(ctx context.Context) (map[string]bool, time.Time, error) {
-			<-ctx.Done()
-			return nil, time.Time{}, ctx.Err()
-		}}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		_ = lifecycle(ctx, func(p *parts) {
-			done <- p.readSwitch(cfg, sw)
-		})
-	}()
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.DeadlineExceeded) || sw.Enabled("w") {
-			t.Fatalf("a stalled read of the switch: %v", err)
+	bubble.Test(t, func(t *testing.T) {
+		cfg := startConfig(t, false, &stallingRing{})
+		sw := &workspaceSwitch{every: time.Second, clock: time.Now,
+			read: func(ctx context.Context) (map[string]bool, time.Time, error) {
+				<-ctx.Done()
+				return nil, time.Time{}, ctx.Err()
+			}}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		finished := make(chan struct{})
+		began := time.Now()
+		go func() {
+			defer close(finished)
+			_ = lifecycle(ctx, func(p *parts) {
+				done <- p.readSwitch(cfg, sw)
+			})
+		}()
+		defer func() { <-finished }()
+		defer cancel()
+		time.Sleep(cfg.startDeadline - time.Millisecond)
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("the switch's first read ended before its deadline (%v): %v", time.Since(began), err)
+		default:
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the switch's first read did not end: it had no deadline")
-	}
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.DeadlineExceeded) || sw.Enabled("w") {
+				t.Fatalf("a stalled read of the switch: %v", err)
+			}
+		default:
+			t.Fatalf("the switch's first read did not end at its deadline (%v)", cfg.startDeadline)
+		}
+		if took := time.Since(began); took != cfg.startDeadline {
+			t.Fatalf("the switch's first read ended after %v, want %v", took, cfg.startDeadline)
+		}
+	})
 }
