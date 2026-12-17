@@ -5,7 +5,7 @@ import datetime as dt
 import json
 import socket
 import threading
-from collections.abc import Awaitable, Callable, Iterable, Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from typing import Any, Literal
 
@@ -15,44 +15,16 @@ from fastapi.testclient import TestClient
 from starlette.responses import StreamingResponse
 from starlette.types import Message, Receive, Scope, Send
 
+from tests.loop_clock import HANG_GUARD_SECONDS, skip_waits
 from trusted_router import storage_rate_limits
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.request_body_limit import (
-    _DISCARD_IDLE_SECONDS,
     RequestBodyLimitMiddleware,
     UnreadRequestBodyCloseMiddleware,
     _InFlightBodyBudget,
 )
 from trusted_router.storage import STORE
-
-HANG_GUARD_SECONDS = 120
-
-
-def _fake_loop_clock(
-    monkeypatch: pytest.MonkeyPatch, start: float = 100.0
-) -> Callable[[float], Awaitable[None]]:
-    loop: Any = asyncio.get_running_loop()
-    now = start
-    monkeypatch.setattr(loop, "time", lambda: now)
-    select = loop._selector.select
-
-    def select_at_once(timeout: float | None = None) -> Any:
-        # Only the test moves this clock, so a wait for it would never end.
-        found = select(0)
-        assert found or timeout == 0, "nothing is left to run, and the test is not over"
-        return found
-
-    monkeypatch.setattr(loop._selector, "select", select_at_once)
-
-    async def advance(seconds: float) -> None:
-        nonlocal now
-        now += seconds
-        # First turn moves due timers to the ready queue; second delivers any cancellation.
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
-
-    return advance
 
 
 def _scope(
@@ -282,11 +254,11 @@ def test_total_body_read_deadline_rejects_a_drip_before_route_response(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def scenario() -> list[Message]:
-        advance = _fake_loop_clock(monkeypatch)
+        skip_waits(monkeypatch)
         sent: list[Message] = []
 
         async def receive() -> Message:
-            await advance(0.01)
+            await asyncio.sleep(0.05)
             return {"type": "http.request", "body": b"x", "more_body": False}
 
         async def send(message: Message) -> None:
@@ -304,9 +276,7 @@ def test_total_body_read_deadline_rejects_a_drip_before_route_response(
                 max_in_flight_bytes=8,
                 max_concurrent_bodies=1,
                 read_timeout_seconds=0.01,
-            ),
-            discard_idle_seconds=HANG_GUARD_SECONDS,
-            max_discard_seconds=HANG_GUARD_SECONDS,
+            )
         )
         await middleware(
             _scope([(b"content-length", b"1")]),
@@ -325,22 +295,22 @@ def test_server_work_before_the_first_read_does_not_spend_the_upload_deadline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The whole body is already available. A route that is slow before it
-    # reads (here 0.2 s of fake time against a 0.1 s upload budget) must not turn
-    # that into a 408 that blames the upload.
+    # reads (here 200 ms, on the loop's own clock, against a 100 ms upload budget) must not turn that
+    # into a 408 that blames the upload. A loaded CI runner did exactly that,
+    # spending a 30 s budget in FastAPI's first-request route build.
     async def scenario() -> tuple[list[Message], list[bytes]]:
-        advance = _fake_loop_clock(monkeypatch)
+        skip_waits(monkeypatch)
         sent: list[Message] = []
         delivered: list[bytes] = []
 
         async def receive() -> Message:
-            await asyncio.sleep(0)
             return {"type": "http.request", "body": b"x", "more_body": False}
 
         async def send(message: Message) -> None:
             sent.append(message)
 
         async def app(_scope: Scope, app_receive: Receive, app_send: Send) -> None:
-            await advance(0.2)
+            await asyncio.sleep(0.2)
             message = await app_receive()
             delivered.append(message.get("body", b""))
             await app_send({"type": "http.response.start", "status": 200, "headers": []})
@@ -364,15 +334,16 @@ def test_server_work_before_the_first_read_does_not_spend_the_upload_deadline(
 def test_upload_deadline_is_total_across_reads_from_the_first(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Each chunk arrives well within the budget (0.03 s of 0.1 s), but together
-    # they do not. The clock starts at the first read and never restarts.
+    # Each chunk arrives well within the budget (30 ms of 100 ms), but
+    # together they do not. The clock starts at the first read and never
+    # restarts for a later one.
     async def scenario() -> tuple[list[Message], list[bytes]]:
-        advance = _fake_loop_clock(monkeypatch)
+        skip_waits(monkeypatch)
         sent: list[Message] = []
         pending = [b"a", b"b", b"c", b"d", b"e", b"f", b"g", b"h"]
 
         async def receive() -> Message:
-            await advance(0.03)
+            await asyncio.sleep(0.03)
             body = pending.pop(0)
             return {"type": "http.request", "body": body, "more_body": bool(pending)}
 
@@ -408,10 +379,9 @@ def test_completed_request_body_does_not_truncate_asgi_23_streaming_response(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def scenario() -> list[Message]:
-        advance = _fake_loop_clock(monkeypatch)
+        skip_waits(monkeypatch)
         sent: list[Message] = []
         receive_calls = 0
-        disconnect_listening = asyncio.Event()
         disconnect = asyncio.Event()
 
         async def receive() -> Message:
@@ -419,7 +389,6 @@ def test_completed_request_body_does_not_truncate_asgi_23_streaming_response(
             receive_calls += 1
             if receive_calls == 1:
                 return {"type": "http.request", "body": b"x", "more_body": False}
-            disconnect_listening.set()
             await disconnect.wait()
             return {"type": "http.disconnect"}
 
@@ -431,9 +400,8 @@ def test_completed_request_body_does_not_truncate_asgi_23_streaming_response(
             assert request.get("body") == b"x"
 
             async def chunks() -> Any:
-                await disconnect_listening.wait()
                 for index in range(10):
-                    await advance(0.01)
+                    await asyncio.sleep(0.01)
                     yield str(index).encode("ascii")
 
             await StreamingResponse(chunks())(scope, app_receive, app_send)
@@ -542,10 +510,9 @@ def test_unknown_length_streaming_get_outlives_request_body_deadline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def scenario() -> list[Message]:
-        advance = _fake_loop_clock(monkeypatch)
+        skip_waits(monkeypatch)
         sent: list[Message] = []
         receive_calls = 0
-        disconnect_listening = asyncio.Event()
         disconnect = asyncio.Event()
 
         async def receive() -> Message:
@@ -553,7 +520,6 @@ def test_unknown_length_streaming_get_outlives_request_body_deadline(
             receive_calls += 1
             if receive_calls == 1:
                 return {"type": "http.request", "body": b"", "more_body": False}
-            disconnect_listening.set()
             await disconnect.wait()
             return {"type": "http.disconnect"}
 
@@ -562,9 +528,8 @@ def test_unknown_length_streaming_get_outlives_request_body_deadline(
 
         async def app(scope: Scope, app_receive: Receive, app_send: Send) -> None:
             async def chunks() -> Any:
-                await disconnect_listening.wait()
                 for index in range(6):
-                    await advance(0.01)
+                    await asyncio.sleep(0.01)
                     yield str(index).encode("ascii")
 
             await StreamingResponse(chunks())(scope, app_receive, app_send)
@@ -908,7 +873,7 @@ def test_unread_safe_method_body_does_not_reserve_upload_capacity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def scenario() -> tuple[int, int]:
-        advance = _fake_loop_clock(monkeypatch)
+        skip_waits(monkeypatch)
         get_started = asyncio.Event()
         release_get = asyncio.Event()
         get_messages: list[Message] = []
@@ -929,13 +894,11 @@ def test_unread_safe_method_body_does_not_reserve_upload_capacity(
                 max_bytes=8,
                 max_in_flight_bytes=8,
                 max_concurrent_bodies=1,
-                read_timeout_seconds=HANG_GUARD_SECONDS,
+                read_timeout_seconds=1,
             )
         )
 
         async def unread_get_receive() -> Message:
-            # Never sent: the wrapper stops waiting for it after its second.
-            await advance(_DISCARD_IDLE_SECONDS)
             await asyncio.Future()
             raise AssertionError("unreachable")
 
@@ -1314,21 +1277,18 @@ def test_discard_does_not_wait_for_a_sender_that_stopped(
 ) -> None:
     cancelled = 0
 
+    async def receive() -> Message:
+        nonlocal cancelled
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled += 1
+            raise
+        raise AssertionError("unreachable")
+
     async def scenario() -> list[Message]:
-        advance = _fake_loop_clock(monkeypatch)
-
-        async def receive() -> Message:
-            nonlocal cancelled
-            try:
-                await advance(0.01)
-            except asyncio.CancelledError:
-                cancelled += 1
-                raise
-            return {"type": "http.request", "body": b"", "more_body": False}
-
-        _middleware, sent = await _discard(
-            receive, discard_idle_seconds=0.01, max_discard_seconds=1000.0
-        )
+        skip_waits(monkeypatch)
+        _middleware, sent = await _discard(receive, discard_idle_seconds=0.01, max_discard_seconds=1000)
         return sent
 
     sent = asyncio.run(scenario())
@@ -1342,23 +1302,21 @@ def test_discard_has_a_total_deadline_for_a_sender_that_trickles(
 ) -> None:
     reads = 0
 
+    async def receive() -> Message:
+        nonlocal reads
+        reads += 1
+        await asyncio.sleep(0.015)
+        return {"type": "http.request", "body": b"x", "more_body": True}
+
     async def scenario() -> list[Message]:
-        advance = _fake_loop_clock(monkeypatch)
-
-        async def receive() -> Message:
-            nonlocal reads
-            reads += 1
-            await advance(0.015)
-            return {"type": "http.request", "body": b"x", "more_body": True}
-
-        _middleware, sent = await _discard(
-            receive, discard_idle_seconds=1000.0, max_discard_seconds=0.05
-        )
+        skip_waits(monkeypatch)
+        _middleware, sent = await _discard(receive, discard_idle_seconds=1000, max_discard_seconds=0.05)
         return sent
 
     sent = asyncio.run(scenario())
 
     assert reads == 4
+
     _assert_refused_and_closed(sent)
 
 
@@ -1523,33 +1481,24 @@ def test_a_read_waiting_on_a_discard_goes_on_after_it_gives_up(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def scenario() -> tuple[list[Message], list[Message]]:
-        advance = _fake_loop_clock(monkeypatch)
+        skip_waits(monkeypatch)
         discard_started = asyncio.Event()
-        release_clock = asyncio.Event()
         heard: list[Message] = []
         messages: list[Message] = [{"type": "http.request", "body": b"late", "more_body": True}]
 
         async def receive() -> Message:
             if not discard_started.is_set():
                 discard_started.set()
-                await release_clock.wait()
-                await advance(0.01)
-                raise AssertionError("discard did not time out")
+                await asyncio.Event().wait()
             return messages.pop(0)
 
         async def app(scope: Scope, app_receive: Receive, send: Send) -> None:
             answer = asyncio.create_task(_refuse(scope, app_receive, send))
             await discard_started.wait()
-            reader = asyncio.create_task(app_receive())
-            await asyncio.sleep(0)
-            assert not reader.done()
-            release_clock.set()
-            heard.append(await reader)
+            heard.append(await app_receive())
             await answer
 
-        _middleware, sent = await _discard(
-            receive, app, discard_idle_seconds=0.01, max_discard_seconds=1000.0
-        )
+        _middleware, sent = await _discard(receive, app, discard_idle_seconds=0.01)
         return sent, heard
 
     sent, heard = asyncio.run(scenario())

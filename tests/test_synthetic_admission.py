@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.loop_clock import skip_waits
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.routes.internal import synthetic as synthetic_routes
@@ -238,13 +239,12 @@ def test_detached_run_deadline_releases_slot_and_logs_tripwire(
 
 
 def test_a_run_ends_at_its_deadline_and_is_cancelled(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The deadline the next test stands in for, on a clock the test moves: the
-    run is left alone until its last moment, then cancelled, and a run that
-    ends before it returns its answer."""
+    """The deadline the next test stands in for, on the loop's own clock: a run
+    is cancelled when its time is over and no sooner, and one that ends before
+    it returns its answer at once."""
     async def scenario() -> None:
-        loop = asyncio.get_running_loop()
-        now = [100.0]
-        monkeypatch.setattr(loop, "time", lambda: now[0])
+        skip_waits(monkeypatch)
+        clock = asyncio.get_running_loop().time
         cancelled: list[bool] = []
 
         async def stuck() -> dict[str, Any]:
@@ -258,23 +258,16 @@ def test_a_run_ends_at_its_deadline_and_is_cancelled(monkeypatch: pytest.MonkeyP
         async def quick() -> dict[str, Any]:
             return {"data": {"recorded": 3}}
 
-        async def settle() -> None:
-            for _ in range(10):  # Turns of the loop, not time.
-                await asyncio.sleep(0)
-
         # Less than a second, as the next test sets the route's.
-        waiting = asyncio.ensure_future(synthetic_routes._wait_for_run_deadline(stuck(), timeout=0.2))  # noqa: SLF001
-        await settle()
-        now[0] = 100.199
-        await settle()
-        assert not waiting.done() and not cancelled
-        now[0] = 100.2
-        await settle()
-        assert waiting.done() and cancelled == [True]
-        assert isinstance(waiting.exception(), TimeoutError)
+        began = clock()
+        with pytest.raises(TimeoutError):
+            await synthetic_routes._wait_for_run_deadline(stuck(), timeout=0.2)  # noqa: SLF001
+        assert clock() - began == pytest.approx(0.2) and cancelled == [True]
+        began = clock()
         assert await synthetic_routes._wait_for_run_deadline(quick(), timeout=0.2) == {  # noqa: SLF001
             "data": {"recorded": 3}
         }
+        assert clock() == began
 
     asyncio.run(scenario())
 

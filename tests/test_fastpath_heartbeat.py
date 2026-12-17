@@ -106,12 +106,15 @@ def _client(
 
 
 def _sleeps_take(monkeypatch: pytest.MonkeyPatch, advance: Callable[[float], None]) -> None:
-    """A direct time.sleep of the request's own thread moves the fake clock."""
-    request, sleep = threading.get_ident(), time.sleep
-    monkeypatch.setattr(
-        time, "sleep",
-        lambda seconds: (advance if threading.get_ident() == request else sleep)(seconds),
-    )
+    """A direct time.sleep of the request's own thread, or of a call's worker,
+    moves the fake clock."""
+    request, real = threading.current_thread(), time.sleep
+
+    def sleep(seconds: float) -> None:
+        thread = threading.current_thread()
+        (advance if thread is request or thread.name == "fastpath-front-door" else real)(seconds)
+
+    monkeypatch.setattr(time, "sleep", sleep)
 
 
 def _patch_events(
@@ -399,6 +402,7 @@ def test_a_front_door_that_always_answers_retry_is_503_after_one_resend_within_t
         return threading.Event.wait(event, HANG_GUARD_SECONDS)
 
     _patch_events(monkeypatch, wait)
+    _sleeps_take(monkeypatch, advance)
     door = _Door(RETRY, on_call=lambda _n, _req: advance(0.3))
     _use(monkeypatch, _client(door, timeout=1.5, clock=lambda: clock[0], sleep=advance))
     with pytest.raises(HTTPException) as raised:

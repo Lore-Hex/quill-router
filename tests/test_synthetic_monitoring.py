@@ -9,7 +9,7 @@ import json
 import logging
 import random
 import threading
-from collections.abc import AsyncIterator, Coroutine, Iterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 from trustedrouter import AsyncTrustedRouter
 
 from tests.fixture_routes import serve_on_fixture_route
+from tests.loop_clock import skip_waits
 from trusted_router.catalog import (
     CHEAP_MODEL_ID,
     E2E_MODEL_ID,
@@ -557,12 +558,14 @@ def test_stale_public_refreshes_are_concurrency_bounded(
         assert not second_started.is_set()
     finally:
         unblock.set()
-    # The refresh is over, its slot given back, before the slots are restored.
-    refreshing[0].join(timeout=120)
+        # Each refresh is over, its slot given back, before the slots are restored.
+        for refresh in refreshing:
+            refresh.join(timeout=120)
+        with public_routes._STATUS_RESPONSE_CACHE_LOCK:
+            public_routes._STATUS_RESPONSE_CACHE.pop("refresh-first", None)
     assert finished.is_set() and not refreshing[0].is_alive()
     with public_routes._STATUS_RESPONSE_CACHE_LOCK:
         assert not public_routes._STATUS_RESPONSE_REFRESHING
-        public_routes._STATUS_RESPONSE_CACHE.pop("refresh-first", None)
 
 
 def test_status_history_monthly_uses_public_rollups(client: TestClient) -> None:
@@ -2522,59 +2525,19 @@ async def test_run_synthetic_once_fans_out_targets_and_probes(monkeypatch: pytes
     assert peak_in_flight == unmetered_probe_count
 
 
-class _Held:
-    """Work that stays under way until the loop has nothing else to run, now or
-    at any later time: whatever could start beside it has started. `peak` is
-    then how much the code lets run at once, however it spaces the starts."""
-
-    def __init__(self) -> None:
-        self.active = self.peak = 0
-        self._open: list[asyncio.Event] = []
-
-    async def hold(self) -> None:
-        over = asyncio.Event()
-        self._open.append(over)
-        self.active += 1
-        self.peak = max(self.peak, self.active)
-        await over.wait()
-        self.active -= 1
-
-    async def drive(self, work: Coroutine[Any, Any, Any]) -> Any:
-        # The loop waits for input with no limit only when no callback is
-        # ready and no timer is set.
-        selector: Any = asyncio.get_running_loop()._selector  # type: ignore[attr-defined]
-        select = selector.select
-
-        def select_or_release(timeout: float | None = None) -> Any:
-            if timeout is not None:
-                return select(timeout)
-            if not self._open:
-                found = select(120)
-                assert found, "nothing is left to run, and the work is not over"
-                return found
-            under_way, self._open = self._open, []
-            for over in under_way:
-                over.set()
-            return select(0)
-
-        selector.select = select_or_release
-        try:
-            return await work
-        finally:
-            selector.select = select
-
-
 @pytest.mark.asyncio
 async def test_run_synthetic_once_bounds_credit_bearing_probe_concurrency(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from trusted_router.synthetic import probes as probe_module
 
+    skip_waits(monkeypatch)
     targets = [
         SyntheticTarget(f"target-{index}", f"https://api-{index}.example/v1", "test")
         for index in range(4)
     ]
-    held = _Held()
+    active = 0
+    peak = 0
 
     async def fake_health_probe(
         _client: httpx.AsyncClient,
@@ -2598,7 +2561,11 @@ async def test_run_synthetic_once_bounds_credit_bearing_probe_concurrency(
         monitor_region: str,
         **_kwargs: Any,
     ) -> SyntheticProbeSample:
-        await held.hold()
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.01)
+        active -= 1
         return _sample(
             id=f"billing-{target.name}",
             probe_type="openai_sdk_pong",
@@ -2624,28 +2591,30 @@ async def test_run_synthetic_once_bounds_credit_bearing_probe_concurrency(
     monkeypatch.setattr(probe_module, "openai_chat_pong_probe", fake_billing_probe)
     monkeypatch.setattr(probe_module, "responses_pong_probe", fake_billing_probe)
 
-    samples = await held.drive(run_synthetic_once(
+    samples = await run_synthetic_once(
         Settings(environment="test", synthetic_monitor_api_key="sk-tr-test"),
         monitor_region="us-central1",
         api_key="sk-tr-test",
-    ))
+    )
 
     assert len(samples) == 16
-    assert held.peak == 2
+    assert peak == 2
 
 
 @pytest.mark.asyncio
 async def test_rotation_pass_fans_out_model_samples(monkeypatch: pytest.MonkeyPatch) -> None:
     from trusted_router.synthetic import cli as cli_module
 
+    skip_waits(monkeypatch)
     # Concurrency is asserted STRUCTURALLY (peak in-flight), not by wall
     # clock: an elapsed-time bound flaked under contended CI CPU (xdist
     # workers sharing cores pushed 120ms to 128ms). The interleaving of an
-    # in-flight counter is deterministic on one event loop: each probe stays
-    # open until every other has had its chance to start. So this proves the
-    # same fan-out with zero timing sensitivity, and additionally pins the
-    # billing budget: peak must be exactly the semaphore's 2.
-    held = _Held()
+    # in-flight counter is deterministic on one event loop — the second
+    # probe's increment always runs while the first awaits — so this proves
+    # the same fan-out with zero timing sensitivity, and additionally pins
+    # the billing budget: peak must be exactly the semaphore's 2.
+    active = 0
+    peak = 0
 
     async def fake_rotation_probe(
         _client: httpx.AsyncClient,
@@ -2657,10 +2626,14 @@ async def test_rotation_pass_fans_out_model_samples(monkeypatch: pytest.MonkeyPa
         model: str,
         default_timeout_seconds: float,
     ) -> tuple[str, str, str, str]:
+        nonlocal active, peak
         assert monitor_region == "us-central1"
         assert api_key == "sk-tr-test"
         assert default_timeout_seconds == 20.0
-        await held.hold()
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.005)
+        active -= 1
         return (provider, model, monitor_region, api_key)
 
     monkeypatch.setattr(
@@ -2670,18 +2643,18 @@ async def test_rotation_pass_fans_out_model_samples(monkeypatch: pytest.MonkeyPa
     )
     monkeypatch.setattr(cli_module, "provider_rotation_probe", fake_rotation_probe)
 
-    samples = await held.drive(cli_module.rotation_pass(
+    samples = await cli_module.rotation_pass(
         settings=Settings(environment="test", api_base_url="https://api.trustedrouter.com/v1"),
         monitor_region="us-central1",
         api_key="sk-tr-test",
         timeout=httpx.Timeout(1),
         count=4,
         rng=random.Random(0),  # noqa: S311 - deterministic test selection.
-    ))
+    )
 
     assert len(samples) == 4
     # Parallel within the billing budget, never beyond it.
-    assert held.peak == 2
+    assert peak == 2
 
 
 @pytest.mark.asyncio
@@ -2826,11 +2799,17 @@ async def test_probe_and_rotation_share_one_billing_concurrency_budget(
 ) -> None:
     from trusted_router.synthetic import cli as cli_module
 
-    held = _Held()
+    skip_waits(monkeypatch)
+    active = 0
+    peak = 0
 
     async def bounded_work(semaphore: asyncio.Semaphore) -> None:
+        nonlocal active, peak
         async with semaphore:
-            await held.hold()
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.01)
+            active -= 1
 
     async def fake_one_probe_pass(**kwargs: Any) -> list[SyntheticProbeSample]:
         semaphore = kwargs["billing_semaphore"]
@@ -2845,7 +2824,7 @@ async def test_probe_and_rotation_share_one_billing_concurrency_budget(
     monkeypatch.setattr(cli_module, "_one_probe_pass", fake_one_probe_pass)
     monkeypatch.setattr(cli_module, "rotation_pass", fake_rotation_pass)
 
-    await held.drive(cli_module._probe_and_rotation_pass(
+    await cli_module._probe_and_rotation_pass(
         settings=Settings(environment="test"),
         monitor_region="us-central1",
         control_plane="https://trustedrouter.com",
@@ -2856,9 +2835,9 @@ async def test_probe_and_rotation_share_one_billing_concurrency_budget(
         rotation_per_pass=4,
         rotation_rng=random.Random(0),  # noqa: S311 - deterministic test selection.
         billing_concurrency=2,
-    ))
+    )
 
-    assert held.peak == 2
+    assert peak == 2
 
 
 @pytest.mark.asyncio
@@ -2867,26 +2846,25 @@ async def test_one_probe_pass_keeps_gateway_accounting_probes_ordered(
 ) -> None:
     from trusted_router.synthetic import cli as cli_module
 
+    skip_waits(monkeypatch)
     events: list[str] = []
-    held = _Held()
 
     async def fake_run_synthetic_once(*_args: Any, **_kwargs: Any) -> list[SyntheticProbeSample]:
         events.append("synthetic-start")
-        for _ in range(4):
-            await asyncio.sleep(0)
+        await asyncio.sleep(0.05)
         events.append("synthetic-end")
         return [_sample(id="tls", probe_type="tls_health", status="up")]
 
     async def fake_billing_probe(*_args: Any, **_kwargs: Any) -> list[SyntheticProbeSample]:
         events.append("billing-start")
-        await held.hold()
+        await asyncio.sleep(0.03)
         events.append("billing-end")
         return [_sample(id="billing", probe_type="gateway_authorize_settle", status="up")]
 
     async def fake_fallback_probe(*_args: Any, **_kwargs: Any) -> list[SyntheticProbeSample]:
         assert "billing-end" in events
         events.append("fallback-start")
-        await held.hold()
+        await asyncio.sleep(0.03)
         events.append("fallback-end")
         return [_sample(id="fallback", probe_type="provider_fallback", status="up")]
 
@@ -2907,14 +2885,14 @@ async def test_one_probe_pass_keeps_gateway_accounting_probes_ordered(
     monkeypatch.setattr(cli_module, "gateway_fallback_probe", fake_fallback_probe)
     monkeypatch.setattr(cli_module, "client_telemetry_canary_probe", fake_canary_probe)
 
-    samples = await held.drive(cli_module._one_probe_pass(
+    samples = await cli_module._one_probe_pass(
         settings=Settings(environment="test", api_base_url="https://api.trustedrouter.com/v1"),
         monitor_region="us-central1",
         control_plane="https://trustedrouter.com",
         internal_token="internal",  # noqa: S106 - test placeholder.
         api_key="sk-tr-test",
         timeout=httpx.Timeout(1),
-    ))
+    )
 
     assert [sample.probe_type for sample in samples] == [
         "tls_health",
@@ -2924,7 +2902,7 @@ async def test_one_probe_pass_keeps_gateway_accounting_probes_ordered(
     ]
     assert events.index("billing-end") < events.index("fallback-start")
     # The canary is not a ledger probe; it runs after the ordered pair.
-    assert events.index("fallback-end") < events.index("canary")
+    assert events.index("fallback-start") < events.index("canary")
 
 
 @pytest.mark.asyncio

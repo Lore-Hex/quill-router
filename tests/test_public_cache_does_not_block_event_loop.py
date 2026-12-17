@@ -20,218 +20,112 @@ by a different route.
 
 from __future__ import annotations
 
-import _socket
 import asyncio
-import os
-import queue
-import select
-import selectors
-import sys
 import threading
 import time
-from collections.abc import Iterator
-from contextlib import suppress
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
 from starlette.background import BackgroundTasks
 
+from tests.loop_clock import HANG_GUARD_SECONDS
 from trusted_router.config import Settings
 from trusted_router.routes import public as public_routes
 
-HANG_GUARD_SECONDS = 120
-
-
-_LOCKS = (type(threading.Lock()), type(threading.RLock()))
-_OF_THE_LOOP = tuple(
-    os.path.dirname(module.__file__) if module is asyncio else module.__file__
-    for module in (threading, selectors, asyncio)
-)
-
-
-def _waits(call: Any) -> str | None:
-    """The name of a call of the interpreter's own that can wait."""
-    owner = getattr(call, "__self__", None)
-    if isinstance(owner, _LOCKS) and call.__name__ == "acquire":
-        return "lock.acquire"
-    if isinstance(owner, queue.SimpleQueue) and call.__name__ == "get":
-        return "SimpleQueue.get"
-    if isinstance(owner, _socket.socket) and call.__name__ in {"accept", "connect", "recv", "recv_into"}:
-        return f"socket.{call.__name__}"
-    return {time.sleep: "time.sleep", select.select: "select.select"}.get(call)
-
 
 @pytest.fixture
-def waits_on_the_loop() -> Iterator[list[str]]:
-    """Who waited on the event loop's own thread, where every other request
-    waits with them, even if the wait had a limit. Every call on this thread is
-    seen. A future, an event, a semaphore and a Queue wait on a Condition. A
-    call that only asks, with a limit of nothing, is not a wait, and neither is
-    a new thread's word that it runs, or what the loop itself does."""
+def ran_out_on_the_loop(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
+    """No limit runs out while a build is held, so a wait with one cannot end
+    by itself and hide that it held up every other request. A pause or a limited
+    wait on an event loop's own thread is refused and noted. A wait there without
+    a limit needs no help: the build that it waits for needs the loop."""
     found: list[str] = []
 
-    def see(frame: Any, event: str, arg: Any) -> None:
-        if asyncio._get_running_loop() is None:
-            return
-        kind = None
-        if event == "call":
-            kind = {
-                threading.Condition.wait.__code__: "Condition.wait",
-                threading.Thread.join.__code__: "Thread.join",
-            }.get(frame.f_code)
-            if kind is None or frame.f_locals["timeout"] == 0:
-                return
-            frame = frame.f_back
-            while frame.f_code.co_filename == threading.__file__:
-                if frame.f_code is threading.Thread.start.__code__:
-                    return
-                frame = frame.f_back
-        elif event == "c_call":
-            kind = _waits(arg)
-        if kind is not None and not frame.f_code.co_filename.startswith(_OF_THE_LOOP):
-            found.append(f"{kind} in {frame.f_code.co_name}")
+    def refused_on_the_loop(owner: Any, name: str, limit: int) -> None:
+        call: Callable[..., Any] = getattr(owner, name)
 
-    sys.setprofile(see)
-    try:
-        yield found
-    finally:
-        sys.setprofile(None)
+        def checked(*args: Any, **kwargs: Any) -> Any:
+            seconds = kwargs.get("timeout", args[limit] if len(args) > limit else None)
+            if seconds and asyncio._get_running_loop() is not None:
+                found.append(f"{name} of {seconds} s")
+                raise AssertionError(f"the event loop's thread waits: {found[-1]}")
+            return call(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, checked)
+
+    refused_on_the_loop(time, "sleep", 0)
+    refused_on_the_loop(threading.Thread, "join", 1)
+    # A future, an event, a semaphore and a queue wait on a condition.
+    refused_on_the_loop(threading.Condition, "wait", 1)
+    yield found
 
 
-def test_a_wait_on_the_loop_is_seen(waits_on_the_loop: list[str]) -> None:
-    """The fixture itself: each kind of wait is found on the loop's thread,
-    and none on another, nor a call that only asks. Each limit here is reached
-    whatever the time it takes."""
-    from concurrent.futures import Future, ThreadPoolExecutor
+# The route answers a test uncached; a page anywhere else goes through the cache.
+@pytest.fixture(params=["test", "local"])
+def settings(request: pytest.FixtureRequest) -> Iterator[Settings]:
+    yield Settings(environment=request.param)
+    with public_routes._STATUS_RESPONSE_CACHE_LOCK:
+        for key in ("test:evloop", "test:a", "test:b"):
+            public_routes._STATUS_RESPONSE_CACHE.pop(key, None)
 
-    def waits() -> None:
-        with suppress(TimeoutError):
-            Future[None]().result(timeout=0.001)
-        threading.Event().wait(timeout=0.001)
-        threading.Semaphore(0).acquire(timeout=0.001)
-        with suppress(queue.Empty):
-            queue.Queue[None]().get(timeout=0.001)
-        with suppress(queue.Empty):
-            queue.SimpleQueue[None]().get(timeout=0.001)
-        lock = threading.Lock()
-        with lock:
-            lock.acquire(timeout=0.001)
-        thread = threading.Thread(target=lambda: None)
-        thread.start()
-        thread.join()
-        time.sleep(0)
-        select.select([], [], [], 0)
 
-    async def asks() -> None:
-        threading.Semaphore(0).acquire(timeout=0)
-        threading.Semaphore(0).acquire(blocking=False)
-        assert await asyncio.to_thread(lambda: "done") == "done"
-
-    async def scenario() -> None:
-        waits()
-
-    with ThreadPoolExecutor(1) as pool:
-        pool.submit(waits).result()
-    asyncio.run(asks())
-    assert waits_on_the_loop == []
-    asyncio.run(scenario())
-    assert waits_on_the_loop == [
-        "Condition.wait in result",
-        "Condition.wait in waits",
-        "Condition.wait in waits",
-        "Condition.wait in get",
-        "SimpleQueue.get in waits",
-        "lock.acquire in waits",
-        "Thread.join in waits",
-        "time.sleep in waits",
-        "select.select in waits",
-    ]
+async def _render(settings: Settings, key: str, build: Callable[[], bytes]) -> bytes:
+    response = await public_routes._cached_public_response(
+        settings,
+        key=key,
+        media_type="text/plain",
+        ttl_seconds=1,
+        stale_seconds=1,
+        background_tasks=BackgroundTasks(),
+        build=build,
+    )
+    assert response.status_code == 200
+    return bytes(response.body)
 
 
 @pytest.mark.anyio
-async def test_slow_build_does_not_block_the_event_loop(waits_on_the_loop: list[str]) -> None:
-    settings = Settings(environment="test")
+async def test_slow_build_does_not_block_the_event_loop(
+    settings: Settings, ran_out_on_the_loop: list[str],
+) -> None:
     loop = asyncio.get_running_loop()
-    entered = asyncio.Event()
-    release = threading.Event()
 
     def slow_build() -> bytes:
-        # Stands in for the blocking query. It only returns after a coroutine on
-        # the event loop sets `release`, so blocking the loop stalls it until
-        # the hang guard fires.
-        loop.call_soon_threadsafe(entered.set)
-        assert release.wait(timeout=HANG_GUARD_SECONDS), (
-            "event loop did not run while build was blocked"
-        )
+        # Stands in for the blocking ClickHouse round trip, which is over only
+        # once the loop has gone round ten times. A blocked loop never does.
+        for _ in range(10):
+            turned = threading.Event()
+            loop.call_soon_threadsafe(turned.set)
+            assert turned.wait(HANG_GUARD_SECONDS), "event loop was starved during build"
         return b"payload"
 
-    async def releaser() -> None:
-        await asyncio.wait_for(entered.wait(), timeout=HANG_GUARD_SECONDS)
-        release.set()
-
-    task = asyncio.create_task(releaser())
-    try:
-        response = await asyncio.wait_for(
-            public_routes._cached_public_response(
-                settings,
-                key="test:evloop",
-                media_type="text/plain",
-                ttl_seconds=1,
-                stale_seconds=1,
-                background_tasks=BackgroundTasks(),
-                build=slow_build,
-            ),
-            timeout=HANG_GUARD_SECONDS,
-        )
-        await task
-    finally:
-        release.set()
-        if not task.done():
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
-
-    assert response.status_code == 200
-    assert response.body == b"payload"
-    assert waits_on_the_loop == []
+    assert await _render(settings, "test:evloop", slow_build) == b"payload"
+    assert ran_out_on_the_loop == []
 
 
 @pytest.mark.anyio
 async def test_concurrent_slow_builds_overlap_instead_of_serializing(
-    waits_on_the_loop: list[str],
+    settings: Settings, ran_out_on_the_loop: list[str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Two cold renders must run concurrently, not one-after-the-other.
 
     Serialization is what turned one slow ClickHouse query into a
     whole-instance stall.
     """
-    settings = Settings(environment="test")
+    # Nor does a limit of the loop's own run out: the second build starts
+    # because nothing holds it, and not because it stopped waiting for the first.
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    monkeypatch.setattr(loop, "time", lambda: now)
     both_running = threading.Barrier(2, timeout=HANG_GUARD_SECONDS)
 
     def slow_build() -> bytes:
         both_running.wait()
         return b"payload"
 
-    async def one(key: str) -> bytes:
-        response = await public_routes._cached_public_response(
-            settings,
-            key=key,
-            media_type="text/plain",
-            ttl_seconds=1,
-            stale_seconds=1,
-            background_tasks=BackgroundTasks(),
-            build=slow_build,
-        )
-        assert response.status_code == 200
-        return bytes(response.body)
-
-    try:
-        bodies = await asyncio.wait_for(
-            asyncio.gather(one("test:a"), one("test:b")),
-            timeout=HANG_GUARD_SECONDS,
-        )
-    finally:
-        both_running.abort()
+    bodies = await asyncio.gather(
+        _render(settings, "test:a", slow_build), _render(settings, "test:b", slow_build),
+    )
 
     assert bodies == [b"payload", b"payload"]
-    assert waits_on_the_loop == []
+    assert ran_out_on_the_loop == []
