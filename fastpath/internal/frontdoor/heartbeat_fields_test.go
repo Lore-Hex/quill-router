@@ -177,6 +177,7 @@ func TestTheStrictDecodersKnowEveryField(t *testing.T) {
 		{"HeartbeatOf", reflect.TypeOf(HeartbeatOf{}), heartbeatOfKnownKeys, heartbeatNoNullKeys, []string{"Echoed", "EchoGranted", "Counts", "Endpoint"}},
 		{"OwnerHeartbeat", reflect.TypeOf(OwnerHeartbeat{}), ownerHeartbeatKnownKeys, heartbeatNoNullKeys, []string{"Echoed", "EchoGranted", "Counts", "Endpoint"}},
 		{"relayHeartbeat", reflect.TypeOf(relayHeartbeat{}), relayHeartbeatKeys, relayHeartbeatKeys, []string{"Owner", "Request"}},
+		{"OwnerTerminal", reflect.TypeOf(OwnerTerminal{}), ownerTerminalKnownKeys, ownerTerminalNoNullKeys, []string{"Lease", "Auth", "Kind", "Charge", "Origin", "PublishBegan", "PublishAcked"}},
 		{"OwnerTerminalAnswer", reflect.TypeOf(OwnerTerminalAnswer{}), ownerTerminalAnswerKeys, ownerTerminalAnswerKeys, ownerTerminalAnswerKeys},
 		{"TerminalAnswer", reflect.TypeOf(TerminalAnswer{}), terminalAnswerKeys, terminalAnswerKeys, terminalAnswerKeys},
 		{"DispositionAnswer", reflect.TypeOf(DispositionAnswer{}), dispositionAnswerKeys, dispositionAnswerKeys, dispositionAnswerKeys},

@@ -113,6 +113,13 @@ type OwnerTerminal struct {
 	Kind   record.Kind
 	Charge int64
 	Digest []byte
+	// Origin, PublishBegan and PublishAcked are a settle's origin and its
+	// full record's publish interval (UTC, paired, acked not before began),
+	// omitted when empty or zero, and sent only while Config.SendOrigin is
+	// on. None is allowed on a refund.
+	Origin       string    `json:",omitempty"`
+	PublishBegan time.Time `json:",omitzero"`
+	PublishAcked time.Time `json:",omitzero"`
 }
 
 // OwnerTerminalAnswer is an owner's answer to a terminal: Won with the

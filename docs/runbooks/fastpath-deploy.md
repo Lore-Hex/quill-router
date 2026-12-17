@@ -291,6 +291,36 @@ schema or settle-log record change is required; rolling back clears
 `AnswerDigest` on every node before any reader, the settle drain among them,
 rolls back.
 
+A settle's origin and its full record's publish interval (from when the front
+door began publishing to when Pub/Sub acknowledged it;
+`docs/design/fast-admission-terminals.md` section 4.3 and section 8 step 6) are
+switched by two booleans that both start off in `service.Defaults()`:
+
+- `frontdoor.Config.SendOrigin` sends `Origin`, `PublishBegan` and
+  `PublishAcked` (omitted when empty or zero) on `OwnerTerminal` across
+  `Owners.Terminal` and `Peers.Terminal` (in `terminalAt` and `RelayTerminal`).
+  While it is off, a front door sends none of the three to an owner or a peer
+  (including when relaying or routing to an in-process owner); receiving them on
+  `POST /owner/terminal`, `POST /peer/terminal` or `Local.Terminal` needs no
+  switch.
+- `owner.Config.RecordOrigin` writes `origin`, `began` and `acked` (omitted when
+  empty or zero) on a settle record in the settle log, for both direct settles
+  and adopted drain-log rows. While it is off, every settle-log record keeps its
+  prior bytes.
+
+Two paths carry them without a switch: the record-topic message carries the
+`origin` attribute (`settlelog.OriginAttr`) whenever `SettleOf.Origin` is set,
+which an older stager ignores; and `store.Append` writes `origin`,
+`publish_began` and `publish_acked` to `tr_lease_drain` directly because those
+columns (and `tr_lease_staged.origins`) already exist before this release runs.
+Because owners, peers and auditors decode strictly and refuse unknown fields,
+pin this release on every node (front door, owner and auditor) before pinning
+the load generator (which sends `Origin: "sync"`) and before turning on
+`SendOrigin` and `RecordOrigin` in a later release. On rollback, turn
+`SendOrigin` and `RecordOrigin` off before rolling back any reader, and keep
+auditors on a release that reads `origin`, `began` and `acked` while any settle
+record carrying them may still be unread.
+
 ## Turning the edge on
 
 The edge (`docs/design/fast-admission-enclave-direct.md`, E1) runs on a

@@ -99,12 +99,13 @@ func (l *Local) Terminal(ctx context.Context, req OwnerTerminal) OwnerTerminalAn
 	if !ok {
 		return OwnerTerminalAnswer{Status: PastCutoff}
 	}
+	origin := record.SettleOrigin{Origin: req.Origin, PublishBegan: req.PublishBegan, PublishAcked: req.PublishAcked}
 	var out owner.Outcome
 	var err error
 	switch {
-	case req.Kind == record.Settle && req.Charge >= 0 && len(req.Digest) == record.DigestSize:
-		out, err = lease.Settle(ctx, req.Auth, req.Charge, req.Digest)
-	case req.Kind == record.Refund:
+	case req.Kind == record.Settle && req.Charge >= 0 && len(req.Digest) == record.DigestSize && origin.Validate() == nil:
+		out, err = lease.SettleWith(ctx, req.Auth, req.Charge, req.Digest, origin)
+	case req.Kind == record.Refund && origin.Zero():
 		out, err = lease.Refund(ctx, req.Auth)
 	default:
 		return OwnerTerminalAnswer{Status: Invalid}

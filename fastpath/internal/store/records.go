@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -29,6 +30,10 @@ type StagedRecord struct {
 	Body            []byte
 	MessageID       string
 	PublishTime     time.Time
+	// Origin is the record-topic message's origin attribute when set.
+	// StageRecords merges each distinct origin into tr_lease_staged.origins
+	// in arrival order; an empty Origin leaves existing origins as they are.
+	Origin string
 }
 
 // ErrRetired means the lease has retired: it closed with every pack's work
@@ -84,8 +89,9 @@ func (s *Store) StageRecords(ctx context.Context, rs []StagedRecord) (errs []err
 	seen := map[LeaseRef]bool{}
 	var keys []spanner.KeySet
 	for i, r := range rs {
-		if r.AuthorizationID == "" || len(r.Digest) == 0 || len(r.Body) == 0 || r.MessageID == "" {
-			valid[i] = errors.New("store: a staged record has an authorization, a digest, a body and a message ID")
+		if r.AuthorizationID == "" || len(r.Digest) == 0 || len(r.Body) == 0 || r.MessageID == "" ||
+			(r.Origin != "" && !record.ValidOrigin(r.Origin)) {
+			valid[i] = errors.New("store: a staged record has an authorization, a digest, a body, a message ID and a valid origin if set")
 			continue
 		}
 		if !seen[r.Ref] {
@@ -114,7 +120,12 @@ func (s *Store) StageRecords(ctx context.Context, rs []StagedRecord) (errs []err
 		if err != nil {
 			return err
 		}
-		var mutations []*spanner.Mutation
+		type stageKey struct {
+			auth   string
+			digest string
+		}
+		var originKeys []spanner.KeySet
+		seenOrigin := map[stageKey]bool{}
 		for i, r := range rs {
 			if errs[i] != nil {
 				continue
@@ -125,11 +136,63 @@ func (s *Store) StageRecords(ctx context.Context, rs []StagedRecord) (errs []err
 				errs[i] = fmt.Errorf("%w: %v", ErrNoLease, r.Ref)
 			case gone:
 				errs[i] = fmt.Errorf("%w: %v", ErrRetired, r.Ref)
-			default:
-				mutations = append(mutations, spanner.InsertOrUpdate("tr_lease_staged",
-					[]string{"authorization_id", "record_digest", "workspace_id", "lease_id", "body", "message_id", "publish_time"},
-					[]any{r.AuthorizationID, r.Digest, r.Ref.Workspace, r.Ref.LeaseID, r.Body, r.MessageID, r.PublishTime}))
+			case r.Origin != "":
+				k := stageKey{r.AuthorizationID, string(r.Digest)}
+				if !seenOrigin[k] {
+					seenOrigin[k] = true
+					originKeys = append(originKeys, spanner.Key{r.AuthorizationID, r.Digest})
+				}
 			}
+		}
+		var origins map[stageKey][]string
+		if len(originKeys) > 0 {
+			origins = make(map[stageKey][]string, len(originKeys))
+			err := txn.ReadWithOptions(ctx, "tr_lease_staged", spanner.KeySets(originKeys...),
+				[]string{"authorization_id", "record_digest", "origins"},
+				&spanner.ReadOptions{RequestTag: stagingTag}).Do(func(row *spanner.Row) error {
+				var auth string
+				var digest []byte
+				var existing []spanner.NullString
+				if err := row.Columns(&auth, &digest, &existing); err != nil {
+					return err
+				}
+				list := make([]string, 0, len(existing))
+				for _, v := range existing {
+					if v.Valid {
+						list = append(list, v.StringVal)
+					}
+				}
+				origins[stageKey{auth, string(digest)}] = list
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+			for i, r := range rs {
+				if errs[i] != nil || r.Origin == "" {
+					continue
+				}
+				k := stageKey{r.AuthorizationID, string(r.Digest)}
+				if !slices.Contains(origins[k], r.Origin) {
+					origins[k] = append(origins[k], r.Origin)
+				}
+			}
+		}
+		var mutations []*spanner.Mutation
+		for i, r := range rs {
+			if errs[i] != nil {
+				continue
+			}
+			k := stageKey{r.AuthorizationID, string(r.Digest)}
+			if seenOrigin[k] {
+				mutations = append(mutations, spanner.InsertOrUpdate("tr_lease_staged",
+					[]string{"authorization_id", "record_digest", "workspace_id", "lease_id", "body", "message_id", "publish_time", "origins"},
+					[]any{r.AuthorizationID, r.Digest, r.Ref.Workspace, r.Ref.LeaseID, r.Body, r.MessageID, r.PublishTime, origins[k]}))
+				continue
+			}
+			mutations = append(mutations, spanner.InsertOrUpdate("tr_lease_staged",
+				[]string{"authorization_id", "record_digest", "workspace_id", "lease_id", "body", "message_id", "publish_time"},
+				[]any{r.AuthorizationID, r.Digest, r.Ref.Workspace, r.Ref.LeaseID, r.Body, r.MessageID, r.PublishTime}))
 		}
 		if len(mutations) == 0 {
 			return nil

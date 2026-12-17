@@ -69,6 +69,9 @@ func (f *FrontDoor) heartbeatAt(ctx, hops context.Context, env Envelope, req Own
 // call that did not have its wait.
 func (f *FrontDoor) terminalAt(ctx, hops context.Context, env Envelope, req OwnerTerminal) (OwnerTerminalAnswer, string) {
 	const unreachable, budget = "unreachable", "budget"
+	if !f.cfg.SendOrigin {
+		req.Origin, req.PublishBegan, req.PublishAcked = "", time.Time{}, time.Time{}
+	}
 	if hops.Err() != nil {
 		return OwnerTerminalAnswer{}, budget
 	}
@@ -150,6 +153,9 @@ func (f *FrontDoor) RelayHeartbeat(ctx context.Context, owner string, req OwnerH
 // it. It appends nothing: the peer does, if no owner answers. With
 // Config.AnswerDigest off, Digest is cleared so no relayed answer carries it.
 func (f *FrontDoor) RelayTerminal(ctx context.Context, owner string, req OwnerTerminal) (OwnerTerminalAnswer, error) {
+	if !f.cfg.SendOrigin {
+		req.Origin, req.PublishBegan, req.PublishAcked = "", time.Time{}, time.Time{}
+	}
 	octx, cancel := context.WithTimeout(ctx, f.cfg.OwnerWait)
 	defer cancel()
 	got, err := f.cfg.Owners.Terminal(octx, owner, req)

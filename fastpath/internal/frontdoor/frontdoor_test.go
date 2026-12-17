@@ -199,6 +199,10 @@ type answered struct{ err error }
 
 func (a answered) Wait(context.Context) (string, error) { return "id", a.err }
 
+type waitFunc func()
+
+func (f waitFunc) Wait(context.Context) (string, error) { f(); return "id", nil }
+
 // fakeRecords is the record topic: it keeps what it is handed, the slice
 // itself, as a publisher does until its publish ends; and fails each, or
 // holds its acknowledgement until the wait for it ends.
@@ -207,6 +211,8 @@ type fakeRecords struct {
 	fail      bool
 	holding   bool
 	published [][]byte
+	origins   []string
+	onWait    func()
 	// slow, when set, is how long each acknowledgement takes, unless the
 	// wait for it ends first.
 	slow time.Duration
@@ -237,14 +243,18 @@ func (a slowAck) Wait(ctx context.Context) (string, error) {
 	}
 }
 
-func (f *fakeRecords) Publish(authorization, kind string, data []byte) Waiter {
+func (f *fakeRecords) Publish(authorization, kind, origin string, data []byte) Waiter {
 	f.ev.add("publish %s %s", authorization, kind)
 	if f.fail {
 		return answered{errInjected}
 	}
 	f.published = append(f.published, data)
+	f.origins = append(f.origins, origin)
 	if f.holding {
 		return held{}
+	}
+	if f.onWait != nil {
+		return waitFunc(f.onWait)
 	}
 	if f.slow > 0 {
 		return slowAck{f.slow, func() {
@@ -566,10 +576,12 @@ func TestATerminalTheOwnerDoesNotTakeGoesToTheDrainLog(t *testing.T) {
 	row := func(cause string) store.DrainTerminal {
 		return store.DrainTerminal{Ref: store.LeaseRef{Workspace: e.Workspace, LeaseID: e.Lease},
 			AuthorizationID: e.Auth, RecordID: id, Kind: "settle", Charge: 55, Estimate: 40,
-			Digest: digestOf(s.Full), Money: s.Money, Cause: cause}
+			Digest: digestOf(s.Full), Money: s.Money, Cause: cause,
+			PublishBegan: start, PublishAcked: start}
 	}
 
 	f := newDoor(t, 1)
+	f.door.cfg.Clock = func() time.Time { return start }
 	f.owners.unreachable["node-b"] = true
 	if got := f.door.Settle(ctx, s); got.Status != Recorded {
 		t.Fatalf("an owner not reached: %+v", got)
@@ -580,6 +592,7 @@ func TestATerminalTheOwnerDoesNotTakeGoesToTheDrainLog(t *testing.T) {
 	}
 
 	f = newDoor(t, 1)
+	f.door.cfg.Clock = func() time.Time { return start }
 	f.owners.terminal = OwnerTerminalAnswer{Status: PastCutoff}
 	if got := f.door.Settle(ctx, s); got.Status != Recorded {
 		t.Fatalf("an owner past its cutoff: %+v", got)

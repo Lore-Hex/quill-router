@@ -97,6 +97,8 @@ var (
 	ownerHeartbeatKnownKeys = []string{"Lease", "Auth", "GatewaySeq", "Hash", "Usage", "Running", "Echoed", "EchoGranted", "Basis", "Counts", "Endpoint"}
 	heartbeatNoNullKeys     = []string{"Echoed", "EchoGranted", "Counts", "Endpoint"}
 	relayHeartbeatKeys      = []string{"Owner", "Request"}
+	ownerTerminalKnownKeys  = []string{"Lease", "Auth", "Kind", "Charge", "Digest", "Origin", "PublishBegan", "PublishAcked"}
+	ownerTerminalNoNullKeys = []string{"Lease", "Auth", "Kind", "Charge", "Origin", "PublishBegan", "PublishAcked"}
 	ownerTerminalAnswerKeys = []string{"Status", "Kind", "Charge", "SnapshotSeq", "Snapshot", "Digest"}
 	terminalAnswerKeys      = []string{"Status", "Kind", "Charge", "Outcome", "Cost", "CostKnown", "SnapshotSeq", "Snapshot", "Digest"}
 	dispositionAnswerKeys   = []string{"Status", "Outcome", "Cost", "CostKnown", "SnapshotSeq", "Snapshot", "Digest"}
@@ -227,6 +229,57 @@ func (r *relayHeartbeat) UnmarshalJSON(data []byte) error {
 		return errors.New("frontdoor: a relayed heartbeat with no owner or no request")
 	}
 	*r = relayHeartbeat(w)
+	return nil
+}
+
+// isUTCJSONTime reports whether raw is a strict JSON string ending with "Z",
+// rejecting numeric offsets such as +00:00 or +02:00 and lowercase z.
+func isUTCJSONTime(raw json.RawMessage) bool {
+	s, err := record.DecodeStrictString(raw)
+	return err == nil && strings.HasSuffix(s, "Z")
+}
+
+// UnmarshalJSON decodes OwnerTerminal strictly while allowing Digest to be
+// JSON null (as refunds serialize it). Origin, PublishBegan and PublishAcked
+// are accepted only on a settle, with a valid origin when present, paired
+// non-zero UTC times when either is present, and PublishAcked not before
+// PublishBegan.
+func (t *OwnerTerminal) UnmarshalJSON(data []byte) error {
+	type wireOwnerTerminal OwnerTerminal
+	var w wireOwnerTerminal
+	fields, err := decodeStrictStruct(data, &w, ownerTerminalKnownKeys, ownerTerminalNoNullKeys)
+	if err != nil {
+		return err
+	}
+	rawOrigin, hasOrigin := fields["Origin"]
+	rawBegan, hasBegan := fields["PublishBegan"]
+	rawAcked, hasAcked := fields["PublishAcked"]
+	if hasOrigin || hasBegan || hasAcked {
+		if w.Kind != record.Settle {
+			return errors.New("frontdoor: only a settle carries an origin or publish interval")
+		}
+		if hasOrigin {
+			if _, err := record.DecodeStrictString(rawOrigin); err != nil {
+				return err
+			}
+			if !record.ValidOrigin(w.Origin) {
+				return errors.New("frontdoor: invalid settle origin")
+			}
+		}
+		if hasBegan != hasAcked {
+			return errors.New("frontdoor: publish interval needs both PublishBegan and PublishAcked")
+		}
+		if hasBegan {
+			if !isUTCJSONTime(rawBegan) || !isUTCJSONTime(rawAcked) || w.PublishBegan.IsZero() || w.PublishAcked.IsZero() {
+				return errors.New("frontdoor: publish interval times must be non-zero UTC")
+			}
+			origin := record.SettleOrigin{Origin: w.Origin, PublishBegan: w.PublishBegan, PublishAcked: w.PublishAcked}
+			if err := origin.Validate(); err != nil {
+				return fmt.Errorf("frontdoor: %w", err)
+			}
+		}
+	}
+	*t = OwnerTerminal(w)
 	return nil
 }
 

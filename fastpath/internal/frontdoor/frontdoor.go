@@ -43,7 +43,7 @@ type Waiter interface {
 // RecordLog publishes the record topic (settlelog.Records): a settle's full
 // record goes there before the settle is recorded (§4.9).
 type RecordLog interface {
-	Publish(authorization, kind string, data []byte) Waiter
+	Publish(authorization, kind, origin string, data []byte) Waiter
 }
 
 // FromRecords is the record topic's publisher as a RecordLog.
@@ -51,8 +51,8 @@ func FromRecords(r *settlelog.Records) RecordLog { return recordLog{r} }
 
 type recordLog struct{ r *settlelog.Records }
 
-func (r recordLog) Publish(authorization, kind string, data []byte) Waiter {
-	return r.r.Publish(authorization, kind, data)
+func (r recordLog) Publish(authorization, kind, origin string, data []byte) Waiter {
+	return r.r.PublishWithOrigin(authorization, kind, origin, data)
 }
 
 // Members is a front door's view of the members; *ring.Watcher is one.
@@ -155,7 +155,17 @@ type Config struct {
 	// the control plane must run a release that accepts Digest before this is
 	// turned on. While it is off, no answer on any wire carries Digest.
 	AnswerDigest bool
-	Clock        func() time.Time
+	// SendOrigin puts a settle's Origin, PublishBegan and PublishAcked on
+	// OwnerTerminal when sending to an owner (terminalAt and RelayTerminal)
+	// or a peer (terminalAt). Owners and peers decode strictly and refuse
+	// unknown fields, so every front door, owner and auditor node must run
+	// a release that accepts them before this is turned on. While it is
+	// off, none of the three is sent on Owners.Terminal or Peers.Terminal
+	// (including when a peer relays a terminal or when Owners routes in
+	// process); receiving them needs no switch. Drain-log appends write the
+	// three without this switch because those columns already exist.
+	SendOrigin bool
+	Clock      func() time.Time
 }
 
 // publishMax is the longest a settle waits for its full record's
@@ -518,6 +528,9 @@ type SettleOf struct {
 	Charge   int64
 	Full     []byte
 	Money    []byte
+	// Origin names the route, wire or worker that sent the settle
+	// (record.ValidOrigin). Empty is allowed; an invalid value is Invalid.
+	Origin string `json:",omitempty"`
 }
 
 // RefundOf is a gateway's refund, with the envelope it echoes and its money
@@ -556,7 +569,8 @@ type TerminalAnswer struct {
 // to its owner, or to the drain log, with the full record's digest.
 func (f *FrontDoor) Settle(ctx context.Context, s SettleOf) TerminalAnswer {
 	env, err := OpenWith(f.keys(), s.Envelope)
-	if err != nil || s.Charge < 0 || len(s.Full) == 0 || len(s.Money) == 0 {
+	if err != nil || s.Charge < 0 || len(s.Full) == 0 || len(s.Money) == 0 ||
+		(s.Origin != "" && !record.ValidOrigin(s.Origin)) {
 		return TerminalAnswer{Status: Invalid}
 	}
 	// The publish may outlive the request: it publishes its own copy.
@@ -572,7 +586,9 @@ func (f *FrontDoor) Settle(ctx context.Context, s SettleOf) TerminalAnswer {
 	defer cancelBudget()
 	pctx, cancel := context.WithTimeout(hops, f.cfg.publishMax())
 	began := time.Now()
-	_, err = f.cfg.Records.Publish(env.Auth, settlelog.FullRecord, full).Wait(pctx)
+	pubBegan := f.cfg.Clock().UTC().Round(0)
+	_, err = f.cfg.Records.Publish(env.Auth, settlelog.FullRecord, s.Origin, full).Wait(pctx)
+	pubAcked := f.cfg.Clock().UTC().Round(0)
 	took, waitEnded := time.Since(began), pctx.Err() != nil
 	cancel()
 	switch {
@@ -588,7 +604,11 @@ func (f *FrontDoor) Settle(ctx context.Context, s SettleOf) TerminalAnswer {
 		f.tally.failed(failedPublishError)
 		return TerminalAnswer{Status: Failed}
 	}
-	req := OwnerTerminal{Lease: env.Lease, Auth: env.Auth, Kind: record.Settle, Charge: s.Charge, Digest: digest[:]}
+	if (record.SettleOrigin{PublishBegan: pubBegan, PublishAcked: pubAcked}).Validate() != nil {
+		pubBegan, pubAcked = time.Time{}, time.Time{}
+	}
+	req := OwnerTerminal{Lease: env.Lease, Auth: env.Auth, Kind: record.Settle, Charge: s.Charge, Digest: digest[:],
+		Origin: s.Origin, PublishBegan: pubBegan, PublishAcked: pubAcked}
 	return f.terminal(ctx, answer, hops, env, req, rowID(req, s.Money), s.Money)
 }
 
@@ -670,7 +690,8 @@ func (f *FrontDoor) appendTerminal(ctx context.Context, env Envelope, req OwnerT
 	money []byte, cause string) TerminalAnswer {
 	got, err := f.cfg.Store.Append(ctx, store.DrainTerminal{Ref: store.LeaseRef{Workspace: env.Workspace,
 		LeaseID: env.Lease}, AuthorizationID: env.Auth, RecordID: recordID, Kind: string(req.Kind),
-		Charge: req.Charge, Estimate: env.Estimate, Digest: req.Digest, Money: money, Cause: cause})
+		Charge: req.Charge, Estimate: env.Estimate, Digest: req.Digest, Money: money, Cause: cause,
+		Origin: req.Origin, PublishBegan: req.PublishBegan, PublishAcked: req.PublishAcked})
 	switch {
 	case err != nil:
 		f.tally.failed(failedAppend)

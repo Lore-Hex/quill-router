@@ -86,6 +86,15 @@ type Record struct {
 	Digest      []byte `json:"digest,omitempty"`
 	Drain       string `json:"drain,omitempty"`
 	SnapshotSeq int64  `json:"snap,omitempty"`
+	// Origin is where a settle came from (ValidOrigin), and PublishBegan
+	// and PublishAcked are when the front door began publishing its full
+	// record and when Pub/Sub acknowledged it (both UTC, paired, acked not
+	// before began). Only a settle carries them. A reader from before these
+	// fields refuses a record carrying them, so an owner writes them only
+	// once every auditor reads them (owner Config.RecordOrigin).
+	Origin       string    `json:"origin,omitempty"`
+	PublishBegan time.Time `json:"began,omitzero"`
+	PublishAcked time.Time `json:"acked,omitzero"`
 	// Boot is the boot binding a refund's or a release's disposition record
 	// carries (§4.9), from the authorization's envelope; and a hold's first
 	// heartbeat record's, the owner's statement of it, which the hold's row
@@ -327,6 +336,15 @@ func (r Record) Validate() error {
 	if got.digest && len(r.Digest) != DigestSize {
 		return bad("a digest of %d bytes", len(r.Digest))
 	}
+	origin := SettleOrigin{Origin: r.Origin, PublishBegan: r.PublishBegan, PublishAcked: r.PublishAcked}
+	if r.Kind != Settle && !origin.Zero() {
+		return bad("only a settle carries an origin or publish interval")
+	}
+	if r.Kind == Settle {
+		if err := origin.Validate(); err != nil {
+			return bad("%v", err)
+		}
+	}
 	switch r.Kind {
 	case Tick:
 		if r.TickNumber < 1 || !utc(r.TickAt) {
@@ -430,12 +448,13 @@ func (h HeldHold) validate(seq int64) error {
 	return h.Snapshot.validate(bound(h.Estimate, h.Ceiling))
 }
 
-// The longest IDs the store's columns hold: a lease ID, an authorization ID
-// and a drain-log record ID.
+// The longest IDs the store's columns hold: a lease ID, an authorization ID,
+// a drain-log record ID and a settle origin.
 const (
 	maxLease    = 32
 	maxAuth     = 64
 	maxRecordID = 64
+	maxOrigin   = 32
 )
 
 // ValidLease and ValidAuth report whether a lease or an authorization ID is
@@ -443,6 +462,58 @@ const (
 // could not record.
 func ValidLease(id string) bool { return identifier(id, maxLease) }
 func ValidAuth(id string) bool  { return identifier(id, maxAuth) }
+
+// ValidOrigin reports whether s is a valid settle origin: 1 to 32 bytes of
+// a-z, 0-9 and "_". Values in use today are async_v1, sync, older, drain and
+// edge; other values matching this rule are accepted so adding one needs no
+// release of every reader.
+func ValidOrigin(s string) bool {
+	if len(s) == 0 || len(s) > maxOrigin {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+// SettleOrigin is a settle's origin and its full record's publish interval:
+// from when the front door began publishing the full record to when that
+// publish was acknowledged (docs/design/fast-admission-terminals.md §4.3).
+type SettleOrigin struct {
+	Origin       string
+	PublishBegan time.Time
+	PublishAcked time.Time
+}
+
+// Zero reports whether none of the three fields is set.
+func (o SettleOrigin) Zero() bool {
+	return o.Origin == "" && o.PublishBegan.IsZero() && o.PublishAcked.IsZero()
+}
+
+// Validate checks a settle's origin and publish interval: Origin empty or
+// valid (ValidOrigin), both times set or neither, both UTC within Spanner's
+// TIMESTAMP range, and PublishAcked not before PublishBegan.
+func (o SettleOrigin) Validate() error {
+	if o.Origin != "" && !ValidOrigin(o.Origin) {
+		return fmt.Errorf("origin %q", o.Origin)
+	}
+	if o.PublishBegan.IsZero() != o.PublishAcked.IsZero() {
+		return errors.New("a publish interval needs both began and acked")
+	}
+	if !o.PublishBegan.IsZero() {
+		if !utc(o.PublishBegan) || !utc(o.PublishAcked) {
+			return errors.New("a publish interval's times are UTC")
+		}
+		if o.PublishAcked.Before(o.PublishBegan) {
+			return errors.New("publish acked before publish began")
+		}
+	}
+	return nil
+}
 
 // identifier: an ID the format carries is printable ASCII, so no two IDs
 // encode alike, and no longer than the store's column holds.

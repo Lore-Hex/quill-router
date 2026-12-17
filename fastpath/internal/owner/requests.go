@@ -428,16 +428,27 @@ type Outcome struct {
 // digest. One the record format cannot carry, a negative charge or a digest
 // not SHA-256's, decides nothing.
 func (l *Lease) Settle(ctx context.Context, auth string, charge int64, digest []byte) (Outcome, error) {
+	return l.SettleWith(ctx, auth, charge, digest, record.SettleOrigin{})
+}
+
+// SettleWith is Settle with the settle's origin and its full record's publish
+// interval, written to the settle record when Config.RecordOrigin is on. An
+// invalid origin or interval is refused even while Config.RecordOrigin is off.
+func (l *Lease) SettleWith(ctx context.Context, auth string, charge int64, digest []byte,
+	origin record.SettleOrigin) (Outcome, error) {
 	began := l.o.tally.clock()
 	defer func() { l.o.tally.terminal(l.o.tally.clock().Sub(began)) }()
-	return l.terminal(ctx, auth, record.Settle, charge, digest)
+	if err := origin.Validate(); err != nil {
+		return Outcome{}, fmt.Errorf("owner: %w", err)
+	}
+	return l.terminal(ctx, auth, record.Settle, charge, digest, origin)
 }
 
 // Refund decides a refund for auth.
 func (l *Lease) Refund(ctx context.Context, auth string) (Outcome, error) {
 	began := l.o.tally.clock()
 	defer func() { l.o.tally.terminal(l.o.tally.clock().Sub(began)) }()
-	return l.terminal(ctx, auth, record.Refund, 0, nil)
+	return l.terminal(ctx, auth, record.Refund, 0, nil, record.SettleOrigin{})
 }
 
 func (d *decision) outcome() Outcome {
@@ -455,14 +466,15 @@ func (d *decision) outcome() Outcome {
 
 // terminal decides auth's terminal under the lease's lock (decide), or
 // answers a later one with the winner's outcome, published once.
-func (l *Lease) terminal(ctx context.Context, auth string, kind record.Kind, charge int64, digest []byte) (Outcome, error) {
+func (l *Lease) terminal(ctx context.Context, auth string, kind record.Kind, charge int64, digest []byte,
+	origin record.SettleOrigin) (Outcome, error) {
 	l.mu.Lock()
 	if d := l.decided[auth]; d != nil {
 		s, out := d.sent, d.outcome()
 		l.mu.Unlock()
 		return l.terminalAnswer(ctx, s, out)
 	}
-	s, err := l.decide(auth, terminalOf{kind: kind, charge: charge, digest: digest})
+	s, err := l.decide(auth, terminalOf{kind: kind, charge: charge, digest: digest, origin: origin})
 	if err != nil {
 		l.mu.Unlock()
 		return Outcome{}, err
@@ -481,6 +493,7 @@ type terminalOf struct {
 	digest  []byte
 	drain   string
 	snapSeq int64
+	origin  record.SettleOrigin
 }
 
 // recordCeiling is the ceiling a hold's records carry: a stream's, when
@@ -541,6 +554,9 @@ func (l *Lease) decide(auth string, t terminalOf) (*sent, error) {
 	}
 	r := record.Record{Kind: t.kind, Auth: auth, Estimate: h.estimate, Charge: t.charge, Shortfall: shortfall,
 		Digest: t.digest, Drain: t.drain, SnapshotSeq: t.snapSeq}
+	if t.kind == record.Settle && l.o.cfg.RecordOrigin {
+		r.Origin, r.PublishBegan, r.PublishAcked = t.origin.Origin, t.origin.PublishBegan, t.origin.PublishAcked
+	}
 	if t.kind == record.Refund || t.kind == record.Release {
 		r.Boot = h.boot
 	}
