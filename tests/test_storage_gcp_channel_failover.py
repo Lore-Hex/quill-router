@@ -222,30 +222,36 @@ def rig() -> Iterator[_Rig]:
 
 @pytest.fixture(autouse=True)
 def _emitted(caplog: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keeps the thread itself with each record: its name and ident may be another's."""
+    """Keeps each record with its thread and what it printed then.
+
+    A thread's name and ident may be another's, and a record's arguments may
+    change once it is printed.
+    """
     handler = caplog.handler
-    emitted: list[tuple[threading.Thread, logging.LogRecord]] = []
+    emitted: list[tuple[threading.Thread, logging.LogRecord, str]] = []
     emit = handler.emit
 
     def note(record: logging.LogRecord) -> None:
-        emitted.append((threading.current_thread(), record))
+        emitted.append((threading.current_thread(), record, handler.format(record)))
         emit(record)
 
-    monkeypatch.setattr(handler, "emit", note)
-    monkeypatch.setattr(handler, "emitted", emitted, raising=False)
+    monkeypatch.setitem(vars(handler), "emit", note)
+    monkeypatch.setitem(vars(handler), "emitted", emitted)
 
 
-def _records(
-    caplog: Any, rounds: _Rounds | None = None, *, any_logger: bool = False
-) -> list[logging.LogRecord]:
+def _logged(caplog: Any, rounds: _Rounds | None = None) -> list[tuple[logging.LogRecord, str]]:
     """What this thread has logged in this phase, and the probe ``rounds`` on theirs."""
     ours = [threading.current_thread(), *(rounds.threads if rounds else ())]
     kept = {id(record) for record in caplog.records}
     return [
-        record
-        for thread, record in caplog.handler.emitted
-        if thread in ours and id(record) in kept and (any_logger or record.name == LOGGER)
+        (record, printed)
+        for thread, record, printed in caplog.handler.emitted
+        if thread in ours and id(record) in kept
     ]
+
+
+def _records(caplog: Any, rounds: _Rounds | None = None) -> list[logging.LogRecord]:
+    return [record for record, _ in _logged(caplog, rounds) if record.name == LOGGER]
 
 
 def _messages(caplog: Any, rounds: _Rounds | None = None) -> list[str]:
@@ -253,8 +259,8 @@ def _messages(caplog: Any, rounds: _Rounds | None = None) -> list[str]:
 
 
 def _text(caplog: Any) -> str:
-    """All that this thread's records print, from any logger, an exception's text with them."""
-    return "\n".join(caplog.handler.format(record) for record in _records(caplog, any_logger=True))
+    """All that this thread printed through any logger, an exception's text with it."""
+    return "\n".join(printed for _, printed in _logged(caplog))
 
 
 def _fail(call: Any, times: int = 1, rig: _Rig | None = None) -> None:
@@ -499,13 +505,16 @@ def test_a_probe_is_waited_for_a_second_past_its_deadline(rig: _Rig, seconds: fl
     assert waits == [("standby", seconds + 1.0), ("active", seconds + 1.0)]
 
 
-def test_a_stream_that_reaches_its_deadline_extends_the_streak(rig: _Rig) -> None:
+@pytest.mark.parametrize("seconds", [None, 0.5])
+def test_a_stream_that_reaches_its_deadline_extends_the_streak(
+    rig: _Rig, seconds: float | None
+) -> None:
     active, standby = rig.channels
     standby.reply = _answers_probe
     pending = _Call(code=None)
     active.reply = lambda method, request: pending if method == STREAMING_SQL else _Call(DEADLINE)
     _fail(rig.channel.unary_unary(EXECUTE_SQL), 2, rig)
-    rig.channel.unary_stream(STREAMING_SQL)(b"request")
+    rig.channel.unary_stream(STREAMING_SQL)(b"request", timeout=seconds)
 
     first = rig.channel._active
     assert len(first.inflight) == 1
