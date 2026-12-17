@@ -422,6 +422,12 @@ func TestAWinnerAcknowledgedPastTheCutoffIsRecorded(t *testing.T) {
 			t.Fatal("refund record was not published")
 		}
 		f.clock.advance(59 * time.Second)
+		synctest.Wait()
+		select {
+		case got := <-answer:
+			t.Fatalf("a refund answered before its record was acknowledged: %+v", got)
+		default:
+		}
 		openHold()
 		synctest.Wait()
 		select {

@@ -230,6 +230,8 @@ func TestATerminalAnsweredFailedSaysWhy(t *testing.T) {
 			return f.door.Refund(ctx, RefundOf{Envelope: sealed, Money: []byte("{}")})
 		})
 
+		// Each publish from here on takes time, within its share.
+		f.records.slow = 100 * time.Millisecond
 		f.owners.terminal = OwnerTerminalAnswer{Status: Failed}
 		failed("an owner's Failed", func() TerminalAnswer { return f.door.Settle(ctx, settle(sealed)) })
 		failed("an owner's Failed to a refund", func() TerminalAnswer {
@@ -257,8 +259,9 @@ func TestATerminalAnsweredFailedSaysWhy(t *testing.T) {
 
 		got := f.door.TakeTally()
 		want := Failures{PublishTimeout: 1, PublishError: 1, Gone: 2, Owner: 3, Append: 1, Disposition: 2}
-		if got.Failed != want || got.Published != 5 || got.PublishedLate != 0 || got.Short != 0 {
-			t.Fatalf("the tally: %+v, want %+v failed and 5 published", got, want)
+		if got.Failed != want || got.Published != 5 || got.PublishedLate != 0 || got.Short != 0 ||
+			got.PublishMax != 100*time.Millisecond {
+			t.Fatalf("the tally: %+v, want %+v failed and 5 published in 100 ms each", got, want)
 		}
 		if got := f.door.TakeTally(); got != (Tally{}) {
 			t.Fatalf("the next tally: %+v", got)

@@ -321,17 +321,27 @@ func TestASlowOwnerAndPeerAreAnsweredWithinTheBudget(t *testing.T) {
 			t.Fatalf("a heartbeat whose owner and peer hold it: %+v", got)
 		}
 		withinBudget(t, "a heartbeat", began, f)
+		both := f.door.cfg.OwnerWait + f.door.cfg.PeerWait
+		waited := func(what string, want time.Duration) {
+			t.Helper()
+			if took := time.Since(began); took != want {
+				t.Fatalf("%s was answered after %v, want %v", what, took, want)
+			}
+		}
+		waited("a heartbeat", both)
 
 		began = time.Now()
 		if got := f.door.Settle(ctx, settle(sealed)); got.Status != Recorded {
 			t.Fatalf("a settle whose owner and peer hold it: %+v", got)
 		}
 		withinBudget(t, "a settle", began, f)
+		waited("a settle", both)
 		began = time.Now()
 		if got := f.door.Refund(ctx, RefundOf{Envelope: sealed, Money: []byte("{}")}); got.Status != Recorded {
 			t.Fatalf("a refund whose owner and peer hold it: %+v", got)
 		}
 		withinBudget(t, "a refund", began, f)
+		waited("a refund", both)
 		if len(f.store.appended) != 2 || f.store.appended[0].Cause != "unreachable" ||
 			f.store.appended[1].Cause != "unreachable" {
 			t.Fatalf("appended %+v", f.store.appended)
@@ -358,6 +368,7 @@ func TestASlowOwnerAndPeerAreAnsweredWithinTheBudget(t *testing.T) {
 			t.Fatalf("a settle whose publish holds: %+v", got)
 		}
 		withinBudget(t, "a settle whose publish holds", began, f)
+		waited("a settle whose publish holds", f.door.cfg.publishMax())
 	})
 }
 
@@ -447,6 +458,10 @@ func TestAnAuthorizeIsAnsweredWithinTheBudget(t *testing.T) {
 			t.Fatalf("an authorize whose owners hold it: %+v", got)
 		}
 		withinBudget(t, "an authorize", began, f)
+		// The first owner's 400 ms, and what the hops' time leaves the second.
+		if took := time.Since(began); took != 500*time.Millisecond || len(f.owners.authorizes) != 2 {
+			t.Fatalf("an authorize asked %d owners, and was answered after %v", len(f.owners.authorizes), took)
+		}
 		if here, _ := f.evidence(); len(here) != 1 {
 			t.Fatalf("owners failed here: %v", here)
 		}
