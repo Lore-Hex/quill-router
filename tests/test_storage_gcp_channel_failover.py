@@ -272,16 +272,17 @@ def _text(caplog: Any) -> str:
     return "\n".join(printed for _, printed in _logged(caplog))
 
 
-def _fail(call: Any, times: int = 1, rig: _Rig | None = None) -> None:
+def _fail(call: Any, times: int = 1, rig: _Rig | None = None, timeout: float = 0.5) -> None:
     for _ in range(times):
         if rig is not None:
             rig.tick(0.5)
         with pytest.raises(grpc.RpcError):
-            call(b"request", timeout=0.5)
+            call(b"request", timeout=timeout)
 
 
+@pytest.mark.parametrize("timeout", [0.5, 0.2])
 def test_fails_over_after_deadlines_in_a_row_when_only_the_standby_answers(
-    rig: _Rig, caplog: Any
+    rig: _Rig, caplog: Any, timeout: float
 ) -> None:
     active, standby = rig.channels
     active.reply = _silent
@@ -293,12 +294,12 @@ def test_fails_over_after_deadlines_in_a_row_when_only_the_standby_answers(
         return _Call(DEADLINE)
 
     with caplog.at_level(logging.INFO, logger=LOGGER):
-        _fail(call, 2, rig)
+        _fail(call, 2, rig, timeout)
         assert len(rig.channels) == 2
         active.reply = lambda method, request: (
             slow_probe(method, request) if method == PROBE.method else _Call(DEADLINE)
         )
-        _fail(call, 1, rig)
+        _fail(call, 1, rig, timeout)
 
     # The multicallable made before the move now reaches the standby: GAPIC
     # keeps its stubs, so the choice is made per call.
@@ -489,27 +490,43 @@ def test_every_kind_of_call_keeps_the_callers_deadline_and_metadata(rig: _Rig, s
 
 
 @pytest.mark.parametrize("seconds", [PROBE_TIMEOUT_SECONDS, 0.5, 30.25])
-def test_a_probe_is_waited_for_a_second_past_its_deadline(rig: _Rig, seconds: float) -> None:
+def test_a_probe_is_waited_for_a_second_past_its_deadline(
+    rig: _Rig, caplog: Any, seconds: float
+) -> None:
     """The deadline ends a probe that nothing answers. A shorter wait would take
     an answer in its last second for silence."""
     waits: list[tuple[str, Any]] = []
 
     class Probe(_Call):
-        def __init__(self, name: str, code: Any) -> None:
-            super().__init__(code)
+        def __init__(self, name: str) -> None:
+            super().__init__(None)
             self.name = name
 
         def result(self, timeout: Any = None) -> Any:
             waits.append((self.name, timeout))
+            if self.name == "standby":
+                self.finish(OK)
+            else:
+                # Its own deadline ends it, a little late, as gRPC's client does.
+                rig.tick(seconds + 0.25)
+                self.finish(DEADLINE)
             return super().result(timeout)
+
+        def details(self) -> str:
+            return "Deadline Exceeded"
 
     rig.channel._probe = dataclasses.replace(PROBE, timeout=seconds)
     active, standby = rig.channels
-    active.reply = lambda method, _request: Probe("active", DEADLINE) if method == PROBE.method else _Call(DEADLINE)
-    standby.reply = lambda _method, _request: Probe("standby", OK)
-    _fail(rig.channel.unary_unary(EXECUTE_SQL), 3, rig)
+    active.reply = lambda method, _request: (
+        Probe("active") if method == PROBE.method else _Call(DEADLINE)
+    )
+    standby.reply = lambda _method, _request: Probe("standby")
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        _fail(rig.channel.unary_unary(EXECUTE_SQL), 3, rig)
 
     assert rig.channel._active.channel is standby
+    (message,) = _messages(caplog)
+    assert f" probe_ms={round((seconds + 0.25) * 1000)} " in message
     assert active.sent[-1] == standby.sent[0] == (PROBE.method, PROBE.request, seconds)
     assert waits == [("standby", seconds + 1.0), ("active", seconds + 1.0)]
 
@@ -994,7 +1011,11 @@ class _Rounds:
             target()
 
         self._started += 1
-        self._spawn(round_)
+        try:
+            self._spawn(round_)
+        except BaseException:
+            self._started -= 1  # no thread to wait for
+            raise
 
     def end(self) -> None:
         """Wait for each round. The call that made it due has started it."""
