@@ -31,8 +31,6 @@
 <p>The model list then shows every text-output model in the catalog; OpenCode skips image, embedding and speech models. The <code>path</code> is read from the host of <code>baseURL</code>, not appended to it, so it stays <code>/v1/models</code>. Each discovered model ID is its catalog ID, so the selector is <code>trustedrouter/</code> followed by that ID{% if opencode_model %}, such as <code>trustedrouter/{{ opencode_model.id }}</code>{% endif %}.</p>
 <h3>OpenCode desktop app</h3>
 <p>The desktop app on macOS reads the same global file, <code>~/.config/opencode/opencode.jsonc</code> or <code>opencode.json</code>. Save the config, quit the app with Cmd+Q, reopen it, and choose a model from the model picker. <code>/connect</code> works in the app too.</p>
-<h3>Text-only models do not run in OpenCode</h3>
-<p>Some routes accept plain text chat only, such as Ontology 2 Neural. OpenCode sends tools with its requests, so these routes answer <code>400 This route supports default text chat only</code>. Choose another model for OpenCode.</p>
 </section>
 <section class="content-section" id="api-key">
 <h2>Set a TrustedRouter API key in OpenCode</h2>
@@ -126,7 +124,6 @@
 <tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Symptom</span>Empty API key</td><td><span class="reference-cell-label" aria-hidden="true">Fix</span>An unset <code>{env:NAME}</code> becomes an empty string. The V2 full form uses <code>env</code> plus a connection instead of substituting <code>settings.apiKey</code>.</td></tr>
 <tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Symptom</span>404 or wrong endpoint</td><td><span class="reference-cell-label" aria-hidden="true">Fix</span>Use <code>{{ api_base_url }}</code> as the base URL; append <code>/chat/completions</code> only for curl.</td></tr>
 <tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Symptom</span>Model missing</td><td><span class="reference-cell-label" aria-hidden="true">Fix</span>On OpenCode 2.6 or later, add the <a href="#all-models">discovery config</a> and restart. On earlier versions, add the exact catalog ID under the provider's <code>models</code> map, then run <code>opencode models</code>.</td></tr>
-<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Symptom</span><code>400 This route supports default text chat only</code></td><td><span class="reference-cell-label" aria-hidden="true">Fix</span>The route accepts plain text chat only and OpenCode sends tools. Choose another model.</td></tr>
 <tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Symptom</span>Hand-migrated 1.x config fails</td><td><span class="reference-cell-label" aria-hidden="true">Fix</span>V2 renames <code>provider/npm/options</code> to <code>providers/package/settings</code>. An AI SDK package needs the <code>aisdk:</code> prefix, such as <code>aisdk:@ai-sdk/openai-compatible</code>; a native OpenCode package does not. See <a href="https://opencode.ai/docs/migrate/">migration notes</a>.</td></tr>
 </tbody></table></div>
 </section>
