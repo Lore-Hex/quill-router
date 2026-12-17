@@ -2801,23 +2801,30 @@ func TestASlowWindowReadPassesWithinItsBudget(t *testing.T) {
 		if WindowReadBudget >= DecideBudget {
 			t.Fatal("the window read's budget must end inside the decide budget")
 		}
-		if took := lateIn(t, f, c, h, WindowReadBudget/2); took != DecideBudget || len(windows.seen()) != 2 {
+		took, rec = lateIn(t, f, c, h, WindowReadBudget/2)
+		if took != DecideBudget {
 			t.Fatalf("a late window read: the pass came %v after the request, want %v", took, DecideBudget)
+		}
+		admits, _, _ = h.admitter.seen()
+		if rec.Code != http.StatusTeapot || len(admits) != 0 || len(windows.seen()) != 2 ||
+			h.edge.DecideCounts().Passed[keywindow.PassUnread] != 2 {
+			t.Fatalf("a late window read: %d, %d admits, passed %v", rec.Code, len(admits), h.edge.DecideCounts().Passed)
 		}
 	})
 }
 
-// lateIn is how long the case's request takes when its boot's read has left
-// only so much of the decide budget.
-func lateIn(t *testing.T, f authorizeFile, c authorizeCase, h *decideEdge, left time.Duration) time.Duration {
+// lateIn is how long the case's request takes, and its answer, when its
+// boot's read has left only so much of the decide budget.
+func lateIn(t *testing.T, f authorizeFile, c authorizeCase, h *decideEdge,
+	left time.Duration) (time.Duration, *httptest.ResponseRecorder) {
 	t.Helper()
 	b := bootsOf(t, f, c)
 	b.slow = DecideBudget - left
 	h.edge.cfg.Boots, h.edge.cfg.BootWait = b, DecideBudget
 	clear(h.edge.boots) // So that it is read again.
 	start := time.Now()
-	h.send(t, c)
-	return time.Since(start)
+	rec := h.send(t, c)
+	return time.Since(start), rec
 }
 
 // TestUnreadWindowChecksAreAlerted: a period whose window reads failed past

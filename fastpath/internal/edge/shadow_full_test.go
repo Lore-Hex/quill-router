@@ -1856,8 +1856,9 @@ func TestRunEndsWhileRequestsAreServed(t *testing.T) {
 		py.respond.Store(&respond)
 		for round := range 100 {
 			// One authorize, not a poll, is held on its way to Python until Run
-			// has returned. One that never comes, or a Run that waits for it,
-			// leaves the bubble with nothing to run, which ends the test.
+			// has returned: one that never comes, or a Run that waits for it or
+			// for anything else, fails at once (Run's polls would keep the
+			// bubble's clock going for ever).
 			reached, release := make(chan struct{}), make(chan struct{})
 			target := int64(round%16 + 1)
 			var seen atomic.Int64
@@ -1889,13 +1890,15 @@ func TestRunEndsWhileRequestsAreServed(t *testing.T) {
 					}
 				}()
 			}
-			<-reached
+			atNoCost(t, "the held authorize", func() { <-reached })
 			cancel()
-			<-ran
+			atNoCost(t, "Run's end", func() { <-ran })
 			close(release)
-			serving.Wait()
-			h.edge.WaitDecideShadow()
-			h.edge.FlushPasses()
+			atNoCost(t, "the requests and their comparisons", func() {
+				serving.Wait()
+				h.edge.WaitDecideShadow()
+				h.edge.FlushPasses()
+			})
 			got := h.edge.DecideShadowCounts()
 			if n := got.Classes[ClassAgreeFull] + int(got.Dropped); n != 40 {
 				t.Fatalf("%d of 40 requests compared or dropped: %+v", n, got)
@@ -2018,23 +2021,21 @@ func TestTheCacheClosesAfterTheLastLookup(t *testing.T) {
 			req.Header = c.header()
 			h.edge.ServeHTTP(httptest.NewRecorder(), req)
 		}()
-		<-answering
+		atNoCost(t, "the authorize's way to Python", func() { <-answering })
 		// The cold key's read is under way (blocked in the store) at the stop.
-		select {
-		case <-reader.started:
-		case <-time.After(time.Minute):
-			t.Fatal("the cold key's read never began")
-		}
+		atNoCost(t, "the cold key's read", func() { <-reader.started })
 		cancel()
 		hangUp()
-		<-run
-		<-served
+		// No step of the stop waits for Python, which still has not answered,
+		// or for the read to time out.
+		atNoCost(t, "Run's end", func() { <-run })
+		atNoCost(t, "the request whose client hung up", func() { <-served })
 		// The service's order: the handlers have returned, then the shadow's
 		// requests are compared, then the cache closes.
-		h.edge.WaitDecideShadow()
-		h.edge.FlushPasses()
+		atNoCost(t, "WaitDecideShadow", h.edge.WaitDecideShadow)
+		atNoCost(t, "FlushPasses", h.edge.FlushPasses)
 		reader.closed.Store(true)
-		cache.Close()
+		atNoCost(t, "the cache's close", cache.Close)
 		if n := lookups.afterward.Load(); n != 0 {
 			t.Fatalf("%d lookups after Close", n)
 		}

@@ -817,7 +817,7 @@ func decideLines(logs *logLines) []string {
 func TestNoProviderChoiceWriterWithoutAnAnswer(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		h, c := baseDecide(t)
-		within(t, time.Minute, "WaitDecide", h.edge.WaitDecide)
+		atNoCost(t, "WaitDecide", h.edge.WaitDecide)
 		if h.edge.decider.choices.started {
 			t.Fatal("a writer started with no answer")
 		}

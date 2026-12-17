@@ -572,8 +572,14 @@ func TestACappedKeyIsNeverAdmittedUnread(t *testing.T) {
 		if WindowReadBudget >= DecideBudget {
 			t.Fatal("the cap read's budget must end inside the decide budget")
 		}
-		if took := lateIn(t, f, c, h, WindowReadBudget/2); took != DecideBudget || len(caps.seen()) != 2 {
+		took, rec = lateIn(t, f, c, h, WindowReadBudget/2)
+		if took != DecideBudget {
 			t.Fatalf("a late cap read: the pass came %v after the request, want %v", took, DecideBudget)
+		}
+		admits, _, _ = h.admitter.seen()
+		if rec.Code != http.StatusTeapot || len(admits) != 0 || len(caps.seen()) != 2 ||
+			h.edge.DecideCounts().Passed[keycap.PassUnread] != 2 {
+			t.Fatalf("a late cap read: %d, %d admits, passed %v", rec.Code, len(admits), h.edge.DecideCounts().Passed)
 		}
 	})
 }
