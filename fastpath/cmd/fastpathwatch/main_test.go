@@ -6,18 +6,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"cloud.google.com/go/spanner"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/service"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
@@ -66,7 +69,69 @@ func (s sources) Pending(context.Context) ([]string, error)                { ret
 func (s sources) Booked(context.Context) (int64, error)                    { return 0, nil }
 
 var flags = []string{"-database", "d", "-project", "p", "-instance", "i", "-subscriptions", "auditor",
-	"-max-cpu", "0.35", "-every", "10ms", "-stop-wait", "5s"}
+	"-max-cpu", "0.35", "-every", "10ms", "-stop-wait", "2m"}
+
+// guard is a real time that no passing test comes near.
+const guard = 2 * time.Minute
+
+// ends is run, which must end by itself, whatever the watch does or does not
+// look at. Past guard the test fails; its loads run only while a file of the
+// test's is there, and so end with it.
+func ends(t *testing.T, ctx context.Context, args []string, out io.Writer, d deps) (code int, err error) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		code, err = run(ctx, args, out, d)
+	}()
+	select {
+	case <-done:
+	case <-time.After(guard):
+		t.Fatal("the command did not end")
+	}
+	return code, err
+}
+
+// stepping is d on a clock that moves by 20 seconds each time it is read: a
+// load that will not stop has its 90 seconds in five readings.
+func stepping(d deps) deps {
+	var readings atomic.Int64
+	began := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	d.clock = func() time.Time { return began.Add(time.Duration(readings.Add(1)) * 20 * time.Second) }
+	return d
+}
+
+// endAtLook is a source that ends the watch as its nth look begins. It answers
+// once the look's own context has ended, which takes a goroutine of its own
+// for a context that is not the standard library's.
+type endAtLook struct {
+	sources
+	n     int
+	end   func()
+	looks atomic.Int32
+}
+
+func (a *endAtLook) SpannerCPU(ctx context.Context) (float64, error) {
+	if int(a.looks.Add(1)) == a.n {
+		a.end()
+		<-ctx.Done()
+	}
+	return a.sources.SpannerCPU(ctx)
+}
+
+// onSight is a source that does a thing at each look that finds file there.
+type onSight struct {
+	sources
+	file string
+	do   func()
+}
+
+func (o onSight) SpannerCPU(ctx context.Context) (float64, error) {
+	if _, err := os.Stat(o.file); err == nil {
+		o.do()
+	}
+	return o.sources.SpannerCPU(ctx)
+}
 
 // stage is a workspace enabled for the fast path with an open lease, and
 // the command's deps on the shared database with src as its readings.
@@ -97,15 +162,30 @@ func stage(t *testing.T, src watch.Sources) (string, store.LeaseRef, deps) {
 	return ws, store.LeaseRef{Workspace: ws, LeaseID: req.LeaseID}, d
 }
 
-// load is a process standing for the load generator, which takes a second
-// to exit once told to stop, as a run ending does, reaped as it exits.
-func load(t *testing.T) (*exec.Cmd, chan struct{}) {
+// load is a process standing for the load generator, ready to be told to
+// stop. Once told, it runs on, as a run ending does, until mayExit is called;
+// it is reaped as it exits.
+func load(t *testing.T) (cmd *exec.Cmd, exited chan struct{}, mayExit func()) {
 	t.Helper()
-	cmd := exec.Command("sh", "-c", `trap 'sleep 1; exit 0' TERM; while :; do sleep 0.1; done`)
+	running := filepath.Join(t.TempDir(), "running")
+	if err := os.WriteFile(running, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd = exec.Command("sh", "-c",
+		`trap 'while [ -e "$0" ]; do sleep 0.05; done; exit 0' TERM; echo; while :; do sleep 0.1; done`, running)
+	ready, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	exited := make(chan struct{})
+	if _, err := io.ReadFull(ready, make([]byte, 1)); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatal(err)
+	}
+	exited = make(chan struct{})
 	go func() {
 		_ = cmd.Wait()
 		close(exited)
@@ -114,7 +194,7 @@ func load(t *testing.T) (*exec.Cmd, chan struct{}) {
 		_ = cmd.Process.Kill()
 		<-exited
 	})
-	return cmd, exited
+	return cmd, exited, func() { _ = os.Remove(running) }
 }
 
 // TestAStagePastACeilingIsStopped: a look past a ceiling stops the load
@@ -122,12 +202,10 @@ func load(t *testing.T) (*exec.Cmd, chan struct{}) {
 // its lease; the command says why and exits 3.
 func TestAStagePastACeilingIsStopped(t *testing.T) {
 	ws, ref, d := stage(t, sources{cpu: 0.5})
-	cmd, exited := load(t)
+	cmd, _, mayExit := load(t)
 	term, alive := d.term, d.alive
 	d.term = func(pid int) error {
-		if !enabled(t, ws) {
-			t.Error("the workspace was turned off before the load generator was told to stop")
-		}
+		stillOn(t, ws, "before the load generator was told to stop")
 		return term(pid)
 	}
 	waited := 0
@@ -135,21 +213,20 @@ func TestAStagePastACeilingIsStopped(t *testing.T) {
 		a := alive(pid)
 		if a {
 			waited++
-			if !enabled(t, ws) {
-				t.Error("the workspace was turned off while the load generator still ran")
+			stillOn(t, ws, "while the load generator still ran")
+			if waited == 2 {
+				mayExit()
 			}
 		}
 		return a
 	}
 	var out bytes.Buffer
-	code, err := run(context.Background(), append(flags, "-workspace", ws, "-stop-pid", fmt.Sprint(cmd.Process.Pid)),
+	code, err := ends(t, context.Background(), append(flags, "-workspace", ws, "-stop-pid", fmt.Sprint(cmd.Process.Pid)),
 		&out, d)
 	if code != stopped || err != nil {
 		t.Fatalf("exit %d, %v", code, err)
 	}
-	select {
-	case <-exited:
-	default:
+	if alive(cmd.Process.Pid) {
 		t.Fatal("the load generator is still running")
 	}
 	var answer map[string]any
@@ -163,8 +240,8 @@ func TestAStagePastACeilingIsStopped(t *testing.T) {
 	if enabled(t, ws) {
 		t.Fatal("the workspace is still enabled after the stop")
 	}
-	if waited == 0 {
-		t.Fatal("the load generator was never waited for as it exited")
+	if waited < 2 {
+		t.Fatalf("the load generator was seen to run %d times as it exited", waited)
 	}
 	s, _ := store.New(shared, service.Defaults().Store)
 	if l, _, err := s.ReadLease(context.Background(), ref); err != nil || !l.Revoked {
@@ -172,35 +249,87 @@ func TestAStagePastACeilingIsStopped(t *testing.T) {
 	}
 }
 
-// enabled says whether the switch enables the workspace.
+// switchedOn says whether the switch enables the workspace.
+func switchedOn(ws string) (bool, error) {
+	s, err := store.New(shared, service.Defaults().Store)
+	if err != nil {
+		return false, err
+	}
+	on, _, err := s.EnabledWorkspaces(context.Background())
+	return on[ws], err
+}
+
+// enabled is switchedOn for the test's own goroutine.
 func enabled(t *testing.T, ws string) bool {
 	t.Helper()
-	s, _ := store.New(shared, service.Defaults().Store)
-	on, _, err := s.EnabledWorkspaces(context.Background())
+	on, err := switchedOn(ws)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return on[ws]
+	return on
 }
 
-// TestAWatchStoppedFirstStopsNothing: a watch whose own context ends before
-// any look is past a ceiling exits 0, the load and the workspace as they were.
-func TestAWatchStoppedFirstStopsNothing(t *testing.T) {
-	ws, _, d := stage(t, sources{cpu: 0.1})
-	cmd, exited := load(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	code, err := run(ctx, append(flags, "-workspace", ws, "-stop-pid", fmt.Sprint(cmd.Process.Pid)), &bytes.Buffer{}, d)
-	if code != 0 || err != nil {
-		t.Fatalf("exit %d, %v", code, err)
+// stillOn is for a hook, which runs on the command's goroutine: the test
+// fails, and goes on, if the workspace is not enabled as the hook is called.
+func stillOn(t *testing.T, ws, when string) {
+	t.Helper()
+	if on, err := switchedOn(ws); err != nil || !on {
+		t.Errorf("%s: the workspace enabled %v, %v", when, on, err)
 	}
+}
+
+// pastDeadline is a context whose deadline has passed once now is closed.
+type pastDeadline struct {
+	context.Context
+	now chan struct{}
+}
+
+func (c pastDeadline) Done() <-chan struct{} { return c.now }
+
+func (c pastDeadline) Err() error {
 	select {
-	case <-exited:
-		t.Fatal("the load generator was stopped")
+	case <-c.now:
+		return context.DeadlineExceeded
 	default:
+		return nil
 	}
-	if !enabled(t, ws) {
-		t.Fatal("the workspace was turned off")
+}
+
+// TestAWatchStoppedFirstStopsNothing: a watch whose own context ends, told to
+// or at its deadline, before any look is past a ceiling exits 0, the load and
+// the workspace as they were.
+func TestAWatchStoppedFirstStopsNothing(t *testing.T) {
+	cancelled, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	late := pastDeadline{context.Background(), make(chan struct{})}
+	for _, c := range []struct {
+		name string
+		ctx  context.Context
+		end  func()
+	}{{"cancelled", cancelled, cancel}, {"past its deadline", late, func() { close(late.now) }}} {
+		t.Run(c.name, func(t *testing.T) {
+			src := &endAtLook{sources: sources{cpu: 0.1}, n: 3, end: c.end}
+			ws, _, d := stage(t, src)
+			term := d.term
+			d.term = func(pid int) error {
+				t.Error("the load generator was told to stop")
+				return term(pid)
+			}
+			cmd, exited, _ := load(t)
+			code, err := ends(t, c.ctx, append(slices.Clone(flags), "-workspace", ws, "-stop-pid", fmt.Sprint(cmd.Process.Pid)),
+				&bytes.Buffer{}, d)
+			if looks := src.looks.Load(); code != 0 || err != nil || looks != 3 {
+				t.Fatalf("exit %d, %v after %d looks", code, err, looks)
+			}
+			select {
+			case <-exited:
+				t.Fatal("the load generator was stopped")
+			default:
+			}
+			if !enabled(t, ws) {
+				t.Fatal("the workspace was turned off")
+			}
+		})
 	}
 }
 
@@ -209,16 +338,52 @@ func TestAWatchStoppedFirstStopsNothing(t *testing.T) {
 // workspace is turned off all the same.
 func TestALoadThatWillNotStopStillLosesItsWorkspace(t *testing.T) {
 	ws, _, d := stage(t, sources{cpu: 0.5})
+	asked := 0
 	d.term = func(int) error { return nil }
-	d.alive = func(int) bool { return true }
+	d.alive = func(int) bool { asked++; return true }
 	var out bytes.Buffer
-	code, err := run(context.Background(), append(flags, "-workspace", ws, "-stop-pid", "4242", "-stop-wait", "300ms"),
-		&out, d)
-	if code != stopped || err != nil || !strings.Contains(out.String(), "still running") {
-		t.Fatalf("exit %d, %v: %s", code, err, out.String())
+	code, err := ends(t, context.Background(), append(flags, "-workspace", ws, "-stop-pid", "4242", "-stop-wait", "90s"),
+		&out, stepping(d))
+	if code != stopped || err != nil || asked != 4 || !strings.Contains(out.String(), "still running 1m30s after") {
+		t.Fatalf("exit %d, %v, looked for %d times: %s", code, err, asked, out.String())
 	}
 	if enabled(t, ws) {
 		t.Fatal("the workspace is still enabled")
+	}
+}
+
+// TestALoadIsLookedForTenTimesASecond: a load told to stop is looked for at
+// once and then every 100 ms, so the wait ends within that of its exit, and at
+// the end of its grace when it does not exit.
+func TestALoadIsLookedForTenTimesASecond(t *testing.T) {
+	for _, c := range []struct {
+		exits, grace, took time.Duration
+		says               string
+	}{
+		{0, 5 * time.Second, 0, "exited"},
+		{250 * time.Millisecond, 5 * time.Second, 300 * time.Millisecond, "exited"},
+		{time.Second, 5 * time.Second, time.Second, "exited"},
+		{time.Hour, 350 * time.Millisecond, 400 * time.Millisecond, "still running 350ms after it was told to stop"},
+	} {
+		bubble.Test(t, func(t *testing.T) {
+			began, told := time.Now(), 0
+			var looks, want []time.Duration
+			for at := time.Duration(0); at <= min(c.took, c.grace); at += 100 * time.Millisecond {
+				want = append(want, at)
+			}
+			d := deps{clock: time.Now, term: func(pid int) error { told = pid; return nil }, alive: func(int) bool {
+				if looks = append(looks, time.Since(began)); len(looks) > len(want) {
+					t.Fatalf("looked for at %v, want %v", looks, want)
+				}
+				return time.Since(began) < c.exits
+			}}
+			says := stopLoad(d, 4242, c.grace)
+			took := time.Since(began)
+			if says != c.says || took != c.took || told != 4242 || !slices.Equal(looks, want) {
+				t.Errorf("a load that exits after %v: %q after %v, looked for at %v; want %q after %v, at %v",
+					c.exits, says, took, looks, c.says, c.took, want)
+			}
+		})
 	}
 }
 
@@ -271,7 +436,7 @@ func TestTheWorkspaceIsTurnedOffThoughTheWatchIsStopping(t *testing.T) {
 		}
 		d.alive = func(int) bool { return false }
 		var out bytes.Buffer
-		code, err := run(ctx, append(slices.Clone(flags), "-workspace", ws, "-stop-pid", "4242"), &out, d)
+		code, err := ends(t, ctx, append(slices.Clone(flags), "-workspace", ws, "-stop-pid", "4242"), &out, d)
 		if code != stopped || err != nil {
 			t.Fatalf("SIGTERM failing %v: exit %d, %v: %s", failTerm, code, err, out.String())
 		}
@@ -303,7 +468,7 @@ func (c cancelling) Booked(ctx context.Context) (int64, error) {
 func TestAWatchStoppedAsItBeginsExitsZero(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	ws, _, d := stage(t, cancelling{sources{cpu: 0.5}, cancel})
-	code, err := run(ctx, append(slices.Clone(flags), "-workspace", ws), &bytes.Buffer{}, d)
+	code, err := ends(t, ctx, append(slices.Clone(flags), "-workspace", ws), &bytes.Buffer{}, d)
 	if code != 0 || err != nil {
 		t.Fatalf("exit %d, %v", code, err)
 	}
@@ -375,9 +540,30 @@ func TestAWatchStoppedAsItOpensExitsZero(t *testing.T) {
 func TestARunStartsTheLoadOnceTheWatchSeesAndEndsWithIt(t *testing.T) {
 	ws, _, d := stage(t, sources{cpu: 0.1})
 	marker := filepath.Join(t.TempDir(), "started")
-	// The load ends on its own: exit 0, the workspace left on.
-	code, err := run(context.Background(), append(flags, "-workspace", ws, "-run", "sh", "-c",
-		"touch "+marker+"; sleep 0.3; exit 0"), &bytes.Buffer{}, d)
+	// Each load that does not end at once runs while this file is there.
+	running := filepath.Join(t.TempDir(), "running")
+	if err := os.WriteFile(running, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The load ends on its own, after looks at it: exit 0, the workspace left on.
+	unwatched := filepath.Join(filepath.Dir(running), "unwatched")
+	if err := os.WriteFile(unwatched, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	calm := d
+	calm.open = func(context.Context, target) (watch.Sources, *store.Store, func(), error) {
+		_, s, closeAll, _ := d.open(context.Background(), target{})
+		var looks atomic.Int32 // A look given up on may still be at it as the next begins.
+		return onSight{sources{cpu: 0.1}, marker, func() {
+			if looks.Add(1) == 2 {
+				if err := os.Remove(unwatched); err != nil {
+					t.Error(err)
+				}
+			}
+		}}, s, closeAll, nil
+	}
+	code, err := ends(t, context.Background(), append(flags, "-workspace", ws, "-run", "sh", "-c",
+		"touch "+marker+"; while [ -e "+unwatched+" ]; do sleep 0.05; done; exit 0"), &bytes.Buffer{}, calm)
 	if code != 0 || err != nil {
 		t.Fatalf("a load that ended: exit %d, %v", code, err)
 	}
@@ -388,27 +574,44 @@ func TestARunStartsTheLoadOnceTheWatchSeesAndEndsWithIt(t *testing.T) {
 		t.Fatal("the workspace was turned off by a load that ended")
 	}
 	// The load fails: exit 1, naming it.
-	if code, err := run(context.Background(), append(flags, "-workspace", ws, "-run", "sh", "-c", "exit 7"),
+	if code, err := ends(t, context.Background(), append(flags, "-workspace", ws, "-run", "sh", "-c", "exit 7"),
 		&bytes.Buffer{}, d); code != 1 || err == nil || !strings.Contains(err.Error(), "exit status 7") {
 		t.Fatalf("a load that failed: exit %d, %v", code, err)
 	}
 	// A ceiling passed once the load runs: the load is told to stop, exits,
 	// and the workspace is turned off after it.
-	hot := d
+	// The CPU runs hot once the load says its trap is set. Told to stop, the
+	// load runs on until it has been seen to run twice, and the workspace with
+	// it.
+	ready, held := filepath.Join(t.TempDir(), "ready"), filepath.Join(t.TempDir(), "held")
+	if err := os.WriteFile(held, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hot, seen := d, 0
+	hot.alive = func(pid int) bool {
+		a := d.alive(pid)
+		if a {
+			stillOn(t, ws, "while its load still ran")
+			if seen++; seen == 2 {
+				_ = os.Remove(held)
+			}
+		}
+		return a
+	}
 	hot.open = func(context.Context, target) (watch.Sources, *store.Store, func(), error) {
 		_, s, closeAll, _ := d.open(context.Background(), target{})
-		return &warming{cool: 1}, s, closeAll, nil
+		return &warming{cool: 1, armed: ready}, s, closeAll, nil
 	}
 	var out bytes.Buffer
-	code, err = run(context.Background(), append(flags, "-workspace", ws, "-run", "sh", "-c",
-		"trap 'sleep 0.2; exit 0' TERM; while :; do sleep 0.1; done"), &out, hot)
+	code, err = ends(t, context.Background(), append(flags, "-workspace", ws, "-run", "sh", "-c",
+		"trap 'while [ -e "+held+" ]; do sleep 0.05; done; exit 0' TERM; touch "+ready+"; while [ -e "+running+" ]; do sleep 0.1; done"), &out, hot)
 	if code != stopped || err != nil {
 		t.Fatalf("a load stopped past a ceiling: exit %d, %v %s", code, err, out.String())
 	}
 	var answer map[string]any
 	if err := json.Unmarshal(out.Bytes(), &answer); err != nil || answer["load"] != "exited" ||
-		answer["revoked_leases"] != float64(1) {
-		t.Fatalf("the answer: %v %v", answer, err)
+		answer["revoked_leases"] != float64(1) || seen < 2 {
+		t.Fatalf("the answer: %v %v, its load seen to run %d times", answer, err, seen)
 	}
 	if enabled(t, ws) {
 		t.Fatal("the workspace is still enabled after the stop")
@@ -425,7 +628,7 @@ func TestARunStartsTheLoadOnceTheWatchSeesAndEndsWithIt(t *testing.T) {
 	}
 	none := filepath.Join(t.TempDir(), "none")
 	out.Reset()
-	code, err = run(context.Background(), append(flags, "-workspace", ws, "-run", "sh", "-c", "touch "+none), &out, already)
+	code, err = ends(t, context.Background(), append(flags, "-workspace", ws, "-run", "sh", "-c", "touch "+none), &out, already)
 	if code != stopped || err != nil || strings.Contains(out.String(), `"load"`) {
 		t.Fatalf("a ceiling past before the load: exit %d, %v %s", code, err, out.String())
 	}
@@ -446,7 +649,7 @@ func TestARunStartsTheLoadOnceTheWatchSeesAndEndsWithIt(t *testing.T) {
 		return noCPU{sources{cpu: 0.1}}, s, closeAll, nil
 	}
 	unseen := filepath.Join(t.TempDir(), "unseen")
-	if code, err := run(context.Background(), append(flags, "-workspace", ws, "-run", "sh", "-c", "touch "+unseen),
+	if code, err := ends(t, context.Background(), append(flags, "-workspace", ws, "-run", "sh", "-c", "touch "+unseen),
 		&bytes.Buffer{}, partial); code != 1 || err == nil || !strings.Contains(err.Error(), "could not read") {
 		t.Fatalf("a watch whose first look cannot read the CPU: exit %d, %v", code, err)
 	}
@@ -460,7 +663,7 @@ func TestARunStartsTheLoadOnceTheWatchSeesAndEndsWithIt(t *testing.T) {
 	// the shell set its trap would end it. The command's term hook sees
 	// the load's PID, and the workspace still on as it is told to stop.
 	armed := filepath.Join(t.TempDir(), "armed")
-	stubborn := "trap '' TERM; touch " + armed + "; while :; do sleep 0.1; done"
+	stubborn := "trap '' TERM; touch " + armed + "; while [ -e " + running + " ]; do sleep 0.1; done"
 	// The command's term and kill hooks see the load's PID and, at each,
 	// the workspace still enabled: the turn-off comes after the load is
 	// gone, which gone confirms once the command returns.
@@ -469,16 +672,12 @@ func TestARunStartsTheLoadOnceTheWatchSeesAndEndsWithIt(t *testing.T) {
 		o := base
 		o.term = func(pid int) error {
 			told = pid
-			if !enabled(t, ws) {
-				t.Error("the workspace was turned off before the load was told to stop")
-			}
+			stillOn(t, ws, "before the load was told to stop")
 			return base.term(pid)
 		}
 		o.kill = func(pid int) error {
 			killed = pid
-			if !enabled(t, ws) {
-				t.Error("the workspace was turned off before the load that would not stop was killed")
-			}
+			stillOn(t, ws, "before the load that would not stop was killed")
 			if syscall.Kill(pid, 0) != nil {
 				t.Error("the load was already gone as it was killed")
 			}
@@ -495,14 +694,15 @@ func TestARunStartsTheLoadOnceTheWatchSeesAndEndsWithIt(t *testing.T) {
 			t.Fatalf("%s: the load %d is still there once the command returned: %v", what, told, err)
 		}
 	}
+	hot.alive = d.alive
 	hot.open = func(context.Context, target) (watch.Sources, *store.Store, func(), error) {
 		_, s, closeAll, _ := d.open(context.Background(), target{})
 		return &warming{cool: 1, armed: armed}, s, closeAll, nil
 	}
 	out.Reset()
-	code, err = run(context.Background(), append(slices.Clone(flags), "-workspace", ws, "-stop-wait", "300ms", "-run",
-		"sh", "-c", stubborn), &out, observing(hot))
-	if code != stopped || err != nil || !strings.Contains(out.String(), "killed") {
+	code, err = ends(t, context.Background(), append(slices.Clone(flags), "-workspace", ws, "-stop-wait", "90s", "-run",
+		"sh", "-c", stubborn), &out, stepping(observing(hot)))
+	if code != stopped || err != nil || !strings.Contains(out.String(), "still running 1m30s after it was told to stop; killed") {
 		t.Fatalf("a load that will not stop: exit %d, %v %s", code, err, out.String())
 	}
 	gone("a load that will not stop")
@@ -512,19 +712,16 @@ func TestARunStartsTheLoadOnceTheWatchSeesAndEndsWithIt(t *testing.T) {
 	_ = os.Remove(armed)
 	told, killed = 0, 0
 	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		for {
-			if _, err := os.Stat(armed); err == nil {
-				break
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
-		cancel()
-	}()
+	defer cancel()
+	ending := d
+	ending.open = func(context.Context, target) (watch.Sources, *store.Store, func(), error) {
+		_, s, closeAll, _ := d.open(context.Background(), target{})
+		return onSight{sources{cpu: 0.1}, armed, cancel}, s, closeAll, nil
+	}
 	out.Reset()
-	code, err = run(ctx, append(slices.Clone(flags), "-workspace", ws, "-stop-wait", "300ms", "-run", "sh", "-c",
-		stubborn), &out, observing(d))
-	if code != 0 || err != nil || !strings.Contains(out.String(), "killed") {
+	code, err = ends(t, ctx, append(slices.Clone(flags), "-workspace", ws, "-stop-wait", "90s", "-run", "sh", "-c",
+		stubborn), &out, stepping(observing(ending)))
+	if code != 0 || err != nil || !strings.Contains(out.String(), "still running 1m30s after it was told to stop; killed") {
 		t.Fatalf("a watch stopped first over a load that will not stop: exit %d, %v %s", code, err, out.String())
 	}
 	gone("a watch stopped first")
@@ -547,7 +744,7 @@ func TestARunStartsTheLoadOnceTheWatchSeesAndEndsWithIt(t *testing.T) {
 			return c.src, s, closeAll, nil
 		}
 		unseenOnce := filepath.Join(t.TempDir(), "unseen-once")
-		if code, err := run(context.Background(), append(slices.Clone(flags), "-workspace", ws, "-misses", "1", "-run",
+		if code, err := ends(t, context.Background(), append(slices.Clone(flags), "-workspace", ws, "-misses", "1", "-run",
 			"sh", "-c", "touch "+unseenOnce), &out, blindish); code != 1 || err == nil || !strings.Contains(err.Error(), "could not read") {
 			t.Fatalf("one miss allowed, %s: exit %d, %v", c.what, code, err)
 		}
@@ -564,7 +761,7 @@ func TestARunStartsTheLoadOnceTheWatchSeesAndEndsWithIt(t *testing.T) {
 		return nil, nil, nil, errors.New("no Monitoring")
 	}
 	never := filepath.Join(t.TempDir(), "never")
-	if code, err := run(context.Background(), append(flags, "-workspace", ws, "-run", "sh", "-c", "touch "+never),
+	if code, err := ends(t, context.Background(), append(flags, "-workspace", ws, "-run", "sh", "-c", "touch "+never),
 		&bytes.Buffer{}, blind); code != 1 || err == nil {
 		t.Fatalf("a watch that cannot open: exit %d, %v", code, err)
 	}
