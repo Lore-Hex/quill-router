@@ -121,16 +121,17 @@ func TestTheElapsedClockIsTheRecorders(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		const first, second = 7_250_123 * time.Nanosecond, 20_500_789 * time.Nanosecond
+		time.Sleep(first)
 		r.Record("first", nil, Facts{})
-		const want = 20_500_789 * time.Nanosecond
-		time.Sleep(want)
+		time.Sleep(second - first)
 		r.Record("second", nil, Facts{})
 		events, err := Read(bytes.NewReader(buf.Bytes()))
 		if err != nil || len(events) != 2 {
 			t.Fatalf("%d events, %v", len(events), err)
 		}
-		if events[0].Mono != 0 || events[1].Mono != want.Nanoseconds() {
-			t.Fatalf("the clocks %d and %d, want 0 and %d", events[0].Mono, events[1].Mono, want.Nanoseconds())
+		if events[0].Mono != first.Nanoseconds() || events[1].Mono != second.Nanoseconds() {
+			t.Fatalf("the clocks %d and %d, want %d and %d", events[0].Mono, events[1].Mono, first.Nanoseconds(), second.Nanoseconds())
 		}
 	})
 }

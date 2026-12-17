@@ -628,12 +628,11 @@ func TestAWatcherKeepsItsLastView(t *testing.T) {
 // well before the read's own deadline, an interval, and returns with it,
 // whether that is at once or an hour later.
 func TestStopCancelsAReadUnderWay(t *testing.T) {
-	for name, held := range map[string]time.Duration{"at once": 0, "an hour later": time.Hour} {
-		t.Run(name, func(t *testing.T) { stopCancelsAReadUnderWay(t, held) })
-	}
+	t.Run("at once", func(t *testing.T) { stopCancelsAReadUnderWay(t, time.Hour, 0) })
+	t.Run("an hour later", func(t *testing.T) { stopCancelsAReadUnderWay(t, time.Second, time.Hour) })
 }
 
-func stopCancelsAReadUnderWay(t *testing.T, held time.Duration) {
+func stopCancelsAReadUnderWay(t *testing.T, interval, held time.Duration) {
 	bubble.Test(t, func(t *testing.T) {
 		f := newFake()
 		ctx := context.Background()
@@ -641,7 +640,7 @@ func stopCancelsAReadUnderWay(t *testing.T, held time.Duration) {
 		ticks := make(chan time.Time)
 		watched := make(chan *Watcher, 1)
 		go func() {
-			w, err := watch(ctx, g, time.Hour, ticks)
+			w, err := watch(ctx, g, interval, ticks)
 			if err != nil {
 				t.Error(err)
 			}

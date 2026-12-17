@@ -568,7 +568,7 @@ func TestHeartbeatsKeepTheirSchedule(t *testing.T) {
 		}
 		// The k-th heartbeat is due k × every after the authorize, each one,
 		// the first too; after each answer, a wait of HeartbeatEvery would send
-		// the third at 3 × every + 2 × answerTakes, 690 ms in.
+		// the third at 3 × every + 2 × answerTakes, 691 ms in.
 		for k, at := range gw.at["heartbeat"] {
 			due := time.Duration(k+1) * every
 			if since := at.Sub(gw.at["authorize"][0]); since != due {
