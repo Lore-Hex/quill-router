@@ -14,6 +14,11 @@ from scripts.deploy import coordinate_secondaries as coordinator
 from scripts.deploy.coordinate_secondaries import REGIONS, coordinate
 
 HANG_GUARD_SECONDS = 120.0
+POLL = .005
+# The clock the coordinator reads moves on by each sleep it asks for. Its limit
+# is far more than the sleeps of a slow run add up to, so only a test's own
+# step (install_clock) gets there.
+LIMIT = 1000.0
 
 
 @pytest.fixture
@@ -115,8 +120,10 @@ def install_clock(monkeypatch: pytest.MonkeyPatch, on_sleep) -> list[float]:
 
     def fake_sleep(seconds: float) -> None:
         assert time.monotonic() < real_deadline, "timed out waiting for coordinator step"
-        on_sleep(now, seconds)
-        time.sleep(.005)
+        assert seconds == POLL, "the coordinator looks again after one poll interval"
+        now[0] += seconds
+        on_sleep(now)
+        time.sleep(POLL)
 
     monkeypatch.setattr(
         coordinator, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=fake_sleep),
@@ -129,7 +136,7 @@ def events(tmp_path: Path) -> list[list[str]]:
 
 
 def test_ramps_are_serial_but_full_drains_overlap(worker: Path, tmp_path: Path) -> None:
-    assert coordinate(worker, tmp_path, poll_seconds=.005) == 0
+    assert coordinate(worker, tmp_path, poll_seconds=POLL) == 0
     log = events(tmp_path)
     regions = list(REGIONS)
     for first, second in zip(regions, regions[1:], strict=False):
@@ -141,13 +148,13 @@ def test_ramps_are_serial_but_full_drains_overlap(worker: Path, tmp_path: Path) 
 
 def test_failure_before_handoff_stops_other_regions(worker: Path, tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("FAIL_EARLY", "europe-west4")
-    assert coordinate(worker, tmp_path, poll_seconds=.005) == 1
+    assert coordinate(worker, tmp_path, poll_seconds=POLL) == 1
     assert events(tmp_path) == [["europe-west4", "ramp"]]
 
 
 def test_late_failure_stops_admission_and_joins_retention(worker: Path, tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("FAIL_LATE", "europe-west4")
-    assert coordinate(worker, tmp_path, poll_seconds=.005) == 1
+    assert coordinate(worker, tmp_path, poll_seconds=POLL) == 1
     log = events(tmp_path)
     assert ["us-east4", "retained"] in log
     assert ["southamerica-east1", "ramp"] not in log
@@ -155,7 +162,7 @@ def test_late_failure_stops_admission_and_joins_retention(worker: Path, tmp_path
 
 def test_no_handoff_falls_back_to_serial_completion(worker: Path, tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("NO_HANDOFF", "1")
-    assert coordinate(worker, tmp_path, poll_seconds=.005) == 0
+    assert coordinate(worker, tmp_path, poll_seconds=POLL) == 0
     log = events(tmp_path)
     assert log.index(["europe-west4", "retained"]) < log.index(["us-east4", "ramp"])
 
@@ -163,22 +170,34 @@ def test_no_handoff_falls_back_to_serial_completion(worker: Path, tmp_path: Path
 def test_wrong_operation_cannot_admit_next_region(worker: Path, tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("HANDOFF_OPERATION", "old-operation")
     with pytest.raises(ValueError, match="invalid retention handoff"):
-        coordinate(worker, tmp_path, poll_seconds=.005)
+        coordinate(worker, tmp_path, poll_seconds=POLL)
     assert ["us-east4", "ramp"] not in events(tmp_path)
 
 
 def test_timeout_reaps_workers_without_starting_another(worker: Path, tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("HANG", "1")
     children = record_children(monkeypatch)
+    phase = [0]
 
-    def advance(now: list[float], _seconds: float) -> None:
-        if now[0] == 0.0 and (tmp_path / "europe-west4.started").exists():
-            now[0] = 2.0
+    def advance(now: list[float]) -> None:
+        assert len(children) == 1 and not (tmp_path / "us-east4.started").exists()
+        if phase[0] == 0 and (tmp_path / "europe-west4.started").exists():
+            phase[0] = 1
+            now[0] = LIMIT / 2
+        elif phase[0] == 1:
+            # Looked at once more halfway: still the one worker, and alive.
+            assert children[0].poll() is None
+            phase[0] = 2
+            now[0] = LIMIT - 1
+        elif phase[0] == 2:
+            assert children[0].poll() is None
+            phase[0] = 3
+            now[0] = LIMIT + 1
 
     now = install_clock(monkeypatch, advance)
     with pytest.raises(TimeoutError, match="retaining reservation"):
-        coordinate(worker, tmp_path, poll_seconds=.005, timeout=1)
-    assert now[0] == 2.0
+        coordinate(worker, tmp_path, poll_seconds=POLL, timeout=LIMIT)
+    assert phase[0] == 3 and now[0] == LIMIT + 1
     assert len(children) == 1 and children[0].poll() is not None
     assert not (tmp_path / "europe-west4.slept").exists()
     assert events(tmp_path) == [["europe-west4", "ramp"]]
@@ -186,7 +205,7 @@ def test_timeout_reaps_workers_without_starting_another(worker: Path, tmp_path: 
 
 def test_ramps_start_together_by_default(worker: Path, tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("BARRIER", "1")
-    assert coordinate(worker, tmp_path, poll_seconds=.005, serial=False) == 0
+    assert coordinate(worker, tmp_path, poll_seconds=POLL, serial=False) == 0
     log = events(tmp_path)
     regions = list(REGIONS)
     last_ramp = max(log.index([region, "ramp"]) for region in regions)
@@ -199,18 +218,23 @@ def test_serial_ramps_never_overlap_a_sibling_ramp(worker: Path, tmp_path: Path,
     # The barrier needs every ramp begun before any canary: serial cannot.
     monkeypatch.setenv("BARRIER", "1")
     children = record_children(monkeypatch)
-    aborted = [False]
+    waited, aborted = [0], [False]
 
-    def stop_barrier(_now: list[float], _seconds: float) -> None:
+    def stop_barrier(now: list[float]) -> None:
         if not aborted[0] and (tmp_path / "europe-west4.started").exists():
             assert len(children) == 1
             assert not (tmp_path / "us-east4.started").exists()
+            if waited[0] < 4:
+                # The first ramp goes on for minutes, short of the limit.
+                waited[0] += 1
+                now[0] += LIMIT / 5
+                return
             aborted[0] = True
             (tmp_path / "barrier_abort").touch()
 
     install_clock(monkeypatch, stop_barrier)
     try:
-        assert coordinate(worker, tmp_path, poll_seconds=.005) == 1
+        assert coordinate(worker, tmp_path, poll_seconds=POLL, timeout=LIMIT) == 1
     finally:
         (tmp_path / "barrier_abort").touch()
     assert aborted[0]
@@ -224,7 +248,7 @@ def test_together_a_failure_rolls_back_in_flight_siblings(worker: Path, tmp_path
     children = record_children(monkeypatch)
     released = [False]
 
-    def release_rollback(_now: list[float], _seconds: float) -> None:
+    def release_rollback(_now: list[float]) -> None:
         if (not released[0]
                 and (tmp_path / "europe-west4.rolling_back").exists()
                 and (tmp_path / "us-east4.rolling_back").exists()):
@@ -234,7 +258,7 @@ def test_together_a_failure_rolls_back_in_flight_siblings(worker: Path, tmp_path
 
     install_clock(monkeypatch, release_rollback)
     try:
-        assert coordinate(worker, tmp_path, poll_seconds=.005, serial=False) == 1
+        assert coordinate(worker, tmp_path, poll_seconds=POLL, serial=False) == 1
     finally:
         (tmp_path / "allow_rollback").touch()
     assert released[0]
@@ -251,7 +275,7 @@ def test_together_a_wrong_operation_handoff_fails_like_a_worker(worker: Path, tm
     children = record_children(monkeypatch)
     released = [False]
 
-    def release_rollback(_now: list[float], _seconds: float) -> None:
+    def release_rollback(_now: list[float]) -> None:
         if (not released[0]
                 and (tmp_path / "us-east4.rolling_back").exists()
                 and (tmp_path / "southamerica-east1.rolling_back").exists()):
@@ -261,7 +285,7 @@ def test_together_a_wrong_operation_handoff_fails_like_a_worker(worker: Path, tm
 
     install_clock(monkeypatch, release_rollback)
     try:
-        assert coordinate(worker, tmp_path, poll_seconds=.005, serial=False) == 1
+        assert coordinate(worker, tmp_path, poll_seconds=POLL, serial=False) == 1
     finally:
         (tmp_path / "allow_rollback").touch()
     assert released[0]
@@ -278,27 +302,28 @@ def test_together_a_timeout_lets_siblings_roll_back_before_the_kill(worker: Path
     children = record_children(monkeypatch)
     phase = [0]
 
-    def step(now: list[float], _seconds: float) -> None:
+    def step(now: list[float]) -> None:
         if phase[0] == 0 and all((tmp_path / f"{region}.started").exists() for region in REGIONS):
             phase[0] = 1
-            now[0] = 2.0
+            now[0] = LIMIT + 1
         elif (phase[0] == 1
               and (tmp_path / "abort").exists()
               and (tmp_path / "us-east4.rolling_back").exists()
               and (tmp_path / "southamerica-east1.rolling_back").exists()):
             assert children[1].poll() is None and children[2].poll() is None
             phase[0] = 2
-            now[0] = 3.0
+            now[0] += LIMIT
             (tmp_path / "allow_rollback").touch()
         elif phase[0] == 2 and children[1].poll() is not None and children[2].poll() is not None:
             assert children[0].poll() is None
+            # The hung one is still given the rest of the grace.
             phase[0] = 3
-            now[0] = 4.0
+            now[0] += LIMIT
 
     install_clock(monkeypatch, step)
     try:
         with pytest.raises(TimeoutError, match="retaining reservation"):
-            coordinate(worker, tmp_path, poll_seconds=.005, timeout=1, serial=False, abort_grace=2)
+            coordinate(worker, tmp_path, poll_seconds=POLL, timeout=LIMIT, serial=False, abort_grace=2 * LIMIT)
     finally:
         (tmp_path / "allow_rollback").touch()
     # The hung worker is killed once the grace ends, not when its sleep does.
@@ -315,10 +340,10 @@ def test_together_a_cancellation_during_the_grace_still_kills(worker: Path, tmp_
     children = record_children(monkeypatch)
     phase = [0]
 
-    def step(now: list[float], _seconds: float) -> None:
+    def step(now: list[float]) -> None:
         if phase[0] == 0 and all((tmp_path / f"{region}.started").exists() for region in REGIONS):
             phase[0] = 1
-            now[0] = 2.0
+            now[0] = LIMIT + 1
         elif phase[0] == 1 and (tmp_path / "abort").exists():
             phase[0] = 2
             os.kill(os.getpid(), signal.SIGINT)
@@ -331,10 +356,10 @@ def test_together_a_cancellation_during_the_grace_still_kills(worker: Path, tmp_
     previous = signal.signal(signal.SIGINT, interrupted)
     try:
         with pytest.raises(coordinator.RolloutInterrupted):
-            coordinate(worker, tmp_path, poll_seconds=.005, timeout=1, serial=False, abort_grace=30)
+            coordinate(worker, tmp_path, poll_seconds=POLL, timeout=LIMIT, serial=False, abort_grace=LIMIT)
     finally:
         signal.signal(signal.SIGINT, previous)
-    assert phase[0] == 2 and now[0] == 2.0
+    assert phase[0] == 2 and LIMIT < now[0] < 2 * LIMIT
     assert len(children) == 3 and all(child.poll() is not None for child in children)
     assert not any((tmp_path / f"{region}.slept").exists() for region in REGIONS)
 
@@ -358,16 +383,16 @@ def test_a_cancellation_inside_poll_is_not_swallowed(worker: Path, tmp_path: Pat
             raise coordinator.RolloutInterrupted("signal inside waitpid")
         return real_waitpid(pid, options)
 
-    def expire_if_swallowed(now: list[float], _seconds: float) -> None:
+    def expire_if_swallowed(now: list[float]) -> None:
         if raised[0]:
-            now[0] += 100.0
+            now[0] += 2 * LIMIT
 
     defaults["_waitpid"] = waitpid
     monkeypatch.setattr(poll, "__defaults__", tuple(defaults.values()))
     now = install_clock(monkeypatch, expire_if_swallowed)
     with pytest.raises(coordinator.RolloutInterrupted):
-        coordinate(worker, tmp_path, poll_seconds=.005, timeout=30, serial=False, abort_grace=30)
-    assert raised[0] and now[0] == 0.0
+        coordinate(worker, tmp_path, poll_seconds=POLL, timeout=LIMIT, serial=False, abort_grace=LIMIT)
+    assert raised[0] and now[0] < LIMIT
     assert len(children) == 3 and all(child.poll() is not None for child in children)
     assert not any((tmp_path / f"{region}.slept").exists() for region in REGIONS)
     assert not issubclass(coordinator.RolloutInterrupted, OSError)
@@ -375,7 +400,7 @@ def test_a_cancellation_inside_poll_is_not_swallowed(worker: Path, tmp_path: Pat
 
 def test_together_held_regions_finish_without_a_handoff(worker: Path, tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("NO_HANDOFF", "1")
-    assert coordinate(worker, tmp_path, poll_seconds=.005, serial=False) == 0
+    assert coordinate(worker, tmp_path, poll_seconds=POLL, serial=False) == 0
     assert sorted(region for region, name in events(tmp_path) if name == "billing") == sorted(REGIONS)
 
 

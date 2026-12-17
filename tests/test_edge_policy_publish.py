@@ -1432,27 +1432,24 @@ def test_the_real_resolver_refreshes_and_its_failure_is_a_503(key) -> None:
     assert body["accepted_image_digests"] == [DIGEST_C] and len(fetches) == 1
 
 
-def _joins_of_workers(publisher: Any) -> list[float | None]:
-    """Each wait for one of the publisher's background workers to end."""
+def _joins_of_workers(monkeypatch: pytest.MonkeyPatch) -> list[float | None]:
+    """Each wait for one of the publisher's background workers to end, from
+    the moment its thread exists."""
+    import threading
+
     joins: list[float | None] = []
-    spawn = publisher._spawn
+    join = threading.Thread.join
 
-    def spawned(target: Any) -> Any:
-        worker = spawn(target)
-        join = worker.join
-
-        def recorded(timeout: float | None = None) -> None:
+    def recorded(thread: threading.Thread, timeout: float | None = None) -> None:
+        if thread.name == "edge-policy-sign":
             joins.append(timeout)
-            join(timeout)
+        join(thread, timeout)
 
-        worker.join = recorded
-        return worker
-
-    publisher._spawn = spawned
+    monkeypatch.setattr(threading.Thread, "join", recorded)
     return joins
 
 
-def test_a_hanging_refresh_never_delays_a_poll_and_runs_once(key) -> None:
+def test_a_hanging_refresh_never_delays_a_poll_and_runs_once(key, monkeypatch) -> None:
     """The refresh and signing run in one background worker: polls neither
     wait on it nor start a second one."""
     import threading
@@ -1467,7 +1464,7 @@ def test_a_hanging_refresh_never_delays_a_poll_and_runs_once(key) -> None:
     clock = Clock(T0)
     publisher = _publisher(settings, clock, resolver, background=True)
     publisher._monotonic = Clock(1_000)
-    joins = _joins_of_workers(publisher)
+    joins = _joins_of_workers(monkeypatch)
     client = TestClient(_app(settings, publisher))
     try:
         # No copy yet: 503 compiling at once, while the worker hangs.
@@ -1528,8 +1525,8 @@ def test_a_hung_worker_is_abandoned_after_its_deadline(key, caplog) -> None:
     hang = {"on": True}
 
     def maybe_hang() -> None:
-        entered.set()
         if hang["on"]:
+            entered.set()
             release.wait(120)
 
     resolver.on_refresh = maybe_hang
@@ -1628,7 +1625,9 @@ def test_resolver_refreshes_are_serialized_with_kicks_worker(key) -> None:
             publisher_refresh.join(120)
     assert not publisher_refresh.is_alive()
     assert state["calls"] == 2 and state["peak"] == 1
-    # Positive control: the unserialized refresh() would overlap.
+    # Positive control: the unserialized refresh() would overlap. The second
+    # refresh above left its permit; these two count from none.
+    entered = threading.Semaphore(0)
     gate.clear()
     state.update(active=0, peak=0, calls=0)
     overlapping = [threading.Thread(target=resolver.refresh) for _ in range(2)]
@@ -1839,9 +1838,6 @@ def test_a_release_host_that_never_finishes_keeps_the_last_verified_set_and_sign
     publisher = build_publisher(settings, clock=clock, resolver=lambda: resolver,
                                 typed_store=lambda: None, spawn=_inline)
     try:
-        first = publisher.current()
-        digests = json.loads(first.body)["accepted_image_digests"]
-        assert digests == sorted(resolver.accepted_image_digests()) and digests
         # Advance the resolver's fetch clock past its deadline once the first
         # header drip chunk arrives, so the refresh fails without relying on
         # real elapsed time.
@@ -1860,6 +1856,9 @@ def test_a_release_host_that_never_finishes_keeps_the_last_verified_set_and_sign
             return chunk
 
         monkeypatch.setattr(stage_d_policy._DeadlineStream, "read", read_and_advance)
+        first = publisher.current()
+        digests = json.loads(first.body)["accepted_image_digests"]
+        assert digests == sorted(resolver.accepted_image_digests()) and digests
         host.mode = "header-drip"
         host.document = _stage_d_document(1201)
         clock.now = first.refresh_at
@@ -2452,7 +2451,7 @@ async def test_real_lifespan_completes_while_startup_facts_are_blocked(key, monk
         settings, clock=Clock(T0), monotonic=Clock(1_000), typed_store=lambda: None,
     )
     live_facts = publisher._facts
-    joins = _joins_of_workers(publisher)
+    joins = _joins_of_workers(monkeypatch)
 
     def blocked_facts() -> dict[str, Any]:
         loop.call_soon_threadsafe(entered.set)
@@ -2480,6 +2479,22 @@ async def test_real_lifespan_completes_while_startup_facts_are_blocked(key, monk
     task = asyncio.create_task(app(
         {"type": "lifespan", "asgi": {"version": "3.0"}, "state": {}}, receive, send,
     ))
+    # The waits with a limit that startup makes: on the loop, or blocking it.
+    waits: list[float] = []
+    call_at, wait, here = loop.call_at, threading.Condition.wait, threading.get_ident()
+
+    def scheduled(when: float, *args: Any, **kwargs: Any) -> Any:
+        if asyncio.current_task() is task and not messages:
+            waits.append(when - loop.time())
+        return call_at(when, *args, **kwargs)
+
+    def waited(condition: threading.Condition, timeout: float | None = None) -> bool:
+        if timeout is not None and threading.get_ident() == here and not messages:
+            waits.append(timeout)
+        return wait(condition, timeout)
+
+    monkeypatch.setattr(loop, "call_at", scheduled)
+    monkeypatch.setattr(threading.Condition, "wait", waited)
 
     async def startup_and_worker_started() -> None:
         await ready.wait()
@@ -2495,7 +2510,7 @@ async def test_real_lifespan_completes_while_startup_facts_are_blocked(key, monk
         with pytest.raises(PolicyUnavailable, match="compiling"):
             publisher.current()
         assert publisher.attempts == 1
-        assert joins == []
+        assert joins == [] and waits == []
     finally:
         release.set()
         shutdown.set()

@@ -102,13 +102,10 @@ def _gate_settings(**overrides: Any) -> Settings:
         "environment": "test", "service_surface": "internal",
         "workspace_billing_gate_width": 1,
         # The longest bound the setting allows. Each wait is also held to a
-        # quarter of the Spanner budget its caller has left (about five
-        # seconds for a reserve, 1.25 for a one-commit settle), so a runner
-        # that stalls longer than that sends a waiting caller around
-        # whatever this says. To stay independent of runner stalls, a test
-        # widens the budget it waits inside (when every caller must wait
-        # its turn), keeps callers from waiting at all (a full waiter cap),
-        # or accounts for each one that went around.
+        # quarter of the Spanner budget its caller has left (five seconds for
+        # a reserve, 1.25 for a one-commit settle). Both are counted on the
+        # clock the test installs (_install_fake_clock), so a stalled runner
+        # sends no waiting caller around.
         "workspace_billing_gate_wait_ms": 5000,
     }
     options.update(overrides)
@@ -148,6 +145,7 @@ def _install_fake_clock(
     *,
     expire_waits: bool = False,
     on_waiter: Callable[[bool], None] | None = None,
+    on_wait: Callable[[float | None], None] | None = None,
 ) -> tuple[list[float], list[float | None]]:
     now = [1000.0]
     waits: list[float | None] = []
@@ -161,9 +159,12 @@ def _install_fake_clock(
         def wait(self, timeout: float | None = None) -> bool:
             with lock:
                 waits.append(timeout)
+            if on_wait is not None:
+                on_wait(timeout)
+            assert timeout is not None, "a wait for a slot has a limit"
             if self.is_set():
                 return True
-            if expire_waits and timeout is not None:
+            if expire_waits:
                 with lock:
                     target = now[0] + timeout
                     while target - now[0] < timeout:
@@ -195,22 +196,23 @@ def _install_fake_clock(
 class GateCall:
     """One call to ``FifoKeyedGate.acquire``: the wait bound it was given,
     how long it took on the monotonic clock, how it got past, whether it
-    was a ``first`` caller (every kind but a reserve), and whether it was
-    handed a slot token."""
+    was a ``first`` caller (every kind but a reserve), whether it was handed
+    a slot token, and the limit of each wait it made for one."""
 
     bound: float
     elapsed: float
     passed: GatePass
     first: bool
     has_token: bool
+    limits: tuple[float | None, ...] = ()
 
 
 @dataclass
 class RowTraffic:
     """How many of the credit-row transactions are inside the fake at once.
 
-    ``hold_seconds`` is spent between a transaction's statements and its
-    commit, the window in which the real transaction holds its row. Once
+    ``on_hold`` is called between a transaction's statements and its commit,
+    the window in which the real transaction holds its row. Once
     ``watch`` is given the gate, the transactions whose caller holds one of
     its slots are counted apart from those that run without one.
     """
@@ -230,6 +232,8 @@ class RowTraffic:
     # Every call to the gate: the wait bound it was given, how long it took
     # on the monotonic clock, and how it got past.
     passes: list[GateCall] = field(default_factory=list)
+    # The limits of the waits each thread's present call has made.
+    limits: dict[int, list[float | None]] = field(default_factory=dict)
     # A thread's call that got no slot, until its transaction runs.
     pending_around: dict[int, GateCall] = field(default_factory=dict)
     # For each transaction that ran without a slot, its tag and the call its
@@ -247,6 +251,11 @@ class RowTraffic:
             call = self.pending_around.pop(threading.get_ident(), None)
             if call is not None:
                 self.unused_around.append(call)
+
+    def waiting(self, limit: float | None) -> None:
+        """This thread's call to the gate begins a wait of at most ``limit``."""
+        with self.lock:
+            self.limits.setdefault(threading.get_ident(), []).append(limit)
 
     def install(self, patch: pytest.MonkeyPatch) -> None:
         original = FakeSpannerDatabase.run_in_transaction
@@ -313,12 +322,13 @@ class RowTraffic:
             traffic.set_aside()
             began = gate._clock()
             token, passed = acquire(subject, **bounds)
-            call = GateCall(
-                bounds["wait_seconds"], gate._clock() - began, passed,
-                bool(bounds.get("first", False)), token is not None,
-            )
             with traffic.lock:
                 thread = threading.get_ident()
+                call = GateCall(
+                    bounds["wait_seconds"], gate._clock() - began, passed,
+                    bool(bounds.get("first", False)), token is not None,
+                    tuple(traffic.limits.pop(thread, ())),
+                )
                 traffic.passes.append(call)
                 if token is not None:
                     traffic.holding.setdefault(thread, set()).add(token)
@@ -446,6 +456,7 @@ def test_one_workspaces_burst_runs_one_credit_row_transaction_at_a_time_behind_t
         _install_fake_clock(
             patch, fresh_gate, store,
             on_waiter=lambda first: (settle_waited if first else auth_waited).set(),
+            on_wait=traffic.waiting,
         )
         traffic.install(patch)
         traffic.watch(patch, fresh_gate)
@@ -470,6 +481,14 @@ def test_one_workspaces_burst_runs_one_credit_row_transaction_at_a_time_behind_t
         # held the workspace's slot were ever inside the store together.
         assert traffic.peak_behind_gate == 1
         assert all(call.passed.held for call in traffic.passes)
+        # Each had the whole of its own bound to wait, however many were ahead
+        # of it: five seconds for a reserve, and for a settle a quarter of its
+        # budget. One that found the slot free did not wait.
+        assert {(call.first, call.bound) for call in traffic.passes} == {(False, 5.0), (True, 1.25)}
+        assert all(
+            call.limits == ((call.bound,) if call.passed.outcome == WAITED else ())
+            for call in traffic.passes
+        )
         assert not traffic.ungated and not traffic.pending_around and not traffic.unused_around
         assert set(lines) == {(WAITED, "authorize"), (WAITED, "settle_one_commit")}
         assert traffic.redone == 0
@@ -987,10 +1006,43 @@ def test_the_wait_never_exceeds_a_quarter_of_the_budget_the_transaction_has_left
     assert fresh_gate.subjects() == 0
 
 
+def test_a_caller_behind_another_waiter_waits_all_of_its_own_bound(
+    prod_store: tuple[Any, FakeSpannerDatabase, Any],
+    fresh_gate: FifoKeyedGate,
+) -> None:
+    store, _db, _key = prod_store
+    second: list[tuple[int | None, GatePass]] = []
+
+    def join_the_queue(_limit: float | None) -> None:
+        # The first waiter is in the queue and about to wait; the next caller
+        # arrives behind it, and its wait runs out.
+        if not second:
+            second.append((None, GatePass(FREE, held=False)))
+            second[0] = fresh_gate.acquire(WORKSPACE, width=1, max_waiters=8, wait_seconds=0.75)
+
+    with pytest.MonkeyPatch.context() as patch:
+        now, waits = _install_fake_clock(
+            patch, fresh_gate, store, expire_waits=True, on_wait=join_the_queue,
+        )
+        holder, _passed = fresh_gate.acquire(WORKSPACE, width=1, max_waiters=8, wait_seconds=5.0)
+        assert holder is not None
+        began = now[0]
+        token, passed = fresh_gate.acquire(WORKSPACE, width=1, max_waiters=8, wait_seconds=2.0)
+        assert waits == [2.0, 0.75]
+        assert second == [(None, GatePass(
+            TIMEOUT, held=False, wait_seconds=pytest.approx(0.75), queued=1))]
+        assert (token, passed) == (None, GatePass(
+            TIMEOUT, held=False, wait_seconds=pytest.approx(2.75), queued=0))
+        assert now[0] - began == pytest.approx(2.75)
+        assert fresh_gate.total_waiting() == 0
+        fresh_gate.release(WORKSPACE, holder, width=1)
+    assert fresh_gate.subjects() == 0
+
+
 class _SlowStore:
-    """Makes each credit-row transaction take ``work`` seconds and fail on
-    its deadline as a Spanner RPC does, and records the budget it started
-    with. The fake itself is instantaneous and has no deadlines."""
+    """Makes a credit-row transaction that has no budget left fail on its
+    deadline as a Spanner RPC does, and records the budget each one started
+    with. The fake itself has no deadlines."""
 
     def __init__(self, patch: pytest.MonkeyPatch) -> None:
         self.started_with: list[float] = []

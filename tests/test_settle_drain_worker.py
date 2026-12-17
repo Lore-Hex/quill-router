@@ -396,6 +396,7 @@ def test_fast_off_is_idle_healthy_and_logs_once(monkeypatch, caplog):
 def test_worker_runs_publishes_and_shutdown_is_prompt(fake_store, monkeypatch):
     published, loop_waiting = threading.Event(), threading.Event()
     events, woken, loop_threads, monitor_threads, sleeps = [], [], [], [], []
+    joins = []
     original = worker.publish_health
 
     def publish(db):
@@ -420,6 +421,11 @@ def test_worker_runs_publishes_and_shutdown_is_prompt(fake_store, monkeypatch):
             elif self.name == "settle-drain-monitor":
                 monitor_threads.append(self)
 
+        def join(self, timeout=None):
+            # The first event the app makes is the one that stops both threads.
+            joins.append((self.name, events[0].is_set(), timeout))
+            super().join(120)
+
     def make_event():
         event = TrackedEvent()
         events.append(event)
@@ -440,13 +446,18 @@ def test_worker_runs_publishes_and_shutdown_is_prompt(fake_store, monkeypatch):
                 assert before <= read_health(fake_store[1])["observed_at"] <= after
                 assert client.get("/health").status_code == 200
                 assert loop_waiting.wait(120)
+                assert joins == [] and woken.count(True) == 0
+        # Both were told to stop before either was waited for, and that woke
+        # the loop from its poll.
+        assert joins == [("settle-drain-monitor", True, worker.MONITOR_INTERVAL_SECONDS * 2),
+                         ("settle-drain-loop", True, 120.0)]
+        assert len(loop_threads) == 1 and not loop_threads[0].is_alive()
+        assert woken and woken[-1] is True
     finally:
         for event in events:
             event.set()
         for thread in loop_threads + monitor_threads:
-            thread.join(120)
-    assert loop_threads and not loop_threads[0].is_alive()
-    assert woken and woken[-1] is True
+            threading.Thread.join(thread, 120)
     assert sleeps == []  # A stop ends the loop's event waits, not a sleep.
 
 
@@ -474,8 +485,16 @@ def test_a_pass_spends_the_poll_interval(monkeypatch, took, waits):
     assert waited == pytest.approx([waits, waits])
 
 
+class InstantStop(threading.Event):
+    """A stop event whose wait between two passes takes no real time."""
+
+    def wait(self, timeout=None):
+        assert timeout is not None and timeout >= 0
+        return self.is_set()
+
+
 def test_failed_pass_recovers_without_publishing_failure(fake_store, monkeypatch):
-    stop = threading.Event()
+    stop = InstantStop()
     calls = []
     original = worker.drain_pass
     def run(*args, **kwargs):
@@ -566,7 +585,9 @@ def test_stalled_apply_stops_publication_and_bounded_shutdown(fake_store, monkey
             assert entered.wait(120)
             before = read_health(fake_store[1])
             assert before is not None
-            clock[0] = 10.0
+            clock[0] = .09  # The stall bound is .1.
+            assert client.get("/health").status_code == 200
+            clock[0] = .15
             assert read_health(fake_store[1]) == before
             assert client.get("/health").status_code == 503
             cache = AdmissionCache(lambda ws: Admission(0, 2),
@@ -793,10 +814,34 @@ def test_stall_across_multiple_intervals_never_publishes(fake_store, monkeypatch
     next(iter(fake_store[1].settle_outbox.values()))['queue_shard'] = 0
     clock = [0.0]
     entered, release, stop = threading.Event(), threading.Event(), threading.Event()
+    watched = threading.Event()
+    submitted, timed_waits = [], []
     worker.publish_health(fake_store[1])
     before = read_health(fake_store[1])
     publishes = []
     original_publish = worker.publish_health
+
+    class Pool(worker.ThreadPoolExecutor):
+        def submit(self, *args, **kwargs):
+            future = super().submit(*args, **kwargs)
+            submitted.append(future)
+            return future
+
+    original_wait = threading.Condition.wait
+
+    def wait(condition, timeout=None):
+        """The loop's waits, of any kind, once it has handed the row to a slot.
+        One with a limit runs into it at once, in the clock's time: the loop
+        looks up as often as it ever would while the apply is held. After
+        twelve of them, or in a wait with no limit, the test may look."""
+        if threading.current_thread() is not thread or not submitted or release.is_set():
+            return original_wait(condition, timeout)
+        if timeout is None or len(timed_waits) >= 12:
+            watched.set()
+            return original_wait(condition, 120)
+        timed_waits.append(timeout)
+        clock[0] += timeout
+        return False
 
     def spy_publish(db):
         publishes.append(clock[0])
@@ -814,15 +859,19 @@ def test_stall_across_multiple_intervals_never_publishes(fake_store, monkeypatch
                  settle_outbox_poll_interval_seconds=.01, settle_outbox_worker_concurrency=1)
     cadence = worker.WorkerCadence(progress_at=0.0)
     thread = threading.Thread(target=worker.run_worker, args=(cfg, stop), kwargs={'cadence': cadence})
+    monkeypatch.setattr(worker, 'ThreadPoolExecutor', Pool)
+    monkeypatch.setattr(threading.Condition, 'wait', wait)
     thread.start()
     try:
         assert entered.wait(120)
+        assert watched.wait(120)
         # Six publication intervals, while a real claimed row remains in apply.
+        since = clock[0]
         for step in range(1, 7):
-            clock[0] = step * .03
+            clock[0] = since + step * .03
             assert read_health(fake_store[1]) == before
         assert publishes == []
-        assert cadence.stall_age() == pytest.approx(.18)
+        assert cadence.stall_age() == pytest.approx(since + .18)
     finally:
         stop.set()
         release.set()
@@ -831,7 +880,7 @@ def test_stall_across_multiple_intervals_never_publishes(fake_store, monkeypatch
 
 
 def test_repeated_claim_failures_cannot_refresh_durable_health(fake_store, monkeypatch):
-    recover, stop = threading.Event(), threading.Event()
+    recover, stop = threading.Event(), InstantStop()
     # A claim RPC runs only for a due candidate: every shard has one, so every
     # slot fails its claim instead of completing an empty scan.
     _workspace_rows(fake_store, [f"ws-{i}" for i in range(16)])
@@ -934,12 +983,36 @@ def test_fast_failures_keep_monitor_alive_without_publication(fake_store, monkey
         exits.append(1)
         watched.set()
     monkeypatch.setattr(worker, '_exit_stalled_worker', exit_stalled)
-    monkeypatch.setattr(worker, 'MONITOR_INTERVAL_SECONDS', .005)
+    passed, looked = threading.Semaphore(0), threading.Semaphore(0)
+    looking = [False]
+
+    class Turns(threading.Event):
+        """The stop event: the monitor looks once after each pass, and the next
+        pass begins when it has. Neither waits out an interval of real time."""
+        def wait(self, timeout=None):
+            assert timeout is not None
+            if threading.current_thread().name == 'settle-drain-monitor':
+                if looking[0]:
+                    looked.release()
+                looking[0] = passed.acquire(timeout=120)
+            elif threading.current_thread().name == 'settle-drain-loop':
+                passed.release()
+                looked.acquire(timeout=120)
+            return self.is_set()
+
+        def set(self):
+            super().set()
+            passed.release()
+            looked.release()
+
+    monkeypatch.setattr(worker, 'threading', SimpleNamespace(
+        Event=Turns, Lock=threading.Lock, Thread=threading.Thread,
+    ))
     original_age = worker.WorkerCadence.stall_age
     def stall_age(self):
         done = len(passes)
         age = original_age(self)
-        # A monitor check after this many failed passes reads a clock at least
+        # The monitor's check after this many failed passes reads a clock
         # 3x the window past startup: without the failure path's liveness
         # refresh, it exits.
         if threading.current_thread().name == 'settle-drain-monitor':
@@ -1171,10 +1244,13 @@ def test_two_workspace_slots_overlap_claim_and_resolve_but_serialize_applies(
             third = fake_store[1].settle_outbox[('fast-2', 'settle')]
             assert third['status'] == 'pending' and third['lease_owner'] is None
             assert worker._apply_slot(box, 3, 30, float('inf'), None, 2)[1] == ApplyOutcome.SETTLED_NOW
-        finally:
-            finish_apply.set()
+        except BaseException:
+            # Only a failed test sets these: the slots' own order is what it checks.
             resolving.set()
             second_apply.set()
+            raise
+        finally:
+            finish_apply.set()
         assert first.result(timeout=120)[1] == second.result(timeout=120)[1] == ApplyOutcome.SETTLED_NOW
     assert peak == {'hot': 1, 'cold': 1}
     assert sorted(applied) == ['fast-0', 'fast-1', 'fast-3']

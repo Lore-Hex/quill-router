@@ -1023,6 +1023,11 @@ def test_a_testcase_two_tests_could_name_counts_for_neither(tmp_path: Path) -> N
                                                "tests/z.py::t"]) == {"tests/z.py::t": "passed"}
 
 
+# How long the processes below would run if nothing ended them: far longer than
+# gone() and started() look, so that one seen to be gone was ended.
+LIFETIME = 3600
+
+
 def gone(pid: int, within: float = 120.0) -> bool:
     """Whether process PID has exited (and been reaped) within WITHIN seconds."""
     deadline = time.monotonic() + within
@@ -1039,10 +1044,10 @@ def sleeper_with_a_child(pidfile: Path) -> list[str]:
     """A command that starts a child (as uv starts pytest), records both pids
     in PIDFILE (its own, then the child's), and sleeps."""
     code = ("import os, subprocess, sys, time\n"
-            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+            f"child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep({LIFETIME})'])\n"
             f"open({str(pidfile)!r} + '.part', 'w').write(f'{{os.getpid()}} {{child.pid}}')\n"
             f"os.replace({str(pidfile)!r} + '.part', {str(pidfile)!r})\n"
-            "time.sleep(120)\n")
+            f"time.sleep({LIFETIME})\n")
     return [sys.executable, "-c", code]
 
 
@@ -1064,7 +1069,7 @@ def kill_all(pids: list[int]) -> None:
 def sh_sleeper_with_a_child(pidfile: Path) -> list[str]:
     """sleeper_with_a_child in sh: a probe that starts in milliseconds, even
     on a loaded machine, so a short timeout still finds it running."""
-    script = 'sleep 120 & printf "%s %s" "$$" "$!" > "$1.part" && mv "$1.part" "$1"; wait'
+    script = f'sleep {LIFETIME} & printf "%s %s" "$$" "$!" > "$1.part" && mv "$1.part" "$1"; wait'
     return ["/bin/sh", "-c", script, "sh", str(pidfile)]
 
 
@@ -1106,7 +1111,7 @@ def leaves_a_child_behind(pidfile: Path, code: int) -> list[str]:
     communicate() does not wait for it), records both pids in PIDFILE, and
     exits CODE at once, leaving the child running."""
     script = ("import os, subprocess, sys\n"
-              "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'],\n"
+              f"child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep({LIFETIME})'],\n"
               "                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
               f"open({str(pidfile)!r} + '.part', 'w').write(f'{{os.getpid()}} {{child.pid}}')\n"
               f"os.replace({str(pidfile)!r} + '.part', {str(pidfile)!r})\n"
