@@ -4930,6 +4930,17 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
             "does not establish where the model weights were built."
         ),
     ),
+    "dealignai": ModelOrigin(
+        country=None,
+        lab_name="dealign.ai (modified open weights)",
+        source_url="https://dealign.ai/",
+        note=(
+            "dealign.ai edits other labs' open weights to change refusal behavior. "
+            "Its DeepSeek and GLM releases start from Chinese labs' weights. Its "
+            "site and Hugging Face profile name no country or legal entity, so no "
+            "creator country is recorded."
+        ),
+    ),
     "zero-g": ModelOrigin(
         country=None,
         lab_name="0G (0GM fine-tunes of Qwen weights)",
