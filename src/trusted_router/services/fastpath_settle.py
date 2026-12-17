@@ -45,9 +45,10 @@ class Decision:
     # come from `reap_snapshot`, never the row's heartbeat fields; None for the
     # terminal's own outcome or a refund.
     outcome: str | None = None
-    # The lease had closed before this terminal, and the decision is what
-    # its books already said (a reap, or this terminal's earlier try), not
-    # this terminal winning. Read by the counts only (services/leased_wire).
+    # The hold was closed before this terminal: the decision is what the
+    # lease's books already said (a reap, or this terminal's earlier try), not
+    # this terminal winning. The lease itself may be open, draining or closed.
+    # Read by the counts only (services/leased_wire).
     closed: bool = False
     # True when the lease recorded an uncharged zero reap (snapshot_seq 0):
     # writers record a credit refund with zero_reap_at and no generation; a
@@ -66,9 +67,9 @@ class Undecided(Exception):
     durably for the lease to decide, through the drain log, the owner's own
     record acknowledged after its cutoff, or a peer path that appended),
     `failed`, `invalid`, a settle that won over a refund (the settle's own
-    intent records it), a closed lease's settle answered to a refund (which
-    has no settle body to record), or no front door. The caller keeps the
-    intent pending and asks again later."""
+    intent records it), a settle already in the lease's books answered to a
+    refund (which has no settle body to record), or no front door. The caller
+    keeps the intent pending and asks again later."""
 
     def __init__(
         self,
@@ -253,7 +254,7 @@ def forward_terminal(
                 raise Undecided(f"{kind}: closed lease reap undecided")
             if decision.zero_reap:
                 logger.warning(
-                    "fastpath pilot terminal after the lease closed authorization_id=%s outcome=%s cost=%d priced=%d",
+                    "fastpath pilot terminal already decided authorization_id=%s outcome=%s cost=%d priced=%d",
                     authorization.id,
                     terminal.outcome,
                     0,
@@ -270,7 +271,7 @@ def forward_terminal(
             raise Undecided(f"{kind}: closed lease with no outcome")
         closed = True
         logger.warning(
-            "fastpath pilot terminal after the lease closed authorization_id=%s outcome=%s cost=%d priced=%d",
+            "fastpath pilot terminal already decided authorization_id=%s outcome=%s cost=%d priced=%d",
             authorization.id,
             terminal.outcome,
             booked,

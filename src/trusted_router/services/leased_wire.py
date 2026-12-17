@@ -26,9 +26,10 @@ once a minute by each process, with the settle and heartbeat kinds
   downward. `seq` is the last
   heartbeat on the row this settle read, by class: how long a stream it
   ended. A heartbeat written while the settle ran is not in it.
-- `settle_after_close wire=... age=... seq=...`, the same, for a settle
-  whose lease had closed before it asked, with this settle's earlier try
-  through the drain log in its books: this terminal did not win it. A settle
+- `settle_already_decided wire=... age=... seq=...`, the same, for a settle
+  that the lease's books already held when it asked, from this settle's
+  earlier try: this terminal did not win it. The lease may have closed since,
+  or still be draining with that try in its drain log. A settle
   that finds the auditor's reap at the hold's end of life records a refund
   or the reap's snapshot, and is in neither count.
 - `authorize async=<outcome>`, once for each leased hold Python's authorize
@@ -106,13 +107,13 @@ def settled(
     arrived_at: dt.datetime | str | None = None, closed: bool = False,
 ) -> None:
     """A leased settle whose records were just written: one the lease let
-    win, or, `closed`, one its closed lease had already decided."""
+    win, or, `closed`, one its lease's books already held."""
     try:
         if authorization.fastpath_envelope is None:
             return
         age = ticket_age(authorization, settings, arrived_at=arrived_at)
         shape_counts.LEASED.add(
-            f"{'settle_after_close' if closed else 'settle'}"
+            f"{'settle_already_decided' if closed else 'settle'}"
             f" wire={WIRE_ASYNC if wire == WIRE_ASYNC else WIRE_OLDER} age={age}"
             f" seq={heartbeats(authorization.heartbeat_seq)}"
         )

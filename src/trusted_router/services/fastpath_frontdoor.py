@@ -133,8 +133,8 @@ class ReapSnapshot:
 @dataclass(frozen=True)
 class Terminal:
     """A terminal's answer: `won` with the charge the owner decided,
-    `recorded` (durable, the lease's order decides), or `settled` (the lease
-    is closed; the disposition answers). A reap's may say which of the hold's
+    `recorded` (durable, the lease's order decides), or `settled` (decided
+    before it asked; the disposition answers). A reap's may say which of the hold's
     heartbeats it charged at, 0 for none, and have that one's snapshot."""
 
     status: str
