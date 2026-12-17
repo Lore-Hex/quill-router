@@ -1,6 +1,10 @@
 """Pinned provider contract identifiers shared by runtime and refresh code."""
 
 DEEPSEEK_FLASH_1214 = "deepseek/deepseek-v4.1-flash-1214"
+TINFOIL_FLASH_1214_NATIVE = "deepseek-v4-1-flash-1214"
+MAPLE_FLASH_1214_NATIVE_ID = "deepseek-v4-1-flash-1214"
+MAPLE_UNCENSORED_1214_MODEL_ID = "benthecarman/deepseek-v4.1-flash-1214-uncensored"
+MAPLE_UNCENSORED_1214_NATIVE_ID = "deepseek-v4-1-flash-1214-uncensored"
 MAPLE_MODEL_ID = "dealignai/deepseek-v4.1-flash-1017-uncensored"
 MAPLE_NATIVE_ID = "deepseek-v4-1-flash-1017-uncensored"
 MAPLE_ERGO_MODEL_ID = "amazon/ergo"
@@ -10,6 +14,8 @@ MAPLE_INKLING_NATIVE_ID = "inkling-2-small-uncensored"
 MAPLE_NATIVE_IDS = {
     MAPLE_MODEL_ID: MAPLE_NATIVE_ID, MAPLE_ERGO_MODEL_ID: MAPLE_ERGO_NATIVE_ID,
     MAPLE_INKLING_MODEL_ID: MAPLE_INKLING_NATIVE_ID,
+    DEEPSEEK_FLASH_1214: MAPLE_FLASH_1214_NATIVE_ID,
+    MAPLE_UNCENSORED_1214_MODEL_ID: MAPLE_UNCENSORED_1214_NATIVE_ID,
 }
 BASETEN_SYSTEMONE_PREFIX = "decision-models/"
 BASETEN_SYSTEMONE_HOLD_REASON = "systemone-adapter-not-implemented"
@@ -37,7 +43,16 @@ MAPLE_INKLING_GATEWAY_REGIONS: frozenset[str] = frozenset({
 })
 
 
+# Independent release evidence for i03 (stock) and i04 (uncensored).
+MAPLE_FLASH_1214_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+MAPLE_UNCENSORED_1214_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+
+
 def maple_gateway_regions(model_id: str) -> frozenset[str]:
+    if model_id == DEEPSEEK_FLASH_1214:
+        return MAPLE_FLASH_1214_GATEWAY_REGIONS
+    if model_id == MAPLE_UNCENSORED_1214_MODEL_ID:
+        return MAPLE_UNCENSORED_1214_GATEWAY_REGIONS
     if model_id == MAPLE_MODEL_ID:
         return MAPLE_GATEWAY_REGIONS
     if model_id == MAPLE_ERGO_MODEL_ID:
@@ -524,6 +539,7 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     # QCP #1025 admits this managed identity. A control-plane rollout
     # alone does not upgrade the AWS or Azure gateway.
     ("tinfoil", TINFOIL_INKLING_SMALL): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    ("tinfoil", DEEPSEEK_FLASH_1214): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     # QCP #1092 admits Tinfoil's Qwen3 embedding identity; only the GCP fleet
     # runs it until the AWS/Azure gateways are rolled.
     ("tinfoil", TINFOIL_QWEN_EMBED_TEXT): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
