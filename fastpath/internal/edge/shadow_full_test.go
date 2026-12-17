@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -21,6 +22,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"cloud.google.com/go/spanner"
@@ -198,6 +200,19 @@ type fakePython struct {
 	respond   atomic.Pointer[func(http.ResponseWriter)]
 	// hits counts the requests that reached it.
 	hits atomic.Int64
+}
+
+// bubbleGoroutines counts the goroutines of the synctest bubble it runs in:
+// runtime.NumGoroutine counts the whole process's.
+func bubbleGoroutines(t *testing.T) int {
+	t.Helper()
+	buf := make([]byte, 1<<24)
+	stacks := string(buf[:runtime.Stack(buf, true)])
+	own := regexp.MustCompile(`synctest bubble \d+\]`).FindString(stacks)
+	if own == "" || !strings.HasSuffix(strings.SplitN(stacks, ":\n", 2)[0], own) {
+		t.Fatal("not in a bubble")
+	}
+	return strings.Count(stacks, own)
 }
 
 func newFakePython(t *testing.T) *fakePython {
@@ -1355,33 +1370,35 @@ func TestAStreamRowIsComparedInFull(t *testing.T) {
 // TestRowsAreSampledAndRateLimited: one comparable request in SampleEvery,
 // and no more than ReadsPerSecond a second.
 func TestRowsAreSampledAndRateLimited(t *testing.T) {
-	sh, err := newFullShadow(DecideShadowConfig{Cache: &recordingCache{}, Decides: &fakeDecides{}, Rows: &fakeRows{},
-		SampleEvery: 20}, func(string, ...any) {}, time.Now, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	n := 0
-	for range 100 {
-		if sh.sample() {
-			n++
+	synctest.Test(t, func(t *testing.T) {
+		sh, err := newFullShadow(DecideShadowConfig{Cache: &recordingCache{}, Decides: &fakeDecides{}, Rows: &fakeRows{},
+			SampleEvery: 20}, func(string, ...any) {}, time.Now, 0)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	if n != 5 {
-		t.Fatalf("%d of 100 sampled at one in 20", n)
-	}
-	sh.cfg.SampleEvery, sh.limiter.tokens, sh.limiter.at = 1, sh.cfg.ReadsPerSecond, time.Time{}
-	n = 0
-	for range 50 {
-		if sh.sample() {
-			n++
+		n := 0
+		for range 100 {
+			if sh.sample() {
+				n++
+			}
 		}
-	}
-	if n < 5 || n > 6 {
-		t.Fatalf("%d of 50 at once allowed at 5 a second", n)
-	}
-	if DefaultRowSampleEvery != 1 || DefaultRowReadsPerSecond != 5 {
-		t.Fatal("§11's sampling is every comparable request, at most 5 a second")
-	}
+		if n != 5 {
+			t.Fatalf("%d of 100 sampled at one in 20", n)
+		}
+		sh.cfg.SampleEvery, sh.limiter.tokens, sh.limiter.at = 1, sh.cfg.ReadsPerSecond, time.Time{}
+		n = 0
+		for range 50 {
+			if sh.sample() {
+				n++
+			}
+		}
+		if n != 5 {
+			t.Fatalf("%d of 50 at once allowed at 5 a second", n)
+		}
+		if DefaultRowSampleEvery != 1 || DefaultRowReadsPerSecond != 5 {
+			t.Fatal("§11's sampling is every comparable request, at most 5 a second")
+		}
+	})
 }
 
 // TestASlowShadowNeverDelaysTheAnswer: with every read of the cache
@@ -1390,31 +1407,35 @@ func TestRowsAreSampledAndRateLimited(t *testing.T) {
 func TestASlowShadowNeverDelaysTheAnswer(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) { cfg.Jobs = 1 })
-	h.cache.slow = 2 * time.Second
-	h.rows.slow = time.Second
-	h.rows.by[c.IDs.AuthorizationID] = storedRows(t, c)
-	h.answer(answerWith(200, []byte(c.Expect.Response)))
-	for i := range 2 {
-		req := httptest.NewRequest(http.MethodPost, c.Request.Path, bytes.NewReader(c.body()))
-		req.Header = c.header()
-		rec := httptest.NewRecorder()
-		began := time.Now()
-		h.edge.ServeHTTP(rec, req)
-		if took := time.Since(began); took > 500*time.Millisecond {
-			t.Fatalf("request %d took %v behind a slow shadow", i, took)
+	rows := storedRows(t, c)
+	synctest.Test(t, func(t *testing.T) {
+		h := newFullEdge(t, f, c, newLocalPython(), func(cfg *DecideShadowConfig) { cfg.Jobs = 1 })
+		t.Cleanup(h.edge.FlushPasses)
+		h.cache.slow = 2 * time.Second
+		h.rows.slow = time.Second
+		h.rows.by[c.IDs.AuthorizationID] = rows
+		h.answer(answerWith(200, []byte(c.Expect.Response)))
+		for i := range 2 {
+			req := httptest.NewRequest(http.MethodPost, c.Request.Path, bytes.NewReader(c.body()))
+			req.Header = c.header()
+			rec := httptest.NewRecorder()
+			began := time.Now()
+			h.edge.ServeHTTP(rec, req)
+			if took := time.Since(began); took != 0 {
+				t.Fatalf("request %d took %v behind a slow shadow", i, took)
+			}
+			if rec.Code != 200 || rec.Body.String() != c.Expect.Response {
+				t.Fatalf("request %d: %d %s", i, rec.Code, rec.Body.String())
+			}
 		}
-		if rec.Code != 200 || rec.Body.String() != c.Expect.Response {
-			t.Fatalf("request %d: %d %s", i, rec.Code, rec.Body.String())
+		if got := h.edge.DecideShadowCounts().Dropped; got != 1 {
+			t.Fatalf("dropped %d, want the second request", got)
 		}
-	}
-	if got := h.edge.DecideShadowCounts().Dropped; got != 1 {
-		t.Fatalf("dropped %d, want the second request", got)
-	}
-	h.edge.WaitDecideShadow()
-	if got := h.edge.DecideShadowCounts(); got.Classes[ClassAgreeFull] != 1 || got.Rows["agree"] != 1 {
-		t.Fatalf("the followed request: %+v", got)
-	}
+		h.edge.WaitDecideShadow()
+		if got := h.edge.DecideShadowCounts(); got.Classes[ClassAgreeFull] != 1 || got.Rows["agree"] != 1 {
+			t.Fatalf("the followed request: %+v", got)
+		}
+	})
 }
 
 // TestTheDecideShadowIsDark: off (no DecideShadow, the default), the edge
@@ -1425,78 +1446,83 @@ func TestASlowShadowNeverDelaysTheAnswer(t *testing.T) {
 func TestTheDecideShadowIsDark(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	py := newFakePython(t)
-	on := newFullEdge(t, f, c, py, nil)
-	on.answer(answerWith(200, []byte(c.Expect.Response), "X-Python", "1"))
-	withShadow := on.send(t, c)
-	if on.edge.DecideShadowCounts().Classes[ClassAgreeFull] != 1 {
-		t.Fatalf("on: %+v", on.edge.DecideShadowCounts())
-	}
-	upstream, _ := url.Parse(py.server.URL)
-	off, err := New(Config{Token: f.InternalToken, Upstream: upstream, Boots: bootsOf(t, f, c),
-		Clock: func() time.Time { return c.at() }, Transport: py.transport})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if off.DecideShadowOn() || off.full != nil {
-		t.Fatal("the default holds a decide shadow")
-	}
-	ran := make(chan struct{})
-	go func() {
-		off.Run(context.Background()) // nothing configured: returns at once
-		close(ran)
-	}()
-	select {
-	case <-ran:
-	case <-time.After(time.Second):
-		t.Fatal("Run started something with nothing configured")
-	}
-	send := func(e *Edge) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, c.Request.Path, bytes.NewReader(c.body()))
-		req.Header = c.header()
-		rec := httptest.NewRecorder()
-		e.ServeHTTP(rec, req)
-		return rec
-	}
-	without := send(off)
-	if without.Code != withShadow.Code || without.Body.String() != withShadow.Body.String() ||
-		without.Header().Get("X-Python") != withShadow.Header().Get("X-Python") ||
-		without.Header().Get("Content-Length") != withShadow.Header().Get("Content-Length") {
-		t.Fatalf("off %d %q, on %d %q", without.Code, without.Body.String(), withShadow.Code, withShadow.Body.String())
-	}
-	if got := off.DecideShadowCounts(); got.Classes != nil || got.Dropped != 0 {
-		t.Fatalf("counts with the shadow off: %+v", got)
-	}
-	const requests = 20
-	baseline := runtime.NumGoroutine()
-	for range requests {
-		send(off)
-	}
-	time.Sleep(20 * time.Millisecond)
-	if n := runtime.NumGoroutine(); n > baseline+2 {
-		t.Fatalf("%d goroutines after %d requests with the shadow off, %d before", n, requests, baseline)
-	}
-	// Positive control: on, with a slow cache, each followed request holds
-	// its goroutine until the cache answers.
-	on.cache.slow = 500 * time.Millisecond
-	baseline = runtime.NumGoroutine()
-	for range requests {
-		send(on.edge)
-	}
-	if n := runtime.NumGoroutine(); n < baseline+requests {
-		t.Fatalf("%d goroutines while %d requests are followed, %d before: the count does not see them", n, requests,
-			baseline)
-	}
-	on.edge.WaitDecideShadow()
-	// The shadow needs its snapshot, its policy and its parts.
-	for name, cfg := range map[string]Config{
-		"no snapshot or policy": {Token: "t", Upstream: upstream, Boots: &boots{},
-			DecideShadow: &DecideShadowConfig{Cache: &recordingCache{}, Decides: &fakeDecides{}, Rows: &fakeRows{}}},
-	} {
-		if _, err := New(cfg); err == nil {
-			t.Errorf("%s: a decide shadow was made", name)
+	synctest.Test(t, func(t *testing.T) {
+		py := newLocalPython()
+		on := newFullEdge(t, f, c, py, nil)
+		t.Cleanup(on.edge.FlushPasses)
+		on.answer(answerWith(200, []byte(c.Expect.Response), "X-Python", "1"))
+		withShadow := on.send(t, c)
+		if on.edge.DecideShadowCounts().Classes[ClassAgreeFull] != 1 {
+			t.Fatalf("on: %+v", on.edge.DecideShadowCounts())
 		}
-	}
+		upstream, _ := url.Parse(py.server.URL)
+		off, err := New(Config{Token: f.InternalToken, Upstream: upstream, Boots: bootsOf(t, f, c),
+			Clock: func() time.Time { return c.at() }, Transport: py.transport})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(off.FlushPasses)
+		if off.DecideShadowOn() || off.full != nil {
+			t.Fatal("the default holds a decide shadow")
+		}
+		ran := make(chan struct{})
+		go func() {
+			off.Run(context.Background()) // nothing configured: returns at once
+			close(ran)
+		}()
+		select {
+		case <-ran:
+		case <-time.After(time.Minute):
+			t.Fatal("Run started something with nothing configured")
+		}
+		send := func(e *Edge) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(http.MethodPost, c.Request.Path, bytes.NewReader(c.body()))
+			req.Header = c.header()
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+			return rec
+		}
+		without := send(off)
+		if without.Code != withShadow.Code || without.Body.String() != withShadow.Body.String() ||
+			without.Header().Get("X-Python") != withShadow.Header().Get("X-Python") ||
+			without.Header().Get("Content-Length") != withShadow.Header().Get("Content-Length") {
+			t.Fatalf("off %d %q, on %d %q", without.Code, without.Body.String(), withShadow.Code, withShadow.Body.String())
+		}
+		if got := off.DecideShadowCounts(); got.Classes != nil || got.Dropped != 0 {
+			t.Fatalf("counts with the shadow off: %+v", got)
+		}
+		const requests = 20
+		synctest.Wait()
+		baseline := bubbleGoroutines(t)
+		for range requests {
+			send(off)
+		}
+		synctest.Wait()
+		if n := bubbleGoroutines(t); n > baseline+2 {
+			t.Fatalf("%d goroutines after %d requests with the shadow off, %d before", n, requests, baseline)
+		}
+		// Positive control: on, with a slow cache, each followed request holds
+		// its goroutine until the cache answers.
+		on.cache.slow = 500 * time.Millisecond
+		baseline = bubbleGoroutines(t)
+		for range requests {
+			send(on.edge)
+		}
+		if n := bubbleGoroutines(t); n < baseline+requests {
+			t.Fatalf("%d goroutines while %d requests are followed, %d before: the count does not see them", n, requests,
+				baseline)
+		}
+		on.edge.WaitDecideShadow()
+		// The shadow needs its snapshot, its policy and its parts.
+		for name, cfg := range map[string]Config{
+			"no snapshot or policy": {Token: "t", Upstream: upstream, Boots: &boots{},
+				DecideShadow: &DecideShadowConfig{Cache: &recordingCache{}, Decides: &fakeDecides{}, Rows: &fakeRows{}}},
+		} {
+			if _, err := New(cfg); err == nil {
+				t.Errorf("%s: a decide shadow was made", name)
+			}
+		}
+	})
 }
 
 // TestTheDecideShadowLogsCountsAlone: the period's INFO line per snapshot
@@ -1534,48 +1560,83 @@ func TestTheDecideShadowLogsCountsAlone(t *testing.T) {
 func TestALateAnswerGivesItsBytesBack(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) { cfg.Wait = 50 * time.Millisecond })
-	body := []byte(c.Expect.Response)
-	half := len(body) / 2
-	h.answer(func(w http.ResponseWriter) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(200)
-		_, _ = w.Write(body[:half])
-		w.(http.Flusher).Flush()
-		time.Sleep(300 * time.Millisecond)
-		_, _ = w.Write(body[half:])
+	synctest.Test(t, func(t *testing.T) {
+		pipePython := func(t *testing.T) *fakePython {
+			py := &fakePython{}
+			srv, pl := newPipeServer(10025, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				py.hits.Add(1)
+				(*py.respond.Load())(w)
+			}))
+			tr := &http.Transport{DisableCompression: true, MaxIdleConnsPerHost: 4, DialContext: pl.dial}
+			py.server, py.transport = srv, tr
+			t.Cleanup(func() {
+				tr.CloseIdleConnections()
+				srv.Close()
+			})
+			return py
+		}
+		h := newFullEdge(t, f, c, pipePython(t), func(cfg *DecideShadowConfig) { cfg.Wait = 50 * time.Millisecond })
+		t.Cleanup(h.edge.FlushPasses)
+		body := []byte(c.Expect.Response)
+		half := len(body) / 2
+		h.answer(func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(200)
+			_, _ = w.Write(body[:half])
+			w.(http.Flusher).Flush()
+			time.Sleep(300 * time.Millisecond)
+			_, _ = w.Write(body[half:])
+		})
+		rec := h.send(t, c)
+		if rec.Body.String() != c.Expect.Response {
+			t.Fatalf("the enclave got %q", rec.Body.String())
+		}
+		if got := h.edge.DecideShadowCounts(); got.Classes[ClassUnread+".wait"] != 1 || got.Decide["on"] != 1 {
+			t.Fatalf("counts %+v", got)
+		}
+		if n := h.edge.full.bytes.Load(); n != 0 {
+			t.Fatalf("%d bytes held after a late answer", n)
+		}
+		// Positive control: while the job waits, the tap does hold bytes.
+		h2 := newFullEdge(t, f, c, pipePython(t), func(cfg *DecideShadowConfig) { cfg.Wait = time.Second })
+		t.Cleanup(h2.edge.FlushPasses)
+		release := make(chan struct{})
+		released := sync.OnceFunc(func() { close(release) })
+		t.Cleanup(released)
+		h2.answer(func(w http.ResponseWriter) {
+			w.WriteHeader(200)
+			_, _ = w.Write(body[:half])
+			w.(http.Flusher).Flush()
+			<-release
+			_, _ = w.Write(body[half:])
+		})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			req := httptest.NewRequest(http.MethodPost, c.Request.Path, bytes.NewReader(c.body()))
+			req.Header = c.header()
+			h2.edge.ServeHTTP(httptest.NewRecorder(), req)
+		}()
+		synctest.Wait()
+		if h2.edge.full.bytes.Load() <= int64(len(c.body())) {
+			t.Fatalf("tap did not hold bytes while waiting: %d", h2.edge.full.bytes.Load())
+		}
+		// The job waits its whole second for the answer, and no longer.
+		time.Sleep(time.Second - time.Nanosecond)
+		synctest.Wait()
+		if got := h2.edge.DecideShadowCounts(); got.Classes[ClassUnread+".wait"] != 0 {
+			t.Fatalf("the wait ended early: %+v", got)
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if got := h2.edge.DecideShadowCounts(); got.Classes[ClassUnread+".wait"] != 1 {
+			t.Fatalf("the wait did not end at its time: %+v", got)
+		}
+		released()
+		<-done
+		h2.edge.WaitDecideShadow()
 	})
-	rec := h.send(t, c)
-	if rec.Body.String() != c.Expect.Response {
-		t.Fatalf("the enclave got %q", rec.Body.String())
-	}
-	if got := h.edge.DecideShadowCounts(); got.Classes[ClassUnread+".wait"] != 1 || got.Decide["on"] != 1 {
-		t.Fatalf("counts %+v", got)
-	}
-	if n := h.edge.full.bytes.Load(); n != 0 {
-		t.Fatalf("%d bytes held after a late answer", n)
-	}
-	// Positive control: while the job waits, the tap does hold bytes.
-	h2 := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) { cfg.Wait = time.Second })
-	release := make(chan struct{})
-	h2.answer(func(w http.ResponseWriter) {
-		w.WriteHeader(200)
-		_, _ = w.Write(body[:half])
-		w.(http.Flusher).Flush()
-		<-release
-		_, _ = w.Write(body[half:])
-	})
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		req := httptest.NewRequest(http.MethodPost, c.Request.Path, bytes.NewReader(c.body()))
-		req.Header = c.header()
-		h2.edge.ServeHTTP(httptest.NewRecorder(), req)
-	}()
-	waitFor(t, func() bool { return h2.edge.full.bytes.Load() > int64(len(c.body())) })
-	close(release)
-	<-done
-	h2.edge.WaitDecideShadow()
 }
 
 // TestAnUnreadRefusalIsStillARefusal: Python's status classifies whether
@@ -1774,9 +1835,23 @@ func TestRunEndsWhileRequestsAreServed(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
 	py := newFakePython(t)
-	for range 100 {
-		h := newFullEdge(t, f, c, py, nil)
-		h.answer(answerWith(200, []byte(c.Expect.Response)))
+	respond := answerWith(200, []byte(c.Expect.Response))
+	py.respond.Store(&respond)
+	for round := range 100 {
+		// One authorize, not a poll, is held on its way to Python until Run
+		// has returned.
+		reached, release := make(chan struct{}), make(chan struct{})
+		letGo := sync.OnceFunc(func() { close(release) })
+		target := int64(round%16 + 1)
+		var seen atomic.Int64
+		h := newFullEdge(t, f, c, &fakePython{server: py.server,
+			transport: ticketTransport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == c.Request.Path && seen.Add(1) == target {
+					close(reached)
+					<-release
+				}
+				return py.transport.RoundTrip(r)
+			})}, nil)
 		ctx, cancel := context.WithCancel(context.Background())
 		ran := make(chan struct{})
 		go func() {
@@ -1795,11 +1870,24 @@ func TestRunEndsWhileRequestsAreServed(t *testing.T) {
 				}
 			}()
 		}
-		time.Sleep(2 * time.Millisecond)
+		select {
+		case <-reached:
+		case <-time.After(time.Minute):
+			cancel()
+			letGo()
+			t.Fatalf("the %d requests sent no authorize number %d to Python", 40, target)
+		}
 		cancel()
-		<-ran
+		select {
+		case <-ran:
+		case <-time.After(time.Minute):
+			letGo()
+			t.Fatal("Run waited for a handler")
+		}
+		letGo()
 		serving.Wait()
 		h.edge.WaitDecideShadow()
+		h.edge.FlushPasses()
 		got := h.edge.DecideShadowCounts()
 		if n := got.Classes[ClassAgreeFull] + int(got.Dropped); n != 40 {
 			t.Fatalf("%d of 40 requests compared or dropped: %+v", n, got)
@@ -1842,12 +1930,17 @@ type closingReader struct {
 	fakeWorld
 	closed           atomic.Bool
 	began, afterward atomic.Int64
+	started          chan struct{}
+	once             sync.Once
 }
 
 func (r *closingReader) ReadKeyContext(ctx context.Context, lookupHash string) (store.KeyContext, bool, error) {
 	r.began.Add(1)
 	if r.closed.Load() {
 		r.afterward.Add(1)
+	}
+	if r.started != nil {
+		r.once.Do(func() { close(r.started) })
 	}
 	<-ctx.Done()
 	return store.KeyContext{}, false, ctx.Err()
@@ -1875,7 +1968,7 @@ func (c *closedLookups) Lookup(lookupHash string, now time.Time) gwstate.Read {
 func TestTheCacheClosesAfterTheLastLookup(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	reader := &closingReader{fakeWorld: fakeWorld{c: c}}
+	reader := &closingReader{fakeWorld: fakeWorld{c: c}, started: make(chan struct{})}
 	cache, err := gwstate.NewCache(gwstate.CacheConfig{Reader: reader, Clock: func() time.Time { return c.at() },
 		ReadTimeout: time.Minute})
 	if err != nil {
@@ -1885,7 +1978,8 @@ func TestTheCacheClosesAfterTheLastLookup(t *testing.T) {
 	h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) { cfg.Cache = lookups })
 	// Only the authorize answers slowly: Run's snapshot and policy polls
 	// reach the same fake Python.
-	answering := make(chan struct{})
+	answering, stopPython := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() { close(stopPython) })
 	var once sync.Once
 	h.python.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
@@ -1894,7 +1988,10 @@ func TestTheCacheClosesAfterTheLastLookup(t *testing.T) {
 			return
 		}
 		once.Do(func() { close(answering) })
-		time.Sleep(time.Second)
+		select {
+		case <-r.Context().Done():
+		case <-stopPython:
+		}
 		w.WriteHeader(200)
 	})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1911,16 +2008,18 @@ func TestTheCacheClosesAfterTheLastLookup(t *testing.T) {
 		req.Header = c.header()
 		h.edge.ServeHTTP(httptest.NewRecorder(), req)
 	}()
-	<-answering
+	// The minutes are the limit for a hang: a passing test never nears them.
+	within(t, time.Minute, "the request reaching Python", func() { <-answering })
 	// The cold key's read is under way (blocked in the store) at the stop.
-	waitFor(t, func() bool { return reader.began.Load() == 1 })
+	within(t, time.Minute, "the cold key's read beginning", func() { <-reader.started })
 	cancel()
 	hangUp()
-	<-run
-	<-served
+	within(t, time.Minute, "Run ending with its context", func() { <-run })
+	within(t, time.Minute, "the request ending as its caller hangs up", func() { <-served })
 	// The service's order: the handlers have returned, then the shadow's
 	// requests are compared, then the cache closes.
 	h.edge.WaitDecideShadow()
+	h.edge.FlushPasses()
 	reader.closed.Store(true)
 	cache.Close()
 	if n := lookups.afterward.Load(); n != 0 {

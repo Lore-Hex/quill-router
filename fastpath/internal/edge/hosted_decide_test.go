@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwstate"
@@ -307,25 +308,27 @@ func TestHostedDecideTicketFailureAndTimeout(t *testing.T) {
 	want := string(fallback.Render(c.Expect.timing(), false))
 	for _, mode := range []string{"refused", "failure", "timeout"} {
 		t.Run(mode, func(t *testing.T) {
-			h := ticketEdge(t, f, c, ticketTransport(func(r *http.Request) (*http.Response, error) {
-				switch mode {
-				case "refused":
-					return ticketResponse(200, `{"async_eligible":false}`), nil
-				case "failure":
-					return nil, errors.New("unavailable")
-				default:
-					select {
-					case <-r.Context().Done():
-					case <-time.After(2 * time.Second):
-						t.Error("ticket context did not finish")
+			synctest.Test(t, func(t *testing.T) {
+				h := ticketEdge(t, f, c, ticketTransport(func(r *http.Request) (*http.Response, error) {
+					switch mode {
+					case "refused":
+						return ticketResponse(200, `{"async_eligible":false}`), nil
+					case "failure":
+						return nil, errors.New("unavailable")
+					default:
+						select {
+						case <-r.Context().Done():
+						case <-time.After(time.Minute):
+							t.Error("ticket context did not finish")
+						}
+						return nil, context.DeadlineExceeded
 					}
-					return nil, context.DeadlineExceeded
+				}))
+				rec := h.send(t, c)
+				if rec.Code != 200 || withGoldenTiming(rec.Body.Bytes()) != want || len(h.rows.inserted()) != 1 {
+					t.Fatal("ticket failure changed the committed fallback")
 				}
-			}))
-			rec := h.send(t, c)
-			if rec.Code != 200 || withGoldenTiming(rec.Body.Bytes()) != want || len(h.rows.inserted()) != 1 {
-				t.Fatal("ticket failure changed the committed fallback")
-			}
+			})
 		})
 	}
 }
@@ -429,7 +432,7 @@ func TestHostedDecideInFlightLimit(t *testing.T) {
 		close(entered)
 		select {
 		case <-release:
-		case <-time.After(2 * time.Second):
+		case <-time.After(time.Minute):
 			t.Error("insert was not released")
 		}
 		return store.Inserted
@@ -438,19 +441,19 @@ func TestHostedDecideInFlightLimit(t *testing.T) {
 	go func() { done <- h.send(t, c).Code }()
 	select {
 	case <-entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("hosted request never reached insert")
 	}
 	second := h.send(t, c)
 	select {
 	case release <- struct{}{}:
-	case <-time.After(2 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("insert did not accept release")
 	}
 	var first int
 	select {
 	case first = <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("first hosted request did not finish")
 	}
 	if first != http.StatusOK || second.Code != http.StatusTeapot || h.edge.DecideCounts().Passed[PassInFlightKey] != 1 {
