@@ -216,6 +216,7 @@ from trusted_router.token_exchange import PROFILES as EXCHANGE_PROFILES
 from trusted_router.token_exchange import exchange_evidence
 from trusted_router.transcription_prices import public_transcription_prices
 from trusted_router.trust import aws_release, azure_release, gcp_release, trust_html
+from trusted_router.upstream_verification import upstream_verification_payload
 from trusted_router.views import render_template
 
 STATUS_SNAPSHOT_CACHE_SECONDS = 15
@@ -1903,6 +1904,17 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     @public_html_route("/badge")
     def confidential_ai_badge() -> str:
         return public_page_html(settings, "badge")
+
+    @public_html_route("/trust/providers")
+    def trust_providers_page() -> str:
+        return public_page_html(settings, "trust/providers")
+
+    @app.get("/trust/providers.json", include_in_schema=False)
+    def trust_providers_json() -> JSONResponse:
+        return JSONResponse(
+            upstream_verification_payload(),
+            headers={"cache-control": "public, max-age=300"},
+        )
 
     @public_html_route("/media-kit")
     def media_kit() -> str:

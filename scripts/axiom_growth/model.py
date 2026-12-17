@@ -386,7 +386,7 @@ PUBLIC_LANDINGS = frozenset(('/' + p) for p in (
     'confidential', 'trusted-cowork', 'suppliers', 'index', 'badge', 'buy', 'neocloud-accelerator',
     '', 'pricing', 'models', 'providers', 'leaderboard', 'blog', 'docs', 'trust', 'status',
     'choose', 'marketplace', 'support', 'vibe-coders', 'agents', 'quickstart',
-    'compare', 'compare/models', 'eu', 'token-exchange', 'green-tokens',
+    'compare', 'compare/models', 'eu', 'token-exchange', 'green-tokens', 'trust/providers',
     'provider-failover', 'openai-compatible-api', 'migrate', 'chat',
     'openrouter-alternative/experiment', 'openrouter-alternative/quickstart',
     'private-llm-api/quickstart', 'kimi-k3-api', 'glm-5-2-api', 'deepseek-v4-api',
