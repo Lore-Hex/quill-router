@@ -105,6 +105,15 @@ def _client(
     )
 
 
+def _sleeps_take(monkeypatch: pytest.MonkeyPatch, advance: Callable[[float], None]) -> None:
+    """A direct time.sleep of the request's own thread moves the fake clock."""
+    request, sleep = threading.get_ident(), time.sleep
+    monkeypatch.setattr(
+        time, "sleep",
+        lambda seconds: (advance if threading.get_ident() == request else sleep)(seconds),
+    )
+
+
 def _patch_events(
     monkeypatch: pytest.MonkeyPatch,
     on_wait: Callable[[threading.Event, float | None], bool] | None = None,
@@ -587,6 +596,7 @@ def test_a_resend_the_budget_cuts_short_is_503_by_the_budget(monkeypatch: pytest
         return threading.Event.wait(event, HANG_GUARD_SECONDS)
 
     events = _patch_events(monkeypatch, wait, joins)
+    _sleeps_take(monkeypatch, advance)
     door = _Door(RETRY, ACCEPT, on_call=on_call)
     _use(monkeypatch, _client(door, timeout=1.0, clock=lambda: clock[0], sleep=advance))
     try:
@@ -863,6 +873,7 @@ def test_a_front_door_slower_than_the_budget_is_503(monkeypatch: pytest.MonkeyPa
         return threading.Event.wait(event, HANG_GUARD_SECONDS)
 
     events = _patch_events(monkeypatch, expire, joins)
+    _sleeps_take(monkeypatch, advance)
     door = _Door(ACCEPT, on_call=block)
     _use(monkeypatch, _client(door, timeout=0.05, clock=lambda: clock[0], sleep=advance))
     try:

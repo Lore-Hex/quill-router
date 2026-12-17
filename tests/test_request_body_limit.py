@@ -277,7 +277,7 @@ def test_total_body_read_deadline_rejects_a_drip_before_route_response(
         sent: list[Message] = []
 
         async def receive() -> Message:
-            await advance(0.1)
+            await advance(0.01)
             return {"type": "http.request", "body": b"x", "more_body": False}
 
         async def send(message: Message) -> None:
@@ -294,7 +294,7 @@ def test_total_body_read_deadline_rejects_a_drip_before_route_response(
                 max_bytes=8,
                 max_in_flight_bytes=8,
                 max_concurrent_bodies=1,
-                read_timeout_seconds=0.1,
+                read_timeout_seconds=0.01,
             ),
             discard_idle_seconds=HANG_GUARD_SECONDS,
             max_discard_seconds=HANG_GUARD_SECONDS,
@@ -424,7 +424,7 @@ def test_completed_request_body_does_not_truncate_asgi_23_streaming_response(
             async def chunks() -> Any:
                 await disconnect_listening.wait()
                 for index in range(10):
-                    await advance(1.0)
+                    await advance(0.01)
                     yield str(index).encode("ascii")
 
             await StreamingResponse(chunks())(scope, app_receive, app_send)
@@ -434,7 +434,7 @@ def test_completed_request_body_does_not_truncate_asgi_23_streaming_response(
             max_bytes=8,
             max_in_flight_bytes=8,
             max_concurrent_bodies=1,
-            read_timeout_seconds=3.5,
+            read_timeout_seconds=0.035,
         )
         scope = _scope([(b"content-length", b"1")])
         scope["asgi"] = {"version": "3.0", "spec_version": "2.3"}
@@ -555,7 +555,7 @@ def test_unknown_length_streaming_get_outlives_request_body_deadline(
             async def chunks() -> Any:
                 await disconnect_listening.wait()
                 for index in range(6):
-                    await advance(1.0)
+                    await advance(0.01)
                     yield str(index).encode("ascii")
 
             await StreamingResponse(chunks())(scope, app_receive, app_send)
@@ -565,7 +565,7 @@ def test_unknown_length_streaming_get_outlives_request_body_deadline(
             max_bytes=8,
             max_in_flight_bytes=8,
             max_concurrent_bodies=1,
-            read_timeout_seconds=2.0,
+            read_timeout_seconds=0.02,
         )
         scope = _scope([], method="GET")
         scope["http_version"] = "2"
@@ -1311,14 +1311,14 @@ def test_discard_does_not_wait_for_a_sender_that_stopped(
         async def receive() -> Message:
             nonlocal cancelled
             try:
-                await advance(10.0)
+                await advance(0.01)
             except asyncio.CancelledError:
                 cancelled += 1
                 raise
             return {"type": "http.request", "body": b"", "more_body": False}
 
         _middleware, sent = await _discard(
-            receive, discard_idle_seconds=10.0, max_discard_seconds=1000.0
+            receive, discard_idle_seconds=0.01, max_discard_seconds=1000.0
         )
         return sent
 
@@ -1339,11 +1339,11 @@ def test_discard_has_a_total_deadline_for_a_sender_that_trickles(
         async def receive() -> Message:
             nonlocal reads
             reads += 1
-            await advance(3.0)
+            await advance(0.015)
             return {"type": "http.request", "body": b"x", "more_body": True}
 
         _middleware, sent = await _discard(
-            receive, discard_idle_seconds=1000.0, max_discard_seconds=10.0
+            receive, discard_idle_seconds=1000.0, max_discard_seconds=0.05
         )
         return sent
 
@@ -1524,7 +1524,7 @@ def test_a_read_waiting_on_a_discard_goes_on_after_it_gives_up(
             if not discard_started.is_set():
                 discard_started.set()
                 await release_clock.wait()
-                await advance(10.0)
+                await advance(0.01)
                 raise AssertionError("discard did not time out")
             return messages.pop(0)
 
@@ -1539,7 +1539,7 @@ def test_a_read_waiting_on_a_discard_goes_on_after_it_gives_up(
             await answer
 
         _middleware, sent = await _discard(
-            receive, app, discard_idle_seconds=10.0, max_discard_seconds=1000.0
+            receive, app, discard_idle_seconds=0.01, max_discard_seconds=1000.0
         )
         return sent, heard
 

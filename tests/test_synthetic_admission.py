@@ -283,7 +283,10 @@ def test_synchronous_run_deadline_releases_slot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     started = asyncio.Event()
-    calls = 0
+    # Checked after the requests: raised inside one, it would be the 500 that
+    # the test expects.
+    budgets: list[float] = []
+    cancelled: list[bool] = []
 
     async def blocked_forever(
         _settings: Settings,
@@ -304,18 +307,13 @@ def test_synchronous_run_deadline_releases_slot(
         *,
         timeout: float,
     ) -> dict[str, object]:
-        nonlocal calls
-        calls += 1
-        assert timeout == 0.2
-        if calls == 1:
+        budgets.append(timeout)
+        if len(budgets) == 1:
             task = asyncio.ensure_future(run)
-            await asyncio.sleep(0)
-            assert started.is_set()
+            await asyncio.wait_for(started.wait(), timeout=_HANG_GUARD_SECONDS)
             task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+            await asyncio.wait([task], timeout=_HANG_GUARD_SECONDS)
+            cancelled.append(task.cancelled())
             raise TimeoutError
         return await asyncio.wait_for(run, timeout=_HANG_GUARD_SECONDS)
 
@@ -339,6 +337,9 @@ def test_synchronous_run_deadline_releases_slot(
             json={},
         )
         assert recovered.status_code == 200
+
+    assert budgets == [0.2, 0.2]
+    assert started.is_set() and cancelled == [True]
 
 
 def test_remediator_deadline_keeps_slot_until_abandoned_worker_exits(

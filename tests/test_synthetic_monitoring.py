@@ -2523,9 +2523,9 @@ async def test_run_synthetic_once_fans_out_targets_and_probes(monkeypatch: pytes
 
 
 class _Held:
-    """Work that stays under way until whatever else could start has had a
-    thousand turns of the loop to do so. `peak` is then how much the code lets
-    run at once, however it spaces the starts."""
+    """Work that stays under way until the loop has nothing else to run, now or
+    at any later time: whatever could start beside it has started. `peak` is
+    then how much the code lets run at once, however it spaces the starts."""
 
     def __init__(self) -> None:
         self.active = self.peak = 0
@@ -2540,19 +2540,28 @@ class _Held:
         self.active -= 1
 
     async def drive(self, work: Coroutine[Any, Any, Any]) -> Any:
-        async def release() -> None:
-            while True:
-                for _ in range(1000):
-                    await asyncio.sleep(0)
-                under_way, self._open = self._open, []
-                for over in under_way:
-                    over.set()
+        # The loop waits for input with no limit only when no callback is
+        # ready and no timer is set.
+        selector: Any = asyncio.get_running_loop()._selector  # type: ignore[attr-defined]
+        select = selector.select
 
-        releasing = asyncio.ensure_future(release())
+        def select_or_release(timeout: float | None = None) -> Any:
+            if timeout is not None:
+                return select(timeout)
+            if not self._open:
+                found = select(120)
+                assert found, "nothing is left to run, and the work is not over"
+                return found
+            under_way, self._open = self._open, []
+            for over in under_way:
+                over.set()
+            return select(0)
+
+        selector.select = select_or_release
         try:
-            return await asyncio.wait_for(work, timeout=120)
+            return await work
         finally:
-            releasing.cancel()
+            selector.select = select
 
 
 @pytest.mark.asyncio
@@ -2859,6 +2868,7 @@ async def test_one_probe_pass_keeps_gateway_accounting_probes_ordered(
     from trusted_router.synthetic import cli as cli_module
 
     events: list[str] = []
+    held = _Held()
 
     async def fake_run_synthetic_once(*_args: Any, **_kwargs: Any) -> list[SyntheticProbeSample]:
         events.append("synthetic-start")
@@ -2869,16 +2879,14 @@ async def test_one_probe_pass_keeps_gateway_accounting_probes_ordered(
 
     async def fake_billing_probe(*_args: Any, **_kwargs: Any) -> list[SyntheticProbeSample]:
         events.append("billing-start")
-        for _ in range(2):
-            await asyncio.sleep(0)
+        await held.hold()
         events.append("billing-end")
         return [_sample(id="billing", probe_type="gateway_authorize_settle", status="up")]
 
     async def fake_fallback_probe(*_args: Any, **_kwargs: Any) -> list[SyntheticProbeSample]:
         assert "billing-end" in events
         events.append("fallback-start")
-        for _ in range(2):
-            await asyncio.sleep(0)
+        await held.hold()
         events.append("fallback-end")
         return [_sample(id="fallback", probe_type="provider_fallback", status="up")]
 
@@ -2899,14 +2907,14 @@ async def test_one_probe_pass_keeps_gateway_accounting_probes_ordered(
     monkeypatch.setattr(cli_module, "gateway_fallback_probe", fake_fallback_probe)
     monkeypatch.setattr(cli_module, "client_telemetry_canary_probe", fake_canary_probe)
 
-    samples = await cli_module._one_probe_pass(
+    samples = await held.drive(cli_module._one_probe_pass(
         settings=Settings(environment="test", api_base_url="https://api.trustedrouter.com/v1"),
         monitor_region="us-central1",
         control_plane="https://trustedrouter.com",
         internal_token="internal",  # noqa: S106 - test placeholder.
         api_key="sk-tr-test",
         timeout=httpx.Timeout(1),
-    )
+    ))
 
     assert [sample.probe_type for sample in samples] == [
         "tls_health",
@@ -2916,7 +2924,7 @@ async def test_one_probe_pass_keeps_gateway_accounting_probes_ordered(
     ]
     assert events.index("billing-end") < events.index("fallback-start")
     # The canary is not a ledger probe; it runs after the ordered pair.
-    assert events.index("fallback-start") < events.index("canary")
+    assert events.index("fallback-end") < events.index("canary")
 
 
 @pytest.mark.asyncio

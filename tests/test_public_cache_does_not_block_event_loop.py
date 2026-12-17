@@ -20,10 +20,16 @@ by a different route.
 
 from __future__ import annotations
 
+import _socket
 import asyncio
+import os
+import queue
+import select
+import selectors
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from contextlib import suppress
 from typing import Any
 
@@ -36,65 +42,110 @@ from trusted_router.routes import public as public_routes
 HANG_GUARD_SECONDS = 120
 
 
+_LOCKS = (type(threading.Lock()), type(threading.RLock()))
+_OF_THE_LOOP = tuple(
+    os.path.dirname(module.__file__) if module is asyncio else module.__file__
+    for module in (threading, selectors, asyncio)
+)
+
+
+def _waits(call: Any) -> str | None:
+    """The name of a call of the interpreter's own that can wait."""
+    owner = getattr(call, "__self__", None)
+    if isinstance(owner, _LOCKS) and call.__name__ == "acquire":
+        return "lock.acquire"
+    if isinstance(owner, queue.SimpleQueue) and call.__name__ == "get":
+        return "SimpleQueue.get"
+    if isinstance(owner, _socket.socket) and call.__name__ in {"accept", "connect", "recv", "recv_into"}:
+        return f"socket.{call.__name__}"
+    return {time.sleep: "time.sleep", select.select: "select.select"}.get(call)
+
+
 @pytest.fixture
-def waits_on_the_loop(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+def waits_on_the_loop() -> Iterator[list[str]]:
     """Who waited on the event loop's own thread, where every other request
-    waits with them, even if the wait had a limit. A future's result, an
-    event, a queue and a semaphore all wait on a Condition."""
+    waits with them, even if the wait had a limit. Every call on this thread is
+    seen. A future, an event, a semaphore and a Queue wait on a Condition. A
+    call that only asks, with a limit of nothing, is not a wait, and neither is
+    a new thread's word that it runs, or what the loop itself does."""
     found: list[str] = []
 
-    def on_the_loop() -> bool:
-        return asyncio._get_running_loop() is not None
+    def see(frame: Any, event: str, arg: Any) -> None:
+        if asyncio._get_running_loop() is None:
+            return
+        kind = None
+        if event == "call":
+            kind = {
+                threading.Condition.wait.__code__: "Condition.wait",
+                threading.Thread.join.__code__: "Thread.join",
+            }.get(frame.f_code)
+            if kind is None or frame.f_locals["timeout"] == 0:
+                return
+            frame = frame.f_back
+            while frame.f_code.co_filename == threading.__file__:
+                if frame.f_code is threading.Thread.start.__code__:
+                    return
+                frame = frame.f_back
+        elif event == "c_call":
+            kind = _waits(arg)
+        if kind is not None and not frame.f_code.co_filename.startswith(_OF_THE_LOOP):
+            found.append(f"{kind} in {frame.f_code.co_name}")
 
-    condition_wait, join, sleep = threading.Condition.wait, threading.Thread.join, time.sleep
-
-    def watched_wait(self: threading.Condition, timeout: float | None = None) -> bool:
-        caller: Any = sys._getframe(1)
-        if caller.f_code is threading.Event.wait.__code__:
-            caller = caller.f_back
-        # A new thread says that it runs before start() returns.
-        if on_the_loop() and caller.f_code is not threading.Thread.start.__code__:
-            found.append(caller.f_code.co_name)
-        return condition_wait(self, timeout)
-
-    def watched_join(self: threading.Thread, timeout: float | None = None) -> None:
-        if on_the_loop():
-            found.append("Thread.join")
-        join(self, timeout)
-
-    def watched_sleep(seconds: float) -> None:
-        if on_the_loop():
-            found.append("time.sleep")
-        sleep(seconds)
-
-    monkeypatch.setattr(threading.Condition, "wait", watched_wait)
-    monkeypatch.setattr(threading.Thread, "join", watched_join)
-    monkeypatch.setattr(time, "sleep", watched_sleep)
-    return found
+    sys.setprofile(see)
+    try:
+        yield found
+    finally:
+        sys.setprofile(None)
 
 
 def test_a_wait_on_the_loop_is_seen(waits_on_the_loop: list[str]) -> None:
     """The fixture itself: each kind of wait is found on the loop's thread,
-    and none on another."""
+    and none on another, nor a call that only asks. Each limit here is reached
+    whatever the time it takes."""
     from concurrent.futures import Future, ThreadPoolExecutor
 
-    def all_kinds() -> None:
+    def waits() -> None:
         with suppress(TimeoutError):
-            Future[None]().result(timeout=0)
-        threading.Event().wait(timeout=0)
+            Future[None]().result(timeout=0.001)
+        threading.Event().wait(timeout=0.001)
+        threading.Semaphore(0).acquire(timeout=0.001)
+        with suppress(queue.Empty):
+            queue.Queue[None]().get(timeout=0.001)
+        with suppress(queue.Empty):
+            queue.SimpleQueue[None]().get(timeout=0.001)
+        lock = threading.Lock()
+        with lock:
+            lock.acquire(timeout=0.001)
         thread = threading.Thread(target=lambda: None)
         thread.start()
         thread.join()
         time.sleep(0)
+        select.select([], [], [], 0)
+
+    async def asks() -> None:
+        threading.Semaphore(0).acquire(timeout=0)
+        threading.Semaphore(0).acquire(blocking=False)
+        assert await asyncio.to_thread(lambda: "done") == "done"
 
     async def scenario() -> None:
-        all_kinds()
+        waits()
 
     with ThreadPoolExecutor(1) as pool:
-        pool.submit(all_kinds).result()
+        pool.submit(waits).result()
+    asyncio.run(asks())
     assert waits_on_the_loop == []
     asyncio.run(scenario())
-    assert waits_on_the_loop == ["result", "all_kinds", "Thread.join", "time.sleep"]
+    assert waits_on_the_loop == [
+        "Condition.wait in result",
+        "Condition.wait in waits",
+        "Condition.wait in waits",
+        "Condition.wait in get",
+        "SimpleQueue.get in waits",
+        "lock.acquire in waits",
+        "Thread.join in waits",
+        "time.sleep in waits",
+        "select.select in waits",
+    ]
 
 
 @pytest.mark.anyio
