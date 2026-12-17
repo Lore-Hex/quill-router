@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import re
+import runpy
 import select
 import selectors
 import signal
@@ -16,8 +17,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Coroutine, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Coroutine, Iterable, Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace
 from typing import IO, Any
@@ -1095,6 +1096,15 @@ def _assert_closed(fd: int | None) -> None:
     assert exc.value.errno == errno.EBADF
 
 
+def _close_left_open(writers: Iterable[int], pipe: os.stat_result) -> None:
+    """Close those of `writers` that the code left open: those that are still
+    `pipe`, for the number of one it closed may be another file's by now."""
+    for fd in writers:
+        with suppress(OSError):
+            if os.path.samestat(os.fstat(fd), pipe):
+                os.close(fd)
+
+
 def _is_open(fd: int) -> bool:
     try:
         os.fstat(fd)
@@ -1104,11 +1114,14 @@ def _is_open(fd: int) -> bool:
 
 
 class _DeferredThread(threading.Thread):
-    """A thread that the test runs itself, where it likes: alive from its start
-    to its end, as any other. `made` gets each, started or not."""
+    """The pulse's thread, which the test runs itself, where it likes: alive from
+    its start to its end, as any other. `made` gets each, started or not."""
 
     def __init__(self, made: list[_DeferredThread], *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        self.diag: stall_dump.LoopStallDiagnostics = kwargs["target"].__self__
+        self.writers = [fd for fd in (kwargs["args"][0], self.diag._fd) if fd is not None]
+        self.pipe = os.fstat(self.writers[0])
         self.ran = self._alive = False
         made.append(self)
 
@@ -1124,6 +1137,17 @@ class _DeferredThread(threading.Thread):
             super().run()
         finally:
             self._alive = False
+
+    def end(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Leave neither a sampler that runs nor a pipe of its behind."""
+        self.diag.stop()
+        self.diag._startup_finished.set()  # The pulse waits for it with no limit.
+        try:
+            if not self.ran:
+                with _refusing_waits(monkeypatch):
+                    self.run()
+        finally:
+            _close_left_open(self.writers, self.pipe)
 
 
 class _FakeProcess:
@@ -1305,8 +1329,8 @@ def _drive_pulse(
     os.set_blocking(pipe_r, False)
     os.set_blocking(pipe_w, False)
     pulse_fd = os.dup(pipe_w)
+    pipe = os.fstat(pipe_w)
     proc = process if process is not None else _FakeProcess()
-    entered = False
     failures = stall_dump.DIAGNOSTIC_FAILURES
     pulse = 0  # The thread it runs in, but for its own wait.
 
@@ -1340,8 +1364,8 @@ def _drive_pulse(
             before_pulse(clock, diag)
 
         def run() -> None:
-            nonlocal entered, pulse
-            entered, pulse = True, threading.get_ident()
+            nonlocal pulse
+            pulse = threading.get_ident()
             try:
                 diag._pulse(pulse_fd)
             finally:
@@ -1370,9 +1394,7 @@ def _drive_pulse(
         _assert_closed(pulse_fd)
         return diag, stop, proc, dump.read_text(), bytes(beats)
     finally:
-        if not entered:
-            os.close(pulse_fd)
-            os.close(pipe_w)
+        _close_left_open((pulse_fd, pipe_w), pipe)
         if not helper_gone:
             os.close(pipe_r)
         os.close(dump_fd)
@@ -1406,12 +1428,12 @@ def _drive_sample_parent(
     thresholds: tuple[float, ...] = (5.0, 15.0),
     start: float = 100.0,
 ) -> list[tuple[int, str]]:
-    """Run the helper over `steps`, the last of which must end it."""
+    """Run the helper's program, with production's arguments, over `steps`, the
+    last of which must end it."""
     clock = [start]
     pending = list(steps)
     chunks: list[bytes] = []
     written: list[tuple[int, str]] = []
-    monkeypatch.setattr(stall_dump, "time", SimpleNamespace(monotonic=lambda: clock[0]))
 
     def fake_getppid() -> int:
         if pending:
@@ -1436,15 +1458,21 @@ def _drive_sample_parent(
         assert fd == 0
         return chunks.pop(0)
 
-    def fake_write(fd: int, data: bytes) -> bool:
+    def fake_write(fd: int, data: bytes) -> int:
         written.append((fd, data.decode("ascii")))
-        return True
+        return len(data)
 
-    monkeypatch.setattr(stall_dump.os, "getppid", fake_getppid)
-    monkeypatch.setattr(stall_dump.select, "select", fake_select)
-    monkeypatch.setattr(stall_dump.os, "read", fake_read)
-    monkeypatch.setattr(stall_dump, "_write", fake_write)
-    stall_dump._sample_parent(parent_pid, pulse_seconds, thresholds)
+    program = str(Path(stall_dump.__file__).resolve())
+    argv = [program, str(parent_pid), str(pulse_seconds), *(str(value) for value in thresholds)]
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+        patch.setattr(os, "getppid", fake_getppid)
+        patch.setattr(select, "select", fake_select)
+        patch.setattr(os, "read", fake_read)
+        patch.setattr(os, "write", fake_write)
+        patch.setattr(sys, "argv", argv)
+        runpy.run_path(program, run_name="__main__")
+    assert all(parent != parent_pid for _, _, parent in pending), "the helper ended early"
     return written
 
 
@@ -2176,6 +2204,8 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
     failures = stall_dump.DIAGNOSTIC_FAILURES
     procs: list[_FakeProcess] = []
     helper_reads: list[int] = []
+    writers: list[int] = []
+    pipes: list[os.stat_result] = []
     told_to_end: list[bool] = []
     original_start = threading.Thread.start
 
@@ -2201,6 +2231,10 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
         events.append("popen")
         helper_reads.append(os.dup(kwargs["stdin"]))  # type: ignore[arg-type]
         os.set_blocking(helper_reads[-1], False)
+        writer = made[-1]._fd
+        assert writer is not None
+        writers.append(writer)
+        pipes.append(os.fstat(writer))
         if mode == "spawn":
             entered.set()
             wait_for_release()
@@ -2221,6 +2255,8 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
     def fake_start(self: threading.Thread) -> None:
         if self.name == "loop-stall-pulse" and mode == "cleanup":
             raise RuntimeError("pulse startup failure")
+        if self.name == "loop-stall-pulse":
+            writers.append(self._args[0])  # type: ignore[attr-defined]
         original_start(self)
 
     def serve_until_done(work: Coroutine[Any, Any, Any]) -> None:
@@ -2300,6 +2336,8 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
         for thread in threading.enumerate():
             if thread.name.startswith("loop-stall"):
                 thread.join(THREAD_GUARD)
+        for pipe in pipes:
+            _close_left_open(writers, pipe)
         for helper_read in helper_reads:
             os.close(helper_read)
         os.close(fd)
@@ -2396,17 +2434,14 @@ def test_production_stall_thresholds_and_exit_budget(
         assert all("python_progress=running" in line for line in samples), logs
         assert diag._thresholds == (5.0, 15.0)
     finally:
-        if diag is not None and not diag._finished.is_set():
+        if diag is not None:
             diag.stop()
-            diag._startup_finished.set()  # The pulse waits for it with no limit.
-            for pulse in pulses:
-                if not pulse.ran:
-                    with _refusing_waits(monkeypatch):
-                        pulse.run()
-            if bootstrap:
-                start_fn, start_args = bootstrap.pop()
-                with _refusing_waits(monkeypatch):
-                    start_fn(*start_args)
+        if bootstrap:
+            start_fn, start_args = bootstrap.pop()
+            with _refusing_waits(monkeypatch):
+                start_fn(*start_args)
+        for pulse in pulses:
+            pulse.end(monkeypatch)
         for fd in helper_reads:
             os.close(fd)
         os.close(dump_fd)
@@ -2552,11 +2587,8 @@ def test_failed_second_sampler_cannot_stop_live_owner(
     finally:
         for sampler in samplers:
             sampler.stop()
-            sampler._startup_finished.set()  # The pulse waits for it with no limit.
         for pulse in pulses:
-            if not pulse.ran:
-                with _refusing_waits(monkeypatch):
-                    pulse.run()
+            pulse.end(monkeypatch)
         os.close(fd)
 
 
