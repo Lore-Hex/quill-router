@@ -803,11 +803,13 @@ func blockedCount(fn, reason string) int {
 }
 
 // giveWay is for a holder of a lease's lock that takes it again as soon as it
-// lets go, a batch at a time. It holds on until another goroutine waits for a
-// lock in one of fns, and has waited so long that a sync.Mutex goes to it: one
-// that has waited a millisecond is next, whoever else asks. So the waiter has
-// the lock within two batches, however fast or slow the machine. Once over
-// says so, nothing is waited for.
+// lets go, a batch at a time. It holds on until another goroutine is blocked
+// on a lock in one of fns, and then for 2 ms more. A sync.Mutex goes to a
+// waiter that was woken, found the lock taken, and had waited over 1 ms by
+// then (Go's own rule, on the real clock). So the waiter loses the lock once
+// at most: the next batch holds on until it is blocked again, and the lock is
+// then its own. The 2 ms are no limit: a slow machine only waits longer. Once
+// over says so, nothing is waited for.
 func giveWay(over func() bool, fns ...string) {
 	waits := func(fn string) bool { return blockedCount(fn, "sync.Mutex.Lock") > 0 }
 	for !over() && !slices.ContainsFunc(fns, waits) {

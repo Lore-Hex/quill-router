@@ -582,6 +582,7 @@ func TestStopEndsAHandOff(t *testing.T) {
 		defer openHold()
 		sp.mu.Lock()
 		sp.drainGate, sp.drainBegun, sp.drainHold, sp.drainReturned = make(chan struct{}), begun, hold, make(chan struct{})
+		sp.drainCancelled = make(chan struct{})
 		sp.mu.Unlock()
 		done := make(chan error, 1)
 		go func() { done <- f.owner.Handoff(context.Background()) }()
@@ -599,7 +600,13 @@ func TestStopEndsAHandOff(t *testing.T) {
 			f.owner.Stop()
 			close(stopped)
 		}()
-		time.Sleep(150 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-sp.drainCancelled:
+		default:
+			t.Fatal("Stop did not end the draining write at once")
+		}
+		time.Sleep(time.Minute)
 		synctest.Wait()
 		select {
 		case <-stopped:
@@ -857,8 +864,18 @@ func TestAHandOffKeepsToItsDeadline(t *testing.T) {
 		g.admit(t, 1, false)
 	}
 	before = len(g.log.attemptsFrom(time.Time{}))
+	var was, is runtime.MemStats
+	runtime.ReadMemStats(&was)
 	if err := g.owner.Handoff(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&is)
+	// What it allocates tells its work, on a slow machine as on a fast one:
+	// a chunk encoded again for each hold it takes would come to megabytes
+	// for every hold.
+	per := (is.TotalAlloc - was.TotalAlloc) / 8000
+	if per > 8<<10 {
+		t.Fatalf("8,000 holds handed off with %d bytes allocated for each", per)
 	}
 	chunks, m := handoffRecords(t, g)
 	if len(chunks) == 0 || m == nil || m.Manifest.Chunks != len(chunks) || len(m.Manifest.Seqs) != len(chunks) {
@@ -1124,6 +1141,7 @@ func TestAHandOffLetsGoAtItsDeadline(t *testing.T) {
 		defer openHold()
 		sp.mu.Lock()
 		sp.drainGate, sp.drainBegun, sp.drainHold, sp.drainReturned = make(chan struct{}), begun, hold, make(chan struct{})
+		sp.drainCancelled = make(chan struct{})
 		sp.mu.Unlock()
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -1161,6 +1179,13 @@ func TestAHandOffLetsGoAtItsDeadline(t *testing.T) {
 			f.owner.Stop()
 			close(stopped)
 		}()
+		synctest.Wait()
+		select {
+		case <-sp.drainCancelled:
+		default:
+			t.Fatal("Stop left the draining write running")
+		}
+		time.Sleep(time.Minute)
 		synctest.Wait()
 		select {
 		case <-stopped:
@@ -1469,6 +1494,7 @@ func TestALetAfterTheLeaseLeftWaitsForItToStop(t *testing.T) {
 		defer openHold()
 		sp.mu.Lock()
 		sp.drainGate, sp.drainBegun, sp.drainHold, sp.drainReturned = make(chan struct{}), begun, hold, make(chan struct{})
+		sp.drainCancelled = make(chan struct{})
 		sp.mu.Unlock()
 		f.lease.Close()
 		renew(t, f)
@@ -1491,7 +1517,13 @@ func TestALetAfterTheLeaseLeftWaitsForItToStop(t *testing.T) {
 			f.owner.Let("lease-1")
 			close(second)
 		}()
-		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-sp.drainCancelled:
+		default:
+			t.Fatal("the lease's draining write was left running")
+		}
+		time.Sleep(time.Minute)
 		synctest.Wait()
 		select {
 		case <-first:
@@ -1604,6 +1636,7 @@ func TestAHandOffLetsGoDuringAFinalDrain(t *testing.T) {
 		defer openHold()
 		sp.mu.Lock()
 		sp.drainGate, sp.drainBegun, sp.drainHold, sp.drainReturned = make(chan struct{}), begun, hold, make(chan struct{})
+		sp.drainCancelled = make(chan struct{})
 		sp.mu.Unlock()
 		f.lease.Close()
 		renew(t, f)
@@ -1651,6 +1684,13 @@ func TestAHandOffLetsGoDuringAFinalDrain(t *testing.T) {
 		}()
 		synctest.Wait()
 		select {
+		case <-sp.drainCancelled:
+		default:
+			t.Fatal("Stop left the draining write running")
+		}
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		select {
 		case <-stopped:
 			t.Fatal("Stop returned while a draining write ran")
 		default:
@@ -1676,6 +1716,7 @@ func TestAHandOffLetsGoDuringAFinalDrain(t *testing.T) {
 func TestAReleaseSkipsAHoldThatHeartbeated(t *testing.T) {
 	endsWithinAMinute(t)
 	f, _ := releaseFixture(t)
+	f.owner.cfg.AnswerWait = time.Minute
 	f.lease.mu.Lock()
 	f.lease.allocation = 1 << 40
 	f.lease.mu.Unlock()
@@ -1779,6 +1820,9 @@ func TestAHandOffInterruptsARepublish(t *testing.T) {
 		t.Fatalf("a hand-off whose time ran out: %v", err)
 	}
 	afterHandoff := int(republished.Load())
+	if _, ok := f.owner.Lease("lease-1"); ok {
+		t.Fatal("the hand-off kept the lease")
+	}
 	f.owner.Stop()
 	if afterHandoff == 0 || afterHandoff >= holds || afterHandoff%republishBatch != 0 {
 		t.Fatalf("republished %d records before the hand-off returned, want whole batches of %d, fewer than %d",

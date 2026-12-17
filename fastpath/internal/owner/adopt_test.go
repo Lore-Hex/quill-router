@@ -27,15 +27,16 @@ type fakeRecords struct {
 	auths   []string
 	data    [][]byte
 	// hold, when set, holds each acknowledgement until it closes; afterHold,
-	// when set, holds a cancelled wait until it closes; waited, when set,
-	// hears of each held wait's end; begun, when set, hears of each publish.
-	hold, afterHold, waited, begun chan struct{}
+	// when set, holds a cancelled wait until it closes; cancelled, when set,
+	// hears of each such wait, waited of each held wait's end, and begun of
+	// each publish.
+	hold, afterHold, cancelled, waited, begun chan struct{}
 }
 
 type recordAnswer struct {
-	id                      string
-	err                     error
-	hold, afterHold, waited chan struct{}
+	id                                 string
+	err                                error
+	hold, afterHold, cancelled, waited chan struct{}
 }
 
 func (a recordAnswer) Wait(ctx context.Context) (string, error) {
@@ -46,6 +47,9 @@ func (a recordAnswer) Wait(ctx context.Context) (string, error) {
 		select {
 		case <-a.hold:
 		case <-ctx.Done():
+			if a.cancelled != nil {
+				a.cancelled <- struct{}{}
+			}
 			if a.afterHold != nil {
 				<-a.afterHold
 			}
@@ -70,7 +74,8 @@ func (r *fakeRecords) Publish(authorization, kind string, data []byte) Waiter {
 		default:
 		}
 	}
-	return recordAnswer{id: fmt.Sprintf("m%d", len(r.auths)), hold: r.hold, afterHold: r.afterHold, waited: r.waited}
+	return recordAnswer{id: fmt.Sprintf("m%d", len(r.auths)), hold: r.hold, afterHold: r.afterHold,
+		cancelled: r.cancelled, waited: r.waited}
 }
 
 func (r *fakeRecords) published() ([]string, [][]byte) {
@@ -505,7 +510,7 @@ func TestRenewalRoundsRunOneAtATime(t *testing.T) {
 func TestStoppingEndsARenewalRound(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		f, sp, _ := adoptFixture(t)
-		sp.reading, sp.readsWait, sp.afterCancel = make(chan struct{}, 1), true, 200*time.Millisecond
+		sp.reading, sp.readsWait, sp.afterCancel = make(chan struct{}, 1), true, time.Minute
 		sp.readEnded = make(chan struct{}, 1)
 		rctx, rcancel := context.WithCancel(context.Background())
 		defer rcancel()
@@ -524,27 +529,20 @@ func TestStoppingEndsARenewalRound(t *testing.T) {
 		}()
 		synctest.Wait()
 		began := time.Now()
-		stopped := make(chan struct{})
+		stopped := make(chan time.Duration, 1)
 		go func() {
 			f.owner.Stop()
-			close(stopped)
+			stopped <- time.Since(began)
 		}()
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(2 * time.Minute)
 		synctest.Wait()
 		select {
-		case <-stopped:
-			t.Fatal("Stop returned while a round's read ran")
-		default:
-		}
-		time.Sleep(100 * time.Millisecond)
-		synctest.Wait()
-		select {
-		case <-stopped:
+		case took := <-stopped:
+			if took != time.Minute {
+				t.Fatalf("Stop returned after %v, and the read it ended after a minute", took)
+			}
 		default:
 			t.Fatal("Stop did not return once the read unwound")
-		}
-		if took := time.Since(began); took != 200*time.Millisecond {
-			t.Fatalf("Stop returned after %v, want 200ms", took)
 		}
 		select {
 		case <-sp.readEnded:
@@ -775,7 +773,8 @@ func TestStoppingEndsAReaperPass(t *testing.T) {
 		defer openHold()
 		defer openAfterHold()
 		rec.mu.Lock()
-		rec.hold, rec.afterHold, rec.waited = hold, afterHold, make(chan struct{}, 1)
+		rec.hold, rec.afterHold = hold, afterHold
+		rec.cancelled, rec.waited = make(chan struct{}, 1), make(chan struct{}, 1)
 		rec.mu.Unlock()
 		reaped := make(chan error, 1)
 		go func() { reaped <- f.owner.Reap(ctx) }()
@@ -783,7 +782,6 @@ func TestStoppingEndsAReaperPass(t *testing.T) {
 		if got, _ := rec.published(); len(got) != 1 {
 			t.Fatal("the pass published nothing")
 		}
-		began := time.Now()
 		stopped := make(chan struct{})
 		go func() {
 			f.owner.Stop()
@@ -791,10 +789,18 @@ func TestStoppingEndsAReaperPass(t *testing.T) {
 		}()
 		synctest.Wait()
 		select {
+		case <-rec.cancelled:
+		default:
+			t.Fatal("Stop did not end the pass's wait at once")
+		}
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		select {
 		case <-stopped:
 			t.Fatal("Stop returned while a pass waited on the record topic")
 		default:
 		}
+		began := time.Now()
 		openAfterHold()
 		synctest.Wait()
 		select {
@@ -803,7 +809,7 @@ func TestStoppingEndsAReaperPass(t *testing.T) {
 			t.Fatal("Stop did not return once the pass unwound")
 		}
 		if took := time.Since(began); took != 0 {
-			t.Fatalf("Stop waited %v on a pass held on the record topic", took)
+			t.Fatalf("Stop waited %v after the pass unwound", took)
 		}
 		select {
 		case <-rec.waited:
