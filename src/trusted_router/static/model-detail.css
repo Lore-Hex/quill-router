@@ -692,11 +692,6 @@
   overflow-wrap: anywhere;
 }
 
-/* Links that leave the site carry an arrow. */
-.md-provider-details a[target="_blank"]::after {
-  content: "\00a0\2197";
-}
-
 /* The table already has this figure as a column; stacked rows do not. */
 .md-detail-total {
   display: none;
