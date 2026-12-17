@@ -221,6 +221,7 @@ func newSnapshotEdge(t *testing.T, shadowOn bool, configure func(*Config)) *snap
 	}
 	h.edge = e
 	h.server = httptest.NewServer(e)
+	t.Cleanup(e.FlushPasses) // After the server's handlers.
 	t.Cleanup(h.server.Close)
 	return h
 }

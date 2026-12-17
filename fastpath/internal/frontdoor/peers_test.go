@@ -1,6 +1,7 @@
 package frontdoor
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -405,7 +406,12 @@ func TestACallTheBudgetCutsIsNoEvidence(t *testing.T) {
 				len(f.store.appended) != 1 || f.store.appended[0].Cause != "budget" {
 				t.Fatalf("a refund whose peer the budget cut (%v): %+v, %+v", peerTakes, got, f.store.appended)
 			}
-			withinBudget(t, "a refund whose peer the budget cut", began, f)
+			// The owner's 200 ms, then what the peer took: its 50 ms when it
+			// minds its context.
+			want := 200*time.Millisecond + cmp.Or(peerTakes, 50*time.Millisecond)
+			if took := time.Since(began); took != want {
+				t.Fatalf("a refund whose peer the budget cut (%v) answered after %v, want %v", peerTakes, took, want)
+			}
 			if peerTakes == 0 {
 				if got := f.door.Heartbeat(ctx, HeartbeatOf{Envelope: sealed, GatewaySeq: 1}); got.Status != Retry {
 					t.Fatalf("a heartbeat whose peer the budget cut: %+v", got)

@@ -30,7 +30,13 @@ def stay_in_today(patch: pytest.MonkeyPatch) -> None:
     patch.setattr(spend_windows, "dt", types.SimpleNamespace(**{**vars(dt), "datetime": OneDay}))
 
 
+def unless_it_is_set(patch: pytest.MonkeyPatch) -> None:
+    """A fixture that came first may have set the clock: it stays as it is."""
+    if spend_windows.dt is dt:
+        stay_in_today(patch)
+
+
 @pytest.fixture(autouse=True)
 def one_settle_day(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every test's, by conftest.py; one that sets that clock has its own."""
-    stay_in_today(monkeypatch)
+    unless_it_is_set(monkeypatch)

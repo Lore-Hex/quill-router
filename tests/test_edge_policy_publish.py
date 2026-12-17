@@ -1404,11 +1404,14 @@ def test_without_a_release_the_set_is_the_break_glass_override_alone(key) -> Non
     assert body["accepted_image_digests"] == [DIGEST_A, DIGEST_C] and resolver.refreshes == 1
 
 
-def test_the_real_resolver_refreshes_and_its_failure_is_a_503(key) -> None:
+def test_the_real_resolver_refreshes_and_its_failure_is_a_503(key, monkeypatch) -> None:
     import httpx
 
+    from trusted_router import stage_d_policy
     from trusted_router.stage_d_policy import StageDPolicyResolver
 
+    # The wait for the fetch's thread is a real one: a limit for a hang alone.
+    monkeypatch.setattr(stage_d_policy, "REFRESH_TIMEOUT_SECONDS", 180.0)
     fetches: list[Any] = []
 
     def unreachable(**kwargs: Any) -> Any:

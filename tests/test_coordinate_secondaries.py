@@ -5,6 +5,7 @@ import os
 import signal
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -104,6 +105,21 @@ event('billing')
     return script
 
 
+STARTED_WORKERS: list = []
+
+
+@pytest.fixture(autouse=True)
+def no_worker_outlives_its_test() -> Iterator[None]:
+    """A test that fails on the way may leave the coordinator before it has
+    ended its workers."""
+    yield
+    while STARTED_WORKERS:
+        child = STARTED_WORKERS.pop()
+        if child.poll() is None:
+            os.killpg(child.pid, signal.SIGKILL)
+        type(child).wait(child)
+
+
 def record_children(monkeypatch: pytest.MonkeyPatch) -> list:
     """The workers, as they start. A wait for one to end comes after it was
     told to: before that it would go on until the wait's limit."""
@@ -119,6 +135,7 @@ def record_children(monkeypatch: pytest.MonkeyPatch) -> list:
     def record_child(*args, **kwargs):
         child = popen(*args, **kwargs)
         children.append(child)
+        STARTED_WORKERS.append(child)
         wait = child.wait
 
         def wait_for_the_end(timeout=None):

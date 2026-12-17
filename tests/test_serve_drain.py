@@ -1747,7 +1747,7 @@ def test_helper_reports_only_when_pulses_stop(monkeypatch: pytest.MonkeyPatch) -
 def test_helper_goes_by_the_pulse_interval_it_is_given(monkeypatch: pytest.MonkeyPatch) -> None:
     pack = stall_dump._BEAT.pack
     written = _drive_sample_parent(monkeypatch, [
-        (100.0, pack(b"T", 100.0) + pack(b"P", 100.375), 4242),
+        (100.4375, pack(b"T", 100.0) + pack(b"P", 100.375), 4242),
         (100.5, None, 4242),  # Both are due, but a pulse came within three intervals.
         (100.5625, None, 4242),
         (100.625, None, 4242),
@@ -1792,8 +1792,11 @@ stall_dump.PULSE_SECONDS = 0.05
 # once the test opens the gate: whatever it reports is from after that.
 start_helper = stall_dump.subprocess.Popen
 launched = []
+expected = [str(os.getpid()), "0.05", "0.2", "0.4"]
 def gated_helper(argv, **kwargs):
     launched.append(argv[3:])
+    if argv[3:] != expected:
+        raise OSError("not production's arguments")  # None starts, to hold the pipe open.
     wait = f"import os, sys; os.read({helper_gate}, 1); os.execv(sys.argv[1], sys.argv[1:])"
     kwargs.pop("close_fds")
     return start_helper(
@@ -1877,8 +1880,8 @@ stall_dump._write = tracked_write
 stall_dump.LoopStallDiagnostics._pulse = tracked_pulse
 stall_dump.LoopStallDiagnostics._sample = guarded_sample
 diagnostics = stall_dump.LoopStallDiagnostics(dump_w, 3600)
-assert diagnostics._ready.wait(120)
-assert launched == [[str(os.getpid()), "0.05", "0.2", "0.4"]], launched
+assert diagnostics._startup_finished.wait(120)
+assert diagnostics._ready.is_set() and launched == [expected], launched
 
 def blocked_main():
     buf = ctypes.create_string_buffer(1)

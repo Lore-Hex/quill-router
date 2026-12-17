@@ -3071,10 +3071,16 @@ func TestAuditorTxTrackerOffline(t *testing.T) {
 			case <-time.After(time.Minute):
 				t.Fatal("retry commit call 3 did not start")
 			}
+			// The wait ends as its context did, at a deadline or cancelled.
+			late, cancelLate := context.WithDeadline(context.Background(), time.Unix(0, 0))
+			defer cancelLate()
 			canceledCtx, cancelNow := context.WithCancel(context.Background())
 			cancelNow()
-			if _, err := tr.waitForManifest(canceledCtx, ref, listedSeq); !errors.Is(err, context.Canceled) {
-				t.Fatalf("waitForManifest satisfied by intermediate retry: %v", err)
+			for want, ended := range map[error]context.Context{context.DeadlineExceeded: late,
+				context.Canceled: canceledCtx} {
+				if _, err := tr.waitForManifest(ended, ref, listedSeq); !errors.Is(err, want) {
+					t.Fatalf("waitForManifest satisfied by intermediate retry: %v, want %v", err, want)
+				}
 			}
 
 			waiting := make(chan struct{})

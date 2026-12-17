@@ -118,6 +118,7 @@ func newHarness(t *testing.T) *harness {
 	dialPatiently(edge)
 	h.edge = edge
 	h.server = httptest.NewServer(edge)
+	t.Cleanup(edge.FlushPasses) // After the server's handlers.
 	t.Cleanup(h.server.Close)
 	return h
 }
