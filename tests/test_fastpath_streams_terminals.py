@@ -31,7 +31,7 @@ import pytest
 from fastapi.testclient import TestClient
 from google.api_core.exceptions import DeadlineExceeded
 
-from tests.drain_pass_clock import injected_claim_time, injected_pass_time, pin_every_drain
+from tests.drain_pass_clock import injected_claim_time, injected_pass_time
 from tests.fakes.spanner import _FakeTransaction, _ParamTypes
 from tests.test_fastpath_pilot_route import (
     WORKSPACE,
@@ -109,12 +109,6 @@ class _Fleet:
 
     def paths(self) -> list[str]:
         return [path for path, _ in self.seen]
-
-
-@pytest.fixture(autouse=True)
-def _claims_and_passes_do_not_run_out(monkeypatch: pytest.MonkeyPatch) -> None:
-    """No claim's lease and no pass's budget is spent by how fast the machine is."""
-    pin_every_drain(monkeypatch)
 
 
 @pytest.fixture
@@ -438,6 +432,7 @@ def test_a_refunded_or_released_disposition_records_a_refund(fleet: _Fleet, outc
 def test_every_other_answer_is_pending_and_pushes_the_expiry_never_a_refund(
     fleet: _Fleet, disposition: tuple[int, Any],
 ) -> None:
+    began = dt.datetime.now(dt.UTC)
     store, database, _key, authorization = _reap_pass(fleet, disposition)
     still = store.get_gateway_authorization(authorization.id)
     assert still is not None and not still.settled
@@ -445,7 +440,7 @@ def test_every_other_answer_is_pending_and_pushes_the_expiry_never_a_refund(
     assert not reservation["settled"]
     expires = reservation["expires_at"]
     expires = expires if isinstance(expires, dt.datetime) else dt.datetime.fromisoformat(str(expires).replace("Z", "+00:00"))
-    assert expires > dt.datetime.now(dt.UTC) + dt.timedelta(seconds=250)
+    assert expires >= began + dt.timedelta(seconds=_pilot().heartbeat_grace_seconds)
     assert "/v1/refund" not in fleet.paths()
     assert not _generations(database)
 

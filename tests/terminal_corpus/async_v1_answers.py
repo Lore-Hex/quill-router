@@ -1830,9 +1830,9 @@ def _configure_sharded_leased_key(
     store._leased_key_usage_counts = storage_gcp_leased_key_usage.LeasedKeyUsageShardCache(
         clock=(lambda: 0.0) if clock is None else clock,
     )
-    with _patch_attr(storage_gcp_leased_key_usage, "WAIT_SECONDS", 5.0):
+    with _patch_attr(storage_gcp_leased_key_usage, "WAIT_SECONDS", 120.0):
         assert store._leased_key_usage_shard_count(key_hash) == shard_count
-    assert storage_gcp_leased_key_usage._wait_for_idle_reads(5.0) is True
+    assert storage_gcp_leased_key_usage._wait_for_idle_reads(120.0) is True
 
 
 def _extract_reservation(
@@ -11396,6 +11396,9 @@ def _record_other_storage_fault(fault_id: str, ctx: _FaultContext) -> dict[str, 
             reasoning_tokens=5 if is_cache_hb else 0,
             **fb_kwargs,
         )
+        if is_leased_reap:
+            db.gateway_authorizations[async_v1.AUTH_ID]["lease_id"] = "AbCdEfGhIjKlMnOpQrSt0_"
+        expired_at = storage_gcp_authorize._reap_datetime(db.reservations[async_v1.RESERVATION_ID]["expires_at"])
         if is_fallback_hb:
             auth_before = db.gateway_authorizations[async_v1.AUTH_ID]
             assert json.loads(auth_before["payload"])["model_id"] == "a-lab/billing-v1"
@@ -11430,6 +11433,11 @@ def _record_other_storage_fault(fault_id: str, ctx: _FaultContext) -> dict[str, 
         assert drain_results[0]["claimed"] == 0, (fault_id, drain_results)
         if not is_credit_release_fault:
             assert drain_results[0]["reaped"] == (0 if is_leased_reap else 1), (fault_id, drain_results)
+        if is_leased_reap:
+            # The leased pass asked no one and gave the row one more grace.
+            renewed = storage_gcp_authorize._reap_datetime(db.reservations[async_v1.RESERVATION_ID]["expires_at"])
+            pass_at = dt.datetime.fromtimestamp(async_v1.NOW + 61, dt.UTC)
+            assert expired_at < pass_at and renewed == pass_at + dt.timedelta(seconds=stg.heartbeat_grace_seconds), (fault_id, renewed)
         return rec
     if fault_id in (
         "finish_ordinary_reaper_started_before_request",

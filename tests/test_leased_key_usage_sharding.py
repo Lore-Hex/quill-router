@@ -48,7 +48,7 @@ def _allow_cold_thread_scheduling(monkeypatch: pytest.MonkeyPatch) -> None:
     # Ordinary tests wait for their tiny read rather than racing the production
     # 100 ms cold fallback. Wait-specific tests supply controlled Events.
     from trusted_router import storage_gcp_leased_key_usage as cache_module
-    monkeypatch.setattr(cache_module, 'WAIT_SECONDS', 5.0)
+    monkeypatch.setattr(cache_module, 'WAIT_SECONDS', 120.0)  # a hang guard
 
 
 def _expected(aid: str, n: int) -> int:

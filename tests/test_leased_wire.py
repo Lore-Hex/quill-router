@@ -20,7 +20,7 @@ from starlette.requests import Request
 
 from tests import test_async_settle_handler as async_harness
 from tests import test_fastpath_pilot_route as pilot
-from tests.drain_pass_clock import injected_claim_time, injected_pass_time, pin_every_drain
+from tests.drain_pass_clock import injected_claim_time, injected_pass_time
 from tests.test_async_settle_handler import env  # noqa: F401 - the async harness's fixture
 from tests.test_fastpath_pilot_route import door  # noqa: F401 - the pilot harness's fixture
 from trusted_router import billing_snapshot as billing
@@ -38,12 +38,6 @@ TTL = SETTINGS.async_settle_ticket_ttl_seconds
 # How long after it is issued a ticket verifies: its life less the minute
 # its window is backdated by.
 GOOD = TTL - 60
-
-
-@pytest.fixture(autouse=True)
-def _claims_and_passes_do_not_run_out(monkeypatch: pytest.MonkeyPatch) -> None:
-    """No claim's lease and no pass's budget is spent by how fast the machine is."""
-    pin_every_drain(monkeypatch)
 CREATED = "2026-12-12T10:00:00Z"
 
 
@@ -287,12 +281,23 @@ def test_a_tally_that_fails_fails_no_caller(monkeypatch: pytest.MonkeyPatch) -> 
 # -- where a leased settle is written ----------------------------------------
 
 
+def _begins_a_day_ahead(database: Any, authorization_id: str) -> None:
+    """The hold starts a day from now. Its settle arrives by the real calendar,
+    and no stall of the runner before it outlasts a ticket's good time."""
+    row = database.gateway_authorizations[authorization_id]
+    row["created_at"] += dt.timedelta(days=1)
+    began = row["created_at"].isoformat().replace("+00:00", "Z")
+    row["payload"] = json.dumps({**json.loads(row["payload"]), "created_at": began})
+
+
 def _authorize(key: Any, *, headers: dict[str, str] | None = None) -> dict[str, Any]:
     request = pilot._request()
     if headers:
         raw = list(request.scope["headers"]) + [(name.lower().encode(), value.encode()) for name, value in headers.items()]
         request = Request({**request.scope, "headers": raw})
-    return gateway._authorize_gateway_sync(request, pilot._body(key.hash), pilot._pilot())["data"]
+    authorized = gateway._authorize_gateway_sync(request, pilot._body(key.hash), pilot._pilot())["data"]
+    _begins_a_day_ahead(gateway.spanner_settle_outbox()._database, authorized["authorization_id"])
+    return authorized
 
 
 def test_a_leased_settle_on_the_older_wire_writes_its_line_once(door: Any) -> None:  # noqa: F811
@@ -743,6 +748,7 @@ def test_a_leased_settle_on_async_v1_writes_its_line_from_the_drain(
     cfg.async_settle_fastpath_overlap_workspaces = "ws-v1"
     cfg.parse_fastpath_overlap_workspaces()
     body, auth, _key = async_harness.prepare(env, authorize=async_harness.LEASED)
+    _begins_a_day_ahead(_db, auth.id)
     charge = body["terminal"]["charge_micro"]
     lease = _Door({"/v1/settle": {"Status": "won", "Kind": "settle", "Charge": charge, "Outcome": "", "Cost": 0, "CostKnown": False}})
     client = fd.FrontDoorClient(

@@ -1758,8 +1758,12 @@ def test_the_drain_tick_reads_its_budget_and_lease_again_after_the_attachment(
             # The tick's deadline, exactly.
             monkeypatch.setattr(drain_mod, "_monotonic", lambda: 100.0 + drain_mod._DRAIN_BUDGET_SECONDS)
         else:
-            # The lease ran out while the attachment ran.
-            row.leased_until = dt.datetime.now(dt.UTC).isoformat()
+            # The attachment took the rest of the lease, exactly, by the drain's
+            # clock (tests/drain_pass_clock.py, injected_claim_time).
+            assert row.leased_until is not None
+            ends = dt.datetime.fromisoformat(row.leased_until.replace("Z", "+00:00"))
+            assert drain_mod.dt.datetime.now(dt.UTC) < ends
+            monkeypatch.setattr(drain_mod.dt.datetime, "now", lambda _tz: ends)
         return confirmed
 
     monkeypatch.setattr(drain_mod, "_monotonic", lambda: 100.0)

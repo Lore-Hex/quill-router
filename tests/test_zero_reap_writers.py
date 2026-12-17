@@ -19,7 +19,6 @@ import pytest
 from fastapi import HTTPException
 from google.api_core.exceptions import DeadlineExceeded
 
-from tests.drain_pass_clock import pin_every_drain
 from tests.fakes.spanner import _FakeTransaction, _ParamTypes
 from tests.test_async_settle_handler import _drain_async, call
 from tests.test_fastpath_pilot_route import (
@@ -157,12 +156,6 @@ def _async_refund_body(env: _Env) -> dict[str, Any]:
     refund = copy.deepcopy(env.body)
     refund["terminal"].update(terminal_kind="refund", charge_micro=0)
     return refund
-
-
-@pytest.fixture(autouse=True)
-def _claims_and_passes_do_not_run_out(monkeypatch: pytest.MonkeyPatch) -> None:
-    """No claim's lease and no pass's budget is spent by how fast the machine is."""
-    pin_every_drain(monkeypatch)
 
 
 def _worker_pass() -> dict[str, Any]:

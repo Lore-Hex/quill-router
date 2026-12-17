@@ -515,7 +515,11 @@ def test_an_abandoned_leased_authorization_is_reaped_on_todays_schedule(door: _D
     from trusted_router.services import fastpath_settle
 
     store, database, key = _seed()
-    leased = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
+    body = _body(key.hash)
+    lives = dt.timedelta(seconds=gateway._authorization_ttl_seconds(body.route_type))
+    began = dt.datetime.now(dt.UTC)
+    leased = gateway._authorize_gateway_sync(_request(), body, _pilot())["data"]
+    then = dt.datetime.now(dt.UTC)
     door.answers["/v1/authorize"] = {"Status": "busy"}
     control = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
     leased_auth = store.get_gateway_authorization(leased["authorization_id"])
@@ -524,7 +528,8 @@ def test_an_abandoned_leased_authorization_is_reaped_on_todays_schedule(door: _D
     assert control_auth is not None and control_auth.fastpath_envelope is None
     leased_expiry = _expiry(database.reservations[leased_auth.credit_reservation_id])
     control_expiry = _expiry(database.reservations[control_auth.credit_reservation_id])
-    assert abs(leased_expiry - control_expiry) < dt.timedelta(minutes=1)
+    assert began + lives <= leased_expiry <= then + lives
+    assert then + lives <= control_expiry <= dt.datetime.now(dt.UTC) + lives
     database.gateway_authorizations[leased_auth.id]["lease_id"] = "AbCdEfGhIjKlMnOpQrSt0_"
     after = max(leased_expiry, control_expiry) + dt.timedelta(seconds=1)
     result = store.reap_expired_reservations_result(now=after, limit=10)

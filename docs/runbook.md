@@ -1735,10 +1735,12 @@ leased holds. The `fastpath.leased_reap_overdue` alert fires once the leased pas
 reads a lease that has kept a hold open too long, so an unreached row stays silent
 until a pass reaches it.
 
-Drain tick latency in request logs is a health signal: ~0.1s means nothing to
-do; 15-40s means it is actively reaping a backlog, one claim transaction per
-reaped hold. Sustained 40s+ ticks with `expired_open` not falling means
-investigate for a silent per-row failure.
+Drain tick latency in request logs is a health signal for the work done before
+the answer: the outbox and the unleased holds. ~0.1s means nothing to do; 15-40s
+means it is actively reaping a backlog, one claim transaction per reaped hold.
+Sustained 40s+ ticks with `expired_open` not falling means investigate for a
+silent per-row failure. The leased pass runs after the answer and shows in no
+latency: read its `fastpath leased reap reconciled` line.
 
 A persistently large `reaped` count means upstream abandonment (enclave crashes
 or client disconnects before settle); investigate the enclave, not the drain.

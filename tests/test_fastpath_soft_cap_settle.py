@@ -66,7 +66,7 @@ def _wait_for_the_shard_count(monkeypatch: pytest.MonkeyPatch) -> None:
     # falls back to shard zero after 100 ms; a test waits for its tiny read.
     from trusted_router import storage_gcp_leased_key_usage as cache_module
 
-    monkeypatch.setattr(cache_module, "WAIT_SECONDS", 5.0)
+    monkeypatch.setattr(cache_module, "WAIT_SECONDS", 120.0)  # a hang guard
 
 
 def _capped_key(store: Any, *, limit: int = CAP, shards: int = 1, **key: Any) -> tuple[Any, Any]:
