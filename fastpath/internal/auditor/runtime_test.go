@@ -5500,7 +5500,8 @@ func TestAnAttemptThatEndsAfterItsMinuteTakesNoTime(t *testing.T) {
 				close(resume)
 				within(t, "the attempt", func() { <-done })
 				tl := minute(13)
-				if tl.InFlight != 0 || tl.Attempts != 1 || tl.Successes != 1 || tl.LateAttempts != 1 || tl.LateTotal != 1 {
+				if tl.InFlight != 0 || tl.Attempts != 1 || tl.Successes != 1 || tl.CommittedLeases != 1 || tl.Refusals != 0 ||
+					tl.LateAttempts != 1 || tl.LateTotal != 1 {
 					t.Fatalf("minute 13, the attempt over = %+v", tl)
 				}
 				type counts struct{ callbacks, missing, absent, actual, charged int64 }

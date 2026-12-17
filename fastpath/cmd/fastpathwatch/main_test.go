@@ -362,6 +362,7 @@ func TestALoadIsLookedForTenTimesASecond(t *testing.T) {
 	}{
 		{0, 5 * time.Second, 0, "exited"},
 		{250 * time.Millisecond, 5 * time.Second, 300 * time.Millisecond, "exited"},
+		{time.Second, 5 * time.Second, time.Second, "exited"},
 		{time.Hour, 350 * time.Millisecond, 400 * time.Millisecond, "still running 350ms after it was told to stop"},
 	} {
 		bubble.Test(t, func(t *testing.T) {
