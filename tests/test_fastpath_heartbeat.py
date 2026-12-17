@@ -596,10 +596,10 @@ def test_a_resend_the_budget_cuts_short_is_503_by_the_budget(monkeypatch: pytest
     """The first retry answers at 0.7 s of a 1 s budget; the resend would take
     0.7 s too, past the 0.3 s left. The caller returns 503 while the resend is
     still blocked, proving the resend got only the remaining budget (a fresh
-    1.0 s budget would release it and accept). The call begins between two
-    seconds of the clock, as calls do."""
+    1.0 s budget would release it and accept). The call begins late in a second
+    of the clock, so the first answer is read in the next one."""
     _db, private, boot = _store(leased=True)
-    began = 100.53125
+    began = 100.875
     clock = [began]
     first_waits, second_entered, release = threading.Event(), threading.Event(), threading.Event()
     waits: list[float | None] = []
@@ -748,25 +748,30 @@ def test_a_slow_retry_is_resent_at_once(monkeypatch: pytest.MonkeyPatch) -> None
     assert slept == []
 
 
+@pytest.mark.parametrize(("left", "resends"), [(0.9, False), (1.1, True)], ids=["under", "over"])
 def test_no_resend_with_less_than_the_floor_of_the_budget_left(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, left: float, resends: bool,
 ) -> None:
+    """A tenth of the floor on either side of it decides."""
     _patch_events(monkeypatch)
     clock = [STARTED]
     door = _Door(RETRY, ACCEPT)
     inner = door.transport()
 
     def late(request: httpx.Request) -> httpx.Response:
-        clock[0] = STARTED + 1.5 - fd.HEARTBEAT_RESEND_FLOOR_SECONDS / 2
+        clock[0] = STARTED + 1.5 - fd.HEARTBEAT_RESEND_FLOOR_SECONDS * left
         return inner.handle_request(request)
 
     client = fd.FrontDoorClient(
         lambda _budget: (DOOR,), timeout_seconds=1.5, clock=lambda: clock[0], transport=httpx.MockTransport(late),
-        sleep=lambda _s: pytest.fail("slept with no resend to send"),
+        sleep=lambda _s: pytest.fail("slept past the resend's time"),
     )
     got = client.heartbeat(envelope="e", seq=2, digest=b"\x00" * 32, usage=1, running=1, basis=None)
-    assert got == fd.HeartbeatAnswer(status="retry", deadline=None, resent=False)
-    assert len(door.seen) == 1
+    if resends:
+        assert got.status == "accepted" and got.resent
+    else:
+        assert got == fd.HeartbeatAnswer(status="retry", deadline=None, resent=False)
+    assert len(door.seen) == (2 if resends else 1)
 
 
 def test_the_resend_goes_to_the_next_front_door() -> None:

@@ -39,6 +39,23 @@ from trusted_router.routes import public as public_routes
 LIMIT_SECONDS = 0.1
 
 
+class _WatchedLock:
+    """One of the cache's locks, which can be taken with a limit too."""
+
+    def __init__(self, lock: Any, watch: Callable[[Callable[..., Any]], Callable[..., Any]]) -> None:
+        self._lock = lock
+        self.acquire = watch(lock.acquire)
+
+    def __enter__(self) -> bool:
+        return bool(self.acquire())
+
+    def __exit__(self, *_: Any) -> None:
+        self._lock.release()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._lock, name)
+
+
 def _limits_run_out(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Each limit that runs out, or would, from now to the end of the test. A
     wait that ends by itself can hide that it held up every other request. On
@@ -70,6 +87,23 @@ def _limits_run_out(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     # A future, an event, a semaphore and a queue wait on a condition.
     watch(threading.Condition, "wait", 1)
     watch(selectors.DefaultSelector, "select", 1)
+
+    def watch_lock(acquire: Callable[..., Any]) -> Callable[..., Any]:
+        def watched(blocking: bool = True, timeout: float = -1) -> Any:
+            if timeout > 0 and asyncio._get_running_loop() is loop:
+                found.append(f"a lock for {timeout} s on the loop")
+                raise AssertionError(f"the event loop's thread waits: {found[-1]}")
+            taken = acquire(blocking, timeout)
+            if timeout >= LIMIT_SECONDS and not taken:
+                found.append(f"a lock for {timeout} s in a thread")
+            return taken
+
+        return watched
+
+    locks = (type(threading.Lock()), type(threading.RLock()))
+    for name, value in list(vars(public_routes).items()):
+        if isinstance(value, locks):
+            monkeypatch.setattr(public_routes, name, _WatchedLock(value, watch_lock))
     call_at = loop.call_at
 
     def timer(when: float, callback: Callable[..., Any], *args: Any, **options: Any) -> Any:

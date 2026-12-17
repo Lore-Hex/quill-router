@@ -4083,19 +4083,13 @@ async def test_provider_rotation_probe_has_total_deadline_for_trickling_stream(
     """An httpx read timeout resets on each chunk; total wall time must not."""
     from trusted_router.synthetic import probes as probes_module
 
+    started = skip_waits(monkeypatch)
     loop = asyncio.get_running_loop()
-    now = [1000.53125]
-    monkeypatch.setattr(loop, "time", lambda: now[0])
-    chunks = 0
 
     class _Trickle(httpx.AsyncByteStream):
         async def __aiter__(self) -> AsyncIterator[bytes]:
-            nonlocal chunks
-            while now[0] < 1_100.0:
-                now[0] += 1.0
-                await asyncio.sleep(0)
-                await asyncio.sleep(0)
-                chunks += 1
+            while loop.time() < started + 100:
+                await asyncio.sleep(0.7)
                 yield b" "
 
     class _Deadline:
@@ -4120,13 +4114,13 @@ async def test_provider_rotation_probe_has_total_deadline_for_trickling_stream(
             api_key="sk-test",  # noqa: S106 - test placeholder.
             provider="slow-provider",
             model="slow/model",
-            clock=lambda: now[0],
+            clock=loop.time,
         )
 
     assert sample.status == "error"
     assert sample.error_type == "TimeoutError"
     assert sample.error_status is None
-    assert chunks == 2
+    assert loop.time() - started == pytest.approx(_Deadline.first_token_seconds)
 
 
 @pytest.mark.asyncio
