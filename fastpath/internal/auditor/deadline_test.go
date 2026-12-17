@@ -62,6 +62,23 @@ func atOnce[T any](t *testing.T, what string, ch <-chan T) T {
 	panic("unreachable")
 }
 
+// noTime is for a bubble: f returns with no time gone by. Unlike atOnce, it
+// does for a goroutine that still waits for a mutex, which a bubble never
+// takes for idle.
+func noTime(t *testing.T, what string, f func()) {
+	t.Helper()
+	began := time.Now()
+	f()
+	if took := time.Since(began); took != 0 {
+		t.Fatalf("%s took %v, want no time", what, took)
+	}
+}
+
+// bubbled is f in a bubble, for a subtest.
+func bubbled(f func(*testing.T)) func(*testing.T) {
+	return func(t *testing.T) { bubble.Test(t, f) }
+}
+
 // within runs f, and fails the test if it hangs.
 func within(t *testing.T, what string, f func()) {
 	t.Helper()

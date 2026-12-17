@@ -297,7 +297,9 @@ func (f *fakeLogging) RoundTrip(r *http.Request) (*http.Response, error) {
 	if r.Method != http.MethodPost || r.URL.Path != "/v2/entries:list" || json.Unmarshal(body, &asked) != nil {
 		f.t.Errorf("%s %s %s", r.Method, r.URL.Path, body)
 	}
-	f.asked, f.waited = append(f.asked, asked), append(f.waited, time.Since(f.last))
+	if f.asked, f.waited = append(f.asked, asked), append(f.waited, time.Since(f.last)); len(f.asked) > 6 {
+		f.t.Fatalf("more reads than any case has: they waited %v", f.waited) // on the test's own goroutine
+	}
 	a := fakeAnswer{http.StatusInternalServerError, `{"error":{"code":500,"message":"no more answers"}}`}
 	if len(f.answers) > 0 {
 		a, f.answers = f.answers[0], f.answers[1:]
