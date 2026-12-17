@@ -48,10 +48,14 @@ missing first-token observations and nonpositive elapsed times.
 At 800 routes a sweep takes 33 h 20 min.
 With a stable catalog each selected pair gets one turn, never a traffic bonus.
 Keep provider and comparison anchors, then exact routes in the reviewed seven-day
-non-synthetic usage evidence (presence, not volume), then one host per remaining
-model. Next, include other eligible hosts for the reviewed comparison and
-anchor models, taking one additional host per model at a time. This includes
-those exact Featherless models for sustained measurements only, without
+non-synthetic usage evidence (presence, not volume). Fill the remaining fixed
+slots with one host per model, reserving space for the other eligible comparison
+hosts. Interleave those hosts one per model at a time, then put any deferred
+first hosts at the front of the rotating inventory.
+DeepSeek V4.1 Flash comparisons use 1214 instead of 1017. Keep separate
+measurements for Fast, Ultrafast, US, Ultra, Ultra Chat and the two fine-tunes.
+Older releases can still qualify through usage, breadth or rotation. The reviewed
+Featherless comparisons apply to sustained measurements only, without
 changing uptime or pricing probes. Alias utility, newness, provider speed and
 price order the remaining alternatives.
 The last 160 slots rotate through the remaining inventory so low-volume routes

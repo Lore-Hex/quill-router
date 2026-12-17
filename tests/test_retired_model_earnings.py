@@ -164,6 +164,21 @@ def test_owner_earnings_before_normalizes_and_filters_strictly(
         assert _iso_timestamp(parse(canonical)) == canonical
 
 
+@pytest.mark.parametrize("path", ["/v1/earnings", "/v1/user-models/earnings"])
+def test_workspace_management_key_cannot_use_personal_earnings(client: TestClient, path: str) -> None:
+    created = client.post("/v1/keys", headers=HEADERS, json={"name": "manager", "management": True})
+    key = created.json()
+    headers = {"authorization": f"Bearer {key['key']}"}
+    assert client.get("/v1/keys", headers=headers).status_code == 200
+    assert client.get(path, headers=headers).status_code == 403
+    response = client.post(
+        path + "/transfer", headers=headers,
+        json={"workspace_id": key["data"]["workspace_id"], "amount_microdollars": 100},
+    )
+    assert response.status_code == 403
+    assert client.get(path, headers=HEADERS).status_code == 200
+
+
 def test_owner_earnings_api_lists_summary_models_movements_and_transfers(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,

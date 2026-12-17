@@ -196,6 +196,7 @@ PROVIDER_SLUGS = [
     "hixtube",
     "muna",
     "negbeta",
+    "onton",
     "particle",
     "primalabs",
     "liquid",

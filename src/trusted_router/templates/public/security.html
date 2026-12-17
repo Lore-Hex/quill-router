@@ -66,6 +66,19 @@
   </div>
 </section>
 
+<section class="quote-feature" id="gcp-tls-custody">
+  <div>
+    <span class="eyebrow">GCP gateway</span>
+    <h2>Who can use the TLS key?</h2>
+  </div>
+  <div>
+    <p>The gateway terminates TLS inside Confidential Space. To reuse certificates across restarts, it encrypts each cache entry, including private key material, with a fresh AES-256 key. Cloud Storage holds ciphertext and the wrapped key. Cloud KMS wraps that data key, not the TLS private key.</p>
+    <p>Reading the bucket is not enough to decrypt an entry. The <a href="https://github.com/Lore-Hex/quill-cloud-proxy/blob/main/infra/gcp/tls-cache/deny-direct-decrypt.json">TLS key ring policy</a> denies direct encryption and decryption outside the workload identity pool. An eligible workload also needs explicit access for its attested image digest.</p>
+    <p>The signed release list tells clients which images to accept. It is not a list of every image with access to the cache. Earlier releases can retain storage and KMS permissions after they stop serving traffic. Removing an image from the signed list does not revoke those permissions.</p>
+    <p>Cloud administrators with authority to change these controls remain part of the trust model. Public source and Terraform alone do not prove the effective permissions. Review the <a href="https://github.com/Lore-Hex/quill-cloud-proxy/blob/main/docs/runbooks/gcp-tls-cache-cutover.md">custody checks</a> and <a href="https://trust.trustedrouter.com/">signed release evidence</a>. To verify a particular connection, check the attestation against that connection's TLS key. A separate browser check is not a receipt for your request.</p>
+  </div>
+</section>
+
 <section class="quote-feature">
   <div>
     <span class="eyebrow">Source inspection</span>

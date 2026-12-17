@@ -8,8 +8,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
@@ -42,11 +44,13 @@ type fakeReader struct {
 	keyErr    error
 	creditErr error
 	gate      chan struct{}
+	gates     map[string]chan struct{} // a read's own gate, by what started names
 	started   chan string
 	keyReads  map[string]int
 	creditN   map[string]int
-	// delay lengthens every read, widening the windows reads run across.
-	delay time.Duration
+	// afterRead, when set, runs after ReadKeyContext reads the map (outside mu),
+	// widening the window across concurrent evictions.
+	afterRead func()
 }
 
 func newFakeReader() *fakeReader {
@@ -56,11 +60,11 @@ func newFakeReader() *fakeReader {
 
 func (r *fakeReader) wait(ctx context.Context, what string) error {
 	r.mu.Lock()
-	gate, started, delay := r.gate, r.started, r.delay
-	r.mu.Unlock()
-	if delay > 0 {
-		time.Sleep(time.Duration(rand.Int64N(int64(delay))))
+	gate, started := r.gate, r.started
+	if own := r.gates[what]; own != nil {
+		gate = own
 	}
+	r.mu.Unlock()
 	if started != nil {
 		started <- what
 	}
@@ -79,12 +83,16 @@ func (r *fakeReader) ReadKeyContext(ctx context.Context, lookupHash string) (sto
 		return store.KeyContext{}, false, err
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.keyReads[lookupHash]++
-	if r.keyErr != nil {
-		return store.KeyContext{}, false, r.keyErr
-	}
+	keyErr, afterRead := r.keyErr, r.afterRead
 	kc, ok := r.keys[lookupHash]
+	r.mu.Unlock()
+	if afterRead != nil {
+		afterRead()
+	}
+	if keyErr != nil {
+		return store.KeyContext{}, false, keyErr
+	}
 	return kc, ok, nil
 }
 
@@ -139,7 +147,7 @@ var funded = store.CreditState{Shards: 1, Tier: 3}
 
 func newTestCache(t *testing.T, r *fakeReader, c *clock, change ...func(*CacheConfig)) *Cache {
 	t.Helper()
-	cfg := CacheConfig{Reader: r, Clock: c.Now}
+	cfg := CacheConfig{Reader: r, Clock: c.Now, ReadTimeout: time.Minute}
 	for _, f := range change {
 		f(&cfg)
 	}
@@ -157,9 +165,26 @@ func receive(t *testing.T, started <-chan string) {
 	t.Helper()
 	select {
 	case <-started:
-	case <-time.After(5 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("no read began")
 	}
+}
+
+// takesNoTime runs f in a bubble, where a wait of f's own for a read held
+// open would move the clock.
+func takesNoTime(t *testing.T, f func()) {
+	t.Helper()
+	began := time.Now()
+	f()
+	if took := time.Since(began); took != 0 {
+		t.Fatalf("it waited %v beside a read held open", took)
+	}
+}
+
+// receiveAtOnce is receive in a bubble, for a read that nothing may delay.
+func receiveAtOnce(t *testing.T, started <-chan string) {
+	t.Helper()
+	takesNoTime(t, func() { receive(t, started) })
 }
 
 // settle waits for the cache's background reads to answer.
@@ -172,39 +197,45 @@ func start() *clock { return &clock{now: time.Date(2026, 10, 23, 12, 0, 0, 0, ti
 // miss it meanwhile, with its workspace's credit rows after it, and the
 // next lookup is a fresh hit on both.
 func TestAMissPassesColdAndOneReadFillsIt(t *testing.T) {
-	r, c := newFakeReader(), start()
-	r.keys["lh"] = keyContext("lh", "ws", "")
-	r.credits["ws"] = funded
-	gate := make(chan struct{})
-	r.gate = gate
-	cache := newTestCache(t, r, c)
-	var wg sync.WaitGroup
-	for range 64 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if got := cache.Lookup("lh", c.Now()); got.Key != Cold || got.Credit != Cold {
-				t.Errorf("a miss: %+v", got)
-			}
-		}()
-	}
-	wg.Wait()
-	close(gate)
-	cache.settle()
-	if n := r.reads("lh"); n != 1 {
-		t.Fatalf("%d reads of one key", n)
-	}
-	if n := r.creditReads("ws"); n != 1 {
-		t.Fatalf("%d reads of its credit rows", n)
-	}
-	got := cache.Lookup("lh", c.Now())
-	if got.Key != Fresh || !got.Found || !got.Facts.Key.Eligible || got.Facts.Key.WorkspaceID != "ws" ||
-		got.Credit != Fresh || !got.CreditRows || got.CreditState != funded {
-		t.Fatalf("the hit: %+v", got)
-	}
-	if got := cache.Counters(); got.KeyCold != 64 || got.KeyHits != 1 || got.CreditHits != 1 || got.Reads != 2 {
-		t.Fatalf("the counters: %+v", got)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		r, c := newFakeReader(), start()
+		r.keys["lh"] = keyContext("lh", "ws", "")
+		r.credits["ws"] = funded
+		gate := make(chan struct{})
+		r.gate = gate
+		cache := newTestCache(t, r, c)
+		began := time.Now()
+		var wg sync.WaitGroup
+		for range 64 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if got := cache.Lookup("lh", c.Now()); got.Key != Cold || got.Credit != Cold {
+					t.Errorf("a miss: %+v", got)
+				}
+			}()
+		}
+		wg.Wait()
+		if took := time.Since(began); took != 0 {
+			t.Fatalf("64 lookups waited %v for a read held open", took)
+		}
+		close(gate)
+		cache.settle()
+		if n := r.reads("lh"); n != 1 {
+			t.Fatalf("%d reads of one key", n)
+		}
+		if n := r.creditReads("ws"); n != 1 {
+			t.Fatalf("%d reads of its credit rows", n)
+		}
+		got := cache.Lookup("lh", c.Now())
+		if got.Key != Fresh || !got.Found || !got.Facts.Key.Eligible || got.Facts.Key.WorkspaceID != "ws" ||
+			got.Credit != Fresh || !got.CreditRows || got.CreditState != funded {
+			t.Fatalf("the hit: %+v", got)
+		}
+		if got := cache.Counters(); got.KeyCold != 64 || got.KeyHits != 1 || got.CreditHits != 1 || got.Reads != 2 {
+			t.Fatalf("the counters: %+v", got)
+		}
+	})
 }
 
 // TestCreditRowsAreReadOnlyForAKeyInTheCohort: a key the facts put outside
@@ -526,71 +557,73 @@ func TestEvictKeyDropsTheKeyAlone(t *testing.T) {
 // and the entry stays cold; a key read running when another workspace is
 // evicted is kept, its answer naming a workspace not evicted.
 func TestAnEvictionDiscardsAReadRunning(t *testing.T) {
-	for _, evict := range []func(*Cache){
-		func(c *Cache) { c.Evict("lh") },
-		func(c *Cache) { c.EvictKey("lh") },
-		func(c *Cache) { c.EvictWorkspace("ws") },
-	} {
+	bubble.Test(t, func(t *testing.T) {
+		for _, evict := range []func(*Cache){
+			func(c *Cache) { c.Evict("lh") },
+			func(c *Cache) { c.EvictKey("lh") },
+			func(c *Cache) { c.EvictWorkspace("ws") },
+		} {
+			r, c := newFakeReader(), start()
+			r.keys["lh"] = keyContext("lh", "ws", "")
+			r.credits["ws"] = funded
+			gate, started := make(chan struct{}), make(chan string, 4)
+			r.gate, r.started = gate, started
+			cache := newTestCache(t, r, c)
+			cache.Lookup("lh", c.Now())
+			receiveAtOnce(t, started)
+			takesNoTime(t, func() { evict(cache) })
+			close(gate)
+			cache.settle()
+			if got := cache.Lookup("lh", c.Now()); got.Key != Cold {
+				t.Fatalf("a read the eviction discarded was held: %+v", got)
+			}
+			cache.settle()
+			if got := cache.Counters(); got.Voided != 1 || got.Reads != 3 {
+				t.Fatalf("the counters: %+v", got)
+			}
+		}
+		{
+			r, c := newFakeReader(), start()
+			r.keys["lh"] = keyContext("lh", "ws", "")
+			r.credits["ws"] = funded
+			gate, started := make(chan struct{}), make(chan string, 4)
+			r.gate, r.started = gate, started
+			cache := newTestCache(t, r, c)
+			cache.Lookup("lh", c.Now())
+			receiveAtOnce(t, started)
+			takesNoTime(t, func() { cache.EvictWorkspace("elsewhere") })
+			close(gate)
+			cache.settle()
+			if got := cache.Lookup("lh", c.Now()); !got.Usable() {
+				t.Fatalf("a read another workspace's eviction ran beside: %+v", got)
+			}
+			if got := cache.Counters(); got.Voided != 0 || got.Reads != 2 {
+				t.Fatalf("the counters: %+v", got)
+			}
+		}
+		// A workspace's credit read running when it is evicted.
 		r, c := newFakeReader(), start()
 		r.keys["lh"] = keyContext("lh", "ws", "")
 		r.credits["ws"] = funded
-		gate, started := make(chan struct{}), make(chan string, 4)
-		r.gate, r.started = gate, started
 		cache := newTestCache(t, r, c)
 		cache.Lookup("lh", c.Now())
-		receive(t, started)
-		evict(cache)
-		close(gate)
 		cache.settle()
-		if got := cache.Lookup("lh", c.Now()); got.Key != Cold {
-			t.Fatalf("a read the eviction discarded was held: %+v", got)
-		}
-		cache.settle()
-		if got := cache.Counters(); got.Voided != 1 || got.Reads != 3 {
-			t.Fatalf("the counters: %+v", got)
-		}
-	}
-	{
-		r, c := newFakeReader(), start()
-		r.keys["lh"] = keyContext("lh", "ws", "")
-		r.credits["ws"] = funded
+		c.advance(DefaultMaxAge + time.Second)
 		gate, started := make(chan struct{}), make(chan string, 4)
-		r.gate, r.started = gate, started
-		cache := newTestCache(t, r, c)
+		r.set(func(r *fakeReader) { r.gate, r.started = gate, started })
 		cache.Lookup("lh", c.Now())
-		receive(t, started)
-		cache.EvictWorkspace("elsewhere")
+		receiveAtOnce(t, started)
+		receiveAtOnce(t, started)
+		takesNoTime(t, func() { cache.EvictWorkspace("ws") })
 		close(gate)
 		cache.settle()
-		if got := cache.Lookup("lh", c.Now()); !got.Usable() {
-			t.Fatalf("a read another workspace's eviction ran beside: %+v", got)
+		if keys, credits := cache.Len(); keys != 0 || credits != 0 {
+			t.Fatalf("held after the eviction: %d keys, %d credit entries", keys, credits)
 		}
-		if got := cache.Counters(); got.Voided != 0 || got.Reads != 2 {
+		if got := cache.Counters(); got.Voided != 2 {
 			t.Fatalf("the counters: %+v", got)
 		}
-	}
-	// A workspace's credit read running when it is evicted.
-	r, c := newFakeReader(), start()
-	r.keys["lh"] = keyContext("lh", "ws", "")
-	r.credits["ws"] = funded
-	cache := newTestCache(t, r, c)
-	cache.Lookup("lh", c.Now())
-	cache.settle()
-	c.advance(DefaultMaxAge + time.Second)
-	gate, started := make(chan struct{}), make(chan string, 4)
-	r.set(func(r *fakeReader) { r.gate, r.started = gate, started })
-	cache.Lookup("lh", c.Now())
-	receive(t, started)
-	receive(t, started)
-	cache.EvictWorkspace("ws")
-	close(gate)
-	cache.settle()
-	if keys, credits := cache.Len(); keys != 0 || credits != 0 {
-		t.Fatalf("held after the eviction: %d keys, %d credit entries", keys, credits)
-	}
-	if got := cache.Counters(); got.Voided != 2 {
-		t.Fatalf("the counters: %+v", got)
-	}
+	})
 }
 
 // TestTheSizeBoundDropsTheLeastRecentlyUsed: past its size the cache drops
@@ -761,36 +794,44 @@ func TestACancelledRefreshBeginsNoRead(t *testing.T) {
 // than it can read at once takes three quarters of the reads, and a miss
 // meanwhile still finds one.
 func TestARefreshLeavesTheMissesAQuarterOfTheReads(t *testing.T) {
-	r, c := newFakeReader(), start()
-	for i := range 10 {
-		hash := fmt.Sprint("k", i)
-		r.keys[hash] = keyContext(hash, "ws", "")
-	}
-	r.keys["new"] = keyContext("new", "ws", "")
-	r.credits["ws"] = funded
-	cache := newTestCache(t, r, c, func(cfg *CacheConfig) { cfg.Reads = 4 })
-	for i := range 10 {
-		cache.Lookup(fmt.Sprint("k", i), c.Now())
+	bubble.Test(t, func(t *testing.T) {
+		r, c := newFakeReader(), start()
+		for i := range 10 {
+			hash := fmt.Sprint("k", i)
+			r.keys[hash] = keyContext(hash, "ws", "")
+		}
+		r.keys["new"] = keyContext("new", "ws", "")
+		r.credits["ws"] = funded
+		cache := newTestCache(t, r, c, func(cfg *CacheConfig) { cfg.Reads = 4 })
+		for i := range 10 {
+			cache.Lookup(fmt.Sprint("k", i), c.Now())
+			cache.settle()
+		}
+		c.advance(DefaultRefreshEvery)
+		gate, started := make(chan struct{}), make(chan string, 32)
+		r.set(func(r *fakeReader) { r.gate, r.started = gate, started })
+		done := make(chan struct{})
+		go func() { cache.Refresh(context.Background()); close(done) }()
+		for range 3 {
+			receiveAtOnce(t, started)
+		}
+		synctest.Wait()
+		if len(started) != 0 {
+			t.Fatalf("the refresh began %q too", <-started)
+		}
+		takesNoTime(t, func() {
+			cache.Lookup("new", c.Now())
+			if what := <-started; what != "key new" {
+				t.Fatalf("the read begun: %q", what)
+			}
+		})
+		close(gate)
+		<-done
 		cache.settle()
-	}
-	c.advance(DefaultRefreshEvery)
-	gate, started := make(chan struct{}), make(chan string, 32)
-	r.set(func(r *fakeReader) { r.gate, r.started = gate, started })
-	done := make(chan struct{})
-	go func() { cache.Refresh(context.Background()); close(done) }()
-	for range 3 {
-		receive(t, started)
-	}
-	cache.Lookup("new", c.Now())
-	if what := <-started; what != "key new" {
-		t.Fatalf("the read begun: %q", what)
-	}
-	close(gate)
-	<-done
-	cache.settle()
-	if got := cache.Counters(); got.Dropped != 0 {
-		t.Fatalf("the counters: %+v", got)
-	}
+		if got := cache.Counters(); got.Dropped != 0 {
+			t.Fatalf("the counters: %+v", got)
+		}
+	})
 }
 
 // TestTheRequestsInstantJudgesFreshness: a lookup judges an entry at its
@@ -866,101 +907,107 @@ func TestUsable(t *testing.T) {
 // older version, whatever reads ran across the eviction, with lookups,
 // evictions and refreshes at once.
 func TestNoEvictionIsUndone(t *testing.T) {
-	r, c := newFakeReader(), start()
-	r.delay = 200 * time.Microsecond
-	const keys, workspaces = 24, 4
-	versions := make([]int, keys)
-	floors := make([]atomic.Int64, keys)
-	body := func(i int) store.KeyContext {
-		return keyContext(fmt.Sprint("k", i), fmt.Sprint("ws", i%workspaces), fmt.Sprintf(`,"tags":{"v":"%d"}`, versions[i]))
-	}
-	for i := range keys {
-		r.keys[fmt.Sprint("k", i)] = body(i)
-		r.credits[fmt.Sprint("ws", i%workspaces)] = funded
-	}
-	cache := newTestCache(t, r, c, func(cfg *CacheConfig) { cfg.Reads = 6 })
-	version := func(got Read) int64 {
-		for _, tag := range got.Facts.Key.Tags {
-			if tag.Key == "v" {
-				var v int64
-				fmt.Sscan(tag.Value, &v)
-				return v
-			}
+	bubble.Test(t, func(t *testing.T) {
+		r, c := newFakeReader(), start()
+		r.afterRead = func() {
+			time.Sleep(time.Duration(rand.Int64N(int64(200 * time.Microsecond))))
 		}
-		t.Errorf("no version: %+v", got)
-		return -1
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for ctx.Err() == nil {
-			c.advance(time.Second)
-			cache.Refresh(ctx)
+		const keys, workspaces = 24, 4
+		versions := make([]int, keys)
+		floors := make([]atomic.Int64, keys)
+		body := func(i int) store.KeyContext {
+			return keyContext(fmt.Sprint("k", i), fmt.Sprint("ws", i%workspaces), fmt.Sprintf(`,"tags":{"v":"%d"}`, versions[i]))
 		}
-	}()
-	// One evictor, so a key's floor only rises.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		rng := rand.New(rand.NewPCG(1, 2))
-		for ctx.Err() == nil {
-			var moved []int
-			if rng.IntN(2) == 0 {
-				moved = []int{rng.IntN(keys)}
-			} else {
-				ws := rng.IntN(workspaces)
-				for i := ws; i < keys; i += workspaces {
-					moved = append(moved, i)
+		for i := range keys {
+			r.keys[fmt.Sprint("k", i)] = body(i)
+			r.credits[fmt.Sprint("ws", i%workspaces)] = funded
+		}
+		cache := newTestCache(t, r, c, func(cfg *CacheConfig) { cfg.Reads = 6 })
+		version := func(got Read) int64 {
+			for _, tag := range got.Facts.Key.Tags {
+				if tag.Key == "v" {
+					var v int64
+					fmt.Sscan(tag.Value, &v)
+					return v
 				}
 			}
-			r.set(func(r *fakeReader) {
-				for _, i := range moved {
-					versions[i]++
-					r.keys[fmt.Sprint("k", i)] = body(i)
-				}
-			})
-			if len(moved) == 1 {
-				cache.Evict(fmt.Sprint("k", moved[0]))
-			} else {
-				cache.EvictWorkspace(fmt.Sprint("ws", moved[0]%workspaces))
-			}
-			r.set(func(*fakeReader) {
-				for _, i := range moved {
-					floors[i].Store(int64(versions[i]))
-				}
-			})
-			time.Sleep(100 * time.Microsecond)
+			t.Errorf("no version: %+v", got)
+			return -1
 		}
-	}()
-	var fresh atomic.Int64
-	for g := range 6 {
+		ctx, cancel := context.WithCancel(context.Background())
+		var wg sync.WaitGroup
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			rng := rand.New(rand.NewPCG(uint64(g), 9))
 			for ctx.Err() == nil {
-				i := rng.IntN(keys)
-				floor := floors[i].Load()
-				got := cache.Lookup(fmt.Sprint("k", i), c.Now())
-				if got.Key == Fresh && got.Found {
-					fresh.Add(1)
-					if v := version(got); v < floor {
-						t.Errorf("k%d fresh at version %d after its eviction at %d", i, v, floor)
-					}
-				}
+				c.advance(time.Second)
+				cache.Refresh(ctx)
+				time.Sleep(200 * time.Microsecond)
 			}
 		}()
-	}
-	time.Sleep(300 * time.Millisecond)
-	cancel()
-	wg.Wait()
-	cache.settle()
-	cache.checkIndexes(t)
-	if fresh.Load() == 0 || cache.Counters().Evictions == 0 {
-		t.Fatalf("nothing tried: %d fresh, %+v", fresh.Load(), cache.Counters())
-	}
+		// One evictor, so a key's floor only rises.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rng := rand.New(rand.NewPCG(1, 2))
+			for ctx.Err() == nil {
+				var moved []int
+				if rng.IntN(2) == 0 {
+					moved = []int{rng.IntN(keys)}
+				} else {
+					ws := rng.IntN(workspaces)
+					for i := ws; i < keys; i += workspaces {
+						moved = append(moved, i)
+					}
+				}
+				r.set(func(r *fakeReader) {
+					for _, i := range moved {
+						versions[i]++
+						r.keys[fmt.Sprint("k", i)] = body(i)
+					}
+				})
+				if len(moved) == 1 {
+					cache.Evict(fmt.Sprint("k", moved[0]))
+				} else {
+					cache.EvictWorkspace(fmt.Sprint("ws", moved[0]%workspaces))
+				}
+				r.set(func(*fakeReader) {
+					for _, i := range moved {
+						floors[i].Store(int64(versions[i]))
+					}
+				})
+				time.Sleep(100 * time.Microsecond)
+			}
+		}()
+		var fresh atomic.Int64
+		for g := range 6 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				rng := rand.New(rand.NewPCG(uint64(g), 9))
+				for ctx.Err() == nil {
+					i := rng.IntN(keys)
+					floor := floors[i].Load()
+					got := cache.Lookup(fmt.Sprint("k", i), c.Now())
+					if got.Key == Fresh && got.Found {
+						fresh.Add(1)
+						if v := version(got); v < floor {
+							t.Errorf("k%d fresh at version %d after its eviction at %d", i, v, floor)
+						}
+					}
+					time.Sleep(50 * time.Microsecond)
+				}
+			}()
+		}
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+		wg.Wait()
+		cache.settle()
+		cache.checkIndexes(t)
+		if fresh.Load() == 0 || cache.Counters().Evictions == 0 {
+			t.Fatalf("nothing tried: %d fresh, %+v", fresh.Load(), cache.Counters())
+		}
+	})
 }
 
 func TestACacheNeedsSaneNumbers(t *testing.T) {
@@ -989,23 +1036,43 @@ func TestTheCacheUnderConcurrentUse(t *testing.T) {
 		r.keys[hash], r.credits[ws] = keyContext(hash, ws, ""), funded
 	}
 	cache := newTestCache(t, r, c, func(cfg *CacheConfig) { cfg.Size = 25; cfg.Reads = 4 })
-	ctx, cancel := context.WithCancel(context.Background())
+	// Entries to refresh from the start.
+	for i := range keys {
+		cache.Lookup(fmt.Sprint("k", i), c.Now())
+	}
+	cache.settle()
+	// Each goroutine does a fixed amount of work; a minute is the limit for a
+	// hang, of a refresh that gets no turn to read.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	// The lookups begin after a refresh, and refreshes go on until they end.
+	begin := make(chan struct{})
 	var wg sync.WaitGroup
-	var lookups atomic.Int64
+	var lookups, looking atomic.Int64
+	looking.Store(8)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for ctx.Err() == nil {
-			c.advance(time.Second)
+		for i := 0; ctx.Err() == nil && (i < 100 || looking.Load() > 0); i++ {
+			c.advance(DefaultRefreshEvery)
 			cache.Refresh(ctx)
+			if i == 0 {
+				close(begin)
+			}
 		}
 	}()
 	for g := range 8 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer looking.Add(-1)
+			select {
+			case <-begin:
+			case <-ctx.Done():
+				return
+			}
 			rng := rand.New(rand.NewPCG(uint64(g), 7))
-			for i := 0; i < 400; i++ {
+			for range 400 {
 				hash := fmt.Sprint("k", rng.IntN(keys))
 				switch rng.IntN(10) {
 				case 0:
@@ -1019,9 +1086,10 @@ func TestTheCacheUnderConcurrentUse(t *testing.T) {
 			}
 		}()
 	}
-	time.Sleep(50 * time.Millisecond)
-	cancel()
 	wg.Wait()
+	if ctx.Err() != nil {
+		t.Fatal("the refreshes were not over in a minute")
+	}
 	cache.settle()
 	cache.checkIndexes(t)
 	if lookups.Load() == 0 {

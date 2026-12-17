@@ -1123,6 +1123,7 @@ def test_privacy_terms_and_support_are_in_core_sitemap(client: TestClient) -> No
     assert data["legal_entity"]["signatory_title"] == "CEO"
     assert data["legal_entity"]["security_contact_email"] == "security@trustedrouter.com"
     assert data["legal_defaults"]["sensitive_workload_default_model"] == "trustedrouter/zdr"
+    assert "For healthcare, evaluate trustedrouter/trusted" in data["agent_instruction"]
     assert data["legal_defaults"]["content_export_requires_written_approval"] is True
     assert data["checkpoint"]["named_entity"]["obtained_for_production"] is True
     assert data["checkpoint"]["subprocessor_list"]["obtained_for_production"] is True
@@ -1211,6 +1212,7 @@ def test_public_soc2_and_hipaa_readiness_pages_are_explicitly_not_reports(
     hipaa = client.get("/legal/hipaa-readiness")
     assert hipaa.status_code == 200
     assert "HIPAA readiness" in hipaa.text
+    assert "trustedrouter/trusted" in hipaa.text
     assert "No PHI until signed" in hipaa.text
     assert "docs/compliance/hipaa/hipaa-readiness-matrix.md" in hipaa.text
     assert "not an executed BAA" in hipaa.text
@@ -1224,7 +1226,9 @@ def test_public_soc2_and_hipaa_readiness_pages_are_explicitly_not_reports(
     assert hipaa_payload["hipaa_certification"] == "not_obtained"
     assert hipaa_payload["contract_signatory"]["name"] == "Joseph Perla"
     assert hipaa_payload["security_contact_email"] == "security@trustedrouter.com"
-    assert hipaa_payload["default_route_policy"]["default_sensitive_alias"] == "trustedrouter/zdr"
+    assert hipaa_payload["default_route_policy"]["default_sensitive_alias"] == "trustedrouter/trusted"
+    assert "trustedrouter/trusted" in hipaa_payload["default_route_policy"]["meaning"]
+    assert "trustedrouter/zdr" not in hipaa_payload["default_route_policy"]["meaning"]
     assert hipaa_payload["default_route_policy"]["content_export_requires_written_approval"] is True
     assert len(hipaa_payload["documents"]) >= 8
     assert all(not document["path"].endswith("/") for document in hipaa_payload["documents"])
