@@ -50,6 +50,8 @@ DEADLINE = grpc.StatusCode.DEADLINE_EXCEEDED
 NOT_FOUND = grpc.StatusCode.NOT_FOUND
 # Seconds of real time that no passing test comes near.
 GUARD = 120.0
+# A request whose call is given no time.
+NO_TIME = b"no time"
 
 
 class _Call(grpc.RpcError, grpc.Call, grpc.Future):
@@ -228,16 +230,19 @@ def _emitted(caplog: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     """Keeps each record with its thread and what it printed then.
 
     A thread's name and ident may be another's, and a record's arguments may
-    change once it is printed.
+    change once it is printed. One that cannot be printed is kept too.
     """
     handler = caplog.handler
     emitted: list[tuple[threading.Thread, logging.LogRecord, str]] = []
     print_ = handler.format
 
     def note(record: logging.LogRecord) -> str:
-        printed = print_(record)
-        emitted.append((threading.current_thread(), record, printed))
-        return printed
+        printed = "(cannot be printed)"
+        try:
+            printed = print_(record)
+            return printed
+        finally:
+            emitted.append((threading.current_thread(), record, printed))
 
     monkeypatch.setitem(vars(handler), "format", note)
     monkeypatch.setitem(vars(handler), "emitted", emitted)
@@ -916,6 +921,9 @@ class _Server(grpc.GenericRpcHandler):
             context.abort(DEADLINE, "held past the deadline")
 
     def _call(self, request: bytes, context: Any) -> bytes:
+        if request == NO_TIME:
+            # Only the caller's own deadline may end it.
+            assert self.release.wait(GUARD)
         self._arrive(context)
         return request
 
@@ -1006,10 +1014,10 @@ def rounds() -> Iterator[_Rounds]:
 
 def _fail_three_calls(channel: FailoverChannel) -> None:
     call = channel.unary_unary("/test/Call")
-    # One of them has no time at all: its own deadline or the server ends it.
-    for timeout in (GUARD, 0.0, GUARD):
+    # One of them has no time at all, and its own deadline ends it.
+    for request, timeout in ((b"during", GUARD), (NO_TIME, 0.0), (b"during", GUARD)):
         with pytest.raises(grpc.RpcError) as raised:
-            call(b"during", timeout=timeout)
+            call(request, timeout=timeout)
         assert raised.value.code() == DEADLINE
 
 
