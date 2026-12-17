@@ -32,9 +32,18 @@ HANG_GUARD_SECONDS = 120
 def _fake_loop_clock(
     monkeypatch: pytest.MonkeyPatch, start: float = 100.0
 ) -> Callable[[float], Awaitable[None]]:
-    loop = asyncio.get_running_loop()
+    loop: Any = asyncio.get_running_loop()
     now = start
     monkeypatch.setattr(loop, "time", lambda: now)
+    select = loop._selector.select
+
+    def select_at_once(timeout: float | None = None) -> Any:
+        # Only the test moves this clock, so a wait for it would never end.
+        found = select(0)
+        assert found or timeout == 0, "nothing is left to run, and the test is not over"
+        return found
+
+    monkeypatch.setattr(loop._selector, "select", select_at_once)
 
     async def advance(seconds: float) -> None:
         nonlocal now
