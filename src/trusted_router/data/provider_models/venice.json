@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for Venice models whose live /v1/models feed is ahead of the shared snapshot. Verified against https://api.venice.ai/api/v1/models on 2026-06-22.",
   "provider": "venice",
   "source": "https://api.venice.ai/api/v1/models?type=text",
-  "generated_at": "2026-12-17T05:31:48Z",
+  "generated_at": "2026-12-17T21:46:46Z",
   "model_count": 60,
   "models": [
     {
@@ -1635,9 +1635,9 @@
       "context_length": 1000000,
       "max_output_tokens": 131072,
       "routable": true,
-      "input_token_price_per_m": 1000000,
-      "output_token_price_per_m": 5000000,
-      "cached_input_token_price_per_m": 100000
+      "input_token_price_per_m": 2000000,
+      "output_token_price_per_m": 10000000,
+      "cached_input_token_price_per_m": 200000
     },
     {
       "display_name": "GLM 4.7 Flash Heretic",
