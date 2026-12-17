@@ -577,10 +577,10 @@
   },
   "maple": {
     "card_version": 2,
-    "model_count": 2,
+    "model_count": 4,
     "name": "Maple",
     "privacy": "Verified",
-    "route_count": 2,
+    "route_count": 4,
     "route_mode": "Prepaid",
     "slug": "maple"
   },
@@ -694,10 +694,10 @@
   },
   "novita": {
     "card_version": 2,
-    "model_count": 43,
+    "model_count": 54,
     "name": "Novita AI",
     "privacy": "Policy documented",
-    "route_count": 86,
+    "route_count": 108,
     "route_mode": "Prepaid + BYOK",
     "slug": "novita"
   },
@@ -712,10 +712,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 12,
+    "model_count": 11,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 12,
+    "route_count": 11,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -802,11 +802,11 @@
   },
   "phala": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 2,
     "name": "Phala",
     "privacy": "Zero retention",
-    "route_count": 5,
-    "route_mode": "Prepaid + BYOK",
+    "route_count": 2,
+    "route_mode": "BYOK",
     "slug": "phala"
   },
   "poolside": {
@@ -1000,10 +1000,10 @@
   },
   "tinfoil": {
     "card_version": 2,
-    "model_count": 13,
+    "model_count": 14,
     "name": "Tinfoil",
     "privacy": "Verified",
-    "route_count": 22,
+    "route_count": 24,
     "route_mode": "Prepaid + BYOK",
     "slug": "tinfoil"
   },
