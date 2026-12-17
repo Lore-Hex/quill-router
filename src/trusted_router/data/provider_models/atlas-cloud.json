@@ -7203,8 +7203,49 @@
       "input_token_price_per_m": 1400000,
       "output_token_price_per_m": 4400000,
       "cached_input_token_price_per_m": 260000
+    },
+    {
+      "display_name": "GPT 6.3 Astra OAI",
+      "title": "openai/gpt-6.3-astra-oai",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-6.3-astra-oai",
+      "upstream_id": "openai/gpt-6.3-astra-oai",
+      "context_length": 1050000,
+      "max_output_tokens": 131072,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 8000000,
+      "output_token_price_per_m": 40000000,
+      "cached_input_token_price_per_m": 400000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 271999,
+          "input_token_price_per_m": 8000000,
+          "output_token_price_per_m": 40000000,
+          "cached_input_token_price_per_m": 400000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 16000000,
+          "output_token_price_per_m": 60000000,
+          "cached_input_token_price_per_m": 800000
+        }
+      ]
     }
   ],
-  "generated_at": "2026-12-17T10:57:18Z",
-  "model_count": 216
+  "generated_at": "2026-12-17T12:27:05Z",
+  "model_count": 217
 }
