@@ -270,7 +270,9 @@
       "input_token_price_per_m": 59000,
       "output_token_price_per_m": 520000,
       "cached_input_token_price_per_m": 5000,
-      "pricing_source": "https://www.morphllm.com/api/models/json"
+      "pricing_source": "https://www.morphllm.com/api/models/json",
+      "routable": false,
+      "routable_reason": "awaiting-canary"
     },
     {
       "display_name": "DeepSeek V4.1 Flash 1214",
@@ -296,6 +298,6 @@
       "cached_input_token_price_per_m": 3000
     }
   ],
-  "generated_at": "2026-12-17T14:47:15Z",
+  "generated_at": "2026-12-17T17:45:19Z",
   "model_count": 12
 }

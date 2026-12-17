@@ -166,6 +166,7 @@ func leasedRows(scope string) (gwauth.AuthorizationRow, gwauth.ReservationRow) {
 		r.IdempotencyScope = scope
 	}
 	if shared != nil {
+		neverSent.end()
 		if err := seedLeaseErr(context.Background(), shared, a.WorkspaceID, a.LeaseID, nil, nil); err != nil {
 			panic(err)
 		}
@@ -783,7 +784,20 @@ func openFaultStore(t *testing.T, f fault) (*Store, *spanner.Client) {
 		calls[method]++
 		n := calls[method]
 		mu.Unlock()
-		return f(ctx, method, n, func() error { return invoker(ctx, method, req, reply, cc, opts...) })
+		var sent atomic.Bool
+		err := f(ctx, method, n, func() error {
+			sent.Store(true)
+			return invoker(ctx, method, req, reply, cc, opts...)
+		})
+		if commit, ok := req.(*spannerpb.CommitRequest); ok && err != nil && !sent.Load() {
+			neverSent.add(cc, commit)
+			if status.Code(err) == codes.Aborted {
+				// Spanner has ended the transaction it answers so, and the
+				// client begins another.
+				neverSent.end()
+			}
+		}
+		return err
 	}
 	streamInterceptor := func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string,
 		streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
@@ -805,11 +819,53 @@ func openFaultStore(t *testing.T, f fault) (*Store, *spanner.Client) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(neverSent.end)
 	s, err := New(c, testConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
 	return s, c
+}
+
+// neverSent are the commits a fault refused without sending them. Such a
+// commit leaves its transaction open, since the client does not roll back
+// after a commit's error, and the emulator runs one read-write transaction a
+// database at a time: the next one is aborted, again and again, until the
+// emulator gives the open one up, which can take minutes.
+var neverSent unsentCommits
+
+type unsentCommits struct {
+	mu   sync.Mutex
+	open map[string]unsentCommit // by transaction
+}
+
+type unsentCommit struct {
+	cc  *grpc.ClientConn
+	req *spannerpb.RollbackRequest
+}
+
+func (u *unsentCommits) add(cc *grpc.ClientConn, commit *spannerpb.CommitRequest) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.open == nil {
+		u.open = map[string]unsentCommit{}
+	}
+	id := commit.GetTransactionId()
+	u.open[string(id)] = unsentCommit{cc, &spannerpb.RollbackRequest{Session: commit.GetSession(), TransactionId: id}}
+}
+
+// end rolls back each one's transaction. An error is no matter: the client can
+// have sent the commit again since, or have been closed.
+func (u *unsentCommits) end() {
+	u.mu.Lock()
+	open := u.open
+	u.open = nil
+	u.mu.Unlock()
+	for _, c := range open {
+		ctx, cancel := context.WithTimeout(context.Background(), guard)
+		_, _ = spannerpb.NewSpannerClient(c.cc).Rollback(ctx, c.req)
+		cancel()
+	}
 }
 
 // dropFirstCommitAnswer applies the first commit and answers it with code
