@@ -145,10 +145,10 @@
   },
   "chutes": {
     "card_version": 2,
-    "model_count": 15,
+    "model_count": 16,
     "name": "Chutes",
     "privacy": "Verified",
-    "route_count": 30,
+    "route_count": 32,
     "route_mode": "Prepaid + BYOK",
     "slug": "chutes"
   },
@@ -604,10 +604,10 @@
   },
   "mistral": {
     "card_version": 2,
-    "model_count": 17,
+    "model_count": 19,
     "name": "Mistral",
     "privacy": "Policy documented",
-    "route_count": 29,
+    "route_count": 33,
     "route_mode": "Prepaid + BYOK",
     "slug": "mistral"
   },
@@ -622,10 +622,10 @@
   },
   "morph": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 4,
     "name": "Morph",
     "privacy": "Policy documented",
-    "route_count": 5,
+    "route_count": 4,
     "route_mode": "Prepaid",
     "slug": "morph"
   },
@@ -712,10 +712,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 8,
+    "model_count": 12,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 8,
+    "route_count": 12,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
