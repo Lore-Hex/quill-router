@@ -32,6 +32,7 @@ from trusted_router.storage_gcp_channel_failover import (
     FAILOVER_INTERVAL_SECONDS,
     OWN_CONNECTION,
     PROBE_INTERVAL_SECONDS,
+    PROBE_TIMEOUT_SECONDS,
     RETIRE_AFTER_SECONDS,
     STALL_SECONDS,
     ChannelProbe,
@@ -419,13 +420,46 @@ def test_every_kind_of_call_keeps_the_callers_deadline_and_metadata(rig: _Rig, s
     rig.channel.unary_unary(EXECUTE_SQL).with_call(b"b", timeout=seconds, metadata=(("k", "2"),))
     rig.channel.unary_unary(EXECUTE_SQL).future(b"c", timeout=seconds, metadata=(("k", "3"),))
     rig.channel.unary_stream(STREAMING_SQL)(b"d", timeout=seconds, metadata=(("k", "4"),))
+    # Each argument goes through on its own, too.
+    rig.channel.unary_unary(EXECUTE_SQL)(b"e", timeout=seconds)
+    rig.channel.unary_unary(EXECUTE_SQL).with_call(b"f", timeout=seconds)
+    rig.channel.unary_unary(EXECUTE_SQL).future(b"g", timeout=seconds)
+    rig.channel.unary_stream(STREAMING_SQL)(b"h", timeout=seconds)
     assert rig.channels[0].sent == [
         (EXECUTE_SQL, b"a", seconds),
         (EXECUTE_SQL, b"b", seconds),
         (EXECUTE_SQL, b"c", seconds),
         (STREAMING_SQL, b"d", seconds),
+        (EXECUTE_SQL, b"e", seconds),
+        (EXECUTE_SQL, b"f", seconds),
+        (EXECUTE_SQL, b"g", seconds),
+        (STREAMING_SQL, b"h", seconds),
     ]
-    assert rig.channels[0].metadata == [(("k", number),) for number in "1234"]
+    assert rig.channels[0].metadata == [(("k", number),) for number in "1234"] + [None] * 4
+
+
+def test_a_probe_is_waited_for_a_second_past_its_deadline(rig: _Rig) -> None:
+    """The deadline ends a probe that nothing answers. A shorter wait would take
+    an answer in its last second for silence."""
+    waits: list[tuple[str, Any]] = []
+
+    class Probe(_Call):
+        def __init__(self, name: str, code: Any) -> None:
+            super().__init__(code)
+            self.name = name
+
+        def result(self, timeout: Any = None) -> Any:
+            waits.append((self.name, timeout))
+            return super().result(timeout)
+
+    active, standby = rig.channels
+    active.reply = lambda method, _request: Probe("active", DEADLINE) if method == PROBE.method else _Call(DEADLINE)
+    standby.reply = lambda _method, _request: Probe("standby", OK)
+    _fail(rig.channel.unary_unary(EXECUTE_SQL), 3, rig)
+
+    assert rig.channel._active.channel is standby
+    assert active.sent[-1] == standby.sent[0] == (PROBE.method, PROBE.request, PROBE_TIMEOUT_SECONDS)
+    assert waits == [("standby", PROBE_TIMEOUT_SECONDS + 1.0), ("active", PROBE_TIMEOUT_SECONDS + 1.0)]
 
 
 def test_a_stream_that_reaches_its_deadline_extends_the_streak(rig: _Rig) -> None:

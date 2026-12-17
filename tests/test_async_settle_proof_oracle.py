@@ -63,7 +63,7 @@ def wait_until_gone(done, ident):
     deadline = time.monotonic() + GUARD
     while ident in sys._current_frames():
         assert time.monotonic() < deadline, 'raw worker did not exit'
-        time.sleep(0)  # Lets it run.
+        os.sched_yield()  # Lets it run.
 
 
 def guard_unavailable():
@@ -815,7 +815,7 @@ def test_guard_joins_raw_worker_with_profiler_active(monkeypatch, live_at_shutdo
     def sleep(seconds):
         assert 0 < seconds < 1
         joining.set()  # The guarded body has returned, and the guard waits.
-        time.sleep(0)  # Lets the worker run.
+        os.sched_yield()  # Lets the worker run.
     monkeypatch.setattr(frozen_package, 'time', SimpleNamespace(monotonic=time.monotonic, sleep=sleep))
     def worker():
         joining.wait()

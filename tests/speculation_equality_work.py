@@ -7,6 +7,7 @@ file it is given, so tests/fixtures/speculation_v1/_mutate.py counts its edited 
 """
 from __future__ import annotations
 
+import gc
 import importlib.util
 import json
 import operator
@@ -25,9 +26,9 @@ class Work(NamedTuple):
     lines: int
     # Bytes that each line allocates at its most, summed: a copy made in one line.
     allocated: int
-    # Places in the lists of the comparison, and of what it calls, that hold another
-    # item than a line before: a list that closes up over an item taken from its
-    # front, or makes room for one there, moves all the others.
+    # Places, in every list but those compared, that hold another item than a line
+    # before: a list that closes up over an item taken from its front, or makes
+    # room for one there, moves all the others.
     moved: int
 
 
@@ -52,25 +53,28 @@ def _tree(shape: str, nodes: int) -> Any:
     return value
 
 
-def _lists(frame: Any, top: Any) -> dict[tuple[int, str], list[Any]]:
-    """What the lists hold that the frames from top to frame have in their variables."""
-    frames = [frame]
-    while frames[-1] is not top:
-        frames.append(frames[-1].f_back)
-    return {
-        (depth, name): list(value)
-        for depth, held in enumerate(reversed(frames))
-        for name, value in held.f_locals.items() if type(value) is list
-    }
+def _load(path: str) -> Any:
+    spec = importlib.util.spec_from_file_location("counted_protocol", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
-def _count(protocol: Any, shape: str, nodes: int) -> Work:
+def _count(path: str, shape: str, nodes: int) -> Work:
     assert threading.active_count() == 1, threading.enumerate()
     tracemalloc.stop()  # PYTHONTRACEMALLOC may have started it.
+    _load(path)  # For what it imports.
     left, right = _tree(shape, nodes), _tree(shape, nodes)
+    # gc.get_objects() gives only what is made after this, whatever holds it: the
+    # module, a variable of any function, an attribute of an object.
+    gc.disable()
+    gc.freeze()
+    protocol = _load(path)
     top: Any = None
     lines = allocated = moved = held = 0
-    before: dict[tuple[int, str], list[Any]] = {}
+    before: dict[int, tuple[list[Any], tuple[Any, ...]]] = {}
 
     def trace(frame: Any, event: str, _arg: Any) -> Any:
         nonlocal top, lines, allocated, moved, held, before
@@ -81,9 +85,14 @@ def _count(protocol: Any, shape: str, nodes: int) -> Work:
         else:
             return None
         lines += event == "line"
-        now = _lists(frame, top)
-        for place, items in now.items():
-            moved += sum(map(operator.is_not, before.get(place, ()), items))
+        now = {}
+        for value in gc.get_objects():
+            if isinstance(value, list):
+                _value, was = before.get(id(value), (value, ()))
+                others = sum(map(operator.is_not, was, value))
+                moved += others
+                same = not others and len(was) == len(value)
+                now[id(value)] = value, was if same else tuple(value)
         before = now
         if frame is top and event == "return":
             top = None
@@ -103,9 +112,4 @@ def _count(protocol: Any, shape: str, nodes: int) -> Work:
 
 if __name__ == "__main__":
     path, shape, nodes = sys.argv[1:]
-    spec = importlib.util.spec_from_file_location("counted_protocol", path)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    print(json.dumps(_count(module, shape, int(nodes))))
+    print(json.dumps(_count(path, shape, int(nodes))))

@@ -254,8 +254,8 @@ def test_equality_one_sided_sharing() -> None:
     child = {"value": []}
     assert protocol._equal([child], [child]) is True
     # Identities may also cross positions without repetition WITHIN either tree.
-    a: list[Any] = []
-    b: list[Any] = []
+    a: list[Any] = [1]
+    b: list[Any] = [1]
     assert protocol._equal([a, b], [b, a]) is True
 
 
