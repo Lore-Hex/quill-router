@@ -42,7 +42,7 @@ from trusted_router.storage_gcp_channel_failover import (
 
 LOGGER = "trusted_router.storage_gcp_channel_failover"
 PRIVATE = "q7zxjwk"  # no other thread of the process prints this
-PRIVATE_TEXT = f"ya29.{PRIVATE}-token from https://{PRIVATE}.example:443"
+PRIVATE_TEXT = f"ya29.{PRIVATE}-token from https://{PRIVATE}.{PRIVATE}:443"
 EXECUTE_SQL = "/google.spanner.v1.Spanner/ExecuteSql"
 STREAMING_SQL = "/google.spanner.v1.Spanner/ExecuteStreamingSql"
 PROBE = ChannelProbe(method="/probe", request=b"probe")
