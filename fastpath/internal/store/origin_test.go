@@ -194,6 +194,30 @@ func TestStageRecordsOriginsAndCallCount(t *testing.T) {
 		}
 	}
 
+	// 3b. A record is named by its authorization and its digest, both.
+	aOther := mint(live)
+	if errs, err := s.StageRecords(ctx, []StagedRecord{rec(live, aSeq, "d-seq-2", "m6", "edge"),
+		rec(live, aOther, "d-seq", "m7", "drain")}); err != nil || errs[0] != nil || errs[1] != nil {
+		t.Fatalf("stage the neighbours: %v %v", errs, err)
+	}
+	if errs, err := s.StageRecords(ctx, []StagedRecord{rec(live, aSeq, "d-seq", "m8", "older"),
+		rec(live, aSeq, "d-seq-2", "m9", "older"), rec(live, aOther, "d-seq", "m10", "older")}); err != nil ||
+		errs[0] != nil || errs[1] != nil || errs[2] != nil {
+		t.Fatalf("stage the three: %v %v", errs, err)
+	}
+	for _, r := range []struct {
+		auth, digest string
+		want         []string
+	}{
+		{aSeq, "d-seq", []string{"async_v1", "sync", "older"}},
+		{aSeq, "d-seq-2", []string{"edge", "older"}},
+		{aOther, "d-seq", []string{"drain", "older"}},
+	} {
+		if got := readStagedOrigins(t, client, r.auth, []byte(r.digest)); !slices.Equal(got, r.want) {
+			t.Fatalf("%s %s: origins %v, want %v", r.auth, r.digest, got, r.want)
+		}
+	}
+
 	// 4. Two in one batch (different origins, duplicate origin, and mixed with empty in both orders),
 	// plus another key with no origin that must NOT be read from tr_lease_staged,
 	// plus a retired lease and a missing lease whose keys must NOT be read.

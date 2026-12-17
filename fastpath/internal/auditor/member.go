@@ -442,15 +442,8 @@ func (l *Lease) terminalWinner(r record.Record) store.Winner {
 func (l *Lease) drainWinner(row store.DrainRow) store.Winner {
 	work := Work{V: 1, Estimate: row.Estimate, Digest: row.Digest, Money: row.Money, Cause: row.Cause}
 	if row.Kind == "settle" {
-		if row.Origin.Valid {
-			work.Origin = row.Origin.StringVal
-		}
-		if row.PublishBegan.Valid {
-			work.PublishBegan = row.PublishBegan.Time.UTC()
-		}
-		if row.PublishAcked.Valid {
-			work.PublishAcked = row.PublishAcked.Time.UTC()
-		}
+		origin := row.SettleOrigin()
+		work.Origin, work.PublishBegan, work.PublishAcked = origin.Origin, origin.PublishBegan, origin.PublishAcked
 	}
 	if row.SnapshotOwnerSeq.Valid {
 		work.SnapshotSeq = row.SnapshotOwnerSeq.Int64

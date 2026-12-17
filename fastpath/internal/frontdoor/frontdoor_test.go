@@ -212,6 +212,7 @@ type fakeRecords struct {
 	holding   bool
 	published [][]byte
 	origins   []string
+	onPublish func()
 	onWait    func()
 	// slow, when set, is how long each acknowledgement takes, unless the
 	// wait for it ends first.
@@ -250,6 +251,9 @@ func (f *fakeRecords) Publish(authorization, kind, origin string, data []byte) W
 	}
 	f.published = append(f.published, data)
 	f.origins = append(f.origins, origin)
+	if f.onPublish != nil {
+		f.onPublish()
+	}
 	if f.holding {
 		return held{}
 	}

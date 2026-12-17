@@ -200,6 +200,23 @@ type DrainRow struct {
 	PublishAcked     spanner.NullTime
 }
 
+// SettleOrigin is what the row states of where its settle came from, or
+// nothing if no writer could have stated it: it is there to compare wires, and
+// must not keep a lease's rows from being read.
+func (d DrainRow) SettleOrigin() record.SettleOrigin {
+	o := record.SettleOrigin{Origin: d.Origin.StringVal}
+	if d.PublishBegan.Valid {
+		o.PublishBegan = d.PublishBegan.Time.UTC()
+	}
+	if d.PublishAcked.Valid {
+		o.PublishAcked = d.PublishAcked.Time.UTC()
+	}
+	if o.Validate() != nil {
+		return record.SettleOrigin{}
+	}
+	return o
+}
+
 const drainColumns = `authorization_id, record_id, kind, charge, estimate, door_raise, record_digest, money,
 	snapshot_owner_seq, cause, commit_ts, origin, publish_began, publish_acked`
 

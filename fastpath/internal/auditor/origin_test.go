@@ -93,6 +93,12 @@ func TestPackWorkCarriesOriginFromBothSources(t *testing.T) {
 			PublishAcked: spanner.NullTime{Time: acked.In(plus2), Valid: true},
 		},
 		{
+			AuthorizationID: "d-bad", RecordID: "r0", Kind: "settle", Charge: 20, Estimate: 100,
+			Digest: digest, Money: []byte(`{"m":0}`), Cause: "unreachable",
+			Origin:       spanner.NullString{StringVal: "drain", Valid: true},
+			PublishBegan: spanner.NullTime{Time: began, Valid: true},
+		},
+		{
 			AuthorizationID: "d-plain", RecordID: "r2", Kind: "settle", Charge: 10, Estimate: 100,
 			Digest: digest, Money: []byte(`{"m":2}`), Cause: "unreachable",
 		},
@@ -123,6 +129,7 @@ func TestPackWorkCarriesOriginFromBothSources(t *testing.T) {
 	wantDrain := map[string]string{
 		"d-settle": `{"v":1,"est":100,"digest":"` + digestB64 + `","money":"eyJtIjoxfQ==","cause":"unreachable",` +
 			`"origin":"drain","began":"2026-10-08T12:00:01.125Z","acked":"2026-10-08T12:00:01.375Z"}`,
+		"d-bad":    `{"v":1,"est":100,"digest":"` + digestB64 + `","money":"eyJtIjowfQ==","cause":"unreachable"}`,
 		"d-plain":  `{"v":1,"est":100,"digest":"` + digestB64 + `","money":"eyJtIjoyfQ==","cause":"unreachable"}`,
 		"d-refund": `{"v":1,"est":100,"money":"eyJtIjozfQ==","cause":"unreachable"}`,
 		"d-reap":   `{"v":1,"est":100,"digest":"` + digestB64 + `","money":"eyJjaGFyZ2UiOjAsImVzdCI6MTAwfQ==","cause":"reap"}`,
@@ -269,12 +276,13 @@ func TestStagerOriginsOnEmulator(t *testing.T) {
 	aBlock, aBatch := mint(), mint()
 	f.store.staging = make(chan struct{}, 4)
 	f.store.staged = make(chan struct{})
-
 	var wg sync.WaitGroup
+	release := sync.OnceFunc(func() { close(f.store.staged) })
+	defer release()
 	wg.Go(func() {
 		stager.Handle(ctx, &fakeStaged{auth: aBlock, kind: settlelog.FullRecord, id: "mb", data: []byte("block")})
 	})
-	<-f.store.staging
+	within(t, "the first stage", func() { <-f.store.staging })
 	bodyB := []byte("full-batch")
 	mFirst := &fakeStaged{auth: aBatch, kind: settlelog.FullRecord, origin: "older", id: "mb1", data: bodyB}
 	mSecond := &fakeStaged{auth: aBatch, kind: settlelog.FullRecord, origin: "drain", id: "mb2", data: bodyB}
@@ -293,8 +301,8 @@ func TestStagerOriginsOnEmulator(t *testing.T) {
 	waitQueued(1)
 	wg.Go(func() { stager.Handle(ctx, mSecond) })
 	waitQueued(2)
-	close(f.store.staged)
-	wg.Wait()
+	release()
+	within(t, "the two messages", wg.Wait)
 	if mFirst.acked != 1 || mSecond.acked != 1 {
 		t.Fatalf("batch acks: %d %d", mFirst.acked, mSecond.acked)
 	}

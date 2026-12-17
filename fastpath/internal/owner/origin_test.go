@@ -3,6 +3,7 @@ package owner
 import (
 	"bytes"
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -98,6 +99,38 @@ func TestOwnerRecordOriginSwitch(t *testing.T) {
 			}
 		})
 	}
+
+	// What no writer could have stated is dropped, and the rows after it are
+	// still read.
+	t.Run("adopted_malformed", func(t *testing.T) {
+		f, sp, _ := adoptFixture(t, func(c *Config) { c.RecordOrigin = true })
+		bad, good := f.admit(t, 100, false), f.admit(t, 100, false)
+		sp.appendRow("lease-1", store.DrainRow{
+			AuthorizationID: bad, RecordID: "d1", Kind: "settle", Charge: 40, Estimate: 100, Digest: digest,
+			Origin:       spanner.NullString{StringVal: "edge", Valid: true},
+			PublishAcked: spanner.NullTime{Time: acked, Valid: true},
+		}, start.Add(time.Second))
+		sp.appendRow("lease-1", store.DrainRow{
+			AuthorizationID: good, RecordID: "d2", Kind: "settle", Charge: 50, Estimate: 100, Digest: digest,
+			Origin: spanner.NullString{StringVal: "edge", Valid: true},
+		}, start.Add(2*time.Second))
+		renew(t, f)
+		f.log.mu.Lock()
+		defer f.log.mu.Unlock()
+		var got []string
+		for _, raw := range f.log.stored["lease-1"] {
+			if bytes.Contains(raw, []byte(`"kind":"settle"`)) {
+				got = append(got, string(raw))
+			}
+		}
+		want := []string{
+			`{"v":1,"lease":"lease-1","epoch":3,"seq":1,"kind":"settle","a":"` + bad + `","est":100,"charge":40,"digest":"` + digestB64 + `","drain":"d1"}`,
+			`{"v":1,"lease":"lease-1","epoch":3,"seq":2,"kind":"settle","a":"` + good + `","est":100,"charge":50,"digest":"` + digestB64 + `","drain":"d2","origin":"edge"}`,
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got  %s\nwant %s", got, want)
+		}
+	})
 
 	// Refund and reap carry no origin or interval even with RecordOrigin on,
 	// and an adopted refund row carrying them does not forward them.

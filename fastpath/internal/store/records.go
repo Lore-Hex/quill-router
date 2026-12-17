@@ -31,8 +31,8 @@ type StagedRecord struct {
 	MessageID       string
 	PublishTime     time.Time
 	// Origin is the record-topic message's origin attribute when set.
-	// StageRecords merges each distinct origin into tr_lease_staged.origins
-	// in arrival order; an empty Origin leaves existing origins as they are.
+	// StageRecords adds each distinct one to tr_lease_staged.origins, in the
+	// order they are staged; an empty one leaves those there as they are.
 	Origin string
 }
 

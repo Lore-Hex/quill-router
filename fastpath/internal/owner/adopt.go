@@ -314,16 +314,7 @@ func (l *Lease) adopt(row store.DrainRow) error {
 	}
 	t := terminalOf{kind: kind, drain: row.RecordID}
 	if kind == record.Settle {
-		t.charge, t.digest = row.Charge, row.Digest
-		if row.Origin.Valid {
-			t.origin.Origin = row.Origin.StringVal
-		}
-		if row.PublishBegan.Valid {
-			t.origin.PublishBegan = row.PublishBegan.Time.UTC()
-		}
-		if row.PublishAcked.Valid {
-			t.origin.PublishAcked = row.PublishAcked.Time.UTC()
-		}
+		t.charge, t.digest, t.origin = row.Charge, row.Digest, row.SettleOrigin()
 	}
 	raised, ok := add(l.allocation, row.DoorRaise)
 	if !ok {

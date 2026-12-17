@@ -586,9 +586,9 @@ func (f *FrontDoor) Settle(ctx context.Context, s SettleOf) TerminalAnswer {
 	defer cancelBudget()
 	pctx, cancel := context.WithTimeout(hops, f.cfg.publishMax())
 	began := time.Now()
-	pubBegan := f.cfg.Clock().UTC().Round(0)
+	pubBegan := f.cfg.Clock().UTC()
 	_, err = f.cfg.Records.Publish(env.Auth, settlelog.FullRecord, s.Origin, full).Wait(pctx)
-	pubAcked := f.cfg.Clock().UTC().Round(0)
+	pubAcked := f.cfg.Clock().UTC()
 	took, waitEnded := time.Since(began), pctx.Err() != nil
 	cancel()
 	switch {

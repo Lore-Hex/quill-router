@@ -87,17 +87,15 @@ func TestSettlePublishIntervalAndFailure(t *testing.T) {
 	t2 := time.Date(2026, 10, 8, 15, 0, 11, 750_000_000, plus3)
 	wantBegan := time.Date(2026, 10, 8, 12, 0, 10, 250_000_000, time.UTC)
 	wantAcked := time.Date(2026, 10, 8, 12, 0, 11, 750_000_000, time.UTC)
-	mono := time.Now()
 	cur := t1
 	calls := 0
 	f := newDoor(t, 1)
 	f.door.cfg.SendOrigin = true
 	f.door.cfg.Clock = func() time.Time {
 		calls++
-		// Attach a monotonic component via time.Now() so Round(0) is actually tested.
-		d := cur.Sub(mono)
-		return mono.Add(d).In(plus3)
+		return cur
 	}
+	f.records.onPublish = func() { cur = t1.Add(time.Second) }
 	f.records.onWait = func() { cur = t2 }
 	f.owners.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
 	if got := f.door.Settle(ctx, s); got.Status != Won {
@@ -113,9 +111,6 @@ func TestSettlePublishIntervalAndFailure(t *testing.T) {
 	}
 	if got.PublishBegan.Location() != time.UTC || got.PublishAcked.Location() != time.UTC {
 		t.Fatalf("times not UTC: %v, %v", got.PublishBegan.Location(), got.PublishAcked.Location())
-	}
-	if strings.Contains(got.PublishBegan.String(), "m=") || strings.Contains(got.PublishAcked.String(), "m=") {
-		t.Fatalf("monotonic reading kept: %q, %q", got.PublishBegan.String(), got.PublishAcked.String())
 	}
 
 	// Clock stepping backward clears both times instead of failing the settle.
@@ -158,6 +153,10 @@ func TestSettlePublishIntervalAndFailure(t *testing.T) {
 }
 
 func TestOwnerTerminalRefusalsOverHTTPAndLocal(t *testing.T) {
+	bubble.Test(t, testOwnerTerminalRefusals)
+}
+
+func testOwnerTerminalRefusals(t *testing.T) {
 	ctx := context.Background()
 	lf := newLocalWith(t, nil)
 	leaseID := store.NewLeaseID()
@@ -304,102 +303,104 @@ func TestSendOriginSwitchAcrossPaths(t *testing.T) {
 		{"door_on_peer_off", true, false, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mesh := &meshTransport{handlers: map[string]http.Handler{}, refuse: map[string]bool{}}
-			client := &http.Client{Transport: mesh}
-			ownerNode := newMeshNode(t, mesh, "owner-a:8080", true, client, nil)
-			peerNode := newMeshNode(t, mesh, "peer-a:8080", false, client, nil)
-			mesh.handlers[ownerNode.addr] = recordWrap(ownerNode.addr, mesh.handlers[ownerNode.addr])
-			mesh.handlers[peerNode.addr] = recordWrap(peerNode.addr, mesh.handlers[peerNode.addr])
+			bubble.Test(t, func(t *testing.T) {
+				mesh := &meshTransport{handlers: map[string]http.Handler{}, refuse: map[string]bool{}}
+				client := &http.Client{Transport: mesh}
+				ownerNode := newMeshNode(t, mesh, "owner-a:8080", true, client, nil)
+				peerNode := newMeshNode(t, mesh, "peer-a:8080", false, client, nil)
+				mesh.handlers[ownerNode.addr] = recordWrap(ownerNode.addr, mesh.handlers[ownerNode.addr])
+				mesh.handlers[peerNode.addr] = recordWrap(peerNode.addr, mesh.handlers[peerNode.addr])
 
-			peerNode.door.cfg.SendOrigin = tc.peerOn
-			peerNode.door.cfg.OwnerWait = time.Minute
+				peerNode.door.cfg.SendOrigin = tc.peerOn
+				peerNode.door.cfg.OwnerWait = time.Minute
 
-			leaseID := store.NewLeaseID()
-			lease, err := ownerNode.owner.Take(leaseID, "ws-1", 1000, start.Add(time.Hour))
-			if err != nil {
-				t.Fatal(err)
-			}
-			admit := func() (string, string) {
-				a, err := lease.Admit(owner.Admission{Estimate: 40, Boot: []byte("boot")})
+				leaseID := store.NewLeaseID()
+				lease, err := ownerNode.owner.Take(leaseID, "ws-1", 1000, start.Add(time.Hour))
 				if err != nil {
 					t.Fatal(err)
 				}
-				return a.Auth, sealedAt(t, ownerNode.addr, leaseID, a.Auth)
-			}
+				admit := func() (string, string) {
+					a, err := lease.Admit(owner.Admission{Estimate: 40, Boot: []byte("boot")})
+					if err != nil {
+						t.Fatal(err)
+					}
+					return a.Auth, sealedAt(t, ownerNode.addr, leaseID, a.Auth)
+				}
 
-			// Direct owner path.
-			directRec := &fakeRecords{ev: &events{}}
-			directDoor, err := New(Config{
-				Enabled: everyWorkspace, Owners: HTTPOwners{Client: client, Scheme: "http"},
-				Store: &fakeStore{ev: &events{}}, Records: directRec,
-				Members: fakeMembers{owners("door-a:8080", ownerNode.addr, peerNode.addr)},
-				Key:     key, Shards: func(string) int64 { return 1 },
-				OwnerWait: time.Minute, PublishWait: time.Minute,
-				Self: "door-a:8080", SendOrigin: tc.doorOn, Clock: makeClock(directRec),
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			auth1, sealed1 := admit()
-			s1 := settle(sealed1)
-			s1.Origin = "async_v1"
-			takeCalls()
-			if got := directDoor.Settle(ctx, s1); got.Status != Won {
-				t.Fatalf("direct settle: %+v", got)
-			}
-			gotCalls := takeCalls()
-			wantDirect := []wireCall{{ownerNode.addr, "/owner/terminal", settleBody(leaseID, auth1, tc.doorOn)}}
-			if !slices.Equal(gotCalls, wantDirect) {
-				t.Fatalf("direct wire:\ngot  %+v\nwant %+v", gotCalls, wantDirect)
-			}
-			if !slices.Equal(directRec.origins, []string{"async_v1"}) {
-				t.Fatalf("direct record origins: %q", directRec.origins)
-			}
-
-			// Peer relay path.
-			cutOff := &http.Client{Transport: &meshTransport{handlers: mesh.handlers, refuse: map[string]bool{ownerNode.addr: true}}}
-			relayRec := &fakeRecords{ev: &events{}}
-			relayDoor, err := New(Config{
-				Enabled: everyWorkspace, Owners: HTTPOwners{Client: cutOff, Scheme: "http"},
-				Peers: HTTPPeers{Client: client, Scheme: "http"},
-				Store: &fakeStore{ev: &events{}}, Records: relayRec,
-				Members: fakeMembers{owners("relay-a:8080", ownerNode.addr, peerNode.addr)},
-				Key:     key, Shards: func(string) int64 { return 1 },
-				OwnerWait: time.Minute, PeerWait: time.Minute, PublishWait: time.Minute,
-				Self: "relay-a:8080", SendOrigin: tc.doorOn, Clock: makeClock(relayRec),
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			auth2, sealed2 := admit()
-			s2 := settle(sealed2)
-			s2.Origin = "async_v1"
-			takeCalls()
-			if got := relayDoor.Settle(ctx, s2); got.Status != Won {
-				t.Fatalf("peer settle: %+v", got)
-			}
-			gotCalls = takeCalls()
-			wantRelay := []wireCall{
-				{peerNode.addr, "/peer/terminal", `{"Owner":"` + ownerNode.addr + `","Request":` + settleBody(leaseID, auth2, tc.wantPeer) + `}`},
-				{ownerNode.addr, "/owner/terminal", settleBody(leaseID, auth2, tc.wantOwner)},
-			}
-			if !slices.Equal(gotCalls, wantRelay) {
-				t.Fatalf("peer wire:\ngot  %+v\nwant %+v", gotCalls, wantRelay)
-			}
-
-			// Refund with SendOrigin on never sends the three fields.
-			if tc.doorOn && tc.peerOn {
-				auth3, sealed3 := admit()
+				// Direct owner path.
+				directRec := &fakeRecords{ev: &events{}}
+				directDoor, err := New(Config{
+					Enabled: everyWorkspace, Owners: HTTPOwners{Client: client, Scheme: "http"},
+					Store: &fakeStore{ev: &events{}}, Records: directRec,
+					Members: fakeMembers{owners("door-a:8080", ownerNode.addr, peerNode.addr)},
+					Key:     key, Shards: func(string) int64 { return 1 },
+					OwnerWait: time.Minute, PublishWait: time.Minute,
+					Self: "door-a:8080", SendOrigin: tc.doorOn, Clock: makeClock(directRec),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				auth1, sealed1 := admit()
+				s1 := settle(sealed1)
+				s1.Origin = "async_v1"
 				takeCalls()
-				if got := directDoor.Refund(ctx, RefundOf{Envelope: sealed3, Money: []byte(`{"cost":0}`)}); got.Status != Won {
-					t.Fatalf("refund: %+v", got)
+				if got := directDoor.Settle(ctx, s1); got.Status != Won {
+					t.Fatalf("direct settle: %+v", got)
 				}
-				wantRef := []wireCall{{ownerNode.addr, "/owner/terminal",
-					`{"Lease":"` + leaseID + `","Auth":"` + auth3 + `","Kind":"refund","Charge":0,"Digest":null}`}}
-				if gotCalls = takeCalls(); !slices.Equal(gotCalls, wantRef) {
-					t.Fatalf("refund wire:\ngot  %+v\nwant %+v", gotCalls, wantRef)
+				gotCalls := takeCalls()
+				wantDirect := []wireCall{{ownerNode.addr, "/owner/terminal", settleBody(leaseID, auth1, tc.doorOn)}}
+				if !slices.Equal(gotCalls, wantDirect) {
+					t.Fatalf("direct wire:\ngot  %+v\nwant %+v", gotCalls, wantDirect)
 				}
-			}
+				if !slices.Equal(directRec.origins, []string{"async_v1"}) {
+					t.Fatalf("direct record origins: %q", directRec.origins)
+				}
+
+				// Peer relay path.
+				cutOff := &http.Client{Transport: &meshTransport{handlers: mesh.handlers, refuse: map[string]bool{ownerNode.addr: true}}}
+				relayRec := &fakeRecords{ev: &events{}}
+				relayDoor, err := New(Config{
+					Enabled: everyWorkspace, Owners: HTTPOwners{Client: cutOff, Scheme: "http"},
+					Peers: HTTPPeers{Client: client, Scheme: "http"},
+					Store: &fakeStore{ev: &events{}}, Records: relayRec,
+					Members: fakeMembers{owners("relay-a:8080", ownerNode.addr, peerNode.addr)},
+					Key:     key, Shards: func(string) int64 { return 1 },
+					OwnerWait: time.Minute, PeerWait: time.Minute, PublishWait: time.Minute,
+					Self: "relay-a:8080", SendOrigin: tc.doorOn, Clock: makeClock(relayRec),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				auth2, sealed2 := admit()
+				s2 := settle(sealed2)
+				s2.Origin = "async_v1"
+				takeCalls()
+				if got := relayDoor.Settle(ctx, s2); got.Status != Won {
+					t.Fatalf("peer settle: %+v", got)
+				}
+				gotCalls = takeCalls()
+				wantRelay := []wireCall{
+					{peerNode.addr, "/peer/terminal", `{"Owner":"` + ownerNode.addr + `","Request":` + settleBody(leaseID, auth2, tc.wantPeer) + `}`},
+					{ownerNode.addr, "/owner/terminal", settleBody(leaseID, auth2, tc.wantOwner)},
+				}
+				if !slices.Equal(gotCalls, wantRelay) {
+					t.Fatalf("peer wire:\ngot  %+v\nwant %+v", gotCalls, wantRelay)
+				}
+
+				// Refund with SendOrigin on never sends the three fields.
+				if tc.doorOn && tc.peerOn {
+					auth3, sealed3 := admit()
+					takeCalls()
+					if got := directDoor.Refund(ctx, RefundOf{Envelope: sealed3, Money: []byte(`{"cost":0}`)}); got.Status != Won {
+						t.Fatalf("refund: %+v", got)
+					}
+					wantRef := []wireCall{{ownerNode.addr, "/owner/terminal",
+						`{"Lease":"` + leaseID + `","Auth":"` + auth3 + `","Kind":"refund","Charge":0,"Digest":null}`}}
+					if gotCalls = takeCalls(); !slices.Equal(gotCalls, wantRef) {
+						t.Fatalf("refund wire:\ngot  %+v\nwant %+v", gotCalls, wantRef)
+					}
+				}
+			})
 		})
 	}
 
@@ -407,65 +408,67 @@ func TestSendOriginSwitchAcrossPaths(t *testing.T) {
 	// FrontDoor strips the three while SendOrigin is off, forwards them when on;
 	// calling Local.Terminal directly always forwards them (receiving needs no switch).
 	for _, sendOn := range []bool{false, true} {
-		lf := newLocalWith(t, func(c *owner.Config) { c.RecordOrigin = true })
-		rec := &fakeRecords{ev: &events{}}
-		door, err := New(Config{
-			Enabled: everyWorkspace, Owners: Direct{"node-a": lf.local},
-			Store: &fakeStore{ev: &events{}}, Records: rec,
-			Members: fakeMembers{owners("node-a")}, Key: key,
-			Shards:    func(string) int64 { return 1 },
-			OwnerWait: time.Minute, PublishWait: time.Minute,
-			Self: "node-a", SendOrigin: sendOn, Clock: makeClock(rec),
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		leaseID := store.NewLeaseID()
-		lease, err := lf.owner.Take(leaseID, "ws-1", 1000, start.Add(time.Hour))
-		if err != nil {
-			t.Fatal(err)
-		}
-		adm1, err := lease.Admit(owner.Admission{Estimate: 40, Boot: []byte("boot")})
-		if err != nil {
-			t.Fatal(err)
-		}
-		s := settle(sealedAt(t, "node-a", leaseID, adm1.Auth))
-		s.Origin = "edge"
-		if got := door.Settle(ctx, s); got.Status != Won {
-			t.Fatalf("in-process sendOn=%v: %+v", sendOn, got)
-		}
-		lf.log.mu.Lock()
-		raw := string(lf.log.records[leaseID][len(lf.log.records[leaseID])-1])
-		lf.log.mu.Unlock()
-		want := `{"v":1,"lease":"` + leaseID + `","epoch":1,"seq":1,"kind":"settle","a":"` + adm1.Auth + `","est":40,"charge":55,"digest":"` + testDigestSettleB64 + `"}`
-		if sendOn {
-			want = `{"v":1,"lease":"` + leaseID + `","epoch":1,"seq":1,"kind":"settle","a":"` + adm1.Auth + `","est":40,"charge":55,"digest":"` + testDigestSettleB64 + `",` +
-				`"origin":"edge","began":"2026-10-08T12:00:01.125Z","acked":"2026-10-08T12:00:01.375Z"}`
-		}
-		if raw != want {
-			t.Fatalf("in-process sendOn=%v:\ngot  %s\nwant %s", sendOn, raw, want)
-		}
-		if !sendOn {
-			// Direct Local.Terminal call receives origin/interval without a switch.
-			adm2, err := lease.Admit(owner.Admission{Estimate: 40, Boot: []byte("boot")})
+		bubble.Test(t, func(t *testing.T) {
+			lf := newLocalWith(t, func(c *owner.Config) { c.RecordOrigin = true })
+			rec := &fakeRecords{ev: &events{}}
+			door, err := New(Config{
+				Enabled: everyWorkspace, Owners: Direct{"node-a": lf.local},
+				Store: &fakeStore{ev: &events{}}, Records: rec,
+				Members: fakeMembers{owners("node-a")}, Key: key,
+				Shards:    func(string) int64 { return 1 },
+				OwnerWait: time.Minute, PublishWait: time.Minute,
+				Self: "node-a", SendOrigin: sendOn, Clock: makeClock(rec),
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := lf.local.Terminal(ctx, OwnerTerminal{
-				Lease: leaseID, Auth: adm2.Auth, Kind: record.Settle, Charge: 55, Digest: testDigestSettle,
-				Origin: "edge", PublishBegan: began, PublishAcked: acked,
-			}); got.Status != Won {
-				t.Fatalf("direct Local.Terminal: %+v", got)
+			leaseID := store.NewLeaseID()
+			lease, err := lf.owner.Take(leaseID, "ws-1", 1000, start.Add(time.Hour))
+			if err != nil {
+				t.Fatal(err)
+			}
+			adm1, err := lease.Admit(owner.Admission{Estimate: 40, Boot: []byte("boot")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := settle(sealedAt(t, "node-a", leaseID, adm1.Auth))
+			s.Origin = "edge"
+			if got := door.Settle(ctx, s); got.Status != Won {
+				t.Fatalf("in-process sendOn=%v: %+v", sendOn, got)
 			}
 			lf.log.mu.Lock()
-			raw2 := string(lf.log.records[leaseID][len(lf.log.records[leaseID])-1])
+			raw := string(lf.log.records[leaseID][len(lf.log.records[leaseID])-1])
 			lf.log.mu.Unlock()
-			want2 := `{"v":1,"lease":"` + leaseID + `","epoch":1,"seq":2,"kind":"settle","a":"` + adm2.Auth + `","est":40,"charge":55,"digest":"` + testDigestSettleB64 + `",` +
-				`"origin":"edge","began":"2026-10-08T12:00:01.125Z","acked":"2026-10-08T12:00:01.375Z"}`
-			if raw2 != want2 {
-				t.Fatalf("direct Local.Terminal:\ngot  %s\nwant %s", raw2, want2)
+			want := `{"v":1,"lease":"` + leaseID + `","epoch":1,"seq":1,"kind":"settle","a":"` + adm1.Auth + `","est":40,"charge":55,"digest":"` + testDigestSettleB64 + `"}`
+			if sendOn {
+				want = `{"v":1,"lease":"` + leaseID + `","epoch":1,"seq":1,"kind":"settle","a":"` + adm1.Auth + `","est":40,"charge":55,"digest":"` + testDigestSettleB64 + `",` +
+					`"origin":"edge","began":"2026-10-08T12:00:01.125Z","acked":"2026-10-08T12:00:01.375Z"}`
 			}
-		}
+			if raw != want {
+				t.Fatalf("in-process sendOn=%v:\ngot  %s\nwant %s", sendOn, raw, want)
+			}
+			if !sendOn {
+				// Direct Local.Terminal call receives origin/interval without a switch.
+				adm2, err := lease.Admit(owner.Admission{Estimate: 40, Boot: []byte("boot")})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := lf.local.Terminal(ctx, OwnerTerminal{
+					Lease: leaseID, Auth: adm2.Auth, Kind: record.Settle, Charge: 55, Digest: testDigestSettle,
+					Origin: "edge", PublishBegan: began, PublishAcked: acked,
+				}); got.Status != Won {
+					t.Fatalf("direct Local.Terminal: %+v", got)
+				}
+				lf.log.mu.Lock()
+				raw2 := string(lf.log.records[leaseID][len(lf.log.records[leaseID])-1])
+				lf.log.mu.Unlock()
+				want2 := `{"v":1,"lease":"` + leaseID + `","epoch":1,"seq":2,"kind":"settle","a":"` + adm2.Auth + `","est":40,"charge":55,"digest":"` + testDigestSettleB64 + `",` +
+					`"origin":"edge","began":"2026-10-08T12:00:01.125Z","acked":"2026-10-08T12:00:01.375Z"}`
+				if raw2 != want2 {
+					t.Fatalf("direct Local.Terminal:\ngot  %s\nwant %s", raw2, want2)
+				}
+			}
+		})
 	}
 
 	// Drain log always receives origin and publish interval, with SendOrigin off and on,
