@@ -283,8 +283,13 @@ whenever its `FrontDoor` is nil), `RelayTerminal` clears it on
 Because every reader decodes strictly and refuses an unknown field, pin the
 reader release on every front door and owner node and the load generator, and
 deploy the control plane's reader in every region, before turning `AnswerDigest`
-on. No schema or settle-log record change is required; rolling back clears
-`AnswerDigest` before any reader rolls back.
+on. The settle drain is a reader with a deploy of its own, after the regions':
+check that the `trusted-router-settle-drain` service's serving revision in
+`us-central1` runs the reader too and the one before it has drained away, or
+its leased retries fail and are parked. No
+schema or settle-log record change is required; rolling back clears
+`AnswerDigest` on every node before any reader, the settle drain among them,
+rolls back.
 
 ## Turning the edge on
 

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -406,15 +405,7 @@ func (s *Store) Disposition(ctx context.Context, authorization string) (Disposit
 							d.SnapshotSeq, d.Snapshot = seq, snap
 						}
 						if w.Kind == "settle" || w.Kind == "reap" {
-							// Work that cannot be read costs the answer its digest
-							// alone; a reap's was read above.
-							var work struct {
-								V      int
-								Digest []byte
-							}
-							if json.Unmarshal(w.Work, &work) == nil && work.V == 1 && len(work.Digest) == record.DigestSize {
-								d.Digest = work.Digest
-							}
+							d.Digest = workDigest(w.Work)
 						}
 						return d, nil
 					}
@@ -482,8 +473,20 @@ func recordDisposition(ctx context.Context, ro *spanner.ReadOnlyTransaction, aut
 	return d, true, nil
 }
 
+// workDigest is the full record's digest in a settle's or a reap's work. Work
+// that cannot be read has none: it costs the answer its digest alone.
+func workDigest(work []byte) []byte {
+	f := readStrict(work, workKeys)
+	digest := f.bytes("digest")
+	f.require(f.num("v") == 1 && len(digest) == record.DigestSize, "unsupported version or digest")
+	if f.err != nil {
+		return nil
+	}
+	return digest
+}
+
 var (
-	reapWorkKeys = []string{"v", "est", "digest", "boot", "snap", "money", "cause",
+	workKeys = []string{"v", "est", "digest", "boot", "snap", "money", "cause",
 		"counts", "endpoint", "gseq", "usage", "hash", "basis"}
 	reapRecordKeys = []string{"v", "lease", "a", "est", "ceil", "charge", "deadline", "at",
 		"gseq", "hash", "usage", "snap", "basis", "boot", "counts", "endpoint"}
@@ -502,8 +505,8 @@ func parseWinnerReapSnapshot(ctx context.Context, ro *spanner.ReadOnlyTransactio
 	if len(w.Work) == 0 {
 		return spanner.NullInt64{}, nil, nil
 	}
-	f := readStrict(w.Work, reapWorkKeys)
-	f.noNulls(reapWorkKeys)
+	f := readStrict(w.Work, workKeys)
+	f.noNulls(workKeys)
 	f.require(f.num("v") == 1 && w.Charge >= 0, "unsupported version or charge")
 	estimate, digest := f.num("est"), f.bytes("digest")
 	f.require(len(digest) == record.DigestSize, "digest is not %d bytes", record.DigestSize)

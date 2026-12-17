@@ -13,6 +13,8 @@ import (
 
 	"cloud.google.com/go/spanner"
 	sppb "cloud.google.com/go/spanner/apiv1/spannerpb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
@@ -188,8 +190,7 @@ func TestDispositionDigestAddsNoRead(t *testing.T) {
 
 	fake.SetHandlers(storetest.FakeHandlers{
 		StreamingRead: func(req *sppb.ReadRequest, _ sppb.Spanner_StreamingReadServer) error {
-			t.Fatalf("unexpected StreamingRead on %s", req.GetTable())
-			return nil
+			return status.Errorf(codes.InvalidArgument, "unexpected StreamingRead on %s", req.GetTable())
 		},
 		ExecuteStreamingSql: func(req *sppb.ExecuteSqlRequest, stream sppb.Spanner_ExecuteStreamingSqlServer) error {
 			sql := req.GetSql()
@@ -235,8 +236,7 @@ func TestDispositionDigestAddsNoRead(t *testing.T) {
 				}
 				return storetest.SendRows(stream, meta, rows, nil)
 			default:
-				t.Fatalf("unexpected SQL: %s", sql)
-				return nil
+				return status.Errorf(codes.InvalidArgument, "unexpected SQL: %s", sql)
 			}
 		},
 	})
@@ -280,6 +280,10 @@ func TestDispositionDigestAddsNoRead(t *testing.T) {
 		"null_work":  []byte(`null`),
 		"array_work": []byte(`[]`),
 		"raw_ff":     rawFF,
+		"numbers":    []byte(`{"v":1,"digest":[` + strings.TrimSuffix(strings.Repeat("7,", 32), ",") + `]}`),
+		"twice":      []byte(`{"v":1,"digest":"` + testDigestStdB64 + `","digest":"` + testDigestStdB64 + `"}`),
+		"wrong_case": []byte(`{"v":1,"Digest":"` + testDigestStdB64 + `"}`),
+		"other_case": []byte(`{"v":1,"digest":"` + testDigestStdB64 + `","Digest":"` + testDigestStdB64 + `"}`),
 	} {
 		var buf bytes.Buffer
 		fmt.Fprintf(&buf, `{"v":1,"winners":[{"a":%q,"kind":"settle","charge":5,"record_id":"o1","work":`, auth)

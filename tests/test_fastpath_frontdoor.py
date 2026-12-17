@@ -1051,4 +1051,3 @@ def test_frontdoor_client_exposes_and_refuses_digest() -> None:
             fd._read_answer(fd._strict_json(bad), disposition=False)
         with pytest.raises(fd.FrontDoorUnavailable):
             _answered(bad).settle(envelope="sealed", charge=55, full=b"{}", money={})
-

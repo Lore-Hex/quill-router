@@ -207,9 +207,20 @@ func TestAnswerDigestOverHTTPAndPeer(t *testing.T) {
 			f.door.cfg.AnswerDigest = true
 			f.door.cfg.Owners = Direct{"node-a": lf.local}
 			f.door.cfg.Members = fakeMembers{owners("node-a")}
-			got := f.door.Refund(ctx, RefundOf{Envelope: sealedAt(t, "node-a", env.Lease, env.Auth), Money: []byte("{}")})
-			if !reflect.DeepEqual(got, TerminalAnswer{Status: Won, Kind: record.Reap, Charge: 31, Digest: sum[:]}) {
+			refund := RefundOf{Envelope: sealedAt(t, "node-a", env.Lease, env.Auth), Money: []byte("{}")}
+			want := TerminalAnswer{Status: Won, Kind: record.Reap, Charge: 31, Digest: sum[:]}
+			if got := f.door.Refund(ctx, refund); !reflect.DeepEqual(got, want) {
 				t.Fatalf("full=%t refund after reap: %+v, want digest %x", full, got, sum)
+			}
+			// With the heartbeat it charged at, when that is answered too.
+			f.door.cfg.AnswerReapSnapshot = true
+			if full {
+				seq := int64(1)
+				want.SnapshotSeq = &seq
+				want.Snapshot = &record.ReapSnapshot{Counts: sampleCounts(), Endpoint: "ep-1", Charge: 31}
+			}
+			if got := f.door.Refund(ctx, refund); !reflect.DeepEqual(got, want) {
+				t.Fatalf("full=%t refund after reap with its snapshot: %+v, want %+v", full, got, want)
 			}
 		})
 	}
@@ -217,7 +228,7 @@ func TestAnswerDigestOverHTTPAndPeer(t *testing.T) {
 
 func TestAnswerDigestOffMatchesTodayBytes(t *testing.T) {
 	ctx := context.Background()
-	post := func(h http.Handler, path, body string) string {
+	post := func(t *testing.T, h http.Handler, path, body string) string {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
@@ -226,7 +237,7 @@ func TestAnswerDigestOffMatchesTodayBytes(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("POST %s: status %d body %q", path, rec.Code, rec.Body.String())
 		}
-		return strings.TrimSuffix(rec.Body.String(), "\n")
+		return rec.Body.String()
 	}
 
 	// 1. /owner/terminal: off with Handler(doorOff, local) and Handler(nil, local); on control.
@@ -241,14 +252,14 @@ func TestAnswerDigestOffMatchesTodayBytes(t *testing.T) {
 		doorOn.cfg.AnswerDigest = true
 		reqBody := `{"Lease":"` + env.Lease + `","Auth":"` + env.Auth + `","Kind":"settle","Charge":55,"Digest":"` + testDigestSettleB64 + `"}`
 		const wantOff = `{"Status":"won","Kind":"settle","Charge":55}`
-		if got := post(Handler(doorOff, lf.local), "/owner/terminal", reqBody); got != wantOff {
+		if got := post(t, Handler(doorOff, lf.local), "/owner/terminal", reqBody); got != wantOff {
 			t.Errorf("/owner/terminal off: got %s, want %s", got, wantOff)
 		}
-		if got := post(Handler(nil, lf.local), "/owner/terminal", reqBody); got != wantOff {
+		if got := post(t, Handler(nil, lf.local), "/owner/terminal", reqBody); got != wantOff {
 			t.Errorf("/owner/terminal nil fd: got %s, want %s", got, wantOff)
 		}
 		const wantOn = `{"Status":"won","Kind":"settle","Charge":55,"Digest":"` + testDigestSettleB64 + `"}`
-		if got := post(Handler(doorOn, lf.local), "/owner/terminal", reqBody); got != wantOn {
+		if got := post(t, Handler(doorOn, lf.local), "/owner/terminal", reqBody); got != wantOn {
 			t.Errorf("/owner/terminal on: got %s, want %s", got, wantOn)
 		}
 	})
@@ -278,34 +289,34 @@ func TestAnswerDigestOffMatchesTodayBytes(t *testing.T) {
 	dispReq := `{"Envelope":"` + sealed + `"}`
 
 	stub.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55, Digest: testDigestStd}
-	if got := post(hOff, "/peer/terminal", relayReq); got != `{"Status":"won","Kind":"settle","Charge":55}` {
+	if got := post(t, hOff, "/peer/terminal", relayReq); got != `{"Status":"won","Kind":"settle","Charge":55}` {
 		t.Errorf("/peer/terminal settle off: %s", got)
 	}
-	if got := post(hOn, "/peer/terminal", relayReq); got != `{"Status":"won","Kind":"settle","Charge":55,"Digest":"`+testDigestStdB64+`"}` {
+	if got := post(t, hOn, "/peer/terminal", relayReq); got != `{"Status":"won","Kind":"settle","Charge":55,"Digest":"`+testDigestStdB64+`"}` {
 		t.Errorf("/peer/terminal settle on: %s", got)
 	}
-	if got := post(hOff, "/v1/settle", settleReq); got != `{"Status":"won","Kind":"settle","Charge":55,"Outcome":"","Cost":0,"CostKnown":false}` {
+	if got := post(t, hOff, "/v1/settle", settleReq); got != `{"Status":"won","Kind":"settle","Charge":55,"Outcome":"","Cost":0,"CostKnown":false}` {
 		t.Errorf("/v1/settle won settle off: %s", got)
 	}
-	if got := post(hOn, "/v1/settle", settleReq); got != `{"Status":"won","Kind":"settle","Charge":55,"Outcome":"","Cost":0,"CostKnown":false,"Digest":"`+testDigestStdB64+`"}` {
+	if got := post(t, hOn, "/v1/settle", settleReq); got != `{"Status":"won","Kind":"settle","Charge":55,"Outcome":"","Cost":0,"CostKnown":false,"Digest":"`+testDigestStdB64+`"}` {
 		t.Errorf("/v1/settle won settle on: %s", got)
 	}
-	if got := post(hOff, "/v1/refund", refundReq); got != `{"Status":"won","Kind":"settle","Charge":55,"Outcome":"","Cost":0,"CostKnown":false}` {
+	if got := post(t, hOff, "/v1/refund", refundReq); got != `{"Status":"won","Kind":"settle","Charge":55,"Outcome":"","Cost":0,"CostKnown":false}` {
 		t.Errorf("/v1/refund won settle off: %s", got)
 	}
-	if got := post(hOn, "/v1/refund", refundReq); got != `{"Status":"won","Kind":"settle","Charge":55,"Outcome":"","Cost":0,"CostKnown":false,"Digest":"`+testDigestStdB64+`"}` {
+	if got := post(t, hOn, "/v1/refund", refundReq); got != `{"Status":"won","Kind":"settle","Charge":55,"Outcome":"","Cost":0,"CostKnown":false,"Digest":"`+testDigestStdB64+`"}` {
 		t.Errorf("/v1/refund won settle on: %s", got)
 	}
 
 	stub.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Reap, Charge: 31, Digest: testDigestStd}
-	if got := post(hOff, "/peer/terminal", relayReq); got != `{"Status":"won","Kind":"reap","Charge":31}` {
+	if got := post(t, hOff, "/peer/terminal", relayReq); got != `{"Status":"won","Kind":"reap","Charge":31}` {
 		t.Errorf("/peer/terminal reap off: %s", got)
 	}
-	if got := post(hOff, "/v1/settle", settleReq); got != `{"Status":"won","Kind":"reap","Charge":31,"Outcome":"","Cost":0,"CostKnown":false}` {
+	if got := post(t, hOff, "/v1/settle", settleReq); got != `{"Status":"won","Kind":"reap","Charge":31,"Outcome":"","Cost":0,"CostKnown":false}` {
 		t.Errorf("/v1/settle won reap off: %s", got)
 	}
 	stub.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Refund}
-	if got := post(hOff, "/v1/refund", refundReq); got != `{"Status":"won","Kind":"refund","Charge":0,"Outcome":"","Cost":0,"CostKnown":false}` {
+	if got := post(t, hOff, "/v1/refund", refundReq); got != `{"Status":"won","Kind":"refund","Charge":0,"Outcome":"","Cost":0,"CostKnown":false}` {
 		t.Errorf("/v1/refund won refund off: %s", got)
 	}
 
@@ -317,20 +328,24 @@ func TestAnswerDigestOffMatchesTodayBytes(t *testing.T) {
 		wantDisp   string
 		wantSettle string
 		wantDispOn string
+		// wantSettleOn names the stored winner's record, not the asker's.
+		wantSettleOn string
 	}{
 		{
-			name:       "settled",
-			disp:       store.Disposition{Outcome: "settled", Cost: spanner.NullInt64{Int64: 55, Valid: true}, From: "winner", Digest: testDigestStd},
-			wantDisp:   `{"Status":"settled","Outcome":"settled","Cost":55,"CostKnown":true}`,
-			wantSettle: `{"Status":"settled","Kind":"","Charge":0,"Outcome":"settled","Cost":55,"CostKnown":true}`,
-			wantDispOn: `{"Status":"settled","Outcome":"settled","Cost":55,"CostKnown":true,"Digest":"` + testDigestStdB64 + `"}`,
+			name:         "settled",
+			disp:         store.Disposition{Outcome: "settled", Cost: spanner.NullInt64{Int64: 55, Valid: true}, From: "winner", Digest: testDigestStd},
+			wantDisp:     `{"Status":"settled","Outcome":"settled","Cost":55,"CostKnown":true}`,
+			wantSettle:   `{"Status":"settled","Kind":"","Charge":0,"Outcome":"settled","Cost":55,"CostKnown":true}`,
+			wantDispOn:   `{"Status":"settled","Outcome":"settled","Cost":55,"CostKnown":true,"Digest":"` + testDigestStdB64 + `"}`,
+			wantSettleOn: `{"Status":"settled","Kind":"","Charge":0,"Outcome":"settled","Cost":55,"CostKnown":true,"Digest":"` + testDigestStdB64 + `"}`,
 		},
 		{
-			name:       "reaped_snapshot",
-			disp:       store.Disposition{Outcome: "reaped_snapshot", Cost: spanner.NullInt64{Int64: 31, Valid: true}, From: "winner", Digest: testDigestStd},
-			wantDisp:   `{"Status":"settled","Outcome":"reaped_snapshot","Cost":31,"CostKnown":true}`,
-			wantSettle: `{"Status":"settled","Kind":"","Charge":0,"Outcome":"reaped_snapshot","Cost":31,"CostKnown":true}`,
-			wantDispOn: `{"Status":"settled","Outcome":"reaped_snapshot","Cost":31,"CostKnown":true,"Digest":"` + testDigestStdB64 + `"}`,
+			name:         "reaped_snapshot",
+			disp:         store.Disposition{Outcome: "reaped_snapshot", Cost: spanner.NullInt64{Int64: 31, Valid: true}, From: "winner", Digest: testDigestStd},
+			wantDisp:     `{"Status":"settled","Outcome":"reaped_snapshot","Cost":31,"CostKnown":true}`,
+			wantSettle:   `{"Status":"settled","Kind":"","Charge":0,"Outcome":"reaped_snapshot","Cost":31,"CostKnown":true}`,
+			wantDispOn:   `{"Status":"settled","Outcome":"reaped_snapshot","Cost":31,"CostKnown":true,"Digest":"` + testDigestStdB64 + `"}`,
+			wantSettleOn: `{"Status":"settled","Kind":"","Charge":0,"Outcome":"reaped_snapshot","Cost":31,"CostKnown":true,"Digest":"` + testDigestStdB64 + `"}`,
 		},
 		{
 			name:     "refunded",
@@ -349,17 +364,20 @@ func TestAnswerDigestOffMatchesTodayBytes(t *testing.T) {
 		},
 	} {
 		st.disposition = tc.disp
-		if got := post(hOff, "/v1/disposition", dispReq); got != tc.wantDisp {
+		if got := post(t, hOff, "/v1/disposition", dispReq); got != tc.wantDisp {
 			t.Errorf("/v1/disposition %s off: got %s, want %s", tc.name, got, tc.wantDisp)
 		}
 		if tc.wantSettle != "" {
-			if got := post(hOff, "/v1/settle", settleReq); got != tc.wantSettle {
+			if got := post(t, hOff, "/v1/settle", settleReq); got != tc.wantSettle {
 				t.Errorf("/v1/settle refused %s off: got %s, want %s", tc.name, got, tc.wantSettle)
 			}
 		}
 		if tc.wantDispOn != "" {
-			if got := post(hOn, "/v1/disposition", dispReq); got != tc.wantDispOn {
+			if got := post(t, hOn, "/v1/disposition", dispReq); got != tc.wantDispOn {
 				t.Errorf("/v1/disposition %s on: got %s, want %s", tc.name, got, tc.wantDispOn)
+			}
+			if got := post(t, hOn, "/v1/settle", settleReq); got != tc.wantSettleOn {
+				t.Errorf("/v1/settle refused %s on: got %s, want %s", tc.name, got, tc.wantSettleOn)
 			}
 		}
 	}
