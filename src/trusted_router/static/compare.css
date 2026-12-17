@@ -168,7 +168,7 @@
   /* The logo sits above the name, so a long name gets the full column and shares one left edge with its id. */
   .compare-table thead .compare-item { flex-direction: column; gap: 8px; }
   .compare-table thead .compare-item > span { padding-top: 0; text-wrap: balance; }
-  .compare-table tbody tr { padding: 20px 0; border-bottom: 1px solid var(--tr-color-line-rule-soft); }
+  .compare-table tbody tr { padding: 14px 0; border-bottom: 1px solid var(--tr-color-line-rule-soft); }
   .compare-table tbody th { grid-column: 1 / -1; padding: 0 8px 6px; border: 0; }
   .compare-table tbody th:first-child { padding-left: 8px; }
   /* Every cell sits 8px in, so the winner's box fits inside the row edges and labels and values share one left edge. */
