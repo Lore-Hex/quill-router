@@ -128,6 +128,7 @@ _GCP_ROUTES = {
     ("tencent", "tencent/hy-image-v3.5-preview"),
     ("tinfoil", "qwen/qwen3-embedding-0.6b-tinfoil"),
     ("tinfoil", "thinkingmachines/inkling-2-small"),
+    ("tinfoil", "deepseek/deepseek-v4.1-flash-1214"),
     ("together", "nvidia/parakeet-tdt-0.6b-v3"),
     ("upstage", "upstage/solar-decide"),
     ("upstage", "upstage/solar-decide-flash"),

@@ -50,7 +50,8 @@ def test_only_exact_managed_maple_route_qualifies_for_confidential(variant):
 def test_maple_provider_page_explains_exact_scope(client):
     response = client.get("/providers/maple")
     assert response.status_code == 200
-    for text in ("Maple", "Transport V2", "Amazon Ergo", "Unexpected measurements fail closed",
+    for text in ("Maple", "Transport V2", "DeepSeek V4.1 Flash 1214 Uncensored", "Amazon Ergo",
+                 "Unexpected measurements fail closed",
                  "other models or BYOK", "https://maple.ai/pricing"):
         assert text in response.text
 
