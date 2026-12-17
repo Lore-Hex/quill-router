@@ -244,7 +244,7 @@
   ],
   "source": "https://api.lithosai.cloud/v1/models",
   "pricing_source": "https://www.lithosai.com/pricing",
-  "generated_at": "2026-12-17T13:34:48Z",
+  "generated_at": "2026-12-17T14:10:30Z",
   "price_scale": "microdollars_per_million",
   "model_count": 10
 }

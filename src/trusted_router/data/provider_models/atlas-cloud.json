@@ -1060,7 +1060,8 @@
       "input_token_price_per_m": 260000,
       "output_token_price_per_m": 380000,
       "cached_input_token_price_per_m": 130000,
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-17"
     },
     {
       "display_name": "DeepSeek V3.2 Exp",
@@ -1151,7 +1152,9 @@
       "output_token_price_per_m": 280000,
       "cached_input_token_price_per_m": 28000,
       "pricing_source": "https://api.atlascloud.ai/v1/models",
-      "missing_since": "2026-12-17"
+      "missing_since": "2026-12-17",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "DeepSeek V4 Pro",
@@ -7247,6 +7250,6 @@
       ]
     }
   ],
-  "generated_at": "2026-12-17T13:34:48Z",
+  "generated_at": "2026-12-17T14:10:29Z",
   "model_count": 217
 }
