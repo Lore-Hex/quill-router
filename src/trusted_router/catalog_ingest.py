@@ -87,6 +87,7 @@ from trusted_router.provider_manifest_policy import (
     EXPIRING_PROVIDER_MANIFEST_SLUGS,
     ROW_ONLY_PRICE_DEADLINES,
     decision_manifest_price_is_valid,
+    onton_intro_price_is_valid,
     provider_manifest_row_price_is_valid,
     provider_manifest_row_pricing_deadlines,
 )
@@ -387,6 +388,7 @@ _AUTHORITATIVE_PROVIDER_MANIFEST_SLUGS = frozenset(
         "hixtube",
         "muna",
         "negbeta",
+        "onton",
         "particle",
         "primalabs",
         "liquid",
@@ -1268,6 +1270,7 @@ def _supplemental_provider_models_and_endpoints(
         "hixtube",
         "muna",
         "negbeta",
+        "onton",
         "particle",
         "primalabs",
         "liquid",
@@ -1335,6 +1338,16 @@ def _supplemental_provider_models_and_endpoints(
                 expected = FIREWORKS_NATIVE_PROTOCOLS.get(model_id)
                 if expected is None or expected[0] != upstream_id or raw_model.get("endpoints") != [expected[1]] or raw_model.get("model_type") != {"embeddings": "embedding", "rerank": "rerank", "decide": "decision"}[expected[1]]:
                     continue
+            if feed == "onton" and (
+                not onton_intro_price_is_valid(raw_model)
+                or raw_model.get("endpoints") != ["chat/completions"]
+                or raw_model.get("input_modalities") != ["text"]
+                or raw_model.get("output_modalities") != ["text"]
+                or raw_model.get("supported_features") != ["chat", "completion"]
+                or raw_model.get("routable") is not True or raw_model.get("lifecycle_status") != "active"
+                or manifest_supported_parameters(raw_model) != ("max_tokens",)
+            ):
+                continue
             if feed == "cohere" and (upstream_id not in COHERE_COMMAND_NATIVE
                                      or model_id != "cohere/" + upstream_id
                                      or raw_model.get("endpoints") != ["chat/completions"]
