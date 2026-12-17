@@ -376,11 +376,16 @@ the first was told it was accepted.
 The gateway keeps its copy until an answer is final, and retries the rest;
 §7's safer copy comes first (step 5). Once the auditor has written a winner's
 record, an append that finds an earlier row of its authorization is answered
-from that record (step 6), so a retry stops when the lease decides, not when
-it closes. That read is of one authorization's own rows: the stored winner is
-in its lease's packs, which can be thousands, and only an append a closed
-lease refuses reads those. A bad minute is then the gateway's retry, not an
-error, and a lease whose owner is gone decides once it drains.
+from that record (step 6), so a retry can stop before its lease closes. It
+does not always stop as soon as the lease decides: the auditor writes a pack's
+records together, and until step 8 one full record not yet staged holds up
+every winner of its pack, refunds too (§4.3). A retry is told `recorded` until
+the record is written or the lease closes, and each one publishes its body
+again and reads the lease and the log again. The read of the record is of one
+authorization's own rows: the stored winner is in its lease's packs, which can
+be thousands, and only an append a closed lease refuses reads those. A bad
+minute is then the gateway's retry, not an error, and a lease whose owner is
+gone decides once it drains.
 
 A marked settle never uses the memory handoff, and neither does a marked row's
 refund, since neither would be durable there. Reading the body and the checks
@@ -1745,10 +1750,11 @@ every difference production finds.
 - **A backlog at the auditor** delays records and lets a limited key overspend
   by the delay. §4.6 pages on it.
 - **An owner out of reach for long** keeps the gateway retrying a marked
-  settle (§4.2) until the owner answers or the lease drains and decides. The
-  gateway's copy holds it, and the lease's books still have every charge. Its
-  load on the database is the front door's drain-log row, one per body, since
-  a retry of the same body finds its row.
+  settle (§4.2) until the owner answers, the winner's record is written or the
+  lease closes. The gateway's copy holds it, and the lease's books still have
+  every charge. Its load on the database is the front door's drain-log row, one
+  per body, since a retry of the same body finds its row, and a few reads by
+  key for each retry.
 - **A gateway that crashes before its settle is delivered or copied** loses
   it. A stream is then billed at its last heartbeat, and any other request is
   not billed. That is today's exposure, which step 5 narrows.

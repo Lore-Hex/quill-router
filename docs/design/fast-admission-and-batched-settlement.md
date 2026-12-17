@@ -713,7 +713,9 @@ and the request records all follow that rule.
   - Withholding the generation has the effects it has today for a durable
     intent: the enclave broadcasts no content for the request, puts no
     generation ID in the response's routing metadata, and logs the settle
-    as deferred. After an owner's crash that is every settle of its leases.
+    as deferred. After an owner's crash that is the first settle of each
+    request of its leases, and a later one until the winner's record is
+    written.
   - The enclave cannot count a `recorded` settle that later loses to a reap,
     so that loss count comes from the auditor.
   - It carries its record's cost, model, provider and usage type, as

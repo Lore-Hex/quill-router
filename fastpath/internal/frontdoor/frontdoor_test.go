@@ -922,7 +922,6 @@ func TestAnAppendWithAnEarlierRowAnswersFromItsRecord(t *testing.T) {
 	_, sealed := envelope(t)
 	cost := func(c int64) spanner.NullInt64 { return spanner.NullInt64{Int64: c, Valid: true} }
 	won := store.Disposition{Outcome: "settled", Cost: cost(55), From: "record"}
-	snap := sampleSnapshot(31)
 	recorded := TerminalAnswer{Status: Recorded}
 	for _, tc := range []struct {
 		name              string
@@ -941,11 +940,11 @@ func TestAnAppendWithAnEarlierRowAnswersFromItsRecord(t *testing.T) {
 		{name: "released", hadRow: true, reads: true, written: store.Disposition{Outcome: "released", Cost: cost(0), From: "record"},
 			want: TerminalAnswer{Status: Settled, Outcome: "released", CostKnown: true}},
 		{name: "reaped", hadRow: true, snapshots: true, reads: true,
-			written: store.Disposition{Outcome: "reaped_snapshot", Cost: cost(31), From: "record", SnapshotSeq: cost(7), Snapshot: snap},
+			written: store.Disposition{Outcome: "reaped_snapshot", Cost: cost(31), From: "record", SnapshotSeq: cost(7), Snapshot: sampleSnapshot(31)},
 			want: TerminalAnswer{Status: Settled, Outcome: "reaped_snapshot", Cost: 31, CostKnown: true,
-				SnapshotSeq: int64Ptr(7), Snapshot: snap}},
+				SnapshotSeq: int64Ptr(7), Snapshot: sampleSnapshot(31)}},
 		{name: "a snapshot with no sequence", hadRow: true, snapshots: true, reads: true,
-			written: store.Disposition{Outcome: "reaped_snapshot", Cost: cost(31), From: "record", Snapshot: snap}, want: recorded},
+			written: store.Disposition{Outcome: "reaped_snapshot", Cost: cost(31), From: "record", Snapshot: sampleSnapshot(31)}, want: recorded},
 		{name: "failed read", hadRow: true, reads: true, written: won, fail: true, want: recorded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

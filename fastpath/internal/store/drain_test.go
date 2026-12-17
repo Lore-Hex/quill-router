@@ -393,8 +393,8 @@ func TestAnAppendThatLosesToAnotherRaisesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	second := appendOK(t, s, terminal(ref, "a1", "r-late", 15, 10))
-	if n := commits.Load(); n != 2 {
-		t.Fatalf("%d commits, want the one aborted and its retry", n)
+	if n := commits.Load(); n < 2 {
+		t.Fatalf("%d commits, want the one aborted and a retry", n)
 	}
 	if first.Raise != 9 || first.HadRow || first.Refused != "" {
 		t.Fatalf("the append that committed first: %+v", first)

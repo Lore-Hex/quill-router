@@ -266,8 +266,9 @@ func TestDispositionAnswersAsTheDesignSays(t *testing.T) {
 	if d := written(won); d != none {
 		t.Fatalf("a winner's written answer before its record: %+v", d)
 	}
-	if d, want := written(recorded), answer(recorded); d != want || d.Outcome != "refunded" || d.From != "record" {
-		t.Fatalf("a record's written answer: %+v, want %+v", d, want)
+	refunded := Disposition{Outcome: "refunded", Cost: spanner.NullInt64{Int64: 0, Valid: true}, From: "record"}
+	if d := written(recorded); d != refunded {
+		t.Fatalf("a record's written answer: %+v, want %+v", d, refunded)
 	}
 	if d := written("gwa-not-one-of-ours"); d != none {
 		t.Fatalf("the written answer of an authorization the store cannot place: %+v", d)
