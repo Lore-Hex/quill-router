@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.fakes.spanner import _FakeSnapshot, make_fake_store
-from tests.real_time_free import GUARD, FakeClock
+from tests.real_time_free import GUARD, FakeClock, record_waits
 from tests.test_settle_outbox_drain import _bare_authorization, _outbox, _row, fake_store
 from trusted_router.config import Settings
 from trusted_router.services import settle_outbox_drain as drain
@@ -161,31 +161,115 @@ def test_publisher_includes_leased_dead_and_legacy_no_workspace(fake_store, monk
     assert publish_health(db)['complete'] is False
 
 
+_REAL_TIME = time.time
+_REAL_MONOTONIC = time.monotonic
+_SCOPED_CLOCK_LOCK = threading.Lock()
+
+
+class _ThreadClockMap(dict):
+    def __init__(self, attr, real, dispatch):
+        super().__init__()
+        self._attr = attr
+        self._real = real
+        self._dispatch = dispatch
+
+    def __setitem__(self, thread, fn):
+        with _SCOPED_CLOCK_LOCK:
+            if not self:
+                assert getattr(time, self._attr) is self._real, (
+                    f'time.{self._attr} already replaced: {getattr(time, self._attr)!r}'
+                )
+                setattr(time, self._attr, self._dispatch)
+            else:
+                assert getattr(time, self._attr) is self._dispatch
+            super().__setitem__(thread, fn)
+
+    def __delitem__(self, thread):
+        with _SCOPED_CLOCK_LOCK:
+            super().__delitem__(thread)
+            if not self:
+                setattr(time, self._attr, self._real)
+
+
+def _dispatch_wall():
+    fn = _SCOPED_WALL.get(threading.current_thread())
+    return fn() if fn is not None else _REAL_TIME()
+
+
+def _dispatch_monotonic():
+    fn = _SCOPED_MONOTONIC.get(threading.current_thread())
+    return fn() if fn is not None else _REAL_MONOTONIC()
+
+
+_SCOPED_WALL = _ThreadClockMap('time', _REAL_TIME, _dispatch_wall)
+_SCOPED_MONOTONIC = _ThreadClockMap('monotonic', _REAL_MONOTONIC, _dispatch_monotonic)
+
+
+def _frozen_dt_module(fixed_dt):
+    class _FrozenDateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_dt.astimezone(tz) if tz is not None else fixed_dt.replace(tzinfo=None)
+
+    return SimpleNamespace(**{**vars(dt), 'datetime': _FrozenDateTime})
+
+
 def _freeze_health_wall(monkeypatch, wall_dt=None):
-    """Pin storage_gcp_async_admission's wall and monotonic clocks for a test."""
+    """Pin storage_gcp_async_admission's wall and monotonic clocks and the
+    outbox park clock for the calling thread."""
     from trusted_router import storage_gcp_async_admission as adapter
     from trusted_router import storage_gcp_io
+    from trusted_router import storage_gcp_settle_outbox as outbox
 
-    wall = (wall_dt or dt.datetime.now(dt.UTC)).timestamp()
+    wall_dt = wall_dt or dt.datetime.now(dt.UTC)
+    wall = wall_dt.timestamp()
+    wall_iso = wall_dt.astimezone(dt.UTC).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
     clock = FakeClock(1000.375)
-    # publish_health executes a local `import time` and reads `time.time()`.
-    monkeypatch.setattr(time, 'time', lambda: wall)
+    owner = threading.current_thread()
+    # publish_health executes a local `import time` and reads `time.time()` / `time.monotonic()`.
+    # Scope the replacement to the calling thread so unrelated threads keep the real clocks.
+    monkeypatch.setitem(_SCOPED_WALL, owner, lambda: wall)
+    monkeypatch.setitem(_SCOPED_MONOTONIC, owner, clock.monotonic)
     monkeypatch.setattr(
         adapter,
         'time',
         SimpleNamespace(time=lambda: wall, monotonic=clock.monotonic),
     )
     monkeypatch.setattr(storage_gcp_io, 'time', clock)
+    monkeypatch.setattr(outbox, '_iso_now', lambda: wall_iso)
     return clock.monotonic(), wall
 
 
 def _freeze_worker_time(monkeypatch):
+    from trusted_router import storage_gcp_io
+    from trusted_router import storage_gcp_settle_outbox as outbox
+
     clock = FakeClock(1000.375)
+    fixed_dt = dt.datetime(2026, 10, 6, 1, 0, 0, tzinfo=dt.UTC)
+    fixed_wall = fixed_dt.timestamp()
+    fixed_iso = fixed_dt.isoformat().replace('+00:00', 'Z')
+    frozen_dt = _frozen_dt_module(fixed_dt)
     monkeypatch.setattr(
         worker,
         'time',
-        SimpleNamespace(monotonic=clock.monotonic, time=lambda: 1_700_000_000.375),
+        SimpleNamespace(
+            monotonic=clock.monotonic,
+            time=lambda: fixed_wall,
+            sleep=lambda s: time.sleep(s),
+        ),
     )
+    monkeypatch.setattr(worker, 'dt', frozen_dt)
+    monkeypatch.setattr(drain, 'dt', frozen_dt)
+    monkeypatch.setattr(
+        storage_gcp_io,
+        'time',
+        SimpleNamespace(
+            monotonic=clock.monotonic,
+            perf_counter=clock.perf_counter,
+            sleep=lambda s: time.sleep(s),
+        ),
+    )
+    monkeypatch.setattr(outbox, '_iso_now', lambda: fixed_iso)
     return clock
 
 
@@ -665,10 +749,10 @@ def test_concurrent_claims_and_owner_crash_fences(fake_store, monkeypatch):
 
 def test_claims_never_exceed_running_slots(fake_store, monkeypatch):
     store, db = fake_store
-    seed(store, 24)
     _freeze_worker_time(monkeypatch)
+    seed(store, 24)
     changed = threading.Condition()
-    active, unfinished, seen = set(), set(), []
+    active, unfinished, seen, errors = set(), set(), [], []
     peak = applying = 0
     submitted = False
     original = SpannerSettleOutbox.claim_candidates
@@ -696,7 +780,8 @@ def test_claims_never_exceed_running_slots(fake_store, monkeypatch):
         with changed:
             rows = original(self, candidates, **kwargs)
             for row in rows:
-                assert row.authorization_id not in seen
+                if row.authorization_id in seen:
+                    errors.append(f'duplicate claim {row.authorization_id}')
                 seen.append(row.authorization_id)
                 active.add(row.authorization_id)
             peak = max(peak, len(active))
@@ -707,10 +792,19 @@ def test_claims_never_exceed_running_slots(fake_store, monkeypatch):
         with changed:
             applying += 1
             changed.notify_all()
-            assert changed.wait_for(
-                lambda: submitted and applying >= min(len(unfinished), pools[-1]._max_workers), GUARD)
-            applying -= 1
-            active.remove(row.authorization_id)
+            try:
+                ok = changed.wait_for(
+                    lambda: bool(errors) or (
+                        submitted and applying >= min(len(unfinished), pools[-1]._max_workers)
+                    ),
+                    GUARD,
+                )
+                if not ok:
+                    errors.append(f'apply timed out waiting for slots on {row.authorization_id}')
+            finally:
+                applying -= 1
+                active.discard(row.authorization_id)
+                changed.notify_all()
         return ApplyOutcome.SETTLED_NOW
     pools = []
     def pool(**kwargs):
@@ -722,6 +816,7 @@ def test_claims_never_exceed_running_slots(fake_store, monkeypatch):
     monkeypatch.setattr(SpannerSettleOutbox, 'claim_candidates', claim)
     monkeypatch.setattr(drain, 'apply_frozen_settle', apply)
     result = worker.drain_pass(24, settings=settings(settle_outbox_worker_concurrency=3))
+    assert errors == []
     assert peak == 3
     assert result['claimed'] == len(seen) == 24
     assert len(set(seen)) == 24 and not active
@@ -877,12 +972,12 @@ def test_sparse_health_query_orders_before_limit_and_tracks_status(fake_store):
                     ['2026-01-01T00:00:02+00:00', 777777, 'dead']]
 
 
-def grace_rows(fake_store, *specs, frozen=None):
+def grace_rows(fake_store, *specs, frozen=None, now=None):
     """One row per (age, due, attempts, async_version, status[, last_error]): created
     `age` seconds ago, next_attempt_at `due` seconds after creation (None: NULL)."""
     store, db = fake_store
     seed(store, len(specs))
-    now = dt.datetime.now(dt.UTC)
+    now = now or dt.datetime.now(dt.UTC)
     if frozen is not None:
         _freeze_health_wall(frozen, now)
     for i, (age, due, attempts, version, status, *note) in enumerate(specs):
@@ -916,11 +1011,14 @@ PARKED = 'typed store unavailable'  # park's note: a park keeps attempts and mov
 ], ids=['grace', 'grace-past-5s', 'just-due', 'overdue', 'old', 'due-at-once', 'attempted', 'async', 'dead',
         'parked-contended', 'parked', 'due-late', 'due-late-past-grace', 'no-due-time', 'due-before-creation'])
 def test_inline_grace_counts_from_due_time(fake_store, monkeypatch, spec, closed):
-    db = grace_rows(fake_store, spec, frozen=monkeypatch)
+    wall_dt = dt.datetime(2026, 10, 6, 1, 0, 0, tzinfo=dt.UTC)
+    wall = wall_dt.timestamp()
+    db = grace_rows(fake_store, spec, frozen=monkeypatch, now=wall_dt)
     value = publish_health(db)
+    assert value['worker_heartbeat'] == wall
     assert (value['p95_age_seconds'] > 5) is closed
     assert value['oldest_unresolved_age_seconds'] >= spec[0]  # creation age, every row
-    assert (decode_health(read_health(db), now=1000.375, wall=value['worker_heartbeat']) is None) is closed
+    assert (decode_health(read_health(db), now=1000.375, wall=wall) is None) is closed
 
 
 def test_inline_grace_recounts_only_its_share_of_equal_ages(fake_store):
@@ -1055,15 +1153,15 @@ BACKLOG_READ, GRACE_READ, WAIT_READ = ('SELECT unresolved_at, actual_cost_micro,
                                        'SELECT next_attempt_at, unresolved_at')
 
 
-def wait_rows(fake_store, *specs, frozen=None):
+def wait_rows(fake_store, *specs, frozen=None, now=None):
     """One row per (age, due_in, note[, status[, async_version]]): created `age` seconds ago,
     next_attempt_at `due_in` seconds from now (None: NULL), last_error `note`. With `frozen`
-    (a monkeypatch), the publisher's clock stays at that now, so an age is exact."""
+    (a monkeypatch), the publisher's wall and monotonic clocks stay pinned to that now."""
     store, db = fake_store
     seed(store, len(specs))
-    now = dt.datetime.now(dt.UTC)
+    now = now or dt.datetime.now(dt.UTC)
     if frozen is not None:
-        frozen.setattr(time, 'time', now.timestamp)
+        _freeze_health_wall(frozen, now)
     for i, (age, due_in, note, *rest) in enumerate(specs):
         status, version = rest[0] if rest else 'pending', rest[1] if len(rest) > 1 else 1
         db.settle_outbox[(f'fast-{i}', 'settle')].update(
@@ -1100,23 +1198,29 @@ def read_spy(monkeypatch):
 ], ids=['parked', 'owner-gone', 'near-three-hours', 'past-three-hours', 'just-due', 'overdue', 'parked-too-long',
         'due-before-creation', 'no-due-time', 'dead', 'other-park', 'no-note', 'other-note'])
 def test_leased_wait_is_left_out_until_its_park_falls_due(fake_store, monkeypatch, spec, closed):
-    db = wait_rows(fake_store, spec, frozen=monkeypatch)
+    wall_dt = dt.datetime(2026, 10, 6, 1, 0, 0, tzinfo=dt.UTC)
+    wall = wall_dt.timestamp()
+    db = wait_rows(fake_store, spec, frozen=monkeypatch, now=wall_dt)
     value = publish_health(db)
+    assert value['worker_heartbeat'] == wall
     assert (value['p95_age_seconds'] > 5) is closed
     # Left out of the percentiles only: the row is still counted, and its creation age is the oldest.
     assert value['backlog_count'] == value['sample_count'] == 1 and value['frozen_micro'] > 0
     assert value['oldest_unresolved_age_seconds'] >= spec[0]
-    assert (decode_health(read_health(db), now=1000.375, wall=value['worker_heartbeat']) is None) is closed
+    assert (decode_health(read_health(db), now=1000.375, wall=wall) is None) is closed
 
 
 def test_leased_wait_cannot_lower_the_percentile_other_rows_set(fake_store, monkeypatch):
     # Nineteen parked rows and one lagging async row. Counted as zero, the nineteen would put
     # both percentiles at zero; left out, the lagging row sets them.
-    db = wait_rows(fake_store, *[(30, 200, WAITING)] * 19, (20, 0, None), frozen=monkeypatch)
+    wall_dt = dt.datetime(2026, 10, 6, 1, 0, 0, tzinfo=dt.UTC)
+    wall = wall_dt.timestamp()
+    db = wait_rows(fake_store, *[(30, 200, WAITING)] * 19, (20, 0, None), frozen=monkeypatch, now=wall_dt)
     value = publish_health(db)
+    assert value['worker_heartbeat'] == wall
     assert value['p50_age_seconds'] >= 20 and value['p95_age_seconds'] >= 20
     assert value['backlog_count'] == 20
-    assert decode_health(read_health(db), now=1000.375, wall=value['worker_heartbeat']) is None
+    assert decode_health(read_health(db), now=1000.375, wall=wall) is None
 
 
 def test_leased_wait_counts_from_when_its_park_fell_due(fake_store, monkeypatch):
@@ -1272,7 +1376,7 @@ def test_leased_wait_reads_what_the_drain_parks(fake_store, monkeypatch):
     assert adapter.LEASED_WAIT_MAX_AGE_SECONDS == settle_outbox_apply._LEASED_UNDECIDED_MAX_AGE_SECONDS
     assert adapter.LEASED_WAIT_PARK_SECONDS == drain._LEASED_UNDECIDED_PARK_SECONDS
     store, db = fake_store
-    now, wall = _freeze_health_wall(monkeypatch)
+    now, wall = _freeze_health_wall(monkeypatch, dt.datetime(2026, 10, 6, 1, 0, 0, tzinfo=dt.UTC))
     box = seed(store, 1)
     row = db.settle_outbox[('fast-0', 'settle')]
     row['created_at'] = (dt.datetime.fromtimestamp(wall, dt.UTC) - dt.timedelta(seconds=3600)).isoformat()
@@ -1337,33 +1441,49 @@ def test_inserted_done_has_no_unresolved_index_entry(fake_store, monkeypatch):
 @pytest.mark.parametrize('concurrency', [1, 4])
 def test_shutdown_after_claim_leaves_row_leased(fake_store, monkeypatch, concurrency):
     store, db = fake_store
+    clock = _freeze_worker_time(monkeypatch)
     seed(store, 16)
     # Ensure the first slot has work; the other 15 records must remain byte-identical.
     for i, row in enumerate(db.settle_outbox.values()):
         row['queue_shard'] = i
     before = {key: dict(row) for key, row in db.settle_outbox.items()}
-    _freeze_worker_time(monkeypatch)
     stop = threading.Event()
     original = SpannerSettleOutbox.claim_candidates
     original_slot = worker._apply_slot
-    def slot(outbox, shard, lease, deadline, event, workspace_slots=1, surface=''):
-        # Hold other slots at their entry until the first claim sets stop.
-        if shard != 0:
-            assert stop.wait(GUARD)
-        return original_slot(outbox, shard, lease, deadline, event, workspace_slots, surface)
-    monkeypatch.setattr(worker, '_apply_slot', slot)
-    claims, applies = [], []
-    def claim(self, candidates, **kw):
-        assert not stop.is_set()
-        result = original(self, candidates, **kw)
-        claims.extend(result)
-        stop.set()
-        return result
-    monkeypatch.setattr(SpannerSettleOutbox, 'claim_candidates', claim)
-    monkeypatch.setattr(drain, 'apply_frozen_settle', lambda row: applies.append(row) or ApplyOutcome.SETTLED_NOW)
-    monkeypatch.setattr(worker, 'claim_health_publish', lambda *args: False)
-    worker.run_worker(settings(settle_outbox_worker_concurrency=concurrency), stop)
+    state_lock = threading.Lock()
+    claim_attempts, claims, applies, errors = [], [], [], []
+    with record_waits(clock=clock) as waits:
+        def slot(outbox, shard, lease, deadline, event, workspace_slots=1, surface=''):
+            with waits.watch_current():
+                try:
+                    # Hold other slots at their entry until the first claim sets stop.
+                    if shard != 0:
+                        with waits.unwatched():
+                            if not stop.wait(GUARD):
+                                with state_lock:
+                                    errors.append(f'shard {shard} timed out waiting for stop')
+                                return 0, '', 0
+                    return original_slot(outbox, shard, lease, deadline, event, workspace_slots, surface)
+                finally:
+                    if shard == 0:
+                        stop.set()
+        def claim(self, candidates, **kw):
+            with state_lock:
+                claim_attempts.append((stop.is_set(), [c.authorization_id for c in candidates]))
+            result = original(self, candidates, **kw)
+            with state_lock:
+                claims.extend(result)
+            stop.set()
+            return result
+        monkeypatch.setattr(worker, '_apply_slot', slot)
+        monkeypatch.setattr(SpannerSettleOutbox, 'claim_candidates', claim)
+        monkeypatch.setattr(drain, 'apply_frozen_settle', lambda row: applies.append(row) or ApplyOutcome.SETTLED_NOW)
+        monkeypatch.setattr(worker, 'claim_health_publish', lambda *args: False)
+        worker.run_worker(settings(settle_outbox_worker_concurrency=concurrency), stop)
+    assert errors == []
+    assert waits.waits == []
     assert stop.is_set()
+    assert claim_attempts == [(False, ['fast-0'])]
     assert len(claims) == 1 and applies == []
     record = db.settle_outbox[('fast-0', 'settle')]
     assert record['status'] == 'pending'
@@ -1476,21 +1596,34 @@ def test_publisher_validates_previous_health(fake_store, monkeypatch, overrides)
 
 def test_shutdown_finishes_all_four_inflight_applies(fake_store, monkeypatch):
     store, db = fake_store
+    clock = _freeze_worker_time(monkeypatch)
     seed(store, 16)
     for i, row in enumerate(db.settle_outbox.values()):
         row['queue_shard'] = i
-    _freeze_worker_time(monkeypatch)
     stop = threading.Event()
     ready = threading.Barrier(4)
-    applied = []
-    def apply(row):
-        ready.wait(timeout=GUARD)
-        stop.set()
-        applied.append(row.authorization_id)
-        return ApplyOutcome.SETTLED_NOW
-    monkeypatch.setattr(drain, 'apply_frozen_settle', apply)
-    monkeypatch.setattr(worker, 'claim_health_publish', lambda *args: False)
-    worker.run_worker(settings(settle_outbox_worker_concurrency=4), stop)
+    state_lock = threading.Lock()
+    applied, errors = [], []
+    with record_waits(clock=clock) as waits:
+        def apply(row):
+            try:
+                with waits.unwatched():
+                    ready.wait(timeout=GUARD)
+                stop.set()
+                with state_lock:
+                    applied.append(row.authorization_id)
+                return ApplyOutcome.SETTLED_NOW
+            except BaseException as exc:  # noqa: BLE001 - asserted on the test thread
+                with state_lock:
+                    errors.append(exc)
+                ready.abort()
+                stop.set()
+                raise
+        monkeypatch.setattr(drain, 'apply_frozen_settle', apply)
+        monkeypatch.setattr(worker, 'claim_health_publish', lambda *args: False)
+        worker.run_worker(settings(settle_outbox_worker_concurrency=4), stop)
+    assert errors == []
+    assert waits.waits == []
     assert set(applied) == {f'fast-{i}' for i in range(4)}
     assert sum(row['status'] == 'done' for row in db.settle_outbox.values()) == 4
     assert all(row['lease_owner'] is None for row in list(db.settle_outbox.values())[4:])

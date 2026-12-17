@@ -51,7 +51,7 @@ from tests.fakes.spanner import (
     make_fake_store,
 )
 from tests.fakes.spanner_order import credit_before_key, record_statements, transaction_statements
-from tests.real_time_free import GUARD, FakeClock
+from tests.real_time_free import GUARD, FakeClock, record_waits
 from tests.test_authorize_speculative_batch import configured_sdk  # noqa: F401  (fixture)
 from tests.test_settle_speculative_batch import clone, invoke
 from tests.test_settle_speculative_batch import state as finalize_state
@@ -766,11 +766,13 @@ def _contend_one_commit(
     error: Exception,
     *,
     tags: set[str] | None = None,
+    patch_io_time: bool = True,
 ) -> tuple[list[str], FakeClock]:
     clock = FakeClock(1000.375)
     attempts: list[str] = []
     watched = tags or {"tr_settle_one_commit", "tr_refund_one_commit"}
-    patch.setattr(storage_gcp_io, "time", clock)
+    if patch_io_time:
+        patch.setattr(storage_gcp_io, "time", clock)
     patch.setattr(storage_gcp_io, "secrets", SimpleNamespace(randbelow=lambda _n: 0))
     original_run = FakeSpannerDatabase.run_in_transaction
 
@@ -804,13 +806,24 @@ def test_a_contended_one_commit_defers_to_the_drain_and_charges_once(
         inline_calls.append("tr_finalize")
         raise RuntimeError("inline finalize")
 
-    before = dt.datetime.now(dt.UTC)
+    class _FrozenDateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> dt.datetime:
+            return NOW.astimezone(tz) if tz is not None else NOW.replace(tzinfo=None)
+
     with pytest.MonkeyPatch.context() as patch:
-        attempts, clock = _contend_one_commit(patch, error, tags={"tr_settle_one_commit"})
+        attempts, clock = _contend_one_commit(
+            patch, error, tags={"tr_settle_one_commit"}, patch_io_time=False
+        )
+        patch.setattr(outbox, "_iso_now", lambda: NOW_Z)
+        patch.setattr(
+            outbox, "_iso_after_seconds", lambda seconds: _iso(NOW + timedelta(seconds=seconds))
+        )
         patch.setattr(type(store), "typed_finalize_gateway_authorization_result", inline_finalize)
         log = CommitLog(patch)
 
-        data, _tasks = _settle_route(authorized)
+        with record_waits(clock=clock) as waits:
+            data, _tasks = _settle_route(authorized)
 
         assert data["disposition"] == "intent_durable" and data["settled"] is False
         assert data["finalization_outcome"] == "pending"
@@ -818,26 +831,26 @@ def test_a_contended_one_commit_defers_to_the_drain_and_charges_once(
         assert log.take() == ["auto:SpannerSettleOutbox.enqueue.insert_txn"]
     if isinstance(error, Aborted):
         assert len(attempts) == 8
-        assert clock.sleeps == pytest.approx(_ONE_COMMIT_EXPECTED_SLEEPS)
-        assert sum(clock.sleeps) == pytest.approx(_ONE_COMMIT_MAX_SLEEP)
+        assert waits.waits == pytest.approx(_ONE_COMMIT_EXPECTED_SLEEPS)
+        assert sum(waits.waits) == pytest.approx(_ONE_COMMIT_MAX_SLEEP)
     else:
         assert len(attempts) == 1
-        assert clock.sleeps == []
+        assert waits.waits == []
     assert inline_calls == []
     aid = authorized["authorization_id"]
     row = db.settle_outbox[(aid, "settle")]
     assert row["status"] == "pending" and row["auto_refill_status"] == "pending"
-    # The charge is due at once; the refill keeps the grace to follow it.
-    now = dt.datetime.now(dt.UTC)
-    assert dt.datetime.fromisoformat(row["next_attempt_at"].replace("Z", "+00:00")) <= now
-    assert dt.datetime.fromisoformat(
-        row["auto_refill_next_attempt_at"].replace("Z", "+00:00")
-    ) > before + timedelta(seconds=50)
+    # The charge is due at once; the refill keeps the full 60-second grace to follow it.
+    assert row["next_attempt_at"] == NOW_Z
+    assert row["auto_refill_next_attempt_at"] == _iso(NOW + timedelta(seconds=60))
     assert _money(db, "ws-one-commit", key.hash)[0] == 0
 
-    first = drain_mod.drain_settle_outbox(10)
-    assert first["outcomes"] == {ApplyOutcome.SETTLED_NOW: 1}
-    assert drain_mod.drain_settle_outbox(10)["claimed"] == 0
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(outbox, "_iso_now", lambda: NOW_Z)
+        patch.setattr(drain_mod, "dt", SimpleNamespace(**{**vars(dt), "datetime": _FrozenDateTime}))
+        first = drain_mod.drain_settle_outbox(10)
+        assert first["outcomes"] == {ApplyOutcome.SETTLED_NOW: 1}
+        assert drain_mod.drain_settle_outbox(10)["claimed"] == 0
     row = db.settle_outbox[(aid, "settle")]
     assert row["status"] == "done" and row["actual_cost_micro"] == 49
     assert _money(db, "ws-one-commit", key.hash) == (49, 0, 49, 0)
@@ -868,19 +881,31 @@ def test_a_contended_refund_is_due_at_once_and_drains_to_a_full_release(
     drain releases the hold without waiting out the inline-race grace."""
     _store, db, key = prod_store
     authorized = _authorize_route(key, "one-commit-contended-refund")
+    class _FrozenDateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> dt.datetime:
+            return NOW.astimezone(tz) if tz is not None else NOW.replace(tzinfo=None)
+
     with pytest.MonkeyPatch.context() as patch:
-        attempts, clock = _contend_one_commit(patch, Aborted("wounded on the credit row"))
-        data, _tasks = _settle_route(authorized, success=False)
-    assert len(attempts) == 8 and clock.sleeps == pytest.approx(_ONE_COMMIT_EXPECTED_SLEEPS)
+        attempts, clock = _contend_one_commit(
+            patch, Aborted("wounded on the credit row"), patch_io_time=False
+        )
+        patch.setattr(outbox, "_iso_now", lambda: NOW_Z)
+        with record_waits(clock=clock) as waits:
+            data, _tasks = _settle_route(authorized, success=False)
+    assert len(attempts) == 8 and waits.waits == pytest.approx(_ONE_COMMIT_EXPECTED_SLEEPS)
     assert data["disposition"] == "intent_durable"
     aid = authorized["authorization_id"]
     row = db.settle_outbox[(aid, "refund")]
     assert row["auto_refill_status"] is None
-    assert dt.datetime.fromisoformat(row["next_attempt_at"].replace("Z", "+00:00")) <= dt.datetime.now(dt.UTC)
+    assert row["next_attempt_at"] == NOW_Z
     usage, credit_reserved, key_usage, key_reserved = _money(db, "ws-one-commit", key.hash)
     assert (usage, key_usage) == (0, 0) and credit_reserved > 0 and key_reserved > 0
 
-    drained = drain_mod.drain_settle_outbox(10)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(outbox, "_iso_now", lambda: NOW_Z)
+        patch.setattr(drain_mod, "dt", SimpleNamespace(**{**vars(dt), "datetime": _FrozenDateTime}))
+        drained = drain_mod.drain_settle_outbox(10)
     assert drained["claimed"] == 1
     assert db.settle_outbox[(aid, "refund")]["status"] == "done"
     assert _money(db, "ws-one-commit", key.hash) == (0, 0, 0, 0)
@@ -1075,9 +1100,13 @@ def test_concurrent_duplicate_deliveries_charge_exactly_once(
     body = _settle_body(authorized)
 
     def deliver() -> dict[str, Any]:
-        return gateway._settle_gateway_authorization(
-            body, success=True, settings=INTERNAL, background_tasks=BackgroundTasks(),
-        )["data"]
+        try:
+            return gateway._settle_gateway_authorization(
+                body, success=True, settings=INTERNAL, background_tasks=BackgroundTasks(),
+            )["data"]
+        except BaseException:
+            barrier.abort()
+            raise
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(lambda _i: deliver(), range(2)))

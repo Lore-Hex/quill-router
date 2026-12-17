@@ -20,7 +20,7 @@ from tests.prepaid_records import (
     with_changed_copy_dict,
     with_renamed_model_key,
 )
-from tests.real_time_free import GUARD, ready_barrier
+from tests.real_time_free import run_threads
 from trusted_router import storage_gcp_generations
 from trusted_router.operational_analytics import _generation as _generation_from_row
 from trusted_router.operational_analytics_direct import DirectOperationalAnalyticsSink
@@ -434,33 +434,16 @@ def test_spanner_prepaid_generation_concurrent_first_calls_queue_one_row(
     )
     generation_id = f"gen-spanner-race-{int(generation_records_enabled)}"
     results: list[tuple[int, bool]] = []
-    errors: list[BaseException] = []
     lock = threading.Lock()
 
     def worker(cost: int) -> None:
-        try:
-            recorded = store.record_prepaid_generation(
-                _prepaid_pool_generation(generation_id, cost=cost)
-            )
-            with lock:
-                results.append((cost, recorded))
-        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
-            with lock:
-                errors.append(exc)
+        recorded = store.record_prepaid_generation(
+            _prepaid_pool_generation(generation_id, cost=cost)
+        )
+        with lock:
+            results.append((cost, recorded))
 
-    threads = [
-        threading.Thread(target=worker, args=(10_000,)),
-        threading.Thread(target=worker, args=(20_000,)),
-    ]
-    with ready_barrier(database, 2) as tripped:
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=GUARD)
-            assert not thread.is_alive()
-    assert tripped.is_set()
-
-    assert errors == []
+    run_threads([lambda: worker(10_000), lambda: worker(20_000)], db=database)
     assert sorted(recorded for _cost, recorded in results) == [False, True]
     assert database.aborts >= 1
     # The stored record and the one queued Activity row are those of the

@@ -594,15 +594,24 @@ async def test_throughput_probe_errors_keep_separate_provenance() -> None:
     assert sample.error_status == 429
 
 
-def test_throughput_probe_has_a_total_wall_clock_deadline() -> None:
+@pytest.mark.parametrize(("total_timeout", "step"), [(2.5, 1.0), (0.01, 0.004)])
+def test_throughput_probe_has_a_total_wall_clock_deadline(
+    total_timeout: float, step: float
+) -> None:
     class _SlowStream(httpx.AsyncByteStream):
-        async def __aiter__(self) -> AsyncIterator[bytes]:
-            for _ in range(10):  # No single read is slow: the whole is.
-                await asyncio.sleep(1)
-                yield b'data: {"choices":[{"delta":{"content":"benchmark"}}]}\n\n'
+        def __init__(self, delays: list[float], finish: bool) -> None:
+            self._delays = delays
+            self._finish = finish
 
-    def handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, stream=_SlowStream())
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            for delay in self._delays:
+                await asyncio.sleep(delay)
+                yield b'data: {"choices":[{"delta":{"content":"benchmark"}}]}\n\n'
+            if self._finish:
+                yield (
+                    b'data: {"choices":[{"finish_reason":"stop"}],'
+                    b'"usage":{"prompt_tokens":12,"completion_tokens":64}}\n\n'
+                )
 
     target = SyntheticTarget(
         "throughput",
@@ -610,8 +619,12 @@ def test_throughput_probe_has_a_total_wall_clock_deadline() -> None:
         "us-central1",
     )
 
-    async def probe() -> tuple[ProviderBenchmarkSample, float]:
+    async def probe(delays: list[float], *, finish: bool) -> tuple[ProviderBenchmarkSample, float]:
         loop = asyncio.get_running_loop()
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, stream=_SlowStream(delays, finish))
+
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             began = loop.time()
             sample = await provider_throughput_probe(
@@ -621,16 +634,26 @@ def test_throughput_probe_has_a_total_wall_clock_deadline() -> None:
                 api_key="sk-test",  # noqa: S106 - test placeholder.
                 provider="slow-provider",
                 model="slow/model",
-                total_timeout_seconds=2.5,
+                total_timeout_seconds=total_timeout,
+                clock=loop.time,
             )
             return sample, loop.time() - began
 
-    sample, took = asyncio.run(probe(), loop_factory=FakeTimeLoop)
-    assert took == 2.5
+    # No single read exceeds the limit, while the whole stream runs past it.
+    sample, took = asyncio.run(probe([step] * 10, finish=False), loop_factory=FakeTimeLoop)
+    assert took == pytest.approx(total_timeout)
     assert sample.status == "error"
     assert sample.source == "synthetic_throughput"
     assert sample.error_type == "TimeoutError"
     assert sample.error_status is None
+
+    # Finishing just before the limit succeeds.
+    just_before = total_timeout - 0.001
+    ok_sample, ok_took = asyncio.run(
+        probe([just_before], finish=True), loop_factory=FakeTimeLoop
+    )
+    assert ok_took == pytest.approx(just_before)
+    assert ok_sample.status == "success"
 
 
 @pytest.mark.asyncio

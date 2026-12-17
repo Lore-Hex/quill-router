@@ -524,8 +524,12 @@ def test_local_and_test_environments_have_no_default_release_urls(
 
 
 @pytest.mark.parametrize("stale", ["aws", "azure"])
+@pytest.mark.parametrize("fresh_seconds", [None, 1.0])
 def test_a_stale_plane_record_is_labelled_and_keeps_the_page_out_of_caches(
-    stale: str, httpx_mock: HTTPXMock, monkeypatch: pytest.MonkeyPatch
+    stale: str,
+    fresh_seconds: float | None,
+    httpx_mock: HTTPXMock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The mirror serves its last validated copy for a while after a refresh
     # fails, and that plane's routes mark the copy no-store. The page renders
@@ -534,6 +538,11 @@ def test_a_stale_plane_record_is_labelled_and_keeps_the_page_out_of_caches(
     # no-store.
     from trusted_router.routes import public as public_routes
     from trusted_router.services import trust_release
+
+    if fresh_seconds is None:
+        assert trust_release._FRESH_SECONDS == 60.0
+    else:
+        monkeypatch.setattr(trust_release, "_FRESH_SECONDS", fresh_seconds)
 
     clock = FakeClock(1000.375)
     base_wall = 1_700_000_000.0

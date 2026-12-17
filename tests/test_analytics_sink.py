@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from tests.real_time_free import GUARD, WakeableQueue
+from tests.real_time_free import GUARD, WaitRecorder, WakeableQueue, record_waits
 from trusted_router import analytics_sink
 from trusted_router.analytics_sink import (
     ClickHouseAnalyticsSink,
@@ -51,7 +51,10 @@ def _sample(**overrides: object) -> ProviderBenchmarkSample:
 
 
 def _make_sink(
-    monkeypatch: pytest.MonkeyPatch, **kwargs: Any
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    waits: WaitRecorder | None = None,
+    **kwargs: Any,
 ) -> tuple[ClickHouseAnalyticsSink, WakeableQueue]:
     created: list[WakeableQueue] = []
 
@@ -65,6 +68,19 @@ def _make_sink(
         "queue",
         SimpleNamespace(Queue=build_queue, Empty=queue.Empty, Full=queue.Full),
     )
+    if waits is not None:
+        real_thread = threading.Thread
+
+        def watched_thread(*args: Any, **t_kwargs: Any) -> threading.Thread:
+            thread = real_thread(*args, **t_kwargs)
+            waits.watch(thread)
+            return thread
+
+        monkeypatch.setattr(
+            analytics_sink,
+            "threading",
+            SimpleNamespace(**{**vars(threading), "Thread": watched_thread}),
+        )
     sink = ClickHouseAnalyticsSink(
         url=_UNUSED_URL, user=_UNUSED_USER, password=_UNUSED_PASSWORD, **kwargs
     )
@@ -119,21 +135,27 @@ def test_enqueue_returns_immediately_even_when_the_transport_hangs(
     """
     entered = threading.Event()
     release = threading.Event()
+    worker_errors: list[str] = []
 
     def hanging_transport(_payload: bytes) -> None:
         entered.set()
-        assert release.wait(timeout=GUARD)
+        if not release.wait(timeout=GUARD):
+            worker_errors.append("hanging transport wait timed out")
 
     sink, q = _make_sink(monkeypatch, transport=hanging_transport)
     try:
-        sink.record_benchmark_sample(_sample())
-        assert entered.wait(timeout=GUARD)
-        for _ in range(49):
+        with record_waits() as waits:
             sink.record_benchmark_sample(_sample())
+            with waits.unwatched():
+                assert entered.wait(timeout=GUARD)
+            for _ in range(49):
+                sink.record_benchmark_sample(_sample())
+        assert waits.waits == []
         assert not release.is_set()
     finally:
         release.set()
         _close_sink(sink, q)
+    assert worker_errors == []
 
 
 def test_transport_failure_never_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -145,15 +167,18 @@ def test_transport_failure_never_propagates(monkeypatch: pytest.MonkeyPatch) -> 
         called.set()
         raise RuntimeError("clickhouse is down")
 
-    sink, q = _make_sink(monkeypatch, transport=broken_transport)
-    try:
-        sink.record_benchmark_sample(_sample())  # must not raise
-        assert called.wait(timeout=GUARD)
-        assert q.idle.wait(timeout=GUARD)
-        assert sink.stats()["failed"] == 1
-        assert q.timeouts[0] == 2.0
-    finally:
-        _close_sink(sink, q)
+    with record_waits() as waits:
+        sink, q = _make_sink(monkeypatch, waits=waits, transport=broken_transport)
+        try:
+            sink.record_benchmark_sample(_sample())  # must not raise
+            with waits.unwatched():
+                assert called.wait(timeout=GUARD)
+                assert q.idle.wait(timeout=GUARD)
+            assert sink.stats()["failed"] == 1
+            assert q.timeouts[0] == 2.0
+            assert waits.waits == []
+        finally:
+            _close_sink(sink, q)
 
 
 def test_full_queue_drops_rather_than_blocking(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -164,21 +189,27 @@ def test_full_queue_drops_rather_than_blocking(monkeypatch: pytest.MonkeyPatch) 
     """
     entered = threading.Event()
     release = threading.Event()
+    worker_errors: list[str] = []
 
     def hanging_transport(_payload: bytes) -> None:
         entered.set()
-        assert release.wait(timeout=GUARD)
+        if not release.wait(timeout=GUARD):
+            worker_errors.append("hanging transport wait timed out")
 
     sink, q = _make_sink(monkeypatch, queue_size=2, transport=hanging_transport)
     try:
-        sink.record_benchmark_sample(_sample())
-        assert entered.wait(timeout=GUARD)
-        for _ in range(49):
+        with record_waits() as waits:
             sink.record_benchmark_sample(_sample())
+            with waits.unwatched():
+                assert entered.wait(timeout=GUARD)
+            for _ in range(49):
+                sink.record_benchmark_sample(_sample())
+        assert waits.waits == []
         assert sink.stats()["dropped"] == 47
     finally:
         release.set()
         _close_sink(sink, q)
+    assert worker_errors == []
 
 
 def test_a_malformed_row_is_counted_not_raised(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -207,42 +238,51 @@ def test_rows_are_batched_not_one_insert_each(monkeypatch: pytest.MonkeyPatch) -
     release_first = threading.Event()
     all_sent = threading.Event()
     sent_rows = 0
+    worker_errors: list[str] = []
 
-    def recording_transport(payload: bytes) -> None:
-        nonlocal sent_rows
-        rows = len(payload.decode().splitlines())
-        with lock:
-            payloads.append(payload)
-            sent_rows += rows
-            is_first = len(payloads) == 1
-            done = sent_rows == 200
-        if is_first:
-            first_entered.set()
-            assert release_first.wait(timeout=GUARD)
-        if done:
-            q.idle.clear()
-            all_sent.set()
+    with record_waits() as waits:
 
-    sink, q = _make_sink(monkeypatch, transport=recording_transport)
-    try:
-        sink.record_benchmark_sample(_sample(id="s0"))
-        assert first_entered.wait(timeout=GUARD)
-        for index in range(1, 200):
-            sink.record_benchmark_sample(_sample(id=f"s{index}"))
-        release_first.set()
-        assert all_sent.wait(timeout=GUARD)
-        assert q.idle.wait(timeout=GUARD)
-        assert sink.stats()["written"] == 200
-        with lock:
-            calls = len(payloads)
-            total_rows = sum(len(p.decode().splitlines()) for p in payloads)
-        assert total_rows == 200, f"expected every row written, got {total_rows}"
-        assert calls < 200, f"rows were not batched: {calls} inserts for 200 rows"
-        assert calls == 2
-        assert q.timeouts[0] == 2.0
-    finally:
-        release_first.set()
-        _close_sink(sink, q)
+        def recording_transport(payload: bytes) -> None:
+            nonlocal sent_rows
+            rows = len(payload.decode().splitlines())
+            with lock:
+                payloads.append(payload)
+                sent_rows += rows
+                is_first = len(payloads) == 1
+                done = sent_rows == 200
+            if is_first:
+                first_entered.set()
+                with waits.unwatched():
+                    if not release_first.wait(timeout=GUARD):
+                        worker_errors.append("first batch release wait timed out")
+            if done:
+                q.idle.clear()
+                all_sent.set()
+
+        sink, q = _make_sink(monkeypatch, waits=waits, transport=recording_transport)
+        try:
+            sink.record_benchmark_sample(_sample(id="s0"))
+            with waits.unwatched():
+                assert first_entered.wait(timeout=GUARD)
+            for index in range(1, 200):
+                sink.record_benchmark_sample(_sample(id=f"s{index}"))
+            release_first.set()
+            with waits.unwatched():
+                assert all_sent.wait(timeout=GUARD)
+                assert q.idle.wait(timeout=GUARD)
+            assert waits.waits == []
+            assert sink.stats()["written"] == 200
+            with lock:
+                calls = len(payloads)
+                total_rows = sum(len(p.decode().splitlines()) for p in payloads)
+            assert total_rows == 200, f"expected every row written, got {total_rows}"
+            assert calls < 200, f"rows were not batched: {calls} inserts for 200 rows"
+            assert calls == 2
+            assert q.timeouts[0] == 2.0
+        finally:
+            release_first.set()
+            _close_sink(sink, q)
+    assert worker_errors == []
 
 
 # --------------------------------------------------------------------------

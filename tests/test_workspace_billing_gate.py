@@ -12,12 +12,14 @@ from __future__ import annotations
 import logging
 import queue
 import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from tests.real_time_free import GUARD, FakeClock
+from tests.real_time_free import GUARD, FakeClock, WaitRecorder, record_waits
 from trusted_router import workspace_billing_gate as gate_module
 from trusted_router.config import Settings
 from trusted_router.workspace_billing_gate import (
@@ -42,22 +44,35 @@ LONG = GUARD
 
 
 @pytest.fixture(autouse=True)
-def a_new_request() -> None:
-    """Each test starts with a request's full allowance of waits."""
+def a_new_request() -> Iterator[None]:
+    """Each test starts and ends with a request's full allowance of waits."""
     forget_request_waits()
+    try:
+        yield
+    finally:
+        forget_request_waits()
 
 
-class _TimeoutEvent:
-    def __init__(self, clock: FakeClock) -> None:
-        self._clock = clock
+def _start_checked(
+    errors: list[BaseException],
+    errors_lock: threading.Lock,
+    target: Callable[..., object],
+    *args: Any,
+    waits: WaitRecorder | None = None,
+    **kwargs: Any,
+) -> threading.Thread:
+    def run() -> None:
+        try:
+            target(*args, **kwargs)
+        except BaseException as exc:  # noqa: BLE001 - asserted on the test thread
+            with errors_lock:
+                errors.append(exc)
 
-    def wait(self, timeout: float | None = None) -> bool:
-        assert timeout is not None
-        self._clock.sleep(timeout)
-        return False
-
-    def set(self) -> None:
-        return None
+    thread = threading.Thread(target=run)
+    if waits is not None:
+        waits.watch(thread)
+    thread.start()
+    return thread
 
 
 class _BlockingEvent:
@@ -73,19 +88,13 @@ class _BlockingEvent:
         self._event.set()
 
 
+@contextmanager
 def _timeout_gate(
-    monkeypatch: pytest.MonkeyPatch, **gate_kwargs: Any
-) -> tuple[FifoKeyedGate, FakeClock]:
+    **gate_kwargs: Any,
+) -> Iterator[tuple[FifoKeyedGate, FakeClock, WaitRecorder]]:
     clock = FakeClock(1000.375)
-    monkeypatch.setattr(gate_module, "time", clock)
-
-    class _TimeoutWaiter(gate_module._Waiter):
-        def __init__(self, first: bool = False) -> None:
-            super().__init__(first=first)
-            self.event = _TimeoutEvent(clock)  # type: ignore[assignment]
-
-    monkeypatch.setattr(gate_module, "_Waiter", _TimeoutWaiter)
-    return FifoKeyedGate(clock=clock.monotonic, **gate_kwargs), clock
+    with record_waits(clock=clock) as waits:
+        yield FifoKeyedGate(clock=clock.monotonic, **gate_kwargs), clock, waits
 
 
 def _blocking_waiters(monkeypatch: pytest.MonkeyPatch) -> queue.Queue[float | None]:
@@ -123,27 +132,37 @@ def test_waiters_get_the_slot_in_arrival_order(monkeypatch: pytest.MonkeyPatch) 
     assert first is not None
     order: list[int] = []
     outcomes: list[tuple[str, int]] = []
-    threads = []
+    errors: list[BaseException] = []
+    errors_lock = threading.Lock()
+    threads: list[threading.Thread] = []
+    released = False
 
     def worker(index: int) -> None:
         token, passed = _acquire(gate)
-        assert token is not None
-        order.append(index)
-        outcomes.append((passed.outcome, passed.queued))
-        gate.release(WS, token, width=1)
+        try:
+            assert token is not None
+            order.append(index)
+            outcomes.append((passed.outcome, passed.queued))
+        finally:
+            if token is not None:
+                gate.release(WS, token, width=1)
 
-    for index in range(5):
-        thread = threading.Thread(target=worker, args=(index,))
-        thread.start()
-        threads.append(thread)
-        # Arrival order is the order each caller joined the queue.
-        assert entered.get(timeout=GUARD) == LONG
-        assert gate.waiting(WS) == index + 1
-    assert gate.holders(WS) == 1 and gate.total_waiting() == 5
-    gate.release(WS, first, width=1)
-    for thread in threads:
-        thread.join(timeout=GUARD)
-        assert not thread.is_alive()
+    try:
+        for index in range(5):
+            threads.append(_start_checked(errors, errors_lock, worker, index))
+            # Arrival order is the order each caller joined the queue.
+            assert entered.get(timeout=GUARD) == LONG
+            assert gate.waiting(WS) == index + 1
+        assert gate.holders(WS) == 1 and gate.total_waiting() == 5
+        gate.release(WS, first, width=1)
+        released = True
+    finally:
+        if not released:
+            gate.release(WS, first, width=1)
+        for thread in threads:
+            thread.join(timeout=GUARD)
+            assert not thread.is_alive()
+    assert errors == [], errors
     assert order == [0, 1, 2, 3, 4]
     assert outcomes == [(WAITED, queued) for queued in range(5)]
     assert (gate.holders(WS), gate.total_waiting(), gate.subjects()) == (0, 0, 0)
@@ -158,27 +177,37 @@ def test_first_callers_go_before_the_rest_and_each_group_keeps_arrival_order(
     assert holder is not None
     order: list[str] = []
     queued: dict[str, int] = {}
-    threads = []
+    errors: list[BaseException] = []
+    errors_lock = threading.Lock()
+    threads: list[threading.Thread] = []
+    released = False
 
     def worker(name: str, first: bool) -> None:
         token, passed = _acquire(gate, first=first)
-        assert token is not None and passed.outcome == WAITED
-        order.append(name)
-        queued[name] = passed.queued
-        gate.release(WS, token, width=1)
+        try:
+            assert token is not None and passed.outcome == WAITED
+            order.append(name)
+            queued[name] = passed.queued
+        finally:
+            if token is not None:
+                gate.release(WS, token, width=1)
 
     # Arrival: a reserve, a settle, a reserve, a settle.
     arrivals = [("reserve-1", False), ("settle-1", True), ("reserve-2", False), ("settle-2", True)]
-    for index, (name, first) in enumerate(arrivals):
-        thread = threading.Thread(target=worker, args=(name, first))
-        thread.start()
-        threads.append(thread)
-        assert entered.get(timeout=GUARD) == LONG
-        assert gate.waiting(WS) == index + 1
-    gate.release(WS, holder, width=1)
-    for thread in threads:
-        thread.join(timeout=GUARD)
-        assert not thread.is_alive()
+    try:
+        for index, (name, first) in enumerate(arrivals):
+            threads.append(_start_checked(errors, errors_lock, worker, name, first))
+            assert entered.get(timeout=GUARD) == LONG
+            assert gate.waiting(WS) == index + 1
+        gate.release(WS, holder, width=1)
+        released = True
+    finally:
+        if not released:
+            gate.release(WS, holder, width=1)
+        for thread in threads:
+            thread.join(timeout=GUARD)
+            assert not thread.is_alive()
+    assert errors == [], errors
     # Both settles before both reserves, each pair in the order it arrived.
     assert order == ["settle-1", "settle-2", "reserve-1", "reserve-2"]
     # What each found ahead of it: a settle only the settles before it, a
@@ -195,23 +224,27 @@ def test_a_first_caller_counts_toward_the_same_waiter_cap(
     holder, _ = _acquire(gate)
     assert holder is not None
     done = threading.Event()
+    errors: list[BaseException] = []
+    errors_lock = threading.Lock()
 
     def park() -> None:
         tok, _ = _acquire(gate, max_waiters=2)
-        assert done.wait(GUARD)
-        if tok is not None:
-            gate.release(WS, tok, width=1)
+        try:
+            assert done.wait(GUARD)
+        finally:
+            if tok is not None:
+                gate.release(WS, tok, width=1)
 
-    parked = [threading.Thread(target=park) for _ in range(2)]
-    for thread in parked:
-        thread.start()
+    parked = [_start_checked(errors, errors_lock, park) for _ in range(2)]
     try:
         for _ in range(2):
             assert entered.get(timeout=GUARD) == LONG
         assert gate.waiting(WS) == 2
         # Going first is an order, not extra room: the cap is the workspace's.
-        token, passed = _acquire(gate, max_waiters=2, first=True)
+        with record_waits() as waits:
+            token, passed = _acquire(gate, max_waiters=2, first=True)
         assert token is None and passed.outcome == WAITERS_FULL and passed.queued == 2
+        assert waits.waits == []
         assert entered.empty()
     finally:
         done.set()
@@ -219,6 +252,7 @@ def test_a_first_caller_counts_toward_the_same_waiter_cap(
         for thread in parked:
             thread.join(timeout=GUARD)
             assert not thread.is_alive()
+    assert errors == [], errors
 
 
 def test_width_bounds_the_holders_and_the_rest_wait(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -227,24 +261,33 @@ def test_width_bounds_the_holders_and_the_rest_wait(monkeypatch: pytest.MonkeyPa
     inside = 0
     peak = 0
     lock = threading.Lock()
+    two_inside = threading.Event()
     release = threading.Event()
+    errors: list[BaseException] = []
+    errors_lock = threading.Lock()
 
     def worker() -> None:
         nonlocal inside, peak
         token, passed = _acquire(gate, width=2)
-        assert token is not None and passed.held
-        with lock:
-            inside += 1
-            peak = max(peak, inside)
-        assert release.wait(GUARD)
-        with lock:
-            inside -= 1
-        gate.release(WS, token, width=2)
+        try:
+            assert token is not None and passed.held
+            with lock:
+                inside += 1
+                peak = max(peak, inside)
+                if inside == 2:
+                    two_inside.set()
+            try:
+                assert release.wait(GUARD)
+            finally:
+                with lock:
+                    inside -= 1
+        finally:
+            if token is not None:
+                gate.release(WS, token, width=2)
 
-    threads = [threading.Thread(target=worker) for _ in range(6)]
-    for thread in threads:
-        thread.start()
+    threads = [_start_checked(errors, errors_lock, worker) for _ in range(6)]
     try:
+        assert two_inside.wait(timeout=GUARD)
         for _ in range(4):
             assert entered.get(timeout=GUARD) == LONG
         assert gate.holders(WS) == 2 and gate.waiting(WS) == 4
@@ -253,65 +296,75 @@ def test_width_bounds_the_holders_and_the_rest_wait(monkeypatch: pytest.MonkeyPa
         for thread in threads:
             thread.join(timeout=GUARD)
             assert not thread.is_alive()
+    assert errors == [], errors
     assert peak == 2
     assert gate.subjects() == 0
 
 
-def test_a_wait_past_its_bound_ends_ungated_and_leaves_no_waiter(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    gate, clock = _timeout_gate(monkeypatch)
-    holder, _ = _acquire(gate)
-    assert holder is not None
-    token, passed = _acquire(gate, wait_seconds=0.05)
-    assert token is None
-    assert (passed.outcome, passed.held) == (TIMEOUT, False)
-    assert clock.sleeps == [0.05]
-    assert passed.wait_seconds == pytest.approx(0.05)
-    # The timed-out caller is gone from the queue: the holder's release finds
-    # nobody to hand the slot to, and never grants it to a caller that left.
-    assert (gate.holders(WS), gate.waiting(WS), gate.total_waiting()) == (1, 0, 0)
-    gate.release(WS, holder, width=1)
-    assert gate.subjects() == 0
+def test_a_wait_past_its_bound_ends_ungated_and_leaves_no_waiter() -> None:
+    with _timeout_gate() as (gate, _clock, waits):
+        holder, _ = _acquire(gate)
+        assert holder is not None
+        try:
+            token, passed = _acquire(gate, wait_seconds=0.05)
+            assert token is None
+            assert (passed.outcome, passed.held) == (TIMEOUT, False)
+            assert waits.waits == [0.05]
+            assert sum(waits.waits) < 2.0
+            assert passed.wait_seconds == pytest.approx(0.05)
+            # The timed-out caller is gone from the queue: the holder's release finds
+            # nobody to hand the slot to, and never grants it to a caller that left.
+            assert (gate.holders(WS), gate.waiting(WS), gate.total_waiting()) == (1, 0, 0)
+        finally:
+            gate.release(WS, holder, width=1)
+        assert gate.subjects() == 0
 
 
-def test_no_wait_budget_means_no_wait(monkeypatch: pytest.MonkeyPatch) -> None:
-    gate, clock = _timeout_gate(monkeypatch)
-    holder, _ = _acquire(gate)
-    assert holder is not None
-    token, passed = _acquire(gate, wait_seconds=0.0)
-    assert token is None and passed.outcome == NO_BUDGET and not passed.held
-    assert clock.sleeps == []
-    assert clock.monotonic() == 1000.375
-    assert gate.waiting(WS) == 0
-    gate.release(WS, holder, width=1)
+def test_no_wait_budget_means_no_wait() -> None:
+    with _timeout_gate() as (gate, clock, waits):
+        holder, _ = _acquire(gate)
+        assert holder is not None
+        try:
+            token, passed = _acquire(gate, wait_seconds=0.0)
+            assert token is None and passed.outcome == NO_BUDGET and not passed.held
+            assert waits.waits == []
+            assert clock.monotonic() == 1000.375
+            assert gate.waiting(WS) == 0
+        finally:
+            gate.release(WS, holder, width=1)
 
 
 def test_one_workspace_parks_at_most_its_cap_and_the_next_caller_runs_at_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     entered = _blocking_waiters(monkeypatch)
-    gate = FifoKeyedGate(clock=FakeClock(1000.375).monotonic)
+    clock = FakeClock(1000.375)
+    gate = FifoKeyedGate(clock=clock.monotonic)
     holder, _ = _acquire(gate)
     assert holder is not None
     done = threading.Event()
+    errors: list[BaseException] = []
+    errors_lock = threading.Lock()
 
     def park() -> None:
         tok, _ = _acquire(gate, max_waiters=2)
-        assert done.wait(GUARD)
-        if tok is not None:
-            gate.release(WS, tok, width=1)
+        try:
+            assert done.wait(GUARD)
+        finally:
+            if tok is not None:
+                gate.release(WS, tok, width=1)
 
-    waiters = [threading.Thread(target=park) for _ in range(2)]
-    for thread in waiters:
-        thread.start()
+    waiters = [_start_checked(errors, errors_lock, park) for _ in range(2)]
     try:
         for _ in range(2):
             assert entered.get(timeout=GUARD) == LONG
         assert gate.waiting(WS) == 2
-        token, passed = _acquire(gate, max_waiters=2)
+        with record_waits(clock=clock) as waits:
+            token, passed = _acquire(gate, max_waiters=2)
         assert token is None
         assert (passed.outcome, passed.held, passed.queued) == (WAITERS_FULL, False, 2)
+        assert waits.waits == []
+        assert clock.monotonic() == 1000.375
         assert entered.empty()
         assert gate.waiting(WS) == 2
     finally:
@@ -320,6 +373,7 @@ def test_one_workspace_parks_at_most_its_cap_and_the_next_caller_runs_at_once(
         for thread in waiters:
             thread.join(timeout=GUARD)
             assert not thread.is_alive()
+    assert errors == [], errors
 
 
 def test_the_process_parks_at_most_its_total_and_other_workspaces_are_not_blocked(
@@ -334,22 +388,28 @@ def test_the_process_parks_at_most_its_total_and_other_workspaces_are_not_blocke
         assert token is not None and passed.outcome == FREE
         holders[subject] = token
     done = threading.Event()
+    errors: list[BaseException] = []
+    errors_lock = threading.Lock()
 
     def park(subject: str) -> None:
         tok, _ = _acquire(gate, subject)
-        assert done.wait(GUARD)
-        if tok is not None:
-            gate.release(subject, tok, width=1)
+        try:
+            assert done.wait(GUARD)
+        finally:
+            if tok is not None:
+                gate.release(subject, tok, width=1)
 
-    parked = [threading.Thread(target=park, args=(subject,)) for subject in ("ws-a", "ws-b")]
-    for thread in parked:
-        thread.start()
+    parked = [
+        _start_checked(errors, errors_lock, park, subject) for subject in ("ws-a", "ws-b")
+    ]
     try:
         for _ in range(2):
             assert entered.get(timeout=GUARD) == LONG
         assert gate.total_waiting() == 2
-        token, passed = _acquire(gate, "ws-c")
+        with record_waits() as waits:
+            token, passed = _acquire(gate, "ws-c")
         assert token is None and passed.outcome == WAITERS_FULL
+        assert waits.waits == []
         assert entered.empty()
         assert gate.waiting("ws-c") == 0
     finally:
@@ -359,6 +419,7 @@ def test_the_process_parks_at_most_its_total_and_other_workspaces_are_not_blocke
         for thread in parked:
             thread.join(timeout=GUARD)
             assert not thread.is_alive()
+    assert errors == [], errors
 
 
 def test_the_map_is_bounded_and_a_caller_past_it_runs_ungated() -> None:
@@ -506,83 +567,97 @@ def test_the_slot_is_given_back_when_the_transaction_raises() -> None:
         assert passed.outcome == FREE
 
 
-def test_a_nested_transaction_of_the_same_workspace_does_not_wait_for_itself(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    gate, clock = _timeout_gate(monkeypatch)
-    with _gated(gate) as outer:
-        assert outer.outcome == FREE
-        with _gated(gate) as inner:
-            assert (inner.outcome, inner.held) == (REENTRANT, False)
+def test_a_nested_transaction_of_the_same_workspace_does_not_wait_for_itself() -> None:
+    with _timeout_gate() as (gate, _clock, waits):
+        with _gated(gate) as outer:
+            assert outer.outcome == FREE
+            with _gated(gate) as inner:
+                assert (inner.outcome, inner.held) == (REENTRANT, False)
+                assert gate.holders(WS) == 1
+            assert waits.waits == []
+            # The inner exit must not give the outer slot back.
             assert gate.holders(WS) == 1
-        assert clock.sleeps == []
-        # The inner exit must not give the outer slot back.
-        assert gate.holders(WS) == 1
-    assert gate.subjects() == 0
+        assert gate.subjects() == 0
 
 
-def test_a_caller_that_times_out_still_runs_and_frees_nothing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    gate, clock = _timeout_gate(monkeypatch)
-    with _gated(gate):
-        ran = []
+def test_a_caller_that_times_out_still_runs_and_frees_nothing() -> None:
+    errors: list[BaseException] = []
+    errors_lock = threading.Lock()
+    with _timeout_gate() as (gate, _clock, waits):
+        with _gated(gate):
+            ran = []
 
-        def late() -> None:
-            with _gated(gate, wait_seconds=0.05) as passed:
-                ran.append((passed.outcome, passed.held))
+            def late() -> None:
+                with _gated(gate, wait_seconds=0.05) as passed:
+                    ran.append((passed.outcome, passed.held))
 
-        thread = threading.Thread(target=late)
-        thread.start()
-        thread.join(timeout=GUARD)
-        assert not thread.is_alive()
-        assert ran == [(TIMEOUT, False)]
-        assert clock.sleeps == [0.05]
-        # Its exit released nothing: the first caller still holds the slot.
-        assert gate.holders(WS) == 1
-    assert gate.subjects() == 0
+            thread = _start_checked(errors, errors_lock, late, waits=waits)
+            try:
+                thread.join(timeout=GUARD)
+            finally:
+                if thread.is_alive():
+                    thread.join(timeout=GUARD)
+            assert not thread.is_alive()
+            assert errors == [], errors
+            assert ran == [(TIMEOUT, False)]
+            assert waits.waits == [0.05]
+            # Its exit released nothing: the first caller still holds the slot.
+            assert gate.holders(WS) == 1
+        assert gate.subjects() == 0
 
 
-def test_the_budget_caps_the_wait(monkeypatch: pytest.MonkeyPatch) -> None:
-    gate, clock = _timeout_gate(monkeypatch)
-    with _gated(gate):
-        result = []
+def test_the_budget_caps_the_wait() -> None:
+    errors: list[BaseException] = []
+    errors_lock = threading.Lock()
+    with _timeout_gate() as (gate, _clock, waits):
+        with _gated(gate):
+            result = []
 
-        def short_budget() -> None:
-            with _gated(gate, wait_seconds=LONG, budget_seconds=0.2) as passed:
-                result.append((passed.outcome, passed.wait_seconds))
+            def short_budget() -> None:
+                with _gated(gate, wait_seconds=LONG, budget_seconds=0.2) as passed:
+                    result.append((passed.outcome, passed.wait_seconds))
 
-        thread = threading.Thread(target=short_budget)
-        thread.start()
-        thread.join(timeout=GUARD)
-        assert not thread.is_alive()
-    (outcome, waited), = result
-    # A quarter of the 200 ms it had left, not the configured guard.
-    assert outcome == TIMEOUT
-    assert clock.sleeps == [pytest.approx(0.05)]
-    assert waited == pytest.approx(0.05)
+            thread = _start_checked(errors, errors_lock, short_budget, waits=waits)
+            try:
+                thread.join(timeout=GUARD)
+            finally:
+                if thread.is_alive():
+                    thread.join(timeout=GUARD)
+            assert not thread.is_alive()
+        assert errors == [], errors
+        (outcome, waited), = result
+        # A quarter of the 200 ms it had left, not the configured guard.
+        assert outcome == TIMEOUT
+        assert waits.waits == pytest.approx([0.05])
+        assert sum(waits.waits) < 2.0
+        assert waited == pytest.approx(0.05)
 
 
 def test_only_callers_that_waited_or_went_around_are_logged_and_never_by_id(
     caplog: pytest.LogCaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    gate, clock = _timeout_gate(monkeypatch)
-    caplog.set_level(logging.INFO, logger=gate_module.__name__)
-    outcomes: list[str] = []
+    errors: list[BaseException] = []
+    errors_lock = threading.Lock()
+    with _timeout_gate() as (gate, _clock, waits):
+        caplog.set_level(logging.INFO, logger=gate_module.__name__)
+        outcomes: list[str] = []
 
-    def late() -> None:
-        with _gated(gate, wait_seconds=0.05, kind="authorize") as passed:
-            outcomes.append(passed.outcome)
+        def late() -> None:
+            with _gated(gate, wait_seconds=0.05, kind="authorize") as passed:
+                outcomes.append(passed.outcome)
 
-    with _gated(gate):
-        assert caplog.records == []  # the uncontended path logs nothing
-        thread = threading.Thread(target=late)
-        thread.start()
-        thread.join(timeout=GUARD)
-        assert not thread.is_alive()
-    assert outcomes == [TIMEOUT]
-    assert clock.sleeps == [0.05]
+        with _gated(gate):
+            assert caplog.records == []  # the uncontended path logs nothing
+            thread = _start_checked(errors, errors_lock, late, waits=waits)
+            try:
+                thread.join(timeout=GUARD)
+            finally:
+                if thread.is_alive():
+                    thread.join(timeout=GUARD)
+            assert not thread.is_alive()
+        assert errors == [], errors
+        assert outcomes == [TIMEOUT]
+        assert waits.waits == [0.05]
     (record,) = caplog.records
     message = record.getMessage()
     assert message == "metric=workspace_billing_gate outcome=timeout kind=authorize wait_ms=50.0 queued=0"
@@ -596,102 +671,137 @@ def test_only_callers_that_waited_or_went_around_are_logged_and_never_by_id(
 def test_a_failure_to_write_the_line_never_stops_the_transaction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    gate, clock = _timeout_gate(monkeypatch)
-    first, _ = _acquire(gate)
-    assert first is not None
+    errors: list[BaseException] = []
+    errors_lock = threading.Lock()
     ran: list[tuple[str, bool]] = []
 
     def broken_log(*_args: Any, **_kwargs: Any) -> None:
         raise RuntimeError("log sink failed")
 
-    def waiter(**overrides: Any) -> None:
-        with _gated(gate, **overrides) as passed:
-            # The billing transaction: it runs whatever happened to the line.
-            ran.append((passed.outcome, passed.held))
-
     monkeypatch.setattr(gate_module.logger, "info", broken_log)
-    # A caller that reaches its bound and goes around.
-    bypass = threading.Thread(target=waiter, kwargs={"wait_seconds": 0.05})
-    bypass.start()
-    bypass.join(timeout=GUARD)
-    assert not bypass.is_alive()
-    assert ran == [(TIMEOUT, False)]
-    assert clock.sleeps == [0.05]
-    # A caller that is handed the slot after waiting.
-    entered = _blocking_waiters(monkeypatch)
-    granted = threading.Thread(target=waiter)
-    granted.start()
-    assert entered.get(timeout=GUARD) == LONG
-    assert gate.waiting(WS) == 1
-    gate.release(WS, first, width=1)
-    granted.join(timeout=GUARD)
-    assert not granted.is_alive()
-    assert ran == [(TIMEOUT, False), (WAITED, True)]
-    # And it gave the slot back afterwards.
-    assert (gate.holders(WS), gate.waiting(WS), gate.subjects()) == (0, 0, 0)
+    with _timeout_gate() as (gate, _clock, waits):
+        first, _ = _acquire(gate)
+        assert first is not None
+        released = False
+        granted: threading.Thread | None = None
+
+        def waiter(**overrides: Any) -> None:
+            with _gated(gate, **overrides) as passed:
+                # The billing transaction: it runs whatever happened to the line.
+                ran.append((passed.outcome, passed.held))
+
+        try:
+            # A caller that reaches its bound and goes around.
+            bypass = _start_checked(errors, errors_lock, waiter, waits=waits, wait_seconds=0.05)
+            bypass.join(timeout=GUARD)
+            assert not bypass.is_alive()
+            assert errors == [], errors
+            assert ran == [(TIMEOUT, False)]
+            assert waits.waits == [0.05]
+            # A caller that is handed the slot after waiting.
+            entered = _blocking_waiters(monkeypatch)
+            granted = _start_checked(errors, errors_lock, waiter)
+            with waits.unwatched():
+                assert entered.get(timeout=GUARD) == LONG
+            assert gate.waiting(WS) == 1
+            gate.release(WS, first, width=1)
+            released = True
+        finally:
+            if not released:
+                gate.release(WS, first, width=1)
+            if granted is not None:
+                granted.join(timeout=GUARD)
+                assert not granted.is_alive()
+        assert errors == [], errors
+        assert ran == [(TIMEOUT, False), (WAITED, True)]
+        # And it gave the slot back afterwards.
+        assert (gate.holders(WS), gate.waiting(WS), gate.subjects()) == (0, 0, 0)
 
 
-def test_one_requests_waits_add_up_to_at_most_the_configured_bound(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    gate, clock = _timeout_gate(monkeypatch)
-    holder, _ = _acquire(gate)
-    assert holder is not None
-    # First transaction of the request: its budget allows 50 ms (a quarter).
-    with _gated(gate, wait_seconds=0.2, budget_seconds=0.2) as one:
-        assert one.outcome == TIMEOUT and one.wait_seconds == pytest.approx(0.05)
-    # Second: a large budget, but the request has 150 ms of waits left.
-    with _gated(gate, wait_seconds=0.2) as two:
-        assert two.outcome == TIMEOUT and two.wait_seconds == pytest.approx(0.15)
-    # Third and later: nothing left, so no wait at all, however large the budget.
-    for _ in range(3):
-        with _gated(gate, wait_seconds=0.2) as more:
-            assert (more.outcome, more.held, more.wait_seconds) == (ALLOWANCE_SPENT, False, 0.0)
-    assert clock.sleeps == pytest.approx([0.05, 0.15])
-    assert one.wait_seconds + two.wait_seconds == pytest.approx(0.2)
-    # A free slot is still taken at once: the allowance limits waiting only.
-    gate.release(WS, holder, width=1)
-    with _gated(gate, wait_seconds=0.2) as free:
-        assert (free.outcome, free.held) == (FREE, True)
+def test_one_requests_waits_add_up_to_at_most_the_configured_bound() -> None:
+    with _timeout_gate() as (gate, _clock, waits):
+        holder, _ = _acquire(gate)
+        assert holder is not None
+        try:
+            # First transaction of the request: its budget allows 50 ms (a quarter).
+            with _gated(gate, wait_seconds=0.2, budget_seconds=0.2) as one:
+                assert one.outcome == TIMEOUT and one.wait_seconds == pytest.approx(0.05)
+            assert waits.waits == pytest.approx([0.05])
+            # Second: a large budget, but the request has 150 ms of waits left.
+            with _gated(gate, wait_seconds=0.2) as two:
+                assert two.outcome == TIMEOUT and two.wait_seconds == pytest.approx(0.15)
+            assert waits.waits == pytest.approx([0.05, 0.15])
+            # Third and later: nothing left, so no wait at all, however large the budget.
+            for _ in range(3):
+                with _gated(gate, wait_seconds=0.2) as more:
+                    assert (more.outcome, more.held, more.wait_seconds) == (
+                        ALLOWANCE_SPENT, False, 0.0
+                    )
+                assert waits.waits == pytest.approx([0.05, 0.15])
+            assert sum(waits.waits) == pytest.approx(0.2)
+            assert sum(waits.waits) < 0.6
+            assert one.wait_seconds + two.wait_seconds == pytest.approx(0.2)
+            # A free slot is still taken at once: the allowance limits waiting only.
+            gate.release(WS, holder, width=1)
+            holder = None
+            with _gated(gate, wait_seconds=0.2) as free:
+                assert (free.outcome, free.held) == (FREE, True)
+            assert waits.waits == pytest.approx([0.05, 0.15])
+        finally:
+            if holder is not None:
+                gate.release(WS, holder, width=1)
 
 
 def test_another_request_has_its_own_allowance_and_a_reused_context_starts_afresh(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    gate, clock = _timeout_gate(monkeypatch)
-    holder, _ = _acquire(gate)
-    assert holder is not None
-    with _gated(gate, wait_seconds=0.0625) as spent:
-        assert spent.outcome == TIMEOUT
-    with _gated(gate, wait_seconds=0.0625) as none_left:
-        assert none_left.outcome == ALLOWANCE_SPENT
-    # Another request (its own context, as every route call has): a full allowance.
-    outcomes: list[str] = []
+    errors: list[BaseException] = []
+    errors_lock = threading.Lock()
+    with _timeout_gate() as (gate, clock, waits):
+        holder, _ = _acquire(gate)
+        assert holder is not None
+        try:
+            with _gated(gate, wait_seconds=0.0625) as spent:
+                assert spent.outcome == TIMEOUT
+            with _gated(gate, wait_seconds=0.0625) as none_left:
+                assert none_left.outcome == ALLOWANCE_SPENT
+            # Another request (its own context, as every route call has): a full allowance.
+            outcomes: list[str] = []
 
-    def other_request() -> None:
-        with _gated(gate, wait_seconds=0.0625) as passed:
-            outcomes.append(passed.outcome)
+            def other_request() -> None:
+                with _gated(gate, wait_seconds=0.0625) as passed:
+                    outcomes.append(passed.outcome)
 
-    thread = threading.Thread(target=other_request)
-    thread.start()
-    thread.join(timeout=GUARD)
-    assert not thread.is_alive()
-    assert outcomes == [TIMEOUT]
-    # The same context, played again as a new request.
-    forget_request_waits()
-    since = clock.monotonic()
-    with _gated(gate, wait_seconds=0.0625) as again:
-        assert again.outcome == TIMEOUT
-    # Still inside the request window just before REQUEST_WINDOW_SECONDS.
-    clock.advance((since + gate_module.REQUEST_WINDOW_SECONDS - 0.125) - clock.monotonic())
-    with _gated(gate, wait_seconds=0.0625) as still_spent:
-        assert still_spent.outcome == ALLOWANCE_SPENT
-    # At the exact REQUEST_WINDOW_SECONDS boundary, the reused context starts afresh.
-    clock.advance((since + gate_module.REQUEST_WINDOW_SECONDS) - clock.monotonic())
-    with _gated(gate, wait_seconds=0.0625) as later:
-        assert later.outcome == TIMEOUT
-    assert clock.sleeps == [0.0625, 0.0625, 0.0625, 0.0625]
-    gate.release(WS, holder, width=1)
+            thread = _start_checked(errors, errors_lock, other_request, waits=waits)
+            thread.join(timeout=GUARD)
+            assert not thread.is_alive()
+            assert errors == [], errors
+            assert outcomes == [TIMEOUT]
+            # The same context, played again as a new request.
+            assert gate_module.REQUEST_WINDOW_SECONDS == 30.0
+            forget_request_waits()
+            since = clock.monotonic()
+            with _gated(gate, wait_seconds=0.0625) as again:
+                assert again.outcome == TIMEOUT
+            # Still inside the request window just before REQUEST_WINDOW_SECONDS.
+            clock.advance((since + gate_module.REQUEST_WINDOW_SECONDS - 0.125) - clock.monotonic())
+            with _gated(gate, wait_seconds=0.0625) as still_spent:
+                assert still_spent.outcome == ALLOWANCE_SPENT
+            # At the exact REQUEST_WINDOW_SECONDS boundary, the reused context starts afresh.
+            clock.advance((since + gate_module.REQUEST_WINDOW_SECONDS) - clock.monotonic())
+            with _gated(gate, wait_seconds=0.0625) as later:
+                assert later.outcome == TIMEOUT
+            assert waits.waits == [0.0625, 0.0625, 0.0625, 0.0625]
+            # A zero request window resets the allowance immediately.
+            monkeypatch.setattr(gate_module, "REQUEST_WINDOW_SECONDS", 0.0)
+            forget_request_waits()
+            with _gated(gate, wait_seconds=0.0625) as zero_first:
+                assert zero_first.outcome == TIMEOUT
+            with _gated(gate, wait_seconds=0.0625) as zero_second:
+                assert zero_second.outcome == TIMEOUT
+            assert waits.waits == [0.0625] * 6
+        finally:
+            gate.release(WS, holder, width=1)
 
 
 def test_the_gate_that_does_not_apply_runs_the_body_at_once() -> None:

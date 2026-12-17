@@ -29,7 +29,7 @@ import httpx
 import pytest
 from starlette.requests import Request
 
-from tests.real_time_free import GUARD
+from tests.real_time_free import GUARD, FakeTimeLoop, record_waits
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.routes.internal.gateway import authorize_gateway
@@ -66,46 +66,68 @@ def test_authorize_gateway_does_not_block_event_loop(monkeypatch: pytest.MonkeyP
     key = _seed_key()
     body = _authorize_body(key)
 
-    started = threading.Event()
     release = threading.Event()
     worker_tid: dict[str, int] = {}
-    loop_tid_box: list[int] = []
+    worker_errors: list[str] = []
     original_get_workspace = InMemoryStore.get_workspace
 
-    def blocking_get_workspace(self: Any, workspace_id: str) -> Any:
-        tid = threading.get_ident()
-        worker_tid["tid"] = tid
-        started.set()
-        assert tid != loop_tid_box[0], "authorize storage ran on the event loop"
-        assert release.wait(timeout=GUARD), "worker thread was never released"
-        return original_get_workspace(self, workspace_id)
-
-    monkeypatch.setattr(InMemoryStore, "get_workspace", blocking_get_workspace)
-
     async def scenario() -> dict:
+        loop = asyncio.get_running_loop()
         loop_tid = threading.get_ident()
-        loop_tid_box.append(loop_tid)
-        task = asyncio.create_task(authorize_gateway(_req(), body, _settings()))
-        try:
-            # The worker waits on release, which only this loop coroutine sets.
-            ok = await asyncio.wait_for(asyncio.to_thread(started.wait, GUARD), timeout=GUARD)
-            assert ok, "authorize blocked the loop before reaching storage"
+        started = asyncio.Event()
+        worker_ref: list[threading.Thread] = []
 
-            # Other coroutines keep making progress while the storage call is blocked.
-            beats = 0
-            for _ in range(5):
-                beats += 1
-                await asyncio.sleep(0)
-            assert beats == 5
-            assert not task.done()
+        with record_waits() as waits:
+            def blocking_get_workspace(self: Any, workspace_id: str) -> Any:
+                current = threading.current_thread()
+                tid = threading.get_ident()
+                worker_tid["tid"] = tid
+                if tid != loop_tid:
+                    worker_ref.append(current)
+                    waits.watch(current)
+                loop.call_soon_threadsafe(started.set)
+                if tid == loop_tid:
+                    worker_errors.append("authorize storage ran on the event loop")
+                    return original_get_workspace(self, workspace_id)
+                with waits.unwatched():
+                    if not release.wait(timeout=GUARD):
+                        worker_errors.append("worker thread was never released")
+                return original_get_workspace(self, workspace_id)
 
-            # The storage ran on a worker thread, not the event-loop thread.
-            assert worker_tid["tid"] != loop_tid
-        finally:
+            monkeypatch.setattr(InMemoryStore, "get_workspace", blocking_get_workspace)
+            began = loop.time()
+            task = asyncio.create_task(authorize_gateway(_req(), body, _settings()))
+            task.add_done_callback(lambda _: started.set())
+            try:
+                # The worker waits on release, which only this loop coroutine sets.
+                await started.wait()
+                assert not task.done(), "authorize finished before storage was released"
+
+                # Other coroutines keep making progress while the storage call is blocked.
+                beats = 0
+                for _ in range(5):
+                    beats += 1
+                    await asyncio.sleep(0)
+                assert beats == 5
+                assert not task.done()
+
+                # The storage ran on a worker thread, not the event-loop thread.
+                assert worker_tid["tid"] != loop_tid
+                assert loop.time() - began == 0
+            except BaseException:
+                release.set()
+                await asyncio.gather(task, return_exceptions=True)
+                raise
             release.set()
-        return await asyncio.wait_for(task, timeout=GUARD)
+            result = await task
+            for thread in worker_ref:
+                waits.unwatch(thread)
+            assert loop.time() - began == 0
+            assert waits.waits == []
+            return result
 
-    result = asyncio.run(asyncio.wait_for(scenario(), timeout=GUARD))
+    result = asyncio.run(scenario(), loop_factory=FakeTimeLoop)
+    assert worker_errors == []
     assert result["data"]["authorization_id"]
 
 

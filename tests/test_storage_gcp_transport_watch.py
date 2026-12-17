@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import datetime
 import logging
+import re
 import threading
 from types import SimpleNamespace
 from typing import Any
@@ -38,6 +39,7 @@ class _RefreshControl:
         self.thread_id: int | None = None
         self.error: Exception | None = None
         self.count = 0
+        self.wait_failed = False
 
 
 class _Credentials(ga_credentials.Scoped, ga_credentials.Credentials):
@@ -60,6 +62,7 @@ class _Credentials(ga_credentials.Scoped, ga_credentials.Credentials):
         control.thread_id = threading.get_ident()
         control.entered.set()
         if not control.release.wait(GUARD):
+            control.wait_failed = True
             raise AssertionError("the test never released the refresh")
         if control.error is not None:
             raise control.error
@@ -103,20 +106,23 @@ class _LogWaiter(logging.Handler):
     def __init__(self) -> None:
         super().__init__()
         self._cond = threading.Condition()
-        self._messages: list[str] = []
+        self._messages: list[tuple[threading.Thread, str]] = []
 
     def emit(self, record: logging.LogRecord) -> None:
         with self._cond:
-            self._messages.append(record.getMessage())
+            self._messages.append((threading.current_thread(), record.getMessage()))
             self._cond.notify_all()
 
-    def wait(self, prefix: str) -> str:
+    def wait(self, prefix: str, *, thread: threading.Thread) -> str:
         def match() -> str | None:
-            return next((m for m in self._messages if m.startswith(prefix)), None)
+            return next(
+                (m for emitter, m in self._messages if emitter is thread and m.startswith(prefix)),
+                None,
+            )
 
         with self._cond:
             found = self._cond.wait_for(match, timeout=GUARD)
-        assert found is not None, f"no log line starting {prefix!r}: {self._messages}"
+        assert found is not None, f"no log line starting {prefix!r} from {thread!r}: {self._messages}"
         return found
 
 
@@ -146,6 +152,33 @@ def clock(monkeypatch: Any) -> _Clock:
     return fake
 
 
+@pytest.fixture(autouse=True)
+def frozen_utc(monkeypatch: Any) -> datetime.datetime:
+    """Keep credential expiry checks and TTL logging on one frozen UTC clock."""
+    fixed_utc = datetime.datetime(2026, 6, 1, 12, 0, 0, tzinfo=datetime.UTC)
+    fixed_naive = fixed_utc.replace(tzinfo=None)
+
+    class _FrozenDateTime(datetime.datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime.datetime:
+            return fixed_utc.astimezone(tz) if tz is not None else fixed_naive
+
+    monkeypatch.setattr(_helpers, "utcnow", lambda: fixed_naive)
+    monkeypatch.setattr(
+        watch,
+        "datetime",
+        SimpleNamespace(**{**vars(datetime), "datetime": _FrozenDateTime}),
+    )
+    return fixed_utc
+
+
+def _join_refresh_worker(credentials: Any) -> None:
+    worker = getattr(getattr(credentials, "_refresh_worker", None), "_worker", None)
+    if worker is not None:
+        worker.join(timeout=GUARD)
+        assert not worker.is_alive()
+
+
 def test_default_refresh_holds_the_request_behind_it() -> None:
     """The behavior the watch changes, shown without it."""
     control = _RefreshControl()
@@ -154,10 +187,15 @@ def test_default_refresh_holds_the_request_behind_it() -> None:
     control.release.clear()
     done = threading.Event()
     seen: list[str] = []
+    errors: list[BaseException] = []
 
     def call() -> None:
-        seen.append(_authorization(credentials))
-        done.set()
+        try:
+            seen.append(_authorization(credentials))
+        except BaseException as exc:  # noqa: BLE001 - asserted on the test thread
+            errors.append(exc)
+        finally:
+            done.set()
 
     thread = threading.Thread(target=call, daemon=True)
     thread.start()
@@ -168,32 +206,41 @@ def test_default_refresh_holds_the_request_behind_it() -> None:
         assert not done.is_set()
     finally:
         control.release.set()
-    assert done.wait(GUARD)
-    thread.join(timeout=GUARD)
+        thread.join(timeout=GUARD)
     assert not thread.is_alive()
+    assert done.is_set()
+    assert errors == []
+    assert not control.wait_failed
     assert seen == ["Bearer token-1"]
 
 
 def test_watched_request_does_not_wait_for_the_refresh(
-    caplog: Any, log_waiter: _LogWaiter
+    caplog: Any, log_waiter: _LogWaiter, clock: _Clock
 ) -> None:
+    del clock
     control = _RefreshControl()
     credentials = _Credentials(control)
     with caplog.at_level(logging.INFO, logger=LOGGER):
         watch.watch_spanner_transport(_database(credentials))
         _into_refresh_window(credentials)
         control.release.clear()
+        try:
+            # Returns with the token it has while the refresh is still held.
+            assert _authorization(credentials) == "Bearer token-old"
+            worker = credentials._refresh_worker._worker
+            assert worker is not None
+            assert control.entered.wait(GUARD)
+            assert control.count == 0
 
-        # Returns with the token it has while the refresh is still held.
-        assert _authorization(credentials) == "Bearer token-old"
-        assert control.entered.wait(GUARD)
-        assert control.count == 0
+            control.release.set()
+            refreshed = log_waiter.wait("spanner credential refresh ok", thread=worker)
+        finally:
+            control.release.set()
+            _join_refresh_worker(credentials)
 
-        control.release.set()
-        refreshed = log_waiter.wait("spanner credential refresh ok")
-
+    assert not control.wait_failed
     assert " inline=False " in refreshed
-    assert " ttl_s=3600 " in refreshed or " ttl_s=3599 " in refreshed
+    assert " ttl_s=3600 " in refreshed
     assert refreshed.endswith(" client=primary")
     assert _authorization(credentials) == "Bearer token-1"
     assert control.count == 1
@@ -203,35 +250,44 @@ def test_watched_request_does_not_wait_for_the_refresh(
 
 
 def test_first_token_is_fetched_inline_and_said_so(
-    caplog: Any, log_waiter: _LogWaiter
+    caplog: Any, log_waiter: _LogWaiter, clock: _Clock
 ) -> None:
+    del clock
     credentials = _Credentials(_RefreshControl())
     with caplog.at_level(logging.INFO, logger=LOGGER):
         watch.watch_spanner_transport(_database(credentials), name="other")
         assert _authorization(credentials) == "Bearer token-1"
 
-    line = log_waiter.wait("spanner credential refresh ok")
+    line = log_waiter.wait("spanner credential refresh ok", thread=threading.current_thread())
     assert " inline=True " in line
     assert line.endswith(" client=other")
 
 
 def test_failed_background_refresh_falls_back_to_inline(
-    caplog: Any, log_waiter: _LogWaiter
+    caplog: Any, log_waiter: _LogWaiter, clock: _Clock
 ) -> None:
     """google-auth's own fallback: after one failed attempt, today's behavior."""
+    del clock
     control = _RefreshControl()
     control.error = RuntimeError(PRIVATE_TEXT)
     credentials = _Credentials(control)
     with caplog.at_level(logging.INFO, logger=LOGGER):
         watch.watch_spanner_transport(_database(credentials))
         _into_refresh_window(credentials)
+        try:
+            assert _authorization(credentials) == "Bearer token-old"
+            worker = credentials._refresh_worker._worker
+            assert worker is not None
+            failed = log_waiter.wait("spanner credential refresh failed", thread=worker)
+            worker.join(GUARD)
+            assert not worker.is_alive()
+            with pytest.raises(RuntimeError, match=re.escape(PRIVATE_TEXT)):
+                _authorization(credentials)
+        finally:
+            control.release.set()
+            _join_refresh_worker(credentials)
 
-        assert _authorization(credentials) == "Bearer token-old"
-        failed = log_waiter.wait("spanner credential refresh failed")
-        credentials._refresh_worker._worker.join(GUARD)
-        assert not credentials._refresh_worker._worker.is_alive()
-        with pytest.raises(RuntimeError):
-            _authorization(credentials)
+    assert not control.wait_failed
 
     assert " error_class=RuntimeError " in failed
     assert " inline=False " in failed
@@ -468,31 +524,58 @@ def real_database(monkeypatch: Any) -> Any:
 
 
 def test_watch_reaches_the_credentials_the_sdk_channel_signs_with(
-    real_database: Any, caplog: Any, log_waiter: _LogWaiter
+    real_database: Any,
+    caplog: Any,
+    log_waiter: _LogWaiter,
+    clock: _Clock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The SDK signs with a scoped copy of the client's credentials.
 
     Setting the refresh mode on the object handed to ``spanner.Client`` would
     change nothing, which is why the watch works on the transport.
     """
+    del clock
     control = _RefreshControl()
     given = _Credentials(control)
     database = real_database(given)
     signing = database.spanner_api.transport._credentials
     assert signing is not given
+    channel = database.spanner_api.transport.grpc_channel
+    original_subscribe = channel.subscribe
+    channel_threads: list[threading.Thread] = []
+    channel_ready = threading.Event()
+
+    def recording_subscribe(callback: Any, try_to_connect: bool = False) -> None:
+        def wrapped(connectivity: Any) -> None:
+            channel_threads.append(threading.current_thread())
+            channel_ready.set()
+            callback(connectivity)
+
+        original_subscribe(wrapped, try_to_connect=try_to_connect)
+
+    monkeypatch.setattr(channel, "subscribe", recording_subscribe)
 
     with caplog.at_level(logging.INFO, logger=LOGGER):
         watch.watch_spanner_transport(database)
         _into_refresh_window(signing)
         control.release.clear()
-        assert _authorization(signing) == "Bearer token-old"
-        assert control.entered.wait(GUARD)
-        control.release.set()
-        log_waiter.wait("spanner credential refresh ok")
-        # A real channel reports where it is as soon as it is observed, and
-        # observing it does not make it connect.
-        idle = log_waiter.wait("spanner channel state=")
+        try:
+            assert _authorization(signing) == "Bearer token-old"
+            worker = signing._refresh_worker._worker
+            assert worker is not None
+            assert control.entered.wait(GUARD)
+            control.release.set()
+            log_waiter.wait("spanner credential refresh ok", thread=worker)
+            # A real channel reports where it is as soon as it is observed, and
+            # observing it does not make it connect.
+            assert channel_ready.wait(GUARD)
+            idle = log_waiter.wait("spanner channel state=", thread=channel_threads[0])
+        finally:
+            control.release.set()
+            _join_refresh_worker(signing)
 
+    assert not control.wait_failed
     assert idle == "spanner channel state=IDLE previous=none previous_ms=0 client=primary"
     assert control.count == 1
 

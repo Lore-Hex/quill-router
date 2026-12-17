@@ -143,13 +143,21 @@ def test_requests_during_a_refresh_get_the_last_good_copy_without_waiting() -> N
     asyncio.run(scenario())
 
 
-def test_a_read_that_takes_too_long_in_all_gives_up() -> None:
-    each = 3.0 * 0.4  # within any per-operation limit
+@pytest.mark.parametrize("timeout_override", [None, 0.05])
+def test_a_read_that_takes_too_long_in_all_gives_up(
+    monkeypatch: pytest.MonkeyPatch, timeout_override: float | None
+) -> None:
+    if timeout_override is None:
+        assert nf.TIMEOUT_SECONDS == 3.0
+    else:
+        monkeypatch.setattr(nf, "TIMEOUT_SECONDS", timeout_override)
+    limit = nf.TIMEOUT_SECONDS
+    each = limit * 0.4  # within any per-operation limit
 
-    async def read_in(steps: int) -> tuple[bytes, float]:
+    async def read_in(steps: int, step_delay: float = each) -> tuple[bytes, float]:
         async def slow(client: httpx.AsyncClient) -> bytes:
             for _ in range(steps):
-                await asyncio.sleep(each)
+                await asyncio.sleep(step_delay)
             return PAGE
 
         page = nf.NewYorkNotFound(read=slow, clock=Clock())
@@ -158,10 +166,13 @@ def test_a_read_that_takes_too_long_in_all_gives_up() -> None:
         return body, asyncio.get_running_loop().time() - began
 
     body, took = asyncio.run(read_in(10), loop_factory=FakeTimeLoop)
-    assert (body, took) == (nf.FALLBACK, pytest.approx(3.0))
+    assert (body, took) == (nf.FALLBACK, pytest.approx(limit))
     # Two of the steps end before the limit, and the page is served.
     body, took = asyncio.run(read_in(2), loop_factory=FakeTimeLoop)
     assert (body, took) == (PAGE, pytest.approx(2 * each))
+    # Just before the limit, the page is still served.
+    body, took = asyncio.run(read_in(1, limit - 0.001), loop_factory=FakeTimeLoop)
+    assert (body, took) == (PAGE, pytest.approx(limit - 0.001))
 
 
 def test_a_failed_read_serves_the_last_good_copy_and_retries_after_30_seconds() -> None:

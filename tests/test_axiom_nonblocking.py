@@ -40,7 +40,7 @@ from contextlib import suppress
 
 import pytest
 
-from tests.real_time_free import GUARD
+from tests.real_time_free import GUARD, record_waits
 from trusted_router.axiom_config import (
     _DroppingQueueHandler,
     _make_axiom_shutdown,
@@ -73,11 +73,14 @@ class _BlockingShipper(logging.Handler):
         self.finished = threading.Event()
         self.thread_id: int | None = None
         self.received: list[logging.LogRecord] = []
+        self.errors: list[str] = []
 
     def emit(self, record: logging.LogRecord) -> None:
         self.thread_id = threading.get_ident()
         self.started.set()
-        assert self.release_event.wait(timeout=GUARD)
+        if not self.release_event.wait(timeout=GUARD):
+            self.errors.append("blocking shipper release wait timed out")
+            return
         self.received.append(record)
         self.finished.set()
 
@@ -106,31 +109,40 @@ def test_emitting_does_not_wait_for_the_shipper() -> None:
     assert worker is not None
     test_thread_id = threading.get_ident()
     emitting_thread_ids: list[int] = []
+    emit_errors: list[BaseException] = []
     emit_returned = threading.Event()
 
     def emit_record() -> None:
-        emitting_thread_ids.append(threading.get_ident())
-        handler.handle(_record("event happened"))
-        emit_returned.set()
+        try:
+            emitting_thread_ids.append(threading.get_ident())
+            handler.handle(_record("event happened"))
+        except BaseException as exc:  # noqa: BLE001 - asserted on the test thread
+            emit_errors.append(exc)
+        finally:
+            emit_returned.set()
 
     emitter = threading.Thread(target=emit_record, daemon=True)
-    emitter.start()
-    try:
-        assert shipper.started.wait(timeout=GUARD), "record never reached the shipper"
-        assert emit_returned.wait(timeout=GUARD), "emit waited for the blocked shipper"
-        assert not shipper.release_event.is_set(), "shipper was released before emit returned"
-        assert not shipper.finished.is_set(), "emit waited for the blocked shipper"
-        assert shipper.thread_id != test_thread_id, "shipping ran on the test thread"
-        assert shipper.thread_id != emitting_thread_ids[0], "shipping ran on the emitting thread"
-        assert shipper.thread_id == worker.ident
-    finally:
-        shipper.release_event.set()
-        emitter.join(timeout=GUARD)
-        listener.enqueue_sentinel()
-        worker.join(timeout=GUARD)
-        assert not emitter.is_alive(), "emitting thread did not stop"
-        assert not worker.is_alive(), "shipper worker did not stop"
+    with record_waits(threads=(emitter,)) as waits:
+        emitter.start()
+        try:
+            assert shipper.started.wait(timeout=GUARD), "record never reached the shipper"
+            assert emit_returned.wait(timeout=GUARD), "emit waited for the blocked shipper"
+            assert not shipper.release_event.is_set(), "shipper was released before emit returned"
+            assert not shipper.finished.is_set(), "emit waited for the blocked shipper"
+            assert shipper.thread_id != test_thread_id, "shipping ran on the test thread"
+            assert shipper.thread_id != emitting_thread_ids[0], "shipping ran on the emitting thread"
+            assert shipper.thread_id == worker.ident
+        finally:
+            shipper.release_event.set()
+            emitter.join(timeout=GUARD)
+            listener.enqueue_sentinel()
+            worker.join(timeout=GUARD)
+            assert not emitter.is_alive(), "emitting thread did not stop"
+            assert not worker.is_alive(), "shipper worker did not stop"
 
+    assert emit_errors == []
+    assert waits.waits == []
+    assert shipper.errors == []
     assert shipper.finished.is_set()
     assert len(shipper.received) == 1
 
@@ -444,25 +456,33 @@ def test_a_full_queue_drops_instead_of_blocking() -> None:
     handler = _DroppingQueueHandler(queue.Queue(maxsize=1))
     handler.handle(_record("first"))
     returned = threading.Event()
+    errors: list[BaseException] = []
 
     def overflow() -> None:
-        handler.handle(_record("overflow"))
-        returned.set()
+        try:
+            handler.handle(_record("overflow"))
+        except BaseException as exc:  # noqa: BLE001 - asserted on the test thread
+            errors.append(exc)
+        finally:
+            returned.set()
 
     caller = threading.Thread(target=overflow, daemon=True)
-    caller.start()
-    try:
-        assert returned.wait(timeout=GUARD), "a full queue waited for capacity"
-        assert handler.queue.qsize() == 1, "overflow item was not dropped"
-        assert handler._dropped == 1, "drop was not counted"
-    finally:
-        # Release a deliberately blocking mutation without leaking its thread;
-        # an unexpectedly empty queue must not mask the assertion above.
-        with suppress(queue.Empty):
-            handler.queue.get_nowait()
-        caller.join(timeout=GUARD)
+    with record_waits(threads=(caller,)) as waits:
+        caller.start()
+        try:
+            assert returned.wait(timeout=GUARD), "a full queue waited for capacity"
+            assert handler.queue.qsize() == 1, "overflow item was not dropped"
+            assert handler._dropped == 1, "drop was not counted"
+        finally:
+            # Release a deliberately blocking mutation without leaking its thread;
+            # an unexpectedly empty queue must not mask the assertion above.
+            with suppress(queue.Empty):
+                handler.queue.get_nowait()
+            caller.join(timeout=GUARD)
 
     assert not caller.is_alive()
+    assert errors == []
+    assert waits.waits == []
 
 
 def test_the_idempotency_guard_knows_the_handler_that_is_actually_attached() -> None:

@@ -673,6 +673,25 @@ def test_rebalance_cooldown_returns_retryable_error_not_false_402(
     assert cooldown_checks == [True, False, False, False, False, False, False, True]
     assert clock.sleeps == [0.25, 0.25, 0.25, 0.25]
 
+    # A zero cooldown permits back-to-back repairs without advancing the clock.
+    monkeypatch.setattr(rebalance_mod, "REBALANCE_COOLDOWN_SECONDS", 0.0)
+    store._rebalance_last_attempt.clear()
+    for label, expected_calls in (("zero-first", 3), ("zero-second", 4)):
+        database.reservations.clear()
+        database.reservation_idemp.clear()
+        _set_credit_rows(database, [100, 100], usage=[60, 60])
+        outcome, authorization = _typed_authorize(
+            store,
+            key,
+            estimate=60,
+            idempotency_key=label,
+        )
+        assert outcome == AuthorizeOutcome.ACCEPTED
+        assert authorization is not None
+        assert calls["count"] == expected_calls
+    assert cooldown_checks == [True, False, False, False, False, False, False, True, True, True]
+    assert clock.sleeps == [0.25, 0.25, 0.25, 0.25]
+
 
 def test_repeated_headroom_races_return_retryable_error_not_false_402(
     monkeypatch: pytest.MonkeyPatch,

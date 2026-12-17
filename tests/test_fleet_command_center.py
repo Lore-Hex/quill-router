@@ -254,6 +254,7 @@ def test_concurrent_heartbeat_calls_write_one_bucket(
     writes = 0
     contended = 0
     collided = threading.Event()
+    errors: list[str] = []
 
     def on_contend() -> None:
         nonlocal contended
@@ -268,7 +269,9 @@ def test_concurrent_heartbeat_calls_write_one_bucket(
             writes += 1
             if writes >= 2:
                 collided.set()
-        assert collided.wait(timeout=GUARD)
+        if not collided.wait(timeout=GUARD):
+            with state_lock:
+                errors.append("heartbeat collision wait timed out")
         original(self, sample)  # type: ignore[arg-type]
 
     fixed_wall = dt.datetime.now(dt.UTC).timestamp()
@@ -277,16 +280,19 @@ def test_concurrent_heartbeat_calls_write_one_bucket(
         "time",
         SimpleNamespace(time=lambda: fixed_wall, perf_counter=lambda: 1000.375),
     )
-    monkeypatch.setattr(
-        fleet,
-        "_HEARTBEAT_LOCK",
-        WatchingLock(fleet._HEARTBEAT_LOCK, on_contend),
-    )
+    watched_lock = WatchingLock(fleet._HEARTBEAT_LOCK, on_contend)
+    monkeypatch.setattr(fleet, "_HEARTBEAT_LOCK", watched_lock)
     monkeypatch.setattr(store_type, "record_synthetic_probe_sample", slow_record)
     settings = _settings()
     target = "job:concurrent-heartbeat"
-    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
-        list(pool.map(lambda _: record_heartbeat(target, settings=settings), range(24)))
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+            list(pool.map(lambda _: record_heartbeat(target, settings=settings), range(24)))
+    finally:
+        collided.set()
+
+    assert errors == []
+    assert watched_lock.timeouts == []
 
     samples = STORE.synthetic_probe_samples(
         target=target,
