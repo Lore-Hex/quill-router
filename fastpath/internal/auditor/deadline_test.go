@@ -1179,8 +1179,10 @@ func TestRealOutputAuditorFilterPredicates(t *testing.T) {
 		if ctx.Err() == nil {
 			t.Fatal("the watchdog did not stop the member")
 		}
-		if got := wl.with("a spanner commit has been under way 1.002s, past 8ms"); len(got) != 1 || len(wl.got) != 1 {
-			t.Fatalf("watch output = %q", wl.got)
+		want := []string{"auditor: a spanner commit has been under way 1.002s, past 8ms: the member stops so that the " +
+			"others take its leases"}
+		if !slices.Equal(wl.got, want) {
+			t.Fatalf("watch output = %q, want %q", wl.got, want)
 		}
 	})
 }
