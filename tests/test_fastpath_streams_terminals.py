@@ -964,8 +964,8 @@ def test_leased_pass_takes_earliest_expiry_first_and_stops_at_budget(
     fleet: _Fleet, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The leased pass scans earliest expiry first, stops starting rows at its
-    240 s budget on a fake clock, leaves unstarted rows untouched, and takes
-    them first on the next pass."""
+    240 s budget on a fake clock, the scan's own time included, leaves unstarted
+    rows untouched, and takes them first on the next pass."""
     caplog.set_level(logging.INFO)
     store, database, key = _seed()
     now = dt.datetime.now(dt.UTC)
@@ -978,7 +978,7 @@ def test_leased_pass_takes_earliest_expiry_first_and_stops_at_budget(
         by_rank[rank] = (aid, rid, exp)
 
     clock = {"now": 100.0}
-    step = {"seconds": 150.0}
+    step = {"seconds": 100.0}
     asked: list[str] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
@@ -993,8 +993,19 @@ def test_leased_pass_takes_earliest_expiry_first_and_stops_at_budget(
                            transport=httpx.MockTransport(handle)),
     )
     monkeypatch.setattr(settle_outbox_drain, "_monotonic", lambda: clock["now"])
+    scan = SpannerStore.expired_leased_authorizations
+    limits: list[int] = []
 
-    # Pass 1: deadline = 100 + 240 = 340. Starts rank 1 (100 -> 250) and rank 2 (250 -> 400), stops.
+    def slow_scan(self: Any, *, now: dt.datetime, limit: int) -> Any:
+        limits.append(limit)
+        rows = scan(self, now=now, limit=limit)
+        clock["now"] += 60.0
+        return rows
+
+    monkeypatch.setattr(SpannerStore, "expired_leased_authorizations", slow_scan)
+
+    # Pass 1: deadline = 100 + 240 = 340. The scan ends at 160; starts rank 1
+    # (160 -> 260) and rank 2 (260 -> 360), stops.
     settle_outbox_drain.reconcile_expired_leases(_pilot())
     assert asked == ["env-1", "env-2"]
     assert database.reservations[by_rank[1][1]]["settled"] is True
@@ -1010,6 +1021,7 @@ def test_leased_pass_takes_earliest_expiry_first_and_stops_at_budget(
     settle_outbox_drain.reconcile_expired_leases(_pilot())
     assert asked == ["env-3", "env-4"]
     assert all(database.reservations[by_rank[r][1]]["settled"] is True for r in (3, 4))
+    assert limits == [200, 200]
     assert _reconcile_logs(caplog)[-1] == {"refunded": 2, "released_hold_micro": 0}
 
 
@@ -1059,6 +1071,68 @@ def test_leased_pass_pushes_expiry_on_error_and_continues(
         r.levelno == logging.WARNING and "fastpath leased reap expiry push failed" in r.getMessage()
         for r in caplog.records
     )
+
+
+def test_a_row_that_fails_and_cannot_be_read_again_does_not_end_the_leased_pass(
+    fleet: _Fleet, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A row whose reconcile raises and whose re-read raises too is an error
+    with its expiry left alone, and the next row is still recorded."""
+    caplog.set_level(logging.INFO)
+    _store, database, key = _seed()
+    now = dt.datetime.now(dt.UTC)
+    expires_at = now - dt.timedelta(seconds=20)
+    aid1, rid1 = _seed_raw_row(database, key.hash, index=1, expires_at=expires_at, leased=True)
+    _aid2, rid2 = _seed_raw_row(database, key.hash, index=2, expires_at=now - dt.timedelta(seconds=10), leased=True)
+    finalize, read = SpannerStore.typed_finalize_leased_result, SpannerStore.get_gateway_authorization
+    away: set[str] = set()
+
+    def lost(self: Any, authorization_id: str, *args: Any, **kwargs: Any) -> Any:
+        if authorization_id == aid1:
+            away.add(aid1)
+            raise RuntimeError("boom on row 1")
+        return finalize(self, authorization_id, *args, **kwargs)
+
+    def read_unless_away(self: Any, authorization_id: str) -> Any:
+        if authorization_id in away:
+            raise RuntimeError("store away")
+        return read(self, authorization_id)
+
+    monkeypatch.setattr(SpannerStore, "typed_finalize_leased_result", lost)
+    monkeypatch.setattr(SpannerStore, "get_gateway_authorization", read_unless_away)
+    fleet.answers["/v1/disposition"] = (200, {"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True})
+    settle_outbox_drain.reconcile_expired_leases(_pilot())
+
+    assert away == {aid1}
+    assert database.reservations[rid1]["settled"] is False
+    assert database.reservations[rid1]["expires_at"] == expires_at
+    assert database.reservations[rid2]["settled"] is True
+    assert _reconcile_logs(caplog)[-1] == {"error": 1, "refunded": 1, "released_hold_micro": 0}
+    assert any("fastpath leased reap re-read failed" in r.getMessage() for r in caplog.records)
+
+
+def test_without_the_settle_outbox_a_settled_lease_row_pages_no_one(
+    fleet: _Fleet, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The lease says settled and whether an intent waits cannot be read: it
+    counts as waiting, so the row keeps its hold and nothing pages."""
+    caplog.set_level(logging.INFO)
+    _store, database, key = _seed()
+    now = dt.datetime.now(dt.UTC)
+    _aid, rid = _seed_raw_row(database, key.hash, index=1, expires_at=now - dt.timedelta(seconds=10), leased=True)
+
+    def away() -> Any:
+        raise RuntimeError("no outbox")
+
+    monkeypatch.setattr(settle_outbox_drain, "spanner_settle_outbox", away)
+    fleet.answers["/v1/disposition"] = (
+        200, {"Status": "settled", "Outcome": "settled", "Cost": 306, "CostKnown": True},
+    )
+    settle_outbox_drain.reconcile_expired_leases(_pilot())
+
+    assert database.reservations[rid]["settled"] is False
+    assert _reconcile_logs(caplog)[-1] == {"pending": 1, "released_hold_micro": 0}
+    assert not [r for r in caplog.records if r.getMessage().startswith("fastpath.settled_without_intent ")]
 
 
 def test_second_leased_pass_returns_at_once_while_first_runs(
