@@ -193,14 +193,14 @@ func echoed(t *testing.T, gws ...*fakeGateway) {
 }
 
 // config is a run of one generation, streaming three heartbeats, settling
-// 125 against a hold of 100. No call's wait ends by itself: a minute is the
-// limit for a hang.
+// 125 against a hold of 100. Run it in a bubble, whose clock the calls'
+// waits are on.
 func config(gw Gateway) Config {
 	return Config{Gateways: []Gateway{gw}, Rate: 1000, Duration: time.Millisecond, MaxInFlight: 10,
-		Workspaces: []string{"ws-1"}, HeartbeatEvery: time.Millisecond, HeartbeatWait: time.Minute,
+		Workspaces: []string{"ws-1"}, HeartbeatEvery: time.Millisecond, HeartbeatWait: time.Second,
 		Boot: []byte("boot"), Enclaves: 1, RetryQueue: 1024,
 		RetryDelays: []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond},
-		CallWait:    time.Minute, Key: key, Seed: 7,
+		CallWait:    time.Second, Key: key, Seed: 7,
 		Mix: Mix{StreamShare: 1, Heartbeats: []Weight{{3, 1}}, RefundShare: 0, Estimates: []Weight{{100, 1}},
 			BillPermill: []Weight{{1250, 1}}}}
 }
@@ -211,78 +211,80 @@ func config(gw Gateway) Config {
 // deadline the last granted, the first with the reap's basis; and then
 // settles its bill, its full record stating the boot binding.
 func TestAGenerationIsPlayedThrough(t *testing.T) {
-	gw := admitting(t)
-	var log bytes.Buffer
-	cfg := config(gw)
-	cfg.Log = &log
-	rep, err := Run(context.Background(), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rep.Started != 1 || len(gw.authorizes) != 1 {
-		t.Fatalf("started %d, %d authorizes", rep.Started, len(gw.authorizes))
-	}
-	if a := gw.authorizes[0]; a.Workspace != "ws-1" || a.Estimate != 100 || !a.Stream || string(a.Boot) != "boot" {
-		t.Fatalf("the authorize: %+v", a)
-	}
-	if len(gw.heartbeats) != 3 {
-		t.Fatalf("%d heartbeats", len(gw.heartbeats))
-	}
-	// The running charge is the bill so far, 125 over three heartbeats,
-	// within the hold of 100.
-	running := []int64{41, 83, 100}
-	var last frontdoor.HeartbeatOf
-	for i, hb := range gw.heartbeats {
-		seq := int64(i + 1)
-		echoed := time.Time{}
-		if i > 0 {
-			echoed = time.Date(2026, 10, 8, 12, 0, i, 0, time.UTC)
+	bubble.Test(t, func(t *testing.T) {
+		gw := admitting(t)
+		var log bytes.Buffer
+		cfg := config(gw)
+		cfg.Log = &log
+		rep, err := Run(context.Background(), cfg)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if hb.GatewaySeq != seq || len(hb.Hash) != 32 || hb.Running != running[i] || hb.Usage <= last.Usage ||
-			!hb.Echoed.Equal(echoed) || (i == 0) != (len(hb.Basis) > 0) {
-			t.Fatalf("heartbeat %d: %+v", i, hb)
+		if rep.Started != 1 || len(gw.authorizes) != 1 {
+			t.Fatalf("started %d, %d authorizes", rep.Started, len(gw.authorizes))
 		}
-		last = hb
-	}
-	// The first heartbeat's basis has what a reap's full record needs: the
-	// request's terms and the boot binding.
-	var basis struct {
-		Request  string `json:"request"`
-		Model    string `json:"model"`
-		Estimate int64  `json:"estimate"`
-		Boot     []byte `json:"boot"`
-	}
-	if err := json.Unmarshal(gw.heartbeats[0].Basis, &basis); err != nil || basis.Request == "" ||
-		basis.Request != strings.TrimPrefix(mustOpen(t, gw.heartbeats[0].Envelope).Auth, "gwa-") ||
-		basis.Model == "" || basis.Estimate != 100 || string(basis.Boot) != "boot" {
-		t.Fatalf("the reap's basis %s: %v", gw.heartbeats[0].Basis, err)
-	}
-	if len(gw.settles) != 1 || gw.settles[0].Charge != 125 || len(gw.sealed) != 1 {
-		t.Fatalf("the settles: %+v", gw.settles)
-	}
-	echoed(t, gw)
-	var full struct {
-		Boot []byte `json:"boot"`
-	}
-	if err := json.Unmarshal(gw.settles[0].Full, &full); err != nil || string(full.Boot) != "boot" {
-		t.Fatalf("the full record %s: %v", gw.settles[0].Full, err)
-	}
-	var g Generation
-	if err := json.Unmarshal(bytes.TrimSpace(log.Bytes()), &g); err != nil {
-		t.Fatal(err)
-	}
-	beats := []Beat{{1, []string{"accepted"}}, {2, []string{"accepted"}}, {3, []string{"accepted"}}}
-	if g.Auth != "gwa-"+g.Request || g.Lease != "lease-1" || g.Authorized != "admitted" ||
-		!reflect.DeepEqual(g.Heartbeats, beats) || g.Streamed != "complete" || g.Terminal == nil ||
-		g.Terminal.Status != "won" || !slices.Equal(g.Terminal.Tries, []string{"won"}) || g.Terminal.Charge != 125 {
-		t.Fatalf("the generation's record: %+v, terminal %+v", g, g.Terminal)
-	}
-	if rep.Outcomes["heartbeat accepted"] != 3 || rep.Outcomes["stream complete"] != 1 ||
-		rep.Outcomes["settle attempt won"] != 1 || rep.Outcomes["settle won"] != 1 ||
-		rep.Latencies["authorize"].N != 1 || rep.Latencies["authorize admitted"].N != 1 ||
-		rep.Latencies["heartbeat"].N != 3 || rep.Latencies["settle"].N != 1 {
-		t.Fatalf("the report: %+v", rep)
-	}
+		if a := gw.authorizes[0]; a.Workspace != "ws-1" || a.Estimate != 100 || !a.Stream || string(a.Boot) != "boot" {
+			t.Fatalf("the authorize: %+v", a)
+		}
+		if len(gw.heartbeats) != 3 {
+			t.Fatalf("%d heartbeats", len(gw.heartbeats))
+		}
+		// The running charge is the bill so far, 125 over three heartbeats,
+		// within the hold of 100.
+		running := []int64{41, 83, 100}
+		var last frontdoor.HeartbeatOf
+		for i, hb := range gw.heartbeats {
+			seq := int64(i + 1)
+			echoed := time.Time{}
+			if i > 0 {
+				echoed = time.Date(2026, 10, 8, 12, 0, i, 0, time.UTC)
+			}
+			if hb.GatewaySeq != seq || len(hb.Hash) != 32 || hb.Running != running[i] || hb.Usage <= last.Usage ||
+				!hb.Echoed.Equal(echoed) || (i == 0) != (len(hb.Basis) > 0) {
+				t.Fatalf("heartbeat %d: %+v", i, hb)
+			}
+			last = hb
+		}
+		// The first heartbeat's basis has what a reap's full record needs: the
+		// request's terms and the boot binding.
+		var basis struct {
+			Request  string `json:"request"`
+			Model    string `json:"model"`
+			Estimate int64  `json:"estimate"`
+			Boot     []byte `json:"boot"`
+		}
+		if err := json.Unmarshal(gw.heartbeats[0].Basis, &basis); err != nil || basis.Request == "" ||
+			basis.Request != strings.TrimPrefix(mustOpen(t, gw.heartbeats[0].Envelope).Auth, "gwa-") ||
+			basis.Model == "" || basis.Estimate != 100 || string(basis.Boot) != "boot" {
+			t.Fatalf("the reap's basis %s: %v", gw.heartbeats[0].Basis, err)
+		}
+		if len(gw.settles) != 1 || gw.settles[0].Charge != 125 || len(gw.sealed) != 1 {
+			t.Fatalf("the settles: %+v", gw.settles)
+		}
+		echoed(t, gw)
+		var full struct {
+			Boot []byte `json:"boot"`
+		}
+		if err := json.Unmarshal(gw.settles[0].Full, &full); err != nil || string(full.Boot) != "boot" {
+			t.Fatalf("the full record %s: %v", gw.settles[0].Full, err)
+		}
+		var g Generation
+		if err := json.Unmarshal(bytes.TrimSpace(log.Bytes()), &g); err != nil {
+			t.Fatal(err)
+		}
+		beats := []Beat{{1, []string{"accepted"}}, {2, []string{"accepted"}}, {3, []string{"accepted"}}}
+		if g.Auth != "gwa-"+g.Request || g.Lease != "lease-1" || g.Authorized != "admitted" ||
+			!reflect.DeepEqual(g.Heartbeats, beats) || g.Streamed != "complete" || g.Terminal == nil ||
+			g.Terminal.Status != "won" || !slices.Equal(g.Terminal.Tries, []string{"won"}) || g.Terminal.Charge != 125 {
+			t.Fatalf("the generation's record: %+v, terminal %+v", g, g.Terminal)
+		}
+		if rep.Outcomes["heartbeat accepted"] != 3 || rep.Outcomes["stream complete"] != 1 ||
+			rep.Outcomes["settle attempt won"] != 1 || rep.Outcomes["settle won"] != 1 ||
+			rep.Latencies["authorize"].N != 1 || rep.Latencies["authorize admitted"].N != 1 ||
+			rep.Latencies["heartbeat"].N != 3 || rep.Latencies["settle"].N != 1 {
+			t.Fatalf("the report: %+v", rep)
+		}
+	})
 }
 
 // heartbeatsAt answers heartbeat seq with answers in turn, one an attempt,
@@ -320,142 +322,146 @@ func unanswered() (frontdoor.HeartbeatAnswer, error) {
 // the usage it delivered by then, not its whole bill, and not a refund
 // (§4.5).
 func TestAStreamEndsAsTheEnclaveEndsIt(t *testing.T) {
-	type answers = func(frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error)
-	for _, c := range []struct {
-		name      string
-		heartbeat func() answers // a new one each run, since one keeps count
-		sent      int            // heartbeats sent
-		streamed  string         // how the stream ended
-		settled   int64          // the settle's charge, or -1 for none
-	}{
-		{"the second retried thrice", func() answers { return heartbeatsAt(2, answer(frontdoor.Retry)) }, 4, "stopped", 83},
-		{"the second unanswered thrice", func() answers { return heartbeatsAt(2, unanswered) }, 4, "stopped", 83},
-		{"the second rejected", func() answers { return heartbeatsAt(2, answer(frontdoor.Rejected)) }, 2, "stopped", 83},
-		{"the third decided", func() answers { return heartbeatsAt(3, answer(frontdoor.Decided)) }, 3, "stopped", 125},
-		{"the second retried, then accepted", func() answers {
-			return heartbeatsAt(2, answer(frontdoor.Retry), unanswered, answer(frontdoor.Accepted))
-		}, 5, "complete", 125},
-		{"the first rejected", func() answers { return heartbeatsAt(1, answer(frontdoor.Rejected)) }, 1, "refused", -1},
-		{"the first unanswered thrice", func() answers { return heartbeatsAt(1, unanswered) }, 3, "refused", -1},
-		{"the first retried thrice", func() answers { return heartbeatsAt(1, answer(frontdoor.Retry)) }, 3, "refused", -1},
-	} {
-		for _, refunds := range []bool{false, true} {
-			gw := admitting(t)
-			gw.heartbeat = c.heartbeat()
-			cfg := config(gw)
-			var log bytes.Buffer
-			cfg.Log = &log
-			if refunds {
-				cfg.Mix.RefundShare = 1
-			}
-			rep, err := Run(context.Background(), cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var g Generation
-			if err := json.Unmarshal(bytes.TrimSpace(log.Bytes()), &g); err != nil {
-				t.Fatal(err)
-			}
-			if len(gw.heartbeats) != c.sent || g.Streamed != c.streamed || rep.Outcomes["stream "+c.streamed] != 1 {
-				t.Fatalf("%s: %d heartbeats, %+v, %+v", c.name, len(gw.heartbeats), g, rep.Outcomes)
-			}
-			echoed(t, gw)
-			// A heartbeat's tries carry it whole: its snapshot, the first's
-			// basis and a later one's echoed deadline.
-			bySeq := map[int64]frontdoor.HeartbeatOf{}
-			for _, hb := range gw.heartbeats {
-				if first, ok := bySeq[hb.GatewaySeq]; ok && !reflect.DeepEqual(first, hb) {
-					t.Fatalf("%s: heartbeat %d's tries differ: %+v, %+v", c.name, hb.GatewaySeq, first, hb)
+	bubble.Test(t, func(t *testing.T) {
+		type answers = func(frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error)
+		for _, c := range []struct {
+			name      string
+			heartbeat func() answers // a new one each run, since one keeps count
+			sent      int            // heartbeats sent
+			streamed  string         // how the stream ended
+			settled   int64          // the settle's charge, or -1 for none
+		}{
+			{"the second retried thrice", func() answers { return heartbeatsAt(2, answer(frontdoor.Retry)) }, 4, "stopped", 83},
+			{"the second unanswered thrice", func() answers { return heartbeatsAt(2, unanswered) }, 4, "stopped", 83},
+			{"the second rejected", func() answers { return heartbeatsAt(2, answer(frontdoor.Rejected)) }, 2, "stopped", 83},
+			{"the third decided", func() answers { return heartbeatsAt(3, answer(frontdoor.Decided)) }, 3, "stopped", 125},
+			{"the second retried, then accepted", func() answers {
+				return heartbeatsAt(2, answer(frontdoor.Retry), unanswered, answer(frontdoor.Accepted))
+			}, 5, "complete", 125},
+			{"the first rejected", func() answers { return heartbeatsAt(1, answer(frontdoor.Rejected)) }, 1, "refused", -1},
+			{"the first unanswered thrice", func() answers { return heartbeatsAt(1, unanswered) }, 3, "refused", -1},
+			{"the first retried thrice", func() answers { return heartbeatsAt(1, answer(frontdoor.Retry)) }, 3, "refused", -1},
+		} {
+			for _, refunds := range []bool{false, true} {
+				gw := admitting(t)
+				gw.heartbeat = c.heartbeat()
+				cfg := config(gw)
+				var log bytes.Buffer
+				cfg.Log = &log
+				if refunds {
+					cfg.Mix.RefundShare = 1
 				}
-				bySeq[hb.GatewaySeq] = hb
-			}
-			switch {
-			case c.settled < 0:
-				if len(gw.settles)+len(gw.refunds) != 0 || g.Terminal != nil {
-					t.Fatalf("%s: a terminal after a first heartbeat not accepted: %+v", c.name, g.Terminal)
+				rep, err := Run(context.Background(), cfg)
+				if err != nil {
+					t.Fatal(err)
 				}
-			case refunds && c.streamed == "complete":
-				if len(gw.refunds) != 1 || len(gw.settles) != 0 {
-					t.Fatalf("%s: %d refunds, %d settles", c.name, len(gw.refunds), len(gw.settles))
+				var g Generation
+				if err := json.Unmarshal(bytes.TrimSpace(log.Bytes()), &g); err != nil {
+					t.Fatal(err)
 				}
-			default:
-				if len(gw.settles) != 1 || gw.settles[0].Charge != c.settled || len(gw.refunds) != 0 {
-					t.Fatalf("%s, refunds %v: settles %+v, %d refunds", c.name, refunds, gw.settles, len(gw.refunds))
+				if len(gw.heartbeats) != c.sent || g.Streamed != c.streamed || rep.Outcomes["stream "+c.streamed] != 1 {
+					t.Fatalf("%s: %d heartbeats, %+v, %+v", c.name, len(gw.heartbeats), g, rep.Outcomes)
+				}
+				echoed(t, gw)
+				// A heartbeat's tries carry it whole: its snapshot, the first's
+				// basis and a later one's echoed deadline.
+				bySeq := map[int64]frontdoor.HeartbeatOf{}
+				for _, hb := range gw.heartbeats {
+					if first, ok := bySeq[hb.GatewaySeq]; ok && !reflect.DeepEqual(first, hb) {
+						t.Fatalf("%s: heartbeat %d's tries differ: %+v, %+v", c.name, hb.GatewaySeq, first, hb)
+					}
+					bySeq[hb.GatewaySeq] = hb
+				}
+				switch {
+				case c.settled < 0:
+					if len(gw.settles)+len(gw.refunds) != 0 || g.Terminal != nil {
+						t.Fatalf("%s: a terminal after a first heartbeat not accepted: %+v", c.name, g.Terminal)
+					}
+				case refunds && c.streamed == "complete":
+					if len(gw.refunds) != 1 || len(gw.settles) != 0 {
+						t.Fatalf("%s: %d refunds, %d settles", c.name, len(gw.refunds), len(gw.settles))
+					}
+				default:
+					if len(gw.settles) != 1 || gw.settles[0].Charge != c.settled || len(gw.refunds) != 0 {
+						t.Fatalf("%s, refunds %v: settles %+v, %d refunds", c.name, refunds, gw.settles, len(gw.refunds))
+					}
 				}
 			}
 		}
-	}
+	})
 }
 
 // TestACallThatFailsMovesToAnotherFrontDoor: a heartbeat's or a terminal's
 // call that fails is tried again through the next front door, as a load
 // balancer routes around one it cannot reach.
 func TestACallThatFailsMovesToAnotherFrontDoor(t *testing.T) {
-	// The first generation starts at the second front door, which admits
-	// and then answers nothing.
-	a, b := admitting(t), admitting(t)
-	b.heartbeat = func(frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error) { return unanswered() }
-	b.terminal = func(int) (frontdoor.TerminalAnswer, error) {
-		return frontdoor.TerminalAnswer{}, errors.New("unreachable")
-	}
-	cfg := config(a)
-	cfg.Gateways = []Gateway{a, b}
-	var log bytes.Buffer
-	cfg.Log = &log
-	if _, err := Run(context.Background(), cfg); err != nil {
-		t.Fatal(err)
-	}
-	var g Generation
-	if err := json.Unmarshal(bytes.TrimSpace(log.Bytes()), &g); err != nil {
-		t.Fatal(err)
-	}
-	if len(b.authorizes) != 1 || len(b.heartbeats) != 1 || len(a.heartbeats) != 3 || g.Streamed != "complete" ||
-		!slices.Equal(g.Heartbeats[0].Tries, []string{"error", "accepted"}) {
-		t.Fatalf("heartbeats: %d at b, %d at a; %+v", len(b.heartbeats), len(a.heartbeats), g)
-	}
-	echoed(t, a, b)
-	// The terminal starts where the stream left off, at the first front
-	// door; there it fails once, and the second takes it.
-	b2, a2 := admitting(t), admitting(t)
-	a2.terminal = func(int) (frontdoor.TerminalAnswer, error) {
-		return frontdoor.TerminalAnswer{}, errors.New("unreachable")
-	}
-	cfg = config(a2)
-	cfg.Gateways = []Gateway{a2, b2}
-	cfg.Mix.StreamShare = 0
-	log.Reset()
-	cfg.Log = &log
-	if _, err := Run(context.Background(), cfg); err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal(bytes.TrimSpace(log.Bytes()), &g); err != nil {
-		t.Fatal(err)
-	}
-	if len(a2.settles) != 0 || len(b2.settles) != 1 || g.Terminal == nil || g.Terminal.Status != "won" {
-		t.Fatalf("settles: %d at a, %d at b; %+v", len(a2.settles), len(b2.settles), g.Terminal)
-	}
-	// b2 starts generation 1, which fails nowhere: so turn its terminal
-	// to the first door, which fails, and back.
-	a3, b3 := admitting(t), admitting(t)
-	b3.terminal = func(int) (frontdoor.TerminalAnswer, error) {
-		return frontdoor.TerminalAnswer{}, errors.New("unreachable")
-	}
-	cfg = config(a3)
-	cfg.Gateways = []Gateway{a3, b3}
-	cfg.Mix.StreamShare = 0
-	log.Reset()
-	cfg.Log = &log
-	if _, err := Run(context.Background(), cfg); err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal(bytes.TrimSpace(log.Bytes()), &g); err != nil {
-		t.Fatal(err)
-	}
-	if len(b3.settles) != 1 || len(a3.settles) != 1 || g.Terminal == nil ||
-		!slices.Equal(g.Terminal.Tries, []string{"error", "won"}) {
-		t.Fatalf("settles: %d at b, %d at a; %+v", len(b3.settles), len(a3.settles), g.Terminal)
-	}
-	echoed(t, a3, b3)
+	bubble.Test(t, func(t *testing.T) {
+		// The first generation starts at the second front door, which admits
+		// and then answers nothing.
+		a, b := admitting(t), admitting(t)
+		b.heartbeat = func(frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error) { return unanswered() }
+		b.terminal = func(int) (frontdoor.TerminalAnswer, error) {
+			return frontdoor.TerminalAnswer{}, errors.New("unreachable")
+		}
+		cfg := config(a)
+		cfg.Gateways = []Gateway{a, b}
+		var log bytes.Buffer
+		cfg.Log = &log
+		if _, err := Run(context.Background(), cfg); err != nil {
+			t.Fatal(err)
+		}
+		var g Generation
+		if err := json.Unmarshal(bytes.TrimSpace(log.Bytes()), &g); err != nil {
+			t.Fatal(err)
+		}
+		if len(b.authorizes) != 1 || len(b.heartbeats) != 1 || len(a.heartbeats) != 3 || g.Streamed != "complete" ||
+			!slices.Equal(g.Heartbeats[0].Tries, []string{"error", "accepted"}) {
+			t.Fatalf("heartbeats: %d at b, %d at a; %+v", len(b.heartbeats), len(a.heartbeats), g)
+		}
+		echoed(t, a, b)
+		// The terminal starts where the stream left off, at the first front
+		// door; there it fails once, and the second takes it.
+		b2, a2 := admitting(t), admitting(t)
+		a2.terminal = func(int) (frontdoor.TerminalAnswer, error) {
+			return frontdoor.TerminalAnswer{}, errors.New("unreachable")
+		}
+		cfg = config(a2)
+		cfg.Gateways = []Gateway{a2, b2}
+		cfg.Mix.StreamShare = 0
+		log.Reset()
+		cfg.Log = &log
+		if _, err := Run(context.Background(), cfg); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(bytes.TrimSpace(log.Bytes()), &g); err != nil {
+			t.Fatal(err)
+		}
+		if len(a2.settles) != 0 || len(b2.settles) != 1 || g.Terminal == nil || g.Terminal.Status != "won" {
+			t.Fatalf("settles: %d at a, %d at b; %+v", len(a2.settles), len(b2.settles), g.Terminal)
+		}
+		// b2 starts generation 1, which fails nowhere: so turn its terminal
+		// to the first door, which fails, and back.
+		a3, b3 := admitting(t), admitting(t)
+		b3.terminal = func(int) (frontdoor.TerminalAnswer, error) {
+			return frontdoor.TerminalAnswer{}, errors.New("unreachable")
+		}
+		cfg = config(a3)
+		cfg.Gateways = []Gateway{a3, b3}
+		cfg.Mix.StreamShare = 0
+		log.Reset()
+		cfg.Log = &log
+		if _, err := Run(context.Background(), cfg); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(bytes.TrimSpace(log.Bytes()), &g); err != nil {
+			t.Fatal(err)
+		}
+		if len(b3.settles) != 1 || len(a3.settles) != 1 || g.Terminal == nil ||
+			!slices.Equal(g.Terminal.Tries, []string{"error", "won"}) {
+			t.Fatalf("settles: %d at b, %d at a; %+v", len(b3.settles), len(a3.settles), g.Terminal)
+		}
+		echoed(t, a3, b3)
+	})
 }
 
 // TestFailuresWalkTheFrontDoorsInTurn: each call that fails moves a
@@ -468,72 +474,74 @@ func TestACallThatFailsMovesToAnotherFrontDoor(t *testing.T) {
 // settle, starting at d0 where the stream left off, goes d0, d1, d2 and d0:
 // every call, in the order the doors got them, is held to that walk.
 func TestFailuresWalkTheFrontDoorsInTurn(t *testing.T) {
-	d0, d1, d2 := admitting(t), admitting(t), admitting(t)
-	unreachable := func(int) (frontdoor.TerminalAnswer, error) {
-		return frontdoor.TerminalAnswer{}, errors.New("unreachable")
-	}
-	d1.heartbeat = func(frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error) { return unanswered() }
-	d1.terminal = unreachable
-	d2.authorize = func(frontdoor.AuthorizeOf) (frontdoor.Authorized, error) {
-		return frontdoor.Authorized{}, errors.New("unreachable")
-	}
-	d2.heartbeat = d1.heartbeat
-	d2.terminal = unreachable
-	won := d0.terminal
-	d0.terminal = func(n int) (frontdoor.TerminalAnswer, error) {
-		if n == 1 {
-			return unreachable(n)
+	bubble.Test(t, func(t *testing.T) {
+		d0, d1, d2 := admitting(t), admitting(t), admitting(t)
+		unreachable := func(int) (frontdoor.TerminalAnswer, error) {
+			return frontdoor.TerminalAnswer{}, errors.New("unreachable")
 		}
-		return won(n)
-	}
-	var mu sync.Mutex
-	var walk []string
-	note := func(call string) {
-		mu.Lock()
-		walk = append(walk, call)
-		mu.Unlock()
-	}
-	for name, d := range map[string]*fakeGateway{"d0": d0, "d1": d1, "d2": d2} {
-		authorize, heartbeat, terminal := d.authorize, d.heartbeat, d.terminal
-		d.authorize = func(a frontdoor.AuthorizeOf) (frontdoor.Authorized, error) {
-			note(name + " authorize")
-			return authorize(a)
+		d1.heartbeat = func(frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error) { return unanswered() }
+		d1.terminal = unreachable
+		d2.authorize = func(frontdoor.AuthorizeOf) (frontdoor.Authorized, error) {
+			return frontdoor.Authorized{}, errors.New("unreachable")
 		}
-		d.heartbeat = func(hb frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error) {
-			note(name + " heartbeat " + strconv.FormatInt(hb.GatewaySeq, 10))
-			return heartbeat(hb)
+		d2.heartbeat = d1.heartbeat
+		d2.terminal = unreachable
+		won := d0.terminal
+		d0.terminal = func(n int) (frontdoor.TerminalAnswer, error) {
+			if n == 1 {
+				return unreachable(n)
+			}
+			return won(n)
 		}
-		d.terminal = func(n int) (frontdoor.TerminalAnswer, error) {
-			note(name + " settle")
-			return terminal(n)
+		var mu sync.Mutex
+		var walk []string
+		note := func(call string) {
+			mu.Lock()
+			walk = append(walk, call)
+			mu.Unlock()
 		}
-	}
-	cfg := config(d0)
-	cfg.Gateways = []Gateway{d0, d1, d2}
-	var log bytes.Buffer
-	cfg.Log = &log
-	if _, err := Run(context.Background(), cfg); err != nil {
-		t.Fatal(err)
-	}
-	var g Generation
-	if err := json.Unmarshal(bytes.TrimSpace(log.Bytes()), &g); err != nil {
-		t.Fatal(err)
-	}
-	if want := []string{"d1 authorize", "d1 heartbeat 1", "d2 heartbeat 1", "d0 heartbeat 1", "d0 heartbeat 2",
-		"d0 heartbeat 3", "d0 settle", "d1 settle", "d2 settle", "d0 settle"}; !slices.Equal(walk, want) {
-		t.Fatalf("the calls went %v, not %v", walk, want)
-	}
-	if g.Streamed != "complete" || len(g.Heartbeats) != 3 ||
-		!slices.Equal(g.Heartbeats[0].Tries, []string{"error", "error", "accepted"}) ||
-		!slices.Equal(g.Heartbeats[1].Tries, []string{"accepted"}) ||
-		!slices.Equal(g.Heartbeats[2].Tries, []string{"accepted"}) {
-		t.Fatalf("heartbeats: %+v", g)
-	}
-	if g.Terminal == nil || g.Terminal.Status != "won" ||
-		!slices.Equal(g.Terminal.Tries, []string{"error", "error", "error", "won"}) {
-		t.Fatalf("the settle: %+v", g.Terminal)
-	}
-	echoed(t, d0, d1, d2)
+		for name, d := range map[string]*fakeGateway{"d0": d0, "d1": d1, "d2": d2} {
+			authorize, heartbeat, terminal := d.authorize, d.heartbeat, d.terminal
+			d.authorize = func(a frontdoor.AuthorizeOf) (frontdoor.Authorized, error) {
+				note(name + " authorize")
+				return authorize(a)
+			}
+			d.heartbeat = func(hb frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error) {
+				note(name + " heartbeat " + strconv.FormatInt(hb.GatewaySeq, 10))
+				return heartbeat(hb)
+			}
+			d.terminal = func(n int) (frontdoor.TerminalAnswer, error) {
+				note(name + " settle")
+				return terminal(n)
+			}
+		}
+		cfg := config(d0)
+		cfg.Gateways = []Gateway{d0, d1, d2}
+		var log bytes.Buffer
+		cfg.Log = &log
+		if _, err := Run(context.Background(), cfg); err != nil {
+			t.Fatal(err)
+		}
+		var g Generation
+		if err := json.Unmarshal(bytes.TrimSpace(log.Bytes()), &g); err != nil {
+			t.Fatal(err)
+		}
+		if want := []string{"d1 authorize", "d1 heartbeat 1", "d2 heartbeat 1", "d0 heartbeat 1", "d0 heartbeat 2",
+			"d0 heartbeat 3", "d0 settle", "d1 settle", "d2 settle", "d0 settle"}; !slices.Equal(walk, want) {
+			t.Fatalf("the calls went %v, not %v", walk, want)
+		}
+		if g.Streamed != "complete" || len(g.Heartbeats) != 3 ||
+			!slices.Equal(g.Heartbeats[0].Tries, []string{"error", "error", "accepted"}) ||
+			!slices.Equal(g.Heartbeats[1].Tries, []string{"accepted"}) ||
+			!slices.Equal(g.Heartbeats[2].Tries, []string{"accepted"}) {
+			t.Fatalf("heartbeats: %+v", g)
+		}
+		if g.Terminal == nil || g.Terminal.Status != "won" ||
+			!slices.Equal(g.Terminal.Tries, []string{"error", "error", "error", "won"}) {
+			t.Fatalf("the settle: %+v", g.Terminal)
+		}
+		echoed(t, d0, d1, d2)
+	})
 }
 
 // TestHeartbeatsKeepTheirSchedule: a stream's seq-th heartbeat is sent
@@ -727,88 +735,92 @@ func TestATerminalIsRetriedAsTheEnclaveDoes(t *testing.T) {
 // TestATerminalKeepsItsAnswer: the record keeps what the answer named, a
 // disposition's outcome and cost too.
 func TestATerminalKeepsItsAnswer(t *testing.T) {
-	gw := admitting(t)
-	gw.terminal = func(int) (frontdoor.TerminalAnswer, error) {
-		return frontdoor.TerminalAnswer{Status: frontdoor.Settled, Outcome: "reaped_snapshot", Cost: 37,
-			CostKnown: true}, nil
-	}
-	cfg := config(gw)
-	var log bytes.Buffer
-	cfg.Log = &log
-	if _, err := Run(context.Background(), cfg); err != nil {
-		t.Fatal(err)
-	}
-	var g Generation
-	if err := json.Unmarshal(bytes.TrimSpace(log.Bytes()), &g); err != nil || g.Terminal == nil ||
-		g.Terminal.Status != "settled" || g.Terminal.Outcome != "reaped_snapshot" || g.Terminal.Cost != 37 ||
-		!g.Terminal.CostKnown {
-		t.Fatalf("the terminal's record: %+v %v", g.Terminal, err)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		gw := admitting(t)
+		gw.terminal = func(int) (frontdoor.TerminalAnswer, error) {
+			return frontdoor.TerminalAnswer{Status: frontdoor.Settled, Outcome: "reaped_snapshot", Cost: 37,
+				CostKnown: true}, nil
+		}
+		cfg := config(gw)
+		var log bytes.Buffer
+		cfg.Log = &log
+		if _, err := Run(context.Background(), cfg); err != nil {
+			t.Fatal(err)
+		}
+		var g Generation
+		if err := json.Unmarshal(bytes.TrimSpace(log.Bytes()), &g); err != nil || g.Terminal == nil ||
+			g.Terminal.Status != "settled" || g.Terminal.Outcome != "reaped_snapshot" || g.Terminal.Cost != 37 ||
+			!g.Terminal.CostKnown {
+			t.Fatalf("the terminal's record: %+v %v", g.Terminal, err)
+		}
 
-	// A cost not yet known stays unknown, not a known zero.
-	pending := admitting(t)
-	pending.terminal = func(int) (frontdoor.TerminalAnswer, error) {
-		return frontdoor.TerminalAnswer{Status: frontdoor.Settled, Outcome: "pending"}, nil
-	}
-	cfg = config(pending)
-	log.Reset()
-	cfg.Log = &log
-	if _, err := Run(context.Background(), cfg); err != nil {
-		t.Fatal(err)
-	}
-	g = Generation{}
-	if err := json.Unmarshal(bytes.TrimSpace(log.Bytes()), &g); err != nil || g.Terminal == nil ||
-		g.Terminal.Status != "settled" || g.Terminal.Outcome != "pending" || g.Terminal.CostKnown {
-		t.Fatalf("a terminal whose cost is not known: %+v %v", g.Terminal, err)
-	}
+		// A cost not yet known stays unknown, not a known zero.
+		pending := admitting(t)
+		pending.terminal = func(int) (frontdoor.TerminalAnswer, error) {
+			return frontdoor.TerminalAnswer{Status: frontdoor.Settled, Outcome: "pending"}, nil
+		}
+		cfg = config(pending)
+		log.Reset()
+		cfg.Log = &log
+		if _, err := Run(context.Background(), cfg); err != nil {
+			t.Fatal(err)
+		}
+		g = Generation{}
+		if err := json.Unmarshal(bytes.TrimSpace(log.Bytes()), &g); err != nil || g.Terminal == nil ||
+			g.Terminal.Status != "settled" || g.Terminal.Outcome != "pending" || g.Terminal.CostKnown {
+			t.Fatalf("a terminal whose cost is not known: %+v %v", g.Terminal, err)
+		}
 
-	// A terminal another won: the record keeps the winner's kind and
-	// charge, not its own.
-	won := admitting(t)
-	won.terminal = func(int) (frontdoor.TerminalAnswer, error) {
-		return frontdoor.TerminalAnswer{Status: frontdoor.Won, Kind: record.Reap, Charge: 61}, nil
-	}
-	cfg = config(won)
-	log.Reset()
-	cfg.Log = &log
-	if _, err := Run(context.Background(), cfg); err != nil {
-		t.Fatal(err)
-	}
-	g = Generation{}
-	if err := json.Unmarshal(bytes.TrimSpace(log.Bytes()), &g); err != nil || g.Terminal == nil ||
-		g.Terminal.Status != "won" || g.Terminal.Kind != record.Settle || g.Terminal.Charge != 125 ||
-		g.Terminal.Won != record.Reap || g.Terminal.WonFor != 61 {
-		t.Fatalf("the terminal another won: %+v %v", g.Terminal, err)
-	}
+		// A terminal another won: the record keeps the winner's kind and
+		// charge, not its own.
+		won := admitting(t)
+		won.terminal = func(int) (frontdoor.TerminalAnswer, error) {
+			return frontdoor.TerminalAnswer{Status: frontdoor.Won, Kind: record.Reap, Charge: 61}, nil
+		}
+		cfg = config(won)
+		log.Reset()
+		cfg.Log = &log
+		if _, err := Run(context.Background(), cfg); err != nil {
+			t.Fatal(err)
+		}
+		g = Generation{}
+		if err := json.Unmarshal(bytes.TrimSpace(log.Bytes()), &g); err != nil || g.Terminal == nil ||
+			g.Terminal.Status != "won" || g.Terminal.Kind != record.Settle || g.Terminal.Charge != 125 ||
+			g.Terminal.Won != record.Reap || g.Terminal.WonFor != 61 {
+			t.Fatalf("the terminal another won: %+v %v", g.Terminal, err)
+		}
+	})
 }
 
 // TestAnAuthorizeNotAdmittedEndsTheGeneration: busy, invalid or an error
 // sends nothing more; an answer's latency is kept.
 func TestAnAuthorizeNotAdmittedEndsTheGeneration(t *testing.T) {
-	for name, answer := range map[string]func(frontdoor.AuthorizeOf) (frontdoor.Authorized, error){
-		"busy": func(frontdoor.AuthorizeOf) (frontdoor.Authorized, error) {
-			return frontdoor.Authorized{Status: frontdoor.Busy}, nil
-		},
-		"an error": func(frontdoor.AuthorizeOf) (frontdoor.Authorized, error) {
-			return frontdoor.Authorized{}, errors.New("down")
-		},
-	} {
-		gw := admitting(t)
-		gw.authorize = answer
-		rep, err := Run(context.Background(), config(gw))
-		if err != nil {
-			t.Fatal(err)
+	bubble.Test(t, func(t *testing.T) {
+		for name, answer := range map[string]func(frontdoor.AuthorizeOf) (frontdoor.Authorized, error){
+			"busy": func(frontdoor.AuthorizeOf) (frontdoor.Authorized, error) {
+				return frontdoor.Authorized{Status: frontdoor.Busy}, nil
+			},
+			"an error": func(frontdoor.AuthorizeOf) (frontdoor.Authorized, error) {
+				return frontdoor.Authorized{}, errors.New("down")
+			},
+		} {
+			gw := admitting(t)
+			gw.authorize = answer
+			rep, err := Run(context.Background(), config(gw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(gw.heartbeats) != 0 || len(gw.settles) != 0 || len(gw.refunds) != 0 || rep.Started != 1 {
+				t.Fatalf("%s: sent more, %+v", name, rep)
+			}
+			// An answer's latency is kept, whatever it says; a call that
+			// failed has none.
+			if answered := name == "busy"; (rep.Latencies["authorize"].N == 1) != answered ||
+				rep.Latencies["authorize admitted"].N != 0 {
+				t.Fatalf("%s: latencies %+v", name, rep.Latencies)
+			}
 		}
-		if len(gw.heartbeats) != 0 || len(gw.settles) != 0 || len(gw.refunds) != 0 || rep.Started != 1 {
-			t.Fatalf("%s: sent more, %+v", name, rep)
-		}
-		// An answer's latency is kept, whatever it says; a call that
-		// failed has none.
-		if answered := name == "busy"; (rep.Latencies["authorize"].N == 1) != answered ||
-			rep.Latencies["authorize admitted"].N != 0 {
-			t.Fatalf("%s: latencies %+v", name, rep.Latencies)
-		}
-	}
+	})
 }
 
 // TestTheRateIsKept: generations start at the rate for the duration, each
@@ -936,29 +948,31 @@ func TestARunNeedsARate(t *testing.T) {
 // passes an int64 still bill their share, and a mix whose charge itself
 // would pass one is refused.
 func TestABillIsWorkedWithoutOverflow(t *testing.T) {
-	gw := admitting(t)
-	cfg := config(gw)
-	cfg.Mix.StreamShare, cfg.Mix.Estimates, cfg.Mix.BillPermill = 0, []Weight{{1e17, 1}}, []Weight{{1000, 1}}
-	if _, err := Run(context.Background(), cfg); err != nil || len(gw.settles) != 1 || gw.settles[0].Charge != 1e17 {
-		t.Fatalf("settles %+v: %v", gw.settles, err)
-	}
-	gw = admitting(t)
-	cfg = config(gw)
-	cfg.Mix.Estimates = []Weight{{1e17, 1}}
-	cfg.Mix.Heartbeats = []Weight{{MaxHeartbeats / 2, 1}}
-	cfg.HeartbeatEvery = time.Nanosecond
-	// Stopped at the hundredth heartbeat, the stream settles 100/beats of
-	// its bill, 1.25e17, whose product with 100 passes an int64.
-	gw.heartbeat = heartbeatsAt(100, answer(frontdoor.Rejected))
-	want := new(big.Int).Div(new(big.Int).Mul(big.NewInt(125e15), big.NewInt(100)), big.NewInt(MaxHeartbeats/2))
-	if _, err := Run(context.Background(), cfg); err != nil || len(gw.settles) != 1 ||
-		gw.settles[0].Charge != want.Int64() {
-		t.Fatalf("settles %+v, want %v: %v", gw.settles, want, err)
-	}
-	cfg.Mix.BillPermill = []Weight{{1e5, 1}}
-	if _, err := Run(context.Background(), cfg); err == nil {
-		t.Fatal("a charge past an int64 ran")
-	}
+	bubble.Test(t, func(t *testing.T) {
+		gw := admitting(t)
+		cfg := config(gw)
+		cfg.Mix.StreamShare, cfg.Mix.Estimates, cfg.Mix.BillPermill = 0, []Weight{{1e17, 1}}, []Weight{{1000, 1}}
+		if _, err := Run(context.Background(), cfg); err != nil || len(gw.settles) != 1 || gw.settles[0].Charge != 1e17 {
+			t.Fatalf("settles %+v: %v", gw.settles, err)
+		}
+		gw = admitting(t)
+		cfg = config(gw)
+		cfg.Mix.Estimates = []Weight{{1e17, 1}}
+		cfg.Mix.Heartbeats = []Weight{{MaxHeartbeats / 2, 1}}
+		cfg.HeartbeatEvery = time.Nanosecond
+		// Stopped at the hundredth heartbeat, the stream settles 100/beats of
+		// its bill, 1.25e17, whose product with 100 passes an int64.
+		gw.heartbeat = heartbeatsAt(100, answer(frontdoor.Rejected))
+		want := new(big.Int).Div(new(big.Int).Mul(big.NewInt(125e15), big.NewInt(100)), big.NewInt(MaxHeartbeats/2))
+		if _, err := Run(context.Background(), cfg); err != nil || len(gw.settles) != 1 ||
+			gw.settles[0].Charge != want.Int64() {
+			t.Fatalf("settles %+v, want %v: %v", gw.settles, want, err)
+		}
+		cfg.Mix.BillPermill = []Weight{{1e5, 1}}
+		if _, err := Run(context.Background(), cfg); err == nil {
+			t.Fatal("a charge past an int64 ran")
+		}
+	})
 }
 
 // TestTheLogHasEachGeneration: one JSON object a line, one a generation.
@@ -1363,84 +1377,86 @@ func (b *blockingGateway) Heartbeat(ctx context.Context, _ frontdoor.HeartbeatOf
 // each one's heartbeats, settle and refund, their retries too, carry the
 // envelope its own authorize sealed.
 func TestEachGenerationCarriesItsOwnEnvelope(t *testing.T) {
-	// Each heartbeat's first attempt is answered Retry or fails, and each
-	// settle's first send fails, so each is sent again: a heartbeat at
-	// once, a settle through the queue, every generation's at once.
-	gw := admitting(t)
-	var mu sync.Mutex
-	sends := map[string]int{}
-	again := func(what string) bool {
-		mu.Lock()
-		defer mu.Unlock()
-		sends[what]++
-		return sends[what] > 1
-	}
-	accept := gw.heartbeat
-	gw.heartbeat = func(hb frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error) {
-		switch {
-		case again(hb.Envelope + "/" + strconv.FormatInt(hb.GatewaySeq, 10)):
-			return accept(hb)
-		case hb.GatewaySeq%2 == 1:
-			return frontdoor.HeartbeatAnswer{Status: frontdoor.Retry}, nil
+	bubble.Test(t, func(t *testing.T) {
+		// Each heartbeat's first attempt is answered Retry or fails, and each
+		// settle's first send fails, so each is sent again: a heartbeat at
+		// once, a settle through the queue, every generation's at once.
+		gw := admitting(t)
+		var mu sync.Mutex
+		sends := map[string]int{}
+		again := func(what string) bool {
+			mu.Lock()
+			defer mu.Unlock()
+			sends[what]++
+			return sends[what] > 1
 		}
-		return frontdoor.HeartbeatAnswer{}, errors.New("unreachable")
-	}
-	gw.settle = func(s frontdoor.SettleOf) (frontdoor.TerminalAnswer, error) {
-		if !again(s.Envelope) {
-			return frontdoor.TerminalAnswer{}, errors.New("unreachable")
+		accept := gw.heartbeat
+		gw.heartbeat = func(hb frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error) {
+			switch {
+			case again(hb.Envelope + "/" + strconv.FormatInt(hb.GatewaySeq, 10)):
+				return accept(hb)
+			case hb.GatewaySeq%2 == 1:
+				return frontdoor.HeartbeatAnswer{Status: frontdoor.Retry}, nil
+			}
+			return frontdoor.HeartbeatAnswer{}, errors.New("unreachable")
 		}
-		return frontdoor.TerminalAnswer{Status: frontdoor.Won, Kind: record.Settle, Charge: 125}, nil
-	}
-	cfg := config(gw)
-	cfg.Rate, cfg.Duration, cfg.MaxInFlight, cfg.HeartbeatEvery = 2000, 5*time.Millisecond, 20, 2*time.Millisecond
-	rep, err := Run(context.Background(), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rep.Started < 5 || len(gw.settles) != 2*int(rep.Started) || len(gw.heartbeats) != 6*int(rep.Started) ||
-		rep.Outcomes["settle won"] != rep.Started || len(sends) != 4*int(rep.Started) {
-		t.Fatalf("started %d, %d settles, %d heartbeats, %+v", rep.Started, len(gw.settles), len(gw.heartbeats),
-			rep.Outcomes)
-	}
-	for what, n := range sends {
-		if n != 2 {
-			t.Fatalf("%s sent %d times, not its first and its retry", what, n)
+		gw.settle = func(s frontdoor.SettleOf) (frontdoor.TerminalAnswer, error) {
+			if !again(s.Envelope) {
+				return frontdoor.TerminalAnswer{}, errors.New("unreachable")
+			}
+			return frontdoor.TerminalAnswer{Status: frontdoor.Won, Kind: record.Settle, Charge: 125}, nil
 		}
-	}
-	ownEnvelopes(t, gw)
-	tries := map[string]int{}
+		cfg := config(gw)
+		cfg.Rate, cfg.Duration, cfg.MaxInFlight, cfg.HeartbeatEvery = 2000, 5*time.Millisecond, 20, 2*time.Millisecond
+		rep, err := Run(context.Background(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Started < 5 || len(gw.settles) != 2*int(rep.Started) || len(gw.heartbeats) != 6*int(rep.Started) ||
+			rep.Outcomes["settle won"] != rep.Started || len(sends) != 4*int(rep.Started) {
+			t.Fatalf("started %d, %d settles, %d heartbeats, %+v", rep.Started, len(gw.settles), len(gw.heartbeats),
+				rep.Outcomes)
+		}
+		for what, n := range sends {
+			if n != 2 {
+				t.Fatalf("%s sent %d times, not its first and its retry", what, n)
+			}
+		}
+		ownEnvelopes(t, gw)
+		tries := map[string]int{}
 
-	// A refund names no request: each generation's first refund fails, and
-	// its retry, through the queue, must carry its own envelope, so each
-	// sealed envelope is sent exactly twice.
-	refunding := admitting(t)
-	failed := map[string]bool{}
-	refunding.refund = func(r frontdoor.RefundOf) (frontdoor.TerminalAnswer, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		if !failed[r.Envelope] {
-			failed[r.Envelope] = true
-			return frontdoor.TerminalAnswer{}, errors.New("unreachable")
+		// A refund names no request: each generation's first refund fails, and
+		// its retry, through the queue, must carry its own envelope, so each
+		// sealed envelope is sent exactly twice.
+		refunding := admitting(t)
+		failed := map[string]bool{}
+		refunding.refund = func(r frontdoor.RefundOf) (frontdoor.TerminalAnswer, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if !failed[r.Envelope] {
+				failed[r.Envelope] = true
+				return frontdoor.TerminalAnswer{}, errors.New("unreachable")
+			}
+			return frontdoor.TerminalAnswer{Status: frontdoor.Won}, nil
 		}
-		return frontdoor.TerminalAnswer{Status: frontdoor.Won}, nil
-	}
-	cfg = config(refunding)
-	cfg.Rate, cfg.Duration, cfg.MaxInFlight = 2000, 5*time.Millisecond, 20
-	cfg.Mix.StreamShare, cfg.Mix.RefundShare = 0, 1
-	if _, err := Run(context.Background(), cfg); err != nil {
-		t.Fatal(err)
-	}
-	for _, r := range refunding.refunds {
-		tries[r.Envelope]++
-	}
-	if len(tries) != len(refunding.sealed) || len(refunding.sealed) < 5 {
-		t.Fatalf("%d envelopes refunded, %d sealed", len(tries), len(refunding.sealed))
-	}
-	for _, e := range refunding.sealed {
-		if tries[e] != 2 {
-			t.Fatalf("a generation's envelope refunded %d times, not its send and its retry: %v", tries[e], tries)
+		cfg = config(refunding)
+		cfg.Rate, cfg.Duration, cfg.MaxInFlight = 2000, 5*time.Millisecond, 20
+		cfg.Mix.StreamShare, cfg.Mix.RefundShare = 0, 1
+		if _, err := Run(context.Background(), cfg); err != nil {
+			t.Fatal(err)
 		}
-	}
+		for _, r := range refunding.refunds {
+			tries[r.Envelope]++
+		}
+		if len(tries) != len(refunding.sealed) || len(refunding.sealed) < 5 {
+			t.Fatalf("%d envelopes refunded, %d sealed", len(tries), len(refunding.sealed))
+		}
+		for _, e := range refunding.sealed {
+			if tries[e] != 2 {
+				t.Fatalf("a generation's envelope refunded %d times, not its send and its retry: %v", tries[e], tries)
+			}
+		}
+	})
 }
 
 // TestEachEnclaveRetriesOnItsOwn: generations spread over the enclaves in
