@@ -12,7 +12,10 @@ import pytest
 from scripts import check_price_coverage
 from scripts.pricing.providers import phala
 from tests.pinned_manifests import build_manifest_rows
-from trusted_router.provider_contracts import provider_route_reviewed_hold
+from trusted_router.provider_contracts import (
+    PREPAID_PROVIDER_HOLD_REASONS,
+    provider_route_reviewed_hold,
+)
 
 CATALOG_URL = "https://inference.phala.com/v1/models"
 
@@ -145,7 +148,9 @@ def test_discovered_glm_ids_need_reviewed_gateway_dispatch(
     }
 
 
-def test_phala_glm_dispatch_is_specific_to_both_ids_and_the_provider() -> None:
+def test_phala_glm_dispatch_is_specific_to_both_ids_and_the_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Test dispatch independently of the account-wide credential outage.
+    monkeypatch.delitem(PREPAID_PROVIDER_HOLD_REASONS, "phala", raising=False)
     assert provider_route_reviewed_hold("phala", "z-ai/glm-5.2", "phala/glm-uncensored-latest")
     assert provider_route_reviewed_hold("phala", "z-ai/glm-flash-latest", "z-ai/glm-5.2")
     assert not provider_route_reviewed_hold("phala", "z-ai/glm-4.7", "phala/glm-4.7")

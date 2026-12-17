@@ -74,6 +74,7 @@ SENSITIVE_STRING_FRAGMENTS: tuple[str, ...] = (
     "hixtube_api_key",
     "muna_api_key",
     "negbeta_api_key",
+    "onton_api_key",
     "particle_api_key",
     "prima_labs_api_key",
     "liquid_api_key",

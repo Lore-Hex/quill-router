@@ -13,10 +13,14 @@ resolver's deadline-aware network backend. The host's ``mode`` decides how it an
   then empty stored deflate blocks every 20 ms. httpx decodes each to no
   bytes, so ``iter_bytes`` yields nothing and no byte limit is ever reached.
 
-A bundle is always ``b"bundle"``. ``end_drips()`` closes every dripping
-connection, so a fetch still reading one ends. ``close()`` also stops the
-listener, ends every connection still open and joins every thread the host
-started.
+A bundle is always ``b"bundle"``. ``on_drip``, when set, is called from the
+serving thread as each drip begins (after the status line, or after the
+complete headers): a test whose resolver runs on a clock it moves ends the
+hung fetch there by moving that clock to the fetch's deadline, so no healthy
+fetch is ever judged against the runner's real time. ``end_drips()`` closes
+every dripping connection, so a fetch still reading one ends. ``close()``
+also stops the listener, ends every connection still open and joins every
+thread the host started.
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ from __future__ import annotations
 import contextlib
 import socket
 import threading
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -40,6 +45,7 @@ class ReleaseHost:
         self.document = document
         self.mode = "ok"
         self.requests = 0
+        self.on_drip: Callable[[], None] | None = None
         self._lock = threading.Lock()
         self._drips_end = threading.Event()
         self._closed = threading.Event()
@@ -109,11 +115,13 @@ class ReleaseHost:
             try:
                 if mode == "header-drip":
                     conn.sendall(b"HTTP/1.1 200 OK\r\nX-Drip: ")
+                    self._drip_begins()
                     while not self._drips_end.wait(0.02):
                         conn.sendall(b"x")
                 elif mode == "deflate-forever":
                     conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\n"
                                  b"Connection: close\r\n\r\n")
+                    self._drip_begins()
                     while not self._drips_end.wait(0.02):
                         conn.sendall(EMPTY_STORED_BLOCK)
                 else:
@@ -123,6 +131,11 @@ class ReleaseHost:
                                  b"\r\nConnection: close\r\n\r\n" + body)
             except OSError:
                 return
+
+    def _drip_begins(self) -> None:
+        on_drip = self.on_drip
+        if on_drip is not None:
+            on_drip()
 
 
 class _PlainHTTP(DeadlineTransport):

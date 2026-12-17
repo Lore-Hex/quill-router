@@ -1,4 +1,4 @@
-"""Tinfoil's in-place upgrade must expose 1017 without breaking undated callers."""
+"""Keep Tinfoil's undated 1017 alias separate from its dedicated 1214 route."""
 from __future__ import annotations
 
 import json
@@ -120,3 +120,35 @@ def test_revision_alias_requires_supported_priced_native_endpoint(
     monkeypatch.setattr(tinfoil, "fetch_json", lambda _: {"data": [catalog_row]})
     assert DATED not in tinfoil.fetch().prices
     assert DATED not in tinfoil._DISCOVERED_MANIFEST_ROWS
+
+@pytest.mark.parametrize("changed", [None, "deepseek-ai/DeepSeek-V4.1-Flash-1017"])
+def test_1214_requires_distinct_native_id_and_revision(monkeypatch, tmp_path, catalog_row, changed):
+    path = tmp_path / "tinfoil.json"
+    path.write_text(json.dumps({"models": []}))
+    monkeypatch.setattr(tinfoil, "MANIFEST_PATH", path)
+    model = BASE + "-1214"
+    native = NATIVE + "-1214"
+    dedicated = {
+        **catalog_row, "id": native, "name": "DeepSeek V4.1 Flash 1214",
+        "description": "DeepSeek V4.1 Flash (1214)",
+        "hugging_face_id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "pricing": {**catalog_row["pricing"], "inputTokenPricePer1M": "0.60"},
+    }
+    monkeypatch.setattr(tinfoil, "fetch_json", lambda _: {"data": [catalog_row, dedicated]})
+    result = tinfoil.fetch()
+    assert result.prices[BASE] == result.prices[DATED] != result.prices[model]
+    tinfoil.write_provider_manifest(result)
+    rows = json.loads(path.read_text())["models"]
+    _, endpoints = build_manifest_rows(monkeypatch, tmp_path / "catalog", "tinfoil", rows)
+    endpoint = endpoints[f"{model}@tinfoil/prepaid"]
+    assert endpoint.upstream_id == native
+    assert endpoint_confidential_compute(endpoint) and endpoint_e2ee(endpoint)
+    assert endpoint.prompt_price_microdollars_per_million_tokens == 633_000
+    assert endpoints[f"{DATED}@tinfoil/prepaid"].upstream_id == NATIVE
+    dedicated["hugging_face_id"] = changed
+    result = tinfoil.fetch()
+    assert set(result.prices) == {BASE, DATED}
+    tinfoil.write_provider_manifest(result)
+    held = next(row for row in json.loads(path.read_text())["models"] if row["id"] == model)
+    assert held["routable"] is False
+    assert held["routable_reason"] == "upstream-revision-unconfirmed"

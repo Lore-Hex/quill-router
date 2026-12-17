@@ -156,6 +156,7 @@ locals {
     "trustedrouter-hixtube-api-key",
     "trustedrouter-muna-api-key",
     "trustedrouter-negbeta-api-key",
+    "trustedrouter-onton-api-key",
     "trustedrouter-particle-api-key",
     "trustedrouter-primalabs-api-key",
     "trustedrouter-liquid-api-key",

@@ -883,9 +883,9 @@
       "upstream_id": "bytedance/doubao-seed-evolving",
       "context_length": 262144,
       "max_output_tokens": 262144,
-      "input_token_price_per_m": 900000,
-      "output_token_price_per_m": 4500000,
-      "cached_input_token_price_per_m": 180000,
+      "input_token_price_per_m": 990000,
+      "output_token_price_per_m": 4950000,
+      "cached_input_token_price_per_m": 198000,
       "supported_sampling_parameters": [],
       "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
@@ -3494,21 +3494,21 @@
       "upstream_id": "xai/grok-4.3",
       "context_length": 1000000,
       "max_output_tokens": 1000000,
-      "input_token_price_per_m": 1250000,
-      "output_token_price_per_m": 2500000,
-      "cached_input_token_price_per_m": 200000,
+      "input_token_price_per_m": 1375000,
+      "output_token_price_per_m": 2750000,
+      "cached_input_token_price_per_m": 220000,
       "price_tiers": [
         {
           "max_prompt_tokens": 199999,
-          "input_token_price_per_m": 1250000,
-          "output_token_price_per_m": 2500000,
-          "cached_input_token_price_per_m": 200000
+          "input_token_price_per_m": 1375000,
+          "output_token_price_per_m": 2750000,
+          "cached_input_token_price_per_m": 220000
         },
         {
           "max_prompt_tokens": null,
-          "input_token_price_per_m": 2500000,
-          "output_token_price_per_m": 5000000,
-          "cached_input_token_price_per_m": 400000
+          "input_token_price_per_m": 2750000,
+          "output_token_price_per_m": 5500000,
+          "cached_input_token_price_per_m": 440000
         }
       ],
       "supported_sampling_parameters": [],
@@ -3533,21 +3533,21 @@
       "upstream_id": "xai/grok-4.5",
       "context_length": 500000,
       "max_output_tokens": 500000,
-      "input_token_price_per_m": 2000000,
-      "output_token_price_per_m": 6000000,
-      "cached_input_token_price_per_m": 300000,
+      "input_token_price_per_m": 2200000,
+      "output_token_price_per_m": 6600000,
+      "cached_input_token_price_per_m": 330000,
       "price_tiers": [
         {
           "max_prompt_tokens": 199999,
-          "input_token_price_per_m": 2000000,
-          "output_token_price_per_m": 6000000,
-          "cached_input_token_price_per_m": 300000
+          "input_token_price_per_m": 2200000,
+          "output_token_price_per_m": 6600000,
+          "cached_input_token_price_per_m": 330000
         },
         {
           "max_prompt_tokens": null,
-          "input_token_price_per_m": 4000000,
-          "output_token_price_per_m": 12000000,
-          "cached_input_token_price_per_m": 600000
+          "input_token_price_per_m": 4400000,
+          "output_token_price_per_m": 13200000,
+          "cached_input_token_price_per_m": 660000
         }
       ],
       "supported_sampling_parameters": [],
@@ -3571,21 +3571,21 @@
       "upstream_id": "xai/grok-build-0.1",
       "context_length": 262144,
       "max_output_tokens": 262144,
-      "input_token_price_per_m": 1000000,
-      "output_token_price_per_m": 2000000,
-      "cached_input_token_price_per_m": 200000,
+      "input_token_price_per_m": 1100000,
+      "output_token_price_per_m": 2200000,
+      "cached_input_token_price_per_m": 220000,
       "price_tiers": [
         {
           "max_prompt_tokens": 204799,
-          "input_token_price_per_m": 1000000,
-          "output_token_price_per_m": 2000000,
-          "cached_input_token_price_per_m": 200000
+          "input_token_price_per_m": 1100000,
+          "output_token_price_per_m": 2200000,
+          "cached_input_token_price_per_m": 220000
         },
         {
           "max_prompt_tokens": null,
-          "input_token_price_per_m": 2000000,
-          "output_token_price_per_m": 4000000,
-          "cached_input_token_price_per_m": 400000
+          "input_token_price_per_m": 2200000,
+          "output_token_price_per_m": 4400000,
+          "cached_input_token_price_per_m": 440000
         }
       ],
       "supported_sampling_parameters": [],
@@ -4520,21 +4520,21 @@
       "upstream_id": "xai/grok-4.6",
       "context_length": 500000,
       "max_output_tokens": 500000,
-      "input_token_price_per_m": 2000000,
-      "output_token_price_per_m": 6000000,
-      "cached_input_token_price_per_m": 500000,
+      "input_token_price_per_m": 2200000,
+      "output_token_price_per_m": 6600000,
+      "cached_input_token_price_per_m": 550000,
       "price_tiers": [
         {
           "max_prompt_tokens": 199999,
-          "input_token_price_per_m": 2000000,
-          "output_token_price_per_m": 6000000,
-          "cached_input_token_price_per_m": 500000
+          "input_token_price_per_m": 2200000,
+          "output_token_price_per_m": 6600000,
+          "cached_input_token_price_per_m": 550000
         },
         {
           "max_prompt_tokens": null,
-          "input_token_price_per_m": 4000000,
-          "output_token_price_per_m": 12000000,
-          "cached_input_token_price_per_m": 1000000
+          "input_token_price_per_m": 4400000,
+          "output_token_price_per_m": 13200000,
+          "cached_input_token_price_per_m": 1100000
         }
       ],
       "supported_sampling_parameters": [],
@@ -7205,6 +7205,6 @@
       "cached_input_token_price_per_m": 260000
     }
   ],
-  "generated_at": "2026-12-16T22:45:40Z",
+  "generated_at": "2026-12-17T01:47:02Z",
   "model_count": 216
 }

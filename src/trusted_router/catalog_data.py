@@ -2225,6 +2225,18 @@ PROVIDERS: dict[str, Provider] = {
         ),
         provider_policy_url="https://www.lyber.ai/privacy/",
     ),
+    "onton": Provider(
+        slug="onton", name="Onton", supports_prepaid=True, supports_byok=False,
+        stores_content=True, provider_zero_data_retention=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_headquarters_country="US", renewable_energy_inference=False,
+        provider_policy=(
+            "Ontology Neural is an Open, text-only route. The linked policy covers onton.com "
+            "and does not establish model-specific retention terms. TrustedRouter has not "
+            "verified zero retention or confidential compute for this endpoint."
+        ),
+        provider_policy_url="https://www.iubenda.com/privacy-policy/77537026/full-legal",
+    ),
     "negbeta": Provider(
         slug="negbeta", name="Negbeta", supports_prepaid=True, supports_byok=False,
         stores_content=True, provider_zero_data_retention=False,
@@ -2625,10 +2637,12 @@ PROVIDERS: dict[str, Provider] = {
         provider_confidential_compute=True,
         provider_e2ee=True,
         provider_policy=(
-            "On qualified gateways, the managed uncensored DeepSeek, Amazon Ergo and Inkling 2 Small Uncensored "
+            "On qualified gateways, the managed DeepSeek V4.1 Flash 1214, DeepSeek V4.1 Flash 1214 Uncensored, "
+            "DeepSeek V4.1 Flash 1017 Uncensored and Inkling 2 Small Uncensored "
             "routes use Maple Transport V2 from inside TrustedRouter's measured enclave. "
             "Each request verifies the Maple front against that model's measurement "
-            "policy. Ergo requires the reviewed front that pins its dedicated GPU worker. "
+            "policy. The two 1214 checkpoints use separate workers. Amazon Ergo requires a separate "
+            "pinned worker and an active listing. "
             "Unexpected measurements fail closed; "
             "there is no plaintext fallback. API prompt/response zero retention "
             "was confirmed for TrustedRouter's account on October 28, 2026. "
@@ -2655,6 +2669,7 @@ GATEWAY_PREPAID_PROVIDER_SLUGS = frozenset(
         "hixtube",
         "muna",
         "negbeta",
+        "onton",
         "lyber",
         "liquid",
         "particle",
