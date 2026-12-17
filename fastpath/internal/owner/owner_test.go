@@ -241,7 +241,7 @@ func newFixture(t *testing.T, allocation int64, overrun func(int64) int64, chang
 	f.log.now = f.clock.Now
 	n := 0
 	var mu sync.Mutex
-	cfg := Config{Epoch: 3, Skew: 2 * time.Second, AnswerWait: time.Second, HoldLife: time.Hour,
+	cfg := Config{Epoch: 3, Skew: 2 * time.Second, AnswerWait: time.Minute, HoldLife: time.Hour,
 		HeartbeatEvery: 30 * time.Second, Overrun: overrun, Clock: f.clock.Now, Enabled: everyWorkspace,
 		NewAuthorization: func(lease string) (string, error) {
 			mu.Lock()

@@ -778,23 +778,20 @@ func heavyFixture(t *testing.T, n, size int) *fixture {
 func TestAHandOffKeepsToItsDeadline(t *testing.T) {
 	seedHolds := func(n, basisSize int) (*fixture, *fakeSpanner) {
 		f, sp := releaseFixture(t)
-		var basis []byte
-		if basisSize > 0 {
-			basis = bytes.Repeat([]byte{'b'}, basisSize)
-		}
 		f.lease.mu.Lock()
 		f.lease.allocation = 1 << 40
-		for i := range n {
-			auth := fmt.Sprintf("gwa-lease-1-%d", i+1)
-			h := &hold{auth: auth, estimate: 1, endOfLife: start.Add(time.Hour), boot: boot}
-			if basisSize > 0 {
-				h.stream, h.heartbeat, h.gatewaySeq, h.hash = true, true, 1, sum(auth)
-				h.usage, h.running, h.deadline, h.snapSeq, h.basis = 1, 1, start.Add(30*time.Second), int64(i+1), basis
-			}
-			f.lease.holds[auth] = h
-		}
-		f.lease.nextSeq = int64(n + 1)
 		f.lease.mu.Unlock()
+		basis := bytes.Repeat([]byte{'b'}, basisSize)
+		for range n {
+			auth := f.admit(t, 1, basisSize > 0)
+			if basisSize == 0 {
+				continue
+			}
+			if _, err := f.lease.Heartbeat(context.Background(), auth, HeartbeatOf{GatewaySeq: 1, Hash: sum(auth),
+				Usage: 1, Running: 1, Basis: basis}); err != nil {
+				t.Fatal(err)
+			}
+		}
 		return f, sp
 	}
 	type seeded struct {
@@ -1684,7 +1681,12 @@ func TestAHandOffLetsGoDuringAFinalDrain(t *testing.T) {
 		select {
 		case err := <-done:
 			t.Fatalf("the hand-off returned before its deadline: %v", err)
+		case <-sp.drainCancelled:
+			t.Fatal("the draining write was cancelled before the hand-off's deadline")
 		default:
+		}
+		if _, ok := f.owner.Lease("lease-1"); !ok {
+			t.Fatal("the lease was let go before the hand-off's deadline")
 		}
 		time.Sleep(time.Millisecond)
 		synctest.Wait()
@@ -1810,7 +1812,10 @@ func TestAHandOffInterruptsARepublish(t *testing.T) {
 	f.lease.mu.Lock()
 	f.lease.allocation = 1 << 40
 	f.lease.mu.Unlock()
-	const holds = 10 * republishBatch
+	const holds = 2560
+	if republishBatch > holds/10 {
+		t.Fatalf("a hand-off waits for %d records at a time to be republished", republishBatch)
+	}
 	for range holds {
 		if _, err := f.lease.Admit(Admission{Estimate: 1, Stream: true, Boot: boot, OpenHeartbeat: true}); err != nil {
 			t.Fatal(err)

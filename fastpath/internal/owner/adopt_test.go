@@ -310,6 +310,40 @@ func TestAReapWaitsForItsFullRecord(t *testing.T) {
 	}
 }
 
+// TestAReapGivesItsFullRecordTheAnswersWait: a full record the topic does not
+// acknowledge is waited for as long as any answer is, no less and no more, and
+// the reap is then not decided.
+func TestAReapGivesItsFullRecordTheAnswersWait(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		f, _, rec := adoptFixture(t)
+		f.owner.cfg.AnswerWait = 700 * time.Millisecond
+		ctx := context.Background()
+		a := f.admit(t, 100, true)
+		if _, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 10, Running: 20,
+			Basis: []byte("terms")}); err != nil {
+			t.Fatal(err)
+		}
+		f.clock.advance(5 * time.Minute)
+		renew(t, f)
+		hold := make(chan struct{})
+		defer close(hold)
+		rec.mu.Lock()
+		rec.hold = hold
+		rec.mu.Unlock()
+		began := time.Now()
+		_ = f.owner.Reap(ctx)
+		if took := time.Since(began); took != 700*time.Millisecond {
+			t.Fatalf("a full record with no acknowledgement was waited for %v, want 700ms", took)
+		}
+		if got, _ := rec.published(); len(got) != 1 {
+			t.Fatalf("the pass published %v", got)
+		}
+		if ts := terminals(t, f); len(ts) != 0 {
+			t.Fatalf("a reap whose full record was not acknowledged: %+v", ts)
+		}
+	})
+}
+
 // TestAHoldWithNoHeartbeatIsNotReaped: it has no snapshot to reap at; a
 // stream that never heartbeated, and a request that never streams, wait
 // for their end of life (TestAHoldWithNoTerminalIsReleasedAtItsEndOfLife).
