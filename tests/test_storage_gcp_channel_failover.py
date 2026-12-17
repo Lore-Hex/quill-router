@@ -280,6 +280,13 @@ def _text(caplog: Any) -> str:
     return "\n".join(printed for _, printed in _logged(caplog))
 
 
+def _assert_nothing_private(caplog: Any) -> None:
+    """Neither in what this thread printed, nor in what a thread that the code started did."""
+    assert "private" not in _text(caplog)
+    assert "ya29." not in caplog.text
+    assert "spanner.private" not in caplog.text
+
+
 def _fail(
     call: Any, times: int = 1, rig: _Rig | None = None, timeout: float = 0.5, gap: float = 0.5
 ) -> None:
@@ -744,7 +751,7 @@ def test_lines_carry_fixed_words_and_numbers_only(rig: _Rig, caplog: Any) -> Non
     ours = _records(caplog)
     assert len(ours) == 1
     assert all(record.exc_info is None and record.stack_info is None for record in ours)
-    assert "private" not in _text(caplog)
+    _assert_nothing_private(caplog)
     assert all(isinstance(arg, str | int) for record in ours for arg in record.args or ())
 
 
@@ -852,7 +859,7 @@ def test_a_failed_replacement_is_built_by_the_next_round(caplog: Any) -> None:
     assert _messages(caplog)[1] == (
         "spanner channel standby unavailable client=primary error_class=RuntimeError"
     )
-    assert "private" not in _text(caplog)
+    _assert_nothing_private(caplog)
 
 
 @pytest.mark.parametrize(
@@ -905,7 +912,7 @@ def test_a_failed_bind_on_the_failover_client_is_retried_on_the_sdks(caplog: Any
     assert _messages(caplog) == [
         "spanner channel failover dropped client=primary error_class=RuntimeError"
     ]
-    assert "private" not in _text(caplog)
+    _assert_nothing_private(caplog)
 
 
 def test_a_failed_bind_without_failover_is_the_callers() -> None:

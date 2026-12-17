@@ -31,8 +31,8 @@ def equal_alone(module: ModuleType, shape: str, nodes: int) -> bool:
         if not (late.stdout or b"").startswith(b"ready\n"):
             raise OSError("the interpreter did not get to the comparison") from late
         raise
-    ready, _, equal = done.stdout.partition(b"\n")
-    if ready != b"ready":
+    ready, line_end, equal = done.stdout.partition(b"\n")
+    if ready + line_end != b"ready\n":
         raise OSError(f"the interpreter ended before the comparison, with {done.returncode}")
     assert done.returncode == 0, "the comparison failed in its interpreter"
     return json.loads(equal)
