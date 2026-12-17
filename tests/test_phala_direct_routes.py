@@ -22,7 +22,7 @@ PRICE = {"prompt": "0.0000002", "completion": "0.0000008"}
 
 
 def test_phala_direct_routes_are_never_confidential() -> None:
-    assert len(PHALA_DIRECT_ROUTES) == 13
+    assert len(PHALA_DIRECT_ROUTES) == 16
     # The gateway verifies only the managed embedding. No chat row was added.
     assert {route for route in _GATEWAY_ROUTES if route[0] == "phala"} == {
         ("phala", "qwen/qwen3-embedding-8b-phala", "qwen/qwen3-embedding-8b"),
@@ -52,7 +52,7 @@ def test_discovery_lists_a_direct_route_under_its_exact_id() -> None:
         *({"id": native, "pricing": PRICE} for native in PHALA_DIRECT_ROUTES.values()),
         # Not in PHALA_DIRECT_ROUTES, or unpriced.
         {"id": "qwen/qwen3.8-27b-next", "pricing": PRICE},
-        {"id": "phala/qwen3.8-27b-uncensored", "pricing": PRICE},
+        {"id": "phala/qwen3.8-32b-uncensored", "pricing": PRICE},
         {"id": "xiaomi/xiaomi-ocr-1"},
     ])
     assert mapping == {native: model for model, native in PHALA_DIRECT_ROUTES.items()}

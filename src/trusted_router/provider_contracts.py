@@ -481,7 +481,7 @@ TINFOIL_QWEN_EMBED_TEXT = "qwen/qwen3-embedding-0.6b-tinfoil"
 PHALA_QWEN_NATIVE = "qwen/qwen3-embedding-8b"
 PHALA_QWEN_EMBED = PHALA_QWEN_NATIVE + "-phala"
 # Phala direct routes: canonical model -> the exact ID Phala's gateway serves on
-# Phala's own GPU machines. Subset of phalaDirectRoutes in quill-cloud-proxy
+# Phala's own GPU machines. Same 16 rows as phalaDirectRoutes in quill-cloud-proxy
 # internal/llm/byok.go, which pins each request to Phala. The gateway does not
 # verify those machines, so these routes keep their existing privacy tier and
 # are never Confidential.
@@ -491,6 +491,9 @@ PHALA_DIRECT_ROUTES: dict[str, str] = {
     "google/gemma-4-31b-it": "google/gemma-4-31b-it",
     "moonshotai/kimi-k3.1-pro": "moonshotai/kimi-k3.1-pro",
     "paddlepaddle/paddleocr-vl-1.6": "paddlepaddle/paddleocr-vl-1.6",
+    "phala/deepseek-v4.1-flash-1017-uncensored": "phala/deepseek-v4.1-flash-1017-uncensored",
+    "phala/gemma-4-26b-a4b-uncensored": "phala/gemma-4-26b-a4b-uncensored",
+    "phala/qwen3.8-27b-uncensored": "phala/qwen3.8-27b-uncensored",
     "phala/qwen4-35b-a3b-uncensored": "phala/qwen4-35b-a3b-uncensored",
     "qwen/qwen-2.5-7b-instruct": "qwen/qwen-2.5-7b-instruct",
     "qwen/qwen3.8-27b": "qwen/qwen3.8-27b",
