@@ -8,7 +8,7 @@ from trusted_router.store_protocol import Store
 from trusted_router.typed_balance import live_credit_summary
 
 
-@pytest.mark.parametrize("signup_amount", [1, 30_000, 150_000, 300_000])
+@pytest.mark.parametrize("signup_amount", [1, 29_999, 30_000])
 def test_social_enrollment_keeps_initial_destination_and_cohort(
     store: Store, unique: str, signup_amount: int,
 ) -> None:
@@ -37,7 +37,7 @@ def test_social_enrollment_keeps_initial_destination_and_cohort(
     assert store.get_social_reward_enrollment(legacy.id) is None
 
 
-@pytest.mark.parametrize("amount", [None, -1, 0, 300_001, 450_000, 600_000])
+@pytest.mark.parametrize("amount", [None, -1, 0, 30_001, 150_000, 300_000])
 def test_social_enrollment_rejects_wrong_signup_amount(
     store: Store, unique: str, amount: int | None,
 ) -> None:
