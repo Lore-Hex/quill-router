@@ -300,7 +300,9 @@
  * quickstart tabs. model-detail.js reveals it. */
 .md-sort {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
   align-items: center;
   gap: 0 18px;
   margin: -6px 0 6px;
@@ -430,13 +432,13 @@
   padding-right: 14px;
 }
 
-.md-col-provider { width: 36%; }
-.md-col-cost { width: 22%; }
+.md-col-provider { width: 33%; }
+.md-col-cost { width: 25%; }
 .md-col-toggle { width: 44px; }
 .md-providers-flat .md-col-provider { width: 49%; }
 
 /* Long tables keep their column names in view, just under the site header. */
-@media (min-width: 761px) {
+@media (min-width: 900px) {
   .md-provider-table--sticky thead th {
     position: sticky;
     top: var(--sticky-header-height, 0);
@@ -451,6 +453,13 @@
 .md-num {
   text-align: right;
   font-variant-numeric: tabular-nums;
+}
+
+/* Prices are set in the mono face. */
+.md-provider > td.md-num,
+.md-total,
+.md-inout {
+  font-family: var(--md-mono);
 }
 
 .md-provider > th,
@@ -472,10 +481,17 @@
   color: var(--md-label);
 }
 
-.md-provider-cheapest > th,
-.md-provider-cheapest > td,
-.md-provider-detail-cheapest > td {
+/* Shading means one thing: the row is open, or under the pointer. It runs
+ * edge to edge across the row and its detail. */
+.md-provider.is-open > *,
+.md-provider.is-open + .md-provider-detail > td {
   background: var(--md-highlight);
+}
+
+@media (hover: hover) and (min-width: 900px) {
+  .md-js .md-provider:hover > * {
+    background: var(--md-highlight);
+  }
 }
 
 /* Without script, and once opened, the detail row carries the line. */
@@ -538,23 +554,38 @@
   padding-left: 44px;
 }
 
+/* Privacy chip: a rectangle in caps, one per row. Colours match the
+ * compare table's chips. */
 .md-badge {
-  border-radius: 999px;
-  font-size: 13px;
-  font-weight: 550;
-  line-height: 1.5;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 0;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  line-height: 1.2;
+  text-transform: uppercase;
+}
+
+.md-badge-trusted {
+  background: var(--md-text);
+  color: var(--md-bg);
 }
 
 .md-badge-confidential {
-  padding: 2px 9px;
-  background: var(--md-accent);
-  color: var(--md-accent-ink);
+  border-color: var(--tr-color-privacy-verified-border);
+  background: var(--tr-color-privacy-verified-bg);
+  color: var(--tr-color-privacy-verified-text);
 }
 
 .md-badge-zdr {
-  padding: 1px 9px;
-  border: 1px solid var(--tr-legacy-4a6a85, #4A6A85);
-  color: var(--md-link);
+  background: var(--tr-color-accent-base);
+  color: var(--tr-color-accent-ink);
+}
+
+.md-open {
+  color: var(--md-label);
+  font-size: 15px;
 }
 
 .md-col-input,
@@ -589,10 +620,6 @@
 
 .md-provider-cheapest .md-bar > span {
   background: var(--md-bar-top);
-}
-
-.md-provider-cheapest .md-bar {
-  background: var(--tr-color-surface-hover);
 }
 
 .md-total {
@@ -634,8 +661,8 @@
 
 .md-provider-details {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 18px 32px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 18px 28px;
   color: var(--md-secondary);
   font-size: 16px;
   line-height: 1.6;
@@ -663,6 +690,16 @@
   margin: 0 0 6px;
   font-size: 16px;
   overflow-wrap: anywhere;
+}
+
+/* Links that leave the site carry an arrow. */
+.md-provider-details a[target="_blank"]::after {
+  content: "\00a0\2197";
+}
+
+/* The table already has this figure as a column; stacked rows do not. */
+.md-detail-total {
+  display: none;
 }
 
 .model-detail-page .md-foot-note {
@@ -991,7 +1028,43 @@
     min-height: 48px;
   }
 
-  /* The table becomes one card per provider. */
+  .md-speed select {
+    flex: 1 1 auto;
+    min-height: 44px;
+    font-size: 16px;
+  }
+
+  .md-faq summary {
+    padding: 14px 0;
+    font-size: 16px;
+  }
+
+  .model-detail-page .md-faq details p {
+    font-size: 15px;
+  }
+
+  .md-closing {
+    align-items: stretch;
+    gap: 14px;
+    margin-bottom: 48px;
+    padding: 28px 22px;
+    border-radius: var(--tr-square, 14px);
+  }
+}
+
+/* Tier disclosures wrap within the provider card at narrow phone widths. */
+.md-tier-prices {
+  display: block;
+  white-space: normal;
+  font-size: 12px;
+  font-weight: 400;
+}
+.md-tier-prices > span { display: block; }
+
+/* Under 900 px the table becomes stacked rows that expand: name and the
+ * toggle on top, then the privacy chip and the prices. Rows, not cards: one
+ * 1.5 px rule between them and nothing around them. */
+@media (max-width: 899px) {
   .md-provider-table,
   .md-provider-table tbody {
     display: block;
@@ -1001,30 +1074,37 @@
     display: none;
   }
 
-  .md-provider {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto auto;
-    grid-template-areas:
-      "name name chev"
-      "cost inout inout"
-      "badges badges badges";
-    align-items: center;
-    gap: 12px 18px;
-    margin-bottom: 8px;
-    padding: 14px;
-    border: 1px solid var(--md-line);
-    border-radius: var(--tr-square, 10px);
+  /* Rules and shading run to the screen edges. */
+  .model-detail-page {
+    --md-gutter: 40px;
   }
 
-  .md-provider-cheapest {
-    border-color: var(--md-highlight);
+  .md-provider-table {
+    width: auto;
+    margin-inline: calc(-1 * var(--md-gutter, 20px));
+    border-top: 1.5px solid var(--md-line);
+  }
+
+  .md-provider {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-areas:
+      "name name chev"
+      "badges inout inout";
+    align-items: center;
+    gap: 10px 16px;
+    padding: 16px var(--md-gutter, 20px);
+    border-bottom: 1.5px solid var(--md-line);
+  }
+
+  .md-provider-table .md-provider.is-open {
+    border-bottom-color: transparent;
     background: var(--md-highlight);
   }
 
   .md-provider > th,
   .md-provider > td,
-  .md-provider-cell,
-  .md-cost-cell {
+  .md-provider-cell {
     display: contents;
   }
 
@@ -1057,15 +1137,18 @@
     border-radius: var(--tr-square, 7px);
   }
 
+  /* Name, privacy and price only. The rest is in the opened row. */
   .md-provider-table .md-provider > .md-col-input,
   .md-provider-table .md-provider > .md-col-cached,
   .md-provider-table .md-provider > .md-col-output,
-  .md-total {
+  .md-provider-table .md-provider > .md-cost-cell {
     display: none;
   }
 
-  .md-cost {
-    grid-area: cost;
+  .md-badges {
+    grid-area: badges;
+    margin-top: 0;
+    padding-left: 0;
   }
 
   .md-inout {
@@ -1074,25 +1157,20 @@
     color: var(--md-text);
     font-size: 15px;
     font-weight: 450;
+    text-align: right;
     white-space: nowrap;
-    font-variant-numeric: tabular-nums;
+  }
+
+  .md-providers-flat .md-provider {
+    grid-template-areas:
+      "name name chev"
+      "badges badges badges"
+      "inout inout inout";
   }
 
   .md-providers-flat .md-inout {
-    grid-column: 1 / -1;
+    text-align: left;
     white-space: normal;
-  }
-
-  .md-badges {
-    grid-area: badges;
-    margin-top: -2px;
-    padding-left: 0;
-  }
-
-  .md-speed select {
-    flex: 1 1 auto;
-    min-height: 44px;
-    font-size: 16px;
   }
 
   .md-timing {
@@ -1100,30 +1178,14 @@
     margin: 0;
   }
 
-  /* An open card: the main row and its detail row read as one card. */
-  .md-provider-table:not(.md-js) .md-provider,
-  .md-provider.is-open {
-    margin-bottom: 0;
-    border-bottom: 0;
-    border-radius: 10px 10px 0 0;
-  }
-
   .md-provider-detail {
     display: block;
-    margin-bottom: 8px;
-    border: 1px solid var(--md-line);
-    border-top: 0;
-    border-radius: 0 0 10px 10px;
+    border-bottom: 1.5px solid var(--md-line);
   }
 
-  .md-provider-detail-cheapest {
-    border-color: var(--md-highlight);
-    background: var(--md-highlight);
-  }
-
-  .md-provider-detail > td {
+  .md-provider-table .md-provider-detail > td {
     display: block;
-    padding: 0 14px 16px;
+    padding: 4px var(--md-gutter, 20px) 18px;
     border: 0;
   }
 
@@ -1131,40 +1193,29 @@
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .md-faq summary {
-    padding: 14px 0;
-    font-size: 16px;
+  .md-detail-total {
+    display: block;
   }
 
-  .model-detail-page .md-faq details p {
-    font-size: 15px;
-  }
-
-  .md-closing {
-    align-items: stretch;
-    gap: 14px;
-    margin-bottom: 48px;
-    padding: 28px 22px;
-    border-radius: var(--tr-square, 14px);
-  }
-}
-
-/* Tier disclosures wrap within the provider card at narrow phone widths. */
-.md-tier-prices {
-  display: block;
-  white-space: normal;
-  font-size: 12px;
-  font-weight: 400;
-}
-.md-tier-prices > span { display: block; }
-
-@media (max-width: 760px) {
   .md-provider:has(.md-tier-prices) {
-    grid-template-areas: "name name chev" "cost inout inout" "badges badges badges" "tiers tiers tiers";
+    grid-template-areas: "name name chev" "badges inout inout" "tiers tiers tiers";
   }
   .md-tier-prices {
     grid-area: tiers;
     min-width: 0;
     overflow-wrap: anywhere;
+  }
+}
+
+@media (max-width: 760px) {
+  .model-detail-page {
+    --md-gutter: 20px;
+  }
+}
+
+/* Tablets: the opened row's four sections sit two by two. */
+@media (min-width: 600px) and (max-width: 1099px) {
+  .md-provider-details {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }

@@ -12,12 +12,14 @@
 <button class="btn primary md-cta{% if extra_class %} {{ extra_class }}{% endif %}" type="button" data-action="open-signin" data-signin-mode="signup"{% if catalog_cta %} data-catalog-cta{% endif %}>Start building</button>
 {%- endmacro %}
 
+{# One privacy chip per row, the strongest level that applies
+   (docs/brand/copy-and-table-conventions.md). #}
 {% macro privacy_badges(row) -%}
 <span class="md-badges">
-  {% if row.trusted %}<span class="md-badge md-badge-confidential" data-privacy="trusted" title="Verified confidential inference from an operator selected by TrustedRouter for physical security and reliability history.">Trusted</span>
-  {% elif row.confidential %}<span class="md-badge md-badge-confidential" data-privacy="confidential" title="Verified provider confidential compute, end-to-end encryption (E2EE), and explicit zero data retention (ZDR).">Verified</span>{% endif %}
-  {% if row.zdr %}<span class="md-badge md-badge-zdr" data-privacy="zdr" title="Zero data retention is a provider retention commitment, separate from confidential compute.">Zero retention</span>
-  {% else %}<span class="md-badge md-dim" data-privacy="open" title="No confirmed zero data retention commitment.">Open</span>{% endif %}
+  {% if row.trusted %}<span class="md-badge md-badge-trusted" data-privacy="trusted" title="Verified confidential inference from an operator selected by TrustedRouter for physical security and reliability history. Includes zero data retention (ZDR).">Trusted</span>
+  {% elif row.confidential %}<span class="md-badge md-badge-confidential" data-privacy="confidential" title="Verified provider confidential compute, end-to-end encryption (E2EE), and explicit zero data retention (ZDR).">Confidential</span>
+  {% elif row.zdr %}<span class="md-badge md-badge-zdr" data-privacy="zdr" title="Zero data retention (ZDR) is a provider retention commitment, separate from confidential compute.">ZDR</span>
+  {% else %}<span class="md-open" data-privacy="open" title="No confirmed zero data retention commitment.">Open</span>{% endif %}
 </span>
 {%- endmacro %}
 
@@ -438,6 +440,7 @@ print(response.choices[0].message.content)
           <div>
             <p class="md-detail-label">Price and speed</p>
             <p>{% if page.token_priced %}Input {{ endpoint.prompt_price }}{% if not model.supports_rerank %} · Cached input {{ endpoint.cached_prompt_price }} · Output {{ endpoint.completion_price }}{% endif %}{% else %}Price {{ row.input }}{% endif %}</p>
+            {% if page.token_priced and not model.supports_rerank %}<p class="md-detail-total">1M in + 1M out: {{ row.total }}</p>{% endif %}
             {% set measured = endpoint.measured %}
             {% if row.timing.ttft_ms %}
             <p>TTFT: {{ '%.2f'|format(row.timing.ttft_ms / 1000) }} s</p>
