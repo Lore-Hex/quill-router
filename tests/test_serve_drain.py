@@ -1103,6 +1103,29 @@ def _is_open(fd: int) -> bool:
     return True
 
 
+class _DeferredThread(threading.Thread):
+    """A thread that the test runs itself, where it likes: alive from its start
+    to its end, as any other, and in the test's list once it is started."""
+
+    def __init__(self, started: list[_DeferredThread], *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._to_run = started
+        self._alive = False
+
+    def start(self) -> None:
+        self._alive = True
+        self._to_run.append(self)
+
+    def is_alive(self) -> bool:
+        return self._alive
+
+    def run(self) -> None:
+        try:
+            super().run()
+        finally:
+            self._alive = False
+
+
 class _FakeProcess:
     """A helper that ends within a second of its pipe's, and is gone only once
     a wait has seen its end. It keeps what was sent to end it, and which of
@@ -2294,24 +2317,15 @@ def test_production_stall_thresholds_and_exit_budget(
     clock = [100.0]
     arms: list[tuple[object, ...]] = []
     bootstrap: list[tuple[Callable[..., Any], tuple[Any, ...]]] = []
-    pulse_calls: list[tuple[Callable[..., Any], tuple[Any, ...]]] = []
+    pulses: list[_DeferredThread] = []
     procs: list[_FakeProcess] = []
     helper_reads: list[int] = []
     helper_argv: list[list[str]] = []
     original_thread = stall_dump.threading.Thread
 
-    class _DeferredThread:
-        def __init__(
-            self, *, target: Callable[..., Any], args: tuple[Any, ...] = (), **kwargs: object,
-        ) -> None:
-            pulse_calls.append((target, args))
-
-        def start(self) -> None:
-            pass
-
     def fake_thread(*args: Any, **kwargs: Any) -> Any:
         if kwargs.get("name") == "loop-stall-pulse":
-            return _DeferredThread(target=kwargs["target"], args=kwargs.get("args", ()))
+            return _DeferredThread(pulses, *args, **kwargs)
         return original_thread(*args, **kwargs)
 
     def fake_popen(argv: list[str], **kwargs: Any) -> _FakeProcess:
@@ -2339,7 +2353,6 @@ def test_production_stall_thresholds_and_exit_budget(
     monkeypatch.setattr(serve.faulthandler, "cancel_dump_traceback_later", lambda: None)
 
     diag: stall_dump.LoopStallDiagnostics | None = None
-    ran_pulse = False
     try:
         server = _stall_server(monkeypatch, budget)
         with _refusing_waits(monkeypatch):
@@ -2354,7 +2367,7 @@ def test_production_stall_thresholds_and_exit_budget(
             start_fn(*start_args)
         assert diag._ready.is_set()
         assert diag._startup_finished.is_set()
-        assert len(pulse_calls) == 1
+        assert len(pulses) == 1
         assert helper_argv == [[
             sys.executable, "-I", str(Path(stall_dump.__file__).resolve()),
             str(os.getpid()), "1.0", "5.0", "15.0",
@@ -2366,10 +2379,8 @@ def test_production_stall_thresholds_and_exit_budget(
 
         stop = _ScriptedStop(on_wait)
         diag._stopped = stop  # type: ignore[assignment]
-        pulse_fn, pulse_args = pulse_calls.pop()
-        ran_pulse = True
         with _refusing_waits(monkeypatch):
-            pulse_fn(*pulse_args)
+            pulses.pop().run()
 
         stop.check()
         assert diag._finished.is_set()
@@ -2386,10 +2397,9 @@ def test_production_stall_thresholds_and_exit_budget(
         if diag is not None and not diag._finished.is_set():
             diag.stop()
             diag._startup_finished.set()  # The pulse waits for it with no limit.
-            if pulse_calls and not ran_pulse:
-                pulse_fn, pulse_args = pulse_calls.pop()
+            if pulses:
                 with _refusing_waits(monkeypatch):
-                    pulse_fn(*pulse_args)
+                    pulses.pop().run()
             elif bootstrap:
                 start_fn, start_args = bootstrap.pop()
                 with _refusing_waits(monkeypatch):
@@ -2484,21 +2494,12 @@ def test_failed_second_sampler_cannot_stop_live_owner(
 ) -> None:
     clock = [100.0]
     procs: list[_FakeProcess] = []
-    captured: list[tuple[Callable[..., Any], tuple[Any, ...]]] = []
+    pulses: list[_DeferredThread] = []
     original_thread = stall_dump.threading.Thread
-
-    class _DeferredThread:
-        def __init__(
-            self, *, target: Callable[..., Any], args: tuple[Any, ...] = (), **kwargs: object,
-        ) -> None:
-            captured.append((target, args))
-
-        def start(self) -> None:
-            pass
 
     def fake_thread(*args: Any, **kwargs: Any) -> Any:
         if kwargs.get("name") == "loop-stall-pulse":
-            return _DeferredThread(target=kwargs["target"], args=kwargs.get("args", ()))
+            return _DeferredThread(pulses, *args, **kwargs)
         return original_thread(*args, **kwargs)
 
     monkeypatch.setattr(stall_dump, "time", SimpleNamespace(monotonic=lambda: clock[0]))
@@ -2535,9 +2536,8 @@ def test_failed_second_sampler_cannot_stop_live_owner(
         if owner._stopped.is_set():
             stop.set()
         owner._stopped = stop  # type: ignore[assignment]
-        target, args = captured.pop()
         with _refusing_waits(monkeypatch):
-            target(*args)
+            pulses.pop().run()
         stop.check()
         assert owner._finished.is_set()
         assert procs[0].waited == 1 and procs[0].ended_by == []
@@ -2549,10 +2549,9 @@ def test_failed_second_sampler_cannot_stop_live_owner(
         for sampler in samplers:
             sampler.stop()
             sampler._startup_finished.set()  # The pulse waits for it with no limit.
-        while captured:
-            target, args = captured.pop()
+        while pulses:
             with _refusing_waits(monkeypatch):
-                target(*args)
+                pulses.pop().run()
         os.close(fd)
 
 
