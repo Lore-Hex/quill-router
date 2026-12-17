@@ -31,6 +31,9 @@ ROOT = Path(__file__).parents[1]
 # slower than on an idle machine (six seconds there). A wait inside a child
 # that has started has 120 s, so that the child reports first.
 GUARD = 300.0
+# For a thread of this process. A test that fails at one waits for a few more
+# as it cleans up, all within pytest's 600 s, which would end the whole run.
+THREAD_GUARD = 100.0
 STALL_BUDGET = 1.0
 
 
@@ -1191,7 +1194,8 @@ def _refusing_waits(
     took for themselves too. Told again at the end, for code that swallows it.
     An event already set is no wait, nor is making a loop, nor the loop's look
     at its descriptors while it has more to run: one that waits for a timer, or
-    for anything else, is refused."""
+    for anything else, is refused. The loop's clock stands still, so no timer
+    is due by the time the loop looks, however long that takes."""
     serving = threading.get_ident()
     waited: list[str] = []
     making = {"DefaultSelector", "epoll", "kqueue"}
@@ -1234,6 +1238,9 @@ def _refusing_waits(
                 patch.setattr(owner, name, refuses)
                 for module, taken in [(m, n) for m, n, value in ours if value is original]:
                     patch.setattr(module, taken, refuses)
+        if here is None:
+            stands_still = time.monotonic()
+            patch.setattr(asyncio.BaseEventLoop, "time", lambda loop: stands_still)
         if diag is not None:
             patch.setattr(diag._stopped, "wait", refusing("the pulse's own wait", diag._stopped.wait))
         yield
@@ -1501,7 +1508,7 @@ def test_pulse_reports_rearm_phase_inside_watchdog_wrapper(
 
         def run_sampler() -> None:
             try:
-                if not rearm_entered.wait(GUARD):
+                if not rearm_entered.wait(THREAD_GUARD):
                     timed_out.append("sampler")
                     return
                 sampler_tids.append(threading.get_ident())
@@ -1514,7 +1521,7 @@ def test_pulse_reports_rearm_phase_inside_watchdog_wrapper(
         def blocked_rearm(*args: object, **kwargs: object) -> None:
             rearm_tids.append(threading.get_ident())
             rearm_entered.set()
-            if not release_rearm.wait(GUARD):
+            if not release_rearm.wait(THREAD_GUARD):
                 timed_out.append("rearm")
 
         monkeypatch.setattr(serve.faulthandler, "dump_traceback_later", blocked_rearm)
@@ -1525,7 +1532,7 @@ def test_pulse_reports_rearm_phase_inside_watchdog_wrapper(
             asyncio.run(server.on_tick(1))
         finally:
             release_rearm.set()
-            sampler.join(timeout=GUARD)
+            sampler.join(timeout=THREAD_GUARD)
         assert not sampler.is_alive()
         assert not timed_out, timed_out
         if errors:
@@ -1578,7 +1585,7 @@ def test_pulse_skips_recovered_or_healthy_loop_and_collapses_overdue(
         assert worker.is_alive()
     finally:
         release.set()
-        worker.join(timeout=GUARD)
+        worker.join(timeout=THREAD_GUARD)
 
     # A loop that ticked just before the pulse woke is not sampled, even when
     # the pulse's sleep outlasted both thresholds.
@@ -2042,7 +2049,7 @@ def test_stall_diagnostic_fd_exhaustion_closes_partial_setup(
     monkeypatch.setattr(os, "dup", exhausted)
     try:
         diagnostics = LoopStallDiagnostics(fd, 30)
-        assert diagnostics._finished.wait(GUARD)
+        assert diagnostics._finished.wait(THREAD_GUARD)
         assert stall_dump.DIAGNOSTIC_FAILURES == failures + 1
         for closed in (read_fd, write_fd):
             _assert_closed(closed)
@@ -2142,7 +2149,7 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
     original_start = threading.Thread.start
 
     def wait_for_release() -> None:
-        if not release.wait(GUARD):
+        if not release.wait(THREAD_GUARD):
             timed_out.append(mode)
 
     def on_wait() -> None:
@@ -2168,7 +2175,13 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
             wait_for_release()
         proc = _FakeProcess(on_wait=on_wait)
         if mode == "reap":
-            monkeypatch.setattr(proc, "poll", lambda: 0 if helper_ended.wait(GUARD) else None)
+            polls = proc.poll
+
+            def poll() -> int | None:
+                polls()
+                return 0 if helper_ended.wait(THREAD_GUARD) else None
+
+            monkeypatch.setattr(proc, "poll", poll)
         procs.append(proc)
         return proc
 
@@ -2215,12 +2228,12 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
         diagnostics = server._stall_diagnostics
         assert diagnostics is not None
         if mode == "reap":
-            assert diagnostics._ready.wait(GUARD)
-            assert diagnostics._startup_finished.wait(GUARD)
+            assert diagnostics._ready.wait(THREAD_GUARD)
+            assert diagnostics._startup_finished.wait(THREAD_GUARD)
             assert diagnostics._fd is not None and not os.get_blocking(diagnostics._fd)
             assert procs
             helper_ended.set()
-        assert entered.wait(GUARD)
+        assert entered.wait(THREAD_GUARD)
         diagnostics.beat()
         serve_until_done(server.shutdown())
         returned_while_blocked = entered.is_set() and not release.is_set()
@@ -2229,9 +2242,9 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
         assert not release.is_set()
         assert diagnostics._stopped.is_set(), "shutdown left a sampler that was not ready yet"
         release.set()
-        assert diagnostics._finished.wait(GUARD)
+        assert diagnostics._finished.wait(THREAD_GUARD)
         if diagnostics._thread is not None and mode == "reap":
-            diagnostics._thread.join(timeout=GUARD)
+            diagnostics._thread.join(timeout=THREAD_GUARD)
         assert not timed_out, f"worker wait guard expired: {timed_out}"
         assert events[:2] == ["arm", "init"], events
         assert "popen" in events[2:], events
@@ -2247,9 +2260,9 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
         helper_ended.set()
         for diagnostics in made:
             diagnostics.stop()
-            diagnostics._finished.wait(GUARD)
+            diagnostics._finished.wait(THREAD_GUARD)
             if diagnostics._thread is not None and mode == "reap":
-                diagnostics._thread.join(timeout=GUARD)
+                diagnostics._thread.join(timeout=THREAD_GUARD)
         for helper_read in helper_reads:
             os.close(helper_read)
         os.close(fd)
@@ -2364,7 +2377,7 @@ def test_production_stall_thresholds_and_exit_budget(
             elif bootstrap:
                 start_fn, start_args = bootstrap.pop()
                 start_fn(*start_args)
-            diag._finished.wait(GUARD)
+            diag._finished.wait(THREAD_GUARD)
         for fd in helper_reads:
             os.close(fd)
         os.close(dump_fd)
@@ -2436,7 +2449,7 @@ def test_sampler_does_not_start_on_a_descriptor_that_blocks(tmp_path: Path) -> N
     assert os.get_blocking(fd)
     diagnostics = stall_dump.LoopStallDiagnostics(fd, 30)
     try:
-        assert diagnostics._finished.wait(GUARD)
+        assert diagnostics._finished.wait(THREAD_GUARD)
         assert not diagnostics._ready.is_set()
         assert diagnostics._process is None
         assert diagnostics._thread is None
@@ -2446,7 +2459,7 @@ def test_sampler_does_not_start_on_a_descriptor_that_blocks(tmp_path: Path) -> N
         # the test: it would keep the process's one sampler claim and write
         # stacks into whatever file next gets this descriptor's number.
         diagnostics.stop()
-        diagnostics._finished.wait(GUARD)
+        diagnostics._finished.wait(THREAD_GUARD)
         os.close(fd)
 
 
@@ -2484,11 +2497,11 @@ def test_failed_second_sampler_cannot_stop_live_owner(
     try:
         owner = stall_dump.LoopStallDiagnostics(fd, 30)
         samplers.append(owner)
-        assert owner._ready.wait(GUARD)
-        assert owner._startup_finished.wait(GUARD)
+        assert owner._ready.wait(THREAD_GUARD)
+        assert owner._startup_finished.wait(THREAD_GUARD)
         other = stall_dump.LoopStallDiagnostics(fd, 30)
         samplers.append(other)
-        assert other._finished.wait(GUARD)
+        assert other._finished.wait(THREAD_GUARD)
         assert not other._ready.is_set()
         assert other._process is None
         assert other._thread is None
@@ -2523,7 +2536,7 @@ def test_failed_second_sampler_cannot_stop_live_owner(
             target, args = captured.pop()
             target(*args)
         for sampler in samplers:
-            sampler._finished.wait(GUARD)
+            sampler._finished.wait(THREAD_GUARD)
         os.close(fd)
 
 
