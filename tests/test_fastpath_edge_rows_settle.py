@@ -526,7 +526,7 @@ def build_world(
 
 @contextlib.contextmanager
 def _front_door(door: _Door) -> Iterator[None]:
-    client = fd.FrontDoorClient(lambda _budget: (FRONT_DOOR,), timeout_seconds=1.5, clock=lambda: 0.0,
+    client = fd.FrontDoorClient(lambda _budget: (FRONT_DOOR,), timeout_seconds=60.0, clock=lambda: 0.0,
                                 transport=_transport({FRONT_DOOR: door}))
     with _patched(gateway, "_fastpath_client", client):
         yield

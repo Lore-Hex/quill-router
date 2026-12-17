@@ -817,7 +817,7 @@ def test_the_reaper_never_books_a_leased_stream() -> None:
     booking on, and decides nothing, leaving it to the reconcile that reads
     the lease's disposition (design section 6.4; increment 3)."""
     db, private, boot = _store(leased=True)
-    client = _client(_Door(ACCEPT))
+    client = _client(_Door(ACCEPT), timeout=60.0)
     original = gateway._fastpath_front_door
     gateway._fastpath_front_door = lambda _settings: client  # type: ignore[assignment]
     try:

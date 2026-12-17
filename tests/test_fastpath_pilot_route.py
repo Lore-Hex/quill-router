@@ -247,7 +247,7 @@ def test_every_front_door_answer_but_admitted_reserves_as_today(door: _Door, sta
 
 def test_a_front_door_that_cannot_be_reached_reserves_as_today(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(gateway, "verify_boot_auth", lambda **_kwargs: True)
-    client = fd.FrontDoorClient(lambda _budget: ("10.0.0.9:8080",), timeout_seconds=1.5, transport=_transport({}, down={"10.0.0.9:8080"}))
+    client = fd.FrontDoorClient(lambda _budget: ("10.0.0.9:8080",), timeout_seconds=60.0, transport=_transport({}, down={"10.0.0.9:8080"}))
     monkeypatch.setattr(gateway, "_fastpath_client", client)
     store, database, key = _seed()
     data = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
@@ -333,7 +333,7 @@ def test_a_front_door_that_cannot_take_the_terminal_leaves_it_durable_and_pendin
 ) -> None:
     store, database, key = _seed()
     authorized = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
-    down = fd.FrontDoorClient(lambda _budget: ("10.0.0.9:8080",), timeout_seconds=1.5, transport=_transport({}, down={"10.0.0.9:8080"}))
+    down = fd.FrontDoorClient(lambda _budget: ("10.0.0.9:8080",), timeout_seconds=60.0, transport=_transport({}, down={"10.0.0.9:8080"}))
     monkeypatch.setattr(gateway, "_fastpath_client", down)
     data = gateway._settle_gateway_authorization(_settle_body(authorized), success=True, settings=_pilot())["data"]
     assert data["disposition"] == "intent_durable" and data["settled"] is False

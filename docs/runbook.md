@@ -1523,7 +1523,8 @@ Outcome cheat-sheet:
 | Outcome | Action |
 | --- | --- |
 | `settled_now` | Recovered charge; info log only. |
-| `already_settled_with_charge` | Benign done; review low-priority flags from log warnings. |
+| `already_settled_with_charge` | Benign done; review low-priority flags from log warnings. A leased settle also ends so, with nothing recovered, when its lease had already been refunded or released, or had settled an earlier delivery at another price: the records follow the lease. |
+| `reaped_snapshot` | Benign done: the hold's lease (or the reaper) had already charged the last heartbeat's snapshot. The warning logs the late actual cost, which is not charged. |
 | `already_settled_legacy` | Benign done; review low-priority flags from log warnings. |
 | `already_released_free` on a settle row | DEAD plus `ALERT settle outbox lost charge`; invariant violation. Investigate. A human may set `status='release_approved'` to let the reaper free the hold only after confirming the charge is genuinely unrecoverable. |
 | `reservation_missing` | Dead plus alert; investigate missing reservation state. |
