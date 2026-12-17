@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"cloud.google.com/go/pubsub/v2"
@@ -38,6 +39,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/owner"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
@@ -46,6 +48,11 @@ import (
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
 )
+
+func endsWithinAMinute(t *testing.T) {
+	guard := time.AfterFunc(time.Minute, func() { panic(t.Name() + " is not over after a minute") })
+	t.Cleanup(func() { guard.Stop() })
+}
 
 // The service's tests run on the Spanner emulator, as the store's do
 // (fastpath/README.md), and on Pub/Sub's test server; without the emulator
@@ -730,31 +737,43 @@ func TestTheClockOffsetIsTheOwners(t *testing.T) {
 // waiting on the parts' context, stops once its own context ends, with no
 // leaving, since its parts never started.
 func TestAStartThatBlocksEndsWithItsContext(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	left := false
-	done := make(chan error, 1)
-	go func() {
-		done <- lifecycle(ctx, func(p *parts) {
-			p.whenLeaving(func() { left = true })
-			<-p.ctx.Done()
-			p.startFailed(ctx, p.ctx.Err())
-		})
-	}()
-	select {
-	case err := <-done:
-		t.Fatalf("the process returned with its start blocked: %v", err)
-	case <-time.After(100 * time.Millisecond):
-	}
-	cancel()
-	select {
-	case err := <-done:
-		if err != nil || left {
-			t.Fatalf("a process stopped as its start blocked: %v, left %v", err, left)
+	bubble.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		left := false
+		done := make(chan error, 1)
+		finished := make(chan struct{})
+		go func() {
+			defer close(finished)
+			done <- lifecycle(ctx, func(p *parts) {
+				p.whenLeaving(func() { left = true })
+				<-p.ctx.Done()
+				p.startFailed(ctx, p.ctx.Err())
+			})
+		}()
+		defer func() { <-finished }()
+		defer cancel()
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("the process returned with its start blocked: %v", err)
+		default:
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the process did not stop")
-	}
+		began := time.Now()
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if err != nil || left {
+				t.Fatalf("a process stopped as its start blocked: %v, left %v", err, left)
+			}
+		default:
+			t.Fatal("the process did not stop")
+		}
+		if took := time.Since(began); took != 0 {
+			t.Fatalf("the process stopped after %v, want 0", took)
+		}
+	})
 }
 
 // TestAProcessLeavesBeforeItsPartsStop: once a process's parts have
@@ -762,6 +781,7 @@ func TestAStartThatBlocksEndsWithItsContext(t *testing.T) {
 // while every part still runs, and then stops them; a part's failure stops
 // them with no leaving, and is what the process returns.
 func TestAProcessLeavesBeforeItsPartsStop(t *testing.T) {
+	endsWithinAMinute(t)
 	var mu sync.Mutex
 	var events []string
 	note := func(e string) {
@@ -770,6 +790,7 @@ func TestAProcessLeavesBeforeItsPartsStop(t *testing.T) {
 		events = append(events, e)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	done := make(chan error, 1)
 	started := make(chan *parts, 1)
 	go func() {
@@ -806,37 +827,56 @@ func TestAProcessLeavesBeforeItsPartsStop(t *testing.T) {
 	// A part that fails once the caller has begun the process's leaving
 	// ends the leaving at once, and is what the process returns: the
 	// leaving it cut short may have left work undone.
-	ctx, cancel = context.WithCancel(context.Background())
-	done = make(chan error, 1)
-	started = make(chan *parts, 1)
-	fail := make(chan struct{})
-	go func() {
-		done <- lifecycle(ctx, func(p *parts) {
-			p.run("part", func(ctx context.Context) error {
-				select {
-				case <-fail:
-					return failed
-				case <-ctx.Done():
-					return nil
-				}
+	bubble.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		finished := make(chan struct{})
+		fail := make(chan struct{})
+		leaving := false
+		go func() {
+			defer close(finished)
+			done <- lifecycle(ctx, func(p *parts) {
+				p.run("part", func(ctx context.Context) error {
+					select {
+					case <-fail:
+						return failed
+					case <-ctx.Done():
+						return nil
+					}
+				})
+				p.whenLeaving(func() {
+					leaving = true
+					<-p.ctx.Done() // the leaving, ended by the failure
+				})
 			})
-			p.whenLeaving(func() {
-				close(fail)
-				<-p.ctx.Done() // the leaving, ended by the failure
-			})
-			started <- p
-		})
-	}()
-	<-(<-started).armed
-	cancel()
-	select {
-	case err := <-done:
-		if !errors.Is(err, failed) {
-			t.Fatalf("a part that failed as its process left: %v", err)
+		}()
+		defer func() { <-finished }()
+		failNow := sync.OnceFunc(func() { close(fail) })
+		defer failNow()
+		defer cancel()
+		synctest.Wait()
+		cancel()
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("the process returned as it left: %v", err)
+		default:
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the leaving did not end at the part's failure")
-	}
+		if !leaving {
+			t.Fatal("the process did not begin to leave")
+		}
+		failNow()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if !errors.Is(err, failed) {
+				t.Fatalf("a part that failed as its process left: %v", err)
+			}
+		default:
+			t.Fatal("the leaving did not end at the part's failure")
+		}
+	})
 }
 
 // TestEveryPartAgreesOnTheStoresTimes: the owner, the front door, the
@@ -1987,36 +2027,65 @@ func TestAnAlertIsALineOfJSON(t *testing.T) {
 // FailStop though another part is wedged in a call that does not heed its
 // context, so that systemd starts the unit again.
 func TestAFailedProcessExitsThoughAPartIsWedged(t *testing.T) {
-	wedge := make(chan struct{})
-	defer close(wedge)
-	exited := make(chan int, 2)
-	done := make(chan error, 1)
-	go func() {
-		done <- lifecycle(context.Background(), func(p *parts) {
-			p.exit, p.failStop = func(code int) { exited <- code }, 100*time.Millisecond
-			p.run("pending work", func(context.Context) error {
-				<-wedge // as a call that does not heed its context
-				return nil
+	bubble.Test(t, func(t *testing.T) {
+		wedge := make(chan struct{})
+		openWedge := sync.OnceFunc(func() { close(wedge) })
+		exited := make(chan int, 2)
+		done := make(chan error, 1)
+		finished := make(chan struct{})
+		began := time.Now()
+		go func() {
+			defer close(finished)
+			done <- lifecycle(context.Background(), func(p *parts) {
+				p.exit, p.failStop = func(code int) { exited <- code }, 100*time.Millisecond
+				p.run("pending work", func(context.Context) error {
+					<-wedge // as a call that does not heed its context
+					return nil
+				})
+				p.run("auditor", func(context.Context) error { return auditor.ErrCommitStalled })
 			})
-			p.run("auditor", func(context.Context) error { return auditor.ErrCommitStalled })
-		})
-	}()
-	select {
-	case code := <-exited:
-		if code != 1 {
-			t.Fatalf("exited with %d", code)
+		}()
+		defer func() { <-finished }()
+		defer openWedge()
+		time.Sleep(100*time.Millisecond - 1)
+		synctest.Wait()
+		select {
+		case code := <-exited:
+			t.Fatalf("exited early with %d after %v, want 100ms", code, time.Since(began))
+		default:
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the failed process did not exit")
-	}
-	select {
-	case err := <-done:
-		t.Fatalf("the parts stopped though one is wedged: %v", err)
-	case <-time.After(200 * time.Millisecond):
-	}
-	if FailStop != 30*time.Second {
-		t.Fatalf("FailStop is %v", FailStop)
-	}
+		time.Sleep(1)
+		synctest.Wait()
+		select {
+		case code := <-exited:
+			if code != 1 || time.Since(began) != 100*time.Millisecond {
+				t.Fatalf("exited with %d after %v, want 1 after 100ms", code, time.Since(began))
+			}
+		default:
+			t.Fatal("the failed process did not exit")
+		}
+		time.Sleep(200 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("the parts stopped though one is wedged: %v", err)
+		default:
+		}
+		beganDone := time.Now()
+		openWedge()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("the parts did not stop after wedge released")
+		}
+		if took := time.Since(beganDone); took != 0 {
+			t.Fatalf("the parts stopped %v after wedge released, want 0", took)
+		}
+		if FailStop != 30*time.Second {
+			t.Fatalf("FailStop is %v", FailStop)
+		}
+	})
 }
 
 // TestWriteAlertNewKindsAndServiceFilterPredicates checks the real emitted
@@ -2070,36 +2139,58 @@ func TestWriteAlertNewKindsAndServiceFilterPredicates(t *testing.T) {
 	saved := log.Writer()
 	log.SetOutput(logBuf)
 	t.Cleanup(func() { log.SetOutput(saved) })
-	wedge := make(chan struct{})
-	exited := make(chan int, 2)
-	done := make(chan error, 1)
-	go func() {
-		done <- lifecycle(context.Background(), func(p *parts) {
-			p.exit, p.failStop = func(code int) { exited <- code }, 50*time.Millisecond
-			p.run("pending work", func(context.Context) error {
-				<-wedge
-				return nil
+	bubble.Test(t, func(t *testing.T) {
+		wedge := make(chan struct{})
+		openWedge := sync.OnceFunc(func() { close(wedge) })
+		exited := make(chan int, 2)
+		done := make(chan error, 1)
+		finished := make(chan struct{})
+		began := time.Now()
+		go func() {
+			defer close(finished)
+			done <- lifecycle(context.Background(), func(p *parts) {
+				p.exit, p.failStop = func(code int) { exited <- code }, 50*time.Millisecond
+				p.run("pending work", func(context.Context) error {
+					<-wedge
+					return nil
+				})
+				p.run("auditor", func(context.Context) error { return auditor.ErrCommitStalled })
 			})
-			p.run("auditor", func(context.Context) error { return auditor.ErrCommitStalled })
-		})
-	}()
-	select {
-	case code := <-exited:
-		if code != 1 {
-			t.Fatalf("exit code = %d, want 1", code)
+		}()
+		defer func() { <-finished }()
+		defer openWedge()
+		time.Sleep(50*time.Millisecond - 1)
+		synctest.Wait()
+		select {
+		case code := <-exited:
+			t.Fatalf("failStop fired early with %d after %v, want 50ms", code, time.Since(began))
+		default:
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("failStop timer did not call exit")
-	}
-	if !strings.Contains(logBuf.String(), "service: the process had not stopped") {
-		t.Fatalf("failStop log missing predicate: %q", logBuf.String())
-	}
-	close(wedge)
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("lifecycle did not exit after wedge released")
-	}
+		time.Sleep(1)
+		synctest.Wait()
+		select {
+		case code := <-exited:
+			if code != 1 || time.Since(began) != 50*time.Millisecond {
+				t.Fatalf("exit code = %d after %v, want 1 after 50ms", code, time.Since(began))
+			}
+		default:
+			t.Fatal("failStop timer did not call exit")
+		}
+		if !strings.Contains(logBuf.String(), "service: the process had not stopped") {
+			t.Fatalf("failStop log missing predicate: %q", logBuf.String())
+		}
+		beganDone := time.Now()
+		openWedge()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("lifecycle did not exit after wedge released")
+		}
+		if took := time.Since(beganDone); took != 0 {
+			t.Fatalf("lifecycle exited %v after wedge released, want 0", took)
+		}
+	})
 }
 
 type txIDKey struct {
@@ -2126,6 +2217,7 @@ type auditorTxTracker struct {
 	mu      sync.Mutex
 	txs     map[txIDKey]*capturedTx
 	changed chan struct{}
+	onWait  func()
 }
 
 func newAuditorTxTracker() *auditorTxTracker {
@@ -2402,7 +2494,11 @@ func (tr *auditorTxTracker) waitForManifest(ctx context.Context, ref store.Lease
 			}
 		}
 		ch := tr.changed
+		onWait := tr.onWait
 		tr.mu.Unlock()
+		if onWait != nil {
+			onWait()
+		}
 		select {
 		case <-ch:
 		case <-ctx.Done():
@@ -2876,6 +2972,7 @@ func btoi(b bool) int {
 func TestAuditorTxTrackerOffline(t *testing.T) {
 	for _, dropChunks := range []bool{false, true} {
 		t.Run(fmt.Sprintf("dropChunks_%v", dropChunks), func(t *testing.T) {
+			endsWithinAMinute(t)
 			ref := store.LeaseRef{Workspace: "ws-track", LeaseID: "L-track"}
 			tr := newAuditorTxTracker()
 			fake, s := newFakeCommitStore(t, ref, 4_000,
@@ -2884,9 +2981,11 @@ func TestAuditorTxTrackerOffline(t *testing.T) {
 			)
 			commitTS := time.Date(2026, 12, 16, 1, 5, 30, 0, time.UTC)
 			var commitCalls atomic.Int32
-			retrySeen := make(chan struct{})
+			finalEntered := make(chan struct{})
 			releaseFinal := make(chan struct{})
-			var retryOnce sync.Once
+			openFinal := sync.OnceFunc(func() { close(releaseFinal) })
+			defer openFinal()
+			var finalOnce sync.Once
 			fake.Configure(func(h *storetest.FakeHandlers) {
 				h.Commit = func(_ context.Context, req *sppb.CommitRequest) (*sppb.CommitResponse, error) {
 					n := commitCalls.Add(1)
@@ -2897,13 +2996,13 @@ func TestAuditorTxTrackerOffline(t *testing.T) {
 					case 2:
 						// Intermediate MultiplexedSessionRetry carries no final timestamp and
 						// must not satisfy waitForManifest.
-						retryOnce.Do(func() { close(retrySeen) })
 						return &sppb.CommitResponse{
 							MultiplexedSessionRetry: &sppb.CommitResponse_PrecommitToken{
 								PrecommitToken: &sppb.MultiplexedSessionPrecommitToken{PrecommitToken: []byte("tok")},
 							},
 						}, nil
 					default:
+						finalOnce.Do(func() { close(finalEntered) })
 						<-releaseFinal
 						return &sppb.CommitResponse{
 							CommitTimestamp: timestamppb.New(commitTS),
@@ -2954,33 +3053,54 @@ func TestAuditorTxTrackerOffline(t *testing.T) {
 			// Second call gets MultiplexedSessionRetry (call 2), then blocks until released (call 3).
 			var gotStat store.CommitStat
 			commitErr := make(chan error, 1)
+			commitFinished := make(chan struct{})
 			go func() {
+				defer close(commitFinished)
 				ctx := store.WithCommitStatSink(context.Background(), func(st store.CommitStat) { gotStat = st })
 				_, _, err := s.Commit(ctx, []store.CommitRequest{req})
 				commitErr <- err
 			}()
+			defer func() {
+				openFinal()
+				<-commitFinished
+			}()
+			// Wait until call 3 starts so the client and tr.unary have already
+			// processed call 2's intermediate MultiplexedSessionRetry response.
 			select {
-			case <-retrySeen:
-			case <-time.After(5 * time.Second):
-				t.Fatal("intermediate retry not seen")
+			case <-finalEntered:
+			case <-time.After(time.Minute):
+				t.Fatal("retry commit call 3 did not start")
 			}
-			shortCtx, cancelShort := context.WithTimeout(context.Background(), 60*time.Millisecond)
-			if _, err := tr.waitForManifest(shortCtx, ref, listedSeq); !errors.Is(err, context.DeadlineExceeded) {
-				cancelShort()
+			canceledCtx, cancelNow := context.WithCancel(context.Background())
+			cancelNow()
+			if _, err := tr.waitForManifest(canceledCtx, ref, listedSeq); !errors.Is(err, context.Canceled) {
 				t.Fatalf("waitForManifest satisfied by intermediate retry: %v", err)
 			}
-			cancelShort()
 
+			waiting := make(chan struct{})
+			tr.mu.Lock()
+			tr.onWait = sync.OnceFunc(func() { close(waiting) })
+			tr.mu.Unlock()
 			waitDone := make(chan capturedTx, 1)
 			waitErr := make(chan error, 1)
 			go func() {
-				wctx, cancelW := context.WithTimeout(context.Background(), 5*time.Second)
+				wctx, cancelW := context.WithTimeout(context.Background(), time.Minute)
 				defer cancelW()
 				tx, err := tr.waitForManifest(wctx, ref, listedSeq)
 				waitErr <- err
 				waitDone <- tx
 			}()
-			close(releaseFinal)
+			select {
+			case <-waiting:
+			case <-time.After(time.Minute):
+				t.Fatal("waitForManifest did not begin waiting")
+			}
+			select {
+			case err := <-waitErr:
+				t.Fatalf("waitForManifest returned before final commit: %v", err)
+			default:
+			}
+			openFinal()
 			if err := <-commitErr; err != nil {
 				t.Fatalf("second commit failed: %v", err)
 			}
@@ -2990,7 +3110,7 @@ func TestAuditorTxTrackerOffline(t *testing.T) {
 			tx := <-waitDone
 
 			// Calling waitForManifest after the final response returns immediately.
-			afterCtx, cancelAfter := context.WithTimeout(context.Background(), time.Second)
+			afterCtx, cancelAfter := context.WithTimeout(context.Background(), time.Minute)
 			defer cancelAfter()
 			if _, err := tr.waitForManifest(afterCtx, ref, listedSeq); err != nil {
 				t.Fatalf("post-commit waitForManifest failed: %v", err)
@@ -3174,11 +3294,24 @@ func TestPartsAuditorEmitsTallyLineOnShutdownOffline(t *testing.T) {
 	cfg.Pending.Every = time.Hour
 
 	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- Run(runCtx, cfg, Clients{Spanner: spClient, PubSub: psClient}) }()
+	doneFinished := make(chan struct{})
+	go func() {
+		defer close(doneFinished)
+		done <- Run(runCtx, cfg, Clients{Spanner: spClient, PubSub: psClient})
+	}()
+	defer func() {
+		cancel()
+		select {
+		case <-doneFinished:
+		case <-time.After(time.Minute):
+			t.Error("Run did not return")
+		}
+	}()
 	select {
 	case <-pulled:
-	case <-time.After(5 * time.Second):
+	case <-time.After(time.Minute):
 		cancel()
 		t.Fatal("auditor subscription did not start StreamingPull")
 	}
@@ -3188,7 +3321,7 @@ func TestPartsAuditorEmitsTallyLineOnShutdownOffline(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Run returned %v", err)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("Run did not shut down")
 	}
 	raw, parsed, err := extractAuditorTallyLines(logBuf.String())
