@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import http.client
+import json
 import logging
 import math
 import os
@@ -1081,7 +1082,7 @@ class _FakeProcess:
     ) -> None:
         self._polls = list(polls) if polls is not None else []
         self._on_wait = on_wait
-        self._killed = False
+        self.killed = False
         self.returncode: int | None = None
         self.polled = self.waited = 0
 
@@ -1099,11 +1100,11 @@ class _FakeProcess:
         if self.returncode is None:
             if timeout is not None and timeout < 1.0:
                 raise subprocess.TimeoutExpired("helper", timeout)
-            self.returncode = -signal.SIGKILL if self._killed else 0
+            self.returncode = -signal.SIGKILL if self.killed else 0
         return self.returncode
 
     def kill(self) -> None:
-        self._killed = True
+        self.killed = True
 
 
 class _ScriptedStop:
@@ -1150,9 +1151,17 @@ def _refusing_waits(
     """In here, a wait of this thread's fails at once, or of the thread and at
     the times `here` says: for a descriptor, as the helper's pipe is, for
     another thread, or for time to pass. Told again at the end, for code that
-    swallows it. An event already set is no wait, nor is making a loop."""
+    swallows it. An event already set is no wait, nor is making a loop, nor the
+    loop's own look at its descriptors."""
     serving = threading.get_ident()
     waited: list[str] = []
+    making = {"DefaultSelector", "epoll", "kqueue"}
+    loops_look = asyncio.BaseEventLoop._run_once.__code__  # type: ignore[attr-defined]
+    selectors_here = [
+        getattr(selectors, name) for name in (
+            "SelectSelector", "PollSelector", "EpollSelector", "DevpollSelector", "KqueueSelector",
+        ) if hasattr(selectors, name)
+    ]
 
     def refusing(name: str, original: Callable[..., Any]) -> Callable[..., Any]:
         def wait(*args: Any, **kwargs: Any) -> Any:
@@ -1160,7 +1169,9 @@ def _refusing_waits(
                 return original(*args, **kwargs)
             if args and isinstance(args[0], threading.Event) and args[0].is_set():
                 return original(*args, **kwargs)
-            if name == "DefaultSelector" and here is None and asyncio._get_running_loop() is None:
+            if name in making and here is None and asyncio._get_running_loop() is None:
+                return original(*args, **kwargs)
+            if name == "select" and sys._getframe(1).f_code is loops_look:
                 return original(*args, **kwargs)
             waited.append(name)
             raise AssertionError(f"waited: {name}")
@@ -1171,8 +1182,10 @@ def _refusing_waits(
         for owner, name in (
             (select, "select"), (select, "poll"), (selectors, "DefaultSelector"), (time, "sleep"),
             (threading.Event, "wait"), (threading.Condition, "wait"), (threading.Thread, "join"),
+            (select, "epoll"), (select, "kqueue"), *((owner, "select") for owner in selectors_here),
         ):
-            patch.setattr(owner, name, refusing(name, getattr(owner, name)))
+            if hasattr(owner, name):
+                patch.setattr(owner, name, refusing(name, getattr(owner, name)))
         if diag is not None:
             patch.setattr(diag._stopped, "wait", refusing("the pulse's own wait", diag._stopped.wait))
         yield
@@ -2071,13 +2084,8 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
     workers: list[int] = []
     events: list[str] = []
     timed_out: list[str] = []
-    waited: list[str] = []
     procs: list[_FakeProcess] = []
-    serving = False
     original_start = threading.Thread.start
-    original_event_wait = threading.Event.wait
-    original_cond_wait = threading.Condition.wait
-    original_join = threading.Thread.join
 
     def wait_for_release() -> None:
         if not release.wait(GUARD):
@@ -2106,33 +2114,13 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
             raise RuntimeError("pulse startup failure")
         original_start(self)
 
-    def record_wait(label: str) -> None:
-        # Every wait of the serving thread's, in its first tick and its
-        # shutdown: with a limit or without, the other requests wait too.
-        if serving and threading.get_ident() == loop_tid:
-            waited.append(label)
-            release.set()
-            raise AssertionError(f"the serving thread waits: {label}")
-
     def serve_until_done(work: Coroutine[Any, Any, Any]) -> None:
-        nonlocal serving
-        serving = True
-        try:
-            asyncio.run(work)
-        finally:
-            serving = False
-
-    def tracked_event_wait(self: threading.Event, timeout: float | None = None) -> bool:
-        record_wait("Event.wait")
-        return original_event_wait(self, timeout)
-
-    def tracked_cond_wait(self: threading.Condition, timeout: float | None = None) -> bool:
-        record_wait("Condition.wait")
-        return original_cond_wait(self, timeout)
-
-    def tracked_join(self: threading.Thread, timeout: float | None = None) -> None:
-        record_wait("Thread.join")
-        original_join(self, timeout)
+        """Every wait of the serving thread's fails, in its first tick and its
+        shutdown: with a limit or without, the other requests wait too."""
+        with asyncio.Runner() as runner:
+            runner.get_loop()
+            with _refusing_waits(monkeypatch):
+                runner.run(work)
 
     original_diag = serve.LoopStallDiagnostics
 
@@ -2148,9 +2136,6 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
     monkeypatch.setattr(serve, "LoopStallDiagnostics", tracked_diag)
     monkeypatch.setattr(stall_dump.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(threading.Thread, "start", fake_start)
-    monkeypatch.setattr(threading.Event, "wait", tracked_event_wait)
-    monkeypatch.setattr(threading.Condition, "wait", tracked_cond_wait)
-    monkeypatch.setattr(threading.Thread, "join", tracked_join)
     monkeypatch.setattr(
         serve.faulthandler, "dump_traceback_later", lambda *a, **kw: events.append("arm"),
     )
@@ -2165,7 +2150,6 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
     try:
         serve_until_done(server.on_tick(0))
         diagnostics = server._stall_diagnostics
-        assert not waited, f"the first tick waited: {waited}"
         assert diagnostics is not None
         if mode == "reap":
             assert diagnostics._ready.wait(GUARD)
@@ -2177,7 +2161,6 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
         diagnostics.beat()
         serve_until_done(server.shutdown())
         returned_while_blocked = entered.is_set() and not release.is_set()
-        assert not waited, f"shutdown waited while the worker was held: {waited}"
         assert not timed_out, f"worker wait guard expired: {timed_out}"
         assert returned_while_blocked, (entered.is_set(), release.is_set())
         assert not release.is_set()
@@ -2303,6 +2286,7 @@ def test_production_stall_thresholds_and_exit_budget(
     finally:
         if diag is not None and not diag._finished.is_set():
             diag.stop()
+            diag._startup_finished.set()  # The pulse waits for it with no limit.
             if pulse_calls and not ran_pulse:
                 pulse_fn, pulse_args = pulse_calls.pop()
                 pulse_fn(*pulse_args)
@@ -2438,7 +2422,7 @@ def test_failed_second_sampler_cannot_stop_live_owner(
         assert other._process is None
         assert other._thread is None
         assert stall_dump.DIAGNOSTIC_FAILURES == failures + 1
-        assert len(procs) == 1 and procs[0].poll() is None
+        assert len(procs) == 1 and procs[0].poll() is None and not procs[0].killed
         assert stall_dump._owner is owner
         assert not owner._stopped.is_set()
         assert not owner._finished.is_set()
@@ -2455,13 +2439,14 @@ def test_failed_second_sampler_cannot_stop_live_owner(
         target(*args)
         stop.check()
         assert owner._finished.is_set()
-        assert procs[0].waited == 1
+        assert procs[0].waited == 1 and not procs[0].killed
         logs = dump.read_text()
         assert "serve.loop_stall_sample threshold_seconds=5 " in logs, logs
         assert "Current thread" in logs
     finally:
         for sampler in samplers:
             sampler.stop()
+            sampler._startup_finished.set()  # The pulse waits for it with no limit.
         while captured:
             target, args = captured.pop()
             target(*args)
@@ -2740,6 +2725,7 @@ def test_served_app_initializes_sentry_worker_and_access_log(tmp_path: Path) -> 
                 response = connection.getresponse()
                 body = response.read()
                 assert response.status == 200, (response.status, body, reader.text())
+                assert isinstance(json.loads(body), dict), body
             finally:
                 connection.close()
             reader.read_any("LIVENESS_ENVELOPE", process)
