@@ -3,8 +3,9 @@
 // the request's heartbeats, settle and refund to the owner and lease its
 // envelope names. A terminal the owner does not take, because it cannot be
 // reached or answers past its cutoff, goes to the lease's drain log and is
-// answered recorded; a heartbeat it does not take gets retry, which stops
-// the stream. Local is the owner's part of each request, on its node.
+// answered recorded, or settled when the authorization already had a row and
+// its disposition is decided; a heartbeat it does not take gets retry, which
+// stops the stream. Local is the owner's part of each request, on its node.
 package frontdoor
 
 import (
@@ -24,9 +25,9 @@ import (
 )
 
 // Store is what a front door writes and reads in Spanner: the drain log's
-// appends, an authorization's disposition when an append is refused, and
-// the revocation of a lease whose owner no one reaches. *store.Store is
-// one.
+// appends, an authorization's disposition when an append is refused or a row
+// is already there, and the revocation of a lease whose owner no one reaches.
+// *store.Store is one.
 type Store interface {
 	Append(ctx context.Context, t store.DrainTerminal) (store.AppendResult, error)
 	Disposition(ctx context.Context, authorization string) (store.Disposition, error)
@@ -107,8 +108,8 @@ type Config struct {
 	// context.
 	AnswerWithin time.Duration
 	// AppendWithin is the end of AnswerWithin a terminal keeps for its
-	// drain log append and a refused append's disposition read: the calls
-	// to the owner and the peer end before it.
+	// drain log append and any disposition read: the calls to the owner and
+	// the peer end before it.
 	AppendWithin time.Duration
 
 	// Self is this node's address, Peers the other nodes' front doors: a
@@ -467,8 +468,9 @@ type DispositionAnswer struct {
 }
 
 // Disposition reads an authorization's disposition, the read a refused
-// append answers from (store.Disposition), for the control plane's reaper
-// of a leased stream (docs/design/fast-admission-streams.md section 6.4). It
+// append, or an append after a prior row, answers from (store.Disposition),
+// for the control plane's reaper of a leased stream (docs/design/
+// fast-admission-streams.md section 6.4). It
 // writes nothing and asks no owner: a winner the owner decided and the
 // auditor has not stored yet reads as pending, which the caller never takes
 // for a refund.
@@ -636,9 +638,12 @@ func (f *FrontDoor) terminal(ctx, answer, hops context.Context, env Envelope, re
 
 // appendTerminal appends a terminal to its lease's drain log, with the
 // hold's estimate its envelope carries, so a charge above it raises the
-// lease's allocation in the same transaction (§4.2). The terminal is then
-// Recorded: the lease's order decides it. A closed lease refuses the
-// append, and the authorization's disposition answers.
+// lease's allocation in the same transaction for the authorization's first
+// row (§4.2). A first append answers Recorded without reading the
+// disposition. A closed lease refuses the append, and the disposition
+// answers. After an accepted append with a prior row, the disposition
+// answers Settled once decided; while pending or if the read fails, the
+// answer stays Recorded.
 func (f *FrontDoor) appendTerminal(ctx context.Context, env Envelope, req OwnerTerminal, recordID string,
 	money []byte, cause string) TerminalAnswer {
 	got, err := f.cfg.Store.Append(ctx, store.DrainTerminal{Ref: store.LeaseRef{Workspace: env.Workspace,
@@ -648,19 +653,21 @@ func (f *FrontDoor) appendTerminal(ctx context.Context, env Envelope, req OwnerT
 	case err != nil:
 		f.tally.failed(failedAppend)
 		return TerminalAnswer{Status: Failed}
-	case got.Refused != "":
+	case got.Refused != "" || got.HadRow:
 		d, err := f.cfg.Store.Disposition(ctx, env.Auth)
-		if err != nil {
-			f.tally.failed(failedDisposition)
-			return TerminalAnswer{Status: Failed}
+		if err == nil && (got.Refused != "" || (d.Outcome != "" && d.Outcome != string(Pending))) {
+			ans := TerminalAnswer{Status: Settled, Outcome: d.Outcome, Cost: d.Cost.Int64, CostKnown: d.Cost.Valid}
+			ans.SnapshotSeq, ans.Snapshot = f.reapSnapshot(d)
+			if ans.Validate() == nil {
+				return ans
+			}
 		}
-		ans := TerminalAnswer{Status: Settled, Outcome: d.Outcome, Cost: d.Cost.Int64, CostKnown: d.Cost.Valid}
-		ans.SnapshotSeq, ans.Snapshot = f.reapSnapshot(d)
-		if ans.Validate() != nil {
-			f.tally.failed(failedDisposition)
-			return TerminalAnswer{Status: Failed}
+		if got.Refused == "" {
+			// Leave an accepted append's failed disposition out of Failures, which counts only Failed answers.
+			return TerminalAnswer{Status: Recorded}
 		}
-		return ans
+		f.tally.failed(failedDisposition)
+		return TerminalAnswer{Status: Failed}
 	}
 	return TerminalAnswer{Status: Recorded}
 }

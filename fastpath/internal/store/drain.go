@@ -35,19 +35,25 @@ type AppendResult struct {
 	Raise    int64
 	CommitTS time.Time
 	Refused  Refusal
+	// HadRow reports whether the authorization had a row in this lease's
+	// drain log before this append.
+	HadRow bool
 }
 
 // Append appends a terminal to a lease's drain log in its own transaction,
-// conditional on the lease not being closed (§4.5). A charge above the
-// hold's estimate raises the lease's allocation, its first donor's and that
-// shard's reservation by the difference, in the same transaction as the row
-// and under the same condition (§4.2), so no raise exists without its row
-// and none lands on a closed lease. The row is written last, with its
-// commit timestamp, and read in the order of that timestamp, then record ID.
-// An append retried with its record ID finds its row and writes nothing;
-// retried once the lease is closed, it is refused like a first append, so
-// the authorization's disposition answers it (its row was decided with the
-// lease's order).
+// conditional on the lease not being closed (§4.5). For an authorization's
+// first row in the lease, a charge above the hold's estimate raises the
+// lease's allocation, its first donor's and that shard's reservation by the
+// difference, in the same transaction as the row and under the same condition
+// (§4.2), so no raise exists without its row and none lands on a closed
+// lease. A later row raises nothing (door_raise is 0): the first row in the
+// log's order wins over any later one, and the transaction reads the range
+// that would hold an earlier one, so two appends at once are ordered by their
+// commits. The row is written last, with its commit timestamp, and read in
+// the order of that timestamp, then record ID. An append retried with its
+// record ID finds its row and writes nothing; retried once the lease is
+// closed, it is refused like a first append, so the authorization's
+// disposition answers it (its row was decided with the lease's order).
 func (s *Store) Append(ctx context.Context, t DrainTerminal) (AppendResult, error) {
 	if t.AuthorizationID == "" || t.RecordID == "" || t.Cause == "" || (t.Kind != "settle" && t.Kind != "refund") ||
 		t.Charge < 0 || t.Estimate < 0 || len(t.Money) == 0 {
@@ -57,38 +63,42 @@ func (s *Store) Append(ctx context.Context, t DrainTerminal) (AppendResult, erro
 	var out AppendResult
 	resp, err := s.client.ReadWriteTransactionWithOptions(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 		out = AppendResult{}
-		row, err := txn.ReadRowWithOptions(ctx, "tr_lease_drain",
-			spanner.Key{t.Ref.Workspace, t.Ref.LeaseID, t.AuthorizationID, t.RecordID},
-			[]string{"kind", "charge", "estimate", "record_digest", "door_raise", "commit_ts"},
-			&spanner.ReadOptions{RequestTag: tag("append")})
-		switch {
-		case err == nil:
-			var kind string
-			var charge, estimate int64
+		found := false
+		err := txn.ReadWithOptions(ctx, "tr_lease_drain",
+			spanner.Key{t.Ref.Workspace, t.Ref.LeaseID, t.AuthorizationID}.AsPrefix(),
+			[]string{"record_id", "kind", "charge", "estimate", "record_digest", "door_raise", "commit_ts"},
+			&spanner.ReadOptions{RequestTag: tag("append")}).Do(func(row *spanner.Row) error {
+			var id, kind string
+			var charge, estimate, raise int64
 			var digest []byte
-			if err := row.Columns(&kind, &charge, &estimate, &digest, &out.Raise, &out.CommitTS); err != nil {
+			var commitTS time.Time
+			if err := row.Columns(&id, &kind, &charge, &estimate, &digest, &raise, &commitTS); err != nil {
 				return err
+			}
+			out.HadRow = true
+			if id != t.RecordID {
+				return nil
 			}
 			if kind != t.Kind || charge != t.Charge || estimate != t.Estimate || !bytes.Equal(digest, t.Digest) {
 				return fmt.Errorf("store: record %s is another terminal's", t.RecordID)
 			}
-			closed, err := leaseClosed(ctx, txn, t.Ref)
+			found, out.Raise, out.CommitTS = true, raise, commitTS
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		closed, err := leaseClosed(ctx, txn, t.Ref)
+		if err != nil || closed {
 			if closed {
 				out.Refused = RefusedClosed
 			}
 			return err
-		case !errors.Is(err, spanner.ErrRowNotFound):
-			return err
 		}
-		closed, err := leaseClosed(ctx, txn, t.Ref)
-		if err != nil {
-			return err
-		}
-		if closed {
-			out.Refused = RefusedClosed
+		if found {
 			return nil
 		}
-		if t.Charge > t.Estimate {
+		if !out.HadRow && t.Charge > t.Estimate {
 			out.Raise = t.Charge - t.Estimate
 			params := t.Ref.params()
 			params["raise"] = out.Raise

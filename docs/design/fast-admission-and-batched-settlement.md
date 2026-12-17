@@ -367,11 +367,12 @@ The second is closed as fast as each writer can close it:
     the auditor's commit is what stores the total.
 - **A front door reserves in its append.** A terminal it takes for the drain
   log (§4.5) is not seen by an owner. If the charge is above the hold's
-  estimate, which the terminal's envelope carries, the append raises the
-  lease's allocation and `reserved` by the difference, in the same
-  transaction as the row and under the same condition, that the lease is
-  not closed. So no raise exists without its row, and none lands on a
-  closed lease.
+  estimate, which the terminal's envelope carries, the authorization's first
+  row in this lease's drain log raises the lease's allocation and `reserved`
+  by the difference, in the same transaction as the row and under the same
+  condition, that the lease is not closed. So no raise exists without its
+  row, and none lands on a closed lease. A later row for the same
+  authorization raises nothing, because the first row in the log's order wins.
   - It takes the worst case, that the lease had no room. An owner that later
     adopts the row counts the raise as allocation: the row carries the
     charge and the estimate. So it does not reserve for the row again, and
@@ -579,7 +580,8 @@ lease's expiry minus a skew allowance.
   - While the lease is open, only its owner publishes its records to the log.
   - If the owner cannot be reached, or answers `past_cutoff`, a terminal goes
     to the lease's drain log at once (§4.5), and the front door answers
-    `recorded`. A heartbeat it cannot deliver gets `retry`, which stops the
+    `recorded`, or `settled` from its disposition when the authorization
+    already had a row and is decided. A heartbeat it cannot deliver gets `retry`, which stops the
     stream; the stream then settles, into the drain log if need be.
   - For a terminal, a front door that cannot reach an owner first tries a peer
     front door. A heartbeat tries a peer only within a sub-second cap, since
@@ -720,14 +722,15 @@ and the request records all follow that rule.
 - **The drain log.** A terminal the owner does not take goes to the lease's
   drain log, a Spanner table. A front door appends it, with its money fields
   and its full record's digest, when the owner cannot be reached or once the
-  lease is draining. It then answers `recorded`.
+  lease is draining. It then answers `recorded`, or `settled` once the
+  authorization's disposition is decided if it already had a row.
   - Rows are keyed by lease, authorization and record ID, and ordered by
-    their Spanner commit timestamp, then record ID. Appends are independent
-    inserts with no counter row, so a crashed owner's streams all settling
-    at once do not queue on one row. The exception is a terminal whose
-    charge is above its hold: its append also raises the lease's allocation
-    and one credit row's `reserved` (§4.2), so those appends, for about one
-    settle in eight today, do meet on two rows.
+    their Spanner commit timestamp, then record ID. Appends have no per-lease
+    counter row, so a crashed owner's streams all settling at once do not queue
+    on one row; only concurrent appends for the same authorization serialize. A
+    terminal whose charge is above its hold raises the lease's allocation and
+    one credit row's `reserved` (§4.2) only on the authorization's first row,
+    so those appends, for about one settle in eight today, do meet on two rows.
   - A lease's terminals have one order: the owner's records by their
     sequence numbers, then the drain log. The first terminal for an
     authorization in that order wins. Reaps of a draining lease are
@@ -747,7 +750,10 @@ and the request records all follow that rule.
   - An append is conditional, in its own transaction, on the lease not being
     closed. A refused append is answered as today's
     `_already_settled_gateway_data` answers an authorization that is already
-    terminal, field for field (cost, disposition, outcome):
+    terminal, field for field (cost, disposition, outcome). An accepted append
+    for an authorization that already had a row uses the same answer once its
+    disposition is decided, and stays `recorded` while it is `pending` or if
+    the read fails:
     - from A's stored winner. Winners are kept at least 7 days after the
       lease closes, longer than the enclave's queue can hold a settle (§4.8).
       A kept lease that the auditor closed, with no winner for A, released
