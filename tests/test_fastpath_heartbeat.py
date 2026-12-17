@@ -107,14 +107,29 @@ def _client(
 
 def _sleeps_take(monkeypatch: pytest.MonkeyPatch, advance: Callable[[float], None]) -> None:
     """A direct time.sleep of the request's own thread, or of a call's worker,
-    moves the fake clock."""
-    request, real = threading.current_thread(), time.sleep
+    moves the fake clock. So does a wait of the request's thread with a limit,
+    but for those on the front door's own events."""
+    request, real, wait = threading.current_thread(), time.sleep, threading.Condition.wait
 
     def sleep(seconds: float) -> None:
         thread = threading.current_thread()
         (advance if thread is request or thread.name == "fastpath-front-door" else real)(seconds)
 
+    def limited_wait(condition: threading.Condition, timeout: float | None = None) -> bool:
+        if threading.current_thread() is request and timeout not in (None, HANG_GUARD_SECONDS):
+            advance(timeout or 0)
+            timeout = 0
+        return wait(condition, timeout)
+
     monkeypatch.setattr(time, "sleep", sleep)
+    monkeypatch.setattr(threading.Condition, "wait", limited_wait)
+
+
+class _Threading(SimpleNamespace):
+    """The threading module, but for what the test gives."""
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(threading, name)
 
 
 def _patch_events(
@@ -143,15 +158,7 @@ def _patch_events(
         events.append(event)
         return event
 
-    monkeypatch.setattr(
-        fd, "threading",
-        SimpleNamespace(
-            Event=make_event,
-            Lock=threading.Lock,
-            Thread=_Worker,
-            BoundedSemaphore=threading.BoundedSemaphore,
-        ),
-    )
+    monkeypatch.setattr(fd, "threading", _Threading(Event=make_event, Thread=_Worker))
     return events
 
 

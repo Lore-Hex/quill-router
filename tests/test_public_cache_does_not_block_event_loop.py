@@ -21,6 +21,7 @@ by a different route.
 from __future__ import annotations
 
 import asyncio
+import selectors
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -33,32 +34,53 @@ from tests.loop_clock import HANG_GUARD_SECONDS
 from trusted_router.config import Settings
 from trusted_router.routes import public as public_routes
 
+# A shorter wait is a pause. One this long is a limit, and none runs out here:
+# a build is held until the test lets it go.
+LIMIT_SECONDS = 0.1
 
-@pytest.fixture
-def ran_out_on_the_loop(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
-    """No limit runs out while a build is held, so a wait with one cannot end
-    by itself and hide that it held up every other request. A pause or a limited
-    wait on an event loop's own thread is refused and noted. A wait there without
-    a limit needs no help: the build that it waits for needs the loop."""
+
+def _limits_run_out(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Each limit that runs out, or would, from now to the end of the test. A
+    wait that ends by itself can hide that it held up every other request. On
+    the loop's own thread a pause, or a wait with a limit, is refused. A wait
+    there without one needs no help: the build that it waits for needs the loop."""
+    loop: Any = asyncio.get_running_loop()
     found: list[str] = []
+    others = set(threading.enumerate())
 
-    def refused_on_the_loop(owner: Any, name: str, limit: int) -> None:
+    def watch(owner: Any, name: str, limit: int) -> None:
         call: Callable[..., Any] = getattr(owner, name)
 
-        def checked(*args: Any, **kwargs: Any) -> Any:
-            seconds = kwargs.get("timeout", args[limit] if len(args) > limit else None)
-            if seconds and asyncio._get_running_loop() is not None:
-                found.append(f"{name} of {seconds} s")
+        def watched(*args: Any, **kwargs: Any) -> Any:
+            seconds = kwargs.get("timeout", args[limit] if len(args) > limit else None) or 0
+            if seconds > 0 and asyncio._get_running_loop() is loop and args[0] is not loop._selector:
+                found.append(f"{name} of {seconds} s on the loop")
                 raise AssertionError(f"the event loop's thread waits: {found[-1]}")
-            return call(*args, **kwargs)
+            answer = call(*args, **kwargs)
+            if seconds >= LIMIT_SECONDS and answer is False and threading.current_thread() not in others:
+                found.append(f"{name} of {seconds} s in a thread")
+            return answer
 
-        monkeypatch.setattr(owner, name, checked)
+        monkeypatch.setattr(owner, name, watched)
 
-    refused_on_the_loop(time, "sleep", 0)
-    refused_on_the_loop(threading.Thread, "join", 1)
+    watch(time, "sleep", 0)
+    watch(threading.Thread, "join", 1)
     # A future, an event, a semaphore and a queue wait on a condition.
-    refused_on_the_loop(threading.Condition, "wait", 1)
-    yield found
+    watch(threading.Condition, "wait", 1)
+    watch(selectors.DefaultSelector, "select", 1)
+    call_at = loop.call_at
+
+    def timer(when: float, callback: Callable[..., Any], *args: Any, **options: Any) -> Any:
+        seconds = when - loop.time()
+
+        def ran_out(*args: Any) -> None:
+            found.append(f"a timer of {seconds} s of the loop")
+            callback(*args)
+
+        return call_at(when, callback if seconds < LIMIT_SECONDS else ran_out, *args, **options)
+
+    monkeypatch.setattr(loop, "call_at", timer)
+    return found
 
 
 # The route answers a test uncached; a page anywhere else goes through the cache.
@@ -86,9 +108,10 @@ async def _render(settings: Settings, key: str, build: Callable[[], bytes]) -> b
 
 @pytest.mark.anyio
 async def test_slow_build_does_not_block_the_event_loop(
-    settings: Settings, ran_out_on_the_loop: list[str],
+    settings: Settings, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     loop = asyncio.get_running_loop()
+    ran_out = _limits_run_out(monkeypatch)
 
     def slow_build() -> bytes:
         # Stands in for the blocking ClickHouse round trip, which is over only
@@ -100,23 +123,21 @@ async def test_slow_build_does_not_block_the_event_loop(
         return b"payload"
 
     assert await _render(settings, "test:evloop", slow_build) == b"payload"
-    assert ran_out_on_the_loop == []
+    assert ran_out == []
 
 
 @pytest.mark.anyio
 async def test_concurrent_slow_builds_overlap_instead_of_serializing(
-    settings: Settings, ran_out_on_the_loop: list[str], monkeypatch: pytest.MonkeyPatch,
+    settings: Settings, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Two cold renders must run concurrently, not one-after-the-other.
 
     Serialization is what turned one slow ClickHouse query into a
     whole-instance stall.
     """
-    # Nor does a limit of the loop's own run out: the second build starts
-    # because nothing holds it, and not because it stopped waiting for the first.
-    loop = asyncio.get_running_loop()
-    now = loop.time()
-    monkeypatch.setattr(loop, "time", lambda: now)
+    # The second build starts because nothing holds it, and not because it
+    # stopped waiting for the first.
+    ran_out = _limits_run_out(monkeypatch)
     both_running = threading.Barrier(2, timeout=HANG_GUARD_SECONDS)
 
     def slow_build() -> bytes:
@@ -128,4 +149,4 @@ async def test_concurrent_slow_builds_overlap_instead_of_serializing(
     )
 
     assert bodies == [b"payload", b"payload"]
-    assert ran_out_on_the_loop == []
+    assert ran_out == []

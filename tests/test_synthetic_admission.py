@@ -241,33 +241,42 @@ def test_detached_run_deadline_releases_slot_and_logs_tripwire(
 def test_a_run_ends_at_its_deadline_and_is_cancelled(monkeypatch: pytest.MonkeyPatch) -> None:
     """The deadline the next test stands in for, on the loop's own clock: a run
     is cancelled when its time is over and no sooner, and one that ends before
-    it returns its answer at once."""
+    it returns its answer at once. Either way the slot is free again."""
+    # Less than a second, as the next test sets the route's.
+    settings = Settings(environment="test", synthetic_run_deadline_seconds=0.2)
+
     async def scenario() -> None:
         skip_waits(monkeypatch)
         clock = asyncio.get_running_loop().time
-        cancelled: list[bool] = []
+        free = threading.BoundedSemaphore(1)
+        cancelled: list[float] = []
 
-        async def stuck() -> dict[str, Any]:
+        async def stuck(_settings: Settings, _body: dict[str, Any]) -> dict[str, Any]:
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
-                cancelled.append(True)
+                cancelled.append(clock())
                 raise
             raise AssertionError("unreachable")
 
-        async def quick() -> dict[str, Any]:
+        async def quick(_settings: Settings, _body: dict[str, Any]) -> dict[str, Any]:
             return {"data": {"recorded": 3}}
 
-        # Less than a second, as the next test sets the route's.
+        async def run() -> dict[str, Any]:
+            assert free.acquire(blocking=False)
+            slot = synthetic_routes._HeldOperationSlot(free)  # noqa: SLF001
+            return await synthetic_routes._run_with_deadline(settings, {}, slot)  # noqa: SLF001
+
         began = clock()
+        monkeypatch.setattr(synthetic_routes, "_run_and_record", stuck)
         with pytest.raises(TimeoutError):
-            await synthetic_routes._wait_for_run_deadline(stuck(), timeout=0.2)  # noqa: SLF001
-        assert clock() - began == pytest.approx(0.2) and cancelled == [True]
-        began = clock()
-        assert await synthetic_routes._wait_for_run_deadline(quick(), timeout=0.2) == {  # noqa: SLF001
-            "data": {"recorded": 3}
-        }
-        assert clock() == began
+            await run()
+        ended = clock()
+        assert [ended - began, cancelled[0] - began] == pytest.approx([0.2, 0.2]) and len(cancelled) == 1
+        monkeypatch.setattr(synthetic_routes, "_run_and_record", quick)
+        assert await run() == {"data": {"recorded": 3}}
+        assert clock() == ended
+        assert free.acquire(blocking=False)
 
     asyncio.run(scenario())
 

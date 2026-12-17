@@ -532,6 +532,7 @@ def test_stale_public_refreshes_are_concurrency_bounded(
     second_started = threading.Event()
 
     def forbidden_build() -> bytes:
+        refreshing.append(threading.current_thread())
         second_started.set()
         unblock.wait(timeout=120)
         return b"should-not-run"
@@ -562,7 +563,8 @@ def test_stale_public_refreshes_are_concurrency_bounded(
         for refresh in refreshing:
             refresh.join(timeout=120)
         with public_routes._STATUS_RESPONSE_CACHE_LOCK:
-            public_routes._STATUS_RESPONSE_CACHE.pop("refresh-first", None)
+            for key in ("refresh-first", "refresh-second"):
+                public_routes._STATUS_RESPONSE_CACHE.pop(key, None)
     assert finished.is_set() and not refreshing[0].is_alive()
     with public_routes._STATUS_RESPONSE_CACHE_LOCK:
         assert not public_routes._STATUS_RESPONSE_REFRESHING
