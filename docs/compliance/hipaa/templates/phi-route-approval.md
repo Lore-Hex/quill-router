@@ -20,7 +20,7 @@ Describe permitted PHI processing:
 
 Allowed alias/provider/model:
 
-- [ ] `trustedrouter/zdr` default for PHI
+- [ ] `trustedrouter/trusted` default for PHI
 - [ ] `trustedrouter/e2e`
 - [ ] explicit provider allowlist:
 

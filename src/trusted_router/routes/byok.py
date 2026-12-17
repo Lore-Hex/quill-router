@@ -140,21 +140,10 @@ def register_byok_routes(router: APIRouter) -> None:
                     "BYOK key encryption is temporarily unavailable. Please retry shortly.",
                     ErrorType.SERVICE_UNAVAILABLE,
                 ) from exc
-        elif secret_ref is None:
-            raise api_error(400, "api_key or secret_ref is required", ErrorType.BAD_REQUEST)
-
-        if not secret_ref:
-            raise api_error(400, "secret_ref must be a non-empty string", ErrorType.BAD_REQUEST)
-        if encrypted_secret is None and secret_ref.startswith("byok://"):
+        else:
             raise api_error(
                 400,
-                "byok:// refs are generated from raw api_key uploads",
-                ErrorType.BAD_REQUEST,
-            )
-        if _looks_like_raw_secret(secret_ref):
-            raise api_error(
-                400,
-                "secret_ref must point to Secret Manager or an environment alias",
+                "Upload an api_key or native credential; external secret references are not supported",
                 ErrorType.BAD_REQUEST,
             )
 
@@ -218,15 +207,6 @@ def _secret_hint(api_key: str) -> str:
     if len(stripped) <= 10:
         return key_label(stripped)
     return f"{stripped[:6]}...{stripped[-4:]}"
-
-
-def _looks_like_raw_secret(value: str) -> bool:
-    stripped = value.strip()
-    if stripped.startswith(("secretmanager://", "projects/", "env://")):
-        return False
-    if stripped.startswith(("sk-", "sk_", "sk-ant-", "AIza", "csk-")):
-        return True
-    return len(stripped) > 48 and "/" not in stripped and ":" not in stripped
 
 
 def _byok_upload(

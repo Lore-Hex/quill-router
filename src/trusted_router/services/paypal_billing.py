@@ -208,14 +208,24 @@ def capture_paypal_order_for_workspace(
     # Capturing is the moment money moves. Refusing here leaves the approved
     # order uncaptured: PayPal never charges the buyer and it expires.
     refuse_topup_if_abuse_paused(STORE.get_workspace(workspace_id))
-    # The payer rules read the approved order first (a GET, no money moves);
-    # established workspaces skip that read.
+    # Keep local refusals ahead of network I/O. The payer rules can skip the
+    # read, but ownership is mandatory even for established buyers and guard-off.
+    approved: dict[str, Any] | None = None
+
+    def load_payer() -> PayPalPayerFacts:
+        nonlocal approved
+        approved = fetch_paypal_order(settings, order_id)
+        return paypal_payer_facts(approved)
+
     check_paypal_capture(
         STORE,
         workspace_id=workspace_id,
         settings=settings,
-        load_payer=lambda: paypal_payer_facts(fetch_paypal_order(settings, order_id)),
+        load_payer=load_payer,
     )
+    if approved is None:
+        approved = fetch_paypal_order(settings, order_id)
+    _require_paypal_order_owner(approved, order_id=order_id, workspace_id=workspace_id)
     order = _paypal_post(
         settings,
         f"/v2/checkout/orders/{order_id}/capture",
@@ -295,14 +305,32 @@ def paypal_payer_facts(order: Mapping[str, Any]) -> PayPalPayerFacts:
 
 
 def fetch_paypal_order(settings: Settings, order_id: str) -> dict[str, Any]:
-    """GET an order (approved, not yet captured) to read its payer."""
-    if not order_id or any(character in order_id for character in "/?#"):
+    """Use only a single opaque order identifier, never a URL fragment."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", order_id):
         raise api_error(400, "PayPal order could not be captured", ErrorType.BAD_REQUEST)
     return _paypal_get(
         settings,
         f"/v2/checkout/orders/{order_id}",
         client_error_message="PayPal order could not be captured",
     )
+
+
+def _require_paypal_order_owner(
+    order: Mapping[str, Any], *, order_id: str, workspace_id: str,
+) -> None:
+    # Our checkout always sets both fields. A second unit would be charged
+    # by the same capture but would not be included in the credit calculation.
+    units = order.get("purchase_units")
+    if (
+        order.get("id") != order_id
+        or not isinstance(units, list)
+        or len(units) != 1
+        or not isinstance(units[0], dict)
+    ):
+        raise api_error(400, "Invalid PayPal order", ErrorType.BAD_REQUEST)
+    unit = units[0]
+    if unit.get("reference_id") != workspace_id or _paypal_credit_reference(unit).workspace_id != workspace_id:
+        raise api_error(403, "PayPal order belongs to a different workspace", ErrorType.FORBIDDEN)
 
 
 def record_paypal_payer_email_match(order: Mapping[str, Any], *, workspace_id: str) -> bool | None:
