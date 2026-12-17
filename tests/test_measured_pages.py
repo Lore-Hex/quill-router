@@ -378,6 +378,82 @@ def _timed_row(provider: str, speed: float, **kwargs: object) -> dict[str, objec
     }
 
 
+@pytest.mark.parametrize("base", ["deepseek/deepseek-v4.1-flash-1214", "moonshotai/kimi-k3.1-pro"])
+def test_linkable_speed_comparisons(monkeypatch, base: str) -> None:
+    from trusted_router import dashboard
+
+    ultra = base + "-ultra"
+    fast = base + "-ultrafast"
+    rows = [
+        _timed_row("lithosai", 123, model=base),
+        _timed_row("fireworks", 180, model=base),
+        _timed_row("lithosai", 450, model=ultra),
+        _timed_row("fireworks", 990, model=fast, throughput_sample_count=1),
+        _timed_row("fireworks", 2000, model=base + "-unknown"),
+        _timed_row("baseten", 8000, model="deepseek/deepseek-v4.1-flash-1017-fast"),
+    ]
+    snapshot = Mock(return_value=({"models": rows}, "7d"))
+    monkeypatch.setattr(dashboard, "performance_snapshot", snapshot)
+    monkeypatch.setattr(dashboard, "_public_models_for_seo", lambda: [dashboard.MODELS[m] for m in (base, ultra, fast)])
+    settings = _settings()
+    path = f"/models/{base}/performance"
+    url = "https://trustedrouter.com" + path
+    body = dashboard.public_model_section_html(settings, base, "performance")
+    snapshot.assert_called_once_with(test_mode=True)
+    assert body
+    page = BeautifulSoup(body, "html.parser")
+    assert page.select_one('link[rel="canonical"]')["href"] == url
+    assert page.select_one('meta[property="og:url"]')["content"] == url
+    button = page.select_one("button[data-copy-target]")
+    assert page.find(id=button["data-copy-target"]).get_text(strip=True) == url
+    assert "noindex" not in body
+    assert "LithosAI (Ultra) at 450 tok/s" in body
+    assert "7 throughput samples and 0 availability samples" in body
+    assert "990 tok/s" in page.select_one("#provider-speeds").get_text()
+    assert "Single observation, unranked" in body
+    assert "990 tok/s" not in page.select_one(".performance-charts").get_text()
+    assert "2000 tok/s" not in body and "8000 tok/s" not in body
+    assert len(page.select("#provider-speeds tbody tr")) == 4
+    assert page.select_one(f'#provider-speeds a[href="/models/{fast}"]').text == "Ultrafast"
+    assert all("tier" not in row for row in rows)
+
+    snapshot.reset_mock()
+    leaderboard = BeautifulSoup(dashboard.public_leaderboard_html(settings, {"models": rows}), "html.parser")
+    snapshot.assert_called_once_with(test_mode=True)
+    assert [a["href"] for a in leaderboard.select("#speed-comparisons a")] == [path]
+    assert leaderboard.select_one(f'#lb-models a[href="{path}"]:-soup-contains("ultrafast")')
+    sitemap = dashboard.sitemap_models_xml(settings)
+    assert f"<loc>{url}</loc>" in sitemap and f"/models/{fast}/performance</loc>" not in sitemap
+    detail = dashboard.public_model_detail_html(settings, fast)
+    assert detail and f'href="{path}"' in detail
+    # A standalone tier keeps its own evidence, never the parent or siblings.
+    tier = dashboard.public_model_section_html(settings, ultra, "performance")
+    assert tier and "noindex,follow" in tier and "123 tok/s" not in tier
+    rows.pop(1)
+    assert f"<loc>{url}</loc>" not in dashboard.sitemap_models_xml(settings)
+    assert "noindex,follow" in dashboard.public_model_section_html(settings, base, "performance")
+
+
+def test_speed_comparison_keeps_fine_tunes_separate(monkeypatch) -> None:
+    from trusted_router import dashboard
+
+    model = dashboard.DEEPSEEK_FLASH_1214
+    rows = [
+        _timed_row("pearl", 100, model=model),
+        _timed_row("baseten", 170, model=model),
+        _timed_row("baseten", 300, model=model + "-fast"),
+        _timed_row("maple", 900, model=dashboard.MAPLE_UNCENSORED_1214_MODEL_ID),
+    ]
+    monkeypatch.setattr(dashboard, "performance_snapshot", lambda **kw: ({"models": rows}, "7d"))
+    body = dashboard.public_model_section_html(_settings(), model, "performance")
+    assert body and "Baseten (Fast) at 300 tok/s" in body
+    assert "900 tok/s" in body.split("Related fine-tunes")[1]
+    assert "900 tok/s" not in body.split("Related fine-tunes")[0]
+    monkeypatch.setattr(dashboard, "_public_comparison_model", lambda model_id: False)
+    hidden = dashboard.public_model_section_html(_settings(), model, "performance")
+    assert hidden and "900 tok/s" not in hidden and "300 tok/s" not in hidden
+
+
 @pytest.mark.parametrize("median, expected", [
     pytest.param(4000, 0, id="speed"),
     pytest.param(10**307, 83.33, id="completion"),

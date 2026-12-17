@@ -1354,6 +1354,26 @@
       ],
       "default_effort": "max"
     },
+    "mistralai/mistral-5-flash": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low"
+      ],
+      "default_effort": "high"
+    },
+    "mistralai/mistral-5-nano": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low"
+      ],
+      "default_effort": "high"
+    },
     "mistralai/mistral-large-4-0": {
       "mandatory": false,
       "default_enabled": true,

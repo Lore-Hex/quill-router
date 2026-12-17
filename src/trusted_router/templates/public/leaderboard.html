@@ -28,6 +28,25 @@
     <span><strong>{{ snapshot.total_throughput_samples }}</strong> sustained throughput samples</span>
     <a href="/leaderboard/video">Video leaderboard</a>
   </div>
+  {% if speed_comparisons %}
+  <nav class="lb-comparisons" id="speed-comparisons" aria-label="Provider speed comparisons by model">
+    <h2>Compare provider speeds by model</h2>
+    {% macro comparison_links(items) %}
+    <div class="lb-comparison-list">
+      {% for href, name, hosts in items %}
+      <a href="{{ href }}">{{ name }} <small>{{ hosts }} providers</small></a>
+      {% endfor %}
+    </div>
+    {% endmacro %}
+    {{ comparison_links(speed_comparisons[:6]) }}
+    {% if speed_comparisons|length > 6 %}
+    <details>
+      <summary>{{ speed_comparisons|length - 6 }} more model comparisons</summary>
+      {{ comparison_links(speed_comparisons[6:]) }}
+    </details>
+    {% endif %}
+  </nav>
+  {% endif %}
   <nav class="lb-windows" aria-label="Measurement window">
     <a href="/leaderboard" data-lb-window{% if snapshot.window != '7d' %} aria-current="page"{% endif %}>Recent sample</a>
     <a href="/leaderboard?window=7d" data-lb-window{% if snapshot.window == '7d' %} aria-current="page"{% endif %}>7-day evidence</a>
