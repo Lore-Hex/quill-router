@@ -52,6 +52,9 @@ DEADLINE_MS = 1788307230123
 
 
 HANG_GUARD_SECONDS = 120.0
+# A fake clock's first reading, between two tenths of a second: a start rounded
+# to a whole second or to a tenth shows in what is left of a budget.
+STARTED = 100.53125
 
 
 class _Door:
@@ -89,7 +92,7 @@ def _client(
     sleep: Callable[[float], None] | None = None,
 ) -> fd.FrontDoorClient:
     if clock is None:
-        now = [0.0]
+        now = [STARTED]
 
         def clock() -> float:
             return now[0]
@@ -407,7 +410,7 @@ def test_a_front_door_that_always_answers_retry_is_503_after_one_resend_within_t
     """The negative control: every send answered retry, as an owner wait
     would (0.3 s each on the fake clock): two sends, never a third, then 503."""
     _db, private, boot = _store(leased=True)
-    clock = [0.0]
+    clock = [STARTED]
     waits: list[float | None] = []
     waiting = threading.Semaphore(0)
 
@@ -435,7 +438,7 @@ def test_a_front_door_that_always_answers_retry_is_503_after_one_resend_within_t
     # forward() logged why; the enclave retries. Not a Sentry error (QUILL-ROUTER-EE).
     assert isinstance(raised.value, ExpectedHTTPException)
     assert len(door.seen) == 2 and door.seen[0] == door.seen[1]
-    assert clock[0] == pytest.approx(0.6)
+    assert clock[0] - STARTED == pytest.approx(0.6)
     assert waits == [pytest.approx(1.5), pytest.approx(1.2)]
 
 
@@ -664,7 +667,7 @@ def test_the_resend_finds_the_first_sends_permit_free_with_one_permit_left(
 
     door = _Door(RETRY, ACCEPT)
     client = fd.FrontDoorClient(
-        lambda _budget: (DOOR,), timeout_seconds=1.5, clock=lambda: 0.0,
+        lambda _budget: (DOOR,), timeout_seconds=1.5, clock=lambda: STARTED,
         transport=door.transport(), sleep=lambda _s: None,
     )
     client._heartbeat_permits = _OrderedRelease(fd.HEARTBEAT_WORKERS)
@@ -706,7 +709,7 @@ def test_a_quick_retry_is_resent_only_after_the_resend_pause(
     HEARTBEAT_RESEND_AFTER_SECONDS after the first send, not a moment
     longer, and within the budget."""
     _patch_events(monkeypatch)
-    clock = [100.0]
+    clock = [STARTED]
     slept: list[float] = []
     sent: list[float] = []
 
@@ -714,7 +717,7 @@ def test_a_quick_retry_is_resent_only_after_the_resend_pause(
         slept.append(seconds)
         clock[0] += seconds
 
-    door = _Door(RETRY, ACCEPT, on_call=lambda _index, _request: sent.append(clock[0] - 100.0))
+    door = _Door(RETRY, ACCEPT, on_call=lambda _index, _request: sent.append(clock[0] - STARTED))
     client = fd.FrontDoorClient(
         lambda _budget: (DOOR,), timeout_seconds=1.5, clock=lambda: clock[0], transport=door.transport(), sleep=sleep,
     )
@@ -727,7 +730,7 @@ def test_a_quick_retry_is_resent_only_after_the_resend_pause(
 def test_a_slow_retry_is_resent_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """A retry that took the front door's owner wait is resent with no pause."""
     _patch_events(monkeypatch)
-    clock = [0.0]
+    clock = [STARTED]
     slept: list[float] = []
     door = _Door(RETRY, ACCEPT)
     inner = door.transport()
@@ -749,12 +752,12 @@ def test_no_resend_with_less_than_the_floor_of_the_budget_left(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _patch_events(monkeypatch)
-    clock = [0.0]
+    clock = [STARTED]
     door = _Door(RETRY, ACCEPT)
     inner = door.transport()
 
     def late(request: httpx.Request) -> httpx.Response:
-        clock[0] = 1.5 - fd.HEARTBEAT_RESEND_FLOOR_SECONDS / 2
+        clock[0] = STARTED + 1.5 - fd.HEARTBEAT_RESEND_FLOOR_SECONDS / 2
         return inner.handle_request(request)
 
     client = fd.FrontDoorClient(
@@ -778,7 +781,7 @@ def test_the_resend_goes_to_the_next_front_door() -> None:
 
     client = fd.FrontDoorClient(
         lambda _budget: ("10.0.0.1:8080", "10.0.0.2:8080"), timeout_seconds=HANG_GUARD_SECONDS,
-        clock=lambda: 0.0, transport=httpx.MockTransport(handle), sleep=lambda _s: None,
+        clock=lambda: STARTED, transport=httpx.MockTransport(handle), sleep=lambda _s: None,
     )
     got = client.heartbeat(envelope="e", seq=2, digest=b"\x00" * 32, usage=1, running=1, basis=None)
     assert got.status == "accepted" and got.resent
@@ -795,7 +798,7 @@ def test_an_unanswered_resend_raises_as_any_unanswered_heartbeat() -> None:
         raise httpx.ConnectError("down", request=request)
 
     client = fd.FrontDoorClient(
-        lambda _budget: (DOOR,), timeout_seconds=HANG_GUARD_SECONDS, clock=lambda: 0.0,
+        lambda _budget: (DOOR,), timeout_seconds=HANG_GUARD_SECONDS, clock=lambda: STARTED,
         transport=httpx.MockTransport(handle), sleep=lambda _s: None,
     )
     with pytest.raises(fd.FrontDoorUnavailable):
@@ -884,7 +887,7 @@ def test_a_basis_that_cannot_be_built_after_the_row_committed_is_503(monkeypatch
 def test_a_front_door_slower_than_the_budget_is_503(monkeypatch: pytest.MonkeyPatch) -> None:
     _db, private, boot = _store(leased=True)
     entered, release = threading.Event(), threading.Event()
-    clock = [0.0]
+    clock = [STARTED]
     waits: list[float | None] = []
     joins: list[float | None] = []
 
@@ -914,7 +917,7 @@ def test_a_front_door_slower_than_the_budget_is_503(monkeypatch: pytest.MonkeyPa
         assert raised.value.status_code == 503
         assert not release.is_set()
         assert waits == [pytest.approx(0.05)] and joins == []
-        assert clock[0] == pytest.approx(0.05)
+        assert clock[0] - STARTED == pytest.approx(0.05)
     finally:
         release.set()
         for event in events:
@@ -1017,7 +1020,7 @@ def test_the_client_raises_on_an_answer_it_cannot_read(answer: dict[str, Any]) -
 
 def test_the_client_raises_when_no_front_door_answers() -> None:
     client = fd.FrontDoorClient(
-        lambda _budget: (), timeout_seconds=HANG_GUARD_SECONDS, clock=lambda: 0.0,
+        lambda _budget: (), timeout_seconds=HANG_GUARD_SECONDS, clock=lambda: STARTED,
         transport=_Door(ACCEPT).transport(),
     )
     with pytest.raises(fd.FrontDoorUnavailable):
@@ -1030,7 +1033,7 @@ def test_a_held_heartbeat_permit_comes_back_when_its_call_ends(
     """A call that outlives its budget, on a clock the test moves, keeps its
     permit while it runs and gives it back when it ends."""
     entered, release = threading.Event(), threading.Event()
-    now = [100.0]
+    now = [STARTED]
 
     def block(_n: int, _req: httpx.Request) -> None:
         entered.set()

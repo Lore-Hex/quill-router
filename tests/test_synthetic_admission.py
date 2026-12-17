@@ -89,7 +89,7 @@ def background_runs(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Runs]:
 def clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     """The routes' clock, which only a test moves. So a limit counted from the
     request's start and one counted from the wait's are the same."""
-    now = [100.0]
+    now = [100.53125]
     monkeypatch.setattr(synthetic_routes, "time", SimpleNamespace(monotonic=lambda: now[0]))
     return now
 

@@ -26,7 +26,7 @@ def skip_waits(monkeypatch: pytest.MonkeyPatch) -> float:
     for it any more, and until its caller has gone on with the answer. Such a
     function must not wait for one of the loop's timers."""
     loop: Any = asyncio.get_running_loop()
-    started = now = 1234.5  # A length of time taken for an instant is long past.
+    started = now = 1234.5546875  # A length of time taken for an instant is long past.
     at_work: set[object] = set()
     time, select = loop.time, loop._selector.select
     run_in_executor, shutdown = loop.run_in_executor, loop.shutdown_default_executor

@@ -419,7 +419,7 @@ async def test_public_status_response_cache_reuses_rendered_body(
 ) -> None:
     import trusted_router.routes.public as public_routes
 
-    now = [1000.0]
+    now = [1000.53125]
     monkeypatch.setattr(public_routes, "time", SimpleNamespace(monotonic=lambda: now[0]))
     with public_routes._STATUS_RESPONSE_CACHE_LOCK:
         public_routes._STATUS_RESPONSE_CACHE.clear()
@@ -433,6 +433,15 @@ async def test_public_status_response_cache_reuses_rendered_body(
 
     try:
         first = await public_routes._cached_public_response(
+            Settings(environment="local"),
+            key="test:status-cache",
+            media_type="application/json",
+            ttl_seconds=60,
+            stale_seconds=300,
+            background_tasks=BackgroundTasks(),
+            build=build,
+        )
+        at_once = await public_routes._cached_public_response(
             Settings(environment="local"),
             key="test:status-cache",
             media_type="application/json",
@@ -458,6 +467,8 @@ async def test_public_status_response_cache_reuses_rendered_body(
 
     assert first.body == b"payload-1"
     assert first.headers["x-tr-cache"] == "miss"
+    assert at_once.body == b"payload-1"
+    assert at_once.headers["x-tr-cache"] == "hit"
     assert second.body == b"payload-1"
     assert second.headers["x-tr-cache"] == "hit"
     assert calls == 1
@@ -2742,7 +2753,7 @@ async def test_minute_rotation_fills_only_the_two_intervening_minutes(
     }.items():
         monkeypatch.setenv("TR_SYNTHETIC_" + name, value)
 
-    clock = 0.0
+    began = clock = 100.53125
     starts: list[float] = []
     uploads: list[str] = []
     limits: list[asyncio.Semaphore] = []
@@ -2769,7 +2780,7 @@ async def test_minute_rotation_fills_only_the_two_intervening_minutes(
 
     async def rotation(**kwargs: Any) -> list[str]:
         assert kwargs["count"] == 2
-        starts.append(clock)
+        starts.append(clock - began)
         limits.append(kwargs["billing_semaphore"])
         label = "initial" if len(starts) == 1 else "extra"
         (first if label == "initial" else second).set()
@@ -2915,7 +2926,7 @@ async def test_one_probe_pass_keeps_gateway_accounting_probes_ordered(
     ]
     assert events.index("billing-end") < events.index("fallback-start")
     # The canary is not a ledger probe; it runs after the ordered pair.
-    assert events.index("fallback-start") < events.index("canary")
+    assert events.index("fallback-end") < events.index("canary")
 
 
 @pytest.mark.asyncio
@@ -3755,9 +3766,9 @@ def test_gateway_latency_phase_probe_uses_one_total_deadline(
 
     from trusted_router.synthetic import probes as probes_module
 
-    monkeypatch.setattr(probes_module, "time", SimpleNamespace(perf_counter=lambda: 102.0))
+    monkeypatch.setattr(probes_module, "time", SimpleNamespace(perf_counter=lambda: 101.75))
     with pytest.raises(TimeoutError, match="deadline exceeded"):
-        _remaining_probe_seconds(100.0, 1.0)
+        _remaining_probe_seconds(100.53125, 1.0)
 
 
 @pytest.mark.asyncio
@@ -4073,7 +4084,7 @@ async def test_provider_rotation_probe_has_total_deadline_for_trickling_stream(
     from trusted_router.synthetic import probes as probes_module
 
     loop = asyncio.get_running_loop()
-    now = [1_000.0]
+    now = [1000.53125]
     monkeypatch.setattr(loop, "time", lambda: now[0])
     chunks = 0
 
