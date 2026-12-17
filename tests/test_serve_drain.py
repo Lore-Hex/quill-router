@@ -1025,8 +1025,19 @@ os.set_blocking(fd, True)
 def waited(*args, **kwargs):
     os._exit(71)
 
-select.select = select.poll = select.epoll = selectors.DefaultSelector = waited
-time.sleep = threading.Event.wait = threading.Condition.wait = threading.Thread.join = waited
+# Through any selector, or by a name a module took for itself, too.
+guarded = [
+    (select, 'select'), (select, 'poll'), (select, 'epoll'), (selectors, 'DefaultSelector'),
+    (time, 'sleep'), (threading.Event, 'wait'), (threading.Condition, 'wait'), (threading.Thread, 'join'),
+]
+guarded += [(getattr(selectors, name), 'select') for name in ('SelectSelector', 'PollSelector', 'EpollSelector')]
+taken = [getattr(owner, name) for owner, name in guarded]
+for owner, name in guarded:
+    setattr(owner, name, waited)
+for module in [module for name, module in sys.modules.items() if name.split('.')[0] == 'trusted_router']:
+    for name, value in list(vars(module).items()):
+        if any(value is one for one in taken):
+            setattr(module, name, waited)
 worker._exit_stalled_worker()
 """
     read_end, write_end = os.pipe()
@@ -1071,9 +1082,19 @@ def _assert_closed(fd: int | None) -> None:
     assert exc.value.errno == errno.EBADF
 
 
+def _is_open(fd: int) -> bool:
+    try:
+        os.fstat(fd)
+    except OSError:
+        return False
+    return True
+
+
 class _FakeProcess:
     """A helper that ends within a second of its pipe's, and is gone only once
-    a wait has seen its end."""
+    a wait has seen its end. It keeps what was sent to end it, and which of
+    `writers`, the pipe's, a wait found still open: a helper that can still
+    read its pipe has not been told to end."""
 
     def __init__(
         self,
@@ -1082,7 +1103,9 @@ class _FakeProcess:
     ) -> None:
         self._polls = list(polls) if polls is not None else []
         self._on_wait = on_wait
-        self.killed = False
+        self.ended_by: list[str] = []
+        self.writers: tuple[int, ...] = ()
+        self.open_at_wait: list[int] = []
         self.returncode: int | None = None
         self.polled = self.waited = 0
 
@@ -1095,16 +1118,23 @@ class _FakeProcess:
 
     def wait(self, timeout: float | None = None) -> int:
         self.waited += 1
+        self.open_at_wait += [fd for fd in self.writers if _is_open(fd)]
         if self._on_wait is not None:
             self._on_wait()
         if self.returncode is None:
             if timeout is not None and timeout < 1.0:
                 raise subprocess.TimeoutExpired("helper", timeout)
-            self.returncode = -signal.SIGKILL if self.killed else 0
+            self.returncode = -signal.SIGKILL if self.ended_by else 0
         return self.returncode
 
     def kill(self) -> None:
-        self.killed = True
+        self.ended_by.append("kill")
+
+    def terminate(self) -> None:
+        self.ended_by.append("terminate")
+
+    def send_signal(self, signum: int) -> None:
+        self.ended_by.append(f"signal {signum}")
 
 
 class _ScriptedStop:
@@ -1150,8 +1180,8 @@ def _refusing_waits(
 ) -> Iterator[None]:
     """In here, a wait of this thread's fails at once, or of the thread and at
     the times `here` says: for a descriptor, as the helper's pipe is, for
-    another thread, or for time to pass. Told again at the end, for code that
-    swallows it. An event already set is no wait, nor is making a loop, nor the
+    another thread, or for time to pass, by a name the router's own modules
+    took for themselves too. Told again at the end, for code that swallows it. An event already set is no wait, nor is making a loop, nor the
     loop's own look at its descriptors."""
     serving = threading.get_ident()
     waited: list[str] = []
@@ -1178,6 +1208,11 @@ def _refusing_waits(
 
         return wait
 
+    ours = [
+        (module, name, value)
+        for path, module in list(sys.modules.items()) if path.split(".")[0] == "trusted_router"
+        for name, value in list(vars(module).items()) if callable(value)
+    ]
     with monkeypatch.context() as patch:
         for owner, name in (
             (select, "select"), (select, "poll"), (selectors, "DefaultSelector"), (time, "sleep"),
@@ -1185,7 +1220,11 @@ def _refusing_waits(
             (select, "epoll"), (select, "kqueue"), *((owner, "select") for owner in selectors_here),
         ):
             if hasattr(owner, name):
-                patch.setattr(owner, name, refusing(name, getattr(owner, name)))
+                original = getattr(owner, name)
+                refuses = refusing(name, original)
+                patch.setattr(owner, name, refuses)
+                for module, taken in [(m, n) for m, n, value in ours if value is original]:
+                    patch.setattr(module, taken, refuses)
         if diag is not None:
             patch.setattr(diag._stopped, "wait", refusing("the pulse's own wait", diag._stopped.wait))
         yield
@@ -1242,6 +1281,7 @@ def _drive_pulse(
         diag._thresholds = thresholds
         diag._process = proc  # type: ignore[assignment]
         diag._fd = pipe_w
+        proc.writers = (pipe_w, pulse_fd)
         # As _start leaves a sampler that runs.
         diag._ready.set()
         diag._startup_finished.set()
@@ -1268,6 +1308,7 @@ def _drive_pulse(
         stop.check()
         assert stall_dump.DIAGNOSTIC_FAILURES == failures, "the pulse ended by an error"
         assert proc.returncode is not None, "the helper still runs"
+        assert proc.open_at_wait == [], "reaped with its pipe still open"
         beats = bytearray()
         while not helper_gone:
             try:
@@ -2085,6 +2126,8 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
     events: list[str] = []
     timed_out: list[str] = []
     procs: list[_FakeProcess] = []
+    helper_reads: list[int] = []
+    told_to_end: list[bool] = []
     original_start = threading.Thread.start
 
     def wait_for_release() -> None:
@@ -2092,6 +2135,13 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
             timed_out.append(mode)
 
     def on_wait() -> None:
+        # A helper ends at its pipe's end: reaped before that, it is killed.
+        try:
+            while os.read(helper_reads[0], 4096):
+                pass
+            told_to_end.append(True)
+        except BlockingIOError:
+            told_to_end.append(False)
         if mode in {"cleanup", "reap"}:
             workers.append(threading.get_ident())
             entered.set()
@@ -2100,6 +2150,8 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
     def fake_popen(*args: object, **kwargs: object) -> _FakeProcess:
         workers.append(threading.get_ident())
         events.append("popen")
+        helper_reads.append(os.dup(kwargs["stdin"]))  # type: ignore[arg-type]
+        os.set_blocking(helper_reads[-1], False)
         if mode == "spawn":
             entered.set()
             wait_for_release()
@@ -2174,6 +2226,7 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
         assert workers and all(tid != loop_tid for tid in workers), (loop_tid, workers)
         assert [proc.waited for proc in procs] == [1], "the helper was left unreaped"
         assert procs[0].returncode is not None
+        assert told_to_end == [True], "reaped with its pipe still open"
     finally:
         release.set()
         helper_ended.set()
@@ -2182,6 +2235,8 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
             diagnostics._finished.wait(GUARD)
             if diagnostics._thread is not None and mode == "reap":
                 diagnostics._thread.join(timeout=GUARD)
+        for helper_read in helper_reads:
+            os.close(helper_read)
         os.close(fd)
 
 
@@ -2422,7 +2477,7 @@ def test_failed_second_sampler_cannot_stop_live_owner(
         assert other._process is None
         assert other._thread is None
         assert stall_dump.DIAGNOSTIC_FAILURES == failures + 1
-        assert len(procs) == 1 and procs[0].poll() is None and not procs[0].killed
+        assert len(procs) == 1 and procs[0].poll() is None and procs[0].ended_by == []
         assert stall_dump._owner is owner
         assert not owner._stopped.is_set()
         assert not owner._finished.is_set()
@@ -2439,7 +2494,7 @@ def test_failed_second_sampler_cannot_stop_live_owner(
         target(*args)
         stop.check()
         assert owner._finished.is_set()
-        assert procs[0].waited == 1 and not procs[0].killed
+        assert procs[0].waited == 1 and procs[0].ended_by == []
         logs = dump.read_text()
         assert "serve.loop_stall_sample threshold_seconds=5 " in logs, logs
         assert "Current thread" in logs
@@ -2528,6 +2583,7 @@ fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NONBLOCK,
 
 stop_busy = threading.Event()
 all_busy = threading.Event()
+first_sample = threading.Event()
 ready_lock = threading.Lock()
 ready_count = [0]
 
@@ -2541,18 +2597,20 @@ def recurse(depth, on_bottom):
         on_bottom()
     return a + b + c
 
-def busy():
+def busy(holds):
     def mark_ready():
         with ready_lock:
             ready_count[0] += 1
             if ready_count[0] == 3:
                 all_busy.set()
+        if holds:  # One stays inside the recursion for the first sample to find.
+            assert first_sample.wait(120)
     recurse(150, mark_ready)
     while not stop_busy.is_set():
         recurse(150, None)
 
-for _ in range(3):
-    threading.Thread(target=busy, daemon=True).start()
+for holds in (True, False, False):
+    threading.Thread(target=busy, args=(holds,), daemon=True).start()
 
 clock = [float(math.floor(time.monotonic()) + 1_000_000)]
 stall_dump.time = SimpleNamespace(monotonic=lambda: clock[0])
@@ -2562,6 +2620,7 @@ orig_sample = stall_dump.LoopStallDiagnostics._sample
 def counted_sample(self, *args):
     orig_sample(self, *args)
     samples[0] += 1
+    first_sample.set()
 
 class DrivenStop:
     def __init__(self, diag):
