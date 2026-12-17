@@ -17,12 +17,16 @@ from bs4 import BeautifulSoup, Tag
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from trusted_router.provider_contracts import (
+    DEEPSEEK_FLASH_1214,
     MAPLE_ERGO_MODEL_ID,
     MAPLE_ERGO_NATIVE_ID,
+    MAPLE_FLASH_1214_NATIVE_ID,
     MAPLE_INKLING_MODEL_ID,
     MAPLE_INKLING_NATIVE_ID,
     MAPLE_MODEL_ID,
     MAPLE_NATIVE_ID,
+    MAPLE_UNCENSORED_1214_MODEL_ID,
+    MAPLE_UNCENSORED_1214_NATIVE_ID,
     maple_gateway_regions,
     maple_managed_endpoint,
 )
@@ -51,7 +55,8 @@ _CHAT_MODELS = {
     "glm-5-3": ("z-ai/glm-5.3", "GLM 5.3"),
     "kimi-k3-1-pro": ("moonshotai/kimi-k3.1-pro", "Kimi K3.1 Pro"),
     "deepseek-v4-1-flash": ("deepseek/deepseek-v4.1-flash", "DeepSeek V4.1 Flash"),
-    "deepseek-v4-1-flash-1214": ("deepseek/deepseek-v4.1-flash-1214", "DeepSeek V4.1 Flash 1214"),
+    MAPLE_FLASH_1214_NATIVE_ID: (DEEPSEEK_FLASH_1214, "DeepSeek V4.1 Flash 1214"),
+    MAPLE_UNCENSORED_1214_NATIVE_ID: (MAPLE_UNCENSORED_1214_MODEL_ID, "DeepSeek V4.1 Flash 1214 Uncensored"),
     "gpt-oss-120b": ("openai/gpt-oss-120b", "OpenAI GPT-OSS 120B"),
     "gemma4-31b": ("google/gemma-4-31b-it", "Gemma 4 31B"),
     "llama3-3-70b": ("meta-llama/llama-3.3-70b-instruct", "Llama 3.3 70B"),

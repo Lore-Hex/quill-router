@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
@@ -748,101 +749,107 @@ func (unreachable) RoundTrip(*http.Request) (*http.Response, error) {
 }
 
 // TestTheCountIsOffTheHandlersPath: with the mix worker held inside its
-// read of the cache, the edge, served over a real connection, answers the
-// pass, and then answers a second request on the same keep-alive
+// read of the cache, the edge, served over a connection (a pipe), answers
+// the pass, and then answers a second request on the same keep-alive
 // connection, which net/http reads only once the first handler has
 // returned; and a pass whose Python cannot be reached gets its 502 at once.
 // Each pass's mix is counted once the read is let go.
 func TestTheCountIsOffTheHandlersPath(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "pass:body.float")
-	held := map[string]string{c.Facts.Key.LookupHash: c.Facts.Key.WorkspaceID}
-	serve := func(h *decideEdge) (*blockingPeekCache, *http.Client, *httptest.Server) {
-		cache := &blockingPeekCache{KeyCache: h.cache, held: held, entered: make(chan struct{}),
-			release: make(chan struct{})}
-		h.edge.decider.cfg.Cache = cache
-		srv := httptest.NewServer(h.edge)
-		t.Cleanup(srv.Close)
-		t.Cleanup(func() {
-			select {
-			case <-cache.release:
-			default:
-				close(cache.release)
+	synctest.Test(t, func(t *testing.T) {
+		held := map[string]string{c.Facts.Key.LookupHash: c.Facts.Key.WorkspaceID}
+		serve := func(h *decideEdge) (*blockingPeekCache, *http.Client, *httptest.Server) {
+			cache := &blockingPeekCache{KeyCache: h.cache, held: held, entered: make(chan struct{}),
+				release: make(chan struct{})}
+			h.edge.decider.cfg.Cache = cache
+			srv, pl := newPipeServer(10010, false, nil, h.edge)
+			t.Cleanup(srv.Close)
+			t.Cleanup(func() {
+				select {
+				case <-cache.release:
+				default:
+					close(cache.release)
+				}
+			})
+			client := &http.Client{Timeout: time.Minute,
+				Transport: &http.Transport{MaxConnsPerHost: 1, DisableCompression: true, DialContext: pl.dial}}
+			t.Cleanup(client.CloseIdleConnections)
+			return cache, client, srv
+		}
+		post := func(client *http.Client, url string, reused *bool) (int, error) {
+			req, err := http.NewRequest(http.MethodPost, url+c.Request.Path, bytes.NewReader(c.body()))
+			if err != nil {
+				return 0, err
 			}
-		})
-		client := &http.Client{Timeout: 5 * time.Second,
-			Transport: &http.Transport{MaxConnsPerHost: 1, DisableCompression: true}}
-		t.Cleanup(client.CloseIdleConnections)
-		return cache, client, srv
-	}
-	post := func(client *http.Client, url string, reused *bool) (int, error) {
-		req, err := http.NewRequest(http.MethodPost, url+c.Request.Path, bytes.NewReader(c.body()))
-		if err != nil {
-			return 0, err
+			req.Header = c.header()
+			if reused != nil {
+				req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+					GotConn: func(info httptrace.GotConnInfo) { *reused = info.Reused }}))
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				return 0, err
+			}
+			defer resp.Body.Close()
+			_, err = io.Copy(io.Discard, resp.Body)
+			return resp.StatusCode, err
 		}
-		req.Header = c.header()
-		if reused != nil {
-			req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
-				GotConn: func(info httptrace.GotConnInfo) { *reused = info.Reused }}))
+		waitEntered := func(cache *blockingPeekCache) {
+			select {
+			case <-cache.entered:
+			case <-time.After(time.Minute):
+				t.Fatal("the mix worker never read the cache")
+			}
 		}
-		resp, err := client.Do(req)
-		if err != nil {
-			return 0, err
-		}
-		defer resp.Body.Close()
-		_, err = io.Copy(io.Discard, resp.Body)
-		return resp.StatusCode, err
-	}
-	waitEntered := func(cache *blockingPeekCache) {
-		select {
-		case <-cache.entered:
-		case <-time.After(5 * time.Second):
-			t.Fatal("the mix worker never read the cache")
-		}
-	}
 
-	h := newDecideEdge(t, f, c, nil)
-	cache, client, srv := serve(h)
-	url := srv.URL
-	if code, err := post(client, url, nil); err != nil || code != http.StatusTeapot {
-		t.Fatalf("the first pass: %d %v", code, err)
-	}
-	waitEntered(cache)
-	reused := false
-	if code, err := post(client, url, &reused); err != nil || code != http.StatusTeapot || !reused {
-		t.Fatalf("the second request on the connection, the first's count still running: %d %v (reused %v)",
-			code, err, reused)
-	}
-	close(cache.release)
-	// A pass's mix is handed off as its handler returns, and the proxy
-	// flushes each write, so the client can have the second answer whole
-	// before the second hand-off is made. The server's Close returns once
-	// every handler has: both mixes are handed off by then.
-	srv.Close()
-	h.edge.decider.mixPending.Wait()
-	if got := h.edge.DecideCounts(); !maps.Equal(got.PassedEnabled, map[string]int64{gwauth.ReasonFloat: 2}) {
-		t.Fatalf("the two passes' mix: %+v", got)
-	}
+		h := newDecideEdge(t, f, c, newLocalPython())
+		cache, client, srv := serve(h)
+		url := srv.URL
+		began := time.Now()
+		if code, err := post(client, url, nil); err != nil || code != http.StatusTeapot {
+			t.Fatalf("the first pass: %d %v", code, err)
+		}
+		waitEntered(cache)
+		synctest.Wait()
+		reused := false
+		if code, err := post(client, url, &reused); err != nil || code != http.StatusTeapot || !reused {
+			t.Fatalf("the second request on the connection, the first's count still running: %d %v (reused %v)",
+				code, err, reused)
+		}
+		if took := time.Since(began); took != 0 {
+			t.Fatalf("two passes took %v with the count held", took)
+		}
+		close(cache.release)
+		// A pass's mix is handed off as its handler returns, and the proxy
+		// flushes each write, so the client can have the second answer whole
+		// before the second hand-off is made. The server's Close returns once
+		// every handler has: both mixes are handed off by then.
+		srv.Close()
+		h.edge.decider.mixPending.Wait()
+		if got := h.edge.DecideCounts(); !maps.Equal(got.PassedEnabled, map[string]int64{gwauth.ReasonFloat: 2}) {
+			t.Fatalf("the two passes' mix: %+v", got)
+		}
 
-	// Python not reached: the ErrorHandler's 502, which net/http sends only
-	// as the handler returns, comes while the count is held.
-	h = newDecideEdge(t, f, c, nil)
-	h.edge.proxy.Transport = tracedTransport{base: unreachable{}}
-	cache, client, srv = serve(h)
-	url = srv.URL
-	start := time.Now()
-	if code, err := post(client, url, nil); err != nil || code != http.StatusBadGateway {
-		t.Fatalf("the unreachable pass: %d %v", code, err)
-	}
-	waitEntered(cache)
-	took := time.Since(start)
-	close(cache.release)
-	h.edge.decider.mixPending.Wait()
-	if got := h.edge.DecideCounts(); !maps.Equal(got.Passed, map[string]int64{gwauth.ReasonFloat: 1}) ||
-		!maps.Equal(got.PassedEnabled, map[string]int64{gwauth.ReasonFloat: 1}) ||
-		!maps.Equal(got.FloatAt, map[string]int64{gwauth.FloatAtMetadata: 1}) {
-		t.Fatalf("the unreachable pass's mix (502 in %v): %+v", took, got)
-	}
+		// Python not reached: the ErrorHandler's 502, which net/http sends only
+		// as the handler returns, comes while the count is held.
+		h = newDecideEdge(t, f, c, newLocalPython())
+		h.edge.proxy.Transport = tracedTransport{base: unreachable{}}
+		cache, client, srv = serve(h)
+		url = srv.URL
+		began = time.Now()
+		if code, err := post(client, url, nil); err != nil || code != http.StatusBadGateway || time.Since(began) != 0 {
+			t.Fatalf("the unreachable pass: %d %v after %v", code, err, time.Since(began))
+		}
+		waitEntered(cache)
+		close(cache.release)
+		h.edge.decider.mixPending.Wait()
+		if got := h.edge.DecideCounts(); !maps.Equal(got.Passed, map[string]int64{gwauth.ReasonFloat: 1}) ||
+			!maps.Equal(got.PassedEnabled, map[string]int64{gwauth.ReasonFloat: 1}) ||
+			!maps.Equal(got.FloatAt, map[string]int64{gwauth.FloatAtMetadata: 1}) {
+			t.Fatalf("the unreachable pass's mix: %+v", got)
+		}
+	})
 }
 
 // TestACohortPassCarriesNoLookupHash: the proxy carries a lookup hash for
@@ -884,43 +891,47 @@ func TestACohortPassCarriesNoLookupHash(t *testing.T) {
 func TestAFullMixQueueDropsAndCounts(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "pass:body.float")
-	h := newDecideEdge(t, f, c, nil)
-	cache := &blockingPeekCache{KeyCache: h.cache, held: map[string]string{"lh": "ws"},
-		entered: make(chan struct{}), release: make(chan struct{})}
-	h.edge.decider.cfg.Cache = cache
-	// A failure before the read is let go must not leave WaitDecide waiting
-	// on the held worker (cleanups run last first: this one before it).
-	released := sync.OnceFunc(func() { close(cache.release) })
-	t.Cleanup(released)
-	enabled := func(string) bool { return true }
-	mix := func() *pendingMix { return &pendingMix{reason: "r", lookupHash: "lh", enabled: enabled} }
-	dp := h.edge.decider
-	dp.handOff(mix())
-	select {
-	case <-cache.entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the worker never read")
-	}
-	for range mixQueue + 2 {
+	synctest.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, c, newLocalPython())
+		cache := &blockingPeekCache{KeyCache: h.cache, held: map[string]string{"lh": "ws"},
+			entered: make(chan struct{}), release: make(chan struct{})}
+		h.edge.decider.cfg.Cache = cache
+		// A failure before the read is let go must not leave WaitDecide waiting
+		// on the held worker (cleanups run last first: this one before it).
+		released := sync.OnceFunc(func() { close(cache.release) })
+		t.Cleanup(released)
+		enabled := func(string) bool { return true }
+		mix := func() *pendingMix { return &pendingMix{reason: "r", lookupHash: "lh", enabled: enabled} }
+		dp := h.edge.decider
 		dp.handOff(mix())
-	}
-	if got := h.edge.DecideCounts(); got.MixDropped != 2 {
-		t.Fatalf("%d dropped with the queue full, want 2", got.MixDropped)
-	}
-	released()
-	dp.mixPending.Wait()
-	if got := h.edge.DecideCounts(); got.PassedEnabled["r"] != mixQueue+1 || got.MixDropped != 2 {
-		t.Fatalf("counted %d, dropped %d", got.PassedEnabled["r"], got.MixDropped)
-	}
-	dp.flush()
-	if !strings.Contains(h.logs.all(), " mix_dropped=2") {
-		t.Fatalf("the line: %s", h.logs.all())
-	}
-	h.edge.WaitDecide()
-	dp.handOff(mix())
-	if got := h.edge.DecideCounts(); got.MixDropped != 3 || got.PassedEnabled["r"] != mixQueue+1 {
-		t.Fatalf("after the stop: counted %d, dropped %d", got.PassedEnabled["r"], got.MixDropped)
-	}
+		select {
+		case <-cache.entered:
+		case <-time.After(time.Minute):
+			t.Fatal("the worker never read")
+		}
+		atNoCost(t, "hand-offs past a full queue", func() {
+			for range mixQueue + 2 {
+				dp.handOff(mix())
+			}
+		})
+		if got := h.edge.DecideCounts(); got.MixDropped != 2 {
+			t.Fatalf("%d dropped with the queue full, want 2", got.MixDropped)
+		}
+		released()
+		dp.mixPending.Wait()
+		if got := h.edge.DecideCounts(); got.PassedEnabled["r"] != mixQueue+1 || got.MixDropped != 2 {
+			t.Fatalf("counted %d, dropped %d", got.PassedEnabled["r"], got.MixDropped)
+		}
+		dp.flush()
+		if !strings.Contains(h.logs.all(), " mix_dropped=2") {
+			t.Fatalf("the line: %s", h.logs.all())
+		}
+		h.edge.WaitDecide()
+		dp.handOff(mix())
+		if got := h.edge.DecideCounts(); got.MixDropped != 3 || got.PassedEnabled["r"] != mixQueue+1 {
+			t.Fatalf("after the stop: counted %d, dropped %d", got.PassedEnabled["r"], got.MixDropped)
+		}
+	})
 }
 
 // TestAHandOffNeverStrandsAMixAtTheStop: hand-offs racing the stop, over
@@ -958,7 +969,7 @@ func TestAHandOffNeverStrandsAMixAtTheStop(t *testing.T) {
 		}()
 		select {
 		case <-done:
-		case <-time.After(10 * time.Second):
+		case <-time.After(time.Minute):
 			t.Fatalf("round %d: the stop still waits on a mix no worker will count", round)
 		}
 		dp.mu.Lock()
@@ -1004,44 +1015,38 @@ func TestAQueuedMixHoldsABodyOnlyWhenItNeedsIt(t *testing.T) {
 func TestWaitDecideCountsTheMixesStillQueued(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "pass:body.float")
-	h := newDecideEdge(t, f, c, nil)
-	cache := &blockingPeekCache{KeyCache: h.cache, held: map[string]string{"lh": "ws"},
-		entered: make(chan struct{}), release: make(chan struct{})}
-	h.edge.decider.cfg.Cache = cache
-	released := sync.OnceFunc(func() { close(cache.release) })
-	t.Cleanup(released)
-	enabled := func(string) bool { return true }
-	for range 5 {
-		h.edge.decider.handOff(&pendingMix{reason: "r", lookupHash: "lh", enabled: enabled})
-	}
-	select {
-	case <-cache.entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the worker never read")
-	}
-	done := make(chan struct{})
-	go func() {
-		h.edge.WaitDecide()
-		close(done)
-	}()
-	select {
-	case <-done:
-		t.Fatal("WaitDecide returned with mixes still queued")
-	case <-time.After(100 * time.Millisecond):
-	}
-	released()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("WaitDecide did not return once the mixes were counted")
-	}
-	var last string
-	for _, l := range strings.Split(h.logs.all(), "\n") {
-		if strings.Contains(l, "fastpath edge decide: ") {
-			last = l
+	synctest.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, c, newLocalPython())
+		cache := &blockingPeekCache{KeyCache: h.cache, held: map[string]string{"lh": "ws"},
+			entered: make(chan struct{}), release: make(chan struct{})}
+		h.edge.decider.cfg.Cache = cache
+		released := sync.OnceFunc(func() { close(cache.release) })
+		t.Cleanup(released)
+		enabled := func(string) bool { return true }
+		for range 5 {
+			h.edge.decider.handOff(&pendingMix{reason: "r", lookupHash: "lh", enabled: enabled})
 		}
-	}
-	if !strings.Contains(last, ` passed_enabled={"r":5} `) {
-		t.Fatalf("the last line: %s", last)
-	}
+		select {
+		case <-cache.entered:
+		case <-time.After(time.Minute):
+			t.Fatal("the worker never read")
+		}
+		done := make(chan struct{})
+		go func() {
+			h.edge.WaitDecide()
+			close(done)
+		}()
+		stillHeld(t, done, "WaitDecide returned with mixes still queued")
+		released()
+		atOnce(t, done, "WaitDecide did not return once the mixes were counted")
+		var last string
+		for _, l := range strings.Split(h.logs.all(), "\n") {
+			if strings.Contains(l, "fastpath edge decide: ") {
+				last = l
+			}
+		}
+		if !strings.Contains(last, ` passed_enabled={"r":5} `) {
+			t.Fatalf("the last line: %s", last)
+		}
+	})
 }

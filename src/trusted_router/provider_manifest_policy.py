@@ -13,6 +13,7 @@ from trusted_router.provider_contracts import (
     KEV_DECISION,
     KEV_NATIVE,
     NEMOTRON_DECISION,
+    ONTON_NEURAL,
     SOLAR_DECISIONS,
     baseten_systemone_model_reviewed,
 )
@@ -55,11 +56,14 @@ EXPIRING_PROVIDER_MANIFEST_SLUGS = frozenset(
         "hixtube",
         "muna",
         "negbeta",
+        "onton",
         "particle",
         "primalabs",
         "liquid",
         "lyber",
         "doubleword",
+        "hetzner",
+        "lithosai",
         "coralbricks",
         "boundless",
         "zro",
@@ -86,7 +90,6 @@ EXPIRING_PROVIDER_MANIFEST_SLUGS = frozenset(
 ROW_ONLY_PRICE_DEADLINES = {
     "deepinfra": frozenset(DEEPINFRA_DECISIONS),
     "siliconflow": frozenset({KEV_DECISION}),
-    "bfl": frozenset({"black-forest-labs/flux-3-1-image"}),
     "deepseek": frozenset({DEEPSEEK_FLASH_1214}),
 }
 PROVIDER_MANIFEST_MAX_AGE_DAYS = 14
@@ -205,7 +208,22 @@ def request_billed_transcription_price_is_valid(row: dict[str, Any]) -> bool:
     )
 
 
-def _provider_manifest_row_price_is_valid(row: dict[str, Any]) -> bool:
+def onton_intro_price_is_valid(row: dict[str, Any]) -> bool:
+    """Only the reviewed Neural tariff may have two explicit zero rates."""
+    return (
+        row.get("id") == row.get("upstream_id") == ONTON_NEURAL
+        and row.get("model_type") == "chat"
+        and row.get("billing_unit", "tokens") == "tokens"
+        and all(type(row.get(field)) is int and row[field] == 0 for field in (
+            "input_token_price_per_m", "output_token_price_per_m",
+        ))
+        and not {"price_tiers", "cached_input_token_price_per_m", "fixed_request_price_microdollars"}.intersection(row)
+    )
+
+
+def _provider_manifest_row_price_is_valid(row: dict[str, Any], *, provider_slug: str = "") -> bool:
+    if provider_slug == "onton":
+        return onton_intro_price_is_valid(row)
     model_type = row.get("model_type") or "chat"
     try:
         if model_type == "chat":
@@ -344,7 +362,7 @@ def provider_manifest_valid_until(
         model_id = row.get("id")
         if not isinstance(model_id, str) or not model_id:
             return EXPIRED_PROVIDER_MANIFEST
-        if not _provider_manifest_row_price_is_valid(row):
+        if not _provider_manifest_row_price_is_valid(row, provider_slug=provider_slug):
             return EXPIRED_PROVIDER_MANIFEST
         usable_rows += 1
     if usable_rows == 0:
@@ -384,6 +402,6 @@ def provider_manifest_canary_quarantine_valid_until(
         model_id = row.get("id")
         if not isinstance(model_id, str) or not model_id:
             return EXPIRED_PROVIDER_MANIFEST
-        if not _provider_manifest_row_price_is_valid(row):
+        if not _provider_manifest_row_price_is_valid(row, provider_slug=provider_slug):
             return EXPIRED_PROVIDER_MANIFEST
     return _provider_manifest_generated_deadline(raw, max_age_days)

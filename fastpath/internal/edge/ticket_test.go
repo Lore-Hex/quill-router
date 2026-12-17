@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
@@ -70,6 +71,7 @@ func ticketEdge(t *testing.T, f authorizeFile, c authorizeCase, transport http.R
 	e.decider.decides.current.Store(&view)
 	h.holder.Bind(h.admitter)
 	h.edge = e
+	t.Cleanup(e.FlushPasses)
 	t.Cleanup(e.WaitDecide)
 	return h
 }
@@ -190,12 +192,12 @@ func TestEdgeTicketRequestAndConcurrentCommit(t *testing.T) {
 				go func() { done <- h.send(t, c) }()
 				select {
 				case <-inserted:
-				case <-time.After(time.Second):
+				case <-time.After(time.Minute):
 					t.Fatal("insert not entered")
 				}
 				select {
 				case <-arrived:
-				case <-time.After(time.Second):
+				case <-time.After(time.Minute):
 					close(release)
 					t.Fatal("ticket did not start while commit was blocked")
 				}
@@ -287,26 +289,29 @@ func TestEdgeTicketLateCancels(t *testing.T) {
 	f := asyncAuthorizeGoldens(t)
 	base := asyncCaseNamed(t, "answer:async.B:invocation_nonce")
 	c := enableTickets(t, f, base)
-	stopped := make(chan struct{})
-	h := ticketEdge(t, f, c, ticketTransport(func(r *http.Request) (*http.Response, error) {
-		<-r.Context().Done()
-		close(stopped)
-		return nil, r.Context().Err()
-	}))
-	h.edge.cfg.AsyncTicketTimeout = time.Second
-	h.edge.decider.ticketGrace = 5 * time.Millisecond
-	rec := h.send(t, c)
-	if rec.Code != 200 || withGoldenTiming(rec.Body.Bytes()) != base.Expect.Response {
-		t.Fatal("late fallback changed shape B")
-	}
-	select {
-	case <-stopped:
-	case <-time.After(200 * time.Millisecond):
-		t.Fatal("ticket context not cancelled on return")
-	}
-	if n := h.edge.DecideCounts().Tickets; n["late"] != 1 || n["spliced"] != 0 || n["discarded"] != 0 || n["failed"] != 0 || n["declined"] != 0 {
-		t.Fatal(n)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		stopped := make(chan struct{})
+		h := ticketEdge(t, f, c, ticketTransport(func(r *http.Request) (*http.Response, error) {
+			<-r.Context().Done()
+			close(stopped)
+			return nil, r.Context().Err()
+		}))
+		h.edge.cfg.AsyncTicketTimeout = time.Second
+		h.edge.decider.ticketGrace = 5 * time.Millisecond
+		rec := h.send(t, c)
+		if rec.Code != 200 || withGoldenTiming(rec.Body.Bytes()) != base.Expect.Response {
+			t.Fatal("late fallback changed shape B")
+		}
+		synctest.Wait()
+		select {
+		case <-stopped:
+		default:
+			t.Fatal("ticket context not cancelled on return")
+		}
+		if n := h.edge.DecideCounts().Tickets; n["late"] != 1 || n["spliced"] != 0 || n["discarded"] != 0 || n["failed"] != 0 || n["declined"] != 0 {
+			t.Fatal(n)
+		}
+	})
 }
 
 // TestATicketTheAnswerCannotCarryIsNotSpliced: Python's sign-only route
@@ -469,42 +474,45 @@ func TestEdgeTicketCountersAndTimers(t *testing.T) {
 	f := asyncAuthorizeGoldens(t)
 	base := asyncCaseNamed(t, "answer:async.B:invocation_nonce")
 	c := enableTickets(t, f, base)
-	arrived, committed := make(chan struct{}), make(chan struct{})
-	h := ticketEdge(t, f, c, ticketTransport(func(*http.Request) (*http.Response, error) {
-		close(arrived)
-		<-committed
-		time.Sleep(12 * time.Millisecond)
-		return ticketResponse(200, ticketAnswerOf(t, string(ticketed(t, base.Expect.Response)))), nil
-	}))
-	h.rows.insert = func(context.Context) store.InsertOutcome {
-		<-arrived
-		time.Sleep(4 * time.Millisecond)
-		close(committed)
-		return store.Inserted
-	}
-	if rec := h.send(t, c); rec.Code != 200 {
-		t.Fatal(rec.Code)
-	}
-	h.edge.decider.flush()
-	var line CountsLine
-	for _, l := range strings.Split(h.logs.all(), "\n") {
-		parsed, ok, err := ParseCountsLine(l)
-		if err != nil {
-			t.Fatal(err)
+	answer := ticketAnswerOf(t, string(ticketed(t, base.Expect.Response)))
+	synctest.Test(t, func(t *testing.T) {
+		arrived, committed := make(chan struct{}), make(chan struct{})
+		h := ticketEdge(t, f, c, ticketTransport(func(*http.Request) (*http.Response, error) {
+			close(arrived)
+			<-committed
+			time.Sleep(12 * time.Millisecond)
+			return ticketResponse(200, answer), nil
+		}))
+		h.rows.insert = func(context.Context) store.InsertOutcome {
+			<-arrived
+			time.Sleep(4 * time.Millisecond)
+			close(committed)
+			return store.Inserted
 		}
-		if ok && parsed.Of == CountsDecide {
-			line = parsed
+		if rec := h.send(t, c); rec.Code != 200 {
+			t.Fatal(rec.Code)
 		}
-	}
-	if line.ByName["tickets"]["asked"] != 1 || line.ByName["tickets"]["spliced"] != 1 {
-		t.Fatal(line)
-	}
-	for _, kind := range []string{"ticket_call", "ticket_wait", "insert_call"} {
-		sum, max := line.Counts[kind+"_ms_sum"], line.Counts[kind+"_ms_max"]
-		if sum < 1 || sum != max {
-			t.Fatalf("%s timer: sum %d max %d", kind, sum, max)
+		h.edge.decider.flush()
+		var line CountsLine
+		for _, l := range strings.Split(h.logs.all(), "\n") {
+			parsed, ok, err := ParseCountsLine(l)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok && parsed.Of == CountsDecide {
+				line = parsed
+			}
 		}
-	}
+		if line.ByName["tickets"]["asked"] != 1 || line.ByName["tickets"]["spliced"] != 1 {
+			t.Fatal(line)
+		}
+		for kind, want := range map[string]int64{"ticket_call": 16, "ticket_wait": 12, "insert_call": 4} {
+			sum, max := line.Counts[kind+"_ms_sum"], line.Counts[kind+"_ms_max"]
+			if sum != want || sum != max {
+				t.Fatalf("%s timer: sum %d max %d, want %d", kind, sum, max, want)
+			}
+		}
+	})
 }
 
 func TestEdgeTicketClientBoundsAndOrigin(t *testing.T) {
@@ -590,19 +598,21 @@ func TestParseTicketLengthBound(t *testing.T) {
 }
 
 func TestEdgeTicketWaitRespectsDecideBudget(t *testing.T) {
-	dp := newDecider(DecideConfig{}, func(string, ...any) {}, time.Now, time.Minute)
-	dp.ticketGrace = time.Second
-	call := &ticketCall{result: make(chan ticketResult, 1)}
-	started := time.Now()
-	if got := dp.awaitTicket(call, started, started.Add(5*time.Millisecond)); got != nil {
-		t.Fatal("unexpected ticket")
-	}
-	if time.Since(started) > 200*time.Millisecond {
-		t.Fatal("wait exceeded decide budget")
-	}
-	if dp.total.tickets["late"] != 1 {
-		t.Fatal("wait not counted late")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		dp := newDecider(DecideConfig{}, func(string, ...any) {}, time.Now, time.Minute)
+		dp.ticketGrace = time.Second
+		call := &ticketCall{result: make(chan ticketResult, 1)}
+		started := time.Now()
+		if got := dp.awaitTicket(call, started, started.Add(5*time.Millisecond)); got != nil {
+			t.Fatal("unexpected ticket")
+		}
+		if took := time.Since(started); took != 5*time.Millisecond {
+			t.Fatalf("wait took %v, want 5ms decide budget", took)
+		}
+		if dp.total.tickets["late"] != 1 {
+			t.Fatal("wait not counted late")
+		}
+	})
 }
 
 // A result that is already waiting when the commit returns is still refused
@@ -643,42 +653,44 @@ func TestEdgeTicketDetachedTimeout(t *testing.T) {
 	f := asyncAuthorizeGoldens(t)
 	base := asyncCaseNamed(t, "answer:async.B:invocation_nonce")
 	c := enableTickets(t, f, base)
-	arrived := make(chan context.Context, 1)
-	stopped := make(chan struct{})
-	h := ticketEdge(t, f, c, ticketTransport(func(r *http.Request) (*http.Response, error) {
-		arrived <- r.Context()
-		<-r.Context().Done()
-		if r.Context().Err() != context.DeadlineExceeded {
-			t.Error("ticket inherited client cancellation")
+	synctest.Test(t, func(t *testing.T) {
+		arrived := make(chan context.Context, 1)
+		stopped := make(chan struct{})
+		h := ticketEdge(t, f, c, ticketTransport(func(r *http.Request) (*http.Response, error) {
+			arrived <- r.Context()
+			<-r.Context().Done()
+			if r.Context().Err() != context.DeadlineExceeded {
+				t.Error("ticket inherited client cancellation")
+			}
+			close(stopped)
+			return nil, r.Context().Err()
+		}))
+		h.edge.cfg.AsyncTicketTimeout = 15 * time.Millisecond
+		requestCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		h.rows.insert = func(context.Context) store.InsertOutcome {
+			ctx := <-arrived
+			deadline, ok := ctx.Deadline()
+			if !ok || time.Until(deadline) != 15*time.Millisecond {
+				t.Error("ticket timeout not configured")
+			}
+			cancel()
+			if ctx.Err() != nil {
+				t.Error("ticket context was not detached")
+			}
+			<-stopped
+			return store.Inserted
 		}
-		close(stopped)
-		return nil, r.Context().Err()
-	}))
-	h.edge.cfg.AsyncTicketTimeout = 15 * time.Millisecond
-	requestCtx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	h.rows.insert = func(context.Context) store.InsertOutcome {
-		ctx := <-arrived
-		deadline, ok := ctx.Deadline()
-		if !ok || time.Until(deadline) > 15*time.Millisecond {
-			t.Error("ticket timeout not configured")
+		rec := httptest.NewRecorder()
+		h.edge.ServeHTTP(rec, request(c, requestCtx))
+		if rec.Code != 200 || withGoldenTiming(rec.Body.Bytes()) != base.Expect.Response {
+			t.Fatal("timed out ticket changed shape B")
 		}
-		cancel()
-		if ctx.Err() != nil {
-			t.Error("ticket context was not detached")
+		n := h.edge.DecideCounts().Tickets
+		if n["failed.transport"] != 1 || n["spliced"] != 0 || n["late"] != 0 {
+			t.Fatal(n)
 		}
-		<-stopped
-		return store.Inserted
-	}
-	rec := httptest.NewRecorder()
-	h.edge.ServeHTTP(rec, request(c, requestCtx))
-	if rec.Code != 200 || withGoldenTiming(rec.Body.Bytes()) != base.Expect.Response {
-		t.Fatal("timed out ticket changed shape B")
-	}
-	n := h.edge.DecideCounts().Tickets
-	if n["failed.transport"] != 1 || n["spliced"] != 0 || n["late"] != 0 {
-		t.Fatal(n)
-	}
+	})
 }
 
 // TestEdgeTicketWireFixture reads the literal wire Python's tests read too

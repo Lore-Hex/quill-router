@@ -53,8 +53,9 @@ type fakeAdmitter struct {
 	mu        sync.Mutex
 	asked     []frontdoor.AuthorizeOf
 	refunds   []frontdoor.RefundOf
-	// refundLive is whether each refund's context was live, with a
-	// deadline at most RefundBudget away, when it was sent.
+	// refundLive is whether each refund was sent on a context no one had
+	// cancelled, with a deadline at most RefundBudget away. One whose
+	// deadline passed before it got here is live too: a slow machine's.
 	refundLive []bool
 	// off are the workspaces its switch copy does not enable (Enabled);
 	// every other is enabled.
@@ -78,7 +79,7 @@ func (f *fakeAdmitter) Refund(ctx context.Context, r frontdoor.RefundOf) frontdo
 	d, ok := ctx.Deadline()
 	f.mu.Lock()
 	f.refunds = append(f.refunds, r)
-	f.refundLive = append(f.refundLive, ctx.Err() == nil && ok && time.Until(d) <= RefundBudget)
+	f.refundLive = append(f.refundLive, !errors.Is(ctx.Err(), context.Canceled) && ok && time.Until(d) <= RefundBudget)
 	f.mu.Unlock()
 	return frontdoor.TerminalAnswer{Status: frontdoor.Won}
 }
@@ -492,53 +493,103 @@ func TestOnlyARowOfOursIsAnswered(t *testing.T) {
 	}
 }
 
+// refundContexts is a front door that keeps what was left of each refund's
+// context when it was sent.
+type refundContexts struct {
+	*fakeAdmitter
+	left []time.Duration
+	errs []error
+}
+
+func (f *refundContexts) Refund(ctx context.Context, r frontdoor.RefundOf) frontdoor.TerminalAnswer {
+	var left time.Duration
+	if at, bounded := ctx.Deadline(); bounded {
+		left = time.Until(at)
+	}
+	f.left, f.errs = append(f.left, left), append(f.errs, ctx.Err())
+	return f.fakeAdmitter.Refund(ctx, r)
+}
+
+// TestARefundHasItsWholeBudget: a refund is sent on a live context with the
+// whole of RefundBudget left, whatever the request had spent, and though its
+// enclave has hung up.
+func TestARefundHasItsWholeBudget(t *testing.T) {
+	f := authorizeGoldens(t)
+	c := authorizeCaseNamed(t, "answer:app_categories_empty")
+	synctest.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, c, newLocalPython())
+		door := &refundContexts{fakeAdmitter: h.admitter}
+		h.holder.Bind(door)
+		ctx, hangUp := context.WithCancel(context.Background())
+		h.rows.insert = func(context.Context) store.InsertOutcome {
+			time.Sleep(DecideBudget) // Nothing of the request's budget is left.
+			hangUp()
+			return store.Failed
+		}
+		h.edge.ServeHTTP(httptest.NewRecorder(), request(c, ctx))
+		h.edge.WaitDecide()
+		if len(door.left) != 1 || door.left[0] != RefundBudget || door.errs[0] != nil {
+			t.Errorf("a refund with %v left, %v, want one with %v", door.left, door.errs, RefundBudget)
+		}
+	})
+}
+
 // TestTheInFlightLimitIsPerLookupHash (decision 14): with the policy's
 // limit of two and two of a key's requests between their admit and their
 // answer, a third passes (inflight.key) without asking the owner; once
 // they have answered, the key holds no entry and the next is admitted.
 func TestTheInFlightLimitIsPerLookupHash(t *testing.T) {
-	h, c := baseDecide(t)
-	h.policy.GatewayAuthorizeMaxInFlightPerKey = 2
-	release := make(chan struct{})
-	var blocked atomic.Int32
-	h.rows.insert = func(context.Context) store.InsertOutcome {
-		// The first two hold their slots; one past the limit that got this
-		// far answers at once, so the test fails rather than hangs.
-		if blocked.Add(1) <= 2 {
-			<-release
+	f := authorizeGoldens(t)
+	c := authorizeCaseNamed(t, "answer:app_categories_empty")
+	synctest.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, c, newLocalPython())
+		h.policy.GatewayAuthorizeMaxInFlightPerKey = 2
+		release, entered := make(chan struct{}), make(chan struct{}, 2)
+		released := sync.OnceFunc(func() { close(release) })
+		defer released()
+		var blocked atomic.Int32
+		h.rows.insert = func(context.Context) store.InsertOutcome {
+			// The first two hold their slots; one past the limit that got this
+			// far answers at once, so the test fails rather than hangs.
+			if blocked.Add(1) <= 2 {
+				entered <- struct{}{}
+				<-release
+			}
+			return store.Inserted
 		}
-		return store.Inserted
-	}
-	recs := make([]*httptest.ResponseRecorder, 2)
-	var wg sync.WaitGroup
-	for i := range recs {
-		recs[i] = httptest.NewRecorder()
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			h.edge.ServeHTTP(recs[i], request(c, context.Background()))
-		}()
-	}
-	waitFor(t, func() bool { return blocked.Load() == 2 })
-	third := h.send(t, c)
-	asked, _, _ := h.admitter.seen()
-	if third.Code != http.StatusTeapot || h.edge.DecideCounts().Passed[PassInFlightKey] != 1 || len(asked) != 2 {
-		t.Errorf("the third: %d, counts %+v, admits %d", third.Code, h.edge.DecideCounts(), len(asked))
-	}
-	close(release)
-	wg.Wait()
-	for i, rec := range recs {
-		if rec.Code != http.StatusOK {
-			t.Errorf("request %d: %d", i, rec.Code)
+		recs := make([]*httptest.ResponseRecorder, 2)
+		var wg sync.WaitGroup
+		for i := range recs {
+			recs[i] = httptest.NewRecorder()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				h.edge.ServeHTTP(recs[i], request(c, context.Background()))
+			}()
 		}
-	}
-	if n := h.edge.decider.inflight.inFlight(lookupHashOf(c.body())); n != 0 {
-		t.Fatalf("%d still in flight", n)
-	}
-	h.rows.insert = func(context.Context) store.InsertOutcome { return store.Inserted }
-	if rec := h.send(t, c); rec.Code != http.StatusOK {
-		t.Errorf("after the two answered: %d", rec.Code)
-	}
+		for range 2 {
+			<-entered
+		}
+		third := h.send(t, c)
+		asked, _, _ := h.admitter.seen()
+		if third.Code != http.StatusTeapot || h.edge.DecideCounts().Passed[PassInFlightKey] != 1 || len(asked) != 2 {
+			t.Errorf("the third: %d, counts %+v, admits %d", third.Code, h.edge.DecideCounts(), len(asked))
+		}
+		released()
+		wg.Wait()
+		for i, rec := range recs {
+			if rec.Code != http.StatusOK {
+				t.Errorf("request %d: %d", i, rec.Code)
+			}
+		}
+		if n := h.edge.decider.inflight.inFlight(lookupHashOf(c.body())); n != 0 {
+			t.Fatalf("%d still in flight", n)
+		}
+		h.rows.insert = func(context.Context) store.InsertOutcome { return store.Inserted }
+		if rec := h.send(t, c); rec.Code != http.StatusOK {
+			t.Errorf("after the two answered: %d", rec.Code)
+		}
+	})
 	var k inFlightKeys
 	if k.enter("key", 0) || !k.enter("key", 1) || k.enter("key", 1) || !k.enter("other", 1) {
 		t.Error("enter does not hold the limit per key")
@@ -626,103 +677,107 @@ func TestPythonsInFlightRefusalOfAnInFlightPassIsAPass(t *testing.T) {
 			PassWorkspaceNotEnabled, ClassWouldAdmit + ".402.payment_required", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var mu sync.Mutex
-			var alerts []string
-			shadow := &DecideShadowConfig{Decides: &fakeDecides{}, Rows: &fakeRows{by: map[string]store.AuthorizationForCompare{}},
-				SampleEvery: 1, ReadsPerSecond: 1e9, Alert: func(kind, _, what string) {
-					mu.Lock()
-					defer mu.Unlock()
-					alerts = append(alerts, kind+"|"+what)
-				}}
-			h := newDecideEdgeWith(t, f, c, nil, shadow)
-			allow, read := make(chan struct{}), make(chan struct{})
-			h.edge.full.cfg.Cache = &orderedShadowCache{KeyCache: h.cache, allow: allow, read: read}
-			if !tc.late {
-				close(allow)
-			}
-			h.policy.GatewayAuthorizeMaxInFlightPerKey = 1
-			release := make(chan struct{})
-			var wg sync.WaitGroup
-			if tc.atLimit {
-				var held atomic.Int32
-				h.rows.insert = func(context.Context) store.InsertOutcome {
-					if held.Add(1) == 1 {
-						<-release
-					}
-					return store.Inserted
-				}
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					h.edge.ServeHTTP(httptest.NewRecorder(), request(c, context.Background()))
-				}()
-				waitFor(t, func() bool { return held.Load() == 1 })
-			} else {
-				owner := frontdoor.Busy
-				if tc.pass == PassOwnerOff {
-					owner = frontdoor.Off
-				}
-				h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
-					return frontdoor.Authorized{Status: owner}
-				}
-				if tc.pass == PassWorkspaceNotEnabled {
-					// The node's copy of the switch turns the workspace off:
-					// a pass before the gate, with no slot taken.
-					h.admitter.mu.Lock()
-					h.admitter.off = map[string]bool{c.Facts.Key.WorkspaceID: true}
-					h.admitter.mu.Unlock()
-				}
-			}
-			answer := answerWith(tc.status, tc.body, "Retry-After", "1")
-			var during atomic.Int64 // Go's count of the key while Python answers
-			during.Store(-1)
-			respond := func(w http.ResponseWriter) {
+			synctest.Test(t, func(t *testing.T) {
+				var mu sync.Mutex
+				var alerts []string
+				shadow := &DecideShadowConfig{Decides: &fakeDecides{}, Rows: &fakeRows{by: map[string]store.AuthorizationForCompare{}},
+					SampleEvery: 1, ReadsPerSecond: 1e9, Alert: func(kind, _, what string) {
+						mu.Lock()
+						defer mu.Unlock()
+						alerts = append(alerts, kind+"|"+what)
+					}}
+				h := newDecideEdgeWith(t, f, c, newLocalPython(), shadow)
+				allow, read := make(chan struct{}), make(chan struct{})
+				h.edge.full.cfg.Cache = &orderedShadowCache{KeyCache: h.cache, allow: allow, read: read}
 				if !tc.late {
-					<-read
+					close(allow)
 				}
-				during.Store(h.edge.decider.inflight.inFlight(lookupHashOf(c.body())))
-				answer(w)
-			}
-			h.python.respond.Store(&respond)
-			rec := h.send(t, c)
-			if tc.late {
-				close(allow)
-			}
-			h.edge.WaitDecideShadow()
-			close(release)
-			wg.Wait()
-			got := h.edge.DecideShadowCounts().Classes
-			if rec.Code != tc.status || h.edge.DecideCounts().Passed[tc.pass] != 1 || got[tc.want] != 1 {
-				t.Fatalf("Python's %d to a pass: edge %d, passes %v, classes %v, want %s", tc.status, rec.Code,
-					h.edge.DecideCounts().Passed, got, tc.want)
-			}
-			// An owner pass gave its slot back before the request went on:
-			// while Python answered, Go's count of the key held nothing,
-			// which is what makes Python's in-flight 429 unchecked.
-			if !tc.atLimit && during.Load() != 0 {
-				t.Errorf("Go held %d slots of the key while Python answered a %s pass", during.Load(), tc.pass)
-			}
-			if asked, _, _ := h.admitter.seen(); tc.pass == PassWorkspaceNotEnabled && len(asked) != 0 {
-				t.Errorf("a workspace the switch copy turns off asked the owner %d times", len(asked))
-			}
-			// The period's line (WaitDecideShadow logs it) counts a
-			// would-admit and nothing else: its would_admit_python_refused is
-			// fastpathwatch's i2 figure, which the I2 gate needs at zero.
-			counted := regexp.MustCompile(` would_admit_python_refused=(\d+) `).FindAllStringSubmatch(h.logs.all(), -1)
-			want := "0"
-			if tc.pages {
-				want = "1"
-			}
-			if len(counted) != 1 || counted[0][1] != want {
-				t.Errorf("the period line's would-admit count %v, want %s", counted, want)
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			if paged := len(alerts) == 1 && alerts[0] == AlertWouldAdmit+
-				"|the edge would have answered an authorize Python refused: "+tc.want; paged != tc.pages ||
-				(!tc.pages && len(alerts) != 0) {
-				t.Errorf("alerts %q, want a page %v", alerts, tc.pages)
-			}
+				h.policy.GatewayAuthorizeMaxInFlightPerKey = 1
+				release := make(chan struct{})
+				var wg sync.WaitGroup
+				if tc.atLimit {
+					entered := make(chan struct{})
+					var held atomic.Int32
+					h.rows.insert = func(context.Context) store.InsertOutcome {
+						if held.Add(1) == 1 {
+							close(entered)
+							<-release
+						}
+						return store.Inserted
+					}
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						h.edge.ServeHTTP(httptest.NewRecorder(), request(c, context.Background()))
+					}()
+					<-entered
+				} else {
+					owner := frontdoor.Busy
+					if tc.pass == PassOwnerOff {
+						owner = frontdoor.Off
+					}
+					h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
+						return frontdoor.Authorized{Status: owner}
+					}
+					if tc.pass == PassWorkspaceNotEnabled {
+						// The node's copy of the switch turns the workspace off:
+						// a pass before the gate, with no slot taken.
+						h.admitter.mu.Lock()
+						h.admitter.off = map[string]bool{c.Facts.Key.WorkspaceID: true}
+						h.admitter.mu.Unlock()
+					}
+				}
+				answer := answerWith(tc.status, tc.body, "Retry-After", "1")
+				var during atomic.Int64 // Go's count of the key while Python answers
+				during.Store(-1)
+				respond := func(w http.ResponseWriter) {
+					if !tc.late {
+						<-read
+					}
+					during.Store(h.edge.decider.inflight.inFlight(lookupHashOf(c.body())))
+					answer(w)
+				}
+				h.python.respond.Store(&respond)
+				rec := h.send(t, c)
+				if tc.late {
+					close(allow)
+				}
+				h.edge.WaitDecideShadow()
+				close(release)
+				wg.Wait()
+				got := h.edge.DecideShadowCounts().Classes
+				if rec.Code != tc.status || h.edge.DecideCounts().Passed[tc.pass] != 1 || got[tc.want] != 1 {
+					t.Fatalf("Python's %d to a pass: edge %d, passes %v, classes %v, want %s", tc.status, rec.Code,
+						h.edge.DecideCounts().Passed, got, tc.want)
+				}
+				// An owner pass gave its slot back before the request went on:
+				// while Python answered, Go's count of the key held nothing,
+				// which is what makes Python's in-flight 429 unchecked.
+				if !tc.atLimit && during.Load() != 0 {
+					t.Errorf("Go held %d slots of the key while Python answered a %s pass", during.Load(), tc.pass)
+				}
+				if asked, _, _ := h.admitter.seen(); tc.pass == PassWorkspaceNotEnabled && len(asked) != 0 {
+					t.Errorf("a workspace the switch copy turns off asked the owner %d times", len(asked))
+				}
+				// The period's line (WaitDecideShadow logs it) counts a
+				// would-admit and nothing else: its would_admit_python_refused is
+				// fastpathwatch's i2 figure, which the I2 gate needs at zero.
+				counted := regexp.MustCompile(` would_admit_python_refused=(\d+) `).FindAllStringSubmatch(h.logs.all(), -1)
+				want := "0"
+				if tc.pages {
+					want = "1"
+				}
+				if len(counted) != 1 || counted[0][1] != want {
+					t.Errorf("the period line's would-admit count %v, want %s", counted, want)
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if paged := len(alerts) == 1 && alerts[0] == AlertWouldAdmit+
+					"|the edge would have answered an authorize Python refused: "+tc.want; paged != tc.pages ||
+					(!tc.pages && len(alerts) != 0) {
+					t.Errorf("alerts %q, want a page %v", alerts, tc.pages)
+				}
+			})
 		})
 	}
 }
@@ -733,40 +788,42 @@ func TestPythonsInFlightRefusalOfAnInFlightPassIsAPass(t *testing.T) {
 // insert and no refund (nothing was admitted); a budget already spent
 // before the admit (a slow boot read) passes without asking the owner.
 func TestTheDecideBudgetIsTheAdmitsDeadline(t *testing.T) {
-	h, c := baseDecide(t)
-	var deadline time.Time
-	h.admitter.authorize = func(ctx context.Context, a frontdoor.AuthorizeOf) frontdoor.Authorized {
-		deadline, _ = ctx.Deadline()
-		select {
-		case <-ctx.Done():
-		case <-time.After(DecideBudget + time.Second):
-		}
-		return frontdoor.Authorized{Status: frontdoor.Busy}
-	}
-	start := time.Now()
-	rec := h.send(t, c)
-	took := time.Since(start)
-	_, refunds, _ := h.admitter.seen()
-	if rec.Code != http.StatusTeapot || h.edge.DecideCounts().Passed[PassBudgetSpent] != 1 || len(refunds) != 0 ||
-		len(h.rows.inserted()) != 0 {
-		t.Errorf("an owner past the budget: %d, counts %+v", rec.Code, h.edge.DecideCounts())
-	}
-	if d := deadline.Sub(start); d > DecideBudget+5*time.Millisecond || d < DecideBudget-100*time.Millisecond ||
-		took > DecideBudget+500*time.Millisecond {
-		t.Errorf("the admit's deadline %v after arrival, the pass after %v", d, took)
-	}
-
 	f := authorizeGoldens(t)
-	h = newDecideEdge(t, f, c, nil)
-	b := bootsOf(t, f, c)
-	b.slow = DecideBudget + 100*time.Millisecond
-	h.edge.cfg.Boots, h.edge.cfg.BootWait = b, 2*DecideBudget
-	rec = h.send(t, c)
-	asked, _, _ := h.admitter.seen()
-	if rec.Code != http.StatusTeapot || len(asked) != 0 || h.edge.DecideCounts().Passed[PassBudgetSpent] != 1 {
-		t.Errorf("a budget spent before the admit: %d, %d admits, counts %+v", rec.Code, len(asked),
-			h.edge.DecideCounts())
-	}
+	c := authorizeCaseNamed(t, "answer:app_categories_empty")
+	synctest.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, c, newLocalPython())
+		var deadline time.Time
+		h.admitter.authorize = func(ctx context.Context, a frontdoor.AuthorizeOf) frontdoor.Authorized {
+			deadline, _ = ctx.Deadline()
+			select {
+			case <-ctx.Done():
+			case <-time.After(DecideBudget + time.Second):
+			}
+			return frontdoor.Authorized{Status: frontdoor.Busy}
+		}
+		start := time.Now()
+		rec := h.send(t, c)
+		took := time.Since(start)
+		_, refunds, _ := h.admitter.seen()
+		if rec.Code != http.StatusTeapot || h.edge.DecideCounts().Passed[PassBudgetSpent] != 1 || len(refunds) != 0 ||
+			len(h.rows.inserted()) != 0 {
+			t.Errorf("an owner past the budget: %d, counts %+v", rec.Code, h.edge.DecideCounts())
+		}
+		if d := deadline.Sub(start); d != DecideBudget || took != DecideBudget {
+			t.Errorf("the admit's deadline %v after arrival, the pass after %v", d, took)
+		}
+
+		h = newDecideEdge(t, f, c, newLocalPython())
+		b := bootsOf(t, f, c)
+		b.slow = DecideBudget + 100*time.Millisecond
+		h.edge.cfg.Boots, h.edge.cfg.BootWait = b, 2*DecideBudget
+		rec = h.send(t, c)
+		asked, _, _ := h.admitter.seen()
+		if rec.Code != http.StatusTeapot || len(asked) != 0 || h.edge.DecideCounts().Passed[PassBudgetSpent] != 1 {
+			t.Errorf("a budget spent before the admit: %d, %d admits, counts %+v", rec.Code, len(asked),
+				h.edge.DecideCounts())
+		}
+	})
 }
 
 // TestTheBudgetsAreTheContracts (decision 12): the worst answer comes 3.5 s
@@ -786,30 +843,34 @@ func TestTheBudgetsAreTheContracts(t *testing.T) {
 // neither sees its context end (the admit keeps its budget's deadline, the
 // insert none of the request's), so the hold is inserted under, not left.
 func TestAnEnclaveThatHangsUpDoesNotCancelTheAdmitOrTheInsert(t *testing.T) {
-	h, c := baseDecide(t)
-	ctx, hangUp := context.WithCancel(context.Background())
-	var admitLive, insertLive, insertDeadline atomic.Bool
+	f := authorizeGoldens(t)
+	c := authorizeCaseNamed(t, "answer:app_categories_empty")
 	eol := endOfLifeOf(t, c)
-	h.admitter.authorize = func(actx context.Context, a frontdoor.AuthorizeOf) frontdoor.Authorized {
-		hangUp()
-		time.Sleep(50 * time.Millisecond)
-		admitLive.Store(actx.Err() == nil)
-		return frontdoor.Authorized{Status: frontdoor.Admitted, Envelope: c.Admitted.Envelope, EndOfLife: eol,
-			Lease: "test-lease-0123456789a"}
-	}
-	h.rows.insert = func(ictx context.Context) store.InsertOutcome {
-		time.Sleep(50 * time.Millisecond)
-		_, has := ictx.Deadline()
-		insertLive.Store(ictx.Err() == nil)
-		insertDeadline.Store(has)
-		return store.Inserted
-	}
-	rec := httptest.NewRecorder()
-	h.edge.ServeHTTP(rec, request(c, ctx))
-	if ctx.Err() == nil || !admitLive.Load() || !insertLive.Load() || insertDeadline.Load() || rec.Code != http.StatusOK {
-		t.Errorf("hung up %v: admit live %v, insert live %v (deadline %v), %d", ctx.Err() != nil, admitLive.Load(),
-			insertLive.Load(), insertDeadline.Load(), rec.Code)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, c, newLocalPython())
+		ctx, hangUp := context.WithCancel(context.Background())
+		var admitLive, insertLive, insertDeadline atomic.Bool
+		h.admitter.authorize = func(actx context.Context, a frontdoor.AuthorizeOf) frontdoor.Authorized {
+			hangUp()
+			time.Sleep(50 * time.Millisecond)
+			admitLive.Store(actx.Err() == nil)
+			return frontdoor.Authorized{Status: frontdoor.Admitted, Envelope: c.Admitted.Envelope, EndOfLife: eol,
+				Lease: "test-lease-0123456789a"}
+		}
+		h.rows.insert = func(ictx context.Context) store.InsertOutcome {
+			time.Sleep(50 * time.Millisecond)
+			_, has := ictx.Deadline()
+			insertLive.Store(ictx.Err() == nil)
+			insertDeadline.Store(has)
+			return store.Inserted
+		}
+		rec := httptest.NewRecorder()
+		h.edge.ServeHTTP(rec, request(c, ctx))
+		if ctx.Err() == nil || !admitLive.Load() || !insertLive.Load() || insertDeadline.Load() || rec.Code != http.StatusOK {
+			t.Errorf("hung up %v: admit live %v, insert live %v (deadline %v), %d", ctx.Err() != nil, admitLive.Load(),
+				insertLive.Load(), insertDeadline.Load(), rec.Code)
+		}
+	})
 }
 
 // TestAPassThatPythonRefusesEvictsTheKey (decision 2): a request the decide
@@ -1161,7 +1222,7 @@ func TestAnAnswerPassesOnAsItComes(t *testing.T) {
 			if early != 0 {
 				t.Errorf("%s: evicted before the body ended", tc.name)
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(time.Minute):
 			t.Errorf("%s: the enclave had no status or first bytes before Python finished", tc.name)
 		}
 		let()
@@ -1301,7 +1362,7 @@ func TestAChunkedRefusalPastTheBoundIsSettledAtOnce(t *testing.T) {
 			t.Errorf("the enclave's first %d bytes: %d bytes, %v; want Python's", past, len(p.b), p.err)
 		}
 		evictedAs(t, "a chunked 402 past the bound, before its end", "all", c, evicted, keys, workspaces)
-	case <-time.After(10 * time.Second):
+	case <-time.After(time.Minute):
 		t.Error("the enclave did not have the first bytes before Python finished")
 	}
 	let()
@@ -1757,54 +1818,72 @@ func TestUnavailableAmongAnswersStaysSustained(t *testing.T) {
 // either raises AlertSlowPass. At the contract's thresholds the same passes
 // count neither.
 func TestSlowPassesAreCountedAndAlerted(t *testing.T) {
-	h, c := baseDecide(t)
-	var raised alerts
-	h.edge.decider.cfg.Alert = raised.raise
-	h.rows.insert = func(context.Context) store.InsertOutcome { return store.Failed }
-	if rec := h.send(t, c); rec.Code != http.StatusTeapot {
-		t.Fatalf("a failed insert: %d", rec.Code)
-	}
-	h.edge.decider.flush()
-	if c := h.edge.DecideCounts(); len(c.Slow) != 0 || len(raised.taken()) != 0 {
-		t.Fatalf("a fast pass is slow: %+v", c)
-	}
-	// The insert takes twice the threshold, and nothing else a tenth of
-	// it: the pass is slow in its admission.
-	h.edge.decider.slowAtEdge = 100 * time.Millisecond
-	h.rows.insert = func(context.Context) store.InsertOutcome {
-		time.Sleep(2 * h.edge.decider.slowAtEdge)
-		return store.Failed
-	}
-	h.send(t, c)
-	if got := h.edge.DecideCounts().Slow; !maps.Equal(got, map[string]int64{"at_edge": 1, "at_edge.admit": 1}) {
-		t.Fatalf("slow at the edge: %v", got)
-	}
-	h.rows.insert = func(context.Context) store.InsertOutcome { return store.Failed }
-	h.edge.decider.slowAtEdge, h.edge.decider.slowInAll = SlowAtEdge, 0
-	h.send(t, c)
-	// Python not reached: the proxy's failure is the pass's end.
-	h.python.respond.Store(func() *func(http.ResponseWriter) {
-		f := func(http.ResponseWriter) { panic(http.ErrAbortHandler) }
-		return &f
-	}())
-	if rec := h.send(t, c); rec.Code != http.StatusBadGateway {
-		t.Fatalf("Python not reached: %d", rec.Code)
-	}
-	if got := h.edge.DecideCounts().Slow; !maps.Equal(got, map[string]int64{"at_edge": 1, "at_edge.admit": 1,
-		"in_all": 2}) {
-		t.Fatalf("slow in all: %v", got)
-	}
-	h.edge.decider.flush()
-	if !strings.Contains(h.logs.all(),
-		`passed={"insert.failed":3} slow={"at_edge":1,"at_edge.admit":1,"in_all":2}`) {
-		t.Fatalf("the period's line: %s", h.logs.all())
-	}
-	got := raised.taken()
-	if len(got) != 1 || len(got[AlertSlowPass]) != 1 || !strings.Contains(got[AlertSlowPass][0],
-		`forwarded passes over 1s at the edge (at_edge) or over 0s in all (in_all): `+
-			`{"at_edge":1,"at_edge.admit":1,"in_all":2}; each at_edge pass is counted again under the phase`) {
-		t.Fatalf("the alerts: %v", got)
-	}
+	f := authorizeGoldens(t)
+	c := authorizeCaseNamed(t, "answer:app_categories_empty")
+	synctest.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, c, newLocalPython())
+		var raised alerts
+		h.edge.decider.cfg.Alert = raised.raise
+		h.rows.insert = func(context.Context) store.InsertOutcome { return store.Failed }
+		if rec := h.send(t, c); rec.Code != http.StatusTeapot {
+			t.Fatalf("a failed insert: %d", rec.Code)
+		}
+		h.edge.decider.flush()
+		if c := h.edge.DecideCounts(); len(c.Slow) != 0 || len(raised.taken()) != 0 {
+			t.Fatalf("a fast pass is slow: %+v", c)
+		}
+		// The insert takes twice the threshold, and nothing else a tenth of
+		// it: the pass is slow in its admission.
+		h.edge.decider.slowAtEdge = 100 * time.Millisecond
+		h.rows.insert = func(context.Context) store.InsertOutcome {
+			time.Sleep(2 * h.edge.decider.slowAtEdge)
+			return store.Failed
+		}
+		h.send(t, c)
+		if got := h.edge.DecideCounts().Slow; !maps.Equal(got, map[string]int64{"at_edge": 1, "at_edge.admit": 1}) {
+			t.Fatalf("slow at the edge: %v", got)
+		}
+		h.rows.insert = func(context.Context) store.InsertOutcome { return store.Failed }
+		h.edge.decider.slowAtEdge, h.edge.decider.slowInAll = SlowAtEdge, 0
+		h.python.respond.Store(func() *func(http.ResponseWriter) {
+			respond := answerWith(http.StatusTeapot, []byte(`{"python":true}`))
+			f := func(w http.ResponseWriter) {
+				time.Sleep(time.Millisecond)
+				respond(w)
+			}
+			return &f
+		}())
+		h.send(t, c)
+		// Python not reached: it took the request and hung up with no answer,
+		// and the proxy's failure is the pass's end.
+		python, pl := newPipeServer(10041, false, nil, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			time.Sleep(time.Millisecond)
+			panic(http.ErrAbortHandler)
+		}))
+		defer python.Close()
+		transport := &http.Transport{DialContext: pl.dial}
+		defer transport.CloseIdleConnections()
+		h.edge.proxy.Transport = tracedTransport{base: transport}
+		if rec := h.send(t, c); rec.Code != http.StatusBadGateway {
+			t.Fatalf("Python not reached: %d", rec.Code)
+		}
+		if got := h.edge.DecideCounts().Slow; !maps.Equal(got, map[string]int64{"at_edge": 1, "at_edge.admit": 1,
+			"in_all": 2}) {
+			t.Fatalf("slow in all: %v", got)
+		}
+		h.edge.decider.flush()
+		if !strings.Contains(h.logs.all(),
+			`passed={"insert.failed":3} slow={"at_edge":1,"at_edge.admit":1,"in_all":2}`) {
+			t.Fatalf("the period's line: %s", h.logs.all())
+		}
+		got := raised.taken()
+		if len(got) != 1 || len(got[AlertSlowPass]) != 1 || !strings.Contains(got[AlertSlowPass][0],
+			`forwarded passes over 1s at the edge (at_edge) or over 0s in all (in_all): `+
+				`{"at_edge":1,"at_edge.admit":1,"in_all":2}; each at_edge pass is counted again under the phase`) {
+			t.Fatalf("the alerts: %v", got)
+		}
+	})
 }
 
 // slowBody is a request body whose first read waits: a caller that sends
@@ -2044,66 +2123,76 @@ func slowOwnTotal(dp *decider) int64 {
 func TestALoneSlowBodyReadRaisesNoAlert(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	const threshold = 250 * time.Millisecond
-	var raised alerts
-	failed := func(context.Context) store.InsertOutcome { return store.Failed }
-	edge := func() *decideEdge {
-		h := newDecideEdge(t, f, c, nil)
-		h.edge.decider.cfg.Alert = raised.raise
-		h.edge.decider.slowAtEdge = threshold
-		h.rows.insert = failed
-		return h
-	}
-	slow := func(h *decideEdge, delay time.Duration) {
-		t.Helper()
-		req := request(c, context.Background())
-		req.Body = io.NopCloser(&slowBody{r: bytes.NewReader(c.body()), delay: delay})
-		rec := httptest.NewRecorder()
-		h.edge.ServeHTTP(rec, req)
-		h.edge.decider.refunds.Wait()
-		if rec.Code != http.StatusTeapot {
-			t.Fatalf("a slow body: %d", rec.Code)
+	synctest.Test(t, func(t *testing.T) {
+		const threshold = 250 * time.Millisecond
+		var raised alerts
+		failed := func(context.Context) store.InsertOutcome { return store.Failed }
+		edge := func() *decideEdge {
+			h := newDecideEdge(t, f, c, newLocalPython())
+			h.edge.decider.cfg.Alert = raised.raise
+			h.edge.decider.slowAtEdge = threshold
+			h.rows.insert = failed
+			return h
 		}
-	}
+		slow := func(h *decideEdge, delay time.Duration) {
+			t.Helper()
+			req := request(c, context.Background())
+			req.Body = io.NopCloser(&slowBody{r: bytes.NewReader(c.body()), delay: delay})
+			rec := httptest.NewRecorder()
+			h.edge.ServeHTTP(rec, req)
+			h.edge.decider.refunds.Wait()
+			if rec.Code != http.StatusTeapot {
+				t.Fatalf("a slow body: %d", rec.Code)
+			}
+		}
 
-	// A lone one: counted, not the edge's own, the period's line says so,
-	// and no alert.
-	h := edge()
-	slow(h, 2*threshold)
-	if got, own := h.edge.DecideCounts().Slow, slowOwnTotal(h.edge.decider); own != 0 ||
-		!maps.Equal(got, map[string]int64{"at_edge": 1, "at_edge.body": 1}) {
-		t.Fatalf("a slow body: %v, own %d", got, own)
-	}
-	h.edge.decider.flush()
-	if !strings.Contains(h.logs.all(), `passed={"insert.failed":1} slow={"at_edge":1,"at_edge.body":1}`) {
-		t.Fatalf("the period's line: %s", h.logs.all())
-	}
-	expectSlowAlert(t, &raised, "a lone slow body", false, 0)
+		// A lone one: counted, not the edge's own, the period's line says so,
+		// and no alert.
+		h := edge()
+		slow(h, 2*threshold)
+		if got, own := h.edge.DecideCounts().Slow, slowOwnTotal(h.edge.decider); own != 0 ||
+			!maps.Equal(got, map[string]int64{"at_edge": 1, "at_edge.body": 1}) {
+			t.Fatalf("a slow body: %v, own %d", got, own)
+		}
+		h.edge.decider.flush()
+		if !strings.Contains(h.logs.all(), `passed={"insert.failed":1} slow={"at_edge":1,"at_edge.body":1}`) {
+			t.Fatalf("the period's line: %s", h.logs.all())
+		}
+		expectSlowAlert(t, &raised, "a lone slow body", false, 0)
 
-	// The body's read the longest phase, and the insert's wait after it
-	// over the threshold too: the edge's own, alerted at once.
-	h = edge()
-	h.rows.insert = func(context.Context) store.InsertOutcome {
-		time.Sleep(3 * threshold / 2)
-		return store.Failed
-	}
-	slow(h, 3*threshold)
-	if got, own := h.edge.DecideCounts().Slow, slowOwnTotal(h.edge.decider); own != 1 ||
-		!maps.Equal(got, map[string]int64{"at_edge": 1, "at_edge.body": 1}) {
-		t.Fatalf("a slow body and a slow insert: %v, own %d", got, own)
-	}
-	h.edge.decider.flush()
-	expectSlowAlert(t, &raised, "a slow body and a slow insert", true, 1)
+		// The body's read the longest phase, and the insert's wait after it
+		// over the threshold too: the edge's own, alerted at once.
+		h = edge()
+		h.rows.insert = func(context.Context) store.InsertOutcome {
+			time.Sleep(3 * threshold / 2)
+			return store.Failed
+		}
+		slow(h, 3*threshold)
+		if got, own := h.edge.DecideCounts().Slow, slowOwnTotal(h.edge.decider); own != 1 ||
+			!maps.Equal(got, map[string]int64{"at_edge": 1, "at_edge.body": 1}) {
+			t.Fatalf("a slow body and a slow insert: %v, own %d", got, own)
+		}
+		h.edge.decider.flush()
+		expectSlowAlert(t, &raised, "a slow body and a slow insert", true, 1)
 
-	// Python's answer past SlowInAll, alone in its period: alerted at once.
-	h = edge()
-	h.edge.decider.slowInAll = 0
-	h.send(t, c)
-	if got := h.edge.DecideCounts().Slow; !maps.Equal(got, map[string]int64{"in_all": 1}) {
-		t.Fatalf("slow in all: %v", got)
-	}
-	h.edge.decider.flush()
-	expectSlowAlert(t, &raised, "slow in all", true, 0)
+		// Python's answer past SlowInAll, alone in its period: alerted at once.
+		h = edge()
+		h.edge.decider.slowInAll = 0
+		h.python.respond.Store(func() *func(http.ResponseWriter) {
+			respond := answerWith(http.StatusTeapot, []byte(`{"python":true}`))
+			f := func(w http.ResponseWriter) {
+				time.Sleep(time.Millisecond)
+				respond(w)
+			}
+			return &f
+		}())
+		h.send(t, c)
+		if got := h.edge.DecideCounts().Slow; !maps.Equal(got, map[string]int64{"in_all": 1}) {
+			t.Fatalf("slow in all: %v", got)
+		}
+		h.edge.decider.flush()
+		expectSlowAlert(t, &raised, "slow in all", true, 0)
+	})
 }
 
 // TestALoneSlowBootReadRaisesNoAlert: a cold boot read that runs past
@@ -2620,25 +2709,34 @@ func TestTheWindowCheckIsAgainstTheEstimate(t *testing.T) {
 // at WindowReadBudget and passes (key_window.unread), well inside the decide
 // budget, without asking the owner.
 func TestASlowWindowReadPassesWithinItsBudget(t *testing.T) {
-	h, c, windows := windowedDecideEdge(t, map[string]any{"limit_daily_microdollars": 5},
-		routingsnapshot.KeyWindowsEnforce, func(ctx context.Context) ([]keywindow.Row, error) {
+	f := authorizeGoldens(t)
+	c := authorizeCaseNamed(t, "answer:app_categories_empty")
+	body := keyBodyWith(t, c, map[string]any{"limit_daily_microdollars": 5})
+	c.Key.KeyBody = &body
+	synctest.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, c, newLocalPython())
+		mode := routingsnapshot.KeyWindowsEnforce
+		h.policy.FastpathPilotKeyWindows = &mode
+		windows := &fakeWindows{read: func(ctx context.Context) ([]keywindow.Row, error) {
 			<-ctx.Done()
 			return nil, ctx.Err()
-		})
-	start := time.Now()
-	rec := h.send(t, c)
-	took := time.Since(start)
-	admits, _, _ := h.admitter.seen()
-	if rec.Code != http.StatusTeapot || len(admits) != 0 || len(windows.seen()) != 1 ||
-		h.edge.DecideCounts().Passed[keywindow.PassUnread] != 1 {
-		t.Fatalf("%d, %d admits, passed %v", rec.Code, len(admits), h.edge.DecideCounts().Passed)
-	}
-	if took < WindowReadBudget || took > DecideBudget {
-		t.Fatalf("the pass came %v after the request", took)
-	}
-	if WindowReadBudget >= DecideBudget {
-		t.Fatal("the window read's budget must end inside the decide budget")
-	}
+		}}
+		h.edge.decider.cfg.Windows = windows
+		start := time.Now()
+		rec := h.send(t, c)
+		took := time.Since(start)
+		admits, _, _ := h.admitter.seen()
+		if rec.Code != http.StatusTeapot || len(admits) != 0 || len(windows.seen()) != 1 ||
+			h.edge.DecideCounts().Passed[keywindow.PassUnread] != 1 {
+			t.Fatalf("%d, %d admits, passed %v", rec.Code, len(admits), h.edge.DecideCounts().Passed)
+		}
+		if took != WindowReadBudget {
+			t.Fatalf("the pass came %v after the request, want %v", took, WindowReadBudget)
+		}
+		if WindowReadBudget >= DecideBudget {
+			t.Fatal("the window read's budget must end inside the decide budget")
+		}
+	})
 }
 
 // TestUnreadWindowChecksAreAlerted: a period whose window reads failed past

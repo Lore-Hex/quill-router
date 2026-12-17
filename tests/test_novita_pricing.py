@@ -367,6 +367,49 @@ def test_novita_api_price_rejects_all_zero_internal_rows() -> None:
     )
 
 
+@pytest.mark.parametrize(("reason", "quoted", "recover"), [
+    ("delisted-upstream", True, True),
+    ("delisted-upstream", False, False),
+    ("operator-held", True, False),
+    ("provider-canary-failed", True, False),
+])
+def test_relisted_quote_does_not_reuse_stale_prices_or_clear_other_holds(
+    tmp_path, monkeypatch, reason, quoted, recover,
+):
+    mid = "minimax/minimax-m3"
+    path = tmp_path / "novita.json"
+    path.write_text(json.dumps({"models": [{
+        "id": mid, "upstream_id": mid, "routable": False, "routable_reason": reason,
+        "missing_since": "2026-12-16", "input_token_price_per_m": 999,
+        "output_token_price_per_m": 1234, "cached_input_token_price_per_m": 5,
+    }]}))
+    monkeypatch.setattr(novita, "MANIFEST_PATH", path)
+    monkeypatch.setattr(novita, "EXPECTED_MODELS", [])
+    monkeypatch.setattr(novita, "_DISCOVERED_MANIFEST_ROWS", {})
+    live = {"id": mid, "endpoints": ["chat/completions"], "status": 1}
+    if quoted:
+        live.update(input_token_price_per_m=3000, output_token_price_per_m=12000)
+    monkeypatch.setenv("NOVITA_API_KEY", "test")
+    control = {
+        "id": "z-ai/glm-5.3", "endpoints": ["chat/completions"], "status": 1,
+        "input_token_price_per_m": 10000, "output_token_price_per_m": 20000,
+    }
+    monkeypatch.setattr(novita, "fetch_json", lambda *a, **kw: {"data": [live, control]})
+    monkeypatch.setattr(novita, "fetch_provider", lambda **kw: pytest.fail("unexpected public tariff"))
+    result = novita.fetch()
+    novita.write_provider_manifest(result)
+    row, = [r for r in json.loads(path.read_text())["models"] if r["id"] == mid]
+    assert (mid in result.prices) is recover
+    if recover:
+        assert row["routable"] and "missing_since" not in row and "routable_reason" not in row
+        assert (row["input_token_price_per_m"], row["output_token_price_per_m"]) == (300_000, 1_200_000)
+        assert "cached_input_token_price_per_m" not in row
+        assert row["pricing_source"] == novita.MODELS_URL
+    else:
+        assert row["routable"] is False
+        assert row["routable_reason"] == ("price-unavailable" if not quoted else reason)
+
+
 @pytest.mark.parametrize(("reason", "eligible"), [
     ("awaiting-price", True), ("price-unavailable", True),
     ("provider-canary-failed", False), ("operator-held", False), (None, False),

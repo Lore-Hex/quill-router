@@ -4515,6 +4515,29 @@ _NON_BUDGET_FAILURES = [
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("visible", [True, False])
+async def test_crusoe_decision_sends_one_token_without_escalation(visible: bool) -> None:
+    model = "nvidia/nemotron-3.5-decision"
+    budgets = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        budgets.append(json.loads(request.content)["max_tokens"])
+        data = _LENGTH_BEFORE_ANY_TOKEN
+        if visible:
+            data = b'data: {"choices":[{"delta":{"content":"A"}}]}\n\n' + data
+        return httpx.Response(200, content=data)
+
+    sample = await _rotation_probe_with_handler(handler, provider="crusoe", model=model)
+    assert budgets == [1]
+    if visible:
+        assert sample.status == "success"
+    else:
+        assert sample.error_type == "probe_config_error"
+    assert _rotation_max_tokens("crusoe", "nvidia/nemotron-3.5-lightning-30b-a3b") == 512
+    assert _rotation_max_tokens("other", model) == 512
+
+
+@pytest.mark.asyncio
 async def test_rotation_probe_retries_once_at_2048_when_the_budget_runs_out_before_a_token(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

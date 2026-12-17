@@ -598,9 +598,11 @@ func TestACappedKeyThatIsNotTrackedIsPassedUnread(t *testing.T) {
 	}
 	// A process just started, its edge as New makes it: its pending sums
 	// are a moment old, of the window's length and the table's bound.
+	before := time.Now()
 	h, c, caps := freshCapDecideEdge(t, map[string]any{"limit_microdollars": limit}, routingsnapshot.SoftCapsEnforce, fresh)
+	after := time.Now()
 	if p := h.edge.decider.capPending; p == nil || p.window != CapPendingWindow || p.maxKeys != capPendingKeys ||
-		time.Since(p.began) > time.Minute {
+		p.began.Before(before) || p.began.After(after) {
 		t.Fatalf("the pending sums New makes: %+v", p)
 	}
 	passedUntracked("just started", h, c, caps)

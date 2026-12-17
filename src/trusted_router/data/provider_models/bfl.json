@@ -203,10 +203,9 @@
         "image-generation"
       ],
       "fixed_output_price_microdollars": {
-        "1k": 15000
+        "1k": 30000
       },
       "routable": false,
-      "pricing_valid_until": "2026-12-16T00:00:00+00:00",
       "input_token_price_per_m": 0,
       "output_token_price_per_m": 0,
       "missing_since": "2026-12-16",
@@ -215,7 +214,7 @@
   ],
   "source": "https://api.bfl.ai/openapi.json",
   "pricing_source": "https://bfl.ai/pricing",
-  "generated_at": "2026-12-16T22:03:49Z",
+  "generated_at": "2026-12-17T01:47:02Z",
   "price_scale": "microdollars_per_million",
   "model_count": 8
 }
