@@ -561,9 +561,10 @@ def test_a_probe_is_waited_for_a_second_past_its_deadline(
     assert waits == [("standby", seconds + 1.0), ("active", seconds + 1.0)]
 
 
-@pytest.mark.parametrize("seconds", [None, 0.5])
+# Its end may be told a little after its deadline.
+@pytest.mark.parametrize("seconds, took", [(None, 0.0), (0.5, 0.75)])
 def test_a_stream_that_reaches_its_deadline_extends_the_streak(
-    rig: _Rig, seconds: float | None
+    rig: _Rig, seconds: float | None, took: float
 ) -> None:
     active, standby = rig.channels
     standby.reply = _answers_probe
@@ -575,6 +576,7 @@ def test_a_stream_that_reaches_its_deadline_extends_the_streak(
     first = rig.channel._active
     assert len(first.inflight) == 1
 
+    rig.tick(took)
     pending.finish(DEADLINE)
 
     assert pending.time_remaining() == (None if seconds is None else 0.0)
