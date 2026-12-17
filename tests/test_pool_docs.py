@@ -733,9 +733,8 @@ def test_pool_providers_page_states_the_fee_and_the_rate_card(
     ) in text
     assert "Pool has two auctions for each grade." in text
     assert (
-        "The confidential one takes only models on a confidential-compute route that "
-        "TrustedRouter has verified, and serves the buyers who did not choose \"open\", which is "
-        "the default."
+        "The confidential one is the default for buyers, and takes only models on a "
+        "confidential-compute route that TrustedRouter has verified."
     ) in text
     assert (
         "The open one takes any model of the grade that you already serve for TrustedRouter "
