@@ -74,7 +74,8 @@ def injected_pass_time(monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
 
 @contextmanager
 def injected_claim_time() -> Iterator[None]:
-    """One UTC instant for a claim and every check of its lease in a block.
+    """One UTC instant for a claim and every check of its lease in a block, and
+    one instant for the drain's own pass budget (settle_outbox_drain._monotonic).
 
     The outbox stamps a claim's end with its own UTC clock, and the drain, the
     worker, the resolve and the zero-reap records read that end against UTC
@@ -97,9 +98,27 @@ def injected_claim_time() -> Iterator[None]:
         patch.setattr(
             storage_gcp_settle_outbox, "_iso_now", lambda: instant.isoformat().replace("+00:00", "Z"),
         )
+        if is_real_monotonic(settle_outbox_drain._monotonic):
+            patch.setattr(settle_outbox_drain, "_monotonic", PassClock().monotonic)
         for reader in (settle_outbox_drain, settle_outbox_worker):
             if reader.dt is dt:
                 patch.setattr(reader, "dt", types.SimpleNamespace(
                     UTC=dt.UTC, datetime=Pinned, timedelta=dt.timedelta, timezone=dt.timezone,
                 ))
         yield
+
+
+def pin_every_drain(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run each drain tick of the test, the route's too, at the instant it
+    starts (injected_claim_time). Not one instant for the test: a row stamped a
+    second later by another clock would not be due."""
+    from trusted_router.routes.internal import gateway
+
+    drain = settle_outbox_drain.drain_settle_outbox
+
+    def drain_at_one_instant(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        with injected_claim_time():
+            return drain(*args, **kwargs)
+
+    monkeypatch.setattr(settle_outbox_drain, "drain_settle_outbox", drain_at_one_instant)
+    monkeypatch.setattr(gateway, "drain_settle_outbox", drain_at_one_instant)

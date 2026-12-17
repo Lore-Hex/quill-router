@@ -180,29 +180,39 @@ def _recover_async(outbox: SpannerSettleOutbox, *, limit: int, deadline: float,
 
 
 def reconcile_expired_leases(settings: Settings, *, unleased: ReapPassResult | None = None) -> None:
+    """The leased rows' pass, and then one burst alert for the tick: `unleased`
+    is what the reaper did in the drain this pass follows, told here also when
+    the pass itself ended nothing, did not run or failed. Never raises."""
+    leased = _reconcile_expired_leases(settings)
+    try:
+        _alert_reap_burst(*([] if unleased is None else [unleased]), leased)
+    except Exception:  # noqa: BLE001 - background pass must never raise
+        logger.exception("fastpath leased reap burst alert failed")
+
+
+def _reconcile_expired_leases(settings: Settings) -> ReapPassResult:
     """Scan expired leased authorizations and reconcile them with their leases
     in scan order, within _LEASED_REAP_BUDGET_SECONDS. At most one pass runs at
-    a time per process, and failures are logged and never raised.
-
-    `unleased` is what the reaper did in the drain this pass follows: the burst
-    alert counts one tick's holds together."""
+    a time per process, and failures are logged and never raised. Returns the
+    holds it released with nothing booked."""
     acquired = False
+    released_holds = ReapPassResult(count=0)
     try:
         acquired = _leased_reap_lock.acquire(blocking=False)
         if not acquired:
             logger.info("fastpath leased reap already running; skipping")
-            return
+            return released_holds
         from trusted_router.storage import typed_billing_store
 
         store = typed_billing_store()
         scan = getattr(store, "expired_leased_authorizations", None)
         if store is None or not callable(scan):
-            return
+            return released_holds
         deadline = _monotonic() + _LEASED_REAP_BUDGET_SECONDS
         now = dt.datetime.now(dt.UTC)
         rows = cast(list[tuple[str, int]], scan(now=now, limit=_LEASED_REAP_LIMIT))
         if not rows:
-            return
+            return released_holds
         from trusted_router.routes.internal.gateway import _fastpath_front_door
         from trusted_router.services import fastpath_settle
 
@@ -250,19 +260,19 @@ def reconcile_expired_leases(settings: Settings, *, unleased: ReapPassResult | N
         synthetic_refunded = counts.get(fastpath_settle.RECONCILED_REFUND_SYNTHETIC, 0)
         released = counts.get(fastpath_settle.RECONCILED_REFUND, 0) + synthetic_refunded
         if released:
-            reap_summary = ReapPassResult(
+            released_holds = ReapPassResult(
                 count=released,
                 refunded=released,
                 synthetic_refunded=synthetic_refunded,
                 released_hold_micro=released_hold_micro,
             )
-            _alert_reap_burst(reap_summary, unleased=unleased)
-            _record_released_at_expiry(reap_summary)
+            _record_released_at_expiry(released_holds)
     except Exception:  # noqa: BLE001 - background pass must never raise
         logger.exception("fastpath leased reap pass failed")
     finally:
         if acquired:
             _leased_reap_lock.release()
+    return released_holds
 
 
 def _count_released_holds(metric: str, count: int) -> None:
@@ -301,14 +311,9 @@ def _released_at_expiry(reap_result: ReapPassResult) -> dict[str, int]:
     }
 
 
-def _alert_reap_burst(reap_result: ReapPassResult, *, unleased: ReapPassResult | None = None) -> None:
-    """Send the reaper burst alert when the released or reaped count reaches
-    the threshold. A leased pass adds what the same tick's reaper closed
-    before it (`unleased`), unless that reached the threshold alone and was
-    told."""
-    passes = [reap_result] if unleased is None else [unleased, reap_result]
-    if unleased is not None and unleased.count >= _REAP_BURST_ALERT_THRESHOLD:
-        return
+def _alert_reap_burst(*passes: ReapPassResult) -> None:
+    """Send the reaper burst alert when the holds that the passes of one tick
+    released or reaped together reach the threshold."""
     count = sum(one.count for one in passes)
     if count >= _REAP_BURST_ALERT_THRESHOLD:
         ops_alert(
@@ -338,8 +343,9 @@ def drain_settle_outbox(
     settings: Settings | None = None,
     on_reaped: Callable[[ReapPassResult], object] | None = None,
 ) -> dict[str, Any]:
-    """One tick of the drain, and the reaper's pass after it, whose result
-    `on_reaped` is given."""
+    """One tick of the drain, and the reaper's pass after it. `on_reaped` is
+    given that pass's result, and its burst to tell (reconcile_expired_leases
+    does, with the leased rows')."""
     if settings is not None and settings.settle_outbox_fast_drain_enabled:
         from trusted_router.services.settle_outbox_worker import drain_pass
         return drain_pass(limit, settings=settings)
@@ -445,7 +451,8 @@ def drain_settle_outbox(
         reap_result.refunded,
         reap_result.orphans_closed,
     )
-    _alert_reap_burst(reap_result)
+    if on_reaped is None:
+        _alert_reap_burst(reap_result)
     # Lines only: the drain's statements and what it books are unchanged.
     _record_released_at_expiry(reap_result)
     if on_reaped is not None:

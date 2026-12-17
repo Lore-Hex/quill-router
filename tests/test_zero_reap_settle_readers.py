@@ -1905,11 +1905,12 @@ def test_unmarked_error_paths_preserve_parent_behavior(monkeypatch: pytest.Monke
 
 @pytest.mark.parametrize("wire", ["older", "async_sync"])
 @pytest.mark.parametrize("case", [CATALOG_CASE, RICH_USAGE_CASE], ids=["plain", "cache_and_reasoning"])
-def test_zero_reap_settle_differential_against_todays_zero_cost_leased_settle(
+def test_a_settle_before_and_after_the_zero_reaps_refund_writes_the_same_records(
     monkeypatch: pytest.MonkeyPatch, wire: str, case: dict[str, Any],
 ) -> None:
-    """Compare every field of the generation, activity row and benchmark sample
-    against today's zero-cost leased settle, listing each intended difference."""
+    """A settle that its lease answers with the zero reap, and one that arrives
+    after the reap's marked refund: every field of the generation, the activity
+    row and the benchmark sample is the same, but for the differences listed."""
     monkeypatch.setattr(storage_models, "iso_now", lambda: FIXED_ISO)
     monkeypatch.setattr(storage_gcp_settle_outbox, "_iso_now", lambda: FIXED_ISO)
     orig_dt = storage_gcp.dt

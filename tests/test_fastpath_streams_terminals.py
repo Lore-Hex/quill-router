@@ -29,8 +29,9 @@ from typing import Any
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from google.api_core.exceptions import DeadlineExceeded
 
-from tests.drain_pass_clock import injected_claim_time, injected_pass_time
+from tests.drain_pass_clock import injected_claim_time, injected_pass_time, pin_every_drain
 from tests.fakes.spanner import _FakeTransaction, _ParamTypes
 from tests.test_fastpath_pilot_route import (
     WORKSPACE,
@@ -108,6 +109,12 @@ class _Fleet:
 
     def paths(self) -> list[str]:
         return [path for path, _ in self.seen]
+
+
+@pytest.fixture(autouse=True)
+def _claims_and_passes_do_not_run_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No claim's lease and no pass's budget is spent by how fast the machine is."""
+    pin_every_drain(monkeypatch)
 
 
 @pytest.fixture
@@ -1293,14 +1300,15 @@ def test_without_the_settle_outbox_a_settled_lease_row_pages_no_one(
 @pytest.mark.parametrize(("unleased", "leased", "counts"), [
     (10, 10, ["20"]),
     (10, 9, []),
-    (20, 5, ["20"]),
+    (20, 0, ["20"]),
+    (20, 5, ["25"]),
     (0, 20, ["20"]),
 ])
 def test_one_ticks_unleased_and_leased_releases_share_the_burst_alert(
     fleet: _Fleet, monkeypatch: pytest.MonkeyPatch, unleased: int, leased: int, counts: list[str],
 ) -> None:
     """The route's reaper and the leased pass after it count toward one alert,
-    sent once: by the leased pass, unless the reaper's own count raised it."""
+    sent once, with both passes' holds and amounts."""
     _store, database, key = _seed()
     now = dt.datetime.now(dt.UTC)
     for kind, many in (("unleased", unleased), ("leased", leased)):
@@ -1325,10 +1333,34 @@ def test_one_ticks_unleased_and_leased_releases_share_the_burst_alert(
     assert [count for _message, count in alerts] == counts
     for message, count in alerts:
         assert f"count={count} " in message
-        # Of one tick's holds, whichever pass closed them; a tick the reaper
-        # told of alone is told before its leases are asked.
-        assert f"released_hold_micro={unleased * 5 + (0 if unleased == 20 else leased * 7)} " in message
+        assert f"released_hold_micro={unleased * 5 + leased * 7} " in message
         assert message.endswith(" snapshot_bookings=0")
+
+
+@pytest.mark.parametrize("why", ["running", "no store", "scan fails"])
+def test_a_burst_is_told_when_the_leased_pass_cannot_run(
+    fleet: _Fleet, monkeypatch: pytest.MonkeyPatch, why: str,
+) -> None:
+    from trusted_router import storage
+
+    _seed()
+    alerts: list[str] = []
+    monkeypatch.setattr(settle_outbox_drain, "ops_alert", lambda message, **_kwargs: alerts.append(message))
+    if why == "running":
+        monkeypatch.setattr(settle_outbox_drain, "_leased_reap_lock", threading.Lock())
+        assert settle_outbox_drain._leased_reap_lock.acquire(blocking=False)
+    elif why == "no store":
+        monkeypatch.setattr(storage, "typed_billing_store", lambda: None)
+    else:
+        def scan_fails(*_args: Any, **_kwargs: Any) -> Any:
+            raise DeadlineExceeded("scan")
+
+        monkeypatch.setattr(SpannerStore, "expired_leased_authorizations", scan_fails)
+    settle_outbox_drain.reconcile_expired_leases(
+        _pilot(), unleased=ReapPassResult(count=21, snapshot_bookings=4, released_hold_micro=90))
+    assert alerts == ["ALERT gateway reaper burst count=21 released_hold_micro=90 snapshot_bookings=4"]
+    settle_outbox_drain.reconcile_expired_leases(_pilot(), unleased=ReapPassResult(count=19))
+    assert len(alerts) == 1
 
 
 def test_the_burst_alert_has_the_ticks_snapshot_bookings(

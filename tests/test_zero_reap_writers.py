@@ -19,7 +19,7 @@ import pytest
 from fastapi import HTTPException
 from google.api_core.exceptions import DeadlineExceeded
 
-from tests.drain_pass_clock import injected_claim_time
+from tests.drain_pass_clock import pin_every_drain
 from tests.fakes.spanner import _FakeTransaction, _ParamTypes
 from tests.test_async_settle_handler import _drain_async, call
 from tests.test_fastpath_pilot_route import (
@@ -157,6 +157,12 @@ def _async_refund_body(env: _Env) -> dict[str, Any]:
     refund = copy.deepcopy(env.body)
     refund["terminal"].update(terminal_kind="refund", charge_micro=0)
     return refund
+
+
+@pytest.fixture(autouse=True)
+def _claims_and_passes_do_not_run_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No claim's lease and no pass's budget is spent by how fast the machine is."""
+    pin_every_drain(monkeypatch)
 
 
 def _worker_pass() -> dict[str, Any]:
@@ -1291,8 +1297,7 @@ def test_zero_reap_settle_first_crash_between_commits(
                 call(env.pair, env.body, synchronous=True)
             assert caught.value.status_code == 503
         else:
-            with injected_claim_time():
-                drained = settle_outbox_drain.drain_settle_outbox(10, settings=env.cfg)
+            drained = settle_outbox_drain.drain_settle_outbox(10, settings=env.cfg)
             assert drained["outcomes"] == {settle_outbox_apply.ApplyOutcome.PARK_TYPED_UNAVAILABLE: 1}
 
     assert calls["n"] == 1
@@ -1316,8 +1321,7 @@ def test_zero_reap_settle_first_crash_between_commits(
         env.db.settle_outbox[(aid, "settle")]["next_attempt_at"] = "2020-01-01T00:00:00Z"
         env.db.settle_outbox[(aid, "settle")]["lease_owner"] = None
         env.db.settle_outbox[(aid, "settle")]["leased_until"] = None
-        with injected_claim_time():
-            settle_outbox_drain.drain_settle_outbox(10, settings=env.cfg)
+        settle_outbox_drain.drain_settle_outbox(10, settings=env.cfg)
     else:
         done_res = call(env.pair, env.body, synchronous=True)
         assert done_res.status_code == 200
@@ -1376,8 +1380,7 @@ def test_zero_reap_settle_first_stale_body_refreshed_while_asking_lease(
         res = call(env.pair, env.body, synchronous=True)
         assert res.status_code == 200
     elif mode == "drain_active_lease":
-        with injected_claim_time():
-            settle_outbox_drain.drain_settle_outbox(10, settings=env.cfg)
+        settle_outbox_drain.drain_settle_outbox(10, settings=env.cfg)
     else:
         first_pass = settle_outbox_drain.drain_settle_outbox(10, settings=env.cfg)
         assert first_pass["outcomes"] == {settle_outbox_apply.ApplyOutcome.PARK_TYPED_UNAVAILABLE: 1}

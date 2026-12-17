@@ -5901,14 +5901,13 @@ class SpannerStore(OperationalAnalyticsReads):
         the same way: ACCEPTED if our row landed and is not settled,
         LeasedOutcomeUnknown (hold kept) otherwise; a failure before then is
         raised, and the caller gives the hold back. The
-        row expires as today's does, so a
-        leased authorization abandoned with no terminal gets today's
-        lifecycle (the reaper finalizes it released, holding nothing; the
-        lease's owner releases the hold uncharged once its end of life and
-        the owner's grace have passed with no terminal and no heartbeat
-        record), while a pending outbox
-        intent keeps the reaper off it; the leased finalize claims it with
-        the records.
+        row expires as today's does. Abandoned with no terminal, it is ended
+        as its lease ended it: the lease's owner releases the hold uncharged,
+        or reaps its last heartbeat, once its end of life and the owner's
+        grace have passed, and the leased rows' pass
+        (settle_outbox_drain.reconcile_expired_leases) asks and records that.
+        A pending or dead outbox intent keeps that pass off it; the leased
+        finalize claims it with the records.
         """
         from google.api_core.exceptions import AlreadyExists
 
