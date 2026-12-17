@@ -97,15 +97,23 @@ func (f *fakeGateway) Refund(_ context.Context, r frontdoor.RefundOf) (frontdoor
 	return f.terminal(n)
 }
 
+// granted is the deadline heartbeat seq is accepted with: one long past in a
+// bubble, whose clock begins in 2000, and the next far ahead of it.
+func granted(seq int64) time.Time {
+	if seq%2 == 1 {
+		return time.Date(1999, 10, 8, 12, 0, int(seq), 0, time.UTC)
+	}
+	return time.Date(2026, 10, 8, 12, 0, int(seq), 0, time.UTC)
+}
+
 // admitting is a gateway that admits every authorize under lease-1, sealing
-// its envelope with key, accepts every heartbeat with a deadline a second
-// on, and lets every terminal win.
+// its envelope with key, accepts every heartbeat with its granted deadline,
+// and lets every terminal win.
 func admitting(t *testing.T) *fakeGateway {
 	t.Helper()
 	f := &fakeGateway{
 		heartbeat: func(hb frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error) {
-			return frontdoor.HeartbeatAnswer{Status: frontdoor.Accepted,
-				Deadline: time.Date(2026, 10, 8, 12, 0, int(hb.GatewaySeq), 0, time.UTC)}, nil
+			return frontdoor.HeartbeatAnswer{Status: frontdoor.Accepted, Deadline: granted(hb.GatewaySeq)}, nil
 		},
 		terminal: func(int) (frontdoor.TerminalAnswer, error) {
 			return frontdoor.TerminalAnswer{Status: frontdoor.Won, Kind: record.Settle, Charge: 125}, nil
@@ -259,7 +267,7 @@ func TestAGenerationIsPlayedThrough(t *testing.T) {
 			seq := int64(i + 1)
 			echoed := time.Time{}
 			if i > 0 {
-				echoed = time.Date(2026, 10, 8, 12, 0, i, 0, time.UTC)
+				echoed = granted(seq - 1)
 			}
 			if hb.GatewaySeq != seq || len(hb.Hash) != 32 || hb.Running != running[i] || hb.Usage <= last.Usage ||
 				!hb.Echoed.Equal(echoed) || (i == 0) != (len(hb.Basis) > 0) {
@@ -822,6 +830,9 @@ func TestAnAuthorizeNotAdmittedEndsTheGeneration(t *testing.T) {
 			"busy": func(frontdoor.AuthorizeOf) (frontdoor.Authorized, error) {
 				return frontdoor.Authorized{Status: frontdoor.Busy}, nil
 			},
+			"invalid": func(frontdoor.AuthorizeOf) (frontdoor.Authorized, error) {
+				return frontdoor.Authorized{Status: frontdoor.Invalid}, nil
+			},
 			"an error": func(frontdoor.AuthorizeOf) (frontdoor.Authorized, error) {
 				return frontdoor.Authorized{}, errors.New("down")
 			},
@@ -840,7 +851,7 @@ func TestAnAuthorizeNotAdmittedEndsTheGeneration(t *testing.T) {
 			// An answer's latency is kept, whatever it says; a call that
 			// failed has none.
 			want := Spread{}
-			if name == "busy" {
+			if name != "an error" {
 				want = each(1, took)
 			}
 			if rep.Latencies["authorize"] != want || rep.Latencies["authorize admitted"].N != 0 {
