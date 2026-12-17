@@ -8,10 +8,10 @@ own per-workload rules.
 _GCP = frozenset({"us-central1", "us-east4", "us-west1", "europe-west4"})
 PROVIDER_REGIONS = dict.fromkeys(
     ("doubleword", "juice", "lyber", "particle", "primalabs", "liquid", "sail-research",
-     "hetzner", "lithosai"), _GCP,
+     "hetzner", "lithosai", "onton"), _GCP,
 )
 PROVIDER_REGIONS["confidential-ai"] = frozenset()
-CREDENTIAL_REGIONS = {("friendli", "Credits"): _GCP}
+CREDENTIAL_REGIONS = {("friendli", "Credits"): _GCP, ("phala", "Credits"): _GCP}
 _GCP_ROUTES = {
     ("atlas-cloud", "midjourney/niji-8"),
     ("atlas-cloud", "midjourney/v8.1"),

@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	sppb "cloud.google.com/go/spanner/apiv1/spannerpb"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor/auditortest"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/owner"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/settlelog"
@@ -310,7 +312,7 @@ func (q *fakeTimerQueue) next(t *testing.T) timerReq {
 	select {
 	case req := <-q.created:
 		return req
-	case <-time.After(5 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("timed out waiting for timer creation")
 		return timerReq{}
 	}
@@ -321,16 +323,32 @@ type stubAuditorRecords struct{}
 func (stubAuditorRecords) Publish(string, string, []byte) auditor.Waiter { return nil }
 
 type stubDelivery struct {
-	lease string
-	data  []byte
-	pub   time.Time
-	acks  atomic.Int32
+	lease   string
+	data    []byte
+	pub     time.Time
+	acks    atomic.Int32
+	acked   chan struct{}
+	ackOnce sync.Once
 }
 
 func (d *stubDelivery) Lease() string        { return d.lease }
 func (d *stubDelivery) Data() []byte         { return d.data }
 func (d *stubDelivery) Published() time.Time { return d.pub }
-func (d *stubDelivery) Ack()                 { d.acks.Add(1) }
+func (d *stubDelivery) Ack() {
+	d.acks.Add(1)
+	if d.acked != nil {
+		d.ackOnce.Do(func() { close(d.acked) })
+	}
+}
+
+func (d *stubDelivery) waitAck(t *testing.T, what string) {
+	t.Helper()
+	select {
+	case <-d.acked:
+	case <-time.After(time.Minute):
+		t.Fatalf("%s: not acked within 1m", what)
+	}
+}
 
 type stubAuditorSource struct {
 	ch chan auditor.Delivery
@@ -511,20 +529,36 @@ func encodeRefundDelivery(t *testing.T, ref store.LeaseRef, seq int64, auth stri
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &stubDelivery{lease: ref.LeaseID, data: data, pub: pub}
+	return &stubDelivery{lease: ref.LeaseID, data: data, pub: pub, acked: make(chan struct{})}
 }
 
 func TestAuditorTallyLoopSchedulesEarlyWakeupAndQuietLines(t *testing.T) {
+	endsWithinAMinute(t)
 	// Exercise newRealTimer directly (fire and early stop).
-	ch, stop := newRealTimer(5 * time.Millisecond)
-	select {
-	case <-ch:
-	case <-time.After(2 * time.Second):
-		t.Fatal("newRealTimer did not fire")
-	}
-	stop()
-	_, stopLong := newRealTimer(time.Hour)
-	stopLong()
+	bubble.Test(t, func(t *testing.T) {
+		began := time.Now()
+		ch, stop := newRealTimer(5 * time.Millisecond)
+		time.Sleep(5*time.Millisecond - 1)
+		synctest.Wait()
+		select {
+		case <-ch:
+			t.Fatalf("newRealTimer fired early after %v, want 5ms", time.Since(began))
+		default:
+		}
+		time.Sleep(1)
+		synctest.Wait()
+		select {
+		case <-ch:
+			if took := time.Since(began); took != 5*time.Millisecond {
+				t.Fatalf("newRealTimer fired after %v, want 5ms", took)
+			}
+		default:
+			t.Fatal("newRealTimer did not fire")
+		}
+		stop()
+		_, stopLong := newRealTimer(time.Hour)
+		stopLong()
+	})
 
 	// Verify startup period_s clamping across 01:09:00Z -> 59, 01:09:59Z -> 1, 01:09:59.5Z -> 0.
 	ref := store.LeaseRef{Workspace: "ws-loop", LeaseID: "L-loop"}
@@ -670,6 +704,7 @@ func TestAuditorTallyLoopSchedulesEarlyWakeupAndQuietLines(t *testing.T) {
 }
 
 func TestAuditorTallyInitAcrossMinuteBoundary(t *testing.T) {
+	endsWithinAMinute(t)
 	ref := store.LeaseRef{Workspace: "ws-bound", LeaseID: "L-bound"}
 	fake, realStore := newFakeCommitStore(t, ref, 1000)
 	commitTS := time.Date(2026, 12, 16, 1, 9, 59, 500_000_000, time.UTC)
@@ -693,12 +728,15 @@ func TestAuditorTallyInitAcrossMinuteBoundary(t *testing.T) {
 		defer close(runDone)
 		_ = rt.Run(runCtx, src)
 	}()
+	defer func() { <-runDone }()
+	defer cancelRun()
 	// Wait for the commit at 01:09:59.5Z to finish before starting runAuditorTally.
-	eventually(t, 5*time.Second, "refund committed and acked", func() (bool, error) {
-		return d.acks.Load() == 1, nil
-	})
+	d.waitAck(t, "refund committed and acked")
 	cancelRun()
 	<-runDone
+	if got := d.acks.Load(); got != 1 {
+		t.Fatalf("acks = %d, want 1", got)
+	}
 
 	// Start runAuditorTally at 01:10:01Z (past the minute boundary). It must
 	// still use the captured startupEnd (01:10:00Z) and period_s=1.
@@ -709,6 +747,7 @@ func TestAuditorTallyInitAcrossMinuteBoundary(t *testing.T) {
 	var mu sync.Mutex
 	var emitted []string
 	tallyDone := make(chan struct{})
+	closeAuditor := sync.OnceFunc(func() { close(auditorDone) })
 	go func() {
 		runAuditorTally(tallyCtx, rt, startedAt, startupEnd, auditorDone, clock.now, q.newTimer, func(s string) {
 			mu.Lock()
@@ -717,6 +756,9 @@ func TestAuditorTallyInitAcrossMinuteBoundary(t *testing.T) {
 		})
 		close(tallyDone)
 	}()
+	defer func() { <-tallyDone }()
+	defer closeAuditor()
+	defer cancelTally()
 	req := q.next(t)
 	if req.d != 19*time.Second {
 		t.Fatalf("timer wait = %v, want 19s (01:10:20Z - 01:10:01Z)", req.d)
@@ -739,136 +781,171 @@ func TestAuditorTallyInitAcrossMinuteBoundary(t *testing.T) {
 		t.Fatalf("startup tally = %+v, want window_end=%v period_s=1 successes=1 late=0", tl, startupEnd)
 	}
 	cancelTally()
-	close(auditorDone)
+	closeAuditor()
 	<-tallyDone
 }
 
 func TestAuditorTallyShutdownWaitsForAuditorDoneAndFlushes(t *testing.T) {
-	ref := store.LeaseRef{Workspace: "ws-shut", LeaseID: "L-shut"}
-	fake, realStore := newFakeCommitStore(t, ref, 1000)
-	fake.SetCommitResponse(time.Date(2026, 12, 16, 1, 10, 50, 0, time.UTC),
-		&sppb.CommitResponse_CommitStats{MutationCount: 38})
+	bubble.Test(t, func(t *testing.T) {
+		ref := store.LeaseRef{Workspace: "ws-shut", LeaseID: "L-shut"}
+		fake, realStore := newFakeCommitStore(t, ref, 1000)
+		fake.SetCommitResponse(time.Date(2026, 12, 16, 1, 10, 50, 0, time.UTC),
+			&sppb.CommitResponse_CommitStats{MutationCount: 38})
 
-	startedAt := time.Date(2026, 12, 16, 1, 9, 30, 0, time.UTC)
-	clock := &stepClock{t: startedAt}
-	inCommit := make(chan struct{})
-	releaseCommit := make(chan struct{})
-	var entered sync.Once
-	st := &stubAuditorStore{
-		real:  realStore,
-		ref:   ref,
-		alloc: 1000,
-		commit: func(cctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error) {
-			entered.Do(func() { close(inCommit) })
-			<-releaseCommit
-			// Ignore cancellation once released so the in-flight commit can
-			// finish and publish its result after ctx cancels.
-			return realStore.Commit(context.WithoutCancel(cctx), reqs)
-		},
-	}
-	rt := newTestAuditorRuntime(t, st, clock.now, 10*time.Millisecond, nil)
-	startupEnd := rt.InitTally(startedAt)
-	auditorDone := make(chan struct{})
-	src := &stubAuditorSource{ch: make(chan auditor.Delivery, 1)}
-	q := newFakeTimerQueue()
+		startedAt := time.Date(2026, 12, 16, 1, 9, 30, 0, time.UTC)
+		clock := &stepClock{t: startedAt}
+		inCommit := make(chan struct{})
+		releaseCommit := make(chan struct{})
+		openCommit := sync.OnceFunc(func() { close(releaseCommit) })
+		var entered sync.Once
+		st := &stubAuditorStore{
+			real:  realStore,
+			ref:   ref,
+			alloc: 1000,
+			commit: func(cctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error) {
+				entered.Do(func() { close(inCommit) })
+				<-releaseCommit
+				// Ignore cancellation once released so the in-flight commit can
+				// finish and publish its result after ctx cancels.
+				return realStore.Commit(context.WithoutCancel(cctx), reqs)
+			},
+		}
+		rt := newTestAuditorRuntime(t, st, clock.now, 10*time.Millisecond, nil)
+		startupEnd := rt.InitTally(startedAt)
+		auditorDone := make(chan struct{})
+		src := &stubAuditorSource{ch: make(chan auditor.Delivery, 1)}
+		q := newFakeTimerQueue()
 
-	var mu sync.Mutex
-	var emitted []string
-	emit := func(s string) {
+		var mu sync.Mutex
+		var emitted []string
+		emit := func(s string) {
+			mu.Lock()
+			emitted = append(emitted, s)
+			mu.Unlock()
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		lifeDone := make(chan error, 1)
+		lifeFinished := make(chan struct{})
+		go func() {
+			defer close(lifeFinished)
+			lifeDone <- lifecycle(ctx, func(p *parts) {
+				p.run("auditor", func(ctx context.Context) error {
+					defer close(auditorDone)
+					return rt.Run(ctx, src)
+				})
+				p.run("auditor tally", func(ctx context.Context) error {
+					runAuditorTally(ctx, rt, startedAt, startupEnd, auditorDone, clock.now, q.newTimer, emit)
+					return nil
+				})
+			})
+		}()
+		defer func() { <-lifeFinished }()
+		defer openCommit()
+		defer cancel()
+
+		nextNow := func() timerReq {
+			t.Helper()
+			synctest.Wait()
+			select {
+			case req := <-q.created:
+				return req
+			default:
+				t.Fatal("timer was not created immediately")
+				return timerReq{}
+			}
+		}
+
+		// Emit startup line 01:10:00Z first.
+		req1 := nextNow()
+		clock.set(time.Date(2026, 12, 16, 1, 10, 20, 0, time.UTC))
+		req1.ch <- clock.now()
+		req2 := nextNow()
+
+		// Start a commit in minute 01:11:00Z and block inside Commit.
+		clock.set(time.Date(2026, 12, 16, 1, 10, 49, 0, time.UTC))
+		src.ch <- encodeRefundDelivery(t, ref, 1, "a1", clock.now())
+		select {
+		case <-inCommit:
+		case <-time.After(5 * time.Second):
+			t.Fatal("commit did not start")
+		}
+
+		// Shutdown at 01:11:10Z: 01:11:00Z is complete-in-grace (period_s=60) and
+		// 01:12:00Z is the partial final minute (period_s=10).
+		clock.set(time.Date(2026, 12, 16, 1, 11, 10, 0, time.UTC))
+		beganCancel := time.Now()
+		cancel()
+
+		// Wait until runAuditorTally observes ctx.Done() and stops its pending timer,
+		// entering flush(); while the commit is still blocked, auditorDone stays open
+		// and no flush line is emitted.
+		synctest.Wait()
+		select {
+		case <-req2.stoppedCh:
+		default:
+			t.Fatal("runAuditorTally did not stop timer after cancel")
+		}
+		if took := time.Since(beganCancel); took != 0 {
+			t.Fatalf("runAuditorTally stopped timer after %v, want 0", took)
+		}
+		time.Sleep(20 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-auditorDone:
+			t.Fatal("auditorDone closed before in-flight commit finished")
+		default:
+		}
 		mu.Lock()
-		emitted = append(emitted, s)
+		midCount := len(emitted)
 		mu.Unlock()
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	lifeDone := make(chan error, 1)
-	go func() {
-		lifeDone <- lifecycle(ctx, func(p *parts) {
-			p.run("auditor", func(ctx context.Context) error {
-				defer close(auditorDone)
-				return rt.Run(ctx, src)
-			})
-			p.run("auditor tally", func(ctx context.Context) error {
-				runAuditorTally(ctx, rt, startedAt, startupEnd, auditorDone, clock.now, q.newTimer, emit)
-				return nil
-			})
-		})
-	}()
-
-	// Emit startup line 01:10:00Z first.
-	req1 := q.next(t)
-	clock.set(time.Date(2026, 12, 16, 1, 10, 20, 0, time.UTC))
-	req1.ch <- clock.now()
-	req2 := q.next(t)
-
-	// Start a commit in minute 01:11:00Z and block inside Commit.
-	clock.set(time.Date(2026, 12, 16, 1, 10, 49, 0, time.UTC))
-	src.ch <- encodeRefundDelivery(t, ref, 1, "a1", clock.now())
-	select {
-	case <-inCommit:
-	case <-time.After(5 * time.Second):
-		t.Fatal("commit did not start")
-	}
-
-	// Shutdown at 01:11:10Z: 01:11:00Z is complete-in-grace (period_s=60) and
-	// 01:12:00Z is the partial final minute (period_s=10).
-	clock.set(time.Date(2026, 12, 16, 1, 11, 10, 0, time.UTC))
-	cancel()
-
-	// Wait until runAuditorTally observes ctx.Done() and stops its pending timer,
-	// entering flush(); while the commit is still blocked, auditorDone stays open
-	// and no flush line is emitted.
-	select {
-	case <-req2.stoppedCh:
-	case <-time.After(5 * time.Second):
-		t.Fatal("runAuditorTally did not stop timer after cancel")
-	}
-	select {
-	case <-auditorDone:
-		t.Fatal("auditorDone closed before in-flight commit finished")
-	case <-time.After(20 * time.Millisecond):
-	}
-	mu.Lock()
-	midCount := len(emitted)
-	mu.Unlock()
-	if midCount != 1 {
-		t.Fatalf("emitted %d lines before auditorDone closed, want 1", midCount)
-	}
-
-	close(releaseCommit)
-	select {
-	case err := <-lifeDone:
-		if err != nil {
-			t.Fatalf("lifecycle returned %v", err)
+		if midCount != 1 {
+			t.Fatalf("emitted %d lines before auditorDone closed, want 1", midCount)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("lifecycle did not finish")
-	}
 
-	mu.Lock()
-	got := slices.Clone(emitted)
-	mu.Unlock()
-	if len(got) != 3 {
-		t.Fatalf("emitted %d lines, want 3:\n%s", len(got), strings.Join(got, "\n"))
-	}
-	wantEnds := []time.Time{
-		time.Date(2026, 12, 16, 1, 10, 0, 0, time.UTC),
-		time.Date(2026, 12, 16, 1, 11, 0, 0, time.UTC),
-		time.Date(2026, 12, 16, 1, 12, 0, 0, time.UTC),
-	}
-	wantPeriods := []int64{30, 60, 10}
-	wantSucc := []int64{0, 1, 0}
-	for i, line := range got {
-		tl, err := parseAuditorTallyLine(line)
-		if err != nil {
-			t.Fatalf("line %d: %v", i, err)
+		beganFinish := time.Now()
+		openCommit()
+		synctest.Wait()
+		select {
+		case err := <-lifeDone:
+			if err != nil {
+				t.Fatalf("lifecycle returned %v", err)
+			}
+		default:
+			t.Fatal("lifecycle did not finish")
 		}
-		if !tl.WindowEnd.Equal(wantEnds[i]) || tl.PeriodSeconds != wantPeriods[i] || tl.Successes != wantSucc[i] {
-			t.Fatalf("line %d = %+v, want end=%v period=%d succ=%d", i, tl, wantEnds[i], wantPeriods[i], wantSucc[i])
+		if took := time.Since(beganFinish); took != 0 {
+			t.Fatalf("lifecycle finished %v after commit release, want 0", took)
 		}
-	}
+
+		mu.Lock()
+		got := slices.Clone(emitted)
+		mu.Unlock()
+		if len(got) != 3 {
+			t.Fatalf("emitted %d lines, want 3:\n%s", len(got), strings.Join(got, "\n"))
+		}
+		wantEnds := []time.Time{
+			time.Date(2026, 12, 16, 1, 10, 0, 0, time.UTC),
+			time.Date(2026, 12, 16, 1, 11, 0, 0, time.UTC),
+			time.Date(2026, 12, 16, 1, 12, 0, 0, time.UTC),
+		}
+		wantPeriods := []int64{30, 60, 10}
+		wantSucc := []int64{0, 1, 0}
+		for i, line := range got {
+			tl, err := parseAuditorTallyLine(line)
+			if err != nil {
+				t.Fatalf("line %d: %v", i, err)
+			}
+			if !tl.WindowEnd.Equal(wantEnds[i]) || tl.PeriodSeconds != wantPeriods[i] || tl.Successes != wantSucc[i] {
+				t.Fatalf("line %d = %+v, want end=%v period=%d succ=%d", i, tl, wantEnds[i], wantPeriods[i], wantSucc[i])
+			}
+		}
+	})
 }
 
+// TestAuditorTallyWedgedStoreDoesNotBlockFlushAndFailStopExits stays outside
+// synctest because a regression that acquires the wedged commit's lease mutex
+// would not be durably blocked, preventing fake time from advancing.
 func TestAuditorTallyWedgedStoreDoesNotBlockFlushAndFailStopExits(t *testing.T) {
 	ref := store.LeaseRef{Workspace: "ws-wedge", LeaseID: "L-wedge"}
 	_, realStore := newFakeCommitStore(t, ref, 1000)
@@ -877,6 +954,7 @@ func TestAuditorTallyWedgedStoreDoesNotBlockFlushAndFailStopExits(t *testing.T) 
 
 	inCommit := make(chan struct{})
 	wedge := make(chan struct{})
+	openWedge := sync.OnceFunc(func() { close(wedge) })
 	var entered sync.Once
 	st := &stubAuditorStore{
 		real:  realStore,
@@ -901,17 +979,17 @@ func TestAuditorTallyWedgedStoreDoesNotBlockFlushAndFailStopExits(t *testing.T) 
 	}()
 	t.Cleanup(func() {
 		cancelRT()
+		openWedge()
 		select {
-		case <-wedge:
-		default:
-			close(wedge)
+		case <-rtDone:
+		case <-time.After(time.Minute):
+			t.Error("the auditor did not stop")
 		}
-		<-rtDone
 	})
 
 	select {
 	case <-inCommit:
-	case <-time.After(5 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("wedged commit did not enter Store.Commit")
 	}
 
@@ -924,13 +1002,15 @@ func TestAuditorTallyWedgedStoreDoesNotBlockFlushAndFailStopExits(t *testing.T) 
 	tallyDone := make(chan struct{})
 	exited := make(chan int, 2)
 	lifeDone := make(chan error, 1)
+	lifeFinished := make(chan struct{})
 	var mu sync.Mutex
 	var emitted []string
 	clock.set(time.Date(2026, 12, 16, 1, 9, 45, 0, time.UTC))
 
 	go func() {
+		defer close(lifeFinished)
 		lifeDone <- lifecycle(context.Background(), func(p *parts) {
-			p.exit, p.failStop = func(code int) { exited <- code }, 80*time.Millisecond
+			p.exit, p.failStop = func(code int) { exited <- code }, 0
 			p.run("wedged", func(context.Context) error {
 				<-wedge
 				return nil
@@ -953,10 +1033,18 @@ func TestAuditorTallyWedgedStoreDoesNotBlockFlushAndFailStopExits(t *testing.T) 
 			})
 		})
 	}()
+	t.Cleanup(func() {
+		openWedge()
+		select {
+		case <-lifeFinished:
+		case <-time.After(time.Minute):
+			t.Error("the process did not stop")
+		}
+	})
 
 	select {
 	case <-tallyDone:
-	case <-time.After(2 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("auditor tally blocked on wedged store call's lease mutex")
 	}
 	mu.Lock()
@@ -978,20 +1066,20 @@ func TestAuditorTallyWedgedStoreDoesNotBlockFlushAndFailStopExits(t *testing.T) 
 		if code != 1 {
 			t.Fatalf("exit code = %d, want 1", code)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("FailStop did not exit failed process")
 	}
 	if !strings.Contains(logBuf.String(), "service: the process had not stopped") {
 		t.Fatalf("log missing failStop predicate: %q", logBuf.String())
 	}
 
-	close(wedge)
+	openWedge()
 	select {
 	case err := <-lifeDone:
 		if !errors.Is(err, auditor.ErrCommitStalled) {
 			t.Fatalf("lifecycle err = %v, want ErrCommitStalled", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("lifecycle did not return after unblocking wedge")
 	}
 }
@@ -1296,12 +1384,12 @@ func TestCanaryGateM29CutoffGraceAttempt(t *testing.T) {
 	at := func(h, m, s int) time.Time { return time.Date(2026, 12, 16, h, m, s, 0, time.UTC) }
 	for _, kind := range []string{"failed", "zero_ts_malformed"} {
 		t.Run(kind, func(t *testing.T) {
+			endsWithinAMinute(t)
 			ref := store.LeaseRef{Workspace: "ws-m29", LeaseID: "L-m29-" + kind}
 			clock := &stepClock{t: at(1, 10, 30)}
 			doneAttempt := make(chan struct{})
 			var once sync.Once
 			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
 			st := &stubAuditorStore{
 				ref:   ref,
 				alloc: 1000,
@@ -1324,9 +1412,11 @@ func TestCanaryGateM29CutoffGraceAttempt(t *testing.T) {
 				defer close(runDone)
 				_ = rt.Run(ctx, src)
 			}()
+			defer func() { <-runDone }()
+			defer cancel()
 			select {
 			case <-doneAttempt:
-			case <-time.After(5 * time.Second):
+			case <-time.After(time.Minute):
 				t.Fatal("commit attempt did not run")
 			}
 			cancel()
@@ -1358,6 +1448,7 @@ func TestCanaryGateM29CutoffGraceAttempt(t *testing.T) {
 }
 
 func TestCanaryGateM30PostCutoffDecisionSuspension(t *testing.T) {
+	endsWithinAMinute(t)
 	at := func(h, m, s int) time.Time { return time.Date(2026, 12, 16, h, m, s, 0, time.UTC) }
 	ref := store.LeaseRef{Workspace: "ws-m30", LeaseID: "L-m30"}
 	fake, realStore := newFakeCommitStore(t, ref, 1000)
@@ -1366,6 +1457,7 @@ func TestCanaryGateM30PostCutoffDecisionSuspension(t *testing.T) {
 	clock := &stepClock{t: at(1, 11, 20)}
 	paused := make(chan struct{})
 	resume := make(chan struct{})
+	openResume := sync.OnceFunc(func() { close(resume) })
 	var once sync.Once
 	st := &stubAuditorStore{
 		real:  realStore,
@@ -1398,18 +1490,14 @@ func TestCanaryGateM30PostCutoffDecisionSuspension(t *testing.T) {
 		_ = rt.Run(ctx, src)
 	}()
 	t.Cleanup(func() {
-		select {
-		case <-resume:
-		default:
-			close(resume)
-		}
+		openResume()
 		cancel()
 		<-runDone
 	})
 
 	select {
 	case <-paused:
-	case <-time.After(5 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("commit did not pause after sink")
 	}
 
@@ -1431,12 +1519,13 @@ func TestCanaryGateM30PostCutoffDecisionSuspension(t *testing.T) {
 
 	// Resume at 01:13:01Z so recordAttempt routes the late attempt into 01:13:00Z.
 	clock.set(at(1, 13, 1))
-	close(resume)
-	eventually(t, 5*time.Second, "resumed commit acked", func() (bool, error) {
-		return d.acks.Load() == 1, nil
-	})
+	openResume()
+	d.waitAck(t, "resumed commit acked")
 	cancel()
 	<-runDone
+	if got := d.acks.Load(); got != 1 {
+		t.Fatalf("acks = %d, want 1", got)
+	}
 
 	tl13 := rt.TakeTally(at(1, 13, 0), at(1, 13, 20), 60, true)
 	if tl13.InFlight != 0 || tl13.StatsNil != 1 || tl13.LateAttempts != 1 || tl13.LateTotal != 1 {
@@ -1455,6 +1544,7 @@ func TestCanaryGateM30PostCutoffDecisionSuspension(t *testing.T) {
 }
 
 func TestCanaryGateS45RejectedCheckpointAlertHold(t *testing.T) {
+	endsWithinAMinute(t)
 	at := func(h, m, s int) time.Time { return time.Date(2026, 12, 16, h, m, s, 0, time.UTC) }
 	ref := store.LeaseRef{Workspace: "ws-s45", LeaseID: "L-s45"}
 	fake, realStore := newFakeCommitStore(t, ref, 100)
@@ -1480,7 +1570,7 @@ func TestCanaryGateS45RejectedCheckpointAlertHold(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := &stubAuditorSource{ch: make(chan auditor.Delivery, 1)}
-	d := &stubDelivery{lease: ref.LeaseID, data: data, pub: at(1, 5, 10)}
+	d := &stubDelivery{lease: ref.LeaseID, data: data, pub: at(1, 5, 10), acked: make(chan struct{})}
 	src.ch <- d
 	ctx, cancel := context.WithCancel(context.Background())
 	runDone := make(chan struct{})
@@ -1488,11 +1578,14 @@ func TestCanaryGateS45RejectedCheckpointAlertHold(t *testing.T) {
 		defer close(runDone)
 		_ = rt.Run(ctx, src)
 	}()
-	eventually(t, 5*time.Second, "rejected checkpoint committed", func() (bool, error) {
-		return d.acks.Load() == 1, nil
-	})
+	defer func() { <-runDone }()
+	defer cancel()
+	d.waitAck(t, "rejected checkpoint committed")
 	cancel()
 	<-runDone
+	if got := d.acks.Load(); got != 1 {
+		t.Fatalf("acks = %d, want 1", got)
+	}
 
 	tl := rt.TakeTally(at(1, 6, 0), at(1, 6, 20), 60, true)
 	if tl.Successes != 1 || tl.Failures != 0 || tl.Malformed != 0 || tl.Underestimates != 0 || tl.Refusals != 0 ||

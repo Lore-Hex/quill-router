@@ -6,9 +6,11 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc/codes"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
@@ -44,52 +46,58 @@ func asInt64(m map[string]int) map[string]int64 {
 // ParseCountsLine, is the period's counts, each named as DecideCounts names
 // it.
 func TestTheDecideLineReadsBackAsItsCounts(t *testing.T) {
-	h, c := baseDecide(t)
-	h.send(t, c)
-	h.rows.insert, h.rows.code = func(context.Context) store.InsertOutcome { return store.Unknown }, codes.FailedPrecondition
-	h.send(t, c)
-	h.rows.insert = func(context.Context) store.InsertOutcome { return store.Failed }
-	h.send(t, c)
-	h.edge.decider.slowAtEdge = 0
-	h.send(t, c)
-	h.edge.decider.flush()
-	lines := parsedLines(t, h.logs)
-	if len(lines) != 1 || lines[0].Of != CountsDecide || lines[0].Digest != "" {
-		t.Fatalf("the lines: %+v", lines)
-	}
-	got, want := lines[0], h.edge.DecideCounts()
-	totals := h.edge.decider.total
-	if !maps.Equal(got.Counts, map[string]int64{"answered": want.Answered, "read_back": want.ReadBack,
-		"unavailable": want.Unavailable, "refunded": want.Refunded, "refund_failed": want.RefundFailed,
-		"ticket_call_ms_sum": totals.ticketCall.sum, "ticket_call_ms_max": totals.ticketCall.max,
-		"ticket_wait_ms_sum": totals.ticketWait.sum, "ticket_wait_ms_max": totals.ticketWait.max,
-		"insert_call_ms_sum": totals.insertCall.sum, "insert_call_ms_max": totals.insertCall.max,
-		"enabled_unknown": want.EnabledUnknown, "mix_dropped": want.MixDropped,
-		"cache_wait_ms_sum": totals.cacheWaitTime.sum, "cache_wait_ms_max": totals.cacheWaitTime.max}) ||
-		!maps.Equal(got.ByName["unavailable_by_code"], want.UnavailableByCode) ||
-		!maps.Equal(got.ByName["passed"], want.Passed) || !maps.Equal(got.ByName["slow"], want.Slow) ||
-		!maps.Equal(got.ByName["windows"], want.Windows) ||
-		!maps.Equal(got.ByName["decided_via"], want.DecidedVia) || !maps.Equal(got.ByName["tickets"], want.Tickets) ||
-		!maps.Equal(got.ByName["float_at"], want.FloatAt) ||
-		!maps.Equal(got.ByName["passed_enabled"], want.PassedEnabled) ||
-		!maps.Equal(got.ByName["passed_unknown"], want.PassedUnknown) ||
-		!maps.Equal(got.ByName["cache_miss"], want.CacheMiss) || !maps.Equal(got.ByName["cache_wait"], want.CacheWait) ||
-		!maps.Equal(got.ByName["caps"], want.Caps) ||
-		!maps.Equal(got.ByName["provider_choice_dropped"], want.ProviderChoiceDropped) || len(got.ByName) != 13 {
-		t.Fatalf("read back %+v, counted %+v", got, want)
-	}
-	// The two insert passes are of the case's workspace, which the switch
-	// copy enables: known from the pipeline, so neither unknown.
-	if !maps.Equal(want.PassedEnabled, map[string]int64{PassInsertFailed: 2}) || want.EnabledUnknown != 0 ||
-		want.MixDropped != 0 {
-		t.Fatalf("the pass mix: %+v", want)
-	}
-	// Each answer, the 200 and the 503, by its decide row's source: the
-	// workspace's own row.
-	if want.Answered != 1 || want.Unavailable != 1 || want.Refunded != 2 || want.Slow["at_edge"] != 1 ||
-		!maps.Equal(want.DecidedVia, map[string]int64{store.DecideViaOwn: 2}) {
-		t.Fatalf("not the period's requests: %+v", want)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		h, c := baseDecide(t)
+		h.send(t, c)
+		h.rows.insert, h.rows.code = func(context.Context) store.InsertOutcome { return store.Unknown }, codes.FailedPrecondition
+		h.send(t, c)
+		h.rows.insert = func(context.Context) store.InsertOutcome { return store.Failed }
+		h.send(t, c)
+		h.edge.decider.slowAtEdge = 0
+		h.rows.insert = func(context.Context) store.InsertOutcome {
+			time.Sleep(time.Nanosecond)
+			return store.Failed
+		}
+		h.send(t, c)
+		h.edge.decider.flush()
+		lines := parsedLines(t, h.logs)
+		if len(lines) != 1 || lines[0].Of != CountsDecide || lines[0].Digest != "" {
+			t.Fatalf("the lines: %+v", lines)
+		}
+		got, want := lines[0], h.edge.DecideCounts()
+		totals := h.edge.decider.total
+		if !maps.Equal(got.Counts, map[string]int64{"answered": want.Answered, "read_back": want.ReadBack,
+			"unavailable": want.Unavailable, "refunded": want.Refunded, "refund_failed": want.RefundFailed,
+			"ticket_call_ms_sum": totals.ticketCall.sum, "ticket_call_ms_max": totals.ticketCall.max,
+			"ticket_wait_ms_sum": totals.ticketWait.sum, "ticket_wait_ms_max": totals.ticketWait.max,
+			"insert_call_ms_sum": totals.insertCall.sum, "insert_call_ms_max": totals.insertCall.max,
+			"enabled_unknown": want.EnabledUnknown, "mix_dropped": want.MixDropped,
+			"cache_wait_ms_sum": totals.cacheWaitTime.sum, "cache_wait_ms_max": totals.cacheWaitTime.max}) ||
+			!maps.Equal(got.ByName["unavailable_by_code"], want.UnavailableByCode) ||
+			!maps.Equal(got.ByName["passed"], want.Passed) || !maps.Equal(got.ByName["slow"], want.Slow) ||
+			!maps.Equal(got.ByName["windows"], want.Windows) ||
+			!maps.Equal(got.ByName["decided_via"], want.DecidedVia) || !maps.Equal(got.ByName["tickets"], want.Tickets) ||
+			!maps.Equal(got.ByName["float_at"], want.FloatAt) ||
+			!maps.Equal(got.ByName["passed_enabled"], want.PassedEnabled) ||
+			!maps.Equal(got.ByName["passed_unknown"], want.PassedUnknown) ||
+			!maps.Equal(got.ByName["cache_miss"], want.CacheMiss) || !maps.Equal(got.ByName["cache_wait"], want.CacheWait) ||
+			!maps.Equal(got.ByName["caps"], want.Caps) ||
+			!maps.Equal(got.ByName["provider_choice_dropped"], want.ProviderChoiceDropped) || len(got.ByName) != 13 {
+			t.Fatalf("read back %+v, counted %+v", got, want)
+		}
+		// The two insert passes are of the case's workspace, which the switch
+		// copy enables: known from the pipeline, so neither unknown.
+		if !maps.Equal(want.PassedEnabled, map[string]int64{PassInsertFailed: 2}) || want.EnabledUnknown != 0 ||
+			want.MixDropped != 0 {
+			t.Fatalf("the pass mix: %+v", want)
+		}
+		// Each answer, the 200 and the 503, by its decide row's source: the
+		// workspace's own row.
+		if want.Answered != 1 || want.Unavailable != 1 || want.Refunded != 2 || want.Slow["at_edge"] != 1 ||
+			!maps.Equal(want.DecidedVia, map[string]int64{store.DecideViaOwn: 2}) {
+			t.Fatalf("not the period's requests: %+v", want)
+		}
+	})
 }
 
 // TestTheDecideShadowLinesReadBackAsTheirCounts: the shadow's lines of four
@@ -102,92 +110,94 @@ func TestTheDecideLineReadsBackAsItsCounts(t *testing.T) {
 func TestTheDecideShadowLinesReadBackAsTheirCounts(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	h := newFullEdge(t, f, c, nil, nil)
-	h.rows.by[c.IDs.AuthorizationID] = storedRows(t, c)
-	h.answer(answerWith(http.StatusOK, []byte(c.Expect.Response)))
-	h.cache.grow(1, 2, 5)
-	h.send(t, c)
-	h.answer(answerWith(http.StatusOK, []byte(strings.Replace(c.Expect.Response, `"stage_d"`, `"stage_x"`, 1))))
-	h.send(t, c)
-	h.answer(answerWith(http.StatusForbidden, []byte(`{"error":{"code":403,"message":"no","type":"forbidden"}}`)))
-	h.cache.grow(0, 1, 2)
-	h.send(t, c)
-	h.edge.WaitDecideShadow()
-	lines := parsedLines(t, h.logs)
-	sums := map[string]map[string]int64{}
-	counts := map[string]int64{}
-	digests := 0
-	// distinct_keys is no period's count: a node's largest figure is its
-	// count, never a sum.
-	var distinct int64
-	for _, l := range lines {
-		if n, ok := l.Counts["distinct_keys"]; ok {
-			distinct = max(distinct, n)
-			delete(l.Counts, "distinct_keys")
-			// When the set began, beside it on each line.
-			if since := l.Counts["distinct_keys_since"]; since != h.edge.DecideShadowCounts().DistinctKeysSince.Unix() {
-				t.Fatalf("distinct_keys_since %d, the set's %v", since, h.edge.DecideShadowCounts().DistinctKeysSince)
+	bubble.Test(t, func(t *testing.T) {
+		h := newFullEdge(t, f, c, nil, nil)
+		h.rows.by[c.IDs.AuthorizationID] = storedRows(t, c)
+		h.answer(answerWith(http.StatusOK, []byte(c.Expect.Response)))
+		h.cache.grow(1, 2, 5)
+		h.send(t, c)
+		h.answer(answerWith(http.StatusOK, []byte(strings.Replace(c.Expect.Response, `"stage_d"`, `"stage_x"`, 1))))
+		h.send(t, c)
+		h.answer(answerWith(http.StatusForbidden, []byte(`{"error":{"code":403,"message":"no","type":"forbidden"}}`)))
+		h.cache.grow(0, 1, 2)
+		h.send(t, c)
+		h.edge.WaitDecideShadow()
+		lines := parsedLines(t, h.logs)
+		sums := map[string]map[string]int64{}
+		counts := map[string]int64{}
+		digests := 0
+		// distinct_keys is no period's count: a node's largest figure is its
+		// count, never a sum.
+		var distinct int64
+		for _, l := range lines {
+			if n, ok := l.Counts["distinct_keys"]; ok {
+				distinct = max(distinct, n)
+				delete(l.Counts, "distinct_keys")
+				// When the set began, beside it on each line.
+				if since := l.Counts["distinct_keys_since"]; since != h.edge.DecideShadowCounts().DistinctKeysSince.Unix() {
+					t.Fatalf("distinct_keys_since %d, the set's %v", since, h.edge.DecideShadowCounts().DistinctKeysSince)
+				}
+				delete(l.Counts, "distinct_keys_since")
 			}
-			delete(l.Counts, "distinct_keys_since")
-		}
-		if l.Of != CountsDecideShadow {
-			t.Fatalf("a line of %q", l.Of)
-		}
-		if l.Digest != "" {
-			digests++
-			if l.Digest != "snapshot=golden-snapshot policy=golden-policy" {
-				t.Fatalf("the digest %q", l.Digest)
+			if l.Of != CountsDecideShadow {
+				t.Fatalf("a line of %q", l.Of)
+			}
+			if l.Digest != "" {
+				digests++
+				if l.Digest != "snapshot=golden-snapshot policy=golden-policy" {
+					t.Fatalf("the digest %q", l.Digest)
+				}
+			}
+			for k, v := range l.Counts {
+				counts[k] += v
+			}
+			for name, m := range l.ByName {
+				if sums[name] == nil {
+					sums[name] = map[string]int64{}
+				}
+				for k, v := range m {
+					sums[name][k] += v
+				}
 			}
 		}
-		for k, v := range l.Counts {
-			counts[k] += v
+		want := h.edge.DecideShadowCounts()
+		if digests != 3 || len(lines) != 7 {
+			t.Fatalf("the lines: %+v", lines)
 		}
-		for name, m := range l.ByName {
-			if sums[name] == nil {
-				sums[name] = map[string]int64{}
+		would := int64(0)
+		for class, n := range want.Classes {
+			if strings.HasPrefix(class, ClassWouldAdmit+".") {
+				would += int64(n)
 			}
-			for k, v := range m {
-				sums[name][k] += v
-			}
 		}
-	}
-	want := h.edge.DecideShadowCounts()
-	if digests != 3 || len(lines) != 7 {
-		t.Fatalf("the lines: %+v", lines)
-	}
-	would := int64(0)
-	for class, n := range want.Classes {
-		if strings.HasPrefix(class, ClassWouldAdmit+".") {
-			would += int64(n)
+		if !maps.Equal(sums["classes"], asInt64(want.Classes)) || !maps.Equal(sums["fields"], asInt64(want.Fields)) ||
+			!maps.Equal(sums["rows"], asInt64(want.Rows)) || !maps.Equal(sums["decide"], asInt64(want.Decide)) ||
+			!maps.Equal(sums["cohort"], asInt64(want.Cohort)) ||
+			counts["read_back"] != int64(want.ReadBack) || counts["dropped"] != want.Dropped ||
+			counts["evictions"] != want.Evictions || counts["agree_full"] != int64(want.Classes[ClassAgreeFull]) ||
+			counts["differ"] != int64(want.Classes[ClassDifferAny]) || counts["would_admit_python_refused"] != would {
+			t.Fatalf("read back %v %v, counted %+v", counts, sums, want)
 		}
-	}
-	if !maps.Equal(sums["classes"], asInt64(want.Classes)) || !maps.Equal(sums["fields"], asInt64(want.Fields)) ||
-		!maps.Equal(sums["rows"], asInt64(want.Rows)) || !maps.Equal(sums["decide"], asInt64(want.Decide)) ||
-		!maps.Equal(sums["cohort"], asInt64(want.Cohort)) ||
-		counts["read_back"] != int64(want.ReadBack) || counts["dropped"] != want.Dropped ||
-		counts["evictions"] != want.Evictions || counts["agree_full"] != int64(want.Classes[ClassAgreeFull]) ||
-		counts["differ"] != int64(want.Classes[ClassDifferAny]) || counts["would_admit_python_refused"] != would {
-		t.Fatalf("read back %v %v, counted %+v", counts, sums, want)
-	}
-	if want.Classes[ClassAgreeFull] != 1 || want.Classes[ClassDifferAny] != 1 || would != 1 || want.Evictions == 0 {
-		t.Fatalf("not the period's requests: %+v", want)
-	}
-	// The agree_full and the differ are one key's: one distinct key.
-	if distinct != int64(want.DistinctKeys) || want.DistinctKeys != 1 {
-		t.Fatalf("distinct_keys read back %d, counted %d; want 1", distinct, want.DistinctKeys)
-	}
-	// The cache's counts, each the sum of the periods'.
-	cache := h.cache.Counters()
-	if counts["cache_unrefreshed"] != cache.Unrefreshed || counts["cache_dropped"] != cache.Dropped ||
-		counts["cache_read_failures"] != cache.ReadFailures || cache.ReadFailures != 7 ||
-		counts["cache_read_timeouts"] != cache.ReadTimeouts || cache.ReadTimeouts != 3 {
-		t.Fatalf("the cache's counts read back %v, the cache's %+v", counts, cache)
-	}
-	// Every request Go would decide is in the cohort, by class.
-	if !maps.Equal(want.Cohort, map[string]int{ClassAgreeFull: 1, ClassDifferAny: 1,
-		ClassWouldAdmit + ".403.forbidden": 1}) {
-		t.Fatalf("the cohort: %v", want.Cohort)
-	}
+		if want.Classes[ClassAgreeFull] != 1 || want.Classes[ClassDifferAny] != 1 || would != 1 || want.Evictions == 0 {
+			t.Fatalf("not the period's requests: %+v", want)
+		}
+		// The agree_full and the differ are one key's: one distinct key.
+		if distinct != int64(want.DistinctKeys) || want.DistinctKeys != 1 {
+			t.Fatalf("distinct_keys read back %d, counted %d; want 1", distinct, want.DistinctKeys)
+		}
+		// The cache's counts, each the sum of the periods'.
+		cache := h.cache.Counters()
+		if counts["cache_unrefreshed"] != cache.Unrefreshed || counts["cache_dropped"] != cache.Dropped ||
+			counts["cache_read_failures"] != cache.ReadFailures || cache.ReadFailures != 7 ||
+			counts["cache_read_timeouts"] != cache.ReadTimeouts || cache.ReadTimeouts != 3 {
+			t.Fatalf("the cache's counts read back %v, the cache's %+v", counts, cache)
+		}
+		// Every request Go would decide is in the cohort, by class.
+		if !maps.Equal(want.Cohort, map[string]int{ClassAgreeFull: 1, ClassDifferAny: 1,
+			ClassWouldAdmit + ".403.forbidden": 1}) {
+			t.Fatalf("the cohort: %v", want.Cohort)
+		}
+	})
 }
 
 // TestParseCountsLine: a message that is no count line is not one, the

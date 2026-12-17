@@ -189,6 +189,8 @@ def _decision_tables(probes: ModuleType) -> list[dict[str, Any]]:
         ("generic", "zai/glm-4.7"),
         ("generic", "zai/glm-5"),
         ("generic", "nvidia/nemotron-3"),
+        ("crusoe", "nvidia/nemotron-3.5-decision"),
+        ("generic", "nvidia/nemotron-3.5-decision"),
         ("generic", "anthropic/claude-fable-5"),
         ("generic", "anthropic/claude-sonnet-5"),
         ("generic", "acme/reasoning-model"),

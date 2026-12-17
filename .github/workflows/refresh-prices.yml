@@ -261,6 +261,7 @@ jobs:
                       HIXTUBE_API_KEY:trustedrouter-hixtube-api-key \
                       MUNA_API_KEY:trustedrouter-muna-api-key \
                       NEGBETA_API_KEY:trustedrouter-negbeta-api-key \
+                      ONTON_API_KEY:trustedrouter-onton-api-key \
                       PARTICLE_API_KEY:trustedrouter-particle-api-key \
                       PRIMA_LABS_API_KEY:trustedrouter-primalabs-api-key \
                       LIQUID_API_KEY:trustedrouter-liquid-api-key \

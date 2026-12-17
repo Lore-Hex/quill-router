@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/settlelog"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
@@ -1436,91 +1438,123 @@ func sweepWith(t testing.TB, s *sweepStore, workers int, alert func(string, stri
 // them, as the sweep did before it had workers. A lease the sweep held for
 // the next page, whose read then failed, is still worked.
 func TestASweepWorksLeasesAtOnceEachInItsOrder(t *testing.T) {
-	const leases, packs, workers = 6, 3, 3
-	s := newSweepStore(leases, packs, workers)
-	sweepWith(t, s, workers, nil)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.peak != workers || s.overlap {
-		t.Fatalf("%d packs worked at once at most, want %d; two of one lease at once: %v", s.peak, workers, s.overlap)
-	}
-	if len(s.marked) != leases*packs {
-		t.Fatalf("the sweep returned with %d packs done of %d", len(s.marked), leases*packs)
-	}
-	byLease := map[store.LeaseRef][]int64{}
-	for _, m := range s.marked {
-		byLease[m.Ref] = append(byLease[m.Ref], m.CommitVersion)
-	}
-	for ref, versions := range byLease {
-		if !slices.Equal(versions, []int64{1, 2, 3}) || s.loads[ref] != 1 {
-			t.Fatalf("%s: packs worked %v, its packs read %d times; want [1 2 3], once", ref.LeaseID, versions,
-				s.loads[ref])
+	bubble.Test(t, func(t *testing.T) {
+		const leases, packs, workers = 6, 3, 3
+		s := newSweepStore(leases, packs, workers)
+		sweepWith(t, s, workers, nil)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.peak != workers || s.overlap {
+			t.Fatalf("%d packs worked at once at most, want %d; two of one lease at once: %v", s.peak, workers, s.overlap)
 		}
-	}
-	if len(byLease) != leases {
-		t.Fatalf("%d leases worked, want %d", len(byLease), leases)
-	}
-
-	one := newSweepStore(leases, packs, 1)
-	sweepWith(t, one, 1, nil)
-	if !slices.Equal(one.marked, one.rows) || one.peak != 1 {
-		t.Fatalf("one worker: %v at most %d at once, want %v", one.marked, one.peak, one.rows)
-	}
-
-	failing := newSweepStore(leases, packs, 1)
-	failing.failPage = 2
-	sweepWith(t, failing, workers, nil)
-	slices.SortFunc(failing.marked, func(a, b store.PendingPack) int {
-		if keyAfter(a, b) {
-			return 1
+		if len(s.marked) != leases*packs {
+			t.Fatalf("the sweep returned with %d packs done of %d", len(s.marked), leases*packs)
 		}
-		return -1
+		byLease := map[store.LeaseRef][]int64{}
+		for _, m := range s.marked {
+			byLease[m.Ref] = append(byLease[m.Ref], m.CommitVersion)
+		}
+		for ref, versions := range byLease {
+			if !slices.Equal(versions, []int64{1, 2, 3}) || s.loads[ref] != 1 {
+				t.Fatalf("%s: packs worked %v, its packs read %d times; want [1 2 3], once", ref.LeaseID, versions,
+					s.loads[ref])
+			}
+		}
+		if len(byLease) != leases {
+			t.Fatalf("%d leases worked, want %d", len(byLease), leases)
+		}
+
+		one := newSweepStore(leases, packs, 1)
+		sweepWith(t, one, 1, nil)
+		if !slices.Equal(one.marked, one.rows) || one.peak != 1 {
+			t.Fatalf("one worker: %v at most %d at once, want %v", one.marked, one.peak, one.rows)
+		}
+
+		failing := newSweepStore(leases, packs, 1)
+		failing.failPage = 2
+		sweepWith(t, failing, workers, nil)
+		slices.SortFunc(failing.marked, func(a, b store.PendingPack) int {
+			if keyAfter(a, b) {
+				return 1
+			}
+			return -1
+		})
+		if !slices.Equal(failing.marked, failing.rows[:4]) {
+			t.Fatalf("the second page's read failed: %v worked, want the first page's, %v", failing.marked, failing.rows[:4])
+		}
 	})
-	if !slices.Equal(failing.marked, failing.rows[:4]) {
-		t.Fatalf("the second page's read failed: %v worked, want the first page's, %v", failing.marked, failing.rows[:4])
-	}
 }
 
 // TestTheDefaultIsTwoWorkers: a sweep with Workers 0 works two leases'
 // packs at once, never more, though more leases wait: pack work spreads out
 // rather than bursting into Spanner beside the live settles.
 func TestTheDefaultIsTwoWorkers(t *testing.T) {
-	if DefaultPendingWorkers != 2 {
-		t.Fatalf("the default workers %d, want 2", DefaultPendingWorkers)
-	}
-	const leases = 6
-	// The gate opens once every lease is under way, or two seconds after
-	// the first mark: so more workers than two would all be seen at once.
-	s := newSweepStore(leases, 1, leases)
-	sweepWith(t, s, 0, nil)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.peak != 2 || len(s.marked) != leases {
-		t.Fatalf("the default: %d packs worked at once at most, %d done; want 2, %d", s.peak, len(s.marked), leases)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		if DefaultPendingWorkers != 2 {
+			t.Fatalf("the default workers %d, want 2", DefaultPendingWorkers)
+		}
+		const leases = 6
+		// The gate opens once every lease is under way, or two seconds after
+		// the first mark: so more workers than two would all be seen at once.
+		s := newSweepStore(leases, 1, leases)
+		sweepWith(t, s, 0, nil)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.peak != 2 || len(s.marked) != leases {
+			t.Fatalf("the default: %d packs worked at once at most, %d done; want 2, %d", s.peak, len(s.marked), leases)
+		}
+	})
 }
 
 // TestWorkersTellOneAtATime: workers that each tell of a winner whose work
 // cannot be read are heard one at a time, as one sweep was.
 func TestWorkersTellOneAtATime(t *testing.T) {
-	s := newSweepStore(4, 1, 1)
-	s.unreadable = true
-	var in, told atomic.Int32
-	var overlap atomic.Bool
-	sweepWith(t, s, 4, func(_, what string) {
-		if what != AlertUnreadableWork {
-			t.Errorf("told %s", what)
+	bubble.Test(t, func(t *testing.T) {
+		s := newSweepStore(4, 1, 1)
+		s.unreadable = true
+		var in, told atomic.Int32
+		var overlap atomic.Bool
+		var first sync.Once
+		sweepWith(t, s, 4, func(_, what string) {
+			if what != AlertUnreadableWork {
+				t.Errorf("told %s", what)
+			}
+			if in.Add(1) > 1 {
+				overlap.Store(true)
+			}
+			// The first is heard until the other three wait to be, or are
+			// heard with it.
+			first.Do(func() {
+				for !overlap.Load() && lockWaiters("auditor.NewPending.") < 3 {
+					runtime.Gosched()
+				}
+			})
+			in.Add(-1)
+			told.Add(1)
+		})
+		if overlap.Load() || told.Load() != 4 {
+			t.Fatalf("told %d times, two at once: %v", told.Load(), overlap.Load())
 		}
-		if in.Add(1) > 1 {
-			overlap.Store(true)
-		}
-		time.Sleep(20 * time.Millisecond)
-		in.Add(-1)
-		told.Add(1)
 	})
-	if overlap.Load() || told.Load() != 4 {
-		t.Fatalf("told %d times, two at once: %v", told.Load(), overlap.Load())
+}
+
+// lockWaiters is how many goroutines wait for a mutex in a function whose
+// name holds fn.
+func lockWaiters(fn string) int {
+	buf := make([]byte, 1<<20)
+	held := runtime.Stack(buf, true)
+	for held == len(buf) {
+		buf = make([]byte, 2*len(buf))
+		held = runtime.Stack(buf, true)
 	}
+	n := 0
+	for g := range strings.SplitSeq(string(buf[:held]), "\n\n") {
+		header, frames, _ := strings.Cut(g, "\n")
+		if strings.Contains(header, "[sync.Mutex.Lock") && strings.Contains(frames, fn) {
+			n++
+		}
+	}
+	return n
 }
 
 // BenchmarkASweep sweeps 8 leases' packs, two each of 100 settles, through
@@ -1554,7 +1588,7 @@ func BenchmarkASweep(b *testing.B) {
 const goodCounts = `"counts":{"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"input_tokens":1,"output_tokens":0,"price_tier_input_tokens":0,"reasoning_tokens":0},`
 
 func TestPendingWorkIsolationOffline(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), guard)
 	defer cancel()
 	leaseID := store.NewLeaseID()
 	pRef := store.LeaseRef{Workspace: "ws-iso", LeaseID: leaseID}

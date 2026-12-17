@@ -2225,6 +2225,18 @@ PROVIDERS: dict[str, Provider] = {
         ),
         provider_policy_url="https://www.lyber.ai/privacy/",
     ),
+    "onton": Provider(
+        slug="onton", name="Onton", supports_prepaid=True, supports_byok=False,
+        stores_content=True, provider_zero_data_retention=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_headquarters_country="US", renewable_energy_inference=False,
+        provider_policy=(
+            "Ontology Neural is an Open, text-only route. The linked policy covers onton.com "
+            "and does not establish model-specific retention terms. TrustedRouter has not "
+            "verified zero retention or confidential compute for this endpoint."
+        ),
+        provider_policy_url="https://www.iubenda.com/privacy-policy/77537026/full-legal",
+    ),
     "negbeta": Provider(
         slug="negbeta", name="Negbeta", supports_prepaid=True, supports_byok=False,
         stores_content=True, provider_zero_data_retention=False,
@@ -2657,6 +2669,7 @@ GATEWAY_PREPAID_PROVIDER_SLUGS = frozenset(
         "hixtube",
         "muna",
         "negbeta",
+        "onton",
         "lyber",
         "liquid",
         "particle",
@@ -4915,6 +4928,17 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
             "These are Abliterate's API model names. The origin country and "
             "underlying model creators are not verified; the serving namespace "
             "does not establish where the model weights were built."
+        ),
+    ),
+    "dealignai": ModelOrigin(
+        country=None,
+        lab_name="dealign.ai (modified open weights)",
+        source_url="https://dealign.ai/",
+        note=(
+            "dealign.ai edits other labs' open weights to change refusal behavior. "
+            "Its DeepSeek and GLM releases start from Chinese labs' weights. Its "
+            "site and Hugging Face profile name no country or legal entity, so no "
+            "creator country is recorded."
         ),
     ),
     "zero-g": ModelOrigin(

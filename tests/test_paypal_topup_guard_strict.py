@@ -608,7 +608,7 @@ def test_verified_matching_payer_capture_is_credited(monkeypatch: pytest.MonkeyP
     ]
 
 
-def test_established_capture_skips_the_order_read_even_for_an_unverified_payer(
+def test_established_capture_checks_ownership_but_skips_payer_rules(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     workspace_id, user_id = _account(phone=False, prior_topup=False)
@@ -618,7 +618,51 @@ def test_established_capture_skips_the_order_read_even_for_an_unverified_payer(
         order_id="ORDER-APPROVED", workspace_id=workspace_id, settings=_settings(),
     )
     assert result.credited is True
-    assert calls == ["POST /v2/checkout/orders/ORDER-APPROVED/capture"]
+    assert calls == ["GET /v2/checkout/orders/ORDER-APPROVED", "POST /v2/checkout/orders/ORDER-APPROVED/capture"]
+
+
+@pytest.mark.parametrize("guard", ["enforce", "off", "log"])
+@pytest.mark.parametrize("mismatch", ["id", "reference", "custom", "missing", "extra"])
+def test_order_must_belong_to_workspace_before_any_capture(
+    monkeypatch: pytest.MonkeyPatch, guard: str, mismatch: str,
+) -> None:
+    workspace_id, user_id = _account()
+    _establish(user_id)
+    order = _approved_order(workspace_id, user_id)
+    unit = order["purchase_units"][0]
+    if mismatch == "id":
+        order["id"] = "OTHER"
+    elif mismatch == "reference":
+        unit["reference_id"] = "other"
+    elif mismatch == "custom":
+        unit["custom_id"] = "tr1|other|2000|2085"
+    elif mismatch == "missing":
+        del unit["custom_id"]
+    else:
+        order["purchase_units"].append(dict(unit))
+    monkeypatch.setattr(paypal_billing, "_paypal_get", lambda *_a, **_k: order)
+    monkeypatch.setattr(paypal_billing, "_paypal_post", lambda *_a, **_k: pytest.fail("unexpected capture"))
+    before = STORE.get_credit_account(workspace_id)
+    with pytest.raises(HTTPException) as raised:
+        capture_paypal_order_for_workspace(
+            order_id="ORDER-APPROVED", workspace_id=workspace_id, settings=_settings(paypal_topup_guard_mode=guard),
+        )
+    assert raised.value.status_code in (400, 403)
+    assert STORE.get_credit_account(workspace_id) == before
+
+
+@pytest.mark.parametrize("invalid_id", ["", "BAD.ID", "A" * 65, "ORDER?", "ORDER#", "A%20", "A\n"])
+def test_invalid_order_never_reaches_paypal_even_when_guard_off(
+    monkeypatch: pytest.MonkeyPatch, invalid_id: str,
+) -> None:
+    workspace_id, user_id = _account()
+    calls = _paypal_calls(monkeypatch, workspace_id, user_id)
+    with pytest.raises(HTTPException) as raised:
+        capture_paypal_order_for_workspace(
+            order_id=invalid_id, workspace_id=workspace_id, settings=_settings(paypal_topup_guard_mode="off"),
+        )
+    assert raised.value.status_code == 400
+    assert not calls
 
 
 def test_order_id_with_a_path_separator_is_refused_before_paypal(monkeypatch: pytest.MonkeyPatch) -> None:

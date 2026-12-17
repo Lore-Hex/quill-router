@@ -87,9 +87,6 @@ def register(app: FastAPI) -> None:
     ) -> Response:
         # Same gate as PUT /v1/byok/providers/... (ManagementPrincipal).
         require_manager(ctx)
-        # The new console UI sends `api_key` (raw); legacy callers + API tests
-        # may send `secret_ref` + `key_hint`. Mirror PUT /v1/byok/providers/...
-        # so both paths land on the same storage shape.
         if is_wallet_only_user(ctx.user):
             # Same rule as PUT /v1/byok/providers/...: wallet-only accounts
             # cannot register provider keys.
@@ -132,9 +129,7 @@ def register(app: FastAPI) -> None:
                 provider=provider_slug,
             )
         elif secret_ref:
-            if secret_ref.startswith("byok://"):
-                return RedirectResponse(url="/console/byok?error=secret_ref", status_code=303)
-            stored_hint = explicit_hint
+            return RedirectResponse(url="/console/byok?error=secret_ref", status_code=303)
         else:
             return RedirectResponse(url="/console/byok?error=missing_key", status_code=303)
         STORE.upsert_byok_provider(

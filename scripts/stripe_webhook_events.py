@@ -1,6 +1,6 @@
 """Declare and sync enabled_events on the TrustedRouter Stripe webhook endpoint.
 
-Default mode is a dry run: fetches the endpoint whose URL ends with
+Default mode is a dry run: fetches the enabled endpoint whose URL ends with
 ``/v1/internal/stripe/webhook`` and prints its current events, the desired
 list, and the difference. Pass ``--apply`` to update the endpoint in Stripe.
 
@@ -73,13 +73,15 @@ def find_webhook_endpoint(
         for endpoint in endpoints
         if isinstance(_field(endpoint, "url"), str)
         and str(_field(endpoint, "url")).endswith(path_suffix)
+        # A disabled endpoint left from a secret rotation receives nothing.
+        and _field(endpoint, "status") != "disabled"
     ]
     if not matches:
-        raise RuntimeError(f"No Stripe webhook endpoint found ending with {path_suffix!r}")
+        raise RuntimeError(f"No enabled Stripe webhook endpoint found ending with {path_suffix!r}")
     if len(matches) > 1:
         urls = ", ".join(str(_field(endpoint, "url")) for endpoint in matches)
         raise RuntimeError(
-            f"Multiple Stripe webhook endpoints end with {path_suffix!r}: {urls}"
+            f"Multiple enabled Stripe webhook endpoints end with {path_suffix!r}: {urls}"
         )
     return matches[0]
 

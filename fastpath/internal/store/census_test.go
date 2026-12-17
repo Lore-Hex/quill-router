@@ -414,7 +414,7 @@ func TestLeaseCensusSkipsLeaseRetiredBetweenListAndTransaction(t *testing.T) {
 	hookRan := false
 	s.censusBeforeLease = func(r LeaseRef) {
 		hookRan = true
-		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		rctx, cancel := context.WithTimeout(ctx, guard)
 		defer cancel()
 		rr, err := s.RetireLease(rctx, r)
 		if err != nil {
@@ -464,7 +464,7 @@ func TestLeaseCensusOrdersAgainstInsertLeasedAuthorization(t *testing.T) {
 	oldCreated := cutoff.Add(-time.Second)
 
 	t.Run("insert before census is found", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), guard)
 		defer cancel()
 		s, db := ownStore(t, "cenord1")
 		t.Cleanup(s.WaitLeasedInserts)
@@ -499,7 +499,7 @@ func TestLeaseCensusOrdersAgainstInsertLeasedAuthorization(t *testing.T) {
 	})
 
 	t.Run("census before insert blocks older row", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), guard)
 		defer cancel()
 		s, db := ownStore(t, "cenord2")
 		t.Cleanup(s.WaitLeasedInserts)
@@ -548,7 +548,7 @@ func TestLeaseCensusOrdersAgainstInsertLeasedAuthorization(t *testing.T) {
 		if emulator == nil {
 			t.Skip(skipped)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), guard)
 		defer cancel()
 		dbName := storetest.UniqueID("cenord3")[:20]
 		rawDB, err := emulator.Database(ctx, dbName, nil)
@@ -1041,7 +1041,7 @@ func TestLeaseCensusNotFoundPropagatesAndErrorsSanitized(t *testing.T) {
 			name = "apply_notfound_lease"
 		}
 		t.Run(name, func(t *testing.T) {
-			sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			sctx, cancel := context.WithTimeout(ctx, guard)
 			defer cancel()
 			s, rawDB, _ := interceptedStore(t, "cennf", nil, func(_ context.Context, _ string, msg any) error {
 				if r, ok := msg.(*spannerpb.ReadRequest); ok && r.GetTable() == "tr_lease" {
@@ -1056,7 +1056,7 @@ func TestLeaseCensusNotFoundPropagatesAndErrorsSanitized(t *testing.T) {
 	}
 
 	t.Run("list_error_sanitized", func(t *testing.T) {
-		sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		sctx, cancel := context.WithTimeout(ctx, guard)
 		defer cancel()
 		s, _, _ := interceptedStore(t, "cenlisterr", nil, func(_ context.Context, _ string, msg any) error {
 			if r, ok := msg.(*spannerpb.ExecuteSqlRequest); ok && strings.Contains(r.GetSql(), "tr_lease") {

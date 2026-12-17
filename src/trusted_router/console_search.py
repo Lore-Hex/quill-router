@@ -26,6 +26,7 @@ def _entry(group: str, title: str, href: str, keywords: str = "") -> SearchEntry
 def _docs_entries() -> list[SearchEntry]:
     # Lazy import: dashboard imports the console views at call time.
     from trusted_router.dashboard import PUBLIC_PAGES
+    from trusted_router.homepage import fill_catalog_claim
 
     entries = [
         _entry("Docs", "API reference", "/docs/api", "openapi endpoints rest"),
@@ -34,7 +35,7 @@ def _docs_entries() -> list[SearchEntry]:
     for slug, page in PUBLIC_PAGES.items():
         if slug == "docs" or slug.startswith("docs/"):
             # Titles plus slug words keep the per-page data small; descriptions would add ~5 KB.
-            entries.append(_entry("Docs", page.title, f"/{slug}", slug.replace("/", " ").replace("-", " ")))
+            entries.append(_entry("Docs", fill_catalog_claim(page.title), f"/{slug}", slug.replace("/", " ").replace("-", " ")))
     return entries
 
 

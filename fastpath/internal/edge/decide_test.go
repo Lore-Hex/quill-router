@@ -20,6 +20,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwstate"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/keywindow"
@@ -1541,7 +1542,7 @@ func TestTheFingerprintCorpusThroughThePipeline(t *testing.T) {
 // interval; a copy whose reads fail is stale (every request cache.decide)
 // once three intervals have passed since the last good read.
 func TestTheDecideCopyAgesOut(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		var mu sync.Mutex
 		now := time.Date(2026, 10, 19, 2, 0, 0, 0, time.UTC)
 		clock := func() time.Time {

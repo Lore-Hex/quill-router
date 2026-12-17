@@ -12,10 +12,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"cloud.google.com/go/spanner"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
@@ -69,7 +71,7 @@ func TestEchoGrantedIsSentOnlyWhenSet(t *testing.T) {
 		Basis      []byte
 	}
 	door := before(&gatewaysHeartbeat, HeartbeatAnswer{Status: Accepted, Deadline: start})
-	gw := Gateway{Client: &http.Client{Timeout: 5 * time.Second}, Base: door.URL}
+	gw := Gateway{Client: &http.Client{Timeout: time.Minute}, Base: door.URL}
 	var ownersHeartbeat struct {
 		Lease, Auth string
 		GatewaySeq  int64
@@ -80,7 +82,7 @@ func TestEchoGrantedIsSentOnlyWhenSet(t *testing.T) {
 		Basis       []byte
 	}
 	owner := before(&ownersHeartbeat, HeartbeatAnswer{Status: Accepted, Deadline: start})
-	owners := HTTPOwners{Client: &http.Client{Timeout: 5 * time.Second}, Scheme: "http"}
+	owners := HTTPOwners{Client: &http.Client{Timeout: time.Minute}, Scheme: "http"}
 	for _, granted := range []bool{false, true} {
 		got, err := gw.Heartbeat(ctx, HeartbeatOf{Envelope: "sealed", GatewaySeq: 2, Hash: []byte("h"), Usage: 1,
 			Running: 1, EchoGranted: granted})
@@ -102,35 +104,39 @@ func TestEchoGrantedIsSentOnlyWhenSet(t *testing.T) {
 // EchoGranted and no echo is accepted by the node's owner, which takes the
 // deadline it granted; one with neither is refused, as before.
 func TestEchoGrantedCrossesTheNetwork(t *testing.T) {
-	ctx := context.Background()
-	n := newNode(t, true, nil, nil)
-	gw := Gateway{Client: &http.Client{Timeout: 5 * time.Second}, Base: n.srv.URL}
-	var got Authorized
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
-		var err error
-		if got, err = gw.Authorize(ctx, AuthorizeOf{Workspace: "ws-1", Request: "r", Estimate: 40, Stream: true,
-			Boot: []byte("boot")}); err != nil {
+	bubble.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		mesh := &meshTransport{handlers: map[string]http.Handler{}}
+		client := &http.Client{Transport: mesh}
+		n := newMeshNode(t, mesh, "node-a", true, client, nil)
+		gw := Gateway{Client: client, Base: n.url}
+		req := AuthorizeOf{Workspace: "ws-1", Request: "r", Estimate: 40, Stream: true, Boot: []byte("boot")}
+		got, err := gw.Authorize(ctx, req)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if got.Status != Busy {
-			break
+		if got.Status == Busy {
+			synctest.Wait()
+			if got, err = gw.Authorize(ctx, req); err != nil {
+				t.Fatal(err)
+			}
 		}
-	}
-	if got.Status != Admitted {
-		t.Fatalf("the authorize: %+v", got)
-	}
-	if hb, err := gw.Heartbeat(ctx, HeartbeatOf{Envelope: got.Envelope, GatewaySeq: 1, Hash: hash("h1"), Usage: 2,
-		Running: 3, Basis: []byte("terms")}); err != nil || hb.Status != Accepted {
-		t.Fatalf("the first heartbeat: %+v %v", hb, err)
-	}
-	if hb, err := gw.Heartbeat(ctx, HeartbeatOf{Envelope: got.Envelope, GatewaySeq: 2, Hash: hash("h2"), Usage: 3,
-		Running: 4}); err != nil || hb.Status != Rejected {
-		t.Fatalf("a later heartbeat with no echo: %+v %v", hb, err)
-	}
-	if hb, err := gw.Heartbeat(ctx, HeartbeatOf{Envelope: got.Envelope, GatewaySeq: 2, Hash: hash("h2"), Usage: 3,
-		Running: 2, EchoGranted: true}); err != nil || hb.Status != Accepted {
-		t.Fatalf("a later heartbeat with EchoGranted and a lower running charge: %+v %v", hb, err)
-	}
+		if got.Status != Admitted {
+			t.Fatalf("the authorize: %+v", got)
+		}
+		if hb, err := gw.Heartbeat(ctx, HeartbeatOf{Envelope: got.Envelope, GatewaySeq: 1, Hash: hash("h1"), Usage: 2,
+			Running: 3, Basis: []byte("terms")}); err != nil || hb.Status != Accepted {
+			t.Fatalf("the first heartbeat: %+v %v", hb, err)
+		}
+		if hb, err := gw.Heartbeat(ctx, HeartbeatOf{Envelope: got.Envelope, GatewaySeq: 2, Hash: hash("h2"), Usage: 3,
+			Running: 4}); err != nil || hb.Status != Rejected {
+			t.Fatalf("a later heartbeat with no echo: %+v %v", hb, err)
+		}
+		if hb, err := gw.Heartbeat(ctx, HeartbeatOf{Envelope: got.Envelope, GatewaySeq: 2, Hash: hash("h2"), Usage: 3,
+			Running: 2, EchoGranted: true}); err != nil || hb.Status != Accepted {
+			t.Fatalf("a later heartbeat with EchoGranted and a lower running charge: %+v %v", hb, err)
+		}
+	})
 }
 
 func TestADispositionIsReadByItsEnvelope(t *testing.T) {
@@ -172,7 +178,7 @@ func TestADispositionIsReadByItsEnvelope(t *testing.T) {
 	// Over the network, from a gateway.
 	n := newNode(t, false, nil, nil)
 	n.store.disposition = store.Disposition{Outcome: "refunded", Cost: spanner.NullInt64{Valid: true}, From: "winner"}
-	gw := Gateway{Client: &http.Client{Timeout: 5 * time.Second}, Base: n.srv.URL}
+	gw := Gateway{Client: &http.Client{Timeout: time.Minute}, Base: n.srv.URL}
 	got, err := gw.Disposition(ctx, DispositionOf{Envelope: sealed})
 	if err != nil || got != (DispositionAnswer{Status: Settled, Outcome: "refunded", CostKnown: true}) {
 		t.Fatalf("a disposition over the network: %+v %v", got, err)

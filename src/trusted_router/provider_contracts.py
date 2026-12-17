@@ -130,11 +130,9 @@ _NATIVE_HOSTED_MODEL_EXCEPTIONS = frozenset({
 # without validating inference credentials, so clear a hold only after a
 # paid-path canary with the replacement key. Holds never affect a customer's
 # own BYOK credentials. Crusoe (held October 3) was cleared on October 5 after
-# its replacement key passed paid-path canaries.
+# its replacement key passed paid-path canaries. Phala (held December 16) was
+# cleared on December 17 after its replacement key passed chat and embeddings.
 PREPAID_PROVIDER_HOLD_REASONS: dict[str, str] = {
-    # QUILL-ROUTER-P7: the managed key is rejected on chat and embeddings,
-    # even though /models succeeds. Verify both with a replacement before lift.
-    "phala": "operator-credential-rejected",
     # November 6: direct API HTTP 429 / code 1102, "Account balance not
     # enough". Joseph requested the managed route stay unavailable. Clear
     # only after funding and a successful paid-path recovery canary.
@@ -166,6 +164,11 @@ PREPAID_PROVIDER_HOLD_REASONS: dict[str, str] = {
 PROVIDER_INCIDENT_HOLD_REASONS = {"lightning": "provider-security-incident"}
 OPERATOR_HELD_PROVIDER_MODELS = frozenset(
     {
+        # QUILL-ROUTER-PD: Atlas still lists this ID but rejects minimal JSON
+        # and streaming chat with HTTP 400, even without temperature. Require
+        # both canaries on this exact ID before restoring it. Other hosts and
+        # Atlas's other Qwen sizes are unaffected.
+        ("atlas-cloud", "qwen/qwen3.5-122b-a10b"),
         # QUILL-ROUTER-P8: the undated Particle route still returns 503 after
         # a timed hold. Require a successful canary on this exact ID. The
         # separately billed 1017 release works; never substitute it here.
@@ -287,6 +290,10 @@ EXACT_GLOBAL_SETTLEMENT_PROVIDER_MODELS |= INPUT_ONLY_PROVIDER_MODELS
 # apply model bills input and output tokens, but rejects anything that is not
 # <code>...</code> and <update>...</update>.
 TASK_INPUT_PROVIDER_MODELS = INPUT_ONLY_PROVIDER_MODELS | {("relace", "relace/relace-apply-3")}
+# Zero upstream during the introduction; normal customer token floors apply.
+ONTON_NEURAL = "onton/ontology-neural"
+ONTON_INTRO_MODELS = frozenset({"onton/ontology", ONTON_NEURAL})
+
 PASSTHROUGH_RETAIL_PROVIDER_MODELS = frozenset(
     {
         ("scaledown", "scaledown/toolcall"),
@@ -509,14 +516,18 @@ _PHALA_GLM_DISPATCH = frozenset({
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
     slug: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
     for slug in ("lyber", "juice", "doubleword", "particle", "primalabs", "liquid", "sail-research",
-                 "hetzner", "lithosai")
+                 "hetzner", "lithosai", "onton")
 }
 # No discovered sibling inherits the attested gateway contract.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER["confidential-ai"] = frozenset()
 # The team-scoped Friendli credential is only provisioned on GCP. Customer
 # keys do not use the operator's team, so this is not a provider-wide rule.
+# Phala's replacement key (December 17) is also GCP-only: the sealed AWS and
+# Azure bundles still hold the rejected one. Drop its entry once they are
+# rebuilt and serving.
 CREDENTIAL_GATEWAY_REGIONS = {
-    ("friendli", "Credits"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    (slug, "Credits"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+    for slug in ("friendli", "phala")
 }
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
@@ -604,6 +615,9 @@ def provider_model_operator_held(
         return True
     native_prefix = _NATIVE_HOSTED_MODEL_PREFIXES.get(provider_slug)
     native_id = upstream_id or model_id
+    if provider_slug == "onton":
+        # The base ID returned Neural, including mixed IDs in one stream.
+        return model_id != ONTON_NEURAL or native_id != ONTON_NEURAL
     if provider_slug == "phala" and (
         model_id.startswith("z-ai/glm-") or native_id.startswith(("phala/glm-", "z-ai/glm-"))
     ) and (model_id, native_id) not in _PHALA_GLM_DISPATCH:
