@@ -1061,7 +1061,9 @@
       "output_token_price_per_m": 380000,
       "cached_input_token_price_per_m": 130000,
       "pricing_source": "https://api.atlascloud.ai/v1/models",
-      "missing_since": "2026-12-17"
+      "missing_since": "2026-12-17",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "DeepSeek V3.2 Exp",
@@ -7250,6 +7252,6 @@
       ]
     }
   ],
-  "generated_at": "2026-12-17T14:10:29Z",
+  "generated_at": "2026-12-17T14:47:15Z",
   "model_count": 217
 }
