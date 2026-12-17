@@ -39,6 +39,26 @@ PINS = dict(settle_outbox_poll_interval_seconds=1, settle_outbox_pass_budget_sec
             settle_outbox_claim_batch=4, settle_outbox_health_publish_interval_seconds=1)
 
 
+@pytest.fixture(autouse=True)
+def leases_stand_still():
+    """A row's lease is written and checked by the UTC clock, which in this
+    file only a test moves: a slow runner cannot end a lease of 30 s."""
+    from trusted_router import storage_gcp_settle_outbox as adapter
+
+    began = dt.datetime.now(dt.UTC)
+
+    class DateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return began
+
+    stamp = began.replace(microsecond=0).isoformat().replace('+00:00', 'Z')
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(worker, 'dt', SimpleNamespace(datetime=DateTime, UTC=dt.UTC))
+        patch.setattr(adapter, '_iso_now', lambda: stamp)
+        yield
+
+
 def config(**overrides):
     return Settings(**dict(dict(environment="test", service_surface="settle-drain",
                                settle_outbox_fast_drain_enabled=True), **dict(PINS, **overrides)))

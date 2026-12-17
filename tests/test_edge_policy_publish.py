@@ -1846,8 +1846,14 @@ def test_a_release_host_that_never_finishes_keeps_the_last_verified_set_and_sign
     monkeypatch.setattr(stage_d_policy, "_FETCH_TIMEOUT_SECONDS", 120.0)
     monkeypatch.setattr(stage_d_policy, "REFRESH_TIMEOUT_SECONDS", 180.0)
     ticks = Ticks()
-    resolver = _real_resolver(settings, plain_http_client_factory, ticks,
-                              [host.release_url])
+    left: list[float] = []  # Of its deadline, as each fetch begins.
+
+    def client(**kwargs: Any) -> Any:
+        deadline, clock = stage_d_policy._fetch_deadline.get()
+        left.append(deadline - clock())
+        return plain_http_client_factory(**kwargs)
+
+    resolver = _real_resolver(settings, client, ticks, [host.release_url])
     clock = Clock(T0)
     publisher = build_publisher(settings, clock=clock, resolver=lambda: resolver,
                                 typed_store=lambda: None, spawn=_inline)
@@ -1880,6 +1886,8 @@ def test_a_release_host_that_never_finishes_keeps_the_last_verified_set_and_sign
         assert [record.getMessage() for record in caplog.records
                 if record.name == "trusted_router.stage_d_policy"] == [
             "stage_d.policy_refresh_failed error_class=ReadTimeout"] * 2
+        # The healthy document and its bundle, then one document per drip.
+        assert left == [120.0] * 4
     finally:
         host.end_drips()
         network = getattr(resolver._network, "thread", resolver._network)
