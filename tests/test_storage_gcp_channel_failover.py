@@ -128,6 +128,7 @@ class _Callable:
 
     def _send(self, request: Any, timeout: Any = None, metadata: Any = None, **_: Any) -> _Call:
         self._channel.sent.append((self._method, request, timeout))
+        self._channel.metadata.append(metadata)
         return self._channel.reply(self._method, request)
 
     def __call__(self, request: Any, *args: Any, **kwargs: Any) -> Any:
@@ -148,6 +149,7 @@ class _Channel:
     def __init__(self, name: str) -> None:
         self.name = name
         self.sent: list[tuple[str, Any, Any]] = []
+        self.metadata: list[Any] = []
         self.subscribed: list[tuple[Any, bool]] = []
         self.closed = False
         self.reply: Callable[[str, Any], _Call] = lambda method, request: _Call(OK, method)
@@ -410,6 +412,22 @@ def test_a_future_that_ends_ok_is_an_answer_and_leaves_nothing_in_flight(rig: _R
     assert lane.deadline_streak == 0
 
 
+@pytest.mark.parametrize("seconds", [7.25, None])
+def test_every_kind_of_call_keeps_the_callers_deadline_and_metadata(rig: _Rig, seconds: Any) -> None:
+    """gRPC ends a call at the deadline it is given, and never without one."""
+    rig.channel.unary_unary(EXECUTE_SQL)(b"a", timeout=seconds, metadata=(("k", "1"),))
+    rig.channel.unary_unary(EXECUTE_SQL).with_call(b"b", timeout=seconds, metadata=(("k", "2"),))
+    rig.channel.unary_unary(EXECUTE_SQL).future(b"c", timeout=seconds, metadata=(("k", "3"),))
+    rig.channel.unary_stream(STREAMING_SQL)(b"d", timeout=seconds, metadata=(("k", "4"),))
+    assert rig.channels[0].sent == [
+        (EXECUTE_SQL, b"a", seconds),
+        (EXECUTE_SQL, b"b", seconds),
+        (EXECUTE_SQL, b"c", seconds),
+        (STREAMING_SQL, b"d", seconds),
+    ]
+    assert rig.channels[0].metadata == [(("k", number),) for number in "1234"]
+
+
 def test_a_stream_that_reaches_its_deadline_extends_the_streak(rig: _Rig) -> None:
     active, standby = rig.channels
     standby.reply = _answers_probe
@@ -618,6 +636,24 @@ def test_lines_stay_readable_on_the_settle_drain_worker(
     finally:
         cleanup()
     assert _messages(caplog) == [expected]
+
+
+def test_what_is_scheduled_runs_on_a_daemon_timer_of_its_delay(monkeypatch: Any) -> None:
+    """A timer that is no daemon would hold up the exit of the process."""
+    started: list[tuple[float, Any, bool]] = []
+
+    class Timer(threading.Timer):
+        def start(self) -> None:
+            started.append((self.interval, self.function, self.daemon))
+
+    monkeypatch.setattr(failover, "threading", SimpleNamespace(Timer=Timer))
+
+    def target() -> None:
+        raise AssertionError("ran before its delay")
+
+    failover._schedule(65.0, target)
+
+    assert started == [(65.0, target, True)]
 
 
 def test_close_closes_every_channel(rig: _Rig) -> None:
@@ -1026,7 +1062,8 @@ def _metadata_server_credentials() -> Any:
 @pytest.fixture
 def sdk_clock(monkeypatch: Any) -> SimpleNamespace:
     """The clock of the failover channel, of the store's RPC deadlines and of
-    the SDK's own timeouts and retries: only a retry's pause moves it."""
+    the SDK's own timeouts and retries: only a retry's pause moves it, which
+    here is always the middle of the range the SDK draws it from."""
     import datetime as dt
 
     from google.api_core import datetime_helpers
@@ -1034,7 +1071,7 @@ def sdk_clock(monkeypatch: Any) -> SimpleNamespace:
 
     from trusted_router import storage_gcp_io
 
-    clock = SimpleNamespace(now=1000.53125, pauses=[])
+    clock = SimpleNamespace(now=1000.53125, pauses=[], scheduled=[])
 
     def sleep(seconds: float) -> None:
         clock.pauses.append(seconds)
@@ -1051,7 +1088,12 @@ def sdk_clock(monkeypatch: Any) -> SimpleNamespace:
     monkeypatch.setattr(
         datetime_helpers, "datetime", SimpleNamespace(datetime=DateTime, timezone=dt.timezone)
     )
-    monkeypatch.setitem(FailoverChannel.__init__.__kwdefaults__, "clock", module.monotonic)
+    monkeypatch.setattr(
+        retry_base, "random", SimpleNamespace(uniform=lambda low, high: (low + high) / 2)
+    )
+    defaults = FailoverChannel.__init__.__kwdefaults__
+    monkeypatch.setitem(defaults, "clock", module.monotonic)
+    monkeypatch.setitem(defaults, "schedule", lambda delay, target: clock.scheduled.append((delay, target)))
     return clock
 
 
@@ -1127,6 +1169,11 @@ def test_real_sdk_client_runs_on_the_failover_channel(
     assert sdk_lanes[1].requests("ExecuteSql")[-1][1] == TXN_BUDGET_SECONDS
     assert sdk_lanes[0].subscribed == [] and len(sdk_lanes[1].subscribed) == 1
     assert len(sdk_lanes) == 3
+    # The connection given up closes once the calls it still had are over.
+    (retire,) = [target for delay, target in sdk_clock.scheduled if delay == RETIRE_AFTER_SECONDS]
+    assert not sdk_lanes[0].closed
+    retire()
+    assert [lane.closed for lane in sdk_lanes] == [True, False, False]
     pool.put(session)
     transport.close()
 

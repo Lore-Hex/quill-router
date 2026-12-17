@@ -29,7 +29,7 @@ import subprocess
 import tarfile
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import pytest
@@ -159,9 +159,28 @@ class Sleeps:
     """The sleeps of a running script. Each lasts until the test ends it."""
 
     def __init__(self) -> None:
-        self._began, self.child_began = os.pipe()
-        self.child_over, self._over = os.pipe()
-        self._open = True
+        self._open: list[int] = []
+        try:
+            self._began, self.child_began = self._pipe()
+            self.child_over, self._over = self._pipe()
+        except BaseException:
+            self.close()
+            raise
+
+    def _pipe(self) -> tuple[int, int]:
+        ends = os.pipe()
+        self._open.extend(ends)
+        return ends
+
+    def _close(self, *ends: int) -> None:
+        for end in ends:
+            if end in self._open:
+                os.close(end)
+                self._open.remove(end)
+
+    def given_away(self) -> None:
+        """The script has its ends, so that only its own copies keep them open."""
+        self._close(self.child_began, self.child_over)
 
     def next(self) -> None:
         """Wait until the script sleeps (again)."""
@@ -172,13 +191,10 @@ class Sleeps:
         os.write(self._over, b".")
 
     def wake_for_good(self) -> None:
-        if self._open:
-            self._open = False
-            os.close(self._over)
+        self._close(self._over)
 
     def close(self) -> None:
-        self.wake_for_good()
-        os.close(self._began)
+        self._close(*self._open.copy())
 
 
 def _mode(path: Path) -> int:
@@ -264,26 +280,25 @@ class Node:
         """The script, for a test that acts while it sleeps. Unless one does,
         it tries until it has slept more often than any test lets it."""
         self.log.write_text("")
-        sleeps = Sleeps()
-        theirs = (sleeps.child_began, sleeps.child_over)
-        process = subprocess.Popen(  # noqa: S603 - fixed script under test
-            [BASH, str(NODE_SCRIPT), *args], text=True, pass_fds=theirs,
-            env={**self._env("200"), "STUB_SLEEP": " ".join(map(str, theirs))},
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
-        for fd in theirs:
-            os.close(fd)
-        assert process.stdin is not None
-        process.stdin.write(password + "\n")
-        process.stdin.close()
-        process.stdin = None
-        try:
-            yield process, sleeps
-        finally:
-            process.kill()
-            sleeps.wake_for_good()
-            process.communicate(timeout=GUARD)
-            sleeps.close()
+        env = self._env("200")
+        with closing(Sleeps()) as sleeps:
+            theirs = (sleeps.child_began, sleeps.child_over)
+            with subprocess.Popen(  # noqa: S603 - fixed script under test
+                [BASH, str(NODE_SCRIPT), *args], text=True, pass_fds=theirs,
+                env={**env, "STUB_SLEEP": " ".join(map(str, theirs))},
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ) as process:
+                try:
+                    sleeps.given_away()
+                    stdin, process.stdin = process.stdin, None
+                    assert stdin is not None
+                    with stdin:
+                        stdin.write(password + "\n")
+                    yield process, sleeps
+                finally:
+                    process.kill()
+                    sleeps.wake_for_good()
+                    process.communicate(timeout=GUARD)
 
     def calls(self, name: str | None = None) -> list[dict]:
         entries = [json.loads(line) for line in self.log.read_text().splitlines()]

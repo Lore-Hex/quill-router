@@ -63,7 +63,7 @@ def wait_until_gone(done, ident):
     deadline = time.monotonic() + GUARD
     while ident in sys._current_frames():
         assert time.monotonic() < deadline, 'raw worker did not exit'
-        time.sleep(.001)
+        time.sleep(0)  # Lets it run.
 
 
 def guard_unavailable():
@@ -813,20 +813,27 @@ def test_guard_joins_raw_worker_with_profiler_active(monkeypatch, live_at_shutdo
 
     joining, done = threading.Event(), threading.Event()
     def sleep(seconds):
+        assert 0 < seconds < 1
         joining.set()  # The guarded body has returned, and the guard waits.
-        time.sleep(seconds)
+        time.sleep(0)  # Lets the worker run.
     monkeypatch.setattr(frozen_package, 'time', SimpleNamespace(monotonic=time.monotonic, sleep=sleep))
     def worker():
-        if not joining.wait(GUARD):
-            return
+        joining.wait()
         if live_at_shutdown:
             importlib.import_module('trusted_router.storage_errors').is_transient_store_error(ValueError())
         done.set()
     expected = pytest.raises(AssertionError, match='live callable') if live_at_shutdown else nullcontext()
-    with expected:
-        with execution_guard():
-            _thread.start_new_thread(worker, ())
-    assert done.is_set()
+    ident = None
+    try:
+        with expected:
+            with execution_guard():
+                ident = _thread.start_new_thread(worker, ())
+        joined = done.is_set()
+    finally:
+        joining.set()
+        if ident is not None:
+            wait_until_gone(done, ident)
+    assert joined, 'the guard left without the worker'
 
 
 @pytest.mark.parametrize('live_callback', [False, True])
@@ -858,25 +865,31 @@ def test_guard_rejects_unfinished_raw_worker(monkeypatch):
     import _thread
     import threading
 
-    now = [1000.375]
+    now, reads = [1000.375], []
+    def monotonic():
+        reads.append(now[0])
+        assert len(reads) < 100, 'the guard reads the clock again and again without a pause'
+        return now[0]
     def sleep(seconds):
         assert 0 < seconds < 1
         assert now[0] < 1000.375 + frozen_package.JOIN_SECONDS, 'the guard waits past its limit'
         now[0] += frozen_package.JOIN_SECONDS / 8
-    monkeypatch.setattr(frozen_package, 'time', SimpleNamespace(monotonic=lambda: now[0], sleep=sleep))
+    monkeypatch.setattr(frozen_package, 'time', SimpleNamespace(monotonic=monotonic, sleep=sleep))
     release = threading.Event()
     done = threading.Event()
     def worker():
         release.wait()
         done.set()
     original = _thread.start_new_thread
+    ident = None
     try:
         with pytest.raises(AssertionError, match='worker threads must finish'):
             with execution_guard():
                 ident = _thread.start_new_thread(worker, ())
     finally:
         release.set()
-        wait_until_gone(done, ident)
+        if ident is not None:
+            wait_until_gone(done, ident)
     assert now == [1000.375 + frozen_package.JOIN_SECONDS]
     assert _thread.start_new_thread is original
 

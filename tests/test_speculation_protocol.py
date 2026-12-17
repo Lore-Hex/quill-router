@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
-import tracemalloc
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -12,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from tests.speculation_equality_work import work_alone
 from trusted_router import speculation_protocol as protocol
 
 FIXTURES = Path(__file__).parent / "fixtures" / "speculation_v1"
@@ -166,23 +166,19 @@ def test_numeric_limits_are_interpreter_independent() -> None:
 
 
 @contextmanager
-def equality_work_budget(limit: int = 100_000, allocated: int | None = None) -> Iterator[None]:
-    """Bound each comparison's work by what it does, not by how long it takes:
-    the lines it runs, its own and those of what it calls, and the bytes these
-    allocate, which tell of a copy that one line makes."""
+def equality_work_budget(limit: int = 100_000) -> Iterator[None]:
+    """Bound each comparison's work by the lines it runs, its own and those of
+    what it calls, not by how long it takes."""
     previous = sys.gettrace()
     code = protocol._equal.__code__
-    depth = lines = taken = had = 0
+    depth = lines = 0
 
     def trace(frame: Any, event: str, arg: Any) -> Any:
-        nonlocal depth, lines, taken, had
+        nonlocal depth, lines
         if not depth:
             if frame.f_code is not code or event != "call":
                 return None
-            lines = taken = 0
-        elif allocated is not None:
-            taken += tracemalloc.get_traced_memory()[1] - had
-            assert taken <= allocated, "comparison allocated more than its linear budget"
+            lines = 0
         if event == "call":
             depth += 1
         elif event == "return":
@@ -190,20 +186,13 @@ def equality_work_budget(limit: int = 100_000, allocated: int | None = None) -> 
         elif event == "line":
             lines += 1
             assert lines <= limit, "comparison exceeded its linear work budget"
-        if allocated is not None:
-            tracemalloc.reset_peak()
-            had = tracemalloc.get_traced_memory()[0]
         return trace
 
-    if allocated is not None:
-        tracemalloc.start()
     sys.settrace(trace)
     try:
         yield
     finally:
         sys.settrace(previous)
-        if allocated is not None:
-            tracemalloc.stop()
 
 
 def test_acceptance_depth_5000() -> None:
@@ -305,13 +294,23 @@ def test_equality_cross_dag() -> None:
         assert protocol._equal(right, left) is False
 
 
+@pytest.mark.parametrize("shape", ["wide", "deep"])
+def test_equality_work_is_linear(shape: str) -> None:
+    """One line may hide work in C: a copy shows in the bytes it allocates, a
+    list that closes up in its items that moved. With 1,000 nodes, any of these
+    that grew with the nodes before it would be many times its bound."""
+    nodes = 1_000
+    work = work_alone(shape, nodes)
+    assert work.equal
+    assert work.lines <= 30 * nodes
+    assert work.allocated <= 3_000 * nodes
+    assert work.moved <= 10 * nodes
+
+
 def test_equality_wide_million_nodes() -> None:
     # One million distinct containers per input, including the root.
     left = [[] for _ in range(999_999)]
     right = [[] for _ in range(999_999)]
-    # First a width whose work can be counted: more than linear ends there.
-    with equality_work_budget(50_000, allocated=4_000_000):
-        assert protocol._equal(left[:3_000], right[:3_000]) is True
     assert protocol._equal(left, right) is True
 
 
