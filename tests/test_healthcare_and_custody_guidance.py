@@ -20,6 +20,10 @@ def test_public_security_explains_custody_limits(client: TestClient) -> None:
     assert "gcp-tls-custody" in response.text
     assert "deny-direct-decrypt.json" in response.text
     assert "gcp-tls-cache-cutover.md" in response.text
-    assert "Cloud administrators" in response.text
-    assert "does not revoke those permissions" in response.text
-    assert "A separate browser check is not a receipt" in response.text
+    assert "Private keys are encrypted at rest" in response.text
+    assert "explicitly approved, attested gateway images" in response.text
+    assert "Cloud administrators cannot directly decrypt the keys under the current policy" in response.text
+    assert "Administrators who control that policy remain part of the trust model" in response.text
+    assert 'href="https://trust.trustedrouter.com/">verify the running gateway' in response.text
+    assert "Choose Confidential or Trusted routes" in response.text
+    assert "There is no fallback to an unverified gateway" in response.text
