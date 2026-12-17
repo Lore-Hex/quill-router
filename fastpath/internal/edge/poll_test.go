@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -127,83 +128,103 @@ func TestTheSnapshotPollBacksOffAndCountsFailures(t *testing.T) {
 // TestACancelledPollIsNotAFailure: a poll cut short because the edge is
 // stopping is neither counted nor logged as a failure, for either poller.
 func TestACancelledPollIsNotAFailure(t *testing.T) {
-	h := newSnapshotEdge(t, false, nil)
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-	hang := func(_ http.ResponseWriter, r *http.Request) {
-		select {
-		case <-r.Context().Done():
-		case <-release:
+	synctest.Test(t, func(t *testing.T) {
+		h := newPipeSnapshotEdge(t, false, nil)
+		release := make(chan struct{})
+		defer close(release)
+		hang := func(_ http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
 		}
-	}
-	h.python.onSnapshot(hang)
-	ctx, cancel := context.WithCancel(context.Background())
-	time.AfterFunc(50*time.Millisecond, cancel)
-	if wait := h.edge.poller.poll(ctx); wait != time.Minute || h.edge.poller.failures != 0 ||
-		strings.Contains(h.logs.text(), "outcome=failed") {
-		t.Fatalf("a cancelled snapshot poll waited %v, failures %d:\n%s", wait, h.edge.poller.failures, h.logs.text())
-	}
+		h.python.onSnapshot(hang)
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(50*time.Millisecond, cancel)
+		if wait := h.edge.poller.poll(ctx); wait != time.Minute || h.edge.poller.failures != 0 ||
+			strings.Contains(h.logs.text(), "outcome=failed") {
+			t.Fatalf("a cancelled snapshot poll waited %v, failures %d:\n%s", wait, h.edge.poller.failures, h.logs.text())
+		}
 
-	p := newPolicyEdge(t, nil)
-	p.handler.Store(&hang)
-	ctx, cancel = context.WithCancel(context.Background())
-	time.AfterFunc(50*time.Millisecond, cancel)
-	if wait := p.edge.policy.poll(ctx); wait != 15*time.Second || p.edge.policy.failures != 0 ||
-		p.edge.PolicyCounts() != (PolicyCounts{}) {
-		t.Fatalf("a cancelled policy poll waited %v, counts %+v", wait, p.edge.PolicyCounts())
-	}
-	// The control: the same hang, the poll's own timeout, is a failure.
-	p2 := newPolicyEdge(t, func(c *Config) { c.Policy.Timeout = 50 * time.Millisecond })
-	p2.handler.Store(&hang)
-	p2.poll()
-	if p2.edge.policy.failures != 1 || p2.edge.PolicyCounts().Failed != 1 {
-		t.Fatalf("a timed-out poll is not a failure: %+v", p2.edge.PolicyCounts())
-	}
+		p := newPipePolicyEdge(t, nil)
+		p.handler.Store(&hang)
+		ctx, cancel = context.WithCancel(context.Background())
+		time.AfterFunc(50*time.Millisecond, cancel)
+		if wait := p.edge.policy.poll(ctx); wait != 15*time.Second || p.edge.policy.failures != 0 ||
+			p.edge.PolicyCounts() != (PolicyCounts{}) {
+			t.Fatalf("a cancelled policy poll waited %v, counts %+v", wait, p.edge.PolicyCounts())
+		}
+		// The control: the same hang, the poll's own timeout, is a failure.
+		p2 := newPipePolicyEdge(t, func(c *Config) { c.Policy.Timeout = 50 * time.Millisecond })
+		p2.handler.Store(&hang)
+		p2.poll()
+		if p2.edge.policy.failures != 1 || p2.edge.PolicyCounts().Failed != 1 {
+			t.Fatalf("a timed-out poll is not a failure: %+v", p2.edge.PolicyCounts())
+		}
+	})
 }
 
 // TestTheSnapshotPollTimesOut: the snapshot's configured timeout ends a
 // poll Python does not answer.
 func TestTheSnapshotPollTimesOut(t *testing.T) {
-	h := newSnapshotEdge(t, false, func(c *Config) { c.Snapshot.Timeout = 100 * time.Millisecond })
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-	h.python.onSnapshot(func(_ http.ResponseWriter, r *http.Request) {
-		select {
-		case <-r.Context().Done():
-		case <-release:
-		case <-time.After(4 * time.Second): // an ignored timeout fails, not hangs
+	synctest.Test(t, func(t *testing.T) {
+		h := newPipeSnapshotEdge(t, false, func(c *Config) { c.Snapshot.Timeout = 100 * time.Millisecond })
+		release := make(chan struct{})
+		defer close(release)
+		h.python.onSnapshot(func(_ http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			case <-time.After(time.Minute): // an ignored timeout fails, not hangs
+			}
+		})
+		started := time.Now()
+		h.poll(t)
+		if elapsed := time.Since(started); elapsed != 100*time.Millisecond || h.edge.poller.failures != 1 ||
+			!strings.Contains(h.logs.text(), "outcome=failed stage=transport") {
+			t.Fatalf("the poll took %v, failures %d:\n%s", elapsed, h.edge.poller.failures, h.logs.text())
 		}
 	})
-	started := time.Now()
-	h.poll(t)
-	if elapsed := time.Since(started); elapsed > 2*time.Second || h.edge.poller.failures != 1 ||
-		!strings.Contains(h.logs.text(), "outcome=failed stage=transport") {
-		t.Fatalf("the poll took %v, failures %d:\n%s", elapsed, h.edge.poller.failures, h.logs.text())
-	}
 }
 
 // TestTheLoopWakesAtNotAfter: with the next poll far off, the loop still
 // wakes at the held copy's not_after to drop it.
 func TestTheLoopWakesAtNotAfter(t *testing.T) {
-	f := &fetcher{clock: time.Now}
-	var expires atomic.Int64
-	notAfter := time.Now().Unix() + 1
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		f.loop(ctx, func() { expires.Add(1) }, func(context.Context) time.Duration { return time.Hour },
-			func() (int64, bool) { return notAfter, true })
-		close(done)
-	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for expires.Load() < 2 {
-		if time.Now().After(deadline) {
-			t.Fatal("the loop did not wake at not_after")
+	synctest.Test(t, func(t *testing.T) {
+		f := &fetcher{clock: time.Now}
+		var expires atomic.Int64
+		var dropped atomic.Bool
+		notAfter := time.Now().Unix() + 1
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			f.loop(ctx, func() {
+				if expires.Add(1) == 2 {
+					dropped.Store(true)
+				}
+			}, func(context.Context) time.Duration { return time.Hour },
+				func() (int64, bool) { return notAfter, !dropped.Load() })
+			close(done)
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+		synctest.Wait()
+		if expires.Load() != 1 {
+			t.Fatalf("initial expires = %d, want 1", expires.Load())
 		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	cancel()
-	<-done
+		time.Sleep(time.Second - time.Nanosecond)
+		synctest.Wait()
+		if expires.Load() != 1 {
+			t.Fatalf("woke before not_after: expires = %d", expires.Load())
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if expires.Load() != 2 {
+			t.Fatalf("the loop did not wake at not_after: expires = %d", expires.Load())
+		}
+	})
 }
 
 // TestRetryAfterIsCapped: seconds or a date, at most a day, never negative;

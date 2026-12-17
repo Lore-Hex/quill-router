@@ -62,6 +62,7 @@ from scripts.pricing.providers import (
     fal,
     featherless,
     greenference,
+    hetzner,
     hixtube,
     inception,
     inceptron,
@@ -69,6 +70,7 @@ from scripts.pricing.providers import (
     jina,
     krea,
     liquid,
+    lithosai,
     lyber,
     lyceum,
     mancer,
@@ -563,6 +565,8 @@ _DISCOVERABLE_MANIFEST_PROVIDERS_BASE: tuple[
 # deployment error, not an intentionally skipped discovery check.
 _CI_DIRECT_OPENAI_DISCOVERY_MODULES = (
     doubleword,
+    hetzner,
+    lithosai,
     lyber,
     liquid,
     particle,

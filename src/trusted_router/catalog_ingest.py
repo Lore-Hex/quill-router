@@ -394,6 +394,8 @@ _AUTHORITATIVE_PROVIDER_MANIFEST_SLUGS = frozenset(
         "liquid",
         "lyber",
         "doubleword",
+        "hetzner",
+        "lithosai",
         "abliteration",
         "coralbricks",
         "boundless",
@@ -1274,6 +1276,8 @@ def _supplemental_provider_models_and_endpoints(
         "liquid",
         "lyber",
         "doubleword",
+        "hetzner",
+        "lithosai",
         "coralbricks",
         "boundless",
         "zro",
@@ -1827,7 +1831,7 @@ def _embedding_models() -> dict[str, Model]:
                 continue
             # Its exact prepaid embedding endpoint is built by supplemental
             # ingestion. Do not replace the shared model or synthesize BYOK.
-            if provider_slug in {"fireworks", "phala"} or model_id == PHALA_QWEN_EMBED:
+            if provider_slug in {"fireworks", "hetzner", "phala"} or model_id == PHALA_QWEN_EMBED:
                 continue
             input_cost = _provider_manifest_price_cost(
                 row.get("input_token_price_per_m"),

@@ -118,6 +118,12 @@ def _known_provider_model_payload(url: str, _env_names: tuple[str, ...]) -> dict
     if url == "https://api.perceptron.inc/v1/models":
         assert _env_names == ("PERCEPTRON_INC_API_KEY",)
         return {"data": [{"id": "perceptron-mk1.5"}]}
+    if url == "https://inference.hetzner.com/v1/models":
+        assert _env_names == ("HETZNER_API_KEY",)
+        return {"data": [{"id": "Qwen/Qwen4-35B-A3B"}]}
+    if url == "https://api.lithosai.cloud/v1/models":
+        assert _env_names == ("LITHOS_API_KEY",)
+        return {"data": [{"id": "zai-org/GLM-5.3"}]}
     if url == "https://api.doubleword.ai/v1/models?include=pricing":
         assert _env_names == ("DOUBLEWORD_API_KEY",)
         return {"data": [{"id": "moonshotai/Kimi-K3.1-Pro"}, {"id": "batch/only", "tariffs": [
