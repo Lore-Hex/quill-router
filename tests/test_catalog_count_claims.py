@@ -14,7 +14,11 @@ from fastapi.testclient import TestClient
 from trusted_router.config import Settings
 from trusted_router.content.blog import BLOG_POSTS, BLOG_POSTS_BY_SLUG, BlogPost
 from trusted_router.dashboard import docs_llms_full_txt, docs_llms_txt, llms_txt
-from trusted_router.homepage import CATALOG_CLAIM_PLACEHOLDER, fill_catalog_claim, public_catalog_claim
+from trusted_router.homepage import (
+    CATALOG_CLAIM_PLACEHOLDER,
+    fill_catalog_claim,
+    public_catalog_claim,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATES = ROOT / "src/trusted_router/templates"
