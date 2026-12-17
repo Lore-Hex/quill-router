@@ -252,6 +252,11 @@ def test_idle_boot_uses_p3_allocation_function(monkeypatch):
 
 
 async def test_bound_observation_read_once_and_no_request_target(monkeypatch):
+    import asyncio
+    import threading
+    from queue import SimpleQueue
+
+    from tests.async_settle_startup_clock import StartupClock
     from tests.test_async_settle_shadow_observation import service as make_service
     from tests.test_async_settle_shadow_startup_harness import manifest
     from trusted_router.services.async_settle_shadow_startup_harness import dependency_operations
@@ -259,21 +264,34 @@ async def test_bound_observation_read_once_and_no_request_target(monkeypatch):
     svc.settings.spanner_database_id = 'regional-store'
     m = manifest()
     calls = []
+    readers = SimpleQueue()
     native_read = svc.store.read
     def counted(kind, key, budget):
+        readers.put(threading.current_thread())
+        assert budget.remaining(2) == 1
         calls.append((kind, key))
         return native_read(kind, key, budget)
     monkeypatch.setattr(svc.store, 'read', counted)
     operation = dependency_operations(svc, m)
     target = m['config']['dependencies']['router'][1]
+    clock = StartupClock(monkeypatch)
+    task = asyncio.create_task(operation(target, 1000000))
     try:
-        assert await operation(target, 1000000)
+        # Only advance the listener's poll clock once the real worker has
+        # published its result. Host scheduling is not a database timeout.
+        reader = await asyncio.to_thread(readers.get, timeout=30)
+        assert reader is not threading.current_thread()
+        await asyncio.to_thread(reader.join, 30)
+        assert not reader.is_alive()
+        await clock.advance(.01)
+        assert task.done() and await task
         with pytest.raises(ValueError):
             await operation(target, 1000000)
         with pytest.raises(ValueError):
             await operation({**target, 'resource': 'request-selected'}, 1000000)
         assert len(calls) == 1 and calls[0][1] == 'local/fleet'
     finally:
+        clock.resume()
         stop_service(svc)
 
 
