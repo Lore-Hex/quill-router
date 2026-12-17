@@ -910,12 +910,39 @@ class _Local(FailoverChannel):
         self.ended.put(status)
 
 
-def _probe_rounds_end() -> None:
-    """Wait for each probe round. The call that made it due started its thread."""
-    for thread in threading.enumerate():
-        if thread.name == "spanner-channel-probe":
-            thread.join(GUARD)
-            assert not thread.is_alive()
+class _Rounds:
+    """The probe rounds that the channels of a test start, each on the thread
+    that the channel's own spawn gives it."""
+
+    def __init__(self, spawn: Callable[[Callable[[], None]], None]) -> None:
+        self._spawn = spawn
+        self._started = 0
+        self._workers: queue.Queue[threading.Thread] = queue.Queue()
+
+    def spawn(self, target: Callable[[], None]) -> None:
+        def round_() -> None:
+            self._workers.put(threading.current_thread())
+            target()
+
+        self._started += 1
+        self._spawn(round_)
+
+    def end(self) -> None:
+        """Wait for each round. The call that made it due has started it."""
+        while self._started:
+            worker = self._workers.get(timeout=GUARD)
+            worker.join(GUARD)
+            assert not worker.is_alive()
+            self._started -= 1
+
+
+@pytest.fixture
+def rounds(monkeypatch: Any) -> Iterator[_Rounds]:
+    defaults = FailoverChannel.__init__.__kwdefaults__
+    started = _Rounds(defaults["spawn"])
+    monkeypatch.setitem(defaults, "spawn", started.spawn)
+    yield started
+    started.end()
 
 
 def _fail_three_calls(channel: FailoverChannel) -> None:
@@ -936,13 +963,13 @@ def _stall_first_connection(server: _Server, channel: FailoverChannel) -> str:
 
 
 def test_real_grpc_moves_off_a_connection_that_stopped_answering(
-    server: _Server, caplog: Any
+    server: _Server, rounds: _Rounds, caplog: Any
 ) -> None:
     channel = _Local(server, [OWN_CONNECTION])
     try:
         with caplog.at_level(logging.INFO, logger=LOGGER):
             stuck = _stall_first_connection(server, channel)
-            _probe_rounds_end()
+            rounds.end()
 
         (message,) = _messages(caplog)
         assert message.startswith("spanner channel failover client=primary reason=deadline_streak ")
@@ -978,14 +1005,14 @@ def test_real_grpc_moves_off_a_connection_that_stopped_answering(
 
 
 def test_real_grpc_without_own_connections_the_standby_shares_the_stuck_one(
-    server: _Server, caplog: Any
+    server: _Server, rounds: _Rounds, caplog: Any
 ) -> None:
     """Positive control: gRPC's shared connection pool defeats a plain second channel."""
     channel = _Local(server, [])
     try:
         with caplog.at_level(logging.INFO, logger=LOGGER):
             _stall_first_connection(server, channel)
-            _probe_rounds_end()
+            rounds.end()
 
         (message,) = _messages(caplog)
         assert message.startswith(
@@ -997,7 +1024,9 @@ def test_real_grpc_without_own_connections_the_standby_shares_the_stuck_one(
         channel.close()
 
 
-def test_real_grpc_server_wide_silence_keeps_the_connection(server: _Server, caplog: Any) -> None:
+def test_real_grpc_server_wide_silence_keeps_the_connection(
+    server: _Server, rounds: _Rounds, caplog: Any
+) -> None:
     channel = _Local(server, [OWN_CONNECTION])
     try:
         call = channel.unary_unary("/test/Call")
@@ -1005,7 +1034,7 @@ def test_real_grpc_server_wide_silence_keeps_the_connection(server: _Server, cap
         server.stuck_everywhere = True
         with caplog.at_level(logging.INFO, logger=LOGGER):
             _fail_three_calls(channel)
-            _probe_rounds_end()
+            rounds.end()
 
         (message,) = _messages(caplog)
         assert message.startswith(
@@ -1138,7 +1167,7 @@ def sdk_clock(monkeypatch: Any) -> SimpleNamespace:
 
 
 def test_real_sdk_client_runs_on_the_failover_channel(
-    sdk_lanes: list[_SpannerLane], sdk_clock: SimpleNamespace, caplog: Any
+    sdk_lanes: list[_SpannerLane], sdk_clock: SimpleNamespace, rounds: _Rounds, caplog: Any
 ) -> None:
     """The store's construction order, on the real SDK, with fake lanes under it.
 
@@ -1187,7 +1216,7 @@ def test_real_sdk_client_runs_on_the_failover_channel(
             with pytest.raises(exceptions.DeadlineExceeded) as raised:
                 api.execute_sql(request=request)
             assert getattr(raised.value, "tr_spanner_rpc_method", None) == "execute_sql"
-        _probe_rounds_end()
+        rounds.end()
         assert any(
             message.startswith("spanner channel failover client=primary ")
             for message in _messages(caplog)
