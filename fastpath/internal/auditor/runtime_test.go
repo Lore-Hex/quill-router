@@ -81,7 +81,6 @@ type flaky struct {
 	lostCommits, lostStops         int
 	lostCloses                     int
 	commitErr                      error
-	failLoadOf                     map[string]int // by lease ID
 	// gone makes ReadLease find no lease.
 	gone      bool
 	failStage int
@@ -136,13 +135,7 @@ func (f *flaky) StageRecords(ctx context.Context, rs []store.StagedRecord) ([]er
 }
 
 func (f *flaky) Load(ctx context.Context, ref store.LeaseRef) (store.Loaded, error) {
-	f.mu.Lock()
-	of := f.failLoadOf[ref.LeaseID] > 0
-	if of {
-		f.failLoadOf[ref.LeaseID]--
-	}
-	f.mu.Unlock()
-	if of || f.take(&f.failLoad) {
+	if f.take(&f.failLoad) {
 		return store.Loaded{}, errInjected
 	}
 	got, err := f.Store.Load(ctx, ref)
@@ -150,15 +143,6 @@ func (f *flaky) Load(ctx context.Context, ref store.LeaseRef) (store.Loaded, err
 		f.onLoad(err)
 	}
 	return got, err
-}
-
-func (f *flaky) failLoads(lease string, n int) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.failLoadOf == nil {
-		f.failLoadOf = map[string]int{}
-	}
-	f.failLoadOf[lease] = n
 }
 
 func (f *flaky) StopForGap(ctx context.Context, ref store.LeaseRef, version, seq int64) (bool, time.Time, error) {
@@ -709,39 +693,45 @@ func TestALeaseStoppedAtAGapIsDone(t *testing.T) {
 // and whose reads then keep failing, leaves the round to commit the other
 // leases, and is read again once Spanner answers.
 func TestAFailedReadAgainHoldsUpOnlyItsLease(t *testing.T) {
-	f := newRuntimeFixture(t)
-	rt := f.runtime(func(c *Config) { c.MaxBatch = 2 })
-	other := f.runtime()
-	refs := []store.LeaseRef{f.ref, f.grant(), f.grant()}
-	a1 := on(t, refs[0], settle(1, "a", 40, 0))
-	handleAll(rt, a1) // rt reads lease A at version 0
-	handleAll(other, on(t, refs[0], settle(1, "a", 40, 0)))
-	round(other) // A at version 1: rt's commit of it will be refused
-	a2, b1, c1 := on(t, refs[0], settle(2, "b", 7, 0)), on(t, refs[1], settle(1, "a", 40, 0)), on(t, refs[2], settle(1, "a", 40, 0))
-	handleAll(rt, a2, b1, c1)
-	f.store.failLoads(refs[0].LeaseID, 1_000_000)
-	done := make(chan struct{})
-	go func() {
+	bubble.Test(t, func(t *testing.T) {
+		var failing atomic.Pointer[store.LeaseRef]
+		rt, ms, refs := offline(t, 3, func(c *Config) {
+			s := c.Store
+			c.MaxBatch = 2
+			c.Store = &funcStore{Store: s, load: func(ctx context.Context, ref store.LeaseRef) (store.Loaded, error) {
+				if f := failing.Load(); f != nil && *f == ref {
+					return store.Loaded{}, errInjected
+				}
+				return s.Load(ctx, ref)
+			}}
+		})
+		other, _, _ := newOfflineRuntime(t, ms, &fakeClock{}, func(c *Config) { c.Clock = ms.now })
+		a1 := on(t, refs[0], settle(1, "a", 40, 0))
+		handleAll(rt, a1) // rt reads lease A at version 0
+		handleAll(other, on(t, refs[0], settle(1, "a", 40, 0)))
+		round(other) // A at version 1: rt's commit of it will be refused
+		a2, b1, c1 := on(t, refs[0], settle(2, "b", 7, 0)), on(t, refs[1], settle(1, "a", 40, 0)), on(t, refs[2], settle(1, "a", 40, 0))
+		handleAll(rt, a2, b1, c1)
+		failing.Store(&refs[0])
+		began := time.Now()
 		rt.commitAll(context.Background())
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(guard):
-		t.Fatal("a lease whose reads fail held up the round")
-	}
-	if got := acks(b1, c1); !slices.Equal(got, []int{1, 1}) {
-		t.Fatalf("the other leases' records: acknowledged %v", got)
-	}
-	f.store.failLoads(refs[0].LeaseID, 0)
-	rt.workers.Wait()
-	round(rt)
-	if got := acks(a1, a2); !slices.Equal(got, []int{1, 1}) {
-		t.Fatalf("lease A's records once read again: acknowledged %v", got)
-	}
-	if l, err := f.s.Load(context.Background(), refs[0]); err != nil || l.Lease.AppliedSeq != 2 || l.Lease.Consumed != 47 {
-		t.Fatalf("lease A: %+v %v", l.Lease, err)
-	}
+		if took := time.Since(began); took != 0 {
+			t.Fatalf("a lease whose reads fail held up the round for %v", took)
+		}
+		if got := acks(a1, a2, b1, c1); !slices.Equal(got, []int{0, 0, 1, 1}) {
+			t.Fatalf("the round acknowledged %v, want the other leases' records alone", got)
+		}
+		failing.Store(nil)
+		rt.workers.Wait()
+		round(rt)
+		if got := acks(a1, a2); !slices.Equal(got, []int{1, 1}) {
+			t.Fatalf("lease A's records once read again: acknowledged %v", got)
+		}
+		if l, _, money, _ := ms.snapshot(refs[0]); l.AppliedSeq != 2 || l.CommitVersion != 2 ||
+			!slices.Equal(money, []store.MoneyOp{{Book: true, Charge: 40}, {Book: true, Charge: 7}}) {
+			t.Fatalf("lease A: %+v, its money %+v", l, money)
+		}
+	})
 }
 
 // TestALostCommitStillTells: a commit that stored a fault, and whose answer
@@ -826,29 +816,23 @@ func TestAClosedLeasesRecordsAreAcknowledged(t *testing.T) {
 // again returns at once, though a handler holds the lease; the worker reads
 // it once the handler lets it go.
 func TestARecoveryNeverWaitsForTheLease(t *testing.T) {
-	f := newRuntimeFixture(t)
-	rt := f.runtime()
-	d := on(t, f.ref, settle(1, "a", 40, 0))
-	handleAll(rt, d)
-	h := rt.held(f.ref.LeaseID)
-	h.mu.Lock()
-	h.lease, h.recovering = nil, true // as the round leaves a lease whose commit was refused
-	started := make(chan struct{})
-	go func() {
+	bubble.Test(t, func(t *testing.T) {
+		rt, _, refs := offline(t, 1)
+		d := on(t, refs[0], settle(1, "a", 40, 0))
+		handleAll(rt, d)
+		h := rt.held(refs[0].LeaseID)
+		h.mu.Lock()
+		h.lease, h.recovering = nil, true // as the round leaves a lease whose commit was refused
+		// A worker that waits for the lease keeps the clock still, so a call
+		// that waited for its worker would never return.
 		rt.recover(context.Background(), h)
-		close(started)
-	}()
-	select {
-	case <-started:
-	case <-time.After(guard):
-		t.Fatal("starting a lease's read again waited for the handler that holds it")
-	}
-	h.mu.Unlock()
-	rt.workers.Wait()
-	round(rt)
-	if d.acked() != 1 {
-		t.Fatalf("the lease read again: acknowledged %d", d.acked())
-	}
+		h.mu.Unlock()
+		rt.workers.Wait()
+		round(rt)
+		if d.acked() != 1 {
+			t.Fatalf("the lease read again: acknowledged %d", d.acked())
+		}
+	})
 }
 
 // TestADoneLeasesReadTellsItsRow: a member that reads a lease stopped at a
@@ -2290,6 +2274,21 @@ func (s *redeliveringSource) stop() {
 		close(s.closeCh)
 	}
 	s.mu.Unlock()
+}
+
+// returnsAtOnce is for a bubble: a Run whose source has returned ends with no
+// time gone by.
+func returnsAtOnce(t *testing.T, done <-chan error) {
+	t.Helper()
+	synctest.Wait()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("Run: %v", err)
+		}
+	default:
+		t.Fatal("Run did not return as its source did")
+	}
 }
 
 func (s *redeliveringSource) Receive(ctx context.Context, handle func(context.Context, Delivery)) error {
@@ -5319,111 +5318,108 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 
 	// (e) Shutdown while paused (owner path; drainPaused covered in TestS1OfflineOpenToDrainingAndPausedEdgeCases).
 	t.Run("shutdown while paused", func(t *testing.T) {
-		clock := &fakeClock{t: start}
-		w1Len := len(encoded(load(t, "open").terminalWinner(settle(1, "a1", 10, 0))))
-		w2Len := len(encoded(load(t, "open").terminalWinner(settle(2, "a2", 10, 0))))
-		packCap := emptyPackBytes + w1Len + 1
-		if emptyPackBytes+w1Len > packCap || emptyPackBytes+w1Len+1+w2Len <= packCap {
-			t.Fatalf("packCap precondition: w1=%d w2=%d cap=%d", w1Len, w2Len, packCap)
-		}
-		ms := newMemStore()
-		r := store.LeaseRef{Workspace: "ws-sp", LeaseID: "L-sp"}
-		ms.addLease(store.Lease{Ref: r, State: "open", Allocation: 1000, Granted: 1000})
-		rt, _, _ := newOfflineRuntime(t, ms, clock, func(c *Config) { c.maxPackBytes = packCap })
-		src := newRedeliveringSource()
-		handled := make(chan string, 4)
-		src.onHandled = func(d *lapsingDelivery) { handled <- d.msgID }
-		enc := func(seq int64, auth string) []byte {
-			rec := settle(seq, auth, 10, 0)
-			rec.Lease = r.LeaseID
-			b, _ := record.Encode(rec)
-			return b
-		}
-		d1 := src.send("m1", r.LeaseID, enc(1, "a1"), start)
-		d2 := src.send("m2", r.LeaseID, enc(2, "a2"), start)
-		done := make(chan error, 1)
-		go func() { done <- rt.Run(context.Background(), src) }()
-		var gotHandled []string
-		within(t, "both deliveries handled", func() {
-			gotHandled = append(gotHandled, <-handled, <-handled)
-		})
-		if !slices.Equal(gotHandled, []string{"m1", "m2"}) {
-			t.Fatalf("handled = %v, want [m1 m2]", gotHandled)
-		}
-		h := rt.held(r.LeaseID)
-		h.mu.Lock()
-		if !h.paused || h.drainPaused || !h.capacityPaused.Load() || h.applied != 1 || len(h.pending) != 2 {
-			t.Fatalf("owner paused state before shutdown: paused=%v drain=%v cap=%v applied=%d pending=%d",
-				h.paused, h.drainPaused, h.capacityPaused.Load(), h.applied, len(h.pending))
-		}
-		h.mu.Unlock()
-		if len(ms.getCommits()) != 0 {
-			t.Fatalf("unexpected commit before shutdown: %d", len(ms.getCommits()))
-		}
-		src.stop()
-		within(t, "Run shutdown", func() {
-			if err := <-done; err != nil {
-				t.Errorf("Run: %v", err)
+		bubble.Test(t, func(t *testing.T) {
+			clock := &fakeClock{t: start}
+			w1Len := len(encoded(load(t, "open").terminalWinner(settle(1, "a1", 10, 0))))
+			w2Len := len(encoded(load(t, "open").terminalWinner(settle(2, "a2", 10, 0))))
+			packCap := emptyPackBytes + w1Len + 1
+			if emptyPackBytes+w1Len > packCap || emptyPackBytes+w1Len+1+w2Len <= packCap {
+				t.Fatalf("packCap precondition: w1=%d w2=%d cap=%d", w1Len, w2Len, packCap)
 			}
+			ms := newMemStore()
+			r := store.LeaseRef{Workspace: "ws-sp", LeaseID: "L-sp"}
+			ms.addLease(store.Lease{Ref: r, State: "open", Allocation: 1000, Granted: 1000})
+			rt, _, _ := newOfflineRuntime(t, ms, clock, func(c *Config) { c.maxPackBytes = packCap })
+			src := newRedeliveringSource()
+			handled := make(chan string, 4)
+			src.onHandled = func(d *lapsingDelivery) { handled <- d.msgID }
+			enc := func(seq int64, auth string) []byte {
+				rec := settle(seq, auth, 10, 0)
+				rec.Lease = r.LeaseID
+				b, _ := record.Encode(rec)
+				return b
+			}
+			d1 := src.send("m1", r.LeaseID, enc(1, "a1"), start)
+			d2 := src.send("m2", r.LeaseID, enc(2, "a2"), start)
+			done := make(chan error, 1)
+			go func() { done <- rt.Run(context.Background(), src) }()
+			if gotHandled := []string{<-handled, <-handled}; !slices.Equal(gotHandled, []string{"m1", "m2"}) {
+				t.Fatalf("handled = %v, want [m1 m2]", gotHandled)
+			}
+			h := rt.held(r.LeaseID)
+			h.mu.Lock()
+			if !h.paused || h.drainPaused || !h.capacityPaused.Load() || h.applied != 1 || len(h.pending) != 2 {
+				t.Fatalf("owner paused state before shutdown: paused=%v drain=%v cap=%v applied=%d pending=%d",
+					h.paused, h.drainPaused, h.capacityPaused.Load(), h.applied, len(h.pending))
+			}
+			h.mu.Unlock()
+			if len(ms.getCommits()) != 0 {
+				t.Fatalf("unexpected commit before shutdown: %d", len(ms.getCommits()))
+			}
+			src.stop()
+			returnsAtOnce(t, done)
+			_, packs, money, _ := ms.snapshot(r)
+			if d1.acked.Load() != 0 || d2.acked.Load() != 0 || len(ms.getCommits()) != 0 ||
+				len(packs) != 0 || len(money) != 0 {
+				t.Fatalf("shutdown side effects: acks=[%d %d] commits=%d packs=%d money=%+v",
+					d1.acked.Load(), d2.acked.Load(), len(ms.getCommits()), len(packs), money)
+			}
+			// Fresh Runtime completes on redelivery emitting each winner and MoneyOp once.
+			rt2, _, _ := newOfflineRuntime(t, ms, clock)
+			d1b := on(t, r, settle(1, "a1", 10, 0))
+			d2b := on(t, r, settle(2, "a2", 10, 0))
+			handleAll(rt2, d1b, d2b)
+			round(rt2)
+			_, packs, money, _ = ms.snapshot(r)
+			wantMoney := []store.MoneyOp{store.Book(10, 0), store.Book(10, 0)}
+			if !slices.Equal(acks(d1b, d2b), []int{1, 1}) || rt2.held(r.LeaseID).paused || !reflect.DeepEqual(money, wantMoney) {
+				t.Fatalf("recovery after shutdown: acks=%v paused=%v money=%+v, want %+v",
+					acks(d1b, d2b), rt2.held(r.LeaseID).paused, money, wantMoney)
+			}
+			assertPacksWinners(t, "shutdown paused recovery", packs, 1, map[string]string{"a1": "o1", "a2": "o2"})
 		})
-		_, packs, money, _ := ms.snapshot(r)
-		if d1.acked.Load() != 0 || d2.acked.Load() != 0 || len(ms.getCommits()) != 0 ||
-			len(packs) != 0 || len(money) != 0 {
-			t.Fatalf("shutdown side effects: acks=[%d %d] commits=%d packs=%d money=%+v",
-				d1.acked.Load(), d2.acked.Load(), len(ms.getCommits()), len(packs), money)
-		}
-		// Fresh Runtime completes on redelivery emitting each winner and MoneyOp once.
-		rt2, _, _ := newOfflineRuntime(t, ms, clock)
-		d1b := on(t, r, settle(1, "a1", 10, 0))
-		d2b := on(t, r, settle(2, "a2", 10, 0))
-		handleAll(rt2, d1b, d2b)
-		round(rt2)
-		_, packs, money, _ = ms.snapshot(r)
-		wantMoney := []store.MoneyOp{store.Book(10, 0), store.Book(10, 0)}
-		if !slices.Equal(acks(d1b, d2b), []int{1, 1}) || rt2.held(r.LeaseID).paused || !reflect.DeepEqual(money, wantMoney) {
-			t.Fatalf("recovery after shutdown: acks=%v paused=%v money=%+v, want %+v",
-				acks(d1b, d2b), rt2.held(r.LeaseID).paused, money, wantMoney)
-		}
-		assertPacksWinners(t, "shutdown paused recovery", packs, 1, map[string]string{"a1": "o1", "a2": "o2"})
 	})
 
 	// (g) Shutdown flush ordering & FlushTally never blocks on wedged h.mu.
 	t.Run("shutdown flush and wedged h.mu", func(t *testing.T) {
-		startedAt := time.Date(2026, 12, 16, 1, 9, 30, 0, time.UTC)
-		clock := &fakeClock{t: time.Date(2026, 12, 16, 1, 10, 10, 0, time.UTC)}
-		ms := newMemStore()
-		r := store.LeaseRef{Workspace: "ws-fl", LeaseID: "L-fl"}
-		ms.addLease(store.Lease{Ref: r, State: "open", Allocation: 1000, Granted: 1000})
-		rt, _, _ := newOfflineRuntime(t, ms, clock)
-		startupEnd := rt.InitTally(startedAt)
-		if !startupEnd.Equal(time.Date(2026, 12, 16, 1, 10, 0, 0, time.UTC)) {
-			t.Fatalf("startupEnd = %v", startupEnd)
-		}
-		rt.TakeTally(startupEnd, time.Date(2026, 12, 16, 1, 10, 20, 0, time.UTC), 30, false)
-		// Commit finishes at 01:10:50Z; shutdown at 01:11:10Z (01:11:00Z is complete-in-grace, 01:12:00Z partial 10s).
-		rt.beginAttempt()
-		rt.recordAttempt(time.Date(2026, 12, 16, 1, 11, 0, 0, time.UTC), attemptRecord{attempts: 1, successes: 1})
-		// Lock h.mu permanently to simulate a wedged Store call holding h.mu.
-		h := rt.held(r.LeaseID)
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		var flushed []Tally
-		within(t, "FlushTally while h.mu locked", func() {
-			flushed = rt.FlushTally(time.Date(2026, 12, 16, 1, 11, 10, 0, time.UTC), startedAt)
+		bubble.Test(t, func(t *testing.T) {
+			startedAt := time.Date(2026, 12, 16, 1, 9, 30, 0, time.UTC)
+			clock := &fakeClock{t: time.Date(2026, 12, 16, 1, 10, 10, 0, time.UTC)}
+			ms := newMemStore()
+			r := store.LeaseRef{Workspace: "ws-fl", LeaseID: "L-fl"}
+			ms.addLease(store.Lease{Ref: r, State: "open", Allocation: 1000, Granted: 1000})
+			rt, _, _ := newOfflineRuntime(t, ms, clock)
+			startupEnd := rt.InitTally(startedAt)
+			if !startupEnd.Equal(time.Date(2026, 12, 16, 1, 10, 0, 0, time.UTC)) {
+				t.Fatalf("startupEnd = %v", startupEnd)
+			}
+			rt.TakeTally(startupEnd, time.Date(2026, 12, 16, 1, 10, 20, 0, time.UTC), 30, false)
+			// Commit finishes at 01:10:50Z; shutdown at 01:11:10Z (01:11:00Z is complete-in-grace, 01:12:00Z partial 10s).
+			rt.beginAttempt()
+			rt.recordAttempt(time.Date(2026, 12, 16, 1, 11, 0, 0, time.UTC), attemptRecord{attempts: 1, successes: 1})
+			// Lock h.mu permanently to simulate a wedged Store call holding h.mu.
+			h := rt.held(r.LeaseID)
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			began := time.Now()
+			flushed := rt.FlushTally(time.Date(2026, 12, 16, 1, 11, 10, 0, time.UTC), startedAt)
+			if took := time.Since(began); took != 0 {
+				t.Fatalf("FlushTally while h.mu is locked took %v", took)
+			}
+			if len(flushed) != 2 {
+				t.Fatalf("flushed len = %d, want 2", len(flushed))
+			}
+			if flushed[0].WindowEnd != time.Date(2026, 12, 16, 1, 11, 0, 0, time.UTC) || flushed[0].PeriodSeconds != 60 || flushed[0].Successes != 1 {
+				t.Fatalf("flushed[0] = %+v", flushed[0])
+			}
+			if flushed[1].WindowEnd != time.Date(2026, 12, 16, 1, 12, 0, 0, time.UTC) || flushed[1].PeriodSeconds != 10 {
+				t.Fatalf("flushed[1] = %+v", flushed[1])
+			}
+			// Second FlushTally emits nothing (no duplicates).
+			if again := rt.FlushTally(time.Date(2026, 12, 16, 1, 11, 10, 0, time.UTC), startedAt); len(again) != 0 {
+				t.Fatalf("second FlushTally = %+v, want empty", again)
+			}
 		})
-		if len(flushed) != 2 {
-			t.Fatalf("flushed len = %d, want 2", len(flushed))
-		}
-		if flushed[0].WindowEnd != time.Date(2026, 12, 16, 1, 11, 0, 0, time.UTC) || flushed[0].PeriodSeconds != 60 || flushed[0].Successes != 1 {
-			t.Fatalf("flushed[0] = %+v", flushed[0])
-		}
-		if flushed[1].WindowEnd != time.Date(2026, 12, 16, 1, 12, 0, 0, time.UTC) || flushed[1].PeriodSeconds != 10 {
-			t.Fatalf("flushed[1] = %+v", flushed[1])
-		}
-		// Second FlushTally emits nothing (no duplicates).
-		if again := rt.FlushTally(time.Date(2026, 12, 16, 1, 11, 10, 0, time.UTC), startedAt); len(again) != 0 {
-			t.Fatalf("second FlushTally = %+v, want empty", again)
-		}
 	})
 }
 
@@ -8863,39 +8859,35 @@ func TestS1OfflineOpenToDrainingAndPausedEdgeCases(t *testing.T) {
 	if emptyPackBytes+eqW1Len > drainPackCap || emptyPackBytes+eqW1Len+1+eqW2Len <= drainPackCap || emptyPackBytes+eqW2Len > drainPackCap {
 		t.Fatalf("drainPackCap precondition: w1=%d w2=%d cap=%d", eqW1Len, eqW2Len, drainPackCap)
 	}
-	rtD, _, _ := newOfflineRuntime(t, msD, clock, func(c *Config) { c.maxPackBytes = drainPackCap })
-	srcD := newRedeliveringSource()
-	handledD := make(chan string, 4)
-	srcD.onHandled = func(d *lapsingDelivery) { handledD <- d.msgID }
-	tb, _ := record.Encode(record.Record{Version: record.Version, Lease: rD.LeaseID, Kind: record.Tick, TickNumber: 1, TickAt: eqTS})
-	td1 := srcD.send("t1", rD.LeaseID, tb, start)
-	doneD := make(chan error, 1)
-	go func() { doneD <- rtD.Run(context.Background(), srcD) }()
-	within(t, "drainPaused tick handled", func() {
+	bubble.Test(t, func(t *testing.T) {
+		rtD, _, _ := newOfflineRuntime(t, msD, clock, func(c *Config) { c.maxPackBytes = drainPackCap })
+		srcD := newRedeliveringSource()
+		handledD := make(chan string, 4)
+		srcD.onHandled = func(d *lapsingDelivery) { handledD <- d.msgID }
+		tb, _ := record.Encode(record.Record{Version: record.Version, Lease: rD.LeaseID, Kind: record.Tick, TickNumber: 1, TickAt: eqTS})
+		td1 := srcD.send("t1", rD.LeaseID, tb, start)
+		doneD := make(chan error, 1)
+		go func() { doneD <- rtD.Run(context.Background(), srcD) }()
 		if id := <-handledD; id != "t1" {
 			t.Errorf("handled %q, want t1", id)
 		}
-	})
-	hD := rtD.held(rD.LeaseID)
-	hD.mu.Lock()
-	if !hD.drainPaused || !hD.capacityPaused.Load() || hD.paused || !hD.cursor.IsZero() || hD.applied != 1 {
-		t.Fatalf("drainPaused state before shutdown: drain=%v cap=%v owner=%v cursor=%v applied=%d",
-			hD.drainPaused, hD.capacityPaused.Load(), hD.paused, hD.cursor, hD.applied)
-	}
-	hD.mu.Unlock()
-	if msD.getReadDrainCalls() != 1 || len(msD.getCommits()) != 0 {
-		t.Fatalf("before shutdown: reads=%d commits=%d", msD.getReadDrainCalls(), len(msD.getCommits()))
-	}
-	srcD.stop()
-	within(t, "drainPaused shutdown", func() {
-		if err := <-doneD; err != nil {
-			t.Errorf("Run: %v", err)
+		hD := rtD.held(rD.LeaseID)
+		hD.mu.Lock()
+		if !hD.drainPaused || !hD.capacityPaused.Load() || hD.paused || !hD.cursor.IsZero() || hD.applied != 1 {
+			t.Fatalf("drainPaused state before shutdown: drain=%v cap=%v owner=%v cursor=%v applied=%d",
+				hD.drainPaused, hD.capacityPaused.Load(), hD.paused, hD.cursor, hD.applied)
+		}
+		hD.mu.Unlock()
+		if msD.getReadDrainCalls() != 1 || len(msD.getCommits()) != 0 {
+			t.Fatalf("before shutdown: reads=%d commits=%d", msD.getReadDrainCalls(), len(msD.getCommits()))
+		}
+		srcD.stop()
+		returnsAtOnce(t, doneD)
+		if td1.acked.Load() != 0 || len(msD.getCommits()) != 0 || len(msD.leases[rD].packs) != 0 {
+			t.Fatalf("drainPaused shutdown side effects: ack=%d commits=%d packs=%d",
+				td1.acked.Load(), len(msD.getCommits()), len(msD.leases[rD].packs))
 		}
 	})
-	if td1.acked.Load() != 0 || len(msD.getCommits()) != 0 || len(msD.leases[rD].packs) != 0 {
-		t.Fatalf("drainPaused shutdown side effects: ack=%d commits=%d packs=%d",
-			td1.acked.Load(), len(msD.getCommits()), len(msD.leases[rD].packs))
-	}
 	// Fresh Runtime drains equal-commit_ts rows across two packs; duplicates r3-dup-x1 and r4-dup-x2
 	// sit after the split and must not double book or replace r1/r2.
 	rtD2, _, _ := newOfflineRuntime(t, msD, clock, func(c *Config) { c.maxPackBytes = drainPackCap })

@@ -79,19 +79,15 @@ const guard = 2 * time.Minute
 // test's is there, and so end with it.
 func ends(t *testing.T, ctx context.Context, args []string, out io.Writer, d deps) (code int, err error) {
 	t.Helper()
-	done, returned := make(chan struct{}), false
+	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		code, err = run(ctx, args, out, d)
-		returned = true
 	}()
 	select {
 	case <-done:
 	case <-time.After(guard):
 		t.Fatal("the command did not end")
-	}
-	if !returned {
-		t.FailNow() // A hook ended the test.
 	}
 	return code, err
 }
@@ -209,9 +205,7 @@ func TestAStagePastACeilingIsStopped(t *testing.T) {
 	cmd, _, mayExit := load(t)
 	term, alive := d.term, d.alive
 	d.term = func(pid int) error {
-		if !enabled(t, ws) {
-			t.Error("the workspace was turned off before the load generator was told to stop")
-		}
+		stillOn(t, ws, "before the load generator was told to stop")
 		return term(pid)
 	}
 	waited := 0
@@ -219,9 +213,7 @@ func TestAStagePastACeilingIsStopped(t *testing.T) {
 		a := alive(pid)
 		if a {
 			waited++
-			if !enabled(t, ws) {
-				t.Error("the workspace was turned off while the load generator still ran")
-			}
+			stillOn(t, ws, "while the load generator still ran")
 			if waited == 2 {
 				mayExit()
 			}
@@ -257,15 +249,33 @@ func TestAStagePastACeilingIsStopped(t *testing.T) {
 	}
 }
 
-// enabled says whether the switch enables the workspace.
+// switchedOn says whether the switch enables the workspace.
+func switchedOn(ws string) (bool, error) {
+	s, err := store.New(shared, service.Defaults().Store)
+	if err != nil {
+		return false, err
+	}
+	on, _, err := s.EnabledWorkspaces(context.Background())
+	return on[ws], err
+}
+
+// enabled is switchedOn for the test's own goroutine.
 func enabled(t *testing.T, ws string) bool {
 	t.Helper()
-	s, _ := store.New(shared, service.Defaults().Store)
-	on, _, err := s.EnabledWorkspaces(context.Background())
+	on, err := switchedOn(ws)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return on[ws]
+	return on
+}
+
+// stillOn is for a hook, which runs on the command's goroutine: the test
+// fails, and goes on, if the workspace is not enabled as the hook is called.
+func stillOn(t *testing.T, ws, when string) {
+	t.Helper()
+	if on, err := switchedOn(ws); err != nil || !on {
+		t.Errorf("%s: the workspace enabled %v, %v", when, on, err)
+	}
 }
 
 // pastDeadline is a context whose deadline has passed once now is closed.
@@ -357,15 +367,17 @@ func TestALoadIsLookedForTenTimesASecond(t *testing.T) {
 		bubble.Test(t, func(t *testing.T) {
 			began, told := time.Now(), 0
 			var looks, want []time.Duration
+			for at := time.Duration(0); at <= min(c.took, c.grace); at += 100 * time.Millisecond {
+				want = append(want, at)
+			}
 			d := deps{clock: time.Now, term: func(pid int) error { told = pid; return nil }, alive: func(int) bool {
-				looks = append(looks, time.Since(began))
+				if looks = append(looks, time.Since(began)); len(looks) > len(want) {
+					t.Fatalf("looked for at %v, want %v", looks, want)
+				}
 				return time.Since(began) < c.exits
 			}}
 			says := stopLoad(d, 4242, c.grace)
 			took := time.Since(began)
-			for at := time.Duration(0); at <= min(c.took, c.grace); at += 100 * time.Millisecond {
-				want = append(want, at)
-			}
 			if says != c.says || took != c.took || told != 4242 || !slices.Equal(looks, want) {
 				t.Errorf("a load that exits after %v: %q after %v, looked for at %v; want %q after %v, at %v",
 					c.exits, says, took, looks, c.says, c.took, want)
@@ -578,9 +590,7 @@ func TestARunStartsTheLoadOnceTheWatchSeesAndEndsWithIt(t *testing.T) {
 	hot.alive = func(pid int) bool {
 		a := d.alive(pid)
 		if a {
-			if !enabled(t, ws) {
-				t.Error("the workspace was turned off while its load still ran")
-			}
+			stillOn(t, ws, "while its load still ran")
 			if seen++; seen == 2 {
 				_ = os.Remove(held)
 			}
@@ -661,16 +671,12 @@ func TestARunStartsTheLoadOnceTheWatchSeesAndEndsWithIt(t *testing.T) {
 		o := base
 		o.term = func(pid int) error {
 			told = pid
-			if !enabled(t, ws) {
-				t.Error("the workspace was turned off before the load was told to stop")
-			}
+			stillOn(t, ws, "before the load was told to stop")
 			return base.term(pid)
 		}
 		o.kill = func(pid int) error {
 			killed = pid
-			if !enabled(t, ws) {
-				t.Error("the workspace was turned off before the load that would not stop was killed")
-			}
+			stillOn(t, ws, "before the load that would not stop was killed")
 			if syscall.Kill(pid, 0) != nil {
 				t.Error("the load was already gone as it was killed")
 			}

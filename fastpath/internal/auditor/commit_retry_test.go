@@ -852,6 +852,14 @@ func TestRealShardCap65DonorLocalVs65CreditNonLocal(t *testing.T) {
 type funcStore struct {
 	Store
 	commit func(context.Context, []store.CommitRequest) ([]store.CommitResult, time.Time, error)
+	load   func(context.Context, store.LeaseRef) (store.Loaded, error)
+}
+
+func (f *funcStore) Load(ctx context.Context, ref store.LeaseRef) (store.Loaded, error) {
+	if f.load != nil {
+		return f.load(ctx, ref)
+	}
+	return f.Store.Load(ctx, ref)
 }
 
 func (f *funcStore) Commit(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error) {
