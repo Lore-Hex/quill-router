@@ -198,7 +198,7 @@ def test_byok_only_requests_never_reach_the_gate(monkeypatch: pytest.MonkeyPatch
         configured = local.put(
             "/v1/byok/providers/deepinfra",
             headers={"x-trustedrouter-user": email},
-            json={"secret_ref": "env://DEEPINFRA_API_KEY"},
+            json={"api_key": "synthetic-starter-byok-key"},
         )
         assert configured.status_code == 201, configured.text
         hashes.append(created["data"]["hash"])

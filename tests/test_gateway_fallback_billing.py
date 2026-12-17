@@ -998,7 +998,7 @@ def test_gateway_settle_can_bill_authorized_fallback_model() -> None:
         for item in auth_data["route_candidates"]
         if item["model"] == "mistralai/mistral-small-2603" and item["usage_type"] == "BYOK"
     )
-    assert mistral_byok["byok_secret_ref"] == "env://MISTRAL_API_KEY"  # noqa: S105
+    assert mistral_byok["byok_secret_ref"] is None
 
     settle = client.post(
         "/v1/internal/gateway/settle",
@@ -1069,7 +1069,7 @@ def test_gateway_uses_legacy_gemini_envelope_identity_for_ai_studio(
     assert data["usage_type"] == "BYOK"
     assert data["limit_usage_type"] == "BYOK"
     assert data["byok_provider"] == "gemini"
-    assert data["byok_secret_ref"] == "env://GEMINI_API_KEY"  # noqa: S105
+    assert data["byok_secret_ref"] is None
     assert {row["provider"] for row in data["route_candidates"]} == {"google-ai-studio"}
 
 
@@ -1554,7 +1554,7 @@ def test_gateway_can_prefer_byok_endpoint_for_dual_mode_model(
     assert data["candidate_cost_reporting"] is False
     assert data["limit_usage_type"] == "BYOK"
     assert data["credit_reservation_id"] is None
-    assert data["byok_secret_ref"] == "env://KIMI_API_KEY"  # noqa: S105
+    assert data["byok_secret_ref"] is None
     assert data["byok_key_hint"] == "kim...1234"
     assert data["route_candidates"] == [
         {
@@ -1565,7 +1565,7 @@ def test_gateway_can_prefer_byok_endpoint_for_dual_mode_model(
             "provider_name": "Kimi",
             "inference_location": data["inference_location"],
             "usage_type": "BYOK",
-            "byok_secret_ref": "env://KIMI_API_KEY",
+            "byok_secret_ref": None,
             "byok_encrypted_secret": None,
             "byok_cache_key": None,
             "byok_key_hint": "kim...1234",

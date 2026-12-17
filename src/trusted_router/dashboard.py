@@ -1389,11 +1389,11 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "llm-document-processing": PublicPage(
         template="public/seo_llm_document_processing.html",
         title="Private LLM API for Document Processing &amp; Extraction",
-        description="Run contracts, medical records, and invoices through an OpenAI-compatible LLM API with attested TEE privacy, ZDR routes, and no prompt or output logs.",
+        description="Process contracts and invoices with an attested gateway. Evaluate Trusted routing for medical records, subject to BAA and route approval.",
         faq_items=(
             (
                 "Can I use TrustedRouter for HIPAA-regulated documents?",
-                f"TrustedRouter does not claim a HIPAA certification, and its regulatory pages are informational rather than legal advice. What it offers is verifiable architecture plus readiness documentation your compliance team can assess: a HIPAA readiness page, a BAA, a DPA, and a subprocessor list. The prompt path runs in a hardware-attested TEE and the attestation is checkable live. {CONTENT_HANDLING_CLAIM} Batch is excluded from PHI use unless expressly approved in a signed BAA amendment.",
+                f"TrustedRouter does not claim a HIPAA certification, and its regulatory pages are informational rather than legal advice. Start with trustedrouter/trusted for healthcare. Do not send PHI until a BAA is signed and each possible route is approved. What it offers is verifiable architecture plus readiness documentation your compliance team can assess: a HIPAA readiness page, a BAA, a DPA, and a subprocessor list. The prompt path runs in a hardware-attested TEE and the attestation is checkable live. {CONTENT_HANDLING_CLAIM} Batch is excluded from PHI use unless expressly approved in a signed BAA amendment.",
             ),
             (
                 "Does TrustedRouter parse PDFs or run OCR?",

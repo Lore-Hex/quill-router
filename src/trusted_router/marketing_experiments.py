@@ -116,7 +116,7 @@ class GoogleSearchExperimentCell:
 
     @property
     def model_id(self) -> str:
-        return self.promise.model_id
+        return "trustedrouter/trusted" if self.audience.code == "health" else self.promise.model_id
 
     @property
     def proof_items(self) -> tuple[tuple[str, str], ...]:
@@ -205,7 +205,7 @@ AUDIENCES: tuple[Audience, ...] = (
     Audience(
         "health",
         "For healthcare AI teams",
-        "Evaluate capable models through one controlled integration and documented route policy.",
+        "Evaluate Trusted routing with synthetic data. Require a signed BAA and approved routes before PHI.",
         "Clinical and operational workloads need clear boundaries.",
     ),
 )
