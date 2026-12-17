@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import re
+import select
 import selectors
 import signal
 import socket
@@ -468,12 +469,23 @@ def test_real_sigterm_serves_fresh_connection_during_drain(tmp_path: Path) -> No
         "TR_FEDERATION_DEFERRED_SETTLEMENT_ENABLED": "false",
     })
     wrapper = """
+import os
 import sys
 import threading
 from trusted_router import serve
 
 now = [100.0]
 serve.monotonic = lambda: now[0]
+on_tick = serve.DrainingServer.on_tick
+
+async def told(server, counter):
+    # The last startup line is out by now, and not still being written: a
+    # signal that lands in that write cannot log its own line.
+    if counter == 0:
+        os.write(2, b"first tick\\n")
+    return await on_tick(server, counter)
+
+serve.DrainingServer.on_tick = told
 
 def read_clock():
     for line in sys.stdin.buffer:
@@ -494,6 +506,7 @@ sys.exit(serve.main())
     reader = _LineReader(process.stderr)
     try:
         reader.read_next("Uvicorn running on", process)
+        reader.read_next("first tick", process)
         process.send_signal(signal.SIGTERM)
         reader.read_next("serve.sigterm_drain_started", process)
 
@@ -993,6 +1006,7 @@ def test_real_drain_stall_exits_when_stderr_is_backed_up() -> None:
     # returns 71.
     code = """
 import os
+import select
 import selectors
 import sys
 import threading
@@ -1067,10 +1081,13 @@ class _FakeProcess:
     ) -> None:
         self._polls = list(polls) if polls is not None else []
         self._on_wait = on_wait
+        self._killed = False
         self.returncode: int | None = None
-        self.waited = 0
+        self.polled = self.waited = 0
 
     def poll(self) -> int | None:
+        self.polled += 1
+        assert self.polled <= 1000, "the pulse goes on"
         if self._polls:
             self.returncode = self._polls.pop(0)
         return self.returncode
@@ -1082,11 +1099,11 @@ class _FakeProcess:
         if self.returncode is None:
             if timeout is not None and timeout < 1.0:
                 raise subprocess.TimeoutExpired("helper", timeout)
-            self.returncode = 0
+            self.returncode = -signal.SIGKILL if self._killed else 0
         return self.returncode
 
     def kill(self) -> None:
-        self.returncode = -signal.SIGKILL
+        self._killed = True
 
 
 class _ScriptedStop:
@@ -1125,17 +1142,25 @@ class _ScriptedStop:
 
 @contextmanager
 def _refusing_waits(
-    monkeypatch: pytest.MonkeyPatch, diag: stall_dump.LoopStallDiagnostics | None = None,
+    monkeypatch: pytest.MonkeyPatch,
+    diag: stall_dump.LoopStallDiagnostics | None = None,
+    *,
+    here: Callable[[], bool] | None = None,
 ) -> Iterator[None]:
-    """In here, a wait of this thread's fails at once: for the helper's pipe, or
-    for another thread, one the sampler has yet to make included. Told again at
-    the end, for code that swallows it."""
+    """In here, a wait of this thread's fails at once, or of the thread and at
+    the times `here` says: for a descriptor, as the helper's pipe is, for
+    another thread, or for time to pass. Told again at the end, for code that
+    swallows it. An event already set is no wait, nor is making a loop."""
     serving = threading.get_ident()
     waited: list[str] = []
 
-    def refusing(name: str, original: Callable[..., Any] | None = None) -> Callable[..., Any]:
+    def refusing(name: str, original: Callable[..., Any]) -> Callable[..., Any]:
         def wait(*args: Any, **kwargs: Any) -> Any:
-            if original is not None and threading.get_ident() != serving:
+            if not (threading.get_ident() == serving if here is None else here()):
+                return original(*args, **kwargs)
+            if args and isinstance(args[0], threading.Event) and args[0].is_set():
+                return original(*args, **kwargs)
+            if name == "DefaultSelector" and here is None and asyncio._get_running_loop() is None:
                 return original(*args, **kwargs)
             waited.append(name)
             raise AssertionError(f"waited: {name}")
@@ -1143,13 +1168,13 @@ def _refusing_waits(
         return wait
 
     with monkeypatch.context() as patch:
-        patch.setattr(stall_dump, "select", SimpleNamespace(select=refusing("select"), poll=refusing("poll")))
         for owner, name in (
-            (threading.Event, "wait"), (threading.Condition, "wait"), (threading.Thread, "join"), (time, "sleep"),
+            (select, "select"), (select, "poll"), (selectors, "DefaultSelector"), (time, "sleep"),
+            (threading.Event, "wait"), (threading.Condition, "wait"), (threading.Thread, "join"),
         ):
-            patch.setattr(owner, name, refusing(f"{owner.__name__}.{name}", getattr(owner, name)))
+            patch.setattr(owner, name, refusing(name, getattr(owner, name)))
         if diag is not None:
-            patch.setattr(diag._stopped, "wait", refusing("the pulse's own wait"))
+            patch.setattr(diag._stopped, "wait", refusing("the pulse's own wait", diag._stopped.wait))
         yield
     assert not waited, waited
 
@@ -1184,11 +1209,15 @@ def _drive_pulse(
     proc = process if process is not None else _FakeProcess()
     entered = False
     failures = stall_dump.DIAGNOSTIC_FAILURES
-    refused: list[str] = []
+    pulse = 0  # The thread it runs in, but for its own wait.
 
-    def no_room(*args: object, **kwargs: object) -> None:
-        refused.append("the pulse waited for its pipe")
-        raise AssertionError(refused[-1])
+    def own_wait(wait: float) -> bool:
+        nonlocal pulse
+        running, pulse = pulse, 0
+        try:
+            return on_wait(wait, clock, diag)
+        finally:
+            pulse = running
 
     try:
         if fill_beat_pipe:
@@ -1203,7 +1232,7 @@ def _drive_pulse(
         # As _start leaves a sampler that runs.
         diag._ready.set()
         diag._startup_finished.set()
-        stop = _ScriptedStop(lambda wait: on_wait(wait, clock, diag))
+        stop = _ScriptedStop(own_wait)
         if stop_before:
             stop.set()
         diag._stopped = stop  # type: ignore[assignment]
@@ -1211,18 +1240,19 @@ def _drive_pulse(
             before_pulse(clock, diag)
 
         def run() -> None:
-            nonlocal entered
-            entered = True
-            diag._pulse(pulse_fd)
+            nonlocal entered, pulse
+            entered, pulse = True, threading.get_ident()
+            try:
+                diag._pulse(pulse_fd)
+            finally:
+                pulse = 0
 
-        with monkeypatch.context() as patch:
-            patch.setattr(stall_dump, "select", SimpleNamespace(select=no_room, poll=no_room))
+        with _refusing_waits(monkeypatch, here=lambda: threading.get_ident() == pulse):
             if wrap_call is not None:
                 wrap_call(run)
             else:
                 run()
         stop.check()
-        assert not refused, refused
         assert stall_dump.DIAGNOSTIC_FAILURES == failures, "the pulse ended by an error"
         assert proc.returncode is not None, "the helper still runs"
         beats = bytearray()
@@ -1291,6 +1321,7 @@ def _drive_sample_parent(
         rlist: object, wlist: object, xlist: object, wait: float,
     ) -> tuple[list[int], list[int], list[int]]:
         assert rlist == [0]
+        assert 0 < wait <= 1, "a stall is told within a second"
         assert pending, "the helper went on past its end"
         now, chunk, _ = pending.pop(0)
         clock[0] = now
@@ -2105,9 +2136,14 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
 
     original_diag = serve.LoopStallDiagnostics
 
+    made: list[stall_dump.LoopStallDiagnostics] = []
+
     def tracked_diag(*args: Any, **kwargs: Any) -> stall_dump.LoopStallDiagnostics:
         events.append("init")
-        return original_diag(*args, **kwargs)
+        # Kept before it is set up: one whose setup fails may run already.
+        made.append(object.__new__(original_diag))
+        made[-1].__init__(*args, **kwargs)  # type: ignore[misc]
+        return made[-1]
 
     monkeypatch.setattr(serve, "LoopStallDiagnostics", tracked_diag)
     monkeypatch.setattr(stall_dump.subprocess, "Popen", fake_popen)
@@ -2158,8 +2194,7 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
     finally:
         release.set()
         helper_ended.set()
-        diagnostics = server._stall_diagnostics
-        if diagnostics is not None:
+        for diagnostics in made:
             diagnostics.stop()
             diagnostics._finished.wait(GUARD)
             if diagnostics._thread is not None and mode == "reap":
@@ -2217,7 +2252,6 @@ def test_production_stall_thresholds_and_exit_budget(
         lambda fn, args: bootstrap.append((fn, args)) or 1,
     )
     monkeypatch.setattr(stall_dump.subprocess, "Popen", fake_popen)
-    monkeypatch.setattr(stall_dump.threading, "Thread", fake_thread)
     monkeypatch.setattr(serve, "stall_dump_fd", lambda _: dump_fd)
     monkeypatch.setattr(
         serve.faulthandler, "dump_traceback_later",
@@ -2229,7 +2263,9 @@ def test_production_stall_thresholds_and_exit_budget(
     ran_pulse = False
     try:
         server = _stall_server(monkeypatch, budget)
-        asyncio.run(server.on_tick(0))
+        with _refusing_waits(monkeypatch):
+            asyncio.run(server.on_tick(0))
+        monkeypatch.setattr(stall_dump.threading, "Thread", fake_thread)
         assert arms == [(30.0, True, dump_fd)], arms
         diag = server._stall_diagnostics
         assert isinstance(diag, stall_dump.LoopStallDiagnostics)
