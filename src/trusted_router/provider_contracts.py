@@ -477,9 +477,7 @@ PHALA_QWEN_EMBED = PHALA_QWEN_NATIVE + "-phala"
 # Phala's own GPU machines. Subset of phalaDirectRoutes in quill-cloud-proxy
 # internal/llm/byok.go, which pins each request to Phala. The gateway does not
 # verify those machines, so these routes keep their existing privacy tier and
-# are never Confidential. Three more uncensored models in the gateway table
-# (DeepSeek V4.1 Flash 1017, Gemma 4 26B A4B, Qwen3.8 27B) are left out until
-# Joe decides whether to list them.
+# are never Confidential.
 PHALA_DIRECT_ROUTES: dict[str, str] = {
     "ath-maas/ovisocr3": "ath-maas/ovisocr3",
     "deepseek/deepseek-v4.1-flash-1017": "deepseek/deepseek-v4.1-flash-1017",

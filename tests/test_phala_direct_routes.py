@@ -49,7 +49,7 @@ def test_phala_direct_routes_are_never_confidential() -> None:
 def test_discovery_lists_a_direct_route_under_its_exact_id() -> None:
     rows, mapping = phala._discoverable_rows([
         *({"id": native, "pricing": PRICE} for native in PHALA_DIRECT_ROUTES.values()),
-        # Not reviewed, held for a product decision, and unpriced.
+        # Not in PHALA_DIRECT_ROUTES, or unpriced.
         {"id": "qwen/qwen3.8-27b-next", "pricing": PRICE},
         {"id": "phala/qwen3.8-27b-uncensored", "pricing": PRICE},
         {"id": "xiaomi/xiaomi-ocr-1"},
