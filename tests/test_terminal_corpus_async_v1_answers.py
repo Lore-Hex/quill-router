@@ -2732,6 +2732,7 @@ def test_captured_drain_leased_reconciliation_booking_attribution(monkeypatch: p
     from trusted_router.types import UsageType
 
     bound_drain = settle_outbox_drain.drain_settle_outbox
+    bound_leased_pass = settle_outbox_drain.reconcile_expired_leases
     bound_reconcile = fastpath_settle.reconcile_reaped
 
     def _prepare_streamed_leased() -> tuple[Any, Any, Any, Any, bytes, Any]:
@@ -2789,6 +2790,7 @@ def test_captured_drain_leased_reconciliation_booking_attribution(monkeypatch: p
         assert hb.accepted is True and hb.running_micro == 70, hb
         db.reservations[async_v1.RESERVATION_ID]["expires_at"] = now_dt + dt.timedelta(seconds=60)
         db.gateway_authorizations[async_v1.AUTH_ID]["expires_at"] = now_dt + dt.timedelta(seconds=60)
+        db.gateway_authorizations[async_v1.AUTH_ID]["lease_id"] = "AbCdEfGhIjKlMnOpQrSt0_"
         refreshed = store.get_gateway_authorization(async_v1.AUTH_ID)
         assert refreshed is not None
         assert db.settle_outbox == {}
@@ -2829,6 +2831,7 @@ def test_captured_drain_leased_reconciliation_booking_attribution(monkeypatch: p
                         info["ran"] = True
                         if mode == "bound_drain":
                             bound_drain(10, settings=stg)
+                            bound_leased_pass(stg)
                         elif mode == "bound_reconcile":
                             bound_reconcile(
                                 fd_client, store, auth.id,
@@ -2860,7 +2863,8 @@ def test_captured_drain_leased_reconciliation_booking_attribution(monkeypatch: p
         with monkeypatch.context() as mp:
             if strip_reconcile_wrappers:
                 reconcile_eps = {
-                    (settle_outbox_drain, "_reconcile_leased"),
+                    (settle_outbox_drain, "reconcile_expired_leases"),
+                    (internal_gateway, "reconcile_expired_leases"),
                     (fastpath_settle, "reconcile_each"),
                     (fastpath_settle, "reconcile_reaped"),
                 }

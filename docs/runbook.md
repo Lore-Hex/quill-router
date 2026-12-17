@@ -1507,13 +1507,16 @@ Every 5 min it POSTs
 `/v1/internal/gateway/settle-outbox/drain?limit=100` with the internal-token
 header and returns `{claimed, outcomes, recovered_micro, purged, reaped, deferred}`
 (`deferred` counts claimed rows left leased and untouched because the pass hit
-its 240s wall-clock budget; the next tick reclaims them after the lease lapses).
-After the reaper's holds, the leased rows the reaper took are read from their leases,
-until 275 s after the pass began. One not reached is not in `deferred`: it is
-`deferred` in the `fastpath leased reap reconciled` line, and the next tick takes it. It also
+its 240s wall-clock budget; the next tick reclaims them after the lease lapses). It also
 purges `done` rows older than 30 days; it never purges `pending`, `dead`, or
-`release_approved`. The drain also reclaims expired abandoned reservation holds
-(limit 200/tick); frozen `pending`/`dead`-guarded holds are never reaped.
+`release_approved`. The drain also reclaims expired abandoned unleased reservation holds
+(limit 200/tick); frozen `pending`/`dead`-guarded holds are never reaped, and
+`gateway.reaped` counts only unleased holds. After the drain response is sent, a
+background pass (one at a time per process) scans up to 200 expired unguarded leased
+rows earliest expiry first, reads each from its lease for up to 240 s (leaving
+unstarted rows first for the next tick, and pushing out by the grace any row whose
+reconcile raises), and logs `fastpath leased reap reconciled` (with `not_reached` when
+rows remain and `released_hold_micro` for uncharged ends).
 
 Outcome cheat-sheet:
 
@@ -1710,8 +1713,8 @@ no Axiom handler, and in Cloud Logging every record from a logger other than
 its own is rewritten to `logger=... level=... exception_class=...` before it is
 written, with a counted metric's name kept in front
 (`services/settle_drain_observability.py`). Judge reap/drain health by state,
-never by log lines. This reads at most 200 rows by the reaper's own index, as its
-scan does; never count the whole table:
+never by log lines. This reads at most 200 rows via `tr_reservation_by_expiry`;
+never count the whole table:
 
 ```bash
 gcloud spanner databases execute-sql trusted-router \
@@ -1726,11 +1729,11 @@ gcloud spanner databases execute-sql trusted-router \
 New expirations from abandoned requests are reclaimed within a few ticks; a hold
 with a `pending` or `dead` intent stays, and waits for its intent.
 
-It says nothing about leased holds, which the reaper moves five minutes on before it
-asks their leases. For those, read the `fastpath leased reap reconciled` counts: some
-of them must be other than `deferred`. The `fastpath.leased_reap_overdue` alert fires
-once the reaper reads a lease that has kept a hold open too long, so it too is silent
-while every row is `deferred`.
+`expired_open` covers both unleased and leased holds. Read `gateway.reaped` for
+unleased holds and `fastpath leased reap reconciled` (including `not_reached`) for
+leased holds. The `fastpath.leased_reap_overdue` alert fires once the leased pass
+reads a lease that has kept a hold open too long, so an unreached row stays silent
+until a pass reaches it.
 
 Drain tick latency in request logs is a health signal: ~0.1s means nothing to
 do; 15-40s means it is actively reaping a backlog, one claim transaction per
@@ -1770,8 +1773,8 @@ authorization, with nothing booked. Each one is nearly always a gateway exit
 that authorized and then sent no terminal. Until the release the customer's
 credit is locked: a small balance can be held whole by a handful of stranded
 requests, and its later requests are refused. A leased hold is ended by its
-lease; the reaper asks the lease what became of it, and counts one that the
-lease refunded, released, or reaped with no heartbeat of its own
+lease; the background leased pass asks the lease what became of it, and counts
+one that the lease refunded, released, or reaped with no heartbeat of its own
 (`SnapshotSeq` 0, whatever the row holds) the same way.
 
 The drain writes one WARNING line for each hold released, naming the counter
@@ -1793,7 +1796,7 @@ who sets the same tag on their own calls silences the email for their own holds
 only. The drain writes a tagged hold as
 `metric=gateway_hold_released_expired_synthetic_total`, which the log-based
 metric `gateway_hold_release_expired_synthetic` counts and no alert reads;
-`gateway.reaped` and the burst alert count it as any other. A hold whose tag
+`gateway.reaped` (for unleased holds) and the burst alert count it as any other. A hold whose tag
 cannot be read is notified.
 
 What is counted: holds given back with nothing booked. An unleased stream that
@@ -1801,10 +1804,11 @@ had started (heartbeats on its row) and then lost its gateway is ended by the
 reaper at its last heartbeat's snapshot and charged that snapshot; it is not
 counted here, and the reaper's own line says how many
 (`gateway.reaped ... snapshot_bookings=N`). A leased row, started or not,
-counts here when its lease ended it with nothing booked (a refund, a release, or
-a reap at snapshot sequence 0), and does not when the lease reaped it at a later
-snapshot, whatever that cost; that one is in `fastpath leased reap reconciled`, not
-in `snapshot_bookings`.
+counts here and toward the burst alert (not in `gateway.reaped`) when its lease
+ended it with nothing booked (a refund, a release, or a reap at snapshot
+sequence 0), and does not when the lease reaped it at a later snapshot,
+whatever that cost; that one is in `fastpath leased reap reconciled`, not in
+`snapshot_bookings`.
 
 What to do: find the gateway exit. The line names no customer on purpose, so
 start from the class of the released rows, an aggregate over the last hour by

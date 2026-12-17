@@ -463,6 +463,7 @@ def test_a_reap_that_lands_before_the_intent_answers_the_refund_and_asks_no_fron
     authorization = store.get_gateway_authorization(authorized["authorization_id"])
     assert authorization is not None
     now = dt.datetime.now(dt.UTC)
+    database.gateway_authorizations[authorization.id]["lease_id"] = "AbCdEfGhIjKlMnOpQrSt0_"
     database.reservations[authorization.credit_reservation_id]["expires_at"] = now - dt.timedelta(seconds=1)
     outbox = gateway.spanner_settle_outbox()
     reaped: list[str] = []
@@ -473,7 +474,7 @@ def test_a_reap_that_lands_before_the_intent_answers_the_refund_and_asks_no_fron
             return getattr(outbox, name)
 
         def enqueue(self, *args: Any, **kwargs: Any) -> Any:
-            leased = store.reap_expired_reservations_result(now=now, limit=10).leased
+            leased = [aid for aid, _hold in store.expired_leased_authorizations(now=now, limit=10)]
             reaped.extend(fastpath_settle.reconcile_reaped(
                 gateway._fastpath_front_door(_pilot()), store, aid, now=now, grace_seconds=300,
             ) for aid in leased)
@@ -524,12 +525,15 @@ def test_an_abandoned_leased_authorization_is_reaped_on_todays_schedule(door: _D
     leased_expiry = _expiry(database.reservations[leased_auth.credit_reservation_id])
     control_expiry = _expiry(database.reservations[control_auth.credit_reservation_id])
     assert abs(leased_expiry - control_expiry) < dt.timedelta(minutes=1)
+    database.gateway_authorizations[leased_auth.id]["lease_id"] = "AbCdEfGhIjKlMnOpQrSt0_"
     after = max(leased_expiry, control_expiry) + dt.timedelta(seconds=1)
     result = store.reap_expired_reservations_result(now=after, limit=10)
-    assert result.count == 1 and result.leased == (leased_auth.id,)
+    assert result.count == 1 and result.leased == 0
+    leased_ids = [aid for aid, _hold in store.expired_leased_authorizations(now=after, limit=10)]
+    assert leased_ids == [leased_auth.id]
     door.answers["/v1/disposition"] = {"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True}
     outcomes = fastpath_settle.reconcile_each(
-        gateway._fastpath_front_door(_pilot()), store, result.leased, now=after, grace_seconds=300,
+        gateway._fastpath_front_door(_pilot()), store, leased_ids, now=after, grace_seconds=300,
     )
     assert outcomes == {leased_auth.id: fastpath_settle.RECONCILED_REFUND}
     for authorization_id in (leased_auth.id, control_auth.id):
@@ -553,9 +557,11 @@ def test_a_pending_intent_keeps_the_reaper_off_a_leased_authorization(door: _Doo
     assert authorization is not None and not authorization.settled
     now = dt.datetime.now(dt.UTC)
     database.reservations[authorization.credit_reservation_id]["expires_at"] = now - dt.timedelta(seconds=1)
+    database.gateway_authorizations[authorization.id]["lease_id"] = "AbCdEfGhIjKlMnOpQrSt0_"
     result = store.reap_expired_reservations_result(now=now, limit=10)
-    # Not even handed to the reconcile: the scan does not return it.
-    assert result.count == 0 and result.leased == () and result.not_eligible == 0
+    # Neither scan returns a guarded leased row.
+    assert result.count == 0 and result.leased == 0 and result.not_eligible == 0
+    assert store.expired_leased_authorizations(now=now, limit=10) == []
     still = store.get_gateway_authorization(authorization.id)
     assert still is not None and not still.settled
 

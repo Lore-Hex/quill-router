@@ -7605,6 +7605,18 @@ class SpannerStore(OperationalAnalyticsReads):
             ),
         )
 
+    def expired_leased_authorizations(
+        self,
+        *,
+        now: Any,
+        limit: int,
+    ) -> list[tuple[str, int]]:
+        from trusted_router.storage_gcp_authorize import (
+            expired_leased_authorizations as _expired_leased,
+        )
+
+        return _expired_leased(self._database, self._param_types, now=now, limit=limit)
+
     def typed_key_usage(
         self,
         key_hash: str,

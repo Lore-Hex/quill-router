@@ -574,12 +574,16 @@ retry of the same sequence, its usual answer to a 503, closes it.
 
 Python's reaper:
 
-- never books or decides a row with `fastpath_envelope`: its pass returns
-  such a row as `SettleOutcome.LEASED` before anything could be booked,
-  moves only its expiry up to the pass's own time, so a row the reconcile
-  does not reach is due at the next pass, behind every hold that expired
-  before this one, and hands it to the reconcile below;
-- reads `/v1/disposition` for every leased row, with or without
+- never books or decides a row with `fastpath_envelope`: its scan skips rows
+  whose `tr_gateway_authorization` has `lease_id` set (a primary-key lookup).
+  The `lease_id` backfill must have run before this ships; if a row with an
+  envelope and no `lease_id` is still reached, the reaper returns
+  `SettleOutcome.LEASED`, writes nothing, logs a warning naming the
+  reservation id, and counts it;
+- in a separate background pass (`reconcile_expired_leases`, one at a time per
+  process) queued after the drain route answers, scans up to 200 expired
+  unguarded leased rows earliest expiry first on `tr_reservation_by_expiry`
+  and reads `/v1/disposition` for each, with or without
   `started_at` (until #3329's step 4 it finalized one with no `started_at`
   `refunded` without asking, which a settle the lease had won then found
   closed):
@@ -601,12 +605,11 @@ Python's reaper:
   hold's longest life and its grace). A front door that does not
   answer, answers an error, or does not serve `/v1/disposition` reads as
   `pending`, never as `refunded`. Whatever it writes starts both rows'
-  retention, unless an intent of theirs is unfinished. A row that it records
-  refunded counts as the reaper's own refunds do, in its line and its alerts.
-  It reads the rows in a random order within a budget of its own,
-  and the reaper's transaction moves each leased row's expiry five minutes
-  on, so a row the reconcile does not reach is not first in the next scan,
-  and leased rows cannot fill the scan's limit ahead of other holds.
+  retention, unless an intent of theirs is unfinished. The pass runs for up to
+  240 s before stopping; rows not started stay first for the next pass, and a
+  row whose reconcile raises has its expiry pushed out by the grace on a best-effort
+  basis. A row it records refunded counts on the same released-hold counters
+  and burst alert as the reaper's own, and is not counted in `gateway.reaped`.
 
 A terminal that reaches the lease after it refunded or released the hold
 records a refund, since no other intent would, and a settle never records its

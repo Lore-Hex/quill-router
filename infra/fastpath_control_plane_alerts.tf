@@ -13,13 +13,13 @@
 #     control plane's transaction accepted, or the envelope's seal failed
 #     (services/fastpath_heartbeat.py). Gate P needs none.
 #   - settled_without_intent: the lease booked a settle for a leased row,
-#     stream or not, our own monitor's included, that the reaper found with
-#     no intent pending or dead to write its records
+#     stream or not, our own monitor's included, that the background leased
+#     pass found expired with no intent pending or dead to write its records
 #     (services/fastpath_settle.py, reconcile_reaped).
 #   - leased_reap_overdue: a leased row, stream or not, whose lease still
 #     gives no recordable disposition past the hold's end of life plus its
-#     2 hours 40 minutes allowance, repeated whenever a reaper pass reaches
-#     the row until it does (services/fastpath_settle.py).
+#     2 hours 40 minutes allowance, repeated whenever the background leased
+#     pass reaches the row until it does (services/fastpath_settle.py).
 #
 # What each means and what to do: docs/runbooks/fastpath-alerts.md.
 

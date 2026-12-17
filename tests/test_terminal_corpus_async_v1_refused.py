@@ -1989,7 +1989,7 @@ _PINNED_DEFERRED_STORAGE_FAULTS: dict[str, tuple[str, tuple[str, ...]]] = {
     ),
     "finish_ordinary_reaper_heartbeated_leased_skips_reap": (
         "settle_outbox_drain.drain_settle_outbox",
-        ("LEASED_STREAM", "without refunding", "charge 75"),
+        ("LEASED", "without refunding", "charge 75"),
     ),
     "finish_ordinary_reaper_outbox_guarded_after_stale_scan": (
         "settle_outbox_drain.drain_settle_outbox",

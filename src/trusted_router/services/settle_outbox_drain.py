@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-import dataclasses
 import datetime as dt
 import json
 import logging
-import random
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator
@@ -58,13 +57,11 @@ _RELEASED_EXPIRED_SYNTHETIC_METRIC = "gateway_hold_released_expired_synthetic_to
 # of a 504 that hides which rows were resolved. Rows not reached are reported
 # as ``deferred`` and stay leased until the lease lapses.
 _DRAIN_BUDGET_SECONDS = 240.0
-# After the row loop and the reaper's pass, each leased row the pass left is read
-# from its lease, until this long after the drain began on _monotonic: no row is
-# started and no Spanner call runs past it (a lease read has 1.5 s of its own).
-# The rest of the 300 s request is the job heartbeat's, a transaction of up to
-# 20 s. A row not reached is due at the next pass.
-_RECONCILE_BUDGET_SECONDS = 275.0
-_shuffle = random.shuffle
+# Leased rows are reconciled in their own pass outside the drain request,
+# stopping before the next five-minute tick begins.
+_LEASED_REAP_LIMIT = 200
+_LEASED_REAP_BUDGET_SECONDS = 240.0
+_leased_reap_lock = threading.Lock()
 # The claim lease must cover the whole budget (plus the claim pass itself) so a
 # row cannot lose its lease mid-run and be resolved by two workers at once.
 _DRAIN_LEASE_SECONDS = 300
@@ -182,103 +179,87 @@ def _recover_async(outbox: SpannerSettleOutbox, *, limit: int, deadline: float,
             logger.warning("async_recovery.protection_disabled due_count_at_least=%s", blocked)
 
 
-def _reconcile_leased(reap_result: ReapPassResult, *, deadline: float) -> dict[str, str]:
-    """The reaper pass's leased rows, each read from its lease and recorded
-    as the lease decided it, or left pending
-    (fastpath_settle.reconcile_reaped; docs/design/fast-admission-streams.md
-    section 6.4), and each one's outcome. Python never decides one, and never
-    refunds one of its own."""
-    leased = tuple(getattr(reap_result, "leased", ()) or ())
-    if not leased:
-        return {}
-    from trusted_router.config import get_settings
-    from trusted_router.routes.internal.gateway import _fastpath_front_door
-    from trusted_router.services import fastpath_settle
-    from trusted_router.storage import typed_billing_store
-
-    settings = get_settings()
-    store = typed_billing_store()
-    if store is None:
-        logger.warning("fastpath leased reap reconcile without a typed store count=%s", len(leased))
-        return {}
-    def every_intent_pending(_authorization_id: str) -> bool:
-        return True
-
-    has_intent: Callable[[str], bool]
+def reconcile_expired_leases(settings: Settings) -> None:
+    """Scan expired leased authorizations and reconcile them with their leases
+    in scan order, within _LEASED_REAP_BUDGET_SECONDS. At most one pass runs at
+    a time per process, and failures are logged and never raised."""
+    acquired = False
     try:
-        has_intent = spanner_settle_outbox().has_intent
-    except Exception:  # noqa: BLE001 - without the outbox no settled row pages: every one reads as pending
-        logger.warning("fastpath leased reap reconcile without the settle outbox count=%s", len(leased))
-        has_intent = every_intent_pending
+        acquired = _leased_reap_lock.acquire(blocking=False)
+        if not acquired:
+            logger.info("fastpath leased reap already running; skipping")
+            return
+        from trusted_router.storage import typed_billing_store
 
-    order = list(leased)
-    _shuffle(order)
-    outcomes = fastpath_settle.reconcile_each(
-        _fastpath_front_door(settings),
-        store,
-        order,
-        now=dt.datetime.now(dt.UTC),
-        grace_seconds=settings.heartbeat_grace_seconds,
-        has_intent=has_intent,
-        deadline=deadline,
-        clock=_monotonic,
-    )
-    counts = Counter(outcomes.values())
-    logger.info("fastpath leased reap reconciled %s", json.dumps(counts, sort_keys=True, separators=(",", ":")))
-    return outcomes
+        store = typed_billing_store()
+        scan = getattr(store, "expired_leased_authorizations", None)
+        if store is None or not callable(scan):
+            return
+        deadline = _monotonic() + _LEASED_REAP_BUDGET_SECONDS
+        now = dt.datetime.now(dt.UTC)
+        rows = cast(list[tuple[str, int]], scan(now=now, limit=_LEASED_REAP_LIMIT))
+        if not rows:
+            return
+        from trusted_router.routes.internal.gateway import _fastpath_front_door
+        from trusted_router.services import fastpath_settle
 
+        def every_intent_pending(_authorization_id: str) -> bool:
+            return True
 
-def _reap(*, reap_snapshot_booking_enabled: bool, started: float | None = None) -> ReapPassResult:
-    """One reaper pass, then its leased rows read from their leases. Any leased
-    row that its lease ended uncharged (whether or not a heartbeat reached the
-    row, including a zero reap) counts as the reaper counted it when it refunded
-    such a row itself, before it asked the lease: in the pass's line (with its
-    started marker added to started_markers so started_marker_share stays
-    accurate), its burst alert and the holds released at expiry, and no longer
-    among the leased rows. Any other leased row counts as before."""
-    reap_now = dt.datetime.now(dt.UTC)
-    rich_reaper = getattr(STORE, "reap_expired_reservations_result", None)
-    if not callable(rich_reaper):
-        reaped_count = cast(Any, STORE).reap_expired_reservations(
-            now=reap_now,
-            limit=200,
+        has_intent: Callable[[str], bool]
+        try:
+            has_intent = spanner_settle_outbox().has_intent
+        except Exception:  # noqa: BLE001 - without the outbox no settled row pages: every one reads as pending
+            logger.warning("fastpath leased reap reconcile without the settle outbox count=%s", len(rows))
+            has_intent = every_intent_pending
+
+        authorization_ids = [str(authorization_id) for authorization_id, _hold in rows]
+        holds = {str(authorization_id): int(hold) for authorization_id, hold in rows}
+        outcomes = fastpath_settle.reconcile_each(
+            _fastpath_front_door(settings),
+            store,
+            authorization_ids,
+            now=now,
+            grace_seconds=settings.heartbeat_grace_seconds,
+            has_intent=has_intent,
+            deadline=deadline,
+            clock=_monotonic,
         )
-        return ReapPassResult(count=int(reaped_count))
-    if started is None:
-        started = _monotonic()
-    reap_result = cast(
-        ReapPassResult,
-        rich_reaper(
-            now=reap_now,
-            limit=200,
-            snapshot_booking_enabled=reap_snapshot_booking_enabled,
-        ),
-    )
-    from trusted_router.services import fastpath_settle
-
-    outcomes = _reconcile_leased(reap_result, deadline=started + _RECONCILE_BUDGET_SECONDS)
-    refunds = {fastpath_settle.RECONCILED_REFUND, fastpath_settle.RECONCILED_REFUND_SYNTHETIC}
-    ended = [
-        row for row in reap_result.leased_rows
-        if outcomes.get(row.authorization_id) in refunds
-    ]
-    if not ended:
-        return reap_result
-    gone = {row.authorization_id for row in ended}
-    synthetic = sum(
-        outcomes[row.authorization_id] == fastpath_settle.RECONCILED_REFUND_SYNTHETIC for row in ended
-    )
-    return dataclasses.replace(
-        reap_result,
-        count=reap_result.count + len(ended),
-        refunded=reap_result.refunded + len(ended),
-        synthetic_refunded=reap_result.synthetic_refunded + synthetic,
-        released_hold_micro=reap_result.released_hold_micro + sum(row.released_hold_micro for row in ended),
-        started_markers=reap_result.started_markers + sum(row.started_marker for row in ended),
-        out_of_cohort=reap_result.out_of_cohort + sum(row.out_of_cohort for row in ended),
-        leased=tuple(aid for aid in reap_result.leased if aid not in gone),
-        leased_rows=tuple(row for row in reap_result.leased_rows if row.authorization_id not in gone),
-    )
+        counts: Counter[str] = Counter(outcomes.values())
+        refund_outcomes = {
+            fastpath_settle.RECONCILED_REFUND,
+            fastpath_settle.RECONCILED_REFUND_SYNTHETIC,
+        }
+        released_hold_micro = sum(
+            holds[authorization_id]
+            for authorization_id, outcome in outcomes.items()
+            if outcome in refund_outcomes
+        )
+        log_counts: dict[str, int] = dict(counts)
+        not_reached = sum(1 for authorization_id in authorization_ids if authorization_id not in outcomes)
+        if not_reached:
+            log_counts["not_reached"] = not_reached
+        log_counts["released_hold_micro"] = released_hold_micro
+        logger.info(
+            "fastpath leased reap reconciled %s",
+            json.dumps(log_counts, sort_keys=True, separators=(",", ":")),
+        )
+        synthetic_refunded = counts.get(fastpath_settle.RECONCILED_REFUND_SYNTHETIC, 0)
+        released = counts.get(fastpath_settle.RECONCILED_REFUND, 0) + synthetic_refunded
+        if released:
+            reap_summary = ReapPassResult(
+                count=released,
+                refunded=released,
+                synthetic_refunded=synthetic_refunded,
+                released_hold_micro=released_hold_micro,
+            )
+            _alert_reap_burst(reap_summary)
+            _record_released_at_expiry(reap_summary)
+    except Exception:  # noqa: BLE001 - background pass must never raise
+        logger.exception("fastpath leased reap pass failed")
+    finally:
+        if acquired:
+            _leased_reap_lock.release()
 
 
 def _count_released_holds(metric: str, count: int) -> None:
@@ -317,6 +298,29 @@ def _released_at_expiry(reap_result: ReapPassResult) -> dict[str, int]:
     }
 
 
+def _alert_reap_burst(reap_result: ReapPassResult) -> None:
+    """Send the reaper burst alert when the released or reaped count reaches the threshold."""
+    if reap_result.count >= _REAP_BURST_ALERT_THRESHOLD:
+        ops_alert(
+            "ALERT gateway reaper burst "
+            f"count={reap_result.count} "
+            f"released_hold_micro={reap_result.released_hold_micro} "
+            f"snapshot_bookings={reap_result.snapshot_bookings}",
+            fingerprint=["gateway", "reaped-burst"],
+            tags={"reaped_count": str(reap_result.count)},
+        )
+
+
+def _record_released_at_expiry(reap_result: ReapPassResult) -> None:
+    """Emit one counter line per hold released with nothing booked."""
+    try:
+        released_at_expiry = _released_at_expiry(reap_result)
+    except Exception:  # noqa: BLE001
+        released_at_expiry = {}
+    for metric, count in released_at_expiry.items():
+        _count_released_holds(metric, count)
+
+
 def drain_settle_outbox(
     limit: int,
     *,
@@ -330,7 +334,6 @@ def drain_settle_outbox(
     from trusted_router.config import get_settings
 
     surface = (settings or get_settings()).service_surface
-    started = _monotonic()
     outbox = spanner_settle_outbox()
     rows = outbox.claim(limit=limit, lease_seconds=_DRAIN_LEASE_SECONDS)
     deadline = _monotonic() + _DRAIN_BUDGET_SECONDS
@@ -396,10 +399,23 @@ def drain_settle_outbox(
     # still only has request logs. The durable health signals are request-log
     # tick latency plus the response's reaped/outcomes fields. See
     # docs/runbook.md#settle-outbox.
-    reap_result = _reap(
-        reap_snapshot_booking_enabled=reap_snapshot_booking_enabled,
-        started=started,
-    )
+    reap_now = dt.datetime.now(dt.UTC)
+    rich_reaper = getattr(STORE, "reap_expired_reservations_result", None)
+    if callable(rich_reaper):
+        reap_result = cast(
+            ReapPassResult,
+            rich_reaper(
+                now=reap_now,
+                limit=200,
+                snapshot_booking_enabled=reap_snapshot_booking_enabled,
+            ),
+        )
+    else:
+        reaped_count = cast(Any, STORE).reap_expired_reservations(
+            now=reap_now,
+            limit=200,
+        )
+        reap_result = ReapPassResult(count=int(reaped_count))
     logger.info(
         "gateway.reaped count=%s released_hold_micro=%s started_marker_share=%.6f "
         "snapshot_bookings=%s out_of_cohort_share=%.6f not_eligible=%s guarded=%s "
@@ -416,22 +432,9 @@ def drain_settle_outbox(
         reap_result.refunded,
         reap_result.orphans_closed,
     )
-    if reap_result.count >= _REAP_BURST_ALERT_THRESHOLD:
-        ops_alert(
-            "ALERT gateway reaper burst "
-            f"count={reap_result.count} "
-            f"released_hold_micro={reap_result.released_hold_micro} "
-            f"snapshot_bookings={reap_result.snapshot_bookings}",
-            fingerprint=["gateway", "reaped-burst"],
-            tags={"reaped_count": str(reap_result.count)},
-        )
+    _alert_reap_burst(reap_result)
     # Lines only: the drain's statements and what it books are unchanged.
-    try:
-        released_at_expiry = _released_at_expiry(reap_result)
-    except Exception:  # noqa: BLE001
-        released_at_expiry = {}
-    for metric, count in released_at_expiry.items():
-        _count_released_holds(metric, count)
+    _record_released_at_expiry(reap_result)
 
     if deferred:
         logger.warning(
@@ -997,7 +1000,23 @@ def housekeeping(outbox: SpannerSettleOutbox, *, reap_snapshot_booking_enabled: 
     # still only has request logs. The durable health signals are request-log
     # tick latency plus the response's reaped/outcomes fields. See
     # docs/runbook.md#settle-outbox.
-    reap_result = _reap(reap_snapshot_booking_enabled=reap_snapshot_booking_enabled)
+    reap_now = dt.datetime.now(dt.UTC)
+    rich_reaper = getattr(STORE, "reap_expired_reservations_result", None)
+    if callable(rich_reaper):
+        reap_result = cast(
+            ReapPassResult,
+            rich_reaper(
+                now=reap_now,
+                limit=200,
+                snapshot_booking_enabled=reap_snapshot_booking_enabled,
+            ),
+        )
+    else:
+        reaped_count = cast(Any, STORE).reap_expired_reservations(
+            now=reap_now,
+            limit=200,
+        )
+        reap_result = ReapPassResult(count=int(reaped_count))
     logger.info(
         "gateway.reaped count=%s released_hold_micro=%s started_marker_share=%.6f "
         "snapshot_bookings=%s out_of_cohort_share=%.6f not_eligible=%s guarded=%s "
@@ -1014,14 +1033,6 @@ def housekeeping(outbox: SpannerSettleOutbox, *, reap_snapshot_booking_enabled: 
         reap_result.refunded,
         reap_result.orphans_closed,
     )
-    if reap_result.count >= _REAP_BURST_ALERT_THRESHOLD:
-        ops_alert(
-            "ALERT gateway reaper burst "
-            f"count={reap_result.count} "
-            f"released_hold_micro={reap_result.released_hold_micro} "
-            f"snapshot_bookings={reap_result.snapshot_bookings}",
-            fingerprint=["gateway", "reaped-burst"],
-            tags={"reaped_count": str(reap_result.count)},
-        )
+    _alert_reap_burst(reap_result)
 
     return purged, reap_result.count

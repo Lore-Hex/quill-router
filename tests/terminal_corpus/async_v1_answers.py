@@ -3881,21 +3881,6 @@ def _verify_auth_res_transitions(
                             pre_r, post_r, frozenset({"expires_at"}),
                             context=(case_id, "reservation", commit.owner, commit.seq),
                         )
-                    elif commit.owner == "reap_finalize" and res_id in commit.reap_leased_res_ids:
-                        _assert_only_allowed_row_changes(
-                            pre_r, post_r, frozenset({"expires_at"}),
-                            context=(case_id, "reservation", commit.owner, commit.seq),
-                        )
-                        pre_exp = pre_r.get("expires_at")
-                        post_exp = post_r.get("expires_at")
-                        assert pre_exp is not None and post_exp is not None, (
-                            case_id, "reservation", commit.owner, commit.seq, "missing expires_at on leased renewal",
-                            pre_exp, post_exp,
-                        )
-                        assert storage_gcp_authorize._reap_datetime(post_exp) > storage_gcp_authorize._reap_datetime(pre_exp), (
-                            case_id, "reservation", commit.owner, commit.seq, "leased expires_at did not advance",
-                            pre_exp, post_exp,
-                        )
                     else:
                         _assert_only_allowed_row_changes(
                             pre_r, post_r, frozenset({"terminal_at"}),
@@ -4600,12 +4585,13 @@ _WORKER_ENTRY_POINTS: tuple[tuple[Any, str], ...] = (
     (settle_outbox_worker, "drain_pass"),
     (settle_outbox_drain, "drain_settle_outbox"),
     (settle_outbox_drain, "housekeeping"),
-    (settle_outbox_drain, "_reconcile_leased"),
+    (settle_outbox_drain, "reconcile_expired_leases"),
     (storage_gcp_authorize, "reap_expired_reservations_result"),
     (storage_gcp_authorize, "reap_expired_reservations"),
     (fastpath_settle, "reconcile_each"),
     (fastpath_settle, "reconcile_reaped"),
     (internal_gateway, "drain_settle_outbox"),
+    (internal_gateway, "reconcile_expired_leases"),
 )
 
 
@@ -5253,7 +5239,6 @@ class _CommitCapture:
     leased_starts_retention: bool = False
     leased_zero_reap: bool = False
     leased_zero_reap_has_gen: bool = False
-    reap_leased_res_ids: frozenset[str] = frozenset()
 
 
 def _matches_target_identity(
@@ -5640,7 +5625,6 @@ class _ObservedCommit:
     leased_starts_retention: bool = False
     leased_zero_reap: bool = False
     leased_zero_reap_has_gen: bool = False
-    reap_leased_res_ids: frozenset[str] = frozenset()
 
 
 @contextmanager
@@ -7644,18 +7628,6 @@ def _observe_money_bookings(
                     leased_starts_retention = lc.leased_starts_retention
                     leased_zero_reap = lc.leased_zero_reap
                     leased_zero_reap_has_gen = lc.leased_zero_reap_has_gen
-            reap_leased_res_ids: set[str] = set()
-            if resolved_owner == "reap_finalize" and not transitions:
-                for rid in res_fs:
-                    pre_r = pre["reservations"].get(rid)
-                    post_r = post["reservations"].get(rid)
-                    if pre_r is None or post_r is None or pre_r.get("settled") is True or post_r.get("settled") is True:
-                        continue
-                    r_aid = pre_r.get("authorization_id")
-                    a_row = pre["gateway_authorizations"].get(r_aid) or existing_auths.get(r_aid)
-                    raw_p = a_row.get("payload") if a_row is not None else None
-                    if type(raw_p) is str and json.loads(raw_p).get("fastpath_envelope") is not None:
-                        reap_leased_res_ids.add(rid)
             return _CommitCapture(
                 independent=is_independent,
                 owner=resolved_owner,
@@ -7693,7 +7665,6 @@ def _observe_money_bookings(
                 leased_starts_retention=leased_starts_retention,
                 leased_zero_reap=leased_zero_reap,
                 leased_zero_reap_has_gen=leased_zero_reap_has_gen,
-                reap_leased_res_ids=frozenset(reap_leased_res_ids),
             )
 
         def _on_commit(event: FakeCommit) -> None:
@@ -8031,7 +8002,6 @@ def _observe_money_bookings(
                             leased_starts_retention=cap.leased_starts_retention,
                             leased_zero_reap=cap.leased_zero_reap,
                             leased_zero_reap_has_gen=cap.leased_zero_reap_has_gen,
-                            reap_leased_res_ids=cap.reap_leased_res_ids,
                         ))
             if booking_error is not None:
                 raise booking_error
@@ -11436,6 +11406,7 @@ def _record_other_storage_fault(fault_id: str, ctx: _FaultContext) -> dict[str, 
             drain_results.append(
                 settle_outbox_drain.drain_settle_outbox(10, reap_snapshot_booking_enabled=True, settings=stg),
             )
+            settle_outbox_drain.reconcile_expired_leases(stg)
 
         reap_fault_ctx: Any = (
             _fail_txn_execute_sql(db, _is_release_credit_update, "credit release update unavailable")
@@ -11485,6 +11456,7 @@ def _record_other_storage_fault(fault_id: str, ctx: _FaultContext) -> dict[str, 
                 _patch_attr(tr_config, "get_settings", lambda: stg),
             ):
                 prior_drain = settle_outbox_drain.drain_settle_outbox(10, reap_snapshot_booking_enabled=True, settings=stg)
+                settle_outbox_drain.reconcile_expired_leases(stg)
             assert prior_drain["claimed"] == 0 and prior_drain["reaped"] == 1, prior_drain
             assert next(iter(db.generation_records.values()))["terminal_at"] == reap_now
             rec = ctx.record(raw, rt, stg, store, db, synchronous=True, now=async_v1.NOW + 62)
@@ -11516,7 +11488,7 @@ def _record_other_storage_fault(fault_id: str, ctx: _FaultContext) -> dict[str, 
             ):
                 rec = ctx.record(raw, rt, stg, store, db, synchronous=True, now=async_v1.NOW + 61)
             assert trace.inserted_after_lookup == 1 and len(reap_results) == 1
-            assert reap_results[0].count == 0 and reap_results[0].leased == (async_v1.AUTH_ID,), reap_results[0]
+            assert reap_results[0].count == 0 and reap_results[0].leased == 1, reap_results[0]
             return rec
         parsed = handler.parse(raw)
         assert rt.signer is not None

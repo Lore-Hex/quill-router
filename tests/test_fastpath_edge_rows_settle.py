@@ -903,14 +903,26 @@ def _expect_reap(case: dict[str, Any], steps: dict[str, dict[str, Any]]) -> None
     before, after = steps["drain_before_expiry"], steps["drain_after_expiry"]
     assert before["status"] == 200 and before["body"]["reaped"] == 0, before
     assert before["authorization"]["changed"] == {} and before["reservation"] == {}, before
-    assert after["status"] == 200 and after["body"]["reaped"] == 1, after
-    # The reaper asks the lease, which released the hold, and records that.
+    assert after["status"] == 200 and after["body"]["reaped"] == 0, after
+    # The background leased pass asks the lease, which released the hold, and records that.
     assert after["door"] == [["/v1/disposition", {"Envelope": case["admitted"]["envelope"]}]], after
     assert after["authorization"]["changed"]["finalization_outcome"] == "refunded", after
     assert after["reservation"]["settled"] is True, after
     _disposed(steps["disposition_reaped"], "already_finalized")
     assert _data(steps["settle_after_reap"])["already_settled"] is True
     assert steps["settle_after_reap"]["door"] == []
+    _replayed(case, steps["replay_after_reap"])
+
+
+def _expect_reap_without_lease_id(case: dict[str, Any], steps: dict[str, dict[str, Any]]) -> None:
+    """A pre-backfill leased row without lease_id is left untouched by both passes."""
+    for name in ("drain_before_expiry", "drain_after_expiry"):
+        step = steps[name]
+        assert step["status"] == 200 and step["body"]["reaped"] == 0, step
+        assert step["door"] == [], step
+        assert step["authorization"]["changed"] == {} and step["reservation"] == {}, step
+    _disposed(steps["disposition_reaped"], "intent_durable")
+    _terminal(case, steps["settle_after_reap"], path="/v1/settle", outcome="settled")
     _replayed(case, steps["replay_after_reap"])
 
 
@@ -974,7 +986,11 @@ def test_go_rows_are_the_rows_python_writes(case: dict[str, Any]) -> None:
 @pytest.mark.parametrize("scenario", tuple(SCENARIOS))
 @pytest.mark.parametrize("case", _answers(), ids=_ids)
 def test_python_settles_go_rows_as_its_own(case: dict[str, Any], scenario: str) -> None:
-    EXPECT[scenario](case, compare(case, scenario))
+    steps = compare(case, scenario)
+    if scenario == "reap":
+        _expect_reap_without_lease_id(case, steps)
+    else:
+        EXPECT[scenario](case, steps)
 
 
 @pytest.mark.parametrize("case_name", LEASE_ID_PARITY_CASES)
@@ -1083,9 +1099,10 @@ def test_a_row_go_wrote_wrong_fails_the_comparison(
 ) -> None:
     """Positive control: one field Go writes, wrong, and Python decides
     differently, which the comparison reports at that behaviour."""
-    compare(_case(CONTROL_CASE), scenario, ignore=ignore)
+    lease_id = POPULATED_LEASE_ID if scenario == "reap" else None
+    compare(_case(CONTROL_CASE), scenario, ignore=ignore, lease_id=lease_id)
     with pytest.raises(AssertionError, match=r"Go-shaped rows diverge at " + diverges_at.replace(".", r"\.")):
-        compare(_case(CONTROL_CASE), scenario, corrupt=corrupt, ignore=ignore)
+        compare(_case(CONTROL_CASE), scenario, corrupt=corrupt, ignore=ignore, lease_id=lease_id)
 
 
 

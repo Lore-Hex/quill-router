@@ -927,7 +927,7 @@
       ]
     },
     "storage_gcp_authorize:constants:1": {
-      "fingerprint": "386c8470c74001fe937862f1e4932c94a22826a757a586be6469e0dbb277f439",
+      "fingerprint": "98a103de31e0fca2bbfe69bd40580217edd46db1487d01e024d7c40554a153b8",
       "scenarios": [
         {
           "bindings": {},
@@ -939,7 +939,19 @@
       ]
     },
     "storage_gcp_authorize:constants:2": {
-      "fingerprint": "5e0c489b62181e4c4ba95927c7d4c0d125895ef70ad7b515af587a3bd95c3728",
+      "fingerprint": "d10b2a607c0abc26e0701cdb03fc9189e95baf25270b8dbcd39c3170b8c64afb",
+      "scenarios": [
+        {
+          "bindings": {},
+          "types": {
+            "limit": "INT64",
+            "now": "TIMESTAMP"
+          }
+        }
+      ]
+    },
+    "storage_gcp_authorize:constants:3": {
+      "fingerprint": "fc5f1c19ece56cbbb3a9a2139318487a2ceacfdbad682877629198b1a77bdfae",
       "scenarios": [
         {
           "bindings": {},
@@ -3985,18 +3997,6 @@
         }
       ]
     },
-    "storage_gcp_authorize:renew_leased_reservation_expiry:1": {
-      "fingerprint": "d2485bf19dea6a12e476eb4a32ea91653db3ff9d4b7eea3350bf353e57371559",
-      "scenarios": [
-        {
-          "bindings": {},
-          "types": {
-            "renewed_expires_at": "TIMESTAMP",
-            "rid": "STRING"
-          }
-        }
-      ]
-    },
     "storage_gcp_counter_dml:reserve_credit_with_pause:1": {
       "fingerprint": "b34bddd532fb04138962049f4e4b4b1802bcdc81321076f0bd758451aafd6142",
       "scenarios": [
@@ -5291,14 +5291,13 @@
     "storage_gcp_authorize:authorize_atomic.txn": "dfc082a7d9c136bf792bcd4e857744e93aac9d385199d930fee87cc09e415d25",
     "storage_gcp_authorize:typed_finalize_atomic.speculative_batch": "1b8803d8c43dd8699f32d77df1322ad36429a38cf4ca93a1f17ca1aa95fccd51",
     "storage_gcp_authorize:key_window_limit_decision": "c3a6a446d41d22101d05f45a45017f26d4e033b012295550785b6dc5e92d332b",
-    "storage_gcp_authorize:reap_expired_reservations_result": "1bfee121c14bc264daac2f39d062d9e86613f2a1b2c74cb94d937ac7e3212f56",
+    "storage_gcp_authorize:reap_expired_reservations_result": "7336142c57b8b905d0b2beceed829b2bde93f79516e93675d021ed6f7987e34b",
     "storage_gcp_authorize:typed_finalize_atomic.txn": "4ecb8ebe206493a666daae59527a441f6601d525ae05bb0be7aed81e91028b1e",
     "storage_gcp_authorize:key_lifetime_cap_precheck": "4e9ee17c7e9363a1fc3a9d614f15148ad6fb20ff04d272785809beef92ab0b4c",
     "storage_gcp_authorize:credit_exhaustion_precheck": "2b74957c929a595d7177fa13c738d8758ef91c89e40d2c1dfd3a307857ef739b",
-    "storage_gcp_authorize:_finalize_reaped_reservation_atomic.txn": "056eb9c6af4c5e71e927e38daf6e105342867cfca318e689ad4b74b93de285ac",
+    "storage_gcp_authorize:_finalize_reaped_reservation_atomic.txn": "96d8b0f3199ac4b6e0abc6282dfbd8f9a776ed3d2a27460089f103f6df512217",
     "storage_gcp_authorize:settle_atomic.txn": "28dfef7573354b7fd4d5372cbbb25de7380245418ff4ee21f31d8a1a67d4147a",
     "storage_gcp_authorize:_outbox_table_available": "40f44f259524be5dc275f8a3400fc40fc5b8fe850c0482362de0382296e3f910",
-    "storage_gcp_authorize:renew_leased_reservation_expiry": "d2485bf19dea6a12e476eb4a32ea91653db3ff9d4b7eea3350bf353e57371559",
     "storage_gcp_batch_dml:execute_batch_dml": "cf69cc8e1a62f4028bd2370e9d3d22e5f6f28856795ef05514f1f8dbc5130169",
     "storage_gcp_counter_dml:reserve_credit": "918d7a73492b0dbee6d859c244f96ba9a90b4c25f049dcd90d4cad292794fbb9",
     "storage_gcp_counter_dml:debit_workspace_credit": "ecb5f2a550bafecf029f91f3e60e39d118419f887c326c7e88221195eb1a4a0d",
@@ -5431,7 +5430,8 @@
     "fastpath_enabler:_entities": "eabe79b5070d172ccb827d7dd175367cdf0674b4c8c20dd6d0e2fc6f9656f3f7",
     "fastpath_enabler:write_enable.tx": "dfda1b596529a3777460234fe7f023e57c4be4149853f2f989fd950c7584dac0",
     "storage_gcp_counter_dml:key_limit_any_shard_exists": "ababcecd96f7c70c001098060fffbe290f8ea89ded6b5968121f027e310d133c",
-    "storage_gcp_key_limit_mirror:_limits_may_not_appear": "d2bbe61232c3ed11c05d35ae33f513b4efdb56484b590a831f7e380872bf4952"
+    "storage_gcp_key_limit_mirror:_limits_may_not_appear": "d2bbe61232c3ed11c05d35ae33f513b4efdb56484b590a831f7e380872bf4952",
+    "storage_gcp_authorize:expired_leased_authorizations": "3f366ed664dc43b29fdb9a058dc48b2c4f45cd180de0923406d01ac217ee0075"
   },
   "non_google_sql": {
     "analytics_sink:_post_rows:1": {

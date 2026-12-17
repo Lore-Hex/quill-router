@@ -166,7 +166,8 @@ def _run_writer(env: _Env, writer: str, *, first: bool) -> Any:
         if first:
             env.db.reservations[rid]["expires_at"] = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=1)
             drained = settle_outbox_drain.drain_settle_outbox(10)
-            assert drained["reaped"] == 1
+            assert drained["reaped"] == 0
+            settle_outbox_drain.reconcile_expired_leases(env.cfg)
             assert env.db.gateway_authorizations[aid]["terminal_at"] is not None
             assert env.db.reservations[rid]["terminal_at"] is not None
             return drained
@@ -269,6 +270,7 @@ def _execute_order(
     claims = _install_reservation_claim_counter(monkeypatch)
     env = _setup_env(monkeypatch)
     env.db.now = FIXED_NOW
+    env.db.gateway_authorizations[env.auth.id]["lease_id"] = "AbCdEfGhIjKlMnOpQrSt0_"
     env.db.typed[KEY_LIMIT_TABLE][(env.key.hash, 0)] = {
         "key_hash": env.key.hash, "shard": 0, "usage": 0, "byok_usage": 0, "reserved": 0,
         "day_usage": 0, "week_usage": 0, "month_usage": 0,
@@ -580,9 +582,11 @@ def test_heartbeat_committed_forward_failed_reaps_as_zero(
     expected_gid = generation_id_for_authorization(aid)
 
     if writer == "reaper":
+        database.gateway_authorizations[aid]["lease_id"] = "AbCdEfGhIjKlMnOpQrSt0_"
         _expire(database, open_auth)
         drained = settle_outbox_drain.drain_settle_outbox(10)
-        assert drained["reaped"] == 1
+        assert drained["reaped"] == 0
+        settle_outbox_drain.reconcile_expired_leases(settings)
         assert database.gateway_authorizations[aid]["terminal_at"] is not None
         assert database.reservations[open_auth.credit_reservation_id]["terminal_at"] is not None
     elif writer == "settle":
@@ -636,6 +640,7 @@ def test_heartbeat_committed_forward_failed_reaps_earlier_snapshot(
         fleet.seen.clear()
         store, database, key, authorized = _authorize_leased_stream(fleet, settings=settings)
         aid = authorized["authorization_id"]
+        database.gateway_authorizations[aid]["lease_id"] = "AbCdEfGhIjKlMnOpQrSt0_"
         endpoint_1 = authorized["endpoint_id"]
 
         fleet.answers["/v1/heartbeat"] = HB_ACCEPT
@@ -685,6 +690,7 @@ def test_heartbeat_committed_forward_failed_reaps_earlier_snapshot(
         if path == "reaper":
             _expire(database, after_ep)
             settle_outbox_drain.drain_settle_outbox(10)
+            settle_outbox_drain.reconcile_expired_leases(settings)
         elif path == "late_settle":
             gateway._settle_gateway_authorization(_settle_body(authorized, success=True), success=True, settings=settings)
         elif path == "late_refund":
@@ -1065,11 +1071,13 @@ def test_contradictory_reap_answer_rejected_by_client_leaves_row_open(
         aid = authorized["authorization_id"]
         auth = store.get_gateway_authorization(aid)
         assert auth is not None
+        database.gateway_authorizations[aid]["lease_id"] = "AbCdEfGhIjKlMnOpQrSt0_"
         _expire(database, auth)
         credit_before, key_before = _credit(database), _key_usage_snapshot(database, key.hash)
         fleet.answers["/v1/disposition"] = (200, answer)
         drained = settle_outbox_drain.drain_settle_outbox(10)
         assert drained["reaped"] == 0
+        settle_outbox_drain.reconcile_expired_leases(_pilot())
         assert_open_unbooked(store, database, key, aid, credit_before, key_before)
         assert any(
             "fastpath leased reap disposition unanswered" in r.getMessage()

@@ -2399,7 +2399,7 @@ REPLAY_STORAGE_FAULTS: tuple[ReplayStorageFault, ...] = (
     ReplayStorageFault(
         "finish_ordinary_reaper_heartbeated_leased_skips_reap",
         "settle_outbox_drain.drain_settle_outbox",
-        "Overlap-authorized leased streamed Stage D authorization with a heartbeat: ordinary reaper during lookup miss returns LEASED_STREAM without refunding, and the synchronous request completes at charge 75 via the front door.",
+        "Overlap-authorized leased streamed Stage D authorization with a heartbeat: ordinary reaper during lookup miss returns LEASED without refunding, and the synchronous request completes at charge 75 via the front door.",
     ),
     ReplayStorageFault(
         "finish_ordinary_reaper_outbox_guarded_after_stale_scan",

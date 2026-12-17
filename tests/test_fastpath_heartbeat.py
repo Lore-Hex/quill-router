@@ -830,7 +830,7 @@ def test_the_reaper_never_books_a_leased_stream() -> None:
         db, _ParamTypes, now=datetime.now(UTC) + timedelta(seconds=301), snapshot_booking_enabled=True,
     )
 
-    assert result.count == 0 and result.leased == (AUTH_ID,)
+    assert result.count == 0 and result.leased == 1
     assert result.snapshot_bookings == 0
     assert not db.reservations["reservation"]["settled"]
     assert not db.reservations["reservation"].get("actual_micro")
