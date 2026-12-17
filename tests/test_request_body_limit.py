@@ -253,9 +253,10 @@ def test_outer_wrapper_closes_unread_unknown_length_post_response() -> None:
 def test_total_body_read_deadline_rejects_a_drip_before_route_response(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def scenario() -> list[Message]:
+    async def scenario() -> tuple[list[Message], list[float]]:
         skip_waits(monkeypatch)
         sent: list[Message] = []
+        sent_at: list[float] = []
 
         async def receive() -> Message:
             await asyncio.sleep(0.05)
@@ -263,6 +264,7 @@ def test_total_body_read_deadline_rejects_a_drip_before_route_response(
 
         async def send(message: Message) -> None:
             sent.append(message)
+            sent_at.append(asyncio.get_running_loop().time())
 
         async def app(_scope: Scope, app_receive: Receive, app_send: Send) -> None:
             await app_receive()
@@ -283,9 +285,10 @@ def test_total_body_read_deadline_rejects_a_drip_before_route_response(
             receive,
             send,
         )
-        return sent
+        return sent, sent_at
 
-    messages = asyncio.run(scenario())
+    messages, sent_at = asyncio.run(scenario())
+    assert sent_at[0] == pytest.approx(0.01)
     assert _status(messages) == 408
     assert _response_header(messages, b"connection") == b"close"
     assert _json_body(messages)["error"]["message"] == "Request body timed out"
@@ -337,7 +340,7 @@ def test_upload_deadline_is_total_across_reads_from_the_first(
     # Each chunk arrives well within the budget (30 ms of 100 ms), but
     # together they do not. The clock starts at the first read and never
     # restarts for a later one.
-    async def scenario() -> tuple[list[Message], list[bytes]]:
+    async def scenario() -> tuple[list[Message], list[bytes], float]:
         skip_waits(monkeypatch)
         sent: list[Message] = []
         pending = [b"a", b"b", b"c", b"d", b"e", b"f", b"g", b"h"]
@@ -366,9 +369,10 @@ def test_upload_deadline_is_total_across_reads_from_the_first(
             read_timeout_seconds=0.1,
         )
         await middleware(_scope([(b"transfer-encoding", b"chunked")]), receive, send)
-        return sent, pending
+        return sent, pending, asyncio.get_running_loop().time()
 
-    messages, pending = asyncio.run(scenario())
+    messages, pending, ended = asyncio.run(scenario())
+    assert ended == pytest.approx(0.1)
     assert _status(messages) == 408
     assert _response_header(messages, b"connection") == b"close"
     assert _json_body(messages)["error"]["message"] == "Request body timed out"
@@ -1286,14 +1290,15 @@ def test_discard_does_not_wait_for_a_sender_that_stopped(
             raise
         raise AssertionError("unreachable")
 
-    async def scenario() -> list[Message]:
+    async def scenario() -> tuple[list[Message], float]:
         skip_waits(monkeypatch)
         _middleware, sent = await _discard(receive, discard_idle_seconds=0.01, max_discard_seconds=1000)
-        return sent
+        return sent, asyncio.get_running_loop().time()
 
-    sent = asyncio.run(scenario())
+    sent, ended = asyncio.run(scenario())
 
     assert cancelled == 1
+    assert ended == pytest.approx(0.01)
     _assert_refused_and_closed(sent)
 
 
@@ -1308,15 +1313,15 @@ def test_discard_has_a_total_deadline_for_a_sender_that_trickles(
         await asyncio.sleep(0.015)
         return {"type": "http.request", "body": b"x", "more_body": True}
 
-    async def scenario() -> list[Message]:
+    async def scenario() -> tuple[list[Message], float]:
         skip_waits(monkeypatch)
         _middleware, sent = await _discard(receive, discard_idle_seconds=1000, max_discard_seconds=0.05)
-        return sent
+        return sent, asyncio.get_running_loop().time()
 
-    sent = asyncio.run(scenario())
+    sent, ended = asyncio.run(scenario())
 
     assert reads == 4
-
+    assert ended == pytest.approx(0.05)
     _assert_refused_and_closed(sent)
 
 
