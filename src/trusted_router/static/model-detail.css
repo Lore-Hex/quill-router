@@ -618,10 +618,6 @@
   background: var(--md-bar);
 }
 
-.md-provider-cheapest .md-bar > span {
-  background: var(--md-bar-top);
-}
-
 .md-total {
   width: 52px;
   color: var(--md-secondary);
