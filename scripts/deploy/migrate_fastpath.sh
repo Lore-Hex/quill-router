@@ -28,7 +28,7 @@
 # Each statement is its own schema update, as in the other migrations: the
 # conformance extractor (tests/conformance/spanner_schema_source.py) reads
 # one statement per dispatch. So on a database that has none of them each
-# index is added to a table made by an earlier update: twenty-two updates,
+# index is added to a table made by an earlier update: twenty-seven updates,
 # each waited on, and seven of them index builds, which add schema versions
 # Spanner keeps and throttles on, and whose version changes can abort a
 # transaction in flight, which its client retries. On a database whose
@@ -59,7 +59,7 @@ SCHEMA_PRESENCE=""
 if [ "${TR_BATCH_SCHEMA_CHECKS:-}" = true ]; then
   SCHEMA_PRESENCE="$(python3 "$(dirname "${BASH_SOURCE[0]}")/schema_presence.py" \
     "$DATABASE" "$INSTANCE" "${GCP_PROJECT_ID:-}" tr_lease tr_lease_donor tr_lease_hold tr_lease_handoff tr_lease_winners \
-  tr_lease_drain tr_lease_record tr_lease_staged tr_fastpath_workspace tr_fastpath_member \
+  tr_lease_drain tr_lease_record tr_lease_staged tr_lease_quarantine tr_fastpath_workspace tr_fastpath_member \
     tr_fastpath_edge_decide tr_fastpath_workspace_hold tr_fastpath_kill)" || SCHEMA_PRESENCE=""
 fi
 

@@ -1,6 +1,7 @@
 package schema
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -240,9 +241,11 @@ func TestReservationIndexesAreProductions(t *testing.T) {
 
 // TestGatewayAuthorizationIndexesAreProductions holds fastpath.sql's index of
 // the leased rows by lease and settled, its index of the zero reaps and its
-// index of the marked rows to the indexes production makes (scripts/deploy/migrate_spend_lease.sh), up to
-// whitespace: the auditor's retirement check seeks the first, and a seek of
-// an index the emulator has and production lacks would pass every test.
+// index of the marked rows to the indexes production makes
+// (scripts/deploy/migrate_spend_lease.sh), up to whitespace: the auditor's
+// retirement check seeks the first, and a seek of an index the emulator has
+// and production lacks would pass every test. The script waits until each
+// can be read, made in this run or an earlier one.
 func TestGatewayAuthorizationIndexesAreProductions(t *testing.T) {
 	script := deployScript(t, "migrate_spend_lease.sh")
 	for _, index := range []string{"tr_gateway_authorization_by_lease", "tr_gateway_authorization_by_zero_reap",
@@ -254,6 +257,9 @@ func TestGatewayAuthorizationIndexesAreProductions(t *testing.T) {
 		want := words(string(made[0][1]))
 		if got := ourStatement(t, "CREATE NULL_FILTERED INDEX "+index+" "); got != want {
 			t.Errorf("fastpath.sql's %s:\n%s\nproduction's:\n%s", index, got, want)
+		}
+		if wait := []byte("\nfi\nwait_index_read_write " + index + "\n"); bytes.Count(script, wait) != 1 {
+			t.Errorf("the script does not wait once for %s, after making it or finding it", index)
 		}
 	}
 }

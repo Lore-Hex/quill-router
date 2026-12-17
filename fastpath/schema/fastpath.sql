@@ -407,10 +407,10 @@ CREATE TABLE tr_lease_drain (
 -- Where a settle came from, its route and wire, the drain or the edge, and
 -- when its full record was published: from when the front door began to when
 -- Pub/Sub acknowledged it, which bounds the archive files a repair reads
--- (docs/design/fast-admission-terminals.md, section 4.3). NULL on a row
--- appended without a full record, a reap's among them. No index stores them:
--- a row's few readers take them from the row. Added to the table after it
--- was first applied, as are the staged record's origins below.
+-- (docs/design/fast-admission-terminals.md, section 4.3). A settle's alone,
+-- and NULL on one appended without a full record. No index stores them: a
+-- row's few readers take them from the row. Added to the table after it was
+-- first applied, as are the staged record's origins below.
 ALTER TABLE tr_lease_drain ADD COLUMN origin STRING(32);
 ALTER TABLE tr_lease_drain ADD COLUMN publish_began TIMESTAMP;
 ALTER TABLE tr_lease_drain ADD COLUMN publish_acked TIMESTAMP;
@@ -463,8 +463,9 @@ CREATE INDEX tr_lease_staged_by_lease ON tr_lease_staged (workspace_id, lease_id
 -- was one. searched_to is the last archive file the repair worker has read,
 -- so it resumes after it. Not a child of the lease, so it does not expire
 -- with it, and no policy deletes a row: the transaction that settles the
--- authorization from here does, or a person. Empty while all is well, so it
--- is read whole.
+-- authorization from here does, or a person. Empty while all is well, and
+-- as large as what went wrong otherwise, so it is read a page at a time, by
+-- key.
 CREATE TABLE tr_lease_quarantine (
   authorization_id STRING(64) NOT NULL,
   workspace_id STRING(64) NOT NULL,

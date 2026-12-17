@@ -118,7 +118,7 @@ Decisions 6, 7, 8, 10 and 12 keep what exists.
   before any heartbeat or terminal, has no winner and no record: it reads as
   released only from its closed lease's row, which becomes eligible for
   deletion seven days after the lease retires
-  (`fastpath/schema/fastpath.sql:261`), is gone typically within about 72
+  (`fastpath/schema/fastpath.sql:269`), is gone typically within about 72
   hours more, and reads as pending after.
 - **An envelope names no key**, so which rows a key sealed is known only by
   when they were admitted.
@@ -282,7 +282,7 @@ The other Go paths that act on a lease's retirement, or say a workspace or
 node is done, need no change:
 
 - No Go path deletes a lease's row. Its table's deletion policy makes it
-  eligible seven days after `retire_at` (`fastpath/schema/fastpath.sql:261`),
+  eligible seven days after `retire_at` (`fastpath/schema/fastpath.sql:269`),
   so it follows the retirement.
 - The stager refuses a record for a retired lease
   (`fastpath/internal/store/records.go:98`), and its sweep drops a retired or
@@ -617,8 +617,8 @@ winner whose record is not staged ten minutes after its pack was committed, a
 time step 8 adds to the pack, which has none today; until then it waits, and
 the pack's other winners are written. The record topic, the stager's
 subscription and the archive's subscription keep messages 31 days, Pub/Sub's
-most, set in Terraform in step 6 (7 days today), and the archive keeps every
-record it has written. Two pages watch the two subscriptions that keep a
+most (`infra/fastpath.tf`), and the archive keeps every record it has
+written. Two pages watch the two subscriptions that keep a
 record until it is safe: when the oldest unacknowledged message on the
 stager's or the archive's subscription is older than one hour, and a louder
 one at seven days. Each names its runbook step. A confirmed settle's
