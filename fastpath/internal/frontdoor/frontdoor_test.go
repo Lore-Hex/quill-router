@@ -14,6 +14,7 @@ import (
 
 	"cloud.google.com/go/spanner"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/ring"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/settlelog"
@@ -23,6 +24,11 @@ import (
 var key = bytes.Repeat([]byte{7}, MinKeySize)
 
 var start = time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
+
+func endsWithinAMinute(t *testing.T) {
+	guard := time.AfterFunc(time.Minute, func() { panic(t.Name() + " is not over after a minute") })
+	t.Cleanup(func() { guard.Stop() })
+}
 
 var errInjected = errors.New("a failure the test injected")
 
@@ -124,9 +130,11 @@ type fakeStore struct {
 	// holdDisp holds each disposition read until its context ends.
 	holdDisp   bool
 	failRevoke int
-	// With a gate, a revocation tells revoking and waits for its context
-	// to end, then a while more, and tells revoked. onRevoke runs in each.
-	gate              chan struct{}
+	// With a gate, a revocation tells revoking, waits for its context to
+	// end, closes canceled, waits for the gate, and tells revoked.
+	// onRevoke runs in each.
+	gate, canceled    chan struct{}
+	cancelOnce        sync.Once
 	revoking, revoked chan string
 	onRevoke          func()
 }
@@ -147,7 +155,10 @@ func (f *fakeStore) Revoke(ctx context.Context, ref store.LeaseRef) (bool, time.
 	if f.gate != nil {
 		f.revoking <- ref.LeaseID
 		<-ctx.Done()
-		time.Sleep(100 * time.Millisecond)
+		if f.canceled != nil {
+			f.cancelOnce.Do(func() { close(f.canceled) })
+		}
+		<-f.gate
 		defer func() { f.revoked <- ref.LeaseID }()
 	}
 	if f.onRevoke != nil {
@@ -494,16 +505,19 @@ func TestASettlesFullRecordIsPublishedFirst(t *testing.T) {
 
 	// A publish that outlives its request publishes what the request
 	// stated, though the caller then reuses its buffer.
-	f = newDoor(t, 1)
-	f.records.holding = true
-	reused := settle(sealed)
-	wctx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
-	got := f.door.Settle(wctx, reused)
-	cancel()
-	copy(reused.Full, "xxxxxxxxxxxxxxxxx")
-	if got.Status != Failed || len(f.records.published) != 1 || string(f.records.published[0]) != `{"full":"record"}` {
-		t.Fatalf("a publish past its wait: %+v, published %q", got, f.records.published)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		f := newDoor(t, 1)
+		f.records.holding = true
+		reused := settle(sealed)
+		wctx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+		began := time.Now()
+		got := f.door.Settle(wctx, reused)
+		cancel()
+		copy(reused.Full, "xxxxxxxxxxxxxxxxx")
+		if got.Status != Failed || time.Since(began) != 20*time.Millisecond || len(f.records.published) != 1 || string(f.records.published[0]) != `{"full":"record"}` {
+			t.Fatalf("a publish past its wait: %+v after %v, published %q", got, time.Since(began), f.records.published)
+		}
+	})
 
 	for _, bad := range []SettleOf{{Envelope: "v1.x.y", Charge: 1, Full: s.Full, Money: s.Money},
 		{Envelope: sealed, Charge: -1, Full: s.Full, Money: s.Money}, {Envelope: sealed, Charge: 1, Money: s.Money},

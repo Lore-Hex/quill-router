@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -14,6 +13,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/owner"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
@@ -229,56 +229,56 @@ func (f *localFixture) held(t *testing.T) int64 {
 }
 
 // admit authorizes until a lease the shard's top-up asked for admits it.
+// Callers run inside a synctest bubble.
 func (f *localFixture) admit(t *testing.T, req OwnerAuthorize) (OwnerAdmitted, Envelope) {
 	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
-		got := f.local.Authorize(req)
-		switch got.Status {
-		case Busy:
-			continue
-		case Admitted:
-			e, err := Open(key, got.Envelope)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return got, e
-		}
+	got := f.local.Authorize(req)
+	if got.Status == Busy {
+		synctest.Wait()
+		got = f.local.Authorize(req)
+	}
+	if got.Status != Admitted {
 		t.Fatalf("an authorize: %+v", got)
 	}
-	t.Fatal("no lease came to admit the request")
-	return OwnerAdmitted{}, Envelope{}
+	e, err := Open(key, got.Envelope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got, e
 }
 
 // TestTheOwnerSealsWhatItAdmits: an authorize is held under a lease of its
 // shard, and the envelope names the owner, the lease, the hold and its end
 // of life; one the owner cannot take is Invalid.
 func TestTheOwnerSealsWhatItAdmits(t *testing.T) {
-	f := newLocal(t)
-	got, e := f.admit(t, OwnerAuthorize{Workspace: "ws-1", Shard: 2, Estimate: 40, Stream: true, Boot: []byte("boot")})
-	if lease, err := store.LeaseOfAuthorization(e.Auth); err != nil || lease != e.Lease {
-		t.Fatalf("the authorization %q of lease %q: %v", e.Auth, e.Lease, err)
-	}
-	want := Envelope{Auth: e.Auth, Workspace: "ws-1", Lease: e.Lease, Owner: "node-a", Estimate: 40, Stream: true,
-		EndOfLife: start.Add(time.Hour)}
-	if e != want || !got.EndOfLife.Equal(want.EndOfLife) {
-		t.Fatalf("the envelope %+v, want %+v; answered %v", e, want, got.EndOfLife)
-	}
-	if l, ok := f.owner.Lease(e.Lease); !ok || l.Books().Held != 40 {
-		t.Fatalf("the hold under its lease: %v", ok)
-	}
-	if g, ok := f.grants.granted(e.Lease); !ok || g.Workspace != "ws-1" || g.WorkspaceShard != 2 || g.Region != "us-central1" {
-		t.Fatalf("the lease's grant: %+v %v", g, ok)
-	}
-	_, other := f.admit(t, OwnerAuthorize{Workspace: "ws-1", Shard: 0, Estimate: 40, Boot: []byte("boot")})
-	if g, ok := f.grants.granted(other.Lease); other.Lease == e.Lease || !ok || g.WorkspaceShard != 0 {
-		t.Fatalf("shard 0's lease %s, granted %+v; shard 2's %s", other.Lease, g, e.Lease)
-	}
-	for _, bad := range []OwnerAuthorize{{Workspace: "ws-1", Estimate: -1, Boot: []byte("boot")},
-		{Workspace: "ws-1", Estimate: 1}} {
-		if got := f.local.Authorize(bad); got.Status != Invalid {
-			t.Fatalf("%+v: %+v", bad, got)
+	bubble.Test(t, func(t *testing.T) {
+		f := newLocal(t)
+		got, e := f.admit(t, OwnerAuthorize{Workspace: "ws-1", Shard: 2, Estimate: 40, Stream: true, Boot: []byte("boot")})
+		if lease, err := store.LeaseOfAuthorization(e.Auth); err != nil || lease != e.Lease {
+			t.Fatalf("the authorization %q of lease %q: %v", e.Auth, e.Lease, err)
 		}
-	}
+		want := Envelope{Auth: e.Auth, Workspace: "ws-1", Lease: e.Lease, Owner: "node-a", Estimate: 40, Stream: true,
+			EndOfLife: start.Add(time.Hour)}
+		if e != want || !got.EndOfLife.Equal(want.EndOfLife) {
+			t.Fatalf("the envelope %+v, want %+v; answered %v", e, want, got.EndOfLife)
+		}
+		if l, ok := f.owner.Lease(e.Lease); !ok || l.Books().Held != 40 {
+			t.Fatalf("the hold under its lease: %v", ok)
+		}
+		if g, ok := f.grants.granted(e.Lease); !ok || g.Workspace != "ws-1" || g.WorkspaceShard != 2 || g.Region != "us-central1" {
+			t.Fatalf("the lease's grant: %+v %v", g, ok)
+		}
+		_, other := f.admit(t, OwnerAuthorize{Workspace: "ws-1", Shard: 0, Estimate: 40, Boot: []byte("boot")})
+		if g, ok := f.grants.granted(other.Lease); other.Lease == e.Lease || !ok || g.WorkspaceShard != 0 {
+			t.Fatalf("shard 0's lease %s, granted %+v; shard 2's %s", other.Lease, g, e.Lease)
+		}
+		for _, bad := range []OwnerAuthorize{{Workspace: "ws-1", Estimate: -1, Boot: []byte("boot")},
+			{Workspace: "ws-1", Estimate: 1}} {
+			if got := f.local.Authorize(bad); got.Status != Invalid {
+				t.Fatalf("%+v: %+v", bad, got)
+			}
+		}
+	})
 }
 
 // TestAStreamsCeilingReachesItsOwner: an authorize's ceiling reaches the
@@ -290,51 +290,51 @@ func TestTheOwnerSealsWhatItAdmits(t *testing.T) {
 func TestAStreamsCeilingReachesItsOwner(t *testing.T) {
 	for _, network := range []bool{true, false} {
 		t.Run(fmt.Sprint("network=", network), func(t *testing.T) {
-			ctx := context.Background()
-			f := newLocal(t)
-			var owners Owners = Direct{"node-a": f.local}
-			address := "node-a"
-			if network {
-				srv := httptest.NewServer(Handler(nil, f.local))
-				t.Cleanup(srv.Close)
-				owners, address = HTTPOwners{Client: &http.Client{Timeout: 5 * time.Second}, Scheme: "http"},
-					srv.Listener.Addr().String()
-			}
-			authorize := func(req OwnerAuthorize) OwnerAdmitted {
-				t.Helper()
-				for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+			bubble.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				f := newLocal(t)
+				var owners Owners = Direct{"node-a": f.local}
+				address := "node-a"
+				if network {
+					mesh := &meshTransport{handlers: map[string]http.Handler{address: Handler(nil, f.local)}}
+					owners = HTTPOwners{Client: &http.Client{Transport: mesh}, Scheme: "http"}
+				}
+				authorize := func(req OwnerAuthorize) OwnerAdmitted {
+					t.Helper()
 					got, err := owners.Authorize(ctx, address, req)
 					if err != nil {
 						t.Fatal(err)
 					}
-					if got.Status != Busy {
-						return got
+					if got.Status == Busy {
+						synctest.Wait()
+						if got, err = owners.Authorize(ctx, address, req); err != nil {
+							t.Fatal(err)
+						}
+					}
+					return got
+				}
+				got := authorize(OwnerAuthorize{Workspace: "ws-1", Estimate: 40, Stream: true, Boot: []byte("boot"),
+					Ceiling: 90})
+				if got.Status != Admitted {
+					t.Fatalf("a stream with a ceiling above its hold: %+v", got)
+				}
+				e, err := Open(key, got.Envelope)
+				if err != nil || e.Estimate != 40 || !e.Stream {
+					t.Fatalf("the envelope %+v: %v", e, err)
+				}
+				if l, ok := f.owner.Lease(e.Lease); !ok || l.Books().Held != 40 {
+					t.Fatalf("the hold under its lease: %v", ok)
+				}
+				for _, bad := range []OwnerAuthorize{
+					{Workspace: "ws-1", Estimate: 40, Stream: true, Boot: []byte("boot"), Ceiling: 39},
+					{Workspace: "ws-1", Estimate: 40, Boot: []byte("boot"), Ceiling: 90},
+					{Workspace: "ws-1", Estimate: 40, Stream: true, Boot: []byte("boot"), Ceiling: -1},
+				} {
+					if got := authorize(bad); got.Status != Invalid {
+						t.Fatalf("%+v: %+v", bad, got)
 					}
 				}
-				t.Fatal("no lease came to admit the request")
-				return OwnerAdmitted{}
-			}
-			got := authorize(OwnerAuthorize{Workspace: "ws-1", Estimate: 40, Stream: true, Boot: []byte("boot"),
-				Ceiling: 90})
-			if got.Status != Admitted {
-				t.Fatalf("a stream with a ceiling above its hold: %+v", got)
-			}
-			e, err := Open(key, got.Envelope)
-			if err != nil || e.Estimate != 40 || !e.Stream {
-				t.Fatalf("the envelope %+v: %v", e, err)
-			}
-			if l, ok := f.owner.Lease(e.Lease); !ok || l.Books().Held != 40 {
-				t.Fatalf("the hold under its lease: %v", ok)
-			}
-			for _, bad := range []OwnerAuthorize{
-				{Workspace: "ws-1", Estimate: 40, Stream: true, Boot: []byte("boot"), Ceiling: 39},
-				{Workspace: "ws-1", Estimate: 40, Boot: []byte("boot"), Ceiling: 90},
-				{Workspace: "ws-1", Estimate: 40, Stream: true, Boot: []byte("boot"), Ceiling: -1},
-			} {
-				if got := authorize(bad); got.Status != Invalid {
-					t.Fatalf("%+v: %+v", bad, got)
-				}
-			}
+			})
 		})
 	}
 }
@@ -359,159 +359,180 @@ func hash(s string) []byte { return digestOf([]byte(s)) }
 // terminal and every later one; a hold the lease never had is Invalid; past
 // the cutoff the answer is PastCutoff.
 func TestTheOwnersAnswersToATerminal(t *testing.T) {
-	f := newLocal(t)
-	ctx := context.Background()
-	_, e := f.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 40, Boot: []byte("boot")})
-	settled := OwnerTerminal{Lease: e.Lease, Auth: e.Auth, Kind: record.Settle, Charge: 30, Digest: hash("full")}
-	if got := f.local.Terminal(ctx, settled); got != (OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 30}) {
-		t.Fatalf("a settle: %+v", got)
-	}
-	refund := OwnerTerminal{Lease: e.Lease, Auth: e.Auth, Kind: record.Refund}
-	if got := f.local.Terminal(ctx, refund); got != (OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 30}) {
-		t.Fatalf("a refund after the settle: %+v", got)
-	}
-	never, err := store.NewAuthorizationID(e.Lease)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := f.local.Terminal(ctx, OwnerTerminal{Lease: e.Lease, Auth: never, Kind: record.Refund}); got.Status != Invalid {
-		t.Fatalf("a hold the lease never had: %+v", got)
-	}
-	if got := f.local.Terminal(ctx, OwnerTerminal{Lease: e.Lease, Auth: e.Auth, Kind: record.Reap}); got.Status != Invalid {
-		t.Fatalf("a reap from a front door: %+v", got)
-	}
-	_, open := f.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 40, Boot: []byte("boot")})
-	for name, bad := range map[string]OwnerTerminal{
-		"a short digest":    {Lease: open.Lease, Auth: open.Auth, Kind: record.Settle, Charge: 1, Digest: []byte("short")},
-		"a negative charge": {Lease: open.Lease, Auth: open.Auth, Kind: record.Settle, Charge: -1, Digest: hash("full")},
-	} {
-		if got := f.local.Terminal(ctx, bad); got.Status != Invalid {
-			t.Fatalf("%s: %+v", name, got)
+	bubble.Test(t, func(t *testing.T) {
+		f := newLocal(t)
+		ctx := context.Background()
+		_, e := f.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 40, Boot: []byte("boot")})
+		settled := OwnerTerminal{Lease: e.Lease, Auth: e.Auth, Kind: record.Settle, Charge: 30, Digest: hash("full")}
+		if got := f.local.Terminal(ctx, settled); got != (OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 30}) {
+			t.Fatalf("a settle: %+v", got)
 		}
-	}
-	_, other := f.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 40, Boot: []byte("boot")})
-	f.clock.advance(59 * time.Second)
-	if got := f.local.Terminal(ctx, OwnerTerminal{Lease: other.Lease, Auth: other.Auth, Kind: record.Refund}); got.Status != PastCutoff {
-		t.Fatalf("a refund past the cutoff: %+v", got)
-	}
+		refund := OwnerTerminal{Lease: e.Lease, Auth: e.Auth, Kind: record.Refund}
+		if got := f.local.Terminal(ctx, refund); got != (OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 30}) {
+			t.Fatalf("a refund after the settle: %+v", got)
+		}
+		never, err := store.NewAuthorizationID(e.Lease)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := f.local.Terminal(ctx, OwnerTerminal{Lease: e.Lease, Auth: never, Kind: record.Refund}); got.Status != Invalid {
+			t.Fatalf("a hold the lease never had: %+v", got)
+		}
+		if got := f.local.Terminal(ctx, OwnerTerminal{Lease: e.Lease, Auth: e.Auth, Kind: record.Reap}); got.Status != Invalid {
+			t.Fatalf("a reap from a front door: %+v", got)
+		}
+		_, open := f.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 40, Boot: []byte("boot")})
+		for name, bad := range map[string]OwnerTerminal{
+			"a short digest":    {Lease: open.Lease, Auth: open.Auth, Kind: record.Settle, Charge: 1, Digest: []byte("short")},
+			"a negative charge": {Lease: open.Lease, Auth: open.Auth, Kind: record.Settle, Charge: -1, Digest: hash("full")},
+		} {
+			if got := f.local.Terminal(ctx, bad); got.Status != Invalid {
+				t.Fatalf("%s: %+v", name, got)
+			}
+		}
+		_, other := f.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 40, Boot: []byte("boot")})
+		f.clock.advance(59 * time.Second)
+		if got := f.local.Terminal(ctx, OwnerTerminal{Lease: other.Lease, Auth: other.Auth, Kind: record.Refund}); got.Status != PastCutoff {
+			t.Fatalf("a refund past the cutoff: %+v", got)
+		}
+	})
 }
 
 // TestAWinnerAcknowledgedPastTheCutoffIsRecorded: a terminal whose record
 // the log acknowledges after the owner's cutoff is Recorded, and the
 // lease's order decides it (§4.5).
 func TestAWinnerAcknowledgedPastTheCutoffIsRecorded(t *testing.T) {
-	f := newLocal(t)
-	ctx := context.Background()
-	_, e := f.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 40, Boot: []byte("boot")})
-	n := f.log.published(e.Lease)
-	f.log.mu.Lock()
-	f.log.hold = make(chan struct{})
-	f.log.mu.Unlock()
-	answer := make(chan OwnerTerminalAnswer, 1)
-	go func() {
-		answer <- f.local.Terminal(ctx, OwnerTerminal{Lease: e.Lease, Auth: e.Auth, Kind: record.Refund})
-	}()
-	for f.log.published(e.Lease) == n {
-		time.Sleep(time.Millisecond)
-	}
-	f.clock.advance(59 * time.Second)
-	close(f.log.hold)
-	if got := <-answer; got.Status != Recorded {
-		t.Fatalf("a refund acknowledged past the cutoff: %+v", got)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		f := newLocal(t)
+		ctx := context.Background()
+		_, e := f.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 40, Boot: []byte("boot")})
+		n := f.log.published(e.Lease)
+		hold := make(chan struct{})
+		openHold := sync.OnceFunc(func() { close(hold) })
+		defer openHold()
+		f.log.mu.Lock()
+		f.log.hold = hold
+		f.log.mu.Unlock()
+		answer := make(chan OwnerTerminalAnswer, 1)
+		go func() {
+			answer <- f.local.Terminal(ctx, OwnerTerminal{Lease: e.Lease, Auth: e.Auth, Kind: record.Refund})
+		}()
+		synctest.Wait()
+		if f.log.published(e.Lease) == n {
+			t.Fatal("refund record was not published")
+		}
+		f.clock.advance(59 * time.Second)
+		openHold()
+		synctest.Wait()
+		select {
+		case got := <-answer:
+			if got.Status != Recorded {
+				t.Fatalf("a refund acknowledged past the cutoff: %+v", got)
+			}
+		default:
+			t.Fatal("the refund did not return after acknowledgement")
+		}
+	})
 }
 
 // TestTheOwnersAnswersToAHeartbeat: today's heartbeat answers (§4.5), and
 // Retry past the cutoff.
 func TestTheOwnersAnswersToAHeartbeat(t *testing.T) {
-	f := newLocal(t)
-	ctx := context.Background()
-	_, e := f.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 40, Stream: true, Boot: []byte("boot")})
-	first := OwnerHeartbeat{Lease: e.Lease, Auth: e.Auth, GatewaySeq: 2, Hash: hash("h2"), Usage: 5, Running: 10,
-		Basis: []byte("terms")}
-	got := f.local.Heartbeat(ctx, first)
-	if got.Status != Accepted || !got.Deadline.Equal(start.Add(30*time.Second)) {
-		t.Fatalf("a first heartbeat: %+v", got)
-	}
-	for _, c := range []struct {
-		name string
-		hb   OwnerHeartbeat
-		want Status
-	}{
-		{"an earlier sequence", OwnerHeartbeat{Lease: e.Lease, Auth: e.Auth, GatewaySeq: 1, Hash: hash("h1"), Usage: 5,
-			Running: 10, Echoed: got.Deadline}, Stale},
-		{"a running charge past the hold", OwnerHeartbeat{Lease: e.Lease, Auth: e.Auth, GatewaySeq: 3, Hash: hash("h3"),
-			Usage: 5, Running: 41, Echoed: got.Deadline}, Rejected},
-	} {
-		if got := f.local.Heartbeat(ctx, c.hb); got.Status != c.want {
-			t.Fatalf("%s: %+v, want %s", c.name, got, c.want)
+	bubble.Test(t, func(t *testing.T) {
+		f := newLocal(t)
+		ctx := context.Background()
+		_, e := f.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 40, Stream: true, Boot: []byte("boot")})
+		first := OwnerHeartbeat{Lease: e.Lease, Auth: e.Auth, GatewaySeq: 2, Hash: hash("h2"), Usage: 5, Running: 10,
+			Basis: []byte("terms")}
+		got := f.local.Heartbeat(ctx, first)
+		if got.Status != Accepted || !got.Deadline.Equal(start.Add(30*time.Second)) {
+			t.Fatalf("a first heartbeat: %+v", got)
 		}
-	}
-	_, plain := f.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 40, Boot: []byte("boot")})
-	if got := f.local.Heartbeat(ctx, OwnerHeartbeat{Lease: plain.Lease, Auth: plain.Auth, GatewaySeq: 1, Hash: hash("p"),
-		Basis: []byte("terms")}); got.Status != Rejected {
-		t.Fatalf("a heartbeat of a request that does not stream: %+v", got)
-	}
-	if got := f.local.Terminal(ctx, OwnerTerminal{Lease: e.Lease, Auth: e.Auth, Kind: record.Refund}); got.Status != Won {
-		t.Fatalf("the stream's refund: %+v", got)
-	}
-	if got := f.local.Heartbeat(ctx, OwnerHeartbeat{Lease: e.Lease, Auth: e.Auth, GatewaySeq: 4, Hash: hash("h4"), Usage: 6,
-		Running: 11, Echoed: start.Add(30 * time.Second)}); got.Status != Decided {
-		t.Fatalf("a heartbeat after the refund: %+v", got)
-	}
-	_, s := f.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 40, Stream: true, Boot: []byte("boot")})
-	f.clock.advance(59 * time.Second)
-	if got := f.local.Heartbeat(ctx, OwnerHeartbeat{Lease: s.Lease, Auth: s.Auth, GatewaySeq: 1, Hash: hash("s1"),
-		Basis: []byte("terms")}); got.Status != Retry {
-		t.Fatalf("a heartbeat past the cutoff: %+v", got)
-	}
+		for _, c := range []struct {
+			name string
+			hb   OwnerHeartbeat
+			want Status
+		}{
+			{"an earlier sequence", OwnerHeartbeat{Lease: e.Lease, Auth: e.Auth, GatewaySeq: 1, Hash: hash("h1"), Usage: 5,
+				Running: 10, Echoed: got.Deadline}, Stale},
+			{"a running charge past the hold", OwnerHeartbeat{Lease: e.Lease, Auth: e.Auth, GatewaySeq: 3, Hash: hash("h3"),
+				Usage: 5, Running: 41, Echoed: got.Deadline}, Rejected},
+		} {
+			if got := f.local.Heartbeat(ctx, c.hb); got.Status != c.want {
+				t.Fatalf("%s: %+v, want %s", c.name, got, c.want)
+			}
+		}
+		_, plain := f.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 40, Boot: []byte("boot")})
+		if got := f.local.Heartbeat(ctx, OwnerHeartbeat{Lease: plain.Lease, Auth: plain.Auth, GatewaySeq: 1, Hash: hash("p"),
+			Basis: []byte("terms")}); got.Status != Rejected {
+			t.Fatalf("a heartbeat of a request that does not stream: %+v", got)
+		}
+		if got := f.local.Terminal(ctx, OwnerTerminal{Lease: e.Lease, Auth: e.Auth, Kind: record.Refund}); got.Status != Won {
+			t.Fatalf("the stream's refund: %+v", got)
+		}
+		if got := f.local.Heartbeat(ctx, OwnerHeartbeat{Lease: e.Lease, Auth: e.Auth, GatewaySeq: 4, Hash: hash("h4"), Usage: 6,
+			Running: 11, Echoed: start.Add(30 * time.Second)}); got.Status != Decided {
+			t.Fatalf("a heartbeat after the refund: %+v", got)
+		}
+		_, s := f.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 40, Stream: true, Boot: []byte("boot")})
+		f.clock.advance(59 * time.Second)
+		if got := f.local.Heartbeat(ctx, OwnerHeartbeat{Lease: s.Lease, Auth: s.Auth, GatewaySeq: 1, Hash: hash("s1"),
+			Basis: []byte("terms")}); got.Status != Retry {
+			t.Fatalf("a heartbeat past the cutoff: %+v", got)
+		}
+	})
 }
 
 // TestDirectReachesItsOwners: an address with no owner in the process is
 // not reached, nor is any once the request has ended, nor one whose answer
 // takes longer than the request waits.
 func TestDirectReachesItsOwners(t *testing.T) {
-	f := newLocal(t)
-	d := Direct{"node-a": f.local}
-	f.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 1, Boot: []byte("boot")})
-	f.mu.Lock()
-	f.minting = make(chan struct{})
-	f.mu.Unlock()
-	wctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	began := time.Now()
-	_, err := d.Authorize(wctx, "node-a", OwnerAuthorize{Workspace: "ws-1", Estimate: 1, Boot: []byte("boot")})
-	cancel()
-	if !errors.Is(err, context.DeadlineExceeded) || time.Since(began) > 5*time.Second {
-		t.Fatalf("an admission held past the wait: %v after %v", err, time.Since(began))
-	}
-	close(f.minting)
-	// The admission the wait gave up on lands now: two holds of 1.
-	for deadline := time.Now().Add(5 * time.Second); f.held(t) != 2; time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
+	bubble.Test(t, func(t *testing.T) {
+		f := newLocal(t)
+		d := Direct{"node-a": f.local}
+		f.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 1, Boot: []byte("boot")})
+		minting := make(chan struct{})
+		openMint := sync.OnceFunc(func() { close(minting) })
+		defer openMint()
+		f.mu.Lock()
+		f.minting = minting
+		f.mu.Unlock()
+		wctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		began := time.Now()
+		_, err := d.Authorize(wctx, "node-a", OwnerAuthorize{Workspace: "ws-1", Estimate: 1, Boot: []byte("boot")})
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(began) != 20*time.Millisecond {
+			t.Fatalf("an admission held past the wait: %v after %v", err, time.Since(began))
+		}
+		openMint()
+		// The admission the wait gave up on lands now: two holds of 1.
+		synctest.Wait()
+		if f.held(t) != 2 {
 			t.Fatalf("the admission past the wait never landed: %d held", f.held(t))
 		}
-	}
-	if _, err := d.Terminal(context.Background(), "node-b", OwnerTerminal{}); !errors.Is(err, ErrUnreachable) {
-		t.Fatalf("another node: %v", err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, err := d.Heartbeat(ctx, "node-a", OwnerHeartbeat{}); !errors.Is(err, context.Canceled) {
-		t.Fatalf("an ended request: %v", err)
-	}
-	// An ended request starts nothing at the owner: no hold is admitted.
-	before := f.held(t)
-	if _, err := d.Authorize(ctx, "node-a", OwnerAuthorize{Workspace: "ws-1", Estimate: 7, Boot: []byte("boot")}); !errors.Is(err, context.Canceled) {
-		t.Fatalf("an ended authorize: %v", err)
-	}
-	time.Sleep(50 * time.Millisecond)
-	if after := f.held(t); after != before {
-		t.Fatalf("an ended authorize held %d, before %d", after, before)
-	}
-	if got, err := d.Terminal(context.Background(), "node-a", OwnerTerminal{Lease: "another", Kind: record.Refund}); err != nil ||
-		got.Status != PastCutoff {
-		t.Fatalf("node-a's owner: %+v %v", got, err)
-	}
+		if _, err := d.Terminal(context.Background(), "node-b", OwnerTerminal{}); !errors.Is(err, ErrUnreachable) {
+			t.Fatalf("another node: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := d.Heartbeat(ctx, "node-a", OwnerHeartbeat{}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("an ended request: %v", err)
+		}
+		// An ended request starts nothing at the owner: no hold is admitted.
+		before := f.held(t)
+		if _, err := d.Authorize(ctx, "node-a", OwnerAuthorize{Workspace: "ws-1", Estimate: 7, Boot: []byte("boot")}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("an ended authorize: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+		if after := f.held(t); after != before {
+			t.Fatalf("an ended authorize held %d, before %d", after, before)
+		}
+		if got, err := d.Terminal(context.Background(), "node-a", OwnerTerminal{Lease: "another", Kind: record.Refund}); err != nil ||
+			got.Status != PastCutoff {
+			t.Fatalf("node-a's owner: %+v %v", got, err)
+		}
+	})
 }
 
 // endingCtx is a context that has not ended when first asked and has ended
@@ -546,58 +567,63 @@ func (c *endingCtx) Done() <-chan struct{} { return c.done }
 // owner is its own copy, so a caller that reuses its buffers once Direct
 // returns changes nothing the owner reads.
 func TestDirectStartsNothingPastTheWait(t *testing.T) {
-	f := newLocal(t)
-	d := Direct{"node-a": f.local}
-	f.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 1, Boot: []byte("boot")})
-	before := f.held(t)
-	if _, err := d.Authorize(newEndingCtx(), "node-a", OwnerAuthorize{Workspace: "ws-1", Estimate: 7,
-		Boot: []byte("boot")}); err == nil {
-		t.Fatal("a call whose wait ran out answered")
-	}
-	time.Sleep(50 * time.Millisecond)
-	if after := f.held(t); after != before {
-		t.Fatalf("a call whose wait ran out held %d, before %d", after, before)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		f := newLocal(t)
+		d := Direct{"node-a": f.local}
+		f.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 1, Boot: []byte("boot")})
+		before := f.held(t)
+		if _, err := d.Authorize(newEndingCtx(), "node-a", OwnerAuthorize{Workspace: "ws-1", Estimate: 7,
+			Boot: []byte("boot")}); err == nil {
+			t.Fatal("a call whose wait ran out answered")
+		}
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+		if after := f.held(t); after != before {
+			t.Fatalf("a call whose wait ran out held %d, before %d", after, before)
+		}
 
-	f.mu.Lock()
-	f.minting = make(chan struct{})
-	mint := len(f.minted)
-	f.mu.Unlock()
-	boot := []byte("boot")
-	wctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
-	_, err := d.Authorize(wctx, "node-a", OwnerAuthorize{Workspace: "ws-1", Estimate: 1, Boot: boot})
-	cancel()
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("an admission held past the wait: %v", err)
-	}
-	copy(boot, "BOOT")
-	close(f.minting)
-	// The hold the wait gave up on has the boot binding the call was given,
-	// which its refund's record carries.
-	var auth string
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		minting := make(chan struct{})
+		openMint := sync.OnceFunc(func() { close(minting) })
+		defer openMint()
 		f.mu.Lock()
+		f.minting = minting
+		mint := len(f.minted)
+		f.mu.Unlock()
+		boot := []byte("boot")
+		wctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+		began := time.Now()
+		_, err := d.Authorize(wctx, "node-a", OwnerAuthorize{Workspace: "ws-1", Estimate: 1, Boot: boot})
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(began) != 10*time.Millisecond {
+			t.Fatalf("an admission held past the wait: %v after %v", err, time.Since(began))
+		}
+		copy(boot, "BOOT")
+		openMint()
+		// The hold the wait gave up on has the boot binding the call was given,
+		// which its refund's record carries.
+		synctest.Wait()
+		f.mu.Lock()
+		var auth string
 		if len(f.minted) > mint {
 			auth = f.minted[mint]
 		}
 		f.mu.Unlock()
-		if lease, err := store.LeaseOfAuthorization(auth); err == nil {
-			if got := f.local.Terminal(context.Background(), OwnerTerminal{Lease: lease, Auth: auth,
-				Kind: record.Refund}); got.Status == Won {
-				f.log.mu.Lock()
-				records := f.log.records[lease]
-				last, err := record.Decode(records[len(records)-1])
-				f.log.mu.Unlock()
-				if err != nil || last.Kind != record.Refund || string(last.Boot) != "boot" {
-					t.Fatalf("the refund's record: %+v %v", last, err)
-				}
-				return
-			}
+		lease, err := store.LeaseOfAuthorization(auth)
+		if err != nil {
+			t.Fatalf("the hold the wait gave up on never landed: %v", err)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("the hold the wait gave up on never landed")
+		if got := f.local.Terminal(context.Background(), OwnerTerminal{Lease: lease, Auth: auth,
+			Kind: record.Refund}); got.Status != Won {
+			t.Fatalf("the hold the wait gave up on: %+v", got)
 		}
-	}
+		f.log.mu.Lock()
+		records := f.log.records[lease]
+		last, err := record.Decode(records[len(records)-1])
+		f.log.mu.Unlock()
+		if err != nil || last.Kind != record.Refund || string(last.Boot) != "boot" {
+			t.Fatalf("the refund's record: %+v %v", last, err)
+		}
+	})
 }
 
 // TestDirectCopiesWhatItHandsTheOwner: a heartbeat's hash, basis and counts and
@@ -605,7 +631,7 @@ func TestDirectStartsNothingPastTheWait(t *testing.T) {
 // owner reach the owner's records as the call stated them. The wait runs out on
 // synctest's clock.
 func TestDirectCopiesWhatItHandsTheOwner(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		f := newLocalWith(t, func(c *owner.Config) { c.RecordFullHeartbeat = true })
 		d := Direct{"node-a": f.local}
 		_, e := f.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 40, Stream: true, Boot: []byte("boot")})
@@ -675,34 +701,36 @@ func everyWorkspace(string) bool { return true }
 // stalled, here in minting its authorization, while the switch turned off
 // makes no hold: the owner asks the switch again as it makes the hold.
 func TestTheOwnersRouteChecksTheSwitch(t *testing.T) {
-	var enabled, offWhileMinting atomic.Bool
-	f := newLocalWith(t, func(cfg *owner.Config) {
-		cfg.Enabled = func(string) bool { return enabled.Load() }
-		mint := cfg.NewAuthorization
-		cfg.NewAuthorization = func(lease string) (string, error) {
-			if offWhileMinting.Load() {
-				enabled.Store(false)
+	bubble.Test(t, func(t *testing.T) {
+		var enabled, offWhileMinting atomic.Bool
+		f := newLocalWith(t, func(cfg *owner.Config) {
+			cfg.Enabled = func(string) bool { return enabled.Load() }
+			mint := cfg.NewAuthorization
+			cfg.NewAuthorization = func(lease string) (string, error) {
+				if offWhileMinting.Load() {
+					enabled.Store(false)
+				}
+				return mint(lease)
 			}
-			return mint(lease)
+		})
+		req := OwnerAuthorize{Workspace: "ws-1", Shard: 0, Estimate: 40, Boot: []byte("boot")}
+		if got := f.local.Authorize(req); got != (OwnerAdmitted{Status: Off}) {
+			t.Fatalf("a workspace not enabled: %+v", got)
+		}
+		if held := f.held(t); held != 0 || len(f.grants.all()) != 0 {
+			t.Fatalf("a refused authorize left %d held and %d grants", held, len(f.grants.all()))
+		}
+		enabled.Store(true)
+		f.admit(t, req)
+		if held := f.held(t); held != 40 {
+			t.Fatalf("an enabled workspace's authorize holds %d", held)
+		}
+		offWhileMinting.Store(true)
+		if got := f.local.Authorize(req); got != (OwnerAdmitted{Status: Off}) {
+			t.Fatalf("a request that stalled while the switch turned off: %+v", got)
+		}
+		if held := f.held(t); held != 40 {
+			t.Fatalf("a request refused as its hold was made left %d held, want the first's 40", held)
 		}
 	})
-	req := OwnerAuthorize{Workspace: "ws-1", Shard: 0, Estimate: 40, Boot: []byte("boot")}
-	if got := f.local.Authorize(req); got != (OwnerAdmitted{Status: Off}) {
-		t.Fatalf("a workspace not enabled: %+v", got)
-	}
-	if held := f.held(t); held != 0 || len(f.grants.all()) != 0 {
-		t.Fatalf("a refused authorize left %d held and %d grants", held, len(f.grants.all()))
-	}
-	enabled.Store(true)
-	f.admit(t, req)
-	if held := f.held(t); held != 40 {
-		t.Fatalf("an enabled workspace's authorize holds %d", held)
-	}
-	offWhileMinting.Store(true)
-	if got := f.local.Authorize(req); got != (OwnerAdmitted{Status: Off}) {
-		t.Fatalf("a request that stalled while the switch turned off: %+v", got)
-	}
-	if held := f.held(t); held != 40 {
-		t.Fatalf("a request refused as its hold was made left %d held, want the first's 40", held)
-	}
 }

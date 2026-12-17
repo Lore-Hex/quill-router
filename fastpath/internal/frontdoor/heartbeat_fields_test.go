@@ -20,6 +20,7 @@ import (
 
 	"cloud.google.com/go/spanner"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/owner"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
@@ -795,32 +796,34 @@ func TestAReapsAnswersHaveItsSnapshotOnlyWithTheSwitch(t *testing.T) {
 // owner reaped the request is answered with the counts and endpoint of the
 // heartbeat the reap charged at.
 func TestAReapsSnapshotComesFromItsHeartbeat(t *testing.T) {
-	ctx := context.Background()
-	lf := newLocalWith(t, func(c *owner.Config) {
-		c.RecordFullHeartbeat = true
-		c.Grace = 10 * time.Second
-		c.Records = fakeRecordTopic{}
-		c.Spanner = reapSpanner{c.Spanner}
+	bubble.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		lf := newLocalWith(t, func(c *owner.Config) {
+			c.RecordFullHeartbeat = true
+			c.Grace = 10 * time.Second
+			c.Records = fakeRecordTopic{}
+			c.Spanner = reapSpanner{c.Spanner}
+		})
+		_, env := lf.admit(t, OwnerAuthorize{Workspace: "ws-1", Shard: 0, Estimate: 100, Stream: true, Boot: []byte("boot")})
+		c := sampleCounts()
+		if hb := lf.local.Heartbeat(ctx, OwnerHeartbeat{Lease: env.Lease, Auth: env.Auth, GatewaySeq: 1,
+			Hash: digestOf([]byte("h1")), Usage: 7, Running: 31, Basis: []byte("terms"), Counts: &c, Endpoint: "ep-1"}); hb.Status != Accepted {
+			t.Fatalf("the heartbeat: %+v", hb)
+		}
+		lf.clock.advance(45 * time.Second)
+		if err := lf.owner.Reap(ctx); err != nil {
+			t.Fatal(err)
+		}
+		f := newDoor(t, 1)
+		f.door.cfg.AnswerReapSnapshot = true
+		f.door.cfg.Owners = Direct{"node-a": lf.local}
+		f.door.cfg.Members = fakeMembers{owners("node-a")}
+		got := f.door.Refund(ctx, RefundOf{Envelope: sealedAt(t, "node-a", env.Lease, env.Auth), Money: []byte("{}")})
+		want := TerminalAnswer{Status: Won, Kind: record.Reap, Charge: 31, SnapshotSeq: got.SnapshotSeq, Snapshot: sampleSnapshot(31)}
+		if got.SnapshotSeq == nil || *got.SnapshotSeq < 1 || !reflect.DeepEqual(got, want) {
+			t.Fatalf("the refund: %+v", got)
+		}
 	})
-	_, env := lf.admit(t, OwnerAuthorize{Workspace: "ws-1", Shard: 0, Estimate: 100, Stream: true, Boot: []byte("boot")})
-	c := sampleCounts()
-	if hb := lf.local.Heartbeat(ctx, OwnerHeartbeat{Lease: env.Lease, Auth: env.Auth, GatewaySeq: 1,
-		Hash: digestOf([]byte("h1")), Usage: 7, Running: 31, Basis: []byte("terms"), Counts: &c, Endpoint: "ep-1"}); hb.Status != Accepted {
-		t.Fatalf("the heartbeat: %+v", hb)
-	}
-	lf.clock.advance(45 * time.Second)
-	if err := lf.owner.Reap(ctx); err != nil {
-		t.Fatal(err)
-	}
-	f := newDoor(t, 1)
-	f.door.cfg.AnswerReapSnapshot = true
-	f.door.cfg.Owners = Direct{"node-a": lf.local}
-	f.door.cfg.Members = fakeMembers{owners("node-a")}
-	got := f.door.Refund(ctx, RefundOf{Envelope: sealedAt(t, "node-a", env.Lease, env.Auth), Money: []byte("{}")})
-	want := TerminalAnswer{Status: Won, Kind: record.Reap, Charge: 31, SnapshotSeq: got.SnapshotSeq, Snapshot: sampleSnapshot(31)}
-	if got.SnapshotSeq == nil || *got.SnapshotSeq < 1 || !reflect.DeepEqual(got, want) {
-		t.Fatalf("the refund: %+v", got)
-	}
 }
 
 // TestAHeartbeatsCountsReachItsOwnerByEveryHop: called in the same process, over
@@ -828,105 +831,103 @@ func TestAReapsSnapshotComesFromItsHeartbeat(t *testing.T) {
 func TestAHeartbeatsCountsReachItsOwnerByEveryHop(t *testing.T) {
 	for _, hop := range []string{"local", "direct_remote", "peer_relay"} {
 		t.Run(hop, func(t *testing.T) {
-			lf := newLocalWith(t, func(c *owner.Config) {
-				c.RecordFullHeartbeat = true
-			})
-			var ownersImpl Owners
-			var peersImpl Peers
-			var ownerAddr string
-			members := []string{"door-a"}
-			switch hop {
-			case "local":
-				ownerAddr = "node-a"
-				ownersImpl = Direct{ownerAddr: lf.local}
-				members = append(members, ownerAddr)
-			case "direct_remote":
-				ownerSrv := httptest.NewServer(Handler(nil, lf.local))
-				t.Cleanup(ownerSrv.Close)
-				ownerAddr = ownerSrv.Listener.Addr().String()
-				ownersImpl = HTTPOwners{Client: ownerSrv.Client(), Scheme: "http"}
-				members = append(members, ownerAddr)
-			case "peer_relay":
-				ownerSrv := httptest.NewServer(Handler(nil, lf.local))
-				t.Cleanup(ownerSrv.Close)
-				ownerAddr = ownerSrv.Listener.Addr().String()
-				peerDoor, err := New(Config{
+			bubble.Test(t, func(t *testing.T) {
+				lf := newLocalWith(t, func(c *owner.Config) {
+					c.RecordFullHeartbeat = true
+				})
+				mesh := &meshTransport{handlers: map[string]http.Handler{}}
+				client := &http.Client{Transport: mesh}
+				var ownersImpl Owners
+				var peersImpl Peers
+				ownerAddr := "node-a"
+				members := []string{"door-a"}
+				switch hop {
+				case "local":
+					ownersImpl = Direct{ownerAddr: lf.local}
+					members = append(members, ownerAddr)
+				case "direct_remote":
+					mesh.handlers[ownerAddr] = Handler(nil, lf.local)
+					ownersImpl = HTTPOwners{Client: client, Scheme: "http"}
+					members = append(members, ownerAddr)
+				case "peer_relay":
+					mesh.handlers[ownerAddr] = Handler(nil, lf.local)
+					peerDoor, err := New(Config{
+						Enabled:     everyWorkspace,
+						Owners:      HTTPOwners{Client: client, Scheme: "http"},
+						Store:       &fakeStore{ev: &events{}},
+						Records:     &fakeRecords{ev: &events{}},
+						Members:     fakeMembers{owners(ownerAddr)},
+						Key:         key,
+						Shards:      func(string) int64 { return 1 },
+						OwnerWait:   time.Second,
+						PublishWait: time.Second,
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					peerAddr := "peer-a"
+					mesh.handlers[peerAddr] = Handler(peerDoor, nil)
+					cutOff := &http.Client{Transport: &meshTransport{handlers: mesh.handlers, refuse: map[string]bool{ownerAddr: true}}}
+					ownersImpl = HTTPOwners{Client: cutOff, Scheme: "http"}
+					peersImpl = HTTPPeers{Client: client, Scheme: "http"}
+					members = append(members, ownerAddr, peerAddr)
+				}
+				door, err := New(Config{
 					Enabled:     everyWorkspace,
-					Owners:      HTTPOwners{Client: ownerSrv.Client(), Scheme: "http"},
+					Owners:      ownersImpl,
 					Store:       &fakeStore{ev: &events{}},
 					Records:     &fakeRecords{ev: &events{}},
-					Members:     fakeMembers{owners(ownerAddr)},
+					Members:     fakeMembers{owners(members...)},
 					Key:         key,
 					Shards:      func(string) int64 { return 1 },
 					OwnerWait:   time.Second,
 					PublishWait: time.Second,
+					Self:        "door-a",
+					Peers:       peersImpl,
+					PeerWait:    time.Second,
 				})
 				if err != nil {
 					t.Fatal(err)
 				}
-				peerSrv := httptest.NewServer(Handler(peerDoor, nil))
-				t.Cleanup(peerSrv.Close)
-				peerAddr := peerSrv.Listener.Addr().String()
-				ownersImpl = HTTPOwners{Client: &http.Client{Timeout: 2 * time.Second, Transport: refusing{ownerAddr}}, Scheme: "http"}
-				peersImpl = HTTPPeers{Client: peerSrv.Client(), Scheme: "http"}
-				members = append(members, ownerAddr, peerAddr)
-			}
-			door, err := New(Config{
-				Enabled:     everyWorkspace,
-				Owners:      ownersImpl,
-				Store:       &fakeStore{ev: &events{}},
-				Records:     &fakeRecords{ev: &events{}},
-				Members:     fakeMembers{owners(members...)},
-				Key:         key,
-				Shards:      func(string) int64 { return 1 },
-				OwnerWait:   time.Second,
-				PublishWait: time.Second,
-				Self:        "door-a",
-				Peers:       peersImpl,
-				PeerWait:    time.Second,
+				mesh.handlers["door-a"] = Handler(door, nil)
+
+				_, e := lf.admit(t, OwnerAuthorize{Workspace: "ws-1", Shard: 0, Estimate: 100, Stream: true, Boot: []byte("boot")})
+				sealed := sealedAt(t, ownerAddr, e.Lease, e.Auth)
+				body := jsonObj{
+					{"Envelope", mustJSON(t, sealed)},
+					{"GatewaySeq", "1"},
+					{"Hash", mustJSON(t, digestOf([]byte("h1")))},
+					{"Usage", "7"},
+					{"Running", "12"},
+					{"Basis", mustJSON(t, []byte("terms"))},
+					{"Counts", string(sampleCountsObj().bytes())},
+					{"Endpoint", `"\uD83D\uDE00"`},
+				}.bytes()
+				resp, err := client.Post("http://door-a/v1/heartbeat", "application/json", bytes.NewReader(body))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer resp.Body.Close()
+				var ans HeartbeatAnswer
+				if err := readOne(resp.Body, &ans); err != nil || resp.StatusCode != http.StatusOK || ans.Status != Accepted {
+					t.Fatalf("heartbeat response: status=%d ans=%+v err=%v", resp.StatusCode, ans, err)
+				}
+
+				lf.log.mu.Lock()
+				recs := slices.Clone(lf.log.records[e.Lease])
+				lf.log.mu.Unlock()
+				if len(recs) == 0 {
+					t.Fatal("no record published")
+				}
+				rawRec := recs[len(recs)-1]
+				r, err := record.Decode(rawRec)
+				if err != nil || r.Kind != record.Heartbeat {
+					t.Fatalf("published record: %+v %v", r, err)
+				}
+				if r.Snapshot.Counts == nil || *r.Snapshot.Counts != sampleCounts() || r.Snapshot.Endpoint != "\U0001f600" {
+					t.Fatalf("the snapshot recorded: %+v", r.Snapshot)
+				}
 			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			doorSrv := httptest.NewServer(Handler(door, nil))
-			t.Cleanup(doorSrv.Close)
-
-			_, e := lf.admit(t, OwnerAuthorize{Workspace: "ws-1", Shard: 0, Estimate: 100, Stream: true, Boot: []byte("boot")})
-			sealed := sealedAt(t, ownerAddr, e.Lease, e.Auth)
-			body := jsonObj{
-				{"Envelope", mustJSON(t, sealed)},
-				{"GatewaySeq", "1"},
-				{"Hash", mustJSON(t, digestOf([]byte("h1")))},
-				{"Usage", "7"},
-				{"Running", "12"},
-				{"Basis", mustJSON(t, []byte("terms"))},
-				{"Counts", string(sampleCountsObj().bytes())},
-				{"Endpoint", `"\uD83D\uDE00"`},
-			}.bytes()
-			resp, err := doorSrv.Client().Post(doorSrv.URL+"/v1/heartbeat", "application/json", bytes.NewReader(body))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer resp.Body.Close()
-			var ans HeartbeatAnswer
-			if err := readOne(resp.Body, &ans); err != nil || resp.StatusCode != http.StatusOK || ans.Status != Accepted {
-				t.Fatalf("heartbeat response: status=%d ans=%+v err=%v", resp.StatusCode, ans, err)
-			}
-
-			lf.log.mu.Lock()
-			recs := slices.Clone(lf.log.records[e.Lease])
-			lf.log.mu.Unlock()
-			if len(recs) == 0 {
-				t.Fatal("no record published")
-			}
-			rawRec := recs[len(recs)-1]
-			r, err := record.Decode(rawRec)
-			if err != nil || r.Kind != record.Heartbeat {
-				t.Fatalf("published record: %+v %v", r, err)
-			}
-			if r.Snapshot.Counts == nil || *r.Snapshot.Counts != sampleCounts() || r.Snapshot.Endpoint != "\U0001f600" {
-				t.Fatalf("the snapshot recorded: %+v", r.Snapshot)
-			}
 		})
 	}
 }
@@ -950,6 +951,7 @@ func (b blockingHeartbeatOwner) Heartbeat(_ context.Context, _ string, req Owner
 // owner that keeps no copy of its own. TestDirectCopiesWhatItHandsTheOwner is
 // the same for a heartbeat that goes to its owner.
 func TestAPeerKeepsItsOwnCopyOfTheCounts(t *testing.T) {
+	endsWithinAMinute(t)
 	blk := blockingHeartbeatOwner{
 		entered: make(chan struct{}),
 		release: make(chan struct{}),
