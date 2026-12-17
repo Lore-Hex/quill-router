@@ -113,26 +113,31 @@ def _gate_settings(**overrides: Any) -> Settings:
 
 
 @pytest.fixture(autouse=True)
-def fresh_gate(monkeypatch: pytest.MonkeyPatch) -> FifoKeyedGate:
+def fresh_gate(monkeypatch: pytest.MonkeyPatch) -> Iterator[FifoKeyedGate]:
     """Each test gets its own gate, so a failure cannot leave a slot behind,
-    and starts as a new request with its full allowance of waits."""
+    and starts as a new request with its full allowance of waits, which it
+    leaves to the next one too: its own are counted on its own clock."""
     gate = FifoKeyedGate()
     monkeypatch.setattr(workspace_billing_gate, "WORKSPACE_GATE", gate)
     workspace_billing_gate.forget_request_waits()
-    return gate
+    yield gate
+    workspace_billing_gate.forget_request_waits()
 
 
 class _TimeProxy:
-    """Replace monotonic() on a module's time attribute without touching stdlib time."""
+    """Replace monotonic() on a module's time attribute without touching stdlib time.
+    A sleep, as between two attempts, takes its time on that clock."""
 
-    def __init__(self, clock: Callable[[], float]) -> None:
+    def __init__(self, clock: Callable[[], float], advance: Callable[[float], None]) -> None:
         self._clock = clock
+        self._advance = advance
 
     def monotonic(self) -> float:
         return self._clock()
 
-    def sleep(self, _seconds: float) -> None:
-        time.sleep(0)
+    def sleep(self, seconds: float) -> None:
+        assert seconds >= 0
+        self._advance(seconds)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(time, name)
@@ -154,6 +159,10 @@ def _install_fake_clock(
     def clock() -> float:
         with lock:
             return now[0]
+
+    def advance(seconds: float) -> None:
+        with lock:
+            now[0] += seconds
 
     class _ControlledEvent(threading.Event):
         def wait(self, timeout: float | None = None) -> bool:
@@ -181,7 +190,7 @@ def _install_fake_clock(
             on_waiter(first)
         return waiter
 
-    proxy = _TimeProxy(clock)
+    proxy = _TimeProxy(clock, advance)
     patch.setattr(storage_gcp, "time", proxy)
     patch.setattr(storage_gcp_io, "time", proxy)
     patch.setattr(workspace_billing_gate, "time", proxy)
@@ -538,8 +547,9 @@ def test_a_caller_over_the_waiter_cap_runs_at_once_and_is_charged_once(
         overlap.wait(timeout=HANG_GUARD_SECONDS)
 
     traffic = RowTraffic(on_hold=on_hold)
+    waiting = threading.Semaphore(0)  # One for each wait begun.
     with pytest.MonkeyPatch.context() as patch:
-        _install_fake_clock(patch, fresh_gate, store)
+        _install_fake_clock(patch, fresh_gate, store, on_wait=lambda _limit: waiting.release())
         holder, _passed = fresh_gate.acquire(
             WORKSPACE, width=1, max_waiters=1, wait_seconds=HANG_GUARD_SECONDS,
         )
@@ -555,10 +565,8 @@ def test_a_caller_over_the_waiter_cap_runs_at_once_and_is_charged_once(
         waiter = threading.Thread(target=park, daemon=True)
         waiter.start()
         try:
-            deadline = time.monotonic() + HANG_GUARD_SECONDS
-            while fresh_gate.waiting(WORKSPACE) != 1:
-                assert time.monotonic() < deadline, "the waiter never parked"
-                time.sleep(0.001)
+            assert waiting.acquire(timeout=HANG_GUARD_SECONDS), "the waiter never parked"
+            assert fresh_gate.waiting(WORKSPACE) == 1
             traffic.install(patch)
             settled, background = _burst(key, workers=8, rounds=2, label="cap")
         finally:
@@ -607,8 +615,9 @@ def test_a_waiting_settle_goes_before_a_reserve_that_arrived_first(
     results: dict[str, Any] = {}
     started: list[threading.Thread] = []
     released = False
+    waiting = threading.Semaphore(0)  # One for each wait begun.
     with pytest.MonkeyPatch.context() as patch:
-        _install_fake_clock(patch, fresh_gate, store)
+        _install_fake_clock(patch, fresh_gate, store, on_wait=lambda _limit: waiting.release())
         store._credit_shard_counts._put(WORKSPACE, 1)
         # Another of the workspace's transactions holds the slot.
         holder, _passed = fresh_gate.acquire(
@@ -624,18 +633,15 @@ def test_a_waiting_settle_goes_before_a_reserve_that_arrived_first(
             )
             reserve.start()
             started.append(reserve)
-            deadline = time.monotonic() + HANG_GUARD_SECONDS
-            while fresh_gate.waiting(WORKSPACE) != 1:
-                assert time.monotonic() < deadline
-                time.sleep(0.001)
+            assert waiting.acquire(timeout=HANG_GUARD_SECONDS)
+            assert fresh_gate.waiting(WORKSPACE) == 1
             settle = threading.Thread(
                 target=lambda: results.__setitem__("settle", _settle_route(authorized)[0]),
             )
             settle.start()
             started.append(settle)
-            while fresh_gate.waiting(WORKSPACE) != 2:
-                assert time.monotonic() < deadline
-                time.sleep(0.001)
+            assert waiting.acquire(timeout=HANG_GUARD_SECONDS)
+            assert fresh_gate.waiting(WORKSPACE) == 2
             assert order == []  # both are waiting; neither has started
             fresh_gate.release(WORKSPACE, holder, width=1)
             released = True

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import ast
+import concurrent.futures
 import datetime as dt
 import hashlib
 import inspect
 import json
 import logging
+import math
 import threading
 import time
 from collections import Counter
@@ -831,8 +833,10 @@ def test_stall_across_multiple_intervals_never_publishes(fake_store, monkeypatch
 
     def wait(condition, timeout=None):
         """The loop's waits, of any kind, once it has handed the row to a slot.
-        One with a limit runs into it at once, in the clock's time: the loop
-        looks up as often as it ever would while the apply is held. After
+        One with a limit runs into it at once, in the clock's time, and wakes
+        a moment past it, as a wait does: the loop looks up as often as it
+        ever would while the apply is held, and what it waits with
+        (as_completed) finds the limit passed on the same clock. After
         twelve of them, or in a wait with no limit, the test may look."""
         if threading.current_thread() is not thread or not submitted or release.is_set():
             return original_wait(condition, timeout)
@@ -840,7 +844,7 @@ def test_stall_across_multiple_intervals_never_publishes(fake_store, monkeypatch
             watched.set()
             return original_wait(condition, 120)
         timed_waits.append(timeout)
-        clock[0] += timeout
+        clock[0] = math.nextafter(clock[0] + max(timeout, 0.0), math.inf)
         return False
 
     def spy_publish(db):
@@ -853,6 +857,7 @@ def test_stall_across_multiple_intervals_never_publishes(fake_store, monkeypatch
         return ApplyOutcome.SETTLED_NOW
 
     monkeypatch.setattr(worker, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+    monkeypatch.setattr(concurrent.futures._base, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
     monkeypatch.setattr(worker, 'publish_health', spy_publish)
     monkeypatch.setattr(drain, 'apply_frozen_settle', apply)
     cfg = config(settle_outbox_health_publish_interval_seconds=.03,
@@ -1067,7 +1072,8 @@ def test_parallel_slots_apply_one_row_per_workspace_at_a_time(fake_store, monkey
     lock, inflight, peak, applied = threading.Lock(), Counter(), Counter(), []
     hot_release = threading.Event()
     held_once = [False]
-    original_enter = worker._WORKSPACES.enter
+    workspaces = type(worker._WORKSPACES)()  # Its own, whose enter() ends with it.
+    original_enter = workspaces.enter
 
     def enter(workspace_id, slots=1):
         entered = original_enter(workspace_id, slots)
@@ -1095,7 +1101,8 @@ def test_parallel_slots_apply_one_row_per_workspace_at_a_time(fake_store, monkey
                 applied.append(row.workspace_id)
         return ApplyOutcome.SETTLED_NOW
 
-    monkeypatch.setattr(worker._WORKSPACES, "enter", enter)
+    workspaces.enter = enter
+    monkeypatch.setattr(worker, "_WORKSPACES", workspaces)
     monkeypatch.setattr(drain, "apply_frozen_settle", apply)
     try:
         with injected_pass_time(monkeypatch):

@@ -102,15 +102,30 @@ event('billing')
 
 
 def record_children(monkeypatch: pytest.MonkeyPatch) -> list:
+    """The workers, as they start. A wait for one to end comes after it was
+    told to: before that it would go on until the wait's limit."""
     children = []
-    popen = coordinator.subprocess.Popen
+    told = []
+    popen, killpg = coordinator.subprocess.Popen, os.killpg
+
+    def tell(group: int, signum: int) -> None:
+        told.append(group)
+        killpg(group, signum)
 
     def record_child(*args, **kwargs):
         child = popen(*args, **kwargs)
         children.append(child)
+        wait = child.wait
+
+        def wait_for_the_end(timeout=None):
+            assert child.pid in told or child.poll() is not None, "waits for a worker not told to end"
+            return wait(timeout)
+
+        child.wait = wait_for_the_end
         return child
 
     monkeypatch.setattr(coordinator.subprocess, "Popen", record_child)
+    monkeypatch.setattr(coordinator.os, "killpg", tell)
     return children
 
 
@@ -303,6 +318,7 @@ def test_together_a_timeout_lets_siblings_roll_back_before_the_kill(worker: Path
     phase = [0]
 
     def step(now: list[float]) -> None:
+        assert phase[0] != 3, "the coordinator goes on waiting once the grace is over"
         if phase[0] == 0 and all((tmp_path / f"{region}.started").exists() for region in REGIONS):
             phase[0] = 1
             now[0] = LIMIT + 1

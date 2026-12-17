@@ -16,6 +16,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, cast
@@ -2424,6 +2425,8 @@ def test_lifespan_starts_warming_and_stops_timer(key) -> None:
     settings = _settings(key)
     app = _app(settings)
     publisher = app.state.edge_policy_publisher
+    # The application's own publisher signs by the wall clock.
+    assert (publisher._clock, publisher._monotonic) == (time.time, time.monotonic)
     publisher._clock = Clock(T0)
     publisher._monotonic = Clock(1_000)
     assert publisher.attempts == 0
