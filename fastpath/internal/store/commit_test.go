@@ -1545,7 +1545,7 @@ func TestCommitStatSinkAndExecutedReturns(t *testing.T) {
 			calls++
 			got = st
 		})
-		tctx, cancel := context.WithTimeout(sctx, 5*time.Second)
+		tctx, cancel := context.WithTimeout(sctx, guard)
 		defer cancel()
 		req := CommitRequest{Ref: ref, AppliedSeq: 1}
 		if _, _, err := s.Commit(tctx, []CommitRequest{req}); err != nil {

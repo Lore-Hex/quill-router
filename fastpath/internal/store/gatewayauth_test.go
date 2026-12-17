@@ -2869,7 +2869,7 @@ func TestRetirementRacingLeasedInsert(t *testing.T) {
 		}
 		settleAuthRowOn(t, shared, tmp)
 
-		waitCtx, cancelWait := context.WithTimeout(ctx, 30*time.Second)
+		waitCtx, cancelWait := context.WithTimeout(ctx, guard)
 		defer cancelWait()
 		runRetire := make(chan struct{}, 1)
 		retireDone := make(chan RetireResult, 1)

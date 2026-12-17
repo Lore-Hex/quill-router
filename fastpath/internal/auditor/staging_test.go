@@ -5,8 +5,10 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/settlelog"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
@@ -72,21 +74,15 @@ func fullRecord(t *testing.T) *fakeStaged {
 	return &fakeStaged{auth: a, kind: settlelog.FullRecord, data: []byte("record " + a)}
 }
 
-// waitFor waits until n records wait for the next transaction.
+// waitFor waits until each goroutine of the bubble waits, n records then for
+// the next transaction.
 func waitFor(t *testing.T, s *Stager, n int) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		s.mu.Lock()
-		got := len(s.waiting)
-		s.mu.Unlock()
-		if got == n {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("%d records wait, want %d", got, n)
-		}
-		time.Sleep(time.Millisecond)
+	synctest.Wait()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.waiting) != n {
+		t.Fatalf("%d records wait, want %d", len(s.waiting), n)
 	}
 }
 
@@ -99,117 +95,119 @@ func waitFor(t *testing.T, s *Stager, n int) {
 // caller stops waiting is asked for again and no later transaction takes
 // it, and Wait returns once none runs.
 func TestTheStagerStagesWhatComesMeanwhileTogether(t *testing.T) {
-	g := &gatedStaging{answers: map[string]error{}}
-	var mu sync.Mutex
-	var alerts []string
-	s, err := NewStager(g, func(auth, what string) {
-		mu.Lock()
-		defer mu.Unlock()
-		alerts = append(alerts, auth+" "+what)
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	run := func(ctx context.Context, ms ...*fakeStaged) *sync.WaitGroup {
-		var wg sync.WaitGroup
-		for _, m := range ms {
-			wg.Go(func() { s.Handle(ctx, m) })
+	bubble.Test(t, func(t *testing.T) {
+		g := &gatedStaging{answers: map[string]error{}}
+		var mu sync.Mutex
+		var alerts []string
+		s, err := NewStager(g, func(auth, what string) {
+			mu.Lock()
+			defer mu.Unlock()
+			alerts = append(alerts, auth+" "+what)
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
-		return &wg
-	}
-	auths := func(ms ...*fakeStaged) []string {
-		var out []string
-		for _, m := range ms {
-			out = append(out, m.auth)
+		ctx := context.Background()
+		run := func(ctx context.Context, ms ...*fakeStaged) *sync.WaitGroup {
+			var wg sync.WaitGroup
+			for _, m := range ms {
+				wg.Go(func() { s.Handle(ctx, m) })
+			}
+			return &wg
 		}
-		slices.Sort(out)
-		return out
-	}
-	settled := func(name string, acked, nacked int, ms ...*fakeStaged) {
-		t.Helper()
-		for _, m := range ms {
-			if m.acked != acked || m.nacked != nacked {
-				t.Fatalf("%s: acknowledged %d, again %d", name, m.acked, m.nacked)
+		auths := func(ms ...*fakeStaged) []string {
+			var out []string
+			for _, m := range ms {
+				out = append(out, m.auth)
+			}
+			slices.Sort(out)
+			return out
+		}
+		settled := func(name string, acked, nacked int, ms ...*fakeStaged) {
+			t.Helper()
+			for _, m := range ms {
+				if m.acked != acked || m.nacked != nacked {
+					t.Fatalf("%s: acknowledged %d, again %d", name, m.acked, m.nacked)
+				}
 			}
 		}
-	}
 
-	gate, entered := g.hold()
-	first := fullRecord(t)
-	wgFirst := run(ctx, first)
-	<-entered
-	rest := []*fakeStaged{fullRecord(t), fullRecord(t), fullRecord(t), fullRecord(t), fullRecord(t)}
-	g.mu.Lock()
-	g.answers[rest[1].auth] = errInjected
-	g.answers[rest[2].auth] = store.ErrRetired
-	g.answers[rest[3].auth] = store.ErrNoLease
-	g.mu.Unlock()
-	wgRest := run(ctx, rest...)
-	waitFor(t, s, len(rest))
-	close(gate)
-	wgFirst.Wait()
-	wgRest.Wait()
-	if len(g.batches) != 2 || !slices.Equal(g.batches[0], []string{first.auth}) ||
-		!slices.Equal(slices.Sorted(slices.Values(g.batches[1])), auths(rest...)) {
-		t.Fatalf("the transactions: %v", g.batches)
-	}
-	settled("staged together", 1, 0, first, rest[0], rest[2], rest[3], rest[4])
-	settled("its write failed", 0, 1, rest[1])
-	if want := []string{rest[3].auth + " " + AlertFullRecordNoLease}; !slices.Equal(alerts, want) {
-		t.Fatalf("told %v, want %v", alerts, want)
-	}
+		gate, entered := g.hold()
+		first := fullRecord(t)
+		wgFirst := run(ctx, first)
+		<-entered
+		rest := []*fakeStaged{fullRecord(t), fullRecord(t), fullRecord(t), fullRecord(t), fullRecord(t)}
+		g.mu.Lock()
+		g.answers[rest[1].auth] = errInjected
+		g.answers[rest[2].auth] = store.ErrRetired
+		g.answers[rest[3].auth] = store.ErrNoLease
+		g.mu.Unlock()
+		wgRest := run(ctx, rest...)
+		waitFor(t, s, len(rest))
+		close(gate)
+		wgFirst.Wait()
+		wgRest.Wait()
+		if len(g.batches) != 2 || !slices.Equal(g.batches[0], []string{first.auth}) ||
+			!slices.Equal(slices.Sorted(slices.Values(g.batches[1])), auths(rest...)) {
+			t.Fatalf("the transactions: %v", g.batches)
+		}
+		settled("staged together", 1, 0, first, rest[0], rest[2], rest[3], rest[4])
+		settled("its write failed", 0, 1, rest[1])
+		if want := []string{rest[3].auth + " " + AlertFullRecordNoLease}; !slices.Equal(alerts, want) {
+			t.Fatalf("told %v, want %v", alerts, want)
+		}
 
-	g.mu.Lock()
-	g.batches = nil
-	g.mu.Unlock()
-	gate, entered = g.hold()
-	lead := fullRecord(t)
-	wgLead := run(ctx, lead)
-	<-entered
-	failed := []*fakeStaged{fullRecord(t), fullRecord(t)}
-	g.fail = false
-	wgFailed := run(ctx, failed...)
-	waitFor(t, s, len(failed))
-	g.mu.Lock()
-	g.fail = true
-	g.mu.Unlock()
-	// The held transaction is the one that fails, so the lead is asked for
-	// again and the two after it are staged.
-	close(gate)
-	wgLead.Wait()
-	wgFailed.Wait()
-	settled("a failed transaction", 0, 1, lead)
-	settled("the next transaction", 1, 0, failed...)
+		g.mu.Lock()
+		g.batches = nil
+		g.mu.Unlock()
+		gate, entered = g.hold()
+		lead := fullRecord(t)
+		wgLead := run(ctx, lead)
+		<-entered
+		failed := []*fakeStaged{fullRecord(t), fullRecord(t)}
+		g.fail = false
+		wgFailed := run(ctx, failed...)
+		waitFor(t, s, len(failed))
+		g.mu.Lock()
+		g.fail = true
+		g.mu.Unlock()
+		// The held transaction is the one that fails, so the lead is asked for
+		// again and the two after it are staged.
+		close(gate)
+		wgLead.Wait()
+		wgFailed.Wait()
+		settled("a failed transaction", 0, 1, lead)
+		settled("the next transaction", 1, 0, failed...)
 
-	g.mu.Lock()
-	g.batches = nil
-	g.mu.Unlock()
-	gate, entered = g.hold()
-	holder := fullRecord(t)
-	wgHolder := run(ctx, holder)
-	<-entered
-	gone, cancel := context.WithCancel(ctx)
-	left := fullRecord(t)
-	wgLeft := run(gone, left)
-	waitFor(t, s, 1)
-	cancel()
-	wgLeft.Wait()
-	settled("a caller that stopped waiting", 0, 1, left)
-	close(gate)
-	wgHolder.Wait()
-	settled("the holder", 1, 0, holder)
-	s.Wait()
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if len(g.batches) != 1 || !slices.Equal(g.batches[0], []string{holder.auth}) {
-		t.Fatalf("the transactions after a caller left: %v", g.batches)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.running || len(s.waiting) != 0 {
-		t.Fatalf("after Wait: running %v, %d waiting", s.running, len(s.waiting))
-	}
+		g.mu.Lock()
+		g.batches = nil
+		g.mu.Unlock()
+		gate, entered = g.hold()
+		holder := fullRecord(t)
+		wgHolder := run(ctx, holder)
+		<-entered
+		gone, cancel := context.WithCancel(ctx)
+		left := fullRecord(t)
+		wgLeft := run(gone, left)
+		waitFor(t, s, 1)
+		cancel()
+		wgLeft.Wait()
+		settled("a caller that stopped waiting", 0, 1, left)
+		close(gate)
+		wgHolder.Wait()
+		settled("the holder", 1, 0, holder)
+		s.Wait()
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if len(g.batches) != 1 || !slices.Equal(g.batches[0], []string{holder.auth}) {
+			t.Fatalf("the transactions after a caller left: %v", g.batches)
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.running || len(s.waiting) != 0 {
+			t.Fatalf("after Wait: running %v, %d waiting", s.running, len(s.waiting))
+		}
+	})
 }
 
 // TestTheStagerTakesAtMostABatch: a transaction takes at most
@@ -238,32 +236,41 @@ func TestTheStagerTakesAtMostABatch(t *testing.T) {
 }
 
 // TestTheStagerWaitsForItsTransaction: Wait does not return while a
-// transaction runs, and does once it ends.
+// transaction runs, however long, and returns as it ends.
 func TestTheStagerWaitsForItsTransaction(t *testing.T) {
-	g := &gatedStaging{answers: map[string]error{}}
-	s, err := NewStager(g, func(string, string) {})
-	if err != nil {
-		t.Fatal(err)
-	}
-	gate, entered := g.hold()
-	m := fullRecord(t)
-	go s.Handle(context.Background(), m)
-	<-entered
-	waited := make(chan struct{})
-	go func() {
-		s.Wait()
-		close(waited)
-	}()
-	select {
-	case <-waited:
-		t.Fatal("Wait returned while a transaction ran")
-	case <-time.After(50 * time.Millisecond):
-	}
-	close(gate)
-	select {
-	case <-waited:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Wait did not return once the transaction ended")
+	for _, runs := range []time.Duration{0, time.Hour} {
+		t.Run(runs.String(), func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				g := &gatedStaging{answers: map[string]error{}}
+				s, err := NewStager(g, func(string, string) {})
+				if err != nil {
+					t.Fatal(err)
+				}
+				gate, entered := g.hold()
+				m := fullRecord(t)
+				go s.Handle(context.Background(), m)
+				<-entered
+				waited := make(chan struct{})
+				go func() {
+					s.Wait()
+					close(waited)
+				}()
+				time.Sleep(runs)
+				synctest.Wait()
+				select {
+				case <-waited:
+					t.Fatal("Wait returned while a transaction ran")
+				default:
+				}
+				close(gate)
+				synctest.Wait()
+				select {
+				case <-waited:
+				default:
+					t.Fatal("Wait did not return as the transaction ended")
+				}
+			})
+		})
 	}
 }
 
