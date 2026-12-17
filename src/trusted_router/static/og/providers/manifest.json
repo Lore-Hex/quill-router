@@ -694,10 +694,10 @@
   },
   "novita": {
     "card_version": 2,
-    "model_count": 52,
+    "model_count": 43,
     "name": "Novita AI",
     "privacy": "Policy documented",
-    "route_count": 104,
+    "route_count": 86,
     "route_mode": "Prepaid + BYOK",
     "slug": "novita"
   },
