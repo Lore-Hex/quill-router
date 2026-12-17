@@ -412,7 +412,7 @@ def test_a_future_that_ends_ok_is_an_answer_and_leaves_nothing_in_flight(rig: _R
     assert lane.deadline_streak == 0
 
 
-@pytest.mark.parametrize("seconds", [7.25, None])
+@pytest.mark.parametrize("seconds", [7.25, 0.5, 0.0, None])
 def test_every_kind_of_call_keeps_the_callers_deadline_and_metadata(rig: _Rig, seconds: Any) -> None:
     """gRPC ends a call at the deadline it is given, and never without one."""
     rig.channel.unary_unary(EXECUTE_SQL)(b"a", timeout=seconds, metadata=(("k", "1"),))
@@ -797,7 +797,8 @@ class _Server(grpc.GenericRpcHandler):
         self.stuck: set[str] = set()
         self.stuck_everywhere = False
         self.release = threading.Event()
-        self._server = grpc.server(futures.ThreadPoolExecutor(max_workers=32))
+        self._workers = futures.ThreadPoolExecutor(max_workers=32)
+        self._server = grpc.server(self._workers)
         self._server.add_generic_rpc_handlers((self,))
         self.target = f"127.0.0.1:{self._server.add_insecure_port('127.0.0.1:0')}"
         self._server.start()
@@ -827,7 +828,7 @@ class _Server(grpc.GenericRpcHandler):
     def _stream(self, request: bytes, context: Any) -> Iterator[bytes]:
         self._arrive(context)
         yield request
-        yield request
+        yield context.peer().encode()
 
     def _half_stream(self, request: bytes, context: Any) -> Iterator[bytes]:
         """One message, then nothing until the test lets the deadline come."""
@@ -844,6 +845,7 @@ class _Server(grpc.GenericRpcHandler):
     def stop(self) -> None:
         self.release.set()
         assert self._server.stop(0).wait(GUARD)
+        self._workers.shutdown()
 
 
 @pytest.fixture
@@ -910,9 +912,10 @@ def test_real_grpc_moves_off_a_connection_that_stopped_answering(
         assert [channel.ended.get(timeout=GUARD) for _ in range(4)] == [OK, DEADLINE, DEADLINE, DEADLINE]
         assert channel.unary_unary("/test/Call")(b"after", timeout=GUARD) == b"after"
         assert channel.ended.get(timeout=GUARD) == OK
-        assert list(channel.unary_stream("/test/Stream")(b"s", timeout=GUARD)) == [b"s", b"s"]
+        answer, peer = channel.unary_stream("/test/Stream")(b"s", timeout=GUARD)
         assert channel.ended.get(timeout=GUARD) == OK
-        assert server.peers[-1] != stuck
+        assert answer == b"s"
+        assert peer.decode() != stuck
         active = channel._active
         assert active.inflight == {}
         # A stream given up before its end leaves when it is cancelled...

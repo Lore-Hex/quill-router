@@ -21,7 +21,7 @@ import hashlib
 import json
 import os
 import re
-import select
+import selectors
 import shutil
 import signal
 import stat
@@ -184,7 +184,9 @@ class Sleeps:
 
     def next(self) -> None:
         """Wait until the script sleeps (again)."""
-        assert select.select([self._began], [], [], GUARD)[0], "the script neither slept nor ended"
+        with selectors.DefaultSelector() as ready:
+            ready.register(self._began, selectors.EVENT_READ)
+            assert ready.select(GUARD), "the script neither slept nor ended"
         assert os.read(self._began, 1) == b".", "the script ended without this sleep"
 
     def wake(self) -> None:

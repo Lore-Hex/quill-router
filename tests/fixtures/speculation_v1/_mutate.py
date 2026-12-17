@@ -42,6 +42,7 @@ def main() -> None:
         shutil.copytree(ROOT / 'tests/fixtures/speculation_v1', target / 'tests/fixtures/speculation_v1')
         shutil.copyfile(ROOT / 'tests/test_speculation_protocol.py', target / 'tests/test_speculation_protocol.py')
         shutil.copyfile(ROOT / 'tests/speculation_equality_rules.json', target / 'tests/speculation_equality_rules.json')
+        sys.path.insert(0, str(ROOT))  # For tests.speculation_equality_work.
         tests = load('speculation_mutation_tests', target / 'tests/test_speculation_protocol.py')
         rules = tests.RULES
         cases = {c['name']: c for c in tests.CASES}

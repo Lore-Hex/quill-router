@@ -866,14 +866,16 @@ def test_guard_rejects_unfinished_raw_worker(monkeypatch):
     import threading
 
     now, reads = [1000.375], []
+    limit = now[0] + frozen_package.JOIN_SECONDS
+    later = [limit - 2 ** -20, limit]  # Just before the guard's limit, then at it.
     def monotonic():
         reads.append(now[0])
         assert len(reads) < 100, 'the guard reads the clock again and again without a pause'
         return now[0]
     def sleep(seconds):
         assert 0 < seconds < 1
-        assert now[0] < 1000.375 + frozen_package.JOIN_SECONDS, 'the guard waits past its limit'
-        now[0] += frozen_package.JOIN_SECONDS / 8
+        assert later, 'the guard waits past its limit'
+        now[0] = later.pop(0)
     monkeypatch.setattr(frozen_package, 'time', SimpleNamespace(monotonic=monotonic, sleep=sleep))
     release = threading.Event()
     done = threading.Event()
@@ -890,7 +892,7 @@ def test_guard_rejects_unfinished_raw_worker(monkeypatch):
         release.set()
         if ident is not None:
             wait_until_gone(done, ident)
-    assert now == [1000.375 + frozen_package.JOIN_SECONDS]
+    assert now == [limit]
     assert _thread.start_new_thread is original
 
 

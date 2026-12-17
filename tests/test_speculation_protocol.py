@@ -294,17 +294,17 @@ def test_equality_cross_dag() -> None:
         assert protocol._equal(right, left) is False
 
 
-@pytest.mark.parametrize("shape", ["wide", "deep"])
-def test_equality_work_is_linear(shape: str) -> None:
+def test_equality_work_is_linear() -> None:
     """One line may hide work in C: a copy shows in the bytes it allocates, a
     list that closes up in its items that moved. With 1,000 nodes, any of these
     that grew with the nodes before it would be many times its bound."""
     nodes = 1_000
-    work = work_alone(shape, nodes)
-    assert work.equal
-    assert work.lines <= 30 * nodes
-    assert work.allocated <= 3_000 * nodes
-    assert work.moved <= 10 * nodes
+    for shape in ("wide", "deep"):
+        work = work_alone(protocol, shape, nodes)
+        assert work.equal, shape
+        assert work.lines <= 30 * nodes, shape
+        assert work.allocated <= 3_000 * nodes, shape
+        assert work.moved <= 10 * nodes, shape
 
 
 def test_equality_wide_million_nodes() -> None:
