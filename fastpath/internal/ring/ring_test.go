@@ -625,8 +625,15 @@ func TestAWatcherKeepsItsLastView(t *testing.T) {
 }
 
 // TestStopCancelsAReadUnderWay: Stop ends a read the store has not answered,
-// well before the read's own deadline, an interval.
+// well before the read's own deadline, an interval, and returns with it,
+// whether that is at once or an hour later.
 func TestStopCancelsAReadUnderWay(t *testing.T) {
+	for name, held := range map[string]time.Duration{"at once": 0, "an hour later": time.Hour} {
+		t.Run(name, func(t *testing.T) { stopCancelsAReadUnderWay(t, held) })
+	}
+}
+
+func stopCancelsAReadUnderWay(t *testing.T, held time.Duration) {
 	bubble.Test(t, func(t *testing.T) {
 		f := newFake()
 		ctx := context.Background()
@@ -654,7 +661,7 @@ func TestStopCancelsAReadUnderWay(t *testing.T) {
 		}()
 		atOnce(t, g.cancelled, "Stop did not cancel the read under way at once")
 		// However long the read is held, Stop waits for it.
-		time.Sleep(time.Hour)
+		time.Sleep(held)
 		synctest.Wait()
 		select {
 		case <-stopped:

@@ -193,13 +193,14 @@ func echoed(t *testing.T, gws ...*fakeGateway) {
 }
 
 // config is a run of one generation, streaming three heartbeats, settling
-// 125 against a hold of 100.
+// 125 against a hold of 100. No call's wait ends by itself: a minute is the
+// limit for a hang.
 func config(gw Gateway) Config {
 	return Config{Gateways: []Gateway{gw}, Rate: 1000, Duration: time.Millisecond, MaxInFlight: 10,
-		Workspaces: []string{"ws-1"}, HeartbeatEvery: time.Millisecond, HeartbeatWait: time.Second,
+		Workspaces: []string{"ws-1"}, HeartbeatEvery: time.Millisecond, HeartbeatWait: time.Minute,
 		Boot: []byte("boot"), Enclaves: 1, RetryQueue: 1024,
 		RetryDelays: []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond},
-		CallWait:    time.Second, Key: key, Seed: 7,
+		CallWait:    time.Minute, Key: key, Seed: 7,
 		Mix: Mix{StreamShare: 1, Heartbeats: []Weight{{3, 1}}, RefundShare: 0, Estimates: []Weight{{100, 1}},
 			BillPermill: []Weight{{1250, 1}}}}
 }

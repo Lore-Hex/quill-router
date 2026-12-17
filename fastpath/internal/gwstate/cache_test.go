@@ -175,39 +175,45 @@ func start() *clock { return &clock{now: time.Date(2026, 10, 23, 12, 0, 0, 0, ti
 // miss it meanwhile, with its workspace's credit rows after it, and the
 // next lookup is a fresh hit on both.
 func TestAMissPassesColdAndOneReadFillsIt(t *testing.T) {
-	r, c := newFakeReader(), start()
-	r.keys["lh"] = keyContext("lh", "ws", "")
-	r.credits["ws"] = funded
-	gate := make(chan struct{})
-	r.gate = gate
-	cache := newTestCache(t, r, c)
-	var wg sync.WaitGroup
-	for range 64 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if got := cache.Lookup("lh", c.Now()); got.Key != Cold || got.Credit != Cold {
-				t.Errorf("a miss: %+v", got)
-			}
-		}()
-	}
-	wg.Wait()
-	close(gate)
-	cache.settle()
-	if n := r.reads("lh"); n != 1 {
-		t.Fatalf("%d reads of one key", n)
-	}
-	if n := r.creditReads("ws"); n != 1 {
-		t.Fatalf("%d reads of its credit rows", n)
-	}
-	got := cache.Lookup("lh", c.Now())
-	if got.Key != Fresh || !got.Found || !got.Facts.Key.Eligible || got.Facts.Key.WorkspaceID != "ws" ||
-		got.Credit != Fresh || !got.CreditRows || got.CreditState != funded {
-		t.Fatalf("the hit: %+v", got)
-	}
-	if got := cache.Counters(); got.KeyCold != 64 || got.KeyHits != 1 || got.CreditHits != 1 || got.Reads != 2 {
-		t.Fatalf("the counters: %+v", got)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		r, c := newFakeReader(), start()
+		r.keys["lh"] = keyContext("lh", "ws", "")
+		r.credits["ws"] = funded
+		gate := make(chan struct{})
+		r.gate = gate
+		cache := newTestCache(t, r, c)
+		began := time.Now()
+		var wg sync.WaitGroup
+		for range 64 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if got := cache.Lookup("lh", c.Now()); got.Key != Cold || got.Credit != Cold {
+					t.Errorf("a miss: %+v", got)
+				}
+			}()
+		}
+		wg.Wait()
+		if took := time.Since(began); took != 0 {
+			t.Fatalf("64 lookups waited %v for a read held open", took)
+		}
+		close(gate)
+		cache.settle()
+		if n := r.reads("lh"); n != 1 {
+			t.Fatalf("%d reads of one key", n)
+		}
+		if n := r.creditReads("ws"); n != 1 {
+			t.Fatalf("%d reads of its credit rows", n)
+		}
+		got := cache.Lookup("lh", c.Now())
+		if got.Key != Fresh || !got.Found || !got.Facts.Key.Eligible || got.Facts.Key.WorkspaceID != "ws" ||
+			got.Credit != Fresh || !got.CreditRows || got.CreditState != funded {
+			t.Fatalf("the hit: %+v", got)
+		}
+		if got := cache.Counters(); got.KeyCold != 64 || got.KeyHits != 1 || got.CreditHits != 1 || got.Reads != 2 {
+			t.Fatalf("the counters: %+v", got)
+		}
+	})
 }
 
 // TestCreditRowsAreReadOnlyForAKeyInTheCohort: a key the facts put outside
@@ -1028,7 +1034,11 @@ func TestTheCacheUnderConcurrentUse(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			defer looking.Add(-1)
-			<-begin
+			select {
+			case <-begin:
+			case <-ctx.Done():
+				return
+			}
 			rng := rand.New(rand.NewPCG(uint64(g), 7))
 			for range 400 {
 				hash := fmt.Sprint("k", rng.IntN(keys))
