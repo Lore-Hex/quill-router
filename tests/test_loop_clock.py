@@ -116,9 +116,12 @@ def test_a_function_whose_caller_left_before_it_began_never_runs(
             return super().submit(held, func, *args, **options)
 
     run_sync = anyio.to_thread.run_sync
+    calls: list[asyncio.Future[Any]] = []
 
     async def taking(func: Callable[..., Any], *args: Any, **options: Any) -> Any:
-        return await run_sync(held, func, *args, **options)
+        # The call itself goes on, so its worker has a loop to answer to.
+        calls.append(asyncio.ensure_future(run_sync(held, func, *args, **options)))
+        return await asyncio.shield(calls[-1])
 
     async def scenario() -> None:
         loop = asyncio.get_running_loop()
@@ -140,6 +143,7 @@ def test_a_function_whose_caller_left_before_it_began_never_runs(
         finally:
             release.set()
         assert over.wait(HANG_GUARD_SECONDS)
+        await asyncio.gather(*calls)
 
     asyncio.run(scenario())
     assert ran == []

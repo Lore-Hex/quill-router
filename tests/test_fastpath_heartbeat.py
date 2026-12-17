@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import inspect
 import json
 import threading
 import time
@@ -103,6 +104,14 @@ def _client(
         lambda _budget: (DOOR,), timeout_seconds=timeout,
         clock=clock, transport=door.transport(), sleep=sleep,
     )
+
+
+def test_a_client_told_no_clock_counts_elapsed_time() -> None:
+    """The clocks of the tests below are theirs. Its own goes on while a call
+    waits for an answer, which a clock of the process's work would not."""
+    defaults = inspect.signature(fd.FrontDoorClient).parameters
+    assert defaults["clock"].default is time.monotonic
+    assert defaults["sleep"].default is time.sleep
 
 
 def _sleeps_take(monkeypatch: pytest.MonkeyPatch, advance: Callable[[float], None]) -> None:

@@ -1304,18 +1304,18 @@ def test_discard_does_not_wait_for_a_sender_that_stopped(
     _assert_refused_and_closed(sent)
 
 
-@pytest.mark.parametrize(("pause", "reads"), [(0.9, 5), (1.1, 1)])
+@pytest.mark.parametrize(("pause", "parts"), [(0.9, 5), (1.1, 0)])
 def test_discard_waits_for_a_slow_sender_unless_told_otherwise(
-    monkeypatch: pytest.MonkeyPatch, pause: float, reads: int,
+    monkeypatch: pytest.MonkeyPatch, pause: float, parts: int,
 ) -> None:
     """Its own bounds let a sender pause, not stop: they are not zero either."""
-    asked = 0
+    read = 0
 
     async def receive() -> Message:
-        nonlocal asked
-        asked += 1
+        nonlocal read
         await asyncio.sleep(pause)
-        return {"type": "http.request", "body": b"x", "more_body": asked < 5}
+        read += 1
+        return {"type": "http.request", "body": b"x", "more_body": read < 5}
 
     async def scenario() -> list[Message]:
         skip_waits(monkeypatch)
@@ -1330,7 +1330,7 @@ def test_discard_waits_for_a_slow_sender_unless_told_otherwise(
         return sent
 
     sent = asyncio.run(scenario())
-    assert asked == reads
+    assert read == parts
     _assert_refused_and_closed(sent)
 
 

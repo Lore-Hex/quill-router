@@ -419,7 +419,8 @@ async def test_public_status_response_cache_reuses_rendered_body(
 ) -> None:
     import trusted_router.routes.public as public_routes
 
-    monkeypatch.setattr(public_routes, "time", SimpleNamespace(monotonic=lambda: 1000.0))
+    now = [1000.0]
+    monkeypatch.setattr(public_routes, "time", SimpleNamespace(monotonic=lambda: now[0]))
     with public_routes._STATUS_RESPONSE_CACHE_LOCK:
         public_routes._STATUS_RESPONSE_CACHE.clear()
         public_routes._STATUS_RESPONSE_REFRESHING.clear()
@@ -440,6 +441,7 @@ async def test_public_status_response_cache_reuses_rendered_body(
             background_tasks=BackgroundTasks(),
             build=build,
         )
+        now[0] += 59
         second = await public_routes._cached_public_response(
             Settings(environment="local"),
             key="test:status-cache",

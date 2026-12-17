@@ -19,14 +19,34 @@ _OBSERVER_TOKEN = "observer-admission-token"  # noqa: S105 - test token.
 _HANG_GUARD_SECONDS = 120.0
 
 
+class _LoopProxy:
+    """The running loop, but for its time, which is the test's."""
+
+    def __init__(self, clock: list[float]) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._clock = clock
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._loop, name)
+
+    def time(self) -> float:
+        return self._clock[0]
+
+
 class _AsyncioProxy:
     """Wrap asyncio for synthetic_routes without touching the stdlib module."""
 
-    def __init__(self, wait_fn: Callable[..., Any]) -> None:
+    def __init__(self, wait_fn: Callable[..., Any], clock: list[float]) -> None:
         self._wait_fn = wait_fn
+        self._clock = clock
 
     def __getattr__(self, name: str) -> Any:
         return getattr(asyncio, name)
+
+    def get_running_loop(self) -> _LoopProxy:
+        return _LoopProxy(self._clock)
+
+    get_event_loop = get_running_loop
 
     async def wait(self, fs: Any, *, timeout: float | None = None, **kwargs: Any) -> Any:
         return await self._wait_fn(fs, timeout=timeout, **kwargs)
@@ -385,7 +405,7 @@ def test_remediator_deadline_keeps_slot_until_abandoned_worker_exits(
         return await asyncio.wait(fs, timeout=_HANG_GUARD_SECONDS, **kwargs)
 
     monkeypatch.setattr(synthetic_routes, "run_remediator_pass", first_call_blocks)
-    monkeypatch.setattr(synthetic_routes, "asyncio", _AsyncioProxy(controlled_wait))
+    monkeypatch.setattr(synthetic_routes, "asyncio", _AsyncioProxy(controlled_wait, clock))
     settings = Settings(
         environment="test",
         synthetic_remediator_deadline_seconds=0.2,
@@ -514,12 +534,12 @@ def test_remediate_deadline_overrun_is_a_structured_202_not_a_500(
         assert timeout == pytest.approx(0.2)
         if wait_calls == 1:
             assert await asyncio.to_thread(started.wait, _HANG_GUARD_SECONDS)
-            clock[0] += timeout
+            clock[0] += timeout + 0.05  # What it took, not the limit it had.
             return set(), set(fs)
         return await asyncio.wait(fs, timeout=_HANG_GUARD_SECONDS, **kwargs)
 
     monkeypatch.setattr(synthetic_routes, "run_remediator_pass", blocking_pass)
-    monkeypatch.setattr(synthetic_routes, "asyncio", _AsyncioProxy(controlled_wait))
+    monkeypatch.setattr(synthetic_routes, "asyncio", _AsyncioProxy(controlled_wait, clock))
     try:
         with _client(synthetic_remediator_deadline_seconds=0.2) as client, caplog.at_level(
             "WARNING"
@@ -531,7 +551,7 @@ def test_remediate_deadline_overrun_is_a_structured_202_not_a_500(
             assert data["worker"] == "continuing"
             assert data["decisions"] is None
             assert data["consecutive_overruns"] == 1
-            assert data["elapsed_seconds"] == pytest.approx(0.2)
+            assert data["elapsed_seconds"] == pytest.approx(0.25)
             assert started.is_set()
 
             # The still-running worker owns the slot: the next tick is told a
@@ -588,7 +608,7 @@ def test_remediator_overrun_releases_slot_when_worker_never_started(
         return set(), set(fs)
 
     monkeypatch.setattr(synthetic_routes, "run_remediator_pass", counting_pass)
-    monkeypatch.setattr(synthetic_routes, "asyncio", _AsyncioProxy(expire_immediately))
+    monkeypatch.setattr(synthetic_routes, "asyncio", _AsyncioProxy(expire_immediately, clock))
     # Occupy the single remediator worker thread so the pass stays queued.
     blocker = synthetic_routes._REMEDIATOR_EXECUTOR.submit(hold_worker)  # noqa: SLF001
     settings = Settings(environment="test", synthetic_remediator_deadline_seconds=0.1)
@@ -642,7 +662,7 @@ def test_repeated_remediator_overruns_escalate_to_error(
         return await asyncio.wait(fs, timeout=_HANG_GUARD_SECONDS, **kwargs)
 
     monkeypatch.setattr(synthetic_routes, "run_remediator_pass", slow_pass)
-    monkeypatch.setattr(synthetic_routes, "asyncio", _AsyncioProxy(controlled_wait))
+    monkeypatch.setattr(synthetic_routes, "asyncio", _AsyncioProxy(controlled_wait, clock))
     settings = Settings(environment="test", synthetic_remediator_deadline_seconds=0.05)
     semaphore = synthetic_routes._OPERATION_SLOTS["remediate"]  # noqa: SLF001
 
