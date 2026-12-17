@@ -59,6 +59,7 @@ class _Call(grpc.RpcError, grpc.Call, grpc.Future):
         self._code = code
         self._response = response
         self._callbacks: list[Callable[[Any], None]] = []
+        self.timeout: Any = None
 
     def finish(self, code: Any, response: Any = None) -> None:
         self._code, self._response = code, response
@@ -116,8 +117,8 @@ class _Call(grpc.RpcError, grpc.Call, grpc.Future):
         return self._code is None
 
     def time_remaining(self) -> Any:
-        # A call that its own deadline ended has none left, as in gRPC.
-        return 0.0 if self._code == DEADLINE else None
+        # As in gRPC: None for a call sent without a deadline, whatever ended it.
+        return 0.0 if self._code == DEADLINE and self.timeout is not None else self.timeout
 
     def add_callback(self, callback: Any) -> bool:
         return False
@@ -132,7 +133,9 @@ class _Callable:
     def _send(self, request: Any, timeout: Any = None, metadata: Any = None, **_: Any) -> _Call:
         self._channel.sent.append((self._method, request, timeout))
         self._channel.metadata.append(metadata)
-        return self._channel.reply(self._method, request)
+        call = self._channel.reply(self._method, request)
+        call.timeout = timeout
+        return call
 
     def __call__(self, request: Any, *args: Any, **kwargs: Any) -> Any:
         call = self._send(request, *args, **kwargs)
@@ -229,13 +232,14 @@ def _emitted(caplog: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     """
     handler = caplog.handler
     emitted: list[tuple[threading.Thread, logging.LogRecord, str]] = []
-    emit = handler.emit
+    print_ = handler.format
 
-    def note(record: logging.LogRecord) -> None:
-        emitted.append((threading.current_thread(), record, handler.format(record)))
-        emit(record)
+    def note(record: logging.LogRecord) -> str:
+        printed = print_(record)
+        emitted.append((threading.current_thread(), record, printed))
+        return printed
 
-    monkeypatch.setitem(vars(handler), "emit", note)
+    monkeypatch.setitem(vars(handler), "format", note)
     monkeypatch.setitem(vars(handler), "emitted", emitted)
 
 
@@ -300,7 +304,7 @@ def test_fails_over_after_deadlines_in_a_row_when_only_the_standby_answers(
         "spanner channel failover client=primary reason=deadline_streak stalled_ms=1000 "
         "waiting=0 deadline_streak=3 probe_ms=200 failovers=1"
     ]
-    (record,) = _records(caplog)
+    ((record, _),) = _logged(caplog)
     assert record.levelno == logging.WARNING
     # A new standby is built, and the old channel is closed after the grace period.
     assert len(rig.channels) == 3
@@ -355,7 +359,7 @@ def test_spanner_wide_silence_never_moves_traffic(rig: _Rig, caplog: Any) -> Non
         "spanner channel probe kept client=primary reason=deadline_streak standby=silent "
         "active=silent stalled_ms=1000 probe_ms=0"
     ]
-    assert _records(caplog)[0].levelno == logging.INFO
+    assert _logged(caplog)[0][0].levelno == logging.INFO
 
 
 def test_a_connection_that_answers_the_probe_keeps_its_traffic(rig: _Rig, caplog: Any) -> None:
@@ -521,7 +525,7 @@ def test_a_stream_that_reaches_its_deadline_extends_the_streak(
 
     pending.finish(DEADLINE)
 
-    assert pending.time_remaining() == 0.0
+    assert pending.time_remaining() == (None if seconds is None else 0.0)
     assert first.inflight == {}
     assert first.channel is active
     assert rig.channel._active.channel is standby
