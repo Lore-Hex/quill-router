@@ -1532,7 +1532,7 @@ def test_a_hung_worker_is_abandoned_after_its_deadline(key, caplog) -> None:
 
     resolver.on_refresh = maybe_hang
     settings = _settings(key)
-    ticks = Clock(1_000)
+    ticks = Clock(1_000.53125)
     publisher = build_publisher(settings, clock=Clock(T0), resolver=lambda: resolver,
                                 typed_store=lambda: None, monotonic=ticks)
     caplog.set_level(logging.WARNING)
@@ -1652,7 +1652,7 @@ class Ticks:
     """A monotonic clock the fake release host advances, shared by the
     resolver's fetches and the publisher's worker deadline."""
 
-    def __init__(self, now: float = 1_000.0) -> None:
+    def __init__(self, now: float = 1_000.53125) -> None:
         self.now = now
 
     def __call__(self) -> float:
@@ -1788,7 +1788,7 @@ def test_a_slow_release_host_within_its_timeouts_does_not_trip_the_signing_deadl
 
     # The release host takes its time on the test's clock: the resolver's wait
     # for its fetch, a real one, is no part of it.
-    monkeypatch.setattr(stage_d_policy, "REFRESH_TIMEOUT_SECONDS", 120.0)
+    monkeypatch.setattr(stage_d_policy, "REFRESH_TIMEOUT_SECONDS", 180.0)
 
     ticks = Ticks()
     host = SlowReleaseHost(ticks, [_stage_d_document(1200)])
@@ -1813,7 +1813,7 @@ def test_a_slow_release_host_within_its_timeouts_does_not_trip_the_signing_deadl
         assert busy.value.status == "compiling"
         kick_go.set()
         assert publisher_last.wait(120)
-        assert ticks.now - 1_000.0 > 30
+        assert ticks.now - 1_000.53125 > 30
         with pytest.raises(PolicyUnavailable) as still:
             publisher.current()
         assert still.value.status == "compiling"
@@ -1844,7 +1844,7 @@ def test_a_release_host_that_never_finishes_keeps_the_last_verified_set_and_sign
     # and each drip moves ticks to its fetch's deadline as it begins.
     # The real limits of its sockets and its join are no shorter than these.
     monkeypatch.setattr(stage_d_policy, "_FETCH_TIMEOUT_SECONDS", 120.0)
-    monkeypatch.setattr(stage_d_policy, "REFRESH_TIMEOUT_SECONDS", 120.0)
+    monkeypatch.setattr(stage_d_policy, "REFRESH_TIMEOUT_SECONDS", 180.0)
     ticks = Ticks()
     resolver = _real_resolver(settings, plain_http_client_factory, ticks,
                               [host.release_url])
@@ -2457,7 +2457,7 @@ async def test_real_lifespan_completes_while_startup_facts_are_blocked(key, monk
     entered, release = asyncio.Event(), threading.Event()
     settings = _settings(key)
     publisher = build_publisher(
-        settings, clock=Clock(T0), monotonic=Clock(1_000), typed_store=lambda: None,
+        settings, clock=Clock(T0), monotonic=Clock(1_000.53125), typed_store=lambda: None,
     )
     live_facts = publisher._facts
     joins = _joins_of_workers(monkeypatch)

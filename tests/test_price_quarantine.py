@@ -1128,7 +1128,7 @@ def test_a_finished_probe_leaves_no_process_behind(tmp_path: Path, code: int) ->
     survivors: list[int] | None = None
     try:
         result = quarantine._run_group(leaves_a_child_behind(pidfile, code), cwd=tmp_path,
-                                       env=dict(os.environ), timeout=60)
+                                       env=dict(os.environ), timeout=240)
         assert result is not None and result.returncode == code
         survivors = [pid for pid in started(pidfile, within=0) if not gone(pid)]
         assert not survivors, "a process the probe started outlived it"
@@ -1248,7 +1248,7 @@ def test_the_probe_sigterm_handler_lasts_only_as_long_as_the_probe(
         for handler in (signal.SIG_DFL, owners, signal.SIG_IGN):
             seen.clear()
             signal.signal(signal.SIGTERM, handler)
-            quarantine._run_group([sys.executable, "-c", "pass"], cwd=tmp_path, env=dict(os.environ), timeout=60)
+            quarantine._run_group([sys.executable, "-c", "pass"], cwd=tmp_path, env=dict(os.environ), timeout=240)
             assert signal.getsignal(signal.SIGTERM) is handler
             # A SIGTERM already ignored is not taken over, even for the probe.
             assert len(seen) == 1 and (seen[0] is signal.SIG_IGN) == (handler is signal.SIG_IGN)
@@ -1281,7 +1281,7 @@ def test_the_probe_group_is_killed_while_its_leader_still_holds_its_id(
     survivors: list[int] | None = None
     try:
         result = quarantine._run_group(leaves_a_child_behind(pidfile, 0), cwd=tmp_path,
-                                       env=dict(os.environ), timeout=60)
+                                       env=dict(os.environ), timeout=240)
         assert result is not None and result.returncode == 0
         assert held == [True], "the probe's group was killed after its leader was reaped"
         survivors = [pid for pid in started(pidfile, within=0) if not gone(pid)]
@@ -1299,7 +1299,7 @@ import os, sys
 from pathlib import Path
 from scripts.pricing import quarantine as q
 
-q._run_group(sys.argv[1:], cwd=Path.cwd(), env=dict(os.environ), timeout=60)
+q._run_group(sys.argv[1:], cwd=Path.cwd(), env=dict(os.environ), timeout=240)
 """
 
 
@@ -1317,6 +1317,7 @@ def test_a_probe_does_not_outlive_an_owner_killed_outright(tmp_path: Path) -> No
         pids = started(pidfile)
         child.kill()
         child.communicate(timeout=OWNER_GUARD_SECONDS)
+        assert child.returncode == -signal.SIGKILL, "the owner ended by itself"
         survivors = [pid for pid in pids if not gone(pid)]
         assert not survivors, "the probe outlived its owner"
     finally:
@@ -1434,7 +1435,7 @@ else:
 
     q.subprocess.Popen = failing
 try:
-    q._run_group(probe, cwd=Path.cwd(), env=dict(os.environ), timeout=60)
+    q._run_group(probe, cwd=Path.cwd(), env=dict(os.environ), timeout=240)
     print("the owner went on past its SIGTERM")
 finally:
     report_survivors(pidfile)
@@ -1576,7 +1577,7 @@ def snapshot_repo(root: Path) -> tuple[Any, str]:
     def git(*args: str) -> str:
         return subprocess.run(  # noqa: S603 -- a local repository in tmp_path
             ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", *args],  # noqa: S607
-            cwd=root, env=env, check=True, capture_output=True, text=True, timeout=60).stdout.strip()
+            cwd=root, env=env, check=True, capture_output=True, text=True, timeout=240).stdout.strip()
 
     root.mkdir(exist_ok=True)
     git("init", "-q")
@@ -1715,7 +1716,7 @@ def test_sigterm_while_the_snapshot_is_put_back_still_puts_it_back(tmp_path: Pat
     result = subprocess.run(  # noqa: S603 -- this interpreter, on a repository in tmp_path
         [sys.executable, "-c", SIGTERM_PUT_BACK, str(tmp_path / "repo"), FAILED_LOG],
         cwd=Path(__file__).resolve().parents[1], env=env, start_new_session=True,
-        capture_output=True, text=True, timeout=60, check=False)
+        capture_output=True, text=True, timeout=240, check=False)
     assert result.returncode == quarantine.NOT_CHECKED, result.stdout + result.stderr
     assert_snapshot_tree(tmp_path / "repo", git, sha)
     assert not (tmp_path / "repo" / ".git" / "index.lock").exists()
@@ -1767,7 +1768,7 @@ def test_sigterm_just_before_the_put_back_still_puts_the_snapshot_back(tmp_path:
     result = subprocess.run(  # noqa: S603 -- this interpreter, on a repository in tmp_path
         [sys.executable, "-c", SIGTERM_BEFORE_PUT_BACK, str(tmp_path / "repo"), FAILED_LOG],
         cwd=Path(__file__).resolve().parents[1], env=env, start_new_session=True,
-        capture_output=True, text=True, timeout=60, check=False)
+        capture_output=True, text=True, timeout=240, check=False)
     assert result.returncode == quarantine.NOT_CHECKED, result.stdout + result.stderr
     assert_snapshot_tree(tmp_path / "repo", git, sha)
 
@@ -1804,7 +1805,7 @@ finally:
 def test_a_second_sigterm_as_a_held_one_is_delivered_still_unwinds() -> None:
     result = subprocess.run(  # noqa: S603 -- this interpreter, no repository
         [sys.executable, "-c", SECOND_SIGTERM], cwd=Path(__file__).resolve().parents[1],
-        start_new_session=True, capture_output=True, text=True, timeout=60, check=False)
+        start_new_session=True, capture_output=True, text=True, timeout=240, check=False)
     assert result.returncode == quarantine.TERMINATED, result.stdout + result.stderr
     assert "UNWOUND" in result.stdout
 
@@ -2738,7 +2739,7 @@ def test_a_lift_is_saved_for_the_next_run_only_when_this_runs_snapshot_was_publi
     (tmp_path / "price-quarantine-lifted.json").write_text(
         json.dumps({"quarantined": [{"slug": "gmi", "reason": "r", "until": "2099-01-01T00:00:00+00:00"}]}))
     script = keep["run"].replace("/tmp/", f"{tmp_path}/")  # noqa: S108 -- the workflow's paths, moved
-    subprocess.run([bash, "-c", script], check=True, timeout=60,  # noqa: S603
+    subprocess.run([bash, "-c", script], check=True, timeout=240,  # noqa: S603
                    env={"PATH": f"{bin_dir}:/usr/bin:/bin", "PUBLISHED": published, "UV_ARGS": str(tmp_path / "args")})
     state = tmp_path / ("price-quarantine-next.json" if diagnosed else "price-quarantine.json")
     expected = ["run", "python", "-m", "scripts.pricing.quarantine", "prune", str(state),

@@ -396,6 +396,7 @@ def test_fast_off_is_idle_healthy_and_logs_once(monkeypatch, caplog):
 
 
 def test_worker_runs_publishes_and_shutdown_is_prompt(fake_store, monkeypatch):
+    monkeypatch.setattr(worker, "_STARTED_WORKERS", [])
     published, loop_waiting = threading.Event(), threading.Event()
     events, woken, loop_threads, monitor_threads, sleeps = [], [], [], [], []
     joins = []
@@ -547,6 +548,7 @@ def test_busy_pass_publishes_without_hiding_backlog(fake_store, monkeypatch):
 
 
 def test_stalled_apply_stops_publication_and_bounded_shutdown(fake_store, monkeypatch):
+    monkeypatch.setattr(worker, "_STARTED_WORKERS", [])
     seed(fake_store[0], 2)
     for i, row in enumerate(fake_store[1].settle_outbox.values()):
         row["queue_shard"] = i
@@ -976,6 +978,7 @@ def test_rpc_progress_only_updates_liveness_not_fleet_health(fake_store, monkeyp
 
 
 def test_fast_failures_keep_monitor_alive_without_publication(fake_store, monkeypatch):
+    monkeypatch.setattr(worker, "_STARTED_WORKERS", [])
     # The worker's clock advances one step per failed pass, so the liveness age
     # the monitor and /health read follows completed passes, not how promptly a
     # loaded runner schedules the loop thread. On real time, a 50 ms window

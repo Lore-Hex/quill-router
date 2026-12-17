@@ -614,9 +614,7 @@ def test_a_waiting_settle_goes_before_a_reserve_that_arrived_first(
 ) -> None:
     store, db, key = prod_store
     store.trust_settings = _gate_settings()
-    authorized = _authorize_route(key, "gate-order-settle")
     caplog.set_level(logging.INFO, logger=workspace_billing_gate.__name__)
-    caplog.clear()
     order: list[str | None] = []
     original = FakeSpannerDatabase.run_in_transaction
 
@@ -631,7 +629,8 @@ def test_a_waiting_settle_goes_before_a_reserve_that_arrived_first(
     waiting = threading.Semaphore(0)  # One for each wait begun.
     with pytest.MonkeyPatch.context() as patch:
         _install_fake_clock(patch, fresh_gate, store, on_wait=lambda _limit: waiting.release())
-        store._credit_shard_counts._put(WORKSPACE, 1)
+        authorized = _authorize_route(key, "gate-order-settle")
+        caplog.clear()
         # Another of the workspace's transactions holds the slot.
         holder, _passed = fresh_gate.acquire(
             WORKSPACE, width=1, max_waiters=8, wait_seconds=HANG_GUARD_SECONDS,
@@ -686,9 +685,6 @@ def test_a_caller_past_the_wait_bound_runs_as_before_and_is_charged_once(
     store, db, key = prod_store
     store.trust_settings = _gate_settings(workspace_billing_gate_wait_ms=20)
     caplog.set_level(logging.INFO, logger=workspace_billing_gate.__name__)
-    first = _authorize_route(key, "gate-bound-first")
-    second = _authorize_route(key, "gate-bound-second")
-    caplog.clear()
     inside = threading.Event()
     release = threading.Event()
     original = FakeSpannerDatabase.run_in_transaction
@@ -705,7 +701,9 @@ def test_a_caller_past_the_wait_bound_runs_as_before_and_is_charged_once(
     results: dict[str, dict[str, Any]] = {}
     with pytest.MonkeyPatch.context() as patch:
         _now, waits = _install_fake_clock(patch, fresh_gate, store, expire_waits=True)
-        store._credit_shard_counts._put(WORKSPACE, 1)
+        first = _authorize_route(key, "gate-bound-first")
+        second = _authorize_route(key, "gate-bound-second")
+        caplog.clear()
         patch.setattr(FakeSpannerDatabase, "run_in_transaction", run)
         slow = threading.Thread(
             target=lambda: results.__setitem__("first", _settle_route(first)[0]),
@@ -904,9 +902,9 @@ def test_a_settle_is_never_gated_on_a_guess_about_the_shard_count(
     store, db, key = prod_store
     store.trust_settings = _gate_settings()
     caplog.set_level(logging.INFO, logger=workspace_billing_gate.__name__)
-    authorized = [_authorize_route(key, f"gate-unknown-{index}") for index in range(3)]
     with pytest.MonkeyPatch.context() as patch:
         _now, waits = _install_fake_clock(patch, fresh_gate, store, expire_waits=True)
+        authorized = [_authorize_route(key, f"gate-unknown-{index}") for index in range(3)]
         # Another settle of the workspace holds the slot for the whole test, as a
         # slow settle on another shard would.
         holder, _passed = fresh_gate.acquire(
@@ -1265,11 +1263,10 @@ def test_one_requests_two_gated_transactions_share_one_allowance(
     store, db, key = prod_store
     store.trust_settings = _gate_settings(workspace_billing_gate_wait_ms=150)
     caplog.set_level(logging.INFO, logger=workspace_billing_gate.__name__)
-    authorized = _authorize_route(key, "gate-allowance")
     inline = INTERNAL.model_copy(update={"settle_contention_defers_to_drain": False})
     with pytest.MonkeyPatch.context() as contended:
         _now, _waits = _install_fake_clock(contended, fresh_gate, store, expire_waits=True)
-        store._credit_shard_counts._put(WORKSPACE, 1)
+        authorized = _authorize_route(key, "gate-allowance")
         holder, _passed = fresh_gate.acquire(
             WORKSPACE, width=1, max_waiters=8, wait_seconds=HANG_GUARD_SECONDS,
         )
