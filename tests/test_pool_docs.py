@@ -798,10 +798,18 @@ def test_pool_providers_page_explains_the_request_headers(pool_client: TestClien
     ) in text
     assert pricing.CACHED_WEIGHT == 1
     assert (
+        "To read the price as dollars per 1M tokens, "
         f"divide it by 1,000,000,000 for cached input, then multiply by {pricing.INPUT_WEIGHT} "
         f"for input or by {pricing.OUTPUT_WEIGHT} for output"
     ) in text
     assert "before Pool's fee" in text
+
+    # Native adapters send neither header, and no ordinary request carries one.
+    assert (
+        "On an OpenAI-compatible endpoint, every Pool request carries these two headers. "
+        "Your other TrustedRouter requests carry neither."
+    ) in text
+    assert "On an OpenAI-compatible endpoint, two headers mark them as Pool work." in _collapsed_text(soup)
 
 
 def test_pool_providers_page_service_surface_isolation() -> None:
