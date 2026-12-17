@@ -15,6 +15,20 @@ from tests.pinned_manifests import build_manifest_rows
 from trusted_router.provider_contracts import provider_route_reviewed_hold
 
 CATALOG_URL = "https://inference.phala.com/v1/models"
+
+
+def test_phala_qwen_derivative_keeps_its_exact_identity() -> None:
+    native = "phala/qwen4-35b-a3b-uncensored"
+    price = {"prompt": "0.00000006", "completion": "0.00000036"}
+    rows, mapping = phala._discoverable_rows([
+        {"id": native, "pricing": price},
+        {"id": "phala/qwen4-35b-a3b-uncensored-latest", "pricing": price},
+    ])
+    assert mapping == {native: native}
+    assert [row["id"] for row in rows] == [native]
+    assert phala._discoverable_rows([{"id": native}]) == ([], {})
+
+
 EMBEDDINGS_URL = "https://inference.phala.com/v1/embeddings/models"
 EMBEDDING = {
     "id": "qwen/qwen3-embedding-8b", "is_tee": True, "providers": ["phala"],

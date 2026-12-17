@@ -210,6 +210,7 @@ PROVIDER_JURISDICTION_UNVERIFIED: dict[str, str] = {
             "inception",
             "krea",
             "liquid",
+            "lithosai",
             "particle",
             "primalabs",
             "mancer",
@@ -1044,11 +1045,15 @@ PROVIDERS: dict[str, Provider] = {
         slug="friendli",
         name="FriendliAI",
         supports_prepaid=True,
+        stores_content=False,
+        provider_zero_data_retention=True,
         provider_policy=(
-            "No provider-ZDR claim is tracked here. Friendli's legal/privacy "
-            "terms are linked for users who need to review API data handling."
+            "FriendliAI states that its serverless Model API does not retain or log "
+            "prompts or responses after processing and does not use them for training. "
+            "TrustedRouter does not route through Dedicated Endpoints, where customers "
+            "can opt into content logging."
         ),
-        provider_policy_url="https://friendli.ai/terms",
+        provider_policy_url="https://learn.friendli.ai/articles/7463982206-zero-data-retention",
         # FriendliAI's own terms name FriendliAI Corp. with a San Francisco, CA
         # address, apply the laws of the State of California, and place
         # non-arbitrated disputes in San Francisco County courts.
@@ -2173,6 +2178,27 @@ PROVIDERS: dict[str, Provider] = {
         ),
         provider_policy_url="https://trust.coralbricks.ai/",
     ),
+    "hetzner": Provider(
+        slug="hetzner", name="Hetzner", supports_embeddings=True,
+        supports_prepaid=True, supports_byok=False,
+        provider_headquarters_country=PROVIDER_JURISDICTION_DE,
+        stores_content=False, provider_zero_data_retention=True,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy=(
+            "Hetzner publishes EU hosting and zero retention for its Inference API. "
+            "This is a provider declaration, not independently attested inference."
+        ),
+        provider_policy_url="https://docs.hetzner.com/ai/inference-api/data-protection/",
+    ),
+    "lithosai": Provider(
+        slug="lithosai", name="LithosAI", supports_prepaid=True, supports_byok=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy=(
+            "Direct LithosAI inference with separate pricing by model and speed tier. "
+            "No verified retention, residency or confidential compute claim."
+        ),
+        provider_policy_url="https://docs.lithosai.com/",
+    ),
     "doubleword": Provider(
         slug="doubleword", name="Doubleword", supports_prepaid=True, supports_byok=False, supports_embeddings=True,
         provider_headquarters_country="GB", stores_content=True, provider_zero_data_retention=False,
@@ -2634,6 +2660,8 @@ GATEWAY_PREPAID_PROVIDER_SLUGS = frozenset(
         "particle",
         "primalabs",
         "doubleword",
+        "hetzner",
+        "lithosai",
         "coralbricks",
         "boundless",
         "zro",
