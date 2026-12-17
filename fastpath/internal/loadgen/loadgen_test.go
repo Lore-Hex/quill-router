@@ -44,6 +44,8 @@ type fakeGateway struct {
 	// terminal's place.
 	settle func(frontdoor.SettleOf) (frontdoor.TerminalAnswer, error)
 	refund func(frontdoor.RefundOf) (frontdoor.TerminalAnswer, error)
+	// takes is how long each answer takes, before what its function does.
+	takes time.Duration
 }
 
 func (f *fakeGateway) called(kind string) {
@@ -59,6 +61,7 @@ func (f *fakeGateway) Authorize(_ context.Context, a frontdoor.AuthorizeOf) (fro
 	f.authorizes = append(f.authorizes, a)
 	f.called("authorize")
 	f.mu.Unlock()
+	time.Sleep(f.takes)
 	return f.authorize(a)
 }
 
@@ -68,6 +71,7 @@ func (f *fakeGateway) Heartbeat(_ context.Context, hb frontdoor.HeartbeatOf) (fr
 	f.heartbeats = append(f.heartbeats, hb)
 	f.called("heartbeat")
 	f.mu.Unlock()
+	time.Sleep(f.takes)
 	return f.heartbeat(hb)
 }
 
@@ -78,6 +82,7 @@ func (f *fakeGateway) Settle(_ context.Context, s frontdoor.SettleOf) (frontdoor
 	f.called("settle")
 	n := len(f.settles)
 	f.mu.Unlock()
+	time.Sleep(f.takes)
 	if f.settle != nil {
 		return f.settle(s)
 	}
@@ -91,6 +96,7 @@ func (f *fakeGateway) Refund(_ context.Context, r frontdoor.RefundOf) (frontdoor
 	f.called("refund")
 	n := len(f.refunds)
 	f.mu.Unlock()
+	time.Sleep(f.takes)
 	if f.refund != nil {
 		return f.refund(r)
 	}
@@ -112,6 +118,7 @@ func granted(seq int64) time.Time {
 func admitting(t *testing.T) *fakeGateway {
 	t.Helper()
 	f := &fakeGateway{
+		takes: 370 * time.Microsecond,
 		heartbeat: func(hb frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error) {
 			return frontdoor.HeartbeatAnswer{Status: frontdoor.Accepted, Deadline: granted(hb.GatewaySeq)}, nil
 		},
@@ -134,8 +141,9 @@ func admitting(t *testing.T) *fakeGateway {
 	return f
 }
 
-// answersTake makes each of gw's answers take its time.
+// answersTake makes each of gw's answers take this time instead.
 func answersTake(gw *fakeGateway, authorize, heartbeat, terminal time.Duration) {
+	gw.takes = 0
 	a, h, tm := gw.authorize, gw.heartbeat, gw.terminal
 	gw.authorize = func(of frontdoor.AuthorizeOf) (frontdoor.Authorized, error) {
 		time.Sleep(authorize)
@@ -581,6 +589,7 @@ func TestHeartbeatsKeepTheirSchedule(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		const every, answerTakes = 150 * time.Millisecond, 120_345 * time.Microsecond
 		gw := admitting(t)
+		gw.takes = 0 // the times below are exact
 		accept := gw.heartbeat
 		gw.heartbeat = func(hb frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error) {
 			time.Sleep(answerTakes)
@@ -718,6 +727,7 @@ func TestATerminalIsRetriedAsTheEnclaveDoes(t *testing.T) {
 		}
 
 		lost := admitting(t)
+		lost.takes = 0 // the times below are exact
 		lost.terminal = func(int) (frontdoor.TerminalAnswer, error) {
 			return frontdoor.TerminalAnswer{Status: frontdoor.Failed}, nil
 		}
@@ -845,7 +855,8 @@ func TestAnAuthorizeNotAdmittedEndsTheGeneration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(gw.heartbeats) != 0 || len(gw.settles) != 0 || len(gw.refunds) != 0 || rep.Started != 1 {
+			if len(gw.authorizes) != 1 || len(gw.heartbeats) != 0 || len(gw.settles) != 0 || len(gw.refunds) != 0 ||
+				rep.Started != 1 {
 				t.Fatalf("%s: sent more, %+v", name, rep)
 			}
 			// An answer's latency is kept, whatever it says; a call that
@@ -867,6 +878,7 @@ func TestAnAuthorizeNotAdmittedEndsTheGeneration(t *testing.T) {
 func TestTheRateIsKept(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		a, b := admitting(t), admitting(t)
+		a.takes, b.takes = 0, 0 // the times below are exact
 		cfg := config(a)
 		cfg.Gateways = []Gateway{a, b}
 		cfg.Rate, cfg.Duration, cfg.Mix.StreamShare = 400, time.Second, 0
@@ -1220,6 +1232,7 @@ func TestADrawLandsOnAWeight(t *testing.T) {
 func TestTheRetryQueueServesInTurn(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		gw := admitting(t)
+		gw.takes = 0 // the times below are exact
 		serving, release := make(chan struct{}), make(chan struct{})
 		var mu sync.Mutex
 		var sent []string
@@ -1263,6 +1276,7 @@ func TestTheRetryQueueServesInTurn(t *testing.T) {
 func TestAFullRetryQueueDropsItsOldest(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		gw := admitting(t)
+		gw.takes = 0 // the times below are exact
 		serving, release := make(chan struct{}), make(chan struct{})
 		var mu sync.Mutex
 		var sent []string
@@ -1370,6 +1384,7 @@ func TestARateIsTheDecimalWritten(t *testing.T) {
 func TestAHeartbeatsTriesShareItsWait(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		gw := admitting(t)
+		gw.takes = 0 // the times below are exact
 		var mu sync.Mutex
 		var deadlines []time.Time
 		var firstAt time.Time
@@ -1578,6 +1593,7 @@ func TestEachEnclaveRetriesOnItsOwn(t *testing.T) {
 func TestTheRetryQueueIsServedInItsOrder(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		gw := admitting(t)
+		gw.takes = 0 // the times below are exact
 		serving, release := make(chan struct{}), make(chan struct{})
 		var mu sync.Mutex
 		var served []string
