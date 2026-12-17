@@ -177,7 +177,7 @@ func interceptedStore(t *testing.T, prefix string,
 	if emulator == nil {
 		t.Skip(skipped)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), guard)
 	defer cancel()
 	dbName := storetest.UniqueID(prefix)[:20]
 	rawDB, err := emulator.Database(ctx, dbName, nil)
@@ -697,7 +697,7 @@ func TestBackfillLeaseIDsSkipsRowSettledOrSetBetweenWalkAndWrite(t *testing.T) {
 	mutated := 0
 	s.backfillBeforeWrite = func(authID string) {
 		mutated++
-		mctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		mctx, cancel := context.WithTimeout(ctx, guard)
 		defer cancel()
 		var err error
 		if authID == "a-filled" {
@@ -766,7 +766,7 @@ func TestBackfillLeaseIDsReportsLateRowDeletedBetweenWalkAndCheck(t *testing.T) 
 	mutated := 0
 	s.backfillBeforeWrite = func(authID string) {
 		mutated++
-		mctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		mctx, cancel := context.WithTimeout(ctx, guard)
 		defer cancel()
 		_, err := db.ReadWriteTransaction(mctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 			if authID == "a-gone-auth" {
@@ -814,7 +814,7 @@ func TestBackfillLeaseIDsLostCommitReply(t *testing.T) {
 	retiredAt := checkedAt.Add(-2 * time.Hour)
 
 	t.Run("late rows are never committed so lost reply and rerun preserve them", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, guard)
 		defer cancel()
 		var commits atomic.Int32
 		s, rawDB, _ := interceptedStore(t, "bflost1", func(_ context.Context, method string, _ any, invoke func() error) error {
@@ -862,7 +862,7 @@ func TestBackfillLeaseIDsLostCommitReply(t *testing.T) {
 	})
 
 	t.Run("early row lost commit reply as Aborted retries callback after write", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, guard)
 		defer cancel()
 		var commits atomic.Int32
 		var firstCommitErr atomic.Pointer[error]
@@ -907,7 +907,7 @@ func TestBackfillLeaseIDsLostCommitReply(t *testing.T) {
 	})
 
 	t.Run("early row lost commit reply fails run then rerun still reports late row", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, guard)
 		defer cancel()
 		var failFirst atomic.Bool
 		failFirst.Store(true)
@@ -1210,7 +1210,7 @@ func TestBackfillLeaseIDsNotFoundPropagatesAndErrorsSanitized(t *testing.T) {
 			name = "apply_notfound_lease"
 		}
 		t.Run(name, func(t *testing.T) {
-			sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			sctx, cancel := context.WithTimeout(ctx, guard)
 			defer cancel()
 			s, rawDB, _ := interceptedStore(t, "bfnf", nil, func(_ context.Context, _ string, msg any) error {
 				if r, ok := msg.(*spannerpb.ReadRequest); ok && r.GetTable() == "tr_lease" {
@@ -1227,7 +1227,7 @@ func TestBackfillLeaseIDsNotFoundPropagatesAndErrorsSanitized(t *testing.T) {
 	}
 
 	t.Run("notfound_auth_recheck_propagates", func(t *testing.T) {
-		sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		sctx, cancel := context.WithTimeout(ctx, guard)
 		defer cancel()
 		var authReads atomic.Int32
 		s, rawDB, _ := interceptedStore(t, "bfnfa", nil, func(_ context.Context, _ string, msg any) error {
@@ -1246,7 +1246,7 @@ func TestBackfillLeaseIDsNotFoundPropagatesAndErrorsSanitized(t *testing.T) {
 	})
 
 	t.Run("walk_error_sanitized", func(t *testing.T) {
-		sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		sctx, cancel := context.WithTimeout(ctx, guard)
 		defer cancel()
 		s, _, _ := interceptedStore(t, "bfwalkerr", nil, func(_ context.Context, _ string, msg any) error {
 			if r, ok := msg.(*spannerpb.ExecuteSqlRequest); ok && strings.Contains(r.GetSql(), "tr_reservation") {
@@ -1286,7 +1286,7 @@ func TestBackfillLeaseIDsNotFoundPropagatesAndErrorsSanitized(t *testing.T) {
 	})
 
 	t.Run("later_page_failed_precondition_keeps_earlier_commit", func(t *testing.T) {
-		sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		sctx, cancel := context.WithTimeout(ctx, guard)
 		defer cancel()
 		var resPages atomic.Int32
 		var sawReadTS atomic.Bool
@@ -1403,7 +1403,7 @@ func TestBackfillLeaseIDsRacesRetirementAndDeletion(t *testing.T) {
 		hookRan := false
 		s.backfillBeforeWrite = func(string) {
 			hookRan = true
-			rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			rctx, cancel := context.WithTimeout(ctx, guard)
 			defer cancel()
 			rr, err := s.RetireLease(rctx, ref)
 			if err != nil {
@@ -1448,7 +1448,7 @@ func TestBackfillLeaseIDsRacesRetirementAndDeletion(t *testing.T) {
 		hookRan := false
 		s.backfillBeforeWrite = func(string) {
 			hookRan = true
-			dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			dctx, cancel := context.WithTimeout(ctx, guard)
 			defer cancel()
 			_, err := db.ReadWriteTransaction(dctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 				_, err := txn.Update(ctx, spanner.Statement{
@@ -2251,7 +2251,7 @@ func TestBackfillLeaseIDsReservationLinkageAndCrossPhase(t *testing.T) {
 		}
 
 		execSQL := func(label, sql string, params map[string]any) {
-			mctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			mctx, cancel := context.WithTimeout(ctx, guard)
 			defer cancel()
 			if _, err := db.ReadWriteTransaction(mctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 				_, err := txn.Update(ctx, spanner.Statement{SQL: sql, Params: params})
@@ -2503,7 +2503,7 @@ func TestBackfillLeaseIDsAlreadySetAndConcurrentFillRequireLiveLease(t *testing.
 				envelopePayload("a-fill-miss", "r-fill-miss", ws, "cur|"+ws+"|"+missingLease))
 
 			s.backfillBeforeWrite = func(authID string) {
-				mctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				mctx, cancel := context.WithTimeout(ctx, guard)
 				defer cancel()
 				_, err := db.ReadWriteTransaction(mctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 					var target string
@@ -2577,7 +2577,7 @@ func TestBackfillLeaseIDsCandidateKeepsEnvelopeIdentity(t *testing.T) {
 				envelopePayload("a-null-p", "r-null-p", ws, "cur|"+ws+"|"+lease))
 
 			s.backfillBeforeWrite = func(authID string) {
-				mctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				mctx, cancel := context.WithTimeout(ctx, guard)
 				defer cancel()
 				if _, err := db.ReadWriteTransaction(mctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 					_, err := txn.Update(ctx, spanner.Statement{
@@ -2634,7 +2634,7 @@ func TestBackfillLeaseIDsCandidateKeepsEnvelopeIdentity(t *testing.T) {
 			}
 
 			s.backfillBeforeWrite = func(authID string) {
-				mctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				mctx, cancel := context.WithTimeout(ctx, guard)
 				defer cancel()
 				_, err := db.ReadWriteTransaction(mctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 					switch authID {
@@ -2726,7 +2726,7 @@ func TestBackfillLeaseIDsDeletedAuthWithOpenReservation(t *testing.T) {
 				envelopePayload("a-gone-auth", "r-gone-auth", ws, "cur|"+ws+"|"+lease))
 
 			s.backfillBeforeWrite = func(authID string) {
-				mctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				mctx, cancel := context.WithTimeout(ctx, guard)
 				defer cancel()
 				if _, err := db.ReadWriteTransaction(mctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 					_, err := txn.Update(ctx, spanner.Statement{
@@ -2767,7 +2767,7 @@ func TestBackfillLeaseIDsDeletedAuthWithOpenReservation(t *testing.T) {
 			envelopePayload("a-del-set", "r-del-set", ws, testEnv("cur", ws, lease, "a-del-set")))
 
 		s.backfillBeforeWrite = func(authID string) {
-			mctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			mctx, cancel := context.WithTimeout(ctx, guard)
 			defer cancel()
 			if _, err := db.ReadWriteTransaction(mctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 				if _, err := txn.Update(ctx, spanner.Statement{
@@ -2921,7 +2921,7 @@ func TestBackfillLeaseIDsKeyIdentity(t *testing.T) {
 		}
 
 		s.backfillBeforeWrite = func(authID string) {
-			mctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			mctx, cancel := context.WithTimeout(ctx, guard)
 			defer cancel()
 			_, err := db.ReadWriteTransaction(mctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 				switch authID {
@@ -3197,7 +3197,7 @@ func TestBackfillLeaseIDsDeletedAuthClearedOrRepointed(t *testing.T) {
 				envelopePayload("a-gone-auth", "r-gone-auth", ws, testEnv("cur", ws, lease, "a-gone-auth")))
 
 			s.backfillBeforeWrite = func(authID string) {
-				mctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				mctx, cancel := context.WithTimeout(ctx, guard)
 				defer cancel()
 				if _, err := db.ReadWriteTransaction(mctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 					if _, err := txn.Update(ctx, spanner.Statement{
@@ -3269,7 +3269,7 @@ func TestBackfillLeaseIDsDeletedAuthClearedOrRepointed(t *testing.T) {
 				name := strings.TrimPrefix(authID, "a-")
 				rid := "r-" + name
 				repID := "a-rep-" + name
-				mctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				mctx, cancel := context.WithTimeout(ctx, guard)
 				defer cancel()
 				_, err := db.ReadWriteTransaction(mctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 					if _, err := txn.Update(ctx, spanner.Statement{
@@ -3425,7 +3425,7 @@ func TestBackfillLeaseIDsEndOfLifeWithoutEnvelope(t *testing.T) {
 				if authID == "a-cand-late" {
 					payload = `{"fastpath_envelope":null,"fastpath_end_of_life":"2026-12-15T14:00:00Z"}`
 				}
-				mctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				mctx, cancel := context.WithTimeout(ctx, guard)
 				defer cancel()
 				if _, err := db.ReadWriteTransaction(mctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 					_, err := txn.Update(ctx, spanner.Statement{
@@ -4839,7 +4839,7 @@ func TestBackfillLeaseIDsRound8ReviewChecks(t *testing.T) {
 						if authID != "A" {
 							return
 						}
-						mctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+						mctx, cancel := context.WithTimeout(ctx, guard)
 						defer cancel()
 						if _, err := db.ReadWriteTransaction(mctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 							for _, st := range []spanner.Statement{
@@ -4887,7 +4887,7 @@ func TestBackfillLeaseIDsRound8ReviewChecks(t *testing.T) {
 				envelopePayload("a-1", "r-1", ws, testEnv("cur", ws, lease, "a-1")))
 			badUnleased := `{"id":"a-rep","workspace_id":"` + ws + `","key_hash":"kh","credit_reservation_id":"r-other","model_id":"m","provider":"p","usage_type":"Credits","estimated_microdollars":1,"settled":false,"settlement":"local"}`
 			s.backfillBeforeWrite = func(authID string) {
-				mctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				mctx, cancel := context.WithTimeout(ctx, guard)
 				defer cancel()
 				if _, err := db.ReadWriteTransaction(mctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 					if _, err := txn.Update(ctx, spanner.Statement{SQL: `DELETE FROM tr_gateway_authorization WHERE authorization_id = 'a-1'`}); err != nil {
@@ -4976,7 +4976,7 @@ func TestBackfillLeaseIDsRound8ReviewChecks(t *testing.T) {
 				if authID != "a-1" {
 					return
 				}
-				mctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				mctx, cancel := context.WithTimeout(ctx, guard)
 				defer cancel()
 				if _, err := db.ReadWriteTransaction(mctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 					_, err := txn.Update(ctx, spanner.Statement{

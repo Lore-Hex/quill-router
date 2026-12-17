@@ -15,6 +15,9 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+// guard is a real time that no passing test comes near.
+const guard = 2 * time.Minute
+
 type stubClientStream struct {
 	ctx         context.Context
 	headerCalls atomic.Int32
@@ -56,7 +59,7 @@ func (s *stubClientStream) RecvMsg(any) error {
 }
 
 func TestFaultStreamInterceptorInjectsAndCancelsWithoutBlockingHeader(t *testing.T) {
-	parentCtx, parentCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	parentCtx, parentCancel := context.WithTimeout(context.Background(), guard)
 	defer parentCancel()
 
 	wantErr := status.Error(codes.PermissionDenied, "injected")
@@ -123,7 +126,7 @@ func TestFaultStreamInterceptorInjectsAndCancelsWithoutBlockingHeader(t *testing
 }
 
 func TestFaultStreamInterceptorPassThroughCancelsOnEOF(t *testing.T) {
-	parentCtx, parentCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	parentCtx, parentCancel := context.WithTimeout(context.Background(), guard)
 	defer parentCancel()
 
 	wantMD := metadata.Pairs("k", "v")

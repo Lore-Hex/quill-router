@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"cloud.google.com/go/spanner"
@@ -28,6 +29,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/settlelog"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
@@ -84,10 +86,8 @@ type flaky struct {
 	gone      bool
 	failStage int
 	commits   [][]store.CommitRequest
-	// finding, when set, is told of each FindLease, which then waits for
-	// found to close, whatever its context; staging and staged do as much
-	// for StageRecords.
-	finding, found  chan struct{}
+	// staging, when set, is told of each StageRecords, which then waits for
+	// staged to close, whatever its context.
 	staging, staged chan struct{}
 	onLoad          func(error)
 }
@@ -105,13 +105,6 @@ func (f *flaky) take(n *int) bool {
 var errInjected = errors.New("a failure the test injected")
 
 func (f *flaky) FindLease(ctx context.Context, id string) (store.LeaseRef, error) {
-	if f.finding != nil {
-		select {
-		case f.finding <- struct{}{}:
-		default:
-		}
-		<-f.found
-	}
 	if f.take(&f.failFind) {
 		return store.LeaseRef{}, errInjected
 	}
@@ -634,23 +627,34 @@ func (s fakeSource) Receive(ctx context.Context, handle func(context.Context, De
 // TestRunCommitsOnItsOwn: Run commits every CommitEvery, and returns once
 // ctx ends.
 func TestRunCommitsOnItsOwn(t *testing.T) {
-	f := newRuntimeFixture(t)
-	rt := f.runtime(func(c *Config) { c.CommitEvery = 5 * time.Millisecond })
-	ds := []*fakeDelivery{on(t, f.ref, settle(1, "a", 40, 0)), on(t, f.ref, settle(2, "b", 7, 0))}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- rt.Run(ctx, fakeSource{ds}) }()
-	deadline := time.Now().Add(10 * time.Second)
-	for !slices.Equal(acks(ds...), []int{1, 1}) {
-		if time.Now().After(deadline) {
-			t.Fatalf("acknowledged %v", acks(ds...))
+	bubble.Test(t, func(t *testing.T) {
+		rt, _, refs := offline(t, 1, func(c *Config) { c.CommitEvery = 5 * time.Millisecond })
+		ds := []*fakeDelivery{on(t, refs[0], settle(1, "a", 40, 0)), on(t, refs[0], settle(2, "b", 7, 0))}
+		later := on(t, refs[0], settle(3, "c", 7, 0))
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- rt.Run(ctx, fakeSource{ds}) }()
+		acked := func(at string, want ...int) {
+			t.Helper()
+			synctest.Wait()
+			if got := acks(append(ds, later)...); !slices.Equal(got, want) {
+				t.Fatalf("acknowledged %s: %v, want %v", at, got, want)
+			}
 		}
-		time.Sleep(time.Millisecond)
-	}
-	cancel()
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
+		time.Sleep(5*time.Millisecond - 1)
+		acked("before the first round", 0, 0, 0)
+		time.Sleep(1)
+		acked("at the first round", 1, 1, 0)
+		handleAll(rt, later)
+		time.Sleep(5*time.Millisecond - 1)
+		acked("before the second round", 1, 1, 0)
+		time.Sleep(1)
+		acked("at the second round", 1, 1, 1)
+		cancel()
+		if err := atOnce(t, "Run, its context ended", done); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 // TestACommitsFaultsAreTold: a person is told of an audit fault, and of a
@@ -723,7 +727,7 @@ func TestAFailedReadAgainHoldsUpOnlyItsLease(t *testing.T) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(10 * time.Second):
+	case <-time.After(guard):
 		t.Fatal("a lease whose reads fail held up the round")
 	}
 	if got := acks(b1, c1); !slices.Equal(got, []int{1, 1}) {
@@ -836,7 +840,7 @@ func TestARecoveryNeverWaitsForTheLease(t *testing.T) {
 	}()
 	select {
 	case <-started:
-	case <-time.After(5 * time.Second):
+	case <-time.After(guard):
 		t.Fatal("starting a lease's read again waited for the handler that holds it")
 	}
 	h.mu.Unlock()
@@ -888,28 +892,45 @@ func (s leftSource) Receive(ctx context.Context, handle func(context.Context, De
 // left running has ended. The handler is held in a read that does not end
 // with ctx; Run waits for it past ctx's end, and returns once it ends.
 func TestRunWaitsForItsHandlers(t *testing.T) {
-	f := newRuntimeFixture(t)
-	f.store.finding, f.store.found = make(chan struct{}, 1), make(chan struct{})
-	rt := f.runtime()
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- rt.Run(ctx, leftSource{d: on(t, f.ref, settle(1, "a", 40, 0))}) }()
-	<-f.store.finding
-	cancel()
-	select {
-	case <-done:
-		t.Fatal("Run returned while its handler ran")
-	case <-time.After(300 * time.Millisecond):
-	}
-	close(f.store.found)
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
+	bubble.Test(t, func(t *testing.T) {
+		rt, ms, refs := offline(t, 1, func(c *Config) { c.stall = 2 * time.Hour })
+		held := &heldFind{memStore: ms, finding: make(chan struct{}), found: make(chan struct{})}
+		rt.cfg.Store = held
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- rt.Run(ctx, leftSource{d: on(t, refs[0], settle(1, "a", 40, 0))}) }()
+		<-held.finding
+		cancel()
+		time.Sleep(time.Hour)
+		select {
+		case err := <-done:
+			t.Fatalf("Run returned %v while its handler ran", err)
+		default:
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("Run did not return once its handler ended")
-	}
+		close(held.found)
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("Run did not return once its handler ended")
+		}
+	})
+}
+
+// heldFind is a store in memory whose one FindLease closes finding, then
+// waits for found to close, whatever its context.
+type heldFind struct {
+	*memStore
+	finding, found chan struct{}
+}
+
+func (h *heldFind) FindLease(ctx context.Context, id string) (store.LeaseRef, error) {
+	close(h.finding)
+	<-h.found
+	return h.memStore.FindLease(ctx, id)
 }
 
 // TestABehindReadTellsWhatTheRowHolds: a member that read the lease open
@@ -4539,7 +4560,7 @@ func TestDrainCapacityPauseDeterministic(t *testing.T) {
 				t.Fatalf("commit ran while h.mu was held: %d calls", got)
 			}
 			h.mu.Unlock()
-			within(t, 5*time.Second, "contended commitAll", func() { <-done })
+			within(t, "contended commitAll", func() { <-done })
 
 			if mode == "success" {
 				if !slices.Equal(acks(t1, t2, t3, t4), []int{1, 1, 1, 1}) || !slices.Equal(ackOrder, []int{1, 2, 3, 4}) {
@@ -4613,91 +4634,89 @@ func TestLostReplyPausedSuffixFIFOOffline(t *testing.T) {
 func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 	// (a) Slow-success serial split batches exceeding stall while each call is under deadline.
 	t.Run("slow-success multi-batch round does not stall", func(t *testing.T) {
-		ms := newMemStore()
-		t0 := time.Date(2026, 12, 16, 1, 5, 10, 0, time.UTC)
-		clock := &fakeClock{t: t0}
-		ms.now = clock.now
-		const nLeases = 6
-		const perCall = 20 * time.Millisecond
-		const stall = 80 * time.Millisecond
-		for i := range nLeases {
-			r := store.LeaseRef{Workspace: "ws-ss", LeaseID: fmt.Sprintf("L%d", i)}
-			ms.addLease(store.Lease{Ref: r, State: "open", Allocation: 1000, Granted: 1000})
-		}
-		ms.onCommit = func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
-			// Each call finishes in 20ms (< stall=80ms, < deadline=500ms); 6 serial calls = 120ms > stall.
-			timer := time.NewTimer(perCall)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return nil, time.Time{}, ctx.Err(), true
-			case <-timer.C:
+		bubble.Test(t, func(t *testing.T) {
+			ms := newMemStore()
+			t0 := time.Date(2026, 12, 16, 1, 5, 10, 0, time.UTC)
+			clock := &fakeClock{t: t0}
+			ms.now = clock.now
+			const nLeases = 6
+			const perCall = 20 * time.Millisecond
+			const stall = 80 * time.Millisecond
+			for i := range nLeases {
+				r := store.LeaseRef{Workspace: "ws-ss", LeaseID: fmt.Sprintf("L%d", i)}
+				ms.addLease(store.Lease{Ref: r, State: "open", Allocation: 1000, Granted: 1000})
 			}
-			clock.advance(perCall)
-			ms.mu.Lock()
-			res, ts := ms.applyCommitLocked(reqs)
-			ms.mu.Unlock()
-			return res, ts, nil, true
-		}
-		rt, _, _ := newOfflineRuntime(t, ms, clock, func(c *Config) {
-			c.CommitEvery = 10 * time.Millisecond
-			c.deadline = 500 * time.Millisecond
-			c.stall = stall
-			c.maxCommitMutations = 50 // force 1 lease per batch
-		})
-		rt.InitTally(t0.Add(-10 * time.Second))
-		ackedCh := make(chan string, nLeases)
-		var ds []*lapsingDelivery
-		var wantBatches [][]string
-		for i := range nLeases {
-			id := fmt.Sprintf("L%d", i)
-			wantBatches = append(wantBatches, []string{id})
-			rec := settle(1, "a", 1, 0)
-			rec.Lease = id
-			b, _ := record.Encode(rec)
-			d := &lapsingDelivery{msgID: id, lease: id, data: b, at: t0, onAck: func() { ackedCh <- id }}
-			ds = append(ds, d)
-			// Pre-apply synchronously before Run so all 6 leases execute in the same first round.
-			rt.handle(context.Background(), d)
-		}
-		src := newRedeliveringSource()
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan error, 1)
-		wallStart := time.Now()
-		go func() { done <- rt.Run(ctx, src) }()
-		seenAcks := map[string]bool{}
-		within(t, 5*time.Second, "all acks", func() {
+			ms.onCommit = func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
+				// Each call finishes in 20ms (< stall=80ms, < deadline=500ms); 6 serial calls = 120ms > stall.
+				timer := time.NewTimer(perCall)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, time.Time{}, ctx.Err(), true
+				case <-timer.C:
+				}
+				clock.advance(perCall)
+				ms.mu.Lock()
+				res, ts := ms.applyCommitLocked(reqs)
+				ms.mu.Unlock()
+				return res, ts, nil, true
+			}
+			rt, _, _ := newOfflineRuntime(t, ms, clock, func(c *Config) {
+				c.CommitEvery = 10 * time.Millisecond
+				c.deadline = 500 * time.Millisecond
+				c.stall = stall
+				c.maxCommitMutations = 50 // force 1 lease per batch
+			})
+			rt.InitTally(t0.Add(-10 * time.Second))
+			ackedCh := make(chan string, nLeases)
+			var ds []*lapsingDelivery
+			var wantBatches [][]string
+			for i := range nLeases {
+				id := fmt.Sprintf("L%d", i)
+				wantBatches = append(wantBatches, []string{id})
+				rec := settle(1, "a", 1, 0)
+				rec.Lease = id
+				b, _ := record.Encode(rec)
+				d := &lapsingDelivery{msgID: id, lease: id, data: b, at: t0, onAck: func() { ackedCh <- id }}
+				ds = append(ds, d)
+				// Pre-apply synchronously before Run so all 6 leases execute in the same first round.
+				rt.handle(context.Background(), d)
+			}
+			src := newRedeliveringSource()
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			began := time.Now()
+			go func() { done <- rt.Run(ctx, src) }()
+			seenAcks := map[string]bool{}
 			for range nLeases {
-				id := <-ackedCh
-				seenAcks[id] = true
+				seenAcks[<-ackedCh] = true
+			}
+			// The round begins at the first tick, 10 ms, and is past the limit.
+			if took := time.Since(began); took != 130*time.Millisecond {
+				t.Fatalf("the records were acknowledged after %v, want 130ms", took)
+			}
+			synctest.Wait()
+			cancel()
+			if err := atOnce(t, "Run, its context ended", done); err != nil {
+				t.Fatalf("Run returned %v, want nil (no ErrCommitStalled)", err)
+			}
+			if len(seenAcks) != nLeases {
+				t.Fatalf("distinct acked leases = %v, want %d", seenAcks, nLeases)
+			}
+			for i, d := range ds {
+				if d.acked.Load() != 1 {
+					t.Fatalf("delivery %d acked %d, want 1", i, d.acked.Load())
+				}
+			}
+			if got := batchLeaseIDs(ms.getCommits()); !reflect.DeepEqual(got, wantBatches) {
+				t.Fatalf("commits = %v, want %v", got, wantBatches)
+			}
+			tl := rt.TakeTally(minuteEnd(t0), t0.Add(time.Minute), 60, false)
+			if tl.Attempts != nLeases || tl.Successes != nLeases || tl.Failures != 0 || tl.Skipped != 0 ||
+				tl.MaxBatch != 1 || tl.MaxRoundMs != (nLeases*perCall).Milliseconds() {
+				t.Fatalf("slow-success tally = %+v", tl)
 			}
 		})
-		wallElapsed := time.Since(wallStart)
-		cancel()
-		var err error
-		within(t, 5*time.Second, "Run exit", func() { err = <-done })
-		if err != nil {
-			t.Fatalf("Run returned %v, want nil (no ErrCommitStalled)", err)
-		}
-		if wallElapsed < stall {
-			t.Fatalf("wallElapsed = %v < stall %v; watchdog was not spanned", wallElapsed, stall)
-		}
-		if len(seenAcks) != nLeases {
-			t.Fatalf("distinct acked leases = %v, want %d", seenAcks, nLeases)
-		}
-		for i, d := range ds {
-			if d.acked.Load() != 1 {
-				t.Fatalf("delivery %d acked %d, want 1", i, d.acked.Load())
-			}
-		}
-		if got := batchLeaseIDs(ms.getCommits()); !reflect.DeepEqual(got, wantBatches) {
-			t.Fatalf("commits = %v, want %v", got, wantBatches)
-		}
-		tl := rt.TakeTally(minuteEnd(t0), t0.Add(time.Minute), 60, false)
-		if tl.Attempts != nLeases || tl.Successes != nLeases || tl.Failures != 0 || tl.Skipped != 0 ||
-			tl.MaxBatch != 1 || tl.MaxRoundMs != (nLeases*perCall).Milliseconds() {
-			t.Fatalf("slow-success tally = %+v", tl)
-		}
 	})
 
 	// (b) Deterministic repeated lapses on both members with concurrent fresh
@@ -4795,7 +4814,7 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 			rt.handle(context.Background(), on(t, store.LeaseRef{Workspace: "ws-W", LeaseID: "W"}, refund(2, "y")))
 			close(handleDone)
 		}()
-		within(t, 5*time.Second, "handleEntered", func() { <-handleEntered })
+		within(t, "handleEntered", func() { <-handleEntered })
 		lockW.wait(t, "handle", "W", handleDone, "handle on W during preflush")
 		// Advance clock while W.mu is held and check non-destructive PendingSnapshot.
 		clock.advance(12 * time.Millisecond)
@@ -4821,8 +4840,8 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 			}
 			barriers[i].open()
 		}
-		within(t, 5*time.Second, "roundDone", func() { <-roundDone })
-		within(t, 5*time.Second, "handleDone", func() { <-handleDone })
+		within(t, "roundDone", func() { <-roundDone })
+		within(t, "handleDone", func() { <-handleDone })
 		rt.workers.Wait()
 		wantCommits := [][]string{{"A", "B"}, {"A"}, {"B"}, {"W"}}
 		if got := batchLeaseIDs(ms.getCommits()); !reflect.DeepEqual(got, wantCommits) {
@@ -4945,7 +4964,7 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 					lockW.wait(t, "commitAll", "C", done, "trailing commitAll on C")
 					cancel()
 					hC.mu.Unlock()
-					within(t, 5*time.Second, "trailing commitAll", func() { <-done })
+					within(t, "trailing commitAll", func() { <-done })
 					rt.workers.Wait()
 					for _, h := range []*held{hA, hB, hC} {
 						if !h.mu.TryLock() {
@@ -5145,7 +5164,7 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 				lockW.wait(t, "handle", r.LeaseID, done, "queued gap handle")
 				cancel()
 				h.mu.Unlock()
-				within(t, 5*time.Second, "gap handle", func() { <-done })
+				within(t, "gap handle", func() { <-done })
 				if !h.mu.TryLock() {
 					t.Fatalf("%s left h.mu locked", gmode)
 				}
@@ -5311,7 +5330,7 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- rt.Run(context.Background(), src) }()
 		var gotHandled []string
-		within(t, 5*time.Second, "both deliveries handled", func() {
+		within(t, "both deliveries handled", func() {
 			gotHandled = append(gotHandled, <-handled, <-handled)
 		})
 		if !slices.Equal(gotHandled, []string{"m1", "m2"}) {
@@ -5328,7 +5347,7 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 			t.Fatalf("unexpected commit before shutdown: %d", len(ms.getCommits()))
 		}
 		src.stop()
-		within(t, 5*time.Second, "Run shutdown", func() {
+		within(t, "Run shutdown", func() {
 			if err := <-done; err != nil {
 				t.Errorf("Run: %v", err)
 			}
@@ -5375,7 +5394,7 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		var flushed []Tally
-		within(t, 2*time.Second, "FlushTally while h.mu locked", func() {
+		within(t, "FlushTally while h.mu locked", func() {
 			flushed = rt.FlushTally(time.Date(2026, 12, 16, 1, 11, 10, 0, time.UTC), startedAt)
 		})
 		if len(flushed) != 2 {
@@ -5440,7 +5459,7 @@ func TestTallyRotationAndM29M30DecisionBoundaries(t *testing.T) {
 					func(h *held) int { return h.applied })
 				close(done)
 			}()
-			within(t, 5*time.Second, "paused", func() { <-paused })
+			within(t, "paused", func() { <-paused })
 			for _, m := range []int{10, 11, 12} {
 				end := time.Date(2026, 12, 16, 1, m, 0, 0, time.UTC)
 				tl := rt.TakeTally(end, end.Add(20*time.Second), 60, m > 10)
@@ -5449,7 +5468,7 @@ func TestTallyRotationAndM29M30DecisionBoundaries(t *testing.T) {
 				}
 			}
 			close(resume)
-			within(t, 5*time.Second, "done", func() { <-done })
+			within(t, "done", func() { <-done })
 			tl13 := rt.TakeTally(time.Date(2026, 12, 16, 1, 13, 0, 0, time.UTC),
 				time.Date(2026, 12, 16, 1, 13, 20, 0, time.UTC), 60, true)
 			if tl13.Attempts != 1 || tl13.Successes != 1 || tl13.StatsCallbacks != 1 || tl13.CommittedLeases != 1 ||
@@ -5691,7 +5710,7 @@ func TestTallyRotationAndM29M30DecisionBoundaries(t *testing.T) {
 				func(h *held) int { return h.applied })
 			close(done)
 		}()
-		within(t, 5*time.Second, "paused in afterCommit", func() { <-paused })
+		within(t, "paused in afterCommit", func() { <-paused })
 
 		// Emit DECISION_UTC = 01:12:00Z at 01:12:20Z while suspended.
 		tl12 := rt.TakeTally(time.Date(2026, 12, 16, 1, 12, 0, 0, time.UTC),
@@ -5714,7 +5733,7 @@ func TestTallyRotationAndM29M30DecisionBoundaries(t *testing.T) {
 		clock.t = time.Date(2026, 12, 16, 1, 13, 1, 0, time.UTC)
 		clock.mu.Unlock()
 		close(resume)
-		within(t, 5*time.Second, "attempt completed", func() { <-done })
+		within(t, "attempt completed", func() { <-done })
 
 		tl13 := rt.TakeTally(time.Date(2026, 12, 16, 1, 13, 0, 0, time.UTC),
 			time.Date(2026, 12, 16, 1, 13, 20, 0, time.UTC), 60, true)
@@ -5755,7 +5774,7 @@ func (b *commitBarrier) enter() {
 
 func (b *commitBarrier) wait(t *testing.T, what string) {
 	t.Helper()
-	within(t, 5*time.Second, what, func() { <-b.entered })
+	within(t, what, func() { <-b.entered })
 }
 
 func (b *commitBarrier) open() {
@@ -7983,12 +8002,12 @@ func runRedeliveryLapseRaceScenario(t *testing.T, baseStore Store, ref store.Lea
 		src1.stop()
 		src2.stop()
 		cancel()
-		within(t, 5*time.Second, "rt1.Run exit", func() {
+		within(t, "rt1.Run exit", func() {
 			if err := <-run1Done; err != nil {
 				t.Errorf("rt1.Run: %v", err)
 			}
 		})
-		within(t, 5*time.Second, "rt2.Run exit", func() {
+		within(t, "rt2.Run exit", func() {
 			if err := <-run2Done; err != nil {
 				t.Errorf("rt2.Run: %v", err)
 			}
@@ -8003,7 +8022,7 @@ func runRedeliveryLapseRaceScenario(t *testing.T, baseStore Store, ref store.Lea
 	waitHandled := func(ch <-chan string, want ...string) {
 		t.Helper()
 		for _, id := range want {
-			within(t, 5*time.Second, "handled "+id, func() {
+			within(t, "handled "+id, func() {
 				if got := <-ch; got != id {
 					t.Errorf("handled = %q, want %q", got, id)
 				}
@@ -8079,7 +8098,7 @@ func runRedeliveryLapseRaceScenario(t *testing.T, baseStore Store, ref store.Lea
 
 	// Release rt2 first: commits [msg1, msg2], calls late Ack on d1_3 and d2_1 in FIFO order.
 	b2Pre.open()
-	within(t, 5*time.Second, "rt2 commit 1 done", func() { <-r2Done })
+	within(t, "rt2 commit 1 done", func() { <-r2Done })
 	waitHandled(handled2, "msg1", "msg2", "msg3")
 	wantM2 := []ackEvent{
 		{member: "m2", msgID: "msg1", attempt: 3, lapsed: true},
@@ -8101,7 +8120,7 @@ func runRedeliveryLapseRaceScenario(t *testing.T, baseStore Store, ref store.Lea
 	// Release rt1: RefusedVersion, zero acks, both d1_1 and d1_2 retained (> single attempt),
 	// then clean round acks both in FIFO order with zero extra commits.
 	b1Pre.open()
-	within(t, 5*time.Second, "rt1 commit 1 done", func() { <-r1Done })
+	within(t, "rt1 commit 1 done", func() { <-r1Done })
 	waitHandled(handled1, "msg1")
 	if bs1.refusalCount(store.RefusedVersion) != 1 {
 		t.Fatalf("rt1 RefusedVersion = %d, want 1", bs1.refusalCount(store.RefusedVersion))
@@ -8149,7 +8168,7 @@ func runRedeliveryLapseRaceScenario(t *testing.T, baseStore Store, ref store.Lea
 	}
 
 	b2Post.open()
-	within(t, 5*time.Second, "rt2 commit 2 done", func() { <-r2bDone })
+	within(t, "rt2 commit 2 done", func() { <-r2bDone })
 	waitHandled(handled2, "msg3", "msg4")
 	wantM2 = append(wantM2,
 		ackEvent{member: "m2", msgID: "msg1", attempt: 4, lapsed: false},
@@ -8368,8 +8387,8 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 			t.Fatalf("acked while primary suspended: %v", got)
 		}
 		post.open()
-		within(t, 5*time.Second, "round 1 done", func() { <-r1Done })
-		within(t, 5*time.Second, "dA3 handled", func() { <-a3Done })
+		within(t, "round 1 done", func() { <-r1Done })
+		within(t, "dA3 handled", func() { <-a3Done })
 		if got := acks(s.dA1, s.dA2, s.dA3, s.dB1); !slices.Equal(got, []int{0, 0, 0, 0}) {
 			t.Fatalf("acked after ambiguous primary and refused solos: %v", got)
 		}
@@ -8454,8 +8473,8 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 				t.Fatalf("acked while solo A suspended: %v", got)
 			}
 			post.open()
-			within(t, 5*time.Second, "round 1 done", func() { <-r1Done })
-			within(t, 5*time.Second, "dA3 handled", func() { <-a3Done })
+			within(t, "round 1 done", func() { <-r1Done })
+			within(t, "dA3 handled", func() { <-a3Done })
 			if got := acks(s.dA1, s.dA2, s.dA3, s.dB1); !slices.Equal(got, []int{0, 0, 0, 0}) {
 				t.Fatalf("acked after ambiguous solo A: %v", got)
 			}
@@ -8540,8 +8559,8 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 			t.Fatalf("acked while errInjected primary suspended: %v", got)
 		}
 		post.open()
-		within(t, 5*time.Second, "round 1 done", func() { <-r1Done })
-		within(t, 5*time.Second, "dA3 handled", func() { <-a3Done })
+		within(t, "round 1 done", func() { <-r1Done })
+		within(t, "dA3 handled", func() { <-a3Done })
 		wantBatches := [][]string{{s.be.rA.LeaseID, s.be.rB.LeaseID}}
 		if got := batchLeaseIDs(s.bs.commitCalls()); !reflect.DeepEqual(got, wantBatches) {
 			t.Fatalf("plain errInjected batches = %v, want %v (zero solo retries)", got, wantBatches)
@@ -8657,8 +8676,8 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 		}
 
 		post.open()
-		within(t, 5*time.Second, "rt1 round 1 done", func() { <-r1Done })
-		within(t, 5*time.Second, "dA3 handled", func() { <-a3Done })
+		within(t, "rt1 round 1 done", func() { <-r1Done })
+		within(t, "dA3 handled", func() { <-a3Done })
 		wantBatches := [][]string{{be.rA.LeaseID, be.rB.LeaseID}, {be.rA.LeaseID}, {be.rB.LeaseID}}
 		if got := batchLeaseIDs(bs1.commitCalls()); !reflect.DeepEqual(got, wantBatches) {
 			t.Fatalf("rt1 batches = %v, want %v", got, wantBatches)
@@ -8838,7 +8857,7 @@ func TestS1OfflineOpenToDrainingAndPausedEdgeCases(t *testing.T) {
 	td1 := srcD.send("t1", rD.LeaseID, tb, start)
 	doneD := make(chan error, 1)
 	go func() { doneD <- rtD.Run(context.Background(), srcD) }()
-	within(t, 5*time.Second, "drainPaused tick handled", func() {
+	within(t, "drainPaused tick handled", func() {
 		if id := <-handledD; id != "t1" {
 			t.Errorf("handled %q, want t1", id)
 		}
@@ -8854,7 +8873,7 @@ func TestS1OfflineOpenToDrainingAndPausedEdgeCases(t *testing.T) {
 		t.Fatalf("before shutdown: reads=%d commits=%d", msD.getReadDrainCalls(), len(msD.getCommits()))
 	}
 	srcD.stop()
-	within(t, 5*time.Second, "drainPaused shutdown", func() {
+	within(t, "drainPaused shutdown", func() {
 		if err := <-doneD; err != nil {
 			t.Errorf("Run: %v", err)
 		}

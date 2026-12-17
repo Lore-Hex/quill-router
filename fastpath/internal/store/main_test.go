@@ -16,6 +16,9 @@ import (
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
 )
 
+// guard is a real time that no passing test comes near.
+const guard = 2 * time.Minute
+
 // The test binary's emulator instance, and the spike database its tests
 // share; tests use their own IDs (storetest.UniqueID), so they do not see
 // one another's rows. The emulator runs one read-write transaction at a

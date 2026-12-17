@@ -544,7 +544,7 @@ func TestPinnedClientCommitRetriesAndExecutedReturnsReset(t *testing.T) {
 		if explicitCount == 0 {
 			// Verify explicit BeginTransaction on a fresh read-only-body transaction with no abort.
 			db.onCommit = nil
-			tctx, tcancel := context.WithTimeout(context.Background(), 3*time.Second)
+			tctx, tcancel := context.WithTimeout(context.Background(), guard)
 			defer tcancel()
 			_, err := db.client.ReadWriteTransactionWithOptions(tctx,
 				func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
