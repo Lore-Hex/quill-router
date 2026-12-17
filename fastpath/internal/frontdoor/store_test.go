@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"reflect"
 	"testing"
 	"time"
 
@@ -285,7 +286,7 @@ func TestAnAppendWithAnEarlierRowAnswersOnceDecided(t *testing.T) {
 
 	env1 := seal(auth1)
 	s1 := SettleOf{Envelope: env1, Charge: 55, Full: []byte(`{"full":"a1-v1"}`), Money: []byte(`{"cost":55}`)}
-	if ans := door.Settle(ctx, s1); ans != (TerminalAnswer{Status: Recorded}) {
+	if ans := door.Settle(ctx, s1); !reflect.DeepEqual(ans, TerminalAnswer{Status: Recorded}) {
 		t.Fatalf("first append: %+v", ans)
 	}
 	reads := func(what string, lease, record int) {
@@ -298,7 +299,7 @@ func TestAnAppendWithAnEarlierRowAnswersOnceDecided(t *testing.T) {
 	checkBooks(65, 15, 55, 10)
 
 	// The same terminal with no winner stored: still Recorded, one row.
-	if ans := door.Settle(ctx, s1); ans != (TerminalAnswer{Status: Recorded}) {
+	if ans := door.Settle(ctx, s1); !reflect.DeepEqual(ans, TerminalAnswer{Status: Recorded}) {
 		t.Fatalf("repeat before the winner: %+v", ans)
 	}
 	reads("repeat before the winner", 0, 1)
@@ -309,7 +310,7 @@ func TestAnAppendWithAnEarlierRowAnswersOnceDecided(t *testing.T) {
 
 	// Another body: a second row, which raises nothing.
 	s1b := SettleOf{Envelope: env1, Charge: 60, Full: []byte(`{"full":"a1-v2"}`), Money: []byte(`{"cost":60}`)}
-	if ans := door.Settle(ctx, s1b); ans != (TerminalAnswer{Status: Recorded}) {
+	if ans := door.Settle(ctx, s1b); !reflect.DeepEqual(ans, TerminalAnswer{Status: Recorded}) {
 		t.Fatalf("other body before the winner: %+v", ans)
 	}
 	reads("other body before the winner", 0, 2)
@@ -327,11 +328,11 @@ func TestAnAppendWithAnEarlierRowAnswersOnceDecided(t *testing.T) {
 	// its first, so it raises nothing though it is past the estimate.
 	env2 := seal(auth2)
 	s2 := SettleOf{Envelope: env2, Charge: 43, Full: []byte(`{"full":"a2"}`), Money: []byte(`{"cost":43}`)}
-	if ans := door.Refund(ctx, RefundOf{Envelope: env2, Money: []byte(`{"cost":0}`)}); ans != (TerminalAnswer{Status: Recorded}) {
+	if ans := door.Refund(ctx, RefundOf{Envelope: env2, Money: []byte(`{"cost":0}`)}); !reflect.DeepEqual(ans, TerminalAnswer{Status: Recorded}) {
 		t.Fatalf("auth2 refund: %+v", ans)
 	}
 	reads("auth2 refund", 0, 2)
-	if ans := door.Settle(ctx, s2); ans != (TerminalAnswer{Status: Recorded}) {
+	if ans := door.Settle(ctx, s2); !reflect.DeepEqual(ans, TerminalAnswer{Status: Recorded}) {
 		t.Fatalf("auth2 settle after its refund: %+v", ans)
 	}
 	reads("auth2 settle after its refund", 0, 3)
@@ -365,7 +366,7 @@ func TestAnAppendWithAnEarlierRowAnswersOnceDecided(t *testing.T) {
 	}
 
 	// A winner with no written record yet: still Recorded, so the gateway asks again.
-	if ans := door.Settle(ctx, s1); ans != (TerminalAnswer{Status: Recorded}) {
+	if ans := door.Settle(ctx, s1); !reflect.DeepEqual(ans, TerminalAnswer{Status: Recorded}) {
 		t.Fatalf("repeat before the record: %+v", ans)
 	}
 	reads("repeat before the record", 0, 4)
@@ -380,14 +381,14 @@ func TestAnAppendWithAnEarlierRowAnswersOnceDecided(t *testing.T) {
 
 	// Every later terminal of either gets its winner, with the lease still open.
 	wantWon := TerminalAnswer{Status: Settled, Outcome: "settled", Cost: 55, CostKnown: true}
-	if ans := door.Settle(ctx, s1); ans != wantWon {
+	if ans := door.Settle(ctx, s1); !reflect.DeepEqual(ans, wantWon) {
 		t.Fatalf("repeat after the record: %+v, want %+v", ans, wantWon)
 	}
-	if ans := door.Refund(ctx, RefundOf{Envelope: env1, Money: []byte(`{"cost":0}`)}); ans != wantWon {
+	if ans := door.Refund(ctx, RefundOf{Envelope: env1, Money: []byte(`{"cost":0}`)}); !reflect.DeepEqual(ans, wantWon) {
 		t.Fatalf("refund after the record: %+v, want %+v", ans, wantWon)
 	}
 	wantRefund := TerminalAnswer{Status: Settled, Outcome: "refunded", Cost: 0, CostKnown: true}
-	if ans := door.Settle(ctx, s2); ans != wantRefund {
+	if ans := door.Settle(ctx, s2); !reflect.DeepEqual(ans, wantRefund) {
 		t.Fatalf("auth2 after its record: %+v, want %+v", ans, wantRefund)
 	}
 	reads("after the records", 0, 7)
@@ -396,7 +397,7 @@ func TestAnAppendWithAnEarlierRowAnswersOnceDecided(t *testing.T) {
 	// A read that fails leaves an accepted append Recorded, and out of the tally.
 	door.TakeTally()
 	cs.failWritten = true
-	if ans := door.Settle(ctx, s1); ans != (TerminalAnswer{Status: Recorded}) {
+	if ans := door.Settle(ctx, s1); !reflect.DeepEqual(ans, TerminalAnswer{Status: Recorded}) {
 		t.Fatalf("failed read of the record: %+v", ans)
 	}
 	if got := door.TakeTally().Failed; got != (Failures{}) {
@@ -417,14 +418,14 @@ func TestAnAppendWithAnEarlierRowAnswersOnceDecided(t *testing.T) {
 		t.Fatalf("close: %+v %v", closed, err)
 	}
 	cs.failDisp = true
-	if ans := door.Settle(ctx, s2); ans != (TerminalAnswer{Status: Failed}) {
+	if ans := door.Settle(ctx, s2); !reflect.DeepEqual(ans, TerminalAnswer{Status: Failed}) {
 		t.Fatalf("closed with a failed read: %+v", ans)
 	}
 	if got := door.TakeTally().Failed; got != (Failures{Disposition: 1}) {
 		t.Fatalf("closed with a failed read: tally %+v, want Disposition=1", got)
 	}
 	cs.failDisp = false
-	if ans := door.Settle(ctx, s2); ans != wantRefund {
+	if ans := door.Settle(ctx, s2); !reflect.DeepEqual(ans, wantRefund) {
 		t.Fatalf("auth2 once closed: %+v, want %+v", ans, wantRefund)
 	}
 	reads("once closed", 2, 8)

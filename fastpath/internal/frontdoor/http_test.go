@@ -135,12 +135,12 @@ func TestANodeServesItsGatewaysOverTheNetwork(t *testing.T) {
 			t.Fatalf("the heartbeat: %+v %v", hb, err)
 		}
 		won, err := gw.Settle(ctx, settle(got.Envelope))
-		if err != nil || won != (TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
+		if err != nil || !reflect.DeepEqual(won, TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
 			t.Fatalf("the settle: %+v %v", won, err)
 		}
 		other := admit(false)
 		refunded, err := gw.Refund(ctx, RefundOf{Envelope: other.Envelope, Money: []byte("{}")})
-		if err != nil || refunded != (TerminalAnswer{Status: Won, Kind: record.Refund}) {
+		if err != nil || !reflect.DeepEqual(refunded, TerminalAnswer{Status: Won, Kind: record.Refund}) {
 			t.Fatalf("the refund: %+v %v", refunded, err)
 		}
 		if err := (HTTPOwners{Client: client, Scheme: "http"}).Ping(ctx, n.addr); err != nil {
@@ -565,7 +565,7 @@ func TestAPeerRelaysOverTheNetwork(t *testing.T) {
 		cutOff := &http.Client{Transport: &meshTransport{handlers: mesh.handlers, refuse: map[string]bool{b.addr: true}}}
 		x := newMeshNode(t, mesh, "node-x:8080", false, cutOff, HTTPPeers{Client: client, Scheme: "http"})
 		x.door.cfg.Members = fakeMembers{owners(x.addr, b.addr, c.addr)}
-		if won := x.door.Settle(ctx, settle(got.Envelope)); won != (TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
+		if won := x.door.Settle(ctx, settle(got.Envelope)); !reflect.DeepEqual(won, TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
 			t.Fatalf("a settle relayed through c: %+v", won)
 		}
 		if len(x.store.appended) != 0 {
@@ -610,7 +610,7 @@ func TestAPeerRelaysOverTheNetwork(t *testing.T) {
 	x.door.cfg.OwnerWait, x.door.cfg.PeerWait, x.door.cfg.PublishWait = time.Minute, time.Minute, time.Minute
 	x.door.cfg.Members = fakeMembers{owners(x.addr, ownerAddr, peer.addr)}
 	sealed := sealedAt(t, ownerAddr, "lease-1", "gwa-1")
-	if won := x.door.Settle(ctx, settle(sealed)); won != (TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
+	if won := x.door.Settle(ctx, settle(sealed)); !reflect.DeepEqual(won, TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
 		t.Fatalf("a socket-relayed settle: %+v", won)
 	}
 	if hb := x.door.Heartbeat(ctx, HeartbeatOf{Envelope: sealed, GatewaySeq: 1, Hash: hash("h1"),

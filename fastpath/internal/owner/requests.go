@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
@@ -409,12 +410,15 @@ func (l *Lease) heartbeatAnswer(ctx context.Context, s *sent, granted, echoed ti
 
 // Outcome is a terminal's answer: the winner's kind and charge, and whether
 // it is only recorded, its record acknowledged after the owner's cutoff, so
-// the lease's order decides (§4.5). With Config.RecordFullHeartbeat a reap's
-// also has the record sequence of the heartbeat it charged at, and that
-// heartbeat's counts and endpoint if it had any.
+// the lease's order decides (§4.5). For a settle or a reap, Digest is the
+// winning full record's SHA-256; a refund and a release have none. With
+// Config.RecordFullHeartbeat a reap's also has the record sequence of the
+// heartbeat it charged at, and that heartbeat's counts and endpoint if it had
+// any.
 type Outcome struct {
 	Kind        record.Kind
 	Charge      int64
+	Digest      []byte
 	Recorded    bool
 	SnapshotSeq *int64
 	Snapshot    *record.ReapSnapshot
@@ -436,27 +440,36 @@ func (l *Lease) Refund(ctx context.Context, auth string) (Outcome, error) {
 	return l.terminal(ctx, auth, record.Refund, 0, nil)
 }
 
+func (d *decision) outcome() Outcome {
+	out := Outcome{Kind: d.kind, Charge: d.charge}
+	if d.kind == record.Settle || d.kind == record.Reap {
+		out.Digest = slices.Clone(d.digest[:])
+	}
+	if d.snapSeq != 0 {
+		seq := d.snapSeq
+		out.SnapshotSeq = &seq
+		out.Snapshot = d.snap.Clone()
+	}
+	return out
+}
+
 // terminal decides auth's terminal under the lease's lock (decide), or
 // answers a later one with the winner's outcome, published once.
 func (l *Lease) terminal(ctx context.Context, auth string, kind record.Kind, charge int64, digest []byte) (Outcome, error) {
 	l.mu.Lock()
 	if d := l.decided[auth]; d != nil {
-		s := d.sent
-		out := Outcome{Kind: d.kind, Charge: d.charge}
-		if d.snapSeq != 0 {
-			seq := d.snapSeq
-			out.SnapshotSeq = &seq
-			out.Snapshot = d.snap.Clone()
-		}
+		s, out := d.sent, d.outcome()
 		l.mu.Unlock()
 		return l.terminalAnswer(ctx, s, out)
 	}
 	s, err := l.decide(auth, terminalOf{kind: kind, charge: charge, digest: digest})
-	l.mu.Unlock()
 	if err != nil {
+		l.mu.Unlock()
 		return Outcome{}, err
 	}
-	return l.terminalAnswer(ctx, s, Outcome{Kind: kind, Charge: charge})
+	out := l.decided[auth].outcome()
+	l.mu.Unlock()
+	return l.terminalAnswer(ctx, s, out)
 }
 
 // terminalOf is a terminal to decide: its kind and charge, its full
@@ -556,6 +569,9 @@ func (l *Lease) decide(auth string, t terminalOf) (*sent, error) {
 		}
 	}
 	d := &decision{kind: t.kind, charge: t.charge, sent: s}
+	if t.kind == record.Settle || t.kind == record.Reap {
+		copy(d.digest[:], t.digest)
+	}
 	if t.kind == record.Reap && l.o.cfg.RecordFullHeartbeat {
 		d.snapSeq = t.snapSeq
 		if h.counts != nil {

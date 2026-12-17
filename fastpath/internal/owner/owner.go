@@ -444,6 +444,10 @@ type decision struct {
 	// unless Config.RecordFullHeartbeat.
 	snapSeq int64
 	snap    *record.ReapSnapshot
+	// digest is the winner's full record SHA-256, kept inline so a decision
+	// adds only the 32 bytes and no heap allocation; only settle and reap have
+	// one, which record.Encode enforces before decide stores it.
+	digest [record.DigestSize]byte
 }
 
 // sent is a record handed over: its bytes, so a failure can republish the

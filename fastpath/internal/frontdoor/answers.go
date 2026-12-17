@@ -116,7 +116,8 @@ type OwnerTerminal struct {
 }
 
 // OwnerTerminalAnswer is an owner's answer to a terminal: Won with the
-// winner's kind and charge, and a reap's heartbeat (TerminalAnswer),
+// winner's kind and charge, a reap's heartbeat (TerminalAnswer), and for a
+// settle or a reap the winning full record's SHA-256 (Config.AnswerDigest);
 // Recorded, PastCutoff, Invalid or Failed.
 type OwnerTerminalAnswer struct {
 	Status      Status
@@ -124,6 +125,7 @@ type OwnerTerminalAnswer struct {
 	Charge      int64
 	SnapshotSeq *int64               `json:",omitempty"`
 	Snapshot    *record.ReapSnapshot `json:",omitempty"`
+	Digest      []byte               `json:",omitempty"`
 }
 
 // Owners reaches owners by address: a node's own, or another node's over

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -342,6 +343,11 @@ type Disposition struct {
 	From        string
 	SnapshotSeq spanner.NullInt64
 	Snapshot    *record.ReapSnapshot
+	// Digest is the winning full record's SHA-256 for settled and
+	// reaped_snapshot, read from the winner's pack work or from
+	// tr_lease_record.winner_digest; nil when absent, malformed or for any
+	// other outcome.
+	Digest []byte
 }
 
 var outcomes = map[string]string{"settle": "settled", "refund": "refunded", "reap": "reaped_snapshot", "release": "released"}
@@ -398,6 +404,17 @@ func (s *Store) Disposition(ctx context.Context, authorization string) (Disposit
 								return Disposition{}, err
 							}
 							d.SnapshotSeq, d.Snapshot = seq, snap
+						}
+						if w.Kind == "settle" || w.Kind == "reap" {
+							// Work that cannot be read costs the answer its digest
+							// alone; a reap's was read above.
+							var work struct {
+								V      int
+								Digest []byte
+							}
+							if json.Unmarshal(w.Work, &work) == nil && work.V == 1 && len(work.Digest) == record.DigestSize {
+								d.Digest = work.Digest
+							}
 						}
 						return d, nil
 					}
@@ -457,6 +474,9 @@ func recordDisposition(ctx context.Context, ro *spanner.ReadOnlyTransaction, aut
 		if err != nil {
 			return Disposition{}, false, err
 		}
+	}
+	if (d.Outcome == "settled" || d.Outcome == "reaped_snapshot") && len(winnerDigest) == record.DigestSize {
+		d.Digest = winnerDigest
 	}
 	d.From = "record"
 	return d, true, nil

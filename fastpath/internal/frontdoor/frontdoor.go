@@ -144,7 +144,18 @@ type Config struct {
 	// load generator takes the release too. An owner's answer that a peer
 	// relays (RelayTerminal) has them either way.
 	AnswerReapSnapshot bool
-	Clock              func() time.Time
+	// AnswerDigest puts Digest, the winning full record's 32-byte SHA-256, in
+	// answers that state a winner with a full record (Won with a settle or a
+	// reap; Settled with outcome settled or reaped_snapshot), across every
+	// wire: /owner/terminal (through Handler, which also leaves it out when
+	// fd is nil), /peer/terminal (RelayTerminal), /v1/settle, /v1/refund and
+	// /v1/disposition. Every reader of those answers decodes strictly and
+	// refuses an unknown field, so every front door that reads an owner's or
+	// a peer's answer, the load generator (which shares this Go client) and
+	// the control plane must run a release that accepts Digest before this is
+	// turned on. While it is off, no answer on any wire carries Digest.
+	AnswerDigest bool
+	Clock        func() time.Time
 }
 
 // publishMax is the longest a settle waits for its full record's
@@ -466,6 +477,9 @@ type DispositionAnswer struct {
 	// SnapshotSeq and Snapshot are a reap's (TerminalAnswer).
 	SnapshotSeq *int64               `json:",omitempty"`
 	Snapshot    *record.ReapSnapshot `json:",omitempty"`
+	// Digest is the winning full record's 32-byte SHA-256 for settled and
+	// reaped_snapshot, omitted unless known and Config.AnswerDigest is on.
+	Digest []byte `json:",omitempty"`
 }
 
 // Disposition reads an authorization's disposition, the read a refused
@@ -490,6 +504,7 @@ func (f *FrontDoor) Disposition(ctx context.Context, d DispositionOf) Dispositio
 	}
 	ans := DispositionAnswer{Status: Settled, Outcome: got.Outcome, Cost: got.Cost.Int64, CostKnown: got.Cost.Valid}
 	ans.SnapshotSeq, ans.Snapshot = f.reapSnapshot(got)
+	ans.Digest = f.answerDigest(got)
 	if ans.Validate() != nil {
 		return DispositionAnswer{Status: Failed}
 	}
@@ -530,6 +545,10 @@ type TerminalAnswer struct {
 	// reap's answer does not say which (Config.AnswerReapSnapshot).
 	SnapshotSeq *int64               `json:",omitempty"`
 	Snapshot    *record.ReapSnapshot `json:",omitempty"`
+	// Digest is the winning full record's 32-byte SHA-256 for a Won settle or
+	// reap, or a Settled disposition with outcome settled or reaped_snapshot;
+	// omitted unless known and Config.AnswerDigest is on.
+	Digest []byte `json:",omitempty"`
 }
 
 // Settle records a settle (§4.5, §4.9): its full record is published to the
@@ -617,6 +636,9 @@ func (f *FrontDoor) terminal(ctx, answer, hops context.Context, env Envelope, re
 		if f.cfg.AnswerReapSnapshot && got.Kind == record.Reap {
 			ans.SnapshotSeq, ans.Snapshot = got.SnapshotSeq, got.Snapshot
 		}
+		if f.cfg.AnswerDigest && (got.Kind == record.Settle || got.Kind == record.Reap) {
+			ans.Digest = got.Digest
+		}
 		if ans.Validate() != nil {
 			f.tally.failed(failedOwner)
 			return TerminalAnswer{Status: Failed}
@@ -673,6 +695,7 @@ func (f *FrontDoor) appendTerminal(ctx context.Context, env Envelope, req OwnerT
 func (f *FrontDoor) settledAs(d store.Disposition) (TerminalAnswer, bool) {
 	ans := TerminalAnswer{Status: Settled, Outcome: d.Outcome, Cost: d.Cost.Int64, CostKnown: d.Cost.Valid}
 	ans.SnapshotSeq, ans.Snapshot = f.reapSnapshot(d)
+	ans.Digest = f.answerDigest(d)
 	return ans, ans.Validate() == nil
 }
 
@@ -687,4 +710,13 @@ func (f *FrontDoor) reapSnapshot(d store.Disposition) (*int64, *record.ReapSnaps
 		seq = &d.SnapshotSeq.Int64
 	}
 	return seq, d.Snapshot
+}
+
+// answerDigest is the winning full record's SHA-256 a disposition's answer
+// carries: none unless Config.AnswerDigest is on and the outcome has one.
+func (f *FrontDoor) answerDigest(d store.Disposition) []byte {
+	if !f.cfg.AnswerDigest || (d.Outcome != outcomeSettled && d.Outcome != outcomeReapedSnapshot) {
+		return nil
+	}
+	return d.Digest
 }

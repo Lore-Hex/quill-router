@@ -3,6 +3,7 @@ package frontdoor
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,7 +26,9 @@ import (
 const maxBody = 4 << 20
 
 // Handler serves a node: its front door's requests and relays, if it has a
-// front door, and its owner's part, if it has an owner.
+// front door, and its owner's part, if it has an owner. POST /owner/terminal
+// clears Digest unless fd is non-nil with Config.AnswerDigest on, so one
+// switch covers both node-to-node and front-door-to-client answers.
 func Handler(fd *FrontDoor, local *Local) http.Handler {
 	mux := http.NewServeMux()
 	if fd != nil {
@@ -59,7 +62,11 @@ func Handler(fd *FrontDoor, local *Local) http.Handler {
 			return local.Heartbeat(ctx, req), nil
 		}))
 		mux.HandleFunc("POST /owner/terminal", serve(func(ctx context.Context, req OwnerTerminal) (OwnerTerminalAnswer, error) {
-			return local.Terminal(ctx, req), nil
+			ans := local.Terminal(ctx, req)
+			if fd == nil || !fd.cfg.AnswerDigest {
+				ans.Digest = nil
+			}
+			return ans, nil
 		}))
 		mux.HandleFunc("GET /owner/ping", func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusNoContent)
@@ -80,16 +87,19 @@ type relayTerminal struct {
 	Request OwnerTerminal
 }
 
-const outcomeReapedSnapshot = "reaped_snapshot"
+const (
+	outcomeSettled        = "settled"
+	outcomeReapedSnapshot = "reaped_snapshot"
+)
 
 var (
 	heartbeatOfKnownKeys    = []string{"Envelope", "GatewaySeq", "Hash", "Usage", "Running", "Echoed", "EchoGranted", "Basis", "Counts", "Endpoint"}
 	ownerHeartbeatKnownKeys = []string{"Lease", "Auth", "GatewaySeq", "Hash", "Usage", "Running", "Echoed", "EchoGranted", "Basis", "Counts", "Endpoint"}
 	heartbeatNoNullKeys     = []string{"Echoed", "EchoGranted", "Counts", "Endpoint"}
 	relayHeartbeatKeys      = []string{"Owner", "Request"}
-	ownerTerminalAnswerKeys = []string{"Status", "Kind", "Charge", "SnapshotSeq", "Snapshot"}
-	terminalAnswerKeys      = []string{"Status", "Kind", "Charge", "Outcome", "Cost", "CostKnown", "SnapshotSeq", "Snapshot"}
-	dispositionAnswerKeys   = []string{"Status", "Outcome", "Cost", "CostKnown", "SnapshotSeq", "Snapshot"}
+	ownerTerminalAnswerKeys = []string{"Status", "Kind", "Charge", "SnapshotSeq", "Snapshot", "Digest"}
+	terminalAnswerKeys      = []string{"Status", "Kind", "Charge", "Outcome", "Cost", "CostKnown", "SnapshotSeq", "Snapshot", "Digest"}
+	dispositionAnswerKeys   = []string{"Status", "Outcome", "Cost", "CostKnown", "SnapshotSeq", "Snapshot", "Digest"}
 )
 
 // decodeStrictStruct decodes one valid UTF-8 JSON object into dst, rejecting
@@ -159,6 +169,18 @@ func checkStrictUint63Fields(fields map[string]json.RawMessage, keys ...string) 
 	return nil
 }
 
+func checkDigestField(fields map[string]json.RawMessage, digest []byte) error {
+	raw, ok := fields["Digest"]
+	if !ok {
+		return nil
+	}
+	s, err := record.DecodeStrictString(raw)
+	if err != nil || len(digest) != record.DigestSize || base64.StdEncoding.EncodeToString(digest) != s {
+		return errors.New("frontdoor: digest must be 32 bytes in standard padded base64")
+	}
+	return nil
+}
+
 // UnmarshalJSON decodes HeartbeatOf strictly while allowing Basis and Hash to
 // be JSON null on subsequent heartbeats.
 func (h *HeartbeatOf) UnmarshalJSON(data []byte) error {
@@ -220,6 +242,9 @@ func (a *OwnerTerminalAnswer) UnmarshalJSON(data []byte) error {
 	if err := checkStrictUint63Fields(fields, "SnapshotSeq", "Charge"); err != nil {
 		return err
 	}
+	if err := checkDigestField(fields, w.Digest); err != nil {
+		return err
+	}
 	out := OwnerTerminalAnswer(w)
 	_, chargePresent := fields["Charge"]
 	if err := validateOwnerTerminalContext(out, chargePresent); err != nil {
@@ -239,6 +264,9 @@ func (a *TerminalAnswer) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	if err := checkStrictUint63Fields(fields, "SnapshotSeq", "Charge", "Cost"); err != nil {
+		return err
+	}
+	if err := checkDigestField(fields, w.Digest); err != nil {
 		return err
 	}
 	out := TerminalAnswer(w)
@@ -264,12 +292,27 @@ func (a *DispositionAnswer) UnmarshalJSON(data []byte) error {
 	if err := checkStrictUint63Fields(fields, "SnapshotSeq", "Cost"); err != nil {
 		return err
 	}
+	if err := checkDigestField(fields, w.Digest); err != nil {
+		return err
+	}
 	out := DispositionAnswer(w)
 	if err := validateDispositionContext(out); err != nil {
 		return err
 	}
 	*a = out
 	return nil
+}
+
+// Validate reports whether a satisfies the owner answer, reap-snapshot and
+// digest rules.
+func (a OwnerTerminalAnswer) Validate() error {
+	if a.Charge < 0 || (a.SnapshotSeq != nil && *a.SnapshotSeq < 0) {
+		return errors.New("frontdoor: negative charge or snapshot sequence")
+	}
+	if err := validateSnapshotValue(a.Snapshot); err != nil {
+		return err
+	}
+	return validateOwnerTerminalContext(a, true)
 }
 
 // Validate reports whether a satisfies the answer and reap-snapshot rules.
@@ -309,12 +352,28 @@ func validateSnapshotValue(s *record.ReapSnapshot) error {
 	return nil
 }
 
+func validateDigest(digest []byte, allowed bool) error {
+	if digest == nil {
+		return nil
+	}
+	if !allowed {
+		return errors.New("frontdoor: answer cannot carry a digest")
+	}
+	if len(digest) != record.DigestSize {
+		return fmt.Errorf("frontdoor: digest is %d bytes, want %d", len(digest), record.DigestSize)
+	}
+	return nil
+}
+
 func validateOwnerTerminalContext(a OwnerTerminalAnswer, chargePresent bool) error {
 	if a.Status == "" {
 		return errors.New("frontdoor: missing answer status")
 	}
 	if a.Status == Won && !chargePresent {
 		return errors.New("frontdoor: won answer requires charge")
+	}
+	if err := validateDigest(a.Digest, a.Status == Won && (a.Kind == record.Settle || a.Kind == record.Reap)); err != nil {
+		return err
 	}
 	if a.Kind == record.Reap {
 		return validateWonReap(a.Status, a.Charge, a.SnapshotSeq, a.Snapshot)
@@ -331,6 +390,10 @@ func validateTerminalContext(a TerminalAnswer, chargePresent, costPresent bool) 
 	}
 	if (a.Status == Won && !chargePresent) || (a.CostKnown && !costPresent) {
 		return errors.New("frontdoor: won answer requires charge, and a known cost its cost")
+	}
+	if err := validateDigest(a.Digest, (a.Status == Won && (a.Kind == record.Settle || a.Kind == record.Reap)) ||
+		(a.Status == Settled && (a.Outcome == outcomeSettled || a.Outcome == outcomeReapedSnapshot))); err != nil {
+		return err
 	}
 	if a.Kind == record.Reap {
 		if a.Outcome != "" || a.CostKnown || a.Cost != 0 {
@@ -359,6 +422,9 @@ func validateDispositionContext(a DispositionAnswer) error {
 	}
 	if a.Status == Won {
 		return errors.New("frontdoor: disposition status cannot be won")
+	}
+	if err := validateDigest(a.Digest, a.Status == Settled && (a.Outcome == outcomeSettled || a.Outcome == outcomeReapedSnapshot)); err != nil {
+		return err
 	}
 	if a.Status != Settled {
 		if a.Outcome != "" || a.CostKnown || a.Cost != 0 || a.SnapshotSeq != nil || a.Snapshot != nil {

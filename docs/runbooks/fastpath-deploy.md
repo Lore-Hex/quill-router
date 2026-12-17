@@ -269,6 +269,23 @@ it to false in `scripts/deploy/rollout.sh` and in the test that pins that line,
 and wait for that deploy in every region. Turning it on again starts step 4's
 census over ("Running the lease census" below).
 
+The winning full record's SHA-256 (`Digest`, 32 bytes in standard padded base64,
+omitted when absent) on `OwnerTerminalAnswer`, `TerminalAnswer` and
+`DispositionAnswer` (docs/design/fast-admission-terminals.md section 4.2 and
+section 8 step 6) is switched by the front door's `AnswerDigest`, which starts
+off in `service.Defaults()`. It is allowed only on answers stating a winner with
+a full record (`won` with `settle` or `reap`, or `settled` with outcome
+`settled` or `reaped_snapshot`), and an answer without it stays valid. While
+`AnswerDigest` is off, `Handler` clears `Digest` on `POST /owner/terminal` (and
+whenever its `FrontDoor` is nil), `RelayTerminal` clears it on
+`POST /peer/terminal`, and `FrontDoor` leaves it out of `/v1/settle`,
+`/v1/refund` and `/v1/disposition`, so every wire answer keeps its prior bytes.
+Because every reader decodes strictly and refuses an unknown field, pin the
+reader release on every front door and owner node and the load generator, and
+deploy the control plane's reader in every region, before turning `AnswerDigest`
+on. No schema or settle-log record change is required; rolling back clears
+`AnswerDigest` before any reader rolls back.
+
 ## Turning the edge on
 
 The edge (`docs/design/fast-admission-enclave-direct.md`, E1) runs on a

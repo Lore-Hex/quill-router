@@ -91,7 +91,9 @@ func (l *Local) Heartbeat(ctx context.Context, req OwnerHeartbeat) HeartbeatAnsw
 // acknowledged after, and PastCutoff when the owner may never publish it. A
 // hold the lease never had, or a settle the record cannot carry, a negative
 // charge or a digest not SHA-256's, is Invalid; anything else the gateway
-// retries.
+// retries. In process, Won carries out.Digest for a settle or a reap so the
+// node's own FrontDoor receives it; Handler clears Digest on /owner/terminal
+// unless the node's Config.AnswerDigest is on.
 func (l *Local) Terminal(ctx context.Context, req OwnerTerminal) OwnerTerminalAnswer {
 	lease, ok := l.owner.Lease(req.Lease)
 	if !ok {
@@ -112,7 +114,7 @@ func (l *Local) Terminal(ctx context.Context, req OwnerTerminal) OwnerTerminalAn
 		return OwnerTerminalAnswer{Status: Recorded}
 	case err == nil:
 		return OwnerTerminalAnswer{Status: Won, Kind: out.Kind, Charge: out.Charge,
-			SnapshotSeq: out.SnapshotSeq, Snapshot: out.Snapshot}
+			SnapshotSeq: out.SnapshotSeq, Snapshot: out.Snapshot, Digest: out.Digest}
 	case errors.Is(err, owner.ErrPastCutoff):
 		return OwnerTerminalAnswer{Status: PastCutoff}
 	case errors.Is(err, owner.ErrUnknownHold):

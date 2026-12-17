@@ -9,6 +9,7 @@ import (
 	"maps"
 	"math"
 	"math/rand/v2"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -235,7 +236,7 @@ func TestAHoldWithNoTerminalIsReleasedAtItsEndOfLife(t *testing.T) {
 			b.Free() != before.Free()+70 {
 			t.Fatalf("the books after the releases: %+v, before %+v", b, before)
 		}
-		if out, err := f.lease.Settle(ctx, plain, 25, sum("d")); err != nil || out != (Outcome{Kind: record.Release}) {
+		if out, err := f.lease.Settle(ctx, plain, 25, sum("d")); err != nil || !reflect.DeepEqual(out, Outcome{Kind: record.Release}) {
 			t.Fatalf("a settle after the release: %+v %v", out, err)
 		}
 		if _, err := f.lease.Heartbeat(ctx, undeclared, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 1, Running: 1,

@@ -927,3 +927,128 @@ def test_an_endpoints_ends_are_trimmed_of_the_same_characters_everywhere() -> No
         if GatewayHeartbeatRequest(**body, selected_endpoint_id="x" + ch).selected_endpoint_id == "x"
     }
     assert trimmed == fd._SPACES
+
+
+_DIGEST_STD = bytes([
+    0xFB, 0xFF, 0xFE, 0x00, 0x01, 0x02, 0x03, 0x04,
+    0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C,
+    0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14,
+    0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C,
+])
+_DIGEST_STD_B64 = "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw="
+_DIGEST_ZERO = b"\x00" * 32
+_DIGEST_ZERO_B64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+
+@pytest.mark.parametrize(
+    ("answer", "disposition", "want"),
+    [
+        ({"Status": "won", "Kind": "settle", "Charge": 55}, False, None),
+        ({"Status": "won", "Kind": "settle", "Charge": 55, "Digest": _DIGEST_STD_B64}, False, _DIGEST_STD),
+        ({"Status": "won", "Kind": "settle", "Charge": 0, "Digest": _DIGEST_ZERO_B64}, False, _DIGEST_ZERO),
+        ({"Status": "won", "Kind": "reap", "Charge": 31, "Digest": _DIGEST_STD_B64}, False, _DIGEST_STD),
+        ({"Status": "settled", "Outcome": "settled", "Cost": 55, "CostKnown": True, "Digest": _DIGEST_STD_B64}, False, _DIGEST_STD),
+        ({"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 0, "CostKnown": True, "SnapshotSeq": 0, "Digest": _DIGEST_STD_B64}, False, _DIGEST_STD),
+        ({"Status": "settled", "Outcome": "settled", "CostKnown": True}, True, None),
+        ({"Status": "settled", "Outcome": "settled", "CostKnown": True, "Digest": _DIGEST_STD_B64}, True, _DIGEST_STD),
+        ({"Status": "settled", "Outcome": "settled", "CostKnown": True, "Digest": _DIGEST_ZERO_B64}, True, _DIGEST_ZERO),
+        ({"Status": "settled", "Outcome": "reaped_snapshot", "CostKnown": True, "SnapshotSeq": 0, "Digest": _DIGEST_STD_B64}, True, _DIGEST_STD),
+    ],
+)
+def test_read_answer_accepts_valid_and_absent_digest(
+    answer: dict[str, Any], disposition: bool, want: bytes | None,
+) -> None:
+    assert fd._read_answer(answer, disposition=disposition).digest == want
+
+
+@pytest.mark.parametrize(
+    "bad_digest",
+    [
+        None,
+        123,
+        True,
+        [],
+        {},
+        "",
+        "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBka",
+        "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGw==",
+        "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwd",
+        "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw",
+        "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw==",
+        "-__-AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=",
+        "-//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=",
+        "+_/+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=",
+        "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxx=",
+        "+//+AAECAwQFBgcICQoL\nDA0ODxAREhMUFRYXGBkaGxw=",
+        "+//+AAECAwQFBgcICQoL\r\nDA0ODxAREhMUFRYXGBkaGxw=",
+        " +//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=",
+        "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw= ",
+        "!//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=",
+        "\u00e9//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=",
+    ],
+)
+@pytest.mark.parametrize("disposition", [False, True])
+def test_read_answer_refuses_bad_digest_value(bad_digest: Any, disposition: bool) -> None:
+    base: dict[str, Any] = (
+        {"Status": "settled", "Outcome": "settled", "CostKnown": True}
+        if disposition
+        else {"Status": "won", "Kind": "settle", "Charge": 55}
+    )
+    with pytest.raises(ValueError):
+        fd._read_answer(base | {"Digest": bad_digest}, disposition=disposition)
+
+
+@pytest.mark.parametrize(
+    ("answer", "disposition"),
+    [
+        ({"Status": "won", "Kind": "refund", "Charge": 0}, False),
+        ({"Status": "won", "Kind": "release", "Charge": 0}, False),
+        ({"Status": "won", "Kind": "", "Charge": 0}, False),
+        ({"Status": "won", "Kind": "", "Charge": 0, "Outcome": "settled"}, False),
+        ({"Status": "won", "Kind": "refund", "Charge": 0, "Outcome": "settled"}, False),
+        ({"Status": "won", "Kind": "other", "Charge": 0}, False),
+        ({"Status": "settled", "Outcome": "refunded", "Cost": 0, "CostKnown": True}, False),
+        ({"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True}, False),
+        ({"Status": "settled", "Outcome": "pending"}, False),
+        ({"Status": "settled", "Outcome": ""}, False),
+        ({"Status": "settled", "Kind": "settle", "Outcome": ""}, False),
+        ({"Status": "settled", "Outcome": "settle"}, False),
+        ({"Status": "recorded"}, False),
+        ({"Status": "recorded", "Kind": "settle"}, False),
+        ({"Status": "failed"}, False),
+        ({"Status": "invalid"}, False),
+        ({"Status": "pending"}, False),
+        ({"Status": "past_cutoff"}, False),
+        ({"Status": "settled", "Outcome": "refunded", "Cost": 0, "CostKnown": True}, True),
+        ({"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True}, True),
+        ({"Status": "settled", "Outcome": "pending"}, True),
+        ({"Status": "settled", "Outcome": ""}, True),
+        ({"Status": "settled", "Outcome": "settle"}, True),
+        ({"Status": "pending"}, True),
+        ({"Status": "failed"}, True),
+        ({"Status": "invalid"}, True),
+        ({"Status": "won"}, True),
+        ({"Status": "recorded"}, True),
+    ],
+)
+def test_read_answer_refuses_digest_on_disallowed_context(answer: dict[str, Any], disposition: bool) -> None:
+    with pytest.raises(ValueError):
+        fd._read_answer(answer | {"Digest": _DIGEST_STD_B64}, disposition=disposition)
+
+
+def test_frontdoor_client_exposes_and_refuses_digest() -> None:
+    won = json.dumps({"Status": "won", "Kind": "settle", "Charge": 55, "Digest": _DIGEST_STD_B64}).encode()
+    assert _answered(won).settle(envelope="sealed", charge=55, full=b"{}", money={}).digest == _DIGEST_STD
+    assert _answered(won).refund(envelope="sealed", money={}).digest == _DIGEST_STD
+    disp = json.dumps({"Status": "settled", "Outcome": "settled", "Cost": 55, "CostKnown": True, "Digest": _DIGEST_STD_B64}).encode()
+    assert _answered(disp).disposition(envelope="sealed").digest == _DIGEST_STD
+    for bad in (
+        b'{"Status":"won","Kind":"settle","Charge":55,"digest":"' + _DIGEST_STD_B64.encode() + b'"}',
+        b'{"Status":"won","Kind":"settle","Charge":55,"Digest":"' + _DIGEST_STD_B64.encode() + b'","Digest":"' + _DIGEST_STD_B64.encode() + b'"}',
+        b'{"Status":"won","Kind":"settle","Charge":55,"Digest":"-__-AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw="}',
+    ):
+        with pytest.raises(ValueError):
+            fd._read_answer(fd._strict_json(bad), disposition=False)
+        with pytest.raises(fd.FrontDoorUnavailable):
+            _answered(bad).settle(envelope="sealed", charge=55, full=b"{}", money={})
+

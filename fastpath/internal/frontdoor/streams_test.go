@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -161,7 +162,7 @@ func TestADispositionIsReadByItsEnvelope(t *testing.T) {
 	} {
 		f := newDoor(t, 1)
 		f.store.disposition, f.store.failDisp = c.disposition, c.fail
-		if got := f.door.Disposition(ctx, DispositionOf{Envelope: sealed}); got != c.want {
+		if got := f.door.Disposition(ctx, DispositionOf{Envelope: sealed}); !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s: %+v, want %+v", name, got, c.want)
 		}
 		// Nothing is asked of an owner, nothing appended.
@@ -180,7 +181,7 @@ func TestADispositionIsReadByItsEnvelope(t *testing.T) {
 	n.store.disposition = store.Disposition{Outcome: "refunded", Cost: spanner.NullInt64{Valid: true}, From: "winner"}
 	gw := Gateway{Client: &http.Client{Timeout: time.Minute}, Base: n.srv.URL}
 	got, err := gw.Disposition(ctx, DispositionOf{Envelope: sealed})
-	if err != nil || got != (DispositionAnswer{Status: Settled, Outcome: "refunded", CostKnown: true}) {
+	if err != nil || !reflect.DeepEqual(got, DispositionAnswer{Status: Settled, Outcome: "refunded", CostKnown: true}) {
 		t.Fatalf("a disposition over the network: %+v %v", got, err)
 	}
 }
