@@ -149,7 +149,7 @@ def test_discovered_glm_ids_need_reviewed_gateway_dispatch(
 
 
 def test_phala_glm_dispatch_is_specific_to_both_ids_and_the_provider(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Test dispatch independently of the account-wide credential outage.
+    # Independent of any account-wide key hold (one ran December 16-17).
     monkeypatch.delitem(PREPAID_PROVIDER_HOLD_REASONS, "phala", raising=False)
     assert provider_route_reviewed_hold("phala", "z-ai/glm-5.2", "phala/glm-uncensored-latest")
     assert provider_route_reviewed_hold("phala", "z-ai/glm-flash-latest", "z-ai/glm-5.2")

@@ -802,11 +802,11 @@
   },
   "phala": {
     "card_version": 2,
-    "model_count": 2,
+    "model_count": 3,
     "name": "Phala",
     "privacy": "Zero retention",
-    "route_count": 2,
-    "route_mode": "BYOK",
+    "route_count": 5,
+    "route_mode": "Prepaid + BYOK",
     "slug": "phala"
   },
   "poolside": {

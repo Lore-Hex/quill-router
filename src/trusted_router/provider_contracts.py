@@ -130,11 +130,9 @@ _NATIVE_HOSTED_MODEL_EXCEPTIONS = frozenset({
 # without validating inference credentials, so clear a hold only after a
 # paid-path canary with the replacement key. Holds never affect a customer's
 # own BYOK credentials. Crusoe (held October 3) was cleared on October 5 after
-# its replacement key passed paid-path canaries.
+# its replacement key passed paid-path canaries. Phala (held December 16) was
+# cleared on December 17 after its replacement key passed chat and embeddings.
 PREPAID_PROVIDER_HOLD_REASONS: dict[str, str] = {
-    # QUILL-ROUTER-P7: the managed key is rejected on chat and embeddings,
-    # even though /models succeeds. Verify both with a replacement before lift.
-    "phala": "operator-credential-rejected",
     # November 6: direct API HTTP 429 / code 1102, "Account balance not
     # enough". Joseph requested the managed route stay unavailable. Clear
     # only after funding and a successful paid-path recovery canary.
@@ -504,8 +502,12 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER["confidential-ai"] = frozenset()
 # The team-scoped Friendli credential is only provisioned on GCP. Customer
 # keys do not use the operator's team, so this is not a provider-wide rule.
+# Phala's replacement key (December 17) is also GCP-only: the sealed AWS and
+# Azure bundles still hold the rejected one. Drop its entry once they are
+# rebuilt and serving.
 CREDENTIAL_GATEWAY_REGIONS = {
-    ("friendli", "Credits"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    (slug, "Credits"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+    for slug in ("friendli", "phala")
 }
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
