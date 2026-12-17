@@ -2666,12 +2666,6 @@
       "supported_efforts": [],
       "default_effort": null
     },
-    "qwen/qwen3.8-flash-next": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [],
-      "default_effort": null
-    },
     "qwen/qwen3.8-max-0902": {
       "mandatory": true,
       "default_enabled": true,
