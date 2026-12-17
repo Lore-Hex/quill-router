@@ -81,7 +81,7 @@ func TestSettlePublishIntervalAndFailure(t *testing.T) {
 	s := settle(sealed)
 	s.Origin = "async_v1"
 
-	// Injected clock in a non-UTC zone with a monotonic reading: advances while Publish.Wait runs.
+	// Injected clock in a non-UTC zone: advances in Publish and again while its Wait runs.
 	plus3 := time.FixedZone("UTC+3", 3*3600)
 	t1 := time.Date(2026, 10, 8, 15, 0, 10, 250_000_000, plus3)
 	t2 := time.Date(2026, 10, 8, 15, 0, 11, 750_000_000, plus3)

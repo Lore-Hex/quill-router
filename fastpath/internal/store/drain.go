@@ -205,11 +205,11 @@ type DrainRow struct {
 // must not keep a lease's rows from being read.
 func (d DrainRow) SettleOrigin() record.SettleOrigin {
 	o := record.SettleOrigin{Origin: d.Origin.StringVal}
-	if d.PublishBegan.Valid {
-		o.PublishBegan = d.PublishBegan.Time.UTC()
-	}
-	if d.PublishAcked.Valid {
-		o.PublishAcked = d.PublishAcked.Time.UTC()
+	if d.PublishBegan.Valid || d.PublishAcked.Valid {
+		o.PublishBegan, o.PublishAcked = d.PublishBegan.Time.UTC(), d.PublishAcked.Time.UTC()
+		if o.PublishBegan.IsZero() || o.PublishAcked.IsZero() {
+			return record.SettleOrigin{}
+		}
 	}
 	if o.Validate() != nil {
 		return record.SettleOrigin{}

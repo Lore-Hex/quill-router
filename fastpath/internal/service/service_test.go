@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -129,6 +130,41 @@ func fakePubSub(t *testing.T) (*pubsub.Client, *pstest.Server) {
 		}
 	}
 	return client, srv
+}
+
+// An origin that the front door states is the one the stager gets, and a record
+// with none has none: through both sides' own adapters of the record topic.
+func TestAnOriginPassesFromTheFrontDoorToTheStager(t *testing.T) {
+	ps := pubSub(t)
+	records, err := settlelog.OpenRecords(ps, "projects/spike/topics/records", settlelog.Settings{Deadline: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(records.Stop)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute) // never reached
+	defer cancel()
+	want := map[string]string{"gwa-edge": "edge", "gwa-none": ""}
+	for auth, origin := range want {
+		if _, err := frontdoor.FromRecords(records).Publish(auth, settlelog.FullRecord, origin, []byte("body")).Wait(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var mu sync.Mutex
+	got := map[string]string{}
+	if err := auditor.FromRecordSubscription(settlelog.SubscribeRecords(ps, "projects/spike/subscriptions/stager", -1)).Receive(ctx,
+		func(_ context.Context, s auditor.Staged) {
+			s.Ack()
+			mu.Lock()
+			defer mu.Unlock()
+			if got[s.Authorization()] = s.Origin(); len(got) == len(want) {
+				cancel()
+			}
+		}); err != nil {
+		t.Fatal(err)
+	}
+	if !maps.Equal(got, want) {
+		t.Fatalf("the stager got %v, want %v", got, want)
+	}
 }
 
 // workspace seeds a workspace with credit, at the trust tier leases need.

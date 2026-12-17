@@ -314,9 +314,11 @@ which an older stager ignores; and `store.Append` writes `origin`,
 `publish_began` and `publish_acked` to `tr_lease_drain` directly because those
 columns (and `tr_lease_staged.origins`) already exist before this release runs.
 Because owners, peers and auditors decode strictly and refuse unknown fields,
-pin this release on every node (front door, owner and auditor) before pinning
-the load generator (which sends `Origin: "sync"`) and before turning on
-`SendOrigin` and `RecordOrigin` in a later release. A front door of the release
+run this release on every node (front door, owner and auditor) before running
+it on the load generator (which sends `Origin: "sync"`) and before turning on
+`SendOrigin` and `RecordOrigin` in a later release. Terraform has one pin for
+the nodes and the load generator, so this is the order in which they are
+restarted onto it. A front door of the release
 before refuses a settle that states an origin, whatever the two switches say.
 On rollback, first stop the load generator or put it back, and have the
 gateways send no origin; then turn

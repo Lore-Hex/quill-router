@@ -16,6 +16,8 @@ import (
 	"cloud.google.com/go/spanner/apiv1/spannerpb"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 )
 
 type stagedRPCLog struct {
@@ -313,6 +315,68 @@ func TestStageRecordsOriginsAndCallCount(t *testing.T) {
 	}
 	if !slices.Equal(gotKeys, wantKeys) {
 		t.Fatalf("read keys = %v, want %v", gotKeys, wantKeys)
+	}
+}
+
+// Two stagers have the same record from two origins at once. The one whose
+// commit is aborted reads the other's origin again, and keeps it.
+func TestAStageThatLosesToAnotherKeepsBothOrigins(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	rival, client, _ := newInstrumentedStore(t)
+	ref := wonLease(t, rival)
+	auth, err := NewAuthorizationID(ref.LeaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage := func(ctx context.Context, s *Store, origin string) error {
+		errs, err := s.StageRecords(ctx, []StagedRecord{{AuthorizationID: auth, Digest: []byte("d"), Ref: ref,
+			Body: []byte("body"), MessageID: "m-" + origin, PublishTime: time.Now().UTC(), Origin: origin}})
+		return errors.Join(append(errs, err)...)
+	}
+	s, commits := abortedOnce(t, func(ctx context.Context) {
+		if err := stage(ctx, rival, "edge"); err != nil {
+			t.Errorf("the other stage: %v", err)
+		}
+	})
+	if err := stage(context.Background(), s, "drain"); err != nil {
+		t.Fatal(err)
+	}
+	if n := commits.Load(); n < 2 {
+		t.Fatalf("%d commits, want the one aborted and a retry", n)
+	}
+	if got := readStagedOrigins(t, client, auth, []byte("d")); !slices.Equal(got, []string{"edge", "drain"}) {
+		t.Fatalf("origins = %v, want [edge drain]", got)
+	}
+}
+
+// What no writer could have stated is dropped whole.
+func TestADrainRowsOrigin(t *testing.T) {
+	at := func(s int) spanner.NullTime {
+		return spanner.NullTime{Time: time.Date(2026, 10, 8, 12, 0, s, 0, time.UTC), Valid: true}
+	}
+	zero := spanner.NullTime{Valid: true}
+	origin := spanner.NullString{StringVal: "edge", Valid: true}
+	for name, tc := range map[string]struct {
+		row  DrainRow
+		want record.SettleOrigin
+	}{
+		"none":            {DrainRow{}, record.SettleOrigin{}},
+		"an origin":       {DrainRow{Origin: origin}, record.SettleOrigin{Origin: "edge"}},
+		"all three":       {DrainRow{Origin: origin, PublishBegan: at(1), PublishAcked: at(2)}, record.SettleOrigin{Origin: "edge", PublishBegan: at(1).Time, PublishAcked: at(2).Time}},
+		"a bad origin":    {DrainRow{Origin: spanner.NullString{StringVal: "EDGE", Valid: true}}, record.SettleOrigin{}},
+		"began alone":     {DrainRow{Origin: origin, PublishBegan: at(1)}, record.SettleOrigin{}},
+		"acked alone":     {DrainRow{Origin: origin, PublishAcked: at(1)}, record.SettleOrigin{}},
+		"backwards":       {DrainRow{Origin: origin, PublishBegan: at(2), PublishAcked: at(1)}, record.SettleOrigin{}},
+		"zero and NULL":   {DrainRow{Origin: origin, PublishBegan: zero}, record.SettleOrigin{}},
+		"NULL and zero":   {DrainRow{Origin: origin, PublishAcked: zero}, record.SettleOrigin{}},
+		"zero and zero":   {DrainRow{Origin: origin, PublishBegan: zero, PublishAcked: zero}, record.SettleOrigin{}},
+		"zero and a time": {DrainRow{Origin: origin, PublishBegan: zero, PublishAcked: at(1)}, record.SettleOrigin{}},
+	} {
+		if got := tc.row.SettleOrigin(); got != tc.want {
+			t.Errorf("%s: %+v, want %+v", name, got, tc.want)
+		}
 	}
 }
 

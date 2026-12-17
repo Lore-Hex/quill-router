@@ -291,6 +291,11 @@ func TestStagerOriginsOnEmulator(t *testing.T) {
 		t.Helper()
 		within(t, "a message that waits for the stage under way", func() {
 			for queued := 0; queued < want; runtime.Gosched() {
+				select {
+				case <-f.store.staged: // the test is over
+					return
+				default:
+				}
 				stager.mu.Lock()
 				queued = len(stager.waiting)
 				stager.mu.Unlock()

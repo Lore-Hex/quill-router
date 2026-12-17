@@ -232,13 +232,6 @@ func (r *relayHeartbeat) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// isUTCJSONTime reports whether raw is a strict JSON string ending with "Z",
-// rejecting numeric offsets such as +00:00 or +02:00 and lowercase z.
-func isUTCJSONTime(raw json.RawMessage) bool {
-	s, err := record.DecodeStrictString(raw)
-	return err == nil && strings.HasSuffix(s, "Z")
-}
-
 // UnmarshalJSON decodes OwnerTerminal strictly while allowing Digest to be
 // JSON null (as refunds serialize it). Origin, PublishBegan and PublishAcked
 // are accepted only on a settle, with a valid origin when present, paired
@@ -252,8 +245,8 @@ func (t *OwnerTerminal) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	rawOrigin, hasOrigin := fields["Origin"]
-	rawBegan, hasBegan := fields["PublishBegan"]
-	rawAcked, hasAcked := fields["PublishAcked"]
+	_, hasBegan := fields["PublishBegan"]
+	_, hasAcked := fields["PublishAcked"]
 	if hasOrigin || hasBegan || hasAcked {
 		if w.Kind != record.Settle {
 			return errors.New("frontdoor: only a settle carries an origin or publish interval")
@@ -270,8 +263,8 @@ func (t *OwnerTerminal) UnmarshalJSON(data []byte) error {
 			return errors.New("frontdoor: publish interval needs both PublishBegan and PublishAcked")
 		}
 		if hasBegan {
-			if !isUTCJSONTime(rawBegan) || !isUTCJSONTime(rawAcked) || w.PublishBegan.IsZero() || w.PublishAcked.IsZero() {
-				return errors.New("frontdoor: publish interval times must be non-zero UTC")
+			if w.PublishBegan.IsZero() || w.PublishAcked.IsZero() {
+				return errors.New("frontdoor: publish interval times must be non-zero")
 			}
 			origin := record.SettleOrigin{Origin: w.Origin, PublishBegan: w.PublishBegan, PublishAcked: w.PublishAcked}
 			if err := origin.Validate(); err != nil {
