@@ -166,6 +166,9 @@ def _known_provider_model_payload(url: str, _env_names: tuple[str, ...]) -> dict
     if url == "https://inference.negbeta.com/v1/models":
         assert _env_names == ("NEGBETA_API_KEY",)
         return {"data": [{"id": "qwen/qwen3.8-27b"}, {"id": "deepseek/deepseek-v4.1-flash-1017"}]}
+    if url == check_price_coverage.onton.URL:
+        assert _env_names == ("ONTON_API_KEY",)
+        return {"data": [{"id": "onton/ontology"}]}
     if "inference.coralbricks.ai" in url:
         return {"data": [{"id": "deepseek-v4.1-flash-fast"}]}
     if "api.inference.boundless.network" in url or "zro.moonmath.ai" in url:
@@ -1147,6 +1150,7 @@ def test_model_discovery_reports_match_when_docs_models_are_published(
     assert any(item.startswith("siliconflow: model discovery matched catalog") for item in info)
     assert any(item.startswith("minimax: model discovery matched catalog") for item in info)
     assert any(item.startswith("negbeta: model discovery matched catalog") for item in info)
+    assert any(item.startswith("onton: model discovery matched catalog") for item in info)
     assert any(item.startswith("perceptron-inc: model discovery matched catalog") for item in info)
     assert any(item.startswith("lyber: model discovery matched catalog") for item in info)
     assert any(item.startswith("doubleword: model discovery matched catalog (1 ") for item in info)

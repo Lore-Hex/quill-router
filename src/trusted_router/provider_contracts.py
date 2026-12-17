@@ -287,6 +287,10 @@ EXACT_GLOBAL_SETTLEMENT_PROVIDER_MODELS |= INPUT_ONLY_PROVIDER_MODELS
 # apply model bills input and output tokens, but rejects anything that is not
 # <code>...</code> and <update>...</update>.
 TASK_INPUT_PROVIDER_MODELS = INPUT_ONLY_PROVIDER_MODELS | {("relace", "relace/relace-apply-3")}
+# Zero upstream during the introduction; normal customer token floors apply.
+ONTON_NEURAL = "onton/ontology-neural"
+ONTON_INTRO_MODELS = frozenset({"onton/ontology", ONTON_NEURAL})
+
 PASSTHROUGH_RETAIL_PROVIDER_MODELS = frozenset(
     {
         ("scaledown", "scaledown/toolcall"),
@@ -489,7 +493,7 @@ _PHALA_GLM_DISPATCH = frozenset({
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
     slug: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
     for slug in ("lyber", "juice", "doubleword", "particle", "primalabs", "liquid", "sail-research",
-                 "hetzner", "lithosai")
+                 "hetzner", "lithosai", "onton")
 }
 # No discovered sibling inherits the attested gateway contract.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER["confidential-ai"] = frozenset()
@@ -579,6 +583,9 @@ def provider_model_operator_held(
         return True
     native_prefix = _NATIVE_HOSTED_MODEL_PREFIXES.get(provider_slug)
     native_id = upstream_id or model_id
+    if provider_slug == "onton":
+        # The base ID returned Neural, including mixed IDs in one stream.
+        return model_id != ONTON_NEURAL or native_id != ONTON_NEURAL
     if provider_slug == "phala" and (
         model_id.startswith("z-ai/glm-") or native_id.startswith(("phala/glm-", "z-ai/glm-"))
     ) and (model_id, native_id) not in _PHALA_GLM_DISPATCH:

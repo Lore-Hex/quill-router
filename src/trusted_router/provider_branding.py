@@ -124,6 +124,12 @@ PROVIDER_BRANDS: dict[str, ProviderBrand] = {
         resources=(("API documentation", "https://www.lyber.ai/docs/"),
                    ("Terms of service", "https://www.lyber.ai/terms/")),
     ),
+    "onton": ProviderBrand(
+        "https://onton.com/",
+        description="Ontology 2 Neural serves text chat with streaming on the Open tier, paid with TrustedRouter Credits.",
+        resources=(("API documentation", "https://onton.com/developers/ontology"),
+                   ("Service status", "https://status.ontology.onton.com/")),
+    ),
     "negbeta": ProviderBrand(
         "https://negbeta.com/",
         description=(

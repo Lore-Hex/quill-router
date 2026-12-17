@@ -634,6 +634,24 @@ def test_native_decision_origin_contract_is_byte_identical(
     assert _compare([case], backend, monkeypatch, caplog) == {expected: 1}
 
 
+@pytest.mark.parametrize("region,extra,expected", [
+    (None, {}, 400), ("eu-west-1", {}, 400), ("uaenorth", {}, 400),
+    ("us-central1", {}, 200), ("us-east4", {}, 200), ("us-west1", {}, 200), ("europe-west4", {}, 200),
+    ("us-central1", {"min_privacy": "zdr"}, 400),
+    ("us-central1", {"min_privacy": "confidential"}, 400),
+    # The compatibility flag alone is soft; an explicit privacy floor is hard.
+    ("us-central1", {"data_collection": "deny"}, 200),
+    ("us-central1", {"data_collection": "deny", "min_privacy": "zdr"}, 400),
+    ("us-central1", {"data_collection": "deny", "min_privacy": "confidential"}, 400),
+])
+def test_onton_neural_pinned_open_credits_only(monkeypatch, caplog, tmp_path, region, extra, expected):
+    model = "onton/ontology-neural"
+    serve_committed_route(monkeypatch, tmp_path, f"{model}@onton/prepaid")
+    case = {"model": model, "route_type": "chat.completions", "region": region,
+            "provider": {"only": ["onton"], "allow_fallbacks": False, "usage": "credits", **extra}}
+    assert _compare([case], "memory", monkeypatch, caplog) == {expected: 1}
+
+
 @pytest.mark.parametrize("region,expected", [(None, 400), ("eu-west-1", 400), ("us-central1", 200)])
 @pytest.mark.parametrize("model,route", [
     ("moonshotai/kimi-k3.1-pro", "chat.completions"), ("amazon/ergo", "chat.completions"),

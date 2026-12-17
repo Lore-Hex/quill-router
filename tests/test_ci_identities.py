@@ -275,6 +275,7 @@ def test_enclave_and_deploy_readers_come_from_the_one_provider_list() -> None:
     assert set(ids) == {
         "trustedrouter-perceptron-inc-api-key", "trustedrouter-doubleword-api-key",
         "trustedrouter-hetzner-api-key", "trustedrouter-lithosai-api-key",
+        "trustedrouter-onton-api-key",
     }
     grants = (ROOT / "scripts/deploy/secrets.sh").read_text()
     assert all(f'grant_tr_deploy_secret_access "{resource_id}"' not in grants for resource_id in ids)
