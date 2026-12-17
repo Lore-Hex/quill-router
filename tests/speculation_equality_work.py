@@ -17,15 +17,20 @@ from typing import Any
 
 def equal_alone(module: ModuleType, shape: str, nodes: int) -> bool:
     """Compare two equal inputs. A second or two of work: only a comparison that
-    hangs, or does work for each node that grows with the nodes, meets the limit."""
+    hangs, or does work for each node that grows with the nodes, meets the limit.
+    An interpreter that never gets to the comparison is an OSError, as one that
+    cannot be started is: that says nothing of the comparison."""
     assert module.__file__
     done = subprocess.run(  # noqa: S603 - this file, in this interpreter
         [sys.executable, __file__, module.__file__, shape, str(nodes)],
         env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, sys.path))},
         stdout=subprocess.PIPE, text=True, timeout=120, check=False,
     )
+    ready, _, equal = done.stdout.partition("\n")
+    if ready != "ready":
+        raise OSError(f"the interpreter ended before the comparison, with {done.returncode}")
     assert done.returncode == 0, "the comparison failed in its interpreter"
-    return json.loads(done.stdout)
+    return json.loads(equal)
 
 
 def _tree(shape: str, nodes: int) -> Any:
@@ -57,4 +62,6 @@ def _load(path: str) -> Any:
 
 if __name__ == "__main__":
     path, shape, nodes = sys.argv[1:]
-    print(json.dumps(_load(path)._equal(_tree(shape, int(nodes)), _tree(shape, int(nodes)))))
+    equal, left, right = _load(path)._equal, _tree(shape, int(nodes)), _tree(shape, int(nodes))
+    print("ready", flush=True)
+    print(json.dumps(equal(left, right)))

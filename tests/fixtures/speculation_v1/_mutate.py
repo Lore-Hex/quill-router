@@ -74,6 +74,8 @@ def main() -> None:
                     test(*args)
                 except (AssertionError, pytest.fail.Exception) as exc:
                     return ('red', name, str(exc)), count
+                except OSError as exc:
+                    return ('build-broken', name, repr(exc)), count
                 except Exception as exc:
                     return ('red', name, 'test raised ' + repr(exc)), count
                 finally:

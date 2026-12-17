@@ -464,7 +464,7 @@ def test_a_future_that_ends_ok_is_an_answer_and_leaves_nothing_in_flight(rig: _R
     assert lane.deadline_streak == 0
 
 
-@pytest.mark.parametrize("seconds", [7.25, 0.5, 0.0, None])
+@pytest.mark.parametrize("seconds", [7.25, 0.5, 0.2, 0.0, None])
 def test_every_kind_of_call_keeps_the_callers_deadline_and_metadata(rig: _Rig, seconds: Any) -> None:
     """gRPC ends a call at the deadline it is given, and never without one."""
     rig.channel.unary_unary(EXECUTE_SQL)(b"a", timeout=seconds, metadata=(("k", "1"),))
@@ -489,26 +489,29 @@ def test_every_kind_of_call_keeps_the_callers_deadline_and_metadata(rig: _Rig, s
     assert rig.channels[0].metadata == [(("k", number),) for number in "1234"] + [None] * 4
 
 
+@pytest.mark.parametrize("standby_answers", [True, False])
 @pytest.mark.parametrize("seconds", [PROBE_TIMEOUT_SECONDS, 0.5, 30.25])
 def test_a_probe_is_waited_for_a_second_past_its_deadline(
-    rig: _Rig, caplog: Any, seconds: float
+    rig: _Rig, caplog: Any, seconds: float, standby_answers: bool
 ) -> None:
     """The deadline ends a probe that nothing answers. A shorter wait would take
-    an answer in its last second for silence."""
+    an answer in its last second for silence, and the standby's silence for a
+    fault of the probe."""
     waits: list[tuple[str, Any]] = []
 
     class Probe(_Call):
         def __init__(self, name: str) -> None:
             super().__init__(None)
             self.name = name
+            # Its own deadline ends it, a little late, as gRPC's client does.
+            self.ends = rig.clock.now + seconds + 0.25
 
         def result(self, timeout: Any = None) -> Any:
             waits.append((self.name, timeout))
-            if self.name == "standby":
+            if self.name == "standby" and standby_answers:
                 self.finish(OK)
             else:
-                # Its own deadline ends it, a little late, as gRPC's client does.
-                rig.tick(seconds + 0.25)
+                rig.tick(max(0.0, self.ends - rig.clock.now))
                 self.finish(DEADLINE)
             return super().result(timeout)
 
@@ -524,9 +527,18 @@ def test_a_probe_is_waited_for_a_second_past_its_deadline(
     with caplog.at_level(logging.INFO, logger=LOGGER):
         _fail(rig.channel.unary_unary(EXECUTE_SQL), 3, rig)
 
-    assert rig.channel._active.channel is standby
     (message,) = _messages(caplog)
-    assert f" probe_ms={round((seconds + 0.25) * 1000)} " in message
+    # The two run at once, so two silent ones take no longer than one.
+    took = f" probe_ms={round((seconds + 0.25) * 1000)}"
+    if standby_answers:
+        assert rig.channel._active.channel is standby
+        assert took + " " in message
+    else:
+        assert rig.channel._active.channel is active
+        assert message == (
+            "spanner channel probe kept client=primary reason=deadline_streak "
+            f"standby=silent active=silent stalled_ms=1000{took}"
+        )
     assert active.sent[-1] == standby.sent[0] == (PROBE.method, PROBE.request, seconds)
     assert waits == [("standby", seconds + 1.0), ("active", seconds + 1.0)]
 
