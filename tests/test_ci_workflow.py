@@ -494,7 +494,11 @@ def test_proof_oracle_ci_split(request, tmp_path):
     jobs = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())['jobs']
     job = jobs['proof-oracle']
     command = proof_oracle_command(job)
-    assert command == ['uv', 'run', 'pytest', '-q', '-n', '4', '--dist', 'loadgroup',
+    # Keep the entire proof command mandatory. A stuck pytest process must
+    # fail before GitHub cancels the job and suppresses the refresh's retry.
+    assert job['timeout-minutes'] == 45
+    assert command == ['timeout', '-k', '30', '2400',
+                       'uv', 'run', 'pytest', '-q', '-n', '4', '--dist', 'loadgroup',
                        '-m', 'proof_oracle', 'tests/test_async_settle_proof_oracle.py',
                        'tests/test_async_settle_shadow_v2_gate_window.py',
                        '--splits', '8', '--group', '${{', 'matrix.shard', '}}',
