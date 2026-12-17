@@ -778,9 +778,11 @@ def test_pool_providers_page_explains_the_request_headers(pool_client: TestClien
     assert sent is not None
     assert "X-TrustedRouter-Pool-Grant: grant-" in example
 
-    # The two values are columns of the statement's CSV file, the price's unit included.
+    # The two values are columns of the statement's CSV file, the price's unit included. The
+    # gateway spells the unit with hyphens, the column with underscores.
+    (price_column,) = [name for name in _CSV_HEADER if name.startswith("price_")]
+    assert sent.group(2) == price_column.removeprefix("price_").replace("_", "-")
     assert "grant_id" in _CSV_HEADER
-    assert f"price_{sent.group(2).replace('-', '_')}" in _CSV_HEADER
 
     price = int(sent.group(1))
     dollars_per_million = {
@@ -788,6 +790,7 @@ def test_pool_providers_page_explains_the_request_headers(pool_client: TestClien
         for weight in (pricing.CACHED_WEIGHT, pricing.INPUT_WEIGHT, pricing.OUTPUT_WEIGHT)
     }
     text = _collapsed_text(panel)
+    assert "The grant is the grant_id in your Pool statement's CSV file." in text
     assert (
         f"The price above is ${dollars_per_million[pricing.CACHED_WEIGHT].normalize()} cached input, "
         f"${dollars_per_million[pricing.INPUT_WEIGHT].normalize()} input and "
