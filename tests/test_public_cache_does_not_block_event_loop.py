@@ -57,7 +57,9 @@ def _limits_run_out(monkeypatch: pytest.MonkeyPatch) -> list[str]:
                 found.append(f"{name} of {seconds} s on the loop")
                 raise AssertionError(f"the event loop's thread waits: {found[-1]}")
             answer = call(*args, **kwargs)
-            if seconds >= LIMIT_SECONDS and answer is False and threading.current_thread() not in others:
+            # A join says nothing of how it ended, and a pause always runs out.
+            ran_out = args[0].is_alive() if name == "join" else not answer
+            if seconds >= LIMIT_SECONDS and ran_out and threading.current_thread() not in others:
                 found.append(f"{name} of {seconds} s in a thread")
             return answer
 
@@ -71,7 +73,7 @@ def _limits_run_out(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     call_at = loop.call_at
 
     def timer(when: float, callback: Callable[..., Any], *args: Any, **options: Any) -> Any:
-        seconds = when - loop.time()
+        seconds = round(when - loop.time(), 2)  # Set a moment ago.
 
         def ran_out(*args: Any) -> None:
             found.append(f"a timer of {seconds} s of the loop")

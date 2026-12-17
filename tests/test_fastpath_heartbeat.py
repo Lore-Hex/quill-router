@@ -400,17 +400,24 @@ def test_a_front_door_that_always_answers_retry_is_503_after_one_resend_within_t
     _db, private, boot = _store(leased=True)
     clock = [0.0]
     waits: list[float | None] = []
+    waiting = threading.Semaphore(0)
 
     def advance(seconds: float) -> None:
         clock[0] += seconds
 
     def wait(event: threading.Event, timeout: float | None) -> bool:
         waits.append(timeout)
+        waiting.release()
         return threading.Event.wait(event, HANG_GUARD_SECONDS)
+
+    def on_call(_index: int, _req: httpx.Request) -> None:
+        # The answer takes its time once the request waits for it.
+        assert waiting.acquire(timeout=HANG_GUARD_SECONDS)
+        advance(0.3)
 
     _patch_events(monkeypatch, wait)
     _sleeps_take(monkeypatch, advance)
-    door = _Door(RETRY, on_call=lambda _n, _req: advance(0.3))
+    door = _Door(RETRY, on_call=on_call)
     _use(monkeypatch, _client(door, timeout=1.5, clock=lambda: clock[0], sleep=advance))
     with pytest.raises(HTTPException) as raised:
         _beat(private, boot, _raw())
@@ -580,7 +587,7 @@ def test_a_resend_the_budget_cuts_short_is_503_by_the_budget(monkeypatch: pytest
     1.0 s budget would release it and accept)."""
     _db, private, boot = _store(leased=True)
     clock = [0.0]
-    second_entered, release = threading.Event(), threading.Event()
+    first_waits, second_entered, release = threading.Event(), threading.Event(), threading.Event()
     waits: list[float | None] = []
     joins: list[float | None] = []
 
@@ -589,6 +596,7 @@ def test_a_resend_the_budget_cuts_short_is_503_by_the_budget(monkeypatch: pytest
 
     def on_call(call_index: int, _req: httpx.Request) -> None:
         if call_index == 1:
+            assert first_waits.wait(HANG_GUARD_SECONDS)
             advance(0.7)
             return
         second_entered.set()
@@ -597,6 +605,7 @@ def test_a_resend_the_budget_cuts_short_is_503_by_the_budget(monkeypatch: pytest
     def wait(event: threading.Event, timeout: float | None) -> bool:
         waits.append(timeout)
         if len(waits) == 1:
+            first_waits.set()
             return threading.Event.wait(event, HANG_GUARD_SECONDS)
         assert second_entered.wait(HANG_GUARD_SECONDS)
         if timeout is not None and timeout < 0.7:

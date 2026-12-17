@@ -12,6 +12,7 @@ import threading
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -516,14 +517,22 @@ def test_stale_public_refreshes_are_concurrency_bounded(
     unblock = threading.Event()
     finished = threading.Event()
     refreshing: list[threading.Thread] = []
+
+    class Refresh(threading.Thread):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            refreshing.append(self)
+
     monkeypatch.setattr(
         public_routes,
         "_STATUS_RESPONSE_REFRESH_SLOTS",
         threading.BoundedSemaphore(1),
     )
+    monkeypatch.setattr(
+        public_routes, "threading", SimpleNamespace(**{**vars(threading), "Thread": Refresh}),
+    )
 
     def blocking_build() -> bytes:
-        refreshing.append(threading.current_thread())
         started.set()
         assert unblock.wait(timeout=120)
         finished.set()
@@ -532,7 +541,6 @@ def test_stale_public_refreshes_are_concurrency_bounded(
     second_started = threading.Event()
 
     def forbidden_build() -> bytes:
-        refreshing.append(threading.current_thread())
         second_started.set()
         unblock.wait(timeout=120)
         return b"should-not-run"
@@ -557,6 +565,7 @@ def test_stale_public_refreshes_are_concurrency_bounded(
         with public_routes._STATUS_RESPONSE_CACHE_LOCK:
             assert public_routes._STATUS_RESPONSE_REFRESHING == {"refresh-first"}
         assert not second_started.is_set()
+        assert len(refreshing) == 1
     finally:
         unblock.set()
         # Each refresh is over, its slot given back, before the slots are restored.
@@ -2714,7 +2723,6 @@ async def test_probe_and_rotation_pass_runs_independent_blocks_concurrently(
 async def test_minute_rotation_fills_only_the_two_intervening_minutes(
     monkeypatch: pytest.MonkeyPatch, upload: str,
 ) -> None:
-    from types import SimpleNamespace
 
     from trusted_router.synthetic import cli
 
@@ -3741,7 +3749,6 @@ def test_gateway_server_timing_parser_is_bounded_and_optional() -> None:
 def test_gateway_latency_phase_probe_uses_one_total_deadline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from types import SimpleNamespace
 
     from trusted_router.synthetic import probes as probes_module
 

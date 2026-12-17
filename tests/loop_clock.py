@@ -18,41 +18,56 @@ import pytest
 HANG_GUARD_SECONDS = 120
 
 
-def skip_waits(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Skip the running loop's waits for the rest of the test. The clock stands
+def skip_waits(monkeypatch: pytest.MonkeyPatch) -> float:
+    """Skip the running loop's waits for the rest of the test, and return the
+    instant its clock starts at. The clock stands
     still while a function handed to a thread is at work, also once nobody waits
-    for it any more. Such a function must not wait for one of the loop's timers."""
+    for it any more, and until its caller has gone on with the answer. Such a
+    function must not wait for one of the loop's timers."""
     loop: Any = asyncio.get_running_loop()
-    now = 0.0
+    started = now = 1234.5  # A length of time taken for an instant is long past.
     at_work: set[object] = set()
     time, select = loop.time, loop._selector.select
     run_in_executor, shutdown = loop.run_in_executor, loop.shutdown_default_executor
     run_sync = anyio.to_thread.run_sync
 
     def counted(func: Callable[..., Any]) -> tuple[Callable[..., Any], Callable[..., None]]:
-        """The function, at work until it returns, and what to call when its
-        caller no longer waits: one that never began is not at work."""
-        job, begun = object(), [False]
+        """The function, and what to call when its caller has the answer or no
+        longer waits. It is at work until that and its return, whichever is
+        later; one that never began, until that."""
+        job = object()
+        begun = returned = gone = False
         at_work.add(job)
 
+        def look() -> None:
+            if gone and (returned or not begun):
+                at_work.discard(job)
+
         def work(*args: Any) -> Any:
-            begun[0] = True
+            nonlocal begun, returned
+            begun = True
             at_work.add(job)
             try:
                 return func(*args)
             finally:
+                returned = True
                 with contextlib.suppress(RuntimeError):  # The loop has closed.
-                    loop.call_soon_threadsafe(at_work.discard, job)
+                    loop.call_soon_threadsafe(look)
 
         def left(*_: Any) -> None:
-            if not begun[0]:
-                at_work.discard(job)
+            nonlocal gone
+            gone = True
+            look()
 
         return work, left
 
     def in_executor(executor: Any, func: Callable[..., Any], *args: Any) -> asyncio.Future[Any]:
         work, left = counted(func)
-        future = run_in_executor(executor, work, *args)
+        try:
+            future = run_in_executor(executor, work, *args)
+        except BaseException:
+            left()
+            raise
         future.add_done_callback(left)
         return future
 
@@ -85,3 +100,4 @@ def skip_waits(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(anyio.to_thread, "run_sync", in_anyio)
     monkeypatch.setattr(loop, "shutdown_default_executor", shutdown_in_real_time)
     monkeypatch.setattr(loop._selector, "select", select_or_skip)
+    return started

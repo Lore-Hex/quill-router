@@ -105,7 +105,9 @@ async def _run(
         read_timeout_seconds=read_timeout_seconds,
     )
     if wrap_unread_close:
-        middleware = UnreadRequestBodyCloseMiddleware(middleware)
+        middleware = UnreadRequestBodyCloseMiddleware(
+            middleware, discard_idle_seconds=HANG_GUARD_SECONDS, max_discard_seconds=HANG_GUARD_SECONDS,
+        )
     await middleware(_scope(headers, method=method), receive, send)
     return sent, delivered, receive_calls
 
@@ -254,7 +256,7 @@ def test_total_body_read_deadline_rejects_a_drip_before_route_response(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def scenario() -> tuple[list[Message], list[float]]:
-        skip_waits(monkeypatch)
+        started = skip_waits(monkeypatch)
         sent: list[Message] = []
         sent_at: list[float] = []
 
@@ -264,7 +266,7 @@ def test_total_body_read_deadline_rejects_a_drip_before_route_response(
 
         async def send(message: Message) -> None:
             sent.append(message)
-            sent_at.append(asyncio.get_running_loop().time())
+            sent_at.append(asyncio.get_running_loop().time() - started)
 
         async def app(_scope: Scope, app_receive: Receive, app_send: Send) -> None:
             await app_receive()
@@ -341,7 +343,7 @@ def test_upload_deadline_is_total_across_reads_from_the_first(
     # together they do not. The clock starts at the first read and never
     # restarts for a later one.
     async def scenario() -> tuple[list[Message], list[bytes], float]:
-        skip_waits(monkeypatch)
+        started = skip_waits(monkeypatch)
         sent: list[Message] = []
         pending = [b"a", b"b", b"c", b"d", b"e", b"f", b"g", b"h"]
 
@@ -369,7 +371,7 @@ def test_upload_deadline_is_total_across_reads_from_the_first(
             read_timeout_seconds=0.1,
         )
         await middleware(_scope([(b"transfer-encoding", b"chunked")]), receive, send)
-        return sent, pending, asyncio.get_running_loop().time()
+        return sent, pending, asyncio.get_running_loop().time() - started
 
     messages, pending, ended = asyncio.run(scenario())
     assert ended == pytest.approx(0.1)
@@ -1291,9 +1293,9 @@ def test_discard_does_not_wait_for_a_sender_that_stopped(
         raise AssertionError("unreachable")
 
     async def scenario() -> tuple[list[Message], float]:
-        skip_waits(monkeypatch)
+        started = skip_waits(monkeypatch)
         _middleware, sent = await _discard(receive, discard_idle_seconds=0.01, max_discard_seconds=1000)
-        return sent, asyncio.get_running_loop().time()
+        return sent, asyncio.get_running_loop().time() - started
 
     sent, ended = asyncio.run(scenario())
 
@@ -1314,9 +1316,9 @@ def test_discard_has_a_total_deadline_for_a_sender_that_trickles(
         return {"type": "http.request", "body": b"x", "more_body": True}
 
     async def scenario() -> tuple[list[Message], float]:
-        skip_waits(monkeypatch)
+        started = skip_waits(monkeypatch)
         _middleware, sent = await _discard(receive, discard_idle_seconds=1000, max_discard_seconds=0.05)
-        return sent, asyncio.get_running_loop().time()
+        return sent, asyncio.get_running_loop().time() - started
 
     sent, ended = asyncio.run(scenario())
 
