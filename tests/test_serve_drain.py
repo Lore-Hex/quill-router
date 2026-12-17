@@ -1105,21 +1105,21 @@ def _is_open(fd: int) -> bool:
 
 class _DeferredThread(threading.Thread):
     """A thread that the test runs itself, where it likes: alive from its start
-    to its end, as any other, and in the test's list once it is started."""
+    to its end, as any other. `made` gets each, started or not."""
 
-    def __init__(self, started: list[_DeferredThread], *args: Any, **kwargs: Any) -> None:
+    def __init__(self, made: list[_DeferredThread], *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self._to_run = started
-        self._alive = False
+        self.ran = self._alive = False
+        made.append(self)
 
     def start(self) -> None:
         self._alive = True
-        self._to_run.append(self)
 
     def is_alive(self) -> bool:
         return self._alive
 
     def run(self) -> None:
+        self.ran = True
         try:
             super().run()
         finally:
@@ -1200,7 +1200,8 @@ class _ScriptedStop:
 
     def wait(self, timeout: float | None = None) -> bool:
         try:
-            assert timeout is not None
+            # A longer wait would leave the helper without a heartbeat.
+            assert timeout is not None and 0 < timeout <= stall_dump.PULSE_SECONDS, timeout
             self.waits.append(timeout)
             assert len(self.waits) <= self._limit, "the pulse goes on"
             if self._on_wait(timeout):
@@ -2367,7 +2368,7 @@ def test_production_stall_thresholds_and_exit_budget(
             start_fn(*start_args)
         assert diag._ready.is_set()
         assert diag._startup_finished.is_set()
-        assert len(pulses) == 1
+        assert [pulse.is_alive() for pulse in pulses] == [True], "the pulse was not started"
         assert helper_argv == [[
             sys.executable, "-I", str(Path(stall_dump.__file__).resolve()),
             str(os.getpid()), "1.0", "5.0", "15.0",
@@ -2380,9 +2381,10 @@ def test_production_stall_thresholds_and_exit_budget(
         stop = _ScriptedStop(on_wait)
         diag._stopped = stop  # type: ignore[assignment]
         with _refusing_waits(monkeypatch):
-            pulses.pop().run()
+            pulses[0].run()
 
         stop.check()
+        assert max(stop.waits) == stall_dump.PULSE_SECONDS == 1
         assert diag._finished.is_set()
         assert len(procs) == 1 and procs[0].waited == 1
         procs[0].check()
@@ -2397,10 +2399,11 @@ def test_production_stall_thresholds_and_exit_budget(
         if diag is not None and not diag._finished.is_set():
             diag.stop()
             diag._startup_finished.set()  # The pulse waits for it with no limit.
-            if pulses:
-                with _refusing_waits(monkeypatch):
-                    pulses.pop().run()
-            elif bootstrap:
+            for pulse in pulses:
+                if not pulse.ran:
+                    with _refusing_waits(monkeypatch):
+                        pulse.run()
+            if bootstrap:
                 start_fn, start_args = bootstrap.pop()
                 with _refusing_waits(monkeypatch):
                     start_fn(*start_args)
@@ -2536,8 +2539,9 @@ def test_failed_second_sampler_cannot_stop_live_owner(
         if owner._stopped.is_set():
             stop.set()
         owner._stopped = stop  # type: ignore[assignment]
+        assert [pulse.is_alive() for pulse in pulses] == [True], "the pulse was not started"
         with _refusing_waits(monkeypatch):
-            pulses.pop().run()
+            pulses[0].run()
         stop.check()
         assert owner._finished.is_set()
         assert procs[0].waited == 1 and procs[0].ended_by == []
@@ -2549,9 +2553,10 @@ def test_failed_second_sampler_cannot_stop_live_owner(
         for sampler in samplers:
             sampler.stop()
             sampler._startup_finished.set()  # The pulse waits for it with no limit.
-        while pulses:
-            with _refusing_waits(monkeypatch):
-                pulses.pop().run()
+        for pulse in pulses:
+            if not pulse.ran:
+                with _refusing_waits(monkeypatch):
+                    pulse.run()
         os.close(fd)
 
 
