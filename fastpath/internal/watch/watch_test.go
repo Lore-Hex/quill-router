@@ -79,8 +79,13 @@ var ceilings = Ceilings{SpannerCPU: 0.3, Undelivered: 100, OldestAge: time.Minut
 
 func watcher(t *testing.T, f *fake, c *clock, misses int) *Watcher {
 	t.Helper()
+	return watcherWithin(t, f, c, misses, time.Minute)
+}
+
+func watcherWithin(t *testing.T, f *fake, c *clock, misses int, timeout time.Duration) *Watcher {
+	t.Helper()
 	w, err := New(context.Background(), Config{Ceilings: ceilings, Sources: f, Every: time.Second,
-		Timeout: time.Minute, Misses: misses, Clock: c.Now})
+		Timeout: timeout, Misses: misses, Clock: c.Now})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,11 +258,11 @@ func TestAReadThatNeverAnswersIsAMiss(t *testing.T) {
 		release := make(chan struct{})
 		defer close(release)
 		f, c := &fake{release: release}, &clock{now: start}
-		w := watcher(t, f, c, 2)
-		w.cfg.Timeout = 100 * time.Millisecond // well within the time between looks
+		const timeout = 100 * time.Millisecond // well within the time between looks
+		w := watcherWithin(t, f, c, 2, timeout)
 		f.hang, f.booked = map[string]bool{"pending": true}, 1001
 		began := time.Now()
-		if r, why := w.Look(context.Background()); len(why) != 1 || r.Spend != 1001 || time.Since(began) != w.cfg.Timeout {
+		if r, why := w.Look(context.Background()); len(why) != 1 || r.Spend != 1001 || time.Since(began) != timeout {
 			t.Fatalf("a look with a read that never answers, the spend past its ceiling: %v %+v after %v", why, r,
 				time.Since(began))
 		}

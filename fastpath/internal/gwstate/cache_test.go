@@ -789,36 +789,40 @@ func TestACancelledRefreshBeginsNoRead(t *testing.T) {
 // than it can read at once takes three quarters of the reads, and a miss
 // meanwhile still finds one.
 func TestARefreshLeavesTheMissesAQuarterOfTheReads(t *testing.T) {
-	r, c := newFakeReader(), start()
-	for i := range 10 {
-		hash := fmt.Sprint("k", i)
-		r.keys[hash] = keyContext(hash, "ws", "")
-	}
-	r.keys["new"] = keyContext("new", "ws", "")
-	r.credits["ws"] = funded
-	cache := newTestCache(t, r, c, func(cfg *CacheConfig) { cfg.Reads = 4 })
-	for i := range 10 {
-		cache.Lookup(fmt.Sprint("k", i), c.Now())
+	bubble.Test(t, func(t *testing.T) {
+		r, c := newFakeReader(), start()
+		for i := range 10 {
+			hash := fmt.Sprint("k", i)
+			r.keys[hash] = keyContext(hash, "ws", "")
+		}
+		r.keys["new"] = keyContext("new", "ws", "")
+		r.credits["ws"] = funded
+		cache := newTestCache(t, r, c, func(cfg *CacheConfig) { cfg.Reads = 4 })
+		for i := range 10 {
+			cache.Lookup(fmt.Sprint("k", i), c.Now())
+			cache.settle()
+		}
+		c.advance(DefaultRefreshEvery)
+		gate, started := make(chan struct{}), make(chan string, 32)
+		r.set(func(r *fakeReader) { r.gate, r.started = gate, started })
+		done := make(chan struct{})
+		go func() { cache.Refresh(context.Background()); close(done) }()
+		for range 3 {
+			receiveAtOnce(t, started)
+		}
+		takesNoTime(t, func() {
+			cache.Lookup("new", c.Now())
+			if what := <-started; what != "key new" {
+				t.Fatalf("the read begun: %q", what)
+			}
+		})
+		close(gate)
+		<-done
 		cache.settle()
-	}
-	c.advance(DefaultRefreshEvery)
-	gate, started := make(chan struct{}), make(chan string, 32)
-	r.set(func(r *fakeReader) { r.gate, r.started = gate, started })
-	done := make(chan struct{})
-	go func() { cache.Refresh(context.Background()); close(done) }()
-	for range 3 {
-		receive(t, started)
-	}
-	cache.Lookup("new", c.Now())
-	if what := <-started; what != "key new" {
-		t.Fatalf("the read begun: %q", what)
-	}
-	close(gate)
-	<-done
-	cache.settle()
-	if got := cache.Counters(); got.Dropped != 0 {
-		t.Fatalf("the counters: %+v", got)
-	}
+		if got := cache.Counters(); got.Dropped != 0 {
+			t.Fatalf("the counters: %+v", got)
+		}
+	})
 }
 
 // TestTheRequestsInstantJudgesFreshness: a lookup judges an entry at its

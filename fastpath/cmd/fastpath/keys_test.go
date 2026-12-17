@@ -326,10 +326,10 @@ func reachesItsDatabase(t *testing.T, env ...string) bool {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	reached := make(chan struct{}, 1)
+	reached := make(chan string, 1) // who connected first
 	go func() {
 		if conn, err := ln.Accept(); err == nil {
-			reached <- struct{}{}
+			reached <- conn.RemoteAddr().String()
 			_ = conn.Close()
 		}
 	}()
@@ -354,12 +354,14 @@ func reachesItsDatabase(t *testing.T, env ...string) bool {
 	case <-reached:
 		return true
 	case <-exited:
-		select {
-		case <-reached:
-			return true
-		default:
-			return false
+		// Connections are accepted in the order that they were made, so this one
+		// comes first only if the node made none.
+		own, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
 		}
+		defer own.Close()
+		return <-reached != own.LocalAddr().String()
 	case <-ctx.Done():
 		t.Fatal("the node neither reached its database nor exited within a minute")
 		return false

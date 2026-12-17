@@ -8,6 +8,10 @@ import (
 	"time"
 )
 
+// uneven is how far past a round instant a bubble's clock starts f, as a real
+// clock would: code that cuts a time to a whole millisecond or microsecond shows.
+const uneven = 750_123 * time.Nanosecond
+
 // Test is synctest.Test with a limit of real time: a minute, which a passing
 // test never nears, after which the process stops with every goroutine's
 // stack. A bubble sees a deadlock for itself, but not a goroutine at a mutex,
@@ -20,5 +24,8 @@ func Test(t *testing.T, f func(t *testing.T)) {
 		panic(t.Name() + " is not over after a minute")
 	})
 	defer guard.Stop()
-	synctest.Test(t, f)
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(uneven)
+		f(t)
+	})
 }

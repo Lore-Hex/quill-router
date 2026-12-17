@@ -56,10 +56,11 @@ func TestLookupWithinDecidesAMissOnTheReadItWaitsFor(t *testing.T) {
 		got := lookupWithin(cache, "lh", c.Now(), 5*time.Second)
 		receiveAtOnce(t, started)
 		synctest.Wait()
-		time.Sleep(time.Millisecond)
+		const held = 250 * time.Microsecond
+		time.Sleep(held)
 		close(gate)
 		read := answer(t, got)
-		if !read.Usable() || read.KeyMiss != MissNew || read.Wait != WaitFilled || read.Waited != time.Millisecond ||
+		if !read.Usable() || read.KeyMiss != MissNew || read.Wait != WaitFilled || read.Waited != held ||
 			read.Facts.Key.WorkspaceID != "ws" || read.CreditState != funded {
 			t.Fatalf("the read-through: %+v", read)
 		}
