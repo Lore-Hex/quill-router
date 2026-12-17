@@ -27,6 +27,7 @@ from typing import Any
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 
 from tests.fakes.spanner import _FakeTransaction, _ParamTypes
 from tests.test_fastpath_pilot_route import (
@@ -475,7 +476,7 @@ class _ReconcileStore:
 
     def extend_reservation_expiry(self, *_args: Any) -> bool:
         self.writes.append("extend")
-        return True
+        return self.authorization is not None and not self.authorization.settled
 
     def typed_finalize_leased_result(self, *_args: Any, **_kwargs: Any) -> None:
         self.writes.append("finalize")
@@ -556,6 +557,42 @@ def test_a_settle_committed_while_the_lease_is_asked_pages_no_one(caplog: pytest
     assert outcome == fastpath_settle.RECONCILED_SKIPPED
     assert store.writes == []
     assert not [r for r in caplog.records if r.getMessage().startswith("fastpath.settled_without_intent ")]
+
+
+@pytest.mark.parametrize("answer", ["pending", "invalid", "settled", "unanswered"])
+def test_an_overdue_row_settled_while_its_lease_was_asked_pages_no_one(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, answer: str,
+) -> None:
+    """Past the hold's end of life and the margin, a late terminal commits
+    while the disposition is read: the row is no longer open, so there is
+    nothing to ask again and nothing overdue, whatever the lease answered."""
+    caplog.set_level(logging.INFO, logger="trusted_router.fastpath")
+    now = dt.datetime.now(dt.UTC)
+    authorization = dataclasses.replace(
+        _authorization(), credit_reservation_id="r",
+        fastpath_end_of_life=(now - fastpath_settle.LEASED_REAP_OVERDUE - dt.timedelta(minutes=1)).isoformat(),
+    )
+    store = _ReconcileStore(authorization)
+
+    class _Answering(_SettledWhileAsked):
+        def disposition(self, **kwargs: Any) -> fd.Disposition:
+            found = super().disposition(**kwargs)
+            if answer == "unanswered":
+                raise fd.FrontDoorUnavailable("slow")
+            return found
+
+    # A settled answer reads the row again by itself: that read is behind here,
+    # so only the push can say that the row is settled.
+    monkeypatch.setattr(fastpath_settle, "_settled_now", lambda *_args: False)
+    client = _Answering(
+        fd.Disposition(status="pending" if answer == "unanswered" else answer,
+                       outcome="settled" if answer == "settled" else "", cost=0, cost_known=False), store,
+    )
+    outcome = fastpath_settle.reconcile_reaped(client, store, "gwa-1", now=now,  # type: ignore[arg-type]
+                                               grace_seconds=300, has_intent=lambda _aid: False)
+    assert outcome == fastpath_settle.RECONCILED_SKIPPED and store.writes == ["extend"]
+    told = ("fastpath.leased_reap_overdue ", "fastpath.settled_without_intent ")
+    assert not [r for r in caplog.records if r.getMessage().startswith(told)]
 
 
 def test_a_settle_committed_while_the_intent_is_read_pages_no_one(
@@ -882,6 +919,61 @@ def test_a_lease_ended_row_counts_as_the_reaper_counted_it(
     _assert_reaped(store, database, key, snapshot.id, 55)
 
 
+@pytest.mark.parametrize("ended", ["released", "zero_reap", "snapshot"])
+@pytest.mark.parametrize("terminal", ["settle", "refund"])
+def test_an_intent_written_after_the_scan_keeps_its_row(
+    fleet: _Fleet, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    terminal: str, ended: str,
+) -> None:
+    """The pass finds a row with no intent, and before it commits what the
+    lease decided the gateway's terminal arrives and waits in the outbox: the
+    commit reads it and writes nothing, so the row is not a hold released with
+    no terminal, and the drain finds the row open and finishes the intent."""
+    caplog.set_level(logging.INFO)
+    store, database, key = _seed()
+    authorized = _leased_stream(store, database, key)
+    aid = authorized["authorization_id"]
+    _expire(database, store.get_gateway_authorization(aid))
+    decided = {
+        "released": {"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True},
+        "zero_reap": ZERO_REAP,
+        "snapshot": _reaped(55, authorized["endpoint_id"]),
+    }[ended]
+    fleet.answers["/v1/disposition"] = (200, decided)
+    fleet.answers[f"/v1/{terminal}"] = (502, {"error": "owner unavailable"})
+    finalize = SpannerStore.typed_finalize_leased_result
+    late: list[str] = []
+
+    def after_a_late_terminal(self: Any, authorization_id: str, *args: Any, **kwargs: Any) -> Any:
+        if not late:
+            late.append(authorization_id)
+            data = gateway._settle_gateway_authorization(
+                _settle_body(authorized), success=terminal == "settle", settings=_pilot(),
+            )["data"]
+            assert data["disposition"] == "intent_durable"
+        return finalize(self, authorization_id, *args, **kwargs)
+
+    monkeypatch.setattr(SpannerStore, "typed_finalize_leased_result", after_a_late_terminal)
+    settle_outbox_drain.reconcile_expired_leases(_pilot())
+
+    assert late == [aid]
+    assert _reconcile_logs(caplog)[-1] == {"released_hold_micro": 0, "skipped": 1}
+    assert not any("metric=gateway_hold_released_expired" in r.getMessage() for r in caplog.records)
+    open_row = store.get_gateway_authorization(aid)
+    assert open_row is not None and not open_row.settled and open_row.zero_reap_at is None
+    intent = database.settle_outbox[(aid, terminal)]
+    assert intent["status"] == "pending"
+
+    fleet.answers[f"/v1/{terminal}"] = (200, {"Status": "won", "Kind": terminal, "Charge": 306 if terminal == "settle" else 0})
+    intent["next_attempt_at"] = "2020-01-01T00:00:00Z"
+    intent["lease_owner"] = intent["leased_until"] = None
+    settle_outbox_drain.drain_settle_outbox(10)
+    assert database.settle_outbox[(aid, terminal)]["status"] == "done"
+    ended_row = store.get_gateway_authorization(aid)
+    assert ended_row is not None and ended_row.settled
+    assert ended_row.finalization_outcome == ("settled" if terminal == "settle" else "refunded")
+
+
 def test_rows_past_the_deadline_are_not_started(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[str] = []
 
@@ -1135,6 +1227,45 @@ def test_without_the_settle_outbox_a_settled_lease_row_pages_no_one(
     assert not [r for r in caplog.records if r.getMessage().startswith("fastpath.settled_without_intent ")]
 
 
+@pytest.mark.parametrize(("unleased", "leased", "counts"), [
+    (10, 10, ["20"]),
+    (10, 9, []),
+    (20, 5, ["20"]),
+    (0, 20, ["20"]),
+])
+def test_one_ticks_unleased_and_leased_releases_share_the_burst_alert(
+    fleet: _Fleet, monkeypatch: pytest.MonkeyPatch, unleased: int, leased: int, counts: list[str],
+) -> None:
+    """The route's reaper and the leased pass after it count toward one alert,
+    sent once: by the leased pass, unless the reaper's own count raised it."""
+    _store, database, key = _seed()
+    now = dt.datetime.now(dt.UTC)
+    for kind, many in (("unleased", unleased), ("leased", leased)):
+        for i in range(many):
+            _seed_raw_row(database, key.hash, index=i, expires_at=now - dt.timedelta(seconds=100 - i),
+                          leased=kind == "leased", credit_reserved_micro=7 if kind == "leased" else 5)
+    fleet.answers["/v1/disposition"] = (200, {"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True})
+    alerts: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        settle_outbox_drain, "ops_alert",
+        lambda message, *, fingerprint, tags: alerts.append((message, tags["reaped_count"])),
+    )
+    from trusted_router.main import create_app
+
+    token = "internal-drain-route-token"  # noqa: S105 - test token.
+    settings = _pilot(internal_gateway_token=token)
+    with TestClient(create_app(settings, configure_store_arg=False, init_observability=False)) as client:
+        answer = client.post("/v1/internal/gateway/settle-outbox/drain",
+                             headers={"x-trustedrouter-internal-token": token})
+    assert answer.status_code == 200 and answer.json()["reaped"] == unleased
+    assert all(row["settled"] for row in database.reservations.values())
+    assert [count for _message, count in alerts] == counts
+    for message, count in alerts:
+        assert f"count={count} " in message
+        assert ("unleased_count=10" in message) == (unleased == 10)
+        assert f"released_hold_micro={unleased * 5 if unleased == 20 else leased * 7} " in message
+
+
 def test_second_leased_pass_returns_at_once_while_first_runs(
     fleet: _Fleet, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -1366,7 +1497,8 @@ def test_drain_route_runs_leased_pass_after_response_and_not_on_failure(monkeypa
             raise RuntimeError("drain boom")
         return dict(expected_body)
 
-    def fake_pass(stg: Settings) -> None:
+    def fake_pass(stg: Settings, *, unleased_reaped: int) -> None:
+        assert unleased_reaped == expected_body["reaped"] == 1
         events.append("leased_pass")
         seen_settings.append(stg)
         pass_thread.append(threading.current_thread())
@@ -1495,9 +1627,10 @@ def test_a_charged_reap_of_a_row_no_heartbeat_reached_is_left_and_told(
                 and r.levelno == logging.ERROR]) == 1
 
 
-def test_a_leased_row_with_an_intent_outstanding_keeps_it_from_retention(fleet: _Fleet) -> None:
-    """The reconcile's retention is guarded as an intent's resolution is: a
-    dead intent of the row's keeps both rows from expiring."""
+def test_the_reconcile_writes_nothing_for_a_row_with_a_dead_intent(fleet: _Fleet) -> None:
+    """A dead intent is a person's to resolve, and its charge may still be
+    due: the reconcile leaves the row open, as the reaper leaves an unleased
+    one, so neither row starts to expire."""
     store, database, key = _seed()
     authorized = _leased_stream(store, database, key)
     authorization = store.get_gateway_authorization(authorized["authorization_id"])
@@ -1510,6 +1643,9 @@ def test_a_leased_row_with_an_intent_outstanding_keeps_it_from_retention(fleet: 
     fleet.answers["/v1/disposition"] = (200, _reaped(55, authorized["endpoint_id"]))
     outcome = fastpath_settle.reconcile_reaped(gateway._fastpath_client, store, authorization.id,
                                                now=dt.datetime.now(dt.UTC), grace_seconds=300)
-    assert outcome == fastpath_settle.RECONCILED_REAP
+    assert outcome == fastpath_settle.RECONCILED_SKIPPED
+    left = store.get_gateway_authorization(authorization.id)
+    assert left is not None and not left.settled
+    assert database.reservations[authorization.credit_reservation_id]["settled"] is False
     assert database.gateway_authorizations[authorization.id]["terminal_at"] is None
     assert database.reservations[authorization.credit_reservation_id]["terminal_at"] is None

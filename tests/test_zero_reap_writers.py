@@ -19,6 +19,7 @@ import pytest
 from fastapi import HTTPException
 from google.api_core.exceptions import DeadlineExceeded
 
+from tests.drain_pass_clock import injected_claim_time
 from tests.fakes.spanner import _FakeTransaction, _ParamTypes
 from tests.test_async_settle_handler import _drain_async, call
 from tests.test_fastpath_pilot_route import (
@@ -158,6 +159,11 @@ def _async_refund_body(env: _Env) -> dict[str, Any]:
     return refund
 
 
+def _worker_pass() -> dict[str, Any]:
+    with injected_claim_time():
+        return _drain_async(concurrency=1)
+
+
 def _run_writer(env: _Env, writer: str, *, first: bool) -> Any:
     aid = env.auth.id
     rid = env.auth.credit_reservation_id
@@ -191,7 +197,7 @@ def _run_writer(env: _Env, writer: str, *, first: bool) -> Any:
             accepted = call(env.pair, env.body, synchronous=False, monkeypatch=env.monkeypatch)
             assert accepted.status_code == 202
             env.db.settle_outbox[(aid, "settle")]["next_attempt_at"] = "2020-01-01T00:00:00Z"
-            return _drain_async(concurrency=1)
+            return _worker_pass()
         first_try = call(env.pair, env.body, synchronous=False, monkeypatch=env.monkeypatch)
         payload = json.loads(first_try.body)["data"]
         assert first_try.status_code == 200
@@ -215,7 +221,7 @@ def _run_writer(env: _Env, writer: str, *, first: bool) -> Any:
         accepted = call(env.pair, _async_refund_body(env), synchronous=False, monkeypatch=env.monkeypatch)
         assert accepted.status_code == 202
         env.db.settle_outbox[(aid, "refund")]["next_attempt_at"] = "2020-01-01T00:00:00Z"
-        return _drain_async(concurrency=1)
+        return _worker_pass()
     if writer == "drained_refund":
         env.fleet.answers["/v1/refund"] = (200, {"Status": "recorded"})
         deferred = gateway._settle_gateway_authorization(
@@ -319,8 +325,8 @@ def _normalize_zero_reap_state(
     assert out["reservation"]["terminal_at"] is not None
     out["auth_cols"]["terminal_at"] = "<terminal_at>"
     out["reservation"]["terminal_at"] = "<terminal_at>"
-    # reservation expires_at is moved to now + rescan by reaper-first runs;
-    # non-reaper runs leave the fixture expiry (2099-01-01T00:00:00Z).
+    # A reaper-first run moves the reservation's expiry into the past, so the
+    # reaper finds it; the others leave the fixture's (2099-01-01T00:00:00Z).
     if reaper_first:
         assert out["reservation"]["expires_at"] != "2099-01-01T00:00:00Z"
     else:

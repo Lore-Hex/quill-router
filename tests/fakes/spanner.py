@@ -3733,6 +3733,18 @@ def _split_spanner_sql_list(source: str) -> list[str]:
     return parts
 
 
+_FROZEN_REAPER_SCANS = frozenset(
+    "SELECT reservation_id, authorization_id, credit_reserved_micro, key_reserved_micro "  # noqa: S608
+    f"FROM tr_reservation WHERE settled=false AND expires_at < @now {guard}LIMIT @limit"
+    for guard in (
+        "",
+        "AND NOT EXISTS (SELECT 1 FROM tr_settle_outbox o "  # noqa: S608
+        "WHERE o.authorization_id = tr_reservation.authorization_id "
+        f"AND o.status IN ({_GUARD_STATUS_SQL})) ",
+    )
+)
+
+
 def _expired_open_reservations(db: Any, now: Any) -> list[tuple[str, dict[str, Any]]]:
     """Open reservations past their expiry, in tr_reservation_by_expiry's order."""
     return sorted(
@@ -4864,10 +4876,31 @@ def _execute_sql(
     # Reaper scan: expired unsettled reservations. This must precede the generic
     # tr_settle_outbox dispatcher because the guarded scan names both tables; match
     # the more specific query first.
-    if (
+    reaper_scan = (
         "SELECT reservation_id, authorization_id, credit_reserved_micro, key_reserved_micro "
-        "FROM tr_reservation" in sql
-    ):
+        "FROM tr_reservation"
+    )
+    if sql in _FROZEN_REAPER_SCANS:
+        # The frozen reference's own scan (tests/fakes/frozen_package.py),
+        # matched whole: no index, no order, and leased rows among the others.
+        frozen_out: list[list] = []
+        for rid, rec in db.reservations.items():
+            expires_at = rec.get("expires_at")
+            if (
+                rec.get("settled") or expires_at is None
+                or _utc_datetime(expires_at) >= _utc_datetime(params["now"])
+                or "NOT EXISTS" in sql and any(
+                    row.get("authorization_id") == rec.get("authorization_id")
+                    and row.get("status") in GUARD_STATUSES
+                    for row in db.settle_outbox.values()
+                )
+            ):
+                continue
+            frozen_out.append([
+                rid, rec.get("authorization_id"), rec.get("credit_reserved_micro"), rec.get("key_reserved_micro"),
+            ])
+        return frozen_out[: int(params["limit"])]
+    if reaper_scan in sql:
         _require_pred(
             sql,
             "FROM tr_reservation@{FORCE_INDEX=tr_reservation_by_expiry} WHERE settled=false ",

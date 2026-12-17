@@ -179,10 +179,13 @@ def _recover_async(outbox: SpannerSettleOutbox, *, limit: int, deadline: float,
             logger.warning("async_recovery.protection_disabled due_count_at_least=%s", blocked)
 
 
-def reconcile_expired_leases(settings: Settings) -> None:
+def reconcile_expired_leases(settings: Settings, *, unleased_reaped: int = 0) -> None:
     """Scan expired leased authorizations and reconcile them with their leases
     in scan order, within _LEASED_REAP_BUDGET_SECONDS. At most one pass runs at
-    a time per process, and failures are logged and never raised."""
+    a time per process, and failures are logged and never raised.
+
+    `unleased_reaped` is how many holds the reaper closed in the drain this
+    pass follows: the burst alert counts one tick's holds together."""
     acquired = False
     try:
         acquired = _leased_reap_lock.acquire(blocking=False)
@@ -253,7 +256,7 @@ def reconcile_expired_leases(settings: Settings) -> None:
                 synthetic_refunded=synthetic_refunded,
                 released_hold_micro=released_hold_micro,
             )
-            _alert_reap_burst(reap_summary)
+            _alert_reap_burst(reap_summary, unleased_reaped=unleased_reaped)
             _record_released_at_expiry(reap_summary)
     except Exception:  # noqa: BLE001 - background pass must never raise
         logger.exception("fastpath leased reap pass failed")
@@ -298,16 +301,23 @@ def _released_at_expiry(reap_result: ReapPassResult) -> dict[str, int]:
     }
 
 
-def _alert_reap_burst(reap_result: ReapPassResult) -> None:
-    """Send the reaper burst alert when the released or reaped count reaches the threshold."""
-    if reap_result.count >= _REAP_BURST_ALERT_THRESHOLD:
+def _alert_reap_burst(reap_result: ReapPassResult, *, unleased_reaped: int = 0) -> None:
+    """Send the reaper burst alert when the released or reaped count reaches
+    the threshold. A leased pass adds the holds the same tick's reaper closed
+    before it (`unleased_reaped`), unless those reached the threshold alone
+    and were told."""
+    if unleased_reaped >= _REAP_BURST_ALERT_THRESHOLD:
+        return
+    count = reap_result.count + unleased_reaped
+    if count >= _REAP_BURST_ALERT_THRESHOLD:
+        unleased = f" unleased_count={unleased_reaped}" if unleased_reaped else ""
         ops_alert(
             "ALERT gateway reaper burst "
-            f"count={reap_result.count} "
+            f"count={count} "
             f"released_hold_micro={reap_result.released_hold_micro} "
-            f"snapshot_bookings={reap_result.snapshot_bookings}",
+            f"snapshot_bookings={reap_result.snapshot_bookings}{unleased}",
             fingerprint=["gateway", "reaped-burst"],
-            tags={"reaped_count": str(reap_result.count)},
+            tags={"reaped_count": str(count)},
         )
 
 

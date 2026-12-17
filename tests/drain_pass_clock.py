@@ -15,6 +15,7 @@ keeps it, before or inside the block.
 """
 from __future__ import annotations
 
+import datetime as dt
 import time
 import types
 from collections.abc import Iterator
@@ -23,6 +24,7 @@ from typing import Any
 
 import pytest
 
+from trusted_router import storage_gcp_settle_outbox
 from trusted_router.services import settle_outbox_worker
 
 
@@ -68,3 +70,29 @@ def injected_pass_time(monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
         # Unpin at once, unless the test installed its own clock inside the block.
         if settle_outbox_worker.time is clock:
             settle_outbox_worker.time = time
+
+
+@contextmanager
+def injected_claim_time() -> Iterator[None]:
+    """One UTC instant for a claim and every check of its lease in a block.
+
+    The outbox stamps a claim's end with its own UTC clock, and the worker,
+    the resolve and the zero-reap records read that end against UTC again. A
+    pass that stalls past the lease (30 s in the tests) gives the row up, by
+    design; a test that asserts on one pass must not let the runner decide it.
+    """
+    instant = dt.datetime.now(dt.UTC).replace(microsecond=0)
+
+    class Pinned(dt.datetime):
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:  # type: ignore[override]
+            return instant.astimezone(tz)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            storage_gcp_settle_outbox, "_iso_now", lambda: instant.isoformat().replace("+00:00", "Z"),
+        )
+        patch.setattr(settle_outbox_worker, "dt", types.SimpleNamespace(
+            UTC=dt.UTC, datetime=Pinned, timedelta=dt.timedelta, timezone=dt.timezone,
+        ))
+        yield

@@ -2948,7 +2948,9 @@ def register(router: APIRouter) -> None:
         # Run the leased-row reconcile in a worker thread after the response is
         # sent, outside the 300 s request deadline. Safe because the service
         # runs with CPU always on (--no-cpu-throttling in scripts/deploy/rollout.sh).
-        background_tasks.add_task(reconcile_expired_leases, settings)
+        background_tasks.add_task(
+            reconcile_expired_leases, settings, unleased_reaped=int(result.get("reaped") or 0),
+        )
         # Cloud Scheduler drives this on a cadence; the heartbeat makes that
         # cadence visible on /fleet so a silently-dead scheduler is seen.
         await run_in_threadpool(record_heartbeat, "job:settle-outbox-drain", settings=settings)

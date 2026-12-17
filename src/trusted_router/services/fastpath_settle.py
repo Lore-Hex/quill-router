@@ -352,8 +352,10 @@ def reconcile_reaped(
     if authorization is None or authorization.settled or authorization.fastpath_envelope is None:
         return RECONCILED_SKIPPED
 
-    def push() -> None:
-        _push_expiry(store, authorization, now=now, grace_seconds=grace_seconds)
+    def asked_again_later(outcome: str) -> str:
+        # A row settled while its lease was asked has nothing to ask again.
+        still_open = _push_expiry(store, authorization, now=now, grace_seconds=grace_seconds)
+        return outcome if still_open else RECONCILED_SKIPPED
 
     answer: frontdoor.Disposition | None = None
     if client is not None:
@@ -376,6 +378,7 @@ def reconcile_reaped(
                     zero_reap=decision.zero_reap,
                     reap_snapshot=decision.reap_snapshot,
                     start_retention=True,
+                    unless_intent=True,
                 )
                 if finalized is None:
                     return RECONCILED_SKIPPED
@@ -407,6 +410,7 @@ def reconcile_reaped(
                 generation=None,
                 authorization_snapshot=authorization,
                 start_retention=True,
+                unless_intent=True,
             )
             if finalized is None:
                 return RECONCILED_SKIPPED
@@ -420,8 +424,7 @@ def reconcile_reaped(
                 # The settle's own intent writes its records: a reaper pass
                 # with the outbox guard off scans past it. Asked again later.
                 logger.info("fastpath leased reap settled, its intent pending authorization_id=%s", authorization.id)
-                push()
-                return RECONCILED_PENDING
+                return asked_again_later(RECONCILED_PENDING)
             settled_now = _settled_now(store, authorization.id)
             if settled_now is True:
                 # The settle's own commit landed while the lease was asked:
@@ -429,16 +432,16 @@ def reconcile_reaped(
                 return RECONCILED_SKIPPED
             if settled_now is None:
                 # Not known: asked again later, never told.
-                push()
-                return RECONCILED_PENDING
-            logger.error(
-                "fastpath.settled_without_intent authorization_id=%s cost=%d cost_known=%s",
-                authorization.id,
-                int(answer.cost),
-                answer.cost_known,
-            )
-            push()
-            return RECONCILED_SETTLED_WITHOUT_INTENT
+                return asked_again_later(RECONCILED_PENDING)
+            outcome = asked_again_later(RECONCILED_SETTLED_WITHOUT_INTENT)
+            if outcome == RECONCILED_SETTLED_WITHOUT_INTENT:
+                logger.error(
+                    "fastpath.settled_without_intent authorization_id=%s cost=%d cost_known=%s",
+                    authorization.id,
+                    int(answer.cost),
+                    answer.cost_known,
+                )
+            return outcome
         else:
             # An outcome this router does not know: asked again later, never refunded.
             logger.warning(
@@ -449,16 +452,16 @@ def reconcile_reaped(
             )
     if answer is not None and answer.status == frontdoor.INVALID:
         logger.error("fastpath leased reap envelope refused authorization_id=%s", authorization.id)
-    push()
+    outcome = asked_again_later(RECONCILED_PENDING)
     end = _end_of_life(authorization)
-    if end is not None and now > end + LEASED_REAP_OVERDUE:
+    if outcome == RECONCILED_PENDING and end is not None and now > end + LEASED_REAP_OVERDUE:
         logger.error(
             "fastpath.leased_reap_overdue authorization_id=%s end_of_life=%s status=%s",
             authorization.id,
             authorization.fastpath_end_of_life,
             answer.status if answer is not None else "unanswered",
         )
-    return RECONCILED_PENDING
+    return outcome
 
 
 def _settled_now(store: Any, authorization_id: str) -> bool | None:
@@ -485,12 +488,15 @@ def _intent_pending(has_intent: Callable[[str], bool] | None, authorization_id: 
         return True
 
 
-def _push_expiry(store: Any, authorization: GatewayAuthorization, *, now: dt.datetime, grace_seconds: int) -> None:
+def _push_expiry(store: Any, authorization: GatewayAuthorization, *, now: dt.datetime, grace_seconds: int) -> bool:
     """The row's reservation expires again a grace from now, so the reaper's
-    next pass asks the lease again and its scan is not filled by one row."""
+    next pass asks the lease again and its scan is not filled by one row.
+    False when the reservation is no longer open: the row was settled
+    meanwhile."""
     reservation_id = authorization.credit_reservation_id
-    if reservation_id:
-        store.extend_reservation_expiry(str(reservation_id), now + dt.timedelta(seconds=int(grace_seconds)))
+    if not reservation_id:
+        return True
+    return bool(store.extend_reservation_expiry(str(reservation_id), now + dt.timedelta(seconds=int(grace_seconds))))
 
 
 def reconcile_each(

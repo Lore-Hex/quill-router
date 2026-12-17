@@ -1836,8 +1836,11 @@ that does not stream; the other reasons say why a request was outside the
 heartbeat class (for example its service tier or its boot) and can be streams
 too. Then read the gateway's logs
 for requests that answered an error after `authorize` with no `refund` line,
-and fix the exit in quill-cloud-proxy. A burst of 20 or more in one pass
-also raises `ALERT gateway reaper burst`.
+and fix the exit in quill-cloud-proxy. A burst of 20 or more in one tick of
+the drain, unleased and leased holds together, also raises
+`ALERT gateway reaper burst`. With `unleased_count` in it, its
+`released_hold_micro` is the leased holds' alone; `gateway.reaped` has the
+unleased ones'.
 
 ---
 

@@ -6228,6 +6228,7 @@ class SpannerStore(OperationalAnalyticsReads):
         mark_intent: str | None = None,
         outcome: str | None = None,
         start_retention: bool = False,
+        unless_intent: bool = False,
         zero_reap: bool = False,
         reap_snapshot: Any | None = None,
     ) -> tuple[TypedFinalizeResult, GatewayAuthorization] | None:
@@ -6261,7 +6262,14 @@ class SpannerStore(OperationalAnalyticsReads):
         `start_retention` is for a caller with no intent to resolve, the
         reaper's reconcile: the commit starts both rows' retention, as an
         intent's resolution does, unless an intent of theirs is pending or
-        dead, whose resolution then does."""
+        dead, whose resolution then does.
+
+        `unless_intent` is the reaper's too: an intent of the authorization's
+        that is pending or dead, read in the commit's own transaction, writes
+        these records itself, so nothing is written and the answer is None.
+        The reaper's scan passes over such a row, but an intent can be written
+        after the scan; without this its apply would find the row settled and
+        park."""
         from trusted_router.storage_gcp_authorize import (
             _log_missing_key_releases,
             _release_key_or_skip_deleted,
@@ -6278,7 +6286,7 @@ class SpannerStore(OperationalAnalyticsReads):
             gateway_authorization_zero_reap_mark_statement,
             read_gateway_authorization,
         )
-        from trusted_router.storage_gcp_settle_outbox import mark_done_unleased_tx
+        from trusted_router.storage_gcp_settle_outbox import GUARD_COUNT_SQL, mark_done_unleased_tx
 
         actual_usage_type = UsageType.coerce(selected_usage_type)
         if zero_reap and (
@@ -6354,10 +6362,16 @@ class SpannerStore(OperationalAnalyticsReads):
         missing_key_releases: list[dict[str, Any]] = []
         batch_lost_auth_guard = False
 
-        def txn(transaction: Any) -> None:
+        def txn(transaction: Any) -> bool:
             nonlocal batch_lost_auth_guard
             batch_lost_auth_guard = False
             missing_key_releases.clear()
+            if unless_intent:
+                outstanding = list(transaction.execute_sql(
+                    GUARD_COUNT_SQL, params={"aid": authorization_id}, param_types={"aid": pt.STRING},
+                ))
+                if int(outstanding[0][0]) > 0:
+                    return False
             first_count: list[int] = []
 
             def _record_first_count(actual: Sequence[int]) -> None:
@@ -6428,9 +6442,11 @@ class SpannerStore(OperationalAnalyticsReads):
                 )
                 if transaction.execute_update(mark_sql, params=mark_params, param_types=mark_types) != 1:
                     raise RuntimeError("leased finalize failed to stamp zero_reap_at")
+            return True
 
         try:
-            run_in_transaction_with_retry(self._database, txn, transaction_tag="tr_settle_leased")
+            if not run_in_transaction_with_retry(self._database, txn, transaction_tag="tr_settle_leased"):
+                return None
         except Exception:
             if batch_lost_auth_guard:
                 with self._database.snapshot() as snapshot:

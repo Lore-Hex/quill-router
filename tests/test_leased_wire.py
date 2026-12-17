@@ -20,6 +20,7 @@ from starlette.requests import Request
 
 from tests import test_async_settle_handler as async_harness
 from tests import test_fastpath_pilot_route as pilot
+from tests.drain_pass_clock import injected_claim_time, injected_pass_time
 from tests.test_async_settle_handler import env  # noqa: F401 - the async harness's fixture
 from tests.test_fastpath_pilot_route import door  # noqa: F401 - the pilot harness's fixture
 from trusted_router import billing_snapshot as billing
@@ -551,13 +552,24 @@ def test_a_reaped_snapshot_the_drain_finishes_is_not_counted_as_a_settle(
     assert _settles() == {}
 
 
+def _worker_pass() -> dict[str, Any]:
+    """One pass of the dedicated worker, whose budget and lease only a test's
+    own clock could spend."""
+    from trusted_router.services import settle_outbox_worker
+
+    with injected_pass_time(pytest.MonkeyPatch()), injected_claim_time():
+        return settle_outbox_worker.drain_pass(
+            10, settings=pilot._pilot(settle_outbox_fast_drain_enabled=True, settle_outbox_worker_concurrency=1),
+        )
+
+
 @pytest.mark.parametrize("runner", ["drain", "worker"])
 def test_an_earlier_deliverys_price_is_recorded_and_not_counted_as_recovered(
     door: Any, caplog: pytest.LogCaptureFixture, runner: str,  # noqa: F811
 ) -> None:
     """The lease settled an earlier delivery at 55 and its answer was lost. A
     later one, at 306, is told 55: that is booked, and 306 recovered nothing."""
-    from trusted_router.services import settle_outbox_drain, settle_outbox_worker
+    from trusted_router.services import settle_outbox_drain
 
     caplog.set_level(logging.INFO, logger="trusted_router.services.settle_outbox_drain")
     store, database, key = pilot._seed()
@@ -572,9 +584,7 @@ def test_an_earlier_deliverys_price_is_recorded_and_not_counted_as_recovered(
     if runner == "drain":
         drained = settle_outbox_drain.drain_settle_outbox(10)
     else:
-        drained = settle_outbox_worker.drain_pass(
-            10, settings=pilot._pilot(settle_outbox_fast_drain_enabled=True, settle_outbox_worker_concurrency=1),
-        )
+        drained = _worker_pass()
     assert drained["recovered_micro"] == 0
     assert drained["outcomes"] == {"already_settled_with_charge": 1}
     assert "recovered settle charge" not in caplog.text
@@ -589,7 +599,7 @@ def test_drain_and_worker_do_not_count_non_own_leased_decisions_as_recovered(
 ) -> None:
     """Only a terminal's own recorded decision returns SETTLED_NOW and adds to
     recovered_micro across the drain and the dedicated worker."""
-    from trusted_router.services import settle_outbox_drain, settle_outbox_worker
+    from trusted_router.services import settle_outbox_drain
 
     caplog.set_level(logging.INFO, logger="trusted_router.services.settle_outbox_drain")
     store, database, key = pilot._seed()
@@ -609,9 +619,7 @@ def test_drain_and_worker_do_not_count_non_own_leased_decisions_as_recovered(
     snap_row = pilot._pending_intents(database, snap_auth["authorization_id"])[0]
     snap_row["next_attempt_at"] = "2020-01-01T00:00:00Z"
     snap_row["lease_owner"] = snap_row["leased_until"] = None
-    worker_res = settle_outbox_worker.drain_pass(
-        10, settings=pilot._pilot(settle_outbox_fast_drain_enabled=True, settle_outbox_worker_concurrency=1),
-    )
+    worker_res = _worker_pass()
     assert worker_res["recovered_micro"] == 0
     assert worker_res["outcomes"] == {"reaped_snapshot": 1}
     assert "recovered settle charge" not in caplog.text

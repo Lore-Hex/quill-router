@@ -679,7 +679,7 @@ def test_real_callers_book_derived_shard(fleet: _Fleet, caller: str) -> None:  #
         authorization = store.get_gateway_authorization(authorized['authorization_id'])
         _expire(db, authorization)
         fleet.answers['/v1/disposition'] = (200, REAPED)
-        settle_outbox_drain.drain_settle_outbox(10)
+        settle_outbox_drain.reconcile_expired_leases(_pilot())
         cost = 55
     else:
         authorized = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())['data']
