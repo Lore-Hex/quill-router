@@ -81,7 +81,7 @@ def test_provider_pool_end_to_end_against_postgres(
         ttl_seconds=3600,
     )
     client.cookies.set("tr_session", raw_session)
-    STORE.grant_provider_access(user.id, "chutes", role="viewer")
+    STORE.grant_provider_access(user.id, "chutes", role="admin")
     ws = STORE.list_workspaces_for_user(user.id)[0]
 
     # 1. Load offers page and extract real CSRF token from the rendered form.

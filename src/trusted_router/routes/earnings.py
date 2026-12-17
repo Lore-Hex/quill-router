@@ -90,13 +90,13 @@ def register_earnings_routes(router: APIRouter) -> None:
 
 
 def _owner_user_id(principal: Principal) -> str:
-    if principal.user is not None:
+    # Earnings belong to the person across workspaces. A workspace key
+    # cannot act as its creator, including on the legacy routes.
+    if principal.user is not None and principal.api_key is None:
         return principal.user.id
-    if principal.api_key is not None and principal.api_key.creator_user_id:
-        return principal.api_key.creator_user_id
     raise api_error(
         403,
-        "A user-owned management session or key is required",
+        "Sign in to manage personal earnings",
         ErrorType.FORBIDDEN,
     )
 

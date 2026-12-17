@@ -23,6 +23,7 @@ import (
 
 	"cloud.google.com/go/spanner"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwstate"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/keycap"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/keywindow"
@@ -429,97 +430,99 @@ func TestTheCapCheckDecidesACappedKey(t *testing.T) {
 	capped := map[string]any{"limit_microdollars": limit, "usage_shard_count": 2}
 	half := limit / 2
 	failed := errors.New("synthetic read failure")
-	for _, v := range []struct {
-		name string
-		rows func() ([]keycap.Row, error)
-		pass string
-	}{
-		{"fresh", func() ([]keycap.Row, error) { return []keycap.Row{capRow(0, half, 0), capRow(1, half, 0)}, nil }, ""},
-		{"ten holds on the low row", func() ([]keycap.Row, error) {
-			return []keycap.Row{capRow(0, half, 0), capRow(1, half, half-10*hold)}, nil
-		}, ""},
-		{"one under ten holds on one row", func() ([]keycap.Row, error) {
-			return []keycap.Row{capRow(0, half, 0), capRow(1, half, half-10*hold+1)}, nil
-		}, keycap.PassNear},
-		{"one row spent", func() ([]keycap.Row, error) {
-			return []keycap.Row{capRow(0, half, 0), capRow(1, half, half)}, nil
-		}, keycap.PassNear},
-		{"past the cap", func() ([]keycap.Row, error) {
-			return []keycap.Row{capRow(0, half, limit), capRow(1, half, 0)}, nil
-		}, keycap.PassNear},
-		{"the cap was lowered", func() ([]keycap.Row, error) {
-			return []keycap.Row{capRow(0, half/2, 0), capRow(1, half/2, 0)}, nil
-		}, keycap.PassConfigDrift},
-		{"a row uncapped", func() ([]keycap.Row, error) {
-			r := capRow(1, half, 0)
-			r.Limit = spanner.NullInt64{}
-			return []keycap.Row{capRow(0, half, 0), r}, nil
-		}, keycap.PassConfigDrift},
-		{"no rows", func() ([]keycap.Row, error) { return nil, nil }, keycap.PassRows},
-		{"a shard missing", func() ([]keycap.Row, error) { return []keycap.Row{capRow(0, limit, 0)}, nil },
-			keycap.PassRows},
-		{"the key's shards grew", func() ([]keycap.Row, error) {
-			return []keycap.Row{capRow(0, half, 0), capRow(1, half/2, 0), capRow(2, half/2, 0)}, nil
-		}, keycap.PassRows},
-		{"a null counter", func() ([]keycap.Row, error) {
-			r := capRow(1, half, 0)
-			r.Reserved = spanner.NullInt64{}
-			return []keycap.Row{capRow(0, half, 0), r}, nil
-		}, keycap.PassRows},
-		{"read failed", func() ([]keycap.Row, error) { return nil, failed }, keycap.PassUnread},
-	} {
-		h, c, caps := softCapDecideEdge(t, capped, routingsnapshot.SoftCapsEnforce,
-			func(context.Context) ([]keycap.Row, error) { return v.rows() })
-		before := time.Now()
-		rec := h.send(t, c)
-		admits, _, _ := h.admitter.seen()
-		calls := caps.seen()
-		if len(calls) != 1 || calls[0].keyHash != c.Facts.Key.Hash ||
-			calls[0].deadline.After(time.Now().Add(WindowReadBudget)) || calls[0].deadline.Before(before) {
-			t.Errorf("%s: reads %+v", v.name, calls)
-		}
-		counts := h.edge.DecideCounts()
-		outcome := "verdict.admit"
-		if v.pass != "" {
-			outcome = "verdict." + v.pass
-		}
-		if counts.Caps["reads"] != 1 || counts.Caps[outcome] != 1 || len(counts.Windows) != 0 {
-			t.Errorf("%s: cap counts %v, window counts %v", v.name, counts.Caps, counts.Windows)
-		}
-		if (counts.Caps["unread"] == 1) != (v.pass == keycap.PassUnread) {
-			t.Errorf("%s: unread %d", v.name, counts.Caps["unread"])
-		}
-		if v.pass != "" {
-			if rec.Code != http.StatusTeapot || len(admits) != 0 || counts.Passed[v.pass] != 1 ||
-				len(h.rows.inserted()) != 0 {
-				t.Errorf("%s: %d, %d admits, passed %v; want %q", v.name, rec.Code, len(admits), counts.Passed, v.pass)
+	bubble.Test(t, func(t *testing.T) {
+		for _, v := range []struct {
+			name string
+			rows func() ([]keycap.Row, error)
+			pass string
+		}{
+			{"fresh", func() ([]keycap.Row, error) { return []keycap.Row{capRow(0, half, 0), capRow(1, half, 0)}, nil }, ""},
+			{"ten holds on the low row", func() ([]keycap.Row, error) {
+				return []keycap.Row{capRow(0, half, 0), capRow(1, half, half-10*hold)}, nil
+			}, ""},
+			{"one under ten holds on one row", func() ([]keycap.Row, error) {
+				return []keycap.Row{capRow(0, half, 0), capRow(1, half, half-10*hold+1)}, nil
+			}, keycap.PassNear},
+			{"one row spent", func() ([]keycap.Row, error) {
+				return []keycap.Row{capRow(0, half, 0), capRow(1, half, half)}, nil
+			}, keycap.PassNear},
+			{"past the cap", func() ([]keycap.Row, error) {
+				return []keycap.Row{capRow(0, half, limit), capRow(1, half, 0)}, nil
+			}, keycap.PassNear},
+			{"the cap was lowered", func() ([]keycap.Row, error) {
+				return []keycap.Row{capRow(0, half/2, 0), capRow(1, half/2, 0)}, nil
+			}, keycap.PassConfigDrift},
+			{"a row uncapped", func() ([]keycap.Row, error) {
+				r := capRow(1, half, 0)
+				r.Limit = spanner.NullInt64{}
+				return []keycap.Row{capRow(0, half, 0), r}, nil
+			}, keycap.PassConfigDrift},
+			{"no rows", func() ([]keycap.Row, error) { return nil, nil }, keycap.PassRows},
+			{"a shard missing", func() ([]keycap.Row, error) { return []keycap.Row{capRow(0, limit, 0)}, nil },
+				keycap.PassRows},
+			{"the key's shards grew", func() ([]keycap.Row, error) {
+				return []keycap.Row{capRow(0, half, 0), capRow(1, half/2, 0), capRow(2, half/2, 0)}, nil
+			}, keycap.PassRows},
+			{"a null counter", func() ([]keycap.Row, error) {
+				r := capRow(1, half, 0)
+				r.Reserved = spanner.NullInt64{}
+				return []keycap.Row{capRow(0, half, 0), r}, nil
+			}, keycap.PassRows},
+			{"read failed", func() ([]keycap.Row, error) { return nil, failed }, keycap.PassUnread},
+		} {
+			h, c, caps := softCapDecideEdge(t, capped, routingsnapshot.SoftCapsEnforce,
+				func(context.Context) ([]keycap.Row, error) { return v.rows() })
+			before := time.Now()
+			rec := h.send(t, c)
+			admits, _, _ := h.admitter.seen()
+			calls := caps.seen()
+			if len(calls) != 1 || calls[0].keyHash != c.Facts.Key.Hash ||
+				!calls[0].deadline.Equal(before.Add(WindowReadBudget)) {
+				t.Errorf("%s: reads %+v", v.name, calls)
 			}
-			continue
+			counts := h.edge.DecideCounts()
+			outcome := "verdict.admit"
+			if v.pass != "" {
+				outcome = "verdict." + v.pass
+			}
+			if counts.Caps["reads"] != 1 || counts.Caps[outcome] != 1 || len(counts.Windows) != 0 {
+				t.Errorf("%s: cap counts %v, window counts %v", v.name, counts.Caps, counts.Windows)
+			}
+			if (counts.Caps["unread"] == 1) != (v.pass == keycap.PassUnread) {
+				t.Errorf("%s: unread %d", v.name, counts.Caps["unread"])
+			}
+			if v.pass != "" {
+				if rec.Code != http.StatusTeapot || len(admits) != 0 || counts.Passed[v.pass] != 1 ||
+					len(h.rows.inserted()) != 0 {
+					t.Errorf("%s: %d, %d admits, passed %v; want %q", v.name, rec.Code, len(admits), counts.Passed, v.pass)
+				}
+				continue
+			}
+			// Answered: the lease holds the reservation, the rows are the
+			// uncapped key's, and the read is one of the 200's three Spanner calls
+			// (cap read, lease read, commit).
+			inserted := h.rows.inserted()
+			if rec.Code != http.StatusOK || len(admits) != 1 || counts.Answered != 1 || len(inserted) != 1 ||
+				admits[0].Estimate != hold || inserted[0].Reservation.KeyHash != c.Facts.Key.Hash ||
+				!bytes.Contains(rec.Body.Bytes(), []byte(`"spanner_rpcs":3,`)) {
+				t.Errorf("%s: %d, %d admits, passed %v: %s", v.name, rec.Code, len(admits), counts.Passed, rec.Body.Bytes())
+			}
 		}
-		// Answered: the lease holds the reservation, the rows are the
-		// uncapped key's, and the read is one of the 200's three Spanner calls
-		// (cap read, lease read, commit).
-		inserted := h.rows.inserted()
-		if rec.Code != http.StatusOK || len(admits) != 1 || counts.Answered != 1 || len(inserted) != 1 ||
-			admits[0].Estimate != hold || inserted[0].Reservation.KeyHash != c.Facts.Key.Hash ||
-			!bytes.Contains(rec.Body.Bytes(), []byte(`"spanner_rpcs":3,`)) {
-			t.Errorf("%s: %d, %d admits, passed %v: %s", v.name, rec.Code, len(admits), counts.Passed, rec.Body.Bytes())
+		// Under shadow and off the pipeline passes the key, and nothing is read.
+		for _, mode := range []string{"", routingsnapshot.SoftCapsShadow} {
+			h, c, caps := softCapDecideEdge(t, capped, mode, func(context.Context) ([]keycap.Row, error) {
+				return []keycap.Row{capRow(0, half, 0), capRow(1, half, 0)}, nil
+			})
+			rec := h.send(t, c)
+			admits, _, _ := h.admitter.seen()
+			counts := h.edge.DecideCounts()
+			if rec.Code != http.StatusTeapot || len(admits) != 0 || len(caps.seen()) != 0 || len(counts.Caps) != 0 ||
+				counts.Passed[PassKeyCap] != 1 || len(counts.Passed) != 1 {
+				t.Errorf("mode %q: %d, %d admits, %d reads, passed %v, caps %v", mode, rec.Code, len(admits),
+					len(caps.seen()), counts.Passed, counts.Caps)
+			}
 		}
-	}
-	// Under shadow and off the pipeline passes the key, and nothing is read.
-	for _, mode := range []string{"", routingsnapshot.SoftCapsShadow} {
-		h, c, caps := softCapDecideEdge(t, capped, mode, func(context.Context) ([]keycap.Row, error) {
-			return []keycap.Row{capRow(0, half, 0), capRow(1, half, 0)}, nil
-		})
-		rec := h.send(t, c)
-		admits, _, _ := h.admitter.seen()
-		counts := h.edge.DecideCounts()
-		if rec.Code != http.StatusTeapot || len(admits) != 0 || len(caps.seen()) != 0 || len(counts.Caps) != 0 ||
-			counts.Passed[PassKeyCap] != 1 || len(counts.Passed) != 1 {
-			t.Errorf("mode %q: %d, %d admits, %d reads, passed %v, caps %v", mode, rec.Code, len(admits),
-				len(caps.seen()), counts.Passed, counts.Caps)
-		}
-	}
+	})
 }
 
 // TestACappedKeyIsNeverAdmittedUnread: under enforce, a decide path with no
@@ -528,31 +531,57 @@ func TestTheCapCheckDecidesACappedKey(t *testing.T) {
 // the same way, well inside the decide budget.
 func TestACappedKeyIsNeverAdmittedUnread(t *testing.T) {
 	capped := map[string]any{"limit_microdollars": 10_000_000}
-	h, c, _ := softCapDecideEdge(t, capped, routingsnapshot.SoftCapsEnforce, nil)
-	h.edge.decider.cfg.Caps = nil
-	rec := h.send(t, c)
-	admits, _, _ := h.admitter.seen()
-	counts := h.edge.DecideCounts()
-	if rec.Code != http.StatusTeapot || len(admits) != 0 || counts.Passed[keycap.PassUnread] != 1 ||
-		counts.Caps["reads"] != 0 || counts.Caps["unread"] != 1 {
-		t.Fatalf("no reader: %d, %d admits, passed %v, caps %v", rec.Code, len(admits), counts.Passed, counts.Caps)
-	}
-	h, c, caps := softCapDecideEdge(t, capped, routingsnapshot.SoftCapsEnforce,
-		func(ctx context.Context) ([]keycap.Row, error) {
+	f := authorizeGoldens(t)
+	c := authorizeCaseNamed(t, "answer:app_categories_empty")
+	body := keyBodyWith(t, c, capped)
+	c.Key.KeyBody = &body
+	bubble.Test(t, func(t *testing.T) {
+		makeEdge := func(read func(context.Context) ([]keycap.Row, error)) (*decideEdge, *fakeCaps) {
+			h := newDecideEdge(t, f, c, nil)
+			mode := routingsnapshot.SoftCapsEnforce
+			h.policy.FastpathPilotSoftCaps = &mode
+			caps := &fakeCaps{read: read}
+			h.edge.decider.cfg.Caps = caps
+			seasonCaps(h)
+			return h, caps
+		}
+		h, _ := makeEdge(nil)
+		h.edge.decider.cfg.Caps = nil
+		rec := h.send(t, c)
+		admits, _, _ := h.admitter.seen()
+		counts := h.edge.DecideCounts()
+		if rec.Code != http.StatusTeapot || len(admits) != 0 || counts.Passed[keycap.PassUnread] != 1 ||
+			counts.Caps["reads"] != 0 || counts.Caps["unread"] != 1 {
+			t.Fatalf("no reader: %d, %d admits, passed %v, caps %v", rec.Code, len(admits), counts.Passed, counts.Caps)
+		}
+		h, caps := makeEdge(func(ctx context.Context) ([]keycap.Row, error) {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		})
-	start := time.Now()
-	rec = h.send(t, c)
-	took := time.Since(start)
-	admits, _, _ = h.admitter.seen()
-	if rec.Code != http.StatusTeapot || len(admits) != 0 || len(caps.seen()) != 1 ||
-		h.edge.DecideCounts().Passed[keycap.PassUnread] != 1 {
-		t.Fatalf("a slow read: %d, %d admits, passed %v", rec.Code, len(admits), h.edge.DecideCounts().Passed)
-	}
-	if took < WindowReadBudget || took > DecideBudget {
-		t.Fatalf("the pass came %v after the request", took)
-	}
+		start := time.Now()
+		rec = h.send(t, c)
+		took := time.Since(start)
+		admits, _, _ = h.admitter.seen()
+		if rec.Code != http.StatusTeapot || len(admits) != 0 || len(caps.seen()) != 1 ||
+			h.edge.DecideCounts().Passed[keycap.PassUnread] != 1 {
+			t.Fatalf("a slow read: %d, %d admits, passed %v", rec.Code, len(admits), h.edge.DecideCounts().Passed)
+		}
+		if took != WindowReadBudget {
+			t.Fatalf("the pass came %v after the request, want %v", took, WindowReadBudget)
+		}
+		if WindowReadBudget >= DecideBudget {
+			t.Fatal("the cap read's budget must end inside the decide budget")
+		}
+		took, rec = lateIn(t, f, c, h, WindowReadBudget/2)
+		if took != DecideBudget {
+			t.Fatalf("a late cap read: the pass came %v after the request, want %v", took, DecideBudget)
+		}
+		admits, _, _ = h.admitter.seen()
+		if rec.Code != http.StatusTeapot || len(admits) != 0 || len(caps.seen()) != 2 ||
+			h.edge.DecideCounts().Passed[keycap.PassUnread] != 2 {
+			t.Fatalf("a late cap read: %d, %d admits, passed %v", rec.Code, len(admits), h.edge.DecideCounts().Passed)
+		}
+	})
 }
 
 // TestTheCapCheckIsAgainstTheEstimate (section 4.1): Python holds the model
@@ -573,64 +602,66 @@ func TestTheCapCheckIsAgainstTheEstimate(t *testing.T) {
 	if dec == nil || dec.Cap == nil || dec.Reservation >= dec.Estimate {
 		t.Fatalf("the case must hold a reservation below its estimate: %+v", dec)
 	}
-	for _, v := range []struct {
-		room int64
-		pass string
-	}{
-		{10 * dec.Reservation, keycap.PassNear},
-		{10*dec.Estimate - 1, keycap.PassNear},
-		{10 * dec.Estimate, ""},
-	} {
-		c := base
-		h := newDecideEdge(t, f, c, nil)
+	bubble.Test(t, func(t *testing.T) {
+		for _, v := range []struct {
+			room int64
+			pass string
+		}{
+			{10 * dec.Reservation, keycap.PassNear},
+			{10*dec.Estimate - 1, keycap.PassNear},
+			{10 * dec.Estimate, ""},
+		} {
+			c := base
+			h := newDecideEdge(t, f, c, nil)
+			seasonCaps(h)
+			mode := routingsnapshot.SoftCapsEnforce
+			h.policy.FastpathPilotSoftCaps = &mode
+			h.edge.decider.cfg.Caps = &fakeCaps{read: func(context.Context) ([]keycap.Row, error) {
+				return []keycap.Row{capRow(0, limit, limit-v.room)}, nil
+			}}
+			rec := h.send(t, c)
+			admits, _, _ := h.admitter.seen()
+			counts := h.edge.DecideCounts()
+			if v.pass != "" {
+				if rec.Code != http.StatusTeapot || len(admits) != 0 || counts.Passed[v.pass] != 1 {
+					t.Errorf("room %d: %d, %d admits, passed %v; want %q", v.room, rec.Code, len(admits), counts.Passed,
+						v.pass)
+				}
+				continue
+			}
+			if rec.Code != http.StatusOK || len(admits) != 1 || admits[0].Estimate != dec.Reservation {
+				t.Errorf("room %d: %d, %d admits, passed %v", v.room, rec.Code, len(admits), counts.Passed)
+			}
+		}
+		// The pending sum is in estimates too (section 4.5): what the first
+		// answer leaves pending is its estimate, and the second request needs
+		// ten of its own estimates beside it. With room for eleven estimates
+		// less one microdollar the first is answered and the second is busy. A
+		// charge of the reservation, or a second check of ten reservations,
+		// would leave room and answer it.
+		h := newDecideEdge(t, f, base, nil)
 		seasonCaps(h)
 		mode := routingsnapshot.SoftCapsEnforce
 		h.policy.FastpathPilotSoftCaps = &mode
+		h.edge.decider.cfg.Mint = Mint{}
+		room := 11*dec.Estimate - 1
 		h.edge.decider.cfg.Caps = &fakeCaps{read: func(context.Context) ([]keycap.Row, error) {
-			return []keycap.Row{capRow(0, limit, limit-v.room)}, nil
+			return []keycap.Row{capRow(0, limit, limit-room)}, nil
 		}}
-		rec := h.send(t, c)
+		if rec := h.send(t, base); rec.Code != http.StatusOK {
+			t.Fatalf("the first of two against eleven estimates: %d, passed %v", rec.Code, h.edge.DecideCounts().Passed)
+		}
+		if got, _ := pendingOf(h.edge.decider.capPending, base.Facts.Key.Hash); got != dec.Estimate {
+			t.Errorf("pending after the first answer %d, want the estimate %d (the reservation is %d)", got, dec.Estimate,
+				dec.Reservation)
+		}
+		rec := h.send(t, base)
 		admits, _, _ := h.admitter.seen()
-		counts := h.edge.DecideCounts()
-		if v.pass != "" {
-			if rec.Code != http.StatusTeapot || len(admits) != 0 || counts.Passed[v.pass] != 1 {
-				t.Errorf("room %d: %d, %d admits, passed %v; want %q", v.room, rec.Code, len(admits), counts.Passed,
-					v.pass)
-			}
-			continue
+		if rec.Code != http.StatusTeapot || len(admits) != 1 || h.edge.DecideCounts().Passed[keycap.PassBusy] != 1 {
+			t.Errorf("the second against eleven estimates less one: %d, %d admits, passed %v; want busy", rec.Code, len(admits),
+				h.edge.DecideCounts().Passed)
 		}
-		if rec.Code != http.StatusOK || len(admits) != 1 || admits[0].Estimate != dec.Reservation {
-			t.Errorf("room %d: %d, %d admits, passed %v", v.room, rec.Code, len(admits), counts.Passed)
-		}
-	}
-	// The pending sum is in estimates too (section 4.5): what the first
-	// answer leaves pending is its estimate, and the second request needs
-	// ten of its own estimates beside it. With room for eleven estimates
-	// less one microdollar the first is answered and the second is busy. A
-	// charge of the reservation, or a second check of ten reservations,
-	// would leave room and answer it.
-	h := newDecideEdge(t, f, base, nil)
-	seasonCaps(h)
-	mode := routingsnapshot.SoftCapsEnforce
-	h.policy.FastpathPilotSoftCaps = &mode
-	h.edge.decider.cfg.Mint = Mint{}
-	room := 11*dec.Estimate - 1
-	h.edge.decider.cfg.Caps = &fakeCaps{read: func(context.Context) ([]keycap.Row, error) {
-		return []keycap.Row{capRow(0, limit, limit-room)}, nil
-	}}
-	if rec := h.send(t, base); rec.Code != http.StatusOK {
-		t.Fatalf("the first of two against eleven estimates: %d, passed %v", rec.Code, h.edge.DecideCounts().Passed)
-	}
-	if got, _ := pendingOf(h.edge.decider.capPending, base.Facts.Key.Hash); got != dec.Estimate {
-		t.Errorf("pending after the first answer %d, want the estimate %d (the reservation is %d)", got, dec.Estimate,
-			dec.Reservation)
-	}
-	rec := h.send(t, base)
-	admits, _, _ := h.admitter.seen()
-	if rec.Code != http.StatusTeapot || len(admits) != 1 || h.edge.DecideCounts().Passed[keycap.PassBusy] != 1 {
-		t.Errorf("the second against eleven estimates less one: %d, %d admits, passed %v; want busy", rec.Code, len(admits),
-			h.edge.DecideCounts().Passed)
-	}
+	})
 }
 
 // TestACapAndWindowsAreCheckedOnOneRead (section 4.3): a key with a
@@ -641,58 +672,60 @@ func TestTheCapCheckIsAgainstTheEstimate(t *testing.T) {
 func TestACapAndWindowsAreCheckedOnOneRead(t *testing.T) {
 	const limit, daily = int64(10_000_000), int64(1_000_000)
 	fields := map[string]any{"limit_microdollars": limit, "limit_daily_microdollars": daily}
-	for _, v := range []struct {
-		name            string
-		usage, dayUsage int64
-		dayLimit        int64
-		pass, window    string
-	}{
-		{"room under both", 0, 0, daily, "", "verdict.admit"},
-		{"the window spent", 0, daily, daily, keywindow.PassExceeded, "verdict." + keywindow.PassExceeded},
-		{"the window's mirror drifted", 0, 0, daily * 2, keywindow.PassConfigDrift,
-			"verdict." + keywindow.PassConfigDrift},
-		{"the cap near, the window with room", limit - 100, 0, daily, keycap.PassNear, ""},
-		{"both spent", limit, daily, daily, keycap.PassNear, ""},
-	} {
-		var at time.Time
-		h, c, caps := softCapDecideEdge(t, fields, routingsnapshot.SoftCapsEnforce,
-			func(context.Context) ([]keycap.Row, error) {
-				day, _, _ := keywindow.Floors(at)
-				r := capRow(0, limit, v.usage)
-				r.Windows.DayUsage = spanner.NullInt64{Int64: v.dayUsage, Valid: true}
-				r.Windows.DayStart = spanner.NullTime{Time: day, Valid: true}
-				r.Windows.DayLimit = spanner.NullInt64{Int64: v.dayLimit, Valid: true}
-				return []keycap.Row{r}, nil
-			})
-		at = c.at()
-		windowsMode := routingsnapshot.KeyWindowsEnforce
-		h.policy.FastpathPilotKeyWindows = &windowsMode
-		windows := &fakeWindows{read: func(context.Context) ([]keywindow.Row, error) {
-			t.Errorf("%s: the window reader was asked", v.name)
-			return nil, nil
-		}}
-		h.edge.decider.cfg.Windows = windows
-		rec := h.send(t, c)
-		admits, _, _ := h.admitter.seen()
-		counts := h.edge.DecideCounts()
-		if len(caps.seen()) != 1 || len(windows.seen()) != 0 || counts.Caps["reads"] != 1 ||
-			counts.Windows["reads"] != 0 {
-			t.Errorf("%s: %d cap reads, %d window reads, counts %v %v", v.name, len(caps.seen()), len(windows.seen()),
-				counts.Caps, counts.Windows)
-		}
-		if (v.window == "" && len(counts.Windows) != 0) || (v.window != "" && counts.Windows[v.window] != 1) {
-			t.Errorf("%s: window counts %v, want %q", v.name, counts.Windows, v.window)
-		}
-		if v.pass != "" {
-			if rec.Code != http.StatusTeapot || len(admits) != 0 || counts.Passed[v.pass] != 1 {
-				t.Errorf("%s: %d, %d admits, passed %v; want %q", v.name, rec.Code, len(admits), counts.Passed, v.pass)
+	bubble.Test(t, func(t *testing.T) {
+		for _, v := range []struct {
+			name            string
+			usage, dayUsage int64
+			dayLimit        int64
+			pass, window    string
+		}{
+			{"room under both", 0, 0, daily, "", "verdict.admit"},
+			{"the window spent", 0, daily, daily, keywindow.PassExceeded, "verdict." + keywindow.PassExceeded},
+			{"the window's mirror drifted", 0, 0, daily * 2, keywindow.PassConfigDrift,
+				"verdict." + keywindow.PassConfigDrift},
+			{"the cap near, the window with room", limit - 100, 0, daily, keycap.PassNear, ""},
+			{"both spent", limit, daily, daily, keycap.PassNear, ""},
+		} {
+			var at time.Time
+			h, c, caps := softCapDecideEdge(t, fields, routingsnapshot.SoftCapsEnforce,
+				func(context.Context) ([]keycap.Row, error) {
+					day, _, _ := keywindow.Floors(at)
+					r := capRow(0, limit, v.usage)
+					r.Windows.DayUsage = spanner.NullInt64{Int64: v.dayUsage, Valid: true}
+					r.Windows.DayStart = spanner.NullTime{Time: day, Valid: true}
+					r.Windows.DayLimit = spanner.NullInt64{Int64: v.dayLimit, Valid: true}
+					return []keycap.Row{r}, nil
+				})
+			at = c.at()
+			windowsMode := routingsnapshot.KeyWindowsEnforce
+			h.policy.FastpathPilotKeyWindows = &windowsMode
+			windows := &fakeWindows{read: func(context.Context) ([]keywindow.Row, error) {
+				t.Errorf("%s: the window reader was asked", v.name)
+				return nil, nil
+			}}
+			h.edge.decider.cfg.Windows = windows
+			rec := h.send(t, c)
+			admits, _, _ := h.admitter.seen()
+			counts := h.edge.DecideCounts()
+			if len(caps.seen()) != 1 || len(windows.seen()) != 0 || counts.Caps["reads"] != 1 ||
+				counts.Windows["reads"] != 0 {
+				t.Errorf("%s: %d cap reads, %d window reads, counts %v %v", v.name, len(caps.seen()), len(windows.seen()),
+					counts.Caps, counts.Windows)
 			}
-			continue
+			if (v.window == "" && len(counts.Windows) != 0) || (v.window != "" && counts.Windows[v.window] != 1) {
+				t.Errorf("%s: window counts %v, want %q", v.name, counts.Windows, v.window)
+			}
+			if v.pass != "" {
+				if rec.Code != http.StatusTeapot || len(admits) != 0 || counts.Passed[v.pass] != 1 {
+					t.Errorf("%s: %d, %d admits, passed %v; want %q", v.name, rec.Code, len(admits), counts.Passed, v.pass)
+				}
+				continue
+			}
+			if rec.Code != http.StatusOK || len(admits) != 1 || !bytes.Contains(rec.Body.Bytes(), []byte(`"spanner_rpcs":3,`)) {
+				t.Errorf("%s: %d, %d admits, passed %v", v.name, rec.Code, len(admits), counts.Passed)
+			}
 		}
-		if rec.Code != http.StatusOK || len(admits) != 1 || !bytes.Contains(rec.Body.Bytes(), []byte(`"spanner_rpcs":3,`)) {
-			t.Errorf("%s: %d, %d admits, passed %v", v.name, rec.Code, len(admits), counts.Passed)
-		}
-	}
+	})
 }
 
 // softCapGoldens are the goldens of capped keys that are not strict, each
@@ -841,42 +874,44 @@ func TestTheSoftCapGoldensUnderEachMode(t *testing.T) {
 // reason, the owner never asked; and none Python refused is answered.
 func TestTheSoftCapGoldensThroughTheDecidePath(t *testing.T) {
 	f := authorizeGoldens(t)
-	for _, g := range softCapGoldens {
-		c := withSoftCapsMode(authorizeCaseNamed(t, g.name), routingsnapshot.SoftCapsEnforce)
-		c.PolicyPatch["fastpath_pilot_key_windows"] = json.RawMessage(`"` + routingsnapshot.KeyWindowsEnforce + `"`)
-		h := newDecideEdge(t, f, c, nil)
-		seasonCaps(h)
-		rows := capRowsOf(c)
-		caps := &fakeCaps{read: func(context.Context) ([]keycap.Row, error) { return rows, nil }}
-		h.edge.decider.cfg.Caps = caps
-		rec := h.send(t, c)
-		admits, _, _ := h.admitter.seen()
-		counts := h.edge.DecideCounts()
-		if len(caps.seen()) != 1 {
-			t.Errorf("%s: %d cap reads", g.name, len(caps.seen()))
-		}
-		if g.verdict != "" {
-			if rec.Code != http.StatusTeapot || len(admits) != 0 || counts.Passed[g.verdict] != 1 ||
-				len(h.rows.inserted()) != 0 {
-				t.Errorf("%s: %d, %d admits, passed %v; want %q", g.name, rec.Code, len(admits), counts.Passed, g.verdict)
+	bubble.Test(t, func(t *testing.T) {
+		for _, g := range softCapGoldens {
+			c := withSoftCapsMode(authorizeCaseNamed(t, g.name), routingsnapshot.SoftCapsEnforce)
+			c.PolicyPatch["fastpath_pilot_key_windows"] = json.RawMessage(`"` + routingsnapshot.KeyWindowsEnforce + `"`)
+			h := newDecideEdge(t, f, c, nil)
+			seasonCaps(h)
+			rows := capRowsOf(c)
+			caps := &fakeCaps{read: func(context.Context) ([]keycap.Row, error) { return rows, nil }}
+			h.edge.decider.cfg.Caps = caps
+			rec := h.send(t, c)
+			admits, _, _ := h.admitter.seen()
+			counts := h.edge.DecideCounts()
+			if len(caps.seen()) != 1 {
+				t.Errorf("%s: %d cap reads", g.name, len(caps.seen()))
 			}
-			continue
+			if g.verdict != "" {
+				if rec.Code != http.StatusTeapot || len(admits) != 0 || counts.Passed[g.verdict] != 1 ||
+					len(h.rows.inserted()) != 0 {
+					t.Errorf("%s: %d, %d admits, passed %v; want %q", g.name, rec.Code, len(admits), counts.Passed, g.verdict)
+				}
+				continue
+			}
+			s := c.Expect.Shadow
+			if c.Expect.Python.Status != http.StatusOK || s == nil {
+				t.Fatalf("%s: answered where Python did not", g.name)
+			}
+			inserted := h.rows.inserted()
+			if rec.Code != http.StatusOK || len(admits) != 1 || len(inserted) != 1 || admits[0].Estimate != s.Reservation ||
+				admits[0].Workspace != c.Facts.Key.WorkspaceID {
+				t.Errorf("%s: %d, %d admits, passed %v", g.name, rec.Code, len(admits), counts.Passed)
+				continue
+			}
+			// Go's rows for it are a leased authorization's, as for any key.
+			if a := inserted[0].Authorization; a.EstimatedMicrodollars != s.Estimate || a.KeyHash != c.Facts.Key.Hash {
+				t.Errorf("%s: the authorization row %+v", g.name, a)
+			}
 		}
-		s := c.Expect.Shadow
-		if c.Expect.Python.Status != http.StatusOK || s == nil {
-			t.Fatalf("%s: answered where Python did not", g.name)
-		}
-		inserted := h.rows.inserted()
-		if rec.Code != http.StatusOK || len(admits) != 1 || len(inserted) != 1 || admits[0].Estimate != s.Reservation ||
-			admits[0].Workspace != c.Facts.Key.WorkspaceID {
-			t.Errorf("%s: %d, %d admits, passed %v", g.name, rec.Code, len(admits), counts.Passed)
-			continue
-		}
-		// Go's rows for it are a leased authorization's, as for any key.
-		if a := inserted[0].Authorization; a.EstimatedMicrodollars != s.Estimate || a.KeyHash != c.Facts.Key.Hash {
-			t.Errorf("%s: the authorization row %+v", g.name, a)
-		}
-	}
+	})
 }
 
 // softCapShadowEdge is a full-shadow edge over the golden case named, under
@@ -901,63 +936,65 @@ func softCapShadowEdge(t *testing.T, name, mode string) (*fullEdge, authorizeCas
 // Every class is counted in the soft_cap map, the reads in caps; nothing
 // pages.
 func TestTheSoftCapGoldensThroughTheShadow(t *testing.T) {
-	for _, g := range softCapGoldens {
-		h, c, caps := softCapShadowEdge(t, g.name, routingsnapshot.SoftCapsShadow)
-		var alerts []string
-		h.edge.full.cfg.Alert = func(kind, _, what string) { alerts = append(alerts, kind+": "+what) }
-		s := c.Expect.Shadow
-		if s != nil {
-			answered := c
-			answered.Expect = *s
-			id, _ := s.AuthorizationRow["authorization_id"].(string)
-			h.rows.by[id] = storedRows(t, answered)
-			h.answer(answerWith(http.StatusOK, []byte(s.Response)))
-		} else {
-			h.answer(answerWith(c.Expect.Python.Status, errorBody(c.Expect.Python.Status, capRefusal,
-				"API key spend limit exceeded")))
+	bubble.Test(t, func(t *testing.T) {
+		for _, g := range softCapGoldens {
+			h, c, caps := softCapShadowEdge(t, g.name, routingsnapshot.SoftCapsShadow)
+			var alerts []string
+			h.edge.full.cfg.Alert = func(kind, _, what string) { alerts = append(alerts, kind+": "+what) }
+			s := c.Expect.Shadow
+			if s != nil {
+				answered := c
+				answered.Expect = *s
+				id, _ := s.AuthorizationRow["authorization_id"].(string)
+				h.rows.by[id] = storedRows(t, answered)
+				h.answer(answerWith(http.StatusOK, []byte(s.Response)))
+			} else {
+				h.answer(answerWith(c.Expect.Python.Status, errorBody(c.Expect.Python.Status, capRefusal,
+					"API key spend limit exceeded")))
+			}
+			h.send(t, c)
+			want := ClassAgreeFull
+			switch {
+			case g.verdict != "" && s != nil:
+				want = ClassPythonAnsweredGoPassed + "." + g.verdict
+			case g.verdict != "":
+				want = ClassGoPassed + "." + g.verdict
+			}
+			got := h.edge.DecideShadowCounts()
+			if got.Classes[want] != 1 || len(got.Classes) != 1 {
+				t.Errorf("%s: classes %v (fields %v), want %s", g.name, got.Classes, got.Fields, want)
+			}
+			if got.SoftCap[want] != 1 || len(got.SoftCap) != 1 {
+				t.Errorf("%s: soft_cap %v, want %s", g.name, got.SoftCap, want)
+			}
+			outcome := "verdict.admit"
+			if g.verdict != "" {
+				outcome = "verdict." + g.verdict
+			}
+			if len(caps.seen()) != 1 || got.Caps["read.made"] != 1 || got.Caps[outcome] != 1 {
+				t.Errorf("%s: %d cap reads, caps %v", g.name, len(caps.seen()), got.Caps)
+			}
+			if got.Decide[PassKeyCap] != 1 {
+				t.Errorf("%s: the decision gate %v", g.name, got.Decide)
+			}
+			if want == ClassAgreeFull && got.Rows["python_not_leased"] != 1 {
+				t.Errorf("%s: rows %v", g.name, got.Rows)
+			}
+			if g.windows != (got.Windows["read.made"] == 1) {
+				t.Errorf("%s: window counts %v", g.name, got.Windows)
+			}
+			if len(alerts) != 0 {
+				t.Errorf("%s: alerts %q", g.name, alerts)
+			}
+			// The gate's floor counts the key of a request Go passed as near
+			// and Python refused for the cap, and no other.
+			floor := map[bool]int{true: 1, false: 0}[g.verdict == keycap.PassNear && s == nil]
+			if got.SoftCapNearRefusedKeys != floor || got.Caps["near.cap_refused"] != floor {
+				t.Errorf("%s: %d keys and %d comparisons counted for the floor, want %d", g.name, got.SoftCapNearRefusedKeys,
+					got.Caps["near.cap_refused"], floor)
+			}
 		}
-		h.send(t, c)
-		want := ClassAgreeFull
-		switch {
-		case g.verdict != "" && s != nil:
-			want = ClassPythonAnsweredGoPassed + "." + g.verdict
-		case g.verdict != "":
-			want = ClassGoPassed + "." + g.verdict
-		}
-		got := h.edge.DecideShadowCounts()
-		if got.Classes[want] != 1 || len(got.Classes) != 1 {
-			t.Errorf("%s: classes %v (fields %v), want %s", g.name, got.Classes, got.Fields, want)
-		}
-		if got.SoftCap[want] != 1 || len(got.SoftCap) != 1 {
-			t.Errorf("%s: soft_cap %v, want %s", g.name, got.SoftCap, want)
-		}
-		outcome := "verdict.admit"
-		if g.verdict != "" {
-			outcome = "verdict." + g.verdict
-		}
-		if len(caps.seen()) != 1 || got.Caps["read.made"] != 1 || got.Caps[outcome] != 1 {
-			t.Errorf("%s: %d cap reads, caps %v", g.name, len(caps.seen()), got.Caps)
-		}
-		if got.Decide[PassKeyCap] != 1 {
-			t.Errorf("%s: the decision gate %v", g.name, got.Decide)
-		}
-		if want == ClassAgreeFull && got.Rows["python_not_leased"] != 1 {
-			t.Errorf("%s: rows %v", g.name, got.Rows)
-		}
-		if g.windows != (got.Windows["read.made"] == 1) {
-			t.Errorf("%s: window counts %v", g.name, got.Windows)
-		}
-		if len(alerts) != 0 {
-			t.Errorf("%s: alerts %q", g.name, alerts)
-		}
-		// The gate's floor counts the key of a request Go passed as near
-		// and Python refused for the cap, and no other.
-		floor := map[bool]int{true: 1, false: 0}[g.verdict == keycap.PassNear && s == nil]
-		if got.SoftCapNearRefusedKeys != floor || got.Caps["near.cap_refused"] != floor {
-			t.Errorf("%s: %d keys and %d comparisons counted for the floor, want %d", g.name, got.SoftCapNearRefusedKeys,
-				got.Caps["near.cap_refused"], floor)
-		}
-	}
+	})
 }
 
 // softCapDecided is a capped key's decision under mode.
@@ -1200,17 +1237,19 @@ func TestTheSoftCapCountsReadBack(t *testing.T) {
 		t.Fatalf("the caps map read back: %v", c)
 	}
 	// The decide path's line.
-	h, c, _ := softCapDecideEdge(t, map[string]any{"limit_microdollars": 10_000_000}, routingsnapshot.SoftCapsEnforce,
-		func(context.Context) ([]keycap.Row, error) {
-			return []keycap.Row{capRow(0, 10_000_000, 9_999_999)}, nil
-		})
-	h.send(t, c)
-	h.edge.decider.flush()
-	decide := parsedLines(t, h.logs)
-	if len(decide) != 1 || decide[0].ByName["caps"]["reads"] != 1 ||
-		decide[0].ByName["caps"]["verdict."+keycap.PassNear] != 1 || decide[0].ByName["passed"][keycap.PassNear] != 1 {
-		t.Fatalf("the decide line read back: %+v", decide)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		h, c, _ := softCapDecideEdge(t, map[string]any{"limit_microdollars": 10_000_000}, routingsnapshot.SoftCapsEnforce,
+			func(context.Context) ([]keycap.Row, error) {
+				return []keycap.Row{capRow(0, 10_000_000, 9_999_999)}, nil
+			})
+		h.send(t, c)
+		h.edge.decider.flush()
+		decide := parsedLines(t, h.logs)
+		if len(decide) != 1 || decide[0].ByName["caps"]["reads"] != 1 ||
+			decide[0].ByName["caps"]["verdict."+keycap.PassNear] != 1 || decide[0].ByName["passed"][keycap.PassNear] != 1 {
+			t.Fatalf("the decide line read back: %+v", decide)
+		}
+	})
 }
 
 // TestTheShadowReadsACappedKeysRowsOnceForBothChecks: for a key with a cap
@@ -1224,41 +1263,43 @@ func TestTheShadowReadsACappedKeysRowsOnceForBothChecks(t *testing.T) {
 	c := withSoftCapsMode(authorizeCaseNamed(t, "pass:key.key_cap:windows"), routingsnapshot.SoftCapsShadow)
 	c.PolicyPatch["fastpath_pilot_key_windows"] = json.RawMessage(`"` + routingsnapshot.KeyWindowsEnforce + `"`)
 	rows := capRowsOf(c)
-	for _, limited := range []bool{false, true} {
-		caps := &fakeCaps{read: func(context.Context) ([]keycap.Row, error) { return rows, nil }}
-		windows := &fakeWindows{read: func(context.Context) ([]keywindow.Row, error) {
-			t.Error("the window reader was asked for a capped key")
-			return nil, nil
-		}}
-		h := newFullEdge(t, f, c, newFakePython(t), func(cfg *DecideShadowConfig) {
-			cfg.Caps, cfg.Windows = caps, windows
-		})
-		if limited {
-			h.edge.full.capLimiter.Lock()
-			h.edge.full.capLimiter.tokens, h.edge.full.capLimiter.at = 0, time.Now().Add(time.Hour)
-			h.edge.full.capLimiter.Unlock()
-		}
-		h.answer(answerWith(http.StatusPaymentRequired, errorBody(http.StatusPaymentRequired, capRefusal,
-			"API key spend limit exceeded")))
-		h.send(t, c)
-		got := h.edge.DecideShadowCounts()
-		if limited {
-			if len(caps.seen()) != 0 || got.Caps["read.none"] != 1 || got.Windows["read.none"] != 1 ||
-				got.Classes[ClassCapUnchecked+".402."+capRefusal] != 1 {
-				t.Errorf("limited: %d reads, caps %v, windows %v, classes %v", len(caps.seen()), got.Caps, got.Windows,
-					got.Classes)
+	bubble.Test(t, func(t *testing.T) {
+		for _, limited := range []bool{false, true} {
+			caps := &fakeCaps{read: func(context.Context) ([]keycap.Row, error) { return rows, nil }}
+			windows := &fakeWindows{read: func(context.Context) ([]keywindow.Row, error) {
+				t.Error("the window reader was asked for a capped key")
+				return nil, nil
+			}}
+			h := newFullEdge(t, f, c, newFakePython(t), func(cfg *DecideShadowConfig) {
+				cfg.Caps, cfg.Windows = caps, windows
+			})
+			if limited {
+				h.edge.full.capLimiter.Lock()
+				h.edge.full.capLimiter.tokens, h.edge.full.capLimiter.at = 0, time.Now().Add(time.Hour)
+				h.edge.full.capLimiter.Unlock()
 			}
-			continue
+			h.answer(answerWith(http.StatusPaymentRequired, errorBody(http.StatusPaymentRequired, capRefusal,
+				"API key spend limit exceeded")))
+			h.send(t, c)
+			got := h.edge.DecideShadowCounts()
+			if limited {
+				if len(caps.seen()) != 0 || got.Caps["read.none"] != 1 || got.Windows["read.none"] != 1 ||
+					got.Classes[ClassCapUnchecked+".402."+capRefusal] != 1 {
+					t.Errorf("limited: %d reads, caps %v, windows %v, classes %v", len(caps.seen()), got.Caps, got.Windows,
+						got.Classes)
+				}
+				continue
+			}
+			// Room under both and Python's 402: the would-admit, after the
+			// re-read that found the room still there.
+			if len(caps.seen()) != 2 || len(windows.seen()) != 0 || got.Caps["verdict.admit"] != 1 ||
+				got.Caps["race.refuted"] != 1 || got.Caps["read.made"] != 1 ||
+				got.Windows["verdict.admit"] != 1 || got.Classes[ClassWouldAdmit+".402."+capRefusal] != 1 {
+				t.Errorf("%d cap reads, %d window reads, caps %v, windows %v, classes %v", len(caps.seen()),
+					len(windows.seen()), got.Caps, got.Windows, got.Classes)
+			}
 		}
-		// Room under both and Python's 402: the would-admit, after the
-		// re-read that found the room still there.
-		if len(caps.seen()) != 2 || len(windows.seen()) != 0 || got.Caps["verdict.admit"] != 1 ||
-			got.Caps["race.refuted"] != 1 || got.Caps["read.made"] != 1 ||
-			got.Windows["verdict.admit"] != 1 || got.Classes[ClassWouldAdmit+".402."+capRefusal] != 1 {
-			t.Errorf("%d cap reads, %d window reads, caps %v, windows %v, classes %v", len(caps.seen()),
-				len(windows.seen()), got.Caps, got.Windows, got.Classes)
-		}
-	}
+	})
 }
 
 // TestOnlyAReReadWithNoRoomConfirmsACapRace (section 6): Python's cap
@@ -1746,38 +1787,40 @@ func TestTheFloorCountsTheKeysOfPythonsCapRefusals(t *testing.T) {
 // cap, and the shadow's one read more finds the key spent: cap_race, counted
 // among the key's soft_cap classes and nowhere paged.
 func TestTheShadowConfirmsACapRaceThroughTheEdge(t *testing.T) {
-	h, c, caps := softCapShadowEdge(t, "pass:key.key_cap:ten_holds", routingsnapshot.SoftCapsShadow)
-	first := capRowsOf(c)
-	spent := slices.Clone(first)
-	for i := range spent {
-		spent[i].Usage = spent[i].Limit
-	}
-	var reads int
-	caps.mu.Lock()
-	caps.read = func(context.Context) ([]keycap.Row, error) {
-		// The fake's own lock is not held here: reads come one at a time.
-		reads++
-		if reads == 1 {
-			return first, nil
+	bubble.Test(t, func(t *testing.T) {
+		h, c, caps := softCapShadowEdge(t, "pass:key.key_cap:ten_holds", routingsnapshot.SoftCapsShadow)
+		first := capRowsOf(c)
+		spent := slices.Clone(first)
+		for i := range spent {
+			spent[i].Usage = spent[i].Limit
 		}
-		return spent, nil
-	}
-	caps.mu.Unlock()
-	var raised []string
-	h.edge.full.cfg.Alert = func(kind, _, what string) { raised = append(raised, kind+": "+what) }
-	h.answer(answerWith(http.StatusPaymentRequired, errorBody(http.StatusPaymentRequired, capRefusal,
-		"API key spend limit exceeded")))
-	h.send(t, c)
-	got := h.edge.DecideShadowCounts()
-	class := ClassCapRace + ".402." + capRefusal
-	if len(caps.seen()) != 2 || got.Classes[class] != 1 || len(got.Classes) != 1 || got.SoftCap[class] != 1 ||
-		got.Caps["race.confirmed"] != 1 || got.Caps["verdict.admit"] != 1 || got.Caps["admit.answered"] != 1 ||
-		got.Caps["read.made"] != 1 {
-		t.Fatalf("%d reads, classes %v, soft_cap %v, caps %v", len(caps.seen()), got.Classes, got.SoftCap, got.Caps)
-	}
-	if len(raised) != 0 {
-		t.Fatalf("a confirmed race paged: %q", raised)
-	}
+		var reads int
+		caps.mu.Lock()
+		caps.read = func(context.Context) ([]keycap.Row, error) {
+			// The fake's own lock is not held here: reads come one at a time.
+			reads++
+			if reads == 1 {
+				return first, nil
+			}
+			return spent, nil
+		}
+		caps.mu.Unlock()
+		var raised []string
+		h.edge.full.cfg.Alert = func(kind, _, what string) { raised = append(raised, kind+": "+what) }
+		h.answer(answerWith(http.StatusPaymentRequired, errorBody(http.StatusPaymentRequired, capRefusal,
+			"API key spend limit exceeded")))
+		h.send(t, c)
+		got := h.edge.DecideShadowCounts()
+		class := ClassCapRace + ".402." + capRefusal
+		if len(caps.seen()) != 2 || got.Classes[class] != 1 || len(got.Classes) != 1 || got.SoftCap[class] != 1 ||
+			got.Caps["race.confirmed"] != 1 || got.Caps["verdict.admit"] != 1 || got.Caps["admit.answered"] != 1 ||
+			got.Caps["read.made"] != 1 {
+			t.Fatalf("%d reads, classes %v, soft_cap %v, caps %v", len(caps.seen()), got.Classes, got.SoftCap, got.Caps)
+		}
+		if len(raised) != 0 {
+			t.Fatalf("a confirmed race paged: %q", raised)
+		}
+	})
 }
 
 // TestCapReadsAndWindowReadsDrawOnLimitersOfTheirOwn (section 6): the cap
@@ -1903,54 +1946,56 @@ func TestAKeyPythonAdmitsIsPassedUnderEveryMode(t *testing.T) {
 		return out
 	}
 	modes := []string{"", routingsnapshot.SoftCapsShadow, routingsnapshot.SoftCapsEnforce, "alert"}
-	for _, v := range []struct {
-		name   string
-		fields map[string]any
-		pass   string
-	}{
-		{"a cap", with(map[string]any{"python_admission_only": true}), PassKeyCap},
-		{"no cap", map[string]any{"python_admission_only": true}, PassKeyCap},
-		{"a cap and a window", with(map[string]any{"python_admission_only": true, "limit_daily_microdollars": 5000}),
-			PassKeyCap},
-		{"strict, no limit", map[string]any{"python_admission_only": true, "budget_strict": true}, PassKeyCap},
-		{"a string", with(map[string]any{"python_admission_only": "true"}), PassKeyShape},
-		{"a number", with(map[string]any{"python_admission_only": 1}), PassKeyShape},
-		{"null", with(map[string]any{"python_admission_only": nil}), PassKeyShape},
-	} {
-		for _, mode := range modes {
-			in := softCapInputs(t, v.fields, mode, routingsnapshot.KeyWindowsEnforce)
-			p := *in.Policy
-			strict := routingsnapshot.StrictKeysEnforce
-			p.FastpathPilotStrictKeys = &strict
-			in.Policy = &p
-			d := Decide(in)
-			if _, ok := d.Admit(); ok || d.Pass != v.pass || d.ForShadow() != nil {
-				t.Errorf("%s under %q: admitted %v, passed %q, decision %v; want %q", v.name, mode, ok, d.Pass,
-					d.ForShadow() != nil, v.pass)
+	bubble.Test(t, func(t *testing.T) {
+		for _, v := range []struct {
+			name   string
+			fields map[string]any
+			pass   string
+		}{
+			{"a cap", with(map[string]any{"python_admission_only": true}), PassKeyCap},
+			{"no cap", map[string]any{"python_admission_only": true}, PassKeyCap},
+			{"a cap and a window", with(map[string]any{"python_admission_only": true, "limit_daily_microdollars": 5000}),
+				PassKeyCap},
+			{"strict, no limit", map[string]any{"python_admission_only": true, "budget_strict": true}, PassKeyCap},
+			{"a string", with(map[string]any{"python_admission_only": "true"}), PassKeyShape},
+			{"a number", with(map[string]any{"python_admission_only": 1}), PassKeyShape},
+			{"null", with(map[string]any{"python_admission_only": nil}), PassKeyShape},
+		} {
+			for _, mode := range modes {
+				in := softCapInputs(t, v.fields, mode, routingsnapshot.KeyWindowsEnforce)
+				p := *in.Policy
+				strict := routingsnapshot.StrictKeysEnforce
+				p.FastpathPilotStrictKeys = &strict
+				in.Policy = &p
+				d := Decide(in)
+				if _, ok := d.Admit(); ok || d.Pass != v.pass || d.ForShadow() != nil {
+					t.Errorf("%s under %q: admitted %v, passed %q, decision %v; want %q", v.name, mode, ok, d.Pass,
+						d.ForShadow() != nil, v.pass)
+				}
+				if mode == "alert" {
+					continue // the policy's parser refuses it; Decide reads it as off
+				}
+				h, c, caps := softCapDecideEdge(t, v.fields, mode, rows)
+				rec := h.send(t, c)
+				admits, _, _ := h.admitter.seen()
+				counts := h.edge.DecideCounts()
+				if rec.Code != http.StatusTeapot || len(admits) != 0 || len(caps.seen()) != 0 || len(counts.Caps) != 0 ||
+					counts.Passed[v.pass] != 1 || len(h.rows.inserted()) != 0 {
+					t.Errorf("%s under %q through the decide path: %d, %d admits, %d reads, passed %v, caps %v", v.name,
+						mode, rec.Code, len(admits), len(caps.seen()), counts.Passed, counts.Caps)
+				}
 			}
-			if mode == "alert" {
-				continue // the policy's parser refuses it; Decide reads it as off
-			}
-			h, c, caps := softCapDecideEdge(t, v.fields, mode, rows)
+		}
+		// The control: the same capped key without the field, or with it false,
+		// is admitted under enforce on the same rows.
+		for _, fields := range []map[string]any{capped, with(map[string]any{"python_admission_only": false})} {
+			h, c, caps := softCapDecideEdge(t, fields, routingsnapshot.SoftCapsEnforce, rows)
 			rec := h.send(t, c)
-			admits, _, _ := h.admitter.seen()
-			counts := h.edge.DecideCounts()
-			if rec.Code != http.StatusTeapot || len(admits) != 0 || len(caps.seen()) != 0 || len(counts.Caps) != 0 ||
-				counts.Passed[v.pass] != 1 || len(h.rows.inserted()) != 0 {
-				t.Errorf("%s under %q through the decide path: %d, %d admits, %d reads, passed %v, caps %v", v.name,
-					mode, rec.Code, len(admits), len(caps.seen()), counts.Passed, counts.Caps)
+			if admits, _, _ := h.admitter.seen(); rec.Code != http.StatusOK || len(admits) != 1 || len(caps.seen()) != 1 {
+				t.Errorf("control %v: %d, %d admits, %d reads", fields, rec.Code, len(admits), len(caps.seen()))
 			}
 		}
-	}
-	// The control: the same capped key without the field, or with it false,
-	// is admitted under enforce on the same rows.
-	for _, fields := range []map[string]any{capped, with(map[string]any{"python_admission_only": false})} {
-		h, c, caps := softCapDecideEdge(t, fields, routingsnapshot.SoftCapsEnforce, rows)
-		rec := h.send(t, c)
-		if admits, _, _ := h.admitter.seen(); rec.Code != http.StatusOK || len(admits) != 1 || len(caps.seen()) != 1 {
-			t.Errorf("control %v: %d, %d admits, %d reads", fields, rec.Code, len(admits), len(caps.seen()))
-		}
-	}
+	})
 }
 
 // TestATicketIsAskedForOnlyOnceTheKeysChecksAdmit: with edge tickets on, the
@@ -1975,72 +2020,74 @@ func TestATicketIsAskedForOnlyOnceTheKeysChecksAdmit(t *testing.T) {
 	capped := withKey(map[string]any{"limit_microdollars": limit})
 	windowed := withKey(map[string]any{"limit_daily_microdollars": 5000})
 	failed := errors.New("synthetic read failure")
-	for _, v := range []struct {
-		name     string
-		c        authorizeCase
-		seasoned bool
-		usage    int64 // the cap row's usage: the room is limit - usage
-		pending  int64 // charged to the key's pending sum before the request
-		windows  bool  // an enforcing windowed key, whose window read fails
-		pass     string
-	}{
-		{"untracked, the process just started", capped, false, 0, 0, false, keycap.PassUntracked},
-		{"near, under ten holds of room", capped, true, limit, 0, false, keycap.PassNear},
-		{"busy, the room taken by answers pending", capped, true, 0, limit, false, keycap.PassBusy},
-		{"a window check that does not admit", windowed, false, 0, 0, true, keywindow.PassUnread},
-		{"admitted", capped, true, 0, 0, false, ""},
-	} {
-		var asked atomic.Int64
-		h := ticketEdge(t, f, v.c, ticketTransport(func(r *http.Request) (*http.Response, error) {
-			if r.URL.Path != ticketPath {
-				return ticketResponse(http.StatusTeapot, `{"python":true}`), nil
-			}
-			asked.Add(1)
-			return ticketResponse(http.StatusOK, good), nil
-		}))
-		caps := &fakeCaps{read: func(context.Context) ([]keycap.Row, error) {
-			return []keycap.Row{capRow(0, limit, v.usage)}, nil
-		}}
-		h.edge.decider.cfg.Caps = caps
-		if v.windows {
-			mode := routingsnapshot.KeyWindowsEnforce
-			h.policy.FastpathPilotKeyWindows = &mode
-			h.edge.decider.cfg.Windows = &fakeWindows{read: func(context.Context) ([]keywindow.Row, error) {
-				return nil, failed
+	bubble.Test(t, func(t *testing.T) {
+		for _, v := range []struct {
+			name     string
+			c        authorizeCase
+			seasoned bool
+			usage    int64 // the cap row's usage: the room is limit - usage
+			pending  int64 // charged to the key's pending sum before the request
+			windows  bool  // an enforcing windowed key, whose window read fails
+			pass     string
+		}{
+			{"untracked, the process just started", capped, false, 0, 0, false, keycap.PassUntracked},
+			{"near, under ten holds of room", capped, true, limit, 0, false, keycap.PassNear},
+			{"busy, the room taken by answers pending", capped, true, 0, limit, false, keycap.PassBusy},
+			{"a window check that does not admit", windowed, false, 0, 0, true, keywindow.PassUnread},
+			{"admitted", capped, true, 0, 0, false, ""},
+		} {
+			var asked atomic.Int64
+			h := ticketEdge(t, f, v.c, ticketTransport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path != ticketPath {
+					return ticketResponse(http.StatusTeapot, `{"python":true}`), nil
+				}
+				asked.Add(1)
+				return ticketResponse(http.StatusOK, good), nil
+			}))
+			caps := &fakeCaps{read: func(context.Context) ([]keycap.Row, error) {
+				return []keycap.Row{capRow(0, limit, v.usage)}, nil
 			}}
-		} else {
-			mode := routingsnapshot.SoftCapsEnforce
-			h.policy.FastpathPilotSoftCaps = &mode
-		}
-		if v.seasoned {
-			seasonCaps(h)
-		}
-		if v.pending > 0 {
-			h.edge.decider.capPending.admit(v.c.Facts.Key.Hash, v.pending, yes)
-		}
-		rec := h.send(t, v.c)
-		admits, _, _ := h.admitter.seen()
-		counts := h.edge.DecideCounts()
-		if v.pass != "" {
-			if rec.Code != http.StatusTeapot || counts.Passed[v.pass] != 1 || len(admits) != 0 {
-				t.Errorf("%s: %d, %d admits, passed %v; want %q", v.name, rec.Code, len(admits), counts.Passed, v.pass)
+			h.edge.decider.cfg.Caps = caps
+			if v.windows {
+				mode := routingsnapshot.KeyWindowsEnforce
+				h.policy.FastpathPilotKeyWindows = &mode
+				h.edge.decider.cfg.Windows = &fakeWindows{read: func(context.Context) ([]keywindow.Row, error) {
+					return nil, failed
+				}}
+			} else {
+				mode := routingsnapshot.SoftCapsEnforce
+				h.policy.FastpathPilotSoftCaps = &mode
 			}
-			if asked.Load() != 0 || len(counts.Tickets) != 0 {
-				t.Errorf("%s: %d ticket calls for a request the edge passed, ticket counts %v", v.name, asked.Load(),
-					counts.Tickets)
+			if v.seasoned {
+				seasonCaps(h)
 			}
-			continue
+			if v.pending > 0 {
+				h.edge.decider.capPending.admit(v.c.Facts.Key.Hash, v.pending, yes)
+			}
+			rec := h.send(t, v.c)
+			admits, _, _ := h.admitter.seen()
+			counts := h.edge.DecideCounts()
+			if v.pass != "" {
+				if rec.Code != http.StatusTeapot || counts.Passed[v.pass] != 1 || len(admits) != 0 {
+					t.Errorf("%s: %d, %d admits, passed %v; want %q", v.name, rec.Code, len(admits), counts.Passed, v.pass)
+				}
+				if asked.Load() != 0 || len(counts.Tickets) != 0 {
+					t.Errorf("%s: %d ticket calls for a request the edge passed, ticket counts %v", v.name, asked.Load(),
+						counts.Tickets)
+				}
+				continue
+			}
+			if rec.Code != http.StatusOK || len(admits) != 1 || len(caps.seen()) != 1 ||
+				!strings.Contains(rec.Body.String(), "settlement_ticket") {
+				t.Errorf("%s: %d, %d admits, %d cap reads, passed %v: %s", v.name, rec.Code, len(admits), len(caps.seen()),
+					counts.Passed, rec.Body.Bytes())
+			}
+			if asked.Load() != 1 || counts.Tickets["asked"] != 1 || counts.Tickets["spliced"] != 1 ||
+				counts.Tickets["discarded"] != 0 {
+				t.Errorf("%s: %d ticket calls, ticket counts %v", v.name, asked.Load(), counts.Tickets)
+			}
 		}
-		if rec.Code != http.StatusOK || len(admits) != 1 || len(caps.seen()) != 1 ||
-			!strings.Contains(rec.Body.String(), "settlement_ticket") {
-			t.Errorf("%s: %d, %d admits, %d cap reads, passed %v: %s", v.name, rec.Code, len(admits), len(caps.seen()),
-				counts.Passed, rec.Body.Bytes())
-		}
-		if asked.Load() != 1 || counts.Tickets["asked"] != 1 || counts.Tickets["spliced"] != 1 ||
-			counts.Tickets["discarded"] != 0 {
-			t.Errorf("%s: %d ticket calls, ticket counts %v", v.name, asked.Load(), counts.Tickets)
-		}
-	}
+	})
 }
 
 // TestACapRefusalEvictsTheKeyAlone: a capped key at its cap retries, the
@@ -2072,82 +2119,84 @@ func TestACapRefusalEvictsTheKeyAlone(t *testing.T) {
 	_, _ = zw.Write(capped)
 	_ = zw.Close()
 	atBound := capBodyOf(t, maxRefusalHead)
-	for _, v := range []struct {
-		name     string
-		body     []byte
-		headers  []string
-		budget   bool // the shadow's byte budget holds the request and not a byte of the answer
-		keyAlone bool
-	}{
-		{"the key's cap", capped, nil, false, true},
-		{"the key's cap, the shadow's copy over its budget", capped, nil, true, true},
-		{"the key's cap at the bound", atBound, nil, false, true},
-		{"the key's cap a byte past the bound", capBodyOf(t, maxRefusalHead+1), nil, false, false},
-		{"the key's cap at the bound, then more", append(slices.Clone(atBound), 'x'), nil, false, false},
-		{"the key's cap, identity", capped, []string{"Content-Encoding", "identity"}, false, false},
-		{"the key's cap, gzip", zipped.Bytes(), []string{"Content-Encoding", "gzip"}, false, false},
-		{"the workspace's credit", errorBody(http.StatusPaymentRequired, creditRefusal, "Insufficient credits"),
-			nil, false, false},
-	} {
-		f := authorizeGoldens(t)
-		c := authorizeCaseNamed(t, "answer:app_categories_empty")
-		body := keyBodyWith(t, c, map[string]any{"limit_microdollars": limit})
-		c.Key.KeyBody = &body
-		h := newDecideEdgeWith(t, f, c, nil, &DecideShadowConfig{Decides: &fakeDecides{},
-			Rows: &fakeRows{by: map[string]store.AuthorizationForCompare{}}, SampleEvery: 1, ReadsPerSecond: 1e9})
-		allow, read := make(chan struct{}), make(chan struct{})
-		close(allow)
-		h.edge.full.cfg.Cache = &orderedShadowCache{KeyCache: h.cache, allow: allow, read: read}
-		if v.budget {
-			h.edge.full.budget = int64(len(c.body()))
+	bubble.Test(t, func(t *testing.T) {
+		for _, v := range []struct {
+			name     string
+			body     []byte
+			headers  []string
+			budget   bool // the shadow's byte budget holds the request and not a byte of the answer
+			keyAlone bool
+		}{
+			{"the key's cap", capped, nil, false, true},
+			{"the key's cap, the shadow's copy over its budget", capped, nil, true, true},
+			{"the key's cap at the bound", atBound, nil, false, true},
+			{"the key's cap a byte past the bound", capBodyOf(t, maxRefusalHead+1), nil, false, false},
+			{"the key's cap at the bound, then more", append(slices.Clone(atBound), 'x'), nil, false, false},
+			{"the key's cap, identity", capped, []string{"Content-Encoding", "identity"}, false, false},
+			{"the key's cap, gzip", zipped.Bytes(), []string{"Content-Encoding", "gzip"}, false, false},
+			{"the workspace's credit", errorBody(http.StatusPaymentRequired, creditRefusal, "Insufficient credits"),
+				nil, false, false},
+		} {
+			f := authorizeGoldens(t)
+			c := authorizeCaseNamed(t, "answer:app_categories_empty")
+			body := keyBodyWith(t, c, map[string]any{"limit_microdollars": limit})
+			c.Key.KeyBody = &body
+			h := newDecideEdgeWith(t, f, c, nil, &DecideShadowConfig{Decides: &fakeDecides{},
+				Rows: &fakeRows{by: map[string]store.AuthorizationForCompare{}}, SampleEvery: 1, ReadsPerSecond: 1e9})
+			allow, read := make(chan struct{}), make(chan struct{})
+			close(allow)
+			h.edge.full.cfg.Cache = &orderedShadowCache{KeyCache: h.cache, allow: allow, read: read}
+			if v.budget {
+				h.edge.full.budget = int64(len(c.body()))
+			}
+			mode := routingsnapshot.SoftCapsEnforce
+			h.policy.FastpathPilotSoftCaps = &mode
+			h.edge.decider.cfg.Caps = &fakeCaps{read: func(context.Context) ([]keycap.Row, error) {
+				return []keycap.Row{capRow(0, limit, limit)}, nil
+			}}
+			seasonCaps(h)
+			answer := answerWith(http.StatusPaymentRequired, v.body, v.headers...)
+			respond := func(w http.ResponseWriter) {
+				<-read
+				answer(w)
+			}
+			h.python.respond.Store(&respond)
+			rec := h.send(t, c)
+			encoding := ""
+			if len(v.headers) == 2 {
+				encoding = v.headers[1]
+			}
+			if rec.Code != http.StatusPaymentRequired || !bytes.Equal(rec.Body.Bytes(), v.body) ||
+				rec.Header().Get("Content-Encoding") != encoding || h.edge.DecideCounts().Passed[keycap.PassNear] != 1 {
+				t.Fatalf("%s: the enclave got %d %q %s, passed %v", v.name, rec.Code, rec.Header().Get("Content-Encoding"),
+					rec.Body.Bytes(), h.edge.DecideCounts().Passed)
+			}
+			// The shadow evicts once Python's answer is compared, off the
+			// request's goroutine.
+			h.edge.WaitDecideShadow()
+			if unread := h.edge.DecideShadowCounts().Classes[ClassWouldAdmit+".402.unread"]; v.budget != (unread == 1) {
+				t.Errorf("%s: the shadow's copy over its budget %v, classes %v", v.name, v.budget,
+					h.edge.DecideShadowCounts().Classes)
+			}
+			h.cache.mu.Lock()
+			evicted, keys, workspaces := slices.Clone(h.cache.evicted), slices.Clone(h.cache.keys),
+				slices.Clone(h.cache.workspaces)
+			h.cache.mu.Unlock()
+			lookup, ws := c.Facts.Key.LookupHash, c.Facts.Key.WorkspaceID
+			if v.keyAlone && (!slices.Equal(keys, []string{lookup, lookup}) || len(evicted) != 0 || len(workspaces) != 0) {
+				t.Errorf("%s: evicted alone %v, with the workspace %v, workspaces %v; want the key alone, twice", v.name,
+					keys, evicted, workspaces)
+			}
+			if !v.keyAlone && (len(keys) != 0 || !slices.Equal(evicted, []string{lookup, lookup}) ||
+				!slices.Equal(workspaces, []string{ws, ws})) {
+				t.Errorf("%s: evicted alone %v, with the workspace %v, workspaces %v; want the key and its workspace, twice",
+					v.name, keys, evicted, workspaces)
+			}
+			if r := h.cache.KeyCache.Lookup(lookup, c.at()); r.Key != gwstate.Cold {
+				t.Errorf("%s: the key is still held after the eviction: %+v", v.name, r)
+			}
 		}
-		mode := routingsnapshot.SoftCapsEnforce
-		h.policy.FastpathPilotSoftCaps = &mode
-		h.edge.decider.cfg.Caps = &fakeCaps{read: func(context.Context) ([]keycap.Row, error) {
-			return []keycap.Row{capRow(0, limit, limit)}, nil
-		}}
-		seasonCaps(h)
-		answer := answerWith(http.StatusPaymentRequired, v.body, v.headers...)
-		respond := func(w http.ResponseWriter) {
-			<-read
-			answer(w)
-		}
-		h.python.respond.Store(&respond)
-		rec := h.send(t, c)
-		encoding := ""
-		if len(v.headers) == 2 {
-			encoding = v.headers[1]
-		}
-		if rec.Code != http.StatusPaymentRequired || !bytes.Equal(rec.Body.Bytes(), v.body) ||
-			rec.Header().Get("Content-Encoding") != encoding || h.edge.DecideCounts().Passed[keycap.PassNear] != 1 {
-			t.Fatalf("%s: the enclave got %d %q %s, passed %v", v.name, rec.Code, rec.Header().Get("Content-Encoding"),
-				rec.Body.Bytes(), h.edge.DecideCounts().Passed)
-		}
-		// The shadow evicts once Python's answer is compared, off the
-		// request's goroutine.
-		h.edge.WaitDecideShadow()
-		if unread := h.edge.DecideShadowCounts().Classes[ClassWouldAdmit+".402.unread"]; v.budget != (unread == 1) {
-			t.Errorf("%s: the shadow's copy over its budget %v, classes %v", v.name, v.budget,
-				h.edge.DecideShadowCounts().Classes)
-		}
-		h.cache.mu.Lock()
-		evicted, keys, workspaces := slices.Clone(h.cache.evicted), slices.Clone(h.cache.keys),
-			slices.Clone(h.cache.workspaces)
-		h.cache.mu.Unlock()
-		lookup, ws := c.Facts.Key.LookupHash, c.Facts.Key.WorkspaceID
-		if v.keyAlone && (!slices.Equal(keys, []string{lookup, lookup}) || len(evicted) != 0 || len(workspaces) != 0) {
-			t.Errorf("%s: evicted alone %v, with the workspace %v, workspaces %v; want the key alone, twice", v.name,
-				keys, evicted, workspaces)
-		}
-		if !v.keyAlone && (len(keys) != 0 || !slices.Equal(evicted, []string{lookup, lookup}) ||
-			!slices.Equal(workspaces, []string{ws, ws})) {
-			t.Errorf("%s: evicted alone %v, with the workspace %v, workspaces %v; want the key and its workspace, twice",
-				v.name, keys, evicted, workspaces)
-		}
-		if r := h.cache.KeyCache.Lookup(lookup, c.at()); r.Key != gwstate.Cold {
-			t.Errorf("%s: the key is still held after the eviction: %+v", v.name, r)
-		}
-	}
+	})
 }
 
 // TestACappedStreamUnderTheCeilingIsCheckedOnItsEstimate (sections 4.1 and
@@ -2170,62 +2219,64 @@ func TestACappedStreamUnderTheCeilingIsCheckedOnItsEstimate(t *testing.T) {
 	if !ok || dec.Cap == nil || !dec.Stream || dec.Reservation >= dec.Estimate || dec.Ceiling != dec.Estimate {
 		t.Fatalf("the case must decide a capped stream whose reservation is below its estimate, its Ceiling: %+v", dec)
 	}
-	edgeWithRoom := func(room int64) *decideEdge {
-		h := newDecideEdge(t, f, base, nil)
-		seasonCaps(h)
-		mode := routingsnapshot.SoftCapsEnforce
-		h.policy.FastpathPilotSoftCaps = &mode
-		h.edge.decider.cfg.Caps = &fakeCaps{read: func(context.Context) ([]keycap.Row, error) {
-			return []keycap.Row{capRow(0, limit, limit-room)}, nil
-		}}
-		return h
-	}
-	for _, v := range []struct {
-		room int64
-		pass string
-	}{
-		{10 * dec.Reservation, keycap.PassNear},
-		{10*dec.Estimate - 1, keycap.PassNear},
-		{10 * dec.Estimate, ""},
-	} {
-		h := edgeWithRoom(v.room)
+	bubble.Test(t, func(t *testing.T) {
+		edgeWithRoom := func(room int64) *decideEdge {
+			h := newDecideEdge(t, f, base, nil)
+			seasonCaps(h)
+			mode := routingsnapshot.SoftCapsEnforce
+			h.policy.FastpathPilotSoftCaps = &mode
+			h.edge.decider.cfg.Caps = &fakeCaps{read: func(context.Context) ([]keycap.Row, error) {
+				return []keycap.Row{capRow(0, limit, limit-room)}, nil
+			}}
+			return h
+		}
+		for _, v := range []struct {
+			room int64
+			pass string
+		}{
+			{10 * dec.Reservation, keycap.PassNear},
+			{10*dec.Estimate - 1, keycap.PassNear},
+			{10 * dec.Estimate, ""},
+		} {
+			h := edgeWithRoom(v.room)
+			rec := h.send(t, base)
+			admits, _, _ := h.admitter.seen()
+			counts := h.edge.DecideCounts()
+			pending, _ := pendingOf(h.edge.decider.capPending, base.Facts.Key.Hash)
+			if v.pass != "" {
+				if rec.Code != http.StatusTeapot || len(admits) != 0 || counts.Passed[v.pass] != 1 || pending != 0 {
+					t.Errorf("room %d: %d, %d admits, passed %v, pending %d; want %q", v.room, rec.Code, len(admits),
+						counts.Passed, pending, v.pass)
+				}
+				continue
+			}
+			if rec.Code != http.StatusOK || len(admits) != 1 {
+				t.Fatalf("room %d: %d, %d admits, passed %v", v.room, rec.Code, len(admits), counts.Passed)
+			}
+			if a := admits[0]; a.Estimate != dec.Reservation || !a.Stream || a.Ceiling != dec.Estimate {
+				t.Errorf("room %d: the lease asked for %d, stream %v, Ceiling %d; want the reservation %d, a stream, the "+
+					"estimate %d", v.room, a.Estimate, a.Stream, a.Ceiling, dec.Reservation, dec.Estimate)
+			}
+			if pending != dec.Estimate {
+				t.Errorf("room %d: the key's pending sum %d, want the estimate %d (the reservation is %d)", v.room, pending,
+					dec.Estimate, dec.Reservation)
+			}
+		}
+		// Room for eleven estimates less one microdollar: the first is answered,
+		// and the second, needing ten estimates beside the first's, is busy. A
+		// charge of the reservation would leave it room.
+		h := edgeWithRoom(11*dec.Estimate - 1)
+		h.edge.decider.cfg.Mint = Mint{}
+		if rec := h.send(t, base); rec.Code != http.StatusOK {
+			t.Fatalf("the first of two: %d, passed %v", rec.Code, h.edge.DecideCounts().Passed)
+		}
 		rec := h.send(t, base)
 		admits, _, _ := h.admitter.seen()
-		counts := h.edge.DecideCounts()
-		pending, _ := pendingOf(h.edge.decider.capPending, base.Facts.Key.Hash)
-		if v.pass != "" {
-			if rec.Code != http.StatusTeapot || len(admits) != 0 || counts.Passed[v.pass] != 1 || pending != 0 {
-				t.Errorf("room %d: %d, %d admits, passed %v, pending %d; want %q", v.room, rec.Code, len(admits),
-					counts.Passed, pending, v.pass)
-			}
-			continue
+		if rec.Code != http.StatusTeapot || len(admits) != 1 || h.edge.DecideCounts().Passed[keycap.PassBusy] != 1 {
+			t.Errorf("the second of two: %d, %d admits, passed %v; want busy", rec.Code, len(admits),
+				h.edge.DecideCounts().Passed)
 		}
-		if rec.Code != http.StatusOK || len(admits) != 1 {
-			t.Fatalf("room %d: %d, %d admits, passed %v", v.room, rec.Code, len(admits), counts.Passed)
-		}
-		if a := admits[0]; a.Estimate != dec.Reservation || !a.Stream || a.Ceiling != dec.Estimate {
-			t.Errorf("room %d: the lease asked for %d, stream %v, Ceiling %d; want the reservation %d, a stream, the "+
-				"estimate %d", v.room, a.Estimate, a.Stream, a.Ceiling, dec.Reservation, dec.Estimate)
-		}
-		if pending != dec.Estimate {
-			t.Errorf("room %d: the key's pending sum %d, want the estimate %d (the reservation is %d)", v.room, pending,
-				dec.Estimate, dec.Reservation)
-		}
-	}
-	// Room for eleven estimates less one microdollar: the first is answered,
-	// and the second, needing ten estimates beside the first's, is busy. A
-	// charge of the reservation would leave it room.
-	h := edgeWithRoom(11*dec.Estimate - 1)
-	h.edge.decider.cfg.Mint = Mint{}
-	if rec := h.send(t, base); rec.Code != http.StatusOK {
-		t.Fatalf("the first of two: %d, passed %v", rec.Code, h.edge.DecideCounts().Passed)
-	}
-	rec := h.send(t, base)
-	admits, _, _ := h.admitter.seen()
-	if rec.Code != http.StatusTeapot || len(admits) != 1 || h.edge.DecideCounts().Passed[keycap.PassBusy] != 1 {
-		t.Errorf("the second of two: %d, %d admits, passed %v; want busy", rec.Code, len(admits),
-			h.edge.DecideCounts().Passed)
-	}
+	})
 }
 
 // softCapsPolicyBody is the goldens' policy with the case's patch, its soft
@@ -2266,59 +2317,61 @@ func softCapsPolicyBody(t *testing.T, f authorizeFile, c authorizeCase, mode str
 // without the member (off); a newer one carrying enforce again answers it.
 func TestAPolicyFlipFromEnforceToOffStopsCappedAnswers(t *testing.T) {
 	const limit = int64(10_000_000)
-	h, c, caps := softCapDecideEdge(t, map[string]any{"limit_microdollars": limit}, "",
-		func(context.Context) ([]keycap.Row, error) { return []keycap.Row{capRow(0, limit, 0)}, nil })
-	h.edge.decider.cfg.Mint = Mint{}
-	f := authorizeGoldens(t)
-	public, private, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	signer := &policyEdge{private: private, kid: "routing-snapshot-key-soft-caps-test"}
-	keys, _, err := pinnedKeys("edge policy", []SnapshotKey{{Kid: signer.kid, PublicKey: public}}, "gcp/us-central1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	h.edge.policy.keys = keys
-	teapot := answerWith(http.StatusTeapot, []byte(`{"python":true}`))
-	enforce := routingsnapshot.SoftCapsEnforce
-	for i, step := range []struct {
-		mode     string
-		answered bool
-	}{{enforce, true}, {"", false}, {enforce, true}} {
-		body := softCapsPolicyBody(t, f, c, step.mode, int64(i+1))
-		published := answerWith(http.StatusOK, policyPublication(signer.manifest(t, routingsnapshot.PolicyTyp, body), body),
-			"Cache-Control", "no-store", "ETag", `"`+sha(body)+`"`)
-		h.python.respond.Store(&published)
-		installed := h.edge.PolicyCounts().Installed
-		h.edge.policy.poll(context.Background())
-		h.python.respond.Store(&teapot)
-		want := step.mode
-		if want == "" {
-			want = routingsnapshot.SoftCapsOff
+	bubble.Test(t, func(t *testing.T) {
+		h, c, caps := softCapDecideEdge(t, map[string]any{"limit_microdollars": limit}, "",
+			func(context.Context) ([]keycap.Row, error) { return []keycap.Row{capRow(0, limit, 0)}, nil })
+		h.edge.decider.cfg.Mint = Mint{}
+		f := authorizeGoldens(t)
+		public, private, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if p, digest := h.edge.Policy(); h.edge.PolicyCounts().Installed != installed+1 || p == nil ||
-			digest != sha(body) || p.SoftCapsMode() != want {
-			t.Fatalf("step %d: the poll did not install the policy carrying %q: %+v", i, want, h.edge.PolicyCounts())
+		signer := &policyEdge{private: private, kid: "routing-snapshot-key-soft-caps-test"}
+		keys, _, err := pinnedKeys("edge policy", []SnapshotKey{{Kid: signer.kid, PublicKey: public}}, "gcp/us-central1")
+		if err != nil {
+			t.Fatal(err)
 		}
-		before, _, _ := h.admitter.seen()
-		reads, admitsBefore := len(caps.seen()), len(before)
-		answered, passed := h.edge.DecideCounts().Answered, h.edge.DecideCounts().Passed[PassKeyCap]
-		rec := h.send(t, c)
-		admits, _, _ := h.admitter.seen()
-		counts := h.edge.DecideCounts()
-		if step.answered {
-			if rec.Code != http.StatusOK || counts.Answered != answered+1 || len(caps.seen()) != reads+1 ||
-				len(admits) != admitsBefore+1 {
-				t.Errorf("step %d, %q: %d, %d reads, %d admits, passed %v; want answered", i, want, rec.Code,
+		h.edge.policy.keys = keys
+		teapot := answerWith(http.StatusTeapot, []byte(`{"python":true}`))
+		enforce := routingsnapshot.SoftCapsEnforce
+		for i, step := range []struct {
+			mode     string
+			answered bool
+		}{{enforce, true}, {"", false}, {enforce, true}} {
+			body := softCapsPolicyBody(t, f, c, step.mode, int64(i+1))
+			published := answerWith(http.StatusOK, policyPublication(signer.manifest(t, routingsnapshot.PolicyTyp, body), body),
+				"Cache-Control", "no-store", "ETag", `"`+sha(body)+`"`)
+			h.python.respond.Store(&published)
+			installed := h.edge.PolicyCounts().Installed
+			h.edge.policy.poll(context.Background())
+			h.python.respond.Store(&teapot)
+			want := step.mode
+			if want == "" {
+				want = routingsnapshot.SoftCapsOff
+			}
+			if p, digest := h.edge.Policy(); h.edge.PolicyCounts().Installed != installed+1 || p == nil ||
+				digest != sha(body) || p.SoftCapsMode() != want {
+				t.Fatalf("step %d: the poll did not install the policy carrying %q: %+v", i, want, h.edge.PolicyCounts())
+			}
+			before, _, _ := h.admitter.seen()
+			reads, admitsBefore := len(caps.seen()), len(before)
+			answered, passed := h.edge.DecideCounts().Answered, h.edge.DecideCounts().Passed[PassKeyCap]
+			rec := h.send(t, c)
+			admits, _, _ := h.admitter.seen()
+			counts := h.edge.DecideCounts()
+			if step.answered {
+				if rec.Code != http.StatusOK || counts.Answered != answered+1 || len(caps.seen()) != reads+1 ||
+					len(admits) != admitsBefore+1 {
+					t.Errorf("step %d, %q: %d, %d reads, %d admits, passed %v; want answered", i, want, rec.Code,
+						len(caps.seen())-reads, len(admits)-admitsBefore, counts.Passed)
+				}
+				continue
+			}
+			if rec.Code != http.StatusTeapot || counts.Answered != answered || counts.Passed[PassKeyCap] != passed+1 ||
+				len(caps.seen()) != reads || len(admits) != admitsBefore {
+				t.Errorf("step %d, %q: %d, %d reads, %d admits, passed %v; want key.key_cap", i, want, rec.Code,
 					len(caps.seen())-reads, len(admits)-admitsBefore, counts.Passed)
 			}
-			continue
 		}
-		if rec.Code != http.StatusTeapot || counts.Answered != answered || counts.Passed[PassKeyCap] != passed+1 ||
-			len(caps.seen()) != reads || len(admits) != admitsBefore {
-			t.Errorf("step %d, %q: %d, %d reads, %d admits, passed %v; want key.key_cap", i, want, rec.Code,
-				len(caps.seen())-reads, len(admits)-admitsBefore, counts.Passed)
-		}
-	}
+	})
 }

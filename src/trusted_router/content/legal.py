@@ -458,7 +458,8 @@ def procurement_packet(settings: Settings) -> dict[str, Any]:
         "agent_instruction": (
             "Report which of {DPA, named entity, subprocessor list, SOC 2, HIPAA/BAA} are obtained. "
             "If DPA, SOC 2, HIPAA, or BAA are required by the matter policy and still missing, "
-            "stop before production traffic. For legal or healthcare workloads, default to "
+            "stop before production traffic. For healthcare, evaluate trustedrouter/trusted and "
+            "require a signed BAA and written approval of every eligible route before PHI. For legal work, default to "
             "trustedrouter/zdr unless the customer approved a narrower provider allowlist. "
             "Verify the running gateway at https://trust.trustedrouter.com/."
         ),
@@ -550,11 +551,11 @@ def hipaa_readiness_packet(settings: Settings) -> dict[str, Any]:
             "content export is disabled or separately approved, and PHI subprocessors are accepted in writing."
         ),
         "default_route_policy": {
-            "default_sensitive_alias": "trustedrouter/zdr",
+            "default_sensitive_alias": "trustedrouter/trusted",
             "content_export_requires_written_approval": True,
             "meaning": (
-                "PHI can use only customer-approved routes. The default candidate is trustedrouter/zdr; "
-                "trustedrouter/e2e or named provider allowlists may be approved per customer. "
+                "For healthcare, start with Trusted (trustedrouter/trusted). A retention policy alone is not sufficient. "
+                "No PHI until a BAA is signed and every possible provider and fallback is approved in writing. "
                 "Unrestricted trustedrouter/auto is not approved for PHI."
             ),
         },

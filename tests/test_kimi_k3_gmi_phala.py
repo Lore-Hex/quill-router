@@ -27,6 +27,7 @@ from trusted_router.pricing import (
     _provider_manifest_price_cost,
     _provider_manifest_price_scale,
 )
+from trusted_router.provider_contracts import PREPAID_PROVIDER_HOLD_REASONS
 
 KIMI_K3 = "moonshotai/kimi-k3"
 HY4_PREVIEW = "tencent/hy4-preview"
@@ -391,7 +392,8 @@ def test_phala_serves_its_kimi_k3_and_glm_52_pass_through_routes() -> None:
 def test_kimi_k3_public_catalog_reports_route_specific_phala_posture(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    # Phala's Kimi K3 route built from its pinned manifest row.
+    # Exercise the privacy contract with a healthy managed key.
+    monkeypatch.delitem(PREPAID_PROVIDER_HOLD_REASONS, "phala", raising=False)
     serve_manifest_rows(monkeypatch, tmp_path, "phala", [PHALA_KIMI_K3])
     response = client.get("/v1/models/moonshotai/kimi-k3/endpoints")
 

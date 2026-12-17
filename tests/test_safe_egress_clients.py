@@ -200,6 +200,9 @@ async def test_async_name_resolving_to_an_internal_address_is_refused(
         ["10.0.0.5"],
         ["169.254.169.254"],
         ["100.64.0.1"],
+        ["::ffff:100.64.0.1"],
+        ["168.63.129.16"],
+        ["::ffff:168.63.129.16"],
         ["::ffff:127.0.0.1"],
         ["0.0.0.0"],  # noqa: S104 - an address to refuse, not to bind.
     ),

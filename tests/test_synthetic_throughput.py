@@ -12,6 +12,7 @@ from trusted_router.catalog import MODEL_ENDPOINTS
 from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.config import Settings
 from trusted_router.money import token_cost_microdollars
+from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214, MAPLE_UNCENSORED_1214_MODEL_ID
 from trusted_router.storage_models import ProviderBenchmarkSample
 from trusted_router.synthetic import cli as cli_module
 from trusted_router.synthetic import throughput as throughput_module
@@ -147,6 +148,51 @@ def test_regular_sweep_interleaves_comparison_hosts_after_usage_and_breadth(
     assert inventory.index(("b", "popular")) >= 11
 
 
+def test_single_token_decision_is_uptime_only() -> None:
+    model = "nvidia/nemotron-3.5-decision"
+    assert model in rotation_candidates()["crusoe"]
+    assert model not in rotation_candidates(include_task_input=False)["crusoe"]
+    assert ("crusoe", model) not in throughput_candidates(limit=None)
+
+
+def test_deepseek_1214_replaces_1017_without_losing_comparison_hosts_to_catalog_growth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    old = "deepseek/deepseek-v4.1-flash-1017"
+    current = DEEPSEEK_FLASH_1214
+    variants = [
+        *(current + suffix for suffix in ("-fast", "-ultrafast", "-us", "-ultra", "-ultra-chat")),
+        MAPLE_UNCENSORED_1214_MODEL_ID,
+        "lyber/deepseek-v4.1-flash-1214-abliterated",
+    ]
+    pins = {(p, current) for p in ("wafer", "pearl", "engy", "sail-research")}
+    assert pins <= set(THROUGHPUT_ANCHOR_ROUTES)
+    assert current in throughput_module.THROUGHPUT_ALL_HOSTS_MODELS
+    reviewed = {current, *variants}
+    assert reviewed <= set(THROUGHPUT_COMPARISON_MODELS)
+    assert old not in THROUGHPUT_COMPARISON_MODELS
+    assert all(model != old for _, model in THROUGHPUT_ANCHOR_ROUTES)
+
+    # A full sweep of higher-ranked distinct models would push every extra
+    # host out of the fixed slots. Keep a used 1017 route but do not pin it.
+    filler = [f"a/{i:04}" for i in range(THROUGHPUT_SWEEP_LIMIT)]
+    pool = {p: [filler[0], old, current] for p in ("wafer", "engy", "featherless", "maple")}
+    pool["maple"].extend(filler[1:] + variants)
+    pool["lithosai"] = [filler[0], current, current + "-fast"]
+    monkeypatch.setattr(throughput_module, "_text_routes", lambda: pool)
+    monkeypatch.setattr(throughput_module, "_route_key", lambda _: lambda r: (r[1], r[0]))
+    monkeypatch.setattr(throughput_module, "_used_routes", lambda: {("wafer", old)})
+
+    inventory = throughput_candidates(limit=None)
+    eligible = {(p, m) for p, models in pool.items() for m in models}
+    assert len(inventory) == len(eligible) and set(inventory) == eligible
+    fixed = set(inventory[:throughput_module._fixed_slots(THROUGHPUT_SWEEP_LIMIT)])
+    assert {(p, m) for p, m in eligible if m in reviewed} <= fixed
+    assert {(p, m) for p, m in fixed if m == old} == {("wafer", old)}
+    # Overflow still visits new models before unprioritized repeat hosts.
+    assert inventory.index(("maple", filler[-1])) < inventory.index(("engy", old))
+
+
 def test_text_inventory_excludes_image_outputs_and_task_requests() -> None:
     from trusted_router.catalog import MODELS, offers_chat
 
@@ -156,7 +202,7 @@ def test_text_inventory_excludes_image_outputs_and_task_requests() -> None:
     standard = rotation_candidates(include_task_input=False)
     extras = {(p, m) for p, models in pool.items() for m in models if m not in standard.get(p, [])}
     assert extras <= {("featherless", m) for m in THROUGHPUT_COMPARISON_MODELS}
-    assert "deepseek/deepseek-v4.1-flash-1017" in THROUGHPUT_COMPARISON_MODELS
+    assert DEEPSEEK_FLASH_1214 in THROUGHPUT_COMPARISON_MODELS
     inventory = throughput_candidates(limit=None)
     assert set(inventory) == {
         (provider, model) for provider, models in pool.items() for model in models

@@ -11,8 +11,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
@@ -132,27 +134,30 @@ func (f *fake) attemptCount(address string) int {
 	return f.attempts[address]
 }
 
-// tick ticks a node's or a watcher's loop, and returns once the loop took
-// it: a loop takes a tick only once its step before has ended.
+// tick ticks a node's or a watcher's loop, which must be ready for it with
+// no time passing: a loop takes a tick only once its step before has ended.
 func tick(t *testing.T, ticks chan<- time.Time) {
 	t.Helper()
+	synctest.Wait()
 	select {
 	case ticks <- time.Now():
-	case <-time.After(time.Second):
+	default:
 		t.Fatal("the loop took no tick")
 	}
 }
 
-// eventually waits up to a second for cond.
-func eventually(t *testing.T, what string, cond func() bool) {
+// atOnce receives what c has once the bubble's goroutines are at rest, with
+// no time passing, so code that waits first, however briefly, fails.
+func atOnce[T any](t *testing.T, c <-chan T, otherwise string) T {
 	t.Helper()
-	deadline := time.Now().Add(time.Second)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatalf("%s did not happen within a second", what)
-		}
-		time.Sleep(time.Millisecond)
+	synctest.Wait()
+	select {
+	case v := <-c:
+		return v
+	default:
+		t.Fatal(otherwise)
 	}
+	panic("unreachable")
 }
 
 const ringFrame = "github.com/Lore-Hex/quill-router/fastpath/internal/ring."
@@ -185,25 +190,6 @@ func blockedIn(fn, reason string) bool {
 		}
 	}
 	return false
-}
-
-// waitUntilBlocked waits until a goroutine is seen blocked in fn for
-// reason, and fails if returned closes first. Its stack is the evidence
-// that the wait has begun, however late a notice that it ended would come.
-func waitUntilBlocked(t *testing.T, returned <-chan struct{}, fn, reason string) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for !blockedIn(fn, reason) {
-		select {
-		case <-returned:
-			t.Fatalf("%s returned, and it was never seen waiting (%s)", fn, reason)
-		default:
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("%s was not seen waiting (%s) within five seconds", fn, reason)
-		}
-		time.Sleep(time.Millisecond)
-	}
 }
 
 func owners(n int) []store.Member {
@@ -320,22 +306,29 @@ func TestShardsSpreadEvenly(t *testing.T) {
 }
 
 func TestANodeJoinsAndHeartbeats(t *testing.T) {
-	f := newFake()
-	ctx := context.Background()
-	n, err := Start(ctx, f, "a:1", []string{OwnerRole}, time.Millisecond)
-	if err != nil || n.Epoch() != 1 || n.State() != store.Serving {
-		t.Fatalf("the start: %+v %v", n, err)
-	}
-	eventually(t, "two heartbeats", func() bool { return f.beatCount("a:1") >= 2 })
-	n.Stop()
-	stopped := f.beatCount("a:1")
-	time.Sleep(10 * time.Millisecond)
-	if f.beatCount("a:1") != stopped {
-		t.Fatal("a stopped node heartbeats")
-	}
-	if _, err := Start(ctx, f, "a:1", nil, 0); err == nil {
-		t.Fatal("a node starts with no heartbeat interval")
-	}
+	bubble.Test(t, func(t *testing.T) {
+		f := newFake()
+		ctx := context.Background()
+		n, err := Start(ctx, f, "a:1", []string{OwnerRole}, time.Millisecond)
+		if err != nil || n.Epoch() != 1 || n.State() != store.Serving {
+			t.Fatalf("the start: %+v %v", n, err)
+		}
+		time.Sleep(2 * time.Millisecond)
+		synctest.Wait()
+		if got := f.beatCount("a:1"); got != 2 {
+			t.Fatalf("%d heartbeats after two intervals, want 2", got)
+		}
+		n.Stop()
+		stopped := f.beatCount("a:1")
+		time.Sleep(10 * time.Millisecond)
+		synctest.Wait()
+		if f.beatCount("a:1") != stopped {
+			t.Fatal("a stopped node heartbeats")
+		}
+		if _, err := Start(ctx, f, "a:1", nil, 0); err == nil {
+			t.Fatal("a node starts with no heartbeat interval")
+		}
+	})
 }
 
 // TestLeavingIsForGood: a leaving node keeps leaving; withdrawn and serving
@@ -375,115 +368,124 @@ func TestLeavingIsForGood(t *testing.T) {
 // process's heartbeat is refused, and it stops: its loop ends, and it writes
 // no heartbeat after.
 func TestANodeStartedElsewhereIsLost(t *testing.T) {
-	f := newFake()
-	ctx := context.Background()
-	ticks := make(chan time.Time)
-	old, err := start(ctx, f, "a:1", []string{OwnerRole}, time.Hour, ticks)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer old.Stop()
-	if epoch, _, err := f.Join(ctx, "a:1", []string{OwnerRole}); err != nil || epoch != 2 {
-		t.Fatalf("the restart: %d %v", epoch, err)
-	}
-	tick(t, ticks) // a heartbeat, which the row refuses
-	select {
-	case <-old.Lost():
-	case <-time.After(time.Second):
-		t.Fatal("the old process is not lost")
-	}
-	select {
-	case <-old.done:
-	case <-time.After(time.Second):
-		t.Fatal("a lost node's loop goes on")
-	}
-	attempts := f.attemptCount("a:1")
-	select {
-	case ticks <- time.Now():
-		t.Fatal("a lost node's loop took a tick")
-	case <-time.After(50 * time.Millisecond):
-	}
-	if err := old.SetState(ctx, store.Withdrawn); !errors.Is(err, ErrLost) {
-		t.Fatalf("a lost node's state change: %v", err)
-	}
-	if got := f.attemptCount("a:1"); got != attempts {
-		t.Fatalf("a lost node tried %d heartbeats more", got-attempts)
-	}
-	if f.row("a:1").Epoch != 2 || f.row("a:1").State != store.Serving {
-		t.Fatalf("the old process wrote the new one's row: %+v", f.row("a:1"))
-	}
+	bubble.Test(t, func(t *testing.T) {
+		f := newFake()
+		ctx := context.Background()
+		ticks := make(chan time.Time)
+		old, err := start(ctx, f, "a:1", []string{OwnerRole}, time.Hour, ticks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer old.Stop()
+		if epoch, _, err := f.Join(ctx, "a:1", []string{OwnerRole}); err != nil || epoch != 2 {
+			t.Fatalf("the restart: %d %v", epoch, err)
+		}
+		tick(t, ticks) // a heartbeat, which the row refuses
+		atOnce(t, old.Lost(), "the old process is not lost")
+		atOnce(t, old.done, "a lost node's loop goes on")
+		select {
+		case ticks <- time.Now():
+			t.Fatal("a lost node's loop took a tick")
+		case <-time.After(time.Minute): // nor is there a later try
+		}
+		if err := old.SetState(ctx, store.Withdrawn); !errors.Is(err, ErrLost) {
+			t.Fatalf("a lost node's state change: %v", err)
+		}
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if got := f.attemptCount("a:1"); got != 1 {
+			t.Fatalf("a lost node tried %d heartbeats, want the refused one alone", got)
+		}
+		if f.row("a:1").Epoch != 2 || f.row("a:1").State != store.Serving {
+			t.Fatalf("the old process wrote the new one's row: %+v", f.row("a:1"))
+		}
+	})
 }
 
 // TestAFailedHeartbeatIsTriedAgain: a heartbeat that fails is not a loss;
 // the next tick tries again, and lands once the store is back.
 func TestAFailedHeartbeatIsTriedAgain(t *testing.T) {
-	f := newFake()
-	ctx := context.Background()
-	ticks := make(chan time.Time)
-	n, err := start(ctx, f, "a:1", []string{OwnerRole}, time.Hour, ticks)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer n.Stop()
-	f.setFail(errors.New("unavailable"))
-	tick(t, ticks)
-	tick(t, ticks) // taken once the first, failed heartbeat ended
-	if f.attemptCount("a:1") < 1 || f.beatCount("a:1") != 0 {
-		t.Fatalf("%d heartbeats tried and %d landed while they fail", f.attemptCount("a:1"), f.beatCount("a:1"))
-	}
-	f.setFail(nil)
-	tick(t, ticks) // taken once the second, failed heartbeat ended
-	tick(t, ticks) // taken once the third ended, which lands
-	if f.beatCount("a:1") < 1 {
-		t.Fatal("no heartbeat landed after the failures")
-	}
-	select {
-	case <-n.Lost():
-		t.Fatal("failed heartbeats lost the node")
-	default:
-	}
+	bubble.Test(t, func(t *testing.T) {
+		f := newFake()
+		ctx := context.Background()
+		ticks := make(chan time.Time)
+		n, err := start(ctx, f, "a:1", []string{OwnerRole}, time.Hour, ticks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer n.Stop()
+		f.setFail(errors.New("unavailable"))
+		for tried := 1; tried <= 2; tried++ {
+			tick(t, ticks)
+			synctest.Wait()
+			if f.attemptCount("a:1") != tried || f.beatCount("a:1") != 0 {
+				t.Fatalf("%d heartbeats tried, want %d, and %d landed while they fail",
+					f.attemptCount("a:1"), tried, f.beatCount("a:1"))
+			}
+		}
+		f.setFail(nil)
+		tick(t, ticks)
+		synctest.Wait()
+		if f.beatCount("a:1") != 1 {
+			t.Fatalf("%d heartbeats landed after the failure, want 1", f.beatCount("a:1"))
+		}
+		tick(t, ticks) // and the loop goes on
+		synctest.Wait()
+		if f.beatCount("a:1") != 2 {
+			t.Fatalf("%d heartbeats landed in two ticks, want 2", f.beatCount("a:1"))
+		}
+		select {
+		case <-n.Lost():
+			t.Fatal("failed heartbeats lost the node")
+		default:
+		}
+	})
 }
 
 // TestAWatcherSeesAMemberGo: once a member's heartbeat is older than the
 // liveness window at a read, its shards go to the others.
 func TestAWatcherSeesAMemberGo(t *testing.T) {
-	f := newFake()
-	ctx := context.Background()
-	a, err := Start(ctx, f, "a:1", []string{OwnerRole}, time.Millisecond)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer a.Stop()
-	b, err := Start(ctx, f, "b:1", []string{OwnerRole}, time.Millisecond)
-	if err != nil {
-		t.Fatal(err)
-	}
-	w, err := Watch(ctx, f, time.Millisecond)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer w.Stop()
-	var bKey string
-	eventually(t, "both owners in view", func() bool {
-		v, _ := w.View()
-		return len(v.Owners()) == 2
-	})
-	v, _ := w.View()
-	for _, k := range keys(100) {
-		if m, _ := v.Owner(k); m.Address == "b:1" {
-			bKey = k
-			break
+	bubble.Test(t, func(t *testing.T) {
+		f := newFake()
+		ctx := context.Background()
+		a, err := Start(ctx, f, "a:1", []string{OwnerRole}, time.Millisecond)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	if bKey == "" {
-		t.Fatal("b owns none of 100 shards")
-	}
-	b.Stop()
-	f.advance(4 * time.Second)
-	eventually(t, "b's shard moving to a", func() bool {
+		defer a.Stop()
+		b, err := Start(ctx, f, "b:1", []string{OwnerRole}, time.Millisecond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err := Watch(ctx, f, time.Millisecond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Stop()
 		v, _ := w.View()
-		m, ok := v.Owner(bKey)
-		return ok && m.Address == "a:1"
+		if len(v.Owners()) != 2 {
+			t.Fatalf("both owners not in initial view: %+v", v.Owners())
+		}
+		var bKey string
+		for _, k := range keys(100) {
+			if m, _ := v.Owner(k); m.Address == "b:1" {
+				bKey = k
+				break
+			}
+		}
+		if bKey == "" {
+			t.Fatal("b owns none of 100 shards")
+		}
+		b.Stop()
+		f.advance(4 * time.Second)
+		// Two intervals: by the second, a has refreshed after the advance even
+		// if the watcher ran ahead of a on the first tick.
+		time.Sleep(2 * time.Millisecond)
+		synctest.Wait()
+		v, _ = w.View()
+		if m, ok := v.Owner(bKey); !ok || m.Address != "a:1" {
+			t.Fatalf("b's shard %s owner is %+v %v, want a:1", bKey, m, ok)
+		}
 	})
 }
 
@@ -532,17 +534,12 @@ func (g *gated) Members(ctx context.Context) ([]store.Member, time.Time, error) 
 	return members, at, err
 }
 
-// begun waits up to within for a read to begin, unless one has.
-func (g *gated) begun(t *testing.T, within time.Duration) {
+// begun requires that a read has begun, with no time passing.
+func (g *gated) begun(t *testing.T) {
 	t.Helper()
-	if g.waiting {
-		return
-	}
-	select {
-	case <-g.began:
+	if !g.waiting {
+		atOnce(t, g.began, "no read began")
 		g.waiting = true
-	case <-time.After(within):
-		t.Fatal("no read began")
 	}
 }
 
@@ -552,21 +549,18 @@ func (g *gated) begun(t *testing.T, within time.Duration) {
 // read made, or kept, and the next read is under way, held.
 func (g *gated) read(t *testing.T, ticks chan<- time.Time) error {
 	t.Helper()
-	g.begun(t, time.Second)
+	g.begun(t)
 	g.waiting = false
+	synctest.Wait()
 	select {
 	case g.next <- struct{}{}:
-	case <-time.After(time.Second):
+	default:
 		t.Fatal("the read under way ended unanswered")
 	}
-	var err error
-	select {
-	case err = <-g.finished:
-	case <-time.After(time.Second):
-		t.Fatal("the read did not end")
-	}
+	err := atOnce(t, g.finished, "the read did not end")
+	time.Sleep(time.Second) // Fake: each read begins at a time of its own.
 	tick(t, ticks)
-	g.begun(t, time.Second)
+	g.begun(t)
 	return err
 }
 
@@ -574,114 +568,176 @@ func (g *gated) read(t *testing.T, ticks chan<- time.Time) error {
 // time, exactly as the last successful read left them; and the view a
 // caller gets is its own copy.
 func TestAWatcherKeepsItsLastView(t *testing.T) {
-	f := newFake()
-	ctx := context.Background()
-	if _, _, err := f.Join(ctx, "a:1", []string{OwnerRole}); err != nil {
-		t.Fatal(err)
-	}
-	g := newGated(f)
-	ticks := make(chan time.Time)
-	watched := make(chan *Watcher, 1)
-	go func() {
-		w, err := watch(ctx, g, time.Hour, ticks)
+	bubble.Test(t, func(t *testing.T) {
+		f := newFake()
+		ctx := context.Background()
+		if _, _, err := f.Join(ctx, "a:1", []string{OwnerRole}); err != nil {
+			t.Fatal(err)
+		}
+		g := newGated(f)
+		ticks := make(chan time.Time)
+		watched := make(chan *Watcher, 1)
+		go func() {
+			w, err := watch(ctx, g, time.Hour, ticks)
+			if err != nil {
+				t.Error(err)
+			}
+			watched <- w
+		}()
+		if err := g.read(t, ticks); err != nil {
+			t.Fatal(err)
+		}
+		w := <-watched
+		defer w.Stop() // which ends the read under way
+		// The baseline: one more successful read, built apart from anything the
+		// watcher returned.
+		if err := g.read(t, ticks); err != nil {
+			t.Fatal(err)
+		}
+		members, readAt, err := f.Members(ctx)
 		if err != nil {
-			t.Error(err)
+			t.Fatal(err)
 		}
-		watched <- w
-	}()
-	if err := g.read(t, ticks); err != nil {
-		t.Fatal(err)
-	}
-	w := <-watched
-	defer w.Stop() // which ends the read under way
-	// The baseline: one more successful read, built apart from anything the
-	// watcher returned.
-	if err := g.read(t, ticks); err != nil {
-		t.Fatal(err)
-	}
-	members, readAt, err := f.Members(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := View{Members: members, ReadAt: readAt}
-	v, at := w.View()
-	if !reflect.DeepEqual(v, want) {
-		t.Fatalf("the view after a read: %+v, want %+v", v, want)
-	}
-	f.setFail(errors.New("unavailable"))
-	for range 3 {
-		if err := g.read(t, ticks); err == nil {
-			t.Fatal("a read succeeded while reads fail")
+		want := View{Members: members, ReadAt: readAt}
+		v, at := w.View()
+		if !reflect.DeepEqual(v, want) {
+			t.Fatalf("the view after a read: %+v, want %+v", v, want)
 		}
-		got, gotAt := w.View()
-		if !reflect.DeepEqual(got, want) || !gotAt.Equal(at) {
-			t.Fatalf("a failed read changed the view: %+v at %v, then %+v at %v", want, at, got, gotAt)
+		f.setFail(errors.New("unavailable"))
+		for range 3 {
+			if err := g.read(t, ticks); err == nil {
+				t.Fatal("a read succeeded while reads fail")
+			}
+			got, gotAt := w.View()
+			if !reflect.DeepEqual(got, want) || !gotAt.Equal(at) {
+				t.Fatalf("a failed read changed the view: %+v at %v, then %+v at %v", want, at, got, gotAt)
+			}
 		}
-	}
-	v.Members[0].Roles[0], v.Members[0].Live = "frontdoor", false
-	if again, _ := w.View(); !reflect.DeepEqual(again, want) {
-		t.Fatalf("a caller's change reached the watcher's view: %+v", again)
-	}
-	// Reads still fail, so a new watch has no first read.
-	if _, err := Watch(ctx, f, time.Millisecond); err == nil {
-		t.Fatal("a watch starts with no first read")
-	}
+		v.Members[0].Roles[0], v.Members[0].Live = "frontdoor", false
+		if again, _ := w.View(); !reflect.DeepEqual(again, want) {
+			t.Fatalf("a caller's change reached the watcher's view: %+v", again)
+		}
+		// Reads still fail, so a new watch has no first read.
+		if _, err := Watch(ctx, f, time.Millisecond); err == nil {
+			t.Fatal("a watch starts with no first read")
+		}
+	})
 }
 
 // TestStopCancelsAReadUnderWay: Stop ends a read the store has not answered,
-// well before the read's own deadline, an interval.
+// well before the read's own deadline, an interval, and returns with it,
+// whether that is at once or an hour later.
 func TestStopCancelsAReadUnderWay(t *testing.T) {
-	f := newFake()
-	ctx := context.Background()
-	g := newGated(f)
-	ticks := make(chan time.Time)
-	watched := make(chan *Watcher, 1)
-	go func() {
-		w, err := watch(ctx, g, time.Hour, ticks)
-		if err != nil {
-			t.Error(err)
+	t.Run("at once", func(t *testing.T) { stopCancelsAReadUnderWay(t, time.Hour, 0) })
+	t.Run("an hour later", func(t *testing.T) { stopCancelsAReadUnderWay(t, time.Second, time.Hour) })
+}
+
+func stopCancelsAReadUnderWay(t *testing.T, interval, held time.Duration) {
+	bubble.Test(t, func(t *testing.T) {
+		f := newFake()
+		ctx := context.Background()
+		g := newGated(f)
+		ticks := make(chan time.Time)
+		watched := make(chan *Watcher, 1)
+		go func() {
+			w, err := watch(ctx, g, interval, ticks)
+			if err != nil {
+				t.Error(err)
+			}
+			watched <- w
+		}()
+		// The first read, and then the next, under way and held; once
+		// cancelled, it is held until the test releases it.
+		if err := g.read(t, ticks); err != nil {
+			t.Fatal(err)
 		}
-		watched <- w
-	}()
-	// The first read, and then the next, under way and held; once
-	// cancelled, it is held until the test releases it.
-	if err := g.read(t, ticks); err != nil {
-		t.Fatal(err)
-	}
-	g.cancelled, g.release, g.returned = make(chan struct{}), make(chan struct{}), make(chan struct{})
-	w := <-watched
-	stopped := make(chan struct{})
-	go func() {
-		w.Stop()
-		close(stopped)
-	}()
-	select {
-	case <-g.cancelled:
-	case <-time.After(time.Second):
-		t.Fatal("Stop did not cancel the read under way")
-	}
-	// The read is held until Stop is seen waiting for the loop that made
-	// it, at its receive from done.
-	waitUntilBlocked(t, stopped, "(*Watcher).Stop", "chan receive")
-	close(g.release)
-	select {
-	case <-stopped:
-	case <-time.After(time.Second):
-		t.Fatal("Stop did not return once the read did")
-	}
-	select {
-	case <-g.returned:
-	default:
-		t.Fatal("Stop returned before the read under way did")
-	}
-	select {
-	case err := <-g.finished:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("the read under way ended with %v", err)
+		g.cancelled, g.release, g.returned = make(chan struct{}), make(chan struct{}), make(chan struct{})
+		w := <-watched
+		stopped := make(chan struct{})
+		go func() {
+			w.Stop()
+			close(stopped)
+		}()
+		atOnce(t, g.cancelled, "Stop did not cancel the read under way at once")
+		// However long the read is held, Stop waits for it.
+		time.Sleep(held)
+		synctest.Wait()
+		select {
+		case <-stopped:
+			t.Fatal("Stop returned before the read under way did")
+		default:
 		}
-	default:
-		t.Fatal("the read under way did not end")
+		close(g.release)
+		atOnce(t, stopped, "Stop did not return once the read did")
+		select {
+		case <-g.returned:
+		default:
+			t.Fatal("Stop returned before the read under way did")
+		}
+		select {
+		case err := <-g.finished:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("the read under way ended with %v", err)
+			}
+		default:
+			t.Fatal("the read under way did not end")
+		}
+	})
+}
+
+// TestALoopsCallEndsAtAnInterval: a heartbeat, and a read of the members,
+// that the store never answers ends at an interval, and the next tick tries
+// again.
+func TestALoopsCallEndsAtAnInterval(t *testing.T) {
+	const interval = 10 * time.Millisecond
+	// second ticks the loop into the call, and again once it is ready, which
+	// must be at the interval and no sooner, and make the call again. calls
+	// counts the calls begun.
+	second := func(t *testing.T, ticks chan<- time.Time, calls func() int) {
+		t.Helper()
+		before := calls()
+		tick(t, ticks)
+		time.Sleep(interval - 1)
+		synctest.Wait()
+		select {
+		case ticks <- time.Now():
+			t.Fatal("the loop's call ended before an interval")
+		default:
+		}
+		time.Sleep(1)
+		tick(t, ticks)
+		synctest.Wait()
+		if n := calls() - before; n != 2 {
+			t.Fatalf("%d calls began on two ticks", n)
+		}
 	}
+	t.Run("heartbeat", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			b, ticks := &blocking{fake: newFake()}, make(chan time.Time)
+			n, err := start(context.Background(), b, "a:1", []string{OwnerRole}, interval, ticks)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer n.Stop()
+			b.mu.Lock()
+			b.block, b.entered = make(chan struct{}), make(chan struct{}, 10)
+			b.mu.Unlock()
+			second(t, ticks, func() int { return len(b.entered) })
+		})
+	})
+	t.Run("read", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			g, ticks := newGated(newFake()), make(chan time.Time)
+			g.next = make(chan struct{}, 1)
+			g.next <- struct{}{} // the first read is answered, no other
+			w, err := watch(context.Background(), g, interval, ticks)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer w.Stop()
+			second(t, ticks, func() int { return len(g.began) })
+		})
+	})
 }
 
 // slowMembers is the fake whose reads take a while, counted.
@@ -717,47 +773,59 @@ func (s *slowMembers) count() int {
 
 // TestAViewsTimeCountsItsRead and the watcher reads nothing after Stop.
 func TestAViewsTimeCountsItsReadAndNoReadFollowsStop(t *testing.T) {
-	sm := &slowMembers{fake: newFake(), took: 30 * time.Millisecond}
-	ctx := context.Background()
-	began := time.Now()
-	w, err := Watch(ctx, sm, 10*time.Millisecond)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sm.mu.Lock()
-	entered := sm.entered
-	sm.mu.Unlock()
-	if _, at := w.View(); at.Before(began) || at.After(entered) {
-		t.Fatalf("a read that reached the store %v after Watch began, and took 30 ms, is dated %v after",
-			entered.Sub(began), at.Sub(began))
-	}
-	time.Sleep(50 * time.Millisecond)
-	w.Stop()
-	stopped := sm.count()
-	time.Sleep(60 * time.Millisecond)
-	if sm.count() != stopped {
-		t.Fatalf("%d reads after Stop", sm.count()-stopped)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		sm := &slowMembers{fake: newFake(), took: 30 * time.Millisecond}
+		ctx := context.Background()
+		began := time.Now()
+		w, err := Watch(ctx, sm, 10*time.Millisecond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := time.Since(began); got != sm.took {
+			t.Fatalf("Watch took %v, want %v", got, sm.took)
+		}
+		sm.mu.Lock()
+		entered := sm.entered
+		sm.mu.Unlock()
+		if _, at := w.View(); !at.Equal(began) || !entered.Equal(began) {
+			t.Fatalf("a read that reached the store %v after Watch began, and took %v, is dated %v after",
+				entered.Sub(began), sm.took, at.Sub(began))
+		}
+		time.Sleep(50 * time.Millisecond)
+		w.Stop()
+		stopped := sm.count()
+		time.Sleep(60 * time.Millisecond)
+		synctest.Wait()
+		if sm.count() != stopped {
+			t.Fatalf("%d reads after Stop", sm.count()-stopped)
+		}
+	})
 }
 
 // TestNoStateIsMeantThatIsNone: a state the store does not know is refused
 // before the node means it, so its heartbeats go on.
 func TestNoStateIsMeantThatIsNone(t *testing.T) {
-	f := newFake()
-	ctx := context.Background()
-	n, err := Start(ctx, f, "a:1", []string{OwnerRole}, time.Millisecond)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer n.Stop()
-	if err := n.SetState(ctx, "gone"); err == nil {
-		t.Fatal("a node means a state there is not")
-	}
-	before := f.beatCount("a:1")
-	eventually(t, "heartbeats after the refusal", func() bool { return f.beatCount("a:1") > before+2 })
-	if f.row("a:1").State != store.Serving {
-		t.Fatalf("the row says %s", f.row("a:1").State)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		f := newFake()
+		ctx := context.Background()
+		n, err := Start(ctx, f, "a:1", []string{OwnerRole}, time.Millisecond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer n.Stop()
+		if err := n.SetState(ctx, "gone"); err == nil {
+			t.Fatal("a node means a state there is not")
+		}
+		before := f.beatCount("a:1")
+		time.Sleep(3 * time.Millisecond)
+		synctest.Wait()
+		if got := f.beatCount("a:1") - before; got != 3 {
+			t.Fatalf("%d heartbeats after the refusal, want 3", got)
+		}
+		if f.row("a:1").State != store.Serving {
+			t.Fatalf("the row says %s", f.row("a:1").State)
+		}
+	})
 }
 
 // blocking is the fake whose heartbeats block until released, or fail
@@ -807,128 +875,148 @@ func (b *blocking) Heartbeat(ctx context.Context, address string, epoch int64, s
 // answered with an error is not followed by a serving one, which the row
 // would refuse, losing the node; the node keeps saying it is leaving.
 func TestALeaveThatTimedOutStaysMeant(t *testing.T) {
-	b := &blocking{fake: newFake()}
-	ctx := context.Background()
-	slow, err := Start(ctx, b, "b:1", []string{OwnerRole}, time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer slow.Stop()
-	b.mu.Lock()
-	b.landErr = context.DeadlineExceeded
-	b.mu.Unlock()
-	if err := slow.SetState(ctx, store.Leaving); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("the leave: %v", err)
-	}
-	b.mu.Lock()
-	b.landErr = nil
-	b.mu.Unlock()
-	// Before any heartbeat confirms the leave, serving or withdrawing again
-	// is refused by the node itself, and loses nothing.
-	for _, state := range []string{store.Serving, store.Withdrawn} {
-		if err := slow.SetState(ctx, state); err == nil || errors.Is(err, ErrLost) {
-			t.Fatalf("%s right after a leave that timed out: %v", state, err)
+	bubble.Test(t, func(t *testing.T) {
+		b := &blocking{fake: newFake()}
+		ctx := context.Background()
+		slow, err := Start(ctx, b, "b:1", []string{OwnerRole}, time.Hour)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	select {
-	case <-slow.Lost():
-		t.Fatal("the unconfirmed leave lost the node")
-	default:
-	}
-	n, err := Start(ctx, b, "a:1", []string{OwnerRole}, time.Millisecond)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer n.Stop()
-	b.mu.Lock()
-	b.landErr = context.DeadlineExceeded
-	b.mu.Unlock()
-	if err := n.SetState(ctx, store.Leaving); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("the leave: %v", err)
-	}
-	b.mu.Lock()
-	b.landErr = nil
-	b.mu.Unlock()
-	before := b.beatCount("a:1")
-	eventually(t, "heartbeats after the leave", func() bool { return b.beatCount("a:1") > before+2 })
-	select {
-	case <-n.Lost():
-		t.Fatal("a leave that timed out lost the node")
-	default:
-	}
-	if b.row("a:1").State != store.Leaving || n.State() != store.Leaving {
-		t.Fatalf("the row says %s and the node %s", b.row("a:1").State, n.State())
-	}
-	if err := n.SetState(ctx, store.Serving); err == nil {
-		t.Fatal("a node that meant to leave serves again")
-	}
+		defer slow.Stop()
+		b.mu.Lock()
+		b.landErr = context.DeadlineExceeded
+		b.mu.Unlock()
+		if err := slow.SetState(ctx, store.Leaving); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("the leave: %v", err)
+		}
+		b.mu.Lock()
+		b.landErr = nil
+		b.mu.Unlock()
+		// Before any heartbeat confirms the leave, serving or withdrawing again
+		// is refused by the node itself, and loses nothing.
+		for _, state := range []string{store.Serving, store.Withdrawn} {
+			if err := slow.SetState(ctx, state); err == nil || errors.Is(err, ErrLost) {
+				t.Fatalf("%s right after a leave that timed out: %v", state, err)
+			}
+		}
+		select {
+		case <-slow.Lost():
+			t.Fatal("the unconfirmed leave lost the node")
+		default:
+		}
+		n, err := Start(ctx, b, "a:1", []string{OwnerRole}, time.Millisecond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer n.Stop()
+		b.mu.Lock()
+		b.landErr = context.DeadlineExceeded
+		b.mu.Unlock()
+		if err := n.SetState(ctx, store.Leaving); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("the leave: %v", err)
+		}
+		b.mu.Lock()
+		b.landErr = nil
+		b.mu.Unlock()
+		before := b.beatCount("a:1")
+		time.Sleep(3 * time.Millisecond)
+		synctest.Wait()
+		if got := b.beatCount("a:1") - before; got != 3 {
+			t.Fatalf("%d heartbeats after the leave, want 3", got)
+		}
+		select {
+		case <-n.Lost():
+			t.Fatal("a leave that timed out lost the node")
+		default:
+		}
+		if b.row("a:1").State != store.Leaving || n.State() != store.Leaving {
+			t.Fatalf("the row says %s and the node %s", b.row("a:1").State, n.State())
+		}
+		if err := n.SetState(ctx, store.Serving); err == nil {
+			t.Fatal("a node that meant to leave serves again")
+		}
+	})
 }
 
 // TestStopEndsAWriteUnderWay: a state change stuck in its write does not
 // hold Stop, and once Stop has begun the node writes nothing more.
 func TestStopEndsAWriteUnderWay(t *testing.T) {
-	b := &blocking{fake: newFake()}
-	ctx := context.Background()
-	ticks := make(chan time.Time)
-	n, err := start(ctx, b, "a:1", []string{OwnerRole}, time.Hour, ticks)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The loop runs: it took a tick, and its heartbeat reached the store.
-	tick(t, ticks)
-	eventually(t, "the loop's heartbeat", func() bool { return b.attemptCount("a:1") == 1 })
-	b.mu.Lock()
-	b.block, b.entered = make(chan struct{}), make(chan struct{}, 1)
-	b.cancelled, b.release, b.returned = make(chan struct{}), make(chan struct{}), make(chan struct{})
-	b.mu.Unlock()
-	result := make(chan error, 1)
-	go func() { result <- n.SetState(context.Background(), store.Withdrawn) }()
-	select {
-	case <-b.entered:
-	case <-time.After(time.Second):
-		t.Fatal("the write did not begin")
-	}
-	stopped := make(chan struct{})
-	go func() {
-		n.Stop()
-		close(stopped)
-	}()
-	select {
-	case <-b.cancelled:
-	case <-time.After(time.Second):
-		t.Fatal("Stop did not cancel the write under way")
-	}
-	// The write is held until Stop is seen waiting for the state change
-	// that made it, at the node's lock.
-	waitUntilBlocked(t, stopped, "(*Node).Stop", "sync.Mutex.Lock")
-	close(b.release)
-	select {
-	case <-stopped:
-	case <-time.After(time.Second):
-		t.Fatal("Stop did not return once the write did")
-	}
-	select {
-	case <-b.returned:
-	default:
-		t.Fatal("Stop returned before the write under way did")
-	}
-	if err := <-result; !errors.Is(err, context.Canceled) {
-		t.Fatalf("the stuck write ended with %v", err)
-	}
-	b.mu.Lock()
-	b.block, b.cancelled = nil, nil
-	b.mu.Unlock()
-	beats := b.beatCount("a:1")
-	if err := n.SetState(ctx, store.Serving); !errors.Is(err, ErrStopped) {
-		t.Fatalf("a stopped node's state change: %v", err)
-	}
-	time.Sleep(5 * time.Millisecond)
-	if b.beatCount("a:1") != beats {
-		t.Fatal("a stopped node wrote a heartbeat")
-	}
-	if _, err := Start(ctx, b, "", []string{OwnerRole}, time.Second); err == nil {
-		t.Fatal("a node starts with no address")
-	}
+	bubble.Test(t, func(t *testing.T) {
+		b := &blocking{fake: newFake()}
+		ctx := context.Background()
+		ticks := make(chan time.Time)
+		n, err := start(ctx, b, "a:1", []string{OwnerRole}, time.Hour, ticks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The loop runs: it took a tick, and its heartbeat reached the store.
+		tick(t, ticks)
+		synctest.Wait()
+		if got := b.attemptCount("a:1"); got != 1 {
+			t.Fatalf("the loop tried %d heartbeats, want 1", got)
+		}
+		b.mu.Lock()
+		b.block, b.entered = make(chan struct{}), make(chan struct{}, 1)
+		b.cancelled, b.release, b.returned = make(chan struct{}), make(chan struct{}), make(chan struct{})
+		b.mu.Unlock()
+		// A test that fails lets the write go, so Stop can end.
+		letGo := sync.OnceFunc(func() { close(b.release) })
+		t.Cleanup(letGo)
+		result := make(chan error, 1)
+		go func() { result <- n.SetState(context.Background(), store.Withdrawn) }()
+		atOnce(t, b.entered, "the write did not begin")
+		stopped := make(chan struct{})
+		began := time.Now()
+		go func() {
+			n.Stop()
+			close(stopped)
+		}()
+		// Stop cancels the write first, then waits at the node's lock, so from
+		// here the clock stands still until the write is let go: a Stop that
+		// waits before it cancels never gets there, or gets there late.
+		<-b.cancelled
+		<-n.done
+		if took := time.Since(began); took != 0 {
+			t.Fatalf("Stop cancelled the write and ended the loop after %v, want at once", took)
+		}
+		// The write is held until Stop is seen waiting for the state change
+		// that made it, at the node's lock.
+		for !blockedIn("(*Node).Stop", "sync.Mutex.Lock") {
+			select {
+			case <-stopped:
+				t.Fatal("(*Node).Stop returned, and it was never seen waiting (sync.Mutex.Lock)")
+			default:
+			}
+			runtime.Gosched()
+		}
+		letGo()
+		atOnce(t, stopped, "Stop did not return once the write did")
+		select {
+		case <-b.returned:
+		default:
+			t.Fatal("Stop returned before the write under way did")
+		}
+		if err := <-result; !errors.Is(err, context.Canceled) {
+			t.Fatalf("the stuck write ended with %v", err)
+		}
+		b.mu.Lock()
+		b.block, b.cancelled = nil, nil
+		b.mu.Unlock()
+		if err := n.SetState(ctx, store.Serving); !errors.Is(err, ErrStopped) {
+			t.Fatalf("a stopped node's state change: %v", err)
+		}
+		select {
+		case ticks <- time.Now():
+			t.Fatal("a stopped node's loop took a tick")
+		case <-time.After(time.Minute): // nor is there a later try
+		}
+		if got := b.attemptCount("a:1"); got != 1 {
+			t.Fatalf("a stopped node tried %d heartbeats, want the one before it stopped alone", got)
+		}
+		if _, err := Start(ctx, b, "", []string{OwnerRole}, time.Second); err == nil {
+			t.Fatal("a node starts with no address")
+		}
+	})
 }
 
 // TestTheFakeRefusesCancelledCalls: as the store's calls end with their

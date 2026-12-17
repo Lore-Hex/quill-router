@@ -35,8 +35,9 @@ type fakeSpanner struct {
 	afterCancel   time.Duration
 	drainReturned chan struct{}
 	drainBegun    chan struct{}
-	// drainHold, when set, holds a cancelled draining write until closed.
-	drainHold chan struct{}
+	// drainHold, when set, holds a cancelled draining write until closed;
+	// drainCancelled, when set, is closed as that write's context ends.
+	drainHold, drainCancelled chan struct{}
 	// grants are the grants asked for; refuseGrants refuses them, grantGate
 	// holds them until closed, through a cancellation when deaf; lostGrants
 	// grants that many and loses their answers.
@@ -210,6 +211,7 @@ func (f *fakeSpanner) ShortfallWrite(ctx context.Context, owner store.Owner, ref
 func (f *fakeSpanner) OwnerMarkDraining(ctx context.Context, owner store.Owner, ref store.LeaseRef) (bool, time.Time, error) {
 	f.mu.Lock()
 	gate, afterCancel, returned, hold, begun := f.drainGate, f.afterCancel, f.drainReturned, f.drainHold, f.drainBegun
+	cancelled := f.drainCancelled
 	f.mu.Unlock()
 	if gate != nil {
 		if begun != nil {
@@ -221,6 +223,9 @@ func (f *fakeSpanner) OwnerMarkDraining(ctx context.Context, owner store.Owner, 
 		select {
 		case <-gate:
 		case <-ctx.Done():
+			if cancelled != nil {
+				close(cancelled)
+			}
 			if hold != nil {
 				<-hold
 			}

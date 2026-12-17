@@ -262,7 +262,7 @@ func censusSeek(ctx context.Context, txn rowReader, leaseID string, cutoff time.
 
 func (s *Store) checkCensusLease(ctx context.Context, ref LeaseRef, cutoff time.Time,
 	txnTimeout time.Duration) (skipped, wouldRaise, found bool, err error) {
-	txCtx, cancel := context.WithTimeout(ctx, txnTimeout)
+	txCtx, cancel := withTimeout(ctx, txnTimeout)
 	defer cancel()
 	ro := s.client.ReadOnlyTransaction()
 	defer ro.Close()
@@ -291,7 +291,7 @@ func (s *Store) checkCensusLease(ctx context.Context, ref LeaseRef, cutoff time.
 
 func (s *Store) applyCensusLease(ctx context.Context, ref LeaseRef, cutoff time.Time,
 	txnTimeout time.Duration) (skipped, raised, found bool, err error) {
-	txCtx, cancel := context.WithTimeout(ctx, txnTimeout)
+	txCtx, cancel := withTimeout(ctx, txnTimeout)
 	defer cancel()
 	_, err = s.client.ReadWriteTransactionWithOptions(txCtx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 		skipped, raised, found = false, false, false

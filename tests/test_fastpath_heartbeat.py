@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import inspect
 import json
 import threading
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -49,20 +51,30 @@ DEADLINE = "2026-09-02T00:00:30.123456789Z"
 DEADLINE_MS = 1788307230123
 
 
+HANG_GUARD_SECONDS = 120.0
+# A fake clock's first reading, between two tenths of a second: a start rounded
+# to a whole second or to a tenth shows in what is left of a budget.
+STARTED = 100.53125
+
+
 class _Door:
     """A fake front door: an answer per call, in order, and every request's
     path and body bytes."""
 
-    def __init__(self, *answers: dict[str, Any], delay: float = 0.0) -> None:
+    def __init__(
+        self,
+        *answers: dict[str, Any],
+        on_call: Callable[[int, httpx.Request], None] | None = None,
+    ) -> None:
         self.answers = list(answers)
-        self.delay = delay
+        self.on_call = on_call
         self.seen: list[tuple[str, bytes]] = []
 
     def transport(self) -> httpx.MockTransport:
         def handle(request: httpx.Request) -> httpx.Response:
             self.seen.append((request.url.path, request.content))
-            if self.delay:
-                time.sleep(self.delay)
+            if self.on_call is not None:
+                self.on_call(len(self.seen), request)
             answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
             return httpx.Response(200, json=answer)
 
@@ -72,8 +84,94 @@ class _Door:
         return [json.loads(raw) for _path, raw in self.seen]
 
 
-def _client(door: _Door, *, timeout: float = 5.0) -> fd.FrontDoorClient:
-    return fd.FrontDoorClient(lambda _budget: (DOOR,), timeout_seconds=timeout, transport=door.transport())
+def _client(
+    door: _Door,
+    *,
+    timeout: float = HANG_GUARD_SECONDS,
+    clock: Callable[[], float] | None = None,
+    sleep: Callable[[float], None] | None = None,
+) -> fd.FrontDoorClient:
+    if clock is None:
+        now = [STARTED]
+
+        def clock() -> float:
+            return now[0]
+
+        if sleep is None:
+            def sleep(seconds: float) -> None:
+                now[0] += seconds
+
+    elif sleep is None:
+        sleep = time.sleep
+    return fd.FrontDoorClient(
+        lambda _budget: (DOOR,), timeout_seconds=timeout,
+        clock=clock, transport=door.transport(), sleep=sleep,
+    )
+
+
+def test_a_client_told_no_clock_counts_elapsed_time() -> None:
+    """The clocks of the tests below are theirs. Its own goes on while a call
+    waits for an answer, which a clock of the process's work would not."""
+    defaults = inspect.signature(fd.FrontDoorClient).parameters
+    assert defaults["clock"].default is time.monotonic
+    assert defaults["sleep"].default is time.sleep
+
+
+def _sleeps_take(monkeypatch: pytest.MonkeyPatch, advance: Callable[[float], None]) -> None:
+    """A direct time.sleep of the request's own thread, or of a call's worker,
+    moves the fake clock. So does a wait of the request's thread with a limit,
+    but for those on the front door's own events."""
+    request, real, wait = threading.current_thread(), time.sleep, threading.Condition.wait
+
+    def sleep(seconds: float) -> None:
+        thread = threading.current_thread()
+        (advance if thread is request or thread.name == "fastpath-front-door" else real)(seconds)
+
+    def limited_wait(condition: threading.Condition, timeout: float | None = None) -> bool:
+        if threading.current_thread() is request and timeout not in (None, HANG_GUARD_SECONDS):
+            advance(timeout or 0)
+            timeout = 0
+        return wait(condition, timeout)
+
+    monkeypatch.setattr(time, "sleep", sleep)
+    monkeypatch.setattr(threading.Condition, "wait", limited_wait)
+
+
+class _Threading(SimpleNamespace):
+    """The threading module, but for what the test gives."""
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(threading, name)
+
+
+def _patch_events(
+    monkeypatch: pytest.MonkeyPatch,
+    on_wait: Callable[[threading.Event, float | None], bool] | None = None,
+    joins: list[float | None] | None = None,
+) -> list[threading.Event]:
+    """Intercept FrontDoorClient._call's done event, and any wait for its
+    worker to end, without touching stdlib threading."""
+    events: list[threading.Event] = []
+
+    class _Worker(threading.Thread):
+        def join(self, timeout: float | None = None) -> None:
+            if joins is not None:
+                joins.append(timeout)
+            super().join(timeout)
+
+    class _ControlledEvent(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            if on_wait is not None:
+                return on_wait(self, timeout)
+            return threading.Event.wait(self, HANG_GUARD_SECONDS)
+
+    def make_event() -> threading.Event:
+        event = _ControlledEvent()
+        events.append(event)
+        return event
+
+    monkeypatch.setattr(fd, "threading", _Threading(Event=make_event, Thread=_Worker))
+    return events
 
 
 def _authorization(*, leased: bool, boot_kid: str) -> GatewayAuthorization:
@@ -310,20 +408,38 @@ def test_a_front_door_that_always_answers_retry_is_503_after_one_resend_within_t
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The negative control: every send answered retry, as an owner wait
-    would (0.3 s each): two sends, never a third, then today's 503."""
+    would (0.3 s each on the fake clock): two sends, never a third, then 503."""
     _db, private, boot = _store(leased=True)
-    door = _Door(RETRY, delay=0.3)
-    _use(monkeypatch, _client(door, timeout=1.5))
-    began = time.monotonic()
+    clock = [STARTED]
+    waits: list[float | None] = []
+    waiting = threading.Semaphore(0)
+
+    def advance(seconds: float) -> None:
+        clock[0] += seconds
+
+    def wait(event: threading.Event, timeout: float | None) -> bool:
+        waits.append(timeout)
+        waiting.release()
+        return threading.Event.wait(event, HANG_GUARD_SECONDS)
+
+    def on_call(_index: int, _req: httpx.Request) -> None:
+        # The answer takes its time once the request waits for it.
+        assert waiting.acquire(timeout=HANG_GUARD_SECONDS)
+        advance(0.3)
+
+    _patch_events(monkeypatch, wait)
+    _sleeps_take(monkeypatch, advance)
+    door = _Door(RETRY, on_call=on_call)
+    _use(monkeypatch, _client(door, timeout=1.5, clock=lambda: clock[0], sleep=advance))
     with pytest.raises(HTTPException) as raised:
         _beat(private, boot, _raw())
-    elapsed = time.monotonic() - began
     assert raised.value.status_code == 503 and raised.value.headers == {"Retry-After": "1"}
     assert raised.value.detail["error"]["message"] == "Stage D heartbeat owner unavailable; retry"
     # forward() logged why; the enclave retries. Not a Sentry error (QUILL-ROUTER-EE).
     assert isinstance(raised.value, ExpectedHTTPException)
     assert len(door.seen) == 2 and door.seen[0] == door.seen[1]
-    assert elapsed < 1.5
+    assert clock[0] - STARTED == pytest.approx(0.6)
+    assert waits == [pytest.approx(1.5), pytest.approx(1.2)]
 
 
 TRACE = "97947552453ac21dc57168fd64afffe7"
@@ -374,6 +490,7 @@ def test_a_retry_with_no_resend_writes_no_mark(
     it so) answers 503 after one `retry`: not the owner's proven state, so
     it stays unmarked and the gate counts it."""
     _db, private, boot = _store(leased=True)
+    _patch_events(monkeypatch)
     door = _Door(RETRY)
     _use(monkeypatch, _client(door, timeout=0.3))
     with caplog.at_level("INFO", logger="trusted_router.routes.internal.gateway"), pytest.raises(
@@ -407,10 +524,27 @@ def test_a_503_the_revision_may_cause_itself_writes_no_mark(
     answer may be the candidate revision's own doing, so its 503 stays
     unmarked and the gate counts it."""
     _db, private, boot = _store(leased=True)
+    release: threading.Event | None = None
+    events: list[threading.Event] = []
     if case == "no_client":
         _use(monkeypatch, None)
     elif case == "unanswered":
-        _use(monkeypatch, _client(_Door(ACCEPT, delay=0.5), timeout=0.05))
+        entered, release = threading.Event(), threading.Event()
+        gate = release
+
+        def block(_n: int, _req: httpx.Request) -> None:
+            entered.set()
+            assert gate.wait(HANG_GUARD_SECONDS)
+
+        def expire(event: threading.Event, timeout: float | None) -> bool:
+            assert entered.wait(HANG_GUARD_SECONDS)
+            if timeout is not None and timeout < 0.5:
+                return False
+            gate.set()
+            return threading.Event.wait(event, HANG_GUARD_SECONDS)
+
+        events = _patch_events(monkeypatch, expire)
+        _use(monkeypatch, _client(_Door(ACCEPT, on_call=block), timeout=0.05))
     elif case == "basis_failed":
         _use(monkeypatch, _client(_Door(ACCEPT)))
 
@@ -422,15 +556,26 @@ def test_a_503_the_revision_may_cause_itself_writes_no_mark(
         _use(monkeypatch, _client(_Door({"Status": "busy"})))
     else:
         _use(monkeypatch, _client(_Door({"Status": "accepted", "Deadline": "not a time"})))
-    with caplog.at_level("INFO", logger="trusted_router.routes.internal.gateway"), pytest.raises(
-        HTTPException
-    ) as raised:
-        _beat_traced(private, boot, _raw())
-    assert raised.value.status_code == 503
-    assert OWNER_RETRY_MARK not in caplog.text
+    try:
+        with caplog.at_level("INFO", logger="trusted_router.routes.internal.gateway"), pytest.raises(
+            HTTPException
+        ) as raised:
+            _beat_traced(private, boot, _raw())
+        assert raised.value.status_code == 503
+        assert OWNER_RETRY_MARK not in caplog.text
+        if release is not None:
+            assert not release.is_set()
+    finally:
+        if release is not None:
+            release.set()
+            for event in events:
+                assert threading.Event.wait(event, HANG_GUARD_SECONDS)
 
 
-def test_forward_sets_owner_retry_only_for_a_front_doors_retry() -> None:
+def test_forward_sets_owner_retry_only_for_a_front_doors_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_events(monkeypatch)
     authorization = _authorization(leased=True, boot_kid="boot-a")
     kwargs: dict[str, Any] = {
         "seq": 2, "digest": b"\0" * 32, "counts": {"input_tokens": 1, "output_tokens": 1},
@@ -438,7 +583,9 @@ def test_forward_sets_owner_retry_only_for_a_front_doors_retry() -> None:
     }
     assert fh.forward(_client(_Door(RETRY)), authorization, **kwargs).owner_retry is True
     # One `retry` and no resend, the budget too short for it: not marked.
-    assert fh.forward(_client(_Door(RETRY), timeout=0.3), authorization, **kwargs).owner_retry is False
+    short_door = _Door(RETRY)
+    assert fh.forward(_client(short_door, timeout=0.3), authorization, **kwargs).owner_retry is False
+    assert len(short_door.seen) == 1
     assert fh.forward(_client(_Door(ACCEPT)), authorization, **kwargs).owner_retry is False
     assert fh.forward(_client(_Door({"Status": "stale"})), authorization, **kwargs).owner_retry is False
     assert fh.forward(_client(_Door({"Status": "busy"})), authorization, **kwargs).owner_retry is False
@@ -446,44 +593,92 @@ def test_forward_sets_owner_retry_only_for_a_front_doors_retry() -> None:
 
 
 def test_a_resend_the_budget_cuts_short_is_503_by_the_budget(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The first retry answers at 0.7 s of a 1 s budget; the resend's
-    accepted answer would come at 1.4 s. The 503 is the proof that the
-    resend had only what was left of the budget (a fresh one would have
-    taken the accept); the time is a second check, with 0.3 s of slack for a
-    loaded machine and still 0.1 s short of the accept."""
+    """The first retry answers at 0.7 s of a 1 s budget; the resend would take
+    0.7 s too, past the 0.3 s left. The caller returns 503 while the resend is
+    still blocked, proving the resend got only the remaining budget (a fresh
+    1.0 s budget would release it and accept). The call begins late in a second
+    of the clock, so the first answer is read in the next one."""
     _db, private, boot = _store(leased=True)
-    door = _Door(RETRY, ACCEPT, delay=0.7)
-    _use(monkeypatch, _client(door, timeout=1.0))
-    began = time.monotonic()
-    with pytest.raises(HTTPException) as raised:
-        _beat(private, boot, _raw())
-    elapsed = time.monotonic() - began
-    assert raised.value.status_code == 503
-    assert len(door.seen) == 2
-    assert elapsed < 1.0 + 0.3
+    began = 100.875
+    clock = [began]
+    first_waits, second_entered, release = threading.Event(), threading.Event(), threading.Event()
+    waits: list[float | None] = []
+    joins: list[float | None] = []
+
+    def advance(seconds: float) -> None:
+        clock[0] += seconds
+
+    def on_call(call_index: int, _req: httpx.Request) -> None:
+        if call_index == 1:
+            assert first_waits.wait(HANG_GUARD_SECONDS)
+            advance(0.7)
+            return
+        second_entered.set()
+        assert release.wait(HANG_GUARD_SECONDS)
+
+    def wait(event: threading.Event, timeout: float | None) -> bool:
+        waits.append(timeout)
+        if len(waits) == 1:
+            first_waits.set()
+            return threading.Event.wait(event, HANG_GUARD_SECONDS)
+        assert second_entered.wait(HANG_GUARD_SECONDS)
+        if timeout is not None and timeout < 0.7:
+            advance(timeout)
+            return False
+        advance(0.7)
+        release.set()
+        return threading.Event.wait(event, HANG_GUARD_SECONDS)
+
+    events = _patch_events(monkeypatch, wait, joins)
+    _sleeps_take(monkeypatch, advance)
+    door = _Door(RETRY, ACCEPT, on_call=on_call)
+    _use(monkeypatch, _client(door, timeout=1.0, clock=lambda: clock[0], sleep=advance))
+    try:
+        with pytest.raises(HTTPException) as raised:
+            _beat(private, boot, _raw())
+        assert raised.value.status_code == 503
+        assert not release.is_set()
+        assert len(door.seen) == 2
+        # Two waits, and the answer at the budget's end: nothing else took time.
+        assert waits == [pytest.approx(1.0), pytest.approx(0.3)] and joins == []
+        assert clock[0] - began == pytest.approx(1.0)
+    finally:
+        release.set()
+        for event in events:
+            assert threading.Event.wait(event, HANG_GUARD_SECONDS)
 
 
-class _SlowRelease(threading.BoundedSemaphore):
-    """A permit pool whose release takes a moment, so a worker that wakes its
-    caller before it releases leaves the caller to find the permit held."""
-
-    def release(self, n: int = 1) -> None:
-        time.sleep(0.05)
-        super().release(n)
-
-
-def test_the_resend_finds_the_first_sends_permit_free_with_one_permit_left() -> None:
+def test_the_resend_finds_the_first_sends_permit_free_with_one_permit_left(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The first send's worker hands its permit back before it wakes the
     caller: with every other heartbeat permit held, the resend still gets
     one, where waking first left it 'every worker busy' and the stream a 503."""
+    caller_done = threading.Event()
+    events = _patch_events(monkeypatch)
+
+    class _OrderedRelease(threading.BoundedSemaphore):
+        def release(self, n: int = 1) -> None:
+            # If the worker woke its caller before releasing, keep the permit
+            # held until the caller finishes so the resend sees every worker busy.
+            if events and events[-1].is_set():
+                caller_done.wait(HANG_GUARD_SECONDS)
+            super().release(n)
+
     door = _Door(RETRY, ACCEPT)
     client = fd.FrontDoorClient(
-        lambda _budget: (DOOR,), timeout_seconds=1.5, transport=door.transport(), sleep=lambda _s: None,
+        lambda _budget: (DOOR,), timeout_seconds=1.5, clock=lambda: STARTED,
+        transport=door.transport(), sleep=lambda _s: None,
     )
-    client._heartbeat_permits = _SlowRelease(fd.HEARTBEAT_WORKERS)
+    client._heartbeat_permits = _OrderedRelease(fd.HEARTBEAT_WORKERS)
     for _ in range(fd.HEARTBEAT_WORKERS - 1):
         assert client._heartbeat_permits.acquire(blocking=False)
-    got = client.heartbeat(envelope="e", seq=2, digest=b"\x00" * 32, usage=1, running=1, basis=None)
+    try:
+        got = client.heartbeat(envelope="e", seq=2, digest=b"\x00" * 32, usage=1, running=1, basis=None)
+    finally:
+        caller_done.set()
+        for event in events:
+            assert threading.Event.wait(event, HANG_GUARD_SECONDS)
     assert got.status == "accepted" and got.resent
     assert len(door.seen) == 2
 
@@ -506,31 +701,36 @@ def test_only_retry_is_resent(status: str) -> None:
     assert len(door.seen) == 1
 
 
-def test_a_quick_retry_is_resent_only_after_the_resend_pause() -> None:
+def test_a_quick_retry_is_resent_only_after_the_resend_pause(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A lease whose publishes are failing refuses a new heartbeat at once
     and resumes them after a backoff: the resend waits until
     HEARTBEAT_RESEND_AFTER_SECONDS after the first send, not a moment
     longer, and within the budget."""
-    clock = [100.0]
+    _patch_events(monkeypatch)
+    clock = [STARTED]
     slept: list[float] = []
+    sent: list[float] = []
 
     def sleep(seconds: float) -> None:
         slept.append(seconds)
         clock[0] += seconds
 
-    door = _Door(RETRY, ACCEPT)
+    door = _Door(RETRY, ACCEPT, on_call=lambda _index, _request: sent.append(clock[0] - STARTED))
     client = fd.FrontDoorClient(
         lambda _budget: (DOOR,), timeout_seconds=1.5, clock=lambda: clock[0], transport=door.transport(), sleep=sleep,
     )
     got = client.heartbeat(envelope="e", seq=2, digest=b"\x00" * 32, usage=1, running=1, basis=None)
     assert got.status == "accepted" and got.resent
     assert slept == [pytest.approx(fd.HEARTBEAT_RESEND_AFTER_SECONDS)]
-    assert len(door.seen) == 2
+    assert sent == [0.0, pytest.approx(fd.HEARTBEAT_RESEND_AFTER_SECONDS)]
 
 
-def test_a_slow_retry_is_resent_at_once() -> None:
+def test_a_slow_retry_is_resent_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """A retry that took the front door's owner wait is resent with no pause."""
-    clock = [0.0]
+    _patch_events(monkeypatch)
+    clock = [STARTED]
     slept: list[float] = []
     door = _Door(RETRY, ACCEPT)
     inner = door.transport()
@@ -548,22 +748,30 @@ def test_a_slow_retry_is_resent_at_once() -> None:
     assert slept == []
 
 
-def test_no_resend_with_less_than_the_floor_of_the_budget_left() -> None:
-    clock = [0.0]
+@pytest.mark.parametrize(("left", "resends"), [(0.9, False), (1.1, True)], ids=["under", "over"])
+def test_no_resend_with_less_than_the_floor_of_the_budget_left(
+    monkeypatch: pytest.MonkeyPatch, left: float, resends: bool,
+) -> None:
+    """A tenth of the floor on either side of it decides."""
+    _patch_events(monkeypatch)
+    clock = [STARTED]
     door = _Door(RETRY, ACCEPT)
     inner = door.transport()
 
     def late(request: httpx.Request) -> httpx.Response:
-        clock[0] = 1.5 - fd.HEARTBEAT_RESEND_FLOOR_SECONDS / 2
+        clock[0] = STARTED + 1.5 - fd.HEARTBEAT_RESEND_FLOOR_SECONDS * left
         return inner.handle_request(request)
 
     client = fd.FrontDoorClient(
         lambda _budget: (DOOR,), timeout_seconds=1.5, clock=lambda: clock[0], transport=httpx.MockTransport(late),
-        sleep=lambda _s: pytest.fail("slept with no resend to send"),
+        sleep=lambda _s: pytest.fail("slept past the resend's time"),
     )
     got = client.heartbeat(envelope="e", seq=2, digest=b"\x00" * 32, usage=1, running=1, basis=None)
-    assert got == fd.HeartbeatAnswer(status="retry", deadline=None, resent=False)
-    assert len(door.seen) == 1
+    if resends:
+        assert got.status == "accepted" and got.resent
+    else:
+        assert got == fd.HeartbeatAnswer(status="retry", deadline=None, resent=False)
+    assert len(door.seen) == (2 if resends else 1)
 
 
 def test_the_resend_goes_to_the_next_front_door() -> None:
@@ -577,8 +785,8 @@ def test_the_resend_goes_to_the_next_front_door() -> None:
         return httpx.Response(200, json=RETRY if len(seen) == 1 else ACCEPT)
 
     client = fd.FrontDoorClient(
-        lambda _budget: ("10.0.0.1:8080", "10.0.0.2:8080"), timeout_seconds=1.5,
-        transport=httpx.MockTransport(handle), sleep=lambda _s: None,
+        lambda _budget: ("10.0.0.1:8080", "10.0.0.2:8080"), timeout_seconds=HANG_GUARD_SECONDS,
+        clock=lambda: STARTED, transport=httpx.MockTransport(handle), sleep=lambda _s: None,
     )
     got = client.heartbeat(envelope="e", seq=2, digest=b"\x00" * 32, usage=1, running=1, basis=None)
     assert got.status == "accepted" and got.resent
@@ -595,7 +803,8 @@ def test_an_unanswered_resend_raises_as_any_unanswered_heartbeat() -> None:
         raise httpx.ConnectError("down", request=request)
 
     client = fd.FrontDoorClient(
-        lambda _budget: (DOOR,), timeout_seconds=1.5, transport=httpx.MockTransport(handle), sleep=lambda _s: None,
+        lambda _budget: (DOOR,), timeout_seconds=HANG_GUARD_SECONDS, clock=lambda: STARTED,
+        transport=httpx.MockTransport(handle), sleep=lambda _s: None,
     )
     with pytest.raises(fd.FrontDoorUnavailable):
         client.heartbeat(envelope="e", seq=2, digest=b"\x00" * 32, usage=1, running=1, basis=None)
@@ -682,13 +891,42 @@ def test_a_basis_that_cannot_be_built_after_the_row_committed_is_503(monkeypatch
 
 def test_a_front_door_slower_than_the_budget_is_503(monkeypatch: pytest.MonkeyPatch) -> None:
     _db, private, boot = _store(leased=True)
-    door = _Door(ACCEPT, delay=0.5)
-    _use(monkeypatch, _client(door, timeout=0.05))
-    began = time.monotonic()
-    with pytest.raises(HTTPException) as raised:
-        _beat(private, boot, _raw())
-    assert raised.value.status_code == 503
-    assert time.monotonic() - began < 0.45
+    entered, release = threading.Event(), threading.Event()
+    clock = [STARTED]
+    waits: list[float | None] = []
+    joins: list[float | None] = []
+
+    def advance(seconds: float) -> None:
+        clock[0] += seconds
+
+    def block(_n: int, _req: httpx.Request) -> None:
+        entered.set()
+        assert release.wait(HANG_GUARD_SECONDS)
+
+    def expire(event: threading.Event, timeout: float | None) -> bool:
+        waits.append(timeout)
+        assert entered.wait(HANG_GUARD_SECONDS)
+        if timeout is not None and timeout < 0.5:
+            advance(timeout)
+            return False
+        release.set()
+        return threading.Event.wait(event, HANG_GUARD_SECONDS)
+
+    events = _patch_events(monkeypatch, expire, joins)
+    _sleeps_take(monkeypatch, advance)
+    door = _Door(ACCEPT, on_call=block)
+    _use(monkeypatch, _client(door, timeout=0.05, clock=lambda: clock[0], sleep=advance))
+    try:
+        with pytest.raises(HTTPException) as raised:
+            _beat(private, boot, _raw())
+        assert raised.value.status_code == 503
+        assert not release.is_set()
+        assert waits == [pytest.approx(0.05)] and joins == []
+        assert clock[0] - STARTED == pytest.approx(0.05)
+    finally:
+        release.set()
+        for event in events:
+            assert threading.Event.wait(event, HANG_GUARD_SECONDS)
 
 
 def test_with_every_heartbeat_permit_held_a_heartbeat_is_503_and_nothing_is_sent(
@@ -786,25 +1024,53 @@ def test_the_client_raises_on_an_answer_it_cannot_read(answer: dict[str, Any]) -
 
 
 def test_the_client_raises_when_no_front_door_answers() -> None:
-    client = fd.FrontDoorClient(lambda _budget: (), timeout_seconds=1.0, transport=_Door(ACCEPT).transport())
+    client = fd.FrontDoorClient(
+        lambda _budget: (), timeout_seconds=HANG_GUARD_SECONDS, clock=lambda: STARTED,
+        transport=_Door(ACCEPT).transport(),
+    )
     with pytest.raises(fd.FrontDoorUnavailable):
         client.heartbeat(envelope="e", seq=1, digest=b"\x00" * 32, usage=0, running=0, basis=b"{}")
 
 
-def test_a_held_heartbeat_permit_comes_back_when_its_call_ends() -> None:
-    door = _Door(ACCEPT, delay=0.2)
-    client = _client(door, timeout=0.05)
-    with pytest.raises(fd.FrontDoorUnavailable):
-        client.heartbeat(envelope="e", seq=1, digest=b"\x00" * 32, usage=0, running=0, basis=None)
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        held = [client._heartbeat_permits.acquire(blocking=False) for _ in range(fd.HEARTBEAT_WORKERS)]
-        for got in held:
+def test_a_held_heartbeat_permit_comes_back_when_its_call_ends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A call that outlives its budget, on a clock the test moves, keeps its
+    permit while it runs and gives it back when it ends."""
+    entered, release = threading.Event(), threading.Event()
+    now = [STARTED]
+
+    def block(_n: int, _req: httpx.Request) -> None:
+        entered.set()
+        assert release.wait(HANG_GUARD_SECONDS)
+
+    def expire(event: threading.Event, timeout: float | None) -> bool:
+        assert entered.wait(HANG_GUARD_SECONDS)
+        if timeout is not None and timeout < 0.2:
+            now[0] += timeout
+            return False
+        release.set()
+        return threading.Event.wait(event, HANG_GUARD_SECONDS)
+
+    events = _patch_events(monkeypatch, expire)
+    door = _Door(ACCEPT, on_call=block)
+    client = _client(door, timeout=0.05, clock=lambda: now[0])
+    try:
+        with pytest.raises(fd.FrontDoorUnavailable):
+            client.heartbeat(envelope="e", seq=1, digest=b"\x00" * 32, usage=0, running=0, basis=None)
+        while_held = [client._heartbeat_permits.acquire(blocking=False) for _ in range(fd.HEARTBEAT_WORKERS)]
+        for got in while_held:
             if got:
                 client._heartbeat_permits.release()
-        if all(held):
-            break
-        threading.Event().wait(0.05)
+        assert while_held.count(True) == fd.HEARTBEAT_WORKERS - 1
+    finally:
+        release.set()
+        for event in events:
+            assert threading.Event.wait(event, HANG_GUARD_SECONDS)
+    held = [client._heartbeat_permits.acquire(blocking=False) for _ in range(fd.HEARTBEAT_WORKERS)]
+    for got in held:
+        if got:
+            client._heartbeat_permits.release()
     assert all(held)
 
 

@@ -47,6 +47,13 @@ def _order(workspace_id: str, user_id: str | None, *, payer_email: str | None) -
     return order
 
 
+def _stub_order_read(monkeypatch: pytest.MonkeyPatch, workspace_id: str) -> None:
+    monkeypatch.setattr(paypal_billing, "_paypal_get", lambda *_a, **_k: {
+        "id": "ORDER-PAYER", "status": "APPROVED",
+        "purchase_units": [{"reference_id": workspace_id, "custom_id": workspace_id}],
+    })
+
+
 def _account(email: str) -> tuple[str, str]:
     """An established (identity-verified) owner, so the recording is tested
     on its own, past the pre-capture guard."""
@@ -65,6 +72,7 @@ def test_capture_records_payer_match_boolean(
     monkeypatch: pytest.MonkeyPatch, payer_email: str, expected: bool,
 ) -> None:
     workspace_id, user_id = _account("owner@example.com")
+    _stub_order_read(monkeypatch, workspace_id)
     monkeypatch.setattr(
         paypal_billing, "_paypal_post",
         lambda *_a, **_k: _order(workspace_id, user_id, payer_email=payer_email),
@@ -85,6 +93,7 @@ def test_capture_records_payer_match_boolean(
 
 def test_capture_without_payer_email_records_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     workspace_id, user_id = _account("owner@example.com")
+    _stub_order_read(monkeypatch, workspace_id)
     monkeypatch.setattr(
         paypal_billing, "_paypal_post",
         lambda *_a, **_k: _order(workspace_id, user_id, payer_email=None),
@@ -112,6 +121,7 @@ def test_legacy_reference_falls_back_to_workspace_owner() -> None:
 
 def test_store_failure_never_fails_the_capture(monkeypatch: pytest.MonkeyPatch) -> None:
     workspace_id, user_id = _account("owner@example.com")
+    _stub_order_read(monkeypatch, workspace_id)
 
     def broken(*_a: object, **_k: object) -> None:
         raise RuntimeError("store down")

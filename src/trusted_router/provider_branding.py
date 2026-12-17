@@ -112,6 +112,8 @@ PROVIDER_BRANDS: dict[str, ProviderBrand] = {
     "lyceum": ProviderBrand("https://lyceum.technology/"),
     "hixtube": ProviderBrand("https://hixtube.com/"),
     "greenference": ProviderBrand("https://greenference.com/"),
+    "hetzner": ProviderBrand("https://www.hetzner.com/ai/inference-api/"),
+    "lithosai": ProviderBrand("https://www.lithosai.com/"),
     "doubleword": ProviderBrand(
         "https://doubleword.ai/",
         resources=(("Realtime API", "https://docs.doubleword.ai/inference-api/realtime-inference"),
@@ -121,6 +123,12 @@ PROVIDER_BRANDS: dict[str, ProviderBrand] = {
         "https://www.lyber.ai/",
         resources=(("API documentation", "https://www.lyber.ai/docs/"),
                    ("Terms of service", "https://www.lyber.ai/terms/")),
+    ),
+    "onton": ProviderBrand(
+        "https://onton.com/",
+        description="Ontology 2 Neural serves text chat with streaming on the Open tier, paid with TrustedRouter Credits.",
+        resources=(("API documentation", "https://onton.com/developers/ontology"),
+                   ("Service status", "https://status.ontology.onton.com/")),
     ),
     "negbeta": ProviderBrand(
         "https://negbeta.com/",

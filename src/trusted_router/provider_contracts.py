@@ -1,6 +1,10 @@
 """Pinned provider contract identifiers shared by runtime and refresh code."""
 
 DEEPSEEK_FLASH_1214 = "deepseek/deepseek-v4.1-flash-1214"
+TINFOIL_FLASH_1214_NATIVE = "deepseek-v4-1-flash-1214"
+MAPLE_FLASH_1214_NATIVE_ID = "deepseek-v4-1-flash-1214"
+MAPLE_UNCENSORED_1214_MODEL_ID = "benthecarman/deepseek-v4.1-flash-1214-uncensored"
+MAPLE_UNCENSORED_1214_NATIVE_ID = "deepseek-v4-1-flash-1214-uncensored"
 MAPLE_MODEL_ID = "dealignai/deepseek-v4.1-flash-1017-uncensored"
 MAPLE_NATIVE_ID = "deepseek-v4-1-flash-1017-uncensored"
 MAPLE_ERGO_MODEL_ID = "amazon/ergo"
@@ -10,6 +14,8 @@ MAPLE_INKLING_NATIVE_ID = "inkling-2-small-uncensored"
 MAPLE_NATIVE_IDS = {
     MAPLE_MODEL_ID: MAPLE_NATIVE_ID, MAPLE_ERGO_MODEL_ID: MAPLE_ERGO_NATIVE_ID,
     MAPLE_INKLING_MODEL_ID: MAPLE_INKLING_NATIVE_ID,
+    DEEPSEEK_FLASH_1214: MAPLE_FLASH_1214_NATIVE_ID,
+    MAPLE_UNCENSORED_1214_MODEL_ID: MAPLE_UNCENSORED_1214_NATIVE_ID,
 }
 BASETEN_SYSTEMONE_PREFIX = "decision-models/"
 BASETEN_SYSTEMONE_HOLD_REASON = "systemone-adapter-not-implemented"
@@ -37,7 +43,16 @@ MAPLE_INKLING_GATEWAY_REGIONS: frozenset[str] = frozenset({
 })
 
 
+# Independent release evidence for i03 (stock) and i04 (uncensored).
+MAPLE_FLASH_1214_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+MAPLE_UNCENSORED_1214_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+
+
 def maple_gateway_regions(model_id: str) -> frozenset[str]:
+    if model_id == DEEPSEEK_FLASH_1214:
+        return MAPLE_FLASH_1214_GATEWAY_REGIONS
+    if model_id == MAPLE_UNCENSORED_1214_MODEL_ID:
+        return MAPLE_UNCENSORED_1214_GATEWAY_REGIONS
     if model_id == MAPLE_MODEL_ID:
         return MAPLE_GATEWAY_REGIONS
     if model_id == MAPLE_ERGO_MODEL_ID:
@@ -115,7 +130,8 @@ _NATIVE_HOSTED_MODEL_EXCEPTIONS = frozenset({
 # without validating inference credentials, so clear a hold only after a
 # paid-path canary with the replacement key. Holds never affect a customer's
 # own BYOK credentials. Crusoe (held October 3) was cleared on October 5 after
-# its replacement key passed paid-path canaries.
+# its replacement key passed paid-path canaries. Phala (held December 16) was
+# cleared on December 17 after its replacement key passed chat and embeddings.
 PREPAID_PROVIDER_HOLD_REASONS: dict[str, str] = {
     # November 6: direct API HTTP 429 / code 1102, "Account balance not
     # enough". Joseph requested the managed route stay unavailable. Clear
@@ -148,6 +164,15 @@ PREPAID_PROVIDER_HOLD_REASONS: dict[str, str] = {
 PROVIDER_INCIDENT_HOLD_REASONS = {"lightning": "provider-security-incident"}
 OPERATOR_HELD_PROVIDER_MODELS = frozenset(
     {
+        # QUILL-ROUTER-PD: Atlas still lists this ID but rejects minimal JSON
+        # and streaming chat with HTTP 400, even without temperature. Require
+        # both canaries on this exact ID before restoring it. Other hosts and
+        # Atlas's other Qwen sizes are unaffected.
+        ("atlas-cloud", "qwen/qwen3.5-122b-a10b"),
+        # QUILL-ROUTER-P8: the undated Particle route still returns 503 after
+        # a timed hold. Require a successful canary on this exact ID. The
+        # separately billed 1017 release works; never substitute it here.
+        ("particle", "deepseek/deepseek-v4.1-flash"),
         # OpenAI publishes these weights but its hosted API does not serve
         # them. A customer key cannot turn publisher identity into a route.
         # Keep actual GPT-OSS hosts available for prepaid and BYOK requests.
@@ -265,6 +290,10 @@ EXACT_GLOBAL_SETTLEMENT_PROVIDER_MODELS |= INPUT_ONLY_PROVIDER_MODELS
 # apply model bills input and output tokens, but rejects anything that is not
 # <code>...</code> and <update>...</update>.
 TASK_INPUT_PROVIDER_MODELS = INPUT_ONLY_PROVIDER_MODELS | {("relace", "relace/relace-apply-3")}
+# Zero upstream during the introduction; normal customer token floors apply.
+ONTON_NEURAL = "onton/ontology-neural"
+ONTON_INTRO_MODELS = frozenset({"onton/ontology", ONTON_NEURAL})
+
 PASSTHROUGH_RETAIL_PROVIDER_MODELS = frozenset(
     {
         ("scaledown", "scaledown/toolcall"),
@@ -466,14 +495,19 @@ _PHALA_GLM_DISPATCH = frozenset({
 # has the rejected key and Azure's bundle has no Sail entry (QUILL-ROUTER-NM).
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
     slug: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-    for slug in ("lyber", "juice", "doubleword", "particle", "primalabs", "liquid", "sail-research")
+    for slug in ("lyber", "juice", "doubleword", "particle", "primalabs", "liquid", "sail-research",
+                 "hetzner", "lithosai", "onton")
 }
 # No discovered sibling inherits the attested gateway contract.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER["confidential-ai"] = frozenset()
 # The team-scoped Friendli credential is only provisioned on GCP. Customer
 # keys do not use the operator's team, so this is not a provider-wide rule.
+# Phala's replacement key (December 17) is also GCP-only: the sealed AWS and
+# Azure bundles still hold the rejected one. Drop its entry once they are
+# rebuilt and serving.
 CREDENTIAL_GATEWAY_REGIONS = {
-    ("friendli", "Credits"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    (slug, "Credits"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+    for slug in ("friendli", "phala")
 }
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
@@ -516,6 +550,7 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     # QCP #1025 admits this managed identity. A control-plane rollout
     # alone does not upgrade the AWS or Azure gateway.
     ("tinfoil", TINFOIL_INKLING_SMALL): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    ("tinfoil", DEEPSEEK_FLASH_1214): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     # QCP #1092 admits Tinfoil's Qwen3 embedding identity; only the GCP fleet
     # runs it until the AWS/Azure gateways are rolled.
     ("tinfoil", TINFOIL_QWEN_EMBED_TEXT): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
@@ -555,6 +590,9 @@ def provider_model_operator_held(
         return True
     native_prefix = _NATIVE_HOSTED_MODEL_PREFIXES.get(provider_slug)
     native_id = upstream_id or model_id
+    if provider_slug == "onton":
+        # The base ID returned Neural, including mixed IDs in one stream.
+        return model_id != ONTON_NEURAL or native_id != ONTON_NEURAL
     if provider_slug == "phala" and (
         model_id.startswith("z-ai/glm-") or native_id.startswith(("phala/glm-", "z-ai/glm-"))
     ) and (model_id, native_id) not in _PHALA_GLM_DISPATCH:

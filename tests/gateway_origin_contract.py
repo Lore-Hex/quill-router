@@ -7,10 +7,11 @@ own per-workload rules.
 
 _GCP = frozenset({"us-central1", "us-east4", "us-west1", "europe-west4"})
 PROVIDER_REGIONS = dict.fromkeys(
-    ("doubleword", "juice", "lyber", "particle", "primalabs", "liquid", "sail-research"), _GCP,
+    ("doubleword", "juice", "lyber", "particle", "primalabs", "liquid", "sail-research",
+     "hetzner", "lithosai", "onton"), _GCP,
 )
 PROVIDER_REGIONS["confidential-ai"] = frozenset()
-CREDENTIAL_REGIONS = {("friendli", "Credits"): _GCP}
+CREDENTIAL_REGIONS = {("friendli", "Credits"): _GCP, ("phala", "Credits"): _GCP}
 _GCP_ROUTES = {
     ("atlas-cloud", "midjourney/niji-8"),
     ("atlas-cloud", "midjourney/v8.1"),
@@ -127,6 +128,7 @@ _GCP_ROUTES = {
     ("tencent", "tencent/hy-image-v3.5-preview"),
     ("tinfoil", "qwen/qwen3-embedding-0.6b-tinfoil"),
     ("tinfoil", "thinkingmachines/inkling-2-small"),
+    ("tinfoil", "deepseek/deepseek-v4.1-flash-1214"),
     ("together", "nvidia/parakeet-tdt-0.6b-v3"),
     ("upstage", "upstage/solar-decide"),
     ("upstage", "upstage/solar-decide-flash"),
