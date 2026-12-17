@@ -111,9 +111,15 @@ def injected_claim_time() -> Iterator[None]:
 def pin_every_drain(monkeypatch: pytest.MonkeyPatch) -> None:
     """Run each drain tick of the test, the route's too, at the instant it
     starts (injected_claim_time). Not one instant for the test: a row stamped a
-    second later by another clock would not be due."""
+    second later by another clock would not be due.
+
+    The drain's budget clock stands still for the whole test (PassClock), since
+    the leased pass that follows a drain reads it too. A clock the test sets
+    itself is the one read."""
     from trusted_router.routes.internal import gateway
 
+    if is_real_monotonic(settle_outbox_drain._monotonic):
+        monkeypatch.setattr(settle_outbox_drain, "_monotonic", PassClock().monotonic)
     drain = settle_outbox_drain.drain_settle_outbox
 
     def drain_at_one_instant(*args: Any, **kwargs: Any) -> dict[str, Any]:

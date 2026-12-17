@@ -441,9 +441,7 @@ def _run_flag_off_differential(
             for method in ('execute_sql', 'execute_update', 'batch_update', 'insert_or_update'):
                 record(_FakeTransaction, method)
             record(_FakeSnapshot, 'execute_sql')
-            # The current drain reads its clock once more, before its claims.
-            starts = [0.] if frozen else [0., 0.]
-            ticks = chain(starts, repeat(241.)) if scenario == 'budget' else repeat(0.)
+            ticks = chain([0.], repeat(241.)) if scenario == 'budget' else repeat(0.)
             monotonic = lambda ticks=ticks: next(ticks)  # noqa: E731
             patch.setattr(drain, '_monotonic', monotonic)
             old_drain['_monotonic'] = monotonic

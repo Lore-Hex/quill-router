@@ -20,7 +20,7 @@ from starlette.requests import Request
 
 from tests import test_async_settle_handler as async_harness
 from tests import test_fastpath_pilot_route as pilot
-from tests.drain_pass_clock import injected_claim_time, injected_pass_time
+from tests.drain_pass_clock import injected_claim_time, injected_pass_time, pin_every_drain
 from tests.test_async_settle_handler import env  # noqa: F401 - the async harness's fixture
 from tests.test_fastpath_pilot_route import door  # noqa: F401 - the pilot harness's fixture
 from trusted_router import billing_snapshot as billing
@@ -38,6 +38,12 @@ TTL = SETTINGS.async_settle_ticket_ttl_seconds
 # How long after it is issued a ticket verifies: its life less the minute
 # its window is backdated by.
 GOOD = TTL - 60
+
+
+@pytest.fixture(autouse=True)
+def _claims_and_passes_do_not_run_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No claim's lease and no pass's budget is spent by how fast the machine is."""
+    pin_every_drain(monkeypatch)
 CREATED = "2026-12-12T10:00:00Z"
 
 

@@ -441,6 +441,9 @@ def shadow_deadline_clock(monkeypatch):
 # eight-worker load it answered 503 (enqueue_unconfirmed). A 0.7 s delay
 # before enqueue reproduces the failure without this pin. The zero-hold decide
 # test posts to the same route, and the same 0.7 s delay answers it 503.
+# The leased terminals' files settle through the gateway's own Spanner budget
+# as well: 20 s spent while the lease answers leaves the settle's records to
+# the drain, and the answer says intent_durable.
 _SETTLE_HANDLER_BUDGET_FILES = frozenset({
     'test_async_settle_handler.py', 'test_async_settle_proof.py', 'test_async_settle_proof_faults.py',
     'test_async_settle_tier_caps.py', 'test_settle_drain_recovery.py', 'test_missing_key_usage.py',
@@ -448,6 +451,7 @@ _SETTLE_HANDLER_BUDGET_FILES = frozenset({
     'test_terminal_corpus_async_v1_answers.py', 'test_terminal_corpus_async_v1_cases.py',
     'test_terminal_corpus_async_v1_fixtures.py', 'test_terminal_corpus_async_v1_inverse.py',
     'test_terminal_corpus_async_v1_refused.py',
+    'test_zero_reap_writers.py', 'test_fastpath_streams_terminals.py', 'test_leased_wire.py',
 })
 
 

@@ -71,7 +71,7 @@ def _call_name(node: ast.Call) -> str:
     return getattr(func, "id", "")
 
 
-def _bound_strings(tree: ast.Module) -> dict[str, list[str]]:
+def _bound_strings(tree: ast.Module, known: dict[str, list[str]] | None = None) -> dict[str, list[str]]:
     """name -> the SQL it can hold, for statements assigned before use.
 
     Module constants and plain local assignments both land here; without this
@@ -91,7 +91,7 @@ def _bound_strings(tree: ast.Module) -> dict[str, list[str]]:
         # Every string-valued binding, not only the ones that say SELECT: a
         # name holding an UPDATE is still a statement this file must be able
         # to SEE, and coverage is the measure of whether it can.
-        values = [text for text in _fold(value, {}) if PLACEHOLDER not in text]
+        values = [text for text in _fold(value, known or {}) if PLACEHOLDER not in text]
         if values:
             bound.setdefault(target.id, []).extend(values)
     return bound
@@ -110,6 +110,13 @@ def _module_strings(path: pathlib.Path, tree: ast.Module) -> dict[str, list[str]
                 if isinstance(value := getattr(source, alias.name, None), str):
                     found.setdefault(alias.asname or alias.name, [value])
     return found
+
+
+def _names(path: pathlib.Path, tree: ast.Module) -> dict[str, list[str]]:
+    """Every string a name of the module can be: what the module holds, and what
+    a function binds, also where it chooses between two the module holds."""
+    known = _module_strings(path, tree)
+    return known | _bound_strings(tree, known)
 
 
 def _fold(node: ast.AST, bound: dict[str, list[str]]) -> list[str]:
@@ -139,7 +146,7 @@ def _fold(node: ast.AST, bound: dict[str, list[str]]) -> list[str]:
 
 def _statements(path: pathlib.Path) -> list[tuple[int, str]]:
     tree = ast.parse(path.read_text())
-    bound = _module_strings(path, tree) | _bound_strings(tree)
+    bound = _names(path, tree)
     found: list[tuple[int, str]] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call) or _call_name(node) not in SQL_METHODS:
@@ -240,7 +247,7 @@ def test_guard_resolves_nearly_every_call_site() -> None:
     misses: list[str] = []
     for path in _native_spanner_modules():
         tree = ast.parse(path.read_text())
-        bound = _module_strings(path, tree) | _bound_strings(tree)
+        bound = _names(path, tree)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call) or _call_name(node) not in SQL_METHODS:
                 continue
