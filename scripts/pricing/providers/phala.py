@@ -52,7 +52,11 @@ from scripts.pricing.openai_catalog import (
     discover_openai_chat_catalog,
     openai_model_price,
 )
-from trusted_router.provider_contracts import PHALA_QWEN_EMBED, PHALA_QWEN_NATIVE
+from trusted_router.provider_contracts import (
+    PHALA_DIRECT_ROUTES,
+    PHALA_QWEN_EMBED,
+    PHALA_QWEN_NATIVE,
+)
 from trusted_router.provider_lifecycle import (
     provider_model_retired,
     provider_price_microdollars,
@@ -119,6 +123,8 @@ _STANDARD_PASSTHROUGH_TO_OR_ID = {
     "z-ai/glm-5.3-flash": "z-ai/glm-5.3-flash",
 }
 _DISCOVERED_ID_MAP = {
+    # Models on Phala's own machines, which the gateway pins to Phala.
+    **{native: model for model, native in PHALA_DIRECT_ROUTES.items()},
     **_NATIVE_TO_OR_ID,
     **_STANDARD_PASSTHROUGH_TO_OR_ID,
 }
