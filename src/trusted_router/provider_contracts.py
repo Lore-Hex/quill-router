@@ -516,6 +516,11 @@ ATLAS_IMAGES = {
     f"midjourney/{version}": f"midjourney/{version}/text-to-image"
     for version in ("niji-8", "v8.1", "v8.2")
 }
+# QCP #1255 accepts these providers' final usage chunk; older gateways reject
+# every reply. Remove once the AWS and Azure gateways run f096d1c6 or later.
+USAGE_TRAILER_ROUTES = frozenset(
+    (provider, "deepseek/deepseek-v4.1-flash-1017") for provider in ("cloudflare-workers-ai", "neurometric")
+)
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     **{("atlas-cloud", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in ATLAS_IMAGES},
@@ -564,6 +569,7 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     # Remove when AWS/Azure gateways run quill-cloud-proxy >= 4a17b292 (NEAR
     # policy re-pin, QCP #755).
     ("near-ai", "z-ai/glm-5.3-flash"): NEAR_AI_GATEWAY_REGIONS,
+    **{route: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}) for route in USAGE_TRAILER_ROUTES},
 }
 
 # Fugu reports additive provider-side orchestration tokens only after a call.
