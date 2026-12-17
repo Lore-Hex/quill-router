@@ -13,9 +13,11 @@ from types import SimpleNamespace
 from typing import Any
 
 import psycopg
+import psycopg.sql
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from psycopg.conninfo import make_conninfo
 
 from tests.fakes.credit_hold import reserve_for_transfer
 from tests.fakes.postgres import postgres_store_on, sqlite_postgres_conn
@@ -327,6 +329,14 @@ def test_daily_cap_races_across_owned_workspaces(
         dsn = os.environ.get("TR_CONFORMANCE_POSTGRES_DSN") or ""
         if not dsn:
             pytest.skip("concurrent Postgres transactions need TR_CONFORMANCE_POSTGRES_DSN")
+        # Its own schema. Another test's schema setup on the shared server
+        # (ALTER TABLE ... IF NOT EXISTS) takes its table's lock even when
+        # nothing changes; queued behind this test's open transaction, it would
+        # hold the other transfer behind it, which then never waits on this one.
+        private_schema = f"race_{uuid.uuid4().hex}"
+        with psycopg.connect(dsn, autocommit=True) as admin:
+            admin.execute(psycopg.sql.SQL("CREATE SCHEMA {}").format(psycopg.sql.Identifier(private_schema)))
+        server_dsn, dsn = dsn, make_conninfo(dsn, options=f"-c search_path={private_schema}")
         store = PostgresStore(dsn)
     try:
         if backend_name == "postgres":
@@ -462,6 +472,10 @@ def test_daily_cap_races_across_owned_workspaces(
     finally:
         if backend_name == "postgres":
             store.close()
+            with psycopg.connect(server_dsn, autocommit=True) as admin:
+                admin.execute(
+                    psycopg.sql.SQL("DROP SCHEMA {} CASCADE").format(psycopg.sql.Identifier(private_schema))
+                )
 
 
 @pytest.mark.parametrize("backend_name", ["memory", "postgres", "spanner"])
