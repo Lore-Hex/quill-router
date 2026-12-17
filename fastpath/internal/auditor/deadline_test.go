@@ -421,6 +421,9 @@ func TestACommitThatHangsEndsAtItsDeadline(t *testing.T) {
 		if got := acks(ds...); !slices.Equal(got, []int{1, 1}) {
 			t.Fatalf("acknowledged after the next round: %v", got)
 		}
+		if n := ms.getLoadCalls(); n != 2 {
+			t.Fatalf("the lease was read %d times, want once more after its commit failed", n)
+		}
 		if l, _, money, _ := ms.snapshot(refs[0]); l.AppliedSeq != 2 || l.CommitVersion != 1 ||
 			!slices.Equal(money, []store.MoneyOp{{Book: true, Charge: 40}, {Book: true, Charge: 7}}) {
 			t.Fatalf("the lease: %+v, its money %+v", l, money)

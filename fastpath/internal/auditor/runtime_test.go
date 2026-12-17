@@ -896,9 +896,11 @@ func TestRunWaitsForItsHandlers(t *testing.T) {
 	for _, runs := range []time.Duration{0, time.Hour} {
 		t.Run(runs.String(), func(t *testing.T) {
 			bubble.Test(t, func(t *testing.T) {
-				rt, ms, refs := offline(t, 1, func(c *Config) { c.stall = 2 * time.Hour })
-				held := &heldFind{memStore: ms, finding: make(chan struct{}), found: make(chan struct{})}
-				rt.cfg.Store = held
+				held := &heldFind{finding: make(chan struct{}), found: make(chan struct{})}
+				rt, ms, refs := offline(t, 1, func(c *Config) {
+					c.stall = 2 * time.Hour
+					held.Store, c.Store = c.Store, held
+				})
 				ctx, cancel := context.WithCancel(context.Background())
 				done := make(chan error, 1)
 				go func() { done <- rt.Run(ctx, leftSource{d: on(t, refs[0], settle(1, "a", 40, 0))}) }()
@@ -921,22 +923,28 @@ func TestRunWaitsForItsHandlers(t *testing.T) {
 				default:
 					t.Fatal("Run did not return as its handler ended")
 				}
+				if n := ms.getLoadCalls(); n != 0 {
+					t.Fatalf("the lease was loaded %d times after its read failed", n)
+				}
 			})
 		})
 	}
 }
 
-// heldFind is a store in memory whose one FindLease closes finding, then
-// waits for found to close, whatever its context.
+// heldFind is a store whose one FindLease closes finding, then waits for
+// found to close, whatever its context, and fails if that has ended.
 type heldFind struct {
-	*memStore
+	Store
 	finding, found chan struct{}
 }
 
 func (h *heldFind) FindLease(ctx context.Context, id string) (store.LeaseRef, error) {
 	close(h.finding)
 	<-h.found
-	return h.memStore.FindLease(ctx, id)
+	if err := ctx.Err(); err != nil {
+		return store.LeaseRef{}, err
+	}
+	return h.Store.FindLease(ctx, id)
 }
 
 // TestABehindReadTellsWhatTheRowHolds: a member that read the lease open

@@ -47,15 +47,20 @@ func (c slowParent) Deadline() (time.Time, bool) {
 	return c.Context.Deadline()
 }
 
-// running says whether a goroutine is in fn.
-func running(fn string) bool {
+// readingKey says whether the goroutine that reads the key file is in fn.
+func readingKey(fn string) bool {
 	buf := make([]byte, 64<<10)
 	n := runtime.Stack(buf, true)
 	for n == len(buf) {
 		buf = make([]byte, 2*len(buf))
 		n = runtime.Stack(buf, true)
 	}
-	return strings.Contains(string(buf[:n]), fn)
+	for stack := range strings.SplitSeq(string(buf[:n]), "\n\n") {
+		if strings.Contains(stack, "frontdoor.readFileContext") && strings.Contains(stack, fn) {
+			return true
+		}
+	}
+	return false
 }
 
 // TestLeaseIDBackfillFIFOKeyHonorsTimeout: a key file that never answers, a
@@ -109,13 +114,18 @@ func TestLeaseIDBackfillFIFOKeyHonorsTimeout(t *testing.T) {
 					}
 					return w
 				}
-				var w *os.File
-				in := "os.OpenFile("
-				if at == "read" {
-					w, in = writer(), "os.(*File).Read("
+				const opening, reading = "os.OpenFile(", "os.(*File).Read("
+				until := func(in string) {
+					for !readingKey(in) {
+						runtime.Gosched()
+					}
 				}
-				for !running(in) {
-					runtime.Gosched()
+				var w *os.File
+				if at == "read" {
+					w = writer()
+					until(reading)
+				} else {
+					until(opening)
 				}
 				select {
 				case got := <-ended:
@@ -129,7 +139,10 @@ func TestLeaseIDBackfillFIFOKeyHonorsTimeout(t *testing.T) {
 					t.Errorf("the command took %v past its deadline", took)
 				}
 				if w == nil {
+					// macOS can leave a reader waiting for ever if the writer
+					// opens and closes before the reader's own open returns.
 					w = writer()
+					until(reading)
 				}
 				_ = w.Close() // Ends the read.
 			})
