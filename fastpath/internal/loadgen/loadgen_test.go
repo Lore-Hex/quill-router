@@ -126,6 +126,26 @@ func admitting(t *testing.T) *fakeGateway {
 	return f
 }
 
+// answersTake makes each of gw's answers take its time.
+func answersTake(gw *fakeGateway, authorize, heartbeat, terminal time.Duration) {
+	a, h, tm := gw.authorize, gw.heartbeat, gw.terminal
+	gw.authorize = func(of frontdoor.AuthorizeOf) (frontdoor.Authorized, error) {
+		time.Sleep(authorize)
+		return a(of)
+	}
+	gw.heartbeat = func(of frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error) {
+		time.Sleep(heartbeat)
+		return h(of)
+	}
+	gw.terminal = func(attempt int) (frontdoor.TerminalAnswer, error) {
+		time.Sleep(terminal)
+		return tm(attempt)
+	}
+}
+
+// each is the spread of n calls that each took d.
+func each(n int, d time.Duration) Spread { return Spread{N: n, P50: d, P90: d, P99: d, Max: d} }
+
 func mustOpen(t *testing.T, sealed string) frontdoor.Envelope {
 	t.Helper()
 	e, err := frontdoor.Open(key, sealed)
@@ -213,6 +233,8 @@ func config(gw Gateway) Config {
 func TestAGenerationIsPlayedThrough(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		gw := admitting(t)
+		const authorize, heartbeat, settle = 3250 * time.Microsecond, 700 * time.Microsecond, 1500 * time.Microsecond
+		answersTake(gw, authorize, heartbeat, settle)
 		var log bytes.Buffer
 		cfg := config(gw)
 		cfg.Log = &log
@@ -280,8 +302,8 @@ func TestAGenerationIsPlayedThrough(t *testing.T) {
 		}
 		if rep.Outcomes["heartbeat accepted"] != 3 || rep.Outcomes["stream complete"] != 1 ||
 			rep.Outcomes["settle attempt won"] != 1 || rep.Outcomes["settle won"] != 1 ||
-			rep.Latencies["authorize"].N != 1 || rep.Latencies["authorize admitted"].N != 1 ||
-			rep.Latencies["heartbeat"].N != 3 || rep.Latencies["settle"].N != 1 {
+			rep.Latencies["authorize"] != each(1, authorize) || rep.Latencies["authorize admitted"] != each(1, authorize) ||
+			rep.Latencies["heartbeat"] != each(3, heartbeat) || rep.Latencies["settle"] != each(1, settle) {
 			t.Fatalf("the report: %+v", rep)
 		}
 	})
@@ -806,6 +828,8 @@ func TestAnAuthorizeNotAdmittedEndsTheGeneration(t *testing.T) {
 		} {
 			gw := admitting(t)
 			gw.authorize = answer
+			const took = 1250 * time.Microsecond
+			answersTake(gw, took, 0, 0)
 			rep, err := Run(context.Background(), config(gw))
 			if err != nil {
 				t.Fatal(err)
@@ -815,8 +839,11 @@ func TestAnAuthorizeNotAdmittedEndsTheGeneration(t *testing.T) {
 			}
 			// An answer's latency is kept, whatever it says; a call that
 			// failed has none.
-			if answered := name == "busy"; (rep.Latencies["authorize"].N == 1) != answered ||
-				rep.Latencies["authorize admitted"].N != 0 {
+			want := Spread{}
+			if name == "busy" {
+				want = each(1, took)
+			}
+			if rep.Latencies["authorize"] != want || rep.Latencies["authorize admitted"].N != 0 {
 				t.Fatalf("%s: latencies %+v", name, rep.Latencies)
 			}
 		}
@@ -1133,9 +1160,10 @@ func TestACancelledRunSendsNoMore(t *testing.T) {
 			}
 			attempts := map[string]int{"in the retry queue": 1, "as the queue's last attempt is made": 2,
 				"as the only attempt is made": 1}[c.name]
+			beats := map[string]int{"as the last heartbeat is answered": 3}[c.name]
 			if rep.Outcomes[c.want] != 1 || len(gw.settles) != attempts || len(gw.refunds) != 0 ||
-				rep.Outcomes["settle lost"] != 0 {
-				t.Fatalf("%s: %d settles, %+v", c.name, len(gw.settles), rep.Outcomes)
+				len(gw.heartbeats) != beats || rep.Outcomes["settle lost"] != 0 {
+				t.Fatalf("%s: %d heartbeats, %d settles, %+v", c.name, len(gw.heartbeats), len(gw.settles), rep.Outcomes)
 			}
 		})
 	}
