@@ -41,7 +41,8 @@ def test_phala_direct_routes_are_never_confidential() -> None:
             assert not gateway_supports_floor(endpoint, {PRIVACY_TIER_TRUSTED})
             regions = _gateway_regions(endpoint)
             if model_id == "phala/qwen4-35b-a3b-uncensored":
-                assert regions.only is None
+                # Older gateways serve it; only the prepaid key is GCP-only (#3617).
+                assert regions.only == (GCP if endpoint.usage_type == "Credits" else None)
             else:
                 assert regions.only == GCP and regions.requires_explicit_origin
 
