@@ -7,7 +7,6 @@ from fastapi.testclient import TestClient
 
 from tests.fakes.spanner import make_fake_store
 from tests.fixture_routes import serve_on_fixture_route
-from tests.settle_clock import one_settle_day  # noqa: F401 - shared fixture
 from trusted_router.catalog_data import Model
 from trusted_router.config import Settings
 from trusted_router.main import create_app

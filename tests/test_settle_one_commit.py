@@ -51,7 +51,6 @@ from tests.fakes.spanner import (
     make_fake_store,
 )
 from tests.fakes.spanner_order import credit_before_key, record_statements, transaction_statements
-from tests.settle_clock import one_settle_day  # noqa: F401 - shared fixture
 from tests.test_authorize_speculative_batch import configured_sdk  # noqa: F401  (fixture)
 from tests.test_settle_speculative_batch import clone, invoke
 from tests.test_settle_speculative_batch import state as finalize_state

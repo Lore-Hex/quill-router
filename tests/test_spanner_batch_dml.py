@@ -21,7 +21,6 @@ from google.rpc.error_details_pb2 import ErrorInfo, RetryInfo
 from google.rpc.status_pb2 import Status
 
 from tests.fakes.spanner import FakeSpannerDatabase, _FakeTransaction
-from tests.settle_clock import one_settle_day  # noqa: F401 - shared fixture
 from trusted_router.storage_gcp_authorize import AuthorizeOutcome, authorize_atomic
 from trusted_router.storage_gcp_batch_dml import execute_batch_dml
 from trusted_router.storage_gcp_codec import json_body

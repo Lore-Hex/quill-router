@@ -18,8 +18,6 @@ from google.api_core.exceptions import (
 )
 
 from tests.fakes.spanner import _FakeTransaction, make_fake_store
-from tests.settle_clock import one_settle_day  # noqa: F401 - shared fixture
-from trusted_router import storage_gcp_authorize
 from trusted_router.app_markup_billing import (
     APP_MARKUP_APP_ID_SETTLE_FIELD,
     APP_MARKUP_OWNER_SETTLE_FIELD,
@@ -47,6 +45,7 @@ from trusted_router.custom_model_markup_billing import (
 from trusted_router.partner_billing import PARTNER_OPERATOR_COST_SETTLE_FIELD
 from trusted_router.services import settle_outbox_apply as apply_mod
 from trusted_router.services.settle_outbox_apply import ApplyOutcome, apply_frozen_settle
+from trusted_router.spend_windows import utcnow
 from trusted_router.storage import InMemoryStore, configure_store
 from trusted_router.storage_gcp_authorize import AuthorizeOutcome, SettleOutcome, settle_atomic
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE, KEY_LIMIT_TABLE
@@ -1443,7 +1442,7 @@ def test_typed_finalize_releases_hot_rows_last_in_the_same_transaction(
     ws = "ws_finalize_lock_order"
     _seed_credit(store, ws)
     key = _make_key(store, ws)
-    current = storage_gcp_authorize.utcnow()
+    current = utcnow()
     _typed_key(db, key.hash).update(
         day_start=current, week_start=current, month_start=current,
     )

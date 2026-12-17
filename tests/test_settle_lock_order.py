@@ -23,7 +23,6 @@ from tests.fakes.spanner_order import (
     record_statements,
     transaction_statements,
 )
-from tests.settle_clock import one_settle_day  # noqa: F401 - shared fixture
 from tests.test_credit_row_sharding_increment3 import _seed as _seed_fragmented_credit
 from tests.test_spanner_batch_dml import _finalize_fixture
 from tests.test_stage_d_heartbeat import NOW, _seed, _seed_reaper_counters

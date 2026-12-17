@@ -23,7 +23,6 @@ from tests.fakes.spanner import (
     _ParamTypes,
     make_fake_store,
 )
-from tests.settle_clock import one_settle_day  # noqa: F401 - shared fixture
 from trusted_router import refill_claim
 from trusted_router.config import Settings
 from trusted_router.custom_model_billing import user_model_payout_event_id
@@ -759,14 +758,14 @@ def test_two_commit_settle_round_trip_order(
 ) -> None:
     """The durable fallback keeps its exact order: enqueue commit, then the
     finalize commit with the done-mark folded in (#1027)."""
-    from trusted_router import storage_gcp_authorize
+    from trusted_router import spend_windows, storage_gcp_authorize
 
     store, db = prod_shaped_store
     ws = "ws-fresh-rtt"
     _seed_credit(store, ws)
     key = _make_key(store, ws)
     auth = _typed_authorization(store, workspace_id=ws, key_hash=key.hash)
-    now = storage_gcp_authorize.utcnow()
+    now = spend_windows.utcnow()
     _typed_key(db, key.hash).update(day_start=now, week_start=now, month_start=now)
     # Pin the cold schema probe so test ordering cannot change this count.
     monkeypatch.setattr(storage_gcp_authorize, "_OUTBOX_AVAILABILITY_CACHE", {})

@@ -27,7 +27,6 @@ from google.cloud.spanner_v1 import param_types
 
 from tests.fakes import spanner as fake_spanner
 from tests.fakes.spanner import _FakeTransaction
-from tests.settle_clock import one_settle_day  # noqa: F401 - shared fixture
 from tests.test_authorize_speculative_batch import _options
 from tests.test_settle_speculative_batch import fixture as _settle_fixture
 from tests.test_settle_speculative_batch import invoke as _settle

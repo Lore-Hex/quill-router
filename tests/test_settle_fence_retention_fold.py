@@ -25,7 +25,6 @@ from google.rpc.status_pb2 import Status
 
 from tests.fakes.spanner import _FakeTransaction
 from tests.fakes.spanner_order import credit_before_key, record_statements, transaction_statements
-from tests.settle_clock import one_settle_day  # noqa: F401 - shared fixture
 from tests.settle_release_lock_trace import LOCK
 from tests.settle_retention_fold_trace import AUTHORIZATION_STAMP, RESERVATION_STAMP
 from tests.test_spanner_batch_dml import NOW, _authorization, _authorize, _database, _state
