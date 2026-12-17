@@ -62,6 +62,8 @@ class _Call(grpc.RpcError, grpc.Call, grpc.Future):
         self._response = response
         self._callbacks: list[Callable[[Any], None]] = []
         self.timeout: Any = None
+        self.now: Callable[[], float] = lambda: 0.0
+        self.sent_at = 0.0
 
     def finish(self, code: Any, response: Any = None) -> None:
         self._code, self._response = code, response
@@ -120,7 +122,11 @@ class _Call(grpc.RpcError, grpc.Call, grpc.Future):
 
     def time_remaining(self) -> Any:
         # As in gRPC: None for a call sent without a deadline, whatever ended it.
-        return 0.0 if self._code == DEADLINE and self.timeout is not None else self.timeout
+        if self.timeout is None:
+            return None
+        if self._code == DEADLINE:
+            return 0.0
+        return max(0.0, self.sent_at + self.timeout - self.now())
 
     def add_callback(self, callback: Any) -> bool:
         return False
@@ -135,8 +141,9 @@ class _Callable:
     def _send(self, request: Any, timeout: Any = None, metadata: Any = None, **_: Any) -> _Call:
         self._channel.sent.append((self._method, request, timeout))
         self._channel.metadata.append(metadata)
+        sent_at = self._channel.now()
         call = self._channel.reply(self._method, request)
-        call.timeout = timeout
+        call.timeout, call.sent_at, call.now = timeout, sent_at, self._channel.now
         return call
 
     def __call__(self, request: Any, *args: Any, **kwargs: Any) -> Any:
@@ -154,8 +161,9 @@ class _Callable:
 class _Channel:
     """One real channel's worth of behavior; ``reply`` decides each answer."""
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, now: Callable[[], float] = lambda: 0.0) -> None:
         self.name = name
+        self.now = now
         self.sent: list[tuple[str, Any, Any]] = []
         self.metadata: list[Any] = []
         self.subscribed: list[tuple[Any, bool]] = []
@@ -212,7 +220,7 @@ def rig() -> Iterator[_Rig]:
     scheduled: list[tuple[float, Callable[[], None]]] = []
 
     def create() -> _Channel:
-        channels.append(_Channel(f"channel-{len(channels)}"))
+        channels.append(_Channel(f"channel-{len(channels)}", lambda: clock.now))
         return channels[-1]
 
     channel = FailoverChannel(
@@ -272,20 +280,30 @@ def _text(caplog: Any) -> str:
     return "\n".join(printed for _, printed in _logged(caplog))
 
 
-def _fail(call: Any, times: int = 1, rig: _Rig | None = None, timeout: float = 0.5) -> None:
+def _fail(
+    call: Any, times: int = 1, rig: _Rig | None = None, timeout: float = 0.5, gap: float = 0.5
+) -> None:
     for _ in range(times):
         if rig is not None:
-            rig.tick(0.5)
+            rig.tick(gap)
         with pytest.raises(grpc.RpcError):
             call(b"request", timeout=timeout)
 
 
-@pytest.mark.parametrize("timeout", [0.5, 0.2])
+# A call may end a little after its deadline, as gRPC's client has it.
+@pytest.mark.parametrize("timeout, took", [(0.5, 0.0), (0.2, 0.25)])
 def test_fails_over_after_deadlines_in_a_row_when_only_the_standby_answers(
-    rig: _Rig, caplog: Any, timeout: float
+    rig: _Rig, caplog: Any, timeout: float, took: float
 ) -> None:
     active, standby = rig.channels
-    active.reply = _silent
+    # The stall is a second, from the first call's start to the third one's end.
+    gap = (1.0 - 3 * took) / 2
+
+    def silent(_method: str, _request: Any) -> _Call:
+        rig.tick(took)
+        return _Call(DEADLINE)
+
+    active.reply = silent
     standby.reply = _answers_probe
     call = rig.channel.unary_unary(EXECUTE_SQL)
 
@@ -294,12 +312,12 @@ def test_fails_over_after_deadlines_in_a_row_when_only_the_standby_answers(
         return _Call(DEADLINE)
 
     with caplog.at_level(logging.INFO, logger=LOGGER):
-        _fail(call, 2, rig, timeout)
+        _fail(call, 2, rig, timeout, gap)
         assert len(rig.channels) == 2
         active.reply = lambda method, request: (
-            slow_probe(method, request) if method == PROBE.method else _Call(DEADLINE)
+            slow_probe(method, request) if method == PROBE.method else silent(method, request)
         )
-        _fail(call, 1, rig, timeout)
+        _fail(call, 1, rig, timeout, gap)
 
     # The multicallable made before the move now reaches the standby: GAPIC
     # keeps its stubs, so the choice is made per call.
