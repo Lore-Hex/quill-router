@@ -60,13 +60,14 @@ func TestStatementsAreTheFastPathsTablesAndIndexes(t *testing.T) {
 	}
 	want := "tr_credit_balance tr_key_limit tr_reservation tr_reservation_by_expiry tr_reservation_by_idemp " +
 		"tr_reservation_by_authorization tr_gateway_authorization tr_gateway_authorization_by_lease " +
-		"tr_gateway_authorization_by_zero_reap " +
+		"tr_gateway_authorization_by_zero_reap tr_gateway_authorization_by_mark " +
 		"tr_entities tr_lease tr_lease_by_state tr_lease_by_owner tr_lease_by_id tr_lease_by_retirement " +
 		"tr_lease.admit_floor " +
 		"tr_lease_donor tr_lease_hold " +
 		"tr_lease_hold.ceiling tr_lease_handoff tr_lease_winners " +
-		"tr_lease_winners_by_work tr_lease_drain tr_lease_drain_by_commit tr_lease_record tr_lease_staged " +
-		"tr_lease_staged_by_lease tr_fastpath_workspace tr_fastpath_member tr_fastpath_edge_decide " +
+		"tr_lease_winners_by_work tr_lease_drain tr_lease_drain.origin tr_lease_drain.publish_began " +
+		"tr_lease_drain.publish_acked tr_lease_drain_by_commit tr_lease_record tr_lease_staged " +
+		"tr_lease_staged.origins tr_lease_staged_by_lease tr_lease_quarantine tr_fastpath_workspace tr_fastpath_member tr_fastpath_edge_decide " +
 		"tr_fastpath_workspace_hold tr_fastpath_kill"
 	if got := strings.Join(names, " "); got != want {
 		t.Fatalf("fastpath.sql creates %s", got)
@@ -238,13 +239,14 @@ func TestReservationIndexesAreProductions(t *testing.T) {
 }
 
 // TestGatewayAuthorizationIndexesAreProductions holds fastpath.sql's index of
-// the leased rows by lease and settled, and its index of the zero reaps, to
-// the indexes production makes (scripts/deploy/migrate_spend_lease.sh), up to
+// the leased rows by lease and settled, its index of the zero reaps and its
+// index of the marked rows to the indexes production makes (scripts/deploy/migrate_spend_lease.sh), up to
 // whitespace: the auditor's retirement check seeks the first, and a seek of
 // an index the emulator has and production lacks would pass every test.
 func TestGatewayAuthorizationIndexesAreProductions(t *testing.T) {
 	script := deployScript(t, "migrate_spend_lease.sh")
-	for _, index := range []string{"tr_gateway_authorization_by_lease", "tr_gateway_authorization_by_zero_reap"} {
+	for _, index := range []string{"tr_gateway_authorization_by_lease", "tr_gateway_authorization_by_zero_reap",
+		"tr_gateway_authorization_by_mark"} {
 		made := regexp.MustCompile(`(?s)"(CREATE [A-Z_ ]*INDEX `+index+`\s.*?)"`).FindAllSubmatch(script, -1)
 		if len(made) != 1 {
 			t.Fatalf("the script makes %s %d times", index, len(made))

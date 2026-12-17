@@ -324,6 +324,30 @@ else
   log "tr_lease_drain: created"
 fi
 
+# docs/design/fast-admission-terminals.md, section 4.3: where a settle came
+# from, and when its full record was published: from when the front door began
+# to when Pub/Sub acknowledged it, which bounds the archive files a repair
+# reads. They go beside the record's digest, as on the owner's terminal. No
+# index stores them: a row's few readers take them from the row.
+if column_exists tr_lease_drain origin; then
+  log "tr_lease_drain.origin: already present"
+else
+  apply_ddl "ALTER TABLE tr_lease_drain ADD COLUMN origin STRING(32)"
+  log "tr_lease_drain.origin: added"
+fi
+if column_exists tr_lease_drain publish_began; then
+  log "tr_lease_drain.publish_began: already present"
+else
+  apply_ddl "ALTER TABLE tr_lease_drain ADD COLUMN publish_began TIMESTAMP"
+  log "tr_lease_drain.publish_began: added"
+fi
+if column_exists tr_lease_drain publish_acked; then
+  log "tr_lease_drain.publish_acked: already present"
+else
+  apply_ddl "ALTER TABLE tr_lease_drain ADD COLUMN publish_acked TIMESTAMP"
+  log "tr_lease_drain.publish_acked: added"
+fi
+
 if index_exists tr_lease_drain_by_commit; then
   log "tr_lease_drain_by_commit: already present"
 else
@@ -368,6 +392,15 @@ else
   log "tr_lease_staged: created"
 fi
 
+# Section 4.3: the origins of every message that carried this record, which
+# the stager merges.
+if column_exists tr_lease_staged origins; then
+  log "tr_lease_staged.origins: already present"
+else
+  apply_ddl "ALTER TABLE tr_lease_staged ADD COLUMN origins ARRAY<STRING(32)>"
+  log "tr_lease_staged.origins: added"
+fi
+
 if index_exists tr_lease_staged_by_lease; then
   log "tr_lease_staged_by_lease: already present"
 else
@@ -375,6 +408,25 @@ else
   log "tr_lease_staged_by_lease: created"
 fi
 wait_index_read_write tr_lease_staged_by_lease
+
+# Section 4.4: the winners the auditor could not write to their rows, for the
+# repair worker or a person. Not a child of the lease, so it does not expire
+# with it, and no policy deletes a row: what settles the authorization does.
+if table_exists tr_lease_quarantine; then
+  log "tr_lease_quarantine: already present"
+else
+  apply_ddl "CREATE TABLE tr_lease_quarantine (
+    authorization_id STRING(64) NOT NULL,
+    workspace_id STRING(64) NOT NULL,
+    lease_id STRING(32) NOT NULL,
+    reason STRING(32) NOT NULL,
+    winner BYTES(MAX) NOT NULL,
+    record BYTES(MAX),
+    searched_to STRING(1024),
+    quarantined_at TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp=true),
+    ) PRIMARY KEY (authorization_id)"
+  log "tr_lease_quarantine: created"
+fi
 
 if table_exists tr_fastpath_workspace; then
   log "tr_fastpath_workspace: already present"
