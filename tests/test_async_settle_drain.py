@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.fakes.spanner import _FakeSnapshot, make_fake_store
-from tests.real_time_free import GUARD, FakeClock, record_waits
+from tests.real_time_free import GUARD, FakeClock, freeze_spanner_clock, record_waits
 from tests.test_settle_outbox_drain import _bare_authorization, _outbox, _row, fake_store
 from trusted_router.config import Settings
 from trusted_router.services import settle_outbox_drain as drain
@@ -38,6 +38,11 @@ from trusted_router.storage_gcp_async_admission import (
     unresolved_statement,
 )
 from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
+
+
+@pytest.fixture(autouse=True)
+def _freeze_spanner_io(monkeypatch):
+    return freeze_spanner_clock(monkeypatch, freeze_drain=True)
 
 
 def settings(**kw):
@@ -752,7 +757,7 @@ def test_claims_never_exceed_running_slots(fake_store, monkeypatch):
     _freeze_worker_time(monkeypatch)
     seed(store, 24)
     changed = threading.Condition()
-    active, unfinished, seen, errors = set(), set(), [], []
+    active, unfinished, seen, applied, errors = set(), set(), [], [], []
     peak = applying = 0
     submitted = False
     original = SpannerSettleOutbox.claim_candidates
@@ -790,6 +795,7 @@ def test_claims_never_exceed_running_slots(fake_store, monkeypatch):
         # No apply ends before every slot that can run has its claim.
         nonlocal applying
         with changed:
+            applied.append(row.authorization_id)
             applying += 1
             changed.notify_all()
             try:
@@ -819,7 +825,8 @@ def test_claims_never_exceed_running_slots(fake_store, monkeypatch):
     assert errors == []
     assert peak == 3
     assert result['claimed'] == len(seen) == 24
-    assert len(set(seen)) == 24 and not active
+    assert Counter(applied) == Counter(seen) == Counter(f'fast-{i}' for i in range(24))
+    assert not active
     assert all(r['status'] == 'done' for r in db.settle_outbox.values())
     shards = {p['shard'] for p in db.snapshot_sql_params if 'shard' in p}
     assert shards == set(range(16))
@@ -1438,6 +1445,21 @@ def test_inserted_done_has_no_unresolved_index_entry(fake_store, monkeypatch):
     assert decode_health(value, now=now, wall=wall) is not None
 
 
+def _watched_pool_factory(waits, errors, state_lock):
+    class _WatchedPool(ThreadPoolExecutor):
+        def submit(self, fn, *args, **kwargs):
+            def run():
+                with waits.watch_current():
+                    try:
+                        return fn(*args, **kwargs)
+                    except BaseException as exc:  # noqa: BLE001 - asserted on the test thread
+                        with state_lock:
+                            errors.append(exc)
+                        raise
+            return super().submit(run)
+    return _WatchedPool
+
+
 @pytest.mark.parametrize('concurrency', [1, 4])
 def test_shutdown_after_claim_leaves_row_leased(fake_store, monkeypatch, concurrency):
     store, db = fake_store
@@ -1452,21 +1474,20 @@ def test_shutdown_after_claim_leaves_row_leased(fake_store, monkeypatch, concurr
     original_slot = worker._apply_slot
     state_lock = threading.Lock()
     claim_attempts, claims, applies, errors = [], [], [], []
-    with record_waits(clock=clock) as waits:
+    with record_waits(clock=clock) as waits, pytest.MonkeyPatch.context() as mp:
         def slot(outbox, shard, lease, deadline, event, workspace_slots=1, surface=''):
-            with waits.watch_current():
-                try:
-                    # Hold other slots at their entry until the first claim sets stop.
-                    if shard != 0:
-                        with waits.unwatched():
-                            if not stop.wait(GUARD):
-                                with state_lock:
-                                    errors.append(f'shard {shard} timed out waiting for stop')
-                                return 0, '', 0
-                    return original_slot(outbox, shard, lease, deadline, event, workspace_slots, surface)
-                finally:
-                    if shard == 0:
-                        stop.set()
+            try:
+                # Hold other slots at their entry until the first claim sets stop.
+                if shard != 0:
+                    with waits.unwatched():
+                        if not stop.wait(GUARD):
+                            with state_lock:
+                                errors.append(f'shard {shard} timed out waiting for stop')
+                            return 0, '', 0
+                return original_slot(outbox, shard, lease, deadline, event, workspace_slots, surface)
+            finally:
+                if shard == 0:
+                    stop.set()
         def claim(self, candidates, **kw):
             with state_lock:
                 claim_attempts.append((stop.is_set(), [c.authorization_id for c in candidates]))
@@ -1475,13 +1496,19 @@ def test_shutdown_after_claim_leaves_row_leased(fake_store, monkeypatch, concurr
                 claims.extend(result)
             stop.set()
             return result
-        monkeypatch.setattr(worker, '_apply_slot', slot)
-        monkeypatch.setattr(SpannerSettleOutbox, 'claim_candidates', claim)
-        monkeypatch.setattr(drain, 'apply_frozen_settle', lambda row: applies.append(row) or ApplyOutcome.SETTLED_NOW)
-        monkeypatch.setattr(worker, 'claim_health_publish', lambda *args: False)
+        def record_apply(row):
+            with state_lock:
+                applies.append(row)
+            return ApplyOutcome.SETTLED_NOW
+        mp.setattr(worker, 'ThreadPoolExecutor', _watched_pool_factory(waits, errors, state_lock))
+        mp.setattr(worker, '_apply_slot', slot)
+        mp.setattr(SpannerSettleOutbox, 'claim_candidates', claim)
+        mp.setattr(drain, 'apply_frozen_settle', record_apply)
+        mp.setattr(worker, 'claim_health_publish', lambda *args: False)
         worker.run_worker(settings(settle_outbox_worker_concurrency=concurrency), stop)
     assert errors == []
     assert waits.waits == []
+    assert sum(waits.waits) == 0
     assert stop.is_set()
     assert claim_attempts == [(False, ['fast-0'])]
     assert len(claims) == 1 and applies == []
@@ -1601,30 +1628,35 @@ def test_shutdown_finishes_all_four_inflight_applies(fake_store, monkeypatch):
     for i, row in enumerate(db.settle_outbox.values()):
         row['queue_shard'] = i
     stop = threading.Event()
-    ready = threading.Barrier(4)
+    first_cycle_done = threading.Event()
+    ready = threading.Barrier(4, action=first_cycle_done.set)
     state_lock = threading.Lock()
-    applied, errors = [], []
-    with record_waits(clock=clock) as waits:
+    seen_applied, applied, errors = set(), [], []
+    with record_waits(clock=clock) as waits, pytest.MonkeyPatch.context() as mp:
         def apply(row):
             try:
-                with waits.unwatched():
-                    ready.wait(timeout=GUARD)
-                stop.set()
                 with state_lock:
                     applied.append(row.authorization_id)
+                    first = row.authorization_id not in seen_applied
+                    if first:
+                        seen_applied.add(row.authorization_id)
+                if first and not first_cycle_done.is_set():
+                    with waits.unwatched():
+                        ready.wait(timeout=GUARD)
+                stop.set()
                 return ApplyOutcome.SETTLED_NOW
-            except BaseException as exc:  # noqa: BLE001 - asserted on the test thread
-                with state_lock:
-                    errors.append(exc)
+            except BaseException:
                 ready.abort()
                 stop.set()
                 raise
-        monkeypatch.setattr(drain, 'apply_frozen_settle', apply)
-        monkeypatch.setattr(worker, 'claim_health_publish', lambda *args: False)
+        mp.setattr(worker, 'ThreadPoolExecutor', _watched_pool_factory(waits, errors, state_lock))
+        mp.setattr(drain, 'apply_frozen_settle', apply)
+        mp.setattr(worker, 'claim_health_publish', lambda *args: False)
         worker.run_worker(settings(settle_outbox_worker_concurrency=4), stop)
     assert errors == []
     assert waits.waits == []
-    assert set(applied) == {f'fast-{i}' for i in range(4)}
+    assert sum(waits.waits) == 0
+    assert Counter(applied) == Counter(f'fast-{i}' for i in range(4))
     assert sum(row['status'] == 'done' for row in db.settle_outbox.values()) == 4
     assert all(row['lease_owner'] is None for row in list(db.settle_outbox.values())[4:])
 
@@ -1876,7 +1908,7 @@ def test_unresolved_age_row_arriving_during_snapshot_read_emits_no_alert_or_inco
     box = _outbox(store)
     base = 1_791_244_801.0
     clock = [base]
-    monkeypatch.setattr(time, 'time', lambda: clock[0])
+    monkeypatch.setitem(_SCOPED_WALL, threading.current_thread(), lambda: clock[0])
 
     orig_snapshot = db.snapshot
 

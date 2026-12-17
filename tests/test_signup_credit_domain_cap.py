@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 
 from tests.fakes.postgres import postgres_store_on, sqlite_postgres_conn
 from tests.fakes.spanner import make_fake_store
-from tests.real_time_free import ready_barrier
+from tests.real_time_free import freeze_spanner_clock, ready_barrier
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.signup_gate import (
@@ -28,6 +28,11 @@ from trusted_router.signup_gate import (
 from trusted_router.storage import STORE, InMemoryStore
 from trusted_router.storage_postgres import PostgresStore
 from trusted_router.typed_balance import live_credit_summary
+
+
+@pytest.fixture(autouse=True)
+def _freeze_spanner_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    freeze_spanner_clock(monkeypatch)
 
 CREDIT = 300_000
 

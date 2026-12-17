@@ -16,10 +16,15 @@ from google.rpc.status_pb2 import Status
 from tests.fakes import authorize_sequential as frozen
 from tests.fakes.spanner import _FakeTransaction
 from tests.fakes.spanner_order import RESERVE_CREDIT, RESERVE_KEY, record_statements
-from tests.real_time_free import ready_barrier
+from tests.real_time_free import freeze_spanner_clock, ready_barrier
 from tests.test_spanner_batch_dml import NOW, _authorization, _database, _state
 from trusted_router import storage_gcp_authorize as current
 from trusted_router.storage_gcp_codec import json_body
+
+
+@pytest.fixture(autouse=True)
+def _freeze_spanner_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    freeze_spanner_clock(monkeypatch)
 
 
 @pytest.fixture

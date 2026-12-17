@@ -15,7 +15,7 @@ from typing import Any
 import httpx
 import pytest
 
-from tests.real_time_free import GUARD, FakeClock, WaitRecorder, record_waits
+from tests.real_time_free import GUARD, FakeClock, WaitRecorder, WatchingLock, record_waits
 from trusted_router.config import Settings
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.storage_models import ApiKey
@@ -241,6 +241,8 @@ def _timeout_frontdoor_events(
 
     def tracked_thread(*args: Any, **kwargs: Any) -> Any:
         thread = real_threading.Thread(*args, **kwargs)
+        if waits is not None:
+            waits.watch(thread)
         workers.append(thread)
         return thread
 
@@ -257,9 +259,7 @@ def _timeout_frontdoor_events(
     return real_done, workers
 
 
-def test_a_slow_membership_read_cannot_hold_the_caller_past_the_budget(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_a_slow_membership_read_cannot_hold_the_caller_past_the_budget() -> None:
     import threading as real_threading
 
     clock = FakeClock(1000.375)
@@ -267,32 +267,35 @@ def test_a_slow_membership_read_cannot_hold_the_caller_past_the_budget(
     release = real_threading.Event()
     worker_errors: list[str] = []
 
-    def slow_doors(_budget: float) -> tuple[str, ...]:
-        entered.set()
-        if not release.wait(timeout=GUARD):
-            worker_errors.append("slow_doors release wait timed out")
-        return ("10.0.0.1:8080",)
+    with record_waits(clock=clock) as waits, pytest.MonkeyPatch.context() as mp:
+        def slow_doors(_budget: float) -> tuple[str, ...]:
+            entered.set()
+            with waits.unwatched():
+                if not release.wait(timeout=GUARD):
+                    worker_errors.append("slow_doors release wait timed out")
+            return ("10.0.0.1:8080",)
 
-    client = fd.FrontDoorClient(
-        slow_doors,
-        timeout_seconds=0.2,
-        clock=clock.monotonic,
-        sleep=lambda seconds: time.sleep(seconds),
-        transport=_transport({"10.0.0.1:8080": _Door({"/v1/authorize": ADMIT})}),
-    )
-    with record_waits(clock=clock) as waits:
-        real_done, workers = _timeout_frontdoor_events(monkeypatch, entered, clock, waits)
+        client = fd.FrontDoorClient(
+            slow_doors,
+            timeout_seconds=0.2,
+            clock=clock.monotonic,
+            sleep=lambda seconds: time.sleep(seconds),
+            transport=_transport({"10.0.0.1:8080": _Door({"/v1/authorize": ADMIT})}),
+        )
+        client._lock = WatchingLock(client._lock)  # type: ignore[assignment]
+        real_done, workers = _timeout_frontdoor_events(mp, entered, clock, waits)
         try:
             assert client.authorize(workspace_id="ws", request="r", estimate=1, stream=False, boot=b"b") is None
-            assert waits.waits == pytest.approx([0.2])
-            assert sum(waits.waits) < 1.0
             assert not release.is_set()
         finally:
             release.set()
-            for worker in workers:
-                worker.join(timeout=GUARD)
-                assert not worker.is_alive()
+            with waits.unwatched():
+                for worker in workers:
+                    worker.join(timeout=GUARD)
+                    assert not worker.is_alive()
             client.close()
+    assert waits.waits == pytest.approx([0.2])
+    assert sum(waits.waits) == pytest.approx(0.2)
     assert worker_errors == []
     assert real_done.is_set()
 
@@ -346,6 +349,7 @@ def test_with_every_worker_busy_a_call_is_todays_path_at_once_and_is_never_sent_
             return real_threading.Thread(*args, **kwargs)
 
         # And every sleep or wait: the refused call falls back at once, with no backoff.
+        client._lock = WatchingLock(client._lock)  # type: ignore[assignment]
         monkeypatch.setattr(client, "_permits", Spy())
         monkeypatch.setattr(
             fd,
@@ -362,6 +366,7 @@ def test_with_every_worker_busy_a_call_is_todays_path_at_once_and_is_never_sent_
         assert asked == [((), {"blocking": False}, False)], "asked once, without waiting, and refused"
         assert started == [] and sent == [], "nothing started, nothing sent"
         assert waits.waits == [], "no backoff or blocking wait"
+        assert sum(waits.waits) == 0
         assert clock.monotonic() == 1000.375
         monkeypatch.undo()
         # Freed, the permits leave nothing behind that sends the call later, and
@@ -380,9 +385,7 @@ def test_with_every_worker_busy_a_call_is_todays_path_at_once_and_is_never_sent_
     assert sent == [("/v1/authorize", "next")]
 
 
-def test_a_worker_keeps_its_permit_until_its_call_ends_even_after_its_caller_left(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_a_worker_keeps_its_permit_until_its_call_ends_even_after_its_caller_left() -> None:
     """A worker holds its permit for as long as its request runs, past its
     caller's budget: the permits bound the requests in flight, not the
     callers waiting. The client's clock stands still, so the worker always
@@ -395,49 +398,51 @@ def test_a_worker_keeps_its_permit_until_its_call_ends_even_after_its_caller_lef
     entered = real_threading.Event()
     worker_errors: list[str] = []
 
-    def handle(request: httpx.Request) -> httpx.Response:
-        entered.set()
-        if not gate.wait(GUARD):
-            worker_errors.append("door gate wait timed out")
-        return httpx.Response(200, json=ADMIT)
+    with record_waits(clock=clock) as waits, pytest.MonkeyPatch.context() as mp:
+        def handle(request: httpx.Request) -> httpx.Response:
+            entered.set()
+            with waits.unwatched():
+                if not gate.wait(GUARD):
+                    worker_errors.append("door gate wait timed out")
+            return httpx.Response(200, json=ADMIT)
 
-    client = fd.FrontDoorClient(
-        lambda _b: ("10.0.0.1:8080",),
-        timeout_seconds=0.05,
-        clock=clock.monotonic,
-        sleep=lambda seconds: time.sleep(seconds),
-        transport=httpx.MockTransport(handle),
-    )
-    permits = client._permits
+        client = fd.FrontDoorClient(
+            lambda _b: ("10.0.0.1:8080",),
+            timeout_seconds=0.05,
+            clock=clock.monotonic,
+            sleep=lambda seconds: time.sleep(seconds),
+            transport=httpx.MockTransport(handle),
+        )
+        client._lock = WatchingLock(client._lock)  # type: ignore[assignment]
+        permits = client._permits
 
-    def free() -> int:
-        taken = 0
-        while permits.acquire(blocking=False):
-            taken += 1
-        for _ in range(taken):
-            permits.release()
-        return taken
+        def free() -> int:
+            taken = 0
+            while permits.acquire(blocking=False):
+                taken += 1
+            for _ in range(taken):
+                permits.release()
+            return taken
 
-    assert free() == fd.WORKERS
-    try:
-        with record_waits(clock=clock) as waits:
-            real_done, workers = _timeout_frontdoor_events(monkeypatch, entered, clock, waits)
-            try:
-                # The caller gives up at its budget; its worker is still at the door.
-                assert client.authorize(workspace_id="ws", request="r", estimate=1, stream=False, boot=b"b") is None
-                assert waits.waits == pytest.approx([0.05])
-                assert entered.is_set(), "the worker reached the door"
-                assert free() == fd.WORKERS - 1, "the worker still holds its permit"
-            finally:
-                gate.set()
+        assert free() == fd.WORKERS
+        real_done, workers = _timeout_frontdoor_events(mp, entered, clock, waits)
+        try:
+            # The caller gives up at its budget; its worker is still at the door.
+            assert client.authorize(workspace_id="ws", request="r", estimate=1, stream=False, boot=b"b") is None
+            assert entered.is_set(), "the worker reached the door"
+            assert free() == fd.WORKERS - 1, "the worker still holds its permit"
+        finally:
+            gate.set()
+            with waits.unwatched():
                 for worker in workers:
                     worker.join(timeout=GUARD)
                     assert not worker.is_alive()
-        assert worker_errors == []
-        assert real_done.wait(timeout=GUARD)
-        assert free() == fd.WORKERS, "the permit comes back when the call ends"
-    finally:
-        client.close()
+            client.close()
+    assert waits.waits == pytest.approx([0.05])
+    assert sum(waits.waits) == pytest.approx(0.05)
+    assert worker_errors == []
+    assert real_done.wait(timeout=GUARD)
+    assert free() == fd.WORKERS, "the permit comes back when the call ends"
 
 
 def test_a_late_answer_changes_no_breaker_either_way() -> None:

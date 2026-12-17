@@ -1,14 +1,24 @@
-"""Shared helpers for tests that must not depend on real elapsed time."""
+"""Shared helpers for tests that must not depend on real elapsed time.
+
+WaitRecorder observes Python timed waits on watched threads: time.sleep,
+time.monotonic, time.perf_counter (including direct bindings in loaded
+trusted_router modules), Condition.wait, Thread.join, and locks wrapped in
+WatchingLock. It cannot see CPU work or a block inside a C call that is not
+one of these, such as socket I/O, DNS lookups, or an unwrapped C lock.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import importlib
 import math
 import queue
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import Any
 
 # How long a test waits for what always comes. It only ends a test that hangs.
@@ -18,10 +28,16 @@ _REAL_SLEEP = time.sleep
 _REAL_MONOTONIC = time.monotonic
 _REAL_PERF_COUNTER = time.perf_counter
 _REAL_COND_WAIT = threading.Condition.wait
+_REAL_THREAD_JOIN = threading.Thread.join
 _PATCH_LOCK = threading.Lock()
 _PATCH_DEPTH = 0
 _ACTIVE_WAITS: dict[threading.Thread, WaitRecorder] = {}
+_REPLACED_GLOBALS: list[tuple[dict[str, Any], str, Any, Any]] = []
 _UNWATCHED = threading.local()
+_ANYIO_LOCK = threading.Lock()
+_ANYIO_LOOPS: dict[asyncio.AbstractEventLoop, FakeTimeLoop] = {}
+_ANYIO_MODULE: Any = None
+_REAL_ANYIO_START: Callable[[Any], None] | None = None
 
 
 class FakeClock:
@@ -52,29 +68,46 @@ class FakeClock:
 class WaitRecorder:
     """Records timed waits requested by watched threads without real waiting."""
 
-    def __init__(self, clock: FakeClock) -> None:
+    def __init__(self, clock: FakeClock, *, _is_loop: bool = False) -> None:
         self.clock = clock
         self.waits: list[float] = []
         self._lock = threading.Lock()
         self._threads: set[threading.Thread] = set()
+        self._previous: dict[threading.Thread, WaitRecorder] = {}
+        self._extra_clocks: set[FakeClock] = set()
+        self._is_loop = _is_loop
+        self._closed = False
 
     def watch(self, thread: threading.Thread) -> None:
         with _PATCH_LOCK:
+            if self._closed:
+                raise RuntimeError("WaitRecorder is closed")
             existing = _ACTIVE_WAITS.get(thread)
             assert existing is None or existing is self, "thread is already watched"
             _ACTIVE_WAITS[thread] = self
             self._threads.add(thread)
 
+    def _release_thread_locked(self, thread: threading.Thread) -> None:
+        if _ACTIVE_WAITS.get(thread) is self:
+            previous = self._previous.pop(thread, None)
+            if previous is not None and not previous._closed:
+                _ACTIVE_WAITS[thread] = previous
+            else:
+                del _ACTIVE_WAITS[thread]
+        else:
+            self._previous.pop(thread, None)
+
     def unwatch(self, thread: threading.Thread) -> None:
         with _PATCH_LOCK:
-            if _ACTIVE_WAITS.get(thread) is self:
-                del _ACTIVE_WAITS[thread]
+            self._release_thread_locked(thread)
             self._threads.discard(thread)
 
     @contextmanager
     def watch_current(self) -> Iterator[None]:
         thread = threading.current_thread()
         with _PATCH_LOCK:
+            if self._closed:
+                raise RuntimeError("WaitRecorder is closed")
             already = _ACTIVE_WAITS.get(thread) is self
             if not already:
                 assert _ACTIVE_WAITS.get(thread) is None, "thread is already watched"
@@ -95,12 +128,21 @@ class WaitRecorder:
         finally:
             _UNWATCHED.depth = depth
 
+    def _advance_extra_clocks(self, seconds: float) -> None:
+        with self._lock:
+            extras = tuple(self._extra_clocks)
+        for extra in extras:
+            extra.advance(seconds)
+
     def _on_sleep(self, seconds: float) -> None:
         if math.isnan(seconds) or seconds < 0:
             raise ValueError("sleep length must be non-negative")
         with self._lock:
             self.waits.append(seconds)
+            extras = tuple(self._extra_clocks)
         self.clock.sleep(seconds)
+        for extra in extras:
+            extra.advance(seconds)
 
     def _on_cond_wait(self, cond: threading.Condition, timeout: float) -> bool:
         if not cond._is_owned():  # type: ignore[attr-defined]
@@ -109,6 +151,7 @@ class WaitRecorder:
             with self._lock:
                 self.waits.append(timeout)
             self.clock.advance(timeout)
+            self._advance_extra_clocks(timeout)
         return False
 
     def _on_lock_timeout(self, timeout: float) -> None:
@@ -116,6 +159,14 @@ class WaitRecorder:
             self.waits.append(timeout)
         if timeout > 0:
             self.clock.advance(timeout)
+            self._advance_extra_clocks(timeout)
+
+    def _on_join_timeout(self, timeout: float) -> None:
+        if timeout > 0:
+            with self._lock:
+                self.waits.append(timeout)
+            self.clock.advance(timeout)
+            self._advance_extra_clocks(timeout)
 
 
 def _current_recorder() -> WaitRecorder | None:
@@ -153,6 +204,38 @@ def _wrap_cond_wait(self: threading.Condition, timeout: float | None = None) -> 
     return recorder._on_cond_wait(self, timeout)
 
 
+def _wrap_thread_join(self: threading.Thread, timeout: float | None = None) -> None:
+    recorder = _current_recorder()
+    if recorder is None or timeout is None:
+        _REAL_THREAD_JOIN(self, timeout)
+        return
+    _REAL_THREAD_JOIN(self, 0)
+    if not self.is_alive():
+        return
+    recorder._on_join_timeout(timeout)
+
+
+_REAL_TO_WRAP: dict[int, tuple[Any, Any]] = {
+    id(_REAL_SLEEP): (_REAL_SLEEP, _wrap_sleep),
+    id(_REAL_MONOTONIC): (_REAL_MONOTONIC, _wrap_monotonic),
+    id(_REAL_PERF_COUNTER): (_REAL_PERF_COUNTER, _wrap_perf_counter),
+}
+_WRAP_TO_REAL: dict[int, tuple[Any, Any]] = {
+    id(_wrap_sleep): (_wrap_sleep, _REAL_SLEEP),
+    id(_wrap_monotonic): (_wrap_monotonic, _REAL_MONOTONIC),
+    id(_wrap_perf_counter): (_wrap_perf_counter, _REAL_PERF_COUNTER),
+}
+
+
+def _trusted_router_dicts() -> Iterator[dict[str, Any]]:
+    for name, module in list(sys.modules.items()):
+        if module is None or (name != "trusted_router" and not name.startswith("trusted_router.")):
+            continue
+        mod_dict = getattr(module, "__dict__", None)
+        if isinstance(mod_dict, dict):
+            yield mod_dict
+
+
 def _install_wait_patches() -> None:
     global _PATCH_DEPTH
     if _PATCH_DEPTH == 0:
@@ -164,6 +247,9 @@ def _install_wait_patches() -> None:
         assert threading.Condition.wait is _REAL_COND_WAIT, (
             f"Condition.wait already replaced: {threading.Condition.wait!r}"
         )
+        assert threading.Thread.join is _REAL_THREAD_JOIN, (
+            f"Thread.join already replaced: {threading.Thread.join!r}"
+        )
         assert queue.time is _REAL_MONOTONIC, f"queue.time already replaced: {queue.time!r}"  # type: ignore[attr-defined]
         assert threading._time is _REAL_MONOTONIC, (  # type: ignore[attr-defined]
             f"threading._time already replaced: {threading._time!r}"  # type: ignore[attr-defined]
@@ -172,13 +258,22 @@ def _install_wait_patches() -> None:
         time.monotonic = _wrap_monotonic
         time.perf_counter = _wrap_perf_counter
         threading.Condition.wait = _wrap_cond_wait  # type: ignore[method-assign]
+        threading.Thread.join = _wrap_thread_join  # type: ignore[method-assign]
         queue.time = _wrap_monotonic  # type: ignore[attr-defined]
         threading._time = _wrap_monotonic  # type: ignore[attr-defined]
+        for mod_dict in _trusted_router_dicts():
+            for attr, value in list(mod_dict.items()):
+                pair = _REAL_TO_WRAP.get(id(value))
+                if pair is not None and value is pair[0]:
+                    real, wrap = pair
+                    mod_dict[attr] = wrap
+                    _REPLACED_GLOBALS.append((mod_dict, attr, real, wrap))
     else:
         assert time.sleep is _wrap_sleep
         assert time.monotonic is _wrap_monotonic
         assert time.perf_counter is _wrap_perf_counter
         assert threading.Condition.wait is _wrap_cond_wait
+        assert threading.Thread.join is _wrap_thread_join
         assert queue.time is _wrap_monotonic  # type: ignore[attr-defined]
         assert threading._time is _wrap_monotonic  # type: ignore[attr-defined]
     _PATCH_DEPTH += 1
@@ -186,18 +281,70 @@ def _install_wait_patches() -> None:
 
 def _uninstall_wait_patches(recorder: WaitRecorder) -> None:
     global _PATCH_DEPTH
+    recorder._closed = True
     for thread in list(recorder._threads):
-        if _ACTIVE_WAITS.get(thread) is recorder:
-            del _ACTIVE_WAITS[thread]
+        recorder._release_thread_locked(thread)
     recorder._threads.clear()
+    recorder._previous.clear()
     _PATCH_DEPTH -= 1
     if _PATCH_DEPTH == 0:
+        for mod_dict, attr, real, wrap in reversed(_REPLACED_GLOBALS):
+            if mod_dict.get(attr) is wrap:
+                mod_dict[attr] = real
+        _REPLACED_GLOBALS.clear()
+        for mod_dict in _trusted_router_dicts():
+            for attr, value in list(mod_dict.items()):
+                pair = _WRAP_TO_REAL.get(id(value))
+                if pair is not None and value is pair[0]:
+                    mod_dict[attr] = pair[1]
         time.sleep = _REAL_SLEEP
         time.monotonic = _REAL_MONOTONIC
         time.perf_counter = _REAL_PERF_COUNTER
         threading.Condition.wait = _REAL_COND_WAIT  # type: ignore[method-assign]
+        threading.Thread.join = _REAL_THREAD_JOIN  # type: ignore[method-assign]
         queue.time = _REAL_MONOTONIC  # type: ignore[attr-defined]
         threading._time = _REAL_MONOTONIC  # type: ignore[attr-defined]
+
+
+@contextmanager
+def _record_waits(
+    threads: Iterable[threading.Thread] | None = None,
+    *,
+    clock: FakeClock | None = None,
+    is_loop: bool = False,
+) -> Iterator[WaitRecorder]:
+    recorder = WaitRecorder(clock if clock is not None else FakeClock(), _is_loop=is_loop)
+    current = threading.current_thread()
+    initial = (current,) if threads is None else tuple(threads)
+    installed = False
+    try:
+        with _PATCH_LOCK:
+            previous: dict[threading.Thread, WaitRecorder] = {}
+            for thread in initial:
+                existing = _ACTIVE_WAITS.get(thread)
+                if existing is not None:
+                    if existing._is_loop and not is_loop and thread is current:
+                        previous[thread] = existing
+                    else:
+                        raise AssertionError("thread is already watched")
+            _install_wait_patches()
+            installed = True
+            for thread, prev in previous.items():
+                recorder._previous[thread] = prev
+                if clock is None:
+                    recorder.clock = prev.clock
+                elif prev.clock is not recorder.clock:
+                    recorder._extra_clocks.add(prev.clock)
+            for thread in initial:
+                _ACTIVE_WAITS[thread] = recorder
+                recorder._threads.add(thread)
+        yield recorder
+    finally:
+        with _PATCH_LOCK:
+            if installed:
+                _uninstall_wait_patches(recorder)
+            else:
+                recorder._closed = True
 
 
 @contextmanager
@@ -211,36 +358,109 @@ def record_waits(
     Defaults to the entering thread when ``threads`` is None. Other threads keep
     calling the original primitives untouched.
     """
-    recorder = WaitRecorder(clock if clock is not None else FakeClock())
-    initial = (threading.current_thread(),) if threads is None else tuple(threads)
-    installed = False
-    try:
-        with _PATCH_LOCK:
-            for thread in initial:
-                assert thread not in _ACTIVE_WAITS, "thread is already watched"
-            _install_wait_patches()
-            installed = True
-            for thread in initial:
-                _ACTIVE_WAITS[thread] = recorder
-                recorder._threads.add(thread)
+    with _record_waits(threads=threads, clock=clock) as recorder:
         yield recorder
-    finally:
-        if installed:
-            with _PATCH_LOCK:
-                _uninstall_wait_patches(recorder)
+
+
+def freeze_spanner_clock(
+    monkeypatch: Any,
+    *,
+    clock: FakeClock | None = None,
+    freeze_drain: bool = False,
+) -> FakeClock:
+    """Keep storage_gcp_io (and optionally settle_outbox_drain._monotonic) on one
+    FakeClock across setup and worker threads.
+
+    On a thread watched by record_waits(), reads and sleeps delegate to that
+    recorder's clock so timed waits stay recorded.
+    """
+    from trusted_router import storage_gcp_io
+
+    frozen = clock if clock is not None else FakeClock()
+
+    def monotonic() -> float:
+        recorder = _current_recorder()
+        return recorder.clock.monotonic() if recorder is not None else frozen.monotonic()
+
+    def perf_counter() -> float:
+        recorder = _current_recorder()
+        return recorder.clock.perf_counter() if recorder is not None else frozen.perf_counter()
+
+    def sleep(seconds: float) -> None:
+        recorder = _current_recorder()
+        if recorder is not None:
+            recorder._on_sleep(seconds)
+        else:
+            frozen.sleep(seconds)
+
+    monkeypatch.setattr(
+        storage_gcp_io,
+        "time",
+        SimpleNamespace(monotonic=monotonic, perf_counter=perf_counter, sleep=sleep),
+    )
+    if freeze_drain:
+        from trusted_router.services import settle_outbox_drain
+
+        monkeypatch.setattr(settle_outbox_drain, "_monotonic", monotonic)
+    return frozen
+
+
+def _wrap_anyio_start(self: Any) -> None:
+    loop = getattr(self, "loop", None)
+    with _ANYIO_LOCK:
+        owner = _ANYIO_LOOPS.get(loop) if loop is not None else None
+        if owner is not None:
+            owner._anyio_workers.add(self)
+            recorder = owner._worker_recorder
+            if recorder is not None:
+                recorder.watch(self)
+    assert _REAL_ANYIO_START is not None
+    _REAL_ANYIO_START(self)
+
+
+def _register_anyio_loop(loop: FakeTimeLoop) -> None:
+    global _ANYIO_MODULE, _REAL_ANYIO_START
+    module = _ANYIO_MODULE
+    if module is None:
+        module = importlib.import_module("anyio._backends._asyncio")
+    with _ANYIO_LOCK:
+        if not _ANYIO_LOOPS:
+            _ANYIO_MODULE = module
+            _REAL_ANYIO_START = module.WorkerThread.start
+            module.WorkerThread.start = _wrap_anyio_start
+        _ANYIO_LOOPS[loop] = loop
+
+
+def _unregister_anyio_loop(loop: FakeTimeLoop) -> list[Any]:
+    global _REAL_ANYIO_START
+    with _ANYIO_LOCK:
+        owner = _ANYIO_LOOPS.pop(loop, None)
+        workers = list(owner._anyio_workers) if owner is not None else []
+        if owner is not None:
+            owner._anyio_workers.clear()
+            owner._worker_recorder = None
+        if not _ANYIO_LOOPS and _ANYIO_MODULE is not None and _REAL_ANYIO_START is not None:
+            if _ANYIO_MODULE.WorkerThread.start is _wrap_anyio_start:
+                _ANYIO_MODULE.WorkerThread.start = _REAL_ANYIO_START
+            _REAL_ANYIO_START = None
+        return workers
 
 
 class FakeTimeLoop(asyncio.SelectorEventLoop):
     """An event loop whose time stands still while anything is ready to run,
     and then is the next timer's: asyncio.run(main(), loop_factory=FakeTimeLoop).
-    With no timer left it waits for another thread to call it; not for code that
-    waits for a thread under a timeout, which would end at once."""
+    The loop thread is watched while running so blocking timed waits also move
+    loop.time(). With no timer left it waits for another thread to call it; not
+    for code that waits for a thread under a timeout, which would end at once."""
 
     def __init__(self) -> None:
         super().__init__()
-        self._now = 1000.375
+        self._clock = FakeClock(1000.375)
         self._clock_lock = threading.Lock()
         self._post_seq = 0
+        self._anyio_workers: set[Any] = set()
+        self._worker_recorder: WaitRecorder | None = None
+        _register_anyio_loop(self)
         selector = self._selector  # type: ignore[attr-defined]
         select = selector.select
 
@@ -259,10 +479,48 @@ class FakeTimeLoop(asyncio.SelectorEventLoop):
                     and not self._ready  # type: ignore[attr-defined]
                     and not self._stopping  # type: ignore[attr-defined]
                 ):
-                    self._now += timeout
+                    self._clock.advance(timeout)
             return ready
 
         selector.select = skip
+
+    def run_forever(self) -> None:
+        thread = threading.current_thread()
+        with _PATCH_LOCK:
+            existing = _ACTIVE_WAITS.get(thread)
+        if existing is not None:
+            added = existing.clock is not self._clock
+            if added:
+                with existing._lock:
+                    existing._extra_clocks.add(self._clock)
+            try:
+                super().run_forever()
+            finally:
+                if added:
+                    with existing._lock:
+                        existing._extra_clocks.discard(self._clock)
+            return
+        with _record_waits(clock=self._clock, is_loop=True):
+            super().run_forever()
+
+    @contextmanager
+    def watch_workers(self, recorder: WaitRecorder) -> Iterator[set[Any]]:
+        """Watch every AnyIO worker thread started for this loop from its start."""
+        with _ANYIO_LOCK:
+            self._worker_recorder = recorder
+            existing = list(self._anyio_workers)
+            for worker in existing:
+                recorder.watch(worker)
+        try:
+            yield self._anyio_workers
+        finally:
+            with _ANYIO_LOCK:
+                if self._worker_recorder is recorder:
+                    self._worker_recorder = None
+
+    def owns_worker(self, thread: threading.Thread) -> bool:
+        with _ANYIO_LOCK:
+            return thread in self._anyio_workers
 
     def call_soon_threadsafe(
         self, callback: Callable[..., Any], *args: Any, context: Any = None
@@ -276,9 +534,20 @@ class FakeTimeLoop(asyncio.SelectorEventLoop):
         del timeout
         await super().shutdown_default_executor(timeout=None)
 
+    def close(self) -> None:
+        workers = _unregister_anyio_loop(self)
+        try:
+            for worker in workers:
+                if worker.is_alive() and not getattr(worker, "stopping", False):
+                    worker.stop()
+                if worker.ident is not None:
+                    _REAL_THREAD_JOIN(worker, GUARD)
+                assert not worker.is_alive(), "AnyIO worker thread did not exit"
+        finally:
+            super().close()
+
     def time(self) -> float:
-        with self._clock_lock:
-            return self._now
+        return self._clock.monotonic()
 
 
 class WakeableQueue(queue.Queue[Any]):
@@ -311,12 +580,14 @@ class WakeableQueue(queue.Queue[Any]):
             if block:
                 self.timeouts.append(timeout)
             while not self._qsize():
-                if not block or self._closed:
+                if not block:
+                    raise queue.Empty
+                self.idle.set()
+                if self._closed:
                     raise queue.Empty
                 if self._expired:
                     self._expired -= 1
                     raise queue.Empty
-                self.idle.set()
                 assert _REAL_COND_WAIT(self.not_empty, GUARD)
             item = self._get()
             self.not_full.notify()
@@ -330,7 +601,7 @@ def _parse_acquire_args(blocking: bool = True, timeout: float = -1) -> tuple[boo
 class WatchingLock:
     """A lock that records timeouts and tells of each caller that waits for it."""
 
-    def __init__(self, inner: Any, on_contend: Callable[[], object]) -> None:
+    def __init__(self, inner: Any, on_contend: Callable[[], object] | None = None) -> None:
         self._inner = inner
         self._on_contend = on_contend
         self.timeouts: list[float] = []
@@ -355,7 +626,8 @@ class WatchingLock:
             if recorder is not None:
                 recorder._on_lock_timeout(timeout)
                 return False
-        self._on_contend()
+        if self._on_contend is not None:
+            self._on_contend()
         return bool(self._inner.acquire(*args, **kwargs))
 
     def release(self) -> None:
@@ -426,7 +698,7 @@ def run_threads(
     def join_all() -> None:
         for thread in threads:
             if thread.ident is not None:
-                thread.join(timeout=GUARD)
+                _REAL_THREAD_JOIN(thread, GUARD)
 
     if db is None:
         try:

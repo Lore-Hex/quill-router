@@ -14,13 +14,18 @@ from google.rpc.status_pb2 import Status
 
 from tests.fakes import settle_c1_main as main
 from tests.fakes.spanner import _FakeTransaction, _Row
-from tests.real_time_free import ready_barrier
+from tests.real_time_free import freeze_spanner_clock, ready_barrier
 from tests.test_settle_speculative_batch import clone, fixture, invoke, state
 from tests.test_spanner_batch_dml import NOW
 from trusted_router import storage_gcp_authorize as current
 from trusted_router import storage_gcp_settle_outbox as outbox
 from trusted_router.storage_gcp_codec import json_body
 from trusted_router.storage_models import CreditAccount, TrustEvent
+
+
+@pytest.fixture(autouse=True)
+def _freeze_spanner_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    freeze_spanner_clock(monkeypatch)
 
 SCENARIOS = [
     'ordinary', 'equal', 'overrun', 'refund', 'replay_settled', 'replay_refunded',

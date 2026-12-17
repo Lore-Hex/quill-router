@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pytest_httpx import HTTPXMock
 
-from tests.real_time_free import GUARD, FakeClock
+from tests.real_time_free import FakeClock, FakeTimeLoop
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.services.trust_release import (
@@ -1034,41 +1034,52 @@ def test_trust_page_fetches_the_plane_records_concurrently(httpx_mock: HTTPXMock
     # no measurement for that plane.
     import asyncio
 
+    import httpx
+
     pcr0, hostdata = "ab" * 48, "44" * 32
     arrived: set[str] = set()
-    both = asyncio.Event()
 
-    def answering_after_both(plane: str, body: dict[str, object]):
+    def answering_after_both(plane: str, body: dict[str, object], both: asyncio.Event):
         async def callback(request):  # type: ignore[no-untyped-def]
-            import httpx
-
             arrived.add(plane)
             if len(arrived) == 2:
                 both.set()
             try:
-                await asyncio.wait_for(both.wait(), timeout=GUARD)
+                await asyncio.wait_for(both.wait(), timeout=3.0)
             except TimeoutError:
                 return httpx.Response(503, request=request)
             return httpx.Response(200, request=request, json=body)
         return callback
 
-    httpx_mock.add_callback(
-        answering_after_both("aws", _aws_upstream(pcr0, [pcr0])),
-        url=re.compile(r"https://trust\.example/aws\.json\?tr_cache_bucket=\d+"),
-    )
-    httpx_mock.add_callback(
-        answering_after_both("azure", _azure_upstream(hostdata)),
-        url=re.compile(r"https://trust\.example/azure\.json\?tr_cache_bucket=\d+"),
-    )
     settings = Settings(
         environment="test",
         trust_gcp_image_digest="sha256:" + "00" * 32,
         trust_aws_release_url="https://trust.example/aws.json",
         trust_azure_release_url="https://trust.example/azure.json",
     )
-    with TestClient(create_app(settings, init_observability=False)) as client:
-        page = client.get("/trust")
+    app = create_app(settings, init_observability=False)
 
+    async def scenario() -> tuple[httpx.Response, float]:
+        loop = asyncio.get_running_loop()
+        both = asyncio.Event()
+        httpx_mock.add_callback(
+            answering_after_both("aws", _aws_upstream(pcr0, [pcr0]), both),
+            url=re.compile(r"https://trust\.example/aws\.json\?tr_cache_bucket=\d+"),
+        )
+        httpx_mock.add_callback(
+            answering_after_both("azure", _azure_upstream(hostdata), both),
+            url=re.compile(r"https://trust\.example/azure\.json\?tr_cache_bucket=\d+"),
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            began = loop.time()
+            response = await client.get("/trust")
+            return response, loop.time() - began
+
+    page, took = asyncio.run(scenario(), loop_factory=FakeTimeLoop)
+
+    assert took == 0
     assert arrived == {"aws", "azure"}
     assert pcr0 in page.text
     assert hostdata in page.text

@@ -40,7 +40,7 @@ from contextlib import suppress
 
 import pytest
 
-from tests.real_time_free import GUARD, record_waits
+from tests.real_time_free import GUARD, WaitRecorder, WatchingLock, record_waits
 from trusted_router.axiom_config import (
     _DroppingQueueHandler,
     _make_axiom_shutdown,
@@ -74,11 +74,17 @@ class _BlockingShipper(logging.Handler):
         self.thread_id: int | None = None
         self.received: list[logging.LogRecord] = []
         self.errors: list[str] = []
+        self.waits: WaitRecorder | None = None
 
     def emit(self, record: logging.LogRecord) -> None:
         self.thread_id = threading.get_ident()
         self.started.set()
-        if not self.release_event.wait(timeout=GUARD):
+        if self.waits is not None:
+            with self.waits.unwatched():
+                released = self.release_event.wait(timeout=GUARD)
+        else:
+            released = self.release_event.wait(timeout=GUARD)
+        if not released:
             self.errors.append("blocking shipper release wait timed out")
             return
         self.received.append(record)
@@ -104,9 +110,9 @@ def test_emitting_does_not_wait_for_the_shipper() -> None:
     """The property the whole change exists for."""
     shipper = _BlockingShipper()
     handler, listener = build_axiom_pipeline(shipper, resolved_level=logging.INFO)
-    listener.start()
-    worker = listener._thread
-    assert worker is not None
+    listener._lifecycle_lock = WatchingLock(listener._lifecycle_lock)  # type: ignore[assignment]
+    if handler.lock is not None:
+        handler.lock = WatchingLock(handler.lock)  # type: ignore[assignment]
     test_thread_id = threading.get_ident()
     emitting_thread_ids: list[int] = []
     emit_errors: list[BaseException] = []
@@ -121,12 +127,25 @@ def test_emitting_does_not_wait_for_the_shipper() -> None:
         finally:
             emit_returned.set()
 
-    emitter = threading.Thread(target=emit_record, daemon=True)
-    with record_waits(threads=(emitter,)) as waits:
+    with record_waits() as waits:
+        shipper.waits = waits
+        original_monitor = listener._monitor
+
+        def watched_monitor() -> None:
+            with waits.watch_current():
+                original_monitor()
+
+        listener._monitor = watched_monitor  # type: ignore[method-assign]
+        listener.start()
+        worker = listener._thread
+        assert worker is not None
+        emitter = threading.Thread(target=emit_record, daemon=True)
+        waits.watch(emitter)
         emitter.start()
         try:
-            assert shipper.started.wait(timeout=GUARD), "record never reached the shipper"
-            assert emit_returned.wait(timeout=GUARD), "emit waited for the blocked shipper"
+            with waits.unwatched():
+                assert shipper.started.wait(timeout=GUARD), "record never reached the shipper"
+                assert emit_returned.wait(timeout=GUARD), "emit waited for the blocked shipper"
             assert not shipper.release_event.is_set(), "shipper was released before emit returned"
             assert not shipper.finished.is_set(), "emit waited for the blocked shipper"
             assert shipper.thread_id != test_thread_id, "shipping ran on the test thread"
@@ -134,14 +153,16 @@ def test_emitting_does_not_wait_for_the_shipper() -> None:
             assert shipper.thread_id == worker.ident
         finally:
             shipper.release_event.set()
-            emitter.join(timeout=GUARD)
-            listener.enqueue_sentinel()
-            worker.join(timeout=GUARD)
+            with waits.unwatched():
+                emitter.join(timeout=GUARD)
+                listener.enqueue_sentinel()
+                worker.join(timeout=GUARD)
             assert not emitter.is_alive(), "emitting thread did not stop"
             assert not worker.is_alive(), "shipper worker did not stop"
 
     assert emit_errors == []
     assert waits.waits == []
+    assert sum(waits.waits) == 0
     assert shipper.errors == []
     assert shipper.finished.is_set()
     assert len(shipper.received) == 1
@@ -454,6 +475,8 @@ def test_shutdown_drains_then_flushes_once_and_is_safe_to_repeat(
 def test_a_full_queue_drops_instead_of_blocking() -> None:
     """Backpressure must cost observability, never latency."""
     handler = _DroppingQueueHandler(queue.Queue(maxsize=1))
+    if handler.lock is not None:
+        handler.lock = WatchingLock(handler.lock)  # type: ignore[assignment]
     handler.handle(_record("first"))
     returned = threading.Event()
     errors: list[BaseException] = []
@@ -483,6 +506,7 @@ def test_a_full_queue_drops_instead_of_blocking() -> None:
     assert not caller.is_alive()
     assert errors == []
     assert waits.waits == []
+    assert sum(waits.waits) == 0
 
 
 def test_the_idempotency_guard_knows_the_handler_that_is_actually_attached() -> None:

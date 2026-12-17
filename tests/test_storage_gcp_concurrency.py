@@ -9,13 +9,22 @@ transactions are no longer part of the GCP backend after C1.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import threading
 
+import pytest
+
 from tests.fakes.spanner import make_fake_store
-from tests.real_time_free import run_threads
+from tests.real_time_free import freeze_spanner_clock, run_threads
+from trusted_router import storage_gcp_wallet_challenges, storage_models
 from trusted_router.storage import ApiKey, CreditAccount
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
+
+
+@pytest.fixture(autouse=True)
+def _freeze_spanner_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    freeze_spanner_clock(monkeypatch)
 
 
 def _seed_credit(store, workspace_id: str, total_microdollars: int) -> None:
@@ -65,7 +74,12 @@ def test_concurrent_stripe_credit_is_idempotent_under_retries() -> None:
     assert db.aborts >= n - 1, f"expected >= {n - 1} aborts, got {db.aborts}"
 
 
-def test_concurrent_wallet_challenge_issuance_keeps_only_one_active_nonce() -> None:
+def test_concurrent_wallet_challenge_issuance_keeps_only_one_active_nonce(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixed_now = dt.datetime(2026, 12, 15, 12, 0, 0, tzinfo=dt.UTC)
+    monkeypatch.setattr(storage_models, "utcnow", lambda: fixed_now)
+    monkeypatch.setattr(storage_gcp_wallet_challenges, "utcnow", lambda: fixed_now)
     address = "0x" + "a" * 40
     n = 16
     store, db = make_fake_store()

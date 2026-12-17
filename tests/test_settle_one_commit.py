@@ -51,7 +51,7 @@ from tests.fakes.spanner import (
     make_fake_store,
 )
 from tests.fakes.spanner_order import credit_before_key, record_statements, transaction_statements
-from tests.real_time_free import GUARD, FakeClock, record_waits
+from tests.real_time_free import GUARD, FakeClock, freeze_spanner_clock, record_waits
 from tests.test_authorize_speculative_batch import configured_sdk  # noqa: F401  (fixture)
 from tests.test_settle_speculative_batch import clone, invoke
 from tests.test_settle_speculative_batch import state as finalize_state
@@ -88,16 +88,27 @@ INTERNAL = Settings(
 )
 
 
+class _FrozenDateTime(dt.datetime):
+    @classmethod
+    def now(cls, tz: Any = None) -> dt.datetime:
+        return NOW.astimezone(tz) if tz is not None else NOW.replace(tzinfo=None)
+
+
+_FROZEN_DT = SimpleNamespace(**{**vars(dt), "datetime": _FrozenDateTime})
+
+
 def _iso(value: dt.datetime) -> str:
     return value.isoformat().replace("+00:00", "Z")
+
+
+@pytest.fixture(autouse=True)
+def _freeze_spanner_io(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
+    return freeze_spanner_clock(monkeypatch, freeze_drain=True)
 
 
 @pytest.fixture
 def frozen_outbox_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(outbox, "_iso_now", lambda: NOW_Z)
-    monkeypatch.setattr(
-        outbox, "_iso_after_seconds", lambda seconds: _iso(NOW + timedelta(seconds=seconds)),
-    )
 
 
 # ── storage level: one commit == the two-commit settle, statement for statement ──
@@ -806,19 +817,11 @@ def test_a_contended_one_commit_defers_to_the_drain_and_charges_once(
         inline_calls.append("tr_finalize")
         raise RuntimeError("inline finalize")
 
-    class _FrozenDateTime(dt.datetime):
-        @classmethod
-        def now(cls, tz: Any = None) -> dt.datetime:
-            return NOW.astimezone(tz) if tz is not None else NOW.replace(tzinfo=None)
-
     with pytest.MonkeyPatch.context() as patch:
         attempts, clock = _contend_one_commit(
             patch, error, tags={"tr_settle_one_commit"}, patch_io_time=False
         )
         patch.setattr(outbox, "_iso_now", lambda: NOW_Z)
-        patch.setattr(
-            outbox, "_iso_after_seconds", lambda seconds: _iso(NOW + timedelta(seconds=seconds))
-        )
         patch.setattr(type(store), "typed_finalize_gateway_authorization_result", inline_finalize)
         log = CommitLog(patch)
 
@@ -831,11 +834,12 @@ def test_a_contended_one_commit_defers_to_the_drain_and_charges_once(
         assert log.take() == ["auto:SpannerSettleOutbox.enqueue.insert_txn"]
     if isinstance(error, Aborted):
         assert len(attempts) == 8
-        assert waits.waits == pytest.approx(_ONE_COMMIT_EXPECTED_SLEEPS)
-        assert sum(waits.waits) == pytest.approx(_ONE_COMMIT_MAX_SLEEP)
+        assert waits.waits == pytest.approx([0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 1.35])
+        assert sum(waits.waits) == pytest.approx(4.5)
     else:
         assert len(attempts) == 1
         assert waits.waits == []
+        assert sum(waits.waits) == 0
     assert inline_calls == []
     aid = authorized["authorization_id"]
     row = db.settle_outbox[(aid, "settle")]
@@ -847,7 +851,7 @@ def test_a_contended_one_commit_defers_to_the_drain_and_charges_once(
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(outbox, "_iso_now", lambda: NOW_Z)
-        patch.setattr(drain_mod, "dt", SimpleNamespace(**{**vars(dt), "datetime": _FrozenDateTime}))
+        patch.setattr(drain_mod, "dt", _FROZEN_DT)
         first = drain_mod.drain_settle_outbox(10)
         assert first["outcomes"] == {ApplyOutcome.SETTLED_NOW: 1}
         assert drain_mod.drain_settle_outbox(10)["claimed"] == 0
@@ -881,11 +885,6 @@ def test_a_contended_refund_is_due_at_once_and_drains_to_a_full_release(
     drain releases the hold without waiting out the inline-race grace."""
     _store, db, key = prod_store
     authorized = _authorize_route(key, "one-commit-contended-refund")
-    class _FrozenDateTime(dt.datetime):
-        @classmethod
-        def now(cls, tz: Any = None) -> dt.datetime:
-            return NOW.astimezone(tz) if tz is not None else NOW.replace(tzinfo=None)
-
     with pytest.MonkeyPatch.context() as patch:
         attempts, clock = _contend_one_commit(
             patch, Aborted("wounded on the credit row"), patch_io_time=False
@@ -893,7 +892,9 @@ def test_a_contended_refund_is_due_at_once_and_drains_to_a_full_release(
         patch.setattr(outbox, "_iso_now", lambda: NOW_Z)
         with record_waits(clock=clock) as waits:
             data, _tasks = _settle_route(authorized, success=False)
-    assert len(attempts) == 8 and waits.waits == pytest.approx(_ONE_COMMIT_EXPECTED_SLEEPS)
+    assert len(attempts) == 8
+    assert waits.waits == pytest.approx([0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 1.35])
+    assert sum(waits.waits) == pytest.approx(4.5)
     assert data["disposition"] == "intent_durable"
     aid = authorized["authorization_id"]
     row = db.settle_outbox[(aid, "refund")]
@@ -904,7 +905,7 @@ def test_a_contended_refund_is_due_at_once_and_drains_to_a_full_release(
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(outbox, "_iso_now", lambda: NOW_Z)
-        patch.setattr(drain_mod, "dt", SimpleNamespace(**{**vars(dt), "datetime": _FrozenDateTime}))
+        patch.setattr(drain_mod, "dt", _FROZEN_DT)
         drained = drain_mod.drain_settle_outbox(10)
     assert drained["claimed"] == 1
     assert db.settle_outbox[(aid, "refund")]["status"] == "done"
@@ -971,7 +972,10 @@ def test_a_deferred_then_drained_settle_books_what_the_inline_settle_books(
     assert len(attempts) == 8 and clock.sleeps == pytest.approx(_ONE_COMMIT_EXPECTED_SLEEPS)
     assert data["disposition"] == "intent_durable"
     db.settle_outbox[(deferred["authorization_id"], "settle")]["next_attempt_at"] = "2000-01-01T00:00:00Z"
-    assert drain_mod.drain_settle_outbox(10)["outcomes"] == {ApplyOutcome.SETTLED_NOW: 1}
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(outbox, "_iso_now", lambda: NOW_Z)
+        patch.setattr(drain_mod, "dt", _FROZEN_DT)
+        assert drain_mod.drain_settle_outbox(10)["outcomes"] == {ApplyOutcome.SETTLED_NOW: 1}
     deferred_delta = tuple(a - b for a, b in zip(_money(db, "ws-one-commit", key.hash), before, strict=True))
     deferred_records = tuple(a - b for a, b in zip(records(), before_records, strict=True))
     deferred_generation = next(

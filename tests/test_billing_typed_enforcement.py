@@ -23,7 +23,7 @@ from typing import Any
 import pytest
 
 from tests.fakes.spanner import make_fake_store
-from tests.real_time_free import run_threads
+from tests.real_time_free import freeze_spanner_clock, run_threads
 from trusted_router.spend_windows import utcnow, window_floors
 from trusted_router.storage import CreditAccount
 from trusted_router.storage_gcp_counter_dml import release_credit, reserve_credit
@@ -31,6 +31,11 @@ from trusted_router.storage_gcp_counter_reconcile import audit_typed_invariants
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
 from trusted_router.storage_models import GatewayAuthorization, Generation
 from trusted_router.types import UsageType
+
+
+@pytest.fixture(autouse=True)
+def _freeze_spanner_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    freeze_spanner_clock(monkeypatch)
 
 
 def _floors() -> dict:

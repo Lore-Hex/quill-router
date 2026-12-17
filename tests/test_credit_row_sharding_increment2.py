@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from tests.fakes.spanner import make_fake_store
-from tests.real_time_free import GUARD, WatchingLock
+from tests.real_time_free import GUARD, WatchingLock, freeze_spanner_clock
 from trusted_router.storage_gcp_authorize import AuthorizeOutcome, authorize_atomic
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE, KEY_LIMIT_TABLE
 from trusted_router.storage_gcp_credit_shards import (
@@ -17,6 +17,11 @@ from trusted_router.storage_gcp_credit_shards import (
     randomized_credit_shards,
 )
 from trusted_router.storage_models import CreditAccount
+
+
+@pytest.fixture(autouse=True)
+def _freeze_spanner_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    freeze_spanner_clock(monkeypatch)
 
 
 def _credit_row(

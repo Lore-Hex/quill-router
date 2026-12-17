@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 
-from tests.real_time_free import GUARD, FakeClock, WaitRecorder, record_waits
+from tests.real_time_free import GUARD, FakeClock, WaitRecorder, WatchingLock, record_waits
 from trusted_router import workspace_billing_gate as gate_module
 from trusted_router.config import Settings
 from trusted_router.workspace_billing_gate import (
@@ -88,13 +88,21 @@ class _BlockingEvent:
         self._event.set()
 
 
+def _join_unwatched(thread: threading.Thread, waits: WaitRecorder) -> None:
+    with waits.unwatched():
+        thread.join(timeout=GUARD)
+    assert not thread.is_alive()
+
+
 @contextmanager
 def _timeout_gate(
     **gate_kwargs: Any,
 ) -> Iterator[tuple[FifoKeyedGate, FakeClock, WaitRecorder]]:
     clock = FakeClock(1000.375)
+    gate = FifoKeyedGate(clock=clock.monotonic, **gate_kwargs)
+    gate._lock = WatchingLock(gate._lock)  # type: ignore[assignment]
     with record_waits(clock=clock) as waits:
-        yield FifoKeyedGate(clock=clock.monotonic, **gate_kwargs), clock, waits
+        yield gate, clock, waits
 
 
 def _blocking_waiters(monkeypatch: pytest.MonkeyPatch) -> queue.Queue[float | None]:
@@ -241,10 +249,12 @@ def test_a_first_caller_counts_toward_the_same_waiter_cap(
             assert entered.get(timeout=GUARD) == LONG
         assert gate.waiting(WS) == 2
         # Going first is an order, not extra room: the cap is the workspace's.
+        gate._lock = WatchingLock(gate._lock)  # type: ignore[assignment]
         with record_waits() as waits:
             token, passed = _acquire(gate, max_waiters=2, first=True)
         assert token is None and passed.outcome == WAITERS_FULL and passed.queued == 2
         assert waits.waits == []
+        assert sum(waits.waits) == 0
         assert entered.empty()
     finally:
         done.set()
@@ -328,6 +338,7 @@ def test_no_wait_budget_means_no_wait() -> None:
             token, passed = _acquire(gate, wait_seconds=0.0)
             assert token is None and passed.outcome == NO_BUDGET and not passed.held
             assert waits.waits == []
+            assert sum(waits.waits) == 0
             assert clock.monotonic() == 1000.375
             assert gate.waiting(WS) == 0
         finally:
@@ -359,11 +370,13 @@ def test_one_workspace_parks_at_most_its_cap_and_the_next_caller_runs_at_once(
         for _ in range(2):
             assert entered.get(timeout=GUARD) == LONG
         assert gate.waiting(WS) == 2
+        gate._lock = WatchingLock(gate._lock)  # type: ignore[assignment]
         with record_waits(clock=clock) as waits:
             token, passed = _acquire(gate, max_waiters=2)
         assert token is None
         assert (passed.outcome, passed.held, passed.queued) == (WAITERS_FULL, False, 2)
         assert waits.waits == []
+        assert sum(waits.waits) == 0
         assert clock.monotonic() == 1000.375
         assert entered.empty()
         assert gate.waiting(WS) == 2
@@ -406,10 +419,12 @@ def test_the_process_parks_at_most_its_total_and_other_workspaces_are_not_blocke
         for _ in range(2):
             assert entered.get(timeout=GUARD) == LONG
         assert gate.total_waiting() == 2
+        gate._lock = WatchingLock(gate._lock)  # type: ignore[assignment]
         with record_waits() as waits:
             token, passed = _acquire(gate, "ws-c")
         assert token is None and passed.outcome == WAITERS_FULL
         assert waits.waits == []
+        assert sum(waits.waits) == 0
         assert entered.empty()
         assert gate.waiting("ws-c") == 0
     finally:
@@ -592,12 +607,7 @@ def test_a_caller_that_times_out_still_runs_and_frees_nothing() -> None:
                     ran.append((passed.outcome, passed.held))
 
             thread = _start_checked(errors, errors_lock, late, waits=waits)
-            try:
-                thread.join(timeout=GUARD)
-            finally:
-                if thread.is_alive():
-                    thread.join(timeout=GUARD)
-            assert not thread.is_alive()
+            _join_unwatched(thread, waits)
             assert errors == [], errors
             assert ran == [(TIMEOUT, False)]
             assert waits.waits == [0.05]
@@ -618,12 +628,7 @@ def test_the_budget_caps_the_wait() -> None:
                     result.append((passed.outcome, passed.wait_seconds))
 
             thread = _start_checked(errors, errors_lock, short_budget, waits=waits)
-            try:
-                thread.join(timeout=GUARD)
-            finally:
-                if thread.is_alive():
-                    thread.join(timeout=GUARD)
-            assert not thread.is_alive()
+            _join_unwatched(thread, waits)
         assert errors == [], errors
         (outcome, waited), = result
         # A quarter of the 200 ms it had left, not the configured guard.
@@ -638,6 +643,7 @@ def test_only_callers_that_waited_or_went_around_are_logged_and_never_by_id(
 ) -> None:
     errors: list[BaseException] = []
     errors_lock = threading.Lock()
+    main_tid = threading.get_ident()
     with _timeout_gate() as (gate, _clock, waits):
         caplog.set_level(logging.INFO, logger=gate_module.__name__)
         outcomes: list[str] = []
@@ -646,19 +652,22 @@ def test_only_callers_that_waited_or_went_around_are_logged_and_never_by_id(
             with _gated(gate, wait_seconds=0.05, kind="authorize") as passed:
                 outcomes.append(passed.outcome)
 
+        def own_records(threads: set[int | None]) -> list[logging.LogRecord]:
+            return [
+                item
+                for item in caplog.records
+                if item.name == gate_module.__name__ and item.thread in threads
+            ]
+
         with _gated(gate):
-            assert caplog.records == []  # the uncontended path logs nothing
+            assert own_records({main_tid}) == []  # the uncontended path logs nothing
             thread = _start_checked(errors, errors_lock, late, waits=waits)
-            try:
-                thread.join(timeout=GUARD)
-            finally:
-                if thread.is_alive():
-                    thread.join(timeout=GUARD)
-            assert not thread.is_alive()
+            _join_unwatched(thread, waits)
         assert errors == [], errors
         assert outcomes == [TIMEOUT]
         assert waits.waits == [0.05]
-    (record,) = caplog.records
+        assert sum(waits.waits) == pytest.approx(0.05)
+    (record,) = own_records({main_tid, thread.ident})
     message = record.getMessage()
     assert message == "metric=workspace_billing_gate outcome=timeout kind=authorize wait_ms=50.0 queued=0"
     assert WS not in message
@@ -693,8 +702,7 @@ def test_a_failure_to_write_the_line_never_stops_the_transaction(
         try:
             # A caller that reaches its bound and goes around.
             bypass = _start_checked(errors, errors_lock, waiter, waits=waits, wait_seconds=0.05)
-            bypass.join(timeout=GUARD)
-            assert not bypass.is_alive()
+            _join_unwatched(bypass, waits)
             assert errors == [], errors
             assert ran == [(TIMEOUT, False)]
             assert waits.waits == [0.05]
@@ -710,8 +718,7 @@ def test_a_failure_to_write_the_line_never_stops_the_transaction(
             if not released:
                 gate.release(WS, first, width=1)
             if granted is not None:
-                granted.join(timeout=GUARD)
-                assert not granted.is_alive()
+                _join_unwatched(granted, waits)
         assert errors == [], errors
         assert ran == [(TIMEOUT, False), (WAITED, True)]
         # And it gave the slot back afterwards.
@@ -773,8 +780,7 @@ def test_another_request_has_its_own_allowance_and_a_reused_context_starts_afres
                     outcomes.append(passed.outcome)
 
             thread = _start_checked(errors, errors_lock, other_request, waits=waits)
-            thread.join(timeout=GUARD)
-            assert not thread.is_alive()
+            _join_unwatched(thread, waits)
             assert errors == [], errors
             assert outcomes == [TIMEOUT]
             # The same context, played again as a new request.

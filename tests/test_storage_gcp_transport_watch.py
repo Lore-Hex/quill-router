@@ -13,15 +13,17 @@ import datetime
 import logging
 import re
 import threading
+import time
+from collections.abc import Callable, Iterator
 from types import SimpleNamespace
 from typing import Any
 
 import grpc
 import pytest
-from google.auth import _helpers, compute_engine
+from google.auth import _helpers, _refresh_worker, compute_engine
 from google.auth import credentials as ga_credentials
 
-from tests.real_time_free import GUARD
+from tests.real_time_free import GUARD, WaitRecorder, WatchingLock, record_waits
 from trusted_router import storage_gcp_transport_watch as watch
 
 LOGGER = "trusted_router.storage_gcp_transport_watch"
@@ -40,6 +42,8 @@ class _RefreshControl:
         self.error: Exception | None = None
         self.count = 0
         self.wait_failed = False
+        self.owner_thread = threading.current_thread()
+        self.waits: WaitRecorder | None = None
 
 
 class _Credentials(ga_credentials.Scoped, ga_credentials.Credentials):
@@ -61,7 +65,12 @@ class _Credentials(ga_credentials.Scoped, ga_credentials.Credentials):
         control = self._control
         control.thread_id = threading.get_ident()
         control.entered.set()
-        if not control.release.wait(GUARD):
+        if control.waits is not None:
+            with control.waits.unwatched():
+                released = control.release.wait(GUARD)
+        else:
+            released = control.release.wait(GUARD)
+        if not released:
             control.wait_failed = True
             raise AssertionError("the test never released the refresh")
         if control.error is not None:
@@ -144,6 +153,9 @@ class _Clock:
     def monotonic(self) -> float:
         return self.now
 
+    def sleep(self, seconds: float) -> None:
+        time.sleep(seconds)
+
 
 @pytest.fixture
 def clock(monkeypatch: Any) -> _Clock:
@@ -152,24 +164,80 @@ def clock(monkeypatch: Any) -> _Clock:
     return fake
 
 
+_REAL_DATETIME = datetime.datetime
+_REAL_GA_UTCNOW = _helpers.utcnow
+_REAL_REFRESH_START: Callable[[Any], None] | None = None
+_SCOPED_GA_LOCK = threading.Lock()
+_SCOPED_GA_UTCNOW: dict[threading.Thread, Callable[[], datetime.datetime]] = {}
+_SCOPED_GA_CHILDREN: dict[threading.Thread, set[threading.Thread]] = {}
+
+
+def _dispatch_ga_utcnow() -> datetime.datetime:
+    fn = _SCOPED_GA_UTCNOW.get(threading.current_thread())
+    return fn() if fn is not None else _REAL_GA_UTCNOW()
+
+
+def _wrap_refresh_start(self: Any) -> None:
+    control = getattr(getattr(self, "_cred", None), "_control", None)
+    with _SCOPED_GA_LOCK:
+        if control is not None:
+            fn = _SCOPED_GA_UTCNOW.get(control.owner_thread)
+            if fn is not None:
+                _SCOPED_GA_UTCNOW[self] = fn
+                _SCOPED_GA_CHILDREN.setdefault(control.owner_thread, set()).add(self)
+            waits = control.waits
+            if waits is not None:
+                waits.watch(self)
+    assert _REAL_REFRESH_START is not None
+    _REAL_REFRESH_START(self)
+
+
 @pytest.fixture(autouse=True)
-def frozen_utc(monkeypatch: Any) -> datetime.datetime:
-    """Keep credential expiry checks and TTL logging on one frozen UTC clock."""
+def frozen_utc(monkeypatch: Any) -> Iterator[datetime.datetime]:
+    """Keep credential expiry checks and TTL logging on one frozen UTC clock
+    for the calling test thread and its refresh workers only."""
+    global _REAL_REFRESH_START
     fixed_utc = datetime.datetime(2026, 6, 1, 12, 0, 0, tzinfo=datetime.UTC)
     fixed_naive = fixed_utc.replace(tzinfo=None)
+    owner = threading.current_thread()
 
     class _FrozenDateTime(datetime.datetime):
         @classmethod
         def now(cls, tz: Any = None) -> datetime.datetime:
+            if threading.current_thread() not in _SCOPED_GA_UTCNOW:
+                return _REAL_DATETIME.now(tz)
             return fixed_utc.astimezone(tz) if tz is not None else fixed_naive
 
-    monkeypatch.setattr(_helpers, "utcnow", lambda: fixed_naive)
+    with _SCOPED_GA_LOCK:
+        if not _SCOPED_GA_UTCNOW:
+            assert _helpers.utcnow is _REAL_GA_UTCNOW, (
+                f"_helpers.utcnow already replaced: {_helpers.utcnow!r}"
+            )
+            _REAL_REFRESH_START = _refresh_worker.RefreshThread.start
+            _helpers.utcnow = _dispatch_ga_utcnow
+            _refresh_worker.RefreshThread.start = _wrap_refresh_start
+        _SCOPED_GA_UTCNOW[owner] = lambda: fixed_naive
+        _SCOPED_GA_CHILDREN[owner] = set()
     monkeypatch.setattr(
         watch,
         "datetime",
         SimpleNamespace(**{**vars(datetime), "datetime": _FrozenDateTime}),
     )
-    return fixed_utc
+    try:
+        yield fixed_utc
+    finally:
+        with _SCOPED_GA_LOCK:
+            _SCOPED_GA_UTCNOW.pop(owner, None)
+            for child in _SCOPED_GA_CHILDREN.pop(owner, ()):
+                _SCOPED_GA_UTCNOW.pop(child, None)
+            if not _SCOPED_GA_UTCNOW:
+                _helpers.utcnow = _REAL_GA_UTCNOW
+                if (
+                    _REAL_REFRESH_START is not None
+                    and _refresh_worker.RefreshThread.start is _wrap_refresh_start
+                ):
+                    _refresh_worker.RefreshThread.start = _REAL_REFRESH_START
+                _REAL_REFRESH_START = None
 
 
 def _join_refresh_worker(credentials: Any) -> None:
@@ -220,23 +288,36 @@ def test_watched_request_does_not_wait_for_the_refresh(
     del clock
     control = _RefreshControl()
     credentials = _Credentials(control)
-    with caplog.at_level(logging.INFO, logger=LOGGER):
+    with caplog.at_level(logging.INFO, logger=LOGGER), record_waits() as waits:
         watch.watch_spanner_transport(_database(credentials))
+        credentials._refresh_worker._lock = WatchingLock(credentials._refresh_worker._lock)
+        credentials.refresh._quick._lock = WatchingLock(credentials.refresh._quick._lock)  # type: ignore[attr-defined]
+        credentials.refresh._failures._lock = WatchingLock(credentials.refresh._failures._lock)  # type: ignore[attr-defined]
         _into_refresh_window(credentials)
         control.release.clear()
+        with _SCOPED_GA_LOCK:
+            control.waits = waits
         try:
             # Returns with the token it has while the refresh is still held.
             assert _authorization(credentials) == "Bearer token-old"
             worker = credentials._refresh_worker._worker
             assert worker is not None
-            assert control.entered.wait(GUARD)
+            with waits.unwatched():
+                assert control.entered.wait(GUARD)
             assert control.count == 0
 
             control.release.set()
-            refreshed = log_waiter.wait("spanner credential refresh ok", thread=worker)
+            with waits.unwatched():
+                refreshed = log_waiter.wait("spanner credential refresh ok", thread=worker)
         finally:
             control.release.set()
-            _join_refresh_worker(credentials)
+            with waits.unwatched():
+                _join_refresh_worker(credentials)
+            with _SCOPED_GA_LOCK:
+                control.waits = None
+
+    assert waits.waits == []
+    assert sum(waits.waits) == 0
 
     assert not control.wait_failed
     assert " inline=False " in refreshed
@@ -271,21 +352,30 @@ def test_failed_background_refresh_falls_back_to_inline(
     control = _RefreshControl()
     control.error = RuntimeError(PRIVATE_TEXT)
     credentials = _Credentials(control)
-    with caplog.at_level(logging.INFO, logger=LOGGER):
+    with caplog.at_level(logging.INFO, logger=LOGGER), record_waits() as waits:
         watch.watch_spanner_transport(_database(credentials))
         _into_refresh_window(credentials)
+        with _SCOPED_GA_LOCK:
+            control.waits = waits
         try:
             assert _authorization(credentials) == "Bearer token-old"
             worker = credentials._refresh_worker._worker
             assert worker is not None
-            failed = log_waiter.wait("spanner credential refresh failed", thread=worker)
-            worker.join(GUARD)
+            with waits.unwatched():
+                failed = log_waiter.wait("spanner credential refresh failed", thread=worker)
+                worker.join(GUARD)
             assert not worker.is_alive()
             with pytest.raises(RuntimeError, match=re.escape(PRIVATE_TEXT)):
                 _authorization(credentials)
         finally:
             control.release.set()
-            _join_refresh_worker(credentials)
+            with waits.unwatched():
+                _join_refresh_worker(credentials)
+            with _SCOPED_GA_LOCK:
+                control.waits = None
+
+    assert waits.waits == []
+    assert sum(waits.waits) == 0
 
     assert not control.wait_failed
 

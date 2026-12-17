@@ -38,13 +38,18 @@ from typing import Any
 import pytest
 
 from tests.fakes.spanner import make_fake_store
-from tests.real_time_free import run_threads
+from tests.real_time_free import freeze_spanner_clock, run_threads
 from trusted_router import credit_transfer
 from trusted_router.credit_transfer import DestinationMismatch, TransferIdReused
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
 from trusted_router.storage_models import CreditAccount
 
 WORKSPACE_ID = "ws-xfer"
+
+
+@pytest.fixture(autouse=True)
+def _freeze_spanner_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    freeze_spanner_clock(monkeypatch)
 
 
 def _seed(

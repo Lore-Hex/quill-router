@@ -248,9 +248,11 @@ def test_heartbeat_read_your_write_masks_stale_analytics_snapshot(
 def test_concurrent_heartbeat_calls_write_one_bucket(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    store_type = type(STORE.target)
+    target_store = STORE.target
+    store_type = type(target_store)
     original = store_type.record_synthetic_probe_sample
     state_lock = threading.Lock()
+    workers: set[int] = set()
     writes = 0
     contended = 0
     collided = threading.Event()
@@ -265,6 +267,11 @@ def test_concurrent_heartbeat_calls_write_one_bucket(
 
     def slow_record(self: object, sample: object) -> None:
         nonlocal writes
+        with state_lock:
+            is_worker = threading.get_ident() in workers
+        if self is not target_store or not is_worker:
+            original(self, sample)  # type: ignore[arg-type]
+            return
         with state_lock:
             writes += 1
             if writes >= 2:
@@ -281,15 +288,27 @@ def test_concurrent_heartbeat_calls_write_one_bucket(
         SimpleNamespace(time=lambda: fixed_wall, perf_counter=lambda: 1000.375),
     )
     watched_lock = WatchingLock(fleet._HEARTBEAT_LOCK, on_contend)
-    monkeypatch.setattr(fleet, "_HEARTBEAT_LOCK", watched_lock)
-    monkeypatch.setattr(store_type, "record_synthetic_probe_sample", slow_record)
     settings = _settings()
     target = "job:concurrent-heartbeat"
-    try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
-            list(pool.map(lambda _: record_heartbeat(target, settings=settings), range(24)))
-    finally:
-        collided.set()
+
+    def call(_: int) -> None:
+        tid = threading.get_ident()
+        with state_lock:
+            workers.add(tid)
+        try:
+            record_heartbeat(target, settings=settings)
+        finally:
+            with state_lock:
+                workers.discard(tid)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(fleet, "_HEARTBEAT_LOCK", watched_lock)
+        mp.setattr(store_type, "record_synthetic_probe_sample", slow_record)
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+                list(pool.map(call, range(24)))
+        finally:
+            collided.set()
 
     assert errors == []
     assert watched_lock.timeouts == []

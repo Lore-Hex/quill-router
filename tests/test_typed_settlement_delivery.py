@@ -20,7 +20,7 @@ from tests.prepaid_records import (
     with_changed_copy_dict,
     with_renamed_model_key,
 )
-from tests.real_time_free import run_threads
+from tests.real_time_free import freeze_spanner_clock, run_threads
 from trusted_router import storage_gcp_generations
 from trusted_router.operational_analytics import _generation as _generation_from_row
 from trusted_router.operational_analytics_direct import DirectOperationalAnalyticsSink
@@ -35,6 +35,11 @@ from trusted_router.storage_gcp_operational_analytics_outbox import (
 from trusted_router.storage_models import Generation
 from trusted_router.storage_operational_analytics import activity_payload
 from trusted_router.types import UsageType
+
+
+@pytest.fixture(autouse=True)
+def _freeze_spanner_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    freeze_spanner_clock(monkeypatch)
 
 
 def _seed_credit(store: Any, workspace_id: str, total: int = 5_000_000) -> None:

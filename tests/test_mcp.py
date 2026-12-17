@@ -10,7 +10,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from tests.real_time_free import GUARD, FakeTimeLoop
+from tests.real_time_free import GUARD, FakeTimeLoop, record_waits
 from trusted_router.catalog import MODELS
 from trusted_router.catalog_data import Model
 from trusted_router.mcp_metadata import MCP_SERVER_NAME, MCP_SERVER_TITLE
@@ -26,7 +26,7 @@ from trusted_router.routes.mcp import (
     MAX_MCP_SEARCH_QUERY_CHARS,
     MAX_MCP_STORAGE_BATCH_ITEMS,
 )
-from trusted_router.storage import InMemoryStore
+from trusted_router.storage import STORE, InMemoryStore
 from trusted_router.storage_models import RateLimitHit
 from trusted_router.storage_rate_limits import InMemoryRateLimits
 
@@ -661,59 +661,70 @@ async def _wait_for_blocked_worker_and_heartbeat(started: asyncio.Event, request
 def test_mcp_credit_lookup_runs_off_the_event_loop(
     client: TestClient,
     inference_headers: dict[str, str],
-    monkeypatch,
 ) -> None:
     release = threading.Event()
     worker_threads: list[int] = []
     worker_errors: list[str] = []
+    original_summary = mcp_routes.live_credit_summary
 
     async def scenario() -> None:
         loop = asyncio.get_running_loop()
+        assert isinstance(loop, FakeTimeLoop)
+        loop_obj = threading.current_thread()
         loop_thread = threading.get_ident()
         started = asyncio.Event()
 
-        def blocking_summary(_workspace_id: str) -> dict[str, int]:
-            tid = threading.get_ident()
-            worker_threads.append(tid)
-            loop.call_soon_threadsafe(started.set)
-            if tid == loop_thread:
-                worker_errors.append("MCP credit worker ran on the event loop")
-            elif not release.wait(timeout=GUARD):
-                worker_errors.append("MCP credit worker was never released")
-            return {
-                "total_credits": 10,
-                "total_usage": 2,
-                "reserved": 1,
-                "available": 7,
-            }
+        with record_waits() as waits:
+            with loop.watch_workers(waits), pytest.MonkeyPatch.context() as mp:
+                def blocking_summary(workspace_id: str) -> dict[str, int]:
+                    current = threading.current_thread()
+                    if current is not loop_obj and not loop.owns_worker(current):
+                        return original_summary(workspace_id)
+                    tid = threading.get_ident()
+                    worker_threads.append(tid)
+                    loop.call_soon_threadsafe(started.set)
+                    if tid == loop_thread:
+                        worker_errors.append("MCP credit worker ran on the event loop")
+                    else:
+                        with waits.unwatched():
+                            if not release.wait(timeout=GUARD):
+                                worker_errors.append("MCP credit worker was never released")
+                    return {
+                        "total_credits": 10,
+                        "total_usage": 2,
+                        "reserved": 1,
+                        "available": 7,
+                    }
 
-        monkeypatch.setattr(mcp_routes, "live_credit_summary", blocking_summary)
-        transport = httpx.ASGITransport(app=client.app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
-            began = loop.time()
-            request = asyncio.create_task(
-                ac.post(
-                    "/mcp",
-                    headers=inference_headers,
-                    json=_batch_call("credit", "credits-get"),
-                )
-            )
-            request.add_done_callback(lambda _: started.set())
-            try:
-                await _wait_for_blocked_worker_and_heartbeat(started, request)
-                assert not request.done()
-                assert len(worker_threads) == 1
-                assert worker_threads[0] != loop_thread
-                assert loop.time() - began == 0
-            except BaseException:
-                release.set()
-                await asyncio.gather(request, return_exceptions=True)
-                raise
-            release.set()
-            response = await request
-            assert response.status_code == 200
-            assert response.json()["result"]["isError"] is False
-            assert loop.time() - began == 0
+                mp.setattr(mcp_routes, "live_credit_summary", blocking_summary)
+                transport = httpx.ASGITransport(app=client.app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+                    began = loop.time()
+                    request = asyncio.create_task(
+                        ac.post(
+                            "/mcp",
+                            headers=inference_headers,
+                            json=_batch_call("credit", "credits-get"),
+                        )
+                    )
+                    request.add_done_callback(lambda _: started.set())
+                    try:
+                        await _wait_for_blocked_worker_and_heartbeat(started, request)
+                        assert not request.done()
+                        assert len(worker_threads) == 1
+                        assert worker_threads[0] != loop_thread
+                        assert loop.time() - began == 0
+                    except BaseException:
+                        release.set()
+                        await asyncio.gather(request, return_exceptions=True)
+                        raise
+                    release.set()
+                    response = await request
+                    assert response.status_code == 200
+                    assert response.json()["result"]["isError"] is False
+                    assert loop.time() - began == 0
+        assert waits.waits == []
+        assert sum(waits.waits) == 0
 
     asyncio.run(scenario(), loop_factory=FakeTimeLoop)
     assert worker_errors == []
@@ -723,12 +734,13 @@ def test_mcp_credit_lookup_runs_off_the_event_loop(
 def test_mcp_generation_lookup_runs_off_the_event_loop(
     client: TestClient,
     inference_headers: dict[str, str],
-    monkeypatch,
 ) -> None:
     raw_key = inference_headers["authorization"].removeprefix("Bearer ")
     context = mcp_routes.STORE.api_key_auth_context(raw_key)
     assert context is not None
     expected_workspace_id = context.api_key.workspace_id
+    target_store = STORE.target
+    original_generation = InMemoryStore.get_generation
     release = threading.Event()
     worker_threads: list[int] = []
     worker_errors: list[str] = []
@@ -742,51 +754,64 @@ def test_mcp_generation_lookup_runs_off_the_event_loop(
 
     async def scenario() -> None:
         loop = asyncio.get_running_loop()
+        assert isinstance(loop, FakeTimeLoop)
+        loop_obj = threading.current_thread()
         loop_thread = threading.get_ident()
         started = asyncio.Event()
 
-        def blocking_generation(
-            _store: InMemoryStore,
-            generation_id: str,
-        ) -> FakeGeneration:
-            if generation_id != "gen-worker":
-                worker_errors.append(f"unexpected generation_id: {generation_id}")
-            tid = threading.get_ident()
-            worker_threads.append(tid)
-            loop.call_soon_threadsafe(started.set)
-            if tid == loop_thread:
-                worker_errors.append("MCP generation worker ran on the event loop")
-            elif not release.wait(timeout=GUARD):
-                worker_errors.append("MCP generation worker was never released")
-            return FakeGeneration()
+        with record_waits() as waits:
+            with loop.watch_workers(waits), pytest.MonkeyPatch.context() as mp:
+                def blocking_generation(
+                    self: InMemoryStore,
+                    generation_id: str,
+                ) -> Any:
+                    current = threading.current_thread()
+                    if self is not target_store or (
+                        current is not loop_obj and not loop.owns_worker(current)
+                    ):
+                        return original_generation(self, generation_id)
+                    if generation_id != "gen-worker":
+                        worker_errors.append(f"unexpected generation_id: {generation_id}")
+                    tid = threading.get_ident()
+                    worker_threads.append(tid)
+                    loop.call_soon_threadsafe(started.set)
+                    if tid == loop_thread:
+                        worker_errors.append("MCP generation worker ran on the event loop")
+                    else:
+                        with waits.unwatched():
+                            if not release.wait(timeout=GUARD):
+                                worker_errors.append("MCP generation worker was never released")
+                    return FakeGeneration()
 
-        monkeypatch.setattr(InMemoryStore, "get_generation", blocking_generation)
-        transport = httpx.ASGITransport(app=client.app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
-            began = loop.time()
-            request = asyncio.create_task(
-                ac.post(
-                    "/mcp",
-                    headers=inference_headers,
-                    json=_batch_call("generation", "generation-get", {"id": "gen-worker"}),
-                )
-            )
-            request.add_done_callback(lambda _: started.set())
-            try:
-                await _wait_for_blocked_worker_and_heartbeat(started, request)
-                assert not request.done()
-                assert len(worker_threads) == 1
-                assert worker_threads[0] != loop_thread
-                assert loop.time() - began == 0
-            except BaseException:
-                release.set()
-                await asyncio.gather(request, return_exceptions=True)
-                raise
-            release.set()
-            response = await request
-            assert response.status_code == 200
-            assert response.json()["result"]["isError"] is False
-            assert loop.time() - began == 0
+                mp.setattr(InMemoryStore, "get_generation", blocking_generation)
+                transport = httpx.ASGITransport(app=client.app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+                    began = loop.time()
+                    request = asyncio.create_task(
+                        ac.post(
+                            "/mcp",
+                            headers=inference_headers,
+                            json=_batch_call("generation", "generation-get", {"id": "gen-worker"}),
+                        )
+                    )
+                    request.add_done_callback(lambda _: started.set())
+                    try:
+                        await _wait_for_blocked_worker_and_heartbeat(started, request)
+                        assert not request.done()
+                        assert len(worker_threads) == 1
+                        assert worker_threads[0] != loop_thread
+                        assert loop.time() - began == 0
+                    except BaseException:
+                        release.set()
+                        await asyncio.gather(request, return_exceptions=True)
+                        raise
+                    release.set()
+                    response = await request
+                    assert response.status_code == 200
+                    assert response.json()["result"]["isError"] is False
+                    assert loop.time() - began == 0
+        assert waits.waits == []
+        assert sum(waits.waits) == 0
 
     asyncio.run(scenario(), loop_factory=FakeTimeLoop)
     assert worker_errors == []
@@ -796,12 +821,14 @@ def test_mcp_generation_lookup_runs_off_the_event_loop(
 def test_mcp_storage_batch_keeps_heartbeats_and_uses_workers(
     client: TestClient,
     inference_headers: dict[str, str],
-    monkeypatch,
 ) -> None:
     raw_key = inference_headers["authorization"].removeprefix("Bearer ")
     context = mcp_routes.STORE.api_key_auth_context(raw_key)
     assert context is not None
     expected_workspace_id = context.api_key.workspace_id
+    target_store = STORE.target
+    original_summary = mcp_routes.live_credit_summary
+    original_generation = InMemoryStore.get_generation
     release = threading.Event()
     worker_threads: list[int] = []
     worker_errors: list[str] = []
@@ -824,64 +851,80 @@ def test_mcp_storage_batch_keeps_heartbeats_and_uses_workers(
 
     async def scenario() -> None:
         loop = asyncio.get_running_loop()
+        assert isinstance(loop, FakeTimeLoop)
+        loop_obj = threading.current_thread()
         loop_thread = threading.get_ident()
         started = asyncio.Event()
 
-        def maybe_block() -> None:
-            tid = threading.get_ident()
-            with worker_lock:
-                worker_threads.append(tid)
-                is_first = len(worker_threads) == 1
-            if is_first:
-                loop.call_soon_threadsafe(started.set)
-                if tid == loop_thread:
+        with record_waits() as waits:
+            with loop.watch_workers(waits), pytest.MonkeyPatch.context() as mp:
+                def maybe_block() -> None:
+                    tid = threading.get_ident()
                     with worker_lock:
-                        worker_errors.append("MCP batch worker ran on the event loop")
-                elif not release.wait(timeout=GUARD):
-                    with worker_lock:
-                        worker_errors.append("MCP batch worker was never released")
+                        worker_threads.append(tid)
+                        is_first = len(worker_threads) == 1
+                    if is_first:
+                        loop.call_soon_threadsafe(started.set)
+                        if tid == loop_thread:
+                            with worker_lock:
+                                worker_errors.append("MCP batch worker ran on the event loop")
+                        else:
+                            with waits.unwatched():
+                                if not release.wait(timeout=GUARD):
+                                    with worker_lock:
+                                        worker_errors.append("MCP batch worker was never released")
 
-        def batch_summary(_workspace_id: str) -> dict[str, int]:
-            maybe_block()
-            return {
-                "total_credits": 10,
-                "total_usage": 2,
-                "reserved": 1,
-                "available": 7,
-            }
+                def batch_summary(workspace_id: str) -> dict[str, int]:
+                    current = threading.current_thread()
+                    if current is not loop_obj and not loop.owns_worker(current):
+                        return original_summary(workspace_id)
+                    maybe_block()
+                    return {
+                        "total_credits": 10,
+                        "total_usage": 2,
+                        "reserved": 1,
+                        "available": 7,
+                    }
 
-        def batch_generation(
-            _store: InMemoryStore,
-            _generation_id: str,
-        ) -> FakeGeneration:
-            maybe_block()
-            return FakeGeneration()
+                def batch_generation(
+                    self: InMemoryStore,
+                    generation_id: str,
+                ) -> Any:
+                    current = threading.current_thread()
+                    if self is not target_store or (
+                        current is not loop_obj and not loop.owns_worker(current)
+                    ):
+                        return original_generation(self, generation_id)
+                    maybe_block()
+                    return FakeGeneration()
 
-        monkeypatch.setattr(mcp_routes, "live_credit_summary", batch_summary)
-        monkeypatch.setattr(InMemoryStore, "get_generation", batch_generation)
-        transport = httpx.ASGITransport(app=client.app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
-            began = loop.time()
-            request = asyncio.create_task(ac.post("/mcp", headers=inference_headers, json=batch))
-            request.add_done_callback(lambda _: started.set())
-            try:
-                await _wait_for_blocked_worker_and_heartbeat(started, request)
-                assert not request.done()
-                assert worker_threads[0] != loop_thread
-                assert loop.time() - began == 0
-            except BaseException:
-                release.set()
-                await asyncio.gather(request, return_exceptions=True)
-                raise
-            release.set()
-            response = await request
-            assert response.status_code == 200
-            results = response.json()
-            assert len(results) == MAX_MCP_STORAGE_BATCH_ITEMS
-            assert all(item["result"]["isError"] is False for item in results)
-            assert len(worker_threads) == MAX_MCP_STORAGE_BATCH_ITEMS
-            assert all(worker_thread != loop_thread for worker_thread in worker_threads)
-            assert loop.time() - began == 0
+                mp.setattr(mcp_routes, "live_credit_summary", batch_summary)
+                mp.setattr(InMemoryStore, "get_generation", batch_generation)
+                transport = httpx.ASGITransport(app=client.app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+                    began = loop.time()
+                    request = asyncio.create_task(ac.post("/mcp", headers=inference_headers, json=batch))
+                    request.add_done_callback(lambda _: started.set())
+                    try:
+                        await _wait_for_blocked_worker_and_heartbeat(started, request)
+                        assert not request.done()
+                        assert worker_threads[0] != loop_thread
+                        assert loop.time() - began == 0
+                    except BaseException:
+                        release.set()
+                        await asyncio.gather(request, return_exceptions=True)
+                        raise
+                    release.set()
+                    response = await request
+                    assert response.status_code == 200
+                    results = response.json()
+                    assert len(results) == MAX_MCP_STORAGE_BATCH_ITEMS
+                    assert all(item["result"]["isError"] is False for item in results)
+                    assert len(worker_threads) == MAX_MCP_STORAGE_BATCH_ITEMS
+                    assert all(worker_thread != loop_thread for worker_thread in worker_threads)
+                    assert loop.time() - began == 0
+        assert waits.waits == []
+        assert sum(waits.waits) == 0
 
     asyncio.run(scenario(), loop_factory=FakeTimeLoop)
     assert worker_errors == []
@@ -891,8 +934,8 @@ def test_mcp_storage_batch_keeps_heartbeats_and_uses_workers(
 def test_mcp_authentication_runs_off_the_event_loop(
     client: TestClient,
     inference_headers: dict[str, str],
-    monkeypatch,
 ) -> None:
+    target_store = STORE.target
     release = threading.Event()
     auth_thread: dict[str, int] = {}
     worker_errors: list[str] = []
@@ -900,50 +943,62 @@ def test_mcp_authentication_runs_off_the_event_loop(
 
     async def scenario() -> None:
         loop = asyncio.get_running_loop()
+        assert isinstance(loop, FakeTimeLoop)
+        loop_obj = threading.current_thread()
         loop_thread = threading.get_ident()
         started = asyncio.Event()
 
-        def blocking_auth(self: InMemoryStore, raw: str):
-            tid = threading.get_ident()
-            auth_thread["id"] = tid
-            loop.call_soon_threadsafe(started.set)
-            if tid == loop_thread:
-                worker_errors.append("MCP auth worker ran on the event loop")
-                return original_auth(self, raw)
-            if not release.wait(timeout=GUARD):
-                worker_errors.append("MCP auth worker was never released")
-            return original_auth(self, raw)
+        with record_waits() as waits:
+            with loop.watch_workers(waits), pytest.MonkeyPatch.context() as mp:
+                def blocking_auth(self: InMemoryStore, raw: str):
+                    current = threading.current_thread()
+                    if self is not target_store or (
+                        current is not loop_obj and not loop.owns_worker(current)
+                    ):
+                        return original_auth(self, raw)
+                    tid = threading.get_ident()
+                    auth_thread["id"] = tid
+                    loop.call_soon_threadsafe(started.set)
+                    if tid == loop_thread:
+                        worker_errors.append("MCP auth worker ran on the event loop")
+                        return original_auth(self, raw)
+                    with waits.unwatched():
+                        if not release.wait(timeout=GUARD):
+                            worker_errors.append("MCP auth worker was never released")
+                    return original_auth(self, raw)
 
-        monkeypatch.setattr(InMemoryStore, "api_key_auth_context", blocking_auth)
-        transport = httpx.ASGITransport(app=client.app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as async_client:
-            began = loop.time()
-            request = asyncio.create_task(
-                async_client.post(
-                    "/mcp",
-                    headers=inference_headers,
-                    json={
-                        "jsonrpc": "2.0",
-                        "id": "init",
-                        "method": "initialize",
-                        "params": {},
-                    },
-                )
-            )
-            request.add_done_callback(lambda _: started.set())
-            try:
-                await _wait_for_blocked_worker_and_heartbeat(started, request)
-                assert not request.done()
-                assert auth_thread["id"] != loop_thread
-                assert loop.time() - began == 0
-            except BaseException:
-                release.set()
-                await asyncio.gather(request, return_exceptions=True)
-                raise
-            release.set()
-            response = await request
-            assert response.status_code == 200
-            assert loop.time() - began == 0
+                mp.setattr(InMemoryStore, "api_key_auth_context", blocking_auth)
+                transport = httpx.ASGITransport(app=client.app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as async_client:
+                    began = loop.time()
+                    request = asyncio.create_task(
+                        async_client.post(
+                            "/mcp",
+                            headers=inference_headers,
+                            json={
+                                "jsonrpc": "2.0",
+                                "id": "init",
+                                "method": "initialize",
+                                "params": {},
+                            },
+                        )
+                    )
+                    request.add_done_callback(lambda _: started.set())
+                    try:
+                        await _wait_for_blocked_worker_and_heartbeat(started, request)
+                        assert not request.done()
+                        assert auth_thread["id"] != loop_thread
+                        assert loop.time() - began == 0
+                    except BaseException:
+                        release.set()
+                        await asyncio.gather(request, return_exceptions=True)
+                        raise
+                    release.set()
+                    response = await request
+                    assert response.status_code == 200
+                    assert loop.time() - began == 0
+        assert waits.waits == []
+        assert sum(waits.waits) == 0
 
     asyncio.run(scenario(), loop_factory=FakeTimeLoop)
     assert worker_errors == []

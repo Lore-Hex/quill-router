@@ -5,7 +5,7 @@ from typing import Any
 import pytest
 
 from tests.fakes.spanner import make_fake_store
-from tests.real_time_free import FakeClock
+from tests.real_time_free import FakeClock, freeze_spanner_clock
 from trusted_router import storage_gcp as gcp
 from trusted_router import storage_gcp_io
 from trusted_router.storage_errors import StoreUnavailable
@@ -22,6 +22,11 @@ from trusted_router.storage_gcp_credit_shards import (
     CreditShardCountCache,
 )
 from trusted_router.storage_models import CreditAccount
+
+
+@pytest.fixture(autouse=True)
+def _freeze_spanner_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    freeze_spanner_clock(monkeypatch)
 
 WORKSPACE_ID = "ws-contention"
 

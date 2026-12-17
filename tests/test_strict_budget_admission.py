@@ -46,10 +46,10 @@ def test_strict_admission_exhaustion_releases_capacity(monkeypatch):
     monkeypatch.setattr(strict_budget, "time", clock)
     limiter = KeyedConcurrencyAdmission(max_subjects=2)
     monkeypatch.setattr(strict_budget, "STRICT_ADMISSION", limiter)
-    class _DatabaseUnavailable(Exception):
+    class _DatabaseUnavailable(RuntimeError):
         pass
 
-    with pytest.raises(_DatabaseUnavailable, match=r"^database unavailable$"):
+    with pytest.raises(_DatabaseUnavailable, match=r"^database unavailable$") as exc_info:
         with strict_budget_slot("a"), strict_budget_slot("b"):
             with pytest.raises(StrictBudgetBusy):
                 with strict_budget_slot("a"):
@@ -58,6 +58,7 @@ def test_strict_admission_exhaustion_releases_capacity(monkeypatch):
                 with strict_budget_slot("c"):
                     pytest.fail("global strict capacity was exceeded")
             raise _DatabaseUnavailable("database unavailable")
+    assert type(exc_info.value) is _DatabaseUnavailable
     assert sum(clock.sleeps) == pytest.approx(2 * 1.0)
     assert all(0 < s <= 0.025 for s in clock.sleeps)
     assert limiter.count("a") == limiter.count("b") == 0

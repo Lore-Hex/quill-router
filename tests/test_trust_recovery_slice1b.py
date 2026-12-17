@@ -5,13 +5,20 @@ import threading
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from tests.fakes.postgres import postgres_store_on, sqlite_postgres_conn
 from tests.fakes.spanner import _FakeTransaction, make_fake_store
-from tests.real_time_free import run_threads
+from tests.real_time_free import freeze_spanner_clock, run_threads
 from trusted_router.services import trust_recovery
 from trusted_router.storage import STORE, InMemoryStore
 from trusted_router.storage_gcp_counter_dml import release_credit
 from trusted_router.storage_models import AdverseTrustEvent, CreditProvenance
+
+
+@pytest.fixture(autouse=True)
+def _freeze_spanner_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    freeze_spanner_clock(monkeypatch)
 
 NOW = dt.datetime(2026, 9, 3, 12, tzinfo=dt.UTC)
 ROOT = Path(__file__).parents[1]

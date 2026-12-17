@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from tests.real_time_free import GUARD, WaitRecorder, WakeableQueue, record_waits
+from tests.real_time_free import GUARD, WaitRecorder, WakeableQueue, WatchingLock, record_waits
 from trusted_router import analytics_sink
 from trusted_router.analytics_sink import (
     ClickHouseAnalyticsSink,
@@ -84,6 +84,7 @@ def _make_sink(
     sink = ClickHouseAnalyticsSink(
         url=_UNUSED_URL, user=_UNUSED_USER, password=_UNUSED_PASSWORD, **kwargs
     )
+    sink._counts_lock = WatchingLock(sink._counts_lock)  # type: ignore[assignment]
     (q,) = created
     return sink, q
 
@@ -126,9 +127,7 @@ def test_null_sink_accepts_anything_silently() -> None:
 # --------------------------------------------------------------------------
 
 
-def test_enqueue_returns_immediately_even_when_the_transport_hangs(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_enqueue_returns_immediately_even_when_the_transport_hangs() -> None:
     """A hung ClickHouse must not stall settle.
 
     The worker is blocked for the whole test; the producer still returns.
@@ -137,28 +136,32 @@ def test_enqueue_returns_immediately_even_when_the_transport_hangs(
     release = threading.Event()
     worker_errors: list[str] = []
 
-    def hanging_transport(_payload: bytes) -> None:
-        entered.set()
-        if not release.wait(timeout=GUARD):
-            worker_errors.append("hanging transport wait timed out")
+    with record_waits() as waits, pytest.MonkeyPatch.context() as mp:
 
-    sink, q = _make_sink(monkeypatch, transport=hanging_transport)
-    try:
-        with record_waits() as waits:
+        def hanging_transport(_payload: bytes) -> None:
+            entered.set()
+            with waits.unwatched():
+                if not release.wait(timeout=GUARD):
+                    worker_errors.append("hanging transport wait timed out")
+
+        sink, q = _make_sink(mp, waits=waits, transport=hanging_transport)
+        try:
             sink.record_benchmark_sample(_sample())
             with waits.unwatched():
                 assert entered.wait(timeout=GUARD)
             for _ in range(49):
                 sink.record_benchmark_sample(_sample())
-        assert waits.waits == []
-        assert not release.is_set()
-    finally:
-        release.set()
-        _close_sink(sink, q)
+            assert not release.is_set()
+        finally:
+            release.set()
+            with waits.unwatched():
+                _close_sink(sink, q)
+    assert waits.waits == []
+    assert sum(waits.waits) == 0
     assert worker_errors == []
 
 
-def test_transport_failure_never_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_transport_failure_never_propagates() -> None:
     """ClickHouse being down is not an error the settle path can see."""
     called = threading.Event()
 
@@ -167,8 +170,8 @@ def test_transport_failure_never_propagates(monkeypatch: pytest.MonkeyPatch) -> 
         called.set()
         raise RuntimeError("clickhouse is down")
 
-    with record_waits() as waits:
-        sink, q = _make_sink(monkeypatch, waits=waits, transport=broken_transport)
+    with record_waits() as waits, pytest.MonkeyPatch.context() as mp:
+        sink, q = _make_sink(mp, waits=waits, transport=broken_transport)
         try:
             sink.record_benchmark_sample(_sample())  # must not raise
             with waits.unwatched():
@@ -176,12 +179,14 @@ def test_transport_failure_never_propagates(monkeypatch: pytest.MonkeyPatch) -> 
                 assert q.idle.wait(timeout=GUARD)
             assert sink.stats()["failed"] == 1
             assert q.timeouts[0] == 2.0
-            assert waits.waits == []
         finally:
-            _close_sink(sink, q)
+            with waits.unwatched():
+                _close_sink(sink, q)
+    assert waits.waits == []
+    assert sum(waits.waits) == 0
 
 
-def test_full_queue_drops_rather_than_blocking(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_full_queue_drops_rather_than_blocking() -> None:
     """Bounded by design: analytics loss beats unbounded memory growth.
 
     With the worker wedged and a queue of 2, the third row is dropped and
@@ -191,24 +196,28 @@ def test_full_queue_drops_rather_than_blocking(monkeypatch: pytest.MonkeyPatch) 
     release = threading.Event()
     worker_errors: list[str] = []
 
-    def hanging_transport(_payload: bytes) -> None:
-        entered.set()
-        if not release.wait(timeout=GUARD):
-            worker_errors.append("hanging transport wait timed out")
+    with record_waits() as waits, pytest.MonkeyPatch.context() as mp:
 
-    sink, q = _make_sink(monkeypatch, queue_size=2, transport=hanging_transport)
-    try:
-        with record_waits() as waits:
+        def hanging_transport(_payload: bytes) -> None:
+            entered.set()
+            with waits.unwatched():
+                if not release.wait(timeout=GUARD):
+                    worker_errors.append("hanging transport wait timed out")
+
+        sink, q = _make_sink(mp, waits=waits, queue_size=2, transport=hanging_transport)
+        try:
             sink.record_benchmark_sample(_sample())
             with waits.unwatched():
                 assert entered.wait(timeout=GUARD)
             for _ in range(49):
                 sink.record_benchmark_sample(_sample())
-        assert waits.waits == []
-        assert sink.stats()["dropped"] == 47
-    finally:
-        release.set()
-        _close_sink(sink, q)
+            assert sink.stats()["dropped"] == 47
+        finally:
+            release.set()
+            with waits.unwatched():
+                _close_sink(sink, q)
+    assert waits.waits == []
+    assert sum(waits.waits) == 0
     assert worker_errors == []
 
 
@@ -227,7 +236,7 @@ def test_a_malformed_row_is_counted_not_raised(monkeypatch: pytest.MonkeyPatch) 
 # --------------------------------------------------------------------------
 
 
-def test_rows_are_batched_not_one_insert_each(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_rows_are_batched_not_one_insert_each() -> None:
     """One INSERT per row is a ClickHouse anti-pattern — each creates a part.
 
     Asserts the worker coalesces: far fewer transport calls than rows.
@@ -240,7 +249,7 @@ def test_rows_are_batched_not_one_insert_each(monkeypatch: pytest.MonkeyPatch) -
     sent_rows = 0
     worker_errors: list[str] = []
 
-    with record_waits() as waits:
+    with record_waits() as waits, pytest.MonkeyPatch.context() as mp:
 
         def recording_transport(payload: bytes) -> None:
             nonlocal sent_rows
@@ -259,7 +268,7 @@ def test_rows_are_batched_not_one_insert_each(monkeypatch: pytest.MonkeyPatch) -
                 q.idle.clear()
                 all_sent.set()
 
-        sink, q = _make_sink(monkeypatch, waits=waits, transport=recording_transport)
+        sink, q = _make_sink(mp, waits=waits, transport=recording_transport)
         try:
             sink.record_benchmark_sample(_sample(id="s0"))
             with waits.unwatched():
@@ -270,7 +279,6 @@ def test_rows_are_batched_not_one_insert_each(monkeypatch: pytest.MonkeyPatch) -
             with waits.unwatched():
                 assert all_sent.wait(timeout=GUARD)
                 assert q.idle.wait(timeout=GUARD)
-            assert waits.waits == []
             assert sink.stats()["written"] == 200
             with lock:
                 calls = len(payloads)
@@ -281,7 +289,10 @@ def test_rows_are_batched_not_one_insert_each(monkeypatch: pytest.MonkeyPatch) -
             assert q.timeouts[0] == 2.0
         finally:
             release_first.set()
-            _close_sink(sink, q)
+            with waits.unwatched():
+                _close_sink(sink, q)
+    assert waits.waits == []
+    assert sum(waits.waits) == 0
     assert worker_errors == []
 
 

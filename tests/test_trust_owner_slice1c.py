@@ -14,7 +14,7 @@ from pydantic import ValidationError
 
 from tests.fakes.postgres import postgres_store_on, sqlite_postgres_conn
 from tests.fakes.spanner import make_fake_store
-from tests.real_time_free import run_threads
+from tests.real_time_free import freeze_spanner_clock, run_threads
 from trusted_router.config import (
     SERVICE_SURFACE_SECRET_OWNERS,
     Settings,
@@ -38,6 +38,11 @@ from trusted_router.trust_reconciliation import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(autouse=True)
+def _freeze_spanner_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    freeze_spanner_clock(monkeypatch)
 
 
 def _create_columns(ddl: str, table: str) -> tuple[str, ...]:

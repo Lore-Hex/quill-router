@@ -24,7 +24,7 @@ from fastapi.testclient import TestClient
 
 from scripts import stripe_webhook_events
 from tests.fakes.spanner import make_fake_store
-from tests.real_time_free import GUARD, ready_barrier
+from tests.real_time_free import GUARD, freeze_spanner_clock, ready_barrier
 from trusted_router import acquisition
 from trusted_router.config import Settings
 from trusted_router.main import create_app
@@ -72,6 +72,11 @@ from trusted_router.views import render_template
 _WS_1 = "11111111-1111-4111-8111-111111111111"
 _USR_1 = "22222222-2222-4222-8222-222222222222"
 _WS_D = "33333333-3333-4333-8333-333333333333"
+
+
+@pytest.fixture(autouse=True)
+def _freeze_spanner_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    freeze_spanner_clock(monkeypatch)
 
 
 def _mem_store() -> InMemoryStore:

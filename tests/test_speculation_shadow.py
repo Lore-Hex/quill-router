@@ -16,7 +16,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
 
-from tests.real_time_free import GUARD, WakeableQueue, record_waits
+from tests.real_time_free import GUARD, WakeableQueue, WatchingLock, record_waits
 from trusted_router.config import Settings
 from trusted_router.gateway_boot import BootAuthHeader, boot_auth_digest
 from trusted_router.services import speculation_shadow as shadow
@@ -200,28 +200,35 @@ def test_submit_does_not_wait_for_worker_io():
     entered = threading.Event()
     release = threading.Event()
     worker_errors: list[str] = []
-    def blocked():
-        entered.set()
-        if not release.wait(GUARD):
-            worker_errors.append("blocked worker release wait timed out")
-    store.ready = blocked
-    dispatcher = shadow.Dispatcher(store, "p")
-    pending = WakeableQueue()
-    dispatcher.pending = pending
-    dispatcher.start()
-    try:
-        assert pending.idle.wait(GUARD)
-        pending.expire()
-        assert entered.wait(GUARD)
-        with record_waits() as waits:
+    with record_waits() as waits, pytest.MonkeyPatch.context() as mp:
+        def blocked():
+            entered.set()
+            with waits.unwatched():
+                if not release.wait(GUARD):
+                    worker_errors.append("blocked worker release wait timed out")
+        store.ready = blocked
+        dispatcher = shadow.Dispatcher(store, "p")
+        dispatcher.lock = WatchingLock(dispatcher.lock)
+        pending = WakeableQueue()
+        dispatcher.pending = pending
+        _watch_shadow_threads(mp, waits)
+        dispatcher.start()
+        try:
+            with waits.unwatched():
+                assert pending.idle.wait(GUARD)
+            pending.expire()
+            with waits.unwatched():
+                assert entered.wait(GUARD)
             dispatcher.try_submit(shadow.Observation(dispatcher), 200, "success", {})
-        assert waits.waits == []
-        assert not release.is_set()
-        assert dispatcher.pending.qsize() == 1
-        assert pending.timeouts[0] == 1
-    finally:
-        release.set()
-        _close_dispatcher(dispatcher, pending)
+            assert not release.is_set()
+            assert dispatcher.pending.qsize() == 1
+            assert pending.timeouts[0] == 1
+        finally:
+            release.set()
+            with waits.unwatched():
+                _close_dispatcher(dispatcher, pending)
+    assert waits.waits == []
+    assert sum(waits.waits) == 0
     assert worker_errors == []
 
 
@@ -537,23 +544,25 @@ def test_resolved_disabled_key_kept_before_401(monkeypatch):
     assert (outcome.workspace_id, outcome.key_id, outcome.lookup_digest, outcome.reason) == (key.workspace_id, key.hash, key.lookup_hash, "key_disabled")
 
 
-def test_worker_failure_is_loud_and_sticky(monkeypatch):
+def test_worker_failure_is_loud_and_sticky():
     store = ReferenceStore()
     store.ready = Mock(side_effect=RuntimeError("missing schema"))
     dispatcher = shadow.Dispatcher(store, "p")
+    dispatcher.lock = WatchingLock(dispatcher.lock)
     pending = WakeableQueue()
     dispatcher.pending = pending
     dispatcher.try_submit(shadow.Observation(dispatcher), 200, "success", {})
-    with record_waits(threads=()) as waits:
-        _watch_shadow_threads(monkeypatch, waits)
+    with record_waits(threads=()) as waits, pytest.MonkeyPatch.context() as mp:
+        _watch_shadow_threads(mp, waits)
         dispatcher.start()
         try:
             assert pending.idle.wait(GUARD)
-            assert waits.waits == []
             assert pending.timeouts == [1, 1]
             assert dispatcher.health == "shadow-storage-unavailable" and dispatcher.loss.is_set()
         finally:
             _close_dispatcher(dispatcher, pending)
+    assert waits.waits == []
+    assert sum(waits.waits) == 0
 
 
 def test_stale_policy_and_no_recovery_by_refresh():
@@ -652,28 +661,34 @@ def test_certified_route_must_match_stored_ordinary_route():
         service.mint(facts(), "boot", 2000)
 
 
-def test_worker_rpc_accounting_is_separate_from_request(monkeypatch):
+def test_worker_rpc_accounting_is_separate_from_request():
     from trusted_router.storage_gcp_io import _SPANNER_RPC_COUNTER, count_spanner_rpcs
     store = ReferenceStore()
     def read():
         _SPANNER_RPC_COUNTER.get().increment()
     store.ready = read
     dispatcher = shadow.Dispatcher(store, "p")
+    dispatcher.lock = WatchingLock(dispatcher.lock)
     pending = WakeableQueue()
     dispatcher.pending = pending
     dispatcher.try_submit(shadow.Observation(dispatcher), 200, "success", {})
-    with count_spanner_rpcs() as request_counter, record_waits(threads=()) as waits:
-        _watch_shadow_threads(monkeypatch, waits)
+    with (
+        count_spanner_rpcs() as request_counter,
+        record_waits(threads=()) as waits,
+        pytest.MonkeyPatch.context() as mp,
+    ):
+        _watch_shadow_threads(mp, waits)
         request_counter.increment()
         dispatcher.start()
         try:
             assert pending.idle.wait(GUARD)
-            assert waits.waits == []
             assert pending.timeouts == [1, 1]
             assert dispatcher.total_rpcs >= 1
             assert request_counter.value() == 1
         finally:
             _close_dispatcher(dispatcher, pending)
+    assert waits.waits == []
+    assert sum(waits.waits) == 0
 
 
 @pytest.mark.parametrize("deadline", [2011, 2012, 2013, 2025, 2050])
