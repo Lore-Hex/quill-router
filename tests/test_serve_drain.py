@@ -7,7 +7,7 @@ import logging
 import math
 import os
 import re
-import select
+import selectors
 import signal
 import socket
 import subprocess
@@ -48,9 +48,13 @@ class _LineReader:
     def text(self) -> str:
         return "".join(self.lines) + self._buf.decode("utf-8", errors="replace")
 
+    def _readable(self, wait_seconds: float) -> bool:
+        with selectors.DefaultSelector() as waits:  # select() takes no number over 1023.
+            waits.register(self._fd, selectors.EVENT_READ)
+            return bool(waits.select(wait_seconds))
+
     def _fill(self, wait_seconds: float) -> bool:
-        ready, _, _ = select.select([self._fd], [], [], wait_seconds)
-        if not ready:
+        if not self._readable(wait_seconds):
             return False
         chunk = os.read(self._fd, 4096)
         if not chunk:
@@ -65,7 +69,7 @@ class _LineReader:
         return False
 
     def drain(self) -> None:
-        while select.select([self._fd], [], [], 0.0)[0]:
+        while self._readable(0.0):
             if self._fill(0.0):
                 return
 
@@ -301,6 +305,8 @@ def test_real_shutdown_completes_slow_settlement(
     # authentication or database writes. Exercise real Uvicorn cancellation,
     # HTTP response handling, and OS signals in an isolated process.
     script = """
+import asyncio
+import functools
 import logging
 import socket
 import sys
@@ -325,8 +331,16 @@ def control():
                 release.set()
             elif cmd.startswith(b"clock "):
                 now[0] = float(cmd.split()[1])
+            elif cmd == b"hours":
+                server.loop.call_soon_threadsafe(pass_hours)
     finally:
         release.set()
+
+def pass_hours():
+    # Every limit set until now runs out, in its order, before this is told.
+    loop, time = server.loop, server.loop.time
+    loop.call_later(7200, functools.partial(print, "hours_passed", flush=True))
+    loop.time = lambda: time() + 10800
 
 threading.Thread(target=control, daemon=True).start()
 
@@ -344,6 +358,7 @@ async def settle(request):
 
 class Server(serve.DrainingServer):
     async def startup(self, sockets=None):
+        self.loop = asyncio.get_running_loop()
         await super().startup(sockets=sockets)
         print("listening", flush=True)
 
@@ -352,6 +367,7 @@ class Server(serve.DrainingServer):
         await super()._wait_tasks_to_complete()
 
 config = serve.build_config({})
+config.loop = "asyncio"  # Its clock can be moved; uvloop's cannot.
 config.app = Starlette(routes=[Route("/settle", settle, methods=["POST"])])
 server = Server(config, drain_seconds=serve.drain_seconds_from_env({}))
 server.run(sockets=[socket.socket(fileno=int(sys.argv[1]))])
@@ -388,6 +404,10 @@ server.run(sockets=[socket.socket(fileno=int(sys.argv[1]))])
             timeout_line = reader.read_next("timeout_graceful_shutdown=", process)
             assert timeout_line.strip() == "timeout_graceful_shutdown=None", timeout_line
             reader.read_next("Waiting for connections to close", process)
+            # Nor does a limit set anywhere else cancel it.
+            process.stdin.write(b"hours\n")
+            process.stdin.flush()
+            reader.read_next("hours_passed", process)
 
             process.stdin.write(b"release\n")
             process.stdin.flush()
@@ -969,10 +989,14 @@ print('the watchdog can still write', flush=True)
 @pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="the dump descriptor reopens stderr through /proc")
 def test_real_drain_stall_exits_when_stderr_is_backed_up() -> None:
     # No socket required. Fill stderr after imports; returning with exit code 70
-    # proves the dump did not wait on the full pipe.
+    # proves the dump did not wait on the full pipe: one that waits for room
+    # returns 71.
     code = """
 import os
+import selectors
 import sys
+import threading
+import time
 from trusted_router.services import settle_outbox_worker as worker
 fd = sys.stderr.fileno()
 os.set_blocking(fd, False)
@@ -982,6 +1006,12 @@ try:
 except BlockingIOError:
     pass
 os.set_blocking(fd, True)
+
+def waited(*args, **kwargs):
+    os._exit(71)
+
+select.select = select.poll = select.epoll = selectors.DefaultSelector = waited
+time.sleep = threading.Event.wait = threading.Condition.wait = threading.Thread.join = waited
 worker._exit_stalled_worker()
 """
     read_end, write_end = os.pipe()
@@ -1027,6 +1057,9 @@ def _assert_closed(fd: int | None) -> None:
 
 
 class _FakeProcess:
+    """A helper that ends within a second of its pipe's, and is gone only once
+    a wait has seen its end."""
+
     def __init__(
         self,
         polls: list[int | None] | None = None,
@@ -1047,8 +1080,13 @@ class _FakeProcess:
         if self._on_wait is not None:
             self._on_wait()
         if self.returncode is None:
+            if timeout is not None and timeout < 1.0:
+                raise subprocess.TimeoutExpired("helper", timeout)
             self.returncode = 0
         return self.returncode
+
+    def kill(self) -> None:
+        self.returncode = -signal.SIGKILL
 
 
 class _ScriptedStop:
@@ -1087,18 +1125,33 @@ class _ScriptedStop:
 
 @contextmanager
 def _refusing_waits(
-    monkeypatch: pytest.MonkeyPatch, diag: stall_dump.LoopStallDiagnostics,
+    monkeypatch: pytest.MonkeyPatch, diag: stall_dump.LoopStallDiagnostics | None = None,
 ) -> Iterator[None]:
-    """In here, a wait for the helper's pipe or for the pulse fails at once."""
+    """In here, a wait of this thread's fails at once: for the helper's pipe, or
+    for another thread, one the sampler has yet to make included. Told again at
+    the end, for code that swallows it."""
+    serving = threading.get_ident()
+    waited: list[str] = []
 
-    def refused(*args: object, **kwargs: object) -> None:
-        raise AssertionError("waited for the sampler")
+    def refusing(name: str, original: Callable[..., Any] | None = None) -> Callable[..., Any]:
+        def wait(*args: Any, **kwargs: Any) -> Any:
+            if original is not None and threading.get_ident() != serving:
+                return original(*args, **kwargs)
+            waited.append(name)
+            raise AssertionError(f"waited: {name}")
+
+        return wait
 
     with monkeypatch.context() as patch:
-        patch.setattr(stall_dump, "select", SimpleNamespace(select=refused, poll=refused))
-        for event in (diag._stopped, diag._ready, diag._startup_finished, diag._finished):
-            patch.setattr(event, "wait", refused)
+        patch.setattr(stall_dump, "select", SimpleNamespace(select=refusing("select"), poll=refusing("poll")))
+        for owner, name in (
+            (threading.Event, "wait"), (threading.Condition, "wait"), (threading.Thread, "join"), (time, "sleep"),
+        ):
+            patch.setattr(owner, name, refusing(f"{owner.__name__}.{name}", getattr(owner, name)))
+        if diag is not None:
+            patch.setattr(diag._stopped, "wait", refusing("the pulse's own wait"))
         yield
+    assert not waited, waited
 
 
 def _drive_pulse(
@@ -1130,6 +1183,13 @@ def _drive_pulse(
     pulse_fd = os.dup(pipe_w)
     proc = process if process is not None else _FakeProcess()
     entered = False
+    failures = stall_dump.DIAGNOSTIC_FAILURES
+    refused: list[str] = []
+
+    def no_room(*args: object, **kwargs: object) -> None:
+        refused.append("the pulse waited for its pipe")
+        raise AssertionError(refused[-1])
+
     try:
         if fill_beat_pipe:
             _fill_pipe(pipe_w)
@@ -1140,6 +1200,8 @@ def _drive_pulse(
         diag._thresholds = thresholds
         diag._process = proc  # type: ignore[assignment]
         diag._fd = pipe_w
+        # As _start leaves a sampler that runs.
+        diag._ready.set()
         diag._startup_finished.set()
         stop = _ScriptedStop(lambda wait: on_wait(wait, clock, diag))
         if stop_before:
@@ -1153,11 +1215,16 @@ def _drive_pulse(
             entered = True
             diag._pulse(pulse_fd)
 
-        if wrap_call is not None:
-            wrap_call(run)
-        else:
-            run()
+        with monkeypatch.context() as patch:
+            patch.setattr(stall_dump, "select", SimpleNamespace(select=no_room, poll=no_room))
+            if wrap_call is not None:
+                wrap_call(run)
+            else:
+                run()
         stop.check()
+        assert not refused, refused
+        assert stall_dump.DIAGNOSTIC_FAILURES == failures, "the pulse ended by an error"
+        assert proc.returncode is not None, "the helper still runs"
         beats = bytearray()
         while not helper_gone:
             try:
@@ -1183,11 +1250,19 @@ def _ticking_server(monkeypatch: pytest.MonkeyPatch, now: list[float]) -> serve.
     """A server that has ticked once, whose sampler only a test's pulse runs."""
     monkeypatch.setattr(stall_dump._thread, "start_new_thread", lambda fn, args: 1)
     monkeypatch.setattr(serve, "monotonic", lambda: now[0])
+    monkeypatch.setattr(stall_dump, "time", SimpleNamespace(monotonic=lambda: now[0]))
     monkeypatch.setattr(serve, "stall_dump_fd", lambda _: 99)
     monkeypatch.setattr(serve.faulthandler, "dump_traceback_later", lambda *a, **kw: None)
+    monkeypatch.setattr(serve.faulthandler, "cancel_dump_traceback_later", lambda: None)
+    monkeypatch.setattr(serve.uvicorn.Server, "shutdown", _stock_shutdown)
     server = _stall_server(monkeypatch, 30.0)
-    asyncio.run(server.on_tick(0))
+    with _refusing_waits(monkeypatch):
+        asyncio.run(server.on_tick(0))
     return server
+
+
+async def _stock_shutdown(self: object, sockets: object = None) -> None:
+    """Uvicorn's part of a shutdown, which waits for requests."""
 
 
 def _drive_sample_parent(
@@ -1304,10 +1379,12 @@ def test_pulse_reports_rearm_phase_inside_watchdog_wrapper(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(stall_dump._thread, "start_new_thread", lambda fn, args: 1)
+    monkeypatch.setattr(stall_dump, "time", SimpleNamespace(monotonic=lambda: 100.0))
     monkeypatch.setattr(serve, "stall_dump_fd", lambda _: 99)
     monkeypatch.setattr(serve.faulthandler, "dump_traceback_later", lambda *a, **kw: None)
     server = _stall_server(monkeypatch, 5.0)
-    asyncio.run(server.on_tick(0))
+    with _refusing_waits(monkeypatch):
+        asyncio.run(server.on_tick(0))
     diag = server._stall_diagnostics
     assert diag is not None
 
@@ -1468,7 +1545,9 @@ def test_a_helper_that_died_fails_no_tick(tmp_path: Path, monkeypatch: pytest.Mo
     assert proc.waited == 1
     with _refusing_waits(monkeypatch, diag):
         asyncio.run(server.on_tick(2))
-    assert not server.should_exit
+        assert not server.should_exit
+        asyncio.run(server.shutdown())
+    assert diag._stopped.is_set()
 
 
 def test_helper_reports_only_when_pulses_stop(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1824,14 +1903,14 @@ def test_full_pulse_pipe_never_blocks_tick_pulse_or_shutdown(
             _advance(clock, 0.1)
             asyncio.run(server.on_tick(1))
             assert diag._last_tick == (b"T", clock[0])
-            diag.stop()
-        return False  # The pulse goes on unless stop() ended it.
+            asyncio.run(server.shutdown())
+        return False  # The pulse goes on unless the shutdown ended it.
 
     diag, stopped, proc, _, _ = _drive_pulse(
         monkeypatch, tmp_path / "full-pipe.log", on_wait=tick_and_stop,
         fill_beat_pipe=True, diagnostics=server._stall_diagnostics,
     )
-    assert stopped.is_set(), "stop() did not end the pulse"
+    assert stopped.is_set(), "the shutdown did not end the pulse"
     assert diag.dropped_records == 2
     assert diag._finished.is_set()
     assert proc.waited == 1
@@ -2002,6 +2081,7 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
         if serving and threading.get_ident() == loop_tid:
             waited.append(label)
             release.set()
+            raise AssertionError(f"the serving thread waits: {label}")
 
     def serve_until_done(work: Coroutine[Any, Any, Any]) -> None:
         nonlocal serving
@@ -2042,10 +2122,7 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
         serve.faulthandler, "cancel_dump_traceback_later", lambda: events.append("cancel"),
     )
 
-    async def stock_shutdown(self: object, sockets: object = None) -> None:
-        pass
-
-    monkeypatch.setattr(serve.uvicorn.Server, "shutdown", stock_shutdown)
+    monkeypatch.setattr(serve.uvicorn.Server, "shutdown", _stock_shutdown)
     server = _stall_server(monkeypatch, 30.0)
     loop_tid = threading.get_ident()
     diagnostics: stall_dump.LoopStallDiagnostics | None = None
