@@ -19,6 +19,7 @@ import pytest
 
 from clickhouse.ingest_operational_outbox import OperationalOutboxRow, drain_once
 from tests.fakes.spanner import _FakeTransaction, make_fake_store
+from tests.settle_clock import one_settle_day  # noqa: F401 - shared fixture
 from tests.test_operational_analytics import _Source, _Writer
 from tests.test_settle_outbox_drain import (
     _make_key,

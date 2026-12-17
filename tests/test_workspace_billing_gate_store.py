@@ -57,6 +57,7 @@ from fastapi import BackgroundTasks, HTTPException
 from google.api_core.exceptions import Aborted, DeadlineExceeded
 
 from tests.fakes.spanner import FakeSpannerDatabase
+from tests.settle_clock import one_settle_day  # noqa: F401 - shared fixture
 from tests.test_settle_one_commit import (  # noqa: F401  (fixtures)
     INTERNAL,
     _authorize_route,

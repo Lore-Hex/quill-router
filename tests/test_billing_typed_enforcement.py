@@ -22,7 +22,9 @@ from typing import Any
 import pytest
 
 from tests.fakes.spanner import make_fake_store
-from trusted_router.spend_windows import utcnow, window_floors
+from tests.settle_clock import one_settle_day  # noqa: F401 - shared fixture
+from trusted_router import storage_gcp_authorize
+from trusted_router.spend_windows import window_floors
 from trusted_router.storage import CreditAccount
 from trusted_router.storage_gcp_counter_dml import release_credit, reserve_credit
 from trusted_router.storage_gcp_counter_reconcile import audit_typed_invariants
@@ -34,7 +36,7 @@ from trusted_router.types import UsageType
 def _floors() -> dict:
     # Recompute at call time (see test_billing_key_window_limits) — no
     # module-import capture that flakes across a UTC window boundary.
-    return window_floors(utcnow())
+    return window_floors(storage_gcp_authorize.utcnow())
 
 
 def _seed_credit(store, ws: str, total: int) -> None:
@@ -1555,7 +1557,7 @@ def test_typed_finalize_gateway_authorization_logs_split_timing(
     _seed_credit(store, ws, 5_000_000)
     key = _make_key(store, ws, limit=5_000_000)
     # Pin the ordinary current-window path; rollover requires a fresh fallback.
-    current = utcnow()
+    current = storage_gcp_authorize.utcnow()
     _db.typed["tr_key_limit"][(key.hash, 0)].update(
         day_start=current, week_start=current, month_start=current,
     )

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.settle_clock import one_settle_day  # noqa: F401 - shared fixture
 from tests.test_async_settle_drain import seed
 from tests.test_async_settle_handler import call, env, prepare, row_for
 from tests.test_settle_outbox_apply import (
