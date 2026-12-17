@@ -719,15 +719,6 @@
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
-  "onton": {
-    "card_version": 2,
-    "model_count": 1,
-    "name": "Onton",
-    "privacy": "Policy documented",
-    "route_count": 1,
-    "route_mode": "Prepaid",
-    "slug": "onton"
-  },
   "openai": {
     "card_version": 2,
     "model_count": 49,
@@ -943,6 +934,15 @@
     "route_count": 106,
     "route_mode": "Prepaid + BYOK",
     "slug": "siliconflow"
+  },
+  "stealth": {
+    "card_version": 2,
+    "model_count": 1,
+    "name": "Stealth",
+    "privacy": "Policy documented",
+    "route_count": 1,
+    "route_mode": "Prepaid",
+    "slug": "stealth"
   },
   "stepfun": {
     "card_version": 2,

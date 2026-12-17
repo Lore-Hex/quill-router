@@ -11,6 +11,7 @@ from trusted_router.provider_contract import PROVIDER_CATALOG_V2_EXAMPLE
 from trusted_router.provider_contracts import (
     ONTON_INTRO_MODELS,
     ONTON_NEURAL,
+    STEALTH_RED_DOLPHIN,
     provider_model_available_from_gateway_region,
     provider_model_operator_held,
 )
@@ -98,26 +99,51 @@ def test_intro_requires_exact_zero_prices(field, value):
 
 def test_neural_credits_only_open_route():
     from trusted_router import catalog_privacy as privacy
-    from trusted_router.catalog_registry import MODEL_ENDPOINTS, PROVIDERS
+    from trusted_router.catalog_registry import MODEL_ENDPOINTS, MODELS, PROVIDERS
 
     assert ONTON_INTRO_MODELS == {"onton/ontology", "onton/ontology-neural"}
-    assert {ep.id for ep in MODEL_ENDPOINTS.values() if ep.provider == "onton"} == {f"{ONTON_NEURAL}@onton/prepaid"}
-    ep = MODEL_ENDPOINTS[f"{ONTON_NEURAL}@onton/prepaid"]
-    assert ep.usage_type == "Credits" and ep.upstream_id == ONTON_NEURAL
+    assert not set(MODELS).intersection(ONTON_INTRO_MODELS)
+    assert PROVIDERS["onton"].internal_only
+    assert {ep.id for ep in MODEL_ENDPOINTS.values() if ep.provider in {"onton", "stealth"}} == {
+        "stealth/red-dolphin@stealth/prepaid"
+    }
+    ep = MODEL_ENDPOINTS["stealth/red-dolphin@stealth/prepaid"]
+    model = MODELS[STEALTH_RED_DOLPHIN]
+    assert model.name == "Red Dolphin" and model.provider == "stealth"
+    assert "onton" not in repr((model, ep)).lower()
+    assert ep.usage_type == "Credits" and ep.upstream_id == model.upstream_id == STEALTH_RED_DOLPHIN
+    assert ep.catalog_valid_until is not None
     assert ep.supported_parameters == ("max_tokens",)
     assert privacy.endpoint_privacy_tier(ep) == privacy.PRIVACY_TIER_STANDARD
     for floor in (privacy.PRIVACY_TIER_ZERO_RETENTION, privacy.PRIVACY_TIER_CONFIDENTIAL, privacy.PRIVACY_TIER_TRUSTED):
         assert not privacy.endpoint_meets_privacy_requirement(ep, floor)
     for region in ("us-central1", "us-east4", "europe-west4", "us-west1"):
-        assert provider_model_available_from_gateway_region("onton", ONTON_NEURAL, region)
+        assert provider_model_available_from_gateway_region("stealth", STEALTH_RED_DOLPHIN, region)
     for region in ("", "eu-west-1", "eu-west-3", "uaenorth", "australiaeast"):
-        assert not provider_model_available_from_gateway_region("onton", ONTON_NEURAL, region)
+        assert not provider_model_available_from_gateway_region("stealth", STEALTH_RED_DOLPHIN, region)
     assert provider_model_operator_held("onton", "onton/ontology", ONTON_NEURAL)
     assert provider_model_operator_held("onton", ONTON_NEURAL, "onton/ontology")
-    provider = PROVIDERS["onton"]
+    assert provider_model_operator_held("stealth", STEALTH_RED_DOLPHIN, ONTON_NEURAL)
+    provider = PROVIDERS["stealth"]
     assert not provider.internal_only
     assert not provider.supports_byok and not provider.provider_zero_data_retention
     assert not provider.provider_confidential_compute and not provider.provider_e2ee
+
+
+def test_only_preview_is_public(client):
+    for path in ("/providers/stealth", "/models/stealth/red-dolphin",
+                 "/v1/models/stealth/red-dolphin/endpoints", "/v1/providers", "/v1/models"):
+        response = client.get(path)
+        assert response.status_code == 200, path
+        assert "stealth" in response.text.lower(), path
+        assert "onton/ontology" not in response.text.lower(), path
+        assert '"onton"' not in response.text.lower(), path
+        assert "/providers/onton" not in response.text.lower(), path
+    for path in ("/providers/onton", "/models/onton/ontology-neural"):
+        assert client.get(path, follow_redirects=False).status_code == 404, path
+    # /endpoints returns an empty list for unknown models.
+    assert client.get("/v1/models/onton/ontology-neural/endpoints").json() == {"data": []}
+    assert client.get("/v1/models/changes", params={"model": ONTON_NEURAL}).json() == {"data": []}
 
 
 def test_neural_intro_does_not_accept_invalid_prices_or_extend_freshness():
@@ -165,7 +191,7 @@ def test_refresh_and_customer_floor(monkeypatch, tmp_path):
         "onton/ontology-neural": None,
     }
     monkeypatch.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", tmp_path)
-    assert set(catalog_ingest._supplemental_provider_models_and_endpoints()[1]) == {f"{ONTON_NEURAL}@onton/prepaid"}
+    assert set(catalog_ingest._supplemental_provider_models_and_endpoints()[1]) == {"stealth/red-dolphin@stealth/prepaid"}
 
     for row in manifest["models"]:
         assert row["routable"] == (row["id"] == ONTON_NEURAL)
@@ -175,7 +201,7 @@ def test_refresh_and_customer_floor(monkeypatch, tmp_path):
     onton.MANIFEST_PATH.write_text(json.dumps(manifest))
     _, endpoints = catalog_ingest._supplemental_provider_models_and_endpoints()
     # Even an erroneous routable flag cannot turn the base ID into an alias.
-    assert set(endpoints) == {"onton/ontology-neural@onton/prepaid"}
+    assert set(endpoints) == {"stealth/red-dolphin@stealth/prepaid"}
     at = datetime.now(UTC)
     for ep in endpoints.values():
         assert ep.upstream_id == ep.model_id
