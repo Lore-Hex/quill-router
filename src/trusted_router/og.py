@@ -4,11 +4,6 @@ from pathlib import Path
 
 from trusted_router.config import Settings
 
-OG_TITLE = "TrustedRouter | Every model. Privacy with proof."
-OG_DESCRIPTION = (
-    "One OpenAI-compatible API for 1,000+ models on attested infrastructure, "
-    "with ZDR routes, provider failover, BYOK, and no prompt or output logs."
-)
 OG_IMAGE_WIDTH = 1200
 OG_IMAGE_HEIGHT = 630
 OG_PNG_PATH = Path(__file__).parent / "static" / "og.png"

@@ -46,7 +46,7 @@ def invalid_claims(text: str) -> list[str]:
     for phrase in EXEMPT:
         text = text.replace(phrase, "")
     return [match.group() for match in CLAIM.finditer(text)
-            if match.group() not in {"1,000+ models", "100+ providers"}]
+            if match.group() != "100+ providers"]
 
 
 def invalid_rendered_claims(text: str) -> list[str]:
@@ -149,7 +149,9 @@ def test_claude_template_scan_rejects_old_claims_in_memory(current: str, old: st
 
 
 def assert_static_svg_totals(text: str) -> None:
-    assert not (claims := invalid_claims(text)), claims
+    # Images cannot read the catalog, so they alone may carry the typed total.
+    claims = [claim for claim in invalid_claims(text) if claim != "1,000+ models"]
+    assert not claims, claims
 
 
 @pytest.mark.parametrize("path", sorted(STATIC.rglob("*.svg")),
@@ -179,10 +181,19 @@ def test_placeholder_becomes_the_current_claim(monkeypatch) -> None:
 @pytest.mark.parametrize("path", [
     "/private-llm-api", "/compare/litellm", "/groq-alternative", "/blog/axios-tried-trustedrouter",
 ])
-def test_page_data_placeholder_renders_as_the_current_claim(client: TestClient, path: str) -> None:
-    text = client.get(path).text
-    assert CATALOG_CLAIM_PLACEHOLDER not in text
-    assert public_catalog_claim() in text
+def test_page_data_placeholder_never_reaches_the_page(client: TestClient, path: str) -> None:
+    assert CATALOG_CLAIM_PLACEHOLDER not in client.get(path).text
+
+
+def test_page_data_follows_the_catalog_count(client: TestClient, monkeypatch) -> None:
+    monkeypatch.setattr("trusted_router.homepage.callable_catalog_counts", lambda: (900, 1234))
+    text = client.get("/private-llm-api").text
+    # The title is measured after the claim is filled in, so it is not cut short.
+    assert "<title>Private LLM API: No Prompt Logs, Verifiable, 1,200+ models</title>" in text
+
+
+def test_typed_total_in_a_template_is_rejected() -> None:
+    assert invalid_claims("<p>One key for 1,000+ models.</p>") == ["1,000+ models"]
 
 
 @pytest.mark.parametrize("total,claim", [(899, "800+ models"), (910, "900+ models")])

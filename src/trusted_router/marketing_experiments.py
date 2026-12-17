@@ -122,7 +122,7 @@ class GoogleSearchExperimentCell:
     def proof_items(self) -> tuple[tuple[str, str], ...]:
         return (
             (self.proof.value, self.proof.label),
-            ("550+", "AI model routes."),
+            ("[[catalog-models]]", "One catalog."),
             ("One", "OpenAI-compatible interface."),
             ("$0", "Monthly subscription."),
         )

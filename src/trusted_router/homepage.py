@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from trusted_router.catalog import MODELS
 
@@ -100,10 +100,13 @@ def public_catalog_claim() -> str:
 CATALOG_CLAIM_PLACEHOLDER = "[[catalog-models]]"
 
 
-def fill_catalog_claim(text: Any) -> Any:
+_T = TypeVar("_T")
+
+
+def fill_catalog_claim(text: _T) -> _T:
     """Swap the placeholder for the current claim; non-text passes through."""
     if isinstance(text, str) and CATALOG_CLAIM_PLACEHOLDER in text:
-        return text.replace(CATALOG_CLAIM_PLACEHOLDER, public_catalog_claim())
+        return text.replace(CATALOG_CLAIM_PLACEHOLDER, public_catalog_claim())  # type: ignore[return-value]
     return text
 
 

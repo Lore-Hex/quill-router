@@ -3439,7 +3439,13 @@ def _seo_comparison_title(left: Model, right: Model, comparison: Mapping[str, ob
 
 @lru_cache(maxsize=1)
 def _env() -> Environment:
-    from trusted_router.homepage import fill_catalog_claim
+    # Lazy import: trusted_router.homepage imports this module at call time.
+    from trusted_router.homepage import (
+        fill_catalog_claim,
+        live_model_count,
+        public_catalog_claim,
+        publisher_icons,
+    )
 
     env = Environment(
         loader=FileSystemLoader(TEMPLATES_DIR),
@@ -3451,9 +3457,10 @@ def _env() -> Environment:
         finalize=fill_catalog_claim,
     )
     env.filters["uptime_pct"] = _format_uptime
-    env.filters["seo_title"] = seo_title
+    # Fill before measuring: the length limits apply to the claim, not the placeholder.
+    env.filters["seo_title"] = lambda value: seo_title(fill_catalog_claim(value))
     env.filters["provider_link_rel"] = provider_link_rel
-    env.filters["seo_meta_description"] = seo_meta_description
+    env.filters["seo_meta_description"] = lambda value: seo_meta_description(fill_catalog_claim(value))
     env.globals["provider_logo_url"] = provider_logo_url
     env.globals["provider_page_slug"] = provider_page_slug
     env.globals["page_header_icon"] = page_header_icon
@@ -3473,9 +3480,6 @@ def _env() -> Environment:
     # requests, so it must read the per-request ContextVar at render time.
     env.globals["csp_nonce"] = current_csp_nonce
     # Shared header: live catalog size and lab icons for the model search.
-    # Lazy import: trusted_router.homepage imports this module at call time.
-    from trusted_router.homepage import live_model_count, public_catalog_claim, publisher_icons
-
     env.globals["live_model_count"] = live_model_count
     env.globals["public_catalog_claim"] = public_catalog_claim
     env.globals["publisher_icons"] = publisher_icons

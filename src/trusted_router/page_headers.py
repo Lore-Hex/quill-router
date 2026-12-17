@@ -285,9 +285,7 @@ def page_header_icon(url_or_path: str) -> Markup:
 
 
 def page_header_short_line(url_or_path: str) -> str | None:
-    from trusted_router.homepage import fill_catalog_claim  # lazy: keeps this module import-light
-
-    return fill_catalog_claim(SHORT_LINES.get(_path(url_or_path)))
+    return SHORT_LINES.get(_path(url_or_path))
 
 
 def page_header_title_size(heading: str, phone: bool = False) -> str:
