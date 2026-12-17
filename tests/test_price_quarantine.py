@@ -8,6 +8,7 @@ import errno
 import io
 import json
 import os
+import select
 import shutil
 import signal
 import subprocess
@@ -15,6 +16,7 @@ import sys
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -932,6 +934,7 @@ RAN = ["tests/test_fake.py::test_prints_a_fake_pass", "tests/test_fake.py::test_
 
 def junit_report(tmp_path: Path, *extra: str) -> Path:
     """pytest's own junit report of FAKE_TESTS (captured output included)."""
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests/test_fake.py").write_text(FAKE_TESTS)
     report = tmp_path / "report.xml"
@@ -1020,7 +1023,7 @@ def test_a_testcase_two_tests_could_name_counts_for_neither(tmp_path: Path) -> N
                                                "tests/z.py::t"]) == {"tests/z.py::t": "passed"}
 
 
-def gone(pid: int, within: float = 10.0) -> bool:
+def gone(pid: int, within: float = 120.0) -> bool:
     """Whether process PID has exited (and been reaped) within WITHIN seconds."""
     deadline = time.monotonic() + within
     while time.monotonic() < deadline:
@@ -1043,7 +1046,7 @@ def sleeper_with_a_child(pidfile: Path) -> list[str]:
     return [sys.executable, "-c", code]
 
 
-def started(pidfile: Path, within: float = 30.0) -> list[int]:
+def started(pidfile: Path, within: float = 120.0) -> list[int]:
     """The pids sleeper_with_a_child recorded, once it has."""
     deadline = time.monotonic() + within
     while not pidfile.exists():
@@ -1065,13 +1068,31 @@ def sh_sleeper_with_a_child(pidfile: Path) -> list[str]:
     return ["/bin/sh", "-c", script, "sh", str(pidfile)]
 
 
-def test_a_probe_out_of_time_leaves_no_process_behind(tmp_path: Path) -> None:
+def test_a_probe_out_of_time_leaves_no_process_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     pidfile = tmp_path / "probe.pids"
+    now = [0.0]
+    polls: list[float] = []
+    real_select = select.select
+
+    def fake_select(rlist: Any, wlist: Any, xlist: Any, timeout: float | None) -> Any:
+        assert timeout is not None, "select timeout missing"
+        polls.append(timeout)
+        if not pidfile.exists():
+            started(pidfile)
+        assert real_select(rlist, wlist, xlist, 0) == ([], [], [])
+        now[0] += timeout
+        return ([], [], [])
+
+    monkeypatch.setattr(quarantine, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(quarantine, "select", SimpleNamespace(select=fake_select))
     survivors: list[int] | None = None
     try:
         result = quarantine._run_group(sh_sleeper_with_a_child(pidfile), cwd=tmp_path, env=dict(os.environ),
                                        timeout=10)
         assert result is None
+        assert polls == [10]
         survivors = [pid for pid in started(pidfile, within=0) if not gone(pid)]
         assert not survivors, "the probe or its own child outlived its timeout"
     finally:
@@ -1125,7 +1146,7 @@ def report_survivors(pidfile):
     if not os.path.exists(pidfile):
         return
     pids = [int(pid) for pid in open(pidfile).read().split()]
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + 120
     while True:
         alive = []
         for pid in pids:
@@ -1313,15 +1334,35 @@ if owner == "reproduce":
 class Starting(subprocess.Popen):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        deadline = time.monotonic() + 120
         while not pidfile.exists():
+            assert time.monotonic() < deadline, "the probe never started"
             time.sleep(0.05)
-        os.kill(os.getpid(), signal.SIGTERM)
-        time.sleep(0.5)
+        handler = signal.getsignal(signal.SIGTERM)
+        if callable(handler):
+            recorded = []
+
+            def wrapped(signum, frame):
+                recorded.append(True)
+                return handler(signum, frame)
+
+            signal.signal(signal.SIGTERM, wrapped)
+            try:
+                os.kill(os.getpid(), signal.SIGTERM)
+                deadline = time.monotonic() + 120
+                while not recorded:
+                    assert time.monotonic() < deadline, "SIGTERM was not delivered"
+                    time.sleep(0.005)
+            finally:
+                if signal.getsignal(signal.SIGTERM) is wrapped:
+                    signal.signal(signal.SIGTERM, handler)
+        else:
+            os.kill(os.getpid(), signal.SIGTERM)
 
 
 q.subprocess.Popen = Starting
 try:
-    q._run_group(probe, cwd=Path.cwd(), env=dict(os.environ), timeout=10)
+    q._run_group(probe, cwd=Path.cwd(), env=dict(os.environ), timeout=120)
 finally:
     report_survivors(pidfile)
 """
