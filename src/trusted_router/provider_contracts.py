@@ -480,6 +480,29 @@ TINFOIL_INKLING_SMALL = "thinkingmachines/inkling-2-small"
 TINFOIL_QWEN_EMBED_TEXT = "qwen/qwen3-embedding-0.6b-tinfoil"
 PHALA_QWEN_NATIVE = "qwen/qwen3-embedding-8b"
 PHALA_QWEN_EMBED = PHALA_QWEN_NATIVE + "-phala"
+# Phala direct routes: canonical model -> the exact ID Phala's gateway serves on
+# Phala's own GPU machines. Same 16 rows as phalaDirectRoutes in quill-cloud-proxy
+# internal/llm/byok.go, which pins each request to Phala. The gateway does not
+# verify those machines, so these routes keep their existing privacy tier and
+# are never Confidential.
+PHALA_DIRECT_ROUTES: dict[str, str] = {
+    "ath-maas/ovisocr3": "ath-maas/ovisocr3",
+    "deepseek/deepseek-v4.1-flash-1017": "deepseek/deepseek-v4.1-flash-1017",
+    "google/gemma-4-31b-it": "google/gemma-4-31b-it",
+    "moonshotai/kimi-k3.1-pro": "moonshotai/kimi-k3.1-pro",
+    "paddlepaddle/paddleocr-vl-1.6": "paddlepaddle/paddleocr-vl-1.6",
+    "phala/deepseek-v4.1-flash-1017-uncensored": "phala/deepseek-v4.1-flash-1017-uncensored",
+    "phala/gemma-4-26b-a4b-uncensored": "phala/gemma-4-26b-a4b-uncensored",
+    "phala/qwen3.8-27b-uncensored": "phala/qwen3.8-27b-uncensored",
+    "phala/qwen4-35b-a3b-uncensored": "phala/qwen4-35b-a3b-uncensored",
+    "qwen/qwen-2.5-7b-instruct": "qwen/qwen-2.5-7b-instruct",
+    "qwen/qwen3.8-27b": "qwen/qwen3.8-27b",
+    "qwen/qwen4-35b-a3b": "qwen/qwen4-35b-a3b",
+    "xiaomi/xiaomi-ocr-0": "xiaomi/xiaomi-ocr-0",
+    "z-ai/glm-5.3": "z-ai/glm-5.3",
+    "z-ai/glm-5.3-uncensored": "phala/glm-5.3-uncensored",
+    "z-ai/glm-ocr": "z-ai/glm-ocr",
+}
 # Discovery prices the whole GLM family. The enclave's phalaModelMap and
 # directModelID reject unreviewed IDs (QUILL-ROUTER-P3). Require an exact
 # pair: the native namespace also determines the route's privacy tier.
@@ -516,6 +539,7 @@ ATLAS_IMAGES = {
     f"midjourney/{version}": f"midjourney/{version}/text-to-image"
     for version in ("niji-8", "v8.1", "v8.2")
 }
+_GCP_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     **{("atlas-cloud", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in ATLAS_IMAGES},
@@ -555,6 +579,10 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     # runs it until the AWS/Azure gateways are rolled.
     ("tinfoil", TINFOIL_QWEN_EMBED_TEXT): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     ("phala", PHALA_QWEN_EMBED): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+    # Only the GCP fleet runs the gateway release that dispatches and pins these.
+    # Older gateways already serve the Qwen4 derivative (QCP #1038).
+    **{("phala", model): _GCP_GATEWAY_REGIONS
+       for model in PHALA_DIRECT_ROUTES if model != "phala/qwen4-35b-a3b-uncensored"},
     # Publish only after the normal QCP #968 rollout completes on these fleets.
     ("scaledown", "scaledown/toolcall"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     **{("cloudflare-workers-ai", mid): CLAIRIC_GATEWAY_REGIONS for mid in CLOUDFLARE_CLAIRIC_MODELS},

@@ -4474,6 +4474,16 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
         source_url="https://aisingapore.org/",
         note="AI Singapore lists SEA-LION as a project of its national AI programme.",
     ),
+    "phala": ModelOrigin(
+        country=None,
+        lab_name="Phala (hosted variants)",
+        source_url="https://docs.phala.com/phala-cloud/confidential-ai/verify/overview",
+        note=(
+            "The phala namespace holds variants of other labs' weights (DeepSeek, "
+            "Gemma, Qwen, GLM) served on Phala's machines. The serving prefix alone "
+            "does not establish one development country for all variants."
+        ),
+    ),
     "swiss-ai": ModelOrigin(
         country="CH",
         lab_name="Swiss AI Initiative",
