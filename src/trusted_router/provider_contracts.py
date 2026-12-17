@@ -117,6 +117,9 @@ _NATIVE_HOSTED_MODEL_EXCEPTIONS = frozenset({
 # own BYOK credentials. Crusoe (held October 3) was cleared on October 5 after
 # its replacement key passed paid-path canaries.
 PREPAID_PROVIDER_HOLD_REASONS: dict[str, str] = {
+    # QUILL-ROUTER-P7: the managed key is rejected on chat and embeddings,
+    # even though /models succeeds. Verify both with a replacement before lift.
+    "phala": "operator-credential-rejected",
     # November 6: direct API HTTP 429 / code 1102, "Account balance not
     # enough". Joseph requested the managed route stay unavailable. Clear
     # only after funding and a successful paid-path recovery canary.
@@ -148,6 +151,10 @@ PREPAID_PROVIDER_HOLD_REASONS: dict[str, str] = {
 PROVIDER_INCIDENT_HOLD_REASONS = {"lightning": "provider-security-incident"}
 OPERATOR_HELD_PROVIDER_MODELS = frozenset(
     {
+        # QUILL-ROUTER-P8: the undated Particle route still returns 503 after
+        # a timed hold. Require a successful canary on this exact ID. The
+        # separately billed 1017 release works; never substitute it here.
+        ("particle", "deepseek/deepseek-v4.1-flash"),
         # OpenAI publishes these weights but its hosted API does not serve
         # them. A customer key cannot turn publisher identity into a route.
         # Keep actual GPT-OSS hosts available for prepaid and BYOK requests.
