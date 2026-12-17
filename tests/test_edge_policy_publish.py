@@ -80,7 +80,7 @@ GOLDEN_PLANE = Plane(cloud="gcp", region="us-central1")
 
 
 class Clock:
-    def __init__(self, now: int) -> None:
+    def __init__(self, now: float) -> None:
         self.now = now
 
     def __call__(self) -> float:
@@ -1314,7 +1314,7 @@ def test_typed_records_is_the_async_authorize_branchs_typed(key) -> None:
 
 def _signed(publisher: EdgePolicyPublisher) -> Any:
     publisher._clock = Clock(T0)
-    publisher._monotonic = Clock(1_000)
+    publisher._monotonic = Clock(1_000.53125)
     try:
         return publisher.current()
     except PolicyUnavailable:
@@ -1464,7 +1464,7 @@ def test_a_hanging_refresh_never_delays_a_poll_and_runs_once(key, monkeypatch) -
     settings = _settings(key)
     clock = Clock(T0)
     publisher = _publisher(settings, clock, resolver, background=True)
-    publisher._monotonic = Clock(1_000)
+    publisher._monotonic = Clock(1_000.53125)
     joins = _joins_of_workers(monkeypatch)
     client = TestClient(_app(settings, publisher))
     try:
@@ -1829,7 +1829,7 @@ def test_a_slow_release_host_within_its_timeouts_does_not_trip_the_signing_deadl
 
 
 def test_a_release_host_that_never_finishes_keeps_the_last_verified_set_and_signs_nothing(
-    key, caplog,
+    key, caplog, monkeypatch,
 ) -> None:
     """Through the real httpx client: a header drip fails the publisher's
     refresh at its fetch's deadline. The cached copy is served, then
@@ -1842,6 +1842,9 @@ def test_a_release_host_that_never_finishes_keeps_the_last_verified_set_and_sign
     # The resolver's fetch deadlines run on ticks, which only the host moves:
     # the healthy baseline cannot pass its deadline however slow the runner,
     # and each drip moves ticks to its fetch's deadline as it begins.
+    # The real limits of its sockets and its join are no shorter than these.
+    monkeypatch.setattr(stage_d_policy, "_FETCH_TIMEOUT_SECONDS", 120.0)
+    monkeypatch.setattr(stage_d_policy, "REFRESH_TIMEOUT_SECONDS", 120.0)
     ticks = Ticks()
     resolver = _real_resolver(settings, plain_http_client_factory, ticks,
                               [host.release_url])
@@ -1861,14 +1864,14 @@ def test_a_release_host_that_never_finishes_keeps_the_last_verified_set_and_sign
         host.mode = "header-drip"
         host.document = _stage_d_document(1201)
         clock.now = first.refresh_at
-        # The 60 s here and below only detect a hang: the drip lasts until
+        # The 240 s here and below only detect a hang: the drip lasts until
         # end_drips(), so a refresh that waited it out would never return.
-        assert _within(60, publisher.current) is first
+        assert _within(240, publisher.current) is first
         assert publisher.signatures == 1
         assert sorted(resolver.accepted_image_digests()) == digests
         clock.now = first.not_after
         with pytest.raises(PolicyUnavailable) as refused:
-            _within(60, publisher.current)
+            _within(240, publisher.current)
         assert refused.value.status == "digest-policy-unavailable"
         assert publisher.signatures == 1
         assert sorted(resolver.accepted_image_digests()) == digests
@@ -1881,7 +1884,7 @@ def test_a_release_host_that_never_finishes_keeps_the_last_verified_set_and_sign
         host.end_drips()
         network = getattr(resolver._network, "thread", resolver._network)
         if network is not None:
-            network.join(10)
+            network.join(120)
             assert not network.is_alive()
         host.close()
 
@@ -1948,7 +1951,7 @@ def test_an_unusable_key_leaves_the_route_answering_signer_unavailable(key) -> N
     publisher = app.state.edge_policy_publisher
     assert isinstance(publisher, EdgePolicyPublisher)
     publisher._clock = Clock(T0)
-    publisher._monotonic = Clock(1_000)
+    publisher._monotonic = Clock(1_000.53125)
     client = TestClient(app)
     first = _get(client)
     assert first.status_code in {200, 503}
@@ -2431,7 +2434,7 @@ def test_lifespan_starts_warming_and_stops_timer(key) -> None:
     # The application's own publisher signs by the wall clock.
     assert (publisher._clock, publisher._monotonic) == (time.time, time.monotonic)
     publisher._clock = Clock(T0)
-    publisher._monotonic = Clock(1_000)
+    publisher._monotonic = Clock(1_000.53125)
     assert publisher.attempts == 0
     with TestClient(app) as client:
         assert publisher.attempts == 1  # Startup started the worker without a poll.

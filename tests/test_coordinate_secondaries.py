@@ -313,41 +313,50 @@ def test_together_a_wrong_operation_handoff_fails_like_a_worker(worker: Path, tm
     assert ["europe-west4", "billing"] in log
 
 
+@pytest.mark.parametrize("grace", [2 * LIMIT, 20.0], ids=["long", "short"])
 def test_together_a_timeout_lets_siblings_roll_back_before_the_kill(worker: Path, tmp_path: Path,
-                                                                      monkeypatch) -> None:
+                                                                      monkeypatch, grace: float) -> None:
     monkeypatch.setenv("HANG_REGION", "europe-west4")
     monkeypatch.setenv("SIBLING_ABORT", "1")
     monkeypatch.setenv("ROLLBACK_GATE", "1")
     children = record_children(monkeypatch)
     phase = [0]
+    late = STARTED + LIMIT + 1  # The grace begins as this is seen.
 
     def step(now: list[float]) -> None:
-        assert phase[0] != 3, "the coordinator goes on waiting once the grace is over"
+        assert phase[0] != 4, "the coordinator goes on waiting once the grace is over"
+        if phase[0] in (1, 2):
+            # However long the workers take, the grace stands where it was.
+            now[0] -= POLL
         if phase[0] == 0 and all((tmp_path / f"{region}.started").exists() for region in REGIONS):
             phase[0] = 1
-            now[0] = STARTED + LIMIT + 1
+            now[0] = late
         elif (phase[0] == 1
               and (tmp_path / "abort").exists()
               and (tmp_path / "us-east4.rolling_back").exists()
               and (tmp_path / "southamerica-east1.rolling_back").exists()):
             assert children[1].poll() is None and children[2].poll() is None
             phase[0] = 2
-            now[0] += LIMIT
+            now[0] = late + grace / 2
             (tmp_path / "allow_rollback").touch()
         elif phase[0] == 2 and children[1].poll() is not None and children[2].poll() is not None:
             assert children[0].poll() is None
-            # The hung one is still given the rest of the grace.
+            # The hung one is still given the rest of the grace, to its end.
             phase[0] = 3
-            now[0] += LIMIT
+            now[0] = late + grace - 0.25
+        elif phase[0] == 3:
+            assert children[0].poll() is None
+            phase[0] = 4
+            now[0] = late + grace + 0.25
 
     install_clock(monkeypatch, step)
     try:
         with pytest.raises(TimeoutError, match="retaining reservation"):
-            coordinate(worker, tmp_path, poll_seconds=POLL, timeout=LIMIT, serial=False, abort_grace=2 * LIMIT)
+            coordinate(worker, tmp_path, poll_seconds=POLL, timeout=LIMIT, serial=False, abort_grace=grace)
     finally:
         (tmp_path / "allow_rollback").touch()
     # The hung worker is killed once the grace ends, not when its sleep does.
-    assert phase[0] == 3
+    assert phase[0] == 4
     assert all(child.poll() is not None for child in children)
     assert not (tmp_path / "europe-west4.slept").exists()
     log = events(tmp_path)

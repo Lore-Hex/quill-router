@@ -140,6 +140,9 @@ class _TimeProxy:
         self._advance(seconds)
 
     def __getattr__(self, name: str) -> Any:
+        # What a call took, for its metrics, and the time of day. No limit is
+        # measured on any clock but the one above.
+        assert name in ("perf_counter", "time"), f"time.{name} is not on the test's clock"
         return getattr(time, name)
 
 
@@ -192,7 +195,7 @@ def _install_fake_clock(
         with lock:
             assert all(event is not other for other in events), "a waiter is woken with another"
             events.append(event)
-        event.wait = wait  # type: ignore[method-assign]
+        patch.setattr(event, "wait", wait)
         if on_waiter is not None:
             on_waiter(first)
         return waiter
@@ -202,8 +205,11 @@ def _install_fake_clock(
     patch.setattr(storage_gcp_io, "time", proxy)
     patch.setattr(workspace_billing_gate, "time", proxy)
     patch.setattr(workspace_billing_gate, "_Waiter", make_waiter)
+    # Each has the clock that its callers' limits are on, until the test moves it.
+    assert gate._clock is time.monotonic
     patch.setattr(gate, "_clock", clock)
     if store is not None:
+        assert store._credit_shard_counts._clock is time.monotonic
         patch.setattr(store._credit_shard_counts, "_clock", clock)
     return now, waits
 
@@ -818,11 +824,14 @@ def test_every_credit_row_transaction_takes_the_gate_inside_its_own_budget(
     assert _money(db, WORKSPACE, key.hash) == (4 * COST, 0, 4 * COST, 0)
 
 
-def test_a_refund_takes_the_gate(prod_store: tuple[Any, FakeSpannerDatabase, Any]) -> None:
+def test_a_refund_takes_the_gate(
+    prod_store: tuple[Any, FakeSpannerDatabase, Any], fresh_gate: FifoKeyedGate,
+) -> None:
     store, db, key = prod_store
     store.trust_settings = _gate_settings()
     seen: list[tuple[str, str, float]] = []
     with pytest.MonkeyPatch.context() as patch, _recorded_gate(patch, seen):
+        _install_fake_clock(patch, fresh_gate, store)
         authorized = _authorize_route(key, "gate-kinds-refund")
         data, tasks = _settle_route(authorized, success=False)
         _run_background(tasks)
@@ -834,7 +843,7 @@ def test_a_refund_takes_the_gate(prod_store: tuple[Any, FakeSpannerDatabase, Any
 
 
 def test_nothing_takes_the_gate_unless_it_is_known_to_write_the_one_credit_row(
-    prod_store: tuple[Any, FakeSpannerDatabase, Any],
+    prod_store: tuple[Any, FakeSpannerDatabase, Any], fresh_gate: FifoKeyedGate,
 ) -> None:
     store, _db, key = prod_store
     seen: list[tuple[str, str, float]] = []
@@ -846,6 +855,7 @@ def test_nothing_takes_the_gate_unless_it_is_known_to_write_the_one_credit_row(
             return turn.outcome
 
     with pytest.MonkeyPatch.context() as patch, _recorded_gate(patch, seen):
+        _install_fake_clock(patch, fresh_gate, store)
         store._credit_shard_counts._put(WORKSPACE, 1)
         # No settings at all (a store built without them) and the default
         # setting both leave the gate out.

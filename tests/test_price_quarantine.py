@@ -1316,7 +1316,7 @@ def test_a_probe_does_not_outlive_an_owner_killed_outright(tmp_path: Path) -> No
     try:
         pids = started(pidfile)
         child.kill()
-        child.communicate(timeout=60)
+        child.communicate(timeout=OWNER_GUARD_SECONDS)
         survivors = [pid for pid in pids if not gone(pid)]
         assert not survivors, "the probe outlived its owner"
     finally:
@@ -1663,7 +1663,7 @@ def test_sigterm_during_the_control_run_puts_the_snapshot_back(tmp_path: Path) -
         pids = started(pidfile)
         assert (tmp_path / "repo" / "x.json").read_text() == "published\n"  # inside the control run
         child.send_signal(signal.SIGTERM)
-        output, _ = child.communicate(timeout=60)
+        output, _ = child.communicate(timeout=OWNER_GUARD_SECONDS)
         assert child.returncode == quarantine.NOT_CHECKED, output
         assert "SURVIVORS" not in output
         assert_snapshot_tree(tmp_path / "repo", git, sha)
