@@ -576,9 +576,26 @@ refuses. Its record then has what today's `async-v1` generation has for them:
 the default app, the authorization's app id, and the default elapsed times
 that `Generation.from_settle_body` fills in. Missing input is not an empty
 field. Step 7 compares each record with today's rows from the same wire.
+A record over 2 MiB, a conservative cutoff below what the front door's 4 MiB
+body bound refuses once base64 makes it a third larger, which a settle's
+unbounded text fields can reach, goes as today's short record with no origin,
+and is logged without its content; an elapsed time past what a
+timestamp holds leaves the row's own time. Both are the same from every path.
 
-The same settle always makes the same bytes, with its times from the row and
-the settle, never the clock. Only retention times are the writer's commit,
+The generation names its provider by the display name the catalog gave when
+the settle's intent was made, kept in the intent, so a retry or a drain of a
+stored intent sends the same bytes after a rename. A synchronous settle that
+finds no stored intent makes its own each time: retried after a deploy that
+renames its provider, its record names the new one, and the front door takes
+it for another terminal (§4.5). The lease's first row wins and a later row
+raises nothing, so the charge and the rows are unchanged; the lease can keep
+one more drain-log row, and one more staged record until the lease is cleaned
+up. Holding the name across that retry would need the name from the
+authorization, which neither the signed billing snapshot nor the
+authorization row carries today.
+
+The same settle, from the same stored intent that keeps its provider's name
+and the same record format, always makes the same bytes, with its times from the row and the settle, never the clock. Only retention times are the writer's commit,
 stamped outside the bytes, as Python stamps them at commit today. A retry then
 adds no second row to the drain log, which from a node older than step 6 would
 hold more of the customer's balance. A retry on the other wire is a different
@@ -595,8 +612,9 @@ terminal's origin, and the auditor writes it on the authorization's row, with
 every origin the staged record had merged by then. An origin merged after the
 row is written is a retry's after the win: the stager counts it and the row
 does not keep it, since the gates need the winner's (§8). So the same
-settle's bytes are the same from every path, and every winning settle keeps
-where it came from.
+settle's bytes, from the same stored intent that keeps its provider's name, are
+the same from every path, and
+every winning settle keeps where it came from.
 
 The auditor opens the envelope on the row, with the front door's current and
 accepted envelope keys, which step 8 passes to it (its nodes pass it none

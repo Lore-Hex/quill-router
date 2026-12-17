@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from trusted_router.catalog import Model, ModelEndpoint
+
+# Where a leased settle came from, sent beside its full record: the route's
+# async-v1 wire, its synchronous mode, the older wire, or the outbox's drain.
+SettleOrigin = Literal["async_v1", "sync", "older", "drain"]
 
 
 class UsageType(StrEnum):

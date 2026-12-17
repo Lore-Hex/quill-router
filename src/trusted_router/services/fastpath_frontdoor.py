@@ -38,6 +38,7 @@ import httpx
 
 if TYPE_CHECKING:
     from trusted_router.storage_models import ApiKey
+    from trusted_router.types import SettleOrigin
 
 
 logger = logging.getLogger("trusted_router.fastpath")
@@ -453,11 +454,27 @@ class FrontDoorClient:
 
     # -- terminals --------------------------------------------------------
 
-    def settle(self, *, envelope: str, charge: int, full: bytes, money: dict[str, Any]) -> Terminal:
+    def settle(
+        self,
+        *,
+        envelope: str,
+        charge: int,
+        full: bytes,
+        money: dict[str, Any],
+        origin: SettleOrigin | None = None,
+    ) -> Terminal:
         """The authorization's settle, with the charge Python priced and the
-        full record the pending work needs. Raises FrontDoorUnavailable when
-        no front door answered."""
-        body = {"Envelope": envelope, "Charge": int(charge), "Full": _bytes(full), "Money": _money(money)}
+        full record the pending work needs. ``origin`` is sent as ``Origin``
+        only when given, since an older front door refuses unknown fields.
+        Raises FrontDoorUnavailable when no front door answered."""
+        body: dict[str, Any] = {
+            "Envelope": envelope,
+            "Charge": int(charge),
+            "Full": _bytes(full),
+            "Money": _money(money),
+        }
+        if origin is not None:
+            body["Origin"] = origin
         return self._terminal("/v1/settle", body)
 
     def refund(self, *, envelope: str, money: dict[str, Any]) -> Terminal:
