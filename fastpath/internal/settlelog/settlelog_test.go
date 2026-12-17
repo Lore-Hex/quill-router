@@ -1320,6 +1320,10 @@ func TestALapsedOrderedDeliveryRedeliversAndIgnoresLateAck(t *testing.T) {
 // TestPublishAndReceiveOverTCP keeps one end-to-end gRPC and Pub/Sub transport
 // check over a real TCP loopback socket outside synctest.
 func TestPublishAndReceiveOverTCP(t *testing.T) {
+	// Each call below has a minute, which a passing test never nears. A call
+	// that holds on past its context is ended here.
+	guard := time.AfterFunc(2*time.Minute, func() { panic(t.Name() + " is not over after two minutes") })
+	t.Cleanup(func() { guard.Stop() })
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	srv := pstest.NewServerWithAddress("127.0.0.1:0")

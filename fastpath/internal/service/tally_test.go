@@ -538,14 +538,14 @@ func TestAuditorTallyLoopSchedulesEarlyWakeupAndQuietLines(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		began := time.Now()
 		ch, stop := newRealTimer(5 * time.Millisecond)
-		time.Sleep(4 * time.Millisecond)
+		time.Sleep(5*time.Millisecond - 1)
 		synctest.Wait()
 		select {
 		case <-ch:
 			t.Fatalf("newRealTimer fired early after %v, want 5ms", time.Since(began))
 		default:
 		}
-		time.Sleep(time.Millisecond)
+		time.Sleep(1)
 		synctest.Wait()
 		select {
 		case <-ch:
@@ -983,6 +983,7 @@ func TestAuditorTallyWedgedStoreDoesNotBlockFlushAndFailStopExits(t *testing.T) 
 		select {
 		case <-rtDone:
 		case <-time.After(time.Minute):
+			t.Error("the auditor did not stop")
 		}
 	})
 
@@ -1009,7 +1010,7 @@ func TestAuditorTallyWedgedStoreDoesNotBlockFlushAndFailStopExits(t *testing.T) 
 	go func() {
 		defer close(lifeFinished)
 		lifeDone <- lifecycle(context.Background(), func(p *parts) {
-			p.exit, p.failStop = func(code int) { exited <- code }, 80*time.Millisecond
+			p.exit, p.failStop = func(code int) { exited <- code }, 0
 			p.run("wedged", func(context.Context) error {
 				<-wedge
 				return nil
@@ -1037,6 +1038,7 @@ func TestAuditorTallyWedgedStoreDoesNotBlockFlushAndFailStopExits(t *testing.T) 
 		select {
 		case <-lifeFinished:
 		case <-time.After(time.Minute):
+			t.Error("the process did not stop")
 		}
 	})
 

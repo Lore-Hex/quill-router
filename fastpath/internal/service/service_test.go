@@ -827,38 +827,56 @@ func TestAProcessLeavesBeforeItsPartsStop(t *testing.T) {
 	// A part that fails once the caller has begun the process's leaving
 	// ends the leaving at once, and is what the process returns: the
 	// leaving it cut short may have left work undone.
-	ctx, cancel = context.WithCancel(context.Background())
-	defer cancel()
-	done = make(chan error, 1)
-	started = make(chan *parts, 1)
-	fail := make(chan struct{})
-	go func() {
-		done <- lifecycle(ctx, func(p *parts) {
-			p.run("part", func(ctx context.Context) error {
-				select {
-				case <-fail:
-					return failed
-				case <-ctx.Done():
-					return nil
-				}
+	bubble.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		finished := make(chan struct{})
+		fail := make(chan struct{})
+		leaving := false
+		go func() {
+			defer close(finished)
+			done <- lifecycle(ctx, func(p *parts) {
+				p.run("part", func(ctx context.Context) error {
+					select {
+					case <-fail:
+						return failed
+					case <-ctx.Done():
+						return nil
+					}
+				})
+				p.whenLeaving(func() {
+					leaving = true
+					<-p.ctx.Done() // the leaving, ended by the failure
+				})
 			})
-			p.whenLeaving(func() {
-				close(fail)
-				<-p.ctx.Done() // the leaving, ended by the failure
-			})
-			started <- p
-		})
-	}()
-	<-(<-started).armed
-	cancel()
-	select {
-	case err := <-done:
-		if !errors.Is(err, failed) {
-			t.Fatalf("a part that failed as its process left: %v", err)
+		}()
+		defer func() { <-finished }()
+		failNow := sync.OnceFunc(func() { close(fail) })
+		defer failNow()
+		defer cancel()
+		synctest.Wait()
+		cancel()
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("the process returned as it left: %v", err)
+		default:
 		}
-	case <-time.After(time.Minute):
-		t.Fatal("the leaving did not end at the part's failure")
-	}
+		if !leaving {
+			t.Fatal("the process did not begin to leave")
+		}
+		failNow()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if !errors.Is(err, failed) {
+				t.Fatalf("a part that failed as its process left: %v", err)
+			}
+		default:
+			t.Fatal("the leaving did not end at the part's failure")
+		}
+	})
 }
 
 // TestEveryPartAgreesOnTheStoresTimes: the owner, the front door, the
@@ -2029,14 +2047,14 @@ func TestAFailedProcessExitsThoughAPartIsWedged(t *testing.T) {
 		}()
 		defer func() { <-finished }()
 		defer openWedge()
-		time.Sleep(99 * time.Millisecond)
+		time.Sleep(100*time.Millisecond - 1)
 		synctest.Wait()
 		select {
 		case code := <-exited:
 			t.Fatalf("exited early with %d after %v, want 100ms", code, time.Since(began))
 		default:
 		}
-		time.Sleep(time.Millisecond)
+		time.Sleep(1)
 		synctest.Wait()
 		select {
 		case code := <-exited:
@@ -2141,14 +2159,14 @@ func TestWriteAlertNewKindsAndServiceFilterPredicates(t *testing.T) {
 		}()
 		defer func() { <-finished }()
 		defer openWedge()
-		time.Sleep(49 * time.Millisecond)
+		time.Sleep(50*time.Millisecond - 1)
 		synctest.Wait()
 		select {
 		case code := <-exited:
 			t.Fatalf("failStop fired early with %d after %v, want 50ms", code, time.Since(began))
 		default:
 		}
-		time.Sleep(time.Millisecond)
+		time.Sleep(1)
 		synctest.Wait()
 		select {
 		case code := <-exited:
@@ -3288,6 +3306,7 @@ func TestPartsAuditorEmitsTallyLineOnShutdownOffline(t *testing.T) {
 		select {
 		case <-doneFinished:
 		case <-time.After(time.Minute):
+			t.Error("Run did not return")
 		}
 	}()
 	select {

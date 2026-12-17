@@ -108,14 +108,14 @@ func TestAStartWhoseRingCallStallsFails(t *testing.T) {
 				}()
 				defer func() { <-finished }()
 				defer cancel()
-				time.Sleep(cfg.startDeadline - time.Millisecond)
+				time.Sleep(cfg.startDeadline - 1)
 				synctest.Wait()
 				select {
 				case err := <-done:
 					t.Fatalf("a start ended before its deadline (%v): %v", time.Since(began), err)
 				default:
 				}
-				time.Sleep(time.Millisecond)
+				time.Sleep(1)
 				synctest.Wait()
 				select {
 				case err := <-done:
@@ -168,14 +168,14 @@ func TestAStartDeafToItsDeadlineExits(t *testing.T) {
 		default:
 			t.Fatal("the start did not begin")
 		}
-		time.Sleep(399 * time.Millisecond)
+		time.Sleep(400*time.Millisecond - 1)
 		synctest.Wait()
 		select {
 		case code := <-exited:
 			t.Fatalf("exited early with %d after %v, want 400ms", code, time.Since(began))
 		default:
 		}
-		time.Sleep(time.Millisecond)
+		time.Sleep(1)
 		synctest.Wait()
 		select {
 		case code := <-exited:
@@ -339,14 +339,14 @@ func TestADeafWarmupExits(t *testing.T) {
 		default:
 			t.Fatal("the start did not begin")
 		}
-		time.Sleep(399 * time.Millisecond)
+		time.Sleep(400*time.Millisecond - 1)
 		synctest.Wait()
 		select {
 		case code := <-exited:
 			t.Fatalf("exited early with %d after %v, want 400ms", code, time.Since(began))
 		default:
 		}
-		time.Sleep(time.Millisecond)
+		time.Sleep(1)
 		synctest.Wait()
 		select {
 		case code := <-exited:
@@ -409,14 +409,14 @@ func TestAStalledSwitchReadEndsWithinItsDeadline(t *testing.T) {
 		}()
 		defer func() { <-finished }()
 		defer cancel()
-		time.Sleep(cfg.startDeadline - time.Millisecond)
+		time.Sleep(cfg.startDeadline - 1)
 		synctest.Wait()
 		select {
 		case err := <-done:
 			t.Fatalf("the switch's first read ended before its deadline (%v): %v", time.Since(began), err)
 		default:
 		}
-		time.Sleep(time.Millisecond)
+		time.Sleep(1)
 		synctest.Wait()
 		select {
 		case err := <-done:
