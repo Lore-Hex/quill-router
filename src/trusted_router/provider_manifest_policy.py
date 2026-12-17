@@ -60,6 +60,8 @@ EXPIRING_PROVIDER_MANIFEST_SLUGS = frozenset(
         "liquid",
         "lyber",
         "doubleword",
+        "hetzner",
+        "lithosai",
         "coralbricks",
         "boundless",
         "zro",
