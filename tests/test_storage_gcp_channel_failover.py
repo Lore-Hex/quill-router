@@ -21,7 +21,7 @@ import queue
 import threading
 from collections.abc import Callable, Iterator
 from concurrent import futures
-from types import SimpleNamespace
+from types import FunctionType, ModuleType, SimpleNamespace
 from typing import Any
 
 import grpc
@@ -220,8 +220,18 @@ def rig() -> Iterator[_Rig]:
     yield _Rig(channel=channel, channels=channels, clock=clock, scheduled=scheduled)
 
 
-def _messages(caplog: Any) -> list[str]:
-    return [record.getMessage() for record in caplog.records if record.name == LOGGER]
+def _records(caplog: Any, rounds: _Rounds | None = None) -> list[logging.LogRecord]:
+    """What this thread has logged here, and the probe ``rounds`` on theirs."""
+    ours = {threading.current_thread().name, *(rounds.threads if rounds else ())}
+    return [
+        record
+        for record in caplog.records
+        if record.name == LOGGER and record.threadName in ours
+    ]
+
+
+def _messages(caplog: Any, rounds: _Rounds | None = None) -> list[str]:
+    return [record.getMessage() for record in _records(caplog, rounds)]
 
 
 def _fail(call: Any, times: int = 1, rig: _Rig | None = None) -> None:
@@ -261,7 +271,7 @@ def test_fails_over_after_deadlines_in_a_row_when_only_the_standby_answers(
         "spanner channel failover client=primary reason=deadline_streak stalled_ms=1000 "
         "waiting=0 deadline_streak=3 probe_ms=200 failovers=1"
     ]
-    (record,) = caplog.records
+    (record,) = _records(caplog)
     assert record.levelno == logging.WARNING
     # A new standby is built, and the old channel is closed after the grace period.
     assert len(rig.channels) == 3
@@ -316,7 +326,7 @@ def test_spanner_wide_silence_never_moves_traffic(rig: _Rig, caplog: Any) -> Non
         "spanner channel probe kept client=primary reason=deadline_streak standby=silent "
         "active=silent stalled_ms=1000 probe_ms=0"
     ]
-    assert caplog.records[0].levelno == logging.INFO
+    assert _records(caplog)[0].levelno == logging.INFO
 
 
 def test_a_connection_that_answers_the_probe_keeps_its_traffic(rig: _Rig, caplog: Any) -> None:
@@ -641,7 +651,7 @@ def test_lines_carry_fixed_words_and_numbers_only(rig: _Rig, caplog: Any) -> Non
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
         _fail(rig.channel.unary_unary(EXECUTE_SQL), 3, rig)
 
-    ours = [record for record in caplog.records if record.name == LOGGER]
+    ours = _records(caplog)
     assert len(ours) == 1
     assert all(record.exc_info is None and record.stack_info is None for record in ours)
     assert "private" not in caplog.text
@@ -682,7 +692,7 @@ def test_lines_stay_readable_on_the_settle_drain_worker(
     assert _messages(caplog) == [expected]
 
 
-def test_what_is_scheduled_runs_on_a_daemon_timer_of_its_delay(monkeypatch: Any) -> None:
+def test_what_is_scheduled_runs_on_a_daemon_timer_of_its_delay() -> None:
     """A timer that is no daemon would hold up the exit of the process."""
     started: list[tuple[float, Any, bool]] = []
 
@@ -690,12 +700,16 @@ def test_what_is_scheduled_runs_on_a_daemon_timer_of_its_delay(monkeypatch: Any)
         def start(self) -> None:
             started.append((self.interval, self.function, self.daemon))
 
-    monkeypatch.setattr(failover, "threading", SimpleNamespace(Timer=Timer))
+    # The function on its own names: the module's channels keep their timers.
+    schedule = FunctionType(
+        failover._schedule.__code__,
+        {**vars(failover), "threading": SimpleNamespace(Timer=Timer)},
+    )
 
     def target() -> None:
         raise AssertionError("ran before its delay")
 
-    failover._schedule(65.0, target)
+    schedule(65.0, target)
 
     assert started == [(65.0, target, True)]
 
@@ -926,10 +940,16 @@ class _Rounds:
         self._spawn = spawn
         self._started = 0
         self._workers: queue.Queue[threading.Thread] = queue.Queue()
+        self.threads: list[str] = []  # a name each; an ident may come again
 
     def spawn(self, target: Callable[[], None]) -> None:
+        name = f"{id(self)} round {len(self.threads)}"
+        self.threads.append(name)
+
         def round_() -> None:
-            self._workers.put(threading.current_thread())
+            worker = threading.current_thread()
+            worker.name = name
+            self._workers.put(worker)
             target()
 
         self._started += 1
@@ -977,7 +997,7 @@ def test_real_grpc_moves_off_a_connection_that_stopped_answering(
             stuck = _stall_first_connection(server, channel)
             rounds.end()
 
-        (message,) = _messages(caplog)
+        (message,) = _messages(caplog, rounds)
         assert message.startswith("spanner channel failover client=primary reason=deadline_streak ")
         assert [channel.ended.get(timeout=GUARD) for _ in range(4)] == [OK, DEADLINE, DEADLINE, DEADLINE]
         assert channel.unary_unary("/test/Call")(b"after", timeout=GUARD) == b"after"
@@ -1025,7 +1045,7 @@ def test_real_grpc_without_own_connections_the_standby_shares_the_stuck_one(
             _stall_first_connection(server, channel)
             rounds.end()
 
-        (message,) = _messages(caplog)
+        (message,) = _messages(caplog, rounds)
         assert message.startswith(
             "spanner channel probe kept client=primary reason=deadline_streak "
             "standby=silent active=silent "
@@ -1047,7 +1067,7 @@ def test_real_grpc_server_wide_silence_keeps_the_connection(
             _fail_three_calls(channel)
             rounds.end()
 
-        (message,) = _messages(caplog)
+        (message,) = _messages(caplog, rounds)
         assert message.startswith(
             "spanner channel probe kept client=primary reason=deadline_streak "
             "standby=silent active=silent "
@@ -1132,6 +1152,14 @@ def _sdk_database(credentials: Any, pool: Any = None) -> Any:
     return Database("database", client.instance("instance"), pool=pool)
 
 
+def _channel_of(database: Any) -> FailoverChannel:
+    """The one installed under the SDK's own interceptors."""
+    channel = database.spanner_api.transport.grpc_channel
+    while not isinstance(channel, FailoverChannel):
+        channel = channel._channel
+    return channel
+
+
 def _metadata_server_credentials() -> Any:
     """Production's credential class. Nothing here ever refreshes it."""
     from google.auth import compute_engine
@@ -1139,12 +1167,29 @@ def _metadata_server_credentials() -> Any:
     return compute_engine.Credentials(universe_domain="googleapis.com")
 
 
+class _ForThisThread:
+    """``module`` with some names replaced, for the thread that asks for it.
+    Every other thread gets the module's own."""
+
+    def __init__(self, module: ModuleType, **replaced: Any) -> None:
+        self._module = module
+        self._replaced = replaced
+        self._thread = threading.get_ident()
+
+    def __getattr__(self, name: str) -> Any:
+        if threading.get_ident() == self._thread and name in self._replaced:
+            return self._replaced[name]
+        return getattr(self._module, name)
+
+
 @pytest.fixture
 def sdk_clock(monkeypatch: Any) -> SimpleNamespace:
     """The clock of the store's RPC deadlines and of the SDK's own timeouts and
-    retries: only a retry's pause moves it, which here is always the middle of
-    the range the SDK draws it from."""
+    retries, on the test's thread: only a retry's pause moves it, which here is
+    always the middle of the range the SDK draws it from."""
     import datetime as dt
+    import random
+    import time
 
     from google.api_core import datetime_helpers
     from google.api_core.retry import retry_base, retry_unary
@@ -1162,14 +1207,14 @@ def sdk_clock(monkeypatch: Any) -> SimpleNamespace:
         def now(cls, tz: Any = None) -> dt.datetime:
             return dt.datetime.fromtimestamp(clock.now, tz)
 
-    module = SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep)
+    ours = _ForThisThread(time, monotonic=lambda: clock.now, sleep=sleep)
     for reader in (storage_gcp_io, retry_base, retry_unary):
-        monkeypatch.setattr(reader, "time", module)
+        monkeypatch.setattr(reader, "time", ours)
+    monkeypatch.setattr(datetime_helpers, "datetime", _ForThisThread(dt, datetime=DateTime))
     monkeypatch.setattr(
-        datetime_helpers, "datetime", SimpleNamespace(datetime=DateTime, timezone=dt.timezone)
-    )
-    monkeypatch.setattr(
-        retry_base, "random", SimpleNamespace(uniform=lambda low, high: (low + high) / 2)
+        retry_base,
+        "random",
+        _ForThisThread(random, uniform=lambda low, high: (low + high) / 2),
     )
     return clock
 
@@ -1178,7 +1223,6 @@ def test_real_sdk_client_runs_on_the_failover_channel(
     sdk_lanes: list[_SpannerLane],
     sdk_clock: SimpleNamespace,
     rounds: _Rounds,
-    monkeypatch: Any,
     caplog: Any,
 ) -> None:
     """The store's construction order, on the real SDK, with fake lanes under it.
@@ -1201,16 +1245,14 @@ def test_real_sdk_client_runs_on_the_failover_channel(
     pool = FixedSizePool(size=2)
     database = _sdk_database(_metadata_server_credentials(), pool)
     scheduled: list[tuple[float, Callable[[], None]]] = []
-    under_test = functools.partial(
-        FailoverChannel,
-        clock=lambda: sdk_clock.now,
-        spawn=rounds.spawn,
-        schedule=lambda delay, target: scheduled.append((delay, target)),
-    )
     with caplog.at_level(logging.INFO, logger=LOGGER):
-        with monkeypatch.context() as patch:
-            patch.setattr(failover, "FailoverChannel", under_test)
-            failover.install_spanner_channel_failover(database)
+        failover.install_spanner_channel_failover(database)
+        channel = _channel_of(database)
+        channel._clock = lambda: sdk_clock.now
+        channel._spawn = rounds.spawn
+        channel._schedule = lambda delay, target: scheduled.append((delay, target))
+        for lane in (channel._active, channel._standby):
+            lane.last_answer = lane.streak_since = sdk_clock.now
         pool.bind(database)
         configure_spanner_rpc_deadlines(database)
         watch_spanner_transport(database)
@@ -1240,7 +1282,7 @@ def test_real_sdk_client_runs_on_the_failover_channel(
         rounds.end()
         assert any(
             message.startswith("spanner channel failover client=primary ")
-            for message in _messages(caplog)
+            for message in _messages(caplog, rounds)
         )
 
     # The same stubs and the same pooled session, on the other connection.
@@ -1307,7 +1349,6 @@ def test_every_lane_signs_with_the_credentials_the_watch_prepares(monkeypatch: A
     monkeypatch.delenv("SPANNER_EMULATOR_HOST", raising=False)
     signers: list[Any] = []
     options: list[Any] = []
-    channels: list[FailoverChannel] = []
 
     real_plugin_init = auth_grpc.AuthMetadataPlugin.__init__
 
@@ -1321,21 +1362,15 @@ def test_every_lane_signs_with_the_credentials_the_watch_prepares(monkeypatch: A
         options.append(kwargs.get("options"))
         return real_secure_channel(target, credentials, **kwargs)
 
-    class Recorded(FailoverChannel):
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            super().__init__(*args, **kwargs)
-            channels.append(self)
-
     monkeypatch.setattr(auth_grpc.AuthMetadataPlugin, "__init__", plugin_init)
     monkeypatch.setattr(grpc, "secure_channel", secure_channel)
-    monkeypatch.setattr(failover, "FailoverChannel", Recorded)
 
     database = _sdk_database(_metadata_server_credentials())
     failover.install_spanner_channel_failover(database)
     watch_spanner_transport(database)
     transport = database.spanner_api.transport
     try:
-        (channel,) = channels
+        channel = _channel_of(database)
         channel._standby = None
         channel._replace_standby()  # what a failover builds
         signing = transport._credentials
