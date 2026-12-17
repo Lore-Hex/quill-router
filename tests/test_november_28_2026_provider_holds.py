@@ -75,5 +75,5 @@ def test_phala_holds_are_only_these_routes() -> None:
     # models is held by this.
     for model_id in PHALA_HELD:
         assert not provider_route_reviewed_hold("other-host", model_id, None)
-    # The later operator-key hold is independent of these model holds.
+    # An account-wide key hold (December 16-17) is independent of these.
     assert not provider_model_operator_held("phala", "vendor/still-served", None)

@@ -201,8 +201,8 @@ def apply_gateway_admission_holds(
         deepinfra_audio = endpoint.provider == "deepinfra" and endpoint.model_id in DEEPINFRA_ADDITIONAL_AUDIO
         xai_image = route == ("grok", XAI_IMAGINE_2)
         runtime_unavailable = (
-            (endpoint.provider in {"maple", "confidential-ai", "friendli"} or bedrock_runtime or google_decision
-             or tinfoil_scoped or xai_image or route == ("phala", PHALA_QWEN_EMBED)
+            (endpoint.provider in {"maple", "confidential-ai", "friendli", "phala"} or bedrock_runtime or google_decision
+             or tinfoil_scoped or xai_image
              or mistral_typed or gcp_native or alibaba_image or deepinfra_audio
              or endpoint.model_id in SYSTEM_ONE_ROUTES
              or endpoint.model_id == HY_IMAGE or endpoint.model_id in GOOGLE_SQUARE_IMAGES
