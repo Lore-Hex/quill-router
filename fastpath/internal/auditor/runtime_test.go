@@ -5439,59 +5439,82 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 }
 
 // An attempt that ends after its minute was told goes to the next one, at
-// once: it waits neither for the store nor for a later tally.
+// once: it waits neither for the store nor for a later tally, whether or not
+// the store gave it the commit's statistics.
 func TestAnAttemptThatEndsAfterItsMinuteTakesNoTime(t *testing.T) {
 	for _, point := range []string{"after the store", "after the commit"} {
-		t.Run(point, instant(func(t *testing.T) {
-			r := store.LeaseRef{Workspace: "ws-late", LeaseID: "L-late"}
-			lease := store.Lease{Ref: r, State: "open", Allocation: 1000, Granted: 1000}
-			ms := newMemStore()
-			ms.addLease(lease)
-			paused, resume := make(chan struct{}), make(chan struct{})
-			hold := func(at string) {
-				if at == point {
-					close(paused)
-					<-resume
+		for _, stats := range []string{"stats", "nil stats", "no callback"} {
+			t.Run(point+"/"+stats, instant(func(t *testing.T) {
+				r := store.LeaseRef{Workspace: "ws-late", LeaseID: "L-late"}
+				lease := store.Lease{Ref: r, State: "open", Allocation: 1000, Granted: 1000}
+				clock := &fakeClock{t: time.Date(2026, 12, 16, 1, 9, 59, 0, time.UTC)}
+				ms := newMemStore()
+				ms.now = clock.now
+				ms.addLease(lease)
+				paused, resume := make(chan struct{}), make(chan struct{})
+				hold := func(at string) {
+					if at == point {
+						close(paused)
+						<-resume
+					}
 				}
-			}
-			wrap := &funcStore{
-				Store: ms,
-				commit: func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error) {
-					res, ts, err := ms.Commit(ctx, reqs)
-					hold("after the store")
-					return res, ts, err
-				},
-			}
-			clock := &fakeClock{t: time.Date(2026, 12, 16, 1, 9, 59, 0, time.UTC)}
-			rt, _, _ := newOfflineRuntime(t, wrap, clock, func(c *Config) {
-				c.afterCommit = func() { hold("after the commit") }
-			})
-			rt.InitTally(time.Date(2026, 12, 16, 1, 9, 30, 0, time.UTC))
-			h, _ := makeHeldLease(t, r, lease, settle(1, "a", 10, 0))
-			accountPending(rt, h)
-			done := make(chan struct{})
-			go func() {
-				rt.runCommit(context.Background(), []*held{h}, []store.CommitRequest{h.lease.Request()},
-					func(h *held) int { return h.applied })
-				close(done)
-			}()
-			within(t, "paused", func() { <-paused })
-			minute := func(m int) Tally {
-				end := time.Date(2026, 12, 16, 1, m, 0, 0, time.UTC)
-				return rt.TakeTally(end, end.Add(20*time.Second), 60, m > 10)
-			}
-			for m := 10; m <= 12; m++ {
-				if tl := minute(m); tl.InFlight != 1 || tl.Attempts != 0 || tl.LateAttempts != 0 || tl.LateTotal != 0 {
-					t.Fatalf("minute %d, the attempt under way = %+v", m, tl)
+				wrap := &funcStore{
+					Store: ms,
+					commit: func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error) {
+						res, ts, err := ms.Commit(ctx, reqs)
+						stat := store.CommitStat{FirstLease: r.LeaseID, Committed: 1, EstBytes: 100, EstMutations: 40,
+							ChargedWinners: 1}
+						switch stats {
+						case "stats":
+							stat.StatsPresent, stat.ActualMutations = true, 38
+							store.CommitStatSink(ctx)(stat)
+						case "nil stats":
+							store.CommitStatSink(ctx)(stat)
+						}
+						hold("after the store")
+						return res, ts, err
+					},
 				}
-			}
-			close(resume)
-			within(t, "the attempt", func() { <-done })
-			if tl := minute(13); tl.InFlight != 0 || tl.Attempts != 1 || tl.Successes != 1 ||
-				tl.LateAttempts != 1 || tl.LateTotal != 1 {
-				t.Fatalf("minute 13, the attempt over = %+v", tl)
-			}
-		}))
+				rt, _, _ := newOfflineRuntime(t, wrap, clock, func(c *Config) {
+					c.afterCommit = func() { hold("after the commit") }
+				})
+				rt.InitTally(time.Date(2026, 12, 16, 1, 9, 30, 0, time.UTC))
+				h, _ := makeHeldLease(t, r, lease, settle(1, "a", 10, 0))
+				accountPending(rt, h)
+				done := make(chan struct{})
+				go func() {
+					rt.runCommit(context.Background(), []*held{h}, []store.CommitRequest{h.lease.Request()},
+						func(h *held) int { return h.applied })
+					close(done)
+				}()
+				within(t, "paused", func() { <-paused })
+				minute := func(m int) Tally {
+					end := time.Date(2026, 12, 16, 1, m, 0, 0, time.UTC)
+					return rt.TakeTally(end, end.Add(20*time.Second), 60, m > 10)
+				}
+				for m := 10; m <= 12; m++ {
+					if tl := minute(m); tl.InFlight != 1 || tl.Attempts != 0 || tl.LateAttempts != 0 || tl.LateTotal != 0 {
+						t.Fatalf("minute %d, the attempt under way = %+v", m, tl)
+					}
+				}
+				close(resume)
+				within(t, "the attempt", func() { <-done })
+				tl := minute(13)
+				if tl.InFlight != 0 || tl.Attempts != 1 || tl.Successes != 1 || tl.LateAttempts != 1 || tl.LateTotal != 1 {
+					t.Fatalf("minute 13, the attempt over = %+v", tl)
+				}
+				type counts struct{ callbacks, missing, absent, actual, charged int64 }
+				want := map[string]counts{
+					"stats":       {callbacks: 1, actual: 38, charged: 1},
+					"nil stats":   {callbacks: 1, absent: 1, charged: 1},
+					"no callback": {missing: 1},
+				}[stats]
+				got := counts{tl.StatsCallbacks, tl.StatsMissingCallbacks, tl.StatsNil, tl.ActualMutMax, tl.ShapeChargedAccounting}
+				if got != want {
+					t.Fatalf("minute 13, the statistics = %+v, want %+v", got, want)
+				}
+			}))
+		}
 	}
 }
 
