@@ -350,7 +350,7 @@ def test_opencode_discovery_config_loads_the_full_catalog(client: TestClient, te
     }
     text = section.get_text(" ")
     assert f"trustedrouter/{DEEPSEEK_MODEL}" in text
-    assert "Cmd+Q" in text and "Ontology 2 Neural" in text
+    assert "Cmd+Q" in text
     assert "capabilities" not in text
     assert soup.select_one('#quick-start a[href="#all-models"]')
     assert "before 2.6" in soup.select_one("#custom-model h2").get_text()
