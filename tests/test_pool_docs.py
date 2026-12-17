@@ -725,11 +725,16 @@ def test_pool_providers_page_states_the_fee_and_the_rate_card(
     text = _collapsed_text(main)
     assert f"You keep {share} of what the buyer pays." in text
     assert f"Pool's fee of {fee} comes out of your side." in text
-    # Two auctions per grade, and what an Instant order pays.
+    # Two auctions per grade, each with its own price, and what an Instant order pays.
+    assert (
+        "Each grade has two auctions, confidential and open, and each minute has one price in "
+        "each. Every provider that gets work in a minute's auction is paid that auction's price."
+    ) in text
     assert "Pool has two auctions for each grade." in text
     assert (
         "The confidential one takes only models on a confidential-compute route that "
-        "TrustedRouter has verified, and serves every buyer."
+        "TrustedRouter has verified, and serves the buyers who did not choose \"open\", which is "
+        "the default."
     ) in text
     assert (
         "The open one takes any model of the grade that you already serve for TrustedRouter "
@@ -776,7 +781,7 @@ def test_pool_providers_page_explains_the_request_headers(pool_client: TestClien
     example = panel.find("pre").get_text()
     sent = re.search(r"^X-TrustedRouter-Pool-Price: (\d+); unit=(\S+)$", example, re.MULTILINE)
     assert sent is not None
-    assert "X-TrustedRouter-Pool-Grant: grant-" in example
+    assert re.search(r"^X-TrustedRouter-Pool-Grant: grant-", example, re.MULTILINE)
 
     # The two values are columns of the statement's CSV file, the price's unit included. The
     # gateway spells the unit with hyphens, the column with underscores.
@@ -802,7 +807,10 @@ def test_pool_providers_page_explains_the_request_headers(pool_client: TestClien
         f"divide it by 1,000,000,000 for cached input, then multiply by {pricing.INPUT_WEIGHT} "
         f"for input or by {pricing.OUTPUT_WEIGHT} for output"
     ) in text
-    assert "before Pool's fee" in text
+    assert (
+        "The price is what the buyer pays, before Pool's fee. It is the same number as the price "
+        "column of that CSV file."
+    ) in text
 
     # Native adapters send neither header, and no ordinary request carries one.
     assert (
