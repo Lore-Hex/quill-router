@@ -312,7 +312,7 @@ def test_opencode_alias_copy_follows_available_lists(
     section = soup.select_one("#models")
     assert section.select_one("p").get_text() == (
         "TrustedRouter appears in OpenCode's catalog with seven built-in aliases; "
-        "model discovery adds every other catalog model on OpenCode 2.6 or later."
+        "model discovery adds every other text-output catalog model on OpenCode 2.6 or later."
     )
     expected = [alias for alias in ("fast", "synth", "synth-code") if alias not in removed]
     paragraphs = [p for p in section.select("p") if "lower served limits" in p.get_text()]
@@ -350,8 +350,8 @@ def test_opencode_discovery_config_loads_the_full_catalog(client: TestClient, te
     }
     text = section.get_text(" ")
     assert f"trustedrouter/{DEEPSEEK_MODEL}" in text
-    assert "Cmd+Q" in text and "supported_parameters" in text
-    assert "capabilities" not in soup.get_text()
+    assert "Cmd+Q" in text and "Ontology 2 Neural" in text
+    assert "capabilities" not in text
     assert soup.select_one('#quick-start a[href="#all-models"]')
     assert "before 2.6" in soup.select_one("#custom-model h2").get_text()
     faq = dict(PUBLIC_PAGES["docs/opencode"].faq_items)

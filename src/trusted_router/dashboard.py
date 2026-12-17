@@ -1752,7 +1752,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ("How do I see every TrustedRouter model in OpenCode?",
              "On OpenCode 2.6 or later, add a discovery block with format openrouter "
              "and path /v1/models to the trustedrouter provider in opencode.jsonc, "
-             "then restart OpenCode. The model list then shows the full catalog. "
+             "then restart OpenCode. The model list then shows every text-output model. "
              "Earlier versions need each model added to the models map."),
         ),
     ),
