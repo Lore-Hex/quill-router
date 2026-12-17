@@ -46,10 +46,10 @@
   },
   "amazon-bedrock": {
     "card_version": 2,
-    "model_count": 38,
+    "model_count": 39,
     "name": "Amazon Bedrock",
     "privacy": "Policy documented",
-    "route_count": 76,
+    "route_count": 78,
     "route_mode": "Prepaid + BYOK",
     "slug": "amazon-bedrock"
   },
@@ -244,10 +244,10 @@
   },
   "deepinfra": {
     "card_version": 2,
-    "model_count": 121,
+    "model_count": 120,
     "name": "DeepInfra",
     "privacy": "Policy documented",
-    "route_count": 223,
+    "route_count": 221,
     "route_mode": "Prepaid + BYOK",
     "slug": "deepinfra"
   },
@@ -451,10 +451,10 @@
   },
   "inceptron": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 6,
     "name": "Inceptron",
     "privacy": "Zero retention",
-    "route_count": 5,
+    "route_count": 6,
     "route_mode": "Prepaid",
     "slug": "inceptron"
   },
@@ -712,10 +712,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 12,
+    "model_count": 8,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 12,
+    "route_count": 8,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -820,10 +820,10 @@
   },
   "primalabs": {
     "card_version": 2,
-    "model_count": 4,
+    "model_count": 5,
     "name": "PrimaLabs",
     "privacy": "Policy documented",
-    "route_count": 4,
+    "route_count": 5,
     "route_mode": "Prepaid",
     "slug": "primalabs"
   },
