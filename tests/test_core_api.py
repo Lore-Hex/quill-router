@@ -1564,7 +1564,7 @@ def test_byok_ref_only_cannot_replace_a_workspace_credential(
     client: TestClient, user_headers: dict[str, str], ref: str,
 ) -> None:
     url = "/v1/byok/providers/openai"
-    assert client.put(url, headers=user_headers, json={"api_key": "synthetic-byok-1234"}).status_code == 201
+    assert client.put(url, headers=user_headers, json={"api_key": "test-1234"}).status_code == 201
     before = client.get(url, headers=user_headers).json()
     assert client.put(url, headers=user_headers, json={"secret_ref": ref}).status_code == 400
     assert client.get(url, headers=user_headers).json() == before
@@ -1577,7 +1577,7 @@ def test_byok_provider_config_can_rotate_and_delete(
     create = client.put(
         "/v1/byok/providers/openai",
         headers=user_headers,
-        json={"api_key": "synthetic-byok-1234", "key_hint": "****abcd"},
+        json={"api_key": "test-1234", "key_hint": "****abcd"},
     )
     assert create.status_code == 201
     assert create.json()["data"]["secret_ref"].startswith("byok://")
@@ -1585,7 +1585,7 @@ def test_byok_provider_config_can_rotate_and_delete(
     update = client.put(
         "/v1/byok/providers/openai",
         headers=user_headers,
-        json={"api_key": "synthetic-byok-5678"},
+        json={"api_key": "test-5678"},
     )
     assert update.status_code == 200
     assert update.json()["data"]["key_hint"].endswith("5678")
