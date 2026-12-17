@@ -5,10 +5,10 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-SECURITY_FLOOR = (24, 22, 1)
+SECURITY_FLOOR = (24, 24, 0)
 
 
-def test_node_pin_includes_october_2026_security_fixes() -> None:
+def test_node_pin_includes_december_2026_security_fixes() -> None:
     version = tuple(int(part) for part in (ROOT / ".node-version").read_text().strip().split("."))
     assert len(version) == 3
     assert version[0] == 24
