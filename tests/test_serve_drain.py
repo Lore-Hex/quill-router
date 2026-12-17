@@ -14,7 +14,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from pathlib import Path
 from types import SimpleNamespace
 from typing import IO, Any
@@ -705,17 +705,11 @@ import socket
 import sys
 import threading
 
-from starlette.applications import Starlette
-from starlette.responses import PlainTextResponse
-from starlette.routing import Route
-from trusted_router import serve
-
 lock = threading.Lock()
 now = [100.0]
 arms = [0]
 seen_requests = [0]
 state = {"step": 0, "arms_before": 0, "ticks": 0, "reported": -1}
-serve.monotonic = lambda: now[0]
 
 orig_arm = faulthandler.dump_traceback_later
 orig_cancel = faulthandler.cancel_dump_traceback_later
@@ -731,8 +725,16 @@ def cancel():
     print("cancel", flush=True)
     return orig_cancel()
 
+# Before any module could keep the originals.
 faulthandler.dump_traceback_later = arm
 faulthandler.cancel_dump_traceback_later = cancel
+
+from starlette.applications import Starlette
+from starlette.responses import PlainTextResponse
+from starlette.routing import Route
+from trusted_router import serve
+
+serve.monotonic = lambda: now[0]
 
 async def health(request):
     return PlainTextResponse("ok")
@@ -1735,13 +1737,14 @@ def test_full_pulse_pipe_never_blocks_tick_pulse_or_shutdown(
             diag.stop()
         except BaseException as exc:
             raised.append(exc)
-        return True
+        return False  # The pulse goes on unless stop() ended it.
 
-    diag, _, proc, _, _ = _drive_pulse(
+    diag, stopped, proc, _, _ = _drive_pulse(
         monkeypatch, tmp_path / "full-pipe.log",
         on_wait=stop_immediately, fill_beat_pipe=True,
     )
     assert raised == []
+    assert stopped.is_set() and not stopped.capped, "stop() did not end the pulse"
     assert diag.dropped_records == 2
     assert diag._finished.is_set()
     assert proc.waited == 1
@@ -1861,9 +1864,9 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
     workers: list[int] = []
     events: list[str] = []
     timed_out: list[str] = []
-    stop_waited: list[str] = []
+    waited: list[str] = []
     procs: list[_FakeProcess] = []
-    stop_tid: int | None = None
+    serving = False
     original_start = threading.Thread.start
     original_event_wait = threading.Event.wait
     original_cond_wait = threading.Condition.wait
@@ -1894,21 +1897,31 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
             raise RuntimeError("pulse startup failure")
         original_start(self)
 
-    def record_stop_wait(label: str) -> None:
-        if stop_tid is not None and threading.get_ident() == stop_tid and not release.is_set():
-            stop_waited.append(label)
+    def record_wait(label: str) -> None:
+        # Every wait of the serving thread's, in its first tick and its
+        # shutdown: with a limit or without, the other requests wait too.
+        if serving and threading.get_ident() == loop_tid:
+            waited.append(label)
             release.set()
 
+    def serve_until_done(work: Coroutine[Any, Any, Any]) -> None:
+        nonlocal serving
+        serving = True
+        try:
+            asyncio.run(work)
+        finally:
+            serving = False
+
     def tracked_event_wait(self: threading.Event, timeout: float | None = None) -> bool:
-        record_stop_wait("Event.wait")
+        record_wait("Event.wait")
         return original_event_wait(self, timeout)
 
     def tracked_cond_wait(self: threading.Condition, timeout: float | None = None) -> bool:
-        record_stop_wait("Condition.wait")
+        record_wait("Condition.wait")
         return original_cond_wait(self, timeout)
 
     def tracked_join(self: threading.Thread, timeout: float | None = None) -> None:
-        record_stop_wait("Thread.join")
+        record_wait("Thread.join")
         original_join(self, timeout)
 
     original_diag = serve.LoopStallDiagnostics
@@ -1938,7 +1951,8 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
     loop_tid = threading.get_ident()
     diagnostics: stall_dump.LoopStallDiagnostics | None = None
     try:
-        asyncio.run(server.on_tick(0))
+        serve_until_done(server.on_tick(0))
+        assert not waited, f"the first tick waited: {waited}"
         diagnostics = server._stall_diagnostics
         assert diagnostics is not None
         if mode == "reap":
@@ -1949,20 +1963,9 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
             procs[0].returncode = 0
         assert entered.wait(GUARD)
         diagnostics.beat()
-        orig_stop = diagnostics.stop
-
-        def tracked_stop() -> None:
-            nonlocal stop_tid
-            stop_tid = threading.get_ident()
-            try:
-                orig_stop()
-            finally:
-                stop_tid = None
-
-        monkeypatch.setattr(diagnostics, "stop", tracked_stop)
-        asyncio.run(server.shutdown())
+        serve_until_done(server.shutdown())
         returned_while_blocked = entered.is_set() and not release.is_set()
-        assert not stop_waited, f"stop() waited on worker while blocked: {stop_waited}"
+        assert not waited, f"shutdown waited while the worker was held: {waited}"
         assert not timed_out, f"worker wait guard expired: {timed_out}"
         assert returned_while_blocked, (entered.is_set(), release.is_set())
         assert not release.is_set()
