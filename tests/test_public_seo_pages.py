@@ -21,7 +21,7 @@ from trusted_router.dashboard import (
     _seo_comparison_title,
     assigned_openrouter_landing_path,
 )
-from trusted_router.homepage import public_catalog_claim
+from trusted_router.homepage import fill_catalog_claim, public_catalog_claim
 from trusted_router.marketing_experiments import (
     GOOGLE_SEARCH_CELLS_BY_ID,
     GOOGLE_SEARCH_EXPERIMENT_ID,
@@ -338,7 +338,7 @@ def test_openrouter_paid_landing_variants_are_distinct_and_noindex(
         )
 
         assert response.status_code == 200
-        assert variant.headline in response.text
+        assert fill_catalog_claim(variant.headline) in response.text
         assert f'model="{variant.model_id}"' in response.text
         assert variant.cta in response.text
         assert '<meta name="robots" content="noindex,follow">' in response.text
