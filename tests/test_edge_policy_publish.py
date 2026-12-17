@@ -1779,41 +1779,54 @@ def test_a_slow_release_host_within_its_timeouts_does_not_trip_the_signing_deadl
 
 
 def test_a_release_host_that_never_finishes_keeps_the_last_verified_set_and_signs_nothing(
-    key, monkeypatch,
+    key, caplog,
 ) -> None:
     """Through the real httpx client: a header drip fails the publisher's
-    refresh within the resolver's timeout. The cached copy is served, then
+    refresh at its fetch's deadline. The cached copy is served, then
     503 digest-policy-unavailable; nothing unverified or empty is signed."""
     from tests.fakes.release_host import ReleaseHost, plain_http_client_factory
     from trusted_router import stage_d_policy
 
     host = ReleaseHost(_stage_d_document(1200))
     settings = _settings(key)
-    resolver = _real_resolver(settings, plain_http_client_factory, Ticks(),
+    # The resolver's fetch deadlines run on ticks, which only the host moves:
+    # the healthy baseline cannot pass its deadline however slow the runner,
+    # and each drip moves ticks to its fetch's deadline as it begins.
+    ticks = Ticks()
+    resolver = _real_resolver(settings, plain_http_client_factory, ticks,
                               [host.release_url])
     clock = Clock(T0)
     publisher = build_publisher(settings, clock=clock, resolver=lambda: resolver,
                                 typed_store=lambda: None, spawn=_inline)
+
+    def expire() -> None:
+        ticks.now += stage_d_policy._FETCH_TIMEOUT_SECONDS
+
+    host.on_drip = expire
+    caplog.set_level(logging.WARNING, logger="trusted_router.stage_d_policy")
     try:
         first = publisher.current()
         digests = json.loads(first.body)["accepted_image_digests"]
         assert digests == sorted(resolver.accepted_image_digests()) and digests
-        # Establish the healthy baseline with production budgets. The short
-        # deadlines exercise the stalled refresh, not CI's setup scheduling.
-        monkeypatch.setattr(stage_d_policy, "_FETCH_TIMEOUT_SECONDS", 0.3)
-        monkeypatch.setattr(stage_d_policy, "REFRESH_TIMEOUT_SECONDS", 1.5)
         host.mode = "header-drip"
         host.document = _stage_d_document(1201)
         clock.now = first.refresh_at
-        assert _within(5, publisher.current) is first
+        # The 60 s here and below only detect a hang: the drip lasts until
+        # end_drips(), so a refresh that waited it out would never return.
+        assert _within(60, publisher.current) is first
         assert publisher.signatures == 1
         assert sorted(resolver.accepted_image_digests()) == digests
         clock.now = first.not_after
         with pytest.raises(PolicyUnavailable) as refused:
-            _within(5, publisher.current)
+            _within(60, publisher.current)
         assert refused.value.status == "digest-policy-unavailable"
         assert publisher.signatures == 1
         assert sorted(resolver.accepted_image_digests()) == digests
+        # Each refresh failed on its own fetch's deadline: not on the join's
+        # TimeoutError, nor on PreviousFetchRunning behind an abandoned one.
+        assert [record.getMessage() for record in caplog.records
+                if record.name == "trusted_router.stage_d_policy"] == [
+            "stage_d.policy_refresh_failed error_class=ReadTimeout"] * 2
     finally:
         host.end_drips()
         network = getattr(resolver._network, "thread", resolver._network)
