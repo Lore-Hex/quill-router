@@ -692,11 +692,6 @@
   overflow-wrap: anywhere;
 }
 
-/* The table already has this figure as a column; stacked rows do not. */
-.md-detail-total {
-  display: none;
-}
-
 .model-detail-page .md-foot-note {
   margin: 16px 0 0;
   color: var(--md-secondary);
@@ -1085,7 +1080,8 @@
     grid-template-columns: auto minmax(0, 1fr) auto;
     grid-template-areas:
       "name name chev"
-      "badges inout inout";
+      "badges inout inout"
+      "cost cost cost";
     align-items: center;
     gap: 10px 16px;
     padding: 16px var(--md-gutter, 20px);
@@ -1132,12 +1128,19 @@
     border-radius: var(--tr-square, 7px);
   }
 
-  /* Name, privacy and price only. The rest is in the opened row. */
+  /* Name, privacy and price, then the 1M in + 1M out bar and total. */
   .md-provider-table .md-provider > .md-col-input,
   .md-provider-table .md-provider > .md-col-cached,
-  .md-provider-table .md-provider > .md-col-output,
-  .md-provider-table .md-provider > .md-cost-cell {
+  .md-provider-table .md-provider > .md-col-output {
     display: none;
+  }
+
+  .md-provider-table .md-provider > .md-cost-cell {
+    display: block;
+    grid-area: cost;
+    padding: 0;
+    border: 0;
+    background: transparent;
   }
 
   .md-badges {
@@ -1188,12 +1191,8 @@
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .md-detail-total {
-    display: block;
-  }
-
   .md-provider:has(.md-tier-prices) {
-    grid-template-areas: "name name chev" "badges inout inout" "tiers tiers tiers";
+    grid-template-areas: "name name chev" "badges inout inout" "cost cost cost" "tiers tiers tiers";
   }
   .md-tier-prices {
     grid-area: tiers;
