@@ -2186,7 +2186,9 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
 
             def poll() -> int | None:
                 polls()
-                return 0 if helper_ended.wait(THREAD_GUARD) else None
+                if not helper_ended.wait(THREAD_GUARD):
+                    timed_out.append("poll")
+                return 0
 
             monkeypatch.setattr(proc, "poll", poll)
         procs.append(proc)
@@ -2268,8 +2270,12 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
         for diagnostics in made:
             diagnostics.stop()
             diagnostics._finished.wait(THREAD_GUARD)
-            if diagnostics._thread is not None and mode == "reap":
-                diagnostics._thread.join(timeout=THREAD_GUARD)
+            # Whatever a thread of its still waits for: it ends with this test.
+            diagnostics._startup_finished.set()
+            diagnostics._finished.set()
+        for thread in threading.enumerate():
+            if thread.name.startswith("loop-stall"):
+                thread.join(THREAD_GUARD)
         for helper_read in helper_reads:
             os.close(helper_read)
         os.close(fd)
@@ -2388,7 +2394,6 @@ def test_production_stall_thresholds_and_exit_budget(
                 start_fn, start_args = bootstrap.pop()
                 with _refusing_waits(monkeypatch):
                     start_fn(*start_args)
-            diag._finished.wait(THREAD_GUARD)
         for fd in helper_reads:
             os.close(fd)
         os.close(dump_fd)
@@ -2548,8 +2553,6 @@ def test_failed_second_sampler_cannot_stop_live_owner(
             target, args = captured.pop()
             with _refusing_waits(monkeypatch):
                 target(*args)
-        for sampler in samplers:
-            sampler._finished.wait(THREAD_GUARD)
         os.close(fd)
 
 
