@@ -2466,19 +2466,17 @@
   }
 }
 
-/* Model comparison pages: a shorter hero. The Band is half height and the
-   bottom padding (which holds the Band) is tighter, so the table starts
+/* Model comparison pages: a short hero with no Band, so the table starts
    sooner. The hero has no button; the closing band carries Start building. */
 :root[data-brand="nyte"] main > .compare-hero {
   /* Copy starts at the same left edge as the table below, not centred. */
   align-content: stretch;
   padding-top: 24px;
-  padding-bottom: 80px;
+  padding-bottom: 28px;
 }
 
 :root[data-brand="nyte"] main > .compare-hero::after {
-  height: 48px;
-  background-size: 100% 60px;
+  display: none;
 }
 
 /* Title and Practical read use the table's full width, so both edges line
@@ -2497,15 +2495,6 @@
 @media (max-width: 760px) {
   :root[data-brand="nyte"] main > .compare-hero[data-phone-title-size="l"] h1 { font-size: 30px; }
   :root[data-brand="nyte"] main > .compare-hero[data-phone-title-size="xl"] h1 { font-size: 26px; }
-}
-
-/* No band on the compare hero: the short header leads straight into the comparison. */
-:root[data-brand="nyte"] main > .compare-hero {
-  padding-bottom: 28px;
-}
-
-:root[data-brand="nyte"] main > .compare-hero::after {
-  display: none;
 }
 
 @media (max-width: 700px) {

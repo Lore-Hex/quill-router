@@ -332,7 +332,7 @@
 
 
 @media (max-width: 640px) {
-  .compare-hero { gap: 16px; padding: 36px 0 36px; }
+  .compare-hero { padding: 36px 0 36px; }
   .compare-table .compare-row-price .compare-val { font-size: 30px; }
   .compare-hero h1 { font-stretch: 112%; }
   .compare-cta { align-self: stretch; align-items: stretch; }
