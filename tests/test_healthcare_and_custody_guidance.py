@@ -21,4 +21,5 @@ def test_public_security_explains_custody_limits(client: TestClient) -> None:
     assert "deny-direct-decrypt.json" in response.text
     assert "gcp-tls-cache-cutover.md" in response.text
     assert "Cloud administrators" in response.text
+    assert "does not revoke those permissions" in response.text
     assert "A separate browser check is not a receipt" in response.text
