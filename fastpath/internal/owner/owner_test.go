@@ -562,8 +562,8 @@ func TestAFailedPublishIsRepublishedInOrder(t *testing.T) {
 			}
 		}
 		wg.Wait()
-		if took := time.Since(began); took != firstBackoff {
-			t.Fatalf("republish settled after %v, want %v", took, firstBackoff)
+		if took := time.Since(began); took != firstBackoff || took > time.Second {
+			t.Fatalf("republish settled after %v, want %v, and no more than a second", took, firstBackoff)
 		}
 		recs := f.log.records(t, "lease-1")
 		if len(recs) != 4 {
@@ -932,11 +932,15 @@ func TestARecordPastTheCutoffWaitsForARenewal(t *testing.T) {
 		if took := time.Since(began); took != f.owner.cfg.AnswerWait {
 			t.Fatalf("settle returned after %v, want %v", took, f.owner.cfg.AnswerWait)
 		}
+		began = time.Now()
 		if _, err := f.lease.Settle(ctx, a, 50, sum("a")); !errors.Is(err, ErrPastCutoff) {
 			t.Fatalf("its retry: %v", err)
 		}
 		if _, err := f.lease.Settle(ctx, b, 60, sum("b")); !errors.Is(err, ErrPastCutoff) {
 			t.Fatalf("a settle past the cutoff: %v", err)
+		}
+		if took := time.Since(began); took != 0 {
+			t.Fatalf("a retry and a settle past the cutoff waited %v, want no wait", took)
 		}
 		f.log.fail("lease-1", 0)
 		time.Sleep(3 * lastBackoff)

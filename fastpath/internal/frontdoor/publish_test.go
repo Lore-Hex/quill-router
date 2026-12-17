@@ -44,7 +44,7 @@ func TestASettleWhosePublishIsSlowIsStillDecided(t *testing.T) {
 		for _, slow := range []time.Duration{300 * time.Millisecond, 450 * time.Millisecond, 600 * time.Millisecond} {
 			f := production(t)
 			f.owners.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
-			f.records.slow = slow
+			f.records.slow, f.records.acks = slow, true
 			began := time.Now()
 			if got := f.door.Settle(ctx, settle(sealedAt(t, "node-b", "lease-1", "gwa-1"))); got != won {
 				t.Fatalf("a settle whose publish took %v: %+v", slow, got)
@@ -52,7 +52,8 @@ func TestASettleWhosePublishIsSlowIsStillDecided(t *testing.T) {
 			withinBudget(t, "a settle whose publish is slow", began, f)
 			// The full record was acknowledged before the owner had the settle
 			// (§4.9).
-			if got := f.ev.all(); !slices.Equal(got, []string{"publish gwa-1 record", "owner node-b settle"}) {
+			if got := f.ev.all(); !slices.Equal(got, []string{"publish gwa-1 record", "acknowledged gwa-1 record",
+				"owner node-b settle"}) {
 				t.Fatalf("a settle whose publish took %v: %q", slow, got)
 			}
 		}
@@ -252,6 +253,7 @@ func TestATerminalAnsweredFailedSaysWhy(t *testing.T) {
 			return f.door.Settle(ctx, settle(sealed))
 		})
 		f.store.failDisp = false
+		f.records.slow = 60 * time.Millisecond // The longest is told, not the last.
 		f.store.disposition = store.Disposition{Outcome: outcomeReapedSnapshot, Snapshot: sampleSnapshot(31)}
 		failed("a disposition with a snapshot and no sequence", func() TerminalAnswer {
 			return f.door.Settle(ctx, settle(sealed))
@@ -261,7 +263,7 @@ func TestATerminalAnsweredFailedSaysWhy(t *testing.T) {
 		want := Failures{PublishTimeout: 1, PublishError: 1, Gone: 2, Owner: 3, Append: 1, Disposition: 2}
 		if got.Failed != want || got.Published != 5 || got.PublishedLate != 0 || got.Short != 0 ||
 			got.PublishMax != 100*time.Millisecond {
-			t.Fatalf("the tally: %+v, want %+v failed and 5 published in 100 ms each", got, want)
+			t.Fatalf("the tally: %+v, want %+v failed and 5 published in 100 ms at most", got, want)
 		}
 		if got := f.door.TakeTally(); got != (Tally{}) {
 			t.Fatalf("the next tally: %+v", got)

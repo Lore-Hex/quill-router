@@ -199,6 +199,8 @@ type fakeRecords struct {
 	// slow, when set, is how long each acknowledgement takes, unless the
 	// wait for it ends first.
 	slow time.Duration
+	// acks, when set, has each slow acknowledgement kept as an event too.
+	acks bool
 }
 
 type held struct{}
@@ -208,12 +210,16 @@ func (held) Wait(ctx context.Context) (string, error) {
 	return "", ctx.Err()
 }
 
-// slowAck is an acknowledgement that takes its time.
-type slowAck time.Duration
+// slowAck is an acknowledgement that takes its time, told of as it comes.
+type slowAck struct {
+	takes time.Duration
+	came  func()
+}
 
-func (d slowAck) Wait(ctx context.Context) (string, error) {
+func (a slowAck) Wait(ctx context.Context) (string, error) {
 	select {
-	case <-time.After(time.Duration(d)):
+	case <-time.After(a.takes):
+		a.came()
 		return "id", nil
 	case <-ctx.Done():
 		return "", ctx.Err()
@@ -230,7 +236,11 @@ func (f *fakeRecords) Publish(authorization, kind string, data []byte) Waiter {
 		return held{}
 	}
 	if f.slow > 0 {
-		return slowAck(f.slow)
+		return slowAck{f.slow, func() {
+			if f.acks {
+				f.ev.add("acknowledged %s %s", authorization, kind)
+			}
+		}}
 	}
 	return answered{}
 }
