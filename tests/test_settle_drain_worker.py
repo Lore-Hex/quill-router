@@ -40,9 +40,11 @@ PINS = dict(settle_outbox_poll_interval_seconds=1, settle_outbox_pass_budget_sec
 
 
 @pytest.fixture(autouse=True)
-def leases_stand_still():
-    """A row's lease is written and checked by the UTC clock, which in this
-    file only a test moves: a slow runner cannot end a lease of 30 s."""
+def leases_and_reads_stand_still(monkeypatch, shadow_deadline_clock):
+    """A row's lease is written and checked by the UTC clock, and a health read
+    has 500 ms of the store's clock. In this file only a test moves either: a
+    slow runner ends neither. The test's own monkeypatch, so that what a test
+    sets over these is undone before they are."""
     from trusted_router import storage_gcp_settle_outbox as adapter
 
     began = dt.datetime.now(dt.UTC)
@@ -53,10 +55,8 @@ def leases_stand_still():
             return began
 
     stamp = began.replace(microsecond=0).isoformat().replace('+00:00', 'Z')
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(worker, 'dt', SimpleNamespace(datetime=DateTime, UTC=dt.UTC))
-        patch.setattr(adapter, '_iso_now', lambda: stamp)
-        yield
+    monkeypatch.setattr(worker, 'dt', SimpleNamespace(datetime=DateTime, UTC=dt.UTC))
+    monkeypatch.setattr(adapter, '_iso_now', lambda: stamp)
 
 
 def config(**overrides):
