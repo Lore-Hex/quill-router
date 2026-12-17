@@ -27,7 +27,10 @@ import pytest
 from trusted_router import serve, stall_dump
 
 ROOT = Path(__file__).parents[1]
-GUARD = 120.0
+# No passing test comes near it, with its application's import thirty times
+# slower than on an idle machine (six seconds there). A wait inside a child
+# that has started has 120 s, so that the child reports first.
+GUARD = 300.0
 STALL_BUDGET = 1.0
 
 
@@ -39,7 +42,7 @@ def _child_env(**extra: str) -> dict[str, str]:
 
 
 class _LineReader:
-    """Line reader over a pipe descriptor bounded by the 120 s hang guard."""
+    """Line reader over a pipe descriptor bounded by the hang guard."""
 
     def __init__(self, stream: IO[bytes] | int) -> None:
         self._fd = stream if isinstance(stream, int) else stream.fileno()
@@ -1109,9 +1112,13 @@ class _FakeProcess:
         self.returncode: int | None = None
         self.polled = self.waited = 0
 
+    def check(self) -> None:
+        """The pulse swallows what poll() raises."""
+        assert self.polled <= 1000, "the pulse goes on"
+
     def poll(self) -> int | None:
         self.polled += 1
-        assert self.polled <= 1000, "the pulse goes on"
+        self.check()
         if self._polls:
             self.returncode = self._polls.pop(0)
         return self.returncode
@@ -1181,8 +1188,10 @@ def _refusing_waits(
     """In here, a wait of this thread's fails at once, or of the thread and at
     the times `here` says: for a descriptor, as the helper's pipe is, for
     another thread, or for time to pass, by a name the router's own modules
-    took for themselves too. Told again at the end, for code that swallows it. An event already set is no wait, nor is making a loop, nor the
-    loop's own look at its descriptors."""
+    took for themselves too. Told again at the end, for code that swallows it.
+    An event already set is no wait, nor is making a loop, nor the loop's look
+    at its descriptors while it has more to run: one that waits for a timer, or
+    for anything else, is refused."""
     serving = threading.get_ident()
     waited: list[str] = []
     making = {"DefaultSelector", "epoll", "kqueue"}
@@ -1201,7 +1210,7 @@ def _refusing_waits(
                 return original(*args, **kwargs)
             if name in making and here is None and asyncio._get_running_loop() is None:
                 return original(*args, **kwargs)
-            if name == "select" and sys._getframe(1).f_code is loops_look:
+            if name == "select" and sys._getframe(1).f_code is loops_look and args[1:] == (0,):
                 return original(*args, **kwargs)
             waited.append(name)
             raise AssertionError(f"waited: {name}")
@@ -1307,6 +1316,7 @@ def _drive_pulse(
                 run()
         stop.check()
         assert stall_dump.DIAGNOSTIC_FAILURES == failures, "the pulse ended by an error"
+        proc.check()
         assert proc.returncode is not None, "the helper still runs"
         assert proc.open_at_wait == [], "reaped with its pipe still open"
         beats = bytearray()
@@ -2125,6 +2135,7 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
     workers: list[int] = []
     events: list[str] = []
     timed_out: list[str] = []
+    failures = stall_dump.DIAGNOSTIC_FAILURES
     procs: list[_FakeProcess] = []
     helper_reads: list[int] = []
     told_to_end: list[bool] = []
@@ -2216,6 +2227,7 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
         assert not timed_out, f"worker wait guard expired: {timed_out}"
         assert returned_while_blocked, (entered.is_set(), release.is_set())
         assert not release.is_set()
+        assert diagnostics._stopped.is_set(), "shutdown left a sampler that was not ready yet"
         release.set()
         assert diagnostics._finished.wait(GUARD)
         if diagnostics._thread is not None and mode == "reap":
@@ -2226,6 +2238,9 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
         assert workers and all(tid != loop_tid for tid in workers), (loop_tid, workers)
         assert [proc.waited for proc in procs] == [1], "the helper was left unreaped"
         assert procs[0].returncode is not None
+        procs[0].check()
+        # Only the pulse that did not start is a failure.
+        assert stall_dump.DIAGNOSTIC_FAILURES - failures == (mode == "cleanup")
         assert told_to_end == [True], "reaped with its pipe still open"
     finally:
         release.set()
@@ -2331,6 +2346,7 @@ def test_production_stall_thresholds_and_exit_budget(
         stop.check()
         assert diag._finished.is_set()
         assert len(procs) == 1 and procs[0].waited == 1
+        procs[0].check()
         logs = dump.read_text()
         samples = _sample_lines(logs)
         assert len(samples) == 2, logs
@@ -2495,6 +2511,7 @@ def test_failed_second_sampler_cannot_stop_live_owner(
         stop.check()
         assert owner._finished.is_set()
         assert procs[0].waited == 1 and procs[0].ended_by == []
+        procs[0].check()
         logs = dump.read_text()
         assert "serve.loop_stall_sample threshold_seconds=5 " in logs, logs
         assert "Current thread" in logs
