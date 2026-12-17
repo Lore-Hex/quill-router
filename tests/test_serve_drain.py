@@ -745,6 +745,8 @@ class Server(serve.DrainingServer):
         print("listening", flush=True)
 
     async def on_tick(self, counter):
+        with lock:
+            began_in = state["step"]
         result = await super().on_tick(counter)
         total = self.server_state.total_requests
         if total != seen_requests[0]:
@@ -752,7 +754,8 @@ class Server(serve.DrainingServer):
             print(f"requests {total}", flush=True)
         with lock:
             step_id = state["step"]
-            if arms[0] == state["arms_before"]:
+            # A tick that the clock moved under belongs to neither time.
+            if step_id == began_in and arms[0] == state["arms_before"]:
                 state["ticks"] += 1
                 if state["ticks"] >= 2 and state["reported"] != step_id:
                     state["reported"] = step_id
@@ -1818,10 +1821,17 @@ def test_failed_helper_with_blocking_stderr_preserves_progress_and_exit(tmp_path
     code = r'''
 import asyncio
 import errno
+import faulthandler
 import logging
 import os
 import sys
 import threading
+arms = []
+original_arm = faulthandler.dump_traceback_later
+def arm(timeout, **kwargs):
+    arms.append(timeout)
+    original_arm(timeout, **kwargs)
+faulthandler.dump_traceback_later = arm
 from trusted_router import serve, stall_dump
 stall_dump.SAMPLE_SECONDS = (0.3, 0.8)
 fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_NONBLOCK, 0o600)
@@ -1849,7 +1859,7 @@ async def run():
     for i in range(1, 5):
         now[0] += 1000.0
         await server.on_tick(i)
-    print("progress", flush=True)
+    print("progress", arms, flush=True)
     print("stall", flush=True)
     server.stall_seconds = budget
     server._stall_armed_at = None
@@ -1868,7 +1878,9 @@ asyncio.run(run())
         os.close(read_fd)
         os.close(write_fd)
     assert result.returncode == 1, result.stdout
-    assert result.stdout.splitlines() == ["armed", "progress", "stall"], result.stdout
+    assert result.stdout.splitlines() == [
+        "armed", f"progress {[3600.0] * 5}", "stall",  # armed at the start and at each tick
+    ], result.stdout
     logs = dump.read_text()
     assert "serve.stall_diagnostics_unavailable" in logs
     assert "Timeout (0:00:01)!" in logs
@@ -2239,13 +2251,14 @@ def test_failed_second_sampler_cannot_stop_live_owner(
     failures = stall_dump.DIAGNOSTIC_FAILURES
     dump = tmp_path / "owner-dump"
     fd = os.open(dump, os.O_WRONLY | os.O_CREAT | os.O_NONBLOCK, 0o600)
-    owner: stall_dump.LoopStallDiagnostics | None = None
-    ran_pulse = False
+    samplers: list[stall_dump.LoopStallDiagnostics] = []
     try:
         owner = stall_dump.LoopStallDiagnostics(fd, 30)
+        samplers.append(owner)
         assert owner._ready.wait(GUARD)
         assert owner._startup_finished.wait(GUARD)
         other = stall_dump.LoopStallDiagnostics(fd, 30)
+        samplers.append(other)
         assert other._finished.wait(GUARD)
         assert not other._ready.is_set()
         assert other._process is None
@@ -2265,7 +2278,6 @@ def test_failed_second_sampler_cannot_stop_live_owner(
             stop.set()
         owner._stopped = stop  # type: ignore[assignment]
         target, args = captured.pop()
-        ran_pulse = True
         target(*args)
         assert owner._finished.is_set()
         assert procs[0].waited == 1
@@ -2273,12 +2285,13 @@ def test_failed_second_sampler_cannot_stop_live_owner(
         assert "serve.loop_stall_sample threshold_seconds=5 " in logs, logs
         assert "Current thread" in logs
     finally:
-        if owner is not None and not owner._finished.is_set():
-            owner.stop()
-            if captured and not ran_pulse:
-                target, args = captured.pop()
-                target(*args)
-            owner._finished.wait(GUARD)
+        for sampler in samplers:
+            sampler.stop()
+        while captured:
+            target, args = captured.pop()
+            target(*args)
+        for sampler in samplers:
+            sampler._finished.wait(GUARD)
         os.close(fd)
 
 
