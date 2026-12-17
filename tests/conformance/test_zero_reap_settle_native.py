@@ -499,6 +499,59 @@ def test_native_zero_reap_commit_timestamp_index_and_settle_transaction(
 
 
 @pytest.mark.parametrize("backend", ["spanner-emulator"])
+@pytest.mark.parametrize("zero_reap", [True, False])
+def test_native_the_reapers_commit_leaves_a_row_with_an_intent_open(
+    native_emulator_resources: tuple[Any, str],
+    backend: str,
+    zero_reap: bool,
+) -> None:
+    """`unless_intent` reads the row's intents in the commit: while one is
+    pending or dead nothing is written, and once it is done the same call
+    writes."""
+    database, instance_id = native_emulator_resources
+    with emulator_store(instance_id) as store:
+        outbox = SpannerSettleOutbox(database, pt)
+        auth, rid = _seed_leased_row(database, suffix="unl-" + uuid4().hex[:8])
+        outbox.enqueue(
+            SettleOutboxRow(
+                authorization_id=auth.id,
+                intent_kind="refund",
+                settle_origin="typed",
+                actual_cost_micro=0,
+                reservation_id=rid,
+                selected_endpoint_id=auth.endpoint_id,
+                model_id=auth.model_id,
+                selected_usage_type="Credits",
+                settle_body=_native_older_body(auth, 0).model_dump_json(exclude_none=True),
+            ),
+            initial_delay_seconds=60,
+        )
+
+        def status(value: str) -> None:
+            assert database.run_in_transaction(lambda tx: tx.execute_update(
+                "UPDATE tr_settle_outbox SET status=@status WHERE authorization_id=@aid",
+                params={"status": value, "aid": auth.id},
+                param_types={"status": pt.STRING, "aid": pt.STRING},
+            )) == 1
+
+        def reap() -> Any:
+            return store.typed_finalize_leased_result(
+                auth.id, success=False, actual_microdollars=0, selected_usage_type=UsageType.CREDITS,
+                start_retention=True, unless_intent=True, zero_reap=zero_reap,
+            )
+
+        for waiting in ("pending", "dead"):
+            status(waiting)
+            assert reap() is None
+            left = store.get_gateway_authorization(auth.id)
+            assert left is not None and not left.settled and left.zero_reap_at is None
+        status("done")
+        assert reap() is not None
+        ended = store.get_gateway_authorization(auth.id)
+        assert ended is not None and ended.settled and ended.finalization_outcome == "refunded"
+
+
+@pytest.mark.parametrize("backend", ["spanner-emulator"])
 def test_native_zero_reap_guards_and_trace_preservation(
     native_emulator_resources: tuple[Any, str],
     backend: str,

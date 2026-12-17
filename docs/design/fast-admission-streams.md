@@ -605,7 +605,9 @@ Python's reaper:
   hold's longest life and its grace). A front door that does not
   answer, answers an error, or does not serve `/v1/disposition` reads as
   `pending`, never as `refunded`. Whatever it writes starts both rows'
-  retention, unless an intent of theirs is unfinished. The pass runs for up to
+  retention, and it writes only while no intent of theirs is pending or dead,
+  read in the same commit: an intent written after the scan writes its own
+  records. The pass runs for up to
   240 s before stopping; rows not started stay first for the next pass, and a
   row whose reconcile raises has its expiry pushed out by the grace on a best-effort
   basis. A row it records refunded counts on the same released-hold counters
