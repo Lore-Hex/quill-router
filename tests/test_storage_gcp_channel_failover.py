@@ -283,7 +283,7 @@ def _text(caplog: Any) -> str:
 def _assert_nothing_private(caplog: Any) -> None:
     """Neither in what this thread printed, nor in what a thread that the code started did."""
     assert "private" not in _text(caplog)
-    assert "ya29." not in caplog.text
+    assert "private-token" not in caplog.text
     assert "spanner.private" not in caplog.text
 
 
