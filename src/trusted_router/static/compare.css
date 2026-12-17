@@ -171,6 +171,10 @@
   /* The mono face is wide: a smaller size keeps "$0.16 / $0.63" on one line in a half-width column. */
   .compare-table :is(.compare-row-rates, .compare-row-cached) .compare-val { font-size: 15px; letter-spacing: -0.03em; }
 }
+/* The narrowest phones: tighter tracking keeps "$0.01 to $0.75" on one line at the same size. */
+@container (max-width: 340px) {
+  .compare-table :is(.compare-row-rates, .compare-row-cached) .compare-val { letter-spacing: -0.06em; white-space: nowrap; }
+}
 
 /* Table header cells: logo, name, best-for line, copyable id */
 .compare-table .compare-table-item { vertical-align: top; }

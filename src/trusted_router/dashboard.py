@@ -7877,6 +7877,7 @@ def _model_detail_view(
         "cached_prompt_price": (
             "Not applicable" if speech or transcription or model.id == FETCH_MODEL_ID else "selected route" if is_meta else _cached_prompt_price_range(endpoints)
         ),
+        "cached_prompt_microdollars": _cached_prompt_prices(endpoints),
         "completion_price": "Included" if transcription or (speech and not speech.token_billed) or model.id == FETCH_MODEL_ID else _price(
             model.completion_price_microdollars_per_million_tokens,
             include_zero=(model.provider, model.id) in INPUT_ONLY_PROVIDER_MODELS,
@@ -8731,6 +8732,26 @@ def _compare_dollars(microdollars: int) -> str:
     return f"${value.normalize():f}"
 
 
+def _compare_cents(microdollars: int) -> str:
+    """A per-1M price rounded to cents. A price under one cent reads "under $0.01", never $0.00."""
+    if microdollars <= 0:
+        return "$0"
+    value = Decimal(microdollars) / Decimal(MICRODOLLARS_PER_DOLLAR)
+    if value < Decimal("0.01"):
+        return "under $0.01"
+    return f"${value.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)}"
+
+
+def _compare_cached_price(view: Mapping[str, object]) -> str:
+    """Cached input for the compare table: the route range in cents. Exact rates stay on the model page."""
+    text = str(view.get("cached_prompt_price") or "")
+    prices = cast(list[int], view.get("cached_prompt_microdollars") or [])
+    if not text.startswith("$") or not prices:
+        return text
+    short_low, short_high = _compare_cents(min(prices)), _compare_cents(max(prices))
+    return short_low if short_low == short_high else f"{short_low} to {short_high}"
+
+
 def _compare_tokens(count: int) -> str:
     if count >= 1_000:
         thousands = round(count / 1_000)
@@ -8872,9 +8893,9 @@ def _comparison_board(
                 for route in routes
             ),
         )
-    cached = tuple(str(view.get("cached_prompt_price") or "") for view in views)
+    cached = tuple(_compare_cached_price(view) for view in views)
     if any(cached):
-        add("cached", "Cached input", tuple(cell(value) if value else cell("Unlisted", muted=True) for value in cached))
+        add("cached", "Cached input, 1M", tuple(cell(value) if value else cell("Unlisted", muted=True) for value in cached))
     contexts = tuple(model.context_length or None for model in models)
     add(
         "context",
