@@ -128,6 +128,8 @@ type fakeStore struct {
 	failAppend  bool
 	disposition store.Disposition
 	failDisp    bool
+	written     store.Disposition
+	failWritten bool
 	// holdDisp holds each disposition read until its context ends.
 	holdDisp   bool
 	failRevoke int
@@ -183,6 +185,14 @@ func (f *fakeStore) Disposition(ctx context.Context, authorization string) (stor
 		return store.Disposition{}, errInjected
 	}
 	return f.disposition, nil
+}
+
+func (f *fakeStore) WrittenDisposition(_ context.Context, authorization string) (store.Disposition, error) {
+	f.ev.add("written %s", authorization)
+	if f.failWritten {
+		return store.Disposition{}, errInjected
+	}
+	return f.written, nil
 }
 
 type answered struct{ err error }
@@ -903,68 +913,88 @@ func TestAuthorizeReturnsLeaseFromEnvelope(t *testing.T) {
 	}
 }
 
-func TestAPriorRowAppendReadsDisposition(t *testing.T) {
+// TestAnAppendWithAnEarlierRowAnswersFromItsRecord: an accepted append reads
+// no disposition when it is the authorization's first, and after that answers
+// from the authorization's written record, never from the read of its whole
+// lease, which only a refused append needs.
+func TestAnAppendWithAnEarlierRowAnswersFromItsRecord(t *testing.T) {
 	ctx := context.Background()
 	_, sealed := envelope(t)
-	s := settle(sealed)
-
-	// First append (HadRow=false) does not read disposition even if a winner exists.
-	f := newDoor(t, 1)
-	f.owners.unreachable["node-b"] = true
-	f.store.disposition = store.Disposition{Outcome: "settled", Cost: spanner.NullInt64{Int64: 55, Valid: true}, From: "winner"}
-	if got := f.door.Settle(ctx, s); got != (TerminalAnswer{Status: Recorded}) {
-		t.Fatalf("first append: %+v", got)
+	cost := func(c int64) spanner.NullInt64 { return spanner.NullInt64{Int64: c, Valid: true} }
+	won := store.Disposition{Outcome: "settled", Cost: cost(55), From: "record"}
+	snap := sampleSnapshot(31)
+	recorded := TerminalAnswer{Status: Recorded}
+	for _, tc := range []struct {
+		name              string
+		hadRow, snapshots bool
+		written           store.Disposition
+		fail              bool
+		reads             bool
+		want              TerminalAnswer
+	}{
+		{name: "first row", written: won, want: recorded},
+		{name: "pending", hadRow: true, reads: true, written: store.Disposition{Outcome: "pending", From: "nowhere"}, want: recorded},
+		{name: "settled", hadRow: true, reads: true, written: won,
+			want: TerminalAnswer{Status: Settled, Outcome: "settled", Cost: 55, CostKnown: true}},
+		{name: "refunded", hadRow: true, reads: true, written: store.Disposition{Outcome: "refunded", Cost: cost(0), From: "record"},
+			want: TerminalAnswer{Status: Settled, Outcome: "refunded", CostKnown: true}},
+		{name: "released", hadRow: true, reads: true, written: store.Disposition{Outcome: "released", Cost: cost(0), From: "record"},
+			want: TerminalAnswer{Status: Settled, Outcome: "released", CostKnown: true}},
+		{name: "reaped", hadRow: true, snapshots: true, reads: true,
+			written: store.Disposition{Outcome: "reaped_snapshot", Cost: cost(31), From: "record", SnapshotSeq: cost(7), Snapshot: snap},
+			want: TerminalAnswer{Status: Settled, Outcome: "reaped_snapshot", Cost: 31, CostKnown: true,
+				SnapshotSeq: int64Ptr(7), Snapshot: snap}},
+		{name: "a snapshot with no sequence", hadRow: true, snapshots: true, reads: true,
+			written: store.Disposition{Outcome: "reaped_snapshot", Cost: cost(31), From: "record", Snapshot: snap}, want: recorded},
+		{name: "failed read", hadRow: true, reads: true, written: won, fail: true, want: recorded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newDoor(t, 1)
+			f.owners.unreachable["node-b"] = true
+			f.door.cfg.AnswerReapSnapshot = tc.snapshots
+			f.store.hadRow, f.store.written, f.store.failWritten = tc.hadRow, tc.written, tc.fail
+			// The lease's winners say otherwise, so an answer from them shows.
+			f.store.disposition = store.Disposition{Outcome: "settled", Cost: cost(99), From: "winner"}
+			if got := f.door.Settle(ctx, settle(sealed)); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("answer %+v, want %+v", got, tc.want)
+			}
+			var whole, written int
+			for _, ev := range f.ev.all() {
+				if strings.HasPrefix(ev, "disposition ") {
+					whole++
+				}
+				if strings.HasPrefix(ev, "written ") {
+					written++
+				}
+			}
+			if whole != 0 || (written == 1) != tc.reads || written > 1 {
+				t.Fatalf("%d reads of the lease and %d of the record: %q", whole, written, f.ev.all())
+			}
+			// Failures counts the terminals answered failed, and these are durable.
+			if tl := f.door.TakeTally().Failed; tl != (Failures{}) {
+				t.Fatalf("tally %+v, want none", tl)
+			}
+		})
 	}
-	for _, ev := range f.ev.all() {
-		if strings.HasPrefix(ev, "disposition ") {
-			t.Fatalf("first append read disposition: %q", f.ev.all())
+
+	// A refused append has no row to stand on: it reads the whole disposition,
+	// an earlier row or not, and fails when that read does.
+	for _, hadRow := range []bool{false, true} {
+		f := newDoor(t, 1)
+		f.owners.unreachable["node-b"] = true
+		f.store.refuse, f.store.hadRow = true, hadRow
+		f.store.written = store.Disposition{Outcome: "settled", Cost: cost(99), From: "record"}
+		f.store.disposition = store.Disposition{Outcome: "settled", Cost: cost(55), From: "winner"}
+		want := TerminalAnswer{Status: Settled, Outcome: "settled", Cost: 55, CostKnown: true}
+		if got := f.door.Settle(ctx, settle(sealed)); got != want {
+			t.Fatalf("refused, earlier row %v: %+v, want %+v", hadRow, got, want)
 		}
-	}
-
-	// Prior row with pending or empty outcome answers Recorded.
-	f.store.hadRow = true
-	for _, outcome := range []string{"pending", ""} {
-		f.store.disposition = store.Disposition{Outcome: outcome, From: "nowhere"}
-		if got := f.door.Settle(ctx, s); got != (TerminalAnswer{Status: Recorded}) {
-			t.Fatalf("pending outcome %q: %+v", outcome, got)
+		f.store.failDisp = true
+		if got := f.door.Settle(ctx, settle(sealed)); got != (TerminalAnswer{Status: Failed}) {
+			t.Fatalf("refused with a failed read, earlier row %v: %+v", hadRow, got)
 		}
-	}
-
-	// Prior row with decided outcome answers Settled with outcome and cost.
-	f.store.disposition = store.Disposition{Outcome: "settled", Cost: spanner.NullInt64{Int64: 55, Valid: true}, From: "winner"}
-	want := TerminalAnswer{Status: Settled, Outcome: "settled", Cost: 55, CostKnown: true}
-	if got := f.door.Settle(ctx, s); got != want {
-		t.Fatalf("decided outcome: %+v, want %+v", got, want)
-	}
-
-	// Prior row on an accepted append with a failed disposition answers Recorded and is not tallied.
-	f.door.TakeTally()
-	f.store.failDisp = true
-	if got := f.door.Settle(ctx, s); got != (TerminalAnswer{Status: Recorded}) {
-		t.Fatalf("failed disposition on accepted append: %+v", got)
-	}
-	if tl := f.door.TakeTally().Failed; tl != (Failures{}) {
-		t.Fatalf("accepted append failed disposition tally: %+v, want zero", tl)
-	}
-
-	// Prior row on an accepted append with an invalid disposition also answers Recorded and is not tallied.
-	f.door.cfg.AnswerReapSnapshot = true
-	f.store.failDisp = false
-	f.store.disposition = store.Disposition{Outcome: outcomeReapedSnapshot, Snapshot: sampleSnapshot(31)}
-	if got := f.door.Settle(ctx, s); got != (TerminalAnswer{Status: Recorded}) {
-		t.Fatalf("invalid disposition on accepted append: %+v", got)
-	}
-	if tl := f.door.TakeTally().Failed; tl != (Failures{}) {
-		t.Fatalf("accepted append invalid disposition tally: %+v, want zero", tl)
-	}
-
-	// Refused append with a failed disposition answers Failed and counts under Failed.Disposition.
-	f.store.refuse = true
-	f.store.failDisp = true
-	if got := f.door.Settle(ctx, s); got != (TerminalAnswer{Status: Failed}) {
-		t.Fatalf("failed disposition on refused append: %+v", got)
-	}
-	if tl := f.door.TakeTally().Failed; tl != (Failures{Disposition: 1}) {
-		t.Fatalf("refused append failed disposition tally: %+v, want Disposition=1", tl)
+		if tl := f.door.TakeTally().Failed; tl != (Failures{Disposition: 1}) {
+			t.Fatalf("refused with a failed read, earlier row %v: tally %+v, want Disposition=1", hadRow, tl)
+		}
 	}
 }

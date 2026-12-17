@@ -177,8 +177,8 @@ func TestAFrontDoorAgainstTheStore(t *testing.T) {
 
 type countingStore struct {
 	*store.Store
-	dispCalls int
-	failDisp  bool
+	dispCalls, writtenCalls int
+	failDisp, failWritten   bool
 }
 
 func (c *countingStore) Disposition(ctx context.Context, authorization string) (store.Disposition, error) {
@@ -189,7 +189,15 @@ func (c *countingStore) Disposition(ctx context.Context, authorization string) (
 	return c.Store.Disposition(ctx, authorization)
 }
 
-func TestFrontDoorAppendDispositionOnPriorRow(t *testing.T) {
+func (c *countingStore) WrittenDisposition(ctx context.Context, authorization string) (store.Disposition, error) {
+	c.writtenCalls++
+	if c.failWritten {
+		return store.Disposition{}, errInjected
+	}
+	return c.Store.WrittenDisposition(ctx, authorization)
+}
+
+func TestAnAppendWithAnEarlierRowAnswersOnceDecided(t *testing.T) {
 	if emulator == nil {
 		t.Skip(skipped)
 	}
@@ -280,41 +288,60 @@ func TestFrontDoorAppendDispositionOnPriorRow(t *testing.T) {
 	if ans := door.Settle(ctx, s1); ans != (TerminalAnswer{Status: Recorded}) {
 		t.Fatalf("first append: %+v", ans)
 	}
-	if cs.dispCalls != 0 {
-		t.Fatalf("first append read disposition %d times, want 0", cs.dispCalls)
+	reads := func(what string, lease, record int) {
+		t.Helper()
+		if cs.dispCalls != lease || cs.writtenCalls != record {
+			t.Fatalf("%s: %d reads of the lease and %d of the record, want %d and %d", what, cs.dispCalls, cs.writtenCalls, lease, record)
+		}
 	}
+	reads("first append", 0, 0)
 	checkBooks(65, 15, 55, 10)
 
-	// Same terminal while no winner is stored: reads disposition, still pending -> Recorded, one row.
+	// The same terminal with no winner stored: still Recorded, one row.
 	if ans := door.Settle(ctx, s1); ans != (TerminalAnswer{Status: Recorded}) {
-		t.Fatalf("second append before winner: %+v", ans)
+		t.Fatalf("repeat before the winner: %+v", ans)
 	}
-	if cs.dispCalls != 1 {
-		t.Fatalf("second append disposition reads %d, want 1", cs.dispCalls)
-	}
+	reads("repeat before the winner", 0, 1)
 	if rows, _, err := s.ReadHoldDrainRows(ctx, ref, auth1); err != nil || len(rows) != 1 || rows[0].DoorRaise != 15 {
-		t.Fatalf("auth1 drain rows after retry: %+v %v", rows, err)
+		t.Fatalf("auth1 drain rows after the repeat: %+v %v", rows, err)
 	}
 	checkBooks(65, 15, 55, 10)
 
-	// Different body while no winner is stored: writes second row with door_raise 0, still Recorded.
+	// Another body: a second row, which raises nothing.
 	s1b := SettleOf{Envelope: env1, Charge: 60, Full: []byte(`{"full":"a1-v2"}`), Money: []byte(`{"cost":60}`)}
 	if ans := door.Settle(ctx, s1b); ans != (TerminalAnswer{Status: Recorded}) {
-		t.Fatalf("other body before winner: %+v", ans)
+		t.Fatalf("other body before the winner: %+v", ans)
 	}
-	if cs.dispCalls != 2 {
-		t.Fatalf("other body disposition reads %d, want 2", cs.dispCalls)
-	}
-	rows, _, err := s.ReadHoldDrainRows(ctx, ref, auth1)
-	if err != nil || len(rows) != 2 || rows[0].DoorRaise != 15 || rows[1].DoorRaise != 0 {
-		t.Fatalf("auth1 drain rows: %+v %v", rows, err)
+	reads("other body before the winner", 0, 2)
+	rows1, _, err := s.ReadHoldDrainRows(ctx, ref, auth1)
+	if err != nil || len(rows1) != 2 || rows1[0].DoorRaise != 15 || rows1[1].DoorRaise != 0 {
+		t.Fatalf("auth1 drain rows: %+v %v", rows1, err)
 	}
 	checkBooks(65, 15, 55, 10)
 
-	// Drain the lease and commit auth1's winner without closing the lease.
 	if ok, _, err := s.OwnerMarkDraining(ctx, store.Owner{Node: "node-a", Epoch: 1}, ref); err != nil || !ok {
 		t.Fatalf("drain: %v %v", ok, err)
 	}
+
+	// Another authorization's refund, then its settle: the settle's row is not
+	// its first, so it raises nothing though it is past the estimate.
+	env2 := seal(auth2)
+	s2 := SettleOf{Envelope: env2, Charge: 43, Full: []byte(`{"full":"a2"}`), Money: []byte(`{"cost":43}`)}
+	if ans := door.Refund(ctx, RefundOf{Envelope: env2, Money: []byte(`{"cost":0}`)}); ans != (TerminalAnswer{Status: Recorded}) {
+		t.Fatalf("auth2 refund: %+v", ans)
+	}
+	reads("auth2 refund", 0, 2)
+	if ans := door.Settle(ctx, s2); ans != (TerminalAnswer{Status: Recorded}) {
+		t.Fatalf("auth2 settle after its refund: %+v", ans)
+	}
+	reads("auth2 settle after its refund", 0, 3)
+	rows2, _, err := s.ReadHoldDrainRows(ctx, ref, auth2)
+	if err != nil || len(rows2) != 2 || rows2[0].Kind != "refund" || rows2[1].Kind != "settle" || rows2[1].DoorRaise != 0 {
+		t.Fatalf("auth2 drain rows: %+v %v", rows2, err)
+	}
+	checkBooks(65, 15, 55, 10)
+
+	// The auditor stores both winners, each the first in the log's order.
 	listed := int64(0)
 	bound, _, err := s.Commit(ctx, []store.CommitRequest{{
 		Ref:            ref,
@@ -328,63 +355,55 @@ func TestFrontDoorAppendDispositionOnPriorRow(t *testing.T) {
 		Ref:         ref,
 		ReadVersion: bound[0].NewVersion,
 		Money:       []store.MoneyOp{store.Book(55, 0)},
-		Winners:     []store.Winner{{AuthorizationID: auth1, Kind: "settle", Charge: 55, FromDrain: true, RecordID: rows[0].RecordID}},
+		Winners: []store.Winner{
+			{AuthorizationID: auth1, Kind: "settle", Charge: 55, FromDrain: true, RecordID: rows1[0].RecordID},
+			{AuthorizationID: auth2, Kind: "refund", Charge: 0, FromDrain: true, RecordID: rows2[0].RecordID},
+		},
 	}})
 	if err != nil || len(committed) != 1 || committed[0].Refused != "" {
-		t.Fatalf("commit auth1 winner: %+v %v", committed, err)
+		t.Fatalf("commit the winners: %+v %v", committed, err)
 	}
-	version := committed[0].NewVersion
 
+	// A winner with no written record yet: still Recorded, so the gateway asks again.
+	if ans := door.Settle(ctx, s1); ans != (TerminalAnswer{Status: Recorded}) {
+		t.Fatalf("repeat before the record: %+v", ans)
+	}
+	reads("repeat before the record", 0, 4)
+	if err := s.WriteRecords(ctx, []store.LeaseRecord{
+		{AuthorizationID: auth1, Kind: "generation", Ref: ref, Outcome: "settled",
+			Cost: spanner.NullInt64{Int64: 55, Valid: true}, Body: []byte(`{}`)},
+		{AuthorizationID: auth2, Kind: "disposition", Ref: ref, Outcome: "refunded",
+			Cost: spanner.NullInt64{Int64: 0, Valid: true}, Body: []byte(`{}`)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Every later terminal of either gets its winner, with the lease still open.
 	wantWon := TerminalAnswer{Status: Settled, Outcome: "settled", Cost: 55, CostKnown: true}
 	if ans := door.Settle(ctx, s1); ans != wantWon {
-		t.Fatalf("repeat after winner: %+v, want %+v", ans, wantWon)
+		t.Fatalf("repeat after the record: %+v, want %+v", ans, wantWon)
 	}
-	if cs.dispCalls != 3 {
-		t.Fatalf("repeat after winner disposition reads %d, want 3", cs.dispCalls)
-	}
-	// A different terminal for auth1 also answers Settled once auth1 has a stored winner.
 	if ans := door.Refund(ctx, RefundOf{Envelope: env1, Money: []byte(`{"cost":0}`)}); ans != wantWon {
-		t.Fatalf("refund after winner: %+v, want %+v", ans, wantWon)
+		t.Fatalf("refund after the record: %+v, want %+v", ans, wantWon)
 	}
-	if cs.dispCalls != 4 {
-		t.Fatalf("refund after winner disposition reads %d, want 4", cs.dispCalls)
+	wantRefund := TerminalAnswer{Status: Settled, Outcome: "refunded", Cost: 0, CostKnown: true}
+	if ans := door.Settle(ctx, s2); ans != wantRefund {
+		t.Fatalf("auth2 after its record: %+v, want %+v", ans, wantRefund)
 	}
+	reads("after the records", 0, 7)
 	checkBooks(65, 15, 55, 10)
 
-	// Failed disposition read after an accepted append answers Recorded and is not tallied.
+	// A read that fails leaves an accepted append Recorded, and out of the tally.
 	door.TakeTally()
-	cs.failDisp = true
+	cs.failWritten = true
 	if ans := door.Settle(ctx, s1); ans != (TerminalAnswer{Status: Recorded}) {
-		t.Fatalf("failed disposition: %+v", ans)
-	}
-	if cs.dispCalls != 5 {
-		t.Fatalf("failed disposition read count %d, want 5", cs.dispCalls)
+		t.Fatalf("failed read of the record: %+v", ans)
 	}
 	if got := door.TakeTally().Failed; got != (Failures{}) {
-		t.Fatalf("failed disposition tally on accepted append: %+v, want zero", got)
+		t.Fatalf("failed read of the record: tally %+v, want none", got)
 	}
-	cs.failDisp = false
 
-	// First append for a second authorization still reads no disposition, even while draining.
-	env2 := seal(auth2)
-	s2 := SettleOf{Envelope: env2, Charge: 43, Full: []byte(`{"full":"a2-v1"}`), Money: []byte(`{"cost":43}`)}
-	if ans := door.Settle(ctx, s2); ans != (TerminalAnswer{Status: Recorded}) {
-		t.Fatalf("auth2 first append: %+v", ans)
-	}
-	if cs.dispCalls != 5 {
-		t.Fatalf("auth2 first append read disposition, total %d, want 5", cs.dispCalls)
-	}
-	checkBooks(68, 18, 58, 10)
-
-	// Close the lease and confirm a refused append's failed disposition answers Failed and is tallied.
-	committed, _, err = s.Commit(ctx, []store.CommitRequest{{
-		Ref: ref, ReadVersion: version,
-		Money:   []store.MoneyOp{store.Book(0, 0)},
-		Winners: []store.Winner{{AuthorizationID: auth2, Kind: "refund", Charge: 0, FromDrain: true, RecordID: "r-refund"}},
-	}})
-	if err != nil || len(committed) != 1 || committed[0].Refused != "" {
-		t.Fatalf("commit auth2 winner: %+v %v", committed, err)
-	}
+	// Closed, the lease refuses the append, and the whole disposition answers.
 	_, readAt, err := s.ReadDrainSince(ctx, ref, time.Time{})
 	if err != nil {
 		t.Fatal(err)
@@ -399,15 +418,15 @@ func TestFrontDoorAppendDispositionOnPriorRow(t *testing.T) {
 	}
 	cs.failDisp = true
 	if ans := door.Settle(ctx, s2); ans != (TerminalAnswer{Status: Failed}) {
-		t.Fatalf("closed failed disposition: %+v", ans)
+		t.Fatalf("closed with a failed read: %+v", ans)
 	}
 	if got := door.TakeTally().Failed; got != (Failures{Disposition: 1}) {
-		t.Fatalf("closed failed disposition tally %+v, want Disposition=1", got)
+		t.Fatalf("closed with a failed read: tally %+v, want Disposition=1", got)
 	}
 	cs.failDisp = false
-	wantRefund := TerminalAnswer{Status: Settled, Outcome: "refunded", Cost: 0, CostKnown: true}
 	if ans := door.Settle(ctx, s2); ans != wantRefund {
-		t.Fatalf("closed auth2: %+v, want %+v", ans, wantRefund)
+		t.Fatalf("auth2 once closed: %+v, want %+v", ans, wantRefund)
 	}
-	checkBooks(55, 18, 55, 0)
+	reads("once closed", 2, 8)
+	checkBooks(55, 15, 55, 0)
 }

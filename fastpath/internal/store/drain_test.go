@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,6 +14,8 @@ import (
 	"cloud.google.com/go/spanner/apiv1/spannerpb"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func terminal(ref LeaseRef, a, record string, charge, estimate int64) DrainTerminal {
@@ -350,66 +353,61 @@ func TestAppendTwoAuthorizationsEachRaised(t *testing.T) {
 	checkLeaseAndDonors(t, s, ref, 62, 12, 52, 10, []int64{52, 10})
 }
 
-func TestAppendConcurrentDifferentBodies(t *testing.T) {
-	s := spikeStore(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	for round := range 20 {
-		ref := grantLease(t, s, 50, 40, 100)
-		terms := [2]DrainTerminal{
-			{Ref: ref, AuthorizationID: "a1", RecordID: "rA", Kind: "settle", Charge: 15, Estimate: 10,
-				Digest: []byte("digest-a"), Money: []byte(`{"cost":15}`), Cause: "race-a"},
-			{Ref: ref, AuthorizationID: "a1", RecordID: "rB", Kind: "settle", Charge: 19, Estimate: 10,
-				Digest: []byte("digest-b"), Money: []byte(`{"cost":19}`), Cause: "race-b"},
-		}
-		var results [2]AppendResult
-		var errs [2]error
-		ready := make(chan struct{}, 2)
-		start := make(chan struct{})
-		var wg sync.WaitGroup
-		for i := range 2 {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				ready <- struct{}{}
-				<-start
-				results[i], errs[i] = s.Append(ctx, terms[i])
-			}()
-		}
-		<-ready
-		<-ready
-		close(start)
-		wg.Wait()
-		for i := range 2 {
-			if errs[i] != nil || results[i].Refused != "" {
-				t.Fatalf("round %d append %d: %+v %v", round, i, results[i], errs[i])
-			}
-		}
-		rows, _, err := s.ReadHoldDrainRows(ctx, ref, "a1")
-		if err != nil || len(rows) != 2 {
-			t.Fatalf("round %d drain rows: %+v %v", round, rows, err)
-		}
-		var winIdx, loseIdx int
-		var wantRaise, wantAlloc, wantDonor0 int64
-		switch {
-		case rows[0].RecordID == "rA" && rows[1].RecordID == "rB":
-			winIdx, loseIdx, wantRaise, wantAlloc, wantDonor0 = 0, 1, 5, 55, 45
-		case rows[0].RecordID == "rB" && rows[1].RecordID == "rA":
-			winIdx, loseIdx, wantRaise, wantAlloc, wantDonor0 = 1, 0, 9, 59, 49
-		default:
-			t.Fatalf("round %d unexpected rows: %+v", round, rows)
-		}
-		if rows[0].DoorRaise != wantRaise || rows[1].DoorRaise != 0 {
-			t.Fatalf("round %d door_raise: %d, %d; want %d, 0", round, rows[0].DoorRaise, rows[1].DoorRaise, wantRaise)
-		}
-		if win := results[winIdx]; win.Raise != wantRaise || win.HadRow || !win.CommitTS.Equal(rows[0].CommitTS) {
-			t.Fatalf("round %d winner result: %+v, row %+v", round, win, rows[0])
-		}
-		if lose := results[loseIdx]; lose.Raise != 0 || !lose.HadRow || !lose.CommitTS.Equal(rows[1].CommitTS) {
-			t.Fatalf("round %d loser result: %+v, row %+v", round, lose, rows[1])
-		}
-		checkLeaseAndDonors(t, s, ref, wantAlloc, wantRaise, wantDonor0, 10, []int64{wantDonor0, 10})
+// TestAnAppendThatLosesToAnotherRaisesNothing: two appends of one
+// authorization at once are ordered by their commits. The first here computes
+// its raise, and Spanner aborts it because the other committed meanwhile: its
+// second try finds the other's row and raises nothing.
+func TestAnAppendThatLosesToAnotherRaisesNothing(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
 	}
+	rival := spikeStore(t)
+	ref := grantLease(t, rival, 50, 40, 100)
+	var commits atomic.Int32
+	var first AppendResult
+	client, err := emulator.Client(context.Background(), "spike",
+		option.WithGRPCDialOption(grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string,
+			req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+			r, ok := req.(*spannerpb.CommitRequest)
+			if !ok || commits.Add(1) != 1 {
+				return invoker(ctx, method, req, reply, cc, opts...)
+			}
+			// The emulator has one read-write transaction at a time, so this
+			// one ends before the other begins.
+			if _, err := spannerpb.NewSpannerClient(cc).Rollback(ctx, &spannerpb.RollbackRequest{
+				Session: r.GetSession(), TransactionId: r.GetTransactionId()}); err != nil {
+				t.Errorf("the rollback: %v", err)
+			}
+			var err error
+			if first, err = rival.Append(ctx, terminal(ref, "a1", "r-rival", 19, 10)); err != nil {
+				t.Errorf("the other append: %v", err)
+			}
+			return status.Error(codes.Aborted, "another transaction committed first")
+		})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	s, err := New(client, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := appendOK(t, s, terminal(ref, "a1", "r-late", 15, 10))
+	if n := commits.Load(); n != 2 {
+		t.Fatalf("%d commits, want the one aborted and its retry", n)
+	}
+	if first.Raise != 9 || first.HadRow || first.Refused != "" {
+		t.Fatalf("the append that committed first: %+v", first)
+	}
+	if second.Raise != 0 || !second.HadRow || !second.CommitTS.After(first.CommitTS) {
+		t.Fatalf("the aborted append's retry: %+v, after %+v", second, first)
+	}
+	rows, _, err := rival.ReadHoldDrainRows(context.Background(), ref, "a1")
+	if err != nil || len(rows) != 2 || rows[0].RecordID != "r-rival" || rows[0].DoorRaise != 9 ||
+		rows[1].RecordID != "r-late" || rows[1].DoorRaise != 0 {
+		t.Fatalf("drain rows: %+v %v", rows, err)
+	}
+	checkLeaseAndDonors(t, rival, ref, 59, 9, 49, 10, []int64{49, 10})
 }
 
 func TestAppendReadsPrefixInsideTransactionWithTag(t *testing.T) {

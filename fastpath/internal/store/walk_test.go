@@ -48,8 +48,9 @@ import (
 //     names each authorization; Drain is the drain log in commit order. An
 //     owner record's winner has record ID o<seq>, a drain row d<index>.
 //   - Raise is the owner's shortfall write; MarkDraining the owner's or the
-//     auditor's draining write; FrontDoorAppend an append whose charge is
-//     its estimate, so it raises nothing.
+//     auditor's draining write; FrontDoorAppend an append that raises
+//     nothing: an authorization's first has its estimate for its charge, and
+//     a later one is past its estimate, which the store must not raise for.
 
 // walkConfig is the shadow's bounds for the walks: every bound the State
 // holds, beyond the configurations TLC checks.

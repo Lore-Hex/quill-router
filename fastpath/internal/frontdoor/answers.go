@@ -41,8 +41,8 @@ const (
 	// outcome, today's intent_durable (§4.5).
 	Recorded Status = "recorded"
 	// Settled: the authorization's disposition answers (§4.5), as today's
-	// already_settled does, when a closed lease refuses the append or a
-	// prior drain-log row already has a decided disposition.
+	// already_settled does, when a closed lease refuses the append, or when
+	// the authorization had a drain-log row already and its record is written.
 	Settled Status = "settled"
 	// PastCutoff is an owner's answer to a terminal it may never publish:
 	// past its cutoff, or for a lease it does not hold. The front door
