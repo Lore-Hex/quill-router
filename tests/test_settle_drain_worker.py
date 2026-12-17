@@ -82,6 +82,17 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
         assert routes.count(directory) == int(published)
         if published:
             routes.remove(directory)
+    # /trust/providers (+ slash alias and JSON) is a public page only.
+    for path, methods, handler in (
+        ("/trust/providers", ["GET", "HEAD"], "trust_providers_page"),
+        ("/trust/providers/", ["GET", "HEAD"], "trust_providers_page"),
+        ("/trust/providers.json", ["GET"], "trust_providers_json"),
+    ):
+        page = [path, methods, f"register_public_routes.<locals>.{handler}"]
+        published = evidence_surface in {"combined", "public", "observer"}
+        assert routes.count(page) == int(published)
+        if published:
+            routes.remove(page)
     # Pin these two public-document redirects to the observer only; all
     # remaining routes must still match the complete frozen inventory.
     for path in ("/openapi.json", "/bedrock-group-buy"):
