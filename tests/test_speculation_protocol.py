@@ -4,10 +4,10 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
+import tracemalloc
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from time import perf_counter
 from typing import Any
 
 import pytest
@@ -166,30 +166,44 @@ def test_numeric_limits_are_interpreter_independent() -> None:
 
 
 @contextmanager
-def equality_work_budget(limit: int = 100_000) -> Iterator[None]:
-    """Bound comparison work deterministically, including under cycle/DAG mutants."""
+def equality_work_budget(limit: int = 100_000, allocated: int | None = None) -> Iterator[None]:
+    """Bound each comparison's work by what it does, not by how long it takes:
+    the lines it runs, its own and those of what it calls, and the bytes these
+    allocate, which tell of a copy that one line makes."""
     previous = sys.gettrace()
-    lines = 0
-    deadline = perf_counter() + 5
     code = protocol._equal.__code__
+    depth = lines = taken = had = 0
 
     def trace(frame: Any, event: str, arg: Any) -> Any:
-        nonlocal lines
-        if frame.f_code is code:
-            if event == "call":
-                lines = 0
-            elif event == "line":
-                lines += 1
-                assert perf_counter() < deadline, "comparison exceeded five seconds"
-                assert lines <= limit, "comparison exceeded its linear work budget"
-            return trace
-        return None
+        nonlocal depth, lines, taken, had
+        if not depth:
+            if frame.f_code is not code or event != "call":
+                return None
+            lines = taken = 0
+        elif allocated is not None:
+            taken += tracemalloc.get_traced_memory()[1] - had
+            assert taken <= allocated, "comparison allocated more than its linear budget"
+        if event == "call":
+            depth += 1
+        elif event == "return":
+            depth -= 1
+        elif event == "line":
+            lines += 1
+            assert lines <= limit, "comparison exceeded its linear work budget"
+        if allocated is not None:
+            tracemalloc.reset_peak()
+            had = tracemalloc.get_traced_memory()[0]
+        return trace
 
+    if allocated is not None:
+        tracemalloc.start()
     sys.settrace(trace)
     try:
         yield
     finally:
         sys.settrace(previous)
+        if allocated is not None:
+            tracemalloc.stop()
 
 
 def test_acceptance_depth_5000() -> None:
@@ -265,8 +279,8 @@ def test_equality_rings() -> None:
 
     for right_size in (801, 800):
         left, right = ring(800), ring(right_size)
-        # A missing identity guard fails within bounded work AND wall time,
-        # including when the mutation harness calls this test without pytest.
+        # A missing identity guard fails within bounded work, including when
+        # the mutation harness calls this test without pytest.
         with equality_work_budget(30_000):
             assert protocol._equal(left, right) is False
 
@@ -295,9 +309,10 @@ def test_equality_wide_million_nodes() -> None:
     # One million distinct containers per input, including the root.
     left = [[] for _ in range(999_999)]
     right = [[] for _ in range(999_999)]
-    started = perf_counter()
+    # First a width whose work can be counted: more than linear ends there.
+    with equality_work_budget(50_000, allocated=4_000_000):
+        assert protocol._equal(left[:3_000], right[:3_000]) is True
     assert protocol._equal(left, right) is True
-    assert perf_counter() - started < 30
 
 
 def test_equality_depth_100000() -> None:
@@ -305,9 +320,31 @@ def test_equality_depth_100000() -> None:
     right: Any = 0
     for _ in range(100_000):
         left, right = [left], [right]
-    started = perf_counter()
-    assert protocol._equal(left, right) is True
-    assert perf_counter() - started < 10
+    compared = 0
+
+    def count() -> None:
+        nonlocal compared
+        compared += 1
+        assert compared <= 1_000_000, "comparison exceeded its linear work budget"
+
+    class Identity(int):
+        """Counts its uses: a set needs a few for each node, a list one for
+        each node before it."""
+
+        def __hash__(self) -> int:
+            count()
+            return int.__hash__(self)
+
+        def __eq__(self, other: object) -> bool:
+            count()
+            return int.__eq__(self, other)
+
+    vars(protocol)["id"] = lambda value: Identity(id(value))
+    try:
+        assert protocol._equal(left, right) is True
+    finally:
+        del vars(protocol)["id"]
+    assert compared >= 200_000, "each side's containers are looked up by identity"
 
 
 def test_equality_member_order_and_scalar_types() -> None:

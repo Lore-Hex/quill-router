@@ -2,8 +2,10 @@
 
 The unit tests drive a FailoverChannel over fake channels with a fake clock
 and run each probe round inline. The local-server tests use real gRPC on
-127.0.0.1: a server that stops answering on one chosen connection while the
+127.0.0.1: a server that answers no call on one chosen connection while the
 connection stays open, which is the shape of the November 10 and 12 stalls.
+Its calls there end as a deadline ends them, DEADLINE_EXCEEDED, but at once:
+no test waits for real time to pass, and none has a deadline it could miss.
 The SDK tests build a real google-cloud-spanner client offline: its lanes are
 fakes that answer like Spanner, or real channels that are never asked to
 connect. Nothing in this file leaves the machine.
@@ -14,8 +16,8 @@ from __future__ import annotations
 import functools
 import gc
 import logging
+import queue
 import threading
-import time
 from collections.abc import Callable, Iterator
 from concurrent import futures
 from types import SimpleNamespace
@@ -44,6 +46,8 @@ PROBE = ChannelProbe(method="/probe", request=b"probe")
 OK = grpc.StatusCode.OK
 DEADLINE = grpc.StatusCode.DEADLINE_EXCEEDED
 NOT_FOUND = grpc.StatusCode.NOT_FOUND
+# Seconds of real time that no passing test comes near.
+GUARD = 120.0
 
 
 class _Call(grpc.RpcError, grpc.Call, grpc.Future):
@@ -750,7 +754,7 @@ def test_install_never_raises(caplog: Any) -> None:
 
 
 class _Server(grpc.GenericRpcHandler):
-    """Answers until told to hold every stream on some connections, open and silent."""
+    """Answers until told to answer no call on some connections, which stay open."""
 
     def __init__(self) -> None:
         self.peers: list[str] = []
@@ -765,34 +769,45 @@ class _Server(grpc.GenericRpcHandler):
     def service(self, details: Any) -> Any:
         if details.method == "/test/Stream":
             return grpc.unary_stream_rpc_method_handler(self._stream)
+        if details.method == "/test/HalfStream":
+            return grpc.unary_stream_rpc_method_handler(self._half_stream)
         if details.method == "/test/Probe":
             return grpc.unary_unary_rpc_method_handler(self._probe)
         return grpc.unary_unary_rpc_method_handler(self._call)
 
-    def _hold(self, context: Any) -> None:
+    def _arrive(self, context: Any) -> None:
         peer = context.peer()
-        self.peers.append(peer)
-        if self.stuck_everywhere or peer in self.stuck:
-            # Past the caller's deadline: it gives up before this answers.
-            self.release.wait(min((context.time_remaining() or 10.0) + 1.0, 10.0))
+        if peer:
+            self.peers.append(peer)
+        # A call that its own deadline ended on the way here has no peer.
+        if not peer or self.stuck_everywhere or peer in self.stuck:
+            # What the caller sees once its deadline has passed.
+            context.abort(DEADLINE, "held past the deadline")
 
     def _call(self, request: bytes, context: Any) -> bytes:
-        self._hold(context)
+        self._arrive(context)
         return request
 
     def _stream(self, request: bytes, context: Any) -> Iterator[bytes]:
-        self._hold(context)
+        self._arrive(context)
         yield request
         yield request
 
+    def _half_stream(self, request: bytes, context: Any) -> Iterator[bytes]:
+        """One message, then nothing until the test lets the deadline come."""
+        self._arrive(context)
+        yield request
+        assert self.release.wait(GUARD)
+        context.abort(DEADLINE, "held past the deadline")
+
     def _probe(self, request: bytes, context: Any) -> bytes:
-        self._hold(context)
+        self._arrive(context)
         context.abort(grpc.StatusCode.NOT_FOUND, "no such session")
         return b""
 
     def stop(self) -> None:
         self.release.set()
-        self._server.stop(0)
+        assert self._server.stop(0).wait(GUARD)
 
 
 @pytest.fixture
@@ -802,62 +817,86 @@ def server() -> Iterator[_Server]:
     running.stop()
 
 
-def _local(server: _Server, options: list[Any]) -> FailoverChannel:
-    create = functools.partial(grpc.insecure_channel, server.target, options=options)
-    return FailoverChannel(create, ChannelProbe(method="/test/Probe", request=b"", timeout=0.5))
+class _Local(FailoverChannel):
+    """Over real channels, on a clock that stands still, so that a slow machine
+    never looks like a stall. Keeps the status of every call that has ended."""
+
+    def __init__(self, server: _Server, options: list[Any]) -> None:
+        self.ended: queue.Queue[Any] = queue.Queue()
+        super().__init__(
+            functools.partial(grpc.insecure_channel, server.target, options=options),
+            ChannelProbe(method="/test/Probe", request=b"", timeout=GUARD),
+            clock=lambda: 1000.53125,
+            schedule=lambda _delay, _target: None,
+        )
+
+    def _end(self, lane: Any, token: int, status: Any) -> None:
+        super()._end(lane, token, status)
+        self.ended.put(status)
 
 
-def _wait_for(predicate: Callable[[], bool]) -> None:
-    deadline = time.monotonic() + 10
-    while not predicate():
-        if time.monotonic() > deadline:
-            raise AssertionError("timed out")
-        time.sleep(0.01)
+def _probe_rounds_end() -> None:
+    """Wait for each probe round. The call that made it due started its thread."""
+    for thread in threading.enumerate():
+        if thread.name == "spanner-channel-probe":
+            thread.join(GUARD)
+            assert not thread.is_alive()
+
+
+def _fail_three_calls(channel: FailoverChannel) -> None:
+    call = channel.unary_unary("/test/Call")
+    # One of them ends by a deadline of its own, passed before it starts.
+    for timeout in (GUARD, 0.0, GUARD):
+        with pytest.raises(grpc.RpcError) as raised:
+            call(b"during", timeout=timeout)
+        assert raised.value.code() == DEADLINE
 
 
 def _stall_first_connection(server: _Server, channel: FailoverChannel) -> str:
-    call = channel.unary_unary("/test/Call")
-    assert call(b"before", timeout=5) == b"before"
+    assert channel.unary_unary("/test/Call")(b"before", timeout=GUARD) == b"before"
     stuck = server.peers[-1]
     server.stuck.add(stuck)
-    for _ in range(3):
-        with pytest.raises(grpc.RpcError) as raised:
-            call(b"during", timeout=0.2)
-        assert raised.value.code() == DEADLINE
+    _fail_three_calls(channel)
     return stuck
 
 
 def test_real_grpc_moves_off_a_connection_that_stopped_answering(
     server: _Server, caplog: Any
 ) -> None:
-    channel = _local(server, [OWN_CONNECTION])
+    channel = _Local(server, [OWN_CONNECTION])
     try:
         with caplog.at_level(logging.INFO, logger=LOGGER):
             stuck = _stall_first_connection(server, channel)
-            _wait_for(lambda: bool(_messages(caplog)))
+            _probe_rounds_end()
 
-        assert _messages(caplog)[0].startswith(
-            "spanner channel failover client=primary reason=deadline_streak "
-        )
-        assert channel.unary_unary("/test/Call")(b"after", timeout=5) == b"after"
-        assert list(channel.unary_stream("/test/Stream")(b"s", timeout=5)) == [b"s", b"s"]
+        (message,) = _messages(caplog)
+        assert message.startswith("spanner channel failover client=primary reason=deadline_streak ")
+        assert [channel.ended.get(timeout=GUARD) for _ in range(4)] == [OK, DEADLINE, DEADLINE, DEADLINE]
+        assert channel.unary_unary("/test/Call")(b"after", timeout=GUARD) == b"after"
+        assert channel.ended.get(timeout=GUARD) == OK
+        assert list(channel.unary_stream("/test/Stream")(b"s", timeout=GUARD)) == [b"s", b"s"]
+        assert channel.ended.get(timeout=GUARD) == OK
         assert server.peers[-1] != stuck
         active = channel._active
         assert active.inflight == {}
         # A stream given up before its end leaves when it is cancelled...
-        abandoned = channel.unary_stream("/test/Stream")(b"s", timeout=5)
+        abandoned = channel.unary_stream("/test/Stream")(b"s", timeout=GUARD)
         assert next(abandoned) == b"s"
         assert len(active.inflight) == 1
         abandoned.cancel()
-        _wait_for(lambda: active.inflight == {})
+        assert channel.ended.get(timeout=GUARD) == grpc.StatusCode.CANCELLED
+        assert active.inflight == {}
         assert active.deadline_streak == 0
         # ...or, dropped without a cancel, when its deadline comes.
-        dropped = channel.unary_stream("/test/Stream")(b"s", timeout=0.5)
+        dropped = channel.unary_stream("/test/HalfStream")(b"s", timeout=GUARD)
         assert next(dropped) == b"s"
         assert len(active.inflight) == 1
         del dropped
         gc.collect()
-        _wait_for(lambda: active.inflight == {})
+        server.release.set()
+        assert channel.ended.get(timeout=GUARD) == DEADLINE
+        assert active.inflight == {}
+        assert channel.ended.empty()
     finally:
         channel.close()
 
@@ -866,13 +905,14 @@ def test_real_grpc_without_own_connections_the_standby_shares_the_stuck_one(
     server: _Server, caplog: Any
 ) -> None:
     """Positive control: gRPC's shared connection pool defeats a plain second channel."""
-    channel = _local(server, [])
+    channel = _Local(server, [])
     try:
         with caplog.at_level(logging.INFO, logger=LOGGER):
             _stall_first_connection(server, channel)
-            _wait_for(lambda: bool(_messages(caplog)))
+            _probe_rounds_end()
 
-        assert _messages(caplog)[0].startswith(
+        (message,) = _messages(caplog)
+        assert message.startswith(
             "spanner channel probe kept client=primary reason=deadline_streak "
             "standby=silent active=silent "
         )
@@ -882,23 +922,22 @@ def test_real_grpc_without_own_connections_the_standby_shares_the_stuck_one(
 
 
 def test_real_grpc_server_wide_silence_keeps_the_connection(server: _Server, caplog: Any) -> None:
-    channel = _local(server, [OWN_CONNECTION])
+    channel = _Local(server, [OWN_CONNECTION])
     try:
         call = channel.unary_unary("/test/Call")
-        assert call(b"before", timeout=5) == b"before"
+        assert call(b"before", timeout=GUARD) == b"before"
         server.stuck_everywhere = True
         with caplog.at_level(logging.INFO, logger=LOGGER):
-            for _ in range(3):
-                with pytest.raises(grpc.RpcError):
-                    call(b"during", timeout=0.2)
-            _wait_for(lambda: bool(_messages(caplog)))
+            _fail_three_calls(channel)
+            _probe_rounds_end()
 
-        assert _messages(caplog)[0].startswith(
+        (message,) = _messages(caplog)
+        assert message.startswith(
             "spanner channel probe kept client=primary reason=deadline_streak "
             "standby=silent active=silent "
         )
         server.stuck_everywhere = False
-        assert call(b"after", timeout=5) == b"after"
+        assert call(b"after", timeout=GUARD) == b"after"
         assert len(set(server.peers)) == 2  # the standby dialed, and carried nothing else
     finally:
         channel.close()
@@ -984,13 +1023,40 @@ def _metadata_server_credentials() -> Any:
     return compute_engine.Credentials(universe_domain="googleapis.com")
 
 
-def _wait_for_message(caplog: Any, prefix: str) -> str:
-    _wait_for(lambda: any(m.startswith(prefix) for m in _messages(caplog)))
-    return next(m for m in _messages(caplog) if m.startswith(prefix))
+@pytest.fixture
+def sdk_clock(monkeypatch: Any) -> SimpleNamespace:
+    """The clock of the failover channel, of the store's RPC deadlines and of
+    the SDK's own timeouts and retries: only a retry's pause moves it."""
+    import datetime as dt
+
+    from google.api_core import datetime_helpers
+    from google.api_core.retry import retry_base, retry_unary
+
+    from trusted_router import storage_gcp_io
+
+    clock = SimpleNamespace(now=1000.53125, pauses=[])
+
+    def sleep(seconds: float) -> None:
+        clock.pauses.append(seconds)
+        clock.now += seconds
+
+    class DateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> dt.datetime:
+            return dt.datetime.fromtimestamp(clock.now, tz)
+
+    module = SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep)
+    for reader in (storage_gcp_io, retry_base, retry_unary):
+        monkeypatch.setattr(reader, "time", module)
+    monkeypatch.setattr(
+        datetime_helpers, "datetime", SimpleNamespace(datetime=DateTime, timezone=dt.timezone)
+    )
+    monkeypatch.setitem(FailoverChannel.__init__.__kwdefaults__, "clock", module.monotonic)
+    return clock
 
 
 def test_real_sdk_client_runs_on_the_failover_channel(
-    sdk_lanes: list[_SpannerLane], caplog: Any
+    sdk_lanes: list[_SpannerLane], sdk_clock: SimpleNamespace, caplog: Any
 ) -> None:
     """The store's construction order, on the real SDK, with fake lanes under it.
 
@@ -1039,20 +1105,26 @@ def test_real_sdk_client_runs_on_the_failover_channel(
             with pytest.raises(exceptions.DeadlineExceeded) as raised:
                 api.execute_sql(request=request)
             assert getattr(raised.value, "tr_spanner_rpc_method", None) == "execute_sql"
-        _wait_for_message(caplog, "spanner channel failover client=primary")
+        _probe_rounds_end()
+        assert any(
+            message.startswith("spanner channel failover client=primary ")
+            for message in _messages(caplog)
+        )
 
     # The same stubs and the same pooled session, on the other connection.
     assert session.exists()
     (get_session, _timeout) = sdk_lanes[1].requests("GetSession")[-1]
     assert get_session.name == session.name
     sdk_lanes[1].unavailable_once.add("ExecuteSql")
-    with spanner_rpc_deadline(time.monotonic() + 5.0):
+    with spanner_rpc_deadline(sdk_clock.now + 5.0):
         api.execute_sql(request=request)
     attempts = sdk_lanes[1].requests("ExecuteSql")
     assert [sent.session for sent, _timeout in attempts] == [session.name] * 2
-    assert all(0 < timeout <= 5.0 for _sent, timeout in attempts)
+    (pause,) = sdk_clock.pauses
+    assert pause > 0
+    assert [timeout for _sent, timeout in attempts] == [5.0, pytest.approx(5.0 - pause)]
     api.execute_sql(request=request)
-    assert 5.0 < sdk_lanes[1].requests("ExecuteSql")[-1][1] <= TXN_BUDGET_SECONDS
+    assert sdk_lanes[1].requests("ExecuteSql")[-1][1] == TXN_BUDGET_SECONDS
     assert sdk_lanes[0].subscribed == [] and len(sdk_lanes[1].subscribed) == 1
     assert len(sdk_lanes) == 3
     pool.put(session)

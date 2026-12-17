@@ -13,6 +13,7 @@ import json
 import os
 import re
 import sys
+import time
 from collections import OrderedDict
 from contextlib import nullcontext
 from pathlib import Path
@@ -22,6 +23,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests import settle_release_lock_trace
+from tests.fakes import frozen_package
 from tests.fakes.frozen_package import (
     ALIAS,
     FROZEN_BUILTINS,
@@ -51,6 +53,17 @@ from trusted_router import (
     storage_gcp_settle_outbox,
 )
 from trusted_router.services import settle_outbox_drain
+
+GUARD = 120.0  # Seconds after which a wait is hung; no passing test comes near.
+
+
+def wait_until_gone(done, ident):
+    """Wait for a raw worker's last statement, then for its thread to be gone."""
+    assert done.wait(GUARD), 'raw worker did not finish'
+    deadline = time.monotonic() + GUARD
+    while ident in sys._current_frames():
+        assert time.monotonic() < deadline, 'raw worker did not exit'
+        time.sleep(.001)
 
 
 def guard_unavailable():
@@ -759,7 +772,6 @@ def test_guard_raw_thread_finishes_before_exit(api):
     import _thread
     import sys
     import threading
-    import time
 
     namespace, name = api.split('.')
     owner = _thread if namespace == '_thread' else threading
@@ -781,14 +793,10 @@ def test_guard_raw_thread_finishes_before_exit(api):
         with execution_guard():
             if name == 'start_new_thread':
                 ident = getattr(owner, name)(worker, ())
-                assert done.wait(10)
-                deadline = time.monotonic() + 10
-                while ident in sys._current_frames():
-                    assert time.monotonic() < deadline, 'raw worker did not exit'
-                    time.sleep(.001)
+                wait_until_gone(done, ident)
             else:
                 handle = getattr(owner, name)(worker)
-                handle.join(10)
+                handle.join(GUARD)
                 assert handle.is_done()
             assert values == [False]
     assert getattr(owner, name) is original
@@ -797,16 +805,20 @@ def test_guard_raw_thread_finishes_before_exit(api):
 
 
 @pytest.mark.parametrize('live_at_shutdown', [False, True])
-def test_guard_joins_raw_worker_with_profiler_active(live_at_shutdown):
+def test_guard_joins_raw_worker_with_profiler_active(monkeypatch, live_at_shutdown):
     if guard_unavailable():
         return
     import _thread
     import threading
-    import time
 
-    done = threading.Event()
+    joining, done = threading.Event(), threading.Event()
+    def sleep(seconds):
+        joining.set()  # The guarded body has returned, and the guard waits.
+        time.sleep(seconds)
+    monkeypatch.setattr(frozen_package, 'time', SimpleNamespace(monotonic=time.monotonic, sleep=sleep))
     def worker():
-        time.sleep(.1)  # Still running when the guarded body returns.
+        if not joining.wait(GUARD):
+            return
         if live_at_shutdown:
             importlib.import_module('trusted_router.storage_errors').is_transient_store_error(ValueError())
         done.set()
@@ -840,18 +852,22 @@ def test_guard_profiles_raw_exception_cleanup(monkeypatch, live_callback):
     assert done.is_set()
 
 
-def test_guard_rejects_unfinished_raw_worker():
+def test_guard_rejects_unfinished_raw_worker(monkeypatch):
     if guard_unavailable():
         return
     import _thread
-    import sys
     import threading
-    import time
 
+    now = [1000.375]
+    def sleep(seconds):
+        assert 0 < seconds < 1
+        assert now[0] < 1000.375 + frozen_package.JOIN_SECONDS, 'the guard waits past its limit'
+        now[0] += frozen_package.JOIN_SECONDS / 8
+    monkeypatch.setattr(frozen_package, 'time', SimpleNamespace(monotonic=lambda: now[0], sleep=sleep))
     release = threading.Event()
     done = threading.Event()
     def worker():
-        release.wait(15)
+        release.wait()
         done.set()
     original = _thread.start_new_thread
     try:
@@ -860,11 +876,8 @@ def test_guard_rejects_unfinished_raw_worker():
                 ident = _thread.start_new_thread(worker, ())
     finally:
         release.set()
-        assert done.wait(10)
-        deadline = time.monotonic() + 10
-        while ident in sys._current_frames():
-            assert time.monotonic() < deadline
-            time.sleep(.001)
+        wait_until_gone(done, ident)
+    assert now == [1000.375 + frozen_package.JOIN_SECONDS]
     assert _thread.start_new_thread is original
 
 
@@ -964,7 +977,6 @@ def test_guard_new_starter_paths_are_profiled(monkeypatch, api, use_partial, liv
     import functools
     import sys
     import threading
-    import time
 
     if api == 'joinable' and not hasattr(_thread, 'start_joinable_thread'):
         # No joinable worker can be created through an absent native API.
@@ -998,23 +1010,19 @@ def test_guard_new_starter_paths_are_profiled(monkeypatch, api, use_partial, liv
                     if use_partial:
                         starter = functools.partial(starter)
                     ident = starter(frozen.review_worker, args)
-                    assert done.wait(10)
-                    deadline = time.monotonic() + 10
-                    while ident in sys._current_frames():
-                        assert time.monotonic() < deadline
-                        time.sleep(.001)
+                    wait_until_gone(done, ident)
                 elif api == 'joinable':
                     starter = _thread.start_joinable_thread
                     if use_partial:
                         starter = functools.partial(starter)
                     handle = starter(functools.partial(frozen.review_worker, *args))
-                    handle.join(10)
+                    handle.join(GUARD)
                     assert handle.is_done()
                 else:
                     thread = threading.Thread(target=frozen.review_worker, args=args)
                     starter = functools.partial(thread.start) if use_partial else thread.start
                     starter()
-                    thread.join(10)
+                    thread.join(GUARD)
                     assert not thread.is_alive()
             finally:
                 del frozen.review_live_callback
@@ -2379,7 +2387,7 @@ def test_guard_running_exec_locals_cache():
         assert 'result' not in localns
         assert held.cache_info().hits == 0
     """)
-    result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, timeout=60)  # noqa: S603
+    result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, timeout=300)  # noqa: S603
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -2411,7 +2419,7 @@ def test_reference_running_exec_has_only_plain_locals():
     _thread.start_new_thread(exec, ('inspect(sys._getframe())',
         {'__name__': 'detached_running_exec', '__builtins__': {}, 'sys': sys, 'inspect': inspect},
         {'held': marker}))
-    assert done.wait(10)
+    assert done.wait(GUARD)
     assert not errors, errors
     if sys.version_info >= (3, 13):
         assert any(value is marker for value in found)
