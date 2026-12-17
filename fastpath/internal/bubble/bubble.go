@@ -45,7 +45,7 @@ var threads struct {
 // timers, and two threads that each see a timer due at the same moment, at a
 // select as much as at time.AfterFunc, crash the process. Go 1.27 has a context
 // for each thread ("runtime: avoid concurrent use of synctest timer race
-// context"): with it this can go.
+// context"): with it this is left out, and can go.
 func oneThread() (end func()) {
 	threads.Lock()
 	defer threads.Unlock()

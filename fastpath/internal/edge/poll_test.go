@@ -9,6 +9,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 )
 
 // The shared fetcher (poll.go) carries the live routing snapshot's poll
@@ -128,7 +130,7 @@ func TestTheSnapshotPollBacksOffAndCountsFailures(t *testing.T) {
 // TestACancelledPollIsNotAFailure: a poll cut short because the edge is
 // stopping is neither counted nor logged as a failure, for either poller.
 func TestACancelledPollIsNotAFailure(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		h := newPipeSnapshotEdge(t, false, nil)
 		release := make(chan struct{})
 		defer close(release)
@@ -167,7 +169,7 @@ func TestACancelledPollIsNotAFailure(t *testing.T) {
 // TestTheSnapshotPollTimesOut: the snapshot's configured timeout ends a
 // poll Python does not answer.
 func TestTheSnapshotPollTimesOut(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		h := newPipeSnapshotEdge(t, false, func(c *Config) { c.Snapshot.Timeout = 100 * time.Millisecond })
 		release := make(chan struct{})
 		defer close(release)
@@ -190,7 +192,7 @@ func TestTheSnapshotPollTimesOut(t *testing.T) {
 // TestTheLoopWakesAtNotAfter: with the next poll far off, the loop still
 // wakes at the held copy's not_after to drop it.
 func TestTheLoopWakesAtNotAfter(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		f := &fetcher{clock: time.Now}
 		var expires atomic.Int64
 		var dropped atomic.Bool
@@ -214,7 +216,7 @@ func TestTheLoopWakesAtNotAfter(t *testing.T) {
 		if expires.Load() != 1 {
 			t.Fatalf("initial expires = %d, want 1", expires.Load())
 		}
-		time.Sleep(time.Second - time.Nanosecond)
+		time.Sleep(time.Until(time.Unix(notAfter, 0)) - time.Nanosecond)
 		synctest.Wait()
 		if expires.Load() != 1 {
 			t.Fatalf("woke before not_after: expires = %d", expires.Load())

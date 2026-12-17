@@ -492,6 +492,51 @@ func TestLookupWithinWaitsForBothReads(t *testing.T) {
 	}
 }
 
+// TestTheWaitIsOneForBothReads: a key's read answered 20 ms into a wait of
+// 30 ms leaves the credit read, at once beside it or begun after it, the 10 ms
+// left; and so the other way round.
+func TestTheWaitIsOneForBothReads(t *testing.T) {
+	const wait, first = 30 * time.Millisecond, 20 * time.Millisecond
+	for _, c := range []struct {
+		name          string
+		answers, hold string
+		stale         bool
+	}{
+		{"a stale key, then its credit", "key lh", "credit ws", true},
+		{"a stale credit, then its key", "credit ws", "key lh", true},
+		{"a key never seen, then its credit", "key lh", "credit ws", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				r, clock := newFakeReader(), start()
+				r.keys["lh"] = keyContext("lh", "ws", "")
+				r.credits["ws"] = funded
+				cache := newTestCache(t, r, clock, func(cfg *CacheConfig) { cfg.ReadTimeout = 0 })
+				state := Cold
+				if c.stale {
+					state = Stale
+					cache.LookupWithin("lh", clock.Now(), wait)
+					clock.advance(DefaultMaxAge + time.Second)
+				}
+				answers, hold := make(chan struct{}), make(chan struct{})
+				r.set(func(r *fakeReader) { r.gates = map[string]chan struct{}{c.answers: answers, c.hold: hold} })
+				time.AfterFunc(first, func() { close(answers) })
+				began := time.Now()
+				read := cache.LookupWithin("lh", clock.Now(), wait)
+				if took := time.Since(began); read.Key != state || read.Usable() || read.Wait != WaitTimedOut ||
+					read.Waited != wait || took != wait {
+					t.Fatalf("after %v: %+v", took, read)
+				}
+				close(hold)
+				cache.settle()
+				if got := cache.Lookup("lh", clock.Now()); !got.Usable() {
+					t.Fatalf("filled behind the wait: %+v", got)
+				}
+			})
+		})
+	}
+}
+
 // TestTheMissIsNamed: each way a key's entry is cold or stale at a lookup
 // has its name (Read.KeyMiss), so the decide line can count the requests
 // passed as cache.key by cause.

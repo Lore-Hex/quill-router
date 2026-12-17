@@ -12,9 +12,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwstate"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
@@ -250,32 +250,34 @@ func TestHostedDecideCohortGates(t *testing.T) {
 func TestHostedDecideAnswerAndDormancy(t *testing.T) {
 	f := hostedGoldens(t)
 	c := hostedCase(t, f, "answer:hosted:C:eligible")
-	for _, enabled := range []bool{false, true} {
-		v := c
-		if !enabled {
-			v = withHostedMember(t, f, c, nil)
+	bubble.Test(t, func(t *testing.T) {
+		for _, enabled := range []bool{false, true} {
+			v := c
+			if !enabled {
+				v = withHostedMember(t, f, c, nil)
+			}
+			transport := ticketTransport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path != ticketPath {
+					return ticketResponse(418, `{"python":true}`), nil
+				}
+				var request ticketRequest
+				if json.NewDecoder(r.Body).Decode(&request) != nil || request.RouteType != "decide" || request.Streamed {
+					t.Error("ticket request differs")
+				}
+				return ticketResponse(200, ticketAnswerOf(t, c.Expect.Response)), nil
+			})
+			h := ticketEdge(t, f, v, transport)
+			rec := h.send(t, v)
+			if enabled {
+				if rec.Code != 200 || withGoldenTiming(rec.Body.Bytes()) != c.Expect.Response || len(h.rows.inserted()) != 1 {
+					t.Fatal("hosted answer or rows differ")
+				}
+				rowsAreGoldens(t, c, h.rows.inserted()[0])
+			} else if rec.Code != 418 || len(h.rows.inserted()) != 0 || h.edge.DecideCounts().Passed[PassHostedDecideOff] != 1 {
+				t.Fatal("dormant request touched rows or wrong pass counter")
+			}
 		}
-		transport := ticketTransport(func(r *http.Request) (*http.Response, error) {
-			if r.URL.Path != ticketPath {
-				return ticketResponse(418, `{"python":true}`), nil
-			}
-			var request ticketRequest
-			if json.NewDecoder(r.Body).Decode(&request) != nil || request.RouteType != "decide" || request.Streamed {
-				t.Error("ticket request differs")
-			}
-			return ticketResponse(200, ticketAnswerOf(t, c.Expect.Response)), nil
-		})
-		h := ticketEdge(t, f, v, transport)
-		rec := h.send(t, v)
-		if enabled {
-			if rec.Code != 200 || withGoldenTiming(rec.Body.Bytes()) != c.Expect.Response || len(h.rows.inserted()) != 1 {
-				t.Fatal("hosted answer or rows differ")
-			}
-			rowsAreGoldens(t, c, h.rows.inserted()[0])
-		} else if rec.Code != 418 || len(h.rows.inserted()) != 0 || h.edge.DecideCounts().Passed[PassHostedDecideOff] != 1 {
-			t.Fatal("dormant request touched rows or wrong pass counter")
-		}
-	}
+	})
 }
 
 func withHostedMember(t *testing.T, f authorizeFile, c authorizeCase, member *bool) authorizeCase {
@@ -308,7 +310,7 @@ func TestHostedDecideTicketFailureAndTimeout(t *testing.T) {
 	want := string(fallback.Render(c.Expect.timing(), false))
 	for _, mode := range []string{"refused", "failure", "timeout"} {
 		t.Run(mode, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
 				h := ticketEdge(t, f, c, ticketTransport(func(r *http.Request) (*http.Response, error) {
 					switch mode {
 					case "refused":
@@ -407,58 +409,62 @@ func TestDecideTicketRequestNeverStreams(t *testing.T) {
 func TestHostedDecideReplayPassesAndRefunds(t *testing.T) {
 	f := hostedGoldens(t)
 	c := hostedCase(t, f, "pass:hosted:replay")
-	h := ticketEdge(t, f, c, ticketTransport(func(*http.Request) (*http.Response, error) {
-		return ticketResponse(418, `{"python":true}`), nil
-	}))
-	outcome, code := insertOf(t, c)
-	h.rows.insert, h.rows.code = func(context.Context) store.InsertOutcome { return outcome }, code
-	rec := h.send(t, c)
-	asked, refunds, _ := h.admitter.seen()
-	if rec.Code != http.StatusTeapot || h.edge.DecideCounts().Passed[PassInsertScopeTaken] != 1 || len(asked) != 1 || len(refunds) != 1 {
-		t.Fatal("replay did not refund and pass")
-	}
+	bubble.Test(t, func(t *testing.T) {
+		h := ticketEdge(t, f, c, ticketTransport(func(*http.Request) (*http.Response, error) {
+			return ticketResponse(418, `{"python":true}`), nil
+		}))
+		outcome, code := insertOf(t, c)
+		h.rows.insert, h.rows.code = func(context.Context) store.InsertOutcome { return outcome }, code
+		rec := h.send(t, c)
+		asked, refunds, _ := h.admitter.seen()
+		if rec.Code != http.StatusTeapot || h.edge.DecideCounts().Passed[PassInsertScopeTaken] != 1 || len(asked) != 1 || len(refunds) != 1 {
+			t.Fatal("replay did not refund and pass")
+		}
+	})
 }
 
 func TestHostedDecideInFlightLimit(t *testing.T) {
 	f := hostedGoldens(t)
 	c := hostedCase(t, f, "answer:hosted:none")
-	h := ticketEdge(t, f, c, ticketTransport(func(*http.Request) (*http.Response, error) {
-		return ticketResponse(418, `{"python":true}`), nil
-	}))
-	h.policy.GatewayAuthorizeMaxInFlightPerKey = 1
-	release, entered := make(chan struct{}), make(chan struct{})
-	defer close(release)
-	h.rows.insert = func(context.Context) store.InsertOutcome {
-		close(entered)
-		select {
-		case <-release:
-		case <-time.After(time.Minute):
-			t.Error("insert was not released")
+	bubble.Test(t, func(t *testing.T) {
+		h := ticketEdge(t, f, c, ticketTransport(func(*http.Request) (*http.Response, error) {
+			return ticketResponse(418, `{"python":true}`), nil
+		}))
+		h.policy.GatewayAuthorizeMaxInFlightPerKey = 1
+		release, entered := make(chan struct{}), make(chan struct{})
+		defer close(release)
+		h.rows.insert = func(context.Context) store.InsertOutcome {
+			close(entered)
+			select {
+			case <-release:
+			case <-time.After(time.Minute):
+				t.Error("insert was not released")
+			}
+			return store.Inserted
 		}
-		return store.Inserted
-	}
-	done := make(chan int, 1)
-	go func() { done <- h.send(t, c).Code }()
-	select {
-	case <-entered:
-	case <-time.After(time.Minute):
-		t.Fatal("hosted request never reached insert")
-	}
-	second := h.send(t, c)
-	select {
-	case release <- struct{}{}:
-	case <-time.After(time.Minute):
-		t.Fatal("insert did not accept release")
-	}
-	var first int
-	select {
-	case first = <-done:
-	case <-time.After(time.Minute):
-		t.Fatal("first hosted request did not finish")
-	}
-	if first != http.StatusOK || second.Code != http.StatusTeapot || h.edge.DecideCounts().Passed[PassInFlightKey] != 1 {
-		t.Fatal("hosted in-flight rule differs")
-	}
+		done := make(chan int, 1)
+		go func() { done <- h.send(t, c).Code }()
+		select {
+		case <-entered:
+		case <-time.After(time.Minute):
+			t.Fatal("hosted request never reached insert")
+		}
+		second := h.send(t, c)
+		select {
+		case release <- struct{}{}:
+		case <-time.After(time.Minute):
+			t.Fatal("insert did not accept release")
+		}
+		var first int
+		select {
+		case first = <-done:
+		case <-time.After(time.Minute):
+			t.Fatal("first hosted request did not finish")
+		}
+		if first != http.StatusOK || second.Code != http.StatusTeapot || h.edge.DecideCounts().Passed[PassInFlightKey] != 1 {
+			t.Fatal("hosted in-flight rule differs")
+		}
+	})
 }
 
 func TestHostedDecideOtherShapesKeepTheirCounters(t *testing.T) {

@@ -22,6 +22,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 )
 
 // with is the lines that begin with prefix (logLines is shadow_full_test.go's).
@@ -358,7 +360,7 @@ func total(m map[string]int64) int64 {
 }
 
 func TestTheFirstPassDialsAndTheNextTakesItIdle(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		h, logs := newTimedHarness(t, timedOpts{})
 		h.edge.passes.slow = -1 // every pass gets its line, even at 0 ms of fake time
 		h.authorize(t)
@@ -383,7 +385,7 @@ func TestTheFirstPassDialsAndTheNextTakesItIdle(t *testing.T) {
 }
 
 func TestEachLinesPhasesAddUpToItsTotal(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		h, logs := newTimedHarness(t, timedOpts{pythonDelay: 30 * time.Millisecond})
 		h.edge.passes.slow = 0
 		h.authorize(t)
@@ -398,7 +400,7 @@ func TestEachLinesPhasesAddUpToItsTotal(t *testing.T) {
 }
 
 func TestASlowDialIsTheConnPhase(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		h, logs := newTimedHarness(t, timedOpts{dialDelay: 600 * time.Millisecond})
 		h.edge.passes.slow = 400 * time.Millisecond
 		h.authorize(t)
@@ -425,7 +427,7 @@ func TestASlowTLSHandshakeIsTheConnPhaseAndItsTLS(t *testing.T) {
 		late time.Duration
 	}{{"on time", 0}, {"the handshake started late", 20 * time.Millisecond}} {
 		t.Run(c.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
 				h, logs := newTimedHarness(t, timedOpts{tls: true, firstReadDelay: 150 * time.Millisecond})
 				h.edge.passes.slow = 100 * time.Millisecond
 				if c.late > 0 {
@@ -450,7 +452,7 @@ func TestASlowPythonIsThePythonPhase(t *testing.T) {
 		late bool
 	}{{"on time", false}, {"the write marked late", true}} {
 		t.Run(c.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
 				h, logs := newTimedHarness(t, timedOpts{})
 				h.edge.passes.slow = 100 * time.Millisecond
 				wait, respond := fromTheWritesEnd(t, h, c.late), h.respond
@@ -479,7 +481,7 @@ func TestA1xxReachesTheCallerAndDoesNotEndThePythonPhase(t *testing.T) {
 		late bool
 	}{{"on time", false}, {"the write marked late", true}} {
 		t.Run(c.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
 				h, logs := newTimedHarness(t, timedOpts{})
 				h.edge.passes.slow = 0
 				wait := fromTheWritesEnd(t, h, c.late)
@@ -520,7 +522,7 @@ func TestA1xxReachesTheCallerAndDoesNotEndThePythonPhase(t *testing.T) {
 }
 
 func TestAPythonNotReachedIsUnreachedWithNoConnection(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		h, logs := newTimedHarness(t, timedOpts{closed: true})
 		h.edge.passes.slow = -1
 		resp := h.signed(t, "boot-1", http.MethodPost, authorizePath, authorizeBody, nil)
@@ -562,7 +564,7 @@ func TestAnAnswerThatBreaksOffOverTCPIsCountedAborted(t *testing.T) {
 }
 
 func TestAnAnswerThatBreaksOffIsCountedAborted(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		h, logs := newTimedHarness(t, timedOpts{})
 		h.edge.passes.slow = -1
 		h.respond = func(w http.ResponseWriter) {
@@ -586,7 +588,7 @@ func TestAnAnswerThatBreaksOffIsCountedAborted(t *testing.T) {
 }
 
 func TestACallerThatHangsUpMidAnswerIsCountedAborted(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		h, logs := newTimedHarness(t, timedOpts{})
 		h.edge.passes.slow = -1
 		release := make(chan struct{})
@@ -616,7 +618,7 @@ func TestAConnectionDialedForAnotherPassIsHanded(t *testing.T) {
 	// A's caller gives up while A's dial is held; B arrives, finds no idle
 	// connection, and is handed A's fresh one when it lands (the
 	// transport's late binding: Reused but not WasIdle).
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		h, logs := newTimedHarness(t, timedOpts{dialDelay: 800 * time.Millisecond})
 		h.edge.passes.slow = 0
 		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
@@ -641,7 +643,7 @@ func TestAConnectionDialedForAnotherPassIsHanded(t *testing.T) {
 }
 
 func TestTheHooksCountErrorsAndAFailedWriteKeepsItsTime(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		t0 := time.Now()
 		p := &passTrace{arrived: t0, forwarded: t0}
 		hooks := p.hooks()
@@ -673,7 +675,7 @@ func TestTheHooksCountErrorsAndAFailedWriteKeepsItsTime(t *testing.T) {
 }
 
 func TestTheBranchesThatPassBeforeTheBootCheckAreTimed(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		h, logs := newTimedHarness(t, timedOpts{})
 		h.edge.passes.slow = -1
 		// No boot header: passed unread, timed.
@@ -715,7 +717,7 @@ func TestAHookThatFiresLateRacesNothing(t *testing.T) {
 }
 
 func TestASlowLogHoldsNoPass(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		release := make(chan struct{})
 		logs := &logLines{}
 		blocked := func(format string, args ...any) {
@@ -763,7 +765,7 @@ func TestASlowLogHoldsNoPass(t *testing.T) {
 }
 
 func TestFlushPassesWritesTheQueueThenTheLastPeriod(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		h, logs := newTimedHarness(t, timedOpts{})
 		h.edge.passes.slow = -1
 		h.authorize(t)
@@ -792,7 +794,7 @@ func TestFlushPassesWritesTheQueueThenTheLastPeriod(t *testing.T) {
 }
 
 func TestAPeriodsSlowLinesAreBoundedAndTheRestCounted(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		h, logs := newTimedHarness(t, timedOpts{})
 		h.edge.passes.slow = -1
 		h.edge.passes.lines = 2
@@ -807,7 +809,7 @@ func TestAPeriodsSlowLinesAreBoundedAndTheRestCounted(t *testing.T) {
 }
 
 func TestAPeriodsCountsAreWrittenByThePassAfterIt(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		logs := &logLines{}
 		pt := newPassTimer(logs.logf, time.Minute)
 		e := &Edge{passes: pt}
@@ -842,7 +844,7 @@ func TestAPeriodsCountsAreWrittenByThePassAfterIt(t *testing.T) {
 }
 
 func TestOnlyAnAuthorizeWithTheTokenIsTimed(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		h, logs := newTimedHarness(t, timedOpts{})
 		h.edge.passes.slow = -1
 		// Another path, signed and with the token, passes untimed.
@@ -863,7 +865,7 @@ func TestOnlyAnAuthorizeWithTheTokenIsTimed(t *testing.T) {
 }
 
 func TestTheLinesNameNoRequest(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		h, logs := newTimedHarness(t, timedOpts{})
 		h.edge.passes.every = time.Nanosecond // each pass ends the period before it
 		h.edge.passes.slow = -1
@@ -956,7 +958,7 @@ func idlePass(at time.Time) *passTrace {
 }
 
 func TestFlushPassesDrainsABacklogThenWritesTheCounts(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		release := make(chan struct{})
 		var releaseOnce sync.Once
 		unblock := func() { releaseOnce.Do(func() { close(release) }) }
@@ -1082,7 +1084,7 @@ func TestAnAnswerSlowOnItsWayBackIsTheResponsePhase(t *testing.T) {
 		lateWrote bool
 	}{{"0s", 0, false}, {"100ms", 100 * time.Millisecond, false}, {"the write marked after the headers", 0, true}} {
 		t.Run(c.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
 				h, logs := newTimedHarness(t, timedOpts{})
 				h.edge.passes.slow = 0
 				headersReceived := make(chan struct{})

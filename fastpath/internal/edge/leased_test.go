@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwstate"
@@ -412,46 +413,48 @@ func TestALeasedAnswerMeetsTheKeyWindowsGate(t *testing.T) {
 func TestALeasedAnswerIsGivenOnlyUnderTheEdgesLease(t *testing.T) {
 	f := asyncAuthorizeGoldens(t)
 	c := asyncCaseNamed(t, "answer:async.B:leased")
-	py := newFakePython(t)
-	for _, v := range []struct {
-		name   string
-		c      authorizeCase
-		status frontdoor.Status
-		pass   string
-	}{
-		{"admitted", c, frontdoor.Admitted, ""},
-		{"busy", c, frontdoor.Busy, PassOwnerBusy},
-		{"switch off", withAsyncSettle(t, f, c, func(a *routingsnapshot.AsyncSettle) { a.EdgeLeased = nil }),
-			frontdoor.Admitted, PassAsyncAdmission},
-	} {
-		h := newDecideEdge(t, f, v.c, py)
-		if v.status != frontdoor.Admitted {
-			h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
-				return frontdoor.Authorized{Status: v.status}
+	bubble.Test(t, func(t *testing.T) {
+		py := newFakePython(t)
+		for _, v := range []struct {
+			name   string
+			c      authorizeCase
+			status frontdoor.Status
+			pass   string
+		}{
+			{"admitted", c, frontdoor.Admitted, ""},
+			{"busy", c, frontdoor.Busy, PassOwnerBusy},
+			{"switch off", withAsyncSettle(t, f, c, func(a *routingsnapshot.AsyncSettle) { a.EdgeLeased = nil }),
+				frontdoor.Admitted, PassAsyncAdmission},
+		} {
+			h := newDecideEdge(t, f, v.c, py)
+			if v.status != frontdoor.Admitted {
+				h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
+					return frontdoor.Authorized{Status: v.status}
+				}
+			}
+			hits := py.hits.Load()
+			rec := h.send(t, v.c)
+			reached := py.hits.Load() - hits
+			asked, _, _ := h.admitter.seen()
+			counts := h.edge.DecideCounts()
+			if v.pass == "" {
+				if rec.Code != http.StatusOK || withGoldenTiming(rec.Body.Bytes()) != c.Expect.Response || reached != 0 ||
+					len(asked) != 1 || len(h.rows.inserted()) != 1 || counts.Answered != 1 {
+					t.Errorf("%s: %d %s, Python reached %d, owner asked %d", v.name, rec.Code, rec.Body.Bytes(), reached,
+						len(asked))
+				}
+				continue
+			}
+			wantAsked := 1
+			if v.pass == PassAsyncAdmission {
+				wantAsked = 0
+			}
+			if rec.Code != http.StatusTeapot || reached != 1 || len(asked) != wantAsked || len(h.rows.inserted()) != 0 ||
+				counts.Answered != 0 || !maps.Equal(counts.Passed, map[string]int64{v.pass: 1}) {
+				t.Errorf("%s: %d, Python reached %d, owner asked %d, counts %+v", v.name, rec.Code, reached, len(asked), counts)
 			}
 		}
-		hits := py.hits.Load()
-		rec := h.send(t, v.c)
-		reached := py.hits.Load() - hits
-		asked, _, _ := h.admitter.seen()
-		counts := h.edge.DecideCounts()
-		if v.pass == "" {
-			if rec.Code != http.StatusOK || withGoldenTiming(rec.Body.Bytes()) != c.Expect.Response || reached != 0 ||
-				len(asked) != 1 || len(h.rows.inserted()) != 1 || counts.Answered != 1 {
-				t.Errorf("%s: %d %s, Python reached %d, owner asked %d", v.name, rec.Code, rec.Body.Bytes(), reached,
-					len(asked))
-			}
-			continue
-		}
-		wantAsked := 1
-		if v.pass == PassAsyncAdmission {
-			wantAsked = 0
-		}
-		if rec.Code != http.StatusTeapot || reached != 1 || len(asked) != wantAsked || len(h.rows.inserted()) != 0 ||
-			counts.Answered != 0 || !maps.Equal(counts.Passed, map[string]int64{v.pass: 1}) {
-			t.Errorf("%s: %d, Python reached %d, owner asked %d, counts %+v", v.name, rec.Code, reached, len(asked), counts)
-		}
-	}
+	})
 }
 
 // TestTheShadowComparesALeasedAnswerWithPythonsAnswerLessItsTicket

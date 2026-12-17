@@ -18,6 +18,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
 )
@@ -200,67 +201,69 @@ func goldenSnapshot(t *testing.T, h *decideEdge) *routingsnapshot.Snapshot {
 // and before their lines are written, and no line changes. An answer with
 // no candidates or no snapshot has no line, and is not counted dropped.
 func TestTheProviderChoiceLinesAreUnchanged(t *testing.T) {
-	h, _ := baseDecide(t)
-	dp := h.edge.decider
-	snap := goldenSnapshot(t, h)
-	held := newHeldLog(t)
-	dp.choices.logf = held.logf
-	// The first line holds the writer, so every decision below is queued
-	// before any of them is read.
-	within(t, time.Minute, "the first hand-off", func() {
-		dp.recordProviderChoice(choiceDecision(snap, "", "", nil, "zai"), "gen-hold")
-	})
-	decisions := []*Decision{
-		choiceDecision(snap, `{"only":["Chutes"],"order":"zai, Together","ignore":[],"allow_fallbacks":false,`+
-			`"zdr":true,"sort":{"by":"latency"},"max_price":{"prompt":1},"data_collection":"deny"}`,
-			`true`, []string{"z-ai/glm-5.3", "deepseek/deepseek-v4-flash"}, "chutes", "zai", "chutes"),
-		choiceDecision(snap, `{"only":"`+strings.Repeat("a", 9000)+`"}`, `"yes"`,
-			slices.Repeat([]string{"z-ai/glm-5.3"}, 33), "deepinfra"),
-		choiceDecision(snap, "", `false`, nil, "kimi"),
-		choiceDecision(snap, `{"only":["not-a-provider"]}`, "", []string{"z-ai/glm-5.3", "unknown/model"}, "zai",
-			"tencent"),
-		choiceDecision(snap, "", "", []string{strings.Repeat("m", 193)}, "zai"),
-		choiceDecision(snap, `{}`, `"false"`, []string{}, "zai"),
-		choiceDecision(snap, `{"order":["google","ai-studio"]}`, "", nil, "google-ai-studio"),
-	}
-	within(t, time.Minute, "hand-offs to a stalled writer", func() {
-		for i, d := range decisions {
-			dp.recordProviderChoice(d, fmt.Sprintf("gen-%d", i))
+	bubble.Test(t, func(t *testing.T) {
+		h, _ := baseDecide(t)
+		dp := h.edge.decider
+		snap := goldenSnapshot(t, h)
+		held := newHeldLog(t)
+		dp.choices.logf = held.logf
+		// The first line holds the writer, so every decision below is queued
+		// before any of them is read.
+		within(t, time.Minute, "the first hand-off", func() {
+			dp.recordProviderChoice(choiceDecision(snap, "", "", nil, "zai"), "gen-hold")
+		})
+		decisions := []*Decision{
+			choiceDecision(snap, `{"only":["Chutes"],"order":"zai, Together","ignore":[],"allow_fallbacks":false,`+
+				`"zdr":true,"sort":{"by":"latency"},"max_price":{"prompt":1},"data_collection":"deny"}`,
+				`true`, []string{"z-ai/glm-5.3", "deepseek/deepseek-v4-flash"}, "chutes", "zai", "chutes"),
+			choiceDecision(snap, `{"only":"`+strings.Repeat("a", 9000)+`"}`, `"yes"`,
+				slices.Repeat([]string{"z-ai/glm-5.3"}, 33), "deepinfra"),
+			choiceDecision(snap, "", `false`, nil, "kimi"),
+			choiceDecision(snap, `{"only":["not-a-provider"]}`, "", []string{"z-ai/glm-5.3", "unknown/model"}, "zai",
+				"tencent"),
+			choiceDecision(snap, "", "", []string{strings.Repeat("m", 193)}, "zai"),
+			choiceDecision(snap, `{}`, `"false"`, []string{}, "zai"),
+			choiceDecision(snap, `{"order":["google","ai-studio"]}`, "", nil, "google-ai-studio"),
 		}
-		dp.recordProviderChoice(choiceDecision(snap, "", "", nil), "gen-none")
-		dp.recordProviderChoice(choiceDecision(nil, "", "", nil, "zai"), "gen-nosnap")
-	})
-	for _, d := range decisions {
-		for _, raw := range []json.RawMessage{d.Routing.Provider, d.Routing.AllowFallbacks} {
-			for i := range raw {
-				raw[i] = 'x'
+		within(t, time.Minute, "hand-offs to a stalled writer", func() {
+			for i, d := range decisions {
+				dp.recordProviderChoice(d, fmt.Sprintf("gen-%d", i))
+			}
+			dp.recordProviderChoice(choiceDecision(snap, "", "", nil), "gen-none")
+			dp.recordProviderChoice(choiceDecision(nil, "", "", nil, "zai"), "gen-nosnap")
+		})
+		for _, d := range decisions {
+			for _, raw := range []json.RawMessage{d.Routing.Provider, d.Routing.AllowFallbacks} {
+				for i := range raw {
+					raw[i] = 'x'
+				}
+			}
+			for i := range d.Routing.Models {
+				d.Routing.Models[i] = "scribbled/model"
+			}
+			for i := range d.Input.Candidates {
+				d.Input.Candidates[i].Provider = "scribbled"
 			}
 		}
-		for i := range d.Routing.Models {
-			d.Routing.Models[i] = "scribbled/model"
+		held.release()
+		dp.choices.pending.Wait()
+		want := []string{
+			`gateway.provider_choice {"eligible_providers":1,"generation_id":"gen-hold","params":{},"primary":"zai","source":"go","v":1}`,
+			`gateway.provider_choice {"eligible_providers":2,"generation_id":"gen-0","params":{"allow_fallbacks":false,"data_collection":"deny","ignore":[],"models":["z-ai/glm-5.3","deepseek/deepseek-v4-flash"],"only":["chutes"],"order":["zai","together"],"other_filters_present":["max_price"],"sort":{"by":"latency"},"top_level_allow_fallbacks":true,"zdr":true},"primary":"chutes","source":"go","v":1}`,
+			`gateway.provider_choice {"eligible_providers":1,"generation_id":"gen-1","params":{"models":"unrecorded","projection_unavailable":true},"primary":"deepinfra","source":"go","v":1}`,
+			`gateway.provider_choice {"eligible_providers":1,"generation_id":"gen-2","params":{"top_level_allow_fallbacks":false},"primary":"kimi","source":"go","v":1}`,
+			`gateway.provider_choice {"eligible_providers":2,"generation_id":"gen-3","params":{"models":"unrecorded","only":"unrecorded"},"primary":"zai","source":"go","v":1}`,
+			`gateway.provider_choice {"eligible_providers":1,"generation_id":"gen-4","params":{"models":"unrecorded"},"primary":"zai","source":"go","v":1}`,
+			`gateway.provider_choice {"eligible_providers":1,"generation_id":"gen-5","params":{"models":[]},"primary":"zai","source":"go","v":1}`,
+			`gateway.provider_choice {"eligible_providers":1,"generation_id":"gen-6","params":{"order":["google","ai-studio"]},"primary":"google-ai-studio","source":"go","v":1}`,
 		}
-		for i := range d.Input.Candidates {
-			d.Input.Candidates[i].Provider = "scribbled"
+		if got := held.all(); !slices.Equal(got, want) {
+			t.Fatalf("the lines:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 		}
-	}
-	held.release()
-	dp.choices.pending.Wait()
-	want := []string{
-		`gateway.provider_choice {"eligible_providers":1,"generation_id":"gen-hold","params":{},"primary":"zai","source":"go","v":1}`,
-		`gateway.provider_choice {"eligible_providers":2,"generation_id":"gen-0","params":{"allow_fallbacks":false,"data_collection":"deny","ignore":[],"models":["z-ai/glm-5.3","deepseek/deepseek-v4-flash"],"only":["chutes"],"order":["zai","together"],"other_filters_present":["max_price"],"sort":{"by":"latency"},"top_level_allow_fallbacks":true,"zdr":true},"primary":"chutes","source":"go","v":1}`,
-		`gateway.provider_choice {"eligible_providers":1,"generation_id":"gen-1","params":{"models":"unrecorded","projection_unavailable":true},"primary":"deepinfra","source":"go","v":1}`,
-		`gateway.provider_choice {"eligible_providers":1,"generation_id":"gen-2","params":{"top_level_allow_fallbacks":false},"primary":"kimi","source":"go","v":1}`,
-		`gateway.provider_choice {"eligible_providers":2,"generation_id":"gen-3","params":{"models":"unrecorded","only":"unrecorded"},"primary":"zai","source":"go","v":1}`,
-		`gateway.provider_choice {"eligible_providers":1,"generation_id":"gen-4","params":{"models":"unrecorded"},"primary":"zai","source":"go","v":1}`,
-		`gateway.provider_choice {"eligible_providers":1,"generation_id":"gen-5","params":{"models":[]},"primary":"zai","source":"go","v":1}`,
-		`gateway.provider_choice {"eligible_providers":1,"generation_id":"gen-6","params":{"order":["google","ai-studio"]},"primary":"google-ai-studio","source":"go","v":1}`,
-	}
-	if got := held.all(); !slices.Equal(got, want) {
-		t.Fatalf("the lines:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
-	}
-	if dropped := h.edge.DecideCounts().ProviderChoiceDropped; len(dropped) != 0 {
-		t.Fatalf("dropped %v", dropped)
-	}
+		if dropped := h.edge.DecideCounts().ProviderChoiceDropped; len(dropped) != 0 {
+			t.Fatalf("dropped %v", dropped)
+		}
+	})
 }
 
 // TestTheProviderChoiceLinesAreCapped: the node's lines are a token bucket
@@ -275,52 +278,54 @@ func TestTheProviderChoiceLinesAreCapped(t *testing.T) {
 			"docs/runbooks/provider-choice.md were written for 20, 20 and 40", ProviderChoiceRate,
 			ProviderChoiceBurst, providerChoiceQueue)
 	}
-	h, _ := baseDecide(t)
-	dp := h.edge.decider
-	snap := goldenSnapshot(t, h)
-	logs := &logLines{}
-	dp.choices.logf = logs.logf
-	at := time.Unix(1_700_000_000, 0)
-	dp.choices.now = func() time.Time { return at }
-	offer := func(n int) map[string]int {
-		got := map[string]int{}
-		for range n {
-			got[dp.choices.offer(choiceDecision(snap, "", "", nil, "zai"), "gen")]++
+	bubble.Test(t, func(t *testing.T) {
+		h, _ := baseDecide(t)
+		dp := h.edge.decider
+		snap := goldenSnapshot(t, h)
+		logs := &logLines{}
+		dp.choices.logf = logs.logf
+		at := time.Unix(1_700_000_000, 0)
+		dp.choices.now = func() time.Time { return at }
+		offer := func(n int) map[string]int {
+			got := map[string]int{}
+			for range n {
+				got[dp.choices.offer(choiceDecision(snap, "", "", nil, "zai"), "gen")]++
+			}
+			dp.choices.pending.Wait()
+			return got
 		}
-		dp.choices.pending.Wait()
-		return got
-	}
-	if got := offer(ProviderChoiceBurst + 5); !maps.Equal(got, map[string]int{"": ProviderChoiceBurst,
-		ProviderChoiceOverCap: 5}) {
-		t.Fatalf("a burst at one instant: %v", got)
-	}
-	at = at.Add(100 * time.Millisecond)
-	if got := offer(3); !maps.Equal(got, map[string]int{"": 2, ProviderChoiceOverCap: 1}) {
-		t.Fatalf("a tenth of a second later: %v", got)
-	}
-	at = at.Add(time.Hour)
-	if got := offer(ProviderChoiceBurst + 1); !maps.Equal(got, map[string]int{"": ProviderChoiceBurst,
-		ProviderChoiceOverCap: 1}) {
-		t.Fatalf("an hour later: %v", got)
-	}
-	// Refilled while nearly full, the bucket still holds no more than the
-	// burst: one line a half second, each refilling ten, leaves the burst
-	// less the one just taken.
-	at = at.Add(time.Hour)
-	for range 3 {
-		if got := offer(1); !maps.Equal(got, map[string]int{"": 1}) {
-			t.Fatalf("one line with the bucket full: %v", got)
+		if got := offer(ProviderChoiceBurst + 5); !maps.Equal(got, map[string]int{"": ProviderChoiceBurst,
+			ProviderChoiceOverCap: 5}) {
+			t.Fatalf("a burst at one instant: %v", got)
 		}
-		at = at.Add(500 * time.Millisecond)
-	}
-	at = at.Add(-500 * time.Millisecond)
-	if got := offer(ProviderChoiceBurst + 1); !maps.Equal(got, map[string]int{"": ProviderChoiceBurst - 1,
-		ProviderChoiceOverCap: 2}) {
-		t.Fatalf("a burst after refills of a full bucket: %v", got)
-	}
-	if n := strings.Count(logs.all(), "gateway.provider_choice "); n != 3*ProviderChoiceBurst+4 {
-		t.Fatalf("%d lines written", n)
-	}
+		at = at.Add(100 * time.Millisecond)
+		if got := offer(3); !maps.Equal(got, map[string]int{"": 2, ProviderChoiceOverCap: 1}) {
+			t.Fatalf("a tenth of a second later: %v", got)
+		}
+		at = at.Add(time.Hour)
+		if got := offer(ProviderChoiceBurst + 1); !maps.Equal(got, map[string]int{"": ProviderChoiceBurst,
+			ProviderChoiceOverCap: 1}) {
+			t.Fatalf("an hour later: %v", got)
+		}
+		// Refilled while nearly full, the bucket still holds no more than the
+		// burst: one line a half second, each refilling ten, leaves the burst
+		// less the one just taken.
+		at = at.Add(time.Hour)
+		for range 3 {
+			if got := offer(1); !maps.Equal(got, map[string]int{"": 1}) {
+				t.Fatalf("one line with the bucket full: %v", got)
+			}
+			at = at.Add(500 * time.Millisecond)
+		}
+		at = at.Add(-500 * time.Millisecond)
+		if got := offer(ProviderChoiceBurst + 1); !maps.Equal(got, map[string]int{"": ProviderChoiceBurst - 1,
+			ProviderChoiceOverCap: 2}) {
+			t.Fatalf("a burst after refills of a full bucket: %v", got)
+		}
+		if n := strings.Count(logs.all(), "gateway.provider_choice "); n != 3*ProviderChoiceBurst+4 {
+			t.Fatalf("%d lines written", n)
+		}
+	})
 }
 
 // TestTheProviderChoiceQueueDropsWhenFull: with the writer stalled on its
@@ -330,46 +335,48 @@ func TestTheProviderChoiceLinesAreCapped(t *testing.T) {
 // not as the stall's; released, the writer writes the line it held and
 // those queued.
 func TestTheProviderChoiceQueueDropsWhenFull(t *testing.T) {
-	h, _ := baseDecide(t)
-	dp := h.edge.decider
-	snap := goldenSnapshot(t, h)
-	held := newHeldLog(t)
-	dp.choices.logf = held.logf
-	dp.choices.rate, dp.choices.burst = 1e9, 1e9
-	d := choiceDecision(snap, "", "", nil, "zai")
-	if got := dp.choices.offer(d, "gen"); got != "" {
-		t.Fatalf("the first offer: %q", got)
-	}
-	held.awaitEntered(t)
-	got := map[string]int{}
-	within(t, time.Minute, "offers to a stalled writer", func() {
-		for range providerChoiceQueue + 5 {
-			got[dp.choices.offer(d, "gen")]++
+	bubble.Test(t, func(t *testing.T) {
+		h, _ := baseDecide(t)
+		dp := h.edge.decider
+		snap := goldenSnapshot(t, h)
+		held := newHeldLog(t)
+		dp.choices.logf = held.logf
+		dp.choices.rate, dp.choices.burst = 1e9, 1e9
+		d := choiceDecision(snap, "", "", nil, "zai")
+		if got := dp.choices.offer(d, "gen"); got != "" {
+			t.Fatalf("the first offer: %q", got)
+		}
+		held.awaitEntered(t)
+		got := map[string]int{}
+		within(t, time.Minute, "offers to a stalled writer", func() {
+			for range providerChoiceQueue + 5 {
+				got[dp.choices.offer(d, "gen")]++
+			}
+		})
+		if !maps.Equal(got, map[string]int{"": providerChoiceQueue, ProviderChoiceQueueFull: 5}) {
+			t.Fatalf("offers with the writer stalled: %v", got)
+		}
+		// With the cap back, the queue still full: an offer takes its token
+		// before it looks for a slot, so only the burst counts as the stall's
+		// loss (queue_full) and the rest is counted over the cap.
+		dp.choices.rate, dp.choices.burst = ProviderChoiceRate, ProviderChoiceBurst
+		at := time.Now().Add(time.Hour)
+		dp.choices.now = func() time.Time { return at }
+		got = map[string]int{}
+		within(t, time.Minute, "capped offers to a stalled writer", func() {
+			for range ProviderChoiceBurst + 5 {
+				got[dp.choices.offer(d, "gen")]++
+			}
+		})
+		if !maps.Equal(got, map[string]int{ProviderChoiceQueueFull: ProviderChoiceBurst, ProviderChoiceOverCap: 5}) {
+			t.Fatalf("capped offers with the writer stalled: %v", got)
+		}
+		held.release()
+		dp.choices.pending.Wait()
+		if n := len(held.all()); n != 1+providerChoiceQueue {
+			t.Fatalf("%d lines written, want the held one and the %d queued", n, providerChoiceQueue)
 		}
 	})
-	if !maps.Equal(got, map[string]int{"": providerChoiceQueue, ProviderChoiceQueueFull: 5}) {
-		t.Fatalf("offers with the writer stalled: %v", got)
-	}
-	// With the cap back, the queue still full: an offer takes its token
-	// before it looks for a slot, so only the burst counts as the stall's
-	// loss (queue_full) and the rest is counted over the cap.
-	dp.choices.rate, dp.choices.burst = ProviderChoiceRate, ProviderChoiceBurst
-	at := time.Now().Add(time.Hour)
-	dp.choices.now = func() time.Time { return at }
-	got = map[string]int{}
-	within(t, time.Minute, "capped offers to a stalled writer", func() {
-		for range ProviderChoiceBurst + 5 {
-			got[dp.choices.offer(d, "gen")]++
-		}
-	})
-	if !maps.Equal(got, map[string]int{ProviderChoiceQueueFull: ProviderChoiceBurst, ProviderChoiceOverCap: 5}) {
-		t.Fatalf("capped offers with the writer stalled: %v", got)
-	}
-	held.release()
-	dp.choices.pending.Wait()
-	if n := len(held.all()); n != 1+providerChoiceQueue {
-		t.Fatalf("%d lines written, want the held one and the %d queued", n, providerChoiceQueue)
-	}
 }
 
 // TestAStalledProviderChoiceLogNeverHoldsADecide: with the provider-choice
@@ -383,8 +390,8 @@ func TestTheProviderChoiceQueueDropsWhenFull(t *testing.T) {
 func TestAStalledProviderChoiceLogNeverHoldsADecide(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	synctest.Test(t, func(t *testing.T) {
-		h := newDecideEdge(t, f, c, newLocalPython())
+	bubble.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, c, nil)
 		dp := h.edge.decider
 		held := newHeldLog(t)
 		held.out = h.logs
@@ -467,8 +474,8 @@ func TestAStalledProviderChoiceLogNeverHoldsADecide(t *testing.T) {
 func TestEveryProviderChoiceStopWaitsForTheDrain(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	synctest.Test(t, func(t *testing.T) {
-		h := newDecideEdge(t, f, c, newLocalPython())
+	bubble.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, c, nil)
 		dp := h.edge.decider
 		snap := goldenSnapshot(t, h)
 		held := newHeldLog(t)
@@ -510,50 +517,52 @@ func TestEveryProviderChoiceStopWaitsForTheDrain(t *testing.T) {
 // lock: a drop over the cap, or with every slot taken behind a stalled
 // writer, copies nothing.
 func TestADroppedProviderChoiceIsNeverCopied(t *testing.T) {
-	h, _ := baseDecide(t)
-	dp := h.edge.decider
-	snap := goldenSnapshot(t, h)
-	held := newHeldLog(t)
-	dp.choices.logf = held.logf
-	copies := 0
-	dp.choices.eventOf = func(d *Decision, generationID string) providerChoiceEvent {
-		copies++
-		if !dp.choices.mu.TryLock() {
-			t.Error("the event is copied under the hand-off's lock")
-		} else {
-			dp.choices.mu.Unlock()
+	bubble.Test(t, func(t *testing.T) {
+		h, _ := baseDecide(t)
+		dp := h.edge.decider
+		snap := goldenSnapshot(t, h)
+		held := newHeldLog(t)
+		dp.choices.logf = held.logf
+		copies := 0
+		dp.choices.eventOf = func(d *Decision, generationID string) providerChoiceEvent {
+			copies++
+			if !dp.choices.mu.TryLock() {
+				t.Error("the event is copied under the hand-off's lock")
+			} else {
+				dp.choices.mu.Unlock()
+			}
+			return providerChoiceEventOf(d, generationID)
 		}
-		return providerChoiceEventOf(d, generationID)
-	}
-	d := choiceDecision(snap, `{"only":["chutes"]}`, `true`, []string{"z-ai/glm-5.3"}, "zai", "chutes")
-	at := time.Unix(1_700_000_000, 0)
-	dp.choices.now = func() time.Time { return at }
-	got := map[string]int{}
-	for range ProviderChoiceBurst + 3 {
-		got[dp.choices.offer(d, "gen")]++
-	}
-	if !maps.Equal(got, map[string]int{"": ProviderChoiceBurst, ProviderChoiceOverCap: 3}) || copies != ProviderChoiceBurst {
-		t.Fatalf("over the cap: %v, %d copies", got, copies)
-	}
-	held.awaitEntered(t)
-	// The cap out of the way: the queue's slots fill behind the held writer.
-	dp.choices.rate, dp.choices.burst = 1e9, 1e9
-	at = at.Add(time.Hour)
-	got = map[string]int{}
-	for range providerChoiceQueue {
-		got[dp.choices.offer(d, "gen")]++
-	}
-	// The writer holds one line; the queue held the burst's others.
-	room := providerChoiceQueue - (ProviderChoiceBurst - 1)
-	if !maps.Equal(got, map[string]int{"": room, ProviderChoiceQueueFull: providerChoiceQueue - room}) ||
-		copies != ProviderChoiceBurst+room {
-		t.Fatalf("with the queue filling: %v, %d copies", got, copies)
-	}
-	held.release()
-	dp.choices.pending.Wait()
-	if n := len(held.all()); n != copies {
-		t.Fatalf("%d lines written of %d copied", n, copies)
-	}
+		d := choiceDecision(snap, `{"only":["chutes"]}`, `true`, []string{"z-ai/glm-5.3"}, "zai", "chutes")
+		at := time.Unix(1_700_000_000, 0)
+		dp.choices.now = func() time.Time { return at }
+		got := map[string]int{}
+		for range ProviderChoiceBurst + 3 {
+			got[dp.choices.offer(d, "gen")]++
+		}
+		if !maps.Equal(got, map[string]int{"": ProviderChoiceBurst, ProviderChoiceOverCap: 3}) || copies != ProviderChoiceBurst {
+			t.Fatalf("over the cap: %v, %d copies", got, copies)
+		}
+		held.awaitEntered(t)
+		// The cap out of the way: the queue's slots fill behind the held writer.
+		dp.choices.rate, dp.choices.burst = 1e9, 1e9
+		at = at.Add(time.Hour)
+		got = map[string]int{}
+		for range providerChoiceQueue {
+			got[dp.choices.offer(d, "gen")]++
+		}
+		// The writer holds one line; the queue held the burst's others.
+		room := providerChoiceQueue - (ProviderChoiceBurst - 1)
+		if !maps.Equal(got, map[string]int{"": room, ProviderChoiceQueueFull: providerChoiceQueue - room}) ||
+			copies != ProviderChoiceBurst+room {
+			t.Fatalf("with the queue filling: %v, %d copies", got, copies)
+		}
+		held.release()
+		dp.choices.pending.Wait()
+		if n := len(held.all()); n != copies {
+			t.Fatalf("%d lines written of %d copied", n, copies)
+		}
+	})
 }
 
 // TestAnOfferCopyingAtTheStopIsStillWritten: an offer that has its slot
@@ -563,8 +572,8 @@ func TestADroppedProviderChoiceIsNeverCopied(t *testing.T) {
 func TestAnOfferCopyingAtTheStopIsStillWritten(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	synctest.Test(t, func(t *testing.T) {
-		h := newDecideEdge(t, f, c, newLocalPython())
+	bubble.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, c, nil)
 		dp := h.edge.decider
 		snap := goldenSnapshot(t, h)
 		logs := &logLines{}
@@ -623,135 +632,139 @@ func TestAnOfferCopyingAtTheStopIsStillWritten(t *testing.T) {
 // queue full, then lets the writer go as the race starts. The race's offers
 // then meet the cap or the queue, a slot, or the stop.
 func TestAProviderChoiceOfferNeverStrandsAnEventAtTheStop(t *testing.T) {
-	h, _ := baseDecide(t)
-	snap := goldenSnapshot(t, h)
-	d := choiceDecision(snap, `{"order":["zai"]}`, "", nil, "zai")
-	const rounds, senders, each = 300, 8, 20
-	for round := range rounds {
-		capped := round%2 == 1
-		var logged, dropped atomic.Int64
-		var clock atomic.Int64
-		gate, entered := make(chan struct{}), make(chan struct{}, 1)
-		pc := newProviderChoices(func(string, ...any) {
-			select {
-			case entered <- struct{}{}:
-			default:
-			}
-			<-gate
-			logged.Add(1)
-			runtime.Gosched()
-		})
-		pc.now = func() time.Time { return time.Unix(1_700_000_000, clock.Load()) }
-		offers := 0
-		offer := func() string {
-			offers++
-			got := pc.offer(d, "gen")
-			if got != "" {
-				dropped.Add(1)
-			}
-			return got
-		}
-		prelude := map[string]int{}
-		if capped {
-			pc.burst = 2
-			for range 3 {
-				prelude[offer()]++
-			}
-		} else {
-			pc.rate, pc.burst = 1e9, 1e9
-			prelude[offer()]++
-			select {
-			case <-entered:
-			case <-time.After(time.Minute):
-				t.Fatalf("round %d: the writer never reached the log", round)
-			}
-			for range providerChoiceQueue + 1 {
-				prelude[offer()]++
-			}
-		}
-		want := map[string]int{"": providerChoiceQueue + 1, ProviderChoiceQueueFull: 1}
-		if capped {
-			want = map[string]int{"": 2, ProviderChoiceOverCap: 1}
-		}
-		if !maps.Equal(prelude, want) {
-			close(gate)
-			pc.stop()
-			t.Fatalf("round %d (capped %t): the prelude's offers %v, want %v", round, capped, prelude, want)
-		}
-		start := make(chan struct{})
-		var wg sync.WaitGroup
-		for range senders {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				<-start
-				for range each {
-					switch got := pc.offer(d, "gen"); got {
-					case "":
-					case ProviderChoiceOverCap, ProviderChoiceQueueFull:
-						dropped.Add(1)
-					default:
-						t.Errorf("offer: %q", got)
-					}
+	bubble.Test(t, func(t *testing.T) {
+		h, _ := baseDecide(t)
+		snap := goldenSnapshot(t, h)
+		d := choiceDecision(snap, `{"order":["zai"]}`, "", nil, "zai")
+		const rounds, senders, each = 300, 8, 20
+		for round := range rounds {
+			capped := round%2 == 1
+			var logged, dropped atomic.Int64
+			var clock atomic.Int64
+			gate, entered := make(chan struct{}), make(chan struct{}, 1)
+			pc := newProviderChoices(func(string, ...any) {
+				select {
+				case entered <- struct{}{}:
+				default:
 				}
-			}()
-		}
-		for range 2 {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				<-start
+				<-gate
+				logged.Add(1)
+				runtime.Gosched()
+			})
+			pc.now = func() time.Time { return time.Unix(1_700_000_000, clock.Load()) }
+			offers := 0
+			offer := func() string {
+				offers++
+				got := pc.offer(d, "gen")
+				if got != "" {
+					dropped.Add(1)
+				}
+				return got
+			}
+			prelude := map[string]int{}
+			if capped {
+				pc.burst = 2
+				for range 3 {
+					prelude[offer()]++
+				}
+			} else {
+				pc.rate, pc.burst = 1e9, 1e9
+				prelude[offer()]++
+				select {
+				case <-entered:
+				case <-time.After(time.Minute):
+					t.Fatalf("round %d: the writer never reached the log", round)
+				}
+				for range providerChoiceQueue + 1 {
+					prelude[offer()]++
+				}
+			}
+			want := map[string]int{"": providerChoiceQueue + 1, ProviderChoiceQueueFull: 1}
+			if capped {
+				want = map[string]int{"": 2, ProviderChoiceOverCap: 1}
+			}
+			if !maps.Equal(prelude, want) {
+				close(gate)
 				pc.stop()
+				t.Fatalf("round %d (capped %t): the prelude's offers %v, want %v", round, capped, prelude, want)
+			}
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for range senders {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					for range each {
+						switch got := pc.offer(d, "gen"); got {
+						case "":
+						case ProviderChoiceOverCap, ProviderChoiceQueueFull:
+							dropped.Add(1)
+						default:
+							t.Errorf("offer: %q", got)
+						}
+					}
+				}()
+			}
+			for range 2 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					pc.stop()
+				}()
+			}
+			done := make(chan struct{})
+			go func() {
+				// A second later the capped round's bucket holds its burst
+				// again; the held writer goes.
+				clock.Add(int64(time.Second))
+				close(gate)
+				close(start)
+				wg.Wait()
+				pc.stop()
+				close(done)
 			}()
+			select {
+			case <-done:
+			case <-time.After(time.Minute):
+				t.Fatalf("round %d: a stop or an offer still waits", round)
+			}
+			if total := int64(offers + senders*each); logged.Load()+dropped.Load() != total {
+				t.Fatalf("round %d: %d written and %d dropped of %d", round, logged.Load(), dropped.Load(), total)
+			}
 		}
-		done := make(chan struct{})
-		go func() {
-			// A second later the capped round's bucket holds its burst
-			// again; the held writer goes.
-			clock.Add(int64(time.Second))
-			close(gate)
-			close(start)
-			wg.Wait()
-			pc.stop()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(time.Minute):
-			t.Fatalf("round %d: a stop or an offer still waits", round)
-		}
-		if total := int64(offers + senders*each); logged.Load()+dropped.Load() != total {
-			t.Fatalf("round %d: %d written and %d dropped of %d", round, logged.Load(), dropped.Load(), total)
-		}
-	}
+	})
 }
 
 // TestTheProviderChoiceBucketStartsFull: the first offer finds the bucket
 // full whatever the clock reads, a zero time included, and with no refill
 // at all (a rate of 0) the burst is still let through once.
 func TestTheProviderChoiceBucketStartsFull(t *testing.T) {
-	h, _ := baseDecide(t)
-	snap := goldenSnapshot(t, h)
-	d := choiceDecision(snap, "", "", nil, "zai")
-	for name, configure := range map[string]func(pc *providerChoices){
-		"a zero-time clock": func(pc *providerChoices) { pc.now = func() time.Time { return time.Time{} } },
-		"a rate of 0": func(pc *providerChoices) {
-			pc.rate, pc.now = 0, func() time.Time { return time.Unix(1, 0) }
-		},
-	} {
-		logs := &logLines{}
-		pc := newProviderChoices(logs.logf)
-		configure(pc)
-		got := map[string]int{}
-		for range ProviderChoiceBurst + 1 {
-			got[pc.offer(d, "gen")]++
+	bubble.Test(t, func(t *testing.T) {
+		h, _ := baseDecide(t)
+		snap := goldenSnapshot(t, h)
+		d := choiceDecision(snap, "", "", nil, "zai")
+		for name, configure := range map[string]func(pc *providerChoices){
+			"a zero-time clock": func(pc *providerChoices) { pc.now = func() time.Time { return time.Time{} } },
+			"a rate of 0": func(pc *providerChoices) {
+				pc.rate, pc.now = 0, func() time.Time { return time.Unix(1, 0) }
+			},
+		} {
+			logs := &logLines{}
+			pc := newProviderChoices(logs.logf)
+			configure(pc)
+			got := map[string]int{}
+			for range ProviderChoiceBurst + 1 {
+				got[pc.offer(d, "gen")]++
+			}
+			pc.stop()
+			if !maps.Equal(got, map[string]int{"": ProviderChoiceBurst, ProviderChoiceOverCap: 1}) ||
+				strings.Count(logs.all(), "gateway.provider_choice ") != ProviderChoiceBurst {
+				t.Errorf("%s: %v, lines %q", name, got, logs.all())
+			}
 		}
-		pc.stop()
-		if !maps.Equal(got, map[string]int{"": ProviderChoiceBurst, ProviderChoiceOverCap: 1}) ||
-			strings.Count(logs.all(), "gateway.provider_choice ") != ProviderChoiceBurst {
-			t.Errorf("%s: %v, lines %q", name, got, logs.all())
-		}
-	}
+	})
 }
 
 // TestTheDecideLineCountsProviderChoiceDrops: the period's decide line
@@ -759,30 +772,32 @@ func TestTheProviderChoiceBucketStartsFull(t *testing.T) {
 // line, reads back as DecideCounts names them, and the next period's line
 // starts again from none ({}).
 func TestTheDecideLineCountsProviderChoiceDrops(t *testing.T) {
-	h, c := baseDecide(t)
-	dp := h.edge.decider
-	dp.choices.now = func() time.Time { return time.Unix(1_700_000_000, 0) }
-	dp.choices.burst = 1
-	for range 3 {
-		if rec := h.send(t, c); rec.Code != http.StatusOK {
-			t.Fatalf("answered %d", rec.Code)
+	bubble.Test(t, func(t *testing.T) {
+		h, c := baseDecide(t)
+		dp := h.edge.decider
+		dp.choices.now = func() time.Time { return time.Unix(1_700_000_000, 0) }
+		dp.choices.burst = 1
+		for range 3 {
+			if rec := h.send(t, c); rec.Code != http.StatusOK {
+				t.Fatalf("answered %d", rec.Code)
+			}
 		}
-	}
-	dp.flush()
-	dp.flush()
-	lines := decideLines(h.logs)
-	if n := strings.Count(h.logs.all(), "gateway.provider_choice "); n != 1 || len(lines) != 2 ||
-		!strings.HasSuffix(lines[0], ` caps={} provider_choice_dropped={"over_cap":2}`) ||
-		!strings.HasSuffix(lines[1], ` caps={} provider_choice_dropped={}`) {
-		t.Fatalf("%d provider-choice lines; the decide lines: %q", n, lines)
-	}
-	parsed := parsedLines(t, h.logs)
-	want := map[string]int64{ProviderChoiceOverCap: 2}
-	if len(parsed) != 2 || !maps.Equal(parsed[0].ByName["provider_choice_dropped"], want) ||
-		len(parsed[1].ByName["provider_choice_dropped"]) != 0 ||
-		!maps.Equal(h.edge.DecideCounts().ProviderChoiceDropped, want) {
-		t.Fatalf("read back %+v, counted %v", parsed, h.edge.DecideCounts().ProviderChoiceDropped)
-	}
+		dp.flush()
+		dp.flush()
+		lines := decideLines(h.logs)
+		if n := strings.Count(h.logs.all(), "gateway.provider_choice "); n != 1 || len(lines) != 2 ||
+			!strings.HasSuffix(lines[0], ` caps={} provider_choice_dropped={"over_cap":2}`) ||
+			!strings.HasSuffix(lines[1], ` caps={} provider_choice_dropped={}`) {
+			t.Fatalf("%d provider-choice lines; the decide lines: %q", n, lines)
+		}
+		parsed := parsedLines(t, h.logs)
+		want := map[string]int64{ProviderChoiceOverCap: 2}
+		if len(parsed) != 2 || !maps.Equal(parsed[0].ByName["provider_choice_dropped"], want) ||
+			len(parsed[1].ByName["provider_choice_dropped"]) != 0 ||
+			!maps.Equal(h.edge.DecideCounts().ProviderChoiceDropped, want) {
+			t.Fatalf("read back %+v, counted %v", parsed, h.edge.DecideCounts().ProviderChoiceDropped)
+		}
+	})
 }
 
 // decideLines are the decide path's period lines in logs.
@@ -800,21 +815,23 @@ func decideLines(logs *logLines) []string {
 // starts no writer, and WaitDecide returns at once; an answer after it is
 // dropped and counted, writes no line and starts no writer either.
 func TestNoProviderChoiceWriterWithoutAnAnswer(t *testing.T) {
-	h, c := baseDecide(t)
-	within(t, time.Minute, "WaitDecide", h.edge.WaitDecide)
-	if h.edge.decider.choices.started {
-		t.Fatal("a writer started with no answer")
-	}
-	if rec := h.send(t, c); rec.Code != http.StatusOK {
-		t.Fatalf("an answer after WaitDecide: %d", rec.Code)
-	}
-	dp := h.edge.decider
-	dp.choices.mu.Lock()
-	started := dp.choices.started
-	dp.choices.mu.Unlock()
-	if started || strings.Contains(h.logs.all(), "gateway.provider_choice ") ||
-		!maps.Equal(h.edge.DecideCounts().ProviderChoiceDropped, map[string]int64{ProviderChoiceQueueFull: 1}) {
-		t.Fatalf("after WaitDecide: started %t, dropped %v, lines %q", started,
-			h.edge.DecideCounts().ProviderChoiceDropped, h.logs.all())
-	}
+	bubble.Test(t, func(t *testing.T) {
+		h, c := baseDecide(t)
+		within(t, time.Minute, "WaitDecide", h.edge.WaitDecide)
+		if h.edge.decider.choices.started {
+			t.Fatal("a writer started with no answer")
+		}
+		if rec := h.send(t, c); rec.Code != http.StatusOK {
+			t.Fatalf("an answer after WaitDecide: %d", rec.Code)
+		}
+		dp := h.edge.decider
+		dp.choices.mu.Lock()
+		started := dp.choices.started
+		dp.choices.mu.Unlock()
+		if started || strings.Contains(h.logs.all(), "gateway.provider_choice ") ||
+			!maps.Equal(h.edge.DecideCounts().ProviderChoiceDropped, map[string]int64{ProviderChoiceQueueFull: 1}) {
+			t.Fatalf("after WaitDecide: started %t, dropped %v, lines %q", started,
+				h.edge.DecideCounts().ProviderChoiceDropped, h.logs.all())
+		}
+	})
 }

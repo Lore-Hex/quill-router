@@ -33,6 +33,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwstate"
@@ -132,12 +133,22 @@ func newDecideEdge(t *testing.T, f authorizeFile, c authorizeCase, py *fakePytho
 	return newDecideEdgeWith(t, f, c, py, nil)
 }
 
+func pipeEdgeServer(t *testing.T, handler http.Handler) (*httptest.Server, *http.Client) {
+	t.Helper()
+	server, pl := newPipeServer(10041, false, nil, handler)
+	client := &http.Client{Transport: &http.Transport{DisableCompression: true, DialContext: pl.dial}}
+	t.Cleanup(server.Close)
+	t.Cleanup(client.CloseIdleConnections)
+	return server, client
+}
+
 // newDecideEdgeWith is newDecideEdge with the full shadow on too when
 // shadow is not nil, as production runs both (-edge-decide and
 // -edge-decide-shadow): the shadow follows what the decide path passes.
 func newDecideEdgeWith(t *testing.T, f authorizeFile, c authorizeCase, py *fakePython,
 	shadow *DecideShadowConfig) *decideEdge {
 	t.Helper()
+	requireBubble(t)
 	if py == nil {
 		py = newFakePython(t)
 	}
@@ -303,125 +314,127 @@ func bodyStreams(t *testing.T, body []byte) bool {
 // envelope, Python's refund money, on a live context of its own).
 func TestEveryGoldenCaseThroughTheDecidePath(t *testing.T) {
 	f := authorizeGoldens(t)
-	py := newFakePython(t)
 	answered, unavailable, passed, refunded, affinity, streams, ceilings := 0, 0, 0, 0, 0, 0, 0
 	unavailableCodes := map[string]int{}
-	for _, c := range f.Cases {
-		h := newDecideEdge(t, f, c, py)
-		reason := c.Expect.Reason
-		switch {
-		case reason == PassOwnerUnreachable:
-			h.holder.Bind(nil)
-		case ownerAnswers[reason] != "":
-			status := ownerAnswers[reason]
-			h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
-				return frontdoor.Authorized{Status: status}
-			}
-		}
-		outcome, code := insertOf(t, c)
-		h.rows.insert, h.rows.code = func(context.Context) store.InsertOutcome { return outcome }, code
-		hits := py.hits.Load()
-		rec := h.send(t, c)
-		reached := py.hits.Load() - hits
-		asked, refunds, live := h.admitter.seen()
-		counts := h.edge.DecideCounts()
-		if got := strings.Count(h.logs.all(), "gateway.provider_choice "); got != int(counts.Answered) {
-			t.Errorf("%s: %d provider-choice observations for %d edge answers", c.Name, got, counts.Answered)
-		}
-		_, evaluatorPassed := evaluatorPasses[c.Name]
-		switch {
-		case c.Expect.Outcome == "answer" && !evaluatorPassed:
-			if rec.Code != http.StatusOK || withGoldenTiming(rec.Body.Bytes()) != c.Expect.Response || reached != 0 {
-				t.Errorf("%s: %d %s (Python reached %d)\nwant %s", c.Name, rec.Code, rec.Body.Bytes(), reached,
-					c.Expect.Response)
-				continue
-			}
-			if rec.Header().Get("Content-Type") != "application/json" ||
-				rec.Header().Get("Content-Length") != strconv.Itoa(rec.Body.Len()) || rec.Header().Get("Content-Encoding") != "" {
-				t.Errorf("%s: headers %v", c.Name, rec.Header())
-			}
-			rows := h.rows.inserted()
-			if len(rows) != 1 || !rowsAreGoldens(t, c, rows[0]) {
-				t.Errorf("%s: %d inserts", c.Name, len(rows))
-			}
-			// The lease is asked for the reservation, not the rows' estimate,
-			// for a stream's hold as a stream, and with the Ceiling Python's
-			// pilot sent (none but a stream's estimate above its hold, with
-			// the policy's fastpath_stream_ceiling).
-			want := frontdoor.AuthorizeOf{Workspace: c.Facts.Key.WorkspaceID, Request: c.IDs.AuthorizationID,
-				Estimate: c.Expect.Reservation, Stream: bodyStreams(t, c.body()), Boot: []byte(c.Boot.Kid),
-				Ceiling: c.Expect.Ceiling}
-			if len(asked) != 1 || asked[0].Workspace != want.Workspace || asked[0].Request != want.Request ||
-				asked[0].Estimate != want.Estimate || string(asked[0].Boot) != string(want.Boot) ||
-				asked[0].Stream != want.Stream || asked[0].Ceiling != want.Ceiling ||
-				asked[0].OpenHeartbeat {
-				t.Errorf("%s: the admit %+v, want %+v", c.Name, asked, want)
-			}
-			if want.Stream {
-				streams++
-			}
-			if want.Ceiling != 0 {
-				if want.Ceiling != c.Expect.Estimate || want.Ceiling <= want.Estimate || !want.Stream {
-					t.Errorf("%s: a ceiling of %d for a hold of %d, estimate %d (stream %v)", c.Name, want.Ceiling,
-						want.Estimate, c.Expect.Estimate, want.Stream)
+	bubble.Test(t, func(t *testing.T) {
+		py := newFakePython(t)
+		for _, c := range f.Cases {
+			h := newDecideEdge(t, f, c, py)
+			reason := c.Expect.Reason
+			switch {
+			case reason == PassOwnerUnreachable:
+				h.holder.Bind(nil)
+			case ownerAnswers[reason] != "":
+				status := ownerAnswers[reason]
+				h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
+					return frontdoor.Authorized{Status: status}
 				}
-				ceilings++
 			}
-			if len(refunds) != 0 || counts.Answered != 1 || (counts.ReadBack == 1) != (outcome == store.Landed) {
-				t.Errorf("%s: refunds %d, counts %+v", c.Name, len(refunds), counts)
+			outcome, code := insertOf(t, c)
+			h.rows.insert, h.rows.code = func(context.Context) store.InsertOutcome { return outcome }, code
+			hits := py.hits.Load()
+			rec := h.send(t, c)
+			reached := py.hits.Load() - hits
+			asked, refunds, live := h.admitter.seen()
+			counts := h.edge.DecideCounts()
+			if got := strings.Count(h.logs.all(), "gateway.provider_choice "); got != int(counts.Answered) {
+				t.Errorf("%s: %d provider-choice observations for %d edge answers", c.Name, got, counts.Answered)
 			}
-			if c.Expect.Affinity != nil {
-				affinity++
-			}
-			answered++
-		case c.Expect.Outcome == "unavailable":
-			if rec.Code != http.StatusServiceUnavailable || withGoldenTiming(rec.Body.Bytes()) != c.Expect.Response ||
-				rec.Header().Get("Retry-After") != "1" || rec.Header().Get("Content-Type") != "application/json" ||
-				reached != 0 || len(refunds) != 0 || counts.Unavailable != 1 {
-				t.Errorf("%s: %d %v %s, refunds %d, Python reached %d", c.Name, rec.Code, rec.Header(), rec.Body.Bytes(),
-					len(refunds), reached)
-			}
-			if !maps.Equal(counts.UnavailableByCode, map[string]int64{codeName(code): 1}) {
-				t.Errorf("%s: unavailable by code %v, want %s", c.Name, counts.UnavailableByCode, codeName(code))
-			}
-			unavailableCodes[codeName(code)]++
-			unavailable++
-		default:
-			if evaluatorPassed {
-				reason = PassEvaluate
-			}
-			want := reason
-			if reason == PassEvaluateRefused && counts.Passed[PassEvaluate] == 1 {
-				// A refusal Go's evaluator does not reproduce passes as
-				// evaluate.pass (TestEveryGoldenCaseThroughThePipeline).
-				want = PassEvaluate
-			}
-			if rec.Code != http.StatusTeapot || reached != 1 || counts.Passed[want] != 1 || counts.Answered != 0 {
-				t.Errorf("%s: %d, Python reached %d, counts %+v; want a pass for %s", c.Name, rec.Code, reached, counts,
-					want)
-				continue
-			}
-			admits := strings.HasPrefix(reason, "owner.") && reason != PassOwnerUnreachable ||
-				strings.HasPrefix(reason, "insert.")
-			if (len(asked) == 1) != admits || len(asked) > 1 {
-				t.Errorf("%s: asked the owner %d times", c.Name, len(asked))
-			}
-			if strings.HasPrefix(reason, "insert.") {
-				if len(refunds) != 1 || refunds[0].Envelope != c.Admitted.Envelope ||
-					string(refunds[0].Money) != fmt.Sprintf(`{"boot":%q,"charge":0,"estimate":0}`,
-						base64.StdEncoding.EncodeToString([]byte(c.Boot.Kid))) || !live[0] || counts.Refunded != 1 {
-					t.Errorf("%s: refunds %+v (live %v)", c.Name, refunds, live)
+			_, evaluatorPassed := evaluatorPasses[c.Name]
+			switch {
+			case c.Expect.Outcome == "answer" && !evaluatorPassed:
+				if rec.Code != http.StatusOK || withGoldenTiming(rec.Body.Bytes()) != c.Expect.Response || reached != 0 {
+					t.Errorf("%s: %d %s (Python reached %d)\nwant %s", c.Name, rec.Code, rec.Body.Bytes(), reached,
+						c.Expect.Response)
+					continue
 				}
-				refunded++
-			} else if len(refunds) != 0 {
-				t.Errorf("%s: %d refunds of a pass with no hold", c.Name, len(refunds))
+				if rec.Header().Get("Content-Type") != "application/json" ||
+					rec.Header().Get("Content-Length") != strconv.Itoa(rec.Body.Len()) || rec.Header().Get("Content-Encoding") != "" {
+					t.Errorf("%s: headers %v", c.Name, rec.Header())
+				}
+				rows := h.rows.inserted()
+				if len(rows) != 1 || !rowsAreGoldens(t, c, rows[0]) {
+					t.Errorf("%s: %d inserts", c.Name, len(rows))
+				}
+				// The lease is asked for the reservation, not the rows' estimate,
+				// for a stream's hold as a stream, and with the Ceiling Python's
+				// pilot sent (none but a stream's estimate above its hold, with
+				// the policy's fastpath_stream_ceiling).
+				want := frontdoor.AuthorizeOf{Workspace: c.Facts.Key.WorkspaceID, Request: c.IDs.AuthorizationID,
+					Estimate: c.Expect.Reservation, Stream: bodyStreams(t, c.body()), Boot: []byte(c.Boot.Kid),
+					Ceiling: c.Expect.Ceiling}
+				if len(asked) != 1 || asked[0].Workspace != want.Workspace || asked[0].Request != want.Request ||
+					asked[0].Estimate != want.Estimate || string(asked[0].Boot) != string(want.Boot) ||
+					asked[0].Stream != want.Stream || asked[0].Ceiling != want.Ceiling ||
+					asked[0].OpenHeartbeat {
+					t.Errorf("%s: the admit %+v, want %+v", c.Name, asked, want)
+				}
+				if want.Stream {
+					streams++
+				}
+				if want.Ceiling != 0 {
+					if want.Ceiling != c.Expect.Estimate || want.Ceiling <= want.Estimate || !want.Stream {
+						t.Errorf("%s: a ceiling of %d for a hold of %d, estimate %d (stream %v)", c.Name, want.Ceiling,
+							want.Estimate, c.Expect.Estimate, want.Stream)
+					}
+					ceilings++
+				}
+				if len(refunds) != 0 || counts.Answered != 1 || (counts.ReadBack == 1) != (outcome == store.Landed) {
+					t.Errorf("%s: refunds %d, counts %+v", c.Name, len(refunds), counts)
+				}
+				if c.Expect.Affinity != nil {
+					affinity++
+				}
+				answered++
+			case c.Expect.Outcome == "unavailable":
+				if rec.Code != http.StatusServiceUnavailable || withGoldenTiming(rec.Body.Bytes()) != c.Expect.Response ||
+					rec.Header().Get("Retry-After") != "1" || rec.Header().Get("Content-Type") != "application/json" ||
+					reached != 0 || len(refunds) != 0 || counts.Unavailable != 1 {
+					t.Errorf("%s: %d %v %s, refunds %d, Python reached %d", c.Name, rec.Code, rec.Header(), rec.Body.Bytes(),
+						len(refunds), reached)
+				}
+				if !maps.Equal(counts.UnavailableByCode, map[string]int64{codeName(code): 1}) {
+					t.Errorf("%s: unavailable by code %v, want %s", c.Name, counts.UnavailableByCode, codeName(code))
+				}
+				unavailableCodes[codeName(code)]++
+				unavailable++
+			default:
+				if evaluatorPassed {
+					reason = PassEvaluate
+				}
+				want := reason
+				if reason == PassEvaluateRefused && counts.Passed[PassEvaluate] == 1 {
+					// A refusal Go's evaluator does not reproduce passes as
+					// evaluate.pass (TestEveryGoldenCaseThroughThePipeline).
+					want = PassEvaluate
+				}
+				if rec.Code != http.StatusTeapot || reached != 1 || counts.Passed[want] != 1 || counts.Answered != 0 {
+					t.Errorf("%s: %d, Python reached %d, counts %+v; want a pass for %s", c.Name, rec.Code, reached, counts,
+						want)
+					continue
+				}
+				admits := strings.HasPrefix(reason, "owner.") && reason != PassOwnerUnreachable ||
+					strings.HasPrefix(reason, "insert.")
+				if (len(asked) == 1) != admits || len(asked) > 1 {
+					t.Errorf("%s: asked the owner %d times", c.Name, len(asked))
+				}
+				if strings.HasPrefix(reason, "insert.") {
+					if len(refunds) != 1 || refunds[0].Envelope != c.Admitted.Envelope ||
+						string(refunds[0].Money) != fmt.Sprintf(`{"boot":%q,"charge":0,"estimate":0}`,
+							base64.StdEncoding.EncodeToString([]byte(c.Boot.Kid))) || !live[0] || counts.Refunded != 1 {
+						t.Errorf("%s: refunds %+v (live %v)", c.Name, refunds, live)
+					}
+					refunded++
+				} else if len(refunds) != 0 {
+					t.Errorf("%s: %d refunds of a pass with no hold", c.Name, len(refunds))
+				}
+				passed++
 			}
-			passed++
+			if n := h.edge.decider.inflight.inFlight(lookupHashOf(c.body())); n != 0 {
+				t.Errorf("%s: %d still in flight", c.Name, n)
+			}
 		}
-		if n := h.edge.decider.inflight.inFlight(lookupHashOf(c.body())); n != 0 {
-			t.Errorf("%s: %d still in flight", c.Name, n)
-		}
-	}
+	})
 	t.Logf("%d answered (%d naming a cache_affinity_key), %d unavailable, %d passed (%d refunded)", answered, affinity,
 		unavailable, passed, refunded)
 	// The streams' (the edge policy carrying fastpath_edge_streams): 28
@@ -453,44 +466,46 @@ func baseDecide(t *testing.T) (*decideEdge, authorizeCase) {
 // and keeps the hold, and ScopeTaken and Failed refund and pass. An admit
 // with no envelope passes, with nothing to refund with.
 func TestOnlyARowOfOursIsAnswered(t *testing.T) {
-	for _, tc := range []struct {
-		outcome  store.InsertOutcome
-		status   int
-		refunds  int
-		toPython bool
-		wantRPCs string
-	}{
-		{store.Inserted, http.StatusOK, 0, false, `"spanner_rpcs":2,`},
-		{store.Landed, http.StatusOK, 0, false, `"spanner_rpcs":3,`},
-		{store.Unknown, http.StatusServiceUnavailable, 0, false, `"spanner_rpcs":3,`},
-		{store.ScopeTaken, http.StatusTeapot, 1, true, ""},
-		{store.Failed, http.StatusTeapot, 1, true, ""},
-	} {
+	bubble.Test(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			outcome  store.InsertOutcome
+			status   int
+			refunds  int
+			toPython bool
+			wantRPCs string
+		}{
+			{store.Inserted, http.StatusOK, 0, false, `"spanner_rpcs":2,`},
+			{store.Landed, http.StatusOK, 0, false, `"spanner_rpcs":3,`},
+			{store.Unknown, http.StatusServiceUnavailable, 0, false, `"spanner_rpcs":3,`},
+			{store.ScopeTaken, http.StatusTeapot, 1, true, ""},
+			{store.Failed, http.StatusTeapot, 1, true, ""},
+		} {
+			h, c := baseDecide(t)
+			h.rows.insert = func(context.Context) store.InsertOutcome { return tc.outcome }
+			rec := h.send(t, c)
+			_, refunds, _ := h.admitter.seen()
+			if rec.Code != tc.status || len(refunds) != tc.refunds || (h.python.hits.Load() == 1) != tc.toPython {
+				t.Errorf("%v: %d, %d refunds, Python reached %d", tc.outcome, rec.Code, len(refunds), h.python.hits.Load())
+			}
+			if tc.wantRPCs != "" && !bytes.Contains(rec.Body.Bytes(), []byte(tc.wantRPCs)) {
+				t.Errorf("%v: want %s in %s", tc.outcome, tc.wantRPCs, rec.Body.Bytes())
+			}
+			if tc.outcome == store.Unknown && !bytes.HasPrefix(rec.Body.Bytes(),
+				[]byte(`{"error":{"code":503,"message":"Authorization unavailable; retry","type":"service_unavailable",`)) {
+				t.Errorf("unknown: %s", rec.Body.Bytes())
+			}
+		}
 		h, c := baseDecide(t)
-		h.rows.insert = func(context.Context) store.InsertOutcome { return tc.outcome }
+		h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
+			return frontdoor.Authorized{Status: frontdoor.Admitted, EndOfLife: c.at()}
+		}
 		rec := h.send(t, c)
 		_, refunds, _ := h.admitter.seen()
-		if rec.Code != tc.status || len(refunds) != tc.refunds || (h.python.hits.Load() == 1) != tc.toPython {
-			t.Errorf("%v: %d, %d refunds, Python reached %d", tc.outcome, rec.Code, len(refunds), h.python.hits.Load())
+		if rec.Code != http.StatusTeapot || len(refunds) != 0 || len(h.rows.inserted()) != 0 ||
+			h.edge.DecideCounts().Passed[PassOwnerInvalid] != 1 {
+			t.Errorf("admitted with no envelope: %d, %d refunds, %d inserts", rec.Code, len(refunds), len(h.rows.inserted()))
 		}
-		if tc.wantRPCs != "" && !bytes.Contains(rec.Body.Bytes(), []byte(tc.wantRPCs)) {
-			t.Errorf("%v: want %s in %s", tc.outcome, tc.wantRPCs, rec.Body.Bytes())
-		}
-		if tc.outcome == store.Unknown && !bytes.HasPrefix(rec.Body.Bytes(),
-			[]byte(`{"error":{"code":503,"message":"Authorization unavailable; retry","type":"service_unavailable",`)) {
-			t.Errorf("unknown: %s", rec.Body.Bytes())
-		}
-	}
-	h, c := baseDecide(t)
-	h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
-		return frontdoor.Authorized{Status: frontdoor.Admitted, EndOfLife: c.at()}
-	}
-	rec := h.send(t, c)
-	_, refunds, _ := h.admitter.seen()
-	if rec.Code != http.StatusTeapot || len(refunds) != 0 || len(h.rows.inserted()) != 0 ||
-		h.edge.DecideCounts().Passed[PassOwnerInvalid] != 1 {
-		t.Errorf("admitted with no envelope: %d, %d refunds, %d inserts", rec.Code, len(refunds), len(h.rows.inserted()))
-	}
+	})
 }
 
 // refundContexts is a front door that keeps what was left of each refund's
@@ -506,7 +521,9 @@ func (f *refundContexts) Refund(ctx context.Context, r frontdoor.RefundOf) front
 	if at, bounded := ctx.Deadline(); bounded {
 		left = time.Until(at)
 	}
-	f.left, f.errs = append(f.left, left), append(f.errs, ctx.Err())
+	err := ctx.Err()
+	time.Sleep(time.Millisecond) // WaitDecide waits for it.
+	f.left, f.errs = append(f.left, left), append(f.errs, err)
 	return f.fakeAdmitter.Refund(ctx, r)
 }
 
@@ -516,8 +533,8 @@ func (f *refundContexts) Refund(ctx context.Context, r frontdoor.RefundOf) front
 func TestARefundHasItsWholeBudget(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	synctest.Test(t, func(t *testing.T) {
-		h := newDecideEdge(t, f, c, newLocalPython())
+	bubble.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, c, nil)
 		door := &refundContexts{fakeAdmitter: h.admitter}
 		h.holder.Bind(door)
 		ctx, hangUp := context.WithCancel(context.Background())
@@ -541,8 +558,8 @@ func TestARefundHasItsWholeBudget(t *testing.T) {
 func TestTheInFlightLimitIsPerLookupHash(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	synctest.Test(t, func(t *testing.T) {
-		h := newDecideEdge(t, f, c, newLocalPython())
+	bubble.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, c, nil)
 		h.policy.GatewayAuthorizeMaxInFlightPerKey = 2
 		release, entered := make(chan struct{}), make(chan struct{}, 2)
 		released := sync.OnceFunc(func() { close(release) })
@@ -677,7 +694,7 @@ func TestPythonsInFlightRefusalOfAnInFlightPassIsAPass(t *testing.T) {
 			PassWorkspaceNotEnabled, ClassWouldAdmit + ".402.payment_required", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
 				var mu sync.Mutex
 				var alerts []string
 				shadow := &DecideShadowConfig{Decides: &fakeDecides{}, Rows: &fakeRows{by: map[string]store.AuthorizationForCompare{}},
@@ -686,7 +703,7 @@ func TestPythonsInFlightRefusalOfAnInFlightPassIsAPass(t *testing.T) {
 						defer mu.Unlock()
 						alerts = append(alerts, kind+"|"+what)
 					}}
-				h := newDecideEdgeWith(t, f, c, newLocalPython(), shadow)
+				h := newDecideEdgeWith(t, f, c, nil, shadow)
 				allow, read := make(chan struct{}), make(chan struct{})
 				h.edge.full.cfg.Cache = &orderedShadowCache{KeyCache: h.cache, allow: allow, read: read}
 				if !tc.late {
@@ -790,8 +807,8 @@ func TestPythonsInFlightRefusalOfAnInFlightPassIsAPass(t *testing.T) {
 func TestTheDecideBudgetIsTheAdmitsDeadline(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	synctest.Test(t, func(t *testing.T) {
-		h := newDecideEdge(t, f, c, newLocalPython())
+	bubble.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, c, nil)
 		var deadline time.Time
 		h.admitter.authorize = func(ctx context.Context, a frontdoor.AuthorizeOf) frontdoor.Authorized {
 			deadline, _ = ctx.Deadline()
@@ -813,7 +830,7 @@ func TestTheDecideBudgetIsTheAdmitsDeadline(t *testing.T) {
 			t.Errorf("the admit's deadline %v after arrival, the pass after %v", d, took)
 		}
 
-		h = newDecideEdge(t, f, c, newLocalPython())
+		h = newDecideEdge(t, f, c, nil)
 		b := bootsOf(t, f, c)
 		b.slow = DecideBudget + 100*time.Millisecond
 		h.edge.cfg.Boots, h.edge.cfg.BootWait = b, 2*DecideBudget
@@ -846,8 +863,8 @@ func TestAnEnclaveThatHangsUpDoesNotCancelTheAdmitOrTheInsert(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
 	eol := endOfLifeOf(t, c)
-	synctest.Test(t, func(t *testing.T) {
-		h := newDecideEdge(t, f, c, newLocalPython())
+	bubble.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, c, nil)
 		ctx, hangUp := context.WithCancel(context.Background())
 		var admitLive, insertLive, insertDeadline atomic.Bool
 		h.admitter.authorize = func(actx context.Context, a frontdoor.AuthorizeOf) frontdoor.Authorized {
@@ -893,70 +910,72 @@ func TestAPassThatPythonRefusesEvictsTheKey(t *testing.T) {
 	padded := append([]byte(`{"pad":"`+strings.Repeat("x", 5<<10)+`",`), errorBody(402, capRefusal, "x")[1:]...)
 	atBound := capBodyOf(t, maxRefusalHead)
 	const none, all, key = "", "all", "key"
-	for _, tc := range []struct {
-		name    string
-		status  int
-		body    []byte
-		headers []string
-		evicts  string
-	}{
-		{"401", 401, errorBody(401, "invalid_api_key", "Invalid API key"), nil, all},
-		{"402", 402, errorBody(402, "payment_required", "x"), nil, all},
-		{"402 credit", 402, errorBody(402, creditRefusal, "Insufficient credits"), nil, all},
-		{"402 the key's cap", 402, capped, nil, key},
-		{"402 the key's cap, encoded", 402, capped, []string{"Content-Encoding", "identity"}, all},
-		{"402 the key's cap past the bytes read", 402, padded, nil, all},
-		{"402 the key's cap at the bound", 402, atBound, nil, key},
-		{"402 the key's cap a byte past the bound", 402, capBodyOf(t, maxRefusalHead+1), nil, all},
-		{"402 the key's cap at the bound, then more", 402, append(slices.Clone(atBound), 'x'), nil, all},
-		{"503 pause at the bound", 503, pauseBodyOf(t, maxRefusalHead), nil, all},
-		{"503 pause a byte past the bound", 503, pauseBodyOf(t, maxRefusalHead+1), nil, none},
-		{"403", 403, errorBody(403, "forbidden", "x"), nil, all},
-		{"503 pause", 503, pause, nil, all},
-		{"503", 503, errorBody(503, "service_unavailable", unavailableMessage), nil, none},
-		{"409", 409, errorBody(409, "conflict", "x"), nil, none},
-	} {
-		for _, chunked := range []bool{false, true} {
-			name := tc.name
-			if chunked {
-				name += ", chunked"
-			}
-			h, c := baseDecide(t)
-			h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
-				return frontdoor.Authorized{Status: frontdoor.Busy}
-			}
-			length := strconv.Itoa(len(tc.body))
-			if chunked {
-				length = ""
-			}
-			respond := func(w http.ResponseWriter) {
-				w.Header().Set("Content-Type", "application/json")
-				for i := 0; i+1 < len(tc.headers); i += 2 {
-					w.Header().Set(tc.headers[i], tc.headers[i+1])
-				}
-				if !chunked {
-					w.Header().Set("Content-Length", length)
-				}
-				w.WriteHeader(tc.status)
+	bubble.Test(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			status  int
+			body    []byte
+			headers []string
+			evicts  string
+		}{
+			{"401", 401, errorBody(401, "invalid_api_key", "Invalid API key"), nil, all},
+			{"402", 402, errorBody(402, "payment_required", "x"), nil, all},
+			{"402 credit", 402, errorBody(402, creditRefusal, "Insufficient credits"), nil, all},
+			{"402 the key's cap", 402, capped, nil, key},
+			{"402 the key's cap, encoded", 402, capped, []string{"Content-Encoding", "identity"}, all},
+			{"402 the key's cap past the bytes read", 402, padded, nil, all},
+			{"402 the key's cap at the bound", 402, atBound, nil, key},
+			{"402 the key's cap a byte past the bound", 402, capBodyOf(t, maxRefusalHead+1), nil, all},
+			{"402 the key's cap at the bound, then more", 402, append(slices.Clone(atBound), 'x'), nil, all},
+			{"503 pause at the bound", 503, pauseBodyOf(t, maxRefusalHead), nil, all},
+			{"503 pause a byte past the bound", 503, pauseBodyOf(t, maxRefusalHead+1), nil, none},
+			{"403", 403, errorBody(403, "forbidden", "x"), nil, all},
+			{"503 pause", 503, pause, nil, all},
+			{"503", 503, errorBody(503, "service_unavailable", unavailableMessage), nil, none},
+			{"409", 409, errorBody(409, "conflict", "x"), nil, none},
+		} {
+			for _, chunked := range []bool{false, true} {
+				name := tc.name
 				if chunked {
-					w.(http.Flusher).Flush()
+					name += ", chunked"
 				}
-				_, _ = w.Write(tc.body)
+				h, c := baseDecide(t)
+				h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
+					return frontdoor.Authorized{Status: frontdoor.Busy}
+				}
+				length := strconv.Itoa(len(tc.body))
+				if chunked {
+					length = ""
+				}
+				respond := func(w http.ResponseWriter) {
+					w.Header().Set("Content-Type", "application/json")
+					for i := 0; i+1 < len(tc.headers); i += 2 {
+						w.Header().Set(tc.headers[i], tc.headers[i+1])
+					}
+					if !chunked {
+						w.Header().Set("Content-Length", length)
+					}
+					w.WriteHeader(tc.status)
+					if chunked {
+						w.(http.Flusher).Flush()
+					}
+					_, _ = w.Write(tc.body)
+				}
+				h.python.respond.Store(&respond)
+				rec := h.send(t, c)
+				h.cache.mu.Lock()
+				evicted, keys, workspaces := slices.Clone(h.cache.evicted), slices.Clone(h.cache.keys),
+					slices.Clone(h.cache.workspaces)
+				h.cache.mu.Unlock()
+				if rec.Code != tc.status || !bytes.Equal(rec.Body.Bytes(), tc.body) ||
+					rec.Header().Get("Content-Length") != length {
+					t.Errorf("%s: the enclave got %d, Content-Length %q, %s", name, rec.Code,
+						rec.Header().Get("Content-Length"), rec.Body.Bytes())
+				}
+				evictedAs(t, name, tc.evicts, c, evicted, keys, workspaces)
 			}
-			h.python.respond.Store(&respond)
-			rec := h.send(t, c)
-			h.cache.mu.Lock()
-			evicted, keys, workspaces := slices.Clone(h.cache.evicted), slices.Clone(h.cache.keys),
-				slices.Clone(h.cache.workspaces)
-			h.cache.mu.Unlock()
-			if rec.Code != tc.status || !bytes.Equal(rec.Body.Bytes(), tc.body) ||
-				rec.Header().Get("Content-Length") != length {
-				t.Errorf("%s: the enclave got %d, Content-Length %q, %s", name, rec.Code,
-					rec.Header().Get("Content-Length"), rec.Body.Bytes())
-			}
-			evictedAs(t, name, tc.evicts, c, evicted, keys, workspaces)
 		}
-	}
+	})
 }
 
 // evictedAs checks what a request's refusal evicted: "all" its lookup hash
@@ -1058,68 +1077,71 @@ func TestARefusalCutShortIsNotPassedOnWhole(t *testing.T) {
 	cut := errors.New("the answer was cut short")
 	capped := errorBody(402, capRefusal, "API key spend limit exceeded")
 	pause := errorBody(503, "workspace_paused", pauseMessage)
-	for _, tc := range []struct {
-		status int
-		body   []byte
-		evicts bool
-	}{{402, capped, true}, {503, pause, false}} {
-		keep := len(tc.body) / 2
-		resp := &http.Response{StatusCode: tc.status, ContentLength: -1, Header: http.Header{},
-			Body: &cutBody{ReadCloser: io.NopCloser(bytes.NewReader(tc.body)), left: keep, err: cut}}
-		want := evictNone
-		if tc.evicts {
-			want = evictAll
-		}
-		scope := readAnswerScope(resp, nil)
-		if got, err := io.ReadAll(resp.Body); !errors.Is(err, cut) || !bytes.Equal(got, tc.body[:keep]) {
-			t.Errorf("%d cut short: the body passed on gave %q, %v; want its first %d bytes, then the failure",
-				tc.status, got, err, keep)
-		}
-		if got := scope.result(); got != want {
-			t.Errorf("%d cut short: scope %d, want %d", tc.status, got, want)
-		}
+	bubble.Test(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			status int
+			body   []byte
+			evicts bool
+		}{{402, capped, true}, {503, pause, false}} {
+			keep := len(tc.body) / 2
+			resp := &http.Response{StatusCode: tc.status, ContentLength: -1, Header: http.Header{},
+				Body: &cutBody{ReadCloser: io.NopCloser(bytes.NewReader(tc.body)), left: keep, err: cut}}
+			want := evictNone
+			if tc.evicts {
+				want = evictAll
+			}
+			scope := readAnswerScope(resp, nil)
+			if got, err := io.ReadAll(resp.Body); !errors.Is(err, cut) || !bytes.Equal(got, tc.body[:keep]) {
+				t.Errorf("%d cut short: the body passed on gave %q, %v; want its first %d bytes, then the failure",
+					tc.status, got, err, keep)
+			}
+			if got := scope.result(); got != want {
+				t.Errorf("%d cut short: scope %d, want %d", tc.status, got, want)
+			}
 
-		h, c := baseDecide(t)
-		h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
-			return frontdoor.Authorized{Status: frontdoor.Busy}
-		}
-		answer := answerWith(tc.status, tc.body)
-		h.python.respond.Store(&answer)
-		h.edge.proxy.Transport = cutTransport{base: h.edge.proxy.Transport, keep: keep, err: cut}
-		server := httptest.NewServer(h.edge)
-		req, err := http.NewRequest(http.MethodPost, server.URL+c.Request.Path, bytes.NewReader(c.body()))
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.Header = c.header()
-		got, readErr := func() ([]byte, error) {
-			r, err := server.Client().Do(req)
+			h, c := baseDecide(t)
+			h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
+				return frontdoor.Authorized{Status: frontdoor.Busy}
+			}
+			answer := answerWith(tc.status, tc.body)
+			h.python.respond.Store(&answer)
+			h.edge.proxy.Transport = cutTransport{base: h.edge.proxy.Transport, keep: keep, err: cut}
+			server, client := pipeEdgeServer(t, h.edge)
+			req, err := http.NewRequest(http.MethodPost, server.URL+c.Request.Path, bytes.NewReader(c.body()))
 			if err != nil {
-				return nil, err
+				t.Fatal(err)
 			}
-			defer func() { _ = r.Body.Close() }()
-			if r.StatusCode != tc.status {
-				t.Errorf("%d cut short: the enclave got %d", tc.status, r.StatusCode)
+			req.Header = c.header()
+			got, readErr := func() ([]byte, error) {
+				r, err := client.Do(req)
+				if err != nil {
+					return nil, err
+				}
+				defer func() { _ = r.Body.Close() }()
+				if r.StatusCode != tc.status {
+					t.Errorf("%d cut short: the enclave got %d", tc.status, r.StatusCode)
+				}
+				return io.ReadAll(r.Body)
+			}()
+			client.CloseIdleConnections()
+			server.Close()
+			h.edge.decider.refunds.Wait()
+			h.edge.decider.mixPending.Wait()
+			if readErr == nil || !bytes.Equal(got, tc.body[:keep]) {
+				t.Errorf("%d cut short: the enclave read %q, %v; want the answer broken off after %d bytes",
+					tc.status, got, readErr, keep)
 			}
-			return io.ReadAll(r.Body)
-		}()
-		server.Close()
-		h.edge.decider.refunds.Wait()
-		h.edge.decider.mixPending.Wait()
-		if readErr == nil || !bytes.Equal(got, tc.body[:keep]) {
-			t.Errorf("%d cut short: the enclave read %q, %v; want the answer broken off after %d bytes",
-				tc.status, got, readErr, keep)
+			h.cache.mu.Lock()
+			evicted, keys, workspaces := slices.Clone(h.cache.evicted), slices.Clone(h.cache.keys),
+				slices.Clone(h.cache.workspaces)
+			h.cache.mu.Unlock()
+			evicts := ""
+			if tc.evicts {
+				evicts = "all"
+			}
+			evictedAs(t, fmt.Sprintf("%d cut short", tc.status), evicts, c, evicted, keys, workspaces)
 		}
-		h.cache.mu.Lock()
-		evicted, keys, workspaces := slices.Clone(h.cache.evicted), slices.Clone(h.cache.keys),
-			slices.Clone(h.cache.workspaces)
-		h.cache.mu.Unlock()
-		evicts := ""
-		if tc.evicts {
-			evicts = "all"
-		}
-		evictedAs(t, fmt.Sprintf("%d cut short", tc.status), evicts, c, evicted, keys, workspaces)
-	}
+	})
 }
 
 // TestAnAnswerPassesOnAsItComes: reading what Python's answer says the
@@ -1133,111 +1155,115 @@ func TestARefusalCutShortIsNotPassedOnWhole(t *testing.T) {
 func TestAnAnswerPassesOnAsItComes(t *testing.T) {
 	capped := errorBody(402, capRefusal, "API key spend limit exceeded")
 	pause := errorBody(503, "workspace_paused", pauseMessage)
-	for _, tc := range []struct {
-		name     string
-		shadow   bool // the decide shadow alone, not the decide path
-		status   int
-		body     []byte
-		declared bool
-		evicts   string
-	}{
-		{"the decide path, a cap 402 of a declared length", false, 402, capped, true, "key"},
-		{"the decide path, a cap 402 chunked", false, 402, capped, false, "key"},
-		{"the decide path, a pause 503 of a declared length", false, 503, pause, true, "all"},
-		{"the decide path, a pause 503 chunked", false, 503, pause, false, "all"},
-		{"the shadow alone, a cap 402 of a declared length", true, 402, capped, true, "key"},
-		{"the shadow alone, a pause 503 chunked", true, 503, pause, false, "all"},
-	} {
-		f := authorizeGoldens(t)
-		c := authorizeCaseNamed(t, "answer:app_categories_empty")
-		var edge *Edge
-		var python *fakePython
-		var cache *recordingCache
-		var settle func()
-		if tc.shadow {
-			h := newFullEdge(t, f, c, nil, nil)
-			edge, python, cache, settle = h.edge, h.python, h.cache, h.edge.WaitDecideShadow
-		} else {
-			h := newDecideEdge(t, f, c, nil)
-			h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
-				return frontdoor.Authorized{Status: frontdoor.Busy}
+	bubble.Test(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			shadow   bool // the decide shadow alone, not the decide path
+			status   int
+			body     []byte
+			declared bool
+			evicts   string
+		}{
+			{"the decide path, a cap 402 of a declared length", false, 402, capped, true, "key"},
+			{"the decide path, a cap 402 chunked", false, 402, capped, false, "key"},
+			{"the decide path, a pause 503 of a declared length", false, 503, pause, true, "all"},
+			{"the decide path, a pause 503 chunked", false, 503, pause, false, "all"},
+			{"the shadow alone, a cap 402 of a declared length", true, 402, capped, true, "key"},
+			{"the shadow alone, a pause 503 chunked", true, 503, pause, false, "all"},
+		} {
+			f := authorizeGoldens(t)
+			c := authorizeCaseNamed(t, "answer:app_categories_empty")
+			var edge *Edge
+			var python *fakePython
+			var cache *recordingCache
+			var settle func()
+			if tc.shadow {
+				h := newFullEdge(t, f, c, nil, nil)
+				edge, python, cache, settle = h.edge, h.python, h.cache, h.edge.WaitDecideShadow
+			} else {
+				h := newDecideEdge(t, f, c, nil)
+				h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
+					return frontdoor.Authorized{Status: frontdoor.Busy}
+				}
+				edge, python, cache = h.edge, h.python, h.cache
+				settle = func() {
+					h.edge.decider.refunds.Wait()
+					h.edge.decider.mixPending.Wait()
+				}
 			}
-			edge, python, cache = h.edge, h.python, h.cache
-			settle = func() {
-				h.edge.decider.refunds.Wait()
-				h.edge.decider.mixPending.Wait()
+			half := len(tc.body) / 2
+			release := make(chan struct{})
+			var once sync.Once
+			let := func() { once.Do(func() { close(release) }) }
+			respond := func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "application/json")
+				if tc.declared {
+					w.Header().Set("Content-Length", strconv.Itoa(len(tc.body)))
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write(tc.body[:half])
+				w.(http.Flusher).Flush()
+				<-release
+				_, _ = w.Write(tc.body[half:])
 			}
-		}
-		half := len(tc.body) / 2
-		release := make(chan struct{})
-		var once sync.Once
-		let := func() { once.Do(func() { close(release) }) }
-		t.Cleanup(let)
-		respond := func(w http.ResponseWriter) {
-			w.Header().Set("Content-Type", "application/json")
-			if tc.declared {
-				w.Header().Set("Content-Length", strconv.Itoa(len(tc.body)))
-			}
-			w.WriteHeader(tc.status)
-			_, _ = w.Write(tc.body[:half])
-			w.(http.Flusher).Flush()
-			<-release
-			_, _ = w.Write(tc.body[half:])
-		}
-		python.respond.Store(&respond)
-		server := httptest.NewServer(edge)
-		req, err := http.NewRequest(http.MethodPost, server.URL+c.Request.Path, bytes.NewReader(c.body()))
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.Header = c.header()
-		type part struct {
-			status int
-			b      []byte
-			err    error
-		}
-		first, rest := make(chan part, 1), make(chan part, 1)
-		go func() {
-			r, err := server.Client().Do(req)
+			python.respond.Store(&respond)
+			server, client := pipeEdgeServer(t, edge)
+			t.Cleanup(let)
+			req, err := http.NewRequest(http.MethodPost, server.URL+c.Request.Path, bytes.NewReader(c.body()))
 			if err != nil {
-				first <- part{err: err}
-				rest <- part{err: err}
-				return
+				t.Fatal(err)
 			}
-			defer func() { _ = r.Body.Close() }()
-			b := make([]byte, half)
-			_, err = io.ReadFull(r.Body, b)
-			first <- part{status: r.StatusCode, b: b, err: err}
-			b, err = io.ReadAll(r.Body)
-			rest <- part{b: b, err: err}
-		}()
-		select {
-		case p := <-first:
-			if p.err != nil || p.status != tc.status || !bytes.Equal(p.b, tc.body[:half]) {
-				t.Errorf("%s: before Python finished, the enclave got %d %q, %v", tc.name, p.status, p.b, p.err)
+			req.Header = c.header()
+			type part struct {
+				status int
+				b      []byte
+				err    error
+			}
+			first, rest := make(chan part, 1), make(chan part, 1)
+			go func() {
+				r, err := client.Do(req)
+				if err != nil {
+					first <- part{err: err}
+					rest <- part{err: err}
+					return
+				}
+				defer func() { _ = r.Body.Close() }()
+				b := make([]byte, half)
+				_, err = io.ReadFull(r.Body, b)
+				first <- part{status: r.StatusCode, b: b, err: err}
+				b, err = io.ReadAll(r.Body)
+				rest <- part{b: b, err: err}
+			}()
+			select {
+			case p := <-first:
+				if p.err != nil || p.status != tc.status || !bytes.Equal(p.b, tc.body[:half]) {
+					t.Errorf("%s: before Python finished, the enclave got %d %q, %v", tc.name, p.status, p.b, p.err)
+				}
+				synctest.Wait()
+				cache.mu.Lock()
+				early := len(cache.evicted) + len(cache.keys) + len(cache.workspaces)
+				cache.mu.Unlock()
+				if early != 0 {
+					t.Errorf("%s: evicted before the body ended", tc.name)
+				}
+			case <-time.After(time.Minute):
+				t.Errorf("%s: the enclave had no status or first bytes before Python finished", tc.name)
+			}
+			let()
+			p := <-rest
+			client.CloseIdleConnections()
+			server.Close()
+			settle()
+			if p.err != nil || !bytes.Equal(p.b, tc.body[half:]) {
+				t.Errorf("%s: the rest of the answer came as %q, %v", tc.name, p.b, p.err)
 			}
 			cache.mu.Lock()
-			early := len(cache.evicted) + len(cache.keys) + len(cache.workspaces)
+			evicted, keys, workspaces := slices.Clone(cache.evicted), slices.Clone(cache.keys),
+				slices.Clone(cache.workspaces)
 			cache.mu.Unlock()
-			if early != 0 {
-				t.Errorf("%s: evicted before the body ended", tc.name)
-			}
-		case <-time.After(time.Minute):
-			t.Errorf("%s: the enclave had no status or first bytes before Python finished", tc.name)
+			evictedAs(t, tc.name, tc.evicts, c, evicted, keys, workspaces)
 		}
-		let()
-		p := <-rest
-		server.Close()
-		settle()
-		if p.err != nil || !bytes.Equal(p.b, tc.body[half:]) {
-			t.Errorf("%s: the rest of the answer came as %q, %v", tc.name, p.b, p.err)
-		}
-		cache.mu.Lock()
-		evicted, keys, workspaces := slices.Clone(cache.evicted), slices.Clone(cache.keys),
-			slices.Clone(cache.workspaces)
-		cache.mu.Unlock()
-		evictedAs(t, tc.name, tc.evicts, c, evicted, keys, workspaces)
-	}
+	})
 }
 
 // TestAnAnswersTrailersPassAsPythonSentThem: reading a refusal's body
@@ -1246,39 +1272,41 @@ func TestAnAnswerPassesOnAsItComes(t *testing.T) {
 // unannounced, as a trailer, and no Trailer header appears that Python did
 // not send; the eviction is the one the body calls for.
 func TestAnAnswersTrailersPassAsPythonSentThem(t *testing.T) {
-	for _, tc := range []struct {
-		status int
-		body   []byte
-		evicts string
-	}{
-		{402, errorBody(402, capRefusal, "API key spend limit exceeded"), "key"},
-		{503, errorBody(503, "workspace_paused", pauseMessage), "all"},
-	} {
-		h, c := baseDecide(t)
-		h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
-			return frontdoor.Authorized{Status: frontdoor.Busy}
+	bubble.Test(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			status int
+			body   []byte
+			evicts string
+		}{
+			{402, errorBody(402, capRefusal, "API key spend limit exceeded"), "key"},
+			{503, errorBody(503, "workspace_paused", pauseMessage), "all"},
+		} {
+			h, c := baseDecide(t)
+			h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
+				return frontdoor.Authorized{Status: frontdoor.Busy}
+			}
+			respond := func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				w.(http.Flusher).Flush()
+				_, _ = w.Write(tc.body)
+				w.Header().Set(http.TrailerPrefix+"X-Late", "after")
+			}
+			h.python.respond.Store(&respond)
+			rec := h.send(t, c)
+			got := rec.Result()
+			if rec.Code != tc.status || !bytes.Equal(rec.Body.Bytes(), tc.body) || got.Header.Get("Trailer") != "" ||
+				got.Trailer.Get("X-Late") != "after" {
+				t.Errorf("%d: the enclave got %d, Trailer header %q, trailers %v, %s", tc.status, rec.Code,
+					got.Header.Get("Trailer"), got.Trailer, rec.Body.Bytes())
+			}
+			h.cache.mu.Lock()
+			evicted, keys, workspaces := slices.Clone(h.cache.evicted), slices.Clone(h.cache.keys),
+				slices.Clone(h.cache.workspaces)
+			h.cache.mu.Unlock()
+			evictedAs(t, fmt.Sprintf("%d with a trailer", tc.status), tc.evicts, c, evicted, keys, workspaces)
 		}
-		respond := func(w http.ResponseWriter) {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(tc.status)
-			w.(http.Flusher).Flush()
-			_, _ = w.Write(tc.body)
-			w.Header().Set(http.TrailerPrefix+"X-Late", "after")
-		}
-		h.python.respond.Store(&respond)
-		rec := h.send(t, c)
-		got := rec.Result()
-		if rec.Code != tc.status || !bytes.Equal(rec.Body.Bytes(), tc.body) || got.Header.Get("Trailer") != "" ||
-			got.Trailer.Get("X-Late") != "after" {
-			t.Errorf("%d: the enclave got %d, Trailer header %q, trailers %v, %s", tc.status, rec.Code,
-				got.Header.Get("Trailer"), got.Trailer, rec.Body.Bytes())
-		}
-		h.cache.mu.Lock()
-		evicted, keys, workspaces := slices.Clone(h.cache.evicted), slices.Clone(h.cache.keys),
-			slices.Clone(h.cache.workspaces)
-		h.cache.mu.Unlock()
-		evictedAs(t, fmt.Sprintf("%d with a trailer", tc.status), tc.evicts, c, evicted, keys, workspaces)
-	}
+	})
 }
 
 // TestAChunkedRefusalPastTheBoundIsSettledAtOnce: a chunked 402 is known
@@ -1305,80 +1333,84 @@ func TestAChunkedRefusalPastTheBoundIsSettledAtOnce(t *testing.T) {
 		t.Errorf("to its end: %v, told %v", err, told)
 	}
 
-	h, c := baseDecide(t)
-	h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
-		return frontdoor.Authorized{Status: frontdoor.Busy}
-	}
-	release := make(chan struct{})
-	var once sync.Once
-	let := func() { once.Do(func() { close(release) }) }
-	past := maxRefusalHead + 1
-	respond := func(w http.ResponseWriter) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(402)
-		w.(http.Flusher).Flush()
-		_, _ = w.Write(body[:past])
-		w.(http.Flusher).Flush()
-		<-release
-		_, _ = w.Write(body[past:])
-	}
-	h.python.respond.Store(&respond)
-	server := httptest.NewServer(h.edge)
-	// Deferred after the close, so on any early return Python is let go
-	// first and the close does not wait on a handler held at release.
-	defer server.Close()
-	defer let()
-	req, err := http.NewRequest(http.MethodPost, server.URL+c.Request.Path, bytes.NewReader(c.body()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header = c.header()
-	type part struct {
-		b   []byte
-		err error
-	}
-	first, rest := make(chan part, 1), make(chan part, 1)
-	go func() {
-		r, err := server.Client().Do(req)
-		if err != nil {
-			first <- part{err: err}
-			rest <- part{err: err}
-			return
+	bubble.Test(t, func(t *testing.T) {
+		h, c := baseDecide(t)
+		h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
+			return frontdoor.Authorized{Status: frontdoor.Busy}
 		}
-		defer func() { _ = r.Body.Close() }()
-		b := make([]byte, past)
-		_, err = io.ReadFull(r.Body, b)
-		first <- part{b: b, err: err}
-		b, err = io.ReadAll(r.Body)
-		rest <- part{b: b, err: err}
-	}()
-	select {
-	case p := <-first:
+		release := make(chan struct{})
+		var once sync.Once
+		let := func() { once.Do(func() { close(release) }) }
+		past := maxRefusalHead + 1
+		respond := func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(402)
+			w.(http.Flusher).Flush()
+			_, _ = w.Write(body[:past])
+			w.(http.Flusher).Flush()
+			<-release
+			_, _ = w.Write(body[past:])
+		}
+		h.python.respond.Store(&respond)
+		server, client := pipeEdgeServer(t, h.edge)
+		// Deferred after the close, so on any early return Python is let go
+		// first and the close does not wait on a handler held at release.
+		defer server.Close()
+		defer client.CloseIdleConnections()
+		defer let()
+		req, err := http.NewRequest(http.MethodPost, server.URL+c.Request.Path, bytes.NewReader(c.body()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header = c.header()
+		type part struct {
+			b   []byte
+			err error
+		}
+		first, rest := make(chan part, 1), make(chan part, 1)
+		go func() {
+			r, err := client.Do(req)
+			if err != nil {
+				first <- part{err: err}
+				rest <- part{err: err}
+				return
+			}
+			defer func() { _ = r.Body.Close() }()
+			b := make([]byte, past)
+			_, err = io.ReadFull(r.Body, b)
+			first <- part{b: b, err: err}
+			b, err = io.ReadAll(r.Body)
+			rest <- part{b: b, err: err}
+		}()
+		select {
+		case p := <-first:
+			h.cache.mu.Lock()
+			evicted, keys, workspaces := slices.Clone(h.cache.evicted), slices.Clone(h.cache.keys),
+				slices.Clone(h.cache.workspaces)
+			h.cache.mu.Unlock()
+			if p.err != nil || !bytes.Equal(p.b, body[:past]) {
+				t.Errorf("the enclave's first %d bytes: %d bytes, %v; want Python's", past, len(p.b), p.err)
+			}
+			evictedAs(t, "a chunked 402 past the bound, before its end", "all", c, evicted, keys, workspaces)
+		case <-time.After(time.Minute):
+			t.Error("the enclave did not have the first bytes before Python finished")
+		}
+		let()
+		if p := <-rest; p.err != nil || !bytes.Equal(p.b, body[past:]) {
+			t.Errorf("the rest of the answer came as %d bytes, %v; want %d bytes", len(p.b), p.err, len(body)-past)
+		}
+		// The server's close waits for the handler, so the decide path's
+		// hand-off (it adds to mixPending) happens before the waits below.
+		client.CloseIdleConnections()
+		server.Close()
+		h.edge.decider.refunds.Wait()
+		h.edge.decider.mixPending.Wait()
 		h.cache.mu.Lock()
 		evicted, keys, workspaces := slices.Clone(h.cache.evicted), slices.Clone(h.cache.keys),
 			slices.Clone(h.cache.workspaces)
 		h.cache.mu.Unlock()
-		if p.err != nil || !bytes.Equal(p.b, body[:past]) {
-			t.Errorf("the enclave's first %d bytes: %d bytes, %v; want Python's", past, len(p.b), p.err)
-		}
-		evictedAs(t, "a chunked 402 past the bound, before its end", "all", c, evicted, keys, workspaces)
-	case <-time.After(time.Minute):
-		t.Error("the enclave did not have the first bytes before Python finished")
-	}
-	let()
-	if p := <-rest; p.err != nil || !bytes.Equal(p.b, body[past:]) {
-		t.Errorf("the rest of the answer came as %d bytes, %v; want %d bytes", len(p.b), p.err, len(body)-past)
-	}
-	// The server's close waits for the handler, so the decide path's
-	// hand-off (it adds to mixPending) happens before the waits below.
-	server.Close()
-	h.edge.decider.refunds.Wait()
-	h.edge.decider.mixPending.Wait()
-	h.cache.mu.Lock()
-	evicted, keys, workspaces := slices.Clone(h.cache.evicted), slices.Clone(h.cache.keys),
-		slices.Clone(h.cache.workspaces)
-	h.cache.mu.Unlock()
-	evictedAs(t, "a chunked 402 past the bound, after its end", "all", c, evicted, keys, workspaces)
+		evictedAs(t, "a chunked 402 past the bound, after its end", "all", c, evicted, keys, workspaces)
+	})
 }
 
 // closingBody gives its bytes, then holds a read until it is closed: that
@@ -1575,31 +1607,34 @@ func TestAnAnswerScopeReadsOnlyWhatItMust(t *testing.T) {
 // owner and inserts nothing for a request it would decide; Python answers
 // it. On but with the decide row off, it passes too (decide.off).
 func TestTheDecidePathIsDark(t *testing.T) {
-	h, c := baseDecide(t)
-	upstream, _ := url.Parse(h.python.server.URL)
-	f := authorizeGoldens(t)
-	off, err := New(Config{Token: f.InternalToken, Upstream: upstream, Boots: bootsOf(t, f, c),
-		Clock: func() time.Time { return c.at() }, Transport: h.python.transport, Admitter: h.holder})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if off.DecideOn() || off.decider != nil {
-		t.Fatal("the default decides")
-	}
-	rec := httptest.NewRecorder()
-	off.ServeHTTP(rec, request(c, context.Background()))
-	asked, _, _ := h.admitter.seen()
-	if rec.Code != http.StatusTeapot || len(asked) != 0 || len(h.rows.inserted()) != 0 {
-		t.Fatalf("off: %d, %d admits", rec.Code, len(asked))
-	}
-	view := DecideView{Rows: map[DecideKey]bool{}, ReadAt: c.at(), MaxAge: decideStaleness * DecideEvery}
-	h.edge.decider.decides.current.Store(&view)
-	if rec := h.send(t, c); rec.Code != http.StatusTeapot || h.edge.DecideCounts().Passed[PassDecideOff] != 1 {
-		t.Fatalf("decide row off: %d %+v", rec.Code, h.edge.DecideCounts())
-	}
-	if _, err := New(Config{Token: "t", Upstream: upstream, Boots: &boots{}, Decide: &DecideConfig{}}); err == nil {
-		t.Fatal("a decide path with no snapshot or policy was made")
-	}
+	bubble.Test(t, func(t *testing.T) {
+		h, c := baseDecide(t)
+		upstream, _ := url.Parse(h.python.server.URL)
+		f := authorizeGoldens(t)
+		off, err := New(Config{Token: f.InternalToken, Upstream: upstream, Boots: bootsOf(t, f, c),
+			Clock: func() time.Time { return c.at() }, Transport: h.python.transport, Admitter: h.holder})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(off.FlushPasses)
+		if off.DecideOn() || off.decider != nil {
+			t.Fatal("the default decides")
+		}
+		rec := httptest.NewRecorder()
+		off.ServeHTTP(rec, request(c, context.Background()))
+		asked, _, _ := h.admitter.seen()
+		if rec.Code != http.StatusTeapot || len(asked) != 0 || len(h.rows.inserted()) != 0 {
+			t.Fatalf("off: %d, %d admits", rec.Code, len(asked))
+		}
+		view := DecideView{Rows: map[DecideKey]bool{}, ReadAt: c.at(), MaxAge: decideStaleness * DecideEvery}
+		h.edge.decider.decides.current.Store(&view)
+		if rec := h.send(t, c); rec.Code != http.StatusTeapot || h.edge.DecideCounts().Passed[PassDecideOff] != 1 {
+			t.Fatalf("decide row off: %d %+v", rec.Code, h.edge.DecideCounts())
+		}
+		if _, err := New(Config{Token: "t", Upstream: upstream, Boots: &boots{}, Decide: &DecideConfig{}}); err == nil {
+			t.Fatal("a decide path with no snapshot or policy was made")
+		}
+	})
 }
 
 // TestOnlyAdmitHandsOutADecision: the decision a Decided holds is named
@@ -1708,70 +1743,72 @@ func (a *alerts) taken() map[string][]string {
 // raise AlertUnavailableSustained, and a period with a 200 and none resets
 // the run. A period of 200s alone raises nothing.
 func TestUnavailableAnswersAreCountedByCodeAndAlerted(t *testing.T) {
-	h, c := baseDecide(t)
-	var raised alerts
-	h.edge.decider.cfg.Alert = raised.raise
-	unknown := func(code codes.Code) {
-		h.rows.insert, h.rows.code = func(context.Context) store.InsertOutcome { return store.Unknown }, code
-		if rec := h.send(t, c); rec.Code != http.StatusServiceUnavailable {
-			t.Fatalf("an unknown insert: %d", rec.Code)
+	bubble.Test(t, func(t *testing.T) {
+		h, c := baseDecide(t)
+		var raised alerts
+		h.edge.decider.cfg.Alert = raised.raise
+		unknown := func(code codes.Code) {
+			h.rows.insert, h.rows.code = func(context.Context) store.InsertOutcome { return store.Unknown }, code
+			if rec := h.send(t, c); rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("an unknown insert: %d", rec.Code)
+			}
 		}
-	}
-	h.edge.decider.flush()
-	if got := raised.taken(); len(got) != 0 {
-		t.Fatalf("an empty period alerts: %v", got)
-	}
-	h.rows.insert, h.rows.code = func(context.Context) store.InsertOutcome { return store.Inserted }, codes.OK
-	if rec := h.send(t, c); rec.Code != http.StatusOK {
-		t.Fatalf("an insert: %d", rec.Code)
-	}
-	h.edge.decider.flush()
-	if got := raised.taken(); len(got) != 0 {
-		t.Fatalf("a period of 200s alerts: %v", got)
-	}
-	unknown(codes.FailedPrecondition)
-	unknown(codes.FailedPrecondition)
-	unknown(codes.DeadlineExceeded)
-	counts := h.edge.DecideCounts()
-	if counts.Unavailable != 3 || !maps.Equal(counts.UnavailableByCode,
-		map[string]int64{"failed_precondition": 2, "deadline_exceeded": 1}) {
-		t.Fatalf("the counts: %+v", counts)
-	}
-	h.edge.decider.flush()
-	if !strings.Contains(h.logs.all(), `fastpath edge decide: answered=0 read_back=0 unavailable=3 refunded=0 `+
-		`refund_failed=0 unavailable_by_code={"deadline_exceeded":1,"failed_precondition":2} passed={} slow={}`) {
-		t.Fatalf("the period's line: %s", h.logs.all())
-	}
-	got := raised.taken()
-	if len(got) != 1 || len(got[AlertUnavailable]) != 1 ||
-		!strings.Contains(got[AlertUnavailable][0], `edge decide: the edge answered 3 authorizes unavailable`) ||
-		!strings.Contains(got[AlertUnavailable][0], `{"deadline_exceeded":1,"failed_precondition":2}`) {
-		t.Fatalf("the first period's alerts: %v", got)
-	}
-	// Two more periods running: the third is sustained.
-	unknown(codes.FailedPrecondition)
-	h.edge.decider.flush()
-	if got := raised.taken(); len(got) != 1 || len(got[AlertUnavailable]) != 1 {
-		t.Fatalf("the second period's alerts: %v", got)
-	}
-	unknown(codes.FailedPrecondition)
-	h.edge.decider.flush()
-	got = raised.taken()
-	if len(got) != 2 || len(got[AlertUnavailable]) != 1 || len(got[AlertUnavailableSustained]) != 1 ||
-		!strings.Contains(got[AlertUnavailableSustained][0], `in 3 periods with no 200 between them`) ||
-		!strings.Contains(got[AlertUnavailableSustained][0], `{"failed_precondition":1}`) {
-		t.Fatalf("the third period's alerts: %v", got)
-	}
-	// A period with a 200 and no unavailable answer resets the run: the
-	// next one is not sustained.
-	h.rows.insert, h.rows.code = func(context.Context) store.InsertOutcome { return store.Inserted }, codes.OK
-	h.send(t, c)
-	h.edge.decider.flush()
-	unknown(codes.Unavailable)
-	h.edge.decider.flush()
-	if got := raised.taken(); len(got) != 1 || len(got[AlertUnavailable]) != 1 {
-		t.Fatalf("after a quiet period: %v", got)
-	}
+		h.edge.decider.flush()
+		if got := raised.taken(); len(got) != 0 {
+			t.Fatalf("an empty period alerts: %v", got)
+		}
+		h.rows.insert, h.rows.code = func(context.Context) store.InsertOutcome { return store.Inserted }, codes.OK
+		if rec := h.send(t, c); rec.Code != http.StatusOK {
+			t.Fatalf("an insert: %d", rec.Code)
+		}
+		h.edge.decider.flush()
+		if got := raised.taken(); len(got) != 0 {
+			t.Fatalf("a period of 200s alerts: %v", got)
+		}
+		unknown(codes.FailedPrecondition)
+		unknown(codes.FailedPrecondition)
+		unknown(codes.DeadlineExceeded)
+		counts := h.edge.DecideCounts()
+		if counts.Unavailable != 3 || !maps.Equal(counts.UnavailableByCode,
+			map[string]int64{"failed_precondition": 2, "deadline_exceeded": 1}) {
+			t.Fatalf("the counts: %+v", counts)
+		}
+		h.edge.decider.flush()
+		if !strings.Contains(h.logs.all(), `fastpath edge decide: answered=0 read_back=0 unavailable=3 refunded=0 `+
+			`refund_failed=0 unavailable_by_code={"deadline_exceeded":1,"failed_precondition":2} passed={} slow={}`) {
+			t.Fatalf("the period's line: %s", h.logs.all())
+		}
+		got := raised.taken()
+		if len(got) != 1 || len(got[AlertUnavailable]) != 1 ||
+			!strings.Contains(got[AlertUnavailable][0], `edge decide: the edge answered 3 authorizes unavailable`) ||
+			!strings.Contains(got[AlertUnavailable][0], `{"deadline_exceeded":1,"failed_precondition":2}`) {
+			t.Fatalf("the first period's alerts: %v", got)
+		}
+		// Two more periods running: the third is sustained.
+		unknown(codes.FailedPrecondition)
+		h.edge.decider.flush()
+		if got := raised.taken(); len(got) != 1 || len(got[AlertUnavailable]) != 1 {
+			t.Fatalf("the second period's alerts: %v", got)
+		}
+		unknown(codes.FailedPrecondition)
+		h.edge.decider.flush()
+		got = raised.taken()
+		if len(got) != 2 || len(got[AlertUnavailable]) != 1 || len(got[AlertUnavailableSustained]) != 1 ||
+			!strings.Contains(got[AlertUnavailableSustained][0], `in 3 periods with no 200 between them`) ||
+			!strings.Contains(got[AlertUnavailableSustained][0], `{"failed_precondition":1}`) {
+			t.Fatalf("the third period's alerts: %v", got)
+		}
+		// A period with a 200 and no unavailable answer resets the run: the
+		// next one is not sustained.
+		h.rows.insert, h.rows.code = func(context.Context) store.InsertOutcome { return store.Inserted }, codes.OK
+		h.send(t, c)
+		h.edge.decider.flush()
+		unknown(codes.Unavailable)
+		h.edge.decider.flush()
+		if got := raised.taken(); len(got) != 1 || len(got[AlertUnavailable]) != 1 {
+			t.Fatalf("after a quiet period: %v", got)
+		}
+	})
 }
 
 // TestUnavailableAmongAnswersStaysSustained: a period with 200s and an
@@ -1781,33 +1818,35 @@ func TestUnavailableAnswersAreCountedByCodeAndAlerted(t *testing.T) {
 // (infra/fastpath_alerts.tf, fastpath_alert_kinds_unnotified), so under dense
 // traffic only this rule makes a persistent partial fault page.
 func TestUnavailableAmongAnswersStaysSustained(t *testing.T) {
-	h, c := baseDecide(t)
-	var raised alerts
-	h.edge.decider.cfg.Alert = raised.raise
-	period := func() map[string][]string {
-		for range 3 {
-			h.rows.insert, h.rows.code = func(context.Context) store.InsertOutcome { return store.Inserted }, codes.OK
-			if rec := h.send(t, c); rec.Code != http.StatusOK {
-				t.Fatalf("an insert: %d", rec.Code)
+	bubble.Test(t, func(t *testing.T) {
+		h, c := baseDecide(t)
+		var raised alerts
+		h.edge.decider.cfg.Alert = raised.raise
+		period := func() map[string][]string {
+			for range 3 {
+				h.rows.insert, h.rows.code = func(context.Context) store.InsertOutcome { return store.Inserted }, codes.OK
+				if rec := h.send(t, c); rec.Code != http.StatusOK {
+					t.Fatalf("an insert: %d", rec.Code)
+				}
+			}
+			h.rows.insert, h.rows.code = func(context.Context) store.InsertOutcome { return store.Unknown }, codes.DeadlineExceeded
+			if rec := h.send(t, c); rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("an unknown insert: %d", rec.Code)
+			}
+			h.edge.decider.flush()
+			return raised.taken()
+		}
+		for i := 1; i < SustainedPeriods; i++ {
+			if got := period(); len(got) != 1 || len(got[AlertUnavailable]) != 1 {
+				t.Fatalf("period %d's alerts: %v", i, got)
 			}
 		}
-		h.rows.insert, h.rows.code = func(context.Context) store.InsertOutcome { return store.Unknown }, codes.DeadlineExceeded
-		if rec := h.send(t, c); rec.Code != http.StatusServiceUnavailable {
-			t.Fatalf("an unknown insert: %d", rec.Code)
+		got := period()
+		if len(got) != 2 || len(got[AlertUnavailable]) != 1 || len(got[AlertUnavailableSustained]) != 1 ||
+			!strings.Contains(got[AlertUnavailableSustained][0], `in 3 periods with no 200 between them`) {
+			t.Fatalf("the third mixed period's alerts: %v", got)
 		}
-		h.edge.decider.flush()
-		return raised.taken()
-	}
-	for i := 1; i < SustainedPeriods; i++ {
-		if got := period(); len(got) != 1 || len(got[AlertUnavailable]) != 1 {
-			t.Fatalf("period %d's alerts: %v", i, got)
-		}
-	}
-	got := period()
-	if len(got) != 2 || len(got[AlertUnavailable]) != 1 || len(got[AlertUnavailableSustained]) != 1 ||
-		!strings.Contains(got[AlertUnavailableSustained][0], `in 3 periods with no 200 between them`) {
-		t.Fatalf("the third mixed period's alerts: %v", got)
-	}
+	})
 }
 
 // TestSlowPassesAreCountedAndAlerted (decision 12, G12): a pass that spent
@@ -1820,8 +1859,8 @@ func TestUnavailableAmongAnswersStaysSustained(t *testing.T) {
 func TestSlowPassesAreCountedAndAlerted(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	synctest.Test(t, func(t *testing.T) {
-		h := newDecideEdge(t, f, c, newLocalPython())
+	bubble.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, c, nil)
 		var raised alerts
 		h.edge.decider.cfg.Alert = raised.raise
 		h.rows.insert = func(context.Context) store.InsertOutcome { return store.Failed }
@@ -1832,33 +1871,45 @@ func TestSlowPassesAreCountedAndAlerted(t *testing.T) {
 		if c := h.edge.DecideCounts(); len(c.Slow) != 0 || len(raised.taken()) != 0 {
 			t.Fatalf("a fast pass is slow: %+v", c)
 		}
-		// The insert takes twice the threshold, and nothing else a tenth of
-		// it: the pass is slow in its admission.
+		// The insert takes the threshold, and nothing else any time: that is not
+		// slow. A nanosecond more is, and the pass is slow in its admission.
 		h.edge.decider.slowAtEdge = 100 * time.Millisecond
-		h.rows.insert = func(context.Context) store.InsertOutcome {
-			time.Sleep(2 * h.edge.decider.slowAtEdge)
-			return store.Failed
+		insertTakes := func(took time.Duration) {
+			h.rows.insert = func(context.Context) store.InsertOutcome {
+				time.Sleep(took)
+				return store.Failed
+			}
+			h.send(t, c)
 		}
-		h.send(t, c)
+		insertTakes(100 * time.Millisecond)
+		if got := h.edge.DecideCounts().Slow; len(got) != 0 {
+			t.Fatalf("slow at the threshold: %v", got)
+		}
+		insertTakes(100*time.Millisecond + 1)
 		if got := h.edge.DecideCounts().Slow; !maps.Equal(got, map[string]int64{"at_edge": 1, "at_edge.admit": 1}) {
 			t.Fatalf("slow at the edge: %v", got)
 		}
 		h.rows.insert = func(context.Context) store.InsertOutcome { return store.Failed }
-		h.edge.decider.slowAtEdge, h.edge.decider.slowInAll = SlowAtEdge, 0
-		h.python.respond.Store(func() *func(http.ResponseWriter) {
+		h.edge.decider.slowAtEdge, h.edge.decider.slowInAll = SlowAtEdge, 100*time.Millisecond
+		pythonTakes := func(took time.Duration) {
 			respond := answerWith(http.StatusTeapot, []byte(`{"python":true}`))
 			f := func(w http.ResponseWriter) {
-				time.Sleep(time.Millisecond)
+				time.Sleep(took)
 				respond(w)
 			}
-			return &f
-		}())
-		h.send(t, c)
+			h.python.respond.Store(&f)
+			h.send(t, c)
+		}
+		pythonTakes(100 * time.Millisecond)
+		if got := h.edge.DecideCounts().Slow["in_all"]; got != 0 {
+			t.Fatalf("slow in all at the threshold: %d", got)
+		}
+		pythonTakes(100*time.Millisecond + 1)
 		// Python not reached: it took the request and hung up with no answer,
 		// and the proxy's failure is the pass's end.
 		python, pl := newPipeServer(10041, false, nil, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 			_, _ = io.Copy(io.Discard, r.Body)
-			time.Sleep(time.Millisecond)
+			time.Sleep(100*time.Millisecond + 1)
 			panic(http.ErrAbortHandler)
 		}))
 		defer python.Close()
@@ -1874,12 +1925,12 @@ func TestSlowPassesAreCountedAndAlerted(t *testing.T) {
 		}
 		h.edge.decider.flush()
 		if !strings.Contains(h.logs.all(),
-			`passed={"insert.failed":3} slow={"at_edge":1,"at_edge.admit":1,"in_all":2}`) {
+			`passed={"insert.failed":5} slow={"at_edge":1,"at_edge.admit":1,"in_all":2}`) {
 			t.Fatalf("the period's line: %s", h.logs.all())
 		}
 		got := raised.taken()
 		if len(got) != 1 || len(got[AlertSlowPass]) != 1 || !strings.Contains(got[AlertSlowPass][0],
-			`forwarded passes over 1s at the edge (at_edge) or over 0s in all (in_all): `+
+			`forwarded passes over 1s at the edge (at_edge) or over 100ms in all (in_all): `+
 				`{"at_edge":1,"at_edge.admit":1,"in_all":2}; each at_edge pass is counted again under the phase`) {
 			t.Fatalf("the alerts: %v", got)
 		}
@@ -1906,12 +1957,12 @@ func (b *slowBody) Read(p []byte) (int, error) {
 // not the one signed), with no owner, insert or budget reason beside it;
 // the next request reads the boot from the cache and counts nothing. A
 // body read slowly is the body's. A fast pass counts nothing. Runs inside
-// a synctest bubble with newLocalPython (requests sent sequentially) so
+// a synctest bubble with requests sent sequentially so
 // every phase's duration is exact and zero outside the delayed step.
 func TestASlowPassIsCountedUnderItsPhase(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		const threshold = 100 * time.Millisecond
 		unsigned := func(body io.Reader) *http.Request {
 			req := request(c, context.Background())
@@ -1927,7 +1978,7 @@ func TestASlowPassIsCountedUnderItsPhase(t *testing.T) {
 
 		// A fast pass: the insert fails, the boot read and the body take no
 		// time, and the contract's threshold holds.
-		h := newDecideEdge(t, f, c, newLocalPython())
+		h := newDecideEdge(t, f, c, nil)
 		h.rows.insert = func(context.Context) store.InsertOutcome { return store.Failed }
 		if code := h.send(t, c).Code; code != http.StatusTeapot || h.edge.DecideCounts().Passed[PassInsertFailed] != 1 {
 			t.Fatalf("a failed insert: %d, counts %+v", code, h.edge.DecideCounts())
@@ -1938,7 +1989,7 @@ func TestASlowPassIsCountedUnderItsPhase(t *testing.T) {
 
 		// A cold boot read twice the threshold, the pipeline passing on the
 		// signature: the boot's, with zero fake-clock time outside the boot read.
-		h = newDecideEdge(t, f, c, newLocalPython())
+		h = newDecideEdge(t, f, c, nil)
 		var raised alerts
 		h.edge.decider.cfg.Alert = raised.raise
 		b := bootsOf(t, f, c)
@@ -1996,7 +2047,7 @@ func TestASlowPassIsCountedUnderItsPhase(t *testing.T) {
 
 		// A body whose read takes twice the threshold, the insert failing: the
 		// body's.
-		h = newDecideEdge(t, f, c, newLocalPython())
+		h = newDecideEdge(t, f, c, nil)
 		h.rows.insert = func(context.Context) store.InsertOutcome { return store.Failed }
 		h.edge.decider.slowAtEdge = threshold
 		req := request(c, context.Background())
@@ -2123,12 +2174,12 @@ func slowOwnTotal(dp *decider) int64 {
 func TestALoneSlowBodyReadRaisesNoAlert(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		const threshold = 250 * time.Millisecond
 		var raised alerts
 		failed := func(context.Context) store.InsertOutcome { return store.Failed }
 		edge := func() *decideEdge {
-			h := newDecideEdge(t, f, c, newLocalPython())
+			h := newDecideEdge(t, f, c, nil)
 			h.edge.decider.cfg.Alert = raised.raise
 			h.edge.decider.slowAtEdge = threshold
 			h.rows.insert = failed
@@ -2201,16 +2252,16 @@ func TestALoneSlowBodyReadRaisesNoAlert(t *testing.T) {
 // A pass whose boot read is its longest phase but whose time outside it
 // (here a slow body read) is over the threshold is the edge's own and
 // raises AlertSlowPass at once, with slowOwn 1, and only in its period.
-// Runs inside a synctest bubble with newLocalPython (requests sent
-// sequentially) so phase durations are exact under the fake clock.
+// Runs inside a synctest bubble with requests sent
+// sequentially so phase durations are exact under the fake clock.
 func TestALoneSlowBootReadRaisesNoAlert(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		const threshold = 150 * time.Millisecond
 		var raised alerts
 		edge := func() (*decideEdge, *boots) {
-			h := newDecideEdge(t, f, c, newLocalPython())
+			h := newDecideEdge(t, f, c, nil)
 			h.edge.decider.cfg.Alert = raised.raise
 			h.edge.decider.slowAtEdge = threshold
 			b := bootsOf(t, f, c)
@@ -2280,51 +2331,53 @@ func TestALoneSlowBootReadRaisesNoAlert(t *testing.T) {
 // and is no at_edge.body for the window: a lone body pass after it raises
 // nothing.
 func TestSlowBodyReadsAlertInPairsWithinTenPeriods(t *testing.T) {
-	h, _ := baseDecide(t)
-	dp := h.edge.decider
-	var raised alerts
-	dp.cfg.Alert = raised.raise
-	body := func(n int) {
-		for range n {
-			dp.count(func(t *decideTally) { t.slow["at_edge"]++; t.slow["at_edge."+SlowPhaseBody]++ })
+	bubble.Test(t, func(t *testing.T) {
+		h, _ := baseDecide(t)
+		dp := h.edge.decider
+		var raised alerts
+		dp.cfg.Alert = raised.raise
+		body := func(n int) {
+			for range n {
+				dp.count(func(t *decideTally) { t.slow["at_edge"]++; t.slow["at_edge."+SlowPhaseBody]++ })
+			}
 		}
-	}
-	own := func(phase string) {
-		dp.count(func(t *decideTally) { t.slow["at_edge"]++; t.slow["at_edge."+phase]++; t.slowOwn++ })
-	}
-	quiet := func(periods int) {
-		for range periods {
+		own := func(phase string) {
+			dp.count(func(t *decideTally) { t.slow["at_edge"]++; t.slow["at_edge."+phase]++; t.slowOwn++ })
+		}
+		quiet := func(periods int) {
+			for range periods {
+				dp.flush()
+			}
+		}
+		step := func(name string, alerted bool, recent int) {
+			t.Helper()
 			dp.flush()
+			expectSlowAlert(t, &raised, name, alerted, recent)
 		}
-	}
-	step := func(name string, alerted bool, recent int) {
-		t.Helper()
-		dp.flush()
-		expectSlowAlert(t, &raised, name, alerted, recent)
-	}
 
-	body(1)
-	step("a lone body read", false, 0)
-	body(1)
-	step("a second in the next period", true, 2)
-	quiet(8)
-	body(1)
-	step("a second nine periods on", true, 2)
-	quiet(9)
-	body(1)
-	step("one ten periods on", false, 0)
-	quiet(10)
-	body(2)
-	step("two in one period", true, 2)
-	quiet(10)
-	own(SlowPhaseBoot)
-	step("the edge's own boot read", true, 0)
-	step("the period after it", false, 0)
-	own(SlowPhaseAdmit)
-	step("the edge's own admission", true, 0)
-	quiet(2)
-	body(1)
-	step("a lone body read after the edge's own", false, 0)
+		body(1)
+		step("a lone body read", false, 0)
+		body(1)
+		step("a second in the next period", true, 2)
+		quiet(8)
+		body(1)
+		step("a second nine periods on", true, 2)
+		quiet(9)
+		body(1)
+		step("one ten periods on", false, 0)
+		quiet(10)
+		body(2)
+		step("two in one period", true, 2)
+		quiet(10)
+		own(SlowPhaseBoot)
+		step("the edge's own boot read", true, 0)
+		step("the period after it", false, 0)
+		own(SlowPhaseAdmit)
+		step("the edge's own admission", true, 0)
+		quiet(2)
+		body(1)
+		step("a lone body read after the edge's own", false, 0)
+	})
 }
 
 // TestSlowBootReadsAlertInPairsWithinTenPeriods: the boot window, on counts
@@ -2335,77 +2388,81 @@ func TestSlowBodyReadsAlertInPairsWithinTenPeriods(t *testing.T) {
 // other, in separate periods or in the same period. An own boot pass
 // (slowOwn set) still raises AlertSlowPass at once and only in its period.
 func TestSlowBootReadsAlertInPairsWithinTenPeriods(t *testing.T) {
-	h, _ := baseDecide(t)
-	dp := h.edge.decider
-	var raised alerts
-	dp.cfg.Alert = raised.raise
-	body := func(n int) {
-		for range n {
-			dp.count(func(t *decideTally) { t.slow["at_edge"]++; t.slow["at_edge."+SlowPhaseBody]++ })
+	bubble.Test(t, func(t *testing.T) {
+		h, _ := baseDecide(t)
+		dp := h.edge.decider
+		var raised alerts
+		dp.cfg.Alert = raised.raise
+		body := func(n int) {
+			for range n {
+				dp.count(func(t *decideTally) { t.slow["at_edge"]++; t.slow["at_edge."+SlowPhaseBody]++ })
+			}
 		}
-	}
-	boot := func(n int) {
-		for range n {
-			dp.count(func(t *decideTally) { t.slow["at_edge"]++; t.slow["at_edge."+SlowPhaseBoot]++ })
+		boot := func(n int) {
+			for range n {
+				dp.count(func(t *decideTally) { t.slow["at_edge"]++; t.slow["at_edge."+SlowPhaseBoot]++ })
+			}
 		}
-	}
-	own := func(phase string) {
-		dp.count(func(t *decideTally) { t.slow["at_edge"]++; t.slow["at_edge."+phase]++; t.slowOwn++ })
-	}
-	quiet := func(periods int) {
-		for range periods {
+		own := func(phase string) {
+			dp.count(func(t *decideTally) { t.slow["at_edge"]++; t.slow["at_edge."+phase]++; t.slowOwn++ })
+		}
+		quiet := func(periods int) {
+			for range periods {
+				dp.flush()
+			}
+		}
+		step := func(name string, alerted bool, recent int) {
+			t.Helper()
 			dp.flush()
+			expectSlowBootAlert(t, &raised, name, alerted, recent)
 		}
-	}
-	step := func(name string, alerted bool, recent int) {
-		t.Helper()
-		dp.flush()
-		expectSlowBootAlert(t, &raised, name, alerted, recent)
-	}
 
-	boot(1)
-	step("a lone boot read", false, 0)
-	boot(1)
-	step("a second in the next period", true, 2)
-	boot(1)
-	step("a third in the next period", true, 3)
-	quiet(8)
-	boot(1)
-	step("a second nine periods on", true, 2)
-	quiet(9)
-	boot(1)
-	step("one ten periods on", false, 0)
-	quiet(10)
-	boot(2)
-	step("two in one period", true, 2)
-	quiet(10)
-	body(1)
-	step("a lone body read before a boot read", false, 0)
-	boot(1)
-	step("a lone boot read after a body read", false, 0)
-	quiet(10)
-	body(1)
-	boot(1)
-	step("a body and a boot in the same period", false, 0)
-	quiet(10)
-	own(SlowPhaseBoot)
-	step("the edge's own boot read", true, 1)
-	step("the period after it", false, 0)
+		boot(1)
+		step("a lone boot read", false, 0)
+		boot(1)
+		step("a second in the next period", true, 2)
+		boot(1)
+		step("a third in the next period", true, 3)
+		quiet(8)
+		boot(1)
+		step("a second nine periods on", true, 2)
+		quiet(9)
+		boot(1)
+		step("one ten periods on", false, 0)
+		quiet(10)
+		boot(2)
+		step("two in one period", true, 2)
+		quiet(10)
+		body(1)
+		step("a lone body read before a boot read", false, 0)
+		boot(1)
+		step("a lone boot read after a body read", false, 0)
+		quiet(10)
+		body(1)
+		boot(1)
+		step("a body and a boot in the same period", false, 0)
+		quiet(10)
+		own(SlowPhaseBoot)
+		step("the edge's own boot read", true, 1)
+		step("the period after it", false, 0)
+	})
 }
 
 // TestTheDecideLineCountsItsPeriodAlone: each period's line carries that
 // period's counts, totals not carried over, so a span's lines add up to its
 // counts; DecideCounts keeps the totals.
 func TestTheDecideLineCountsItsPeriodAlone(t *testing.T) {
-	h, c := baseDecide(t)
-	h.send(t, c)
-	h.edge.decider.flush()
-	h.edge.decider.flush()
-	lines := h.logs.all()
-	if !strings.Contains(lines, "fastpath edge decide: answered=1 ") ||
-		!strings.Contains(lines, "fastpath edge decide: answered=0 ") || h.edge.DecideCounts().Answered != 1 {
-		t.Fatalf("the periods' lines: %s", lines)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		h, c := baseDecide(t)
+		h.send(t, c)
+		h.edge.decider.flush()
+		h.edge.decider.flush()
+		lines := h.logs.all()
+		if !strings.Contains(lines, "fastpath edge decide: answered=1 ") ||
+			!strings.Contains(lines, "fastpath edge decide: answered=0 ") || h.edge.DecideCounts().Answered != 1 {
+			t.Fatalf("the periods' lines: %s", lines)
+		}
+	})
 }
 
 func TestCodeNames(t *testing.T) {
@@ -2423,28 +2480,30 @@ func TestCodeNames(t *testing.T) {
 // periods that decided nothing between them neither add to the run nor end
 // it.
 func TestSparseUnavailableAnswersAreSustained(t *testing.T) {
-	h, c := baseDecide(t)
-	var raised alerts
-	h.edge.decider.cfg.Alert = raised.raise
-	h.rows.insert, h.rows.code = func(context.Context) store.InsertOutcome { return store.Unknown },
-		codes.FailedPrecondition
-	sustained := 0
-	for range SustainedPeriods {
-		if rec := h.send(t, c); rec.Code != http.StatusServiceUnavailable {
-			t.Fatalf("an unknown insert: %d", rec.Code)
+	bubble.Test(t, func(t *testing.T) {
+		h, c := baseDecide(t)
+		var raised alerts
+		h.edge.decider.cfg.Alert = raised.raise
+		h.rows.insert, h.rows.code = func(context.Context) store.InsertOutcome { return store.Unknown },
+			codes.FailedPrecondition
+		sustained := 0
+		for range SustainedPeriods {
+			if rec := h.send(t, c); rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("an unknown insert: %d", rec.Code)
+			}
+			h.edge.decider.flush()
+			sustained += len(raised.taken()[AlertUnavailableSustained])
+			// Two periods that decided nothing.
+			h.edge.decider.flush()
+			h.edge.decider.flush()
+			if got := raised.taken(); len(got) != 0 {
+				t.Fatalf("an empty period alerts: %v", got)
+			}
 		}
-		h.edge.decider.flush()
-		sustained += len(raised.taken()[AlertUnavailableSustained])
-		// Two periods that decided nothing.
-		h.edge.decider.flush()
-		h.edge.decider.flush()
-		if got := raised.taken(); len(got) != 0 {
-			t.Fatalf("an empty period alerts: %v", got)
+		if sustained != 1 {
+			t.Fatalf("%d sustained alerts over %d sparse unavailable periods, want 1", sustained, SustainedPeriods)
 		}
-	}
-	if sustained != 1 {
-		t.Fatalf("%d sustained alerts over %d sparse unavailable periods, want 1", sustained, SustainedPeriods)
-	}
+	})
 }
 
 // TestAnEnforcingWindowedKeyIsNeverAdmittedUnread (docs/design/
@@ -2458,41 +2517,43 @@ func TestAnEnforcingWindowedKeyIsNeverAdmittedUnread(t *testing.T) {
 	base := authorizeCaseNamed(t, "answer:app_categories_empty")
 	enforcing := map[string]any{"limit_daily_microdollars": 5000}
 	alertOnly := map[string]any{"limit_daily_microdollars": 5000, "budget_alert_only": true}
-	for _, v := range []struct {
-		name   string
-		fields map[string]any
-		mode   string
-		pass   string
-	}{
-		{"enforcing, enforce", enforcing, routingsnapshot.KeyWindowsEnforce, keywindow.PassUnread},
-		{"enforcing, alert", enforcing, routingsnapshot.KeyWindowsAlert, PassKeyWindow},
-		{"enforcing, absent", enforcing, "", PassKeyWindow},
-		{"alert only, absent", alertOnly, "", PassKeyWindowAlert},
-		{"alert only, alert", alertOnly, routingsnapshot.KeyWindowsAlert, ""},
-		{"alert only, enforce", alertOnly, routingsnapshot.KeyWindowsEnforce, ""},
-	} {
-		c := base
-		body := keyBodyWith(t, c, v.fields)
-		c.Key.KeyBody = &body
-		h := newDecideEdge(t, f, c, nil)
-		if v.mode != "" {
-			mode := v.mode
-			h.policy.FastpathPilotKeyWindows = &mode
-		}
-		rec := h.send(t, c)
-		admits, _, _ := h.admitter.seen()
-		counts := h.edge.DecideCounts()
-		if v.pass != "" {
-			if rec.Code != http.StatusTeapot || len(admits) != 0 || counts.Passed[v.pass] != 1 {
-				t.Errorf("%s: %d, %d admits, passed %v; want a pass %q", v.name, rec.Code, len(admits), counts.Passed,
-					v.pass)
+	bubble.Test(t, func(t *testing.T) {
+		for _, v := range []struct {
+			name   string
+			fields map[string]any
+			mode   string
+			pass   string
+		}{
+			{"enforcing, enforce", enforcing, routingsnapshot.KeyWindowsEnforce, keywindow.PassUnread},
+			{"enforcing, alert", enforcing, routingsnapshot.KeyWindowsAlert, PassKeyWindow},
+			{"enforcing, absent", enforcing, "", PassKeyWindow},
+			{"alert only, absent", alertOnly, "", PassKeyWindowAlert},
+			{"alert only, alert", alertOnly, routingsnapshot.KeyWindowsAlert, ""},
+			{"alert only, enforce", alertOnly, routingsnapshot.KeyWindowsEnforce, ""},
+		} {
+			c := base
+			body := keyBodyWith(t, c, v.fields)
+			c.Key.KeyBody = &body
+			h := newDecideEdge(t, f, c, nil)
+			if v.mode != "" {
+				mode := v.mode
+				h.policy.FastpathPilotKeyWindows = &mode
 			}
-			continue
+			rec := h.send(t, c)
+			admits, _, _ := h.admitter.seen()
+			counts := h.edge.DecideCounts()
+			if v.pass != "" {
+				if rec.Code != http.StatusTeapot || len(admits) != 0 || counts.Passed[v.pass] != 1 {
+					t.Errorf("%s: %d, %d admits, passed %v; want a pass %q", v.name, rec.Code, len(admits), counts.Passed,
+						v.pass)
+				}
+				continue
+			}
+			if rec.Code != http.StatusOK || len(admits) != 1 || counts.Answered != 1 {
+				t.Errorf("%s: %d, %d admits, passed %v; want answered", v.name, rec.Code, len(admits), counts.Passed)
+			}
 		}
-		if rec.Code != http.StatusOK || len(admits) != 1 || counts.Answered != 1 {
-			t.Errorf("%s: %d, %d admits, passed %v; want answered", v.name, rec.Code, len(admits), counts.Passed)
-		}
-	}
+	})
 }
 
 // fakeWindows is a ShadowWindowReader: what it answers, and each read's key,
@@ -2588,72 +2649,74 @@ func windowedDecideEdgeOf(t *testing.T, name string, fields map[string]any, mode
 func TestTheWindowCheckDecidesAnEnforcingKey(t *testing.T) {
 	enforcing := map[string]any{"limit_daily_microdollars": 1_000_000, "usage_shard_count": 2}
 	failed := errors.New("synthetic read failure")
-	for _, v := range []struct {
-		name string
-		rows func(at time.Time) ([]keywindow.Row, error)
-		pass string
-	}{
-		{"headroom", func(at time.Time) ([]keywindow.Row, error) { return dailyRows(at, 1_000_000, 0, 2), nil }, ""},
-		{"spent", func(at time.Time) ([]keywindow.Row, error) {
-			return dailyRows(at, 1_000_000, 1_000_000, 2), nil
-		}, keywindow.PassExceeded},
-		{"mirror drifted", func(at time.Time) ([]keywindow.Row, error) { return dailyRows(at, 2_000_000, 0, 2), nil },
-			keywindow.PassConfigDrift},
-		{"no rows", func(time.Time) ([]keywindow.Row, error) { return nil, nil }, keywindow.PassRows},
-		{"a shard missing", func(at time.Time) ([]keywindow.Row, error) {
-			return dailyRows(at, 1_000_000, 0, 2)[:1], nil
-		}, keywindow.PassRows},
-		{"read failed", func(time.Time) ([]keywindow.Row, error) { return nil, failed }, keywindow.PassUnread},
-		{"the key's shards grew", func(at time.Time) ([]keywindow.Row, error) {
-			return dailyRows(at, 1_000_000, 0, 3), nil
-		}, keywindow.PassRows},
-	} {
-		var at time.Time
-		h, c, windows := windowedDecideEdge(t, enforcing, routingsnapshot.KeyWindowsEnforce,
-			func(context.Context) ([]keywindow.Row, error) { return v.rows(at) })
-		at = c.at()
-		before := time.Now()
-		rec := h.send(t, c)
-		admits, _, _ := h.admitter.seen()
-		calls := windows.seen()
-		if len(calls) != 1 || calls[0].keyHash != c.Facts.Key.Hash ||
-			calls[0].deadline.After(time.Now().Add(WindowReadBudget)) || calls[0].deadline.Before(before) {
-			t.Errorf("%s: reads %+v", v.name, calls)
-		}
-		counts := h.edge.DecideCounts()
-		if counts.Windows["reads"] != 1 || counts.Windows[windowOutcome(keywindow.Verdict{Pass: v.pass,
-			Decided: v.pass == "", Allowed: v.pass == ""})] != 1 {
-			t.Errorf("%s: window counts %v", v.name, counts.Windows)
-		}
-		if v.pass != "" {
-			if rec.Code != http.StatusTeapot || len(admits) != 0 || counts.Passed[v.pass] != 1 {
-				t.Errorf("%s: %d, %d admits, passed %v; want %q", v.name, rec.Code, len(admits), counts.Passed, v.pass)
+	bubble.Test(t, func(t *testing.T) {
+		for _, v := range []struct {
+			name string
+			rows func(at time.Time) ([]keywindow.Row, error)
+			pass string
+		}{
+			{"headroom", func(at time.Time) ([]keywindow.Row, error) { return dailyRows(at, 1_000_000, 0, 2), nil }, ""},
+			{"spent", func(at time.Time) ([]keywindow.Row, error) {
+				return dailyRows(at, 1_000_000, 1_000_000, 2), nil
+			}, keywindow.PassExceeded},
+			{"mirror drifted", func(at time.Time) ([]keywindow.Row, error) { return dailyRows(at, 2_000_000, 0, 2), nil },
+				keywindow.PassConfigDrift},
+			{"no rows", func(time.Time) ([]keywindow.Row, error) { return nil, nil }, keywindow.PassRows},
+			{"a shard missing", func(at time.Time) ([]keywindow.Row, error) {
+				return dailyRows(at, 1_000_000, 0, 2)[:1], nil
+			}, keywindow.PassRows},
+			{"read failed", func(time.Time) ([]keywindow.Row, error) { return nil, failed }, keywindow.PassUnread},
+			{"the key's shards grew", func(at time.Time) ([]keywindow.Row, error) {
+				return dailyRows(at, 1_000_000, 0, 3), nil
+			}, keywindow.PassRows},
+		} {
+			var at time.Time
+			h, c, windows := windowedDecideEdge(t, enforcing, routingsnapshot.KeyWindowsEnforce,
+				func(context.Context) ([]keywindow.Row, error) { return v.rows(at) })
+			at = c.at()
+			before := time.Now()
+			rec := h.send(t, c)
+			admits, _, _ := h.admitter.seen()
+			calls := windows.seen()
+			if len(calls) != 1 || calls[0].keyHash != c.Facts.Key.Hash ||
+				!calls[0].deadline.Equal(before.Add(WindowReadBudget)) {
+				t.Errorf("%s: reads %+v", v.name, calls)
 			}
-			continue
+			counts := h.edge.DecideCounts()
+			if counts.Windows["reads"] != 1 || counts.Windows[windowOutcome(keywindow.Verdict{Pass: v.pass,
+				Decided: v.pass == "", Allowed: v.pass == ""})] != 1 {
+				t.Errorf("%s: window counts %v", v.name, counts.Windows)
+			}
+			if v.pass != "" {
+				if rec.Code != http.StatusTeapot || len(admits) != 0 || counts.Passed[v.pass] != 1 {
+					t.Errorf("%s: %d, %d admits, passed %v; want %q", v.name, rec.Code, len(admits), counts.Passed, v.pass)
+				}
+				continue
+			}
+			if rec.Code != http.StatusOK || len(admits) != 1 || counts.Answered != 1 ||
+				!bytes.Contains(rec.Body.Bytes(), []byte(`"spanner_rpcs":3,`)) {
+				t.Errorf("%s: %d, %d admits, passed %v: %s", v.name, rec.Code, len(admits), counts.Passed, rec.Body.Bytes())
+			}
 		}
-		if rec.Code != http.StatusOK || len(admits) != 1 || counts.Answered != 1 ||
-			!bytes.Contains(rec.Body.Bytes(), []byte(`"spanner_rpcs":3,`)) {
-			t.Errorf("%s: %d, %d admits, passed %v: %s", v.name, rec.Code, len(admits), counts.Passed, rec.Body.Bytes())
+		for _, v := range []struct {
+			name   string
+			fields map[string]any
+			mode   string
+		}{
+			{"alert only, enforce", map[string]any{"limit_daily_microdollars": 5, "budget_alert_only": true},
+				routingsnapshot.KeyWindowsEnforce},
+			{"enforcing, alert", enforcing, routingsnapshot.KeyWindowsAlert},
+			{"enforcing, absent", enforcing, ""},
+		} {
+			h, c, windows := windowedDecideEdge(t, v.fields, v.mode, func(context.Context) ([]keywindow.Row, error) {
+				return nil, failed
+			})
+			h.send(t, c)
+			if calls := windows.seen(); len(calls) != 0 {
+				t.Errorf("%s: read %d times", v.name, len(calls))
+			}
 		}
-	}
-	for _, v := range []struct {
-		name   string
-		fields map[string]any
-		mode   string
-	}{
-		{"alert only, enforce", map[string]any{"limit_daily_microdollars": 5, "budget_alert_only": true},
-			routingsnapshot.KeyWindowsEnforce},
-		{"enforcing, alert", enforcing, routingsnapshot.KeyWindowsAlert},
-		{"enforcing, absent", enforcing, ""},
-	} {
-		h, c, windows := windowedDecideEdge(t, v.fields, v.mode, func(context.Context) ([]keywindow.Row, error) {
-			return nil, failed
-		})
-		h.send(t, c)
-		if calls := windows.seen(); len(calls) != 0 {
-			t.Errorf("%s: read %d times", v.name, len(calls))
-		}
-	}
+	})
 }
 
 // TestTheWindowCheckIsAgainstTheEstimate (section 4.2): Python checks the
@@ -2680,29 +2743,31 @@ func TestTheWindowCheckIsAgainstTheEstimate(t *testing.T) {
 	// What the day has left: the reservation and half the way to the
 	// estimate.
 	left := dec.Reservation + (dec.Estimate-dec.Reservation)/2
-	for _, v := range []struct {
-		left int64
-		pass string
-	}{
-		{left, keywindow.PassExceeded},
-		{dec.Estimate, ""},
-	} {
-		h, c, _ := windowedDecideEdgeOf(t, name, fields, routingsnapshot.KeyWindowsEnforce,
-			func(context.Context) ([]keywindow.Row, error) { return dailyRows(at, limit, limit-v.left, 1), nil })
-		rec := h.send(t, c)
-		admits, _, _ := h.admitter.seen()
-		counts := h.edge.DecideCounts()
-		if v.pass != "" {
-			if rec.Code != http.StatusTeapot || len(admits) != 0 || counts.Passed[v.pass] != 1 {
-				t.Errorf("%d left: %d, %d admits, passed %v; want %q", v.left, rec.Code, len(admits), counts.Passed,
-					v.pass)
+	bubble.Test(t, func(t *testing.T) {
+		for _, v := range []struct {
+			left int64
+			pass string
+		}{
+			{left, keywindow.PassExceeded},
+			{dec.Estimate, ""},
+		} {
+			h, c, _ := windowedDecideEdgeOf(t, name, fields, routingsnapshot.KeyWindowsEnforce,
+				func(context.Context) ([]keywindow.Row, error) { return dailyRows(at, limit, limit-v.left, 1), nil })
+			rec := h.send(t, c)
+			admits, _, _ := h.admitter.seen()
+			counts := h.edge.DecideCounts()
+			if v.pass != "" {
+				if rec.Code != http.StatusTeapot || len(admits) != 0 || counts.Passed[v.pass] != 1 {
+					t.Errorf("%d left: %d, %d admits, passed %v; want %q", v.left, rec.Code, len(admits), counts.Passed,
+						v.pass)
+				}
+				continue
 			}
-			continue
+			if rec.Code != http.StatusOK || len(admits) != 1 || admits[0].Estimate != dec.Reservation {
+				t.Errorf("%d left: %d, %d admits, passed %v", v.left, rec.Code, len(admits), counts.Passed)
+			}
 		}
-		if rec.Code != http.StatusOK || len(admits) != 1 || admits[0].Estimate != dec.Reservation {
-			t.Errorf("%d left: %d, %d admits, passed %v", v.left, rec.Code, len(admits), counts.Passed)
-		}
-	}
+	})
 }
 
 // TestASlowWindowReadPassesWithinItsBudget: a read that does not answer ends
@@ -2713,8 +2778,8 @@ func TestASlowWindowReadPassesWithinItsBudget(t *testing.T) {
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
 	body := keyBodyWith(t, c, map[string]any{"limit_daily_microdollars": 5})
 	c.Key.KeyBody = &body
-	synctest.Test(t, func(t *testing.T) {
-		h := newDecideEdge(t, f, c, newLocalPython())
+	bubble.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, c, nil)
 		mode := routingsnapshot.KeyWindowsEnforce
 		h.policy.FastpathPilotKeyWindows = &mode
 		windows := &fakeWindows{read: func(ctx context.Context) ([]keywindow.Row, error) {
@@ -2736,34 +2801,52 @@ func TestASlowWindowReadPassesWithinItsBudget(t *testing.T) {
 		if WindowReadBudget >= DecideBudget {
 			t.Fatal("the window read's budget must end inside the decide budget")
 		}
+		if took := lateIn(t, f, c, h, WindowReadBudget/2); took != DecideBudget || len(windows.seen()) != 2 {
+			t.Fatalf("a late window read: the pass came %v after the request, want %v", took, DecideBudget)
+		}
 	})
+}
+
+// lateIn is how long the case's request takes when its boot's read has left
+// only so much of the decide budget.
+func lateIn(t *testing.T, f authorizeFile, c authorizeCase, h *decideEdge, left time.Duration) time.Duration {
+	t.Helper()
+	b := bootsOf(t, f, c)
+	b.slow = DecideBudget - left
+	h.edge.cfg.Boots, h.edge.cfg.BootWait = b, DecideBudget
+	clear(h.edge.boots) // So that it is read again.
+	start := time.Now()
+	h.send(t, c)
+	return time.Since(start)
 }
 
 // TestUnreadWindowChecksAreAlerted: a period whose window reads failed past
 // WindowUnreadShare, at least WindowUnreadMin of them, raises
 // AlertWindowUnread once; fewer, or none, raise nothing.
 func TestUnreadWindowChecksAreAlerted(t *testing.T) {
-	for _, v := range []struct {
-		reads, unread int64
-		alert         bool
-	}{
-		{3, 3, true},
-		{200, 3, true},
-		{400, 3, false},
-		{2, 2, false},
-		{100, 0, false},
-	} {
-		h, _ := baseDecide(t)
-		a := &alerts{}
-		h.edge.decider.cfg.Alert = a.raise
-		h.edge.decider.count(func(t *decideTally) {
-			t.windows["reads"], t.windows["unread"] = v.reads, v.unread
-		})
-		h.edge.decider.flush()
-		if got := len(a.taken()[AlertWindowUnread]); (got == 1) != v.alert || got > 1 {
-			t.Errorf("%d unread of %d: %d alerts", v.unread, v.reads, got)
+	bubble.Test(t, func(t *testing.T) {
+		for _, v := range []struct {
+			reads, unread int64
+			alert         bool
+		}{
+			{3, 3, true},
+			{200, 3, true},
+			{400, 3, false},
+			{2, 2, false},
+			{100, 0, false},
+		} {
+			h, _ := baseDecide(t)
+			a := &alerts{}
+			h.edge.decider.cfg.Alert = a.raise
+			h.edge.decider.count(func(t *decideTally) {
+				t.windows["reads"], t.windows["unread"] = v.reads, v.unread
+			})
+			h.edge.decider.flush()
+			if got := len(a.taken()[AlertWindowUnread]); (got == 1) != v.alert || got > 1 {
+				t.Errorf("%d unread of %d: %d alerts", v.unread, v.reads, got)
+			}
 		}
-	}
+	})
 }
 
 // TestLeaseRefusalsRefundPassAndCountByReason verifies that each tr_lease
@@ -2782,47 +2865,51 @@ func TestLeaseRefusalsRefundPassAndCountByReason(t *testing.T) {
 		{store.AdmitFloor, PassInsertAdmitFloor},
 	} {
 		t.Run(tc.reason, func(t *testing.T) {
-			h, c := baseDecide(t)
-			h.rows.insert = func(context.Context) store.InsertOutcome { return tc.outcome }
-			rec := h.send(t, c)
-			h.edge.WaitDecide()
-			_, refunds, live := h.admitter.seen()
-			counts := h.edge.DecideCounts()
-			inserted := h.rows.inserted()
-			if rec.Code != http.StatusTeapot || h.python.hits.Load() != 1 {
-				t.Fatalf("code=%d python_hits=%d, want 418 and 1", rec.Code, h.python.hits.Load())
-			}
-			if len(inserted) != 1 || inserted[0].Authorization.LeaseID != "test-lease-0123456789a" {
-				t.Fatalf("inserted=%+v, want 1 with LeaseID test-lease-0123456789a", inserted)
-			}
-			if len(refunds) != 1 || refunds[0].Envelope != c.Admitted.Envelope || !live[0] {
-				t.Fatalf("refunds=%+v live=%v, want 1 live refund for admitted envelope", refunds, live)
-			}
-			if counts.Passed[tc.reason] != 1 || counts.Refunded != 1 || counts.Answered != 0 || counts.Unavailable != 0 {
-				t.Fatalf("counts=%+v, want Passed[%s]=1 Refunded=1", counts, tc.reason)
-			}
-			if n := h.edge.decider.inflight.inFlight(lookupHashOf(c.body())); n != 0 {
-				t.Fatalf("in-flight slot leaked: %d", n)
-			}
+			bubble.Test(t, func(t *testing.T) {
+				h, c := baseDecide(t)
+				h.rows.insert = func(context.Context) store.InsertOutcome { return tc.outcome }
+				rec := h.send(t, c)
+				h.edge.WaitDecide()
+				_, refunds, live := h.admitter.seen()
+				counts := h.edge.DecideCounts()
+				inserted := h.rows.inserted()
+				if rec.Code != http.StatusTeapot || h.python.hits.Load() != 1 {
+					t.Fatalf("code=%d python_hits=%d, want 418 and 1", rec.Code, h.python.hits.Load())
+				}
+				if len(inserted) != 1 || inserted[0].Authorization.LeaseID != "test-lease-0123456789a" {
+					t.Fatalf("inserted=%+v, want 1 with LeaseID test-lease-0123456789a", inserted)
+				}
+				if len(refunds) != 1 || refunds[0].Envelope != c.Admitted.Envelope || !live[0] {
+					t.Fatalf("refunds=%+v live=%v, want 1 live refund for admitted envelope", refunds, live)
+				}
+				if counts.Passed[tc.reason] != 1 || counts.Refunded != 1 || counts.Answered != 0 || counts.Unavailable != 0 {
+					t.Fatalf("counts=%+v, want Passed[%s]=1 Refunded=1", counts, tc.reason)
+				}
+				if n := h.edge.decider.inflight.inFlight(lookupHashOf(c.body())); n != 0 {
+					t.Fatalf("in-flight slot leaked: %d", n)
+				}
+			})
 		})
 	}
 
 	t.Run("admitted without lease id refunds and passes owner.invalid", func(t *testing.T) {
-		h, c := baseDecide(t)
-		eol := endOfLifeOf(t, c)
-		h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
-			return frontdoor.Authorized{Status: frontdoor.Admitted, Envelope: c.Admitted.Envelope, EndOfLife: eol}
-		}
-		rec := h.send(t, c)
-		h.edge.WaitDecide()
-		_, refunds, live := h.admitter.seen()
-		counts := h.edge.DecideCounts()
-		if rec.Code != http.StatusTeapot || h.python.hits.Load() != 1 || len(h.rows.inserted()) != 0 {
-			t.Fatalf("code=%d python=%d inserts=%d, want 418, 1, 0", rec.Code, h.python.hits.Load(), len(h.rows.inserted()))
-		}
-		if len(refunds) != 1 || refunds[0].Envelope != c.Admitted.Envelope || !live[0] ||
-			counts.Passed[PassOwnerInvalid] != 1 || counts.Refunded != 1 {
-			t.Fatalf("refunds=%+v live=%v counts=%+v", refunds, live, counts)
-		}
+		bubble.Test(t, func(t *testing.T) {
+			h, c := baseDecide(t)
+			eol := endOfLifeOf(t, c)
+			h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
+				return frontdoor.Authorized{Status: frontdoor.Admitted, Envelope: c.Admitted.Envelope, EndOfLife: eol}
+			}
+			rec := h.send(t, c)
+			h.edge.WaitDecide()
+			_, refunds, live := h.admitter.seen()
+			counts := h.edge.DecideCounts()
+			if rec.Code != http.StatusTeapot || h.python.hits.Load() != 1 || len(h.rows.inserted()) != 0 {
+				t.Fatalf("code=%d python=%d inserts=%d, want 418, 1, 0", rec.Code, h.python.hits.Load(), len(h.rows.inserted()))
+			}
+			if len(refunds) != 1 || refunds[0].Envelope != c.Admitted.Envelope || !live[0] ||
+				counts.Passed[PassOwnerInvalid] != 1 || counts.Refunded != 1 {
+				t.Fatalf("refunds=%+v live=%v counts=%+v", refunds, live, counts)
+			}
+		})
 	})
 }
