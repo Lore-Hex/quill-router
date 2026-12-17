@@ -80,7 +80,7 @@ GOLDEN_PLANE = Plane(cloud="gcp", region="us-central1")
 
 
 class Clock:
-    def __init__(self, now: int) -> None:
+    def __init__(self, now: float) -> None:
         self.now = now
 
     def __call__(self) -> float:
@@ -1313,10 +1313,12 @@ def test_typed_records_is_the_async_authorize_branchs_typed(key) -> None:
 
 
 def _signed(publisher: EdgePolicyPublisher) -> Any:
+    publisher._clock = Clock(T0)
+    publisher._monotonic = Clock(1_000.53125)
     try:
         return publisher.current()
     except PolicyUnavailable:
-        assert publisher.idle(30)
+        assert publisher.idle(120)
         return publisher.current()
 
 
@@ -1431,70 +1433,86 @@ def test_the_real_resolver_refreshes_and_its_failure_is_a_503(key) -> None:
     assert body["accepted_image_digests"] == [DIGEST_C] and len(fetches) == 1
 
 
-def test_a_hanging_refresh_never_delays_a_poll_and_runs_once(key) -> None:
+def _joins_of_workers(monkeypatch: pytest.MonkeyPatch) -> list[float | None]:
+    """Each wait for one of the publisher's background workers to end, from
+    the moment its thread exists."""
+    import threading
+
+    joins: list[float | None] = []
+    join = threading.Thread.join
+
+    def recorded(thread: threading.Thread, timeout: float | None = None) -> None:
+        if thread.name == "edge-policy-sign":
+            joins.append(timeout)
+        join(thread, timeout)
+
+    monkeypatch.setattr(threading.Thread, "join", recorded)
+    return joins
+
+
+def test_a_hanging_refresh_never_delays_a_poll_and_runs_once(key, monkeypatch) -> None:
     """The refresh and signing run in one background worker: polls neither
     wait on it nor start a second one."""
     import threading
-    import time
 
-    # A poll that waited on the worker takes HANG seconds and sees the policy
-    # the worker then compiles; one that did not takes milliseconds, a few
-    # seconds on a loaded runner. The bound sits between.
-    HANG = 60.0
+    # Release happens only after every poll has returned, so returning proves
+    # no poll waited on the worker.
+    HANG = 120.0
     entered, release = threading.Event(), threading.Event()
     resolver = Resolver(frozenset({DIGEST_A}))
     resolver.on_refresh = lambda: (entered.set(), release.wait(HANG))
     settings = _settings(key)
     clock = Clock(T0)
     publisher = _publisher(settings, clock, resolver, background=True)
+    publisher._monotonic = Clock(1_000.53125)
+    joins = _joins_of_workers(monkeypatch)
     client = TestClient(_app(settings, publisher))
     try:
         # No copy yet: 503 compiling at once, while the worker hangs.
-        started = time.monotonic()
         response = _get(client)
-        assert time.monotonic() - started < HANG / 2
         assert response.status_code == 503 and response.json()["status"] == "compiling"
         assert response.headers["retry-after"] == str(publisher_module.COMPILING_RETRY_SECONDS)
-        assert entered.wait(30)
+        assert entered.wait(120)
         # Concurrent polls: every one answers at once, and none starts a second refresh.
         answers: list[int] = []
-        durations: list[float] = []
 
         def poll() -> None:
-            began = time.monotonic()
             try:
                 publisher.current()
                 answers.append(200)
             except PolicyUnavailable as exc:
                 answers.append(503 if exc.status == "compiling" else 0)
-            durations.append(time.monotonic() - began)
 
         threads = [threading.Thread(target=poll) for _ in range(16)]
         for thread in threads:
             thread.start()
         for thread in threads:
-            thread.join(10)
-        assert answers == [503] * 16 and max(durations) < HANG / 2
+            thread.join(120)
+        assert all(not thread.is_alive() for thread in threads)
+        assert answers == [503] * 16
         assert resolver.refreshes == 1 and publisher.attempts == 1
+        assert joins == []
+        assert not release.is_set()
     finally:
         release.set()
-    assert publisher.idle(30)
+    assert publisher.idle(120)
     first = publisher.current()
     assert resolver.refreshes == 1 and publisher.signatures == 1
     # Past refresh_at, a hanging refresh: the cached copy is served at once.
     entered.clear()
     release.clear()
+    joins.clear()
     clock.now = first.refresh_at
     try:
         for _ in range(8):
-            started = time.monotonic()
             assert publisher.current() is first
-            assert time.monotonic() - started < HANG / 2
-        assert entered.wait(30)
+        assert entered.wait(120)
         assert resolver.refreshes == 2 and publisher.attempts == 2
+        assert joins == []
+        assert not release.is_set()
     finally:
         release.set()
-    assert publisher.idle(30)
+    assert publisher.idle(120)
     # Positive control: the background signing landed and is now served.
     later = publisher.current()
     assert later is not first and later.issued_at == first.refresh_at
@@ -1508,20 +1526,23 @@ def test_a_hung_worker_is_abandoned_after_its_deadline(key, caplog) -> None:
     hang = {"on": True}
 
     def maybe_hang() -> None:
-        entered.set()
         if hang["on"]:
-            release.wait(60)
+            entered.set()
+            release.wait(120)
 
     resolver.on_refresh = maybe_hang
     settings = _settings(key)
-    ticks = Clock(1_000)
+    ticks = Clock(1_000.53125)
     publisher = build_publisher(settings, clock=Clock(T0), resolver=lambda: resolver,
                                 typed_store=lambda: None, monotonic=ticks)
     caplog.set_level(logging.WARNING)
+    abandoned_worker: Any = None
     try:
         with pytest.raises(PolicyUnavailable) as busy:
             publisher.current()
-        assert busy.value.status == "compiling" and entered.wait(30)
+        assert busy.value.status == "compiling" and entered.wait(120)
+        abandoned_worker = publisher._worker
+        assert abandoned_worker is not None
         # Within the deadline: still in flight, no second worker.
         ticks.now += int(publisher_module.WORKER_DEADLINE_SECONDS)
         with pytest.raises(PolicyUnavailable):
@@ -1538,17 +1559,15 @@ def test_a_hung_worker_is_abandoned_after_its_deadline(key, caplog) -> None:
         deadline = int(publisher_module.WORKER_DEADLINE_SECONDS)
         assert f"edge policy signing worker abandoned after {deadline} s" in [
             r.getMessage() for r in caplog.records]
-        assert publisher.idle(30)
+        assert publisher.idle(120)
         fresh = publisher.current()
         assert publisher.signatures == 1
     finally:
         release.set()
     # The abandoned worker finishes late: its outcome is discarded.
-    deadline = time.monotonic() + 30
-    while publisher.signatures < 2 and time.monotonic() < deadline:
-        time.sleep(0.01)
+    abandoned_worker.join(timeout=120)
+    assert not abandoned_worker.is_alive()
     assert publisher.signatures == 2
-    time.sleep(0.05)
     assert publisher.current() is fresh
 
 
@@ -1563,41 +1582,66 @@ def test_resolver_refreshes_are_serialized_with_kicks_worker(key) -> None:
     resolver = StageDPolicyResolver(settings, object(), verifier=object(),  # type: ignore[arg-type]
                                     release_urls=["https://release.invalid/trust"])
     gate, entered = threading.Event(), threading.Semaphore(0)
+    waiting_for_lock = threading.Event()
     state = {"active": 0, "peak": 0, "calls": 0}
     lock = threading.Lock()
+    real_refresh_lock = resolver._refresh_lock
+
+    class _ObservedLock:
+        def __enter__(self) -> None:
+            if not real_refresh_lock.acquire(blocking=False):
+                waiting_for_lock.set()
+                real_refresh_lock.acquire()
+
+        def __exit__(self, *exc: Any) -> None:
+            real_refresh_lock.release()
+
+    resolver._refresh_lock = _ObservedLock()  # type: ignore[assignment]
 
     def slow_refresh() -> bool:
         with lock:
             state["active"] += 1
             state["calls"] += 1
             state["peak"] = max(state["peak"], state["active"])
+            if state["calls"] >= 2:
+                waiting_for_lock.set()
         entered.release()
-        gate.wait(30)
+        gate.wait(120)
         with lock:
             state["active"] -= 1
         return True
 
     resolver.refresh = slow_refresh  # type: ignore[method-assign]
-    resolver.kick()
-    assert entered.acquire(timeout=30)
     publisher_refresh = threading.Thread(target=resolver.refresh_now)
-    publisher_refresh.start()
-    # It waits on the kick worker's refresh rather than overlapping it.
-    assert not entered.acquire(timeout=0.3)
-    assert state["calls"] == 1
-    gate.set()
-    publisher_refresh.join(30)
+    try:
+        resolver.kick()
+        assert entered.acquire(timeout=120)
+        publisher_refresh.start()
+        # It waits on the kick worker's refresh rather than overlapping it.
+        assert waiting_for_lock.wait(timeout=120)
+        assert state["calls"] == 1 and publisher_refresh.is_alive()
+    finally:
+        gate.set()
+        if publisher_refresh.ident is not None:
+            publisher_refresh.join(120)
+    assert not publisher_refresh.is_alive()
     assert state["calls"] == 2 and state["peak"] == 1
-    # Positive control: the unserialized refresh() would overlap.
+    # Positive control: the unserialized refresh() would overlap. The second
+    # refresh above left its permit; these two count from none.
+    entered = threading.Semaphore(0)
     gate.clear()
     state.update(active=0, peak=0, calls=0)
     overlapping = [threading.Thread(target=resolver.refresh) for _ in range(2)]
-    for thread in overlapping:
-        thread.start()
-    assert entered.acquire(timeout=30) and entered.acquire(timeout=30)
-    gate.set()
-    for thread in overlapping:
-        thread.join(30)
+    try:
+        for thread in overlapping:
+            thread.start()
+        assert entered.acquire(timeout=120) and entered.acquire(timeout=120)
+    finally:
+        gate.set()
+        for thread in overlapping:
+            if thread.ident is not None:
+                thread.join(120)
+    assert all(not thread.is_alive() for thread in overlapping)
     assert state["peak"] == 2
 
 
@@ -1608,7 +1652,7 @@ class Ticks:
     """A monotonic clock the fake release host advances, shared by the
     resolver's fetches and the publisher's worker deadline."""
 
-    def __init__(self, now: float = 1_000.0) -> None:
+    def __init__(self, now: float = 1_000.53125) -> None:
         self.now = now
 
     def __call__(self) -> float:
@@ -1659,7 +1703,7 @@ class _HostClient:
         if index in host.arrived:
             host.arrived[index].set()
         if index in host.hold:
-            assert host.hold[index].wait(30)
+            assert host.hold[index].wait(120)
         host.ticks.now += host.op_seconds
         url = httpx.URL(str(url))
         bundle = url.path.endswith(".bundle")
@@ -1733,12 +1777,18 @@ def _within(seconds: float, target: Any) -> Any:
     return outcome["value"]
 
 
-def test_a_slow_release_host_within_its_timeouts_does_not_trip_the_signing_deadline(key) -> None:
+def test_a_slow_release_host_within_its_timeouts_does_not_trip_the_signing_deadline(key, monkeypatch) -> None:
     """Two release URLs, every fetch 4.9 s, the primary's bundle 503: each
     refresh takes 19.6 s, and the publisher's queues behind kick's. The
     worker runs 34 s, past the old fixed 30 s deadline, and is not
     abandoned: the deadline covers two refreshes' bound."""
     import threading
+
+    from trusted_router import stage_d_policy
+
+    # The release host takes its time on the test's clock: the resolver's wait
+    # for its fetch, a real one, is no part of it.
+    monkeypatch.setattr(stage_d_policy, "REFRESH_TIMEOUT_SECONDS", 180.0)
 
     ticks = Ticks()
     host = SlowReleaseHost(ticks, [_stage_d_document(1200)])
@@ -1757,13 +1807,13 @@ def test_a_slow_release_host_within_its_timeouts_does_not_trip_the_signing_deadl
     try:
         resolver.kick()
         # Kick's refresh holds _refresh_lock before the publisher's worker starts.
-        assert kick_in.wait(30)
+        assert kick_in.wait(120)
         with pytest.raises(PolicyUnavailable) as busy:
             publisher.current()
         assert busy.value.status == "compiling"
         kick_go.set()
-        assert publisher_last.wait(30)
-        assert ticks.now - 1_000.0 > 30
+        assert publisher_last.wait(120)
+        assert ticks.now - 1_000.53125 > 30
         with pytest.raises(PolicyUnavailable) as still:
             publisher.current()
         assert still.value.status == "compiling"
@@ -1771,7 +1821,7 @@ def test_a_slow_release_host_within_its_timeouts_does_not_trip_the_signing_deadl
     finally:
         kick_go.set()
         publisher_go.set()
-    assert publisher.idle(30)
+    assert publisher.idle(120)
     served = publisher.current()
     assert json.loads(served.body)["accepted_image_digests"] == sorted(
         resolver.accepted_image_digests())
@@ -1779,7 +1829,7 @@ def test_a_slow_release_host_within_its_timeouts_does_not_trip_the_signing_deadl
 
 
 def test_a_release_host_that_never_finishes_keeps_the_last_verified_set_and_signs_nothing(
-    key, caplog,
+    key, caplog, monkeypatch,
 ) -> None:
     """Through the real httpx client: a header drip fails the publisher's
     refresh at its fetch's deadline. The cached copy is served, then
@@ -1792,9 +1842,18 @@ def test_a_release_host_that_never_finishes_keeps_the_last_verified_set_and_sign
     # The resolver's fetch deadlines run on ticks, which only the host moves:
     # the healthy baseline cannot pass its deadline however slow the runner,
     # and each drip moves ticks to its fetch's deadline as it begins.
+    # The real limits of its sockets and its join are no shorter than these.
+    monkeypatch.setattr(stage_d_policy, "_FETCH_TIMEOUT_SECONDS", 120.0)
+    monkeypatch.setattr(stage_d_policy, "REFRESH_TIMEOUT_SECONDS", 180.0)
     ticks = Ticks()
-    resolver = _real_resolver(settings, plain_http_client_factory, ticks,
-                              [host.release_url])
+    left: list[float] = []  # Of its deadline, as each fetch begins.
+
+    def client(**kwargs: Any) -> Any:
+        deadline, clock = stage_d_policy._fetch_deadline.get()
+        left.append(deadline - clock())
+        return plain_http_client_factory(**kwargs)
+
+    resolver = _real_resolver(settings, client, ticks, [host.release_url])
     clock = Clock(T0)
     publisher = build_publisher(settings, clock=clock, resolver=lambda: resolver,
                                 typed_store=lambda: None, spawn=_inline)
@@ -1811,14 +1870,14 @@ def test_a_release_host_that_never_finishes_keeps_the_last_verified_set_and_sign
         host.mode = "header-drip"
         host.document = _stage_d_document(1201)
         clock.now = first.refresh_at
-        # The 60 s here and below only detect a hang: the drip lasts until
+        # The 240 s here and below only detect a hang: the drip lasts until
         # end_drips(), so a refresh that waited it out would never return.
-        assert _within(60, publisher.current) is first
+        assert _within(240, publisher.current) is first
         assert publisher.signatures == 1
         assert sorted(resolver.accepted_image_digests()) == digests
         clock.now = first.not_after
         with pytest.raises(PolicyUnavailable) as refused:
-            _within(60, publisher.current)
+            _within(240, publisher.current)
         assert refused.value.status == "digest-policy-unavailable"
         assert publisher.signatures == 1
         assert sorted(resolver.accepted_image_digests()) == digests
@@ -1827,11 +1886,13 @@ def test_a_release_host_that_never_finishes_keeps_the_last_verified_set_and_sign
         assert [record.getMessage() for record in caplog.records
                 if record.name == "trusted_router.stage_d_policy"] == [
             "stage_d.policy_refresh_failed error_class=ReadTimeout"] * 2
+        # The healthy document and its bundle, then one document per drip.
+        assert left == [120.0] * 4
     finally:
         host.end_drips()
         network = getattr(resolver._network, "thread", resolver._network)
         if network is not None:
-            network.join(10)
+            network.join(120)
             assert not network.is_alive()
         host.close()
 
@@ -1897,12 +1958,14 @@ def test_an_unusable_key_leaves_the_route_answering_signer_unavailable(key) -> N
     app = create_app(_settings(key), init_observability=False)
     publisher = app.state.edge_policy_publisher
     assert isinstance(publisher, EdgePolicyPublisher)
+    publisher._clock = Clock(T0)
+    publisher._monotonic = Clock(1_000.53125)
     client = TestClient(app)
     first = _get(client)
     assert first.status_code in {200, 503}
     if first.status_code == 503:
         assert first.json()["status"] == "compiling"
-    assert publisher.idle(30)
+    assert publisher.idle(120)
     assert _get(client).status_code == 200
 
 
@@ -2376,14 +2439,18 @@ def test_lifespan_starts_warming_and_stops_timer(key) -> None:
     settings = _settings(key)
     app = _app(settings)
     publisher = app.state.edge_policy_publisher
+    # The application's own publisher signs by the wall clock.
+    assert (publisher._clock, publisher._monotonic) == (time.time, time.monotonic)
+    publisher._clock = Clock(T0)
+    publisher._monotonic = Clock(1_000.53125)
     assert publisher.attempts == 0
     with TestClient(app) as client:
         assert publisher.attempts == 1  # Startup started the worker without a poll.
-        assert publisher.idle(2)
+        assert publisher.idle(120)
         assert publisher.signatures == 1
         response = _get(client)
         assert response.status_code == 200
-        _verify(response, settings, key[1], int(time.time()))
+        _verify(response, settings, key[1], T0)
         assert _get(client, **{"If-None-Match": response.headers["etag"]}).status_code == 304
     assert publisher._stopped and publisher._timer is None
 
@@ -2394,14 +2461,18 @@ async def test_real_lifespan_completes_while_startup_facts_are_blocked(key, monk
 
     from fastapi import FastAPI
 
-    entered, release = threading.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
     settings = _settings(key)
-    publisher = build_publisher(settings, typed_store=lambda: None)
+    publisher = build_publisher(
+        settings, clock=Clock(T0), monotonic=Clock(1_000.53125), typed_store=lambda: None,
+    )
     live_facts = publisher._facts
+    joins = _joins_of_workers(monkeypatch)
 
     def blocked_facts() -> dict[str, Any]:
-        entered.set()
-        assert release.wait(10)
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(120)
         return live_facts()
 
     publisher._facts = blocked_facts
@@ -2425,28 +2496,44 @@ async def test_real_lifespan_completes_while_startup_facts_are_blocked(key, monk
     task = asyncio.create_task(app(
         {"type": "lifespan", "asgi": {"version": "3.0"}, "state": {}}, receive, send,
     ))
+    # The waits with a limit that startup makes: on the loop, or blocking it.
+    waits: list[float] = []
+    call_at, wait, here = loop.call_at, threading.Condition.wait, threading.get_ident()
+
+    def scheduled(when: float, *args: Any, **kwargs: Any) -> Any:
+        if asyncio.current_task() is task and not messages:
+            waits.append(when - loop.time())
+        return call_at(when, *args, **kwargs)
+
+    def waited(condition: threading.Condition, timeout: float | None = None) -> bool:
+        if timeout is not None and threading.get_ident() == here and not messages:
+            waits.append(timeout)
+        return wait(condition, timeout)
+
+    monkeypatch.setattr(loop, "call_at", scheduled)
+    monkeypatch.setattr(threading.Condition, "wait", waited)
 
     async def startup_and_worker_started() -> None:
         await ready.wait()
-        while not entered.is_set():
-            await asyncio.sleep(0.001)
+        await entered.wait()
 
     try:
         # Facts cannot finish until finally releases them. Readiness must not
         # depend on that release or the publisher's 65-second worker deadline.
-        await asyncio.wait_for(startup_and_worker_started(), timeout=0.5)
+        await asyncio.wait_for(startup_and_worker_started(), timeout=120)
         assert messages == ["lifespan.startup.complete"]
         assert not release.is_set() and publisher.signatures == 0
         assert publisher.attempts == 1
         with pytest.raises(PolicyUnavailable, match="compiling"):
             publisher.current()
         assert publisher.attempts == 1
+        assert joins == [] and waits == []
     finally:
         release.set()
         shutdown.set()
-        await asyncio.wait_for(task, timeout=2)
+        await asyncio.wait_for(task, timeout=120)
         publisher.stop()
-        assert publisher.idle(2)
+        assert publisher.idle(120)
     assert entered.is_set()
     assert messages[-1] == "lifespan.shutdown.complete"
 
