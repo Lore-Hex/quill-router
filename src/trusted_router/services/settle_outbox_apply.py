@@ -39,6 +39,7 @@ from trusted_router.provider_contracts import provider_input_excludes_cache
 from trusted_router.schemas import GatewaySettleRequest
 from trusted_router.storage import STORE, Generation, typed_billing_store
 from trusted_router.storage_errors import (
+    LeasedAuthorizationSettled,
     ZeroReapAuthorizationSettled,
     ZeroReapIntentLeaseLost,
     ZeroReapIntentSuperseded,
@@ -680,11 +681,7 @@ def _apply_leased(
     from trusted_router.services import fastpath_settle, leased_wire
 
     if auth.settled:
-        # Its records are written (by the route, or by the other kind's
-        # intent that won): this row is done, with nothing more to ask.
-        if not success and int(auth.finalized_cost_microdollars or 0) == 0:
-            return ApplyOutcome.ALREADY_RELEASED_FREE
-        return ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
+        return _leased_ended_already(auth, success=success)
     charge = fastpath_settle.charge_for(success=success, actual_cost=row.actual_cost_micro, selected_usage_type=usage_type)
     settings = get_settings()
     try:
@@ -743,6 +740,10 @@ def _apply_leased(
         if success:
             return _apply_zero_reap_settle(row, race.authorization, typed_store, generation)
         return ApplyOutcome.ALREADY_RELEASED_FREE
+    except LeasedAuthorizationSettled as race:
+        # Not the store's error, which parks a row for an hour and closes
+        # async admission meanwhile.
+        return _leased_ended_already(race.authorization, success=success)
     settle_zero_reap = decision.zero_reap and success
     if result is None or settle_zero_reap:
         reconciled = _reconcile_zero_reap_after_leased_race(
@@ -780,6 +781,14 @@ def _apply_leased(
         # that is what was recorded, and this row's price was not recovered.
         return ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
     return ApplyOutcome.SETTLED_NOW
+
+
+def _leased_ended_already(auth: GatewayAuthorization, *, success: bool) -> str:
+    """A settled leased row's records are written, by the route or by the
+    other kind's intent that won: this row is done, with nothing more to ask."""
+    if not success and int(auth.finalized_cost_microdollars or 0) == 0:
+        return ApplyOutcome.ALREADY_RELEASED_FREE
+    return ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
 
 
 def _reconcile_zero_reap_after_leased_race(

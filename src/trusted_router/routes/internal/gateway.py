@@ -265,6 +265,7 @@ from trusted_router.storage_errors import (
     is_transient_store_error,
     transient_store_error_types,
 )
+from trusted_router.storage_gcp_authorize import ReapPassResult
 from trusted_router.storage_gcp_io import spanner_rpc_budget
 from trusted_router.storage_gcp_settle_outbox import (
     ENQ_EXISTS_TERMINAL,
@@ -2939,17 +2940,19 @@ def register(router: APIRouter) -> None:
         limit: int = 100,
     ) -> dict[str, Any]:
         require_internal_gateway(request, settings)
+        unleased: list[ReapPassResult] = []
         result = await run_in_threadpool(
             drain_settle_outbox,
             limit,
             reap_snapshot_booking_enabled=settings.reap_snapshot_booking_enabled,
+            on_reaped=unleased.append,
             **({"settings": settings} if settings.settle_outbox_fast_drain_enabled else {}),
         )
         # Run the leased-row reconcile in a worker thread after the response is
         # sent, outside the 300 s request deadline. Safe because the service
         # runs with CPU always on (--no-cpu-throttling in scripts/deploy/rollout.sh).
         background_tasks.add_task(
-            reconcile_expired_leases, settings, unleased_reaped=int(result.get("reaped") or 0),
+            reconcile_expired_leases, settings, unleased=unleased[0] if unleased else None,
         )
         # Cloud Scheduler drives this on a cadence; the heartbeat makes that
         # cadence visible on /fleet so a silently-dead scheduler is seen.

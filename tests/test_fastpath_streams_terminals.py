@@ -22,6 +22,7 @@ import datetime as dt
 import json
 import logging
 import threading
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
 
@@ -29,6 +30,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.drain_pass_clock import injected_claim_time, injected_pass_time
 from tests.fakes.spanner import _FakeTransaction, _ParamTypes
 from tests.test_fastpath_pilot_route import (
     WORKSPACE,
@@ -43,9 +45,10 @@ from trusted_router import storage_gcp_authorize
 from trusted_router.config import Settings
 from trusted_router.routes.internal import gateway
 from trusted_router.services import fastpath_frontdoor as fd
-from trusted_router.services import fastpath_settle, settle_outbox_drain
+from trusted_router.services import fastpath_settle, settle_outbox_apply, settle_outbox_drain
 from trusted_router.storage import InMemoryStore, configure_store
 from trusted_router.storage_gcp import SpannerStore
+from trusted_router.storage_gcp_authorize import ReapPassResult
 from trusted_router.storage_gcp_counter_dml import insert_reservation
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE, KEY_LIMIT_TABLE
 from trusted_router.storage_gcp_request_records import insert_gateway_authorization
@@ -964,14 +967,74 @@ def test_an_intent_written_after_the_scan_keeps_its_row(
     intent = database.settle_outbox[(aid, terminal)]
     assert intent["status"] == "pending"
 
-    fleet.answers[f"/v1/{terminal}"] = (200, {"Status": "won", "Kind": terminal, "Charge": 306 if terminal == "settle" else 0})
+    # The lease has ended this hold, so it answers the terminal with that end.
+    fleet.answers[f"/v1/{terminal}"] = (200, decided)
     intent["next_attempt_at"] = "2020-01-01T00:00:00Z"
     intent["lease_owner"] = intent["leased_until"] = None
     settle_outbox_drain.drain_settle_outbox(10)
     assert database.settle_outbox[(aid, terminal)]["status"] == "done"
     ended_row = store.get_gateway_authorization(aid)
     assert ended_row is not None and ended_row.settled
-    assert ended_row.finalization_outcome == ("settled" if terminal == "settle" else "refunded")
+    assert (ended_row.finalization_outcome, int(ended_row.finalized_cost_microdollars or 0)) == (
+        ("reaped_snapshot", 55) if ended == "snapshot" else ("refunded", 0))
+    assert (ended_row.zero_reap_at is not None) == (ended == "zero_reap")
+
+
+@pytest.mark.parametrize("asks", ["drain", "worker", "route"])
+def test_a_settle_whose_refund_commits_first_is_done_at_once(
+    fleet: _Fleet, monkeypatch: pytest.MonkeyPatch, asks: str,
+) -> None:
+    """The lease ended the hold with a refund. A settle is told so, reads the
+    row open, and the refund's own request commits before it: the settle's
+    intent is done in the same pass. It is not an error of the store, which
+    would park the intent for an hour and close async admission meanwhile."""
+    from trusted_router.services import settle_outbox_worker
+
+    store, database, key = _seed()
+    authorized = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
+    aid = authorized["authorization_id"]
+    refunded = {"Status": "won", "Kind": "refund", "Charge": 0}
+    if asks != "route":
+        fleet.answers["/v1/settle"] = (502, {"error": "owner unavailable"})
+        data = gateway._settle_gateway_authorization(_settle_body(authorized), success=True, settings=_pilot())["data"]
+        assert data["disposition"] == "intent_durable"
+    fleet.answers["/v1/settle"] = fleet.answers["/v1/refund"] = (200, refunded)
+    finalize = SpannerStore.typed_finalize_leased_result
+    first: list[str] = []
+
+    def after_the_refund(self: Any, authorization_id: str, *args: Any, **kwargs: Any) -> Any:
+        if not first:
+            first.append(authorization_id)
+            data = gateway._settle_gateway_authorization(
+                _settle_body(authorized), success=False, settings=_pilot(),
+            )["data"]
+            assert data["finalization_outcome"] == "refunded"
+        return finalize(self, authorization_id, *args, **kwargs)
+
+    monkeypatch.setattr(SpannerStore, "typed_finalize_leased_result", after_the_refund)
+    if asks == "route":
+        data = gateway._settle_gateway_authorization(_settle_body(authorized), success=True, settings=_pilot())["data"]
+        # The settle's own request leaves its records to the drain, as after any
+        # store error: the pass below finds the row ended.
+        assert data["disposition"] == "intent_durable"
+        assert first == [aid]
+    intent = database.settle_outbox[(aid, "settle")]
+    assert intent["status"] == "pending"
+    intent["next_attempt_at"] = "2020-01-01T00:00:00Z"
+    intent["lease_owner"] = intent["leased_until"] = None
+    if asks == "worker":
+        with injected_pass_time(pytest.MonkeyPatch()), injected_claim_time():
+            drained = settle_outbox_worker.drain_pass(10, settings=_pilot(
+                settle_outbox_fast_drain_enabled=True, settle_outbox_worker_concurrency=1))
+    else:
+        drained = settle_outbox_drain.drain_settle_outbox(10)
+    assert first == [aid]
+    assert drained["outcomes"] == {settle_outbox_apply.ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE: 1}
+    intent = database.settle_outbox[(aid, "settle")]
+    assert (intent["status"], intent["last_error"]) == ("done", None)
+    row = store.get_gateway_authorization(aid)
+    assert row is not None and row.settled and row.finalization_outcome == "refunded"
+    assert row.zero_reap_at is None and row.finalized_generation_id is None
 
 
 def test_rows_past_the_deadline_are_not_started(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1262,8 +1325,36 @@ def test_one_ticks_unleased_and_leased_releases_share_the_burst_alert(
     assert [count for _message, count in alerts] == counts
     for message, count in alerts:
         assert f"count={count} " in message
-        assert ("unleased_count=10" in message) == (unleased == 10)
-        assert f"released_hold_micro={unleased * 5 if unleased == 20 else leased * 7} " in message
+        # Of one tick's holds, whichever pass closed them; a tick the reaper
+        # told of alone is told before its leases are asked.
+        assert f"released_hold_micro={unleased * 5 + (0 if unleased == 20 else leased * 7)} " in message
+        assert message.endswith(" snapshot_bookings=0")
+
+
+def test_the_burst_alert_has_the_ticks_snapshot_bookings(
+    fleet: _Fleet, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nineteen unleased streams booked at their last heartbeat and one leased
+    hold released: twenty holds, nineteen of them booked."""
+    monkeypatch.setattr(
+        gateway, "drain_settle_outbox",
+        lambda _limit, *, on_reaped, **_kwargs: on_reaped(
+            ReapPassResult(count=19, snapshot_bookings=19, released_hold_micro=0)) or {"reaped": 19},
+    )
+    _store, database, key = _seed()
+    _seed_raw_row(database, key.hash, index=0, expires_at=dt.datetime.now(dt.UTC) - dt.timedelta(seconds=100),
+                  leased=True, credit_reserved_micro=7)
+    fleet.answers["/v1/disposition"] = (200, {"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True})
+    alerts: list[str] = []
+    monkeypatch.setattr(settle_outbox_drain, "ops_alert", lambda message, **_kwargs: alerts.append(message))
+    from trusted_router.main import create_app
+
+    token = "internal-drain-route-token"  # noqa: S105 - test token.
+    with TestClient(create_app(_pilot(internal_gateway_token=token), configure_store_arg=False,
+                               init_observability=False)) as client:
+        assert client.post("/v1/internal/gateway/settle-outbox/drain",
+                           headers={"x-trustedrouter-internal-token": token}).status_code == 200
+    assert alerts == ["ALERT gateway reaper burst count=20 released_hold_micro=7 snapshot_bookings=19"]
 
 
 def test_second_leased_pass_returns_at_once_while_first_runs(
@@ -1491,14 +1582,17 @@ def test_drain_route_runs_leased_pass_after_response_and_not_on_failure(monkeypa
     pass_thread: list[threading.Thread] = []
     should_fail = {"flag": False}
 
-    def fake_drain(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+    reaped = ReapPassResult(count=1, refunded=1)
+
+    def fake_drain(*_args: Any, on_reaped: Callable[[ReapPassResult], object], **_kwargs: Any) -> dict[str, Any]:
         events.append("drain")
         if should_fail["flag"]:
             raise RuntimeError("drain boom")
+        on_reaped(reaped)
         return dict(expected_body)
 
-    def fake_pass(stg: Settings, *, unleased_reaped: int) -> None:
-        assert unleased_reaped == expected_body["reaped"] == 1
+    def fake_pass(stg: Settings, *, unleased: ReapPassResult | None) -> None:
+        assert unleased is reaped
         events.append("leased_pass")
         seen_settings.append(stg)
         pass_thread.append(threading.current_thread())

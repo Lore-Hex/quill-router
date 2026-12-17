@@ -13,7 +13,12 @@ from typing import Any
 import pytest
 from fastapi import HTTPException
 
-from tests.drain_pass_clock import PassClock, injected_pass_time, is_real_monotonic
+from tests.drain_pass_clock import (
+    PassClock,
+    injected_claim_time,
+    injected_pass_time,
+    is_real_monotonic,
+)
 from tests.fakes.spanner import _FakeTransaction, make_fake_store
 from tests.test_async_settle_ticket import runtime, settings
 from tests.test_billing_snapshot import CASES
@@ -54,8 +59,9 @@ def _drain_async(*, limit=10, start_shard=0, concurrency=4, budget=2):
     # Callers assert on this one pass, so only injected time may spend its
     # budget: on main's CI run 47524385283 a stalled shard worker spent the 2 s
     # before the pass reached the due row. Nothing inside the block patches the
-    # worker clock, so a MonkeyPatch of its own can hold the pin's record.
-    with injected_pass_time(pytest.MonkeyPatch()):
+    # worker clock, so a MonkeyPatch of its own can hold the pin's record. Nor
+    # may a stall spend the claim's 30 s lease.
+    with injected_pass_time(pytest.MonkeyPatch()), injected_claim_time():
         return drain_pass(limit, start_shard=start_shard, settings=cfg)
 
 

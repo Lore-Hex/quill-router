@@ -34,7 +34,7 @@ from trusted_router.services.auto_refill import AutoRefillOutcome
 from trusted_router.services.auto_refill_outbox_drain import AutoRefillDrainPass
 from trusted_router.services.settle_outbox_apply import ApplyOutcome
 from trusted_router.storage import InMemoryStore, configure_store
-from trusted_router.storage_errors import StoreUnavailable
+from trusted_router.storage_errors import LeasedAuthorizationSettled, StoreUnavailable
 from trusted_router.storage_gcp_authorize import (
     AuthorizeOutcome,
     ReapPassResult,
@@ -3128,14 +3128,14 @@ def test_leased_refund_intent_reports_a_charge_only_when_the_winner_charged(
     assert outcome == expected
 
 
-def test_leased_apply_concurrent_finalizer_raises_failed_precondition(
+def test_leased_apply_after_a_concurrent_finalizer_is_done(
     fake_store: tuple[Any, Any],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """On the installed SpannerStore, a losing leased finalizer carrying a stale
-    unsettled authorization snapshot raises FailedPrecondition from the
-    settled=false one-row update rather than returning None (so _apply_leased's
-    None branch is not reached by this race)."""
+    unsettled authorization snapshot is refused by the settled=false one-row
+    update, and the store says the row is ended. The intent is done: the
+    store's own error would park it for an hour."""
     from trusted_router.services import fastpath_settle
 
     store, db = fake_store
@@ -3190,10 +3190,17 @@ def test_leased_apply_concurrent_finalizer_raises_failed_precondition(
         selected_usage_type="Credits",
         async_version=1,
     )
-    with pytest.raises(FailedPrecondition, match="Unexpected batch DML row counts"):
-        apply_mod._apply_leased(
-            row, stale_snapshot, store, success=False, usage_type=UsageType.CREDITS, generation=None,
+    with pytest.raises(LeasedAuthorizationSettled) as refused:
+        store.typed_finalize_leased_result(
+            auth.id, success=False, actual_microdollars=0, selected_usage_type=UsageType.CREDITS,
+            authorization_snapshot=stale_snapshot, mark_intent=None,
         )
+    assert refused.value.authorization == stored
+    assert isinstance(refused.value.__cause__, FailedPrecondition)
+    assert "Unexpected batch DML row counts" in str(refused.value.__cause__)
+    assert apply_mod._apply_leased(
+        row, stale_snapshot, store, success=False, usage_type=UsageType.CREDITS, generation=None,
+    ) == apply_mod.ApplyOutcome.ALREADY_RELEASED_FREE
     assert auth.credit_reservation_id is not None
     assert db.reservations[auth.credit_reservation_id]["settled"] is True
 

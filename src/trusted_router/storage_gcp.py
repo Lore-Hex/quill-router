@@ -119,6 +119,7 @@ from trusted_router.storage_design_jobs import spanner_design_jobs
 from trusted_router.storage_errors import (
     CreditHeadroomRaced,
     CreditRebalanceBusy,
+    LeasedAuthorizationSettled,
     LeasedOutcomeUnknown,
     StoreConflict,
     StoreUnavailable,
@@ -6246,7 +6247,9 @@ class SpannerStore(OperationalAnalyticsReads):
         counters, as today's settle does for a key that held nothing (the
         design's §4.6 has the auditor do this once the control plane leaves
         the hot path). None when the authorization is not a leased one or is
-        settled already (the caller answers the stored disposition).
+        settled already (the caller answers the stored disposition). Raises
+        LeasedAuthorizationSettled when another terminal of the hold commits
+        between that read and this commit.
 
         `outcome` reaped_snapshot records a lease's reap of a stream's last
         snapshot from `reap_snapshot` (counts, endpoint and charge), never from
@@ -6447,12 +6450,14 @@ class SpannerStore(OperationalAnalyticsReads):
         try:
             if not run_in_transaction_with_retry(self._database, txn, transaction_tag="tr_settle_leased"):
                 return None
-        except Exception:
+        except Exception as lost:
             if batch_lost_auth_guard:
                 with self._database.snapshot() as snapshot:
                     live = read_gateway_authorization(snapshot, pt, authorization_id)
-                if live is not None and live.settled and live.zero_reap_at is not None:
-                    raise ZeroReapAuthorizationSettled(live) from None
+                if live is not None and live.settled:
+                    if live.zero_reap_at is not None:
+                        raise ZeroReapAuthorizationSettled(live) from None
+                    raise LeasedAuthorizationSettled(live) from lost
             raise
         _log_missing_key_releases({"missing_key_releases": list(missing_key_releases)})
         return (

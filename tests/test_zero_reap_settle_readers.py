@@ -1841,8 +1841,8 @@ def test_unmarked_error_paths_preserve_parent_behavior(monkeypatch: pytest.Monke
         _parent_auth_read_entry(env_race.auth.id),
     ]
 
-    # 5. Ordinary unmarked refund lost race in _apply_leased: propagates
-    # FailedPrecondition with exact frozen batch SQL, bindings, and post-rollback read.
+    # 5. Ordinary unmarked refund lost race in _apply_leased: the intent is
+    # finished, with exact frozen batch SQL, bindings, and post-rollback read.
     env_apply = _setup_env(monkeypatch)
 
     def unmarked_race_apply(self: Any, *args: Any, **kwargs: Any) -> Any:
@@ -1853,8 +1853,9 @@ def test_unmarked_error_paths_preserve_parent_behavior(monkeypatch: pytest.Monke
     with pytest.MonkeyPatch.context() as patch:
         trace_5 = _record_full_trace(patch)
         patch.setattr(storage_gcp.SpannerStore, "typed_finalize_leased_result", unmarked_race_apply)
-        with pytest.raises(FailedPrecondition):
-            settle_outbox_apply.apply_frozen_settle(row_for(env_apply.pair, env_apply.body))
+        assert settle_outbox_apply.apply_frozen_settle(
+            row_for(env_apply.pair, env_apply.body),
+        ) == settle_outbox_apply.ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
     norm_5, read_norms_5 = normalize_zero_reap_read_trace(trace_5, parameter_types=pt)
     assert read_norms_5 == 2
     assert _rpc_counts(env_apply.db, rpc_before_5) == {
@@ -2213,7 +2214,8 @@ def test_leased_finalize_lost_race_already_exists_and_unmarked_parity(
     """When a competing zero-reap refund and zero-reap settle BOTH commit before
     typed_finalize_leased_result, batch DML sees row_counts[0] == 0 before
     AlreadyExists on tr_generation and answers refunded at 0; an unmarked lost
-    race keeps parent errors and three snapshot calls on the older route."""
+    race keeps parent errors and three snapshot calls on the older route, and
+    is a finished intent where one is applied."""
     from trusted_router.services import settle_outbox_apply
     from trusted_router.storage_errors import ZeroReapAuthorizationSettled
 
@@ -2264,8 +2266,11 @@ def test_leased_finalize_lost_race_already_exists_and_unmarked_parity(
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(storage_gcp.SpannerStore, "typed_finalize_leased_result", unmarked_race_apply)
-        with pytest.raises(FailedPrecondition):
-            settle_outbox_apply.apply_frozen_settle(row_for(env_apply.pair, env_apply.body))
+        # The intent has nothing more to write: done, where the store's error
+        # would park it for an hour.
+        assert settle_outbox_apply.apply_frozen_settle(
+            row_for(env_apply.pair, env_apply.body),
+        ) == settle_outbox_apply.ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
 
 
 @pytest.mark.parametrize("path", ["older", "async_sync", "drain"])

@@ -25,7 +25,7 @@ from typing import Any
 import pytest
 
 from trusted_router import storage_gcp_settle_outbox
-from trusted_router.services import settle_outbox_worker
+from trusted_router.services import settle_outbox_drain, settle_outbox_worker
 
 
 def is_real_monotonic(clock: Any) -> bool:
@@ -76,11 +76,16 @@ def injected_pass_time(monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
 def injected_claim_time() -> Iterator[None]:
     """One UTC instant for a claim and every check of its lease in a block.
 
-    The outbox stamps a claim's end with its own UTC clock, and the worker,
-    the resolve and the zero-reap records read that end against UTC again. A
-    pass that stalls past the lease (30 s in the tests) gives the row up, by
-    design; a test that asserts on one pass must not let the runner decide it.
+    The outbox stamps a claim's end with its own UTC clock, and the drain, the
+    worker, the resolve and the zero-reap records read that end against UTC
+    again. A pass that stalls past the lease (30 s in the tests) gives the row
+    up, by design; a test that asserts on one pass must not let the runner
+    decide it. A test that set the outbox's clock itself keeps it.
     """
+    stamp = storage_gcp_settle_outbox._iso_now
+    if (stamp.__module__, stamp.__qualname__) != (storage_gcp_settle_outbox.__name__, "_iso_now"):
+        yield
+        return
     instant = dt.datetime.now(dt.UTC).replace(microsecond=0)
 
     class Pinned(dt.datetime):
@@ -92,7 +97,9 @@ def injected_claim_time() -> Iterator[None]:
         patch.setattr(
             storage_gcp_settle_outbox, "_iso_now", lambda: instant.isoformat().replace("+00:00", "Z"),
         )
-        patch.setattr(settle_outbox_worker, "dt", types.SimpleNamespace(
-            UTC=dt.UTC, datetime=Pinned, timedelta=dt.timedelta, timezone=dt.timezone,
-        ))
+        for reader in (settle_outbox_drain, settle_outbox_worker):
+            if reader.dt is dt:
+                patch.setattr(reader, "dt", types.SimpleNamespace(
+                    UTC=dt.UTC, datetime=Pinned, timedelta=dt.timedelta, timezone=dt.timezone,
+                ))
         yield
