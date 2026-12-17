@@ -1508,6 +1508,12 @@ func TestTheDecideShadowIsDark(t *testing.T) {
 		for range requests {
 			send(on.edge)
 		}
+		// Sample the same way as the off case: let all followers block on
+		// the slow cache before counting stacks in this synctest bubble.
+		synctest.Wait()
+		if n := len(on.edge.full.jobs); n != requests {
+			t.Fatalf("%d jobs in flight for %d requests with the shadow on", n, requests)
+		}
 		if n := bubbleGoroutines(t); n < baseline+requests {
 			t.Fatalf("%d goroutines while %d requests are followed, %d before: the count does not see them", n, requests,
 				baseline)
