@@ -24,6 +24,7 @@ from fastapi.testclient import TestClient
 
 from scripts import stripe_webhook_events
 from tests.fakes.spanner import make_fake_store
+from tests.real_time_free import GUARD, ready_barrier
 from trusted_router import acquisition
 from trusted_router.config import Settings
 from trusted_router.main import create_app
@@ -3359,7 +3360,7 @@ def test_claim_topup_failure_email_atomic_concurrency() -> None:
             email: str = f"conc-{i}@example.com",
             b: threading.Barrier = barrier,
         ) -> bool:
-            b.wait(timeout=5)
+            b.wait(timeout=GUARD)
             return mem.claim_topup_failure_email(
                 ws_id,
                 u,
@@ -3372,7 +3373,7 @@ def test_claim_topup_failure_email_atomic_concurrency() -> None:
         with ThreadPoolExecutor(max_workers=2) as pool:
             f1 = pool.submit(_worker, ws_a, f"pi_a_{i}")
             f2 = pool.submit(_worker, ws_b, f"pi_b_{i}")
-            results = [f1.result(timeout=5), f2.result(timeout=5)]
+            results = [f1.result(timeout=GUARD), f2.result(timeout=GUARD)]
         assert sorted(results) == [False, True], (i, results)
 
         # Two different authorized managers claiming the same workspace/PI -> emailed_payment_intent_ids allows only one.
@@ -3401,7 +3402,7 @@ def test_claim_topup_failure_email_atomic_concurrency() -> None:
             ev: str = f"evt_shared_{i}",
             b: threading.Barrier = barrier2,
         ) -> bool:
-            b.wait(timeout=5)
+            b.wait(timeout=GUARD)
             return mem.claim_topup_failure_email(
                 w, u, pi, now, expected_failure_event_id=ev, expected_recipient_email=email
             ) is not None
@@ -3409,7 +3410,7 @@ def test_claim_topup_failure_email_atomic_concurrency() -> None:
         with ThreadPoolExecutor(max_workers=2) as pool:
             s1 = pool.submit(_shared_worker, owner_u.id, f"owner-1-{i}@example.com")
             s2 = pool.submit(_shared_worker, admin_u.id, f"owner-2-{i}@example.com")
-            assert sorted([s1.result(timeout=5), s2.result(timeout=5)]) == [False, True]
+            assert sorted([s1.result(timeout=GUARD), s2.result(timeout=GUARD)]) == [False, True]
 
     # Spanner fake also serializes two concurrent claims on the same absent per-user key
     # and two different managers claiming the same workspace/PI.
@@ -3428,8 +3429,7 @@ def test_claim_topup_failure_email_atomic_concurrency() -> None:
             reason="card_declined",
             initiating_user_id=sp_user.id,
         )
-    fake_db._ready_barrier = threading.Barrier(2)
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ready_barrier(fake_db, 2) as tripped, ThreadPoolExecutor(max_workers=2) as pool:
         sf1 = pool.submit(
             lambda: spanner_store.claim_topup_failure_email(
                 sp_ws_a,
@@ -3450,7 +3450,8 @@ def test_claim_topup_failure_email_atomic_concurrency() -> None:
                 expected_recipient_email="sp-conc@example.com",
             ) is not None
         )
-        assert sorted([sf1.result(timeout=5), sf2.result(timeout=5)]) == [False, True]
+        assert sorted([sf1.result(timeout=GUARD), sf2.result(timeout=GUARD)]) == [False, True]
+    assert tripped.is_set()
 
     u1 = spanner_store.ensure_user("sp-u1@example.com", email_verified=True, trial_credit_microdollars=0)
     u2 = spanner_store.ensure_user("sp-u2@example.com", email_verified=True, trial_credit_microdollars=0)
@@ -3467,8 +3468,7 @@ def test_claim_topup_failure_email_atomic_concurrency() -> None:
         reason="card_declined",
         initiating_user_id=None,
     )
-    fake_db._ready_barrier = threading.Barrier(2)
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ready_barrier(fake_db, 2) as tripped, ThreadPoolExecutor(max_workers=2) as pool:
         uf1 = pool.submit(
             lambda: spanner_store.claim_topup_failure_email(
                 ws_sp_shared,
@@ -3489,7 +3489,8 @@ def test_claim_topup_failure_email_atomic_concurrency() -> None:
                 expected_recipient_email="sp-u2@example.com",
             ) is not None
         )
-        assert sorted([uf1.result(timeout=5), uf2.result(timeout=5)]) == [False, True]
+        assert sorted([uf1.result(timeout=GUARD), uf2.result(timeout=GUARD)]) == [False, True]
+    assert tripped.is_set()
 
 
 def test_email_revalidation_before_send_and_claim_ordering(

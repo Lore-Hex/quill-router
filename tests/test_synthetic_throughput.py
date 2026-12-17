@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 import pytest
 
+from tests.real_time_free import GUARD, FakeTimeLoop
 from trusted_router.catalog import MODEL_ENDPOINTS
 from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.config import Settings
@@ -593,12 +594,12 @@ async def test_throughput_probe_errors_keep_separate_provenance() -> None:
     assert sample.error_status == 429
 
 
-@pytest.mark.asyncio
-async def test_throughput_probe_has_a_total_wall_clock_deadline() -> None:
+def test_throughput_probe_has_a_total_wall_clock_deadline() -> None:
     class _SlowStream(httpx.AsyncByteStream):
         async def __aiter__(self) -> AsyncIterator[bytes]:
-            await asyncio.sleep(1)
-            yield b'data: {"choices":[{"delta":{"content":"benchmark"}}]}\n\n'
+            for _ in range(10):  # No single read is slow: the whole is.
+                await asyncio.sleep(1)
+                yield b'data: {"choices":[{"delta":{"content":"benchmark"}}]}\n\n'
 
     def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, stream=_SlowStream())
@@ -608,17 +609,24 @@ async def test_throughput_probe_has_a_total_wall_clock_deadline() -> None:
         "https://api.trustedrouter.com/v1",
         "us-central1",
     )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        sample = await provider_throughput_probe(
-            client,
-            target,
-            monitor_region="us-central1",
-            api_key="sk-test",  # noqa: S106 - test placeholder.
-            provider="slow-provider",
-            model="slow/model",
-            total_timeout_seconds=0.01,
-        )
 
+    async def probe() -> tuple[ProviderBenchmarkSample, float]:
+        loop = asyncio.get_running_loop()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            began = loop.time()
+            sample = await provider_throughput_probe(
+                client,
+                target,
+                monitor_region="us-central1",
+                api_key="sk-test",  # noqa: S106 - test placeholder.
+                provider="slow-provider",
+                model="slow/model",
+                total_timeout_seconds=2.5,
+            )
+            return sample, loop.time() - began
+
+    sample, took = asyncio.run(probe(), loop_factory=FakeTimeLoop)
+    assert took == 2.5
     assert sample.status == "error"
     assert sample.source == "synthetic_throughput"
     assert sample.error_type == "TimeoutError"
@@ -919,7 +927,7 @@ async def test_concurrent_throughput_failure_preserves_other_samples(monkeypatch
         started.add(model)
         if len(started) == 4:
             all_started.set()
-        await asyncio.wait_for(all_started.wait(), timeout=2)
+        await asyncio.wait_for(all_started.wait(), timeout=GUARD)
         if model == "0":
             raise RuntimeError("fixture failure")
         from dataclasses import replace

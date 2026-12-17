@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 from fastapi import HTTPException
 
+from tests.real_time_free import GUARD, FakeTimeLoop
 from trusted_router.config import Settings
 from trusted_router.services.safe_egress import (
     aassert_public_url,
@@ -238,55 +239,74 @@ async def test_async_resolve_runs_off_the_event_loop(
     every other request on the worker: the lookup runs in a thread and the
     loop keeps turning while it blocks."""
     import asyncio
-    import time
+    import threading
+
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    entered = asyncio.Event()
+    release = threading.Event()
+    resolver_threads: list[int] = []
 
     def slow_getaddrinfo(*_args: Any, **_kwargs: Any) -> list[Any]:
-        time.sleep(0.4)  # blocking on purpose: this is what a stuck resolver does
+        tid = threading.get_ident()
+        resolver_threads.append(tid)
+        assert tid != loop_thread, "getaddrinfo ran on the event loop thread"
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(timeout=GUARD)
         return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("8.8.8.8", 0))]
 
     monkeypatch.setattr(socket, "getaddrinfo", slow_getaddrinfo)
+    task = asyncio.create_task(aresolve_public_or_reject("slow.example"))
     ticks = 0
 
     async def heartbeat() -> None:
         nonlocal ticks
-        while True:
-            await asyncio.sleep(0.02)
+        await asyncio.wait_for(entered.wait(), timeout=GUARD)
+        assert not task.done()
+        for _ in range(5):
+            await asyncio.sleep(0)
             ticks += 1
+        release.set()
 
     beat = asyncio.create_task(heartbeat())
     try:
-        await aresolve_public_or_reject("slow.example")
+        await asyncio.wait_for(asyncio.gather(task, beat), timeout=GUARD)
     finally:
-        beat.cancel()
-    # ~20 ticks fit in 0.4s if the loop is free; a blocked loop yields ~0.
-    assert ticks >= 5, ticks
+        release.set()
+        if not beat.done():
+            beat.cancel()
+    assert resolver_threads and resolver_threads != [loop_thread]
+    assert ticks == 5
 
 
-@pytest.mark.asyncio
-async def test_async_resolve_is_bounded_by_a_timeout(
+def test_async_resolve_is_bounded_by_a_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import asyncio
     import threading
-    import time
 
     from trusted_router.services import safe_egress
 
-    monkeypatch.setattr(safe_egress, "RESOLVE_TIMEOUT_SECONDS", 0.2)
     release = threading.Event()
 
     def blackholed(*_args: Any, **_kwargs: Any) -> list[Any]:
-        release.wait(5.0)
+        assert release.wait(GUARD)
         return []
 
     monkeypatch.setattr(socket, "getaddrinfo", blackholed)
-    started = time.monotonic()
-    try:
-        with pytest.raises(HTTPException) as captured:
-            await aresolve_public_or_reject("blackhole.example")
+
+    async def resolve() -> float:
+        began = asyncio.get_running_loop().time()
+        try:
+            with pytest.raises(HTTPException) as captured:
+                await aresolve_public_or_reject("blackhole.example")
+        finally:
+            release.set()  # let the worker thread finish so the run stays clean
         assert captured.value.status_code == 400
-        assert time.monotonic() - started < 2.0
-    finally:
-        release.set()  # let the worker thread finish so the run stays clean
+        return asyncio.get_running_loop().time() - began
+
+    took = asyncio.run(resolve(), loop_factory=FakeTimeLoop)
+    assert took == safe_egress.RESOLVE_TIMEOUT_SECONDS == 5.0
 
 
 @pytest.mark.parametrize(

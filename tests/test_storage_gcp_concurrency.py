@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import json
 import threading
+from typing import Any
 
 from tests.fakes.spanner import make_fake_store
+from tests.real_time_free import GUARD, ready_barrier
 from trusted_router.storage import ApiKey, CreditAccount
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
 
@@ -38,23 +40,20 @@ def _credit_account(db, workspace_id: str) -> dict:
     return json.loads(db.rows[("credit", workspace_id)].body)
 
 
-def _run_workers(workers: list[threading.Thread], barrier: threading.Barrier) -> None:
-    for thread in workers:
-        thread.start()
-    try:
-        barrier.wait(timeout=10)
-    except threading.BrokenBarrierError:
-        pass
-    for thread in workers:
-        thread.join(timeout=10)
-    assert all(not thread.is_alive() for thread in workers), "worker hang"
+def _run_workers(workers: list[threading.Thread], db: Any) -> None:
+    with ready_barrier(db, len(workers)) as tripped:
+        for thread in workers:
+            thread.start()
+        for thread in workers:
+            thread.join(timeout=GUARD)
+        assert all(not thread.is_alive() for thread in workers), "worker hang"
+    assert tripped.is_set(), "ready barrier did not trip"
 
 
 def test_concurrent_stripe_credit_is_idempotent_under_retries() -> None:
     workspace_id = "ws_stripe"
     n = 8
-    barrier = threading.Barrier(n + 1)
-    store, db = make_fake_store(ready_barrier=barrier)
+    store, db = make_fake_store()
     _seed_credit(store, workspace_id, 0)
 
     results: list[bool] = []
@@ -67,7 +66,7 @@ def test_concurrent_stripe_credit_is_idempotent_under_retries() -> None:
 
     _run_workers(
         [threading.Thread(target=credit_once, daemon=True) for _ in range(n)],
-        barrier,
+        db,
     )
 
     assert results.count(True) == 1, results
@@ -83,8 +82,7 @@ def test_concurrent_stripe_credit_is_idempotent_under_retries() -> None:
 def test_concurrent_wallet_challenge_issuance_keeps_only_one_active_nonce() -> None:
     address = "0x" + "a" * 40
     n = 16
-    barrier = threading.Barrier(n + 1)
-    store, db = make_fake_store(ready_barrier=barrier)
+    store, db = make_fake_store()
     nonces: list[str] = []
     results_lock = threading.Lock()
 
@@ -104,9 +102,8 @@ def test_concurrent_wallet_challenge_issuance_keeps_only_one_active_nonce() -> N
 
     _run_workers(
         [threading.Thread(target=issue, args=(index,), daemon=True) for index in range(n)],
-        barrier,
+        db,
     )
-    db._ready_barrier = None
 
     assert len([key for key in db.rows if key[0] == "wallet_challenge"]) == 1
     assert len([key for key in db.rows if key[0] == "wallet_challenge_lookup"]) == 1
@@ -121,8 +118,7 @@ def test_concurrent_key_limit_reservations_do_not_overspend() -> None:
     workspace_id = "ws_key_limit"
     n = 6
     amount = 200_000  # 5 of 6 should succeed against a 1_000_000 limit.
-    barrier = threading.Barrier(n + 1)
-    store, db = make_fake_store(ready_barrier=barrier)
+    store, db = make_fake_store()
 
     api_key = ApiKey(
         hash="key_1",
@@ -152,7 +148,7 @@ def test_concurrent_key_limit_reservations_do_not_overspend() -> None:
 
     _run_workers(
         [threading.Thread(target=reserve_once, daemon=True) for _ in range(n)],
-        barrier,
+        db,
     )
 
     assert successes.count(True) == 5, successes

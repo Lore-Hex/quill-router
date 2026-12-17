@@ -5,6 +5,9 @@ from typing import Any
 import pytest
 
 from tests.fakes.spanner import make_fake_store
+from tests.real_time_free import FakeClock
+from trusted_router import storage_gcp as gcp
+from trusted_router import storage_gcp_io
 from trusted_router.storage_errors import StoreUnavailable
 from trusted_router.storage_gcp_authorize import AuthorizeOutcome
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
@@ -597,8 +600,20 @@ def test_rebalance_cooldown_returns_retryable_error_not_false_402(
 ) -> None:
     from trusted_router import storage_gcp_credit_rebalance as rebalance_mod
 
+    clock = FakeClock(1000.375)
+    monkeypatch.setattr(gcp, "time", clock)
+    monkeypatch.setattr(storage_gcp_io, "time", clock)
     store, database, key = _seed([100, 100], usage=[60, 60])
     calls = _install_rebalance_spy(monkeypatch)
+    cooldown_checks: list[bool] = []
+    original_allows = store._credit_rebalance_cooldown_allows
+
+    def record_allows(workspace_id: str) -> bool:
+        allowed = original_allows(workspace_id)
+        cooldown_checks.append(allowed)
+        return allowed
+
+    monkeypatch.setattr(store, "_credit_rebalance_cooldown_allows", record_allows)
     monkeypatch.setattr(rebalance_mod, "REBALANCE_COOLDOWN_SECONDS", 60.0)
 
     first_outcome, first_authorization = _typed_authorize(
@@ -610,6 +625,8 @@ def test_rebalance_cooldown_returns_retryable_error_not_false_402(
     assert first_outcome == AuthorizeOutcome.ACCEPTED
     assert first_authorization is not None
     assert calls["count"] == 1
+    assert cooldown_checks == [True]
+    assert clock.sleeps == []
 
     database.reservations.clear()
     database.reservation_idemp.clear()
@@ -623,8 +640,25 @@ def test_rebalance_cooldown_returns_retryable_error_not_false_402(
             idempotency_key="second",
         )
     assert calls["count"] == 1
+    assert cooldown_checks == [True, False, False, False]
+    assert clock.sleeps == [0.25, 0.25]
 
-    monkeypatch.setattr(rebalance_mod, "REBALANCE_COOLDOWN_SECONDS", 0.0)
+    # Just before the 60s cooldown expires, all three checks stay blocked (59.875s at check 3).
+    clock.advance(58.875)
+    _set_credit_rows(database, [100, 100], usage=[60, 60])
+    with pytest.raises(StoreUnavailable, match="rebalance is busy"):
+        _typed_authorize(
+            store,
+            key,
+            estimate=60,
+            idempotency_key="before-expiry",
+        )
+    assert calls["count"] == 1
+    assert cooldown_checks == [True, False, False, False, False, False, False]
+    assert clock.sleeps == [0.25, 0.25, 0.25, 0.25]
+
+    # Exactly at the 60s boundary (1060.375 - 1000.375 == 60.0), repair runs immediately.
+    clock.advance(0.125)
     _set_credit_rows(database, [100, 100], usage=[60, 60])
 
     third_outcome, third_authorization = _typed_authorize(
@@ -636,6 +670,8 @@ def test_rebalance_cooldown_returns_retryable_error_not_false_402(
     assert third_outcome == AuthorizeOutcome.ACCEPTED
     assert third_authorization is not None
     assert calls["count"] == 2
+    assert cooldown_checks == [True, False, False, False, False, False, False, True]
+    assert clock.sleeps == [0.25, 0.25, 0.25, 0.25]
 
 
 def test_repeated_headroom_races_return_retryable_error_not_false_402(

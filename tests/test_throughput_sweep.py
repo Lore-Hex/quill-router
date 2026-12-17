@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from tests.real_time_free import FakeClock
 from trusted_router.storage_models import ProviderBenchmarkSample
 from trusted_router.synthetic import throughput_sweep as sweep
 
@@ -113,7 +114,20 @@ async def test_two_pass_worker(
 
 
 @pytest.mark.asyncio
-async def test_unconfirmed_partial_batch_stops_before_the_next_pass() -> None:
+async def test_unconfirmed_partial_batch_stops_before_the_next_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = FakeClock(1000.375)
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(seconds: float) -> None:
+        clock.sleep(seconds)
+        await real_sleep(0)
+
+    monkeypatch.setattr(sweep, "time", clock)
+    monkeypatch.setattr(
+        sweep, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": fake_sleep})
+    )
     calls = 0
 
     async def probe(provider: str, model: str) -> ProviderBenchmarkSample:
@@ -130,6 +144,7 @@ async def test_unconfirmed_partial_batch_stops_before_the_next_pass() -> None:
     with pytest.raises(RuntimeError, match="ingestion failed"):
         await sweep.measure([("provider", "first")], probe, reject)
     assert calls == 1
+    assert clock.sleeps == [1.0, 0.0]
 
 
 @pytest.mark.asyncio

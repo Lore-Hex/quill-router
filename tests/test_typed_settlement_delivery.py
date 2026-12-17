@@ -20,6 +20,7 @@ from tests.prepaid_records import (
     with_changed_copy_dict,
     with_renamed_model_key,
 )
+from tests.real_time_free import GUARD, ready_barrier
 from trusted_router import storage_gcp_generations
 from trusted_router.operational_analytics import _generation as _generation_from_row
 from trusted_router.operational_analytics_direct import DirectOperationalAnalyticsSink
@@ -428,7 +429,6 @@ def test_spanner_prepaid_generation_concurrent_first_calls_queue_one_row(
     generation_records_enabled: bool,
 ) -> None:
     store, database = make_fake_store(
-        ready_barrier=threading.Barrier(2),
         operational_analytics_outbox_enabled=True,
         generation_records_enabled=generation_records_enabled,
     )
@@ -452,11 +452,13 @@ def test_spanner_prepaid_generation_concurrent_first_calls_queue_one_row(
         threading.Thread(target=worker, args=(10_000,)),
         threading.Thread(target=worker, args=(20_000,)),
     ]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=120)
-        assert not thread.is_alive()
+    with ready_barrier(database, 2) as tripped:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=GUARD)
+            assert not thread.is_alive()
+    assert tripped.is_set()
 
     assert errors == []
     assert sorted(recorded for _cost, recorded in results) == [False, True]

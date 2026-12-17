@@ -35,12 +35,12 @@ import logging
 import logging.handlers
 import queue
 import threading
-import time
 from collections.abc import Iterator, Mapping
 from contextlib import suppress
 
 import pytest
 
+from tests.real_time_free import GUARD
 from trusted_router.axiom_config import (
     _DroppingQueueHandler,
     _make_axiom_shutdown,
@@ -50,17 +50,15 @@ from trusted_router.axiom_config import (
 CANARY = "sk-tr-v1-BLOCKINGCANARY"
 
 
-class _SlowShipper(logging.Handler):
-    """Stands in for axiom-py's synchronous flush."""
+class _Shipper(logging.Handler):
+    """Stands in for axiom-py's synchronous flush, and keeps what it gets."""
 
-    def __init__(self, delay: float) -> None:
+    def __init__(self) -> None:
         super().__init__()
-        self.delay = delay
         self.received: list[logging.LogRecord] = []
         self.arrived = threading.Event()
 
     def emit(self, record: logging.LogRecord) -> None:
-        time.sleep(self.delay)
         self.received.append(record)
         self.arrived.set()
 
@@ -79,7 +77,7 @@ class _BlockingShipper(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         self.thread_id = threading.get_ident()
         self.started.set()
-        self.release_event.wait()
+        assert self.release_event.wait(timeout=GUARD)
         self.received.append(record)
         self.finished.set()
 
@@ -118,8 +116,8 @@ def test_emitting_does_not_wait_for_the_shipper() -> None:
     emitter = threading.Thread(target=emit_record, daemon=True)
     emitter.start()
     try:
-        assert shipper.started.wait(timeout=5), "record never reached the shipper"
-        assert emit_returned.wait(timeout=5), "emit waited for the blocked shipper"
+        assert shipper.started.wait(timeout=GUARD), "record never reached the shipper"
+        assert emit_returned.wait(timeout=GUARD), "emit waited for the blocked shipper"
         assert not shipper.release_event.is_set(), "shipper was released before emit returned"
         assert not shipper.finished.is_set(), "emit waited for the blocked shipper"
         assert shipper.thread_id != test_thread_id, "shipping ran on the test thread"
@@ -127,9 +125,9 @@ def test_emitting_does_not_wait_for_the_shipper() -> None:
         assert shipper.thread_id == worker.ident
     finally:
         shipper.release_event.set()
-        emitter.join(timeout=5)
+        emitter.join(timeout=GUARD)
         listener.enqueue_sentinel()
-        worker.join(timeout=5)
+        worker.join(timeout=GUARD)
         assert not emitter.is_alive(), "emitting thread did not stop"
         assert not worker.is_alive(), "shipper worker did not stop"
 
@@ -147,7 +145,7 @@ def test_scrubbing_runs_before_the_queue() -> None:
     the security property (production scrubs before the queue). Moving the
     filter in the source must redden this test, and now does.
     """
-    shipper = _SlowShipper(delay=0)
+    shipper = _Shipper()
     handler, _ = build_axiom_pipeline(shipper, resolved_level=logging.INFO)
 
     handler.handle(_record("rotating a key", context={"api_key": CANARY}))
@@ -202,7 +200,7 @@ def test_exception_and_stack_data_are_scrubbed_at_the_queue_boundary() -> None:
     assert exception_canary in str(record.exc_info[1])
     assert stack_canary in record.stack_info
     original_payload = record.__dict__.copy()
-    shipper = _SlowShipper(delay=0)
+    shipper = _Shipper()
     handler, _ = build_axiom_pipeline(
         shipper,
         resolved_level=logging.INFO,
@@ -263,7 +261,7 @@ def test_exception_and_stack_data_are_scrubbed_at_the_queue_boundary() -> None:
 
 def test_the_pipeline_scrubs_a_copy_in_queue_prepare() -> None:
     """Scrubbing must happen before enqueue without mutating sibling handlers."""
-    handler, _ = build_axiom_pipeline(_SlowShipper(delay=0), resolved_level=logging.INFO)
+    handler, _ = build_axiom_pipeline(_Shipper(), resolved_level=logging.INFO)
 
     filter_names = {type(f).__name__ for f in handler.filters}
     assert "_AxiomScrubFilter" not in filter_names, (
@@ -297,7 +295,7 @@ def test_actual_shipper_never_receives_raw_exception_stack_or_extra_data() -> No
     record.customer_email = extra_canary
     record.authorization = opaque_authorization
 
-    shipper = _SlowShipper(delay=0)
+    shipper = _Shipper()
     handler, listener = build_axiom_pipeline(shipper, resolved_level=logging.INFO)
     handler.setFormatter(
         logging.Formatter(
@@ -329,7 +327,7 @@ def test_custom_message_and_bad_args_cannot_escape_or_break_logging() -> None:
         def __str__(self) -> str:
             raise AssertionError("the scrubber must not invoke custom __str__")
 
-    handler, _ = build_axiom_pipeline(_SlowShipper(delay=0), resolved_level=logging.INFO)
+    handler, _ = build_axiom_pipeline(_Shipper(), resolved_level=logging.INFO)
 
     custom = _record("placeholder")
     custom.msg = ExplodingMessage()
@@ -384,7 +382,7 @@ def test_pathological_extras_drop_without_printing_the_raw_record(
     for index, hostile_extra in enumerate(hostile_extras):
         raw_canary = f"stderr-raw-{index}@example.com"
         handler, _ = build_axiom_pipeline(
-            _SlowShipper(delay=0),
+            _Shipper(),
             resolved_level=logging.INFO,
         )
         record = _record("unsafe positional value: %s")
@@ -454,7 +452,7 @@ def test_a_full_queue_drops_instead_of_blocking() -> None:
     caller = threading.Thread(target=overflow, daemon=True)
     caller.start()
     try:
-        assert returned.wait(timeout=5), "a full queue waited for capacity"
+        assert returned.wait(timeout=GUARD), "a full queue waited for capacity"
         assert handler.queue.qsize() == 1, "overflow item was not dropped"
         assert handler._dropped == 1, "drop was not counted"
     finally:
@@ -462,7 +460,7 @@ def test_a_full_queue_drops_instead_of_blocking() -> None:
         # an unexpectedly empty queue must not mask the assertion above.
         with suppress(queue.Empty):
             handler.queue.get_nowait()
-        caller.join(timeout=5)
+        caller.join(timeout=GUARD)
 
     assert not caller.is_alive()
 

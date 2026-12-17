@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 import pytest
 
+from tests.real_time_free import GUARD
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.routes.console import credits as console_credits
@@ -250,16 +251,13 @@ def test_no_async_function_builds_the_mail_service_on_the_event_loop() -> None:
 
 
 async def _wait_until_started(started: threading.Event) -> None:
-    for _ in range(400):
-        if started.is_set():
-            return
-        await asyncio.sleep(0.005)
-    raise AssertionError("blocked operation never started")
+    ok = await asyncio.wait_for(asyncio.to_thread(started.wait, GUARD), timeout=GUARD)
+    assert ok, "blocked operation never started"
 
 
 async def _five_heartbeats() -> None:
     for _ in range(5):
-        await asyncio.sleep(0.005)
+        await asyncio.sleep(0)
 
 
 def _active_console_session(app: Any, email: str) -> str:
@@ -285,12 +283,15 @@ def test_sync_console_handler_runs_storage_off_loop_and_keeps_heartbeat_alive(
     started = threading.Event()
     release = threading.Event()
     storage_thread: dict[str, int] = {}
+    loop_thread_id: list[int] = []
     original = InMemoryStore.list_api_keys_with_usage
 
     def blocking_list_api_keys_with_usage(self: InMemoryStore, workspace_id: str) -> Any:
-        storage_thread["id"] = threading.get_ident()
+        tid = threading.get_ident()
+        storage_thread["id"] = tid
         started.set()
-        assert release.wait(timeout=2.0), "console storage ran on the blocked event loop"
+        assert tid != loop_thread_id[0], "console storage ran on the event loop"
+        assert release.wait(timeout=GUARD), "console storage ran on the blocked event loop"
         return original(self, workspace_id)
 
     monkeypatch.setattr(
@@ -301,6 +302,7 @@ def test_sync_console_handler_runs_storage_off_loop_and_keeps_heartbeat_alive(
 
     async def scenario() -> None:
         loop_thread = threading.get_ident()
+        loop_thread_id.append(loop_thread)
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(
             transport=transport,
@@ -311,13 +313,14 @@ def test_sync_console_handler_runs_storage_off_loop_and_keeps_heartbeat_alive(
             try:
                 await _wait_until_started(started)
                 await _five_heartbeats()
+                assert not request.done()
                 assert storage_thread["id"] != loop_thread
             finally:
                 release.set()
-            response = await asyncio.wait_for(request, timeout=5.0)
+            response = await asyncio.wait_for(request, timeout=GUARD)
             assert response.status_code == 200
 
-    asyncio.run(asyncio.wait_for(scenario(), timeout=10.0))
+    asyncio.run(asyncio.wait_for(scenario(), timeout=GUARD))
 
 
 def test_stripe_fragment_template_render_runs_off_loop_and_keeps_heartbeat_alive(
@@ -328,6 +331,7 @@ def test_stripe_fragment_template_render_runs_off_loop_and_keeps_heartbeat_alive
     started = threading.Event()
     release = threading.Event()
     render_thread: dict[str, int] = {}
+    loop_thread_id: list[int] = []
     original_render = console_credits.render_template
 
     monkeypatch.setattr(
@@ -342,15 +346,18 @@ def test_stripe_fragment_template_render_runs_off_loop_and_keeps_heartbeat_alive
     )
 
     def blocking_render(*args: Any, **kwargs: Any) -> str:
-        render_thread["id"] = threading.get_ident()
+        tid = threading.get_ident()
+        render_thread["id"] = tid
         started.set()
-        assert release.wait(timeout=2.0), "Stripe template blocked the event loop"
+        assert tid != loop_thread_id[0], "Stripe template ran on the event loop"
+        assert release.wait(timeout=GUARD), "Stripe template blocked the event loop"
         return original_render(*args, **kwargs)
 
     monkeypatch.setattr(console_credits, "render_template", blocking_render)
 
     async def scenario() -> None:
         loop_thread = threading.get_ident()
+        loop_thread_id.append(loop_thread)
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(
             transport=transport,
@@ -361,13 +368,14 @@ def test_stripe_fragment_template_render_runs_off_loop_and_keeps_heartbeat_alive
             try:
                 await _wait_until_started(started)
                 await _five_heartbeats()
+                assert not request.done()
                 assert render_thread["id"] != loop_thread
             finally:
                 release.set()
-            response = await asyncio.wait_for(request, timeout=5.0)
+            response = await asyncio.wait_for(request, timeout=GUARD)
             assert response.status_code == 200
 
-    asyncio.run(asyncio.wait_for(scenario(), timeout=10.0))
+    asyncio.run(asyncio.wait_for(scenario(), timeout=GUARD))
 
 
 def test_http_rate_limit_never_schedules_durable_store_work(

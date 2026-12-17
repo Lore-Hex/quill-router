@@ -3,6 +3,7 @@ from threading import BoundedSemaphore
 
 import pytest
 
+from tests.real_time_free import GUARD, FakeClock
 from trusted_router.schemas import CreateKeyRequest, PatchKeyRequest
 from trusted_router.services.keyed_admission import KeyedConcurrencyAdmission
 from trusted_router.storage_gcp_counters import key_usage_shard_count
@@ -41,6 +42,8 @@ def test_strict_mode_is_immutable_and_single_shard():
 def test_strict_admission_exhaustion_releases_capacity(monkeypatch):
     from trusted_router import strict_budget
 
+    clock = FakeClock(1000.375)
+    monkeypatch.setattr(strict_budget, "time", clock)
     limiter = KeyedConcurrencyAdmission(max_subjects=2)
     monkeypatch.setattr(strict_budget, "STRICT_ADMISSION", limiter)
     with pytest.raises(RuntimeError):
@@ -52,6 +55,8 @@ def test_strict_admission_exhaustion_releases_capacity(monkeypatch):
                 with strict_budget_slot("c"):
                     pytest.fail("global strict capacity was exceeded")
             raise RuntimeError("database unavailable")
+    assert sum(clock.sleeps) == pytest.approx(2 * 1.0)
+    assert all(0 < s <= 0.025 for s in clock.sleeps)
     assert limiter.count("a") == limiter.count("b") == 0
     with strict_budget_slot("c"):
         assert limiter.count("c") == 1
@@ -232,7 +237,6 @@ def test_strict_waiter_exception_releases_only_its_own_capacity(monkeypatch):
 
 
 def test_strict_waiting_thread_leaves_other_keys_available(monkeypatch):
-    import time
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
@@ -242,17 +246,18 @@ def test_strict_waiting_thread_leaves_other_keys_available(monkeypatch):
     monkeypatch.setattr(strict_budget, "STRICT_ADMISSION", limiter)
     waiting = Event()
     proceed = Event()
+    waits: list[float] = []
 
     class Clock:
-        monotonic = staticmethod(time.monotonic)
+        def monotonic(self):
+            return 1000.375
 
         def sleep(self, seconds):
+            waits.append(seconds)
             waiting.set()
-            assert proceed.wait(timeout=2)
+            assert proceed.wait(timeout=GUARD)
 
     monkeypatch.setattr(strict_budget, "time", Clock())
-    # The events control scheduling, not a real-time deadline in a loaded CI host.
-    monkeypatch.setattr(strict_budget, "STRICT_ADMISSION_WAIT_SECONDS", 5.0)
 
     def contender():
         with strict_budget_slot("hot"):
@@ -262,12 +267,13 @@ def test_strict_waiting_thread_leaves_other_keys_available(monkeypatch):
         try:
             with strict_budget_slot("hot"):
                 future = executor.submit(contender)
-                assert waiting.wait(timeout=2)
+                assert waiting.wait(timeout=GUARD)
                 with strict_budget_slot("other"):
                     assert limiter.count("other") == 1
                 assert not future.done()
         finally:
             proceed.set()
-        future.result(timeout=2)
+        future.result(timeout=GUARD)
+    assert waits == [0.025]
     assert limiter.count("hot") == limiter.count("other") == 0
     assert_waiter_capacity_released(strict_budget)

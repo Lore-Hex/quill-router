@@ -24,6 +24,7 @@ from eth_account import Account
 from eth_account.messages import encode_defunct
 from fastapi.testclient import TestClient
 
+from tests.real_time_free import GUARD
 from tests.wallet_email_helpers import WalletMailbox
 from trusted_router.config import Settings
 from trusted_router.main import create_app
@@ -642,7 +643,6 @@ async def test_github_callback_creates_session(github_client: TestClient) -> Non
         )
     assert resp.status_code == 302
     assert resp.headers["location"] == "/console/welcome?first=1"
-
 
 
 @pytest.mark.asyncio
@@ -2301,12 +2301,15 @@ def test_slow_signup_runs_off_the_event_loop(
     started = threading.Event()
     release = threading.Event()
     seen: dict[str, int] = {}
+    loop_thread_id: list[int] = []
     original = InMemoryStore.signup
 
     def blocking_signup(self: InMemoryStore, **kwargs: Any) -> Any:
-        seen["thread"] = threading.get_ident()
+        tid = threading.get_ident()
+        seen["thread"] = tid
         started.set()
-        assert release.wait(timeout=2.0), "signup ran on the blocked event loop"
+        assert tid != loop_thread_id[0], "signup ran on the event loop"
+        assert release.wait(timeout=GUARD), "signup ran on the blocked event loop"
         return original(self, **kwargs)
 
     monkeypatch.setattr(InMemoryStore, "signup", blocking_signup)
@@ -2323,6 +2326,7 @@ def test_slow_signup_runs_off_the_event_loop(
 
     async def scenario() -> None:
         loop_thread = threading.get_ident()
+        loop_thread_id.append(loop_thread)
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
             login = await client.get("/auth/google/login", follow_redirects=False)
@@ -2340,20 +2344,18 @@ def test_slow_signup_runs_off_the_event_loop(
                 )
                 try:
                     # Wait for the store call to begin, then prove the loop is alive.
-                    for _ in range(200):
-                        if started.is_set():
-                            break
-                        await asyncio.sleep(0.01)
-                    assert started.is_set(), "signup never started"
+                    ok = await asyncio.wait_for(asyncio.to_thread(started.wait, GUARD), timeout=GUARD)
+                    assert ok, "signup never started"
                     ticks = 0
                     for _ in range(5):
-                        await asyncio.sleep(0.01)
+                        await asyncio.sleep(0)
                         ticks += 1
                     assert ticks == 5
+                    assert not request.done()
                     assert seen["thread"] != loop_thread
                 finally:
                     release.set()
-                response = await asyncio.wait_for(request, timeout=5.0)
+                response = await asyncio.wait_for(request, timeout=GUARD)
         assert response.status_code == 302
 
-    asyncio.run(asyncio.wait_for(scenario(), timeout=10.0))
+    asyncio.run(asyncio.wait_for(scenario(), timeout=GUARD))

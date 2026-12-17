@@ -6,7 +6,6 @@ import copy
 import dataclasses
 import json
 import threading
-import time
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock
@@ -16,6 +15,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
 
+from tests.real_time_free import GUARD, WakeableQueue
 from trusted_router.config import Settings
 from trusted_router.gateway_boot import BootAuthHeader, boot_auth_digest
 from trusted_router.services import speculation_shadow as shadow
@@ -174,24 +174,38 @@ def test_nonblocking_overflow_and_sticky_loss():
     assert dispatcher.loss.is_set()
 
 
+def _close_dispatcher(dispatcher: shadow.Dispatcher, pending: WakeableQueue) -> None:
+    dispatcher.stopped.set()
+    pending.close()
+    dispatcher.close()
+    if dispatcher.thread is not None:
+        dispatcher.thread.join(timeout=GUARD)
+        assert not dispatcher.thread.is_alive()
+
+
 def test_submit_does_not_wait_for_worker_io():
     store = ReferenceStore()
     entered = threading.Event()
     release = threading.Event()
     def blocked():
         entered.set()
-        release.wait(0.5)
+        assert release.wait(GUARD)
     store.ready = blocked
     dispatcher = shadow.Dispatcher(store, "p")
+    pending = WakeableQueue()
+    dispatcher.pending = pending
     dispatcher.start()
     try:
-        assert entered.wait(2)
-        start = time.monotonic()
+        assert pending.idle.wait(GUARD)
+        pending.expire()
+        assert entered.wait(GUARD)
         dispatcher.try_submit(shadow.Observation(dispatcher), 200, "success", {})
-        assert time.monotonic() - start < 0.1
+        assert not release.is_set()
+        assert dispatcher.pending.qsize() == 1
+        assert pending.timeouts[0] == 1
     finally:
         release.set()
-        dispatcher.close()
+        _close_dispatcher(dispatcher, pending)
 
 
 def facts():
@@ -510,15 +524,15 @@ def test_worker_failure_is_loud_and_sticky():
     store = ReferenceStore()
     store.ready = Mock(side_effect=RuntimeError("missing schema"))
     dispatcher = shadow.Dispatcher(store, "p")
+    pending = WakeableQueue()
+    dispatcher.pending = pending
     dispatcher.try_submit(shadow.Observation(dispatcher), 200, "success", {})
     dispatcher.start()
-    deadline = time.monotonic() + 2
     try:
-        while dispatcher.health == "starting" and time.monotonic() < deadline:
-            threading.Event().wait(0.01)
+        assert pending.idle.wait(GUARD)
         assert dispatcher.health == "shadow-storage-unavailable" and dispatcher.loss.is_set()
     finally:
-        dispatcher.close()
+        _close_dispatcher(dispatcher, pending)
 
 
 def test_stale_policy_and_no_recovery_by_refresh():
@@ -624,18 +638,18 @@ def test_worker_rpc_accounting_is_separate_from_request():
         _SPANNER_RPC_COUNTER.get().increment()
     store.ready = read
     dispatcher = shadow.Dispatcher(store, "p")
+    pending = WakeableQueue()
+    dispatcher.pending = pending
     dispatcher.try_submit(shadow.Observation(dispatcher), 200, "success", {})
     with count_spanner_rpcs() as request_counter:
         request_counter.increment()
         dispatcher.start()
-        deadline = time.monotonic() + 2
         try:
-            while dispatcher.health == "starting" and time.monotonic() < deadline:
-                threading.Event().wait(0.01)
+            assert pending.idle.wait(GUARD)
             assert dispatcher.total_rpcs >= 1
             assert request_counter.value() == 1
         finally:
-            dispatcher.close()
+            _close_dispatcher(dispatcher, pending)
 
 
 @pytest.mark.parametrize("deadline", [2011, 2012, 2013, 2025, 2050])
@@ -1484,7 +1498,7 @@ def test_continuation_claim_is_atomic():
     capability = shadow.Continuation(observation)
     barrier = threading.Barrier(8)
     def claim():
-        barrier.wait(timeout=10)
+        barrier.wait(timeout=GUARD)
         return capability.claim()
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(lambda _: claim(), range(8)))

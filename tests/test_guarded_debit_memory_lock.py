@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import threading
 
+from tests.real_time_free import GUARD, WatchingLock
 from trusted_router.storage import InMemoryStore
 
 
@@ -27,7 +28,7 @@ class _PausingEvents(set[str]):
         if item == self._watched and not self._parked_once:
             self._parked_once = True
             self._parked.set()
-            self._resume.wait(timeout=30)
+            assert self._resume.wait(timeout=GUARD)
         return super().__contains__(item)
 
 
@@ -42,6 +43,14 @@ def test_second_caller_cannot_decide_while_the_first_is_between_check_and_write(
     parked = threading.Event()
     resume = threading.Event()
     second_done = threading.Event()
+    contended = threading.Event()
+    arrived = threading.Event()
+
+    def on_contend() -> None:
+        contended.set()
+        arrived.set()
+
+    store._lock = WatchingLock(store._lock, on_contend)  # type: ignore[assignment]
     events = _PausingEvents(event_id, parked, resume)
     events.update(store.stripe_events)
     store.stripe_events = events
@@ -55,27 +64,31 @@ def test_second_caller_cannot_decide_while_the_first_is_between_check_and_write(
 
     def second() -> None:
         # Affordable: if it could decide now it would be accepted.
-        answers["second"] = store.debit_workspace_guarded(
-            workspace.id, 60, event_id, kind="auction_hold", remember_refusal=True
-        )
-        second_done.set()
+        try:
+            answers["second"] = store.debit_workspace_guarded(
+                workspace.id, 60, event_id, kind="auction_hold", remember_refusal=True
+            )
+        finally:
+            second_done.set()
+            arrived.set()
 
     first_thread = threading.Thread(target=first)
     second_thread = threading.Thread(target=second)
     first_thread.start()
     try:
-        assert parked.wait(timeout=30), "the first caller never reached the event-id check"
+        assert parked.wait(timeout=GUARD), "the first caller never reached the event-id check"
         second_thread.start()
-        # The first caller holds the lock while parked, so the second cannot
-        # finish. Without the lock it finishes at once, accepted.
-        assert not second_done.wait(timeout=0.5), (
+        assert arrived.wait(timeout=GUARD), "the second caller never reached the lock or finished"
+        # The first caller holds the lock while parked, so the second blocks on
+        # it. Without the lock it finishes at once, accepted.
+        assert contended.is_set() and not second_done.is_set(), (
             "a second guarded debit decided while the first was between its check and its write"
         )
     finally:
         resume.set()
-        first_thread.join(timeout=30)
+        first_thread.join(timeout=GUARD)
         if second_thread.ident is not None:
-            second_thread.join(timeout=30)
+            second_thread.join(timeout=GUARD)
     assert not first_thread.is_alive() and not second_thread.is_alive()
 
     assert answers == {"first": "refused", "second": "refused"}

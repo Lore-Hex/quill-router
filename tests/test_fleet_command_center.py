@@ -14,12 +14,14 @@ import asyncio
 import concurrent.futures
 import datetime as dt
 import json
-import time
+import threading
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.real_time_free import GUARD, WatchingLock
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.routes import public as public_routes
@@ -248,11 +250,38 @@ def test_concurrent_heartbeat_calls_write_one_bucket(
 ) -> None:
     store_type = type(STORE.target)
     original = store_type.record_synthetic_probe_sample
+    state_lock = threading.Lock()
+    writes = 0
+    contended = 0
+    collided = threading.Event()
+
+    def on_contend() -> None:
+        nonlocal contended
+        with state_lock:
+            contended += 1
+            if contended == 11:
+                collided.set()
 
     def slow_record(self: object, sample: object) -> None:
-        time.sleep(0.01)
+        nonlocal writes
+        with state_lock:
+            writes += 1
+            if writes >= 2:
+                collided.set()
+        assert collided.wait(timeout=GUARD)
         original(self, sample)  # type: ignore[arg-type]
 
+    fixed_wall = dt.datetime.now(dt.UTC).timestamp()
+    monkeypatch.setattr(
+        fleet,
+        "time",
+        SimpleNamespace(time=lambda: fixed_wall, perf_counter=lambda: 1000.375),
+    )
+    monkeypatch.setattr(
+        fleet,
+        "_HEARTBEAT_LOCK",
+        WatchingLock(fleet._HEARTBEAT_LOCK, on_contend),
+    )
     monkeypatch.setattr(store_type, "record_synthetic_probe_sample", slow_record)
     settings = _settings()
     target = "job:concurrent-heartbeat"
@@ -264,6 +293,8 @@ def test_concurrent_heartbeat_calls_write_one_bucket(
         probe_type="heartbeat",
         limit=100,
     )
+    assert writes == 1
+    assert contended >= 11
     assert len(samples) == 1
 
 

@@ -29,6 +29,7 @@ import httpx
 import pytest
 from starlette.requests import Request
 
+from tests.real_time_free import GUARD
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.routes.internal.gateway import authorize_gateway
@@ -68,43 +69,43 @@ def test_authorize_gateway_does_not_block_event_loop(monkeypatch: pytest.MonkeyP
     started = threading.Event()
     release = threading.Event()
     worker_tid: dict[str, int] = {}
+    loop_tid_box: list[int] = []
     original_get_workspace = InMemoryStore.get_workspace
 
     def blocking_get_workspace(self: Any, workspace_id: str) -> Any:
-        worker_tid["tid"] = threading.get_ident()
+        tid = threading.get_ident()
+        worker_tid["tid"] = tid
         started.set()
-        assert release.wait(timeout=5.0), "worker thread was never released"
+        assert tid != loop_tid_box[0], "authorize storage ran on the event loop"
+        assert release.wait(timeout=GUARD), "worker thread was never released"
         return original_get_workspace(self, workspace_id)
 
     monkeypatch.setattr(InMemoryStore, "get_workspace", blocking_get_workspace)
 
     async def scenario() -> dict:
         loop_tid = threading.get_ident()
+        loop_tid_box.append(loop_tid)
         task = asyncio.create_task(authorize_gateway(_req(), body, _settings()))
+        try:
+            # The worker waits on release, which only this loop coroutine sets.
+            ok = await asyncio.wait_for(asyncio.to_thread(started.wait, GUARD), timeout=GUARD)
+            assert ok, "authorize blocked the loop before reaching storage"
 
-        # The loop must stay responsive enough to observe the worker thread begin
-        # its blocking storage call. If authorize regressed to running storage on
-        # the loop, this poll could never advance and the test would time out.
-        for _ in range(1000):
-            if started.is_set():
-                break
-            await asyncio.sleep(0.005)
-        assert started.is_set(), "authorize blocked the loop before reaching storage"
+            # Other coroutines keep making progress while the storage call is blocked.
+            beats = 0
+            for _ in range(5):
+                beats += 1
+                await asyncio.sleep(0)
+            assert beats == 5
+            assert not task.done()
 
-        # Other coroutines keep making progress while the storage call is blocked.
-        beats = 0
-        for _ in range(5):
-            beats += 1
-            await asyncio.sleep(0.005)
-        assert beats == 5
+            # The storage ran on a worker thread, not the event-loop thread.
+            assert worker_tid["tid"] != loop_tid
+        finally:
+            release.set()
+        return await asyncio.wait_for(task, timeout=GUARD)
 
-        # The storage ran on a worker thread, not the event-loop thread.
-        assert worker_tid["tid"] != loop_tid
-
-        release.set()
-        return await asyncio.wait_for(task, timeout=5.0)
-
-    result = asyncio.run(asyncio.wait_for(scenario(), timeout=15.0))
+    result = asyncio.run(asyncio.wait_for(scenario(), timeout=GUARD))
     assert result["data"]["authorization_id"]
 
 

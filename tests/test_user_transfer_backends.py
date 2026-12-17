@@ -5,10 +5,12 @@ from __future__ import annotations
 import datetime as dt
 import os
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+import psycopg
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -16,6 +18,7 @@ from fastapi.testclient import TestClient
 from tests.fakes.credit_hold import reserve_for_transfer
 from tests.fakes.postgres import postgres_store_on, sqlite_postgres_conn
 from tests.fakes.spanner import make_fake_store
+from tests.real_time_free import GUARD, WatchingLock
 from trusted_router.auth import Principal
 from trusted_router.config import Settings
 from trusted_router.routes import credit_transfers
@@ -233,6 +236,16 @@ def test_pause_committed_after_route_validation_refuses_transfer(
         assert store.list_credit_movements(wid, kinds=["user_transfer_out", "user_transfer_in"]) == []
 
 
+def _until_one_waits_for(dsn: str, backend_pid: int, *, unless: threading.Event) -> None:
+    """Return once a connection waits for a lock this one holds, or the event is set."""
+    deadline = time.monotonic() + GUARD
+    with psycopg.connect(dsn, autocommit=True) as watcher:
+        while not unless.is_set() and not watcher.execute(
+            "SELECT 1 FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))", (backend_pid,)
+        ).fetchone():
+            assert time.monotonic() < deadline, "the other transfer neither waited nor read the cap"
+
+
 @pytest.mark.parametrize("backend_name", ["memory", "postgres", "spanner"])
 def test_daily_cap_races_across_owned_workspaces(
     backend_name: str, monkeypatch: pytest.MonkeyPatch,
@@ -259,7 +272,7 @@ def test_daily_cap_races_across_owned_workspaces(
     read_lock = threading.Lock()
     readers: set[int] = set()
 
-    def after_cap_read() -> None:
+    def after_cap_read(tx: Any = None) -> None:
         # Hold the first snapshot before debit so an unprotected second
         # transaction can read the same usage. Correct locks serialize this;
         # Spanner instead lets both read and aborts/retries a stale transaction.
@@ -267,9 +280,16 @@ def test_daily_cap_races_across_owned_workspaces(
             readers.add(threading.get_ident())
             if len(readers) == 2:
                 observed.set()
-        observed.wait(timeout=0.5)
+        if backend_name == "postgres":
+            # Postgres serializes via row locks inside the server, outside Python:
+            # the server says when the other transaction waits for this one's.
+            _until_one_waits_for(dsn, tx.info.backend_pid, unless=observed)
+        else:
+            assert observed.wait(timeout=GUARD)
 
     if backend_name == "memory":
+        store._lock = WatchingLock(store._lock, observed.set)
+
         class Counter(dict):
             def get(self, key: Any, default: Any = None) -> Any:
                 value = super().get(key, default)
@@ -281,12 +301,12 @@ def test_daily_cap_races_across_owned_workspaces(
         def read(self: Any, tx: Any, kind: str, *args: Any, **kwargs: Any) -> Any:
             value = original(self, tx, kind, *args, **kwargs)
             if kind == "user_transfer_daily":
-                after_cap_read()
+                after_cap_read(tx)
             return value
         monkeypatch.setattr(type(store), "_read_entity_tx", read)
 
     def send(i: int) -> str:
-        start.wait(timeout=5)
+        start.wait(timeout=GUARD)
         return store.transfer_workspace_credits(senders[i], recipients[i], 2_000_000,
             f"race-{unique}-{i}", daily_cap_microdollars=3_000_000)[0]
 

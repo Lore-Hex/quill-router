@@ -39,6 +39,7 @@ from typing import Any
 import pytest
 
 from tests.fakes.spanner import make_fake_store
+from tests.real_time_free import GUARD, ready_barrier
 from trusted_router import credit_transfer
 from trusted_router.credit_transfer import DestinationMismatch, TransferIdReused
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
@@ -336,8 +337,6 @@ def test_concurrent_resolvers_refund_exactly_once() -> None:
     )
     escrowed = _spendable(database)
     aborts_before = database.aborts
-    database._ready_barrier = threading.Barrier(workers + 1)
-    barrier = database._ready_barrier
 
     errors: list[Exception] = []
     lock = threading.Lock()
@@ -352,15 +351,13 @@ def test_concurrent_resolvers_refund_exactly_once() -> None:
                 errors.append(exc)
 
     threads = [threading.Thread(target=resolve, daemon=True) for _ in range(workers)]
-    for thread in threads:
-        thread.start()
-    try:
-        barrier.wait(timeout=10)
-    except threading.BrokenBarrierError:
-        pass
-    for thread in threads:
-        thread.join(timeout=10)
+    with ready_barrier(database, workers) as tripped:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=GUARD)
     assert all(not thread.is_alive() for thread in threads), "resolver hang"
+    assert tripped.is_set(), "ready barrier did not trip"
 
     assert errors == [], errors
     # ANTI-VACUITY: without a conflict this test asserts nothing about

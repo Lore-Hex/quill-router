@@ -3,13 +3,13 @@ from __future__ import annotations
 import json
 import random
 import threading
-import time
 from collections import Counter
 from typing import Any
 
 import pytest
 
 from tests.fakes.spanner import make_fake_store
+from tests.real_time_free import GUARD, WatchingLock
 from trusted_router.storage_gcp_authorize import AuthorizeOutcome, authorize_atomic
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE, KEY_LIMIT_TABLE
 from trusted_router.storage_gcp_credit_shards import (
@@ -236,9 +236,24 @@ def test_shard_count_cache_hits_expires_and_is_bounded() -> None:
 
 
 def test_shard_count_cache_singleflights_same_workspace_miss() -> None:
-    cache = CreditShardCountCache(ttl_seconds=60, max_entries=100)
+    cache = CreditShardCountCache(ttl_seconds=60, max_entries=100, clock=lambda: 1000.375)
     load_count = 0
+    contenders = 0
     load_lock = threading.Lock()
+    all_collided = threading.Event()
+
+    def on_contend() -> None:
+        nonlocal contenders
+        with load_lock:
+            contenders += 1
+            if contenders == 7:
+                all_collided.set()
+
+    stripe = hash("hot-workspace") % len(cache._load_locks)
+    locks = list(cache._load_locks)
+    locks[stripe] = WatchingLock(locks[stripe], on_contend)  # type: ignore[assignment]
+    cache._load_locks = tuple(locks)  # type: ignore[assignment]
+
     start = threading.Barrier(9)
     results: list[int] = []
 
@@ -246,23 +261,26 @@ def test_shard_count_cache_singleflights_same_workspace_miss() -> None:
         nonlocal load_count
         with load_lock:
             load_count += 1
-        time.sleep(0.02)
+            if load_count >= 2:
+                all_collided.set()
+        assert all_collided.wait(timeout=GUARD)
         return 16
 
     def worker() -> None:
-        start.wait(timeout=5)
+        start.wait(timeout=GUARD)
         results.append(cache.get("hot-workspace", loader))
 
     threads = [threading.Thread(target=worker) for _ in range(8)]
     for thread in threads:
         thread.start()
-    start.wait(timeout=5)
+    start.wait(timeout=GUARD)
     for thread in threads:
-        thread.join(timeout=5)
+        thread.join(timeout=GUARD)
         assert not thread.is_alive()
 
     assert results == [16] * 8
     assert load_count == 1
+    assert contenders == 7
 
 
 def test_store_byok_path_does_not_load_credit_shard_configuration(
@@ -311,7 +329,7 @@ def test_concurrent_sharded_reserves_never_exceed_global_cap() -> None:
             shard_count,
             rng=random.Random(index),  # noqa: S311 - deterministic test distribution
         )
-        start.wait(timeout=10)
+        start.wait(timeout=GUARD)
         result = _authorize(
             store,
             workspace_id="ws-sharded",
@@ -326,9 +344,9 @@ def test_concurrent_sharded_reserves_never_exceed_global_cap() -> None:
     threads = [threading.Thread(target=worker, args=(index,)) for index in range(64)]
     for thread in threads:
         thread.start()
-    start.wait(timeout=10)
+    start.wait(timeout=GUARD)
     for thread in threads:
-        thread.join(timeout=15)
+        thread.join(timeout=GUARD)
         assert not thread.is_alive()
 
     capacity = shard_count * per_shard_credit // estimate

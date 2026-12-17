@@ -17,9 +17,9 @@ import dataclasses
 import datetime as dt
 import json
 import re
-import time
 from collections.abc import Iterator
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -51,6 +51,7 @@ from tests.fakes.spanner import (
     make_fake_store,
 )
 from tests.fakes.spanner_order import credit_before_key, record_statements, transaction_statements
+from tests.real_time_free import GUARD, FakeClock
 from tests.test_authorize_speculative_batch import configured_sdk  # noqa: F401  (fixture)
 from tests.test_settle_speculative_batch import clone, invoke
 from tests.test_settle_speculative_batch import state as finalize_state
@@ -753,6 +754,37 @@ def test_aborted_one_commit_falls_back_to_the_two_commit_settle(
     assert len(db.analytics_outbox) == 1
 
 
+_ONE_COMMIT_MAX_SLEEP = (
+    storage_gcp_authorize.ONE_COMMIT_SETTLE_BUDGET_SECONDS
+    - storage_gcp_io._MIN_INNER_TIMEOUT_SECONDS
+)
+_ONE_COMMIT_EXPECTED_SLEEPS = [0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 1.35]
+
+
+def _contend_one_commit(
+    patch: pytest.MonkeyPatch,
+    error: Exception,
+    *,
+    tags: set[str] | None = None,
+) -> tuple[list[str], FakeClock]:
+    clock = FakeClock(1000.375)
+    attempts: list[str] = []
+    watched = tags or {"tr_settle_one_commit", "tr_refund_one_commit"}
+    patch.setattr(storage_gcp_io, "time", clock)
+    patch.setattr(storage_gcp_io, "secrets", SimpleNamespace(randbelow=lambda _n: 0))
+    original_run = FakeSpannerDatabase.run_in_transaction
+
+    def run(database: Any, fn: Any, **kwargs: Any) -> Any:
+        tag = kwargs.get("transaction_tag")
+        if tag in watched:
+            attempts.append(tag)
+            raise error
+        return original_run(database, fn, **kwargs)
+
+    patch.setattr(FakeSpannerDatabase, "run_in_transaction", run)
+    return attempts, clock
+
+
 @pytest.mark.parametrize("error", [Aborted("wounded on the credit row"), DeadlineExceeded("budget spent")])
 def test_a_contended_one_commit_defers_to_the_drain_and_charges_once(
     prod_store: tuple[Any, FakeSpannerDatabase, Any],
@@ -764,13 +796,6 @@ def test_a_contended_one_commit_defers_to_the_drain_and_charges_once(
     charges exactly once."""
     store, db, key = prod_store
     authorized = _authorize_route(key, f"one-commit-contended-{type(error).__name__}")
-    original_run = FakeSpannerDatabase.run_in_transaction
-
-    def run(database: Any, fn: Any, **kwargs: Any) -> Any:
-        if kwargs.get("transaction_tag") == "tr_settle_one_commit":
-            raise error
-        return original_run(database, fn, **kwargs)
-
     inline_calls: list[str] = []
 
     def inline_finalize(*_args: Any, **_kwargs: Any) -> Any:
@@ -779,8 +804,9 @@ def test_a_contended_one_commit_defers_to_the_drain_and_charges_once(
         inline_calls.append("tr_finalize")
         raise RuntimeError("inline finalize")
 
+    before = dt.datetime.now(dt.UTC)
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(FakeSpannerDatabase, "run_in_transaction", run)
+        attempts, clock = _contend_one_commit(patch, error, tags={"tr_settle_one_commit"})
         patch.setattr(type(store), "typed_finalize_gateway_authorization_result", inline_finalize)
         log = CommitLog(patch)
 
@@ -790,6 +816,13 @@ def test_a_contended_one_commit_defers_to_the_drain_and_charges_once(
         assert data["finalization_outcome"] == "pending"
         assert data["cost_microdollars"] == 49
         assert log.take() == ["auto:SpannerSettleOutbox.enqueue.insert_txn"]
+    if isinstance(error, Aborted):
+        assert len(attempts) == 8
+        assert clock.sleeps == pytest.approx(_ONE_COMMIT_EXPECTED_SLEEPS)
+        assert sum(clock.sleeps) == pytest.approx(_ONE_COMMIT_MAX_SLEEP)
+    else:
+        assert len(attempts) == 1
+        assert clock.sleeps == []
     assert inline_calls == []
     aid = authorized["authorization_id"]
     row = db.settle_outbox[(aid, "settle")]
@@ -799,7 +832,7 @@ def test_a_contended_one_commit_defers_to_the_drain_and_charges_once(
     assert dt.datetime.fromisoformat(row["next_attempt_at"].replace("Z", "+00:00")) <= now
     assert dt.datetime.fromisoformat(
         row["auto_refill_next_attempt_at"].replace("Z", "+00:00")
-    ) > now + timedelta(seconds=50)
+    ) > before + timedelta(seconds=50)
     assert _money(db, "ws-one-commit", key.hash)[0] == 0
 
     first = drain_mod.drain_settle_outbox(10)
@@ -811,17 +844,6 @@ def test_a_contended_one_commit_defers_to_the_drain_and_charges_once(
     assert len(db.generation_records) == 1
 
 
-def _contend_one_commit(patch: pytest.MonkeyPatch, error: Exception) -> None:
-    original_run = FakeSpannerDatabase.run_in_transaction
-
-    def run(database: Any, fn: Any, **kwargs: Any) -> Any:
-        if kwargs.get("transaction_tag") in {"tr_settle_one_commit", "tr_refund_one_commit"}:
-            raise error
-        return original_run(database, fn, **kwargs)
-
-    patch.setattr(FakeSpannerDatabase, "run_in_transaction", run)
-
-
 def test_with_the_switch_off_a_contended_one_commit_finalizes_inline(
     prod_store: tuple[Any, FakeSpannerDatabase, Any],
 ) -> None:
@@ -829,12 +851,13 @@ def test_with_the_switch_off_a_contended_one_commit_finalizes_inline(
     authorized = _authorize_route(key, "one-commit-contended-switch-off")
     off = INTERNAL.model_copy(update={"settle_contention_defers_to_drain": False})
     with pytest.MonkeyPatch.context() as patch:
-        _contend_one_commit(patch, Aborted("wounded on the credit row"))
+        attempts, clock = _contend_one_commit(patch, Aborted("wounded on the credit row"))
         log = CommitLog(patch)
         data, tasks = _settle_route(authorized, settings=off)
         _run_background(tasks)
         assert data["disposition"] == "finalized" and data["settled"] is True
         assert log.take()[:2] == ["auto:SpannerSettleOutbox.enqueue.insert_txn", "tr_finalize"]
+    assert len(attempts) == 8 and clock.sleeps == pytest.approx(_ONE_COMMIT_EXPECTED_SLEEPS)
     assert _money(db, "ws-one-commit", key.hash) == (49, 0, 49, 0)
 
 
@@ -846,8 +869,9 @@ def test_a_contended_refund_is_due_at_once_and_drains_to_a_full_release(
     _store, db, key = prod_store
     authorized = _authorize_route(key, "one-commit-contended-refund")
     with pytest.MonkeyPatch.context() as patch:
-        _contend_one_commit(patch, Aborted("wounded on the credit row"))
+        attempts, clock = _contend_one_commit(patch, Aborted("wounded on the credit row"))
         data, _tasks = _settle_route(authorized, success=False)
+    assert len(attempts) == 8 and clock.sleeps == pytest.approx(_ONE_COMMIT_EXPECTED_SLEEPS)
     assert data["disposition"] == "intent_durable"
     aid = authorized["authorization_id"]
     row = db.settle_outbox[(aid, "refund")]
@@ -872,8 +896,9 @@ def test_a_redelivery_after_a_deferred_settle_charges_once(
     authorized = _authorize_route(key, "one-commit-contended-redelivery")
     aid = authorized["authorization_id"]
     with pytest.MonkeyPatch.context() as patch:
-        _contend_one_commit(patch, Aborted("wounded on the credit row"))
+        attempts, clock = _contend_one_commit(patch, Aborted("wounded on the credit row"))
         first, _tasks = _settle_route(authorized)
+    assert len(attempts) == 8 and clock.sleeps == pytest.approx(_ONE_COMMIT_EXPECTED_SLEEPS)
     assert first["disposition"] == "intent_durable"
 
     second, tasks = _settle_route(authorized)
@@ -883,8 +908,11 @@ def test_a_redelivery_after_a_deferred_settle_charges_once(
     db.settle_outbox[(aid, "settle")]["next_attempt_at"] = "2000-01-01T00:00:00Z"
     assert drain_mod.drain_settle_outbox(10)["claimed"] == 0
     with pytest.MonkeyPatch.context() as patch:
-        _contend_one_commit(patch, Aborted("wounded on the credit row"))
+        third_attempts, third_clock = _contend_one_commit(
+            patch, Aborted("wounded on the credit row")
+        )
         third, _tasks = _settle_route(authorized)
+    assert third_attempts == [] and third_clock.sleeps == []
     assert third["settled"] is True and third["already_settled"] is True
     assert _money(db, "ws-one-commit", key.hash) == (49, 0, 49, 0)
     assert len(db.generation_records) == 1
@@ -913,8 +941,9 @@ def test_a_deferred_then_drained_settle_books_what_the_inline_settle_books(
     deferred = _authorize_route(key, "differential-deferred")
     before, before_records = _money(db, "ws-one-commit", key.hash), records()
     with pytest.MonkeyPatch.context() as patch:
-        _contend_one_commit(patch, Aborted("wounded on the credit row"))
+        attempts, clock = _contend_one_commit(patch, Aborted("wounded on the credit row"))
         data, _tasks = _settle_route(deferred)
+    assert len(attempts) == 8 and clock.sleeps == pytest.approx(_ONE_COMMIT_EXPECTED_SLEEPS)
     assert data["disposition"] == "intent_durable"
     db.settle_outbox[(deferred["authorization_id"], "settle")]["next_attempt_at"] = "2000-01-01T00:00:00Z"
     assert drain_mod.drain_settle_outbox(10)["outcomes"] == {ApplyOutcome.SETTLED_NOW: 1}
@@ -1037,7 +1066,7 @@ def test_concurrent_duplicate_deliveries_charge_exactly_once(
             result = fn(txn)
             if first[0]:
                 first[0] = False
-                barrier.wait(timeout=10)  # both claims staged before either commits
+                barrier.wait(timeout=GUARD)  # both claims staged before either commits
             return result
 
         return original_run(database, staged_then_meet, **kwargs)
@@ -1140,6 +1169,8 @@ def test_one_commit_attempt_is_budgeted_and_leaves_the_fallback_its_budget(
 ) -> None:
     _store, _db, key = prod_store
     authorized = _authorize_route(key, "one-commit-budget")
+    clock = FakeClock(1000.375)
+    monkeypatch.setattr(storage_gcp_io, "time", clock)
     remaining: dict[str, float] = {}
     original_run = FakeSpannerDatabase.run_in_transaction
 
@@ -1147,7 +1178,8 @@ def test_one_commit_attempt_is_budgeted_and_leaves_the_fallback_its_budget(
         deadline = storage_gcp_io._SPANNER_RPC_DEADLINE.get()
         assert deadline is not None
         tag = kwargs.get("transaction_tag")
-        remaining.setdefault("enqueue" if tag == "auto:SpannerSettleOutbox.enqueue.insert_txn" else tag, deadline - time.monotonic())
+        key_name = "enqueue" if tag == "auto:SpannerSettleOutbox.enqueue.insert_txn" else tag
+        remaining.setdefault(key_name, deadline - clock.monotonic())
         if kwargs.get("transaction_tag") == "tr_settle_one_commit":
             raise DeadlineExceeded("one-commit attempt used its budget")
         return original_run(database, fn, **kwargs)
@@ -1159,9 +1191,8 @@ def test_one_commit_attempt_is_budgeted_and_leaves_the_fallback_its_budget(
     # to the drain rather than finalizing inline on the same rows.
     assert data["disposition"] == "intent_durable"
     assert "tr_finalize" not in remaining
-    assert remaining["tr_settle_one_commit"] <= storage_gcp_authorize.ONE_COMMIT_SETTLE_BUDGET_SECONDS
-    # The durable enqueue still has (nearly) the whole route budget.
-    assert remaining["enqueue"] > 15.0
+    assert remaining["tr_settle_one_commit"] == 5.0
+    assert remaining["enqueue"] == 20.0
 
 
 @pytest.mark.usefixtures("fixed_catalog")

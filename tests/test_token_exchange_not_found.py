@@ -13,6 +13,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.real_time_free import FakeTimeLoop
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.routes import token_exchange_not_found as nf
@@ -142,16 +143,25 @@ def test_requests_during_a_refresh_get_the_last_good_copy_without_waiting() -> N
     asyncio.run(scenario())
 
 
-def test_a_read_that_takes_too_long_in_all_gives_up(monkeypatch) -> None:
-    monkeypatch.setattr(nf, "TIMEOUT_SECONDS", 0.05)
+def test_a_read_that_takes_too_long_in_all_gives_up() -> None:
+    each = 3.0 * 0.4  # within any per-operation limit
 
-    async def slow(client: httpx.AsyncClient) -> bytes:
-        for _ in range(10):  # each step within any per-operation limit
-            await asyncio.sleep(0.02)
-        return PAGE
+    async def read_in(steps: int) -> tuple[bytes, float]:
+        async def slow(client: httpx.AsyncClient) -> bytes:
+            for _ in range(steps):
+                await asyncio.sleep(each)
+            return PAGE
 
-    page = nf.NewYorkNotFound(read=slow, clock=Clock())
-    assert asyncio.run(page.body()) == nf.FALLBACK
+        page = nf.NewYorkNotFound(read=slow, clock=Clock())
+        began = asyncio.get_running_loop().time()
+        body = await page.body()
+        return body, asyncio.get_running_loop().time() - began
+
+    body, took = asyncio.run(read_in(10), loop_factory=FakeTimeLoop)
+    assert (body, took) == (nf.FALLBACK, pytest.approx(3.0))
+    # Two of the steps end before the limit, and the page is served.
+    body, took = asyncio.run(read_in(2), loop_factory=FakeTimeLoop)
+    assert (body, took) == (PAGE, pytest.approx(2 * each))
 
 
 def test_a_failed_read_serves_the_last_good_copy_and_retries_after_30_seconds() -> None:

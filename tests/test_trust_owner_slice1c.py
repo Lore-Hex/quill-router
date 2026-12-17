@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from tests.fakes.postgres import postgres_store_on, sqlite_postgres_conn
 from tests.fakes.spanner import make_fake_store
+from tests.real_time_free import GUARD, ready_barrier
 from trusted_router.config import (
     SERVICE_SURFACE_SECRET_OWNERS,
     Settings,
@@ -238,8 +239,7 @@ def test_slice_1c_schemas_have_exact_columns_and_keys() -> None:
 
 
 def test_spanner_creation_inventory_and_concurrent_owner_limit() -> None:
-    barrier = threading.Barrier(2)
-    store, database = make_fake_store(ready_barrier=barrier)
+    store, database = make_fake_store()
     store.max_workspaces_per_owner = 1
     owner = User(id="owner", email="owner@example.com")
     store._write_entity("user", owner.id, owner)
@@ -253,10 +253,13 @@ def test_spanner_creation_inventory_and_concurrent_owner_limit() -> None:
             results.append("limited")
 
     threads = [threading.Thread(target=create, args=(name,)) for name in ("a", "b")]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=10)
+    with ready_barrier(database, 2) as tripped:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=GUARD)
+    assert all(not thread.is_alive() for thread in threads)
+    assert tripped.is_set()
     assert sorted(results) == ["created", "limited"]
     assert len(database.typed["tr_owner_workspace"]) == 1
     persisted = store.get_user(owner.id)
