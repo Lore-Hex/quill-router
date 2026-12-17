@@ -37,6 +37,13 @@ THREAD_GUARD = 100.0
 STALL_BUDGET = 1.0
 
 
+@pytest.fixture(autouse=True)
+def the_sampler_claim_ends_with_its_test(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The process's one sampler claim is given back, so that a test that fails
+    with it held fails alone."""
+    monkeypatch.setattr(stall_dump, "_owner", stall_dump._owner)
+
+
 def _child_env(**extra: str) -> dict[str, str]:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT / "src")
@@ -1781,7 +1788,7 @@ published = threading.Event()
 
 def tracked_pulse(self, pulse_fd):
     # No beat before the one the helper is to judge: it reads them in parts.
-    published.wait(120)
+    assert published.wait(120), "no beat was published"
     self._stopped = TrackingStop(self._stopped)
     try:
         return orig_pulse(self, pulse_fd)
@@ -2337,7 +2344,8 @@ def test_production_stall_thresholds_and_exit_budget(
         assert isinstance(diag, stall_dump.LoopStallDiagnostics)
         assert len(bootstrap) == 1
         start_fn, start_args = bootstrap.pop()
-        start_fn(*start_args)
+        with _refusing_waits(monkeypatch):
+            start_fn(*start_args)
         assert diag._ready.is_set()
         assert diag._startup_finished.is_set()
         assert len(pulse_calls) == 1
@@ -2354,7 +2362,8 @@ def test_production_stall_thresholds_and_exit_budget(
         diag._stopped = stop  # type: ignore[assignment]
         pulse_fn, pulse_args = pulse_calls.pop()
         ran_pulse = True
-        pulse_fn(*pulse_args)
+        with _refusing_waits(monkeypatch):
+            pulse_fn(*pulse_args)
 
         stop.check()
         assert diag._finished.is_set()
@@ -2373,10 +2382,12 @@ def test_production_stall_thresholds_and_exit_budget(
             diag._startup_finished.set()  # The pulse waits for it with no limit.
             if pulse_calls and not ran_pulse:
                 pulse_fn, pulse_args = pulse_calls.pop()
-                pulse_fn(*pulse_args)
+                with _refusing_waits(monkeypatch):
+                    pulse_fn(*pulse_args)
             elif bootstrap:
                 start_fn, start_args = bootstrap.pop()
-                start_fn(*start_args)
+                with _refusing_waits(monkeypatch):
+                    start_fn(*start_args)
             diag._finished.wait(THREAD_GUARD)
         for fd in helper_reads:
             os.close(fd)
@@ -2520,7 +2531,8 @@ def test_failed_second_sampler_cannot_stop_live_owner(
             stop.set()
         owner._stopped = stop  # type: ignore[assignment]
         target, args = captured.pop()
-        target(*args)
+        with _refusing_waits(monkeypatch):
+            target(*args)
         stop.check()
         assert owner._finished.is_set()
         assert procs[0].waited == 1 and procs[0].ended_by == []
@@ -2534,7 +2546,8 @@ def test_failed_second_sampler_cannot_stop_live_owner(
             sampler._startup_finished.set()  # The pulse waits for it with no limit.
         while captured:
             target, args = captured.pop()
-            target(*args)
+            with _refusing_waits(monkeypatch):
+                target(*args)
         for sampler in samplers:
             sampler._finished.wait(THREAD_GUARD)
         os.close(fd)
