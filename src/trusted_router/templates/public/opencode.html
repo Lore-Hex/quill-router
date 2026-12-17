@@ -11,7 +11,28 @@
 <pre><code>/connect
 /models</code></pre>
 <p>TrustedRouter gives OpenCode one key across {{ public_catalog_claim() }} and 100+ providers, provider fallback and <a href="/docs/spend-controls">per-key spend limits</a>.</p>
-<p>OpenCode documentation and catalog checked <time datetime="2026-11-24">November 24, 2026</time>. Inference base URL: <code>{{ api_base_url }}</code>.</p>
+<p>The built-in list has seven TrustedRouter aliases. On OpenCode 2.6 or later, <a href="#all-models">one config block</a> adds every other text-output model in the catalog.</p>
+<p>OpenCode documentation and catalog checked <time datetime="2026-11-24">November 24, 2026</time>; model discovery checked on OpenCode 2.6.1 on <time datetime="2026-12-17">December 17, 2026</time>. Inference base URL: <code>{{ api_base_url }}</code>.</p>
+</section>
+<section class="content-section" id="all-models">
+<h2>Show every TrustedRouter model in OpenCode</h2>
+<p>OpenCode 2.6.0 and later can load a provider's model list from its API. Save this in <code>~/.config/opencode/opencode.jsonc</code> or <code>opencode.json</code>, or in your project's config file, then restart OpenCode.</p>
+<h3>OpenCode V2, 2.6 or later — load the catalog</h3>
+<pre data-discovery-config="v2"><code>{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "trustedrouter": {
+      "settings": { "baseURL": {{ api_base_url|tojson }} },
+      "discovery": { "format": "openrouter", "path": "/v1/models" }
+    }
+  }
+}</code></pre>
+<p>OpenCode reads <code>{{ api_base_url }}/models</code> with the key saved by <code>/connect</code>, or <code>TRUSTEDROUTER_API_KEY</code> when no key is saved. The <code>openrouter</code> format takes each model's context and output limits, input types, tool and reasoning support and prices from that list, so no model needs its own config entry.</p>
+<p>The model list then shows every text-output model in the catalog; OpenCode skips image, embedding and speech models. The <code>path</code> is read from the host of <code>baseURL</code>, not appended to it, so it stays <code>/v1/models</code>. Each discovered model ID is its catalog ID, so the selector is <code>trustedrouter/</code> followed by that ID{% if opencode_model %}, such as <code>trustedrouter/{{ opencode_model.id }}</code>{% endif %}.</p>
+<h3>OpenCode desktop app</h3>
+<p>The desktop app on macOS reads the same global file, <code>~/.config/opencode/opencode.jsonc</code> or <code>opencode.json</code>. Save the config, quit the app with Cmd+Q, reopen it, and choose a model from the model picker. <code>/connect</code> works in the app too.</p>
+<h3>Text-only models do not run in OpenCode</h3>
+<p>Some routes accept plain text chat only, such as Ontology 2 Neural. OpenCode sends tools with its requests, so these routes answer <code>400 This route supports default text chat only</code>. Choose another model for OpenCode.</p>
 </section>
 <section class="content-section" id="api-key">
 <h2>Set a TrustedRouter API key in OpenCode</h2>
@@ -28,7 +49,7 @@
 </section>
 <section class="content-section" id="models">
 <h2>TrustedRouter models in OpenCode</h2>
-<p>TrustedRouter appears in OpenCode's catalog with seven built-in aliases; any other catalog model is added with a few lines of config.</p>
+<p>TrustedRouter appears in OpenCode's catalog with seven built-in aliases; <a href="#all-models">model discovery</a> adds every other text-output catalog model on OpenCode 2.6 or later.</p>
 {% if opencode_aliases %}<div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Selector</th><th scope="col">What it routes to</th><th scope="col">TrustedRouter context tokens</th></tr></thead><tbody>
 {% for row in opencode_aliases %}<tr data-alias="{{ row.model.id }}"><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Selector</span><code>trustedrouter/{{ row.model.id }}</code></td><td><span class="reference-cell-label" aria-hidden="true">What it routes to</span>{{ row.policy }}</td><td><span class="reference-cell-label" aria-hidden="true">TrustedRouter context tokens</span>{{ "{:,}".format(row.model.context_length) }} tokens</td></tr>{% endfor %}
 </tbody></table></div>{% else %}<p>Choose a current model and its limits from the <a href="/models">model catalog</a>.</p>{% endif %}
@@ -39,8 +60,8 @@
 <p>Run <code>opencode models</code> in the shell to list models, or use <code>/models</code> in the TUI. See <a href="https://opencode.ai/docs/models/">OpenCode model selection</a> and <a href="https://opencode.ai/docs/config/">configuration locations and precedence</a>.</p>
 </section>
 {% if opencode_model %}<section class="content-section" id="custom-model">
-<h2>Add any TrustedRouter model</h2>
-<p>Save configuration in your project's <code>opencode.jsonc</code> or <code>opencode.json</code>, or globally under <code>~/.config/opencode/</code>; see <a href="https://opencode.ai/docs/config/">OpenCode configuration</a>.</p>
+<h2>Add one model on OpenCode before 2.6</h2>
+<p>OpenCode 1.x and V2 releases before 2.6.0 have no model discovery; add each model you want by hand. Save configuration in your project's <code>opencode.jsonc</code> or <code>opencode.json</code>, or globally under <code>~/.config/opencode/</code>; see <a href="https://opencode.ai/docs/config/">OpenCode configuration</a>.</p>
 {% if opencode_model %}<p>Add <code>{{ opencode_model.id }}</code> to the built-in provider's <code>models</code> map; its package, endpoint and connection still apply.</p>
 <p>The <a href="/models/{{ opencode_model.id }}">TrustedRouter catalog</a> gives this model {{ "{:,}".format(opencode_model.context_length) }} context tokens {% if opencode_model.max_completion_tokens is not none %}and {{ "{:,}".format(opencode_model.max_completion_tokens) }} output tokens{% endif %}. Use the option matching your installed OpenCode generation.</p>
 {{ config_example(opencode_v2, "v2", "OpenCode V2 — minimal model addition") }}
@@ -76,10 +97,10 @@
 </section>
 <section class="content-section" id="switch">
 <h2>Switch OpenCode from OpenRouter to TrustedRouter</h2>
-<p>To use TrustedRouter as an OpenRouter alternative for OpenCode, connect TrustedRouter, add the model above, then change the provider prefix; the model slug after the provider prefix is unchanged.</p>
-{% if opencode_model %}<div class="content-examples"><div><h3>OpenRouter — V2</h3><pre data-config="v2"><code>{"$schema":"https://opencode.ai/config.json","model":"openrouter/{{ opencode_model.id }}"}</code></pre></div><div><h3>TrustedRouter — V2, after the model addition</h3><pre data-config="v2"><code>{"$schema":"https://opencode.ai/config.json","model":"trustedrouter/{{ opencode_model.id }}"}</code></pre></div></div>{% else %}<p>Choose a current model and its limits from the <a href="/models">model catalog</a>.</p>{% endif %}
+<p>To use TrustedRouter as an OpenRouter alternative for OpenCode, connect TrustedRouter, turn on <a href="#all-models">model discovery</a> or add the model above, then change the provider prefix; the model slug after the provider prefix is unchanged.</p>
+{% if opencode_model %}<div class="content-examples"><div><h3>OpenRouter — V2</h3><pre data-config="v2"><code>{"$schema":"https://opencode.ai/config.json","model":"openrouter/{{ opencode_model.id }}"}</code></pre></div><div><h3>TrustedRouter — V2, after discovery or the model addition</h3><pre data-config="v2"><code>{"$schema":"https://opencode.ai/config.json","model":"trustedrouter/{{ opencode_model.id }}"}</code></pre></div></div>{% else %}<p>Choose a current model and its limits from the <a href="/models">model catalog</a>.</p>{% endif %}
 <div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Detail</th><th scope="col">OpenRouter</th><th scope="col">TrustedRouter</th></tr></thead><tbody>
-<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Detail</span>Built-in OpenCode models, checked November 24, 2026</td><td><span class="reference-cell-label" aria-hidden="true">OpenRouter</span>373</td><td><span class="reference-cell-label" aria-hidden="true">TrustedRouter</span>Seven aliases</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Detail</span>Built-in OpenCode models, checked November 24, 2026</td><td><span class="reference-cell-label" aria-hidden="true">OpenRouter</span>373</td><td><span class="reference-cell-label" aria-hidden="true">TrustedRouter</span>Seven aliases; discovery loads every text-output model on OpenCode 2.6 or later</td></tr>
 <tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Detail</span>Catalog runtime package</td><td><span class="reference-cell-label" aria-hidden="true">OpenRouter</span><code>@openrouter/ai-sdk-provider</code></td><td><span class="reference-cell-label" aria-hidden="true">TrustedRouter</span><code>@ai-sdk/openai-compatible</code>; V2 native custom form above uses <code>@opencode/ai/providers/openai-compatible</code></td></tr>
 <tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Detail</span>Standard fee</td><td><span class="reference-cell-label" aria-hidden="true">OpenRouter</span>5.5% on purchased credits, $0.80 minimum; 8% on Business</td><td><span class="reference-cell-label" aria-hidden="true">TrustedRouter</span>{{ cost_guide.fee_percent }}% markup inside token prices</td></tr>
 <tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Detail</span>Privacy routing</td><td><span class="reference-cell-label" aria-hidden="true">OpenRouter</span>ZDR parameter and account settings filter by provider policy.</td><td><span class="reference-cell-label" aria-hidden="true">TrustedRouter</span><code>trustedrouter/zdr</code> selects ZDR routes; <code>trustedrouter/e2e</code> requires verified confidential compute, provider E2EE and explicit ZDR.</td></tr>
@@ -104,7 +125,8 @@
 <tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Symptom</span>New environment key ignored</td><td><span class="reference-cell-label" aria-hidden="true">Fix</span>A saved account outranks the environment variable. Inspect <code>opencode auth list</code> and manage the saved account with <code>/connect</code>.</td></tr>
 <tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Symptom</span>Empty API key</td><td><span class="reference-cell-label" aria-hidden="true">Fix</span>An unset <code>{env:NAME}</code> becomes an empty string. The V2 full form uses <code>env</code> plus a connection instead of substituting <code>settings.apiKey</code>.</td></tr>
 <tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Symptom</span>404 or wrong endpoint</td><td><span class="reference-cell-label" aria-hidden="true">Fix</span>Use <code>{{ api_base_url }}</code> as the base URL; append <code>/chat/completions</code> only for curl.</td></tr>
-<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Symptom</span>Model missing</td><td><span class="reference-cell-label" aria-hidden="true">Fix</span>Add the exact catalog ID under the provider's <code>models</code> map, then run <code>opencode models</code>.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Symptom</span>Model missing</td><td><span class="reference-cell-label" aria-hidden="true">Fix</span>On OpenCode 2.6 or later, add the <a href="#all-models">discovery config</a> and restart. On earlier versions, add the exact catalog ID under the provider's <code>models</code> map, then run <code>opencode models</code>.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Symptom</span><code>400 This route supports default text chat only</code></td><td><span class="reference-cell-label" aria-hidden="true">Fix</span>The route accepts plain text chat only and OpenCode sends tools. Choose another model.</td></tr>
 <tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Symptom</span>Hand-migrated 1.x config fails</td><td><span class="reference-cell-label" aria-hidden="true">Fix</span>V2 renames <code>provider/npm/options</code> to <code>providers/package/settings</code>. An AI SDK package needs the <code>aisdk:</code> prefix, such as <code>aisdk:@ai-sdk/openai-compatible</code>; a native OpenCode package does not. See <a href="https://opencode.ai/docs/migrate/">migration notes</a>.</td></tr>
 </tbody></table></div>
 </section>
