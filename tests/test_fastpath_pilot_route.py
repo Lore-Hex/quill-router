@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -762,8 +763,20 @@ def test_an_undecided_leased_intent_is_asked_again_after_as_long_as_it_has_waite
     assert row["next_attempt_at"] > "2020-01-01T00:00:00Z"
 
 
-def test_an_undecided_leased_intents_wait_reads_the_rows_creation_time() -> None:
-    from trusted_router.services import settle_outbox_drain
+def test_an_undecided_leased_intents_wait_reads_the_rows_creation_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trusted_router.services import settle_outbox_apply, settle_outbox_drain
+
+    now = dt.datetime(2026, 12, 16, 8, 30, 12, 531250, tzinfo=dt.UTC)
+
+    class DateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> dt.datetime:
+            assert tz is dt.UTC
+            return now
+
+    monkeypatch.setattr(settle_outbox_apply, "dt", SimpleNamespace(datetime=DateTime, UTC=dt.UTC))
 
     def wait(created_at: str) -> int:
         row = SettleOutboxRow(
@@ -774,14 +787,14 @@ def test_an_undecided_leased_intents_wait_reads_the_rows_creation_time() -> None
         return settle_outbox_drain._leased_undecided_park_seconds(row)
 
     def ago(seconds: int) -> str:
-        return (dt.datetime.now(dt.UTC) - dt.timedelta(seconds=seconds)).isoformat()
+        return (now - dt.timedelta(seconds=seconds)).isoformat()
 
     # No readable creation time waits the longest.
     assert wait("") == wait("not a time") == 300
     # A creation time ahead of this clock is a row just written.
     assert wait(ago(-30)) == 1
-    # Read with this clock, so within a minute's stall of the age given.
-    assert 100 <= wait(ago(100).replace("+00:00", "Z")) <= 160
+    assert wait(ago(100).replace("+00:00", "Z")) == 100
+    assert (wait(ago(299)), wait(ago(301))) == (299, 300)
     assert wait(ago(7200)) == 300
 
 

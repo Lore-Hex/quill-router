@@ -1513,10 +1513,12 @@ purges `done` rows older than 30 days; it never purges `pending`, `dead`, or
 (limit 200/tick); frozen `pending`/`dead`-guarded holds are never reaped, and
 `gateway.reaped` counts only unleased holds. After the drain response is sent, a
 background pass (one at a time per process) scans up to 200 expired unguarded leased
-rows earliest expiry first, reads each from its lease for up to 240 s (leaving
-unstarted rows first for the next tick, and pushing out by the grace any row whose
-reconcile raises), and logs `fastpath leased reap reconciled` (with `not_reached` when
-rows remain and `released_hold_micro` for uncharged ends). That amount is what the rows
+rows earliest expiry first and reads each from its lease (leaving unstarted rows first
+for the next tick, and pushing out by the grace any row whose reconcile raises). The
+whole pass, its scan included, has 240 s. It logs `fastpath leased reap reconciled`,
+with `not_reached` when it did not start some of the rows it scanned (rows past the
+200 are not counted there; they are next in line) and `released_hold_micro` for
+uncharged ends. That amount is what the rows
 themselves reserved. A leased hold's money is held by its lease and its row reserves
 nothing, so leased releases add to the counts and 0 to the amount.
 
@@ -1790,9 +1792,10 @@ and nothing else (no workspace, key, authorization or amount):
 **Alert `TR Holds: released at expiry`** (`infra/hold_release_alerts.tf`)
 notifies at most once an hour while lines keep coming. The count of holds is
 the log-based metric `gateway_hold_release_expired`. Expect tens a week
-today; the policy notifies on them on purpose, since each is a hold a
-customer waited two hours for, and the count should fall to none as the
-gateway's exits are fixed.
+today; the policy notifies on them on purpose, since each kept a customer's
+money held until it expired (two hours after the authorization, or for a
+leased hold once its lease had ended, which can be a little later), and the
+count should fall to none as the gateway's exits are fixed.
 
 What is not notified: a hold whose authorization has the tag
 `purpose=synthetic_monitoring`. Our own synthetic monitor's calls carry it: no

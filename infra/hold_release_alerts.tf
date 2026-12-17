@@ -15,8 +15,8 @@
 # nothing else: no workspace, key, authorization or amount. The log-based
 # metric is the count of holds released, and the policy notifies at most
 # once an hour while lines keep coming. There are tens of these a week
-# today, and the policy notifies on them on purpose: each is a hold a
-# customer waited two hours for.
+# today, and the policy notifies on them on purpose: each kept a
+# customer's money held until then.
 #
 # Not notified: a hold tagged purpose=synthetic_monitoring. Our own synthetic
 # monitor's calls carry the tag: no customer waited, and the monitor's checks
@@ -52,7 +52,7 @@ locals {
       title    = "TR Holds: released at expiry"
       severity = "WARNING"
       period   = "3600s"
-      what     = "The reaper released a hold at its reservation's expiry, two hours after the authorization, with no settle or refund from the gateway and nothing booked, or the background leased pass found that a fast-path lease had ended such a hold uncharged. Expect tens a week until the gateway's exits are fixed; each is a hold a customer waited two hours for. Not notified: holds tagged `purpose=synthetic_monitoring`, as our own synthetic monitor's are. A customer who sets that tag on their own calls silences this email for their own holds only. Tagged holds still count in `logging.googleapis.com/user/gateway_hold_release_expired_synthetic`, in `gateway.reaped` (for unleased holds) and toward the burst alert."
+      what     = "The reaper released a hold at its reservation's expiry, two hours after the authorization, with no settle or refund from the gateway and nothing booked, or the background leased pass found that a fast-path lease had ended such a hold uncharged. Expect tens a week until the gateway's exits are fixed; each kept a customer's money held until then. Not notified: holds tagged `purpose=synthetic_monitoring`, as our own synthetic monitor's are. A customer who sets that tag on their own calls silences this email for their own holds only. Tagged holds still count in `logging.googleapis.com/user/gateway_hold_release_expired_synthetic`, in `gateway.reaped` (for unleased holds) and toward the burst alert."
     }
     expired_synthetic = {
       payload = "WARNING trusted_router.services.settle_outbox_drain metric=gateway_hold_released_expired_synthetic_total "
