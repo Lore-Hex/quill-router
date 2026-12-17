@@ -481,7 +481,8 @@ _PHALA_GLM_DISPATCH = frozenset({
 # has the rejected key and Azure's bundle has no Sail entry (QUILL-ROUTER-NM).
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
     slug: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-    for slug in ("lyber", "juice", "doubleword", "particle", "primalabs", "liquid", "sail-research")
+    for slug in ("lyber", "juice", "doubleword", "particle", "primalabs", "liquid", "sail-research",
+                 "hetzner", "lithosai")
 }
 # No discovered sibling inherits the attested gateway contract.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER["confidential-ai"] = frozenset()

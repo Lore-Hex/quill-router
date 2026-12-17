@@ -79,6 +79,8 @@ SENSITIVE_STRING_FRAGMENTS: tuple[str, ...] = (
     "liquid_api_key",
     "lyber_api_key",
     "doubleword_api_key",
+    "hetzner_api_key",
+    "lithos_api_key",
     "privatemode_api_key",
     "confidential_ai_api_key",
     "cohere_api_key",

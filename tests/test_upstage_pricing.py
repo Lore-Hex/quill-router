@@ -29,6 +29,16 @@ def document(schedule: str = SCHEDULE) -> str:
     )
 
 
+def test_solar_pins_inherit_only_standard_rates(monkeypatch):
+    monkeypatch.setattr(upstage, "_PRICING_VALID_UNTIL", None)
+    monkeypatch.setattr(upstage, "fetch_html", lambda _: document() + document().replace("Solar Pro 4", "Solar Mini 4.5"))
+    prices = upstage._load_prices()
+    for native, family in (("solar-pro4-260806", "solar-pro4"), ("solar-mini-4-5-261203", "solar-mini-4-5")):
+        assert prices[f"upstage/{native}"] == prices[f"upstage/{family}"]
+        assert upstage.CATALOG.model_id(native) == f"upstage/{native}"
+        assert f"upstage/{native}-contributor" not in prices
+
+
 @pytest.mark.parametrize(
     ("date", "prompt", "cached", "completion", "deadline"),
     [
@@ -466,7 +476,12 @@ def test_live_page_refresh_with_stubbed_discovery_renews_manifest(monkeypatch, t
     assert raw["pricing_valid_until"] == "2026-12-16T00:00:00+00:00"
     rows = {row["id"]: row for row in raw["models"]}
     assert rows["upstage/solar-mini-4-5"]["upstream_id"] == "solar-mini-4-5"
-    assert not any("261203" in i or "contributor" in i for i in rows)
+    pin = rows["upstage/solar-mini-4-5-261203"]
+    assert pin["upstream_id"] == "solar-mini-4-5-261203"
+    for axis in ("input", "cached_input", "output"):
+        field = f"{axis}_token_price_per_m"
+        assert pin[field] == rows["upstage/solar-mini-4-5"][field]
+    assert not any("contributor" in i for i in rows)
     assert rows["upstage/solar-pro4"]["input_token_price_per_m"] == 150_000
     assert rows["upstage/solar-pro4"]["cached_input_token_price_per_m"] == 30_000
     assert rows["upstage/solar-pro4"]["output_token_price_per_m"] == 600_000

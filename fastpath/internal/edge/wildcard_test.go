@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwstate"
@@ -93,40 +94,45 @@ func TestTheDecideRowTable(t *testing.T) {
 // every row, off ones too, so an off row is an override under the wildcard,
 // and the wildcard decides for a workspace with no row of its own.
 func TestTheDecideCopyKeepsOffRowsAndTheWildcard(t *testing.T) {
-	now := time.Date(2026, 11, 6, 2, 0, 0, 0, time.UTC)
-	r := &fakeDecides{rows: []store.DecideRow{
-		{Workspace: store.DecideWildcard, Cloud: "gcp", Region: "us-central1", Decide: true},
-		{Workspace: "ws_a", Cloud: "gcp", Region: "us-central1", Decide: true},
-		{Workspace: "ws_b", Cloud: "gcp", Region: "us-central1", Decide: false},
-		{Workspace: "ws_b", Cloud: "gcp", Region: "us-east4", Decide: true},
-	}}
-	d := newDecideCopy(r, 10*time.Millisecond, func() time.Time { return now }, func(string, ...any) {})
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		d.run(ctx)
-	}()
-	defer func() {
-		cancel()
-		<-done
-	}()
-	waitFor(t, func() bool { return d.reads.Load() >= 1 && d.current.Load() != nil })
-	v := d.view()
-	if len(v.Rows) != 4 {
-		t.Fatalf("the copy holds %d rows, want every one: %+v", len(v.Rows), v.Rows)
-	}
-	for _, w := range []struct{ workspace, region, gate, via string }{
-		{"ws_a", "us-central1", "", store.DecideViaOwn},
-		{"ws_b", "us-central1", PassDecideOff, store.DecideViaOwn},
-		{"ws_c", "us-central1", "", store.DecideViaWildcard},
-		{"ws_b", "us-east4", "", store.DecideViaOwn},
-		{"ws_a", "us-east4", PassDecideOff, store.DecideViaNone},
-	} {
-		if gate, via := v.decides(w.workspace, "gcp", w.region, now); gate != w.gate || via != w.via {
-			t.Errorf("%s in %s: %q via %q, want %q via %q", w.workspace, w.region, gate, via, w.gate, w.via)
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Date(2026, 11, 6, 2, 0, 0, 0, time.UTC)
+		r := &fakeDecides{rows: []store.DecideRow{
+			{Workspace: store.DecideWildcard, Cloud: "gcp", Region: "us-central1", Decide: true},
+			{Workspace: "ws_a", Cloud: "gcp", Region: "us-central1", Decide: true},
+			{Workspace: "ws_b", Cloud: "gcp", Region: "us-central1", Decide: false},
+			{Workspace: "ws_b", Cloud: "gcp", Region: "us-east4", Decide: true},
+		}}
+		d := newDecideCopy(r, 10*time.Millisecond, func() time.Time { return now }, func(string, ...any) {})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			d.run(ctx)
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+		synctest.Wait()
+		if d.reads.Load() < 1 || d.current.Load() == nil {
+			t.Fatalf("first read did not finish: reads=%d", d.reads.Load())
 		}
-	}
+		v := d.view()
+		if len(v.Rows) != 4 {
+			t.Fatalf("the copy holds %d rows, want every one: %+v", len(v.Rows), v.Rows)
+		}
+		for _, w := range []struct{ workspace, region, gate, via string }{
+			{"ws_a", "us-central1", "", store.DecideViaOwn},
+			{"ws_b", "us-central1", PassDecideOff, store.DecideViaOwn},
+			{"ws_c", "us-central1", "", store.DecideViaWildcard},
+			{"ws_b", "us-east4", "", store.DecideViaOwn},
+			{"ws_a", "us-east4", PassDecideOff, store.DecideViaNone},
+		} {
+			if gate, via := v.decides(w.workspace, "gcp", w.region, now); gate != w.gate || via != w.via {
+				t.Errorf("%s in %s: %q via %q, want %q via %q", w.workspace, w.region, gate, via, w.gate, w.via)
+			}
+		}
+	})
 }
 
 // TestAWildcardRowReadByTheOldRuleDecidesNobody (section 6.3: Go before the

@@ -201,6 +201,8 @@ PROVIDER_SLUGS = [
     "liquid",
     "lyber",
     "doubleword",
+    "hetzner",
+    "lithosai",
     "coralbricks",
     "boundless",
     "zro",

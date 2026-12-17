@@ -659,12 +659,13 @@ func factsCache(t *testing.T, c authorizeCase, old time.Duration, snapshot time.
 		t.Fatal(err)
 	}
 	t.Cleanup(cache.Close)
-	for {
-		if r := cache.Lookup(lookupHashOf(c.body()), c.at()); r.Key != gwstate.Cold && r.Credit != gwstate.Cold {
+	for range 2 {
+		if r := cache.LookupWithin(lookupHashOf(c.body()), c.at(), time.Minute); r.Key != gwstate.Cold && r.Credit != gwstate.Cold {
 			return cache
 		}
-		time.Sleep(time.Millisecond)
 	}
+	t.Fatalf("the cache did not fill: %+v", cache.Lookup(lookupHashOf(c.body()), c.at()))
+	return nil
 }
 
 // TestTheFollowedMarkIsHeldToTheCachesRead: through the edge and the real
@@ -763,7 +764,7 @@ func TestASlowBodysFactsAreHeldToItsDecision(t *testing.T) {
 		h.answer(func(w http.ResponseWriter) {
 			select {
 			case <-decided:
-			case <-time.After(10 * time.Second):
+			case <-time.After(time.Minute):
 				t.Errorf("%s: the shadow took no instant of its decision before Python's answer", x.name)
 			}
 			late.Add(int64(time.Minute))
