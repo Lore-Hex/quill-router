@@ -229,7 +229,7 @@
     "model_id_pattern": "^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._/-]*$",
     "owner_pattern": "^[a-z0-9][a-z0-9._-]*$"
   },
-  "contract_version": "f951477a14870cfae49332565fa251f0f3f9aa7e3d116cbbfb17b7e3acebe66d",
+  "contract_version": "61adf2f51eec7cfc5efd403e5e33db1dc7f851d09d8f1cc37a49151f556c9ac7",
   "decision_tables": [
     {
       "max_tokens": 512,
@@ -324,6 +324,18 @@
     {
       "max_tokens": 512,
       "model": "nvidia/nemotron-3",
+      "omits_temperature": false,
+      "provider": "generic"
+    },
+    {
+      "max_tokens": 1,
+      "model": "nvidia/nemotron-3.5-decision",
+      "omits_temperature": false,
+      "provider": "crusoe"
+    },
+    {
+      "max_tokens": 512,
+      "model": "nvidia/nemotron-3.5-decision",
       "omits_temperature": false,
       "provider": "generic"
     },
@@ -4679,7 +4691,7 @@
     "probes._response_error": "b99b11a62e9d331e655f65b612fb6dbab94885c3accb3dd30989311baa469d13",
     "probes._responses_text": "99429cf72be3c5cd8dadd9569a08bfe1c17a6c42318309a376f4bf12d31bf1fa",
     "probes._rotation_error_type": "8e60c984dc780539486e4bbc3a9a10637ca1ee3b50ceec5e1a44860253aba131",
-    "probes._rotation_max_tokens": "a3f445fd30b0774aada1a02a74ec913207b652cb7f50c5fcb3311c058c26a987",
+    "probes._rotation_max_tokens": "a813bd29864b482905f333cb32118534a064c404028762f5ba7949e2285b815a",
     "probes._rotation_omits_temperature": "1247bf68aee90801751c287a69a323140018da9938ee972584cdccc481c03cd6",
     "probes._sse_line_error": "bc5e36f9addbf54b9f4045d0817d41e4818a9e78de53769be58e36cc3eee5b33",
     "probes._sse_line_finish_reason": "90dfa40b8825eb4346522c1537f4a118feaa8c80e7f7b163883933748d096144",

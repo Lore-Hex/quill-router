@@ -32,6 +32,7 @@ from trusted_router.catalog_privacy import endpoint_meets_privacy_requirement
 from trusted_router.config import Settings, parse_gateway_region_targets
 from trusted_router.enclave_regions import ENCLAVE_REGIONS
 from trusted_router.gateway_confidential_routes import gateway_supports_floor
+from trusted_router.probed_routes import SINGLE_TOKEN_ROUTES
 from trusted_router.probed_routes import rotation_candidates as rotation_candidates
 from trusted_router.provider_contracts import TASK_INPUT_PROVIDER_MODELS
 from trusted_router.provider_error_detail import (
@@ -2554,6 +2555,7 @@ async def provider_rotation_probe(
     if (
         isinstance(attempt, _RotationStream)
         and _rotation_budget_exhausted(attempt.observation)
+        and (provider, model) not in SINGLE_TOKEN_ROUTES
         and max_tokens < _ROTATION_ESCALATED_MAX_TOKENS
     ):
         first_max_tokens = max_tokens
@@ -2986,6 +2988,8 @@ def _benchmark_route_cost_microdollars(
 
 
 def _rotation_max_tokens(provider: str, model: str) -> int:
+    if (provider, model) in SINGLE_TOKEN_ROUTES:
+        return 1
     model_l = model.lower()
     if "/o1" in model_l or "/o3" in model_l or "/o4" in model_l or "/gpt-5" in model_l:
         return 512

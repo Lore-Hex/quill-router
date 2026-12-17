@@ -147,6 +147,13 @@ def test_regular_sweep_interleaves_comparison_hosts_after_usage_and_breadth(
     assert inventory.index(("b", "popular")) >= 11
 
 
+def test_single_token_decision_is_uptime_only() -> None:
+    model = "nvidia/nemotron-3.5-decision"
+    assert model in rotation_candidates()["crusoe"]
+    assert model not in rotation_candidates(include_task_input=False)["crusoe"]
+    assert ("crusoe", model) not in throughput_candidates(limit=None)
+
+
 def test_text_inventory_excludes_image_outputs_and_task_requests() -> None:
     from trusted_router.catalog import MODELS, offers_chat
 
