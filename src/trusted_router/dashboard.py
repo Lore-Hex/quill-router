@@ -1740,7 +1740,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "docs/opencode": PublicPage(
         template="public/opencode.html",
         title="OpenCode with TrustedRouter: API key, models and config",
-        description="Set up OpenCode with TrustedRouter: API keys, seven built-in aliases, model limits, V2 and 1.x configs, and switching from OpenRouter.",
+        description="Set up OpenCode with TrustedRouter: API keys, full-catalog model discovery, seven built-in aliases, V2 and 1.x configs, and OpenRouter switching.",
         faq_items=(
             ("How do I connect a TrustedRouter API key in OpenCode?",
              "Create a key at Console → API Keys, run /connect, choose TrustedRouter, "
@@ -1749,6 +1749,11 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ("Why is the OpenCode selector trustedrouter/trustedrouter/zdr?",
              "The first trustedrouter is the OpenCode provider ID. Everything after "
              "the first slash is the TrustedRouter model ID, trustedrouter/zdr."),
+            ("How do I see every TrustedRouter model in OpenCode?",
+             "On OpenCode 2.6 or later, add a discovery block with format openrouter "
+             "and path /v1/models to the trustedrouter provider in opencode.jsonc, "
+             "then restart OpenCode. The model list then shows the full catalog. "
+             "Earlier versions need each model added to the models map."),
         ),
     ),
     "docs/opencode-deepseek": PublicPage(

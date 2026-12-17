@@ -207,7 +207,10 @@ def test_opencode_configs_and_catalog_limits(client: TestClient, path: str) -> N
     schema = json.loads((ROOT / "tests/fixtures/opencode-provider-config.schema.json").read_text())
     validator = Draft202012Validator(schema)
     configs = soup.select("pre[data-config]")
-    assert len([pre for pre in soup.select("pre") if pre.get_text().lstrip().startswith("{")]) == len(configs)
+    # The discovery block names no model, so it is checked by its own test below.
+    discovery = soup.select("pre[data-discovery-config]")
+    assert len(discovery) == (path == PAGES[0])
+    assert len([pre for pre in soup.select("pre") if pre.get_text().lstrip().startswith("{")]) == len(configs) + len(discovery)
     for block in configs:
         config = json.loads(block.get_text())
         validator.validate(config)
@@ -309,7 +312,7 @@ def test_opencode_alias_copy_follows_available_lists(
     section = soup.select_one("#models")
     assert section.select_one("p").get_text() == (
         "TrustedRouter appears in OpenCode's catalog with seven built-in aliases; "
-        "any other catalog model is added with a few lines of config."
+        "model discovery adds every other catalog model on OpenCode 2.6 or later."
     )
     expected = [alias for alias in ("fast", "synth", "synth-code") if alias not in removed]
     paragraphs = [p for p in section.select("p") if "lower served limits" in p.get_text()]
@@ -326,6 +329,33 @@ def test_opencode_alias_copy_follows_available_lists(
         assert set(overrides) <= {row["data-alias"] for row in section.select("tr[data-alias]")}
     else:
         assert not section.select("pre[data-config]")
+
+
+def test_opencode_discovery_config_loads_the_full_catalog(client: TestClient, test_settings: Settings) -> None:
+    soup = BeautifulSoup(client.get(PAGES[0]).text, "html.parser")
+    sections = [section["id"] for section in soup.select(".content-document > section")]
+    assert sections.index("all-models") == sections.index("quick-start") + 1
+    assert sections.index("all-models") < sections.index("custom-model")
+    section = soup.select_one("#all-models")
+    block = section.select_one("pre[data-discovery-config]")
+    assert block["data-discovery-config"] == "v2" and not block.has_attr("data-config")
+    assert "2.6" in block.find_previous("h3").get_text()
+    # The config a reader pastes: OpenCode 2.6 reads the OpenRouter-format list at this path.
+    assert json.loads(block.get_text()) == {
+        "$schema": "https://opencode.ai/config.json",
+        "providers": {"trustedrouter": {
+            "settings": {"baseURL": test_settings.api_base_url},
+            "discovery": {"format": "openrouter", "path": "/v1/models"},
+        }},
+    }
+    text = section.get_text(" ")
+    assert f"trustedrouter/{DEEPSEEK_MODEL}" in text
+    assert "Cmd+Q" in text and "supported_parameters" in text
+    assert "capabilities" not in soup.get_text()
+    assert soup.select_one('#quick-start a[href="#all-models"]')
+    assert "before 2.6" in soup.select_one("#custom-model h2").get_text()
+    faq = dict(PUBLIC_PAGES["docs/opencode"].faq_items)
+    assert "discovery" in faq["How do I see every TrustedRouter model in OpenCode?"]
 
 
 @pytest.mark.parametrize("missing_model", [False, True])
