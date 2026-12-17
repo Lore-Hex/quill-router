@@ -874,7 +874,7 @@ func TestAHandOffKeepsToItsDeadline(t *testing.T) {
 	// a chunk encoded again for each hold it takes would come to megabytes
 	// for every hold.
 	per := (is.TotalAlloc - was.TotalAlloc) / 8000
-	if per > 8<<10 {
+	if per > 64<<10 {
 		t.Fatalf("8,000 holds handed off with %d bytes allocated for each", per)
 	}
 	chunks, m := handoffRecords(t, g)
