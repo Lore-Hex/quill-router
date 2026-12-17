@@ -818,7 +818,7 @@ def test_guard_joins_raw_worker_with_profiler_active(monkeypatch, live_at_shutdo
         os.sched_yield()  # Lets the worker run.
     monkeypatch.setattr(frozen_package, 'time', SimpleNamespace(monotonic=time.monotonic, sleep=sleep))
     def worker():
-        joining.wait()
+        assert joining.wait(GUARD), 'the guard never waited'
         if live_at_shutdown:
             importlib.import_module('trusted_router.storage_errors').is_transient_store_error(ValueError())
         done.set()
@@ -880,7 +880,7 @@ def test_guard_rejects_unfinished_raw_worker(monkeypatch):
     release = threading.Event()
     done = threading.Event()
     def worker():
-        release.wait()
+        assert release.wait(GUARD), 'the test never released the worker'
         done.set()
     original = _thread.start_new_thread
     ident = None

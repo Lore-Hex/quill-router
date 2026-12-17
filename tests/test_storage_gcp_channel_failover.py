@@ -920,7 +920,7 @@ def _probe_rounds_end() -> None:
 
 def _fail_three_calls(channel: FailoverChannel) -> None:
     call = channel.unary_unary("/test/Call")
-    # One of them ends by a deadline of its own, passed before it starts.
+    # One of them has no time at all: its own deadline or the server ends it.
     for timeout in (GUARD, 0.0, GUARD):
         with pytest.raises(grpc.RpcError) as raised:
             call(b"during", timeout=timeout)
@@ -1206,7 +1206,7 @@ def test_real_sdk_client_runs_on_the_failover_channel(
     assert pause > 0
     assert [timeout for _sent, timeout in attempts] == [5.0, pytest.approx(5.0 - pause)]
     api.execute_sql(request=request)
-    assert sdk_lanes[1].requests("ExecuteSql")[-1][1] == TXN_BUDGET_SECONDS
+    assert 5.0 < sdk_lanes[1].requests("ExecuteSql")[-1][1] == TXN_BUDGET_SECONDS
     assert sdk_lanes[0].subscribed == [] and len(sdk_lanes[1].subscribed) == 1
     assert len(sdk_lanes) == 3
     # The connection given up closes once the calls it still had are over.

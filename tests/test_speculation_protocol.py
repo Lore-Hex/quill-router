@@ -307,10 +307,14 @@ def test_equality_work_is_linear() -> None:
         assert work.moved <= 10 * nodes, shape
 
 
-def test_equality_of_four_million_scalars_ends() -> None:
-    """Half a second of work. If each node cost a little more than the one before
-    it, in whatever way, this many would take a quarter of an hour."""
-    assert equal_alone(protocol, 4_000_000) is True
+def test_equality_of_millions_ends() -> None:
+    """A second or two of work for each shape. If each node, or each container, cost
+    a little more than the one before it, in whatever way, it would take many minutes."""
+    for shape, nodes in (
+        ("scalars", 4_000_000), ("wide", 2_000_000), ("lists", 2_000_000),
+        ("dicts", 1_000_000), ("keys", 2_000_000), ("deep", 1_000_000),
+    ):
+        assert equal_alone(protocol, shape, nodes) is True, shape
 
 
 def test_equality_wide_million_nodes() -> None:

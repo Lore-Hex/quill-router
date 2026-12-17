@@ -32,12 +32,12 @@ class Work(NamedTuple):
     moved: int
 
 
-def _alone(module: ModuleType, shape: str, nodes: int) -> Any:
+def _alone(module: ModuleType, what: str, shape: str, nodes: int) -> Any:
     """Compare two equal inputs in a fresh interpreter. Only a comparison that
     hangs, or does work for each node that grows with the nodes, meets the limit."""
     assert module.__file__
     done = subprocess.run(  # noqa: S603 - this file, in this interpreter
-        [sys.executable, __file__, module.__file__, shape, str(nodes)],
+        [sys.executable, __file__, module.__file__, what, shape, str(nodes)],
         env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, sys.path))},
         stdout=subprocess.PIPE, text=True, timeout=120, check=False,
     )
@@ -47,18 +47,27 @@ def _alone(module: ModuleType, shape: str, nodes: int) -> Any:
 
 def work_alone(module: ModuleType, shape: str, nodes: int) -> Work:
     """Count the comparison of two equal inputs."""
-    return Work(*_alone(module, shape, nodes))
+    return Work(*_alone(module, "count", shape, nodes))
 
 
-def equal_alone(module: ModuleType, nodes: int) -> bool:
-    """Compare two equal lists of scalars, not counted: for the work that no
-    count shows, such as a dict that looks past the entries deleted before."""
-    return _alone(module, "flat", nodes)
+def equal_alone(module: ModuleType, shape: str, nodes: int) -> bool:
+    """Compare two equal inputs, not counted: for the work that no count shows,
+    such as a dict that looks past the entries deleted before."""
+    return _alone(module, "compare", shape, nodes)
 
 
 def _tree(shape: str, nodes: int) -> Any:
+    if shape == "scalars":
+        return [0] * nodes
     if shape == "wide":
         return [[] for _ in range(nodes)]
+    if shape == "lists":
+        return [[0] for _ in range(nodes)]
+    if shape == "dicts":
+        return [{"": 0} for _ in range(nodes)]
+    if shape == "keys":
+        return dict.fromkeys(map(str, range(nodes)), 0)
+    assert shape == "deep"
     value: Any = 0
     for _ in range(nodes):
         value = [value]
@@ -123,8 +132,9 @@ def _count(path: str, shape: str, nodes: int) -> Work:
 
 
 if __name__ == "__main__":
-    path, shape, nodes = sys.argv[1:]
-    if shape == "flat":
-        print(json.dumps(_load(path)._equal([0] * int(nodes), [0] * int(nodes))))
+    path, what, shape, number = sys.argv[1:]
+    nodes = int(number)
+    if what == "count":
+        print(json.dumps(_count(path, shape, nodes)))
     else:
-        print(json.dumps(_count(path, shape, int(nodes))))
+        print(json.dumps(_load(path)._equal(_tree(shape, nodes), _tree(shape, nodes))))
