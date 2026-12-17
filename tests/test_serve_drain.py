@@ -709,7 +709,7 @@ lock = threading.Lock()
 now = [100.0]
 arms = [0]
 seen_requests = [0]
-state = {"step": 0, "arms_before": 0, "ticks": 0, "reported": -1}
+state = {"step": 0, "arms_before": 0, "ticks": 0, "reported": -1, "due": True}
 
 orig_arm = faulthandler.dump_traceback_later
 orig_cancel = faulthandler.cancel_dump_traceback_later
@@ -756,6 +756,9 @@ class Server(serve.DrainingServer):
                 state["ticks"] += 1
                 if state["ticks"] >= 2 and state["reported"] != step_id:
                     state["reported"] = step_id
+                    if not state["due"]:
+                        print(f"not yet {step_id}", flush=True)
+                        return result
                     print(f"missed {step_id} {arms[0]}", flush=True)
                     self.should_exit = True
                     return True
@@ -779,9 +782,10 @@ def control():
                 if cmd == b"stop":
                     server.should_exit = True
                     return
-                if cmd.startswith(b"clock "):
+                if cmd.startswith((b"clock ", b"creep ")):
                     value = float(cmd.split()[1])
                     with lock:
+                        state["due"] = cmd.startswith(b"clock ")
                         now[0] = value
                         state["step"] += 1
                         state["arms_before"] = arms[0]
@@ -819,11 +823,18 @@ if server._stall_diagnostics is not None:
                 connection.close()
             reader.read_next(f"requests {expected_requests}", process)
 
-        def step_clock(value: int, expected_arm: int) -> None:
+        def step_clock(value: float, expected_arm: int) -> None:
             assert process.stdin is not None
             process.stdin.write(f"clock {value}\n".encode())
             process.stdin.flush()
             reader.read_next(f"arm {expected_arm} 3600.0 True", process)
+
+        def creep_clock(value: float, step: int) -> None:
+            """Two ticks or more at this time, and it is too soon to re-arm."""
+            assert process.stdin is not None
+            process.stdin.write(f"creep {value}\n".encode())
+            process.stdin.flush()
+            reader.read_next(f"not yet {step}", process)
 
         try:
             reader.read_next("listening", process)
@@ -833,6 +844,10 @@ if server._stall_diagnostics is not None:
             step_clock(120, 3)
             get_health(2)
             step_clock(130, 4)
+            # A loop that ticks far more often than it re-arms, as it does.
+            creep_clock(130 + 0.4 * serve._REARM_SECONDS, 4)
+            creep_clock(130 + 0.8 * serve._REARM_SECONDS, 5)
+            step_clock(130 + 1.2 * serve._REARM_SECONDS, 5)
             assert process.poll() is None
             process.stdin.write(b"stop\n")
             process.stdin.flush()
@@ -842,7 +857,7 @@ if server._stall_diagnostics is not None:
             process.wait(timeout=GUARD)
             assert process.returncode == 0, err_path.read_text()
             arm_lines = [line for line in out.splitlines() if line.startswith("arm ")]
-            assert arm_lines == [f"arm {i} 3600.0 True" for i in range(1, 5)], out
+            assert arm_lines == [f"arm {i} 3600.0 True" for i in range(1, 6)], out
         except AssertionError as exc:
             if err_path.is_file():
                 exc.add_note(err_path.read_text())
@@ -909,6 +924,7 @@ def test_drain_immediate_dump_preserves_the_live_event_loop_watchdog() -> None:
     code = """
 import asyncio
 import faulthandler
+import os
 original_arm = faulthandler.dump_traceback_later
 original_cancel = faulthandler.cancel_dump_traceback_later
 def arm(*args, **kwargs):
@@ -926,13 +942,15 @@ server = serve.DrainingServer(serve.build_config({}), drain_seconds=0, stall_sec
 worker.os._exit = lambda code: print(f'exit {code}', flush=True)
 asyncio.run(server.on_tick(0))
 worker._exit_stalled_worker()
+os.fstat(server._stall_dump_fd)
+print('the watchdog can still write', flush=True)
 """
     process = subprocess.run(  # noqa: S603 - fixed test program, no external inputs
         [sys.executable, "-c", code], cwd=ROOT, env=_child_env(),
         capture_output=True, text=True, timeout=GUARD,
     )
     assert process.returncode == 0, process.stderr
-    assert process.stdout.splitlines() == ["arm 3600.0", "exit 70"]
+    assert process.stdout.splitlines() == ["arm 3600.0", "exit 70", "the watchdog can still write"]
     assert "in _exit_stalled_worker" in process.stderr  # immediate dump happened
 
 
@@ -1514,7 +1532,11 @@ class TrackingStop:
 
 orig_pulse = stall_dump.LoopStallDiagnostics._pulse
 
+published = threading.Event()
+
 def tracked_pulse(self, pulse_fd):
+    # No beat before the one the helper is to judge: it reads them in parts.
+    published.wait(120)
     self._stopped = TrackingStop(self._stopped)
     try:
         return orig_pulse(self, pulse_fd)
@@ -1545,6 +1567,7 @@ def blocked_main():
         diagnostics.beat()
         state["tick"] = diagnostics._last_tick[1]
         state["waits"] = 0
+    published.set()
     assert done.wait(120)
     assert state["wrong_kind"] is None, f"pulse thread sent non-pulse record: {state!r}"
     assert state["saw_pulse"], f"pulse thread did not write tick and pulse: {state!r}"
@@ -1861,6 +1884,7 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
     monkeypatch.setattr(stall_dump, "PULSE_SECONDS", 0.01)
     entered = threading.Event()
     release = threading.Event()
+    helper_ended = threading.Event()
     workers: list[int] = []
     events: list[str] = []
     timed_out: list[str] = []
@@ -1889,6 +1913,8 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
             entered.set()
             wait_for_release()
         proc = _FakeProcess(on_wait=on_wait)
+        if mode == "reap":
+            monkeypatch.setattr(proc, "poll", lambda: 0 if helper_ended.wait(GUARD) else None)
         procs.append(proc)
         return proc
 
@@ -1952,15 +1978,15 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
     diagnostics: stall_dump.LoopStallDiagnostics | None = None
     try:
         serve_until_done(server.on_tick(0))
-        assert not waited, f"the first tick waited: {waited}"
         diagnostics = server._stall_diagnostics
+        assert not waited, f"the first tick waited: {waited}"
         assert diagnostics is not None
         if mode == "reap":
             assert diagnostics._ready.wait(GUARD)
             assert diagnostics._startup_finished.wait(GUARD)
             assert diagnostics._fd is not None and not os.get_blocking(diagnostics._fd)
             assert procs
-            procs[0].returncode = 0
+            helper_ended.set()
         assert entered.wait(GUARD)
         diagnostics.beat()
         serve_until_done(server.shutdown())
@@ -1981,6 +2007,8 @@ def test_slow_helper_start_and_cleanup_never_delay_tick(
         assert procs[0].returncode is not None
     finally:
         release.set()
+        helper_ended.set()
+        diagnostics = server._stall_diagnostics
         if diagnostics is not None:
             diagnostics.stop()
             diagnostics._finished.wait(GUARD)
