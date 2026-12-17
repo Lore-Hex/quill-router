@@ -1621,6 +1621,11 @@ def test_replay_cleanup_restores_tool_id_and_store_when_set_local_events_fails(
 
     def _failing_teardown_set_local_events(tool_id: int, code: Any, events: int) -> None:
         nonlocal acquired_tool_id, injected
+        # set_local_events is process-wide. Coverage can also arm code while
+        # replay is cleaning up; never inject into or claim another tool's ID.
+        if sys.monitoring.get_tool(tool_id) != "older_corpus_replay":
+            real_set_local_events(tool_id, code, events)
+            return
         if events != 0:
             acquired_tool_id = tool_id
         elif not injected:
@@ -1668,6 +1673,9 @@ def test_replay_cleanup_restores_tool_id_and_store_when_set_local_events_fails(
 
     def _double_failing_set_local_events(tool_id: int, code: Any, events: int) -> None:
         nonlocal contaminated_id, target_code, failures_on_target
+        if sys.monitoring.get_tool(tool_id) != "older_corpus_replay":
+            real_set_local_events(tool_id, code, events)
+            return
         if events != 0:
             contaminated_id = tool_id
         else:

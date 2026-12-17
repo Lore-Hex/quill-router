@@ -2,8 +2,8 @@
   "_about": "Provider-native supplement for the Fireworks AI serverless models enabled on the TrustedRouter Fireworks account. Verified against https://api.fireworks.ai/inference/v1/models, Fireworks' first-party pricing page, and direct chat completions. Kimi K3 is a verified launch route served before the account model-list feed caught up. Fireworks uses full accounts/fireworks/models/... upstream IDs, so the enclave preserves upstream_id verbatim for this provider.",
   "provider": "fireworks",
   "source": "https://api.fireworks.ai/inference/v1/models",
-  "generated_at": "2026-12-16T19:04:46Z",
-  "model_count": 67,
+  "generated_at": "2026-12-17T01:47:02Z",
+  "model_count": 68,
   "models": [
     {
       "id": "moonshotai/kimi-k3",
@@ -1764,6 +1764,32 @@
       "input_token_price_per_m": 187500,
       "output_token_price_per_m": 750000,
       "cached_input_token_price_per_m": 3750
+    },
+    {
+      "display_name": "Minimax M4 on Fireworks",
+      "title": "accounts/fireworks/models/minimax-m4",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "minimax/minimax-m4",
+      "upstream_id": "accounts/fireworks/models/minimax-m4",
+      "context_length": 1048576,
+      "created": 1797458841,
+      "supported_features": [
+        "tools"
+      ],
+      "input_token_price_per_m": 800000,
+      "output_token_price_per_m": 3100000,
+      "cached_input_token_price_per_m": 50000
     }
   ],
   "pricing_source": "https://docs.fireworks.ai/serverless/pricing.md",

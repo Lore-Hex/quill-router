@@ -263,7 +263,11 @@ sets it only once every owner and front door runs a release that takes it
 wait longer: the first release of the fourth case above takes them, and its
 owners drop them. The control plane sets `TR_FASTPATH_HEARTBEAT_FIELDS` only
 once every node runs the second, with both defaults on, and the control
-plane's own readers of the answers serve everywhere.
+plane's own readers of the answers serve everywhere. It is on (#3592). Before
+any node goes back to the release before the second, revert #3592, which sets
+it to false in `scripts/deploy/rollout.sh` and in the test that pins that line,
+and wait for that deploy in every region. Turning it on again starts step 4's
+census over ("Running the lease census" below).
 
 ## Turning the edge on
 
@@ -2456,11 +2460,12 @@ The census has two askers (`docs/design/fast-admission-terminals.md` section
    is when every router revision sent the new heartbeat fields
    (`docs/design/fast-admission-terminals.md` section 4.1, "step 4's wait for
    older streams, whose T is when every router revision sent the new fields").
-   **The router does not send those new heartbeat fields yet**
-   (`src/trusted_router/services/fastpath_heartbeat.py` still sends the
-   aggregate usage and the first-heartbeat basis). Therefore, the step 4 census
-   cannot be asked until that router release has shipped and served alone for
-   its wait; **the `lease_id` writers' rollout is not that `T`**.
+   The router sends them from the deploy of #3592
+   (`TR_FASTPATH_HEARTBEAT_FIELDS=true`), so `T` is when the last revision
+   without it stopped serving in the last region, read from the revisions that
+   serve and not from when the deploy began; **the `lease_id` writers' rollout
+   is not that `T`**. If the setting is turned off and on again, `T` is the
+   second time, and an earlier census no longer counts.
 
 The cutoff is `T` plus one minute (covering admitting-process clock error on
 `tr_gateway_authorization.created_at`). The command refuses to run earlier than

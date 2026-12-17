@@ -14,8 +14,10 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
@@ -40,6 +42,51 @@ type policyEdge struct {
 	kid     string
 	polls   atomic.Int64
 	handler atomic.Pointer[func(w http.ResponseWriter, r *http.Request)]
+}
+
+// newPipePolicyEdge is newPolicyEdge over net.Pipe, for synctest.Test bubbles.
+func newPipePolicyEdge(t *testing.T, configure func(*Config)) *policyEdge {
+	t.Helper()
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &policyEdge{clock: &clock{}, logs: &logs{}, golden: testdata(t, "edge_policy_v1.body.json"),
+		private: private, kid: "routing-snapshot-key-test-run"}
+	h.clock.setUnix(goldenIssuedAt)
+	srv, pl := newPipeServer(10022, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != policyPath {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		h.polls.Add(1)
+		if r.Header.Get(TokenHeader) != token {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if f := h.handler.Load(); f != nil {
+			(*f)(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	h.server = srv
+	tr := &http.Transport{DisableCompression: true, DialContext: pl.dial}
+	t.Cleanup(h.server.Close)
+	t.Cleanup(tr.CloseIdleConnections)
+	upstream, _ := url.Parse(h.server.URL)
+	policyURL, _ := url.Parse(h.server.URL + policyPath)
+	cfg := Config{Token: token, Upstream: upstream, Boots: &boots{by: map[string]Boot{}}, Clock: h.clock.now, Logf: h.logs.logf,
+		Transport: tr, Policy: PolicyConfig{URL: policyURL, Keys: []SnapshotKey{{Kid: h.kid, PublicKey: public}}, Plane: "gcp/us-central1"}}
+	if configure != nil {
+		configure(&cfg)
+	}
+	e, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.edge = e
+	return h
 }
 
 func newPolicyEdge(t *testing.T, configure func(*Config)) *policyEdge {
@@ -71,13 +118,17 @@ func newPolicyEdge(t *testing.T, configure func(*Config)) *policyEdge {
 	upstream, _ := url.Parse(h.server.URL)
 	policyURL, _ := url.Parse(h.server.URL + policyPath)
 	cfg := Config{Token: token, Upstream: upstream, Boots: &boots{by: map[string]Boot{}}, Clock: h.clock.now, Logf: h.logs.logf,
-		Policy: PolicyConfig{URL: policyURL, Keys: []SnapshotKey{{Kid: h.kid, PublicKey: public}}, Plane: "gcp/us-central1"}}
+		Policy: PolicyConfig{URL: policyURL, Keys: []SnapshotKey{{Kid: h.kid, PublicKey: public}}, Plane: "gcp/us-central1",
+			Timeout: time.Minute}}
 	if configure != nil {
 		configure(&cfg)
 	}
 	e, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if cfg.Transport == nil {
+		dialPatiently(e)
 	}
 	h.edge = e
 	return h
@@ -500,36 +551,38 @@ func TestTheSnapshotPollerRefusesAPolicyManifest(t *testing.T) {
 // TestThePolicyPollTimesOut: a poll that Python does not answer ends at the
 // poll's timeout (5 s unless configured) as a failed poll, the copy kept.
 func TestThePolicyPollTimesOut(t *testing.T) {
-	h := newPolicyEdge(t, func(c *Config) { c.Policy.Timeout = 100 * time.Millisecond })
-	h.serveIssued(t, goldenIssuedAt)
-	h.poll()
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-	f := func(_ http.ResponseWriter, r *http.Request) {
-		select {
-		case <-r.Context().Done():
-		case <-release:
-		case <-time.After(4 * time.Second): // an ignored timeout fails, not hangs
+	synctest.Test(t, func(t *testing.T) {
+		h := newPipePolicyEdge(t, func(c *Config) { c.Policy.Timeout = 100 * time.Millisecond })
+		h.serveIssued(t, goldenIssuedAt)
+		h.poll()
+		release := make(chan struct{})
+		defer close(release)
+		f := func(_ http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			case <-time.After(time.Minute): // an ignored timeout fails, not hangs
+			}
 		}
-	}
-	h.handler.Store(&f)
-	started := time.Now()
-	if wait := h.poll(); wait != 2*time.Second {
-		t.Fatalf("a timed-out poll waited %v", wait)
-	}
-	if elapsed := time.Since(started); elapsed > 2*time.Second {
-		t.Fatalf("the poll took %v", elapsed)
-	}
-	if h.held(t) != sha(h.golden) || h.edge.PolicyCounts().Failed != 1 ||
-		!strings.Contains(h.logs.text(), "fastpath edge policy: poll outcome=failed stage=transport") {
-		t.Fatalf("the timeout is not a failed poll:\n%s", h.logs.text())
-	}
+		h.handler.Store(&f)
+		started := time.Now()
+		if wait := h.poll(); wait != 2*time.Second {
+			t.Fatalf("a timed-out poll waited %v", wait)
+		}
+		if elapsed := time.Since(started); elapsed != 100*time.Millisecond {
+			t.Fatalf("the poll took %v, want 100ms", elapsed)
+		}
+		if h.held(t) != sha(h.golden) || h.edge.PolicyCounts().Failed != 1 ||
+			!strings.Contains(h.logs.text(), "fastpath edge policy: poll outcome=failed stage=transport") {
+			t.Fatalf("the timeout is not a failed poll:\n%s", h.logs.text())
+		}
 
-	d := newPolicyEdge(t, nil).edge.policy
-	if d.cfg.Timeout != 5*time.Second || d.cfg.MinInterval != 2*time.Second || d.cfg.Interval != 15*time.Second ||
-		d.timeout != 5*time.Second {
-		t.Fatalf("defaults %+v", d.cfg)
-	}
+		d := newPipePolicyEdge(t, nil).edge.policy
+		if d.cfg.Timeout != 5*time.Second || d.cfg.MinInterval != 2*time.Second || d.cfg.Interval != 15*time.Second ||
+			d.timeout != 5*time.Second {
+			t.Fatalf("defaults %+v", d.cfg)
+		}
+	})
 }
 
 // TestThePolicyConfigIsChecked: the URL on the upstream's host, the
@@ -578,47 +631,54 @@ func TestThePolicyConfigIsChecked(t *testing.T) {
 // answers none, and Run returns at once; with one, Run polls it and stops
 // with its context.
 func TestTheEdgePolicyIsDark(t *testing.T) {
-	h := newPolicyEdge(t, func(c *Config) { c.Policy = PolicyConfig{} })
-	h.serveIssued(t, goldenIssuedAt)
-	if h.edge.policy != nil {
-		t.Fatal("a poller with no URL")
-	}
-	done := make(chan struct{})
-	go func() {
-		h.edge.Run(context.Background())
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Run with nothing configured did not return")
-	}
-	if p, digest := h.edge.Policy(); p != nil || digest != "" || h.polls.Load() != 0 ||
-		h.edge.PolicyCounts() != (PolicyCounts{}) {
-		t.Fatal("a policy with none configured")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		h := newPipePolicyEdge(t, func(c *Config) { c.Policy = PolicyConfig{} })
+		h.serveIssued(t, goldenIssuedAt)
+		if h.edge.policy != nil {
+			t.Fatal("a poller with no URL")
+		}
+		done := make(chan struct{})
+		go func() {
+			h.edge.Run(context.Background())
+			close(done)
+		}()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("Run with nothing configured did not return at once")
+		}
+		if p, digest := h.edge.Policy(); p != nil || digest != "" || h.polls.Load() != 0 ||
+			h.edge.PolicyCounts() != (PolicyCounts{}) {
+			t.Fatal("a policy with none configured")
+		}
 
-	on := newPolicyEdge(t, nil)
-	on.serveIssued(t, goldenIssuedAt)
-	ctx, cancel := context.WithCancel(context.Background())
-	stopped := make(chan struct{})
-	go func() {
-		on.edge.Run(ctx)
-		close(stopped)
-	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for on.held(t) == "" {
-		if time.Now().After(deadline) {
+		on := newPipePolicyEdge(t, nil)
+		on.serveIssued(t, goldenIssuedAt)
+		ctx, cancel := context.WithCancel(context.Background())
+		stopped := make(chan struct{})
+		go func() {
+			on.edge.Run(ctx)
+			close(stopped)
+		}()
+		stop := sync.OnceFunc(func() {
+			cancel()
+			<-stopped
+		})
+		defer stop()
+		synctest.Wait()
+		if on.held(t) == "" {
 			t.Fatalf("Run did not install the policy:\n%s", on.logs.text())
 		}
-		time.Sleep(time.Millisecond)
-	}
-	cancel()
-	select {
-	case <-stopped:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Run did not stop with its context")
-	}
+		// At once, not when its next poll comes.
+		cancel()
+		synctest.Wait()
+		select {
+		case <-stopped:
+		default:
+			t.Fatal("Run did not stop with its context")
+		}
+	})
 }
 
 // TestTheAccessorAnswersNoPolicyFromTheFuture: a copy held answers only

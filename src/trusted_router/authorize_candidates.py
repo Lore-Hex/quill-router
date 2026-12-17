@@ -62,6 +62,7 @@ from trusted_router.pricing import rampart_charge_microdollars
 from trusted_router.provider_contracts import (
     EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER,
     EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
+    credential_available_from_gateway_region,
     provider_model_available_from_gateway_region,
     provider_model_uses_passthrough_retail_price,
 )
@@ -396,7 +397,9 @@ def resolve_candidates(
     candidates = [
         (candidate_model, candidate_endpoint)
         for candidate_model, candidate_endpoint in admitted
-        if provider_model_available_from_gateway_region(
+        if credential_available_from_gateway_region(
+            candidate_endpoint.provider, candidate_endpoint.usage_type, request.body_region,
+        ) and provider_model_available_from_gateway_region(
             candidate_endpoint.provider,
             candidate_endpoint.model_id,
             # New native adapters need an explicit, upgraded gateway origin;

@@ -16,6 +16,7 @@ from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.provider_contracts import (
     OPERATOR_HELD_PROVIDER_MODELS,
     PREPAID_PROVIDER_HOLD_REASONS,
+    provider_model_operator_held,
     provider_route_reviewed_hold,
 )
 
@@ -74,4 +75,5 @@ def test_phala_holds_are_only_these_routes() -> None:
     # models is held by this.
     for model_id in PHALA_HELD:
         assert not provider_route_reviewed_hold("other-host", model_id, None)
-    assert not provider_route_reviewed_hold("phala", "vendor/still-served", None)
+    # The later operator-key hold is independent of these model holds.
+    assert not provider_model_operator_held("phala", "vendor/still-served", None)

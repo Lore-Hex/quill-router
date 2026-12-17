@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
@@ -204,16 +205,19 @@ func newSnapshotEdge(t *testing.T, shadowOn bool, configure func(*Config)) *snap
 	h.boots = &boots{by: map[string]Boot{"boot-1": {Kid: "boot-1", PublicKey: bootPublic, Verified: true}}}
 	upstream, _ := url.Parse(h.python.server.URL)
 	snapshotURL, _ := url.Parse(h.python.server.URL + snapshotPath)
-	cfg := Config{Token: token, Upstream: upstream, Boots: h.boots, BootWait: 200 * time.Millisecond,
+	cfg := Config{Token: token, Upstream: upstream, Boots: h.boots, BootWait: time.Minute,
 		Clock: h.clock.now, Logf: h.logs.logf,
 		Snapshot: SnapshotConfig{URL: snapshotURL, Keys: []SnapshotKey{{Kid: h.kid, PublicKey: public}}, Plane: "gcp/us-central1",
-			Shadow: shadowOn, Timeout: 5 * time.Second}}
+			Shadow: shadowOn, Timeout: time.Minute}}
 	if configure != nil {
 		configure(&cfg)
 	}
 	e, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if cfg.Transport == nil {
+		dialPatiently(e)
 	}
 	h.edge = e
 	h.server = httptest.NewServer(e)
@@ -604,55 +608,60 @@ func TestTheSnapshotIsDroppedAtItsNotAfter(t *testing.T) {
 // TestThePollNeverHoldsUpTheProxy: with the snapshot route hung, the edge's
 // Run polling it, authorizes pass through at once with Python's answer.
 func TestThePollNeverHoldsUpTheProxy(t *testing.T) {
-	h := newSnapshotEdge(t, true, nil)
-	h.serveGolden(t, h.clock.now().Unix()+60)
-	h.poll(t)
-	if h.edge.poller.snapshot() == nil {
-		t.Fatal("no snapshot installed")
-	}
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-	h.python.onSnapshot(func(w http.ResponseWriter, r *http.Request) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newPipeSnapshotEdge(t, true, nil)
+		h.serveGolden(t, h.clock.now().Unix()+60)
+		h.poll(t)
+		if h.edge.poller.snapshot() == nil {
+			t.Fatal("no snapshot installed")
+		}
+		release := make(chan struct{})
+		defer close(release)
+		h.python.onSnapshot(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		})
+		h.python.onAuthorize(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusPaymentRequired)
+			_, _ = io.WriteString(w, `{"error":{"code":402,"message":"Insufficient credits","type":"insufficient_credits"}}`)
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		stopped := make(chan struct{})
+		go func() {
+			h.edge.Run(ctx)
+			close(stopped)
+		}()
+		defer func() {
+			cancel()
+			<-stopped
+		}()
+		synctest.Wait()
+		if h.python.polls.Load() != 2 {
+			t.Fatalf("Run did not poll: %d", h.python.polls.Load())
+		}
+		started := time.Now()
+		for i := 0; i < 20; i++ {
+			resp := h.post(t, `{"model":"deepseek/deepseek-v4-flash","estimated_input_tokens":10}`, nil)
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusPaymentRequired {
+				t.Fatalf("Python's answer did not pass: %d", resp.StatusCode)
+			}
+		}
+		if elapsed := time.Since(started); elapsed != 0 {
+			t.Fatalf("authorizes waited on the hung poll: %v", elapsed)
+		}
+		// At once, not when the hung poll gives up.
+		cancel()
+		synctest.Wait()
 		select {
-		case <-r.Context().Done():
-		case <-release:
+		case <-stopped:
+		default:
+			t.Fatal("Run did not stop with its context")
 		}
 	})
-	h.python.onAuthorize(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusPaymentRequired)
-		_, _ = io.WriteString(w, `{"error":{"code":402,"message":"Insufficient credits","type":"insufficient_credits"}}`)
-	})
-	ctx, cancel := context.WithCancel(context.Background())
-	stopped := make(chan struct{})
-	go func() {
-		h.edge.Run(ctx)
-		close(stopped)
-	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for h.python.polls.Load() < 2 {
-		if time.Now().After(deadline) {
-			t.Fatal("Run did not poll")
-		}
-		time.Sleep(time.Millisecond)
-	}
-	started := time.Now()
-	for i := 0; i < 20; i++ {
-		resp := h.post(t, `{"model":"deepseek/deepseek-v4-flash","estimated_input_tokens":10}`, nil)
-		_, _ = io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusPaymentRequired {
-			t.Fatalf("Python's answer did not pass: %d", resp.StatusCode)
-		}
-	}
-	if elapsed := time.Since(started); elapsed > 3*time.Second {
-		t.Fatalf("authorizes waited on the hung poll: %v", elapsed)
-	}
-	cancel()
-	select {
-	case <-stopped:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Run did not stop with its context")
-	}
 }
 
 // post sends an authorize through the edge with the internal token.

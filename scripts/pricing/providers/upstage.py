@@ -21,7 +21,12 @@ MANIFEST_PATH = (
     Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/upstage.json"
 )
 MANIFEST_STALE_FALLBACK = True
+_PINNED_SOLAR = {
+    "solar-pro4-260806": "upstage/solar-pro4",
+    "solar-mini-4-5-261203": "upstage/solar-mini-4-5",
+}
 EXPLICIT_MODEL_MAP = {
+    **{native: f"upstage/{native}" for native in _PINNED_SOLAR},
     **{mid.removeprefix("upstage/"): mid for mid in SOLAR_DECISIONS},
     "solar-mini-4-5": "upstage/solar-mini-4-5",
     "solar-pro2": "upstage/solar-pro2",
@@ -204,6 +209,11 @@ def _load_prices() -> dict[str, ModelPrice]:
     prices, _PRICING_VALID_UNTIL = _parse_pricing_document(
         fetch_html(PRICING_URL), now=datetime.now(UTC)
     )
+    # Only the two standard snapshots share the live family rate and expiry.
+    # Contributor endpoints have different pricing and data handling.
+    for native, family in _PINNED_SOLAR.items():
+        if family in prices:
+            prices[EXPLICIT_MODEL_MAP[native]] = prices[family]
     return prices
 
 

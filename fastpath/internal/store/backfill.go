@@ -908,7 +908,7 @@ func openEnvelope(open OpenEnvelopeFunc, sealed, wantWS string) (verifiedEnvelop
 
 func (s *Store) readOpenReservationPage(ctx context.Context, stmt spanner.Statement, snapshotTS, maxCheckedAt time.Time,
 	open OpenEnvelopeFunc, txnTimeout time.Duration) (openReservationPage, error) {
-	pageCtx, cancel := context.WithTimeout(ctx, txnTimeout)
+	pageCtx, cancel := withTimeout(ctx, txnTimeout)
 	defer cancel()
 	ro := s.client.ReadOnlyTransaction()
 	if !snapshotTS.IsZero() {
@@ -1534,7 +1534,7 @@ func resolveCandidate(ctx context.Context, r backfillReader, walked walkedAuth, 
 
 func (s *Store) checkBackfillCandidate(ctx context.Context, walked walkedAuth, walkedRes openReservation,
 	walkedEnv verifiedEnvelope, open OpenEnvelopeFunc, txnTimeout time.Duration) (backfillResolution, error) {
-	txCtx, cancel := context.WithTimeout(ctx, txnTimeout)
+	txCtx, cancel := withTimeout(ctx, txnTimeout)
 	defer cancel()
 	ro := s.client.ReadOnlyTransaction()
 	defer ro.Close()
@@ -1547,7 +1547,7 @@ func (s *Store) checkBackfillCandidate(ctx context.Context, walked walkedAuth, w
 
 func (s *Store) applyBackfillCandidate(ctx context.Context, walked walkedAuth, walkedRes openReservation,
 	walkedEnv verifiedEnvelope, open OpenEnvelopeFunc, txnTimeout time.Duration) (backfillResolution, bool, error) {
-	txCtx, cancel := context.WithTimeout(ctx, txnTimeout)
+	txCtx, cancel := withTimeout(ctx, txnTimeout)
 	defer cancel()
 	var got backfillResolution
 	var cleared bool

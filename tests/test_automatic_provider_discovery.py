@@ -30,8 +30,20 @@ def test_canary_backed_catalogs_are_fail_closed_authorities() -> None:
     assert "grok" in _AUTHORITATIVE_PROVIDER_MANIFEST_SLUGS
 
 
-def test_openai_snapshots_need_liveness_and_pricing_and_keep_exact_id(tmp_path, monkeypatch) -> None:
-    native = "gpt-5.5-2026-04-23"
+@pytest.mark.parametrize(("native", "family", "context", "output", "reasoning"), [
+    ("gpt-5.5-2026-04-23", "gpt-5.5", 1_050_000, 128_000, True),
+    ("gpt-5.4-nano-2026-03-17", "gpt-5.4-nano", 400_000, 128_000, True),
+    ("gpt-5.1-2025-11-13", "gpt-5.1", 400_000, 128_000, True),
+    ("gpt-4.1-2025-04-14", "gpt-4.1", 1_047_576, 32_768, False),
+    ("gpt-4.1-mini-2025-04-14", "gpt-4.1-mini", 1_047_576, 32_768, False),
+    ("gpt-4o-2024-08-06", "gpt-4o", 128_000, 16_384, False),
+    ("gpt-4o-2024-11-20", "gpt-4o", 128_000, 16_384, False),
+    ("gpt-4o-mini-2024-07-18", "gpt-4o-mini", 128_000, 16_384, False),
+])
+def test_openai_snapshots_need_liveness_and_pricing_and_keep_exact_id(
+    tmp_path, monkeypatch, native, family, context, output, reasoning,
+) -> None:
+    monkeypatch.setenv("TR_LIFECYCLE_CLOCK_OVERRIDE", "2026-12-16T00:00:00Z")
     public = f"openai/{native}"
     rate = ModelPrice(tiers=[
         PriceTier(272_000, 5_000_000, 30_000_000, 500_000),
@@ -43,7 +55,7 @@ def test_openai_snapshots_need_liveness_and_pricing_and_keep_exact_id(tmp_path, 
     monkeypatch.setattr(openai, "_DISCOVERED_MANIFEST_ROWS", {})
     monkeypatch.setattr(openai, "fetch_provider", lambda **kwargs: ProviderPricingResult(
         slug="openai", source="deterministic", fetched_url=openai.URL,
-        prices={"openai/gpt-5.5": rate, "openai/gpt-5.4": rate},
+        prices={f"openai/{family}": rate, "openai/gpt-5.4": rate},
     ))
     monkeypatch.setattr(openai, "fetch_json", lambda *args, **kwargs: {"data": [
         {"id": native}, {"id": "gpt-5.5-2026-04-24"}, {"id": "gpt-5.2-2025-12-11"},
@@ -57,6 +69,15 @@ def test_openai_snapshots_need_liveness_and_pricing_and_keep_exact_id(tmp_path, 
     assert "openai/gpt-5.4-2026-03-05" not in result.prices
     assert [p["model"] for p in probes] == [native]
     assert probes[0]["require_model_match"] and probes[0]["require_usage"]
+    assert probes[0]["extra_body"]["store"] is False
+    assert ("reasoning_effort" in probes[0]["extra_body"]) is reasoning
+    row = openai._DISCOVERED_MANIFEST_ROWS[public]
+    assert (row["context_length"], row["max_output_tokens"]) == (context, output)
+    assert ("reasoning-effort" in row["supported_features"]) is reasoning
+    if family != "gpt-5.5":
+        cutoff = "2027-01-14" if family.startswith("gpt-4") else "2027-04-01"
+        monkeypatch.setenv("TR_LIFECYCLE_CLOCK_OVERRIDE", f"{cutoff}T00:00:00Z")
+        assert not openai._is_stable_chat_model({"id": native})
 
 
 def test_openai_discovers_only_live_priced_stable_chat_models(

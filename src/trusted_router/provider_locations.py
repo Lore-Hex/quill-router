@@ -345,6 +345,17 @@ PROVIDER_INFERENCE_LOCATIONS = {
             ("Privacy policy (not a GPU-location declaration)", "https://docs.siliconflow.com/en/legals/privacy-policy"),
         ),
     ),
+    "hetzner": InferenceLocations(
+        locations=("European Union (countries unspecified)",),
+        scope="Hetzner says Inference API requests run exclusively on its own EU servers.",
+        routing="The provider does not identify the serving country for a request.",
+        provider_pinning="No country selection is exposed by the shared inference endpoint.",
+        trustedrouter_pinning=_NO_TR_PIN,
+        declaration="EU processing, provider-declared; exact country unspecified.",
+        evidence="Provider documentation, not a per-request location receipt",
+        reviewed_on="2026-12-16",
+        sources=(("Hetzner Inference API data protection", "https://docs.hetzner.com/ai/inference-api/data-protection/"),),
+    ),
     "scaleway": InferenceLocations(
         locations=("France (Paris)",),
         scope="Scaleway's FAQ places its current Serverless inference fleet in Paris. Dedicated deployments are a separate product.",

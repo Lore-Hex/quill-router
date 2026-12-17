@@ -118,6 +118,12 @@ def _known_provider_model_payload(url: str, _env_names: tuple[str, ...]) -> dict
     if url == "https://api.perceptron.inc/v1/models":
         assert _env_names == ("PERCEPTRON_INC_API_KEY",)
         return {"data": [{"id": "perceptron-mk1.5"}]}
+    if url == "https://inference.hetzner.com/v1/models":
+        assert _env_names == ("HETZNER_API_KEY",)
+        return {"data": [{"id": "Qwen/Qwen4-35B-A3B"}]}
+    if url == "https://api.lithosai.cloud/v1/models":
+        assert _env_names == ("LITHOS_API_KEY",)
+        return {"data": [{"id": "zai-org/GLM-5.3"}]}
     if url == "https://api.doubleword.ai/v1/models?include=pricing":
         assert _env_names == ("DOUBLEWORD_API_KEY",)
         return {"data": [{"id": "moonshotai/Kimi-K3.1-Pro"}, {"id": "batch/only", "tariffs": [
@@ -160,6 +166,9 @@ def _known_provider_model_payload(url: str, _env_names: tuple[str, ...]) -> dict
     if url == "https://inference.negbeta.com/v1/models":
         assert _env_names == ("NEGBETA_API_KEY",)
         return {"data": [{"id": "qwen/qwen3.8-27b"}, {"id": "deepseek/deepseek-v4.1-flash-1017"}]}
+    if url == check_price_coverage.onton.URL:
+        assert _env_names == ("ONTON_API_KEY",)
+        return {"data": [{"id": "onton/ontology"}]}
     if "inference.coralbricks.ai" in url:
         return {"data": [{"id": "deepseek-v4.1-flash-fast"}]}
     if "api.inference.boundless.network" in url or "zro.moonmath.ai" in url:
@@ -1141,6 +1150,7 @@ def test_model_discovery_reports_match_when_docs_models_are_published(
     assert any(item.startswith("siliconflow: model discovery matched catalog") for item in info)
     assert any(item.startswith("minimax: model discovery matched catalog") for item in info)
     assert any(item.startswith("negbeta: model discovery matched catalog") for item in info)
+    assert any(item.startswith("onton: model discovery matched catalog") for item in info)
     assert any(item.startswith("perceptron-inc: model discovery matched catalog") for item in info)
     assert any(item.startswith("lyber: model discovery matched catalog") for item in info)
     assert any(item.startswith("doubleword: model discovery matched catalog (1 ") for item in info)
