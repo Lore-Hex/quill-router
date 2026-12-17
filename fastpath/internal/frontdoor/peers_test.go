@@ -752,6 +752,7 @@ func TestTheRowGetsTheStatesInTheOrderWanted(t *testing.T) {
 	endsWithinAMinute(t)
 	ctx := context.Background()
 	f := newPeers(t)
+	f.door.cfg.OwnerWait = time.Minute
 	f.withdrawn(t)
 	f.owners.unreachable["node-b"], f.owners.unreachable["node-c"] = false, false
 	f.door.probe(ctx)
@@ -761,6 +762,7 @@ func TestTheRowGetsTheStatesInTheOrderWanted(t *testing.T) {
 	}
 
 	f = newPeers(t)
+	f.door.cfg.OwnerWait = time.Minute
 	f.withdrawn(t)
 	f.node.gated()
 	nodeGate := f.node.gate
@@ -853,6 +855,11 @@ func TestRunEndsWithItsWrites(t *testing.T) {
 		if time.Since(began) != 0 {
 			t.Fatalf("write began after %v, want 0", time.Since(began))
 		}
+		select {
+		case <-f.node.canceled:
+			t.Fatal("write context ended before the cancel")
+		default:
+		}
 		began = time.Now()
 		cancel()
 		synctest.Wait()
@@ -940,6 +947,11 @@ func TestRunEndsWithItsWrites(t *testing.T) {
 		}
 		if time.Since(began) != 0 {
 			t.Fatalf("revocation began after %v, want 0", time.Since(began))
+		}
+		select {
+		case <-g.store.canceled:
+			t.Fatal("revocation context ended before the cancel")
+		default:
 		}
 		began = time.Now()
 		cancel2()

@@ -120,13 +120,13 @@ func TestAnOwnerCallASlowPublishCutsIsNoEvidence(t *testing.T) {
 			}
 		}
 
-		// 300 ms of the hops' 1050 leaves the owner its full 500 ms: its
-		// failure is evidence, and the peer that reaches it, with a little less
-		// than its own 250 ms left, is evidence against this front door.
+		// 310 ms of the hops' 1050 leaves the owner its full 500 ms: its
+		// failure is evidence, and the peer that reaches it, with 240 ms left
+		// of its own 250, is evidence against this front door.
 		f := production(t)
 		f.owners.holding["node-b"] = true
 		f.peers.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
-		f.records.slow = 300 * time.Millisecond
+		f.records.slow = 310 * time.Millisecond
 		began := time.Now()
 		if got := f.door.Settle(ctx, settle(sealed)); got != (TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
 			t.Fatalf("a settle whose owner had its full wait, through a peer: %+v", got)
@@ -274,6 +274,9 @@ func TestATerminalAnsweredFailedSaysWhy(t *testing.T) {
 		if got := f.door.TakeTally(); got.Published != 1 || got.PublishedLate != 1 ||
 			got.PublishMax != 300*time.Millisecond || got.Failed != (Failures{}) {
 			t.Fatalf("the tally after a slow publish: %+v", got)
+		}
+		if got := f.door.TakeTally(); got != (Tally{}) {
+			t.Fatalf("the tally after that one: %+v", got)
 		}
 	})
 }

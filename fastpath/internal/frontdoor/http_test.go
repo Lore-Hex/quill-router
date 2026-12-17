@@ -104,7 +104,7 @@ func TestANodeServesItsGatewaysOverTheNetwork(t *testing.T) {
 		ctx := context.Background()
 		mesh := &meshTransport{handlers: map[string]http.Handler{}}
 		client := &http.Client{Transport: mesh}
-		n := newMeshNode(t, mesh, "node-a", true, client, nil)
+		n := newMeshNode(t, mesh, "node-a:8080", true, client, nil)
 		gw := Gateway{Client: client, Base: n.url}
 		admit := func(stream bool) Authorized {
 			t.Helper()
@@ -154,6 +154,7 @@ func TestANodeServesItsGatewaysOverTheNetwork(t *testing.T) {
 // declaration of the heartbeat at stream open and a stream's ceiling too.
 func TestAGatewaysAuthorizeCrossesTheNetworkWhole(t *testing.T) {
 	f := newDoor(t, 1)
+	f.door.cfg.OwnerWait = time.Minute
 	_, sealed := envelope(t)
 	f.owners.admitted[0] = OwnerAdmitted{Status: Admitted, Envelope: sealed, EndOfLife: start.Add(time.Hour)}
 	srv := httptest.NewServer(Handler(f.door, nil))
@@ -544,7 +545,7 @@ func TestAPeerRelaysOverTheNetwork(t *testing.T) {
 		ctx := context.Background()
 		mesh := &meshTransport{handlers: map[string]http.Handler{}}
 		client := &http.Client{Transport: mesh}
-		b := newMeshNode(t, mesh, "node-b", true, client, nil)
+		b := newMeshNode(t, mesh, "node-b:8080", true, client, nil)
 		gw := Gateway{Client: client, Base: b.url}
 		req := AuthorizeOf{Workspace: "ws-1", Request: "r", Estimate: 40, Boot: []byte("boot")}
 		got, err := gw.Authorize(ctx, req)
@@ -560,9 +561,9 @@ func TestAPeerRelaysOverTheNetwork(t *testing.T) {
 		if got.Status != Admitted {
 			t.Fatalf("the authorize at b: %+v", got)
 		}
-		c := newMeshNode(t, mesh, "node-c", false, client, nil)
+		c := newMeshNode(t, mesh, "node-c:8080", false, client, nil)
 		cutOff := &http.Client{Transport: &meshTransport{handlers: mesh.handlers, refuse: map[string]bool{b.addr: true}}}
-		x := newMeshNode(t, mesh, "node-x", false, cutOff, HTTPPeers{Client: client, Scheme: "http"})
+		x := newMeshNode(t, mesh, "node-x:8080", false, cutOff, HTTPPeers{Client: client, Scheme: "http"})
 		x.door.cfg.Members = fakeMembers{owners(x.addr, b.addr, c.addr)}
 		if won := x.door.Settle(ctx, settle(got.Envelope)); won != (TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
 			t.Fatalf("a settle relayed through c: %+v", won)
@@ -771,6 +772,7 @@ func TestAuthorizeOverHTTPIncludesLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := newDoor(t, 1)
+	f.door.cfg.OwnerWait = time.Minute
 	f.owners.admitted[0] = OwnerAdmitted{Status: Admitted, Envelope: sealed, EndOfLife: start.Add(time.Hour)}
 	srv := httptest.NewServer(Handler(f.door, nil))
 	t.Cleanup(srv.Close)
