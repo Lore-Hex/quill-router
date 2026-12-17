@@ -179,7 +179,7 @@
 }
 /* The narrowest phones: tighter tracking keeps "$0.01 to $0.75" on one line at the same size. */
 @container (max-width: 340px) {
-  .compare-table :is(.compare-row-rates, .compare-row-cached) .compare-val { letter-spacing: -0.06em; white-space: nowrap; }
+  .compare-table :is(.compare-row-rates, .compare-row-cached) .compare-val { letter-spacing: -0.06em; }
 }
 
 /* Table header cells: logo, name, best-for line, copyable id */
@@ -191,7 +191,6 @@
 .compare-item > span { padding-top: 4px; padding-top: max(0px, calc((30px - 1lh) / 2)); }
 .compare-item:hover span { text-decoration: underline; text-underline-offset: 4px; }
 .compare-meta { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; margin-top: 6px; }
-.compare-best { color: var(--tr-color-text-primary); font-size: 15px; font-weight: 450; }
 /* The copy button sits on the id's first line, so two ids that wrap differently keep their buttons level. */
 .compare-id { display: inline-flex; align-items: flex-start; gap: 2px; }
 .compare-id .compare-copy { margin-top: calc((1lh - 36px) / 2); }

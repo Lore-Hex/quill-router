@@ -7877,7 +7877,9 @@ def _model_detail_view(
         "cached_prompt_price": (
             "Not applicable" if speech or transcription or model.id == FETCH_MODEL_ID else "selected route" if is_meta else _cached_prompt_price_range(endpoints)
         ),
-        "cached_prompt_microdollars": _cached_prompt_prices(endpoints),
+        "cached_prompt_microdollars": (
+            [] if speech or transcription or model.id == FETCH_MODEL_ID or is_meta else _cached_prompt_prices(endpoints)
+        ),
         "completion_price": "Included" if transcription or (speech and not speech.token_billed) or model.id == FETCH_MODEL_ID else _price(
             model.completion_price_microdollars_per_million_tokens,
             include_zero=(model.provider, model.id) in INPUT_ONLY_PROVIDER_MODELS,
@@ -8744,10 +8746,9 @@ def _compare_cents(microdollars: int) -> str:
 
 def _compare_cached_price(view: Mapping[str, object]) -> str:
     """Cached input for the compare table: the route range in cents. Exact rates stay on the model page."""
-    text = str(view.get("cached_prompt_price") or "")
     prices = cast(list[int], view.get("cached_prompt_microdollars") or [])
-    if not text.startswith("$") or not prices:
-        return text
+    if not prices:
+        return str(view.get("cached_prompt_price") or "")
     short_low, short_high = _compare_cents(min(prices)), _compare_cents(max(prices))
     return short_low if short_low == short_high else f"{short_low} to {short_high}"
 
