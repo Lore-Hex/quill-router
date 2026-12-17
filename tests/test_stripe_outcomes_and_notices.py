@@ -2555,6 +2555,22 @@ def test_stripe_webhook_events_script_dry_run_apply_and_errors() -> None:
     assert dup.updates == []
 
 
+def test_stripe_webhook_events_script_ignores_disabled_endpoints() -> None:
+    url = "https://api.trustedrouter.com/v1/internal/stripe/webhook"
+    retired = SimpleNamespace(id="we_retired", url=url, status="disabled", enabled_events=["checkout.session.completed"])
+    live = SimpleNamespace(id="we_live", url=url, status="enabled", enabled_events=["checkout.session.completed"])
+    fake = _FakeStripeClient([retired, live])
+    assert stripe_webhook_events.main(["--apply"], client=fake, stdout=io.StringIO(), stderr=io.StringIO()) == 0
+    assert [endpoint_id for endpoint_id, _ in fake.updates] == ["we_live"]
+
+    # Two enabled endpoints stay ambiguous, and a disabled one is never updated.
+    second = SimpleNamespace(id="we_second", url=url, status="enabled", enabled_events=[])
+    for endpoints in ([live, second], [retired]):
+        refused = _FakeStripeClient(endpoints)
+        assert stripe_webhook_events.main(["--apply"], client=refused, stdout=io.StringIO(), stderr=io.StringIO()) == 1
+        assert refused.updates == []
+
+
 def test_topup_failure_email_not_resent_when_expiry_is_redelivered_after_cooldown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
