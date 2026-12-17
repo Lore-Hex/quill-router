@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -762,7 +763,10 @@ type fault func(ctx context.Context, method string, call int, invoke func() erro
 func faultStore(t *testing.T, f fault) (*Store, *spanner.Client) {
 	t.Helper()
 	s, c := openFaultStore(t, f)
-	t.Cleanup(c.Close)
+	t.Cleanup(func() {
+		neverSent.end() // a closed client can send no Rollback
+		c.Close()
+	})
 	return s, c
 }
 
@@ -854,8 +858,9 @@ func (u *unsentCommits) add(cc *grpc.ClientConn, commit *spannerpb.CommitRequest
 	u.open[string(id)] = unsentCommit{cc, &spannerpb.RollbackRequest{Session: commit.GetSession(), TransactionId: id}}
 }
 
-// end rolls back each one's transaction. An error is no matter: the client can
-// have sent the commit again since, or have been closed.
+// end rolls back each one's transaction, so it must run before their client
+// closes. An error is no matter: the client can have sent the commit again
+// since.
 func (u *unsentCommits) end() {
 	u.mu.Lock()
 	open := u.open
@@ -865,6 +870,60 @@ func (u *unsentCommits) end() {
 		ctx, cancel := context.WithTimeout(context.Background(), guard)
 		_, _ = spannerpb.NewSpannerClient(c.cc).Rollback(ctx, c.req)
 		cancel()
+	}
+}
+
+// rollBackStore is a store of db's database through a client of its own, and
+// a function that rolls back the last transaction its reads began: for a test
+// that aborts a transaction from inside its callback. The client does not roll
+// back after an Aborted, so the transaction would stay open, as neverSent says
+// of a commit's.
+func rollBackStore(t *testing.T, db *spanner.Client) (*Store, func() error) {
+	t.Helper()
+	var mu sync.Mutex
+	var conn *grpc.ClientConn
+	var last *spannerpb.RollbackRequest
+	client, err := emulator.Client(context.Background(), path.Base(db.DatabaseName()),
+		option.WithGRPCDialOption(grpc.WithChainStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc,
+			cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+			st, err := streamer(ctx, desc, cc, method, opts...)
+			if err != nil {
+				return st, err
+			}
+			var session string
+			return &rpcStream{
+				ClientStream: st,
+				note: func(m any) {
+					if req, ok := m.(*spannerpb.ReadRequest); ok {
+						session = req.GetSession()
+					}
+				},
+				noteRecv: func(m any) {
+					rs, ok := m.(*spannerpb.PartialResultSet)
+					if id := rs.GetMetadata().GetTransaction().GetId(); ok && len(id) > 0 {
+						mu.Lock()
+						conn, last = cc, &spannerpb.RollbackRequest{Session: session, TransactionId: id}
+						mu.Unlock()
+					}
+				},
+			}, nil
+		})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	s, err := New(client, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		if last == nil {
+			return errors.New("no transaction to roll back")
+		}
+		_, err := spannerpb.NewSpannerClient(conn).Rollback(context.Background(), last)
+		return err
 	}
 }
 
@@ -2454,7 +2513,7 @@ func TestLeaseRefusalClassificationByRunCount(t *testing.T) {
 		guardRead atomic.Int32
 		readBack  atomic.Int32
 	}
-	countedStore := func(t *testing.T, onFirstCommit func(invoke func() error) error) (*Store, *retryCounts) {
+	countedStore := func(t *testing.T, onFirstCommit func(invoke func() error, rollBack func()) error) (*Store, *retryCounts) {
 		t.Helper()
 		counts := &retryCounts{}
 		prevBegun := leasedBegun
@@ -2467,7 +2526,10 @@ func TestLeaseRefusalClassificationByRunCount(t *testing.T) {
 				req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 				invoke := func() error { return invoker(ictx, method, req, reply, cc, opts...) }
 				if method == commitMethod && counts.commits.Add(1) == 1 {
-					return onFirstCommit(invoke)
+					return onFirstCommit(invoke, func() {
+						neverSent.add(cc, req.(*spannerpb.CommitRequest))
+						neverSent.end()
+					})
 				}
 				return invoke()
 			})),
@@ -2532,7 +2594,7 @@ func TestLeaseRefusalClassificationByRunCount(t *testing.T) {
 	// -> read-back finds our open row -> Landed (never AdmitFloor).
 	t.Run("run 1 lands then census raises floor before run 2", func(t *testing.T) {
 		a, r := leasedRows("")
-		s, counts := countedStore(t, func(invoke func() error) error {
+		s, counts := countedStore(t, func(invoke func() error, _ func()) error {
 			if err := invoke(); err != nil {
 				return err
 			}
@@ -2557,7 +2619,7 @@ func TestLeaseRefusalClassificationByRunCount(t *testing.T) {
 	// read-back sees settled row (!isOurs) -> Unknown (never LeaseRetired).
 	t.Run("run 1 lands, row settles and lease retires before run 2", func(t *testing.T) {
 		a, r := leasedRows("")
-		s, counts := countedStore(t, func(invoke func() error) error {
+		s, counts := countedStore(t, func(invoke func() error, _ func()) error {
 			if err := invoke(); err != nil {
 				return err
 			}
@@ -2582,7 +2644,8 @@ func TestLeaseRefusalClassificationByRunCount(t *testing.T) {
 	// hits errLeaseRetired -> Unknown -> read-back finds nothing -> Unknown.
 	t.Run("run 1 aborts without applying then lease retires before run 2", func(t *testing.T) {
 		a, r := leasedRows("")
-		s, counts := countedStore(t, func(_ func() error) error {
+		s, counts := countedStore(t, func(_ func() error, rollBack func()) error {
+			rollBack()
 			if _, err := shared.Apply(ctx, []*spanner.Mutation{spanner.Update("tr_lease",
 				[]string{"workspace_id", "lease_id", "retire_at"},
 				[]any{a.WorkspaceID, a.LeaseID, a.CreatedAt.Add(time.Minute)})}); err != nil {
@@ -2862,6 +2925,7 @@ func TestRetirementRacingLeasedInsert(t *testing.T) {
 		settleAuthRowOn(t, db, tmp)
 
 		a, r := leasedRowsFor(ref)
+		retiring, rollBack := rollBackStore(t, db)
 		var attempts atomic.Int32
 		runInsert := make(chan bool, 1)
 		insertDone := make(chan InsertOutcome, 1)
@@ -2875,25 +2939,24 @@ func TestRetirementRacingLeasedInsert(t *testing.T) {
 			out, _ := iso.InsertLeasedAuthorization(ctx, a, r)
 			insertDone <- out
 		}()
-		iso.retireChecked = func() error {
+		retiring.retireChecked = func() error {
 			if attempts.Load() == 1 {
+				if err := rollBack(); err != nil {
+					return err
+				}
 				return status.Error(codes.Aborted, "simulated conflict")
 			}
 			return nil
 		}
 		var insertOut InsertOutcome
-		iso.retireAttempt = func() error {
+		retiring.retireAttempt = func() error {
 			if attempts.Add(1) == 2 {
 				runInsert <- true
 				insertOut = <-insertDone
 			}
 			return nil
 		}
-		t.Cleanup(func() {
-			iso.retireAttempt = nil
-			iso.retireChecked = nil
-		})
-		res, err := iso.RetireLease(ctx, ref)
+		res, err := retiring.RetireLease(ctx, ref)
 		close(runInsert)
 		wg.Wait()
 		if err != nil {
