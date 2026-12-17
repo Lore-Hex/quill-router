@@ -725,10 +725,11 @@ def test_pool_providers_page_states_the_fee_and_the_rate_card(
     text = _collapsed_text(main)
     assert f"You keep {share} of what the buyer pays." in text
     assert f"Pool's fee of {fee} comes out of your side." in text
+    assert "the work can go to you. The cheapest offers are filled first." in text
     # Two auctions per grade, each with its own price, and what an Instant order pays.
     assert (
-        "Each grade has two auctions, confidential and open, and each minute has one price in "
-        "each. Every provider that gets work in a minute's auction is paid that auction's price."
+        "Each grade has two auctions, confidential and open. When a minute's auction matches "
+        "work, it has one price, and every provider that gets work in it is paid that price."
     ) in text
     assert "Pool has two auctions for each grade." in text
     assert (
@@ -745,10 +746,11 @@ def test_pool_providers_page_states_the_fee_and_the_rate_card(
         "A Pool Instant order is matched at once against the offers that have free capacity, "
         "cheapest first, and pays its own max price for the work you take, which is at or "
         "above the price you set. That price is at least 10% above the cheapest offer, and at "
-        "least 10% above the highest max price among the other buyers' orders waiting in the "
-        "grade for the minute auction, as the match reads them (other Instant orders are not "
-        "counted, an order funded after that read is not counted, and neither is one past its "
-        "deadline by then, even if a minute auction already under way can still match it)."
+        "least 10% above the highest max price among the other buyers' orders waiting for the "
+        "same minute auction, as the match reads them (other Instant orders are not counted, an "
+        "order funded after that read is not counted, and neither is one past its deadline by "
+        "then, even if a minute auction already under way can still match it). In the rare case "
+        "that a minute auction fills an Instant order first, you are paid that auction's price."
     ) in text
     assert (
         "The index is updated once a day from real usage on TrustedRouter at ordinary (spot) "
