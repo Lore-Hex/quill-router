@@ -41,7 +41,8 @@ from trusted_router.storage_gcp_channel_failover import (
 )
 
 LOGGER = "trusted_router.storage_gcp_channel_failover"
-PRIVATE_TEXT = "ya29.private-token from https://spanner.private:443"
+PRIVATE = "q7zxjwk"  # no other thread of the process prints this
+PRIVATE_TEXT = f"ya29.{PRIVATE}-token from https://{PRIVATE}.example:443"
 EXECUTE_SQL = "/google.spanner.v1.Spanner/ExecuteSql"
 STREAMING_SQL = "/google.spanner.v1.Spanner/ExecuteStreamingSql"
 PROBE = ChannelProbe(method="/probe", request=b"probe")
@@ -235,56 +236,35 @@ def rig() -> Iterator[_Rig]:
 
 @pytest.fixture(autouse=True)
 def _emitted(caplog: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keeps each record with its thread and what it printed then.
-
-    A thread's name and ident may be another's, and a record's arguments may
-    change once it is printed. One that cannot be printed is kept too.
-    """
-    handler = caplog.handler
-    emitted: list[tuple[threading.Thread, logging.LogRecord, str]] = []
-    print_ = handler.format
+    """Keeps each record with its thread: a thread's name and ident may be another's."""
+    emitted: list[tuple[threading.Thread, logging.LogRecord]] = []
+    print_ = caplog.handler.format
 
     def note(record: logging.LogRecord) -> str:
-        printed = "(cannot be printed)"
-        try:
-            printed = print_(record)
-            return printed
-        finally:
-            emitted.append((threading.current_thread(), record, printed))
+        emitted.append((threading.current_thread(), record))
+        return print_(record)
 
-    monkeypatch.setitem(vars(handler), "format", note)
-    monkeypatch.setitem(vars(handler), "emitted", emitted)
+    monkeypatch.setitem(vars(caplog.handler), "format", note)
+    monkeypatch.setitem(vars(caplog.handler), "emitted", emitted)
 
 
-def _logged(caplog: Any, rounds: _Rounds | None = None) -> list[tuple[logging.LogRecord, str]]:
+def _logged(caplog: Any, rounds: _Rounds | None = None) -> list[logging.LogRecord]:
     """What this thread has logged in this phase, and the probe ``rounds`` on theirs."""
     ours = [threading.current_thread(), *(rounds.threads if rounds else ())]
     kept = {id(record) for record in caplog.records}
     return [
-        (record, printed)
-        for thread, record, printed in caplog.handler.emitted
+        record
+        for thread, record in caplog.handler.emitted
         if thread in ours and id(record) in kept
     ]
 
 
 def _records(caplog: Any, rounds: _Rounds | None = None) -> list[logging.LogRecord]:
-    return [record for record, _ in _logged(caplog, rounds) if record.name == LOGGER]
+    return [record for record in _logged(caplog, rounds) if record.name == LOGGER]
 
 
 def _messages(caplog: Any, rounds: _Rounds | None = None) -> list[str]:
     return [record.getMessage() for record in _records(caplog, rounds)]
-
-
-def _text(caplog: Any) -> str:
-    """All that this thread printed through any logger, an exception's text with it."""
-    return "\n".join(printed for _, printed in _logged(caplog))
-
-
-def _assert_nothing_private(caplog: Any) -> None:
-    """Neither in what this thread printed, nor in what a thread that the code started did."""
-    assert "private" not in _text(caplog)
-    assert "private-token" not in caplog.text
-    assert "spanner.private" not in caplog.text
 
 
 def _fail(
@@ -335,7 +315,7 @@ def test_fails_over_after_deadlines_in_a_row_when_only_the_standby_answers(
         "spanner channel failover client=primary reason=deadline_streak stalled_ms=1000 "
         "waiting=0 deadline_streak=3 probe_ms=200 failovers=1"
     ]
-    ((record, _),) = _logged(caplog)
+    (record,) = _logged(caplog)
     assert record.levelno == logging.WARNING
     # A new standby is built, and the old channel is closed after the grace period.
     assert len(rig.channels) == 3
@@ -390,7 +370,7 @@ def test_spanner_wide_silence_never_moves_traffic(rig: _Rig, caplog: Any) -> Non
         "spanner channel probe kept client=primary reason=deadline_streak standby=silent "
         "active=silent stalled_ms=1000 probe_ms=0"
     ]
-    assert _logged(caplog)[0][0].levelno == logging.INFO
+    assert _logged(caplog)[0].levelno == logging.INFO
 
 
 def test_a_connection_that_answers_the_probe_keeps_its_traffic(rig: _Rig, caplog: Any) -> None:
@@ -751,7 +731,7 @@ def test_lines_carry_fixed_words_and_numbers_only(rig: _Rig, caplog: Any) -> Non
     ours = _records(caplog)
     assert len(ours) == 1
     assert all(record.exc_info is None and record.stack_info is None for record in ours)
-    _assert_nothing_private(caplog)
+    assert PRIVATE not in caplog.text
     assert all(isinstance(arg, str | int) for record in ours for arg in record.args or ())
 
 
@@ -859,7 +839,7 @@ def test_a_failed_replacement_is_built_by_the_next_round(caplog: Any) -> None:
     assert _messages(caplog)[1] == (
         "spanner channel standby unavailable client=primary error_class=RuntimeError"
     )
-    _assert_nothing_private(caplog)
+    assert PRIVATE not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -912,7 +892,7 @@ def test_a_failed_bind_on_the_failover_client_is_retried_on_the_sdks(caplog: Any
     assert _messages(caplog) == [
         "spanner channel failover dropped client=primary error_class=RuntimeError"
     ]
-    _assert_nothing_private(caplog)
+    assert PRIVATE not in caplog.text
 
 
 def test_a_failed_bind_without_failover_is_the_callers() -> None:
