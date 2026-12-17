@@ -17,6 +17,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwstate"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
@@ -193,7 +194,7 @@ func TestAMarkIsHeldToTheFactsGoDecidedOn(t *testing.T) {
 		{"the facts after the decision, marked before", -100 * time.Millisecond, []change{{-s, marked}}, lagFactsAged},
 		{"the facts to come, after Python's answer", -time.Minute, []change{{-s, marked}}, lagFactsAged},
 	} {
-		synctest.Test(t, func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
 			decided := time.Now()
 			credit := &creditHistory{changes: []creditChange{{decided.Add(-24 * time.Hour), short}}}
 			for _, c := range x.changes {
@@ -267,7 +268,7 @@ func TestAMarkIsHeldToTheDatabasesClock(t *testing.T) {
 		{"fast, the facts past it", -s, factsAge + 1, s, lagFactsAged},
 	} {
 		t.Run(x.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
 				decided := time.Now()
 				credit := &creditHistory{changes: []creditChange{{decided.Add(-time.Hour), lagShort},
 					{decided.Add(-x.mark), lagMarked}}}
@@ -344,7 +345,7 @@ func TestAMarkWithNoReReadPages(t *testing.T) {
 		{"the stop, as its strong read runs", 1500 * time.Millisecond, unmarked, false, time.Second,
 			1500 * time.Millisecond, lagLimiter},
 	} {
-		synctest.Test(t, func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
 			sh, alerts, _ := fundingShadow(t, lateCredit{x.takes, x.reread}, 5)
 			b, e := newBurst(t, sh), &Edge{full: sh}
 			if x.dry {
@@ -395,7 +396,7 @@ func TestAMarkedBurstOfALagIsSettledNotPaged(t *testing.T) {
 		{"280 in 14 seconds, marked before", 280, 50 * time.Millisecond, -time.Millisecond, false},
 		{"2800 in 14 seconds", 2800, 5 * time.Millisecond, 100 * time.Millisecond, true},
 	} {
-		synctest.Test(t, func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
 			time.Sleep(time.Hour)
 			began := time.Now()
 			mark := began.Add(x.mark)
@@ -474,7 +475,7 @@ func TestMarkedRefusalsShareAReRead(t *testing.T) {
 			[]time.Duration{3*s - factsAge}},
 	} {
 		for _, slow := range []time.Duration{0, s, -s} {
-			synctest.Test(t, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
 				time.Sleep(time.Hour)
 				zero := time.Now().Add(-20 * s)
 				credit := &creditHistory{changes: []creditChange{{zero.Add(-time.Minute), lagMarked},
@@ -514,7 +515,7 @@ func TestNoMarkThatStoodIsALag(t *testing.T) {
 	const ws = "ws-made-up-lag"
 	lags, stood, missed := 0, 0, 0
 	for seed := range uint64(300) {
-		synctest.Test(t, func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
 			random := rand.New(rand.NewPCG(seed, 1))
 			upTo := func(d time.Duration) time.Duration { return time.Duration(random.Int64N(int64(d) + 1)) }
 			time.Sleep(time.Hour)
@@ -577,7 +578,7 @@ func TestNoMarkThatStoodIsALag(t *testing.T) {
 // them: a strong read, a marked re-read and a covered one, over and over.
 func TestAWorkspacesThreeReadsTakeTurns(t *testing.T) {
 	const ws, hold = "ws-made-up-burst", 1000
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		credit := &timedCredit{standing: map[string]store.CreditStanding{ws: {Headroom: []int64{hold, 0}}},
 			standingAt: map[string]store.CreditStanding{ws: {Headroom: []int64{7, 0}}}}
 		sh, _, _ := fundingShadow(t, credit, 5)
@@ -679,40 +680,42 @@ func TestTheFollowedMarkIsHeldToTheCachesRead(t *testing.T) {
 	const s = time.Second
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	for _, x := range []struct {
-		old      time.Duration
-		snapshot time.Time
-		class    string
-	}{
-		{0, c.at().Add(s), burstLag},
-		{4 * s, c.at().Add(-3 * s), burstLag},
-		{4 * s, c.at().Add(-5 * s), burstLag},
-		{factsAge, c.at().Add(-factsAge), burstLag},
-		{factsAge + 1, c.at(), ClassStale + ".workspace"},
-		{4 * s, time.Time{}, fundingCandidate},
-	} {
-		credit, taken := &fakeCredit{standing: lagMarked, standingAt: lagShort}, &alerts{}
-		h := newFullEdge(t, f, c, newLocalPython(), func(cfg *DecideShadowConfig) {
-			cfg.Cache, cfg.Credit, cfg.Alert = factsCache(t, c, x.old, x.snapshot), credit, taken.raise
-		})
-		h.answer(answerWith(402, errorBody(402, creditRefusal, "Insufficient credits")))
-		h.send(t, c)
-		strongs, rereads, page := 0, []time.Time(nil), []string(nil)
-		switch x.class {
-		case burstLag:
-			strongs, rereads = 1, []time.Time{x.snapshot}
-		case fundingCandidate:
-			strongs, page = 1, []string{" funding=marked lag=" + lagFactsAged}
+	bubble.Test(t, func(t *testing.T) {
+		for _, x := range []struct {
+			old      time.Duration
+			snapshot time.Time
+			class    string
+		}{
+			{0, c.at().Add(s), burstLag},
+			{4 * s, c.at().Add(-3 * s), burstLag},
+			{4 * s, c.at().Add(-5 * s), burstLag},
+			{factsAge, c.at().Add(-factsAge), burstLag},
+			{factsAge + 1, c.at(), ClassStale + ".workspace"},
+			{4 * s, time.Time{}, fundingCandidate},
+		} {
+			credit, taken := &fakeCredit{standing: lagMarked, standingAt: lagShort}, &alerts{}
+			h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) {
+				cfg.Cache, cfg.Credit, cfg.Alert = factsCache(t, c, x.old, x.snapshot), credit, taken.raise
+			})
+			h.answer(answerWith(402, errorBody(402, creditRefusal, "Insufficient credits")))
+			h.send(t, c)
+			strongs, rereads, page := 0, []time.Time(nil), []string(nil)
+			switch x.class {
+			case burstLag:
+				strongs, rereads = 1, []time.Time{x.snapshot}
+			case fundingCandidate:
+				strongs, page = 1, []string{" funding=marked lag=" + lagFactsAged}
+			}
+			got, reads, at := h.edge.DecideShadowCounts().Classes, credit.reads(), credit.readsAt()
+			if paged := taken.taken()[AlertWouldAdmit]; got[x.class] != 1 || len(got) != 1 ||
+				!slices.EqualFunc(paged, page, strings.HasSuffix) {
+				t.Errorf("facts %v old: classes %v alerts %q, want %s", x.old, got, taken.taken(), x.class)
+			}
+			if len(reads) != strongs+len(rereads) || !slices.EqualFunc(at, rereads, time.Time.Equal) {
+				t.Errorf("facts %v old: %d read(s), re-read at %v, want %v", x.old, len(reads), at, rereads)
+			}
 		}
-		got, reads, at := h.edge.DecideShadowCounts().Classes, credit.reads(), credit.readsAt()
-		if paged := taken.taken()[AlertWouldAdmit]; got[x.class] != 1 || len(got) != 1 ||
-			!slices.EqualFunc(paged, page, strings.HasSuffix) {
-			t.Errorf("facts %v old: classes %v alerts %q, want %s", x.old, got, taken.taken(), x.class)
-		}
-		if len(reads) != strongs+len(rereads) || !slices.EqualFunc(at, rereads, time.Time.Equal) {
-			t.Errorf("facts %v old: %d read(s), re-read at %v, want %v", x.old, len(reads), at, rereads)
-		}
-	}
+	})
 }
 
 // lateBody is a request body whose first read moves a clock on by takes: it
@@ -738,54 +741,56 @@ func TestASlowBodysFactsAreHeldToItsDecision(t *testing.T) {
 	const s = time.Second
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	for _, x := range []struct {
-		name       string
-		old, takes time.Duration
-		lag        string
-	}{
-		{"read before the request, decided as they reach the age", 14 * s, s, lagConfirmed},
-		{"read before the request, decided past it", 14 * s, s + 1, lagFactsAged},
-		{"read before the request, decided long past it", 14 * s, 3 * s, lagFactsAged},
-		{"read as the body came, decided as they reach the age", -s, 16 * s, lagConfirmed},
-		{"read as the body came, decided past it", -s, 16*s + 1, lagFactsAged},
-		{"read as the body came, decided long past it", -s, 20 * s, lagFactsAged},
-	} {
-		credit, taken, late := &fakeCredit{standing: lagMarked, standingAt: lagShort}, &alerts{}, &atomic.Int64{}
-		h := newFullEdge(t, f, c, newLocalPython(), func(cfg *DecideShadowConfig) {
-			cfg.Cache, cfg.Credit, cfg.Alert = factsCache(t, c, x.old, c.at().Add(-x.old)), credit, taken.raise
-		})
-		clock := func() time.Time { return c.at().Add(time.Duration(late.Load())) }
-		decided := make(chan struct{})
-		read := sync.OnceFunc(func() { close(decided) })
-		h.edge.cfg.Clock, h.edge.full.clock = clock, func() time.Time {
-			defer read()
-			return clock()
-		}
-		h.answer(func(w http.ResponseWriter) {
-			select {
-			case <-decided:
-			case <-time.After(time.Minute):
-				t.Errorf("%s: the shadow took no instant of its decision before Python's answer", x.name)
+	bubble.Test(t, func(t *testing.T) {
+		for _, x := range []struct {
+			name       string
+			old, takes time.Duration
+			lag        string
+		}{
+			{"read before the request, decided as they reach the age", 14 * s, s, lagConfirmed},
+			{"read before the request, decided past it", 14 * s, s + 1, lagFactsAged},
+			{"read before the request, decided long past it", 14 * s, 3 * s, lagFactsAged},
+			{"read as the body came, decided as they reach the age", -s, 16 * s, lagConfirmed},
+			{"read as the body came, decided past it", -s, 16*s + 1, lagFactsAged},
+			{"read as the body came, decided long past it", -s, 20 * s, lagFactsAged},
+		} {
+			credit, taken, late := &fakeCredit{standing: lagMarked, standingAt: lagShort}, &alerts{}, &atomic.Int64{}
+			h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) {
+				cfg.Cache, cfg.Credit, cfg.Alert = factsCache(t, c, x.old, c.at().Add(-x.old)), credit, taken.raise
+			})
+			clock := func() time.Time { return c.at().Add(time.Duration(late.Load())) }
+			decided := make(chan struct{})
+			read := sync.OnceFunc(func() { close(decided) })
+			h.edge.cfg.Clock, h.edge.full.clock = clock, func() time.Time {
+				defer read()
+				return clock()
 			}
-			late.Add(int64(time.Minute))
-			answerWith(402, errorBody(402, creditRefusal, "Insufficient credits"))(w)
-		})
-		req := httptest.NewRequest(http.MethodPost, c.Request.Path,
-			&lateBody{Reader: bytes.NewReader(c.body()), late: late, takes: x.takes})
-		req.Header, req.ContentLength = c.header(), int64(len(c.body()))
-		h.edge.ServeHTTP(httptest.NewRecorder(), req)
-		h.compared()
-		class, rereads, page := burstLag, []time.Time{c.at().Add(-x.old)}, []string(nil)
-		if x.lag != lagConfirmed {
-			class, rereads = fundingCandidate, nil
-			page = []string{"funding=marked lag=" + x.lag}
+			h.answer(func(w http.ResponseWriter) {
+				select {
+				case <-decided:
+				case <-time.After(time.Minute):
+					t.Errorf("%s: the shadow took no instant of its decision before Python's answer", x.name)
+				}
+				late.Add(int64(time.Minute))
+				answerWith(402, errorBody(402, creditRefusal, "Insufficient credits"))(w)
+			})
+			req := httptest.NewRequest(http.MethodPost, c.Request.Path,
+				&lateBody{Reader: bytes.NewReader(c.body()), late: late, takes: x.takes})
+			req.Header, req.ContentLength = c.header(), int64(len(c.body()))
+			h.edge.ServeHTTP(httptest.NewRecorder(), req)
+			h.compared()
+			class, rereads, page := burstLag, []time.Time{c.at().Add(-x.old)}, []string(nil)
+			if x.lag != lagConfirmed {
+				class, rereads = fundingCandidate, nil
+				page = []string{"funding=marked lag=" + x.lag}
+			}
+			got, paged := h.edge.DecideShadowCounts().Classes, taken.taken()[AlertWouldAdmit]
+			if got[class] != 1 || len(got) != 1 || !slices.EqualFunc(credit.readsAt(), rereads, time.Time.Equal) ||
+				!slices.EqualFunc(paged, page, strings.HasSuffix) {
+				t.Errorf("%s: classes %v alerts %q re-reads %v", x.name, got, paged, credit.readsAt())
+			}
 		}
-		got, paged := h.edge.DecideShadowCounts().Classes, taken.taken()[AlertWouldAdmit]
-		if got[class] != 1 || len(got) != 1 || !slices.EqualFunc(credit.readsAt(), rereads, time.Time.Equal) ||
-			!slices.EqualFunc(paged, page, strings.HasSuffix) {
-			t.Errorf("%s: classes %v alerts %q re-reads %v", x.name, got, paged, credit.readsAt())
-		}
-	}
+	})
 }
 
 // TestTheRaceWatchCountsALagsRead: a lag's rows were read, so it is one of

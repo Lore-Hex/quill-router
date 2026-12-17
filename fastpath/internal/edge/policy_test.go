@@ -20,6 +20,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
 )
 
@@ -551,7 +552,7 @@ func TestTheSnapshotPollerRefusesAPolicyManifest(t *testing.T) {
 // TestThePolicyPollTimesOut: a poll that Python does not answer ends at the
 // poll's timeout (5 s unless configured) as a failed poll, the copy kept.
 func TestThePolicyPollTimesOut(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		h := newPipePolicyEdge(t, func(c *Config) { c.Policy.Timeout = 100 * time.Millisecond })
 		h.serveIssued(t, goldenIssuedAt)
 		h.poll()
@@ -631,7 +632,7 @@ func TestThePolicyConfigIsChecked(t *testing.T) {
 // answers none, and Run returns at once; with one, Run polls it and stops
 // with its context.
 func TestTheEdgePolicyIsDark(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		h := newPipePolicyEdge(t, func(c *Config) { c.Policy = PolicyConfig{} })
 		h.serveIssued(t, goldenIssuedAt)
 		if h.edge.policy != nil {

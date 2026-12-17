@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwstate"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
@@ -145,38 +146,40 @@ func TestTheStrictGoldensUnderEachMode(t *testing.T) {
 // passed too, a refusal both made, which no strict count holds.
 func TestTheStrictGoldenThroughTheShadow(t *testing.T) {
 	f := authorizeGoldens(t)
-	py := newFakePython(t)
-	for _, v := range []struct {
-		name, class string
-		strict      map[string]int
-	}{
-		{"pass:key.budget_strict", ClassAgreeFull, map[string]int{ClassAgreeFull: 1}},
-		{"pass:key.budget_strict:no_row", ClassGoPassed + "." + PassKeyBudgetStrict, map[string]int{}},
-	} {
-		c := withStrictMode(authorizeCaseNamed(t, v.name), routingsnapshot.StrictKeysShadow)
-		h := newFullEdge(t, f, c, py, nil)
-		if s := c.Expect.Shadow; s != nil {
-			answered := c
-			answered.Expect = *s
-			id, _ := s.AuthorizationRow["authorization_id"].(string)
-			h.rows.by[id] = storedRows(t, answered)
-			h.answer(answerWith(http.StatusOK, []byte(s.Response)))
-		} else {
-			h.answer(answerWith(c.Expect.Python.Status, errorBody(c.Expect.Python.Status,
-				"key_limit_exceeded", "API key spend limit exceeded")))
+	bubble.Test(t, func(t *testing.T) {
+		py := newFakePython(t)
+		for _, v := range []struct {
+			name, class string
+			strict      map[string]int
+		}{
+			{"pass:key.budget_strict", ClassAgreeFull, map[string]int{ClassAgreeFull: 1}},
+			{"pass:key.budget_strict:no_row", ClassGoPassed + "." + PassKeyBudgetStrict, map[string]int{}},
+		} {
+			c := withStrictMode(authorizeCaseNamed(t, v.name), routingsnapshot.StrictKeysShadow)
+			h := newFullEdge(t, f, c, py, nil)
+			if s := c.Expect.Shadow; s != nil {
+				answered := c
+				answered.Expect = *s
+				id, _ := s.AuthorizationRow["authorization_id"].(string)
+				h.rows.by[id] = storedRows(t, answered)
+				h.answer(answerWith(http.StatusOK, []byte(s.Response)))
+			} else {
+				h.answer(answerWith(c.Expect.Python.Status, errorBody(c.Expect.Python.Status,
+					"key_limit_exceeded", "API key spend limit exceeded")))
+			}
+			h.send(t, c)
+			got := h.edge.DecideShadowCounts()
+			if got.Classes[v.class] != 1 || len(got.Classes) != 1 {
+				t.Errorf("%s: classes %v (fields %v), want %s", v.name, got.Classes, got.Fields, v.class)
+			}
+			if len(got.Strict) != len(v.strict) || got.Strict[ClassAgreeFull] != v.strict[ClassAgreeFull] {
+				t.Errorf("%s: strict %v, want %v", v.name, got.Strict, v.strict)
+			}
+			if v.class == ClassAgreeFull && got.Rows["python_not_leased"] != 1 {
+				t.Errorf("%s: rows %v", v.name, got.Rows)
+			}
 		}
-		h.send(t, c)
-		got := h.edge.DecideShadowCounts()
-		if got.Classes[v.class] != 1 || len(got.Classes) != 1 {
-			t.Errorf("%s: classes %v (fields %v), want %s", v.name, got.Classes, got.Fields, v.class)
-		}
-		if len(got.Strict) != len(v.strict) || got.Strict[ClassAgreeFull] != v.strict[ClassAgreeFull] {
-			t.Errorf("%s: strict %v, want %v", v.name, got.Strict, v.strict)
-		}
-		if v.class == ClassAgreeFull && got.Rows["python_not_leased"] != 1 {
-			t.Errorf("%s: rows %v", v.name, got.Rows)
-		}
-	}
+	})
 }
 
 // strictDecided is a limitless strict key's decision under mode, its row
