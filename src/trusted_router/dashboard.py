@@ -8925,11 +8925,11 @@ def _comparison_board(
     privacy_cells = []
     for summary in (comparison["left_privacy"], comparison["right_privacy"]):
         if str(summary).startswith("has Verified"):
-            privacy_cells.append(cell("", "E2EE and zero retention route", badge="Verified"))
+            privacy_cells.append(cell("", "Encrypted end to end, zero data retention", badge="Confidential"))
         elif summary == "has provider TEE claim":
             privacy_cells.append(cell("Provider TEE claim"))
         elif summary == "has ZDR route":
-            privacy_cells.append(cell("Zero retention route"))
+            privacy_cells.append(cell("", "Zero data retention route", badge="ZDR"))
         else:
             privacy_cells.append(cell("Varies by provider", muted=True))
     add("privacy", "Privacy", tuple(privacy_cells))

@@ -162,7 +162,7 @@
   .compare-table thead tr { border-bottom: 1px solid var(--tr-color-line-rule); }
   .compare-table thead th { padding: 8px 8px 12px; border: 0; }
   .compare-table thead th.compare-table-label { display: none; }
-  .compare-table tbody tr { padding: 14px 0; border-bottom: 1px solid var(--tr-color-line-rule-soft); }
+  .compare-table tbody tr { padding: 20px 0; border-bottom: 1px solid var(--tr-color-line-rule-soft); }
   .compare-table tbody th { grid-column: 1 / -1; padding: 0 8px 6px; border: 0; }
   .compare-table tbody th:first-child { padding-left: 8px; }
   /* Every cell sits 8px in, so the winner's box fits inside the row edges and labels and values share one left edge. */
@@ -215,15 +215,32 @@
 .compare-table a.compare-val:hover { text-decoration: underline; }
 .compare-table .compare-val.is-muted { color: var(--tr-color-text-tertiary); font-weight: 450; }
 .compare-table .is-win .compare-val { color: var(--compare-win); }
+/* Privacy chip: a rectangle in caps, one per cell, the strongest level
+   that applies (docs/brand/copy-and-table-conventions.md). */
 .compare-badge {
   display: inline-block;
-  margin-bottom: 4px;
-  padding: 2px 9px;
-  border-radius: 999px;
+  margin-bottom: 6px;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 0;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  line-height: 1.2;
+  text-transform: uppercase;
+}
+.compare-badge-confidential {
+  border-color: var(--tr-color-privacy-verified-border);
+  background: var(--tr-color-privacy-verified-bg);
+  color: var(--tr-color-privacy-verified-text);
+}
+.compare-badge-zdr {
   background: var(--tr-color-accent-base);
   color: var(--tr-color-accent-ink);
-  font-size: 13px;
-  font-weight: 550;
+}
+/* Prices are set in the mono face. */
+.compare-table :is(.compare-row-price, .compare-row-rates, .compare-row-cached) .compare-val {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Consolas, monospace);
 }
 /* One link per line: a column often fits two or three of them, so a
    wrapped row would leave one hanging. */
@@ -264,9 +281,7 @@
   scrollbar-width: none;
 }
 .compare-chip-track::-webkit-scrollbar { display: none; }
-/* Link chip: a rounded pill in the body font. The brand kit's square mono
-   "chip" is for copyable code values (trustedrouter/auto, zdr); these are
-   links to other pages, so they read as text, with the kit's colours. */
+/* Link chip: a rectangle in the body font. The brand has no pill shapes. */
 .compare-chip {
   display: inline-flex;
   align-items: center;
@@ -274,7 +289,7 @@
   box-sizing: border-box;
   padding: 0 16px;
   border: 1px solid var(--tr-color-line-rule);
-  border-radius: var(--tr-radius-round);
+  border-radius: 0;
   background: transparent;
   color: var(--tr-color-text-primary);
   font-size: 15px;
