@@ -593,9 +593,11 @@ def test_a_resend_the_budget_cuts_short_is_503_by_the_budget(monkeypatch: pytest
     """The first retry answers at 0.7 s of a 1 s budget; the resend would take
     0.7 s too, past the 0.3 s left. The caller returns 503 while the resend is
     still blocked, proving the resend got only the remaining budget (a fresh
-    1.0 s budget would release it and accept)."""
+    1.0 s budget would release it and accept). The call begins between two
+    seconds of the clock, as calls do."""
     _db, private, boot = _store(leased=True)
-    clock = [0.0]
+    began = 100.53125
+    clock = [began]
     first_waits, second_entered, release = threading.Event(), threading.Event(), threading.Event()
     waits: list[float | None] = []
     joins: list[float | None] = []
@@ -636,7 +638,7 @@ def test_a_resend_the_budget_cuts_short_is_503_by_the_budget(monkeypatch: pytest
         assert len(door.seen) == 2
         # Two waits, and the answer at the budget's end: nothing else took time.
         assert waits == [pytest.approx(1.0), pytest.approx(0.3)] and joins == []
-        assert clock[0] == pytest.approx(1.0)
+        assert clock[0] - began == pytest.approx(1.0)
     finally:
         release.set()
         for event in events:
@@ -706,19 +708,20 @@ def test_a_quick_retry_is_resent_only_after_the_resend_pause(
     _patch_events(monkeypatch)
     clock = [100.0]
     slept: list[float] = []
+    sent: list[float] = []
 
     def sleep(seconds: float) -> None:
         slept.append(seconds)
         clock[0] += seconds
 
-    door = _Door(RETRY, ACCEPT)
+    door = _Door(RETRY, ACCEPT, on_call=lambda _index, _request: sent.append(clock[0] - 100.0))
     client = fd.FrontDoorClient(
         lambda _budget: (DOOR,), timeout_seconds=1.5, clock=lambda: clock[0], transport=door.transport(), sleep=sleep,
     )
     got = client.heartbeat(envelope="e", seq=2, digest=b"\x00" * 32, usage=1, running=1, basis=None)
     assert got.status == "accepted" and got.resent
     assert slept == [pytest.approx(fd.HEARTBEAT_RESEND_AFTER_SECONDS)]
-    assert len(door.seen) == 2
+    assert sent == [0.0, pytest.approx(fd.HEARTBEAT_RESEND_AFTER_SECONDS)]
 
 
 def test_a_slow_retry_is_resent_at_once(monkeypatch: pytest.MonkeyPatch) -> None:

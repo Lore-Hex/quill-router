@@ -528,11 +528,8 @@ def test_stale_public_refreshes_are_concurrency_bounded(
             super().start()
             refreshing.append(self)
 
-    monkeypatch.setattr(
-        public_routes,
-        "_STATUS_RESPONSE_REFRESH_SLOTS",
-        threading.BoundedSemaphore(1),
-    )
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(public_routes, "_STATUS_RESPONSE_REFRESH_SLOTS", slots)
     monkeypatch.setattr(
         public_routes, "threading", SimpleNamespace(**{**vars(threading), "Thread": Refresh}),
     )
@@ -580,6 +577,7 @@ def test_stale_public_refreshes_are_concurrency_bounded(
             for key in ("refresh-first", "refresh-second"):
                 public_routes._STATUS_RESPONSE_CACHE.pop(key, None)
     assert finished.is_set() and not refreshing[0].is_alive()
+    assert slots.acquire(blocking=False)
     with public_routes._STATUS_RESPONSE_CACHE_LOCK:
         assert not public_routes._STATUS_RESPONSE_REFRESHING
 

@@ -101,6 +101,8 @@ def _client(
 ) -> TestClient:
     settings_overrides.setdefault("synthetic_remediator_deadline_seconds", _HANG_GUARD_SECONDS)
     settings_overrides.setdefault("synthetic_run_deadline_seconds", _HANG_GUARD_SECONDS)
+    # The application's own remediator runs five seconds after it starts.
+    settings_overrides.setdefault("remediator_in_process_enabled", False)
     settings = Settings(
         environment="test",
         service_surface="internal",
