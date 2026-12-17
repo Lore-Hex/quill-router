@@ -2472,7 +2472,7 @@
 :root[data-brand="nyte"] main > .compare-hero {
   /* Copy starts at the same left edge as the table below, not centred. */
   align-content: stretch;
-  padding-top: 28px;
+  padding-top: 24px;
   padding-bottom: 80px;
 }
 
@@ -2490,7 +2490,7 @@
 /* Long model names step the title down (data-title-size, set from its
    length in page_headers.py) instead of stacking up three lines. */
 @media (min-width: 761px) {
-  :root[data-brand="nyte"] main > .compare-hero[data-title-size="l"] h1 { font-size: 48px; }
+  :root[data-brand="nyte"] main > .compare-hero:is([data-title-size="m"], [data-title-size="l"]) h1 { font-size: 48px; }
   :root[data-brand="nyte"] main > .compare-hero[data-title-size="xl"] h1 { font-size: 40px; }
 }
 
@@ -2499,16 +2499,29 @@
   :root[data-brand="nyte"] main > .compare-hero[data-phone-title-size="xl"] h1 { font-size: 26px; }
 }
 
+/* No band on the compare hero: the short header leads straight into the comparison. */
+:root[data-brand="nyte"] main > .compare-hero {
+  padding-bottom: 28px;
+}
+
+:root[data-brand="nyte"] main > .compare-hero::after {
+  display: none;
+}
+
 @media (max-width: 700px) {
   :root[data-brand="nyte"] main > .compare-hero {
-    padding-top: 24px;
-    padding-bottom: 72px;
+    gap: 12px;
+    padding-top: 20px;
+    padding-bottom: 24px;
   }
 
-  /* The band matches the model and provider pages on phones. */
-  :root[data-brand="nyte"] main > .compare-hero::after {
-    height: 64px;
-    background-size: 100% 80px;
+  /* Phones: the table follows the short header closely (the page grid adds 24px of its own). */
+  :root[data-brand="nyte"] main > .compare-hero + .compare-table-section {
+    margin-top: 8px;
+  }
+
+  :root[data-brand="nyte"] main > .compare-hero + .compare-table-section .compare-table-heading {
+    margin-bottom: 12px;
   }
 }
 

@@ -29,20 +29,21 @@
 .compare-hero {
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 16px;
   padding: 48px 0 48px;
 }
-.compare-title { display: flex; align-items: center; gap: 18px; }
+/* The logos sit above the title at every width, so the title keeps the full column. */
+.compare-title { display: flex; flex-direction: column; align-items: flex-start; gap: 14px; }
 .compare-logos { display: flex; flex: none; }
 .compare-logos img {
-  width: 48px;
-  height: 48px;
+  width: 40px;
+  height: 40px;
   box-sizing: border-box;
   border: 3px solid var(--tr-color-surface-bg);
-  border-radius: var(--tr-square, 12px);
+  border-radius: var(--tr-square, 10px);
   background: var(--tr-color-text-primary);
 }
-.compare-logos img + img { margin-left: -12px; }
+.compare-logos img + img { margin-left: -10px; }
 .compare-hero h1 {
   max-width: none;
   margin: 0;
@@ -100,7 +101,7 @@
 .compare-table :is(th, td) {
   padding: 14px 12px;
   border: 0;
-  border-bottom: 1px solid var(--tr-color-line-rule-soft);
+  border-bottom: 1.5px solid var(--tr-color-line-rule-soft);
   background: transparent;
   color: inherit;
   font-size: 16px;
@@ -332,10 +333,7 @@
 
 @media (max-width: 640px) {
   .compare-hero { gap: 16px; padding: 36px 0 36px; }
-  .compare-title { flex-direction: column; align-items: flex-start; gap: 16px; }
   .compare-table .compare-row-price .compare-val { font-size: 30px; }
-  .compare-logos img { width: 40px; height: 40px; border-radius: var(--tr-square, 10px); }
-  .compare-logos img + img { margin-left: -10px; }
   .compare-hero h1 { font-stretch: 112%; }
   .compare-cta { align-self: stretch; align-items: stretch; }
   /* Phones: heading, button and free-tokens line only. */
