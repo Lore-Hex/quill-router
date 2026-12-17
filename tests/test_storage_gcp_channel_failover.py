@@ -220,18 +220,38 @@ def rig() -> Iterator[_Rig]:
     yield _Rig(channel=channel, channels=channels, clock=clock, scheduled=scheduled)
 
 
+@pytest.fixture(autouse=True)
+def _emitted(caplog: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keeps the thread itself with each record: its name and ident may be another's."""
+    handler = caplog.handler
+    emitted: list[tuple[threading.Thread, logging.LogRecord]] = []
+    emit = handler.emit
+
+    def note(record: logging.LogRecord) -> None:
+        emitted.append((threading.current_thread(), record))
+        emit(record)
+
+    monkeypatch.setattr(handler, "emit", note)
+    monkeypatch.setattr(handler, "emitted", emitted, raising=False)
+
+
 def _records(caplog: Any, rounds: _Rounds | None = None) -> list[logging.LogRecord]:
     """What this thread has logged here, and the probe ``rounds`` on theirs."""
-    ours = {threading.current_thread().name, *(rounds.threads if rounds else ())}
+    ours = [threading.current_thread(), *(rounds.threads if rounds else ())]
     return [
         record
-        for record in caplog.records
-        if record.name == LOGGER and record.threadName in ours
+        for thread, record in caplog.handler.emitted
+        if record.name == LOGGER and thread in ours
     ]
 
 
 def _messages(caplog: Any, rounds: _Rounds | None = None) -> list[str]:
     return [record.getMessage() for record in _records(caplog, rounds)]
+
+
+def _text(caplog: Any) -> str:
+    """All that those records print, an exception's text with them."""
+    return "\n".join(caplog.handler.format(record) for record in _records(caplog))
 
 
 def _fail(call: Any, times: int = 1, rig: _Rig | None = None) -> None:
@@ -654,7 +674,7 @@ def test_lines_carry_fixed_words_and_numbers_only(rig: _Rig, caplog: Any) -> Non
     ours = _records(caplog)
     assert len(ours) == 1
     assert all(record.exc_info is None and record.stack_info is None for record in ours)
-    assert "private" not in caplog.text
+    assert "private" not in _text(caplog)
     assert all(isinstance(arg, str | int) for record in ours for arg in record.args or ())
 
 
@@ -762,7 +782,7 @@ def test_a_failed_replacement_is_built_by_the_next_round(caplog: Any) -> None:
     assert _messages(caplog)[1] == (
         "spanner channel standby unavailable client=primary error_class=RuntimeError"
     )
-    assert "private" not in caplog.text
+    assert "private" not in _text(caplog)
 
 
 @pytest.mark.parametrize(
@@ -815,7 +835,7 @@ def test_a_failed_bind_on_the_failover_client_is_retried_on_the_sdks(caplog: Any
     assert _messages(caplog) == [
         "spanner channel failover dropped client=primary error_class=RuntimeError"
     ]
-    assert "private" not in caplog.text
+    assert "private" not in _text(caplog)
 
 
 def test_a_failed_bind_without_failover_is_the_callers() -> None:
@@ -940,15 +960,12 @@ class _Rounds:
         self._spawn = spawn
         self._started = 0
         self._workers: queue.Queue[threading.Thread] = queue.Queue()
-        self.threads: list[str] = []  # a name each; an ident may come again
+        self.threads: list[threading.Thread] = []
 
     def spawn(self, target: Callable[[], None]) -> None:
-        name = f"{id(self)} round {len(self.threads)}"
-        self.threads.append(name)
-
         def round_() -> None:
             worker = threading.current_thread()
-            worker.name = name
+            self.threads.append(worker)
             self._workers.put(worker)
             target()
 
@@ -1248,6 +1265,10 @@ def test_real_sdk_client_runs_on_the_failover_channel(
     with caplog.at_level(logging.INFO, logger=LOGGER):
         failover.install_spanner_channel_failover(database)
         channel = _channel_of(database)
+        usual = FailoverChannel.__init__.__kwdefaults__
+        assert channel._clock is usual["clock"]
+        assert channel._spawn is usual["spawn"]
+        assert channel._schedule is usual["schedule"]
         channel._clock = lambda: sdk_clock.now
         channel._spawn = rounds.spawn
         channel._schedule = lambda delay, target: scheduled.append((delay, target))
