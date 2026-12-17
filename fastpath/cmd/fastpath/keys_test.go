@@ -326,12 +326,19 @@ func reachesItsDatabase(t *testing.T, env ...string) bool {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	reached := make(chan string, 1) // who connected first
+	type arrival struct {
+		from string
+		err  error
+	}
+	reached := make(chan arrival, 1) // who connected first
 	go func() {
-		if conn, err := ln.Accept(); err == nil {
-			reached <- conn.RemoteAddr().String()
-			_ = conn.Close()
+		conn, err := ln.Accept()
+		if err != nil {
+			reached <- arrival{err: err}
+			return
 		}
+		reached <- arrival{from: conn.RemoteAddr().String()}
+		_ = conn.Close()
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -350,22 +357,31 @@ func reachesItsDatabase(t *testing.T, env ...string) bool {
 		cancel()
 		<-exited
 	}()
+	var first arrival
+	own := ""
 	select {
-	case <-reached:
-		return true
+	case first = <-reached:
 	case <-exited:
 		// Connections are accepted in the order that they were made, so this one
 		// comes first only if the node made none.
-		own, err := net.Dial("tcp", ln.Addr().String())
+		conn, err := new(net.Dialer).DialContext(ctx, "tcp", ln.Addr().String())
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer own.Close()
-		return <-reached != own.LocalAddr().String()
+		defer conn.Close()
+		own = conn.LocalAddr().String()
+		select {
+		case first = <-reached:
+		case <-ctx.Done():
+			t.Fatal("no connection was accepted within a minute")
+		}
 	case <-ctx.Done():
 		t.Fatal("the node neither reached its database nor exited within a minute")
-		return false
 	}
+	if first.err != nil {
+		t.Fatal(first.err)
+	}
+	return first.from != own
 }
 
 // TestTheNodeChecksItsEnvironmentBeforeAnything: started through main where

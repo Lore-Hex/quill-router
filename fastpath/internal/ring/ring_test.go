@@ -383,7 +383,6 @@ func TestANodeStartedElsewhereIsLost(t *testing.T) {
 		tick(t, ticks) // a heartbeat, which the row refuses
 		atOnce(t, old.Lost(), "the old process is not lost")
 		atOnce(t, old.done, "a lost node's loop goes on")
-		attempts := f.attemptCount("a:1")
 		select {
 		case ticks <- time.Now():
 			t.Fatal("a lost node's loop took a tick")
@@ -394,8 +393,8 @@ func TestANodeStartedElsewhereIsLost(t *testing.T) {
 		}
 		time.Sleep(time.Minute)
 		synctest.Wait()
-		if got := f.attemptCount("a:1"); got != attempts {
-			t.Fatalf("a lost node tried %d heartbeats more", got-attempts)
+		if got := f.attemptCount("a:1"); got != 1 {
+			t.Fatalf("a lost node tried %d heartbeats, want the refused one alone", got)
 		}
 		if f.row("a:1").Epoch != 2 || f.row("a:1").State != store.Serving {
 			t.Fatalf("the old process wrote the new one's row: %+v", f.row("a:1"))
@@ -1004,7 +1003,6 @@ func TestStopEndsAWriteUnderWay(t *testing.T) {
 		b.mu.Lock()
 		b.block, b.cancelled = nil, nil
 		b.mu.Unlock()
-		beats := b.beatCount("a:1")
 		if err := n.SetState(ctx, store.Serving); !errors.Is(err, ErrStopped) {
 			t.Fatalf("a stopped node's state change: %v", err)
 		}
@@ -1013,8 +1011,8 @@ func TestStopEndsAWriteUnderWay(t *testing.T) {
 			t.Fatal("a stopped node's loop took a tick")
 		case <-time.After(time.Minute): // nor is there a later try
 		}
-		if b.beatCount("a:1") != beats {
-			t.Fatal("a stopped node wrote a heartbeat")
+		if got := b.attemptCount("a:1"); got != 1 {
+			t.Fatalf("a stopped node tried %d heartbeats, want the one before it stopped alone", got)
 		}
 		if _, err := Start(ctx, b, "", []string{OwnerRole}, time.Second); err == nil {
 			t.Fatal("a node starts with no address")

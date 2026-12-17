@@ -448,40 +448,48 @@ func TestLookupWithinWithEveryReadBusyWaitsForNothing(t *testing.T) {
 // are read at once, and the lookup waits for both before it is usable; one
 // lookup waiting holds up neither another key's lookup nor its own key's.
 func TestLookupWithinWaitsForBothReads(t *testing.T) {
-	bubble.Test(t, func(t *testing.T) {
-		r, c := newFakeReader(), start()
-		r.keys["lh"] = keyContext("lh", "ws", "")
-		r.keys["hot"] = keyContext("hot", "ws-hot", "")
-		r.credits["ws"], r.credits["ws-hot"] = funded, funded
-		cache := newTestCache(t, r, c)
-		cache.LookupWithin("lh", c.Now(), 5*time.Second)
-		c.advance(DefaultMaxAge + time.Second)
-		cache.LookupWithin("hot", c.Now(), 5*time.Second)
-		gate, started := make(chan struct{}), make(chan string, 4)
-		r.set(func(r *fakeReader) { r.gate, r.started = gate, started })
-		got := lookupWithin(cache, "lh", c.Now(), 5*time.Second)
-		receiveAtOnce(t, started)
-		receiveAtOnce(t, started)
-		// While it waits: another key's fresh lookup, and its own key's plain
-		// lookup, return at once.
-		began := time.Now()
-		if other := cache.Lookup("hot", c.Now()); !other.Usable() {
-			t.Fatalf("another key while one waits: %+v", other)
-		}
-		if same := cache.Lookup("lh", c.Now()); same.Key != Stale || same.Credit != Stale {
-			t.Fatalf("its own key while it waits: %+v", same)
-		}
-		if took := time.Since(began); took != 0 {
-			t.Fatalf("the two plain lookups waited %v", took)
-		}
-		close(gate)
-		if read := answer(t, got); !read.Usable() || read.Wait != WaitFilled || read.KeyMiss != MissUnrefreshed {
-			t.Fatalf("both stale: %+v", read)
-		}
-		if r.reads("lh") != 2 || r.creditReads("ws") != 2 {
-			t.Fatalf("reads: %d %d", r.reads("lh"), r.creditReads("ws"))
-		}
-	})
+	for _, order := range [][2]string{{"key lh", "credit ws"}, {"credit ws", "key lh"}} {
+		bubble.Test(t, func(t *testing.T) {
+			r, c := newFakeReader(), start()
+			r.keys["lh"] = keyContext("lh", "ws", "")
+			r.keys["hot"] = keyContext("hot", "ws-hot", "")
+			r.credits["ws"], r.credits["ws-hot"] = funded, funded
+			cache := newTestCache(t, r, c)
+			cache.LookupWithin("lh", c.Now(), 5*time.Second)
+			c.advance(DefaultMaxAge + time.Second)
+			cache.LookupWithin("hot", c.Now(), 5*time.Second)
+			gates := map[string]chan struct{}{order[0]: make(chan struct{}), order[1]: make(chan struct{})}
+			started := make(chan string, 4)
+			r.set(func(r *fakeReader) { r.gates, r.started = gates, started })
+			got := lookupWithin(cache, "lh", c.Now(), 5*time.Second)
+			receiveAtOnce(t, started)
+			receiveAtOnce(t, started)
+			// While it waits: another key's fresh lookup, and its own key's plain
+			// lookup, return at once.
+			takesNoTime(t, func() {
+				if other := cache.Lookup("hot", c.Now()); !other.Usable() {
+					t.Fatalf("another key while one waits: %+v", other)
+				}
+				if same := cache.Lookup("lh", c.Now()); same.Key != Stale || same.Credit != Stale {
+					t.Fatalf("its own key while it waits: %+v", same)
+				}
+			})
+			close(gates[order[0]])
+			synctest.Wait()
+			select {
+			case read := <-got:
+				t.Fatalf("with %q answered and %q not: %+v", order[0], order[1], read)
+			default:
+			}
+			close(gates[order[1]])
+			if read := answer(t, got); !read.Usable() || read.Wait != WaitFilled || read.KeyMiss != MissUnrefreshed {
+				t.Fatalf("both stale: %+v", read)
+			}
+			if r.reads("lh") != 2 || r.creditReads("ws") != 2 {
+				t.Fatalf("reads: %d %d", r.reads("lh"), r.creditReads("ws"))
+			}
+		})
+	}
 }
 
 // TestTheMissIsNamed: each way a key's entry is cold or stale at a lookup

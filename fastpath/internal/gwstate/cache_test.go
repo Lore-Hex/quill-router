@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
@@ -43,6 +44,7 @@ type fakeReader struct {
 	keyErr    error
 	creditErr error
 	gate      chan struct{}
+	gates     map[string]chan struct{} // a read's own gate, by what started names
 	started   chan string
 	keyReads  map[string]int
 	creditN   map[string]int
@@ -59,6 +61,9 @@ func newFakeReader() *fakeReader {
 func (r *fakeReader) wait(ctx context.Context, what string) error {
 	r.mu.Lock()
 	gate, started := r.gate, r.started
+	if own := r.gates[what]; own != nil {
+		gate = own
+	}
 	r.mu.Unlock()
 	if started != nil {
 		started <- what
@@ -809,6 +814,10 @@ func TestARefreshLeavesTheMissesAQuarterOfTheReads(t *testing.T) {
 		go func() { cache.Refresh(context.Background()); close(done) }()
 		for range 3 {
 			receiveAtOnce(t, started)
+		}
+		synctest.Wait()
+		if len(started) != 0 {
+			t.Fatalf("the refresh began %q too", <-started)
 		}
 		takesNoTime(t, func() {
 			cache.Lookup("new", c.Now())

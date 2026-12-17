@@ -549,7 +549,7 @@ func TestFailuresWalkTheFrontDoorsInTurn(t *testing.T) {
 // took.
 func TestHeartbeatsKeepTheirSchedule(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
-		const every, answerTakes = 150 * time.Millisecond, 120 * time.Millisecond
+		const every, answerTakes = 150 * time.Millisecond, 120_345 * time.Microsecond
 		gw := admitting(t)
 		accept := gw.heartbeat
 		gw.heartbeat = func(hb frontdoor.HeartbeatOf) (frontdoor.HeartbeatAnswer, error) {
@@ -589,7 +589,7 @@ func TestHeartbeatsKeepTheirSchedule(t *testing.T) {
 // request that does not stream declares nothing.
 func TestADeclaredStreamHeartbeatsAsItOpens(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
-		const every, answerTakes = 400 * time.Millisecond, 120 * time.Millisecond
+		const every, answerTakes = 400 * time.Millisecond, 120_345 * time.Microsecond
 		gw := admitting(t)
 		accept, authorize := gw.heartbeat, gw.authorize
 		var opened time.Time
@@ -853,6 +853,19 @@ func TestTheRateIsKept(t *testing.T) {
 		}
 		if took != cfg.Duration {
 			t.Fatalf("a run of %v ended after %v", cfg.Duration, took)
+		}
+
+		// Due 100 ns past a tick, a generation waits for the next one, though the
+		// run's last part is less than a millisecond.
+		late := admitting(t)
+		cfg = config(late)
+		cfg.Rate, cfg.Duration, cfg.Mix.StreamShare = 999.9, 1250*time.Microsecond, 0
+		began = time.Now()
+		if _, err := Run(context.Background(), cfg); err != nil {
+			t.Fatal(err)
+		}
+		if at := late.at["authorize"]; len(at) != 1 || at[0].Sub(began) != 2*time.Millisecond {
+			t.Fatalf("at 999.9 a second for %v, authorizes at %v from %v", cfg.Duration, at, began)
 		}
 
 		slow := admitting(t)

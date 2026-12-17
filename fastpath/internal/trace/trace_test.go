@@ -122,7 +122,7 @@ func TestTheElapsedClockIsTheRecorders(t *testing.T) {
 			t.Fatal(err)
 		}
 		r.Record("first", nil, Facts{})
-		const want = 20 * time.Millisecond
+		const want = 20_500_789 * time.Nanosecond
 		time.Sleep(want)
 		r.Record("second", nil, Facts{})
 		events, err := Read(bytes.NewReader(buf.Bytes()))
