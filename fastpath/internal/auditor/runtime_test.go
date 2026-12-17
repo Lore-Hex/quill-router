@@ -4537,6 +4537,8 @@ func TestDrainCapacityPauseDeterministic(t *testing.T) {
 			}
 			h := rt.held(r.LeaseID)
 			h.mu.Lock()
+			release := sync.OnceFunc(h.mu.Unlock)
+			defer release() // for the round, if the test fails
 			if !h.drainPaused || !h.capacityPaused.Load() || !h.cursor.IsZero() || h.applied != 4 {
 				t.Fatalf("paused state: drainPaused=%v cap=%v cursor=%v applied=%d",
 					h.drainPaused, h.capacityPaused.Load(), h.cursor, h.applied)
@@ -4576,7 +4578,7 @@ func TestDrainCapacityPauseDeterministic(t *testing.T) {
 			if got := len(ms.getCommits()); got != 0 {
 				t.Fatalf("commit ran while h.mu was held: %d calls", got)
 			}
-			h.mu.Unlock()
+			release()
 			noTime(t, "contended commitAll", func() { <-done })
 
 			if mode == "success" {
@@ -4617,7 +4619,7 @@ func TestDrainCapacityPauseDeterministic(t *testing.T) {
 // exact committed Winners, and MoneyOp slices). Exact donor reservations,
 // credit usage, and CheckWinners live in TestM3AmbiguousPrimaryAndSoloRepliesEmulator.
 func TestLostReplyPausedSuffixFIFOOffline(t *testing.T) {
-	runAmbiguousReplyScenario(t, func(t *testing.T) ambiguousBackend {
+	runAmbiguousReplyScenario(t, instant, func(t *testing.T) ambiguousBackend {
 		ms := newMemStore()
 		rA := store.LeaseRef{Workspace: "ws-a", LeaseID: "A"}
 		rB := store.LeaseRef{Workspace: "ws-b", LeaseID: "B"}
@@ -4739,7 +4741,7 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 	// (b) Deterministic repeated lapses on both members with concurrent fresh
 	// deliveries while commits are suspended (offline orchestration against
 	// memStore; real donor/credit accounting is in TestM3RedeliverySuccessiveLapsesEmulator).
-	t.Run("repeated lapses and fresh deliveries no double booking", func(t *testing.T) {
+	t.Run("repeated lapses and fresh deliveries no double booking", instant(func(t *testing.T) {
 		ms := newMemStore()
 		r := store.LeaseRef{Workspace: "ws-redel", LeaseID: "L-redel"}
 		ms.addLease(store.Lease{Ref: r, State: "open", Granted: 100, Allocation: 100})
@@ -4772,7 +4774,7 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 				})
 			},
 		)
-	})
+	}))
 
 	// (c) Preceding-preflush fallback timing fixture (S28, S42) + slow-then-fast round.
 	t.Run("preceding-preflush fallback timing and max_round_ms", bubbled(func(t *testing.T) {
@@ -4973,6 +4975,8 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 					// trailing flushBatch and releaseBatch path.
 					hA, hB, hC := rt.held("A"), rt.held("B"), rt.held("C")
 					hC.mu.Lock()
+					release := sync.OnceFunc(hC.mu.Unlock)
+					defer release() // for the round, if the test fails
 					hC.setPaused(true, false)
 					var inv int
 					done := make(chan struct{})
@@ -4982,7 +4986,7 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 					}()
 					noTime(t, "contending", func() { lockW.wait(t, "commitAll", "C", done, "trailing commitAll on C") })
 					cancel()
-					hC.mu.Unlock()
+					release()
 					noTime(t, "trailing commitAll", func() { <-done })
 					rt.workers.Wait()
 					for _, h := range []*held{hA, hB, hC} {
@@ -5175,6 +5179,8 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 				// Start handler while ctx is live, wait until it is actually blocked on h.mu, then cancel.
 				h := rt.held(r.LeaseID)
 				h.mu.Lock()
+				release := sync.OnceFunc(h.mu.Unlock)
+				defer release() // for the handler, if the test fails
 				done := make(chan struct{})
 				go func() {
 					rt.handle(ctx, dGap)
@@ -5182,7 +5188,7 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 				}()
 				noTime(t, "contending", func() { lockW.wait(t, "handle", r.LeaseID, done, "queued gap handle") })
 				cancel()
-				h.mu.Unlock()
+				release()
 				noTime(t, "gap handle", func() { <-done })
 				if !h.mu.TryLock() {
 					t.Fatalf("%s left h.mu locked", gmode)
@@ -8296,7 +8302,10 @@ type ambiguousBackend struct {
 	checkState func(t *testing.T, label string, wantAMoney []store.MoneyOp, wantAWins map[string]string, wantAPacks int, wantASeq int64, bCommitted bool)
 }
 
-func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambiguousBackend) {
+// subtest is how each subtest runs: in real time against the emulator, or
+// instant.
+func runAmbiguousReplyScenario(t *testing.T, subtest func(func(*testing.T)) func(*testing.T),
+	makeBackend func(*testing.T) ambiguousBackend) {
 	t.Helper()
 	recA1 := settle(1, "a1", 10, 0)
 	recA2 := settle(2, "a2", 20, 5)
@@ -8373,7 +8382,7 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 	}
 
 	// (1) Primary lands, reply suspended then lost with InvalidArgument -> solo retries get RefusedVersion.
-	t.Run("primary lands lost with InvalidArgument", func(t *testing.T) {
+	t.Run("primary lands lost with InvalidArgument", subtest(func(t *testing.T) {
 		s := setup(t)
 		post := newCommitBarrier()
 		defer post.open()
@@ -8439,7 +8448,7 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 			t.Fatalf("final pending = (%d,%d), want (0,0)", cnt, byt)
 		}
 		s.be.checkState(t, "final", moneyA123, winsA123, 3, 3, true)
-	})
+	}))
 
 	// (2) Primary fails before commit with InvalidArgument; solo A lands and reply is
 	// suspended then lost (Unavailable or InvalidArgument); solo B fails and is quarantined once.
@@ -8451,7 +8460,7 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 		{"Unavailable", status.Error(codes.Unavailable, "lost"), false},
 		{"InvalidArgument", status.Error(codes.InvalidArgument, "lost"), true},
 	} {
-		t.Run("solo A lost with "+tc.name, func(t *testing.T) {
+		t.Run("solo A lost with "+tc.name, subtest(func(t *testing.T) {
 			s := setup(t)
 			post := newCommitBarrier()
 			defer post.open()
@@ -8541,11 +8550,11 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 					countQuarantine(al, s.be.rB.LeaseID), countQuarantine(al, s.be.rA.LeaseID), wantAAlerts, al)
 			}
 			s.be.checkState(t, "final", moneyA123, winsA123, 3, 3, false)
-		})
+		}))
 	}
 
 	// (3) Plain errInjected lost reply on [A, B] -> zero solo retries, zero quarantine, FIFO acks.
-	t.Run("plain errInjected lost reply", func(t *testing.T) {
+	t.Run("plain errInjected lost reply", subtest(func(t *testing.T) {
 		s := setup(t)
 		post := newCommitBarrier()
 		defer post.open()
@@ -8605,11 +8614,11 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 			t.Fatalf("final pending = (%d,%d), want (0,0)", cnt, byt)
 		}
 		s.be.checkState(t, "final", moneyA123, winsA123, 3, 3, true)
-	})
+	}))
 
 	// (4) Primary lands, reply suspended then lost with InvalidArgument while a1 and a2
 	// lapse to a second member rt2 that commits a2 before rt1's reply returns.
-	t.Run("primary lost with peer takeover committing suffix", func(t *testing.T) {
+	t.Run("primary lost with peer takeover committing suffix", subtest(func(t *testing.T) {
 		be := makeBackend(t)
 		bs1 := newBarrierStore(be.base)
 		bs2 := newBarrierStore(be.base)
@@ -8720,11 +8729,12 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 		assertNoUnexpectedAlerts(t, "peer takeover rt1", snapshotAlerts(alerts1, alerts1Mu))
 		assertNoUnexpectedAlerts(t, "peer takeover rt2", snapshotAlerts(alerts2, alerts2Mu))
 		be.checkState(t, "final", moneyA123, winsA123, 3, 3, true)
-	})
+	}))
 }
 
 func TestM3AmbiguousPrimaryAndSoloRepliesEmulator(t *testing.T) {
-	runAmbiguousReplyScenario(t, func(t *testing.T) ambiguousBackend {
+	realTime := func(f func(*testing.T)) func(*testing.T) { return f }
+	runAmbiguousReplyScenario(t, realTime, func(t *testing.T) ambiguousBackend {
 		f := newRuntimeFixture(t)
 		id1, id2 := store.NewLeaseID(), store.NewLeaseID()
 		if id1 > id2 {

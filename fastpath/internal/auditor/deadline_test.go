@@ -79,6 +79,15 @@ func bubbled(f func(*testing.T)) func(*testing.T) {
 	return func(t *testing.T) { bubble.Test(t, f) }
 }
 
+// instant is f in a bubble, for a subtest, and requires that it takes no
+// time from its start to its end: a step that waits, however briefly, fails.
+func instant(f func(*testing.T)) func(*testing.T) {
+	return bubbled(func(t *testing.T) {
+		t.Helper()
+		noTime(t, t.Name(), func() { f(t) })
+	})
+}
+
 // within runs f, and fails the test if it hangs.
 func within(t *testing.T, what string, f func()) {
 	t.Helper()
@@ -1134,44 +1143,44 @@ func TestRealOutputAuditorFilterPredicates(t *testing.T) {
 		t.Fatalf("round output = %q", rl.got)
 	}
 
-	// Watchdog line from Runtime.watch.
-	wl := &lines{}
-	calls := newInFlight()
-	end := calls.start("commit")
-	defer end()
-	calls.mu.Lock()
-	for id, c := range calls.began {
-		c.at = time.Now().Add(-time.Second)
-		calls.began[id] = c
-	}
-	calls.mu.Unlock()
-	wrt, err := New(Config{
-		Store:       &blocking{},
-		CommitEvery: time.Hour,
-		MaxBatch:    1,
-		Retry:       time.Millisecond,
-		MaxLife:     time.Minute,
-		Records:     &fakeRecords{},
-		Wait:        time.Second,
-		stall:       5 * time.Millisecond,
-		logf:        wl.logf,
-		calls:       calls,
+	// Watchdog line from Runtime.watch, at its first look: the call began a
+	// second before it.
+	bubble.Test(t, func(t *testing.T) {
+		wl := &lines{}
+		calls := newInFlight()
+		defer calls.start("commit")()
+		time.Sleep(time.Second)
+		wrt, err := New(Config{
+			Store:       &blocking{},
+			CommitEvery: time.Hour,
+			MaxBatch:    1,
+			Retry:       time.Millisecond,
+			MaxLife:     time.Minute,
+			Records:     &fakeRecords{},
+			Wait:        time.Second,
+			stall:       8 * time.Millisecond,
+			logf:        wl.logf,
+			calls:       calls,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stalled, done := make(chan struct{}), make(chan struct{})
+		defer close(done)
+		began := time.Now()
+		go wrt.watch(cancel, stalled, done)
+		within(t, "the watchdog", func() { <-stalled })
+		if took := time.Since(began); took != 2*time.Millisecond {
+			t.Fatalf("the watchdog took %v, want its first look, a quarter of 8ms", took)
+		}
+		synctest.Wait()
+		if ctx.Err() == nil {
+			t.Fatal("the watchdog did not stop the member")
+		}
+		if got := wl.with("a spanner commit has been under way 1.002s, past 8ms"); len(got) != 1 || len(wl.got) != 1 {
+			t.Fatalf("watch output = %q", wl.got)
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	stalled, done := make(chan struct{}), make(chan struct{})
-	go wrt.watch(cancel, stalled, done)
-	select {
-	case <-stalled:
-	case <-time.After(guard):
-		t.Fatal("watch did not trigger")
-	}
-	close(done)
-	if got := wl.with("has been under way "); len(got) != 1 {
-		t.Fatalf("watch output = %q", wl.got)
-	}
-	_ = ctx
 }
