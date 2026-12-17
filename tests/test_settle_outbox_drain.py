@@ -3111,7 +3111,8 @@ def test_leased_refund_intent_reports_a_charge_only_when_the_winner_charged(
     from trusted_router.services import fastpath_settle
 
     auth = SimpleNamespace(id="auth-leased-refund", settled=found == "settled_row",
-                           finalized_cost_microdollars=winner_cost)
+                           finalized_cost_microdollars=winner_cost,
+                           finalization_outcome="success" if winner_cost else "refunded")
     decision = fastpath_settle.Decision(
         success=winner_cost > 0, charge=winner_cost, generation=None,
         outcome=fastpath_settle.REAPED_SNAPSHOT if winner_cost else None,

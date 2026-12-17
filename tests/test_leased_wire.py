@@ -501,8 +501,9 @@ def test_a_settle_the_drain_finishes_after_its_lease_closed_is_counted_apart(
     [
         ("won_reap", 77),
         ("closed_reap", 55),
+        ("written_first", 66),
     ],
-    ids=["won_reap", "closed_reap"],
+    ids=["won_reap", "closed_reap", "written_first"],
 )
 def test_a_reaped_snapshot_the_drain_finishes_is_not_counted_as_a_settle(
     door: Any, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
@@ -511,7 +512,8 @@ def test_a_reaped_snapshot_the_drain_finishes_is_not_counted_as_a_settle(
     """When a heartbeated stream is finalized via reaped_snapshot in the drain,
     _apply_leased emits no leased_wire.settled count, reports REAPED_SNAPSHOT,
     and adds nothing to recovered_micro. Its snapshot's charge is booked, so
-    the workspace still gets its auto-refill check."""
+    the workspace still gets its auto-refill check. So too when another
+    writer records the same end between this row's answer and its commit."""
     from trusted_router.services import refill_followups, settle_outbox_drain
 
     noted: list[str] = []
@@ -551,7 +553,16 @@ def test_a_reaped_snapshot_the_drain_finishes_is_not_counted_as_a_settle(
     row["next_attempt_at"] = "2020-01-01T00:00:00Z"
     row["lease_owner"] = row["leased_until"] = None
     noted.clear()  # the request's own note
+    finalize, writers = store.typed_finalize_leased_result, []
+
+    def finalized_after_another(*args: Any, **kwargs: Any) -> Any:
+        writers.append(finalize(*args, **kwargs))
+        return finalize(*args, **kwargs)
+
+    if kind == "written_first":
+        monkeypatch.setattr(type(store), "typed_finalize_leased_result", staticmethod(finalized_after_another))
     drained = settle_outbox_drain.drain_settle_outbox(10)
+    assert [writer[0].finalized for writer in writers] == ([True] if kind == "written_first" else [])
     assert drained["recovered_micro"] == 0
     assert drained["outcomes"] == {"reaped_snapshot": 1}
     assert "recovered settle charge" not in caplog.text

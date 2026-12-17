@@ -786,6 +786,8 @@ def _apply_leased(
 def _leased_ended_already(auth: GatewayAuthorization, *, success: bool) -> str:
     """A settled leased row's records are written, by the route or by the
     other kind's intent that won: this row is done, with nothing more to ask."""
+    if auth.finalization_outcome == "reaped_snapshot":
+        return ApplyOutcome.REAPED_SNAPSHOT
     if not success and int(auth.finalized_cost_microdollars or 0) == 0:
         return ApplyOutcome.ALREADY_RELEASED_FREE
     return ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE

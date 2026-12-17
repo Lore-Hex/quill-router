@@ -533,7 +533,11 @@ def drain_budgets_stand_still():
     from tests.drain_pass_clock import PassClock, is_real_monotonic, pin_every_drain
     from trusted_router.services import settle_outbox_drain
 
-    assert is_real_monotonic(settle_outbox_drain._monotonic), "production's own clock"
+    clock = settle_outbox_drain._monotonic
+    if isinstance(getattr(clock, '__self__', None), PassClock):
+        yield  # A session that a test runs inside this one: its pins hold here.
+        return
+    assert is_real_monotonic(clock), "production's own clock"
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(settle_outbox_drain, '_monotonic', PassClock().monotonic)
         pin_every_drain(patch)

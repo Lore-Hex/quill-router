@@ -1516,7 +1516,9 @@ background pass (one at a time per process) scans up to 200 expired unguarded le
 rows earliest expiry first, reads each from its lease for up to 240 s (leaving
 unstarted rows first for the next tick, and pushing out by the grace any row whose
 reconcile raises), and logs `fastpath leased reap reconciled` (with `not_reached` when
-rows remain and `released_hold_micro` for uncharged ends).
+rows remain and `released_hold_micro` for uncharged ends). That amount is what the rows
+themselves reserved. A leased hold's money is held by its lease and its row reserves
+nothing, so leased releases add to the counts and 0 to the amount.
 
 Outcome cheat-sheet:
 
@@ -1843,7 +1845,8 @@ and fix the exit in quill-cloud-proxy. A burst of 20 or more in one tick of
 the drain, unleased and leased holds together, also raises
 `ALERT gateway reaper burst`, once the leased holds' pass has ended. Its
 amounts are both kinds' together; `gateway.reaped` has the unleased ones'
-alone.
+alone. A burst of leased holds only reports `released_hold_micro=0`: read its
+count.
 
 ---
 
