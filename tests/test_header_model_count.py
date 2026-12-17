@@ -42,6 +42,7 @@ def test_live_model_count_recovers_and_logs_again_on_the_next_outage(
 
 @pytest.mark.parametrize(("counts", "claim"), [
     ((699, 699), "600+ models"),
+    ((916, 1006), "1,000+ models"),
     ((620, 700), "700+ models"),
     ((700, 799), "700+ models"),
     ((710, 800), "800+ models"),

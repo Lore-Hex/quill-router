@@ -21,6 +21,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
 )
 
@@ -829,8 +830,16 @@ func TestNoSnapshotIsCountedAndPassesUntouched(t *testing.T) {
 	before := shadowLines()
 	req, _ := http.NewRequest(http.MethodPost, h.server.URL+"/internal/gateway/settle", strings.NewReader("{}"))
 	req.Header.Set(TokenHeader, token)
-	if resp, err := plainClient.Do(req); err == nil {
-		resp.Body.Close()
+	resp, err := plainClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	h.python.mu.Lock()
+	sent := string(h.python.bodies[len(h.python.bodies)-1])
+	h.python.mu.Unlock()
+	if sent != "{}" || resp.StatusCode != http.StatusNotFound { // What Python says of any other path.
+		t.Fatalf("the settle did not pass: Python got %q, the enclave %d", sent, resp.StatusCode)
 	}
 	h.edge.shadow.flush()
 	if shadowLines() != before {
@@ -841,7 +850,7 @@ func TestNoSnapshotIsCountedAndPassesUntouched(t *testing.T) {
 // TestAFullComparatorDropsAndNeverWaits: with the comparator's queue full,
 // authorizes pass at once and the comparisons are counted dropped.
 func TestAFullComparatorDropsAndNeverWaits(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		h := pipeShadowEdge(t)
 		h.python.onAuthorize(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusPaymentRequired)
@@ -904,7 +913,7 @@ func heldOf(c comparison) int64 {
 // second, then not at all: Python gets both, the request is counted as
 // passed, and the first chunk's bytes go back to the budget.
 func TestACopyCutShortByTheBudgetGivesItBack(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		h := pipeShadowEdge(t)
 		h.python.onAuthorize(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusPaymentRequired) })
 		first, second := `{"model":"deepseek/deepseek-v4-flash",`, `"estimated_input_tokens":10}`
@@ -1222,7 +1231,7 @@ func TestRedactKeepsNoRequestValue(t *testing.T) {
 func TestRunComparesAndLogsUntilItsContextEnds(t *testing.T) {
 	c := routingCases(t)["deepseek/deepseek-v4-flash@off_peak"]
 	at := caseAt(t, c)
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		h := pipeShadowEdge(t)
 		h.clock.set(at)
 		py := pythonOf(c)

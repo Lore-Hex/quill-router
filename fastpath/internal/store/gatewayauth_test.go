@@ -167,6 +167,7 @@ func leasedRows(scope string) (gwauth.AuthorizationRow, gwauth.ReservationRow) {
 		r.IdempotencyScope = scope
 	}
 	if shared != nil {
+		neverSent.end()
 		if err := seedLeaseErr(context.Background(), shared, a.WorkspaceID, a.LeaseID, nil, nil); err != nil {
 			panic(err)
 		}
@@ -751,81 +752,6 @@ const (
 	executeStreamingMethod = "/google.spanner.v1.Spanner/ExecuteStreamingSql"
 )
 
-// rollBack ends a transaction a test has answered with an error of its own.
-// An error from Spanner to a commit, or an Aborted at any call, means the
-// transaction is over, so the client (v1.88) sends no Rollback after one. A
-// made-up error leaves it open, and the emulator runs one read-write
-// transaction at a time: a new one aborts the open one with a probability of
-// 20% and is itself aborted otherwise. So whatever must write next retries on
-// luck, for minutes at worst.
-func rollBack(ctx context.Context, cc *grpc.ClientConn, session string, transaction []byte) error {
-	if len(transaction) == 0 {
-		return errors.New("no transaction to roll back")
-	}
-	// The call answered may have ended with its context.
-	_, err := spannerpb.NewSpannerClient(cc).Rollback(context.WithoutCancel(ctx),
-		&spannerpb.RollbackRequest{Session: session, TransactionId: transaction})
-	return err
-}
-
-// rollBackCommit is rollBack of the transaction a commit's request names.
-func rollBackCommit(ctx context.Context, cc *grpc.ClientConn, req any) error {
-	cr, ok := req.(*spannerpb.CommitRequest)
-	if !ok {
-		return fmt.Errorf("%T is not a commit's request", req)
-	}
-	return rollBack(ctx, cc, cr.GetSession(), cr.GetTransactionId())
-}
-
-// rollBackStore is a store of db's database through a client of its own, and
-// a function that rolls back the last transaction its reads began: for a test
-// that aborts a transaction from inside its callback.
-func rollBackStore(t *testing.T, db *spanner.Client) (*Store, func() error) {
-	t.Helper()
-	var mu sync.Mutex
-	var conn *grpc.ClientConn
-	var session string
-	var transaction []byte
-	client, err := emulator.Client(context.Background(), path.Base(db.DatabaseName()),
-		option.WithGRPCDialOption(grpc.WithChainStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc,
-			cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
-			st, err := streamer(ctx, desc, cc, method, opts...)
-			if err != nil {
-				return st, err
-			}
-			var reading string
-			return &rpcStream{
-				ClientStream: st,
-				note: func(m any) {
-					if req, ok := m.(*spannerpb.ReadRequest); ok {
-						reading = req.GetSession()
-					}
-				},
-				noteRecv: func(m any) {
-					rs, ok := m.(*spannerpb.PartialResultSet)
-					if id := rs.GetMetadata().GetTransaction().GetId(); ok && len(id) > 0 {
-						mu.Lock()
-						conn, session, transaction = cc, reading, id
-						mu.Unlock()
-					}
-				},
-			}, nil
-		})))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(client.Close)
-	s, err := New(client, testConfig())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return s, func() error {
-		mu.Lock()
-		defer mu.Unlock()
-		return rollBack(context.Background(), conn, session, transaction)
-	}
-}
-
 // fault decides, for each call a client makes, what happens: it may
 // forward the call (invoke), answer instead of it, or both. A streaming
 // call's invoke opens the stream.
@@ -833,12 +759,14 @@ type fault func(ctx context.Context, method string, call int, invoke func() erro
 
 // faultStore is a store of the shared database through a client of its own
 // whose calls go through f; call counts each method's calls, from 1. The
-// client closes when the test ends. A commit f answers without forwarding
-// has its transaction rolled back (rollBack says why).
+// client closes when the test ends.
 func faultStore(t *testing.T, f fault) (*Store, *spanner.Client) {
 	t.Helper()
 	s, c := openFaultStore(t, f)
-	t.Cleanup(c.Close)
+	t.Cleanup(func() {
+		neverSent.end() // a closed client can send no Rollback
+		c.Close()
+	})
 	return s, c
 }
 
@@ -854,28 +782,23 @@ func openFaultStore(t *testing.T, f fault) (*Store, *spanner.Client) {
 	}
 	var mu sync.Mutex
 	calls := map[string]int{}
-	ended := map[string]bool{} // the transactions a forwarded commit, or a rollback here, has ended
 	interceptor := func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn,
 		invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		mu.Lock()
 		calls[method]++
 		n := calls[method]
 		mu.Unlock()
-		forwarded := false
+		var sent atomic.Bool
 		err := f(ctx, method, n, func() error {
-			forwarded = true
+			sent.Store(true)
 			return invoker(ctx, method, req, reply, cc, opts...)
 		})
-		if cr, ok := req.(*spannerpb.CommitRequest); ok {
-			id := string(cr.GetTransactionId())
-			mu.Lock()
-			open := !ended[id]
-			ended[id] = true
-			mu.Unlock()
-			if open && !forwarded {
-				if rerr := rollBackCommit(ctx, cc, req); rerr != nil {
-					return fmt.Errorf("rolling back a commit answered %v: %w", err, rerr)
-				}
+		if commit, ok := req.(*spannerpb.CommitRequest); ok && err != nil && !sent.Load() {
+			neverSent.add(cc, commit)
+			if status.Code(err) == codes.Aborted {
+				// Spanner has ended the transaction it answers so, and the
+				// client begins another.
+				neverSent.end()
 			}
 		}
 		return err
@@ -900,11 +823,108 @@ func openFaultStore(t *testing.T, f fault) (*Store, *spanner.Client) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(neverSent.end)
 	s, err := New(c, testConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
 	return s, c
+}
+
+// neverSent are the commits a fault refused without sending them. Such a
+// commit leaves its transaction open, since the client does not roll back
+// after a commit's error, and the emulator runs one read-write transaction a
+// database at a time: the next one is aborted, again and again, until the
+// emulator gives the open one up, which can take minutes.
+var neverSent unsentCommits
+
+type unsentCommits struct {
+	mu   sync.Mutex
+	open map[string]unsentCommit // by transaction
+}
+
+type unsentCommit struct {
+	cc  *grpc.ClientConn
+	req *spannerpb.RollbackRequest
+}
+
+func (u *unsentCommits) add(cc *grpc.ClientConn, commit *spannerpb.CommitRequest) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.open == nil {
+		u.open = map[string]unsentCommit{}
+	}
+	id := commit.GetTransactionId()
+	u.open[string(id)] = unsentCommit{cc, &spannerpb.RollbackRequest{Session: commit.GetSession(), TransactionId: id}}
+}
+
+// end rolls back each one's transaction, so it must run before their client
+// closes. An error is no matter: the client can have sent the commit again
+// since.
+func (u *unsentCommits) end() {
+	u.mu.Lock()
+	open := u.open
+	u.open = nil
+	u.mu.Unlock()
+	for _, c := range open {
+		ctx, cancel := context.WithTimeout(context.Background(), guard)
+		_, _ = spannerpb.NewSpannerClient(c.cc).Rollback(ctx, c.req)
+		cancel()
+	}
+}
+
+// rollBackStore is a store of db's database through a client of its own, and
+// a function that rolls back the last transaction its reads began: for a test
+// that aborts a transaction from inside its callback. The client does not roll
+// back after an Aborted, so the transaction would stay open, as neverSent says
+// of a commit's.
+func rollBackStore(t *testing.T, db *spanner.Client) (*Store, func() error) {
+	t.Helper()
+	var mu sync.Mutex
+	var conn *grpc.ClientConn
+	var last *spannerpb.RollbackRequest
+	client, err := emulator.Client(context.Background(), path.Base(db.DatabaseName()),
+		option.WithGRPCDialOption(grpc.WithChainStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc,
+			cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+			st, err := streamer(ctx, desc, cc, method, opts...)
+			if err != nil {
+				return st, err
+			}
+			var session string
+			return &rpcStream{
+				ClientStream: st,
+				note: func(m any) {
+					if req, ok := m.(*spannerpb.ReadRequest); ok {
+						session = req.GetSession()
+					}
+				},
+				noteRecv: func(m any) {
+					rs, ok := m.(*spannerpb.PartialResultSet)
+					if id := rs.GetMetadata().GetTransaction().GetId(); ok && len(id) > 0 {
+						mu.Lock()
+						conn, last = cc, &spannerpb.RollbackRequest{Session: session, TransactionId: id}
+						mu.Unlock()
+					}
+				},
+			}, nil
+		})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	s, err := New(client, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		if last == nil {
+			return errors.New("no transaction to roll back")
+		}
+		_, err := spannerpb.NewSpannerClient(conn).Rollback(context.Background(), last)
+		return err
+	}
 }
 
 // dropFirstCommitAnswer applies the first commit and answers it with code
@@ -2493,7 +2513,7 @@ func TestLeaseRefusalClassificationByRunCount(t *testing.T) {
 		guardRead atomic.Int32
 		readBack  atomic.Int32
 	}
-	countedStore := func(t *testing.T, onFirstCommit func(invoke, rollBack func() error) error) (*Store, *retryCounts) {
+	countedStore := func(t *testing.T, onFirstCommit func(invoke func() error, rollBack func()) error) (*Store, *retryCounts) {
 		t.Helper()
 		counts := &retryCounts{}
 		prevBegun := leasedBegun
@@ -2506,7 +2526,10 @@ func TestLeaseRefusalClassificationByRunCount(t *testing.T) {
 				req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 				invoke := func() error { return invoker(ictx, method, req, reply, cc, opts...) }
 				if method == commitMethod && counts.commits.Add(1) == 1 {
-					return onFirstCommit(invoke, func() error { return rollBackCommit(ictx, cc, req) })
+					return onFirstCommit(invoke, func() {
+						neverSent.add(cc, req.(*spannerpb.CommitRequest))
+						neverSent.end()
+					})
 				}
 				return invoke()
 			})),
@@ -2571,7 +2594,7 @@ func TestLeaseRefusalClassificationByRunCount(t *testing.T) {
 	// -> read-back finds our open row -> Landed (never AdmitFloor).
 	t.Run("run 1 lands then census raises floor before run 2", func(t *testing.T) {
 		a, r := leasedRows("")
-		s, counts := countedStore(t, func(invoke, _ func() error) error {
+		s, counts := countedStore(t, func(invoke func() error, _ func()) error {
 			if err := invoke(); err != nil {
 				return err
 			}
@@ -2596,7 +2619,7 @@ func TestLeaseRefusalClassificationByRunCount(t *testing.T) {
 	// read-back sees settled row (!isOurs) -> Unknown (never LeaseRetired).
 	t.Run("run 1 lands, row settles and lease retires before run 2", func(t *testing.T) {
 		a, r := leasedRows("")
-		s, counts := countedStore(t, func(invoke, _ func() error) error {
+		s, counts := countedStore(t, func(invoke func() error, _ func()) error {
 			if err := invoke(); err != nil {
 				return err
 			}
@@ -2621,10 +2644,8 @@ func TestLeaseRefusalClassificationByRunCount(t *testing.T) {
 	// hits errLeaseRetired -> Unknown -> read-back finds nothing -> Unknown.
 	t.Run("run 1 aborts without applying then lease retires before run 2", func(t *testing.T) {
 		a, r := leasedRows("")
-		s, counts := countedStore(t, func(_, rollBack func() error) error {
-			if err := rollBack(); err != nil {
-				return err
-			}
+		s, counts := countedStore(t, func(_ func() error, rollBack func()) error {
+			rollBack()
 			if _, err := shared.Apply(ctx, []*spanner.Mutation{spanner.Update("tr_lease",
 				[]string{"workspace_id", "lease_id", "retire_at"},
 				[]any{a.WorkspaceID, a.LeaseID, a.CreatedAt.Add(time.Minute)})}); err != nil {
@@ -2967,7 +2988,7 @@ func TestRetirementRacingLeasedInsert(t *testing.T) {
 		}
 		settleAuthRowOn(t, shared, tmp)
 
-		waitCtx, cancelWait := context.WithTimeout(ctx, 30*time.Second)
+		waitCtx, cancelWait := context.WithTimeout(ctx, guard)
 		defer cancelWait()
 		runRetire := make(chan struct{}, 1)
 		retireDone := make(chan RetireResult, 1)

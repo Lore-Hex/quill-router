@@ -727,7 +727,6 @@ func TestATerminalIsRetriedAsTheEnclaveDoes(t *testing.T) {
 		}
 
 		lost := admitting(t)
-		lost.takes = 0 // the times below are exact
 		lost.terminal = func(int) (frontdoor.TerminalAnswer, error) {
 			return frontdoor.TerminalAnswer{Status: frontdoor.Failed}, nil
 		}
@@ -754,12 +753,12 @@ func TestATerminalIsRetriedAsTheEnclaveDoes(t *testing.T) {
 				t.Fatalf("refund attempt %d is %+v, the first %+v", i+1, r, lost.refunds[0])
 			}
 		}
-		// Each queued attempt waits its exact delay, in order, after the one
-		// before it.
+		// Each queued attempt waits its exact delay, in order, after the
+		// answer to the one before it.
 		for k, d := range cfg.RetryDelays {
-			if gap := lost.at["refund"][k+1].Sub(lost.at["refund"][k]); gap != d {
-				t.Fatalf("attempt %d %v after the one before it, its delay %v, the delays %v", k+2, gap, d,
-					cfg.RetryDelays)
+			if gap := lost.at["refund"][k+1].Sub(lost.at["refund"][k]); gap != lost.takes+d {
+				t.Fatalf("attempt %d %v after the one before it, answered in %v, its delay %v, the delays %v", k+2, gap,
+					lost.takes, d, cfg.RetryDelays)
 			}
 		}
 		echoed(t, lost)

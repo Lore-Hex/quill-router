@@ -6764,7 +6764,11 @@ def _gateway_byok_payload(byok_config: Any | None, workspace_id: str) -> dict[st
         }
     envelope_provider = str(byok_config.provider)
     return {
-        "byok_secret_ref": byok_config.secret_ref,
+        # Older gateways resolve environment aliases. Never forward one,
+        # even from a stored legacy row or a replayed authorization.
+        "byok_secret_ref": (
+            None if byok_config.secret_ref.strip().lower().startswith("env://") else byok_config.secret_ref
+        ),
         "byok_encrypted_secret": encrypted_secret_payload(byok_config.encrypted_secret),
         "byok_cache_key": byok_cache_key(
             byok_config.encrypted_secret,

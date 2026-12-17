@@ -32,10 +32,15 @@ def test_friendli_serverless_is_policy_zdr(monkeypatch, client):
     assert "friendli" in {r["provider"] for r in client.get("/v1/endpoints/zdr").json()["data"]}
 
 
+@pytest.mark.parametrize("provider, model, native", [
+    ("friendli", MODEL, "zai-org/GLM-5.3"),
+    ("phala", "moonshotai/kimi-k3", "moonshotai/kimi-k3"),
+    ("phala", "phala/qwen4-35b-a3b-uncensored", "phala/qwen4-35b-a3b-uncensored"),
+])
 @pytest.mark.parametrize("region", [*GCP, "southamerica-east1", "eu-west-1", "eu-west-3", "uaenorth", "australiaeast", ""])
-def test_only_managed_friendli_needs_the_upgraded_fleet(monkeypatch, region):
-    managed = serve_on_fixture_route(monkeypatch, MODEL, "friendli", author="z-ai", upstream_id="zai-org/GLM-5.3")
-    byok = replace(managed, id=f"{MODEL}@friendli/byok", usage_type="BYOK")
+def test_only_the_managed_key_needs_the_upgraded_fleet(monkeypatch, region, provider, model, native):
+    managed = serve_on_fixture_route(monkeypatch, model, provider, author=model.split("/")[0], upstream_id=native)
+    byok = replace(managed, id=f"{model}@{provider}/byok", usage_type="BYOK")
     monkeypatch.setenv("TR_ENVIRONMENT", "production")
     monkeypatch.delenv("TR_PRIMARY_REGION", raising=False)
     monkeypatch.setenv("TR_SERVING_REGION", region)
@@ -43,9 +48,9 @@ def test_only_managed_friendli_needs_the_upgraded_fleet(monkeypatch, region):
     apply_gateway_admission_holds({}, endpoints)
     assert (managed.id in endpoints) == (region in GCP or region == "southamerica-east1")
     assert byok.id in endpoints
-    assert credential_available_from_gateway_region("friendli", "Credits", region) == (region in GCP)
-    assert credential_available_from_gateway_region("friendli", "BYOK", region)
-    assert not credential_available_from_gateway_region("friendli", "Credits", None)
+    assert credential_available_from_gateway_region(provider, "Credits", region) == (region in GCP)
+    assert credential_available_from_gateway_region(provider, "BYOK", region)
+    assert not credential_available_from_gateway_region(provider, "Credits", None)
     assert _gateway_regions(managed).only == GCP
     assert _gateway_regions(managed).requires_explicit_origin
     assert _gateway_regions(byok).only is None

@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"cloud.google.com/go/spanner"
@@ -28,6 +29,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/settlelog"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
@@ -79,15 +81,12 @@ type flaky struct {
 	lostCommits, lostStops         int
 	lostCloses                     int
 	commitErr                      error
-	failLoadOf                     map[string]int // by lease ID
 	// gone makes ReadLease find no lease.
 	gone      bool
 	failStage int
 	commits   [][]store.CommitRequest
-	// finding, when set, is told of each FindLease, which then waits for
-	// found to close, whatever its context; staging and staged do as much
-	// for StageRecords.
-	finding, found  chan struct{}
+	// staging, when set, is told of each StageRecords, which then waits for
+	// staged to close, whatever its context.
 	staging, staged chan struct{}
 	onLoad          func(error)
 }
@@ -105,13 +104,6 @@ func (f *flaky) take(n *int) bool {
 var errInjected = errors.New("a failure the test injected")
 
 func (f *flaky) FindLease(ctx context.Context, id string) (store.LeaseRef, error) {
-	if f.finding != nil {
-		select {
-		case f.finding <- struct{}{}:
-		default:
-		}
-		<-f.found
-	}
 	if f.take(&f.failFind) {
 		return store.LeaseRef{}, errInjected
 	}
@@ -143,13 +135,7 @@ func (f *flaky) StageRecords(ctx context.Context, rs []store.StagedRecord) ([]er
 }
 
 func (f *flaky) Load(ctx context.Context, ref store.LeaseRef) (store.Loaded, error) {
-	f.mu.Lock()
-	of := f.failLoadOf[ref.LeaseID] > 0
-	if of {
-		f.failLoadOf[ref.LeaseID]--
-	}
-	f.mu.Unlock()
-	if of || f.take(&f.failLoad) {
+	if f.take(&f.failLoad) {
 		return store.Loaded{}, errInjected
 	}
 	got, err := f.Store.Load(ctx, ref)
@@ -157,15 +143,6 @@ func (f *flaky) Load(ctx context.Context, ref store.LeaseRef) (store.Loaded, err
 		f.onLoad(err)
 	}
 	return got, err
-}
-
-func (f *flaky) failLoads(lease string, n int) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.failLoadOf == nil {
-		f.failLoadOf = map[string]int{}
-	}
-	f.failLoadOf[lease] = n
 }
 
 func (f *flaky) StopForGap(ctx context.Context, ref store.LeaseRef, version, seq int64) (bool, time.Time, error) {
@@ -634,23 +611,34 @@ func (s fakeSource) Receive(ctx context.Context, handle func(context.Context, De
 // TestRunCommitsOnItsOwn: Run commits every CommitEvery, and returns once
 // ctx ends.
 func TestRunCommitsOnItsOwn(t *testing.T) {
-	f := newRuntimeFixture(t)
-	rt := f.runtime(func(c *Config) { c.CommitEvery = 5 * time.Millisecond })
-	ds := []*fakeDelivery{on(t, f.ref, settle(1, "a", 40, 0)), on(t, f.ref, settle(2, "b", 7, 0))}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- rt.Run(ctx, fakeSource{ds}) }()
-	deadline := time.Now().Add(10 * time.Second)
-	for !slices.Equal(acks(ds...), []int{1, 1}) {
-		if time.Now().After(deadline) {
-			t.Fatalf("acknowledged %v", acks(ds...))
+	bubble.Test(t, func(t *testing.T) {
+		rt, _, refs := offline(t, 1, func(c *Config) { c.CommitEvery = 5 * time.Millisecond })
+		ds := []*fakeDelivery{on(t, refs[0], settle(1, "a", 40, 0)), on(t, refs[0], settle(2, "b", 7, 0))}
+		later := on(t, refs[0], settle(3, "c", 7, 0))
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- rt.Run(ctx, fakeSource{ds}) }()
+		acked := func(at string, want ...int) {
+			t.Helper()
+			synctest.Wait()
+			if got := acks(append(ds, later)...); !slices.Equal(got, want) {
+				t.Fatalf("acknowledged %s: %v, want %v", at, got, want)
+			}
 		}
-		time.Sleep(time.Millisecond)
-	}
-	cancel()
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
+		time.Sleep(5*time.Millisecond - 1)
+		acked("before the first round", 0, 0, 0)
+		time.Sleep(1)
+		acked("at the first round", 1, 1, 0)
+		handleAll(rt, later)
+		time.Sleep(5*time.Millisecond - 1)
+		acked("before the second round", 1, 1, 0)
+		time.Sleep(1)
+		acked("at the second round", 1, 1, 1)
+		cancel()
+		if err := atOnce(t, "Run, its context ended", done); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 // TestACommitsFaultsAreTold: a person is told of an audit fault, and of a
@@ -705,39 +693,47 @@ func TestALeaseStoppedAtAGapIsDone(t *testing.T) {
 // and whose reads then keep failing, leaves the round to commit the other
 // leases, and is read again once Spanner answers.
 func TestAFailedReadAgainHoldsUpOnlyItsLease(t *testing.T) {
-	f := newRuntimeFixture(t)
-	rt := f.runtime(func(c *Config) { c.MaxBatch = 2 })
-	other := f.runtime()
-	refs := []store.LeaseRef{f.ref, f.grant(), f.grant()}
-	a1 := on(t, refs[0], settle(1, "a", 40, 0))
-	handleAll(rt, a1) // rt reads lease A at version 0
-	handleAll(other, on(t, refs[0], settle(1, "a", 40, 0)))
-	round(other) // A at version 1: rt's commit of it will be refused
-	a2, b1, c1 := on(t, refs[0], settle(2, "b", 7, 0)), on(t, refs[1], settle(1, "a", 40, 0)), on(t, refs[2], settle(1, "a", 40, 0))
-	handleAll(rt, a2, b1, c1)
-	f.store.failLoads(refs[0].LeaseID, 1_000_000)
-	done := make(chan struct{})
-	go func() {
-		rt.commitAll(context.Background())
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("a lease whose reads fail held up the round")
-	}
-	if got := acks(b1, c1); !slices.Equal(got, []int{1, 1}) {
-		t.Fatalf("the other leases' records: acknowledged %v", got)
-	}
-	f.store.failLoads(refs[0].LeaseID, 0)
-	rt.workers.Wait()
-	round(rt)
-	if got := acks(a1, a2); !slices.Equal(got, []int{1, 1}) {
-		t.Fatalf("lease A's records once read again: acknowledged %v", got)
-	}
-	if l, err := f.s.Load(context.Background(), refs[0]); err != nil || l.Lease.AppliedSeq != 2 || l.Lease.Consumed != 47 {
-		t.Fatalf("lease A: %+v %v", l.Lease, err)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		var failing atomic.Pointer[store.LeaseRef]
+		var failed atomic.Int32
+		rt, ms, refs := offline(t, 3, func(c *Config) {
+			s := c.Store
+			c.MaxBatch = 2
+			c.Store = &funcStore{Store: s, load: func(ctx context.Context, ref store.LeaseRef) (store.Loaded, error) {
+				if f := failing.Load(); f != nil && *f == ref {
+					failed.Add(1)
+					return store.Loaded{}, errInjected
+				}
+				return s.Load(ctx, ref)
+			}}
+		})
+		other, _, _ := newOfflineRuntime(t, ms, &fakeClock{}, func(c *Config) { c.Clock = ms.now })
+		a1 := on(t, refs[0], settle(1, "a", 40, 0))
+		handleAll(rt, a1) // rt reads lease A at version 0
+		handleAll(other, on(t, refs[0], settle(1, "a", 40, 0)))
+		round(other) // A at version 1: rt's commit of it will be refused
+		a2, b1, c1 := on(t, refs[0], settle(2, "b", 7, 0)), on(t, refs[1], settle(1, "a", 40, 0)), on(t, refs[2], settle(1, "a", 40, 0))
+		handleAll(rt, a2, b1, c1)
+		failing.Store(&refs[0])
+		noTime(t, "the round", func() { rt.commitAll(context.Background()) })
+		if got := acks(a1, a2, b1, c1); !slices.Equal(got, []int{0, 0, 1, 1}) {
+			t.Fatalf("the round acknowledged %v, want the other leases' records alone", got)
+		}
+		synctest.Wait()
+		if failed.Load() == 0 {
+			t.Fatal("lease A was not read again")
+		}
+		failing.Store(nil)
+		rt.workers.Wait()
+		round(rt)
+		if got := acks(a1, a2); !slices.Equal(got, []int{1, 1}) {
+			t.Fatalf("lease A's records once read again: acknowledged %v", got)
+		}
+		if l, _, money, _ := ms.snapshot(refs[0]); l.AppliedSeq != 2 || l.CommitVersion != 2 ||
+			!slices.Equal(money, []store.MoneyOp{{Book: true, Charge: 40}, {Book: true, Charge: 7}}) {
+			t.Fatalf("lease A: %+v, its money %+v", l, money)
+		}
+	})
 }
 
 // TestALostCommitStillTells: a commit that stored a fault, and whose answer
@@ -822,29 +818,25 @@ func TestAClosedLeasesRecordsAreAcknowledged(t *testing.T) {
 // again returns at once, though a handler holds the lease; the worker reads
 // it once the handler lets it go.
 func TestARecoveryNeverWaitsForTheLease(t *testing.T) {
-	f := newRuntimeFixture(t)
-	rt := f.runtime()
-	d := on(t, f.ref, settle(1, "a", 40, 0))
-	handleAll(rt, d)
-	h := rt.held(f.ref.LeaseID)
-	h.mu.Lock()
-	h.lease, h.recovering = nil, true // as the round leaves a lease whose commit was refused
-	started := make(chan struct{})
-	go func() {
-		rt.recover(context.Background(), h)
-		close(started)
-	}()
-	select {
-	case <-started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("starting a lease's read again waited for the handler that holds it")
-	}
-	h.mu.Unlock()
-	rt.workers.Wait()
-	round(rt)
-	if d.acked() != 1 {
-		t.Fatalf("the lease read again: acknowledged %d", d.acked())
-	}
+	bubble.Test(t, func(t *testing.T) {
+		rt, _, refs := offline(t, 1)
+		d := on(t, refs[0], settle(1, "a", 40, 0))
+		handleAll(rt, d)
+		h := rt.held(refs[0].LeaseID)
+		h.mu.Lock()
+		release := sync.OnceFunc(h.mu.Unlock)
+		defer release()                   // for the worker, if the test fails
+		h.lease, h.recovering = nil, true // as the round leaves a lease whose commit was refused
+		// A worker that waits for the lease keeps the clock still, so a call
+		// that waited for its worker would never return.
+		noTime(t, "starting a lease's read again", func() { rt.recover(context.Background(), h) })
+		release()
+		rt.workers.Wait()
+		round(rt)
+		if d.acked() != 1 {
+			t.Fatalf("the lease read again: acknowledged %d", d.acked())
+		}
+	})
 }
 
 // TestADoneLeasesReadTellsItsRow: a member that reads a lease stopped at a
@@ -886,30 +878,61 @@ func (s leftSource) Receive(ctx context.Context, handle func(context.Context, De
 
 // TestRunWaitsForItsHandlers: Run returns only once a handler its source
 // left running has ended. The handler is held in a read that does not end
-// with ctx; Run waits for it past ctx's end, and returns once it ends.
+// with ctx; Run waits for it past ctx's end, however long, and returns as it
+// ends.
 func TestRunWaitsForItsHandlers(t *testing.T) {
-	f := newRuntimeFixture(t)
-	f.store.finding, f.store.found = make(chan struct{}, 1), make(chan struct{})
-	rt := f.runtime()
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- rt.Run(ctx, leftSource{d: on(t, f.ref, settle(1, "a", 40, 0))}) }()
-	<-f.store.finding
-	cancel()
-	select {
-	case <-done:
-		t.Fatal("Run returned while its handler ran")
-	case <-time.After(300 * time.Millisecond):
+	for _, runs := range []time.Duration{0, time.Hour} {
+		t.Run(runs.String(), func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				held := &heldFind{finding: make(chan struct{}), found: make(chan struct{})}
+				rt, ms, refs := offline(t, 1, func(c *Config) {
+					c.stall = 2 * time.Hour
+					held.Store, c.Store = c.Store, held
+				})
+				ctx, cancel := context.WithCancel(context.Background())
+				done := make(chan error, 1)
+				go func() { done <- rt.Run(ctx, leftSource{d: on(t, refs[0], settle(1, "a", 40, 0))}) }()
+				<-held.finding
+				cancel()
+				time.Sleep(runs)
+				synctest.Wait()
+				select {
+				case err := <-done:
+					t.Fatalf("Run returned %v while its handler ran", err)
+				default:
+				}
+				close(held.found)
+				synctest.Wait()
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Fatal(err)
+					}
+				default:
+					t.Fatal("Run did not return as its handler ended")
+				}
+				if n := ms.getLoadCalls(); n != 0 {
+					t.Fatalf("the lease was loaded %d times after its read failed", n)
+				}
+			})
+		})
 	}
-	close(f.store.found)
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("Run did not return once its handler ended")
+}
+
+// heldFind is a store whose one FindLease closes finding, then waits for
+// found to close, whatever its context, and fails if that has ended.
+type heldFind struct {
+	Store
+	finding, found chan struct{}
+}
+
+func (h *heldFind) FindLease(ctx context.Context, id string) (store.LeaseRef, error) {
+	close(h.finding)
+	<-h.found
+	if err := ctx.Err(); err != nil {
+		return store.LeaseRef{}, err
 	}
+	return h.Store.FindLease(ctx, id)
 }
 
 // TestABehindReadTellsWhatTheRowHolds: a member that read the lease open
@@ -2255,6 +2278,21 @@ func (s *redeliveringSource) stop() {
 		close(s.closeCh)
 	}
 	s.mu.Unlock()
+}
+
+// returnsAtOnce is for a bubble: a Run whose source has returned ends with no
+// time gone by.
+func returnsAtOnce(t *testing.T, done <-chan error) {
+	t.Helper()
+	synctest.Wait()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("Run: %v", err)
+		}
+	default:
+		t.Fatal("Run did not return as its source did")
+	}
 }
 
 func (s *redeliveringSource) Receive(ctx context.Context, handle func(context.Context, Delivery)) error {
@@ -4412,7 +4450,7 @@ func (w *leaseLockWatcher) reset() {
 func (w *leaseLockWatcher) wait(t *testing.T, caller, leaseID string, earlyDone <-chan struct{}, what string) {
 	t.Helper()
 	key := caller + ":" + leaseID
-	timer := time.NewTimer(5 * time.Second)
+	timer := time.NewTimer(guard)
 	defer timer.Stop()
 	for {
 		w.mu.Lock()
@@ -4429,7 +4467,7 @@ func (w *leaseLockWatcher) wait(t *testing.T, caller, leaseID string, earlyDone 
 		case <-earlyDone:
 			t.Fatalf("%s returned before contending on mutex", what)
 		case <-timer.C:
-			t.Fatalf("%s did not contend on %s within 5s", what, key)
+			t.Fatalf("%s did not contend on %s", what, key)
 		}
 	}
 }
@@ -4455,7 +4493,7 @@ func assertPacksWinners(t *testing.T, label string, packs []store.Pack, wantPack
 
 func TestDrainCapacityPauseDeterministic(t *testing.T) {
 	for _, mode := range []string{"success", "refusal", "lost_reply"} {
-		t.Run(mode, func(t *testing.T) {
+		t.Run(mode, bubbled(func(t *testing.T) {
 			ms := newMemStore()
 			r := store.LeaseRef{Workspace: "ws-dp", LeaseID: "L-dp"}
 			ms.addLease(store.Lease{
@@ -4499,6 +4537,8 @@ func TestDrainCapacityPauseDeterministic(t *testing.T) {
 			}
 			h := rt.held(r.LeaseID)
 			h.mu.Lock()
+			release := sync.OnceFunc(h.mu.Unlock)
+			defer release() // for the round, if the test fails
 			if !h.drainPaused || !h.capacityPaused.Load() || !h.cursor.IsZero() || h.applied != 4 {
 				t.Fatalf("paused state: drainPaused=%v cap=%v cursor=%v applied=%d",
 					h.drainPaused, h.capacityPaused.Load(), h.cursor, h.applied)
@@ -4534,12 +4574,12 @@ func TestDrainCapacityPauseDeterministic(t *testing.T) {
 				round(rt)
 				close(done)
 			}()
-			lockW.wait(t, "commitAll", r.LeaseID, done, "contended commitAll")
+			noTime(t, "contending", func() { lockW.wait(t, "commitAll", r.LeaseID, done, "contended commitAll") })
 			if got := len(ms.getCommits()); got != 0 {
 				t.Fatalf("commit ran while h.mu was held: %d calls", got)
 			}
-			h.mu.Unlock()
-			within(t, 5*time.Second, "contended commitAll", func() { <-done })
+			release()
+			noTime(t, "contended commitAll", func() { <-done })
 
 			if mode == "success" {
 				if !slices.Equal(acks(t1, t2, t3, t4), []int{1, 1, 1, 1}) || !slices.Equal(ackOrder, []int{1, 2, 3, 4}) {
@@ -4569,7 +4609,7 @@ func TestDrainCapacityPauseDeterministic(t *testing.T) {
 				t.Fatal("T5 not acked")
 			}
 			assertPacksWinners(t, mode+" final", ms.leases[r].packs, 2, map[string]string{"a1": "d1", "a2": "d2"})
-		})
+		}))
 	}
 }
 
@@ -4579,7 +4619,7 @@ func TestDrainCapacityPauseDeterministic(t *testing.T) {
 // exact committed Winners, and MoneyOp slices). Exact donor reservations,
 // credit usage, and CheckWinners live in TestM3AmbiguousPrimaryAndSoloRepliesEmulator.
 func TestLostReplyPausedSuffixFIFOOffline(t *testing.T) {
-	runAmbiguousReplyScenario(t, func(t *testing.T) ambiguousBackend {
+	runAmbiguousReplyScenario(t, instant, func(t *testing.T) ambiguousBackend {
 		ms := newMemStore()
 		rA := store.LeaseRef{Workspace: "ws-a", LeaseID: "A"}
 		rB := store.LeaseRef{Workspace: "ws-b", LeaseID: "B"}
@@ -4613,97 +4653,97 @@ func TestLostReplyPausedSuffixFIFOOffline(t *testing.T) {
 func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 	// (a) Slow-success serial split batches exceeding stall while each call is under deadline.
 	t.Run("slow-success multi-batch round does not stall", func(t *testing.T) {
-		ms := newMemStore()
-		t0 := time.Date(2026, 12, 16, 1, 5, 10, 0, time.UTC)
-		clock := &fakeClock{t: t0}
-		ms.now = clock.now
-		const nLeases = 6
-		const perCall = 20 * time.Millisecond
-		const stall = 80 * time.Millisecond
-		for i := range nLeases {
-			r := store.LeaseRef{Workspace: "ws-ss", LeaseID: fmt.Sprintf("L%d", i)}
-			ms.addLease(store.Lease{Ref: r, State: "open", Allocation: 1000, Granted: 1000})
-		}
-		ms.onCommit = func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
-			// Each call finishes in 20ms (< stall=80ms, < deadline=500ms); 6 serial calls = 120ms > stall.
-			timer := time.NewTimer(perCall)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return nil, time.Time{}, ctx.Err(), true
-			case <-timer.C:
+		bubble.Test(t, func(t *testing.T) {
+			ms := newMemStore()
+			t0 := time.Date(2026, 12, 16, 1, 5, 10, 0, time.UTC)
+			clock := &fakeClock{t: t0}
+			ms.now = clock.now
+			const nLeases = 6
+			const perCall = 20 * time.Millisecond
+			const stall = 80 * time.Millisecond
+			for i := range nLeases {
+				r := store.LeaseRef{Workspace: "ws-ss", LeaseID: fmt.Sprintf("L%d", i)}
+				ms.addLease(store.Lease{Ref: r, State: "open", Allocation: 1000, Granted: 1000})
 			}
-			clock.advance(perCall)
-			ms.mu.Lock()
-			res, ts := ms.applyCommitLocked(reqs)
-			ms.mu.Unlock()
-			return res, ts, nil, true
-		}
-		rt, _, _ := newOfflineRuntime(t, ms, clock, func(c *Config) {
-			c.CommitEvery = 10 * time.Millisecond
-			c.deadline = 500 * time.Millisecond
-			c.stall = stall
-			c.maxCommitMutations = 50 // force 1 lease per batch
+			ms.onCommit = func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
+				// Each call finishes in 20ms (< stall=80ms, < deadline=500ms); 6 serial calls = 120ms > stall.
+				timer := time.NewTimer(perCall)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, time.Time{}, ctx.Err(), true
+				case <-timer.C:
+				}
+				clock.advance(perCall)
+				ms.mu.Lock()
+				res, ts := ms.applyCommitLocked(reqs)
+				ms.mu.Unlock()
+				return res, ts, nil, true
+			}
+			rt, _, _ := newOfflineRuntime(t, ms, clock, func(c *Config) {
+				c.CommitEvery = 10 * time.Millisecond
+				c.deadline = 500 * time.Millisecond
+				c.stall = stall
+				c.maxCommitMutations = 50 // force 1 lease per batch
+			})
+			rt.InitTally(t0.Add(-10 * time.Second))
+			ackedCh := make(chan string, nLeases)
+			var ds []*lapsingDelivery
+			var wantBatches [][]string
+			for i := range nLeases {
+				id := fmt.Sprintf("L%d", i)
+				wantBatches = append(wantBatches, []string{id})
+				rec := settle(1, "a", 1, 0)
+				rec.Lease = id
+				b, _ := record.Encode(rec)
+				d := &lapsingDelivery{msgID: id, lease: id, data: b, at: t0, onAck: func() { ackedCh <- id }}
+				ds = append(ds, d)
+				// Pre-apply synchronously before Run so all 6 leases execute in the same first round.
+				rt.handle(context.Background(), d)
+			}
+			src := newRedeliveringSource()
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			began := time.Now()
+			go func() { done <- rt.Run(ctx, src) }()
+			seenAcks := map[string]bool{}
+			within(t, "the acknowledgments", func() {
+				for range nLeases {
+					seenAcks[<-ackedCh] = true
+				}
+			})
+			// The round begins at the first tick, 10 ms, and is past the limit.
+			if took := time.Since(began); took != 130*time.Millisecond {
+				t.Fatalf("the records were acknowledged after %v, want 130ms", took)
+			}
+			synctest.Wait()
+			cancel()
+			if err := atOnce(t, "Run, its context ended", done); err != nil {
+				t.Fatalf("Run returned %v, want nil (no ErrCommitStalled)", err)
+			}
+			if len(seenAcks) != nLeases {
+				t.Fatalf("distinct acked leases = %v, want %d", seenAcks, nLeases)
+			}
+			for i, d := range ds {
+				if d.acked.Load() != 1 {
+					t.Fatalf("delivery %d acked %d, want 1", i, d.acked.Load())
+				}
+			}
+			if got := batchLeaseIDs(ms.getCommits()); !reflect.DeepEqual(got, wantBatches) {
+				t.Fatalf("commits = %v, want %v", got, wantBatches)
+			}
+			tl := rt.TakeTally(minuteEnd(t0), t0.Add(time.Minute), 60, false)
+			if tl.Attempts != nLeases || tl.Successes != nLeases || tl.Failures != 0 || tl.Skipped != 0 ||
+				tl.MaxBatch != 1 || tl.MaxRoundMs != (nLeases*perCall).Milliseconds() {
+				t.Fatalf("slow-success tally = %+v", tl)
+			}
 		})
-		rt.InitTally(t0.Add(-10 * time.Second))
-		ackedCh := make(chan string, nLeases)
-		var ds []*lapsingDelivery
-		var wantBatches [][]string
-		for i := range nLeases {
-			id := fmt.Sprintf("L%d", i)
-			wantBatches = append(wantBatches, []string{id})
-			rec := settle(1, "a", 1, 0)
-			rec.Lease = id
-			b, _ := record.Encode(rec)
-			d := &lapsingDelivery{msgID: id, lease: id, data: b, at: t0, onAck: func() { ackedCh <- id }}
-			ds = append(ds, d)
-			// Pre-apply synchronously before Run so all 6 leases execute in the same first round.
-			rt.handle(context.Background(), d)
-		}
-		src := newRedeliveringSource()
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan error, 1)
-		wallStart := time.Now()
-		go func() { done <- rt.Run(ctx, src) }()
-		seenAcks := map[string]bool{}
-		within(t, 5*time.Second, "all acks", func() {
-			for range nLeases {
-				id := <-ackedCh
-				seenAcks[id] = true
-			}
-		})
-		wallElapsed := time.Since(wallStart)
-		cancel()
-		var err error
-		within(t, 5*time.Second, "Run exit", func() { err = <-done })
-		if err != nil {
-			t.Fatalf("Run returned %v, want nil (no ErrCommitStalled)", err)
-		}
-		if wallElapsed < stall {
-			t.Fatalf("wallElapsed = %v < stall %v; watchdog was not spanned", wallElapsed, stall)
-		}
-		if len(seenAcks) != nLeases {
-			t.Fatalf("distinct acked leases = %v, want %d", seenAcks, nLeases)
-		}
-		for i, d := range ds {
-			if d.acked.Load() != 1 {
-				t.Fatalf("delivery %d acked %d, want 1", i, d.acked.Load())
-			}
-		}
-		if got := batchLeaseIDs(ms.getCommits()); !reflect.DeepEqual(got, wantBatches) {
-			t.Fatalf("commits = %v, want %v", got, wantBatches)
-		}
-		tl := rt.TakeTally(minuteEnd(t0), t0.Add(time.Minute), 60, false)
-		if tl.Attempts != nLeases || tl.Successes != nLeases || tl.Failures != 0 || tl.Skipped != 0 ||
-			tl.MaxBatch != 1 || tl.MaxRoundMs != (nLeases*perCall).Milliseconds() {
-			t.Fatalf("slow-success tally = %+v", tl)
-		}
 	})
 
 	// (b) Deterministic repeated lapses on both members with concurrent fresh
 	// deliveries while commits are suspended (offline orchestration against
 	// memStore; real donor/credit accounting is in TestM3RedeliverySuccessiveLapsesEmulator).
-	t.Run("repeated lapses and fresh deliveries no double booking", func(t *testing.T) {
+	t.Run("repeated lapses and fresh deliveries no double booking", instant(func(t *testing.T) {
 		ms := newMemStore()
 		r := store.LeaseRef{Workspace: "ws-redel", LeaseID: "L-redel"}
 		ms.addLease(store.Lease{Ref: r, State: "open", Granted: 100, Allocation: 100})
@@ -4736,10 +4776,10 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 				})
 			},
 		)
-	})
+	}))
 
 	// (c) Preceding-preflush fallback timing fixture (S28, S42) + slow-then-fast round.
-	t.Run("preceding-preflush fallback timing and max_round_ms", func(t *testing.T) {
+	t.Run("preceding-preflush fallback timing and max_round_ms", bubbled(func(t *testing.T) {
 		t0 := time.Date(2026, 12, 16, 1, 5, 10, 0, time.UTC)
 		clock := &fakeClock{t: t0}
 		ms := newMemStore()
@@ -4788,15 +4828,17 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 			rt.round(context.Background())
 			close(roundDone)
 		}()
-		barriers[0].wait(t, "primary preflush [A B]")
+		noTime(t, "primary preflush [A B]", func() { <-barriers[0].entered })
 		// Start concurrent handle on W while W.mu is held by commitAll.
 		go func() {
 			close(handleEntered)
 			rt.handle(context.Background(), on(t, store.LeaseRef{Workspace: "ws-W", LeaseID: "W"}, refund(2, "y")))
 			close(handleDone)
 		}()
-		within(t, 5*time.Second, "handleEntered", func() { <-handleEntered })
-		lockW.wait(t, "handle", "W", handleDone, "handle on W during preflush")
+		noTime(t, "handle on W", func() {
+			<-handleEntered
+			lockW.wait(t, "handle", "W", handleDone, "handle on W during preflush")
+		})
 		// Advance clock while W.mu is held and check non-destructive PendingSnapshot.
 		clock.advance(12 * time.Millisecond)
 		_, _, ageMs := rt.PendingSnapshot(clock.now())
@@ -4808,7 +4850,7 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 		phaseNames := [4]string{"primary preflush [A B]", "solo retry [A]", "solo retry [B]", "waiting lease commit [W]"}
 		for i, name := range phaseNames {
 			if i > 0 {
-				barriers[i].wait(t, name)
+				noTime(t, name, func() { <-barriers[i].entered })
 			}
 			if hW.mu.TryLock() {
 				hW.mu.Unlock()
@@ -4821,8 +4863,8 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 			}
 			barriers[i].open()
 		}
-		within(t, 5*time.Second, "roundDone", func() { <-roundDone })
-		within(t, 5*time.Second, "handleDone", func() { <-handleDone })
+		noTime(t, "the round", func() { <-roundDone })
+		noTime(t, "handle on W", func() { <-handleDone })
 		rt.workers.Wait()
 		wantCommits := [][]string{{"A", "B"}, {"A"}, {"B"}, {"W"}}
 		if got := batchLeaseIDs(ms.getCommits()); !reflect.DeepEqual(got, wantCommits) {
@@ -4857,7 +4899,7 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 		if tl2.Rounds != 2 || tl2.MaxRoundMs != 20 {
 			t.Fatalf("slow-then-fast tally = %+v, want Rounds=2 MaxRoundMs=20", tl2)
 		}
-	})
+	}))
 
 	// (d) Cancellation invariants, queued-handler gap, and beforeRecover spawn gate (S34).
 	t.Run("cancellation invariants", func(t *testing.T) {
@@ -4874,7 +4916,7 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 		}
 
 		for _, mode := range []string{"byte_preflush", "mut_preflush", "oversize_preflush", "solo_fallback", "trailing"} {
-			t.Run(mode, func(t *testing.T) {
+			t.Run(mode, bubbled(func(t *testing.T) {
 				clock := &fakeClock{t: t0}
 				ms := newMemStore()
 				ms.now = clock.now
@@ -4935,6 +4977,8 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 					// trailing flushBatch and releaseBatch path.
 					hA, hB, hC := rt.held("A"), rt.held("B"), rt.held("C")
 					hC.mu.Lock()
+					release := sync.OnceFunc(hC.mu.Unlock)
+					defer release() // for the round, if the test fails
 					hC.setPaused(true, false)
 					var inv int
 					done := make(chan struct{})
@@ -4942,10 +4986,10 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 						inv = rt.commitAll(ctx)
 						close(done)
 					}()
-					lockW.wait(t, "commitAll", "C", done, "trailing commitAll on C")
+					noTime(t, "contending", func() { lockW.wait(t, "commitAll", "C", done, "trailing commitAll on C") })
 					cancel()
-					hC.mu.Unlock()
-					within(t, 5*time.Second, "trailing commitAll", func() { <-done })
+					release()
+					noTime(t, "trailing commitAll", func() { <-done })
 					rt.workers.Wait()
 					for _, h := range []*held{hA, hB, hC} {
 						if !h.mu.TryLock() {
@@ -5079,12 +5123,12 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 					}
 					h.mu.Unlock()
 				}
-			})
+			}))
 		}
 
 		// Queued-handler gap fixture: (1) dirty, (2) clean, (3) cancel after dirty commit before StopForGap.
 		for _, gmode := range []string{"dirty", "clean", "after_commit"} {
-			t.Run("gap/"+gmode, func(t *testing.T) {
+			t.Run("gap/"+gmode, bubbled(func(t *testing.T) {
 				clock := &fakeClock{t: t0}
 				ms := newMemStore()
 				ms.now = clock.now
@@ -5137,15 +5181,17 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 				// Start handler while ctx is live, wait until it is actually blocked on h.mu, then cancel.
 				h := rt.held(r.LeaseID)
 				h.mu.Lock()
+				release := sync.OnceFunc(h.mu.Unlock)
+				defer release() // for the handler, if the test fails
 				done := make(chan struct{})
 				go func() {
 					rt.handle(ctx, dGap)
 					close(done)
 				}()
-				lockW.wait(t, "handle", r.LeaseID, done, "queued gap handle")
+				noTime(t, "contending", func() { lockW.wait(t, "handle", r.LeaseID, done, "queued gap handle") })
 				cancel()
-				h.mu.Unlock()
-				within(t, 5*time.Second, "gap handle", func() { <-done })
+				release()
+				noTime(t, "gap handle", func() { <-done })
 				if !h.mu.TryLock() {
 					t.Fatalf("%s left h.mu locked", gmode)
 				}
@@ -5170,7 +5216,7 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 						t.Fatalf("clean gap: commits=%d tl=%+v", len(ms.getCommits()), tl)
 					}
 				}
-			})
+			}))
 		}
 
 		// Cancel between claimRecovery+unlock and rt.recover across every beforeRecover
@@ -5286,112 +5332,191 @@ func TestRedeliveryTimingCancellationAndShutdown(t *testing.T) {
 
 	// (e) Shutdown while paused (owner path; drainPaused covered in TestS1OfflineOpenToDrainingAndPausedEdgeCases).
 	t.Run("shutdown while paused", func(t *testing.T) {
-		clock := &fakeClock{t: start}
-		w1Len := len(encoded(load(t, "open").terminalWinner(settle(1, "a1", 10, 0))))
-		w2Len := len(encoded(load(t, "open").terminalWinner(settle(2, "a2", 10, 0))))
-		packCap := emptyPackBytes + w1Len + 1
-		if emptyPackBytes+w1Len > packCap || emptyPackBytes+w1Len+1+w2Len <= packCap {
-			t.Fatalf("packCap precondition: w1=%d w2=%d cap=%d", w1Len, w2Len, packCap)
-		}
-		ms := newMemStore()
-		r := store.LeaseRef{Workspace: "ws-sp", LeaseID: "L-sp"}
-		ms.addLease(store.Lease{Ref: r, State: "open", Allocation: 1000, Granted: 1000})
-		rt, _, _ := newOfflineRuntime(t, ms, clock, func(c *Config) { c.maxPackBytes = packCap })
-		src := newRedeliveringSource()
-		handled := make(chan string, 4)
-		src.onHandled = func(d *lapsingDelivery) { handled <- d.msgID }
-		enc := func(seq int64, auth string) []byte {
-			rec := settle(seq, auth, 10, 0)
-			rec.Lease = r.LeaseID
-			b, _ := record.Encode(rec)
-			return b
-		}
-		d1 := src.send("m1", r.LeaseID, enc(1, "a1"), start)
-		d2 := src.send("m2", r.LeaseID, enc(2, "a2"), start)
-		done := make(chan error, 1)
-		go func() { done <- rt.Run(context.Background(), src) }()
-		var gotHandled []string
-		within(t, 5*time.Second, "both deliveries handled", func() {
-			gotHandled = append(gotHandled, <-handled, <-handled)
-		})
-		if !slices.Equal(gotHandled, []string{"m1", "m2"}) {
-			t.Fatalf("handled = %v, want [m1 m2]", gotHandled)
-		}
-		h := rt.held(r.LeaseID)
-		h.mu.Lock()
-		if !h.paused || h.drainPaused || !h.capacityPaused.Load() || h.applied != 1 || len(h.pending) != 2 {
-			t.Fatalf("owner paused state before shutdown: paused=%v drain=%v cap=%v applied=%d pending=%d",
-				h.paused, h.drainPaused, h.capacityPaused.Load(), h.applied, len(h.pending))
-		}
-		h.mu.Unlock()
-		if len(ms.getCommits()) != 0 {
-			t.Fatalf("unexpected commit before shutdown: %d", len(ms.getCommits()))
-		}
-		src.stop()
-		within(t, 5*time.Second, "Run shutdown", func() {
-			if err := <-done; err != nil {
-				t.Errorf("Run: %v", err)
+		bubble.Test(t, func(t *testing.T) {
+			clock := &fakeClock{t: start}
+			w1Len := len(encoded(load(t, "open").terminalWinner(settle(1, "a1", 10, 0))))
+			w2Len := len(encoded(load(t, "open").terminalWinner(settle(2, "a2", 10, 0))))
+			packCap := emptyPackBytes + w1Len + 1
+			if emptyPackBytes+w1Len > packCap || emptyPackBytes+w1Len+1+w2Len <= packCap {
+				t.Fatalf("packCap precondition: w1=%d w2=%d cap=%d", w1Len, w2Len, packCap)
 			}
+			ms := newMemStore()
+			r := store.LeaseRef{Workspace: "ws-sp", LeaseID: "L-sp"}
+			ms.addLease(store.Lease{Ref: r, State: "open", Allocation: 1000, Granted: 1000})
+			rt, _, _ := newOfflineRuntime(t, ms, clock, func(c *Config) { c.maxPackBytes = packCap })
+			src := newRedeliveringSource()
+			handled := make(chan string, 4)
+			src.onHandled = func(d *lapsingDelivery) { handled <- d.msgID }
+			enc := func(seq int64, auth string) []byte {
+				rec := settle(seq, auth, 10, 0)
+				rec.Lease = r.LeaseID
+				b, _ := record.Encode(rec)
+				return b
+			}
+			d1 := src.send("m1", r.LeaseID, enc(1, "a1"), start)
+			d2 := src.send("m2", r.LeaseID, enc(2, "a2"), start)
+			done := make(chan error, 1)
+			go func() { done <- rt.Run(context.Background(), src) }()
+			var gotHandled []string
+			noTime(t, "both deliveries", func() { gotHandled = []string{<-handled, <-handled} })
+			if !slices.Equal(gotHandled, []string{"m1", "m2"}) {
+				t.Fatalf("handled = %v, want [m1 m2]", gotHandled)
+			}
+			h := rt.held(r.LeaseID)
+			h.mu.Lock()
+			if !h.paused || h.drainPaused || !h.capacityPaused.Load() || h.applied != 1 || len(h.pending) != 2 {
+				t.Fatalf("owner paused state before shutdown: paused=%v drain=%v cap=%v applied=%d pending=%d",
+					h.paused, h.drainPaused, h.capacityPaused.Load(), h.applied, len(h.pending))
+			}
+			h.mu.Unlock()
+			if len(ms.getCommits()) != 0 {
+				t.Fatalf("unexpected commit before shutdown: %d", len(ms.getCommits()))
+			}
+			src.stop()
+			returnsAtOnce(t, done)
+			_, packs, money, _ := ms.snapshot(r)
+			if d1.acked.Load() != 0 || d2.acked.Load() != 0 || len(ms.getCommits()) != 0 ||
+				len(packs) != 0 || len(money) != 0 {
+				t.Fatalf("shutdown side effects: acks=[%d %d] commits=%d packs=%d money=%+v",
+					d1.acked.Load(), d2.acked.Load(), len(ms.getCommits()), len(packs), money)
+			}
+			// Fresh Runtime completes on redelivery emitting each winner and MoneyOp once.
+			rt2, _, _ := newOfflineRuntime(t, ms, clock)
+			d1b := on(t, r, settle(1, "a1", 10, 0))
+			d2b := on(t, r, settle(2, "a2", 10, 0))
+			handleAll(rt2, d1b, d2b)
+			round(rt2)
+			_, packs, money, _ = ms.snapshot(r)
+			wantMoney := []store.MoneyOp{store.Book(10, 0), store.Book(10, 0)}
+			if !slices.Equal(acks(d1b, d2b), []int{1, 1}) || rt2.held(r.LeaseID).paused || !reflect.DeepEqual(money, wantMoney) {
+				t.Fatalf("recovery after shutdown: acks=%v paused=%v money=%+v, want %+v",
+					acks(d1b, d2b), rt2.held(r.LeaseID).paused, money, wantMoney)
+			}
+			assertPacksWinners(t, "shutdown paused recovery", packs, 1, map[string]string{"a1": "o1", "a2": "o2"})
 		})
-		_, packs, money, _ := ms.snapshot(r)
-		if d1.acked.Load() != 0 || d2.acked.Load() != 0 || len(ms.getCommits()) != 0 ||
-			len(packs) != 0 || len(money) != 0 {
-			t.Fatalf("shutdown side effects: acks=[%d %d] commits=%d packs=%d money=%+v",
-				d1.acked.Load(), d2.acked.Load(), len(ms.getCommits()), len(packs), money)
-		}
-		// Fresh Runtime completes on redelivery emitting each winner and MoneyOp once.
-		rt2, _, _ := newOfflineRuntime(t, ms, clock)
-		d1b := on(t, r, settle(1, "a1", 10, 0))
-		d2b := on(t, r, settle(2, "a2", 10, 0))
-		handleAll(rt2, d1b, d2b)
-		round(rt2)
-		_, packs, money, _ = ms.snapshot(r)
-		wantMoney := []store.MoneyOp{store.Book(10, 0), store.Book(10, 0)}
-		if !slices.Equal(acks(d1b, d2b), []int{1, 1}) || rt2.held(r.LeaseID).paused || !reflect.DeepEqual(money, wantMoney) {
-			t.Fatalf("recovery after shutdown: acks=%v paused=%v money=%+v, want %+v",
-				acks(d1b, d2b), rt2.held(r.LeaseID).paused, money, wantMoney)
-		}
-		assertPacksWinners(t, "shutdown paused recovery", packs, 1, map[string]string{"a1": "o1", "a2": "o2"})
 	})
 
 	// (g) Shutdown flush ordering & FlushTally never blocks on wedged h.mu.
 	t.Run("shutdown flush and wedged h.mu", func(t *testing.T) {
-		startedAt := time.Date(2026, 12, 16, 1, 9, 30, 0, time.UTC)
-		clock := &fakeClock{t: time.Date(2026, 12, 16, 1, 10, 10, 0, time.UTC)}
-		ms := newMemStore()
-		r := store.LeaseRef{Workspace: "ws-fl", LeaseID: "L-fl"}
-		ms.addLease(store.Lease{Ref: r, State: "open", Allocation: 1000, Granted: 1000})
-		rt, _, _ := newOfflineRuntime(t, ms, clock)
-		startupEnd := rt.InitTally(startedAt)
-		if !startupEnd.Equal(time.Date(2026, 12, 16, 1, 10, 0, 0, time.UTC)) {
-			t.Fatalf("startupEnd = %v", startupEnd)
-		}
-		rt.TakeTally(startupEnd, time.Date(2026, 12, 16, 1, 10, 20, 0, time.UTC), 30, false)
-		// Commit finishes at 01:10:50Z; shutdown at 01:11:10Z (01:11:00Z is complete-in-grace, 01:12:00Z partial 10s).
-		rt.beginAttempt()
-		rt.recordAttempt(time.Date(2026, 12, 16, 1, 11, 0, 0, time.UTC), attemptRecord{attempts: 1, successes: 1})
-		// Lock h.mu permanently to simulate a wedged Store call holding h.mu.
-		h := rt.held(r.LeaseID)
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		var flushed []Tally
-		within(t, 2*time.Second, "FlushTally while h.mu locked", func() {
-			flushed = rt.FlushTally(time.Date(2026, 12, 16, 1, 11, 10, 0, time.UTC), startedAt)
+		bubble.Test(t, func(t *testing.T) {
+			startedAt := time.Date(2026, 12, 16, 1, 9, 30, 0, time.UTC)
+			clock := &fakeClock{t: time.Date(2026, 12, 16, 1, 10, 10, 0, time.UTC)}
+			ms := newMemStore()
+			r := store.LeaseRef{Workspace: "ws-fl", LeaseID: "L-fl"}
+			ms.addLease(store.Lease{Ref: r, State: "open", Allocation: 1000, Granted: 1000})
+			rt, _, _ := newOfflineRuntime(t, ms, clock)
+			startupEnd := rt.InitTally(startedAt)
+			if !startupEnd.Equal(time.Date(2026, 12, 16, 1, 10, 0, 0, time.UTC)) {
+				t.Fatalf("startupEnd = %v", startupEnd)
+			}
+			rt.TakeTally(startupEnd, time.Date(2026, 12, 16, 1, 10, 20, 0, time.UTC), 30, false)
+			// Commit finishes at 01:10:50Z; shutdown at 01:11:10Z (01:11:00Z is complete-in-grace, 01:12:00Z partial 10s).
+			rt.beginAttempt()
+			rt.recordAttempt(time.Date(2026, 12, 16, 1, 11, 0, 0, time.UTC), attemptRecord{attempts: 1, successes: 1})
+			// Lock h.mu permanently to simulate a wedged Store call holding h.mu.
+			h := rt.held(r.LeaseID)
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			var flushed []Tally
+			noTime(t, "FlushTally while h.mu is locked", func() {
+				flushed = rt.FlushTally(time.Date(2026, 12, 16, 1, 11, 10, 0, time.UTC), startedAt)
+			})
+			if len(flushed) != 2 {
+				t.Fatalf("flushed len = %d, want 2", len(flushed))
+			}
+			if flushed[0].WindowEnd != time.Date(2026, 12, 16, 1, 11, 0, 0, time.UTC) || flushed[0].PeriodSeconds != 60 || flushed[0].Successes != 1 {
+				t.Fatalf("flushed[0] = %+v", flushed[0])
+			}
+			if flushed[1].WindowEnd != time.Date(2026, 12, 16, 1, 12, 0, 0, time.UTC) || flushed[1].PeriodSeconds != 10 {
+				t.Fatalf("flushed[1] = %+v", flushed[1])
+			}
+			// Second FlushTally emits nothing (no duplicates).
+			if again := rt.FlushTally(time.Date(2026, 12, 16, 1, 11, 10, 0, time.UTC), startedAt); len(again) != 0 {
+				t.Fatalf("second FlushTally = %+v, want empty", again)
+			}
 		})
-		if len(flushed) != 2 {
-			t.Fatalf("flushed len = %d, want 2", len(flushed))
-		}
-		if flushed[0].WindowEnd != time.Date(2026, 12, 16, 1, 11, 0, 0, time.UTC) || flushed[0].PeriodSeconds != 60 || flushed[0].Successes != 1 {
-			t.Fatalf("flushed[0] = %+v", flushed[0])
-		}
-		if flushed[1].WindowEnd != time.Date(2026, 12, 16, 1, 12, 0, 0, time.UTC) || flushed[1].PeriodSeconds != 10 {
-			t.Fatalf("flushed[1] = %+v", flushed[1])
-		}
-		// Second FlushTally emits nothing (no duplicates).
-		if again := rt.FlushTally(time.Date(2026, 12, 16, 1, 11, 10, 0, time.UTC), startedAt); len(again) != 0 {
-			t.Fatalf("second FlushTally = %+v, want empty", again)
-		}
 	})
+}
+
+// An attempt that ends after its minute was told goes to the next one, at
+// once: it waits neither for the store nor for a later tally, whether or not
+// the store gave it the commit's statistics.
+func TestAnAttemptThatEndsAfterItsMinuteTakesNoTime(t *testing.T) {
+	for _, point := range []string{"after the store", "after the commit"} {
+		for _, stats := range []string{"stats", "nil stats", "no callback"} {
+			t.Run(point+"/"+stats, instant(func(t *testing.T) {
+				r := store.LeaseRef{Workspace: "ws-late", LeaseID: "L-late"}
+				lease := store.Lease{Ref: r, State: "open", Allocation: 1000, Granted: 1000}
+				clock := &fakeClock{t: time.Date(2026, 12, 16, 1, 9, 59, 0, time.UTC)}
+				ms := newMemStore()
+				ms.now = clock.now
+				ms.addLease(lease)
+				paused, resume := make(chan struct{}), make(chan struct{})
+				hold := func(at string) {
+					if at == point {
+						close(paused)
+						<-resume
+					}
+				}
+				wrap := &funcStore{
+					Store: ms,
+					commit: func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error) {
+						res, ts, err := ms.Commit(ctx, reqs)
+						stat := store.CommitStat{FirstLease: r.LeaseID, Committed: 1, EstBytes: 100, EstMutations: 40,
+							ChargedWinners: 1}
+						switch stats {
+						case "stats":
+							stat.StatsPresent, stat.ActualMutations = true, 38
+							store.CommitStatSink(ctx)(stat)
+						case "nil stats":
+							store.CommitStatSink(ctx)(stat)
+						}
+						hold("after the store")
+						return res, ts, err
+					},
+				}
+				rt, _, _ := newOfflineRuntime(t, wrap, clock, func(c *Config) {
+					c.afterCommit = func() { hold("after the commit") }
+				})
+				rt.InitTally(time.Date(2026, 12, 16, 1, 9, 30, 0, time.UTC))
+				h, _ := makeHeldLease(t, r, lease, settle(1, "a", 10, 0))
+				accountPending(rt, h)
+				done := make(chan struct{})
+				go func() {
+					rt.runCommit(context.Background(), []*held{h}, []store.CommitRequest{h.lease.Request()},
+						func(h *held) int { return h.applied })
+					close(done)
+				}()
+				within(t, "paused", func() { <-paused })
+				minute := func(m int) Tally {
+					end := time.Date(2026, 12, 16, 1, m, 0, 0, time.UTC)
+					return rt.TakeTally(end, end.Add(20*time.Second), 60, m > 10)
+				}
+				for m := 10; m <= 12; m++ {
+					if tl := minute(m); tl.InFlight != 1 || tl.Attempts != 0 || tl.LateAttempts != 0 || tl.LateTotal != 0 {
+						t.Fatalf("minute %d, the attempt under way = %+v", m, tl)
+					}
+				}
+				close(resume)
+				within(t, "the attempt", func() { <-done })
+				tl := minute(13)
+				if tl.InFlight != 0 || tl.Attempts != 1 || tl.Successes != 1 || tl.CommittedLeases != 1 || tl.Refusals != 0 ||
+					tl.LateAttempts != 1 || tl.LateTotal != 1 {
+					t.Fatalf("minute 13, the attempt over = %+v", tl)
+				}
+				type counts struct{ callbacks, missing, absent, actual, charged int64 }
+				want := map[string]counts{
+					"stats":       {callbacks: 1, actual: 38, charged: 1},
+					"nil stats":   {callbacks: 1, absent: 1, charged: 1},
+					"no callback": {missing: 1},
+				}[stats]
+				got := counts{tl.StatsCallbacks, tl.StatsMissingCallbacks, tl.StatsNil, tl.ActualMutMax, tl.ShapeChargedAccounting}
+				if got != want {
+					t.Fatalf("minute 13, the statistics = %+v, want %+v", got, want)
+				}
+			}))
+		}
+	}
 }
 
 func TestTallyRotationAndM29M30DecisionBoundaries(t *testing.T) {
@@ -5440,7 +5565,7 @@ func TestTallyRotationAndM29M30DecisionBoundaries(t *testing.T) {
 					func(h *held) int { return h.applied })
 				close(done)
 			}()
-			within(t, 5*time.Second, "paused", func() { <-paused })
+			within(t, "paused", func() { <-paused })
 			for _, m := range []int{10, 11, 12} {
 				end := time.Date(2026, 12, 16, 1, m, 0, 0, time.UTC)
 				tl := rt.TakeTally(end, end.Add(20*time.Second), 60, m > 10)
@@ -5449,7 +5574,7 @@ func TestTallyRotationAndM29M30DecisionBoundaries(t *testing.T) {
 				}
 			}
 			close(resume)
-			within(t, 5*time.Second, "done", func() { <-done })
+			within(t, "done", func() { <-done })
 			tl13 := rt.TakeTally(time.Date(2026, 12, 16, 1, 13, 0, 0, time.UTC),
 				time.Date(2026, 12, 16, 1, 13, 20, 0, time.UTC), 60, true)
 			if tl13.Attempts != 1 || tl13.Successes != 1 || tl13.StatsCallbacks != 1 || tl13.CommittedLeases != 1 ||
@@ -5691,7 +5816,7 @@ func TestTallyRotationAndM29M30DecisionBoundaries(t *testing.T) {
 				func(h *held) int { return h.applied })
 			close(done)
 		}()
-		within(t, 5*time.Second, "paused in afterCommit", func() { <-paused })
+		within(t, "paused in afterCommit", func() { <-paused })
 
 		// Emit DECISION_UTC = 01:12:00Z at 01:12:20Z while suspended.
 		tl12 := rt.TakeTally(time.Date(2026, 12, 16, 1, 12, 0, 0, time.UTC),
@@ -5714,7 +5839,7 @@ func TestTallyRotationAndM29M30DecisionBoundaries(t *testing.T) {
 		clock.t = time.Date(2026, 12, 16, 1, 13, 1, 0, time.UTC)
 		clock.mu.Unlock()
 		close(resume)
-		within(t, 5*time.Second, "attempt completed", func() { <-done })
+		within(t, "attempt completed", func() { <-done })
 
 		tl13 := rt.TakeTally(time.Date(2026, 12, 16, 1, 13, 0, 0, time.UTC),
 			time.Date(2026, 12, 16, 1, 13, 20, 0, time.UTC), 60, true)
@@ -5755,7 +5880,7 @@ func (b *commitBarrier) enter() {
 
 func (b *commitBarrier) wait(t *testing.T, what string) {
 	t.Helper()
-	within(t, 5*time.Second, what, func() { <-b.entered })
+	within(t, what, func() { <-b.entered })
 }
 
 func (b *commitBarrier) open() {
@@ -7983,12 +8108,12 @@ func runRedeliveryLapseRaceScenario(t *testing.T, baseStore Store, ref store.Lea
 		src1.stop()
 		src2.stop()
 		cancel()
-		within(t, 5*time.Second, "rt1.Run exit", func() {
+		within(t, "rt1.Run exit", func() {
 			if err := <-run1Done; err != nil {
 				t.Errorf("rt1.Run: %v", err)
 			}
 		})
-		within(t, 5*time.Second, "rt2.Run exit", func() {
+		within(t, "rt2.Run exit", func() {
 			if err := <-run2Done; err != nil {
 				t.Errorf("rt2.Run: %v", err)
 			}
@@ -8003,7 +8128,7 @@ func runRedeliveryLapseRaceScenario(t *testing.T, baseStore Store, ref store.Lea
 	waitHandled := func(ch <-chan string, want ...string) {
 		t.Helper()
 		for _, id := range want {
-			within(t, 5*time.Second, "handled "+id, func() {
+			within(t, "handled "+id, func() {
 				if got := <-ch; got != id {
 					t.Errorf("handled = %q, want %q", got, id)
 				}
@@ -8079,7 +8204,7 @@ func runRedeliveryLapseRaceScenario(t *testing.T, baseStore Store, ref store.Lea
 
 	// Release rt2 first: commits [msg1, msg2], calls late Ack on d1_3 and d2_1 in FIFO order.
 	b2Pre.open()
-	within(t, 5*time.Second, "rt2 commit 1 done", func() { <-r2Done })
+	within(t, "rt2 commit 1 done", func() { <-r2Done })
 	waitHandled(handled2, "msg1", "msg2", "msg3")
 	wantM2 := []ackEvent{
 		{member: "m2", msgID: "msg1", attempt: 3, lapsed: true},
@@ -8101,7 +8226,7 @@ func runRedeliveryLapseRaceScenario(t *testing.T, baseStore Store, ref store.Lea
 	// Release rt1: RefusedVersion, zero acks, both d1_1 and d1_2 retained (> single attempt),
 	// then clean round acks both in FIFO order with zero extra commits.
 	b1Pre.open()
-	within(t, 5*time.Second, "rt1 commit 1 done", func() { <-r1Done })
+	within(t, "rt1 commit 1 done", func() { <-r1Done })
 	waitHandled(handled1, "msg1")
 	if bs1.refusalCount(store.RefusedVersion) != 1 {
 		t.Fatalf("rt1 RefusedVersion = %d, want 1", bs1.refusalCount(store.RefusedVersion))
@@ -8149,7 +8274,7 @@ func runRedeliveryLapseRaceScenario(t *testing.T, baseStore Store, ref store.Lea
 	}
 
 	b2Post.open()
-	within(t, 5*time.Second, "rt2 commit 2 done", func() { <-r2bDone })
+	within(t, "rt2 commit 2 done", func() { <-r2bDone })
 	waitHandled(handled2, "msg3", "msg4")
 	wantM2 = append(wantM2,
 		ackEvent{member: "m2", msgID: "msg1", attempt: 4, lapsed: false},
@@ -8260,7 +8385,10 @@ type ambiguousBackend struct {
 	checkState func(t *testing.T, label string, wantAMoney []store.MoneyOp, wantAWins map[string]string, wantAPacks int, wantASeq int64, bCommitted bool)
 }
 
-func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambiguousBackend) {
+// subtest is how each subtest runs: in real time against the emulator, or
+// instant.
+func runAmbiguousReplyScenario(t *testing.T, subtest func(func(*testing.T)) func(*testing.T),
+	makeBackend func(*testing.T) ambiguousBackend) {
 	t.Helper()
 	recA1 := settle(1, "a1", 10, 0)
 	recA2 := settle(2, "a2", 20, 5)
@@ -8337,7 +8465,7 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 	}
 
 	// (1) Primary lands, reply suspended then lost with InvalidArgument -> solo retries get RefusedVersion.
-	t.Run("primary lands lost with InvalidArgument", func(t *testing.T) {
+	t.Run("primary lands lost with InvalidArgument", subtest(func(t *testing.T) {
 		s := setup(t)
 		post := newCommitBarrier()
 		defer post.open()
@@ -8368,8 +8496,8 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 			t.Fatalf("acked while primary suspended: %v", got)
 		}
 		post.open()
-		within(t, 5*time.Second, "round 1 done", func() { <-r1Done })
-		within(t, 5*time.Second, "dA3 handled", func() { <-a3Done })
+		within(t, "round 1 done", func() { <-r1Done })
+		within(t, "dA3 handled", func() { <-a3Done })
 		if got := acks(s.dA1, s.dA2, s.dA3, s.dB1); !slices.Equal(got, []int{0, 0, 0, 0}) {
 			t.Fatalf("acked after ambiguous primary and refused solos: %v", got)
 		}
@@ -8403,7 +8531,7 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 			t.Fatalf("final pending = (%d,%d), want (0,0)", cnt, byt)
 		}
 		s.be.checkState(t, "final", moneyA123, winsA123, 3, 3, true)
-	})
+	}))
 
 	// (2) Primary fails before commit with InvalidArgument; solo A lands and reply is
 	// suspended then lost (Unavailable or InvalidArgument); solo B fails and is quarantined once.
@@ -8415,7 +8543,7 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 		{"Unavailable", status.Error(codes.Unavailable, "lost"), false},
 		{"InvalidArgument", status.Error(codes.InvalidArgument, "lost"), true},
 	} {
-		t.Run("solo A lost with "+tc.name, func(t *testing.T) {
+		t.Run("solo A lost with "+tc.name, subtest(func(t *testing.T) {
 			s := setup(t)
 			post := newCommitBarrier()
 			defer post.open()
@@ -8454,8 +8582,8 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 				t.Fatalf("acked while solo A suspended: %v", got)
 			}
 			post.open()
-			within(t, 5*time.Second, "round 1 done", func() { <-r1Done })
-			within(t, 5*time.Second, "dA3 handled", func() { <-a3Done })
+			within(t, "round 1 done", func() { <-r1Done })
+			within(t, "dA3 handled", func() { <-a3Done })
 			if got := acks(s.dA1, s.dA2, s.dA3, s.dB1); !slices.Equal(got, []int{0, 0, 0, 0}) {
 				t.Fatalf("acked after ambiguous solo A: %v", got)
 			}
@@ -8505,11 +8633,11 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 					countQuarantine(al, s.be.rB.LeaseID), countQuarantine(al, s.be.rA.LeaseID), wantAAlerts, al)
 			}
 			s.be.checkState(t, "final", moneyA123, winsA123, 3, 3, false)
-		})
+		}))
 	}
 
 	// (3) Plain errInjected lost reply on [A, B] -> zero solo retries, zero quarantine, FIFO acks.
-	t.Run("plain errInjected lost reply", func(t *testing.T) {
+	t.Run("plain errInjected lost reply", subtest(func(t *testing.T) {
 		s := setup(t)
 		post := newCommitBarrier()
 		defer post.open()
@@ -8540,8 +8668,8 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 			t.Fatalf("acked while errInjected primary suspended: %v", got)
 		}
 		post.open()
-		within(t, 5*time.Second, "round 1 done", func() { <-r1Done })
-		within(t, 5*time.Second, "dA3 handled", func() { <-a3Done })
+		within(t, "round 1 done", func() { <-r1Done })
+		within(t, "dA3 handled", func() { <-a3Done })
 		wantBatches := [][]string{{s.be.rA.LeaseID, s.be.rB.LeaseID}}
 		if got := batchLeaseIDs(s.bs.commitCalls()); !reflect.DeepEqual(got, wantBatches) {
 			t.Fatalf("plain errInjected batches = %v, want %v (zero solo retries)", got, wantBatches)
@@ -8569,11 +8697,11 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 			t.Fatalf("final pending = (%d,%d), want (0,0)", cnt, byt)
 		}
 		s.be.checkState(t, "final", moneyA123, winsA123, 3, 3, true)
-	})
+	}))
 
 	// (4) Primary lands, reply suspended then lost with InvalidArgument while a1 and a2
 	// lapse to a second member rt2 that commits a2 before rt1's reply returns.
-	t.Run("primary lost with peer takeover committing suffix", func(t *testing.T) {
+	t.Run("primary lost with peer takeover committing suffix", subtest(func(t *testing.T) {
 		be := makeBackend(t)
 		bs1 := newBarrierStore(be.base)
 		bs2 := newBarrierStore(be.base)
@@ -8657,8 +8785,8 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 		}
 
 		post.open()
-		within(t, 5*time.Second, "rt1 round 1 done", func() { <-r1Done })
-		within(t, 5*time.Second, "dA3 handled", func() { <-a3Done })
+		within(t, "rt1 round 1 done", func() { <-r1Done })
+		within(t, "dA3 handled", func() { <-a3Done })
 		wantBatches := [][]string{{be.rA.LeaseID, be.rB.LeaseID}, {be.rA.LeaseID}, {be.rB.LeaseID}}
 		if got := batchLeaseIDs(bs1.commitCalls()); !reflect.DeepEqual(got, wantBatches) {
 			t.Fatalf("rt1 batches = %v, want %v", got, wantBatches)
@@ -8684,11 +8812,12 @@ func runAmbiguousReplyScenario(t *testing.T, makeBackend func(*testing.T) ambigu
 		assertNoUnexpectedAlerts(t, "peer takeover rt1", snapshotAlerts(alerts1, alerts1Mu))
 		assertNoUnexpectedAlerts(t, "peer takeover rt2", snapshotAlerts(alerts2, alerts2Mu))
 		be.checkState(t, "final", moneyA123, winsA123, 3, 3, true)
-	})
+	}))
 }
 
 func TestM3AmbiguousPrimaryAndSoloRepliesEmulator(t *testing.T) {
-	runAmbiguousReplyScenario(t, func(t *testing.T) ambiguousBackend {
+	realTime := func(f func(*testing.T)) func(*testing.T) { return f }
+	runAmbiguousReplyScenario(t, realTime, func(t *testing.T) ambiguousBackend {
 		f := newRuntimeFixture(t)
 		id1, id2 := store.NewLeaseID(), store.NewLeaseID()
 		if id1 > id2 {
@@ -8830,39 +8959,37 @@ func TestS1OfflineOpenToDrainingAndPausedEdgeCases(t *testing.T) {
 	if emptyPackBytes+eqW1Len > drainPackCap || emptyPackBytes+eqW1Len+1+eqW2Len <= drainPackCap || emptyPackBytes+eqW2Len > drainPackCap {
 		t.Fatalf("drainPackCap precondition: w1=%d w2=%d cap=%d", eqW1Len, eqW2Len, drainPackCap)
 	}
-	rtD, _, _ := newOfflineRuntime(t, msD, clock, func(c *Config) { c.maxPackBytes = drainPackCap })
-	srcD := newRedeliveringSource()
-	handledD := make(chan string, 4)
-	srcD.onHandled = func(d *lapsingDelivery) { handledD <- d.msgID }
-	tb, _ := record.Encode(record.Record{Version: record.Version, Lease: rD.LeaseID, Kind: record.Tick, TickNumber: 1, TickAt: eqTS})
-	td1 := srcD.send("t1", rD.LeaseID, tb, start)
-	doneD := make(chan error, 1)
-	go func() { doneD <- rtD.Run(context.Background(), srcD) }()
-	within(t, 5*time.Second, "drainPaused tick handled", func() {
-		if id := <-handledD; id != "t1" {
-			t.Errorf("handled %q, want t1", id)
+	bubble.Test(t, func(t *testing.T) {
+		rtD, _, _ := newOfflineRuntime(t, msD, clock, func(c *Config) { c.maxPackBytes = drainPackCap })
+		srcD := newRedeliveringSource()
+		handledD := make(chan string, 4)
+		srcD.onHandled = func(d *lapsingDelivery) { handledD <- d.msgID }
+		tb, _ := record.Encode(record.Record{Version: record.Version, Lease: rD.LeaseID, Kind: record.Tick, TickNumber: 1, TickAt: eqTS})
+		td1 := srcD.send("t1", rD.LeaseID, tb, start)
+		doneD := make(chan error, 1)
+		go func() { doneD <- rtD.Run(context.Background(), srcD) }()
+		noTime(t, "the tick", func() {
+			if id := <-handledD; id != "t1" {
+				t.Errorf("handled %q, want t1", id)
+			}
+		})
+		hD := rtD.held(rD.LeaseID)
+		hD.mu.Lock()
+		if !hD.drainPaused || !hD.capacityPaused.Load() || hD.paused || !hD.cursor.IsZero() || hD.applied != 1 {
+			t.Fatalf("drainPaused state before shutdown: drain=%v cap=%v owner=%v cursor=%v applied=%d",
+				hD.drainPaused, hD.capacityPaused.Load(), hD.paused, hD.cursor, hD.applied)
+		}
+		hD.mu.Unlock()
+		if msD.getReadDrainCalls() != 1 || len(msD.getCommits()) != 0 {
+			t.Fatalf("before shutdown: reads=%d commits=%d", msD.getReadDrainCalls(), len(msD.getCommits()))
+		}
+		srcD.stop()
+		returnsAtOnce(t, doneD)
+		if td1.acked.Load() != 0 || len(msD.getCommits()) != 0 || len(msD.leases[rD].packs) != 0 {
+			t.Fatalf("drainPaused shutdown side effects: ack=%d commits=%d packs=%d",
+				td1.acked.Load(), len(msD.getCommits()), len(msD.leases[rD].packs))
 		}
 	})
-	hD := rtD.held(rD.LeaseID)
-	hD.mu.Lock()
-	if !hD.drainPaused || !hD.capacityPaused.Load() || hD.paused || !hD.cursor.IsZero() || hD.applied != 1 {
-		t.Fatalf("drainPaused state before shutdown: drain=%v cap=%v owner=%v cursor=%v applied=%d",
-			hD.drainPaused, hD.capacityPaused.Load(), hD.paused, hD.cursor, hD.applied)
-	}
-	hD.mu.Unlock()
-	if msD.getReadDrainCalls() != 1 || len(msD.getCommits()) != 0 {
-		t.Fatalf("before shutdown: reads=%d commits=%d", msD.getReadDrainCalls(), len(msD.getCommits()))
-	}
-	srcD.stop()
-	within(t, 5*time.Second, "drainPaused shutdown", func() {
-		if err := <-doneD; err != nil {
-			t.Errorf("Run: %v", err)
-		}
-	})
-	if td1.acked.Load() != 0 || len(msD.getCommits()) != 0 || len(msD.leases[rD].packs) != 0 {
-		t.Fatalf("drainPaused shutdown side effects: ack=%d commits=%d packs=%d",
-			td1.acked.Load(), len(msD.getCommits()), len(msD.leases[rD].packs))
-	}
 	// Fresh Runtime drains equal-commit_ts rows across two packs; duplicates r3-dup-x1 and r4-dup-x2
 	// sit after the split and must not double book or replace r1/r2.
 	rtD2, _, _ := newOfflineRuntime(t, msD, clock, func(c *Config) { c.maxPackBytes = drainPackCap })

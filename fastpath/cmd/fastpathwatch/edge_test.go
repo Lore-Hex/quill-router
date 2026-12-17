@@ -8,17 +8,17 @@ import (
 	"io"
 	"maps"
 	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
-	"github.com/Lore-Hex/quill-router/fastpath/internal/edge"
 	"google.golang.org/api/option"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/edge"
 )
 
 // edgeEntries are a span's journal entries as the edge writes its count
@@ -275,12 +275,14 @@ func TestTheEdgeReportsUsage(t *testing.T) {
 	}
 }
 
-// fakeLogging is entries.list: each request's body kept with when it came,
-// and answered by the next of its answers, a status and a body.
+// fakeLogging is entries.list: each request's body kept, with how long after
+// the last answer it came, and answered by the next of its answers, a status
+// and a body, which takes it a while.
 type fakeLogging struct {
-	mu      sync.Mutex
+	t       *testing.T
+	last    time.Time
 	asked   []map[string]any
-	at      []time.Time
+	waited  []time.Duration
 	answers []fakeAnswer
 }
 
@@ -289,28 +291,30 @@ type fakeAnswer struct {
 	body   string
 }
 
-func (f *fakeLogging) serve(t *testing.T) logReader {
-	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		var asked map[string]any
-		if r.Method != http.MethodPost || r.URL.Path != "/v2/entries:list" || json.Unmarshal(body, &asked) != nil {
-			t.Errorf("%s %s %s", r.Method, r.URL.Path, body)
-		}
-		f.mu.Lock()
-		f.asked, f.at = append(f.asked, asked), append(f.at, time.Now())
-		a := fakeAnswer{http.StatusInternalServerError, `{"error":{"code":500,"message":"no more answers"}}`}
-		if len(f.answers) > 0 {
-			a, f.answers = f.answers[0], f.answers[1:]
-		}
-		f.mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(a.status)
-		_, _ = io.WriteString(w, a.body)
-	}))
-	t.Cleanup(srv.Close)
-	return logReader{opts: []option.ClientOption{option.WithEndpoint(srv.URL + "/"), option.WithoutAuthentication(),
-		option.WithHTTPClient(srv.Client())}, pace: 20 * time.Millisecond}
+func (f *fakeLogging) RoundTrip(r *http.Request) (*http.Response, error) {
+	body, _ := io.ReadAll(r.Body)
+	var asked map[string]any
+	if r.Method != http.MethodPost || r.URL.Path != "/v2/entries:list" || json.Unmarshal(body, &asked) != nil {
+		f.t.Errorf("%s %s %s", r.Method, r.URL.Path, body)
+	}
+	if f.asked, f.waited = append(f.asked, asked), append(f.waited, time.Since(f.last)); len(f.asked) > 6 {
+		f.t.Fatalf("more reads than any case has: they waited %v", f.waited) // on the test's own goroutine
+	}
+	a := fakeAnswer{http.StatusInternalServerError, `{"error":{"code":500,"message":"no more answers"}}`}
+	if len(f.answers) > 0 {
+		a, f.answers = f.answers[0], f.answers[1:]
+	}
+	time.Sleep(3*time.Second + 7*time.Millisecond)
+	f.last = time.Now()
+	return &http.Response{Status: http.StatusText(a.status), StatusCode: a.status, Request: r,
+		Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(a.body))}, nil
+}
+
+// reader reads f with pace p, from now on.
+func (f *fakeLogging) reader(p time.Duration) logReader {
+	f.last = time.Now()
+	return logReader{opts: []option.ClientOption{option.WithEndpoint("http://logging.test/"),
+		option.WithoutAuthentication(), option.WithHTTPClient(&http.Client{Transport: f})}, pace: p}
 }
 
 func entryJSON(id, node, message string) string {
@@ -326,61 +330,62 @@ func entryJSON(id, node, message string) string {
 // payload, waits its pace between reads and twice as long again after a 429
 // or a 5xx; a 4xx otherwise, or a 5xx past its attempts, is the read's error.
 func TestTheLogReaderPagesPacesAndBacksOff(t *testing.T) {
-	since, until := time.Date(2026, 10, 24, 11, 0, 0, 0, time.UTC), time.Date(2026, 10, 24, 13, 0, 0, 0, time.UTC)
-	f := &fakeLogging{answers: []fakeAnswer{
-		{http.StatusTooManyRequests, `{"error":{"code":429,"message":"quota"}}`},
-		{http.StatusOK, `{"entries":[` + entryJSON("a", "tr-fastpath-5", "line one") + `,` +
-			entryJSON("b", "tr-fastpath-6", "line two") + `],"nextPageToken":"page-2"}`},
-		{http.StatusServiceUnavailable, `{"error":{"code":503,"message":"later"}}`},
-		{http.StatusOK, `{"entries":[` + entryJSON("c", "tr-fastpath-5", "line three") + `]}`},
-	}}
-	lr := f.serve(t)
-	var got []logEntry
-	err := lr.entries(context.Background(), "p", since, until, func(e logEntry) error { got = append(got, e); return nil })
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(got, []logEntry{{"a", "tr-fastpath-5", "line one"}, {"b", "tr-fastpath-6", "line two"},
-		{"c", "tr-fastpath-5", "line three"}}) {
-		t.Fatalf("the entries: %+v", got)
-	}
-	if len(f.asked) != 4 {
-		t.Fatalf("%d reads", len(f.asked))
-	}
-	for i, a := range f.asked {
-		if a["filter"] != edgeFilter("p", since, until) || a["orderBy"] != "timestamp asc" || a["pageSize"] != 1000.0 ||
-			!slices.Equal(a["resourceNames"].([]any), []any{"projects/p"}) {
-			t.Errorf("read %d: %v", i, a)
+	bubble.Test(t, func(t *testing.T) {
+		const pace = 1100 * time.Millisecond
+		since, until := time.Date(2026, 10, 24, 11, 0, 0, 0, time.UTC), time.Date(2026, 10, 24, 13, 0, 0, 0, time.UTC)
+		f := &fakeLogging{t: t, answers: []fakeAnswer{
+			{http.StatusTooManyRequests, `{"error":{"code":429,"message":"quota"}}`},
+			{http.StatusOK, `{"entries":[` + entryJSON("a", "tr-fastpath-5", "line one") + `,` +
+				entryJSON("b", "tr-fastpath-6", "line two") + `],"nextPageToken":"page-2"}`},
+			{http.StatusServiceUnavailable, `{"error":{"code":503,"message":"later"}}`},
+			{http.StatusOK, `{"entries":[` + entryJSON("c", "tr-fastpath-5", "line three") + `]}`},
+		}}
+		lr := f.reader(pace)
+		var got []logEntry
+		err := lr.entries(context.Background(), "p", since, until, func(e logEntry) error { got = append(got, e); return nil })
+		if err != nil {
+			t.Fatal(err)
 		}
-		want := ""
-		if i >= 2 {
-			want = "page-2"
+		if !slices.Equal(got, []logEntry{{"a", "tr-fastpath-5", "line one"}, {"b", "tr-fastpath-6", "line two"},
+			{"c", "tr-fastpath-5", "line three"}}) {
+			t.Fatalf("the entries: %+v", got)
 		}
-		if token, _ := a["pageToken"].(string); token != want {
-			t.Errorf("read %d: the token %q, want %q", i, token, want)
+		if len(f.asked) != 4 {
+			t.Fatalf("%d reads", len(f.asked))
 		}
-	}
-	// After the 429, twice the pace; then the pace; after the 503, twice
-	// the last wait.
-	for i, least := range []time.Duration{2 * lr.pace, lr.pace, 2 * lr.pace} {
-		if gap := f.at[i+1].Sub(f.at[i]); gap < least {
-			t.Errorf("read %d came %v after the last, under %v", i+1, gap, least)
+		for i, a := range f.asked {
+			if a["filter"] != edgeFilter("p", since, until) || a["orderBy"] != "timestamp asc" || a["pageSize"] != 1000.0 ||
+				!slices.Equal(a["resourceNames"].([]any), []any{"projects/p"}) {
+				t.Errorf("read %d: %v", i, a)
+			}
+			want := ""
+			if i >= 2 {
+				want = "page-2"
+			}
+			if token, _ := a["pageToken"].(string); token != want {
+				t.Errorf("read %d: the token %q, want %q", i, token, want)
+			}
 		}
-	}
-	for name, answers := range map[string][]fakeAnswer{
-		"a 400":      {{http.StatusBadRequest, `{"error":{"code":400,"message":"bad filter"}}`}},
-		"5xx always": nil,
-	} {
-		f := &fakeLogging{answers: answers}
-		err := f.serve(t).entries(context.Background(), "p", since, until, func(logEntry) error { return nil })
-		want := 1
-		if answers == nil {
-			want = readAttempts
+		// The first at once; after the 429, twice the pace; then the pace;
+		// after the 503, twice the last wait: each from the last answer on.
+		if want := []time.Duration{0, 2 * pace, pace, 2 * pace}; !slices.Equal(f.waited, want) {
+			t.Errorf("the reads waited %v, want %v", f.waited, want)
 		}
-		if err == nil || len(f.asked) != want {
-			t.Errorf("%s: %v after %d reads, want an error after %d", name, err, len(f.asked), want)
+		for name, answers := range map[string][]fakeAnswer{
+			"a 400":      {{http.StatusBadRequest, `{"error":{"code":400,"message":"bad filter"}}`}},
+			"5xx always": nil,
+		} {
+			f := &fakeLogging{t: t, answers: answers}
+			err := f.reader(pace).entries(context.Background(), "p", since, until, func(logEntry) error { return nil })
+			want := []time.Duration{0}
+			if answers == nil {
+				want = []time.Duration{0, 2 * pace, 4 * pace, 8 * pace, 16 * pace, 32 * pace}
+			}
+			if err == nil || !slices.Equal(f.waited, want) {
+				t.Errorf("%s: %v after reads that waited %v, want an error after %v", name, err, f.waited, want)
+			}
 		}
-	}
+	})
 }
 
 // TestTheEdgeReportPrintsTheWindowRaceFigures (docs/design/

@@ -215,6 +215,13 @@ func WithCommitStatSink(ctx context.Context, fn func(CommitStat)) context.Contex
 	return context.WithValue(ctx, commitStatSinkKey{}, fn)
 }
 
+// CommitStatSink returns the function WithCommitStatSink attached to ctx, or
+// nil. Whatever stands in for a Store calls it as Commit does.
+func CommitStatSink(ctx context.Context) func(CommitStat) {
+	fn, _ := ctx.Value(commitStatSinkKey{}).(func(CommitStat))
+	return fn
+}
+
 // SatAdd adds two non-negative integers, clamping at math.MaxInt on overflow.
 func SatAdd(a, b int) int {
 	if a > math.MaxInt-b {
@@ -651,7 +658,7 @@ func (s *Store) Commit(ctx context.Context, reqs []CommitRequest) ([]CommitResul
 	if err != nil {
 		return nil, time.Time{}, err
 	}
-	if sink, _ := ctx.Value(commitStatSinkKey{}).(func(CommitStat)); sink != nil {
+	if sink := CommitStatSink(ctx); sink != nil {
 		stat := CommitStat{
 			StatsPresent:    resp.CommitStats != nil,
 			ActualMutations: resp.CommitStats.GetMutationCount(),

@@ -42,6 +42,9 @@ type meshTransport struct {
 }
 
 func (m *meshTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Scheme != "http" {
+		return nil, fmt.Errorf("unexpected scheme %q", req.URL.Scheme)
+	}
 	if m.refuse[req.URL.Host] {
 		return nil, fmt.Errorf("%s unreachable", req.URL.Host)
 	}

@@ -487,7 +487,8 @@ def check_paypal_capture(
     created), reads the approved order's payer through ``load_payer`` for a
     non-established workspace, and counts the capture against the daily
     limits. Raises when a rule refuses; the order then stays uncaptured and
-    the buyer is not charged. Established workspaces never read the order.
+    the buyer is not charged. Established workspaces skip only the payer
+    rules, not the billing service's mandatory order ownership check.
     """
     if settings.paypal_topup_guard_mode == "off":
         return None

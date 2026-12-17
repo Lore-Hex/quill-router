@@ -148,6 +148,10 @@ DEEPINFRA_LINGSANTE_31_AIR_VL_RETIREMENT_AT = datetime(2027, 1, 10, 21, 31, tzin
 # 19 Dec 2026 (its public model list: deprecated 1797661632 / 1797661637) and
 # then redirects both to the different model nace-ai/drex-max-v2.
 DEEPINFRA_DREX_MAX_RETIREMENT_AT = datetime(2026, 12, 19, 6, 27, tzinfo=UTC)
+# DeepInfra deprecates thinkingmachines/Inkling-Small at 14:22 UTC on 24 Dec
+# 2026 (its public model list: deprecated 1798122140, 20 seconds later) and
+# then redirects it to the different model thinkingmachines/Inkling-2-Small.
+DEEPINFRA_INKLING_SMALL_RETIREMENT_AT = datetime(2026, 12, 24, 14, 22, tzinfo=UTC)
 # Tinfoil deprecates nomic-embed-text on 15 Dec 2026 (date only, so 00:00 UTC).
 TINFOIL_NOMIC_EMBED_TEXT_RETIREMENT_AT = datetime(2026, 12, 15, 0, 0, tzinfo=UTC)
 # Boundless's November 24 notices stop serving 18 models on Thursday 26 Nov
@@ -1925,6 +1929,18 @@ _RETIREMENTS = (
         model_ids=frozenset({"nace-ai/drex-max", "nace-ai/drex-max-finance"}),
         upstream_ids=frozenset({"nace-ai/drex-max", "nace-ai/drex-max-finance"}),
         effective_at=DEEPINFRA_DREX_MAX_RETIREMENT_AT,
+    ),
+    # DeepInfra's December 17 notice: thinkingmachines/Inkling-Small "will be
+    # deprecated on 2026-12-24 at 14:22 UTC." Later requests are redirected to
+    # Inkling-2-Small, different weights at a different price, so retire
+    # DeepInfra's route instead of accepting the substitution and quote the
+    # successor. Thinking Machines' own Inkling Small route stays live.
+    _Retirement(
+        provider="deepinfra",
+        model_ids=frozenset({"thinkingmachines/inkling-small"}),
+        upstream_ids=frozenset({"thinkingmachines/Inkling-Small"}),
+        effective_at=DEEPINFRA_INKLING_SMALL_RETIREMENT_AT,
+        replacement_model_ids=("thinkingmachines/inkling-2-small",),
     ),
     # Tinfoil's December 8 notice deprecates nomic-embed-text on 15 December
     # 2026 (date only, so 00:00 UTC) and points to its qwen-embed-text (Qwen3

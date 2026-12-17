@@ -23,6 +23,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 )
 
@@ -590,46 +591,57 @@ func TestAStreamRunsToItsCeiling(t *testing.T) {
 // hold, before its record is acknowledged or after: the 150 past the hold
 // comes from the lease's free room.
 func TestASettlePastTheHoldOfACeilingedStream(t *testing.T) {
-	ctx := context.Background()
-	f := newFixture(t, 1000, nil, func(c *Config) { c.RecordCeiling = true })
-	got, err := f.lease.Admit(Admission{Estimate: 500, Stream: true, Boot: boot, Ceiling: 800})
-	if err != nil {
-		t.Fatal(err)
-	}
-	a := got.Auth
-	if _, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 60, Running: 600,
-		Basis: []byte("terms")}); err != nil {
-		t.Fatal(err)
-	}
-	f.log.hold()
-	done := make(chan Outcome, 1)
-	go func() {
-		out, err := f.lease.Settle(ctx, a, 650, sum("d1"))
+	bubble.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		f := newFixture(t, 1000, nil, func(c *Config) { c.RecordCeiling = true })
+		got, err := f.lease.Admit(Admission{Estimate: 500, Stream: true, Boot: boot, Ceiling: 800})
 		if err != nil {
-			t.Error(err)
+			t.Fatal(err)
 		}
-		done <- out
-	}()
-	waitFor(t, "the settle's record", func() bool { return len(f.log.records(t, "lease-1")) == 2 })
-	if b := f.lease.Books(); b.Held != 0 || b.Consumed != 650 || b.Pending != 0 || b.Free() != 350 ||
-		b.Shortfall != 0 {
+		a := got.Auth
+		if _, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 60, Running: 600,
+			Basis: []byte("terms")}); err != nil {
+			t.Fatal(err)
+		}
+		f.log.hold()
+		done := make(chan Outcome, 1)
+		go func() {
+			out, err := f.lease.Settle(ctx, a, 650, sum("d1"))
+			if err != nil {
+				t.Error(err)
+			}
+			done <- out
+		}()
+		synctest.Wait()
+		if len(f.log.records(t, "lease-1")) != 2 {
+			t.Fatal("the settle's record did not happen")
+		}
+		if b := f.lease.Books(); b.Held != 0 || b.Consumed != 650 || b.Pending != 0 || b.Free() != 350 ||
+			b.Shortfall != 0 {
+			f.log.letGo()
+			<-done
+			t.Fatalf("the books before the settle's acknowledgement %+v, want 650 consumed, nothing pending and "+
+				"350 free", b)
+		}
 		f.log.letGo()
-		<-done
-		t.Fatalf("the books before the settle's acknowledgement %+v, want 650 consumed, nothing pending and "+
-			"350 free", b)
-	}
-	f.log.letGo()
-	if out := <-done; out != (Outcome{Kind: record.Settle, Charge: 650}) {
-		t.Fatalf("the settle: %+v", out)
-	}
-	if b := f.lease.Books(); b.Pending != 0 || b.Free() != 350 {
-		t.Fatalf("the books once acknowledged %+v", b)
-	}
-	r := lastTerminal(t, f)
-	if r.Kind != record.Settle || r.Auth != a || r.Charge != 650 || r.Estimate != 500 || r.Ceiling != 0 ||
-		r.Shortfall != 0 {
-		t.Fatalf("the settle record %+v, want a charge of 650 against a hold of 500 and no ceiling", r)
-	}
+		synctest.Wait()
+		select {
+		case out := <-done:
+			if out != (Outcome{Kind: record.Settle, Charge: 650}) {
+				t.Fatalf("the settle: %+v", out)
+			}
+		default:
+			t.Fatal("the settle did not return after acknowledgement")
+		}
+		if b := f.lease.Books(); b.Pending != 0 || b.Free() != 350 {
+			t.Fatalf("the books once acknowledged %+v", b)
+		}
+		r := lastTerminal(t, f)
+		if r.Kind != record.Settle || r.Auth != a || r.Charge != 650 || r.Estimate != 500 || r.Ceiling != 0 ||
+			r.Shortfall != 0 {
+			t.Fatalf("the settle record %+v, want a charge of 650 against a hold of 500 and no ceiling", r)
+		}
+	})
 }
 
 // TestAnOwnersReapPastTheHoldRaisesTheShortfallByTheLack (section 12.4, PR
@@ -647,59 +659,61 @@ func TestAnOwnersReapPastTheHoldRaisesTheShortfallByTheLack(t *testing.T) {
 		shortfall int64
 		free      int64 // the lease's free room once reaped
 	}{{400, 150, 0}, {0, 0, 250}} {
-		f, sp, rec := adoptFixture(t, func(c *Config) { c.RecordCeiling = true })
-		got, err := f.lease.Admit(Admission{Estimate: 500, Stream: true, Boot: boot, Ceiling: 800})
-		if err != nil {
-			t.Fatal(err)
-		}
-		a := got.Auth
-		if c.other > 0 {
-			f.admit(t, c.other, false)
-		}
-		granted, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 75,
-			Running: 750, Basis: []byte("terms")})
-		if err != nil {
-			t.Fatal(err)
-		}
-		f.clock.advance(granted.Add(time.Minute).Sub(start))
-		renew(t, f)
-		// The reap's record waits for its acknowledgement.
-		f.log.hold()
-		if err := f.owner.Reap(ctx); err != nil {
-			t.Fatal(err)
-		}
-		if b := f.lease.Books(); b.Pending != 0 || b.Free() != c.free {
+		bubble.Test(t, func(t *testing.T) {
+			f, sp, rec := adoptFixture(t, func(c *Config) { c.RecordCeiling = true })
+			got, err := f.lease.Admit(Admission{Estimate: 500, Stream: true, Boot: boot, Ceiling: 800})
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := got.Auth
+			if c.other > 0 {
+				f.admit(t, c.other, false)
+			}
+			granted, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 75,
+				Running: 750, Basis: []byte("terms")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.clock.advance(granted.Add(time.Minute).Sub(start))
+			renew(t, f)
+			// The reap's record waits for its acknowledgement.
+			f.log.hold()
+			if err := f.owner.Reap(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if b := f.lease.Books(); b.Pending != 0 || b.Free() != c.free {
+				f.log.letGo()
+				t.Fatalf("another hold of %d: the books before the reap's acknowledgement %+v, want nothing pending "+
+					"and %d free", c.other, b, c.free)
+			}
 			f.log.letGo()
-			t.Fatalf("another hold of %d: the books before the reap's acknowledgement %+v, want nothing pending "+
-				"and %d free", c.other, b, c.free)
-		}
-		f.log.letGo()
-		r := lastTerminal(t, f)
-		if r.Kind != record.Reap || r.Auth != a || r.Charge != 750 || r.Estimate != 500 || r.Ceiling != 800 ||
-			r.Shortfall != c.shortfall {
-			t.Fatalf("another hold of %d: the reap record %+v, want a charge of 750 at a ceiling of 800 and a "+
-				"shortfall of %d", c.other, r, c.shortfall)
-		}
-		var b Books
-		waitFor(t, "the reap's acknowledgement", func() bool {
-			b = f.lease.Books()
-			return b.Pending == 0 && b.Free() == c.free
-		})
-		if b.Shortfall != c.shortfall || b.Allocation != 1000+c.shortfall || b.Consumed != 750 || b.Held != c.other {
-			t.Fatalf("another hold of %d: the books after the reap %+v", c.other, b)
-		}
-		if c.shortfall > 0 {
-			waitFor(t, "the shortfall's write", func() bool {
+			r := lastTerminal(t, f)
+			if r.Kind != record.Reap || r.Auth != a || r.Charge != 750 || r.Estimate != 500 || r.Ceiling != 800 ||
+				r.Shortfall != c.shortfall {
+				t.Fatalf("another hold of %d: the reap record %+v, want a charge of 750 at a ceiling of 800 and a "+
+					"shortfall of %d", c.other, r, c.shortfall)
+			}
+			synctest.Wait()
+			b := f.lease.Books()
+			if b.Pending != 0 || b.Free() != c.free {
+				t.Fatalf("another hold of %d: the reap's acknowledgement did not settle books %+v", c.other, b)
+			}
+			if b.Shortfall != c.shortfall || b.Allocation != 1000+c.shortfall || b.Consumed != 750 || b.Held != c.other {
+				t.Fatalf("another hold of %d: the books after the reap %+v", c.other, b)
+			}
+			if c.shortfall > 0 {
 				_, _, landed, _ := sp.state()
-				return len(landed) > 0 && landed[len(landed)-1] == c.shortfall
-			})
-		}
-		_, data := rec.published()
-		var full dueReap
-		if len(data) != 1 || json.Unmarshal(data[0], &full) != nil || full.Charge != 750 || full.Estimate != 500 ||
-			full.Ceiling != 800 || !bytes.Equal(sum(string(data[0])), r.Digest) {
-			t.Fatalf("another hold of %d: the reap's full records %q", c.other, data)
-		}
+				if len(landed) == 0 || landed[len(landed)-1] != c.shortfall {
+					t.Fatalf("another hold of %d: the shortfall's write did not land: %v", c.other, landed)
+				}
+			}
+			_, data := rec.published()
+			var full dueReap
+			if len(data) != 1 || json.Unmarshal(data[0], &full) != nil || full.Charge != 750 || full.Estimate != 500 ||
+				full.Ceiling != 800 || !bytes.Equal(sum(string(data[0])), r.Digest) {
+				t.Fatalf("another hold of %d: the reap's full records %q", c.other, data)
+			}
+		})
 	}
 }
 
@@ -1054,11 +1068,12 @@ func TestRecordFullHeartbeatDefaultAndDarkModeBaseline(t *testing.T) {
 		if err := f.lease.reap(due[0], dig[:]); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "reap record", func() bool {
-			f.log.mu.Lock()
-			defer f.log.mu.Unlock()
-			return len(f.log.stored["lease-1"]) == beforeRec+1
-		})
+		f.log.mu.Lock()
+		stored := len(f.log.stored["lease-1"])
+		f.log.mu.Unlock()
+		if stored != beforeRec+1 {
+			t.Fatalf("reap record not stored: got %d, want %d", stored, beforeRec+1)
+		}
 		f.clock.advance(2 * time.Hour)
 		f.log.letGo()
 		out, err = f.lease.Settle(ctx, a5, 1, sum("late5"))
@@ -1680,7 +1695,7 @@ func TestAHeartbeatWithNoAnswerKeepsItsCounts(t *testing.T) {
 	c2 := record.Counts{InputTokens: 2, OutputTokens: 3}
 
 	bubble := func(name string, f func(*testing.T)) {
-		t.Run(name, func(t *testing.T) { synctest.Test(t, f) })
+		t.Run(name, func(t *testing.T) { bubble.Test(t, f) })
 	}
 
 	bubble("no acknowledgement", func(t *testing.T) {

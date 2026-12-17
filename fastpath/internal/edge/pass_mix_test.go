@@ -22,6 +22,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwstate"
@@ -112,100 +113,102 @@ func TestThePassMixAttributesEachPass(t *testing.T) {
 	const ws = "ws_e2_cohort"
 	hash := authorizeCaseNamed(t, "pass:body.float").Facts.Key.LookupHash
 	heldHere := map[string]string{hash: ws}
-	for _, tc := range []struct {
-		name, caseName string
-		request        func(authorizeCase) authorizeCase
-		held           map[string]string
-		off, unbound   bool
-		stale          bool
-		// before: the request passes before the key's facts, so any Lookup
-		// fails the test.
-		before         bool
-		reason         string
-		enabled        bool // counted in passed_enabled
-		unknown        bool // counted in passed_unknown
-		floatAt        string
-		lookups, peeks int64
-		lenient        int64 // lenient decodes
-	}{
-		{name: "a float, its key held, enabled", caseName: "pass:body.float", held: heldHere, before: true,
-			reason: gwauth.ReasonFloat, enabled: true, floatAt: gwauth.FloatAtMetadata, peeks: 1, lenient: 1},
-		{name: "a float, its key held, not enabled", caseName: "pass:body.float", held: heldHere, off: true,
-			before: true, reason: gwauth.ReasonFloat, floatAt: gwauth.FloatAtMetadata, peeks: 1, lenient: 1},
-		{name: "a float, its key never held (the blind spot)", caseName: "pass:body.float", before: true,
-			reason: gwauth.ReasonFloat, unknown: true, floatAt: gwauth.FloatAtMetadata, peeks: 1, lenient: 1},
-		{name: "a declared field written as a float", caseName: "pass:body.float:integral_spelling", held: heldHere,
-			before: true, reason: gwauth.ReasonFloat, enabled: true,
-			floatAt: gwauth.FloatAtDeclared + "estimated_input_tokens", peeks: 1, lenient: 1},
-		{name: "a cohort reason after the parse", caseName: "pass:body.internal_model:monitor", held: heldHere,
-			before: true, reason: gwauth.ReasonInternalModel, enabled: true, peeks: 1},
-		{name: "a schema reason", caseName: "pass:body.lax_type", held: heldHere, before: true,
-			reason: gwauth.ReasonLaxType, enabled: true, peeks: 1, lenient: 1},
-		{name: "a boot that fails, its body read leniently", caseName: "pass:boot.signature:bad_signature",
-			held: heldHere, before: true, reason: PassBootSignature, enabled: true, peeks: 1, lenient: 1},
-		{name: "a body that is not JSON", caseName: "pass:body.unparseable:bom", held: heldHere, before: true,
-			reason: gwauth.ReasonUnparseable, unknown: true, lenient: 1},
-		{name: "no boot header, the body never read", caseName: "pass:body.float", request: withoutBootHeader,
-			held: heldHere, before: true, reason: bootPass(BootSeen{Verdict: Absent}), unknown: true},
-		{name: "a policy gate before the key", caseName: "pass:policy.pilot_off", held: heldHere, before: true,
-			reason: PassPilotOff, enabled: true, peeks: 1},
-		{name: "a gate after the key's facts", caseName: "pass:workspace.tier:low", reason: "workspace.tier",
-			enabled: true, lookups: 1},
-		{name: "a gate after the key's facts, not enabled", caseName: "pass:workspace.tier:low", off: true,
-			reason: "workspace.tier", lookups: 1},
-		{name: "a lookup hash that names no key", caseName: "pass:key.missing", reason: PassKeyMissing, lookups: 1},
-		{name: "the switch copy's own gate", caseName: "answer:app_categories_empty", off: true,
-			reason: PassWorkspaceNotEnabled, lookups: 1},
-		{name: "a stale entry's facts", caseName: "answer:app_categories_empty", stale: true, reason: PassCacheKey,
-			enabled: true, lookups: 1},
-		{name: "no front door bound", caseName: "pass:owner.unreachable", unbound: true,
-			reason: PassOwnerUnreachable, unknown: true, lookups: 1},
-	} {
-		c := authorizeCaseNamed(t, tc.caseName)
-		if tc.request != nil {
-			c = tc.request(c)
+	bubble.Test(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			name, caseName string
+			request        func(authorizeCase) authorizeCase
+			held           map[string]string
+			off, unbound   bool
+			stale          bool
+			// before: the request passes before the key's facts, so any Lookup
+			// fails the test.
+			before         bool
+			reason         string
+			enabled        bool // counted in passed_enabled
+			unknown        bool // counted in passed_unknown
+			floatAt        string
+			lookups, peeks int64
+			lenient        int64 // lenient decodes
+		}{
+			{name: "a float, its key held, enabled", caseName: "pass:body.float", held: heldHere, before: true,
+				reason: gwauth.ReasonFloat, enabled: true, floatAt: gwauth.FloatAtMetadata, peeks: 1, lenient: 1},
+			{name: "a float, its key held, not enabled", caseName: "pass:body.float", held: heldHere, off: true,
+				before: true, reason: gwauth.ReasonFloat, floatAt: gwauth.FloatAtMetadata, peeks: 1, lenient: 1},
+			{name: "a float, its key never held (the blind spot)", caseName: "pass:body.float", before: true,
+				reason: gwauth.ReasonFloat, unknown: true, floatAt: gwauth.FloatAtMetadata, peeks: 1, lenient: 1},
+			{name: "a declared field written as a float", caseName: "pass:body.float:integral_spelling", held: heldHere,
+				before: true, reason: gwauth.ReasonFloat, enabled: true,
+				floatAt: gwauth.FloatAtDeclared + "estimated_input_tokens", peeks: 1, lenient: 1},
+			{name: "a cohort reason after the parse", caseName: "pass:body.internal_model:monitor", held: heldHere,
+				before: true, reason: gwauth.ReasonInternalModel, enabled: true, peeks: 1},
+			{name: "a schema reason", caseName: "pass:body.lax_type", held: heldHere, before: true,
+				reason: gwauth.ReasonLaxType, enabled: true, peeks: 1, lenient: 1},
+			{name: "a boot that fails, its body read leniently", caseName: "pass:boot.signature:bad_signature",
+				held: heldHere, before: true, reason: PassBootSignature, enabled: true, peeks: 1, lenient: 1},
+			{name: "a body that is not JSON", caseName: "pass:body.unparseable:bom", held: heldHere, before: true,
+				reason: gwauth.ReasonUnparseable, unknown: true, lenient: 1},
+			{name: "no boot header, the body never read", caseName: "pass:body.float", request: withoutBootHeader,
+				held: heldHere, before: true, reason: bootPass(BootSeen{Verdict: Absent}), unknown: true},
+			{name: "a policy gate before the key", caseName: "pass:policy.pilot_off", held: heldHere, before: true,
+				reason: PassPilotOff, enabled: true, peeks: 1},
+			{name: "a gate after the key's facts", caseName: "pass:workspace.tier:low", reason: "workspace.tier",
+				enabled: true, lookups: 1},
+			{name: "a gate after the key's facts, not enabled", caseName: "pass:workspace.tier:low", off: true,
+				reason: "workspace.tier", lookups: 1},
+			{name: "a lookup hash that names no key", caseName: "pass:key.missing", reason: PassKeyMissing, lookups: 1},
+			{name: "the switch copy's own gate", caseName: "answer:app_categories_empty", off: true,
+				reason: PassWorkspaceNotEnabled, lookups: 1},
+			{name: "a stale entry's facts", caseName: "answer:app_categories_empty", stale: true, reason: PassCacheKey,
+				enabled: true, lookups: 1},
+			{name: "no front door bound", caseName: "pass:owner.unreachable", unbound: true,
+				reason: PassOwnerUnreachable, unknown: true, lookups: 1},
+		} {
+			c := authorizeCaseNamed(t, tc.caseName)
+			if tc.request != nil {
+				c = tc.request(c)
+			}
+			h := newDecideEdge(t, f, c, nil)
+			cache := &attributionCache{KeyCache: h.cache, t: t, failLookup: tc.before, stale: tc.stale, held: tc.held}
+			h.edge.decider.cfg.Cache = cache
+			lenients, _ := countLenient(h.edge.decider, nil)
+			if tc.off {
+				h.admitter.off = map[string]bool{ws: true}
+			}
+			if tc.unbound {
+				h.holder.Bind(nil)
+			}
+			hits := h.python.hits.Load()
+			h.send(t, c)
+			got := h.edge.DecideCounts()
+			asked, refunds, _ := h.admitter.seen()
+			if h.python.hits.Load()-hits != 1 || !maps.Equal(got.Passed, map[string]int64{tc.reason: 1}) ||
+				got.Answered+got.Unavailable != 0 || len(asked) != 0 || len(refunds) != 0 || len(h.rows.inserted()) != 0 {
+				t.Errorf("%s: passed %v, asked %d, refunds %d, inserts %d; want one pass for %s", tc.name, got.Passed,
+					len(asked), len(refunds), len(h.rows.inserted()), tc.reason)
+				continue
+			}
+			wantEnabled, wantUnknown, wantFloat := map[string]int64{}, map[string]int64{}, map[string]int64{}
+			if tc.enabled {
+				wantEnabled[tc.reason] = 1
+			}
+			if tc.unknown {
+				wantUnknown[tc.reason] = 1
+			}
+			if tc.floatAt != "" {
+				wantFloat[tc.floatAt] = 1
+			}
+			if !maps.Equal(got.PassedEnabled, wantEnabled) || !maps.Equal(got.PassedUnknown, wantUnknown) ||
+				!maps.Equal(got.FloatAt, wantFloat) || got.EnabledUnknown != int64(len(wantUnknown)) {
+				t.Errorf("%s: enabled %v, unknown %v (%d), float_at %v; want %v, %v, %v", tc.name, got.PassedEnabled,
+					got.PassedUnknown, got.EnabledUnknown, got.FloatAt, wantEnabled, wantUnknown, wantFloat)
+			}
+			if l, p, d := cache.lookups.Load(), cache.peeks.Load(), lenients.Load(); l != tc.lookups || p != tc.peeks ||
+				d != tc.lenient {
+				t.Errorf("%s: %d lookups, %d peeks and %d lenient decodes, want %d, %d and %d", tc.name, l, p, d,
+					tc.lookups, tc.peeks, tc.lenient)
+			}
 		}
-		h := newDecideEdge(t, f, c, nil)
-		cache := &attributionCache{KeyCache: h.cache, t: t, failLookup: tc.before, stale: tc.stale, held: tc.held}
-		h.edge.decider.cfg.Cache = cache
-		lenients, _ := countLenient(h.edge.decider, nil)
-		if tc.off {
-			h.admitter.off = map[string]bool{ws: true}
-		}
-		if tc.unbound {
-			h.holder.Bind(nil)
-		}
-		hits := h.python.hits.Load()
-		h.send(t, c)
-		got := h.edge.DecideCounts()
-		asked, refunds, _ := h.admitter.seen()
-		if h.python.hits.Load()-hits != 1 || !maps.Equal(got.Passed, map[string]int64{tc.reason: 1}) ||
-			got.Answered+got.Unavailable != 0 || len(asked) != 0 || len(refunds) != 0 || len(h.rows.inserted()) != 0 {
-			t.Errorf("%s: passed %v, asked %d, refunds %d, inserts %d; want one pass for %s", tc.name, got.Passed,
-				len(asked), len(refunds), len(h.rows.inserted()), tc.reason)
-			continue
-		}
-		wantEnabled, wantUnknown, wantFloat := map[string]int64{}, map[string]int64{}, map[string]int64{}
-		if tc.enabled {
-			wantEnabled[tc.reason] = 1
-		}
-		if tc.unknown {
-			wantUnknown[tc.reason] = 1
-		}
-		if tc.floatAt != "" {
-			wantFloat[tc.floatAt] = 1
-		}
-		if !maps.Equal(got.PassedEnabled, wantEnabled) || !maps.Equal(got.PassedUnknown, wantUnknown) ||
-			!maps.Equal(got.FloatAt, wantFloat) || got.EnabledUnknown != int64(len(wantUnknown)) {
-			t.Errorf("%s: enabled %v, unknown %v (%d), float_at %v; want %v, %v, %v", tc.name, got.PassedEnabled,
-				got.PassedUnknown, got.EnabledUnknown, got.FloatAt, wantEnabled, wantUnknown, wantFloat)
-		}
-		if l, p, d := cache.lookups.Load(), cache.peeks.Load(), lenients.Load(); l != tc.lookups || p != tc.peeks ||
-			d != tc.lenient {
-			t.Errorf("%s: %d lookups, %d peeks and %d lenient decodes, want %d, %d and %d", tc.name, l, p, d,
-				tc.lookups, tc.peeks, tc.lenient)
-		}
-	}
+	})
 }
 
 // TestTheAttributionNeverFillsTheCache: with the node's real cache cold, a
@@ -216,37 +219,39 @@ func TestThePassMixAttributesEachPass(t *testing.T) {
 func TestTheAttributionNeverFillsTheCache(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "pass:body.float")
-	h := newDecideEdge(t, f, c, nil)
-	world := &fakeWorld{c: c}
-	cold, err := gwstate.NewCache(gwstate.CacheConfig{Reader: world, Clock: func() time.Time { return c.at() }})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(cold.Close)
-	h.edge.decider.cfg.Cache = cold
-	h.send(t, c)
-	if got := h.edge.DecideCounts(); !maps.Equal(got.PassedUnknown, map[string]int64{gwauth.ReasonFloat: 1}) ||
-		len(got.PassedEnabled) != 0 {
-		t.Fatalf("a cold cache: %+v", got)
-	}
-	cold.Close() // waits for any read a fill would have begun
-	if keys, credits := cold.Len(); world.reads.Load() != 0 || keys != 0 || credits != 0 ||
-		cold.Counters() != (gwstate.Counters{}) {
-		t.Fatalf("the attribution filled the cache: %d reads, %d keys, %d credit entries, %+v", world.reads.Load(),
-			keys, credits, cold.Counters())
-	}
-	// The harness's own warm cache holds the key: attributed, and still no
-	// read and no lookup counted.
-	warm := warmCache(t, &fakeWorld{c: c}, c.Facts.Key.LookupHash, c.at())
-	before := warm.Counters()
-	h.edge.decider.cfg.Cache = warm
-	h.send(t, c)
-	if got := h.edge.DecideCounts(); !maps.Equal(got.PassedEnabled, map[string]int64{gwauth.ReasonFloat: 1}) {
-		t.Fatalf("a warm cache: %+v", got)
-	}
-	if after := warm.Counters(); after != before {
-		t.Fatalf("a peek counted as a lookup or a read: %+v, was %+v", after, before)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, c, nil)
+		world := &fakeWorld{c: c}
+		cold, err := gwstate.NewCache(gwstate.CacheConfig{Reader: world, Clock: func() time.Time { return c.at() }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cold.Close)
+		h.edge.decider.cfg.Cache = cold
+		h.send(t, c)
+		if got := h.edge.DecideCounts(); !maps.Equal(got.PassedUnknown, map[string]int64{gwauth.ReasonFloat: 1}) ||
+			len(got.PassedEnabled) != 0 {
+			t.Fatalf("a cold cache: %+v", got)
+		}
+		cold.Close() // waits for any read a fill would have begun
+		if keys, credits := cold.Len(); world.reads.Load() != 0 || keys != 0 || credits != 0 ||
+			cold.Counters() != (gwstate.Counters{}) {
+			t.Fatalf("the attribution filled the cache: %d reads, %d keys, %d credit entries, %+v", world.reads.Load(),
+				keys, credits, cold.Counters())
+		}
+		// The harness's own warm cache holds the key: attributed, and still no
+		// read and no lookup counted.
+		warm := warmCache(t, &fakeWorld{c: c}, c.Facts.Key.LookupHash, c.at())
+		before := warm.Counters()
+		h.edge.decider.cfg.Cache = warm
+		h.send(t, c)
+		if got := h.edge.DecideCounts(); !maps.Equal(got.PassedEnabled, map[string]int64{gwauth.ReasonFloat: 1}) {
+			t.Fatalf("a warm cache: %+v", got)
+		}
+		if after := warm.Counters(); after != before {
+			t.Fatalf("a peek counted as a lookup or a read: %+v, was %+v", after, before)
+		}
+	})
 }
 
 // noCache is the decide line's cache counts, which follow the pass mix, for
@@ -264,55 +269,57 @@ const noCache = ` cache_miss={} cache_wait={} cache_wait_ms_sum=0 cache_wait_ms_
 func TestTheDecideLineCarriesThePassMix(t *testing.T) {
 	f := authorizeGoldens(t)
 	base := authorizeCaseNamed(t, "answer:app_categories_empty")
-	h := newDecideEdge(t, f, base, nil)
-	for _, c := range []authorizeCase{
-		authorizeCaseNamed(t, "pass:body.float"),
-		authorizeCaseNamed(t, "pass:body.float:integral_spelling"),
-		authorizeCaseNamed(t, "pass:boot.signature:bad_signature"),
-		withoutBootHeader(base),
-	} {
-		h.send(t, c)
-	}
-	h.admitter.off = map[string]bool{base.Facts.Key.WorkspaceID: true}
-	h.send(t, base)
-	h.edge.decider.flush()
-	h.edge.decider.flush()
-	var lines []string
-	for _, l := range strings.Split(h.logs.all(), "\n") {
-		if strings.Contains(l, "fastpath edge decide: ") {
-			lines = append(lines, l)
+	bubble.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, base, nil)
+		for _, c := range []authorizeCase{
+			authorizeCaseNamed(t, "pass:body.float"),
+			authorizeCaseNamed(t, "pass:body.float:integral_spelling"),
+			authorizeCaseNamed(t, "pass:boot.signature:bad_signature"),
+			withoutBootHeader(base),
+		} {
+			h.send(t, c)
 		}
-	}
-	if len(lines) != 2 {
-		t.Fatalf("the lines: %q", lines)
-	}
-	if want := ` float_at={"declared.estimated_input_tokens":1,"metadata":1} ` +
-		`passed_enabled={"body.float":2,"boot.signature":1} passed_unknown={"boot.signature":1} enabled_unknown=1 ` +
-		`mix_dropped=0` + noCache; !strings.HasSuffix(lines[0], want) ||
-		!strings.Contains(lines[0], ` passed={"body.float":2,"boot.signature":2,"workspace.not_enabled":1} `) ||
-		!strings.Contains(lines[0], "insert_call_ms_max=0"+want) {
-		t.Fatalf("the period's line: %s\nwant it to end %s", lines[0], want)
-	}
-	if want := ` float_at={} passed_enabled={} passed_unknown={} enabled_unknown=0 mix_dropped=0` + noCache; !strings.HasSuffix(lines[1], want) {
-		t.Fatalf("the next period's line: %s", lines[1])
-	}
-	parsed := parsedLines(t, h.logs)
-	if len(parsed) != 2 || parsed[0].Counts["enabled_unknown"] != 1 ||
-		!maps.Equal(parsed[0].ByName["float_at"], map[string]int64{"declared.estimated_input_tokens": 1, "metadata": 1}) ||
-		!maps.Equal(parsed[0].ByName["passed_enabled"], map[string]int64{"body.float": 2, "boot.signature": 1}) ||
-		!maps.Equal(parsed[0].ByName["passed_unknown"], map[string]int64{"boot.signature": 1}) ||
-		len(parsed[1].ByName["float_at"]) != 0 || parsed[1].Counts["enabled_unknown"] != 0 {
-		t.Fatalf("read back: %+v", parsed)
-	}
-	// The line before the pass mix still reads, its counts as they were.
-	old := `2026/10/24 12:00:00 fastpath edge decide: answered=0 read_back=0 unavailable=0 refunded=0 ` +
-		`refund_failed=0 unavailable_by_code={} passed={"body.float":3} slow={} windows={} decided_via={} tickets={} ` +
-		`ticket_call_ms_sum=0 ticket_call_ms_max=0 ticket_wait_ms_sum=0 ticket_wait_ms_max=0 insert_call_ms_sum=0 ` +
-		`insert_call_ms_max=0`
-	if l, ok, err := ParseCountsLine(old); !ok || err != nil || l.ByName["passed"]["body.float"] != 3 ||
-		l.ByName["float_at"] != nil {
-		t.Fatalf("the older line: %+v %v %v", l, ok, err)
-	}
+		h.admitter.off = map[string]bool{base.Facts.Key.WorkspaceID: true}
+		h.send(t, base)
+		h.edge.decider.flush()
+		h.edge.decider.flush()
+		var lines []string
+		for _, l := range strings.Split(h.logs.all(), "\n") {
+			if strings.Contains(l, "fastpath edge decide: ") {
+				lines = append(lines, l)
+			}
+		}
+		if len(lines) != 2 {
+			t.Fatalf("the lines: %q", lines)
+		}
+		if want := ` float_at={"declared.estimated_input_tokens":1,"metadata":1} ` +
+			`passed_enabled={"body.float":2,"boot.signature":1} passed_unknown={"boot.signature":1} enabled_unknown=1 ` +
+			`mix_dropped=0` + noCache; !strings.HasSuffix(lines[0], want) ||
+			!strings.Contains(lines[0], ` passed={"body.float":2,"boot.signature":2,"workspace.not_enabled":1} `) ||
+			!strings.Contains(lines[0], "insert_call_ms_max=0"+want) {
+			t.Fatalf("the period's line: %s\nwant it to end %s", lines[0], want)
+		}
+		if want := ` float_at={} passed_enabled={} passed_unknown={} enabled_unknown=0 mix_dropped=0` + noCache; !strings.HasSuffix(lines[1], want) {
+			t.Fatalf("the next period's line: %s", lines[1])
+		}
+		parsed := parsedLines(t, h.logs)
+		if len(parsed) != 2 || parsed[0].Counts["enabled_unknown"] != 1 ||
+			!maps.Equal(parsed[0].ByName["float_at"], map[string]int64{"declared.estimated_input_tokens": 1, "metadata": 1}) ||
+			!maps.Equal(parsed[0].ByName["passed_enabled"], map[string]int64{"body.float": 2, "boot.signature": 1}) ||
+			!maps.Equal(parsed[0].ByName["passed_unknown"], map[string]int64{"boot.signature": 1}) ||
+			len(parsed[1].ByName["float_at"]) != 0 || parsed[1].Counts["enabled_unknown"] != 0 {
+			t.Fatalf("read back: %+v", parsed)
+		}
+		// The line before the pass mix still reads, its counts as they were.
+		old := `2026/10/24 12:00:00 fastpath edge decide: answered=0 read_back=0 unavailable=0 refunded=0 ` +
+			`refund_failed=0 unavailable_by_code={} passed={"body.float":3} slow={} windows={} decided_via={} tickets={} ` +
+			`ticket_call_ms_sum=0 ticket_call_ms_max=0 ticket_wait_ms_sum=0 ticket_wait_ms_max=0 insert_call_ms_sum=0 ` +
+			`insert_call_ms_max=0`
+		if l, ok, err := ParseCountsLine(old); !ok || err != nil || l.ByName["passed"]["body.float"] != 3 ||
+			l.ByName["float_at"] != nil {
+			t.Fatalf("the older line: %+v %v %v", l, ok, err)
+		}
+	})
 }
 
 // bootSigner signs a body as the goldens' enclave does, with the file's
@@ -477,8 +484,7 @@ func checkMix(t *testing.T, name string, got DecideCounts) {
 // the measurement ran.
 func TestTheDecideAnswersAreTheSameWithoutThePassMix(t *testing.T) {
 	f := authorizeGoldens(t)
-	py := newFakePython(t)
-	setUp := func(c authorizeCase, measure bool) recordedEdge {
+	setUp := func(t *testing.T, py *fakePython, c authorizeCase, measure bool) recordedEdge {
 		h := newDecideEdge(t, f, c, py)
 		h.edge.decider.measure = measure
 		// The provider-choice cap refills on elapsed time: held still, the
@@ -499,7 +505,7 @@ func TestTheDecideAnswersAreTheSameWithoutThePassMix(t *testing.T) {
 		h.rows.insert, h.rows.code = func(context.Context) store.InsertOutcome { return outcome }, code
 		return recording(h)
 	}
-	compare := func(name string, on, off sentOnce) bool {
+	compare := func(t *testing.T, name string, on, off sentOnce) bool {
 		t.Helper()
 		if on.code != off.code || on.body != off.body || !reflect.DeepEqual(on.header, off.header) ||
 			on.reached != off.reached || !reflect.DeepEqual(on.carried, off.carried) ||
@@ -514,8 +520,10 @@ func TestTheDecideAnswersAreTheSameWithoutThePassMix(t *testing.T) {
 		}
 		return true
 	}
-	mix := DecideCounts{FloatAt: map[string]int64{}, PassedEnabled: map[string]int64{}, PassedUnknown: map[string]int64{}}
-	add := func(got DecideCounts) {
+	newMix := func() DecideCounts {
+		return DecideCounts{FloatAt: map[string]int64{}, PassedEnabled: map[string]int64{}, PassedUnknown: map[string]int64{}}
+	}
+	add := func(mix, got DecideCounts) {
 		for _, p := range []struct{ into, from map[string]int64 }{{mix.FloatAt, got.FloatAt},
 			{mix.PassedEnabled, got.PassedEnabled}, {mix.PassedUnknown, got.PassedUnknown}} {
 			for k, n := range p.from {
@@ -523,24 +531,27 @@ func TestTheDecideAnswersAreTheSameWithoutThePassMix(t *testing.T) {
 			}
 		}
 	}
-	carriedNamed := 0
+	mix, carriedNamed := newMix(), 0
 	for _, c := range f.Cases {
-		on, off := setUp(c, true), setUp(c, false)
-		a := sendRecorded(t, on, c)
-		if !compare(c.Name, a, sendRecorded(t, off, c)) {
-			continue
-		}
-		for _, p := range a.carried {
-			if p.lookupHash != "" && p.workspace != "" && p.reason != "" {
-				carriedNamed++
+		bubble.Test(t, func(t *testing.T) {
+			py := newFakePython(t)
+			on, off := setUp(t, py, c, true), setUp(t, py, c, false)
+			a := sendRecorded(t, on, c)
+			if !compare(t, c.Name, a, sendRecorded(t, off, c)) {
+				return
 			}
-		}
-		measured, unmeasured := on.edge.DecideCounts(), off.edge.DecideCounts()
-		checkMix(t, c.Name, measured)
-		if len(unmeasured.FloatAt)+len(unmeasured.PassedEnabled)+len(unmeasured.PassedUnknown) != 0 {
-			t.Errorf("%s: a mix counted with the measurement off: %+v", c.Name, unmeasured)
-		}
-		add(measured)
+			for _, p := range a.carried {
+				if p.lookupHash != "" && p.workspace != "" && p.reason != "" {
+					carriedNamed++
+				}
+			}
+			measured, unmeasured := on.edge.DecideCounts(), off.edge.DecideCounts()
+			checkMix(t, c.Name, measured)
+			if len(unmeasured.FloatAt)+len(unmeasured.PassedEnabled)+len(unmeasured.PassedUnknown) != 0 {
+				t.Errorf("%s: a mix counted with the measurement off: %+v", c.Name, unmeasured)
+			}
+			add(mix, measured)
+		})
 	}
 	// The comparison of what the proxy carries saw passes that name a key
 	// and a workspace, the ones an eviction reads.
@@ -548,8 +559,9 @@ func TestTheDecideAnswersAreTheSameWithoutThePassMix(t *testing.T) {
 		t.Fatalf("the goldens' mix: %+v; %d passes carried a key and a workspace", mix, carriedNamed)
 	}
 
-	// The fingerprint corpus, through one pair of edges over the plain
-	// answered case's world.
+	// The fingerprint corpus, a thousand vectors through each pair of edges
+	// over the plain answered case's world: the fakes copy all they were
+	// asked for each request, which for the whole corpus takes a minute.
 	var corpus struct {
 		Cases []struct {
 			Name    string      `json:"name"`
@@ -562,7 +574,6 @@ func TestTheDecideAnswersAreTheSameWithoutThePassMix(t *testing.T) {
 	}
 	base := authorizeCaseNamed(t, "answer:app_categories_empty")
 	signer := newBootSigner(t)
-	on, off := setUp(base, true), setUp(base, false)
 	// Every body in the corpus that names a key names the same one; each is
 	// sent under the base case's key instead, so read the corpus's from the
 	// bodies.
@@ -582,19 +593,23 @@ func TestTheDecideAnswersAreTheSameWithoutThePassMix(t *testing.T) {
 	for k := range corpusKeys {
 		corpusKey = k
 	}
-	answered := 0
-	for _, v := range corpus.Cases {
-		c := signer.sign(base, strings.ReplaceAll(v.Body, corpusKey, base.Facts.Key.LookupHash), v.Headers)
-		a, b := sendRecorded(t, on, c), sendRecorded(t, off, c)
-		if !compare(v.Name, a, b) {
-			continue
-		}
-		if a.code == http.StatusOK {
-			answered++
-		}
+	measured, answered := newMix(), 0
+	for vectors := range slices.Chunk(corpus.Cases, 1_000) {
+		bubble.Test(t, func(t *testing.T) {
+			py := newFakePython(t)
+			on, off := setUp(t, py, base, true), setUp(t, py, base, false)
+			for _, v := range vectors {
+				c := signer.sign(base, strings.ReplaceAll(v.Body, corpusKey, base.Facts.Key.LookupHash), v.Headers)
+				a, b := sendRecorded(t, on, c), sendRecorded(t, off, c)
+				if compare(t, v.Name, a, b) && a.code == http.StatusOK {
+					answered++
+				}
+			}
+			got := on.edge.DecideCounts()
+			checkMix(t, "the fingerprint corpus", got)
+			add(measured, got)
+		})
 	}
-	measured := on.edge.DecideCounts()
-	checkMix(t, "the fingerprint corpus", measured)
 	if len(corpus.Cases) < 14_000 || answered < 1_000 || len(measured.FloatAt) < 4 ||
 		measured.PassedEnabled[gwauth.ReasonFloat] == 0 {
 		t.Fatalf("%d vectors, %d answered, mix %+v", len(corpus.Cases), answered, measured)
@@ -610,27 +625,29 @@ func TestTheDecideAnswersAreTheSameWithoutThePassMix(t *testing.T) {
 func TestThePassMixWaitsForTheForward(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "pass:body.float")
-	h := newDecideEdge(t, f, c, nil)
-	var seq, pythonAt atomic.Int64
-	reply := answerWith(http.StatusTeapot, []byte(`{"python":true}`))
-	respond := func(w http.ResponseWriter) {
-		pythonAt.Store(seq.Add(1))
-		reply(w)
-	}
-	h.python.respond.Store(&respond)
-	cache := &attributionCache{KeyCache: h.cache, t: t, failLookup: true,
-		held: map[string]string{c.Facts.Key.LookupHash: c.Facts.Key.WorkspaceID}, seq: &seq}
-	h.edge.decider.cfg.Cache = cache
-	lenients, lenientAt := countLenient(h.edge.decider, &seq)
-	h.send(t, c)
-	py, decoded, peeked := pythonAt.Load(), lenientAt.Load(), cache.peekedAt.Load()
-	if lenients.Load() != 1 || py == 0 || decoded <= py || peeked <= decoded {
-		t.Fatalf("python at %d, the lenient decode at %d (%d of them), the peek at %d: the mix's work must follow "+
-			"the forward", py, decoded, lenients.Load(), peeked)
-	}
-	if got := h.edge.DecideCounts(); !maps.Equal(got.PassedEnabled, map[string]int64{gwauth.ReasonFloat: 1}) {
-		t.Fatalf("the pass mix: %+v", got)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, c, nil)
+		var seq, pythonAt atomic.Int64
+		reply := answerWith(http.StatusTeapot, []byte(`{"python":true}`))
+		respond := func(w http.ResponseWriter) {
+			pythonAt.Store(seq.Add(1))
+			reply(w)
+		}
+		h.python.respond.Store(&respond)
+		cache := &attributionCache{KeyCache: h.cache, t: t, failLookup: true,
+			held: map[string]string{c.Facts.Key.LookupHash: c.Facts.Key.WorkspaceID}, seq: &seq}
+		h.edge.decider.cfg.Cache = cache
+		lenients, lenientAt := countLenient(h.edge.decider, &seq)
+		h.send(t, c)
+		py, decoded, peeked := pythonAt.Load(), lenientAt.Load(), cache.peekedAt.Load()
+		if lenients.Load() != 1 || py == 0 || decoded <= py || peeked <= decoded {
+			t.Fatalf("python at %d, the lenient decode at %d (%d of them), the peek at %d: the mix's work must follow "+
+				"the forward", py, decoded, lenients.Load(), peeked)
+		}
+		if got := h.edge.DecideCounts(); !maps.Equal(got.PassedEnabled, map[string]int64{gwauth.ReasonFloat: 1}) {
+			t.Fatalf("the pass mix: %+v", got)
+		}
+	})
 }
 
 // paddedBody is an authorize body of exactly n bytes, its key the goldens',
@@ -657,42 +674,44 @@ func TestALargeBodyIsNeverDecodedForTheMix(t *testing.T) {
 	hash, ws := base.Facts.Key.LookupHash, base.Facts.Key.WorkspaceID
 	signer := newBootSigner(t)
 	jsonType := [][2]string{{"content-type", "application/json"}}
-	for _, tc := range []struct {
-		name        string
-		size        int
-		reason      string
-		decoded     bool
-		wantEnabled bool
-	}{
-		{"just under the bound", lenientMaxBody - 1, gwauth.ReasonLaxType, true, true},
-		{"at the bound", lenientMaxBody, gwauth.ReasonLaxType, false, false},
-		{"5 MiB", 5 << 20, gwauth.ReasonUnparseable, false, false},
-	} {
-		body := paddedBody(t, hash, tc.size)
-		if len(body) != tc.size {
-			t.Fatalf("%s: %d bytes", tc.name, len(body))
+	bubble.Test(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			size        int
+			reason      string
+			decoded     bool
+			wantEnabled bool
+		}{
+			{"just under the bound", lenientMaxBody - 1, gwauth.ReasonLaxType, true, true},
+			{"at the bound", lenientMaxBody, gwauth.ReasonLaxType, false, false},
+			{"5 MiB", 5 << 20, gwauth.ReasonUnparseable, false, false},
+		} {
+			body := paddedBody(t, hash, tc.size)
+			if len(body) != tc.size {
+				t.Fatalf("%s: %d bytes", tc.name, len(body))
+			}
+			c := signer.sign(base, body, jsonType)
+			h := newDecideEdge(t, f, base, nil)
+			cache := &attributionCache{KeyCache: h.cache, t: t, failLookup: true, held: map[string]string{hash: ws}}
+			h.edge.decider.cfg.Cache = cache
+			lenients, _ := countLenient(h.edge.decider, nil)
+			h.send(t, c)
+			got := h.edge.DecideCounts()
+			wantEnabled, wantUnknown := map[string]int64{}, map[string]int64{}
+			if tc.wantEnabled {
+				wantEnabled[tc.reason] = 1
+			} else {
+				wantUnknown[tc.reason] = 1
+			}
+			decodes, peeks := lenients.Load(), cache.peeks.Load()
+			if !maps.Equal(got.Passed, map[string]int64{tc.reason: 1}) || !maps.Equal(got.PassedEnabled, wantEnabled) ||
+				!maps.Equal(got.PassedUnknown, wantUnknown) || (decodes == 1) != tc.decoded || decodes > 1 ||
+				(peeks == 1) != tc.decoded || peeks > 1 {
+				t.Errorf("%s: passed %v, enabled %v, unknown %v, %d decodes, %d peeks", tc.name, got.Passed,
+					got.PassedEnabled, got.PassedUnknown, decodes, peeks)
+			}
 		}
-		c := signer.sign(base, body, jsonType)
-		h := newDecideEdge(t, f, base, nil)
-		cache := &attributionCache{KeyCache: h.cache, t: t, failLookup: true, held: map[string]string{hash: ws}}
-		h.edge.decider.cfg.Cache = cache
-		lenients, _ := countLenient(h.edge.decider, nil)
-		h.send(t, c)
-		got := h.edge.DecideCounts()
-		wantEnabled, wantUnknown := map[string]int64{}, map[string]int64{}
-		if tc.wantEnabled {
-			wantEnabled[tc.reason] = 1
-		} else {
-			wantUnknown[tc.reason] = 1
-		}
-		decodes, peeks := lenients.Load(), cache.peeks.Load()
-		if !maps.Equal(got.Passed, map[string]int64{tc.reason: 1}) || !maps.Equal(got.PassedEnabled, wantEnabled) ||
-			!maps.Equal(got.PassedUnknown, wantUnknown) || (decodes == 1) != tc.decoded || decodes > 1 ||
-			(peeks == 1) != tc.decoded || peeks > 1 {
-			t.Errorf("%s: passed %v, enabled %v, unknown %v, %d decodes, %d peeks", tc.name, got.Passed,
-				got.PassedEnabled, got.PassedUnknown, decodes, peeks)
-		}
-	}
+	})
 }
 
 // TestARefusedPassIsAttributedBeforeItsEviction: a pass that names its
@@ -704,24 +723,26 @@ func TestALargeBodyIsNeverDecodedForTheMix(t *testing.T) {
 func TestARefusedPassIsAttributedBeforeItsEviction(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "pass:policy.pilot_off")
-	for _, status := range []int{http.StatusPaymentRequired, http.StatusForbidden} {
-		h := newDecideEdge(t, f, c, nil)
-		refusal := answerWith(status, errorBody(status, "refused", "refused"))
-		h.python.respond.Store(&refusal)
-		h.send(t, c)
-		got := h.edge.DecideCounts()
-		if !maps.Equal(got.Passed, map[string]int64{PassPilotOff: 1}) ||
-			!maps.Equal(got.PassedEnabled, map[string]int64{PassPilotOff: 1}) || len(got.PassedUnknown) != 0 {
-			t.Errorf("%d: passed %v, enabled %v, unknown %v; want the pass counted enabled", status, got.Passed,
-				got.PassedEnabled, got.PassedUnknown)
+	bubble.Test(t, func(t *testing.T) {
+		for _, status := range []int{http.StatusPaymentRequired, http.StatusForbidden} {
+			h := newDecideEdge(t, f, c, nil)
+			refusal := answerWith(status, errorBody(status, "refused", "refused"))
+			h.python.respond.Store(&refusal)
+			h.send(t, c)
+			got := h.edge.DecideCounts()
+			if !maps.Equal(got.Passed, map[string]int64{PassPilotOff: 1}) ||
+				!maps.Equal(got.PassedEnabled, map[string]int64{PassPilotOff: 1}) || len(got.PassedUnknown) != 0 {
+				t.Errorf("%d: passed %v, enabled %v, unknown %v; want the pass counted enabled", status, got.Passed,
+					got.PassedEnabled, got.PassedUnknown)
+			}
+			h.cache.mu.Lock()
+			evicted := slices.Clone(h.cache.evicted)
+			h.cache.mu.Unlock()
+			if _, held := h.cache.Peek(c.Facts.Key.LookupHash); held || !slices.Contains(evicted, c.Facts.Key.LookupHash) {
+				t.Errorf("%d: the key was not evicted (evicted %v, still held %v)", status, evicted, held)
+			}
 		}
-		h.cache.mu.Lock()
-		evicted := slices.Clone(h.cache.evicted)
-		h.cache.mu.Unlock()
-		if _, held := h.cache.Peek(c.Facts.Key.LookupHash); held || !slices.Contains(evicted, c.Facts.Key.LookupHash) {
-			t.Errorf("%d: the key was not evicted (evicted %v, still held %v)", status, evicted, held)
-		}
-	}
+	})
 }
 
 // blockingPeekCache is a cache whose Peek, the mix worker's read, waits
@@ -757,7 +778,7 @@ func (unreachable) RoundTrip(*http.Request) (*http.Response, error) {
 func TestTheCountIsOffTheHandlersPath(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "pass:body.float")
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		held := map[string]string{c.Facts.Key.LookupHash: c.Facts.Key.WorkspaceID}
 		serve := func(h *decideEdge) (*blockingPeekCache, *http.Client, *httptest.Server) {
 			cache := &blockingPeekCache{KeyCache: h.cache, held: held, entered: make(chan struct{}),
@@ -803,7 +824,7 @@ func TestTheCountIsOffTheHandlersPath(t *testing.T) {
 			}
 		}
 
-		h := newDecideEdge(t, f, c, newLocalPython())
+		h := newDecideEdge(t, f, c, nil)
 		cache, client, srv := serve(h)
 		url := srv.URL
 		began := time.Now()
@@ -833,7 +854,7 @@ func TestTheCountIsOffTheHandlersPath(t *testing.T) {
 
 		// Python not reached: the ErrorHandler's 502, which net/http sends only
 		// as the handler returns, comes while the count is held.
-		h = newDecideEdge(t, f, c, newLocalPython())
+		h = newDecideEdge(t, f, c, nil)
 		h.edge.proxy.Transport = tracedTransport{base: unreachable{}}
 		cache, client, srv = serve(h)
 		url = srv.URL
@@ -859,29 +880,31 @@ func TestTheCountIsOffTheHandlersPath(t *testing.T) {
 // gate after the cohort carries it.
 func TestACohortPassCarriesNoLookupHash(t *testing.T) {
 	f := authorizeGoldens(t)
-	for _, tc := range []struct {
-		caseName, reason string
-		carries          bool
-	}{
-		{"pass:body.internal_model:monitor", gwauth.ReasonInternalModel, false},
-		{"pass:body.lax_type", gwauth.ReasonLaxType, false},
-		{"pass:body.float", gwauth.ReasonFloat, false},
-		{"pass:policy.pilot_off", PassPilotOff, true},
-	} {
-		c := authorizeCaseNamed(t, tc.caseName)
-		h := recording(newDecideEdge(t, f, c, nil))
-		h.send(t, c)
-		want := decidePassed{reason: tc.reason}
-		if tc.carries {
-			want.lookupHash = c.Facts.Key.LookupHash
+	bubble.Test(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			caseName, reason string
+			carries          bool
+		}{
+			{"pass:body.internal_model:monitor", gwauth.ReasonInternalModel, false},
+			{"pass:body.lax_type", gwauth.ReasonLaxType, false},
+			{"pass:body.float", gwauth.ReasonFloat, false},
+			{"pass:policy.pilot_off", PassPilotOff, true},
+		} {
+			c := authorizeCaseNamed(t, tc.caseName)
+			h := recording(newDecideEdge(t, f, c, nil))
+			h.send(t, c)
+			want := decidePassed{reason: tc.reason}
+			if tc.carries {
+				want.lookupHash = c.Facts.Key.LookupHash
+			}
+			if got := h.carried.carried(); len(got) != 1 || got[0] != want {
+				t.Errorf("%s: carried %+v, want %+v", tc.caseName, got, want)
+			}
+			if got := h.edge.DecideCounts(); !maps.Equal(got.PassedEnabled, map[string]int64{tc.reason: 1}) {
+				t.Errorf("%s: the mix %+v", tc.caseName, got)
+			}
 		}
-		if got := h.carried.carried(); len(got) != 1 || got[0] != want {
-			t.Errorf("%s: carried %+v, want %+v", tc.caseName, got, want)
-		}
-		if got := h.edge.DecideCounts(); !maps.Equal(got.PassedEnabled, map[string]int64{tc.reason: 1}) {
-			t.Errorf("%s: the mix %+v", tc.caseName, got)
-		}
-	}
+	})
 }
 
 // TestAFullMixQueueDropsAndCounts: the hand-off never waits. With the
@@ -891,8 +914,8 @@ func TestACohortPassCarriesNoLookupHash(t *testing.T) {
 func TestAFullMixQueueDropsAndCounts(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "pass:body.float")
-	synctest.Test(t, func(t *testing.T) {
-		h := newDecideEdge(t, f, c, newLocalPython())
+	bubble.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, c, nil)
 		cache := &blockingPeekCache{KeyCache: h.cache, held: map[string]string{"lh": "ws"},
 			entered: make(chan struct{}), release: make(chan struct{})}
 		h.edge.decider.cfg.Cache = cache
@@ -1015,8 +1038,8 @@ func TestAQueuedMixHoldsABodyOnlyWhenItNeedsIt(t *testing.T) {
 func TestWaitDecideCountsTheMixesStillQueued(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "pass:body.float")
-	synctest.Test(t, func(t *testing.T) {
-		h := newDecideEdge(t, f, c, newLocalPython())
+	bubble.Test(t, func(t *testing.T) {
+		h := newDecideEdge(t, f, c, nil)
 		cache := &blockingPeekCache{KeyCache: h.cache, held: map[string]string{"lh": "ws"},
 			entered: make(chan struct{}), release: make(chan struct{})}
 		h.edge.decider.cfg.Cache = cache
