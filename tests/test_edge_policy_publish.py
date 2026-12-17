@@ -1777,12 +1777,18 @@ def _within(seconds: float, target: Any) -> Any:
     return outcome["value"]
 
 
-def test_a_slow_release_host_within_its_timeouts_does_not_trip_the_signing_deadline(key) -> None:
+def test_a_slow_release_host_within_its_timeouts_does_not_trip_the_signing_deadline(key, monkeypatch) -> None:
     """Two release URLs, every fetch 4.9 s, the primary's bundle 503: each
     refresh takes 19.6 s, and the publisher's queues behind kick's. The
     worker runs 34 s, past the old fixed 30 s deadline, and is not
     abandoned: the deadline covers two refreshes' bound."""
     import threading
+
+    from trusted_router import stage_d_policy
+
+    # The release host takes its time on the test's clock: the resolver's wait
+    # for its fetch, a real one, is no part of it.
+    monkeypatch.setattr(stage_d_policy, "REFRESH_TIMEOUT_SECONDS", 120.0)
 
     ticks = Ticks()
     host = SlowReleaseHost(ticks, [_stage_d_document(1200)])
