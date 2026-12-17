@@ -1848,7 +1848,7 @@ def test_a_release_host_that_never_finishes_keeps_the_last_verified_set_and_sign
         # Advance the resolver's fetch clock past its deadline once the first
         # header drip chunk arrives, so the refresh fails without relying on
         # real elapsed time.
-        fetch_clock = [1000.0]
+        fetch_clock = [1000.53125]
         monkeypatch.setattr(
             stage_d_policy, "time", SimpleNamespace(monotonic=lambda: fetch_clock[0]),
         )

@@ -15,6 +15,9 @@ from scripts.deploy.coordinate_secondaries import REGIONS, coordinate
 
 HANG_GUARD_SECONDS = 120.0
 POLL = .005
+# The fake clock's first reading, between two tenths of a second: a start taken
+# for zero, or rounded, shows in what is left of a limit.
+STARTED = 1000.53125
 # The clock the coordinator reads moves on by each sleep it asks for. Its limit
 # is far more than the sleeps of a slow run add up to, so only a test's own
 # step (install_clock) gets there.
@@ -109,8 +112,9 @@ def record_children(monkeypatch: pytest.MonkeyPatch) -> list:
     popen, killpg = coordinator.subprocess.Popen, os.killpg
 
     def tell(group: int, signum: int) -> None:
-        told.append(group)
         killpg(group, signum)
+        if signum in (signal.SIGTERM, signal.SIGKILL):
+            told.append(group)
 
     def record_child(*args, **kwargs):
         child = popen(*args, **kwargs)
@@ -130,7 +134,7 @@ def record_children(monkeypatch: pytest.MonkeyPatch) -> list:
 
 
 def install_clock(monkeypatch: pytest.MonkeyPatch, on_sleep) -> list[float]:
-    now = [0.0]
+    now = [STARTED]
     real_deadline = time.monotonic() + HANG_GUARD_SECONDS
 
     def fake_sleep(seconds: float) -> None:
@@ -198,21 +202,21 @@ def test_timeout_reaps_workers_without_starting_another(worker: Path, tmp_path: 
         assert len(children) == 1 and not (tmp_path / "us-east4.started").exists()
         if phase[0] == 0 and (tmp_path / "europe-west4.started").exists():
             phase[0] = 1
-            now[0] = LIMIT / 2
+            now[0] = STARTED + LIMIT / 2
         elif phase[0] == 1:
             # Looked at once more halfway: still the one worker, and alive.
             assert children[0].poll() is None
             phase[0] = 2
-            now[0] = LIMIT - 1
+            now[0] = STARTED + LIMIT - 0.25
         elif phase[0] == 2:
             assert children[0].poll() is None
             phase[0] = 3
-            now[0] = LIMIT + 1
+            now[0] = STARTED + LIMIT + 0.25
 
     now = install_clock(monkeypatch, advance)
     with pytest.raises(TimeoutError, match="retaining reservation"):
         coordinate(worker, tmp_path, poll_seconds=POLL, timeout=LIMIT)
-    assert phase[0] == 3 and now[0] == LIMIT + 1
+    assert phase[0] == 3 and now[0] == STARTED + LIMIT + 0.25
     assert len(children) == 1 and children[0].poll() is not None
     assert not (tmp_path / "europe-west4.slept").exists()
     assert events(tmp_path) == [["europe-west4", "ramp"]]
@@ -321,7 +325,7 @@ def test_together_a_timeout_lets_siblings_roll_back_before_the_kill(worker: Path
         assert phase[0] != 3, "the coordinator goes on waiting once the grace is over"
         if phase[0] == 0 and all((tmp_path / f"{region}.started").exists() for region in REGIONS):
             phase[0] = 1
-            now[0] = LIMIT + 1
+            now[0] = STARTED + LIMIT + 1
         elif (phase[0] == 1
               and (tmp_path / "abort").exists()
               and (tmp_path / "us-east4.rolling_back").exists()
@@ -359,7 +363,7 @@ def test_together_a_cancellation_during_the_grace_still_kills(worker: Path, tmp_
     def step(now: list[float]) -> None:
         if phase[0] == 0 and all((tmp_path / f"{region}.started").exists() for region in REGIONS):
             phase[0] = 1
-            now[0] = LIMIT + 1
+            now[0] = STARTED + LIMIT + 1
         elif phase[0] == 1 and (tmp_path / "abort").exists():
             phase[0] = 2
             os.kill(os.getpid(), signal.SIGINT)
@@ -375,7 +379,7 @@ def test_together_a_cancellation_during_the_grace_still_kills(worker: Path, tmp_
             coordinate(worker, tmp_path, poll_seconds=POLL, timeout=LIMIT, serial=False, abort_grace=LIMIT)
     finally:
         signal.signal(signal.SIGINT, previous)
-    assert phase[0] == 2 and LIMIT < now[0] < 2 * LIMIT
+    assert phase[0] == 2 and LIMIT < now[0] - STARTED < 2 * LIMIT
     assert len(children) == 3 and all(child.poll() is not None for child in children)
     assert not any((tmp_path / f"{region}.slept").exists() for region in REGIONS)
 
@@ -408,7 +412,7 @@ def test_a_cancellation_inside_poll_is_not_swallowed(worker: Path, tmp_path: Pat
     now = install_clock(monkeypatch, expire_if_swallowed)
     with pytest.raises(coordinator.RolloutInterrupted):
         coordinate(worker, tmp_path, poll_seconds=POLL, timeout=LIMIT, serial=False, abort_grace=LIMIT)
-    assert raised[0] and now[0] < LIMIT
+    assert raised[0] and now[0] - STARTED < LIMIT
     assert len(children) == 3 and all(child.poll() is not None for child in children)
     assert not any((tmp_path / f"{region}.slept").exists() for region in REGIONS)
     assert not issubclass(coordinator.RolloutInterrupted, OSError)

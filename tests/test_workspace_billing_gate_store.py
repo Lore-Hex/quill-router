@@ -152,7 +152,7 @@ def _install_fake_clock(
     on_waiter: Callable[[bool], None] | None = None,
     on_wait: Callable[[float | None], None] | None = None,
 ) -> tuple[list[float], list[float | None]]:
-    now = [1000.0]
+    now = [1000.53125]
     waits: list[float | None] = []
     lock = threading.Lock()
 
@@ -164,14 +164,21 @@ def _install_fake_clock(
         with lock:
             now[0] += seconds
 
-    class _ControlledEvent(threading.Event):
-        def wait(self, timeout: float | None = None) -> bool:
+    real_waiter = workspace_billing_gate._Waiter
+    events: list[threading.Event] = []
+
+    def make_waiter(*, first: bool = False) -> Any:
+        """The gate's own waiter, its wait alone controlled."""
+        waiter = real_waiter(first=first)
+        event = waiter.event
+
+        def wait(timeout: float | None = None) -> bool:
             with lock:
                 waits.append(timeout)
             if on_wait is not None:
                 on_wait(timeout)
             assert timeout is not None, "a wait for a slot has a limit"
-            if self.is_set():
+            if event.is_set():
                 return True
             if expire_waits:
                 with lock:
@@ -180,12 +187,12 @@ def _install_fake_clock(
                         target = math.nextafter(target, math.inf)
                     now[0] = target
                 return False
-            return threading.Event.wait(self, HANG_GUARD_SECONDS)
+            return threading.Event.wait(event, HANG_GUARD_SECONDS)
 
-    real_waiter = workspace_billing_gate._Waiter
-
-    def make_waiter(*, first: bool = False) -> Any:
-        waiter = real_waiter(event=_ControlledEvent(), first=first)
+        with lock:
+            assert all(event is not other for other in events), "a waiter is woken with another"
+            events.append(event)
+        event.wait = wait  # type: ignore[method-assign]
         if on_waiter is not None:
             on_waiter(first)
         return waiter
@@ -1278,6 +1285,7 @@ def test_one_requests_two_gated_transactions_share_one_allowance(
 
 def test_a_strict_budget_authorize_keeps_its_own_slot_and_never_waits_at_the_gate(
     prod_store: tuple[Any, FakeSpannerDatabase, Any],
+    fresh_gate: FifoKeyedGate,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A strict-budget key's authorize already takes turns on its per-key
@@ -1288,6 +1296,9 @@ def test_a_strict_budget_authorize_keeps_its_own_slot_and_never_waits_at_the_gat
 
     store, db, _key = prod_store
     store.trust_settings = _gate_settings()
+    # The route's budgets, the strict slot's too, are the test's clock's.
+    _install_fake_clock(monkeypatch, fresh_gate, store)
+    monkeypatch.setattr(strict_budget, "time", storage_gcp.time)
     order: list[str] = []
     original_slot = strict_budget.strict_budget_slot
 

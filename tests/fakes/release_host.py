@@ -15,11 +15,13 @@ resolver's deadline-aware network backend. The host's ``mode`` decides how it an
 
 A bundle is always ``b"bundle"``. ``end_drips()`` closes every dripping
 connection, so a fetch still reading one ends. ``close()`` also stops the
-listener and joins every thread the host started.
+listener, ends every connection still open and joins every thread the host
+started.
 """
 
 from __future__ import annotations
 
+import contextlib
 import socket
 import threading
 from typing import Any
@@ -30,6 +32,7 @@ from trusted_router.stage_d_policy import DeadlineTransport
 
 # A deflate stored block with BFINAL=0 and LEN=0: decodes to nothing.
 EMPTY_STORED_BLOCK = b"\x00\x00\x00\xff\xff"
+HANG_GUARD_SECONDS = 120
 
 
 class ReleaseHost:
@@ -47,6 +50,7 @@ class ReleaseHost:
         # socket from another thread does not wake accept() on Linux.
         self._listener.settimeout(0.05)
         self.port = self._listener.getsockname()[1]
+        self._conns: list[socket.socket] = []
         self._threads = [threading.Thread(target=self._accept, name="release-host", daemon=True)]
         self._threads[0].start()
 
@@ -60,8 +64,14 @@ class ReleaseHost:
     def close(self) -> None:
         self._closed.set()
         self._drips_end.set()
-        for thread in list(self._threads):
-            thread.join(10)
+        # The listener's thread first: it adds to the connections.
+        self._threads[0].join(HANG_GUARD_SECONDS)
+        assert not self._threads[0].is_alive(), "the release host's listener outlived close()"
+        for conn in self._conns:
+            with contextlib.suppress(OSError):  # Served and closed.
+                conn.shutdown(socket.SHUT_RDWR)
+        for thread in self._threads:
+            thread.join(HANG_GUARD_SECONDS)
             assert not thread.is_alive(), "a release host thread outlived close()"
         self._listener.close()
 
@@ -73,10 +83,11 @@ class ReleaseHost:
                 continue
             except OSError:
                 return
-            conn.settimeout(10)
+            conn.settimeout(HANG_GUARD_SECONDS)
             serving = threading.Thread(target=self._serve, args=(conn,),
                                        name="release-host-conn", daemon=True)
             with self._lock:
+                self._conns.append(conn)
                 self._threads.append(serving)
             serving.start()
 

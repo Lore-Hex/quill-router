@@ -1077,7 +1077,7 @@ def test_a_probe_out_of_time_leaves_no_process_behind(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     pidfile = tmp_path / "probe.pids"
-    now = [0.0]
+    now = [1000.53125]
     polls: list[float] = []
     real_select = select.select
 
@@ -1136,6 +1136,10 @@ def test_a_finished_probe_leaves_no_process_behind(tmp_path: Path, code: int) ->
         if survivors is None and pidfile.exists():
             survivors = started(pidfile)
         kill_all(survivors or [])
+
+
+# A hang guard longer than the owner's own, so that what it reports arrives.
+OWNER_GUARD_SECONDS = 480
 
 
 # Prepended to each owner script below. Once the owner's run is over, and
@@ -1213,7 +1217,7 @@ def test_sigterm_to_any_probe_owner_kills_its_probe(tmp_path: Path, owner: str) 
     try:
         pids = started(pidfile)
         child.send_signal(signal.SIGTERM)
-        output, _ = child.communicate(timeout=60)
+        output, _ = child.communicate(timeout=OWNER_GUARD_SECONDS)
         assert child.returncode == quarantine.TERMINATED, output
         assert "SURVIVORS" not in output
         survivors = [pid for pid in pids if not gone(pid)]
@@ -1327,7 +1331,7 @@ def test_a_probe_does_not_outlive_an_owner_killed_outright(tmp_path: Path) -> No
 # with Python's default SIGTERM, or reproduce with its own handler), ARGV[2]
 # the pidfile, the rest is the probe (sleeper_with_a_child).
 STARTUP_RACE = SURVIVORS_BEFORE_EXIT + """
-import os, signal, subprocess, sys, time
+import os, select, signal, subprocess, sys, time
 from pathlib import Path
 from scripts.pricing import quarantine as q
 
@@ -1345,19 +1349,16 @@ class Starting(subprocess.Popen):
             time.sleep(0.05)
         handler = signal.getsignal(signal.SIGTERM)
         if callable(handler):
-            recorded = []
+            taken, tell = os.pipe()
 
             def wrapped(signum, frame):
-                recorded.append(True)
+                os.write(tell, b"x")
                 return handler(signum, frame)
 
             signal.signal(signal.SIGTERM, wrapped)
             try:
                 os.kill(os.getpid(), signal.SIGTERM)
-                deadline = time.monotonic() + 120
-                while not recorded:
-                    assert time.monotonic() < deadline, "SIGTERM was not delivered"
-                    time.sleep(0.005)
+                assert select.select([taken], [], [], 120)[0], "SIGTERM was not delivered"
             finally:
                 if signal.getsignal(signal.SIGTERM) is wrapped:
                     signal.signal(signal.SIGTERM, handler)
@@ -1385,7 +1386,7 @@ def test_sigterm_while_the_probe_starts_still_kills_it(tmp_path: Path, owner: st
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     survivors: list[int] | None = None
     try:
-        output, _ = child.communicate(timeout=60)
+        output, _ = child.communicate(timeout=OWNER_GUARD_SECONDS)
         assert child.returncode == code, output
         assert "SURVIVORS" not in output
         survivors = [pid for pid in started(pidfile, within=0) if not gone(pid)]
@@ -1456,7 +1457,7 @@ def test_a_sigterm_at_either_end_of_the_probe_still_stops_its_owner(
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     survivors: list[int] | None = None
     try:
-        output, _ = child.communicate(timeout=60)
+        output, _ = child.communicate(timeout=OWNER_GUARD_SECONDS)
         assert child.returncode == code, output
         assert "SURVIVORS" not in output
         if where == "kill":
@@ -2213,7 +2214,7 @@ def test_lifts_are_recorded_only_once_they_pass_together_on_the_snapshot_as_writ
                               ("good_c", ("tests/c.py::t",), timedelta(hours=1)))
     monkeypatch.setenv("TR_PRICE_QUARANTINE", str(state))
     record = lift_record(tmp_path, monkeypatch)
-    now = [0.0]
+    now = [1000.53125]
     if limit == "time":  # each run takes half of the re-check's time budget
         monkeypatch.setattr(refresh._QuarantineRecheck, "clock", staticmethod(lambda: now[0]))
 

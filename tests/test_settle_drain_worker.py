@@ -468,7 +468,7 @@ def test_worker_runs_publishes_and_shutdown_is_prompt(fake_store, monkeypatch):
 )
 def test_a_pass_spends_the_poll_interval(monkeypatch, took, waits):
     """The next pass begins an interval after this one began, not after it ended."""
-    now, waited = [100.0], []
+    now, waited = [100.53125], []
 
     def one_pass(*_args, **_kwargs):
         now[0] += took
@@ -550,7 +550,8 @@ def test_stalled_apply_stops_publication_and_bounded_shutdown(fake_store, monkey
     seed(fake_store[0], 2)
     for i, row in enumerate(fake_store[1].settle_outbox.values()):
         row["queue_shard"] = i
-    clock = [0.0]
+    started = 100.53125
+    clock = [started]
     entered, release = threading.Event(), threading.Event()
     calls, joins, loop_threads = [], [], []
 
@@ -587,9 +588,9 @@ def test_stalled_apply_stops_publication_and_bounded_shutdown(fake_store, monkey
             assert entered.wait(120)
             before = read_health(fake_store[1])
             assert before is not None
-            clock[0] = .09  # The stall bound is .1.
+            clock[0] = started + .09  # The stall bound is .1.
             assert client.get("/health").status_code == 200
-            clock[0] = .15
+            clock[0] = started + .15
             assert read_health(fake_store[1]) == before
             assert client.get("/health").status_code == 503
             cache = AdmissionCache(lambda ws: Admission(0, 2),
@@ -814,7 +815,7 @@ def test_worker_primitive_logs_have_no_identifiers(fake_store, monkeypatch, capl
 def test_stall_across_multiple_intervals_never_publishes(fake_store, monkeypatch):
     seed(fake_store[0], 1)
     next(iter(fake_store[1].settle_outbox.values()))['queue_shard'] = 0
-    clock = [0.0]
+    clock = [100.53125]
     entered, release, stop = threading.Event(), threading.Event(), threading.Event()
     watched = threading.Event()
     submitted, timed_waits = [], []
@@ -862,7 +863,7 @@ def test_stall_across_multiple_intervals_never_publishes(fake_store, monkeypatch
     monkeypatch.setattr(drain, 'apply_frozen_settle', apply)
     cfg = config(settle_outbox_health_publish_interval_seconds=.03,
                  settle_outbox_poll_interval_seconds=.01, settle_outbox_worker_concurrency=1)
-    cadence = worker.WorkerCadence(progress_at=0.0)
+    cadence = worker.WorkerCadence(progress_at=clock[0])
     thread = threading.Thread(target=worker.run_worker, args=(cfg, stop), kwargs={'cadence': cadence})
     monkeypatch.setattr(worker, 'ThreadPoolExecutor', Pool)
     monkeypatch.setattr(threading.Condition, 'wait', wait)
@@ -876,7 +877,7 @@ def test_stall_across_multiple_intervals_never_publishes(fake_store, monkeypatch
             clock[0] = since + step * .03
             assert read_health(fake_store[1]) == before
         assert publishes == []
-        assert cadence.stall_age() == pytest.approx(since + .18)
+        assert cadence.stall_age() == pytest.approx(since + .18 - 100.53125)
     finally:
         stop.set()
         release.set()
@@ -1513,6 +1514,7 @@ def test_worker_registry_tracks_alive_finished_restart_and_start_failure(monkeyp
     from trusted_router.services import settle_drain_observability as obs
 
     monkeypatch.setattr(worker, '_STARTED_WORKERS', [])
+    monkeypatch.setattr(worker, 'SHUTDOWN_JOIN_SECONDS', 120.0)
     monkeypatch.setattr(obs, 'install_logging', lambda: (lambda: None))
     monkeypatch.setattr(obs, 'init_alerting', lambda _settings: (lambda: None))
     monkeypatch.setattr(worker, 'monitor_worker', lambda *args: None)
