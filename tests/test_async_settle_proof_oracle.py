@@ -866,7 +866,7 @@ def test_guard_rejects_unfinished_raw_worker(monkeypatch):
     import threading
 
     now, reads = [1000.375], []
-    limit = now[0] + frozen_package.JOIN_SECONDS
+    limit = now[0] + 120.0  # Two minutes: short of the 600 s that pytest gives a test.
     later = [limit - 2 ** -20, limit]  # Just before the guard's limit, then at it.
     def monotonic():
         reads.append(now[0])
@@ -2431,10 +2431,10 @@ def test_reference_running_exec_has_only_plain_locals():
         finally:
             done.set()
     # Native exec is the thread target, so no Python caller holds the mapping.
-    _thread.start_new_thread(exec, ('inspect(sys._getframe())',
+    ident = _thread.start_new_thread(exec, ('inspect(sys._getframe())',
         {'__name__': 'detached_running_exec', '__builtins__': {}, 'sys': sys, 'inspect': inspect},
         {'held': marker}))
-    assert done.wait(GUARD)
+    wait_until_gone(done, ident)
     assert not errors, errors
     if sys.version_info >= (3, 13):
         assert any(value is marker for value in found)

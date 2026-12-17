@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from tests.speculation_equality_work import work_alone
+from tests.speculation_equality_work import equal_alone, work_alone
 from trusted_router import speculation_protocol as protocol
 
 FIXTURES = Path(__file__).parent / "fixtures" / "speculation_v1"
@@ -305,6 +305,12 @@ def test_equality_work_is_linear() -> None:
         assert work.lines <= 30 * nodes, shape
         assert work.allocated <= 3_000 * nodes, shape
         assert work.moved <= 10 * nodes, shape
+
+
+def test_equality_of_four_million_scalars_ends() -> None:
+    """Half a second of work. If each node cost a little more than the one before
+    it, in whatever way, this many would take a quarter of an hour."""
+    assert equal_alone(protocol, 4_000_000) is True
 
 
 def test_equality_wide_million_nodes() -> None:

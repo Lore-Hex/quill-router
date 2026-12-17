@@ -32,16 +32,28 @@ class Work(NamedTuple):
     moved: int
 
 
-def work_alone(module: ModuleType, shape: str, nodes: int) -> Work:
-    """Count the comparison of two equal inputs in a fresh interpreter."""
+def _alone(module: ModuleType, shape: str, nodes: int) -> Any:
+    """Compare two equal inputs in a fresh interpreter. Only a comparison that
+    hangs, or does work for each node that grows with the nodes, meets the limit."""
     assert module.__file__
     done = subprocess.run(  # noqa: S603 - this file, in this interpreter
         [sys.executable, __file__, module.__file__, shape, str(nodes)],
         env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, sys.path))},
         stdout=subprocess.PIPE, text=True, timeout=120, check=False,
     )
-    assert done.returncode == 0, "the comparison failed as it was counted"
-    return Work(*json.loads(done.stdout))
+    assert done.returncode == 0, "the comparison failed in its interpreter"
+    return json.loads(done.stdout)
+
+
+def work_alone(module: ModuleType, shape: str, nodes: int) -> Work:
+    """Count the comparison of two equal inputs."""
+    return Work(*_alone(module, shape, nodes))
+
+
+def equal_alone(module: ModuleType, nodes: int) -> bool:
+    """Compare two equal lists of scalars, not counted: for the work that no
+    count shows, such as a dict that looks past the entries deleted before."""
+    return _alone(module, "flat", nodes)
 
 
 def _tree(shape: str, nodes: int) -> Any:
@@ -112,4 +124,7 @@ def _count(path: str, shape: str, nodes: int) -> Work:
 
 if __name__ == "__main__":
     path, shape, nodes = sys.argv[1:]
-    print(json.dumps(_count(path, shape, int(nodes))))
+    if shape == "flat":
+        print(json.dumps(_load(path)._equal([0] * int(nodes), [0] * int(nodes))))
+    else:
+        print(json.dumps(_count(path, shape, int(nodes))))

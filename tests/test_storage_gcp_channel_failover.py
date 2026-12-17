@@ -13,6 +13,7 @@ connect. Nothing in this file leaves the machine.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import gc
 import logging
@@ -438,7 +439,8 @@ def test_every_kind_of_call_keeps_the_callers_deadline_and_metadata(rig: _Rig, s
     assert rig.channels[0].metadata == [(("k", number),) for number in "1234"] + [None] * 4
 
 
-def test_a_probe_is_waited_for_a_second_past_its_deadline(rig: _Rig) -> None:
+@pytest.mark.parametrize("seconds", [PROBE_TIMEOUT_SECONDS, 0.5, 30.25])
+def test_a_probe_is_waited_for_a_second_past_its_deadline(rig: _Rig, seconds: float) -> None:
     """The deadline ends a probe that nothing answers. A shorter wait would take
     an answer in its last second for silence."""
     waits: list[tuple[str, Any]] = []
@@ -452,14 +454,15 @@ def test_a_probe_is_waited_for_a_second_past_its_deadline(rig: _Rig) -> None:
             waits.append((self.name, timeout))
             return super().result(timeout)
 
+    rig.channel._probe = dataclasses.replace(PROBE, timeout=seconds)
     active, standby = rig.channels
     active.reply = lambda method, _request: Probe("active", DEADLINE) if method == PROBE.method else _Call(DEADLINE)
     standby.reply = lambda _method, _request: Probe("standby", OK)
     _fail(rig.channel.unary_unary(EXECUTE_SQL), 3, rig)
 
     assert rig.channel._active.channel is standby
-    assert active.sent[-1] == standby.sent[0] == (PROBE.method, PROBE.request, PROBE_TIMEOUT_SECONDS)
-    assert waits == [("standby", PROBE_TIMEOUT_SECONDS + 1.0), ("active", PROBE_TIMEOUT_SECONDS + 1.0)]
+    assert active.sent[-1] == standby.sent[0] == (PROBE.method, PROBE.request, seconds)
+    assert waits == [("standby", seconds + 1.0), ("active", seconds + 1.0)]
 
 
 def test_a_stream_that_reaches_its_deadline_extends_the_streak(rig: _Rig) -> None:

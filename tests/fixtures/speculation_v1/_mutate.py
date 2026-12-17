@@ -36,7 +36,7 @@ def main() -> None:
     original = (ROOT / MODULE).read_text()
     rows = []
     sys.dont_write_bytecode = True
-    with tempfile.TemporaryDirectory(prefix='astra-spec-mutations-', dir='/private/tmp') as tmp:
+    with tempfile.TemporaryDirectory(prefix='astra-spec-mutations-') as tmp:
         target = Path(tmp)
         (target / MODULE).parent.mkdir(parents=True)
         shutil.copytree(ROOT / 'tests/fixtures/speculation_v1', target / 'tests/fixtures/speculation_v1')
