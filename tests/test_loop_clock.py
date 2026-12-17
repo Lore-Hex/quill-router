@@ -16,9 +16,9 @@ from tests.loop_clock import HANG_GUARD_SECONDS, skip_waits
 
 def test_waits_take_their_own_time_and_no_more(monkeypatch: pytest.MonkeyPatch) -> None:
     async def scenario() -> None:
-        skip_waits(monkeypatch)
         loop = asyncio.get_running_loop()
-        began = loop.time()
+        began = skip_waits(monkeypatch)
+        assert loop.time() == began > 1000  # Not zero, where a length passes for an instant.
         order: list[tuple[str, float]] = []
 
         async def sleeper(name: str, seconds: float) -> None:
@@ -92,6 +92,57 @@ def test_the_clock_stands_still_for_a_function_its_caller_has_left(monkeypatch: 
         assert over == [began] and loop.time() == began + 10
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("through", ["executor", "anyio"])
+def test_a_function_whose_caller_left_before_it_began_never_runs(
+    monkeypatch: pytest.MonkeyPatch, through: str,
+) -> None:
+    """Cancelled after a thread took it and before its first line, when no
+    cancelling can stop the thread: the clock has moved on by then."""
+    taken, release, over = threading.Event(), threading.Event(), threading.Event()
+    ran: list[float] = []
+
+    def held(func: Callable[..., Any], *args: Any) -> Any:
+        taken.set()
+        assert release.wait(HANG_GUARD_SECONDS)
+        try:
+            return func(*args)
+        finally:
+            over.set()
+
+    class Taking(ThreadPoolExecutor):
+        def submit(self, func: Callable[..., Any], /, *args: Any, **options: Any) -> Any:
+            return super().submit(held, func, *args, **options)
+
+    run_sync = anyio.to_thread.run_sync
+
+    async def taking(func: Callable[..., Any], *args: Any, **options: Any) -> Any:
+        return await run_sync(held, func, *args, **options)
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(Taking(max_workers=1))
+        monkeypatch.setattr(anyio.to_thread, "run_sync", taking)
+        began = skip_waits(monkeypatch)
+        work = lambda: ran.append(loop.time())  # noqa: E731
+        call = asyncio.create_task(
+            asyncio.to_thread(work) if through == "executor" else anyio.to_thread.run_sync(work),
+        )
+        try:
+            while not taken.is_set():
+                await asyncio.sleep(0)
+            call.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await call
+            await asyncio.sleep(10)
+            assert loop.time() == began + 10
+        finally:
+            release.set()
+        assert over.wait(HANG_GUARD_SECONDS)
+
+    asyncio.run(scenario())
+    assert ran == []
 
 
 def test_a_function_no_thread_took_is_not_at_work(monkeypatch: pytest.MonkeyPatch) -> None:

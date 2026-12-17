@@ -414,9 +414,12 @@ def test_gateway_latency_anatomy_distinguishes_global_and_direct_targets() -> No
 
 
 @pytest.mark.anyio
-async def test_public_status_response_cache_reuses_rendered_body() -> None:
+async def test_public_status_response_cache_reuses_rendered_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import trusted_router.routes.public as public_routes
 
+    monkeypatch.setattr(public_routes, "time", SimpleNamespace(monotonic=lambda: 1000.0))
     with public_routes._STATUS_RESPONSE_CACHE_LOCK:
         public_routes._STATUS_RESPONSE_CACHE.clear()
         public_routes._STATUS_RESPONSE_REFRESHING.clear()
@@ -519,8 +522,8 @@ def test_stale_public_refreshes_are_concurrency_bounded(
     refreshing: list[threading.Thread] = []
 
     class Refresh(threading.Thread):
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            super().__init__(*args, **kwargs)
+        def start(self) -> None:
+            super().start()
             refreshing.append(self)
 
     monkeypatch.setattr(

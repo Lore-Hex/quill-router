@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import threading
 from collections.abc import Callable
 from typing import Any
 
@@ -34,9 +35,11 @@ def skip_waits(monkeypatch: pytest.MonkeyPatch) -> float:
     def counted(func: Callable[..., Any]) -> tuple[Callable[..., Any], Callable[..., None]]:
         """The function, and what to call when its caller has the answer or no
         longer waits. It is at work until that and its return, whichever is
-        later; one that never began, until that."""
+        later. One that has not begun when its caller leaves never does, as if
+        it had still been in its queue, also when a thread has taken it."""
         job = object()
         begun = returned = gone = False
+        turn = threading.Lock()
         at_work.add(job)
 
         def look() -> None:
@@ -45,8 +48,10 @@ def skip_waits(monkeypatch: pytest.MonkeyPatch) -> float:
 
         def work(*args: Any) -> Any:
             nonlocal begun, returned
-            begun = True
-            at_work.add(job)
+            with turn:
+                if gone:
+                    return None
+                begun = True
             try:
                 return func(*args)
             finally:
@@ -56,7 +61,8 @@ def skip_waits(monkeypatch: pytest.MonkeyPatch) -> float:
 
         def left(*_: Any) -> None:
             nonlocal gone
-            gone = True
+            with turn:
+                gone = True
             look()
 
         return work, left

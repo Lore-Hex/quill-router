@@ -4,6 +4,7 @@ import asyncio
 import datetime as dt
 import threading
 from collections.abc import Callable, Iterator
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -62,6 +63,15 @@ def background_runs(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Runs]:
     yield runs
     assert runs.all_over()
     synthetic_routes._OPERATION_RATE_LIMITS.reset()  # noqa: SLF001
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """The routes' clock, which only a test moves. So a limit counted from the
+    request's start and one counted from the wait's are the same."""
+    now = [100.0]
+    monkeypatch.setattr(synthetic_routes, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    return now
 
 
 def _client(
@@ -347,6 +357,7 @@ def test_synchronous_run_deadline_releases_slot(
 def test_remediator_deadline_keeps_slot_until_abandoned_worker_exits(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    clock: list[float],
 ) -> None:
     started = threading.Event()
     release = threading.Event()
@@ -366,9 +377,10 @@ def test_remediator_deadline_keeps_slot_until_abandoned_worker_exits(
     async def controlled_wait(fs: Any, *, timeout: float | None = None, **kwargs: Any) -> Any:
         nonlocal wait_calls
         wait_calls += 1
-        assert timeout == 0.2
+        assert timeout == pytest.approx(0.2)
         if wait_calls == 1:
             assert await asyncio.to_thread(started.wait, _HANG_GUARD_SECONDS)
+            clock[0] += timeout
             return set(), set(fs)
         return await asyncio.wait(fs, timeout=_HANG_GUARD_SECONDS, **kwargs)
 
@@ -469,10 +481,9 @@ def test_synthetic_run_has_a_small_route_specific_cadence(
 def test_remediate_deadline_overrun_is_a_structured_202_not_a_500(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    clock: list[float],
 ) -> None:
     """QUILL-ROUTER-B7: an overrun answered 500 with an unhandled TimeoutError."""
-    from types import SimpleNamespace
-
     started = threading.Event()
     release = threading.Event()
     lock = threading.Lock()
@@ -480,7 +491,6 @@ def test_remediate_deadline_overrun_is_a_structured_202_not_a_500(
     max_running = 0
     calls = 0
     wait_calls = 0
-    clock = [100.0]
 
     def blocking_pass(_settings: Settings) -> list[object]:
         nonlocal running, max_running, calls
@@ -501,16 +511,15 @@ def test_remediate_deadline_overrun_is_a_structured_202_not_a_500(
     async def controlled_wait(fs: Any, *, timeout: float | None = None, **kwargs: Any) -> Any:
         nonlocal wait_calls
         wait_calls += 1
-        assert timeout == 0.2
+        assert timeout == pytest.approx(0.2)
         if wait_calls == 1:
             assert await asyncio.to_thread(started.wait, _HANG_GUARD_SECONDS)
-            clock[0] += 0.2
+            clock[0] += timeout
             return set(), set(fs)
         return await asyncio.wait(fs, timeout=_HANG_GUARD_SECONDS, **kwargs)
 
     monkeypatch.setattr(synthetic_routes, "run_remediator_pass", blocking_pass)
     monkeypatch.setattr(synthetic_routes, "asyncio", _AsyncioProxy(controlled_wait))
-    monkeypatch.setattr(synthetic_routes, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     try:
         with _client(synthetic_remediator_deadline_seconds=0.2) as client, caplog.at_level(
             "WARNING"
@@ -522,7 +531,7 @@ def test_remediate_deadline_overrun_is_a_structured_202_not_a_500(
             assert data["worker"] == "continuing"
             assert data["decisions"] is None
             assert data["consecutive_overruns"] == 1
-            assert data["elapsed_seconds"] >= 0.2
+            assert data["elapsed_seconds"] == pytest.approx(0.2)
             assert started.is_set()
 
             # The still-running worker owns the slot: the next tick is told a
@@ -558,6 +567,7 @@ def test_remediate_deadline_overrun_is_a_structured_202_not_a_500(
 
 def test_remediator_overrun_releases_slot_when_worker_never_started(
     monkeypatch: pytest.MonkeyPatch,
+    clock: list[float],
 ) -> None:
     calls = 0
     blocker_started = threading.Event()
@@ -573,7 +583,8 @@ def test_remediator_overrun_releases_slot_when_worker_never_started(
         return []
 
     async def expire_immediately(fs: Any, *, timeout: float | None = None, **_kwargs: Any) -> Any:
-        assert timeout == 0.1
+        assert timeout == pytest.approx(0.1)
+        clock[0] += timeout
         return set(), set(fs)
 
     monkeypatch.setattr(synthetic_routes, "run_remediator_pass", counting_pass)
@@ -607,6 +618,7 @@ def test_remediator_overrun_releases_slot_when_worker_never_started(
 def test_repeated_remediator_overruns_escalate_to_error(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    clock: list[float],
 ) -> None:
     state: dict[str, Any] = {"block": True, "started": None, "release": None}
 
@@ -620,11 +632,12 @@ def test_repeated_remediator_overruns_escalate_to_error(
         return []
 
     async def controlled_wait(fs: Any, *, timeout: float | None = None, **kwargs: Any) -> Any:
-        assert timeout == 0.05
+        assert timeout == pytest.approx(0.05)
         if state["block"]:
             started = state["started"]
             assert started is not None
             assert await asyncio.to_thread(started.wait, _HANG_GUARD_SECONDS)
+            clock[0] += timeout
             return set(), set(fs)
         return await asyncio.wait(fs, timeout=_HANG_GUARD_SECONDS, **kwargs)
 

@@ -1304,6 +1304,36 @@ def test_discard_does_not_wait_for_a_sender_that_stopped(
     _assert_refused_and_closed(sent)
 
 
+@pytest.mark.parametrize(("pause", "reads"), [(0.9, 5), (1.1, 1)])
+def test_discard_waits_for_a_slow_sender_unless_told_otherwise(
+    monkeypatch: pytest.MonkeyPatch, pause: float, reads: int,
+) -> None:
+    """Its own bounds let a sender pause, not stop: they are not zero either."""
+    asked = 0
+
+    async def receive() -> Message:
+        nonlocal asked
+        asked += 1
+        await asyncio.sleep(pause)
+        return {"type": "http.request", "body": b"x", "more_body": asked < 5}
+
+    async def scenario() -> list[Message]:
+        skip_waits(monkeypatch)
+        sent: list[Message] = []
+
+        async def send(message: Message) -> None:
+            sent.append(message)
+
+        await UnreadRequestBodyCloseMiddleware(_refuse)(
+            _scope([(b"transfer-encoding", b"chunked")]), receive, send,
+        )
+        return sent
+
+    sent = asyncio.run(scenario())
+    assert asked == reads
+    _assert_refused_and_closed(sent)
+
+
 def test_discard_has_a_total_deadline_for_a_sender_that_trickles(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1570,6 +1600,6 @@ def test_discard_bounds_fit_cloud_run() -> None:
     middleware = UnreadRequestBodyCloseMiddleware(_refuse)
 
     assert middleware.max_discard_bytes > 32 * 1024 * 1024
-    assert middleware.discard_idle_seconds <= 1
-    assert middleware.max_discard_seconds <= 5
+    assert 0 < middleware.discard_idle_seconds <= 1
+    assert 0 < middleware.max_discard_seconds <= 5
     assert middleware._discard_slots._value == 4  # type: ignore[attr-defined]
