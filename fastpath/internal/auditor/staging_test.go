@@ -236,37 +236,42 @@ func TestTheStagerTakesAtMostABatch(t *testing.T) {
 }
 
 // TestTheStagerWaitsForItsTransaction: Wait does not return while a
-// transaction runs, and does once it ends.
+// transaction runs, however long, and returns as it ends.
 func TestTheStagerWaitsForItsTransaction(t *testing.T) {
-	bubble.Test(t, func(t *testing.T) {
-		g := &gatedStaging{answers: map[string]error{}}
-		s, err := NewStager(g, func(string, string) {})
-		if err != nil {
-			t.Fatal(err)
-		}
-		gate, entered := g.hold()
-		m := fullRecord(t)
-		go s.Handle(context.Background(), m)
-		<-entered
-		waited := make(chan struct{})
-		go func() {
-			s.Wait()
-			close(waited)
-		}()
-		time.Sleep(time.Hour)
-		select {
-		case <-waited:
-			t.Fatal("Wait returned while a transaction ran")
-		default:
-		}
-		close(gate)
-		synctest.Wait()
-		select {
-		case <-waited:
-		default:
-			t.Fatal("Wait did not return once the transaction ended")
-		}
-	})
+	for _, runs := range []time.Duration{0, time.Hour} {
+		t.Run(runs.String(), func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				g := &gatedStaging{answers: map[string]error{}}
+				s, err := NewStager(g, func(string, string) {})
+				if err != nil {
+					t.Fatal(err)
+				}
+				gate, entered := g.hold()
+				m := fullRecord(t)
+				go s.Handle(context.Background(), m)
+				<-entered
+				waited := make(chan struct{})
+				go func() {
+					s.Wait()
+					close(waited)
+				}()
+				time.Sleep(runs)
+				synctest.Wait()
+				select {
+				case <-waited:
+					t.Fatal("Wait returned while a transaction ran")
+				default:
+				}
+				close(gate)
+				synctest.Wait()
+				select {
+				case <-waited:
+				default:
+					t.Fatal("Wait did not return as the transaction ended")
+				}
+			})
+		})
+	}
 }
 
 // TestTheStagerTakesOnlyThoseStillWaiting: take drops the records whose

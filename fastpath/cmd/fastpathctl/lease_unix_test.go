@@ -145,16 +145,17 @@ func TestLeaseIDBackfillFIFOKeyHonorsTimeout(t *testing.T) {
 			tooLate(t, <-backfill(slowParent{context.Background(), timeout}, unopened, key, "-timeout", timeout.String()))
 		})
 		bubble.Test(t, func(t *testing.T) {
-			ends, opened := time.Now().Add(timeout), errors.New("opened")
+			ends, opened, opens := time.Now().Add(timeout), errors.New("opened"), 0
 			open := func(ctx context.Context, _ string, _ store.Config) (*store.Store, func(), error) {
+				opens++
 				if end, ok := ctx.Deadline(); !ok || !end.Equal(ends) {
 					t.Errorf("the store is opened with a deadline of %v, %v; want %v", end, ok, ends)
 				}
 				return nil, nil, opened
 			}
 			got := <-backfill(slowParent{context.Background(), timeout - 1}, open, key, "-timeout", timeout.String())
-			if got.code != 1 || got.err == nil || strings.Contains(got.err.Error(), "DeadlineExceeded") {
-				t.Errorf("a nanosecond before the deadline: %+v", got)
+			if opens != 1 || got.code != 1 || got.err == nil || strings.Contains(got.err.Error(), "DeadlineExceeded") {
+				t.Errorf("a nanosecond before the deadline: %+v, the store opened %d times", got, opens)
 			}
 		})
 	})

@@ -890,34 +890,40 @@ func (s leftSource) Receive(ctx context.Context, handle func(context.Context, De
 
 // TestRunWaitsForItsHandlers: Run returns only once a handler its source
 // left running has ended. The handler is held in a read that does not end
-// with ctx; Run waits for it past ctx's end, and returns once it ends.
+// with ctx; Run waits for it past ctx's end, however long, and returns as it
+// ends.
 func TestRunWaitsForItsHandlers(t *testing.T) {
-	bubble.Test(t, func(t *testing.T) {
-		rt, ms, refs := offline(t, 1, func(c *Config) { c.stall = 2 * time.Hour })
-		held := &heldFind{memStore: ms, finding: make(chan struct{}), found: make(chan struct{})}
-		rt.cfg.Store = held
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan error, 1)
-		go func() { done <- rt.Run(ctx, leftSource{d: on(t, refs[0], settle(1, "a", 40, 0))}) }()
-		<-held.finding
-		cancel()
-		time.Sleep(time.Hour)
-		select {
-		case err := <-done:
-			t.Fatalf("Run returned %v while its handler ran", err)
-		default:
-		}
-		close(held.found)
-		synctest.Wait()
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatal(err)
-			}
-		default:
-			t.Fatal("Run did not return once its handler ended")
-		}
-	})
+	for _, runs := range []time.Duration{0, time.Hour} {
+		t.Run(runs.String(), func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				rt, ms, refs := offline(t, 1, func(c *Config) { c.stall = 2 * time.Hour })
+				held := &heldFind{memStore: ms, finding: make(chan struct{}), found: make(chan struct{})}
+				rt.cfg.Store = held
+				ctx, cancel := context.WithCancel(context.Background())
+				done := make(chan error, 1)
+				go func() { done <- rt.Run(ctx, leftSource{d: on(t, refs[0], settle(1, "a", 40, 0))}) }()
+				<-held.finding
+				cancel()
+				time.Sleep(runs)
+				synctest.Wait()
+				select {
+				case err := <-done:
+					t.Fatalf("Run returned %v while its handler ran", err)
+				default:
+				}
+				close(held.found)
+				synctest.Wait()
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Fatal(err)
+					}
+				default:
+					t.Fatal("Run did not return as its handler ended")
+				}
+			})
+		})
+	}
 }
 
 // heldFind is a store in memory whose one FindLease closes finding, then

@@ -390,7 +390,7 @@ func offline(t *testing.T, n int, changes ...func(*Config)) (*Runtime, *memStore
 // commits and acknowledges its records, with nothing booked twice.
 func TestACommitThatHangsEndsAtItsDeadline(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
-		l := &lines{}
+		l, began := &lines{}, time.Now()
 		rt, ms, refs := offline(t, 1, func(c *Config) { c.deadline, c.logf = 100*time.Millisecond, l.logf })
 		hang := true
 		ms.onCommit = func(ctx context.Context, _ []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
@@ -403,8 +403,8 @@ func TestACommitThatHangsEndsAtItsDeadline(t *testing.T) {
 		}
 		ds := []*fakeDelivery{on(t, refs[0], settle(1, "a", 40, 0)), on(t, refs[0], settle(2, "b", 7, 0))}
 		handleAll(rt, ds...)
-		began := time.Now()
 		round(rt)
+		// The hang is all that takes time, here and to the test's end.
 		if took := time.Since(began); took != 100*time.Millisecond {
 			t.Fatalf("a round whose commit hangs took %v, want its deadline, 100ms", took)
 		}
@@ -415,6 +415,9 @@ func TestACommitThatHangsEndsAtItsDeadline(t *testing.T) {
 			t.Fatalf("logged %q", l.got)
 		}
 		round(rt)
+		if took := time.Since(began); took != 100*time.Millisecond {
+			t.Fatalf("the next round took %v", took-100*time.Millisecond)
+		}
 		if got := acks(ds...); !slices.Equal(got, []int{1, 1}) {
 			t.Fatalf("acknowledged after the next round: %v", got)
 		}
@@ -613,7 +616,7 @@ func (s failingSource) Receive(ctx context.Context, handle func(context.Context,
 func TestALongRoundThatMakesProgressRunsOn(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		const stall, leases, slow = 1500 * time.Millisecond, 10, 250 * time.Millisecond
-		l := &lines{}
+		l, began := &lines{}, time.Now()
 		rt, ms, refs := offline(t, leases, func(c *Config) {
 			c.MaxBatch, c.CommitEvery, c.stall, c.slowRound, c.logf = 1, 5*time.Millisecond, stall, stall, l.logf
 		})
@@ -627,6 +630,9 @@ func TestALongRoundThatMakesProgressRunsOn(t *testing.T) {
 		}
 		// Every lease dirty before the first round, which so commits them all.
 		handleAll(rt, ds...)
+		if took := time.Since(began); took != 0 {
+			t.Fatalf("the records took %v to handle", took)
+		}
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		done := make(chan error, 1)
