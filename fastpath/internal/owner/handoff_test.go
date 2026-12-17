@@ -813,8 +813,14 @@ func TestAHandOffKeepsToItsDeadline(t *testing.T) {
 		"no hold":                           makeSeeded(0, 0),
 	} {
 		before := len(c.f.log.attemptsFrom(time.Time{}))
-		if err := c.f.owner.Handoff(ended); !errors.Is(err, context.Canceled) {
+		var err error
+		took := allocated(func() { err = c.f.owner.Handoff(ended) })
+		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("%s: a hand-off whose time was up: %v", name, err)
+		}
+		// Encoding the holds, to hash or to size them, would take more.
+		if took > 1<<20 {
+			t.Fatalf("%s: a hand-off whose time was up allocated %d bytes", name, took)
 		}
 		if chunks, m := handoffRecords(t, c.f); len(chunks) != 0 || m != nil {
 			t.Fatalf("%s: %d chunks, manifest %v", name, len(chunks), m != nil)
@@ -864,16 +870,12 @@ func TestAHandOffKeepsToItsDeadline(t *testing.T) {
 		g.admit(t, 1, false)
 	}
 	before = len(g.log.attemptsFrom(time.Time{}))
-	var was, is runtime.MemStats
-	runtime.ReadMemStats(&was)
-	if err := g.owner.Handoff(context.Background()); err != nil {
+	var err error
+	per := allocated(func() { err = g.owner.Handoff(context.Background()) }) / 8000
+	if err != nil {
 		t.Fatal(err)
 	}
-	runtime.ReadMemStats(&is)
-	// What it allocates tells its work, on a slow machine as on a fast one:
-	// a chunk encoded again for each hold it takes would come to megabytes
-	// for every hold.
-	per := (is.TotalAlloc - was.TotalAlloc) / 8000
+	// A chunk encoded again for each hold it takes would come to much more.
 	if per > 64<<10 {
 		t.Fatalf("8,000 holds handed off with %d bytes allocated for each", per)
 	}
@@ -1170,6 +1172,11 @@ func TestAHandOffLetsGoAtItsDeadline(t *testing.T) {
 			t.Fatal("the lease held past the hand-off's deadline")
 		}
 		select {
+		case <-sp.drainCancelled:
+		default:
+			t.Fatal("the hand-off left the draining write running")
+		}
+		select {
 		case <-sp.drainReturned:
 			t.Fatal("the draining write unwound before the hand-off ended")
 		default:
@@ -1179,12 +1186,6 @@ func TestAHandOffLetsGoAtItsDeadline(t *testing.T) {
 			f.owner.Stop()
 			close(stopped)
 		}()
-		synctest.Wait()
-		select {
-		case <-sp.drainCancelled:
-		default:
-			t.Fatal("Stop left the draining write running")
-		}
 		time.Sleep(time.Minute)
 		synctest.Wait()
 		select {
@@ -1363,6 +1364,17 @@ func TestAHandOffInterruptsAScan(t *testing.T) {
 	}
 }
 
+// allocated is how many bytes the process allocates as f runs, which tells
+// f's work on a slow machine as on a fast one. The limits on it leave room for
+// whatever else runs.
+func allocated(f func()) uint64 {
+	var was, is runtime.MemStats
+	runtime.ReadMemStats(&was)
+	f()
+	runtime.ReadMemStats(&is)
+	return is.TotalAlloc - was.TotalAlloc
+}
+
 // orderingTime is the least of three times the lease's holds take to order
 // as a hand-off orders them, with no deadline to stop it.
 func orderingTime(f *fixture) time.Duration {
@@ -1386,6 +1398,19 @@ func TestAHandOffLeavesNoLeaseDeciding(t *testing.T) {
 	f, _ := releaseFixture(t)
 	f.owner.cfg.AnswerWait = time.Minute
 	a := f.admit(t, 10, false)
+	// The flusher reads the clock at each acknowledgement, the last of them
+	// the hold's checkpoint's: it must not be the one the gate stops.
+	for over := time.Now().Add(time.Minute); ; runtime.Gosched() {
+		f.lease.mu.Lock()
+		inflight := len(f.lease.inflight)
+		f.lease.mu.Unlock()
+		if inflight == 0 {
+			break
+		}
+		if time.Now().After(over) {
+			t.Fatalf("%d records were not acknowledged", inflight)
+		}
+	}
 	gate, waiting := make(chan struct{}), make(chan struct{})
 	open := sync.OnceFunc(func() { close(gate) })
 	t.Cleanup(open)
@@ -1677,17 +1702,16 @@ func TestAHandOffLetsGoDuringAFinalDrain(t *testing.T) {
 		if _, ok := f.owner.Lease("lease-1"); ok {
 			t.Fatal("the lease held past the hand-off's deadline")
 		}
+		select {
+		case <-sp.drainCancelled:
+		default:
+			t.Fatal("the hand-off left the draining write running")
+		}
 		stopped := make(chan struct{})
 		go func() {
 			f.owner.Stop()
 			close(stopped)
 		}()
-		synctest.Wait()
-		select {
-		case <-sp.drainCancelled:
-		default:
-			t.Fatal("Stop left the draining write running")
-		}
 		time.Sleep(time.Minute)
 		synctest.Wait()
 		select {

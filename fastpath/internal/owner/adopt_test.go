@@ -534,6 +534,12 @@ func TestStoppingEndsARenewalRound(t *testing.T) {
 			f.owner.Stop()
 			stopped <- time.Since(began)
 		}()
+		synctest.Wait()
+		select {
+		case <-ran:
+		default:
+			t.Fatal("Run did not end with the owner")
+		}
 		time.Sleep(2 * time.Minute)
 		synctest.Wait()
 		select {
@@ -553,11 +559,6 @@ func TestStoppingEndsARenewalRound(t *testing.T) {
 		case <-renewed:
 		default:
 			t.Fatal("the round did not end")
-		}
-		select {
-		case <-ran:
-		default:
-			t.Fatal("Run did not end with the owner")
 		}
 		if err := f.owner.Renew(context.Background()); err == nil {
 			t.Fatal("a round after Stop")
