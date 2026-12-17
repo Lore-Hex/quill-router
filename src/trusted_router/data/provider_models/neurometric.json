@@ -843,10 +843,10 @@
       "cached_input_token_price_per_m": 8000,
       "unserved_hold_count": 3,
       "unserved_prior_routable": true,
-      "routable_reason": "provider-route-unserved",
-      "unserved_held_at": "2026-12-17T12:27:06Z"
+      "unserved_held_at": "2026-12-17T12:27:06Z",
+      "routable_reason": "provider-route-unserved"
     }
   ],
-  "generated_at": "2026-12-17T12:27:05Z",
+  "generated_at": "2026-12-17T13:34:48Z",
   "model_count": 15
 }
