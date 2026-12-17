@@ -527,6 +527,7 @@ ATLAS_IMAGES = {
     f"midjourney/{version}": f"midjourney/{version}/text-to-image"
     for version in ("niji-8", "v8.1", "v8.2")
 }
+_GCP_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     **{("atlas-cloud", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in ATLAS_IMAGES},
@@ -568,7 +569,7 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     ("phala", PHALA_QWEN_EMBED): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     # Only the GCP fleet runs the gateway release that dispatches and pins these.
     # Older gateways already serve the Qwen4 derivative (QCP #1038).
-    **{("phala", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+    **{("phala", model): _GCP_GATEWAY_REGIONS
        for model in PHALA_DIRECT_ROUTES if model != "phala/qwen4-35b-a3b-uncensored"},
     # Publish only after the normal QCP #968 rollout completes on these fleets.
     ("scaledown", "scaledown/toolcall"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),

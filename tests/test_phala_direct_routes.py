@@ -56,3 +56,10 @@ def test_discovery_lists_a_direct_route_under_its_exact_id() -> None:
     ])
     assert mapping == {native: model for model, native in PHALA_DIRECT_ROUTES.items()}
     assert sorted(row["id"] for row in rows) == sorted(PHALA_DIRECT_ROUTES.values())
+
+
+def test_direct_routes_do_not_shadow_or_get_shadowed_by_existing_maps() -> None:
+    # Where an older map already names a direct-route ID, both must agree.
+    for model, native in PHALA_DIRECT_ROUTES.items():
+        for older in (phala._NATIVE_TO_OR_ID, phala._STANDARD_PASSTHROUGH_TO_OR_ID):
+            assert older.get(native, model) == model, native
