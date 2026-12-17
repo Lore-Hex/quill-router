@@ -296,6 +296,8 @@
       "status": 1,
       "id": "moonshotai/kimi-k3",
       "upstream_id": "moonshotai/Kimi-K3",
+      "retirement_at": "2027-01-15T00:00:00Z",
+      "replacement_model_id": "moonshotai/kimi-k3.1-pro",
       "context_length": 1000000,
       "max_output_tokens": 64000,
       "provider_regions": [
