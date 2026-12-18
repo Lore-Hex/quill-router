@@ -168,9 +168,9 @@ echo '[]' >"${work}/marks.json"
 # counts for the rest of this call, even when a later read leaves it out. Mark
 # lines are not kept: a pass needs its marks in the read that passes.
 keep_seen() {
-  python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --merge \
-    "${work}/$1.json" "${work}/$1.new.json" >"${work}/$1.merged.json" &&
-    mv "${work}/$1.merged.json" "${work}/$1.json"
+  python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --keep-seen \
+    "${work}/$1.json" "${work}/$1.new.json" >"${work}/$1.seen.json" &&
+    mv "${work}/$1.seen.json" "${work}/$1.json"
 }
 
 attempt=0

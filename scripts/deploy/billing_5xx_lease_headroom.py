@@ -83,7 +83,7 @@ the 503 counts.
 usage: billing_5xx_lease_headroom.py REQUESTS_JSON LINES_JSON [OVERLAP_JSON]
        billing_5xx_lease_headroom.py --count JSON
        billing_5xx_lease_headroom.py --line-cutoff REQUESTS_JSON CUTOFF
-       billing_5xx_lease_headroom.py --merge SEEN_JSON NEW_JSON
+       billing_5xx_lease_headroom.py --keep-seen SEEN_JSON NEW_JSON
        billing_5xx_lease_headroom.py --unconfirmed REQUESTS_JSON LINES_JSON OVERLAP_JSON CUTOFF SEEN_JSON
   REQUESTS_JSON: gcloud logging read --format=json of the authorize,
                  heartbeat and settle 503s
@@ -91,7 +91,7 @@ usage: billing_5xx_lease_headroom.py REQUESTS_JSON LINES_JSON [OVERLAP_JSON]
   OVERLAP_JSON:  the same read as REQUESTS_JSON, of 503s that started after the
                  gate's cutoff. They are neither counted nor excused; a mark
                  that may be one of theirs excuses no other request.
---merge prints every entry of either file, so a 503 an earlier read returned
+--keep-seen prints every entry of either file, so a 503 an earlier read returned
 still counts when a later read leaves it out.
 --unconfirmed prints how many excused requests rest only on marks written after
 CUTOFF that no earlier read returned, and adds this read's marks to SEEN_JSON.
@@ -477,7 +477,7 @@ def main(argv: list[str]) -> int:
             return 2
         print(count)
         return 0
-    if len(argv) == 4 and argv[1] == "--merge":
+    if len(argv) == 4 and argv[1] == "--keep-seen":
         try:
             print(json.dumps(merge(_load(argv[2]), _load(argv[3]))))
         except (OSError, ValueError) as exc:
