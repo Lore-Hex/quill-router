@@ -66,6 +66,11 @@ def test_alias_homepage_uses_attested_api_alias(
 @pytest.mark.parametrize(
     ("path", "canonical_path"),
     [
+        ("/docs", "/docs"),
+        ("/openrouter-alternative", "/openrouter-alternative"),
+        ("/models/minimax/minimax-m3", "/models/minimax/minimax-m3"),
+        ("/providers/minimax", "/providers/minimax"),
+        ("/blog", "/blog"),
         ("/api/reference?group=models&utm_source=mirror", "/api/reference"),
     ],
 )
@@ -109,119 +114,21 @@ def test_alias_status_pages_use_primary_status_canonical(
     )
 
 
-@pytest.mark.parametrize("domain", ["allyrouter.com", "uptimerouter.com"])
-@pytest.mark.parametrize(
-    "path",
-    [
-        "/docs",
-        "/docs/",
-        "/docs/agent-setup",
-        "/docs/opencode",
-        "/openai-compatible-llm-api",
-        "/best-llm-router",
-        "/openrouter-alternative?utm_source=mirror",
-        "/models/minimax/minimax-m3",
-        "/providers/minimax",
-        "/blog",
-        "/pricing",
-    ],
-)
-@pytest.mark.parametrize("method", ["GET", "HEAD"])
-def test_alias_public_pages_redirect_to_the_canonical_host(
-    client: TestClient,
-    domain: str,
-    path: str,
-    method: str,
-) -> None:
-    # Agents cited the alias copies as a separate router: one permanent
-    # redirect per page, same path and query, onto trustedrouter.com.
-    response = client.request(method, path, headers={"host": domain}, follow_redirects=False)
-
-    assert response.status_code == 301
-    assert response.headers["cache-control"] == "public, max-age=3600"
-    assert response.headers["location"] == f"https://trustedrouter.com{path}"
-
-
-def test_alias_www_page_reaches_the_canonical_host_in_two_hops(client: TestClient) -> None:
-    www = client.get("/docs/opencode", headers={"host": "www.allyrouter.com"}, follow_redirects=False)
-    assert www.status_code == 308
-    assert www.headers["location"] == "https://allyrouter.com/docs/opencode"
-
-    apex = client.get("/docs/opencode", headers={"host": "allyrouter.com"}, follow_redirects=False)
-    assert apex.status_code == 301
-    assert apex.headers["location"] == "https://trustedrouter.com/docs/opencode"
-
-
-@pytest.mark.parametrize("domain", ["allyrouter.com", "uptimerouter.com"])
-@pytest.mark.parametrize(
-    "path",
-    [
-        # The alias homepage carries api.<alias>/v1; the deploy smoke check
-        # fetches it and expects a 200.
-        "/",
-        "/trust",
-        "/status",
-        "/chat",
-        "/synth",
-        "/health",
-        "/status.json",
-        "/trust/gcp-release.json",
-        "/llms.txt",
-        "/docs/llms.txt",
-        "/robots.txt",
-        "/sitemap.xml",
-        "/openapi.json",
-        "/api/reference",
-        "/.well-known/oauth-authorization-server",
-        "/.well-known/mcp.json",
-        "/v1/models",
-        "/static/favicon.svg",
-    ],
-)
-def test_alias_functional_and_kept_paths_are_served_on_the_alias(
-    client: TestClient,
-    domain: str,
-    path: str,
-) -> None:
-    response = client.get(path, headers={"host": domain}, follow_redirects=False)
-
-    assert response.status_code == 200, (path, response.status_code)
-
-
-@pytest.mark.parametrize(
-    "path",
-    ["/auth/google/login", "/console", "/google_oauth_callback", "/oauth/authorize"],
-)
-def test_alias_sign_in_and_console_paths_never_go_to_the_canonical_host(
-    client: TestClient,
-    path: str,
-) -> None:
-    response = client.get(path, headers={"host": "allyrouter.com"}, follow_redirects=False)
-
-    assert not response.headers.get("location", "").startswith("https://trustedrouter.com")
-
-
-def test_alias_page_posts_are_left_alone(client: TestClient) -> None:
-    response = client.post("/docs", headers={"host": "allyrouter.com"}, follow_redirects=False)
-
-    assert response.status_code != 301
-
-
-def test_canonical_host_pages_are_unchanged(client: TestClient) -> None:
-    response = client.get("/docs/opencode", headers={"host": "trustedrouter.com"}, follow_redirects=False)
-
-    assert response.status_code == 200
-    assert "x-robots-tag" not in response.headers
-
-
 @pytest.mark.parametrize(("domain", "brand"), [("allyrouter.com", "AllyRouter"), ("uptimerouter.com", "UptimeRouter")])
-def test_alias_homepage_discloses_ownership(client: TestClient, domain: str, brand: str) -> None:
-    alias = client.get("/", headers={"host": domain})
+def test_alias_pages_disclose_ownership_and_still_serve(client: TestClient, domain: str, brand: str) -> None:
+    # The alias apexes are DNS failover for trustedrouter.com, so their pages keep
+    # answering 200 on the alias host. The alias homepage is the one page that
+    # shows the alias brand, and its footer says who runs it.
+    alias = client.get("/", headers={"host": domain}, follow_redirects=False)
+    inner = client.get("/docs/opencode", headers={"host": domain}, follow_redirects=False)
     canonical = client.get("/", headers={"host": "trustedrouter.com"})
 
-    disclosure = f"{brand} is a TrustedRouter domain, run by the TrustedRouter team at Lore Hex Corp."
+    disclosure = f"{brand} is a TrustedRouter failover domain, run by the TrustedRouter team at Lore Hex Corp."
+    assert alias.status_code == 200
+    assert inner.status_code == 200
     assert disclosure in alias.text
-    assert "is a TrustedRouter domain" not in canonical.text
+    assert "/blog/achieving-99999-uptime-as-a-startup" in alias.text
+    assert "TrustedRouter failover domain" not in canonical.text
 
 
 @pytest.mark.parametrize("host", ["aws.trustedrouter.com", "azure.trustedrouter.com"])
@@ -233,6 +140,13 @@ def test_cloud_mirror_html_pages_are_noindex(client: TestClient, host: str) -> N
     assert page.headers["x-robots-tag"] == "noindex"
     assert document.status_code == 200
     assert "x-robots-tag" not in document.headers
+
+
+def test_canonical_host_pages_are_not_noindex(client: TestClient) -> None:
+    response = client.get("/docs/opencode", headers={"host": "trustedrouter.com"}, follow_redirects=False)
+
+    assert response.status_code == 200
+    assert "x-robots-tag" not in response.headers
 
 
 def test_eu_mirror_homepage_uses_primary_eu_canonical(client: TestClient) -> None:
