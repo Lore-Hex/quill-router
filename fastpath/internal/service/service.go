@@ -504,6 +504,9 @@ func (c Config) settle() settlelog.Settings {
 // exact keepalive.ClientParameters passed by SpannerOptions.
 var spannerKeepaliveOption = grpc.WithKeepaliveParams
 
+// newEdge is edge.New; a test reads the edge's config through it.
+var newEdge = edge.New
+
 // SpannerOptions are the Spanner client's options for keepaliveTimeout: nil
 // when keepaliveTimeout is 0 (leaving spanner.NewClient at its own defaults),
 // else gRPC keepalive with SpannerKeepaliveTime (120 s) and that ACK timeout,
@@ -687,7 +690,7 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 	// (docs/runbooks/fastpath-alerts.md).
 	edgeAlert := func(kind, subject, what string) { writeAlertOf(alertOutput, subject, what, kind) }
 	decideShadow, decide := edgeDecide(cfg.Edge, cache, s, edgeAlert)
-	e, err := edge.New(edge.Config{Token: cfg.Edge.Token, Upstream: upstream, Boots: storeBoots{s},
+	e, err := newEdge(edge.Config{Token: cfg.Edge.Token, Upstream: upstream, Boots: storeBoots{s},
 		BootWait: cfg.Edge.BootWait, BootAttempt: cfg.Edge.BootAttempt,
 		Clock: cfg.edgeClock, Transport: transport, Serving: p.serving, Snapshot: snapshot, Policy: policy,
 		Admitter:     &p.admitter,

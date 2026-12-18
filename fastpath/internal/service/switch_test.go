@@ -206,6 +206,30 @@ func TestTheSwitchRetriesOnceOnTimeout(t *testing.T) {
 		}
 	})
 
+	t.Run("an outer deadline that ends the first try is not retried", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			var calls int
+			began := time.Now()
+			w := &workspaceSwitch{every: time.Second, attempt: 500 * time.Millisecond, clock: time.Now,
+				read: func(ctx context.Context) (map[string]bool, time.Time, error) {
+					calls++
+					if calls == 1 {
+						<-ctx.Done()
+						return nil, time.Time{}, ctx.Err()
+					}
+					return map[string]bool{"a": true}, time.Now(), nil
+				}}
+			// The refresh's own context ends at 400 ms, before the first
+			// try's 500 ms: its timeout is the caller's, so no second try.
+			rctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+			defer cancel()
+			err := w.refresh(rctx)
+			if !errors.Is(err, context.DeadlineExceeded) || calls != 1 || time.Since(began) != 400*time.Millisecond || w.Enabled("a") {
+				t.Fatalf("err %v, calls %d, took %v, enabled %v", err, calls, time.Since(began), w.Enabled("a"))
+			}
+		})
+	})
+
 	t.Run("attempt 0 tries once", func(t *testing.T) {
 		bubble.Test(t, func(t *testing.T) {
 			var calls int

@@ -71,7 +71,7 @@ func run() error {
 		"how long a Spanner gRPC connection waits for a keepalive ping reply (also Linux TCP_USER_TIMEOUT) before closing, "+
 			"with Spanner's 120s ping interval; 0 leaves the Spanner client at its defaults")
 	flag.DurationVar(&cfg.SwitchAttempt, "switch-attempt", cfg.SwitchAttempt,
-		"per-attempt bound for the fast path's switch read, inside its 1s budget, with one retry on timeout; 0 tries once")
+		"bound on the first try of the fast path's switch read, inside its 1s budget; a timeout is tried once more under the rest; 0 tries once")
 	flag.DurationVar(&cfg.Store.Skew, "skew", cfg.Store.Skew, "the skew allowance for nodes' clocks")
 	flag.DurationVar(&cfg.Store.PublishDeadline, "publish-deadline", cfg.Store.PublishDeadline,
 		"the owner's deadline for a publish")
@@ -108,7 +108,7 @@ func run() error {
 		"the internal service token the enclave sends, as a Secret Manager version pinned by its number")
 	flag.DurationVar(&cfg.Edge.BootWait, "edge-boot-wait", cfg.Edge.BootWait, "how long the edge's boot read may take before its verdict is unread")
 	flag.DurationVar(&cfg.Edge.BootAttempt, "edge-boot-attempt", cfg.Edge.BootAttempt,
-		"per-attempt bound for the edge's boot read, inside -edge-boot-wait, with one retry on timeout; 0 tries once")
+		"bound on the first try of the edge's boot read, inside -edge-boot-wait; a timeout is tried once more under the rest; 0 tries once")
 	flag.StringVar(&cfg.Edge.SnapshotURL, "edge-snapshot-url", "",
 		"the routing snapshot the edge polls on its upstream, GET /internal/fastpath/routing-snapshot "+
 			"(docs/design/routing-snapshot-v1.md, E2); empty polls none")
@@ -188,7 +188,7 @@ func run() error {
 			reads++
 		}
 	}
-	unwatch := startWatch(startBudget(reads), os.Exit)
+	unwatch := armStartWatch(startBudget(reads), os.Exit)
 	var err error
 	if cfg.Key, cfg.AcceptKeys, err = keysOf(context.Background(), *keyPath, *keySecret, *acceptSecrets); err != nil {
 		return err
@@ -308,6 +308,10 @@ func startBudget(reads int) time.Duration {
 // watchLog is where the watch says why it exits; a test's writer that
 // never returns stands in for a stderr that blocks.
 var watchLog io.Writer = os.Stderr
+
+// armStartWatch is startWatch; a test that ends run before the watch is
+// disarmed replaces it, so that no watch outlives the test.
+var armStartWatch = startWatch
 
 // startWatch exits the process with code 1 unless the stop it returns is
 // called within d. Its line is written at most a second before the exit,

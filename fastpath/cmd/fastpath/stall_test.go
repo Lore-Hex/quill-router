@@ -90,8 +90,15 @@ func TestTheSpannerClientGetsItsKeepaliveOptions(t *testing.T) {
 				optCalls    int
 				clientCalls int
 			)
-			oldNew, oldOpts := newSpannerClient, spannerOptions
-			t.Cleanup(func() { newSpannerClient, spannerOptions = oldNew, oldOpts })
+			oldNew, oldOpts, oldArm := newSpannerClient, spannerOptions, armStartWatch
+			t.Cleanup(func() { newSpannerClient, spannerOptions, armStartWatch = oldNew, oldOpts, oldArm })
+			// run returns at the client before it disarms the start's watch;
+			// no real watch is armed, so none outlives the test.
+			armed := 0
+			armStartWatch = func(time.Duration, func(int)) func() bool {
+				armed++
+				return func() bool { return true }
+			}
 			spannerOptions = func(timeout time.Duration) []option.ClientOption {
 				optCalls++
 				gotTimeout = timeout
@@ -110,8 +117,8 @@ func TestTheSpannerClientGetsItsKeepaliveOptions(t *testing.T) {
 			if !errors.Is(err, errStop) {
 				t.Fatalf("runWith(%q): err %v, want %v", args, err, errStop)
 			}
-			if optCalls != 1 || clientCalls != 1 {
-				t.Fatalf("optCalls %d, clientCalls %d, want 1 and 1", optCalls, clientCalls)
+			if optCalls != 1 || clientCalls != 1 || armed != 1 {
+				t.Fatalf("optCalls %d, clientCalls %d, watches armed %d, want 1, 1 and 1", optCalls, clientCalls, armed)
 			}
 			if gotDB != "projects/p/instances/i/databases/d" {
 				t.Fatalf("database %q", gotDB)

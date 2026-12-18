@@ -162,6 +162,28 @@ func TestBootReadRetriesOnceOnTimeout(t *testing.T) {
 		}
 	})
 
+	t.Run("a caller's deadline that ends the first try is not retried", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			began := time.Now()
+			reader := &scriptedBoots{fn: func(ctx context.Context, call int64, kid string) (Boot, bool, error) {
+				if call == 1 {
+					<-ctx.Done()
+					return Boot{}, false, ctx.Err()
+				}
+				return goodBoot, true, nil
+			}}
+			e := newEdge(t, reader, 2*time.Second, 500*time.Millisecond)
+			// The request's own context ends at 400 ms, before the first
+			// try's 500 ms: its timeout is the caller's, so no second try.
+			ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+			defer cancel()
+			got := e.verdict(ctx, header, http.MethodPost, authorizePath, []byte(authorizeBody))
+			if got != Unread || reader.calls.Load() != 1 || time.Since(began) != 400*time.Millisecond {
+				t.Fatalf("verdict %q, calls %d, took %v", got, reader.calls.Load(), time.Since(began))
+			}
+		})
+	})
+
 	t.Run("BootAttempt 0 tries once", func(t *testing.T) {
 		bubble.Test(t, func(t *testing.T) {
 			began := time.Now()
