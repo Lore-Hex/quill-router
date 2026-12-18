@@ -5487,8 +5487,8 @@ def public_leaderboard_html(settings: Settings, snapshot: dict[str, object]) -> 
             title="LLM Provider & Model Speed Leaderboard | TrustedRouter",
             heading="Provider & model performance",
             description=(
-                "First-token latency, uptime and effective throughput from real "
-                "requests across TrustedRouter providers and models."
+                "Compare first-token latency, uptime and effective throughput across TrustedRouter providers. "
+                "See speed percentiles for providers serving the same model."
             ),
             page_kind="leaderboard",
             snapshot=snapshot,
