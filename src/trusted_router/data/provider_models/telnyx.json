@@ -2,7 +2,7 @@
   "_about": "Provider-native Telnyx inference routes, context windows, capabilities, and reconciled account-billable prices refreshed hourly from Telnyx-owned sources.",
   "provider": "telnyx",
   "source": "https://api.telnyx.com/v2/ai/openai/models",
-  "generated_at": "2026-12-16T16:40:03Z",
+  "generated_at": "2026-12-18T15:45:58Z",
   "price_scale": "microdollars_per_million",
   "model_count": 22,
   "models": [
@@ -733,9 +733,9 @@
       "provider_regions": [
         "USA"
       ],
-      "input_token_price_per_m": 200000,
-      "output_token_price_per_m": 200000,
-      "cached_input_token_price_per_m": 200000
+      "input_token_price_per_m": 300000,
+      "output_token_price_per_m": 1200000,
+      "cached_input_token_price_per_m": 6000
     }
   ]
 }

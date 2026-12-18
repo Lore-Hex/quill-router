@@ -74,6 +74,7 @@ from trusted_router.provider_contracts import (
     PHALA_QWEN_EMBED,
     PHALA_QWEN_NATIVE,
     PREPAID_PROVIDER_HOLD_REASONS,
+    STEALTH_RED_DOLPHIN,
     SYSTEM_ONE_ROUTES,
     baseten_systemone_model_reviewed,
     provider_model_operator_held,
@@ -388,6 +389,7 @@ _AUTHORITATIVE_PROVIDER_MANIFEST_SLUGS = frozenset(
         "hixtube",
         "muna",
         "negbeta",
+        "general-reasoning",
         "onton",
         "particle",
         "primalabs",
@@ -965,6 +967,10 @@ def _ingested_models_and_endpoints(
         model_id = raw_model.get("id")
         if not isinstance(model_id, str) or not model_id:
             continue
+        # Neither a stale snapshot nor a third-party listing can publish
+        # preview identities. Only the checked native manifest below can.
+        if model_id.startswith("onton/") or model_id == STEALTH_RED_DOLPHIN:
+            continue
         raw_endpoints = [e for e in (raw_model.get("endpoints") or []) if isinstance(e, dict)]
         if not raw_endpoints:
             continue
@@ -976,6 +982,8 @@ def _ingested_models_and_endpoints(
         for raw_ep in raw_endpoints:
             slug = raw_ep.get("tr_provider_slug")
             if not isinstance(slug, str) or slug not in PROVIDERS:
+                continue
+            if slug in {"onton", "stealth"}:
                 continue
             if model_id in {_TOOLCALL, "google/gemini-decision-1"}:
                 continue
@@ -1270,6 +1278,7 @@ def _supplemental_provider_models_and_endpoints(
         "hixtube",
         "muna",
         "negbeta",
+        "general-reasoning",
         "onton",
         "particle",
         "primalabs",
@@ -1302,6 +1311,8 @@ def _supplemental_provider_models_and_endpoints(
         if not isinstance(raw_models, list):
             continue
         catalog_valid_until = _provider_manifest_valid_until(provider_slug, raw)
+        if feed == "onton":
+            provider_slug = "stealth"
         provider = PROVIDERS[provider_slug]
         price_scale = _provider_manifest_price_scale(raw)
         for raw_model in raw_models:
@@ -1338,8 +1349,19 @@ def _supplemental_provider_models_and_endpoints(
                 expected = FIREWORKS_NATIVE_PROTOCOLS.get(model_id)
                 if expected is None or expected[0] != upstream_id or raw_model.get("endpoints") != [expected[1]] or raw_model.get("model_type") != {"embeddings": "embedding", "rerank": "rerank", "decide": "decision"}[expected[1]]:
                     continue
+            if feed == "general-reasoning" and (
+                raw_model.get("model_type") != "chat" or raw_model.get("endpoints") != ["chat/completions"]
+                or raw_model.get("input_modalities") != ["text"] or raw_model.get("output_modalities") != ["text"]
+                or raw_model.get("supported_features") != ["chat", "completion"]
+                or raw_model.get("routable") is not True or manifest_supported_parameters(raw_model) != ("max_tokens",)
+            ):
+                continue
+            if feed != "onton" and (model_id.startswith("onton/") or model_id == STEALTH_RED_DOLPHIN):
+                continue
             if feed == "onton" and (
-                not onton_intro_price_is_valid(raw_model)
+                provider_model_operator_held(feed, model_id, upstream_id)
+                or _is_provider_deprecated_model(feed, model_id, upstream_id, at=at)
+                or not onton_intro_price_is_valid(raw_model)
                 or raw_model.get("endpoints") != ["chat/completions"]
                 or raw_model.get("input_modalities") != ["text"]
                 or raw_model.get("output_modalities") != ["text"]
@@ -1348,6 +1370,11 @@ def _supplemental_provider_models_and_endpoints(
                 or manifest_supported_parameters(raw_model) != ("max_tokens",)
             ):
                 continue
+            if feed == "onton":
+                # Do not carry native IDs, display names or release links into
+                # endpoints, authorization metadata or public model pages.
+                model_id = upstream_id = STEALTH_RED_DOLPHIN
+                raw_model = {**raw_model, "display_name": "Red Dolphin", "documentation": None}
             if feed == "cohere" and (upstream_id not in COHERE_COMMAND_NATIVE
                                      or model_id != "cohere/" + upstream_id
                                      or raw_model.get("endpoints") != ["chat/completions"]

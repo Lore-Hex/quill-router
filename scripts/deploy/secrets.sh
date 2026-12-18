@@ -219,6 +219,7 @@ ensure_secret_from_env_file "GREENFERENCE_API_KEY" "trustedrouter-greenference-a
 ensure_secret_from_env_file "HIXTUBE_API_KEY" "trustedrouter-hixtube-api-key"
 ensure_secret_from_env_file "MUNA_API_KEY" "trustedrouter-muna-api-key"
 ensure_secret_from_env_file "NEGBETA_API_KEY" "trustedrouter-negbeta-api-key"
+ensure_secret_from_env_file "GENERAL_REASONING_API_KEY" "trustedrouter-general-reasoning-api-key"
 ensure_secret_from_env_file "ONTON_API_KEY" "trustedrouter-onton-api-key"
 ensure_secret_from_env_file "PARTICLE_API_KEY" "trustedrouter-particle-api-key"
 ensure_secret_from_env_file "PRIMA_LABS_API_KEY" "trustedrouter-primalabs-api-key"

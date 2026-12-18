@@ -8,7 +8,7 @@ own per-workload rules.
 _GCP = frozenset({"us-central1", "us-east4", "us-west1", "europe-west4"})
 PROVIDER_REGIONS = dict.fromkeys(
     ("doubleword", "juice", "lyber", "particle", "primalabs", "liquid", "sail-research",
-     "hetzner", "lithosai", "onton"), _GCP,
+     "hetzner", "lithosai", "onton", "stealth", "general-reasoning"), _GCP,
 )
 PROVIDER_REGIONS["confidential-ai"] = frozenset()
 CREDENTIAL_REGIONS = {("friendli", "Credits"): _GCP, ("phala", "Credits"): _GCP}
@@ -37,6 +37,7 @@ _GCP_ROUTES = {
     ("cloudflare-workers-ai", "cloudflare/clef"),
     ("cloudflare-workers-ai", "cloudflare/clef-2"),
     ("cloudflare-workers-ai", "cloudflare/clef-omni"),
+    ("cloudflare-workers-ai", "deepseek/deepseek-v4.1-flash-1017"),
     ("cohere", "cohere/command-r-08-2024"),
     ("cohere", "cohere/command-r-plus-08-2024"),
     ("cohere", "cohere/command-r7b-12-2024"),
@@ -116,6 +117,7 @@ _GCP_ROUTES = {
     ("mistral", "mistralai/voxtral-mini-tts-3"),
     ("mistral", "mistralai/voxtral-small-transcribe-3"),
     ("near-ai", "z-ai/glm-5.3-flash"),
+    ("neurometric", "deepseek/deepseek-v4.1-flash-1017"),
     ("openai", "openai/gpt-image-2.6-flare"),
     ("openai", "openai/gpt-image-2.6-sunburst"),
     ("openai", "openai/gpt-transcribe"),

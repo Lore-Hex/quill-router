@@ -238,5 +238,4 @@ def measured_for_provider(provider: str, *, test_mode: bool = False) -> dict[str
     provider_row = next(
         (row for row in snapshot["providers"] if row["provider"] == provider), None
     )
-    models = _model_rows(snapshot, provider=provider)
-    return {"provider_row": provider_row, "models": models}
+    return {"provider_row": provider_row, "models": _model_rows(snapshot, provider=provider)}

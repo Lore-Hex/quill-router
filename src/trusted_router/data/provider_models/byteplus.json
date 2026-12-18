@@ -1477,13 +1477,92 @@
       "id": "bytedance/deepseek-v4-1-flash-1214-261214",
       "upstream_id": "deepseek-v4-1-flash-1214-261214",
       "routable": false,
+      "routable_reason": "delisted-upstream",
+      "unresolved_since": "2026-12-15",
+      "missing_since": "2026-12-18"
+    },
+    {
+      "display_name": "deepseek-v4-1-flash",
+      "title": "deepseek-v4-1-flash-261214",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "bytedance/deepseek-v4-1-flash-261214",
+      "upstream_id": "deepseek-v4-1-flash-261214",
+      "routable": false,
       "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-15"
+      "unresolved_since": "2026-12-18"
+    },
+    {
+      "display_name": "deepseek-v4-1-flash-economy",
+      "title": "deepseek-v4-1-flash-economy-261214",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "bytedance/deepseek-v4-1-flash-economy-261214",
+      "upstream_id": "deepseek-v4-1-flash-economy-261214",
+      "routable": false,
+      "routable_reason": "awaiting-price",
+      "unresolved_since": "2026-12-18"
+    },
+    {
+      "display_name": "dreamina-seedance-2-6",
+      "title": "dreamina-seedance-2-6-261215",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "bytedance/dreamina-seedance-2-6-261215",
+      "upstream_id": "dreamina-seedance-2-6-261215",
+      "routable": false,
+      "routable_reason": "unsupported-api"
+    },
+    {
+      "display_name": "dreamina-seedance-2-6-flash",
+      "title": "dreamina-seedance-2-6-flash-261215",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "bytedance/dreamina-seedance-2-6-flash-261215",
+      "upstream_id": "dreamina-seedance-2-6-flash-261215",
+      "routable": false,
+      "routable_reason": "unsupported-api"
     }
   ],
   "source": "https://ark.ap-southeast.bytepluses.com/api/v3/models",
   "pricing_source": "https://docs.byteplus.com/en/docs/modelark/model-pricing",
-  "generated_at": "2026-12-16T02:10:46Z",
+  "generated_at": "2026-12-18T15:45:58Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 65
+  "model_count": 69
 }

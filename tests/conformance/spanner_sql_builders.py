@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from itertools import product
 from types import SimpleNamespace
-from typing import Any, get_type_hints
+from typing import Any, cast, get_type_hints
 
 from google.cloud.spanner_v1 import param_types as pt
 from google.rpc.status_pb2 import Status
@@ -26,6 +26,7 @@ from trusted_router.storage_gcp_request_records import (
     gateway_authorization_insert_statement,
     gateway_authorization_retention_clear_statement,
     gateway_authorization_settled_statement,
+    gateway_authorization_zero_reap_mark_statement,
     gateway_authorization_zero_reap_settle_statement,
 )
 from trusted_router.storage_gcp_settle_outbox import (
@@ -234,6 +235,19 @@ def builder_cases() -> list[SQLCase]:
         {"authorization_id": authorization.id, "zero_reap_at": NOW},
         {"authorization_id": pt.STRING, "zero_reap_at": pt.TIMESTAMP},
     )
+    zero_reap_mark = gateway_authorization_zero_reap_mark_statement(pt, authorization.id)
+    cases.append(SQLCase(
+        "zero-reap-mark-settled",
+        [zero_reap_mark],
+        seed=[insert_auth, settled],
+        expected_counts=[1],
+    ))
+    cases.append(SQLCase(
+        "zero-reap-mark-unsettled",
+        [zero_reap_mark],
+        seed=[insert_auth],
+        expected_counts=[0],
+    ))
     cases.append(SQLCase(
         "zero-reap-settle-marked",
         [zero_reap_update],
@@ -251,6 +265,33 @@ def builder_cases() -> list[SQLCase]:
         [zero_reap_update],
         seed=[insert_auth, seed_zero_reap_mark, zero_reap_update],
         expected_counts=[0],
+    ))
+    from trusted_router.storage_gcp import SpannerStore
+    from trusted_router.storage_gcp_generations import SpannerGenerations
+
+    benchmark_outbox = SpannerAnalyticsOutbox(None, pt)
+    zero_reap_store = SpannerStore.__new__(SpannerStore)
+    zero_reap_store._param_types = pt
+    zero_reap_store.generation_store = SpannerGenerations(
+        cast(Any, None),
+        param_types=pt,
+        generation_records_enabled=True,
+        add_usage_to_key=lambda *_args, **_kwargs: None,
+        analytics_outbox=benchmark_outbox,
+        operational_analytics_outbox=outbox,
+    )
+    zero_reap_generation = SpannerStore._zero_reap_generation(authorization.id, generation)
+    # The three inserts target standalone tables with no parent or foreign key.
+    cases.append(SQLCase(
+        "zero-reap-settle-records",
+        zero_reap_store._zero_reap_settle_record_statements(
+            zero_reap_generation,
+            terminal_at=NOW,
+            activity_outbox=outbox,
+            benchmark_outbox=benchmark_outbox,
+        ),
+        batch=True,
+        expected_counts=[1, 1, 1],
     ))
     # Materialize all six preserved-heartbeat null/non-null combinations. These
     # are DATA variants of one SQL shape, not 64 hand-written SQL alternatives.

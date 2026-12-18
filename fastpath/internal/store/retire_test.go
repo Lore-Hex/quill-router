@@ -413,6 +413,7 @@ func TestRetireLeaseRechecksInsideTransaction(t *testing.T) {
 		settleAuthRowOn(t, db, tmpAuth)
 
 		lateAuth := storetest.UniqueID("gwa")
+		retiring, rollBack := rollBackStore(t, db)
 		var attempts atomic.Int32
 		writeRow := make(chan bool, 1)
 		wroteRow := make(chan error, 1)
@@ -432,15 +433,18 @@ func TestRetireLeaseRechecksInsideTransaction(t *testing.T) {
 			err = insertAuthRowErr(ctx, db, lateAuth, ref.Workspace, &ref.LeaseID, false)
 		}()
 
-		s.retireChecked = func() error {
+		retiring.retireChecked = func() error {
 			// On the first attempt, after the open-row seek saw nothing, abort
 			// before writing retire_at as Spanner does on a serializable conflict.
 			if attempts.Load() == 1 {
+				if err := rollBack(); err != nil {
+					return err
+				}
 				return status.Error(codes.Aborted, "simulated conflict before retire_at write")
 			}
 			return nil
 		}
-		s.retireAttempt = func() error {
+		retiring.retireAttempt = func() error {
 			if attempts.Add(1) == 2 {
 				// Before attempt 2 starts reading, let the competing insert commit.
 				writeRow <- true
@@ -450,12 +454,8 @@ func TestRetireLeaseRechecksInsideTransaction(t *testing.T) {
 			}
 			return nil
 		}
-		t.Cleanup(func() {
-			s.retireAttempt = nil
-			s.retireChecked = nil
-		})
 
-		res, err := s.RetireLease(ctx, ref)
+		res, err := retiring.RetireLease(ctx, ref)
 		close(writeRow)
 		writerWG.Wait()
 		if err != nil {

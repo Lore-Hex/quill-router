@@ -1,0 +1,10 @@
+{% macro speed_percentile(score) -%}
+  {% if score -%}
+    <span class="lb-percentile" title="Median throughput vs. other providers of this exact model. Ties count half.">P{{ score[0] }} <span class="lb-sample-count">{{ score[1] }} providers</span></span>
+  {%- else -%}—{%- endif %}
+{%- endmacro %}
+
+{% macro speed_method(window) -%}
+  Speed percentile compares median throughput over the last {{ '7 days' if window == '7d' else '24 hours' }} across providers of the same model ID.
+  P75 means faster than about 75% of peers, counting ties as half. Each provider needs at least two timed samples.
+{%- endmacro %}

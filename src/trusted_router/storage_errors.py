@@ -169,12 +169,21 @@ class ZeroReapIntentLeaseLost(StoreError):
     """A drain zero-reap settle no longer holds an active pending lease on its intent."""
 
 
-class ZeroReapAuthorizationSettled(StoreError):
+class LeasedAuthorizationSettled(StoreError):
+    """A leased finalize missed its settled=false authorization guard: another
+    terminal of the same hold committed after the caller read the row open.
+    `authorization` is the row as that terminal left it."""
+
+    def __init__(self, authorization: Any, message: str = "leased authorization already settled") -> None:
+        super().__init__(message)
+        self.authorization = authorization
+
+
+class ZeroReapAuthorizationSettled(LeasedAuthorizationSettled):
     """A leased finalize missed its settled=false authorization guard against a marked zero-reap row."""
 
     def __init__(self, authorization: Any) -> None:
-        super().__init__("leased authorization already settled with zero-reap mark")
-        self.authorization = authorization
+        super().__init__(authorization, "leased authorization already settled with zero-reap mark")
 
 
 @lru_cache(maxsize=1)

@@ -119,16 +119,20 @@ PROVIDER_BRANDS: dict[str, ProviderBrand] = {
         resources=(("Realtime API", "https://docs.doubleword.ai/inference-api/realtime-inference"),
                    ("Terms of service", "https://doubleword.ai/terms-of-service/")),
     ),
+    "general-reasoning": ProviderBrand(
+        "https://www.gr.inc/",
+        description="General Reasoning builds point-in-time language models for testing forecasts against historical outcomes.",
+        resources=(("Relic release and pricing", "https://www.gr.inc/releases/relic"),
+                   ("API platform", "https://platform.gr.inc/")),
+    ),
     "lyber": ProviderBrand(
         "https://www.lyber.ai/",
         resources=(("API documentation", "https://www.lyber.ai/docs/"),
                    ("Terms of service", "https://www.lyber.ai/terms/")),
     ),
-    "onton": ProviderBrand(
-        "https://onton.com/",
-        description="Ontology 2 Neural serves text chat with streaming on the Open tier, paid with TrustedRouter Credits.",
-        resources=(("API documentation", "https://onton.com/developers/ontology"),
-                   ("Service status", "https://status.ontology.onton.com/")),
+    "stealth": ProviderBrand(
+        "https://trustedrouter.com/models/stealth/red-dolphin",
+        description="Red Dolphin is an Open preview for text chat and streaming. The upstream provider is undisclosed.",
     ),
     "negbeta": ProviderBrand(
         "https://negbeta.com/",

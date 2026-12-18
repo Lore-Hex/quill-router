@@ -149,12 +149,12 @@ test("a model with no Credits route makes no credit claim", async ({ page }) => 
 });
 
 // The provider hero and the homepage hero carry the same button label, and
-// the provider hero names the free tokens under it.
+// the provider hero names the starter credit under it.
 test("provider and homepage heroes read Start building", async ({ page }) => {
   await page.route("**/v1/models/picker", route => route.fulfill({ json: { data: [] } }));
   await page.goto("/providers/tinfoil");
   await expect(page.locator(".pd-hero [data-catalog-cta]")).toHaveText("Start building");
-  await expect(page.locator(".pd-hero .hero-free-note")).toHaveText("Up to 1 million free tokens. No card required.");
+  await expect(page.locator(".pd-hero .hero-free-note")).toHaveText("Free starter credit. No card required.");
   await page.goto("/");
   await expect(page.locator("#top .hero .button-primary")).toHaveText("Start building");
 });

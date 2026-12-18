@@ -587,6 +587,25 @@ def gateway_authorization_zero_reap_settle_statement(
     )
 
 
+def gateway_authorization_zero_reap_mark_statement(
+    param_types: Any,
+    authorization_id: str,
+) -> DmlStatement:
+    """Stamp zero_reap_at with the commit timestamp.
+
+    Must run after every other read or write of tr_gateway_authorization in the
+    transaction because storing a commit timestamp forbids later table reads.
+    """
+    return (
+        "UPDATE tr_gateway_authorization "
+        "SET zero_reap_at=PENDING_COMMIT_TIMESTAMP() "
+        "WHERE authorization_id=@authorization_id AND settled=true "
+        "AND zero_reap_at IS NULL AND finalized_generation_id IS NULL",
+        {"authorization_id": authorization_id},
+        {"authorization_id": param_types.STRING},
+    )
+
+
 def read_gateway_authorization_by_gateway_request_id(
     reader: Any,
     param_types: Any,

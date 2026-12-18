@@ -291,7 +291,10 @@ EXACT_GLOBAL_SETTLEMENT_PROVIDER_MODELS |= INPUT_ONLY_PROVIDER_MODELS
 # <code>...</code> and <update>...</update>.
 TASK_INPUT_PROVIDER_MODELS = INPUT_ONLY_PROVIDER_MODELS | {("relace", "relace/relace-apply-3")}
 # Zero upstream during the introduction; normal customer token floors apply.
+RELIC_NATIVE = "relic-y2k-20b-chat"
+RELIC_MODEL = f"general-reasoning/{RELIC_NATIVE}"
 ONTON_NEURAL = "onton/ontology-neural"
+STEALTH_RED_DOLPHIN = "stealth/red-dolphin"
 ONTON_INTRO_MODELS = frozenset({"onton/ontology", ONTON_NEURAL})
 
 PASSTHROUGH_RETAIL_PROVIDER_MODELS = frozenset(
@@ -496,7 +499,7 @@ _PHALA_GLM_DISPATCH = frozenset({
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
     slug: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
     for slug in ("lyber", "juice", "doubleword", "particle", "primalabs", "liquid", "sail-research",
-                 "hetzner", "lithosai", "onton")
+                 "hetzner", "lithosai", "onton", "stealth", "general-reasoning")
 }
 # No discovered sibling inherits the attested gateway contract.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER["confidential-ai"] = frozenset()
@@ -516,6 +519,11 @@ ATLAS_IMAGES = {
     f"midjourney/{version}": f"midjourney/{version}/text-to-image"
     for version in ("niji-8", "v8.1", "v8.2")
 }
+# QCP #1255 accepts these providers' final usage chunk; older gateways reject
+# every reply. Remove once the AWS and Azure gateways run f096d1c6 or later.
+USAGE_TRAILER_ROUTES = frozenset(
+    (provider, "deepseek/deepseek-v4.1-flash-1017") for provider in ("cloudflare-workers-ai", "neurometric")
+)
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     **{("atlas-cloud", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in ATLAS_IMAGES},
@@ -564,6 +572,7 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     # Remove when AWS/Azure gateways run quill-cloud-proxy >= 4a17b292 (NEAR
     # policy re-pin, QCP #755).
     ("near-ai", "z-ai/glm-5.3-flash"): NEAR_AI_GATEWAY_REGIONS,
+    **{route: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}) for route in USAGE_TRAILER_ROUTES},
 }
 
 # Fugu reports additive provider-side orchestration tokens only after a call.
@@ -590,6 +599,10 @@ def provider_model_operator_held(
         return True
     native_prefix = _NATIVE_HOSTED_MODEL_PREFIXES.get(provider_slug)
     native_id = upstream_id or model_id
+    if provider_slug == "general-reasoning":
+        return model_id != RELIC_MODEL or native_id != RELIC_NATIVE
+    if provider_slug == "stealth":
+        return model_id != STEALTH_RED_DOLPHIN or native_id != STEALTH_RED_DOLPHIN
     if provider_slug == "onton":
         # The base ID returned Neural, including mixed IDs in one stream.
         return model_id != ONTON_NEURAL or native_id != ONTON_NEURAL

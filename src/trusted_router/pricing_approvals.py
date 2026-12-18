@@ -73,6 +73,15 @@ _DECISION_PRO_TRANSITIONS = {
     for model in ("s1-pro", "s1-pro-2")
 }
 
+# Engy's December 17, 2026 notice: DeepSeek V4 Flash 0731 doubles at
+# 2026-12-25 00:00 UTC. The snapshot and the manifest spell this route alike.
+_ENGY_FLASH_0731_EFFECTIVE_ON = date(2026, 12, 25)
+_ENGY_FLASH_0731_ROUTE = "deepseek/deepseek-v4-flash-0731 [engy:engy:deepseek-v4-flash-0731]"
+_ENGY_FLASH_0731_TRANSITIONS = {
+    _ENGY_FLASH_0731_ROUTE: ((45_000, 90_000), (90_000, 180_000)),
+    _ENGY_FLASH_0731_ROUTE + " cached-input": ((9_000, 0), (18_000, 0)),
+}
+
 
 def approved_dated_price_transition(
     route: str,
@@ -99,4 +108,7 @@ def approved_dated_price_transition(
     ) or (
         today >= _GEMINI_ROBOTICS_ER_2_EFFECTIVE_ON
         and (before, after) == _GEMINI_ROBOTICS_ER_2_TRANSITIONS.get(route)
+    ) or (
+        today >= _ENGY_FLASH_0731_EFFECTIVE_ON
+        and (before, after) == _ENGY_FLASH_0731_TRANSITIONS.get(route)
     )

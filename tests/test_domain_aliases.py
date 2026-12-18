@@ -114,6 +114,47 @@ def test_alias_status_pages_use_primary_status_canonical(
     )
 
 
+@pytest.mark.parametrize(("domain", "brand"), [("allyrouter.com", "AllyRouter"), ("uptimerouter.com", "UptimeRouter")])
+def test_alias_pages_disclose_ownership_and_still_serve(client: TestClient, domain: str, brand: str) -> None:
+    from bs4 import BeautifulSoup
+
+    # The alias apexes are DNS failover for trustedrouter.com, so their pages keep
+    # answering 200 on the alias host. The alias homepage is the one page that
+    # shows the alias brand, and its footer says who runs it.
+    alias = client.get("/", headers={"host": domain}, follow_redirects=False)
+    inner = client.get("/docs/opencode", headers={"host": domain}, follow_redirects=False)
+    canonical = client.get("/", headers={"host": "trustedrouter.com"})
+
+    disclosure = f"{brand} is a TrustedRouter failover domain, run by the TrustedRouter team at Lore Hex Corp."
+    assert alias.status_code == 200
+    assert inner.status_code == 200
+    footer = BeautifulSoup(alias.text, "html.parser").select_one("footer.site-footer")
+    assert footer is not None
+    links = footer.select('a[href="/blog/achieving-99999-uptime-as-a-startup"]')
+    assert len(links) == 1
+    assert links[0].get_text(strip=True) == "a TrustedRouter failover domain"
+    assert disclosure in links[0]["aria-label"]
+    assert "TrustedRouter failover domain" not in canonical.text
+
+
+@pytest.mark.parametrize("host", ["aws.trustedrouter.com", "azure.trustedrouter.com"])
+def test_cloud_mirror_html_pages_are_noindex(client: TestClient, host: str) -> None:
+    page = client.get("/docs/opencode", headers={"host": host}, follow_redirects=False)
+    document = client.get("/status.json", headers={"host": host}, follow_redirects=False)
+
+    assert page.status_code == 200
+    assert page.headers["x-robots-tag"] == "noindex"
+    assert document.status_code == 200
+    assert "x-robots-tag" not in document.headers
+
+
+def test_canonical_host_pages_are_not_noindex(client: TestClient) -> None:
+    response = client.get("/docs/opencode", headers={"host": "trustedrouter.com"}, follow_redirects=False)
+
+    assert response.status_code == 200
+    assert "x-robots-tag" not in response.headers
+
+
 def test_eu_mirror_homepage_uses_primary_eu_canonical(client: TestClient) -> None:
     response = client.get("/", headers={"host": "eu.trustedrouter.com"})
 
