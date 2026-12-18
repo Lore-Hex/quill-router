@@ -11,7 +11,6 @@ the first new probe and went quiet once those left the 48-hour window.
 from __future__ import annotations
 
 import datetime as dt
-import inspect
 import json
 from collections.abc import Iterator
 from pathlib import Path
@@ -143,10 +142,37 @@ def test_an_old_success_since_the_lift_still_ends_the_trial() -> None:
     failures = [now - dt.timedelta(hours=hours) for hours in (35, 21, 7)]
     served = _sample(ROUTE, now - dt.timedelta(hours=49), status="success")
     assert _evaluate(failures, now, extra=[served]) == []
-    # The read covers every lift that can still make a repeat hold.
-    assert dt.timedelta(
-        hours=inspect.signature(evaluate_unserved_routes).parameters["window_hours"].default,
-    ) >= plan.REQUALIFY_WINDOW
+    # Without it the same failures qualify, so it is the success that counts.
+    (held,) = _evaluate(failures, now)
+    assert held.trial
+
+
+def test_the_longer_read_does_not_loosen_the_full_rules() -> None:
+    # Five failures within 48 hours and a sixth before them: no alert rule
+    # flags that, so a hold on it would be placed with nothing said.
+    now = LIFTED + dt.timedelta(days=30)
+    failures = [now - dt.timedelta(hours=hours) for hours in (55, 44, 33, 22, 11, 1)]
+    assert _evaluate(failures, now, lifted=False) == []
+
+
+def test_a_long_pause_after_the_lift_does_not_end_the_trial() -> None:
+    now = LIFTED + dt.timedelta(hours=31)
+    failures = [now - dt.timedelta(hours=hours) for hours in (26, 7, 4, 1)]
+    (held,) = _evaluate(failures, now)
+    assert held.trial and held.samples == 3 and held.first_failure_at == _iso(failures[1])
+
+
+def test_the_hold_alert_names_the_error_the_hold_rests_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    messages: list[str] = []
+    monkeypatch.setattr(
+        "trusted_router.synthetic.alerts.ops_alert",
+        lambda message, **_kwargs: bool(messages.append(message)),
+    )
+    now = AFTER_LIFT[2] + dt.timedelta(minutes=5)
+    (held,) = _evaluate(AFTER_LIFT[:3], now)
+    older = route_health.RouteHealthFlag(*ROUTE, 9, 9, 1.0, "empty_stream", None)
+    route_health.report_route_holds([older], {ROUTE: held}, {ROUTE: 2}, now=now)
+    assert len(messages) == 1 and "(latest: provider_error, HTTP 502)" in messages[0]
 
 
 def test_a_success_the_sample_limit_may_have_dropped_gives_no_trial() -> None:
