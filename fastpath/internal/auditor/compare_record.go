@@ -170,8 +170,8 @@ type fullRecordV1 struct {
 		payload                  map[string]any
 	}
 	generation *fullRecordGeneration
-	// Nil when the record has none. What is in the two events is held by the
-	// golden vectors alone: their rows are gone in seconds.
+	// Nil when the record has none. What is in the two events' payloads is held
+	// by the golden vectors alone: their rows are gone in seconds.
 	activity, benchmark, keyUsage map[string]any
 }
 
@@ -196,7 +196,9 @@ type readRecord struct {
 // node's, and what a repeated terminal is answered from once the pack is gone
 // (store.WrittenDisposition), so they are held to the pack too. A wrong one
 // keeps nothing from being compared: whether what it misstates reached Python's
-// rows is the next question.
+// rows is the next question. Neither does a wrong member of a version 1 body,
+// but for one the comparison cannot do without: the authorization's id, which
+// says whose rows to read, and the two payloads, which they are held to.
 func readFullRecord(row store.LeaseRecord, found bool, s packSettle) (read readRecord) {
 	diffs := &read.diffs
 	if s.digest == nil {
@@ -225,8 +227,7 @@ func readFullRecord(row store.LeaseRecord, found bool, s packSettle) (read readR
 		return read
 	}
 	if _, versioned := top["v"]; !versioned {
-		wrong := readShortRecord(top, s)
-		diffs.when(wrong != "", wrong)
+		readShortRecord(top, s, diffs)
 		read.short = len(diffs.list) == 0
 		return read
 	}
@@ -235,7 +236,7 @@ func readFullRecord(row store.LeaseRecord, found bool, s packSettle) (read readR
 		return read
 	}
 	var full fullRecordV1
-	r := recordReader{}
+	r := recordReader{diffs}
 	r.object("record", top, recordFields)
 	r.want(top["kind"] == "settle", "record.kind")
 	full.boot = r.mayBeEmpty("record", top, "boot")
@@ -249,17 +250,19 @@ func readFullRecord(row store.LeaseRecord, found bool, s packSettle) (read readR
 	r.want(full.usageType == "Credits" || full.usageType == "BYOK", "record.usage_type")
 	full.finishedAt = r.text("record", top, "finished_at")
 
-	auth, _ := object(top["authorization"])
-	r.object("record.authorization", auth, recordAuthorizationFields)
+	auth := r.objectOrNull("record.authorization", top["authorization"], recordAuthorizationFields)
+	if auth == nil {
+		diffs.add("record.authorization")
+		return read
+	}
 	full.authorization.authorizationID = r.text("record.authorization", auth, "authorization_id")
 	full.authorization.outcome = r.text("record.authorization", auth, "finalization_outcome")
 	full.authorization.cost = r.whole("record.authorization", auth, "finalized_cost_microdollars")
 	full.authorization.gatewayRequestID = r.textOrNull("record.authorization", auth, "gateway_request_id")
 	full.authorization.payload = r.payload("record.authorization", auth)
 
-	if top["generation"] != nil {
-		gen, _ := object(top["generation"])
-		r.object("record.generation", gen, recordGenerationFields)
+	gen := r.objectOrNull("record.generation", top["generation"], recordGenerationFields)
+	if gen != nil {
 		full.generation = &fullRecordGeneration{
 			generationID: r.text("record.generation", gen, "generation_id"),
 			workspaceID:  r.text("record.generation", gen, "workspace_id"),
@@ -268,22 +271,22 @@ func readFullRecord(row store.LeaseRecord, found bool, s packSettle) (read readR
 			payload:      r.payload("record.generation", gen),
 		}
 	}
-	full.activity = r.objectOrNull("record.activity", top["activity"], recordActivityFields)
-	full.benchmark = r.objectOrNull("record.benchmark", top["benchmark"], recordBenchmarkFields)
+	full.activity = r.event("record.activity", top["activity"], recordActivityFields)
+	full.benchmark = r.event("record.benchmark", top["benchmark"], recordBenchmarkFields)
 	full.keyUsage = r.objectOrNull("record.key_usage", top["key_usage"], recordKeyUsageFields)
-	if r.wrong != "" {
-		diffs.add(r.wrong)
+	if full.authorizationID == "" || full.authorization.payload == nil ||
+		top["generation"] != nil && (gen == nil || full.generation.payload == nil) {
 		return read
 	}
 	read.full = &full
 	return read
 }
 
-// readShortRecord says what is wrong with a record that has no version. It is
+// readShortRecord names what is wrong with a record that has no version. It is
 // one of the two that are written on purpose only if each member is what its
 // writer writes there, and what the lease knows of the settle agrees.
-func readShortRecord(top map[string]any, s packSettle) (wrong string) {
-	r := recordReader{}
+func readShortRecord(top map[string]any, s packSettle, diffs *names) {
+	r := recordReader{diffs}
 	switch {
 	case hasExactly(top, shortRecordFields):
 		r.want(top["kind"] == "settle", "record.kind")
@@ -295,52 +298,67 @@ func readShortRecord(top map[string]any, s packSettle) (wrong string) {
 	case hasExactly(top, loadRecordFields):
 		r.text("record", top, "request")
 	default:
-		return "record.v"
+		diffs.add("record.v")
+		return
 	}
-	r.mayBeEmpty("record", top, "boot")
+	// A boot that bootOf cannot read is no boot to it, as an empty one is.
+	boot := r.mayBeEmpty("record", top, "boot")
+	binding, err := base64.StdEncoding.DecodeString(boot)
+	r.want(err == nil && base64.StdEncoding.EncodeToString(binding) == boot, "record.boot")
 	r.want(r.whole("record", top, "charge") == s.charge, "record.charge")
-	return r.wrong
 }
 
-// recordReader reads a record's members and keeps the first that is wrong.
-type recordReader struct{ wrong string }
+// recordReader reads a record's members and names each that is wrong.
+type recordReader struct{ diffs *names }
 
-func (r *recordReader) want(ok bool, name string) {
-	if !ok && r.wrong == "" {
-		r.wrong = name
-	}
-}
+func (r recordReader) want(ok bool, name string) { r.diffs.when(!ok, name) }
 
-func (r *recordReader) object(name string, got map[string]any, fields []string) {
+func (r recordReader) object(name string, got map[string]any, fields []string) {
 	for _, f := range fields {
 		_, has := got[f]
 		r.want(has, name+"."+f)
 	}
-	r.want(len(got) <= len(fields), name+".unlisted")
+	for f := range got {
+		r.want(slices.Contains(fields, f), name+".unlisted")
+	}
 }
 
-func (r *recordReader) objectOrNull(name string, v any, fields []string) map[string]any {
+func (r recordReader) objectOrNull(name string, v any, fields []string) map[string]any {
 	if v == nil {
 		return nil
 	}
-	got, _ := object(v)
+	got, ok := object(v)
+	if !ok {
+		r.want(false, name)
+		return nil
+	}
 	r.object(name, got, fields)
 	return got
 }
 
-func (r *recordReader) text(name string, from map[string]any, field string) string {
+func (r recordReader) event(name string, v any, fields []string) map[string]any {
+	got := r.objectOrNull(name, v, fields)
+	if got != nil {
+		r.whole(name, got, "shard")
+		r.text(name, got, "event_id")
+		r.payload(name, got)
+	}
+	return got
+}
+
+func (r recordReader) text(name string, from map[string]any, field string) string {
 	s := r.mayBeEmpty(name, from, field)
 	r.want(s != "", name+"."+field)
 	return s
 }
 
-func (r *recordReader) mayBeEmpty(name string, from map[string]any, field string) string {
+func (r recordReader) mayBeEmpty(name string, from map[string]any, field string) string {
 	s, ok := from[field].(string)
 	r.want(ok, name+"."+field)
 	return s
 }
 
-func (r *recordReader) textOrNull(name string, from map[string]any, field string) *string {
+func (r recordReader) textOrNull(name string, from map[string]any, field string) *string {
 	if from[field] == nil {
 		return nil
 	}
@@ -349,14 +367,14 @@ func (r *recordReader) textOrNull(name string, from map[string]any, field string
 	return &s
 }
 
-func (r *recordReader) whole(name string, from map[string]any, field string) int64 {
+func (r recordReader) whole(name string, from map[string]any, field string) int64 {
 	literal, ok := from[field].(json.Number)
 	n, err := strconv.ParseInt(string(literal), 10, 64)
 	r.want(ok && err == nil, name+"."+field)
 	return n
 }
 
-func (r *recordReader) payload(name string, from map[string]any) map[string]any {
+func (r recordReader) payload(name string, from map[string]any) map[string]any {
 	s, _ := from["payload"].(string)
 	payload, ok := decodePayload(s)
 	r.want(ok, name+".payload")
@@ -527,6 +545,11 @@ func (c *settleCompare) record() {
 		_, has := auth.payload[f]
 		diffs.when(has, "record.authorization.payload."+f)
 	}
+	// A retry of a request with an idempotency key is refused unless its
+	// fingerprint is the one admitted, which is never an empty one: the
+	// authorize makes every copy, so the rows would agree on one left out.
+	fingerprint, _ := auth.payload["idempotency_fingerprint"].(string)
+	diffs.when(auth.payload["idempotency_key"] != nil && fingerprint == "", "record.authorization.payload.idempotency_fingerprint")
 	// With no generation, what is finalized is as it was admitted.
 	var generationID any
 	model, provider, region := auth.payload["model_id"], auth.payload["provider"], auth.payload["region"]

@@ -134,9 +134,10 @@ type CompareConfig struct {
 // Ownership follows CompareKey via ring.View.Owner, asked before each read and
 // once the last has answered, with no state shared between nodes. A node that
 // takes the key reads the last Lookback again, so around a hand-off a window
-// can be reported twice, and is missed only when no node had the key for longer
-// than that: window_start on each line says which were read. Only Run's
-// goroutine uses the fields below cfg.
+// can be reported twice. One further back than that is missed, if no node had
+// the key while it was ready or the one that had it was still behind: the
+// window_start of the lines that say complete=true says which were read. Only
+// Run's goroutine uses the fields below cfg.
 type Comparer struct {
 	cfg  CompareConfig
 	j    *journal

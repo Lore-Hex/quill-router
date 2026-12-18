@@ -116,7 +116,7 @@ EXPECTED_VECTOR_SHAS = {
     "tags_and_app_categories": "4645a2c9c959357c8634c929b46eb68c31e3ed9adc2cb6f02aecdcf938a7542f",
     "cached_and_reasoning_tokens": "d60ce931033d5e0a0922490464e11229b6ded7bcf3b80cb52c8bd02aebcb9269",  # gitleaks:allow (a test vector's sha256)
     "all_optional_fields_absent": "27dce25b5386bf2867f2eb878a0348fd811dd2d025aba8ab7cc0e1a0d9aaa9a2",
-    "idempotent_request": "3d4b5c2522ccb497607eb26c30952304e10b8e10034ad9067bf6d450ca588638",
+    "idempotent_request": "a9a675bb5f9e02b284ce7107a47a6787a3ea09cf2a6c704a0ffa4f12a56062a9",
     "cached_count_below_nought": "28238106a6c451d112818083f55a3d81576d169233d40f02e7ea0b54886145d2",
 }
 
@@ -1570,7 +1570,8 @@ def test_golden_vectors_match_script_and_literal_digests() -> None:
     assert cached_gen["reasoning_tokens"] == 25
     admitted = json.loads(json.loads(by_name["idempotent_request"]["record"])["authorization"]["payload"])
     assert admitted["idempotency_key"] == "idem-vec-1"
-    assert admitted["idempotency_fingerprint"] == hashlib.sha256(b"idem-vec-1").hexdigest()
+    assert re.fullmatch("[0-9a-f]{64}", admitted["idempotency_fingerprint"])
+    assert admitted["idempotency_fingerprint"] != hashlib.sha256(b"idem-vec-1").hexdigest()
     negative = json.loads(by_name["cached_count_below_nought"]["record"])
     assert json.loads(negative["generation"]["payload"])["cached_input_tokens"] == -2
     assert json.loads(negative["authorization"]["payload"])["finalized_cached_input_tokens"] == 0

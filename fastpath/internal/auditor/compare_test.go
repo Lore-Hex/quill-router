@@ -1016,19 +1016,26 @@ func TestCompareReportsWhatIsWrongWithARecord(t *testing.T) {
 		{"no_version", change(func(r map[string]any) { delete(r, "v") }), pack, []string{"record.v"}},
 		{"version_null", change(func(r map[string]any) { r["v"] = nil }), pack, []string{"record.v"}},
 		{"version_2", change(func(r map[string]any) { r["v"] = 2 }), pack, []string{"record.v"}},
-		{"another_kind", change(func(r map[string]any) { r["kind"], r["authorization_id"] = "refund", secret }), pack,
-			[]string{"record.kind"}},
-		{"a_member_in_another_case", replace(`"charge":`, `"Charge":`), pack, []string{"record.charge"}},
-		{"a_member_more", change(func(r map[string]any) { r[secret] = 1 }), pack, []string{"record.unlisted"}},
-		{"no_activity", change(func(r map[string]any) { delete(r, "activity") }), pack, []string{"record.activity"}},
-		{"no_authorization", change(func(r map[string]any) { r["authorization"] = nil }), pack,
-			[]string{"record.authorization.authorization_id"}},
-		{"no_request_id", change(func(r map[string]any) { delete(part(r, "authorization"), "gateway_request_id") }), pack,
-			[]string{"record.authorization.gateway_request_id"}},
-		{"a_reservation_that_is_no_text", change(func(r map[string]any) { r["reservation_id"] = 1 }), pack,
-			[]string{"record.reservation_id"}},
-		{"charge_not_whole", change(func(r map[string]any) { r["charge"] = json.Number("200.0") }), pack, []string{"record.charge"}},
-		{"charge_null", change(func(r map[string]any) { r["charge"] = nil }), pack, []string{"record.charge"}},
+		{"another_kind", change(func(r map[string]any) { r["kind"] = "refund" }), row, []string{"record.kind"}},
+		{"a_member_in_another_case", replace(`"charge":`, `"Charge":`), row, []string{"record.charge", "record.unlisted"}},
+		{"a_member_more", change(func(r map[string]any) { r[secret] = 1 }), row, []string{"record.unlisted"}},
+		{"no_activity", change(func(r map[string]any) { delete(r, "activity") }), row, []string{"record.activity"}},
+		// Nothing says whose rows to read, or what they should be.
+		{"no_authorization_id", change(func(r map[string]any) { r["authorization_id"] = "" }), pack, []string{"record.authorization_id"}},
+		{"no_authorization", change(func(r map[string]any) { r["authorization"] = nil }), pack, []string{"record.authorization"}},
+		{"an_authorization_that_is_no_object", change(func(r map[string]any) { r["authorization"] = 1 }), pack,
+			[]string{"record.authorization"}},
+		{"no_admission", change(func(r map[string]any) { part(r, "authorization")["payload"] = "" }), pack,
+			[]string{"record.authorization.payload"}},
+		{"a_generation_that_is_no_object", change(func(r map[string]any) { r["generation"] = 1 }), pack,
+			[]string{"record.generation"}},
+		{"no_request_id", change(func(r map[string]any) { delete(part(r, "authorization"), "gateway_request_id") }), row,
+			[]string{"record.authorization.gateway_request_id", "record.authorization.payload.gateway_request_id",
+				"authorization.gateway_request_id"}},
+		{"a_reservation_that_is_no_text", change(func(r map[string]any) { r["reservation_id"] = 1 }), row,
+			[]string{"record.reservation_id", "record.authorization.payload.credit_reservation_id", "authorization.reservation_id"}},
+		{"charge_not_whole", change(func(r map[string]any) { r["charge"] = json.Number("200.0") }), row, []string{"record.charge"}},
+		{"charge_null", change(func(r map[string]any) { r["charge"] = nil }), row, []string{"record.charge"}},
 		{"another_charge", change(func(r map[string]any) { r["charge"] = 201 }), row, []string{"record.charge"}},
 		{"another_cost", change(func(r map[string]any) { part(r, "authorization")["finalized_cost_microdollars"] = 201 }), row,
 			[]string{"record.authorization.finalized_cost_microdollars"}},
@@ -1047,13 +1054,16 @@ func TestCompareReportsWhatIsWrongWithARecord(t *testing.T) {
 		{"another_usage_type", change(func(r map[string]any) { r["usage_type"] = "BYOK" }), row,
 			[]string{"record.charge", "record.generation.payload.usage_type", "record.authorization.payload.finalized_usage_type",
 				"record.key_usage.book_to_byok", "reservation.settled_usage_type"}},
-		{"no_usage_type_of_pythons", change(func(r map[string]any) { r["usage_type"] = "credits" }), pack, []string{"record.usage_type"}},
+		{"no_usage_type_of_pythons", change(func(r map[string]any) { r["usage_type"] = "credits" }), row,
+			[]string{"record.usage_type", "record.generation.payload.usage_type", "record.authorization.payload.finalized_usage_type",
+				"reservation.settled_usage_type"}},
 		{"another_estimate", change(func(r map[string]any) { r["estimate"] = 1 }), row,
 			[]string{"record.authorization.payload.estimated_microdollars", "authorization.estimated_microdollars"}},
 		{"another_boot", change(func(r map[string]any) { r["boot"] = "YW5vdGhlcg==" }), row, []string{"record.boot"}},
 		{"no_boot", change(func(r map[string]any) { r["boot"] = "" }), row, []string{"record.boot"}},
-		{"boot_null", change(func(r map[string]any) { r["boot"] = nil }), pack, []string{"record.boot"}},
-		{"estimate_not_whole", change(func(r map[string]any) { r["estimate"] = "1000" }), pack, []string{"record.estimate"}},
+		{"boot_null", change(func(r map[string]any) { r["boot"] = nil }), row, []string{"record.boot"}},
+		{"estimate_not_whole", change(func(r map[string]any) { r["estimate"] = "1000" }), row,
+			[]string{"record.estimate", "record.authorization.payload.estimated_microdollars", "authorization.estimated_microdollars"}},
 		{"another_time_in_its_payload", change(func(r map[string]any) {
 			inPayload(t, r, "authorization", func(p map[string]any) { p["created_at"] = "2026-10-14T11:59:59Z" })
 		}), row, []string{"record.authorization.payload.created_at"}},
@@ -1062,17 +1072,17 @@ func TestCompareReportsWhatIsWrongWithARecord(t *testing.T) {
 			[]string{"record.key_usage.key_hash"}},
 		{"another_amount_of_usage", change(func(r map[string]any) { part(r, "key_usage")["amount"] = 201 }), row,
 			[]string{"record.key_usage.amount"}},
-		{"a_key_usage_member_more", change(func(r map[string]any) { part(r, "key_usage")[secret] = 1 }), pack,
+		{"a_key_usage_member_more", change(func(r map[string]any) { part(r, "key_usage")[secret] = 1 }), row,
 			[]string{"record.key_usage.unlisted"}},
 		{"activity_null", change(func(r map[string]any) { r["activity"] = nil }), row, []string{"record.activity"}},
 		{"anothers_activity", change(func(r map[string]any) { part(r, "activity")["event_id"] = secret }), row,
 			[]string{"record.activity.event_id"}},
 		{"another_event", change(func(r map[string]any) { part(r, "activity")["event_kind"] = secret }), row,
 			[]string{"record.activity.event_kind"}},
-		{"an_activity_without_a_shard", change(func(r map[string]any) { delete(part(r, "activity"), "shard") }), pack,
+		{"an_activity_without_a_shard", change(func(r map[string]any) { delete(part(r, "activity"), "shard") }), row,
 			[]string{"record.activity.shard"}},
-		{"a_benchmark_that_is_no_object", change(func(r map[string]any) { r["benchmark"] = 1 }), pack,
-			[]string{"record.benchmark.shard"}},
+		{"a_benchmark_that_is_no_object", change(func(r map[string]any) { r["benchmark"] = 1 }), row,
+			[]string{"record.benchmark"}},
 		{"another_authorization_inside", change(func(r map[string]any) { part(r, "authorization")["authorization_id"] = secret }), row,
 			[]string{"record.authorization.authorization_id"}},
 		{"another_generation_id", change(func(r map[string]any) { part(r, "generation")["generation_id"] = secret }), row,
@@ -1146,6 +1156,70 @@ func TestCompareReportsWhatIsWrongWithARecord(t *testing.T) {
 			}
 			f.wantDiffs(t, row, fields...)
 		})
+	}
+}
+
+// A member that is missing, of the wrong kind or not known hides nothing else:
+// what differs in Python's rows, or is not there, is told beside it. Only what
+// says whose rows to read and what is in them cannot be done without.
+func TestCompareReadsOnPastAWrongMember(t *testing.T) {
+	older := loadFullRecordVectors(t)[0].Record
+	needed := []string{"v", "authorization_id", "authorization", "authorization.payload", "generation.payload"}
+	seen := 0
+	for within, fields := range map[string][]string{"": recordFields, "authorization": recordAuthorizationFields,
+		"generation": recordGenerationFields, "activity": recordActivityFields, "benchmark": recordBenchmarkFields,
+		"key_usage": recordKeyUsageFields} {
+		for _, field := range append([]string{secret}, fields...) {
+			for how, value := range map[string]any{"left_out": nil, "of_another_kind": []any{}} {
+				name := strings.TrimPrefix(within+"."+field, ".")
+				// A generation left out is one the settle did not have.
+				if slices.Contains(needed, name) || name == "generation" {
+					if seen++; how == "left_out" && name == "generation" {
+						continue
+					}
+				}
+				t.Run(name+"/"+how, func(t *testing.T) {
+					f := onlySettle(t, older, func(f *compareFixture, rec vectorRecord) {
+						f.store.write("lease-1", edited(t, f.store.body("lease-1"), func(r map[string]any) {
+							if within != "" {
+								r = part(r, within)
+							}
+							if _, has := r[field]; has == (field == secret) {
+								t.Fatalf("the record has %s: %t", name, has)
+							}
+							if r[field] = value; how == "left_out" && field != secret {
+								delete(r, field)
+							}
+						}))
+						gen := f.store.gens[rec.Generation.GenerationID]
+						gen.Payload = edited(t, gen.Payload, func(p map[string]any) { p["synthetic"] = true })
+						f.store.gens[rec.Generation.GenerationID] = gen
+						delete(f.store.res, *rec.ReservationID)
+					})
+					if len(f.alerts) != 1 {
+						t.Fatalf("alerts = %v", f.alerts)
+					}
+					missing, diff, _ := strings.Cut(f.alerts[0].subject, " diff=")
+					named := strings.Split(diff, ",")
+					if wrong := "record." + strings.Replace(name, secret, "unlisted", 1); !slices.Contains(named, wrong) {
+						t.Errorf("%v, want %s", named, wrong)
+					}
+					reads := !slices.Contains(needed, name) && name != "generation"
+					if got := slices.Contains(named, "generation.payload.synthetic"); got != reads {
+						t.Errorf("%v, want Python's generation compared: %t", named, reads)
+					}
+					if got := strings.HasSuffix(missing, " row_missing=reservation"); got != reads {
+						t.Errorf("%q, want the missing reservation told of: %t", missing, reads)
+					}
+					if said := fmt.Sprint(f.lines, f.alerts); strings.Contains(said, secret) {
+						t.Errorf("a value was written: %s", said)
+					}
+				})
+			}
+		}
+	}
+	if seen != 2*(len(needed)+1) {
+		t.Errorf("%d of the members nothing can be done without", seen)
 	}
 }
 
@@ -1719,6 +1793,25 @@ func TestCompareHoldsTheReservationToTheRequest(t *testing.T) {
 			onlySettle(t, keyed, reservation(tc.change)).wantDiffs(t, subject, "reservation."+tc.field)
 		})
 	}
+
+	// The authorize makes every copy of the fingerprint, so one it left out is
+	// left out of them all, and a retry is refused. With no key none is made.
+	for name, none := range map[string]any{"null": nil, "empty": ""} {
+		without := func(f *compareFixture, rec vectorRecord) {
+			column := spanner.NullString{Valid: none != nil}
+			change := func(p map[string]any) { p["idempotency_fingerprint"] = none }
+			f.store.write("lease-1", edited(t, f.store.body("lease-1"),
+				func(r map[string]any) { inPayload(t, r, "authorization", change) }))
+			row := f.store.auths[rec.AuthorizationID]
+			row.IdempotencyFingerprint, row.Payload.StringVal = column, edited(t, row.Payload.StringVal, change)
+			f.store.auths[rec.AuthorizationID] = row
+			reservation(func(r *store.CompareReservationRow) { r.IdempotencyFingerprint = column })(f, rec)
+		}
+		t.Run("no_fingerprint_anywhere/"+name, func(t *testing.T) {
+			onlySettle(t, keyed, without).wantDiffs(t, subject, "record.authorization.payload.idempotency_fingerprint")
+			onlySettle(t, older, without).want(t, one(counted{compared: 1, equal: 1}))
+		})
+	}
 }
 
 // A lease charges nothing for a settle on the customer's own provider key,
@@ -1884,13 +1977,21 @@ func TestCompareTakesNoOtherRecordForAShortOne(t *testing.T) {
 		f.comparer(t, "node-a").round(context.Background())
 		return f
 	}
-	for _, body := range []string{python, strings.Replace(python, `"`+gen+`"`, "null", 1), load} {
+	for _, body := range []string{python, strings.Replace(python, `"`+gen+`"`, "null", 1),
+		strings.Replace(python, "Ym9vdA==", "", 1), load} {
 		run(body).want(t, one(counted{short: 1}))
 	}
 	for _, tc := range []struct{ body, old, new, field string }{
 		{python, `"Ym9vdA=="`, "null", "record.boot"},
+		// None of these is how either writes a boot, and the node reads none
+		// from all but the last.
+		{python, "Ym9vdA==", "Ym9vdA", "record.boot"},
+		{python, "Ym9vdA==", "Ym9vdA=", "record.boot"},
+		{python, "Ym9vdA==", "_-__", "record.boot"},
+		{python, "Ym9vdA==", `Ym9v\ndA==`, "record.boot"},
+		{load, "Ym9vdA==", "Ym9vdA", "record.boot"},
 		{python, `"settle"`, `"refund"`, "record.kind"},
-		{python, `"a-1"`, `""`, "record.authorization_id"},
+		{python, `"a-1"`, `""`, "record.authorization_id,record.generation_id"},
 		{python, `"ws-1"`, `"` + secret + `"`, "record.workspace_id"},
 		{python, gen, secret, "record.generation_id"},
 		{python, `"m"`, "1", "record.model"},
@@ -1906,7 +2007,7 @@ func TestCompareTakesNoOtherRecordForAShortOne(t *testing.T) {
 		if strings.Count(tc.body, tc.old) != 1 {
 			t.Fatalf("%s is in %s %d times", tc.old, tc.body, strings.Count(tc.body, tc.old))
 		}
-		run(strings.Replace(tc.body, tc.old, tc.new, 1)).wantDiffs(t, "lease-1", tc.field)
+		run(strings.Replace(tc.body, tc.old, tc.new, 1)).wantDiffs(t, "lease-1", strings.Split(tc.field, ",")...)
 	}
 }
 

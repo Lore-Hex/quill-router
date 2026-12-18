@@ -44,7 +44,7 @@ from trusted_router.catalog_data import Model, ModelEndpoint, Provider  # noqa: 
 from trusted_router.config import Settings  # noqa: E402
 from trusted_router.detached_jws import TrustedKey, b64encode  # noqa: E402
 from trusted_router.routes.internal import gateway  # noqa: E402
-from trusted_router.schemas import GatewaySettleRequest  # noqa: E402
+from trusted_router.schemas import GatewayAuthorizeRequest, GatewaySettleRequest  # noqa: E402
 from trusted_router.services import (  # noqa: E402
     async_settle_handler,
     fastpath_frontdoor,
@@ -749,12 +749,19 @@ def cases() -> list[dict[str, Any]]:
     )
     result.append(minimal_case)
 
+    # The fingerprint is of what was asked for, not of the key.
+    request, _ = gateway._gateway_authorize_body(GatewayAuthorizeRequest(
+        model=MODEL_ID, estimated_input_tokens=30, max_output_tokens=10,
+        api_key_hash="key-vec-1",
+    ))
     idempotent_case, _ = _older_case(
         "idempotent_request",
         _authorization(
             "gwa-vec-idempotent",
             idempotency_key="idem-vec-1",
-            idempotency_fingerprint=hashlib.sha256(b"idem-vec-1").hexdigest(),
+            idempotency_fingerprint=gateway._gateway_authorize_fingerprint(
+                workspace_id="ws-vec-1", key_hash="key-vec-1", body=request, idempotency_key="idem-vec-1",
+            ),
         ),
         {
             "actual_input_tokens": 30,
