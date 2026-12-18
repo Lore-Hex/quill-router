@@ -1370,13 +1370,9 @@ def test_models_providers_credits_and_zdr(client: TestClient, user_headers: dict
 
 @pytest.mark.provider_health
 def test_each_keyed_provider_serves_a_probe_model(client: TestClient) -> None:
-    """Live provider state: one model from each TR-keyed provider that actually
-    appears in the ingest snapshot, and the provider-native models the catalog
-    lists. Vertex is intentionally absent: TR doesn't have GCP quota for
-    Anthropic-on-Vertex / Gemini-on-Vertex yet. provider-catalog-health.yml
-    reports it hourly, and the price refresh does not wait on it."""
+    """Check representative keyed models in the actual public API response."""
     model_ids = {model["id"] for model in client.get("/v1/models").json()["data"]}
-    assert {
+    probes = {
         "anthropic/claude-opus-4.7",
         "openai/gpt-5.4-nano",
         "google/gemini-2.5-flash",
@@ -1386,9 +1382,10 @@ def test_each_keyed_provider_serves_a_probe_model(client: TestClient) -> None:
         "mistralai/mistral-small-2603",
         "z-ai/glm-4.6",
         "z-ai/glm-5.2",
-        "thinkingmachines/inkling",
+        "thinkingmachines/inkling-small",
         "google/gemini-3.1-flash-image-preview",
-    }.issubset(model_ids)
+    }
+    assert not probes - model_ids, f"Missing public models: {sorted(probes - model_ids)}"
 
 
 def test_byok_provider_config_never_stores_or_returns_raw_key(

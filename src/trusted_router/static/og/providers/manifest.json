@@ -73,10 +73,10 @@
   },
   "atlas-cloud": {
     "card_version": 2,
-    "model_count": 33,
+    "model_count": 34,
     "name": "Atlas Cloud",
     "privacy": "Policy documented",
-    "route_count": 33,
+    "route_count": 34,
     "route_mode": "Prepaid",
     "slug": "atlas-cloud"
   },
@@ -154,10 +154,10 @@
   },
   "cloudflare-workers-ai": {
     "card_version": 2,
-    "model_count": 21,
+    "model_count": 22,
     "name": "Cloudflare Workers AI",
     "privacy": "Zero retention",
-    "route_count": 21,
+    "route_count": 22,
     "route_mode": "Prepaid",
     "slug": "cloudflare-workers-ai"
   },
@@ -460,10 +460,10 @@
   },
   "io-net": {
     "card_version": 2,
-    "model_count": 44,
+    "model_count": 45,
     "name": "IO Intelligence",
     "privacy": "Policy documented",
-    "route_count": 44,
+    "route_count": 45,
     "route_mode": "Prepaid",
     "slug": "io-net"
   },
@@ -649,10 +649,10 @@
   },
   "nebius": {
     "card_version": 2,
-    "model_count": 25,
+    "model_count": 24,
     "name": "Nebius Token Factory",
     "privacy": "Zero retention",
-    "route_count": 48,
+    "route_count": 46,
     "route_mode": "Prepaid + BYOK",
     "slug": "nebius"
   },
@@ -712,21 +712,12 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 12,
+    "model_count": 9,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 12,
+    "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
-  },
-  "onton": {
-    "card_version": 2,
-    "model_count": 1,
-    "name": "Onton",
-    "privacy": "Policy documented",
-    "route_count": 1,
-    "route_mode": "Prepaid",
-    "slug": "onton"
   },
   "openai": {
     "card_version": 2,
@@ -943,6 +934,15 @@
     "route_count": 106,
     "route_mode": "Prepaid + BYOK",
     "slug": "siliconflow"
+  },
+  "stealth": {
+    "card_version": 2,
+    "model_count": 1,
+    "name": "Stealth",
+    "privacy": "Policy documented",
+    "route_count": 1,
+    "route_mode": "Prepaid",
+    "slug": "stealth"
   },
   "stepfun": {
     "card_version": 2,

@@ -1740,7 +1740,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "docs/opencode": PublicPage(
         template="public/opencode.html",
         title="OpenCode with TrustedRouter: API key, models and config",
-        description="Set up OpenCode with TrustedRouter: API keys, seven built-in aliases, model limits, V2 and 1.x configs, and switching from OpenRouter.",
+        description="Set up OpenCode with TrustedRouter: API keys, full-catalog model discovery, seven built-in aliases, V2 and 1.x configs, and OpenRouter switching.",
         faq_items=(
             ("How do I connect a TrustedRouter API key in OpenCode?",
              "Create a key at Console → API Keys, run /connect, choose TrustedRouter, "
@@ -1749,6 +1749,11 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ("Why is the OpenCode selector trustedrouter/trustedrouter/zdr?",
              "The first trustedrouter is the OpenCode provider ID. Everything after "
              "the first slash is the TrustedRouter model ID, trustedrouter/zdr."),
+            ("How do I see every TrustedRouter model in OpenCode?",
+             "On OpenCode 2.6 or later, add a discovery block with format openrouter "
+             "and path /v1/models to the trustedrouter provider in opencode.jsonc, "
+             "then restart OpenCode. The model list then shows every text-output model. "
+             "Earlier versions need each model added to the models map."),
         ),
     ),
     "docs/opencode-deepseek": PublicPage(
@@ -7971,6 +7976,9 @@ def _model_detail_view(
         "cached_prompt_price": (
             "Not applicable" if speech or transcription or model.id == FETCH_MODEL_ID else "selected route" if is_meta else _cached_prompt_price_range(endpoints)
         ),
+        "cached_prompt_microdollars": (
+            [] if speech or transcription or model.id == FETCH_MODEL_ID or is_meta else _cached_prompt_prices(endpoints)
+        ),
         "completion_price": "Included" if transcription or (speech and not speech.token_billed) or model.id == FETCH_MODEL_ID else _price(
             model.completion_price_microdollars_per_million_tokens,
             include_zero=(model.provider, model.id) in INPUT_ONLY_PROVIDER_MODELS,
@@ -8834,6 +8842,25 @@ def _compare_dollars(microdollars: int) -> str:
     return f"${value.normalize():f}"
 
 
+def _compare_cents(microdollars: int) -> str:
+    """A per-1M price rounded to cents. A price under one cent reads "under $0.01", never $0.00."""
+    if microdollars <= 0:
+        return "$0"
+    value = Decimal(microdollars) / Decimal(MICRODOLLARS_PER_DOLLAR)
+    if value < Decimal("0.01"):
+        return "under $0.01"
+    return f"${value.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)}"
+
+
+def _compare_cached_price(view: Mapping[str, object]) -> str:
+    """Cached input for the compare table: the route range in cents. Exact rates stay on the model page."""
+    prices = cast(list[int], view.get("cached_prompt_microdollars") or [])
+    if not prices:
+        return str(view.get("cached_prompt_price") or "")
+    short_low, short_high = _compare_cents(min(prices)), _compare_cents(max(prices))
+    return short_low if short_low == short_high else f"{short_low} to {short_high}"
+
+
 def _compare_tokens(count: int) -> str:
     if count >= 1_000:
         thousands = round(count / 1_000)
@@ -8966,7 +8993,7 @@ def _comparison_board(
     if both_routed:
         add(
             "rates",
-            "Input / output, 1M",
+            "Input / output per 1M tokens",
             tuple(
                 cell(
                     f"{_compare_dollars(cast(ModelEndpoint, route).prompt_price_microdollars_per_million_tokens)}"
@@ -8975,15 +9002,15 @@ def _comparison_board(
                 for route in routes
             ),
         )
-    cached = tuple(str(view.get("cached_prompt_price") or "") for view in views)
+    cached = tuple(_compare_cached_price(view) for view in views)
     if any(cached):
-        add("cached", "Cached input", tuple(cell(value) if value else cell("Unlisted", muted=True) for value in cached))
+        add("cached", "Cached input per 1M tokens", tuple(cell(value) if value else cell("Unlisted", muted=True) for value in cached))
     contexts = tuple(model.context_length or None for model in models)
     add(
         "context",
         "Context window",
         tuple(
-            cell(_compare_tokens(length), f"{length:,} tokens") if length else cell("Unlisted", muted=True)
+            cell(_compare_tokens(length)) if length else cell("Unlisted", muted=True)
             for length in contexts
         ),
         contexts,
@@ -9028,11 +9055,11 @@ def _comparison_board(
     privacy_cells = []
     for summary in (comparison["left_privacy"], comparison["right_privacy"]):
         if str(summary).startswith("has Verified"):
-            privacy_cells.append(cell("", "E2EE and zero retention route", badge="Verified"))
+            privacy_cells.append(cell("", "Encrypted end to end, zero data retention", badge="Confidential"))
         elif summary == "has provider TEE claim":
             privacy_cells.append(cell("Provider TEE claim"))
         elif summary == "has ZDR route":
-            privacy_cells.append(cell("Zero retention route"))
+            privacy_cells.append(cell("", "Zero data retention route", badge="ZDR"))
         else:
             privacy_cells.append(cell("Varies by provider", muted=True))
     add("privacy", "Privacy", tuple(privacy_cells))

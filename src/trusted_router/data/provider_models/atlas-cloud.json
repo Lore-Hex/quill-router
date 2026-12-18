@@ -5751,11 +5751,9 @@
       "output_token_price_per_m": 20000000,
       "cached_input_token_price_per_m": 200000,
       "pricing_source": "https://api.atlascloud.ai/v1/models",
-      "unserved_prior_routable": true,
-      "routable": false,
-      "routable_reason": "provider-route-unserved",
-      "unserved_held_at": "2026-12-16T20:12:01Z",
-      "unserved_hold_count": 1
+      "routable": true,
+      "unserved_hold_count": 1,
+      "unserved_lifted_at": "2026-12-17T21:04:11Z"
     },
     {
       "display_name": "GPT 5.6 Sol Z",
@@ -7252,6 +7250,6 @@
       ]
     }
   ],
-  "generated_at": "2026-12-17T17:45:18Z",
+  "generated_at": "2026-12-17T21:46:46Z",
   "model_count": 217
 }

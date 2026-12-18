@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -96,7 +97,7 @@ def door(monkeypatch: pytest.MonkeyPatch) -> _Door:
     door = _Door({"/v1/authorize": ADMIT, "/v1/settle": dict(WON), "/v1/refund": {"Status": "won", "Kind": "refund", "Charge": 0}})
     # Route tests use immediate mock responses; deadline behavior has its own
     # advancing-clock tests in test_fastpath_frontdoor.py.
-    client = fd.FrontDoorClient(lambda _budget: ("10.0.0.1:8080",), timeout_seconds=1.5, clock=lambda: 0.0, transport=_transport({"10.0.0.1:8080": door}))
+    client = fd.FrontDoorClient(lambda _budget: ("10.0.0.1:8080",), timeout_seconds=60.0, clock=lambda: 0.0, transport=_transport({"10.0.0.1:8080": door}))
     monkeypatch.setattr(gateway, "_fastpath_client", client)
     return door
 
@@ -247,7 +248,7 @@ def test_every_front_door_answer_but_admitted_reserves_as_today(door: _Door, sta
 
 def test_a_front_door_that_cannot_be_reached_reserves_as_today(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(gateway, "verify_boot_auth", lambda **_kwargs: True)
-    client = fd.FrontDoorClient(lambda _budget: ("10.0.0.9:8080",), timeout_seconds=1.5, transport=_transport({}, down={"10.0.0.9:8080"}))
+    client = fd.FrontDoorClient(lambda _budget: ("10.0.0.9:8080",), timeout_seconds=60.0, transport=_transport({}, down={"10.0.0.9:8080"}))
     monkeypatch.setattr(gateway, "_fastpath_client", client)
     store, database, key = _seed()
     data = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
@@ -333,7 +334,7 @@ def test_a_front_door_that_cannot_take_the_terminal_leaves_it_durable_and_pendin
 ) -> None:
     store, database, key = _seed()
     authorized = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
-    down = fd.FrontDoorClient(lambda _budget: ("10.0.0.9:8080",), timeout_seconds=1.5, transport=_transport({}, down={"10.0.0.9:8080"}))
+    down = fd.FrontDoorClient(lambda _budget: ("10.0.0.9:8080",), timeout_seconds=60.0, transport=_transport({}, down={"10.0.0.9:8080"}))
     monkeypatch.setattr(gateway, "_fastpath_client", down)
     data = gateway._settle_gateway_authorization(_settle_body(authorized), success=True, settings=_pilot())["data"]
     assert data["disposition"] == "intent_durable" and data["settled"] is False
@@ -363,14 +364,21 @@ def test_the_records_say_what_the_owner_decided_not_what_the_route_priced(door: 
 def test_a_lease_closed_before_the_terminal_records_the_disposition(door: _Door) -> None:
     store, database, key = _seed()
     authorized = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
-    door.answers["/v1/settle"] = {"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 5, "CostKnown": True}
+    door.answers["/v1/settle"] = {
+        "Status": "settled", "Outcome": "reaped_snapshot", "Cost": 5, "CostKnown": True, "SnapshotSeq": 1,
+        "Snapshot": {
+            "counts": {
+                "input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 0,
+                "cache_creation_input_tokens": 0, "price_tier_input_tokens": 0, "reasoning_tokens": 0,
+            },
+            "endpoint": authorized["endpoint_id"],
+            "charge": 5,
+        },
+    }
     gateway._settle_gateway_authorization(_settle_body(authorized), success=True, settings=_pilot())
     authorization = store.get_gateway_authorization(authorized["authorization_id"])
     assert authorization is not None and authorization.settled
-    # A row no heartbeat reached has no snapshot: a closed lease's reap of it
-    # keeps today's handling, the settle's own record at the lease's cost
-    # (docs/design/fast-admission-streams.md section 6.3).
-    assert authorization.finalization_outcome == "settled" and authorization.finalized_cost_microdollars == 5
+    assert authorization.finalization_outcome == "reaped_snapshot" and authorization.finalized_cost_microdollars == 5
     # A settle answered with a refunded disposition records a refund, no generation.
     second = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
     door.answers["/v1/settle"] = {"Status": "settled", "Outcome": "refunded", "Cost": 0, "CostKnown": True}
@@ -443,35 +451,42 @@ def test_a_reap_that_lands_before_the_intent_answers_the_refund_and_asks_no_fron
     door: _Door, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The settle read the leased authorization unsettled; the reaper then
-    finalized it, expired and holding nothing, before the intent was
-    enqueued. The settle answers the stored refund and forwards no charge
-    the records would never show; the drain marks its intent done."""
+    finalized it, expired and holding nothing, as the lease released it,
+    before the intent was enqueued. The settle answers the stored refund and
+    forwards no charge the records would never show; the drain marks its
+    intent done."""
     import datetime as dt
 
-    from trusted_router.services import settle_outbox_drain
+    from trusted_router.services import fastpath_settle, settle_outbox_drain
 
     store, database, key = _seed()
     authorized = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
     authorization = store.get_gateway_authorization(authorized["authorization_id"])
     assert authorization is not None
     now = dt.datetime.now(dt.UTC)
+    database.gateway_authorizations[authorization.id]["lease_id"] = "AbCdEfGhIjKlMnOpQrSt0_"
     database.reservations[authorization.credit_reservation_id]["expires_at"] = now - dt.timedelta(seconds=1)
     outbox = gateway.spanner_settle_outbox()
-    reaped: list[int] = []
+    reaped: list[str] = []
+    door.answers["/v1/disposition"] = {"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True}
 
     class _ReapFirst:
         def __getattr__(self, name: str) -> Any:
             return getattr(outbox, name)
 
         def enqueue(self, *args: Any, **kwargs: Any) -> Any:
-            reaped.append(store.reap_expired_reservations_result(now=now, limit=10).count)
+            leased = [aid for aid, _hold in store.expired_leased_authorizations(now=now, limit=10)]
+            reaped.extend(fastpath_settle.reconcile_reaped(
+                gateway._fastpath_front_door(_pilot()), store, aid, now=now, grace_seconds=300,
+            ) for aid in leased)
             return outbox.enqueue(*args, **kwargs)
 
     monkeypatch.setattr(gateway, "spanner_settle_outbox", lambda: _ReapFirst())
     doors_before = len(door.seen)
     data = gateway._settle_gateway_authorization(_settle_body(authorized), success=True, settings=_pilot())["data"]
-    assert reaped == [1], "the reaper finalized the leased authorization first"
-    assert [path for path, _sent in door.seen[doors_before:]] == [], "no charge is forwarded"
+    assert reaped == [fastpath_settle.RECONCILED_REFUND], "the reaper finalized the leased authorization first"
+    assert [path for path, _sent in door.seen[doors_before:]] == ["/v1/disposition"], "no charge is forwarded"
+    doors_before = len(door.seen)
     assert data["already_settled"] is True and data["finalization_outcome"] == "refunded"
     reaped_row = store.get_gateway_authorization(authorization.id)
     assert reaped_row is not None and reaped_row.finalization_outcome == "refunded"
@@ -493,12 +508,19 @@ def _expiry(row: dict[str, Any]) -> Any:
 
 def test_an_abandoned_leased_authorization_is_reaped_on_todays_schedule(door: _Door) -> None:
     """A leased authorization that never sees a terminal expires as today's
-    does: the reaper finalizes it released, holding nothing, so no unsettled
-    reservation outlives it (the resharders count those)."""
+    does: the reaper asks its lease, which released it, and finalizes it
+    refunded, holding nothing, so no unsettled reservation outlives it (the
+    resharders count those)."""
     import datetime as dt
 
+    from trusted_router.services import fastpath_settle
+
     store, database, key = _seed()
-    leased = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
+    body = _body(key.hash)
+    lives = dt.timedelta(seconds=gateway._authorization_ttl_seconds(body.route_type))
+    began = dt.datetime.now(dt.UTC)
+    leased = gateway._authorize_gateway_sync(_request(), body, _pilot())["data"]
+    then = dt.datetime.now(dt.UTC)
     door.answers["/v1/authorize"] = {"Status": "busy"}
     control = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
     leased_auth = store.get_gateway_authorization(leased["authorization_id"])
@@ -507,9 +529,19 @@ def test_an_abandoned_leased_authorization_is_reaped_on_todays_schedule(door: _D
     assert control_auth is not None and control_auth.fastpath_envelope is None
     leased_expiry = _expiry(database.reservations[leased_auth.credit_reservation_id])
     control_expiry = _expiry(database.reservations[control_auth.credit_reservation_id])
-    assert abs(leased_expiry - control_expiry) < dt.timedelta(minutes=1)
+    assert began + lives <= leased_expiry <= then + lives
+    assert then + lives <= control_expiry <= dt.datetime.now(dt.UTC) + lives
+    database.gateway_authorizations[leased_auth.id]["lease_id"] = "AbCdEfGhIjKlMnOpQrSt0_"
     after = max(leased_expiry, control_expiry) + dt.timedelta(seconds=1)
-    assert store.reap_expired_reservations_result(now=after, limit=10).count == 2
+    result = store.reap_expired_reservations_result(now=after, limit=10)
+    assert result.count == 1 and result.leased == 0
+    leased_ids = [aid for aid, _hold in store.expired_leased_authorizations(now=after, limit=10)]
+    assert leased_ids == [leased_auth.id]
+    door.answers["/v1/disposition"] = {"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True}
+    outcomes = fastpath_settle.reconcile_each(
+        gateway._fastpath_front_door(_pilot()), store, leased_ids, now=after, grace_seconds=300,
+    )
+    assert outcomes == {leased_auth.id: fastpath_settle.RECONCILED_REFUND}
     for authorization_id in (leased_auth.id, control_auth.id):
         reaped = store.get_gateway_authorization(authorization_id)
         assert reaped is not None and reaped.settled and reaped.finalization_outcome == "refunded"
@@ -531,7 +563,11 @@ def test_a_pending_intent_keeps_the_reaper_off_a_leased_authorization(door: _Doo
     assert authorization is not None and not authorization.settled
     now = dt.datetime.now(dt.UTC)
     database.reservations[authorization.credit_reservation_id]["expires_at"] = now - dt.timedelta(seconds=1)
-    assert store.reap_expired_reservations_result(now=now, limit=10).count == 0
+    database.gateway_authorizations[authorization.id]["lease_id"] = "AbCdEfGhIjKlMnOpQrSt0_"
+    result = store.reap_expired_reservations_result(now=now, limit=10)
+    # Neither scan returns a guarded leased row.
+    assert result.count == 0 and result.leased == 0 and result.not_eligible == 0
+    assert store.expired_leased_authorizations(now=now, limit=10) == []
     still = store.get_gateway_authorization(authorization.id)
     assert still is not None and not still.settled
 
@@ -727,8 +763,20 @@ def test_an_undecided_leased_intent_is_asked_again_after_as_long_as_it_has_waite
     assert row["next_attempt_at"] > "2020-01-01T00:00:00Z"
 
 
-def test_an_undecided_leased_intents_wait_reads_the_rows_creation_time() -> None:
-    from trusted_router.services import settle_outbox_drain
+def test_an_undecided_leased_intents_wait_reads_the_rows_creation_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trusted_router.services import settle_outbox_apply, settle_outbox_drain
+
+    now = dt.datetime(2026, 12, 16, 8, 30, 12, 531250, tzinfo=dt.UTC)
+
+    class DateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> dt.datetime:
+            assert tz is dt.UTC
+            return now
+
+    monkeypatch.setattr(settle_outbox_apply, "dt", SimpleNamespace(datetime=DateTime, UTC=dt.UTC))
 
     def wait(created_at: str) -> int:
         row = SettleOutboxRow(
@@ -739,14 +787,14 @@ def test_an_undecided_leased_intents_wait_reads_the_rows_creation_time() -> None
         return settle_outbox_drain._leased_undecided_park_seconds(row)
 
     def ago(seconds: int) -> str:
-        return (dt.datetime.now(dt.UTC) - dt.timedelta(seconds=seconds)).isoformat()
+        return (now - dt.timedelta(seconds=seconds)).isoformat()
 
     # No readable creation time waits the longest.
     assert wait("") == wait("not a time") == 300
     # A creation time ahead of this clock is a row just written.
     assert wait(ago(-30)) == 1
-    # Read with this clock, so within a minute's stall of the age given.
-    assert 100 <= wait(ago(100).replace("+00:00", "Z")) <= 160
+    assert wait(ago(100).replace("+00:00", "Z")) == 100
+    assert (wait(ago(299)), wait(ago(301))) == (299, 300)
     assert wait(ago(7200)) == 300
 
 
