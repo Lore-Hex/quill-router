@@ -84,17 +84,11 @@ class _Store:
 
 def _evaluate(
     failures: list[dt.datetime], now: dt.datetime, *, lifted: bool = True,
-    extra: list[ProviderBenchmarkSample] | None = None, sibling: bool = True,
-    sibling_served_early: bool = True, **kwargs: Any,
+    extra: list[ProviderBenchmarkSample] | None = None, sibling: bool = True, **kwargs: Any,
 ) -> list[UnservedRoute]:
     samples = [_sample(ROUTE, when, **kwargs) for when in failures] + (extra or [])
     if sibling:
         samples.append(_sample(SIBLING, now - dt.timedelta(minutes=5), status="success"))
-        if failures and sibling_served_early:
-            # The provider served another model all along, not only just now.
-            samples += [
-                _sample(SIBLING, when + dt.timedelta(minutes=1), status="success") for when in failures
-            ]
     return evaluate_unserved_routes(
         _Store(samples), routes=[ROUTE, SIBLING], now=now,  # type: ignore[arg-type]
         lifted={ROUTE: LIFTED} if lifted else {},
@@ -107,10 +101,9 @@ def test_the_chutes_route_is_held_again_on_its_third_failure_after_the_lift() ->
     assert (held.provider, held.model) == ROUTE
     assert held.trial and held.trial_lifted_at == _iso(LIFTED) and held.samples == TRIAL_MIN_SAMPLES and held.kind == "unavailable"
     assert held.first_failure_at == _iso(AFTER_LIFT[0])
-    assert held.qualified_at == held.last_failure_at == _iso(AFTER_LIFT[2])
-    # A later failure keeps the episode and the moment it qualified.
+    # A later failure keeps the episode.
     (later,) = _evaluate([*BEFORE_HOLD, *AFTER_LIFT], AFTER_LIFT[3] + dt.timedelta(hours=1))
-    assert later.qualified_at == held.qualified_at and later.first_failure_at == held.first_failure_at
+    assert later.first_failure_at == held.first_failure_at
 
 
 def test_a_route_that_was_never_held_still_needs_the_full_streak() -> None:
@@ -189,110 +182,6 @@ def test_a_mixed_trials_kind_does_not_change_as_it_ages() -> None:
         assert held.trial and held.samples == 7 and held.kind == "unavailable"
 
 
-def test_a_trial_is_not_overdue_before_a_sibling_proved_it() -> None:
-    failures = [LIFTED + dt.timedelta(hours=hours) for hours in (2, 4, 6, 8, 12, 16)]
-    served = LIFTED + dt.timedelta(hours=16.25)
-    for hours in (16.5, 22):
-        now = LIFTED + dt.timedelta(hours=hours)
-        # _evaluate adds a fresh sibling success; the first one still dates it.
-        (held,) = _evaluate(
-            failures, now, extra=[_sample(SIBLING, served, status="success")], sibling_served_early=False,
-        )
-        assert held.trial and held.qualified_at == _iso(served)
-        assert route_health.route_hold_overdue_stage(held, now) == 0
-
-
-def test_an_expired_sibling_success_does_not_date_the_trial() -> None:
-    # The proof at hour 2 had expired when the third failure came at hour 10.
-    failures = [LIFTED + dt.timedelta(hours=hours) for hours in (1, 5, 10, 16)]
-    siblings = [
-        _sample(SIBLING, LIFTED + dt.timedelta(hours=hours), status="success") for hours in (2, 19)
-    ]
-    now = LIFTED + dt.timedelta(hours=19.2)
-    (held,) = _evaluate(failures, now, extra=siblings, sibling_served_early=False)
-    assert held.qualified_at == _iso(LIFTED + dt.timedelta(hours=19))
-    assert route_health.route_hold_overdue_stage(held, now) == 0
-
-
-def test_a_first_hold_is_not_overdue_before_a_sibling_proved_it() -> None:
-    now = LIFTED + dt.timedelta(days=30)
-    failures = [now - dt.timedelta(hours=hours) for hours in (19, 17, 15, 13, 11, 9)]
-    (held,) = _evaluate(failures, now, lifted=False, sibling_served_early=False)
-    assert not held.trial and held.qualified_at == _iso(now - dt.timedelta(minutes=5))
-    assert route_health.route_hold_overdue_stage(held, now) == 0
-    # Proved all along, it has been due since the sixth failure.
-    (held,) = _evaluate(
-        failures, now, lifted=False,
-        extra=[_sample(SIBLING, now - dt.timedelta(hours=hours), status="success") for hours in (6, 3)],
-    )
-    assert held.qualified_at == _iso(failures[5])
-    assert route_health.route_hold_overdue_stage(held, now) == 1
-
-
-def test_a_lapse_in_the_proof_neither_restarts_nor_repeats_the_overdue_alert() -> None:
-    from trusted_router.synthetic.alerts import alerts_once
-
-    failures = [LIFTED + dt.timedelta(hours=hours) for hours in (1, 3, 6, 19, 23, 27)]
-    serving = [
-        _sample(SIBLING, LIFTED + dt.timedelta(hours=hours), status="success") for hours in range(1, 32)
-    ]
-    flag = route_health.RouteHealthFlag(*ROUTE, 6, 6, 1.0, "provider_error", None, kind="availability")
-    seen: set[tuple[str, ...]] = set()
-    sent: list[tuple[int, str]] = []
-
-    def claim(key: list[str]) -> bool:
-        if tuple(key) in seen:
-            return False
-        seen.add(tuple(key))
-        sent.append((hour, key[0]))
-        return True
-
-    for hour in (7, 15, 16, 20, 23, 28, 29):
-        now = LIFTED + dt.timedelta(hours=hour)
-        past = [when for when in failures if when <= now]
-        extra = [sample for sample in serving if sample.created_at <= _iso(now)]
-        (held,) = _evaluate(past, now, extra=extra)
-        with alerts_once(claim):
-            route_health.report_route_holds([flag], {ROUTE: held}, {ROUTE: 2}, now=now)
-    # Due since hour 6, through the lapse at hour 18: one alert per 8 hours.
-    assert sent == [(7, "route-hold-repeat"), (15, "route-hold-not-applied"), (23, "route-hold-not-applied")]
-
-
-def test_dropped_sibling_samples_do_not_move_the_overdue_clock() -> None:
-    # The read keeps 48 samples per route, so a sibling probed every 40
-    # minutes loses its first successes while the outage goes on.
-    failures = [LIFTED + dt.timedelta(hours=hours) for hours in range(1, 43)]
-    served = [LIFTED + dt.timedelta(minutes=40 * i) for i in range(1, 64)]
-    qualified = set()
-    for hours in (8, 20, 34, 38, 42):
-        now = LIFTED + dt.timedelta(hours=hours, minutes=1)
-        kept = [when for when in served if when <= now][-47:]
-        (held,) = _evaluate(
-            [when for when in failures if when <= now], now,
-            extra=[_sample(SIBLING, when, status="success") for when in kept], sibling_served_early=False,
-        )
-        qualified.add(held.qualified_at)
-    assert qualified == {_iso(failures[3])}
-
-
-def test_the_sample_cap_matters_only_when_it_cuts_into_the_outage() -> None:
-    # 47 or 48 sibling samples, nearly all from before the outage: either way
-    # the read covers all of it, and the proof came at hour 16.
-    start = LIFTED + dt.timedelta(hours=40)
-    failures = [start + dt.timedelta(hours=hours) for hours in range(0, 17)]
-    proof = start + dt.timedelta(hours=16)
-    now = proof + dt.timedelta(minutes=1)
-    for before in (45, 46, 47):
-        rows = [_sample(SIBLING, start - dt.timedelta(minutes=30 * i), status="success")
-                for i in range(1, before + 1)]
-        rows.append(_sample(SIBLING, proof, status="success"))
-        samples = [_sample(ROUTE, when) for when in failures] + rows
-        (held,) = evaluate_unserved_routes(
-            _Store(samples), routes=[ROUTE, SIBLING], now=now, lifted={},  # type: ignore[arg-type]
-        )
-        assert held.qualified_at == _iso(proof)
-
-
 def test_a_hold_no_alert_rule_flags_is_still_announced() -> None:
     def held(trial: bool) -> dict[tuple[str, str], UnservedRoute]:
         return {ROUTE: UnservedRoute(
@@ -353,26 +242,37 @@ def test_failures_running_on_from_before_the_lift_are_judged_by_the_full_rules()
     (later,) = _evaluate([*before, *after], after[2] + dt.timedelta(minutes=5))
     assert not full.trial and not later.trial
     assert full.first_failure_at == later.first_failure_at == _iso(before[0])
-    assert full.qualified_at == later.qualified_at
 
 
-def test_the_overdue_clock_holds_still_while_the_lift_ages() -> None:
-    failures = [LIFTED + dt.timedelta(hours=40 + 1.4 * i) for i in range(6)]
-    (young,) = _evaluate(failures, LIFTED + dt.timedelta(hours=47.5))
-    (old,) = _evaluate(failures, LIFTED + dt.timedelta(hours=48.5))
-    assert young.qualified_at == old.qualified_at == _iso(failures[3])
-
-
-def test_reaching_the_full_rule_keeps_the_trials_episode_and_overdue_clock() -> None:
+def test_the_overdue_alert_waits_for_the_full_rule_and_keeps_its_clock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: list[list[str]] = []
+    monkeypatch.setattr(
+        "trusted_router.synthetic.alerts.ops_alert",
+        lambda _message, *, fingerprint, **_kwargs: bool(sent.append(fingerprint)),
+    )
     start = LIFTED + dt.timedelta(hours=1)
     failures = [start + dt.timedelta(hours=2 * i) for i in range(6)]
     (early,) = _evaluate(failures[:3], failures[2] + dt.timedelta(minutes=5))
     (late,) = _evaluate(failures, failures[5] + dt.timedelta(minutes=5))
     assert early.trial_lifted_at and not late.trial_lifted_at and late.trial
-    assert late.samples == UNSERVED_MIN_SAMPLES
-    assert (late.first_failure_at, late.qualified_at) == (early.first_failure_at, early.qualified_at)
-    overdue = failures[2] + route_health.ROUTE_HOLD_APPLY_DEADLINE + dt.timedelta(hours=1)
-    assert route_health.route_hold_overdue_stage(late, overdue) == 1
+    assert early.first_failure_at == late.first_failure_at == _iso(start)
+    assert early.qualified_at == "" and late.qualified_at == _iso(failures[5])
+
+    def kinds(held: UnservedRoute, hours: int, kind: str) -> list[str]:
+        sent.clear()
+        flag = route_health.RouteHealthFlag(*ROUTE, 6, 6, 1.0, "provider_error", None, kind=kind)
+        route_health.report_route_holds(
+            [flag], {ROUTE: held}, {ROUTE: 2}, now=failures[5] + dt.timedelta(hours=hours),
+        )
+        return [fingerprint[0] for fingerprint in sent]
+
+    assert kinds(early, 11, "availability") == ["route-hold-repeat"]
+    assert kinds(late, 7, "availability") == ["route-hold-repeat"]
+    assert kinds(late, 9, "availability") == ["route-hold-repeat", "route-hold-not-applied"]
+    # No alert rule dated this hold, so it is announced and never overdue.
+    assert kinds(late, 9, "hold") == ["route-hold-repeat"]
 
 
 def test_refusals_since_the_lift_are_a_model_not_served_trial() -> None:

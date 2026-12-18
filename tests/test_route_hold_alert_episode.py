@@ -20,7 +20,6 @@ Now the claim carries the hold episode, so:
 from __future__ import annotations
 
 import datetime as dt
-import functools
 import json
 from collections.abc import Iterator
 from pathlib import Path
@@ -218,18 +217,11 @@ def test_held_in_the_deployed_manifests_neither_alerts_nor_pages(
 def test_a_hold_that_never_applies_alerts_within_the_deadline(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, alerts: list[tuple[list[str], str]],
 ) -> None:
-    from trusted_router.routes.internal import synthetic as synthetic_routes
-
     _write_manifest(tmp_path, held_at=None)
     sweeps = _Sweeps(monkeypatch, tmp_path)
     deadline_hours = int(ROUTE_HOLD_APPLY_DEADLINE.total_seconds() // 3600)
-    # One hold, due since one moment, while the sweeps' clock moves on.
-    sweeps.evidence = [_evidence(qualified_ago=dt.timedelta(0))]
-    qualified = dt.datetime.fromisoformat(sweeps.evidence[0].qualified_at.replace("Z", "+00:00"))
     for hours in range(0, 2 * deadline_hours + 2):
-        monkeypatch.setattr(synthetic_routes, "report_route_holds", functools.partial(
-            route_health.report_route_holds, now=qualified + dt.timedelta(hours=hours, minutes=30),
-        ))
+        sweeps.evidence = [_evidence(qualified_ago=dt.timedelta(hours=hours, minutes=30))]
         sweeps.run()
     assert _kinds(alerts) == ["route-hold", "route-hold-not-applied", "route-hold-not-applied"]
     overdue = alerts[1]
@@ -323,12 +315,8 @@ def test_the_episode_and_its_qualifying_time_hold_still_while_failures_continue(
     assert qualifying - start >= UNAVAILABLE_MIN_SPAN
 
     def evaluate(samples: list[ProviderBenchmarkSample], now: dt.datetime) -> UnservedRoute:
-        # The provider serves another route throughout.
-        siblings = [
-            _sample(SIBLING, start + dt.timedelta(hours=hours), status="success")
-            for hours in range(1, 24, 2) if start + dt.timedelta(hours=hours) <= now
-        ]
-        (route,) = evaluate_unserved_routes(_Store([*samples, *siblings]), routes=[ROUTE], now=now)
+        sibling = _sample(SIBLING, now - dt.timedelta(minutes=10), status="success")
+        (route,) = evaluate_unserved_routes(_Store([*samples, sibling]), routes=[ROUTE], now=now)
         return route
 
     first = evaluate(failures, qualifying + dt.timedelta(minutes=30))
