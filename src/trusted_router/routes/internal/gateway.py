@@ -4672,11 +4672,11 @@ def _settle_gateway_authorization(
 
     user_model_pair = _authorized_user_model_pair(authorization)
     selected_endpoint = _select_authorized_endpoint(authorization, body)
+    held_route = False
     if selected_endpoint is None:
         missing_here = _authorized_endpoint_missing_here(authorization, body)
-        selected_endpoint = _held_settlement_endpoint(
-            authorization, missing_here, body.service_tier, success=success
-        )
+        selected_endpoint = _held_settlement_endpoint(authorization, body, missing_here, success=success)
+        held_route = selected_endpoint is not None
         if selected_endpoint is None and missing_here is not None:
             # Authorized, but this revision's catalog does not list the
             # endpoint: during a rollout the authorize ran on a revision
@@ -4709,7 +4709,9 @@ def _settle_gateway_authorization(
             "selected endpoint was not authorized for this gateway request",
             ErrorType.BAD_REQUEST,
         )
-    if not zero_reap_pending:
+    # A held route takes no new requests, and the other routes this request tried
+    # may be held too, so its outcome cannot say which provider lacks funds.
+    if not zero_reap_pending and not held_route:
         _observe_provider_funding(authorization, body, selected_endpoint, success=success)
     if (
         selected_endpoint.model_id == POLYPHEMUS_MODEL_ID
@@ -7048,13 +7050,14 @@ def _authorized_endpoint_missing_here(
 
 
 def _held_settlement_endpoint(
-    authorization: Any, missing_here: str | None, service_tier: str | None, *, success: bool
+    authorization: Any, body: GatewaySettleRequest, missing_here: str | None, *, success: bool
 ) -> ModelEndpoint | None:
     """The held route that can finish this request, given the endpoint
     _authorized_endpoint_missing_here found authorized but absent.
 
-    A refund charges nothing, so the route is enough. A settlement also needs
-    prices frozen at authorization: the refresh can reprice a held row, so its
+    A refund charges nothing, so the route is enough. A settlement must name
+    the endpoint that served it, since the primary route the authorization
+    implies may not be the one, and needs prices frozen at authorization: the refresh can reprice a held row, so its
     own tariff is not evidence of what was authorized. Priority is priced from
     the catalog even with a snapshot. Without frozen prices the settlement
     stays retryable, for a revision that still serves the route.
@@ -7067,9 +7070,10 @@ def _held_settlement_endpoint(
         return None
     endpoint = held[1]
     if success and (
-        billing_pricing_snapshot(authorization) is None
+        body.selected_endpoint_id != endpoint.id
+        or billing_pricing_snapshot(authorization) is None
         or openai_priority_applies(
-            endpoint, _actual_service_tier_or_error(service_tier), at=authorization.created_at
+            endpoint, _actual_service_tier_or_error(body.service_tier), at=authorization.created_at
         )
     ):
         return None

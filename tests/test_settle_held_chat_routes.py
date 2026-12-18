@@ -17,7 +17,8 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from tests.pinned_manifests import serve_manifest_rows
+from tests.fixture_routes import serve_on_fixture_route
+from tests.pinned_manifests import build_manifest_rows, serve_manifest_rows
 from tests.test_settle_endpoint_missing_here import (
     LYCEUM_ENDPOINT,
     LYCEUM_MODEL,
@@ -25,6 +26,7 @@ from tests.test_settle_endpoint_missing_here import (
     PRIMARY,
     _authorize,
     _billing_state,
+    _body,
     _marked,
     _terminal,
     _unsettled,
@@ -34,7 +36,9 @@ from tests.test_settle_one_commit import fixed_catalog as fixed_catalog
 from tests.test_settle_one_commit import prod_store as prod_store
 from tests.test_snapshot_billing import authorize as authorize_stream
 from trusted_router import catalog, catalog_ingest, catalog_registry
+from trusted_router.catalog_registry import PROVIDERS
 from trusted_router.errors import ExpectedHTTPException
+from trusted_router.pricing import _flat_tier
 from trusted_router.routes.internal import gateway
 from trusted_router.stage_d import (
     billing_pricing_snapshot,
@@ -53,10 +57,10 @@ REPRICED = {"input_token_price_per_m": 9_000_000, "output_token_price_per_m": 30
 
 
 def _parse(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, **changes: Any
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, provider: str = "lyceum", **changes: Any
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """What the parser archives for the held row: (delisted, held)."""
-    manifest = tmp_path / "served_provider_models" / "lyceum.json"
+    manifest = tmp_path / "served_provider_models" / f"{provider}.json"
     raw = json.loads(manifest.read_text())
     manifest.write_text(json.dumps({**raw, "models": [{**LYCEUM_ROW, "routable": False, **changes}]}))
     delisted: dict[str, Any] = {}
@@ -78,12 +82,23 @@ def _hold(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, **changes: Any) -> No
     monkeypatch.delitem(catalog.MODEL_ENDPOINTS, LYCEUM_ENDPOINT)
 
 
-def _freeze_prices(authorization: dict[str, Any]) -> None:
+def _hold_endpoint(monkeypatch: pytest.MonkeyPatch, endpoint_id: str) -> None:
+    """Move a served endpoint to the held table, repriced."""
+    live = catalog.MODEL_ENDPOINTS[endpoint_id]
+    monkeypatch.setattr(catalog_registry, "DELISTED_CHAT_SETTLEMENT_ROUTES", {})
+    monkeypatch.setattr(catalog_registry, "HELD_CHAT_SETTLEMENT_ROUTES", {endpoint_id: (
+        catalog.MODELS[live.model_id],
+        replace(live, prompt_price_microdollars_per_million_tokens=9_000_000, price_tiers=()),
+    )})
+    monkeypatch.delitem(catalog.MODEL_ENDPOINTS, endpoint_id)
+
+
+def _freeze_prices(authorization: dict[str, Any], endpoint_id: str = LYCEUM_ENDPOINT) -> None:
     """Store the snapshot an eligible stream's authorize stores."""
     stored = STORE.get_gateway_authorization(authorization["authorization_id"])
     assert stored is not None
     stored.pricing_snapshot = canonical_pricing_snapshot(
-        endpoint_pricing_document((catalog.MODEL_ENDPOINTS[LYCEUM_ENDPOINT],))
+        endpoint_pricing_document((catalog.MODEL_ENDPOINTS[endpoint_id],))
     )
     stored.stage_d_reason = "ok"
     assert billing_pricing_snapshot(stored) is not None
@@ -212,6 +227,7 @@ def test_a_terminal_naming_only_the_model_takes_a_held_route_last(
     {**CANARY, "input_token_price_per_m": None}, {**CANARY, "output_token_price_per_m": 0},
     {**CANARY, "cached_input_token_price_per_m": -1}, {**CANARY, "price_tiers": []},
     {**CANARY, "endpoints": ["images"]}, {**CANARY, "endpoints": "chat/completions"},
+    {**CANARY, "endpoints": ["chat/completions", {}]},
     {**CANARY, "model_type": None}, {**CANARY, "upstream_id": " "},
     {**CANARY, "missing_since": "not-a-date"}, {**MULTI, "missing_since": None},
     {"routable_reason": "awaiting-price"}, {"routable_reason": "operator-hold"}, {},
@@ -244,32 +260,71 @@ def test_each_hold_with_a_full_tariff_is_kept_apart_from_delistings(
     assert not delisted and set(held) == {LYCEUM_ENDPOINT}
 
 
-@pytest.mark.parametrize("priority", [False, True])
 def test_a_stream_authorized_before_the_hold_settles_at_its_stored_price(
-    prod_store: tuple[Any, Any, Any], monkeypatch: pytest.MonkeyPatch, priority: bool,
+    prod_store: tuple[Any, Any, Any], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """End to end on the typed store, whose authorize writes the snapshot. A
-    priority settlement is priced from the catalog even with a snapshot, so a
-    held route leaves it for a revision that serves the route."""
+    """End to end on the typed store, whose authorize writes the snapshot."""
     _store, db, key = prod_store
     authorized = authorize_stream(key, monkeypatch)
     endpoint_id, aid = authorized["endpoint_id"], authorized["authorization_id"]
     assert db.gateway_authorizations[aid]["pricing_snapshot"]
-    live = catalog.MODEL_ENDPOINTS[endpoint_id]
-    monkeypatch.setattr(catalog_registry, "DELISTED_CHAT_SETTLEMENT_ROUTES", {})
-    monkeypatch.setattr(catalog_registry, "HELD_CHAT_SETTLEMENT_ROUTES", {endpoint_id: (
-        catalog.MODELS[live.model_id],
-        replace(live, prompt_price_microdollars_per_million_tokens=9_000_000, price_tiers=()),
-    )})
-    monkeypatch.delitem(catalog.MODEL_ENDPOINTS, endpoint_id)
-    monkeypatch.setattr(gateway, "openai_priority_applies", lambda *_a, **_kw: priority)
+    _hold_endpoint(monkeypatch, endpoint_id)
     body = _settle_body(authorized).model_copy(update={"route_type": "chat.completions"})
-    if priority:
-        with pytest.raises(ExpectedHTTPException) as refused:
-            gateway._settle_gateway_authorization(body, success=True, settings=INTERNAL)
-        assert refused.value.status_code == 503
-        assert db.reservations[authorized["credit_reservation_id"]]["settled"] is False
-        return
-    data = gateway._settle_gateway_authorization(body, success=True, settings=INTERNAL)["data"]
+    # The primary is not necessarily the route that served: one must be named.
+    unnamed = body.model_copy(update={"selected_endpoint": None, "endpoint": None, "selected_model": None})
+    with pytest.raises(ExpectedHTTPException) as refused:
+        gateway._settle_gateway_authorization(unnamed, success=True, settings=INTERNAL)
+    assert refused.value.status_code == 503
+    assert db.reservations[authorized["credit_reservation_id"]]["settled"] is False
+    named = body.model_copy(update={"selected_endpoint": endpoint_id})
+    data = gateway._settle_gateway_authorization(named, success=True, settings=INTERNAL)["data"]
     assert data["cost_microdollars"] == 49  # the price at authorize, as test_snapshot_billing has it
     assert _money(db, "ws-one-commit", key.hash) == (49, 0, 49, 0)
+
+
+@pytest.mark.parametrize(("tier", "status"), [("priority", 503), ("default", 200), (None, 200)])
+def test_an_openai_priority_settle_on_a_held_route_is_retried(
+    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tier: str | None, status: int,
+) -> None:
+    """Priority is priced from the catalog even with a snapshot, so only a
+    revision that serves the route may settle it."""
+    model = "openai/gpt-5.6-terra"
+    serve_on_fixture_route(
+        monkeypatch, model, "openai", author="openai", upstream_id="gpt-5.6-terra",
+        prompt_price_microdollars_per_million_tokens=2_110_000,
+        completion_price_microdollars_per_million_tokens=12_660_000,
+        price_tiers=_flat_tier(2_110_000, 12_660_000, 211_000),
+    )
+    endpoint_id = f"{model}@openai/prepaid"
+    prior = _authorize(client, inference_key, "tier", model=model, provider="openai")
+    _freeze_prices(prior, endpoint_id)
+    _hold_endpoint(monkeypatch, endpoint_id)
+    body = _body(prior["authorization_id"], endpoint_id=endpoint_id, model_id=model)
+    result = client.post("/internal/gateway/settle", json={**body, **({"service_tier": tier} if tier else {})})
+    assert result.status_code == status, result.text
+    assert _unsettled(prior) is (status == 503)
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_a_refund_on_a_held_route_leaves_provider_funding_alone(
+    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, held: bool,
+) -> None:
+    monkeypatch.setattr(gateway, "ROUTING_STATE", type(gateway.ROUTING_STATE)())
+    serve_manifest_rows(monkeypatch, tmp_path, "lyceum", [LYCEUM_ROW])
+    prior = _authorize(client, inference_key, "prior", model=LYCEUM_MODEL, provider="lyceum")
+    if held:
+        _hold(monkeypatch, tmp_path, **CANARY)
+    body = _body(prior["authorization_id"], endpoint_id=LYCEUM_ENDPOINT, model_id=LYCEUM_MODEL, path="refund")
+    result = client.post("/internal/gateway/refund", json={**body, "error_status": 402})
+    assert result.status_code == 200, result.text
+    assert gateway.ROUTING_STATE.provider_funding_held("lyceum") is not held
+
+
+def test_a_held_route_of_a_provider_with_byok_offers_no_byok(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    assert PROVIDERS["deepinfra"].supports_byok
+    _, live = build_manifest_rows(monkeypatch, tmp_path, "deepinfra", [LYCEUM_ROW])
+    assert set(live) == {f"{LYCEUM_MODEL}@deepinfra/{usage}" for usage in ("prepaid", "byok")}
+    _, held = _parse(monkeypatch, tmp_path, provider="deepinfra", **CANARY)  # asserts no live endpoint
+    assert set(held) == {f"{LYCEUM_MODEL}@deepinfra/prepaid"}

@@ -1219,6 +1219,7 @@ def _held_chat_tariff(row: dict[str, Any]) -> bool:
             return False
     return (
         row.get("model_type") == "chat"
+        and all(isinstance(item, str) for item in endpoints)
         and "chat/completions" in endpoints
         and isinstance(row.get("upstream_id"), str)
         and bool(row["upstream_id"].strip())
