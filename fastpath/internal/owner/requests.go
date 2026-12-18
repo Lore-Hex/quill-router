@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
@@ -409,12 +410,15 @@ func (l *Lease) heartbeatAnswer(ctx context.Context, s *sent, granted, echoed ti
 
 // Outcome is a terminal's answer: the winner's kind and charge, and whether
 // it is only recorded, its record acknowledged after the owner's cutoff, so
-// the lease's order decides (§4.5). With Config.RecordFullHeartbeat a reap's
-// also has the record sequence of the heartbeat it charged at, and that
-// heartbeat's counts and endpoint if it had any.
+// the lease's order decides (§4.5). For a settle or a reap, Digest is the
+// winning full record's SHA-256; a refund and a release have none. With
+// Config.RecordFullHeartbeat a reap's also has the record sequence of the
+// heartbeat it charged at, and that heartbeat's counts and endpoint if it had
+// any.
 type Outcome struct {
 	Kind        record.Kind
 	Charge      int64
+	Digest      []byte
 	Recorded    bool
 	SnapshotSeq *int64
 	Snapshot    *record.ReapSnapshot
@@ -424,39 +428,60 @@ type Outcome struct {
 // digest. One the record format cannot carry, a negative charge or a digest
 // not SHA-256's, decides nothing.
 func (l *Lease) Settle(ctx context.Context, auth string, charge int64, digest []byte) (Outcome, error) {
+	return l.SettleWith(ctx, auth, charge, digest, record.SettleOrigin{})
+}
+
+// SettleWith is Settle with the settle's origin and its full record's publish
+// interval, written to the settle record when Config.RecordOrigin is on. An
+// invalid origin or interval is refused even while Config.RecordOrigin is off.
+func (l *Lease) SettleWith(ctx context.Context, auth string, charge int64, digest []byte,
+	origin record.SettleOrigin) (Outcome, error) {
 	began := l.o.tally.clock()
 	defer func() { l.o.tally.terminal(l.o.tally.clock().Sub(began)) }()
-	return l.terminal(ctx, auth, record.Settle, charge, digest)
+	if err := origin.Validate(); err != nil {
+		return Outcome{}, fmt.Errorf("owner: %w", err)
+	}
+	return l.terminal(ctx, auth, record.Settle, charge, digest, origin)
 }
 
 // Refund decides a refund for auth.
 func (l *Lease) Refund(ctx context.Context, auth string) (Outcome, error) {
 	began := l.o.tally.clock()
 	defer func() { l.o.tally.terminal(l.o.tally.clock().Sub(began)) }()
-	return l.terminal(ctx, auth, record.Refund, 0, nil)
+	return l.terminal(ctx, auth, record.Refund, 0, nil, record.SettleOrigin{})
+}
+
+func (d *decision) outcome() Outcome {
+	out := Outcome{Kind: d.kind, Charge: d.charge}
+	if d.kind == record.Settle || d.kind == record.Reap {
+		out.Digest = slices.Clone(d.digest[:])
+	}
+	if d.snapSeq != 0 {
+		seq := d.snapSeq
+		out.SnapshotSeq = &seq
+		out.Snapshot = d.snap.Clone()
+	}
+	return out
 }
 
 // terminal decides auth's terminal under the lease's lock (decide), or
 // answers a later one with the winner's outcome, published once.
-func (l *Lease) terminal(ctx context.Context, auth string, kind record.Kind, charge int64, digest []byte) (Outcome, error) {
+func (l *Lease) terminal(ctx context.Context, auth string, kind record.Kind, charge int64, digest []byte,
+	origin record.SettleOrigin) (Outcome, error) {
 	l.mu.Lock()
 	if d := l.decided[auth]; d != nil {
-		s := d.sent
-		out := Outcome{Kind: d.kind, Charge: d.charge}
-		if d.snapSeq != 0 {
-			seq := d.snapSeq
-			out.SnapshotSeq = &seq
-			out.Snapshot = d.snap.Clone()
-		}
+		s, out := d.sent, d.outcome()
 		l.mu.Unlock()
 		return l.terminalAnswer(ctx, s, out)
 	}
-	s, err := l.decide(auth, terminalOf{kind: kind, charge: charge, digest: digest})
-	l.mu.Unlock()
+	s, err := l.decide(auth, terminalOf{kind: kind, charge: charge, digest: digest, origin: origin})
 	if err != nil {
+		l.mu.Unlock()
 		return Outcome{}, err
 	}
-	return l.terminalAnswer(ctx, s, Outcome{Kind: kind, Charge: charge})
+	out := l.decided[auth].outcome()
+	l.mu.Unlock()
+	return l.terminalAnswer(ctx, s, out)
 }
 
 // terminalOf is a terminal to decide: its kind and charge, its full
@@ -468,6 +493,7 @@ type terminalOf struct {
 	digest  []byte
 	drain   string
 	snapSeq int64
+	origin  record.SettleOrigin
 }
 
 // recordCeiling is the ceiling a hold's records carry: a stream's, when
@@ -528,6 +554,9 @@ func (l *Lease) decide(auth string, t terminalOf) (*sent, error) {
 	}
 	r := record.Record{Kind: t.kind, Auth: auth, Estimate: h.estimate, Charge: t.charge, Shortfall: shortfall,
 		Digest: t.digest, Drain: t.drain, SnapshotSeq: t.snapSeq}
+	if t.kind == record.Settle && l.o.cfg.RecordOrigin {
+		r.Origin, r.PublishBegan, r.PublishAcked = t.origin.Origin, t.origin.PublishBegan, t.origin.PublishAcked
+	}
 	if t.kind == record.Refund || t.kind == record.Release {
 		r.Boot = h.boot
 	}
@@ -556,6 +585,9 @@ func (l *Lease) decide(auth string, t terminalOf) (*sent, error) {
 		}
 	}
 	d := &decision{kind: t.kind, charge: t.charge, sent: s}
+	if t.kind == record.Settle || t.kind == record.Reap {
+		copy(d.digest[:], t.digest)
+	}
 	if t.kind == record.Reap && l.o.cfg.RecordFullHeartbeat {
 		d.snapSeq = t.snapSeq
 		if h.counts != nil {

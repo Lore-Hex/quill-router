@@ -30,6 +30,7 @@ from trusted_router.storage_gcp_async_settle import ReservationNotOpen, enqueue
 from trusted_router.storage_gcp_io import spanner_rpc_deadline
 from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox, _is_already_exists
 from trusted_router.storage_models import SettleOutboxRow
+from trusted_router.types import SettleOrigin
 
 logger = logging.getLogger(__name__)
 
@@ -179,7 +180,9 @@ def price(value: Input) -> int:
         raise api_error(400, "Invalid async settlement snapshot", "bad_request") from exc
 
 
-def intent(value: Input, claims: TicketClaims, amount: int, *, refill: bool = False) -> SettleOutboxRow:
+def intent(
+    value: Input, claims: TicketClaims, amount: int, *, refill: bool = False, freeze_provider_name: bool = False,
+) -> SettleOutboxRow:
     """The settle's intent. With refill (the internal surface, which owns no
     payments), a settle's intent carries its auto-refill work for the
     payment-owning refill drain, as the gateway's own settle intent does on
@@ -201,6 +204,13 @@ def intent(value: Input, claims: TicketClaims, amount: int, *, refill: bool = Fa
                   cache_creation_input_tokens=usage.cache_creation_tokens,
                   reasoning_tokens=usage.reasoning_tokens, route_type=claims.route_type,
                   streamed=claims.streamed)
+    if freeze_provider_name and terminal.terminal_kind == "settle":
+        from trusted_router.services.settle_outbox_apply import (
+            PROVIDER_NAME_SETTLE_FIELD,
+            provider_name_to_freeze,
+        )
+
+        repair[PROVIDER_NAME_SETTLE_FIELD] = provider_name_to_freeze(candidate.model_id, candidate.endpoint_id)
     return SettleOutboxRow(
         authorization_id=claims.authorization_id, intent_kind=terminal.terminal_kind,
         settle_origin="typed", actual_cost_micro=amount, reservation_id=claims.reservation_id,
@@ -414,11 +424,22 @@ def _apply_with_zero_reap(row: SettleOutboxRow) -> tuple[str, Any]:
     return outcome, (recorded[-1][1] if recorded else None)
 
 
-def finish(row: SettleOutboxRow, outbox: SpannerSettleOutbox | None, *, surface: str) -> JSONResponse:
+def finish(
+    row: SettleOutboxRow,
+    outbox: SpannerSettleOutbox | None,
+    *,
+    surface: str,
+    origin: SettleOrigin = "sync",
+) -> JSONResponse:
+    from trusted_router.services.settle_outbox_apply import SETTLE_ORIGIN
+
+    token = SETTLE_ORIGIN.set(origin)
     try:
         return _finish(row, outbox, surface=surface)
     except uncertain_store_error_types() as exc:
         raise unavailable("transient_store_error") from exc
+    finally:
+        SETTLE_ORIGIN.reset(token)
 
 
 def _finish(row: SettleOutboxRow, outbox: SpannerSettleOutbox | None, *, surface: str) -> JSONResponse:
@@ -562,7 +583,12 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
             def finish_here(row: SettleOutboxRow) -> JSONResponse:
                 # Every synchronous apply here, on this surface: an intent
                 # accepted before it carried its refill work gets it first.
-                return finish(row, outbox, surface=settings.service_surface)
+                return finish(
+                    row,
+                    outbox,
+                    surface=settings.service_surface,
+                    origin="sync" if synchronous else "async_v1",
+                )
 
             reconcile_here = None if memory_mode else finish_here
 
@@ -605,7 +631,10 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                         return finish_here(existing)
                     return _resolve_duplicate(existing, resolve=not memory_mode, reconcile=reconcile_here)
                 raise
-            row = intent(value, claims, amount, refill=settings.service_surface == "internal")
+            row = intent(
+                value, claims, amount, refill=settings.service_surface == "internal",
+                freeze_provider_name=settings.fastpath_full_record,
+            )
             # Expired/disabled/admission-flipped retries still resolve accepted work.
             if synchronous or now >= claims.exp or not settings.async_settle_admission_enabled:
                 timing.stop_validation()
@@ -656,7 +685,9 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                         runtime, claims.workspace_id, settings.async_settle_pilot_cap_micro,
                         queued_micro=queued_micro))
             # Sync fallback also freezes before applying: identical money primitive,
-            # no catalog lookup. Expired tickets may create only synchronous work.
+            # priced with no catalog lookup (with the full record on, the intent's
+            # provider display name is the catalog's). Expired tickets may create
+            # only synchronous work.
             timing.stop_validation()
             deadline = started + (2 if synchronous else 0.5)
             if memory_mode:

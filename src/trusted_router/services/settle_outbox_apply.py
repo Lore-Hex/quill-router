@@ -62,7 +62,7 @@ from trusted_router.storage_models import (
     SettleOutboxRow,
     UserModelPayout,
 )
-from trusted_router.types import UsageType
+from trusted_router.types import SettleOrigin, UsageType
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +89,9 @@ ZERO_REAP_RECORDED: ContextVar[list[tuple[Any, GatewayAuthorization]] | None] = 
     "zero_reap_recorded",
     default=None,
 )
+# Who applies the row, for the front door: the drain, unless a route does
+# (async_settle_handler.finish). The apply takes the row alone.
+SETTLE_ORIGIN: ContextVar[SettleOrigin] = ContextVar("settle_origin", default="drain")
 #: Settlement kinds written by the regional-quota and spend-lease pilots
 #: (removed 2026-09). Their escrow lived in a ledger that no longer exists, so
 #: nothing can apply them; every such reservation had expired before this code
@@ -268,8 +271,13 @@ def _reconstruct_frozen_settle(
     custom_payout_raw = body_dict.pop(CUSTOM_MODEL_MARKUP_PAYOUT_SETTLE_FIELD, None)
     custom_owner_raw = body_dict.pop(CUSTOM_MODEL_MARKUP_OWNER_SETTLE_FIELD, None)
     custom_model_raw = body_dict.pop(CUSTOM_MODEL_MARKUP_ID_SETTLE_FIELD, None)
+    provider_name_raw = body_dict.pop(PROVIDER_NAME_SETTLE_FIELD, None)
     success = row.intent_kind == "settle"
     try:
+        # The body is read without its nulls, so an explicit null is an absent
+        # name here, as it is for every frozen field above: the catalog's.
+        if provider_name_raw is not None and (not isinstance(provider_name_raw, str) or not provider_name_raw):
+            raise ValueError("invalid frozen provider name")
         operator_cost = (
             _operator_cost_microdollars(operator_cost_raw)
             if operator_cost_raw is not None
@@ -312,6 +320,7 @@ def _reconstruct_frozen_settle(
                 if auth.app_markup_basis_points > 0
                 else 0,
                 custom_model_markup_microdollars=custom_model_markup_microdollars,
+                frozen_provider_name=provider_name_raw,
             )
             if success
             else None
@@ -470,6 +479,28 @@ def _parse_settle_body(raw: str | None) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+# The provider's display name as the intent was enqueued, frozen into its
+# settle body when the full record is on (Settings.fastpath_full_record), so a
+# drain's retry after a provider is renamed makes the same generation and so
+# the same record bytes. Never taken from a caller.
+PROVIDER_NAME_SETTLE_FIELD = "_trustedrouter_provider_name"
+
+
+def _frozen_provider(model_id: str | None, selected_endpoint_id: str | None) -> tuple[str, str]:
+    provider_slug = (
+        "parasail"
+        if model_id == PARASAIL_LIBERTY_2_0_MODEL_ID
+        else _provider_slug(selected_endpoint_id)
+    )
+    return provider_slug, PROVIDERS[provider_slug].name if provider_slug in PROVIDERS else provider_slug
+
+
+def provider_name_to_freeze(model_id: str | None, selected_endpoint_id: str | None) -> str:
+    """The display name a drain of this intent would give its generation now:
+    what an intent freezes in PROVIDER_NAME_SETTLE_FIELD."""
+    return _frozen_provider(model_id, selected_endpoint_id)[1]
+
+
 def _frozen_generation(
     auth: GatewayAuthorization,
     row: SettleOutboxRow,
@@ -480,16 +511,14 @@ def _frozen_generation(
     operator_cost_microdollars: int | None = None,
     app_markup_microdollars: int = 0,
     custom_model_markup_microdollars: int = 0,
+    frozen_provider_name: str | None = None,
 ) -> Generation:
     # MF5: rebuild generation metadata from the row's frozen decision and
     # settle_body only. Retired endpoints fall back to parsing the stored id;
     # pricing/catalog drift must not change the amount or provider attribution.
-    provider_slug = (
-        "parasail"
-        if row.model_id == PARASAIL_LIBERTY_2_0_MODEL_ID
-        else _provider_slug(row.selected_endpoint_id)
-    )
-    provider_name = PROVIDERS[provider_slug].name if provider_slug in PROVIDERS else provider_slug
+    provider_slug, provider_name = _frozen_provider(row.model_id, row.selected_endpoint_id)
+    if frozen_provider_name is not None:
+        provider_name = frozen_provider_name
     _uncached_input, total_input, _cache_read, _cache_creation = normalized_prompt_accounting(
         provider_slug, body, model_id=row.model_id
     )
@@ -686,7 +715,17 @@ def _apply_leased(
     settings = get_settings()
     try:
         decision = fastpath_settle.forward_terminal(
-            _fastpath_front_door(settings), auth, success=success, charge=charge, generation=generation,
+            _fastpath_front_door(settings),
+            auth,
+            success=success,
+            charge=charge,
+            generation=generation,
+            full=(
+                fastpath_settle.full_record_v1(auth, generation=generation, charge=charge, usage_type=usage_type)
+                if settings.fastpath_full_record and success
+                else None
+            ),
+            origin=SETTLE_ORIGIN.get(),
         )
     except fastpath_settle.Undecided as undecided:
         age = _row_age_seconds(row)

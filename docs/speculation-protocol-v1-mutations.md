@@ -9,6 +9,11 @@ pair-memoization edits remain in the frozen file for historical reproducibility;
 they do not describe the current comparator. `_inventory.py` authors the same
 combined inventory without regenerating the wire fixtures.
 
+The rest of this report records the run of the change that introduced this
+comparator. Since then a run ends at its first failing test, and the wide and
+deep tests compare larger trees, with two minutes in a process of their own as
+their only time limit.
+
 All **259 edits** ran against disposable copies: **253 red, 6 survived (the same
 confirmed equivalents), 0 build-broken**. Every mutant ran all **482 protocol tests**,
 including all 466 literals and 16 auxiliary tests, continuing after failures.

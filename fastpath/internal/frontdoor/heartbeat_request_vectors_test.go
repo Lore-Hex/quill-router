@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 )
 
 // TestAGatewaysHeartbeatReachesItsOwnerAsSent: the bodies are what the
@@ -17,6 +19,10 @@ import (
 // each case says what the owner must receive. Python never opens an envelope,
 // so the file has a word in its place.
 func TestAGatewaysHeartbeatReachesItsOwnerAsSent(t *testing.T) {
+	bubble.Test(t, testAGatewaysHeartbeatReachesItsOwnerAsSent)
+}
+
+func testAGatewaysHeartbeatReachesItsOwnerAsSent(t *testing.T) {
 	raw, err := os.ReadFile("../../testdata/heartbeat_fields_requests_v1.json")
 	if err != nil {
 		t.Fatal(err)
