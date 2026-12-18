@@ -53,16 +53,19 @@ _ANYIO_START_OWNED = False
 
 
 class FakeClock:
-    """Stands in for the time module: sleep() and advance() alone move it."""
+    """Stands in for the time module: sleep() and advance() move it, and so
+    does a timed wait that the thread reading it made for real, because the code
+    has sleep() by a name of its own. How long a machine takes does not."""
 
     def __init__(self, start: float = 1000.375) -> None:
         self._lock = threading.Lock()
+        self._made = metered_waits.mark()
         self.now = start
         self.sleeps: list[float] = []
 
     def monotonic(self) -> float:
         with self._lock:
-            return self.now
+            return self.now + metered_waits.spent_since(self._made)
 
     def perf_counter(self) -> float:
         return self.monotonic()

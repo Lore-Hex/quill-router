@@ -34,7 +34,8 @@ def _spend(seconds: float) -> None:
 
 def spent_since(moment: int) -> float:
     """The seconds of the calling thread's own timed waits since then."""
-    return sum(seconds for at, seconds in _THREAD.__dict__.get("waits", ()) if at > moment)
+    latest = itertools.takewhile(lambda wait: wait[0] > moment, reversed(_THREAD.__dict__.get("waits", [])))
+    return sum(seconds for _, seconds in latest)
 
 
 @functools.wraps(_SLEEP)

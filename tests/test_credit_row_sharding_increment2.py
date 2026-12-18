@@ -11,6 +11,7 @@ import pytest
 from tests.fakes.spanner import make_fake_store
 from tests.real_time_free import (
     GUARD,
+    FakeClock,
     StartBarrier,
     WatchingLock,
     freeze_spanner_clock,
@@ -248,7 +249,7 @@ def test_shard_count_cache_hits_expires_and_is_bounded() -> None:
 
 
 def test_shard_count_cache_singleflights_same_workspace_miss() -> None:
-    cache = CreditShardCountCache(ttl_seconds=60, max_entries=100, clock=lambda: 1000.375)
+    cache = CreditShardCountCache(ttl_seconds=60, max_entries=100, clock=FakeClock().monotonic)
     load_count = 0
     contenders = 0
     load_lock = threading.Lock()

@@ -22,7 +22,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from tests.real_time_free import GUARD, WatchingLock
+from tests.real_time_free import GUARD, FakeClock, WatchingLock
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.routes import public as public_routes
@@ -288,7 +288,7 @@ def test_concurrent_heartbeat_calls_write_one_bucket(
     monkeypatch.setattr(
         fleet,
         "time",
-        SimpleNamespace(time=lambda: fixed_wall, perf_counter=lambda: 1000.375),
+        SimpleNamespace(time=lambda: fixed_wall, perf_counter=FakeClock().perf_counter),
     )
     watched_lock = WatchingLock(fleet._HEARTBEAT_LOCK, on_contend)
     settings = _settings()

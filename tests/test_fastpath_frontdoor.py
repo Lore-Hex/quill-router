@@ -542,7 +542,7 @@ def test_a_call_whose_thread_cannot_start_is_never_sent() -> None:
         return httpx.Response(200, json=ADMIT)
 
     client = fd.FrontDoorClient(
-        lambda _b: ("10.0.0.1:8080",), timeout_seconds=0.5, clock=lambda: 1000.375, transport=httpx.MockTransport(records))
+        lambda _b: ("10.0.0.1:8080",), timeout_seconds=0.5, clock=FakeClock().monotonic, transport=httpx.MockTransport(records))
 
     def cannot_start(self: Any) -> None:
         raise RuntimeError("can't start new thread")
@@ -1027,7 +1027,7 @@ def _answered(raw: bytes) -> fd.FrontDoorClient:
     return _SyncFrontDoorClient(
         lambda _budget: ("10.0.0.1:8080",),
         timeout_seconds=1.5,
-        clock=lambda: 0.0,
+        clock=FakeClock().monotonic,
         transport=_transport({"10.0.0.1:8080": _Door(raw=raw)}),
     )
 

@@ -12,6 +12,7 @@ import pytest
 
 from tests.real_time_free import (
     GUARD,
+    FakeClock,
     PatientEvent,
     PatientThreading,
     StillTime,
@@ -138,6 +139,22 @@ def test_a_worker_of_a_pool_counts_as_well() -> None:
             pool.submit(event.set).result()
             assert event.wait(budget) is not bool(late)
             assert len(take_late_answers()) == late
+
+
+def test_a_fake_clock_moves_by_the_waits_of_the_thread_that_reads_it_alone() -> None:
+    time.sleep(SHORT)
+    clock = FakeClock(1000.0)
+    other = threading.Thread(target=time.sleep, args=(SHORT,))
+    other.start()
+    other.join()
+    assert clock.monotonic() == clock.perf_counter() == 1000.0
+    # What `from time import sleep` gives the code that a test has clock.sleep for.
+    time.sleep(SHORT)
+    assert clock.monotonic() == clock.perf_counter() == 1000.0 + SHORT
+    clock.sleep(2.0)
+    assert not threading.Event().wait(SHORT)
+    assert clock.monotonic() == 1002.0 + 2 * SHORT
+    assert clock.sleeps == [2.0]
 
 
 def test_the_fixtures_are_on_for_every_test() -> None:

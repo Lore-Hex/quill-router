@@ -29,7 +29,7 @@ def app_release_clocks_stand_still(monkeypatch: pytest.MonkeyPatch) -> None:
     """The app's own resolvers read clocks that do not move, so every request
     of a test finds the record as old as the one before did."""
     monkeypatch.setattr(public, "TrustReleaseResolver", functools.partial(
-        TrustReleaseResolver, monotonic=lambda: 1000.375, wall_clock=lambda: 1_790_000_000.0))
+        TrustReleaseResolver, monotonic=FakeClock().monotonic, wall_clock=lambda: 1_790_000_000.0))
 
 
 def release_payload() -> dict[str, object]:

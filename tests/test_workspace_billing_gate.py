@@ -472,7 +472,7 @@ def test_the_process_parks_at_most_its_total_and_other_workspaces_are_not_blocke
 
 
 def test_the_map_is_bounded_and_a_caller_past_it_runs_ungated() -> None:
-    gate = FifoKeyedGate(max_subjects=2, clock=lambda: 0.0)
+    gate = FifoKeyedGate(max_subjects=2, clock=FakeClock(1000.375).monotonic)
     first, _ = _acquire(gate, "ws-a")
     second, _ = _acquire(gate, "ws-b")
     assert first is not None and second is not None
@@ -519,7 +519,7 @@ def test_a_full_map_forgets_subjects_whose_only_holders_leaked() -> None:
 def test_an_interrupted_wait_leaves_no_waiter_and_passes_on_a_slot_it_was_given(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    gate = FifoKeyedGate(clock=lambda: 0.0)
+    gate = FifoKeyedGate(clock=FakeClock(1000.375).monotonic)
     acquired, _ = _acquire(gate)
     assert acquired is not None
     holder: int = acquired
