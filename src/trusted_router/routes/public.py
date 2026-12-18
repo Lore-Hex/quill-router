@@ -3262,7 +3262,7 @@ def _unserved_routes_json_body() -> bytes:
                 "last_failure_at": route.last_failure_at,
                 "error_types": sorted({public_failure_label(t) for t in route.error_types}),
                 "kind": route.kind,
-                "trial": route.trial,
+                "trial": route.trial_only,
             }
             for route in routes
         ],

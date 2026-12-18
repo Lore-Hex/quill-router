@@ -161,10 +161,10 @@ def test_the_next_sweep_reports_again(
     assert len(alerts) == 2 * per_sweep - 1
     assert alerts.count(["route-availability", *HELD]) == 1
     # Every emission went through a real claim, none through the fail-open path.
-    hourly = {claim.rsplit("@", 1)[1] for claim in claims if ";stage=" not in claim}
+    hourly = {claim.rsplit("@", 1)[1] for claim in claims if not claim.startswith("route-hold|")}
     assert hourly == {"2026-11-21T08", "2026-11-21T09"}
-    assert {claim for claim in claims if ";stage=" in claim} == {
-        f"route-availability|{HELD[0]}|{HELD[1]}|episode=2026-11-22T15:34:15Z;stage=0",
+    assert {claim for claim in claims if claim.startswith("route-hold|")} == {
+        f"route-hold|{HELD[0]}|{HELD[1]}|episode=2026-11-22T15:34:15Z;stage=0",
     }
 
 

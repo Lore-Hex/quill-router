@@ -803,6 +803,10 @@ def _route_holds() -> tuple[
         }
         counts = pending_unserved_route_hold_counts(
             set(evidence), served=probed_routes(), last_failures=last_failures,
+            trials={
+                key: dt.datetime.fromisoformat(route.first_failure_at.replace("Z", "+00:00"))
+                for key, route in evidence.items() if route.trial_only
+            },
         )
         held = {route: evidence[route] for route in counts}
     except Exception:  # noqa: BLE001 - no evidence means page as before, never "held"

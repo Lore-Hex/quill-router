@@ -99,7 +99,7 @@ def test_the_chutes_route_is_held_again_on_its_third_failure_after_the_lift() ->
     assert _evaluate([*BEFORE_HOLD, *AFTER_LIFT[:2]], AFTER_LIFT[1] + dt.timedelta(minutes=5)) == []
     (held,) = _evaluate([*BEFORE_HOLD, *AFTER_LIFT[:3]], AFTER_LIFT[2] + dt.timedelta(minutes=5))
     assert (held.provider, held.model) == ROUTE
-    assert held.trial and held.samples == TRIAL_MIN_SAMPLES and held.kind == "unavailable"
+    assert held.trial and held.trial_only and held.samples == TRIAL_MIN_SAMPLES and held.kind == "unavailable"
     assert held.first_failure_at == _iso(AFTER_LIFT[0])
     assert held.qualified_at == held.last_failure_at == _iso(AFTER_LIFT[2])
     # A later failure keeps the episode and the moment it qualified.
@@ -137,12 +137,85 @@ def test_a_burst_and_a_provider_wide_failure_do_not_hold_a_route_on_trial() -> N
     assert _evaluate(AFTER_LIFT, AFTER_LIFT[3] + dt.timedelta(minutes=5), sibling=False) == []
 
 
+def test_a_lift_from_before_the_sample_window_gives_no_trial() -> None:
+    # 55 h after the lift, a success 49 h ago has left the 48-hour window, so
+    # nothing shows whether the route has served since.
+    now = LIFTED + dt.timedelta(hours=55)
+    failures = [now - dt.timedelta(hours=hours) for hours in (35, 21, 7)]
+    served = _sample(ROUTE, now - dt.timedelta(hours=49), status="success")
+    assert _evaluate(failures, now, extra=[served]) == []
+    assert _evaluate(failures, now) == []
+
+
+def test_reaching_the_full_rule_keeps_the_trials_episode_and_overdue_clock() -> None:
+    start = LIFTED + dt.timedelta(hours=1)
+    failures = [start + dt.timedelta(hours=2 * i) for i in range(6)]
+    (early,) = _evaluate(failures[:3], failures[2] + dt.timedelta(minutes=5))
+    (late,) = _evaluate(failures, failures[5] + dt.timedelta(minutes=5))
+    assert early.trial_only and not late.trial_only and late.trial
+    assert late.samples == UNSERVED_MIN_SAMPLES
+    assert (late.first_failure_at, late.qualified_at) == (early.first_failure_at, early.qualified_at)
+    overdue = failures[2] + route_health.ROUTE_HOLD_APPLY_DEADLINE + dt.timedelta(hours=1)
+    assert route_health.route_hold_overdue_stage(late, overdue) == 1
+
+
 def test_refusals_since_the_lift_are_a_model_not_served_trial() -> None:
     (held,) = _evaluate(
         AFTER_LIFT[:3], AFTER_LIFT[2] + dt.timedelta(minutes=5),
         status="unsupported", error_type="unsupported_route", error_status=404,
     )
     assert held.trial and held.kind == "unserved"
+
+
+@pytest.mark.parametrize(("first_failure", "held"), [
+    (AFTER_LIFT[0], True),
+    (LIFTED - dt.timedelta(minutes=1), False),  # counts a failure from before this row's lift
+    (None, False),  # the evidence does not say
+])
+def test_the_refresh_confirms_a_trial_against_the_row_it_writes(
+    tmp_path: Path, first_failure: dt.datetime | None, held: bool,
+) -> None:
+    from scripts.pricing import unserved_route_holds as holds
+
+    now = AFTER_LIFT[2] + dt.timedelta(minutes=30)
+    payload = {"version": 1, "generated_at": _iso(now), "routes": [{
+        "provider": ROUTE[0], "model": ROUTE[1], "trial": True,
+        "first_failure_at": None if first_failure is None else _iso(first_failure),
+        "last_failure_at": _iso(AFTER_LIFT[2]),
+    }]}
+    trials = holds.evidence_trials(payload)
+
+    def refresh(at: dt.datetime) -> dict[str, Any]:
+        _write_manifest(tmp_path, _iso(LIFTED))
+        holds.apply_unserved_route_holds(
+            holds.parse_evidence(payload, now=now), manifest_dir=tmp_path, now=at,
+            last_failures=holds.evidence_last_failures(payload), trials=trials,
+        )
+        return json.loads((tmp_path / "chutes.json").read_text())["models"][0]
+
+    row = refresh(now)
+    assert row["routable"] is not held
+    if held:
+        assert row[UNSERVED_ROUTE_HOLD_COUNT_FIELD] == 2
+    # The route health pass reaches the same answer.
+    _write_manifest(tmp_path, _iso(LIFTED))
+    assert plan.pending_unserved_route_hold_counts(
+        {ROUTE}, manifest_dir=tmp_path, now=now, trials=trials,
+    ) == ({ROUTE: 2} if held else {})
+    # Cached evidence applied after the lift left REQUALIFY_WINDOW would be a
+    # first hold, which three failures do not support.
+    assert refresh(LIFTED + plan.REQUALIFY_WINDOW + dt.timedelta(minutes=1))["routable"] is True
+
+
+def test_evidence_marks_a_trial_unless_it_says_otherwise() -> None:
+    from scripts.pricing.unserved_route_holds import evidence_trials
+
+    def row(**extra: Any) -> dict[str, Any]:
+        return {"provider": "p", "model": "m", "first_failure_at": _iso(LIFTED), **extra}
+
+    assert evidence_trials({"routes": [row()]}) == evidence_trials({"routes": [row(trial=False)]}) == {}
+    assert evidence_trials({"routes": [row(trial=True)]}) == {("p", "m"): LIFTED}
+    assert evidence_trials({"routes": [row(trial="yes")]}) == {("p", "m"): LIFTED}
 
 
 def _write_manifest(directory: Path, lifted_at: str, *, routable: bool = True) -> None:
@@ -171,17 +244,26 @@ def test_recently_lifted_routes_reads_only_usable_lifts(tmp_path: Path) -> None:
         assert plan.recently_lifted_routes(manifest_dir=tmp_path, now=now) == {}
 
 
-def test_availability_does_not_count_failures_from_before_the_hold(monkeypatch: pytest.MonkeyPatch) -> None:
-    # 21:01Z: five failures before the hold plus one after the lift are not
-    # six consecutive failures of one outage.
-    class _Clock(dt.datetime):
-        @classmethod
-        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:  # type: ignore[override]
-            return dt.datetime(2026, 12, 17, 21, 1, tzinfo=dt.UTC)
+def _flags(samples: list[ProviderBenchmarkSample]) -> list[route_health.RouteHealthFlag]:
+    return evaluate_route_health(_Store(samples), routes=[ROUTE])  # type: ignore[arg-type]
 
-    samples = [_sample(ROUTE, when) for when in [*BEFORE_HOLD, AFTER_LIFT[0]]]
-    monkeypatch.setattr(route_health.dt, "datetime", _Clock)
-    assert evaluate_route_health(_Store(samples), routes=[ROUTE]) == []  # type: ignore[arg-type]
+
+def test_availability_does_not_count_failures_from_before_the_hold() -> None:
+    # 21:01Z: five failures before the hold plus one after the lift are not
+    # six consecutive failures of one outage. Shifted to the evaluator's clock.
+    shift = dt.datetime.now(dt.UTC) - dt.datetime(2026, 12, 17, 21, 1, tzinfo=dt.UTC)
+    assert _flags([_sample(ROUTE, when + shift) for when in [*BEFORE_HOLD, AFTER_LIFT[0]]]) == []
+
+
+def test_a_refusal_inside_an_outage_is_a_probe_not_a_pause() -> None:
+    now = dt.datetime.now(dt.UTC)
+    failures = [_sample(ROUTE, now - dt.timedelta(hours=hours)) for hours in (25, 24, 23, 5, 3, 1)]
+    refusal = _sample(
+        ROUTE, now - dt.timedelta(hours=14), status="unsupported",
+        error_type="unsupported_route", error_status=404,
+    )
+    assert _flags(failures) == []
+    assert [flag.kind for flag in _flags([*failures, refusal])] == ["availability"]
 
 
 # --- the hourly pass --------------------------------------------------------
@@ -197,8 +279,9 @@ def _isolated(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     synthetic_routes._OPERATION_RATE_LIMITS.reset()  # noqa: SLF001
 
 
-def test_a_trial_hold_is_announced_although_no_alert_rule_flagged_the_route(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+@pytest.mark.parametrize("configuration", [False, True])
+def test_a_trial_hold_is_announced_although_no_alert_rule_announces_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, configuration: bool,
 ) -> None:
     import sentry_sdk
 
@@ -216,7 +299,11 @@ def test_a_trial_hold_is_announced_although_no_alert_rule_flagged_the_route(
     monkeypatch.setattr(synthetic_routes, "probed_routes", lambda: routes)
     monkeypatch.setattr(synthetic_routes, "report_catalog_freshness", lambda: None)
     assert evaluate_route_health(store, routes=sorted(routes)) == []  # type: ignore[arg-type]
-    monkeypatch.setattr(synthetic_routes, "evaluate_route_health", lambda _store: [])
+    # A configuration flag pages as itself and never announces the hold.
+    flags = [route_health.RouteHealthFlag(
+        *ROUTE, 8, 8, 1.0, "unsupported_route", None, kind="configuration",
+    )] if configuration else []
+    monkeypatch.setattr(synthetic_routes, "evaluate_route_health", lambda _store: list(flags))
     monkeypatch.setattr(
         synthetic_routes, "evaluate_unserved_routes",
         lambda _store: evaluate_unserved_routes(store, routes=sorted(routes)),  # type: ignore[arg-type]
@@ -232,6 +319,25 @@ def test_a_trial_hold_is_announced_although_no_alert_rule_flagged_the_route(
             headers={"x-trustedrouter-internal-token": "test-observer-secret"},
         )
         assert response.status_code == 200
-    ((fingerprint, message),) = sent
+    ((fingerprint, message),) = [event for event in sent if event[0][1].startswith("route-hold")]
+    assert len(sent) == 1 + len(flags)
     assert fingerprint == ["ops-alert", "route-hold-repeat", *ROUTE]
     assert "this is hold 2" in message and "(latest: provider_error, HTTP 502)" in message
+
+
+def test_filing_the_hold_under_the_outage_keeps_the_holds_own_claim() -> None:
+    # The claim key outlives a deploy, so a hold announced before it is not
+    # announced again after it.
+    from trusted_router.synthetic.alerts import alerts_once
+
+    route = UnservedRoute(
+        *ROUTE, samples=6, first_failure_at="2026-12-16T01:00:00Z", last_failure_at="2026-12-16T09:00:00Z",
+        error_types=("provider_error",), kind="unavailable", qualified_at="2026-12-16T09:00:00Z",
+    )
+    flag = route_health.RouteHealthFlag(*ROUTE, 6, 6, 1.0, "provider_error", None, kind="availability")
+    claims: list[list[str]] = []
+    with alerts_once(lambda key: bool(claims.append(key))):
+        route_health.report_route_holds(
+            [flag], {ROUTE: route}, {ROUTE: 1}, now=dt.datetime(2026, 12, 16, 9, 30, tzinfo=dt.UTC),
+        )
+    assert claims == [["route-hold", *ROUTE, "episode=2026-12-16T01:00:00Z;stage=0"]]
