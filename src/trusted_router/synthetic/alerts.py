@@ -128,6 +128,7 @@ def ops_alert(
     fingerprint: list[str],
     tags: dict[str, str] | None = None,
     claim_detail: str | None = None,
+    claim_fingerprint: list[str] | None = None,
     extra: dict[str, str] | None = None,
 ) -> bool:
     """A page-worthy operational alarm: logged AND captured as a Sentry issue.
@@ -149,11 +150,15 @@ def ops_alert(
 
     ``claim_detail`` distinguishes alerts that share a fingerprint but not
     their contents (a digest listing different routes) inside alerts_once.
+    ``claim_fingerprint`` replaces the fingerprint in the claim key, for an
+    alert filed under another alert's Sentry issue that keeps its own claims.
     The claim precedes the capture; capture_message queues to an async
     transport and does not raise on delivery failure, so a capture that is
     lost after its claim is lost the same way without one.
     """
-    claim_key = fingerprint if claim_detail is None else [*fingerprint, claim_detail]
+    claim_key = fingerprint if claim_fingerprint is None else claim_fingerprint
+    if claim_detail is not None:
+        claim_key = [*claim_key, claim_detail]
     if not alert_claimed(claim_key):
         safe_log(logger, logging.INFO, "alert already emitted by a peer: %s", message)
         return False

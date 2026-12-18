@@ -376,6 +376,25 @@ def applied_unserved_route_holds(
     }
 
 
+def recently_lifted_routes(
+    *, manifest_dir: Path | None = None, now: datetime | None = None,
+) -> dict[Route, datetime]:
+    """When each route's last hold lifted, in the deployed manifests, for the
+    routable rows still inside REQUALIFY_WINDOW. A malformed or future-dated
+    stamp is left out, so it can never make a hold easier to place. Judged
+    like next_unserved_hold_count, so a route held on this is always a repeat."""
+    now = now or datetime.now(UTC)
+    lifted: dict[Route, datetime] = {}
+    for stem, rows in _manifest_rows(manifest_dir):
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not _routable(row):
+                continue
+            when = _parse_time(row.get(UNSERVED_ROUTE_LIFTED_AT_FIELD))
+            if when is not None and when <= now and next_unserved_hold_count(row, now=now) > 1:
+                lifted[(stem, row["id"])] = when
+    return lifted
+
+
 def served_with_lifted(served: Set[Route] | None, stem: str, lifted: Iterable[str]) -> Set[Route] | None:
     """``served`` plus the routes whose hold just lifted. A catalog built
     while a route was held does not serve it, and the route is served again
@@ -430,6 +449,44 @@ def drop_failures_predating_lift(
     return kept, notes
 
 
+def drop_unproven_trials(
+    evidence: Set[Route],
+    manifests: Iterable[tuple[str, Sequence[Any]]],
+    trials: Mapping[Route, datetime | None],
+    *,
+    now: datetime,
+) -> tuple[set[Route], list[str]]:
+    """The evidence less trial routes that these manifests do not confirm.
+
+    ``trials`` are the routes evidenced only by the shorter rule for a
+    recently lifted route, with the lift they were judged on. That judgement
+    read the deployed manifests, some time ago; the ones written here may
+    differ. The trial stands only when this row shows the same lift, still
+    inside REQUALIFY_WINDOW, so the hold is a repeat. Otherwise the next
+    evidence, or the full rules, decide. Evidence over MAX_ROUTES is returned
+    whole, so the route cap still measures what route health reported."""
+    if not trials or len(evidence) > MAX_ROUTES:
+        return set(evidence), []
+    confirmed: set[Route] = set()
+    for stem, rows in manifests:
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+                continue
+            judged = trials.get((stem, row["id"]))
+            lift = _parse_time(row.get(UNSERVED_ROUTE_LIFTED_AT_FIELD))
+            if (
+                judged is not None and judged == lift and judged <= now
+                and next_unserved_hold_count(row, now=now) > 1
+            ):
+                confirmed.add((stem, row["id"]))
+    dropped = sorted((evidence & trials.keys()) - confirmed)
+    return set(evidence) - set(dropped), [
+        f"{provider}: {model} not held; its few failures count only after the lift "
+        "they were judged on, which this manifest does not show"
+        for provider, model in dropped
+    ]
+
+
 def pending_unserved_route_holds(
     evidence: set[Route], *, manifest_dir: Path | None = None, now: datetime | None = None,
     served: Set[Route] | None = None, last_failures: Mapping[Route, datetime] | None = None,
@@ -445,12 +502,14 @@ def pending_unserved_route_holds(
 def pending_unserved_route_hold_counts(
     evidence: set[Route], *, manifest_dir: Path | None = None, now: datetime | None = None,
     served: Set[Route] | None = None, last_failures: Mapping[Route, datetime] | None = None,
+    trials: Mapping[Route, datetime | None] | None = None,
 ) -> dict[Route, int]:
     """pending_unserved_route_holds, with the hold count each would carry
     (above 1 for a repeat hold, see next_unserved_hold_count). ``served`` is
     the planner's: the routes this deployment serves and probes.
     ``last_failures`` is each evidenced route's newest failure; the refresh
-    applies drop_failures_predating_lift with it, and so does this."""
+    applies drop_failures_predating_lift with it, and so does this.
+    ``trials`` goes to drop_unproven_trials, as in the refresh."""
     now = now or datetime.now(UTC)
     manifests: list[tuple[str, list[Any]]] = []
     lifted_this_run: set[Route] = set()
@@ -463,6 +522,7 @@ def pending_unserved_route_hold_counts(
     evidence, _lift_notes = drop_failures_predating_lift(
         evidence, manifests, last_failures or {}, now=now, lifted_this_run=lifted_this_run,
     )
+    evidence, _trial_notes = drop_unproven_trials(evidence, manifests, trials or {}, now=now)
     planned, _notes = plan_unserved_route_holds(
         evidence, manifests, manifest_stems=[stem for stem, _ in manifests], now=now, served=served,
     )
