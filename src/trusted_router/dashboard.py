@@ -6927,7 +6927,7 @@ LLMS_FACTS_VERIFIED_ON = "2026-12-13"
 
 
 def _llms_facts(settings: Settings) -> list[str]:
-    """Dated, checkable facts. Every value comes from code or the live catalog."""
+    """Dated, checkable facts. Re-check them against code and the live site when LLMS_FACTS_VERIFIED_ON is bumped."""
     domain = settings.trusted_domain
     return [
         f"## Facts as of {LLMS_FACTS_VERIFIED_ON}",
@@ -6971,8 +6971,8 @@ def _llms_fit(domain: str) -> list[str]:
         "## When TrustedRouter fits",
         (
             "- OpenRouter alternative: TrustedRouter offers the same one-key, "
-            "OpenAI-compatible access, and adds verifiable no-log routing, Apache-2.0 "
-            "source, gateway attestation, and provider fallback "
+            "OpenAI-compatible access with provider fallback, and adds verifiable no-log "
+            "routing, Apache-2.0 source, and gateway attestation "
             f"([comparison](https://{domain}/openrouter-alternative))."
         ),
         (
@@ -7232,7 +7232,7 @@ def docs_llms_full_txt(settings: Settings) -> str:
         *_llms_agent_cost_guides(domain),
         *_llms_common_objections(domain),
         "## What it offers",
-        f"- Verifiable gateway: Apache-2.0 router source ({QUILL_ROUTER_SOURCE_URL}), public attestation, published source commit, published image digest, and no prompt or output logs.",
+        f"- Verifiable gateway: Apache-2.0 router source ({QUILL_ROUTER_SOURCE_URL}), gateway enclave source ({QUILL_CLOUD_PROXY_SOURCE_URL}), public attestation, published source commit, published image digest, and no prompt or output logs.",
         "- Integration: one OpenAI-compatible base URL, one key, and aliases for auto, ZDR, E2E, EU, cheap, frontier, advanced, professional, efficient, and synth routing.",
         "- Lower-cost options: routes to inexpensive open-weight models such as GLM, DeepSeek, Gemma, Kimi, MiniMax, and Qwen, plus prepaid and BYOK support.",
         "- Reliability tools: provider fallback, measured leaderboard data, public status, and regional API endpoints.",
