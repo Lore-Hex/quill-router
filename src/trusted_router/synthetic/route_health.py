@@ -354,7 +354,7 @@ def _breaks_outage_streak(sample: ProviderBenchmarkSample) -> bool:
 def _qualified_at(
     run: list[tuple[dt.datetime, ProviderBenchmarkSample]],
     min_span: dt.timedelta,
-    siblings: Iterable[dt.datetime],
+    siblings: Iterable[dt.datetime] | None,
     *,
     min_errors: int = 0,
     min_samples: int = UNSERVED_MIN_SAMPLES,
@@ -365,13 +365,17 @@ def _qualified_at(
     other routes, and the rule's two freshness bounds, so a hold is never
     called overdue for time before its proof was complete. Like the episode it
     belongs to, the time does not start over if the proof lapses and returns.
+
+    ``siblings`` is None when the read dropped older ones. The proof's start
+    is then unknown and would drift as more are dropped, so the failures alone
+    set the time.
     """
     start = run[-1][0]
     # A failure and a sibling success at one instant are judged together.
     events: dict[dt.datetime, list[ProviderBenchmarkSample | None]] = {}
     for created, sample in run:
         events.setdefault(created, []).append(sample)
-    for created in siblings:
+    for created in siblings or ():
         if created >= start:
             events.setdefault(created, []).append(None)
     failed = served = None
@@ -385,10 +389,13 @@ def _qualified_at(
                 count += 1
                 errors += failure.status == "error"
         if (
-            failed is not None and served is not None
+            failed is not None
             and count >= min_samples and errors >= min_errors and failed - start >= min_span
             and at <= failed + UNSERVED_MAX_AGE
-            and at <= served + UNSERVED_SIBLING_SUCCESS_WINDOW
+            and (
+                siblings is None
+                or (served is not None and at <= served + UNSERVED_SIBLING_SUCCESS_WINDOW)
+            )
         ):
             return at
     return run[0][0]
@@ -537,9 +544,10 @@ def evaluate_unserved_routes(
             and qualifies(newest_outage, TRIAL_MIN_SPAN, min_samples=TRIAL_MIN_SAMPLES)
         )
 
-        siblings = [
-            created for created, sibling in all_successes.get(provider, []) if sibling != model
-        ]
+        siblings = None if any(
+            name == provider and other != model and read >= _SAMPLES_PER_ROUTE_LIMIT
+            for (name, other), read in read_counts.items()
+        ) else [created for created, sibling in all_successes.get(provider, []) if sibling != model]
         if qualifies(streak, UNSERVED_MIN_SPAN):
             evidence, kind = streak, "unserved"
             qualified_at = _qualified_at(streak, UNSERVED_MIN_SPAN, siblings)

@@ -258,6 +258,23 @@ def test_a_lapse_in_the_proof_neither_restarts_nor_repeats_the_overdue_alert() -
     assert sent == [(7, "route-hold-repeat"), (15, "route-hold-not-applied"), (23, "route-hold-not-applied")]
 
 
+def test_dropped_sibling_samples_do_not_move_the_overdue_clock() -> None:
+    # The read keeps 48 samples per route, so a sibling probed every 40
+    # minutes loses its first successes while the outage goes on.
+    failures = [LIFTED + dt.timedelta(hours=hours) for hours in range(1, 43)]
+    served = [LIFTED + dt.timedelta(minutes=40 * i) for i in range(1, 64)]
+    qualified = set()
+    for hours in (8, 20, 34, 38, 42):
+        now = LIFTED + dt.timedelta(hours=hours, minutes=1)
+        kept = [when for when in served if when <= now][-47:]
+        (held,) = _evaluate(
+            [when for when in failures if when <= now], now,
+            extra=[_sample(SIBLING, when, status="success") for when in kept], sibling_served_early=False,
+        )
+        qualified.add(held.qualified_at)
+    assert qualified == {_iso(failures[3])}
+
+
 def test_a_hold_no_alert_rule_flags_is_still_announced() -> None:
     def held(trial: bool) -> dict[tuple[str, str], UnservedRoute]:
         return {ROUTE: UnservedRoute(
