@@ -2718,16 +2718,23 @@ BASHES = sorted({path for path in (shutil.which("bash"), "/bin/bash") if path an
 
 
 @pytest.mark.parametrize("bash", BASHES)
-@pytest.mark.parametrize("published, diagnosed, lifted", [
-    ("true", False, True),  # published (or nothing to publish): the lift is saved
-    ("", False, False),  # the run failed after refresh.py: re-checked next run
-    ("", True, False),  # snapshot CI failed: the diagnosis's state, no lift
+@pytest.mark.parametrize("published, diagnosed, accepted, outcome, lifted", [
+    ("true", False, "", "skipped", True),  # exact publication or no changes
+    ("true", False, "carried", "success", True),
+    ("true", False, "carried", "failure", False),
+    ("true", False, "carried", "cancelled", False),
+    ("true", False, "carried", "skipped", False),
+    ("", False, "", "skipped", False),  # failed after refresh.py
+    ("", True, "", "skipped", False),  # failed snapshot CI: keep diagnosis
 ])
 def test_a_lift_is_saved_for_the_next_run_only_when_this_runs_snapshot_was_published(
-    tmp_path: Path, published: str, diagnosed: bool, lifted: bool, bash: str,
+    tmp_path: Path, published: str, diagnosed: bool, accepted: str, outcome: str, lifted: bool, bash: str,
 ) -> None:
     keep = step(workflow_steps(), "Keep the active provider quarantine")
     assert keep["env"]["PUBLISHED"] == "${{ steps.publication.outputs.validated }}"
+    assert step(workflow_steps(), "Wait for the accepted snapshot's own CI run")["id"] == "accepted_ci"
+    assert keep["env"]["ACCEPTED_SHA"] == "${{ steps.publication.outputs.accepted_sha }}"
+    assert keep["env"]["ACCEPTED_CI"] == "${{ steps.accepted_ci.outcome }}"
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "uv").write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$UV_ARGS"\n')
@@ -2740,7 +2747,8 @@ def test_a_lift_is_saved_for_the_next_run_only_when_this_runs_snapshot_was_publi
         json.dumps({"quarantined": [{"slug": "gmi", "reason": "r", "until": "2099-01-01T00:00:00+00:00"}]}))
     script = keep["run"].replace("/tmp/", f"{tmp_path}/")  # noqa: S108 -- the workflow's paths, moved
     subprocess.run([bash, "-c", script], check=True, timeout=240,  # noqa: S603
-                   env={"PATH": f"{bin_dir}:/usr/bin:/bin", "PUBLISHED": published, "UV_ARGS": str(tmp_path / "args")})
+                   env={"PATH": f"{bin_dir}:/usr/bin:/bin", "PUBLISHED": published, "UV_ARGS": str(tmp_path / "args"),
+                        "ACCEPTED_SHA": accepted, "ACCEPTED_CI": outcome})
     state = tmp_path / ("price-quarantine-next.json" if diagnosed else "price-quarantine.json")
     expected = ["run", "python", "-m", "scripts.pricing.quarantine", "prune", str(state),
                 str(tmp_path / "price-quarantine-save/price-quarantine.json")]

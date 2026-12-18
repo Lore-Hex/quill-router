@@ -700,8 +700,8 @@ jobs:
           #      every module that loads or builds the catalog is unchanged;
           #   3. alias vectors move only if main gained nothing under fastpath/,
           #      the vectors' one reader outside the refresh inputs;
-          #   4. main's head has no ci.yml run that concluded without success:
-          #      a red main is never built on;
+          #   4. main's head has its own green ci.yml run. In run 50186817172
+          #      the new parent's pending CI failed just after the push;
           #   5. after the push, the carried SHA's own exact-SHA ci.yml run is
           #      dispatched. deploy.yml's gate-on-ci deploys no SHA without a
           #      green run of that exact SHA, and the job's next step waits for
@@ -709,8 +709,8 @@ jobs:
           #      combination is fully tested before it can reach production.
           # So a merge during snapshot CI no longer cancels the run: it
           # finishes, and the snapshot is carried onto main's head and pushed
-          # at once, its statuses naming the run that checked its data.
-          # Publication needs one green snapshot CI run, not a quiet main.
+          # once that head is green, its statuses naming the run that checked
+          # its data.
           # A snapshot that changes a parser, or whose acceptance is refused,
           # keeps the exact-SHA path: a superseded run is cancelled at once and
           # the next round carries (with its own CI run) or recomputes.
@@ -720,7 +720,7 @@ jobs:
           REFRESH_BASE=$(git rev-parse HEAD^)
           PUBLISH_BASE="${REFRESH_BASE}"
           MAX_ROUNDS=6
-          # Carried pushes that main's next merge may race before a new round.
+          # Shared bound for pending parent checks and raced pushes.
           MAX_ACCEPT_TRIES=5
           # The time limits count from the job's first step
           # (REFRESH_STARTED_UPTIME), so the minutes everything before this
@@ -919,22 +919,15 @@ jobs:
             fi
           }
 
-          # Rule 4: main's head $1 has no ci.yml run (push or dispatch) that
-          # concluded without success. A run still going, or not listed yet a
-          # moment after the merge, is not red; a listing that fails is refused.
-          main_not_red() {
-            local runs
-            if ! runs=$(timeout -k 5 25 gh run list --repo "${GITHUB_REPOSITORY}" --workflow ci.yml --commit "$1" \
+          # Rule 4: only the latest push or dispatch on this exact main
+          # commit counts. A green PR or an older success cannot vouch for it.
+          main_ci_state() {
+            timeout -k 5 25 gh run list --repo "${GITHUB_REPOSITORY}" --workflow ci.yml --branch main --commit "$1" \
               --json status,conclusion,event \
-              --jq '[.[] | select(.event == "push" or .event == "workflow_dispatch")]'); then
-              echo "could not read the ci.yml runs of main ${1}"
-              return 1
-            fi
-            if [ "$(jq '(length == 0) or any(.[]; .status != "completed" or .conclusion == "success")' \
-                   <<<"${runs}")" != true ]; then
-              echo "every ci.yml run of main ${1} concluded without success"
-              return 1
-            fi
+              --jq '[.[] | select(.event == "push" or .event == "workflow_dispatch")][0] |
+                    if .status == "completed" and .conclusion == "success" then "green"
+                    elif .status == "in_progress" or .status == "queued" or .status == "pending" then "pending"
+                    else "unverified" end'
           }
 
           # Whether the round may still start something it would then wait
@@ -1417,8 +1410,21 @@ jobs:
               fi
               timeout -k 5 25 git fetch -q origin main
               main_sha=$(git rev-parse origin/main)
-              if ! accept_check "${main_sha}" || ! main_not_red "${main_sha}"; then
+              if ! accept_check "${main_sha}"; then
                 echo "  not accepting ci run ${ci_run_id} of ${TESTED_SHA} for main ${main_sha}"
+                break
+              fi
+              # Give concurrent CI a short grace. Re-fetch main and check
+              # inputs every try. Fall back to pre-push exact-SHA validation
+              # even on an empty or failed listing.
+              parent_ci=$(main_ci_state "${main_sha}") || parent_ci=unreadable
+              if [ "${parent_ci}" = pending ] && [ "${accept_try}" -lt "${MAX_ACCEPT_TRIES}" ]; then
+                echo "  waiting for main ${main_sha} CI (try ${accept_try}/${MAX_ACCEPT_TRIES})"
+                sleep 30
+                continue
+              fi
+              if [ "${parent_ci}" != green ]; then
+                echo "  not accepting ci run ${ci_run_id} for main ${main_sha}: parent CI ${parent_ci:-unknown}; require exact snapshot CI"
                 break
               fi
               if ! carry_snapshot "${main_sha}"; then
@@ -1451,6 +1457,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Wait for the accepted snapshot's own CI run
+        id: accepted_ci
         # A data-only snapshot accepted onto a newer main (the publication
         # step's rules 1-5) reached main on its CI run on the earlier main.
         # The carried SHA's own exact-SHA run was dispatched right after the
@@ -1549,19 +1556,22 @@ jobs:
       - name: Keep the active provider quarantine
         # The state for the next run: this run's (or the diagnosis's, which adds
         # this run's quarantines to it). refresh.py's lifts (--lifted) are left
-        # out only when this run's snapshot was published, or there was nothing to
-        # publish; a lift whose snapshot did not get through is re-checked by
-        # the next refresh.
+        # out only when this run's snapshot passed all checks, or there was nothing
+        # to publish. A carried snapshot still needs its post-push CI result.
         if: always()
         continue-on-error: true
         env:
           PUBLISHED: ${{ steps.publication.outputs.validated }}
+          ACCEPTED_SHA: ${{ steps.publication.outputs.accepted_sha }}
+          ACCEPTED_CI: ${{ steps.accepted_ci.outcome }}
         run: |
           set -euo pipefail
           state=/tmp/price-quarantine.json
           if [ -s /tmp/price-quarantine-next.json ]; then state=/tmp/price-quarantine-next.json; fi
           lifted=()
-          if [ "${PUBLISHED}" = true ]; then lifted=(--lifted /tmp/price-quarantine-lifted.json); fi
+          if [ "${PUBLISHED}" = true ] && { [ -z "${ACCEPTED_SHA}" ] || [ "${ACCEPTED_CI}" = success ]; }; then
+            lifted=(--lifted /tmp/price-quarantine-lifted.json)
+          fi
           mkdir -p /tmp/price-quarantine-save
           # Expanded only when set: Bash before 4.4 calls an empty array's
           # "${lifted[@]}" unbound under set -u.
