@@ -4,8 +4,8 @@
 -- holds the two equal), and copies of the production tables and indexes it
 -- shares (tr_credit_balance, tr_key_limit, tr_reservation and its indexes
 -- by expiry, by idempotency scope and by authorization, tr_entities,
--- tr_gateway_authorization, tr_generation), which the
--- migration leaves alone. The emulator's databases in CI are made from it
+-- tr_gateway_authorization, tr_generation, tr_settle_outbox and the two
+-- analytics outboxes), which the migration leaves alone. The emulator's databases in CI are made from it
 -- whole.
 --
 -- GoogleSQL, statements separated by semicolons. Section numbers are the
@@ -198,6 +198,70 @@ CREATE TABLE tr_generation (
   terminal_at TIMESTAMP NOT NULL,
   payload STRING(MAX) NOT NULL,
 ) PRIMARY KEY (generation_id);
+
+-- Production's settle intents, as scripts/deploy/migrate_typed_counters.sh
+-- makes the table, word for word; the columns other scripts have added since
+-- are left out, as nothing here names one. The settle writer (section 4.4)
+-- reads, by the prefix authorization_id, whether an authorization has an intent
+-- that is not finished, and writes none. A test holds the two equal, and the
+-- migration leaves it alone.
+CREATE TABLE tr_settle_outbox (
+    authorization_id STRING(64) NOT NULL,
+    intent_kind STRING(16) NOT NULL,
+    settle_origin STRING(16) NOT NULL,
+    reservation_id STRING(64),
+    actual_cost_micro INT64 NOT NULL,
+    selected_endpoint_id STRING(128),
+    model_id STRING(128),
+    selected_usage_type STRING(16),
+    settle_body STRING(MAX),
+    status STRING(24) NOT NULL DEFAULT ('pending'),
+    attempts INT64 NOT NULL DEFAULT (0),
+    last_error STRING(MAX),
+    next_attempt_at TIMESTAMP,
+    lease_owner STRING(64),
+    leased_until TIMESTAMP,
+    created_at TIMESTAMP,
+    updated_at TIMESTAMP,
+    terminal_at TIMESTAMP,
+    auto_refill_workspace_id STRING(64),
+    auto_refill_status STRING(24),
+    auto_refill_attempts INT64 NOT NULL DEFAULT (0),
+    auto_refill_last_error STRING(MAX),
+    auto_refill_next_attempt_at TIMESTAMP,
+    auto_refill_lease_owner STRING(64),
+    auto_refill_leased_until TIMESTAMP,
+    auto_refill_enqueued_at TIMESTAMP,
+    auto_refill_updated_at TIMESTAMP,
+    auto_refill_terminal_at TIMESTAMP,
+    queue_shard INT64 NOT NULL AS (
+      MOD(
+        MOD(FARM_FINGERPRINT(CONCAT(authorization_id, '#', intent_kind)), 16) + 16,
+        16
+      )
+    ) STORED,
+  ) PRIMARY KEY (authorization_id, intent_kind);
+
+-- Production's two analytics outboxes, as
+-- scripts/deploy/migrate_operational_analytics_outbox.sh and
+-- scripts/deploy/migrate_analytics_outbox.sh make them, word for word, but for
+-- their row deletion policies. The settle writer inserts a won settle's
+-- activity event in the first and its benchmark in the second, and reads
+-- neither. A test holds each equal, and the migration leaves them alone.
+CREATE TABLE tr_operational_analytics_outbox (
+    shard INT64 NOT NULL,
+    commit_ts TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp=true),
+    event_kind STRING(32) NOT NULL,
+    event_id STRING(128) NOT NULL,
+    payload STRING(MAX) NOT NULL,
+  ) PRIMARY KEY (shard, commit_ts, event_kind, event_id);
+
+CREATE TABLE tr_analytics_outbox (
+    shard INT64 NOT NULL,
+    commit_ts TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp=true),
+    event_id STRING(128) NOT NULL,
+    payload STRING(MAX) NOT NULL,
+  ) PRIMARY KEY (shard, commit_ts, event_id);
 
 -- Production's entity table, as scripts/deploy/infra.sh creates
 -- it, word for word: the edge reads an enclave's registered boot from it

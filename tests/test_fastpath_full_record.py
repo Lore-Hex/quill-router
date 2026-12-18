@@ -1589,12 +1589,29 @@ def test_the_comparer_requires_what_python_cannot_read_a_generation_without() ->
     ]
 
 
-def test_leased_rows_match_script_and_the_reservation_holds_and_is_charged_nothing() -> None:
-    path = VECTOR_SCRIPT.with_name("leased_row_vectors.py")
-    spec = importlib.util.spec_from_file_location("leased_row_vectors", path)
+def _generator(name: str) -> Any:
+    spec = importlib.util.spec_from_file_location(name, VECTOR_SCRIPT.with_name(f"{name}.py"))
     assert spec is not None and spec.loader is not None
     generator = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(generator)
+    return generator
+
+
+def test_key_usage_vectors_match_script() -> None:
+    generator = _generator("key_usage_vectors")
+    on_disk = generator.OUTPUT.read_text(encoding="utf-8")
+    assert on_disk == generator.render(), (
+        "fastpath/testdata/key_usage_v1.json is stale: run "
+        "PYTHONPATH=src .venv/bin/python scripts/fastpath/key_usage_vectors.py"
+    )
+    vectors = json.loads(on_disk)
+    # Both forms of both usages, and shards other than the first.
+    assert len({statement["sql"] for usage in ("credits", "byok") for statement in vectors[usage]}) == 4
+    assert {entry["shard"] for entry in vectors["shards"]} > {0}
+
+
+def test_leased_rows_match_script_and_the_reservation_holds_and_is_charged_nothing() -> None:
+    generator = _generator("leased_row_vectors")
     on_disk = generator.OUTPUT.read_text(encoding="utf-8")
     assert on_disk == generator.render(), (
         "fastpath/testdata/leased_rows_v1.json is stale: run "
@@ -1613,6 +1630,17 @@ def test_leased_rows_match_script_and_the_reservation_holds_and_is_charged_nothi
         assert tables == [
             "tr_reservation", "tr_gateway_authorization",
             "tr_gateway_authorization", "tr_reservation", "tr_generation",
+        ], case["name"]
+        # What a settle with no intent commits besides, and in this order.
+        booked = [] if case["name"] in {
+            "byok_zero_lease_charge", "zero_charge_credits", "all_optional_fields_absent",
+        } else ["tr_key_limit", "tr_key_limit"]
+        sampled = [] if case["name"] == "synthetic_request" else ["tr_analytics_outbox"]
+        assert [
+            re.search(r"(?:INTO|UPDATE) (tr_\w+) ", statement["sql"])[1]  # type: ignore[index]
+            for statement in case["rest"]
+        ] == [
+            "tr_operational_analytics_outbox", *sampled, *booked, "tr_reservation", "tr_gateway_authorization",
         ], case["name"]
         reservation, authorization = (statement["params"] for statement in case["authorize"])
         assert authorization["lease_id"] == {"type": "STRING", "value": "LEASE-ID"}, case["name"]

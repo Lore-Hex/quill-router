@@ -62,6 +62,7 @@ func TestStatementsAreTheFastPathsTablesAndIndexes(t *testing.T) {
 	want := "tr_credit_balance tr_key_limit tr_reservation tr_reservation_by_expiry tr_reservation_by_idemp " +
 		"tr_reservation_by_authorization tr_gateway_authorization tr_gateway_authorization_by_lease " +
 		"tr_gateway_authorization_by_zero_reap tr_gateway_authorization_by_mark tr_generation " +
+		"tr_settle_outbox tr_operational_analytics_outbox tr_analytics_outbox " +
 		"tr_entities tr_lease tr_lease_by_state tr_lease_by_owner tr_lease_by_id tr_lease_by_retirement " +
 		"tr_lease.admit_floor " +
 		"tr_lease_donor tr_lease_hold " +
@@ -332,6 +333,41 @@ func TestGenerationIsProductions(t *testing.T) {
 	for _, path := range scripts {
 		if found := adds.FindAll(deployScript(t, filepath.Base(path)), -1); len(found) > 0 {
 			t.Errorf("%s adds a column to tr_generation the test does not read: %q", path, found)
+		}
+	}
+}
+
+// TestOutboxesAreProductions holds fastpath.sql's three outboxes to the tables
+// their scripts make (without the two analytics ones' row deletion policies),
+// up to whitespace, and checks that no deploy script adds a column to the
+// analytics ones, which the settle writer inserts into.
+func TestOutboxesAreProductions(t *testing.T) {
+	scripts, err := filepath.Glob(filepath.Join("..", "..", "scripts", "deploy", "*.sh"))
+	if err != nil || len(scripts) == 0 {
+		t.Fatalf("the scripts: %v %v", scripts, err)
+	}
+	for table, script := range map[string]string{
+		"tr_settle_outbox":                "migrate_typed_counters.sh",
+		"tr_operational_analytics_outbox": "migrate_operational_analytics_outbox.sh",
+		"tr_analytics_outbox":             "migrate_analytics_outbox.sh",
+	} {
+		made := regexp.MustCompile(`(?s)"(CREATE TABLE `+table+` \(.*?\) PRIMARY KEY \([^)]*\))("|,\s*ROW DELETION POLICY)`).
+			FindAllSubmatch(deployScript(t, script), -1)
+		if len(made) != 1 {
+			t.Fatalf("%s makes %s %d times", script, table, len(made))
+		}
+		if got, want := ourStatement(t, "CREATE TABLE "+table+" "), words(string(made[0][1])); got != want {
+			t.Errorf("fastpath.sql's %s:\n%s\nproduction's:\n%s", table, got, want)
+		}
+		if table == "tr_settle_outbox" {
+			continue
+		}
+		adds := regexp.MustCompile(`(?im)^.*(ensure_column|add\s+column).*\b` + table + `\b.*$|` +
+			`^.*\b` + table + `\b.*(ensure_column|add\s+column).*$`)
+		for _, path := range scripts {
+			if found := adds.FindAll(deployScript(t, filepath.Base(path)), -1); len(found) > 0 {
+				t.Errorf("%s adds a column to %s the test does not read: %q", path, table, found)
+			}
 		}
 	}
 }

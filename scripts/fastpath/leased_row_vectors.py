@@ -3,11 +3,14 @@
 For every case of full_record_vectors.py this runs the store's own
 _authorize_gateway_leased, then typed_finalize_leased_result with the arguments
 the settle path gave it, and keeps the statements they hand to Spanner: the
-authorization's and its reservation's inserts, and the settle's for the two and
-the generation. The lease's id is LEASE-ID here as its envelope is ENVELOPE.
-The record comparer's tests (fastpath/internal/auditor) run them against the
-Spanner emulator, so its rules are held to what Python writes and not to what
-the record says. tests/test_fastpath_full_record.py holds
+authorization's and its reservation's inserts, the settle's for the two and
+the generation, and the rest of what a settle with no intent commits: the two
+events, the key's usage, first as its windows are current and then as they are
+not, and both rows' retention. The lease's id is LEASE-ID here as its envelope
+is ENVELOPE. The record comparer's tests (fastpath/internal/auditor) and the
+settle writer's (fastpath/internal/store) run them against the Spanner
+emulator, so their rules are held to what Python writes and not to what the
+record says. tests/test_fastpath_full_record.py holds
 fastpath/testdata/leased_rows_v1.json to this script.
 
     PYTHONPATH=src .venv/bin/python scripts/fastpath/leased_row_vectors.py
@@ -34,11 +37,16 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
 from trusted_router import (  # noqa: E402
+    storage_gcp_authorize,
     storage_gcp_batch_dml,
     storage_gcp_counter_dml,
     storage_gcp_request_records,
 )
 from trusted_router.storage_gcp import SpannerStore  # noqa: E402
+from trusted_router.storage_gcp_analytics_outbox import SpannerAnalyticsOutbox  # noqa: E402
+from trusted_router.storage_gcp_operational_analytics_outbox import (  # noqa: E402
+    SpannerOperationalAnalyticsOutbox,
+)
 from trusted_router.storage_models import GatewayAuthorization  # noqa: E402
 
 OUTPUT = ROOT / "fastpath" / "testdata" / "leased_rows_v1.json"
@@ -149,16 +157,63 @@ def _settle_statements(
     return rows
 
 
+class _Commits:
+    """A transaction in which every statement finds its one row, but for a
+    key's whose windows are to be current."""
+
+    def __init__(self) -> None:
+        self.statements: list[dict[str, Any]] = []
+
+    def batch_update(self, statements: Any) -> tuple[SimpleNamespace, list[int]]:
+        self.statements += [_statement(*statement) for statement in statements]
+        return SimpleNamespace(code=0), [1] * len(statements)
+
+    def execute_update(self, sql: str, *, params: dict[str, Any], param_types: dict[str, Any]) -> int:
+        self.statements.append(_statement(sql, params, param_types))
+        return 0 if "day_start >= @day_floor" in sql else 1
+
+
+def _rest_of_the_settle(
+    authorization_id: str, auth: GatewayAuthorization, call: dict[str, Any], settle: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """What the settle commits beside `settle` when no intent is there to
+    finish: as the auditor writes it."""
+    commits = _Commits()
+    store = SimpleNamespace(
+        _param_types=param_types,
+        _database=SimpleNamespace(run_in_transaction=lambda txn, **_kwargs: txn(commits)),
+        _generation_records_enabled=True,
+        _operational_analytics_outbox=SpannerOperationalAnalyticsOutbox(None, param_types),
+        _leased_key_usage_shard_count=lambda _key_hash: 1,
+        generation_store=SimpleNamespace(analytics_outbox=SpannerAnalyticsOutbox(None, param_types)),
+        get_gateway_authorization=lambda wanted: auth if wanted == auth.id else None,
+    )
+    now = dt.datetime.fromisoformat(TERMINAL_AT.replace("Z", "+00:00"))
+    with mock.patch.object(storage_gcp_authorize, "utcnow", lambda: now):
+        done = SpannerStore.typed_finalize_leased_result(
+            store,  # type: ignore[arg-type]
+            authorization_id, **{**call, "mark_intent": None, "start_retention": True},
+        )
+    assert done is not None and done[0].finalized
+    for statement in commits.statements:
+        if "terminal_at" in statement["params"] and " tr_reservation SET settled" not in statement["sql"]:
+            statement["params"]["terminal_at"]["value"] = TERMINAL_AT
+    assert commits.statements[: len(settle)] == settle
+    return commits.statements[len(settle):]
+
+
 def cases() -> list[dict[str, Any]]:
     vectors = _full_record_vectors()
     result = []
     for case in vectors.cases():
         authorization_id, auth, call = vectors.finalize_by_case[case["name"]]
+        settle = _settle_statements(authorization_id, auth, call)
         result.append(
             {
                 "name": case["name"],
                 "authorize": _authorize_statements(auth),
-                "settle": _settle_statements(authorization_id, auth, call),
+                "settle": settle,
+                "rest": _rest_of_the_settle(authorization_id, auth, call, settle),
             }
         )
     return result
