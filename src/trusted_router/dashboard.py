@@ -3875,7 +3875,6 @@ def _organization_node(settings: Settings) -> dict[str, object]:
             {
                 "@type": "ContactPoint",
                 "contactType": "customer support",
-                "email": settings.support_email,
                 "telephone": settings.legal_entity_phone,
                 "url": f"https://{domain}/support",
                 "availableLanguage": ["en"],
@@ -3890,7 +3889,6 @@ def _organization_node(settings: Settings) -> dict[str, object]:
             {
                 "@type": "ContactPoint",
                 "contactType": "sales",
-                "email": settings.support_email,
                 "telephone": settings.legal_entity_phone,
                 "url": f"https://{domain}/contact",
                 "availableLanguage": ["en"],
@@ -4698,7 +4696,6 @@ def public_contact_html(settings: Settings) -> str:
                 "privacy, legal, procurement, billing, and account questions."
             ),
             entity=legal_entity(settings),
-            support_email=settings.support_email,
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
             wallet_signin_href=settings.wallet_signin_href,
@@ -4810,7 +4807,6 @@ def public_support_html(settings: Settings) -> str:
                 "privacy, plugin, security, incident, and responsible disclosure support."
             ),
             entity=legal_entity(settings),
-            support_email=settings.support_email,
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
             wallet_signin_href=settings.wallet_signin_href,

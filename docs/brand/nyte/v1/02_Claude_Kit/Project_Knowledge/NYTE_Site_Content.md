@@ -3,7 +3,7 @@
 Source of truth for copy, figures and claims. Anything not here is a placeholder: put it in [brackets] until a person confirms it. Re-check the live site before publishing figures.
 
 ## Navigation
-Buy: Confidential API (/confidential) · Trusted Cowork (/trusted-cowork) · Reserved tokens (/buy). Sell: Suppliers (/suppliers) · Providers (/providers) · Neocloud accelerator (/neocloud-accelerator). Exchange: Token Index (/index) · Buyer deck (/#deck). CTA: Start building. Footer: Media kit, Privacy, Terms, Exchange overview, Email us (help@trustedrouter.com); regional exchange links (Global, Chicago, SF, Texas, US, Europe, London, Dubai, Riyadh, Hong Kong, Shanghai, Tokyo).
+Buy: Confidential API (/confidential) · Trusted Cowork (/trusted-cowork) · Reserved tokens (/buy). Sell: Suppliers (/suppliers) · Providers (/providers) · Neocloud accelerator (/neocloud-accelerator). Exchange: Token Index (/index) · Buyer deck (/#deck). CTA: Start building. Footer: Media kit, Privacy, Terms, Exchange overview, Contact support (https://trustedrouter.com/support); regional exchange links (Global, Chicago, SF, Texas, US, Europe, London, Dubai, Riyadh, Hong Kong, Shanghai, Tokyo).
 
 ## Home
 - H1: Frontier AI your security, legal and finance teams will all agree on.
@@ -49,7 +49,7 @@ A desktop agent for sensitive work. Frontier models on local files in an open-so
 Pre-sell tokens. Build your neocloud. Two planned facilities (targets, not live): Solar Powered Datacenter — 20 kW, targeted Feb 2027, 1,000 lots · Underwater Datacenter — 1 MW, targeted Aug 2027, 50,000 lots. A lot = 1B tokens over the facility's first 12 months.
 
 ## Naming and legal (media kit)
-Name: NY Token Exchange; short name NYTE; category Enterprise AI inference; powered by TrustedRouter; operator Lore Hex Corp (Delaware); Founder & CEO Joseph Perla; press help@trustedrouter.com. First mention "NY Token Exchange (NYTE)", then NYTE. Logos are not certifications. Badge name to confirm: "Verified Secure" (brand system) vs "Privacy Secured seal" (media kit).
+Name: NY Token Exchange; short name NYTE; category Enterprise AI inference; powered by TrustedRouter; operator Lore Hex Corp (Delaware); Founder & CEO Joseph Perla; press https://trustedrouter.com/support. First mention "NY Token Exchange (NYTE)", then NYTE. Logos are not certifications. Badge name to confirm: "Verified Secure" (brand system) vs "Privacy Secured seal" (media kit).
 
 ## Claims discipline
 Not a securities or crypto exchange · the index is provisional, not for trading · capacity futures and derivatives are planned, not live · utilization and revenue benefits are targets, not guarantees · supplier listing figures are illustrative · location is not proven by attestation · provider logos are not licensed (name them in type).
