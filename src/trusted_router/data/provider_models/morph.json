@@ -65,8 +65,7 @@
       "routable": false,
       "routable_reason": "provider-route-unserved",
       "unserved_held_at": "2026-12-17T13:34:50Z",
-      "unserved_hold_count": 1,
-      "missing_since": "2026-12-17"
+      "unserved_hold_count": 1
     },
     {
       "display_name": "morph-dsv4flash",
@@ -299,6 +298,6 @@
       "cached_input_token_price_per_m": 3000
     }
   ],
-  "generated_at": "2026-12-17T23:56:42Z",
+  "generated_at": "2026-12-18T02:35:39Z",
   "model_count": 12
 }

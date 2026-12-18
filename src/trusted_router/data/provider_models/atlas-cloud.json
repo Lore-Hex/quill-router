@@ -1154,9 +1154,8 @@
       "output_token_price_per_m": 280000,
       "cached_input_token_price_per_m": 28000,
       "pricing_source": "https://api.atlascloud.ai/v1/models",
-      "missing_since": "2026-12-17",
       "routable": false,
-      "routable_reason": "delisted-upstream"
+      "routable_reason": "awaiting-canary"
     },
     {
       "display_name": "DeepSeek V4 Pro",
@@ -3595,7 +3594,8 @@
         }
       ],
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-18"
     },
     {
       "display_name": "MiMo V2.5",
@@ -7250,6 +7250,6 @@
       ]
     }
   ],
-  "generated_at": "2026-12-17T23:56:41Z",
+  "generated_at": "2026-12-18T02:35:39Z",
   "model_count": 217
 }
