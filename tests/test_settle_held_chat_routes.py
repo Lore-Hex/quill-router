@@ -23,7 +23,6 @@ from tests.test_settle_endpoint_missing_here import (
     LYCEUM_ENDPOINT,
     LYCEUM_MODEL,
     LYCEUM_ROW,
-    PRIMARY,
     _authorize,
     _billing_state,
     _body,
@@ -48,6 +47,8 @@ from trusted_router.stage_d import (
 from trusted_router.storage import STORE
 
 ARGS = {"endpoint_id": LYCEUM_ENDPOINT, "model_id": LYCEUM_MODEL}
+# A model no provider has, so no hold or delisting in the real catalog touches it.
+SERVED_MODEL = "fixture/served-chat"
 CANARY = {"routable_reason": "provider-canary-failed"}
 MULTI = {
     "routable_reason": "delisted-upstream", "missing_since": "2026-12-18",
@@ -164,8 +165,9 @@ def test_a_held_route_is_not_offered_to_new_requests_replays_or_other_authorizat
     client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     serve_manifest_rows(monkeypatch, tmp_path, "lyceum", [LYCEUM_ROW])
+    serve_on_fixture_route(monkeypatch, SERVED_MODEL, "mistral", author="mistral")
     prior = _authorize(client, inference_key, "prior", model=LYCEUM_MODEL, provider="lyceum")
-    unrelated = _authorize(client, inference_key, "other", model=PRIMARY)
+    unrelated = _authorize(client, inference_key, "other", model=SERVED_MODEL)
     _hold(monkeypatch, tmp_path, **CANARY)
     assert catalog.endpoint_for_id(LYCEUM_ENDPOINT) is None
     assert not any(e.id == LYCEUM_ENDPOINT for e in catalog.endpoints_for_model(LYCEUM_MODEL))
@@ -206,10 +208,10 @@ def test_a_terminal_naming_only_the_model_takes_a_held_route_last(
     client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     serve_manifest_rows(monkeypatch, tmp_path, "lyceum", [LYCEUM_ROW])
-    served = catalog.endpoints_for_model(PRIMARY)[0]
+    served = serve_on_fixture_route(monkeypatch, SERVED_MODEL, "mistral", author="mistral")
     for default in (served, None):
         prior = _authorize(
-            client, inference_key, f"fallback-{default is None}", model=PRIMARY, models=[PRIMARY, LYCEUM_MODEL],
+            client, inference_key, f"fallback-{default is None}", model=SERVED_MODEL, models=[SERVED_MODEL, LYCEUM_MODEL],
         )
         stored = STORE.get_gateway_authorization(prior["authorization_id"])
         assert stored is not None and LYCEUM_ENDPOINT in stored.candidate_endpoint_ids
@@ -269,7 +271,7 @@ def test_a_stream_authorized_before_the_hold_settles_at_its_stored_price(
     authorized = authorize_stream(key, monkeypatch)
     endpoint_id, aid = authorized["endpoint_id"], authorized["authorization_id"]
     assert db.gateway_authorizations[aid]["pricing_snapshot"]
-    live, other = catalog.MODEL_ENDPOINTS[endpoint_id], f"{PRIMARY}@fixture/prepaid"
+    live, other = catalog.MODEL_ENDPOINTS[endpoint_id], f"{SERVED_MODEL}@mistral/prepaid"
     _hold_endpoint(monkeypatch, endpoint_id)
     body = _settle_body(authorized).model_copy(update={"route_type": "chat.completions"})
     # The primary is not necessarily the route that served: one must be named.
@@ -362,6 +364,27 @@ def test_a_refund_on_a_held_route_leaves_provider_funding_alone(
     result = client.post("/internal/gateway/refund", json={**body, "error_status": 402})
     assert result.status_code == 200, result.text
     assert gateway.ROUTING_STATE.provider_funding_held("lyceum") is not held
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_a_settle_on_a_held_route_leaves_session_affinity_and_speed_alone(
+    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, held: bool,
+) -> None:
+    """Its late settlement must not move a session off the route now serving it."""
+    learned: list[str] = []
+    monkeypatch.setattr(gateway.ROUTING_STATE, "remember", lambda _key, endpoint_id: learned.append(endpoint_id))
+    monkeypatch.setattr(gateway.ROUTING_STATE, "observe", lambda endpoint_id, *_a, **_kw: learned.append(endpoint_id))
+    serve_manifest_rows(monkeypatch, tmp_path, "lyceum", [LYCEUM_ROW])
+    prior = _authorize(client, inference_key, "prior", model=LYCEUM_MODEL, provider="lyceum")
+    _freeze_prices(prior)
+    if held:
+        _hold(monkeypatch, tmp_path, **CANARY)
+    body = _body(prior["authorization_id"], endpoint_id=LYCEUM_ENDPOINT, model_id=LYCEUM_MODEL)
+    result = client.post("/internal/gateway/settle", json={
+        **body, "first_token_seconds": 0.4, "cache_affinity_key": "a" * 64, "cache_affinity_explicit": True,
+    })
+    assert result.status_code == 200, result.text
+    assert learned == ([] if held else [LYCEUM_ENDPOINT] * 2)
 
 
 def test_a_held_route_of_a_provider_with_byok_offers_no_byok(

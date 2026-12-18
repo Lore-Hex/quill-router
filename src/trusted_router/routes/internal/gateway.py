@@ -5679,7 +5679,8 @@ def _settle_gateway_authorization(
         error_status=body.error_status,
         error_type=body.error_type,
     )
-    if success and body.route_type in {"chat.completions", "responses", "messages"}:
+    # A held route is routed to no more, so its settlement teaches routing nothing.
+    if success and not held_route and body.route_type in {"chat.completions", "responses", "messages"}:
         if (body.streamed and not body.usage_estimated and body.first_token_seconds
                 and body.elapsed_seconds and body.elapsed_seconds > body.first_token_seconds
                 and body.output_count > 1):
