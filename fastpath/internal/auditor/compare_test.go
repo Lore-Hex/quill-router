@@ -28,12 +28,13 @@ type compareAlert struct {
 }
 
 type fakeCompareStore struct {
-	mu      sync.Mutex
-	packs   []store.DonePack
-	records map[string][]byte
-	auths   map[string]store.CompareAuthRow
-	res     map[string]store.CompareReservationRow
-	gens    map[string]store.CompareGenerationRow
+	pageHolds int // packs a page ends after for its bytes, or 0
+	mu        sync.Mutex
+	packs     []store.DonePack
+	records   map[string][]byte
+	auths     map[string]store.CompareAuthRow
+	res       map[string]store.CompareReservationRow
+	gens      map[string]store.CompareGenerationRow
 
 	packsErr error
 	recErr   error
@@ -102,7 +103,11 @@ func (s *fakeCompareStore) DonePacks(_ context.Context, start, end time.Time, af
 			cmp.Compare(a.CommitVersion, b.CommitVersion),
 		)
 	})
-	// As the store does: a full page may have another after it.
+	// As the store does: a page ends at its limit, or before it at the bytes it
+	// may hold, and either way may have another after it.
+	if s.pageHolds > 0 {
+		limit = min(limit, s.pageHolds)
+	}
 	matching = matching[:min(len(matching), limit)]
 	return matching, len(matching) == limit, nil
 }
@@ -865,6 +870,16 @@ func TestCompareTakesNoRecordForAnother(t *testing.T) {
 	})
 }
 
+// An id that only the record has is never told: it may be anything.
+func TestCompareNamesAnAuthorizationOnlyOnceARowHasIt(t *testing.T) {
+	onlySettle(t, loadFullRecordVectors(t)[0].Record, func(f *compareFixture, _ vectorRecord) {
+		f.store.write("lease-1", edited(t, string(f.store.records["lease-1"]), func(r map[string]any) {
+			r["authorization_id"], part(r, "authorization")["authorization_id"] = secret, secret
+		}))
+	}).want(t, one(counted{rowMissing: 1, fields: "record.generation.generation_id=1"}),
+		compareAlert{"lease-1 row_missing=authorization diff=record.generation.generation_id", AlertRecordCompareDiff})
+}
+
 // The books' charge is a third side: every other copy agreeing on another is
 // still a difference.
 func TestCompareHoldsTheChargeToTheLeasesBooks(t *testing.T) {
@@ -1184,6 +1199,16 @@ func TestCompareWindowDelayPagesAndBatches(t *testing.T) {
 	if f.store.packCalls != 3 {
 		t.Errorf("a window was read again")
 	}
+
+	// A page its bytes ended before its limit is not the window's last.
+	heavy := newCompareFixture(start.Add(20 * time.Minute))
+	for p := range 5 {
+		done := start.Add(time.Duration(p) * time.Minute)
+		seedSettle(t, heavy.store, fmt.Sprintf("a-%d", p), settleRecord(fmt.Sprintf("a-%d", p), ""), int64(p), done, done.Add(-time.Second))
+	}
+	heavy.store.pageHolds = 2
+	heavy.comparer(t, "node-a").round(context.Background())
+	heavy.want(t, figures(start, 5))
 }
 
 // tenSeconds is a comparer of ten-second windows read ten seconds late: noon's
