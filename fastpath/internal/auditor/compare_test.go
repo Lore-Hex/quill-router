@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -60,7 +61,7 @@ func newFakeCompareStore() *fakeCompareStore {
 	}
 }
 
-func (s *fakeCompareStore) DonePacks(_ context.Context, start, end time.Time, after *store.DonePackCursor, limit int) ([]store.DonePack, error) {
+func (s *fakeCompareStore) DonePacks(_ context.Context, start, end time.Time, after *store.DonePackCursor, limit int) ([]store.DonePack, bool, error) {
 	s.mu.Lock()
 	s.packCalls++
 	call := s.packCalls
@@ -91,7 +92,7 @@ func (s *fakeCompareStore) DonePacks(_ context.Context, start, end time.Time, af
 		hook(call)
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	slices.SortFunc(matching, func(a, b store.DonePack) int {
 		return cmp.Or(
@@ -101,10 +102,9 @@ func (s *fakeCompareStore) DonePacks(_ context.Context, start, end time.Time, af
 			cmp.Compare(a.CommitVersion, b.CommitVersion),
 		)
 	})
-	if len(matching) > limit {
-		matching = matching[:limit]
-	}
-	return matching, nil
+	// As the store does: a full page may have another after it.
+	matching = matching[:min(len(matching), limit)]
+	return matching, len(matching) == limit, nil
 }
 
 func (s *fakeCompareStore) ReadLeaseRecords(_ context.Context, authIDs []string) (map[string][]byte, error) {
@@ -202,16 +202,31 @@ func newCompareFixture(now time.Time) *compareFixture {
 	return f
 }
 
+// sealFor and openTest are the envelopes of these tests, which name what they
+// were sealed for in the clear.
+func sealFor(leaseAuth string, lease store.LeaseRef) string {
+	return strings.Join([]string{"SEALED", leaseAuth, lease.Workspace, lease.LeaseID}, "|")
+}
+
+func openTest(sealed string) (string, store.LeaseRef, bool) {
+	parts := strings.Split(sealed, "|")
+	if len(parts) != 4 || parts[0] != "SEALED" {
+		return "", store.LeaseRef{}, false
+	}
+	return parts[1], store.LeaseRef{Workspace: parts[2], LeaseID: parts[3]}, true
+}
+
 func (f *compareFixture) comparer(t *testing.T, self string, changes ...func(*CompareConfig)) *Comparer {
 	t.Helper()
 	cfg := CompareConfig{
 		Store:     f.store,
 		Members:   f.members,
 		Self:      self,
+		Open:      openTest,
 		Window:    10 * time.Minute,
 		Delay:     10 * time.Minute,
 		Check:     time.Minute,
-		Lookback:  time.Hour,
+		Lookback:  0,
 		PageSize:  100,
 		BatchSize: 100,
 		Rate:      200,
@@ -270,83 +285,163 @@ func loadFullRecordVectors(t *testing.T) []vectorCase {
 	return out
 }
 
-func parseVector(t *testing.T, raw string) fullRecordV1 {
+// The rows of the tests: work done 10 seconds past noon, 5 after its settle
+// began, read 20 minutes past.
+var (
+	compareDone  = time.Date(2026, 10, 14, 12, 0, 10, 0, time.UTC)
+	compareBegan = compareDone.Add(-5 * time.Second)
+	compareNow   = time.Date(2026, 10, 14, 12, 20, 0, 0, time.UTC)
+)
+
+// counted is a summary line's figures.
+type counted struct {
+	start, end                                                             time.Time
+	settles, compared, equal, differing                                    int
+	fields                                                                 string
+	harmless, recordMissing, rowMissing, short                             int
+	reaps, refunds, releases, timed, untimed, over30s, over2m, p99, maxLag int
+	incomplete                                                             bool
+}
+
+func (c counted) line() string {
+	if c.start.IsZero() {
+		c.start = time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC)
+	}
+	if c.end.IsZero() {
+		c.end = c.start.Add(10 * time.Minute)
+	}
+	named := "none"
+	if c.harmless > 0 {
+		named = fmt.Sprintf("generation_created_at=%d", c.harmless)
+	}
+	return fmt.Sprintf("fastpath record compare: window_start=%s window_end=%s settles=%d compared=%d equal=%d "+
+		"differing=%d diff_fields=%s harmless=%d harmless_names=%s record_missing=%d row_missing=%d short=%d "+
+		"reaps=%d refunds=%d releases=%d timed=%d untimed=%d over_30s=%d over_2m=%d p99_ms=%d max_ms=%d complete=%t",
+		c.start.Format(time.RFC3339), c.end.Format(time.RFC3339), c.settles, c.compared, c.equal,
+		c.differing, cmp.Or(c.fields, "none"), c.harmless, named, c.recordMissing, c.rowMissing, c.short,
+		c.reaps, c.refunds, c.releases, c.timed, c.untimed, c.over30s, c.over2m, c.p99, c.maxLag, !c.incomplete)
+}
+
+// one is a window of one settle, timed at 5 seconds.
+func one(c counted) string {
+	c.settles, c.timed, c.p99, c.maxLag = 1, 1, 5000, 5000
+	return c.line()
+}
+
+// vectorRecord is a version 1 record as the tests write its rows from it.
+type vectorRecord struct {
+	AuthorizationID string  `json:"authorization_id"`
+	WorkspaceID     string  `json:"workspace_id"`
+	KeyHash         string  `json:"key_hash"`
+	ReservationID   *string `json:"reservation_id"`
+	Charge          int64   `json:"charge"`
+	UsageType       string  `json:"usage_type"`
+	Authorization   struct {
+		Payload          string  `json:"payload"`
+		Outcome          string  `json:"finalization_outcome"`
+		Cost             int64   `json:"finalized_cost_microdollars"`
+		GatewayRequestID *string `json:"gateway_request_id"`
+	} `json:"authorization"`
+	Generation *struct {
+		GenerationID string    `json:"generation_id"`
+		WorkspaceID  string    `json:"workspace_id"`
+		KeyHash      string    `json:"key_hash"`
+		CreatedAt    time.Time `json:"created_at"`
+		Payload      string    `json:"payload"`
+	} `json:"generation"`
+}
+
+func parseVector(t *testing.T, raw string) vectorRecord {
 	t.Helper()
-	var rec fullRecordV1
+	var rec vectorRecord
 	if err := json.Unmarshal([]byte(raw), &rec); err != nil {
 		t.Fatal(err)
 	}
 	return rec
 }
 
-func toNullString(p *string) spanner.NullString {
+func nullable(p *string) spanner.NullString {
 	if p == nil {
 		return spanner.NullString{}
 	}
-	return spanner.NullString{StringVal: *p, Valid: true}
+	return text(*p)
 }
 
-func toNullInt64(p *int64) spanner.NullInt64 {
-	if p == nil {
-		return spanner.NullInt64{}
-	}
-	return spanner.NullInt64{Int64: *p, Valid: true}
+func text(s string) spanner.NullString { return spanner.NullString{StringVal: s, Valid: true} }
+
+// wonWork is a settle's pending work: its record's digest, and when a front
+// door began to publish it, if it says.
+func wonWork(body []byte, began time.Time) json.RawMessage {
+	digest := sha256.Sum256(body)
+	return encoded(Work{V: 1, Digest: digest[:], PublishBegan: began})
 }
 
-func seedMatchingVector(t *testing.T, s *fakeCompareStore, leaseAuth, raw string, ver int64, doneAt, termAt time.Time) fullRecordV1 {
+// seedSettle has the lease say a settle won with the record raw, and Python's
+// rows agree with it, the generation's time too. The record and the row carry
+// the envelope sealed for the winner.
+func seedSettle(t *testing.T, s *fakeCompareStore, leaseAuth, raw string, ver int64, done, began time.Time) vectorRecord {
 	t.Helper()
 	rec := parseVector(t, raw)
-	s.packs = append(s.packs, store.DonePack{
-		Ref:           store.LeaseRef{Workspace: "ws-1", LeaseID: "l-1"},
-		CommitVersion: ver,
-		WorkDoneAt:    doneAt,
-		Winners:       []store.Winner{{AuthorizationID: leaseAuth, Kind: "settle", Charge: *rec.Charge, RecordID: "o1"}},
-	})
+	lease := store.LeaseRef{Workspace: rec.WorkspaceID, LeaseID: "l-1"}
+	raw = strings.ReplaceAll(raw, "ENVELOPE", sealFor(leaseAuth, lease))
+	rec = parseVector(t, raw)
+	s.packs = append(s.packs, store.DonePack{Ref: lease, CommitVersion: ver, WorkDoneAt: done,
+		Winners: []store.Winner{{AuthorizationID: leaseAuth, Kind: "settle", Charge: rec.Charge, RecordID: "o1",
+			Work: wonWork([]byte(raw), began)}}})
 	s.records[leaseAuth] = []byte(raw)
 	s.auths[rec.AuthorizationID] = store.CompareAuthRow{
-		AuthorizationID:           rec.Authorization.AuthorizationID,
+		AuthorizationID:           rec.AuthorizationID,
+		WorkspaceID:               rec.WorkspaceID,
+		KeyHash:                   rec.KeyHash,
+		ReservationID:             nullable(rec.ReservationID),
 		Settled:                   true,
-		FinalizationOutcome:       toNullString(rec.Authorization.FinalizationOutcome),
-		FinalizedCostMicrodollars: toNullInt64(rec.Authorization.FinalizedCostMicrodollars),
-		GatewayRequestID:          toNullString(rec.Authorization.GatewayRequestID),
-		TerminalAt:                spanner.NullTime{Time: termAt, Valid: true},
-		Payload:                   toNullString(rec.Authorization.Payload),
+		FinalizationOutcome:       text(rec.Authorization.Outcome),
+		FinalizedCostMicrodollars: spanner.NullInt64{Int64: rec.Authorization.Cost, Valid: true},
+		GatewayRequestID:          nullable(rec.Authorization.GatewayRequestID),
+		Payload:                   text(rec.Authorization.Payload),
 	}
-	if rec.ReservationID != nil && *rec.ReservationID != "" {
+	if rec.ReservationID != nil {
 		s.res[*rec.ReservationID] = store.CompareReservationRow{
 			ReservationID:    *rec.ReservationID,
+			AuthorizationID:  text(rec.AuthorizationID),
+			WorkspaceID:      text(rec.WorkspaceID),
+			KeyHash:          text(rec.KeyHash),
 			Settled:          true,
 			ActualMicro:      spanner.NullInt64{Int64: 0, Valid: true},
-			SettledUsageType: toNullString(rec.UsageType),
+			SettledUsageType: text(rec.UsageType),
 		}
 	}
-	if rec.Generation != nil {
-		created, err := time.Parse(time.RFC3339Nano, *rec.Generation.CreatedAt)
-		if err != nil {
-			t.Fatal(err)
-		}
-		s.gens[rec.Generation.GenerationID] = store.CompareGenerationRow{
-			GenerationID: rec.Generation.GenerationID,
-			WorkspaceID:  *rec.Generation.WorkspaceID,
-			KeyHash:      *rec.Generation.KeyHash,
-			CreatedAt:    created,
-			Payload:      *rec.Generation.Payload,
+	if g := rec.Generation; g != nil {
+		s.gens[g.GenerationID] = store.CompareGenerationRow{
+			GenerationID: g.GenerationID, WorkspaceID: g.WorkspaceID, KeyHash: g.KeyHash,
+			CreatedAt: g.CreatedAt, Payload: g.Payload,
 		}
 	}
 	return rec
 }
 
-func mutateJSONField(t *testing.T, raw, key string, value any) string {
+// write has the settle won with another record, whose digest the pack states.
+func (s *fakeCompareStore) write(leaseAuth, body string) {
+	s.records[leaseAuth] = []byte(body)
+	for _, p := range s.packs {
+		for i := range p.Winners {
+			if p.Winners[i].AuthorizationID == leaseAuth {
+				p.Winners[i].Work = wonWork([]byte(body), compareBegan)
+			}
+		}
+	}
+}
+
+// edited is a JSON object changed by change.
+func edited(t *testing.T, raw string, change func(map[string]any)) string {
 	t.Helper()
-	obj, ok := decodeJSONObject(raw)
-	if !ok {
-		t.Fatalf("invalid json object: %s", raw)
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	var obj map[string]any
+	if err := dec.Decode(&obj); err != nil {
+		t.Fatal(err)
 	}
-	if value == deleteKeySentinel {
-		delete(obj, key)
-	} else {
-		obj[key] = value
-	}
+	change(obj)
 	b, err := json.Marshal(obj)
 	if err != nil {
 		t.Fatal(err)
@@ -354,789 +449,898 @@ func mutateJSONField(t *testing.T, raw, key string, value any) string {
 	return string(b)
 }
 
-type sentinelType int
+// part is a member of the record that is an object.
+func part(rec map[string]any, name string) map[string]any { return rec[name].(map[string]any) }
 
-const deleteKeySentinel sentinelType = 1
+// inPayload changes a payload inside a record, the authorization's or the
+// generation's.
+func inPayload(t *testing.T, rec map[string]any, name string, change func(map[string]any)) {
+	t.Helper()
+	of := part(rec, name)
+	of["payload"] = edited(t, of["payload"].(string), change)
+}
 
-func TestCompareFullRecordsV1AllCasesEqualAndSingleFieldDiffs(t *testing.T) {
-	vectors := loadFullRecordVectors(t)
-	doneAt := time.Date(2026, 10, 14, 12, 0, 10, 0, time.UTC)
-	termAt := time.Date(2026, 10, 14, 12, 0, 5, 0, time.UTC)
-	now := time.Date(2026, 10, 14, 12, 20, 0, 0, time.UTC)
-	const wantEqualLine = "fastpath record compare: window_start=2026-10-14T12:00:00Z window_end=2026-10-14T12:10:00Z " +
-		"settles=1 compared=1 equal=1 differing=0 diff_fields=none harmless=0 harmless_names=none " +
-		"record_missing=0 row_missing=0 short=0 reaps=0 refunds=0 releases=0 timed=1 over_30s=0 over_2m=0 " +
-		"p99_ms=5000 max_ms=5000 complete=true"
+// onlySettle seeds the settle of a vector and runs its window.
+func onlySettle(t *testing.T, raw string, change func(f *compareFixture, rec vectorRecord)) *compareFixture {
+	t.Helper()
+	f := newCompareFixture(compareNow)
+	rec := seedSettle(t, f.store, "lease-1", raw, 1, compareDone, compareBegan)
+	if change != nil {
+		change(f, rec)
+	}
+	f.comparer(t, "node-a").round(context.Background())
+	return f
+}
 
-	byName := map[string]vectorCase{}
-	for _, vc := range vectors {
-		byName[vc.Name] = vc
-		t.Run("equal/"+vc.Name, func(t *testing.T) {
-			f := newCompareFixture(now)
-			leaseAuth := "lease-auth-" + vc.Name
-			rec := seedMatchingVector(t, f.store, leaseAuth, vc.Record, 1, doneAt, termAt)
-			if rec.Generation != nil {
+func (f *compareFixture) want(t *testing.T, line string, alerts ...compareAlert) {
+	t.Helper()
+	if !slices.Equal(f.lines, []string{line}) {
+		t.Errorf("lines =\n%q, want\n%q", f.lines, line)
+	}
+	if !slices.Equal(f.alerts, alerts) {
+		t.Errorf("alerts =\n%+v, want\n%+v", f.alerts, alerts)
+	}
+}
+
+// secret stands for what no line and no alert may say.
+const secret = "SECRET-SENTINEL-VALUE-999"
+
+// wantDiffs checks a lone settle that differs in exactly the named fields.
+func (f *compareFixture) wantDiffs(t *testing.T, subject string, fields ...string) {
+	t.Helper()
+	counts := slices.Clone(fields)
+	slices.Sort(counts)
+	for i := range counts {
+		counts[i] += "=1"
+	}
+	f.want(t, one(counted{compared: 1, differing: 1, fields: strings.Join(counts, ",")}),
+		compareAlert{subject + " diff=" + strings.Join(fields, ","), AlertRecordCompareDiff})
+	if said := fmt.Sprint(f.lines, f.alerts); strings.Contains(said, secret) {
+		t.Errorf("a value was written: %s", said)
+	}
+}
+
+func TestCompareFindsEveryVectorEqual(t *testing.T) {
+	for _, vc := range loadFullRecordVectors(t) {
+		t.Run(vc.Name, func(t *testing.T) {
+			f := onlySettle(t, vc.Record, func(_ *compareFixture, rec vectorRecord) {
 				if got := generationIDForAuthorization(rec.AuthorizationID); got != rec.Generation.GenerationID {
 					t.Fatalf("generationIDForAuthorization(%q) = %q, want %q", rec.AuthorizationID, got, rec.Generation.GenerationID)
 				}
-			}
-			f.comparer(t, "node-a").round(context.Background())
-			if len(f.lines) != 1 || f.lines[0] != wantEqualLine {
-				t.Fatalf("lines = %q, want [%q]", f.lines, wantEqualLine)
-			}
-			if len(f.alerts) != 0 {
-				t.Fatalf("alerts = %+v, want none", f.alerts)
-			}
-		})
-	}
-
-	// Spanner PARSE_JSON emits raw UTF-8 rather than ASCII \u escapes, plus key
-	// order and whitespace may differ.
-	t.Run("unicode_and_whitespace_equal", func(t *testing.T) {
-		vc := byName["non_ascii_header_and_tag"]
-		f := newCompareFixture(now)
-		rec := seedMatchingVector(t, f.store, "lease-uni", vc.Record, 1, doneAt, termAt)
-		var obj map[string]any
-		if err := json.Unmarshal([]byte(*rec.Authorization.Payload), &obj); err != nil {
-			t.Fatal(err)
-		}
-		pretty, err := json.MarshalIndent(obj, "", "  ")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if strings.Contains(string(pretty), `\u00fc`) {
-			t.Fatalf("expected raw UTF-8 in marshaled payload, got %s", pretty)
-		}
-		ar := f.store.auths[rec.AuthorizationID]
-		ar.Payload = spanner.NullString{StringVal: string(pretty), Valid: true}
-		f.store.auths[rec.AuthorizationID] = ar
-		f.comparer(t, "node-a").round(context.Background())
-		if len(f.lines) != 1 || f.lines[0] != wantEqualLine {
-			t.Fatalf("lines = %q, want equal line", f.lines)
-		}
-	})
-
-	// Numeric edge cases: 0 vs 0.0 equal; 2^53 vs 2^53+1 distinct; 0 vs "0" distinct.
-	t.Run("json_number_semantics", func(t *testing.T) {
-		if !jsonEqual(json.Number("0"), json.Number("0.0")) {
-			t.Fatal("0 and 0.0 should compare equal")
-		}
-		if jsonEqual(json.Number("9007199254740992"), json.Number("9007199254740993")) {
-			t.Fatal("2^53 and 2^53+1 must differ")
-		}
-		if jsonEqual(json.Number("0"), "0") {
-			t.Fatal("0 and string \"0\" must differ")
-		}
-	})
-
-	// Mutate every compared field one at a time on older_wire_basic.
-	const secret = "SECRET-SENTINEL-VALUE-999"
-	older := byName["older_wire_basic"]
-	checkSingleDiff := func(t *testing.T, vc vectorCase, wantField string, mutate func(f *compareFixture, rec fullRecordV1)) {
-		t.Helper()
-		f := newCompareFixture(now)
-		rec := seedMatchingVector(t, f.store, "lease-"+vc.Name, vc.Record, 1, doneAt, termAt)
-		mutate(f, rec)
-		f.comparer(t, "node-a").round(context.Background())
-		wantLine := fmt.Sprintf(
-			"fastpath record compare: window_start=2026-10-14T12:00:00Z window_end=2026-10-14T12:10:00Z "+
-				"settles=1 compared=1 equal=0 differing=1 diff_fields=%s=1 harmless=0 harmless_names=none "+
-				"record_missing=0 row_missing=0 short=0 reaps=0 refunds=0 releases=0 timed=1 over_30s=0 over_2m=0 "+
-				"p99_ms=5000 max_ms=5000 complete=true", wantField)
-		if len(f.lines) != 1 || f.lines[0] != wantLine {
-			t.Fatalf("field %s:\n got: %q\nwant: %q", wantField, f.lines, wantLine)
-		}
-		if strings.Contains(f.lines[0], secret) {
-			t.Fatalf("summary line leaked field value: %s", f.lines[0])
-		}
-		if len(f.alerts) != 1 || f.alerts[0].what != AlertRecordCompareDiff {
-			t.Fatalf("field %s: alerts = %+v, want 1 diff alert", wantField, f.alerts)
-		}
-		wantSubj := fmt.Sprintf("%s lease_auth=lease-%s diff=%s", rec.AuthorizationID, vc.Name, wantField)
-		if f.alerts[0].subject != wantSubj {
-			t.Fatalf("field %s: alert subject = %q, want %q", wantField, f.alerts[0].subject, wantSubj)
-		}
-		if strings.Contains(f.alerts[0].subject, secret) {
-			t.Fatalf("alert subject leaked field value: %s", f.alerts[0].subject)
-		}
-	}
-
-	colMutations := []struct {
-		name  string
-		field string
-		vc    vectorCase
-		fn    func(f *compareFixture, rec fullRecordV1)
-	}{
-		{"auth_outcome", "authorization.finalization_outcome", older, func(f *compareFixture, rec fullRecordV1) {
-			r := f.store.auths[rec.AuthorizationID]
-			r.FinalizationOutcome = spanner.NullString{StringVal: secret, Valid: true}
-			f.store.auths[rec.AuthorizationID] = r
-		}},
-		{"auth_outcome_null", "authorization.finalization_outcome", older, func(f *compareFixture, rec fullRecordV1) {
-			r := f.store.auths[rec.AuthorizationID]
-			r.FinalizationOutcome = spanner.NullString{}
-			f.store.auths[rec.AuthorizationID] = r
-		}},
-		{"auth_cost", "authorization.finalized_cost_microdollars", older, func(f *compareFixture, rec fullRecordV1) {
-			r := f.store.auths[rec.AuthorizationID]
-			r.FinalizedCostMicrodollars = spanner.NullInt64{Int64: 999, Valid: true}
-			f.store.auths[rec.AuthorizationID] = r
-		}},
-		{"auth_cost_null", "authorization.finalized_cost_microdollars", older, func(f *compareFixture, rec fullRecordV1) {
-			r := f.store.auths[rec.AuthorizationID]
-			r.FinalizedCostMicrodollars = spanner.NullInt64{}
-			f.store.auths[rec.AuthorizationID] = r
-		}},
-		{"auth_gwrid", "authorization.gateway_request_id", older, func(f *compareFixture, rec fullRecordV1) {
-			r := f.store.auths[rec.AuthorizationID]
-			r.GatewayRequestID = spanner.NullString{StringVal: secret, Valid: true}
-			f.store.auths[rec.AuthorizationID] = r
-		}},
-		{"auth_gwrid_null", "authorization.gateway_request_id", older, func(f *compareFixture, rec fullRecordV1) {
-			r := f.store.auths[rec.AuthorizationID]
-			r.GatewayRequestID = spanner.NullString{}
-			f.store.auths[rec.AuthorizationID] = r
-		}},
-		{"auth_gwrid_empty_vs_null", "authorization.gateway_request_id", byName["sync_wire"], func(f *compareFixture, rec fullRecordV1) {
-			r := f.store.auths[rec.AuthorizationID]
-			r.GatewayRequestID = spanner.NullString{StringVal: "", Valid: true}
-			f.store.auths[rec.AuthorizationID] = r
-		}},
-		{"auth_payload_null", "authorization.payload", older, func(f *compareFixture, rec fullRecordV1) {
-			r := f.store.auths[rec.AuthorizationID]
-			r.Payload = spanner.NullString{}
-			f.store.auths[rec.AuthorizationID] = r
-		}},
-		{"auth_payload_bad_json", "authorization.payload", older, func(f *compareFixture, rec fullRecordV1) {
-			r := f.store.auths[rec.AuthorizationID]
-			r.Payload = spanner.NullString{StringVal: "{broken", Valid: true}
-			f.store.auths[rec.AuthorizationID] = r
-		}},
-		{"res_actual_micro", "reservation.actual_micro", older, func(f *compareFixture, rec fullRecordV1) {
-			r := f.store.res[*rec.ReservationID]
-			r.ActualMicro = spanner.NullInt64{Int64: *rec.Charge, Valid: true}
-			f.store.res[*rec.ReservationID] = r
-		}},
-		{"res_actual_micro_null", "reservation.actual_micro", older, func(f *compareFixture, rec fullRecordV1) {
-			r := f.store.res[*rec.ReservationID]
-			r.ActualMicro = spanner.NullInt64{}
-			f.store.res[*rec.ReservationID] = r
-		}},
-		{"res_usage_type", "reservation.settled_usage_type", older, func(f *compareFixture, rec fullRecordV1) {
-			r := f.store.res[*rec.ReservationID]
-			r.SettledUsageType = spanner.NullString{StringVal: "BYOK", Valid: true}
-			f.store.res[*rec.ReservationID] = r
-		}},
-		{"gen_id", "generation.generation_id", older, func(f *compareFixture, rec fullRecordV1) {
-			g := f.store.gens[rec.Generation.GenerationID]
-			g.GenerationID = "gen-wrong"
-			f.store.gens[rec.Generation.GenerationID] = g
-		}},
-		{"gen_workspace_id", "generation.workspace_id", older, func(f *compareFixture, rec fullRecordV1) {
-			g := f.store.gens[rec.Generation.GenerationID]
-			g.WorkspaceID = secret
-			f.store.gens[rec.Generation.GenerationID] = g
-		}},
-		{"gen_key_hash", "generation.key_hash", older, func(f *compareFixture, rec fullRecordV1) {
-			g := f.store.gens[rec.Generation.GenerationID]
-			g.KeyHash = secret
-			f.store.gens[rec.Generation.GenerationID] = g
-		}},
-		// Changing only the column (leaving payload.created_at matching) must NOT be hidden as harmless.
-		{"gen_created_at_col_only", "generation.created_at", older, func(f *compareFixture, rec fullRecordV1) {
-			g := f.store.gens[rec.Generation.GenerationID]
-			g.CreatedAt = time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC)
-			f.store.gens[rec.Generation.GenerationID] = g
-		}},
-		{"gen_payload_bad_json", "generation.payload", older, func(f *compareFixture, rec fullRecordV1) {
-			g := f.store.gens[rec.Generation.GenerationID]
-			g.Payload = "not-json"
-			f.store.gens[rec.Generation.GenerationID] = g
-		}},
-		{"auth_payload_extra_null", "authorization.payload.not_in_the_record", older, func(f *compareFixture, rec fullRecordV1) {
-			r := f.store.auths[rec.AuthorizationID]
-			r.Payload.StringVal = mutateJSONField(t, r.Payload.StringVal, "not_in_the_record", nil)
-			f.store.auths[rec.AuthorizationID] = r
-		}},
-	}
-	for _, m := range colMutations {
-		t.Run("diff/"+m.name, func(t *testing.T) {
-			checkSingleDiff(t, m.vc, m.field, m.fn)
-		})
-	}
-
-	// Mutate every top-level key of authorization.payload and generation.payload one at a time.
-	olderRec := parseVector(t, older.Record)
-	apObj, _ := decodeJSONObject(*olderRec.Authorization.Payload)
-	for k := range apObj {
-		t.Run("diff/auth_payload/"+k, func(t *testing.T) {
-			checkSingleDiff(t, older, "authorization.payload."+k, func(f *compareFixture, rec fullRecordV1) {
-				r := f.store.auths[rec.AuthorizationID]
-				r.Payload.StringVal = mutateJSONField(t, r.Payload.StringVal, k, secret)
-				f.store.auths[rec.AuthorizationID] = r
+				for which, payload := range map[string]string{
+					"authorization": rec.Authorization.Payload, "generation": rec.Generation.Payload,
+				} {
+					listed := map[string]map[string]bool{"authorization": authorizationMembers, "generation": generationMembers}[which]
+					members, ok := decodePayload(payload)
+					if !ok {
+						t.Fatalf("the %s's payload does not decode", which)
+					}
+					for k := range members {
+						if !listed[k] {
+							t.Errorf("Python gives the %s's payload %s, which %sMembers does not list", which, k, which)
+						}
+					}
+				}
 			})
+			f.want(t, one(counted{compared: 1, equal: 1}))
 		})
 	}
-	gpObj, _ := decodeJSONObject(*olderRec.Generation.Payload)
-	for k := range gpObj {
-		t.Run("diff/gen_payload/"+k, func(t *testing.T) {
-			checkSingleDiff(t, older, "generation.payload."+k, func(f *compareFixture, rec fullRecordV1) {
-				g := f.store.gens[rec.Generation.GenerationID]
-				g.Payload = mutateJSONField(t, g.Payload, k, secret)
-				f.store.gens[rec.Generation.GenerationID] = g
+
+	// Spanner's PARSE_JSON writes raw UTF-8, not ASCII escapes, and its own
+	// order of members.
+	t.Run("as_spanner_writes_it", func(t *testing.T) {
+		for _, vc := range loadFullRecordVectors(t) {
+			if vc.Name != "non_ascii_header_and_tag" {
+				continue
+			}
+			f := onlySettle(t, vc.Record, func(f *compareFixture, rec vectorRecord) {
+				row := f.store.auths[rec.AuthorizationID]
+				row.Payload.StringVal = edited(t, row.Payload.StringVal, func(map[string]any) {})
+				if strings.Contains(row.Payload.StringVal, `\u00fc`) || row.Payload.StringVal == rec.Authorization.Payload {
+					t.Fatalf("the row's payload is as the record's: %s", row.Payload.StringVal)
+				}
+				f.store.auths[rec.AuthorizationID] = row
 			})
-		})
-	}
-
-	// Deleting a key from authorization.payload reports that key.
-	t.Run("diff/auth_payload_missing_key", func(t *testing.T) {
-		checkSingleDiff(t, older, "authorization.payload.app_id", func(f *compareFixture, rec fullRecordV1) {
-			r := f.store.auths[rec.AuthorizationID]
-			r.Payload.StringVal = mutateJSONField(t, r.Payload.StringVal, "app_id", deleteKeySentinel)
-			f.store.auths[rec.AuthorizationID] = r
-		})
-	})
-
-	// Null generation in record: absent row is equal; unexpected row at deterministic id is differing.
-	nullGenRec := `{"v":1,"boot":"","kind":"settle","authorization_id":"gwa-null-gen","workspace_id":"ws-1",` +
-		`"key_hash":"k-1","reservation_id":null,"charge":0,"estimate":0,"usage_type":"Credits",` +
-		`"finished_at":"2026-10-14T12:00:00Z","authorization":{"authorization_id":"gwa-null-gen",` +
-		`"payload":"{\"id\":\"gwa-null-gen\",\"settled\":true}","finalization_outcome":"settled",` +
-		`"finalized_cost_microdollars":0,"gateway_request_id":null},"generation":null}`
-	t.Run("null_generation_absent_equal", func(t *testing.T) {
-		f := newCompareFixture(now)
-		seedMatchingVector(t, f.store, "gwa-null-gen", nullGenRec, 1, doneAt, termAt)
-		f.comparer(t, "node-a").round(context.Background())
-		if len(f.lines) != 1 || f.lines[0] != wantEqualLine || len(f.alerts) != 0 {
-			t.Fatalf("lines=%q alerts=%+v", f.lines, f.alerts)
-		}
-	})
-	t.Run("null_generation_unexpected_row", func(t *testing.T) {
-		f := newCompareFixture(now)
-		seedMatchingVector(t, f.store, "gwa-null-gen", nullGenRec, 1, doneAt, termAt)
-		gid := generationIDForAuthorization("gwa-null-gen")
-		f.store.gens[gid] = store.CompareGenerationRow{
-			GenerationID: gid, WorkspaceID: "ws-1", KeyHash: "k-1", CreatedAt: termAt, Payload: `{}`,
-		}
-		f.comparer(t, "node-a").round(context.Background())
-		wantLine := "fastpath record compare: window_start=2026-10-14T12:00:00Z window_end=2026-10-14T12:10:00Z " +
-			"settles=1 compared=1 equal=0 differing=1 diff_fields=generation=1 harmless=0 harmless_names=none " +
-			"record_missing=0 row_missing=0 short=0 reaps=0 refunds=0 releases=0 timed=1 over_30s=0 over_2m=0 " +
-			"p99_ms=5000 max_ms=5000 complete=true"
-		if len(f.lines) != 1 || f.lines[0] != wantLine {
-			t.Fatalf("lines=%q, want %q", f.lines, wantLine)
-		}
-		if len(f.alerts) != 1 || f.alerts[0] != (compareAlert{subject: "gwa-null-gen diff=generation", what: AlertRecordCompareDiff}) {
-			t.Fatalf("alerts=%+v", f.alerts)
+			f.want(t, one(counted{compared: 1, equal: 1}))
 		}
 	})
 }
 
-// The books' charge is a third side: the record and the row agreeing on another
-// is still a difference.
-func TestCompareHoldsTheChargeToTheLeasesBooks(t *testing.T) {
-	doneAt := time.Date(2026, 10, 14, 12, 0, 10, 0, time.UTC)
-	termAt := time.Date(2026, 10, 14, 12, 0, 5, 0, time.UTC)
-	now := time.Date(2026, 10, 14, 12, 20, 0, 0, time.UTC)
-	older := loadFullRecordVectors(t)[0]
+func TestCompareJSONValues(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		change func(f *compareFixture, rec fullRecordV1)
-		want   string
+		a, b string
+		want bool
 	}{
-		{"books_have_another_charge", func(f *compareFixture, _ fullRecordV1) {
-			f.store.packs[0].Winners[0].Charge = 201
-		}, "gwa-vec-older lease_auth=lease-1 diff=record.charge,authorization.finalized_cost_microdollars"},
-		{"record_alone_has_another_charge", func(f *compareFixture, _ fullRecordV1) {
-			f.store.records["lease-1"] = []byte(mutateJSONField(t, older.Record, "charge", json.Number("201")))
-		}, "gwa-vec-older lease_auth=lease-1 diff=record.charge"},
-		{"record_has_no_charge", func(f *compareFixture, _ fullRecordV1) {
-			f.store.records["lease-1"] = []byte(mutateJSONField(t, older.Record, "charge", deleteKeySentinel))
-		}, "gwa-vec-older lease_auth=lease-1 diff=record.charge"},
+		{"0", "0.0", true},
+		{"9007199254740992", "9007199254740993", false},
+		{"0", `"0"`, false},
+		{"null", "null", true},
+		{"null", "false", false},
+		{"null", "[]", false},
+		{"true", "true", true},
+		{`"a"`, `"b"`, false},
+		{`[1,2]`, `[1,2.0]`, true},
+		{`[1,2]`, `[2,1]`, false},
+		{`{"a":1,"b":{"c":[null]}}`, `{"b":{"c":[null]},"a":1}`, true},
+		{`{"a":1}`, `{"a":1,"b":null}`, false},
+		{`{"a":null}`, `{"b":null}`, false},
+		{"1e99999", "1e99998", false},
+	} {
+		wrap := func(v string) any {
+			obj, ok := decodePayload(`{"v":` + v + `}`)
+			if !ok {
+				if v == "1e99999" || v == "1e99998" {
+					return json.Number(v) // no double holds it, so no payload does
+				}
+				t.Fatalf("%s does not decode", v)
+			}
+			return obj["v"]
+		}
+		if got := jsonEqual(wrap(tc.a), wrap(tc.b)); got != tc.want {
+			t.Errorf("jsonEqual(%s, %s) = %t", tc.a, tc.b, got)
+		}
+		if got := jsonEqual(wrap(tc.b), wrap(tc.a)); got != tc.want {
+			t.Errorf("jsonEqual(%s, %s) = %t", tc.b, tc.a, got)
+		}
+	}
+}
+
+// Each of Python's columns and payload members, changed by itself, is the one
+// field reported, and no value is.
+func TestCompareReportsEachFieldOfARow(t *testing.T) {
+	older := loadFullRecordVectors(t)[0].Record
+	const subject = "gwa-vec-older lease_auth=lease-1"
+	auth := func(change func(*store.CompareAuthRow)) func(*compareFixture, vectorRecord) {
+		return func(f *compareFixture, rec vectorRecord) {
+			row := f.store.auths[rec.AuthorizationID]
+			change(&row)
+			f.store.auths[rec.AuthorizationID] = row
+		}
+	}
+	res := func(change func(*store.CompareReservationRow)) func(*compareFixture, vectorRecord) {
+		return func(f *compareFixture, rec vectorRecord) {
+			row := f.store.res[*rec.ReservationID]
+			change(&row)
+			f.store.res[*rec.ReservationID] = row
+		}
+	}
+	gen := func(change func(*store.CompareGenerationRow)) func(*compareFixture, vectorRecord) {
+		return func(f *compareFixture, rec vectorRecord) {
+			row := f.store.gens[rec.Generation.GenerationID]
+			change(&row)
+			f.store.gens[rec.Generation.GenerationID] = row
+		}
+	}
+	null, secretText := spanner.NullString{}, text(secret)
+	for _, tc := range []struct {
+		name, field string
+		change      func(*compareFixture, vectorRecord)
+	}{
+		{"auth_workspace", "authorization.workspace_id", auth(func(r *store.CompareAuthRow) { r.WorkspaceID = secret })},
+		{"auth_key", "authorization.key_hash", auth(func(r *store.CompareAuthRow) { r.KeyHash = secret })},
+		{"auth_outcome", "authorization.finalization_outcome", auth(func(r *store.CompareAuthRow) { r.FinalizationOutcome = secretText })},
+		{"auth_outcome_null", "authorization.finalization_outcome", auth(func(r *store.CompareAuthRow) { r.FinalizationOutcome = null })},
+		{"auth_cost", "authorization.finalized_cost_microdollars", auth(func(r *store.CompareAuthRow) { r.FinalizedCostMicrodollars.Int64 = 999 })},
+		{"auth_cost_null", "authorization.finalized_cost_microdollars", auth(func(r *store.CompareAuthRow) { r.FinalizedCostMicrodollars = spanner.NullInt64{} })},
+		{"auth_request", "authorization.gateway_request_id", auth(func(r *store.CompareAuthRow) { r.GatewayRequestID = secretText })},
+		{"auth_request_null", "authorization.gateway_request_id", auth(func(r *store.CompareAuthRow) { r.GatewayRequestID = null })},
+		{"auth_payload_null", "authorization.payload", auth(func(r *store.CompareAuthRow) { r.Payload = null })},
+		{"auth_payload_broken", "authorization.payload", auth(func(r *store.CompareAuthRow) { r.Payload = text("{broken") })},
+		{"auth_payload_member_twice", "authorization.payload", auth(func(r *store.CompareAuthRow) {
+			r.Payload.StringVal = strings.Replace(r.Payload.StringVal, "{", `{"settled":false,`, 1)
+		})},
+		{"auth_payload_member_gone", "authorization.payload.app_id", auth(func(r *store.CompareAuthRow) {
+			r.Payload.StringVal = edited(t, r.Payload.StringVal, func(p map[string]any) { delete(p, "app_id") })
+		})},
+		{"auth_payload_members_unlisted", "authorization.payload.unlisted", auth(func(r *store.CompareAuthRow) {
+			r.Payload.StringVal = edited(t, r.Payload.StringVal, func(p map[string]any) {
+				p[secret], p["ws_"+secret] = nil, 1
+			})
+		})},
+		{"res_authorization", "reservation.authorization_id", res(func(r *store.CompareReservationRow) { r.AuthorizationID = secretText })},
+		{"res_workspace", "reservation.workspace_id", res(func(r *store.CompareReservationRow) { r.WorkspaceID = secretText })},
+		{"res_key", "reservation.key_hash", res(func(r *store.CompareReservationRow) { r.KeyHash = secretText })},
+		{"res_charged", "reservation.actual_micro", res(func(r *store.CompareReservationRow) { r.ActualMicro.Int64 = 200 })},
+		{"res_charge_null", "reservation.actual_micro", res(func(r *store.CompareReservationRow) { r.ActualMicro = spanner.NullInt64{} })},
+		{"res_usage_type", "reservation.settled_usage_type", res(func(r *store.CompareReservationRow) { r.SettledUsageType = text("BYOK") })},
+		{"gen_workspace", "generation.workspace_id", gen(func(r *store.CompareGenerationRow) { r.WorkspaceID = secret })},
+		{"gen_key", "generation.key_hash", gen(func(r *store.CompareGenerationRow) { r.KeyHash = secret })},
+		{"gen_payload_broken", "generation.payload", gen(func(r *store.CompareGenerationRow) { r.Payload = "not-json" })},
+		{"gen_time_in_the_column", "generation.created_at", gen(func(r *store.CompareGenerationRow) {
+			r.CreatedAt = time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC)
+		})},
+	} {
+		t.Run(tc.name, func(t *testing.T) { onlySettle(t, older, tc.change).wantDiffs(t, subject, tc.field) })
+	}
+
+	rec := parseVector(t, older)
+	for prefix, payload := range map[string]string{
+		"authorization.payload.": rec.Authorization.Payload, "generation.payload.": rec.Generation.Payload,
+	} {
+		changed, _ := decodePayload(payload)
+		for k := range changed {
+			t.Run(prefix+k, func(t *testing.T) {
+				put := func(p map[string]any) { p[k] = secret }
+				change := auth(func(r *store.CompareAuthRow) { r.Payload.StringVal = edited(t, r.Payload.StringVal, put) })
+				if strings.HasPrefix(prefix, "generation") {
+					change = gen(func(r *store.CompareGenerationRow) { r.Payload = edited(t, r.Payload, put) })
+				}
+				onlySettle(t, older, change).wantDiffs(t, subject, prefix+k)
+			})
+		}
+	}
+
+	// A gateway request id that the settle did not have is not an empty one.
+	t.Run("auth_request_empty", func(t *testing.T) {
+		sync := loadFullRecordVectors(t)[2].Record
+		onlySettle(t, sync, auth(func(r *store.CompareAuthRow) { r.GatewayRequestID = text("") })).
+			wantDiffs(t, "gwa-vec-sync lease_auth=lease-1", "authorization.gateway_request_id")
+	})
+}
+
+// A record is held to the pack, to its own shape and to itself before any row.
+func TestCompareReportsWhatIsWrongWithARecord(t *testing.T) {
+	older := loadFullRecordVectors(t)[0].Record
+	const row, pack = "gwa-vec-older lease_auth=lease-1", "lease-1"
+	change := func(change func(map[string]any)) func(*testing.T, string) string {
+		return func(t *testing.T, raw string) string { return edited(t, raw, change) }
+	}
+	replace := func(old, new string) func(*testing.T, string) string {
+		return func(t *testing.T, raw string) string {
+			if strings.Count(raw, old) == 0 {
+				t.Fatalf("the record has no %s", old)
+			}
+			return strings.Replace(raw, old, new, 1)
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		edit    func(*testing.T, string) string
+		subject string
+		fields  []string
+	}{
+		{"empty", change(func(r map[string]any) { clear(r) }), pack, []string{"record.v"}},
+		{"not_json", func(*testing.T, string) string { return "{nope" }, pack, []string{"record.body"}},
+		{"not_an_object", func(*testing.T, string) string { return "[1]" }, pack, []string{"record.body"}},
+		{"not_utf8", replace(`"Credits"`, "\"Cred\xffits\""), pack, []string{"record.body"}},
+		{"a_lone_surrogate", replace(`"Credits"`, `"\ud800"`), pack, []string{"record.body"}},
+		{"charge_twice", replace(`"charge":200`, `"charge":201,"charge":200`), pack, []string{"record.body"}},
+		{"version_twice", replace(`"v":1`, `"v":1,"v":2`), pack, []string{"record.body"}},
+		{"a_payload_member_twice", replace(`\"tokens_prompt\":`, `\"tokens_prompt\":7,\"tokens_prompt\":`), pack,
+			[]string{"record.generation.payload"}},
+		{"no_version", change(func(r map[string]any) { delete(r, "v") }), pack, []string{"record.v"}},
+		{"version_null", change(func(r map[string]any) { r["v"] = nil }), pack, []string{"record.v"}},
+		{"version_2", change(func(r map[string]any) { r["v"] = 2 }), pack, []string{"record.v"}},
+		{"another_kind", change(func(r map[string]any) { r["kind"], r["authorization_id"] = "refund", secret }), pack,
+			[]string{"record.kind"}},
+		{"a_member_in_another_case", replace(`"charge":`, `"Charge":`), pack, []string{"record.charge"}},
+		{"a_member_more", change(func(r map[string]any) { r[secret] = 1 }), pack, []string{"record.unlisted"}},
+		{"no_activity", change(func(r map[string]any) { delete(r, "activity") }), pack, []string{"record.activity"}},
+		{"no_authorization", change(func(r map[string]any) { r["authorization"] = nil }), pack,
+			[]string{"record.authorization.authorization_id"}},
+		{"no_request_id", change(func(r map[string]any) { delete(part(r, "authorization"), "gateway_request_id") }), pack,
+			[]string{"record.authorization.gateway_request_id"}},
+		{"charge_not_whole", change(func(r map[string]any) { r["charge"] = json.Number("200.0") }), pack, []string{"record.charge"}},
+		{"charge_null", change(func(r map[string]any) { r["charge"] = nil }), pack, []string{"record.charge"}},
+		{"another_charge", change(func(r map[string]any) { r["charge"] = 201 }), row, []string{"record.charge"}},
+		{"another_cost", change(func(r map[string]any) { part(r, "authorization")["finalized_cost_microdollars"] = 201 }), row,
+			[]string{"record.authorization.finalized_cost_microdollars"}},
+		{"another_workspace", change(func(r map[string]any) { r["workspace_id"] = secret }), row,
+			[]string{"record.workspace_id", "record.generation.workspace_id"}},
+		{"another_key", change(func(r map[string]any) { r["key_hash"] = secret }), row,
+			[]string{"record.generation.key_hash", "authorization.key_hash", "reservation.key_hash", "generation.key_hash"}},
+		{"another_usage_type", change(func(r map[string]any) { r["usage_type"] = "BYOK" }), row,
+			[]string{"reservation.settled_usage_type"}},
+		{"another_authorization_inside", change(func(r map[string]any) { part(r, "authorization")["authorization_id"] = secret }), row,
+			[]string{"record.authorization.authorization_id"}},
+		{"another_generation_id", change(func(r map[string]any) { part(r, "generation")["generation_id"] = secret }), row,
+			[]string{"record.generation.generation_id"}},
+		{"no_generation", change(func(r map[string]any) { r["generation"] = nil }), row,
+			[]string{"record.finished_at", "generation"}},
+		// The end is the authorization's time and the elapsed milliseconds.
+		{"another_end", change(func(r map[string]any) { r["finished_at"] = "2026-10-14T12:00:09Z" }), row,
+			[]string{"record.finished_at", "record.generation.created_at", "record.generation.payload.created_at"}},
+		{"an_end_too_fine", replace(`"finished_at":"2026-10-14T12:00:01.500000Z"`, `"finished_at":"2026-10-14T12:00:01.5000000001Z"`), row,
+			[]string{"record.finished_at", "record.generation.created_at", "record.generation.payload.created_at"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newCompareFixture(now)
-			rec := seedMatchingVector(t, f.store, "lease-1", older.Record, 1, doneAt, termAt)
-			tc.change(f, rec)
-			f.comparer(t, "node-a").round(context.Background())
-			if want := []compareAlert{{tc.want, AlertRecordCompareDiff}}; !slices.Equal(f.alerts, want) {
-				t.Fatalf("alerts = %+v, want %+v", f.alerts, want)
-			}
-			if len(f.lines) != 1 || !strings.Contains(f.lines[0], " equal=0 differing=1 ") {
-				t.Fatalf("lines = %q", f.lines)
-			}
+			onlySettle(t, older, func(f *compareFixture, _ vectorRecord) {
+				f.store.write("lease-1", tc.edit(t, string(f.store.records["lease-1"])))
+			}).wantDiffs(t, tc.subject, tc.fields...)
 		})
 	}
+
+	// An end nobody settled at, in the record and in Python's generation, the
+	// authorization's time in the row or not.
+	for _, at := range []string{"2026-10-14T12:00:00Z", "2026-10-14T12:00:09Z"} {
+		t.Run("an_end_made_up_everywhere/"+at, func(t *testing.T) {
+			f := onlySettle(t, older, func(f *compareFixture, rec vectorRecord) {
+				const end = "2026-10-14T12:00:09Z"
+				f.store.write("lease-1", edited(t, string(f.store.records["lease-1"]), func(r map[string]any) {
+					r["finished_at"], part(r, "generation")["created_at"] = end, end
+					inPayload(t, r, "generation", func(p map[string]any) { p["created_at"] = end })
+				}))
+				g := f.store.gens[rec.Generation.GenerationID]
+				g.CreatedAt, _ = time.Parse(time.RFC3339, at)
+				g.Payload = edited(t, g.Payload, func(p map[string]any) { p["created_at"] = at })
+				f.store.gens[rec.Generation.GenerationID] = g
+			})
+			fields := []string{"record.finished_at"}
+			if at != "2026-10-14T12:00:00Z" {
+				fields = append(fields, "generation.created_at", "generation.payload.created_at")
+			}
+			f.wantDiffs(t, row, fields...)
+		})
+	}
+}
+
+// What a record names is never what chooses the rows it is compared with.
+func TestCompareTakesNoRecordForAnother(t *testing.T) {
+	older := loadFullRecordVectors(t)[0].Record
+	otherID := generationIDForAuthorization("gwa-other")
+	// two seeds A, the vector, and B, another settle that costs the same.
+	two := func(t *testing.T, workspace string) (*compareFixture, string, string) {
+		f := newCompareFixture(compareNow)
+		seedSettle(t, f.store, "lease-a", older, 1, compareDone, compareBegan)
+		b := strings.NewReplacer("gwa-vec-older", "gwa-other", parseVector(t, older).Generation.GenerationID, otherID,
+			"ws-vec-1", workspace).Replace(older)
+		seedSettle(t, f.store, "lease-b", b, 2, compareDone, compareBegan)
+		return f, string(f.store.records["lease-a"]), string(f.store.records["lease-b"])
+	}
+	run := func(t *testing.T, f *compareFixture, subject string, fields ...string) {
+		t.Helper()
+		f.comparer(t, "node-a").round(context.Background())
+		want := []compareAlert{{subject + " diff=" + strings.Join(fields, ","), AlertRecordCompareDiff}}
+		if !slices.Equal(f.alerts, want) || len(f.lines) != 1 || !strings.Contains(f.lines[0], " compared=2 equal=1 differing=1 ") {
+			t.Fatalf("lines = %q\nalerts = %+v\nwant %+v", f.lines, f.alerts, want)
+		}
+	}
+	t.Run("both_are_equal", func(t *testing.T) {
+		f, _, _ := two(t, "ws-vec-2")
+		f.comparer(t, "node-a").round(context.Background())
+		f.want(t, counted{settles: 2, compared: 2, equal: 2, timed: 2, p99: 5000, maxLag: 5000}.line())
+	})
+	t.Run("not_the_record_that_won", func(t *testing.T) {
+		f, _, b := two(t, "ws-vec-2")
+		f.store.records["lease-a"] = []byte(b)
+		run(t, f, "lease-a", "record.digest")
+	})
+	t.Run("a_record_of_another_workspace_won", func(t *testing.T) {
+		f, _, b := two(t, "ws-vec-2")
+		f.store.write("lease-a", b)
+		run(t, f, "gwa-other lease_auth=lease-a", "record.workspace_id", "authorization.workspace_id",
+			"authorization.payload.fastpath_envelope", "reservation.workspace_id", "generation.workspace_id")
+	})
+	t.Run("a_record_of_the_same_workspace_won", func(t *testing.T) {
+		f, _, b := two(t, "ws-vec-1")
+		f.store.write("lease-a", b)
+		run(t, f, "gwa-other lease_auth=lease-a", "authorization.payload.fastpath_envelope")
+	})
+	t.Run("another_leases_envelope", func(t *testing.T) {
+		f, _, b := two(t, "ws-vec-1")
+		f.store.packs[1].Ref.LeaseID = "l-2"
+		f.store.write("lease-b", b)
+		run(t, f, "gwa-other lease_auth=lease-b", "authorization.payload.fastpath_envelope")
+	})
+	t.Run("no_reservation_in_the_record", func(t *testing.T) {
+		f, a, _ := two(t, "ws-vec-1")
+		f.store.write("lease-a", edited(t, a, func(r map[string]any) { r["reservation_id"] = nil }))
+		res := f.store.res["res-gwa-vec-older"]
+		res.ActualMicro.Int64 = 200
+		f.store.res["res-gwa-vec-older"] = res
+		run(t, f, "gwa-vec-older lease_auth=lease-a", "authorization.reservation_id", "reservation.actual_micro")
+	})
+	t.Run("anothers_reservation_in_the_record", func(t *testing.T) {
+		f, a, _ := two(t, "ws-vec-1")
+		f.store.write("lease-a", edited(t, a, func(r map[string]any) { r["reservation_id"] = "res-gwa-other" }))
+		run(t, f, "gwa-vec-older lease_auth=lease-a", "authorization.reservation_id")
+	})
+	t.Run("anothers_reservation_in_both", func(t *testing.T) {
+		f, a, _ := two(t, "ws-vec-1")
+		f.store.write("lease-a", edited(t, a, func(r map[string]any) { r["reservation_id"] = "res-gwa-other" }))
+		row := f.store.auths["gwa-vec-older"]
+		row.ReservationID = text("res-gwa-other")
+		f.store.auths["gwa-vec-older"] = row
+		run(t, f, "gwa-vec-older lease_auth=lease-a", "reservation.authorization_id")
+	})
+	t.Run("anothers_generation", func(t *testing.T) {
+		f, a, b := two(t, "ws-vec-1")
+		f.store.write("lease-a", edited(t, a, func(r map[string]any) {
+			edited(t, b, func(other map[string]any) { r["generation"] = other["generation"] })
+		}))
+		run(t, f, "gwa-vec-older lease_auth=lease-a", "record.generation.generation_id", "generation.payload.id")
+	})
+	t.Run("anothers_generation_and_none_of_its_own", func(t *testing.T) {
+		f, a, b := two(t, "ws-vec-1")
+		f.store.write("lease-a", edited(t, a, func(r map[string]any) {
+			edited(t, b, func(other map[string]any) { r["generation"] = other["generation"] })
+		}))
+		delete(f.store.gens, generationIDForAuthorization("gwa-vec-older"))
+		f.comparer(t, "node-a").round(context.Background())
+		want := []compareAlert{{"gwa-vec-older lease_auth=lease-a row_missing=generation diff=record.generation.generation_id",
+			AlertRecordCompareDiff}}
+		if !slices.Equal(f.alerts, want) {
+			t.Fatalf("alerts = %+v, want %+v", f.alerts, want)
+		}
+	})
+}
+
+// The books' charge is a third side: every other copy agreeing on another is
+// still a difference.
+func TestCompareHoldsTheChargeToTheLeasesBooks(t *testing.T) {
+	onlySettle(t, loadFullRecordVectors(t)[0].Record, func(f *compareFixture, _ vectorRecord) {
+		f.store.packs[0].Winners[0].Charge = 201
+	}).wantDiffs(t, "gwa-vec-older lease_auth=lease-1", "record.charge", "record.authorization.finalized_cost_microdollars",
+		"record.generation.payload.total_cost_microdollars", "authorization.finalized_cost_microdollars")
 }
 
 // Python's settled UPDATE copies the row's live heartbeat columns into its
 // payload, which no record carries: each is passed over in the row, and is a
-// difference in a record.
+// difference in a record, whatever the row has.
 func TestComparePassesOverTheRowsHeartbeats(t *testing.T) {
-	doneAt := time.Date(2026, 10, 14, 12, 0, 10, 0, time.UTC)
-	termAt := time.Date(2026, 10, 14, 12, 0, 5, 0, time.UTC)
-	now := time.Date(2026, 10, 14, 12, 20, 0, 0, time.UTC)
-	older := loadFullRecordVectors(t)[0]
+	older := loadFullRecordVectors(t)[0].Record
+	live := func(p map[string]any) { p["heartbeat"] = nil }
 	for _, field := range []string{
 		"heartbeat_seq", "heartbeat_at", "heartbeat_hash", "started_at", "selected_endpoint_id", "delivered_usage",
 	} {
-		t.Run(field, func(t *testing.T) {
-			f := newCompareFixture(now)
-			rec := seedMatchingVector(t, f.store, "lease-1", older.Record, 1, doneAt, termAt)
-			r := f.store.auths[rec.AuthorizationID]
-			r.Payload.StringVal = mutateJSONField(t, r.Payload.StringVal, field, "live")
-			f.store.auths[rec.AuthorizationID] = r
-			f.comparer(t, "node-a").round(context.Background())
-			if len(f.alerts) != 0 || len(f.lines) != 1 || !strings.Contains(f.lines[0], " equal=1 differing=0 ") {
-				t.Fatalf("in the row alone: lines = %q, alerts = %+v", f.lines, f.alerts)
-			}
-
-			f = newCompareFixture(now)
-			rec = seedMatchingVector(t, f.store, "lease-1", older.Record, 1, doneAt, termAt)
-			auth := *rec.Authorization.Payload
-			var raw map[string]any
-			if err := json.Unmarshal([]byte(older.Record), &raw); err != nil {
-				t.Fatal(err)
-			}
-			raw["authorization"].(map[string]any)["payload"] = mutateJSONField(t, auth, field, "live")
-			body, err := json.Marshal(raw)
-			if err != nil {
-				t.Fatal(err)
-			}
-			f.store.records["lease-1"] = body
-			f.comparer(t, "node-a").round(context.Background())
-			want := []compareAlert{{"gwa-vec-older lease_auth=lease-1 diff=authorization.payload." + field, AlertRecordCompareDiff}}
-			if !slices.Equal(f.alerts, want) {
-				t.Fatalf("in the record: alerts = %+v, want %+v", f.alerts, want)
-			}
-		})
+		live = func(p map[string]any) { p[field] = "live" }
+		inRow := func(f *compareFixture, rec vectorRecord) {
+			row := f.store.auths[rec.AuthorizationID]
+			row.Payload.StringVal = edited(t, row.Payload.StringVal, live)
+			f.store.auths[rec.AuthorizationID] = row
+		}
+		inRecord := func(f *compareFixture, _ vectorRecord) {
+			f.store.write("lease-1", edited(t, string(f.store.records["lease-1"]),
+				func(r map[string]any) { inPayload(t, r, "authorization", live) }))
+		}
+		t.Run(field+"/row", func(t *testing.T) { onlySettle(t, older, inRow).want(t, one(counted{compared: 1, equal: 1})) })
+		for name, change := range map[string]func(*compareFixture, vectorRecord){
+			"record": inRecord,
+			"both":   func(f *compareFixture, rec vectorRecord) { inRow(f, rec); inRecord(f, rec) },
+		} {
+			t.Run(field+"/"+name, func(t *testing.T) {
+				onlySettle(t, older, change).wantDiffs(t, "gwa-vec-older lease_auth=lease-1", "record.authorization.payload."+field)
+			})
+		}
 	}
 }
 
-// The generation's time is excused only when the row has exactly its
-// authorization's and the record exactly its own finish.
-func TestCompareReportsAGenerationTimeItCannotExplain(t *testing.T) {
-	doneAt := time.Date(2026, 10, 14, 12, 0, 10, 0, time.UTC)
-	termAt := time.Date(2026, 10, 14, 12, 0, 5, 0, time.UTC)
-	now := time.Date(2026, 10, 14, 12, 20, 0, 0, time.UTC)
-	older := loadFullRecordVectors(t)[0]
-	const both = "generation.created_at,generation.payload.created_at"
-	for _, tc := range []struct {
-		name   string
-		column time.Time
-		inBody string
-		record func(raw map[string]any)
-		want   string
-	}{
-		{name: "another_time_in_both", column: time.Date(2026, 10, 14, 12, 0, 7, 0, time.UTC),
-			inBody: "2026-10-14T12:00:07Z", want: both},
-		{name: "another_time_in_the_column", column: time.Date(2026, 10, 14, 12, 0, 7, 0, time.UTC),
-			inBody: "2026-10-14T12:00:00Z", want: both},
-		{name: "another_time_in_the_payload", column: time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC),
-			inBody: "2026-10-14T12:00:07Z", want: both},
-		{name: "the_record_is_not_at_its_own_finish", column: time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC),
-			inBody: "2026-10-14T12:00:00Z", want: both,
-			record: func(raw map[string]any) { raw["finished_at"] = "2026-10-14T12:00:09Z" }},
-		{name: "the_records_column_has_another_time", column: time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC),
-			inBody: "2026-10-14T12:00:00Z", want: both,
-			record: func(raw map[string]any) {
-				raw["generation"].(map[string]any)["created_at"] = "2026-10-14T12:00:09Z"
-			}},
-		{name: "the_records_payload_has_another_time", column: time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC),
-			inBody: "2026-10-14T12:00:00Z", want: both,
-			record: func(raw map[string]any) {
-				gen := raw["generation"].(map[string]any)
-				gen["payload"] = strings.Replace(gen["payload"].(string),
-					"2026-10-14T12:00:01.500000Z", "2026-10-14T12:00:09Z", 1)
-			}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newCompareFixture(now)
-			rec := seedMatchingVector(t, f.store, "lease-1", older.Record, 1, doneAt, termAt)
+// Python gives the generation its authorization's time. Only that one, in the
+// column and the payload both, is harmless, and only by itself.
+func TestCompareExcusesTheAuthorizationsTimeAlone(t *testing.T) {
+	older := loadFullRecordVectors(t)[0].Record
+	const subject = "gwa-vec-older lease_auth=lease-1"
+	noon := time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC)
+	at := func(column time.Time, stated string) func(f *compareFixture, rec vectorRecord) {
+		return func(f *compareFixture, rec vectorRecord) {
 			g := f.store.gens[rec.Generation.GenerationID]
-			g.CreatedAt = tc.column
-			g.Payload = mutateJSONField(t, g.Payload, "created_at", tc.inBody)
+			g.CreatedAt = column
+			g.Payload = edited(t, g.Payload, func(p map[string]any) { p["created_at"] = stated })
 			f.store.gens[rec.Generation.GenerationID] = g
-			if tc.record != nil {
-				var raw map[string]any
-				if err := json.Unmarshal([]byte(older.Record), &raw); err != nil {
-					t.Fatal(err)
-				}
-				tc.record(raw)
-				body, err := json.Marshal(raw)
-				if err != nil {
-					t.Fatal(err)
-				}
-				f.store.records["lease-1"] = body
-			}
-			f.comparer(t, "node-a").round(context.Background())
-			want := []compareAlert{{"gwa-vec-older lease_auth=lease-1 diff=" + tc.want, AlertRecordCompareDiff}}
-			if !slices.Equal(f.alerts, want) {
-				t.Fatalf("alerts = %+v, want %+v", f.alerts, want)
-			}
+		}
+	}
+	onlySettle(t, older, at(noon, "2026-10-14T12:00:00Z")).want(t, one(counted{compared: 1, harmless: 1}))
+	for name, change := range map[string]func(*compareFixture, vectorRecord){
+		"another_in_both":       at(noon.Add(7*time.Second), "2026-10-14T12:00:07Z"),
+		"another_in_the_column": at(noon.Add(7*time.Second), "2026-10-14T12:00:00Z"),
+		"another_in_the_body":   at(noon, "2026-10-14T12:00:07Z"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			onlySettle(t, older, change).wantDiffs(t, subject, "generation.created_at", "generation.payload.created_at")
 		})
 	}
+	t.Run("beside_a_difference", func(t *testing.T) {
+		onlySettle(t, older, func(f *compareFixture, rec vectorRecord) {
+			at(noon, "2026-10-14T12:00:00Z")(f, rec)
+			g := f.store.gens[rec.Generation.GenerationID]
+			g.KeyHash = secret
+			f.store.gens[rec.Generation.GenerationID] = g
+		}).wantDiffs(t, subject, "generation.key_hash")
+	})
 }
 
-func TestCompareHarmlessGenerationCreatedAt(t *testing.T) {
-	older := loadFullRecordVectors(t)[0]
-	doneAt := time.Date(2026, 10, 14, 12, 0, 10, 0, time.UTC)
-	termAt := time.Date(2026, 10, 14, 12, 0, 5, 0, time.UTC)
-	now := time.Date(2026, 10, 14, 12, 20, 0, 0, time.UTC)
-
-	f := newCompareFixture(now)
-	rec := seedMatchingVector(t, f.store, "gwa-vec-older", older.Record, 1, doneAt, termAt)
-	g := f.store.gens[rec.Generation.GenerationID]
-	g.CreatedAt = time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC)
-	g.Payload = mutateJSONField(t, g.Payload, "created_at", "2026-10-14T12:00:00Z")
-	f.store.gens[rec.Generation.GenerationID] = g
-	f.comparer(t, "node-a").round(context.Background())
-	want := "fastpath record compare: window_start=2026-10-14T12:00:00Z window_end=2026-10-14T12:10:00Z " +
-		"settles=1 compared=1 equal=0 differing=0 diff_fields=none harmless=1 harmless_names=generation_created_at=1 " +
-		"record_missing=0 row_missing=0 short=0 reaps=0 refunds=0 releases=0 timed=1 over_30s=0 over_2m=0 " +
-		"p99_ms=5000 max_ms=5000 complete=true"
-	if len(f.lines) != 1 || f.lines[0] != want || len(f.alerts) != 0 {
-		t.Fatalf("lines=%q alerts=%+v", f.lines, f.alerts)
-	}
-
-	// Harmless diff alongside a real diff still counts as differing and alerts only the real diff.
-	f2 := newCompareFixture(now)
-	rec2 := seedMatchingVector(t, f2.store, "gwa-vec-older", older.Record, 1, doneAt, termAt)
-	g2 := f2.store.gens[rec2.Generation.GenerationID]
-	g2.CreatedAt = time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC)
-	g2.Payload = mutateJSONField(t, g2.Payload, "created_at", "2026-10-14T12:00:00Z")
-	g2.WorkspaceID = "ws-other"
-	f2.store.gens[rec2.Generation.GenerationID] = g2
-	f2.comparer(t, "node-a").round(context.Background())
-	want2 := "fastpath record compare: window_start=2026-10-14T12:00:00Z window_end=2026-10-14T12:10:00Z " +
-		"settles=1 compared=1 equal=0 differing=1 diff_fields=generation.workspace_id=1 harmless=0 harmless_names=none " +
-		"record_missing=0 row_missing=0 short=0 reaps=0 refunds=0 releases=0 timed=1 over_30s=0 over_2m=0 " +
-		"p99_ms=5000 max_ms=5000 complete=true"
-	if len(f2.lines) != 1 || f2.lines[0] != want2 {
-		t.Fatalf("lines=%q, want %q", f2.lines, want2)
-	}
-	if len(f2.alerts) != 1 || f2.alerts[0] != (compareAlert{subject: "gwa-vec-older diff=generation.workspace_id", what: AlertRecordCompareDiff}) {
-		t.Fatalf("alerts=%+v", f2.alerts)
+// The end is Python's: the authorization's time and the elapsed milliseconds,
+// or that time alone where a datetime cannot hold the sum.
+func TestCompareWorksOutAnEndAsPythonDoes(t *testing.T) {
+	for _, tc := range []struct {
+		created string
+		elapsed any
+		want    string
+	}{
+		{"2026-10-14T12:00:00Z", json.Number("1500"), "2026-10-14T12:00:01.5Z"},
+		{"2026-10-14T12:00:00.000001Z", json.Number("1"), "2026-10-14T12:00:00.001001Z"},
+		{"2026-10-14T12:00:00Z", nil, "2026-10-14T12:00:00Z"},
+		{"2026-10-14T12:00:00Z", json.Number("0"), "2026-10-14T12:00:00Z"},
+		{"2026-10-14T12:00:00Z", json.Number("-5"), "2026-10-14T12:00:00Z"},
+		{"9999-12-31T23:59:58.999999Z", json.Number("1000"), "9999-12-31T23:59:59.999999Z"},
+		{"9999-12-31T23:59:58.999999Z", json.Number("1001"), "9999-12-31T23:59:58.999999Z"},
+		{"2026-10-14T12:00:00Z", json.Number("99999999999999999999999999"), "2026-10-14T12:00:00Z"},
+		{"2026-10-14T12:00:00Z", json.Number("1.5"), ""},
+		{"2026-10-14T12:00:00Z", "1500", ""},
+		{"2026-10-14T12:00:00.0000001Z", nil, ""},
+		{"noon", nil, ""},
+	} {
+		rec := fullRecordV1{generation: &fullRecordGeneration{payload: map[string]any{"elapsed_milliseconds": tc.elapsed}}}
+		rec.authorization.payload = map[string]any{"created_at": tc.created}
+		_, finished, err := rec.times()
+		if tc.want == "" {
+			if err == nil {
+				t.Errorf("%s and %v: %v, want an error", tc.created, tc.elapsed, finished)
+			}
+			continue
+		}
+		if err != nil || finished.Format(time.RFC3339Nano) != tc.want {
+			t.Errorf("%s and %v: %v, %v, want %s", tc.created, tc.elapsed, finished, err, tc.want)
+		}
 	}
 }
 
-func makeV1Record(authID, resID, genID string) string {
-	resJSON := "null"
+// settleRecord is a small version 1 record of a settle of 10.
+func settleRecord(authID, resID string) string {
+	var reservation any
 	if resID != "" {
-		resJSON = fmt.Sprintf("%q", resID)
+		reservation = resID
 	}
-	authPayload := fmt.Sprintf(`{"id":%q,"settled":true}`, authID)
-	genPayload := fmt.Sprintf(`{"id":%q}`, genID)
-	return fmt.Sprintf(`{"v":1,"boot":"","kind":"settle","authorization_id":%q,"workspace_id":"ws-1",`+
-		`"key_hash":"k-1","reservation_id":%s,"charge":10,"estimate":100,"usage_type":"Credits",`+
-		`"finished_at":"2026-10-14T12:00:01Z","authorization":{"authorization_id":%q,`+
-		`"payload":%q,"finalization_outcome":"settled",`+
-		`"finalized_cost_microdollars":10,"gateway_request_id":null},"generation":{"generation_id":%q,`+
-		`"workspace_id":"ws-1","key_hash":"k-1","created_at":"2026-10-14T12:00:01Z",`+
-		`"payload":%q}}`, authID, resJSON, authID, authPayload, genID, genPayload)
+	const at = "2026-10-14T12:00:01Z"
+	genID := generationIDForAuthorization(authID)
+	return string(encoded(map[string]any{
+		"v": 1, "boot": nil, "kind": "settle", "authorization_id": authID, "workspace_id": "ws-1", "key_hash": "k-1",
+		"reservation_id": reservation, "charge": 10, "estimate": 100, "usage_type": "Credits", "finished_at": at,
+		"authorization": map[string]any{"authorization_id": authID, "finalization_outcome": "settled",
+			"finalized_cost_microdollars": 10, "gateway_request_id": nil,
+			"payload": string(encoded(map[string]any{"id": authID, "created_at": at, "fastpath_envelope": "ENVELOPE"}))},
+		"generation": map[string]any{"generation_id": genID, "workspace_id": "ws-1", "key_hash": "k-1", "created_at": at,
+			"payload": string(encoded(map[string]any{"id": genID, "created_at": at, "total_cost_microdollars": 10}))},
+		"activity": nil, "benchmark": nil, "key_usage": nil,
+	}))
 }
 
 func TestCompareCountsKindsMissingAndShort(t *testing.T) {
-	doneAt := time.Date(2026, 10, 14, 12, 1, 0, 0, time.UTC)
-	termAt := time.Date(2026, 10, 14, 12, 0, 58, 0, time.UTC)
-	now := time.Date(2026, 10, 14, 12, 20, 0, 0, time.UTC)
-	f := newCompareFixture(now)
-
-	seedMatchingVector(t, f.store, "a-eq", makeV1Record("a-eq", "r-eq", "g-eq"), 1, doneAt, termAt)
-	seedMatchingVector(t, f.store, "a-no-auth", makeV1Record("a-no-auth", "r-no-auth", "g-no-auth"), 2, doneAt, termAt)
-	delete(f.store.auths, "a-no-auth")
-	seedMatchingVector(t, f.store, "a-open-auth", makeV1Record("a-open-auth", "r-open-auth", "g-open-auth"), 3, doneAt, termAt)
-	openA := f.store.auths["a-open-auth"]
-	openA.Settled = false
-	f.store.auths["a-open-auth"] = openA
-	seedMatchingVector(t, f.store, "a-no-res", makeV1Record("a-no-res", "r-no-res", "g-no-res"), 4, doneAt, termAt)
-	delete(f.store.res, "r-no-res")
-	seedMatchingVector(t, f.store, "a-open-res", makeV1Record("a-open-res", "r-open-res", "g-open-res"), 5, doneAt, termAt)
-	openR := f.store.res["r-open-res"]
-	openR.Settled = false
-	f.store.res["r-open-res"] = openR
-	seedMatchingVector(t, f.store, "a-no-gen", makeV1Record("a-no-gen", "r-no-gen", "g-no-gen"), 6, doneAt, termAt)
-	delete(f.store.gens, "g-no-gen")
-
-	extra := []store.Winner{
-		{AuthorizationID: "a-no-rec", Kind: "settle", Charge: 5, RecordID: "o1"},
-		{AuthorizationID: "a-short", Kind: "settle", Charge: 5, RecordID: "o2"},
-		{AuthorizationID: "a-v2", Kind: "settle", Charge: 5, RecordID: "o3"},
-		{AuthorizationID: "a-bad-json", Kind: "settle", Charge: 5, RecordID: "o4"},
-		{AuthorizationID: "a-v-null", Kind: "settle", Charge: 5, RecordID: "o5"},
-		{AuthorizationID: "a-bad-kind", Kind: "settle", Charge: 5, RecordID: "o6"},
-		{AuthorizationID: "rp-1", Kind: "reap", Charge: 0, RecordID: "o7"},
-		{AuthorizationID: "rp-2", Kind: "reap", Charge: 1, RecordID: "o8"},
-		{AuthorizationID: "rf-1", Kind: "refund", Charge: 0, RecordID: "o9"},
-		{AuthorizationID: "rf-2", Kind: "refund", Charge: 0, RecordID: "o10"},
-		{AuthorizationID: "rf-3", Kind: "refund", Charge: 0, RecordID: "o11"},
-		{AuthorizationID: "rl-1", Kind: "release", Charge: 0, RecordID: "o12"},
+	f := newCompareFixture(compareNow)
+	seed := func(id string, ver int64) {
+		seedSettle(t, f.store, id, settleRecord(id, "r-"+id), ver, compareDone, compareBegan)
 	}
-	f.store.packs = append(f.store.packs, store.DonePack{
-		Ref: store.LeaseRef{Workspace: "ws-1", LeaseID: "l-1"}, CommitVersion: 7, WorkDoneAt: doneAt, Winners: extra,
-	})
-	f.store.records["a-short"] = []byte(`{"boot":"","kind":"settle","authorization_id":"a-short","workspace_id":"ws-1","charge":5,"estimate":10}`)
-	f.store.records["a-v2"] = []byte(`{"v":2,"authorization_id":"a-v2"}`)
-	f.store.records["a-bad-json"] = []byte(`{nope`)
-	f.store.records["a-v-null"] = []byte(`{"v":null}`)
-	f.store.records["a-bad-kind"] = []byte(`{"v":1,"kind":"refund","authorization_id":"a-bad-kind"}`)
+	for i, id := range []string{"a-eq", "a-no-auth", "a-open-auth", "a-no-res", "a-open-res", "a-no-gen", "a-no-rows-left"} {
+		seed(id, int64(i+1))
+	}
+	delete(f.store.auths, "a-no-auth")
+	openAuth := f.store.auths["a-open-auth"]
+	openAuth.Settled = false
+	f.store.auths["a-open-auth"] = openAuth
+	delete(f.store.res, "r-a-no-res")
+	openRes := f.store.res["r-a-open-res"]
+	openRes.Settled = false
+	f.store.res["r-a-open-res"] = openRes
+	delete(f.store.gens, generationIDForAuthorization("a-no-gen"))
+	// Another path refunded it: no generation, and its money differs too.
+	refunded := f.store.auths["a-no-rows-left"]
+	refunded.FinalizationOutcome, refunded.FinalizedCostMicrodollars.Int64 = text("refunded"), 0
+	f.store.auths["a-no-rows-left"] = refunded
+	delete(f.store.res, "r-a-no-rows-left")
+	delete(f.store.gens, generationIDForAuthorization("a-no-rows-left"))
+
+	winners := []store.Winner{
+		{AuthorizationID: "rp-1", Kind: "reap"}, {AuthorizationID: "rp-2", Kind: "reap", Charge: 1},
+		{AuthorizationID: "rf-1", Kind: "refund"}, {AuthorizationID: "rf-2", Kind: "refund"},
+		{AuthorizationID: "rf-3", Kind: "refund"}, {AuthorizationID: "rl-1", Kind: "release"},
+		{AuthorizationID: "a-no-rec", Kind: "settle", Charge: 5, Work: wonWork(nil, compareBegan)},
+		{AuthorizationID: "a-no-work", Kind: "settle", Charge: 5, Work: json.RawMessage(`{"v":1}`)},
+		{AuthorizationID: "a-short", Kind: "settle", Charge: 5}, {AuthorizationID: "a-load", Kind: "settle", Charge: 5},
+		{AuthorizationID: "a-not-short", Kind: "settle", Charge: 5},
+	}
+	f.store.packs = append(f.store.packs, store.DonePack{Ref: store.LeaseRef{Workspace: "ws-1", LeaseID: "l-1"},
+		CommitVersion: 8, WorkDoneAt: compareDone, Winners: winners})
+	f.store.records["a-no-work"] = []byte(settleRecord("a-no-work", ""))
+	const short = `{"boot":null,"kind":"settle","authorization_id":"a-short","workspace_id":"ws-1","generation_id":null,` +
+		`"model":"m","charge":5,"estimate":10}`
+	f.store.write("a-short", short)
+	f.store.write("a-load", `{"boot":"AAAA","charge":5,"request":"r-1"}`)
+	f.store.write("a-not-short", strings.Replace(short, `"model":"m",`, "", 1))
 
 	f.comparer(t, "node-a").round(context.Background())
-	want := "fastpath record compare: window_start=2026-10-14T12:00:00Z window_end=2026-10-14T12:10:00Z " +
-		"settles=12 compared=4 equal=1 differing=3 diff_fields=record.body=1,record.kind=1,record.v=1 " +
-		"harmless=0 harmless_names=none record_missing=1 row_missing=5 short=2 reaps=2 refunds=3 releases=1 " +
-		"timed=1 over_30s=0 over_2m=0 p99_ms=2000 max_ms=2000 complete=true"
-	if len(f.lines) != 1 || f.lines[0] != want {
-		t.Fatalf("got:\n%q\nwant:\n%q", f.lines, want)
-	}
-	wantAlerts := []compareAlert{
-		{"a-no-auth row_missing=authorization", AlertRecordCompareDiff},
-		{"a-open-auth row_missing=authorization_unsettled", AlertRecordCompareDiff},
-		{"a-no-res row_missing=reservation", AlertRecordCompareDiff},
-		{"a-open-res row_missing=reservation_unsettled", AlertRecordCompareDiff},
-		{"a-no-gen row_missing=generation", AlertRecordCompareDiff},
-		{"a-no-rec record_missing", AlertRecordCompareDiff},
-		{"a-bad-json diff=record.body", AlertRecordCompareDiff},
-		{"a-v-null diff=record.v", AlertRecordCompareDiff},
-		{"a-bad-kind diff=record.kind", AlertRecordCompareDiff},
-	}
-	if !slices.Equal(f.alerts, wantAlerts) {
-		t.Fatalf("alerts =\n%+v\nwant:\n%+v", f.alerts, wantAlerts)
-	}
+	f.want(t, counted{settles: 12, compared: 3, equal: 1, differing: 2, recordMissing: 1, rowMissing: 6, short: 2,
+		fields: "authorization.finalization_outcome=1,authorization.finalized_cost_microdollars=1,record.digest=1,record.v=1",
+		reaps:  2, refunds: 3, releases: 1, timed: 11, untimed: 1, p99: 5000, maxLag: 5000}.line(),
+		compareAlert{"a-no-auth row_missing=authorization", AlertRecordCompareDiff},
+		compareAlert{"a-open-auth row_missing=authorization_unsettled", AlertRecordCompareDiff},
+		compareAlert{"a-no-res row_missing=reservation", AlertRecordCompareDiff},
+		compareAlert{"a-open-res row_missing=reservation_unsettled", AlertRecordCompareDiff},
+		compareAlert{"a-no-gen row_missing=generation", AlertRecordCompareDiff},
+		compareAlert{"a-no-rows-left row_missing=reservation,generation diff=authorization.finalization_outcome," +
+			"authorization.finalized_cost_microdollars", AlertRecordCompareDiff},
+		compareAlert{"a-no-rec record_missing", AlertRecordCompareDiff},
+		compareAlert{"a-no-work diff=record.digest", AlertRecordCompareDiff},
+		compareAlert{"a-not-short diff=record.v", AlertRecordCompareDiff},
+	)
 	if got := strings.Join(f.store.callOrder, ","); got != "packs,records,auths,res,gens" {
-		t.Fatalf("call order = %q, want packs,records,auths,res,gens", got)
+		t.Errorf("call order = %q, want packs,records,auths,res,gens", got)
 	}
-	// Short/missing/malformed were not looked up in authorizations; missing/unsettled auths skipped res/gen.
-	if len(f.store.readAuthIDs) != 1 || len(f.store.readAuthIDs[0]) != 6 {
-		t.Fatalf("readAuthIDs = %v, want 6 ids", f.store.readAuthIDs)
+	// Only a version 1 record's authorization is read, and only a settled
+	// authorization's reservation and generation.
+	if got := f.store.readAuthIDs; len(got) != 1 || len(got[0]) != 7 {
+		t.Errorf("readAuthIDs = %v, want 7 ids", got)
 	}
-	if len(f.store.readResIDs) != 1 || len(f.store.readResIDs[0]) != 4 {
-		t.Fatalf("readResIDs = %v, want 4 ids", f.store.readResIDs)
+	if got := f.store.readResIDs; len(got) != 1 || len(got[0]) != 5 {
+		t.Errorf("readResIDs = %v, want 5 ids", got)
 	}
-	if len(f.store.readGenIDs) != 1 || len(f.store.readGenIDs[0]) != 4 {
-		t.Fatalf("readGenIDs = %v, want 4 ids", f.store.readGenIDs)
+	if got := f.store.readGenIDs; len(got) != 1 || len(got[0]) != 5 {
+		t.Errorf("readGenIDs = %v, want 5 ids", got)
+	}
+}
+
+// An alert names at most 16 fields, and says how many more there are.
+func TestCompareBoundsAnAlertsFields(t *testing.T) {
+	f := onlySettle(t, loadFullRecordVectors(t)[0].Record, func(f *compareFixture, rec vectorRecord) {
+		row := f.store.auths[rec.AuthorizationID]
+		row.Payload.StringVal = edited(t, row.Payload.StringVal, func(p map[string]any) {
+			i := 0
+			for _, k := range slices.Sorted(func(yield func(string) bool) {
+				for k := range p {
+					if k != "fastpath_envelope" && !yield(k) {
+						return
+					}
+				}
+			}) {
+				if i++; i <= 20 {
+					p[k] = secret
+				}
+			}
+			for i := range 80 {
+				p[fmt.Sprintf("%s-%02d", secret, i)] = 1
+			}
+		})
+		f.store.auths[rec.AuthorizationID] = row
+	})
+	if len(f.alerts) != 1 || !strings.HasSuffix(f.alerts[0].subject, ",+5") ||
+		strings.Count(f.alerts[0].subject, "authorization.payload.") != 16 {
+		t.Fatalf("alerts = %+v", f.alerts)
+	}
+	if strings.Count(f.lines[0], "authorization.payload.") != 21 ||
+		!strings.Contains(f.lines[0], "authorization.payload.unlisted=1") || strings.Contains(fmt.Sprint(f.lines, f.alerts), secret) {
+		t.Fatalf("lines = %q", f.lines)
 	}
 }
 
 func TestCompareTimingAndLateAlert(t *testing.T) {
-	doneAt := time.Date(2026, 10, 14, 12, 5, 0, 0, time.UTC)
-	now := time.Date(2026, 10, 14, 12, 20, 0, 0, time.UTC)
-	f := newCompareFixture(now)
+	f := newCompareFixture(compareNow)
+	done := time.Date(2026, 10, 14, 12, 5, 0, 0, time.UTC)
 	var ver int64
-	addLag := func(name string, lag *time.Duration) {
+	seed := func(id string, began time.Time) {
 		ver++
-		aid := "a-" + name
-		seedMatchingVector(t, f.store, aid, makeV1Record(aid, "", "g-"+name), ver, doneAt, doneAt)
-		ar := f.store.auths[aid]
-		if lag == nil {
-			ar.TerminalAt = spanner.NullTime{}
-		} else {
-			ar.TerminalAt = spanner.NullTime{Time: doneAt.Add(-*lag), Valid: true}
-		}
-		f.store.auths[aid] = ar
+		seedSettle(t, f.store, id, settleRecord(id, ""), ver, done, began)
 	}
 	for s := 1; s <= 100; s++ {
-		d := time.Duration(s) * time.Second
-		addLag(fmt.Sprintf("%03d", s), &d)
+		seed(fmt.Sprintf("a-%03d", s), done.Add(-time.Duration(s)*time.Second))
 	}
-	exact2m := 2 * time.Minute
-	over2m := 2*time.Minute + time.Millisecond
-	zero := time.Duration(0)
-	neg := -2 * time.Second
-	addLag("exact2m", &exact2m)
-	addLag("over2m", &over2m)
-	addLag("zero", &zero)
-	addLag("neg", &neg)
-	addLag("noterm", nil)
+	seed("a-exact2m", done.Add(-2*time.Minute))
+	seed("a-over2m", done.Add(-2*time.Minute-time.Millisecond))
+	seed("a-zero", done)
+	// Neither says how long it took: one states no time, one a time after.
+	seed("a-unstated", time.Time{})
+	seed("a-after", done.Add(time.Millisecond))
 
-	f.comparer(t, "node-a", func(c *CompareConfig) {
-		c.PageSize = 200
-		c.BatchSize = 200
-		c.Rate = 1000
-	}).round(context.Background())
-	want := "fastpath record compare: window_start=2026-10-14T12:00:00Z window_end=2026-10-14T12:10:00Z " +
-		"settles=105 compared=105 equal=105 differing=0 diff_fields=none harmless=0 harmless_names=none " +
-		"record_missing=0 row_missing=0 short=0 reaps=0 refunds=0 releases=0 timed=104 over_30s=72 over_2m=1 " +
-		"p99_ms=120000 max_ms=120001 complete=true"
-	if len(f.lines) != 1 || f.lines[0] != want {
-		t.Fatalf("got:\n%q\nwant:\n%q", f.lines, want)
-	}
-	wantAlerts := []compareAlert{{"a-over2m lag_ms=120001", AlertRecordCompareLate}}
-	if !slices.Equal(f.alerts, wantAlerts) {
-		t.Fatalf("alerts = %+v, want %+v", f.alerts, wantAlerts)
-	}
+	f.comparer(t, "node-a", func(c *CompareConfig) { c.PageSize, c.BatchSize, c.Rate = 200, 200, 1000 }).round(context.Background())
+	// 30 seconds exactly is not under 30: 71 of the hundred, and two more.
+	f.want(t, counted{settles: 105, compared: 105, equal: 105, timed: 103, untimed: 2, over30s: 73, over2m: 1,
+		p99: 120000, maxLag: 120001}.line(), compareAlert{"a-over2m lag_ms=120001", AlertRecordCompareLate})
 
-	// Sub-millisecond boundaries, all-negative lags, and > 1h overflow bucket.
+	// A settle is timed whatever became of its record and its rows.
+	late := onlySettle(t, settleRecord("a-gone", ""), func(f *compareFixture, _ vectorRecord) {
+		clear(f.store.records)
+		f.store.packs[0].Winners[0].Work = wonWork(nil, compareDone.Add(-3*time.Minute))
+	})
+	late.want(t, counted{settles: 1, recordMissing: 1, timed: 1, over30s: 1, over2m: 1, p99: 180000, maxLag: 180000}.line(),
+		compareAlert{"lease-1 lag_ms=180000", AlertRecordCompareLate}, compareAlert{"lease-1 record_missing", AlertRecordCompareDiff})
+
+	// Boundaries finer than a millisecond, and the bucket past an hour.
 	var h timingHist
-	h.add(30*time.Second + 500*time.Microsecond)
+	h.add(30*time.Second - time.Nanosecond)
+	if h.over30s != 0 {
+		t.Fatal("under 30 seconds counted as 30")
+	}
 	h.add(2*time.Minute + 500*time.Microsecond)
-	if h.over30s != 2 || h.over2m != 1 || h.maxMs() != 120000 || h.p99Ms() != 120000 {
+	if h.over30s != 1 || h.over2m != 1 || h.maxMs() != 120000 || h.p99Ms() != 120000 {
 		t.Fatalf("sub-ms hist = count:%d over30:%d over2m:%d p99:%d max:%d", h.count, h.over30s, h.over2m, h.p99Ms(), h.maxMs())
 	}
-	var hNeg timingHist
-	hNeg.add(-500 * time.Millisecond)
-	if hNeg.p99Ms() != -500 || hNeg.maxMs() != -500 || hNeg.over30s != 0 {
-		t.Fatalf("neg hist = p99:%d max:%d", hNeg.p99Ms(), hNeg.maxMs())
-	}
-	var hBig timingHist
-	hBig.add(2 * time.Hour)
-	if hBig.p99Ms() != 7200000 || hBig.maxMs() != 7200000 {
-		t.Fatalf("big hist = p99:%d max:%d", hBig.p99Ms(), hBig.maxMs())
+	var big timingHist
+	big.add(2 * time.Hour)
+	if big.p99Ms() != 7200000 || big.maxMs() != 7200000 {
+		t.Fatalf("big hist = p99:%d max:%d", big.p99Ms(), big.maxMs())
 	}
 }
 
 func TestCompareWindowDelayPagesAndBatches(t *testing.T) {
 	start := time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC)
-	end := time.Date(2026, 10, 14, 12, 10, 0, 0, time.UTC)
 	f := newCompareFixture(time.Date(2026, 10, 14, 12, 19, 59, 0, time.UTC))
-
-	// Outside [12:00, 12:10).
-	seedMatchingVector(t, f.store, "a-before", makeV1Record("a-before", "", "g-before"), 1, start.Add(-time.Microsecond), start.Add(-time.Second))
-	seedMatchingVector(t, f.store, "a-at-end", makeV1Record("a-at-end", "", "g-at-end"), 2, end, end.Add(-time.Second))
-	// 5 packs inside [12:00, 12:10), 2 settles each = 10 settles.
+	seed := func(id string, ver int64, done time.Time) {
+		seedSettle(t, f.store, id, settleRecord(id, ""), ver, done, done.Add(-time.Second))
+	}
+	seed("a-before", 1, start.Add(-time.Microsecond))
+	seed("a-at-end", 2, start.Add(10*time.Minute))
 	for p := range 5 {
-		doneAt := start.Add(time.Duration(p) * time.Minute)
-		var winners []store.Winner
-		for j := range 2 {
-			aid := fmt.Sprintf("a-%d-%d", p, j)
-			gid := fmt.Sprintf("g-%d-%d", p, j)
-			raw := makeV1Record(aid, "", gid)
-			rec := parseVector(t, raw)
-			winners = append(winners, store.Winner{AuthorizationID: aid, Kind: "settle", Charge: 10, RecordID: "o1"})
-			f.store.records[aid] = []byte(raw)
-			f.store.auths[aid] = store.CompareAuthRow{
-				AuthorizationID: aid, Settled: true,
-				FinalizationOutcome:       spanner.NullString{StringVal: "settled", Valid: true},
-				FinalizedCostMicrodollars: spanner.NullInt64{Int64: 10, Valid: true},
-				TerminalAt:                spanner.NullTime{Time: doneAt.Add(-time.Second), Valid: true},
-				Payload:                   toNullString(rec.Authorization.Payload),
-			}
-			created, _ := time.Parse(time.RFC3339Nano, *rec.Generation.CreatedAt)
-			f.store.gens[gid] = store.CompareGenerationRow{
-				GenerationID: gid, WorkspaceID: "ws-1", KeyHash: "k-1", CreatedAt: created, Payload: *rec.Generation.Payload,
-			}
-		}
-		f.store.packs = append(f.store.packs, store.DonePack{
-			Ref: store.LeaseRef{Workspace: "ws-1", LeaseID: "l-1"}, CommitVersion: int64(10 + p), WorkDoneAt: doneAt, Winners: winners,
-		})
+		seed(fmt.Sprintf("a-%d", p), int64(10+p), start.Add(time.Duration(p)*time.Minute))
 	}
-
-	c := f.comparer(t, "node-a", func(cfg *CompareConfig) {
-		cfg.PageSize = 2
-		cfg.BatchSize = 2
-		cfg.Rate = 100
-	})
-	// At 12:19:59, newest ready is [11:50, 12:00) (contains a-before), not [12:00, 12:10).
+	c := f.comparer(t, "node-a", func(cfg *CompareConfig) { cfg.PageSize, cfg.BatchSize, cfg.Rate = 2, 3, 100 })
+	figures := func(start time.Time, n int) string {
+		return counted{start: start, settles: n, compared: n, equal: n, timed: n, p99: 1000, maxLag: 1000}.line()
+	}
+	// A second before 12:20 the newest ready window is the one before noon.
 	c.round(context.Background())
-	if len(f.lines) != 1 || !strings.Contains(f.lines[0], "window_start=2026-10-14T11:50:00Z") ||
-		!strings.Contains(f.lines[0], "settles=1 compared=1 equal=1") {
-		t.Fatalf("at 12:19:59: lines = %q", f.lines)
-	}
-	// Advance to 12:20:00: [12:00, 12:10) runs across 3 pages (2 + 2 + 1).
-	f.store.packCalls = 0
-	f.store.readRecIDs = nil
+	f.want(t, figures(start.Add(-10*time.Minute), 1))
+	// At 12:20 the next is read in three pages, its settles in two batches,
+	// which a page's end does not cut short.
+	f.lines, f.store.packCalls, f.store.readRecIDs = nil, 0, nil
 	f.clock.advance(time.Second)
 	c.round(context.Background())
-	if len(f.lines) != 2 {
-		t.Fatalf("at 12:20:00: lines = %q", f.lines)
-	}
-	want := "fastpath record compare: window_start=2026-10-14T12:00:00Z window_end=2026-10-14T12:10:00Z " +
-		"settles=10 compared=10 equal=10 differing=0 diff_fields=none harmless=0 harmless_names=none " +
-		"record_missing=0 row_missing=0 short=0 reaps=0 refunds=0 releases=0 timed=10 over_30s=0 over_2m=0 " +
-		"p99_ms=1000 max_ms=1000 complete=true"
-	if f.lines[1] != want {
-		t.Fatalf("got:\n%s\nwant:\n%s", f.lines[1], want)
-	}
+	f.want(t, figures(start, 5))
 	if f.store.packCalls != 3 {
-		t.Fatalf("packCalls = %d, want 3", f.store.packCalls)
+		t.Errorf("packCalls = %d, want 3", f.store.packCalls)
 	}
-	if len(f.store.readRecIDs) != 5 {
-		t.Fatalf("record batch calls = %d, want 5", len(f.store.readRecIDs))
+	if got := f.store.readRecIDs; len(got) != 2 || len(got[0]) != 3 || len(got[1]) != 2 {
+		t.Errorf("batches = %v, want 3 and 2", got)
 	}
-	for i, batch := range f.store.readRecIDs {
-		if len(batch) != 2 {
-			t.Fatalf("batch %d size = %d, want 2", i, len(batch))
+	// The same clock has nothing more to read.
+	c.round(context.Background())
+	if f.store.packCalls != 3 {
+		t.Errorf("a window was read again")
+	}
+}
+
+// tenSeconds is a comparer of ten-second windows read ten seconds late: noon's
+// is due at 12:00:20 and has until 12:00:30.
+func tenSeconds(changes func(*CompareConfig)) func(*CompareConfig) {
+	return func(cfg *CompareConfig) {
+		cfg.Window, cfg.Delay, cfg.Rate = 10*time.Second, 10*time.Second, 1000
+		if changes != nil {
+			changes(cfg)
 		}
 	}
 }
 
-func TestCompareRateLimitIncompleteAndError(t *testing.T) {
-	base := time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC)
-	// Window=10s, Delay=10s, BatchSize=2, Rate=1 => 2s per batch; [12:00:00, 12:00:10) runs at 12:00:20 with deadline 12:00:30.
-	// 12 settles in one pack => 5 batches fit (at :20,:22,:24,:26,:28 = 10 settles); 6th would wait to :30 == deadline.
-	f := newCompareFixture(base.Add(20 * time.Second))
-	var winners []store.Winner
-	for i := range 12 {
-		aid := fmt.Sprintf("a-%02d", i)
-		gid := fmt.Sprintf("g-%02d", i)
-		raw := makeV1Record(aid, "", gid)
-		rec := parseVector(t, raw)
-		winners = append(winners, store.Winner{AuthorizationID: aid, Kind: "settle", Charge: 10, RecordID: "o1"})
-		f.store.records[aid] = []byte(raw)
-		f.store.auths[aid] = store.CompareAuthRow{
-			AuthorizationID: aid, Settled: true,
-			FinalizationOutcome:       spanner.NullString{StringVal: "settled", Valid: true},
-			FinalizedCostMicrodollars: spanner.NullInt64{Int64: 10, Valid: true},
-			TerminalAt:                spanner.NullTime{Time: base.Add(time.Second), Valid: true},
-			Payload:                   toNullString(rec.Authorization.Payload),
+func TestCompareKeepsToItsRateAndItsWindow(t *testing.T) {
+	noon := time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC)
+	due := noon.Add(20 * time.Second)
+	t.Run("settles", func(t *testing.T) {
+		// One a second, two at a time, after the page's own second: batches
+		// at :21, :23, :25, :27 and :29, and the window's end stops the sixth.
+		f := newCompareFixture(due)
+		for i := range 12 {
+			id := fmt.Sprintf("a-%02d", i)
+			seedSettle(t, f.store, id, settleRecord(id, ""), 1, noon.Add(2*time.Second), noon.Add(time.Second))
 		}
-		created, _ := time.Parse(time.RFC3339Nano, *rec.Generation.CreatedAt)
-		f.store.gens[gid] = store.CompareGenerationRow{
-			GenerationID: gid, WorkspaceID: "ws-1", KeyHash: "k-1", CreatedAt: created, Payload: *rec.Generation.Payload,
+		for _, p := range f.store.packs[1:] {
+			f.store.packs[0].Winners = append(f.store.packs[0].Winners, p.Winners...)
 		}
-	}
-	f.store.packs = append(f.store.packs, store.DonePack{
-		Ref: store.LeaseRef{Workspace: "ws-1", LeaseID: "l-1"}, CommitVersion: 1, WorkDoneAt: base.Add(2 * time.Second), Winners: winners,
+		f.store.packs = f.store.packs[:1]
+		var at []time.Time
+		f.store.onReadRecords = func(int, []string) { at = append(at, f.clock.now()) }
+		c := f.comparer(t, "node-a", tenSeconds(func(cfg *CompareConfig) { cfg.BatchSize, cfg.Rate = 2, 1 }))
+		c.round(context.Background())
+		f.clock.advance(time.Second) // the next window is due
+		c.round(context.Background())
+		if len(f.lines) != 2 || !strings.Contains(f.lines[0], "window_start=2026-10-14T12:00:00Z ") ||
+			!strings.Contains(f.lines[0], " settles=12 compared=10 equal=10 ") || !strings.HasSuffix(f.lines[0], " complete=false") ||
+			!strings.Contains(f.lines[1], "window_start=2026-10-14T12:00:10Z ") || !strings.HasSuffix(f.lines[1], " complete=true") {
+			t.Fatalf("lines = %q", f.lines)
+		}
+		for i, got := range at {
+			if want := due.Add(time.Duration(1+2*i) * time.Second); !got.Equal(want) {
+				t.Errorf("batch %d at %v, want %v", i, got, want)
+			}
+		}
+		if len(at) != 5 {
+			t.Errorf("%d batches, want 5", len(at))
+		}
 	})
-	var batchTimes []time.Time
-	f.store.onReadRecords = func(int, []string) {
-		batchTimes = append(batchTimes, f.clock.now())
-	}
-
-	c := f.comparer(t, "node-a", func(cfg *CompareConfig) {
-		cfg.Window = 10 * time.Second
-		cfg.Delay = 10 * time.Second
-		cfg.BatchSize = 2
-		cfg.Rate = 1
-	})
-	c.round(context.Background())
-	if len(f.lines) != 1 {
-		t.Fatalf("lines = %q, want 1", f.lines)
-	}
-	want := "fastpath record compare: window_start=2026-10-14T12:00:00Z window_end=2026-10-14T12:00:10Z " +
-		"settles=12 compared=10 equal=10 differing=0 diff_fields=none harmless=0 harmless_names=none " +
-		"record_missing=0 row_missing=0 short=0 reaps=0 refunds=0 releases=0 timed=10 over_30s=0 over_2m=0 " +
-		"p99_ms=1000 max_ms=1000 complete=false"
-	if f.lines[0] != want {
-		t.Fatalf("got:\n%s\nwant:\n%s", f.lines[0], want)
-	}
-	if len(batchTimes) != 5 {
-		t.Fatalf("batchTimes = %v, want 5", batchTimes)
-	}
-	for i, bt := range batchTimes {
-		if wantT := base.Add(time.Duration(20+2*i) * time.Second); !bt.Equal(wantT) {
-			t.Fatalf("batch %d at %v, want %v", i, bt, wantT)
+	t.Run("packs_with_no_settle", func(t *testing.T) {
+		f := newCompareFixture(due)
+		for i := range 9 {
+			f.store.packs = append(f.store.packs, store.DonePack{Ref: store.LeaseRef{Workspace: "ws-1", LeaseID: "l-1"},
+				CommitVersion: int64(i), WorkDoneAt: noon, Winners: []store.Winner{{AuthorizationID: "rf", Kind: "refund"}}})
 		}
-	}
-	// Advancing to 12:00:30 moves on to [12:00:10, 12:00:20).
-	f.clock.advance(2 * time.Second)
-	c.round(context.Background())
-	if len(f.lines) != 2 || !strings.Contains(f.lines[1], "window_start=2026-10-14T12:00:10Z") ||
-		!strings.HasSuffix(f.lines[1], " complete=true") {
-		t.Fatalf("second window lines = %q", f.lines)
-	}
+		f.comparer(t, "node-a", tenSeconds(func(cfg *CompareConfig) { cfg.PageSize, cfg.Rate = 3, 2 })).round(context.Background())
+		if want := []time.Duration{1500 * time.Millisecond, 1500 * time.Millisecond, 1500 * time.Millisecond}; !slices.Equal(f.sleeps, want) {
+			t.Errorf("slept %v, want %v", f.sleeps, want)
+		}
+	})
+	t.Run("from_one_window_to_the_next", func(t *testing.T) {
+		f := newCompareFixture(due)
+		f.comparer(t, "node-a", tenSeconds(func(cfg *CompareConfig) { cfg.Lookback, cfg.Rate = 20*time.Second, 2 })).round(context.Background())
+		if want := []time.Duration{500 * time.Millisecond, 500 * time.Millisecond}; len(f.lines) != 3 || !slices.Equal(f.sleeps, want) {
+			t.Errorf("slept %v over %d windows, want %v over 3", f.sleeps, len(f.lines), want)
+		}
+	})
+	t.Run("no_read_begins_past_its_end", func(t *testing.T) {
+		f := newCompareFixture(due)
+		seedSettle(t, f.store, "a-1", settleRecord("a-1", "r-1"), 1, noon, noon)
+		// The records answer as the next window comes due.
+		f.store.onReadRecords = func(int, []string) { f.clock.advance(10 * time.Second) }
+		f.comparer(t, "node-a", tenSeconds(nil)).round(context.Background())
+		if got := strings.Join(f.store.callOrder, ","); got != "packs,records,packs" {
+			t.Errorf("calls = %s, want packs,records and the next window's packs", got)
+		}
+		if len(f.lines) != 2 || !strings.Contains(f.lines[0], " settles=1 compared=0 ") || !strings.HasSuffix(f.lines[0], " complete=false") ||
+			!strings.HasSuffix(f.lines[1], " complete=true") || len(f.alerts) != 0 {
+			t.Errorf("lines = %q, alerts = %+v", f.lines, f.alerts)
+		}
+	})
+}
 
-	// Store error on ReadCompareAuthorizations does not count or alert a failed batch, marks complete=false.
-	fErr := newCompareFixture(base.Add(20 * time.Second))
-	seedMatchingVector(t, fErr.store, "a-err", makeV1Record("a-err", "", "g-err"), 1, base.Add(time.Second), base)
-	fErr.store.authErr = errors.New("boom")
-	fErr.comparer(t, "node-a", func(cfg *CompareConfig) {
-		cfg.Window = 10 * time.Second
-		cfg.Delay = 10 * time.Second
-	}).round(context.Background())
-	if len(fErr.lines) != 2 || !strings.Contains(fErr.lines[1], "settles=1 compared=0 equal=0") ||
-		!strings.HasSuffix(fErr.lines[1], " complete=false") || len(fErr.alerts) != 0 {
-		t.Fatalf("error case: lines=%q alerts=%+v", fErr.lines, fErr.alerts)
+// limitedStore records how long each call was given.
+type limitedStore struct {
+	*fakeCompareStore
+	limits []time.Duration
+}
+
+func (s *limitedStore) DonePacks(ctx context.Context, start, end time.Time, after *store.DonePackCursor, limit int) ([]store.DonePack, bool, error) {
+	at, _ := ctx.Deadline()
+	s.limits = append(s.limits, time.Until(at))
+	return s.fakeCompareStore.DonePacks(ctx, start, end, after, limit)
+}
+
+// A call has no longer than is left of its window.
+func TestCompareGivesACallWhatIsLeftOfTheWindow(t *testing.T) {
+	// Two minutes before the window's end at 12:30, of the hour a call may take.
+	f := newCompareFixture(time.Date(2026, 10, 14, 12, 28, 0, 0, time.UTC))
+	s := &limitedStore{fakeCompareStore: f.store}
+	f.comparer(t, "node-a", func(cfg *CompareConfig) { cfg.Store, cfg.Deadline = s, time.Hour }).round(context.Background())
+	// time.Until is under what was given by however long the test took.
+	if len(s.limits) != 1 || s.limits[0] > 2*time.Minute {
+		t.Fatalf("calls given %v, want one of at most 2m", s.limits)
+	}
+}
+
+// A window whose read fails is read again at the next check, three times in
+// all, and then passed; one line says so each time, and nothing is counted or
+// told from a batch that was not read whole.
+func TestCompareReadsAFailedWindowAgain(t *testing.T) {
+	noon := time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC)
+	start := func(f *compareFixture) []string {
+		var got []string
+		for _, line := range f.lines {
+			if strings.HasPrefix(line, "fastpath record compare:") {
+				got = append(got, strings.TrimPrefix(strings.Fields(line)[3], "window_start=")+" "+line[strings.LastIndex(line, " ")+1:])
+			}
+		}
+		return got
+	}
+	for name, fail := range map[string]func(*fakeCompareStore, error){
+		"packs":          func(s *fakeCompareStore, err error) { s.packsErr = err },
+		"records":        func(s *fakeCompareStore, err error) { s.recErr = err },
+		"authorizations": func(s *fakeCompareStore, err error) { s.authErr = err },
+		"reservations":   func(s *fakeCompareStore, err error) { s.resErr = err },
+		"generations":    func(s *fakeCompareStore, err error) { s.genErr = err },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newCompareFixture(noon.Add(20 * time.Minute))
+			seedSettle(t, f.store, "a-1", settleRecord("a-1", "r-1"), 1, noon, noon)
+			c := f.comparer(t, "node-a")
+			fail(f.store, errors.New("boom"))
+			c.round(context.Background())
+			if got := start(f); !slices.Equal(got, []string{"2026-10-14T12:00:00Z complete=false"}) || len(f.alerts) != 0 ||
+				!strings.Contains(strings.Join(f.lines, "\n"), " compared=0 ") {
+				t.Fatalf("after a failure: %q, alerts %+v", f.lines, f.alerts)
+			}
+			fail(f.store, nil)
+			f.clock.advance(time.Minute)
+			c.round(context.Background())
+			if got := start(f); len(got) != 2 || got[1] != "2026-10-14T12:00:00Z complete=true" ||
+				!strings.Contains(f.lines[len(f.lines)-1], " settles=1 compared=1 equal=1 ") {
+				t.Fatalf("after it answered: %q", f.lines)
+			}
+			// The next window fails for good.
+			fail(f.store, errors.New("boom"))
+			seedSettle(t, f.store, "a-2", settleRecord("a-2", "r-2"), 2, noon.Add(10*time.Minute), noon)
+			f.lines = nil
+			f.clock.advance(9 * time.Minute)
+			for range 5 {
+				c.round(context.Background())
+				f.clock.advance(time.Minute)
+			}
+			if got, want := start(f), slices.Repeat([]string{"2026-10-14T12:10:00Z complete=false"}, 3); !slices.Equal(got, want) {
+				t.Fatalf("a window that fails for good: %q, want %q", got, want)
+			}
+		})
 	}
 }
 
@@ -1152,109 +1356,85 @@ func TestCompareOwnershipHandoffAndLookback(t *testing.T) {
 	if owner.Address == "node-b" {
 		other = "node-a"
 	}
-
-	cOwner := f.comparer(t, owner.Address)
-	cOther := f.comparer(t, other)
-	cOther.round(context.Background())
-	if len(f.lines) != 0 || f.store.packCalls != 0 {
-		t.Fatalf("non-owner ran: lines=%q calls=%d", f.lines, f.store.packCalls)
+	starts := func(from string, n int) []string {
+		at, err := time.Parse("15:04", from)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var want []string
+		for i := range n {
+			want = append(want, "window_start=2026-10-14T"+at.Add(time.Duration(i)*10*time.Minute).Format("15:04")+":00Z")
+		}
+		return want
 	}
-	// Owner starts at newest ready [12:00, 12:10).
-	cOwner.round(context.Background())
-	if len(f.lines) != 1 || !strings.Contains(f.lines[0], "window_start=2026-10-14T12:00:00Z") {
-		t.Fatalf("owner first window: %q", f.lines)
-	}
-	// Advance to 15:20:00 without calling round: Lookback=1h clamps nextStart (12:10) to 14:00 (newest 15:00 - 1h).
-	f.lines = nil
-	f.clock.advance(2*time.Hour + 55*time.Minute)
-	cOwner.round(context.Background())
-	wantStarts := []string{
-		"2026-10-14T14:00:00Z", "2026-10-14T14:10:00Z", "2026-10-14T14:20:00Z",
-		"2026-10-14T14:30:00Z", "2026-10-14T14:40:00Z", "2026-10-14T14:50:00Z",
-		"2026-10-14T15:00:00Z",
-	}
-	if len(f.lines) != len(wantStarts) {
-		t.Fatalf("after stall got %d lines: %q", len(f.lines), f.lines)
-	}
-	for i, ws := range wantStarts {
-		if !strings.Contains(f.lines[i], "window_start="+ws) {
-			t.Fatalf("line %d = %q, want window_start=%s", i, f.lines[i], ws)
+	read := func(c *Comparer, want []string) {
+		t.Helper()
+		f.lines = nil
+		c.round(context.Background())
+		var got []string
+		for _, line := range f.lines {
+			got = append(got, strings.Fields(line)[3])
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("read %q, want %q", got, want)
 		}
 	}
+	// Under an hour is as many whole windows.
+	back := func(cfg *CompareConfig) { cfg.Lookback = 35 * time.Minute }
+	cOwner, cOther := f.comparer(t, owner.Address, back), f.comparer(t, other, back)
+	read(cOther, nil)
+	if f.store.packCalls != 0 {
+		t.Fatalf("a node without the key read %d times", f.store.packCalls)
+	}
+	// One that takes the key reads what another may have left unread.
+	read(cOwner, starts("11:30", 4))
+	read(cOwner, nil)
+	f.clock.advance(10 * time.Minute)
+	read(cOwner, starts("12:10", 1))
+	// After a stall of hours it goes back no further than that.
+	f.clock.advance(3 * time.Hour)
+	read(cOwner, starts("14:40", 4))
 
-	// Mid-window ownership loss stops with complete=false and clears cursor.
-	f.lines = nil
-	f.clock.advance(10 * time.Minute) // 15:30 -> newest 15:10
-	winStart := time.Date(2026, 10, 14, 15, 10, 0, 0, time.UTC)
-	seedMatchingVector(t, f.store, "a-p1", makeV1Record("a-p1", "", "g-p1"), 1, winStart, winStart)
-	seedMatchingVector(t, f.store, "a-p2", makeV1Record("a-p2", "", "g-p2"), 2, winStart.Add(time.Minute), winStart)
-	f.store.onDonePacks = func(int) {
-		f.members.serving([]string{other})
+	// The key moves as a window's first page is read: it stops, and the node
+	// that takes the key reads that window, and what came before it.
+	f.clock.advance(10 * time.Minute)
+	in := time.Date(2026, 10, 14, 15, 20, 0, 0, time.UTC)
+	seedSettle(t, f.store, "a-1", settleRecord("a-1", ""), 1, in, in)
+	seedSettle(t, f.store, "a-2", settleRecord("a-2", ""), 2, in.Add(time.Minute), in)
+	f.store.onDonePacks = func(int) { f.members.serving([]string{other}) }
+	cOwner.cfg.PageSize, cOwner.cfg.BatchSize = 1, 1
+	read(cOwner, starts("15:20", 1))
+	if !strings.HasSuffix(f.lines[0], " complete=false") || !strings.Contains(f.lines[0], " compared=0 ") {
+		t.Fatalf("the key moved mid-window: %q", f.lines)
 	}
-	cOwner.cfg.PageSize = 1
-	cOwner.round(context.Background())
-	if len(f.lines) != 1 || !strings.HasSuffix(f.lines[0], " complete=false") || !strings.Contains(f.lines[0], "compared=0") {
-		t.Fatalf("lost ownership mid-window: %q", f.lines)
-	}
-	if !cOwner.nextStart.IsZero() {
-		t.Fatalf("nextStart = %v after losing ownership, want zero", cOwner.nextStart)
-	}
-	// New owner takes over at 15:30 -> starts at newest ready [15:10, 15:20).
-	f.lines = nil
 	f.store.onDonePacks = nil
-	cOther.round(context.Background())
-	if len(f.lines) != 1 || !strings.Contains(f.lines[0], "window_start=2026-10-14T15:10:00Z") ||
-		!strings.Contains(f.lines[0], "settles=2 compared=2 equal=2") || !strings.HasSuffix(f.lines[0], " complete=true") {
-		t.Fatalf("new owner lines = %q", f.lines)
+	read(cOwner, nil)
+	if !cOwner.nextStart.IsZero() {
+		t.Fatalf("a node without the key keeps its place, %v", cOwner.nextStart)
 	}
-}
-
-func TestCompareDiffFieldsBoundedAndSanitized(t *testing.T) {
-	doneAt := time.Date(2026, 10, 14, 12, 0, 10, 0, time.UTC)
-	now := time.Date(2026, 10, 14, 12, 20, 0, 0, time.UTC)
-	f := newCompareFixture(now)
-	seedMatchingVector(t, f.store, "a-many", makeV1Record("a-many", "", "g-many"), 1, doneAt, doneAt)
-	obj, _ := decodeJSONObject(f.store.auths["a-many"].Payload.StringVal)
-	for i := range 80 {
-		obj[fmt.Sprintf("k%02d", i)] = "val"
-	}
-	obj["bad, key=1"] = "val"
-	b, err := json.Marshal(obj)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ar := f.store.auths["a-many"]
-	ar.Payload.StringVal = string(b)
-	f.store.auths["a-many"] = ar
-
-	f.comparer(t, "node-a").round(context.Background())
-	if len(f.lines) != 1 {
-		t.Fatalf("lines = %q", f.lines)
-	}
-	if !strings.Contains(f.lines[0], "authorization.payload.bad??key?1=1") || !strings.Contains(f.lines[0], ",other=17 ") {
-		t.Fatalf("line = %s", f.lines[0])
-	}
-	if len(f.alerts) != 1 || !strings.HasSuffix(f.alerts[0].subject, ",+65") {
-		t.Fatalf("alerts = %+v", f.alerts)
-	}
-	if strings.Count(f.alerts[0].subject, "authorization.payload.") != 16 {
-		t.Fatalf("alert listed unexpected field count: %s", f.alerts[0].subject)
+	read(cOther, starts("14:50", 4))
+	if last := f.lines[3]; !strings.Contains(last, " settles=2 compared=2 equal=2 ") || !strings.HasSuffix(last, " complete=true") {
+		t.Fatalf("the window the key moved in: %q", last)
 	}
 }
 
 func TestCompareConfigValidation(t *testing.T) {
 	base := func() CompareConfig {
 		return CompareConfig{
-			Store: newFakeCompareStore(), Members: &fakeMembers{}, Self: "n1",
+			Store: newFakeCompareStore(), Members: &fakeMembers{}, Self: "n1", Open: openTest,
 			Alert: func(string, string) {}, Window: time.Minute, Delay: time.Minute,
 			Check: time.Second, Lookback: time.Hour, PageSize: 10, BatchSize: 10,
 			Rate: 10, Deadline: time.Second,
 		}
 	}
-	bad := []func(*CompareConfig){
+	if _, err := NewComparer(base()); err != nil {
+		t.Fatal(err)
+	}
+	for i, change := range []func(*CompareConfig){
 		func(c *CompareConfig) { c.Store = nil },
 		func(c *CompareConfig) { c.Members = nil },
 		func(c *CompareConfig) { c.Self = "" },
+		func(c *CompareConfig) { c.Open = nil },
 		func(c *CompareConfig) { c.Alert = nil },
 		func(c *CompareConfig) { c.Window = 0 },
 		func(c *CompareConfig) { c.Delay = -time.Second },
@@ -1266,10 +1446,9 @@ func TestCompareConfigValidation(t *testing.T) {
 		func(c *CompareConfig) { c.Rate = 0 },
 		func(c *CompareConfig) { c.Rate = maxCompareRate + 1 },
 		func(c *CompareConfig) { c.Deadline = 0 },
-	}
-	for i, mutate := range bad {
+	} {
 		cfg := base()
-		mutate(&cfg)
+		change(&cfg)
 		if _, err := NewComparer(cfg); err == nil {
 			t.Errorf("case %d: expected error", i)
 		}
@@ -1315,7 +1494,9 @@ func loadPythonRows(t *testing.T) map[string]pythonRows {
 	return out
 }
 
-func (p pythonStatement) statement(t *testing.T) spanner.Statement {
+// statement is Python's, with the envelope the case is settled with in its
+// payload.
+func (p pythonStatement) statement(t *testing.T, sealed string) spanner.Statement {
 	t.Helper()
 	params := make(map[string]any, len(p.Params))
 	for name, param := range p.Params {
@@ -1323,7 +1504,7 @@ func (p pythonStatement) statement(t *testing.T) spanner.Statement {
 		case "STRING":
 			v := spanner.NullString{}
 			if param.Value != nil {
-				v = spanner.NullString{StringVal: param.Value.(string), Valid: true}
+				v = text(strings.ReplaceAll(param.Value.(string), "ENVELOPE", sealed))
 			}
 			params[name] = v
 		case "INT64":
@@ -1373,7 +1554,6 @@ func TestCompareFindsPythonsOwnRowsEqualOnEmulator(t *testing.T) {
 	}
 	lease := store.NewLeaseID()
 	doneAt := time.Date(2026, 10, 14, 12, 2, 0, 0, time.UTC)
-	termAt := time.Date(2026, 10, 14, 12, 1, 55, 0, time.UTC)
 	muts := []*spanner.Mutation{
 		spanner.InsertMap("tr_lease", map[string]any{
 			"workspace_id": "ws-vec-1", "lease_id": lease, "region": "us-central1", "workspace_shard": int64(0),
@@ -1384,41 +1564,44 @@ func TestCompareFindsPythonsOwnRowsEqualOnEmulator(t *testing.T) {
 	python := loadPythonRows(t)
 	var winners []store.Winner
 	var admit, settle []spanner.Statement
-	var retained []*spanner.Mutation
-	written := map[string]bool{}
+	written := map[string]string{}
+	ref := store.LeaseRef{Workspace: "ws-vec-1", LeaseID: lease}
 	for i, vc := range loadFullRecordVectors(t) {
 		rec := parseVector(t, vc.Record)
+		// A wire and the drain of its intent settle one authorization, with
+		// one record.
+		if before, has := written[rec.AuthorizationID]; has {
+			if before != vc.Record {
+				t.Fatalf("%s has another record than the case before it", vc.Name)
+			}
+			continue
+		}
+		written[rec.AuthorizationID] = vc.Record
 		leaseAuth, err := store.NewAuthorizationID(lease)
 		if err != nil {
 			t.Fatal(err)
 		}
+		sealed := sealFor(leaseAuth, ref)
+		body := []byte(strings.ReplaceAll(vc.Record, "ENVELOPE", sealed))
 		winners = append(winners, store.Winner{
-			AuthorizationID: leaseAuth, Kind: "settle", Charge: *rec.Charge,
-			RecordID: fmt.Sprintf("o%d", i+1), Work: json.RawMessage(`{"v":1}`),
+			AuthorizationID: leaseAuth, Kind: "settle", Charge: rec.Charge,
+			RecordID: fmt.Sprintf("o%d", i+1), Work: wonWork(body, doneAt.Add(-5*time.Second)),
 		})
 		muts = append(muts, spanner.InsertMap("tr_lease_record", map[string]any{
 			"authorization_id": leaseAuth, "kind": "generation", "workspace_id": "ws-vec-1",
-			"lease_id": lease, "outcome": "settled", "cost": *rec.Charge, "body": []byte(vc.Record),
+			"lease_id": lease, "outcome": "settled", "cost": rec.Charge, "body": body,
 		}))
-		// A wire and the drain of its intent settle one authorization, so
-		// the second of the two writes nothing.
-		if written[rec.AuthorizationID] {
-			continue
-		}
-		written[rec.AuthorizationID] = true
 		rows := python[vc.Name]
-		admit = append(admit, rows.Authorize.statement(t))
+		admit = append(admit, rows.Authorize.statement(t, sealed))
 		if rec.ReservationID != nil {
 			muts = append(muts, spanner.InsertMap("tr_reservation", map[string]any{
-				"reservation_id": *rec.ReservationID, "settled": false,
+				"reservation_id": *rec.ReservationID, "settled": false, "authorization_id": rec.AuthorizationID,
+				"workspace_id": rec.WorkspaceID, "key_hash": rec.KeyHash,
 			}))
 		}
 		for _, stmt := range rows.Settle {
-			settle = append(settle, stmt.statement(t))
+			settle = append(settle, stmt.statement(t, sealed))
 		}
-		retained = append(retained, spanner.UpdateMap("tr_gateway_authorization", map[string]any{
-			"authorization_id": rec.AuthorizationID, "terminal_at": termAt,
-		}))
 	}
 	packBody, err := json.Marshal(struct {
 		V       int            `json:"v"`
@@ -1450,19 +1633,15 @@ func TestCompareFindsPythonsOwnRowsEqualOnEmulator(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := db.Apply(ctx, retained); err != nil {
-		t.Fatal(err)
-	}
-
 	clock := &fakeClock{t: time.Date(2026, 10, 14, 12, 20, 0, 0, time.UTC)}
 	members := &fakeMembers{}
 	members.serving([]string{"node-a"})
 	var lines []string
 	var alerts []compareAlert
 	c, err := NewComparer(CompareConfig{
-		Store: s, Members: members, Self: "node-a",
+		Store: s, Members: members, Self: "node-a", Open: openTest,
 		Window: 10 * time.Minute, Delay: 10 * time.Minute, Check: time.Minute,
-		Lookback: time.Hour, PageSize: 2, BatchSize: 5, Rate: 1000, Deadline: time.Minute,
+		Lookback: 0, PageSize: 2, BatchSize: 5, Rate: 1000, Deadline: time.Minute,
 		Clock: clock.now,
 		Alert: func(subject, what string) { alerts = append(alerts, compareAlert{subject, what}) },
 		sleep: func(ctx context.Context, d time.Duration) error { clock.advance(d); return ctx.Err() },
@@ -1472,12 +1651,9 @@ func TestCompareFindsPythonsOwnRowsEqualOnEmulator(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.round(ctx)
-	// Four cases have no elapsed time; the other nine differ in the
-	// generation's time alone, for the named reason.
-	want := "fastpath record compare: window_start=2026-10-14T12:00:00Z window_end=2026-10-14T12:10:00Z " +
-		"settles=13 compared=13 equal=4 differing=0 diff_fields=none harmless=9 harmless_names=generation_created_at=9 " +
-		"record_missing=0 row_missing=0 short=0 reaps=0 refunds=0 releases=0 timed=13 over_30s=0 over_2m=0 " +
-		"p99_ms=5000 max_ms=5000 complete=true"
+	// Three have no elapsed time; the other eight differ in the generation's
+	// time alone, for the named reason.
+	want := counted{settles: 11, compared: 11, equal: 3, harmless: 8, timed: 11, p99: 5000, maxLag: 5000}.line()
 	if len(lines) != 1 || lines[0] != want || len(alerts) != 0 {
 		t.Fatalf("lines=%q alerts=%+v\nwant=%q", lines, alerts, want)
 	}

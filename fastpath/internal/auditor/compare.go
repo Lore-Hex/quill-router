@@ -1,22 +1,14 @@
 package auditor
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha1"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
-	"math/big"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
-
-	"cloud.google.com/go/spanner"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
@@ -27,124 +19,42 @@ import (
 // the fleet audit.
 const CompareKey = "record-compare"
 
-// CompareSummaryLine is the single line emitted per node for each compare
-// window once it finishes or stops early (for example on deadline, read error,
-// cancellation or ownership loss). Quiet windows write a line too.
+// CompareSummaryLine is the one line a window writes each time it is read,
+// whether it finished or stopped early (a deadline, a failed read, the context,
+// or the key's move). Quiet windows write one too.
 //
-// settles, reaps, refunds and releases are counted directly from the decoded
-// winner packs read in the window, never from what was found in tr_lease_record
-// or Python's tables. When complete is true,
+// settles, reaps, refunds and releases are counted from the winner packs
+// themselves, never from what was found in tr_lease_record or Python's tables,
+// and timed + untimed is settles. When complete is true,
 // settles == compared + record_missing + row_missing + short and
 // compared == equal + harmless + differing. diff_fields is "none" or a sorted
-// comma-separated list of field=count capped at maxDiffFields distinct names
-// (with any overflow folded into other=N); field values are never logged.
-// harmless_names is "none" or a sorted comma-separated list of name=count.
-// timed counts compared settles whose tr_gateway_authorization.terminal_at was
-// non-null; over_30s, over_2m, p99_ms and max_ms summarize
-// work_done_at - terminal_at over those timed settles.
+// list of field=count, each a fixed name, of the settles in differing and
+// row_missing; no value is ever written. harmless_names names the one harmless
+// difference, HarmlessGenerationTime, with its count.
+//
+// timed counts the settles whose winner states when a front door began to
+// publish it, and over_30s (30 seconds or more), over_2m (past two minutes),
+// p99_ms and max_ms are of work_done_at less that time. untimed counts those
+// that cannot be timed: the owner kept no time (owner.Config.RecordOrigin is
+// off), or one after the work was done.
 const CompareSummaryLine = "fastpath record compare: window_start=%s window_end=%s settles=%d compared=%d equal=%d " +
 	"differing=%d diff_fields=%s harmless=%d harmless_names=%s record_missing=%d row_missing=%d short=%d " +
-	"reaps=%d refunds=%d releases=%d timed=%d over_30s=%d over_2m=%d p99_ms=%d max_ms=%d complete=%t"
+	"reaps=%d refunds=%d releases=%d timed=%d untimed=%d over_30s=%d over_2m=%d p99_ms=%d max_ms=%d complete=%t"
 
 const (
-	maxDiffFields  = 64
 	maxAlertFields = 16
 	maxCompareRate = 1_000_000_000
 	lateWarn       = 30 * time.Second
 	latePage       = 2 * time.Minute
+	// compareTries is how often a window whose read failed is read before the
+	// comparer goes on to the next.
+	compareTries = 3
 )
-
-// HarmlessDiff names a fixed difference between a version 1 full record and
-// Python's rows that is known to be harmless. It applies only when every field
-// in Fields differs and explains finds the cause in the values themselves, so
-// the same fields differing for another reason are still reported.
-type HarmlessDiff struct {
-	Name     string
-	Fields   []string
-	explains func(rec *fullRecordV1, auth store.CompareAuthRow, gen store.CompareGenerationRow) bool
-}
-
-// harmlessDiffs lists only differences proven from Python's code to be
-// harmless.
-//
-// generation_created_at: Python's Generation.from_settle_body
-// (src/trusted_router/storage_models.py) gives a generation its
-// authorization's created_at, and generation_insert_statement
-// (src/trusted_router/storage_gcp_generation_records.py) writes it to
-// tr_generation.created_at and to the payload's created_at. The full record
-// has the settle's finished_at in both (full_record_v1 in
-// src/trusted_router/services/fastpath_settle.py): the same created_at plus
-// the settle's elapsed time. It is no part of the charge, the usage or
-// retention (terminal_at).
-var harmlessDiffs = []HarmlessDiff{
-	{
-		Name:     "generation_created_at",
-		Fields:   []string{"generation.created_at", "generation.payload.created_at"},
-		explains: createdAtIsTheAuthorizations,
-	},
-}
-
-// createdAtIsTheAuthorizations reports whether the generation's row has its
-// authorization's created_at, in its column and in its payload, and the record
-// its own finished_at in both.
-func createdAtIsTheAuthorizations(rec *fullRecordV1, auth store.CompareAuthRow, gen store.CompareGenerationRow) bool {
-	if rec.Generation == nil || rec.Generation.CreatedAt == nil || rec.Generation.Payload == nil {
-		return false
-	}
-	created, ok := payloadTime(auth.Payload.StringVal, "created_at")
-	if !ok || !gen.CreatedAt.Equal(created) {
-		return false
-	}
-	if at, ok := payloadTime(gen.Payload, "created_at"); !ok || !at.Equal(created) {
-		return false
-	}
-	finished, err := time.Parse(time.RFC3339Nano, rec.FinishedAt)
-	if err != nil {
-		return false
-	}
-	column, err := time.Parse(time.RFC3339Nano, *rec.Generation.CreatedAt)
-	if err != nil || !column.Equal(finished) {
-		return false
-	}
-	at, ok := payloadTime(*rec.Generation.Payload, "created_at")
-	return ok && at.Equal(finished)
-}
-
-// payloadTime is the time a payload's field holds.
-func payloadTime(payload, field string) (time.Time, bool) {
-	obj, ok := decodeJSONObject(payload)
-	if !ok {
-		return time.Time{}, false
-	}
-	text, ok := obj[field].(string)
-	if !ok {
-		return time.Time{}, false
-	}
-	at, err := time.Parse(time.RFC3339Nano, text)
-	return at, err == nil
-}
-
-// heartbeatFields are the members of an authorization's payload that Python's
-// settled UPDATE copies from the row's own live columns as it commits
-// (_AUTHORIZATION_HEARTBEAT_FIELDS and _SETTLED_PAYLOAD_SQL in
-// src/trusted_router/storage_gcp_request_records.py). The settle does not know
-// them and its record never carries them, so there is nothing to compare: the
-// row's are passed over, and one in a record is a difference.
-var heartbeatFields = []string{
-	"heartbeat_seq", "heartbeat_at", "heartbeat_hash", "started_at", "selected_endpoint_id", "delivered_usage",
-}
-
-// leasedActualMicro is what Python writes to a leased settle's reservation,
-// which holds no credit (typed_finalize_leased_result in
-// src/trusted_router/storage_gcp.py). The charge is in the lease's consumed,
-// and the credit reconciliation adds the two, so the charge here would count
-// it twice.
-const leasedActualMicro = 0
 
 // CompareStore is the read-only Spanner surface the record comparer uses;
 // *store.Store satisfies it. It has no write methods.
 type CompareStore interface {
-	DonePacks(ctx context.Context, start, end time.Time, after *store.DonePackCursor, limit int) ([]store.DonePack, error)
+	DonePacks(ctx context.Context, start, end time.Time, after *store.DonePackCursor, limit int) (packs []store.DonePack, more bool, err error)
 	ReadLeaseRecords(ctx context.Context, authIDs []string) (map[string][]byte, error)
 	ReadCompareAuthorizations(ctx context.Context, ids []string) (map[string]store.CompareAuthRow, error)
 	ReadCompareReservations(ctx context.Context, ids []string) (map[string]store.CompareReservationRow, error)
@@ -157,9 +67,13 @@ type CompareConfig struct {
 	Members FleetMembers
 	// Self is the node's address, as its ring row names it.
 	Self string
-	// Alert is called once per differing, malformed or missing settle with
-	// AlertRecordCompareDiff, and once per compared settle with
-	// work_done_at - terminal_at > 2m with AlertRecordCompareLate.
+	// Open opens the envelope an authorization's row carries, and gives the
+	// lease and the lease's authorization it was sealed for: what ties a row
+	// of Python's to the winner it is compared with.
+	Open func(sealed string) (leaseAuth string, lease store.LeaseRef, ok bool)
+	// Alert is called once for a settle that differs or misses a record or a
+	// row, with AlertRecordCompareDiff, and once for one whose work was done
+	// more than two minutes after its settle, with AlertRecordCompareLate.
 	Alert func(subject, what string)
 	// Window is the width of each aligned UTC work_done_at window (10 minutes).
 	Window time.Duration
@@ -168,19 +82,20 @@ type CompareConfig struct {
 	Delay time.Duration
 	// Check is how often Run polls ownership and window readiness.
 	Check time.Duration
-	// Lookback bounds how far behind the newest ready window a node will catch
-	// up after a stall or failure within a single tenure (for example one
-	// hour), rounded down to a whole multiple of Window so it never exceeds
-	// Lookback. A node newly taking the key starts at the newest ready window.
+	// Lookback is how far behind the newest ready window a node reads: where
+	// one that takes the key starts, so that the windows its predecessor did
+	// not finish are read, and the furthest one that stalled goes back. It is
+	// rounded down to a whole number of windows.
 	Lookback time.Duration
 	// PageSize bounds the packs read per DonePacks call.
 	PageSize int
 	// BatchSize bounds the keys passed to each batched primary-key read
 	// (1 to store.MaxCompareBatch).
 	BatchSize int
-	// Rate bounds the settles processed per second across batches in a window.
+	// Rate bounds the packs and the settles read a second, together, over
+	// every window.
 	Rate int
-	// Deadline bounds each individual store call.
+	// Deadline bounds each store call, which the window's own end bounds too.
 	Deadline time.Duration
 	// Clock reads the current time; nil uses time.Now.
 	Clock func() time.Time
@@ -191,45 +106,47 @@ type CompareConfig struct {
 }
 
 // Comparer walks aligned UTC windows of tr_lease_winners.work_done_at in order
-// once each window ended at least Delay ago, reading finished packs in pages
-// through tr_lease_winners_by_work and comparing every settle winner's
-// tr_lease_record (kind "generation") against tr_gateway_authorization,
-// tr_reservation and tr_generation using batched primary-key reads. Because
-// the lease and the authorization row use different authorization ids
-// (docs/design/fast-admission-terminals.md, section 3), tr_lease_record is
-// read by the pack winner's authorization id and tr_gateway_authorization is
-// read by the authorization_id carried inside the version 1 record. It writes
-// nothing anywhere.
+// once each ended at least Delay ago, reading finished packs in pages through
+// tr_lease_winners_by_work and comparing every settle they say won with
+// Python's rows, by batched primary-key reads. It writes nothing anywhere.
 //
-// Memory stays bounded by a single page and batch rather than a window:
-// differing field names are capped at maxDiffFields (with overflow folded into
-// "other"), harmless counts are bounded by harmlessDiffs, and latency
-// percentiles use a fixed-size histogram. A window that cannot finish before
-// the next window is due stops and logs complete=false.
+// What it compares is chosen by the pack and by Python's rows, never by the
+// record under test: the record is the one whose SHA-256 the pack states, its
+// authorization's row must carry the envelope sealed for that winner, the
+// reservation is the one the row names, and the generation the one whose id
+// the authorization's makes. The lease and the authorization's row have ids of
+// their own (docs/design/fast-admission-terminals.md, section 3).
+//
+// Memory stays bounded by a page and a batch. A window that cannot finish
+// before the next one is due stops, and one whose read fails is read again at
+// the next check, up to compareTries times; either writes complete=false.
 //
 // Ownership follows CompareKey via ring.View.Owner, with no state shared
-// between nodes. A node that takes ownership starts at the newest window that
-// is ready, and during a tenure looks back no further than Lookback behind the
-// newest ready window; losing ownership clears its cursor. Around a hand-off,
-// a window may therefore be reported twice or not at all; window_start on each
-// summary line lets a reader see which windows were covered. Only Run's
-// goroutine reads and writes nextStart.
+// between nodes. A node that takes the key reads the last Lookback again, so
+// around a hand-off a window can be reported twice, and is missed only when no
+// node had the key for longer than that: window_start on each line says which
+// were read. Only Run's goroutine uses the fields below cfg.
 type Comparer struct {
-	cfg       CompareConfig
-	j         *journal
-	logf      func(format string, args ...any)
+	cfg  CompareConfig
+	j    *journal
+	logf func(format string, args ...any)
+
 	nextStart time.Time
+	tries     int
+	// nextAllowed is when Rate lets the next read begin.
+	nextAllowed time.Time
 }
 
 // NewComparer constructs a Comparer with cfg.
 func NewComparer(cfg CompareConfig) (*Comparer, error) {
-	if cfg.Store == nil || cfg.Members == nil || cfg.Self == "" || cfg.Alert == nil ||
+	if cfg.Store == nil || cfg.Members == nil || cfg.Self == "" || cfg.Open == nil || cfg.Alert == nil ||
 		cfg.Window <= 0 || cfg.Delay < 0 || cfg.Check <= 0 || cfg.Lookback < 0 ||
 		cfg.PageSize < 1 || cfg.BatchSize < 1 || cfg.BatchSize > store.MaxCompareBatch ||
 		cfg.Rate < 1 || cfg.Rate > maxCompareRate || cfg.Deadline <= 0 {
 		return nil, errors.New("auditor: the record comparer needs a store, the members, its own address, " +
-			"someone to tell, a positive window, check interval and deadline, non-negative delay and lookback, " +
-			"a page size, a batch size up to store.MaxCompareBatch, and a positive rate")
+			"a way to open an envelope, someone to tell, a positive window, check interval and deadline, " +
+			"a delay and lookback that are not negative, a page size, a batch size up to store.MaxCompareBatch, " +
+			"and a positive rate")
 	}
 	if cfg.Clock == nil {
 		cfg.Clock = time.Now
@@ -261,727 +178,365 @@ func (c *Comparer) owns() bool {
 	return ok && owner.Address == c.cfg.Self
 }
 
+// round reads each window that is ready, oldest first.
 func (c *Comparer) round(ctx context.Context) {
-	if !c.owns() {
-		c.nextStart = time.Time{}
-		return
-	}
 	for ctx.Err() == nil && c.owns() {
 		newest := c.cfg.Clock().UTC().Add(-c.cfg.Delay).Truncate(c.cfg.Window).Add(-c.cfg.Window)
-		if c.nextStart.IsZero() {
-			c.nextStart = newest
-		} else {
-			oldest := newest.Add(-time.Duration(c.cfg.Lookback/c.cfg.Window) * c.cfg.Window)
-			if c.nextStart.Before(oldest) {
-				c.nextStart = oldest
-			} else if c.nextStart.After(newest.Add(c.cfg.Window)) {
-				c.nextStart = newest
-			}
+		oldest := newest.Add(-time.Duration(c.cfg.Lookback/c.cfg.Window) * c.cfg.Window)
+		if c.nextStart.Before(oldest) {
+			c.nextStart, c.tries = oldest, 0
 		}
 		if c.nextStart.After(newest) {
 			return
 		}
-		start := c.nextStart
-		end := start.Add(c.cfg.Window)
-		// Next upcoming window [newest+Window, newest+2*Window) becomes due at
-		// newest + 2*Window + Delay. On schedule (start == newest) this is when
-		// [end, end+Window) is due; when catching up it avoids starving behind
-		// an already-past due time while still stopping before the next window.
-		deadline := newest.Add(2*c.cfg.Window + c.cfg.Delay)
-		moved := c.runWindow(ctx, start, end, deadline)
-		if moved {
-			c.nextStart = time.Time{}
+		// The window after the newest one is due at newest + 2*Window + Delay:
+		// a window on time has until then, and so has one behind it.
+		w := &compareWindow{c: c, start: c.nextStart, end: c.nextStart.Add(c.cfg.Window),
+			deadline: newest.Add(2*c.cfg.Window + c.cfg.Delay), diffFields: map[string]int{}}
+		switch w.run(ctx) {
+		case windowFailed:
+			if c.tries++; c.tries < compareTries {
+				return
+			}
+		case windowStopped:
 			return
 		}
-		if ctx.Err() != nil {
-			return
-		}
-		c.nextStart = end
+		c.nextStart, c.tries = w.end, 0
 	}
 	if !c.owns() {
-		c.nextStart = time.Time{}
+		c.nextStart, c.tries = time.Time{}, 0
 	}
 }
 
-type packSettle struct {
-	leaseAuth string
-	// charge is what the lease's books charged for the settle.
-	charge     int64
-	workDoneAt time.Time
-}
-
-type windowStats struct {
-	settles         int
-	compared        int
-	equal           int
-	differing       int
-	diffFields      map[string]int
-	diffFieldsOther int
-	harmless        int
-	harmlessNames   map[string]int
-	recordMissing   int
-	rowMissing      int
-	short           int
-	reaps           int
-	refunds         int
-	releases        int
-	timing          timingHist
-}
-
-func (s *windowStats) recordDiff(field string) {
-	if _, ok := s.diffFields[field]; ok {
-		s.diffFields[field]++
-		return
-	}
-	if len(s.diffFields) < maxDiffFields {
-		s.diffFields[field] = 1
-		return
-	}
-	s.diffFieldsOther++
-}
-
-func (c *Comparer) runWindow(ctx context.Context, start, end, deadline time.Time) (moved bool) {
-	stats := windowStats{
-		diffFields:    map[string]int{},
-		harmlessNames: map[string]int{},
-	}
-	complete := false
-	defer func() {
-		c.logf(CompareSummaryLine,
-			start.UTC().Format(time.RFC3339),
-			end.UTC().Format(time.RFC3339),
-			stats.settles, stats.compared, stats.equal,
-			stats.differing, formatCounts(stats.diffFields, stats.diffFieldsOther),
-			stats.harmless, formatCounts(stats.harmlessNames, 0),
-			stats.recordMissing, stats.rowMissing, stats.short,
-			stats.reaps, stats.refunds, stats.releases,
-			stats.timing.count, stats.timing.over30s, stats.timing.over2m,
-			stats.timing.p99Ms(), stats.timing.maxMs(), complete)
-	}()
-
-	var after *store.DonePackCursor
-	var nextAllowed time.Time
-	batch := make([]packSettle, 0, c.cfg.BatchSize)
-	for {
-		if ctx.Err() != nil || !c.cfg.Clock().UTC().Before(deadline) {
-			return false
-		}
-		if !c.owns() {
-			return true
-		}
-		page, ok := compareRead(c, ctx, "reading done packs", func(rctx context.Context) ([]store.DonePack, error) {
-			return c.cfg.Store.DonePacks(rctx, start, end, after, c.cfg.PageSize)
-		})
-		if !ok {
-			return false
-		}
-		for _, pack := range page {
-			for _, w := range pack.Winners {
-				switch w.Kind {
-				case "settle":
-					stats.settles++
-				case "reap":
-					stats.reaps++
-				case "refund":
-					stats.refunds++
-				case "release":
-					stats.releases++
-				}
-			}
-		}
-		batch = batch[:0]
-		for _, pack := range page {
-			for _, w := range pack.Winners {
-				if w.Kind != "settle" {
-					continue
-				}
-				batch = append(batch, packSettle{leaseAuth: w.AuthorizationID, charge: w.Charge, workDoneAt: pack.WorkDoneAt})
-				if len(batch) == c.cfg.BatchSize {
-					batchOK, lost := c.processBatch(ctx, batch, deadline, &nextAllowed, &stats)
-					batch = batch[:0]
-					if !batchOK {
-						return lost
-					}
-				}
-			}
-		}
-		if len(batch) > 0 {
-			batchOK, lost := c.processBatch(ctx, batch, deadline, &nextAllowed, &stats)
-			batch = batch[:0]
-			if !batchOK {
-				return lost
-			}
-		}
-		if len(page) < c.cfg.PageSize {
-			complete = true
-			return !c.owns()
-		}
-		last := page[len(page)-1]
-		after = &store.DonePackCursor{
-			WorkDoneAt:    last.WorkDoneAt,
-			Ref:           last.Ref,
-			CommitVersion: last.CommitVersion,
-		}
-	}
-}
-
-func compareRead[T any](c *Comparer, ctx context.Context, op string, f func(context.Context) (T, error)) (T, bool) {
-	rctx, cancel := context.WithTimeout(ctx, c.cfg.Deadline)
-	defer cancel()
-	v, err := f(rctx)
-	if err != nil {
-		if ctx.Err() == nil {
-			c.j.printf("compare "+op, "auditor: record compare: %s failed: %s", op, errorClass(err))
-		}
-		return v, false
-	}
-	return v, true
-}
-
-type recordStatus int
+// windowEnd is how the reading of a window ended.
+type windowEnd int
 
 const (
-	statusRecordMissing recordStatus = iota
-	statusShort
-	statusMalformed
-	statusV1
+	// windowRead: every pack and settle was read.
+	windowRead windowEnd = iota
+	// windowLate: the next window came due first.
+	windowLate
+	// windowFailed: a read failed, so the window is worth another.
+	windowFailed
+	// windowStopped: the key moved, or the context ended.
+	windowStopped
 )
 
-type fullRecordV1 struct {
-	V               int             `json:"v"`
-	Kind            string          `json:"kind"`
-	AuthorizationID string          `json:"authorization_id"`
-	ReservationID   *string         `json:"reservation_id"`
-	Charge          *int64          `json:"charge"`
-	UsageType       *string         `json:"usage_type"`
-	FinishedAt      string          `json:"finished_at"`
-	Authorization   *fullRecordAuth `json:"authorization"`
-	Generation      *fullRecordGen  `json:"generation"`
+// compareWindow is one reading of a window, and what it counted.
+type compareWindow struct {
+	c                    *Comparer
+	start, end, deadline time.Time
+
+	settles, reaps, refunds, releases int
+	compared, equal, differing        int
+	harmless                          int
+	recordMissing, rowMissing, short  int
+	untimed                           int
+	diffFields                        map[string]int
+	timing                            timingHist
 }
 
-type fullRecordAuth struct {
-	AuthorizationID           string  `json:"authorization_id"`
-	Payload                   *string `json:"payload"`
-	FinalizationOutcome       *string `json:"finalization_outcome"`
-	FinalizedCostMicrodollars *int64  `json:"finalized_cost_microdollars"`
-	GatewayRequestID          *string `json:"gateway_request_id"`
+// packSettle is a settle the lease says won: what its pack states of it, which
+// everything else is held to.
+type packSettle struct {
+	lease     store.LeaseRef
+	leaseAuth string
+	// charge is what the lease's books charged.
+	charge int64
+	// digest is the SHA-256 of the full record that won.
+	digest []byte
 }
 
-type fullRecordGen struct {
-	GenerationID string  `json:"generation_id"`
-	WorkspaceID  *string `json:"workspace_id"`
-	KeyHash      *string `json:"key_hash"`
-	CreatedAt    *string `json:"created_at"`
-	Payload      *string `json:"payload"`
+// compareWork is what the comparer reads of a winner's Work.
+type compareWork struct {
+	Digest       []byte    `json:"digest"`
+	PublishBegan time.Time `json:"began"`
 }
 
-type parsedSettle struct {
-	packSettle
-	status         recordStatus
-	malformedField string
-	rec            fullRecordV1
+func (w *compareWindow) run(ctx context.Context) windowEnd {
+	how := w.read(ctx)
+	harmlessNames := "none"
+	if w.harmless > 0 {
+		harmlessNames = fmt.Sprintf("%s=%d", HarmlessGenerationTime, w.harmless)
+	}
+	w.c.logf(CompareSummaryLine, w.start.Format(time.RFC3339), w.end.Format(time.RFC3339),
+		w.settles, w.compared, w.equal, w.differing, formatCounts(w.diffFields), w.harmless, harmlessNames,
+		w.recordMissing, w.rowMissing, w.short, w.reaps, w.refunds, w.releases,
+		w.timing.count, w.untimed, w.timing.over30s, w.timing.over2m, w.timing.p99Ms(), w.timing.maxMs(),
+		how == windowRead)
+	return how
 }
 
-func (c *Comparer) processBatch(ctx context.Context, batch []packSettle, deadline time.Time,
-	nextAllowed *time.Time, stats *windowStats) (ok, moved bool) {
-	if !nextAllowed.IsZero() {
-		now := c.cfg.Clock().UTC()
-		if wait := nextAllowed.Sub(now); wait > 0 {
-			if !now.Add(wait).Before(deadline) {
-				return false, false
-			}
-			if c.cfg.sleep(ctx, wait) != nil {
-				return false, false
+func (w *compareWindow) read(ctx context.Context) windowEnd {
+	var after *store.DonePackCursor
+	batch := make([]packSettle, 0, w.c.cfg.BatchSize)
+	for {
+		if how := w.await(ctx); how != windowRead {
+			return how
+		}
+		var more bool
+		page, how := compareRead(ctx, w, "reading done packs", func(rctx context.Context) ([]store.DonePack, error) {
+			packs, rest, err := w.c.cfg.Store.DonePacks(rctx, w.start, w.end, after, w.c.cfg.PageSize)
+			more = rest
+			return packs, err
+		})
+		if how != windowRead {
+			return how
+		}
+		w.spend(len(page))
+		for _, pack := range page {
+			for _, winner := range pack.Winners {
+				switch winner.Kind {
+				case "reap":
+					w.reaps++
+				case "refund":
+					w.refunds++
+				case "release":
+					w.releases++
+				case "settle":
+					w.settles++
+					var work compareWork
+					if json.Unmarshal(winner.Work, &work) != nil {
+						work = compareWork{} // no digest, which no record has
+					}
+					w.time(winner.AuthorizationID, work.PublishBegan, pack.WorkDoneAt)
+					batch = append(batch, packSettle{lease: pack.Ref, leaseAuth: winner.AuthorizationID,
+						charge: winner.Charge, digest: work.Digest})
+				}
+				if len(batch) == w.c.cfg.BatchSize {
+					if how := w.compare(ctx, batch); how != windowRead {
+						return how
+					}
+					batch = batch[:0]
+				}
 			}
 		}
+		if !more || len(page) == 0 {
+			break
+		}
+		last := page[len(page)-1]
+		after = &store.DonePackCursor{WorkDoneAt: last.WorkDoneAt, Ref: last.Ref, CommitVersion: last.CommitVersion}
 	}
-	now := c.cfg.Clock().UTC()
-	if ctx.Err() != nil || !now.Before(deadline) {
-		return false, false
+	if len(batch) > 0 {
+		return w.compare(ctx, batch)
 	}
-	if !c.owns() {
-		return false, true
-	}
-	*nextAllowed = now.Add(time.Duration(len(batch)) * time.Second / time.Duration(c.cfg.Rate))
+	return windowRead
+}
 
+// time counts how long after its settle began a winner's work was done.
+func (w *compareWindow) time(leaseAuth string, began, done time.Time) {
+	if began.IsZero() || began.After(done) {
+		w.untimed++
+		return
+	}
+	lag := done.Sub(began)
+	w.timing.add(lag)
+	if lag > latePage {
+		w.c.cfg.Alert(fmt.Sprintf("%s lag_ms=%d", leaseAuth, lag.Milliseconds()), AlertRecordCompareLate)
+	}
+}
+
+// await waits for Rate to let the next read begin, and reports whether it may.
+func (w *compareWindow) await(ctx context.Context) windowEnd {
+	c := w.c
+	if wait := c.nextAllowed.Sub(c.cfg.Clock()); wait > 0 {
+		if !c.nextAllowed.Before(w.deadline) {
+			return windowLate
+		}
+		if c.cfg.sleep(ctx, wait) != nil {
+			return windowStopped
+		}
+	}
+	switch {
+	case ctx.Err() != nil || !c.owns():
+		return windowStopped
+	case !c.cfg.Clock().Before(w.deadline):
+		return windowLate
+	}
+	return windowRead
+}
+
+// spend counts n packs or settles against Rate.
+func (w *compareWindow) spend(n int) {
+	w.c.nextAllowed = w.c.cfg.Clock().Add(time.Duration(max(n, 1)) * time.Second / time.Duration(w.c.cfg.Rate))
+}
+
+// compareRead is one read, which has until its own limit or the window's end.
+func compareRead[T any](ctx context.Context, w *compareWindow, op string, f func(context.Context) (T, error)) (T, windowEnd) {
+	var none T
+	limit := min(w.c.cfg.Deadline, w.deadline.Sub(w.c.cfg.Clock()))
+	if limit <= 0 {
+		return none, windowLate
+	}
+	rctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	v, err := f(rctx)
+	if err == nil {
+		return v, windowRead
+	}
+	if ctx.Err() != nil {
+		return none, windowStopped
+	}
+	w.c.j.printf("compare "+op, "auditor: record compare: %s failed: %s", op, errorClass(err))
+	return none, windowFailed
+}
+
+// compareRows are Python's rows for a batch, each by its primary key.
+type compareRows struct {
+	auths        map[string]store.CompareAuthRow
+	reservations map[string]store.CompareReservationRow
+	generations  map[string]store.CompareGenerationRow
+}
+
+// compare reads the records and the rows of a batch, and compares each settle.
+// Nothing is counted unless every read answered.
+func (w *compareWindow) compare(ctx context.Context, batch []packSettle) windowEnd {
+	if how := w.await(ctx); how != windowRead {
+		return how
+	}
+	w.spend(len(batch))
+	st := w.c.cfg.Store
 	leaseIDs := make([]string, len(batch))
 	for i, s := range batch {
 		leaseIDs[i] = s.leaseAuth
 	}
-	recs, ok := compareRead(c, ctx, "reading lease records", func(rctx context.Context) (map[string][]byte, error) {
-		return c.cfg.Store.ReadLeaseRecords(rctx, leaseIDs)
+	bodies, how := compareRead(ctx, w, "reading lease records", func(rctx context.Context) (map[string][]byte, error) {
+		return st.ReadLeaseRecords(rctx, leaseIDs)
 	})
-	if !ok {
-		return false, false
+	if how != windowRead {
+		return how
 	}
-
-	parsed := make([]parsedSettle, len(batch))
-	var rowAuthIDs []string
-	seenAuth := make(map[string]bool, len(batch))
+	read := make([]readRecord, len(batch))
+	var auths, reservations, generations keys
 	for i, s := range batch {
-		ps := parsedSettle{packSettle: s}
-		body, found := recs[s.leaseAuth]
-		if !found {
-			ps.status = statusRecordMissing
-			parsed[i] = ps
-			continue
-		}
-		var raw map[string]json.RawMessage
-		if json.Unmarshal(body, &raw) != nil || raw == nil {
-			ps.status, ps.malformedField = statusMalformed, "record.body"
-			parsed[i] = ps
-			continue
-		}
-		vRaw, hasV := raw["v"]
-		if !hasV {
-			ps.status = statusShort
-			parsed[i] = ps
-			continue
-		}
-		var version int
-		if bytes.Equal(bytes.TrimSpace(vRaw), []byte("null")) || json.Unmarshal(vRaw, &version) != nil {
-			ps.status, ps.malformedField = statusMalformed, "record.v"
-			parsed[i] = ps
-			continue
-		}
-		if version != 1 {
-			ps.status = statusShort
-			parsed[i] = ps
-			continue
-		}
-		if json.Unmarshal(body, &ps.rec) != nil {
-			ps.status, ps.malformedField = statusMalformed, "record.body"
-			parsed[i] = ps
-			continue
-		}
-		switch {
-		case ps.rec.Kind != "settle":
-			ps.status, ps.malformedField = statusMalformed, "record.kind"
-		case ps.rec.Authorization == nil || ps.rec.AuthorizationID == "":
-			ps.status, ps.malformedField = statusMalformed, "record.authorization"
-		case ps.rec.Generation != nil && ps.rec.Generation.GenerationID == "":
-			ps.status, ps.malformedField = statusMalformed, "record.generation"
-		default:
-			ps.status = statusV1
-			if !seenAuth[ps.rec.AuthorizationID] {
-				seenAuth[ps.rec.AuthorizationID] = true
-				rowAuthIDs = append(rowAuthIDs, ps.rec.AuthorizationID)
-			}
-		}
-		parsed[i] = ps
-	}
-
-	var auths map[string]store.CompareAuthRow
-	if len(rowAuthIDs) > 0 {
-		// Read authorizations first so subsequent strong reads of reservations
-		// and generations observe timestamps at or after any settled auth row
-		// from Python's single finalize commit.
-		auths, ok = compareRead(c, ctx, "reading authorizations", func(rctx context.Context) (map[string]store.CompareAuthRow, error) {
-			return c.cfg.Store.ReadCompareAuthorizations(rctx, rowAuthIDs)
-		})
-		if !ok {
-			return false, false
+		body, found := bodies[s.leaseAuth]
+		if read[i] = readFullRecord(body, found, s.digest); read[i].full != nil {
+			auths.add(read[i].full.authorizationID)
 		}
 	}
-
-	var resIDs, genIDs []string
-	seenRes := make(map[string]bool, len(rowAuthIDs))
-	seenGen := make(map[string]bool, len(rowAuthIDs))
-	for i := range parsed {
-		ps := &parsed[i]
-		if ps.status != statusV1 {
-			continue
-		}
-		auth, found := auths[ps.rec.AuthorizationID]
-		if !found || !auth.Settled {
-			continue
-		}
-		if ps.rec.ReservationID != nil && *ps.rec.ReservationID != "" && !seenRes[*ps.rec.ReservationID] {
-			seenRes[*ps.rec.ReservationID] = true
-			resIDs = append(resIDs, *ps.rec.ReservationID)
-		}
-		genID := generationIDForAuthorization(ps.rec.AuthorizationID)
-		if ps.rec.Generation != nil {
-			genID = ps.rec.Generation.GenerationID
-		}
-		if !seenGen[genID] {
-			seenGen[genID] = true
-			genIDs = append(genIDs, genID)
+	var rows compareRows
+	if len(auths.ids) > 0 {
+		// The authorizations first: Python settles the three in one commit, so
+		// a strong read after one that found a settled row finds the others.
+		if rows.auths, how = compareRead(ctx, w, "reading authorizations", func(rctx context.Context) (map[string]store.CompareAuthRow, error) {
+			return st.ReadCompareAuthorizations(rctx, auths.ids)
+		}); how != windowRead {
+			return how
 		}
 	}
-
-	var reservations map[string]store.CompareReservationRow
-	if len(resIDs) > 0 {
-		reservations, ok = compareRead(c, ctx, "reading reservations", func(rctx context.Context) (map[string]store.CompareReservationRow, error) {
-			return c.cfg.Store.ReadCompareReservations(rctx, resIDs)
-		})
-		if !ok {
-			return false, false
+	for _, id := range auths.ids {
+		if row, found := rows.auths[id]; found && row.Settled {
+			if row.ReservationID.Valid {
+				reservations.add(row.ReservationID.StringVal)
+			}
+			generations.add(generationIDForAuthorization(id))
 		}
 	}
-	var generations map[string]store.CompareGenerationRow
-	if len(genIDs) > 0 {
-		generations, ok = compareRead(c, ctx, "reading generations", func(rctx context.Context) (map[string]store.CompareGenerationRow, error) {
-			return c.cfg.Store.ReadCompareGenerations(rctx, genIDs)
-		})
-		if !ok {
-			return false, false
+	if len(reservations.ids) > 0 {
+		if rows.reservations, how = compareRead(ctx, w, "reading reservations", func(rctx context.Context) (map[string]store.CompareReservationRow, error) {
+			return st.ReadCompareReservations(rctx, reservations.ids)
+		}); how != windowRead {
+			return how
 		}
 	}
-
-	for i := range parsed {
-		ps := &parsed[i]
-		switch ps.status {
-		case statusRecordMissing:
-			stats.recordMissing++
-			c.cfg.Alert(compareSubject("", ps.leaseAuth, "record_missing"), AlertRecordCompareDiff)
-		case statusShort:
-			stats.short++
-		case statusMalformed:
-			stats.compared++
-			stats.differing++
-			stats.recordDiff(ps.malformedField)
-			c.cfg.Alert(compareSubject(ps.rec.AuthorizationID, ps.leaseAuth, "diff="+ps.malformedField), AlertRecordCompareDiff)
-		case statusV1:
-			rec := &ps.rec
-			auth, found := auths[rec.AuthorizationID]
-			if !found {
-				stats.rowMissing++
-				c.cfg.Alert(compareSubject(rec.AuthorizationID, ps.leaseAuth, "row_missing=authorization"), AlertRecordCompareDiff)
-				continue
-			}
-			if !auth.Settled {
-				stats.rowMissing++
-				c.cfg.Alert(compareSubject(rec.AuthorizationID, ps.leaseAuth, "row_missing=authorization_unsettled"), AlertRecordCompareDiff)
-				continue
-			}
-			var missing []string
-			var res store.CompareReservationRow
-			hasRes := rec.ReservationID != nil && *rec.ReservationID != ""
-			if hasRes {
-				var resOK bool
-				res, resOK = reservations[*rec.ReservationID]
-				if !resOK {
-					missing = append(missing, "reservation")
-				} else if !res.Settled {
-					missing = append(missing, "reservation_unsettled")
-				}
-			}
-			var gen store.CompareGenerationRow
-			if rec.Generation != nil {
-				var genOK bool
-				gen, genOK = generations[rec.Generation.GenerationID]
-				if !genOK {
-					missing = append(missing, "generation")
-				}
-			}
-			if len(missing) > 0 {
-				stats.rowMissing++
-				c.cfg.Alert(compareSubject(rec.AuthorizationID, ps.leaseAuth, "row_missing="+strings.Join(missing, ",")),
-					AlertRecordCompareDiff)
-				continue
-			}
-
-			stats.compared++
-			if auth.TerminalAt.Valid {
-				lag := ps.workDoneAt.Sub(auth.TerminalAt.Time)
-				stats.timing.add(lag)
-				if lag > latePage {
-					c.cfg.Alert(compareSubject(rec.AuthorizationID, ps.leaseAuth, fmt.Sprintf("lag_ms=%d", lag.Milliseconds())),
-						AlertRecordCompareLate)
-				}
-			}
-
-			var diffs []string
-			// The money is held to the lease's books, not only to the other
-			// side: the record and the row can agree on a charge the books do
-			// not have.
-			if rec.Charge == nil || *rec.Charge != ps.charge {
-				diffs = append(diffs, "record.charge")
-			}
-			if auth.AuthorizationID != rec.Authorization.AuthorizationID {
-				diffs = append(diffs, "authorization.authorization_id")
-			}
-			if !nullStringEqual(auth.FinalizationOutcome, rec.Authorization.FinalizationOutcome) {
-				diffs = append(diffs, "authorization.finalization_outcome")
-			}
-			if !nullInt64Equal(auth.FinalizedCostMicrodollars, rec.Authorization.FinalizedCostMicrodollars) ||
-				!nullInt64Equal(auth.FinalizedCostMicrodollars, &ps.charge) {
-				diffs = append(diffs, "authorization.finalized_cost_microdollars")
-			}
-			if !nullStringEqual(auth.GatewayRequestID, rec.Authorization.GatewayRequestID) {
-				diffs = append(diffs, "authorization.gateway_request_id")
-			}
-			if !auth.Payload.Valid || rec.Authorization.Payload == nil {
-				diffs = append(diffs, "authorization.payload")
-			} else {
-				diffJSONObjects("authorization.payload", auth.Payload.StringVal, *rec.Authorization.Payload, heartbeatFields, &diffs)
-			}
-			if hasRes {
-				if !res.ActualMicro.Valid || res.ActualMicro.Int64 != leasedActualMicro {
-					diffs = append(diffs, "reservation.actual_micro")
-				}
-				if !nullStringEqual(res.SettledUsageType, rec.UsageType) {
-					diffs = append(diffs, "reservation.settled_usage_type")
-				}
-			}
-			if rec.Generation == nil {
-				if _, exists := generations[generationIDForAuthorization(rec.AuthorizationID)]; exists {
-					diffs = append(diffs, "generation")
-				}
-			} else {
-				rg := rec.Generation
-				if gen.GenerationID != rg.GenerationID {
-					diffs = append(diffs, "generation.generation_id")
-				}
-				if rg.WorkspaceID == nil || gen.WorkspaceID != *rg.WorkspaceID {
-					diffs = append(diffs, "generation.workspace_id")
-				}
-				if rg.KeyHash == nil || gen.KeyHash != *rg.KeyHash {
-					diffs = append(diffs, "generation.key_hash")
-				}
-				if rg.CreatedAt == nil {
-					diffs = append(diffs, "generation.created_at")
-				} else if wantCreated, err := time.Parse(time.RFC3339Nano, *rg.CreatedAt); err != nil || !gen.CreatedAt.Equal(wantCreated) {
-					diffs = append(diffs, "generation.created_at")
-				}
-				if rg.Payload == nil {
-					diffs = append(diffs, "generation.payload")
-				} else {
-					diffJSONObjects("generation.payload", gen.Payload, *rg.Payload, nil, &diffs)
-				}
-			}
-
-			if len(diffs) == 0 {
-				stats.equal++
-				continue
-			}
-			covered := make([]bool, len(diffs))
-			var matched []string
-			for _, rule := range harmlessDiffs {
-				if len(rule.Fields) == 0 {
-					continue
-				}
-				idxs := make([]int, 0, len(rule.Fields))
-				all := true
-				for _, f := range rule.Fields {
-					idx := slices.Index(diffs, f)
-					if idx < 0 {
-						all = false
-						break
-					}
-					idxs = append(idxs, idx)
-				}
-				if !all || !rule.explains(rec, auth, gen) {
-					continue
-				}
-				matched = append(matched, rule.Name)
-				for _, idx := range idxs {
-					covered[idx] = true
-				}
-			}
-			var unexplained []string
-			for j, f := range diffs {
-				if !covered[j] {
-					unexplained = append(unexplained, f)
-				}
-			}
-			if len(unexplained) == 0 {
-				stats.harmless++
-				for _, name := range matched {
-					stats.harmlessNames[name]++
-				}
-				continue
-			}
-			stats.differing++
-			for _, f := range unexplained {
-				stats.recordDiff(f)
-			}
-			shown := unexplained
-			suffix := ""
-			if len(shown) > maxAlertFields {
-				suffix = fmt.Sprintf(",+%d", len(shown)-maxAlertFields)
-				shown = shown[:maxAlertFields]
-			}
-			c.cfg.Alert(compareSubject(rec.AuthorizationID, ps.leaseAuth, "diff="+strings.Join(shown, ",")+suffix),
-				AlertRecordCompareDiff)
+	if len(generations.ids) > 0 {
+		if rows.generations, how = compareRead(ctx, w, "reading generations", func(rctx context.Context) (map[string]store.CompareGenerationRow, error) {
+			return st.ReadCompareGenerations(rctx, generations.ids)
+		}); how != windowRead {
+			return how
 		}
 	}
-	return true, false
+	for i, s := range batch {
+		w.count(s, read[i], &rows)
+	}
+	return windowRead
 }
 
-func compareSubject(rowAuth, leaseAuth, detail string) string {
-	if rowAuth == "" || rowAuth == leaseAuth {
-		return leaseAuth + " " + detail
-	}
-	return rowAuth + " lease_auth=" + leaseAuth + " " + detail
+// keys are primary keys to read, each once.
+type keys struct {
+	ids  []string
+	seen map[string]bool
 }
 
-func nullStringEqual(col spanner.NullString, rec *string) bool {
-	if rec == nil {
-		return !col.Valid
-	}
-	return col.Valid && col.StringVal == *rec
-}
-
-func nullInt64Equal(col spanner.NullInt64, rec *int64) bool {
-	if rec == nil {
-		return !col.Valid
-	}
-	return col.Valid && col.Int64 == *rec
-}
-
-func decodeJSONObject(s string) (map[string]any, bool) {
-	dec := json.NewDecoder(strings.NewReader(s))
-	dec.UseNumber()
-	var obj map[string]any
-	if err := dec.Decode(&obj); err != nil || obj == nil {
-		return nil, false
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		return nil, false
-	}
-	return obj, true
-}
-
-// diffJSONObjects adds the name of each member that differs. A member of the
-// row named in rowOnly is passed over when the record has none.
-func diffJSONObjects(prefix, rowJSON, recJSON string, rowOnly []string, diffs *[]string) {
-	rowObj, okRow := decodeJSONObject(rowJSON)
-	recObj, okRec := decodeJSONObject(recJSON)
-	if !okRow || !okRec {
-		*diffs = append(*diffs, prefix)
+func (k *keys) add(id string) {
+	if k.seen[id] {
 		return
 	}
-	keys := make([]string, 0, len(rowObj)+len(recObj))
-	for k := range rowObj {
-		keys = append(keys, k)
+	if k.seen == nil {
+		k.seen = map[string]bool{}
 	}
-	for k := range recObj {
-		if _, ok := rowObj[k]; !ok {
-			keys = append(keys, k)
-		}
-	}
-	slices.Sort(keys)
-	for _, k := range keys {
-		rv, rok := rowObj[k]
-		ev, eok := recObj[k]
-		if !eok && slices.Contains(rowOnly, k) {
-			continue
-		}
-		if rok == eok && jsonEqual(rv, ev) {
-			continue
-		}
-		clean := strings.Map(func(r rune) rune {
-			if r > ' ' && r < 0x7f && r != ',' && r != '=' && r != '"' && r != '\\' {
-				return r
-			}
-			return '?'
-		}, k)
-		if clean == "" {
-			clean = "?"
-		}
-		name := prefix + "." + clean
-		if !slices.Contains(*diffs, name) {
-			*diffs = append(*diffs, name)
-		}
-	}
+	k.seen[id] = true
+	k.ids = append(k.ids, id)
 }
 
-func safeRatExponent(s string) bool {
-	i := strings.IndexAny(s, "eE")
-	if i < 0 {
-		return true
-	}
-	exp, err := strconv.Atoi(s[i+1:])
-	return err == nil && exp >= -10000 && exp <= 10000
-}
-
-func jsonEqual(a, b any) bool {
-	switch av := a.(type) {
-	case nil:
-		return b == nil
-	case bool:
-		bv, ok := b.(bool)
-		return ok && av == bv
-	case string:
-		bv, ok := b.(string)
-		return ok && av == bv
-	case json.Number:
-		bv, ok := b.(json.Number)
-		if !ok {
-			return false
-		}
-		if av == bv {
-			return true
-		}
-		sa, sb := string(av), string(bv)
-		if !safeRatExponent(sa) || !safeRatExponent(sb) {
-			return false
-		}
-		ra, okA := new(big.Rat).SetString(sa)
-		rb, okB := new(big.Rat).SetString(sb)
-		return okA && okB && ra.Cmp(rb) == 0
-	case []any:
-		bv, ok := b.([]any)
-		if !ok || len(av) != len(bv) {
-			return false
-		}
-		for i := range av {
-			if !jsonEqual(av[i], bv[i]) {
-				return false
-			}
-		}
-		return true
-	case map[string]any:
-		bv, ok := b.(map[string]any)
-		if !ok || len(av) != len(bv) {
-			return false
-		}
-		for k, v := range av {
-			ov, exists := bv[k]
-			if !exists || !jsonEqual(v, ov) {
-				return false
-			}
-		}
-		return true
+// count compares one settle, counts what it was, and tells of a difference.
+// The subject is the lease's id for it, which the pack states; the row's id is
+// added only once a row has it, and everything else is a fixed name.
+func (w *compareWindow) count(s packSettle, read readRecord, rows *compareRows) {
+	subject := s.leaseAuth
+	var missing []string
+	var diffs names
+	switch {
+	case read.missing:
+		w.recordMissing++
+		w.c.cfg.Alert(subject+" record_missing", AlertRecordCompareDiff)
+		return
+	case read.short:
+		w.short++
+		return
+	case read.full == nil:
+		w.compared++
+		diffs.add(read.wrong)
 	default:
-		return false
+		if _, found := rows.auths[read.full.authorizationID]; found && read.full.authorizationID != s.leaseAuth {
+			subject = read.full.authorizationID + " lease_auth=" + s.leaseAuth
+		}
+		var harmless bool
+		missing, diffs, harmless = compareSettle(s, read.full, rows, w.c.cfg.Open)
+		switch {
+		case len(missing) > 0:
+			w.rowMissing++
+			subject += " row_missing=" + strings.Join(missing, ",")
+		case len(diffs.list) > 0:
+			w.compared++
+		case harmless:
+			w.compared++
+			w.harmless++
+			return
+		default:
+			w.compared++
+			w.equal++
+			return
+		}
 	}
+	if len(missing) == 0 {
+		w.differing++
+	}
+	for _, name := range diffs.list {
+		w.diffFields[name]++
+	}
+	if shown := diffs.list; len(shown) > 0 {
+		suffix := ""
+		if len(shown) > maxAlertFields {
+			shown, suffix = shown[:maxAlertFields], fmt.Sprintf(",+%d", len(shown)-maxAlertFields)
+		}
+		subject += " diff=" + strings.Join(shown, ",") + suffix
+	}
+	w.c.cfg.Alert(subject, AlertRecordCompareDiff)
 }
 
-// namespaceURL is RFC 4122 NameSpace_URL (6ba7b811-9dad-11d1-80b4-00c04fd430c8),
-// matching uuid.NAMESPACE_URL in Python's generation_id_for_authorization
-// (src/trusted_router/storage_models.py:1919).
-var namespaceURL = [16]byte{0x6b, 0xa7, 0xb8, 0x11, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8}
-
-func generationIDForAuthorization(authorizationID string) string {
-	h := sha1.New()
-	h.Write(namespaceURL[:])
-	h.Write([]byte("trustedrouter:"))
-	h.Write([]byte(authorizationID))
-	sum := h.Sum(nil)[:16]
-	sum[6] = (sum[6] & 0x0f) | 0x50
-	sum[8] = (sum[8] & 0x3f) | 0x80
-	return "gen-" + hex.EncodeToString(sum)
-}
-
-func formatCounts(m map[string]int, other int) string {
-	if len(m) == 0 && other == 0 {
+func formatCounts(m map[string]int) string {
+	if len(m) == 0 {
 		return "none"
 	}
-	parts := make([]string, 0, len(m)+1)
+	parts := make([]string, 0, len(m))
 	for _, k := range slices.Sorted(maps.Keys(m)) {
 		parts = append(parts, fmt.Sprintf("%s=%d", k, m[k]))
-	}
-	if other > 0 {
-		parts = append(parts, fmt.Sprintf("other=%d", other))
 	}
 	return strings.Join(parts, ",")
 }
 
-// timingHist tracks exact count, over-30s, over-2m, max and a conservative
+// timingHist tracks exact count, 30-seconds-or-more, over-2m, max and a conservative
 // upper-bound nearest-rank p99 in fixed O(1) memory (704 buckets):
 //   - 0:        <= 0 ms
 //   - 1..100:   1..1000 ms in 10 ms steps
@@ -1002,7 +557,7 @@ func (h *timingHist) add(lag time.Duration) {
 		h.maxLag = lag
 	}
 	h.count++
-	if lag > lateWarn {
+	if lag >= lateWarn {
 		h.over30s++
 	}
 	if lag > latePage {

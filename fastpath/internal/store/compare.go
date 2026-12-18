@@ -7,10 +7,16 @@ import (
 	"time"
 
 	"cloud.google.com/go/spanner"
+	"google.golang.org/api/iterator"
 )
 
 // MaxCompareBatch bounds the keys one batched compare read takes at once.
 const MaxCompareBatch = 500
+
+// maxDonePackBytes is the pack bytes after which DonePacks ends a page early,
+// so that a page of large packs holds no more than this and one pack. It is a
+// variable for the tests.
+var maxDonePackBytes = 8 << 20
 
 // DonePackCursor names the last pack returned by DonePacks so the next page
 // resumes strictly after it in tr_lease_winners_by_work index order:
@@ -34,11 +40,13 @@ type DonePack struct {
 // comparer checks, read by primary key (authorization_id).
 type CompareAuthRow struct {
 	AuthorizationID           string
+	WorkspaceID               string
+	KeyHash                   string
+	ReservationID             spanner.NullString
 	Settled                   bool
 	FinalizationOutcome       spanner.NullString
 	FinalizedCostMicrodollars spanner.NullInt64
 	GatewayRequestID          spanner.NullString
-	TerminalAt                spanner.NullTime
 	Payload                   spanner.NullString
 }
 
@@ -46,6 +54,9 @@ type CompareAuthRow struct {
 // comparer checks, read by primary key (reservation_id).
 type CompareReservationRow struct {
 	ReservationID    string
+	AuthorizationID  spanner.NullString
+	WorkspaceID      spanner.NullString
+	KeyHash          spanner.NullString
 	Settled          bool
 	ActualMicro      spanner.NullInt64
 	SettledUsageType spanner.NullString
@@ -87,16 +98,17 @@ const donePacksAfterSQL = `SELECT workspace_id, lease_id, commit_version, work_d
 
 // DonePacks reads up to limit finished packs whose work_done_at lies in
 // [start, end), strictly after after (or from the beginning when after is nil),
-// in one strong single-use read at low priority through
+// and reports whether there can be more: a page ends at limit or past
+// maxDonePackBytes. It is one strong single-use read at low priority through
 // tr_lease_winners_by_work. Strong reads keep paging monotonic across pages
 // (unlike max-staleness reads, which can pick an older replica on a later page)
 // and preserve the comparer's full ten-minute delay without taking locks.
-func (s *Store) DonePacks(ctx context.Context, start, end time.Time, after *DonePackCursor, limit int) ([]DonePack, error) {
+func (s *Store) DonePacks(ctx context.Context, start, end time.Time, after *DonePackCursor, limit int) (packs []DonePack, more bool, err error) {
 	if limit < 1 {
-		return nil, errors.New("store: limit must be positive")
+		return nil, false, errors.New("store: limit must be positive")
 	}
 	if start.IsZero() || !end.After(start) {
-		return nil, errors.New("store: done-packs window needs a non-zero start before end")
+		return nil, false, errors.New("store: done-packs window needs a non-zero start before end")
 	}
 	start, end = start.UTC(), end.UTC()
 	var stmt spanner.Statement
@@ -108,7 +120,7 @@ func (s *Store) DonePacks(ctx context.Context, start, end time.Time, after *Done
 	} else {
 		afterAt := after.WorkDoneAt.UTC()
 		if afterAt.Before(start) || !afterAt.Before(end) {
-			return nil, errors.New("store: done-packs cursor lies outside the window")
+			return nil, false, errors.New("store: done-packs cursor lies outside the window")
 		}
 		stmt = spanner.Statement{
 			SQL: donePacksAfterSQL,
@@ -124,34 +136,37 @@ func (s *Store) DonePacks(ctx context.Context, start, end time.Time, after *Done
 	}
 	ro := s.client.Single()
 	defer ro.Close()
-	var out []DonePack
-	err := ro.QueryWithOptions(ctx, stmt, lowPriority("compare-packs")).Do(func(row *spanner.Row) error {
+	rows := ro.QueryWithOptions(ctx, stmt, lowPriority("compare-packs"))
+	defer rows.Stop()
+	for size := 0; size < maxDonePackBytes; {
+		row, err := rows.Next()
+		if errors.Is(err, iterator.Done) {
+			return packs, len(packs) == limit, nil
+		}
+		if err != nil {
+			return nil, false, err
+		}
 		var p DonePack
 		var body []byte
 		var winnerCount int64
 		if err := row.Columns(&p.Ref.Workspace, &p.Ref.LeaseID, &p.CommitVersion, &p.WorkDoneAt, &body, &winnerCount); err != nil {
-			return err
+			return nil, false, err
 		}
 		p.WorkDoneAt = p.WorkDoneAt.UTC()
-		winners, err := decodePackStrict(body, winnerCount)
-		if err != nil {
-			return fmt.Errorf("store: pack %d of %v: %w", p.CommitVersion, p.Ref, err)
+		if p.Winners, err = decodePackStrict(body, winnerCount); err != nil {
+			return nil, false, fmt.Errorf("store: pack %d of %v: %w", p.CommitVersion, p.Ref, err)
 		}
-		won := make(map[string]bool, len(winners))
-		for _, w := range winners {
+		won := make(map[string]bool, len(p.Winners))
+		for _, w := range p.Winners {
 			if won[w.AuthorizationID] {
-				return fmt.Errorf("store: pack %d of %v decides an authorization twice", p.CommitVersion, p.Ref)
+				return nil, false, fmt.Errorf("store: pack %d of %v decides an authorization twice", p.CommitVersion, p.Ref)
 			}
 			won[w.AuthorizationID] = true
 		}
-		p.Winners = winners
-		out = append(out, p)
-		return nil
-	})
-	if err != nil {
-		return nil, err
+		packs = append(packs, p)
+		size += len(body)
 	}
-	return out, nil
+	return packs, true, nil
 }
 
 // stringKeySet deduplicates single-column string keys for a batch primary-key
@@ -224,16 +239,13 @@ func (s *Store) ReadCompareAuthorizations(ctx context.Context, ids []string) (ma
 	out := make(map[string]CompareAuthRow, len(ids))
 	// Primary key read on tr_gateway_authorization (authorization_id).
 	err := ro.ReadWithOptions(ctx, "tr_gateway_authorization", stringKeySet(ids),
-		[]string{"authorization_id", "settled", "finalization_outcome", "finalized_cost_microdollars",
-			"gateway_request_id", "terminal_at", "payload"},
+		[]string{"authorization_id", "workspace_id", "key_hash", "reservation_id", "settled", "finalization_outcome",
+			"finalized_cost_microdollars", "gateway_request_id", "payload"},
 		lowPriorityRead("compare-auth")).Do(func(row *spanner.Row) error {
 		var r CompareAuthRow
-		if err := row.Columns(&r.AuthorizationID, &r.Settled, &r.FinalizationOutcome,
-			&r.FinalizedCostMicrodollars, &r.GatewayRequestID, &r.TerminalAt, &r.Payload); err != nil {
+		if err := row.Columns(&r.AuthorizationID, &r.WorkspaceID, &r.KeyHash, &r.ReservationID, &r.Settled,
+			&r.FinalizationOutcome, &r.FinalizedCostMicrodollars, &r.GatewayRequestID, &r.Payload); err != nil {
 			return err
-		}
-		if r.TerminalAt.Valid {
-			r.TerminalAt.Time = r.TerminalAt.Time.UTC()
 		}
 		out[r.AuthorizationID] = r
 		return nil
@@ -259,10 +271,12 @@ func (s *Store) ReadCompareReservations(ctx context.Context, ids []string) (map[
 	out := make(map[string]CompareReservationRow, len(ids))
 	// Primary key read on tr_reservation (reservation_id).
 	err := ro.ReadWithOptions(ctx, "tr_reservation", stringKeySet(ids),
-		[]string{"reservation_id", "settled", "actual_micro", "settled_usage_type"},
+		[]string{"reservation_id", "authorization_id", "workspace_id", "key_hash", "settled", "actual_micro",
+			"settled_usage_type"},
 		lowPriorityRead("compare-res")).Do(func(row *spanner.Row) error {
 		var r CompareReservationRow
-		if err := row.Columns(&r.ReservationID, &r.Settled, &r.ActualMicro, &r.SettledUsageType); err != nil {
+		if err := row.Columns(&r.ReservationID, &r.AuthorizationID, &r.WorkspaceID, &r.KeyHash, &r.Settled,
+			&r.ActualMicro, &r.SettledUsageType); err != nil {
 			return err
 		}
 		out[r.ReservationID] = r

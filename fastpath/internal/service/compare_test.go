@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"reflect"
@@ -11,6 +12,7 @@ import (
 	"cloud.google.com/go/spanner"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
 )
@@ -59,24 +61,19 @@ func TestAnAdmissionNodeWithRecordCompareAlertsMissingRecord(t *testing.T) {
 	t.Cleanup(db.Close)
 	ws := storetest.UniqueID("ws")
 	lease := store.NewLeaseID()
-	now := time.Now().UTC()
-	newest := now.Add(-10 * time.Minute).Truncate(10 * time.Minute).Add(-10 * time.Minute)
+	// The comparer's clock stands still, at a time when the window of the pack
+	// is the newest that is ready.
+	at := time.Date(2026, 10, 14, 12, 20, 0, 0, time.UTC)
 	packBody := []byte(`{"v":1,"winners":[{"a":"gwa-missing-rec","kind":"settle","charge":10,"record_id":"o1","work":{"v":1}}]}`)
-	// Seed both the current ready window and the next window in case a 10-minute
-	// wall-clock boundary turns while the node starts up.
 	muts := []*spanner.Mutation{
 		spanner.InsertMap("tr_lease", map[string]any{
 			"workspace_id": ws, "lease_id": lease, "region": "us-central1", "workspace_shard": int64(0),
 			"owner_node": "node-a", "owner_epoch": int64(1), "state": "open", "granted": int64(100),
-			"allocation": int64(100), "expiry": now.Add(time.Hour), "key_status_version": int64(0),
+			"allocation": int64(100), "expiry": time.Now().Add(time.Hour), "key_status_version": int64(0),
 		}),
 		spanner.InsertMap("tr_lease_winners", map[string]any{
 			"workspace_id": ws, "lease_id": lease, "commit_version": int64(1),
-			"pack": packBody, "winner_count": int64(1), "work_done_at": newest.Add(5 * time.Minute),
-		}),
-		spanner.InsertMap("tr_lease_winners", map[string]any{
-			"workspace_id": ws, "lease_id": lease, "commit_version": int64(2),
-			"pack": packBody, "winner_count": int64(1), "work_done_at": newest.Add(15 * time.Minute),
+			"pack": packBody, "winner_count": int64(1), "work_done_at": at.Add(-15 * time.Minute),
 		}),
 	}
 	if _, err := db.Apply(ctx, muts); err != nil {
@@ -89,9 +86,10 @@ func TestAnAdmissionNodeWithRecordCompareAlertsMissingRecord(t *testing.T) {
 	ps, _ := fakePubSub(t)
 	cfg := config(listen(t))
 	cfg.Alert, cfg.CompareRecords = nil, true
+	cfg.Compare.Clock = func() time.Time { return at }
 	start(t, cfg, Clients{Spanner: db, PubSub: ps})
 	var line string
-	eventually(t, 20*time.Second, "the record compare alert written", func() (bool, error) {
+	eventually(t, time.Minute, "the record compare alert written", func() (bool, error) {
 		for _, l := range strings.Split(out.String(), "\n") {
 			if strings.Contains(l, "record_compare_diff") {
 				line = l
@@ -112,5 +110,26 @@ func TestAnAdmissionNodeWithRecordCompareAlertsMissingRecord(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(body), &got); err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("alert line %q: err=%v, want %v", line, err, want)
+	}
+}
+
+// The comparer ties a row to its winner by the envelope the row carries, which
+// any key the node takes may have sealed.
+func TestWinnerOfOpensWhatTheNodesKeysSealed(t *testing.T) {
+	old, stranger := bytes.Repeat([]byte{7}, frontdoor.MinKeySize), bytes.Repeat([]byte{8}, frontdoor.MinKeySize)
+	open := winnerOf([][]byte{key, old})
+	for name, tc := range map[string]struct {
+		by   []byte
+		want bool
+	}{"its_own": {key, true}, "one_it_accepts": {old, true}, "another": {stranger, false}} {
+		sealed, err := frontdoor.Seal(tc.by, frontdoor.Envelope{Auth: "lease-auth", Workspace: "ws", Lease: "l-1", Owner: "node-a",
+			EndOfLife: time.Date(2026, 10, 14, 14, 0, 0, 0, time.UTC)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		auth, lease, ok := open(sealed)
+		if ok != tc.want || ok && (auth != "lease-auth" || lease != store.LeaseRef{Workspace: "ws", LeaseID: "l-1"}) {
+			t.Errorf("%s: %q, %+v, %t", name, auth, lease, ok)
+		}
 	}
 }

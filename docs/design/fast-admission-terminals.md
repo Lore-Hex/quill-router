@@ -1403,7 +1403,15 @@ difference:
   by key. The activity and benchmark events are gone in seconds and a key's
   usage is a running total, so golden vectors from Python's own statements
   hold those.
-- Step 7 compares every settle the lease says won. Python's rows differ from
+- Step 7 compares every settle the lease says won. The lease's pack says which
+  record that is, by its digest, and what it cost; the row is the settle's only
+  if it carries the envelope sealed for that winner; and the row names its
+  reservation and makes its generation's id. A record chooses none of them. The
+  day's coverage is the `window_start` of the `complete=true` lines: each of its
+  windows has one, or the day does not count. The age of a record is taken from
+  when a front door began to publish its settle, which the winner keeps, and a
+  settle that kept none is counted apart, as untimed: the 99% is of those timed,
+  and needs none untimed. Python's rows differ from
   the record in three ways that its statements explain
   (`fastpath/testdata/leased_rows_v1.json` holds them, run by Python):
   - a leased reservation's `actual_micro` is 0, because the lease holds the

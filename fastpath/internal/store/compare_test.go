@@ -95,14 +95,23 @@ func TestDonePacksWindowBoundsAndPaging(t *testing.T) {
 		"ws-b/l-3@1",
 		"ws-a/l-2@6",
 	}
-	wantPages := map[int]int{1: 7, 2: 4, 3: 3, 5: 2, 10: 1}
-	for _, limit := range []int{1, 2, 3, 5, 10} {
+	packBytes := maxDonePackBytes
+	t.Cleanup(func() { maxDonePackBytes = packBytes })
+	for _, tc := range []struct{ limit, bytes, pages int }{
+		{1, packBytes, 7}, {2, packBytes, 4}, {3, packBytes, 3}, {5, packBytes, 2}, {10, packBytes, 1},
+		// A page past the bytes ends after the pack that took it there, however
+		// few it has, and says there can be more.
+		{10, 1, 7},
+		{10, len(encodeTestPack(t, []Winner{w("a-start", "settle", 10), w("a-start-r", "refund", 0)})) + 1, 4},
+	} {
+		limit := tc.limit
+		maxDonePackBytes = tc.bytes
 		var after *DonePackCursor
 		var got []string
 		var firstWinners []Winner
 		pages := 0
 		for {
-			page, err := s.DonePacks(ctx, start, end, after, limit)
+			page, more, err := s.DonePacks(ctx, start, end, after, limit)
 			if err != nil {
 				t.Fatalf("limit=%d page=%d: %v", limit, pages, err)
 			}
@@ -116,7 +125,7 @@ func TestDonePacksWindowBoundsAndPaging(t *testing.T) {
 					firstWinners = p.Winners
 				}
 			}
-			if len(page) < limit {
+			if !more {
 				break
 			}
 			last := page[len(page)-1]
@@ -125,8 +134,8 @@ func TestDonePacksWindowBoundsAndPaging(t *testing.T) {
 		if strings.Join(got, ",") != strings.Join(wantOrder, ",") {
 			t.Fatalf("limit=%d: got %v, want %v", limit, got, wantOrder)
 		}
-		if pages != wantPages[limit] {
-			t.Fatalf("limit=%d: read %d pages, want %d", limit, pages, wantPages[limit])
+		if pages != tc.pages {
+			t.Fatalf("limit=%d bytes=%d: read %d pages, want %d", limit, tc.bytes, pages, tc.pages)
 		}
 		if len(firstWinners) != 2 || firstWinners[0].AuthorizationID != "a-start" || firstWinners[0].Charge != 10 ||
 			firstWinners[1].AuthorizationID != "a-start-r" || firstWinners[1].Kind != "refund" {
@@ -135,19 +144,19 @@ func TestDonePacksWindowBoundsAndPaging(t *testing.T) {
 	}
 
 	// Argument validation.
-	if _, err := s.DonePacks(ctx, start, end, nil, 0); err == nil {
+	if _, _, err := s.DonePacks(ctx, start, end, nil, 0); err == nil {
 		t.Error("expected error for limit 0")
 	}
-	if _, err := s.DonePacks(ctx, time.Time{}, end, nil, 10); err == nil {
+	if _, _, err := s.DonePacks(ctx, time.Time{}, end, nil, 10); err == nil {
 		t.Error("expected error for zero start")
 	}
-	if _, err := s.DonePacks(ctx, end, end, nil, 10); err == nil {
+	if _, _, err := s.DonePacks(ctx, end, end, nil, 10); err == nil {
 		t.Error("expected error for empty window")
 	}
-	if _, err := s.DonePacks(ctx, start, end, &DonePackCursor{WorkDoneAt: start.Add(-time.Second)}, 10); err == nil {
+	if _, _, err := s.DonePacks(ctx, start, end, &DonePackCursor{WorkDoneAt: start.Add(-time.Second)}, 10); err == nil {
 		t.Error("expected error for cursor before start")
 	}
-	if _, err := s.DonePacks(ctx, start, end, &DonePackCursor{WorkDoneAt: end}, 10); err == nil {
+	if _, _, err := s.DonePacks(ctx, start, end, &DonePackCursor{WorkDoneAt: end}, 10); err == nil {
 		t.Error("expected error for cursor at end")
 	}
 }
@@ -179,7 +188,7 @@ func TestDonePacksRejectsCorruptAndDuplicatePacks(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.DonePacks(ctx, start, start.Add(time.Minute), nil, 10); err == nil {
+			if _, _, err := s.DonePacks(ctx, start, start.Add(time.Minute), nil, 10); err == nil {
 				t.Fatalf("%s: expected error from DonePacks", tc.name)
 			}
 		})
@@ -211,7 +220,7 @@ func TestReadCompareBatches(t *testing.T) {
 			"estimated_microdollars": int64(100), "settled": true, "created_at": ts,
 			"terminal_at": term, "finalization_outcome": "settled",
 			"finalized_cost_microdollars": int64(42), "gateway_request_id": "rlog_abc",
-			"payload": `{"id":"a-1"}`,
+			"payload": `{"id":"a-1"}`, "reservation_id": "r-1",
 		}),
 		spanner.InsertMap("tr_gateway_authorization", map[string]any{
 			"authorization_id": "a-2", "workspace_id": "ws-1", "key_hash": "k-1",
@@ -219,7 +228,7 @@ func TestReadCompareBatches(t *testing.T) {
 			"estimated_microdollars": int64(100), "settled": false, "created_at": ts,
 		}),
 		spanner.InsertMap("tr_reservation", map[string]any{
-			"reservation_id": "r-1", "settled": true,
+			"reservation_id": "r-1", "settled": true, "authorization_id": "a-1", "workspace_id": "ws-1", "key_hash": "k-1",
 			"actual_micro": int64(42), "settled_usage_type": "Credits",
 		}),
 		spanner.InsertMap("tr_reservation", map[string]any{
@@ -250,17 +259,19 @@ func TestReadCompareBatches(t *testing.T) {
 	}
 	wantA1 := CompareAuthRow{
 		AuthorizationID:           "a-1",
+		WorkspaceID:               "ws-1",
+		KeyHash:                   "k-1",
+		ReservationID:             spanner.NullString{StringVal: "r-1", Valid: true},
 		Settled:                   true,
 		FinalizationOutcome:       spanner.NullString{StringVal: "settled", Valid: true},
 		FinalizedCostMicrodollars: spanner.NullInt64{Int64: 42, Valid: true},
 		GatewayRequestID:          spanner.NullString{StringVal: "rlog_abc", Valid: true},
-		TerminalAt:                spanner.NullTime{Time: term, Valid: true},
 		Payload:                   spanner.NullString{StringVal: `{"id":"a-1"}`, Valid: true},
 	}
-	if auths["a-1"] != wantA1 || auths["a-1"].TerminalAt.Time.Location() != time.UTC {
+	if auths["a-1"] != wantA1 {
 		t.Fatalf("auths[a-1] = %+v, want %+v", auths["a-1"], wantA1)
 	}
-	if auths["a-2"].Settled || auths["a-2"].FinalizationOutcome.Valid || auths["a-2"].TerminalAt.Valid || auths["a-2"].Payload.Valid {
+	if auths["a-2"].Settled || auths["a-2"].FinalizationOutcome.Valid || auths["a-2"].ReservationID.Valid || auths["a-2"].Payload.Valid {
 		t.Fatalf("auths[a-2] = %+v, want unsettled with NULL optionals", auths["a-2"])
 	}
 
@@ -270,6 +281,9 @@ func TestReadCompareBatches(t *testing.T) {
 	}
 	wantR1 := CompareReservationRow{
 		ReservationID:    "r-1",
+		AuthorizationID:  spanner.NullString{StringVal: "a-1", Valid: true},
+		WorkspaceID:      spanner.NullString{StringVal: "ws-1", Valid: true},
+		KeyHash:          spanner.NullString{StringVal: "k-1", Valid: true},
 		Settled:          true,
 		ActualMicro:      spanner.NullInt64{Int64: 42, Valid: true},
 		SettledUsageType: spanner.NullString{StringVal: "Credits", Valid: true},
