@@ -23,6 +23,8 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 
+from tests import metered_waits  # first: the waits this module calls real are its
+
 # How long a test waits for what always comes. It only ends a test that hangs.
 GUARD = 120.0
 
@@ -721,16 +723,43 @@ def timed_waits_so_far() -> float:
         return sum(recorder.waits)
 
 
+_LATE_ANSWERS: list[str] = []
+
+
+def take_late_answers() -> list[str]:
+    """Each PatientEvent wait since the last call that production would have
+    given up on, whatever the machine did."""
+    late = list(_LATE_ANSWERS)
+    del _LATE_ANSWERS[: len(late)]
+    return late
+
+
 class PatientEvent(threading.Event):
     """An event whose timed wait is for what always comes: it lasts until the
     event is set, so how long a busy machine takes to run the thread that sets
-    it decides nothing. On a thread a recorder watches it is as any other: the
-    wait is recorded and spends the fake clock."""
+    it decides nothing. What that thread itself spent in timed waits since the
+    event was made does: where it is more than the wait, the wait has run out,
+    and the test is told (take_late_answers). On a thread a recorder watches it
+    is as any other: the wait is recorded and spends the fake clock."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._made = metered_waits.mark()
+        self._spent = 0.0
+
+    def set(self) -> None:
+        self._spent = metered_waits.spent_since(self._made)
+        super().set()
 
     def wait(self, timeout: float | None = None) -> bool:
         if timeout is None or timeout <= 0 or _current_recorder() is not None:
             return super().wait(timeout)
-        return super().wait(GUARD)
+        if not super().wait(GUARD):
+            return False
+        if self._spent > timeout:
+            _LATE_ANSWERS.append(f"{self._spent:g} s of a wait for {timeout:g} s")
+            return False
+        return True
 
 
 class PatientThreading:
@@ -740,6 +769,18 @@ class PatientThreading:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(threading, name)
+
+
+class StillTime:
+    """The time module, for a module under test, with a monotonic clock that
+    stands still."""
+
+    @staticmethod
+    def monotonic() -> float:
+        return 0.0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
 
 
 @contextmanager

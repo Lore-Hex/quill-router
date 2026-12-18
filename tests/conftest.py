@@ -14,6 +14,9 @@ if os.environ.get("TR_TESTMAP_OUT"):
 # on macOS the `pytest` script leaks kernel memory.
 import tests.macos_launch_guard  # noqa: E402,F401 - import-time side effect
 
+# Before the application, which keeps references of its own to time.sleep.
+import tests.metered_waits  # noqa: E402,F401 - import-time side effect
+
 # In GitHub Actions, the session records its failed test IDs for the shadow
 # selection's comparison (scripts/ci/failure_record.py; ci.yml's test job
 # uploads the record whatever the outcome).
@@ -548,31 +551,51 @@ def drain_budgets_stand_still():
 
 
 @pytest.fixture(autouse=True, scope='session')
-def front_door_calls_wait_for_their_worker():
+def front_door_default_clock():
     """A front door call's caller waits for its worker's answer for the call's
-    budget, 1.5 s in most tests. Here it waits until the worker is done: a
-    worker that a busy machine runs late changes no result. A test of the
-    budget sets its own event or clock, and goes back to this one."""
-    from tests.real_time_free import PatientThreading
+    budget, 1.5 s in most tests. Here it waits until the worker is done, and a
+    client given no clock has one that stands still: a worker that a busy
+    machine runs late changes no result. A test of the budget sets its own
+    event or clock, and goes back to this one. Yields the clock that production
+    gives a client."""
+    from tests.real_time_free import PatientThreading, StillTime
     from trusted_router.services import fastpath_frontdoor
 
+    defaults = fastpath_frontdoor.FrontDoorClient.__init__.__kwdefaults__
+    clock = defaults['clock']
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(fastpath_frontdoor, 'threading', PatientThreading())
-        yield
+        patch.setitem(defaults, 'clock', StillTime.monotonic)
+        yield clock
 
 
 @pytest.fixture(autouse=True, scope='session')
 def cold_shard_counts_wait_for_their_read():
     """The first settle of a leased key waits 0.1 s for another thread to read
     the key's shard count, and books on shard 0 without it. Here it waits until
-    the read is done, so a busy machine changes neither the shard nor the
-    reads a test counts."""
-    from tests.real_time_free import PatientThreading
-    from trusted_router import storage_gcp_leased_key_usage
+    the read is done, however late the thread starts, and a count read once
+    does not expire unless the test moves a clock of its own: a busy machine
+    changes neither the shard nor the reads a test counts."""
+    from tests.real_time_free import PatientThreading, StillTime
+    from trusted_router import storage_gcp_leased_key_usage as usage
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(storage_gcp_leased_key_usage, 'threading', PatientThreading())
+        patch.setattr(usage, 'threading', PatientThreading())
+        patch.setattr(usage, 'time', StillTime())
+        patch.setitem(usage.LeasedKeyUsageShardCache.__init__.__kwdefaults__, 'clock', StillTime.monotonic)
         yield
+
+
+@pytest.fixture(autouse=True)
+def no_worker_waits_longer_than_its_caller():
+    """What the two fixtures above would hide: a worker whose own timed waits
+    are longer than its caller waits for it."""
+    from tests.real_time_free import take_late_answers
+
+    take_late_answers()
+    yield
+    late = take_late_answers()
+    assert not late, f"a worker's own waits outlasted its caller's: {late}"
 
 
 @pytest.fixture(autouse=True)
