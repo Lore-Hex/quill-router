@@ -622,18 +622,12 @@ def fetch_html(
     url: str,
     *,
     extra_headers: dict[str, str] | None = None,
-    accepted_status_codes: frozenset[int] = frozenset(),
 ) -> str:
     """Fetch one provider's pricing page. Network IO lives here, only here.
 
     URL must be passed in by the caller from a hardcoded constant in
     `scripts/pricing/providers/<slug>.py`. The LLM-rewriteable parser
     tier never sees a URL and cannot make network calls.
-
-    ``accepted_status_codes`` is intentionally narrow and opt-in. It lets a
-    provider parser consume a known anti-bot checkpoint response and use its
-    checked-in public-price fallback instead of making an external reader
-    proxy a production dependency.
     """
     headers = {"User-Agent": PROVIDER_FETCH_UA}
     if extra_headers:
@@ -647,8 +641,6 @@ def fetch_html(
             sensitive_request=sensitive_request,
             allow_redirects=True,
         )
-        if response.status_code in accepted_status_codes:
-            return response.text
         response.raise_for_status()
         return collect_text_pages(url, response, lambda target: _get_with_safe_redirects(
             client, target, headers, sensitive_request=sensitive_request, allow_redirects=False,
@@ -1640,7 +1632,6 @@ def fetch_provider(
     required_model_price_aliases: dict[str, str] | None = None,
     require_runtime_models: bool = True,
     extra_headers: dict[str, str] | None = None,
-    accepted_status_codes: frozenset[int] = frozenset(),
     source_transform: Callable[[str], str] | None = None,
 ) -> ProviderPricingResult:
     """Fetch one provider's prices via the deterministic parser, with
@@ -1677,14 +1668,7 @@ def fetch_provider(
         url,
         len(strict_models),
     )
-    if accepted_status_codes:
-        raw_html = fetch_html(
-            url,
-            extra_headers=extra_headers,
-            accepted_status_codes=accepted_status_codes,
-        )
-    else:
-        raw_html = fetch_html(url, extra_headers=extra_headers)
+    raw_html = fetch_html(url, extra_headers=extra_headers)
     # Provider-owned date selection stays outside the rewriteable parser sandbox.
     html = normalize_parser_input(source_transform(raw_html) if source_transform else raw_html)
 

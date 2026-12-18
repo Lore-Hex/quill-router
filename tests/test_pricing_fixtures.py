@@ -81,7 +81,6 @@ PARSER_CASES: list[tuple[str, set[str], tuple[float, float]]] = [
     ("grok", {"x-ai/grok-4.3"}, (0.05, 5.0)),
     ("makora", {"deepseek/deepseek-v4-flash"}, (0.05, 10.0)),
     ("minimax", {"minimax/minimax-m3"}, (0.05, 5.0)),
-    ("morph", {"z-ai/glm-5.2"}, (0.01, 20.0)),
     ("novita", {"deepseek/deepseek-v4-flash"}, (0.0, 20.0)),
     ("phala", {"qwen/qwen3.5-27b"}, (0.0, 5.0)),
     (

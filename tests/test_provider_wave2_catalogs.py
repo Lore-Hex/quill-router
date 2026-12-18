@@ -12,7 +12,6 @@ from scripts.pricing.manifest import (
     set_manifest_model_canary_states,
 )
 from scripts.pricing.openai_catalog import discover_openai_chat_catalog
-from scripts.pricing.parsers import morph as morph_parser
 from scripts.pricing.parsers import streamlake as streamlake_parser
 from scripts.pricing.providers import atlas_cloud, inceptron, morph, streamlake
 from scripts.pricing.refresh import _PRICING_RESULT_PROVIDER_ALIASES, PROVIDER_SLUGS
@@ -28,24 +27,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_provider_owned_pricing_parsers_use_integer_microdollars() -> None:
-    morph_prices = morph_parser.parse(
-        (ROOT / "tests/fixtures/pricing/morph.html").read_text(encoding="utf-8")
-    )
     streamlake_prices = streamlake_parser.parse(
         (ROOT / "tests/fixtures/pricing/streamlake.html").read_text(
             encoding="utf-8"
         )
     )
 
-    assert morph_prices["z-ai/glm-5.2"] == {
-        "prompt_micro_per_m": 1_100_000,
-        "completion_micro_per_m": 4_100_000,
-    }
-    assert morph_prices["qwen/qwen3.5-397b-a17b"] == {
-        "prompt_micro_per_m": 500_000,
-        "prompt_cached_micro_per_m": 300_000,
-        "completion_micro_per_m": 3_500_000,
-    }
     assert streamlake_prices["kwaipilot/kat-coder-pro-v2.5"] == {
         "prompt_micro_per_m": 740_000,
         "completion_micro_per_m": 2_960_000,
@@ -75,17 +62,6 @@ def test_streamlake_parser_isolates_model_rows_on_live_one_line_page() -> None:
     }
 
 
-def test_morph_checkpoint_fallback_covers_published_live_chat_catalog() -> None:
-    prices = morph_parser.parse("Vercel Security Checkpoint")
-
-    assert set(prices) == set(morph_parser.MODEL_IDS.values())
-    assert prices["morph/morph-v3-fast"] == {
-        "prompt_micro_per_m": 800_000,
-        "completion_micro_per_m": 1_200_000,
-    }
-    assert prices["qwen/qwen3.5-397b-a17b"]["prompt_cached_micro_per_m"] == 300_000
-
-
 def _morph_rate(native="morph-dsv41flash-1214", **overrides):
     return {
         "id": native, "is_ready": True, "hugging_face_id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
@@ -101,14 +77,28 @@ def _morph_rate(native="morph-dsv41flash-1214", **overrides):
     }
 
 
-def test_morph_api_is_primary_and_batch_never_overrides_it(monkeypatch):
+def _morph_upstreams(monkeypatch, listed, rates):
+    """Morph's authenticated model list and its public JSON price feed."""
+    def catalog(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == morph.MODELS_URL
+        return httpx.Response(200, json={"data": listed})
+
+    monkeypatch.setenv("MORPH_API_KEY", "test-only")
+    monkeypatch.setattr(morph.httpx, "HTTPTransport", lambda **kw: httpx.MockTransport(catalog))
+    monkeypatch.setattr(morph, "fetch_json", lambda url: {"data": rates})
+    monkeypatch.setattr(morph, "_DISCOVERED_MANIFEST_ROWS", {})
+
+
+def test_morph_batch_rows_never_price_the_interactive_model(monkeypatch):
     rows = [_morph_rate(variant="batch", output_modalities=[]), _morph_rate()]
     monkeypatch.setattr(morph, "fetch_json", lambda url: {"data": rows})
-    monkeypatch.setattr(morph, "fetch_provider", lambda **kwargs: pytest.fail("unexpected HTML fetch"))
     active = {"morph-dsv41flash-1214"}
-    prices, fallback, held = morph._live_prices(active)
-    assert not fallback and not held
+    prices, held = morph._live_prices(active)
+    assert not held
     assert prices == {"deepseek/deepseek-v4.1-flash-1214": ModelPrice(100000, 400000, prompt_cached_micro_per_m=3000)}
+    rows[-1]["is_ready"] = False
+    assert morph._live_prices(active)[1] == set(prices)
+    rows[-1]["is_ready"] = True
     rows.append(_morph_rate())
     with pytest.raises(ValueError, match="duplicate"):
         morph._live_prices(active)
@@ -118,50 +108,64 @@ def test_morph_api_is_primary_and_batch_never_overrides_it(monkeypatch):
         morph._live_prices(active)
 
 
-def test_morph_page_only_supplies_missing_ids(monkeypatch):
-    monkeypatch.setattr(morph, "fetch_json", lambda url: {"data": [_morph_rate(is_ready=False)]})
-    legacy = "morph/morph-v3-fast"
-    flash = "deepseek/deepseek-v4.1-flash-1214"
-    monkeypatch.setattr(morph, "fetch_provider", lambda **kw: ProviderPricingResult(
-        "morph", {legacy: ModelPrice(800000, 1200000), flash: ModelPrice(800000, 1200000)}, "parser",
-    ))
-    prices, fallback, held = morph._live_prices({"morph-v3-fast", "morph-dsv41flash-1214"})
-    assert fallback == {legacy}
-    assert prices[flash].prompt_micro_per_m == 100000
-    assert held == {flash}
+_MORPH_OFFERS = ("morph-dsv41flash-1017", "morph-ergo", "morph-qwen4-35b-a3b", "morph-v3-fast")
 
 
-def test_morph_ergo_native_id_and_pricing() -> None:
-    assert morph.UPSTREAM_ID_MAP["amazon/ergo"] == "morph-ergo"
-    html = "<table><tr><td>morph-ergo</td><td>$1.00/1M</td><td>$0.03/1M</td><td>$3.00/1M</td></tr></table>"
-    for source in (html, "Vercel Security Checkpoint"):
-        assert morph_parser.parse(source)["amazon/ergo"] == {
-            "prompt_micro_per_m": 1_000_000,
-            "prompt_cached_micro_per_m": 30_000,
-            "completion_micro_per_m": 3_000_000,
-        }
+def _refresh_morph(monkeypatch, path, rates):
+    _morph_upstreams(monkeypatch, [{"id": native} for native in _MORPH_OFFERS], rates)
+    monkeypatch.setattr(morph, "MANIFEST_PATH", path)
+    monkeypatch.setattr(morph, "probe_openai_chat", lambda **kw: True)
+    result = morph.fetch()
+    morph.write_provider_manifest(result)
+    return result, {row["id"]: row for row in json.loads(path.read_text())["models"]}
+
+
+def test_morph_model_without_a_rate_is_delisted_not_repriced(monkeypatch, tmp_path) -> None:
+    """Morph kept listing Flash 1017 after its JSON feed dropped the price. A
+    checked-in price then published instead, and the spike gate held every Morph row."""
+    path = tmp_path / "morph.json"
+    path.write_text(json.dumps({"models": []}))
+    gone = "deepseek/deepseek-v4.1-flash-1017"
+    _, before = _refresh_morph(monkeypatch, path, [_morph_rate(native) for native in _MORPH_OFFERS])
+    assert before[gone].get("routable", True)
+
+    rates = [_morph_rate(native) for native in _MORPH_OFFERS[1:]]
+    rates[0]["input_modalities"][0]["pricing"][0]["cost_usd"] = "0.000001"
+    result, first = _refresh_morph(monkeypatch, path, rates)
+    assert gone not in result.prices
+    assert first[gone]["missing_since"] and first[gone].get("routable", True)
+    assert first[gone]["input_token_price_per_m"] == before[gone]["input_token_price_per_m"]
+    assert first["amazon/ergo"]["input_token_price_per_m"] == 1_000_000
+
+    _, second = _refresh_morph(monkeypatch, path, rates)
+    assert (second[gone]["routable"], second[gone]["routable_reason"]) == (False, "delisted-upstream")
+    assert all(row.get("routable", True) for mid, row in second.items() if mid != gone)
+
+    _, back = _refresh_morph(monkeypatch, path, [_morph_rate(native) for native in _MORPH_OFFERS])
+    assert back[gone]["routable"] is True and "missing_since" not in back[gone]
+
+
+@pytest.mark.parametrize("rates", [
+    [], [_morph_rate("other")], [_morph_rate("morph-ergo")],
+    [_morph_rate("morph-ergo"), _morph_rate("morph-v3-fast")],
+], ids=["empty", "none-of-ours", "one-of-four", "half"])
+def test_morph_broken_price_feed_fails_instead_of_delisting(monkeypatch, tmp_path, rates) -> None:
+    path = tmp_path / "morph.json"
+    path.write_text(json.dumps({"models": []}))
+    _refresh_morph(monkeypatch, path, [_morph_rate(native) for native in _MORPH_OFFERS])
+    published = path.read_text()
+    for _ in range(2):
+        with pytest.raises(ValueError, match="JSON price feed"):
+            _refresh_morph(monkeypatch, path, rates)
+    assert path.read_text() == published
 
 
 @pytest.mark.parametrize("listed", [True, False])
 def test_morph_ergo_discovery_requires_live_listing(monkeypatch: pytest.MonkeyPatch, listed: bool) -> None:
-    monkeypatch.setenv("MORPH_API_KEY", "test-only")
-    monkeypatch.setattr(morph, "fetch_json", lambda url: {"data": [_morph_rate("other")]})
-    monkeypatch.setattr(morph, "_DISCOVERED_MANIFEST_ROWS", {})
-    prices = {
-        model_id: ModelPrice(**fields)
-        for model_id, fields in morph_parser.parse("Vercel Security Checkpoint").items()
-    }
-    monkeypatch.setattr(morph, "fetch_provider", lambda **kw: ProviderPricingResult(
-        slug="morph", prices=prices, source="parser", fetched_url=morph.URL,
-    ))
-    def catalog(request: httpx.Request) -> httpx.Response:
-        assert str(request.url) == morph.MODELS_URL
-        rows = [{"id": "morph-v3-fast"}]
-        if listed:
-            rows.append({"id": "morph-ergo", "supported_parameters": ["tools", "reasoning"]})
-        return httpx.Response(200, json={"data": rows})
-
-    monkeypatch.setattr(morph.httpx, "HTTPTransport", lambda **kw: httpx.MockTransport(catalog))
+    rows = [{"id": "morph-v3-fast"}]
+    if listed:
+        rows.append({"id": "morph-ergo", "supported_parameters": ["tools", "reasoning"]})
+    _morph_upstreams(monkeypatch, rows, [_morph_rate("morph-v3-fast"), _morph_rate("morph-ergo")])
     result = morph.fetch()
     assert ("amazon/ergo" in result.prices) is listed
     assert ("amazon/ergo" in morph._DISCOVERED_MANIFEST_ROWS) is listed
@@ -175,20 +179,14 @@ def test_morph_ergo_discovery_requires_live_listing(monkeypatch: pytest.MonkeyPa
 
 @pytest.mark.parametrize(("listed", "passes"), [(False, False), (True, False), (True, True)])
 def test_morph_qwen4_needs_listing_price_and_inference(monkeypatch, tmp_path, listed, passes) -> None:
-    monkeypatch.setattr(morph, "fetch_json", lambda url: {"data": [_morph_rate("other")]})
     model = "qwen/qwen4-35b-a3b"
     native = "morph-qwen4-35b-a3b"
     path = tmp_path / "morph.json"
     path.write_text(json.dumps({"models": [{"id": "morph/morph-v3-fast"}, {"id": model, "routable": False,
                                             "routable_reason": "provider-canary-failed"}]}))
-    monkeypatch.setenv("MORPH_API_KEY", "test-only")
-    monkeypatch.setattr(morph, "MANIFEST_PATH", path)
-    monkeypatch.setattr(morph, "_DISCOVERED_MANIFEST_ROWS", {})
-    prices = {k: ModelPrice(**v) for k, v in morph_parser.parse("Vercel Security Checkpoint").items()}
-    monkeypatch.setattr(morph, "fetch_provider", lambda **kw: ProviderPricingResult("morph", prices, "api"))
     ids = ["morph-v3-fast", native] if listed else ["morph-v3-fast"]
-    monkeypatch.setattr(morph.httpx, "HTTPTransport", lambda **kw: httpx.MockTransport(
-        lambda request: httpx.Response(200, json={"data": [{"id": i} for i in ids]})))
+    _morph_upstreams(monkeypatch, [{"id": i} for i in ids], [_morph_rate("morph-v3-fast"), _morph_rate(native)])
+    monkeypatch.setattr(morph, "MANIFEST_PATH", path)
     calls = []
 
     def probe(**kwargs):
