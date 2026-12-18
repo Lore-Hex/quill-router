@@ -1,4 +1,5 @@
 {% extends "public/_base.html" %}
+{% from "public/_epoch.html" import epoch_note %}
 {% from "public/_optional_link.html" import optional_link %}
 {% from "public/_provider_identity.html" import provider_identity %}
 {% block body_scripts %}{% if measured.models %}<script src="/static/leaderboard.js?v={{ static_version|default('local') }}" defer></script>{% endif %}{% endblock %}
@@ -65,7 +66,7 @@
         {% for model in served_models %}
         <tr id="model-{{ model.id }}">
           <td>
-            <a href="{{ model.detail_href }}"><code>{{ model.id }}</code></a><br>{{ model.name }}
+            <a href="{{ model.detail_href }}"><code>{{ model.id }}</code></a><br>{{ model.name }}{{ epoch_note(model.id) }}
             {% set score = speed_percentiles.get((model.id, provider.id)) %}
             {% if score %}<div class="lb-catalog-speed">Speed percentile ({{ percentile_window }}): {{ speed_percentile(score) }}</div>{% endif %}
             {% for retention in model.retention_policies %}

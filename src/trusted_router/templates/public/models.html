@@ -1,4 +1,5 @@
 {% extends "public/_base.html" %}
+{% from "public/_epoch.html" import epoch_note %}
 {% block promotion %}{% include "public/_fortanix_promo.html" %}{% endblock %}
 {% set catalog_header_search = true %}
 {% from "public/_catalog_privacy.html" import privacy_badges, serving_provider_chip %}
@@ -241,7 +242,7 @@
           {% endif %}
         </td>
         <td class="models-cell-model">
-          {{ model_name_lines(model) }}
+          {{ model_name_lines(model) }}{{ epoch_note(model.id) }}
           {#- Cards (phones and tablets) show origin, open weights and providers as one grey line instead of labelled boxes. #}
           {%- set card_facts = [] %}
           {%- if model.origin_country %}{% set _ = card_facts.append(model.origin_country) %}{% endif %}

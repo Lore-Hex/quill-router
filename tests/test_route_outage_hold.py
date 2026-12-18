@@ -227,7 +227,8 @@ def test_held_route_alerts_once_as_a_hold_not_as_route_availability(monkeypatch)
     route_health.report_route_health(paging, now=NOW)
     report_route_holds(holding)
     fingerprints = [fingerprint for _, fingerprint in events]
-    assert fingerprints == [["route-availability", *other], ["route-hold", *ROUTE]]
+    # The hold joins the Sentry issue of the outage it answers.
+    assert fingerprints == [["route-availability", *other], ["route-availability", *ROUTE]]
     hold_message = events[1][0]
     assert hold_message.startswith("route-hold: chutes/qwen/qwen3.5-27b ")
     assert "(latest: provider_error, HTTP 502)" in hold_message
@@ -292,10 +293,10 @@ def _shift_to_now(samples: list[ProviderBenchmarkSample]) -> list[ProviderBenchm
 
 
 def test_route_health_pass_pages_a_hold_instead_of_route_availability(monkeypatch, tmp_path: Path) -> None:
-    events: list[list[str]] = []
+    events: list[tuple[str, list[str]]] = []
     monkeypatch.setattr(
         "trusted_router.synthetic.alerts.ops_alert",
-        lambda message, *, fingerprint, tags=None, **_claim: events.append(fingerprint) or True,
+        lambda message, *, fingerprint, tags=None, **_claim: events.append((message, fingerprint)) or True,
     )
     client = _route_health_client(monkeypatch, _shift_to_now(_outage() + [_sibling_success()]), tmp_path)
     response = client.post(
@@ -304,7 +305,9 @@ def test_route_health_pass_pages_a_hold_instead_of_route_availability(monkeypatc
     )
     assert response.status_code == 200, response.text
     assert response.json()["data"]["evaluated"] is True
-    assert [fp for fp in events if fp[0].startswith("route-")] == [["route-hold", *ROUTE]]
+    ((message, fingerprint),) = [event for event in events if event[1][0].startswith("route-")]
+    assert message.startswith("route-hold: ")
+    assert fingerprint == ["route-availability", *ROUTE]
 
 
 def test_route_health_pass_still_pages_when_hold_evidence_is_short(monkeypatch, tmp_path: Path) -> None:

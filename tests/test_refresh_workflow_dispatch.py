@@ -856,6 +856,38 @@ def test_publication_promotes_only_the_successful_generated_sha(publication_repo
     assert_snapshot_published(publication_repo, publication_repo.run())
 
 
+@pytest.mark.parametrize("failed_reads,cut_off", [
+    ("1 2", None),  # Run 50373751570 failed before the first CI dispatch.
+    ("2", None),  # Re-read after CI, not the previously fetched main.
+    ("3", "landed"),  # A timed-out push landed. Do not push it again.
+])
+def test_publication_retries_only_the_failed_read(
+    publication_repo: PublicationRepo, failed_reads: str, cut_off: str | None,
+) -> None:
+    publication_repo.env["FAIL_FETCHES"] = failed_reads
+    result = publication_repo.run(main_push_cut_off=cut_off)
+    assert_snapshot_published(publication_repo, result)
+    assert result.stderr.count("Snapshot fetch retry") == len(failed_reads.split())
+
+
+@pytest.mark.parametrize("failed_reads,error,attempts,dispatches", [
+    ("1 2 3", "Could not resolve host: github.com", 3, 0),
+    ("1", "Authentication failed", 1, 0),
+    ("2 3 4", "The requested URL returned error: 503", 4, 1),
+])
+def test_publication_never_uses_stale_main_on_fetch_failure(
+    publication_repo: PublicationRepo, failed_reads: str, error: str, attempts: int, dispatches: int,
+) -> None:
+    publication_repo.env.update(FAIL_FETCHES=failed_reads, FETCH_ERROR=error)
+    result = publication_repo.run()
+    assert result.returncode == 128
+    assert int((publication_repo.root / "main-fetch-count").read_text()) == attempts
+    assert len(publication_repo.dispatched_shas) == dispatches
+    assert publication_repo.main == publication_repo.base
+    assert not any(event[:2] == ["gh", "api"] for event in publication_repo.events)
+    assert not any("HEAD:refs/heads/main" in event for event in publication_repo.events)
+
+
 def test_publication_step_has_no_deploy_dispatch(publication_script: str) -> None:
     commands = [line for line in publication_script.splitlines() if not line.lstrip().startswith("#")]
     assert not any("deploy.yml" in line for line in commands), "Only a comment may name deploy.yml here"
@@ -1813,10 +1845,18 @@ def test_the_publication_time_limits_fit_the_job_timeout() -> None:
     # Every GitHub call is bounded; the arithmetic below charges each call
     # the most its own timeout(1) lets it take (the limit plus the kill delay).
     calls: dict[str, list[Fraction]] = {}
+    # The timeout must enclose the entire retry loop, including its sleeps.
+    fetch = re.search(r"fetch_main\(\) \{\s+timeout -k (\d+) (\d+) bash -c '([^']+)'\s+\}", code)
+    assert fetch and fetch[3].index("for attempt in 1 2 3") < fetch[3].index("git fetch -q origin main")
+    assert "sleep" in fetch[3]
     for match in GITHUB_CALL.finditer(code):
         name = match[1]
         assert name in LONG_CALLS | SHORT_CALLS, f"unclassified GitHub call: {name}"
-        bound = re.search(r"timeout -k (\d+) (\d+) $", code[max(0, match.start() - 40):match.start()])
+        if name == "git fetch":
+            assert fetch.start(3) <= match.start() < fetch.end(3)
+            bound = fetch
+        else:
+            bound = re.search(r"timeout -k (\d+) (\d+) $", code[max(0, match.start() - 40):match.start()])
         assert bound is not None, f"unbounded: {code[match.start():match.start() + 60]}"
         calls.setdefault(name, []).append(Fraction(int(bound[1]) + int(bound[2]), 60))
     assert set(calls) == LONG_CALLS | SHORT_CALLS
@@ -1841,12 +1881,12 @@ def test_the_publication_time_limits_fit_the_job_timeout() -> None:
     assert re.search(r"publish_time_left\(\) \{\s+\[ \"\$\(elapsed\)\" -lt \"\$\{PUBLISH_DEADLINE\}\" \]\s+\}",
                      script)
     assert re.search(r'if ! publish_time_left; then\s+queue_recompute "no time remains to publish the checked '
-                     r'snapshot"\s+exit 0\s+fi\s+timeout -k 5 25 git fetch -q origin main\s+'
+                     r'snapshot"\s+exit 0\s+fi\s+fetch_main\s+'
                      r'main_sha=\$\(git rev-parse origin/main\)\s+if \[ "\$\{main_sha\}" = "\$\{PUBLISH_BASE\}" \]; '
                      r'then\s+publish_snapshot ', script)
     assert re.search(r'for accept_try in \$\(seq 1 "\$\{MAX_ACCEPT_TRIES\}"\); do\s+if ! publish_time_left; then\s+'
                      r'queue_recompute "no time remains to accept the checked snapshot onto main"\s+exit 0\s+fi\s+'
-                     r'timeout -k 5 25 git fetch', script)
+                     r'fetch_main\s+main_sha=\$\(git rev-parse origin/main\)', script)
     accepted = re.search(r'--job-started "\$\{REFRESH_STARTED_UPTIME:-\}" --deadline-minutes (\d+)\n',
                          steps["Wait for the accepted snapshot's own CI run"]["run"])
     assert accepted is not None
