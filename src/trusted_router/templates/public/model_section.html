@@ -75,6 +75,19 @@
       {% endfor %}
     </nav>
 
+    {% set eci = epoch_eci(model.id) %}
+    {% if eci %}
+    <p class="muted-copy" data-epoch-eci id="epoch-eci">
+      {% if section == "benchmarks" %}
+      <strong>Intelligence: {{ eci.score }}</strong> on the
+      <a href="https://epoch.ai/eci" rel="nofollow noopener">Epoch Capabilities Index (ECI)</a>.
+      Epoch AI combines results across benchmarks. Higher scores indicate stronger general capability, not faster responses.
+      Credible interval: {{ eci.low }} to {{ eci.high }}. Retrieved {{ eci.retrieved }} under <a href="https://creativecommons.org/licenses/by/4.0/" rel="nofollow noopener">CC BY 4.0</a>.
+      {% else %}
+      Intelligence: <a href="/models/{{ model.id }}/benchmarks#epoch-eci">Epoch AI ECI {{ eci.score }}</a>
+      {% endif %}
+    </p>
+    {% endif %}
     {% if section == "benchmarks" %}
     {% if benchmark_scores %}
     <h3>Published benchmark scores</h3>

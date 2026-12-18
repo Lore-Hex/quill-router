@@ -54,6 +54,15 @@
         {% endfor %}
       </tr>
       {% endfor %}
+      {% set ecis = (epoch_eci(left.id), epoch_eci(right.id)) %}
+      {% if ecis[0] or ecis[1] %}
+      <tr data-epoch-eci>
+        <th scope="row">Intelligence (Epoch AI ECI)</th>
+        {% for eci in ecis %}
+        <td>{% if eci %}<a class="compare-val" href="/models/{{ (left.id, right.id)[loop.index0] }}/benchmarks#epoch-eci">{{ eci.score }}</a>{% else %}<span class="compare-val is-muted">Not available</span>{% endif %}</td>
+        {% endfor %}
+      </tr>
+      {% endif %}
       <tr><th scope="row">Publisher</th><td>{{ publisher_identity(left) }}</td><td>{{ publisher_identity(right) }}</td></tr>
       <tr><th scope="row">Modes</th>
         {% for model in (left, right) %}
