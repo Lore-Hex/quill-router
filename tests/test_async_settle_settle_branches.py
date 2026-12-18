@@ -34,14 +34,18 @@ import pytest
 from fastapi import HTTPException
 
 from tests.test_async_settle_admission import request
+from tests.test_async_settle_handler import WIRE, _drain_async, call, prepare, row_for
+from tests.test_async_settle_handler import env as env
 from tests.test_async_settle_ticket import authorization, endpoint, runtime, settings
+from tests.test_billing_snapshot import endpoint_from_candidate
 from trusted_router import billing_snapshot as billing
-from trusted_router import routing
+from trusted_router import catalog_registry, routing
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, ModelEndpoint
 from trusted_router.catalog_data import (
     META_MODEL_IDS,
     PARASAIL_LIBERTY_2_0_MODEL_ID,
     PRIVATE_PROXY_MODEL_TARGETS,
+    Model,
 )
 from trusted_router.model_aliases import ROUTER_MODEL_NAMESPACE, names_router_model
 from trusted_router.partner_billing import (
@@ -53,7 +57,7 @@ from trusted_router.polyphemus import MODEL_ID as POLYPHEMUS_MODEL_ID
 from trusted_router.pricing import PriceTier
 from trusted_router.provider_contracts import PRIVATE_PRICE_TIER_BASIS_PROVIDER_MODELS
 from trusted_router.routes.internal import gateway
-from trusted_router.schemas import GatewayAuthorizeRequest
+from trusted_router.schemas import GatewayAuthorizeRequest, GatewaySettleRequest
 from trusted_router.services.async_settle import (
     PROGRAM_MODEL_PREFIXES,
     authorize_additions,
@@ -61,6 +65,11 @@ from trusted_router.services.async_settle import (
     requested_facts,
 )
 from trusted_router.speech import SPEECH_MODELS
+from trusted_router.stage_d import (
+    billing_pricing_snapshot,
+    canonical_pricing_snapshot,
+    endpoint_pricing_document,
+)
 from trusted_router.storage_models import GatewayAuthorization
 from trusted_router.transcription import TRANSCRIPTION_MODELS
 from trusted_router.types import UsageType
@@ -179,6 +188,13 @@ def settle_pricing_statements() -> list[Statement]:
 COVERED: list[tuple[Statement, str]] = [
     (Statement(("user_model_pair",), (), "_authorized_user_model_pair(authorization)"), "user_model"),
     (Statement(("selected_endpoint",), (), "_select_authorized_endpoint(authorization, body)"), PLAIN),
+    # A route held after authorize. The statement picks which endpoint is booked,
+    # never a new price: a settlement on it is charged only from the prices
+    # frozen at authorize, and an async one is charged from its signed snapshot
+    # of them without reading the catalog. No requested fact can name it, since
+    # the hold comes after authorize. See test_a_held_route_is_charged_alike.
+    (Statement(("selected_endpoint",), ("selected_endpoint is None",),
+               "_held_settlement_endpoint(authorization, body, missing_here, success=success)"), PLAIN),
     (Statement(("selected_endpoint",),
                ("selected_endpoint.model_id == POLYPHEMUS_MODEL_ID and body.input_count == 0 and "
                 "(body.output_count == 0)",), "replace(selected_endpoint, "), "polyphemus"),
@@ -360,6 +376,92 @@ def test_the_one_hour_count_cannot_ride_an_async_settlement() -> None:
         mixed["candidate"], cache_creation_1h_tokens=0, **usage) == plain == cases["cache-1h-zero"]["expected_microdollars"]
     assert mixed["usage"]["cache_creation_1h_input_tokens"] > 0
     assert mixed["expected_microdollars"] > plain
+
+
+def _hold_after_authorize(env: Any, monkeypatch: pytest.MonkeyPatch, kind: str) -> tuple[dict[str, Any], str]:
+    """An async-v1 request whose route is then held and repriced a thousandfold.
+    The older wire's copy of the authorization has the same frozen prices."""
+    routes = [endpoint_from_candidate(c) for c in WIRE["billing_snapshot"]["candidates"]]
+    body, auth, _key = prepare(env, kind=kind, authorize={
+        "pricing_snapshot": canonical_pricing_snapshot(endpoint_pricing_document(routes)), "stage_d_reason": "ok",
+    })
+    assert [c["endpoint_id"] for c in body["billing_snapshot"]["candidates"]] == [route.id for route in routes]
+    assert billing_pricing_snapshot(env[0].get_gateway_authorization(auth.id)) is not None
+    held = {}
+    for route in routes:
+        monkeypatch.delitem(MODEL_ENDPOINTS, route.id, raising=False)
+        monkeypatch.delitem(MODELS, route.model_id, raising=False)
+        held[route.id] = (
+            Model(id=route.model_id, name="held", provider=route.provider, context_length=1_000_000),
+            replace(
+                route, price_tiers=(),
+                prompt_price_microdollars_per_million_tokens=route.prompt_price_microdollars_per_million_tokens * 1000,
+                completion_price_microdollars_per_million_tokens=(
+                    route.completion_price_microdollars_per_million_tokens * 1000),
+            ),
+        )
+    monkeypatch.setattr(catalog_registry, "HELD_CHAT_SETTLEMENT_ROUTES", held)
+    return body, auth.id
+
+
+def _settle_older_wire(env: Any, body: dict[str, Any], kind: str, **changes: Any) -> dict[str, Any]:
+    copy = GatewaySettleRequest(**{**json.loads(row_for(env, body).settle_body), **changes})
+    result: dict[str, Any] = gateway._settle_gateway_authorization(copy, success=kind == "settle", settings=env[3])
+    return result["data"]
+
+
+@pytest.mark.parametrize("kind", ["settle", "refund"])
+@pytest.mark.parametrize("wire", ["async", "older"])
+def test_a_held_route_is_charged_alike(
+    env: Any, monkeypatch: pytest.MonkeyPatch, wire: str, kind: str,
+) -> None:
+    """What PLAIN rests on for _held_settlement_endpoint: whichever wire the
+    terminal takes, the charge is the frozen one, not the held row's."""
+    body, aid = _hold_after_authorize(env, monkeypatch, kind)
+    expected = body["terminal"]["charge_micro"]
+    assert (expected > 0) is (kind == "settle")
+    if wire == "async":
+        assert call(env, body).status_code == 202
+        _drain_async()
+    else:
+        assert _settle_older_wire(env, body, kind)["cost_microdollars"] == expected
+    booked = env[0].get_gateway_authorization(aid)
+    assert booked.settled and booked.finalized_cost_microdollars == expected
+
+
+def test_neither_wire_settles_a_held_route_at_the_priority_tier(
+    env: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Priority is priced from the catalog. The async wire hands it back to the
+    older one, which leaves it to a revision that still lists the route."""
+    body, aid = _hold_after_authorize(env, monkeypatch, "settle")
+    monkeypatch.setattr(gateway, "openai_priority_applies", lambda _endpoint, tier, **_kw: tier == "priority")
+    with pytest.raises(HTTPException) as refused:
+        _settle_older_wire(env, body, "settle", service_tier="priority")
+    assert refused.value.status_code == 503
+    body["observed"]["service_tier"] = "priority"
+    answer = json.loads(call(env, body).body)["data"]
+    assert answer["acceptance"]["status"] == "sync_required"
+    assert not env[1].settle_outbox and not env[0].get_gateway_authorization(aid).settled
+    # The tier is the only obstacle.
+    body["observed"]["service_tier"] = None
+    assert _settle_older_wire(env, body, "settle")["cost_microdollars"] == body["terminal"]["charge_micro"]
+
+
+def test_a_held_route_another_endpoint_was_recorded_for_is_never_charged_its_held_price(
+    env: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The one difference: the older wire waits (503) when a heartbeat recorded
+    another endpoint. The async one has never compared them, on a listed route
+    either; it charges the frozen price of the endpoint its terminal names."""
+    body, aid = _hold_after_authorize(env, monkeypatch, "settle")
+    env[1].gateway_authorizations[aid]["selected_endpoint_id"] = "another/model@host/prepaid"
+    with pytest.raises(HTTPException) as refused:
+        _settle_older_wire(env, body, "settle")
+    assert refused.value.status_code == 503 and not env[0].get_gateway_authorization(aid).settled
+    assert call(env, body).status_code == 202
+    _drain_async()
+    assert env[0].get_gateway_authorization(aid).finalized_cost_microdollars == body["terminal"]["charge_micro"]
 
 
 def test_every_input_of_the_settle_path_is_assigned_a_fact() -> None:
