@@ -383,7 +383,7 @@ CREATE INDEX tr_lease_winners_by_work ON tr_lease_winners (work_done_at);
 -- whoever appends it and reused on that append's retries. Rows are read in
 -- the order of their commit, then their ID, since two appends can share a
 -- commit timestamp. door_raise is the raise the append or the reap made
--- (§4.2).
+-- (§4.2): only an authorization's first row in the lease raises it.
 CREATE TABLE tr_lease_drain (
   workspace_id STRING(64) NOT NULL,
   lease_id STRING(32) NOT NULL,

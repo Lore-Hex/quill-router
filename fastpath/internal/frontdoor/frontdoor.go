@@ -3,8 +3,9 @@
 // the request's heartbeats, settle and refund to the owner and lease its
 // envelope names. A terminal the owner does not take, because it cannot be
 // reached or answers past its cutoff, goes to the lease's drain log and is
-// answered recorded; a heartbeat it does not take gets retry, which stops
-// the stream. Local is the owner's part of each request, on its node.
+// answered recorded, or settled when the authorization already had a row and
+// its winner's record is written; a heartbeat it does not take gets retry,
+// which stops the stream. Local is the owner's part of each request, on its node.
 package frontdoor
 
 import (
@@ -24,12 +25,13 @@ import (
 )
 
 // Store is what a front door writes and reads in Spanner: the drain log's
-// appends, an authorization's disposition when an append is refused, and
-// the revocation of a lease whose owner no one reaches. *store.Store is
-// one.
+// appends, an authorization's disposition when an append is refused, its
+// written record when an append finds an earlier row, and the revocation of a
+// lease whose owner no one reaches. *store.Store is one.
 type Store interface {
 	Append(ctx context.Context, t store.DrainTerminal) (store.AppendResult, error)
 	Disposition(ctx context.Context, authorization string) (store.Disposition, error)
+	WrittenDisposition(ctx context.Context, authorization string) (store.Disposition, error)
 	Revoke(ctx context.Context, ref store.LeaseRef) (bool, time.Time, error)
 }
 
@@ -107,8 +109,8 @@ type Config struct {
 	// context.
 	AnswerWithin time.Duration
 	// AppendWithin is the end of AnswerWithin a terminal keeps for its
-	// drain log append and a refused append's disposition read: the calls
-	// to the owner and the peer end before it.
+	// drain log append and any disposition read: the calls to the owner and
+	// the peer end before it.
 	AppendWithin time.Duration
 
 	// Self is this node's address, Peers the other nodes' front doors: a
@@ -636,9 +638,12 @@ func (f *FrontDoor) terminal(ctx, answer, hops context.Context, env Envelope, re
 
 // appendTerminal appends a terminal to its lease's drain log, with the
 // hold's estimate its envelope carries, so a charge above it raises the
-// lease's allocation in the same transaction (§4.2). The terminal is then
-// Recorded: the lease's order decides it. A closed lease refuses the
-// append, and the authorization's disposition answers.
+// lease's allocation in the same transaction for the authorization's first
+// row (§4.2). The terminal is then Recorded: the lease's order decides it.
+// A closed lease refuses the append, and the authorization's disposition
+// answers. An append that finds an earlier row of the authorization is
+// Settled once its winner's record is written, and Recorded until then or if
+// that read fails.
 func (f *FrontDoor) appendTerminal(ctx context.Context, env Envelope, req OwnerTerminal, recordID string,
 	money []byte, cause string) TerminalAnswer {
 	got, err := f.cfg.Store.Append(ctx, store.DrainTerminal{Ref: store.LeaseRef{Workspace: env.Workspace,
@@ -650,19 +655,25 @@ func (f *FrontDoor) appendTerminal(ctx context.Context, env Envelope, req OwnerT
 		return TerminalAnswer{Status: Failed}
 	case got.Refused != "":
 		d, err := f.cfg.Store.Disposition(ctx, env.Auth)
-		if err != nil {
-			f.tally.failed(failedDisposition)
-			return TerminalAnswer{Status: Failed}
+		if ans, ok := f.settledAs(d); err == nil && ok {
+			return ans
 		}
-		ans := TerminalAnswer{Status: Settled, Outcome: d.Outcome, Cost: d.Cost.Int64, CostKnown: d.Cost.Valid}
-		ans.SnapshotSeq, ans.Snapshot = f.reapSnapshot(d)
-		if ans.Validate() != nil {
-			f.tally.failed(failedDisposition)
-			return TerminalAnswer{Status: Failed}
+		f.tally.failed(failedDisposition)
+		return TerminalAnswer{Status: Failed}
+	case got.HadRow:
+		d, err := f.cfg.Store.WrittenDisposition(ctx, env.Auth)
+		if ans, ok := f.settledAs(d); err == nil && ok && d.Outcome != string(Pending) {
+			return ans
 		}
-		return ans
 	}
 	return TerminalAnswer{Status: Recorded}
+}
+
+// settledAs is the answer d gives a terminal, and whether it is a valid one.
+func (f *FrontDoor) settledAs(d store.Disposition) (TerminalAnswer, bool) {
+	ans := TerminalAnswer{Status: Settled, Outcome: d.Outcome, Cost: d.Cost.Int64, CostKnown: d.Cost.Valid}
+	ans.SnapshotSeq, ans.Snapshot = f.reapSnapshot(d)
+	return ans, ans.Validate() == nil
 }
 
 // reapSnapshot is what a disposition's answer says of the heartbeat a reap

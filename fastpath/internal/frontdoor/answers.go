@@ -40,9 +40,9 @@ const (
 	// Recorded: the terminal is durable and the lease's order decides its
 	// outcome, today's intent_durable (§4.5).
 	Recorded Status = "recorded"
-	// Settled: the lease is closed, so the drain log refused the terminal,
-	// and the authorization's disposition answers (§4.5), as today's
-	// already_settled does.
+	// Settled: the authorization's disposition answers (§4.5), as today's
+	// already_settled does, when a closed lease refuses the append, or when
+	// the authorization had a drain-log row already and its record is written.
 	Settled Status = "settled"
 	// PastCutoff is an owner's answer to a terminal it may never publish:
 	// past its cutoff, or for a lease it does not hold. The front door

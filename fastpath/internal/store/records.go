@@ -405,6 +405,37 @@ func (s *Store) Disposition(ctx context.Context, authorization string) (Disposit
 			}
 		}
 	}
+	d, found, err := recordDisposition(ctx, ro, authorization, lease)
+	switch {
+	case err != nil:
+		return Disposition{}, err
+	case found:
+		return d, nil
+	case lease != nil && lease.State == "closed" && lease.CloseKind.StringVal == "auditor":
+		return Disposition{Outcome: "released", Cost: spanner.NullInt64{Int64: 0, Valid: true}, From: "closed"}, nil
+	}
+	return pending, nil
+}
+
+// WrittenDisposition is Disposition's answer from the authorization's written
+// record alone, pending until there is one. It reads one authorization's
+// rows by their key, where Disposition reads every winner its lease has: up
+// to a pack a second for the lease's life. An append that finds an earlier row
+// asks it (§4.5), since many can repeat at once while an owner is gone.
+func (s *Store) WrittenDisposition(ctx context.Context, authorization string) (Disposition, error) {
+	ro := s.client.Single()
+	defer ro.Close()
+	d, found, err := recordDisposition(ctx, ro, authorization, nil)
+	if err == nil && !found {
+		d = Disposition{Outcome: "pending", From: "nowhere"}
+	}
+	return d, err
+}
+
+// recordDisposition is the answer an authorization's written record gives,
+// and whether it has one. lease is its lease's row, nil when not read.
+func recordDisposition(ctx context.Context, ro *spanner.ReadOnlyTransaction, authorization string,
+	lease *Lease) (Disposition, bool, error) {
 	var d Disposition
 	var rowKind, rowLeaseID string
 	var winnerDigest, body []byte
@@ -418,24 +449,17 @@ func (s *Store) Disposition(ctx context.Context, authorization string) (Disposit
 		found = true
 		return row.Columns(&rowKind, &rowLeaseID, &d.Outcome, &d.Cost, &winnerDigest, &body)
 	})
-	if err != nil {
-		return Disposition{}, err
+	if err != nil || !found {
+		return Disposition{}, false, err
 	}
-	switch {
-	case found:
-		if d.Outcome == "reaped_snapshot" {
-			seq, snap, err := parseRecordReapSnapshot(authorization, lease, rowKind, rowLeaseID, winnerDigest, body, d.Cost)
-			if err != nil {
-				return Disposition{}, err
-			}
-			d.SnapshotSeq, d.Snapshot = seq, snap
+	if d.Outcome == "reaped_snapshot" {
+		d.SnapshotSeq, d.Snapshot, err = parseRecordReapSnapshot(authorization, lease, rowKind, rowLeaseID, winnerDigest, body, d.Cost)
+		if err != nil {
+			return Disposition{}, false, err
 		}
-		d.From = "record"
-		return d, nil
-	case lease != nil && lease.State == "closed" && lease.CloseKind.StringVal == "auditor":
-		return Disposition{Outcome: "released", Cost: spanner.NullInt64{Int64: 0, Valid: true}, From: "closed"}, nil
 	}
-	return pending, nil
+	d.From = "record"
+	return d, true, nil
 }
 
 var (

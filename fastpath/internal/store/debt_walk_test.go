@@ -90,7 +90,7 @@ func TestTheStoreKeepsCreditDebtsClaims(t *testing.T) {
 	t.Logf("operations: %v", seen)
 	for _, k := range []string{"grant", "refused grant", "shortfall-write", "booking", "fault", "faults in one commit",
 		"return", "drain",
-		"door raise", "close", "refused close: undecided", "refused commit", "debt", "debt repaid", "a lease of two donors or more",
+		"door raise", "door raise: retry", "door raise: other body", "close", "refused close: undecided", "refused commit", "debt", "debt repaid", "a lease of two donors or more",
 		"a booking past the first donor", "a return before the last donor", "a batch its order changes",
 		"a return its place changes", "a pack of several winners", "refused grant: " + string(RefusedInDebt),
 		"drain rows whose IDs sort before an earlier row's", "drain rows whose IDs sort after an earlier row's",
@@ -1319,10 +1319,12 @@ func (d *debtWalk) drain(ctx context.Context, l *debtLease) {
 }
 
 // doorRaise appends a front door's settle at or past its estimate, which
-// raises the lease by the difference, none when there is none.
+// raises the lease by the difference only on an authorization's first row.
+// When the lease already has rows, it also retries a terminal with its own
+// record ID (no row written) and appends another body for the same
+// authorization under a new record ID (no raise).
 func (d *debtWalk) doorRaise(ctx context.Context, l *debtLease) {
 	d.t.Helper()
-	l.appends++
 	raise := int64(d.rng.Intn(7))
 	// A record ID is random, so the IDs' order is not the rows' (a drain
 	// log read in ID order shows).
@@ -1330,20 +1332,52 @@ func (d *debtWalk) doorRaise(ctx context.Context, l *debtLease) {
 	for _, ok := l.rows[record]; ok; _, ok = l.rows[record] {
 		record = fmt.Sprintf("d%06x", d.ids.Intn(1<<24))
 	}
-	d.note("door %s +%d", l.ref.LeaseID, raise)
-	t := DrainTerminal{Ref: l.ref, AuthorizationID: "a" + record, RecordID: record, Kind: "settle", Charge: 2 + raise,
+	mode := 2
+	if len(l.order) > 0 {
+		mode = d.ids.Intn(3)
+	}
+	if mode == 0 {
+		prev := l.rows[l.order[d.ids.Intn(len(l.order))]]
+		d.note("door %s retry %s", l.ref.LeaseID, prev.RecordID)
+		got, err := d.s.Append(ctx, detached(prev))
+		if err != nil || got.Refused != "" || !got.HadRow || got.Raise != l.raises[prev.RecordID] ||
+			!got.CommitTS.Equal(l.stamped[prev.RecordID]) {
+			d.fatalf("the retried append: %+v %v, want raise %d at %v", got, err, l.raises[prev.RecordID],
+				l.stamped[prev.RecordID])
+		}
+		d.seen["door raise: retry"]++
+		return
+	}
+	auth := "a" + record
+	hadPrior := false
+	wantRaise := raise
+	if mode == 1 {
+		prev := l.rows[l.order[d.ids.Intn(len(l.order))]]
+		auth = prev.AuthorizationID
+		hadPrior = true
+		wantRaise = 0
+	}
+	l.appends++
+	d.note("door %s +%d", l.ref.LeaseID, wantRaise)
+	t := DrainTerminal{Ref: l.ref, AuthorizationID: auth, RecordID: record, Kind: "settle", Charge: 2 + raise,
 		Estimate: 2, Digest: []byte(l.ref.LeaseID + record), Money: []byte(`{"walk":"debt"}`), Cause: "debt walk"}
 	got, err := d.s.Append(ctx, detached(t))
-	if err != nil || got.Refused != "" || got.Raise != raise {
-		d.fatalf("the append: %+v %v", got, err)
+	if err != nil || got.Refused != "" || got.Raise != wantRaise || got.HadRow != hadPrior {
+		d.fatalf("the append (hadPrior=%v, wantRaise=%d): %+v %v", hadPrior, wantRaise, got, err)
 	}
 	d.landed("append", got.CommitTS)
-	d.shards.raiseFirst(l.donors[0].shard, raise)
-	l.doorRaised += raise
-	l.raised(raise)
-	l.rows[record], l.raises[record], l.stamped[record] = t, raise, got.CommitTS
+	if wantRaise > 0 {
+		d.shards.raiseFirst(l.donors[0].shard, wantRaise)
+		l.doorRaised += wantRaise
+		l.raised(wantRaise)
+	}
+	l.rows[record], l.raises[record], l.stamped[record] = t, wantRaise, got.CommitTS
 	l.order = append(l.order, record)
-	d.seen["door raise"]++
+	if hadPrior {
+		d.seen["door raise: other body"]++
+	} else {
+		d.seen["door raise"]++
+	}
 }
 
 // close stores S if it is not, reads the drain log to the end, commits the
@@ -1402,8 +1436,13 @@ func (d *debtWalk) close(ctx context.Context, l *debtLease) {
 	// terminal, held to what the walk appended.
 	var winners []Winner
 	var money []MoneyOp
+	won := map[string]bool{}
 	for _, r := range rows {
 		d.checkRow(l, r)
+		if won[r.AuthorizationID] {
+			continue
+		}
+		won[r.AuthorizationID] = true
 		if !l.committed[r.RecordID] {
 			winners = append(winners, Winner{AuthorizationID: r.AuthorizationID, Kind: r.Kind, Charge: r.Charge,
 				FromDrain: true, RecordID: r.RecordID})
