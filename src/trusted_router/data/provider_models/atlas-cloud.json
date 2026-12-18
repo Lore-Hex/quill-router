@@ -3595,7 +3595,9 @@
       ],
       "supported_sampling_parameters": [],
       "pricing_source": "https://api.atlascloud.ai/v1/models",
-      "missing_since": "2026-12-18"
+      "missing_since": "2026-12-18",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "MiMo V2.5",
@@ -7248,8 +7250,34 @@
           "cached_input_token_price_per_m": 800000
         }
       ]
+    },
+    {
+      "display_name": "Gemini Nano Banana 3",
+      "title": "google/gemini-nano-banana-3",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemini-nano-banana-3",
+      "upstream_id": "google/gemini-nano-banana-3",
+      "context_length": 131072,
+      "max_output_tokens": 131072,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 1500000,
+      "output_token_price_per_m": 7500000,
+      "cached_input_token_price_per_m": 150000
     }
   ],
-  "generated_at": "2026-12-18T02:35:39Z",
-  "model_count": 217
+  "generated_at": "2026-12-18T15:45:58Z",
+  "model_count": 218
 }

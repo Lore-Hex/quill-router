@@ -559,10 +559,10 @@
   },
   "lyceum": {
     "card_version": 2,
-    "model_count": 10,
+    "model_count": 8,
     "name": "Lyceum",
     "privacy": "Policy documented",
-    "route_count": 10,
+    "route_count": 8,
     "route_mode": "Prepaid",
     "slug": "lyceum"
   },
@@ -631,10 +631,10 @@
   },
   "morph": {
     "card_version": 2,
-    "model_count": 4,
+    "model_count": 5,
     "name": "Morph",
     "privacy": "Policy documented",
-    "route_count": 4,
+    "route_count": 5,
     "route_mode": "Prepaid",
     "slug": "morph"
   },
@@ -721,10 +721,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 10,
+    "model_count": 13,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 10,
+    "route_count": 13,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
