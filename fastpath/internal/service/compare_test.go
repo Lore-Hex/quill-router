@@ -13,6 +13,7 @@ import (
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/ring"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
 )
@@ -47,6 +48,17 @@ func TestTheRecordComparerIsDarkByDefault(t *testing.T) {
 	if err := cfg.valid(); err != nil {
 		t.Fatalf("a record comparer on an admission node: %v", err)
 	}
+}
+
+// aloneRing is a ring of one node, which serves however late its heartbeats.
+type aloneRing struct {
+	stallingRing
+	address string
+}
+
+func (r *aloneRing) Members(context.Context) ([]store.Member, time.Time, error) {
+	return []store.Member{{Address: r.address, Epoch: 1, Roles: []string{ring.OwnerRole}, State: store.Serving, Live: true}},
+		time.Now(), nil
 }
 
 func TestAnAdmissionNodeWithRecordCompareAlertsMissingRecord(t *testing.T) {
@@ -87,6 +99,10 @@ func TestAnAdmissionNodeWithRecordCompareAlertsMissingRecord(t *testing.T) {
 	cfg := config(listen(t))
 	cfg.Alert, cfg.CompareRecords = nil, true
 	cfg.Compare.Clock = func() time.Time { return at }
+	// How busy the machine is decides nothing: the key is this node's from the
+	// first, and a check that comes to nothing is made again at once.
+	cfg.ringStore = &aloneRing{address: cfg.Address}
+	cfg.Compare.Check, cfg.Compare.Deadline = time.Millisecond, time.Hour
 	start(t, cfg, Clients{Spanner: db, PubSub: ps})
 	var line string
 	eventually(t, time.Minute, "the record compare alert written", func() (bool, error) {

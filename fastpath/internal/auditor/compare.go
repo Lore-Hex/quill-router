@@ -507,25 +507,21 @@ func (k *keys) add(id string) {
 func (w *compareWindow) count(s packSettle, read readRecord, rows *compareRows) {
 	subject := s.leaseAuth
 	var missing []string
-	var diffs names
+	diffs := read.diffs
 	switch {
 	case read.missing:
 		w.recordMissing++
 		subject += " record_missing"
-		if read.wrong != "" {
-			diffs.add(read.wrong)
-		}
 	case read.short:
 		w.short++
 		return
 	case read.full == nil:
 		w.compared++
-		diffs.add(read.wrong)
 	default:
 		if _, found := rows.auths[read.full.authorizationID]; found && read.full.authorizationID != s.leaseAuth {
 			subject = read.full.authorizationID + " lease_auth=" + s.leaseAuth
 		}
-		c := settleCompare{s: s, rec: read.full, rows: rows, open: w.c.cfg.Open}
+		c := settleCompare{s: s, rec: read.full, rows: rows, open: w.c.cfg.Open, diffs: diffs}
 		c.compare()
 		missing, diffs = c.missing, c.diffs
 		switch {

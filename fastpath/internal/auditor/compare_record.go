@@ -15,6 +15,7 @@ import (
 
 	"cloud.google.com/go/spanner"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
@@ -48,12 +49,12 @@ var settledFields = []string{
 	"finalized_reasoning_tokens", "finalized_cached_input_tokens", "gateway_request_id",
 }
 
-// leasedActualMicro is what Python writes to a leased settle's reservation,
-// which holds no credit (typed_finalize_leased_result in
-// src/trusted_router/storage_gcp.py). The charge is in the lease's consumed,
-// and the credit reconciliation adds the two, so the charge here would count
-// it twice.
-const leasedActualMicro = 0
+// leasedMicro is what Python writes for a leased request's reservation, for
+// what it holds and for what its settle came to (_authorize_gateway_leased and
+// typed_finalize_leased_result in src/trusted_router/storage_gcp.py). The lease
+// holds the credit and the charge is in its consumed, and the credit
+// reconciliation adds the two, so an amount here would count it twice.
+const leasedMicro = 0
 
 // The members of a version 1 full record, every one of them always there
 // (full_record_v1).
@@ -180,50 +181,58 @@ type fullRecordGeneration struct {
 }
 
 // readRecord is what tr_lease_record has for a settle: nothing, one written
-// without a version on purpose, a version 1 full record, or else what is wrong
-// with it or with its row, which a winner's unreadable work is beside a missing
-// record too.
+// without a version on purpose, a version 1 full record, or one that cannot be
+// read; and what is wrong with it or with its row, which a winner's unreadable
+// work is beside a missing record too.
 type readRecord struct {
 	missing, short bool
 	full           *fullRecordV1
-	wrong          string
+	diffs          names
 }
 
 // readFullRecord reads the record of a settle. With the winner's digest held,
 // the body is the one that won, byte for byte; what is still wrong with it is
 // what its writer wrote. The row's own columns are another writer's, the
 // node's, and what a repeated terminal is answered from once the pack is gone
-// (store.WrittenDisposition), so they are held to the pack too.
-func readFullRecord(row store.LeaseRecord, found bool, s packSettle) readRecord {
+// (store.WrittenDisposition), so they are held to the pack too. A wrong one
+// keeps nothing from being compared: whether what it misstates reached Python's
+// rows is the next question.
+func readFullRecord(row store.LeaseRecord, found bool, s packSettle) (read readRecord) {
+	diffs := &read.diffs
 	if s.digest == nil {
-		return readRecord{missing: !found, wrong: "winner.work"}
+		read.missing = !found
+		diffs.add("winner.work")
+		return read
 	}
 	if !found {
-		return readRecord{missing: true}
+		read.missing = true
+		return read
 	}
+	diffs.when(row.Ref.Workspace != s.lease.Workspace, "lease_record.workspace_id")
+	diffs.when(row.Ref.LeaseID != s.lease.LeaseID, "lease_record.lease_id")
+	diffs.when(row.Outcome != "settled", "lease_record.outcome")
+	diffs.when(row.Cost != spanner.NullInt64{Int64: s.charge, Valid: true}, "lease_record.cost")
+	diffs.when(!bytes.Equal(row.WinnerDigest, s.digest), "lease_record.winner_digest")
 	if sum := sha256.Sum256(row.Body); !bytes.Equal(sum[:], s.digest) {
-		return readRecord{wrong: "record.digest"}
+		diffs.add("record.digest")
+		return read
 	}
-	columns := recordReader{}
-	columns.want(row.Ref.Workspace == s.lease.Workspace, "lease_record.workspace_id")
-	columns.want(row.Ref.LeaseID == s.lease.LeaseID, "lease_record.lease_id")
-	columns.want(row.Outcome == "settled", "lease_record.outcome")
-	columns.want(row.Cost == spanner.NullInt64{Int64: s.charge, Valid: true}, "lease_record.cost")
-	columns.want(bytes.Equal(row.WinnerDigest, s.digest), "lease_record.winner_digest")
-	columns.want(bytes.Equal(row.BootBinding, bootOf(row.Body)), "lease_record.boot_binding")
-	if columns.wrong != "" {
-		return readRecord{wrong: columns.wrong}
-	}
+	diffs.when(!bytes.Equal(row.BootBinding, bootOf(row.Body)), "lease_record.boot_binding")
 	tree, err := pyjson.Decode(row.Body)
 	top, isObject := object(tree)
 	if err != nil || !isObject {
-		return readRecord{wrong: "record.body"}
+		diffs.add("record.body")
+		return read
 	}
 	if _, versioned := top["v"]; !versioned {
-		return readShortRecord(top, s)
+		wrong := readShortRecord(top, s)
+		diffs.when(wrong != "", wrong)
+		read.short = len(diffs.list) == 0
+		return read
 	}
 	if top["v"] != json.Number("1") {
-		return readRecord{wrong: "record.v"}
+		diffs.add("record.v")
+		return read
 	}
 	var full fullRecordV1
 	r := recordReader{}
@@ -263,15 +272,17 @@ func readFullRecord(row store.LeaseRecord, found bool, s packSettle) readRecord 
 	full.benchmark = r.objectOrNull("record.benchmark", top["benchmark"], recordBenchmarkFields)
 	full.keyUsage = r.objectOrNull("record.key_usage", top["key_usage"], recordKeyUsageFields)
 	if r.wrong != "" {
-		return readRecord{wrong: r.wrong}
+		diffs.add(r.wrong)
+		return read
 	}
-	return readRecord{full: &full}
+	read.full = &full
+	return read
 }
 
-// readShortRecord reads a record with no version. It is one of the two that are
-// written on purpose only if each member is what its writer writes there, and
-// what the lease knows of the settle agrees.
-func readShortRecord(top map[string]any, s packSettle) readRecord {
+// readShortRecord says what is wrong with a record that has no version. It is
+// one of the two that are written on purpose only if each member is what its
+// writer writes there, and what the lease knows of the settle agrees.
+func readShortRecord(top map[string]any, s packSettle) (wrong string) {
 	r := recordReader{}
 	switch {
 	case hasExactly(top, shortRecordFields):
@@ -284,11 +295,11 @@ func readShortRecord(top map[string]any, s packSettle) readRecord {
 	case hasExactly(top, loadRecordFields):
 		r.text("record", top, "request")
 	default:
-		return readRecord{wrong: "record.v"}
+		return "record.v"
 	}
 	r.mayBeEmpty("record", top, "boot")
 	r.want(r.whole("record", top, "charge") == s.charge, "record.charge")
-	return readRecord{short: r.wrong == "", wrong: r.wrong}
+	return r.wrong
 }
 
 // recordReader reads a record's members and keeps the first that is wrong.
@@ -430,6 +441,15 @@ func or(a, b any) any {
 
 func number(n int64) json.Number { return json.Number(strconv.FormatInt(n, 10)) }
 
+// count is a generation's count as the authorization is finalized with it
+// (GatewayAuthorization._record_generation_facts): never under nought.
+func count(v any) any {
+	if n, ok := v.(json.Number); ok && strings.HasPrefix(string(n), "-") {
+		return number(0)
+	}
+	return v
+}
+
 // settleCompare is one settle's comparison. What it finds is in missing, the
 // rows that are not there or not settled; diffs, every difference, those that
 // can be told without a missing row or of one not settled among them; and
@@ -448,7 +468,8 @@ type settleCompare struct {
 	// namesGeneration is whether Python's authorization names one.
 	namesGeneration bool
 
-	missing  []string
+	missing []string
+	// diffs begins with what was wrong with the record's own row.
 	diffs    names
 	harmless bool
 }
@@ -468,6 +489,7 @@ func (c *settleCompare) compare() {
 	c.record()
 	if found {
 		c.authorization(auth)
+		c.reservation(auth.ReservationID)
 	} else {
 		c.missing = append(c.missing, "authorization")
 	}
@@ -480,7 +502,12 @@ func (c *settleCompare) compare() {
 func (c *settleCompare) record() {
 	s, rec, diffs := c.s, c.rec, &c.diffs
 	charge := number(s.charge)
-	diffs.when(rec.charge != s.charge, "record.charge")
+	// A lease charges nothing for a settle on the customer's own provider key
+	// (fastpath_settle.charge_for).
+	diffs.when(rec.charge != s.charge || rec.usageType == "BYOK" && s.charge != 0, "record.charge")
+	// Every leased authorization is admitted with a reservation, which keeps
+	// its idempotency key.
+	diffs.when(rec.reservationID == nil, "record.reservation_id")
 	diffs.when(rec.workspaceID != s.lease.Workspace, "record.workspace_id")
 	finished, ok := rec.end(c.created)
 	c.finished = finished
@@ -507,8 +534,8 @@ func (c *settleCompare) record() {
 	if g := rec.generation; g != nil {
 		generationID, model, region = c.generationID, g.payload["model"], g.payload["region"]
 		provider = or(g.payload["provider"], provider)
-		prompt, completion = g.payload["tokens_prompt"], g.payload["tokens_completion"]
-		reasoning, cached = g.payload["reasoning_tokens"], g.payload["cached_input_tokens"]
+		prompt, completion = count(g.payload["tokens_prompt"]), count(g.payload["tokens_completion"])
+		reasoning, cached = count(g.payload["reasoning_tokens"]), count(g.payload["cached_input_tokens"])
 		diffs.when(g.generationID != c.generationID, "record.generation.generation_id")
 		diffs.when(g.workspaceID != s.lease.Workspace, "record.generation.workspace_id")
 		diffs.when(g.keyHash != rec.keyHash, "record.generation.key_hash")
@@ -538,8 +565,7 @@ func (c *settleCompare) record() {
 		{"finalized_reasoning_tokens", reasoning}, {"finalized_cached_input_tokens", cached},
 	})
 
-	// Every settle that charges has a generation: only a refund, which charges
-	// nothing, is settled without one.
+	// A settle that charged has a generation: one without charged nothing.
 	diffs.when(rec.generation == nil && s.charge != 0, "record.generation")
 	// A generation has one activity event, named for it, and only a generation
 	// is measured.
@@ -557,8 +583,8 @@ func (c *settleCompare) record() {
 	}
 }
 
-// authorization holds the authorization's row, and the reservation it names, to
-// the record. A row that is not settled has only what the authorize wrote.
+// authorization holds the authorization's row to the record. A row that is not
+// settled has only what the authorize wrote.
 func (c *settleCompare) authorization(auth store.CompareAuthRow) {
 	s, rec, diffs := c.s, c.rec, &c.diffs
 	if !auth.Settled {
@@ -618,10 +644,20 @@ func (c *settleCompare) authorization(auth store.CompareAuthRow) {
 		c.namesGeneration = payload["finalized_generation_id"] != nil
 	}
 	c.namesGeneration = c.namesGeneration || auth.FinalizedGenerationID.Valid
-	if !auth.ReservationID.Valid {
+}
+
+// reservation holds the reservation that the authorization's row names to the
+// record: one that neither names is already told of. The authorize writes
+// it beside the authorization, not from it, and a retry of the request is
+// answered from it: found by the scope of its idempotency key, and refused if
+// its fingerprint is another (read_reservation_by_idempotency). The lease has
+// the money, so it holds none and settles for none.
+func (c *settleCompare) reservation(id spanner.NullString) {
+	s, rec, diffs := c.s, c.rec, &c.diffs
+	if !id.Valid {
 		return
 	}
-	res, found := c.rows.reservations[auth.ReservationID.StringVal]
+	res, found := c.rows.reservations[id.StringVal]
 	if !found {
 		c.missing = append(c.missing, "reservation")
 		return
@@ -629,12 +665,29 @@ func (c *settleCompare) authorization(auth store.CompareAuthRow) {
 	diffs.when(!nullStringEqual(res.AuthorizationID, &rec.authorizationID), "reservation.authorization_id")
 	diffs.when(!nullStringEqual(res.WorkspaceID, &s.lease.Workspace), "reservation.workspace_id")
 	diffs.when(!nullStringEqual(res.KeyHash, &rec.keyHash), "reservation.key_hash")
+	admitted := rec.authorization.payload
+	var scope *string
+	if key, keyed := admitted["idempotency_key"].(string); keyed {
+		of := gwauth.ScopeOf(s.lease.Workspace, rec.keyHash, key)
+		scope = &of
+	}
+	var fingerprint *string
+	if f, has := admitted["idempotency_fingerprint"].(string); has {
+		fingerprint = &f
+	}
+	diffs.when(!nullStringEqual(res.IdempotencyScope, scope), "reservation.idempotency_scope")
+	diffs.when(!nullStringEqual(res.IdempotencyFingerprint, fingerprint), "reservation.idempotency_fingerprint")
+	none := spanner.NullInt64{Int64: leasedMicro, Valid: true}
+	diffs.when(res.CreditReservedMicro != none, "reservation.credit_reserved_micro")
+	diffs.when(res.KeyReservedMicro != none, "reservation.key_reserved_micro")
+	diffs.when(res.HoldUsageType.StringVal != admitted["usage_type"], "reservation.hold_usage_type")
 	if !res.Settled {
 		c.missing = append(c.missing, "reservation_unsettled")
-		return
 	}
-	diffs.when(!res.ActualMicro.Valid || res.ActualMicro.Int64 != leasedActualMicro, "reservation.actual_micro")
-	diffs.when(!nullStringEqual(res.SettledUsageType, &rec.usageType), "reservation.settled_usage_type")
+	// One that is not settled has these two empty, or as the settle writes them.
+	diffs.when((res.Settled || res.ActualMicro.Valid) && res.ActualMicro != none, "reservation.actual_micro")
+	diffs.when((res.Settled || res.SettledUsageType.Valid) && !nullStringEqual(res.SettledUsageType, &rec.usageType),
+		"reservation.settled_usage_type")
 }
 
 // generation holds the generation's row to the record. There is one if the

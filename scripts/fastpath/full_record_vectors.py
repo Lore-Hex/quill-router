@@ -357,6 +357,9 @@ def _auth_input(auth: GatewayAuthorization) -> dict[str, Any]:
         "delivered_usage": auth.delivered_usage,
         "fastpath_envelope": auth.fastpath_envelope,
         "fastpath_end_of_life": auth.fastpath_end_of_life,
+        **({} if auth.idempotency_key is None else {
+            "idempotency_key": auth.idempotency_key, "idempotency_fingerprint": auth.idempotency_fingerprint,
+        }),
     }
 
 
@@ -734,6 +737,7 @@ def cases() -> list[dict[str, Any]]:
         provider=PROVIDER_SLUG,
         usage_type=UsageType.CREDITS,
         estimated_microdollars=100,
+        credit_reservation_id="res-gwa-vec-minimal",
         created_at=CREATED_AT,
         endpoint_id=ENDPOINT_CREDITS_ID,
         fastpath_envelope="ENVELOPE",
@@ -744,6 +748,41 @@ def cases() -> list[dict[str, Any]]:
         {},
     )
     result.append(minimal_case)
+
+    idempotent_case, _ = _older_case(
+        "idempotent_request",
+        _authorization(
+            "gwa-vec-idempotent",
+            idempotency_key="idem-vec-1",
+            idempotency_fingerprint=hashlib.sha256(b"idem-vec-1").hexdigest(),
+        ),
+        {
+            "actual_input_tokens": 30,
+            "actual_output_tokens": 10,
+            "request_id": "req-vec-idempotent",
+            "elapsed_seconds": 0.5,
+            "selected_model": MODEL_ID,
+            "selected_endpoint": ENDPOINT_CREDITS_ID,
+        },
+    )
+    result.append(idempotent_case)
+
+    # The two older names for cached tokens are not held to nought: the
+    # generation keeps what they say, and its authorization does not.
+    negative_case, _ = _older_case(
+        "cached_count_below_nought",
+        _authorization("gwa-vec-negative"),
+        {
+            "actual_input_tokens": 100,
+            "actual_output_tokens": 50,
+            "cached_input_tokens": -2,
+            "request_id": "req-vec-negative",
+            "elapsed_seconds": 1.5,
+            "selected_model": MODEL_ID,
+            "selected_endpoint": ENDPOINT_CREDITS_ID,
+        },
+    )
+    result.append(negative_case)
 
     return result
 

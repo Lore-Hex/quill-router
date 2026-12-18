@@ -115,7 +115,9 @@ EXPECTED_VECTOR_SHAS = {
     "non_ascii_header_and_tag": "a37c89eb9bd66823efee93e68d15b2333f1c9e9b880a44f71fd8ccdbe5379042",
     "tags_and_app_categories": "4645a2c9c959357c8634c929b46eb68c31e3ed9adc2cb6f02aecdcf938a7542f",
     "cached_and_reasoning_tokens": "d60ce931033d5e0a0922490464e11229b6ded7bcf3b80cb52c8bd02aebcb9269",  # gitleaks:allow (a test vector's sha256)
-    "all_optional_fields_absent": "ba55bfe4ff2c1459553a3043a2711c026434a8df8cdce7c9684d1fb7bc599190",
+    "all_optional_fields_absent": "27dce25b5386bf2867f2eb878a0348fd811dd2d025aba8ab7cc0e1a0d9aaa9a2",
+    "idempotent_request": "3d4b5c2522ccb497607eb26c30952304e10b8e10034ad9067bf6d450ca588638",
+    "cached_count_below_nought": "28238106a6c451d112818083f55a3d81576d169233d40f02e7ea0b54886145d2",
 }
 
 EXPECTED_OLDER_RECORD = {
@@ -1524,6 +1526,11 @@ def test_byok_zero_charge_synthetic_and_none_generation() -> None:
     assert none_rec["benchmark"] is None
     assert none_rec["key_usage"] is None
 
+    unreserved = fastpath_settle.full_record_v1(
+        dataclasses.replace(auth, credit_reservation_id=None), generation=None, charge=0, usage_type=UsageType.CREDITS,
+    )
+    assert _assert_record_shape(unreserved.decode("utf-8"))["reservation_id"] is None
+
 
 def test_golden_vectors_match_script_and_literal_digests() -> None:
     generator = _load_vectors_module()
@@ -1548,7 +1555,7 @@ def test_golden_vectors_match_script_and_literal_digests() -> None:
     assert json.loads(by_name["byok_zero_lease_charge"]["record"])["key_usage"] is None
     assert json.loads(by_name["zero_charge_credits"]["record"])["key_usage"] is None
     minimal = json.loads(by_name["all_optional_fields_absent"]["record"])
-    assert minimal["reservation_id"] is None
+    assert minimal["reservation_id"] == "res-gwa-vec-minimal"
     assert minimal["boot"] == ""
     assert minimal["finished_at"] == "2026-10-14T12:00:00Z"
     unicode_gen = json.loads(json.loads(by_name["non_ascii_header_and_tag"]["record"])["generation"]["payload"])
@@ -1561,6 +1568,12 @@ def test_golden_vectors_match_script_and_literal_digests() -> None:
     cached_gen = json.loads(json.loads(by_name["cached_and_reasoning_tokens"]["record"])["generation"]["payload"])
     assert cached_gen["cached_input_tokens"] == 40
     assert cached_gen["reasoning_tokens"] == 25
+    admitted = json.loads(json.loads(by_name["idempotent_request"]["record"])["authorization"]["payload"])
+    assert admitted["idempotency_key"] == "idem-vec-1"
+    assert admitted["idempotency_fingerprint"] == hashlib.sha256(b"idem-vec-1").hexdigest()
+    negative = json.loads(by_name["cached_count_below_nought"]["record"])
+    assert json.loads(negative["generation"]["payload"])["cached_input_tokens"] == -2
+    assert json.loads(negative["authorization"]["payload"])["finalized_cached_input_tokens"] == 0
     assert dt.datetime.fromisoformat(minimal["finished_at"].replace("Z", "+00:00")) == dt.datetime(
         2026, 10, 14, 12, 0, 0, tzinfo=dt.UTC,
     )
@@ -1575,7 +1588,7 @@ def test_the_comparer_requires_what_python_cannot_read_a_generation_without() ->
     ]
 
 
-def test_leased_rows_match_script_and_hold_no_charge_on_the_reservation() -> None:
+def test_leased_rows_match_script_and_the_reservation_holds_and_is_charged_nothing() -> None:
     path = VECTOR_SCRIPT.with_name("leased_row_vectors.py")
     spec = importlib.util.spec_from_file_location("leased_row_vectors", path)
     assert spec is not None and spec.loader is not None
@@ -1590,14 +1603,21 @@ def test_leased_rows_match_script_and_hold_no_charge_on_the_reservation() -> Non
     assert [case["name"] for case in cases] == [
         case["name"] for case in json.loads(VEC.OUTPUT.read_text(encoding="utf-8"))
     ]
+    nothing = {"type": "INT64", "value": 0}
     for case in cases:
-        assert case["authorize"]["params"]["lease_id"] == {"type": "STRING", "value": "LEASE-ID"}, case["name"]
         tables = [
             next(table for table in generator.ROW_TABLES if f" {table} " in statement["sql"])
-            for statement in case["settle"]
+            for statement in case["authorize"] + case["settle"]
         ]
-        reservation = [] if case["name"] == "all_optional_fields_absent" else ["tr_reservation"]
-        assert tables == ["tr_gateway_authorization", *reservation, "tr_generation"], case["name"]
-        if reservation:
-            # The lease holds the credit and books the charge.
-            assert case["settle"][1]["params"]["actual"] == {"type": "INT64", "value": 0}, case["name"]
+        assert tables == [
+            "tr_reservation", "tr_gateway_authorization",
+            "tr_gateway_authorization", "tr_reservation", "tr_generation",
+        ], case["name"]
+        reservation, authorization = (statement["params"] for statement in case["authorize"])
+        assert authorization["lease_id"] == {"type": "STRING", "value": "LEASE-ID"}, case["name"]
+        # The lease holds the credit and books the charge.
+        assert reservation["credit_reserved_micro"] == reservation["key_reserved_micro"] == nothing, case["name"]
+        assert case["settle"][1]["params"]["actual"] == nothing, case["name"]
+        keyed = case["name"] == "idempotent_request"
+        assert (reservation["idempotency_scope"]["value"] is not None) is keyed, case["name"]
+        assert (reservation["idempotency_fingerprint"]["value"] is not None) is keyed, case["name"]

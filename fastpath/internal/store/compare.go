@@ -65,13 +65,18 @@ type CompareAuthRow struct {
 // CompareReservationRow is the subset of tr_reservation columns the record
 // comparer checks, read by primary key (reservation_id).
 type CompareReservationRow struct {
-	ReservationID    string
-	AuthorizationID  spanner.NullString
-	WorkspaceID      spanner.NullString
-	KeyHash          spanner.NullString
-	Settled          bool
-	ActualMicro      spanner.NullInt64
-	SettledUsageType spanner.NullString
+	ReservationID          string
+	AuthorizationID        spanner.NullString
+	WorkspaceID            spanner.NullString
+	KeyHash                spanner.NullString
+	IdempotencyScope       spanner.NullString
+	IdempotencyFingerprint spanner.NullString
+	CreditReservedMicro    spanner.NullInt64
+	KeyReservedMicro       spanner.NullInt64
+	HoldUsageType          spanner.NullString
+	Settled                bool
+	ActualMicro            spanner.NullInt64
+	SettledUsageType       spanner.NullString
 }
 
 // CompareGenerationRow is the subset of tr_generation columns the record
@@ -289,11 +294,13 @@ func (s *Store) ReadCompareReservations(ctx context.Context, ids []string) (map[
 	out := make(map[string]CompareReservationRow, len(ids))
 	// Primary key read on tr_reservation (reservation_id).
 	err := ro.ReadWithOptions(ctx, "tr_reservation", stringKeySet(ids),
-		[]string{"reservation_id", "authorization_id", "workspace_id", "key_hash", "settled", "actual_micro",
-			"settled_usage_type"},
+		[]string{"reservation_id", "authorization_id", "workspace_id", "key_hash", "idempotency_scope",
+			"idempotency_fingerprint", "credit_reserved_micro", "key_reserved_micro", "hold_usage_type", "settled",
+			"actual_micro", "settled_usage_type"},
 		lowPriorityRead("compare-res")).Do(func(row *spanner.Row) error {
 		var r CompareReservationRow
-		if err := row.Columns(&r.ReservationID, &r.AuthorizationID, &r.WorkspaceID, &r.KeyHash, &r.Settled,
+		if err := row.Columns(&r.ReservationID, &r.AuthorizationID, &r.WorkspaceID, &r.KeyHash, &r.IdempotencyScope,
+			&r.IdempotencyFingerprint, &r.CreditReservedMicro, &r.KeyReservedMicro, &r.HoldUsageType, &r.Settled,
 			&r.ActualMicro, &r.SettledUsageType); err != nil {
 			return err
 		}

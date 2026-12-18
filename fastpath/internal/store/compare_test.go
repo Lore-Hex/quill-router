@@ -236,7 +236,8 @@ func TestReadCompareBatches(t *testing.T) {
 		}),
 		spanner.InsertMap("tr_reservation", map[string]any{
 			"reservation_id": "r-1", "settled": true, "authorization_id": "a-1", "workspace_id": "ws-1", "key_hash": "k-1",
-			"actual_micro": int64(42), "settled_usage_type": "Credits",
+			"idempotency_scope": "ws-1#k-1#scope", "idempotency_fingerprint": "print-1", "credit_reserved_micro": int64(43),
+			"key_reserved_micro": int64(44), "hold_usage_type": "BYOK", "actual_micro": int64(42), "settled_usage_type": "Credits",
 		}),
 		spanner.InsertMap("tr_reservation", map[string]any{
 			"reservation_id": "r-2", "settled": false,
@@ -302,15 +303,20 @@ func TestReadCompareBatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantR1 := CompareReservationRow{
-		ReservationID:    "r-1",
-		AuthorizationID:  spanner.NullString{StringVal: "a-1", Valid: true},
-		WorkspaceID:      spanner.NullString{StringVal: "ws-1", Valid: true},
-		KeyHash:          spanner.NullString{StringVal: "k-1", Valid: true},
-		Settled:          true,
-		ActualMicro:      spanner.NullInt64{Int64: 42, Valid: true},
-		SettledUsageType: spanner.NullString{StringVal: "Credits", Valid: true},
+		ReservationID:          "r-1",
+		AuthorizationID:        spanner.NullString{StringVal: "a-1", Valid: true},
+		WorkspaceID:            spanner.NullString{StringVal: "ws-1", Valid: true},
+		KeyHash:                spanner.NullString{StringVal: "k-1", Valid: true},
+		IdempotencyScope:       spanner.NullString{StringVal: "ws-1#k-1#scope", Valid: true},
+		IdempotencyFingerprint: spanner.NullString{StringVal: "print-1", Valid: true},
+		CreditReservedMicro:    spanner.NullInt64{Int64: 43, Valid: true},
+		KeyReservedMicro:       spanner.NullInt64{Int64: 44, Valid: true},
+		HoldUsageType:          spanner.NullString{StringVal: "BYOK", Valid: true},
+		Settled:                true,
+		ActualMicro:            spanner.NullInt64{Int64: 42, Valid: true},
+		SettledUsageType:       spanner.NullString{StringVal: "Credits", Valid: true},
 	}
-	if len(res) != 2 || res["r-1"] != wantR1 || res["r-2"].Settled || res["r-2"].ActualMicro.Valid {
+	if len(res) != 2 || res["r-1"] != wantR1 || res["r-2"] != (CompareReservationRow{ReservationID: "r-2"}) {
 		t.Fatalf("ReadCompareReservations = %+v", res)
 	}
 
