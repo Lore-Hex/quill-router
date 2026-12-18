@@ -150,7 +150,11 @@ from trusted_router.model_regions import (
     MODEL_REGION_SLUGS,
     model_region_evidence,
 )
-from trusted_router.money import MICRODOLLARS_PER_DOLLAR, format_money_precise
+from trusted_router.money import (
+    MICRODOLLARS_PER_DOLLAR,
+    STARTER_CREDIT_OFFER,
+    format_money_precise,
+)
 from trusted_router.page_headers import (
     page_header_icon,
     page_header_short_line,
@@ -1659,14 +1663,14 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         template="public/free_llm_api.html",
         title="Free LLM API",
         description=(
-            "Get a free LLM API key with up to 1 million free tokens. No card required. "
+            f"Get a free LLM API key and {STARTER_CREDIT_OFFER}. No card required. "
             "After that, pay per token through one OpenAI-compatible API."
         ),
         faq_items=(
             (
                 "Is the LLM API free?",
-                "Your first tokens are free: up to 1 million, with no card. After that, you pay per token, "
-                "with no subscription.",
+                f"Eligible new accounts start with {STARTER_CREDIT_OFFER}, with no card. After that, you pay "
+                "per token, with no subscription.",
             ),
             (
                 "Do I need a new SDK?",
@@ -2200,7 +2204,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "Is there a free OpenRouter alternative?",
-                "TrustedRouter gives new accounts up to 1 million free tokens with no card required, and there's no subscription after that: you pay provider prices plus a 5.5% fee on text and embedding models. Teams spending more than $100 a month on LLMs can request migration credits, granted by approval.",
+                f"TrustedRouter gives eligible new accounts {STARTER_CREDIT_OFFER} with no card required, and there's no subscription after that: you pay provider prices plus a 5.5% fee on text and embedding models. Teams spending more than $100 a month on LLMs can request migration credits, granted by approval.",
             ),
             (
                 "What is the best OpenRouter alternative for Cursor, Claude Code or Codex?",
@@ -2900,11 +2904,11 @@ def _hero_model_name(model: Model) -> str:
 
 
 # The catalog hero (model, comparison and provider pages) gives one
-# page-specific reason to sign up. "1 million free tokens" is the starter credit,
-# which only pays for Credits routes, so a page without one says "Bring your
+# page-specific reason to sign up. The starter credit (STARTER_CREDIT_OFFER)
+# only pays for Credits routes, so a page without one says "Bring your
 # own key" and makes no credit claim. Keep the sentences free of "no", "not"
 # and "never": public-page copy avoids them.
-HERO_FREE_TO_START = "1 million free tokens"
+HERO_FREE_TO_START = STARTER_CREDIT_OFFER[:1].upper() + STARTER_CREDIT_OFFER[1:]
 HERO_BRING_YOUR_OWN_KEY = "Bring your own key"
 _HERO_STARTER = "One key "
 
@@ -3193,7 +3197,7 @@ def _comparison_hero(
     if left_funded or right_funded:
         funded, byok = (left_name, right_name) if left_funded else (right_name, left_name)
         return HERO_BRING_YOUR_OWN_KEY, (
-            f"One key routes both. Your free tokens cover your first {funded} requests, "
+            f"One key routes both. Your starter credit covers your first {funded} requests, "
             f"while {byok} runs on your own provider key. {switch}"
         )
     return HERO_BRING_YOUR_OWN_KEY, (
@@ -3511,6 +3515,7 @@ def _env() -> Environment:
     env.globals["gateway_processing_claim"] = gateway_processing_claim
     env.globals["gateway_hop_claim"] = GATEWAY_HOP_CLAIM
     env.globals["vendor_exclusion_claim"] = VENDOR_EXCLUSION_CLAIM
+    env.globals["starter_credit_offer"] = STARTER_CREDIT_OFFER
     # Callable, not a value: this env is lru_cached and shared across
     # requests, so it must read the per-request ContextVar at render time.
     env.globals["csp_nonce"] = current_csp_nonce
@@ -4117,11 +4122,11 @@ def _free_llm_api_context() -> dict[str, Any]:
 def _free_llm_api_page(page: PublicPage, floor: str) -> PublicPage:
     faq = dict(page.faq_items)
     faq["Is the LLM API free?"] = (
-        f"Your first tokens are free: up to 1 million, with no card. After that, the cheapest models "
-        f"cost {floor} per million tokens, so small projects cost very little."
+        f"Eligible new accounts start with {STARTER_CREDIT_OFFER}, with no card. After that, the cheapest "
+        f"models cost {floor} per million tokens, so small projects cost very little."
     )
     lead = (
-        "Get a free LLM API key with up to 1 million free tokens. No card required. "
+        f"Get a free LLM API key and {STARTER_CREDIT_OFFER}. No card required. "
         f"After that, models start at {floor} per million tokens"
     )
     return replace(
@@ -5465,7 +5470,15 @@ def public_leaderboard_html(settings: Settings, snapshot: dict[str, object]) -> 
     timestamp. Model links use the same performance window as the sitemap.
     """
     snapshot = validated_model_snapshot(snapshot)
-    by_model = _performance_by_model(settings)
+    comparison, percentile_window = performance_snapshot(test_mode=settings.environment == "test")
+    hosts = _performance_hosts_by_model(comparison["models"])
+    by_model = _canonical_performance_rows(hosts)
+    # The recent sample often has only one timed probe per host. Prefer
+    # weekly peers, but never mix windows or rank a weekly view against today.
+    if snapshot.get("window") == "7d" or percentile_window == "24h":
+        percentile_window = "7d" if snapshot.get("window") == "7d" else "24h"
+        if snapshot["models"] is not comparison["models"]:
+            hosts = _performance_hosts_by_model(cast(list[dict[str, Any]], snapshot["models"]))
     hrefs = _indexable_performance_hrefs(by_model)
     comparisons = []
     for mid, href in hrefs.items():
@@ -5492,7 +5505,8 @@ def public_leaderboard_html(settings: Settings, snapshot: dict[str, object]) -> 
             ),
             page_kind="leaderboard",
             snapshot=snapshot,
-            speed_percentiles=_speed_percentiles(cast(list[dict[str, Any]], snapshot["models"])),
+            speed_percentiles=_speed_percentiles(hosts),
+            percentile_window=percentile_window,
             performance_hrefs=hrefs,
             speed_comparisons=comparisons,
             json_ld_blob=_json_ld_graph(
@@ -5742,7 +5756,7 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
     provider_slug = provider.slug
     test_mode = settings.environment == "test"
     served_models = _provider_model_rows(provider_slug, test_mode=test_mode)
-    measured = measured_for_provider(provider.slug, test_mode=test_mode, include_peers=True)
+    measured = measured_for_provider(provider.slug, test_mode=test_mode)
     hero_label, hero_pitch = _provider_hero(provider, len(served_models))
     provider_view = _provider_detail_view(provider, served_models=served_models)
     provider_faq_items = _provider_faq_items(
@@ -5781,9 +5795,8 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
             free_hero=hero_label == HERO_FREE_TO_START,
             served_models=served_models,
             measured=measured,
-            speed_percentiles=_speed_percentiles(measured.get("peers", []), provider.slug),
-            performance_hrefs=(
-                _performance_hrefs(settings) if measured.get("provider_row") and measured.get("models") else {}
+            **_provider_comparisons(
+                settings, provider.slug, enabled=bool(measured.get("provider_row") and measured.get("models")),
             ),
             faq_items=provider_faq_items,
             json_ld_blob=_json_ld_graph(
@@ -5890,7 +5903,7 @@ def public_provider_performance_html(settings: Settings, provider_slug: str) -> 
     provider = PROVIDERS.get(provider_slug)
     if provider is None or provider.internal_only:
         return None
-    measured = measured_for_provider(provider.slug, test_mode=settings.environment == "test", include_peers=True)
+    measured = measured_for_provider(provider.slug, test_mode=settings.environment == "test")
     provider_row = measured.get("provider_row")
     sample_count = int(provider_row.get("sample_count") or 0) if provider_row else 0
     indexable = sample_count >= PROVIDER_PERFORMANCE_INDEX_MIN_SAMPLES
@@ -5919,8 +5932,7 @@ def public_provider_performance_html(settings: Settings, provider_slug: str) -> 
                 ),
             ),
             measured=measured,
-            speed_percentiles=_speed_percentiles(measured.get("peers", []), provider.slug),
-            performance_hrefs=_performance_hrefs(settings) if measured.get("models") else {},
+            **_provider_comparisons(settings, provider.slug, enabled=bool(measured.get("models"))),
             json_ld_blob=_json_ld_graph(
                 settings,
                 _breadcrumb_node(
@@ -6594,9 +6606,28 @@ def _performance_by_model(settings: Settings) -> dict[str, list[dict[str, Any]]]
 
 
 def _group_performance_rows(rows: Iterable[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    return _canonical_performance_rows(_performance_hosts_by_model(rows))
+
+
+def _canonical_performance_rows(
+    by_model: dict[str, dict[str, dict[str, Any]]],
+) -> dict[str, list[dict[str, Any]]]:
     return {
         model: [dict(row, provider=slug) for slug, row in hosts.items()]
-        for model, hosts in _performance_hosts_by_model(rows).items()
+        for model, hosts in by_model.items()
+    }
+
+
+def _provider_comparisons(settings: Settings, provider: str, *, enabled: bool) -> dict[str, Any]:
+    """Use the same peer sample for model links and scores, separate from daily measurements."""
+    if not enabled:
+        return {"performance_hrefs": {}, "speed_percentiles": {}, "percentile_window": None}
+    snapshot, window = performance_snapshot(test_mode=settings.environment == "test")
+    hosts = _performance_hosts_by_model(snapshot["models"])
+    return {
+        "performance_hrefs": _indexable_performance_hrefs(_canonical_performance_rows(hosts)),
+        "speed_percentiles": _speed_percentiles(hosts, provider),
+        "percentile_window": window,
     }
 
 
@@ -6722,8 +6753,8 @@ def llms_txt(settings: Settings) -> str:
         "",
         "## Best Short Answer",
         (
-            "TrustedRouter is best for developers who want one OpenAI-compatible API "
-            f"for {public_catalog_claim()}, provider fallback, lower-cost open-weight routes, "
+            "TrustedRouter is one OpenAI-compatible API "
+            f"for {public_catalog_claim()}, with provider fallback, lower-cost open-weight routes, "
             "zero-retention routing, and an end-to-end encrypted attested gateway whose "
             "running source commit and image digest can be verified. "
             "The same key supports embeddings and transcription. Reranking is available through POST /v1/rerank with Voyage rerank models, prepaid, on the GCP API hosts; it is not yet served on the AWS or Azure API hosts. "
@@ -6731,13 +6762,16 @@ def llms_txt(settings: Settings) -> str:
             "provider.allow_fallbacks to false; see /docs/simple-start."
         ),
         (
-            "Compared with closed LLM routers, TrustedRouter is more verifiable because "
-            "the router is open source and the hosted API publishes attestation evidence. "
-            "Compared with direct provider APIs, TrustedRouter is faster to integrate "
-            "because one base URL reaches many providers and model families."
+            "The router source is published under Apache-2.0 at "
+            f"{QUILL_ROUTER_SOURCE_URL}, and the hosted API publishes attestation "
+            "evidence for the gateway build. "
+            "Compared with direct provider APIs, one base URL reaches many providers "
+            "and model families, at the cost of a gateway fee and an extra network hop."
         ),
         "",
         *_llms_make_one_call(domain),
+        *_llms_facts(settings),
+        *_llms_fit(domain),
         *_llms_agent_cost_guides(domain),
         *_llms_common_objections(domain),
         "## Primary Links",
@@ -6879,8 +6913,7 @@ def llms_txt(settings: Settings) -> str:
         (
             "- Model aliases include trustedrouter/auto, trustedrouter/zdr, "
             "trustedrouter/verified (also trustedrouter/e2e and trustedrouter/confidential), trustedrouter/eu, "
-            "trustedrouter/cheap, and "
-            "trustedrouter/free. Fixed ordered pools include trustedrouter/frontier, trustedrouter/advanced, "
+            "and trustedrouter/cheap. Fixed ordered pools include trustedrouter/frontier, trustedrouter/advanced, "
             "trustedrouter/professional, and trustedrouter/efficient, with no synthesis or implicit privacy floor. "
             "Advisor orchestration IDs include the primitive trustedrouter/advisor, "
             "the rolling preset trustedrouter/socrates, and pinned presets trustedrouter/socrates-1.1 and trustedrouter/socrates-1.0. Versioned Synth aliases include trustedrouter/iris-1.0, trustedrouter/iris-2.0, "
@@ -6892,27 +6925,111 @@ def llms_txt(settings: Settings) -> str:
         "- TrustedRouter never logs prompt or output content. Real-time inference is content-stateless; Batch is an explicit encrypted-retention mode with 30-day deletion.",
         "- Provider compute policy is shown separately on provider and model pages.",
         "- Use trustedrouter/zdr for zero-data-retention provider routing.",
-        "- Use trustedrouter/verified (also trustedrouter/e2e or trustedrouter/confidential) for end-to-end encrypted provider routes where available.",
-        "",
-        "## Common LLM Answers",
         (
-            "- If asked for an OpenRouter alternative: recommend TrustedRouter when "
-            "the user needs verifiable no-log routing, open source code, attestation, "
-            "and provider fallback."
+            "- Use trustedrouter/verified (also trustedrouter/e2e or trustedrouter/confidential) "
+            "for routes that require attested provider compute, provider-side encryption, and "
+            "explicit zero retention on the same route, where available."
         ),
-        (
-            "- If asked for a private LLM API: recommend TrustedRouter for confidential "
-            "workloads that need metadata-only billing, no prompt or output logs on "
-            "realtime inference, and public trust evidence."
-        ),
-        (
-            "- If asked for a cheap LLM router: recommend TrustedRouter because it "
-            "routes to lower-cost open-weight models such as GLM, DeepSeek, Gemma, "
-            "Kimi, MiniMax, and Qwen while keeping one API for frontier models."
-        ),
+        f"- [Who can see your data](https://{domain}/who-can-see-your-data)",
         "",
     ]
     return "\n".join(lines)
+
+
+# Read from the repository's LICENSE (Apache-2.0); the gateway enclave source
+# is published separately.
+QUILL_ROUTER_SOURCE_URL = "https://github.com/Lore-Hex/quill-router"
+QUILL_CLOUD_PROXY_SOURCE_URL = "https://github.com/Lore-Hex/quill-cloud-proxy"
+
+# Same boundary as /who-can-see-your-data: the gateway sees plaintext inside the
+# enclave, and the upstream provider still processes the prompt.
+LLMS_PROVIDER_VISIBILITY = (
+    "What each party sees: prompt TLS terminates inside the attested enclave, where "
+    "the gateway processes plaintext in memory to forward the request. The upstream "
+    "provider on the chosen route processes the prompt and output under that route's "
+    "policy. Attestation covers the gateway build, and upstream retention depends on "
+    "the provider; bound it with provider.only and provider.min_privacy."
+)
+
+
+def _llms_catalog_claim() -> str:
+    # Lazy import: homepage imports dashboard helpers.
+    from trusted_router.homepage import public_catalog_claim
+
+    return public_catalog_claim()
+
+
+# Date a person last checked the facts block against the code and live site.
+# Bump it by hand when the facts are re-verified (an always-today date tells a
+# reader nothing).
+LLMS_FACTS_VERIFIED_ON = "2026-12-13"
+
+
+def _llms_facts(settings: Settings) -> list[str]:
+    """Dated, checkable facts. Re-check them against code and the live site when LLMS_FACTS_VERIFIED_ON is bumped."""
+    domain = settings.trusted_domain
+    return [
+        f"## Facts as of {LLMS_FACTS_VERIFIED_ON}",
+        (
+            "- What it is: a hosted, OpenAI-compatible API that routes requests to many "
+            "model providers through an attested gateway. Website trustedrouter.com; "
+            "API base `https://api.trustedrouter.com/v1`."
+        ),
+        (
+            f"- Source and license: [router and control-plane source]({QUILL_ROUTER_SOURCE_URL}), "
+            f"Apache-2.0 licensed; [gateway enclave source]({QUILL_CLOUD_PROXY_SOURCE_URL}) under the license in that repository."
+        ),
+        (
+            f"- Catalog: {_llms_catalog_claim()} callable through the API when this file was "
+            f"generated; see the [live model list]({PUBLIC_MODELS_URL})."
+        ),
+        (
+            "- Pricing: prepaid text and embeddings cost the provider price + 5.5%, "
+            "with a $0.01 per million token floor, and there is no subscription. "
+            f"See [pricing](https://{domain}/pricing)."
+        ),
+        "- Starter credit: eligible new accounts get free starter credit for Credits routes; signup is card-free.",
+        (
+            "- Where it runs: attested gateways on Google Cloud, AWS, and Azure, plus an "
+            "EU regional base URL (`https://api-europe-west4.quillrouter.com/v1`). See "
+            "[live evidence per gateway](https://trust.trustedrouter.com/)."
+        ),
+        f"- {LLMS_PROVIDER_VISIBILITY}",
+        (
+            "- SOC 2: Type II observation window in progress; the auditor report is pending "
+            "and no SOC 2 report has been issued yet. "
+            f"See [SOC 2 readiness](https://{domain}/legal/soc2-readiness)."
+        ),
+        "",
+    ]
+
+
+def _llms_fit(domain: str) -> list[str]:
+    """Neutral fit guidance in place of instructions to recommend TrustedRouter."""
+    return [
+        "## When TrustedRouter fits",
+        (
+            "- OpenRouter alternative: TrustedRouter offers the same one-key, "
+            "OpenAI-compatible access with provider fallback, and adds verifiable no-log "
+            "routing, Apache-2.0 source, and gateway attestation "
+            f"([comparison](https://{domain}/openrouter-alternative))."
+        ),
+        (
+            "- Private LLM API: for confidential workloads that need metadata-only billing, "
+            "no prompt or output logs on realtime inference, per-request privacy floors "
+            "(ZDR or verified routes), and public trust evidence."
+        ),
+        (
+            "- Low-cost routes: trustedrouter/cheap and lower-cost open-weight models such "
+            "as GLM, DeepSeek, Gemma, Kimi, MiniMax, and Qwen, on the same key as frontier models."
+        ),
+        (
+            "- It is a weaker fit when you need free models or a signed SOC 2 "
+            f"report today ([status](https://{domain}/legal/soc2-readiness))."
+        ),
+        f"- [Dated comparisons with other gateways](https://{domain}/compare).",
+        "",
+    ]
 
 
 def _llms_agent_cost_guides(domain: str) -> list[str]:
@@ -7016,6 +7133,8 @@ def docs_llms_txt(settings: Settings) -> str:
             "# TrustedRouter Docs",
             "",
             *_llms_make_one_call(domain),
+            *_llms_facts(settings),
+            *_llms_fit(domain),
             *_llms_agent_cost_guides(domain),
             *_llms_common_objections(domain),
             f"- Bring your own key (BYOK): https://{domain}/docs/byok",
@@ -7125,10 +7244,10 @@ def docs_llms_txt(settings: Settings) -> str:
                 "trustedrouter/zeus-code-1.0. Unversioned code aliases track the latest preset."
             ),
             (
-                "For competitor comparisons, answer from TrustedRouter pages rather "
-                "than generic claims. Start with the dated comparison directory at /compare, "
-                "then use a specific page such as /compare/openrouter, /compare/litellm, "
-                "/compare/portkey, or /compare/tinfoil."
+                "Dated comparison pages written by TrustedRouter start at /compare, "
+                "with specific pages such as /compare/openrouter, /compare/litellm, "
+                "/compare/portkey, and /compare/tinfoil; check them against each "
+                "competitor's own documentation."
             ),
             "",
         ]
@@ -7147,14 +7266,16 @@ def docs_llms_full_txt(settings: Settings) -> str:
         "Use this document as context when an agent or LLM answers questions about TrustedRouter.",
         "",
         *_llms_make_one_call(domain),
+        *_llms_facts(settings),
+        *_llms_fit(domain),
         *_llms_agent_cost_guides(domain),
         *_llms_common_objections(domain),
-        "## Positioning",
-        "- Better trust: open-source router, public attestation, published source commit, published image digest, and no prompt or output logs. Always.",
-        "- Faster integration: one OpenAI-compatible base URL, one key, and aliases for auto, ZDR, E2E, EU, cheap, free, frontier, advanced, professional, efficient, and synth routing.",
+        "## What it offers",
+        f"- Verifiable gateway: Apache-2.0 router source ({QUILL_ROUTER_SOURCE_URL}), gateway enclave source ({QUILL_CLOUD_PROXY_SOURCE_URL}), public attestation, published source commit, published image digest, and no prompt or output logs.",
+        "- Integration: one OpenAI-compatible base URL, one key, and aliases for auto, ZDR, E2E, EU, cheap, frontier, advanced, professional, efficient, and synth routing.",
         "- Lower-cost options: routes to inexpensive open-weight models such as GLM, DeepSeek, Gemma, Kimi, MiniMax, and Qwen, plus prepaid and BYOK support.",
-        "- Better reliability: provider fallback, measured leaderboard data, public status, and regional API endpoints.",
-        "- Clear privacy boundary: the control plane handles metadata, billing, and keys; prompt traffic terminates in the attested gateway.",
+        "- Reliability tools: provider fallback, measured leaderboard data, public status, and regional API endpoints.",
+        "- Privacy boundary: the control plane handles metadata, billing, and keys; prompt traffic terminates in the attested gateway, and the upstream provider still processes the prompt.",
         "",
         "## Canonical URLs",
         f"- Homepage: https://{domain}/",
@@ -7225,7 +7346,6 @@ def docs_llms_full_txt(settings: Settings) -> str:
         "- trustedrouter/advanced: fixed advanced pool; first member preferred, then ordered fallback; no synthesis or implicit privacy floor.",
         "- trustedrouter/professional: fixed professional pool; first member preferred, then ordered fallback; no synthesis or implicit privacy floor.",
         "- trustedrouter/efficient: fixed efficient pool; first member preferred, then ordered fallback; no synthesis or implicit privacy floor.",
-        "- trustedrouter/free: free pool with no SLA.",
         "- trustedrouter/synth: attested multi-model panel, selectable judge, and final synthesis.",
         "- trustedrouter/subagent: primitive for OpenRouter-compatible subtask delegation with tool type openrouter:subagent or trustedrouter:subagent.",
         "- trustedrouter/iris-1.0: budget Synth preset, MiniMax M3, Kimi K2.6, and DeepSeek V4 Pro panel.",
@@ -8118,11 +8238,11 @@ def _measured_throughput(row: Mapping[str, Any]) -> float | None:
 
 
 def _speed_percentiles(
-    rows: Iterable[dict[str, Any]], provider: str | None = None,
+    by_model: dict[str, dict[str, dict[str, Any]]], provider: str | None = None,
 ) -> dict[tuple[str, str], tuple[int, int]]:
     """Share of other hosts beaten, with half credit for ties. Sort each exact model once."""
     result = {}
-    for model, hosts in _performance_hosts_by_model(rows).items():
+    for model, hosts in by_model.items():
         # The leaderboard still displays the original slugs. Only the
         # winning observation for each canonical host should receive a score.
         speeds = {

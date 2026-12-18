@@ -50,9 +50,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 402250,
-      "output_token_price_per_m": 760000,
-      "cached_input_token_price_per_m": 201125
+      "input_token_price_per_m": 357250,
+      "output_token_price_per_m": 680000,
+      "cached_input_token_price_per_m": 178625
     },
     {
       "display_name": "DeepSeek: DeepSeek V4 Flash",
@@ -78,9 +78,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 121400,
-      "output_token_price_per_m": 270800,
-      "cached_input_token_price_per_m": 60700
+      "input_token_price_per_m": 129000,
+      "output_token_price_per_m": 286000,
+      "cached_input_token_price_per_m": 64500
     },
     {
       "display_name": "DeepSeek: DeepSeek V4 Flash 0731",
@@ -106,9 +106,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 105160,
-      "output_token_price_per_m": 234000,
-      "cached_input_token_price_per_m": 52580
+      "input_token_price_per_m": 105600,
+      "output_token_price_per_m": 208800,
+      "cached_input_token_price_per_m": 52800
     },
     {
       "display_name": "DeepSeek: DeepSeek V4 Pro",
@@ -134,9 +134,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 1472468,
-      "output_token_price_per_m": 3006080,
-      "cached_input_token_price_per_m": 736234
+      "input_token_price_per_m": 1512694,
+      "output_token_price_per_m": 2997620,
+      "cached_input_token_price_per_m": 756347
     },
     {
       "display_name": "Google: Gemma 4 26B A4B",
@@ -162,9 +162,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 103300,
-      "output_token_price_per_m": 309900,
-      "cached_input_token_price_per_m": 51650
+      "input_token_price_per_m": 91300,
+      "output_token_price_per_m": 277900,
+      "cached_input_token_price_per_m": 45650
     },
     {
       "display_name": "Intel: Qwen3 Coder 480B A35B Instruct INT4 Mixed AR",
@@ -430,9 +430,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 838900,
-      "output_token_price_per_m": 3932000,
-      "cached_input_token_price_per_m": 419450
+      "input_token_price_per_m": 798900,
+      "output_token_price_per_m": 3832000,
+      "cached_input_token_price_per_m": 399450
     },
     {
       "display_name": "MoonshotAI: Kimi K2.7 Code",
@@ -486,9 +486,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 3516000,
-      "output_token_price_per_m": 17578000,
-      "cached_input_token_price_per_m": 1758000,
+      "input_token_price_per_m": 3374000,
+      "output_token_price_per_m": 18600000,
+      "cached_input_token_price_per_m": 1687000,
       "max_output_tokens": 131072
     },
     {
@@ -514,9 +514,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 206000,
-      "output_token_price_per_m": 582000,
-      "cached_input_token_price_per_m": 103000
+      "input_token_price_per_m": 214000,
+      "output_token_price_per_m": 604000,
+      "cached_input_token_price_per_m": 107000
     },
     {
       "display_name": "OpenAI: gpt-oss-20b",
@@ -540,9 +540,9 @@
         "reasoning"
       ],
       "routable": true,
-      "input_token_price_per_m": 110000,
-      "output_token_price_per_m": 288000,
-      "cached_input_token_price_per_m": 55000
+      "input_token_price_per_m": 108600,
+      "output_token_price_per_m": 286000,
+      "cached_input_token_price_per_m": 54300
     },
     {
       "display_name": "Qwen: Qwen3 Next 80B A3B Instruct",
@@ -623,9 +623,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 123800,
-      "output_token_price_per_m": 995800,
-      "cached_input_token_price_per_m": 61900
+      "input_token_price_per_m": 160000,
+      "output_token_price_per_m": 1258000,
+      "cached_input_token_price_per_m": 80000
     },
     {
       "display_name": "Qwen: Qwen3.8 27B",
@@ -845,9 +845,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 1247880,
-      "output_token_price_per_m": 3934480,
-      "cached_input_token_price_per_m": 623940
+      "input_token_price_per_m": 1252000,
+      "output_token_price_per_m": 3934000,
+      "cached_input_token_price_per_m": 626000
     },
     {
       "display_name": "Z.ai: GLM 5.2",
@@ -873,9 +873,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 1282000,
-      "output_token_price_per_m": 5604000,
-      "cached_input_token_price_per_m": 641000
+      "input_token_price_per_m": 1438000,
+      "output_token_price_per_m": 5920000,
+      "cached_input_token_price_per_m": 719000
     },
     {
       "display_name": "Z.ai: GLM 5.3",
@@ -901,9 +901,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 2107000,
-      "output_token_price_per_m": 6622000,
-      "cached_input_token_price_per_m": 1053500
+      "input_token_price_per_m": 2212000,
+      "output_token_price_per_m": 6952000,
+      "cached_input_token_price_per_m": 1106000
     },
     {
       "display_name": "Z.ai: GLM 5.3 Flash",
@@ -959,9 +959,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 337000,
-      "output_token_price_per_m": 1378000,
-      "cached_input_token_price_per_m": 168500
+      "input_token_price_per_m": 315000,
+      "output_token_price_per_m": 1260000,
+      "cached_input_token_price_per_m": 157500
     },
     {
       "display_name": "Google: Gemma 4 31B Instruct",
@@ -1044,9 +1044,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 1124000,
-      "output_token_price_per_m": 4100000,
-      "cached_input_token_price_per_m": 562000
+      "input_token_price_per_m": 1136000,
+      "output_token_price_per_m": 4096000,
+      "cached_input_token_price_per_m": 568000
     },
     {
       "display_name": "Xiaomi: MiMo-V2.6-Flash",
@@ -1073,9 +1073,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 207500,
+      "input_token_price_per_m": 220000,
       "output_token_price_per_m": 410000,
-      "cached_input_token_price_per_m": 103750
+      "cached_input_token_price_per_m": 110000
     },
     {
       "display_name": "NVIDIA: Nemotron 3.5 Super VL",
@@ -1103,9 +1103,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 160000,
-      "output_token_price_per_m": 494000,
-      "cached_input_token_price_per_m": 80000
+      "input_token_price_per_m": 190000,
+      "output_token_price_per_m": 574000,
+      "cached_input_token_price_per_m": 95000
     },
     {
       "display_name": "Reflection: Beam 1.0",
@@ -1190,9 +1190,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 117000,
-      "output_token_price_per_m": 428000,
-      "cached_input_token_price_per_m": 58500
+      "input_token_price_per_m": 102000,
+      "output_token_price_per_m": 388000,
+      "cached_input_token_price_per_m": 51000
     },
     {
       "display_name": "MoonshotAI: Kimi K3.1 Pro",
@@ -1247,9 +1247,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 950000,
-      "output_token_price_per_m": 3230000,
-      "cached_input_token_price_per_m": 475000
+      "input_token_price_per_m": 960000,
+      "output_token_price_per_m": 3260000,
+      "cached_input_token_price_per_m": 480000
     },
     {
       "display_name": "Qwen: Qwen4 35B A3B",
@@ -1276,9 +1276,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 66000,
-      "output_token_price_per_m": 394000,
-      "cached_input_token_price_per_m": 33000
+      "input_token_price_per_m": 72000,
+      "output_token_price_per_m": 430000,
+      "cached_input_token_price_per_m": 36000
     },
     {
       "display_name": "DeepSeek: DeepSeek V4.1 Flash 1214",
@@ -1311,7 +1311,7 @@
     }
   ],
   "source": "https://api.intelligence.io.solutions/api/v1/models",
-  "generated_at": "2026-12-17T23:56:42Z",
+  "generated_at": "2026-12-18T15:45:58Z",
   "price_scale": "microdollars_per_million",
   "model_count": 47
 }

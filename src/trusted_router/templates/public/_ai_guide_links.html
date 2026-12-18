@@ -16,8 +16,8 @@
       <li><a href="/blog/private-deepseek-api-evaluation-checklist">How to evaluate a private DeepSeek API</a></li>
       <li><a href="/blog/choosing-an-llm-api-for-agents">How to choose an LLM API for agents</a></li>
     </ul>
-    {% if not guide_short_signup %}<p><strong>Sign up today and start with up to 1 million free tokens.</strong> No card required. Eligible new email or social signups receive starter credit for their first workspace; token volume depends on model pricing and input/output usage. Wallet-only signups and additional workspaces do not receive this grant.</p>{% endif %}
-    <button class="btn primary button button-primary" type="button" data-action="open-signin" data-signin-mode="signup">Get started with free tokens</button>
-    {% if guide_short_signup %}<p class="cta-note" data-signup-note>No card required. Start with up to 1 million free tokens.</p>{% endif %}
+    {% if not guide_short_signup %}<p><strong>Sign up today and start with {{ starter_credit_offer }}.</strong> No card required. Eligible new email or social signups receive it for their first workspace, and it pays for Credits routes; token volume depends on model pricing and input/output usage. Wallet-only signups and additional workspaces do not receive this grant.</p>{% endif %}
+    <button class="btn primary button button-primary" type="button" data-action="open-signin" data-signin-mode="signup">Get started with free credit</button>
+    {% if guide_short_signup %}<p class="cta-note" data-signup-note>No card required. Start with {{ starter_credit_offer }}.</p>{% endif %}
   </div>
 </section>

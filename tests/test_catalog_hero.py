@@ -1,7 +1,7 @@
 """The catalog hero: one page-specific reason to sign up on model, comparison
 and provider pages, opening the shared dialog in sign-up mode.
 
-The "1 million free tokens" line rests on the starter credit, which only pays
+The "Free starter credit" line rests on the starter credit, which only pays
 for Credits routes, so a page whose model has none says "Bring your own key"
 and makes no credit claim.
 """
@@ -60,7 +60,7 @@ def _model_hero(html: str) -> str:
     return match.group(0)
 
 
-NO_CARD = "Up&nbsp;to 1&nbsp;million free&nbsp;tokens. No&nbsp;card&nbsp;required."
+NO_CARD = "Free starter credit. No&nbsp;card&nbsp;required."
 
 
 def test_funded_model_page_is_free_to_start(client: TestClient) -> None:
@@ -86,7 +86,7 @@ def test_byok_only_model_page_makes_no_credit_claim(client: TestClient) -> None:
     assert response.status_code == 200
     hero = _model_hero(response.text)
     assert "Bring your own provider key" in hero
-    assert "free&nbsp;tokens" not in response.text
+    assert dashboard.HERO_FREE_TO_START not in response.text
     assert "on us" not in hero
     assert CTA in hero
 
@@ -158,7 +158,7 @@ def test_comparison_page_label_follows_both_models(client: TestClient) -> None:
     both = client.get(f"/compare/models/{funded}/vs/{second}", follow_redirects=True)
     assert both.status_code == 200
     # The hero has no button; the closing band carries Start building and
-    # names the free tokens.
+    # names the starter credit.
     hero = _compare_hero(both.text)
     assert "data-catalog-cta" not in hero
     assert NO_CARD not in hero
@@ -404,7 +404,7 @@ def test_model_page_provider_details_use_labels_not_headings(client: TestClient)
 
 def test_free_tokens_note_uses_the_shared_line(client: TestClient) -> None:
     models_html = client.get("/models").text
-    line = "Up&nbsp;to 1&nbsp;million free&nbsp;tokens. No&nbsp;card&nbsp;required."
+    line = NO_CARD
     assert f'<p class="cta-note hero-free-note">{line}</p>' in models_html
     slug = re.search(r'href="/blog/([^"]+)"', client.get("/blog").text)
     assert slug
@@ -417,6 +417,29 @@ def test_free_tokens_note_uses_the_shared_line(client: TestClient) -> None:
 @pytest.mark.parametrize("path", ["/terms", "/privacy", "/careers", "/legal", "/legal/dpa", "/page-that-is-missing"])
 def test_legal_careers_and_error_pages_carry_no_offer_line(client: TestClient, path: str) -> None:
     html = client.get(path).text
-    assert 'class="hero-free-note"' not in html and "free&nbsp;tokens" not in html
+    assert 'class="hero-free-note"' not in html and dashboard.HERO_FREE_TO_START not in html
     # Pages that sell the product keep it.
     assert 'class="hero-free-note"' in client.get("/pricing").text
+
+
+def test_starter_credit_copy_names_the_credit_without_its_amount(client: TestClient) -> None:
+    # One phrase, from money.STARTER_CREDIT_OFFER, on every surface. It names
+    # the credit rather than a token count (the tokens it buys depend on the
+    # model) and keeps the grant amount off public pages (#435).
+    from trusted_router.money import (
+        DEFAULT_SIGNUP_CREDIT_MICRODOLLARS,
+        STARTER_CREDIT_AMOUNT_OFFER,
+        STARTER_CREDIT_OFFER,
+    )
+
+    assert Settings.model_fields["signup_trial_credit_microdollars"].default == DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
+    assert STARTER_CREDIT_AMOUNT_OFFER == "$0.30 of free starter credit"
+    assert NO_CARD.startswith(STARTER_CREDIT_OFFER.capitalize())
+    assert f'data-starter-credit="{STARTER_CREDIT_OFFER}"' in client.get("/").text
+
+
+@pytest.mark.parametrize("path", ["/", "/pricing", "/models", "/free-llm-api", "/openrouter-alternative", "/best-llm-router"])
+def test_public_pages_drop_the_million_free_tokens_claim(client: TestClient, path: str) -> None:
+    html = client.get(path).text.replace("&nbsp;", " ")
+    assert "million free" not in html.lower()
+    assert "free tokens" not in html.lower()

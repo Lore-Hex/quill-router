@@ -5,7 +5,7 @@
       <th data-lb-key="name">Model</th>
       <th data-lb-key="ttft">p50 TTFT</th>
       <th data-lb-key="throughput">Effective throughput</th>
-      <th data-lb-key="percentile">Speed percentile</th>
+      <th data-lb-key="percentile">Speed percentile ({{ percentile_window }})</th>
       <th data-lb-key="uptime">Uptime</th>
       <th data-lb-key="config">Config excluded</th>
       <th data-lb-key="samples">Availability samples</th>
@@ -30,4 +30,4 @@
     </tbody>
   </table>
 </div>
-<p class="muted-copy">{{ speed_method() }}</p>
+<p class="muted-copy">{{ speed_method(percentile_window) }}</p>

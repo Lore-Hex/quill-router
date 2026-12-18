@@ -406,17 +406,22 @@ def test_speed_percentiles_use_distinct_timed_peers_for_exact_id(monkeypatch) ->
         (_PERF_MODEL, "pearl"): (75, 5),
         (_PERF_MODEL, "inceptron"): (100, 5),
     }
-    assert dashboard._speed_percentiles(rows) == expected
-    assert dashboard._speed_percentiles(reversed(rows)) == expected
-    assert dashboard._speed_percentiles(rows, "pearl") == {(_PERF_MODEL, "pearl"): (75, 5)}
+    hosts = dashboard._performance_hosts_by_model(rows)
+    assert dashboard._speed_percentiles(hosts) == expected
+    assert dashboard._speed_percentiles(dashboard._performance_hosts_by_model(reversed(rows))) == expected
+    assert dashboard._speed_percentiles(hosts, "pearl") == {(_PERF_MODEL, "pearl"): (75, 5)}
 
 
-def test_provider_percentile_uses_daily_peers_and_leaderboard_uses_selected_window(monkeypatch) -> None:
+@pytest.mark.parametrize(("window", "percentile"), [("7d", "0"), ("24h", "100")])
+def test_speed_percentile_window_is_separate_from_recent_speeds(monkeypatch, window, percentile) -> None:
     from trusted_router import dashboard, measured
 
     daily = {
         "providers": [_timed_row("lyceum", 120, sample_count=5, uptime=0.8)],
-        "models": [_timed_row("lyceum", 120), _timed_row("wafer", 110)],
+        "models": [
+            _timed_row("lyceum", 120, throughput_sample_count=1 if window == "7d" else 2),
+            _timed_row("wafer", 110),
+        ],
     }
     weekly = {
         "providers": [],
@@ -428,18 +433,30 @@ def test_provider_percentile_uses_daily_peers_and_leaderboard_uses_selected_wind
     }
     read = Mock(return_value=daily)
     monkeypatch.setattr(measured, "measured_snapshot", read)
-    monkeypatch.setattr(dashboard, "performance_snapshot", lambda **kw: (weekly, "7d"))
+    comparison = Mock(return_value=(weekly if window == "7d" else daily, window))
+    monkeypatch.setattr(dashboard, "performance_snapshot", comparison)
     for render in (dashboard.public_provider_detail_html, dashboard.public_provider_performance_html):
         read.reset_mock()
+        comparison.reset_mock()
         html = render(_settings(), "lyceum")
         assert html
         read.assert_called_once_with(test_mode=True)
+        comparison.assert_called_once_with(test_mode=True)
         table = BeautifulSoup(html, "html.parser").select_one("[data-lb-comparison]")
-        assert table and table.select_one('tr[data-percentile="100"]')
-        assert "P100 2 providers" in table.get_text(" ", strip=True)
+        assert table and table.select_one(f'tr[data-percentile="{percentile}"][data-throughput="120"]')
+        assert f"Speed percentile ({window})" in table.get_text(" ", strip=True)
+        assert f"P{percentile} 2 providers" in table.get_text(" ", strip=True)
+    comparison.reset_mock()
+    recent = BeautifulSoup(dashboard.public_leaderboard_html(_settings(), daily), "html.parser")
+    comparison.assert_called_once_with(test_mode=True)
+    row = recent.select_one('#lb-models tr[data-provider="lyceum"]')
+    assert row and row["data-percentile"] == percentile and row["data-throughput"] == "120"
+    assert row.select_one(f'[data-label="Speed percentile ({window})"]')
+    # Even if only daily links are available, don't rank a weekly leaderboard against today.
     page = BeautifulSoup(dashboard.public_leaderboard_html(_settings(), weekly), "html.parser")
     row = page.select_one('#lb-models tr[data-provider="lyceum"]')
     assert row and row["data-percentile"] == "0"
+    assert row.select_one('[data-label="Speed percentile (7d)"]')
     assert row.select_one('[data-label="Uptime"]').get_text(strip=True) == "80.00%"
     assert "60.00%" in row.select_one("details").get_text()
     assert all("percentile" not in r for r in daily["models"] + weekly["models"])
