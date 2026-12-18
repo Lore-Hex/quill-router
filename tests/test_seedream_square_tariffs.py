@@ -13,12 +13,24 @@ TABLE = """## Image generation models
 """
 
 
-def test_prices_are_for_one_square_output_not_input_or_layers():
-    assert byteplus.square_image_price(TABLE, PRO) == 90_000
-    assert byteplus.square_image_price(TABLE, FLASH) == 18_000
+_UNBULLETED = (
+    TABLE.replace("* Single-image generation:<br><br>   ", r"Single\-image generation:<br><br><br>")
+    .replace("* Layer decomposition:", "   Layer decomposition:")
+    .replace("P >", r"P \>")
+)
+
+
+@pytest.mark.parametrize("table", [TABLE, _UNBULLETED])
+def test_prices_are_for_one_square_output_not_input_or_layers(table):
+    assert byteplus.square_image_price(table, PRO) == 90_000
+    assert byteplus.square_image_price(table, FLASH) == 18_000
 
 
 @pytest.mark.parametrize("bad", [
+    _UNBULLETED.replace("Layer decomposition:", "Edits:"),
+    _UNBULLETED.replace("$0.09", "$0.09 or $0.045"),
+    _UNBULLETED.replace("Layer decomposition:", "Layer decomposition:<br><br>Layer decomposition:"),
+    _UNBULLETED.replace("higher than 1.5K", "up to 1.5K"),
     TABLE.replace("Output image", "Per million pixels"), TABLE.replace("$0.09", "$0.09/$0.07"),
     TABLE.replace("higher than 1.5K", "up to 1.5K"), TABLE.replace("2.61 million", "5.00 million"),
     TABLE.replace("Single-image generation:", "Edits:"), TABLE + TABLE,
