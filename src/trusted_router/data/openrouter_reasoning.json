@@ -1047,6 +1047,18 @@
       ],
       "default_effort": "medium"
     },
+    "google/gemini-helium:batch": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "xhigh",
+        "high",
+        "medium",
+        "low",
+        "minimal"
+      ],
+      "default_effort": "medium"
+    },
     "google/gemini-nano-banana-2.1": {
       "mandatory": false,
       "default_enabled": true,
@@ -1480,6 +1492,12 @@
       "default_effort": "max"
     },
     "motif-technologies/motif-3": {
+      "mandatory": false,
+      "default_enabled": false,
+      "supported_efforts": [],
+      "default_effort": null
+    },
+    "nex-agi/nex-ic": {
       "mandatory": false,
       "default_enabled": false,
       "supported_efforts": [],
@@ -3417,18 +3435,20 @@
         "xhigh",
         "high",
         "medium",
-        "low"
+        "low",
+        "minimal"
       ],
       "default_effort": "medium"
     },
-    "~google/gemini-hydrogen-latest": {
+    "~google/gemini-helium-latest": {
       "mandatory": true,
       "default_enabled": false,
       "supported_efforts": [
         "xhigh",
         "high",
         "medium",
-        "low"
+        "low",
+        "minimal"
       ],
       "default_effort": "medium"
     },

@@ -1164,7 +1164,9 @@ class SpannerSettleOutbox:
                 "UPDATE tr_settle_outbox SET auto_refill_lease_owner=@owner, "
                 "auto_refill_leased_until=@lease, auto_refill_updated_at=@now "
                 "WHERE authorization_id=@aid AND intent_kind='settle' "
-                "AND auto_refill_status='pending' AND "
+                # Due is checked again here: another worker may have taken and
+                # rescheduled the row since this pass listed it.
+                "AND auto_refill_status='pending' AND auto_refill_next_attempt_at <= @now AND "
                 "(auto_refill_leased_until IS NULL OR auto_refill_leased_until < @now)",
                 params={
                     "owner": owner,

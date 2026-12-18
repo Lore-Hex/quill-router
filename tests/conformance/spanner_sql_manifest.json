@@ -2883,7 +2883,7 @@
       ]
     },
     "storage_gcp_settle_outbox:txn:7": {
-      "fingerprint": "adf4f3f8adccb10352be73e9c02627d4e690ac44ee5d742e2aa0c0ab23c9dd4a",
+      "fingerprint": "14a827d1652ef40abcc9777cf859536a1e8762663b55aaed56e94854c8a3892d",
       "scenarios": [
         {
           "bindings": {},
@@ -5372,7 +5372,7 @@
     "storage_gcp_settle_outbox:SpannerSettleOutbox.mark.txn": "5bfbc79104f8b8d86f5d18a25838c85c00172b41236d19cfbb425c52cced59bd",
     "storage_gcp_settle_outbox:SpannerSettleOutbox.park.txn": "cc64cd3d3a3f175b60549a053e8caa7ad1b5ce3811aecef12e28287d304cdbe6",
     "storage_gcp_settle_outbox:SpannerSettleOutbox.attach_auto_refill.txn": "2d57f7ddcaa46d8dc462a815ad5a3d13db3214a9f20bb466e8694da26410d67e",
-    "storage_gcp_settle_outbox:SpannerSettleOutbox._claim_auto_refill_one.txn": "adf4f3f8adccb10352be73e9c02627d4e690ac44ee5d742e2aa0c0ab23c9dd4a",
+    "storage_gcp_settle_outbox:SpannerSettleOutbox._claim_auto_refill_one.txn": "14a827d1652ef40abcc9777cf859536a1e8762663b55aaed56e94854c8a3892d",
     "storage_gcp_settle_outbox:SpannerSettleOutbox.resolve_auto_refill.txn": "6171c7a3fa9aa00810f6edccf2b0285ce9b0b38bf2b180a0ea0bccbad7358d48",
     "storage_gcp_settle_outbox:SpannerSettleOutbox.due": "0afc4b52c7449d3ab5a421ec8100ea217371f22a43bd9d2bebbcc7083b9ea53c",
     "storage_gcp_settle_outbox:SpannerSettleOutbox.due_shard": "e0c19b4d39b0b5523488e345cdbb91fc00e30cd6c04f10b54f78f4fc54a5ff3d",

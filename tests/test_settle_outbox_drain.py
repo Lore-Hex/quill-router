@@ -1388,8 +1388,8 @@ def test_refill_check_waiting_on_its_retry_is_not_stale(
     fake_store: tuple[Any, Any],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A check whose claim lost to another check's charge (account_changed)
-    # waits RETRY_AFTER_SECONDS by design. Six minutes after it was queued it
+    # A check that met another check's charge in flight (pending) waits
+    # RETRY_AFTER_SECONDS by design. Six minutes after it was queued it
     # is older than five minutes but not yet due, and the drain is not behind.
     result, alerts = _drain_refill_row_with(
         fake_store,
@@ -1438,10 +1438,34 @@ def test_refill_retry_a_few_seconds_overdue_is_not_stale(
     assert alerts == []
 
 
+class _RefillClock:
+    """One stopped clock for the refill outbox and its drain."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from trusted_router import storage_gcp_settle_outbox
+
+        self.now = dt.datetime(2026, 12, 15, 20, 35, tzinfo=dt.UTC)
+        monkeypatch.setattr(storage_gcp_settle_outbox, "_iso_now", lambda: self.iso(0))
+        monkeypatch.setattr(auto_refill_drain_mod, "_now", lambda: self.now)
+
+    def iso(self, seconds: int) -> str:
+        return (self.now + dt.timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z")
+
+    def until_due(self, queued: dict[str, Any]) -> float:
+        due = str(queued["auto_refill_next_attempt_at"]).replace("Z", "+00:00")
+        return (dt.datetime.fromisoformat(due) - self.now).total_seconds()
+
+    def advance(self, seconds: int) -> None:
+        self.now += dt.timedelta(seconds=seconds)
+
+
 def _drain_settled_refill_check_with_outcome(
     fake_store: tuple[Any, Any],
     monkeypatch: pytest.MonkeyPatch,
     outcome: AutoRefillOutcome,
+    *,
+    clock: _RefillClock | None = None,
+    attempts: int = 0,
 ) -> tuple[Any, list[str], dict[str, Any]]:
     """Run one pass over a due check whose settle is booked and whose charge
     check returns `outcome`; return the outbox, the alerts and the row."""
@@ -1455,8 +1479,10 @@ def _drain_settled_refill_check_with_outcome(
     outbox = _outbox(store)
     assert outbox.enqueue(row) == "inserted"
     queued = db.settle_outbox[(auth.id, "settle")]
-    queued["auto_refill_enqueued_at"] = _iso_seconds_from_now(-61)
-    queued["auto_refill_next_attempt_at"] = _iso_seconds_from_now(-1)
+    queued["auto_refill_attempts"] = attempts
+    clock = clock or _RefillClock(monkeypatch)
+    queued["auto_refill_enqueued_at"] = clock.iso(-61)
+    queued["auto_refill_next_attempt_at"] = clock.iso(-1)
     settled_auth = GatewayAuthorization(**{
         **auth.__dict__,
         "settled": True,
@@ -1487,26 +1513,28 @@ def _drain_settled_refill_check_with_outcome(
     return outbox, alerts, db.settle_outbox[(auth.id, "settle")]
 
 
-def test_lost_refill_claim_waits_its_retry_without_an_alert(
+def test_lost_refill_claim_looks_again_in_a_minute_and_spends_no_attempt(
     fake_store: tuple[Any, Any],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    outbox, alerts, queued = _drain_settled_refill_check_with_outcome(
+    # Nothing was charged, and an owner's edit loses the claim just as another
+    # check's charge does: a customer below the threshold must not wait five
+    # minutes for that, and the early look must not use up an attempt.
+    clock = _RefillClock(monkeypatch)
+    _outbox_, alerts, queued = _drain_settled_refill_check_with_outcome(
         fake_store,
         monkeypatch,
         AutoRefillOutcome(False, "account_changed", retryable=True),
+        clock=clock,
     )
 
     assert alerts == []
     assert queued["auto_refill_status"] == "pending"
-    retry_in = (
-        dt.datetime.fromisoformat(str(queued["auto_refill_next_attempt_at"]).replace("Z", "+00:00"))
-        - dt.datetime.now(dt.UTC)
-    ).total_seconds()
-    assert retry_in > auto_refill_drain_mod.RETRY_AFTER_SECONDS - 10
+    assert clock.until_due(queued) == 60
+    assert int(queued["auto_refill_attempts"]) == 0
     # Six minutes after it was queued the check is older than the stale
     # threshold but not due, and a pass raises nothing.
-    queued["auto_refill_enqueued_at"] = _iso_seconds_from_now(-6 * 60)
+    queued["auto_refill_enqueued_at"] = clock.iso(-6 * 60)
     second = auto_refill_drain_mod.drain_auto_refill_outbox(
         Settings(environment="test", service_surface="control"),
         limit=10,
@@ -1514,7 +1542,194 @@ def test_lost_refill_claim_waits_its_retry_without_an_alert(
     assert second["claimed"] == 0
     assert second["overdue_seconds"] == 0
     assert alerts == []
-    _ = outbox
+
+
+@pytest.mark.parametrize("reason", ["pending", "rate_limited", "stripe_error:APIConnectionError"])
+def test_other_retryable_refill_outcomes_wait_five_minutes_and_spend_an_attempt(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    reason: str,
+) -> None:
+    # A charge may be in flight or have just failed: only a lost claim, where
+    # nothing was sent to Stripe, looks again sooner.
+    clock = _RefillClock(monkeypatch)
+    _outbox_, _alerts, queued = _drain_settled_refill_check_with_outcome(
+        fake_store, monkeypatch, AutoRefillOutcome(False, reason, retryable=True), clock=clock,
+    )
+
+    assert clock.until_due(queued) == 300
+    assert int(queued["auto_refill_attempts"]) == 1
+
+
+def test_a_lost_claim_near_the_attempt_limit_outlasts_the_failed_charges_cooldown(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Ten attempts spent, then another check's charge takes the claim and is
+    # declined. The early look meets that charge's cooldown; the check must
+    # still be alive to charge once the cooldown has passed.
+    outcomes = iter([
+        AutoRefillOutcome(False, "account_changed", retryable=True),
+        AutoRefillOutcome(False, "rate_limited", retryable=True),
+        AutoRefillOutcome(True, "charged", payment_intent_id="pi_after_cooldown"),
+    ])
+    clock = _RefillClock(monkeypatch)
+    _outbox_, alerts, _queued = _drain_settled_refill_check_with_outcome(
+        fake_store, monkeypatch, next(outcomes), clock=clock, attempts=10,
+    )
+    _store, db = fake_store
+    key = next(iter(db.settle_outbox))
+    monkeypatch.setattr(
+        auto_refill_drain_mod, "maybe_charge_after_settle", lambda _ws, **_kw: next(outcomes),
+    )
+    for wait, expected in ((60, "pending"), (300, "done")):
+        assert clock.until_due(db.settle_outbox[key]) == wait
+        clock.advance(wait)
+        auto_refill_drain_mod.drain_auto_refill_outbox(
+            Settings(environment="test", service_surface="control"), limit=10,
+        )
+        assert db.settle_outbox[key]["auto_refill_status"] == expected
+
+    assert alerts == []
+
+
+def test_a_rescheduled_refill_check_is_not_taken_from_an_older_list(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Two workers list the same due row. The first takes it and reschedules
+    # it; the second must not then take it ahead of its retry time.
+    clock = _RefillClock(monkeypatch)
+    store, db = fake_store
+    auth = _bare_authorization("gwa-refill-race")
+    row = _row(auth)
+    row.auto_refill_workspace_id = auth.workspace_id
+    outbox = _outbox(store)
+    outbox.enqueue(row)
+    queued = db.settle_outbox[(auth.id, "settle")]
+    queued["auto_refill_next_attempt_at"] = clock.iso(-1)
+    second_workers_list = outbox.due_auto_refills(limit=10)
+    [taken] = outbox.claim_auto_refills(limit=10)
+    assert outbox.resolve_auto_refill(
+        auth.id, lease_owner=str(taken.lease_owner), done=False, retry_after_seconds=300,
+    ) == "pending"
+
+    assert [r.authorization_id for r in second_workers_list] == [auth.id]
+    assert not outbox._claim_auto_refill_one(
+        auth.id, owner="second-worker", lease_until=clock.iso(60),
+    )
+
+
+def test_refill_drain_pass_logs_what_it_did(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("INFO", logger=auto_refill_drain_mod.logger.name)
+    _drain_settled_refill_check_with_outcome(
+        fake_store, monkeypatch, AutoRefillOutcome(False, "account_changed", retryable=True),
+    )
+    # A pass that takes nothing stays quiet.
+    auto_refill_drain_mod.drain_auto_refill_outbox(
+        Settings(environment="test", service_surface="control"), limit=10,
+    )
+
+    lines = [r.getMessage() for r in caplog.records if "auto_refill.outbox_pass" in r.getMessage()]
+    assert len(lines) == 1
+    assert lines[0].startswith(
+        "auto_refill.outbox_pass claimed=1 outcomes=account_changed:1 depth=1 "
+    )
+
+
+def _late_refill_queue(
+    fake_store: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Any, list[str], list[str]]:
+    """A queue both overdue and held whose row no pass can take (leased
+    elsewhere); returns a pass, what reached Sentry, and the hour in force."""
+    import sentry_sdk
+
+    store, db = fake_store
+    auth = _bare_authorization("gwa-refill-fleet")
+    row = _row(auth)
+    row.auto_refill_workspace_id = auth.workspace_id
+    _outbox(store).enqueue(row)
+    queued = db.settle_outbox[(auth.id, "settle")]
+    clock = _RefillClock(monkeypatch)
+    queued["auto_refill_enqueued_at"] = clock.iso(-40 * 60)
+    queued["auto_refill_next_attempt_at"] = clock.iso(-10 * 60)
+    queued["auto_refill_lease_owner"] = "another-instance"
+    queued["auto_refill_leased_until"] = clock.iso(3600)
+    sent: list[str] = []
+    hour = ["2026-12-15T20"]
+    monkeypatch.setattr(
+        sentry_sdk, "capture_message", lambda message, **_kwargs: sent.append(message)
+    )
+    monkeypatch.setattr(auto_refill_drain_mod, "_alert_hour", lambda: hour[0])
+
+    def one_pass() -> None:
+        result = auto_refill_drain_mod.drain_auto_refill_outbox(
+            Settings(environment="test", service_surface="control"), limit=10,
+        )
+        assert result["claimed"] == 0
+
+    return one_pass, sent, hour
+
+
+def test_a_late_refill_queue_alerts_once_per_hour_across_the_fleet(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 2026-12-15: every control instance saw the same late row, and one
+    # condition became 59 events in 62 seconds. The claims must be in the
+    # store the instances share, not in one process.
+    store, _db = fake_store
+    one_pass, sent, hour = _late_refill_queue(fake_store, monkeypatch)
+
+    for _instance in range(20):
+        one_pass()
+    first_hour = [m.split("=")[0].rsplit(" ", 1)[0] for m in sent]
+    assert first_hour == ["ALERT auto-refill outbox stale", "ALERT auto-refill outbox held"]
+    for name in ("stale", "held"):
+        claim = f"auto-refill-outbox|{name}@2026-12-15T20"
+        assert store._read_entity(
+            "webhook_event", f"auto-refill-outbox-alert#{claim}", dict
+        ) is not None
+
+    # Another instance already raised both for the next hour: silent here.
+    hour[0] = "2026-12-15T21"
+    for name in ("stale", "held"):
+        assert store.record_webhook_event_once(
+            "auto-refill-outbox-alert", f"auto-refill-outbox|{name}@2026-12-15T21"
+        )
+    one_pass()
+    assert len(sent) == 2
+
+    # Still late an hour on, with nobody else claiming: it says so again.
+    hour[0] = "2026-12-15T22"
+    one_pass()
+    assert len(sent) == 4
+
+
+def test_a_late_refill_queue_alerts_when_the_claim_cannot_be_recorded(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, _db = fake_store
+    one_pass, sent, _hour = _late_refill_queue(fake_store, monkeypatch)
+    tried: list[tuple[str, str]] = []
+
+    def unavailable(_self: Any, source: str, event_id: str) -> bool:
+        tried.append((source, event_id))
+        raise RuntimeError("store unavailable")
+
+    monkeypatch.setattr(type(store), "record_webhook_event_once", unavailable)
+    one_pass()
+
+    assert tried == [
+        ("auto-refill-outbox-alert", "auto-refill-outbox|stale@2026-12-15T20"),
+        ("auto-refill-outbox-alert", "auto-refill-outbox|held@2026-12-15T20"),
+    ]
+    assert len(sent) == 2
 
 
 def test_reconcile_required_keeps_the_check_without_a_second_alert(

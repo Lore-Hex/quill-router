@@ -2904,6 +2904,7 @@ def _run_cutoff_relative_gate(
     *,
     request_attempts: list[list[tuple[int, dict[str, Any]]]],
     line_attempts: list[list[tuple[int, dict[str, Any]]]],
+    overlaps: list[list[tuple[int, dict[str, Any]]]] | None = None,
     env: dict[str, str] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[str], dict[str, Any]]:
     """Run assert_no_billing_5xx.sh against a stub gcloud that anchors entry
@@ -2943,6 +2944,20 @@ def fmt_ns(ns: int) -> str:
     return f"{stamp}.{rem // 1000:06d}Z" if rem % 1000 == 0 else f"{stamp}.{rem:09d}Z"
 
 spec = json.loads((stub_dir / "spec.json").read_text(encoding="utf-8"))
+if 'timestamp>"' in query:
+    lower = re.search(r'timestamp>"([^"]+)"', query).group(1)
+    assert parse_timestamp_ns(lower) == cutoff_ns
+    (stub_dir / "overlap_read").write_text(query, encoding="utf-8")
+    counter = stub_dir / "overlap_calls"
+    call = int(counter.read_text()) if counter.exists() else 0
+    counter.write_text(str(call + 1))
+    reads = spec["overlaps"]
+    print(json.dumps([
+        {**entry, "timestamp": fmt_ns(cutoff_ns + offset)}
+        for offset, entry in reads[min(call, len(reads) - 1)]
+        if offset > 0 and cutoff_ns + offset <= bound_ns
+    ]))
+    sys.exit(0)
 kind = "lines" if "billing.settle_frontdoor_failed" in query else "requests"
 state_path = stub_dir / "state.json"
 state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {
@@ -2968,7 +2983,7 @@ print(json.dumps(out))
     (stub / "sleep").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
     (stub / "sleep").chmod(0o755)
     (tmp_path / "spec.json").write_text(
-        json.dumps({"requests": request_attempts, "lines": line_attempts}),
+        json.dumps({"requests": request_attempts, "lines": line_attempts, "overlaps": overlaps or [[]]}),
         encoding="utf-8",
     )
     log = tmp_path / "gcloud.log"
@@ -3015,6 +3030,139 @@ def test_post_cutoff_retry_mark_cannot_excuse_pre_cutoff_unmarked_503(tmp_path: 
     assert "settle 503s: 1, paired with a frontdoor-failed line: 0, unpaired: 1" in result.stdout
     assert state["returned_requests"] == [1, 1]
     assert state["returned_lines"] == [1, 1]
+
+
+def test_a_mark_of_a_request_after_the_cutoff_excuses_no_request_before_it(tmp_path: Path) -> None:
+    """An unmarked settle 503 starts 50 ms before the cutoff and takes 200 ms.
+    Another settle of its trace starts 10 ms after the cutoff, which the
+    request read leaves out, and writes its mark while the first still runs."""
+    first = _settle_503(TRACE, latency="0.200s")
+    second = _settle_503(TRACE, latency="0.080s")
+    mark = _settle_frontdoor_failed_line_entry(TRACE)
+    no_latency = _settle_503(TRACE, latency=None)
+    no_trace = _settle_503(None, latency="0.080s")
+    for name, overlaps, expected in (
+        ("overlap", [[(10_000_000, second)]], 1),
+        # Its log arrives only after its mark: the confirming read sees it.
+        ("late_log", [[], [(10_000_000, second)]], 1),
+        # A log that does not say when it ended, or whose it is, may be its.
+        ("no_latency", [[(10_000_000, no_latency)]], 1),
+        ("no_trace", [[(10_000_000, no_trace)]], 1),
+        # To the nanosecond: one that started after the mark did not write it.
+        ("starts_at_mark", [[(60_000_000, second)]], 1),
+        ("starts_after_mark", [[(60_000_001, second)]], 0),
+        ("another_trace", [[(10_000_000, _settle_503(OTHER_TRACE))]], 0),
+        ("alone", [[]], 0),
+    ):
+        work = tmp_path / name
+        work.mkdir()
+        result, _calls, state = _run_cutoff_relative_gate(
+            work,
+            request_attempts=[[(-50_000_000, first)]],
+            line_attempts=[[(60_000_000, mark)]],
+            overlaps=overlaps,
+            env={"TR_BILLING_5XX_LINE_RETRIES": "0"},
+        )
+        assert result.returncode == expected, (name, result.stdout, result.stderr)
+        # A pass, and only a pass, is confirmed by a second read.
+        reads = 2 if expected == 0 or name == "late_log" else 1
+        assert state["returned_requests"] == [1] * reads, name
+        # Only the request before the cutoff is judged, either way.
+        assert f"settle 503s: 1, paired with a frontdoor-failed line: {1 - expected}" in result.stdout
+        query = (work / "overlap_read").read_text(encoding="utf-8")
+        assert 'resource.labels.revision_name="trusted-router-02000-new"' in query
+        assert "httpRequest.status=503" in query
+
+
+def test_each_new_mark_after_the_cutoff_needs_a_confirming_read_of_its_own(tmp_path: Path) -> None:
+    """The first pass rests on one mark. Its confirming read brings another
+    503 and the mark of that trace's retry, whose log comes a read later."""
+    marked, unmarked = _settle_503(OTHER_TRACE, latency="0.100s"), _settle_503(TRACE, latency="0.240s")
+    first = [(-50_000_000, marked)]
+    both = [*first, (-50_000_000, unmarked)]
+    own_mark = (40_000_000, _settle_frontdoor_failed_line_entry(OTHER_TRACE))
+    retry_mark = (150_000_000, _settle_frontdoor_failed_line_entry(TRACE))
+    early_mark = (-10_000_000, own_mark[1])
+    retry = (100_000_000, _settle_503(TRACE, latency="0.080s"))
+    for name, requests, lines, overlaps, expected, reads in (
+        ("late_retry_log", [first, both], [[own_mark], [own_mark, retry_mark]], [[], [], [retry]], 1, 4),
+        ("no_retry", [first, both], [[own_mark], [own_mark, retry_mark]], [[]], 0, 3),
+        # A new mark at every read is never confirmed: the gate stops, and fails.
+        ("always_new", [both], [[own_mark, (150_000_000 + n, retry_mark[1])] for n in range(4)], [[]], 1, 3),
+        # A mark an unpaired read returned is confirmed by the next read of it.
+        ("mark_seen_on_an_unpaired_read", [both], [[own_mark], [own_mark, retry_mark], [own_mark, retry_mark]], [[]], 0, 3),
+        ("other_request_unpaired_first", [both], [[retry_mark], [own_mark, retry_mark, early_mark]], [[]], 0, 2),
+        ("retry_log_with_its_mark", [first, both], [[own_mark], [own_mark, retry_mark]], [[], [retry]], 1, 3),
+        # A mark written before the cutoff cannot be a later request's.
+        ("mark_before_cutoff", [first], [[(-10_000_000, own_mark[1])]], [[]], 0, 1),
+    ):
+        work = tmp_path / name
+        work.mkdir()
+        result, _calls, state = _run_cutoff_relative_gate(
+            work, request_attempts=requests, line_attempts=lines, overlaps=overlaps,
+            env={"TR_BILLING_5XX_LINE_RETRIES": "1"},
+        )
+        assert result.returncode == expected, (name, result.stdout, result.stderr)
+        assert state["requests"] == reads, name
+        assert ("kept changing" in result.stdout) is (name == "always_new")
+
+
+def test_a_mark_is_confirmed_by_its_kind_and_only_where_the_pass_rests_on_it() -> None:
+    from scripts.deploy import billing_5xx_lease_headroom as pairing
+
+    cutoff = "2026-11-13T13:04:15.100000Z"
+    at = "2026-11-13T13:04:15.200000Z"
+    request = _authorize_503(TRACE, timestamp="2026-11-13T13:04:15.050000Z", latency="0.500s")
+    busy, strict = _busy_line_entry(TRACE, timestamp=at), _strict_line_entry(TRACE, timestamp=at)
+    count, seen = pairing.unconfirmed([request], [busy], [], cutoff, [])
+    assert count == 1
+    # Another kind at the same instant is another mark; the first one returning is not.
+    count, seen = pairing.unconfirmed([request], [strict], [], cutoff, seen)
+    assert count == 1
+    assert pairing.unconfirmed([request], [busy], [], cutoff, seen)[0] == 0
+    # Nor is a line that differs only in what it says, or in its log id.
+    other_text = {**strict, "textPayload": strict["textPayload"].replace("trace=", "attempt=2 trace=")}
+    assert other_text != strict
+    for other in (other_text, {**strict, "insertId": "2"}):
+        assert pairing.unconfirmed([request], [other], [], cutoff, seen)[0] == 1
+    # A later request's ambiguous mark beside a confirmed one changes nothing.
+    later = _authorize_503(TRACE, timestamp="2026-11-13T13:04:15.300000Z", latency="0.080s")
+    extra = _busy_line_entry(TRACE, timestamp="2026-11-13T13:04:15.350000Z")
+    assert pairing.pair([request], [strict, extra], [later])[0] == []
+    assert pairing.unconfirmed([request], [strict, extra], [later], cutoff, seen)[0] == 0
+    # Nor does a new mark when one written by the cutoff already excuses it.
+    early = _busy_line_entry(TRACE, timestamp="2026-11-13T13:04:15.100000Z")
+    assert pairing.unconfirmed([request], [early, extra], [], cutoff, [])[0] == 0
+
+
+@pytest.mark.parametrize("later", [[], [OTHER_TRACE]])
+def test_a_503_one_read_returned_still_counts_when_a_later_read_leaves_it_out(
+    tmp_path: Path, later: list[str],
+) -> None:
+    result, _calls = _run_gate(
+        tmp_path,
+        requests=[_settle_503(TRACE)],
+        later_requests=[_settle_503(trace) for trace in later],
+        lines=[],
+        later_lines=[_settle_frontdoor_failed_line_entry(trace) for trace in later],
+        env={"TR_BILLING_5XX_LINE_RETRIES": "2"},
+    )
+    assert result.returncode == 1, result.stdout
+    assert f"traces/{TRACE}" in result.stdout
+    assert "unpaired: 1" in result.stdout
+
+
+def test_merge_keeps_every_entry_once_per_request() -> None:
+    from scripts.deploy import billing_5xx_lease_headroom as pairing
+
+    a, b = _settle_503(TRACE), _settle_503(OTHER_TRACE)
+    assert pairing.merge([], []) == []
+    assert pairing.merge([a], []) == [a]
+    assert pairing.merge([a], [a, b]) == [a, b]
+    # Two requests the log cannot tell apart stay two.
+    assert pairing.merge([a, a], [a]) == [a, a]
+    # The log's own id keeps look-alikes of different reads apart.
+    assert len(pairing.merge([{**a, "insertId": "1"}], [{**a, "insertId": "2"}])) == 2
 
 
 def test_pairing_matches_by_request_lifetime_and_rejects_out_of_window_or_ambiguous_marks(
@@ -3097,8 +3245,8 @@ def test_pairing_matches_by_request_lifetime_and_rejects_out_of_window_or_ambigu
     assert result.returncode == 0, result.stdout + result.stderr
     req_call = next(c for c in calls if "httpRequest.status=503" in c and "NOT (httpRequest.status=503" not in c)
     line_call = next(c for c in calls if "billing.settle_frontdoor_failed" in c)
-    assert "--format=json(timestamp,trace,httpRequest.requestUrl,httpRequest.status,httpRequest.latency)" in req_call
-    assert "--format=json(timestamp,textPayload)" in line_call
+    assert "--format=json(insertId,timestamp,trace,httpRequest.requestUrl,httpRequest.status,httpRequest.latency)" in req_call
+    assert "--format=json(insertId,timestamp,textPayload)" in line_call
 
 
 def test_gate_fixes_observation_cutoff_before_grace_and_reuses_it_on_retries(tmp_path: Path) -> None:
@@ -3310,8 +3458,9 @@ def test_line_read_extends_to_latest_eligible_request_end_past_grace(tmp_path: P
     assert passed.returncode == 0, passed.stdout + passed.stderr
     assert "authorize 503s: 2, paired with a line of the app: 2" in passed.stdout
     assert "unpaired: 0" in passed.stdout
-    assert state["request_bounds"] == [state["cutoff"], state["cutoff"]]
-    assert state["returned_requests"] == [1, 2]
+    # The slow authorize ended past the cutoff, so its pass is read once more.
+    assert state["request_bounds"] == [state["cutoff"]] * 3
+    assert state["returned_requests"] == [1, 2, 2]
     cutoff_ns = pairing.parse_timestamp_ns(state["cutoff"])
     line_bound_0_ns = pairing.parse_timestamp_ns(state["line_bounds"][0])
     line_bound_1_ns = pairing.parse_timestamp_ns(state["line_bounds"][1])
