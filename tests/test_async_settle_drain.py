@@ -121,7 +121,7 @@ def test_consumer_off_no_rpc_and_on_bounded_refresh(monkeypatch):
         calls.append((sql, kwargs))
         return original(self, sql, **kwargs)
     monkeypatch.setattr(_FakeSnapshot, 'execute_sql', spy)
-    now, wall = _freeze_health_wall(monkeypatch)
+    _freeze_health_wall(monkeypatch)
     publish_health(db)
     calls.clear()
     monkeypatch.setattr(adapter, 'read_admission', lambda *a: Admission(0, 2))
@@ -132,8 +132,8 @@ def test_consumer_off_no_rpc_and_on_bounded_refresh(monkeypatch):
     assert calls == []
     cfg = Settings(environment='test', async_settle_enabled=True, async_settle_protection=True)
     cache = load_runtime(cfg, store).admission
-    assert cache is not None
-    cache.clock, cache.wall_clock = lambda: now, lambda: wall  # no time passes between two reads of the cache
+    assert cache is not None and (cache.clock, cache.wall_clock) == (_REAL_MONOTONIC, _REAL_TIME)
+    cache.clock, cache.wall_clock = time.monotonic, time.time  # the frozen ones: only a wait of the code's moves them
     assert cache.eligible('ws', 0)
     assert len(calls) == 1
     sql, options = calls[0]

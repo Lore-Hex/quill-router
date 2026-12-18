@@ -7,12 +7,14 @@ import hashlib
 import threading
 import time
 from collections import Counter
+from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from google.api_core.exceptions import DeadlineExceeded
 
+from tests import metered_waits
 from tests.real_time_free import GUARD
 from tests.test_fastpath_pilot_route import (
     _body,
@@ -45,11 +47,26 @@ from trusted_router.storage_gcp_leased_key_usage import (
 
 
 @pytest.fixture(autouse=True)
-def _allow_cold_thread_scheduling(monkeypatch: pytest.MonkeyPatch) -> None:
+def _allow_cold_thread_scheduling(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     # Ordinary tests wait for their tiny read rather than racing the production
     # 100 ms cold fallback. Wait-specific tests supply controlled Events.
     from trusted_router import storage_gcp_leased_key_usage as cache_module
     monkeypatch.setattr(cache_module, 'WAIT_SECONDS', 120.0)  # a hang guard
+    # So no caller tells of a reader that waits by itself (a back-off), which
+    # holds one of the eight slots meanwhile. None may.
+    run_read, waited = cache_module._run_read, []
+    def metered(*args: Any) -> None:
+        began = metered_waits.mark()
+        try:
+            run_read(*args)
+        finally:
+            waited.append(metered_waits.spent_since(began))
+    monkeypatch.setattr(cache_module, '_run_read', metered)
+    yield
+    for reader in threading.enumerate():
+        if reader.name == 'leased-key-usage':
+            reader.join(GUARD)
+    assert not any(waited), f'readers waited by themselves: {waited} s'
 
 
 def _expected(aid: str, n: int) -> int:
