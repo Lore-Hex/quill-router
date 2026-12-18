@@ -160,7 +160,21 @@ trap 'rm -rf "${work}"' EXIT
 # term.
 line_filter='(textPayload:"INFO trusted_router.routes.internal.gateway billing.lease_headroom_unavailable " OR textPayload:"INFO trusted_router.routes.internal.gateway billing.credit_rebalance_busy " OR textPayload:"INFO trusted_router.routes.internal.gateway billing.strict_budget_busy " OR textPayload:"INFO trusted_router.routes.internal.gateway billing.credit_headroom_raced " OR textPayload:"INFO trusted_router.routes.internal.gateway billing.heartbeat_owner_retry " OR textPayload:"INFO trusted_router.routes.settlements billing.settle_frontdoor_failed ")'
 
+echo '[]' >"${work}/requests.json"
+echo '[]' >"${work}/overlap.json"
+echo '[]' >"${work}/marks.json"
+
+# Add the read in $1.new.json to what earlier attempts read. A 503 seen once
+# counts for the rest of this call, even when a later read leaves it out. Mark
+# lines are not kept: a pass needs its marks in the read that passes.
+keep_seen() {
+  python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --keep-seen \
+    "${work}/$1.json" "${work}/$1.new.json" >"${work}/$1.seen.json" &&
+    mv "${work}/$1.seen.json" "${work}/$1.json"
+}
+
 attempt=0
+confirmations=0
 while :; do
   # Re-read requests together with lines on every attempt so a later retry's
   # mark line cannot excuse an earlier unmarked 503 from a stale snapshot.
@@ -169,9 +183,9 @@ ${lease_503_shape}" \
     --project="${PROJECT_ID}" \
     --limit="${LEASE_503_LIMIT}" \
     --order=desc \
-    --format='json(timestamp,trace,httpRequest.requestUrl,httpRequest.status,httpRequest.latency)' >"${work}/requests.json"
+    --format='json(insertId,timestamp,trace,httpRequest.requestUrl,httpRequest.status,httpRequest.latency)' >"${work}/requests.new.json"
 
-  if ! count="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --count "${work}/requests.json")"; then
+  if ! keep_seen requests || ! count="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --count "${work}/requests.json")"; then
     echo "billing-path 5xx gate could not read 503 request logs in ${REGION} revision ${REVISION} after ${SINCE}; failing closed"
     exit 1
   fi
@@ -204,7 +218,7 @@ ${line_filter}"
     --project="${PROJECT_ID}" \
     --limit="${LINE_LIMIT}" \
     --order=desc \
-    --format='json(timestamp,textPayload)' >"${work}/lines.json"
+    --format='json(insertId,timestamp,textPayload)' >"${work}/lines.json"
   if ! line_count="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --count "${work}/lines.json")"; then
     echo "billing-path 5xx gate could not read mark lines in ${REGION} revision ${REVISION} after ${SINCE}; failing closed"
     exit 1
@@ -213,10 +227,56 @@ ${line_filter}"
     echo "billing-path 5xx gate: ${line_count} mark lines in ${REGION} revision ${REVISION} after ${SINCE} reach the read limit; cannot pair them all"
     exit 1
   fi
+  # A request that started after the cutoff is not judged here, but a mark read
+  # for a request still running at the cutoff may be the later one's. Read those
+  # too, so such a mark is ambiguous and excuses neither.
+  if ! latest_end="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --line-cutoff "${work}/requests.json" "${CUTOFF}")"; then
+    echo "billing-path 5xx gate could not compute the overlap cutoff in ${REGION} revision ${REVISION} after ${SINCE}; failing closed"
+    exit 1
+  fi
+  if [ "${latest_end}" != "${CUTOFF}" ]; then
+    gcloud logging read "${revision_scope}
+timestamp>\"${CUTOFF}\"
+timestamp<=\"${latest_end}\"
+${lease_503_shape}" \
+      --project="${PROJECT_ID}" \
+      --limit="${LEASE_503_LIMIT}" \
+      --order=desc \
+      --format='json(insertId,timestamp,trace,httpRequest.requestUrl,httpRequest.status,httpRequest.latency)' >"${work}/overlap.new.json"
+    if ! keep_seen overlap || ! overlap_count="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --count "${work}/overlap.json")"; then
+      echo "billing-path 5xx gate could not read overlapping 503 request logs in ${REGION} revision ${REVISION} after ${SINCE}; failing closed"
+      exit 1
+    fi
+    if [ "${overlap_count}" -ge "${LEASE_503_LIMIT}" ]; then
+      echo "billing-path 5xx gate: ${overlap_count} overlapping 503s in ${REGION} revision ${REVISION} after ${SINCE} reach the read limit; cannot pair them all"
+      exit 1
+    fi
+  fi
   set +e
-  report="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" "${work}/requests.json" "${work}/lines.json")"
+  report="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" "${work}/requests.json" "${work}/lines.json" "${work}/overlap.json")"
   status=$?
   set -e
+  # On every evaluated read, so that a mark an unpaired read returned counts as
+  # seen by the next.
+  if [ "${status}" -le 1 ]; then
+    if ! waiting="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --unconfirmed "${work}/requests.json" "${work}/lines.json" "${work}/overlap.json" "${CUTOFF}" "${work}/marks.json")"; then
+      echo "billing-path 5xx gate could not check the marks written after the cutoff in ${REGION} revision ${REVISION} after ${SINCE}; failing closed"
+      exit 1
+    fi
+    if [ "${status}" -eq 0 ] && [ "${waiting}" != "0" ]; then
+      # A mark written after the cutoff may be a later request's whose own log
+      # has not arrived yet. Pass only once each excused request has a mark that
+      # an earlier read returned too.
+      if [ "${confirmations}" -gt "${LINE_RETRIES}" ]; then
+        echo "${report}"
+        echo "billing-path 5xx gate: the marks written after the cutoff kept changing in ${REGION} revision ${REVISION} after ${SINCE}; failing closed"
+        exit 1
+      fi
+      confirmations=$((confirmations + 1))
+      sleep "${LINE_RETRY_SECONDS}"
+      continue
+    fi
+  fi
   if [ "${status}" -eq 0 ]; then
     echo "${report}"
     echo "billing-path 5xx gate passed for ${REGION} revision ${REVISION} (authorize 503s all lease headroom, rebalance busy, strict budget busy or headroom raced; heartbeat 503s all owner retry; settle 503s all frontdoor failed)"
