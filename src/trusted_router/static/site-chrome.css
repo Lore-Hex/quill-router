@@ -241,7 +241,8 @@ html {
   margin-left: auto;
 }
 
-.trnav nav a {
+.trnav nav a,
+.trnav nav .nav-signin {
   display: inline-flex;
   align-items: center;
   gap: 7px;
@@ -251,7 +252,8 @@ html {
   text-decoration: none;
 }
 
-.trnav nav a:hover {
+.trnav nav a:hover,
+.trnav nav .nav-signin:hover {
   color: var(--tr-color-text-primary);
 }
 
@@ -262,27 +264,29 @@ html {
 
 /* Outlined "Sign in" beside "Sign up": same size, shown only where the full
    link row fits (1100px and up). Below that "Sign in" is the first menu item
-   (.nav-signin) wherever the menu button shows. The negative margin closes
-   the header gap to 10px so the two read as a pair. The .button in the
-   selectors outranks the shared .button.button-secondary rules below. */
+   (.nav-signin, a button that opens the same dialog) wherever the menu button
+   shows. The negative margin closes the header gap to 10px so the two read as
+   a pair. Its colours come from the shared secondary button rules. The
+   .button in the selectors outranks the shared display rule below. */
 .trnav .button.signin-alt {
   flex: none;
   margin-right: -18px;
-  border-color: var(--tr-color-text-primary);
-  background: transparent;
-  color: var(--tr-color-text-primary);
 }
 
-.trnav .button.signin-alt:hover {
-  border-color: var(--tr-color-text-primary);
-  background: var(--tr-color-surface-hover);
+.trnav nav .nav-signin {
+  display: none;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  cursor: pointer;
 }
 
-.trnav nav .nav-signin { display: none; }
-
+/* One shared minimum in em, a little above either label's own width, keeps
+   the pair equal whatever font or text size renders. */
 @media (min-width: 1100px) {
   .trnav .button.signin-alt,
-  .trnav .button.signin { min-width: 106px; }
+  .trnav .button.signin { min-width: 6.75em; }
 }
 
 @media (max-width: 1200px) {
@@ -292,6 +296,10 @@ html {
 @media (max-width: 1099px) {
   .trnav .button.signin-alt { display: none; }
 }
+
+/* Signed-in visitors: the page shell sets html.signed-in before first paint,
+   so neither "Sign in" control flashes before dashboard.js removes it. */
+html.signed-in .trnav [data-header-signin] { display: none; }
 
 .trnav .menu {
   display: none;
@@ -402,7 +410,8 @@ html {
 
   .trnav nav.open { display: flex; }
 
-  .trnav nav a {
+  .trnav nav a,
+  .trnav nav .nav-signin {
     flex-shrink: 0;
     min-height: 44px;
     padding: 16px 0;
@@ -423,6 +432,8 @@ html {
   html.js-off .trnav .tbar { flex-wrap: wrap; height: auto; padding-bottom: 10px; row-gap: 6px; }
   html.js-off .trnav nav { display: flex; position: static; flex-direction: row; flex-wrap: wrap; flex-basis: 100%; gap: 4px 18px; padding: 0; border: 0; background: transparent; }
   html.js-off .trnav nav a { min-height: 40px; padding: 8px 0; }
+  /* The dialog needs script, so the menu item is left out without it. */
+  html.js-off .trnav nav .nav-signin { display: none; }
   html.js-off .trnav .menu { display: none; }
 }
 

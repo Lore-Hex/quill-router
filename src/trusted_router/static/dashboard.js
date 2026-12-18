@@ -161,6 +161,9 @@ function isCopyControl(element) {
     return /^copy\b/i.test((element.getAttribute("aria-label") || element.textContent || "").trim());
 }
 function clickDetails(element) {
+    // The header's own "Sign in" controls report apart from the sign-up openers.
+    if (element.closest("[data-header-signin]"))
+        return { kind: "sign_in_returning" };
     if (element.closest('[data-action="open-signin"]'))
         return { kind: "sign_in" };
     if (isCopyControl(element))
@@ -549,6 +552,10 @@ function init() {
             event.preventDefault();
             setSigninMode(signinModeFrom(opener.dataset.signinMode));
             trackFunnelEvent("sign_in_opened");
+            // The menu closes on this click and hides its "Sign in" item, so focus
+            // moves to the menu button first: the dialog returns focus there on close.
+            if (opener.closest("#homepage-nav"))
+                document.querySelector(".trnav .menu")?.focus();
             openSigninModal();
             return;
         }

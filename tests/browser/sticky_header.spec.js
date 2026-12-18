@@ -147,9 +147,9 @@ for (const width of [1440, 1280, 1100]) {
       await expect(signIn).toHaveText("Sign in");
       await expect(signUp).toHaveText("Sign up");
       const [inBox, upBox] = [await signIn.boundingBox(), await signUp.boundingBox()];
-      expect(inBox.width).toBe(upBox.width);
-      expect(inBox.height).toBe(upBox.height);
-      expect(upBox.x - inBox.x - inBox.width).toBe(10);
+      expect(Math.abs(inBox.width - upBox.width)).toBeLessThan(1);
+      expect(Math.abs(inBox.height - upBox.height)).toBeLessThan(1);
+      expect(Math.abs(upBox.x - inBox.x - inBox.width - 10)).toBeLessThan(1);
       expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBe(0);
     }
     await page.locator(".trnav .signin-alt").click();
@@ -178,11 +178,20 @@ for (const width of [880, 390]) {
     await first.click();
     await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
     await expect(page.locator("#homepage-nav")).toBeHidden();
+    // Closing the dialog returns focus to the menu button, since the item is hidden again.
+    await page.keyboard.press("Escape");
+    await expect(page.locator(".trnav .menu")).toBeFocused();
   });
 }
 
 test("signed-in visitors get one Console link and no Sign in controls", async ({ context, page, baseURL }) => {
   await context.addCookies([{ name: "tr_signed_in", value: "1", url: baseURL }]);
+  // Hidden by the stylesheet before any script runs, so the buttons never flash.
+  await page.route("**/static/dashboard.js*", route => route.abort());
+  await page.goto("/pricing");
+  await expect(page.locator("html")).toHaveClass(/signed-in/);
+  await expect(page.locator(".trnav .signin-alt")).toBeHidden();
+  await page.unroute("**/static/dashboard.js*");
   await page.goto("/");
   await expect(page.locator(".trnav [data-header-signin]")).toHaveCount(0);
   await expect(page.locator(".trnav .signin")).toHaveText("Console");

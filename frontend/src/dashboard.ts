@@ -172,7 +172,7 @@ function trackFunnelEvent(event: MarketingFunnelEvent): void {
 // link the destination path (same site) or host (elsewhere). Never link text,
 // queries, fragments or anything typed. The Axiom export maps paths to page names.
 type ClickSection = "site_menu" | "header" | "body" | "footer";
-type ClickKind = "sign_in" | "link" | "outside_link" | "same_page" | "copy" | "expand" | "button";
+type ClickKind = "sign_in" | "sign_in_returning" | "link" | "outside_link" | "same_page" | "copy" | "expand" | "button";
 interface ClickDetails {
   section: ClickSection;
   kind: ClickKind;
@@ -203,6 +203,8 @@ function isCopyControl(element: HTMLElement): boolean {
 }
 
 function clickDetails(element: HTMLElement): Omit<ClickDetails, "section"> {
+  // The header's own "Sign in" controls report apart from the sign-up openers.
+  if (element.closest("[data-header-signin]")) return { kind: "sign_in_returning" };
   if (element.closest('[data-action="open-signin"]')) return { kind: "sign_in" };
   if (isCopyControl(element)) return { kind: "copy" };
   if (element.tagName === "SUMMARY") return { kind: "expand" };
@@ -597,6 +599,9 @@ function init(): void {
       event.preventDefault();
       setSigninMode(signinModeFrom(opener.dataset.signinMode));
       trackFunnelEvent("sign_in_opened");
+      // The menu closes on this click and hides its "Sign in" item, so focus
+      // moves to the menu button first: the dialog returns focus there on close.
+      if (opener.closest("#homepage-nav")) document.querySelector<HTMLElement>(".trnav .menu")?.focus();
       openSigninModal();
       return;
     }
