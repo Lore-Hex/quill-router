@@ -189,6 +189,10 @@ func sealedUntil(t *testing.T, owner, lease, auth string, eol time.Time) string 
 // peer cannot reach the owner either does the terminal go to the drain log
 // and the heartbeat get Retry (§4.3).
 func TestARequestWhoseOwnerIsNotReachedGoesThroughAPeer(t *testing.T) {
+	bubble.Test(t, testARequestWhoseOwnerIsNotReachedGoesThroughAPeer)
+}
+
+func testARequestWhoseOwnerIsNotReachedGoesThroughAPeer(t *testing.T) {
 	ctx := context.Background()
 	f := newPeers(t)
 	f.owners.unreachable["node-b"] = true
@@ -518,6 +522,10 @@ func TestAnAnswerBudgetLeavesRoomForItsSteps(t *testing.T) {
 // Retry and the terminal goes to the drain log, each within OwnerWait, not
 // OwnerWait and a peer's wait more.
 func TestARequestThisNodeOwnsGoesThroughNoPeer(t *testing.T) {
+	bubble.Test(t, testARequestThisNodeOwnsGoesThroughNoPeer)
+}
+
+func testARequestThisNodeOwnsGoesThroughNoPeer(t *testing.T) {
 	ctx := context.Background()
 	f := newPeers(t)
 	f.owners.unreachable["node-a"] = true
@@ -543,6 +551,10 @@ func TestARequestThisNodeOwnsGoesThroughNoPeer(t *testing.T) {
 // door: its row says so, and it takes no new request. It serves again once
 // it reaches each of them that is still a member.
 func TestAFrontDoorCutOffFromTwoOwnersWithdraws(t *testing.T) {
+	bubble.Test(t, testAFrontDoorCutOffFromTwoOwnersWithdraws)
+}
+
+func testAFrontDoorCutOffFromTwoOwnersWithdraws(t *testing.T) {
 	ctx := context.Background()
 	f := newPeers(t)
 	f.peers.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Refund}
@@ -599,6 +611,10 @@ func TestAFrontDoorCutOffFromTwoOwnersWithdraws(t *testing.T) {
 // once; one lease a RevokeEvery; one reached meanwhile starts over; and a
 // withdrawn front door revokes none.
 func TestALeaseWhoseOwnerNoOneReachesIsRevoked(t *testing.T) {
+	bubble.Test(t, testALeaseWhoseOwnerNoOneReachesIsRevoked)
+}
+
+func testALeaseWhoseOwnerNoOneReachesIsRevoked(t *testing.T) {
 	ctx := context.Background()
 	f := newPeers(t)
 	f.owners.unreachable["node-b"], f.peers.unreachable["node-b"] = true, true
@@ -722,6 +738,10 @@ func TestPeersInTheProcess(t *testing.T) {
 // TestAPeersAnswerStartsALeaseOver: a lease whose owner a peer reached is
 // not failing: its time to revocation starts again at its next failure.
 func TestAPeersAnswerStartsALeaseOver(t *testing.T) {
+	bubble.Test(t, testAPeersAnswerStartsALeaseOver)
+}
+
+func testAPeersAnswerStartsALeaseOver(t *testing.T) {
 	ctx := context.Background()
 	f := newPeers(t)
 	f.owners.unreachable["node-b"], f.peers.unreachable["node-b"] = true, true
@@ -770,6 +790,10 @@ func (f *peersFixture) withdrawn(t *testing.T) {
 // state wanted when Run writes, and a state wanted while a write is under
 // way is written after it, so the row ends at the latest.
 func TestTheRowGetsTheStatesInTheOrderWanted(t *testing.T) {
+	bubble.Test(t, testTheRowGetsTheStatesInTheOrderWanted)
+}
+
+func testTheRowGetsTheStatesInTheOrderWanted(t *testing.T) {
 	endsWithinAMinute(t)
 	ctx := context.Background()
 	f := newPeers(t)
@@ -1026,6 +1050,10 @@ func TestRunEndsWithItsWrites(t *testing.T) {
 // before; and the leases due go a RevokeEvery apart, however late the
 // writer runs.
 func TestARevocationIsDecidedWhenItIsMade(t *testing.T) {
+	bubble.Test(t, testARevocationIsDecidedWhenItIsMade)
+}
+
+func testARevocationIsDecidedWhenItIsMade(t *testing.T) {
 	ctx := context.Background()
 	f := newPeers(t)
 	f.owners.unreachable["node-b"], f.peers.unreachable["node-b"] = true, true
@@ -1098,6 +1126,10 @@ func TestARevocationIsDecidedWhenItIsMade(t *testing.T) {
 // lock, the time and its number agree, and the lease's next failure starts
 // over.
 func TestTimesAreReadInTheOrderSeen(t *testing.T) {
+	bubble.Test(t, testTimesAreReadInTheOrderSeen)
+}
+
+func testTimesAreReadInTheOrderSeen(t *testing.T) {
 	endsWithinAMinute(t)
 	ctx := context.Background()
 	f := newPeers(t)
@@ -1167,6 +1199,10 @@ release:
 // TestRevocationsAreSpacedFromTheirEnd: a revocation that takes a while
 // holds the next a RevokeEvery from when it ended.
 func TestRevocationsAreSpacedFromTheirEnd(t *testing.T) {
+	bubble.Test(t, testRevocationsAreSpacedFromTheirEnd)
+}
+
+func testRevocationsAreSpacedFromTheirEnd(t *testing.T) {
 	ctx := context.Background()
 	f := newPeers(t)
 	f.owners.unreachable["node-b"], f.peers.unreachable["node-b"] = true, true
@@ -1209,6 +1245,10 @@ func TestRevocationsAreSpacedFromTheirEnd(t *testing.T) {
 // during its probe keeps the front door withdrawn, though the peer could
 // not reach it either.
 func TestAProbeKeepsAnOwnerThatFailedHereAgain(t *testing.T) {
+	bubble.Test(t, testAProbeKeepsAnOwnerThatFailedHereAgain)
+}
+
+func testAProbeKeepsAnOwnerThatFailedHereAgain(t *testing.T) {
 	ctx := context.Background()
 	f := newPeers(t)
 	f.withdrawn(t)
@@ -1275,6 +1315,10 @@ func TestAProbeKeepsAnOwnerThatFailedHereAgain(t *testing.T) {
 // for two owners within the window of one another withdraws it, however
 // far apart the failures here were.
 func TestTheWindowIsBetweenThePeersAnswers(t *testing.T) {
+	bubble.Test(t, testTheWindowIsBetweenThePeersAnswers)
+}
+
+func testTheWindowIsBetweenThePeersAnswers(t *testing.T) {
 	ctx := context.Background()
 	for name, c := range map[string]struct {
 		slowFirst, slowSecond time.Duration
@@ -1309,6 +1353,10 @@ func TestTheWindowIsBetweenThePeersAnswers(t *testing.T) {
 // does not reach is a failure here, as a probe reads it; one whose request
 // ended is not.
 func TestAnAuthorizeThatFailsHereCounts(t *testing.T) {
+	bubble.Test(t, testAnAuthorizeThatFailsHereCounts)
+}
+
+func testAnAuthorizeThatFailsHereCounts(t *testing.T) {
 	ctx := context.Background()
 	f := newPeers(t)
 	owner, _ := f.view.Owner(ring.ShardKey("ws-1", 0))
@@ -1337,6 +1385,10 @@ func TestAnAuthorizeThatFailsHereCounts(t *testing.T) {
 // while marks its lease from its end, since a renewal may land while it is
 // under way, and the lease's holds may live HoldLife from then.
 func TestARevokedMarkLastsFromTheRevocationsEnd(t *testing.T) {
+	bubble.Test(t, testARevokedMarkLastsFromTheRevocationsEnd)
+}
+
+func testARevokedMarkLastsFromTheRevocationsEnd(t *testing.T) {
 	ctx := context.Background()
 	f := newPeers(t)
 	f.owners.unreachable["node-b"], f.peers.unreachable["node-b"] = true, true
@@ -1370,6 +1422,10 @@ func TestARevokedMarkLastsFromTheRevocationsEnd(t *testing.T) {
 // as its envelope states, makes its lease no closer to revocation; and the
 // marks of leases revoked go once their holds have all ended.
 func TestAnEndedHoldIsNoEvidence(t *testing.T) {
+	bubble.Test(t, testAnEndedHoldIsNoEvidence)
+}
+
+func testAnEndedHoldIsNoEvidence(t *testing.T) {
 	ctx := context.Background()
 	f := newPeers(t)
 	f.owners.unreachable["node-b"], f.peers.unreachable["node-b"] = true, true
@@ -1411,6 +1467,10 @@ func TestAnEndedHoldIsNoEvidence(t *testing.T) {
 // TestALeaseIsRevokedOnce: a revoked lease whose calls go on failing past
 // the hour the front door keeps what it saw is not revoked again.
 func TestALeaseIsRevokedOnce(t *testing.T) {
+	bubble.Test(t, testALeaseIsRevokedOnce)
+}
+
+func testALeaseIsRevokedOnce(t *testing.T) {
 	ctx := context.Background()
 	f := newPeers(t)
 	f.owners.unreachable["node-b"], f.peers.unreachable["node-b"] = true, true
@@ -1461,6 +1521,10 @@ func TestALeaseIsRevokedOnce(t *testing.T) {
 // authorize, or a probe has its leases start over, as one that answers a
 // heartbeat or a terminal does.
 func TestEveryAnswerIsAReach(t *testing.T) {
+	bubble.Test(t, testEveryAnswerIsAReach)
+}
+
+func testEveryAnswerIsAReach(t *testing.T) {
 	ctx := context.Background()
 	for name, reach := range map[string]func(f *peersFixture, owner string){
 		"a relay": func(f *peersFixture, owner string) {
@@ -1523,6 +1587,10 @@ func TestEveryAnswerIsAReach(t *testing.T) {
 // the row says withdrawn; nor if its owner answers meanwhile, for another
 // lease.
 func TestARevocationIsCheckedJustBeforeItIsMade(t *testing.T) {
+	bubble.Test(t, testARevocationIsCheckedJustBeforeItIsMade)
+}
+
+func testARevocationIsCheckedJustBeforeItIsMade(t *testing.T) {
 	ctx := context.Background()
 	f := newPeers(t)
 	f.owners.unreachable["node-d"], f.peers.unreachable["node-d"] = true, true
@@ -1561,6 +1629,10 @@ func TestARevocationIsCheckedJustBeforeItIsMade(t *testing.T) {
 // one lease is reached for all: another lease's time to revocation starts
 // again at its next failure.
 func TestReachingAnOwnerStartsEachOfItsLeasesOver(t *testing.T) {
+	bubble.Test(t, testReachingAnOwnerStartsEachOfItsLeasesOver)
+}
+
+func testReachingAnOwnerStartsEachOfItsLeasesOver(t *testing.T) {
 	ctx := context.Background()
 	f := newPeers(t)
 	f.owners.unreachable["node-b"], f.peers.unreachable["node-b"] = true, true
@@ -1594,6 +1666,10 @@ func TestReachingAnOwnerStartsEachOfItsLeasesOver(t *testing.T) {
 // until a later probe reaches it; an owner no longer a member is forgotten,
 // though another does not answer.
 func TestAProbeKeepsWhatItDidNotTry(t *testing.T) {
+	bubble.Test(t, testAProbeKeepsWhatItDidNotTry)
+}
+
+func testAProbeKeepsWhatItDidNotTry(t *testing.T) {
 	ctx := context.Background()
 	f := newPeers(t)
 	f.peers.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Refund}
@@ -1679,6 +1755,10 @@ func TestAProbeKeepsWhatItDidNotTry(t *testing.T) {
 // revoking, though its owners are two within the window and a lease's
 // calls span the time to revoke it.
 func TestAnEndedRequestIsNoEvidence(t *testing.T) {
+	bubble.Test(t, testAnEndedRequestIsNoEvidence)
+}
+
+func testAnEndedRequestIsNoEvidence(t *testing.T) {
 	ctx := context.Background()
 	f := newPeers(t)
 	f.owners.unreachable["node-b"], f.owners.unreachable["node-c"] = true, true
@@ -1708,6 +1788,10 @@ func TestAnEndedRequestIsNoEvidence(t *testing.T) {
 // at the peer too are their own failure, not this front door's: it stays
 // serving.
 func TestAFrontDoorWhoseOwnersNoOneReachesServes(t *testing.T) {
+	bubble.Test(t, testAFrontDoorWhoseOwnersNoOneReachesServes)
+}
+
+func testAFrontDoorWhoseOwnersNoOneReachesServes(t *testing.T) {
 	ctx := context.Background()
 	f := newPeers(t)
 	for _, o := range []string{"node-b", "node-c"} {
