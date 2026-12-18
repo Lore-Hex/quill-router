@@ -1420,7 +1420,7 @@ jobs:
               parent_ci=$(main_ci_state "${main_sha}") || parent_ci=unreadable
               if [ "${parent_ci}" = pending ] && [ "${accept_try}" -lt "${MAX_ACCEPT_TRIES}" ]; then
                 echo "  waiting for main ${main_sha} CI (try ${accept_try}/${MAX_ACCEPT_TRIES})"
-                sleep 30
+                sleep 15
                 continue
               fi
               if [ "${parent_ci}" != green ]; then
