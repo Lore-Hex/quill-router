@@ -28,6 +28,7 @@ from typing import Any
 
 from trusted_router.config import Settings
 from trusted_router.refill_claim import recent_block, refill_now
+from trusted_router.safe_logging import safe_log
 from trusted_router.services.paused_topup import abuse_paused
 from trusted_router.services.stripe_fees import stripe_processing_fee
 from trusted_router.storage import STORE
@@ -252,4 +253,7 @@ def maybe_charge_after_settle(
         )
 
     STORE.record_auto_refill_outcome(workspace_id, status="pending", attempt_key=key)
+    safe_log(
+        log, logging.INFO, "auto_refill.charged workspace=%s payment_intent=%s", workspace_id, intent.id
+    )
     return AutoRefillOutcome(fired=True, reason="charged", payment_intent_id=intent.id)

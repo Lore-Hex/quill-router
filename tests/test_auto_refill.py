@@ -153,8 +153,9 @@ def test_auto_refill_skips_without_payment_method(stripe_settings: Settings) -> 
 
 
 def test_auto_refill_fires_below_threshold(
-    configured_workspace: str, stripe_settings: Settings
+    configured_workspace: str, stripe_settings: Settings, caplog: pytest.LogCaptureFixture
 ) -> None:
+    caplog.set_level("INFO", logger="trusted_router.services.auto_refill")
     # Drain credits to $1 (below $5 threshold).
     reservation = STORE.reserve(configured_workspace, "fake-key-hash", 9_000_000)
     STORE.settle(reservation.id, 9_000_000)
@@ -165,6 +166,10 @@ def test_auto_refill_fires_below_threshold(
     assert outcome.fired is True
     assert outcome.reason == "charged"
     assert outcome.payment_intent_id == "pi_test_abc"
+    assert (
+        f"auto_refill.charged workspace={configured_workspace} payment_intent=pi_test_abc"
+        in caplog.messages
+    )
     create.assert_called_once()
     kwargs = create.call_args.kwargs
     # The user receives $20.00 in credits. The card charge separately

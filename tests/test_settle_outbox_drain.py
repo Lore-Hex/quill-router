@@ -1388,8 +1388,8 @@ def test_refill_check_waiting_on_its_retry_is_not_stale(
     fake_store: tuple[Any, Any],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A check whose claim lost to another check's charge (account_changed)
-    # waits RETRY_AFTER_SECONDS by design. Six minutes after it was queued it
+    # A check that met another check's charge in flight (pending) waits
+    # RETRY_AFTER_SECONDS by design. Six minutes after it was queued it
     # is older than five minutes but not yet due, and the drain is not behind.
     result, alerts = _drain_refill_row_with(
         fake_store,
@@ -1487,7 +1487,7 @@ def _drain_settled_refill_check_with_outcome(
     return outbox, alerts, db.settle_outbox[(auth.id, "settle")]
 
 
-def test_lost_refill_claim_waits_its_retry_without_an_alert(
+def test_lost_refill_claim_looks_again_soon_without_an_alert(
     fake_store: tuple[Any, Any],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1503,7 +1503,10 @@ def test_lost_refill_claim_waits_its_retry_without_an_alert(
         dt.datetime.fromisoformat(str(queued["auto_refill_next_attempt_at"]).replace("Z", "+00:00"))
         - dt.datetime.now(dt.UTC)
     ).total_seconds()
-    assert retry_in > auto_refill_drain_mod.RETRY_AFTER_SECONDS - 10
+    # Nothing was charged, and an owner's edit loses the claim just as another
+    # check's charge does: a customer below the threshold must not wait five
+    # minutes for that.
+    assert 50 < retry_in <= auto_refill_drain_mod.ACCOUNT_CHANGED_RETRY_AFTER_SECONDS
     # Six minutes after it was queued the check is older than the stale
     # threshold but not due, and a pass raises nothing.
     queued["auto_refill_enqueued_at"] = _iso_seconds_from_now(-6 * 60)
@@ -1515,6 +1518,114 @@ def test_lost_refill_claim_waits_its_retry_without_an_alert(
     assert second["overdue_seconds"] == 0
     assert alerts == []
     _ = outbox
+
+
+@pytest.mark.parametrize("reason", ["pending", "rate_limited", "stripe_error:APIConnectionError"])
+def test_other_retryable_refill_outcomes_keep_the_long_wait(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    reason: str,
+) -> None:
+    # A charge may be in flight or have just failed: only a lost claim, where
+    # nothing was sent to Stripe, looks again sooner.
+    _outbox_, _alerts, queued = _drain_settled_refill_check_with_outcome(
+        fake_store, monkeypatch, AutoRefillOutcome(False, reason, retryable=True),
+    )
+
+    retry_in = (
+        dt.datetime.fromisoformat(str(queued["auto_refill_next_attempt_at"]).replace("Z", "+00:00"))
+        - dt.datetime.now(dt.UTC)
+    ).total_seconds()
+    assert retry_in > auto_refill_drain_mod.RETRY_AFTER_SECONDS - 10
+
+
+def test_refill_drain_pass_logs_what_it_did(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("INFO", logger=auto_refill_drain_mod.logger.name)
+    _drain_settled_refill_check_with_outcome(
+        fake_store, monkeypatch, AutoRefillOutcome(False, "account_changed", retryable=True),
+    )
+    # A pass that takes nothing stays quiet.
+    auto_refill_drain_mod.drain_auto_refill_outbox(
+        Settings(environment="test", service_surface="control"), limit=10,
+    )
+
+    lines = [r.getMessage() for r in caplog.records if "auto_refill.outbox_pass" in r.getMessage()]
+    assert len(lines) == 1
+    assert lines[0].startswith(
+        "auto_refill.outbox_pass claimed=1 outcomes=account_changed:1 depth=1 "
+    )
+
+
+def _late_refill_queue(
+    fake_store: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Any, list[str], list[str]]:
+    """A queue both overdue and held whose row no pass can take (leased
+    elsewhere); returns a pass, what reached Sentry, and the hour in force."""
+    import sentry_sdk
+
+    store, db = fake_store
+    auth = _bare_authorization("gwa-refill-fleet")
+    row = _row(auth)
+    row.auto_refill_workspace_id = auth.workspace_id
+    _outbox(store).enqueue(row)
+    queued = db.settle_outbox[(auth.id, "settle")]
+    queued["auto_refill_enqueued_at"] = _iso_seconds_from_now(-40 * 60)
+    queued["auto_refill_next_attempt_at"] = _iso_seconds_from_now(-10 * 60)
+    queued["auto_refill_lease_owner"] = "another-instance"
+    queued["auto_refill_leased_until"] = _iso_seconds_from_now(3600)
+    sent: list[str] = []
+    hour = ["2026-12-15T20"]
+    monkeypatch.setattr(
+        sentry_sdk, "capture_message", lambda message, **_kwargs: sent.append(message)
+    )
+    monkeypatch.setattr(auto_refill_drain_mod, "_alert_hour", lambda: hour[0])
+
+    def one_pass() -> None:
+        result = auto_refill_drain_mod.drain_auto_refill_outbox(
+            Settings(environment="test", service_surface="control"), limit=10,
+        )
+        assert result["claimed"] == 0
+
+    return one_pass, sent, hour
+
+
+def test_a_late_refill_queue_alerts_once_per_hour_across_the_fleet(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 2026-12-15: every control instance saw the same late row, and one
+    # condition became 59 events in 62 seconds.
+    one_pass, sent, hour = _late_refill_queue(fake_store, monkeypatch)
+
+    for _instance in range(20):
+        one_pass()
+    first_hour = [m.split("=")[0].rsplit(" ", 1)[0] for m in sent]
+    assert first_hour == ["ALERT auto-refill outbox stale", "ALERT auto-refill outbox held"]
+
+    # Still late an hour later: it says so again.
+    hour[0] = "2026-12-15T21"
+    one_pass()
+    assert len(sent) == 4
+
+
+def test_a_late_refill_queue_alerts_when_the_claim_cannot_be_recorded(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, _db = fake_store
+    one_pass, sent, _hour = _late_refill_queue(fake_store, monkeypatch)
+
+    def unavailable(*_args: Any) -> bool:
+        raise RuntimeError("store unavailable")
+
+    monkeypatch.setattr(type(store), "record_webhook_event_once", unavailable)
+    one_pass()
+
+    assert len(sent) == 2
 
 
 def test_reconcile_required_keeps_the_check_without_a_second_alert(
