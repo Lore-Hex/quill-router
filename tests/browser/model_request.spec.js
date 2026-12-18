@@ -84,7 +84,8 @@ test("model request validates fields, includes optional notes, and retains detai
   for (const code of [503, 429, 0]) {
     status = code;
     await submit.click();
-    await expect(page.locator('[data-role="status"]')).toContainText("help@trustedrouter.com");
+    await expect(page.locator('[data-role="status"]')).toContainText(/try again/i);
+    expect(await page.content()).not.toMatch(/help@/i);
     await expect(submit).toBeEnabled();
     await expect(page.getByLabel("Model name or API ID")).toHaveValue("ExampleLab/NewModel");
     await expect(page.getByLabel("Email", { exact: true })).toHaveValue("ada@example.com");

@@ -1018,7 +1018,8 @@ def test_company_verification_pages_are_substantive_and_machine_readable(
 
     contact = pages["contact"]
     assert "Contact TrustedRouter | Support, Security &amp; Business" in contact.text
-    assert "help@trustedrouter.com" in contact.text
+    assert "help@" not in contact.text.lower()
+    assert 'href="/support#support-inquiry"' in contact.text
     assert "security@trustedrouter.com" in contact.text
     assert "+1-305-239-7350" in contact.text
     assert "1111 Brickell Ave" in contact.text
@@ -1092,7 +1093,9 @@ def test_public_privacy_terms_and_support_pages_are_distinct(client: TestClient)
     support = client.get("/support")
     assert support.status_code == 200
     assert "TrustedRouter support" in support.text
-    assert "help@trustedrouter.com" in support.text
+    assert "help@" not in support.text.lower()
+    assert "Have GPUs? Are you looking to become a provider?" in support.text
+    assert 'href="/providers/marketplace">Visit the provider marketplace</a>' in support.text
     assert 'id="support-inquiry"' in support.text
     assert 'fetch(signedIn ? "/console/support/inquiry" : "/support/inquiry"' in support.text
     assert '<option value="feature">Feature request</option>' in support.text

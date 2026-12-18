@@ -92,9 +92,9 @@
         "top_logprobs",
         "top_p"
       ],
-      "input_token_price_per_m": 769500,
-      "output_token_price_per_m": 3500000,
-      "cached_input_token_price_per_m": 160000
+      "input_token_price_per_m": 712500,
+      "output_token_price_per_m": 3410000,
+      "cached_input_token_price_per_m": 150000
     },
     {
       "display_name": "Kimi K2.7 Code",
@@ -419,6 +419,6 @@
       "cached_input_token_price_per_m": 3000
     }
   ],
-  "generated_at": "2026-12-18T15:45:58Z",
+  "generated_at": "2026-12-18T16:58:58Z",
   "model_count": 9
 }
