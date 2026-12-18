@@ -1366,6 +1366,9 @@ def _run_audit(
             if not check_model_discovery:
                 info.append(f"{slug}: official fixed-cost video price gate (network skipped) ✓")
             continue
+        # The preview uses the same native price source and expiry checks.
+        if slug == "stealth":
+            slug = "onton"
         uses_stale_manifest_fallback = slug in _OPTIONAL_STALE_MANIFEST_PROVIDER_SLUGS
         if slug in scrapers and not uses_stale_manifest_fallback:
             info.append(f"{slug}: live scraper ✓")

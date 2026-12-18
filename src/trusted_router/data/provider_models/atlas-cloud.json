@@ -1154,9 +1154,8 @@
       "output_token_price_per_m": 280000,
       "cached_input_token_price_per_m": 28000,
       "pricing_source": "https://api.atlascloud.ai/v1/models",
-      "missing_since": "2026-12-17",
       "routable": false,
-      "routable_reason": "delisted-upstream"
+      "routable_reason": "awaiting-canary"
     },
     {
       "display_name": "DeepSeek V4 Pro",
@@ -3595,7 +3594,10 @@
         }
       ],
       "supported_sampling_parameters": [],
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-18",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "MiMo V2.5",
@@ -5751,11 +5753,9 @@
       "output_token_price_per_m": 20000000,
       "cached_input_token_price_per_m": 200000,
       "pricing_source": "https://api.atlascloud.ai/v1/models",
-      "unserved_prior_routable": true,
-      "routable": false,
-      "routable_reason": "provider-route-unserved",
-      "unserved_held_at": "2026-12-16T20:12:01Z",
-      "unserved_hold_count": 1
+      "routable": true,
+      "unserved_hold_count": 1,
+      "unserved_lifted_at": "2026-12-17T21:04:11Z"
     },
     {
       "display_name": "GPT 5.6 Sol Z",
@@ -7250,8 +7250,34 @@
           "cached_input_token_price_per_m": 800000
         }
       ]
+    },
+    {
+      "display_name": "Gemini Nano Banana 3",
+      "title": "google/gemini-nano-banana-3",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemini-nano-banana-3",
+      "upstream_id": "google/gemini-nano-banana-3",
+      "context_length": 131072,
+      "max_output_tokens": 131072,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 1500000,
+      "output_token_price_per_m": 7500000,
+      "cached_input_token_price_per_m": 150000
     }
   ],
-  "generated_at": "2026-12-17T14:47:15Z",
-  "model_count": 217
+  "generated_at": "2026-12-18T15:45:58Z",
+  "model_count": 218
 }

@@ -47,7 +47,7 @@
         <th scope="row">{{ row.label }}</th>
         {% for cell in (row.left, row.right) %}
         <td{% if cell.win %} class="is-win"{% endif %}>
-          {% if cell.badge %}<span class="compare-badge">{{ cell.badge }}</span>{% endif %}
+          {% if cell.badge %}<span class="compare-badge compare-badge-{{ cell.badge | lower }}">{{ cell.badge }}</span>{% endif %}
           {% if cell.value %}{% if cell.href %}<a class="compare-val" href="{{ cell.href }}" rel="nofollow noopener">{{ cell.value }}</a>{% else %}<span class="compare-val{% if cell.muted %} is-muted{% endif %}">{{ cell.value }}</span>{% endif %}{% endif %}
           {% if cell.sub %}<span class="compare-sub">{{ cell.sub }}</span>{% endif %}
         </td>

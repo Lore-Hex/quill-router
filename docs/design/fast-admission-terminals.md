@@ -118,7 +118,7 @@ Decisions 6, 7, 8, 10 and 12 keep what exists.
   before any heartbeat or terminal, has no winner and no record: it reads as
   released only from its closed lease's row, which becomes eligible for
   deletion seven days after the lease retires
-  (`fastpath/schema/fastpath.sql:261`), is gone typically within about 72
+  (`fastpath/schema/fastpath.sql:269`), is gone typically within about 72
   hours more, and reads as pending after.
 - **An envelope names no key**, so which rows a key sealed is known only by
   when they were admitted.
@@ -150,13 +150,14 @@ marked. A video job never is: its reads and its 409 read the row's settle at
 once, and the mark checks its pricing snapshot, since a token-billed video
 reserves no extra cost. Nor is speech, transcription, fetch, Polyphemus, or a
 request with a receipt fee, whose records carry fields the full record does
-not. The mark is a plain nullable column with a null-filtered index on
-`(mark, settled)`, so open marked rows are counted by a seek on a mark's
-value and `settled = false`, one seek for each value a mark may have, and no
-writer can forget to clear anything: the entry moves in whatever transaction
-sets `settled`. No column is derived from the mark. The authorization table
-has a row for every request the gateway authorizes, and a stored generated
-column would rewrite every one of them, which the repository keeps out of a
+not. The mark is a plain nullable column, `lease_mark`, with a null-filtered
+index, `tr_gateway_authorization_by_mark`, on `(lease_mark, settled)`, so open
+marked rows are counted by a seek on a mark's value and `settled = false`, one
+seek for each value a mark may have, and no writer can forget to clear
+anything: the entry moves in whatever transaction sets `settled`. No column is
+derived from the mark. The authorization table has a row for every request
+the gateway authorizes, and a stored generated column would rewrite every one
+of them, which the repository keeps out of a
 routine deploy (`scripts/deploy/migrate_entity_ttl.sh`,
 `tests/test_heavy_spanner_ddl_safety.py`); a new nullable column writes no
 row, and a null-filtered index over rows that all read NULL in it writes no
@@ -281,7 +282,7 @@ The other Go paths that act on a lease's retirement, or say a workspace or
 node is done, need no change:
 
 - No Go path deletes a lease's row. Its table's deletion policy makes it
-  eligible seven days after `retire_at` (`fastpath/schema/fastpath.sql:261`),
+  eligible seven days after `retire_at` (`fastpath/schema/fastpath.sql:269`),
   so it follows the retirement.
 - The stager refuses a record for a retired lease
   (`fastpath/internal/store/records.go:98`), and its sweep drops a retired or
@@ -591,8 +592,9 @@ The record has fixed, versioned fields and cannot name a table. Where a settle
 came from (the route and its wire, the drain, or the edge) is not in it: it
 travels beside the bytes, as an attribute of the record's message and on the
 terminal the owner or the drain log takes. The pack keeps the winning
-terminal's origin, and the auditor writes it on the authorization's row, with
-every origin the staged record had merged by then. An origin merged after the
+terminal's origin, and the auditor writes it on the authorization's row, in
+`settle_origins`: the winner's first, then every other origin the staged
+record had merged by then (its `origins`). An origin merged after the
 row is written is a retry's after the win: the stager counts it and the row
 does not keep it, since the gates need the winner's (§8). So the same
 settle's bytes are the same from every path, and every winning settle keeps
@@ -623,8 +625,8 @@ winner whose record is not staged ten minutes after its pack was committed, a
 time step 8 adds to the pack, which has none today; until then it waits, and
 the pack's other winners are written. The record topic, the stager's
 subscription and the archive's subscription keep messages 31 days, Pub/Sub's
-most, set in Terraform in step 6 (7 days today), and the archive keeps every
-record it has written. Two pages watch the two subscriptions that keep a
+most (`infra/fastpath.tf`), and the archive keeps every record it has
+written. Two pages watch the two subscriptions that keep a
 record until it is safe: when the oldest unacknowledged message on the
 stager's or the archive's subscription is older than one hour, and a louder
 one at seven days. Each names its runbook step. A confirmed settle's
@@ -695,8 +697,9 @@ transaction (step 4 for the reaper).
 - A row already settled is dropped from the batch, with its key usage, and is
   not an error: each row's count is checked apart.
 - A missing row, or one settled with another outcome or another cost, pages.
-  It moves, with its record, to a table of its own in the transaction that
-  finishes its batch, so neither blocks the other nor expires with the lease.
+  It moves, with its record, to a table of its own, `tr_lease_quarantine`, in
+  the transaction that finishes its batch, so neither blocks the other nor
+  expires with the lease.
 - The auditor marks its work done only after that transaction, so a crash
   repeats it harmlessly. A quarantine is skipped only when its transaction
   finds the winner already recorded, its row settled with that outcome and
@@ -773,9 +776,12 @@ key usage, and the settle's records at no cost, each written once.
   changes no outcome, and answers the refund. Today each of those paths returns
   at a settled row, and finalize refuses one.
 - **A settle first.** It finds the lease's zero reap (the answer's sequence
-  zero), and records the refund, with the mark, and the same records at no
-  cost, in one transaction. A reaper or refund after it finds the row
-  settled.
+  zero) and records the refund with the mark, and nothing else, in one
+  transaction. Then it goes on as a settle after the mark, above, and that
+  second transaction writes its records. A crash between the two leaves a
+  marked row that names no generation; the pending intent, or the gateway's
+  retry where there is none, finishes it as a settle after the mark. A reaper
+  or refund after the first transaction finds the row settled.
 
 Today a settle after a zero reap books the lease's cost, zero, as a settle
 (`src/trusted_router/services/fastpath_settle.py:168`), and finalize writes
@@ -795,8 +801,7 @@ each thing that transaction writes:
   beside the payload's copy. No refund or uncharged reap passes a generation
   (`src/trusted_router/routes/internal/gateway.py:4933`,
   `src/trusted_router/storage_gcp_authorize.py:1782`), so a zero reap's row
-  names none until a settle's records are written: a settle first sets it, and
-  a settle after the mark sets it under its guard.
+  names none until a settle's records are written, under that guard.
 - **The activity row** (`storage_gcp.py:5861`): kept, so the request shows in
   activity and its charts, as today, which a test pins
   (`tests/test_fastpath_streams_terminals.py:397`).
@@ -812,10 +817,10 @@ each thing that transaction writes:
   (`src/trusted_router/storage_models.py:1073`): kept. `record_finalization`
   puts the generation's id, model, provider, region, token counts and request
   id on the row, and the billing outcome route returns that id even for a
-  refund (`src/trusted_router/routes/activity.py:77`). A settle first writes
-  them with the refund; a settle after the mark, in its guarded update. The
-  row's outcome, cost and usage type stay the refund's; every writer of a zero
-  reap's refund records credits, as the reaper does
+  refund (`src/trusted_router/routes/activity.py:77`). A settle writes them in
+  its guarded update, whether it or another made the mark. The row's outcome,
+  cost and usage type stay the refund's; every writer of a zero reap's refund
+  records credits, as the reaper does
   (`src/trusted_router/storage_gcp_authorize.py:1877`).
 - **The pending intent's done-mark** (`storage_gcp.py:5874`): kept, in the same
   transaction, so a retried intent finds the row's `finalized_generation_id`
@@ -1415,9 +1420,9 @@ difference:
     again from the heartbeat after.
   No retry is assumed to succeed. Each stream with a heartbeat counted
   apart must end in the lease's books: by its terminal or by its reap at
-  the owner's last snapshot, within its hold's end of life and the
-  fifteen minutes after, past which a disposition is already called
-  overdue (`LEASED_REAP_OVERDUE`, `fastpath_settle.py`); or, for a hold
+  the owner's last snapshot, within its hold's end of life and fifteen
+  minutes after (the owner's grace and the auditor's ten-minute drain
+  allowance); or, for a hold
   its owner crashed before logging, as released from its closed lease
   alone (§4.4). The lease closes on a tick of the auditor's after its
   expiry, the longest hold's life, the grace and the skew wait, so that

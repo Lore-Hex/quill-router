@@ -15,6 +15,8 @@ keeps it, before or inside the block.
 """
 from __future__ import annotations
 
+import datetime as dt
+import functools
 import time
 import types
 from collections.abc import Iterator
@@ -23,7 +25,8 @@ from typing import Any
 
 import pytest
 
-from trusted_router.services import settle_outbox_worker
+from trusted_router import storage_gcp_settle_outbox
+from trusted_router.services import settle_outbox_drain, settle_outbox_worker
 
 
 def is_real_monotonic(clock: Any) -> bool:
@@ -68,3 +71,53 @@ def injected_pass_time(monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
         # Unpin at once, unless the test installed its own clock inside the block.
         if settle_outbox_worker.time is clock:
             settle_outbox_worker.time = time
+
+
+@contextmanager
+def injected_claim_time() -> Iterator[None]:
+    """One UTC instant for a claim and every check of its lease in a block.
+
+    The outbox stamps a claim's end with its own UTC clock, and the drain, the
+    worker, the resolve and the zero-reap records read that end against UTC
+    again. A pass that stalls past the lease (30 s in the tests) gives the row
+    up, by design; a test that asserts on one pass must not let the runner
+    decide it. A test that set the outbox's clock itself keeps it.
+    """
+    stamp = storage_gcp_settle_outbox._iso_now
+    if (stamp.__module__, stamp.__qualname__) != (storage_gcp_settle_outbox.__name__, "_iso_now"):
+        yield
+        return
+    instant = dt.datetime.now(dt.UTC).replace(microsecond=0)
+
+    class Pinned(dt.datetime):
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:  # type: ignore[override]
+            return instant.astimezone(tz)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            storage_gcp_settle_outbox, "_iso_now", lambda: instant.isoformat().replace("+00:00", "Z"),
+        )
+        for reader in (settle_outbox_drain, settle_outbox_worker):
+            if reader.dt is dt:
+                patch.setattr(reader, "dt", types.SimpleNamespace(
+                    UTC=dt.UTC, datetime=Pinned, timedelta=dt.timedelta, timezone=dt.timezone,
+                ))
+        yield
+
+
+def pin_every_drain(patch: pytest.MonkeyPatch) -> None:
+    """Run each drain tick, the route's too, at the instant it starts
+    (injected_claim_time). Not one instant for a whole test: a row stamped a
+    second later by another clock would not be due."""
+    from trusted_router.routes.internal import gateway
+
+    drain = settle_outbox_drain.drain_settle_outbox
+
+    @functools.wraps(drain)
+    def drain_at_one_instant(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        with injected_claim_time():
+            return drain(*args, **kwargs)
+
+    patch.setattr(settle_outbox_drain, "drain_settle_outbox", drain_at_one_instant)
+    patch.setattr(gateway, "drain_settle_outbox", drain_at_one_instant)

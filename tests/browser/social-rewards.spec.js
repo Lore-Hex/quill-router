@@ -197,6 +197,9 @@ test("platform actions have a single appropriate button", async ({ page }) => {
   await expect(page.getByRole("button", { name: "Follow on LinkedIn: Follow NY Token Exchange" })).toHaveText("Follow");
   await expect(page.getByRole("button", { name: "Subscribe on YouTube: New York Token Exchange" })).toHaveText("Subscribe");
   await expect(page.locator("[data-rewards-list]")).not.toContainText("I followed");
+  await expect(page.locator("#social-rewards-title")).toHaveText("Earn extra API credit");
+  await expect(page.locator("[data-rewards-list]")).toContainText("API credit");
+  await expect(page.getByRole("dialog")).not.toContainText("free tokens");
 });
 
 test("pending claim cannot repeat and a lost committed response reconciles", async ({ page }) => {

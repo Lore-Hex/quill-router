@@ -119,6 +119,7 @@ from trusted_router.storage_design_jobs import spanner_design_jobs
 from trusted_router.storage_errors import (
     CreditHeadroomRaced,
     CreditRebalanceBusy,
+    LeasedAuthorizationSettled,
     LeasedOutcomeUnknown,
     StoreConflict,
     StoreUnavailable,
@@ -130,6 +131,7 @@ from trusted_router.storage_errors import (
 from trusted_router.storage_gcp_analytics_outbox import SpannerAnalyticsOutbox
 from trusted_router.storage_gcp_attribution import SpannerAcquisitionAttribution
 from trusted_router.storage_gcp_auth_sessions import SpannerAuthSessions
+from trusted_router.storage_gcp_batch_dml import DmlStatement
 from trusted_router.storage_gcp_broadcast import SpannerBroadcastDestinations
 from trusted_router.storage_gcp_byok import SpannerByok
 from trusted_router.storage_gcp_channel_failover import (
@@ -5899,14 +5901,13 @@ class SpannerStore(OperationalAnalyticsReads):
         the same way: ACCEPTED if our row landed and is not settled,
         LeasedOutcomeUnknown (hold kept) otherwise; a failure before then is
         raised, and the caller gives the hold back. The
-        row expires as today's does, so a
-        leased authorization abandoned with no terminal gets today's
-        lifecycle (the reaper finalizes it released, holding nothing; the
-        lease's owner releases the hold uncharged once its end of life and
-        the owner's grace have passed with no terminal and no heartbeat
-        record), while a pending outbox
-        intent keeps the reaper off it; the leased finalize claims it with
-        the records.
+        row expires as today's does. Abandoned with no terminal, it is ended
+        as its lease ended it: the lease's owner releases the hold uncharged,
+        or reaps its last heartbeat, once its end of life and the owner's
+        grace have passed, and the leased rows' pass
+        (settle_outbox_drain.reconcile_expired_leases) asks and records that.
+        A pending or dead outbox intent keeps that pass off it; the leased
+        finalize claims it with the records.
         """
         from google.api_core.exceptions import AlreadyExists
 
@@ -6158,6 +6159,62 @@ class SpannerStore(OperationalAnalyticsReads):
             raise ValueError("leased key configuration missing")
         return key_usage_shard_count(key)
 
+    @staticmethod
+    def _zero_reap_generation(authorization_id: str, generation: Generation) -> Generation:
+        """Bind a zero-reap settle's generation id to the authorization at zero cost."""
+        from trusted_router.storage_models import generation_id_for_authorization
+
+        return dataclasses.replace(
+            generation,
+            id=generation_id_for_authorization(authorization_id),
+            total_cost_microdollars=0,
+            app_markup_microdollars=0,
+            custom_model_markup_microdollars=0,
+        )
+
+    def _zero_reap_record_outboxes(self) -> tuple[Any, Any | None]:
+        """Return the activity and optional benchmark outboxes needed for zero-reap records."""
+        persist_generation = bool(getattr(self, "_generation_records_enabled", False))
+        activity_outbox = getattr(self, "_operational_analytics_outbox", None)
+        if activity_outbox is not None and not callable(
+            getattr(activity_outbox, "activity_insert_statement", None)
+        ):
+            activity_outbox = None
+        if not persist_generation or activity_outbox is None:
+            raise StoreUnavailable("zero-reap settle recording capability unavailable")
+        benchmark_outbox = self.generation_store.analytics_outbox
+        if benchmark_outbox is not None and not callable(
+            getattr(benchmark_outbox, "enqueue_statement", None)
+        ):
+            benchmark_outbox = None
+        return activity_outbox, benchmark_outbox
+
+    def _zero_reap_settle_record_statements(
+        self,
+        generation: Generation,
+        *,
+        terminal_at: dt.datetime,
+        activity_outbox: Any,
+        benchmark_outbox: Any | None,
+    ) -> list[DmlStatement]:
+        """Build the generation, activity and benchmark inserts for a zero-reap settle.
+
+        Shared by settle-first and settle-after-mark paths so both orders write
+        the exact same records and enforce the same outbox capability checks.
+        """
+        from trusted_router.storage_gcp_generation_records import generation_insert_statement
+
+        benchmark = self.generation_store.benchmark_sample(generation)
+        if benchmark is not None and benchmark_outbox is None:
+            raise StoreUnavailable("zero-reap settle recording capability unavailable")
+        statements: list[DmlStatement] = [
+            generation_insert_statement(self._param_types, generation, terminal_at=terminal_at),
+            activity_outbox.activity_insert_statement(generation),
+        ]
+        if benchmark is not None and benchmark_outbox is not None:
+            statements.append(benchmark_outbox.enqueue_statement(benchmark))
+        return statements
+
     def typed_finalize_leased_result(
         self,
         authorization_id: str,
@@ -6170,6 +6227,10 @@ class SpannerStore(OperationalAnalyticsReads):
         refund_benchmark: ProviderBenchmarkSample | None = None,
         mark_intent: str | None = None,
         outcome: str | None = None,
+        start_retention: bool = False,
+        unless_intent: bool = False,
+        zero_reap: bool = False,
+        reap_snapshot: Any | None = None,
     ) -> tuple[TypedFinalizeResult, GatewayAuthorization] | None:
         """The pilot's finalize: the records of a terminal whose money the
         fast path booked (docs/design/fast-admission-pilot.md). ONE commit
@@ -6185,25 +6246,62 @@ class SpannerStore(OperationalAnalyticsReads):
         counters, as today's settle does for a key that held nothing (the
         design's §4.6 has the auditor do this once the control plane leaves
         the hot path). None when the authorization is not a leased one or is
-        settled already (the caller answers the stored disposition).
+        settled already (the caller answers the stored disposition). Raises
+        LeasedAuthorizationSettled when another terminal of the hold commits
+        between that read and this commit.
 
         `outcome` reaped_snapshot records a lease's reap of a stream's last
-        snapshot (docs/design/fast-admission-streams.md sections 6.3, 6.4):
-        with no generation given, the snapshot's own, built from the row at
-        the lease's charge, as the reaper builds it; the key books the
-        charge, as the reaper's booking does."""
+        snapshot from `reap_snapshot` (counts, endpoint and charge), never from
+        the row's heartbeat fields; the key books the charge, as the reaper's
+        booking does.
+
+        `zero_reap` stamps `zero_reap_at` with the commit timestamp as the last
+        touch of `tr_gateway_authorization` in the transaction. It records only
+        the refund and the mark and takes no `generation` (raises `ValueError`
+        if given one); a settle writes its zero-cost records separately through
+        `typed_record_zero_reap_settle`.
+
+        `start_retention` is for a caller with no intent to resolve, the
+        reaper's reconcile: the commit starts both rows' retention, as an
+        intent's resolution does, unless an intent of theirs is pending or
+        dead, whose resolution then does.
+
+        `unless_intent` is the reaper's too: an intent of the authorization's
+        that is pending or dead, read in the commit's own transaction, writes
+        these records itself, so nothing is written and the answer is None.
+        The reaper's scan passes over such a row, but an intent can be written
+        after the scan; without this its apply would find the row settled and
+        park."""
         from trusted_router.storage_gcp_authorize import (
             _log_missing_key_releases,
             _release_key_or_skip_deleted,
         )
         from trusted_router.storage_gcp_batch_dml import execute_batch_dml
-        from trusted_router.storage_gcp_counter_dml import claim_reservation_statement
+        from trusted_router.storage_gcp_counter_dml import (
+            claim_reservation_statement,
+            complete_reservation_retention,
+        )
         from trusted_router.storage_gcp_generation_records import generation_insert_statement
         from trusted_router.storage_gcp_request_records import (
+            complete_gateway_authorization_retention,
             gateway_authorization_settled_statement,
+            gateway_authorization_zero_reap_mark_statement,
             read_gateway_authorization,
         )
-        from trusted_router.storage_gcp_settle_outbox import mark_done_unleased_tx
+        from trusted_router.storage_gcp_settle_outbox import GUARD_COUNT_SQL, mark_done_unleased_tx
+
+        actual_usage_type = UsageType.coerce(selected_usage_type)
+        if zero_reap and (
+            success
+            or int(actual_microdollars) != 0
+            or actual_usage_type != UsageType.CREDITS
+            or generation is not None
+            or outcome not in (None, "refunded")
+            or reap_snapshot is not None
+        ):
+            raise ValueError("zero_reap requires an uncharged Credits refund with no generation")
+        if reap_snapshot is not None and (outcome != "reaped_snapshot" or not success):
+            raise ValueError("reap_snapshot is only valid for a reaped_snapshot finalize")
 
         authorization = (
             copy.deepcopy(authorization_snapshot)
@@ -6219,11 +6317,15 @@ class SpannerStore(OperationalAnalyticsReads):
             getattr(activity_outbox, "activity_insert_statement", None)
         ):
             activity_outbox = None
-        actual_usage_type = UsageType.coerce(selected_usage_type)
         if outcome == "reaped_snapshot" and success and generation is None:
+            if reap_snapshot is None:
+                raise ValueError("reaped_snapshot leased finalize requires reap_snapshot")
+            if int(actual_microdollars) != int(reap_snapshot.charge):
+                raise ValueError("reaped_snapshot actual_microdollars must match reap_snapshot.charge")
             from trusted_router.storage_gcp_authorize import snapshot_generation
 
-            generation = snapshot_generation(authorization, actual_micro=int(actual_microdollars))
+            generation = snapshot_generation(authorization, snapshot=reap_snapshot)
+        now = dt.datetime.now(dt.UTC)
         authorization.record_finalization(
             success=success,
             actual_microdollars=actual_microdollars,
@@ -6232,8 +6334,7 @@ class SpannerStore(OperationalAnalyticsReads):
             outcome=outcome,
         )
         benchmark = (
-            # A reaped snapshot is no measured request: no benchmark, as the
-            # reaper writes none.
+            # A reaped snapshot is no measured request.
             None
             if outcome == "reaped_snapshot"
             else self.generation_store.benchmark_sample(generation)
@@ -6241,7 +6342,6 @@ class SpannerStore(OperationalAnalyticsReads):
             else refund_benchmark if not success else None
         )
         benchmark_outbox = self.generation_store.analytics_outbox
-        now = dt.datetime.now(dt.UTC)
         pt = self._param_types
         persist_generation = bool(getattr(self, "_generation_records_enabled", False))
         # The key's usage, by the settled usage type as today's settle books
@@ -6264,17 +6364,23 @@ class SpannerStore(OperationalAnalyticsReads):
         missing_key_releases: list[dict[str, Any]] = []
         batch_lost_auth_guard = False
 
-        def txn(transaction: Any) -> None:
+        def txn(transaction: Any) -> bool:
             nonlocal batch_lost_auth_guard
             batch_lost_auth_guard = False
             missing_key_releases.clear()
+            if unless_intent:
+                outstanding = list(transaction.execute_sql(
+                    GUARD_COUNT_SQL, params={"aid": authorization_id}, param_types={"aid": pt.STRING},
+                ))
+                if int(outstanding[0][0]) > 0:
+                    return False
             first_count: list[int] = []
 
             def _record_first_count(actual: Sequence[int]) -> None:
                 if actual:
                     first_count.append(actual[0])
 
-            statements = [gateway_authorization_settled_statement(pt, authorization)]
+            statements: list[DmlStatement] = [gateway_authorization_settled_statement(pt, authorization)]
             counts: list[tuple[int, ...]] = [(1,)]
             if authorization.credit_reservation_id:
                 # The scope row, holding nothing, claimed with the records so
@@ -6322,15 +6428,35 @@ class SpannerStore(OperationalAnalyticsReads):
                     transaction, pt, authorization_id=authorization_id, intent_kind=mark_intent,
                 ):
                     raise RuntimeError(f"leased finalize found no pending {mark_intent} intent")
+            elif start_retention:
+                # Guarded by the intents as the outbox's own resolution is:
+                # with one outstanding these touch nothing.
+                if authorization.credit_reservation_id:
+                    complete_reservation_retention(
+                        transaction, pt, str(authorization.credit_reservation_id), terminal_at=now,
+                    )
+                complete_gateway_authorization_retention(transaction, pt, authorization_id, terminal_at=now)
+            if zero_reap:
+                # Last write to tr_gateway_authorization so no later statement
+                # reads the table after storing a commit timestamp.
+                mark_sql, mark_params, mark_types = gateway_authorization_zero_reap_mark_statement(
+                    pt, authorization_id,
+                )
+                if transaction.execute_update(mark_sql, params=mark_params, param_types=mark_types) != 1:
+                    raise RuntimeError("leased finalize failed to stamp zero_reap_at")
+            return True
 
         try:
-            run_in_transaction_with_retry(self._database, txn, transaction_tag="tr_settle_leased")
-        except Exception:
+            if not run_in_transaction_with_retry(self._database, txn, transaction_tag="tr_settle_leased"):
+                return None
+        except Exception as lost:
             if batch_lost_auth_guard:
                 with self._database.snapshot() as snapshot:
                     live = read_gateway_authorization(snapshot, pt, authorization_id)
-                if live is not None and live.settled and live.zero_reap_at is not None:
-                    raise ZeroReapAuthorizationSettled(live) from None
+                if live is not None and live.settled:
+                    if live.zero_reap_at is not None:
+                        raise ZeroReapAuthorizationSettled(live) from None
+                    raise LeasedAuthorizationSettled(live) from lost
             raise
         _log_missing_key_releases({"missing_key_releases": list(missing_key_releases)})
         return (
@@ -6368,8 +6494,7 @@ class SpannerStore(OperationalAnalyticsReads):
             ZeroReapIntentLeaseLost,
             ZeroReapIntentSuperseded,
         )
-        from trusted_router.storage_gcp_batch_dml import DmlStatement, execute_batch_dml
-        from trusted_router.storage_gcp_generation_records import generation_insert_statement
+        from trusted_router.storage_gcp_batch_dml import execute_batch_dml
         from trusted_router.storage_gcp_request_records import (
             gateway_authorization_zero_reap_settle_statement,
             read_gateway_authorization,
@@ -6383,7 +6508,6 @@ class SpannerStore(OperationalAnalyticsReads):
             mark_done_unleased_tx,
             read_settle_outbox_row,
         )
-        from trusted_router.storage_models import generation_id_for_authorization
 
         if mark_intent not in (None, "settle"):
             raise ValueError(
@@ -6391,28 +6515,10 @@ class SpannerStore(OperationalAnalyticsReads):
             )
         mark_settle_intent = mark_intent == "settle"
 
-        recorded = dataclasses.replace(
-            generation,
-            id=generation_id_for_authorization(authorization_id),
-            total_cost_microdollars=0,
-            app_markup_microdollars=0,
-            custom_model_markup_microdollars=0,
-        )
-        activity_outbox = getattr(self, "_operational_analytics_outbox", None)
-        if activity_outbox is not None and not callable(
-            getattr(activity_outbox, "activity_insert_statement", None)
-        ):
-            activity_outbox = None
-        benchmark_outbox = self.generation_store.analytics_outbox
-        if benchmark_outbox is not None and not callable(
-            getattr(benchmark_outbox, "enqueue_statement", None)
-        ):
-            benchmark_outbox = None
+        recorded = self._zero_reap_generation(authorization_id, generation)
+        activity_outbox, benchmark_outbox = self._zero_reap_record_outboxes()
         timestamp = now if now is not None else dt.datetime.now(dt.UTC)
         pt = self._param_types
-        persist_generation = bool(getattr(self, "_generation_records_enabled", False))
-        if not persist_generation or activity_outbox is None:
-            raise StoreUnavailable("zero-reap settle recording capability unavailable")
 
         def txn(transaction: Any) -> tuple[GatewayAuthorization, bool | None] | None:
             live = read_gateway_authorization(transaction, pt, authorization_id)
@@ -6497,40 +6603,19 @@ class SpannerStore(OperationalAnalyticsReads):
                         raise StoreUnavailable(
                             "Pending settlement intent body is invalid"
                         )
-                    effective_recorded = dataclasses.replace(
-                        rebuilt,
-                        id=generation_id_for_authorization(authorization_id),
-                        total_cost_microdollars=0,
-                        app_markup_microdollars=0,
-                        custom_model_markup_microdollars=0,
-                    )
-            effective_benchmark = self.generation_store.benchmark_sample(
-                effective_recorded
+                    effective_recorded = self._zero_reap_generation(authorization_id, rebuilt)
+            statements = self._zero_reap_settle_record_statements(
+                effective_recorded,
+                terminal_at=timestamp,
+                activity_outbox=activity_outbox,
+                benchmark_outbox=benchmark_outbox,
             )
-            if effective_benchmark is not None and benchmark_outbox is None:
-                raise StoreUnavailable(
-                    "zero-reap settle recording capability unavailable"
-                )
             updated_auth = copy.deepcopy(live)
             updated_auth.record_zero_reap_generation(effective_recorded)
             sql, params, types = gateway_authorization_zero_reap_settle_statement(pt, updated_auth)
             if transaction.execute_update(sql, params=params, param_types=types) != 1:
                 return None
-            statements: list[DmlStatement] = []
-            counts: list[tuple[int, ...]] = []
-            if persist_generation:
-                statements.append(
-                    generation_insert_statement(pt, effective_recorded, terminal_at=timestamp)
-                )
-                counts.append((1,))
-            if activity_outbox is not None:
-                statements.append(activity_outbox.activity_insert_statement(effective_recorded))
-                counts.append((1,))
-            if effective_benchmark is not None and benchmark_outbox is not None:
-                statements.append(benchmark_outbox.enqueue_statement(effective_benchmark))
-                counts.append((1,))
-            if statements:
-                execute_batch_dml(transaction, statements, counts)
+            execute_batch_dml(transaction, statements, [(1,)] * len(statements))
             if should_mark_done and mark_settle_intent:
                 outbox_marked = mark_done_unleased_tx(
                     transaction, pt, authorization_id=authorization_id, intent_kind="settle",
@@ -7539,6 +7624,18 @@ class SpannerStore(OperationalAnalyticsReads):
                 None,
             ),
         )
+
+    def expired_leased_authorizations(
+        self,
+        *,
+        now: Any,
+        limit: int,
+    ) -> list[tuple[str, int]]:
+        from trusted_router.storage_gcp_authorize import (
+            expired_leased_authorizations as _expired_leased,
+        )
+
+        return _expired_leased(self._database, self._param_types, now=now, limit=limit)
 
     def typed_key_usage(
         self,
