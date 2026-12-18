@@ -212,6 +212,12 @@ def test_the_longer_read_gives_the_full_rules_no_extra_samples() -> None:
             rows.append(_sample(ROUTE, when, status="unsupported",
                                 error_type="unsupported_route", error_status=404))
     assert _evaluate([], now, lifted=False, extra=rows) == []
+    # A probe stamped just ahead of our clock still takes one of the 48.
+    ahead = _sample(ROUTE, now + dt.timedelta(seconds=2))
+    six = [_sample(ROUTE, now - dt.timedelta(hours=hours)) for hours in (10, 8, 7, 6, 5, 4)]
+    assert len(_evaluate([], now, lifted=False, extra=six)) == 1
+    filler = [_sample(ROUTE, now + dt.timedelta(seconds=2 + i)) for i in range(1, 43)]
+    assert _evaluate([], now, lifted=False, extra=[ahead, *filler, *six]) == []
 
 
 def test_only_a_trial_hold_no_alert_rule_announces_gets_its_own_flag() -> None:

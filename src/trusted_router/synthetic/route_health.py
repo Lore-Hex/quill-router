@@ -433,6 +433,9 @@ def evaluate_unserved_routes(
         limit=min(_BATCH_SAMPLE_LIMIT, len(route_set) * _HOLD_SAMPLES_PER_ROUTE_LIMIT),
     )
     by_route: dict[tuple[str, str], list[tuple[dt.datetime, ProviderBenchmarkSample]]] = {}
+    # The full rules judge their own window and sample count, as before the
+    # trial needed a longer read.
+    recent_by_route: dict[tuple[str, str], list[tuple[dt.datetime, ProviderBenchmarkSample]]] = {}
     read_counts: dict[tuple[str, str], int] = {}
     successes: dict[str, list[tuple[dt.datetime, str]]] = {}
     sibling_cutoff = now - UNSERVED_SIBLING_SUCCESS_WINDOW
@@ -460,13 +463,15 @@ def evaluate_unserved_routes(
         route = (sample.provider, sample.model)
         if route in route_set:
             by_route.setdefault(route, []).append((created, sample))
+            if created >= window_start and read_counts[read_route] <= _SAMPLES_PER_ROUTE_LIMIT:
+                recent_by_route.setdefault(route, []).append((created, sample))
 
     unserved: list[UnservedRoute] = []
     for provider, model in sorted(route_set):
         history = sorted(by_route.get((provider, model), []), key=lambda pair: pair[0], reverse=True)
-        # The full rules judge their own window and sample count, as before the
-        # trial needed a longer read.
-        recent = [pair for pair in history if pair[0] >= window_start][:_SAMPLES_PER_ROUTE_LIMIT]
+        recent = sorted(
+            recent_by_route.get((provider, model), []), key=lambda pair: pair[0], reverse=True,
+        )
         # Probes stop while a route is held. Failures from before a gap belong
         # to an earlier episode and must not re-arm a freshly lifted route on
         # its first new probe.
