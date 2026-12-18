@@ -602,7 +602,32 @@ locals {
   #   any node has run this, no node goes below 0a9419f01. Roll back to
   #   0a9419f01, one drained node at a time, and only while the control plane
   #   does not send the counts.
-  fastpath_release        = "8e2c7e6117bf678a93a52836e8108487236eb143"
+  # 471976a3c (#3654, #3661): the readers of step 6 of
+  #   docs/design/fast-admission-terminals.md, and a Spanner connection that
+  #   died is dropped sooner. What changes on a node:
+  #   - a Spanner connection with no answer to its keepalive ping is closed
+  #     after 5 seconds, not the client's 20, and the switch read and the
+  #     edge's boot read each bound their first try at 500 ms and try once
+  #     more inside the budget they had. Three new flags hold these
+  #     (-spanner-keepalive-timeout, -switch-attempt, -edge-boot-attempt); the
+  #     unit passes none, so the defaults apply;
+  #   - every reader takes a terminal's answer digest, and a settle's origin
+  #     and its record's publish interval. No node sends or records them:
+  #     AnswerDigest, SendOrigin and RecordOrigin are off in this release;
+  #   - the drain log raises a lease's allocation once for an authorization,
+  #     not once for each body of it, and answers a repeat as settled once the
+  #     authorization's record is written;
+  #   - a settle that states an origin has it, and its publish interval,
+  #     written to tr_lease_drain, and its origins to tr_lease_staged. The
+  #     columns were in production before this pin.
+  #   The load generator of this release states an origin, which a front door
+  #   of the release before refuses, so it goes last. TR_FASTPATH_FULL_RECORD
+  #   and the release with the three switches on wait until every node, the
+  #   load generator, the routers of every region and the settle drain run
+  #   this. Roll back to 8e2c7e611 in the order of
+  #   docs/runbooks/fastpath-deploy.md: every sender of an origin first, the
+  #   load generator among them, then one drained node at a time.
+  fastpath_release        = "471976a3cab9f3516ca69dbf3c887110c6c679f6"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -620,6 +645,10 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "471976a3cab9f3516ca69dbf3c887110c6c679f6" = {
+      fastpath   = "b615de24e83cc42d894b0c1889acb8093925267960281c30ba735740dded5515"
+      sha256sums = "8829451e0607736f1d4c3150e1e27241f4ab2878960a075fdcb9115c69157ac7"
+    }
     "8e2c7e6117bf678a93a52836e8108487236eb143" = {
       fastpath   = "00050954a206cf6fe1a98296fd0cd813bdb30b1560fc514e440fb1820d608105"
       sha256sums = "811d53b38fc56630248142f98b7d508464c2c4d30385d0b1c96c5288898e42f0"
