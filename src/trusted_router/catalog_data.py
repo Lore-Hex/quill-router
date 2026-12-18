@@ -149,7 +149,10 @@ PROVIDER_JURISDICTION_SG = "SG"
 # starts where this one stopped instead of repeating it. Keys must be provider
 # slugs whose provider_headquarters_country is None.
 PROVIDER_JURISDICTION_UNVERIFIED: dict[str, str] = {
-    "general-reasoning": "The GR API and Relic release identify General Reasoning, but do not establish the contracting entity's legal jurisdiction.",
+    "general-reasoning": (
+        "Checked platform.gr.inc and www.gr.inc/releases/relic on 2026-12-17. Both name General Reasoning "
+        "but neither identifies the API operator's legal headquarters. Excluded from country filters."
+    ),
     "fish-audio": "Checked fish.audio/terms/ and its registered address for Hanabi AI Inc. in Delaware. Operating headquarters and audio processing residency are not verified.",
     "juice": "Checked the Juice design API documentation at tryjuice.ai/platform/docs/errors-and-limits. We have not verified the provider's legal headquarters.",
     "maple": (
