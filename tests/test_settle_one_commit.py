@@ -1218,7 +1218,11 @@ def test_one_commit_attempt_is_budgeted_and_leaves_the_fallback_its_budget(
         return original_run(database, fn, **kwargs)
 
     monkeypatch.setattr(FakeSpannerDatabase, "run_in_transaction", run)
-    data, _tasks = _settle_route(authorized)
+    # The route's own timed waits spend the same virtual clock the budgets
+    # are read on, so time the route spends before a commit shows here.
+    with record_waits(clock=clock) as waits:
+        data, _tasks = _settle_route(authorized)
+    assert waits.waits == []
 
     # A deadline on the attempt is the store's answer, so the settle defers
     # to the drain rather than finalizing inline on the same rows.

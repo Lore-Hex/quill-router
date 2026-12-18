@@ -2363,14 +2363,17 @@ def test_slow_signup_runs_off_the_event_loop(
                 mp.setattr(InMemoryStore, "signup", blocking_signup)
                 transport = httpx.ASGITransport(app=app)
                 async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                    # Measured from before the login, so time either step
+                    # spends on a timer shows.
+                    began = loop.time()
                     login = await client.get("/auth/google/login", follow_redirects=False)
                     assert login.status_code == 302
+                    assert loop.time() - began == 0
                     state = parse_qs(urlsplit(login.headers["location"]).query)["state"][0]
                     with (
                         patch("trusted_router.routes.oauth.exchange_code", fake_exchange),
                         patch("trusted_router.routes.oauth.fetch_user", fake_fetch_user),
                     ):
-                        began = loop.time()
                         request = asyncio.create_task(
                             client.get(
                                 f"/google_oauth_callback?code=c&state={state}",

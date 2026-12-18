@@ -166,7 +166,12 @@ def clock(monkeypatch: Any) -> _Clock:
 
 _REAL_DATETIME = datetime.datetime
 _REAL_GA_UTCNOW = _helpers.utcnow
+# RefreshThread.start before any patch: kept once set, so a wrapper a thread
+# fetched before a teardown still has it to call.
 _REAL_REFRESH_START: Callable[[Any], None] | None = None
+# Whether RefreshThread had a start of its own (else it inherits one, and the
+# teardown deletes the patch rather than leaving a copy on the class).
+_REFRESH_START_OWNED = False
 _SCOPED_GA_LOCK = threading.Lock()
 _SCOPED_GA_UTCNOW: dict[threading.Thread, Callable[[], datetime.datetime]] = {}
 _SCOPED_GA_CHILDREN: dict[threading.Thread, set[threading.Thread]] = {}
@@ -196,7 +201,7 @@ def _wrap_refresh_start(self: Any) -> None:
 def frozen_utc(monkeypatch: Any) -> Iterator[datetime.datetime]:
     """Keep credential expiry checks and TTL logging on one frozen UTC clock
     for the calling test thread and its refresh workers only."""
-    global _REAL_REFRESH_START
+    global _REAL_REFRESH_START, _REFRESH_START_OWNED
     fixed_utc = datetime.datetime(2026, 6, 1, 12, 0, 0, tzinfo=datetime.UTC)
     fixed_naive = fixed_utc.replace(tzinfo=None)
     owner = threading.current_thread()
@@ -213,7 +218,11 @@ def frozen_utc(monkeypatch: Any) -> Iterator[datetime.datetime]:
             assert _helpers.utcnow is _REAL_GA_UTCNOW, (
                 f"_helpers.utcnow already replaced: {_helpers.utcnow!r}"
             )
-            _REAL_REFRESH_START = _refresh_worker.RefreshThread.start
+            current = _refresh_worker.RefreshThread.start
+            assert current is not _wrap_refresh_start, "RefreshThread.start is still patched"
+            if _REAL_REFRESH_START is None:
+                _REAL_REFRESH_START = current
+            _REFRESH_START_OWNED = "start" in _refresh_worker.RefreshThread.__dict__
             _helpers.utcnow = _dispatch_ga_utcnow
             _refresh_worker.RefreshThread.start = _wrap_refresh_start
         _SCOPED_GA_UTCNOW[owner] = lambda: fixed_naive
@@ -232,12 +241,24 @@ def frozen_utc(monkeypatch: Any) -> Iterator[datetime.datetime]:
                 _SCOPED_GA_UTCNOW.pop(child, None)
             if not _SCOPED_GA_UTCNOW:
                 _helpers.utcnow = _REAL_GA_UTCNOW
-                if (
-                    _REAL_REFRESH_START is not None
-                    and _refresh_worker.RefreshThread.start is _wrap_refresh_start
-                ):
-                    _refresh_worker.RefreshThread.start = _REAL_REFRESH_START
-                _REAL_REFRESH_START = None
+                refresh_class = _refresh_worker.RefreshThread
+                if refresh_class.__dict__.get("start") is _wrap_refresh_start:
+                    if _REFRESH_START_OWNED:
+                        refresh_class.start = _REAL_REFRESH_START
+                    else:
+                        del refresh_class.start
+
+
+def _start_on_frozen_clock(target: Callable[[], None]) -> threading.Thread:
+    """Start target on a thread that reads the calling test's frozen UTC, as
+    the test thread and its refresh workers do."""
+    owner = threading.current_thread()
+    thread = threading.Thread(target=target, daemon=True)
+    with _SCOPED_GA_LOCK:
+        _SCOPED_GA_UTCNOW[thread] = _SCOPED_GA_UTCNOW[owner]
+        _SCOPED_GA_CHILDREN[owner].add(thread)
+    thread.start()
+    return thread
 
 
 def _join_refresh_worker(credentials: Any) -> None:
@@ -265,8 +286,7 @@ def test_default_refresh_holds_the_request_behind_it() -> None:
         finally:
             done.set()
 
-    thread = threading.Thread(target=call, daemon=True)
-    thread.start()
+    thread = _start_on_frozen_clock(call)
 
     try:
         assert control.entered.wait(GUARD)
@@ -646,25 +666,34 @@ def test_watch_reaches_the_credentials_the_sdk_channel_signs_with(
 
     monkeypatch.setattr(channel, "subscribe", recording_subscribe)
 
-    with caplog.at_level(logging.INFO, logger=LOGGER):
+    with caplog.at_level(logging.INFO, logger=LOGGER), record_waits() as waits:
         watch.watch_spanner_transport(database)
         _into_refresh_window(signing)
         control.release.clear()
+        with _SCOPED_GA_LOCK:
+            control.waits = waits
         try:
             assert _authorization(signing) == "Bearer token-old"
             worker = signing._refresh_worker._worker
             assert worker is not None
-            assert control.entered.wait(GUARD)
+            with waits.unwatched():
+                assert control.entered.wait(GUARD)
             control.release.set()
-            log_waiter.wait("spanner credential refresh ok", thread=worker)
-            # A real channel reports where it is as soon as it is observed, and
-            # observing it does not make it connect.
-            assert channel_ready.wait(GUARD)
-            idle = log_waiter.wait("spanner channel state=", thread=channel_threads[0])
+            with waits.unwatched():
+                log_waiter.wait("spanner credential refresh ok", thread=worker)
+                # A real channel reports where it is as soon as it is observed,
+                # and observing it does not make it connect.
+                assert channel_ready.wait(GUARD)
+                idle = log_waiter.wait("spanner channel state=", thread=channel_threads[0])
         finally:
             control.release.set()
-            _join_refresh_worker(signing)
+            with waits.unwatched():
+                _join_refresh_worker(signing)
+            with _SCOPED_GA_LOCK:
+                control.waits = None
 
+    # Neither the caller nor the refresh worker waited on a timer.
+    assert waits.waits == []
     assert not control.wait_failed
     assert idle == "spanner channel state=IDLE previous=none previous_ms=0 client=primary"
     assert control.count == 1

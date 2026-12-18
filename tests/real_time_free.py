@@ -10,7 +10,9 @@ one of these, such as socket I/O, DNS lookups, or an unwrapped C lock.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import importlib
+import logging
 import math
 import queue
 import sys
@@ -34,10 +36,18 @@ _PATCH_DEPTH = 0
 _ACTIVE_WAITS: dict[threading.Thread, WaitRecorder] = {}
 _REPLACED_GLOBALS: list[tuple[dict[str, Any], str, Any, Any]] = []
 _UNWATCHED = threading.local()
+# The clock freeze_spanner_clock installed, while it is on: run_threads starts
+# its workers' clocks at its reading.
+_FROZEN_SPANNER_CLOCK: FakeClock | None = None
 _ANYIO_LOCK = threading.Lock()
 _ANYIO_LOOPS: dict[asyncio.AbstractEventLoop, FakeTimeLoop] = {}
 _ANYIO_MODULE: Any = None
+# AnyIO's WorkerThread.start as it was before the first patch: kept once set,
+# so a wrapper a thread fetched before a teardown still has it to call.
 _REAL_ANYIO_START: Callable[[Any], None] | None = None
+# Whether WorkerThread had a start of its own (else it inherits one, and the
+# teardown deletes the patch rather than leaving a copy on the class).
+_ANYIO_START_OWNED = False
 
 
 class FakeClock:
@@ -371,12 +381,20 @@ def freeze_spanner_clock(
     """Keep storage_gcp_io (and optionally settle_outbox_drain._monotonic) on one
     FakeClock across setup and worker threads.
 
+    storage_gcp_async_admission builds the deadlines storage_gcp_io checks
+    (started + its read deadline), so its module clock is the same FakeClock:
+    a deadline from the machine's monotonic clock checked against the frozen
+    one would be long past on a machine booted less than its start ago.
+    Its wall clock (time.time) stays the machine's. A copy of that module
+    run beside it (a frozen fixture) is given the module's `time` as well.
+
     On a thread watched by record_waits(), reads and sleeps delegate to that
     recorder's clock so timed waits stay recorded.
     """
     from trusted_router import storage_gcp_io
 
     frozen = clock if clock is not None else FakeClock()
+    monkeypatch.setattr(sys.modules[__name__], "_FROZEN_SPANNER_CLOCK", frozen)
 
     def monotonic() -> float:
         recorder = _current_recorder()
@@ -397,6 +415,15 @@ def freeze_spanner_clock(
         storage_gcp_io,
         "time",
         SimpleNamespace(monotonic=monotonic, perf_counter=perf_counter, sleep=sleep),
+    )
+    from trusted_router import storage_gcp_async_admission
+
+    monkeypatch.setattr(
+        storage_gcp_async_admission,
+        "time",
+        # time.time is looked up at each call, so a test's own patch of it
+        # applies here too.
+        SimpleNamespace(monotonic=monotonic, perf_counter=perf_counter, sleep=sleep, time=lambda: time.time()),
     )
     if freeze_drain:
         from trusted_router.services import settle_outbox_drain
@@ -419,30 +446,36 @@ def _wrap_anyio_start(self: Any) -> None:
 
 
 def _register_anyio_loop(loop: FakeTimeLoop) -> None:
-    global _ANYIO_MODULE, _REAL_ANYIO_START
+    global _ANYIO_MODULE, _REAL_ANYIO_START, _ANYIO_START_OWNED
     module = _ANYIO_MODULE
     if module is None:
         module = importlib.import_module("anyio._backends._asyncio")
     with _ANYIO_LOCK:
         if not _ANYIO_LOOPS:
             _ANYIO_MODULE = module
-            _REAL_ANYIO_START = module.WorkerThread.start
+            current = module.WorkerThread.start
+            assert current is not _wrap_anyio_start, "WorkerThread.start is still patched"
+            if _REAL_ANYIO_START is None:
+                _REAL_ANYIO_START = current
+            _ANYIO_START_OWNED = "start" in module.WorkerThread.__dict__
             module.WorkerThread.start = _wrap_anyio_start
         _ANYIO_LOOPS[loop] = loop
 
 
 def _unregister_anyio_loop(loop: FakeTimeLoop) -> list[Any]:
-    global _REAL_ANYIO_START
     with _ANYIO_LOCK:
         owner = _ANYIO_LOOPS.pop(loop, None)
         workers = list(owner._anyio_workers) if owner is not None else []
         if owner is not None:
             owner._anyio_workers.clear()
             owner._worker_recorder = None
-        if not _ANYIO_LOOPS and _ANYIO_MODULE is not None and _REAL_ANYIO_START is not None:
-            if _ANYIO_MODULE.WorkerThread.start is _wrap_anyio_start:
-                _ANYIO_MODULE.WorkerThread.start = _REAL_ANYIO_START
-            _REAL_ANYIO_START = None
+        if not _ANYIO_LOOPS and _ANYIO_MODULE is not None:
+            worker_class = _ANYIO_MODULE.WorkerThread
+            if worker_class.__dict__.get("start") is _wrap_anyio_start:
+                if _ANYIO_START_OWNED:
+                    worker_class.start = _REAL_ANYIO_START
+                else:
+                    del worker_class.start
         return workers
 
 
@@ -517,6 +550,21 @@ class FakeTimeLoop(asyncio.SelectorEventLoop):
             with _ANYIO_LOCK:
                 if self._worker_recorder is recorder:
                     self._worker_recorder = None
+
+    @contextmanager
+    def watch_executor(self) -> Iterator[WaitRecorder]:
+        """Give the loop a default executor whose threads are watched from
+        their start on the loop's own clock, so a timed wait in one (a sleep
+        before the work, say) moves loop.time() as one on the loop would."""
+        with _record_waits(threads=(), clock=self._clock) as recorder:
+            executor = concurrent.futures.ThreadPoolExecutor(
+                initializer=lambda: recorder.watch(threading.current_thread()),
+            )
+            self.set_default_executor(executor)
+            try:
+                yield recorder
+            finally:
+                executor.shutdown(wait=True)
 
     def owns_worker(self, thread: threading.Thread) -> bool:
         with _ANYIO_LOCK:
@@ -643,11 +691,62 @@ class WatchingLock:
         self.release()
 
 
-class _ReadyBarrier(threading.Barrier):
+@contextmanager
+def unwatched() -> Iterator[None]:
+    """A wait of the test's own (a rendezvous, a gate the test holds) on a
+    watched thread: real, and not recorded."""
+    depth = getattr(_UNWATCHED, "depth", 0)
+    _UNWATCHED.depth = depth + 1
+    try:
+        yield
+    finally:
+        _UNWATCHED.depth = depth
+
+
+@contextmanager
+def family_logs(handler: logging.Handler) -> Iterator[None]:
+    """Keep on `handler` (caplog.handler) only the records the calling
+    thread writes, or a thread it starts while this is open, or one those
+    start, and so on: the threads taking part in what the test runs. A line
+    from a thread another test left running is not the test's to judge."""
+    root = threading.current_thread()
+    members: set[threading.Thread] = {root}
+    members_lock = threading.Lock()
+    real_start = threading.Thread.start
+
+    def start(thread: threading.Thread) -> None:
+        with members_lock:
+            if threading.current_thread() in members:
+                members.add(thread)
+        real_start(thread)
+
+    def own(_record: logging.LogRecord) -> bool:
+        with members_lock:
+            return threading.current_thread() in members
+
+    threading.Thread.start = start  # type: ignore[method-assign]
+    handler.addFilter(own)
+    try:
+        yield
+    finally:
+        handler.removeFilter(own)
+        assert threading.Thread.start is start, "Thread.start was replaced meanwhile"
+        threading.Thread.start = real_start  # type: ignore[method-assign]
+
+
+class StartBarrier(threading.Barrier):
+    """A rendezvous for a test's workers, waited for up to GUARD whatever the
+    caller asks. It is the test's wait, not the code's, so a worker's
+    recorder neither counts it nor answers it at once."""
+
     def wait(self, timeout: float | None = None) -> int:
-        """The fake database gives up after ten seconds, and its caller then
-        commits with no race: here a slow one is waited for."""
-        return super().wait(GUARD)
+        with unwatched():
+            return super().wait(GUARD)
+
+
+class _ReadyBarrier(StartBarrier):
+    """The fake database gives up after ten seconds, and its caller then
+    commits with no race: here a slow one is waited for."""
 
 
 @contextmanager
@@ -674,17 +773,29 @@ def ready_barrier(db: Any, parties: int) -> Iterator[threading.Event]:
 def run_threads(
     targets: Sequence[Callable[[], object]],
     *,
+    within: float,
     db: Any | None = None,
 ) -> None:
     """Run callables concurrently on daemon threads, join them in finally,
     verify all exited, and raise any failure on the calling thread. When db is
-    given, synchronize their first commits with ready_barrier."""
+    given, synchronize their first commits with ready_barrier.
+
+    Each worker runs under its own WaitRecorder, on a FakeClock started at
+    freeze_spanner_clock's reading when that is on: a timed wait (sleep, a
+    timed lock, condition or join) spends virtual time instead of real time,
+    and a worker whose timed waits total more than ``within`` seconds fails,
+    the bound a timed join of that worker used to keep."""
     errors: list[BaseException] = []
     errors_lock = threading.Lock()
 
     def run(fn: Callable[[], object]) -> None:
         try:
-            fn()
+            frozen = _FROZEN_SPANNER_CLOCK
+            clock = FakeClock(frozen.monotonic()) if frozen is not None else FakeClock()
+            with record_waits(clock=clock) as recorder:
+                fn()
+            spent = sum(recorder.waits)
+            assert spent <= within, f"a worker's timed waits took {spent:.3f}s of virtual time, over {within}s"
         except BaseException as exc:  # noqa: BLE001
             with errors_lock:
                 errors.append(exc)

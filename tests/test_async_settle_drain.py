@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.fakes.spanner import _FakeSnapshot, make_fake_store
-from tests.real_time_free import GUARD, FakeClock, freeze_spanner_clock, record_waits
+from tests.real_time_free import GUARD, FakeClock, family_logs, freeze_spanner_clock, record_waits
 from tests.test_settle_outbox_drain import _bare_authorization, _outbox, _row, fake_store
 from trusted_router.config import Settings
 from trusted_router.services import settle_outbox_drain as drain
@@ -167,6 +167,7 @@ def test_publisher_includes_leased_dead_and_legacy_no_workspace(fake_store, monk
 
 
 _REAL_TIME = time.time
+_REAL_SLEEP = time.sleep
 _REAL_MONOTONIC = time.monotonic
 _SCOPED_CLOCK_LOCK = threading.Lock()
 
@@ -206,8 +207,17 @@ def _dispatch_monotonic():
     return fn() if fn is not None else _REAL_MONOTONIC()
 
 
+def _dispatch_sleep(seconds):
+    fn = _SCOPED_SLEEP.get(threading.current_thread())
+    if fn is None:
+        _REAL_SLEEP(seconds)
+    else:
+        fn(seconds)
+
+
 _SCOPED_WALL = _ThreadClockMap('time', _REAL_TIME, _dispatch_wall)
 _SCOPED_MONOTONIC = _ThreadClockMap('monotonic', _REAL_MONOTONIC, _dispatch_monotonic)
+_SCOPED_SLEEP = _ThreadClockMap('sleep', _REAL_SLEEP, _dispatch_sleep)
 
 
 def _frozen_dt_module(fixed_dt):
@@ -221,7 +231,10 @@ def _frozen_dt_module(fixed_dt):
 
 def _freeze_health_wall(monkeypatch, wall_dt=None):
     """Pin storage_gcp_async_admission's wall and monotonic clocks and the
-    outbox park clock for the calling thread."""
+    outbox park clock for the calling thread. A sleep on that thread spends
+    the fake clock, and the wall clock moves with it, so a check made after
+    a publish (time.monotonic(), time.time() on the calling thread) sees any
+    time the publish slept."""
     from trusted_router import storage_gcp_async_admission as adapter
     from trusted_router import storage_gcp_io
     from trusted_router import storage_gcp_settle_outbox as outbox
@@ -230,15 +243,21 @@ def _freeze_health_wall(monkeypatch, wall_dt=None):
     wall = wall_dt.timestamp()
     wall_iso = wall_dt.astimezone(dt.UTC).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
     clock = FakeClock(1000.375)
+    started = clock.monotonic()
+
+    def wall_now():
+        return wall + (clock.monotonic() - started)
+
     owner = threading.current_thread()
     # publish_health executes a local `import time` and reads `time.time()` / `time.monotonic()`.
     # Scope the replacement to the calling thread so unrelated threads keep the real clocks.
-    monkeypatch.setitem(_SCOPED_WALL, owner, lambda: wall)
+    monkeypatch.setitem(_SCOPED_WALL, owner, wall_now)
     monkeypatch.setitem(_SCOPED_MONOTONIC, owner, clock.monotonic)
+    monkeypatch.setitem(_SCOPED_SLEEP, owner, clock.sleep)
     monkeypatch.setattr(
         adapter,
         'time',
-        SimpleNamespace(time=lambda: wall, monotonic=clock.monotonic),
+        SimpleNamespace(time=wall_now, monotonic=clock.monotonic),
     )
     monkeypatch.setattr(storage_gcp_io, 'time', clock)
     monkeypatch.setattr(outbox, '_iso_now', lambda: wall_iso)
@@ -286,7 +305,7 @@ def test_publish_empty_has_heartbeat(fake_store, monkeypatch):
     assert value['worker_heartbeat'] >= value['observed_at']
     assert value['sample_count'] == value['backlog_count'] == value['frozen_micro'] == 0
     assert value['complete']
-    assert decode_health(read_health(fake_store[1]), now=now, wall=wall)
+    assert decode_health(read_health(fake_store[1]), now=time.monotonic(), wall=time.time())
 
 
 def test_publish_backlog_read_has_its_own_deadline_and_tag(fake_store, monkeypatch):
@@ -1392,7 +1411,7 @@ def test_leased_wait_reads_what_the_drain_parks(fake_store, monkeypatch):
                     retry_after_seconds=drain._LEASED_UNDECIDED_PARK_SECONDS, note=drain._LEASED_UNDECIDED_PARK_NOTE)
     value = publish_health(db)
     assert value['p95_age_seconds'] == 0 and value['oldest_unresolved_age_seconds'] >= 3600
-    assert decode_health(read_health(db), now=now, wall=wall) is not None
+    assert decode_health(read_health(db), now=time.monotonic(), wall=time.time()) is not None
     # Parked again for another reason, its age stands.
     assert box.park('fast-0', 'settle', lease_owner=None, retry_after_seconds=300)
     assert publish_health(db)['p95_age_seconds'] >= 3600
@@ -1404,7 +1423,13 @@ def test_admission_read_emits_no_workspace_diagnostic(monkeypatch, caplog):
 
     from trusted_router.storage_gcp_async_admission import read_admission
     db = SimpleNamespace(snapshot=lambda: nullcontext(SimpleNamespace(execute_sql=lambda *a, **kw: [[1, 42, 2]])))
-    with caplog.at_level(logging.DEBUG):
+    # Only this thread's lines from here on: the read runs here, and a line
+    # another test's leftover thread writes is not its diagnostic.
+    # DEBUG on trusted_router too: its own level would drop a debug line
+    # before the root's handlers see it.
+    with (family_logs(caplog.handler), caplog.at_level(logging.DEBUG),
+          caplog.at_level(logging.DEBUG, logger='trusted_router')):
+        caplog.clear()
         assert read_admission(db, 'private-workspace-id') == Admission(42, 2)
     assert caplog.records == []
 
@@ -1442,7 +1467,18 @@ def test_inserted_done_has_no_unresolved_index_entry(fake_store, monkeypatch):
         assert list(snapshot.execute_sql(sql, params=params, param_types=types)) == []
     value = publish_health(db)
     assert value['backlog_count'] == value['sample_count'] == value['frozen_micro'] == 0
-    assert decode_health(value, now=now, wall=wall) is not None
+    assert decode_health(value, now=time.monotonic(), wall=time.time()) is not None
+
+
+def _observed_pass(drain_pass, errors, state_lock):
+    def run(*args, **kwargs):
+        try:
+            return drain_pass(*args, **kwargs)
+        except BaseException as exc:  # noqa: BLE001 - asserted on the test thread
+            with state_lock:
+                errors.append(exc)
+            raise
+    return run
 
 
 def _watched_pool_factory(waits, errors, state_lock):
@@ -1505,6 +1541,9 @@ def test_shutdown_after_claim_leaves_row_leased(fake_store, monkeypatch, concurr
         mp.setattr(SpannerSettleOutbox, 'claim_candidates', claim)
         mp.setattr(drain, 'apply_frozen_settle', record_apply)
         mp.setattr(worker, 'claim_health_publish', lambda *args: False)
+        # run_worker logs and carries on after a failed pass; the whole pass,
+        # not only its slots, must end without one.
+        mp.setattr(worker, 'drain_pass', _observed_pass(worker.drain_pass, errors, state_lock))
         worker.run_worker(settings(settle_outbox_worker_concurrency=concurrency), stop)
     assert errors == []
     assert waits.waits == []
@@ -2574,6 +2613,12 @@ def _load_frozen_admission() -> dict[str, object]:
     path = Path(__file__).parent / 'fakes' / _FROZEN_ADMISSION_FIXTURE
     namespace: dict[str, object] = {'__name__': 'frozen_storage_gcp_async_admission', '__file__': str(path)}
     exec(compile(path.read_text(encoding='utf-8'), str(path), 'exec'), namespace)  # noqa: S102
+    # The copy's own `import time` is the machine's clock; it reads the
+    # adapter's frozen clock instead (the autouse freeze), as its deadlines
+    # are checked by storage_gcp_io against that clock.
+    from trusted_router import storage_gcp_async_admission
+
+    namespace['time'] = storage_gcp_async_admission.time
     return namespace
 
 

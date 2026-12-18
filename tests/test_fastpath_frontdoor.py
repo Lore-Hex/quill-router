@@ -340,27 +340,21 @@ def test_with_every_worker_busy_a_call_is_todays_path_at_once_and_is_never_sent_
             def release(self) -> None:
                 permits.release()
 
-        # Every thread made while the refused call runs, whatever its target:
-        # nothing else in this test makes one.
+        # Every thread the refused call starts, however it reaches Thread:
+        # starts made from the calling thread are counted, others' are not.
         started: list[object] = []
+        caller = real_threading.current_thread()
+        real_start = real_threading.Thread.start
 
-        def counted(*args: Any, **kwargs: Any) -> Any:
-            started.append(kwargs.get("target"))
-            return real_threading.Thread(*args, **kwargs)
+        def counted_start(thread: Any) -> None:
+            if real_threading.current_thread() is caller:
+                started.append(getattr(thread, "_target", None))
+            real_start(thread)
 
         # And every sleep or wait: the refused call falls back at once, with no backoff.
         client._lock = WatchingLock(client._lock)  # type: ignore[assignment]
         monkeypatch.setattr(client, "_permits", Spy())
-        monkeypatch.setattr(
-            fd,
-            "threading",
-            SimpleNamespace(
-                Lock=real_threading.Lock,
-                BoundedSemaphore=real_threading.BoundedSemaphore,
-                Event=real_threading.Event,
-                Thread=counted,
-            ),
-        )
+        monkeypatch.setattr(real_threading.Thread, "start", counted_start)
         with record_waits(clock=clock) as waits:
             assert client.authorize(workspace_id="ws", request="late", estimate=1, stream=False, boot=b"b") is None
         assert asked == [((), {"blocking": False}, False)], "asked once, without waiting, and refused"
@@ -375,7 +369,21 @@ def test_with_every_worker_busy_a_call_is_todays_path_at_once_and_is_never_sent_
             permits.release()
             held -= 1
         assert sent == []
-        assert client.authorize(workspace_id="ws", request="next", estimate=1, stream=False, boot=b"b") is not None
+        # The worker that sends it has ended too, not only answered: nothing
+        # of the call is left running when the test ends.
+        follow_ups: list[Any] = []
+
+        def tracked_start(thread: Any) -> None:
+            if real_threading.current_thread() is caller:
+                follow_ups.append(thread)
+            real_start(thread)
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(real_threading.Thread, "start", tracked_start)
+            assert client.authorize(workspace_id="ws", request="next", estimate=1, stream=False, boot=b"b") is not None
+        assert len(follow_ups) == 1
+        follow_ups[0].join(GUARD)
+        assert not follow_ups[0].is_alive()
     finally:
         while held:
             permits.release()

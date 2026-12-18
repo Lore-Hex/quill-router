@@ -347,7 +347,7 @@ def test_concurrent_resolvers_refund_exactly_once() -> None:
             transfer_id="t-race", outcome=credit_transfer.REJECTED
         )
 
-    run_threads([resolve for _ in range(workers)], db=database)
+    run_threads([resolve for _ in range(workers)], within=10, db=database)
     # ANTI-VACUITY: without a conflict this test asserts nothing about
     # concurrency, and a green run would be meaningless. Every loser must have
     # been aborted and re-run at least once.

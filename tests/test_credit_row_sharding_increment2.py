@@ -9,7 +9,14 @@ from typing import Any
 import pytest
 
 from tests.fakes.spanner import make_fake_store
-from tests.real_time_free import GUARD, WatchingLock, freeze_spanner_clock
+from tests.real_time_free import (
+    GUARD,
+    StartBarrier,
+    WatchingLock,
+    freeze_spanner_clock,
+    run_threads,
+    unwatched,
+)
 from trusted_router.storage_gcp_authorize import AuthorizeOutcome, authorize_atomic
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE, KEY_LIMIT_TABLE
 from trusted_router.storage_gcp_credit_shards import (
@@ -260,9 +267,8 @@ def test_shard_count_cache_singleflights_same_workspace_miss() -> None:
     locks[stripe] = watched_lock  # type: ignore[assignment]
     cache._load_locks = tuple(locks)  # type: ignore[assignment]
 
-    start = threading.Barrier(9)
+    start = StartBarrier(8)
     results: list[int] = []
-    errors: list[BaseException] = []
 
     def loader() -> int:
         nonlocal load_count
@@ -270,38 +276,25 @@ def test_shard_count_cache_singleflights_same_workspace_miss() -> None:
             load_count += 1
             if load_count >= 2:
                 all_collided.set()
-        assert all_collided.wait(timeout=GUARD)
+        # The test holds the load until the other seven wait on its lock.
+        with unwatched():
+            assert all_collided.wait(timeout=GUARD)
         return 16
 
     def worker() -> None:
         try:
-            start.wait(timeout=GUARD)
+            start.wait()
             value = cache.get("hot-workspace", loader)
             with load_lock:
                 results.append(value)
-        except BaseException as exc:  # noqa: BLE001 - asserted on the test thread
-            with load_lock:
-                errors.append(exc)
+        except BaseException:
             all_collided.set()
             start.abort()
+            raise
 
-    threads = [threading.Thread(target=worker) for _ in range(8)]
-    try:
-        for thread in threads:
-            thread.start()
-        start.wait(timeout=GUARD)
-        for thread in threads:
-            thread.join(timeout=GUARD)
-    except BaseException:
-        all_collided.set()
-        start.abort()
-        for thread in threads:
-            if thread.ident is not None:
-                thread.join(timeout=GUARD)
-        raise
+    # Each worker's timed waits stay within the 5 s a join used to allow.
+    run_threads([worker for _ in range(8)], within=5)
 
-    assert all(not thread.is_alive() for thread in threads)
-    assert errors == [], errors
     assert watched_lock.timeouts == []
     assert results == [16] * 8
     assert load_count == 1
@@ -345,9 +338,8 @@ def test_concurrent_sharded_reserves_never_exceed_global_cap() -> None:
     per_shard_credit = 40
     estimate = 10
     store, database, key = _seed([per_shard_credit] * shard_count)
-    start = threading.Barrier(65)
+    start = StartBarrier(64)
     outcomes: list[str] = []
-    errors: list[BaseException] = []
     outcomes_lock = threading.Lock()
 
     def worker(index: int) -> None:
@@ -356,7 +348,7 @@ def test_concurrent_sharded_reserves_never_exceed_global_cap() -> None:
                 shard_count,
                 rng=random.Random(index),  # noqa: S311 - deterministic test distribution
             )
-            start.wait(timeout=GUARD)
+            start.wait()
             result = _authorize(
                 store,
                 workspace_id="ws-sharded",
@@ -367,26 +359,12 @@ def test_concurrent_sharded_reserves_never_exceed_global_cap() -> None:
             )
             with outcomes_lock:
                 outcomes.append(result["outcome"])
-        except BaseException as exc:  # noqa: BLE001 - asserted on the test thread
-            with outcomes_lock:
-                errors.append(exc)
+        except BaseException:
             start.abort()
+            raise
 
-    threads = [threading.Thread(target=worker, args=(index,)) for index in range(64)]
-    try:
-        for thread in threads:
-            thread.start()
-        start.wait(timeout=GUARD)
-    except BaseException:
-        start.abort()
-        raise
-    finally:
-        for thread in threads:
-            if thread.ident is not None:
-                thread.join(timeout=GUARD)
-                assert not thread.is_alive()
-
-    assert errors == [], errors
+    # Each worker's timed waits stay within the 15 s a join used to allow.
+    run_threads([lambda index=index: worker(index) for index in range(64)], within=15)
 
     capacity = shard_count * per_shard_credit // estimate
     assert outcomes.count(AuthorizeOutcome.ACCEPTED) == capacity

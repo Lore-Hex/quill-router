@@ -678,9 +678,9 @@ def test_rebalance_cooldown_returns_retryable_error_not_false_402(
     assert cooldown_checks == [True, False, False, False, False, False, False, True]
     assert clock.sleeps == [0.25, 0.25, 0.25, 0.25]
 
-    # A zero cooldown permits back-to-back repairs without advancing the clock.
+    # A zero cooldown permits back-to-back repairs without advancing the clock,
+    # the repair just recorded included: the setting applies to it at once.
     monkeypatch.setattr(rebalance_mod, "REBALANCE_COOLDOWN_SECONDS", 0.0)
-    store._rebalance_last_attempt.clear()
     for label, expected_calls in (("zero-first", 3), ("zero-second", 4)):
         database.reservations.clear()
         database.reservation_idemp.clear()

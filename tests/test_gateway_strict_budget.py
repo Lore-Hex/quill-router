@@ -1,13 +1,23 @@
+from collections.abc import Iterator
+
 import pytest
 from fastapi.testclient import TestClient
 
 from tests.fakes.spanner import make_fake_store
-from tests.real_time_free import FakeClock
+from tests.real_time_free import FakeClock, family_logs
 from trusted_router import storage_gcp, storage_gcp_io, strict_budget
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.storage import configure_store
 from trusted_router.strict_budget import strict_budget_slot
+
+
+@pytest.fixture
+def caplog(caplog: pytest.LogCaptureFixture) -> Iterator[pytest.LogCaptureFixture]:
+    """pytest's caplog, holding only the lines of the threads this test runs:
+    a line another test's leftover thread writes is not this test's."""
+    with family_logs(caplog.handler):
+        yield caplog
 
 
 def test_strict_gateway_holds_refund_and_backpressure(

@@ -448,7 +448,7 @@ def test_spanner_prepaid_generation_concurrent_first_calls_queue_one_row(
         with lock:
             results.append((cost, recorded))
 
-    run_threads([lambda: worker(10_000), lambda: worker(20_000)], db=database)
+    run_threads([lambda: worker(10_000), lambda: worker(20_000)], within=120, db=database)
     assert sorted(recorded for _cost, recorded in results) == [False, True]
     assert database.aborts >= 1
     # The stored record and the one queued Activity row are those of the

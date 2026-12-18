@@ -586,13 +586,17 @@ def test_a_stale_plane_record_is_labelled_and_keeps_the_page_out_of_caches(
         page = client.get("/trust")
         stale_routes = [client.get(f"/trust/{stale}-release.json"), client.get(text[stale])]
         live_routes = [client.get(f"/trust/{live}-release.json"), client.get(text[live])]
+        # Well inside the stale window, not only at its start, the record is
+        # still served stale.
+        clock.advance(0.1)
+        stale_routes += [client.get(f"/trust/{stale}-release.json"), client.get(text[stale])]
 
     assert first.headers["x-trustedrouter-release-status"] == "live"
     for response in stale_routes:
         assert response.status_code == 200
         assert response.headers["x-trustedrouter-release-status"] == "stale"
         assert response.headers["cache-control"] == "no-store"
-    assert stale_routes[1].text == f"{measurement[stale]}\n"
+    assert stale_routes[1].text == stale_routes[3].text == f"{measurement[stale]}\n"
     for response in live_routes:
         assert response.headers["x-trustedrouter-release-status"] == "live"
         assert response.headers["cache-control"] == "max-age=60, public"

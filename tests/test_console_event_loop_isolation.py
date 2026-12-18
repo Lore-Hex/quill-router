@@ -184,6 +184,9 @@ def test_authenticated_support_mail_is_sent_off_event_loop(monkeypatch: pytest.M
     monkeypatch.setattr("trusted_router.routes.public.get_email_service", lambda settings: Mail())
 
     async def scenario() -> None:
+        # The loop's clock moves only on its own timers, so no request
+        # deadline (the body read's) can run out on a slow machine; none ran.
+        began = asyncio.get_running_loop().time()
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://testserver",
             cookies={"tr_session": token},
@@ -194,8 +197,9 @@ def test_authenticated_support_mail_is_sent_off_event_loop(monkeypatch: pytest.M
             )
         assert response.status_code == 200
         assert len(send_threads) == 1 and send_threads[0] != threading.get_ident()
+        assert asyncio.get_running_loop().time() == began
 
-    asyncio.run(scenario())
+    asyncio.run(scenario(), loop_factory=FakeTimeLoop)
 
 
 def test_anonymous_partner_inquiry_mail_is_sent_off_event_loop(
@@ -223,6 +227,9 @@ def test_anonymous_partner_inquiry_mail_is_sent_off_event_loop(
     monkeypatch.setattr("trusted_router.routes.public.get_email_service", mail)
 
     async def scenario() -> None:
+        # The loop's clock moves only on its own timers, so no request
+        # deadline (the body read's) can run out on a slow machine; none ran.
+        began = asyncio.get_running_loop().time()
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://testserver",
         ) as client:
@@ -232,8 +239,9 @@ def test_anonymous_partner_inquiry_mail_is_sent_off_event_loop(
             )
         assert response.status_code == 200
         assert len(threads) == 2 and threading.get_ident() not in threads
+        assert asyncio.get_running_loop().time() == began
 
-    asyncio.run(scenario())
+    asyncio.run(scenario(), loop_factory=FakeTimeLoop)
 
 
 def test_no_async_function_builds_the_mail_service_on_the_event_loop() -> None:
@@ -452,6 +460,9 @@ def test_http_rate_limit_never_schedules_durable_store_work(
     monkeypatch.setattr(InMemoryStore, "hit_rate_limit", reject_store_hit)
 
     async def scenario() -> None:
+        # The loop's clock moves only on its own timers, so no request
+        # deadline (the body read's) can run out on a slow machine; none ran.
+        began = asyncio.get_running_loop().time()
         loop_thread = threading.get_ident()
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(
@@ -466,8 +477,9 @@ def test_http_rate_limit_never_schedules_durable_store_work(
             assert response.status_code == 400
             assert threading.get_ident() == loop_thread
             assert store_calls == 0
+        assert asyncio.get_running_loop().time() == began
 
-    asyncio.run(scenario())
+    asyncio.run(scenario(), loop_factory=FakeTimeLoop)
 
 
 def test_public_read_rate_limit_stays_inline(
@@ -487,6 +499,9 @@ def test_public_read_rate_limit_stays_inline(
     )
 
     async def scenario() -> None:
+        # The loop's clock moves only on its own timers, so no request
+        # deadline (the body read's) can run out on a slow machine; none ran.
+        began = asyncio.get_running_loop().time()
         loop_thread = threading.get_ident()
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(
@@ -496,5 +511,6 @@ def test_public_read_rate_limit_stays_inline(
             response = await client.get("/v1/models")
         assert response.status_code == 200
         assert seen_threads == [loop_thread]
+        assert asyncio.get_running_loop().time() == began
 
-    asyncio.run(scenario())
+    asyncio.run(scenario(), loop_factory=FakeTimeLoop)

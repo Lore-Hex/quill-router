@@ -260,7 +260,7 @@ def test_spanner_creation_inventory_and_concurrent_owner_limit() -> None:
         with results_lock:
             results.append(outcome)
 
-    run_threads([lambda name=name: create(name) for name in ("a", "b")], db=database)
+    run_threads([lambda name=name: create(name) for name in ("a", "b")], within=10, db=database)
     assert sorted(results) == ["created", "limited"]
     assert len(database.typed["tr_owner_workspace"]) == 1
     persisted = store.get_user(owner.id)

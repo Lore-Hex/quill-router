@@ -62,7 +62,7 @@ def _typed(db, ws: str) -> dict:
 
 
 def _run_workers(targets: Sequence[Callable[[], object]], db: Any) -> None:
-    run_threads(targets, db=db)
+    run_threads(targets, within=10, db=db)
 
 
 def test_conditional_reserve_accepts_until_exhausted() -> None:

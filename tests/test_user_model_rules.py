@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 from fastapi import HTTPException
 
-from tests.real_time_free import GUARD, FakeTimeLoop
+from tests.real_time_free import GUARD, FakeTimeLoop, unwatched
 from trusted_router.config import Settings
 from trusted_router.services.safe_egress import (
     aassert_public_url,
@@ -260,8 +260,11 @@ def test_async_resolve_runs_off_the_event_loop(
             loop.call_soon_threadsafe(entered.set)
             if tid == loop_thread:
                 worker_errors.append("getaddrinfo ran on the event loop thread")
-            elif not release.wait(timeout=GUARD):
-                worker_errors.append("getaddrinfo release wait timed out")
+            else:
+                # The test holds the lookup while it shows the loop turning.
+                with unwatched():
+                    if not release.wait(timeout=GUARD):
+                        worker_errors.append("getaddrinfo release wait timed out")
             return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("8.8.8.8", 0))]
 
         monkeypatch.setattr(
@@ -273,28 +276,32 @@ def test_async_resolve_runs_off_the_event_loop(
         monkeypatch.setattr(safe_egress, "RESOLVE_TIMEOUT_SECONDS", None)
 
         began = loop.time()
-        task = asyncio.create_task(aresolve_public_or_reject("slow.example"))
-        task.add_done_callback(lambda _: entered.set())
+        with loop.watch_executor() as executor_waits:
+            task = asyncio.create_task(aresolve_public_or_reject("slow.example"))
+            task.add_done_callback(lambda _: entered.set())
 
-        async def heartbeat() -> None:
-            nonlocal ticks
-            await entered.wait()
-            assert not task.done(), "resolve returned before getaddrinfo finished"
-            for _ in range(5):
-                await asyncio.sleep(0.01)
-                ticks += 1
-                assert not task.done(), "resolve returned without awaiting getaddrinfo"
-            release.set()
+            async def heartbeat() -> None:
+                nonlocal ticks
+                await entered.wait()
+                assert not task.done(), "resolve returned before getaddrinfo finished"
+                for _ in range(5):
+                    await asyncio.sleep(0.01)
+                    ticks += 1
+                    assert not task.done(), "resolve returned without awaiting getaddrinfo"
+                release.set()
 
-        beat = asyncio.create_task(heartbeat())
-        try:
-            await asyncio.gather(task, beat)
-        finally:
-            release.set()
-            if not beat.done():
-                beat.cancel()
-            await asyncio.gather(task, beat, return_exceptions=True)
-        assert loop.time() - began == pytest.approx(0.05)
+            beat = asyncio.create_task(heartbeat())
+            try:
+                await asyncio.gather(task, beat)
+            finally:
+                release.set()
+                if not beat.done():
+                    beat.cancel()
+                await asyncio.gather(task, beat, return_exceptions=True)
+            # Only the heartbeat's five ticks: a timed wait in the lookup's
+            # thread would move the loop's clock too.
+            assert loop.time() - began == pytest.approx(0.05)
+            assert executor_waits.waits == []
 
     asyncio.run(scenario(), loop_factory=FakeTimeLoop)
     assert worker_errors == []

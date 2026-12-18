@@ -19,7 +19,14 @@ from typing import Any
 
 import pytest
 
-from tests.real_time_free import GUARD, FakeClock, WaitRecorder, WatchingLock, record_waits
+from tests.real_time_free import (
+    GUARD,
+    FakeClock,
+    WaitRecorder,
+    WatchingLock,
+    record_waits,
+    unwatched,
+)
 from trusted_router import workspace_billing_gate as gate_module
 from trusted_router.config import Settings
 from trusted_router.workspace_billing_gate import (
@@ -61,9 +68,20 @@ def _start_checked(
     waits: WaitRecorder | None = None,
     **kwargs: Any,
 ) -> threading.Thread:
+    """Start target on a thread whose failure lands in errors. With waits,
+    the thread is the test's recorder's; without, it runs under a recorder
+    of its own, and its timed waits must total no more than the 10 s a join
+    of it used to allow."""
+
     def run() -> None:
         try:
-            target(*args, **kwargs)
+            if waits is not None:
+                target(*args, **kwargs)
+                return
+            with record_waits(clock=FakeClock(1000.375)) as own:
+                target(*args, **kwargs)
+            spent = sum(own.waits)
+            assert spent <= 10, f"a caller's timed waits took {spent:.3f}s of virtual time, over 10s"
         except BaseException as exc:  # noqa: BLE001 - asserted on the test thread
             with errors_lock:
                 errors.append(exc)
@@ -82,7 +100,9 @@ class _BlockingEvent:
 
     def wait(self, timeout: float | None = None) -> bool:
         self._entered.put(timeout)
-        return self._event.wait(GUARD if timeout is None else timeout)
+        # The test releases the slot; the wait for it is the test's.
+        with unwatched():
+            return self._event.wait(GUARD if timeout is None else timeout)
 
     def set(self) -> None:
         self._event.set()
@@ -238,7 +258,8 @@ def test_a_first_caller_counts_toward_the_same_waiter_cap(
     def park() -> None:
         tok, _ = _acquire(gate, max_waiters=2)
         try:
-            assert done.wait(GUARD)
+            with unwatched():
+                assert done.wait(GUARD)
         finally:
             if tok is not None:
                 gate.release(WS, tok, width=1)
@@ -287,7 +308,8 @@ def test_width_bounds_the_holders_and_the_rest_wait(monkeypatch: pytest.MonkeyPa
                 if inside == 2:
                     two_inside.set()
             try:
-                assert release.wait(GUARD)
+                with unwatched():
+                    assert release.wait(GUARD)
             finally:
                 with lock:
                     inside -= 1
@@ -360,7 +382,8 @@ def test_one_workspace_parks_at_most_its_cap_and_the_next_caller_runs_at_once(
     def park() -> None:
         tok, _ = _acquire(gate, max_waiters=2)
         try:
-            assert done.wait(GUARD)
+            with unwatched():
+                assert done.wait(GUARD)
         finally:
             if tok is not None:
                 gate.release(WS, tok, width=1)
@@ -407,7 +430,8 @@ def test_the_process_parks_at_most_its_total_and_other_workspaces_are_not_blocke
     def park(subject: str) -> None:
         tok, _ = _acquire(gate, subject)
         try:
-            assert done.wait(GUARD)
+            with unwatched():
+                assert done.wait(GUARD)
         finally:
             if tok is not None:
                 gate.release(subject, tok, width=1)
@@ -646,6 +670,8 @@ def test_only_callers_that_waited_or_went_around_are_logged_and_never_by_id(
     main_tid = threading.get_ident()
     with _timeout_gate() as (gate, _clock, waits):
         caplog.set_level(logging.INFO, logger=gate_module.__name__)
+        # Every logger's records, at every level, for the privacy check below.
+        caplog.set_level(logging.DEBUG)
         outcomes: list[str] = []
 
         def late() -> None:
@@ -675,6 +701,12 @@ def test_only_callers_that_waited_or_went_around_are_logged_and_never_by_id(
         "workspace_billing_gate", TIMEOUT, "authorize", 0,
     )
     assert WS not in repr(record.__dict__)
+    # Nor does any other record the two threads wrote, through any logger.
+    participants = {main_tid, thread.ident}
+    for other in caplog.records:
+        if other.thread in participants:
+            assert WS not in other.getMessage()
+            assert WS not in repr(other.__dict__)
 
 
 def test_a_failure_to_write_the_line_never_stops_the_transaction(

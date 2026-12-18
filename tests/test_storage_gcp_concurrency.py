@@ -62,7 +62,7 @@ def test_concurrent_stripe_credit_is_idempotent_under_retries() -> None:
         with results_lock:
             results.append(result)
 
-    run_threads([credit_once for _ in range(n)], db=db)
+    run_threads([credit_once for _ in range(n)], within=10, db=db)
 
     assert results.count(True) == 1, results
     assert results.count(False) == n - 1, results
@@ -100,7 +100,7 @@ def test_concurrent_wallet_challenge_issuance_keeps_only_one_active_nonce(
         with results_lock:
             nonces.append(nonce)
 
-    run_threads([lambda index=index: issue(index) for index in range(n)], db=db)
+    run_threads([lambda index=index: issue(index) for index in range(n)], within=10, db=db)
 
     assert len([key for key in db.rows if key[0] == "wallet_challenge"]) == 1
     assert len([key for key in db.rows if key[0] == "wallet_challenge_lookup"]) == 1
@@ -144,7 +144,7 @@ def test_concurrent_key_limit_reservations_do_not_overspend() -> None:
         with lock:
             successes.append(True)
 
-    run_threads([reserve_once for _ in range(n)], db=db)
+    run_threads([reserve_once for _ in range(n)], within=10, db=db)
 
     assert successes.count(True) == 5, successes
     assert successes.count(False) == 1, successes

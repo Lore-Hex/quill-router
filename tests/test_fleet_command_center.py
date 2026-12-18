@@ -296,7 +296,9 @@ def test_concurrent_heartbeat_calls_write_one_bucket(
         with state_lock:
             workers.add(tid)
         try:
-            record_heartbeat(target, settings=settings)
+            # write_heartbeat, not record_heartbeat: that one logs a failure
+            # and returns, which would hide a failed call here.
+            fleet.write_heartbeat(target, settings=settings)
         finally:
             with state_lock:
                 workers.discard(tid)

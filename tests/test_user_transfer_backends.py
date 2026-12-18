@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import os
 import threading
@@ -321,25 +322,37 @@ def test_daily_cap_races_across_owned_workspaces(
     backend_name: str, pass_now: bool,
 ) -> None:
     dsn = ""
-    if backend_name == "memory":
-        store: Any = InMemoryStore()
-    elif backend_name == "spanner":
-        store, _ = make_fake_store()
-    else:
-        dsn = os.environ.get("TR_CONFORMANCE_POSTGRES_DSN") or ""
-        if not dsn:
-            pytest.skip("concurrent Postgres transactions need TR_CONFORMANCE_POSTGRES_DSN")
-        # Its own schema. Another test's schema setup on the shared server
-        # (ALTER TABLE ... IF NOT EXISTS) takes its table's lock even when
-        # nothing changes; queued behind this test's open transaction, it would
-        # hold the other transfer behind it, which then never waits on this one.
-        private_schema = f"race_{uuid.uuid4().hex}"
-        with psycopg.connect(dsn, autocommit=True) as admin:
-            admin.execute(psycopg.sql.SQL("CREATE SCHEMA {}").format(psycopg.sql.Identifier(private_schema)))
-        server_dsn, dsn = dsn, make_conninfo(dsn, options=f"-c search_path={private_schema}")
-        store = PostgresStore(dsn)
+    # Undone in reverse: the store's close, then its schema's drop, which is
+    # tried even when the close raises.
+    cleanup = contextlib.ExitStack()
     try:
-        if backend_name == "postgres":
+        if backend_name == "memory":
+            store: Any = InMemoryStore()
+        elif backend_name == "spanner":
+            store, _ = make_fake_store()
+        else:
+            dsn = os.environ.get("TR_CONFORMANCE_POSTGRES_DSN") or ""
+            if not dsn:
+                pytest.skip("concurrent Postgres transactions need TR_CONFORMANCE_POSTGRES_DSN")
+            # Its own schema. Another test's schema setup on the shared server
+            # (ALTER TABLE ... IF NOT EXISTS) takes its table's lock even when
+            # nothing changes; queued behind this test's open transaction, it
+            # would hold the other transfer behind it, which then never waits
+            # on this one.
+            schema_name = f"race_{uuid.uuid4().hex}"
+            private_schema = psycopg.sql.Identifier(schema_name)
+            server_dsn = dsn
+            with psycopg.connect(server_dsn, autocommit=True) as admin:
+                admin.execute(psycopg.sql.SQL("CREATE SCHEMA {}").format(private_schema))
+
+            def drop_schema() -> None:
+                with psycopg.connect(server_dsn, autocommit=True) as admin:
+                    admin.execute(psycopg.sql.SQL("DROP SCHEMA {} CASCADE").format(private_schema))
+
+            cleanup.callback(drop_schema)
+            dsn = make_conninfo(server_dsn, options=f"-c search_path={schema_name}")
+            store = PostgresStore(dsn)
+            cleanup.callback(store.close)
             store.apply_schema()
         unique = uuid.uuid4().hex
         when = dt.datetime(2026, 12, 15, 12, 0, 0, tzinfo=dt.UTC)
@@ -470,12 +483,7 @@ def test_daily_cap_races_across_owned_workspaces(
         assert sum(live_credit_summary(wid, store=store)["available"] for wid in senders) == 18_000_000
         assert sum(live_credit_summary(wid, store=store)["available"] for wid in recipients) == 2_000_000
     finally:
-        if backend_name == "postgres":
-            store.close()
-            with psycopg.connect(server_dsn, autocommit=True) as admin:
-                admin.execute(
-                    psycopg.sql.SQL("DROP SCHEMA {} CASCADE").format(psycopg.sql.Identifier(private_schema))
-                )
+        cleanup.close()
 
 
 @pytest.mark.parametrize("backend_name", ["memory", "postgres", "spanner"])

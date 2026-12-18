@@ -634,7 +634,14 @@ def deterministic_body_budget(monkeypatch: pytest.MonkeyPatch) -> None:
     from trusted_router import request_body_limit
 
     async def receive_without_elapsed_budget(awaitable: Any, timeout: float | None) -> Any:
-        del timeout
+        # The loop's clock stands still here, so no positive timeout can run
+        # out; one that is already spent (zero or less) ends the receive at
+        # once, as asyncio.wait_for's does.
+        if timeout is not None and timeout <= 0:
+            close = getattr(awaitable, "close", None)
+            if close is not None:
+                close()
+            raise TimeoutError
         return await awaitable
 
     monkeypatch.setattr(

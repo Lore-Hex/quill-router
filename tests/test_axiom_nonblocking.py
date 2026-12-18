@@ -116,6 +116,7 @@ def test_emitting_does_not_wait_for_the_shipper() -> None:
     test_thread_id = threading.get_ident()
     emitting_thread_ids: list[int] = []
     emit_errors: list[BaseException] = []
+    monitor_errors: list[BaseException] = []
     emit_returned = threading.Event()
 
     def emit_record() -> None:
@@ -132,8 +133,13 @@ def test_emitting_does_not_wait_for_the_shipper() -> None:
         original_monitor = listener._monitor
 
         def watched_monitor() -> None:
-            with waits.watch_current():
-                original_monitor()
+            # The shipping thread's own failures are kept for the test thread,
+            # not left to an unhandled-thread warning.
+            try:
+                with waits.watch_current():
+                    original_monitor()
+            except BaseException as exc:  # noqa: BLE001 - asserted on the test thread
+                monitor_errors.append(exc)
 
         listener._monitor = watched_monitor  # type: ignore[method-assign]
         listener.start()
@@ -161,6 +167,7 @@ def test_emitting_does_not_wait_for_the_shipper() -> None:
             assert not worker.is_alive(), "shipper worker did not stop"
 
     assert emit_errors == []
+    assert monitor_errors == []
     assert waits.waits == []
     assert sum(waits.waits) == 0
     assert shipper.errors == []

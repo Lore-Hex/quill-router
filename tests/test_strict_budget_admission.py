@@ -3,7 +3,7 @@ from threading import BoundedSemaphore
 
 import pytest
 
-from tests.real_time_free import GUARD, FakeClock
+from tests.real_time_free import GUARD, FakeClock, record_waits, unwatched
 from trusted_router.schemas import CreateKeyRequest, PatchKeyRequest
 from trusted_router.services.keyed_admission import KeyedConcurrencyAdmission
 from trusted_router.storage_gcp_counters import key_usage_shard_count
@@ -259,13 +259,19 @@ def test_strict_waiting_thread_leaves_other_keys_available(monkeypatch):
         def sleep(self, seconds):
             waits.append(seconds)
             waiting.set()
-            assert proceed.wait(timeout=GUARD)
+            # The test holds the poll until the other slot has been taken.
+            with unwatched():
+                assert proceed.wait(timeout=GUARD)
 
     monkeypatch.setattr(strict_budget, "time", Clock())
 
     def contender():
-        with strict_budget_slot("hot"):
-            assert limiter.count("hot") == 1
+        with record_waits(clock=FakeClock(1000.375)) as own:
+            with strict_budget_slot("hot"):
+                assert limiter.count("hot") == 1
+        # Any other timed wait of the contender's stays within the 2 s its
+        # result used to be waited for.
+        assert sum(own.waits) <= 2, own.waits
 
     with ThreadPoolExecutor(max_workers=1) as executor:
         try:

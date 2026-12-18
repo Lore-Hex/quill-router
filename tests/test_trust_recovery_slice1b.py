@@ -270,7 +270,7 @@ def test_concurrent_replay_debits_once() -> None:
         with results_lock:
             results.append(outcome)
 
-    run_threads([apply, apply], db=database)
+    run_threads([apply, apply], within=10, db=database)
 
     assert sorted(results) == ["applied", "replay"]
     assert _balance(database, workspace_id) == 500
