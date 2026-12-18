@@ -1377,7 +1377,8 @@ jobs:
           canonical_release = json.loads(Path("/tmp/canonical_trust_release.body").read_text())
           support_page = Path("/tmp/support.body").read_text()
 
-          assert "help@trustedrouter.com" in support_page
+          assert "help@" not in support_page.lower()
+          assert 'href="/providers/marketplace"' in support_page
           assert 'id="support-inquiry"' in support_page
           assert any(item["id"] == "us-central1" for item in regions), regions
           assert any(item["id"] == "europe-west4" for item in regions), regions

@@ -8,7 +8,7 @@ test("provider contact opens the support form on the provider category", async (
   // and security mailboxes and example placeholders. This reads the DOM after
   // every script has run, so an address a script decoded would show here.
   const html = await page.content();
-  const allowed = new Set(["help@trustedrouter.com", "security@trustedrouter.com"]);
+  const allowed = new Set(["security@trustedrouter.com"]);
   for (const address of html.match(/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g) || []) {
     const lower = address.toLowerCase();
     expect(allowed.has(lower) || lower.endsWith(".example"), lower).toBe(true);
