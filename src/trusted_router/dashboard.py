@@ -1661,7 +1661,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     ),
     "free-llm-api": PublicPage(
         template="public/free_llm_api.html",
-        title="Free LLM API",
+        title="Free LLM API Key: Free Starter Credit, No Card",
         description=(
             f"Get a free LLM API key and {STARTER_CREDIT_OFFER}. No card required. "
             "After that, pay per token through one OpenAI-compatible API."

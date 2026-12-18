@@ -1,4 +1,6 @@
 {% extends "public/_base.html" %}
+{# The search title is longer; the page keeps the short heading. #}
+{% set heading = "Free LLM API" %}
 {% block head_extra %}<link rel="stylesheet" href="/static/quickstart.css?v={{ static_version|default('local') }}">{% endblock %}
 {% block body_attributes %}class="router-guide-page free-llm-api-page"{% endblock %}
 {# The page sentence already names the starter credit and no card. #}
