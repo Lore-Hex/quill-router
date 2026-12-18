@@ -602,7 +602,31 @@ locals {
   #   any node has run this, no node goes below 0a9419f01. Roll back to
   #   0a9419f01, one drained node at a time, and only while the control plane
   #   does not send the counts.
-  fastpath_release        = "8e2c7e6117bf678a93a52836e8108487236eb143"
+  # 471976a3c (#3654, #3661): the readers of step 6 of
+  #   docs/design/fast-admission-terminals.md, and a Spanner connection that
+  #   died is dropped sooner. The main changes on a node:
+  #   - a Spanner connection whose keepalive ping, or data sent, goes
+  #     unanswered is closed after 5 seconds, not 20, and the switch read and
+  #     the edge's boot read have a second try when the first takes 500 ms.
+  #     Three new flags hold these; the unit passes none;
+  #   - every reader takes a terminal's answer digest, and a settle's origin
+  #     and publish interval. The three switches that send or record them
+  #     between nodes (AnswerDigest, SendOrigin, RecordOrigin) are off. The
+  #     drain log and the record topic carry what they are given without a
+  #     switch;
+  #   - the drain log raises a lease's allocation once at most for an
+  #     authorization, not once for each body of it;
+  #   - the edge's read-back and its shadow read
+  #     tr_gateway_authorization.lease_mark, which nothing writes yet.
+  #   Every column it reads or writes was in production before this pin. The
+  #   order of the roll, and what must wait for it, are in
+  #   docs/runbooks/fastpath-deploy.md, "A record field the auditors must read
+  #   first": the nodes, then the load generator, which states an origin that
+  #   a front door of the release before refuses. The way back is to
+  #   8e2c7e611, in the order that section and "Taking a pinned release" give:
+  #   the router's reaper and mark writers and every sender of an origin
+  #   before any node.
+  fastpath_release        = "471976a3cab9f3516ca69dbf3c887110c6c679f6"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -620,6 +644,10 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "471976a3cab9f3516ca69dbf3c887110c6c679f6" = {
+      fastpath   = "b615de24e83cc42d894b0c1889acb8093925267960281c30ba735740dded5515"
+      sha256sums = "8829451e0607736f1d4c3150e1e27241f4ab2878960a075fdcb9115c69157ac7"
+    }
     "8e2c7e6117bf678a93a52836e8108487236eb143" = {
       fastpath   = "00050954a206cf6fe1a98296fd0cd813bdb30b1560fc514e440fb1820d608105"
       sha256sums = "811d53b38fc56630248142f98b7d508464c2c4d30385d0b1c96c5288898e42f0"
