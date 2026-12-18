@@ -84,6 +84,7 @@ usage: billing_5xx_lease_headroom.py REQUESTS_JSON LINES_JSON [OVERLAP_JSON]
        billing_5xx_lease_headroom.py --count JSON
        billing_5xx_lease_headroom.py --line-cutoff REQUESTS_JSON CUTOFF
        billing_5xx_lease_headroom.py --merge SEEN_JSON NEW_JSON
+       billing_5xx_lease_headroom.py --overlap-evidence REQUESTS_JSON LINES_JSON CUTOFF
   REQUESTS_JSON: gcloud logging read --format=json of the authorize,
                  heartbeat and settle 503s
   LINES_JSON:    gcloud logging read --format=json of the app's lines
@@ -92,6 +93,8 @@ usage: billing_5xx_lease_headroom.py REQUESTS_JSON LINES_JSON [OVERLAP_JSON]
                  that may be one of theirs excuses no other request.
 --merge prints every entry of either file, so a 503 an earlier read returned
 still counts when a later read leaves it out.
+--overlap-evidence prints the marks written after CUTOFF and the requests each
+may excuse; a pass that rests on them is confirmed by a read that finds the same.
 Exits 0 when every 503 is paired, 1 when any is not (printing those), 2 on
 unreadable input or setting, and 3 when more heartbeat or settle 503s are
 paired than their allowance excuses (no read of the lines can pass that).
@@ -296,6 +299,28 @@ def line_cutoff(requests: list[dict[str, Any]], base_cutoff: str) -> str:
     return format_timestamp_ns(latest_ns)
 
 
+def overlap_evidence(
+    requests: list[dict[str, Any]], lines: list[dict[str, Any]], cutoff: str,
+) -> list[list[Any]]:
+    """Each mark written after the cutoff inside the window of a request that
+    started by it, with that request. Only such a mark can belong to a request
+    that started after the cutoff, whose own log may still be on its way."""
+    cutoff_ns = parse_timestamp_ns(cutoff)
+    if cutoff_ns is None:
+        raise ValueError(f"invalid cutoff: {cutoff!r}")
+    windows = [eligible for entry in requests if (eligible := _eligible_request(entry)) is not None]
+    evidence: set[tuple[str, str, int, int, int]] = set()
+    for entry in lines:
+        kind, trace = line_kind(entry), line_trace(entry)
+        ts = parse_timestamp_ns(entry.get("timestamp"))
+        if kind is None or trace is None or ts is None or ts <= cutoff_ns:
+            continue
+        for other_trace, route, start, end in windows:
+            if other_trace == trace and route == _ROUTE_BY_KIND[kind] and start <= ts <= end:
+                evidence.add((trace, route, start, end, ts))
+    return [list(item) for item in sorted(evidence)]
+
+
 def merge(seen: list[dict[str, Any]], new: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Every entry of either read: an entry both returned once, and equal
     entries as many times as the read that returned more of them."""
@@ -419,6 +444,13 @@ def main(argv: list[str]) -> int:
     if len(argv) == 4 and argv[1] == "--line-cutoff":
         try:
             print(line_cutoff(_load(argv[2]), argv[3]))
+        except (OSError, ValueError) as exc:
+            print(f"unreadable gate input: {exc}", file=sys.stderr)
+            return 2
+        return 0
+    if len(argv) == 5 and argv[1] == "--overlap-evidence":
+        try:
+            print(json.dumps(overlap_evidence(_load(argv[2]), _load(argv[3]), argv[4])))
         except (OSError, ValueError) as exc:
             print(f"unreadable gate input: {exc}", file=sys.stderr)
             return 2

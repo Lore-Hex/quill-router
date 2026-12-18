@@ -3074,6 +3074,34 @@ def test_a_mark_of_a_request_after_the_cutoff_excuses_no_request_before_it(tmp_p
         assert "httpRequest.status=503" in query
 
 
+def test_each_new_mark_after_the_cutoff_needs_a_confirming_read_of_its_own(tmp_path: Path) -> None:
+    """The first pass rests on one mark. Its confirming read brings another
+    503 and the mark of that trace's retry, whose log comes a read later."""
+    marked, unmarked = _settle_503(OTHER_TRACE, latency="0.100s"), _settle_503(TRACE, latency="0.240s")
+    first = [(-50_000_000, marked)]
+    both = [*first, (-50_000_000, unmarked)]
+    own_mark = (40_000_000, _settle_frontdoor_failed_line_entry(OTHER_TRACE))
+    retry_mark = (150_000_000, _settle_frontdoor_failed_line_entry(TRACE))
+    retry = (100_000_000, _settle_503(TRACE, latency="0.080s"))
+    for name, requests, lines, overlaps, expected, reads in (
+        ("late_retry_log", [first, both], [[own_mark], [own_mark, retry_mark]], [[], [], [retry]], 1, 4),
+        ("no_retry", [first, both], [[own_mark], [own_mark, retry_mark]], [[]], 0, 3),
+        # Marks that come and go are never confirmed: the gate stops, and fails.
+        ("flapping", [both], [[own_mark, retry_mark], [own_mark, retry_mark, (151_000_000, retry_mark[1])]] * 4, [[]], 1, 3),
+        # A mark written before the cutoff cannot be a later request's.
+        ("mark_before_cutoff", [first], [[(-10_000_000, own_mark[1])]], [[]], 0, 1),
+    ):
+        work = tmp_path / name
+        work.mkdir()
+        result, _calls, state = _run_cutoff_relative_gate(
+            work, request_attempts=requests, line_attempts=lines, overlaps=overlaps,
+            env={"TR_BILLING_5XX_LINE_RETRIES": "1"},
+        )
+        assert result.returncode == expected, (name, result.stdout, result.stderr)
+        assert state["requests"] == reads, name
+        assert ("kept changing" in result.stdout) is (name == "flapping")
+
+
 @pytest.mark.parametrize("later", [[], [OTHER_TRACE]])
 def test_a_503_one_read_returned_still_counts_when_a_later_read_leaves_it_out(
     tmp_path: Path, later: list[str],

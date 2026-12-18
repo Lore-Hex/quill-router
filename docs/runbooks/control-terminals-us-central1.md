@@ -310,8 +310,9 @@ settle the fast-path front door answered `failed`
 (`billing.settle_frontdoor_failed`, capped at three per region per rollout, as
 the heartbeat retry mark is; an unmarked settle 503 gets the mark-ingestion
 retries before failing, while refund 503s and other settle 5xx fail at once).
-A 503 any read of one gate call returned counts for the rest of it, and a mark
-that a 503 started after the cutoff may have written excuses nothing.
+The gate judges 503s that started by its cutoff. Once one read returns such a
+503, it counts for the rest of that gate call. A mark that a 503 started after
+the cutoff may have written excuses nothing.
 Do not loosen it further for
 centralization. Once terminals centralize, non-Iowa regions see fewer terminal
 calls; a clean regional gate can mean no traffic, not healthy terminal billing.
