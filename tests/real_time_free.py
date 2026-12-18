@@ -54,8 +54,9 @@ _ANYIO_START_OWNED = False
 
 class FakeClock:
     """Stands in for the time module: sleep() and advance() move it, and so
-    does a timed wait that the thread reading it made for real, because the code
-    has sleep() by a name of its own. How long a machine takes does not."""
+    does every other timed wait of the thread that reads it (metered_waits): on
+    another clock of the test, or a real one, because the code has sleep() by a
+    name of its own. How long a machine takes does not."""
 
     def __init__(self, start: float = 1000.375) -> None:
         self._lock = threading.Lock()
@@ -65,7 +66,7 @@ class FakeClock:
 
     def monotonic(self) -> float:
         with self._lock:
-            return self.now + metered_waits.spent_since(self._made)
+            return self.now + metered_waits.spent_since(self._made, unless_counted_by=self)
 
     def perf_counter(self) -> float:
         return self.monotonic()
@@ -73,9 +74,17 @@ class FakeClock:
     def sleep(self, seconds: float) -> None:
         with self._lock:
             self.sleeps.append(seconds)
-            self.now += seconds
+        self.spend(seconds)
+
+    def spend(self, seconds: float, *others: FakeClock) -> None:
+        """The calling thread waits so long: these clocks move for every
+        thread, and the rest for this one."""
+        for clock in (self, *others):
+            clock.advance(seconds)
+        metered_waits.spend(seconds, self, *others)
 
     def advance(self, seconds: float) -> None:
+        """Move this clock alone."""
         with self._lock:
             self.now += seconds
 
@@ -143,51 +152,50 @@ class WaitRecorder:
         finally:
             _UNWATCHED.depth = depth
 
-    def _advance_extra_clocks(self, seconds: float) -> None:
+    def _wait(self, seconds: float) -> None:
         with self._lock:
+            self.waits.append(seconds)
             extras = tuple(self._extra_clocks)
-        for extra in extras:
-            extra.advance(seconds)
+        if seconds > 0:
+            self.clock.spend(seconds, *extras)
 
     def _on_sleep(self, seconds: float) -> None:
         if math.isnan(seconds) or seconds < 0:
             raise ValueError("sleep length must be non-negative")
-        with self._lock:
-            self.waits.append(seconds)
-            extras = tuple(self._extra_clocks)
-        self.clock.sleep(seconds)
-        for extra in extras:
-            extra.advance(seconds)
+        with self.clock._lock:
+            self.clock.sleeps.append(seconds)
+        self._wait(seconds)
 
     def _on_cond_wait(self, cond: threading.Condition, timeout: float) -> bool:
         if not cond._is_owned():  # type: ignore[attr-defined]
             raise RuntimeError("cannot wait on un-acquired lock")
         if timeout > 0:
-            with self._lock:
-                self.waits.append(timeout)
-            self.clock.advance(timeout)
-            self._advance_extra_clocks(timeout)
+            self._wait(timeout)
         return False
 
     def _on_lock_timeout(self, timeout: float) -> None:
-        with self._lock:
-            self.waits.append(timeout)
-        if timeout > 0:
-            self.clock.advance(timeout)
-            self._advance_extra_clocks(timeout)
+        self._wait(timeout)
 
     def _on_join_timeout(self, timeout: float) -> None:
         if timeout > 0:
-            with self._lock:
-                self.waits.append(timeout)
-            self.clock.advance(timeout)
-            self._advance_extra_clocks(timeout)
+            self._wait(timeout)
 
 
 def _current_recorder() -> WaitRecorder | None:
     if getattr(_UNWATCHED, "depth", 0):
         return None
     return _ACTIVE_WAITS.get(threading.current_thread())
+
+
+def _record_real_wait(seconds: float) -> None:
+    """A watched thread waited for real, by a name of its own for sleep()."""
+    recorder = _current_recorder()
+    if recorder is not None:
+        with recorder._lock:
+            recorder.waits.append(seconds)
+
+
+metered_waits.tell = _record_real_wait
 
 
 def _wrap_sleep(seconds: float) -> None:
@@ -396,7 +404,9 @@ def freeze_spanner_clock(
     run beside it (a frozen fixture) is given the module's `time` as well.
 
     On a thread watched by record_waits(), reads and sleeps delegate to that
-    recorder's clock so timed waits stay recorded.
+    recorder's clock so timed waits stay recorded. Elsewhere a test's own patch
+    of the time module applies here as it does to the rest of the application:
+    its clock is read, and its sleep() is told of each one.
     """
     from trusted_router import storage_gcp_io
 
@@ -405,18 +415,24 @@ def freeze_spanner_clock(
 
     def monotonic() -> float:
         recorder = _current_recorder()
+        if recorder is None and time.monotonic not in (_REAL_MONOTONIC, _wrap_monotonic):
+            return time.monotonic()
         return recorder.clock.monotonic() if recorder is not None else frozen.monotonic()
 
     def perf_counter() -> float:
         recorder = _current_recorder()
+        if recorder is None and time.perf_counter not in (_REAL_PERF_COUNTER, _wrap_perf_counter):
+            return time.perf_counter()
         return recorder.clock.perf_counter() if recorder is not None else frozen.perf_counter()
 
     def sleep(seconds: float) -> None:
         recorder = _current_recorder()
         if recorder is not None:
             recorder._on_sleep(seconds)
-        else:
-            frozen.sleep(seconds)
+            return
+        if time.sleep not in (_REAL_SLEEP, _wrap_sleep):
+            time.sleep(seconds)
+        frozen.sleep(seconds)
 
     monkeypatch.setattr(
         storage_gcp_io,
@@ -495,8 +511,10 @@ class FakeTimeLoop(asyncio.SelectorEventLoop):
     """An event loop whose time stands still while anything is ready to run,
     and then is the next timer's: asyncio.run(main(), loop_factory=FakeTimeLoop).
     The loop thread is watched while running so blocking timed waits also move
-    loop.time(). With no timer left it waits for another thread to call it; not
+    loop.time(), and its timers move the test's other clocks. With no timer left it waits for another thread to call it; not
     for code that waits for a thread under a timeout, which would end at once."""
+
+    spends_its_own_time = True
 
     def __init__(self) -> None:
         super().__init__()
@@ -525,7 +543,7 @@ class FakeTimeLoop(asyncio.SelectorEventLoop):
                     and not self._ready  # type: ignore[attr-defined]
                     and not self._stopping  # type: ignore[attr-defined]
                 ):
-                    self._clock.advance(timeout)
+                    self._clock.spend(timeout)
             return ready
 
         selector.select = skip
@@ -740,28 +758,34 @@ def take_late_answers() -> list[str]:
 class PatientEvent(threading.Event):
     """An event whose timed wait is for what always comes: it lasts until the
     event is set, so how long a busy machine takes to run the thread that sets
-    it decides nothing. What that thread itself spent in timed waits since the
-    event was made does: where it is all of the wait or more, the wait has run
-    out, and the test is told (take_late_answers). On a thread a recorder watches it
-    is as any other: the wait is recorded and spends the fake clock."""
+    it decides nothing. What that thread spent in timed waits since the event
+    was made, past what the waiting one did, does: where it is all of the wait
+    or more, the wait has run out, and the test is told
+    (take_late_answers); where it is less, the waiting thread is later by it.
+    On a thread a recorder watches it is as any other: the wait is recorded and
+    spends the fake clock."""
 
     def __init__(self) -> None:
         super().__init__()
         self._made = metered_waits.mark()
-        self._spent = 0.0
+        self._waits: list[metered_waits.Wait] = []
 
     def set(self) -> None:
-        self._spent = metered_waits.spent_since(self._made)
+        self._waits = metered_waits.waits_since(self._made)
         super().set()
 
     def wait(self, timeout: float | None = None) -> bool:
-        if timeout is None or timeout <= 0 or _current_recorder() is not None:
-            return super().wait(timeout)
-        if not super().wait(GUARD):
+        patient = timeout is not None and timeout > 0 and _current_recorder() is None
+        if not super().wait(GUARD if patient else timeout):
             return False
-        if self._spent >= timeout:
-            _LATE_ANSWERS.append(f"{self._spent:g} s of a wait for {timeout:g} s")
-            return False
+        if patient:
+            assert timeout is not None
+            spent = sum(wait.seconds for wait in self._waits) - metered_waits.spent_since(self._made)
+            if spent >= timeout:
+                _LATE_ANSWERS.append(f"{spent:g} s of a wait for {timeout:g} s")
+                metered_waits.spend(timeout)
+                return False
+        metered_waits.catch_up(self._waits, self._made)
         return True
 
 

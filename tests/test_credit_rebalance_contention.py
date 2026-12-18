@@ -39,6 +39,8 @@ def _seed(
     workspace_id: str = WORKSPACE_ID,
 ) -> tuple[Any, Any, Any]:
     store, database = make_fake_store()
+    # A busy machine does not outlast the window in which a count is not read again.
+    store._credit_shard_counts = CreditShardCountCache(clock=FakeClock().monotonic)
     usage = usage or [0] * len(totals)
     reserved = reserved or [0] * len(totals)
     assert len(usage) == len(totals)
@@ -813,7 +815,6 @@ def test_reject_path_refresh_dedupes_loader(monkeypatch: pytest.MonkeyPatch) -> 
         return load
 
     monkeypatch.setattr(store, "_credit_shard_count_loader", counted_factory)
-    monkeypatch.setattr(store, "_credit_shard_counts", CreditShardCountCache(clock=FakeClock().monotonic))
 
     assert _typed_authorize(store, key, estimate=70)[0] == AuthorizeOutcome.INSUFFICIENT_CREDITS
     assert _typed_authorize(store, key, estimate=70)[0] == AuthorizeOutcome.INSUFFICIENT_CREDITS

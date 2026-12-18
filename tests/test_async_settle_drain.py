@@ -5,6 +5,7 @@ import copy
 import datetime as dt
 import json
 import math
+import queue
 import threading
 import time
 from collections import Counter
@@ -222,6 +223,9 @@ def _dispatch_sleep(seconds):
 
 _SCOPED_WALL = _ThreadClockMap('time', _REAL_TIME, _dispatch_wall)
 _SCOPED_MONOTONIC = _ThreadClockMap('monotonic', _REAL_MONOTONIC, _dispatch_monotonic)
+# A timed semaphore and a timed queue read the clock by names of their own.
+_SCOPED_THREADING = _ThreadClockMap('_time', _REAL_MONOTONIC, _dispatch_monotonic, threading)
+_SCOPED_QUEUE = _ThreadClockMap('time', _REAL_MONOTONIC, _dispatch_monotonic, queue)
 _SCOPED_SLEEP = _ThreadClockMap('sleep', _REAL_SLEEP, _dispatch_sleep)
 
 
@@ -270,7 +274,8 @@ def _freeze_health_wall(monkeypatch, wall_dt=None):
     # publish_health executes a local `import time` and reads `time.time()` / `time.monotonic()`.
     # Scope the replacement to the calling thread so unrelated threads keep the real clocks.
     monkeypatch.setitem(_SCOPED_WALL, owner, wall_now)
-    monkeypatch.setitem(_SCOPED_MONOTONIC, owner, clock.monotonic)
+    for scoped in (_SCOPED_MONOTONIC, _SCOPED_THREADING, _SCOPED_QUEUE):
+        monkeypatch.setitem(scoped, owner, clock.monotonic)
     monkeypatch.setitem(_SCOPED_SLEEP, owner, clock.sleep)
     monkeypatch.setitem(_SCOPED_WAIT, owner, clock.sleep)
     monkeypatch.setattr(adapter, 'time', SimpleNamespace(time=wall_now, monotonic=clock.monotonic))
@@ -321,6 +326,14 @@ def test_publish_empty_has_heartbeat(fake_store, monkeypatch):
     assert value['sample_count'] == value['backlog_count'] == value['frozen_micro'] == 0
     assert value['complete']
     assert decode_health(read_health(fake_store[1]), now=time.monotonic(), wall=time.time())
+
+
+def test_a_timed_wait_on_the_frozen_health_clock_takes_what_it_asks_for(monkeypatch):
+    began, _wall = _freeze_health_wall(monkeypatch)
+    assert not threading.Semaphore(0).acquire(timeout=.25)
+    with pytest.raises(queue.Empty):
+        queue.Queue().get(timeout=.5)
+    assert time.monotonic() - began == .75
 
 
 def test_publish_backlog_read_has_its_own_deadline_and_tag(fake_store, monkeypatch):
