@@ -73,7 +73,11 @@ def test_the_organization_node_answers_a_contact_query(client: TestClient) -> No
     contact_types = {point["contactType"] for point in node["contactPoint"]}
     assert {"customer support", "security", "sales"} <= contact_types
     assert any(point.get("telephone") for point in node["contactPoint"])
-    assert all(point.get("email") for point in node["contactPoint"])
+    contacts = {point["contactType"]: point for point in node["contactPoint"]}
+    assert contacts["security"]["email"] == "security@trustedrouter.com"
+    for topic, path in (("customer support", "/support"), ("sales", "/contact")):
+        assert contacts[topic]["url"] == f"https://trustedrouter.com{path}"
+        assert "email" not in contacts[topic]
 
 
 def test_the_organization_node_carries_verifiable_identifiers(

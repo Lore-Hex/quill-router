@@ -999,8 +999,11 @@ _DECISION_MODELS = _decision_models()
 _INGESTED_MODELS, _INGESTED_ENDPOINTS = _ingested_models_and_endpoints(
     at=CATALOG_RESOLVED_AT,
 )
+# Old holds can outlive a provider's listing. Keep their exact model and
+# endpoint outside MODELS and MODEL_ENDPOINTS, even for the last host.
+DELISTED_CHAT_SETTLEMENT_ROUTES: dict[str, tuple[Model, ModelEndpoint]] = {}
 _SUPPLEMENTAL_MODELS, _SUPPLEMENTAL_ENDPOINTS = _supplemental_provider_models_and_endpoints(
-    at=CATALOG_RESOLVED_AT,
+    at=CATALOG_RESOLVED_AT, delisted=DELISTED_CHAT_SETTLEMENT_ROUTES,
 )
 _HELD_DECISION_MODELS, _HELD_DECISION_ENDPOINTS = _supplemental_provider_models_and_endpoints(
     at=CATALOG_RESOLVED_AT, held_decisions_only=True,
