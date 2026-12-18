@@ -22,11 +22,16 @@ import (
 type fakeMembers struct {
 	mu   sync.Mutex
 	view ring.View
+	// read is when the view was read; nil is now.
+	read func() time.Time
 }
 
 func (m *fakeMembers) View() (ring.View, time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.read != nil {
+		return m.view, m.read()
+	}
 	return m.view, time.Now()
 }
 

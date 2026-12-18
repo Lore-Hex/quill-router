@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -12,6 +13,7 @@ import (
 
 	"cloud.google.com/go/spanner"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
 )
 
@@ -262,6 +264,7 @@ func TestReadCompareBatches(t *testing.T) {
 		WorkspaceID:               "ws-1",
 		KeyHash:                   "k-1",
 		ReservationID:             spanner.NullString{StringVal: "r-1", Valid: true},
+		CreatedAt:                 ts,
 		Settled:                   true,
 		FinalizationOutcome:       spanner.NullString{StringVal: "settled", Valid: true},
 		FinalizedCostMicrodollars: spanner.NullInt64{Int64: 42, Valid: true},
@@ -353,5 +356,38 @@ func TestCompareStoreIsReadOnlyStrongAndLowPriority(t *testing.T) {
 	}
 	if got := strings.Count(src, "lowPriority"); got != 5 {
 		t.Errorf("compare.go sets lowPriority %d times, want 5", got)
+	}
+}
+
+func TestSettleWork(t *testing.T) {
+	digest := bytes.Repeat([]byte{7}, record.DigestSize)
+	stated := base64.StdEncoding.EncodeToString(digest)
+	began := time.Date(2026, 10, 14, 12, 0, 1, 2, time.UTC)
+	whole := `{"v":1,"est":100,"digest":"` + stated + `","origin":"sync","began":"2026-10-14T12:00:01.000000002Z",` +
+		`"acked":"2026-10-14T12:00:02Z"}`
+	for work, want := range map[string]time.Time{
+		whole: began,
+		`{"v":1,"est":100,"digest":"` + stated + `"}`: {},
+	} {
+		got, at, err := SettleWork([]byte(work))
+		if err != nil || !bytes.Equal(got, digest) || !at.Equal(want) {
+			t.Errorf("SettleWork(%s) = %x, %v, %v", work, got, at, err)
+		}
+	}
+	for _, change := range [][2]string{
+		{`"v":1`, `"v":2`}, {`"v":1,`, ``}, {`"v":1`, `"v":1,"v":1`}, {`"v":1`, `"v":null`},
+		{stated, "AAAA"}, {`"` + stated + `"`, "7"}, {`"digest":`, `"Digest":`}, {`"digest":`, `"digest":"AAAA","digest":`},
+		{`"began":"2026-10-14T12:00:01.000000002Z"`, `"began":"noon"`},
+		{`"began":"2026-10-14T12:00:01.000000002Z"`, `"began":"0001-01-01T00:00:00Z"`},
+		{`"began":`, `"Began":`}, {`"began":`, `"began":"2026-10-14T12:00:00Z","began":`},
+		{`"origin":"sync"`, `"origin":null`}, {`"acked":`, `"ACKED":`}, {`}`, `}{}`}, {`{`, `[`},
+	} {
+		if strings.Count(whole, change[0]) != 1 {
+			t.Fatalf("%s is not once in %s", change[0], whole)
+		}
+		work := strings.Replace(whole, change[0], change[1], 1)
+		if got, at, err := SettleWork([]byte(work)); err == nil || got != nil || !at.IsZero() {
+			t.Errorf("SettleWork(%s) = %x, %v, %v, want an error alone", work, got, at, err)
+		}
 	}
 }

@@ -548,9 +548,28 @@ func workDigest(work []byte) []byte {
 	return digest
 }
 
+// SettleWork reads what the record comparer holds a settle to from its winner's
+// work: the digest of the full record that won, and when a front door began to
+// publish it, the zero time if the owner kept none. Work that is not one
+// version 1 object with each member once is an error.
+func SettleWork(work []byte) (digest []byte, began time.Time, err error) {
+	f := readStrict(work, workKeys)
+	f.noNulls(workKeys)
+	f.require(f.num("v") == 1, "unsupported version")
+	digest = f.bytes("digest")
+	f.require(len(digest) == record.DigestSize, "digest is not %d bytes", record.DigestSize)
+	if f.has("began") {
+		began = f.time("began")
+	}
+	if f.err != nil {
+		return nil, time.Time{}, f.err
+	}
+	return digest, began, nil
+}
+
 var (
 	workKeys = []string{"v", "est", "digest", "boot", "snap", "money", "cause",
-		"counts", "endpoint", "gseq", "usage", "hash", "basis"}
+		"counts", "endpoint", "gseq", "usage", "hash", "basis", "origin", "began", "acked"}
 	reapRecordKeys = []string{"v", "lease", "a", "est", "ceil", "charge", "deadline", "at",
 		"gseq", "hash", "usage", "snap", "basis", "boot", "counts", "endpoint"}
 	// heartbeatKeys are what a reap at a heartbeat's snapshot may carry and a

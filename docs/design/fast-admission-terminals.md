@@ -1406,9 +1406,16 @@ difference:
 - Step 7 compares every settle the lease says won. The lease's pack says which
   record that is, by its digest, and what it cost; the row is the settle's only
   if it carries the envelope sealed for that winner; and the row names its
-  reservation and makes its generation's id. A record chooses none of them. The
+  reservation and makes its generation's id. A record chooses none of them.
+  Each member a record has is held to the lease, to Python's row or to another
+  of its own, but for what is in its activity and benchmark events. The
   day's coverage is the `window_start` of the `complete=true` lines: each of its
-  windows has one, or the day does not count. The age of a record is taken from
+  windows has one, or the day does not count. A window holds the packs whose
+  work was done in it, so a pack still waiting is in none. The packs waiting
+  once the day has ended are therefore listed, by one read of
+  `tr_lease_winners_by_work` where `work_done_at` is null, and the day is
+  called when each of them has been done and compared in a complete window of
+  its own. The age of a record is taken from
   when a front door began to publish its settle, which the winner keeps, and a
   settle that kept none is counted apart, as untimed: the 99% is of those timed,
   and needs none untimed. Python's rows differ from

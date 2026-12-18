@@ -2,7 +2,6 @@ package auditor
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -36,7 +35,7 @@ const CompareKey = "record-compare"
 // publish it, and over_30s (30 seconds or more), over_2m (past two minutes),
 // p99_ms and max_ms are of work_done_at less that time. untimed counts those
 // that cannot be timed: the owner kept no time (owner.Config.RecordOrigin is
-// off), or one after the work was done.
+// off), or one after the work was done, or the winner's work cannot be read.
 const CompareSummaryLine = "fastpath record compare: window_start=%s window_end=%s settles=%d compared=%d equal=%d " +
 	"differing=%d diff_fields=%s harmless=%d harmless_names=%s record_missing=%d row_missing=%d short=%d " +
 	"reaps=%d refunds=%d releases=%d timed=%d untimed=%d over_30s=%d over_2m=%d p99_ms=%d max_ms=%d complete=%t"
@@ -49,6 +48,10 @@ const (
 	// compareTries is how often a window whose read failed is read before the
 	// comparer goes on to the next.
 	compareTries = 3
+	// maxCompareView is how old the node's view of the members may be for the
+	// comparer to go by it. One whose reads fail keeps its last view, and
+	// another node may have the key by now.
+	maxCompareView = time.Minute
 )
 
 // CompareStore is the read-only Spanner surface the record comparer uses;
@@ -84,8 +87,9 @@ type CompareConfig struct {
 	Check time.Duration
 	// Lookback is how far behind the newest ready window a node reads: where
 	// one that takes the key starts, so that the windows its predecessor did
-	// not finish are read, and the furthest one that stalled goes back. It is
-	// rounded down to a whole number of windows.
+	// not finish are read, and the furthest one that stalled goes back. A
+	// window has until it is further behind than that. It is rounded down to a
+	// whole number of windows.
 	Lookback time.Duration
 	// PageSize bounds the packs read per DonePacks call.
 	PageSize int
@@ -117,9 +121,10 @@ type CompareConfig struct {
 // the authorization's makes. The lease and the authorization's row have ids of
 // their own (docs/design/fast-admission-terminals.md, section 3).
 //
-// Memory stays bounded by a page and a batch. A window that cannot finish
-// before the next one is due stops, and one whose read fails is read again at
-// the next check, up to compareTries times; either writes complete=false.
+// Memory stays bounded by a page and a batch. A window has until it is further
+// behind than Lookback, and a Window's time at the least from its first read:
+// one that cannot finish by then stops, and one whose read fails is read again
+// at the next check, up to compareTries times; either writes complete=false.
 //
 // Ownership follows CompareKey via ring.View.Owner, with no state shared
 // between nodes. A node that takes the key reads the last Lookback again, so
@@ -132,7 +137,10 @@ type Comparer struct {
 	logf func(format string, args ...any)
 
 	nextStart time.Time
-	tries     int
+	// tries is how often the window at nextStart has failed, and until when it
+	// may be read.
+	tries int
+	until time.Time
 	// nextAllowed is when Rate lets the next read begin.
 	nextAllowed time.Time
 }
@@ -173,7 +181,10 @@ func (c *Comparer) Run(ctx context.Context) error {
 }
 
 func (c *Comparer) owns() bool {
-	view, _ := c.cfg.Members.View()
+	view, read := c.cfg.Members.View()
+	if c.cfg.Clock().Sub(read) > maxCompareView {
+		return false
+	}
 	owner, ok := view.Owner(CompareKey)
 	return ok && owner.Address == c.cfg.Self
 }
@@ -181,18 +192,24 @@ func (c *Comparer) owns() bool {
 // round reads each window that is ready, oldest first.
 func (c *Comparer) round(ctx context.Context) {
 	for ctx.Err() == nil && c.owns() {
-		newest := c.cfg.Clock().UTC().Add(-c.cfg.Delay).Truncate(c.cfg.Window).Add(-c.cfg.Window)
-		oldest := newest.Add(-time.Duration(c.cfg.Lookback/c.cfg.Window) * c.cfg.Window)
-		if c.nextStart.Before(oldest) {
-			c.nextStart, c.tries = oldest, 0
+		now := c.cfg.Clock().UTC()
+		newest := now.Add(-c.cfg.Delay).Truncate(c.cfg.Window).Add(-c.cfg.Window)
+		lookback := c.cfg.Lookback / c.cfg.Window * c.cfg.Window
+		if c.tries == 0 {
+			if oldest := newest.Add(-lookback); c.nextStart.Before(oldest) {
+				c.nextStart = oldest
+			}
+			// The last moment this window is one of those.
+			c.until = c.nextStart.Add(lookback + 2*c.cfg.Window + c.cfg.Delay)
+			if least := now.Add(c.cfg.Window); c.until.Before(least) {
+				c.until = least
+			}
 		}
 		if c.nextStart.After(newest) {
 			return
 		}
-		// The window after the newest one is due at newest + 2*Window + Delay:
-		// a window on time has until then, and so has one behind it.
 		w := &compareWindow{c: c, start: c.nextStart, end: c.nextStart.Add(c.cfg.Window),
-			deadline: newest.Add(2*c.cfg.Window + c.cfg.Delay), diffFields: map[string]int{}}
+			deadline: c.until, diffFields: map[string]int{}}
 		switch w.run(ctx) {
 		case windowFailed:
 			if c.tries++; c.tries < compareTries {
@@ -214,7 +231,7 @@ type windowEnd int
 const (
 	// windowRead: every pack and settle was read.
 	windowRead windowEnd = iota
-	// windowLate: the next window came due first.
+	// windowLate: its time was up first.
 	windowLate
 	// windowFailed: a read failed, so the window is worth another.
 	windowFailed
@@ -243,14 +260,9 @@ type packSettle struct {
 	leaseAuth string
 	// charge is what the lease's books charged.
 	charge int64
-	// digest is the SHA-256 of the full record that won.
+	// digest is the SHA-256 of the full record that won, nil if the winner's
+	// work cannot be read.
 	digest []byte
-}
-
-// compareWork is what the comparer reads of a winner's Work.
-type compareWork struct {
-	Digest       []byte    `json:"digest"`
-	PublishBegan time.Time `json:"began"`
 }
 
 func (w *compareWindow) run(ctx context.Context) windowEnd {
@@ -295,13 +307,11 @@ func (w *compareWindow) read(ctx context.Context) windowEnd {
 					w.releases++
 				case "settle":
 					w.settles++
-					var work compareWork
-					if json.Unmarshal(winner.Work, &work) != nil {
-						work = compareWork{} // no digest, which no record has
-					}
-					w.time(winner.AuthorizationID, work.PublishBegan, pack.WorkDoneAt)
+					// Work that cannot be read has no digest and no time.
+					digest, began, _ := store.SettleWork(winner.Work)
+					w.time(winner.AuthorizationID, began, pack.WorkDoneAt)
 					batch = append(batch, packSettle{lease: pack.Ref, leaseAuth: winner.AuthorizationID,
-						charge: winner.Charge, digest: work.Digest})
+						charge: winner.Charge, digest: digest})
 				}
 				if len(batch) == w.c.cfg.BatchSize {
 					if how := w.compare(ctx, batch); how != windowRead {
@@ -410,8 +420,9 @@ func (w *compareWindow) compare(ctx context.Context, batch []packSettle) windowE
 	var auths, reservations, generations keys
 	for i, s := range batch {
 		body, found := bodies[s.leaseAuth]
-		if read[i] = readFullRecord(body, found, s.digest); read[i].full != nil {
+		if read[i] = readFullRecord(body, found, s); read[i].full != nil {
 			auths.add(read[i].full.authorizationID)
+			generations.add(generationIDForAuthorization(read[i].full.authorizationID))
 		}
 	}
 	var rows compareRows
@@ -425,11 +436,8 @@ func (w *compareWindow) compare(ctx context.Context, batch []packSettle) windowE
 		}
 	}
 	for _, id := range auths.ids {
-		if row, found := rows.auths[id]; found && row.Settled {
-			if row.ReservationID.Valid {
-				reservations.add(row.ReservationID.StringVal)
-			}
-			generations.add(generationIDForAuthorization(id))
+		if row, found := rows.auths[id]; found && row.ReservationID.Valid {
+			reservations.add(row.ReservationID.StringVal)
 		}
 	}
 	if len(reservations.ids) > 0 {
@@ -491,15 +499,16 @@ func (w *compareWindow) count(s packSettle, read readRecord, rows *compareRows) 
 		if _, found := rows.auths[read.full.authorizationID]; found && read.full.authorizationID != s.leaseAuth {
 			subject = read.full.authorizationID + " lease_auth=" + s.leaseAuth
 		}
-		var harmless bool
-		missing, diffs, harmless = compareSettle(s, read.full, rows, w.c.cfg.Open)
+		c := settleCompare{s: s, rec: read.full, rows: rows, open: w.c.cfg.Open}
+		c.compare()
+		missing, diffs = c.missing, c.diffs
 		switch {
 		case len(missing) > 0:
 			w.rowMissing++
 			subject += " row_missing=" + strings.Join(missing, ",")
 		case len(diffs.list) > 0:
 			w.compared++
-		case harmless:
+		case c.harmless:
 			w.compared++
 			w.harmless++
 			return

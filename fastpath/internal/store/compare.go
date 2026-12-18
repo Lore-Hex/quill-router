@@ -43,6 +43,7 @@ type CompareAuthRow struct {
 	WorkspaceID               string
 	KeyHash                   string
 	ReservationID             spanner.NullString
+	CreatedAt                 time.Time
 	Settled                   bool
 	FinalizationOutcome       spanner.NullString
 	FinalizedCostMicrodollars spanner.NullInt64
@@ -239,14 +240,15 @@ func (s *Store) ReadCompareAuthorizations(ctx context.Context, ids []string) (ma
 	out := make(map[string]CompareAuthRow, len(ids))
 	// Primary key read on tr_gateway_authorization (authorization_id).
 	err := ro.ReadWithOptions(ctx, "tr_gateway_authorization", stringKeySet(ids),
-		[]string{"authorization_id", "workspace_id", "key_hash", "reservation_id", "settled", "finalization_outcome",
-			"finalized_cost_microdollars", "gateway_request_id", "payload"},
+		[]string{"authorization_id", "workspace_id", "key_hash", "reservation_id", "created_at", "settled",
+			"finalization_outcome", "finalized_cost_microdollars", "gateway_request_id", "payload"},
 		lowPriorityRead("compare-auth")).Do(func(row *spanner.Row) error {
 		var r CompareAuthRow
-		if err := row.Columns(&r.AuthorizationID, &r.WorkspaceID, &r.KeyHash, &r.ReservationID, &r.Settled,
+		if err := row.Columns(&r.AuthorizationID, &r.WorkspaceID, &r.KeyHash, &r.ReservationID, &r.CreatedAt, &r.Settled,
 			&r.FinalizationOutcome, &r.FinalizedCostMicrodollars, &r.GatewayRequestID, &r.Payload); err != nil {
 			return err
 		}
+		r.CreatedAt = r.CreatedAt.UTC()
 		out[r.AuthorizationID] = r
 		return nil
 	})
