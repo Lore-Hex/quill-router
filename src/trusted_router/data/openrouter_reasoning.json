@@ -1491,6 +1491,17 @@
       ],
       "default_effort": "max"
     },
+    "moonshotai/kimi-k3:tee": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low",
+        "none"
+      ],
+      "default_effort": "max"
+    },
     "motif-technologies/motif-3": {
       "mandatory": false,
       "default_enabled": false,
@@ -3474,6 +3485,17 @@
       "default_effort": "medium"
     },
     "~moonshotai/kimi-latest": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low",
+        "none"
+      ],
+      "default_effort": "max"
+    },
+    "~moonshotai/kimi-latest:tee": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [
