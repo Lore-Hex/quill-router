@@ -328,15 +328,13 @@ class UnservedRoute:
     # been due. Empty on rows built without it; readers fall back to
     # last_failure_at.
     qualified_at: str = ""
-    # Meets the trial rule of a recently lifted route. The alert rules of
-    # evaluate_route_health need more samples than that, so the pass raises
-    # the hold's flag from this evidence (trial_hold_flags).
-    trial: bool = False
-    # Set when only the trial rule is met: the lift it was judged on. Whoever
-    # places the hold confirms that its manifest shows the same lift
-    # (drop_unproven_trials). It has no qualified_at: the overdue clock is the
-    # full rules'.
+    # The lift this route is on trial for, when it meets the trial rule.
     trial_lifted_at: str = ""
+    # It meets no other rule. Whoever places the hold then confirms that its
+    # manifest shows the same lift (drop_unproven_trials), no alert rule may
+    # have flagged it (trial_hold_flags), and the overdue clock, which is the
+    # full rules', has not started.
+    trial_only: bool = False
     newest_error_type: str | None = None
     newest_error_status: int | None = None
 
@@ -462,16 +460,15 @@ def evaluate_unserved_routes(
     unserved: list[UnservedRoute] = []
     for provider, model in sorted(route_set):
         history = sorted(by_route.get((provider, model), []), key=lambda pair: pair[0], reverse=True)
+        # The full rules judge their own window and sample count, as before the
+        # trial needed a longer read.
+        recent = [pair for pair in history if pair[0] >= window_start][:_SAMPLES_PER_ROUTE_LIMIT]
         # Probes stop while a route is held. Failures from before a gap belong
         # to an earlier episode and must not re-arm a freshly lifted route on
         # its first new probe.
-        streak = [
-            pair for pair in _newest_run(history, _is_refusal_to_serve) if pair[0] >= window_start
-        ]
-        newest_outage = _newest_run(
-            history, lambda sample: not _breaks_outage_streak(sample),
-        )
-        outage = [pair for pair in newest_outage if pair[0] >= window_start]
+        streak = _newest_run(recent, _is_refusal_to_serve)
+        outage = _newest_run(recent, _is_outage_failure)
+        whole_outage = _newest_run(history, _is_outage_failure)
 
         def qualifies(
             run: list[tuple[dt.datetime, ProviderBenchmarkSample]],
@@ -494,7 +491,6 @@ def evaluate_unserved_routes(
             )
 
         lifted_at = lifted.get((provider, model))
-        trial_lift = ""
         trial = (
             lifted_at is not None
             and lifted_at >= cutoff
@@ -506,10 +502,10 @@ def evaluate_unserved_routes(
             )
             # They are all failures, and this outage began among them.
             and not any(
-                _breaks_outage_streak(sample) for created, sample in history if created > lifted_at
+                not _is_outage_failure(sample) for created, sample in history if created > lifted_at
             )
-            and bool(newest_outage) and newest_outage[-1][0] > lifted_at
-            and qualifies(newest_outage, TRIAL_MIN_SPAN, min_samples=TRIAL_MIN_SAMPLES)
+            and bool(whole_outage) and whole_outage[-1][0] > lifted_at
+            and qualifies(whole_outage, TRIAL_MIN_SPAN, min_samples=TRIAL_MIN_SAMPLES)
         )
 
         if qualifies(streak, UNSERVED_MIN_SPAN):
@@ -525,18 +521,14 @@ def evaluate_unserved_routes(
             qualified_at = _qualified_at(
                 outage, UNAVAILABLE_MIN_SPAN, min_errors=UNSERVED_MIN_SAMPLES,
             )
-        elif trial and lifted_at is not None:
-            trial_lift, qualified_at = _iso_z(lifted_at), None
-        else:
-            continue
-        if trial:
-            # Keep the trial's episode once the full rules hold too, so the
-            # hold is announced once.
-            evidence = newest_outage
+        elif trial:
+            evidence, qualified_at = whole_outage, None
             kind = (
-                "unserved" if all(_is_refusal_to_serve(sample) for _, sample in newest_outage)
+                "unserved" if all(_is_refusal_to_serve(sample) for _, sample in whole_outage)
                 else "unavailable"
             )
+        else:
+            continue
         unserved.append(
             UnservedRoute(
                 provider=provider,
@@ -547,8 +539,8 @@ def evaluate_unserved_routes(
                 error_types=tuple(sorted({str(sample.error_type) for _, sample in evidence})),
                 kind=kind,
                 qualified_at="" if qualified_at is None else _iso_z(qualified_at),
-                trial=trial,
-                trial_lifted_at=trial_lift,
+                trial_lifted_at=_iso_z(lifted_at) if trial and lifted_at is not None else "",
+                trial_only=qualified_at is None,
                 newest_error_type=evidence[0][1].error_type,
                 newest_error_status=evidence[0][1].error_status,
             )
@@ -564,6 +556,10 @@ def _is_refusal_to_serve(sample: ProviderBenchmarkSample) -> bool:
         # capacity, not a refusal to serve.
         and not _is_transient_failure(sample)
     )
+
+
+def _is_outage_failure(sample: ProviderBenchmarkSample) -> bool:
+    return not _breaks_outage_streak(sample)
 
 
 def _newest_run(
@@ -601,7 +597,7 @@ def trial_hold_flags(
             kind=_TRIAL_HOLD_KIND, newest_error_status=route.newest_error_status,
         )
         for key, route in sorted(held.items())
-        if route.trial and key not in announced
+        if route.trial_lifted_at and key not in announced
     ]
 
 
@@ -1242,7 +1238,7 @@ def report_route_holds(
             )
         tags = {"route_provider": flag.provider, "route_model": flag.model}
         stage = (
-            0 if route is None or route.trial_lifted_at or flag.kind == _TRIAL_HOLD_KIND
+            0 if route is None or route.trial_only or flag.kind == _TRIAL_HOLD_KIND
             else route_hold_overdue_stage(route, now)
         )
         claim_detail = (
@@ -1264,8 +1260,13 @@ def report_route_holds(
                 "scripts/pricing/providers module) until the provider confirms a fix",
                 fingerprint=["route-hold-repeat", flag.provider, flag.model],
                 tags={**tags, "hold_count": str(count)},
-                # Once per episode, whatever the overdue stage.
-                claim_detail=f"episode={route.first_failure_at}" if route is not None else None,
+                # Once per episode, whatever the overdue stage. A trial is one
+                # episode from its lift: nothing has succeeded since.
+                claim_detail=(
+                    None if route is None
+                    else f"lift={route.trial_lifted_at}" if route.trial_lifted_at
+                    else f"episode={route.first_failure_at}"
+                ),
             )
         if route is not None and stage > 0:
             deadline_hours = int(ROUTE_HOLD_APPLY_DEADLINE.total_seconds() // 3600)

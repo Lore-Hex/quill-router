@@ -100,7 +100,7 @@ def test_the_chutes_route_is_held_again_on_its_third_failure_after_the_lift() ->
     assert _evaluate([*BEFORE_HOLD, *AFTER_LIFT[:2]], AFTER_LIFT[1] + dt.timedelta(minutes=5)) == []
     (held,) = _evaluate([*BEFORE_HOLD, *AFTER_LIFT[:3]], AFTER_LIFT[2] + dt.timedelta(minutes=5))
     assert (held.provider, held.model) == ROUTE
-    assert held.trial and held.trial_lifted_at == _iso(LIFTED) and held.samples == TRIAL_MIN_SAMPLES and held.kind == "unavailable"
+    assert held.trial_only and held.trial_lifted_at == _iso(LIFTED) and held.samples == TRIAL_MIN_SAMPLES and held.kind == "unavailable"
     assert held.first_failure_at == _iso(AFTER_LIFT[0])
     # A later failure keeps the episode.
     (later,) = _evaluate([*BEFORE_HOLD, *AFTER_LIFT], AFTER_LIFT[3] + dt.timedelta(hours=1))
@@ -144,7 +144,7 @@ def test_an_old_success_since_the_lift_still_ends_the_trial() -> None:
     assert _evaluate(failures, now, extra=[served]) == []
     # Without it the same failures qualify, so it is the success that counts.
     (held,) = _evaluate(failures, now)
-    assert held.trial
+    assert held.trial_lifted_at
 
 
 def test_the_longer_read_does_not_loosen_the_full_rules() -> None:
@@ -159,7 +159,7 @@ def test_a_long_pause_after_the_lift_does_not_end_the_trial() -> None:
     now = LIFTED + dt.timedelta(hours=31)
     failures = [now - dt.timedelta(hours=hours) for hours in (26, 7, 4, 1)]
     (held,) = _evaluate(failures, now)
-    assert held.trial and held.samples == 3 and held.first_failure_at == _iso(failures[1])
+    assert held.trial_lifted_at and held.samples == 3 and held.first_failure_at == _iso(failures[1])
 
 
 def test_a_trials_kind_does_not_change_as_its_first_refusal_ages() -> None:
@@ -169,34 +169,47 @@ def test_a_trials_kind_does_not_change_as_its_first_refusal_ages() -> None:
             failures, LIFTED + dt.timedelta(hours=hours),
             status="unsupported", error_type="unsupported_route", error_status=404,
         )
-        assert held.kind == "unserved" and held.trial
+        assert held.kind == "unserved" and held.trial_lifted_at
 
 
-def test_a_mixed_trials_kind_does_not_change_as_it_ages() -> None:
-    first = _sample(ROUTE, LIFTED + dt.timedelta(hours=1))
-    refusals = [LIFTED + dt.timedelta(hours=9 + 9 * i) for i in range(6)]
-    for hours in (56, 58):
-        (held,) = _evaluate(
-            refusals, LIFTED + dt.timedelta(hours=hours), extra=[first],
-            status="unsupported", error_type="unsupported_route", error_status=404,
-        )
-        assert held.trial and held.samples == 7 and held.kind == "unavailable"
+def test_a_trial_is_announced_once_however_long_it_lasts() -> None:
+    from trusted_router.synthetic.alerts import alerts_once
+
+    # Hourly failures for 90 hours: past the full rules' 48 hours and 48
+    # samples, where their own first failure starts to move.
+    failures = [LIFTED + dt.timedelta(hours=1 + i) for i in range(90)]
+    flag = route_health.RouteHealthFlag(*ROUTE, 6, 6, 1.0, "provider_error", None, kind="availability")
+    repeats: set[str] = set()
+    for count in range(6, 91, 3):
+        now = failures[count - 1] + dt.timedelta(minutes=5)
+        (held,) = _evaluate(failures[:count], now)
+        assert held.trial_lifted_at == _iso(LIFTED)
+        with alerts_once(lambda key: key[0] == "route-hold-repeat" and bool(repeats.add(key[-1]))):
+            route_health.report_route_holds([flag], {ROUTE: held}, {ROUTE: 2}, now=now)
+    assert repeats == {f"lift={_iso(LIFTED)}"}
 
 
-def test_a_busy_route_keeps_its_episode_past_48_failures() -> None:
-    failures = [LIFTED + dt.timedelta(hours=1 + i) for i in range(50)]
-    starts = set()
-    for count in (46, 47, 48, 49, 50):
-        (held,) = _evaluate(failures[:count], failures[count - 1] + dt.timedelta(minutes=5))
-        starts.add((held.trial, held.first_failure_at))
-    assert starts == {(True, _iso(failures[0]))}
+def test_the_longer_read_gives_the_full_rules_no_extra_samples() -> None:
+    # 49 failures in 40 hours. The newest 48 hold five HTTP errors, one short
+    # of an outage; the sixth is the dropped one.
+    now = LIFTED + dt.timedelta(days=30)
+    rows = []
+    for i in range(49):
+        when = now - dt.timedelta(minutes=5 + 49 * i)
+        if i in (0, 10, 20, 30, 40, 48):
+            rows.append(_sample(ROUTE, when))
+        else:
+            rows.append(_sample(ROUTE, when, status="unsupported",
+                                error_type="unsupported_route", error_status=404))
+    assert _evaluate([], now, lifted=False, extra=rows) == []
 
 
 def test_only_a_trial_hold_no_alert_rule_announces_gets_its_own_flag() -> None:
     def held(trial: bool) -> dict[tuple[str, str], UnservedRoute]:
         return {ROUTE: UnservedRoute(
             *ROUTE, samples=6, first_failure_at=_iso(LIFTED), last_failure_at=_iso(AFTER_LIFT[0]),
-            error_types=("provider_error",), kind="unavailable", trial=trial,
+            error_types=("provider_error",), kind="unavailable",
+            trial_lifted_at=_iso(LIFTED) if trial else "",
         )}
 
     def flag(kind: str) -> route_health.RouteHealthFlag:
@@ -255,7 +268,7 @@ def test_a_success_the_sample_limit_may_have_dropped_gives_no_trial(
     assert _evaluate([], newest + dt.timedelta(minutes=5), extra=rows) == []
     # One fewer, and the read proves there was nothing else since the lift.
     (held,) = _evaluate([], newest + dt.timedelta(minutes=5), extra=rows[:-1])
-    assert held.trial
+    assert held.trial_lifted_at
 
 
 def test_failures_running_on_from_before_the_lift_are_judged_by_the_full_rules() -> None:
@@ -265,7 +278,7 @@ def test_failures_running_on_from_before_the_lift_are_judged_by_the_full_rules()
     after = [LIFTED + dt.timedelta(hours=hours) for hours in (1, 3, 5)]
     (full,) = _evaluate([*before, *after[:2]], after[1] + dt.timedelta(minutes=5))
     (later,) = _evaluate([*before, *after], after[2] + dt.timedelta(minutes=5))
-    assert not full.trial and not later.trial
+    assert not full.trial_lifted_at and not later.trial_lifted_at
     assert full.first_failure_at == later.first_failure_at == _iso(before[0])
 
 
@@ -281,7 +294,7 @@ def test_the_overdue_alert_waits_for_the_full_rule_and_keeps_its_clock(
     failures = [start + dt.timedelta(hours=2 * i) for i in range(6)]
     (early,) = _evaluate(failures[:3], failures[2] + dt.timedelta(minutes=5))
     (late,) = _evaluate(failures, failures[5] + dt.timedelta(minutes=5))
-    assert early.trial_lifted_at and not late.trial_lifted_at and late.trial
+    assert early.trial_only and not late.trial_only and late.trial_lifted_at
     assert early.first_failure_at == late.first_failure_at == _iso(start)
     assert early.qualified_at == "" and late.qualified_at == _iso(failures[5])
 
@@ -305,7 +318,7 @@ def test_refusals_since_the_lift_are_a_model_not_served_trial() -> None:
         AFTER_LIFT[:3], AFTER_LIFT[2] + dt.timedelta(minutes=5),
         status="unsupported", error_type="unsupported_route", error_status=404,
     )
-    assert held.trial and held.kind == "unserved"
+    assert held.trial_lifted_at and held.kind == "unserved"
 
 
 @pytest.mark.parametrize(("judged", "held"), [
