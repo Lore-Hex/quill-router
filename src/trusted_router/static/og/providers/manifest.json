@@ -361,10 +361,10 @@
   },
   "gmi": {
     "card_version": 2,
-    "model_count": 44,
+    "model_count": 45,
     "name": "GMI Cloud",
     "privacy": "Policy documented",
-    "route_count": 51,
+    "route_count": 52,
     "route_mode": "Prepaid + BYOK",
     "slug": "gmi"
   },

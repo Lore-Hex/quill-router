@@ -23,6 +23,7 @@ Two journal formats exist (docs/design/component-leases-v3.md):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import http.client
 import json
@@ -110,6 +111,16 @@ PRUNE_MAX_CHECKS = 4
 # 195 s of waits plus five probes (each at most about 50 s of timed-out
 # fetches) stays inside every job that calls check().
 HOLDBACK_UNREACHABLE_WAITS = (15, 30, 60, 90)
+# One gcloud storage call gets this long to answer. It normally takes 1 to 2 s.
+JOURNAL_TIMEOUT_SECONDS = 45
+# A journal READ that has not answered after this long gets a second gcloud
+# process beside it. The first answer wins and both share the one limit above, so
+# a hung process no longer decides the read and no read takes longer than before.
+# 2026-12-18: two gcloud processes of one job hung while its other gcloud calls
+# answered; each ran into the 45 s limit with no second try, and that rolled
+# healthy regions back and left the gcp lease blocked.
+JOURNAL_SECOND_READ_AFTER_SECONDS = 15
+JOURNAL_POLL_SECONDS = 0.1
 # fetch() retries these itself; still seeing one means no answer, not "unhealthy".
 NO_ANSWER_HTTP = frozenset({429, 502, 503, 504})
 # A repository name can be re-created after a rename; its immutable id cannot.
@@ -170,9 +181,14 @@ class GCSStore:
             raise Refused("gcloud is required for the shared release journal")
 
     def verify_retention(self) -> None:
-        result = self.command("buckets", "describe", URI.rsplit("/locks/", 1)[0], "--format=json")
+        # A killed read's leftover child may still write here; that must not fail
+        # the read that answered.
+        with tempfile.TemporaryDirectory(prefix="tr-rollout-", ignore_cleanup_errors=True) as scratch:
+            result, _ = self.read_command(
+                "check retention",
+                lambda _: ["buckets", "describe", URI.rsplit("/locks/", 1)[0], "--format=json"], Path(scratch))
         if result.returncode:
-            raise Refused("cannot verify release journal retention")
+            raise Refused(f"cannot verify release journal retention (gcloud exit {result.returncode})")
         bucket = json.loads(result.stdout)
         if not isinstance(bucket, dict) or not bucket:
             raise Refused("invalid release journal bucket evidence")
@@ -181,29 +197,103 @@ class GCSStore:
             if not isinstance(lifecycle, dict) or lifecycle.get("rule"):
                 raise Refused("remove journal bucket lifecycle rules before enabling two-cloud rollouts")
 
-    def command(self, *args: str) -> subprocess.CompletedProcess[str]:
+    @staticmethod
+    def unanswered(step: str, cause: str) -> str:
+        """Names the step and the cause, never gcloud's output: logs are public."""
+        return f"release journal operation failed; reservation may remain ({step}: {cause})"
+
+    def command(self, step: str, *args: str) -> subprocess.CompletedProcess[str]:
+        """One gcloud storage call that may change the journal.
+
+        Started once: with no answer the outcome is unknown, so it is refused,
+        never sent again.
+        """
         try:
             return subprocess.run(  # noqa: S603 - fixed CLI and GCS object; no shell
                 [str(self.gcloud), "storage", *args], capture_output=True,
-                text=True, timeout=45, check=False,
+                text=True, timeout=JOURNAL_TIMEOUT_SECONDS, check=False,
             )
         except (OSError, subprocess.SubprocessError) as exc:
-            raise Refused("release journal operation failed; reservation may remain") from exc
+            cause = (f"gave no answer in {JOURNAL_TIMEOUT_SECONDS} s"
+                     if isinstance(exc, subprocess.TimeoutExpired) else f"did not run: {type(exc).__name__}")
+            raise Refused(self.unanswered(step, f"gcloud {cause}")) from exc
+
+    def read_command(self, step: str, arguments: Callable[[Path], list[str]], directory: Path,
+                     ) -> tuple[subprocess.CompletedProcess[str], Path]:
+        """A call that changes nothing, and the directory of the try that answered.
+
+        ARGUMENTS builds one try's gcloud arguments from a directory of its own.
+        Any answer, an error exit included, is taken as it is: gcloud has
+        already retried what it considers transient.
+        """
+        started = time.monotonic()
+        tries: list[tuple[subprocess.Popen[bytes], Path]] = []
+
+        def start() -> None:
+            # A fixed name: the same rollout makes the same gcloud calls every time.
+            own = directory / f"{step.replace(' ', '-')}-{len(tries) + 1}"
+            own.mkdir()
+            # Files, not pipes: a leftover child of gcloud cannot hold them open.
+            with (own / "stdout").open("wb") as out, (own / "stderr").open("wb") as err:
+                tries.append((subprocess.Popen(  # noqa: S603 - fixed CLI and GCS object; no shell
+                    [str(self.gcloud), "storage", *arguments(own)],
+                    stdin=subprocess.DEVNULL, stdout=out, stderr=err), own))
+
+        try:
+            start()
+            second_due = True
+            while True:
+                waited = time.monotonic() - started
+                for process, own in tries:
+                    code = process.poll()
+                    if code is not None:
+                        out, err = ((own / name).read_text(encoding="utf-8") for name in ("stdout", "stderr"))
+                        if not second_due:
+                            # Only now: a blocked log must not hold up the read.
+                            print(f"cloud_rollout.journal_second_read: {step}: answered after {waited:.0f} s",
+                                  file=sys.stderr, flush=True)
+                        return subprocess.CompletedProcess([], code, out, err), own
+                if waited >= JOURNAL_TIMEOUT_SECONDS:
+                    raise Refused(self.unanswered(
+                        step, f"gcloud gave no answer in {JOURNAL_TIMEOUT_SECONDS} s, {len(tries)} tries"))
+                if second_due and waited >= JOURNAL_SECOND_READ_AFTER_SECONDS:
+                    second_due = False
+                    # The first try may still answer if this one cannot start.
+                    with contextlib.suppress(OSError):
+                        start()
+                # The last poll is at the limit itself, not one interval before it.
+                time.sleep(min(JOURNAL_POLL_SECONDS, JOURNAL_TIMEOUT_SECONDS - waited))
+        except UnicodeDecodeError as exc:
+            raise Refused(self.unanswered(step, "gcloud's answer is not text")) from exc
+        except OSError as exc:
+            raise Refused(self.unanswered(step, f"gcloud did not run: {type(exc).__name__}")) from exc
+        finally:
+            for process, _ in tries:
+                if process.poll() is None:
+                    # Not waited for: a process that is slow to die must not hold
+                    # up the answer. Python reaps it later.
+                    process.kill()
 
     def read(self) -> tuple[dict[str, Any] | None, int]:
-        result = self.command("objects", "describe", URI, "--format=value(generation)")
-        if result.returncode:
-            if re.search(r"\b404\b|not found|No URLs matched", result.stderr, re.IGNORECASE):
-                return None, 0
-            raise Refused("release journal unreadable; not treated as unlocked")
-        if not result.stdout.strip().isdigit() or int(result.stdout.strip()) <= 0:
-            raise Refused("invalid journal generation")
-        generation = int(result.stdout.strip())
-        with tempfile.TemporaryDirectory(prefix="tr-rollout-") as directory:
-            path = Path(directory) / "state.json"
-            result = self.command("cp", f"{URI}#{generation}", str(path))
+        with tempfile.TemporaryDirectory(prefix="tr-rollout-", ignore_cleanup_errors=True) as scratch:
+            directory = Path(scratch)
+            result, _ = self.read_command(
+                "read generation",
+                lambda _: ["objects", "describe", URI, "--format=value(generation)"], directory)
+            if result.returncode:
+                if re.search(r"\b404\b|not found|No URLs matched", result.stderr, re.IGNORECASE):
+                    return None, 0
+                raise Refused("release journal unreadable; not treated as unlocked "
+                              f"(read generation: gcloud exit {result.returncode})")
+            if not result.stdout.strip().isdigit() or int(result.stdout.strip()) <= 0:
+                raise Refused("invalid journal generation")
+            generation = int(result.stdout.strip())
+            result, own = self.read_command(
+                "read journal", lambda own: ["cp", f"{URI}#{generation}", str(own / "state.json")],
+                directory)
             if result.returncode:
                 raise Conflict("journal changed or its pinned generation is unavailable")
+            path = own / "state.json"
             if path.stat().st_size > MAX_BYTES:
                 raise Refused("oversized release journal")
             try:
@@ -218,11 +308,12 @@ class GCSStore:
         with tempfile.TemporaryDirectory(prefix="tr-rollout-") as directory:
             path = Path(directory) / "state.json"
             path.write_text(json.dumps(record, sort_keys=True) + "\n", encoding="utf-8")
-            result = self.command("cp", str(path), URI, f"--if-generation-match={generation}")
+            result = self.command("write journal", "cp", str(path), URI, f"--if-generation-match={generation}")
         if result.returncode:
             if re.search(r"\b412\b|precondition|conditionNotMet", result.stderr, re.IGNORECASE):
                 raise Conflict("journal compare-and-swap lost")
-            raise Refused("journal write failed or ambiguous; never delete on ambiguity")
+            raise Refused("journal write failed or ambiguous; never delete on ambiguity "
+                          f"(write journal: gcloud exit {result.returncode})")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -1026,6 +1117,8 @@ class Coordinator:
                 # lease or the holdback; only those must be unchanged.
                 if (current == generation
                         or self.guarded(state_record(current_raw), key) == self.guarded(state, key)):
+                    if lease["expires_at"] <= self.now():
+                        raise Refused("lease expired while the journal was read again; recovery required")
                     return lease
             except Conflict:
                 continue
