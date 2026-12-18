@@ -136,11 +136,15 @@ def test_the_reaper_books_a_retired_endpoints_stream_in_its_own_convention(monke
     generation = json.loads(record["payload"])
     assert generation["tokens_prompt"] == 102_000
     assert generation["total_cost_microdollars"] == EXCLUSIVE_STREAM_CHARGE
+    from trusted_router.services.fastpath_frontdoor import ReapSnapshot
+
     with db.snapshot() as reader:
         reread = read_gateway_authorization(reader, _ParamTypes, authorization.id)
     assert reread is not None and endpoint_for_id(reread.selected_endpoint_id) is None
-    rebuilt = snapshot_generation(reread, actual_micro=EXCLUSIVE_STREAM_CHARGE)
-    assert rebuilt is not None and rebuilt.tokens_prompt == 102_000
+    rebuilt = snapshot_generation(
+        reread, snapshot=ReapSnapshot(counts=STREAM_USAGE, endpoint=route.id, charge=EXCLUSIVE_STREAM_CHARGE),
+    )
+    assert rebuilt.tokens_prompt == 102_000
     # What the authorization's own fields read the same usage as.
     assert normalized_delivered_prompt(REQUESTED_PROVIDER, STREAM_USAGE, model_id=REQUESTED_MODEL) == (0, 2_000)
     assert INCLUSIVE_STREAM_CHARGE == 29_013

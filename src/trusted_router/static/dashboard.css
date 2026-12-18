@@ -724,6 +724,8 @@ input, select { width:100%; border:1px solid var(--line); border-radius:var(--tr
 }
 
 /* Per-model performance. Each figure shares column widths across all providers. */
+.performance-links { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; }
+.performance-links .btn { min-width:175px; }
 .performance-charts {
   display:flex;
   flex-wrap:wrap;

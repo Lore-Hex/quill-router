@@ -418,8 +418,15 @@ def test_decide_has_no_chat_or_byok_route(monkeypatch, tmp_path):
 
     from scripts.pricing.providers import _direct_openai
     from trusted_router.catalog import MODEL_ENDPOINTS, MODELS
-    from trusted_router.provider_manifest_policy import decision_manifest_price_is_valid
+    from trusted_router.provider_manifest_policy import (
+        decision_manifest_price_is_valid,
+        provider_manifest_valid_until,
+    )
 
+    # MODEL_ENDPOINTS uses the published manifest, not the frozen refresh below.
+    published = json.loads(upstage.MANIFEST_PATH.read_text(encoding="utf-8"))
+    deadline = provider_manifest_valid_until("upstage", published)
+    assert deadline is not None and deadline != EXPIRED_PROVIDER_MANIFEST
     _freeze_clock(monkeypatch, "2026-12-09T00:00:00")
     native = ["solar-decide", "solar-decide-flash"]
     catalog, path = _stub_refresh(
@@ -448,7 +455,9 @@ def test_decide_has_no_chat_or_byok_route(monkeypatch, tmp_path):
         assert (route.provider, route.upstream_id, route.usage_type) == ("upstage", name, "Credits")
         assert route.prompt_price_microdollars_per_million_tokens == 105_500
         assert route.completion_price_microdollars_per_million_tokens == 0
-        assert not route.catalog_is_current(at=datetime(2027, 1, 1, tzinfo=UTC))
+        assert route.catalog_valid_until == deadline
+        assert route.catalog_is_current(at=deadline - timedelta(microseconds=1))
+        assert not route.catalog_is_current(at=deadline)
     _freeze_clock(monkeypatch, "2026-12-24T00:00:00")
     pages["https://console.upstage.ai/docs/models/solar-decide"] = _decision_page("solar-decide").replace("0.1", "0.12")
     updated = upstage.fetch()

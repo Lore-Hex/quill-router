@@ -37,12 +37,11 @@ def telnyx_glm_5_2(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.provider_health
-def test_telnyx_serves_glm_5_2() -> None:
-    # Live provider state: provider-catalog-health.yml reports it hourly, and
-    # the price refresh does not wait on it.
+def test_telnyx_serves_glm_5_3() -> None:
+    # 5.2 left the hosted catalog on Dec 8. Keep its privacy fixture below.
     assert {
         endpoint.usage_type
-        for endpoint in endpoints_for_model("z-ai/glm-5.2")
+        for endpoint in endpoints_for_model("z-ai/glm-5.3")
         if endpoint.provider == "telnyx"
     } == {"Credits", "BYOK"}
 
