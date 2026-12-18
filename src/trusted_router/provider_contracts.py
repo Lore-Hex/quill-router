@@ -97,6 +97,10 @@ CHUTES_UNAVAILABLE_MODEL_IDS = frozenset({
     "deepseek/deepseek-v3.2",
     "deepseek/deepseek-v4-flash-0731",
     "moonshotai/kimi-k2.6",
+    # December 17, 2026, 18:37 UTC: HTTP 502 to every customer request and
+    # probe since its timed hold lifted, while Chutes still lists it as
+    # running (QUILL-ROUTER-PJ, -P2). No other host serves it.
+    "dealignai/glm-5.3-flash-uncensored",
 })
 NEXTBIT_UNAVAILABLE_MODEL_IDS = frozenset({
     NEXTBIT_UNSLOPNEMO_MODEL_ID,

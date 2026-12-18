@@ -687,7 +687,8 @@
       "input_token_price_per_m": 165000,
       "output_token_price_per_m": 550000,
       "cached_input_token_price_per_m": 76065,
-      "routable": true,
+      "routable": false,
+      "routable_reason": "provider-route-unavailable",
       "unserved_hold_count": 1,
       "unserved_lifted_at": "2026-12-17T10:57:19Z"
     },
