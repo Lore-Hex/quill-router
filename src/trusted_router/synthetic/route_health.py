@@ -5,7 +5,7 @@ import hashlib
 import logging
 import re
 import threading
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 
 from trusted_router.catalog_data import ModelEndpoint
@@ -459,18 +459,14 @@ def evaluate_unserved_routes(
     for provider, model in sorted(route_set):
         history = sorted(by_route.get((provider, model), []), key=lambda pair: pair[0], reverse=True)
         recent = [pair for pair in history if pair[0] >= window_start]
-        streak: list[tuple[dt.datetime, ProviderBenchmarkSample]] = []
-        for created, sample in recent:
-            if (
-                not _is_refusal_to_serve(sample)
-                # Probes stop while a route is held. Failures from before a
-                # gap belong to an earlier episode and must not re-arm a
-                # freshly lifted route on its first new probe.
-                or (streak and streak[-1][0] - created > UNSERVED_MAX_PROBE_GAP)
-            ):
-                break
-            streak.append((created, sample))
-        newest_outage = _newest_outage(history)
+        # Probes stop while a route is held. Failures from before a gap belong
+        # to an earlier episode and must not re-arm a freshly lifted route on
+        # its first new probe.
+        newest_refusals = _newest_run(history, _is_refusal_to_serve)
+        streak = [pair for pair in newest_refusals if pair[0] >= window_start]
+        newest_outage = _newest_run(
+            history, lambda sample: not _breaks_outage_streak(sample),
+        )
         outage = [pair for pair in newest_outage if pair[0] >= window_start]
 
         def qualifies(
@@ -513,7 +509,7 @@ def evaluate_unserved_routes(
         )
 
         if qualifies(streak, UNSERVED_MIN_SPAN):
-            evidence, kind = streak, "unserved"
+            evidence, kind, began = streak, "unserved", newest_refusals[-1][0]
             qualified_at: dt.datetime | None = _qualified_at(streak, UNSERVED_MIN_SPAN)
         elif qualifies(outage, UNAVAILABLE_MIN_SPAN) and (
             # Refusal answers may sit inside an outage, but a streak that is
@@ -521,7 +517,7 @@ def evaluate_unserved_routes(
             # (where a transient head deliberately restarts it).
             sum(sample.status == "error" for _, sample in outage) >= UNSERVED_MIN_SAMPLES
         ):
-            evidence, kind = outage, "unavailable"
+            evidence, kind, began = outage, "unavailable", newest_outage[-1][0]
             qualified_at = _qualified_at(
                 outage, UNAVAILABLE_MIN_SPAN, min_errors=UNSERVED_MIN_SAMPLES,
             )
@@ -532,7 +528,7 @@ def evaluate_unserved_routes(
         if trial:
             # Keep the trial's episode once the full rules hold too, so the
             # hold is announced once.
-            evidence = newest_outage
+            evidence, began = newest_outage, newest_outage[-1][0]
             kind = (
                 "unserved" if all(_is_refusal_to_serve(sample) for _, sample in newest_outage)
                 else "unavailable"
@@ -542,7 +538,9 @@ def evaluate_unserved_routes(
                 provider=provider,
                 model=model,
                 samples=len(evidence),
-                first_failure_at=_iso_z(evidence[-1][0]),
+                # From the longer read: the episode keeps its name while its
+                # first failures leave the rules' window.
+                first_failure_at=_iso_z(began),
                 last_failure_at=_iso_z(evidence[0][0]),
                 error_types=tuple(sorted({str(sample.error_type) for _, sample in evidence})),
                 kind=kind,
@@ -566,18 +564,17 @@ def _is_refusal_to_serve(sample: ProviderBenchmarkSample) -> bool:
     )
 
 
-def _newest_outage(
+def _newest_run(
     history: list[tuple[dt.datetime, ProviderBenchmarkSample]],
+    belongs: Callable[[ProviderBenchmarkSample], bool],
 ) -> list[tuple[dt.datetime, ProviderBenchmarkSample]]:
-    """The newest unbroken run of provider-side failures, newest first."""
-    outage: list[tuple[dt.datetime, ProviderBenchmarkSample]] = []
+    """The newest unbroken run of samples that belong, newest first."""
+    run: list[tuple[dt.datetime, ProviderBenchmarkSample]] = []
     for created, sample in history:
-        if _breaks_outage_streak(sample) or (
-            outage and outage[-1][0] - created > UNSERVED_MAX_PROBE_GAP
-        ):
+        if not belongs(sample) or (run and run[-1][0] - created > UNSERVED_MAX_PROBE_GAP):
             break
-        outage.append((created, sample))
-    return outage
+        run.append((created, sample))
+    return run
 
 
 def unannounced_hold_flags(

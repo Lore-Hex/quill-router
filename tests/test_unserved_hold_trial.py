@@ -182,6 +182,19 @@ def test_a_mixed_trials_kind_does_not_change_as_it_ages() -> None:
         assert held.trial and held.samples == 7 and held.kind == "unavailable"
 
 
+def test_an_episode_keeps_its_first_failure_as_it_leaves_the_window() -> None:
+    # The claim that announces a hold once is keyed on the first failure.
+    now = LIFTED + dt.timedelta(days=30)
+    refusal = _sample(ROUTE, now - dt.timedelta(hours=47.5), status="unsupported",
+                      error_type="unsupported_route", error_status=404)
+    failures = [now - dt.timedelta(hours=hours) for hours in (35, 25, 18, 12, 8, 5.5)]
+    for later in (0, 1):
+        (held,) = _evaluate(
+            failures, now + dt.timedelta(hours=later), lifted=False, extra=[refusal],
+        )
+        assert held.first_failure_at == refusal.created_at and not held.trial
+
+
 def test_a_hold_no_alert_rule_flags_is_still_announced() -> None:
     def held(trial: bool) -> dict[tuple[str, str], UnservedRoute]:
         return {ROUTE: UnservedRoute(
