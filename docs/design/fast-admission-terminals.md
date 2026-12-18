@@ -1403,7 +1403,20 @@ difference:
   by key. The activity and benchmark events are gone in seconds and a key's
   usage is a running total, so golden vectors from Python's own statements
   hold those.
-- Step 7 compares every settle the lease says won.
+- Step 7 compares every settle the lease says won. Python's rows differ from
+  the record in three ways that its statements explain
+  (`fastpath/testdata/leased_rows_v1.json` holds them, run by Python):
+  - a leased reservation's `actual_micro` is 0, because the lease holds the
+    credit, so the row is held to 0 and the record's charge to the lease's
+    own books;
+  - the settled authorization's payload has the row's live heartbeat columns,
+    which the settle does not know: they are passed over in the row, and one
+    in a record is a difference;
+  - the generation has its authorization's `created_at`, in its column and its
+    payload, where the record has the settle's end. It is counted apart, as
+    harmless and by name, and only when both values are exactly those.
+  Stage C writes the first two as Python does, and keeps the heartbeat columns
+  it finds; which `created_at` it writes is decided with it (step 16).
 - Step 10 compares the answer, the charge and the full record for every marked
   `async-v1` settle with a live ticket. Every other marked settle the lease
   says won is accounted for by its winning origin, kept on its row (§4.3), and
