@@ -67,7 +67,7 @@
           <td>
             <a href="{{ model.detail_href }}"><code>{{ model.id }}</code></a><br>{{ model.name }}
             {% set score = speed_percentiles.get((model.id, provider.id)) %}
-            {% if score %}<div class="lb-catalog-speed">Speed percentile: {{ speed_percentile(score) }}</div>{% endif %}
+            {% if score %}<div class="lb-catalog-speed">Speed percentile ({{ percentile_window }}): {{ speed_percentile(score) }}</div>{% endif %}
             {% for retention in model.retention_policies %}
             <div><span class="pill {{ 'good' if retention.strict_zdr_eligible else 'warn' }}" data-retention="{{ retention.mode }}" title="{{ retention.detail }}">{{ retention.label }}</span></div>
             {% endfor %}
