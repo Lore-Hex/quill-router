@@ -533,7 +533,9 @@
   object-fit: contain;
 }
 
+/* The name stays beside its logo and wraps inside its own space. */
 .md-provider-name > span:not(.md-cheapest-tag) {
+  max-width: calc(100% - 44px);
   min-width: 0;
 }
 
@@ -619,7 +621,9 @@
 }
 
 .md-total {
-  width: 52px;
+  flex: none;
+  min-width: 7ch;
+  white-space: nowrap;
   color: var(--md-secondary);
   font-size: 15px;
   text-align: right;
@@ -1197,6 +1201,14 @@
 @media (max-width: 760px) {
   .model-detail-page {
     --md-gutter: 20px;
+  }
+}
+
+/* Narrow phones: the longest chip and both prices still fit on one line. */
+@media (max-width: 380px) {
+  .md-inout {
+    font-size: 14px;
+    word-spacing: -0.25em;
   }
 }
 
