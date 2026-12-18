@@ -85,13 +85,13 @@ def _morph_upstreams(monkeypatch, listed, rates):
 
     monkeypatch.setenv("MORPH_API_KEY", "test-only")
     monkeypatch.setattr(morph.httpx, "HTTPTransport", lambda **kw: httpx.MockTransport(catalog))
-    monkeypatch.setattr(morph, "fetch_json", lambda url: {"data": rates})
+    monkeypatch.setattr(morph, "fetch_catalog_json", lambda url: {"data": rates})
     monkeypatch.setattr(morph, "_DISCOVERED_MANIFEST_ROWS", {})
 
 
 def test_morph_batch_rows_never_price_the_interactive_model(monkeypatch):
     rows = [_morph_rate(variant="batch", output_modalities=[]), _morph_rate()]
-    monkeypatch.setattr(morph, "fetch_json", lambda url: {"data": rows})
+    monkeypatch.setattr(morph, "fetch_catalog_json", lambda url: {"data": rows})
     active = {"morph-dsv41flash-1214"}
     prices, held = morph._live_prices(active)
     assert not held
@@ -130,12 +130,12 @@ def test_morph_model_without_a_rate_is_delisted_not_repriced(monkeypatch, tmp_pa
     assert before[gone].get("routable", True)
 
     rates = [_morph_rate(native) for native in _MORPH_OFFERS[1:]]
-    rates[0]["input_modalities"][0]["pricing"][0]["cost_usd"] = "0.000001"
+    rates[0]["input_modalities"][0]["pricing"][0]["cost_usd"] = "0.00000015"
     result, first = _refresh_morph(monkeypatch, path, rates)
     assert gone not in result.prices
     assert first[gone]["missing_since"] and first[gone].get("routable", True)
     assert first[gone]["input_token_price_per_m"] == before[gone]["input_token_price_per_m"]
-    assert first["amazon/ergo"]["input_token_price_per_m"] == 1_000_000
+    assert first["amazon/ergo"]["input_token_price_per_m"] == 150_000
 
     _, second = _refresh_morph(monkeypatch, path, rates)
     assert (second[gone]["routable"], second[gone]["routable_reason"]) == (False, "delisted-upstream")
@@ -155,9 +155,34 @@ def test_morph_broken_price_feed_fails_instead_of_delisting(monkeypatch, tmp_pat
     _refresh_morph(monkeypatch, path, [_morph_rate(native) for native in _MORPH_OFFERS])
     published = path.read_text()
     for _ in range(2):
-        with pytest.raises(ValueError, match="JSON price feed"):
+        with pytest.raises((ValueError, RuntimeError), match="price feed|empty pricing"):
             _refresh_morph(monkeypatch, path, rates)
     assert path.read_text() == published
+
+
+def test_morph_models_off_sale_do_not_hide_a_broken_feed(monkeypatch, tmp_path) -> None:
+    """Three of five live routes lost their rate; three priced but not-ready
+    models must not make that look like a minority."""
+    live = ("morph-ergo", "morph-qwen4-35b-a3b", "morph-v3-fast", "morph-v3-large", "morph-dsv41flash-1214")
+    dark = ("morph-dsv4flash", "morph-glm52-744b", "morph-dsv41flash-1017")
+    path = tmp_path / "morph.json"
+    path.write_text(json.dumps({"models": [
+        {"id": morph._NATIVE_TO_MODEL_ID[native], "routable": native in live} for native in live + dark
+    ]}))
+    monkeypatch.setattr(morph, "MANIFEST_PATH", path)
+    rates = [_morph_rate(native) for native in live[3:]] + [_morph_rate(native, is_ready=False) for native in dark]
+    monkeypatch.setattr(morph, "fetch_catalog_json", lambda url: {"data": rates})
+    with pytest.raises(ValueError, match="lacks 3 of 5"):
+        morph._live_prices({*live, *dark})
+
+
+def test_morph_reads_every_page_of_the_price_feed(monkeypatch) -> None:
+    from scripts.pricing import base
+
+    monkeypatch.setattr(base, "_provider_client", lambda **kw: httpx.Client(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"data": [_morph_rate("morph-ergo")], "has_more": True}))))
+    with pytest.raises(ValueError, match="catalog"):
+        morph._live_prices({"morph-ergo"})
 
 
 @pytest.mark.parametrize("listed", [True, False])
@@ -166,6 +191,7 @@ def test_morph_ergo_discovery_requires_live_listing(monkeypatch: pytest.MonkeyPa
     if listed:
         rows.append({"id": "morph-ergo", "supported_parameters": ["tools", "reasoning"]})
     _morph_upstreams(monkeypatch, rows, [_morph_rate("morph-v3-fast"), _morph_rate("morph-ergo")])
+    monkeypatch.setattr(morph, "probe_openai_chat", lambda **kw: True)
     result = morph.fetch()
     assert ("amazon/ergo" in result.prices) is listed
     assert ("amazon/ergo" in morph._DISCOVERED_MANIFEST_ROWS) is listed

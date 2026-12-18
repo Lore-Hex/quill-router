@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,7 @@ from scripts.pricing.base import (
     PROVIDER_FETCH_UA,
     ModelPrice,
     ProviderPricingResult,
-    fetch_json,
+    fetch_catalog_json,
     validate,
 )
 from scripts.pricing.catalog_pages import catalog_get
@@ -98,12 +99,19 @@ def _interactive_price(row: dict[str, Any]) -> ModelPrice:
     return price
 
 
+def _models_on_sale() -> set[str]:
+    if not MANIFEST_PATH.exists():
+        return set()
+    rows = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))["models"]
+    return {row["id"] for row in rows if row.get("routable") is not False}
+
+
 def _live_prices(natives: set[str]) -> tuple[dict[str, ModelPrice], set[str]]:
     """Rates and not-ready models. A listed model with no rate gets neither, so
     the manifest writer counts it as missing and delists it on the second miss."""
     prices: dict[str, ModelPrice] = {}
     unavailable: set[str] = set()
-    rows = fetch_json(RATES_URL)["data"]
+    rows = fetch_catalog_json(RATES_URL)["data"]
     if not isinstance(rows, list) or not rows:
         raise ValueError("morph: empty JSON price feed")
     for row in rows:
@@ -117,11 +125,12 @@ def _live_prices(natives: set[str]) -> tuple[dict[str, ModelPrice], set[str]]:
         prices[mid] = _interactive_price(row)
         if row.get("is_ready", native in {"morph-v3-fast", "morph-v3-large"}) is not True:
             unavailable.add(mid)
-    # Morph still serves these, so losing half their rates at once is a broken
-    # feed, not a retirement. Fail and keep the last published prices.
-    unpriced = natives - {UPSTREAM_ID_MAP[mid] for mid in prices}
-    if unpriced and len(unpriced) * 2 >= len(natives):
-        raise ValueError(f"morph: JSON price feed lacks {len(unpriced)} of {len(natives)} listed models")
+    # Morph still lists these, so losing the rates of half the models we sell at
+    # once is a broken feed, not a retirement. Fail and keep published prices.
+    on_sale = {_NATIVE_TO_MODEL_ID[native] for native in natives} & _models_on_sale()
+    unpriced = on_sale - prices.keys()
+    if len(unpriced) > 1 and len(unpriced) * 2 >= len(on_sale):
+        raise ValueError(f"morph: JSON price feed lacks {len(unpriced)} of {len(on_sale)} models on sale")
     return prices, unavailable
 
 
