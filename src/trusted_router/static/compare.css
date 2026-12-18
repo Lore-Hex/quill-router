@@ -34,7 +34,7 @@
 }
 /* The logos sit above the title at every width, so the title keeps the full column. */
 .compare-title { display: flex; flex-direction: column; align-items: flex-start; gap: 14px; }
-.compare-logos { display: flex; flex: none; }
+.compare-logos { display: flex; flex: none; gap: 8px; }
 .compare-logos img {
   width: 40px;
   height: 40px;
@@ -43,7 +43,6 @@
   border-radius: var(--tr-square, 10px);
   background: var(--tr-color-text-primary);
 }
-.compare-logos img + img { margin-left: -10px; }
 .compare-hero h1 {
   max-width: none;
   margin: 0;
