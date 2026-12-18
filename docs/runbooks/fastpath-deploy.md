@@ -280,9 +280,10 @@ a full record (`won` with `settle` or `reap`, or `settled` with outcome
 whenever its `FrontDoor` is nil), `RelayTerminal` clears it on
 `POST /peer/terminal`, and `FrontDoor` leaves it out of `/v1/settle`,
 `/v1/refund` and `/v1/disposition`, so no wire answer carries one. (One answer
-of this release differs with every switch off: a settle or refund sent again to
-the drain log is answered with its written disposition once that is final,
-where it was answered `recorded` before.)
+of this release differs with every switch off: a settle or refund that goes to
+the drain log, for an authorization that already has a row there, its own or
+another terminal's, is answered with the written disposition when that is
+final and can be read, where it was answered `recorded` before.)
 Because every reader decodes strictly and refuses an unknown field, pin the
 reader release on every front door and owner node and the load generator, and
 deploy the control plane's reader in every region, before turning `AnswerDigest`
@@ -314,8 +315,9 @@ switched by two booleans that both start off in `service.Defaults()`:
 The control plane has a switch of its own, `TR_FASTPATH_FULL_RECORD`. With it
 on, both the routers of every region and the settle drain
 (`trusted-router-settle-drain`, which copies the setting when it is deployed)
-state an `Origin` on each settle they send, and a front door of the release
-before answers 400.
+state an `Origin` on each settle they send (but for one whose full record is
+over 2 MiB, which goes in the short form with none), and a front door of the
+release before answers 400.
 
 Two paths carry them without a switch: the record-topic message carries the
 `origin` attribute (`settlelog.OriginAttr`) whenever `SettleOf.Origin` is set,

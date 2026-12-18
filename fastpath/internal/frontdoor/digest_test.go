@@ -384,6 +384,10 @@ func TestAnswerDigestOffMatchesTodayBytes(t *testing.T) {
 }
 
 func TestOwnerAndFrontDoorDigestRefusals(t *testing.T) {
+	bubble.Test(t, testOwnerAndFrontDoorDigestRefusals)
+}
+
+func testOwnerAndFrontDoorDigestRefusals(t *testing.T) {
 	ctx := context.Background()
 	validOwner := []byte(`{"Status":"won","Kind":"settle","Charge":55,"Digest":"` + testDigestStdB64 + `"}`)
 	var okOwner OwnerTerminalAnswer
