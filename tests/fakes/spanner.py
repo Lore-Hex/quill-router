@@ -2935,9 +2935,13 @@ class _FakeTransaction:
                 "auto_refill_leased_until IS NULL OR auto_refill_leased_until < @now",
                 "auto-claim",
             )
+            _require_pred(sql, "auto_refill_next_attempt_at <= @now", "auto-claim")
             pk = (p["aid"], "settle")
             rec = self._settle_outbox_current(pk)
             if rec is None or rec.get("auto_refill_status") != "pending":
+                return 0
+            due = rec.get("auto_refill_next_attempt_at")
+            if due is None or _utc_datetime(due) > _utc_datetime(p["now"]):
                 return 0
             leased = rec.get("auto_refill_leased_until")
             if leased is not None and leased >= p["now"]:

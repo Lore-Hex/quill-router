@@ -28,8 +28,8 @@ logger = logging.getLogger(__name__)
 # before its first check, a minute at a time while its settle lands, and
 # RETRY_AFTER_SECONDS after a retryable outcome (another check's charge in
 # flight or a just-failed charge), or ACCOUNT_CHANGED_RETRY_AFTER_SECONDS when
-# the account changed under the claim. A drain that has stopped entirely raises nothing
-# here; its scheduler:auto-refill-outbox heartbeat goes stale instead.
+# the account changed under the claim. A drain that has stopped entirely
+# raises nothing here; its scheduler:auto-refill-outbox heartbeat goes stale instead.
 STALE_AFTER_SECONDS = 5 * 60
 # A check still pending this long after it was queued: its settle has not
 # landed, or its charge has not been confirmed, for half an hour. An operator
@@ -44,8 +44,10 @@ RETRY_AFTER_SECONDS = 5 * 60
 # charged, or the owner edited a setting. Nothing was sent to Stripe, and when
 # it was only an edit the customer is still below the threshold with no charge
 # in flight, so look again soon. If another check did charge, the next look
-# finds the balance refilled, or that charge pending, which waits
-# RETRY_AFTER_SECONDS as before.
+# finds the balance refilled, or that charge pending or just failed, which
+# waits RETRY_AFTER_SECONDS as before. Like a settle not yet booked, it spends
+# no attempt: an early look must not use up the attempts that outlast a failed
+# charge's cooldown. The held alert tells one that never ends.
 ACCOUNT_CHANGED_RETRY_AFTER_SECONDS = 60
 # A settle whose charge is not booked yet is read again after this, with no
 # attempt spent; the held alert tells one that never is.
@@ -176,17 +178,16 @@ def drain_auto_refill_outbox(settings: Settings, *, limit: int = 100) -> dict[st
             continue
 
         outcomes[outcome.reason] += 1
+        claim_lost = outcome.reason == "account_changed"
         status = outbox.resolve_auto_refill(
             row.authorization_id,
             lease_owner=str(row.lease_owner),
             done=not outcome.retryable,
             error=outcome.reason if outcome.retryable else None,
             retry_after_seconds=(
-                ACCOUNT_CHANGED_RETRY_AFTER_SECONDS
-                if outcome.reason == "account_changed"
-                else RETRY_AFTER_SECONDS
+                ACCOUNT_CHANGED_RETRY_AFTER_SECONDS if claim_lost else RETRY_AFTER_SECONDS
             ),
-            count_attempt=outcome.retryable,
+            count_attempt=outcome.retryable and not claim_lost,
         )
         if status == "dead":
             _alert_dead(row.authorization_id, row.workspace_id)
