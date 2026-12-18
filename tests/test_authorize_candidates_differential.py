@@ -669,6 +669,15 @@ def test_doubleword_zdr_requires_a_qualified_origin(monkeypatch, caplog, tmp_pat
 
 
 @pytest.mark.parametrize("region,expected", [(None, 400), ("eu-west-1", 400), ("us-central1", 200)])
+def test_relic_requires_a_qualified_origin(monkeypatch, caplog, tmp_path, region, expected):
+    model = "general-reasoning/relic-y2k-20b-chat"
+    serve_committed_route(monkeypatch, tmp_path, f"{model}@general-reasoning/prepaid")
+    case = {"model": model, "route_type": "chat.completions", "region": region,
+            "provider": {"only": ["general-reasoning"], "allow_fallbacks": False, "usage": "credits"}}
+    assert _compare([case], "memory", monkeypatch, caplog) == {expected: 1}
+
+
+@pytest.mark.parametrize("region,expected", [(None, 400), ("eu-west-1", 400), ("us-central1", 200)])
 def test_lyber_ergo_requires_a_qualified_origin(monkeypatch, caplog, tmp_path, region, expected):
     # Exercise origin qualification against the last priced offer. A refresh
     # can withhold Ergo entirely when Lyber's two billing policies conflict.
