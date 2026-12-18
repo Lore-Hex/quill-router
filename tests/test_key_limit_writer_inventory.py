@@ -474,8 +474,10 @@ def test_the_scan_covers_python_shell_sql_and_go() -> None:
     assert not any("tests" in p.relative_to(ROOT).parts for p in python + text)
     assert any(p.suffix == ".sh" for p in text) and any(p.suffix == ".sql" for p in text)
     assert any(p.suffix == ".go" for p in text) and not any(p.name.endswith("_test.go") for p in text)
-    # Round 20: the JSON statement fixtures production executes, and no other JSON.
-    assert sorted(p.relative_to(ROOT).as_posix() for p in text if p.suffix == ".json") == list(_SWITCH_FIXTURES)
+    # Round 20: the JSON statement fixtures production executes, the statements
+    # Python gave for a leased settle (a Go test runs them), and no other JSON.
+    assert sorted(p.relative_to(ROOT).as_posix() for p in text if p.suffix == ".json") == sorted(
+        (*_SWITCH_FIXTURES, "fastpath/testdata/leased_rows_v1.json"))
 
 
 #: The fast path's switch statements: Go embeds the first (switchsql runs it),
