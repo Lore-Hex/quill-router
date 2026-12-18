@@ -37,7 +37,9 @@ type DonePack struct {
 }
 
 // CompareAuthRow is the subset of tr_gateway_authorization columns the record
-// comparer checks, read by primary key (authorization_id).
+// comparer checks, read by primary key (authorization_id). Left out is what no
+// record says: when the row may be deleted, its stream's heartbeats, and the
+// columns of the spend leases before these, which Python no longer writes.
 type CompareAuthRow struct {
 	AuthorizationID           string
 	WorkspaceID               string
@@ -63,7 +65,9 @@ type CompareAuthRow struct {
 }
 
 // CompareReservationRow is the subset of tr_reservation columns the record
-// comparer checks, read by primary key (reservation_id).
+// comparer checks, read by primary key (reservation_id). Left out is what no
+// record says: the shards, which hold nothing for a leased request, and when
+// the row was made, expires and may be deleted.
 type CompareReservationRow struct {
 	ReservationID          string
 	AuthorizationID        spanner.NullString
