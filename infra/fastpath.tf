@@ -604,41 +604,28 @@ locals {
   #   does not send the counts.
   # 471976a3c (#3654, #3661): the readers of step 6 of
   #   docs/design/fast-admission-terminals.md, and a Spanner connection that
-  #   died is dropped sooner. What changes on a node:
-  #   - a Spanner connection with no answer to its keepalive ping is closed
-  #     after 5 seconds, not the client's 20, and the switch read and the
-  #     edge's boot read each bound their first try at 500 ms and, when that
-  #     runs out, try once more inside the budget they had. Any other error
-  #     is answered as before. Three new flags hold these
-  #     (-spanner-keepalive-timeout, -switch-attempt, -edge-boot-attempt); the
-  #     unit passes none, so the defaults apply;
+  #   died is dropped sooner. The main changes on a node:
+  #   - a Spanner connection whose keepalive ping, or data sent, goes
+  #     unanswered is closed after 5 seconds, not 20, and the switch read and
+  #     the edge's boot read have a second try when the first takes 500 ms.
+  #     Three new flags hold these; the unit passes none;
   #   - every reader takes a terminal's answer digest, and a settle's origin
-  #     and its record's publish interval. AnswerDigest, SendOrigin and
-  #     RecordOrigin are off in this release, so no terminal answer, owner or
-  #     peer request or settle log record carries them;
-  #   - three writes do not wait for a switch. A settle that goes to the drain
-  #     log has its record's publish interval in tr_lease_drain, and from
-  #     there in its winner pack. A settle that states an origin, which none
-  #     but the load generator's does yet, has it as an attribute of its
-  #     record's message, and in tr_lease_staged once staged; and in
-  #     tr_lease_drain if it goes there;
-  #   - the drain log raises a lease's allocation once for an authorization,
-  #     not once for each body of it, and answers a repeat as settled once the
-  #     authorization's record is written and that can be read. While one
-  #     node runs the release before, its front door still raises for each
-  #     body;
-  #   - the edge's read-back after a commit whose answer it lost, and its
-  #     shadow, read tr_gateway_authorization.lease_mark. No release writes
-  #     it. A row with one would not be taken as the edge's own: 503, the
-  #     hold kept, not 200.
-  #   The columns, lease_mark among them, were in production before this pin.
-  #   The load generator of this release states an origin, which a front door
-  #   of the release before refuses, so it goes last. TR_FASTPATH_FULL_RECORD
-  #   and the release with the three switches on wait until every node, the
-  #   load generator, the routers of every region and the settle drain run
-  #   this. Roll back to 8e2c7e611 in the order of
-  #   docs/runbooks/fastpath-deploy.md: every sender of an origin first, the
-  #   load generator among them, then one drained node at a time.
+  #     and publish interval. The three switches that send or record them
+  #     between nodes (AnswerDigest, SendOrigin, RecordOrigin) are off. The
+  #     drain log and the record topic carry what they are given without a
+  #     switch;
+  #   - the drain log raises a lease's allocation once at most for an
+  #     authorization, not once for each body of it;
+  #   - the edge's read-back and its shadow read
+  #     tr_gateway_authorization.lease_mark, which nothing writes yet.
+  #   Every column it reads or writes was in production before this pin. The
+  #   order of the roll, and what must wait for it, are in
+  #   docs/runbooks/fastpath-deploy.md, "A record field the auditors must read
+  #   first": the nodes, then the load generator, which states an origin that
+  #   a front door of the release before refuses. The way back is to
+  #   8e2c7e611, in the order that section and "Taking a pinned release" give:
+  #   the router's reaper and mark writers and every sender of an origin
+  #   before any node.
   fastpath_release        = "471976a3cab9f3516ca69dbf3c887110c6c679f6"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
