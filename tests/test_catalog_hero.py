@@ -441,5 +441,5 @@ def test_starter_credit_copy_names_the_credit_without_its_amount(client: TestCli
 @pytest.mark.parametrize("path", ["/", "/pricing", "/models", "/free-llm-api", "/openrouter-alternative", "/best-llm-router"])
 def test_public_pages_drop_the_million_free_tokens_claim(client: TestClient, path: str) -> None:
     html = client.get(path).text.replace("&nbsp;", " ")
-    assert "million free" not in html
-    assert "free tokens" not in html
+    assert "million free" not in html.lower()
+    assert "free tokens" not in html.lower()

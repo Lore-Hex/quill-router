@@ -56,7 +56,7 @@ def test_guides_have_reciprocal_discovery_links_and_qualified_offer(client: Test
     assert 'href="/blog/private-deepseek-api-evaluation-checklist"' in response.text
     assert 'href="/blog/choosing-an-llm-api-for-agents"' in response.text
     assert 'free starter credit' in response.text
-    assert 'million free tokens' not in response.text
+    assert 'million free tokens' not in response.text.lower()
     if path == '/':
         # The homepage keeps the short note; guide pages carry the full terms.
         assert 'data-signup-note' in response.text
