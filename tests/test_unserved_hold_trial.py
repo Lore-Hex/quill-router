@@ -162,6 +162,36 @@ def test_a_long_pause_after_the_lift_does_not_end_the_trial() -> None:
     assert held.trial and held.samples == 3 and held.first_failure_at == _iso(failures[1])
 
 
+def test_a_trials_kind_does_not_change_as_its_first_refusal_ages() -> None:
+    failures = [LIFTED + dt.timedelta(hours=hours) for hours in (2, 15, 28, 41)]
+    for hours in (49, 51):
+        (held,) = _evaluate(
+            failures, LIFTED + dt.timedelta(hours=hours),
+            status="unsupported", error_type="unsupported_route", error_status=404,
+        )
+        assert held.kind == "unserved" and held.trial
+
+
+def test_a_hold_no_alert_rule_flags_is_still_announced() -> None:
+    def held(trial: bool) -> dict[tuple[str, str], UnservedRoute]:
+        return {ROUTE: UnservedRoute(
+            *ROUTE, samples=6, first_failure_at=_iso(LIFTED), last_failure_at=_iso(AFTER_LIFT[0]),
+            error_types=("provider_error",), kind="unavailable", trial=trial,
+        )}
+
+    def flag(kind: str) -> route_health.RouteHealthFlag:
+        return route_health.RouteHealthFlag(*ROUTE, 6, 6, 1.0, "provider_error", None, kind=kind)
+
+    def added(kind: str | None, *, trial: bool) -> int:
+        return len(route_health.unannounced_hold_flags([flag(kind)] if kind else [], held(trial)))
+
+    for trial in (False, True):
+        assert added(None, trial=trial) == added("degradation", trial=trial) == 1
+        assert added("availability", trial=trial) == added("structural", trial=trial) == 0
+    assert added("configuration", trial=False) == 0
+    assert added("configuration", trial=True) == 1
+
+
 def test_the_hold_alert_names_the_error_the_hold_rests_on(monkeypatch: pytest.MonkeyPatch) -> None:
     messages: list[str] = []
     monkeypatch.setattr(

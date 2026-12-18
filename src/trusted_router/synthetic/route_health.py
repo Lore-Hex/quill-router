@@ -326,7 +326,7 @@ class UnservedRoute:
     qualified_at: str = ""
     # Meets the trial rule of a recently lifted route. The alert rules of
     # evaluate_route_health need more samples than that, so the pass raises
-    # the hold's flag from this evidence (trial_flags).
+    # the hold's flag from this evidence (unannounced_hold_flags).
     trial: bool = False
     # Set when only the trial rule is met: the lift it was judged on. Whoever
     # places the hold confirms that its manifest shows the same lift
@@ -462,11 +462,7 @@ def evaluate_unserved_routes(
         streak: list[tuple[dt.datetime, ProviderBenchmarkSample]] = []
         for created, sample in recent:
             if (
-                sample.status not in {"unsupported", "error"}
-                or sample.error_type not in _UNSERVED_ERROR_TYPES
-                # A passed-through 429/5xx keeps its model-ish error type;
-                # it is still capacity, not a refusal to serve.
-                or _is_transient_failure(sample)
+                not _is_refusal_to_serve(sample)
                 # Probes stop while a route is held. Failures from before a
                 # gap belong to an earlier episode and must not re-arm a
                 # freshly lifted route on its first new probe.
@@ -531,7 +527,10 @@ def evaluate_unserved_routes(
             )
         elif trial and lifted_at is not None:
             trial_lift = _iso_z(lifted_at)
-            kind = "unserved" if newest_outage == streak else "unavailable"
+            kind = (
+                "unserved" if all(_is_refusal_to_serve(sample) for _, sample in newest_outage)
+                else "unavailable"
+            )
         else:
             continue
         if trial:
@@ -560,6 +559,16 @@ def evaluate_unserved_routes(
     return unserved
 
 
+def _is_refusal_to_serve(sample: ProviderBenchmarkSample) -> bool:
+    return (
+        sample.status in {"unsupported", "error"}
+        and sample.error_type in _UNSERVED_ERROR_TYPES
+        # A passed-through 429/5xx keeps its model-ish error type; it is still
+        # capacity, not a refusal to serve.
+        and not _is_transient_failure(sample)
+    )
+
+
 def _newest_outage(
     history: list[tuple[dt.datetime, ProviderBenchmarkSample]],
 ) -> list[tuple[dt.datetime, ProviderBenchmarkSample]]:
@@ -574,20 +583,27 @@ def _newest_outage(
     return outage
 
 
-def trial_flags(
+def unannounced_hold_flags(
     flags: Iterable[RouteHealthFlag],
     held: Mapping[tuple[str, str], UnservedRoute],
 ) -> list[RouteHealthFlag]:
-    """A flag for each pending trial hold that nothing else will announce.
+    """A flag for each pending hold that nothing else will announce.
 
-    A trial hold needs fewer failures than any alert rule, so without this the
-    route would be taken off sale with nothing said. Only the kinds a hold
-    supersedes announce it (split_held_flags): a configuration flag pages as
-    itself and a degradation flag waits for the daily digest.
+    A trial hold needs fewer failures than any alert rule, and the alert rules
+    stay quiet on some outages that the full rules hold (mostly out-of-funds
+    answers). Without this the route would be taken off sale with nothing
+    said. The kinds a hold supersedes announce it (split_held_flags). A
+    configuration flag pages as itself: enough for a first hold, but a trial
+    hold is a repeat, which asks for a decision. A degradation flag only waits
+    for the daily digest.
     """
-    flagged = {
-        (flag.provider, flag.model) for flag in flags if flag.kind in _HOLD_SUPERSEDES_KINDS
-    }
+    announced: set[tuple[str, str]] = set()
+    configuration: set[tuple[str, str]] = set()
+    for flag in flags:
+        if flag.kind in _HOLD_SUPERSEDES_KINDS:
+            announced.add((flag.provider, flag.model))
+        elif flag.kind == "configuration":
+            configuration.add((flag.provider, flag.model))
     return [
         RouteHealthFlag(
             provider=route.provider, model=route.model, samples=route.samples,
@@ -596,7 +612,7 @@ def trial_flags(
             kind="availability", newest_error_status=route.newest_error_status,
         )
         for key, route in sorted(held.items())
-        if route.trial and key not in flagged
+        if key not in announced and (route.trial or key not in configuration)
     ]
 
 

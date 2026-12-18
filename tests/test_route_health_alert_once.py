@@ -230,7 +230,8 @@ def test_a_flag_only_the_second_caller_sees_still_alerts(
     client = _client(monkeypatch, [[], configuration])
     client.post("/v1/internal/synthetic/route-health", headers=HEADERS)
     client.post("/v1/internal/synthetic/route-health", headers=HEADERS)
-    assert alerts == [["route-configuration", "maple", "x/y"]]
+    # The pending hold has no flag either time, so it is announced, once.
+    assert alerts == [["route-availability", *HELD], ["route-configuration", "maple", "x/y"]]
 
 
 def test_a_digest_listing_a_newly_flaky_route_is_still_sent(
