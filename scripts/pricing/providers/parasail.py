@@ -266,6 +266,9 @@ _DISPLAY_TO_OR_ID = {
     "Qwen2.5-VL 72B": "qwen/qwen2.5-vl-72b-instruct",
     "Mistral Small 3.2 24B": "mistralai/mistral-small-3.2-24b-instruct",
     "Llama 4 Maverick (FP8)": "meta-llama/llama-4-maverick",
+    # The December serverless table dropped the suffix. Match only the
+    # exact label: an extra Fast or dedicated tier is not Lev's route.
+    "Llama 3.3 70B": "meta-llama/llama-3.3-70b-instruct",
     "Llama 3.3 70B (FP8)": "meta-llama/llama-3.3-70b-instruct",
     "Nemotron 3 Ultra 550B (NVFP4)": "nvidia/nemotron-3-ultra-550b-a55b",
     "Trinity Large (Thinking)": "arcee-ai/trinity-large-thinking",
@@ -387,6 +390,7 @@ def fetch() -> ProviderPricingResult:
     notes.extend(parse_notes)
 
     page_prices: dict[str, tuple[float, float, float | None]] = {}
+    conflicts: set[str] = set()
     for display, rates in display_rows.items():
         or_id = _DISPLAY_TO_OR_ID.get(display)
         if or_id is None:
@@ -394,7 +398,12 @@ def fetch() -> ProviderPricingResult:
                 f"page row {display!r} not in _DISPLAY_TO_OR_ID — map it to enable"
             )
             continue
+        if or_id in page_prices and page_prices[or_id] != rates:
+            conflicts.add(or_id)
         page_prices[or_id] = rates
+    for model_id in sorted(conflicts):
+        del page_prices[model_id]
+        notes.append(f"conflicting serverless prices for {model_id} — skipped")
 
     # The page alone is not evidence of serving. On an API failure retain
     # the previous snapshot via the normal stale-provider path.

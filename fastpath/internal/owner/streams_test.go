@@ -15,6 +15,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -627,7 +628,7 @@ func TestASettlePastTheHoldOfACeilingedStream(t *testing.T) {
 		synctest.Wait()
 		select {
 		case out := <-done:
-			if out != (Outcome{Kind: record.Settle, Charge: 650}) {
+			if !reflect.DeepEqual(out, Outcome{Kind: record.Settle, Charge: 650, Digest: sum("d1")}) {
 				t.Fatalf("the settle: %+v", out)
 			}
 		default:

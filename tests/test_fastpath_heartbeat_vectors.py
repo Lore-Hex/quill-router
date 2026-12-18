@@ -4,6 +4,7 @@ side does: both languages are held to the same two files in fastpath/testdata.
 
 from __future__ import annotations
 
+import base64
 import dataclasses
 import importlib.util
 import json
@@ -36,7 +37,10 @@ def test_an_answer_is_read_as_go_reads_it(case: dict[str, Any]) -> None:
     for read in reads:
         if case["accept"]:
             # As JSON text, where true is not 1 and null is not 0.
-            got = json.dumps(dataclasses.asdict(read()), sort_keys=True)
+            data = dataclasses.asdict(read())
+            if data["digest"] is not None:
+                data["digest"] = base64.b64encode(data["digest"]).decode("ascii")
+            got = json.dumps(data, sort_keys=True)
             assert got == json.dumps(case["expected"], sort_keys=True)
         else:
             with pytest.raises(fd.FrontDoorUnavailable):

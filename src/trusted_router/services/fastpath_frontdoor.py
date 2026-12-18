@@ -134,9 +134,10 @@ class ReapSnapshot:
 @dataclass(frozen=True)
 class Terminal:
     """A terminal's answer: `won` with the charge the owner decided,
-    `recorded` (durable, the lease's order decides), or `settled` (decided
-    before it asked; the disposition answers). A reap's may say which of the hold's
-    heartbeats it charged at, 0 for none, and have that one's snapshot."""
+    `recorded` (durable, the lease's order decides), or `settled` (the
+    authorization's disposition answers, whose outcome can still be pending).
+    A reap's may say which of the hold's heartbeats it charged at, 0 for none,
+    and have that one's snapshot."""
 
     status: str
     kind: str
@@ -146,6 +147,7 @@ class Terminal:
     cost_known: bool
     snapshot_seq: int | None = None
     snapshot: ReapSnapshot | None = None
+    digest: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -171,6 +173,7 @@ class Disposition:
     cost_known: bool
     snapshot_seq: int | None = None
     snapshot: ReapSnapshot | None = None
+    digest: bytes | None = None
 
 
 class FrontDoorUnavailable(RuntimeError):
@@ -587,6 +590,7 @@ class FrontDoorClient:
             cost_known=got.cost_known,
             snapshot_seq=got.snapshot_seq,
             snapshot=got.snapshot,
+            digest=got.digest,
         )
 
     # -- transport --------------------------------------------------------
@@ -784,7 +788,7 @@ def counts_fit(counts: Mapping[str, int]) -> bool:
 # The rules are the front door's own (fastpath/internal/frontdoor/http.go), and
 # fastpath/testdata/heartbeat_fields_answers_v1.json holds both sides to them.
 
-_DISPOSITION_KEYS = frozenset({"Status", "Outcome", "Cost", "CostKnown", "SnapshotSeq", "Snapshot"})
+_DISPOSITION_KEYS = frozenset({"Status", "Outcome", "Cost", "CostKnown", "SnapshotSeq", "Snapshot", "Digest"})
 _TERMINAL_KEYS = _DISPOSITION_KEYS | {"Kind", "Charge"}
 _COUNT_KEYS = frozenset({
     "cache_creation_input_tokens", "cache_read_input_tokens", "input_tokens",
@@ -852,6 +856,12 @@ def _read_answer(answer: dict[str, Any], *, disposition: bool) -> Terminal:
     a front door sends it."""
     if unknown := answer.keys() - (_DISPOSITION_KEYS if disposition else _TERMINAL_KEYS):
         raise ValueError(f"an answer's keys {sorted(unknown)}")
+    digest: bytes | None = None
+    if "Digest" in answer:
+        raw = _text(answer["Digest"])
+        digest = base64.b64decode(raw, validate=True)
+        if len(digest) != 32 or base64.b64encode(digest).decode() != raw:
+            raise ValueError("a digest must be 32 bytes in standard padded base64")
     got = Terminal(
         status=_text(answer.get("Status")),
         kind=_text(answer.get("Kind", "")),
@@ -861,9 +871,15 @@ def _read_answer(answer: dict[str, Any], *, disposition: bool) -> Terminal:
         cost_known=answer.get("CostKnown", False),
         snapshot_seq=_uint63(answer["SnapshotSeq"]) if "SnapshotSeq" in answer else None,
         snapshot=_reap_snapshot(answer["Snapshot"]) if "Snapshot" in answer else None,
+        digest=digest,
     )
     if not got.status or type(got.cost_known) is not bool:
         raise ValueError("an answer's Status or CostKnown")
+    if got.digest is not None and not (
+        (got.status == WON and got.kind in {"settle", "reap"})
+        or (got.status == SETTLED and got.outcome in {"settled", "reaped_snapshot"})
+    ):
+        raise ValueError("an answer cannot carry a digest")
     if not disposition and ((got.status == WON and "Charge" not in answer) or (got.cost_known and "Cost" not in answer)):
         raise ValueError("an answer with no amount")
     disposed = bool(got.outcome or got.cost_known or got.cost)

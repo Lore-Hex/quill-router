@@ -2225,8 +2225,19 @@ PROVIDERS: dict[str, Provider] = {
         ),
         provider_policy_url="https://www.lyber.ai/privacy/",
     ),
+    "stealth": Provider(
+        slug="stealth", name="Stealth", supports_prepaid=True, supports_byok=False,
+        stores_content=True, provider_zero_data_retention=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_headquarters_country="US", renewable_energy_inference=False,
+        provider_policy=(
+            "Open preview from an undisclosed US provider. Zero retention and "
+            "confidential compute have not been verified. Do not send sensitive data."
+        ),
+        provider_policy_url="https://trustedrouter.com/privacy",
+    ),
     "onton": Provider(
-        slug="onton", name="Onton", supports_prepaid=True, supports_byok=False,
+        slug="onton", name="Onton", supports_prepaid=True, supports_byok=False, internal_only=True,
         stores_content=True, provider_zero_data_retention=False,
         provider_confidential_compute=False, provider_e2ee=False,
         provider_headquarters_country="US", renewable_energy_inference=False,
@@ -2669,7 +2680,7 @@ GATEWAY_PREPAID_PROVIDER_SLUGS = frozenset(
         "hixtube",
         "muna",
         "negbeta",
-        "onton",
+        "stealth",
         "lyber",
         "liquid",
         "particle",

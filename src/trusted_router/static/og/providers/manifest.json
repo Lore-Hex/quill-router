@@ -73,10 +73,10 @@
   },
   "atlas-cloud": {
     "card_version": 2,
-    "model_count": 33,
+    "model_count": 34,
     "name": "Atlas Cloud",
     "privacy": "Policy documented",
-    "route_count": 33,
+    "route_count": 34,
     "route_mode": "Prepaid",
     "slug": "atlas-cloud"
   },
@@ -316,10 +316,10 @@
   },
   "fireworks": {
     "card_version": 2,
-    "model_count": 53,
+    "model_count": 55,
     "name": "Fireworks AI",
     "privacy": "Policy documented",
-    "route_count": 103,
+    "route_count": 107,
     "route_mode": "Prepaid + BYOK",
     "slug": "fireworks"
   },
@@ -460,10 +460,10 @@
   },
   "io-net": {
     "card_version": 2,
-    "model_count": 44,
+    "model_count": 41,
     "name": "IO Intelligence",
     "privacy": "Policy documented",
-    "route_count": 44,
+    "route_count": 41,
     "route_mode": "Prepaid",
     "slug": "io-net"
   },
@@ -550,10 +550,10 @@
   },
   "lyceum": {
     "card_version": 2,
-    "model_count": 10,
+    "model_count": 8,
     "name": "Lyceum",
     "privacy": "Policy documented",
-    "route_count": 10,
+    "route_count": 8,
     "route_mode": "Prepaid",
     "slug": "lyceum"
   },
@@ -622,10 +622,10 @@
   },
   "morph": {
     "card_version": 2,
-    "model_count": 4,
+    "model_count": 5,
     "name": "Morph",
     "privacy": "Policy documented",
-    "route_count": 4,
+    "route_count": 5,
     "route_mode": "Prepaid",
     "slug": "morph"
   },
@@ -712,21 +712,12 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 10,
+    "model_count": 13,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 10,
+    "route_count": 13,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
-  },
-  "onton": {
-    "card_version": 2,
-    "model_count": 1,
-    "name": "Onton",
-    "privacy": "Policy documented",
-    "route_count": 1,
-    "route_mode": "Prepaid",
-    "slug": "onton"
   },
   "openai": {
     "card_version": 2,
@@ -748,10 +739,10 @@
   },
   "parasail": {
     "card_version": 2,
-    "model_count": 24,
+    "model_count": 25,
     "name": "Parasail",
     "privacy": "Zero retention",
-    "route_count": 48,
+    "route_count": 50,
     "route_mode": "Prepaid + BYOK",
     "slug": "parasail"
   },
@@ -766,10 +757,10 @@
   },
   "pearl": {
     "card_version": 2,
-    "model_count": 7,
+    "model_count": 8,
     "name": "Pearl Research Labs",
     "privacy": "Policy documented",
-    "route_count": 7,
+    "route_count": 8,
     "route_mode": "Prepaid",
     "slug": "pearl"
   },
@@ -865,10 +856,10 @@
   },
   "relace": {
     "card_version": 2,
-    "model_count": 4,
+    "model_count": 3,
     "name": "Relace",
     "privacy": "Policy documented",
-    "route_count": 4,
+    "route_count": 3,
     "route_mode": "Prepaid",
     "slug": "relace"
   },
@@ -943,6 +934,15 @@
     "route_count": 106,
     "route_mode": "Prepaid + BYOK",
     "slug": "siliconflow"
+  },
+  "stealth": {
+    "card_version": 2,
+    "model_count": 1,
+    "name": "Stealth",
+    "privacy": "Policy documented",
+    "route_count": 1,
+    "route_mode": "Prepaid",
+    "slug": "stealth"
   },
   "stepfun": {
     "card_version": 2,

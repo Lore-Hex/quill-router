@@ -61,9 +61,10 @@ class Decision:
     # come from `reap_snapshot`, never the row's heartbeat fields; None for the
     # terminal's own outcome or a refund.
     outcome: str | None = None
-    # The hold was closed before this terminal: the decision is what the
-    # lease's books already said (a reap, or this terminal's earlier try), not
-    # this terminal winning. The lease itself may be open, draining or closed.
+    # The hold was closed by another terminal: the decision is what the
+    # lease's books already said (a reap, a refund, a release, or this
+    # terminal's earlier try), not this terminal winning. The lease itself may
+    # be open, draining or closed.
     # Read by the counts only (services/leased_wire).
     closed: bool = False
     # True when the lease recorded an uncharged zero reap (snapshot_seq 0):

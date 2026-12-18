@@ -2,7 +2,7 @@
   "_about": "Provider-native Chutes TEE model catalog. Refreshed hourly from the authenticated Chutes OpenAI-compatible models API.",
   "provider": "chutes",
   "source": "https://llm.chutes.ai/v1/models",
-  "generated_at": "2026-12-17T19:58:53Z",
+  "generated_at": "2026-12-18T03:16:36Z",
   "price_scale": "microdollars_per_million",
   "model_count": 32,
   "models": [
@@ -972,7 +972,8 @@
       "title": "dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-TEE",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -987,7 +988,14 @@
       "context_length": 1048576,
       "input_token_price_per_m": 320000,
       "output_token_price_per_m": 1280000,
-      "cached_input_token_price_per_m": 44800
+      "cached_input_token_price_per_m": 44800,
+      "max_output_tokens": 393216,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools",
+        "reasoning"
+      ]
     }
   ]
 }

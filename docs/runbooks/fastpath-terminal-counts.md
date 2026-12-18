@@ -242,10 +242,10 @@ authorize async=<ticket|ticket_ineligible|not_admitted|false_only|replay|no_head
 
 `settle` is counted once for each leased settle the lease let win, where
 its records are written: by the request, or by the drain.
-`settle_already_decided` is a settle whose lease's books already held a
-`settled` outcome when it asked (this settle's earlier try), so this
-terminal did not win it, and it is no part of the share the edge could
-answer. The lease may have closed since, or still be draining. A zero reap
+`settle_already_decided` is a settle whose answer was the authorization's
+disposition, with a booking, and not a win of its own. Most often an earlier
+try of the same settle won. It is no part of the share the edge could
+answer. The lease may be closed or still draining. A zero reap
 met by a settle is recorded as a refund (not a successful settle) and is not
 counted here, nor is a snapshot reap.
 

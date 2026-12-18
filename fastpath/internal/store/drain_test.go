@@ -353,18 +353,11 @@ func TestAppendTwoAuthorizationsEachRaised(t *testing.T) {
 	checkLeaseAndDonors(t, s, ref, 62, 12, 52, 10, []int64{52, 10})
 }
 
-// TestAnAppendThatLosesToAnotherRaisesNothing: two appends of one
-// authorization at once are ordered by their commits. The first here computes
-// its raise, and Spanner aborts it because the other committed meanwhile: its
-// second try finds the other's row and raises nothing.
-func TestAnAppendThatLosesToAnotherRaisesNothing(t *testing.T) {
-	if emulator == nil {
-		t.Skip(skipped)
-	}
-	rival := spikeStore(t)
-	ref := grantLease(t, rival, 50, 40, 100)
-	var commits atomic.Int32
-	var first AppendResult
+// abortedOnce is a store whose first commit Spanner aborts, because other
+// committed meanwhile. commits counts them.
+func abortedOnce(t *testing.T, other func(context.Context)) (s *Store, commits *atomic.Int32) {
+	t.Helper()
+	commits = new(atomic.Int32)
 	client, err := emulator.Client(context.Background(), "spike",
 		option.WithGRPCDialOption(grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string,
 			req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
@@ -378,20 +371,36 @@ func TestAnAppendThatLosesToAnotherRaisesNothing(t *testing.T) {
 				Session: r.GetSession(), TransactionId: r.GetTransactionId()}); err != nil {
 				t.Errorf("the rollback: %v", err)
 			}
-			var err error
-			if first, err = rival.Append(ctx, terminal(ref, "a1", "r-rival", 19, 10)); err != nil {
-				t.Errorf("the other append: %v", err)
-			}
+			other(ctx)
 			return status.Error(codes.Aborted, "another transaction committed first")
 		})))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(client.Close)
-	s, err := New(client, testConfig())
-	if err != nil {
+	if s, err = New(client, testConfig()); err != nil {
 		t.Fatal(err)
 	}
+	return s, commits
+}
+
+// TestAnAppendThatLosesToAnotherRaisesNothing: two appends of one
+// authorization at once are ordered by their commits. The first here computes
+// its raise, and Spanner aborts it because the other committed meanwhile: its
+// second try finds the other's row and raises nothing.
+func TestAnAppendThatLosesToAnotherRaisesNothing(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	rival := spikeStore(t)
+	ref := grantLease(t, rival, 50, 40, 100)
+	var first AppendResult
+	s, commits := abortedOnce(t, func(ctx context.Context) {
+		var err error
+		if first, err = rival.Append(ctx, terminal(ref, "a1", "r-rival", 19, 10)); err != nil {
+			t.Errorf("the other append: %v", err)
+		}
+	})
 	second := appendOK(t, s, terminal(ref, "a1", "r-late", 15, 10))
 	if n := commits.Load(); n < 2 {
 		t.Fatalf("%d commits, want the one aborted and a retry", n)

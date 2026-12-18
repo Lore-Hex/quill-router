@@ -652,6 +652,17 @@
       ],
       "default_effort": "high"
     },
+    "deepseek/deepseek-v4.1-flash-1214:tee": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low",
+        "none"
+      ],
+      "default_effort": "high"
+    },
     "deepseek/deepseek-v4.1-flash:batch": {
       "mandatory": false,
       "default_enabled": true,
@@ -1244,32 +1255,7 @@
       ],
       "default_effort": "medium"
     },
-    "meta/muse-spark-1.2-contributor": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [
-        "xhigh",
-        "high",
-        "medium",
-        "low",
-        "minimal"
-      ],
-      "default_effort": "medium"
-    },
     "meta/muse-spark-1.3": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [
-        "max",
-        "xhigh",
-        "high",
-        "medium",
-        "low",
-        "minimal"
-      ],
-      "default_effort": "medium"
-    },
-    "meta/muse-spark-1.3-contributor": {
       "mandatory": true,
       "default_enabled": false,
       "supported_efforts": [

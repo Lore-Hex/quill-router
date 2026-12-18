@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/settlelog"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
@@ -22,6 +23,7 @@ type StagingStore interface {
 type Staged interface {
 	Authorization() string
 	Kind() string
+	Origin() string
 	Data() []byte
 	ID() string
 	Published() time.Time
@@ -49,6 +51,7 @@ type staged struct{ d *settlelog.RecordDelivery }
 
 func (s staged) Authorization() string { return s.d.Authorization }
 func (s staged) Kind() string          { return s.d.Kind }
+func (s staged) Origin() string        { return s.d.Origin }
 func (s staged) Data() []byte          { return s.d.Data }
 func (s staged) ID() string            { return s.d.ID }
 func (s staged) Published() time.Time  { return s.d.PublishTime }
@@ -155,9 +158,14 @@ func (s *Stager) Handle(ctx context.Context, m Staged) {
 		m.Nack()
 		return
 	}
+	origin := m.Origin()
+	if origin != "" && !record.ValidOrigin(origin) {
+		s.alert(m.Authorization(), "a full record of an invalid origin")
+		origin = ""
+	}
 	digest := sha256.Sum256(m.Data())
 	err = s.stage(ctx, store.StagedRecord{AuthorizationID: m.Authorization(), Digest: digest[:],
-		Ref: ref, Body: m.Data(), MessageID: m.ID(), PublishTime: m.Published()})
+		Ref: ref, Body: m.Data(), MessageID: m.ID(), PublishTime: m.Published(), Origin: origin})
 	switch {
 	case errors.Is(err, store.ErrNoLease):
 		s.alert(m.Authorization(), AlertFullRecordNoLease)

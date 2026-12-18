@@ -27,9 +27,9 @@ once a minute by each process, with the settle and heartbeat kinds
   heartbeat on the row this settle read, by class: how long a stream it
   ended. A heartbeat written while the settle ran is not in it.
 - `settle_already_decided wire=... age=... seq=...`, the same, for a settle
-  that the lease's books already held when it asked, from this settle's
-  earlier try: this terminal did not win it. The lease may have closed since,
-  or still be draining with that try in its drain log. A settle
+  whose answer was the authorization's disposition, with a booking, and not a
+  win of its own. Most often an earlier try of the same settle won. The lease
+  may be closed or still draining. A settle
   that finds the auditor's reap at the hold's end of life records a refund
   or the reap's snapshot, and is in neither count.
 - `authorize async=<outcome>`, once for each leased hold Python's authorize

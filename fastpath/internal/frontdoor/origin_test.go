@@ -1,0 +1,507 @@
+package frontdoor
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/owner"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/settlelog"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
+)
+
+func TestSettleOriginValidationAndRowID(t *testing.T) {
+	ctx := context.Background()
+	e, sealed := envelope(t)
+	s := settle(sealed)
+
+	for _, bad := range []string{"Sync", "async-v1", "a.b", "a b", strings.Repeat("x", 33), "caf\u00e9"} {
+		f := newDoor(t, 1)
+		req := s
+		req.Origin = bad
+		if got := f.door.Settle(ctx, req); got.Status != Invalid || len(f.ev.all()) != 0 {
+			t.Errorf("origin %q: got %+v, events %q", bad, got, f.ev.all())
+		}
+		// Also via POST /v1/settle.
+		body, _ := json.Marshal(req)
+		rec := httptest.NewRecorder()
+		hreq := httptest.NewRequest(http.MethodPost, "/v1/settle", bytes.NewReader(body))
+		Handler(f.door, nil).ServeHTTP(rec, hreq)
+		var ans TerminalAnswer
+		_ = json.NewDecoder(rec.Body).Decode(&ans)
+		if rec.Code != http.StatusOK || ans.Status != Invalid || len(f.ev.all()) != 0 {
+			t.Errorf("HTTP origin %q: status %d ans %+v events %q", bad, rec.Code, ans, f.ev.all())
+		}
+	}
+
+	// Custom valid origin passes and is handed to RecordLog; empty origin passes as "".
+	for _, origin := range []string{"", "route_2"} {
+		f := newDoor(t, 1)
+		f.owners.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
+		req := s
+		req.Origin = origin
+		if got := f.door.Settle(ctx, req); got.Status != Won {
+			t.Fatalf("origin %q: %+v", origin, got)
+		}
+		if !slices.Equal(f.records.origins, []string{origin}) {
+			t.Fatalf("origin %q: record origins %q", origin, f.records.origins)
+		}
+	}
+
+	// rowID ignores Origin, PublishBegan and PublishAcked.
+	began := time.Date(2026, 10, 8, 12, 0, 1, 0, time.UTC)
+	acked := time.Date(2026, 10, 8, 12, 0, 2, 0, time.UTC)
+	base := rowID(OwnerTerminal{Lease: e.Lease, Auth: e.Auth, Kind: record.Settle, Charge: 55, Digest: testDigestSettle}, s.Money)
+	const wantID = "settle-8fa8da40f4c5cd718df686574060d9fc"
+	withOrigin := rowID(OwnerTerminal{Lease: e.Lease, Auth: e.Auth, Kind: record.Settle, Charge: 55, Digest: testDigestSettle,
+		Origin: "edge", PublishBegan: began, PublishAcked: acked}, s.Money)
+	withOther := rowID(OwnerTerminal{Lease: e.Lease, Auth: e.Auth, Kind: record.Settle, Charge: 55, Digest: testDigestSettle,
+		Origin: "sync", PublishBegan: began.Add(time.Minute), PublishAcked: acked.Add(time.Minute)}, s.Money)
+	if base != wantID {
+		t.Fatalf("rowID = %q, want %q", base, wantID)
+	}
+	if withOrigin != base || withOther != base {
+		t.Fatalf("rowID changed with origin/interval: base=%q edge=%q sync=%q", base, withOrigin, withOther)
+	}
+}
+
+func TestSettlePublishIntervalAndFailure(t *testing.T) {
+	ctx := context.Background()
+	_, sealed := envelope(t)
+	s := settle(sealed)
+	s.Origin = "async_v1"
+
+	// Injected clock in a non-UTC zone: advances in Publish and again while its Wait runs.
+	plus3 := time.FixedZone("UTC+3", 3*3600)
+	t1 := time.Date(2026, 10, 8, 15, 0, 10, 250_000_000, plus3)
+	t2 := time.Date(2026, 10, 8, 15, 0, 11, 750_000_000, plus3)
+	wantBegan := time.Date(2026, 10, 8, 12, 0, 10, 250_000_000, time.UTC)
+	wantAcked := time.Date(2026, 10, 8, 12, 0, 11, 750_000_000, time.UTC)
+	cur := t1
+	calls := 0
+	f := newDoor(t, 1)
+	f.door.cfg.SendOrigin = true
+	f.door.cfg.Clock = func() time.Time {
+		calls++
+		return cur
+	}
+	f.records.onPublish = func() { cur = t1.Add(time.Second) }
+	f.records.onWait = func() { cur = t2 }
+	f.owners.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
+	if got := f.door.Settle(ctx, s); got.Status != Won {
+		t.Fatalf("settle: %+v", got)
+	}
+	// Clock is read before publish, after publish, and once in f.reached.
+	if calls != 3 || len(f.owners.terminals) != 1 {
+		t.Fatalf("clock calls=%d, terminals=%d", calls, len(f.owners.terminals))
+	}
+	got := f.owners.terminals[0]
+	if got.Origin != "async_v1" || !got.PublishBegan.Equal(wantBegan) || !got.PublishAcked.Equal(wantAcked) {
+		t.Fatalf("got origin=%q began=%v acked=%v, want async_v1 %v %v", got.Origin, got.PublishBegan, got.PublishAcked, wantBegan, wantAcked)
+	}
+	if got.PublishBegan.Location() != time.UTC || got.PublishAcked.Location() != time.UTC {
+		t.Fatalf("times not UTC: %v, %v", got.PublishBegan.Location(), got.PublishAcked.Location())
+	}
+
+	// Clock stepping backward clears both times instead of failing the settle.
+	cur = t2
+	fBack := newDoor(t, 1)
+	fBack.door.cfg.SendOrigin = true
+	fBack.door.cfg.Clock = func() time.Time { return cur }
+	fBack.records.onWait = func() { cur = t1 }
+	fBack.owners.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
+	if ans := fBack.door.Settle(ctx, s); ans.Status != Won {
+		t.Fatalf("backward clock settle: %+v", ans)
+	}
+	if gb := fBack.owners.terminals[0]; gb.Origin != "async_v1" || !gb.PublishBegan.IsZero() || !gb.PublishAcked.IsZero() {
+		t.Fatalf("backward clock: %+v, want zero interval", gb)
+	}
+
+	// Publish failure and publish timeout carry nothing to owner or drain log.
+	fFail := newDoor(t, 1)
+	fFail.door.cfg.SendOrigin = true
+	fFail.records.fail = true
+	if ans := fFail.door.Settle(ctx, s); ans.Status != Failed {
+		t.Fatalf("failed publish: %+v", ans)
+	}
+	if len(fFail.owners.terminals) != 0 || len(fFail.store.appended) != 0 {
+		t.Fatalf("failed publish forwarded: owners=%+v appended=%+v", fFail.owners.terminals, fFail.store.appended)
+	}
+	bubble.Test(t, func(t *testing.T) {
+		fHold := newDoor(t, 1)
+		fHold.door.cfg.SendOrigin = true
+		fHold.records.holding = true
+		wctx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+		defer cancel()
+		if ans := fHold.door.Settle(wctx, s); ans.Status != Failed {
+			t.Fatalf("timed-out publish: %+v", ans)
+		}
+		if len(fHold.owners.terminals) != 0 || len(fHold.store.appended) != 0 {
+			t.Fatalf("timed-out publish forwarded: owners=%+v appended=%+v", fHold.owners.terminals, fHold.store.appended)
+		}
+	})
+}
+
+func TestOwnerTerminalRefusalsOverHTTPAndLocal(t *testing.T) {
+	bubble.Test(t, testOwnerTerminalRefusals)
+}
+
+func testOwnerTerminalRefusals(t *testing.T) {
+	ctx := context.Background()
+	lf := newLocalWith(t, nil)
+	leaseID := store.NewLeaseID()
+	lease, err := lf.owner.Take(leaseID, "ws-1", 1000, start.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	adm, err := lease.Admit(owner.Admission{Estimate: 100, Boot: []byte("boot")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newDoor(t, 1)
+	f.owners.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
+	handler := Handler(f.door, lf.local)
+
+	baseSettle := `{"Lease":"` + leaseID + `","Auth":"` + adm.Auth + `","Kind":"settle","Charge":55,"Digest":"` + testDigestSettleB64 + `"`
+	baseRefund := `{"Lease":"` + leaseID + `","Auth":"` + adm.Auth + `","Kind":"refund","Charge":0,"Digest":null`
+	baseReap := `{"Lease":"` + leaseID + `","Auth":"` + adm.Auth + `","Kind":"reap","Charge":10,"Digest":"` + testDigestSettleB64 + `"`
+	const b = "2026-10-08T12:00:01Z"
+	const a = "2026-10-08T12:00:02Z"
+
+	badBodies := map[string]string{
+		"refund with origin":   baseRefund + `,"Origin":"sync"}`,
+		"refund with began":    baseRefund + `,"PublishBegan":"` + b + `"}`,
+		"refund with interval": baseRefund + `,"PublishBegan":"` + b + `","PublishAcked":"` + a + `"}`,
+		"reap with origin":     baseReap + `,"Origin":"sync"}`,
+		"empty origin":         baseSettle + `,"Origin":""}`,
+		"uppercase origin":     baseSettle + `,"Origin":"SYNC"}`,
+		"hyphen origin":        baseSettle + `,"Origin":"async-v1"}`,
+		"long origin":          baseSettle + `,"Origin":"` + strings.Repeat("a", 33) + `"}`,
+		"null origin":          baseSettle + `,"Origin":null}`,
+		"int origin":           baseSettle + `,"Origin":123}`,
+		"only began":           baseSettle + `,"PublishBegan":"` + b + `"}`,
+		"only acked":           baseSettle + `,"PublishAcked":"` + a + `"}`,
+		"acked before began":   baseSettle + `,"PublishBegan":"` + a + `","PublishAcked":"` + b + `"}`,
+		"began +02:00":         baseSettle + `,"PublishBegan":"2026-10-08T14:00:01+02:00","PublishAcked":"` + a + `"}`,
+		"began +00:00":         baseSettle + `,"PublishBegan":"2026-10-08T12:00:01+00:00","PublishAcked":"` + a + `"}`,
+		"began -00:00":         baseSettle + `,"PublishBegan":"2026-10-08T12:00:01-00:00","PublishAcked":"` + a + `"}`,
+		"began lowercase z":    baseSettle + `,"PublishBegan":"2026-10-08T12:00:01z","PublishAcked":"` + a + `"}`,
+		"acked +02:00":         baseSettle + `,"PublishBegan":"` + b + `","PublishAcked":"2026-10-08T14:00:02+02:00"}`,
+		"zero times":           baseSettle + `,"PublishBegan":"0001-01-01T00:00:00Z","PublishAcked":"0001-01-01T00:00:00Z"}`,
+		"null began":           baseSettle + `,"PublishBegan":null,"PublishAcked":"` + a + `"}`,
+		"null acked":           baseSettle + `,"PublishBegan":"` + b + `","PublishAcked":null}`,
+		"wrong case origin":    baseSettle + `,"origin":"sync"}`,
+		"wrong case began":     baseSettle + `,"publishBegan":"` + b + `","PublishAcked":"` + a + `"}`,
+		"duplicate origin":     baseSettle + `,"Origin":"sync","Origin":"edge"}`,
+		"unknown field":        baseSettle + `,"Extra":1}`,
+	}
+	for name, body := range badBodies {
+		for _, ep := range []struct {
+			path    string
+			payload string
+		}{
+			{"/owner/terminal", body},
+			{"/peer/terminal", `{"Owner":"node-b","Request":` + body + `}`},
+		} {
+			rec := httptest.NewRecorder()
+			hreq := httptest.NewRequest(http.MethodPost, ep.path, strings.NewReader(ep.payload))
+			handler.ServeHTTP(rec, hreq)
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("%s %s: status %d, want 400", name, ep.path, rec.Code)
+			}
+		}
+	}
+	if len(f.owners.terminals) != 0 {
+		t.Fatalf("peer relay forwarded invalid request: %+v", f.owners.terminals)
+	}
+
+	// Direct Local.Terminal refusals (in-process caller bypassing HTTP).
+	tb := time.Date(2026, 10, 8, 12, 0, 1, 0, time.UTC)
+	ta := time.Date(2026, 10, 8, 12, 0, 2, 0, time.UTC)
+	plus2 := time.FixedZone("UTC+2", 2*3600)
+	for name, req := range map[string]OwnerTerminal{
+		"refund with origin":   {Lease: leaseID, Auth: adm.Auth, Kind: record.Refund, Origin: "sync"},
+		"refund with interval": {Lease: leaseID, Auth: adm.Auth, Kind: record.Refund, PublishBegan: tb, PublishAcked: ta},
+		"reap with origin":     {Lease: leaseID, Auth: adm.Auth, Kind: record.Reap, Charge: 1, Digest: testDigestSettle, Origin: "sync"},
+		"bad origin":           {Lease: leaseID, Auth: adm.Auth, Kind: record.Settle, Charge: 1, Digest: testDigestSettle, Origin: "BAD"},
+		"only began":           {Lease: leaseID, Auth: adm.Auth, Kind: record.Settle, Charge: 1, Digest: testDigestSettle, PublishBegan: tb},
+		"only acked":           {Lease: leaseID, Auth: adm.Auth, Kind: record.Settle, Charge: 1, Digest: testDigestSettle, PublishAcked: ta},
+		"acked before began":   {Lease: leaseID, Auth: adm.Auth, Kind: record.Settle, Charge: 1, Digest: testDigestSettle, PublishBegan: ta, PublishAcked: tb},
+		"non-UTC":              {Lease: leaseID, Auth: adm.Auth, Kind: record.Settle, Charge: 1, Digest: testDigestSettle, PublishBegan: tb.In(plus2), PublishAcked: ta},
+	} {
+		if got := lf.local.Terminal(ctx, req); got.Status != Invalid {
+			t.Errorf("Local.Terminal %s: %+v, want Invalid", name, got)
+		}
+	}
+}
+
+func TestSendOriginSwitchAcrossPaths(t *testing.T) {
+	ctx := context.Background()
+	began := time.Date(2026, 10, 8, 12, 0, 1, 125_000_000, time.UTC)
+	acked := time.Date(2026, 10, 8, 12, 0, 1, 375_000_000, time.UTC)
+
+	type wireCall struct {
+		host string
+		path string
+		body string
+	}
+	var mu sync.Mutex
+	var calls []wireCall
+	recordWrap := func(host string, next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			calls = append(calls, wireCall{host: host, path: r.URL.Path, body: string(b)})
+			mu.Unlock()
+			r.Body = io.NopCloser(bytes.NewReader(b))
+			next.ServeHTTP(w, r)
+		})
+	}
+	takeCalls := func() []wireCall {
+		mu.Lock()
+		defer mu.Unlock()
+		out := slices.Clone(calls)
+		calls = nil
+		return out
+	}
+
+	makeClock := func(rec *fakeRecords) func() time.Time {
+		cur := began
+		rec.onWait = func() { cur = acked }
+		return func() time.Time { return cur }
+	}
+	settleBody := func(lease, auth string, withOrigin bool) string {
+		if !withOrigin {
+			return `{"Lease":"` + lease + `","Auth":"` + auth + `","Kind":"settle","Charge":55,"Digest":"` + testDigestSettleB64 + `"}`
+		}
+		return `{"Lease":"` + lease + `","Auth":"` + auth + `","Kind":"settle","Charge":55,"Digest":"` + testDigestSettleB64 + `",` +
+			`"Origin":"async_v1","PublishBegan":"2026-10-08T12:00:01.125Z","PublishAcked":"2026-10-08T12:00:01.375Z"}`
+	}
+
+	// Owner and peer over HTTP (mesh transport), testing SendOrigin off and on,
+	// plus a caller with SendOrigin on relaying through a peer with SendOrigin off,
+	// plus a refund with SendOrigin on.
+	for _, tc := range []struct {
+		name      string
+		doorOn    bool
+		peerOn    bool
+		wantPeer  bool
+		wantOwner bool
+	}{
+		{"both_off", false, false, false, false},
+		{"both_on", true, true, true, true},
+		{"door_on_peer_off", true, false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				mesh := &meshTransport{handlers: map[string]http.Handler{}, refuse: map[string]bool{}}
+				client := &http.Client{Transport: mesh}
+				ownerNode := newMeshNode(t, mesh, "owner-a:8080", true, client, nil)
+				peerNode := newMeshNode(t, mesh, "peer-a:8080", false, client, nil)
+				mesh.handlers[ownerNode.addr] = recordWrap(ownerNode.addr, mesh.handlers[ownerNode.addr])
+				mesh.handlers[peerNode.addr] = recordWrap(peerNode.addr, mesh.handlers[peerNode.addr])
+
+				peerNode.door.cfg.SendOrigin = tc.peerOn
+				peerNode.door.cfg.OwnerWait = time.Minute
+
+				leaseID := store.NewLeaseID()
+				lease, err := ownerNode.owner.Take(leaseID, "ws-1", 1000, start.Add(time.Hour))
+				if err != nil {
+					t.Fatal(err)
+				}
+				admit := func() (string, string) {
+					a, err := lease.Admit(owner.Admission{Estimate: 40, Boot: []byte("boot")})
+					if err != nil {
+						t.Fatal(err)
+					}
+					return a.Auth, sealedAt(t, ownerNode.addr, leaseID, a.Auth)
+				}
+
+				// Direct owner path.
+				directRec := &fakeRecords{ev: &events{}}
+				directDoor, err := New(Config{
+					Enabled: everyWorkspace, Owners: HTTPOwners{Client: client, Scheme: "http"},
+					Store: &fakeStore{ev: &events{}}, Records: directRec,
+					Members: fakeMembers{owners("door-a:8080", ownerNode.addr, peerNode.addr)},
+					Key:     key, Shards: func(string) int64 { return 1 },
+					OwnerWait: time.Minute, PublishWait: time.Minute,
+					Self: "door-a:8080", SendOrigin: tc.doorOn, Clock: makeClock(directRec),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				auth1, sealed1 := admit()
+				s1 := settle(sealed1)
+				s1.Origin = "async_v1"
+				takeCalls()
+				if got := directDoor.Settle(ctx, s1); got.Status != Won {
+					t.Fatalf("direct settle: %+v", got)
+				}
+				gotCalls := takeCalls()
+				wantDirect := []wireCall{{ownerNode.addr, "/owner/terminal", settleBody(leaseID, auth1, tc.doorOn)}}
+				if !slices.Equal(gotCalls, wantDirect) {
+					t.Fatalf("direct wire:\ngot  %+v\nwant %+v", gotCalls, wantDirect)
+				}
+				if !slices.Equal(directRec.origins, []string{"async_v1"}) {
+					t.Fatalf("direct record origins: %q", directRec.origins)
+				}
+
+				// Peer relay path.
+				cutOff := &http.Client{Transport: &meshTransport{handlers: mesh.handlers, refuse: map[string]bool{ownerNode.addr: true}}}
+				relayRec := &fakeRecords{ev: &events{}}
+				relayDoor, err := New(Config{
+					Enabled: everyWorkspace, Owners: HTTPOwners{Client: cutOff, Scheme: "http"},
+					Peers: HTTPPeers{Client: client, Scheme: "http"},
+					Store: &fakeStore{ev: &events{}}, Records: relayRec,
+					Members: fakeMembers{owners("relay-a:8080", ownerNode.addr, peerNode.addr)},
+					Key:     key, Shards: func(string) int64 { return 1 },
+					OwnerWait: time.Minute, PeerWait: time.Minute, PublishWait: time.Minute,
+					Self: "relay-a:8080", SendOrigin: tc.doorOn, Clock: makeClock(relayRec),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				auth2, sealed2 := admit()
+				s2 := settle(sealed2)
+				s2.Origin = "async_v1"
+				takeCalls()
+				if got := relayDoor.Settle(ctx, s2); got.Status != Won {
+					t.Fatalf("peer settle: %+v", got)
+				}
+				gotCalls = takeCalls()
+				wantRelay := []wireCall{
+					{peerNode.addr, "/peer/terminal", `{"Owner":"` + ownerNode.addr + `","Request":` + settleBody(leaseID, auth2, tc.wantPeer) + `}`},
+					{ownerNode.addr, "/owner/terminal", settleBody(leaseID, auth2, tc.wantOwner)},
+				}
+				if !slices.Equal(gotCalls, wantRelay) {
+					t.Fatalf("peer wire:\ngot  %+v\nwant %+v", gotCalls, wantRelay)
+				}
+
+				// Refund with SendOrigin on never sends the three fields.
+				if tc.doorOn && tc.peerOn {
+					auth3, sealed3 := admit()
+					takeCalls()
+					if got := directDoor.Refund(ctx, RefundOf{Envelope: sealed3, Money: []byte(`{"cost":0}`)}); got.Status != Won {
+						t.Fatalf("refund: %+v", got)
+					}
+					wantRef := []wireCall{{ownerNode.addr, "/owner/terminal",
+						`{"Lease":"` + leaseID + `","Auth":"` + auth3 + `","Kind":"refund","Charge":0,"Digest":null}`}}
+					if gotCalls = takeCalls(); !slices.Equal(gotCalls, wantRef) {
+						t.Fatalf("refund wire:\ngot  %+v\nwant %+v", gotCalls, wantRef)
+					}
+				}
+			})
+		})
+	}
+
+	// In-process owner (Direct -> Local -> owner.Owner with RecordOrigin on):
+	// FrontDoor strips the three while SendOrigin is off, forwards them when on;
+	// calling Local.Terminal directly always forwards them (receiving needs no switch).
+	for _, sendOn := range []bool{false, true} {
+		bubble.Test(t, func(t *testing.T) {
+			lf := newLocalWith(t, func(c *owner.Config) { c.RecordOrigin = true })
+			rec := &fakeRecords{ev: &events{}}
+			door, err := New(Config{
+				Enabled: everyWorkspace, Owners: Direct{"node-a": lf.local},
+				Store: &fakeStore{ev: &events{}}, Records: rec,
+				Members: fakeMembers{owners("node-a")}, Key: key,
+				Shards:    func(string) int64 { return 1 },
+				OwnerWait: time.Minute, PublishWait: time.Minute,
+				Self: "node-a", SendOrigin: sendOn, Clock: makeClock(rec),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			leaseID := store.NewLeaseID()
+			lease, err := lf.owner.Take(leaseID, "ws-1", 1000, start.Add(time.Hour))
+			if err != nil {
+				t.Fatal(err)
+			}
+			adm1, err := lease.Admit(owner.Admission{Estimate: 40, Boot: []byte("boot")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := settle(sealedAt(t, "node-a", leaseID, adm1.Auth))
+			s.Origin = "edge"
+			if got := door.Settle(ctx, s); got.Status != Won {
+				t.Fatalf("in-process sendOn=%v: %+v", sendOn, got)
+			}
+			lf.log.mu.Lock()
+			raw := string(lf.log.records[leaseID][len(lf.log.records[leaseID])-1])
+			lf.log.mu.Unlock()
+			want := `{"v":1,"lease":"` + leaseID + `","epoch":1,"seq":1,"kind":"settle","a":"` + adm1.Auth + `","est":40,"charge":55,"digest":"` + testDigestSettleB64 + `"}`
+			if sendOn {
+				want = `{"v":1,"lease":"` + leaseID + `","epoch":1,"seq":1,"kind":"settle","a":"` + adm1.Auth + `","est":40,"charge":55,"digest":"` + testDigestSettleB64 + `",` +
+					`"origin":"edge","began":"2026-10-08T12:00:01.125Z","acked":"2026-10-08T12:00:01.375Z"}`
+			}
+			if raw != want {
+				t.Fatalf("in-process sendOn=%v:\ngot  %s\nwant %s", sendOn, raw, want)
+			}
+			if !sendOn {
+				// Direct Local.Terminal call receives origin/interval without a switch.
+				adm2, err := lease.Admit(owner.Admission{Estimate: 40, Boot: []byte("boot")})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := lf.local.Terminal(ctx, OwnerTerminal{
+					Lease: leaseID, Auth: adm2.Auth, Kind: record.Settle, Charge: 55, Digest: testDigestSettle,
+					Origin: "edge", PublishBegan: began, PublishAcked: acked,
+				}); got.Status != Won {
+					t.Fatalf("direct Local.Terminal: %+v", got)
+				}
+				lf.log.mu.Lock()
+				raw2 := string(lf.log.records[leaseID][len(lf.log.records[leaseID])-1])
+				lf.log.mu.Unlock()
+				want2 := `{"v":1,"lease":"` + leaseID + `","epoch":1,"seq":2,"kind":"settle","a":"` + adm2.Auth + `","est":40,"charge":55,"digest":"` + testDigestSettleB64 + `",` +
+					`"origin":"edge","began":"2026-10-08T12:00:01.125Z","acked":"2026-10-08T12:00:01.375Z"}`
+				if raw2 != want2 {
+					t.Fatalf("direct Local.Terminal:\ngot  %s\nwant %s", raw2, want2)
+				}
+			}
+		})
+	}
+
+	// Drain log always receives origin and publish interval, with SendOrigin off and on,
+	// while the failed owner call obeys SendOrigin.
+	for _, sendOn := range []bool{false, true} {
+		_, sealed := envelope(t)
+		s := settle(sealed)
+		s.Origin = "drain"
+		f := newDoor(t, 1)
+		f.door.cfg.SendOrigin = sendOn
+		f.door.cfg.Clock = makeClock(f.records)
+		f.owners.unreachable["node-b"] = true
+		if got := f.door.Settle(ctx, s); got.Status != Recorded {
+			t.Fatalf("drain sendOn=%v: %+v", sendOn, got)
+		}
+		if len(f.store.appended) != 1 {
+			t.Fatalf("drain sendOn=%v: appended %d", sendOn, len(f.store.appended))
+		}
+		app := f.store.appended[0]
+		if app.Origin != "drain" || !app.PublishBegan.Equal(began) || !app.PublishAcked.Equal(acked) {
+			t.Fatalf("drain sendOn=%v: %+v", sendOn, app)
+		}
+		if gotOwner := f.owners.terminals[0]; sendOn {
+			if gotOwner.Origin != "drain" || !gotOwner.PublishBegan.Equal(began) || !gotOwner.PublishAcked.Equal(acked) {
+				t.Fatalf("drain owner sendOn=true: %+v", gotOwner)
+			}
+		} else {
+			if gotOwner.Origin != "" || !gotOwner.PublishBegan.IsZero() || !gotOwner.PublishAcked.IsZero() {
+				t.Fatalf("drain owner sendOn=false: %+v", gotOwner)
+			}
+		}
+		if !slices.Equal(f.records.origins, []string{"drain"}) || settlelog.OriginAttr != "origin" {
+			t.Fatalf("drain record origins: %q", f.records.origins)
+		}
+	}
+}

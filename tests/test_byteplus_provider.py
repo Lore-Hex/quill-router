@@ -93,6 +93,35 @@ def test_modern_layout_matches_standard_and_resolution_tariffs():
     assert byteplus.video_resolution_prices(MODERN_MD) == byteplus.video_resolution_prices(MD)
 
 
+_SPLIT_VIDEO = MODERN_MD.split("**Input without video**", 1)[0] + """**Input without video**
+|Model |<br>Online inference<br> ||||<br>Offline inference<br> |
+|---|---|---|---|---|---|
+| |<br>480p<br> |<br>720p<br> |<br>1080p<br> |<br>4K<br> | |
+|dreamina-seedance-2-5-260628 |<br>$10.70<br> |<br>$10.7<br> |$11.70 |$4.70 |Not supported |
+|dreamina-seedance-2-0-260128 |$7 |$7 |$7.70 |$4 |$0.50 |
+|dreamina-seedance-2-0-fast-260128 |$5.60 |$5.60 |Not supported |Not supported |Not supported |
+**Input with video**""" + MODERN_MD.split("**Input with video**", 1)[1]
+
+
+def test_split_video_columns_quote_only_the_same_supported_online_tariffs():
+    assert byteplus.video_resolution_prices(_SPLIT_VIDEO) == byteplus.video_resolution_prices(MODERN_MD)
+    assert byteplus.parse_prices(_SPLIT_VIDEO) == byteplus.parse_prices(MODERN_MD)
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ("480p", "720p"),
+    ("1080p", "4K"),
+    ("$10.70", "$10.60"),
+    ("$10.7<br>", "$10.7 or $9<br>"),
+    ("$7 |$7 |", "$7 |"),
+    ("$5.60 |$5.60", "$0 |$0"),
+    ("Offline inference", "Batch"),
+])
+def test_split_video_columns_reject_ambiguous_or_unbillable_prices(old, new):
+    with pytest.raises(RuntimeError):
+        byteplus.parse_prices(_SPLIT_VIDEO.replace(old, new, 1))
+
+
 def test_wrapped_tariff_cells_preserve_rates_and_video_resolutions():
     wrapped = MODERN_MD
     for cell in ("Input", "Cached input", "Cache storage", "Output", "$0.50", "$3.00",

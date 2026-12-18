@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"cloud.google.com/go/spanner"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 )
 
 // DrainTerminal is a terminal a front door appends to a lease's drain log
@@ -25,6 +27,14 @@ type DrainTerminal struct {
 	Digest          []byte
 	Money           []byte
 	Cause           string
+	// Origin, PublishBegan and PublishAcked are a settle's origin and its
+	// full record's publish interval (§4.3). Only a settle carries them.
+	// They are not part of terminal identity on retry, and Append writes
+	// them with no switch because the columns exist in tr_lease_drain
+	// before this release runs.
+	Origin       string
+	PublishBegan time.Time
+	PublishAcked time.Time
 }
 
 // AppendResult is an append's outcome: the raise it made on the lease, and
@@ -59,6 +69,15 @@ func (s *Store) Append(ctx context.Context, t DrainTerminal) (AppendResult, erro
 		t.Charge < 0 || t.Estimate < 0 || len(t.Money) == 0 {
 		return AppendResult{}, errors.New("store: an append needs an authorization, a record ID, a settle or refund, " +
 			"charges that are not negative, money fields and a cause")
+	}
+	origin := record.SettleOrigin{Origin: t.Origin, PublishBegan: t.PublishBegan, PublishAcked: t.PublishAcked}
+	if t.Kind != "settle" && !origin.Zero() {
+		return AppendResult{}, errors.New("store: only a settle carries an origin or publish interval")
+	}
+	if t.Kind == "settle" {
+		if err := origin.Validate(); err != nil {
+			return AppendResult{}, fmt.Errorf("store: %w", err)
+		}
 	}
 	var out AppendResult
 	resp, err := s.client.ReadWriteTransactionWithOptions(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
@@ -122,10 +141,16 @@ func (s *Store) Append(ctx context.Context, t DrainTerminal) (AppendResult, erro
 		params := t.Ref.params()
 		params["a"], params["r"], params["kind"], params["charge"], params["estimate"] = t.AuthorizationID, t.RecordID, t.Kind, t.Charge, t.Estimate
 		params["raise"], params["digest"], params["money"], params["cause"] = out.Raise, t.Digest, t.Money, t.Cause
+		params["origin"] = spanner.NullString{StringVal: t.Origin, Valid: t.Origin != ""}
+		params["publish_began"] = spanner.NullTime{Time: t.PublishBegan, Valid: !t.PublishBegan.IsZero()}
+		params["publish_acked"] = spanner.NullTime{Time: t.PublishAcked, Valid: !t.PublishAcked.IsZero()}
+		// Written with no switch: origin, publish_began and publish_acked
+		// exist in tr_lease_drain before this release runs.
 		_, err = txn.UpdateWithOptions(ctx, spanner.Statement{
 			SQL: `INSERT INTO tr_lease_drain (workspace_id, lease_id, authorization_id, record_id, kind, charge, estimate,
-			                                 door_raise, record_digest, money, cause, commit_ts)
-			      VALUES (@w, @l, @a, @r, @kind, @charge, @estimate, @raise, @digest, @money, @cause, PENDING_COMMIT_TIMESTAMP())`,
+			                                 door_raise, record_digest, money, cause, commit_ts, origin, publish_began, publish_acked)
+			      VALUES (@w, @l, @a, @r, @kind, @charge, @estimate, @raise, @digest, @money, @cause, PENDING_COMMIT_TIMESTAMP(),
+			              @origin, @publish_began, @publish_acked)`,
 			Params: params,
 		}, spanner.QueryOptions{RequestTag: tag("append")})
 		return err
@@ -170,17 +195,38 @@ type DrainRow struct {
 	SnapshotOwnerSeq spanner.NullInt64
 	Cause            string
 	CommitTS         time.Time
+	Origin           spanner.NullString
+	PublishBegan     spanner.NullTime
+	PublishAcked     spanner.NullTime
+}
+
+// SettleOrigin is what the row states of where its settle came from, or
+// nothing if no writer could have stated it: it is there to compare wires, and
+// must not keep a lease's rows from being read.
+func (d DrainRow) SettleOrigin() record.SettleOrigin {
+	o := record.SettleOrigin{Origin: d.Origin.StringVal}
+	if d.PublishBegan.Valid || d.PublishAcked.Valid {
+		o.PublishBegan, o.PublishAcked = d.PublishBegan.Time.UTC(), d.PublishAcked.Time.UTC()
+		if o.PublishBegan.IsZero() || o.PublishAcked.IsZero() {
+			return record.SettleOrigin{}
+		}
+	}
+	if o.Validate() != nil {
+		return record.SettleOrigin{}
+	}
+	return o
 }
 
 const drainColumns = `authorization_id, record_id, kind, charge, estimate, door_raise, record_digest, money,
-	snapshot_owner_seq, cause, commit_ts`
+	snapshot_owner_seq, cause, commit_ts, origin, publish_began, publish_acked`
 
 func scanDrainRows(iter *spanner.RowIterator) ([]DrainRow, error) {
 	var rows []DrainRow
 	err := iter.Do(func(row *spanner.Row) error {
 		var d DrainRow
 		if err := row.Columns(&d.AuthorizationID, &d.RecordID, &d.Kind, &d.Charge, &d.Estimate, &d.DoorRaise,
-			&d.Digest, &d.Money, &d.SnapshotOwnerSeq, &d.Cause, &d.CommitTS); err != nil {
+			&d.Digest, &d.Money, &d.SnapshotOwnerSeq, &d.Cause, &d.CommitTS,
+			&d.Origin, &d.PublishBegan, &d.PublishAcked); err != nil {
 			return err
 		}
 		rows = append(rows, d)

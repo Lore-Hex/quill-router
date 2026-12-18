@@ -269,6 +269,63 @@ it to false in `scripts/deploy/rollout.sh` and in the test that pins that line,
 and wait for that deploy in every region. Turning it on again starts step 4's
 census over ("Running the lease census" below).
 
+The winning full record's SHA-256 (`Digest`, 32 bytes in standard padded base64,
+omitted when absent) on `OwnerTerminalAnswer`, `TerminalAnswer` and
+`DispositionAnswer` (docs/design/fast-admission-terminals.md section 4.2 and
+section 8 step 6) is switched by the front door's `AnswerDigest`, which starts
+off in `service.Defaults()`. It is allowed only on answers stating a winner with
+a full record (`won` with `settle` or `reap`, or `settled` with outcome
+`settled` or `reaped_snapshot`), and an answer without it stays valid. While
+`AnswerDigest` is off, `Handler` clears `Digest` on `POST /owner/terminal` (and
+whenever its `FrontDoor` is nil), `RelayTerminal` clears it on
+`POST /peer/terminal`, and `FrontDoor` leaves it out of `/v1/settle`,
+`/v1/refund` and `/v1/disposition`, so every wire answer keeps its prior bytes.
+Because every reader decodes strictly and refuses an unknown field, pin the
+reader release on every front door and owner node and the load generator, and
+deploy the control plane's reader in every region, before turning `AnswerDigest`
+on. The settle drain is a reader with a deploy of its own, after the regions':
+check that the `trusted-router-settle-drain` service's serving revision in
+`us-central1` runs the reader too and the one before it has drained away, or
+its leased retries fail and are parked. No
+schema or settle-log record change is required; rolling back clears
+`AnswerDigest` on every node before any reader, the settle drain among them,
+rolls back.
+
+A settle's origin and its full record's publish interval (from when the front
+door began publishing to when Pub/Sub acknowledged it;
+`docs/design/fast-admission-terminals.md` section 4.3 and section 8 step 6) are
+switched by two booleans that both start off in `service.Defaults()`:
+
+- `frontdoor.Config.SendOrigin` sends `Origin`, `PublishBegan` and
+  `PublishAcked` (omitted when empty or zero) on `OwnerTerminal` across
+  `Owners.Terminal` and `Peers.Terminal` (in `terminalAt` and `RelayTerminal`).
+  While it is off, a front door sends none of the three to an owner or a peer
+  (including when relaying or routing to an in-process owner); receiving them on
+  `POST /owner/terminal`, `POST /peer/terminal` or `Local.Terminal` needs no
+  switch.
+- `owner.Config.RecordOrigin` writes `origin`, `began` and `acked` (omitted when
+  empty or zero) on a settle record in the settle log, for both direct settles
+  and adopted drain-log rows. While it is off, every settle-log record keeps its
+  prior bytes.
+
+Two paths carry them without a switch: the record-topic message carries the
+`origin` attribute (`settlelog.OriginAttr`) whenever `SettleOf.Origin` is set,
+which an older stager ignores; and `store.Append` writes `origin`,
+`publish_began` and `publish_acked` to `tr_lease_drain` directly because those
+columns (and `tr_lease_staged.origins`) already exist before this release runs.
+Because owners, peers and auditors decode strictly and refuse unknown fields,
+run this release on every node (front door, owner and auditor) before running
+it on the load generator (which sends `Origin: "sync"`) and before turning on
+`SendOrigin` and `RecordOrigin` in a later release. Terraform has one pin for
+the nodes and the load generator, so this is the order in which they are
+restarted onto it. A front door of the release
+before refuses a settle that states an origin, whatever the two switches say.
+On rollback, first stop the load generator or put it back, and have the
+gateways send no origin; then turn
+`SendOrigin` and `RecordOrigin` off before rolling back any reader, and keep
+auditors on a release that reads `origin`, `began` and `acked` while any settle
+record carrying them may still be unread.
+
 ## Turning the edge on
 
 The edge (`docs/design/fast-admission-enclave-direct.md`, E1) runs on a

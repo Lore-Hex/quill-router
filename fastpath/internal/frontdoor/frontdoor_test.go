@@ -199,6 +199,10 @@ type answered struct{ err error }
 
 func (a answered) Wait(context.Context) (string, error) { return "id", a.err }
 
+type waitFunc func()
+
+func (f waitFunc) Wait(context.Context) (string, error) { f(); return "id", nil }
+
 // fakeRecords is the record topic: it keeps what it is handed, the slice
 // itself, as a publisher does until its publish ends; and fails each, or
 // holds its acknowledgement until the wait for it ends.
@@ -207,6 +211,9 @@ type fakeRecords struct {
 	fail      bool
 	holding   bool
 	published [][]byte
+	origins   []string
+	onPublish func()
+	onWait    func()
 	// slow, when set, is how long each acknowledgement takes, unless the
 	// wait for it ends first.
 	slow time.Duration
@@ -237,14 +244,21 @@ func (a slowAck) Wait(ctx context.Context) (string, error) {
 	}
 }
 
-func (f *fakeRecords) Publish(authorization, kind string, data []byte) Waiter {
+func (f *fakeRecords) Publish(authorization, kind, origin string, data []byte) Waiter {
 	f.ev.add("publish %s %s", authorization, kind)
 	if f.fail {
 		return answered{errInjected}
 	}
 	f.published = append(f.published, data)
+	f.origins = append(f.origins, origin)
+	if f.onPublish != nil {
+		f.onPublish()
+	}
 	if f.holding {
 		return held{}
+	}
+	if f.onWait != nil {
+		return waitFunc(f.onWait)
 	}
 	if f.slow > 0 {
 		return slowAck{f.slow, func() {
@@ -505,7 +519,7 @@ func TestASettlesFullRecordIsPublishedFirst(t *testing.T) {
 
 	f := newDoor(t, 1)
 	f.owners.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
-	if got := f.door.Settle(ctx, s); got != (TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
+	if got := f.door.Settle(ctx, s); !reflect.DeepEqual(got, TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
 		t.Fatalf("the owner's winner: %+v", got)
 	}
 	checkEvents(t, f.ev, "publish gwa-1 "+settlelog.FullRecord, "owner node-b settle")
@@ -566,10 +580,12 @@ func TestATerminalTheOwnerDoesNotTakeGoesToTheDrainLog(t *testing.T) {
 	row := func(cause string) store.DrainTerminal {
 		return store.DrainTerminal{Ref: store.LeaseRef{Workspace: e.Workspace, LeaseID: e.Lease},
 			AuthorizationID: e.Auth, RecordID: id, Kind: "settle", Charge: 55, Estimate: 40,
-			Digest: digestOf(s.Full), Money: s.Money, Cause: cause}
+			Digest: digestOf(s.Full), Money: s.Money, Cause: cause,
+			PublishBegan: start, PublishAcked: start}
 	}
 
 	f := newDoor(t, 1)
+	f.door.cfg.Clock = func() time.Time { return start }
 	f.owners.unreachable["node-b"] = true
 	if got := f.door.Settle(ctx, s); got.Status != Recorded {
 		t.Fatalf("an owner not reached: %+v", got)
@@ -580,6 +596,7 @@ func TestATerminalTheOwnerDoesNotTakeGoesToTheDrainLog(t *testing.T) {
 	}
 
 	f = newDoor(t, 1)
+	f.door.cfg.Clock = func() time.Time { return start }
 	f.owners.terminal = OwnerTerminalAnswer{Status: PastCutoff}
 	if got := f.door.Settle(ctx, s); got.Status != Recorded {
 		t.Fatalf("an owner past its cutoff: %+v", got)
@@ -658,14 +675,14 @@ func TestAClosedLeasesTerminalIsAnsweredFromItsDisposition(t *testing.T) {
 	f.store.disposition = store.Disposition{Outcome: "reaped_snapshot", Cost: spanner.NullInt64{Int64: 31, Valid: true},
 		From: "winner"}
 	want := TerminalAnswer{Status: Settled, Outcome: "reaped_snapshot", Cost: 31, CostKnown: true}
-	if got := f.door.Settle(ctx, settle(sealed)); got != want {
+	if got := f.door.Settle(ctx, settle(sealed)); !reflect.DeepEqual(got, want) {
 		t.Fatalf("a closed lease: %+v, want %+v", got, want)
 	}
 	if last := f.ev.all()[len(f.ev.all())-1]; last != "disposition gwa-1" {
 		t.Fatalf("last %q", last)
 	}
 	f.store.disposition = store.Disposition{Outcome: "pending", From: "nowhere"}
-	if got := f.door.Settle(ctx, settle(sealed)); got != (TerminalAnswer{Status: Settled, Outcome: "pending"}) {
+	if got := f.door.Settle(ctx, settle(sealed)); !reflect.DeepEqual(got, TerminalAnswer{Status: Settled, Outcome: "pending"}) {
 		t.Fatalf("a closed lease with no winner known: %+v", got)
 	}
 	f.store.failDisp = true
@@ -802,7 +819,7 @@ func TestARotationsPhasesOverlap(t *testing.T) {
 	late.store.disposition = store.Disposition{Outcome: "settled", Cost: spanner.NullInt64{Int64: 55, Valid: true},
 		From: "winner"}
 	want := TerminalAnswer{Status: Settled, Outcome: "settled", Cost: 55, CostKnown: true}
-	if got := late.door.Settle(ctx, settle(sealedWith(key))); got != want {
+	if got := late.door.Settle(ctx, settle(sealedWith(key))); !reflect.DeepEqual(got, want) {
 		t.Errorf("a closed lease's late retry, sealed before the rotation: %+v, want %+v", got, want)
 	}
 }
@@ -921,11 +938,12 @@ func TestAnAppendWithAnEarlierRowAnswersFromItsRecord(t *testing.T) {
 	ctx := context.Background()
 	_, sealed := envelope(t)
 	cost := func(c int64) spanner.NullInt64 { return spanner.NullInt64{Int64: c, Valid: true} }
-	won := store.Disposition{Outcome: "settled", Cost: cost(55), From: "record"}
+	won := store.Disposition{Outcome: "settled", Cost: cost(55), From: "record", Digest: hash("winner")}
 	recorded := TerminalAnswer{Status: Recorded}
 	for _, tc := range []struct {
 		name              string
 		hadRow, snapshots bool
+		digests           bool
 		written           store.Disposition
 		fail              bool
 		reads             bool
@@ -935,6 +953,8 @@ func TestAnAppendWithAnEarlierRowAnswersFromItsRecord(t *testing.T) {
 		{name: "pending", hadRow: true, reads: true, written: store.Disposition{Outcome: "pending", From: "nowhere"}, want: recorded},
 		{name: "settled", hadRow: true, reads: true, written: won,
 			want: TerminalAnswer{Status: Settled, Outcome: "settled", Cost: 55, CostKnown: true}},
+		{name: "settled, with its digest", hadRow: true, digests: true, reads: true, written: won,
+			want: TerminalAnswer{Status: Settled, Outcome: "settled", Cost: 55, CostKnown: true, Digest: hash("winner")}},
 		{name: "refunded", hadRow: true, reads: true, written: store.Disposition{Outcome: "refunded", Cost: cost(0), From: "record"},
 			want: TerminalAnswer{Status: Settled, Outcome: "refunded", CostKnown: true}},
 		{name: "released", hadRow: true, reads: true, written: store.Disposition{Outcome: "released", Cost: cost(0), From: "record"},
@@ -950,7 +970,7 @@ func TestAnAppendWithAnEarlierRowAnswersFromItsRecord(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newDoor(t, 1)
 			f.owners.unreachable["node-b"] = true
-			f.door.cfg.AnswerReapSnapshot = tc.snapshots
+			f.door.cfg.AnswerReapSnapshot, f.door.cfg.AnswerDigest = tc.snapshots, tc.digests
 			f.store.hadRow, f.store.written, f.store.failWritten = tc.hadRow, tc.written, tc.fail
 			// The lease's winners say otherwise, so an answer from them shows.
 			f.store.disposition = store.Disposition{Outcome: "settled", Cost: cost(99), From: "winner"}
@@ -985,11 +1005,11 @@ func TestAnAppendWithAnEarlierRowAnswersFromItsRecord(t *testing.T) {
 		f.store.written = store.Disposition{Outcome: "settled", Cost: cost(99), From: "record"}
 		f.store.disposition = store.Disposition{Outcome: "settled", Cost: cost(55), From: "winner"}
 		want := TerminalAnswer{Status: Settled, Outcome: "settled", Cost: 55, CostKnown: true}
-		if got := f.door.Settle(ctx, settle(sealed)); got != want {
+		if got := f.door.Settle(ctx, settle(sealed)); !reflect.DeepEqual(got, want) {
 			t.Fatalf("refused, earlier row %v: %+v, want %+v", hadRow, got, want)
 		}
 		f.store.failDisp = true
-		if got := f.door.Settle(ctx, settle(sealed)); got != (TerminalAnswer{Status: Failed}) {
+		if got := f.door.Settle(ctx, settle(sealed)); !reflect.DeepEqual(got, TerminalAnswer{Status: Failed}) {
 			t.Fatalf("refused with a failed read, earlier row %v: %+v", hadRow, got)
 		}
 		if tl := f.door.TakeTally().Failed; tl != (Failures{Disposition: 1}) {

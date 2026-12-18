@@ -2746,6 +2746,51 @@ func TestIsOursChecksLeaseID(t *testing.T) {
 	}
 }
 
+// TestIsOursChecksLeaseMark: a row with a mark is not one the edge wrote,
+// since it writes none yet, so a retried authorize is not answered from it.
+func TestIsOursChecksLeaseMark(t *testing.T) {
+	s := spikeStore(t)
+	ctx := context.Background()
+	faulty, _ := faultStore(t, func(ctx context.Context, method string, call int, invoke func() error) error {
+		if method == commitMethod {
+			return status.Error(codes.Internal, "injected")
+		}
+		return invoke()
+	})
+	a, r := leasedRows("")
+	if err := pythonInsert(ctx, shared, a, r); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		mark spanner.NullString
+		row  rowUnderOurID
+		out  InsertOutcome
+	}{
+		{spanner.NullString{}, rowOurs, Landed},
+		{spanner.NullString{StringVal: "auditor", Valid: true}, rowDoubt, Unknown},
+		{spanner.NullString{Valid: true}, rowDoubt, Unknown}, // an empty mark is still a mark
+		{spanner.NullString{}, rowOurs, Landed},
+	} {
+		if _, err := shared.Apply(ctx, []*spanner.Mutation{spanner.Update("tr_gateway_authorization",
+			[]string{"authorization_id", "lease_mark"}, []any{a.AuthorizationID, step.mark})}); err != nil {
+			t.Fatal(err)
+		}
+		if row, err := s.readOurRow(a); err != nil || row != step.row {
+			t.Errorf("mark %v: readOurRow: row=%v err=%v, want %v", step.mark, row, err, step.row)
+		}
+		if out, _ := s.InsertLeasedAuthorization(ctx, a, r); out != step.out {
+			t.Errorf("mark %v: the row exists: %v, want %v", step.mark, out, step.out)
+		}
+		if out, _ := faulty.InsertLeasedAuthorization(ctx, a, r); out != step.out {
+			t.Errorf("mark %v: the commit's answer is lost: %v, want %v", step.mark, out, step.out)
+		}
+		got, found, err := s.ReadAuthorizationForCompare(ctx, a.AuthorizationID)
+		if err != nil || !found || got.Authorization.LeaseMark != step.mark {
+			t.Errorf("mark %v: read for the shadow as %v (found %v, %v)", step.mark, got.Authorization.LeaseMark, found, err)
+		}
+	}
+}
+
 // TestRetirementRacingLeasedInsert orders Store.InsertLeasedAuthorization
 // against CloseLease, MarkPackDone, and RetireLease using channels (never
 // sleeps), asserting both serializable outcomes and conflict-retry races end

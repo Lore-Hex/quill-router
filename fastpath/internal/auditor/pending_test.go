@@ -61,19 +61,26 @@ func (f *fakeTopic) Publish(authorization, kind string, data []byte) Waiter {
 
 // fakeStaged is a record topic message.
 type fakeStaged struct {
-	auth, kind string
-	data       []byte
-	acked      int
-	nacked     int
+	auth, kind, origin string
+	id                 string
+	data               []byte
+	acked              int
+	nacked             int
 }
 
 func (m *fakeStaged) Authorization() string { return m.auth }
 func (m *fakeStaged) Kind() string          { return m.kind }
+func (m *fakeStaged) Origin() string        { return m.origin }
 func (m *fakeStaged) Data() []byte          { return m.data }
-func (m *fakeStaged) ID() string            { return "msg-" + m.auth }
-func (m *fakeStaged) Published() time.Time  { return start }
-func (m *fakeStaged) Ack()                  { m.acked++ }
-func (m *fakeStaged) Nack()                 { m.nacked++ }
+func (m *fakeStaged) ID() string {
+	if m.id != "" {
+		return m.id
+	}
+	return "msg-" + m.auth
+}
+func (m *fakeStaged) Published() time.Time { return start }
+func (m *fakeStaged) Ack()                 { m.acked++ }
+func (m *fakeStaged) Nack()                { m.nacked++ }
 
 // leaseRecords are the records the pending work wrote for an
 // authorization, by kind.

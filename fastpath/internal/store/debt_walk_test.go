@@ -1916,7 +1916,8 @@ func (d *debtWalk) check(before, after []int64) {
 			var lease string
 			var row DrainRow
 			if err := r.Columns(&lease, &row.AuthorizationID, &row.RecordID, &row.Kind, &row.Charge, &row.Estimate,
-				&row.DoorRaise, &row.Digest, &row.Money, &row.SnapshotOwnerSeq, &row.Cause, &row.CommitTS); err != nil {
+				&row.DoorRaise, &row.Digest, &row.Money, &row.SnapshotOwnerSeq, &row.Cause, &row.CommitTS,
+				&row.Origin, &row.PublishBegan, &row.PublishAcked); err != nil {
 				return err
 			}
 			record, raised := row.RecordID, row.DoorRaise

@@ -2,13 +2,85 @@ const { test, expect } = require("@playwright/test");
 const { execFileSync } = require("node:child_process");
 const path = require("node:path");
 
-const html = execFileSync("uv", ["run", "--no-sync", "python", "tests/browser/leaderboard_fixture.py"], {
+const render = (...args) => execFileSync("uv", ["run", "--no-sync", "python", "tests/browser/leaderboard_fixture.py", ...args], {
   cwd: path.resolve(__dirname, "../.."), encoding: "utf8", maxBuffer: 4 * 1024 * 1024,
   env: { ...process.env, PYTHONPATH: "src", TR_ENVIRONMENT: "test", TR_STORAGE_BACKEND: "memory", TR_SENTRY_DSN: "" },
 });
+const html = render();
+const comparison = JSON.parse(render("--comparisons"));
 
 test.beforeEach(async ({ page }) => {
   await page.route(/\/leaderboard(?:\?.*)?$/, route => route.fulfill({ status: 200, contentType: "text/html", body: html }));
+  for (const [name, body] of Object.entries(comparison)) {
+    await page.route(new RegExp(`/fixture/${name}(?:\\?.*)?$`), route => route.fulfill({ status: 200, contentType: "text/html", body }));
+  }
+});
+
+test("headers toggle across pages, persist on reload and keep missing values last", async ({ page }) => {
+  await page.goto("/leaderboard?view=models&sort=completion");
+  await expect(page.locator("[data-lb-sort]")).toHaveValue("uptime");
+  const panel = page.locator("#lb-models");
+  const visible = panel.locator("[data-lb-row]:visible");
+  const header = panel.locator('th[data-lb-key="ttft"]');
+  await page.getByRole("button", { name: "Next page" }).click();
+  await header.getByRole("button").click();
+  await expect(visible.first()).toContainText("model-00");
+  await expect(header).toHaveAttribute("aria-sort", "ascending");
+  await page.keyboard.press("Enter");
+  await expect(visible.first()).toContainText("model-60");
+  await expect(header).toHaveAttribute("aria-sort", "descending");
+  await expect(page.locator("[data-lb-sort]")).toHaveValue("ttft");
+  await expect(page.locator('[data-lb-window]').last()).toHaveAttribute("href", /dir=desc/);
+  await page.reload();
+  await expect(visible.first()).toContainText("model-60");
+  await page.getByRole("button", { name: "Next page" }).click();
+  await page.getByRole("button", { name: "Next page" }).click();
+  await expect(visible.last()).toContainText("needs-configuration");
+  await panel.getByRole("button", { name: "Model / provider" }).click();
+  await expect(visible.first()).toContainText("model-00");
+  await panel.getByRole("button", { name: "Speed percentile" }).click();
+  await page.getByRole("tab", { name: "Providers", exact: true }).click();
+  await expect(page.locator("[data-lb-sort]")).toHaveValue("rank");
+});
+
+for (const width of [390, 1440]) {
+  test(`comparison headers sort raw measurements at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 920 });
+    await page.goto("/fixture/model");
+    const table = page.locator("[data-lb-comparison] table");
+    const rows = table.locator("tbody tr");
+    await expect(rows.first()).toContainText("wafer");
+    await table.getByRole("button", { name: "Effective throughput" }).click();
+    await expect(rows.first()).toContainText("lyceum");
+    await expect(rows.last()).toContainText("pearl");
+    await page.reload();
+    await expect(rows.first()).toContainText("lyceum");
+    await table.getByRole("button", { name: "p95 TTFT" }).click();
+    await expect(rows.first()).toContainText("wafer");
+    await table.getByRole("button", { name: /Time to complete response/ }).click();
+    await expect(rows.first()).toContainText("lyceum");
+    expect(await table.evaluate(t => t.parentElement.scrollWidth <= t.parentElement.clientWidth)).toBe(true);
+    await page.locator("[data-lb-comparison]").screenshot({ path: `/tmp/tr-speed-model-${width}.png` });
+    for (const kind of ["provider", "detail"]) {
+      await page.goto("/fixture/" + kind);
+      await table.getByRole("button", { name: "Speed percentile" }).click();
+      await expect(rows.first()).toContainText("P100");
+      await expect(rows.last()).toContainText("glm-5.3");
+      await table.getByRole("button", { name: "Speed percentile" }).click();
+      await expect(rows.first()).toContainText("P0");
+      await expect(rows.last()).toContainText("glm-5.3");
+      expect(await table.evaluate(t => t.parentElement.scrollWidth <= t.parentElement.clientWidth)).toBe(true);
+      await page.locator("[data-lb-comparison]").screenshot({ path: `/tmp/tr-speed-${kind}-${width}.png` });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    }
+  });
+}
+
+test("phone users can reverse the selected sort without a table header", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 850 });
+  await page.goto("/leaderboard?view=models&sort=ttft");
+  await page.getByRole("button", { name: "Sort descending" }).click();
+  await expect(page.locator("#lb-models [data-lb-row]:visible").first()).toContainText("model-60");
 });
 
 test("provider/model tabs, search, evidence, paging and URL persistence", async ({ page }) => {

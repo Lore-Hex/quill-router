@@ -177,6 +177,7 @@ func TestTheStrictDecodersKnowEveryField(t *testing.T) {
 		{"HeartbeatOf", reflect.TypeOf(HeartbeatOf{}), heartbeatOfKnownKeys, heartbeatNoNullKeys, []string{"Echoed", "EchoGranted", "Counts", "Endpoint"}},
 		{"OwnerHeartbeat", reflect.TypeOf(OwnerHeartbeat{}), ownerHeartbeatKnownKeys, heartbeatNoNullKeys, []string{"Echoed", "EchoGranted", "Counts", "Endpoint"}},
 		{"relayHeartbeat", reflect.TypeOf(relayHeartbeat{}), relayHeartbeatKeys, relayHeartbeatKeys, []string{"Owner", "Request"}},
+		{"OwnerTerminal", reflect.TypeOf(OwnerTerminal{}), ownerTerminalKnownKeys, ownerTerminalNoNullKeys, []string{"Lease", "Auth", "Kind", "Charge", "Origin", "PublishBegan", "PublishAcked"}},
 		{"OwnerTerminalAnswer", reflect.TypeOf(OwnerTerminalAnswer{}), ownerTerminalAnswerKeys, ownerTerminalAnswerKeys, ownerTerminalAnswerKeys},
 		{"TerminalAnswer", reflect.TypeOf(TerminalAnswer{}), terminalAnswerKeys, terminalAnswerKeys, terminalAnswerKeys},
 		{"DispositionAnswer", reflect.TypeOf(DispositionAnswer{}), dispositionAnswerKeys, dispositionAnswerKeys, dispositionAnswerKeys},
@@ -210,6 +211,7 @@ func TestTheStrictDecodersRefuse(t *testing.T) {
 	timeJSON := mustJSON(t, start)
 	countsJSON := string(sampleCountsObj().bytes())
 	snapJSON := string(sampleSnapshotObj(31).bytes())
+	digestJSON := mustJSON(t, digestOf([]byte("d1")))
 	ownerReqObj := jsonObj{
 		{"Lease", `"lease-1"`},
 		{"Auth", `"gwa-1"`},
@@ -277,30 +279,30 @@ func TestTheStrictDecodersRefuse(t *testing.T) {
 		},
 		{
 			name:      "OwnerTerminalAnswer",
-			base:      jsonObj{{"Status", `"won"`}, {"Kind", `"reap"`}, {"Charge", "31"}, {"SnapshotSeq", "2"}, {"Snapshot", snapJSON}},
+			base:      jsonObj{{"Status", `"won"`}, {"Kind", `"reap"`}, {"Charge", "31"}, {"SnapshotSeq", "2"}, {"Snapshot", snapJSON}, {"Digest", digestJSON}},
 			known:     ownerTerminalAnswerKeys,
 			noNull:    ownerTerminalAnswerKeys,
-			foldKeys:  map[string]string{"Status": `\u017ftatus`, "Kind": `\u212aind`, "SnapshotSeq": `\u017fnapshotSeq`, "Snapshot": `\u017fnapshot`},
+			foldKeys:  map[string]string{"Status": `\u017ftatus`, "Kind": `\u212aind`, "SnapshotSeq": `\u017fnapshotSeq`, "Snapshot": `\u017fnapshot`, "Digest": `Dige\u017ft`},
 			dupEscape: [2]string{"Charge", `\u0043harge`},
 			newDst:    func() any { return new(OwnerTerminalAnswer) },
 			seeded:    func() any { return &OwnerTerminalAnswer{Status: Won, Charge: 99} },
 		},
 		{
 			name:      "TerminalAnswer",
-			base:      jsonObj{{"Status", `"settled"`}, {"Kind", `""`}, {"Charge", "0"}, {"Outcome", `"reaped_snapshot"`}, {"Cost", "31"}, {"CostKnown", "true"}, {"SnapshotSeq", "2"}, {"Snapshot", snapJSON}},
+			base:      jsonObj{{"Status", `"settled"`}, {"Kind", `""`}, {"Charge", "0"}, {"Outcome", `"reaped_snapshot"`}, {"Cost", "31"}, {"CostKnown", "true"}, {"SnapshotSeq", "2"}, {"Snapshot", snapJSON}, {"Digest", digestJSON}},
 			known:     terminalAnswerKeys,
 			noNull:    terminalAnswerKeys,
-			foldKeys:  map[string]string{"Cost": `Co\u017ft`, "Kind": `\u212aind`, "CostKnown": `Cost\u212anown`, "SnapshotSeq": `\u017fnapshotSeq`},
+			foldKeys:  map[string]string{"Cost": `Co\u017ft`, "Kind": `\u212aind`, "CostKnown": `Cost\u212anown`, "SnapshotSeq": `\u017fnapshotSeq`, "Digest": `Dige\u017ft`},
 			dupEscape: [2]string{"Cost", `\u0043ost`},
 			newDst:    func() any { return new(TerminalAnswer) },
 			seeded:    func() any { return &TerminalAnswer{Status: Recorded, Cost: 99} },
 		},
 		{
 			name:      "DispositionAnswer",
-			base:      jsonObj{{"Status", `"settled"`}, {"Outcome", `"reaped_snapshot"`}, {"Cost", "31"}, {"CostKnown", "true"}, {"SnapshotSeq", "2"}, {"Snapshot", snapJSON}},
+			base:      jsonObj{{"Status", `"settled"`}, {"Outcome", `"reaped_snapshot"`}, {"Cost", "31"}, {"CostKnown", "true"}, {"SnapshotSeq", "2"}, {"Snapshot", snapJSON}, {"Digest", digestJSON}},
 			known:     dispositionAnswerKeys,
 			noNull:    dispositionAnswerKeys,
-			foldKeys:  map[string]string{"Cost": "Co\u017ft", "CostKnown": "Cost\u212anown", "SnapshotSeq": "\u017fnapshotSeq"},
+			foldKeys:  map[string]string{"Cost": "Co\u017ft", "CostKnown": "Cost\u212anown", "SnapshotSeq": "\u017fnapshotSeq", "Digest": "Dige\u017ft"},
 			dupEscape: [2]string{"Outcome", `\u004futcome`},
 			newDst:    func() any { return new(DispositionAnswer) },
 			seeded:    func() any { return &DispositionAnswer{Status: Pending} },
@@ -584,12 +586,12 @@ func TestTheFrontDoorNeverGivesAnAnswerNoReapCanBe(t *testing.T) {
 		"won reap charge mismatch": {Status: Won, Kind: record.Reap, Charge: 31, SnapshotSeq: int64Ptr(2), Snapshot: sampleSnapshot(30)},
 	} {
 		f.owners.terminal = ans
-		if got := f.door.Settle(ctx, settle(sealed)); got != (TerminalAnswer{Status: Failed}) {
+		if got := f.door.Settle(ctx, settle(sealed)); !reflect.DeepEqual(got, TerminalAnswer{Status: Failed}) {
 			t.Errorf("FrontDoor.terminal %s: got %+v, want Failed", name, got)
 		}
 	}
 	f.owners.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55, SnapshotSeq: int64Ptr(2), Snapshot: sampleSnapshot(55)}
-	if got := f.door.Settle(ctx, settle(sealed)); got != (TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
+	if got := f.door.Settle(ctx, settle(sealed)); !reflect.DeepEqual(got, TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
 		t.Errorf("FrontDoor.terminal non-reap with snapshot: got %+v", got)
 	}
 
@@ -600,15 +602,15 @@ func TestTheFrontDoorNeverGivesAnAnswerNoReapCanBe(t *testing.T) {
 		"unknown cost nonzero": {Outcome: outcomeReapedSnapshot, Cost: spanner.NullInt64{Int64: 5, Valid: false}},
 	} {
 		f.store.disposition = disp
-		if got := f.door.Settle(ctx, settle(sealed)); got != (TerminalAnswer{Status: Failed}) {
+		if got := f.door.Settle(ctx, settle(sealed)); !reflect.DeepEqual(got, TerminalAnswer{Status: Failed}) {
 			t.Errorf("FrontDoor.appendTerminal %s: got %+v, want Failed", name, got)
 		}
-		if got := f.door.Disposition(ctx, DispositionOf{Envelope: sealed}); got != (DispositionAnswer{Status: Failed}) {
+		if got := f.door.Disposition(ctx, DispositionOf{Envelope: sealed}); !reflect.DeepEqual(got, DispositionAnswer{Status: Failed}) {
 			t.Errorf("FrontDoor.Disposition %s: got %+v, want Failed", name, got)
 		}
 	}
 	f.store.disposition = store.Disposition{Outcome: "settled", Cost: spanner.NullInt64{Int64: 10, Valid: true}, SnapshotSeq: spanner.NullInt64{Int64: 2, Valid: true}, Snapshot: sampleSnapshot(10)}
-	if got := f.door.Disposition(ctx, DispositionOf{Envelope: sealed}); got != (DispositionAnswer{Status: Settled, Outcome: "settled", Cost: 10, CostKnown: true}) {
+	if got := f.door.Disposition(ctx, DispositionOf{Envelope: sealed}); !reflect.DeepEqual(got, DispositionAnswer{Status: Settled, Outcome: "settled", Cost: 10, CostKnown: true}) {
 		t.Errorf("FrontDoor.Disposition non-reap with snapshot: got %+v", got)
 	}
 }
