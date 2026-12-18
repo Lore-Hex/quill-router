@@ -661,7 +661,7 @@
   ],
   "source": "https://inference.api.nscale.com/v1/models",
   "pricing_source": "https://docs.nscale.com/docs/ai-services/models",
-  "generated_at": "2026-12-18T13:46:18Z",
+  "generated_at": "2026-12-18T14:46:43Z",
   "price_scale": "microdollars_per_million",
   "model_count": 27
 }
