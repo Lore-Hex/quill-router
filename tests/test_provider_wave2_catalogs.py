@@ -85,13 +85,13 @@ def _morph_upstreams(monkeypatch, listed, rates):
 
     monkeypatch.setenv("MORPH_API_KEY", "test-only")
     monkeypatch.setattr(morph.httpx, "HTTPTransport", lambda **kw: httpx.MockTransport(catalog))
-    monkeypatch.setattr(morph, "fetch_catalog_json", lambda url: {"data": rates})
+    monkeypatch.setattr(morph, "fetch_json", lambda url, **kw: {"data": rates})
     monkeypatch.setattr(morph, "_DISCOVERED_MANIFEST_ROWS", {})
 
 
 def test_morph_batch_rows_never_price_the_interactive_model(monkeypatch):
     rows = [_morph_rate(variant="batch", output_modalities=[]), _morph_rate()]
-    monkeypatch.setattr(morph, "fetch_catalog_json", lambda url: {"data": rows})
+    monkeypatch.setattr(morph, "fetch_json", lambda url, **kw: {"data": rows})
     active = {"morph-dsv41flash-1214"}
     prices, held = morph._live_prices(active)
     assert not held
@@ -171,7 +171,7 @@ def test_morph_models_off_sale_do_not_hide_a_broken_feed(monkeypatch, tmp_path) 
     ]}))
     monkeypatch.setattr(morph, "MANIFEST_PATH", path)
     rates = [_morph_rate(native) for native in live[3:]] + [_morph_rate(native, is_ready=False) for native in dark]
-    monkeypatch.setattr(morph, "fetch_catalog_json", lambda url: {"data": rates})
+    monkeypatch.setattr(morph, "fetch_json", lambda url, **kw: {"data": rates})
     with pytest.raises(ValueError, match="lacks 3 of 5"):
         morph._live_prices({*live, *dark})
 
@@ -191,27 +191,47 @@ def test_morph_feed_shrinking_each_refresh_cannot_delist_half_the_offers(monkeyp
     assert path.read_text() == published
 
 
-@pytest.mark.parametrize("extra", [
-    {"has_more": True}, {"page": 1, "total_pages": 1, "has_more": True}, {"page": 1, "total_pages": 1, "next_page": 2},
-    {"total_count": "5"}, {"page": 1, "total_pages": 2},
+@pytest.mark.parametrize(("extra", "status", "link"), [
+    ({"has_more": True}, 200, None), ({"page": 1, "total_pages": 1, "next_page": 2}, 200, None),
+    ({"total_count": "5"}, 200, None), ({"total_count": "5", "next_cursor": "two"}, 200, None),
+    ({}, 206, None), ({}, 200, '<?page=2>; rel="next"'), ({}, 200, '<?page=2>; rel="Next last"'),
 ])
-def test_morph_price_feed_that_may_be_partial_is_refused(monkeypatch, extra) -> None:
+def test_morph_price_feed_that_may_be_partial_is_refused(monkeypatch, extra, status, link) -> None:
     from scripts.pricing import base
 
+    seen = []
+
     def serve(request: httpx.Request) -> httpx.Response:
-        later = "page" in request.url.params
-        body = {**extra, "data": [] if later else [_morph_rate("morph-ergo")]}
-        return httpx.Response(200, json={**body, "page": 2} if later else body)
+        seen.append(request)
+        return httpx.Response(status, json={**extra, "data": [_morph_rate("morph-ergo")]},
+                              headers={"Link": link} if link else {})
 
     monkeypatch.setattr(base, "_provider_client", lambda **kw: httpx.Client(transport=httpx.MockTransport(serve)))
-    with pytest.raises(ValueError, match="catalog|not one plain list"):
+    with pytest.raises(ValueError, match="only part of the list|not one plain list"):
         morph._live_prices({"morph-ergo"})
+    assert len(seen) == 1
+
+
+def test_morph_unrelated_link_header_is_not_a_next_page(monkeypatch) -> None:
+    from scripts.pricing import base
+
+    transport = httpx.MockTransport(lambda _: httpx.Response(
+        200, json={"data": [_morph_rate("morph-ergo")]}, headers={"Link": '</_next/font.woff2>; rel="preload"; as="font"'}))
+    monkeypatch.setattr(base, "_provider_client", lambda **kw: httpx.Client(transport=transport))
+    assert set(morph._live_prices({"morph-ergo"})[0]) == {"amazon/ergo"}
+
+
+@pytest.mark.parametrize("bad", [None, "", 7])
+def test_morph_model_list_row_without_an_id_is_refused(monkeypatch, bad) -> None:
+    _morph_upstreams(monkeypatch, [{"id": "morph-ergo"}, {"id": bad}], [_morph_rate("morph-ergo")])
+    with pytest.raises(ValueError, match="model list has a row without"):
+        morph.fetch()
 
 
 @pytest.mark.parametrize("bad", [None, "", " ", 7])
 def test_morph_price_row_without_an_id_is_refused(monkeypatch, bad) -> None:
     rows = [_morph_rate("morph-ergo"), {**_morph_rate("morph-v3-fast"), "id": bad}]
-    monkeypatch.setattr(morph, "fetch_catalog_json", lambda url: {"data": rows})
+    monkeypatch.setattr(morph, "fetch_json", lambda url, **kw: {"data": rows})
     with pytest.raises(ValueError, match="without a model ID"):
         morph._live_prices({"morph-ergo", "morph-v3-fast"})
 

@@ -704,13 +704,15 @@ def fetch_json(
     *,
     extra_headers: dict[str, str] | None = None,
     follow_redirects: bool | None = None,
+    single_page: bool = False,
     _catalog: bool = False,
 ) -> Any:
     """Fetch a provider JSON API (e.g., Together's /v1/models). The
     only providers that bypass the parser tier are those with a real
     JSON pricing API; this helper lives here so its network IO is also
     accounted for in the human-only tier. ``extra_headers`` supports
-    provider-specific authentication."""
+    provider-specific authentication. ``single_page`` refuses a partial reply
+    or one whose Link header names a next page."""
     headers = {"User-Agent": PROVIDER_FETCH_UA, "Accept": "application/json"}
     if extra_headers:
         headers.update(extra_headers)
@@ -725,6 +727,11 @@ def fetch_json(
             allow_redirects=allow_redirects,
         )
         response.raise_for_status()
+        if single_page and (
+            response.status_code != 200
+            or re.search(r"""\brel\s*=\s*["']?[^"',;]*\bnext\b""", response.headers.get("link", ""), re.I)
+        ):
+            raise ValueError(f"{url}: reply is only part of the list")
         if _catalog:
             def next_response(target: str) -> httpx.Response:
                 return _get_with_safe_redirects(

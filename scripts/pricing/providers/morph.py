@@ -15,7 +15,7 @@ from scripts.pricing.base import (
     PROVIDER_FETCH_UA,
     ModelPrice,
     ProviderPricingResult,
-    fetch_catalog_json,
+    fetch_json,
     validate,
 )
 from scripts.pricing.catalog_pages import catalog_get
@@ -99,6 +99,10 @@ def _interactive_price(row: dict[str, Any]) -> ModelPrice:
     return price
 
 
+def _has_id(row: object) -> bool:
+    return isinstance(row, dict) and isinstance(row.get("id"), str) and bool(row["id"].strip())
+
+
 def _offered_models() -> set[str]:
     """Models on sale, or delisted by an earlier miss. Forgetting the delisted ones
     would let a feed that shrinks a little each hour delist everything."""
@@ -114,7 +118,7 @@ def _live_prices(natives: set[str]) -> tuple[dict[str, ModelPrice], set[str]]:
     the manifest writer counts it as missing and delists it on the second miss."""
     prices: dict[str, ModelPrice] = {}
     unavailable: set[str] = set()
-    feed = fetch_catalog_json(RATES_URL)
+    feed = fetch_json(RATES_URL, single_page=True)
     # Morph sends one complete list. Anything else, such as page markers, may
     # be part of it, and a missing model would be delisted.
     if not isinstance(feed, dict) or feed.keys() - {"object"} != {"data"}:
@@ -122,7 +126,7 @@ def _live_prices(natives: set[str]) -> tuple[dict[str, ModelPrice], set[str]]:
     rows = feed["data"]
     if not isinstance(rows, list) or not rows:
         raise ValueError("morph: empty JSON price feed")
-    if not all(isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"].strip() for row in rows):
+    if not all(_has_id(row) for row in rows):
         raise ValueError("morph: JSON price feed has a row without a model ID")
     for row in rows:
         native = row["id"]
@@ -168,11 +172,9 @@ def fetch() -> ProviderPricingResult:
         payload = response.json()
 
     rows = payload.get("data") if isinstance(payload, dict) else payload
-    live_rows = {
-        row["id"]: row
-        for row in rows
-        if isinstance(row, dict) and isinstance(row.get("id"), str)
-    } if isinstance(rows, list) else {}
+    if not isinstance(rows, list) or not all(_has_id(row) for row in rows):
+        raise ValueError("morph: model list has a row without a model ID")
+    live_rows = {row["id"]: row for row in rows}
     discovered: dict[str, dict[str, Any]] = {}
     prices, unavailable = _live_prices(live_rows.keys() & _NATIVE_TO_MODEL_ID.keys())
     for native_id, model_id in _NATIVE_TO_MODEL_ID.items():
