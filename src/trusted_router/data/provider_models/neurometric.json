@@ -843,9 +843,10 @@
       "cached_input_token_price_per_m": 8000,
       "unserved_hold_count": 3,
       "unserved_lifted_at": "2026-12-17T19:17:18Z",
-      "routable_reason": "provider-canary-failed"
+      "routable_reason": "delisted-upstream",
+      "missing_since": "2026-12-17"
     }
   ],
-  "generated_at": "2026-12-17T19:58:54Z",
+  "generated_at": "2026-12-17T23:56:42Z",
   "model_count": 15
 }

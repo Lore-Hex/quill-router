@@ -365,7 +365,7 @@ def _decided_authorization(
     )
     recorded_gen = decision.generation
     if decision.outcome == fastpath_settle.REAPED_SNAPSHOT and decision.success and recorded_gen is None:
-        recorded_gen = snapshot_generation(auth, actual_micro=decision.charge)
+        recorded_gen = snapshot_generation(auth, snapshot=decision.reap_snapshot)
     auth.record_finalization(
         success=decision.success,
         actual_microdollars=decision.charge,
@@ -538,6 +538,22 @@ def entries() -> list[dict[str, Any]]:
                         outcome="reaped_snapshot",
                         cost=REAPED_SNAPSHOT_COST_MICRO,
                         cost_known=True,
+                        # The lease names the heartbeat its reap charged at
+                        # and sends that one's snapshot: the row's own
+                        # heartbeat here, at the reap's cost.
+                        snapshot_seq=1,
+                        snapshot=frontdoor.ReapSnapshot(
+                            counts={
+                                "input_tokens": 1,
+                                "output_tokens": 0,
+                                "cache_read_input_tokens": 0,
+                                "cache_creation_input_tokens": 0,
+                                "price_tier_input_tokens": 0,
+                                "reasoning_tokens": 0,
+                            },
+                            endpoint=ENDPOINT_ID,
+                            charge=REAPED_SNAPSHOT_COST_MICRO,
+                        ),
                     ),
                     snapshot=True,
                 ),

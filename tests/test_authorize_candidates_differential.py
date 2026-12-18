@@ -643,12 +643,15 @@ def test_native_decision_origin_contract_is_byte_identical(
     ("us-central1", {"data_collection": "deny"}, 200),
     ("us-central1", {"data_collection": "deny", "min_privacy": "zdr"}, 400),
     ("us-central1", {"data_collection": "deny", "min_privacy": "confidential"}, 400),
+    ("us-central1", {"only": ["onton"]}, 400),
+    ("us-central1", {"ignore": ["onton"]}, 400),
+    ("us-central1", {"usage": "byok"}, 400),
 ])
 def test_onton_neural_pinned_open_credits_only(monkeypatch, caplog, tmp_path, region, extra, expected):
-    model = "onton/ontology-neural"
-    serve_committed_route(monkeypatch, tmp_path, f"{model}@onton/prepaid")
+    model = "stealth/red-dolphin"
+    serve_committed_route(monkeypatch, tmp_path, f"{model}@stealth/prepaid")
     case = {"model": model, "route_type": "chat.completions", "region": region,
-            "provider": {"only": ["onton"], "allow_fallbacks": False, "usage": "credits", **extra}}
+            "provider": {"only": ["stealth"], "allow_fallbacks": False, "usage": "credits", **extra}}
     assert _compare([case], "memory", monkeypatch, caplog) == {expected: 1}
 
 
