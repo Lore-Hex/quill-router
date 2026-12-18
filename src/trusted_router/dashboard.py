@@ -5996,6 +5996,16 @@ def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
         compare_chips.append(
             {"href": related["href"], "name": _hero_model_name(other) if other else other_id}
         )
+    # Archive comparisons name the other model; a model that left the catalog
+    # has only its ID.
+    history_links = []
+    for left, right in visible_history_pairs(model.id):
+        other_id = right if left.casefold() == model.id.casefold() else left
+        other = MODELS.get(other_id)
+        history_links.append({
+            "href": f"/compare/models/{left}/vs/{right}",
+            "label": "vs " + (_hero_model_name(other) if other else other_id),
+        })
     return (
         _env()
         .get_template("public/model_detail.html")
@@ -6014,7 +6024,7 @@ def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
             route_evidence=route_evidence,
             related_comparisons=related_comparisons,
             compare_chips=compare_chips,
-            history_pairs=visible_history_pairs(model.id),
+            history_links=history_links,
             # Service/Offer JSON-LD. The page sells API access to a hosted
             # routing service, not a retail product with customer ratings.
             # Avoid Product schema so Search Console doesn't expect review

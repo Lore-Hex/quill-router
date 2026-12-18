@@ -471,7 +471,13 @@ print(response.choices[0].message.content)
 {% include "public/_app_security_guides.html" %}</div>
 {% endif %}
 
-{% include "public/_history_comparison_links.html" %}
+{% if history_links %}
+<section class="md-section md-compare" aria-labelledby="md-history-heading">
+  <div class="md-eyebrow">Compare</div>
+  <h2 id="md-history-heading">Model availability comparisons</h2>
+  {{ chip_row(history_links) }}
+</section>
+{% endif %}
 {% if model.documentation %}
 <section class="md-section" aria-labelledby="model-usage-heading">
   <div class="md-eyebrow">Usage</div>
