@@ -99,11 +99,14 @@ def _interactive_price(row: dict[str, Any]) -> ModelPrice:
     return price
 
 
-def _models_on_sale() -> set[str]:
+def _offered_models() -> set[str]:
+    """Models on sale, or delisted by an earlier miss. Forgetting the delisted ones
+    would let a feed that shrinks a little each hour delist everything."""
     if not MANIFEST_PATH.exists():
         return set()
     rows = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))["models"]
-    return {row["id"] for row in rows if row.get("routable") is not False}
+    return {row["id"] for row in rows
+            if row.get("routable") is not False or row.get("routable_reason") == "delisted-upstream"}
 
 
 def _live_prices(natives: set[str]) -> tuple[dict[str, ModelPrice], set[str]]:
@@ -125,12 +128,12 @@ def _live_prices(natives: set[str]) -> tuple[dict[str, ModelPrice], set[str]]:
         prices[mid] = _interactive_price(row)
         if row.get("is_ready", native in {"morph-v3-fast", "morph-v3-large"}) is not True:
             unavailable.add(mid)
-    # Morph still lists these, so losing the rates of half the models we sell at
-    # once is a broken feed, not a retirement. Fail and keep published prices.
-    on_sale = {_NATIVE_TO_MODEL_ID[native] for native in natives} & _models_on_sale()
-    unpriced = on_sale - prices.keys()
-    if len(unpriced) > 1 and len(unpriced) * 2 >= len(on_sale):
-        raise ValueError(f"morph: JSON price feed lacks {len(unpriced)} of {len(on_sale)} models on sale")
+    # Morph still lists these, so half our offers without a rate is a broken
+    # feed, not a retirement. Fail and keep published prices.
+    offered = {_NATIVE_TO_MODEL_ID[native] for native in natives} & _offered_models()
+    unpriced = offered - prices.keys()
+    if len(unpriced) > 1 and len(unpriced) * 2 >= len(offered):
+        raise ValueError(f"morph: JSON price feed lacks {len(unpriced)} of {len(offered)} offered models")
     return prices, unavailable
 
 

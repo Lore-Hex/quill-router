@@ -111,8 +111,8 @@ def test_morph_batch_rows_never_price_the_interactive_model(monkeypatch):
 _MORPH_OFFERS = ("morph-dsv41flash-1017", "morph-ergo", "morph-qwen4-35b-a3b", "morph-v3-fast")
 
 
-def _refresh_morph(monkeypatch, path, rates):
-    _morph_upstreams(monkeypatch, [{"id": native} for native in _MORPH_OFFERS], rates)
+def _refresh_morph(monkeypatch, path, rates, listed=_MORPH_OFFERS):
+    _morph_upstreams(monkeypatch, [{"id": native} for native in listed], rates)
     monkeypatch.setattr(morph, "MANIFEST_PATH", path)
     monkeypatch.setattr(morph, "probe_openai_chat", lambda **kw: True)
     result = morph.fetch()
@@ -174,6 +174,21 @@ def test_morph_models_off_sale_do_not_hide_a_broken_feed(monkeypatch, tmp_path) 
     monkeypatch.setattr(morph, "fetch_catalog_json", lambda url: {"data": rates})
     with pytest.raises(ValueError, match="lacks 3 of 5"):
         morph._live_prices({*live, *dark})
+
+
+def test_morph_feed_shrinking_each_refresh_cannot_delist_half_the_offers(monkeypatch, tmp_path) -> None:
+    offers = (*_MORPH_OFFERS, "morph-v3-large")
+    path = tmp_path / "morph.json"
+    path.write_text(json.dumps({"models": []}))
+    _refresh_morph(monkeypatch, path, [_morph_rate(native) for native in offers], offers)
+    for _ in range(2):
+        _, rows = _refresh_morph(monkeypatch, path, [_morph_rate(native) for native in offers[2:]], offers)
+    assert [row.get("routable", True) for row in rows.values()].count(False) == 2
+    published = path.read_text()
+    for _ in range(2):
+        with pytest.raises(ValueError, match="lacks 3 of 5"):
+            _refresh_morph(monkeypatch, path, [_morph_rate(native) for native in offers[3:]], offers)
+    assert path.read_text() == published
 
 
 def test_morph_reads_every_page_of_the_price_feed(monkeypatch) -> None:
