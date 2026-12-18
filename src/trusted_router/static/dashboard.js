@@ -73,7 +73,8 @@ const SIGNIN_MODES = {
     signup: {
         kicker: "Create your account",
         title: "Get your API key",
-        sub: "No card required. Start with up to 1 million free tokens.",
+        // Fallback only: the page sets data-starter-credit with the shared phrase (no amount, per #435).
+        sub: "No card required. Start with free starter credit.",
         ask: "Already have an account?",
         action: "Sign in",
         to: "signin",
@@ -103,8 +104,13 @@ function setSigninMode(mode) {
     if (title)
         title.textContent = copy.title;
     const note = document.getElementById("signinCreditNote");
-    if (note && !note.dataset.locked)
-        note.textContent = copy.sub;
+    if (note && !note.dataset.locked) {
+        // The phrase arrives as a data attribute rather than the whole sentence so the
+        // server-rendered HTML holds no "No card" wording (the /vibe-coders funnel
+        // keeps its markup free of negations).
+        const credit = note.dataset.starterCredit;
+        note.textContent = mode === "signup" && credit ? `No card required. Start with ${credit}.` : copy.sub;
+    }
     const ask = document.getElementById("signinSwitchAsk");
     if (ask)
         ask.textContent = copy.ask;
