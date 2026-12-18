@@ -79,6 +79,21 @@ def _fake_clients(monkeypatch, page_html: str, models_payload: dict) -> None:  #
     monkeypatch.setattr(parasail, "_http_client", lambda: FakeClient(responses))
 
 
+def test_skyfall_requires_exact_current_native_id(monkeypatch):
+    monkeypatch.setattr(parasail, "_LIVE_MODEL_IDS", set())
+    monkeypatch.setattr(parasail, "UPSTREAM_ID_MAP", dict(parasail.UPSTREAM_ID_MAP))
+    native = "TheDrummer/Skyfall-36B-v2"
+    public = "thedrummer/skyfall-36b-v2"
+    page = _table_page(("Skyfall 36B v2", "0.55", "0.80", "0.25"),
+                       ("GLM-5.1", "1.40", "4.40", "0.26"))
+    for reported in ("parasail-skyfall-36b-v2-fp8", native):
+        _fake_clients(monkeypatch, page, {"data": [{"id": reported}, {"id": "zai-org/GLM-5.1"}]})
+        result = parasail.fetch()
+        assert (public in result.prices) == (reported == native)
+    assert result.prices[public].tiers[0].prompt_cached_micro_per_m == 250_000
+    assert parasail._MANIFEST_ROW_TEMPLATES[public]["upstream_id"] == native
+
+
 def test_1214_and_unpriced_speed_tiers_are_distinct(tmp_path, monkeypatch):
     monkeypatch.setattr(parasail, "_LIVE_MODEL_IDS", set())
     monkeypatch.setattr(parasail, "UPSTREAM_ID_MAP", dict(parasail.UPSTREAM_ID_MAP))
@@ -144,6 +159,40 @@ def test_parse_pricing_page_reads_current_serverless_table_only() -> None:
     }
     assert "Do Not Parse" not in rows
     assert notes == []
+
+
+@pytest.mark.parametrize("display", ["Llama 3.3 70B", "Llama 3.3 70B (FP8)"])
+def test_lev_price_follows_serverless_label_only_with_live_model(monkeypatch, display):
+    monkeypatch.setattr(parasail, "_LIVE_MODEL_IDS", set())
+    monkeypatch.setattr(parasail, "UPSTREAM_ID_MAP", dict(parasail.UPSTREAM_ID_MAP))
+    model = "meta-llama/llama-3.3-70b-instruct"
+    native = "meta-llama/Llama-3.3-70B-Instruct"
+    html = _table_page((display, "0.22", "0.50", "0.11"))
+    _fake_clients(monkeypatch, html, {"data": [{"id": "meta-llama/Llama-3.2-3B-Instruct"}]})
+    assert model not in parasail.fetch().prices
+    _fake_clients(monkeypatch, html, {"data": [{"id": native}]})
+    tier = parasail.fetch().prices[model].tiers[0]
+    assert parasail.UPSTREAM_ID_MAP[model] == native
+    assert (tier.prompt_micro_per_m, tier.completion_micro_per_m, tier.prompt_cached_micro_per_m) == (
+        220_000, 500_000, 110_000,
+    )
+
+
+def test_conflicting_serverless_aliases_do_not_pick_a_rate_by_row_order(monkeypatch):
+    monkeypatch.setattr(parasail, "_LIVE_MODEL_IDS", set())
+    monkeypatch.setattr(parasail, "UPSTREAM_ID_MAP", dict(parasail.UPSTREAM_ID_MAP))
+    rows = [
+        ("Llama 3.3 70B", "0.22", "0.50", "0.11"),
+        ("Llama 3.3 70B (FP8)", "0.22", "0.50", "0.05"),
+        ("MiniMax M3", "0.30", "1.20", "0.06"),
+    ]
+    for order in (rows, rows[::-1]):
+        _fake_clients(monkeypatch, _table_page(*order), {"data": [
+            {"id": "meta-llama/Llama-3.3-70B-Instruct"}, {"id": "parasail-minimax-m3"},
+        ]})
+        result = parasail.fetch()
+        assert set(result.prices) == {"minimax/minimax-m3"}
+        assert any("conflicting" in note and "llama-3.3" in note for note in result.notes)
 
 
 def test_fetch_prices_only_models_on_both_page_and_api(monkeypatch) -> None:  # noqa: ANN001

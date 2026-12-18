@@ -169,7 +169,9 @@ from trusted_router.provider_contract import (
 )
 from trusted_router.provider_contracts import (
     CONFIDENTIAL_AI_MODEL,
+    DEEPSEEK_FLASH_1214,
     INPUT_ONLY_PROVIDER_MODELS,
+    MAPLE_UNCENSORED_1214_MODEL_ID,
     PHALA_QWEN_EMBED,
 )
 from trusted_router.provider_lifecycle import provider_pricing_schedule
@@ -184,6 +186,7 @@ from trusted_router.public_catalog_aliases import canonical_public_provider_slug
 from trusted_router.public_model_history import (
     HISTORY_PAGES,
     SEARCH_VISIBLE_PAIRS,
+    archive_indexable,
     model_history,
     reviewed_history_pair,
     visible_history_pairs,
@@ -229,6 +232,33 @@ MODEL_SEO_SECTION_LABELS: dict[str, str] = {
 }
 MODEL_PERFORMANCE_INDEX_MIN_SAMPLES = 20
 PROVIDER_PERFORMANCE_INDEX_MIN_SAMPLES = 20
+# Exact catalog relationships, not prefix matches: different releases and
+# models with "fast" in their names must not silently join a comparison.
+_SPEED_TIERS = {
+    DEEPSEEK_FLASH_1214: ("fast", "ultrafast", "ultra", "ultra-chat", "us"),
+    "deepseek/deepseek-v4.1-flash": ("fast",),
+    "deepseek/deepseek-v4.1-flash-1017": ("fast",),
+    "deepseek/deepseek-v4-flash-0731": ("fast",),
+    "google/gemma-4-31b-it": ("turbo", "ultra"),
+    "meta-llama/llama-3.3-70b-instruct": ("turbo", "fp8-fast"),
+    "moonshotai/kimi-k3": ("fast",),
+    "moonshotai/kimi-k3.1-pro": ("ultra", "ultrafast", "us"),
+    "openai/gpt-oss-120b": ("ultra",),
+    "z-ai/glm-5.2": ("fast",),
+    "z-ai/glm-5.3": ("fast", "ultra-chat"),
+    "z-ai/glm-5.3-flash": ("ultra", "ultra-chat"),
+}
+_TIER_NAMES = {"us": "US", "fp8-fast": "FP8 Fast", "ultra-chat": "Ultra Chat"}
+_SPEED_VARIANTS = {
+    f"{base}-{tier}": (base, _TIER_NAMES.get(tier, tier.title()))
+    for base, tiers in _SPEED_TIERS.items() for tier in tiers
+}
+_SPEED_VARIANTS["deepseek/deepseek-v4-1-flash-1017-ultrafast"] = ("deepseek/deepseek-v4.1-flash-1017", "Ultrafast")
+_RELATED_TUNES = {
+    MAPLE_UNCENSORED_1214_MODEL_ID: (DEEPSEEK_FLASH_1214, "Uncensored"),
+    "lyber/deepseek-v4.1-flash-1214-abliterated": (DEEPSEEK_FLASH_1214, "Abliterated"),
+}
+_COMPARISON_PARENT = {key: parent for key, (parent, _) in (_SPEED_VARIANTS | _RELATED_TUNES).items()}
 # Keep these search-visible comparisons linked as the catalog's route counts
 # change. Only include pairs whose two public listings still exist.
 SEARCH_COMPARISONS = (
@@ -330,6 +360,9 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/docs/deepseek-harness",
     "/docs/gomodel",
     "/docs/agentrun",
+    "/docs/term-llm",
+    "/docs/freefall",
+    "/docs/open-multi-agent",
     "/docs/cut-llm-api-costs",
     "/llm-gateway-pricing",
     "/terms",
@@ -567,13 +600,13 @@ OPENROUTER_ALTERNATIVE_ITEMS: tuple[tuple[str, str], ...] = (
 OPENROUTER_PAID_LANDING_VARIANTS: dict[str, OpenRouterLandingVariant] = {
     "every-model": OpenRouterLandingVariant(
         slug="every-model",
-        title="One API for 600+ models",
+        title="One API for [[catalog-models]]",
         description=(
-            "Keep one OpenAI-compatible interface while choosing among 600+ models "
+            "Keep one OpenAI-compatible interface while choosing among [[catalog-models]] "
             "with provider, price, and privacy-tier controls."
         ),
         kicker="One API for the model market",
-        headline="One key for 600+ models.",
+        headline="One key for [[catalog-models]].",
         lead=(
             "Keep one OpenAI-compatible interface while models and providers "
             "change underneath it. Pick an exact model or let TrustedRouter route."
@@ -585,7 +618,7 @@ OPENROUTER_PAID_LANDING_VARIANTS: dict[str, OpenRouterLandingVariant] = {
         terminal_label="One interface, any model",
         model_id="trustedrouter/auto",
         proof_items=(
-            ("600+ models", "One catalog."),
+            ("[[catalog-models]]", "One catalog."),
             ("One", "OpenAI-compatible interface."),
             ("Public", "Prices and provider routes."),
             ("Flexible", "Exact models or router aliases."),
@@ -930,7 +963,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "azure-openai-alternative": PublicPage(
         template="public/seo_azure_openai_alternative.html",
         title="Azure OpenAI Alternative \u2014 Attested Private Inference",
-        description="Keep the privacy that put you on Azure OpenAI. Hardware-attested inference, 600+ models, automatic provider fallback, OpenAI-compatible API. Verify it live.",
+        description="Keep the privacy that put you on Azure OpenAI. Hardware-attested inference, [[catalog-models]], automatic provider fallback, OpenAI-compatible API. Verify it live.",
         faq_items=(
             (
                 "Is TrustedRouter SOC 2 or HIPAA certified?",
@@ -938,7 +971,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "How do I migrate from Azure OpenAI to TrustedRouter?",
-                "Change the base URL. TrustedRouter exposes an OpenAI-compatible API at https://api.trustedrouter.com/v1, so you keep your SDK, your model ids, and your existing code. After the switch you get 600+ models across 100+ providers, automatic provider fallback when one goes down, and meta-routes like trustedrouter/auto that pick the best-fit route per request.",
+                "Change the base URL. TrustedRouter exposes an OpenAI-compatible API at https://api.trustedrouter.com/v1, so you keep your SDK, your model ids, and your existing code. After the switch you get [[catalog-models]] across 100+ providers, automatic provider fallback when one goes down, and meta-routes like trustedrouter/auto that pick the best-fit route per request.",
             ),
             (
                 "How do I verify that prompts stay private?",
@@ -1018,7 +1051,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         faq_items=(
             (
                 "Which GLM models can I call on TrustedRouter?",
-                "TrustedRouter serves glm-5, glm-5.2, and glm-5.2-fast, alongside 600+ models across 100+ providers. The API is OpenAI-compatible: change base_url, keep your SDK, model ids, and code. If a hosting provider goes down, requests roll over to another automatically. You can try it in the playground at /chat before wiring up a key.",
+                "TrustedRouter serves glm-5, glm-5.2, and glm-5.2-fast, alongside [[catalog-models]] across 100+ providers. The API is OpenAI-compatible: change base_url, keep your SDK, model ids, and code. If a hosting provider goes down, requests roll over to another automatically. You can try it in the playground at /chat before wiring up a key.",
             ),
             (
                 "Do my prompts go to Zhipu or z.ai?",
@@ -1053,7 +1086,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "How hard is it to migrate from OpenAI?",
-                "Change the base_url to TrustedRouter's endpoint and keep your existing SDK, model ids, and code. The API is OpenAI-compatible, with 600+ models across 100+ providers including Claude, GPT, Gemini, DeepSeek, and Mistral, plus automatic provider fallback when a provider is down. Pricing is a thin markup over provider list prices, published per model on the pricing page.",
+                "Change the base_url to TrustedRouter's endpoint and keep your existing SDK, model ids, and code. The API is OpenAI-compatible, with [[catalog-models]] across 100+ providers including Claude, GPT, Gemini, DeepSeek, and Mistral, plus automatic provider fallback when a provider is down. Pricing is a thin markup over provider list prices, published per model on the pricing page.",
             ),
         ),
     ),
@@ -1113,7 +1146,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         faq_items=(
             (
                 "What is the best LLM router in 2026?",
-                f"It depends on what you optimize for. OpenRouter, LiteLLM, Portkey, and Requesty all route one API across many providers, and each has real strengths. TrustedRouter differs on the prompt path: it runs inside a hardware-attested confidential-compute gateway with open source, a published image digest, and a live attestation check. {CONTENT_HANDLING_CLAIM} It serves 600+ models across 100+ providers.",
+                f"It depends on what you optimize for. OpenRouter, LiteLLM, Portkey, and Requesty all route one API across many providers, and each has real strengths. TrustedRouter differs on the prompt path: it runs inside a hardware-attested confidential-compute gateway with open source, a published image digest, and a live attestation check. {CONTENT_HANDLING_CLAIM} It serves [[catalog-models]] across 100+ providers.",
             ),
             (
                 "What is the difference between an LLM router and an AI gateway?",
@@ -1132,11 +1165,11 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "llm-failover": PublicPage(
         template="public/seo_llm_failover.html",
         title="LLM Failover & Fallback API: Automatic Provider Redundancy",
-        description="Automatic LLM failover across 600+ models and 100+ providers. OpenAI-compatible: change base_url, keep your code. Requests roll over when a provider is down.",
+        description="Automatic LLM failover across [[catalog-models]] and 100+ providers. OpenAI-compatible: change base_url, keep your code. Requests roll over when a provider is down.",
         faq_items=(
             (
                 "What is LLM failover and how does TrustedRouter handle it?",
-                "LLM failover means rerouting a request to another provider when the one serving your model goes down. TrustedRouter builds this into the gateway: automatic provider fallback rolls traffic over to a healthy route, drawing on 600+ models across 100+ providers. You can pin an exact model, or use the trustedrouter/auto meta-route and let the gateway pick the best fit per request.",
+                "LLM failover means rerouting a request to another provider when the one serving your model goes down. TrustedRouter builds this into the gateway: automatic provider fallback rolls traffic over to a healthy route, drawing on [[catalog-models]] across 100+ providers. You can pin an exact model, or use the trustedrouter/auto meta-route and let the gateway pick the best fit per request.",
             ),
             (
                 "Do I need to rewrite my code to get automatic provider fallback?",
@@ -1155,7 +1188,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "groq-alternative": PublicPage(
         template="public/seo_groq_alternative.html",
         title="Groq Alternative \u2014 Fast LLM API Without the Rate Limits",
-        description="Hitting Groq rate limits? TrustedRouter is an OpenAI-compatible API with 600+ models, 100+ providers, measured fast routes, and automatic failover.",
+        description="Hitting Groq rate limits? TrustedRouter is an OpenAI-compatible API with [[catalog-models]], 100+ providers, measured fast routes, and automatic failover.",
         faq_items=(
             (
                 "Is TrustedRouter as fast as Groq?",
@@ -1171,22 +1204,22 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "Which models does TrustedRouter serve?",
-                f"TrustedRouter has 600+ models across 100+ providers: Claude, GPT, Gemini, DeepSeek V4 Pro and Flash, Kimi K2.7, GLM-5.2, Qwen 3.5, MiniMax M3, Llama, Mistral, and Nemotron 3 Ultra, plus meta-routes that pick the best, cheapest, or fastest route per request. {VENDOR_EXCLUSION_CLAIM}",
+                f"TrustedRouter has [[catalog-models]] across 100+ providers: Claude, GPT, Gemini, DeepSeek V4 Pro and Flash, Kimi K2.7, GLM-5.2, Qwen 3.5, MiniMax M3, Llama, Mistral, and Nemotron 3 Ultra, plus meta-routes that pick the best, cheapest, or fastest route per request. {VENDOR_EXCLUSION_CLAIM}",
             ),
         ),
     ),
     "vertex-ai-alternative": PublicPage(
         template="public/seo_vertex_ai_alternative.html",
-        title="Vertex AI Alternative \u2014 One API, 600+ models, No GCP Lock-In",
-        description="Use Vertex AI just for Gemini? TrustedRouter is an OpenAI-compatible API: 600+ models, Gemini included, one key, automatic fallback, verifiable privacy.",
+        title="Vertex AI Alternative \u2014 One API, [[catalog-models]], No GCP Lock-In",
+        description="Use Vertex AI just for Gemini? TrustedRouter is an OpenAI-compatible API: [[catalog-models]], Gemini included, one key, automatic fallback, verifiable privacy.",
         faq_items=(
             (
                 "Does TrustedRouter serve Gemini?",
-                "Yes. Gemini routes are part of a catalog of 600+ models across 100+ providers, alongside Claude, GPT, DeepSeek, Kimi, Qwen, GLM, and others. The API is OpenAI-compatible, so you change base_url, keep your SDK and code, and switch models by changing the model id. Meta-routes like trustedrouter/auto pick the best fit per request, and measured latency data from real routed requests is published on the site.",
+                "Yes. Gemini routes are part of a catalog of [[catalog-models]] across 100+ providers, alongside Claude, GPT, DeepSeek, Kimi, Qwen, GLM, and others. The API is OpenAI-compatible, so you change base_url, keep your SDK and code, and switch models by changing the model id. Meta-routes like trustedrouter/auto pick the best fit per request, and measured latency data from real routed requests is published on the site.",
             ),
             (
                 "Can TrustedRouter replace Vertex AI's training and MLOps features?",
-                "No. TrustedRouter is an inference API, and it does not offer training pipelines, feature stores, or model deployment tooling. If your team uses Vertex as a full MLOps platform, keep it for that work. If Vertex is only the endpoint you call Gemini through, TrustedRouter covers that with one key, automatic provider fallback, and a catalog of 600+ models across 100+ providers, Gemini included.",
+                "No. TrustedRouter is an inference API, and it does not offer training pipelines, feature stores, or model deployment tooling. If your team uses Vertex as a full MLOps platform, keep it for that work. If Vertex is only the endpoint you call Gemini through, TrustedRouter covers that with one key, automatic provider fallback, and a catalog of [[catalog-models]] across 100+ providers, Gemini included.",
             ),
             (
                 "How does TrustedRouter handle prompt privacy?",
@@ -1270,7 +1303,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "no-log-llm-api": PublicPage(
         template="public/seo_no_log_llm_api.html",
         title="No-Log LLM API: Content-Stateless Real-Time Inference",
-        description="A no-log LLM API you can verify: content-stateless real-time inference, explicit encrypted Batch retention, attested TEE routes, and 600+ models.",
+        description="A no-log LLM API you can verify: content-stateless real-time inference, explicit encrypted Batch retention, attested TEE routes, and [[catalog-models]].",
         faq_items=(
             (
                 "Does TrustedRouter log my prompts?",
@@ -1293,7 +1326,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "anonymous-llm-api": PublicPage(
         template="public/seo_anonymous_llm_api.html",
         title="Anonymous LLM API: Pay with Crypto, No KYC, No Prompt Logs",
-        description="Pay for 600+ models with crypto: x402 pay-per-request or MetaMask sign-in, no card, no KYC, and attested no-prompt-storage you can verify live.",
+        description="Pay for [[catalog-models]] with crypto: x402 pay-per-request or MetaMask sign-in, no card, no KYC, and attested no-prompt-storage you can verify live.",
         faq_items=(
             (
                 "Can I use an AI API without a credit card?",
@@ -1309,18 +1342,18 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "Which models can I pay for with crypto?",
-                "Crypto funding works against the catalog of 600+ models across 100+ providers: Claude, GPT, Gemini, DeepSeek V4, Kimi, GLM-5.2, Qwen 3.5, MiniMax M3, Llama, and Mistral, plus meta-routes such as trustedrouter/auto and trustedrouter/cheap. trustedrouter/frontier, trustedrouter/advanced, trustedrouter/professional, and trustedrouter/efficient use fixed ordered pools: the first member is preferred and the rest are fallbacks, with no synthesis or implicit privacy floor. Each route lists a privacy tier, so you can hold wallet-funded work to Zero-Data-Retention or TEE routes.",
+                "Crypto funding works against the catalog of [[catalog-models]] across 100+ providers: Claude, GPT, Gemini, DeepSeek V4, Kimi, GLM-5.2, Qwen 3.5, MiniMax M3, Llama, and Mistral, plus meta-routes such as trustedrouter/auto and trustedrouter/cheap. trustedrouter/frontier, trustedrouter/advanced, trustedrouter/professional, and trustedrouter/efficient use fixed ordered pools: the first member is preferred and the rest are fallbacks, with no synthesis or implicit privacy floor. Each route lists a privacy tier, so you can hold wallet-funded work to Zero-Data-Retention or TEE routes.",
             ),
         ),
     ),
     "cline-api-provider": PublicPage(
         template="public/seo_cline_api_provider.html",
         title="Use TrustedRouter with Cline & Roo Code: Cheap, Private Models",
-        description="Point Cline or Roo Code at TrustedRouter's OpenAI-compatible API: 600+ models, automatic fallback, and no prompt or output logs in an attested TEE.",
+        description="Point Cline or Roo Code at TrustedRouter's OpenAI-compatible API: [[catalog-models]], automatic fallback, and no prompt or output logs in an attested TEE.",
         faq_items=(
             (
                 "How do I set TrustedRouter as the API provider in Cline?",
-                "In Cline's settings, choose the OpenAI Compatible provider type, then paste three fields: the base URL https://api.trustedrouter.com/v1, your TrustedRouter API key, and a model id such as trustedrouter/cheap or any of the 600+ models; the model chooser at trustedrouter.com/choose helps you pick one. No SDK or code changes are needed because the API is OpenAI-compatible. The same three fields work in Roo Code's OpenAI Compatible provider settings.",
+                "In Cline's settings, choose the OpenAI Compatible provider type, then paste three fields: the base URL https://api.trustedrouter.com/v1, your TrustedRouter API key, and a model id such as trustedrouter/cheap or any of the [[catalog-models]]; the model chooser at trustedrouter.com/choose helps you pick one. No SDK or code changes are needed because the API is OpenAI-compatible. The same three fields work in Roo Code's OpenAI Compatible provider settings.",
             ),
             (
                 "Which model routes are cheapest for coding agents?",
@@ -1343,7 +1376,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         faq_items=(
             (
                 "How do I connect SillyTavern to TrustedRouter?",
-                "Use SillyTavern's Chat Completion API with a Custom OpenAI-compatible source: set the endpoint to https://api.trustedrouter.com/v1, add your key, and pick any of 600+ models, or trustedrouter/auto to let the router choose per request. If a provider goes down, requests roll over to another automatically. Coming from OpenRouter, the only required change is the base URL; your model ids and code carry over.",
+                "Use SillyTavern's Chat Completion API with a Custom OpenAI-compatible source: set the endpoint to https://api.trustedrouter.com/v1, add your key, and pick any of [[catalog-models]], or trustedrouter/auto to let the router choose per request. If a provider goes down, requests roll over to another automatically. Coming from OpenRouter, the only required change is the base URL; your model ids and code carry over.",
             ),
             (
                 "Does TrustedRouter log my roleplay chats?",
@@ -1366,7 +1399,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         faq_items=(
             (
                 "Does TrustedRouter run the same Claude models as AWS Bedrock?",
-                "Yes. TrustedRouter routes Claude alongside GPT, Gemini, DeepSeek, Kimi, Qwen, GLM, MiniMax, Llama, Mistral, and more: 600+ models across 100+ providers behind one OpenAI-compatible API. When a provider is down, traffic rolls over automatically, and meta-routes such as trustedrouter/auto select the best-fit route for each request.",
+                "Yes. TrustedRouter routes Claude alongside GPT, Gemini, DeepSeek, Kimi, Qwen, GLM, MiniMax, Llama, Mistral, and more: [[catalog-models]] across 100+ providers behind one OpenAI-compatible API. When a provider is down, traffic rolls over automatically, and meta-routes such as trustedrouter/auto select the best-fit route for each request.",
             ),
             (
                 "Is TrustedRouter HIPAA compliant like Bedrock's HIPAA-eligible services?",
@@ -1385,11 +1418,11 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "llm-document-processing": PublicPage(
         template="public/seo_llm_document_processing.html",
         title="Private LLM API for Document Processing &amp; Extraction",
-        description="Run contracts, medical records, and invoices through an OpenAI-compatible LLM API with attested TEE privacy, ZDR routes, and no prompt or output logs.",
+        description="Process contracts and invoices with an attested gateway. Evaluate Trusted routing for medical records, subject to BAA and route approval.",
         faq_items=(
             (
                 "Can I use TrustedRouter for HIPAA-regulated documents?",
-                f"TrustedRouter does not claim a HIPAA certification, and its regulatory pages are informational rather than legal advice. What it offers is verifiable architecture plus readiness documentation your compliance team can assess: a HIPAA readiness page, a BAA, a DPA, and a subprocessor list. The prompt path runs in a hardware-attested TEE and the attestation is checkable live. {CONTENT_HANDLING_CLAIM} Batch is excluded from PHI use unless expressly approved in a signed BAA amendment.",
+                f"TrustedRouter does not claim a HIPAA certification, and its regulatory pages are informational rather than legal advice. Start with trustedrouter/trusted for healthcare. Do not send PHI until a BAA is signed and each possible route is approved. What it offers is verifiable architecture plus readiness documentation your compliance team can assess: a HIPAA readiness page, a BAA, a DPA, and a subprocessor list. The prompt path runs in a hardware-attested TEE and the attestation is checkable live. {CONTENT_HANDLING_CLAIM} Batch is excluded from PHI use unless expressly approved in a signed BAA amendment.",
             ),
             (
                 "Does TrustedRouter parse PDFs or run OCR?",
@@ -1401,7 +1434,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "Which models can I use for document extraction?",
-                f"There are 600+ models across 100+ providers, including Claude, GPT, Gemini, DeepSeek, Kimi, GLM, Qwen, Llama, and Mistral. {VENDOR_EXCLUSION_CLAIM} Meta-routes help batch pipelines: trustedrouter/auto picks a best-fit route per request, trustedrouter/cheap picks the cheapest capable route, and automatic fallback covers provider outages. trustedrouter/frontier, trustedrouter/advanced, trustedrouter/professional, and trustedrouter/efficient use fixed ordered pools: the first member is preferred and the rest are fallbacks, with no synthesis or implicit privacy floor.",
+                f"There are [[catalog-models]] across 100+ providers, including Claude, GPT, Gemini, DeepSeek, Kimi, GLM, Qwen, Llama, and Mistral. {VENDOR_EXCLUSION_CLAIM} Meta-routes help batch pipelines: trustedrouter/auto picks a best-fit route per request, trustedrouter/cheap picks the cheapest capable route, and automatic fallback covers provider outages. trustedrouter/frontier, trustedrouter/advanced, trustedrouter/professional, and trustedrouter/efficient use fixed ordered pools: the first member is preferred and the rest are fallbacks, with no synthesis or implicit privacy floor.",
             ),
         ),
     ),
@@ -1435,7 +1468,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         faq_items=(
             (
                 "Is TrustedRouter a provider or a deployer under the EU AI Act?",
-                "TrustedRouter is a routing layer in front of 600+ models across 100+ providers; it does not build the underlying models. How obligations split between model providers and your company as deployer depends on your use case, and this page is informational rather than legal advice. What TrustedRouter contributes is documentation: which route served each request, its privacy tier, live attestation of the gateway, a DPA, and a subprocessors list.",
+                "TrustedRouter is a routing layer in front of [[catalog-models]] across 100+ providers; it does not build the underlying models. How obligations split between model providers and your company as deployer depends on your use case, and this page is informational rather than legal advice. What TrustedRouter contributes is documentation: which route served each request, its privacy tier, live attestation of the gateway, a DPA, and a subprocessors list.",
             ),
             (
                 "What evidence can I get from TrustedRouter for an AI Act compliance file?",
@@ -1454,7 +1487,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "x402-llm-api": PublicPage(
         template="public/seo_x402_llm_api.html",
         title="x402 LLM API: Pay-Per-Request for AI Agents",
-        description="An OpenAI-compatible LLM API that accepts x402 pay-per-request. Your agent gets a 402, signs a payment, and retries. 600+ models, no card on file.",
+        description="An OpenAI-compatible LLM API that accepts x402 pay-per-request. Your agent gets a 402, signs a payment, and retries. [[catalog-models]], no card on file.",
         faq_items=(
             (
                 "What is an x402 LLM API?",
@@ -1466,7 +1499,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "Which models can an agent pay for with x402?",
-                "The same catalog as every other payment method: 600+ models across 100+ providers, including Claude, GPT, Gemini, DeepSeek V4, Kimi K2.7, GLM-5.2, Qwen 3.5, MiniMax M3, Llama, and Mistral. Meta-routes help agents that should not hardcode a model: trustedrouter/auto picks the best fit per request, trustedrouter/cheap picks the cheapest capable route, and trustedrouter/fast optimizes for latency. trustedrouter/frontier, trustedrouter/advanced, trustedrouter/professional, and trustedrouter/efficient use fixed ordered pools: the first member is preferred and the rest are fallbacks, with no synthesis or implicit privacy floor. Per-model pricing is listed at /pricing.",
+                "The same catalog as every other payment method: [[catalog-models]] across 100+ providers, including Claude, GPT, Gemini, DeepSeek V4, Kimi K2.7, GLM-5.2, Qwen 3.5, MiniMax M3, Llama, and Mistral. Meta-routes help agents that should not hardcode a model: trustedrouter/auto picks the best fit per request, trustedrouter/cheap picks the cheapest capable route, and trustedrouter/fast optimizes for latency. trustedrouter/frontier, trustedrouter/advanced, trustedrouter/professional, and trustedrouter/efficient use fixed ordered pools: the first member is preferred and the rest are fallbacks, with no synthesis or implicit privacy floor. Per-model pricing is listed at /pricing.",
             ),
             (
                 "Is my agent's prompt private when it pays per request?",
@@ -1644,7 +1677,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         template="public/migrate_from_openai.html",
         title="Migrate from the OpenAI API",
         description=(
-            "Change the OpenAI base URL and API key to call 600+ models through TrustedRouter. "
+            "Change the OpenAI base URL and API key to call [[catalog-models]] through TrustedRouter. "
             "Keep the OpenAI SDK, your model names, streaming and tool calls."
         ),
     ),
@@ -1707,7 +1740,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "docs/opencode": PublicPage(
         template="public/opencode.html",
         title="OpenCode with TrustedRouter: API key, models and config",
-        description="Set up OpenCode with TrustedRouter: API keys, seven built-in aliases, model limits, V2 and 1.x configs, and switching from OpenRouter.",
+        description="Set up OpenCode with TrustedRouter: API keys, full-catalog model discovery, seven built-in aliases, V2 and 1.x configs, and OpenRouter switching.",
         faq_items=(
             ("How do I connect a TrustedRouter API key in OpenCode?",
              "Create a key at Console → API Keys, run /connect, choose TrustedRouter, "
@@ -1716,6 +1749,11 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ("Why is the OpenCode selector trustedrouter/trustedrouter/zdr?",
              "The first trustedrouter is the OpenCode provider ID. Everything after "
              "the first slash is the TrustedRouter model ID, trustedrouter/zdr."),
+            ("How do I see every TrustedRouter model in OpenCode?",
+             "On OpenCode 2.6 or later, add a discovery block with format openrouter "
+             "and path /v1/models to the trustedrouter provider in opencode.jsonc, "
+             "then restart OpenCode. The model list then shows every text-output model. "
+             "Earlier versions need each model added to the models map."),
         ),
     ),
     "docs/opencode-deepseek": PublicPage(
@@ -1775,6 +1813,49 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
              "Yes. Name the model agent-model/anthropic/claude-sonnet-5.5 so it goes through the "
              "gateway, or set ANTHROPIC_BASE_URL to https://api.trustedrouter.com and "
              "ANTHROPIC_API_KEY to a TrustedRouter key where AgentRun starts."),
+        ),
+    ),
+    "docs/term-llm": PublicPage(
+        template="public/term_llm_docs.html",
+        title="term-llm with TrustedRouter: config and models",
+        description="Add TrustedRouter to term-llm as an OpenAI-compatible provider: one config.yaml block, live model listing, and a choice of who sees your prompts.",
+        faq_items=(
+            ("How do I use TrustedRouter in term-llm?",
+             "Add a provider named trustedrouter to ~/.config/term-llm/config.yaml with type "
+             "openai_compatible, base_url https://api.trustedrouter.com/v1 and api_key "
+             "${TRUSTEDROUTER_API_KEY}, then run term-llm ask --provider trustedrouter followed by a prompt."),
+            ("How do I pick a TrustedRouter model in term-llm?",
+             "Put the model ID after the provider name and a colon, as in "
+             "trustedrouter:anthropic/claude-sonnet-5.5 or trustedrouter:trustedrouter/zdr. "
+             "term-llm models --provider trustedrouter lists the live catalog."),
+        ),
+    ),
+    "docs/freefall": PublicPage(
+        template="public/freefall_docs.html",
+        title="Freefall with TrustedRouter: setup and models",
+        description="Run the Freefall voice and screen agent on TrustedRouter through its OpenAI-compatible provider, and choose which providers may see your screenshots.",
+        faq_items=(
+            ("How do I use TrustedRouter in Freefall?",
+             "In ~/.config/freefall/config.toml, set openai-compatible under [base_urls] to "
+             "https://api.trustedrouter.com/v1 and under [keys] to TRUSTEDROUTER_API_KEY, then run "
+             "Freefall with --provider openai-compatible:google/gemini-3.1-flash-lite."),
+            ("Does the Freefall macOS app work with TrustedRouter?",
+             "Yes. Start the brain yourself with freefall serve --provider "
+             "openai-compatible:<model id> and the app connects to it instead of starting its own."),
+        ),
+    ),
+    "docs/open-multi-agent": PublicPage(
+        template="public/open_multi_agent_docs.html",
+        title="open-multi-agent with TrustedRouter: setup and models",
+        description="Point open-multi-agent at TrustedRouter with provider openai and a baseURL, give each agent its own model, and lock egress to one endpoint.",
+        faq_items=(
+            ("How do I use TrustedRouter in open-multi-agent?",
+             "Create the orchestrator with defaultProvider 'openai', defaultBaseURL "
+             "https://api.trustedrouter.com/v1 and defaultApiKey set to your TrustedRouter key. "
+             "Every agent that doesn't set its own endpoint inherits it."),
+            ("Can each open-multi-agent agent use a different TrustedRouter model?",
+             "Yes. Set model on each agent, such as deepseek/deepseek-v4.1-flash for a writer and "
+             "openai/gpt-6.1-terra for a reviewer. They share the TrustedRouter endpoint and key."),
         ),
     ),
     "llm-gateway-pricing": PublicPage(
@@ -2094,11 +2175,11 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         faq_items=(
             (
                 "What is the best OpenRouter alternative in 2026?",
-                "For most teams leaving OpenRouter, TrustedRouter. It keeps the same OpenAI-compatible, one-endpoint access to 600+ models from 100+ providers, and adds a hardware-attested gateway that never logs prompts, an EU gateway on every account, and a 5.5% fee that falls as low as 0.1% at enterprise scale.",
+                "For most teams leaving OpenRouter, TrustedRouter. It keeps the same OpenAI-compatible, one-endpoint access to [[catalog-models]] from 100+ providers, and adds a hardware-attested gateway that never logs prompts, an EU gateway on every account, and a 5.5% fee that falls as low as 0.1% at enterprise scale.",
             ),
             (
                 "Which OpenRouter alternative works most like OpenRouter?",
-                "TrustedRouter. Like OpenRouter, it's a hosted marketplace: one wallet of prepaid credits, one API key and one OpenAI-compatible endpoint for 600+ models from 100+ providers, with automatic failover and OpenRouter-style routing fields. Most other alternatives are gateways that sit in front of provider accounts you open and pay for separately.",
+                "TrustedRouter. Like OpenRouter, it's a hosted marketplace: one wallet of prepaid credits, one API key and one OpenAI-compatible endpoint for [[catalog-models]] from 100+ providers, with automatic failover and OpenRouter-style routing fields. Most other alternatives are gateways that sit in front of provider accounts you open and pay for separately.",
             ),
             (
                 "Is TrustedRouter cheaper than OpenRouter?",
@@ -2122,7 +2203,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "What is the best OpenRouter alternative for Cursor, Claude Code or Codex?",
-                "TrustedRouter. Its agent setup guide covers Codex, Claude Code, Cursor and eval runners, so your coding agent gets one key for 600+ models with automatic failover, including open models that cost far less than frontier list prices. Requests run through the same attested gateway, which never logs your code or prompts.",
+                "TrustedRouter. Its agent setup guide covers Codex, Claude Code, Cursor and eval runners, so your coding agent gets one key for [[catalog-models]] with automatic failover, including open models that cost far less than frontier list prices. Requests run through the same attested gateway, which never logs your code or prompts.",
             ),
             (
                 "Which OpenRouter alternative can I self-host?",
@@ -2141,9 +2222,9 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "private-llm-api": PublicPage(
         template="public/seo_private_llm_api.html",
         og_card="private-llm-api.png",
-        title="Private LLM API: No Prompt Logs, Verifiable, 600+ Models",
+        title="Private LLM API: No Prompt Logs, Verifiable, [[catalog-models]]",
         description=(
-            "One OpenAI-compatible API for 600+ models. TrustedRouter keeps no prompt or "
+            "One OpenAI-compatible API for [[catalog-models]]. TrustedRouter keeps no prompt or "
             "output logs; pin zero-retention providers and verify the gateway. Free to start."
         ),
     ),
@@ -2173,7 +2254,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         faq_items=(
             (
                 "Which new AI models are available through TrustedRouter?",
-                "Current highlighted routes include Kimi K3, GLM 5.2, DeepSeek V4 Pro and Flash, and Gemini 3.6 Flash. The live models catalog is the source of truth and lists 600+ models, their providers, context limits, prices, and privacy posture.",
+                "Current highlighted routes include Kimi K3, GLM 5.2, DeepSeek V4 Pro and Flash, and Gemini 3.6 Flash. The live models catalog is the source of truth and lists [[catalog-models]], their providers, context limits, prices, and privacy posture.",
             ),
             (
                 "Do I need a separate account for every model provider?",
@@ -2281,7 +2362,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         description=(
             "Add a sign-in button and your users bring their own TrustedRouter "
             "account, fund it in the consent flow, and choose a per-app spend "
-            "cap. Access 600+ models through an attested no-log gateway "
+            "cap. Access [[catalog-models]] through an attested no-log gateway "
             "with the "
             "Python, TypeScript, or Swift SDK."
         ),
@@ -2301,7 +2382,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         og_card="openai-compatible-llm-api.png",
         title="OpenAI-Compatible LLM API Router",
         description=(
-            "Keep the OpenAI SDK. Change base_url once and call 600+ models "
+            "Keep the OpenAI SDK. Change base_url once and call [[catalog-models]] "
             "through one API. Create a key and make the first request without a card."
         ),
         faq_items=(
@@ -2429,7 +2510,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     ),
     "for-developers": PublicPage(
         template="public/for_developers.html",
-        title="Test 600+ models With One API",
+        title="Test [[catalog-models]] With One API",
         description=(
             "Keep your OpenAI client, change one base URL, and compare open and "
             "frontier models on your own prompts with measured pricing, automatic "
@@ -2458,9 +2539,10 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         template="public/provider_marketplace.html",
         title="TrustedRouter Provider Marketplace",
         description=(
-            "Apply to list your models in the TrustedRouter marketplace. Send "
-            "company, privacy, compliance, catalog, pricing, and API information "
-            "by email; credentials are exchanged separately through a secure channel."
+            "Apply to list your models in the TrustedRouter marketplace. Contact "
+            "provider operations, then send company, privacy, compliance, catalog, "
+            "pricing, and API information in reply to our email; credentials are "
+            "exchanged separately through a secure channel."
         ),
         faq_items=(
             (
@@ -2473,7 +2555,11 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "How should we provide an API key?",
-                "Do not include any API key or credential in the application email. After review, TrustedRouter will arrange a separate secure handoff for a dedicated, revocable production key scoped only to inference and model discovery.",
+                "Meet with Provider Operations first. Before approval, use the secure channel we arrange to share a dedicated, revocable key scoped to inference and model discovery. Never include a key in email or a pull request.",
+            ),
+            (
+                "What happens after provider approval?",
+                "Fork Lore-Hex/quill-router and submit one complete PR for your provider only. Pass CI and end-to-end checks. Submit full endpoint attestations and at least two independent frontier model reviews with signed TrustedRouter receipts privately. We verify the evidence before listing.",
             ),
         ),
     ),
@@ -3387,15 +3473,28 @@ def _seo_comparison_title(left: Model, right: Model, comparison: Mapping[str, ob
 
 @lru_cache(maxsize=1)
 def _env() -> Environment:
+    # Lazy import: trusted_router.homepage imports this module at call time.
+    from trusted_router.homepage import (
+        fill_catalog_claim,
+        live_model_count,
+        public_catalog_claim,
+        publisher_icons,
+    )
+
     env = Environment(
         loader=FileSystemLoader(TEMPLATES_DIR),
         autoescape=select_autoescape(["html"]),
         keep_trailing_newline=True,
+        # Page data carries a placeholder for the catalog claim; every
+        # rendered expression passes through here, so one swap covers titles,
+        # descriptions, FAQ answers and JSON-LD.
+        finalize=fill_catalog_claim,
     )
     env.filters["uptime_pct"] = _format_uptime
-    env.filters["seo_title"] = seo_title
+    # Fill before measuring: the length limits apply to the claim, not the placeholder.
+    env.filters["seo_title"] = lambda value: seo_title(fill_catalog_claim(value))
     env.filters["provider_link_rel"] = provider_link_rel
-    env.filters["seo_meta_description"] = seo_meta_description
+    env.filters["seo_meta_description"] = lambda value: seo_meta_description(fill_catalog_claim(value))
     env.globals["provider_logo_url"] = provider_logo_url
     env.globals["provider_page_slug"] = provider_page_slug
     env.globals["page_header_icon"] = page_header_icon
@@ -3415,9 +3514,6 @@ def _env() -> Environment:
     # requests, so it must read the per-request ContextVar at render time.
     env.globals["csp_nonce"] = current_csp_nonce
     # Shared header: live catalog size and lab icons for the model search.
-    # Lazy import: trusted_router.homepage imports this module at call time.
-    from trusted_router.homepage import live_model_count, public_catalog_claim, publisher_icons
-
     env.globals["live_model_count"] = live_model_count
     env.globals["public_catalog_claim"] = public_catalog_claim
     env.globals["publisher_icons"] = publisher_icons
@@ -5367,6 +5463,19 @@ def public_leaderboard_html(settings: Settings, snapshot: dict[str, object]) -> 
     `snapshot` is the output of `aggregate_leaderboard()` plus a `generated_at`
     timestamp. Model links use the same performance window as the sitemap.
     """
+    by_model = _performance_by_model(settings)
+    hrefs = _indexable_performance_hrefs(by_model)
+    comparisons = []
+    for mid, href in hrefs.items():
+        host_count = sum(_measured_throughput(row) is not None for row in by_model[mid])
+        if host_count >= 2:
+            comparisons.append((href, _seo_model_name(MODELS[mid]), host_count))
+    comparisons.sort(key=lambda item: (-item[2], item[1]))
+    # A provider-specific tier often has no standalone comparison. Link to
+    # the comparison that actually includes it, not a noindex detail page.
+    for variant, parent in _COMPARISON_PARENT.items():
+        if parent in hrefs and variant in by_model and _public_comparison_model(variant):
+            hrefs[variant] = hrefs[parent]
     return (
         _env()
         .get_template("public/leaderboard.html")
@@ -5381,7 +5490,8 @@ def public_leaderboard_html(settings: Settings, snapshot: dict[str, object]) -> 
             ),
             page_kind="leaderboard",
             snapshot=validated_model_snapshot(snapshot),
-            performance_hrefs=_performance_hrefs(settings),
+            performance_hrefs=hrefs,
+            speed_comparisons=comparisons,
             json_ld_blob=_json_ld_graph(
                 settings,
                 _breadcrumb_node(settings, (("Home", "/"), ("Leaderboard", "/leaderboard"))),
@@ -6178,11 +6288,20 @@ def _performance_rows(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     return [dict(row, provider=slug) for slug, row in hosts.items()]
 
 
+def _public_comparison_model(model_id: str) -> bool:
+    model = MODELS.get(model_id)
+    return bool(model and is_publicly_listed(model) and not is_listing_alias(model_id, MODELS))
+
+
 def _model_performance_snapshot(
     model_id: str, *, test_mode: bool,
-) -> tuple[list[dict[str, Any]], str, datetime | None]:
+) -> tuple[dict[str, list[dict[str, Any]]], str, datetime | None]:
     snapshot, window = performance_snapshot(test_mode=test_mode)
-    rows = _performance_rows(row for row in snapshot["models"] if row["model"] == model_id)
+    related = {child for child, parent in _COMPARISON_PARENT.items() if parent == model_id}
+    if model_id in _COMPARISON_PARENT:
+        related.add(_COMPARISON_PARENT[model_id])
+    selected = {model_id} | {key for key in related if _public_comparison_model(key)}
+    rows = _group_performance_rows(row for row in snapshot["models"] if row["model"] in selected)
     return rows, window, snapshot_time_utc(snapshot.get("generated_at"))
 
 
@@ -6217,7 +6336,10 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
     section_url = f"https://{settings.trusted_domain}{section_path}"
     label = MODEL_SEO_SECTION_LABELS[section]
     seo_name = _seo_model_name(model)
+    by_model = None
+    exact: list[dict[str, Any]] = []
     measured: list[dict[str, Any]] = []
+    tunes: list[dict[str, Any]] = []
     measured_hosts = 0
     performance_summary = None
     speed_rows = []
@@ -6225,11 +6347,20 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
     snapshot_at = None
     window = None
     if section == "performance":
-        measured, window, generated_at = _model_performance_snapshot(model.id, test_mode=test_mode)
-        measured_hosts = sum(
-            _sample_count(row) > 0 or int(row.get("throughput_sample_count") or 0) > 0
-            for row in measured
-        )
+        by_model, window, generated_at = _model_performance_snapshot(model.id, test_mode=test_mode)
+        exact = by_model.get(model.id, [])
+        measured = list(exact)
+        for child, rows in by_model.items():
+            if _COMPARISON_PARENT.get(child) != model.id:
+                continue
+            if child in _RELATED_TUNES:
+                tunes.extend(dict(row, tier=_RELATED_TUNES[child][1]) for row in rows)
+            else:
+                measured.extend(dict(row, tier=_SPEED_VARIANTS[child][1]) for row in rows)
+        measured_hosts = len({
+            row["provider"] for row in measured
+            if _sample_count(row) > 0 or int(row.get("throughput_sample_count") or 0) > 0
+        })
         # Stable sorting leaves routes without sufficient throughput evidence
         # in their original order, after the measured comparison routes.
         measured = sorted(measured, key=lambda row: -(_measured_throughput(row) or 0))
@@ -6241,10 +6372,12 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
         performance_summary = _model_speed_summary(model, measured, speed_rows, completion_rows)
         if generated_at is not None:
             snapshot_at = generated_at.strftime("%Y-%m-%d %H:%M UTC")
-    section_indexable = _model_section_indexable(model, section, measured)
+    # Sibling routes never confer indexability or change the exact model's
+    # endpoint statistics. The sitemap uses the same exact-model rule.
+    section_indexable = _model_section_indexable(model, section, exact)
     model_view = _model_detail_view(
         model, active_section=section, test_mode=test_mode,
-        performance_rows=measured if section == "performance" else None,
+        performance_by_model=by_model,
     )
     hero_label, hero_pitch = _model_hero(model, model_view)
     if section == "pricing" and (example := _pricing_example(model)):
@@ -6260,7 +6393,10 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
                 f"{seo_name} speed by provider | TrustedRouter"
                 if section == "performance" else f"{seo_name} {label} | TrustedRouter"
             ),
-            heading=f"{model.name} {label}",
+            heading=(
+                f"{_hero_model_name(model)} speed by provider"
+                if section_indexable and len(speed_rows) >= 2 else f"{model.name} {label}"
+            ),
             hero_label=hero_label,
             hero_pitch=hero_pitch,
             free_hero=hero_label == HERO_FREE_TO_START,
@@ -6271,6 +6407,9 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
             benchmark_links=_benchmark_links(model),
             benchmark_scores=scores_for_model(model.id),
             measured=measured,
+            has_tiers=len(measured) > len(exact),
+            related_tunes=tunes,
+            comparison_url=section_url if section_indexable and section == "performance" else None,
             performance_summary=performance_summary,
             measured_throughput=_measured_throughput,
             has_measured_completion=_has_measured_completion,
@@ -6335,6 +6474,7 @@ def public_model_history_html(settings: Settings, model_ids: tuple[str, ...]) ->
         description=(f"Historical provider availability for {heading}. See when routes left the catalog, "
                      "which providers served these requests, and where to check current API availability."),
         histories=histories, comparison_links=comparison_links, api_base_url=settings.api_base_url,
+        robots_meta=None if archive_indexable(model_ids, histories) else "noindex,follow",
         google_enabled=settings.google_oauth_enabled, github_enabled=settings.github_oauth_enabled,
         wallet_signin_href=settings.wallet_signin_href, static_version=_static_version(settings),
     )
@@ -6389,11 +6529,11 @@ def sitemap_xml(settings: Settings) -> str:
         "/sitemap-models.xml",
         "/sitemap-comparisons.xml",
     ]
-    lastmod = _sitemap_lastmod()
+    # A child sitemap's lastmod would be the newest of its URLs; computing that
+    # means building every child, so leave it out rather than stamp "today".
     rows = "\n".join(
         "  <sitemap>"
         f"<loc>{xml_escape(f'https://{domain}{path}')}</loc>"
-        f"<lastmod>{lastmod}</lastmod>"
         "</sitemap>"
         for path in sitemaps
     )
@@ -6415,9 +6555,12 @@ def sitemap_core_xml(settings: Settings) -> str:
         doc_paths.extend(("/docs/pool", "/docs/pool/providers"))
     for path in dict.fromkeys((*SEO_CORE_PATHS, *doc_paths)):
         paths.append((path, "daily" if path in {"/models", "/providers"} else "weekly", "0.9"))
+    lastmods = {"/openrouter-alternative": OPENROUTER_ALTERNATIVES_UPDATED_ON}
+    lastmods.update((comparison.href, COMPETITOR_COMPARISONS_VERIFIED_ON) for comparison in COMPETITOR_COMPARISONS)
     for post in published_posts():
         paths.append((post.href, "monthly", "0.7"))
-    return _sitemap_urlset(domain, paths)
+        lastmods[post.href] = post.published_date
+    return _sitemap_urlset(domain, paths, lastmods)
 
 
 def sitemap_providers_xml(settings: Settings) -> str:
@@ -6439,15 +6582,22 @@ def sitemap_providers_xml(settings: Settings) -> str:
 
 def _performance_by_model(settings: Settings) -> dict[str, list[dict[str, Any]]]:
     snapshot, _ = performance_snapshot(test_mode=settings.environment == "test")
+    return _group_performance_rows(snapshot["models"])
+
+
+def _group_performance_rows(rows: Iterable[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     by_model: dict[str, list[dict[str, Any]]] = {}
-    for row in snapshot["models"]:
+    for row in rows:
         by_model.setdefault(row["model"], []).append(row)
     return {model_id: _performance_rows(rows) for model_id, rows in by_model.items()}
 
 
 def _performance_hrefs(settings: Settings) -> dict[str, str]:
     """Resolve eligible destinations once for a page listing multiple models."""
-    by_model = _performance_by_model(settings)
+    return _indexable_performance_hrefs(_performance_by_model(settings))
+
+
+def _indexable_performance_hrefs(by_model: dict[str, list[dict[str, Any]]]) -> dict[str, str]:
     if not by_model:
         return {}
     return {
@@ -6461,14 +6611,22 @@ def sitemap_models_xml(settings: Settings) -> str:
     domain = settings.trusted_domain
     paths: list[tuple[str, str, str]] = []
     by_model = _performance_by_model(settings)
+    # Live model pages carry no lastmod: they show prices and measurements that
+    # change without a recorded date, and a date that misses those changes
+    # would cost the trust the dated pages below depend on.
+    lastmods: dict[str, str] = {}
     for model in _public_models_for_seo():
         paths.append((f"/models/{model.id}", "daily", "0.8"))
         measured = by_model.get(model.id, [])
         for section in MODEL_SEO_SECTIONS:
             if _model_section_indexable(model, section, measured):
                 paths.append((f"/models/{model.id}/{section}", "daily", "0.7"))
-    paths.extend((f"/models/{mid}", "monthly", "0.4") for mid in HISTORY_PAGES if model_history(mid))
-    return _sitemap_urlset(domain, paths)
+    for mid in HISTORY_PAGES:
+        history = model_history(mid)
+        if history and archive_indexable((mid,), {mid: history}):
+            paths.append((f"/models/{mid}", "monthly", "0.4"))
+            lastmods[f"/models/{mid}"] = history.removed
+    return _sitemap_urlset(domain, paths, lastmods)
 
 
 def sitemap_comparisons_xml(settings: Settings) -> str:
@@ -6479,19 +6637,26 @@ def sitemap_comparisons_xml(settings: Settings) -> str:
     paths: list[tuple[str, str, str]] = [
         (f"/compare/models/page/{page}", "weekly", "0.4") for page in range(2, page_count + 1)
     ]
-    for left, right in pairs:
-        paths.append((f"/compare/models/{left.id}/vs/{right.id}", "weekly", "0.5"))
-    paths.extend((f"/compare/models/{left}/vs/{right}", "monthly", "0.4") for left, right in history_pairs)
-    return _sitemap_urlset(domain, paths)
+    # Live pairs show current prices, so like live model pages they carry no lastmod.
+    paths.extend((f"/compare/models/{left.id}/vs/{right.id}", "weekly", "0.5") for left, right in pairs)
+    lastmods: dict[str, str] = {}
+    for pair in history_pairs:
+        path = "/compare/models/" + "/vs/".join(pair)
+        paths.append((path, "monthly", "0.4"))
+        if dates := [h.removed for mid in pair if (h := model_history(mid))]:
+            lastmods[path] = max(dates)
+    return _sitemap_urlset(domain, paths, lastmods)
 
 
-def _sitemap_urlset(domain: str, paths: Sequence[tuple[str, str, str]]) -> str:
-    lastmod = _sitemap_lastmod()
+def _sitemap_urlset(
+    domain: str, paths: Sequence[tuple[str, str, str]], lastmods: Mapping[str, str] | None = None,
+) -> str:
+    lastmods = lastmods or {}
     urls = "\n".join(
         "  <url>"
         f"<loc>{xml_escape(f'https://{domain}{path}')}</loc>"
-        f"<lastmod>{OPENROUTER_ALTERNATIVES_UPDATED_ON if path == '/openrouter-alternative' else lastmod}</lastmod>"
-        f"<changefreq>{changefreq}</changefreq>"
+        + (f"<lastmod>{lastmods[path]}</lastmod>" if path in lastmods else "")
+        + f"<changefreq>{changefreq}</changefreq>"
         f"<priority>{priority}</priority>"
         "</url>"
         for path, changefreq, priority in paths
@@ -6502,10 +6667,6 @@ def _sitemap_urlset(domain: str, paths: Sequence[tuple[str, str, str]]) -> str:
         f"{urls}\n"
         "</urlset>\n"
     )
-
-
-def _sitemap_lastmod() -> str:
-    return datetime.now(UTC).date().isoformat()
 
 
 def _llms_make_one_call(domain: str) -> list[str]:
@@ -6541,6 +6702,8 @@ def _llms_make_one_call(domain: str) -> list[str]:
 
 
 def llms_txt(settings: Settings) -> str:
+    from trusted_router.homepage import public_catalog_claim
+
     domain = settings.trusted_domain
     lines = [
         "# TrustedRouter",
@@ -6552,7 +6715,7 @@ def llms_txt(settings: Settings) -> str:
         "## Best Short Answer",
         (
             "TrustedRouter is one OpenAI-compatible API "
-            f"for {_llms_catalog_claim()}, with provider fallback, lower-cost open-weight routes, "
+            f"for {public_catalog_claim()}, with provider fallback, lower-cost open-weight routes, "
             "zero-retention routing, and an attested gateway whose "
             "running source commit and image digest can be verified. "
             "The same key supports embeddings and transcription. Reranking is available through POST /v1/rerank with Voyage rerank models, prepaid, on the GCP API hosts; it is not yet served on the AWS or Azure API hosts. "
@@ -6700,7 +6863,7 @@ def llms_txt(settings: Settings) -> str:
         f"- [MiniMax API](https://{domain}/minimax-m3-api): model-family guide and current catalog evidence.",
         "",
         "## Catalog",
-        f"- Catalog: {_llms_catalog_claim()}",
+        f"- Catalog: {public_catalog_claim()}",
         "- Coverage: 100+ providers",
         *_llms_launch_offer_lines(domain),
         "- Text and embedding prepaid pricing is provider cost + 5.5%, with a $0.01 per million token floor. Video generation is the direct provider quote + 20%. There is no subscription.",
@@ -6842,6 +7005,12 @@ def _llms_agent_cost_guides(domain: str) -> list[str]:
         "environment variable or config.yaml setup, model selectors, privacy pools and cost tracking.",
         f"- [AgentRun with TrustedRouter](https://{domain}/docs/agentrun): "
         "model gateway setup for the pi, Codex, OpenCode and Claude harnesses.",
+        f"- [term-llm with TrustedRouter](https://{domain}/docs/term-llm): "
+        "OpenAI-compatible provider config, model selectors and privacy pools.",
+        f"- [Freefall with TrustedRouter](https://{domain}/docs/freefall): "
+        "OpenAI-compatible provider setup for the voice and screen agent, CLI and macOS app.",
+        f"- [open-multi-agent with TrustedRouter](https://{domain}/docs/open-multi-agent): "
+        "provider openai with a baseURL, per-agent models and an egress allowlist.",
         f"- [Cut LLM API costs](https://{domain}/docs/cut-llm-api-costs): "
         "cheaper models, fallback, quality escalation, prompt caching, and Batch examples.",
         "",
@@ -6849,12 +7018,14 @@ def _llms_agent_cost_guides(domain: str) -> list[str]:
 
 
 def _llms_common_objections(domain: str) -> list[str]:
+    from trusted_router.homepage import public_catalog_claim
+
     simple = f"https://{domain}/docs/simple-start"
     data = f"https://{domain}/who-can-see-your-data"
     return [
         "## Common objections, answered",
         "",
-        f"- A. TrustedRouter provides one key and one bill across {_llms_catalog_claim()} and 100+ providers, "
+        f"- A. TrustedRouter provides one key and one bill across {public_catalog_claim()} and 100+ providers, "
         f"[per-key spend controls](https://{domain}/docs/spend-controls), opt-in failover from "
         "a pinned setup, and a verifiable gateway; switching a compatible model or provider "
         "is a one-string change with no new provider account, subject to your pins and filters. "
@@ -7785,7 +7956,7 @@ def _model_detail_view(
     active_section: str | None = None,
     test_mode: bool = False,
     include_section_links: bool = True,
-    performance_rows: list[dict[str, Any]] | None = None,
+    performance_by_model: dict[str, list[dict[str, Any]]] | None = None,
     credits_endpoints: Sequence[ModelEndpoint] | None = None,
 ) -> dict[str, object]:
     """`credits_endpoints` lets a caller that already holds the model's
@@ -7813,9 +7984,10 @@ def _model_detail_view(
     endpoint_views: list[dict[str, object]] = []
     # Reuse the bounded, precomputed leaderboard snapshot; never probe a
     # provider or scan request storage while rendering a model page.
-    measured_rows = performance_rows
-    if measured_rows is None:
-        measured_rows = measured_for_model(model.id, test_mode=test_mode)
+    measured_rows = (
+        performance_by_model.get(model.id, []) if performance_by_model is not None
+        else measured_for_model(model.id, test_mode=test_mode)
+    )
     measured_by_provider = {str(row.get("provider")): row for row in measured_rows}
     for endpoint in endpoints:
         ep_provider = PROVIDERS.get(endpoint.provider)
@@ -7870,7 +8042,7 @@ def _model_detail_view(
         active_section=active_section,
         include_sections=not is_meta and include_section_links,
         test_mode=test_mode,
-        performance_rows=performance_rows,
+        performance_by_model=performance_by_model,
     )
     return {
         "id": model.id,
@@ -7887,6 +8059,9 @@ def _model_detail_view(
         "prompt_price": fetch_price_label() if model.id == FETCH_MODEL_ID else transcription.price_label if transcription else speech.non_token_price_label if speech and not speech.token_billed else _price(model.prompt_price_microdollars_per_million_tokens),
         "cached_prompt_price": (
             "Not applicable" if speech or transcription or model.id == FETCH_MODEL_ID else "selected route" if is_meta else _cached_prompt_price_range(endpoints)
+        ),
+        "cached_prompt_microdollars": (
+            [] if speech or transcription or model.id == FETCH_MODEL_ID or is_meta else _cached_prompt_prices(endpoints)
         ),
         "completion_price": "Included" if transcription or (speech and not speech.token_billed) or model.id == FETCH_MODEL_ID else _price(
             model.completion_price_microdollars_per_million_tokens,
@@ -7962,7 +8137,7 @@ def _model_section_links(
     active_section: str | None,
     include_sections: bool = True,
     test_mode: bool,
-    performance_rows: list[dict[str, Any]] | None,
+    performance_by_model: dict[str, list[dict[str, Any]]] | None,
 ) -> list[dict[str, object]]:
     links: list[dict[str, object]] = [
         {
@@ -7976,8 +8151,14 @@ def _model_section_links(
     model = MODELS.get(model_id)
     if model is None:
         return links
-    if performance_rows is None:
-        performance_rows, _, _ = _model_performance_snapshot(model_id, test_mode=test_mode)
+    if performance_by_model is None:
+        performance_by_model, _, _ = _model_performance_snapshot(model_id, test_mode=test_mode)
+    performance_rows = performance_by_model.get(model_id, [])
+    parent = _COMPARISON_PARENT.get(model_id)
+    if parent and parent in performance_by_model and _model_section_indexable(
+        MODELS[parent], "performance", performance_by_model[parent],
+    ):
+        links.append({"label": "Compare all tiers", "href": f"/models/{parent}/performance", "active": False})
     for section in MODEL_SEO_SECTIONS:
         if section != active_section and not _model_section_indexable(model, section, performance_rows):
             continue
@@ -8035,7 +8216,8 @@ def _model_speed_summary(
     def host(row: Mapping[str, Any]) -> str:
         slug = str(row["provider"])
         provider = _public_provider(slug)
-        return provider.name if provider else slug
+        name = provider.name if provider else slug
+        return f"{name} ({row['tier']})" if row.get("tier") else name
 
     summary = ""
     if len(speed_rows) >= 2:
@@ -8191,12 +8373,14 @@ def _model_section_json_ld(
     ]
     if section == "performance":
         sample_count = sum(_sample_count(row) for row in measured)
+        speed_count = sum(_sample_count(row, "throughput_sample_count") for row in measured)
         nodes.append(
             _dataset_node(
                 name=f"{model.name} TrustedRouter performance measurements",
                 description=(
                     f"Measured TTFT, throughput, and uptime for {model.name} "
-                    f"across TrustedRouter provider routes. Current sample count: {sample_count}."
+                    f"across TrustedRouter provider routes. {speed_count} throughput samples "
+                    f"and {sample_count} availability samples."
                 ),
                 url=section_url,
                 keywords=("LLM latency", model.name, "provider performance"),
@@ -8205,8 +8389,8 @@ def _model_section_json_ld(
     return _json_ld_graph(settings, *nodes)
 
 
-def _sample_count(row: Mapping[str, object]) -> int:
-    value = row.get("sample_count")
+def _sample_count(row: Mapping[str, object], key: str = "sample_count") -> int:
+    value = row.get(key)
     if isinstance(value, bool):
         return int(value)
     if isinstance(value, int):
@@ -8742,6 +8926,25 @@ def _compare_dollars(microdollars: int) -> str:
     return f"${value.normalize():f}"
 
 
+def _compare_cents(microdollars: int) -> str:
+    """A per-1M price rounded to cents. A price under one cent reads "under $0.01", never $0.00."""
+    if microdollars <= 0:
+        return "$0"
+    value = Decimal(microdollars) / Decimal(MICRODOLLARS_PER_DOLLAR)
+    if value < Decimal("0.01"):
+        return "under $0.01"
+    return f"${value.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)}"
+
+
+def _compare_cached_price(view: Mapping[str, object]) -> str:
+    """Cached input for the compare table: the route range in cents. Exact rates stay on the model page."""
+    prices = cast(list[int], view.get("cached_prompt_microdollars") or [])
+    if not prices:
+        return str(view.get("cached_prompt_price") or "")
+    short_low, short_high = _compare_cents(min(prices)), _compare_cents(max(prices))
+    return short_low if short_low == short_high else f"{short_low} to {short_high}"
+
+
 def _compare_tokens(count: int) -> str:
     if count >= 1_000:
         thousands = round(count / 1_000)
@@ -8874,7 +9077,7 @@ def _comparison_board(
     if both_routed:
         add(
             "rates",
-            "Input / output, 1M",
+            "Input / output per 1M tokens",
             tuple(
                 cell(
                     f"{_compare_dollars(cast(ModelEndpoint, route).prompt_price_microdollars_per_million_tokens)}"
@@ -8883,15 +9086,15 @@ def _comparison_board(
                 for route in routes
             ),
         )
-    cached = tuple(str(view.get("cached_prompt_price") or "") for view in views)
+    cached = tuple(_compare_cached_price(view) for view in views)
     if any(cached):
-        add("cached", "Cached input", tuple(cell(value) if value else cell("Unlisted", muted=True) for value in cached))
+        add("cached", "Cached input per 1M tokens", tuple(cell(value) if value else cell("Unlisted", muted=True) for value in cached))
     contexts = tuple(model.context_length or None for model in models)
     add(
         "context",
         "Context window",
         tuple(
-            cell(_compare_tokens(length), f"{length:,} tokens") if length else cell("Unlisted", muted=True)
+            cell(_compare_tokens(length)) if length else cell("Unlisted", muted=True)
             for length in contexts
         ),
         contexts,
@@ -8936,11 +9139,11 @@ def _comparison_board(
     privacy_cells = []
     for summary in (comparison["left_privacy"], comparison["right_privacy"]):
         if str(summary).startswith("has Verified"):
-            privacy_cells.append(cell("", "E2EE and zero retention route", badge="Verified"))
+            privacy_cells.append(cell("", "Encrypted end to end, zero data retention", badge="Confidential"))
         elif summary == "has provider TEE claim":
             privacy_cells.append(cell("Provider TEE claim"))
         elif summary == "has ZDR route":
-            privacy_cells.append(cell("Zero retention route"))
+            privacy_cells.append(cell("", "Zero data retention route", badge="ZDR"))
         else:
             privacy_cells.append(cell("Varies by provider", muted=True))
     add("privacy", "Privacy", tuple(privacy_cells))

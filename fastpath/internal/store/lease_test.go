@@ -184,10 +184,13 @@ func TestRenewalsRaceARevocation(t *testing.T) {
 	var mu sync.Mutex
 	var renewals []renewal
 	var wg sync.WaitGroup
+	under := make(chan struct{})
+	renewing := sync.OnceFunc(func() { close(under) })
 	for range 4 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer renewing()
 			for range 10 {
 				got, at, err := s.Renew(ctx, owner, []LeaseRef{ref})
 				if err != nil {
@@ -198,11 +201,12 @@ func TestRenewalsRaceARevocation(t *testing.T) {
 					mu.Lock()
 					renewals = append(renewals, renewal{at, got[0].Expiry})
 					mu.Unlock()
+					renewing()
 				}
 			}
 		}()
 	}
-	time.Sleep(20 * time.Millisecond)
+	<-under // At least one renewal is in before the revocation.
 	ok, revokedAt, err := s.Revoke(ctx, ref)
 	wg.Wait()
 	if err != nil || !ok {
@@ -217,7 +221,7 @@ func TestRenewalsRaceARevocation(t *testing.T) {
 			last = r.expiry
 		}
 	}
-	if len(renewals) > 0 && !readLease(t, s, ref).Expiry.Equal(last) {
+	if !readLease(t, s, ref).Expiry.Equal(last) {
 		t.Fatalf("the expiry is %v, the last renewal's %v", readLease(t, s, ref).Expiry, last)
 	}
 	if renewOne(t, s, owner, ref).Renewed {

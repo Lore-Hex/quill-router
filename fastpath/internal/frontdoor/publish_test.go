@@ -7,7 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
 // production is newPeers with the waits the nodes run (service.Defaults):
@@ -36,23 +38,26 @@ func production(t *testing.T) *peersFixture {
 // each settle whose publish took that long was answered Failed, though the
 // publish succeeded and the owner answered terminals in milliseconds).
 func TestASettleWhosePublishIsSlowIsStillDecided(t *testing.T) {
-	ctx := context.Background()
-	won := TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
-	for _, slow := range []time.Duration{300 * time.Millisecond, 450 * time.Millisecond, 600 * time.Millisecond} {
-		f := production(t)
-		f.owners.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
-		f.records.slow = slow
-		began := time.Now()
-		if got := f.door.Settle(ctx, settle(sealedAt(t, "node-b", "lease-1", "gwa-1"))); got != won {
-			t.Fatalf("a settle whose publish took %v: %+v", slow, got)
+	bubble.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		won := TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
+		for _, slow := range []time.Duration{300 * time.Millisecond, 450 * time.Millisecond, 600 * time.Millisecond} {
+			f := production(t)
+			f.owners.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
+			f.records.slow, f.records.acks = slow, true
+			began := time.Now()
+			if got := f.door.Settle(ctx, settle(sealedAt(t, "node-b", "lease-1", "gwa-1"))); got != won {
+				t.Fatalf("a settle whose publish took %v: %+v", slow, got)
+			}
+			withinBudget(t, "a settle whose publish is slow", began, f)
+			// The full record was acknowledged before the owner had the settle
+			// (§4.9).
+			if got := f.ev.all(); !slices.Equal(got, []string{"publish gwa-1 record", "acknowledged gwa-1 record",
+				"owner node-b settle"}) {
+				t.Fatalf("a settle whose publish took %v: %q", slow, got)
+			}
 		}
-		withinBudget(t, "a settle whose publish is slow", began, f)
-		// The full record was acknowledged before the owner had the settle
-		// (§4.9).
-		if got := f.ev.all(); !slices.Equal(got, []string{"publish gwa-1 record", "owner node-b settle"}) {
-			t.Fatalf("a settle whose publish took %v: %q", slow, got)
-		}
-	}
+	})
 }
 
 // unreachedOf is the withdrawal's evidence: the owners whose calls failed
@@ -83,57 +88,59 @@ func (f *peersFixture) peered() bool {
 // wait is evidence as before: the owner failed here, and a peer that then
 // reaches it is evidence against this front door.
 func TestAnOwnerCallASlowPublishCutsIsNoEvidence(t *testing.T) {
-	ctx := context.Background()
-	sealed := sealedAt(t, "node-b", "lease-1", "gwa-1")
-	for _, refused := range []bool{false, true} {
-		f := production(t)
-		if refused {
-			f.owners.unreachable["node-b"] = true
-		} else {
-			f.owners.holding["node-b"] = true
+	bubble.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		sealed := sealedAt(t, "node-b", "lease-1", "gwa-1")
+		for _, refused := range []bool{false, true} {
+			f := production(t)
+			if refused {
+				f.owners.unreachable["node-b"] = true
+			} else {
+				f.owners.holding["node-b"] = true
+			}
+			// A peer would reach the owner at once, were it asked.
+			f.peers.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
+			// 600 ms of the hops' 1050 leaves the owner 450 ms of its 500.
+			f.records.slow = 600 * time.Millisecond
+			began := time.Now()
+			if got := f.door.Settle(ctx, settle(sealed)); got.Status != Recorded || len(f.store.appended) != 1 ||
+				f.store.appended[0].Cause != "budget" {
+				t.Fatalf("a settle whose owner call the publish cut (refused %v): %+v, %+v", refused, got,
+					f.store.appended)
+			}
+			withinBudget(t, "a settle whose owner call the publish cut", began, f)
+			if here, failing := f.evidence(); len(here) != 0 || failing != 0 {
+				t.Fatalf("an owner call the publish cut (refused %v) kept as evidence: here %v, %d leases failing",
+					refused, here, failing)
+			}
+			if f.peered() {
+				t.Fatalf("an owner call the publish cut (refused %v) sent to a peer: %q", refused, f.ev.all())
+			}
+			if tally := f.door.TakeTally(); tally.Short != 1 || tally.Published != 1 || tally.PublishedLate != 1 {
+				t.Fatalf("the tally (refused %v): %+v", refused, tally)
+			}
 		}
-		// A peer would reach the owner at once, were it asked.
-		f.peers.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
-		// 600 ms of the hops' 1050 leaves the owner 450 ms of its 500.
-		f.records.slow = 600 * time.Millisecond
-		began := time.Now()
-		if got := f.door.Settle(ctx, settle(sealed)); got.Status != Recorded || len(f.store.appended) != 1 ||
-			f.store.appended[0].Cause != "budget" {
-			t.Fatalf("a settle whose owner call the publish cut (refused %v): %+v, %+v", refused, got,
-				f.store.appended)
-		}
-		withinBudget(t, "a settle whose owner call the publish cut", began, f)
-		if here, failing := f.evidence(); len(here) != 0 || failing != 0 {
-			t.Fatalf("an owner call the publish cut (refused %v) kept as evidence: here %v, %d leases failing",
-				refused, here, failing)
-		}
-		if f.peered() {
-			t.Fatalf("an owner call the publish cut (refused %v) sent to a peer: %q", refused, f.ev.all())
-		}
-		if tally := f.door.TakeTally(); tally.Short != 1 || tally.Published != 1 || tally.PublishedLate != 1 {
-			t.Fatalf("the tally (refused %v): %+v", refused, tally)
-		}
-	}
 
-	// 300 ms of the hops' 1050 leaves the owner its full 500 ms: its
-	// failure is evidence, and the peer that reaches it, with a little less
-	// than its own 250 ms left, is evidence against this front door.
-	f := production(t)
-	f.owners.holding["node-b"] = true
-	f.peers.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
-	f.records.slow = 300 * time.Millisecond
-	began := time.Now()
-	if got := f.door.Settle(ctx, settle(sealed)); got != (TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
-		t.Fatalf("a settle whose owner had its full wait, through a peer: %+v", got)
-	}
-	withinBudget(t, "a settle through a peer after a slow publish", began, f)
-	if here, _ := f.evidence(); !slices.Equal(here, []string{"node-b"}) ||
-		!slices.Equal(f.unreachedOf(), []string{"node-b"}) {
-		t.Fatalf("an owner call with its full wait: here %v, unreached %v", here, f.unreachedOf())
-	}
-	if tally := f.door.TakeTally(); tally.Short != 0 {
-		t.Fatalf("the tally: %+v", tally)
-	}
+		// 310 ms of the hops' 1050 leaves the owner its full 500 ms: its
+		// failure is evidence, and the peer that reaches it, with 240 ms left
+		// of its own 250, is evidence against this front door.
+		f := production(t)
+		f.owners.holding["node-b"] = true
+		f.peers.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
+		f.records.slow = 310 * time.Millisecond
+		began := time.Now()
+		if got := f.door.Settle(ctx, settle(sealed)); got != (TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
+			t.Fatalf("a settle whose owner had its full wait, through a peer: %+v", got)
+		}
+		withinBudget(t, "a settle through a peer after a slow publish", began, f)
+		if here, _ := f.evidence(); !slices.Equal(here, []string{"node-b"}) ||
+			!slices.Equal(f.unreachedOf(), []string{"node-b"}) {
+			t.Fatalf("an owner call with its full wait: here %v, unreached %v", here, f.unreachedOf())
+		}
+		if tally := f.door.TakeTally(); tally.Short != 0 {
+			t.Fatalf("the tally: %+v", tally)
+		}
+	})
 }
 
 // TestNewTakesAPublishsLongestWaitOnlyWhereItFits: New takes a publish's
@@ -182,78 +189,99 @@ func TestNewTakesAPublishsLongestWaitOnlyWhereItFits(t *testing.T) {
 // TestATerminalAnsweredFailedSaysWhy: each terminal the front door answers
 // Failed is counted by why, so the node's line names the cause: a publish
 // not acknowledged within its longest wait, a publish that failed, the
-// gateway's request ending first, the owner's own Failed, an append that
-// failed, and a refused append's disposition read that failed; and taking
-// the tally starts the next.
+// gateway's request ending first, the owner's own Failed or an answer of its
+// that no reap can be, an append that failed, and a refused append's
+// disposition that was not read or no reap can be; and taking the tally
+// starts the next.
 func TestATerminalAnsweredFailedSaysWhy(t *testing.T) {
-	ctx := context.Background()
-	sealed := sealedAt(t, "node-b", "lease-1", "gwa-1")
-	f := production(t)
-	failed := func(what string, do func() TerminalAnswer) {
-		t.Helper()
-		if got := do(); got.Status != Failed {
-			t.Fatalf("%s: %+v", what, got)
+	bubble.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		sealed := sealedAt(t, "node-b", "lease-1", "gwa-1")
+		f := production(t)
+		failed := func(what string, do func() TerminalAnswer) {
+			t.Helper()
+			if got := do(); got.Status != Failed {
+				t.Fatalf("%s: %+v", what, got)
+			}
 		}
-	}
 
-	f.records.holding = true
-	began := time.Now()
-	failed("a publish that holds", func() TerminalAnswer { return f.door.Settle(ctx, settle(sealed)) })
-	if took := time.Since(began); took < 700*time.Millisecond {
-		t.Fatalf("a publish that holds answered after %v, before its longest wait", took)
-	}
-	withinBudget(t, "a publish that holds", began, f)
-	f.records.holding = false
+		f.records.holding = true
+		began := time.Now()
+		failed("a publish that holds", func() TerminalAnswer { return f.door.Settle(ctx, settle(sealed)) })
+		if took := time.Since(began); took != 700*time.Millisecond {
+			t.Fatalf("a publish that holds answered after %v, want 700ms", took)
+		}
+		withinBudget(t, "a publish that holds", began, f)
+		f.records.holding = false
 
-	f.records.fail = true
-	failed("a publish that fails", func() TerminalAnswer { return f.door.Settle(ctx, settle(sealed)) })
-	f.records.fail = false
+		f.records.fail = true
+		failed("a publish that fails", func() TerminalAnswer { return f.door.Settle(ctx, settle(sealed)) })
+		f.records.fail = false
 
-	f.records.holding = true
-	failed("a request that ends during its publish", func() TerminalAnswer {
-		ctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
-		defer cancel()
-		return f.door.Settle(ctx, settle(sealed))
+		f.records.holding = true
+		failed("a request that ends during its publish", func() TerminalAnswer {
+			ctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+			defer cancel()
+			return f.door.Settle(ctx, settle(sealed))
+		})
+		f.records.holding = false
+		failed("a request that ended before its owner", func() TerminalAnswer {
+			ctx, cancel := context.WithCancel(ctx)
+			cancel()
+			return f.door.Refund(ctx, RefundOf{Envelope: sealed, Money: []byte("{}")})
+		})
+
+		// Each publish from here on takes time, within its share.
+		f.records.slow = 100 * time.Millisecond
+		f.owners.terminal = OwnerTerminalAnswer{Status: Failed}
+		failed("an owner's Failed", func() TerminalAnswer { return f.door.Settle(ctx, settle(sealed)) })
+		failed("an owner's Failed to a refund", func() TerminalAnswer {
+			return f.door.Refund(ctx, RefundOf{Envelope: sealed, Money: []byte("{}")})
+		})
+		f.door.cfg.AnswerReapSnapshot = true
+		f.owners.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Reap, Charge: 31, SnapshotSeq: int64Ptr(2),
+			Snapshot: sampleSnapshot(30)}
+		failed("a reap charged another amount than its snapshot", func() TerminalAnswer {
+			return f.door.Settle(ctx, settle(sealed))
+		})
+
+		f.owners.unreachable["node-b"], f.peers.unreachable["node-b"] = true, true
+		f.store.failAppend = true
+		failed("an append that fails", func() TerminalAnswer { return f.door.Settle(ctx, settle(sealed)) })
+		f.store.failAppend, f.store.refuse, f.store.failDisp = false, true, true
+		failed("a refused append's disposition read that fails", func() TerminalAnswer {
+			return f.door.Settle(ctx, settle(sealed))
+		})
+		f.store.failDisp = false
+		f.records.slow = 60 * time.Millisecond // The longest is told, not the last.
+		f.store.disposition = store.Disposition{Outcome: outcomeReapedSnapshot, Snapshot: sampleSnapshot(31)}
+		failed("a disposition with a snapshot and no sequence", func() TerminalAnswer {
+			return f.door.Settle(ctx, settle(sealed))
+		})
+
+		got := f.door.TakeTally()
+		want := Failures{PublishTimeout: 1, PublishError: 1, Gone: 2, Owner: 3, Append: 1, Disposition: 2}
+		if got.Failed != want || got.Published != 5 || got.PublishedLate != 0 || got.Short != 0 ||
+			got.PublishMax != 100*time.Millisecond {
+			t.Fatalf("the tally: %+v, want %+v failed and 5 published in 100 ms at most", got, want)
+		}
+		if got := f.door.TakeTally(); got != (Tally{}) {
+			t.Fatalf("the next tally: %+v", got)
+		}
+
+		// A publish past its share is counted, with its wait.
+		f = production(t)
+		f.owners.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
+		f.records.slow = 300 * time.Millisecond
+		if got := f.door.Settle(ctx, settle(sealed)); got.Status != Won {
+			t.Fatalf("a settle whose publish took 300 ms: %+v", got)
+		}
+		if got := f.door.TakeTally(); got.Published != 1 || got.PublishedLate != 1 ||
+			got.PublishMax != 300*time.Millisecond || got.Failed != (Failures{}) {
+			t.Fatalf("the tally after a slow publish: %+v", got)
+		}
+		if got := f.door.TakeTally(); got != (Tally{}) {
+			t.Fatalf("the tally after that one: %+v", got)
+		}
 	})
-	f.records.holding = false
-	failed("a request that ended before its owner", func() TerminalAnswer {
-		ctx, cancel := context.WithCancel(ctx)
-		cancel()
-		return f.door.Refund(ctx, RefundOf{Envelope: sealed, Money: []byte("{}")})
-	})
-
-	f.owners.terminal = OwnerTerminalAnswer{Status: Failed}
-	failed("an owner's Failed", func() TerminalAnswer { return f.door.Settle(ctx, settle(sealed)) })
-	failed("an owner's Failed to a refund", func() TerminalAnswer {
-		return f.door.Refund(ctx, RefundOf{Envelope: sealed, Money: []byte("{}")})
-	})
-
-	f.owners.unreachable["node-b"], f.peers.unreachable["node-b"] = true, true
-	f.store.failAppend = true
-	failed("an append that fails", func() TerminalAnswer { return f.door.Settle(ctx, settle(sealed)) })
-	f.store.failAppend, f.store.refuse, f.store.failDisp = false, true, true
-	failed("a refused append's disposition read that fails", func() TerminalAnswer {
-		return f.door.Settle(ctx, settle(sealed))
-	})
-
-	got := f.door.TakeTally()
-	want := Failures{PublishTimeout: 1, PublishError: 1, Gone: 2, Owner: 2, Append: 1, Disposition: 1}
-	if got.Failed != want || got.Published != 3 || got.PublishedLate != 0 || got.Short != 0 {
-		t.Fatalf("the tally: %+v, want %+v failed and 3 published", got, want)
-	}
-	if got := f.door.TakeTally(); got != (Tally{}) {
-		t.Fatalf("the next tally: %+v", got)
-	}
-
-	// A publish past its share is counted, with its wait.
-	f = production(t)
-	f.owners.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
-	f.records.slow = 300 * time.Millisecond
-	if got := f.door.Settle(ctx, settle(sealed)); got.Status != Won {
-		t.Fatalf("a settle whose publish took 300 ms: %+v", got)
-	}
-	if got := f.door.TakeTally(); got.Published != 1 || got.PublishedLate != 1 ||
-		got.PublishMax < 300*time.Millisecond || got.Failed != (Failures{}) {
-		t.Fatalf("the tally after a slow publish: %+v", got)
-	}
 }

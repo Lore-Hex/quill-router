@@ -112,6 +112,8 @@ PROVIDER_BRANDS: dict[str, ProviderBrand] = {
     "lyceum": ProviderBrand("https://lyceum.technology/"),
     "hixtube": ProviderBrand("https://hixtube.com/"),
     "greenference": ProviderBrand("https://greenference.com/"),
+    "hetzner": ProviderBrand("https://www.hetzner.com/ai/inference-api/"),
+    "lithosai": ProviderBrand("https://www.lithosai.com/"),
     "doubleword": ProviderBrand(
         "https://doubleword.ai/",
         resources=(("Realtime API", "https://docs.doubleword.ai/inference-api/realtime-inference"),
@@ -121,6 +123,10 @@ PROVIDER_BRANDS: dict[str, ProviderBrand] = {
         "https://www.lyber.ai/",
         resources=(("API documentation", "https://www.lyber.ai/docs/"),
                    ("Terms of service", "https://www.lyber.ai/terms/")),
+    ),
+    "stealth": ProviderBrand(
+        "https://trustedrouter.com/models/stealth/red-dolphin",
+        description="Red Dolphin is an Open preview for text chat and streaming. The upstream provider is undisclosed.",
     ),
     "negbeta": ProviderBrand(
         "https://negbeta.com/",

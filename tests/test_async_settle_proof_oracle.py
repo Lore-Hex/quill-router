@@ -32,6 +32,7 @@ from tests.fakes.frozen_package import (
 )
 from tests.fakes.requested_model_extension import compare_with_requested_model
 from tests.fakes.spanner import _FakeBatch, _FakeSnapshot, _FakeTransaction
+from tests.reaper_scan_trace import normalize_reaper_scan_trace
 from tests.settle_drain_trace import normalize_legacy_drain_trace
 from tests.settle_release_lock_trace import normalize_release_lock_trace
 from tests.settle_retention_fold_trace import normalize_retention_fold_trace
@@ -44,6 +45,7 @@ from tests.test_settle_release_lock_trace import (
     credit_release_param_types,
     patch_zero_hold_credit_release_sql,
 )
+from tests.zero_reap_read_trace import normalize_zero_reap_read_trace
 from trusted_router import (
     storage_gcp_analytics_outbox,
     storage_gcp_authorize,
@@ -513,6 +515,16 @@ def _assert_frozen_main_complete_entry(env, monkeypatch, case, kind, mode, commi
     trace, changed = normalize_release_lock_trace(trace, parameter_types=store._param_types)
     assert changed['key_hint'], changed
     assert bool(changed['credit_hint'] or changed['lock']) is expects_credit_release, changed
+    # read_gateway_authorization now projects zero_reap_at and
+    # finalized_generation_id beside the existing typed columns on the same
+    # primary-key seek (tests/zero_reap_read_trace.py). Taken back first, so the
+    # zero-hold credit release below sees frozen main's statement shapes.
+    trace, zero_reap_reads = normalize_zero_reap_read_trace(trace, parameter_types=store._param_types)
+    assert zero_reap_reads > 0, zero_reap_reads
+    # The one drain's one reaper scan names its index and leaves leased rows to
+    # their own pass (tests/reaper_scan_trace.py).
+    trace, scans = normalize_reaper_scan_trace(trace)
+    assert scans == 1, scans
     if credit_hold == 0:
         assert not changed['lock'], changed
         if credit_actual > 0:

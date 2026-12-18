@@ -21,10 +21,9 @@ Define how TrustedRouter handles protected health information (PHI) and electron
 
 ## PHI Route Requirements
 
-For PHI, use one of:
+Start with `trustedrouter/trusted`. Require a signed BAA and written approval for every eligible route. A retention policy alone is insufficient. Alternatives require explicit written approval:
 
 - `trustedrouter/e2e` when provider-side confidential compute/E2EE is required and approved.
-- `trustedrouter/zdr` when zero-retention provider posture is required and approved.
 - Explicit provider/model allowlist approved by customer counsel.
 
 Do not use unrestricted `trustedrouter/auto` for PHI unless the customer policy explicitly approves every possible route.

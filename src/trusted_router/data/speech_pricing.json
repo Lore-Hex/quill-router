@@ -6,7 +6,7 @@
     "fish-audio/s2.1-pro": 15000000,
     "fish-audio/s3-pro": 15000000
   },
-  "checked_on": "2026-12-15",
+  "checked_on": "2026-12-17",
   "prices": {
     "canopylabs/orpheus-3b-0.1-ft": 7000000,
     "elevenlabs/eleven-flash-v2": 40000000,
@@ -25,6 +25,7 @@
     "minimax/speech-2.8-turbo": 60000000,
     "mistralai/voxtral-mini-tts-2603": 16000000,
     "mistralai/voxtral-mini-tts-3": 13000000,
+    "resembleai/chatterbox-multilingual": 1000000,
     "resembleai/chatterbox-turbo": 1000000,
     "sesame/csm-1b": 7000000,
     "x-ai/grok-voice-tts-1.0": 15000000

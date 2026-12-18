@@ -60,6 +60,14 @@ MIN_REMOVED_MODELS_FOR_MASS_REMOVAL = 10
 # route, dimension, old value, or new value still fails closed.
 APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
     {
+        # https://www.upstage.ai/pricing/api: Solar Mini 4.5, Dec 16 UTC
+        # through Jan 6. USD/M: $0.03 input, $0.12 output, $0.003 cached.
+        ("upstage/solar-mini-4-5 [upstage:upstage:solar-mini-4-5]",
+         "prompt", Decimal("1e-8"), Decimal("3e-8")),
+        ("upstage/solar-mini-4-5 [upstage:upstage:solar-mini-4-5]",
+         "completion", Decimal("4e-8"), Decimal("1.2e-7")),
+        ("upstage/solar-mini-4-5 [upstage:upstage:solar-mini-4-5] cached-input",
+         "prompt", Decimal("1e-9"), Decimal("3e-9")),
         # 2026-12-15: authenticated api.engy.ai/v1/models, USD per token.
         # Base and 1017 doubled. Cache reads are unchanged; 1214 is new.
         ("deepseek/deepseek-v4.1-flash [engy:engy:deepseek-v4.1-flash]",
@@ -658,6 +666,77 @@ APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
             Decimal("0.00000003"),
             Decimal("0.000000075"),
         ),
+        # The five groups below were verified 2026-12-17 against each provider's own
+        # prices. One held row freezes a provider's whole manifest: Relace kept
+        # listing Kimi K3 after Relace withdrew it.
+        # https://docs.relace.ai/docs/open-models/quickstart.md: 0.14 / 0.28, 0.028 cached.
+        ("deepseek/deepseek-v4-flash-0731 [relace:relace:deepseek-ai/DeepSeek-V4-Flash-0731]",
+         "prompt", Decimal("7e-8"), Decimal("1.4e-7")),
+        ("deepseek/deepseek-v4-flash-0731 [relace:relace:deepseek-ai/DeepSeek-V4-Flash-0731]",
+         "completion", Decimal("1.4e-7"), Decimal("2.8e-7")),
+        ("deepseek/deepseek-v4-flash-0731 [relace:relace:deepseek-ai/DeepSeek-V4-Flash-0731] cached-input",
+         "prompt", Decimal("1.4e-8"), Decimal("2.8e-8")),
+        # https://lyceum.technology/pricing: these six rows doubled.
+        ("deepseek/deepseek-v4-flash-0731 [lyceum:lyceum:deepseek/deepseek-v4-flash-0731]",
+         "prompt", Decimal("1.25e-7"), Decimal("2.5e-7")),
+        ("deepseek/deepseek-v4-flash-0731 [lyceum:lyceum:deepseek/deepseek-v4-flash-0731]",
+         "completion", Decimal("1.5e-7"), Decimal("3e-7")),
+        ("deepseek/deepseek-v4-flash-0731 [lyceum:lyceum:deepseek/deepseek-v4-flash-0731] cached-input",
+         "prompt", Decimal("3e-8"), Decimal("6e-8")),
+        ("deepseek/deepseek-v4.1-flash-1017 [lyceum:lyceum:deepseek/deepseek-v4.1-flash-1017]",
+         "prompt", Decimal("1.65e-7"), Decimal("3.3e-7")),
+        ("deepseek/deepseek-v4.1-flash-1017 [lyceum:lyceum:deepseek/deepseek-v4.1-flash-1017]",
+         "completion", Decimal("6.5e-7"), Decimal("1.3e-6")),
+        ("deepseek/deepseek-v4.1-flash-1017 [lyceum:lyceum:deepseek/deepseek-v4.1-flash-1017] cached-input",
+         "prompt", Decimal("1.65e-8"), Decimal("3.3e-8")),
+        ("deepseek/deepseek-v4.1-flash-1214 [lyceum:lyceum:deepseek/deepseek-v4.1-flash-1214]",
+         "prompt", Decimal("1.65e-7"), Decimal("3.3e-7")),
+        ("deepseek/deepseek-v4.1-flash-1214 [lyceum:lyceum:deepseek/deepseek-v4.1-flash-1214]",
+         "completion", Decimal("6.5e-7"), Decimal("1.3e-6")),
+        ("deepseek/deepseek-v4.1-flash-1214 [lyceum:lyceum:deepseek/deepseek-v4.1-flash-1214] cached-input",
+         "prompt", Decimal("1.65e-8"), Decimal("3.3e-8")),
+        ("moonshotai/kimi-k3.1-pro [lyceum:lyceum:moonshotai/kimi-k3.1-pro]",
+         "prompt", Decimal("1e-6"), Decimal("2e-6")),
+        ("moonshotai/kimi-k3.1-pro [lyceum:lyceum:moonshotai/kimi-k3.1-pro]",
+         "completion", Decimal("5e-6"), Decimal("1e-5")),
+        ("moonshotai/kimi-k3.1-pro [lyceum:lyceum:moonshotai/kimi-k3.1-pro] cached-input",
+         "prompt", Decimal("1e-7"), Decimal("2e-7")),
+        ("z-ai/glm-5.3 [lyceum:lyceum:z-ai/glm-5.3]",
+         "prompt", Decimal("7e-7"), Decimal("1.4e-6")),
+        ("z-ai/glm-5.3 [lyceum:lyceum:z-ai/glm-5.3]",
+         "completion", Decimal("2.2e-6"), Decimal("4.4e-6")),
+        ("z-ai/glm-5.3 [lyceum:lyceum:z-ai/glm-5.3] cached-input",
+         "prompt", Decimal("1.3e-7"), Decimal("2.6e-7")),
+        ("z-ai/glm-5.3-flash [lyceum:lyceum:z-ai/glm-5.3-flash]",
+         "prompt", Decimal("1e-7"), Decimal("2e-7")),
+        ("z-ai/glm-5.3-flash [lyceum:lyceum:z-ai/glm-5.3-flash]",
+         "completion", Decimal("2.5e-7"), Decimal("5e-7")),
+        ("z-ai/glm-5.3-flash [lyceum:lyceum:z-ai/glm-5.3-flash] cached-input",
+         "prompt", Decimal("2.5e-8"), Decimal("5e-8")),
+        # https://api.intelligence.io.solutions/api/v1/models: cache reads are now half
+        # the input rate on these rows; only gpt-oss-20b input also reached 2x.
+        ("openai/gpt-oss-20b [io-net:io-net:openai/gpt-oss-20b]",
+         "prompt", Decimal("5.5e-8"), Decimal("1.1e-7")),
+        ("openai/gpt-oss-20b [io-net:io-net:openai/gpt-oss-20b] cached-input",
+         "prompt", Decimal("2.75e-8"), Decimal("5.5e-8")),
+        ("amazon/ergo [io-net:io-net:Amazon-FMR/Ergo] cached-input",
+         "prompt", Decimal("3e-8"), Decimal("4.75e-7")),
+        ("moonshotai/kimi-k3.1-pro [io-net:io-net:moonshotai/Kimi-K3.1-Pro] cached-input",
+         "prompt", Decimal("2e-7"), Decimal("1.6762e-6")),
+        ("qwen/qwen4-35b-a3b [io-net:io-net:Qwen/Qwen4-35B-A3B] cached-input",
+         "prompt", Decimal("3e-9"), Decimal("3.3e-8")),
+        ("thinkingmachines/inkling-2-mini [io-net:io-net:thinkingmachines/inkling-2-mini] cached-input",
+         "prompt", Decimal("2e-8"), Decimal("5.85e-8")),
+        # https://telnyx.com/pricing/inference-api: 0.30 / 1.20, 0.006 cached.
+        ("deepseek/deepseek-v4.1-flash-1214 [telnyx:telnyx:deepseek-ai/DeepSeek-V4.1-Flash-1214]",
+         "completion", Decimal("2e-7"), Decimal("1.2e-6")),
+        # https://api.venice.ai/api/v1/models: 2 / 10, 0.20 cached.
+        ("obliteratus/kimi-k3.1-pro-obliterated [venice:venice:obliteratus-kimi-k3-1-pro]",
+         "prompt", Decimal("1e-6"), Decimal("2e-6")),
+        ("obliteratus/kimi-k3.1-pro-obliterated [venice:venice:obliteratus-kimi-k3-1-pro]",
+         "completion", Decimal("5e-6"), Decimal("1e-5")),
+        ("obliteratus/kimi-k3.1-pro-obliterated [venice:venice:obliteratus-kimi-k3-1-pro] cached-input",
+         "prompt", Decimal("1e-7"), Decimal("2e-7")),
         # Verified 2026-11-24 against https://www.siliconflow.com/models and
         # https://www.siliconflow.com/pricing: Kimi-K2.5 is $0.50 input /
         # $0.15 cached input / $2.50 output per M, up from 0.45 / 0.07 / 2.25.

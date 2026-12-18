@@ -20,6 +20,8 @@ import (
 
 	"google.golang.org/api/option"
 	secretmanager "google.golang.org/api/secretmanager/v1"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 )
 
 // secrets is a stand-in for Secret Manager's access call, with the versions
@@ -311,8 +313,8 @@ func TestTheNodeRefusesAnEnvironmentThatPrintsSecrets(t *testing.T) {
 // reachesItsDatabase starts the node, through main, with flags that take it
 // to its database, which is a listener the test holds (the client takes
 // SPANNER_EMULATOR_HOST for its database), with the environment's extra
-// settings, and says whether the node reached it before it exited or ten
-// seconds passed.
+// settings, and says whether the node reached it before it exited (failing if
+// a minute passes without either).
 func reachesItsDatabase(t *testing.T, env ...string) bool {
 	t.Helper()
 	keyFile := filepath.Join(t.TempDir(), "key")
@@ -324,14 +326,21 @@ func reachesItsDatabase(t *testing.T, env ...string) bool {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	reached := make(chan struct{}, 1)
+	type arrival struct {
+		from string
+		err  error
+	}
+	reached := make(chan arrival, 1) // who connected first
 	go func() {
-		if conn, err := ln.Accept(); err == nil {
-			reached <- struct{}{}
-			_ = conn.Close()
+		conn, err := ln.Accept()
+		if err != nil {
+			reached <- arrival{err: err}
+			return
 		}
+		reached <- arrival{from: conn.RemoteAddr().String()}
+		_ = conn.Close()
 	}()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHelperProcess$")
 	cmd.Env = append(os.Environ(), append([]string{"FASTPATH_TEST_HELPER=node-with-flags",
@@ -348,19 +357,31 @@ func reachesItsDatabase(t *testing.T, env ...string) bool {
 		cancel()
 		<-exited
 	}()
+	var first arrival
+	own := ""
 	select {
-	case <-reached:
-		return true
+	case first = <-reached:
 	case <-exited:
+		// Connections are accepted in the order that they were made, so this one
+		// comes first only if the node made none.
+		conn, err := new(net.Dialer).DialContext(ctx, "tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		own = conn.LocalAddr().String()
 		select {
-		case <-reached:
-			return true
-		default:
-			return false
+		case first = <-reached:
+		case <-ctx.Done():
+			t.Fatal("no connection was accepted within a minute")
 		}
 	case <-ctx.Done():
-		return false
+		t.Fatal("the node neither reached its database nor exited within a minute")
 	}
+	if first.err != nil {
+		t.Fatal(first.err)
+	}
+	return first.from != own
 }
 
 // TestTheNodeChecksItsEnvironmentBeforeAnything: started through main where
@@ -377,28 +398,31 @@ func TestTheNodeChecksItsEnvironmentBeforeAnything(t *testing.T) {
 	}
 }
 
+type deafTransport struct{}
+
+func (deafTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	<-r.Context().Done()
+	return nil, r.Context().Err()
+}
+
 // TestADeafSecretReadEnds: a secret read whose answer never comes ends at
 // secretDeadline with an error, so the start fails and systemd restarts it.
 func TestADeafSecretReadEnds(t *testing.T) {
-	release := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-r.Context().Done():
-		case <-release:
+	bubble.Test(t, func(t *testing.T) {
+		old := secretDeadline
+		secretDeadline = 50 * time.Millisecond
+		t.Cleanup(func() { secretDeadline = old })
+		opts := []option.ClientOption{
+			option.WithEndpoint("http://secret.invalid/"),
+			option.WithHTTPClient(&http.Client{Transport: deafTransport{}}),
 		}
-	}))
-	t.Cleanup(srv.Close)
-	t.Cleanup(func() { close(release) })
-	old := secretDeadline
-	secretDeadline = 50 * time.Millisecond
-	t.Cleanup(func() { secretDeadline = old })
-	opts := []option.ClientOption{option.WithEndpoint(srv.URL + "/"), option.WithHTTPClient(srv.Client())}
-	began := time.Now()
-	_, err := readSecret(context.Background(), "projects/p/secrets/key/versions/1", opts...)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("a deaf read: %v", err)
-	}
-	if took := time.Since(began); took > 5*time.Second {
-		t.Fatalf("a deaf read took %v", took)
-	}
+		began := time.Now()
+		_, err := readSecret(context.Background(), "projects/p/secrets/key/versions/1", opts...)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("a deaf read: %v", err)
+		}
+		if took := time.Since(began); took != secretDeadline {
+			t.Fatalf("a deaf read took %v, want %v", took, secretDeadline)
+		}
+	})
 }

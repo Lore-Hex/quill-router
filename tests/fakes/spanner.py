@@ -7,11 +7,13 @@ import json
 import re
 import sqlite3
 import threading
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections import deque
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from google.api_core.exceptions import Aborted, GoogleAPICallError
 from google.rpc.status_pb2 import Status
@@ -93,6 +95,7 @@ _TYPED_DEFAULTS: dict[str, dict[str, Any]] = {
 
 _TYPED_PRIMARY_KEYS: dict[str, tuple[str, ...]] = {
     "tr_credit_balance": ("workspace_id", "shard"),
+    "tr_credit_movement": ("account_id", "movement_id"),
     "tr_earnings_balance": ("user_id", "shard"),
     "tr_user_lifetime_topup": ("user_id",),
     "tr_key_limit": ("key_hash", "shard"),
@@ -228,6 +231,99 @@ class _SpannerModule:
 class _Row:
     body: str
     version: int
+    updated_at: Any = None
+
+
+@dataclass(frozen=True)
+class FakeCommit:
+    """Committed transaction snapshot captured under FakeSpannerDatabase._commit_lock."""
+
+    seq: int
+    version: int
+    owner: str | None
+    txn: Any
+    writes: tuple[tuple[Any, ...], ...]
+    pre_state: dict[str, dict[Any, Any]]
+    post_state: dict[str, dict[Any, Any]]
+    updated_at_writes: tuple[tuple[str, Any, Any], ...]
+    transaction_tag: str | None = None
+    metadata: Any = None
+
+
+_UPDATE_SET_RE = re.compile(
+    r"\bUPDATE\b.*?\bSET\b(.*?)(?:\bWHERE\b|\bTHEN\s+RETURN\b|$)",
+    re.IGNORECASE | re.DOTALL,
+)
+_INSERT_COLS_RE = re.compile(
+    r"\bINSERT\b(?:\s+OR\s+IGNORE|\s+OR\s+UPDATE)?\s+INTO\s+\S+\s*\((.*?)\)",
+    re.IGNORECASE | re.DOTALL,
+)
+_UPDATED_AT_ASSIGN_RE = re.compile(r"\bupdated_at\s*=", re.IGNORECASE)
+_UPDATED_AT_COL_RE = re.compile(r"\bupdated_at\b", re.IGNORECASE)
+
+
+def _sql_writes_updated_at(sql: str) -> bool:
+    stripped = _without_scan_hint(sql).strip()
+    upper = stripped.upper()
+    if upper.startswith("UPDATE"):
+        match = _UPDATE_SET_RE.search(stripped)
+        return match is not None and _UPDATED_AT_ASSIGN_RE.search(match.group(1)) is not None
+    if upper.startswith("INSERT"):
+        match = _INSERT_COLS_RE.search(stripped)
+        return match is not None and _UPDATED_AT_COL_RE.search(match.group(1)) is not None
+    return False
+
+
+def _append_mutation_updated_at(
+    target: list[tuple[str, Any, Any]],
+    table: str,
+    columns: Sequence[str],
+    values: Sequence[tuple[Any, ...]],
+) -> None:
+    if "updated_at" not in columns:
+        return
+    idx = columns.index("updated_at")
+    if table == "tr_entities":
+        for value_tuple in values:
+            target.append(("tr_entities", (value_tuple[0], value_tuple[1]), value_tuple[idx]))
+        return
+    key_columns = _TYPED_PRIMARY_KEYS.get(table)
+    if key_columns is None:
+        return
+    key_indices = tuple(columns.index(col) for col in key_columns)
+    for value_tuple in values:
+        pk = tuple(value_tuple[k] for k in key_indices)
+        target.append((table, pk, value_tuple[idx]))
+
+
+def _copy_commit_value(value: Any) -> Any:
+    if type(value) in (str, int, float, bool, bytes, type(None)):
+        return value
+    if isinstance(value, dict):
+        return _copy_commit_row(value)
+    if isinstance(value, list):
+        return (
+            list(value)
+            if all(type(item) in (str, int, float, bool, type(None)) for item in value)
+            else [_copy_commit_value(item) for item in value]
+        )
+    if isinstance(value, tuple):
+        return (
+            value
+            if all(type(item) in (str, int, float, bool, bytes, type(None)) for item in value)
+            else tuple(_copy_commit_value(item) for item in value)
+        )
+    if isinstance(value, (set, bytearray)):
+        return copy.deepcopy(value)
+    return value
+
+
+def _copy_commit_row(row: dict[str, Any]) -> dict[str, Any]:
+    copied = dict(row)
+    for key, value in copied.items():
+        if isinstance(value, (dict, list, tuple, set, bytearray)):
+            copied[key] = _copy_commit_value(value)
+    return copied
 
 
 class FakeAborted(Exception):
@@ -244,6 +340,19 @@ try:  # subclass the real exception so production handlers see the prod type
     from google.api_core.exceptions import FailedPrecondition as _FailedPrecondition
 except ImportError:  # pragma: no cover - google always present in the test venv
     _FailedPrecondition = Exception  # type: ignore[assignment,misc]
+
+
+try:  # subclass the real exception so batch DML converts to INVALID_ARGUMENT
+    from google.api_core.exceptions import InvalidArgument as _InvalidArgument
+except ImportError:  # pragma: no cover - google always present in the test venv
+    _InvalidArgument = Exception  # type: ignore[assignment,misc]
+
+
+class FakeInvalidArgument(_InvalidArgument):
+    """Non-retryable SQL/argument rejection matching Spanner InvalidArgument."""
+
+    def __init__(self, detail: str = "invalid argument") -> None:
+        super().__init__(detail)
 
 
 class FakeFailedPrecondition(_FailedPrecondition):
@@ -264,6 +373,13 @@ class FakeAlreadyExists(_AlreadyExists):
 
     def __init__(self, detail: str = "already exists") -> None:
         super().__init__(detail)
+
+
+class _CapturePhaseTls(threading.local):
+    """Per-thread capture-phase depth that yields a fresh slot when cloned via deepcopy."""
+
+    def __deepcopy__(self, _memo: dict[int, Any]) -> _CapturePhaseTls:
+        return _CapturePhaseTls()
 
 
 class FakeSpannerDatabase:
@@ -338,6 +454,18 @@ class FakeSpannerDatabase:
         # Spanner would abort it.
         self.entity_kind_versions: dict[str, int] = {}
         self._global_version = 0
+        self._commit_seq = 0
+        self._commit_observers: list[
+            tuple[object, Callable[[FakeCommit], None], Callable[[FakeCommit], Any] | None]
+        ] = []
+        self._pending_commit_events: deque[
+            list[tuple[Callable[[FakeCommit], None], FakeCommit, BaseException | None]]
+        ] = deque()
+        self._delivering_commits = False
+        self._owner_resolvers: list[tuple[object, Callable[[Any, str | None], str | None]]] = []
+        self._transaction_run_capture_hooks: list[tuple[object, Callable[[object, Any, str | None], Any]]] = []
+        self._transaction_run_hooks: list[tuple[object, Callable[[object, Any, str | None], Any]]] = []
+        self._capture_phase_tls = _CapturePhaseTls()
         # Reentrant: reads take it too (see _holds_commit_lock), and commit-time
         # checks and batch_update re-enter read helpers on the same thread.
         self._commit_lock = threading.RLock()
@@ -382,6 +510,312 @@ class FakeSpannerDatabase:
     def current_timestamp(self) -> dt.datetime:
         return _utc_datetime(self.now) if self.now is not None else dt.datetime.now(dt.UTC)
 
+    @contextmanager
+    def observe_commits(
+        self,
+        observer: Callable[[FakeCommit], None],
+        *,
+        capture: Callable[[FakeCommit], Any] | None = None,
+    ) -> Iterator[None]:
+        """Invoke `observer` inside `_commit_lock` for each subsequent non-empty commit in sequence order.
+
+        When `capture` is supplied, it runs synchronously inside `_commit_lock`
+        at the commit boundary before the event is queued, and its return value
+        is stored on `FakeCommit.metadata` for that observer only.
+        """
+        token = object()
+        with self._commit_lock:
+            self._commit_observers.append((token, observer, capture))
+        try:
+            yield
+        finally:
+            with self._commit_lock:
+                self._commit_observers = [item for item in self._commit_observers if item[0] is not token]
+
+    @contextmanager
+    def transaction_owners(
+        self, resolver: Callable[[Any, str | None], str | None],
+    ) -> Iterator[None]:
+        """Resolve `owner` at each `run_in_transaction` call from `(fn, transaction_tag)`."""
+        token = object()
+        with self._commit_lock:
+            self._owner_resolvers.append((token, resolver))
+        try:
+            yield
+        finally:
+            with self._commit_lock:
+                self._owner_resolvers = [item for item in self._owner_resolvers if item[0] is not token]
+
+    @contextmanager
+    def on_transaction_run(
+        self,
+        hook: Callable[[object, Any, str | None], Any],
+        *,
+        prepend: bool = False,
+        phase: Literal["capture", "run"] = "run",
+    ) -> Iterator[None]:
+        """Enter `hook(run_id, fn, transaction_tag)` around each `run_in_transaction` or `batch` invocation.
+
+        `phase="capture"` reserves an initial FIFO phase for scope-capture observers ahead of all
+        `phase="run"` hooks (including later `prepend=True` hooks) and owner resolvers. While
+        entering the outermost run's capture hooks, `capture_phase_depth()` is 1; any nested run
+        started during a capture hook entry sees `capture_phase_depth() >= 2`.
+        """
+        if phase not in ("capture", "run"):
+            raise ValueError(f"unsupported transaction run hook phase: {phase!r}")
+        if phase == "capture" and prepend:
+            raise ValueError("capture phase does not support prepend")
+        token = object()
+        with self._commit_lock:
+            if phase == "capture":
+                self._transaction_run_capture_hooks.append((token, hook))
+            elif prepend:
+                self._transaction_run_hooks.insert(0, (token, hook))
+            else:
+                self._transaction_run_hooks.append((token, hook))
+        try:
+            yield
+        finally:
+            with self._commit_lock:
+                if phase == "capture":
+                    self._transaction_run_capture_hooks = [
+                        item for item in self._transaction_run_capture_hooks if item[0] is not token
+                    ]
+                else:
+                    self._transaction_run_hooks = [
+                        item for item in self._transaction_run_hooks if item[0] is not token
+                    ]
+
+    def capture_phase_depth(self) -> int:
+        """Return active capture-phase hook entry depth on the current thread (1 outermost, >=2 nested)."""
+        return int(getattr(self._capture_phase_tls, "depth", 0))
+
+    def _enter_transaction_run(
+        self, stack: ExitStack, run_id: object, fn: Any, transaction_tag: str | None,
+    ) -> None:
+        with self._commit_lock:
+            if not self._transaction_run_capture_hooks and not self._transaction_run_hooks:
+                return
+            capture_hooks = tuple(self._transaction_run_capture_hooks)
+            run_hooks = tuple(self._transaction_run_hooks)
+        if capture_hooks:
+            prev_depth = int(getattr(self._capture_phase_tls, "depth", 0))
+            self._capture_phase_tls.depth = prev_depth + 1
+            try:
+                for _token, hook in capture_hooks:
+                    cm = hook(run_id, fn, transaction_tag)
+                    if cm is not None:
+                        stack.enter_context(cm)
+            finally:
+                self._capture_phase_tls.depth = prev_depth
+        for _token, hook in run_hooks:
+            cm = hook(run_id, fn, transaction_tag)
+            if cm is not None:
+                stack.enter_context(cm)
+
+    def _resolve_transaction_owner(self, fn: Any, transaction_tag: str | None) -> str | None:
+        with self._commit_lock:
+            resolvers = tuple(self._owner_resolvers)
+        for _token, resolver in reversed(resolvers):
+            owner = resolver(fn, transaction_tag)
+            if owner is not None:
+                return owner
+        return None
+
+    def _commit_snapshot_keys(self, writes: Sequence[tuple[Any, ...]]) -> dict[str, set[Any]]:
+        outbox_keys: set[tuple[Any, ...]] = set()
+        outbox_auth_ids: set[str] = set()
+        auth_ids: set[str] = set()
+        res_ids: set[str] = set()
+        gen_ids: set[str] = set()
+        credit_workspaces: set[str] = set()
+        entity_keys: set[tuple[str, str]] = set()
+        typed_keys: set[tuple[str, tuple[Any, ...]]] = set()
+        for op in writes:
+            tag = op[0]
+            if tag in ("insert_settle_outbox", "update_settle_outbox", "delete_settle_outbox"):
+                pk = op[1]
+                outbox_keys.add(pk)
+                outbox_auth_ids.add(str(pk[0]))
+            elif tag in ("insert_gateway_authorization", "update_gateway_authorization"):
+                aid = str(op[1])
+                auth_ids.add(aid)
+                outbox_auth_ids.add(aid)
+            elif tag == "update_reservation":
+                rid = str(op[1])
+                res_ids.add(rid)
+                for candidate in (op[2].get("authorization_id"), self.reservations.get(rid, {}).get("authorization_id")):
+                    if candidate is not None:
+                        outbox_auth_ids.add(str(candidate))
+            elif tag == "insert_reservation":
+                record = op[1]
+                res_ids.add(str(record["reservation_id"]))
+                if record.get("authorization_id") is not None:
+                    outbox_auth_ids.add(str(record["authorization_id"]))
+            elif tag in ("insert_generation", "upsert_generation"):
+                gen_ids.add(str(op[1]))
+            elif tag in ("update_typed", "insert_typed_dml", "delete_typed"):
+                table, pk = op[1], op[2]
+                typed_keys.add((table, pk))
+                if table == "tr_credit_balance":
+                    credit_workspaces.add(str(pk[0]))
+            elif tag in ("upsert_typed", "insert_typed"):
+                table, columns, value_tuple = op[1], op[2], op[3]
+                key_columns = _TYPED_PRIMARY_KEYS.get(table)
+                if key_columns is not None:
+                    incoming = dict(zip(columns, value_tuple, strict=True))
+                    pk = tuple(incoming[col] for col in key_columns)
+                else:
+                    pk = (value_tuple[0], value_tuple[1])
+                typed_keys.add((table, pk))
+                if table == "tr_credit_balance":
+                    credit_workspaces.add(str(pk[0]))
+            elif tag in ("insert_entity_dml", "update_entity_dml", "delete_entity_dml"):
+                entity_keys.add((str(op[1]), str(op[2])))
+            elif tag in ("upsert", "delete"):
+                entity_keys.add((str(op[2]), str(op[3])))
+        for ws in credit_workspaces:
+            entity_keys.add(("workspace", ws))
+        return {
+            "outbox_keys": outbox_keys,
+            "outbox_auth_ids": outbox_auth_ids,
+            "auth_ids": auth_ids,
+            "res_ids": res_ids,
+            "gen_ids": gen_ids,
+            "credit_workspaces": credit_workspaces,
+            "entity_keys": entity_keys,
+            "typed_keys": typed_keys,
+        }
+
+    def _snapshot_commit_state(self, keys: dict[str, set[Any]]) -> dict[str, dict[Any, Any]]:
+        rows_snap = {
+            key: copy.copy(self.rows[key])
+            for key in keys["entity_keys"]
+            if key in self.rows
+        }
+        typed_snap: dict[tuple[str, tuple[Any, ...]], dict[str, Any]] = {}
+        for table, pk in keys["typed_keys"]:
+            row = self.typed.get(table, {}).get(pk)
+            if row is not None:
+                typed_snap[(table, pk)] = _copy_commit_row(row)
+        credit_workspaces = keys["credit_workspaces"]
+        if credit_workspaces:
+            for pk, row in self.typed.get("tr_credit_balance", {}).items():
+                if str(pk[0]) in credit_workspaces:
+                    typed_snap[("tr_credit_balance", pk)] = _copy_commit_row(row)
+        outbox_keys = keys["outbox_keys"]
+        outbox_auth_ids = keys["outbox_auth_ids"]
+        outbox_snap = (
+            {
+                pk: _copy_commit_row(row)
+                for pk, row in self.settle_outbox.items()
+                if pk in outbox_keys or str(pk[0]) in outbox_auth_ids
+            }
+            if (outbox_keys or outbox_auth_ids)
+            else {}
+        )
+        return {
+            "rows": rows_snap,
+            "typed": typed_snap,
+            "gateway_authorizations": {
+                aid: _copy_commit_row(self.gateway_authorizations[aid])
+                for aid in keys["auth_ids"]
+                if aid in self.gateway_authorizations
+            },
+            "reservations": {
+                rid: _copy_commit_row(self.reservations[rid])
+                for rid in keys["res_ids"]
+                if rid in self.reservations
+            },
+            "generation_records": {
+                gid: _copy_commit_row(self.generation_records[gid])
+                for gid in keys["gen_ids"]
+                if gid in self.generation_records
+            },
+            "settle_outbox": outbox_snap,
+        }
+
+    def _begin_commit_observation(
+        self, pending_writes: Sequence[tuple[Any, ...]]
+    ) -> tuple[
+        int,
+        tuple[tuple[object, Callable[[FakeCommit], None], Callable[[FakeCommit], Any] | None], ...],
+        tuple[tuple[Any, ...], ...],
+        dict[str, set[Any]] | None,
+        dict[str, dict[Any, Any]] | None,
+    ]:
+        self._commit_seq += 1
+        seq = self._commit_seq
+        observers = tuple(self._commit_observers)
+        if not observers or not pending_writes:
+            return seq, (), (), None, None
+        writes = tuple(_copy_commit_value(op) for op in pending_writes)
+        keys = self._commit_snapshot_keys(writes)
+        return seq, observers, writes, keys, self._snapshot_commit_state(keys)
+
+    def _finish_commit_observation(
+        self,
+        *,
+        seq: int,
+        version: int,
+        owner: str | None,
+        txn: Any,
+        observers: tuple[tuple[object, Callable[[FakeCommit], None], Callable[[FakeCommit], Any] | None], ...],
+        writes: tuple[tuple[Any, ...], ...],
+        keys: dict[str, set[Any]] | None,
+        pre_state: dict[str, dict[Any, Any]] | None,
+        updated_at_writes: Sequence[tuple[str, Any, Any]],
+        transaction_tag: str | None = None,
+    ) -> None:
+        if not observers or keys is None or pre_state is None:
+            return
+        event = FakeCommit(
+            seq=seq,
+            version=version,
+            owner=owner,
+            txn=txn,
+            writes=writes,
+            pre_state=pre_state,
+            post_state=self._snapshot_commit_state(keys),
+            updated_at_writes=tuple(updated_at_writes),
+            transaction_tag=transaction_tag,
+        )
+        deliveries: list[tuple[Callable[[FakeCommit], None], FakeCommit, BaseException | None]] = []
+        self._pending_commit_events.append(deliveries)
+        was_delivering = self._delivering_commits
+        self._delivering_commits = True
+        first_error: BaseException | None = None
+        try:
+            for _token, obs, cap in observers:
+                if cap is None:
+                    deliveries.append((obs, event, None))
+                    continue
+                try:
+                    meta = cap(event)
+                except BaseException as exc:
+                    deliveries.append((obs, event, exc))
+                else:
+                    deliveries.append((obs, replace(event, metadata=meta), None))
+            if was_delivering:
+                return
+            while self._pending_commit_events:
+                batch_deliveries = self._pending_commit_events.popleft()
+                for observer, obs_event, cap_error in batch_deliveries:
+                    if cap_error is not None:
+                        if first_error is None:
+                            first_error = cap_error
+                        continue
+                    try:
+                        observer(obs_event)
+                    except BaseException as exc:
+                        if first_error is None:
+                            first_error = exc
+        finally:
+            if not was_delivering:
+                self._delivering_commits = False
+        if first_error is not None:
+            raise first_error
+
     def run_in_transaction(
         self,
         fn: Any,
@@ -399,37 +833,41 @@ class FakeSpannerDatabase:
         self.last_timeout_secs = timeout_secs
         self.last_read_lock_mode = read_lock_mode
         self.transaction_tags.append(transaction_tag)
-        for attempt in range(50):
-            txn = _FakeTransaction(self)
-            try:
-                result = fn(txn)
-            except Aborted as exc:
-                # Match the SDK's retry payload contract (_delay_until_retry)
-                # instead of silently accepting bare Aborted() and masking
-                # broken status adapters: errors[0] must exist, while
-                # trailing_metadata is optional (absent means default backoff).
-                cause = exc.errors[0]
-                if hasattr(cause, "trailing_metadata"):
-                    dict(cause.trailing_metadata())
-                self.aborts += 1
-                continue
-            except FakeAborted:
-                self.aborts += 1
-                continue
-            except Exception:
-                if not txn.rolled_back:
-                    txn.rollback()
-                raise
-            if attempt == 0 and self._ready_barrier is not None:
+        run_id = object()
+        with ExitStack() as run_stack:
+            self._enter_transaction_run(run_stack, run_id, fn, transaction_tag)
+            owner = self._resolve_transaction_owner(fn, transaction_tag)
+            for attempt in range(50):
+                txn = _FakeTransaction(self, owner=owner, transaction_tag=transaction_tag, run_id=run_id)
                 try:
-                    self._ready_barrier.wait(timeout=10)
-                except threading.BrokenBarrierError:
-                    pass
-            if self._try_commit(txn):
-                self.commits += 1
-                return result
-            self.aborts += 1
-        raise RuntimeError("fake spanner: exceeded retry budget")
+                    result = fn(txn)
+                except Aborted as exc:
+                    # Match the SDK's retry payload contract (_delay_until_retry)
+                    # instead of silently accepting bare Aborted() and masking
+                    # broken status adapters: errors[0] must exist, while
+                    # trailing_metadata is optional (absent means default backoff).
+                    cause = exc.errors[0]
+                    if hasattr(cause, "trailing_metadata"):
+                        dict(cause.trailing_metadata())
+                    self.aborts += 1
+                    continue
+                except FakeAborted:
+                    self.aborts += 1
+                    continue
+                except Exception:
+                    if not txn.rolled_back:
+                        txn.rollback()
+                    raise
+                if attempt == 0 and self._ready_barrier is not None:
+                    try:
+                        self._ready_barrier.wait(timeout=10)
+                    except threading.BrokenBarrierError:
+                        pass
+                if self._try_commit(txn):
+                    self.commits += 1
+                    return result
+                self.aborts += 1
+            raise RuntimeError("fake spanner: exceeded retry budget")
 
     def _try_commit(self, txn: _FakeTransaction) -> bool:
         with self._commit_lock:
@@ -488,6 +926,9 @@ class FakeSpannerDatabase:
                     return False
             self._global_version += 1
             new_version = self._global_version
+            commit_seq, observers, writes, snap_keys, pre_state = self._begin_commit_observation(
+                txn.pending_writes
+            )
             for op in txn.pending_writes:
                 if op[0] == "upsert":
                     _, _table, kind, entity_id, body = op
@@ -559,18 +1000,28 @@ class FakeSpannerDatabase:
                     self.operational_analytics_outbox.append(dict(op[1]))
                 elif op[0] == "insert_analytics_outbox":
                     self.analytics_outbox.append(dict(op[1]))
-                elif op[0] == "insert_entity_dml":  # DML INSERT into tr_entities
-                    _, kind, entity_id, body = op
-                    self.rows[(kind, entity_id)] = _Row(body=body, version=new_version)
-                    self.entity_kind_versions[kind] = new_version
-                elif op[0] == "update_entity_dml":  # DML UPDATE tr_entities body
-                    _, kind, entity_id, body = op
-                    self.rows[(kind, entity_id)] = _Row(body=body, version=new_version)
+                elif op[0] in ("insert_entity_dml", "update_entity_dml"):  # DML INSERT/UPDATE tr_entities
+                    _, kind, entity_id, body, *rest = op
+                    self.rows[(kind, entity_id)] = _Row(
+                        body=body, version=new_version, updated_at=rest[0] if rest else None,
+                    )
                     self.entity_kind_versions[kind] = new_version
                 elif op[0] == "delete_entity_dml":  # DML DELETE from tr_entities
                     _, kind, entity_id = op
                     self.rows.pop((kind, entity_id), None)
                     self.entity_kind_versions[kind] = new_version
+            self._finish_commit_observation(
+                seq=commit_seq,
+                version=new_version,
+                owner=txn.owner,
+                txn=txn,
+                observers=observers,
+                writes=writes,
+                keys=snap_keys,
+                pre_state=pre_state,
+                updated_at_writes=txn.updated_at_writes,
+                transaction_tag=txn.transaction_tag,
+            )
             return True
 
     def snapshot(self, *, multi_use: bool = False, **kwargs: Any) -> _FakeSnapshot:
@@ -584,8 +1035,8 @@ class FakeSpannerDatabase:
         self.snapshot_calls.append(call)
         return _FakeSnapshot(self, multi_use=multi_use)
 
-    def batch(self) -> _FakeBatch:
-        return _FakeBatch(self)
+    def batch(self, *, owner: str | None = None) -> _FakeBatch:
+        return _FakeBatch(self, owner=owner)
 
 
 def _holds_commit_lock(method: Any) -> Any:
@@ -605,9 +1056,41 @@ def _holds_commit_lock(method: Any) -> Any:
     return wrapper
 
 
+def _tracks_updated_at(method: Any) -> Any:
+    """Record explicit `updated_at` writes emitted by DML statements that succeed."""
+
+    @functools.wraps(method)
+    def wrapper(self: Any, sql: str, *args: Any, **kwargs: Any) -> int:
+        before_len = len(self.pending_writes)
+        count = method(self, sql, *args, **kwargs)
+        if len(self.pending_writes) > before_len and _sql_writes_updated_at(sql):
+            for op in self.pending_writes[before_len:]:
+                tag = op[0]
+                if tag in ("update_typed", "insert_typed_dml"):
+                    self.updated_at_writes.append((op[1], op[2], op[3].get("updated_at")))
+                elif tag in ("insert_entity_dml", "update_entity_dml"):
+                    self.updated_at_writes.append(
+                        ("tr_entities", (op[1], op[2]), op[4] if len(op) > 4 else None)
+                    )
+        return int(count)
+
+    return wrapper
+
+
 class _FakeTransaction:
-    def __init__(self, db: FakeSpannerDatabase) -> None:
+    def __init__(
+        self,
+        db: FakeSpannerDatabase,
+        *,
+        owner: str | None = None,
+        transaction_tag: str | None = None,
+        run_id: object | None = None,
+    ) -> None:
         self.db = db
+        self.owner: str | None = owner
+        self.transaction_tag: str | None = transaction_tag
+        self.run_id: object = run_id if run_id is not None else object()
+        self.updated_at_writes: list[tuple[str, Any, Any]] = []
         self.read_versions: dict[tuple[str, str], int] = {}
         self.entity_prefix_reads: dict[tuple[str, str], tuple[tuple[str, int], ...]] = {}
         self.read_snapshots: dict[tuple[str, str], str | None] = {}
@@ -631,6 +1114,7 @@ class _FakeTransaction:
         self._did_mutation = False
         self._did_dml = False
         self._in_batch = False
+        self._batch_error: GoogleAPICallError | None = None
         self.rolled_back = False
         # Tables a statement of this transaction wrote PENDING_COMMIT_TIMESTAMP()
         # into. docs/design/billing-typed-counters.md §5 holds such a write the
@@ -664,6 +1148,7 @@ class _FakeTransaction:
             assert rpc_options["retry"] is None
             assert rpc_options["request_options"] == {"priority": "PRIORITY_LOW"}
         self.db.transaction_execute_sql_calls += 1
+        self._refuse_after_batch_error()
         self._refuse_after_commit_timestamp(sql)
         self._scan_hinted = sql.startswith(_EXCLUSIVE_SCAN_HINT)
         sql = _without_scan_hint(sql)
@@ -893,6 +1378,22 @@ class _FakeTransaction:
         self.rolled_back = True
         self.db.rollback_calls += 1
 
+    def _refuse_after_batch_error(self) -> None:
+        """Refuse further statements in this transaction after any failed batch.
+
+        This is intentionally stricter than native behavior for an unknown-column
+        batch error: native refuses subsequent reads after duplicate-key and
+        oversized-ID batch errors (matching this fake), allows reads after an
+        unknown-column error (this fake refuses them), and allows reads after a
+        successful zero-row update (matching this fake). On unchecked commit,
+        native rejects duplicate-key and oversized-ID commits while committing
+        the successful prefix after an unknown-column error; this fake leaves
+        the successful prefix staged across all failed batches. Production
+        settlement checks the batch status and rolls back on any error.
+        """
+        if self._batch_error is not None:
+            raise self._batch_error
+
     def _refuse_after_commit_timestamp(self, sql: str) -> None:
         for table in self._commit_timestamp_tables:
             if re.search(rf"\b{table}\b", sql):
@@ -911,6 +1412,7 @@ class _FakeTransaction:
         the fake still raise rather than masquerading as server statuses.
         """
         self.db.transaction_batch_update_calls += 1
+        self._refuse_after_batch_error()
         row_counts: list[int] = []
         self._in_batch = True
         try:
@@ -921,6 +1423,7 @@ class _FakeTransaction:
                         raise ValueError("Batch DML cannot return rows")
                     count = self.execute_update(sql, params=params, param_types=types)
                 except GoogleAPICallError as exc:
+                    self._batch_error = exc
                     return Status(code=exc.grpc_status_code.value[0], message=exc.message), row_counts
                 row_counts.append(count)
         finally:
@@ -928,6 +1431,7 @@ class _FakeTransaction:
         return Status(), row_counts
 
     @_holds_commit_lock
+    @_tracks_updated_at
     def execute_update(
         self, sql: str, *, params: dict[str, Any] | None = None, param_types: Any = None
     ) -> int:
@@ -940,6 +1444,7 @@ class _FakeTransaction:
         _validate_json_arguments(sql)
         if not self._in_batch and not getattr(self, "_in_returning", False):
             self.db.transaction_execute_update_calls += 1
+        self._refuse_after_batch_error()
         if self._did_mutation:
             raise RuntimeError(
                 "DML after a mutation in the same transaction — DML+mutation "
@@ -977,7 +1482,10 @@ class _FakeTransaction:
                 rec = self._typed_current("tr_credit_balance", pk)
                 if rec is None:
                     continue
-                new = dict(rec, in_debt=bool(p["marked"]), updated_at=p["now"])
+                marked = p["marked"]
+                if marked is not None and type(marked) is not bool:
+                    raise TypeError(f"tr_credit_balance.in_debt expects bool or None, got {marked!r}")
+                new = dict(rec, in_debt=marked, updated_at=p["now"])
                 self.pending_writes.append(("update_typed", "tr_credit_balance", pk, new))
                 updated += 1
             return updated
@@ -1369,6 +1877,7 @@ class _FakeTransaction:
             sql.startswith("UPDATE tr_entities SET body=TO_JSON_STRING(JSON_SET")
             and "'$.billing_paused'" in sql
         ):
+            _require_pred(sql, "updated_at=@now", "workspace-pause-update")
             rec = self._entity_current("workspace", p["workspace_id"])
             if rec is None:
                 return 0
@@ -1376,14 +1885,14 @@ class _FakeTransaction:
             body["billing_paused"] = p["paused"]
             body["billing_pause_causes"] = json.loads(p["causes_json"])
             body["billing_pause_reason"] = p["reason"]
-            # Same 4-tuple as every other update_entity_dml write; the commit
-            # unpacks exactly four (this branch had never been committed).
+            # Carry the bound updated_at as the optional 5th tuple element so commits preserve it.
             self.pending_writes.append(
                 (
                     "update_entity_dml",
                     "workspace",
                     p["workspace_id"],
                     json.dumps(body, separators=(",", ":"), sort_keys=True),
+                    p["now"],
                 )
             )
             return 1
@@ -1880,11 +2389,50 @@ class _FakeTransaction:
             self.pending_writes.append(("update_reservation", p["rid"], new))
             return 1
         if sql.startswith("UPDATE tr_reservation SET terminal_at=NULL") and "aid" in p:
-            _require_pred(sql, "WHERE reservation_id=@rid AND authorization_id=@aid AND settled=false",
-                          "async-admission")
+            normalized = " ".join(sql.split())
+            prefix = "UPDATE tr_reservation SET terminal_at=NULL WHERE "
+            if not normalized.startswith(prefix):
+                raise FakeInvalidArgument(f"unexpected reservation admission SQL: {sql!r}")
+            where_clause = normalized.removeprefix(prefix)
+            conjuncts = _split_top_level(where_clause, " AND ")
+            zero_reap_pred = (
+                "(settled=false OR EXISTS (SELECT 1 FROM tr_gateway_authorization "
+                "WHERE authorization_id=@aid AND settled=true "
+                "AND zero_reap_at IS NOT NULL AND finalized_generation_id IS NULL))"
+            )
+            allowed_conjuncts = {
+                "reservation_id=@rid",
+                "authorization_id=@aid",
+                "settled=false",
+                zero_reap_pred,
+            }
+            for conjunct in conjuncts:
+                if conjunct not in allowed_conjuncts:
+                    raise FakeInvalidArgument(
+                        f"unsupported reservation admission predicate: {conjunct!r}"
+                    )
+            if "reservation_id=@rid" not in conjuncts:
+                raise FakeInvalidArgument(f"unsupported reservation admission SQL: {sql!r}")
+            if "settled=false" not in conjuncts and zero_reap_pred not in conjuncts:
+                raise AssertionError(
+                    "async-admission query missing load-bearing predicate: 'settled=false'"
+                )
             rec = self._reservation_current(p["rid"])
-            if rec is None or rec.get("authorization_id") != p["aid"] or rec.get("settled"):
+            if rec is None:
                 return 0
+            if "authorization_id=@aid" in conjuncts and rec.get("authorization_id") != p["aid"]:
+                return 0
+            if "settled=false" in conjuncts and rec.get("settled"):
+                return 0
+            if zero_reap_pred in conjuncts and rec.get("settled"):
+                auth_rec = self._gateway_authorization_current(p["aid"])
+                if (
+                    auth_rec is None
+                    or not auth_rec.get("settled")
+                    or auth_rec.get("zero_reap_at") is None
+                    or auth_rec.get("finalized_generation_id") is not None
+                ):
+                    return 0
             self.pending_writes.append(("update_reservation", p["rid"], dict(rec, terminal_at=None)))
             return 1
         if sql.startswith("UPDATE tr_reservation SET terminal_at=NULL"):
@@ -1990,6 +2538,10 @@ class _FakeTransaction:
             return 1
         if sql.startswith("INSERT INTO tr_generation"):
             generation_id = str(p["generation_id"])
+            if len(generation_id) > 128:
+                raise FakeFailedPrecondition(
+                    "Value of type STRING cannot exceed 128 characters for generation_id"
+                )
             if any(
                 op[0] in ("insert_generation", "upsert_generation") and op[1] == generation_id
                 for op in self.pending_writes
@@ -2046,6 +2598,107 @@ class _FakeTransaction:
                 finalization_outcome=p.get("finalization_outcome"),
                 finalized_cost_microdollars=p.get("finalized_cost_microdollars"),
                 gateway_request_id=p.get("gateway_request_id"),
+            )
+            self.pending_writes.append(("update_gateway_authorization", authorization_id, new))
+            return 1
+        if sql.startswith("UPDATE tr_gateway_authorization SET zero_reap_at=PENDING_COMMIT_TIMESTAMP()"):
+            expected_sql = (
+                "UPDATE tr_gateway_authorization "
+                "SET zero_reap_at=PENDING_COMMIT_TIMESTAMP() "
+                "WHERE authorization_id=@authorization_id AND settled=true "
+                "AND zero_reap_at IS NULL AND finalized_generation_id IS NULL"
+            )
+            if " ".join(sql.split()) != expected_sql:
+                raise FakeInvalidArgument(f"unexpected zero-reap mark UPDATE: {sql!r}")
+            authorization_id = p["authorization_id"]
+            rec = self._gateway_authorization_current(authorization_id)
+            if (
+                rec is None
+                or not rec.get("settled")
+                or rec.get("zero_reap_at") is not None
+                or rec.get("finalized_generation_id") is not None
+            ):
+                return 0
+            new = dict(
+                rec,
+                zero_reap_at=self.db.current_timestamp(),
+            )
+            self.pending_writes.append(("update_gateway_authorization", authorization_id, new))
+            self._commit_timestamp_tables.add("tr_gateway_authorization")
+            return 1
+        if (
+            sql.startswith("UPDATE tr_gateway_authorization SET ")
+            and "finalized_generation_id=" in sql
+        ):
+            normalized = " ".join(sql.split())
+            if " WHERE " not in normalized:
+                raise FakeInvalidArgument(f"zero-reap UPDATE missing WHERE clause: {sql!r}")
+            head, where_clause = normalized.split(" WHERE ", 1)
+            set_clause = head.removeprefix("UPDATE tr_gateway_authorization SET ").strip()
+            assignments = _split_top_level(set_clause, ",")
+            allowed_assignments = {
+                "payload": "payload=@payload",
+                "finalized_generation_id": "finalized_generation_id=@finalized_generation_id",
+                "gateway_request_id": (
+                    "gateway_request_id=COALESCE(gateway_request_id, @gateway_request_id)"
+                ),
+            }
+            seen_cols: set[str] = set()
+            for assignment in assignments:
+                if "=" not in assignment:
+                    raise FakeInvalidArgument(f"malformed zero-reap UPDATE assignment: {assignment!r}")
+                col = assignment.split("=", 1)[0].strip()
+                if col in seen_cols:
+                    raise FakeInvalidArgument(f"duplicate column assignment in UPDATE: {col}")
+                seen_cols.add(col)
+                expected = allowed_assignments.get(col)
+                if expected is None or assignment != expected:
+                    raise FakeInvalidArgument(
+                        f"unsupported zero-reap UPDATE assignment: {assignment!r}"
+                    )
+            if seen_cols != set(allowed_assignments):
+                missing = sorted(set(allowed_assignments) - seen_cols)
+                raise FakeInvalidArgument(f"missing zero-reap UPDATE assignments: {missing}")
+            predicates = set(_split_top_level(where_clause.strip(), " AND "))
+            allowed = {
+                "authorization_id=@authorization_id",
+                "settled=true",
+                "zero_reap_at IS NOT NULL",
+                "finalized_generation_id IS NULL",
+            }
+            if predicates - allowed or "authorization_id=@authorization_id" not in predicates:
+                raise FakeInvalidArgument(
+                    f"unexpected zero-reap settle WHERE clause: {where_clause!r}"
+                )
+            authorization_id = p["authorization_id"]
+            rec = self._gateway_authorization_current(authorization_id)
+            if (
+                rec is None
+                or ("settled=true" in predicates and not rec.get("settled"))
+                or ("zero_reap_at IS NOT NULL" in predicates and rec.get("zero_reap_at") is None)
+                or (
+                    "finalized_generation_id IS NULL" in predicates
+                    and rec.get("finalized_generation_id") is not None
+                )
+            ):
+                return 0
+            finalized_generation_id = p["finalized_generation_id"]
+            if finalized_generation_id is not None and len(str(finalized_generation_id)) > 128:
+                raise FakeFailedPrecondition(
+                    "Value of type STRING cannot exceed 128 characters for finalized_generation_id"
+                )
+            gateway_request_id = rec.get("gateway_request_id")
+            if gateway_request_id is None:
+                gateway_request_id = p.get("gateway_request_id")
+            if gateway_request_id is not None and len(str(gateway_request_id)) > 37:
+                raise FakeFailedPrecondition(
+                    "Value of type STRING cannot exceed 37 characters for gateway_request_id"
+                )
+            new = dict(
+                rec,
+                payload=p["payload"],
+                finalized_generation_id=finalized_generation_id,
+                gateway_request_id=gateway_request_id,
             )
             self.pending_writes.append(("update_gateway_authorization", authorization_id, new))
             return 1
@@ -2106,7 +2759,7 @@ class _FakeTransaction:
             if present:
                 return 0
             self.pending_writes.append(
-                ("insert_entity_dml", p["kind"], p["id"], p["body"])
+                ("insert_entity_dml", p["kind"], p["id"], p["body"], p.get("now"))
             )
             return 1
         if sql.startswith("INSERT INTO tr_entities"):
@@ -2124,7 +2777,7 @@ class _FakeTransaction:
                 raise FakeAlreadyExists(f"{p['kind']}/{p['id']}")  # duplicate PK
             if entity_key not in self.read_versions:
                 self.read_versions[entity_key] = 0  # observed absent
-            self.pending_writes.append(("insert_entity_dml", p["kind"], p["id"], p["body"]))
+            self.pending_writes.append(("insert_entity_dml", p["kind"], p["id"], p["body"], p.get("now")))
             return 1
         if sql.startswith("UPDATE tr_entities SET body=@body"):
             entity_key = (p["kind"], p["id"])
@@ -2144,7 +2797,7 @@ class _FakeTransaction:
                     )
                 if entity_key not in self.db.rows:
                     return 0  # no such row
-            self.pending_writes.append(("update_entity_dml", p["kind"], p["id"], p["body"]))
+            self.pending_writes.append(("update_entity_dml", p["kind"], p["id"], p["body"], p.get("now")))
             return 1
         if sql.startswith("DELETE FROM tr_entities"):
             entity_key = (p["kind"], p["id"])
@@ -2472,15 +3125,17 @@ class _FakeTransaction:
         raise NotImplementedError(sql)
 
     def insert_or_update(
-        self, *, table: str, columns: tuple[str, ...], values: list[tuple]
+        self, *, table: str, columns: tuple[str, ...], values: Iterable[tuple]
     ) -> None:
         if self._did_dml:
             raise RuntimeError(
                 "mutation after DML in the same transaction — DML+mutation "
                 "mixing is forbidden (see docs §5)"
             )
+        rows = list(values)
         self._did_mutation = True
-        for value_tuple in values:
+        _append_mutation_updated_at(self.updated_at_writes, table, columns, rows)
+        for value_tuple in rows:
             if table == "tr_entities":
                 kind, entity_id, body = value_tuple[0], value_tuple[1], value_tuple[2]
                 self.pending_writes.append(("upsert", table, kind, entity_id, body))
@@ -2496,7 +3151,7 @@ class _FakeTransaction:
                 )
 
     def insert(
-        self, *, table: str, columns: tuple[str, ...], values: list[tuple]
+        self, *, table: str, columns: tuple[str, ...], values: Iterable[tuple]
     ) -> None:
         """An INSERT mutation on a typed table: new rows only. Real Spanner
         fails the commit with ALREADY_EXISTS when a row is there; the fake
@@ -2504,34 +3159,38 @@ class _FakeTransaction:
         this transaction and the retry sees the row) and raises here."""
         if self._did_dml:
             raise RuntimeError("mutation after DML in the same transaction")
+        rows = list(values)
         key_columns = _TYPED_PRIMARY_KEYS[table]
         seen: set[tuple] = set()
-        for value in values:
+        for value in rows:
             record = dict(zip(columns, value, strict=True))
             pk = tuple(record[column] for column in key_columns)
             if pk in seen or self._typed_current(table, pk) is not None:
                 raise FakeAlreadyExists(f"{table}/{pk}")
             seen.add(pk)
         self._did_mutation = True
+        _append_mutation_updated_at(self.updated_at_writes, table, columns, rows)
         self.pending_writes.extend(
-            ("upsert_typed", table, columns, value) for value in values
+            ("upsert_typed", table, columns, value) for value in rows
         )
 
     def update(
-        self, *, table: str, columns: tuple[str, ...], values: list[tuple]
+        self, *, table: str, columns: tuple[str, ...], values: Iterable[tuple]
     ) -> None:
         from google.api_core.exceptions import NotFound
 
         if self._did_dml:
             raise RuntimeError("mutation after DML in the same transaction")
-        for value in values:
+        rows = list(values)
+        for value in rows:
             record = dict(zip(columns, value, strict=True))
             pk = tuple(record[column] for column in _TYPED_PRIMARY_KEYS[table])
             if self._typed_current(table, pk) is None:
                 raise NotFound("update mutation requires an existing row")
         self._did_mutation = True
+        _append_mutation_updated_at(self.updated_at_writes, table, columns, rows)
         self.pending_writes.extend(
-            ("upsert_typed", table, columns, value) for value in values
+            ("upsert_typed", table, columns, value) for value in rows
         )
 
     def delete(self, table: str, keyset: _KeySet) -> None:
@@ -2631,61 +3290,94 @@ class _FakeSnapshot:
 
 
 class _FakeBatch:
-    def __init__(self, db: FakeSpannerDatabase) -> None:
+    def __init__(self, db: FakeSpannerDatabase, *, owner: str | None = None) -> None:
         self.db = db
+        self.owner: str | None = owner
+        self.run_id: object = object()
+        self._run_stack: ExitStack | None = None
         self.pending_writes: list[tuple] = []
+        self.updated_at_writes: list[tuple[str, Any, Any]] = []
 
     def __enter__(self) -> _FakeBatch:
+        stack = ExitStack()
+        try:
+            self.db._enter_transaction_run(stack, self.run_id, None, None)
+        except BaseException:
+            stack.close()
+            raise
+        self._run_stack = stack
         return self
 
     def __exit__(self, exc_type: Any, *_: Any) -> None:
-        if exc_type is not None:
-            return None
-        with self.db._commit_lock:
-            inserted: set[tuple] = set()
-            for op in self.pending_writes:
-                if op[0] != "insert_typed":
-                    continue
-                _, table, columns, value_tuple = op
-                record = dict(zip(columns, value_tuple, strict=True))
-                pk = tuple(record[column] for column in _TYPED_PRIMARY_KEYS[table])
-                if (table, pk) in inserted or pk in self.db.typed.get(table, {}):
-                    raise FakeAlreadyExists(f"{table}/{pk}")
-                inserted.add((table, pk))
-            self.db._global_version += 1
-            new_version = self.db._global_version
-            for op in self.pending_writes:
-                if op[0] == "upsert":
-                    _, _table, kind, entity_id, body = op
-                    self.db.rows[(kind, entity_id)] = _Row(body=body, version=new_version)
-                    # A batch commit is as visible to a concurrent range scan as
-                    # a transactional one, so it must move the per-kind version
-                    # too — otherwise a scanning transaction misses it entirely.
-                    self.db.entity_kind_versions[kind] = new_version
-                elif op[0] == "delete":
-                    _, _table, kind, entity_id = op
-                    self.db.rows.pop((kind, entity_id), None)
-                    self.db.entity_kind_versions[kind] = new_version
-                elif op[0] in ("upsert_typed", "insert_typed"):
+        stack = self._run_stack
+        self._run_stack = None
+        try:
+            if exc_type is not None:
+                return None
+            with self.db._commit_lock:
+                inserted: set[tuple] = set()
+                for op in self.pending_writes:
+                    if op[0] != "insert_typed":
+                        continue
                     _, table, columns, value_tuple = op
-                    _apply_upsert_typed(
-                        self.db.typed,
-                        self.db.typed_versions,
-                        table,
-                        columns,
-                        value_tuple,
-                        new_version,
-                    )
-                elif op[0] == "delete_typed":
-                    _, table, pk = op
-                    self.db.typed.get(table, {}).pop(pk, None)
-                    self.db.typed_versions.pop((table, pk), None)
-        return None
+                    record = dict(zip(columns, value_tuple, strict=True))
+                    pk = tuple(record[column] for column in _TYPED_PRIMARY_KEYS[table])
+                    if (table, pk) in inserted or pk in self.db.typed.get(table, {}):
+                        raise FakeAlreadyExists(f"{table}/{pk}")
+                    inserted.add((table, pk))
+                self.db._global_version += 1
+                new_version = self.db._global_version
+                commit_seq, observers, writes, snap_keys, pre_state = self.db._begin_commit_observation(
+                    self.pending_writes
+                )
+                for op in self.pending_writes:
+                    if op[0] == "upsert":
+                        _, _table, kind, entity_id, body = op
+                        self.db.rows[(kind, entity_id)] = _Row(body=body, version=new_version)
+                        # A batch commit is as visible to a concurrent range scan as
+                        # a transactional one, so it must move the per-kind version
+                        # too; otherwise a scanning transaction misses it entirely.
+                        self.db.entity_kind_versions[kind] = new_version
+                    elif op[0] == "delete":
+                        _, _table, kind, entity_id = op
+                        self.db.rows.pop((kind, entity_id), None)
+                        self.db.entity_kind_versions[kind] = new_version
+                    elif op[0] in ("upsert_typed", "insert_typed"):
+                        _, table, columns, value_tuple = op
+                        _apply_upsert_typed(
+                            self.db.typed,
+                            self.db.typed_versions,
+                            table,
+                            columns,
+                            value_tuple,
+                            new_version,
+                        )
+                    elif op[0] == "delete_typed":
+                        _, table, pk = op
+                        self.db.typed.get(table, {}).pop(pk, None)
+                        self.db.typed_versions.pop((table, pk), None)
+                self.db._finish_commit_observation(
+                    seq=commit_seq,
+                    version=new_version,
+                    owner=self.owner,
+                    txn=self,
+                    observers=observers,
+                    writes=writes,
+                    keys=snap_keys,
+                    pre_state=pre_state,
+                    updated_at_writes=self.updated_at_writes,
+                )
+            return None
+        finally:
+            if stack is not None:
+                stack.close()
 
     def insert_or_update(
-        self, *, table: str, columns: tuple[str, ...], values: list[tuple]
+        self, *, table: str, columns: tuple[str, ...], values: Iterable[tuple]
     ) -> None:
-        for value_tuple in values:
+        rows = list(values)
+        _append_mutation_updated_at(self.updated_at_writes, table, columns, rows)
+        for value_tuple in rows:
             if table == "tr_entities":
                 kind, entity_id, body = value_tuple[0], value_tuple[1], value_tuple[2]
                 self.pending_writes.append(("upsert", table, kind, entity_id, body))
@@ -2701,13 +3393,15 @@ class _FakeBatch:
                 )
 
     def insert(
-        self, *, table: str, columns: tuple[str, ...], values: list[tuple]
+        self, *, table: str, columns: tuple[str, ...], values: Iterable[tuple]
     ) -> None:
         """An INSERT mutation on a typed table, checked at commit: a row
         already there fails the whole batch with ALREADY_EXISTS."""
         _TYPED_PRIMARY_KEYS[table]  # a typed table, or KeyError
+        rows = list(values)
+        _append_mutation_updated_at(self.updated_at_writes, table, columns, rows)
         self.pending_writes.extend(
-            ("insert_typed", table, tuple(columns), tuple(value)) for value in values
+            ("insert_typed", table, tuple(columns), tuple(value)) for value in rows
         )
 
     def delete(self, table: str, keyset: _KeySet) -> None:
@@ -2812,6 +3506,33 @@ def _without_scan_hint(sql: str) -> str:
     if "SELECT" in body.upper():
         raise AssertionError("exclusive-scan hint on a statement with a subquery")
     return body
+
+
+def _split_top_level(text: str, separator: str) -> list[str]:
+    """Split text on separator only at parenthesis depth 0."""
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    i = 0
+    sep_len = len(separator)
+    while i < len(text):
+        ch = text[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                raise FakeInvalidArgument(f"unbalanced parentheses in SQL: {text!r}")
+        elif depth == 0 and text[i : i + sep_len] == separator:
+            parts.append(text[start:i].strip())
+            i += sep_len
+            start = i
+            continue
+        i += 1
+    if depth != 0:
+        raise FakeInvalidArgument(f"unbalanced parentheses in SQL: {text!r}")
+    parts.append(text[start:].strip())
+    return parts
 
 
 def _require_pred(sql: str, needle: str, what: str) -> None:
@@ -3012,6 +3733,32 @@ def _split_spanner_sql_list(source: str) -> list[str]:
     return parts
 
 
+_FROZEN_REAPER_SCANS = frozenset(
+    "SELECT reservation_id, authorization_id, credit_reserved_micro, key_reserved_micro "  # noqa: S608
+    f"FROM tr_reservation WHERE settled=false AND expires_at < @now {guard}LIMIT @limit"
+    for guard in (
+        "",
+        "AND NOT EXISTS (SELECT 1 FROM tr_settle_outbox o "  # noqa: S608
+        "WHERE o.authorization_id = tr_reservation.authorization_id "
+        f"AND o.status IN ({_GUARD_STATUS_SQL})) ",
+    )
+)
+
+
+def _expired_open_reservations(db: Any, now: Any) -> list[tuple[str, dict[str, Any]]]:
+    """Open reservations past their expiry, in tr_reservation_by_expiry's order."""
+    return sorted(
+        (
+            (rid, rec)
+            for rid, rec in db.reservations.items()
+            if not rec.get("settled")
+            and rec.get("expires_at") is not None
+            and _utc_datetime(rec["expires_at"]) < _utc_datetime(now)
+        ),
+        key=lambda item: (_utc_datetime(item[1]["expires_at"]), str(item[0])),
+    )
+
+
 def _execute_settle_outbox_sql(
     db: FakeSpannerDatabase,
     txn: _FakeTransaction | None,
@@ -3036,7 +3783,9 @@ def _execute_settle_outbox_sql(
         if rec is None or rec.get("auto_refill_status") != "pending":
             return []
         return [[rec.get("auto_refill_attempts", 0), rec.get("auto_refill_lease_owner")]]
-    if sql.startswith("SELECT MIN(auto_refill_enqueued_at), COUNT(*)"):
+    if sql.startswith(
+        "SELECT MIN(auto_refill_enqueued_at), MIN(auto_refill_next_attempt_at), COUNT(*)"
+    ):
         _require_pred(
             sql,
             "FORCE_INDEX=tr_settle_outbox_auto_refill_due",
@@ -3056,11 +3805,19 @@ def _execute_settle_outbox_sql(
             and rec.get("queue_shard") is not None
             and rec.get("auto_refill_next_attempt_at") is not None
         ]
+        # SQL MIN: chronological, NULLs ignored, NULL when no value.
         oldest = min(
-            (rec.get("auto_refill_enqueued_at") for rec in pending),
+            (rec["auto_refill_enqueued_at"] for rec in pending
+             if rec.get("auto_refill_enqueued_at") is not None),
+            key=_utc_datetime,
             default=None,
         )
-        return [[oldest, len(pending)]]
+        earliest_due = min(
+            (rec["auto_refill_next_attempt_at"] for rec in pending),
+            key=_utc_datetime,
+            default=None,
+        )
+        return [[oldest, earliest_due, len(pending)]]
     if "FORCE_INDEX=tr_settle_outbox_auto_refill_due" in sql:
         _require_pred(sql, "queue_shard IS NOT NULL", "auto-due-shard")
         _require_pred(
@@ -3080,9 +3837,9 @@ def _execute_settle_outbox_sql(
             if rec.get("auto_refill_status") == "pending"
             and rec.get("queue_shard") is not None
             and rec.get("auto_refill_next_attempt_at") is not None
-            and rec["auto_refill_next_attempt_at"] <= p["now"]
+            and _utc_datetime(rec["auto_refill_next_attempt_at"]) <= _utc_datetime(p["now"])
         ]
-        rows.sort(key=lambda rec: rec.get("auto_refill_next_attempt_at") or "")
+        rows.sort(key=lambda rec: _utc_datetime(rec["auto_refill_next_attempt_at"]))
         return [
             [rec.get(column) for column in AUTO_REFILL_COLUMNS]
             for rec in rows[: int(p.get("limit", 100))]
@@ -3281,8 +4038,69 @@ def _execute_settle_outbox_sql(
             if rec.get("authorization_id") == aid and rec.get("status") in GUARD_STATUSES
         )
         return [[n]]
+    if "LEFT JOIN tr_gateway_authorization a" in sql:
+        normalized = " ".join(sql.split())
+        expected_select_from = (
+            "SELECT "
+            + ", ".join("o." + c for c in OUTBOX_COLUMNS)
+            + ", a.settled, a.zero_reap_at, a.finalized_generation_id "
+            "FROM tr_settle_outbox o "
+            "LEFT JOIN tr_gateway_authorization a ON "
+        )
+        if not normalized.startswith(expected_select_from) or " WHERE " not in normalized:
+            raise FakeInvalidArgument(f"unsupported outbox zero-reap join SQL: {sql!r}")
+        after_on = normalized.removeprefix(expected_select_from)
+        on_clause, where_clause = after_on.split(" WHERE ", 1)
+        on_conjuncts = [re.sub(r"\s*=\s*", "=", c.strip()) for c in _split_top_level(on_clause, " AND ")]
+        where_conjuncts = [re.sub(r"\s*=\s*", "=", c.strip()) for c in _split_top_level(where_clause, " AND ")]
+        allowed_on = {"a.authorization_id=o.authorization_id", "a.settled=true"}
+        allowed_where = {"o.authorization_id=@aid", "o.intent_kind=@kind", "a.settled=true"}
+        for conjunct in on_conjuncts:
+            if conjunct not in allowed_on:
+                raise FakeInvalidArgument(
+                    f"unsupported outbox zero-reap join ON predicate: {conjunct!r}"
+                )
+        for conjunct in where_conjuncts:
+            if conjunct not in allowed_where:
+                raise FakeInvalidArgument(
+                    f"unsupported outbox zero-reap join WHERE predicate: {conjunct!r}"
+                )
+        if (
+            "a.authorization_id=o.authorization_id" not in on_conjuncts
+            or "o.authorization_id=@aid" not in where_conjuncts
+            or "o.intent_kind=@kind" not in where_conjuncts
+        ):
+            raise FakeInvalidArgument(f"unsupported outbox zero-reap join SQL: {sql!r}")
+        pk = (p["aid"], p["kind"])
+        if txn is not None:
+            txn.read_versions.setdefault(("outbox", pk), db.settle_outbox_versions.get(pk, 0))
+            rec = txn._settle_outbox_current(pk)
+        else:
+            rec = db.settle_outbox.get(pk)
+        if rec is None:
+            return []
+        auth_rec = (
+            txn._gateway_authorization_current(p["aid"])
+            if txn is not None
+            else db.gateway_authorizations.get(p["aid"])
+        )
+        if "a.settled=true" in on_conjuncts and (auth_rec is None or not auth_rec.get("settled")):
+            auth_rec = None
+        if "a.settled=true" in where_conjuncts and (auth_rec is None or not auth_rec.get("settled")):
+            return []
+        return [[
+            *[rec.get(c) for c in OUTBOX_COLUMNS],
+            auth_rec.get("settled") if auth_rec is not None else None,
+            auth_rec.get("zero_reap_at") if auth_rec is not None else None,
+            auth_rec.get("finalized_generation_id") if auth_rec is not None else None,
+        ]]
     if "WHERE authorization_id=@aid AND intent_kind=@kind" in sql:  # get by PK
-        rec = db.settle_outbox.get((p["aid"], p["kind"]))
+        pk = (p["aid"], p["kind"])
+        if txn is not None:
+            txn.read_versions.setdefault(("outbox", pk), db.settle_outbox_versions.get(pk, 0))
+            rec = txn._settle_outbox_current(pk)
+        else:
+            rec = db.settle_outbox.get(pk)
         return [[rec.get(c) for c in OUTBOX_COLUMNS]] if rec is not None else []
     raise NotImplementedError(sql)
 
@@ -4058,16 +4876,46 @@ def _execute_sql(
     # Reaper scan: expired unsettled reservations. This must precede the generic
     # tr_settle_outbox dispatcher because the guarded scan names both tables; match
     # the more specific query first.
-    if "FROM tr_reservation WHERE settled=false AND expires_at" in sql:
+    reaper_scan = (
+        "SELECT reservation_id, authorization_id, credit_reserved_micro, key_reserved_micro "
+        "FROM tr_reservation"
+    )
+    if sql in _FROZEN_REAPER_SCANS:
+        # The frozen reference's own scan (tests/fakes/frozen_package.py),
+        # matched whole: no index, no order, and leased rows among the others.
+        frozen_out: list[list] = []
+        for rid, rec in db.reservations.items():
+            expires_at = rec.get("expires_at")
+            if (
+                rec.get("settled") or expires_at is None
+                or _utc_datetime(expires_at) >= _utc_datetime(params["now"])
+                or "NOT EXISTS" in sql and any(
+                    row.get("authorization_id") == rec.get("authorization_id")
+                    and row.get("status") in GUARD_STATUSES
+                    for row in db.settle_outbox.values()
+                )
+            ):
+                continue
+            frozen_out.append([
+                rid, rec.get("authorization_id"), rec.get("credit_reserved_micro"), rec.get("key_reserved_micro"),
+            ])
+        return frozen_out[: int(params["limit"])]
+    if reaper_scan in sql:
         _require_pred(
             sql,
-            "SELECT reservation_id, authorization_id, credit_reserved_micro, "
-            "key_reserved_micro FROM tr_reservation",
+            "FROM tr_reservation@{FORCE_INDEX=tr_reservation_by_expiry} WHERE settled=false ",
             "reaper-scan",
         )
         _require_pred(sql, "expires_at < @now", "reaper-scan")
-        _require_pred(sql, "LIMIT @limit", "reaper-scan")
-        guarded = "NOT EXISTS" in sql
+        _require_pred(
+            sql,
+            "AND NOT EXISTS (SELECT 1 FROM tr_gateway_authorization a "
+            "WHERE a.authorization_id = tr_reservation.authorization_id "
+            "AND a.lease_id IS NOT NULL)",
+            "reaper-scan-unleased",
+        )
+        _require_pred(sql, "ORDER BY expires_at, reservation_id LIMIT @limit", "reaper-scan")
+        guarded = "FROM tr_settle_outbox o" in sql
         if guarded:
             _require_pred(
                 sql,
@@ -4078,15 +4926,15 @@ def _execute_sql(
         now = params["now"]
         limit = int(params.get("limit", 100))
         out: list[list] = []
-        for rid, rec in db.reservations.items():
-            exp = rec.get("expires_at")
-            if rec.get("settled") or exp is None or _utc_datetime(exp) >= _utc_datetime(now):
+        for rid, rec in _expired_open_reservations(db, now):
+            aid = rec.get("authorization_id")
+            auth_rec = db.gateway_authorizations.get(aid) if aid is not None else None
+            if auth_rec is not None and auth_rec.get("lease_id") is not None:
                 continue
             if guarded:
                 # Model NOT EXISTS semantics before LIMIT (MF6): a dropped guard
                 # predicate must fail tests instead of letting frozen rows consume
                 # the reaper's scan window.
-                aid = rec.get("authorization_id")
                 if any(
                     row.get("authorization_id") == aid and row.get("status") in GUARD_STATUSES
                     for row in db.settle_outbox.values()
@@ -4103,6 +4951,64 @@ def _execute_sql(
             if len(out) >= limit:
                 break
         return out
+    # Leased reaper scan: expired unsettled leased reservations, earliest first.
+    if (
+        "FROM tr_reservation@{FORCE_INDEX=tr_reservation_by_expiry} "
+        "WHERE settled=false AND expires_at < @now" in sql
+    ):
+        _require_pred(
+            sql,
+            "SELECT authorization_id, credit_reserved_micro, key_reserved_micro "
+            "FROM tr_reservation@{FORCE_INDEX=tr_reservation_by_expiry} ",
+            "leased-reaper-scan",
+        )
+        _require_pred(sql, "expires_at < @now", "leased-reaper-scan")
+        _require_pred(
+            sql,
+            "AND EXISTS (SELECT 1 FROM tr_gateway_authorization a "
+            "WHERE a.authorization_id = tr_reservation.authorization_id "
+            "AND a.lease_id IS NOT NULL)",
+            "leased-reaper-scan-leased",
+        )
+        _require_pred(
+            sql,
+            "AND NOT EXISTS (SELECT 1 FROM tr_settle_outbox o "  # noqa: S608
+            "WHERE o.authorization_id = tr_reservation.authorization_id "
+            f"AND o.status IN ({_GUARD_STATUS_SQL}))",
+            "leased-reaper-scan-guard",
+        )
+        _require_pred(
+            sql,
+            "ORDER BY expires_at, reservation_id LIMIT @limit",
+            "leased-reaper-scan",
+        )
+        now = params["now"]
+        limit = int(params["limit"])
+        if limit <= 0:
+            return []
+        leased_out: list[list] = []
+        for _rid, rec in _expired_open_reservations(db, now):
+            aid = rec.get("authorization_id")
+            if aid is None:
+                continue
+            auth_rec = db.gateway_authorizations.get(aid)
+            if auth_rec is None or auth_rec.get("lease_id") is None:
+                continue
+            if any(
+                row.get("authorization_id") == aid and row.get("status") in GUARD_STATUSES
+                for row in db.settle_outbox.values()
+            ):
+                continue
+            leased_out.append(
+                [
+                    aid,
+                    rec.get("credit_reserved_micro"),
+                    rec.get("key_reserved_micro"),
+                ]
+            )
+            if len(leased_out) >= limit:
+                break
+        return leased_out
     # tr_settle_outbox (durable settle outbox) — modeled explicitly so a guard/
     # column/status typo makes a test FAIL rather than silently matching a
     # generic branch (the substring-collision hazard the design flags).
@@ -4488,9 +5394,9 @@ def _execute_sql(
             for pk in keys
         ]
         rows = [row for row in rows if row is not None]
-        if "pk" in params:
+        if "@pk" in sql:
             rows = [row for row in rows if row.get("workspace_id") == params["pk"]]
-        if "workspace_id" in params:
+        if "@workspace_id" in sql:
             rows = [
                 row for row in rows if row.get("workspace_id") == params["workspace_id"]
             ]
@@ -4593,16 +5499,16 @@ def _execute_sql(
                 _require_pred(sql, f"WHERE {pk_col}=@pk", what)
                 _require_pred(sql, "shard>=0 AND shard<@shard_count", what)
                 _require_pred(sql, "ORDER BY shard", what)
-            if "@ws" in sql and "ws" in params:
+            if "@ws" in sql:
                 items = [(pk, rec) for pk, rec in items if rec.get(pk_col) == params["ws"]]
                 if "shard=@shard" in sql:
                     items = [(pk, rec) for pk, rec in items if rec.get("shard", 0) == params["shard"]]
-            if f"WHERE {pk_col}=@{pk_col}" in sql and pk_col in params:
+            if f"WHERE {pk_col}=@{pk_col}" in sql:
                 # The watermark reads name the tenant by column, not @pk.
                 items = [(pk, rec) for pk, rec in items if rec.get(pk_col) == params[pk_col]]
                 if "ORDER BY shard" in sql:
                     items.sort(key=lambda item: int(item[1].get("shard", 0)))
-            if "@pk" in sql and "pk" in params:
+            if "@pk" in sql:
                 items = [(pk, rec) for pk, rec in items if rec.get(pk_col) == params["pk"]]
                 if "shard=0" in sql.replace(" ", ""):
                     items = [(pk, rec) for pk, rec in items if rec.get("shard", 0) == 0]

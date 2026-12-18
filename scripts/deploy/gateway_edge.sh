@@ -51,11 +51,21 @@ preflight() {
   local target_regions=()
   IFS=',' read -r -a target_regions <<<"$targets"
   for target in "${target_regions[@]}"; do
+    local describe_status=0
     gc run services describe trusted-router --region "$target" --format=json \
-      >"${STATE_DIR}/${target}.service.json"
+      >"${STATE_DIR}/${target}.service.json" 2>/dev/null || describe_status=$?
+    if [ "$describe_status" -ne 0 ]; then
+      echo "ERROR: cannot read service trusted-router in ${target} (exit ${describe_status})" >&2
+      return 1
+    fi
     revision="$(config revision --input "${STATE_DIR}/${target}.service.json")"
+    describe_status=0
     gc run revisions describe "$revision" --region "$target" --format=json \
-      >"${STATE_DIR}/${target}.revision.json"
+      >"${STATE_DIR}/${target}.revision.json" 2>/dev/null || describe_status=$?
+    if [ "$describe_status" -ne 0 ]; then
+      echo "ERROR: cannot read revision ${revision} in ${target} (exit ${describe_status})" >&2
+      return 1
+    fi
     gc compute network-endpoint-groups describe trusted-router-control-neg \
       --region "$target" --format=json >"${STATE_DIR}/${target}.neg.json"
   done

@@ -63,6 +63,7 @@ PROVIDER_NAME_TO_SLUG: dict[str, str] = {
     "Meta": "meta",
     "Anthropic": "anthropic",
     "OpenAI": "openai",
+    "Onton": "onton",
     "Google": "google-vertex",
     "Google Vertex": "google-vertex",
     "Google Vertex AI": "google-vertex",

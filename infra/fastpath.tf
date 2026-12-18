@@ -546,7 +546,63 @@ locals {
   #   fastpath changes since 8175510a1 are tests and test vectors. Roll back
   #   to 8175510a1 one drained node at a time; the 6cca24c2e floor above
   #   still applies.
-  fastpath_release        = "3d7a85424ecc07d4e4d6fe334825b64596cdaf29"
+  # 65dd82ae5 (#3547, #3545): no wire, schema, node flag or startup attribute
+  #   changes. #3547 changes how the auditor sizes, retries and isolates its
+  #   commits and pauses a lease's drain; docs/runbooks/fastpath-alerts.md
+  #   ("Commit budgets, quarantine and repeated commit failures", "The
+  #   auditor's minute summary line") has the limits, the four new alert kinds
+  #   and what to do for each. infra/fastpath_alerts.tf is applied before this
+  #   pin. It also tags commits fastpath-commit-v2 and asks for their stats,
+  #   leaves unchanged holds unwritten, checks commit results more strictly
+  #   before acking, and refuses a shard past 63 (MAX_CREDIT_SHARDS) in the
+  #   store's readCreditRows, readLeaseMoney and readGranted. #3545 adds
+  #   fastpathctl lease-id-backfill and lease-census, run only by hand, and
+  #   moves the node's key loading to internal/frontdoor with the same checks.
+  #   Take it on ONE node first and pass the canary gate
+  #   (docs/runbooks/fastpath-deploy.md, "One-node canary gate for auditor
+  #   commit budgets") before the other node and then the load generator. Roll
+  #   back to 3d7a85424, never below it once a node has run this release: that
+  #   release reads the several packs a lease may now have and tells an absent
+  #   row from a failed read.
+  # 0a9419f01 (#3563, #3566): the first of two releases for a heartbeat's
+  #   token counts and endpoint (docs/runbooks/fastpath-deploy.md, "A record
+  #   field the auditors must read first"). Every reader takes them, and the
+  #   two defaults that write them (RecordFullHeartbeat, AnswerReapSnapshot)
+  #   are off, so ordinary traffic has the same records and answers as on
+  #   65dd82ae5. No schema, policy member, node flag or startup attribute
+  #   changes. What else changes on a node:
+  #   - the auditor refuses a commit that writes a hold whose snapshot is not
+  #     whole, never reaps a hold with no snapshot that no hand-off listed,
+  #     and stops a drain at a zero reap whose row disagrees with its hold.
+  #     It checks a winner pack and a stored reap more strictly, and reads
+  #     one more row by primary key to confirm a zero reap.
+  #     fastpathctl audit lists such holds, so each workspace with a
+  #     lease is audited with this release's own fastpathctl before the pin;
+  #   - a front door refuses a heartbeat with a number missing or null, and
+  #     reads an owner's answer strictly: one that breaks the rules is an
+  #     owner not reached;
+  #   - a drain row the auditor cannot apply is logged once a lease, and
+  #     raises the existing unappliable_record alert.
+  #   Other fastpath changes since 65dd82ae5 are tests, the canary gate's test
+  #   package and test vectors. Both nodes and the load generator must run this
+  #   release before the next one, with both defaults on, is pinned. Roll back
+  #   to 65dd82ae5 one drained node at a time, and only until that next release
+  #   has run on any node.
+  # 8e2c7e611 (#3569, #3578): the second of the two. What changes on a node:
+  #   - both defaults are on: an owner keeps a heartbeat's token counts and
+  #     endpoint in its records, and a front door answers a reap with
+  #     SnapshotSeq and, for a hold a heartbeat with counts reached, Snapshot.
+  #     The control plane reads both since #3568 and sends no counts until
+  #     TR_FASTPATH_HEARTBEAT_FIELDS is set, only once every node runs this;
+  #   - an owner that refuses a request for want of lease room asks for a
+  #     lease with twice the room the request needs, not once, on top of the
+  #     spend it counted before and within the same minimum and maximum
+  #     (docs/design/fast-admission-widening.md, "Amended 2026-12-16").
+  #   No schema, policy member, node flag or startup attribute changes. Once
+  #   any node has run this, no node goes below 0a9419f01. Roll back to
+  #   0a9419f01, one drained node at a time, and only while the control plane
+  #   does not send the counts.
+  fastpath_release        = "8e2c7e6117bf678a93a52836e8108487236eb143"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -564,6 +620,18 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "8e2c7e6117bf678a93a52836e8108487236eb143" = {
+      fastpath   = "00050954a206cf6fe1a98296fd0cd813bdb30b1560fc514e440fb1820d608105"
+      sha256sums = "811d53b38fc56630248142f98b7d508464c2c4d30385d0b1c96c5288898e42f0"
+    }
+    "0a9419f019468072032e1ab501eba1b52c13c779" = {
+      fastpath   = "5459587de7c5c17b4af6ab5ef03aba685ed3cc5b450176b5fa6840a3ca32b70b"
+      sha256sums = "3aceb8c2b1d394b487314f6ecfaca4cd3dbb8b722938ce9dc6822904e5136d7c"
+    }
+    "65dd82ae5b8c925c6190f225aaa9b7d20b623767" = {
+      fastpath   = "88740214f41bf597854f3aa60b81fe02a65fec0808dfa26062e8c2e86a34cb66"
+      sha256sums = "4d48bcfc7b5a7e60a83812abe97a48261ae99a96a0bfc71eb1fb5cd747df659f"
+    }
     "3d7a85424ecc07d4e4d6fe334825b64596cdaf29" = {
       fastpath   = "fb6785899946341d0851391aeae28611277dfe2721de4d9a95204d970ad951a4"
       sha256sums = "89af1f72e9e07e07804f5e967dc12d67b21b411bb27806855e56bf8045ab3e40"

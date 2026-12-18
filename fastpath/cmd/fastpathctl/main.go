@@ -43,8 +43,9 @@
 // credit shard's reservation is its live leases' donors' remaining
 // allocation, each lease's allocation and consumption its donors' sums, and
 // the debt marks as the headroom has them), to each shard's usage not below
-// what the retained leases booked on it, and to each lease's retained packs: one winner
-// per authorization, their charges summing to what the lease booked; read
+// what the retained leases booked on it, to each lease's retained packs: one winner
+// per authorization, their charges summing to what the lease booked, and to its
+// open holds: each one the auditor can reap (Store.CheckHolds); read
 // only, with the
 // workspace's status and sums (credits, usage, reservations, leases by state,
 // what the leases booked) beside: exit 0 when the rows keep them, 3 with each
@@ -862,6 +863,11 @@ func (e runEnv) run(ctx context.Context, args []string, out io.Writer,
 			return 1, err
 		}
 		problems = append(problems, below...)
+		holds, err := s.CheckHolds(ctx, workspace)
+		if err != nil {
+			return 1, err
+		}
+		problems = append(problems, holds...)
 		if *funded >= 0 && sums.Credits != *funded {
 			problems = append(problems, fmt.Sprintf("the credit rows hold %d credits, and the workspace was funded %d",
 				sums.Credits, *funded))

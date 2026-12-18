@@ -652,7 +652,7 @@ async def test_github_callback_creates_session(github_client: TestClient) -> Non
     ("gh@example.com", 29, 0),
     ("gh@example.com", 0, 0),
     ("gh@example.com", None, 0),
-    ("andreakennedy364852@hotmail.com", 400, 0),
+    ("farmsignup364852@hotmail.com", 400, 0),
     ("Someone@HOTMAIL.co.uk", 400, 0),
 ])
 async def test_github_signup_records_account_age_and_gates_starter_credit(
@@ -1509,6 +1509,16 @@ def test_console_workspace_selector_rejects_open_redirect(
     assert selected.headers["location"] == "/console/api-keys"
 
 
+def test_console_byok_rejects_environment_references(console_session: tuple[TestClient, str]) -> None:
+    client, _ = console_session
+    response = client.post(
+        "/console/byok", data={"provider": "mistral", "secret_ref": "env://TEST_OPERATOR"},
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    assert response.headers["location"] == "/console/byok?error=secret_ref"
+
+
 def test_console_byok_form_stores_only_secret_reference_and_hint(
     console_session: tuple[TestClient, str],
 ) -> None:
@@ -1517,7 +1527,7 @@ def test_console_byok_form_stores_only_secret_reference_and_hint(
         "/console/byok",
         data={
             "provider": "mistral",
-            "secret_ref": "env://MISTRAL_API_KEY",
+            "api_key": "synthetic-mistral-test-key",
             "key_hint": "mis...1234",
         },
         follow_redirects=False,

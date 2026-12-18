@@ -196,11 +196,14 @@ PROVIDER_SLUGS = [
     "hixtube",
     "muna",
     "negbeta",
+    "onton",
     "particle",
     "primalabs",
     "liquid",
     "lyber",
     "doubleword",
+    "hetzner",
+    "lithosai",
     "coralbricks",
     "boundless",
     "zro",
@@ -235,6 +238,8 @@ PROVIDER_SLUGS = [
 # Product adapters own independent availability and prices. Aliases here map
 # Python module names to public provider identities, never across products.
 _PRICING_RESULT_PROVIDER_ALIASES: dict[str, tuple[str, ...]] = {
+    # One manifest-only feed. The public preview is projected at ingestion.
+    "onton": ("onton", "stealth"),
     "amazon_bedrock": ("amazon-bedrock",),
     "nextbit_eu": ("nextbit-eu",),
     "system1models": ("decisionmodelsio",),

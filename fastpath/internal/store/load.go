@@ -111,25 +111,68 @@ type querier interface {
 func readPacks(ctx context.Context, q querier, ref LeaseRef, operation string) ([]Pack, error) {
 	var packs []Pack
 	err := q.QueryWithOptions(ctx, spanner.Statement{
-		SQL: `SELECT commit_version, pack, work_done_at FROM tr_lease_winners
+		SQL: `SELECT commit_version, pack, winner_count, work_done_at FROM tr_lease_winners
 		       WHERE workspace_id = @w AND lease_id = @l ORDER BY commit_version`,
 		Params: ref.params(),
 	}, spanner.QueryOptions{RequestTag: tag(operation)}).Do(func(row *spanner.Row) error {
 		var p Pack
 		var body []byte
-		if err := row.Columns(&p.CommitVersion, &body, &p.WorkDoneAt); err != nil {
+		var winnerCount int64
+		if err := row.Columns(&p.CommitVersion, &body, &winnerCount, &p.WorkDoneAt); err != nil {
 			return err
 		}
-		var decoded pack
-		if err := json.Unmarshal(body, &decoded); err != nil {
+		winners, err := decodePackStrict(body, winnerCount)
+		if err != nil {
 			return fmt.Errorf("store: pack %d of %v: %w", p.CommitVersion, ref, err)
 		}
-		if decoded.Version != 1 {
-			return fmt.Errorf("store: pack %d of %v has version %d", p.CommitVersion, ref, decoded.Version)
+		won := make(map[string]bool, len(winners))
+		for _, w := range winners {
+			if won[w.AuthorizationID] {
+				return fmt.Errorf("store: pack %d of %v decides an authorization twice", p.CommitVersion, ref)
+			}
+			won[w.AuthorizationID] = true
 		}
-		p.Winners = decoded.Winners
+		p.Winners = winners
 		packs = append(packs, p)
 		return nil
 	})
 	return packs, err
+}
+
+var (
+	packKeys   = []string{"v", "winners"}
+	winnerKeys = []string{"a", "kind", "charge", "from_drain", "record_id", "work"}
+)
+
+// decodePackStrict decodes a tr_lease_winners.pack body, which must hold
+// winnerCount winners. A winner's work is kept raw and unread, so a malformed
+// optional snapshot in one cannot block the rest of the lease.
+func decodePackStrict(body []byte, winnerCount int64) ([]Winner, error) {
+	f := readStrict(body, packKeys, "winners")
+	f.require(f.num("v") == 1, "unsupported pack version")
+	var elems []json.RawMessage
+	list := f.raw["winners"]
+	f.require(len(list) > 0 && list[0] == '[' && json.Unmarshal(list, &elems) == nil, "winners is not an array")
+	f.require(int64(len(elems)) == winnerCount, "%d winners, and winner_count is %d", len(elems), winnerCount)
+	if f.err != nil {
+		return nil, f.err
+	}
+	winners := make([]Winner, len(elems))
+	for i, elem := range elems {
+		f := readStrict(elem, winnerKeys, "work")
+		w := Winner{AuthorizationID: f.text("a"), Kind: f.text("kind"), Charge: f.num("charge"),
+			RecordID: f.text("record_id"), Work: f.raw["work"]}
+		f.require(w.AuthorizationID != "" && w.RecordID != "", "no authorization or no record")
+		f.require(validWinnerKind(w.Kind), "unsupported kind %q", w.Kind)
+		if f.has("from_drain") {
+			v := string(f.raw["from_drain"])
+			f.require(v == "true" || v == "false", "from_drain is not a boolean")
+			w.FromDrain = v == "true"
+		}
+		if f.err != nil {
+			return nil, fmt.Errorf("winner %d: %w", i, f.err)
+		}
+		winners[i] = w
+	}
+	return winners, nil
 }

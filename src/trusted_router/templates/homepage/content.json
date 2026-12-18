@@ -214,7 +214,7 @@
     "E2EE": "Confidential compute with end-to-end encryption. The prompt stays encrypted until it reaches verified provider hardware."
   },
   "catalog": {
-    "headline": "Models and routing IDs. Every route labeled.",
+    "headline": "Models and routing IDs. Private routes available.",
     "browse_link": [
       "Browse all models →",
       "/models"

@@ -154,12 +154,13 @@ rebuild.
 ## A record field the auditors must read first
 
 A new field on a settle-log record is refused by an auditor from before
-it, which then marks the lease stopped at a gap: a heartbeat record it
-refuses leaves the settle after it acknowledged past a gap, its charge
-lost. So a new field takes two releases, and no flag. The first has every
-auditor read the field and the owner state nothing new; it is deployed as
-any release is, beside auditors from before it. The second has the owner
-state the field. It is pinned only once every member runs the first or a
+it, which passes over the record with an alert. The owner's next record
+that it can read shows the gap, and the lease stops there: a settle
+acknowledged past it has its charge lost. With no such record the lease
+can close without the one refused. So a new field takes two releases, and
+no flag. The first has every auditor read the field and the owner state
+nothing new; it is deployed as any release is, beside auditors from before
+it. The second has the owner state the field. It is pinned only once every member runs the first or a
 later one: check the release each node runs, as "Taking a pinned release"
 below does, before the pin, and if a node runs an earlier release, bring
 it to the first before the second is pinned anywhere. Nodes replaced by one apply, or one at a time,
@@ -198,6 +199,54 @@ past it, or the lease is closed), and while a hold may have a ceiling an
 owner below PR 3's cuts its stream at the hold, refused rather than
 overcharged (docs/design/fast-admission-streams.md section 12.4,
 "Rollback").
+The fourth is a heartbeat's token counts and endpoint
+(`record.Snapshot.Counts` and `Endpoint`), which a reap answers with
+beside its charge. The release that reads them (#3566) leaves two of the
+service's defaults off, and the one after it, pinned as above, turns both
+on: the owner's `RecordFullHeartbeat`, which keeps them in its heartbeat, hand-off
+and reap records, and the front door's `AnswerReapSnapshot`, which gives a
+reap's answers `SnapshotSeq` (0 for a hold no heartbeat reached) and, for a
+heartbeat that had counts, `Snapshot`. No column is added: an auditor keeps
+them in `tr_lease_hold.snapshot_usage`, behind two bytes that mark the new form.
+Pin either release on the serving nodes, one at a time, and then on
+the load generator. Before the first, audit each workspace with a lease
+with that release's own `fastpathctl`, since the one a node has installed
+does not look at the holds. On a node, with the release's commit and the
+`sha256sums` of its entry ("Pinning a release"):
+
+```bash
+(
+set -euo pipefail
+DB=projects/quill-cloud-proxy/instances/trusted-router-nam6/databases/trusted-router
+AUDIT="$(mktemp -d)"
+cd "$AUDIT"
+gcloud storage cp gs://tr-fastpath-releases-quill-cloud-proxy/fastpath/COMMIT/SHA256SUMS .
+gcloud storage cp gs://tr-fastpath-releases-quill-cloud-proxy/fastpath/COMMIT/fastpathctl .
+echo "SHA256SUMS_DIGEST  SHA256SUMS" | sha256sum -c -
+sha256sum --ignore-missing -c SHA256SUMS
+chmod +x fastpathctl
+./fastpathctl -database "$DB" audit WORKSPACE
+)
+```
+
+A digest that differs ends it before the audit, with exit 1. Pin only once
+every workspace's audit exits 0 (3 is a problem it lists). An auditor of
+that release refuses a commit that writes a hold whose snapshot is not
+whole, and never reaps a hold that has none and that no hand-off listed, so
+its lease cannot close.
+
+Once the second has run on any node, no node goes below the first: an
+auditor from before it cannot read the records and passes over them with an
+alert, so their lease stops at the gap or closes without them, and it reads
+the column's new form as the old, so that a reap's record loses the counts
+and the endpoint. Turning the two defaults off
+again is safe only while the router does not send the fields. Once it does,
+an owner with them off drops the counts, and a stream admitted then can be
+reaped without them; and step 4's last router release, whose reaper
+records what the answers say, takes one without `SnapshotSeq` as a hold
+not yet decided. So roll back in the order of "Later step 4 rollback
+sequence" (below), the senders before these two, and going forward again
+repeats its wait for older streams from the new start.
 
 The holds' tables are the same kind of gate, for the stops rather than
 the auditors: a release carrying holds is pinned, and its `fastpathctl`
@@ -205,12 +254,20 @@ and `fastpathwatch` used, only once `tr_fastpath_workspace_hold` and
 `tr_fastpath_kill` are found created or already present in a successful
 control-plane deploy's migration step ("Taking a pinned release").
 
-A field on a front door's or an owner's request (`EchoGranted` on a
-heartbeat) is refused by a node from before it, which decodes strictly. It
-is sent only when set, so nothing changes until a gateway sets it: owners
-take it before front doors, and the control plane sets it only once every
-owner and front door runs a release that takes it (check as "Taking a
-pinned release" below does).
+A field on a front door's or an owner's request (`EchoGranted`, or `Counts`
+and `Endpoint`, on a heartbeat) is refused by a node from before it, which
+decodes strictly. It is sent only when set, so nothing changes until a
+gateway sets it: owners take it before front doors, and the control plane
+sets it only once every owner and front door runs a release that takes it
+(check as "Taking a pinned release" below does). `Counts` and `Endpoint`
+wait longer: the first release of the fourth case above takes them, and its
+owners drop them. The control plane sets `TR_FASTPATH_HEARTBEAT_FIELDS` only
+once every node runs the second, with both defaults on, and the control
+plane's own readers of the answers serve everywhere. It is on (#3592). Before
+any node goes back to the release before the second, revert #3592, which sets
+it to false in `scripts/deploy/rollout.sh` and in the test that pins that line,
+and wait for that deploy in every region. Turning it on again starts step 4's
+census over ("Running the lease census" below).
 
 ## Turning the edge on
 
@@ -907,8 +964,8 @@ step done before the next starts:
    `--apply`; `shards_after` must read 3 on every shard:
 
    ```bash
-   uv run python scripts/provision_fastpath_p1_workspace.py --email joseph@jperla.com --tier 3 --identity-bypass
-   uv run python scripts/provision_fastpath_p1_workspace.py --email joseph@jperla.com --tier 3 --identity-bypass --apply
+   uv run python scripts/provision_fastpath_p1_workspace.py --email operator@example.com --tier 3 --identity-bypass
+   uv run python scripts/provision_fastpath_p1_workspace.py --email operator@example.com --tier 3 --identity-bypass --apply
    ```
 
    The production workspace holds two operator grants of $100 (provider
@@ -2403,11 +2460,12 @@ The census has two askers (`docs/design/fast-admission-terminals.md` section
    is when every router revision sent the new heartbeat fields
    (`docs/design/fast-admission-terminals.md` section 4.1, "step 4's wait for
    older streams, whose T is when every router revision sent the new fields").
-   **The router does not send those new heartbeat fields yet**
-   (`src/trusted_router/services/fastpath_heartbeat.py` still sends the
-   aggregate usage and the first-heartbeat basis). Therefore, the step 4 census
-   cannot be asked until that router release has shipped and served alone for
-   its wait; **the `lease_id` writers' rollout is not that `T`**.
+   The router sends them from the deploy of #3592
+   (`TR_FASTPATH_HEARTBEAT_FIELDS=true`), so `T` is when the last revision
+   without it stopped serving in the last region, read from the revisions that
+   serve and not from when the deploy began; **the `lease_id` writers' rollout
+   is not that `T`**. If the setting is turned off and on again, `T` is the
+   second time, and an earlier census no longer counts.
 
 The cutoff is `T` plus one minute (covering admitting-process clock error on
 `tr_gateway_authorization.created_at`). The command refuses to run earlier than
@@ -2497,3 +2555,459 @@ Exit codes and what each means:
   stdout. Printed errors contain only a short code and, where applicable, a
   lease id (never a workspace id, key, or raw row key). Inspect stderr and
   re-run.
+
+## One-node canary gate for auditor commit budgets
+
+There is no staging Spanner for the fast path. Run this gate on whichever
+production pin first introduces the auditor commit-budget, quarantine, and
+per-minute summary release (either a standalone prerequisite pin or the first
+full step-4 reader release), after:
+
+- the separate `NotFound`-mapping fix prerequisite is already deployed and
+  running on every serving node (that commit is the predecessor release; never
+  pin below it or below the retirement guard release `6cca24c2e`),
+- the complete atomic change is merged (never pin a partial split), published by
+  `.github/workflows/fastpath-release.yml`, and its `fastpath` and `sha256sums`
+  digests are verified ("Pinning a release"), and
+- `infra/fastpath_alerts.tf` (including `commit_too_large`,
+  `commit_mutation_underestimate`, `lease_quarantined`, and
+  `commit_failures_repeated`) is applied first so all four policies exist before
+  any node emits those labels.
+
+Because `Store.Commit` sets the fixed transaction tag `fastpath-commit-v2`
+(the predecessor keeps `fastpath-commit`; statement request tags remain
+`fastpath-commit`), Spanner hashes `fprint` from `transaction_tag` and isolates
+`$CANARY_NODE`'s commits in `SPANNER_SYS.TXN_STATS_TOP_10MINUTE`.
+
+**Placeholders in this section.** Set `PROJECT`, `INSTANCE`, `DATABASE`,
+`DB=projects/$PROJECT/instances/$INSTANCE/databases/$DATABASE`, `CANARY_NODE`
+and `CANARY_ZONE` (first serving node to roll), `PEER_NODE` and `PEER_ZONE`
+(second serving node, held on the predecessor release), `LOADGEN_NODE` (the
+load-generator VM), and `ADDRESS` (the serving address of the node being rolled). Inside
+single-quoted `gcloud logging read` filters below, substitute `PROJECT`,
+`CANARY_NODE`, `CHUNK_START_UTC`, and `CHUNK_END_UTC` with their literal values.
+
+**No per-node Terraform pin.** `infra/fastpath.tf` supplies one
+`fastpath-release` pin to both nodes, and the startup script installs it on
+boot. An unplanned reboot or restart of `$PEER_NODE` can take the new
+release mid-window, so the gate records and rechecks `$PEER_NODE`'s running
+executable digest and `boot_id` at both ends.
+
+**Live forced-handoff coverage is not observed.** Because normal rollouts wait
+for a retiring node to own zero open leases before reset ("For each node
+replaced" and "Taking a pinned release"), a 100-open-hold forced handoff is
+verified by the mandatory controlled integration fixture before merge rather
+than by this live gate. Live forced-handoff coverage (and its server-reported
+`CommitStats`) remains unobserved until an unplanned forced exit occurs in
+production (monitored by `commit_mutation_underestimate`, `underestimates`, and
+informational `shape_manifest_100`). **Never induce a production exit or bypass
+draining to zero open leases for this gate.**
+
+### 1. Roll `$CANARY_NODE` first
+
+Leave `$PEER_NODE` (`$PEER_ZONE`) on the deployed `NotFound`-fix
+predecessor release. Roll `$CANARY_NODE` (`$CANARY_ZONE`) using "Taking a
+pinned release" and the edge balancer drain rule in "Turning the edge on":
+
+1. Mark it leaving (`sudo systemctl kill -s USR1 fastpath`), wait for
+   `fastpathctl -database $DB node ADDRESS` to exit 0 (zero open leases), and
+   then wait for
+   `gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=$PROJECT`
+   to report the node `UNHEALTHY` followed by a further 24 seconds (the
+   authorize route's timeout).
+2. Reset it:
+   `gcloud compute instances reset $CANARY_NODE --zone=$CANARY_ZONE --project=$PROJECT`.
+3. Wait for `systemctl show google-startup-scripts -p ActiveState` to be
+   inactive and `/opt/fastpath/release` to match the pinned commit.
+4. Compare
+   `sudo sha256sum /proc/$(systemctl show fastpath -p MainPID --value)/exe /opt/fastpath/fastpath`
+   and confirm the hash equals the pinned release's `fastpath` digest.
+5. If they differ (systemd started the prior binary at boot), send `SIGUSR1`
+   (`sudo systemctl kill -s USR1 fastpath`), wait for
+   `fastpathctl -database $DB node ADDRESS` to exit 0, and wait for
+   `gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=$PROJECT`
+   to report the node `UNHEALTHY` followed by a further 24 seconds before
+   running `sudo systemctl restart fastpath`, then compare again.
+6. Verify from `$PEER_NODE` that `fastpathctl -database $DB node ADDRESS`
+   reports `"State": "serving"` and `"Live": true` at a new epoch and
+   `curl -sS -o /dev/null -w '%{http_code}\n' http://ADDRESS/owner/ping` returns
+   `204`.
+7. Verify `/opt/fastpath/loadgen` on `$CANARY_NODE` matches the pinned
+   release's verified `SHA256SUMS` and confirm no older `loadgen` process is
+   running on the node.
+
+Record `PROC_START_UTC` (`fastpath.service`'s UTC `ExecMainStartTimestamp`
+truncated down to the second) and `PROC_PID` (`MainPID`) on `$CANARY_NODE`.
+
+### 2. Record `$PEER_NODE` identity at `START_UTC` and recheck before proceeding
+
+On `$PEER_NODE`, run:
+
+```bash
+sudo sha256sum /proc/$(systemctl show fastpath -p MainPID --value)/exe && cat /proc/sys/kernel/random/boot_id
+```
+
+Confirm the start digest equals the deployed `NotFound`-fix predecessor's
+`fastpath` digest (not the new pin). Recheck that both the digest and `boot_id`
+still match the original start values at `COLLECT_UTC` **and again immediately
+before resetting `$PEER_NODE`** (including after any window extension). If
+either changed, or the start digest already matched the new pin, the
+observation is **void**.
+
+Also recheck that `$CANARY_NODE`'s `MainPID` and `ExecMainStartTimestamp`
+still match `PROC_PID` and `PROC_START_UTC` at `COLLECT_UTC` and immediately
+before proceeding.
+
+### 3. Choose the aligned window and freeze timestamps
+
+Compare aligned 10-minute UTC buckets only (do not decide on
+`TXN_STATS_TOP_MINUTE`, or on a byte aggregate in place of a bucket's own
+comparison). Let `truncate_to_minute(t)` truncate `t` down to its UTC
+minute (`:00Z`), and `minuteEnd(t) = truncate_to_minute(t) + 1m`.
+
+1. **`[START_UTC, END_UTC)`:** pick exact 10-minute UTC boundaries (`:00:00Z`,
+   `:10:00Z`, `:20:00Z`, `:30:00Z`, `:40:00Z`, `:50:00Z`) with `START_UTC`
+   strictly after `$CANARY_NODE` began serving (so the startup-partial minute
+   ends at or before `START_UTC`) and `END_UTC - START_UTC = 10m * K`
+   (`K >= 1`). Each bucket `B_j` (`j = 1..K`) has
+   `bucket_end_j = START_UTC + 10m * j` and owns the exact 10 minute-summary
+   `window_end` values `bucket_end_j - 9m .. bucket_end_j`.
+2. **`CUTOFF_UTC`:** the `window_end` of the **first** summary line with
+   `window_end >= END_UTC + 1m` and `in_flight == 0`. If `END_UTC + 1m` still
+   reports `in_flight > 0`, wait for the first subsequent `in_flight == 0` line
+   (or hold and investigate if stalled). Record `cutoff_emit_timestamp`, the
+   log entry's `timestamp` when `CUTOFF_UTC` emitted.
+3. **`FREEZE_UTC`:** once `CUTOFF_UTC` is observed, record the operator's UTC
+   timestamp `FREEZE_UTC` (current UTC time at the moment of freezing) in the
+   rollout log.
+4. **`DECISION_UTC`:** freeze an exact 1-minute-aligned (`:00Z`) UTC boundary
+   for the startup-to-decision stop checks satisfying:
+
+   ```text
+   DECISION_UTC >= max(CUTOFF_UTC + 1m, minuteEnd(cutoff_emit_timestamp), truncate_to_minute(FREEZE_UTC))
+   ```
+
+   Evaluate `truncate_to_minute(FREEZE_UTC)` against the **recorded**
+   `FREEZE_UTC`, not collection-time `now`. When `CUTOFF_UTC == END_UTC + 1m`,
+   this is at least `END_UTC + 2m`, so any failed or zero-timestamp malformed
+   attempt finishing during `CUTOFF_UTC`'s emission grace is included in
+   `CUTOFF_UTC + 1m`. When advancing after a positive-`in_flight` hold, also
+   require `DECISION_UTC' >= prior_DECISION_UTC + 1m`.
+5. **`COLLECT_UTC`:** wait until `COLLECT_UTC >= DECISION_UTC + 1m` (past
+   `DECISION_UTC + 20 s` `auditorTallyGrace`, log ingestion delay, and
+   `SPANNER_SYS` bucket lag; at least `END_UTC + 3m` when
+   `CUTOFF_UTC == END_UTC + 1m` and `DECISION_UTC == CUTOFF_UTC + 1m`).
+6. **`in_flight == 0` on `DECISION_UTC`:** require `in_flight == 0` on the
+   `DECISION_UTC` summary line as well. If `DECISION_UTC` reports
+   `in_flight > 0`, **hold**, record a new UTC freeze timestamp `FREEZE_UTC'`,
+   choose a later exact 1-minute-aligned
+   `DECISION_UTC' >= max(DECISION_UTC + 1m, truncate_to_minute(FREEZE_UTC'))`
+   while retaining the existing `[START_UTC, END_UTC)` and `CUTOFF_UTC`, wait
+   until `COLLECT_UTC' >= DECISION_UTC' + 1m`, and re-run the checks below (or
+   investigate if stalled).
+
+### 4. Query `SPANNER_SYS.TXN_STATS_TOP_10MINUTE`
+
+Run in contiguous bounded chunks of at most 1 hour (at most 6 buckets per
+chunk), setting `CHUNK_FIRST_10M_END = CHUNK_START + 10m` and
+`CHUNK_END_PLUS_10M = CHUNK_END + 10m` (using `>=` and `<`, never `BETWEEN`),
+at low priority with `--timeout=15s` and `--format=json` (preserving unrounded
+`avg_bytes`; do not use `ROUND()`):
+
+```bash
+gcloud spanner databases execute-sql $DATABASE \
+  --instance=$INSTANCE --project=$PROJECT \
+  --priority=low --timeout=15s --format=json --sql="
+SELECT interval_end, fprint, transaction_tag,
+       attempt_count, commit_attempt_count, commit_abort_count,
+       commit_retry_count, commit_failed_precondition_count,
+       avg_bytes, avg_participants, avg_commit_latency_seconds
+FROM SPANNER_SYS.TXN_STATS_TOP_10MINUTE
+WHERE transaction_tag = 'fastpath-commit-v2'
+  AND interval_end >= TIMESTAMP 'CHUNK_FIRST_10M_END'
+  AND interval_end < TIMESTAMP 'CHUNK_END_PLUS_10M'
+ORDER BY interval_end
+LIMIT 50"
+```
+
+Assert every chunk returns strictly fewer than 50 rows (else **hold**). Report
+raw `commit_abort_count`, `commit_retry_count`, and
+`commit_failed_precondition_count` alongside each bucket (`commit_abort_count`
+includes transactions aborted before `Commit`, which add to `attempt_count` and
+not to `commit_attempt_count`; `TXN_STATS_TOP_10MINUTE` has no mutation-count
+column and is top-N selective).
+
+### 5. Query `$CANARY_NODE` logs from `PROC_START_UTC` to `COLLECT_UTC`
+
+Run all three queries in contiguous non-overlapping bounded chunks of at most 1
+hour (`--limit=200` each), and assert **strictly fewer than 200 entries** per
+query (else **hold**). Plain stderr lines live in `jsonPayload.MESSAGE` and are
+not sampled by `infra/logging_sampling.tf`.
+
+```bash
+# (a) Minute summary lines (startup-partial, quiet, measured, and trailing lines
+# through DECISION_UTC; read to COLLECT_UTC so the window_end=DECISION_UTC line
+# emitted after the 20 s grace plus ingestion delay is included; match by parsed window_end=)
+gcloud logging read \
+  'logName="projects/PROJECT/logs/fastpath_journal" AND labels."unit"="fastpath.service" AND labels."compute.googleapis.com/resource_name"="CANARY_NODE" AND jsonPayload.MESSAGE:"fastpath auditor: window_end=" AND timestamp>="CHUNK_START_UTC" AND timestamp<"CHUNK_END_UTC"' \
+  --project=$PROJECT --limit=200 --format='table(insertId,timestamp,jsonPayload.MESSAGE)'
+
+# (b) Structured alerts from PROC_START_UTC to COLLECT_UTC
+gcloud logging read \
+  'logName="projects/PROJECT/logs/fastpath_journal" AND labels."unit"="fastpath.service" AND labels."compute.googleapis.com/resource_name"="CANARY_NODE" AND labels.fastpath_alert:* AND timestamp>="CHUNK_START_UTC" AND timestamp<"CHUNK_END_UTC"' \
+  --project=$PROJECT --limit=200 --format='table(timestamp,labels.fastpath_alert,jsonPayload.subject,jsonPayload.message)'
+
+# (c) Diagnostic slow-round, commit-failure, and watchdog lines from PROC_START_UTC to COLLECT_UTC
+gcloud logging read \
+  'logName="projects/PROJECT/logs/fastpath_journal" AND labels."unit"="fastpath.service" AND labels."compute.googleapis.com/resource_name"="CANARY_NODE" AND (jsonPayload.MESSAGE:"auditor: a round of commits took " OR jsonPayload.MESSAGE:"auditor: spanner commit failed:" OR jsonPayload.MESSAGE:"has been under way " OR jsonPayload.MESSAGE:"service: the process had not stopped") AND timestamp>="CHUNK_START_UTC" AND timestamp<"CHUNK_END_UTC"' \
+  --project=$PROJECT --limit=200 --format='table(timestamp,jsonPayload.MESSAGE)'
+```
+
+Also run query (b) without
+`AND labels."compute.googleapis.com/resource_name"="CANARY_NODE"` in 1-hour
+chunks (strictly fewer than 200 entries each) so alerts on `$PEER_NODE` are
+visible. Query (c)'s failure and slow-round lines are rate-limited to 1 per
+30 s per key; query (a)'s exact integer counters and query (b)'s alerts are
+authoritative. Because query (a) filters by log-entry `timestamp`, deduplicate
+strictly by `insertId` only if a manual retry overlaps chunk edges, then match
+lines by their parsed `window_end=` through `DECISION_UTC`; two distinct
+`insertId` entries sharing any `window_end` fail the completeness check, and if any later summary line returned before `COLLECT_UTC`
+shows a stop condition, hold as well. See `fastpath-alerts.md` ("The auditor's
+minute summary line") for every field's definition.
+
+Also check the auditor subscription's `oldest_unacked_message_age` (against
+`fastpath_auditor_lag` at 120 s / 60 s), redelivery counts, Spanner
+high-priority CPU against the 45% alarm
+(`scripts/deploy/spanner-alerts/high-priority-cpu.yaml`), and
+`fastpath-read-drain-since` latency via `SPANNER_SYS.QUERY_STATS_TOP_*` on
+multi-pack leases (against `DrainOverdue = 10 m`).
+
+### 6. Reconcile each 10-minute bucket (`B_1..B_K`)
+
+For each bucket `B_j`, sum its 10 `period_s=60` lines (`bucket_end_j - 9m ..
+bucket_end_j`) for `node_attempts`, `node_skipped`, `node_successes`, and
+`node_est_bytes_sum`, and write
+`node_invocations = node_attempts - node_skipped` (actual `Store.Commit`
+invocations). A bucket `B_j` is **reconciled** iff:
+
+1. The complete startup-to-decision sequence check (including `CUTOFF_UTC`)
+   passes (step 7, stop condition (c)), so `B_j` has exactly 10 complete,
+   parseable `period_s=60` lines with no missing, partial, or duplicate lines.
+2. Every line passes all accounting identities and zero-error/zero-late checks
+   (step 7, stop conditions (a) through (c)).
+3. `TXN_STATS_TOP_10MINUTE` has **exactly 1** row with
+   `interval_end == bucket_end_j` and
+   `transaction_tag == 'fastpath-commit-v2'`, or none if
+   `node_invocations == 0`, with all selected columns non-null and every
+   measurement finite and not negative.
+4. Aborts and retries balance within the bucket:
+   `commit_retry_count < attempt_count` (or both `0`),
+   `commit_abort_count == commit_retry_count`, and
+   `attempt_count - commit_retry_count <= commit_attempt_count <= attempt_count`.
+5. `transactions == node_invocations`, where
+   `transactions = attempt_count - commit_retry_count` (both `0` without a
+   row). The Spanner client retries an aborted attempt inside the node's one
+   invocation, and Spanner counts each attempt; without the retries its count
+   is of the transactions the node asked for.
+6. `avg_bytes * attempt_count <= node_est_bytes_sum`, and, for
+   `node_successes > 0`, `avg_bytes * node_successes <= node_est_bytes_sum`
+   (unrounded; empirical corroboration of the byte-estimation model, not proof
+   of a per-transaction maximum).
+
+**A commit under way at an edge.** The node counts a commit by its commit
+timestamp and Spanner when it completes, so one commit can be missing from its
+own bucket and extra in the next. Two neighbouring buckets `B_j` and `B_j+1`
+that meet items 1 to 4 but not 5 are reconciled together iff
+`transactions - node_invocations` is `-1` in `B_j` and `+1` in `B_j+1`, and the
+node's `bucket_end_j` line has `successes > 0`, with `node_invocations > 0` in
+`B_j+1` too. Each still meets item 6 alone.
+With `written = avg_bytes * attempt_count`, the commit that left `B_j` must also
+fit, whichever it was and whatever it wrote:
+
+- `written_j <= node_est_bytes_sum_j - est_bytes_max` of the `bucket_end_j`
+  line: what stayed fits without the largest estimate it can have lost.
+- `written_j + written_j+1 <= node_est_bytes_sum_j`: the bytes of the commit are
+  in `B_j+1`, so the two hold all that `B_j`'s own commits wrote.
+
+Every other difference holds: one in the other direction, one that the next
+bucket does not cancel, a larger one, and one at `START_UTC` or `END_UTC`. These
+are totals, so they cannot prove that the missing commit and the extra one are
+the same, or that the aborts and retries of item 4 are.
+
+**Retries.** `commit_retry_count` must be at most 5% of `transactions` in each
+bucket, or 3 if that is more, and at most 2% over the window. Healthy auditors
+stayed under 3% in any bucket and under 0.5% in any hour of four days (measured
+2026-12-16). More means that the commits contend or that Spanner is in trouble,
+and the release may be the cause.
+
+### 7. Decision rule
+
+Roll `$PEER_NODE` only when **Clear** holds. On active failures or quota
+rejections, roll `$CANARY_NODE` back to the `NotFound`-fix predecessor via
+pin revert (below).
+
+- **Void:** `$PEER_NODE`'s executable digest or `boot_id` changed between
+  the original `START_UTC` and the recheck at `COLLECT_UTC` or immediately
+  before resetting `$PEER_NODE`, or its start digest already matched the
+  new pin.
+- **Stop (hold on `$CANARY_NODE`):**
+  - *(a) Mutation underestimate:* on any summary line from `L_0` through
+    `DECISION_UTC` (inclusive, including the startup-partial minute, or any
+    later line returned before `COLLECT_UTC`), `underestimates > 0`, or any
+    `commit_mutation_underestimate` alert.
+  - *(b) Disqualifying failures, malformed results, cancellations, restarts, or
+    alerts (integrity-alert hold):* across `L_0..DECISION_UTC` (including
+    startup-partial, trailing-to-`CUTOFF_UTC`, and
+    `CUTOFF_UTC + 1m .. DECISION_UTC` lines, plus any later line returned before
+    `COLLECT_UTC`) and alerts from `PROC_START_UTC` through `COLLECT_UTC`:
+    `$CANARY_NODE`'s `MainPID` or `ExecMainStartTimestamp` changed;
+    `failures > 0`, `malformed > 0`, `skipped > 0`; any `lease_quarantined`
+    alert (including `code=pack_cell_limit`), any `commit_failures_repeated`
+    alert, any unexplained `commit_too_large` alert, any unexplained
+    `refusals > 0` (recognized conditional refusals; the evaluator holds on
+    every one, and its reason `conditional refusal` alone may be passed with
+    the explanation in the rollout log); or **any unresolved
+    `audit_fault`, `fault_usage`, `gap`, or other existing auditor integrity
+    alert** (`unreadable_record`, `unappliable_record`, `record_of_no_lease`,
+    `unreadable_pending_work`, `fleet_audit_fault`, or `other`, including alerts
+    in the unfiltered cross-node query (b)). A successful commit can pass
+    `acceptCommitResults` and supply valid `CommitStats` while publishing
+    `AuditFault` or `Faults`, and `stopAtGap` can raise `gap` after a
+    dirty-prefix commit succeeds, without incrementing `failures`, `malformed`,
+    `underestimates`, or `refusals`. Follow the incident procedures in
+    `fastpath-alerts.md` (`fastpathctl -database $DB status WORKSPACE` and
+    `fastpathctl -database $DB audit WORKSPACE`, turning off the
+    affected workspace where required); **write down in the rollout log any
+    determination that a historical or unrelated alert does not implicate the
+    candidate before proceeding.**
+  - *(c) Truncated, missing, late, null, or irreconcilable evidence:* any SQL
+    query returns 50 rows or any logging query returns 200 entries; any summary
+    line in `L_0..DECISION_UTC` (or returned before `COLLECT_UTC`) fails to
+    parse or violates `attempts == successes + failures + skipped`,
+    `sum(failure_classes) == failures`, `stats_callbacks == successes`,
+    `stats_missing_callbacks == 0`, `stats_nil == 0`,
+    `accepted_entries == committed_leases + refusals + malformed`,
+    `est_bytes_max <= est_bytes_sum <= attempts * est_bytes_max`,
+    `late_attempts >= 0`, `in_flight >= 0`, or cumulative `late_total`
+    monotonicity (`L_0.late_total == L_0.late_attempts`,
+    `L_k.late_total == L_{k-1}.late_total + L_k.late_attempts`, or more across
+    a line missing after `DECISION_UTC`); no `CUTOFF_UTC`
+    line (first line with `window_end >= END_UTC + 1m` and `in_flight == 0`) is
+    present (keep waiting, or hold and investigate if stalled); `FREEZE_UTC` is
+    not recorded, or `DECISION_UTC` is not on an exact 1-minute UTC boundary
+    `>= max(CUTOFF_UTC + 1m, minuteEnd(cutoff_emit_timestamp), truncate_to_minute(FREEZE_UTC))`
+    (evaluated against the recorded `FREEZE_UTC`, not collection-time `now`, and
+    `>= prior_DECISION_UTC + 1m` when advancing), or query (a) ran before
+    `COLLECT_UTC >= DECISION_UTC + 1m`; after deduplicating by `insertId` and
+    sorting by `window_end`, the earliest line `L_0` does not have `period_s` in
+    `0..59` and `minuteEnd(PROC_START_UTC) <= L_0.window_end <= START_UTC`; any
+    1-minute step from `L_0.window_end` through `DECISION_UTC` (inclusive) is
+    missing; any minute appears with two distinct `insertId` entries; any line after
+    `L_0` through `DECISION_UTC` has `period_s != 60`; `late_total > 0` on
+    `CUTOFF_UTC` or `DECISION_UTC`; `in_flight > 0` on `DECISION_UTC`
+    (intermediate lines need only `in_flight >= 0`; hold, record a new
+    `FREEZE_UTC'`, choose a later aligned `DECISION_UTC'` retaining
+    `[START_UTC, END_UTC)` and `CUTOFF_UTC`, wait until
+    `COLLECT_UTC' >= DECISION_UTC' + 1m`, and re-check `L_0..DECISION_UTC'`,
+    alerts/diagnostics through `COLLECT_UTC'`, and process identities); zero
+    active reconciled buckets (`sum(node_successes) == 0` across `B_1..B_K`); or
+    any bucket is not reconciled by step 6, alone or with one neighbour; or
+    retries exceed step 6's limit in a bucket or over the window.
+  - *(d) Per-bucket byte-model discrepancy:* step 6's item 6 fails in any
+    bucket.
+  - *(e) Liveness, watchdog, or CPU regression:* from `PROC_START_UTC` through
+    `COLLECT_UTC` (covering `L_0..DECISION_UTC`), any watchdog termination
+    (`has been under way `, `ErrCommitStalled`, or
+    `service: the process had not stopped`), monotonically growing
+    `pending_count`, `pending_bytes`, or `oldest_delivery_age_ms` (or
+    `fastpath_auditor_lag`) (never falling across the observation and rising
+    in at least three minute-to-minute steps; one or two late upticks are
+    work in flight), or Spanner high-priority CPU approaching or
+    breaching the 45% alarm
+    (`scripts/deploy/spanner-alerts/high-priority-cpu.yaml`).
+- **Count mismatch or retries:** if the only reason to hold is that the last bucket, which
+  has a row, differs by `-1` with `successes > 0` on its last line, a commit may
+  have been under way at `END_UTC`: extend `END_UTC` one bucket, past the cap
+  below if need be, and evaluate again.
+  Otherwise hold and find the transaction that one side cannot account for.
+  `SPANNER_SYS.TXN_STATS_TOP_MINUTE` has the same columns by the minute for 6
+  hours. For retries, find what aborted the commits: lock contention
+  (`SPANNER_SYS.LOCK_STATS_TOP_10MINUTE`), a schema change, high CPU or a network
+  fault. Neither is waived, and `START_UTC` never moves past a bucket that
+  failed. If the investigation clears the release, record it in the rollout
+  log, repeat step 1 on `$CANARY_NODE`, and observe from its new
+  `PROC_START_UTC`.
+- **Extend and 60-minute quiet-window cap (do not roll `$PEER_NODE` yet):**
+  no void or stop condition fired (so `sum(node_successes) >= 1`), but summing
+  **only inside reconciled buckets `B_1..B_K`** of the current window yields `0`
+  for either `shape_charged_accounting` (transaction with at least one accepted
+  lease having at least one winner with `Charge > 0`) or `shape_return_heavy`
+  (transaction with at least 5 executed positive return operations that actually
+  released money in the winning transaction callback, counted once per operation
+  even across multiple donors, summed across accepted leases).
+  `shape_manifest_100` is informational only and does not gate rollout. Extend
+  `END_UTC` in aligned 10-minute UTC increments, keeping additional SQL and log
+  queries in bounded 1-hour chunks (strictly fewer than 50 rows / 200 entries),
+  waiting for the new `CUTOFF_UTC`, recording a new `FREEZE_UTC` and freezing a
+  new aligned `DECISION_UTC`, waiting until `COLLECT_UTC >= DECISION_UTC + 1m`,
+  and re-checking `L_0..DECISION_UTC` continuity, `in_flight == 0` on
+  `DECISION_UTC` (advancing if positive while keeping the extended window and
+  its `CUTOFF_UTC`), alerts/failures (including integrity alerts), and process
+  identities, until both shapes are `>= 1` or the current aligned window reaches
+  **60 minutes** (`K = 6` aligned 10-minute buckets). If after 60 minutes either
+  shape is still `0` with no void or stop condition (and
+  `sum(node_successes) >= 1`), record `"not observed"` for the missing shape(s)
+  along with `START_UTC`, `END_UTC`, `CUTOFF_UTC`, `FREEZE_UTC`, `DECISION_UTC`,
+  and reconciled bucket counts in the rollout log, and proceed. Also record live
+  forced-handoff coverage (`shape_manifest_100`) as `"not observed"` unless an
+  unplanned forced handoff organically reported `>= 1` inside reconciled
+  buckets. **Never** induce a production exit for the gate, and **never** waive
+  `sum(node_successes) == 0`.
+- **Clear:** only when no void or stop condition holds, the extend rule is
+  satisfied, and both nodes' process identities (step 2) pass an immediate
+  pre-rollout recheck, roll `$PEER_NODE` (`$PEER_ZONE`) using every sub-step of
+  step 1. Before repeating step 1's commands for the peer, apply these role
+  substitutions: replace `$CANARY_NODE` with `$PEER_NODE`, `$CANARY_ZONE` with
+  `$PEER_ZONE`, `ADDRESS` with `$PEER_NODE`'s serving address, and run sub-step
+  6's verification from `$CANARY_NODE` instead of `$PEER_NODE` (the canary-only
+  `PROC_START_UTC` and `PROC_PID` capture after step 1 is not needed). Wait,
+  before both the reset
+  (`gcloud compute instances reset $PEER_NODE --zone=$PEER_ZONE --project=$PROJECT`)
+  and any second restart, for `fastpathctl -database $DB node ADDRESS` to exit 0
+  and for
+  `gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=$PROJECT`
+  to report `UNHEALTHY` followed by a further 24 seconds. Then update
+  `$LOADGEN_NODE`.
+
+### 8. Update `$LOADGEN_NODE` and rollback note
+
+`$LOADGEN_NODE` runs no `fastpath` systemd unit and joins no membership:
+do not run `systemctl show fastpath -p MainPID`, `SIGUSR1`, or
+`fastpathctl -database $DB node` on it. Because `ignore_changes = [metadata_startup_script]`
+means it may hold an older startup script that skips digest verification,
+checking `/opt/fastpath/release` alone is not enough:
+
+1. Inspect and quiesce running jobs (`pgrep -af 'loadgen|fastpathwatch'`).
+2. Update the installation after applying the pin (reset the VM, replace via
+   `terraform apply -replace` if its startup script predates verification, or
+   run `sudo google_metadata_script_runner startup` once quiesced).
+3. Download and verify the pinned release's `SHA256SUMS` against
+   `fastpath-release-sums-sha256`, verify `sha256sum /opt/fastpath/loadgen`
+   matches its `SHA256SUMS` line, and verify `/opt/fastpath/release` matches the
+   pin.
+4. Confirm no older `loadgen` process remains active (and any later `loadgen`
+   process's `/proc/<pid>/exe` matches `/opt/fastpath/loadgen`).
+
+To roll back a standalone prerequisite pin before later step-4 releases run,
+open a pin PR setting `local.fastpath_release` back to the deployed
+`NotFound`-fix predecessor release (never below `6cca24c2e` or the `NotFound`
+fix; keep the predecessor entry in `local.fastpath_release_digests`), apply
+Terraform, and roll each serving node on the new pin one at a time using step 1
+(substituting that node's name for `$CANARY_NODE`, its zone for `$CANARY_ZONE`,
+its serving address for `ADDRESS`, and the other serving node as the sub-step 6
+verifier, and waiting for `fastpathctl -database $DB node ADDRESS` exit 0 plus
+edge backend `UNHEALTHY` and a further 24 seconds before each reset and any
+second restart) plus `$LOADGEN_NODE`.
+Multi-pack `tr_lease_winners` rows remain readable by the predecessor release.
+Keep the four new alert policies in `infra/fastpath_alerts.tf` until the source
+change is reverted (they are inert when unemitted).

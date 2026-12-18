@@ -11,6 +11,10 @@ from __future__ import annotations
 
 from trusted_router.provider_contracts import TASK_INPUT_PROVIDER_MODELS
 
+# QUILL-ROUTER-PC: Crusoe streams one decision token over the chat API.
+# It can answer an uptime probe, but cannot generate sustained text.
+SINGLE_TOKEN_ROUTES = frozenset({("crusoe", "nvidia/nemotron-3.5-decision")})
+
 # Monitor our primary Featherless offering, not every community checkpoint.
 # Old catalog names remain callable even when outside this rotation.
 FEATHERLESS_MONITORED = frozenset({
@@ -46,9 +50,9 @@ def rotation_candidates(
         if (endpoint.provider, endpoint.model_id) == ("scaledown", "scaledown/toolcall"):
             # This probe streams text. Toolcall needs functions and cannot stream.
             continue
-        if (
-            not include_task_input
-            and (endpoint.provider, endpoint.model_id) in TASK_INPUT_PROVIDER_MODELS
+        route = (endpoint.provider, endpoint.model_id)
+        if not include_task_input and (
+            route in TASK_INPUT_PROVIDER_MODELS or route in SINGLE_TOKEN_ROUTES
         ):
             continue
         if provider_model_retired(

@@ -75,6 +75,7 @@ locals {
     "trustedrouter-gmi-api-key",
     "trustedrouter-greenference-api-key",
     "trustedrouter-grok-api-key",
+    "trustedrouter-hetzner-api-key",
     "trustedrouter-hixtube-api-key",
     "trustedrouter-inception-api-key",
     "trustedrouter-inceptron-api-key",
@@ -86,6 +87,7 @@ locals {
     "trustedrouter-krea-api-key",
     "trustedrouter-lightning-api-key",
     "trustedrouter-liquid-api-key",
+    "trustedrouter-lithosai-api-key",
     "trustedrouter-ltx-api-key",
     "trustedrouter-lyber-api-key",
     "trustedrouter-lyceum-api-key",
@@ -106,6 +108,7 @@ locals {
     "trustedrouter-novita-api-key",
     "trustedrouter-nscale-api-key",
     "trustedrouter-nvidia-nim-api-key",
+    "trustedrouter-onton-api-key",
     "trustedrouter-openai-api-key",
     "trustedrouter-parasail-api-key",
     "trustedrouter-particle-api-key",
@@ -162,7 +165,7 @@ resource "google_secret_manager_secret_iam_member" "direct_provider_secret_reade
     for pair in setproduct(keys(local.direct_provider_secret_readers), local.direct_provider_secret_ids) :
     "${pair[0]}/${pair[1]}" => { reader = pair[0], secret_id = pair[1] }
     # These keys are bootstrapped inside the measured workload; deploy needs no key bytes.
-    if !(pair[0] == "deploy" && contains(["trustedrouter-perceptron-inc-api-key", "trustedrouter-doubleword-api-key"], pair[1]))
+    if !(pair[0] == "deploy" && contains(["trustedrouter-perceptron-inc-api-key", "trustedrouter-doubleword-api-key", "trustedrouter-hetzner-api-key", "trustedrouter-lithosai-api-key", "trustedrouter-onton-api-key"], pair[1]))
   }
 
   project   = local.gcp_project_id

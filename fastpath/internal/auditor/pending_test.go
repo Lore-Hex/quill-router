@@ -3,18 +3,28 @@ package auditor
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
+	"runtime"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"cloud.google.com/go/spanner"
+	sppb "cloud.google.com/go/spanner/apiv1/spannerpb"
+	"google.golang.org/protobuf/types/known/structpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/settlelog"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
@@ -1428,91 +1438,123 @@ func sweepWith(t testing.TB, s *sweepStore, workers int, alert func(string, stri
 // them, as the sweep did before it had workers. A lease the sweep held for
 // the next page, whose read then failed, is still worked.
 func TestASweepWorksLeasesAtOnceEachInItsOrder(t *testing.T) {
-	const leases, packs, workers = 6, 3, 3
-	s := newSweepStore(leases, packs, workers)
-	sweepWith(t, s, workers, nil)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.peak != workers || s.overlap {
-		t.Fatalf("%d packs worked at once at most, want %d; two of one lease at once: %v", s.peak, workers, s.overlap)
-	}
-	if len(s.marked) != leases*packs {
-		t.Fatalf("the sweep returned with %d packs done of %d", len(s.marked), leases*packs)
-	}
-	byLease := map[store.LeaseRef][]int64{}
-	for _, m := range s.marked {
-		byLease[m.Ref] = append(byLease[m.Ref], m.CommitVersion)
-	}
-	for ref, versions := range byLease {
-		if !slices.Equal(versions, []int64{1, 2, 3}) || s.loads[ref] != 1 {
-			t.Fatalf("%s: packs worked %v, its packs read %d times; want [1 2 3], once", ref.LeaseID, versions,
-				s.loads[ref])
+	bubble.Test(t, func(t *testing.T) {
+		const leases, packs, workers = 6, 3, 3
+		s := newSweepStore(leases, packs, workers)
+		sweepWith(t, s, workers, nil)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.peak != workers || s.overlap {
+			t.Fatalf("%d packs worked at once at most, want %d; two of one lease at once: %v", s.peak, workers, s.overlap)
 		}
-	}
-	if len(byLease) != leases {
-		t.Fatalf("%d leases worked, want %d", len(byLease), leases)
-	}
-
-	one := newSweepStore(leases, packs, 1)
-	sweepWith(t, one, 1, nil)
-	if !slices.Equal(one.marked, one.rows) || one.peak != 1 {
-		t.Fatalf("one worker: %v at most %d at once, want %v", one.marked, one.peak, one.rows)
-	}
-
-	failing := newSweepStore(leases, packs, 1)
-	failing.failPage = 2
-	sweepWith(t, failing, workers, nil)
-	slices.SortFunc(failing.marked, func(a, b store.PendingPack) int {
-		if keyAfter(a, b) {
-			return 1
+		if len(s.marked) != leases*packs {
+			t.Fatalf("the sweep returned with %d packs done of %d", len(s.marked), leases*packs)
 		}
-		return -1
+		byLease := map[store.LeaseRef][]int64{}
+		for _, m := range s.marked {
+			byLease[m.Ref] = append(byLease[m.Ref], m.CommitVersion)
+		}
+		for ref, versions := range byLease {
+			if !slices.Equal(versions, []int64{1, 2, 3}) || s.loads[ref] != 1 {
+				t.Fatalf("%s: packs worked %v, its packs read %d times; want [1 2 3], once", ref.LeaseID, versions,
+					s.loads[ref])
+			}
+		}
+		if len(byLease) != leases {
+			t.Fatalf("%d leases worked, want %d", len(byLease), leases)
+		}
+
+		one := newSweepStore(leases, packs, 1)
+		sweepWith(t, one, 1, nil)
+		if !slices.Equal(one.marked, one.rows) || one.peak != 1 {
+			t.Fatalf("one worker: %v at most %d at once, want %v", one.marked, one.peak, one.rows)
+		}
+
+		failing := newSweepStore(leases, packs, 1)
+		failing.failPage = 2
+		sweepWith(t, failing, workers, nil)
+		slices.SortFunc(failing.marked, func(a, b store.PendingPack) int {
+			if keyAfter(a, b) {
+				return 1
+			}
+			return -1
+		})
+		if !slices.Equal(failing.marked, failing.rows[:4]) {
+			t.Fatalf("the second page's read failed: %v worked, want the first page's, %v", failing.marked, failing.rows[:4])
+		}
 	})
-	if !slices.Equal(failing.marked, failing.rows[:4]) {
-		t.Fatalf("the second page's read failed: %v worked, want the first page's, %v", failing.marked, failing.rows[:4])
-	}
 }
 
 // TestTheDefaultIsTwoWorkers: a sweep with Workers 0 works two leases'
 // packs at once, never more, though more leases wait: pack work spreads out
 // rather than bursting into Spanner beside the live settles.
 func TestTheDefaultIsTwoWorkers(t *testing.T) {
-	if DefaultPendingWorkers != 2 {
-		t.Fatalf("the default workers %d, want 2", DefaultPendingWorkers)
-	}
-	const leases = 6
-	// The gate opens once every lease is under way, or two seconds after
-	// the first mark: so more workers than two would all be seen at once.
-	s := newSweepStore(leases, 1, leases)
-	sweepWith(t, s, 0, nil)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.peak != 2 || len(s.marked) != leases {
-		t.Fatalf("the default: %d packs worked at once at most, %d done; want 2, %d", s.peak, len(s.marked), leases)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		if DefaultPendingWorkers != 2 {
+			t.Fatalf("the default workers %d, want 2", DefaultPendingWorkers)
+		}
+		const leases = 6
+		// The gate opens once every lease is under way, or two seconds after
+		// the first mark: so more workers than two would all be seen at once.
+		s := newSweepStore(leases, 1, leases)
+		sweepWith(t, s, 0, nil)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.peak != 2 || len(s.marked) != leases {
+			t.Fatalf("the default: %d packs worked at once at most, %d done; want 2, %d", s.peak, len(s.marked), leases)
+		}
+	})
 }
 
 // TestWorkersTellOneAtATime: workers that each tell of a winner whose work
 // cannot be read are heard one at a time, as one sweep was.
 func TestWorkersTellOneAtATime(t *testing.T) {
-	s := newSweepStore(4, 1, 1)
-	s.unreadable = true
-	var in, told atomic.Int32
-	var overlap atomic.Bool
-	sweepWith(t, s, 4, func(_, what string) {
-		if what != AlertUnreadableWork {
-			t.Errorf("told %s", what)
+	bubble.Test(t, func(t *testing.T) {
+		s := newSweepStore(4, 1, 1)
+		s.unreadable = true
+		var in, told atomic.Int32
+		var overlap atomic.Bool
+		var first sync.Once
+		sweepWith(t, s, 4, func(_, what string) {
+			if what != AlertUnreadableWork {
+				t.Errorf("told %s", what)
+			}
+			if in.Add(1) > 1 {
+				overlap.Store(true)
+			}
+			// The first is heard until the other three wait to be, or are
+			// heard with it.
+			first.Do(func() {
+				for !overlap.Load() && lockWaiters("auditor.NewPending.") < 3 {
+					runtime.Gosched()
+				}
+			})
+			in.Add(-1)
+			told.Add(1)
+		})
+		if overlap.Load() || told.Load() != 4 {
+			t.Fatalf("told %d times, two at once: %v", told.Load(), overlap.Load())
 		}
-		if in.Add(1) > 1 {
-			overlap.Store(true)
-		}
-		time.Sleep(20 * time.Millisecond)
-		in.Add(-1)
-		told.Add(1)
 	})
-	if overlap.Load() || told.Load() != 4 {
-		t.Fatalf("told %d times, two at once: %v", told.Load(), overlap.Load())
+}
+
+// lockWaiters is how many goroutines wait for a mutex in a function whose
+// name holds fn.
+func lockWaiters(fn string) int {
+	buf := make([]byte, 1<<20)
+	held := runtime.Stack(buf, true)
+	for held == len(buf) {
+		buf = make([]byte, 2*len(buf))
+		held = runtime.Stack(buf, true)
 	}
+	n := 0
+	for g := range strings.SplitSeq(string(buf[:held]), "\n\n") {
+		header, frames, _ := strings.Cut(g, "\n")
+		if strings.Contains(header, "[sync.Mutex.Lock") && strings.Contains(frames, fn) {
+			n++
+		}
+	}
+	return n
 }
 
 // BenchmarkASweep sweeps 8 leases' packs, two each of 100 settles, through
@@ -1540,4 +1582,504 @@ func BenchmarkASweep(b *testing.B) {
 			b.ReportMetric(float64(reads)/float64(packs), "store-reads/pack")
 		})
 	}
+}
+
+// goodCounts is a valid counts field, so that only the endpoint beside it is bad.
+const goodCounts = `"counts":{"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"input_tokens":1,"output_tokens":0,"price_tier_input_tokens":0,"reasoning_tokens":0},`
+
+func TestPendingWorkIsolationOffline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), guard)
+	defer cancel()
+	leaseID := store.NewLeaseID()
+	pRef := store.LeaseRef{Workspace: "ws-iso", LeaseID: leaseID}
+	aBad, err := store.NewAuthorizationID(leaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aGood, err := store.NewAuthorizationID(leaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aLater, err := store.NewAuthorizationID(leaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bodyBad := append([]byte(`{"v":1,"lease":"`+leaseID+`","a":"`+aBad+`","est":100,"charge":5,"at":"2026-10-08T12:05:00Z","snap":1,"boot":"`+base64.StdEncoding.EncodeToString(boot)+`","endpoint":"bad`), 0xff, '"', '}')
+	dBad := sha256.Sum256(bodyBad)
+	bodyGood := encoded(map[string]any{"a": aGood, "boot": boot})
+	dGood := sha256.Sum256(bodyGood)
+	bodyLater := encoded(map[string]any{"a": aLater, "boot": boot})
+	dLater := sha256.Sum256(bodyLater)
+
+	b64Bad := base64.StdEncoding.EncodeToString(dBad[:])
+	b64Good := base64.StdEncoding.EncodeToString(dGood[:])
+	b64Later := base64.StdEncoding.EncodeToString(dLater[:])
+
+	workRawFF := append([]byte(`{"v":1,"est":100,"digest":"`+b64Bad+`","snap":1,`+goodCounts+`"endpoint":"bad`), 0xff, '"', '}')
+	workLoneSurr := []byte(`{"v":1,"est":100,"digest":"` + b64Bad + `","snap":1,` + goodCounts + `"endpoint":"\uD800"}`)
+	workBadCounts := []byte(`{"v":1,"est":100,"digest":"` + b64Bad + `","snap":1,"counts":"bad","endpoint":"ep-1"}`)
+	workNegCounts := []byte(`{"v":1,"est":100,"digest":"` + b64Bad + `","snap":1,"counts":{"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"input_tokens":-1,"output_tokens":0,"price_tier_input_tokens":0,"reasoning_tokens":0},"endpoint":"ep-1"}`)
+	workBadSnap := []byte(`{"v":1,"est":100,"digest":"` + b64Bad + `","snap":"bad"}`)
+
+	// Control: unmarshaling malformed counts or snap into Work fails (proving pendingWork is required).
+	for _, raw := range [][]byte{workBadCounts, workNegCounts, workBadSnap} {
+		var w Work
+		if err := json.Unmarshal(raw, &w); err == nil {
+			t.Fatalf("control: json.Unmarshal(%s) into Work unexpectedly succeeded", raw)
+		}
+	}
+
+	runVariant := func(t *testing.T, badWork []byte, wantV1Done bool) {
+		t.Helper()
+		pack1 := append([]byte(`{"v":1,"winners":[{"a":"`+aBad+`","kind":"reap","charge":5,"record_id":"o2","work":`), badWork...)
+		pack1 = append(pack1, []byte(`},{"a":"`+aGood+`","kind":"settle","charge":10,"record_id":"o3","work":{"v":1,"est":100,"digest":"`+b64Good+`"}}]}`)...)
+		pack2 := []byte(`{"v":1,"winners":[{"a":"` + aLater + `","kind":"settle","charge":20,"record_id":"o4","work":{"v":1,"est":100,"digest":"` + b64Later + `"}}]}`)
+
+		type rowPack struct {
+			version int64
+			body    []byte
+			count   int64
+			done    bool
+		}
+		var mu sync.Mutex
+		packs := []*rowPack{{1, pack1, 2, false}, {2, pack2, 1, false}}
+		staged := map[string][]byte{aBad: bodyBad, aGood: bodyGood, aLater: bodyLater}
+		written := map[string][]byte{} // auth+"/"+kind -> body
+
+		fake, client := storetest.StartFakeSpanner(t)
+		s, err := store.New(client, store.Config{LiveFor: time.Hour, Window: 30 * time.Second, Skew: 2 * time.Second,
+			PublishDeadline: 5 * time.Second, MaxLife: 5 * time.Minute, Grace: time.Minute, Allowance: 1_000_000, RequiredTier: 3})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fake.SetHandlers(storetest.FakeHandlers{
+			StreamingRead: func(req *sppb.ReadRequest, stream sppb.Spanner_StreamingReadServer) error {
+				mu.Lock()
+				defer mu.Unlock()
+				switch req.GetTable() {
+				case "tr_lease":
+					meta := fake.BeginMetadata(req.GetTransaction(), []*sppb.StructType_Field{storetest.Field("state", sppb.TypeCode_STRING)})
+					return storetest.SendRows(stream, meta, [][]*structpb.Value{{storetest.StrVal("draining")}}, nil)
+				case "tr_lease_staged":
+					fields := []*sppb.StructType_Field{
+						storetest.Field("authorization_id", sppb.TypeCode_STRING),
+						storetest.Field("record_digest", sppb.TypeCode_BYTES),
+						storetest.Field("workspace_id", sppb.TypeCode_STRING),
+						storetest.Field("lease_id", sppb.TypeCode_STRING),
+						storetest.Field("body", sppb.TypeCode_BYTES),
+						storetest.Field("message_id", sppb.TypeCode_STRING),
+						storetest.Field("publish_time", sppb.TypeCode_TIMESTAMP),
+					}
+					meta := fake.BeginMetadata(req.GetTransaction(), fields)
+					var rows [][]*structpb.Value
+					for _, k := range req.GetKeySet().GetKeys() {
+						auth := k.GetValues()[0].GetStringValue()
+						if b, ok := staged[auth]; ok {
+							sumB := sha256.Sum256(b)
+							rows = append(rows, []*structpb.Value{
+								storetest.StrVal(auth), storetest.BytesVal(sumB[:]),
+								storetest.StrVal(pRef.Workspace), storetest.StrVal(pRef.LeaseID),
+								storetest.BytesVal(b), storetest.StrVal("m-" + auth),
+								storetest.StrVal(start.Format(time.RFC3339Nano)),
+							})
+						}
+					}
+					return storetest.SendRows(stream, meta, rows, nil)
+				default:
+					return fmt.Errorf("unexpected read table %s", req.GetTable())
+				}
+			},
+			ExecuteStreamingSql: func(req *sppb.ExecuteSqlRequest, stream sppb.Spanner_ExecuteStreamingSqlServer) error {
+				mu.Lock()
+				defer mu.Unlock()
+				sql := req.GetSql()
+				meta := fake.BeginMetadata(req.GetTransaction(), nil)
+				if meta.Transaction != nil {
+					meta.Transaction.ReadTimestamp = timestamppb.New(start)
+				} else if req.GetTransaction().GetSingleUse() != nil {
+					meta.Transaction = &sppb.Transaction{ReadTimestamp: timestamppb.New(start)}
+				}
+				switch {
+				case strings.Contains(sql, "FROM tr_lease_winners"):
+					meta.RowType = &sppb.StructType{Fields: []*sppb.StructType_Field{
+						storetest.Field("commit_version", sppb.TypeCode_INT64),
+						storetest.Field("pack", sppb.TypeCode_BYTES),
+						storetest.Field("winner_count", sppb.TypeCode_INT64),
+						storetest.Field("work_done_at", sppb.TypeCode_TIMESTAMP),
+					}}
+					var rows [][]*structpb.Value
+					for _, pk := range packs {
+						doneVal := storetest.NullVal()
+						if pk.done {
+							doneVal = storetest.StrVal(start.Format(time.RFC3339Nano))
+						}
+						rows = append(rows, []*structpb.Value{
+							storetest.Int64Val(pk.version), storetest.BytesVal(pk.body), storetest.Int64Val(pk.count), doneVal,
+						})
+					}
+					return storetest.SendRows(stream, meta, rows, nil)
+				case strings.Contains(sql, "FROM tr_lease@{FORCE_INDEX=tr_lease_by_id}"):
+					meta.RowType = &sppb.StructType{Fields: []*sppb.StructType_Field{
+						storetest.Field("workspace_id", sppb.TypeCode_STRING),
+						storetest.Field("state", sppb.TypeCode_STRING),
+						storetest.Field("close_kind", sppb.TypeCode_STRING),
+					}}
+					return storetest.SendRows(stream, meta, [][]*structpb.Value{{
+						storetest.StrVal(pRef.Workspace), storetest.StrVal("draining"), storetest.NullVal(),
+					}}, nil)
+				default:
+					return fmt.Errorf("unexpected SQL: %s", sql)
+				}
+			},
+			ExecuteSql: func(_ context.Context, req *sppb.ExecuteSqlRequest) (*sppb.ResultSet, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				if strings.Contains(req.GetSql(), "UPDATE tr_lease_winners SET work_done_at") {
+					v, err := strconv.ParseInt(req.GetParams().GetFields()["v"].GetStringValue(), 10, 64)
+					if err != nil {
+						return nil, err
+					}
+					var n int64
+					for _, pk := range packs {
+						if pk.version == v && !pk.done {
+							pk.done = true
+							n = 1
+						}
+					}
+					return storetest.DMLResult(n, fake.BeginMetadata(req.GetTransaction(), nil)), nil
+				}
+				return nil, fmt.Errorf("unexpected ExecuteSql: %s", req.GetSql())
+			},
+			Commit: func(_ context.Context, req *sppb.CommitRequest) (*sppb.CommitResponse, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				for _, m := range req.GetMutations() {
+					if iu := m.GetInsertOrUpdate(); iu != nil && iu.GetTable() == "tr_lease_record" {
+						cols := iu.GetColumns()
+						colIdx := map[string]int{}
+						for i, c := range cols {
+							colIdx[c] = i
+						}
+						for _, vals := range iu.GetValues() {
+							auth := vals.GetValues()[colIdx["authorization_id"]].GetStringValue()
+							kind := vals.GetValues()[colIdx["kind"]].GetStringValue()
+							body, err := base64.StdEncoding.DecodeString(vals.GetValues()[colIdx["body"]].GetStringValue())
+							if err != nil {
+								return nil, err
+							}
+							written[auth+"/"+kind] = body
+						}
+					}
+				}
+				return &sppb.CommitResponse{CommitTimestamp: timestamppb.New(start)}, nil
+			},
+		})
+
+		var alerts []string
+		p, err := NewPending(PendingConfig{
+			Store: s, Records: &fakeTopic{}, Every: time.Hour, Limit: 10, Wait: time.Second,
+			Alert: func(auth, what string) { alerts = append(alerts, auth+":"+what) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.work(ctx, leaseWork{ref: pRef, versions: []int64{1, 2}})
+
+		mu.Lock()
+		v1Done, v2Done := packs[0].done, packs[1].done
+		mu.Unlock()
+		if v1Done != wantV1Done || !v2Done {
+			t.Fatalf("done=(v1:%v, v2:%v), want (%v, true); alerts=%v", v1Done, v2Done, wantV1Done, alerts)
+		}
+		if wantV1Done {
+			if len(alerts) != 0 {
+				t.Fatalf("unexpected alerts: %v", alerts)
+			}
+			for _, pair := range []struct {
+				auth string
+				body []byte
+			}{{aBad, bodyBad}, {aGood, bodyGood}, {aLater, bodyLater}} {
+				for _, kind := range []string{"generation", "activity"} {
+					if got := written[pair.auth+"/"+kind]; !bytes.Equal(got, pair.body) {
+						t.Errorf("written %s/%s mismatch", pair.auth, kind)
+					}
+				}
+			}
+		} else {
+			if !slices.Equal(alerts, []string{aBad + ":" + AlertUnreadableWork}) {
+				t.Fatalf("alerts = %v, want [%s:%s]", alerts, aBad, AlertUnreadableWork)
+			}
+			for _, kind := range []string{"generation", "activity"} {
+				if got := written[aLater+"/"+kind]; !bytes.Equal(got, bodyLater) {
+					t.Errorf("written %s/%s mismatch", aLater, kind)
+				}
+			}
+		}
+
+		// Disposition fails closed for aBad only; succeeds for aGood and aLater.
+		if d, err := s.Disposition(ctx, aBad); err == nil {
+			t.Fatalf("Disposition(aBad) unexpectedly succeeded: %+v", d)
+		}
+		if d, err := s.Disposition(ctx, aGood); err != nil || d.Outcome != "settled" || d.Cost.Int64 != 10 {
+			t.Fatalf("Disposition(aGood) = %+v %v", d, err)
+		}
+		if d, err := s.Disposition(ctx, aLater); err != nil || d.Outcome != "settled" || d.Cost.Int64 != 20 {
+			t.Fatalf("Disposition(aLater) = %+v %v", d, err)
+		}
+	}
+
+	t.Run("raw_0xff_endpoint", func(t *testing.T) { runVariant(t, workRawFF, true) })
+	t.Run("lone_surrogate_endpoint", func(t *testing.T) { runVariant(t, workLoneSurr, true) })
+	t.Run("bad_counts_string", func(t *testing.T) { runVariant(t, workBadCounts, true) })
+	t.Run("neg_counts", func(t *testing.T) { runVariant(t, workNegCounts, true) })
+	t.Run("bad_snap_type", func(t *testing.T) { runVariant(t, workBadSnap, true) })
+	t.Run("work_null", func(t *testing.T) { runVariant(t, []byte("null"), false) })
+}
+
+func TestPendingWorkIsolationEmulator(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	ctx := context.Background()
+	runVariant := func(t *testing.T, makeBadWork func(b64Digest string) []byte, wantV1Done bool) {
+		t.Helper()
+		db, err := emulator.Database(ctx, storetest.UniqueID("piso")[:20], nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		f := newRuntimeFixtureOn(t, db)
+		newAuth := func() string {
+			a, err := store.NewAuthorizationID(f.ref.LeaseID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return a
+		}
+		aBad, aGood, aLater := newAuth(), newAuth(), newAuth()
+		bodyBad := append([]byte(`{"v":1,"lease":"`+f.ref.LeaseID+`","a":"`+aBad+`","est":100,"charge":5,"at":"2026-10-08T12:05:00Z","snap":1,"boot":"`+base64.StdEncoding.EncodeToString(boot)+`","endpoint":"bad`), 0xff, '"', '}')
+		dBad := sha256.Sum256(bodyBad)
+		bodyGood := encoded(map[string]any{"a": aGood, "boot": boot})
+		dGood := sha256.Sum256(bodyGood)
+		bodyLater := encoded(map[string]any{"a": aLater, "boot": boot})
+		dLater := sha256.Sum256(bodyLater)
+
+		ld, err := f.s.Load(ctx, f.ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l, err := Load(f.ref, ld, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h1 := hb(1, aBad, 1, 5)
+		h1.Lease = f.ref.LeaseID
+		r1 := owner(2, record.Reap)
+		r1.Lease, r1.Auth, r1.Estimate, r1.Charge, r1.SnapshotSeq, r1.Digest = f.ref.LeaseID, aBad, 100, 5, 1, dBad[:]
+		s1 := settle(3, aGood, 10, 0)
+		s1.Lease, s1.Digest = f.ref.LeaseID, dGood[:]
+		apply(t, l, Applied, h1, r1, s1)
+		res, _, err := f.s.Commit(ctx, []store.CommitRequest{l.Request()})
+		if err != nil || res[0].Refused != "" {
+			t.Fatalf("commit v1: %+v %v", res, err)
+		}
+		_ = l.Committed(res[0])
+
+		s2 := settle(4, aLater, 20, 0)
+		s2.Lease, s2.Digest = f.ref.LeaseID, dLater[:]
+		apply(t, l, Applied, s2)
+		res, _, err = f.s.Commit(ctx, []store.CommitRequest{l.Request()})
+		if err != nil || res[0].Refused != "" {
+			t.Fatalf("commit v2: %+v %v", res, err)
+		}
+
+		// Overwrite pack v1's bytes to embed the malformed work for aBad.
+		badWork := makeBadWork(base64.StdEncoding.EncodeToString(dBad[:]))
+		pack1 := append([]byte(`{"v":1,"winners":[{"a":"`+aBad+`","kind":"reap","charge":5,"record_id":"o2","work":`), badWork...)
+		pack1 = append(pack1, []byte(`},{"a":"`+aGood+`","kind":"settle","charge":10,"record_id":"o3","work":{"v":1,"est":100,"digest":"`+base64.StdEncoding.EncodeToString(dGood[:])+`"}}]}`)...)
+		if _, err := db.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
+			_, err := txn.Update(ctx, spanner.Statement{
+				SQL:    `UPDATE tr_lease_winners SET pack = @p WHERE workspace_id = @w AND lease_id = @l AND commit_version = 1`,
+				Params: map[string]any{"p": pack1, "w": f.ref.Workspace, "l": f.ref.LeaseID},
+			})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		stager, err := NewStager(f.s, func(string, string) {})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, pair := range []struct {
+			auth string
+			body []byte
+		}{{aBad, bodyBad}, {aGood, bodyGood}, {aLater, bodyLater}} {
+			stager.Handle(ctx, &fakeStaged{auth: pair.auth, kind: settlelog.FullRecord, data: pair.body})
+		}
+
+		var alerts []string
+		p, err := NewPending(PendingConfig{
+			Store: f.s, Records: &fakeTopic{}, Every: time.Hour, Limit: 10, Wait: time.Second,
+			Alert: func(auth, what string) { alerts = append(alerts, auth+":"+what) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.work(ctx, leaseWork{ref: f.ref, versions: []int64{1, 2}})
+
+		packs, _, err := f.s.LoadWinners(ctx, f.ref)
+		if err != nil || len(packs) != 2 {
+			t.Fatalf("LoadWinners: %+v %v", packs, err)
+		}
+		if packs[0].WorkDoneAt.Valid != wantV1Done || !packs[1].WorkDoneAt.Valid {
+			t.Fatalf("done=(%v,%v), want (%v,true); alerts=%v", packs[0].WorkDoneAt.Valid, packs[1].WorkDoneAt.Valid, wantV1Done, alerts)
+		}
+		if wantV1Done {
+			if len(alerts) != 0 {
+				t.Fatalf("unexpected alerts: %v", alerts)
+			}
+			for _, pair := range []struct {
+				auth string
+				body []byte
+			}{{aBad, bodyBad}, {aGood, bodyGood}, {aLater, bodyLater}} {
+				recs := leaseRecords(t, db, pair.auth)
+				if !bytes.Equal(recs["generation"].Body, pair.body) || !bytes.Equal(recs["activity"].Body, pair.body) {
+					t.Errorf("records for %s not written verbatim", pair.auth)
+				}
+			}
+			// Malformed optional snapshot in v1 does not block CloseLease either.
+			if ok, _, err := f.s.OwnerMarkDraining(ctx, grantee, f.ref); err != nil || !ok {
+				t.Fatalf("OwnerMarkDraining: %v %v", ok, err)
+			}
+			ldClose, err := f.s.Load(ctx, f.ref)
+			if err != nil {
+				t.Fatalf("Load for close: %v", err)
+			}
+			lc, err := Load(f.ref, ldClose, 2*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ft := tick(1, ldClose.Lease.FenceTime.Time.Add(2*time.Second))
+			ft.Lease = f.ref.LeaseID
+			if _, err := lc.Apply(ft, start); err != nil {
+				t.Fatal(err)
+			}
+			cres, _, err := f.s.Commit(ctx, []store.CommitRequest{lc.Request()})
+			if err != nil || cres[0].Refused != "" {
+				t.Fatalf("commit boundary: %+v %v", cres, err)
+			}
+			_, drainRead, err := f.s.ReadDrainSince(ctx, f.ref, time.Time{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			closed, err := f.s.CloseLease(ctx, f.ref, cres[0].NewVersion, drainRead, ldClose.Lease.Expiry.Add(time.Hour))
+			if err != nil || closed.Refused != "" {
+				t.Fatalf("CloseLease: %+v %v", closed, err)
+			}
+		} else if !slices.Equal(alerts, []string{aBad + ":" + AlertUnreadableWork}) {
+			t.Fatalf("alerts = %v", alerts)
+		}
+		if d, err := f.s.Disposition(ctx, aBad); err == nil {
+			t.Fatalf("Disposition(aBad) unexpectedly succeeded: %+v", d)
+		}
+		if d, err := f.s.Disposition(ctx, aGood); err != nil || d.Outcome != "settled" || d.Cost.Int64 != 10 {
+			t.Fatalf("Disposition(aGood) = %+v %v", d, err)
+		}
+		if d, err := f.s.Disposition(ctx, aLater); err != nil || d.Outcome != "settled" || d.Cost.Int64 != 20 {
+			t.Fatalf("Disposition(aLater) = %+v %v", d, err)
+		}
+	}
+
+	t.Run("raw_0xff", func(t *testing.T) {
+		runVariant(t, func(d string) []byte {
+			return append([]byte(`{"v":1,"est":100,"digest":"`+d+`","snap":1,`+goodCounts+`"endpoint":"bad`), 0xff, '"', '}')
+		}, true)
+	})
+	t.Run("lone_surrogate", func(t *testing.T) {
+		runVariant(t, func(d string) []byte {
+			return []byte(`{"v":1,"est":100,"digest":"` + d + `","snap":1,` + goodCounts + `"endpoint":"\uD800"}`)
+		}, true)
+	})
+	t.Run("bad_counts", func(t *testing.T) {
+		runVariant(t, func(d string) []byte {
+			return []byte(`{"v":1,"est":100,"digest":"` + d + `","snap":1,"counts":"bad","endpoint":"ep-1"}`)
+		}, true)
+	})
+	t.Run("work_null", func(t *testing.T) {
+		runVariant(t, func(string) []byte { return []byte("null") }, false)
+	})
+
+	// Corrupt pack boundary: LoadWinners rejects all; CheckWinners rejects decode errors
+	// and reports same-length intra-pack duplicate a (matching stage 2 contract).
+	t.Run("corrupt_pack_boundary", func(t *testing.T) {
+		db, err := emulator.Database(ctx, storetest.UniqueID("pcor")[:20], nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		f := newRuntimeFixtureOn(t, db)
+		ld, err := f.s.Load(ctx, f.ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l, _ := Load(f.ref, ld, 2*time.Second)
+		r1 := settle(1, "gwa-1", 10, 0)
+		r1.Lease = f.ref.LeaseID
+		r2 := settle(2, "gwa-2", 20, 0)
+		r2.Lease = f.ref.LeaseID
+		apply(t, l, Applied, r1, r2)
+		if _, _, err := f.s.Commit(ctx, []store.CommitRequest{l.Request()}); err != nil {
+			t.Fatal(err)
+		}
+		var validPack []byte
+		if err := db.Single().Query(ctx, spanner.Statement{
+			SQL:    `SELECT pack FROM tr_lease_winners WHERE workspace_id = @w AND lease_id = @l AND commit_version = 1`,
+			Params: map[string]any{"w": f.ref.Workspace, "l": f.ref.LeaseID},
+		}).Do(func(row *spanner.Row) error { return row.Column(0, &validPack) }); err != nil {
+			t.Fatal(err)
+		}
+		dupPack := bytes.Replace(slices.Clone(validPack), []byte(`"a":"gwa-2"`), []byte(`"a":"gwa-1"`), 1)
+		if len(dupPack) != len(validPack) {
+			t.Fatalf("dupPack length changed: %d vs %d", len(dupPack), len(validPack))
+		}
+		cases := []struct {
+			name        string
+			body        []byte
+			count       int64
+			checkReport bool
+		}{
+			{"truncated_work", []byte(`{"v":1,"winners":[{"a":"gwa-1","kind":"settle","charge":10,"record_id":"o1","work":{`), 1, false},
+			{"winner_count_mismatch", []byte(`{"v":1,"winners":[]}`), 1, false},
+			{"unsupported_kind", []byte(`{"v":1,"winners":[{"a":"gwa-1","kind":"bogus","charge":10,"record_id":"o1"}]}`), 1, false},
+			{"same_len_dup_a", dupPack, 2, true},
+			{"missing_charge", []byte(`{"v":1,"winners":[{"a":"gwa-1","kind":"settle","record_id":"o1"}]}`), 1, false},
+			{"dup_work", []byte(`{"v":1,"winners":[{"a":"gwa-1","kind":"settle","charge":10,"record_id":"o1","work":{},"work":{}}]}`), 1, false},
+			{"raw_ff_in_a", append([]byte(`{"v":1,"winners":[{"a":"a`), 0xff, '"', ',', '"', 'k', 'i', 'n', 'd', '"', ':', '"', 's', 'e', 't', 't', 'l', 'e', '"', ',', '"', 'c', 'h', 'a', 'r', 'g', 'e', '"', ':', '0', ',', '"', 'r', 'e', 'c', 'o', 'r', 'd', '_', 'i', 'd', '"', ':', '"', 'o', '1', '"', '}', ']', '}'), 1, false},
+			{"raw_ff_outer_key", append([]byte(`{"v":1,"winners":[],"k`), 0xff, '"', ':', '1', '}'), 0, false},
+		}
+		for _, tc := range cases {
+			if _, err := db.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
+				_, err := txn.Update(ctx, spanner.Statement{
+					SQL:    `UPDATE tr_lease_winners SET pack = @p, winner_count = @c WHERE workspace_id = @w AND lease_id = @l AND commit_version = 1`,
+					Params: map[string]any{"p": tc.body, "c": tc.count, "w": f.ref.Workspace, "l": f.ref.LeaseID},
+				})
+				return err
+			}); err != nil {
+				t.Fatalf("%s: update: %v", tc.name, err)
+			}
+			if _, _, err := f.s.LoadWinners(ctx, f.ref); err == nil {
+				t.Errorf("%s: LoadWinners unexpectedly succeeded", tc.name)
+			}
+			probs, err := f.s.CheckWinners(ctx, f.ref.Workspace)
+			if tc.checkReport {
+				if err != nil || len(probs) == 0 {
+					t.Errorf("%s: CheckWinners = (%v, %v), want reported duplicate", tc.name, probs, err)
+				}
+			} else if err == nil {
+				t.Errorf("%s: CheckWinners unexpectedly succeeded (probs=%v)", tc.name, probs)
+			}
+		}
+	})
 }

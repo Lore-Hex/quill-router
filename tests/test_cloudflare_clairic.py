@@ -31,7 +31,7 @@ RESULT = {
 }
 
 
-def discover(monkeypatch, tmp_path, *, result=RESULT, funded=True):
+def discover(monkeypatch, tmp_path, *, result=RESULT, funded=True, model=cf.CLAIRIC_MODEL):
     monkeypatch.setenv("CLOUDFLARE_WORKERS_AI_API_TOKEN", "test-key")
     monkeypatch.setenv("CLOUDFLARE_WORKERS_AI_ACCOUNT_ID", "test-account")
     monkeypatch.setenv("TR_CLOUDFLARE_WORKERS_AI_ROUTABLE", "1" if funded else "0")
@@ -44,9 +44,9 @@ def discover(monkeypatch, tmp_path, *, result=RESULT, funded=True):
         calls.append(request)
         assert request.headers["authorization"] == "Bearer test-key"
         if request.method == "GET":
-            return httpx.Response(200, json={"result": [NATIVE_ROW]})
-        assert request.url.path == "/client/v4/accounts/test-account/ai/run/" + cf.CLAIRIC_UPSTREAM
-        assert json.loads(request.content) == cf.CLAIRIC_PROBE
+            return httpx.Response(200, json={"result": [{**NATIVE_ROW, "name": "@cf/" + model}]})
+        assert request.url.path == "/client/v4/accounts/test-account/ai/run/@cf/" + model
+        assert json.loads(request.content) == {**cf.CLAIRIC_PROBE, "model": model.split("/")[1]}
         assert request.headers["cf-aig-collect-log-payload"] == "false"
         assert request.headers["cf-aig-skip-cache"] == "true"
         return httpx.Response(200, json=result)
@@ -55,7 +55,7 @@ def discover(monkeypatch, tmp_path, *, result=RESULT, funded=True):
     pricing = cf.fetch()
     cf.write_provider_manifest(pricing)
     rows = json.loads(cf.MANIFEST_PATH.read_text())["models"]
-    return pricing, next(row for row in rows if row["id"] == cf.CLAIRIC_MODEL), calls
+    return pricing, next(row for row in rows if row["id"] == model), calls
 
 
 def test_input_only_price_is_explicit_not_inferred_for_chat():
@@ -149,13 +149,22 @@ def test_authorize_requires_an_upgraded_explicit_gateway(client, monkeypatch, tm
     assert response.json()["error"]["type"] == "provider_not_supported"
 
 
-def test_settles_multi_pass_meter_exactly_once(client, monkeypatch, tmp_path):
-    _, row, _ = discover(monkeypatch, tmp_path)
+@pytest.mark.parametrize("model", [cf.CLAIRIC_MODEL, "cloudflare/clairic-flash"])
+def test_settles_multi_pass_meter_exactly_once(client, monkeypatch, tmp_path, model):
+    result = RESULT if model == cf.CLAIRIC_MODEL else {
+        "success": True,
+        "result": {**RESULT["result"], "model": "clairic-flash", "usage": {"input_tokens": 308, "output_tokens": 14}},
+    }
+    _, row, _ = discover(monkeypatch, tmp_path, model=model, result=result)
+    assert row["routable"] and row["upstream_id"] == "@cf/" + model
+    assert row["output_token_price_per_m"] == 0
+    assert provider_model_requires_exact_global_settlement(cf.SLUG, model)
+    assert not provider_model_available_from_gateway_region(cf.SLUG, model, "eu-west-1")
     serve_manifest_rows(monkeypatch, tmp_path, cf.SLUG, [row])
     key = client.post("/v1/keys", headers={"x-trustedrouter-user": "clairic-test@example.com"}, json={"name": "Clairic billing"})
     assert key.status_code == 201
     auth = client.post("/v1/internal/gateway/authorize", json={
-        "api_key_hash": key.json()["data"]["hash"], "model": cf.CLAIRIC_MODEL,
+        "api_key_hash": key.json()["data"]["hash"], "model": model,
         "estimated_input_tokens": 10, "max_output_tokens": 64, "region": "us-central1",
     })
     assert auth.status_code == 200, auth.text

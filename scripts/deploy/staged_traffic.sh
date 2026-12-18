@@ -13,6 +13,7 @@
 #     bash scripts/deploy/staged_traffic.sh <region> <new-rev> <old-rev>
 
 set -euo pipefail
+export CLOUDSDK_CORE_LOG_HTTP=false
 
 REGION="${1:?usage: $0 <region> <new-rev> <old-rev>}"
 NEW_REV="${2:?usage: $0 <region> <new-rev> <old-rev>}"
@@ -65,8 +66,13 @@ prepare_revision_drain() {
   fi
   # A tag alone does not guarantee warm capacity on a scale-to-zero revision.
   # Inspect the immutable revision floor, never change production capacity here.
+  local read_status=0
   document="$(gcloud run revisions describe "$OLD_REV" \
-    --region="$REGION" --project="$PROJECT_ID" --format=json)" || return 1
+    --region="$REGION" --project="$PROJECT_ID" --format=json 2>/dev/null)" || read_status=$?
+  if [ "$read_status" -ne 0 ]; then
+    log "cannot read old revision ${OLD_REV} in ${REGION} (exit ${read_status})"
+    return 1
+  fi
   if ! printf '%s' "$document" | python3 -c '
 import json, sys
 try:
@@ -230,7 +236,7 @@ shift_traffic() {
   if [ "$old_pct" -eq 0 ]; then
     # Mark pending before the API call: a timeout can mean traffic DID move.
     DRAIN_PENDING=1
-    if ! gcloud run services update-traffic "$SERVICE" \
+    if ! redact_addresses -- gcloud run services update-traffic "$SERVICE" \
         --region="$REGION" --project="$PROJECT_ID" \
         --to-revisions="${NEW_REV}=100" \
         --quiet; then
@@ -238,7 +244,7 @@ shift_traffic() {
       return 1
     fi
   else
-    if ! gcloud run services update-traffic "$SERVICE" \
+    if ! redact_addresses -- gcloud run services update-traffic "$SERVICE" \
         --region="$REGION" --project="$PROJECT_ID" \
         --to-revisions="${NEW_REV}=${new_pct},${OLD_REV}=${old_pct}" \
         --quiet; then
@@ -252,7 +258,7 @@ rollback_to_old() {
   local reason="$1"
   deploy_mutex_assert || return 1
   log "ROLLBACK — ${reason}; reverting to 100% ${OLD_REV}"
-  gcloud run services update-traffic "$SERVICE" \
+  redact_addresses -- gcloud run services update-traffic "$SERVICE" \
     --region="$REGION" --project="$PROJECT_ID" \
     --to-revisions="${OLD_REV}=100" \
     --quiet || return 1
@@ -448,7 +454,7 @@ if [ -z "$OLD_REV" ]; then
   # revision so the deploy completes. Subsequent deploys stage normally.
   log "no prior revision recorded; flipping straight to 100% ${NEW_REV}"
   start_final_baseline
-  if ! gcloud run services update-traffic "$SERVICE" \
+  if ! redact_addresses -- gcloud run services update-traffic "$SERVICE" \
       --region="$REGION" --project="$PROJECT_ID" \
       --to-revisions="${NEW_REV}=100" \
       --quiet; then

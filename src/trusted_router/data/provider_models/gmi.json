@@ -2,8 +2,8 @@
   "_about": "Provider-native GMI Cloud catalog. Account-visible models are intersected with GMI's official billing feed; explicitly approved routes omitted from /v1/models remain current only after an exact visible-content PONG canary succeeds.",
   "provider": "gmi",
   "source": "https://console.gmicloud.ai/api/v1/billing/model_prices",
-  "generated_at": "2026-12-15T16:51:57Z",
-  "model_count": 125,
+  "generated_at": "2026-12-17T23:56:42Z",
+  "model_count": 126,
   "models": [
     {
       "id": "z-ai/glm-5.2",
@@ -2141,7 +2141,10 @@
       "context_length": 256000,
       "input_token_price_per_m": 200000,
       "output_token_price_per_m": 1150000,
-      "cached_input_token_price_per_m": 40000
+      "cached_input_token_price_per_m": 40000,
+      "missing_since": "2026-12-17",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Qwen3.8 27B",
@@ -2679,7 +2682,9 @@
       "input_token_price_per_m": 1000000,
       "output_token_price_per_m": 2700000,
       "cached_input_token_price_per_m": 100000,
-      "routable": true
+      "routable": false,
+      "missing_since": "2026-12-17",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "DeepSeek-V4.1-Flash-1017",
@@ -3110,6 +3115,27 @@
           "cached_input_token_price_per_m": 800000
         }
       ]
+    },
+    {
+      "display_name": "DeepSeek-V4.1-Flash-1214",
+      "title": "deepseek-ai/deepseek-v4.1-flash-1214",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash-1214",
+      "upstream_id": "deepseek-ai/deepseek-v4.1-flash-1214",
+      "context_length": 1048575,
+      "input_token_price_per_m": 300000,
+      "output_token_price_per_m": 1200000,
+      "cached_input_token_price_per_m": 6000
     }
   ],
   "price_scale": "microdollars_per_million"

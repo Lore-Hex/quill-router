@@ -158,14 +158,11 @@ def require_wallet_account_creation(settings: Settings) -> None:
 def starter_credit_for_email(email: str, starter_credit_microdollars: int) -> int:
     """Starter credit a new account with this address receives.
 
-    Only addresses on a ``.com`` domain receive any: throwaway mail services sit
-    on cheap non-.com domains (.me, .cx, .xyz and country codes), and starter
-    credit is a trial, not something every address needs. Hotmail and Outlook
-    addresses (hotmail.com, outlook.com, ...) receive none either: they are free
-    to mint in bulk and carried the 2026-10-14 starter-credit farming waves.
+    Only addresses on ``.com`` or ``.ai`` domains qualify. Hotmail and Outlook
+    remain excluded after the 2026-10-14 starter-credit farming waves.
     """
     domain = email.rsplit("@", 1)[-1].strip().lower().rstrip(".")
-    if not domain.endswith(".com"):
+    if not domain.endswith((".com", ".ai")):
         return 0
     if domain.startswith(("hotmail.", "outlook.")):
         return 0

@@ -414,7 +414,7 @@ func TestLeaseCensusSkipsLeaseRetiredBetweenListAndTransaction(t *testing.T) {
 	hookRan := false
 	s.censusBeforeLease = func(r LeaseRef) {
 		hookRan = true
-		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		rctx, cancel := context.WithTimeout(ctx, guard)
 		defer cancel()
 		rr, err := s.RetireLease(rctx, r)
 		if err != nil {
@@ -464,7 +464,7 @@ func TestLeaseCensusOrdersAgainstInsertLeasedAuthorization(t *testing.T) {
 	oldCreated := cutoff.Add(-time.Second)
 
 	t.Run("insert before census is found", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), guard)
 		defer cancel()
 		s, db := ownStore(t, "cenord1")
 		t.Cleanup(s.WaitLeasedInserts)
@@ -499,7 +499,7 @@ func TestLeaseCensusOrdersAgainstInsertLeasedAuthorization(t *testing.T) {
 	})
 
 	t.Run("census before insert blocks older row", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), guard)
 		defer cancel()
 		s, db := ownStore(t, "cenord2")
 		t.Cleanup(s.WaitLeasedInserts)
@@ -548,7 +548,7 @@ func TestLeaseCensusOrdersAgainstInsertLeasedAuthorization(t *testing.T) {
 		if emulator == nil {
 			t.Skip(skipped)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), guard)
 		defer cancel()
 		dbName := storetest.UniqueID("cenord3")[:20]
 		rawDB, err := emulator.Database(ctx, dbName, nil)
@@ -606,8 +606,8 @@ func TestLeaseCensusOrdersAgainstInsertLeasedAuthorization(t *testing.T) {
 					// calling InsertLeasedAuthorization and returning a synthetic
 					// Aborted: Spanner v1.88 skips Rollback on Aborted, and the
 					// emulator allows only one active read-write transaction per
-					// database at a time, so leaving attempt 1 open can starve
-					// InsertLeasedAuthorization past its 1.5s InsertDeadline.
+					// database at a time, so leaving attempt 1 open would hold
+					// InsertLeasedAuthorization for good.
 					if cr, ok := req.(*spannerpb.CommitRequest); ok && len(cr.GetTransactionId()) > 0 {
 						_, rollbackErr = spannerpb.NewSpannerClient(cc).Rollback(ctx, &spannerpb.RollbackRequest{
 							Session:       cr.GetSession(),
@@ -740,15 +740,12 @@ func TestLeaseCensusTransactionShape(t *testing.T) {
 		priority spannerpb.RequestOptions_Priority
 		txn      *spannerpb.TransactionSelector
 		keySet   *spannerpb.KeySet
-		hasDL    bool
-		dl       time.Time
-		at       time.Time
+		bounded  bool
 	}
 	var mu sync.Mutex
 	var events []rpcEvent
 	note := func(ictx context.Context, m any) {
-		dl, hasDL := ictx.Deadline()
-		now := time.Now()
+		bounded := underDefaultTxnTimeout(ictx)
 		mu.Lock()
 		defer mu.Unlock()
 		switch r := m.(type) {
@@ -757,9 +754,7 @@ func TestLeaseCensusTransactionShape(t *testing.T) {
 				kind:     "commit",
 				txnTag:   r.GetRequestOptions().GetTransactionTag(),
 				priority: r.GetRequestOptions().GetPriority(),
-				hasDL:    hasDL,
-				dl:       dl,
-				at:       now,
+				bounded:  bounded,
 			})
 		case *spannerpb.ReadRequest:
 			events = append(events, rpcEvent{
@@ -771,9 +766,7 @@ func TestLeaseCensusTransactionShape(t *testing.T) {
 				priority: r.GetRequestOptions().GetPriority(),
 				txn:      proto.Clone(r.GetTransaction()).(*spannerpb.TransactionSelector),
 				keySet:   proto.Clone(r.GetKeySet()).(*spannerpb.KeySet),
-				hasDL:    hasDL,
-				dl:       dl,
-				at:       now,
+				bounded:  bounded,
 			})
 		case *spannerpb.ExecuteSqlRequest:
 			events = append(events, rpcEvent{
@@ -782,9 +775,7 @@ func TestLeaseCensusTransactionShape(t *testing.T) {
 				tag:      r.GetRequestOptions().GetRequestTag(),
 				priority: r.GetRequestOptions().GetPriority(),
 				txn:      proto.Clone(r.GetTransaction()).(*spannerpb.TransactionSelector),
-				hasDL:    hasDL,
-				dl:       dl,
-				at:       now,
+				bounded:  bounded,
 			})
 		}
 	}
@@ -856,13 +847,13 @@ func TestLeaseCensusTransactionShape(t *testing.T) {
 		return ""
 	}
 
-	parentCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	// The caller's own deadline, as fastpathctl's, is later than any of ours.
+	parentCtx, cancel := context.WithTimeout(context.WithValue(context.Background(), callersKey{}, true), 2*farOff)
 	defer cancel()
-	parentDL, _ := parentCtx.Deadline()
 	checkDL := func(label string, e rpcEvent) {
 		t.Helper()
-		if !e.hasDL || !e.dl.Before(parentDL.Add(-5*time.Minute)) || e.dl.Sub(e.at) > DefaultTxnTimeout+time.Second {
-			t.Fatalf("%s deadline not bounded by DefaultTxnTimeout inside parent: hasDL=%v rem=%v", label, e.hasDL, e.dl.Sub(e.at))
+		if !e.bounded {
+			t.Fatalf("%s is not bounded by DefaultTxnTimeout inside the caller's context", label)
 		}
 	}
 
@@ -1050,7 +1041,7 @@ func TestLeaseCensusNotFoundPropagatesAndErrorsSanitized(t *testing.T) {
 			name = "apply_notfound_lease"
 		}
 		t.Run(name, func(t *testing.T) {
-			sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			sctx, cancel := context.WithTimeout(ctx, guard)
 			defer cancel()
 			s, rawDB, _ := interceptedStore(t, "cennf", nil, func(_ context.Context, _ string, msg any) error {
 				if r, ok := msg.(*spannerpb.ReadRequest); ok && r.GetTable() == "tr_lease" {
@@ -1065,7 +1056,7 @@ func TestLeaseCensusNotFoundPropagatesAndErrorsSanitized(t *testing.T) {
 	}
 
 	t.Run("list_error_sanitized", func(t *testing.T) {
-		sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		sctx, cancel := context.WithTimeout(ctx, guard)
 		defer cancel()
 		s, _, _ := interceptedStore(t, "cenlisterr", nil, func(_ context.Context, _ string, msg any) error {
 			if r, ok := msg.(*spannerpb.ExecuteSqlRequest); ok && strings.Contains(r.GetSql(), "tr_lease") {
@@ -1078,28 +1069,26 @@ func TestLeaseCensusNotFoundPropagatesAndErrorsSanitized(t *testing.T) {
 	})
 
 	t.Run("per_lease_txn_timeout_enforced", func(t *testing.T) {
+		const timeout = 80 * time.Millisecond // Less than the default, which it replaces.
+		deadline := newDeadline(t)
 		s, rawDB, _ := interceptedStore(t, "centmo", nil, func(ictx context.Context, _ string, msg any) error {
 			if r, ok := msg.(*spannerpb.ReadRequest); ok && r.GetTable() == "tr_gateway_authorization" {
-				<-ictx.Done()
-				return status.FromContextError(ictx.Err()).Err()
+				return deadline.expire(ictx)
 			}
 			return nil
 		})
+		deadlinesAre(t, map[time.Duration]*manualDeadline{timeout: deadline})
 		seedLeaseState(t, rawDB, ws, lease, "open", nil, nil)
-		parentCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		sctx, cancel := context.WithTimeout(ctx, 2*farOff)
 		defer cancel()
-		began := time.Now()
-		_, err := s.LeaseCensus(parentCtx, LeaseCensusOptions{
+		_, err := s.LeaseCensus(sctx, LeaseCensusOptions{
 			T:          anchor,
 			Now:        now,
 			Apply:      true,
-			TxnTimeout: 80 * time.Millisecond,
+			TxnTimeout: timeout,
 		})
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("expected DeadlineExceeded, got %v", err)
-		}
-		if took := time.Since(began); took > 5*time.Second {
-			t.Fatalf("per-lease timeout took too long: %v", took)
 		}
 		assertCleanErr(t, err, codes.DeadlineExceeded, true)
 	})

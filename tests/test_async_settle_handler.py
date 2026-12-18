@@ -13,7 +13,12 @@ from typing import Any
 import pytest
 from fastapi import HTTPException
 
-from tests.drain_pass_clock import PassClock, injected_pass_time, is_real_monotonic
+from tests.drain_pass_clock import (
+    PassClock,
+    injected_claim_time,
+    injected_pass_time,
+    is_real_monotonic,
+)
 from tests.fakes.spanner import _FakeTransaction, make_fake_store
 from tests.test_async_settle_ticket import runtime, settings
 from tests.test_billing_snapshot import CASES
@@ -54,8 +59,9 @@ def _drain_async(*, limit=10, start_shard=0, concurrency=4, budget=2):
     # Callers assert on this one pass, so only injected time may spend its
     # budget: on main's CI run 47524385283 a stalled shard worker spent the 2 s
     # before the pass reached the due row. Nothing inside the block patches the
-    # worker clock, so a MonkeyPatch of its own can hold the pin's record.
-    with injected_pass_time(pytest.MonkeyPatch()):
+    # worker clock, so a MonkeyPatch of its own can hold the pin's record. Nor
+    # may a stall spend the claim's 30 s lease.
+    with injected_pass_time(pytest.MonkeyPatch()), injected_claim_time():
         return drain_pass(limit, start_shard=start_shard, settings=cfg)
 
 
@@ -1047,7 +1053,7 @@ def test_sync_aged_or_other_leased_undecided_stays_finish_unconfirmed(env, monke
     body, auth, _ = prepare(env, authorize=LEASED)
     door = _Door({'/v1/settle': {'Status': 'recorded', 'Kind': '', 'Charge': 0, 'Outcome': '',
                                  'Cost': 0, 'CostKnown': False}})
-    client = fd.FrontDoorClient(lambda _budget: ('10.0.0.1:8080',), timeout_seconds=1.5,
+    client = fd.FrontDoorClient(lambda _budget: ('10.0.0.1:8080',), timeout_seconds=60.0,
                                 clock=lambda: 0.0, transport=_transport({'10.0.0.1:8080': door}))
     monkeypatch.setattr(gateway, '_fastpath_front_door', lambda _s: client)
 
@@ -1058,10 +1064,9 @@ def test_sync_aged_or_other_leased_undecided_stays_finish_unconfirmed(env, monke
     assert fresh.value.status_code == 503
     assert 'async_settle.unavailable reason=lease_recorded' in [r.getMessage() for r in caplog.records]
 
-    # Other undecided front-door answers (lost to sibling kind, explicit
-    # pending, closed with pending or empty outcome) stay finish_unconfirmed.
+    # Other undecided front-door answers (explicit pending, closed with pending
+    # or empty outcome) stay finish_unconfirmed.
     for answer in (
-        {'Status': 'won', 'Kind': 'refund', 'Charge': 0, 'Outcome': '', 'Cost': 0, 'CostKnown': False},
         {'Status': 'pending', 'Kind': '', 'Charge': 0, 'Outcome': '', 'Cost': 0, 'CostKnown': False},
         {'Status': 'settled', 'Kind': '', 'Charge': 0, 'Outcome': 'pending', 'Cost': 0, 'CostKnown': False},
         {'Status': 'settled', 'Kind': '', 'Charge': 0, 'Outcome': '', 'Cost': 0, 'CostKnown': False},
@@ -1089,6 +1094,35 @@ def test_sync_aged_or_other_leased_undecided_stays_finish_unconfirmed(env, monke
         call(env, body, synchronous=True)
     assert aged.value.status_code == 503
     assert 'async_settle.unavailable reason=finish_unconfirmed' in [r.getMessage() for r in caplog.records]
+
+
+def test_sync_leased_settle_won_refund_records_and_answers_refund(env, monkeypatch):
+    from tests.test_fastpath_frontdoor import _Door, _transport
+    from trusted_router.routes.internal import gateway
+    from trusted_router.services import fastpath_frontdoor as fd
+
+    store, db, _, cfg = env
+    cfg.fastpath_pilot_workspaces = 'ws-v1'
+    cfg.parse_fastpath_pilot()
+    cfg.async_settle_fastpath_overlap_workspaces = 'ws-v1'
+    cfg.parse_fastpath_overlap_workspaces()
+    body, auth, _ = prepare(env, authorize=LEASED)
+    door = _Door({'/v1/settle': {'Status': 'won', 'Kind': 'refund', 'Charge': 0, 'Outcome': '',
+                                 'Cost': 0, 'CostKnown': False}})
+    client = fd.FrontDoorClient(lambda _budget: ('10.0.0.1:8080',), timeout_seconds=60.0,
+                                clock=lambda: 0.0, transport=_transport({'10.0.0.1:8080': door}))
+    monkeypatch.setattr(gateway, '_fastpath_front_door', lambda _s: client)
+
+    resp = call(env, body, synchronous=True)
+    assert resp.status_code == 200
+    view = json.loads(resp.body)['data']['trusted_router_settlement']
+    assert view['settlement_status'] == 'refunded' and view['cost_microdollars'] == 0
+    stored = store.get_gateway_authorization(auth.id)
+    assert stored is not None and stored.settled
+    assert stored.finalization_outcome == 'refunded' and stored.finalized_cost_microdollars == 0
+    assert stored.finalized_generation_id is None and stored.zero_reap_at is None
+    assert not db.generation_records
+    assert db.reservations[auth.credit_reservation_id]['settled'] is True
 
 
 @pytest.mark.parametrize(
@@ -1143,7 +1177,7 @@ def test_frontdoor_outcomes_mark_only_failed_settle_503(
         endpoint = '/v1/settle' if route_kind == 'settle' else '/v1/refund'
         door = _Door({endpoint: {'Status': status_name, 'Kind': '', 'Charge': 0, 'Outcome': '',
                                  'Cost': 0, 'CostKnown': False}})
-        client = fd.FrontDoorClient(lambda _budget: ('10.0.0.1:8080',), timeout_seconds=1.5,
+        client = fd.FrontDoorClient(lambda _budget: ('10.0.0.1:8080',), timeout_seconds=60.0,
                                     clock=lambda: 0.0, transport=_transport({'10.0.0.1:8080': door}))
         monkeypatch.setattr(gateway, '_fastpath_front_door', lambda _s: client)
     elif scenario == 'no_client':
@@ -1152,7 +1186,7 @@ def test_frontdoor_outcomes_mark_only_failed_settle_503(
         def _refuse(_req: httpx.Request) -> httpx.Response:
             raise httpx.ConnectError('front door unreachable')
 
-        client = fd.FrontDoorClient(lambda _budget: ('10.0.0.1:8080',), timeout_seconds=1.5,
+        client = fd.FrontDoorClient(lambda _budget: ('10.0.0.1:8080',), timeout_seconds=60.0,
                                     clock=lambda: 0.0, transport=httpx.MockTransport(_refuse))
         monkeypatch.setattr(gateway, '_fastpath_front_door', lambda _s: client)
     elif scenario == 'reservation_missing':
@@ -1317,7 +1351,7 @@ def test_recovered_legacy_second_finish_and_shared_trace_cannot_forgedly_excuse(
     body3, auth3, _ = prepare(env, authorize={**LEASED, 'authorization_id': 'gwa-leased-shared-1'})
     door = _Door({'/v1/settle': {'Status': 'failed', 'Kind': '', 'Charge': 0, 'Outcome': '',
                                  'Cost': 0, 'CostKnown': False}})
-    client = fd.FrontDoorClient(lambda _budget: ('10.0.0.1:8080',), timeout_seconds=1.5,
+    client = fd.FrontDoorClient(lambda _budget: ('10.0.0.1:8080',), timeout_seconds=60.0,
                                 clock=lambda: 0.0, transport=_transport({'10.0.0.1:8080': door}))
     monkeypatch.setattr(gateway, '_fastpath_front_door', lambda _s: client)
     first = matrix_client.post(
@@ -1393,7 +1427,7 @@ def test_settle_frontdoor_failed_mark_respects_route_deadline_boundary(
 
     door = _Door({'/v1/settle': {'Status': 'failed', 'Kind': '', 'Charge': 0, 'Outcome': '',
                                  'Cost': 0, 'CostKnown': False}})
-    client = fd.FrontDoorClient(lambda _budget: ('10.0.0.1:8080',), timeout_seconds=1.5,
+    client = fd.FrontDoorClient(lambda _budget: ('10.0.0.1:8080',), timeout_seconds=60.0,
                                 clock=lambda: 0.0, transport=_transport({'10.0.0.1:8080': door}))
     monkeypatch.setattr(gateway, '_fastpath_front_door', lambda _s: client)
 
@@ -1602,18 +1636,26 @@ def test_expired_handoff_attempts_one_rollback(monkeypatch):
     assert not io._STRICT_RPC_DEADLINE.get()
 
 
-@pytest.mark.parametrize('elapsed', [.499, .501])
+@pytest.mark.parametrize('elapsed', [.499, .5, .501])
 def test_commit_handoff_boundary(env, monkeypatch, elapsed):
     body, auth, _ = prepare(env)
     clock = [10.0]
     monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
     run = env[1].run_in_transaction
+    real_enqueue = handler.enqueue
+    enqueue_calls = 0
+
+    def counted_enqueue(*args, **kwargs):
+        nonlocal enqueue_calls
+        enqueue_calls += 1
+        return real_enqueue(*args, **kwargs)
 
     def commit(*args, **kwargs):
         result = run(*args, **kwargs)
         clock[0] = 10 + elapsed
         return result
 
+    monkeypatch.setattr(handler, 'enqueue', counted_enqueue)
     monkeypatch.setattr(env[1], 'run_in_transaction', commit)
     if elapsed < .5:
         assert call(env, body).status_code == 202
@@ -1621,6 +1663,7 @@ def test_commit_handoff_boundary(env, monkeypatch, elapsed):
         with pytest.raises(HTTPException) as exc:
             call(env, body)
         assert exc.value.status_code == 503
+    assert enqueue_calls == 1
     assert list(env[1].settle_outbox) == [(auth.id, 'settle')]
 
 
@@ -1826,7 +1869,7 @@ def test_a_leased_authorization_in_both_pilots_settles_through_the_async_path(en
     assert charge > 0
     door = _Door({'/v1/settle': {'Status': 'won', 'Kind': 'settle', 'Charge': charge, 'Outcome': '',
                                  'Cost': 0, 'CostKnown': False}})
-    client = fd.FrontDoorClient(lambda _budget: ('10.0.0.1:8080',), timeout_seconds=1.5, clock=lambda: 0.0,
+    client = fd.FrontDoorClient(lambda _budget: ('10.0.0.1:8080',), timeout_seconds=60.0, clock=lambda: 0.0,
                                 transport=_transport({'10.0.0.1:8080': door}))
     monkeypatch.setattr(gateway, '_fastpath_client', client)
     credit_before = dict(_typed_credit(db, 'ws-v1'))
@@ -1981,7 +2024,7 @@ def test_a_leased_authorization_takes_no_ticket_with_every_workspace_admitted(en
     charge = body['terminal']['charge_micro']
     door = _Door({'/v1/settle': {'Status': 'won', 'Kind': 'settle', 'Charge': charge, 'Outcome': '',
                                  'Cost': 0, 'CostKnown': False}})
-    client = fd.FrontDoorClient(lambda _budget: ('10.0.0.1:8080',), timeout_seconds=1.5, clock=lambda: 0.0,
+    client = fd.FrontDoorClient(lambda _budget: ('10.0.0.1:8080',), timeout_seconds=60.0, clock=lambda: 0.0,
                                 transport=_transport({'10.0.0.1:8080': door}))
     monkeypatch.setattr(gateway, '_fastpath_client', client)
     assert call(env, body).status_code == 202
@@ -2715,3 +2758,23 @@ def test_partial_pins_follow_advancing_clock(env, monkeypatch, pinned_name):
     assert storage_gcp_async_settle.time is before[1]
     assert storage_gcp_io.time is before[2]
     assert timing.monotonic is before[3]
+
+
+def test_sync_retry_marks_non_object_settle_body_dead_and_retains_body(env):
+    body, auth, _ = prepare(env)
+    assert call(env, body).status_code == 202
+    env[1].settle_outbox[(auth.id, 'settle')]['settle_body'] = '[]'
+
+    with pytest.raises(HTTPException) as exc:
+        call(env, body, synchronous=True)
+
+    assert exc.value.status_code == 503
+    assert exc.value.headers == {'Retry-After': '1'}
+    after = env[1].settle_outbox[(auth.id, 'settle')]
+    assert after['status'] == 'dead'
+    assert after['last_error'] == 'invalid_row'
+    assert after['attempts'] == 1
+    assert after['settle_body'] == '[]'
+    assert after['next_attempt_at'] is None
+    assert env[1].reservations[auth.credit_reservation_id]['settled'] is False
+    assert env[1].gateway_authorizations[auth.id]['settled'] is False

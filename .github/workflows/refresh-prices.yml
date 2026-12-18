@@ -234,6 +234,8 @@ jobs:
                       NEAR_API_KEY:trustedrouter-near-ai-api-key \
                       DIGITAL_OCEAN_API_KEY:trustedrouter-digitalocean-api-key \
                       DOUBLEWORD_API_KEY:trustedrouter-doubleword-api-key \
+                      HETZNER_API_KEY:trustedrouter-hetzner-api-key \
+                      LITHOS_API_KEY:trustedrouter-lithosai-api-key \
                       CLOUDFLARE_WORKERS_AI_API_TOKEN:trustedrouter-cloudflare-workers-ai-api-token \
                       INCEPTRON_API_KEY:trustedrouter-inceptron-api-key \
                       MORPH_API_KEY:trustedrouter-morph-api-key \
@@ -259,6 +261,7 @@ jobs:
                       HIXTUBE_API_KEY:trustedrouter-hixtube-api-key \
                       MUNA_API_KEY:trustedrouter-muna-api-key \
                       NEGBETA_API_KEY:trustedrouter-negbeta-api-key \
+                      ONTON_API_KEY:trustedrouter-onton-api-key \
                       PARTICLE_API_KEY:trustedrouter-particle-api-key \
                       PRIMA_LABS_API_KEY:trustedrouter-primalabs-api-key \
                       LIQUID_API_KEY:trustedrouter-liquid-api-key \
@@ -415,6 +418,7 @@ jobs:
 
       - name: Snapshot existing pricing files
         run: |
+          uv run python -m scripts.pricing.origin_review capture /tmp/before-model-ids.json
           cp src/trusted_router/data/openrouter_snapshot.json /tmp/before.json
           mkdir /tmp/before-provider-models
           cp src/trusted_router/data/provider_models/*.json \
@@ -458,6 +462,16 @@ jobs:
         continue-on-error: true
         run: uv run python -m scripts.pricing.unserved_route_holds | tee -a /tmp/refresh-summary.txt
 
+      - name: Hold new model IDs awaiting origin review
+        # Separate processes: each imports the catalog from the files on disk.
+        # Run before deriving price deltas, social cards or model-change events.
+        run: |
+          uv run python -m scripts.pricing.origin_review hold /tmp/before-model-ids.json \
+            /tmp/before.json /tmp/before-provider-models /tmp/origin-review.txt
+          if [ -s /tmp/origin-review.txt ]; then
+            uv run python -m scripts.pricing.origin_review verify
+          fi
+
       - name: Sanity-check for price spikes + record deltas
         run: |
           set +e
@@ -498,7 +512,11 @@ jobs:
             | tee /tmp/coverage-summary.txt \
             | tee -a "$GITHUB_STEP_SUMMARY"
           rc=${PIPESTATUS[0]}
-          if grep -qE '^::error title=Model discovery coverage gap::' /tmp/coverage-summary.txt; then
+          set -e
+          if [ -s /tmp/origin-review.txt ]; then
+            tee -a /tmp/coverage-summary.txt "$GITHUB_STEP_SUMMARY" < /tmp/origin-review.txt
+          fi
+          if [ -s /tmp/origin-review.txt ] || grep -qE '^::error title=Model discovery coverage gap::' /tmp/coverage-summary.txt; then
             echo "gap_attention=true" >> "$GITHUB_OUTPUT"
           else
             echo "gap_attention=false" >> "$GITHUB_OUTPUT"
@@ -1169,8 +1187,8 @@ jobs:
             # hour's snapshot (2026-11-10). The rerun is the same run and SHA;
             # the run must still conclude success over every job, and its jobs
             # rerun unchanged. Polls of the old attempt are ignored until the
-            # rerun's attempt appears. It shares this round's 120-minute poll
-            # budget, so MAX_ROUNDS and the round deadline bound it as before.
+            # rerun's attempt appears. It shares what remains of the round's
+            # poll budget, including any queue allowance already earned.
             # A failure that reproduces offline (failure_reproduces) is not
             # rerun: it goes straight to the quarantine step. The time the
             # reproduction takes comes out of the same poll budget.
@@ -1182,10 +1200,12 @@ jobs:
             # The main head this run was last kept for (accept_check passed).
             ci_kept_for=""
             ci_poll_limit=480
+            ci_queue_allowance=240
             ci_wait_limit="120 minutes"
-            # Keep exact-SHA completion mandatory, but allow the test matrix
-            # and runner queue to finish. The Oct 20 matrix passed after 54 minutes.
-            for poll in $(seq 1 480); do
+            # Run 49641084646 was still queued after 45 minutes. Reserve up
+            # to an hour for observed runner contention, never beyond minute
+            # 210 of the job. The loop bound includes all possible credits.
+            for poll in $(seq 1 $(( ci_poll_limit + ci_queue_allowance ))); do
               # A requested rerun that has not shown up 10 minutes after the
               # request returned never will. Checked first, before any read,
               # so polls that fail cannot keep the search going. The search
@@ -1289,6 +1309,13 @@ jobs:
                   # The loop's first check ends the search for the rerun.
                   sleep 15
                   continue
+                fi
+                # Only a confirmed queued poll of the selected first attempt
+                # earns back its 15 seconds. Never credit failed reads or reruns.
+                if [ "${status}" = "queued" ] && [ "${attempt}" = "1" ] && [ "${ci_queue_allowance}" -gt 0 ]; then
+                  ci_queue_allowance=$(( ci_queue_allowance - 1 ))
+                  ci_poll_limit=$(( ci_poll_limit + 1 ))
+                  ci_wait_limit="120 minutes plus observed queue time (up to 60 minutes)"
                 fi
                 if [ "${status}" = "completed" ]; then
                   if [ "${conclusion}" = "success" ]; then
@@ -1599,7 +1626,7 @@ jobs:
               elif [ "${COVERAGE_OUTCOME}" = "failure" ]; then
                 echo "The hourly price refresh was blocked before commit and deploy because the price/model coverage audit itself failed. The last known-good catalog remains live."
               elif [ "${GAP_ATTENTION}" = "true" ]; then
-                echo "The hourly refresh completed. One or more providers list a required model that has no published price. The gap is provider-scoped: every provider, including the one with the gap, still refreshed its existing routes and prices. Add a price source for the model, or classify it in that provider's manifest; this issue closes on the next clean audit."
+                echo "The hourly refresh completed with model discovery gaps. For missing prices, add a price source or classify the model in its provider manifest. For origin holds, review the model maker in MODEL_ORIGINS. Unrelated prices can still refresh; this issue closes on the next clean audit."
               elif [ "${MANIFEST_ATTENTION}" = "true" ]; then
                 echo "The hourly refresh completed, but one or more provider manifests are approaching or past their provider-scoped route deadline. Those routes fail closed independently; unrelated providers continue refreshing."
               elif [ "${DISCOVERY_ATTENTION}" = "true" ]; then
@@ -1629,7 +1656,7 @@ jobs:
             elif [ "${COVERAGE_OUTCOME}" = "failure" ]; then
               echo "::error title=Coverage audit failed::Catalog publication was blocked; the audit failure is tracked in GitHub Issues."
             elif [ "${GAP_ATTENTION}" = "true" ]; then
-              echo "::warning title=Model discovery coverage gap::Provider-scoped gaps are tracked in GitHub Issues; every provider still published."
+              echo "::warning title=Model discovery coverage gap::Price and model origin gaps are tracked in GitHub Issues."
             elif [ "${MANIFEST_ATTENTION}" = "true" ]; then
               echo "::warning title=Provider manifest expiry::Provider-scoped route expiry is tracked in GitHub Issues."
             elif [ "${DISCOVERY_ATTENTION}" = "true" ]; then

@@ -12,6 +12,7 @@ from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
+from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214, MAPLE_UNCENSORED_1214_MODEL_ID
 from trusted_router.synthetic.probes import rotation_candidates
 
 _RECENT_MODEL_COUNT = 24
@@ -35,23 +36,31 @@ THROUGHPUT_ANCHOR_MODELS = (
     "z-ai/glm-5.4",
     "z-ai/glm-5.3-flash",
     "deepseek/deepseek-v4-pro",
-    "deepseek/deepseek-v4.1-flash-1017",
+    DEEPSEEK_FLASH_1214,
+    # Measure each serving tier and fine-tune under its own exact ID.
+    DEEPSEEK_FLASH_1214 + "-fast",
+    DEEPSEEK_FLASH_1214 + "-ultrafast",
+    DEEPSEEK_FLASH_1214 + "-us",
+    DEEPSEEK_FLASH_1214 + "-ultra",
+    DEEPSEEK_FLASH_1214 + "-ultra-chat",
+    MAPLE_UNCENSORED_1214_MODEL_ID,
+    "lyber/deepseek-v4.1-flash-1214-abliterated",
     "x-ai/grok-4.7",
     "qwen/qwen4-max",
     "minimax/minimax-m4",
 )
 THROUGHPUT_ANCHOR_ROUTES = (
-    ("wafer", "deepseek/deepseek-v4.1-flash-1017"),
-    ("pearl", "deepseek/deepseek-v4.1-flash-1017"),
-    ("engy", "deepseek/deepseek-v4.1-flash-1017"),
-    ("sail-research", "deepseek/deepseek-v4.1-flash-1017"),
+    ("wafer", DEEPSEEK_FLASH_1214),
+    ("pearl", DEEPSEEK_FLASH_1214),
+    ("engy", DEEPSEEK_FLASH_1214),
+    ("sail-research", DEEPSEEK_FLASH_1214),
     ("openai", "openai/gpt-6-luna"),
     ("anthropic", "anthropic/claude-haiku-5.5"),
     ("cerebras", "openai/gpt-oss-120b"),
 )
 # All callable hosts matter for comparisons of the same weights.
 THROUGHPUT_ALL_HOSTS_MODELS = (
-    "deepseek/deepseek-v4.1-flash-1017",
+    DEEPSEEK_FLASH_1214,
     "deepseek/deepseek-v4.1-flash",
     "deepseek/deepseek-v4-pro",
     "openai/gpt-oss-120b",
@@ -145,22 +154,31 @@ def throughput_candidates(*, limit: int | None = THROUGHPUT_SWEEP_LIMIT) -> list
     ordered = sorted(routes, key=route_key)
     used = _used_routes()
     selected.extend(route for route in ordered if route in used)
+    # Reserve space in the regular sweep for every callable comparison host.
+    # Defer only the excess first-host picks, not provider anchors or used routes.
+    comparisons: dict[str, list[tuple[str, str]]] = {m: [] for m in THROUGHPUT_COMPARISON_MODELS}
+    reserved = set(selected) | {route for route in ordered if route[1] in comparisons}
+    fixed = _fixed_slots(THROUGHPUT_SWEEP_LIMIT)
+    deferred = []
     covered = {model for _, model in selected}
     for route in ordered:
         if route[1] not in covered:
-            selected.append(route)
+            if route in reserved or len(reserved) < fixed:
+                selected.append(route)
+                reserved.add(route)
+            else:
+                deferred.append(route)
             covered.add(route[1])
 
     # Protect comparisons before generic alias-ranked repeats. Interleave
     # additional hosts so one large family cannot consume all remaining slots.
     taken = set(selected)
-    comparisons: dict[str, list[tuple[str, str]]] = {m: [] for m in THROUGHPUT_COMPARISON_MODELS}
     for route in ordered:
         if route[1] in comparisons and route not in taken:
             comparisons[route[1]].append(route)
     for layer in zip_longest(*comparisons.values()):
         selected.extend(route for route in layer if route is not None)
-    return list(dict.fromkeys([*selected, *ordered]))[:limit]
+    return list(dict.fromkeys([*selected, *deferred, *ordered]))[:limit]
 
 
 def _fixed_slots(size: int) -> int:

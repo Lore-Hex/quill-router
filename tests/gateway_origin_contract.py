@@ -7,9 +7,11 @@ own per-workload rules.
 
 _GCP = frozenset({"us-central1", "us-east4", "us-west1", "europe-west4"})
 PROVIDER_REGIONS = dict.fromkeys(
-    ("doubleword", "juice", "lyber", "particle", "primalabs", "liquid", "sail-research"), _GCP,
+    ("doubleword", "juice", "lyber", "particle", "primalabs", "liquid", "sail-research",
+     "hetzner", "lithosai", "onton", "stealth"), _GCP,
 )
 PROVIDER_REGIONS["confidential-ai"] = frozenset()
+CREDENTIAL_REGIONS = {("friendli", "Credits"): _GCP, ("phala", "Credits"): _GCP}
 _GCP_ROUTES = {
     ("atlas-cloud", "midjourney/niji-8"),
     ("atlas-cloud", "midjourney/v8.1"),
@@ -31,9 +33,11 @@ _GCP_ROUTES = {
     ("byteplus", "bytedance-seed/seedream-5-0-flash"),
     ("byteplus", "bytedance-seed/seedream-5-0-pro"),
     ("cloudflare-workers-ai", "cloudflare/clairic"),
+    ("cloudflare-workers-ai", "cloudflare/clairic-flash"),
     ("cloudflare-workers-ai", "cloudflare/clef"),
     ("cloudflare-workers-ai", "cloudflare/clef-2"),
     ("cloudflare-workers-ai", "cloudflare/clef-omni"),
+    ("cloudflare-workers-ai", "deepseek/deepseek-v4.1-flash-1017"),
     ("cohere", "cohere/command-r-08-2024"),
     ("cohere", "cohere/command-r-plus-08-2024"),
     ("cohere", "cohere/command-r7b-12-2024"),
@@ -42,6 +46,7 @@ _GCP_ROUTES = {
     ("deepinfra", "nace-ai/drex-max"),
     ("deepinfra", "nace-ai/drex-max-finance"),
     ("deepinfra", "nvidia/nemotron-3.5-asr-streaming-multilingual-0.6b"),
+    ("deepinfra", "nvidia/nemotron-3.5-decision-8b"),
     ("deepinfra", "nvidia/nemotron-3.5-transcribe"),
     ("deepinfra", "qwen/qwen3-asr-0.6b"),
     ("deepinfra", "qwen/qwen3-asr-1.7b"),
@@ -67,9 +72,14 @@ _GCP_ROUTES = {
     ("fal", "ideogram/ideogram-v4-fast"),
     ("fal", "ideogram/ideogram-v4-instant"),
     ("fal", "tongyi-mai/z-image-turbo-tiling"),
+    ("fal", "black-forest-labs/flux-1.1-pro"),
+    ("fal", "black-forest-labs/flux-1-kontext-pro"),
+    ("fal", "black-forest-labs/flux-1-kontext-max"),
     ("deepinfra", "sesame/csm-1b"),
     ("deepinfra", "inworld-ai/realtime-tts-2"),
     ("deepinfra", "resembleai/chatterbox-turbo"),
+    ("deepinfra", "resembleai/chatterbox-multilingual"),
+    ("deepinfra", "mistralai/voxtral-small-24b-2507"),
     ("deepinfra", "nace-ai/drex-max-v2"),
     ("elevenlabs", "elevenlabs/eleven-flash-v2"),
     ("elevenlabs", "elevenlabs/eleven-v3-conversational"),
@@ -107,6 +117,7 @@ _GCP_ROUTES = {
     ("mistral", "mistralai/voxtral-mini-tts-3"),
     ("mistral", "mistralai/voxtral-small-transcribe-3"),
     ("near-ai", "z-ai/glm-5.3-flash"),
+    ("neurometric", "deepseek/deepseek-v4.1-flash-1017"),
     ("openai", "openai/gpt-image-2.6-flare"),
     ("openai", "openai/gpt-image-2.6-sunburst"),
     ("openai", "openai/gpt-transcribe"),
@@ -119,6 +130,7 @@ _GCP_ROUTES = {
     ("tencent", "tencent/hy-image-v3.5-preview"),
     ("tinfoil", "qwen/qwen3-embedding-0.6b-tinfoil"),
     ("tinfoil", "thinkingmachines/inkling-2-small"),
+    ("tinfoil", "deepseek/deepseek-v4.1-flash-1214"),
     ("together", "nvidia/parakeet-tdt-0.6b-v3"),
     ("upstage", "upstage/solar-decide"),
     ("upstage", "upstage/solar-decide-flash"),
@@ -133,9 +145,10 @@ MODEL_REGIONS = {
 }
 
 
-def requires_explicit_origin(provider: str, model: str) -> bool:
+def requires_explicit_origin(provider: str, model: str, usage_type: str) -> bool:
     return (
         provider in {"amazon-bedrock", "maple"}
+        or (provider, usage_type) in CREDENTIAL_REGIONS
         or provider in PROVIDER_REGIONS
         or (provider, model) in MODEL_REGIONS
     )

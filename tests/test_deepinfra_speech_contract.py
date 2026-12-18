@@ -12,10 +12,12 @@ def test_native_character_tariffs_and_units():
         "type": "input_character_length", "cents_per_input_chars": value,
     }} for native, value in [("hexgrad/Kokoro-82M", 0.000099), ("canopylabs/orpheus-3b-0.1-ft", 0.0007),
                              ("sesame/csm-1b", 0.0007), ("ResembleAI/chatterbox-turbo", 0.0001),
+                             ("ResembleAI/chatterbox-multilingual", 0.0001),
                              ("inworld-ai/realtime-tts-2", 0.0035)]]
     rates = parse_deepinfra_character_prices(json.dumps(rows))
     assert rates == {"hexgrad/kokoro-82m": 990_000, "canopylabs/orpheus-3b-0.1-ft": 7_000_000,
                      "sesame/csm-1b": 7_000_000, "resembleai/chatterbox-turbo": 1_000_000,
+                     "resembleai/chatterbox-multilingual": 1_000_000,
                      "inworld-ai/realtime-tts-2": 35_000_000}
     for model, rate in rates.items():
         spec = SPEECH_MODELS[model]

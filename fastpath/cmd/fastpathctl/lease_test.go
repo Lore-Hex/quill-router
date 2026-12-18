@@ -24,11 +24,15 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/service"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
 )
+
+// guard is a real time that no passing test comes near.
+const guard = 2 * time.Minute
 
 func secretServer(t *testing.T, held map[string][]byte) []option.ClientOption {
 	t.Helper()
@@ -197,7 +201,7 @@ func interceptedCTLDB(t *testing.T, prefix string,
 	if emulator == nil {
 		t.Skip(skipped)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), guard)
 	defer cancel()
 	dbName := storetest.UniqueID(prefix)[:20]
 	rawDB, err := emulator.Database(ctx, dbName, nil)
@@ -406,74 +410,93 @@ func TestLeaseCommandsRefuseInvalidArgumentsBeforeOpeningStore(t *testing.T) {
 	}
 }
 
+type delayedSecretTransport struct {
+	delay time.Duration
+	body  string
+}
+
+func (d delayedSecretTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	timer := time.NewTimer(d.delay)
+	defer timer.Stop()
+	select {
+	case <-r.Context().Done():
+		return nil, r.Context().Err()
+	case <-timer.C:
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(d.body)),
+		Request:    r,
+	}, nil
+}
+
 func TestLeaseIDBackfillTimeoutCoversKeyLoading(t *testing.T) {
-	key := bytes.Repeat([]byte{6}, 32)
-	v1 := "projects/p/secrets/s/versions/1"
-	ts := "2026-10-19T10:00:00Z"
-	newDelayedOpts := func(delay time.Duration) []option.ClientOption {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			timer := time.NewTimer(delay)
-			defer timer.Stop()
-			select {
-			case <-r.Context().Done():
-				return
-			case <-timer.C:
+	bubble.Test(t, func(t *testing.T) {
+		key := bytes.Repeat([]byte{6}, 32)
+		v1 := "projects/p/secrets/s/versions/1"
+		ts := "2026-10-19T10:00:00Z"
+		payload, err := json.Marshal(map[string]any{
+			"name":    v1,
+			"payload": map[string]string{"data": base64.StdEncoding.EncodeToString(key)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		newDelayedOpts := func(delay time.Duration) []option.ClientOption {
+			return []option.ClientOption{
+				option.WithEndpoint("http://secret.invalid/"),
+				option.WithHTTPClient(&http.Client{Transport: delayedSecretTransport{delay: delay, body: string(payload)}}),
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"name":    v1,
-				"payload": map[string]string{"data": base64.StdEncoding.EncodeToString(key)},
-			})
-		}))
-		t.Cleanup(srv.Close)
-		return []option.ClientOption{option.WithEndpoint(srv.URL + "/"), option.WithHTTPClient(srv.Client())}
-	}
-	never := func(context.Context, string, store.Config) (*store.Store, func(), error) {
-		t.Fatal("the store was opened")
-		return nil, nil, nil
-	}
+		}
+		never := func(context.Context, string, store.Config) (*store.Store, func(), error) {
+			t.Fatal("the store was opened")
+			return nil, nil, nil
+		}
 
-	// A 100ms command timeout cuts off a 2s key read before opening the store.
-	env := runEnv{
-		now:        func() time.Time { return time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC) },
-		getenv:     func(string) string { return "" },
-		secretOpts: newDelayedOpts(2 * time.Second),
-	}
-	began := time.Now()
-	code, _, _, err := runEnvCmd(t, env, never, "-timeout", "100ms", "lease-id-backfill", "-checked-at", ts, "-key-secret", v1)
-	if code != 1 || err == nil || !strings.Contains(err.Error(), "DeadlineExceeded") {
-		t.Fatalf("slow key read: code=%d err=%v", code, err)
-	}
-	if took := time.Since(began); took > 1500*time.Millisecond {
-		t.Fatalf("slow key read ignored -timeout: took %v", took)
-	}
+		// A 100ms command timeout cuts off a 2s key read before opening the store.
+		env := runEnv{
+			now:        func() time.Time { return time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC) },
+			getenv:     func(string) string { return "" },
+			secretOpts: newDelayedOpts(2 * time.Second),
+		}
+		began := time.Now()
+		code, _, _, err := runEnvCmd(t, env, never, "-timeout", "100ms", "lease-id-backfill", "-checked-at", ts, "-key-secret", v1)
+		if code != 1 || err == nil || !strings.Contains(err.Error(), "DeadlineExceeded") {
+			t.Fatalf("slow key read: code=%d err=%v", code, err)
+		}
+		if took := time.Since(began); took != 100*time.Millisecond {
+			t.Fatalf("slow key read ignored -timeout: took %v, want 100ms", took)
+		}
 
-	// Time spent loading keys comes out of the single command deadline passed to open.
-	env.secretOpts = newDelayedOpts(150 * time.Millisecond)
-	var remAtOpen time.Duration
-	var hasDeadline bool
-	inspectOpen := func(octx context.Context, _ string, _ store.Config) (*store.Store, func(), error) {
-		var dl time.Time
-		dl, hasDeadline = octx.Deadline()
-		remAtOpen = time.Until(dl)
-		return nil, nil, status.Error(codes.Unavailable, "stop here")
-	}
-	if code, _, _, err := runEnvCmd(t, env, inspectOpen, "-timeout", "600ms", "lease-id-backfill", "-checked-at", ts, "-key-secret", v1); code != 1 || err == nil {
-		t.Fatalf("shared deadline run: code=%d err=%v", code, err)
-	}
-	if !hasDeadline || remAtOpen > 480*time.Millisecond {
-		t.Fatalf("open did not share key-loading deadline: hasDeadline=%v rem=%v", hasDeadline, remAtOpen)
-	}
+		// Time spent loading keys comes out of the single command deadline passed to open.
+		env.secretOpts = newDelayedOpts(150 * time.Millisecond)
+		var remAtOpen time.Duration
+		var hasDeadline bool
+		inspectOpen := func(octx context.Context, _ string, _ store.Config) (*store.Store, func(), error) {
+			var dl time.Time
+			dl, hasDeadline = octx.Deadline()
+			remAtOpen = time.Until(dl)
+			return nil, nil, status.Error(codes.Unavailable, "stop here")
+		}
+		if code, _, _, err := runEnvCmd(t, env, inspectOpen, "-timeout", "600ms", "lease-id-backfill", "-checked-at", ts, "-key-secret", v1); code != 1 || err == nil {
+			t.Fatalf("shared deadline run: code=%d err=%v", code, err)
+		}
+		if !hasDeadline || remAtOpen != 450*time.Millisecond {
+			t.Fatalf("open did not share key-loading deadline: hasDeadline=%v rem=%v, want 450ms", hasDeadline, remAtOpen)
+		}
 
-	// Each secret keeps its own shorter deadline inside a longer parent context.
-	parent, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	began = time.Now()
-	if _, _, err := frontdoor.LoadKeys(parent, "", v1, "", 80*time.Millisecond, newDelayedOpts(2*time.Second)...); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("per-secret deadline: got %v, want DeadlineExceeded", err)
-	}
-	if took := time.Since(began); took > 1500*time.Millisecond {
-		t.Fatalf("per-secret deadline took too long: %v", took)
-	}
+		// Each secret keeps its own shorter deadline inside a longer parent context.
+		parent, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		began = time.Now()
+		if _, _, err := frontdoor.LoadKeys(parent, "", v1, "", 80*time.Millisecond, newDelayedOpts(2*time.Second)...); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("per-secret deadline: got %v, want DeadlineExceeded", err)
+		}
+		if took := time.Since(began); took != 80*time.Millisecond {
+			t.Fatalf("per-secret deadline took %v, want 80ms", took)
+		}
+	})
 }
 
 func TestLoadKeysDoesNotLogSecretUnderSDKDebug(t *testing.T) {
@@ -500,7 +523,7 @@ func TestLoadKeysDoesNotLogSecretUnderSDKDebug(t *testing.T) {
 	var got []byte
 	var loadErr error
 	logged := captureStderr(t, func() {
-		got, _, loadErr = frontdoor.LoadKeys(context.Background(), "", name, "", 5*time.Second, opts...)
+		got, _, loadErr = frontdoor.LoadKeys(context.Background(), "", name, "", time.Minute, opts...)
 	})
 	if loadErr != nil || !bytes.Equal(got, key) {
 		t.Fatalf("LoadKeys: %x %v", got, loadErr)
@@ -586,14 +609,14 @@ func TestLeaseCommandsErrorsDoNotLeakWorkspaceOrKey(t *testing.T) {
 				bfArgs = append(bfArgs, "-yes")
 				cenArgs = append(cenArgs, "-yes")
 			}
-			bfCtx, bfCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			bfCtx, bfCancel := context.WithTimeout(context.Background(), guard)
 			code, raw, _, err = runEnvCmdCtx(t, bfCtx, env, open, bfArgs...)
 			bfCancel()
 			assertNoLeak(t, "backfill "+injectCode.String(), code, raw, err, "a-1")
 			if !strings.Contains(err.Error(), injectCode.String()) {
 				t.Fatalf("backfill error %q missing code %s", err, injectCode)
 			}
-			cenCtx, cenCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			cenCtx, cenCancel := context.WithTimeout(context.Background(), guard)
 			code, raw, _, err = runEnvCmdCtx(t, cenCtx, env, open, cenArgs...)
 			cenCancel()
 			assertNoLeak(t, "census "+injectCode.String(), code, raw, err, lease)
@@ -818,7 +841,7 @@ func TestLeaseIDBackfillCLILostCommitReplyStillExits4(t *testing.T) {
 	seedCTLAuth(t, rawDB, "r-early", "a-early", ws, false, checkedAt.Add(time.Hour), &before, before, nil, &sealedEarly)
 	seedCTLAuth(t, rawDB, "r-late", "a-late", ws, false, checkedAt.Add(2*time.Hour), &after, before, nil, &sealedLate)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), guard)
 	defer cancel()
 	// Run 1 writes a-early, loses the commit reply, and fails with exit 1.
 	code, _, _, err := runEnvCmdCtx(t, ctx, env, open, "lease-id-backfill", "-checked-at", ts, "-key", keyFile, "-yes")
@@ -1056,7 +1079,7 @@ func TestLeaseIDBackfillCLILateSettledOrFilledExits4(t *testing.T) {
 		if !triggered.CompareAndSwap(false, true) {
 			return nil
 		}
-		mctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		mctx, cancel := context.WithTimeout(context.Background(), guard)
 		defer cancel()
 		for _, authID := range []string{"a-settle", "a-filled"} {
 			_, err := rawDB.ReadWriteTransaction(mctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
@@ -1122,7 +1145,7 @@ func TestLeaseIDBackfillCLILateSettledOrFilledExits4(t *testing.T) {
 		now:    func() time.Time { return time.Date(2026, 10, 19, 14, 0, 0, 0, time.UTC) },
 		getenv: func(string) string { return "" },
 	}
-	cmdCtx, cmdCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	cmdCtx, cmdCancel := context.WithTimeout(context.Background(), guard)
 	defer cmdCancel()
 	code, _, got, err := runEnvCmdCtx(t, cmdCtx, env, open, "lease-id-backfill",
 		"-checked-at", checkedAt.Format(time.RFC3339), "-key", keyFile, "-yes")
@@ -1187,7 +1210,7 @@ func TestLeaseIDBackfillCLILaterPageFailedPreconditionExits1(t *testing.T) {
 		getenv:           func(string) string { return "" },
 		backfillPageSize: 1,
 	}
-	cmdCtx, cmdCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	cmdCtx, cmdCancel := context.WithTimeout(context.Background(), guard)
 	defer cmdCancel()
 	code, raw, _, err := runEnvCmdCtx(t, cmdCtx, env, open, "lease-id-backfill",
 		"-checked-at", checkedAt.Format(time.RFC3339), "-key", keyFile, "-yes")
@@ -1453,7 +1476,7 @@ func TestLeaseIDBackfillCLILateUnopenableAndLinkageMismatch(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		cmdCtx, cmdCancel := context.WithTimeout(ctx, 30*time.Second)
+		cmdCtx, cmdCancel := context.WithTimeout(ctx, guard)
 		defer cmdCancel()
 		code, _, got, err := runEnvCmdCtx(t, cmdCtx, env, open, "lease-id-backfill", "-checked-at", ts, "-key-secret", vCur, "-yes")
 		if code != 3 || err != nil || got["clean"] != false || got["old_writer_alive"] != false ||
@@ -1513,7 +1536,7 @@ func TestLeaseIDBackfillCLILateUnopenableAndLinkageMismatch(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		cmdCtx, cmdCancel := context.WithTimeout(ctx, 30*time.Second)
+		cmdCtx, cmdCancel := context.WithTimeout(ctx, guard)
 		defer cmdCancel()
 		code, _, got, err := runEnvCmdCtx(t, cmdCtx, env, open, "lease-id-backfill", "-checked-at", ts, "-key-secret", vCur, "-yes")
 		if code != 4 || err != nil || got["clean"] != false || got["old_writer_alive"] != true ||
@@ -1573,7 +1596,7 @@ func TestLeaseIDBackfillCLILateUnopenableAndLinkageMismatch(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		cmdCtx, cmdCancel := context.WithTimeout(ctx, 30*time.Second)
+		cmdCtx, cmdCancel := context.WithTimeout(ctx, guard)
 		defer cmdCancel()
 		code, raw, got, err := runEnvCmdCtx(t, cmdCtx, env, open, "lease-id-backfill", "-checked-at", ts, "-key-secret", vCur, "-yes")
 		if code != 3 || err != nil || got["clean"] != false || got["old_writer_alive"] != false ||
@@ -1710,7 +1733,7 @@ func TestLeaseIDBackfillCLIRound6ReviewChecks(t *testing.T) {
 			if !triggered.CompareAndSwap(false, true) {
 				return nil
 			}
-			mctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			mctx, cancel := context.WithTimeout(ctx, guard)
 			defer cancel()
 			_, err := rawDB.ReadWriteTransaction(mctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 				_, err := txn.Update(ctx, spanner.Statement{
@@ -1753,7 +1776,7 @@ func TestLeaseIDBackfillCLIRound6ReviewChecks(t *testing.T) {
 		sealed := sealEnvelope(t, curKey, ws, lease)
 		seedCTLAuth(t, rawDB, "r-gone-early", "a-gone-early", ws, false, exp, &before, before, nil, &sealed)
 
-		cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		cmdCtx, cancel := context.WithTimeout(ctx, guard)
 		defer cancel()
 		code, _, got, err := runEnvCmdCtx(t, cmdCtx, env, open, "lease-id-backfill", "-checked-at", ts, "-key", keyFile, "-yes")
 		if deleted.Load() != 1 || code != 3 || err != nil || got["clean"] != false ||
@@ -1895,7 +1918,7 @@ func TestLeaseIDBackfillCLIRound7ReviewChecks(t *testing.T) {
 				if !triggered.CompareAndSwap(false, true) {
 					return nil
 				}
-				mctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				mctx, cancel := context.WithTimeout(ctx, guard)
 				defer cancel()
 				_, err := rawDB.ReadWriteTransaction(mctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 					if _, err := txn.Update(ctx, spanner.Statement{
@@ -1951,7 +1974,7 @@ func TestLeaseIDBackfillCLIRound7ReviewChecks(t *testing.T) {
 			if yes {
 				args = append(args, "-yes")
 			}
-			cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			cmdCtx, cancel := context.WithTimeout(ctx, guard)
 			defer cancel()
 			code, _, got, err := runEnvCmdCtx(t, cmdCtx, env, open, args...)
 			if mutated.Load() != 1 || code != 3 || err != nil || got["clean"] != false ||

@@ -765,9 +765,12 @@ key usage, and the settle's records at no cost, each written once.
   changes no outcome, and answers the refund. Today each of those paths returns
   at a settled row, and finalize refuses one.
 - **A settle first.** It finds the lease's zero reap (the answer's sequence
-  zero), and records the refund, with the mark, and the same records at no
-  cost, in one transaction. A reaper or refund after it finds the row
-  settled.
+  zero) and records the refund with the mark, and nothing else, in one
+  transaction. Then it goes on as a settle after the mark, above, and that
+  second transaction writes its records. A crash between the two leaves a
+  marked row that names no generation; the pending intent, or the gateway's
+  retry where there is none, finishes it as a settle after the mark. A reaper
+  or refund after the first transaction finds the row settled.
 
 Today a settle after a zero reap books the lease's cost, zero, as a settle
 (`src/trusted_router/services/fastpath_settle.py:168`), and finalize writes
@@ -787,8 +790,7 @@ each thing that transaction writes:
   beside the payload's copy. No refund or uncharged reap passes a generation
   (`src/trusted_router/routes/internal/gateway.py:4933`,
   `src/trusted_router/storage_gcp_authorize.py:1782`), so a zero reap's row
-  names none until a settle's records are written: a settle first sets it, and
-  a settle after the mark sets it under its guard.
+  names none until a settle's records are written, under that guard.
 - **The activity row** (`storage_gcp.py:5861`): kept, so the request shows in
   activity and its charts, as today, which a test pins
   (`tests/test_fastpath_streams_terminals.py:397`).
@@ -804,10 +806,10 @@ each thing that transaction writes:
   (`src/trusted_router/storage_models.py:1073`): kept. `record_finalization`
   puts the generation's id, model, provider, region, token counts and request
   id on the row, and the billing outcome route returns that id even for a
-  refund (`src/trusted_router/routes/activity.py:77`). A settle first writes
-  them with the refund; a settle after the mark, in its guarded update. The
-  row's outcome, cost and usage type stay the refund's; every writer of a zero
-  reap's refund records credits, as the reaper does
+  refund (`src/trusted_router/routes/activity.py:77`). A settle writes them in
+  its guarded update, whether it or another made the mark. The row's outcome,
+  cost and usage type stay the refund's; every writer of a zero reap's refund
+  records credits, as the reaper does
   (`src/trusted_router/storage_gcp_authorize.py:1877`).
 - **The pending intent's done-mark** (`storage_gcp.py:5874`): kept, in the same
   transaction, so a retried intent finds the row's `finalized_generation_id`
@@ -843,6 +845,20 @@ and a settle after it adds its records. And
 `test_zero_reap_settle_replayed_after_its_generation_is_deleted`: a sibling
 intent keeps the authorization row while its generation row is deleted, and a
 settle replayed then, on either wire and in the drain, writes nothing.
+
+When a zero-reap settle commits while a pending settle intent exists, the
+recording transaction reads that intent and derives the recorded generation,
+activity row and benchmark from the pending intent's current validated body,
+keeping permission to mark an unleased intent done separate from choosing the
+generation. That latest-delivery guarantee ends once recording commits
+(first-writer finality, `docs/design/durable-settle-outbox.md`): a later
+refresh that updates an expired pending intent after recording has already
+committed still leaves the committed generation intact, and the drain clears
+the superseded outbox row even though it temporarily remained pending. A
+malformed `async-v1` settle intent cannot be reconstructed automatically; once
+the drain marks it dead, matching retries fail closed and the memory handoff
+drops a queued duplicate with a warning log naming the intent id, so operator
+repair is required before records can be written.
 
 A write made once needs a guard that lasts as long as what it guards can still
 arrive. The design's other such writes have one:
@@ -965,8 +981,12 @@ The rollback tests:
 zero-reap refund writes the mark, the writers go back to the readers' release,
 a permitted rollback, and the delayed settle then writes exactly one
 generation and one activity row at no cost, with the refund outcome and no key
-usage; `test_zero_reap_gate_query_seeks_its_index`, which reads the query's
-plan; `test_reaper_reads_an_answer_without_a_sequence_as_undecided`; and, in
+usage; `test_native_zero_reap_commit_timestamp_index_and_settle_transaction`,
+which verifies null-filtered index membership on the emulator (verifying the
+zero-reap gate query's execution plan against
+`tr_gateway_authorization_by_zero_reap` is a manual step in the rollout, as
+the emulator exposes no optimizer query plan);
+`test_reaper_reads_an_answer_without_a_sequence_as_undecided`; and, in
 Go, `TestRollbackThenCloseKeepsALeaseAnOpenRowNames`,
 `TestRollbackThenLastPackDoneKeepsALeaseAnOpenRowNames` and
 `TestRollbackThenWorkspaceShutdownWaitsForAnOpenRow`: an open row names a
@@ -1389,9 +1409,9 @@ difference:
     again from the heartbeat after.
   No retry is assumed to succeed. Each stream with a heartbeat counted
   apart must end in the lease's books: by its terminal or by its reap at
-  the owner's last snapshot, within its hold's end of life and the
-  fifteen minutes after, past which a disposition is already called
-  overdue (`LEASED_REAP_OVERDUE`, `fastpath_settle.py`); or, for a hold
+  the owner's last snapshot, within its hold's end of life and fifteen
+  minutes after (the owner's grace and the auditor's ten-minute drain
+  allowance); or, for a hold
   its owner crashed before logging, as released from its closed lease
   alone (§4.4). The lease closes on a tick of the auditor's after its
   expiry, the longest hold's life, the grace and the skew wait, so that
@@ -1533,6 +1553,15 @@ or to a spec starts. Today's Go jobs start on their own paths
 (`scripts/ci/commit_scope.py`), so a change to Python's side would not run
 them; this job's paths name both. It goes on after the gate, and a
 difference found in production is a case in it before the day restarts.
+
+Each case's answer from Python's real handler is checked in beside the corpus
+(`tests/terminal_corpus/async_v1_answers.jsonl`) and replayed in CI. What that
+guarantees is that any change (in source, `Settings`, validators, libraries or
+fixtures) that alters a recorded field for any emitted case, replayed state
+scenario or deferred storage fault fails the test, and the checked-in record
+changes only with a reviewed `--write`. What it does not guarantee is behaviour
+on requests no case sends, which is covered by adding cases and in production
+by the shape-signature gap check above.
 
 #### The calendar
 

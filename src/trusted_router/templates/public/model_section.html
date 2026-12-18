@@ -14,6 +14,12 @@
   {% set bounded = [[value, 0]|max, scale]|min %}
   {{- '%.2f'|format(bounded / scale * 100) }}%
 {%- endmacro %}
+{% macro tier_link(row) -%}
+  {% if row.tier %}<a class="lb-sample-count" href="/models/{{ row.model }}">{{ row.tier }}</a>{% endif %}
+{%- endmacro %}
+{% macro tier_speed(row) -%}
+  {% if measured_throughput(row) is not none %}{{ '%.0f'|format(row.p50_tokens_per_second) }} tok/s <span class="lb-sample-count">n={{ row.throughput_sample_count }}</span>{% elif row.tier and row.throughput_sample_count == 1 and row.p50_tokens_per_second is number and row.p50_completion_ms is number %}{{ '%.0f'|format(row.p50_tokens_per_second) }} tok/s <span class="lb-sample-count">Single observation, unranked</span>{% else %}—{% endif %}
+{%- endmacro %}
 {% macro performance_chart(title, rows, completion=false) %}
   {% set visible = rows[:15] %}
   {% set scale = (visible|map(attribute="p95_completion_ms" if completion else "p50_tokens_per_second")|max) or 1 %}
@@ -28,7 +34,7 @@
     {% set value = r.p50_completion_ms if completion else r.p50_tokens_per_second %}
     <div class="performance-row">
       {% set provider = public_provider(r.provider) %}
-      <span class="performance-provider">{% if provider %}<a href="/providers/{{ provider_page_slug(provider.slug) }}">{{ provider.name }}</a>{% else %}{{ r.provider }}{% endif %}</span>
+      <span class="performance-provider">{% if provider %}<a href="/providers/{{ provider_page_slug(provider.slug) }}">{{ provider.name }}</a>{% else %}{{ r.provider }}{% endif %}{{ tier_link(r) }}</span>
       <span class="rollup-bar-track" aria-hidden="true">
         {% if completion %}<span class="rollup-bar-fill performance-p95" style="width: {{ bar_width(r.p95_completion_ms, scale) }}"></span>{% endif %}
         <span class="rollup-bar-fill" style="width: {{ bar_width(value, scale) }}"></span>
@@ -52,7 +58,15 @@
     </div>
   </div>
   <div class="panel-body">
+    {% if comparison_url %}
+    <div class="performance-links">
+      <a href="/leaderboard#speed-comparisons">All speed comparisons</a>
+      <span id="comparison-url" hidden>{{ comparison_url }}</span>
+      <button type="button" class="btn secondary" data-action="copy-code" data-copy-target="comparison-url">Copy comparison link</button>
+    </div>
+    {% else %}
     <p><a href="/models">All models</a></p>
+    {% endif %}
     <nav class="section-tabs" aria-label="{{ model.name }} sections">
       {% for link in model.section_links %}
       <a href="{{ link.href }}" class="{% if link.active %}active{% endif %}">{{ link.label }}</a>
@@ -136,8 +150,11 @@
     {% endif %}
     {% elif section == "performance" %}
     {% if measured %}
-    <h3>Measured performance</h3>
+    <h3>Measured performance{% if has_tiers %} by provider and tier{% endif %}</h3>
     {% if performance_summary %}<p>{{ performance_summary }}</p>{% endif %}
+    {% if has_tiers %}
+    <p class="muted-copy">Standard routes and named tiers use separate model IDs. The <a href="#provider-speeds">full comparison</a> includes {% for tier in measured|selectattr("tier")|map(attribute="tier")|unique %}{{ tier }}{% if not loop.last %}, {% endif %}{% endfor %}. Charts require at least two timed samples per route.</p>
+    {% endif %}
     {% if speed_rows|length >= 2 or completion_rows|length >= 2 %}
     <div class="performance-charts">
       {% if speed_rows|length >= 2 %}{{ performance_chart("Output speed by provider", speed_rows) }}{% endif %}
@@ -147,17 +164,17 @@
     <p class="muted-copy">{{ window_caption() }}</p>
     {% endif %}
     <p class="muted-copy">Continuously sampled p50/p95 time-to-first-token (TTFT), effective throughput, time to complete response, and success rate for {{ model.name }}. Effective throughput uses provider-reported output tokens over complete request time. We show speed only when every sample was timed. Time to complete response measures one answer from request start until the response finishes, including the final usage event; each row shows its median output token count. Unsupported route and probe-configuration rows are separated from provider downtime, and no prompt or output content is stored.</p>
-    <div class="leaderboard-table-wrap">
+    <div class="leaderboard-table-wrap" id="provider-speeds">
       <table class="leaderboard-table">
-        <thead><tr><th>Provider</th><th>p50 TTFT</th><th>p95 TTFT</th><th>Effective throughput</th><th>Time to complete response <span class="lb-sample-count">One answer · token count below</span></th><th>Uptime</th><th>Config excluded</th><th>Availability samples</th></tr></thead>
+        <thead><tr><th>Provider{% if has_tiers %} / tier{% endif %}</th><th>p50 TTFT</th><th>p95 TTFT</th><th>Effective throughput</th><th>Time to complete response <span class="lb-sample-count">One answer · token count below</span></th><th>Uptime</th><th>Config excluded</th><th>Availability samples</th></tr></thead>
         <tbody>
           {% for r in measured %}
           <tr>
             {% set provider = public_provider(r.provider) %}
-            <td>{% if provider %}{{ provider_identity(provider.slug, r.provider, "/providers/" ~ provider_page_slug(provider.slug)) }}{% else %}{{ r.provider }}{% endif %}</td>
+            <td>{% if provider %}{{ provider_identity(provider.slug, r.provider, "/providers/" ~ provider_page_slug(provider.slug)) }}{% else %}{{ r.provider }}{% endif %}{{ tier_link(r) }}</td>
             <td>{% if r.p50_ttft_ms is not none and r.ttft_sample_count|default(0) >= 2 %}{{ r.p50_ttft_ms }} ms{% else %}—{% endif %}</td>
             <td>{% if r.p95_ttft_ms is not none and r.ttft_sample_count|default(0) >= 2 %}{{ r.p95_ttft_ms }} ms{% else %}—{% endif %}</td>
-            <td>{% if measured_throughput(r) is not none %}{{ '%.0f'|format(r.p50_tokens_per_second) }} tok/s <span class="lb-sample-count">n={{ r.throughput_sample_count }}</span>{% else %}—{% endif %}</td>
+            <td>{{ tier_speed(r) }}</td>
             <td>{% if has_measured_completion(r) %}{{ '%.2f'|format(r.p50_completion_ms / 1000) }} s <span class="lb-sample-count">p95 {{ '%.2f'|format(r.p95_completion_ms / 1000) }} s · ~{{ '%.0f'|format(r.p50_completion_output_tokens) }} tok</span>{% else %}—{% endif %}</td>
             <td>{% if r.sample_count and r.uptime is number %}{{ '%.2f'|format(r.uptime * 100) }}%{% else %}—{% endif %}</td>
             <td>{% if r.excluded_count %}{{ r.excluded_count }}{% if r.top_excluded %} <code>{{ r.top_excluded }}</code>{% endif %}{% else %}—{% endif %}</td>
@@ -167,6 +184,15 @@
         </tbody>
       </table>
     </div>
+    {% if related_tunes %}
+    <h3>Related fine-tunes</h3>
+    <p class="muted-copy">These models use different weights and are excluded from the provider comparison.</p>
+    <ul class="link-list">
+      {% for r in related_tunes %}
+      <li><a href="/models/{{ r.model }}">{{ r.provider }} · {{ r.tier }}</a><span>{{ tier_speed(r) }}</span></li>
+      {% endfor %}
+    </ul>
+    {% endif %}
     <p class="muted-copy" style="margin-top:10px">Full <a href="/leaderboard">provider &amp; model leaderboard</a>.</p>
     {% endif %}
     <div class="marketing-grid three">

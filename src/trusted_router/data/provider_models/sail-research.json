@@ -374,11 +374,60 @@
       "input_token_price_per_m": 80000,
       "output_token_price_per_m": 300000,
       "cached_input_token_price_per_m": 10000
+    },
+    {
+      "display_name": "Amazon-FMR/Ergo",
+      "title": "Amazon-FMR/Ergo",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "amazon/ergo",
+      "upstream_id": "Amazon-FMR/Ergo",
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "created": 1700000000,
+      "routable": true,
+      "input_token_price_per_m": 900000,
+      "output_token_price_per_m": 2700000,
+      "cached_input_token_price_per_m": 30000
+    },
+    {
+      "display_name": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "title": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash-1214",
+      "upstream_id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "context_length": 1048576,
+      "max_output_tokens": 384000,
+      "created": 1700000000,
+      "routable": true,
+      "input_token_price_per_m": 90000,
+      "output_token_price_per_m": 300000,
+      "cached_input_token_price_per_m": 6000
     }
   ],
   "source": "https://api.sailresearch.com/v1/models",
   "pricing_source": "https://docs.sailresearch.com/pricing",
-  "generated_at": "2026-12-15T16:51:57Z",
+  "generated_at": "2026-12-17T23:56:42Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 15
+  "model_count": 17
 }

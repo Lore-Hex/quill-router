@@ -421,6 +421,27 @@ def test_mancer_parser_uses_live_token_credits_and_least_discounted_pack() -> No
     )
 
 
+def test_mancer_checkpoint_uses_exact_id_public_limits_and_cache_price() -> None:
+    packs = json.loads((FIXTURE_DIR / "mancer-credit-packs.json").read_text())
+    source = """<table><tr><th>Price (credits)</th></tr>
+        <tr data-id="dans-pe-1.3-24b"><td>DansPE</td><td></td>
+        <td><x-intag>0.1</x-intag><x-outtag>0.5</x-outtag><x-cachedtag>0.05</x-cachedtag></td>
+        </tr></table>"""
+    assert mancer._parse_pricing(source, packs) == {
+        "pocketdoc/dans-personalityengine-v1.3.0-24b": ModelPrice(
+            399_200, 1_996_000, prompt_cached_micro_per_m=199_600,
+        )
+    }
+    row = {"id": "dans-pe-1.3-24b", "limits": {"context": 32768, "completion": 2048}}
+    assert mancer._normalize_limits([row]) == []
+    public = {**row, "public": True}
+    assert mancer._normalize_limits([public]) == [
+        {**public, "context_length": 32768, "max_output_tokens": 2048}
+    ]
+    with pytest.raises(ValueError, match="invalid checkpoint limits"):
+        mancer._normalize_limits([{**public, "limits": {"context": 10, "completion": 20}}])
+
+
 def test_direct_provider_never_falls_back_when_live_price_loader_is_empty() -> None:
     catalog = DirectOpenAIProvider(
         DirectOpenAIProviderSpec(

@@ -12,6 +12,7 @@ from tests.test_decide_models import _assert_no_financial_side_effects, _authori
 from trusted_router import catalog
 from trusted_router.catalog_data import PRIVACY_TIER_CONFIDENTIAL, PRIVACY_TIER_TRUSTED
 from trusted_router.gateway_confidential_routes import gateway_supports_floor
+from trusted_router.provider_contracts import PREPAID_PROVIDER_HOLD_REASONS
 from trusted_router.request_capabilities import endpoint_capabilities
 from trusted_router.token_auction.offerable import offerable_pairs
 
@@ -27,6 +28,8 @@ PINNED = {
 
 @pytest.fixture(autouse=True)
 def serve(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # These fixtures model a working account, including after a key rotation.
+    monkeypatch.delitem(PREPAID_PROVIDER_HOLD_REASONS, "phala", raising=False)
     serve_manifest_rows(monkeypatch, tmp_path, "phala", [PINNED])
 
 

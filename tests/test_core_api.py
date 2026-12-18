@@ -1370,13 +1370,9 @@ def test_models_providers_credits_and_zdr(client: TestClient, user_headers: dict
 
 @pytest.mark.provider_health
 def test_each_keyed_provider_serves_a_probe_model(client: TestClient) -> None:
-    """Live provider state: one model from each TR-keyed provider that actually
-    appears in the ingest snapshot, and the provider-native models the catalog
-    lists. Vertex is intentionally absent: TR doesn't have GCP quota for
-    Anthropic-on-Vertex / Gemini-on-Vertex yet. provider-catalog-health.yml
-    reports it hourly, and the price refresh does not wait on it."""
+    """Check representative keyed models in the actual public API response."""
     model_ids = {model["id"] for model in client.get("/v1/models").json()["data"]}
-    assert {
+    probes = {
         "anthropic/claude-opus-4.7",
         "openai/gpt-5.4-nano",
         "google/gemini-2.5-flash",
@@ -1386,9 +1382,10 @@ def test_each_keyed_provider_serves_a_probe_model(client: TestClient) -> None:
         "mistralai/mistral-small-2603",
         "z-ai/glm-4.6",
         "z-ai/glm-5.2",
-        "thinkingmachines/inkling",
+        "thinkingmachines/inkling-small",
         "google/gemini-3.1-flash-image-preview",
-    }.issubset(model_ids)
+    }
+    assert not probes - model_ids, f"Missing public models: {sorted(probes - model_ids)}"
 
 
 def test_byok_provider_config_never_stores_or_returns_raw_key(
@@ -1545,7 +1542,7 @@ def test_legacy_gemini_byok_route_canonicalizes_to_ai_studio(
     create = client.put(
         "/v1/byok/providers/gemini",
         headers=user_headers,
-        json={"secret_ref": "env://GEMINI_API_KEY", "key_hint": "AIza...1234"},
+        json={"api_key": "synthetic-gemini-byok-key", "key_hint": "AIza...1234"},
     )
     assert create.status_code == 201, create.text
     assert create.json()["data"]["provider"] == "google-ai-studio"
@@ -1559,26 +1556,36 @@ def test_legacy_gemini_byok_route_canonicalizes_to_ai_studio(
     assert fetched.json()["data"]["provider"] == "google-ai-studio"
 
 
-def test_byok_provider_config_can_use_secret_ref_and_delete(
+@pytest.mark.parametrize("ref", ["env://OPENAI_API_KEY", "  ENV://NAME", "projects/example/secrets/openai/versions/latest", "byok://other"])
+def test_byok_ref_only_cannot_replace_a_workspace_credential(
+    client: TestClient, user_headers: dict[str, str], ref: str,
+) -> None:
+    url = "/v1/byok/providers/openai"
+    assert client.put(url, headers=user_headers, json={"api_key": "test-1234"}).status_code == 201
+    before = client.get(url, headers=user_headers).json()
+    assert client.put(url, headers=user_headers, json={"secret_ref": ref}).status_code == 400
+    assert client.get(url, headers=user_headers).json() == before
+
+
+def test_byok_provider_config_can_rotate_and_delete(
     client: TestClient,
     user_headers: dict[str, str],
 ) -> None:
-    env_ref = "env://" + "OPENAI_API_KEY"
     create = client.put(
         "/v1/byok/providers/openai",
         headers=user_headers,
-        json={"secret_ref": env_ref, "key_hint": "****abcd"},
+        json={"api_key": "test-1234", "key_hint": "****abcd"},
     )
     assert create.status_code == 201
-    assert create.json()["data"]["secret_ref"] == env_ref
+    assert create.json()["data"]["secret_ref"].startswith("byok://")
 
     update = client.put(
         "/v1/byok/providers/openai",
         headers=user_headers,
-        json={"secret_ref": "projects/example/secrets/openai/versions/latest"},
+        json={"api_key": "test-5678"},
     )
     assert update.status_code == 200
-    assert update.json()["data"]["key_hint"] is None
+    assert update.json()["data"]["key_hint"].endswith("5678")
 
     delete = client.delete("/v1/byok/providers/openai", headers=user_headers)
     assert delete.status_code == 200
@@ -1600,11 +1607,11 @@ def test_byok_provider_config_accepts_deepseek_kimi_and_mistral(
         create = client.put(
             f"/v1/byok/providers/{provider}",
             headers=user_headers,
-            json={"secret_ref": f"env://{env_name}", "key_hint": f"{provider[:3]}...1234"},
+            json={"api_key": f"synthetic-{env_name}", "key_hint": f"{provider[:3]}...1234"},
         )
         assert create.status_code == 201, create.text
         assert create.json()["data"]["provider"] == provider
-        assert create.json()["data"]["secret_ref"] == f"env://{env_name}"
+        assert create.json()["data"]["secret_ref"].endswith(f"/providers/{provider}")
 
 
 def test_workspaces_and_members(client: TestClient, user_headers: dict[str, str]) -> None:

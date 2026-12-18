@@ -56,18 +56,20 @@ REFRESH_BOUND_SECONDS = REFRESH_TIMEOUT_SECONDS + 3 * WATERMARK_TIMEOUT_SECONDS
 _MAX_FUTURE_SKEW = timedelta(minutes=5)
 
 
-# The deadline of the release URL the current thread is fetching from.
-_fetch_deadline: contextvars.ContextVar[float | None] = contextvars.ContextVar(
-    "stage_d_policy_fetch_deadline", default=None,
+# The deadline of the release URL the current thread is fetching from, and
+# the clock it is on: the resolver's monotonic clock.
+_fetch_deadline: contextvars.ContextVar[tuple[float, Callable[[], float]] | None] = (
+    contextvars.ContextVar("stage_d_policy_fetch_deadline", default=None)
 )
 
 
 def _within_deadline(timeout: float | None, expired: type[Exception]) -> float | None:
     """An operation's timeout cut to the fetch deadline; ``expired`` once it passed."""
-    deadline = _fetch_deadline.get()
-    if deadline is None:
+    current = _fetch_deadline.get()
+    if current is None:
         return timeout
-    remaining = deadline - time.monotonic()
+    deadline, clock = current
+    remaining = deadline - clock()
     if remaining <= 0:
         raise expired("Stage D policy fetch deadline passed")
     return remaining if timeout is None else min(timeout, remaining)
@@ -81,7 +83,12 @@ class _DeadlineStream(httpcore.NetworkStream):
         return self._stream.read(max_bytes, _within_deadline(timeout, httpcore.ReadTimeout))
 
     def write(self, buffer: bytes, timeout: float | None = None) -> None:
-        self._stream.write(buffer, _within_deadline(timeout, httpcore.WriteTimeout))
+        # An empty write (h11 ending a request that has no body) does no I/O,
+        # so there is nothing to bound: a deadline that passes once the
+        # request is sent is reported by the read that waits on the answer,
+        # not as a WriteTimeout of a request already written.
+        if buffer:
+            self._stream.write(buffer, _within_deadline(timeout, httpcore.WriteTimeout))
 
     def close(self) -> None:
         self._stream.close()
@@ -298,14 +305,21 @@ class StageDPolicyResolver:
         monotonic: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], datetime] | None = None,
         client_factory: Callable[..., httpx.Client] = _deadline_client,
+        join: Callable[[threading.Thread, float], None] = threading.Thread.join,
     ) -> None:
         self._settings = settings
         self._watermark = watermark
         self._verifier = verifier or SigstoreBundleVerifier()
         self._release_urls_override = tuple(release_urls) if release_urls is not None else None
+        # Kick's schedule and every release URL's fetch deadline run on this
+        # clock. The refresh's join waits in real time whatever it is.
         self._monotonic = monotonic
         self._wall_clock = wall_clock or (lambda: datetime.now(UTC))
         self._client_factory = client_factory
+        # How a refresh waits REFRESH_TIMEOUT_SECONDS for its network part:
+        # Thread.join, in real time. A seam so a test can end the wait at an
+        # event, such as a verification starting to hang.
+        self._join = join
         self._state_lock = threading.Lock()
         self._worker_lock = threading.Lock()
         self._worker: threading.Thread | None = None
@@ -396,7 +410,7 @@ class StageDPolicyResolver:
             if run is None:
                 return False
             assert run.thread is not None
-            run.thread.join(REFRESH_TIMEOUT_SECONDS)
+            self._join(run.thread, REFRESH_TIMEOUT_SECONDS)
             with self._network_lock:
                 if not run.outcome:
                     run.abandoned = run.thread.is_alive()
@@ -471,7 +485,8 @@ class StageDPolicyResolver:
         for release_url in self._release_urls():
             try:
                 policy_url = _policy_url(release_url)
-                deadline = _fetch_deadline.set(time.monotonic() + _FETCH_TIMEOUT_SECONDS)
+                deadline = _fetch_deadline.set(
+                    (self._monotonic() + _FETCH_TIMEOUT_SECONDS, self._monotonic))
                 try:
                     document = self._fetch(policy_url, _MAX_DOCUMENT_BYTES)
                     bundle = self._fetch(policy_url + ".bundle", _MAX_BUNDLE_BYTES)

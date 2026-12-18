@@ -8,6 +8,7 @@ import errno
 import io
 import json
 import os
+import select
 import shutil
 import signal
 import subprocess
@@ -15,6 +16,7 @@ import sys
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -932,6 +934,7 @@ RAN = ["tests/test_fake.py::test_prints_a_fake_pass", "tests/test_fake.py::test_
 
 def junit_report(tmp_path: Path, *extra: str) -> Path:
     """pytest's own junit report of FAKE_TESTS (captured output included)."""
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests/test_fake.py").write_text(FAKE_TESTS)
     report = tmp_path / "report.xml"
@@ -1020,7 +1023,12 @@ def test_a_testcase_two_tests_could_name_counts_for_neither(tmp_path: Path) -> N
                                                "tests/z.py::t"]) == {"tests/z.py::t": "passed"}
 
 
-def gone(pid: int, within: float = 10.0) -> bool:
+# How long the processes below would run if nothing ended them: far longer than
+# gone() and started() look, so that one seen to be gone was ended.
+LIFETIME = 3600
+
+
+def gone(pid: int, within: float = 120.0) -> bool:
     """Whether process PID has exited (and been reaped) within WITHIN seconds."""
     deadline = time.monotonic() + within
     while time.monotonic() < deadline:
@@ -1036,14 +1044,14 @@ def sleeper_with_a_child(pidfile: Path) -> list[str]:
     """A command that starts a child (as uv starts pytest), records both pids
     in PIDFILE (its own, then the child's), and sleeps."""
     code = ("import os, subprocess, sys, time\n"
-            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+            f"child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep({LIFETIME})'])\n"
             f"open({str(pidfile)!r} + '.part', 'w').write(f'{{os.getpid()}} {{child.pid}}')\n"
             f"os.replace({str(pidfile)!r} + '.part', {str(pidfile)!r})\n"
-            "time.sleep(120)\n")
+            f"time.sleep({LIFETIME})\n")
     return [sys.executable, "-c", code]
 
 
-def started(pidfile: Path, within: float = 30.0) -> list[int]:
+def started(pidfile: Path, within: float = 120.0) -> list[int]:
     """The pids sleeper_with_a_child recorded, once it has."""
     deadline = time.monotonic() + within
     while not pidfile.exists():
@@ -1061,17 +1069,35 @@ def kill_all(pids: list[int]) -> None:
 def sh_sleeper_with_a_child(pidfile: Path) -> list[str]:
     """sleeper_with_a_child in sh: a probe that starts in milliseconds, even
     on a loaded machine, so a short timeout still finds it running."""
-    script = 'sleep 120 & printf "%s %s" "$$" "$!" > "$1.part" && mv "$1.part" "$1"; wait'
+    script = f'sleep {LIFETIME} & printf "%s %s" "$$" "$!" > "$1.part" && mv "$1.part" "$1"; wait'
     return ["/bin/sh", "-c", script, "sh", str(pidfile)]
 
 
-def test_a_probe_out_of_time_leaves_no_process_behind(tmp_path: Path) -> None:
+def test_a_probe_out_of_time_leaves_no_process_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     pidfile = tmp_path / "probe.pids"
+    now = [1000.53125]
+    polls: list[float] = []
+    real_select = select.select
+
+    def fake_select(rlist: Any, wlist: Any, xlist: Any, timeout: float | None) -> Any:
+        assert timeout is not None, "select timeout missing"
+        polls.append(timeout)
+        if not pidfile.exists():
+            started(pidfile)
+        assert real_select(rlist, wlist, xlist, 0) == ([], [], [])
+        now[0] += timeout
+        return ([], [], [])
+
+    monkeypatch.setattr(quarantine, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(quarantine, "select", SimpleNamespace(select=fake_select))
     survivors: list[int] | None = None
     try:
         result = quarantine._run_group(sh_sleeper_with_a_child(pidfile), cwd=tmp_path, env=dict(os.environ),
                                        timeout=10)
         assert result is None
+        assert polls == [10]
         survivors = [pid for pid in started(pidfile, within=0) if not gone(pid)]
         assert not survivors, "the probe or its own child outlived its timeout"
     finally:
@@ -1085,7 +1111,7 @@ def leaves_a_child_behind(pidfile: Path, code: int) -> list[str]:
     communicate() does not wait for it), records both pids in PIDFILE, and
     exits CODE at once, leaving the child running."""
     script = ("import os, subprocess, sys\n"
-              "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'],\n"
+              f"child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep({LIFETIME})'],\n"
               "                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
               f"open({str(pidfile)!r} + '.part', 'w').write(f'{{os.getpid()}} {{child.pid}}')\n"
               f"os.replace({str(pidfile)!r} + '.part', {str(pidfile)!r})\n"
@@ -1102,7 +1128,7 @@ def test_a_finished_probe_leaves_no_process_behind(tmp_path: Path, code: int) ->
     survivors: list[int] | None = None
     try:
         result = quarantine._run_group(leaves_a_child_behind(pidfile, code), cwd=tmp_path,
-                                       env=dict(os.environ), timeout=60)
+                                       env=dict(os.environ), timeout=240)
         assert result is not None and result.returncode == code
         survivors = [pid for pid in started(pidfile, within=0) if not gone(pid)]
         assert not survivors, "a process the probe started outlived it"
@@ -1110,6 +1136,10 @@ def test_a_finished_probe_leaves_no_process_behind(tmp_path: Path, code: int) ->
         if survivors is None and pidfile.exists():
             survivors = started(pidfile)
         kill_all(survivors or [])
+
+
+# A hang guard longer than the owner's own, so that what it reports arrives.
+OWNER_GUARD_SECONDS = 480
 
 
 # Prepended to each owner script below. Once the owner's run is over, and
@@ -1125,7 +1155,7 @@ def report_survivors(pidfile):
     if not os.path.exists(pidfile):
         return
     pids = [int(pid) for pid in open(pidfile).read().split()]
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + 120
     while True:
         alive = []
         for pid in pids:
@@ -1187,7 +1217,7 @@ def test_sigterm_to_any_probe_owner_kills_its_probe(tmp_path: Path, owner: str) 
     try:
         pids = started(pidfile)
         child.send_signal(signal.SIGTERM)
-        output, _ = child.communicate(timeout=60)
+        output, _ = child.communicate(timeout=OWNER_GUARD_SECONDS)
         assert child.returncode == quarantine.TERMINATED, output
         assert "SURVIVORS" not in output
         survivors = [pid for pid in pids if not gone(pid)]
@@ -1218,7 +1248,7 @@ def test_the_probe_sigterm_handler_lasts_only_as_long_as_the_probe(
         for handler in (signal.SIG_DFL, owners, signal.SIG_IGN):
             seen.clear()
             signal.signal(signal.SIGTERM, handler)
-            quarantine._run_group([sys.executable, "-c", "pass"], cwd=tmp_path, env=dict(os.environ), timeout=60)
+            quarantine._run_group([sys.executable, "-c", "pass"], cwd=tmp_path, env=dict(os.environ), timeout=240)
             assert signal.getsignal(signal.SIGTERM) is handler
             # A SIGTERM already ignored is not taken over, even for the probe.
             assert len(seen) == 1 and (seen[0] is signal.SIG_IGN) == (handler is signal.SIG_IGN)
@@ -1251,7 +1281,7 @@ def test_the_probe_group_is_killed_while_its_leader_still_holds_its_id(
     survivors: list[int] | None = None
     try:
         result = quarantine._run_group(leaves_a_child_behind(pidfile, 0), cwd=tmp_path,
-                                       env=dict(os.environ), timeout=60)
+                                       env=dict(os.environ), timeout=240)
         assert result is not None and result.returncode == 0
         assert held == [True], "the probe's group was killed after its leader was reaped"
         survivors = [pid for pid in started(pidfile, within=0) if not gone(pid)]
@@ -1269,7 +1299,7 @@ import os, sys
 from pathlib import Path
 from scripts.pricing import quarantine as q
 
-q._run_group(sys.argv[1:], cwd=Path.cwd(), env=dict(os.environ), timeout=60)
+q._run_group(sys.argv[1:], cwd=Path.cwd(), env=dict(os.environ), timeout=240)
 """
 
 
@@ -1286,7 +1316,8 @@ def test_a_probe_does_not_outlive_an_owner_killed_outright(tmp_path: Path) -> No
     try:
         pids = started(pidfile)
         child.kill()
-        child.communicate(timeout=60)
+        child.communicate(timeout=OWNER_GUARD_SECONDS)
+        assert child.returncode == -signal.SIGKILL, "the owner ended by itself"
         survivors = [pid for pid in pids if not gone(pid)]
         assert not survivors, "the probe outlived its owner"
     finally:
@@ -1301,7 +1332,7 @@ def test_a_probe_does_not_outlive_an_owner_killed_outright(tmp_path: Path) -> No
 # with Python's default SIGTERM, or reproduce with its own handler), ARGV[2]
 # the pidfile, the rest is the probe (sleeper_with_a_child).
 STARTUP_RACE = SURVIVORS_BEFORE_EXIT + """
-import os, signal, subprocess, sys, time
+import os, select, signal, subprocess, sys, time
 from pathlib import Path
 from scripts.pricing import quarantine as q
 
@@ -1313,15 +1344,32 @@ if owner == "reproduce":
 class Starting(subprocess.Popen):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        deadline = time.monotonic() + 120
         while not pidfile.exists():
+            assert time.monotonic() < deadline, "the probe never started"
             time.sleep(0.05)
-        os.kill(os.getpid(), signal.SIGTERM)
-        time.sleep(0.5)
+        handler = signal.getsignal(signal.SIGTERM)
+        if callable(handler):
+            taken, tell = os.pipe()
+
+            def wrapped(signum, frame):
+                os.write(tell, b"x")
+                return handler(signum, frame)
+
+            signal.signal(signal.SIGTERM, wrapped)
+            try:
+                os.kill(os.getpid(), signal.SIGTERM)
+                assert select.select([taken], [], [], 120)[0], "SIGTERM was not delivered"
+            finally:
+                if signal.getsignal(signal.SIGTERM) is wrapped:
+                    signal.signal(signal.SIGTERM, handler)
+        else:
+            os.kill(os.getpid(), signal.SIGTERM)
 
 
 q.subprocess.Popen = Starting
 try:
-    q._run_group(probe, cwd=Path.cwd(), env=dict(os.environ), timeout=10)
+    q._run_group(probe, cwd=Path.cwd(), env=dict(os.environ), timeout=120)
 finally:
     report_survivors(pidfile)
 """
@@ -1339,7 +1387,7 @@ def test_sigterm_while_the_probe_starts_still_kills_it(tmp_path: Path, owner: st
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     survivors: list[int] | None = None
     try:
-        output, _ = child.communicate(timeout=60)
+        output, _ = child.communicate(timeout=OWNER_GUARD_SECONDS)
         assert child.returncode == code, output
         assert "SURVIVORS" not in output
         survivors = [pid for pid in started(pidfile, within=0) if not gone(pid)]
@@ -1387,7 +1435,7 @@ else:
 
     q.subprocess.Popen = failing
 try:
-    q._run_group(probe, cwd=Path.cwd(), env=dict(os.environ), timeout=60)
+    q._run_group(probe, cwd=Path.cwd(), env=dict(os.environ), timeout=240)
     print("the owner went on past its SIGTERM")
 finally:
     report_survivors(pidfile)
@@ -1410,7 +1458,7 @@ def test_a_sigterm_at_either_end_of_the_probe_still_stops_its_owner(
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     survivors: list[int] | None = None
     try:
-        output, _ = child.communicate(timeout=60)
+        output, _ = child.communicate(timeout=OWNER_GUARD_SECONDS)
         assert child.returncode == code, output
         assert "SURVIVORS" not in output
         if where == "kill":
@@ -1529,7 +1577,7 @@ def snapshot_repo(root: Path) -> tuple[Any, str]:
     def git(*args: str) -> str:
         return subprocess.run(  # noqa: S603 -- a local repository in tmp_path
             ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", *args],  # noqa: S607
-            cwd=root, env=env, check=True, capture_output=True, text=True, timeout=60).stdout.strip()
+            cwd=root, env=env, check=True, capture_output=True, text=True, timeout=240).stdout.strip()
 
     root.mkdir(exist_ok=True)
     git("init", "-q")
@@ -1616,7 +1664,7 @@ def test_sigterm_during_the_control_run_puts_the_snapshot_back(tmp_path: Path) -
         pids = started(pidfile)
         assert (tmp_path / "repo" / "x.json").read_text() == "published\n"  # inside the control run
         child.send_signal(signal.SIGTERM)
-        output, _ = child.communicate(timeout=60)
+        output, _ = child.communicate(timeout=OWNER_GUARD_SECONDS)
         assert child.returncode == quarantine.NOT_CHECKED, output
         assert "SURVIVORS" not in output
         assert_snapshot_tree(tmp_path / "repo", git, sha)
@@ -1668,7 +1716,7 @@ def test_sigterm_while_the_snapshot_is_put_back_still_puts_it_back(tmp_path: Pat
     result = subprocess.run(  # noqa: S603 -- this interpreter, on a repository in tmp_path
         [sys.executable, "-c", SIGTERM_PUT_BACK, str(tmp_path / "repo"), FAILED_LOG],
         cwd=Path(__file__).resolve().parents[1], env=env, start_new_session=True,
-        capture_output=True, text=True, timeout=60, check=False)
+        capture_output=True, text=True, timeout=240, check=False)
     assert result.returncode == quarantine.NOT_CHECKED, result.stdout + result.stderr
     assert_snapshot_tree(tmp_path / "repo", git, sha)
     assert not (tmp_path / "repo" / ".git" / "index.lock").exists()
@@ -1720,7 +1768,7 @@ def test_sigterm_just_before_the_put_back_still_puts_the_snapshot_back(tmp_path:
     result = subprocess.run(  # noqa: S603 -- this interpreter, on a repository in tmp_path
         [sys.executable, "-c", SIGTERM_BEFORE_PUT_BACK, str(tmp_path / "repo"), FAILED_LOG],
         cwd=Path(__file__).resolve().parents[1], env=env, start_new_session=True,
-        capture_output=True, text=True, timeout=60, check=False)
+        capture_output=True, text=True, timeout=240, check=False)
     assert result.returncode == quarantine.NOT_CHECKED, result.stdout + result.stderr
     assert_snapshot_tree(tmp_path / "repo", git, sha)
 
@@ -1757,7 +1805,7 @@ finally:
 def test_a_second_sigterm_as_a_held_one_is_delivered_still_unwinds() -> None:
     result = subprocess.run(  # noqa: S603 -- this interpreter, no repository
         [sys.executable, "-c", SECOND_SIGTERM], cwd=Path(__file__).resolve().parents[1],
-        start_new_session=True, capture_output=True, text=True, timeout=60, check=False)
+        start_new_session=True, capture_output=True, text=True, timeout=240, check=False)
     assert result.returncode == quarantine.TERMINATED, result.stdout + result.stderr
     assert "UNWOUND" in result.stdout
 
@@ -2167,7 +2215,7 @@ def test_lifts_are_recorded_only_once_they_pass_together_on_the_snapshot_as_writ
                               ("good_c", ("tests/c.py::t",), timedelta(hours=1)))
     monkeypatch.setenv("TR_PRICE_QUARANTINE", str(state))
     record = lift_record(tmp_path, monkeypatch)
-    now = [0.0]
+    now = [1000.53125]
     if limit == "time":  # each run takes half of the re-check's time budget
         monkeypatch.setattr(refresh._QuarantineRecheck, "clock", staticmethod(lambda: now[0]))
 
@@ -2691,7 +2739,7 @@ def test_a_lift_is_saved_for_the_next_run_only_when_this_runs_snapshot_was_publi
     (tmp_path / "price-quarantine-lifted.json").write_text(
         json.dumps({"quarantined": [{"slug": "gmi", "reason": "r", "until": "2099-01-01T00:00:00+00:00"}]}))
     script = keep["run"].replace("/tmp/", f"{tmp_path}/")  # noqa: S108 -- the workflow's paths, moved
-    subprocess.run([bash, "-c", script], check=True, timeout=60,  # noqa: S603
+    subprocess.run([bash, "-c", script], check=True, timeout=240,  # noqa: S603
                    env={"PATH": f"{bin_dir}:/usr/bin:/bin", "PUBLISHED": published, "UV_ARGS": str(tmp_path / "args")})
     state = tmp_path / ("price-quarantine-next.json" if diagnosed else "price-quarantine.json")
     expected = ["run", "python", "-m", "scripts.pricing.quarantine", "prune", str(state),

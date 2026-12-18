@@ -266,6 +266,9 @@ _DISPLAY_TO_OR_ID = {
     "Qwen2.5-VL 72B": "qwen/qwen2.5-vl-72b-instruct",
     "Mistral Small 3.2 24B": "mistralai/mistral-small-3.2-24b-instruct",
     "Llama 4 Maverick (FP8)": "meta-llama/llama-4-maverick",
+    # The December serverless table dropped the suffix. Match only the
+    # exact label: an extra Fast or dedicated tier is not Lev's route.
+    "Llama 3.3 70B": "meta-llama/llama-3.3-70b-instruct",
     "Llama 3.3 70B (FP8)": "meta-llama/llama-3.3-70b-instruct",
     "Nemotron 3 Ultra 550B (NVFP4)": "nvidia/nemotron-3-ultra-550b-a55b",
     "Trinity Large (Thinking)": "arcee-ai/trinity-large-thinking",
@@ -273,6 +276,7 @@ _DISPLAY_TO_OR_ID = {
     "Gemma 4 31B": "google/gemma-4-31b-it",
     "Gemma 3 27B": "google/gemma-3-27b-it",
     "Skyfall 36B v2 (FP8)": "thedrummer/skyfall-36b-v2",
+    "Skyfall 36B v2": "thedrummer/skyfall-36b-v2",
     "Cydonia 24B v4.1": "thedrummer/cydonia-24b-v4.1",
     "gpt-oss-120b": "openai/gpt-oss-120b",
     "gpt-oss-20b": "openai/gpt-oss-20b",
@@ -386,6 +390,7 @@ def fetch() -> ProviderPricingResult:
     notes.extend(parse_notes)
 
     page_prices: dict[str, tuple[float, float, float | None]] = {}
+    conflicts: set[str] = set()
     for display, rates in display_rows.items():
         or_id = _DISPLAY_TO_OR_ID.get(display)
         if or_id is None:
@@ -393,7 +398,12 @@ def fetch() -> ProviderPricingResult:
                 f"page row {display!r} not in _DISPLAY_TO_OR_ID — map it to enable"
             )
             continue
+        if or_id in page_prices and page_prices[or_id] != rates:
+            conflicts.add(or_id)
         page_prices[or_id] = rates
+    for model_id in sorted(conflicts):
+        del page_prices[model_id]
+        notes.append(f"conflicting serverless prices for {model_id} — skipped")
 
     # The page alone is not evidence of serving. On an API failure retain
     # the previous snapshot via the normal stale-provider path.
@@ -413,6 +423,10 @@ def fetch() -> ProviderPricingResult:
 
     or_ids_live: set[str] = set()
     for native_id in live_native:
+        # A retired FP8 alias alone cannot establish availability of the
+        # exact checkpoint in the manifest.
+        if native_id == "parasail-skyfall-36b-v2-fp8":
+            continue
         or_id = mapped_or_canonical_model_id(native_id, _NATIVE_TO_OR_ID)
         if or_id is None:
             continue
@@ -461,6 +475,18 @@ def fetch() -> ProviderPricingResult:
 # Metadata (context/modalities) mirrors the OR snapshot entries for
 # the same checkpoints served by other providers.
 _MANIFEST_ROW_TEMPLATES: dict[str, dict[str, Any]] = {
+    "thedrummer/skyfall-36b-v2": {
+        "id": "thedrummer/skyfall-36b-v2",
+        "upstream_id": "TheDrummer/Skyfall-36B-v2",
+        "display_name": "Skyfall 36B v2",
+        "title": "thedrummer/skyfall-36b-v2",
+        "context_length": 32_768,
+        "model_type": "chat",
+        "input_modalities": ["text"],
+        "output_modalities": ["text"],
+        "endpoints": ["chat/completions"],
+        "status": 1,
+    },
     DEEPSEEK_FLASH_1214: {
         "id": DEEPSEEK_FLASH_1214,
         "upstream_id": UPSTREAM_ID_MAP[DEEPSEEK_FLASH_1214],

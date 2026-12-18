@@ -22,10 +22,12 @@
       "supported_sampling_parameters": [
         "max_tokens"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 950000,
       "output_token_price_per_m": 2850000,
-      "cached_input_token_price_per_m": 47500
+      "cached_input_token_price_per_m": 47500,
+      "missing_since": "2026-12-16",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "primalabs-ai/DeepSeek-V4.1-Flash-1017",
@@ -127,9 +129,9 @@
         "max_tokens"
       ],
       "routable": true,
-      "input_token_price_per_m": 2640000,
-      "output_token_price_per_m": 5280000,
-      "cached_input_token_price_per_m": 24000
+      "input_token_price_per_m": 1584000,
+      "output_token_price_per_m": 3168000,
+      "cached_input_token_price_per_m": 14400
     },
     {
       "display_name": "primalabs-ai/DeepSeek-V4.1-Flash-1214",
@@ -152,14 +154,42 @@
       "supported_sampling_parameters": [
         "max_tokens"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 135000,
       "output_token_price_per_m": 540000,
-      "cached_input_token_price_per_m": 2700
+      "cached_input_token_price_per_m": 2700,
+      "missing_since": "2026-12-16",
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "primalabs-ai/Kimi-K3.1-Pro",
+      "title": "primalabs-ai/Kimi-K3.1-Pro",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "moonshotai/kimi-k3.1-pro",
+      "upstream_id": "primalabs-ai/Kimi-K3.1-Pro",
+      "context_length": 1048576,
+      "max_output_tokens": 1048576,
+      "supported_sampling_parameters": [
+        "max_tokens"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 189000,
+      "output_token_price_per_m": 7200000,
+      "cached_input_token_price_per_m": 180000
     }
   ],
   "source": "https://api.primalabs.ai/v1/models",
-  "generated_at": "2026-12-15T16:51:57Z",
+  "generated_at": "2026-12-17T21:46:46Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 6
+  "model_count": 7
 }
