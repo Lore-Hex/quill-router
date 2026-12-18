@@ -125,7 +125,8 @@ def test_two_callers_in_one_sweep_emit_each_alert_once(
     assert first.json() == second.json()
     assert len(first.json()["data"]["flagged"]) == len(_flags())
     kinds = {fingerprint[0] for fingerprint in once}
-    assert {"route-availability", "route-hold", "route-configuration",
+    assert ["route-availability", *HELD] in once
+    assert {"route-availability", "route-configuration",
             "route-degradation-digest", "route-health"} <= kinds
     assert sorted(alerts) == once
     assert len(alerts) == len({tuple(fp) for fp in alerts})
@@ -158,12 +159,12 @@ def test_the_next_sweep_reports_again(
     # claimed once per hold episode (Sentry QUILL-ROUTER-HV re-fired hourly
     # while its committed hold waited for a deploy).
     assert len(alerts) == 2 * per_sweep - 1
-    assert sum(fingerprint[0] == "route-hold" for fingerprint in alerts) == 1
+    assert alerts.count(["route-availability", *HELD]) == 1
     # Every emission went through a real claim, none through the fail-open path.
-    hourly = {claim.rsplit("@", 1)[1] for claim in claims if not claim.startswith("route-hold|")}
+    hourly = {claim.rsplit("@", 1)[1] for claim in claims if ";stage=" not in claim}
     assert hourly == {"2026-11-21T08", "2026-11-21T09"}
-    assert {claim for claim in claims if claim.startswith("route-hold|")} == {
-        f"route-hold|{HELD[0]}|{HELD[1]}|episode=2026-11-22T15:34:15Z;stage=0",
+    assert {claim for claim in claims if ";stage=" in claim} == {
+        f"route-availability|{HELD[0]}|{HELD[1]}|episode=2026-11-22T15:34:15Z;stage=0",
     }
 
 
@@ -216,7 +217,7 @@ def test_a_failed_first_evaluation_does_not_silence_the_second(
     assert blind.json()["data"]["evaluated"] is False
     client.post("/v1/internal/synthetic/route-health", headers=HEADERS)
     assert ["route-availability", "chutes", "qwen/qwen3.5-397b-a17b"] in alerts
-    assert ["route-hold", *HELD] in alerts
+    assert ["route-availability", *HELD] in alerts
 
 
 def test_a_flag_only_the_second_caller_sees_still_alerts(

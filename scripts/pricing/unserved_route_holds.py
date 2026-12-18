@@ -29,6 +29,9 @@ manifests:
   ``unserved_lifted_at`` after a lift so the count survives refreshes; a route
   that stays out of the hold for the whole window starts over at 24h. The
   route-health alert asks a human to consider a permanent operator hold;
+* a route whose last hold lifted within ``REQUALIFY_WINDOW`` is on trial: the
+  evidence lists it after fewer failures (``TRIAL_MIN_SAMPLES``), as long as
+  every probe since the lift failed. One success ends the trial;
 * when the evidence cannot be read, is malformed or stale, nothing is held;
 * a row is not held again on failures that all predate its last lift (from
   an earlier run): the evidence's ``last_failure_at`` must be later than the

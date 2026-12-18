@@ -3227,6 +3227,8 @@ def _json_body(payload: dict[str, Any]) -> bytes:
 
 def _unserved_routes_json_body() -> bytes:
     from trusted_router.synthetic.route_health import (
+        TRIAL_MIN_SAMPLES,
+        TRIAL_MIN_SPAN,
         UNAVAILABLE_MIN_SPAN,
         UNSERVED_MAX_AGE,
         UNSERVED_MAX_PROBE_GAP,
@@ -3245,6 +3247,8 @@ def _unserved_routes_json_body() -> bytes:
             "min_consecutive_samples": UNSERVED_MIN_SAMPLES,
             "min_span_seconds": int(UNSERVED_MIN_SPAN.total_seconds()),
             "min_unavailable_span_seconds": int(UNAVAILABLE_MIN_SPAN.total_seconds()),
+            "trial_min_consecutive_samples": TRIAL_MIN_SAMPLES,
+            "trial_min_span_seconds": int(TRIAL_MIN_SPAN.total_seconds()),
             "max_age_seconds": int(UNSERVED_MAX_AGE.total_seconds()),
             "max_probe_gap_seconds": int(UNSERVED_MAX_PROBE_GAP.total_seconds()),
             "sibling_success_window_seconds": int(UNSERVED_SIBLING_SUCCESS_WINDOW.total_seconds()),
@@ -3258,6 +3262,7 @@ def _unserved_routes_json_body() -> bytes:
                 "last_failure_at": route.last_failure_at,
                 "error_types": sorted({public_failure_label(t) for t in route.error_types}),
                 "kind": route.kind,
+                "trial": route.trial,
             }
             for route in routes
         ],

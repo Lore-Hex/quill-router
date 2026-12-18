@@ -1,0 +1,237 @@
+"""A route whose hold just lifted is on trial, and one outage is one issue.
+
+Sentry QUILL-ROUTER-PJ: the hold on Chutes' dealignai/glm-5.3-flash-uncensored
+lifted 2026-12-17 10:57Z. Its next four probes (20:41, 01:01, 05:01, 07:39Z)
+all failed, and so did customer requests to it for 22 hours, but a hold needed
+six failed probes and one route gets only a few a day. Meanwhile the
+availability page counted the failures from before the hold, so it fired on
+the first new probe and went quiet once those left the 48-hour window.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from trusted_router import unserved_route_hold_plan as plan
+from trusted_router.provider_manifest_policy import (
+    UNSERVED_ROUTE_HOLD_COUNT_FIELD,
+    UNSERVED_ROUTE_LIFTED_AT_FIELD,
+)
+from trusted_router.storage_models import ProviderBenchmarkSample
+from trusted_router.synthetic import route_health
+from trusted_router.synthetic.route_health import (
+    TRIAL_MIN_SAMPLES,
+    TRIAL_MIN_SPAN,
+    UNSERVED_MIN_SAMPLES,
+    UnservedRoute,
+    evaluate_route_health,
+    evaluate_unserved_routes,
+)
+
+ROUTE = ("chutes", "dealignai/glm-5.3-flash-uncensored")
+SIBLING = ("chutes", "moonshotai/kimi-k3")
+LIFTED = dt.datetime(2026, 12, 17, 10, 57, 19, tzinfo=dt.UTC)
+BEFORE_HOLD = [
+    dt.datetime(2026, 12, 16, 6, 1, 43, tzinfo=dt.UTC),
+    dt.datetime(2026, 12, 16, 6, 50, 33, tzinfo=dt.UTC),
+    dt.datetime(2026, 12, 16, 7, 38, 45, tzinfo=dt.UTC),
+    dt.datetime(2026, 12, 16, 8, 30, 0, tzinfo=dt.UTC),
+    dt.datetime(2026, 12, 16, 9, 21, 52, tzinfo=dt.UTC),
+]
+AFTER_LIFT = [
+    dt.datetime(2026, 12, 17, 20, 41, 50, tzinfo=dt.UTC),
+    dt.datetime(2026, 12, 18, 1, 1, 1, tzinfo=dt.UTC),
+    dt.datetime(2026, 12, 18, 5, 1, 44, tzinfo=dt.UTC),
+    dt.datetime(2026, 12, 18, 7, 39, 58, tzinfo=dt.UTC),
+]
+
+
+def _iso(value: dt.datetime) -> str:
+    return value.astimezone(dt.UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _sample(
+    route: tuple[str, str], created: dt.datetime, *, status: str = "error",
+    error_type: str = "provider_error", error_status: int | None = 502,
+) -> ProviderBenchmarkSample:
+    provider, model = route
+    ok = status == "success"
+    return ProviderBenchmarkSample(
+        id=f"{model}-{_iso(created)}-{status}", model=model, provider=provider,
+        provider_name=provider, status=status, usage_type="Credits", streamed=True,
+        error_type=None if ok else error_type, error_status=None if ok else error_status,
+        source="synthetic", created_at=_iso(created),
+    )
+
+
+class _Store:
+    def __init__(self, samples: list[ProviderBenchmarkSample]) -> None:
+        self.samples = samples
+
+    def provider_route_benchmark_samples(
+        self, *, cutoff: str, per_route_limit: int, limit: int,
+    ) -> list[ProviderBenchmarkSample]:
+        rows = [sample for sample in self.samples if sample.created_at >= cutoff]
+        return sorted(rows, key=lambda sample: sample.created_at, reverse=True)[:limit]
+
+
+def _evaluate(
+    failures: list[dt.datetime], now: dt.datetime, *, lifted: bool = True,
+    extra: list[ProviderBenchmarkSample] | None = None, sibling: bool = True, **kwargs: Any,
+) -> list[UnservedRoute]:
+    samples = [_sample(ROUTE, when, **kwargs) for when in failures] + (extra or [])
+    if sibling:
+        samples.append(_sample(SIBLING, now - dt.timedelta(minutes=5), status="success"))
+    return evaluate_unserved_routes(
+        _Store(samples), routes=[ROUTE, SIBLING], now=now,  # type: ignore[arg-type]
+        lifted={ROUTE: LIFTED} if lifted else {},
+    )
+
+
+def test_the_chutes_route_is_held_again_on_its_third_failure_after_the_lift() -> None:
+    assert _evaluate([*BEFORE_HOLD, *AFTER_LIFT[:2]], AFTER_LIFT[1] + dt.timedelta(minutes=5)) == []
+    (held,) = _evaluate([*BEFORE_HOLD, *AFTER_LIFT[:3]], AFTER_LIFT[2] + dt.timedelta(minutes=5))
+    assert (held.provider, held.model) == ROUTE
+    assert held.trial and held.samples == TRIAL_MIN_SAMPLES and held.kind == "unavailable"
+    assert held.first_failure_at == _iso(AFTER_LIFT[0])
+    assert held.qualified_at == held.last_failure_at == _iso(AFTER_LIFT[2])
+    # A later failure keeps the episode and the moment it qualified.
+    (later,) = _evaluate([*BEFORE_HOLD, *AFTER_LIFT], AFTER_LIFT[3] + dt.timedelta(hours=1))
+    assert later.qualified_at == held.qualified_at and later.first_failure_at == held.first_failure_at
+
+
+def test_a_route_that_was_never_held_still_needs_the_full_streak() -> None:
+    assert TRIAL_MIN_SAMPLES < UNSERVED_MIN_SAMPLES
+    assert _evaluate(AFTER_LIFT, AFTER_LIFT[3] + dt.timedelta(minutes=5), lifted=False) == []
+
+
+@pytest.mark.parametrize("success_at", [
+    LIFTED + dt.timedelta(hours=1),
+    AFTER_LIFT[1] + dt.timedelta(hours=1),
+])
+def test_one_success_since_the_lift_ends_the_trial(success_at: dt.datetime) -> None:
+    served = _sample(ROUTE, success_at, status="success")
+    assert _evaluate(AFTER_LIFT, AFTER_LIFT[3] + dt.timedelta(minutes=5), extra=[served]) == []
+
+
+def test_a_failure_of_our_own_since_the_lift_is_not_trial_evidence() -> None:
+    ours = _sample(
+        ROUTE, LIFTED + dt.timedelta(hours=1), status="unsupported",
+        error_type="probe_config_error", error_status=400,
+    )
+    assert _evaluate(AFTER_LIFT, AFTER_LIFT[3] + dt.timedelta(minutes=5), extra=[ours]) == []
+
+
+def test_a_burst_and_a_provider_wide_failure_do_not_hold_a_route_on_trial() -> None:
+    start = AFTER_LIFT[0]
+    burst = [start + dt.timedelta(minutes=10 * i) for i in range(5)]
+    assert burst[-1] - burst[0] < TRIAL_MIN_SPAN
+    assert _evaluate(burst, burst[-1] + dt.timedelta(minutes=5)) == []
+    assert _evaluate(AFTER_LIFT, AFTER_LIFT[3] + dt.timedelta(minutes=5), sibling=False) == []
+
+
+def test_refusals_since_the_lift_are_a_model_not_served_trial() -> None:
+    (held,) = _evaluate(
+        AFTER_LIFT[:3], AFTER_LIFT[2] + dt.timedelta(minutes=5),
+        status="unsupported", error_type="unsupported_route", error_status=404,
+    )
+    assert held.trial and held.kind == "unserved"
+
+
+def _write_manifest(directory: Path, lifted_at: str, *, routable: bool = True) -> None:
+    rows: list[dict[str, Any]] = [
+        {"id": model, "model_type": "chat", "endpoints": ["chat/completions"],
+         "input_token_price_per_m": 100_000, "output_token_price_per_m": 200_000}
+        for model in (ROUTE[1], SIBLING[1], "qwen/qwen3-14b", "z-ai/glm-5.2")
+    ]
+    rows[0].update({
+        "routable": routable, UNSERVED_ROUTE_HOLD_COUNT_FIELD: 1, UNSERVED_ROUTE_LIFTED_AT_FIELD: lifted_at,
+    })
+    (directory / "chutes.json").write_text(json.dumps({"models": rows}), encoding="utf-8")
+
+
+def test_recently_lifted_routes_reads_only_usable_lifts(tmp_path: Path) -> None:
+    now = LIFTED + dt.timedelta(hours=20)
+    _write_manifest(tmp_path, _iso(LIFTED))
+    assert plan.recently_lifted_routes(manifest_dir=tmp_path, now=now) == {ROUTE: LIFTED}
+    _write_manifest(tmp_path, _iso(LIFTED), routable=False)
+    assert plan.recently_lifted_routes(manifest_dir=tmp_path, now=now) == {}
+    for stamp in (
+        "not a time", _iso(now + dt.timedelta(minutes=1)),
+        _iso(now - plan.REQUALIFY_WINDOW - dt.timedelta(minutes=1)),
+    ):
+        _write_manifest(tmp_path, stamp)
+        assert plan.recently_lifted_routes(manifest_dir=tmp_path, now=now) == {}
+
+
+def test_availability_does_not_count_failures_from_before_the_hold(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 21:01Z: five failures before the hold plus one after the lift are not
+    # six consecutive failures of one outage.
+    class _Clock(dt.datetime):
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:  # type: ignore[override]
+            return dt.datetime(2026, 12, 17, 21, 1, tzinfo=dt.UTC)
+
+    samples = [_sample(ROUTE, when) for when in [*BEFORE_HOLD, AFTER_LIFT[0]]]
+    monkeypatch.setattr(route_health.dt, "datetime", _Clock)
+    assert evaluate_route_health(_Store(samples), routes=[ROUTE]) == []  # type: ignore[arg-type]
+
+
+# --- the hourly pass --------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _isolated(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    from trusted_router.routes.internal import synthetic as synthetic_routes
+
+    monkeypatch.setattr(plan, "provider_model_retired", lambda *args, **kwargs: False)
+    synthetic_routes._OPERATION_RATE_LIMITS.reset()  # noqa: SLF001
+    yield
+    synthetic_routes._OPERATION_RATE_LIMITS.reset()  # noqa: SLF001
+
+
+def test_a_trial_hold_is_announced_although_no_alert_rule_flagged_the_route(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import sentry_sdk
+
+    from tests.test_synthetic_monitoring import _benchmark_ingest_settings
+    from trusted_router.main import create_app
+    from trusted_router.routes.internal import synthetic as synthetic_routes
+
+    now = dt.datetime.now(dt.UTC)
+    _write_manifest(tmp_path, _iso(now - dt.timedelta(hours=20)))
+    samples = [_sample(ROUTE, now - dt.timedelta(hours=hours)) for hours in (10, 6, 1)]
+    samples.append(_sample(SIBLING, now - dt.timedelta(minutes=5), status="success"))
+    store = _Store(samples)
+    routes = frozenset((ROUTE[0], model) for model in (ROUTE[1], SIBLING[1], "qwen/qwen3-14b", "z-ai/glm-5.2"))
+    monkeypatch.setattr(plan, "PACKAGED_MANIFEST_DIR", tmp_path)
+    monkeypatch.setattr(synthetic_routes, "probed_routes", lambda: routes)
+    monkeypatch.setattr(synthetic_routes, "report_catalog_freshness", lambda: None)
+    assert evaluate_route_health(store, routes=sorted(routes)) == []  # type: ignore[arg-type]
+    monkeypatch.setattr(synthetic_routes, "evaluate_route_health", lambda _store: [])
+    monkeypatch.setattr(
+        synthetic_routes, "evaluate_unserved_routes",
+        lambda _store: evaluate_unserved_routes(store, routes=sorted(routes)),  # type: ignore[arg-type]
+    )
+    sent: list[tuple[list[str], str]] = []
+    monkeypatch.setattr(sentry_sdk, "capture_message", lambda message, **_kwargs: sent.append(
+        (list(sentry_sdk.get_current_scope()._fingerprint or []), message),  # noqa: SLF001
+    ))
+    client = TestClient(create_app(_benchmark_ingest_settings(), init_observability=False))
+    for _monitor in range(2):
+        response = client.post(
+            "/v1/internal/synthetic/route-health",
+            headers={"x-trustedrouter-internal-token": "test-observer-secret"},
+        )
+        assert response.status_code == 200
+    ((fingerprint, message),) = sent
+    assert fingerprint == ["ops-alert", "route-hold-repeat", *ROUTE]
+    assert "this is hold 2" in message and "(latest: provider_error, HTTP 502)" in message

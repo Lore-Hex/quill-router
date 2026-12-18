@@ -376,6 +376,25 @@ def applied_unserved_route_holds(
     }
 
 
+def recently_lifted_routes(
+    *, manifest_dir: Path | None = None, now: datetime | None = None,
+) -> dict[Route, datetime]:
+    """When each route's last hold lifted, in the deployed manifests, for the
+    routable rows still inside REQUALIFY_WINDOW. A malformed or future-dated
+    stamp is left out, so it can never make a hold easier to place. Judged
+    like next_unserved_hold_count, so a route held on this is always a repeat."""
+    now = now or datetime.now(UTC)
+    lifted: dict[Route, datetime] = {}
+    for stem, rows in _manifest_rows(manifest_dir):
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not _routable(row):
+                continue
+            when = _parse_time(row.get(UNSERVED_ROUTE_LIFTED_AT_FIELD))
+            if when is not None and when <= now and next_unserved_hold_count(row, now=now) > 1:
+                lifted[(stem, row["id"])] = when
+    return lifted
+
+
 def served_with_lifted(served: Set[Route] | None, stem: str, lifted: Iterable[str]) -> Set[Route] | None:
     """``served`` plus the routes whose hold just lifted. A catalog built
     while a route was held does not serve it, and the route is served again
