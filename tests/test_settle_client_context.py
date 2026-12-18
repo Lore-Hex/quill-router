@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from trusted_router.enclave_regions import ENCLAVE_REGIONS
 from trusted_router.routes.internal import gateway as gateway_routes
+from trusted_router.services.settle_outbox_apply import PROVIDER_NAME_SETTLE_FIELD
 from trusted_router.storage import STORE
 from trusted_router.storage_models import Generation, generation_id_for_authorization
 from trusted_router.storage_operational_analytics import activity_payload
@@ -315,13 +316,16 @@ def test_broadcast_excludes_client_but_keeps_gateway_request_id(
         client_context=VALID_CLIENT_CONTEXT,
         gateway_request_id=GATEWAY_REQUEST_ID,
         extra={"app_id": "forged-app", "cache_creation_input_tokens": 2,
-               "cache_creation_1h_input_tokens": 1},
+               "cache_creation_1h_input_tokens": 1,
+               PROVIDER_NAME_SETTLE_FIELD: "Another Name"},
     )
 
     assert captured["generation"] is generation
     assert "client" not in captured["settle_body"]
     assert "app_id" not in captured["settle_body"]
     assert "cache_creation_1h_input_tokens" not in captured["settle_body"]
+    # The intent's frozen provider name is the router's to set, never a caller's.
+    assert PROVIDER_NAME_SETTLE_FIELD not in captured["settle_body"]
     assert captured["settle_body"]["gateway_request_id"] == GATEWAY_REQUEST_ID
     assert generation.client_sdk == "tr-py"
 

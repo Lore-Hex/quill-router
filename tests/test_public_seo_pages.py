@@ -1018,7 +1018,8 @@ def test_company_verification_pages_are_substantive_and_machine_readable(
 
     contact = pages["contact"]
     assert "Contact TrustedRouter | Support, Security &amp; Business" in contact.text
-    assert "help@trustedrouter.com" in contact.text
+    assert "help@" not in contact.text.lower()
+    assert 'href="/support#support-inquiry"' in contact.text
     assert "security@trustedrouter.com" in contact.text
     assert "+1-305-239-7350" in contact.text
     assert "1111 Brickell Ave" in contact.text
@@ -1092,7 +1093,9 @@ def test_public_privacy_terms_and_support_pages_are_distinct(client: TestClient)
     support = client.get("/support")
     assert support.status_code == 200
     assert "TrustedRouter support" in support.text
-    assert "help@trustedrouter.com" in support.text
+    assert "help@" not in support.text.lower()
+    assert "Have GPUs? Are you looking to become a provider?" in support.text
+    assert 'href="/providers/marketplace">Visit the provider marketplace</a>' in support.text
     assert 'id="support-inquiry"' in support.text
     assert 'fetch(signedIn ? "/console/support/inquiry" : "/support/inquiry"' in support.text
     assert '<option value="feature">Feature request</option>' in support.text
@@ -2619,7 +2622,7 @@ def test_free_llm_api_price_claims_follow_the_live_table(
     monkeypatch.setattr(dashboard, "free_llm_api_models", lambda: rows)
     body = client.get("/free-llm-api").text
     # The phone header line never quotes a price, whatever the table says.
-    assert "Up to 1 million free tokens. No card required." in body
+    assert "Free starter credit. No card required." in body
     assert "then models from" not in body
     assert "1¢ per million tokens through" not in body
     if expected is None:

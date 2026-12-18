@@ -417,8 +417,8 @@ comparator edits without changing any fixture bytes. Each entry names a concrete
 source edit, function, and selected literal or Python-only case. `_mutate.py` runs the WHOLE inventory against
 disposable module/fixture copies and first confirms the unmodified harness.
 Compile/import failures count as build-broken, not red. A mutant is red only
-when a corpus test fails; all corpus tests run even after a failure. Only a
-whole-corpus pass can survive. The structural inventory-completeness test uses
+when a corpus test fails, and its run ends there. Only a whole-corpus pass can
+survive. The structural inventory-completeness test uses
 the original module, since deliberately changing a predicate must not count as
 behavioral evidence. Every other test uses the mutant. The test guard checks every require
 site and branch has an executable inventory entry; atomic comparisons, reason

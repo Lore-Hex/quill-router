@@ -29,6 +29,11 @@ manifests:
   ``unserved_lifted_at`` after a lift so the count survives refreshes; a route
   that stays out of the hold for the whole window starts over at 24h. The
   route-health alert asks a human to consider a permanent operator hold;
+* a route whose last hold lifted within ``REQUALIFY_WINDOW`` is on trial: the
+  evidence lists it after fewer failures (``TRIAL_MIN_SAMPLES``), as long as
+  every probe since the lift failed. One success ends the trial. The evidence
+  names that lift (``trial_lifted_at``), and the route is held only when the row
+  being written shows the same one (unserved_route_hold_plan.drop_unproven_trials);
 * when the evidence cannot be read, is malformed or stale, nothing is held;
 * a row is not held again on failures that all predate its last lift (from
   an earlier run): the evidence's ``last_failure_at`` must be later than the
@@ -82,6 +87,7 @@ from trusted_router.unserved_route_hold_plan import (
     MAX_ROUTES,
     REQUALIFY_WINDOW,
     drop_failures_predating_lift,
+    drop_unproven_trials,
     lift_expired_unserved_holds,
     next_unserved_hold_count,
     plan_unserved_route_holds,
@@ -99,7 +105,7 @@ MAX_EVIDENCE_AGE = timedelta(hours=2)
 __all__ = [
     "HOLD_HOURS", "MAX_CLOCK_SKEW", "MAX_HOLD_HOURS", "MAX_PROVIDER_FRACTION", "MAX_ROUTES",
     "REQUALIFY_WINDOW",
-    "apply_unserved_route_holds", "evidence_last_failures", "parse_evidence",
+    "apply_unserved_route_holds", "evidence_last_failures", "evidence_trials", "parse_evidence",
 ]
 
 Route = tuple[str, str]
@@ -155,13 +161,31 @@ def evidence_last_failures(payload: Any) -> dict[Route, datetime]:
     return failures
 
 
-def fetch_evidence(source: str) -> tuple[set[Route], dict[Route, datetime]]:
+def evidence_trials(payload: Any) -> dict[Route, datetime | None]:
+    """The routes evidenced only by the trial rule, with the lift it was judged
+    on. An unreadable lift is None, which no manifest can confirm."""
+    rows = payload.get("routes") if isinstance(payload, dict) else None
+    return {
+        (row["provider"], row["model"]): _parse_time(row["trial_lifted_at"])
+        for row in (rows if isinstance(rows, list) else [])
+        if isinstance(row, dict) and row.get("trial_lifted_at") is not None
+        and isinstance(row.get("provider"), str) and isinstance(row.get("model"), str)
+    }
+
+
+def fetch_evidence(
+    source: str,
+) -> tuple[set[Route], dict[Route, datetime], dict[Route, datetime | None]]:
     response = httpx.get(source, timeout=30.0, follow_redirects=False)
     response.raise_for_status()
     payload = response.json()
     # Judge freshness after the response: a cache miss builds the evidence
     # while the request is in flight.
-    return parse_evidence(payload, now=datetime.now(UTC)), evidence_last_failures(payload)
+    return (
+        parse_evidence(payload, now=datetime.now(UTC)),
+        evidence_last_failures(payload),
+        evidence_trials(payload),
+    )
 
 
 def _load(path: Path) -> dict[str, Any] | None:
@@ -180,12 +204,14 @@ def apply_unserved_route_holds(
     frozen: frozenset[str] = frozenset(),
     served: Set[Route] | None = None,
     last_failures: dict[Route, datetime] | None = None,
+    trials: dict[Route, datetime | None] | None = None,
 ) -> list[str]:
     """Lift expired holds, then hold the evidenced routes. Returns notes.
 
     ``last_failures`` is each evidenced route's newest failure
     (evidence_last_failures). A route whose newest failure is no later than
-    its row's last lift is not held on that evidence.
+    its row's last lift is not held on that evidence. ``trials``
+    (evidence_trials) are held only when the row shows the lift they rest on.
 
     ``frozen`` names manifests (by file stem) this step must leave byte for
     byte: a quarantined provider's committed manifest (scripts/pricing/
@@ -229,6 +255,11 @@ def apply_unserved_route_holds(
             now=now, lifted_this_run=lifted_this_run,
         )
         notes.extend(lift_notes)
+    if evidence and trials:
+        evidence, trial_notes = drop_unproven_trials(
+            evidence, [(path.stem, raw["models"]) for path, raw, _ in manifests], trials, now=now,
+        )
+        notes.extend(trial_notes)
     planned, plan_notes = plan_unserved_route_holds(
         evidence,
         [(path.stem, raw["models"]) for path, raw, _ in manifests],
@@ -296,13 +327,15 @@ def main(argv: list[str] | None = None) -> int:
     now = datetime.now(UTC)
     evidence: set[Route] | None
     last_failures: dict[Route, datetime] = {}
+    trials: dict[Route, datetime | None] = {}
     try:
         if args.json:
             payload = json.loads(Path(args.json).read_text(encoding="utf-8"))
             evidence = parse_evidence(payload, now=now)
             last_failures = evidence_last_failures(payload)
+            trials = evidence_trials(payload)
         else:
-            evidence, last_failures = fetch_evidence(args.source)
+            evidence, last_failures, trials = fetch_evidence(args.source)
     except Exception as exc:  # noqa: BLE001 - any failure means no evidence, never "all healthy"
         print(f"unserved-route evidence unavailable ({type(exc).__name__})", file=sys.stderr)
         evidence = None
@@ -320,7 +353,7 @@ def main(argv: list[str] | None = None) -> int:
     frozen = quarantined_manifests()
     for note in apply_unserved_route_holds(
         evidence, manifest_dir=args.manifest_dir, now=now, frozen=frozen, served=served,
-        last_failures=last_failures,
+        last_failures=last_failures, trials=trials,
     ):
         print(note)
     return 0

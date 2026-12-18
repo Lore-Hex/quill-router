@@ -1,7 +1,8 @@
 {% extends "public/_base.html" %}
+{% from "public/_epoch.html" import epoch_note %}
 {% block head_extra %}<link rel="stylesheet" href="/static/quickstart.css?v={{ static_version|default('local') }}">{% endblock %}
 {% block body_attributes %}class="router-guide-page free-llm-api-page"{% endblock %}
-{# The page sentence already names the free tokens and no card. #}
+{# The page sentence already names the starter credit and no card. #}
 {% block hero_free_note %}{% endblock %}
 {% block body %}
 <section class="guide-section" id="start" aria-labelledby="free-start">
@@ -64,7 +65,7 @@ console.log(response.choices[0].message.content);</code></pre></div>
     <tbody>
       {% for model in free_api_models %}
       <tr>
-        <th scope="row"><a href="/models/{{ model.id }}"><code>{{ model.id }}</code></a>{% if model.offer %} <span class="free-offer">Launch offer, ends {{ model.offer }}</span>{% endif %}</th>
+        <th scope="row"><a href="/models/{{ model.id }}"><code>{{ model.id }}</code></a>{{ epoch_note(model.id) }}{% if model.offer %} <span class="free-offer">Launch offer, ends {{ model.offer }}</span>{% endif %}</th>
         <td data-label="Input">{{ model.input }}</td>
         <td data-label="Output">{{ model.output }}</td>
       </tr>
@@ -77,7 +78,7 @@ console.log(response.choices[0].message.content);</code></pre></div>
 <section class="guide-section" aria-labelledby="free-pricing">
   <h2 id="free-pricing">How pricing works</h2>
   <div class="guide-split free-single">
-    <p>Your first tokens are free. After that, you pay the provider's price plus 5.5%, with a minimum of 1¢ per million tokens. No subscription and no monthly fee. See <a href="/pricing">pricing</a> for details.</p>
+    <p>Eligible new accounts start with {{ starter_credit_offer }} for Credits routes. After that, you pay the provider's price plus 5.5%, with a minimum of 1¢ per million tokens. No subscription and no monthly fee. See <a href="/pricing">pricing</a> for details.</p>
   </div>
 </section>
 

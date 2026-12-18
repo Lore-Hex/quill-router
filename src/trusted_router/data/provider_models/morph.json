@@ -53,6 +53,10 @@
         "prompt_logprobs",
         "tools",
         "tool_choice",
+        "parallel_tool_calls",
+        "strict_tool_schemas",
+        "response_format",
+        "structured_outputs",
         "reasoning",
         "include_reasoning",
         "reasoning_effort"
@@ -61,12 +65,9 @@
       "output_token_price_per_m": 3000000,
       "cached_input_token_price_per_m": 30000,
       "pricing_source": "https://www.morphllm.com/api/models/json",
-      "unserved_prior_routable": true,
-      "routable": false,
-      "routable_reason": "provider-route-unserved",
-      "unserved_held_at": "2026-12-17T13:34:50Z",
+      "routable": true,
       "unserved_hold_count": 1,
-      "missing_since": "2026-12-17"
+      "unserved_lifted_at": "2026-12-18T13:46:19Z"
     },
     {
       "display_name": "morph-dsv4flash",
@@ -273,7 +274,8 @@
       "cached_input_token_price_per_m": 5000,
       "pricing_source": "https://www.morphllm.com/api/models/json",
       "routable": false,
-      "routable_reason": "awaiting-canary"
+      "routable_reason": "awaiting-canary",
+      "missing_since": "2026-12-18"
     },
     {
       "display_name": "DeepSeek V4.1 Flash 1214",
@@ -299,6 +301,6 @@
       "cached_input_token_price_per_m": 3000
     }
   ],
-  "generated_at": "2026-12-17T21:46:46Z",
+  "generated_at": "2026-12-18T20:47:20Z",
   "model_count": 12
 }

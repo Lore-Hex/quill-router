@@ -354,6 +354,73 @@ func TestAZeroReapIsFoundByItsMarkAlone(t *testing.T) {
 	}
 }
 
+// TestAMarkedRowIsCountedOpenUntilItSettles: the open rows of a mark are
+// counted by a seek on (the mark, not settled), as a roll back past the
+// mark's readers asks (section 4.1). A row with no mark has no entry, and one
+// that settles leaves the count in the transaction that settles it, which
+// names neither the mark nor the index.
+func TestAMarkedRowIsCountedOpenUntilItSettles(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	ctx := context.Background()
+	// Marks no other test writes, as long as a mark may be.
+	mark, other := storetest.UniqueID("mk")[:16], "other-mark"
+	open, done, unmarked, another := storetest.UniqueID("gwa"), storetest.UniqueID("gwa"), storetest.UniqueID("gwa"),
+		storetest.UniqueID("gwa")
+	count := func(mark string, settled bool) int64 {
+		t.Helper()
+		it := shared.Single().Query(ctx, spanner.Statement{SQL: "SELECT COUNT(*) FROM tr_gateway_authorization" +
+			"@{FORCE_INDEX=tr_gateway_authorization_by_mark" + emulatorOnly +
+			" WHERE lease_mark = @mark AND settled = @settled",
+			Params: map[string]any{"mark": mark, "settled": settled}})
+		defer it.Stop()
+		row, err := it.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var n int64
+		if err := row.Column(0, &n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	now := time.Now().UTC()
+	insertAuthorization(t, unmarked, now, nil)
+	insertAuthorization(t, open, now, map[string]any{"lease_mark": mark})
+	insertAuthorization(t, done, now, map[string]any{"lease_mark": mark})
+	insertAuthorization(t, another, now, map[string]any{"lease_mark": other})
+	if got := count(mark, false); got != 2 {
+		t.Fatalf("%d open rows of the mark, want 2", got)
+	}
+	if _, err := shared.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
+		_, err := txn.Update(ctx, spanner.Statement{
+			SQL:    "UPDATE tr_gateway_authorization SET settled = true WHERE authorization_id = @id AND settled = false",
+			Params: map[string]any{"id": done}})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if opened, settled := count(mark, false), count(mark, true); opened != 1 || settled != 1 {
+		t.Fatalf("after one settles, %d open and %d settled, want 1 and 1", opened, settled)
+	}
+	entries := shared.Single().ReadUsingIndex(ctx, "tr_gateway_authorization", "tr_gateway_authorization_by_mark",
+		spanner.AllKeys(), []string{"authorization_id"})
+	defer entries.Stop()
+	if err := entries.Do(func(row *spanner.Row) error {
+		var id string
+		if err := row.Column(0, &id); err != nil {
+			return err
+		}
+		if id == unmarked {
+			t.Error("a row with no mark has an entry")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestTheIndexesAreOverTheColumnsThePlanNames: each new index's key, in
 // order, and what it stores, as the database has them. A seek answers the
 // same for more than one index over a test's few rows; this does not.
@@ -364,6 +431,7 @@ func TestTheIndexesAreOverTheColumnsThePlanNames(t *testing.T) {
 	want := map[string][]string{
 		"tr_gateway_authorization_by_lease":     {"1 lease_id ASC", "2 settled ASC", "stored created_at"},
 		"tr_gateway_authorization_by_zero_reap": {"1 zero_reap_at ASC"},
+		"tr_gateway_authorization_by_mark":      {"1 lease_mark ASC", "2 settled ASC"},
 		"tr_lease_by_retirement":                {"1 state ASC", "2 retire_at ASC"},
 	}
 	got := map[string][]string{}
@@ -373,7 +441,7 @@ func TestTheIndexesAreOverTheColumnsThePlanNames(t *testing.T) {
 		 WHERE table_schema = '' AND index_name IN UNNEST(@names)
 		 ORDER BY index_name, ordinal_position IS NULL, ordinal_position, column_name`,
 		Params: map[string]any{"names": []string{"tr_gateway_authorization_by_lease",
-			"tr_gateway_authorization_by_zero_reap", "tr_lease_by_retirement"}}})
+			"tr_gateway_authorization_by_zero_reap", "tr_gateway_authorization_by_mark", "tr_lease_by_retirement"}}})
 	defer it.Stop()
 	for {
 		row, err := it.Next()

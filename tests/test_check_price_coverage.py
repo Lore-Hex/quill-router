@@ -84,6 +84,7 @@ _NEW_AUTOMATIC_FEED_MODELS = {
     "perplexity/sonar",
     "z-ai/glm-5.2",
     "sakana-ai/fugu-ultra-v1.1",
+    "general-reasoning/relic-y2k-20b-chat",
     "sakana-ai/sakana-namazu-v1.0",
     "dealignai/deepseek-v4.1-flash-1017-uncensored-fp8",
     "decisionmodelsio/s1-fast",
@@ -138,6 +139,9 @@ def _known_provider_model_payload(url: str, _env_names: tuple[str, ...]) -> dict
     if url == "https://api.primalabs.ai/v1/models":
         assert _env_names == ("PRIMA_LABS_API_KEY",)
         return {"data": [{"id": "primalabs-ai/Ergo"}]}
+    if url == "https://api.gr.inc/v1/models":
+        assert _env_names == ()
+        return {"data": [{"id": "relic-y2k-20b-chat", "object": "model", "owned_by": "chaty2k"}]}
     if url == "https://api.lyber.ai/v1/models":
         assert _env_names == ("LYBER_API_KEY",)
         return {"data": [{"id": "hy4-abliterated", "object": "model", "owned_by": "lyber",
@@ -1150,6 +1154,7 @@ def test_model_discovery_reports_match_when_docs_models_are_published(
     assert any(item.startswith("siliconflow: model discovery matched catalog") for item in info)
     assert any(item.startswith("minimax: model discovery matched catalog") for item in info)
     assert any(item.startswith("negbeta: model discovery matched catalog") for item in info)
+    assert any(item.startswith("general-reasoning: model discovery matched catalog") for item in info)
     assert any(item.startswith("onton: model discovery matched catalog") for item in info)
     assert any(item.startswith("perceptron-inc: model discovery matched catalog") for item in info)
     assert any(item.startswith("lyber: model discovery matched catalog") for item in info)

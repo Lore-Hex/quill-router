@@ -26,8 +26,6 @@
       "input_token_price_per_m": 290000,
       "output_token_price_per_m": 990000,
       "cached_input_token_price_per_m": 29000,
-      "unserved_hold_count": 1,
-      "unserved_lifted_at": "2026-12-14T11:29:31Z",
       "missing_since": "2026-12-16",
       "routable_reason": "delisted-upstream"
     },
@@ -221,7 +219,7 @@
     }
   ],
   "source": "https://api.lyber.ai/v1/models",
-  "generated_at": "2026-12-17T21:46:46Z",
+  "generated_at": "2026-12-18T20:47:20Z",
   "price_scale": "microdollars_per_million",
   "model_count": 8
 }

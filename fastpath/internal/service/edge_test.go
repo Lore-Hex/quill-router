@@ -308,7 +308,16 @@ func TestAProcessWithTheSnapshotPollsItBesideTheEdge(t *testing.T) {
 	cfg.Edge = EdgeConfig{Address: edgeLn.Addr().String(), Listener: edgeLn, Upstream: python.URL, Token: "token-1",
 		SnapshotURL: python.URL + "/internal/fastpath/routing-snapshot", SnapshotKid: "routing-snapshot-1",
 		SnapshotPublicKey: base64.RawURLEncoding.EncodeToString(public), SnapshotPlane: "gcp/us-central1", Shadow: true,
-		PolicyURL: python.URL + "/internal/fastpath/edge-policy"}
+		PolicyURL: python.URL + "/internal/fastpath/edge-policy",
+		BootWait:  1500 * time.Millisecond, BootAttempt: 250 * time.Millisecond}
+	// The edge is built with the process's boot settings.
+	built := make(chan edge.Config, 1)
+	oldNew := newEdge
+	t.Cleanup(func() { newEdge = oldNew })
+	newEdge = func(c edge.Config) (*edge.Edge, error) {
+		built <- c
+		return oldNew(c)
+	}
 	start(t, cfg, Clients{Spanner: shared, PubSub: pubSub(t)})
 	for what, ch := range map[string]chan string{"routing snapshot": polls, "edge policy": policyPolls} {
 		select {
@@ -333,6 +342,11 @@ func TestAProcessWithTheSnapshotPollsItBesideTheEdge(t *testing.T) {
 	defer resp.Body.Close()
 	if answer, _ := io.ReadAll(resp.Body); resp.StatusCode != http.StatusPaymentRequired || string(answer) != `{"error":{"code":402}}` {
 		t.Fatalf("python's answer: %d %s", resp.StatusCode, answer)
+	}
+	// The edge serves, so it was built.
+	c := <-built
+	if c.BootWait != 1500*time.Millisecond || c.BootAttempt != 250*time.Millisecond {
+		t.Fatalf("the edge's boot wait %v and first try %v, want 1.5s and 250ms", c.BootWait, c.BootAttempt)
 	}
 }
 

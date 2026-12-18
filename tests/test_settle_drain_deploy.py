@@ -72,6 +72,53 @@ def test_worker_plan_rejects_ambiguous_or_unreleased_router(mutation):
         worker_plan(revision)
 
 
+@pytest.mark.parametrize(
+    ("raw_value", "expected_env", "expected_bool"),
+    [
+        (None, "false", False),
+        ("", "false", False),
+        ("false", "false", False),
+        ("true", "true", True),
+    ],
+)
+def test_worker_plan_copies_optional_fastpath_full_record(raw_value, expected_env, expected_bool):
+    revision = router_revision()
+    env_list = revision["spec"]["containers"][0]["env"]
+    if raw_value is not None:
+        env_list.append({"name": "TR_FASTPATH_FULL_RECORD", "value": raw_value})
+    plan = worker_plan(revision)
+    assert plan["env"]["TR_FASTPATH_FULL_RECORD"] == expected_env
+    cfg = Settings(
+        sentry_dsn="https://public@example.com/1",
+        **{name.removeprefix("TR_").lower(): value for name, value in plan["env"].items()},
+    )
+    assert cfg.fastpath_full_record is expected_bool
+
+
+def test_worker_plan_copies_the_setting_named_in_any_case():
+    revision = router_revision()
+    revision["spec"]["containers"][0]["env"].append({"name": "tr_fastpath_full_record", "value": "true"})
+    assert worker_plan(revision)["env"]["TR_FASTPATH_FULL_RECORD"] == "true"
+    revision["spec"]["containers"][0]["env"].append({"name": "TR_FASTPATH_FULL_RECORD", "value": "false"})
+    with pytest.raises(ValueError, match="ambiguous plain setting: TR_FASTPATH_FULL_RECORD"):
+        worker_plan(revision)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"name": "TR_FASTPATH_FULL_RECORD", "value": "1"},
+        {"name": "TR_FASTPATH_FULL_RECORD", "value": "true|TR_ENVIRONMENT=dev"},
+        {"name": "TR_FASTPATH_FULL_RECORD", "valueFrom": {"secretKeyRef": {"name": "s", "key": "1"}}},
+    ],
+)
+def test_worker_plan_rejects_invalid_fastpath_full_record(entry):
+    revision = router_revision()
+    revision["spec"]["containers"][0]["env"].append(entry)
+    with pytest.raises(ValueError, match="TR_FASTPATH_FULL_RECORD"):
+        worker_plan(revision)
+
+
 @pytest.mark.parametrize("hotfix", [None, "false", "true"])
 @pytest.mark.parametrize("failure,network,subnet", [
     ("", None, None), ("", "worker-network", "worker-subnet"), ("", "", ""),

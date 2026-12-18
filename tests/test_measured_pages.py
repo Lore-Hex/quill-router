@@ -148,7 +148,8 @@ def test_performance_comparison_sort_summary_and_metadata(monkeypatch: pytest.Mo
     positions = [table.index(f'/providers/{slug}"') for slug in ("lyceum", "inceptron", "wafer", "pearl", "engy")]
     assert positions == sorted(positions)
     assert '315 tok/s <span class="lb-sample-count">n=4</span>' in table
-    assert '<th>Effective throughput</th><th>Time to complete response ' in table
+    assert '<th data-lb-key="throughput">Effective throughput</th>' in table
+    assert '<th data-lb-key="duration">Time to complete response ' in table
     assert 'last token' not in table.split('</thead>')[0].lower()
     assert (
         'Time to complete response measures one answer from request start until the response finishes, '
@@ -158,7 +159,7 @@ def test_performance_comparison_sort_summary_and_metadata(monkeypatch: pytest.Mo
     assert '1.23 s <span class="lb-sample-count">p95 4.00 s · ~247 tok</span>' in table
     assert '1.60 s <span class="lb-sample-count">p95 2.50 s · ~504 tok</span>' in table
     assert '9999' not in table
-    pearl_row = next(row for row in table.split('<tr>') if '/providers/pearl"' in row)
+    pearl_row = next(row for row in table.split('<tr ') if '/providers/pearl"' in row)
     assert pearl_row.count('<td>—</td>') >= 4
     assert '1 ms' not in pearl_row
     assert '2 ms' not in pearl_row
@@ -376,6 +377,89 @@ def _timed_row(provider: str, speed: float, **kwargs: object) -> dict[str, objec
         "p95_completion_ms": 3000, "p50_completion_output_tokens": speed * 2,
         "sample_count": 0, "uptime": 1, **kwargs,
     }
+
+
+def test_speed_percentiles_use_distinct_timed_peers_for_exact_id(monkeypatch) -> None:
+    from trusted_router import dashboard
+
+    monkeypatch.setitem(
+        dashboard.PROVIDERS, "private",
+        replace(dashboard.PROVIDERS["lyceum"], slug="private", internal_only=True),
+    )
+    rows = [
+        _timed_row("gemini", 60, throughput_sample_count=3),
+        _timed_row("google-ai-studio", 999),
+        _timed_row("lyceum", 100),
+        _timed_row("wafer", 100),
+        _timed_row("pearl", 150),
+        _timed_row("inceptron", 180),
+        _timed_row("untimed", 200, p50_completion_ms=None),
+        _timed_row("one", 200, throughput_sample_count=1),
+        _timed_row("zero", 0),
+        _timed_row("private", 400),
+        _timed_row("pearl", 300, model=_PERF_MODEL + "-fast"),
+    ]
+    expected = {
+        (_PERF_MODEL, "gemini"): (0, 5),
+        (_PERF_MODEL, "lyceum"): (38, 5),
+        (_PERF_MODEL, "wafer"): (38, 5),
+        (_PERF_MODEL, "pearl"): (75, 5),
+        (_PERF_MODEL, "inceptron"): (100, 5),
+    }
+    hosts = dashboard._performance_hosts_by_model(rows)
+    assert dashboard._speed_percentiles(hosts) == expected
+    assert dashboard._speed_percentiles(dashboard._performance_hosts_by_model(reversed(rows))) == expected
+    assert dashboard._speed_percentiles(hosts, "pearl") == {(_PERF_MODEL, "pearl"): (75, 5)}
+
+
+@pytest.mark.parametrize(("window", "percentile"), [("7d", "0"), ("24h", "100")])
+def test_speed_percentile_window_is_separate_from_recent_speeds(monkeypatch, window, percentile) -> None:
+    from trusted_router import dashboard, measured
+
+    daily = {
+        "providers": [_timed_row("lyceum", 120, sample_count=5, uptime=0.8)],
+        "models": [
+            _timed_row("lyceum", 120, throughput_sample_count=1 if window == "7d" else 2),
+            _timed_row("wafer", 110),
+        ],
+    }
+    weekly = {
+        "providers": [],
+        "models": [
+            _timed_row("lyceum", 100, sample_count=5, uptime=0.8, completion_rate=0.6),
+            _timed_row("wafer", 110),
+        ],
+        "window": "7d",
+    }
+    read = Mock(return_value=daily)
+    monkeypatch.setattr(measured, "measured_snapshot", read)
+    comparison = Mock(return_value=(weekly if window == "7d" else daily, window))
+    monkeypatch.setattr(dashboard, "performance_snapshot", comparison)
+    for render in (dashboard.public_provider_detail_html, dashboard.public_provider_performance_html):
+        read.reset_mock()
+        comparison.reset_mock()
+        html = render(_settings(), "lyceum")
+        assert html
+        read.assert_called_once_with(test_mode=True)
+        comparison.assert_called_once_with(test_mode=True)
+        table = BeautifulSoup(html, "html.parser").select_one("[data-lb-comparison]")
+        assert table and table.select_one(f'tr[data-percentile="{percentile}"][data-throughput="120"]')
+        assert f"Speed percentile ({window})" in table.get_text(" ", strip=True)
+        assert f"P{percentile} 2 providers" in table.get_text(" ", strip=True)
+    comparison.reset_mock()
+    recent = BeautifulSoup(dashboard.public_leaderboard_html(_settings(), daily), "html.parser")
+    comparison.assert_called_once_with(test_mode=True)
+    row = recent.select_one('#lb-models tr[data-provider="lyceum"]')
+    assert row and row["data-percentile"] == percentile and row["data-throughput"] == "120"
+    assert row.select_one(f'[data-label="Speed percentile ({window})"]')
+    # Even if only daily links are available, don't rank a weekly leaderboard against today.
+    page = BeautifulSoup(dashboard.public_leaderboard_html(_settings(), weekly), "html.parser")
+    row = page.select_one('#lb-models tr[data-provider="lyceum"]')
+    assert row and row["data-percentile"] == "0"
+    assert row.select_one('[data-label="Speed percentile (7d)"]')
+    assert row.select_one('[data-label="Uptime"]').get_text(strip=True) == "80.00%"
+    assert "60.00%" in row.select_one("details").get_text()
+    assert all("percentile" not in r for r in daily["models"] + weekly["models"])
 
 
 @pytest.mark.parametrize("base", ["deepseek/deepseek-v4.1-flash-1214", "moonshotai/kimi-k3.1-pro"])

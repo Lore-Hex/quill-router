@@ -4666,12 +4666,18 @@ def _settle_gateway_authorization(
     settle_body.pop(APP_MARKUP_PAYOUT_SETTLE_FIELD, None)
     settle_body.pop(APP_MARKUP_OWNER_SETTLE_FIELD, None)
     settle_body.pop(APP_MARKUP_APP_ID_SETTLE_FIELD, None)
+    from trusted_router.services.settle_outbox_apply import PROVIDER_NAME_SETTLE_FIELD
+
+    settle_body.pop(PROVIDER_NAME_SETTLE_FIELD, None)
 
     user_model_pair = _authorized_user_model_pair(authorization)
     selected_endpoint = _select_authorized_endpoint(authorization, body)
+    held_route = False
     if selected_endpoint is None:
         missing_here = _authorized_endpoint_missing_here(authorization, body)
-        if missing_here is not None:
+        selected_endpoint = _held_settlement_endpoint(authorization, body, missing_here, success=success)
+        held_route = selected_endpoint is not None
+        if selected_endpoint is None and missing_here is not None:
             # Authorized, but this revision's catalog does not list the
             # endpoint: during a rollout the authorize ran on a revision
             # whose hourly manifest admitted a route this older one still
@@ -4691,6 +4697,7 @@ def _settle_gateway_authorization(
                 "settle" if success else "refund",
             )
             raise unavailable(SETTLE_ENDPOINT_NOT_IN_THIS_CATALOG)
+    if selected_endpoint is None:
         logger.warning(
             "billing.settle_endpoint_not_authorized authorization_id=%s endpoint_id=%s kind=%s",
             _log_value(authorization.id),
@@ -4702,7 +4709,9 @@ def _settle_gateway_authorization(
             "selected endpoint was not authorized for this gateway request",
             ErrorType.BAD_REQUEST,
         )
-    if not zero_reap_pending:
+    # A held route takes no new requests, and the other routes this request tried
+    # may be held too, so its outcome cannot say which provider lacks funds.
+    if not zero_reap_pending and not held_route:
         _observe_provider_funding(authorization, body, selected_endpoint, success=success)
     if (
         selected_endpoint.model_id == POLYPHEMUS_MODEL_ID
@@ -5226,6 +5235,15 @@ def _settle_gateway_authorization(
     if settings.settle_outbox_enabled:
         try:
             frozen_settle_body = _settle_repair_metadata(settle_body)
+            if settings.fastpath_full_record and success:
+                from trusted_router.services.settle_outbox_apply import (
+                    PROVIDER_NAME_SETTLE_FIELD,
+                    provider_name_to_freeze,
+                )
+
+                frozen_settle_body[PROVIDER_NAME_SETTLE_FIELD] = provider_name_to_freeze(
+                    generation_model_id, selected_endpoint.id
+                )
             if rampart_byok_reference is not None:
                 frozen_settle_body["rampart_byok_reference_microdollars"] = rampart_byok_reference
             if operator_cost is not None:
@@ -5398,7 +5416,7 @@ def _settle_gateway_authorization(
 
                 # A concurrent async INSERT won. Discard all newly priced inputs.
                 # Frozen apply uses the ordinary finalize and the original amount.
-                finish(durable_intent, settle_outbox, surface=settings.service_surface)
+                finish(durable_intent, settle_outbox, surface=settings.service_surface, origin="older")
                 winner = STORE.get_gateway_authorization(authorization.id)
                 if winner is None or not winner.settled:
                     raise api_error(503, "Settlement is pending", ErrorType.SERVICE_UNAVAILABLE)
@@ -5648,7 +5666,7 @@ def _settle_gateway_authorization(
             for existing_kind in (intent_kind, "refund" if success else "settle"):
                 existing_intent = existing_outbox.get(authorization.id, existing_kind)
                 if existing_intent is not None and existing_intent.async_version == 1:
-                    finish(existing_intent, existing_outbox, surface=settings.service_surface)
+                    finish(existing_intent, existing_outbox, surface=settings.service_surface, origin="older")
                     winner = STORE.get_gateway_authorization(authorization.id)
                     if winner is not None and winner.settled:
                         return {"data": _already_settled_gateway_data(winner)}
@@ -5661,7 +5679,8 @@ def _settle_gateway_authorization(
         error_status=body.error_status,
         error_type=body.error_type,
     )
-    if success and body.route_type in {"chat.completions", "responses", "messages"}:
+    # A held route is routed to no more, so its settlement teaches routing nothing.
+    if success and not held_route and body.route_type in {"chat.completions", "responses", "messages"}:
         if (body.streamed and not body.usage_estimated and body.first_token_seconds
                 and body.elapsed_seconds and body.elapsed_seconds > body.first_token_seconds
                 and body.output_count > 1):
@@ -6273,9 +6292,26 @@ def _settle_leased_authorization(
         _release_user_model_slot_safely(refreshed)
         return {"data": _already_settled_gateway_data(refreshed)}
     authorization = current
+    full: bytes | None = None
+    if settings.fastpath_full_record and success:
+        from trusted_router.services.settle_outbox_apply import frozen_generation_for_row
+
+        # From the intent, as the drain builds it, so that both send the same bytes.
+        full = fastpath_settle.full_record_v1(
+            authorization,
+            generation=frozen_generation_for_row(authorization, intent) or generation,
+            charge=charge,
+            usage_type=selected_usage_type,
+        )
     try:
         decision = fastpath_settle.forward_terminal(
-            _fastpath_front_door(settings), authorization, success=success, charge=charge, generation=generation,
+            _fastpath_front_door(settings),
+            authorization,
+            success=success,
+            charge=charge,
+            generation=generation,
+            full=full,
+            origin="older",
         )
     except fastpath_settle.Undecided as undecided:
         logger.warning(
@@ -6425,7 +6461,7 @@ def _record_zero_reap_settle_route(
         from trusted_router.services.async_settle_handler import finish
 
         try:
-            finish(exc.intent, spanner_settle_outbox(), surface=settings.service_surface)
+            finish(exc.intent, spanner_settle_outbox(), surface=settings.service_surface, origin="older")
         except HTTPException as http_exc:
             if http_exc.status_code < 500:
                 raise
@@ -7014,6 +7050,42 @@ def _authorized_endpoint_missing_here(
     return str(missing[0]) if missing else f"{selected_model_id} (default endpoint)"
 
 
+def _held_settlement_endpoint(
+    authorization: Any, body: GatewaySettleRequest, missing_here: str | None, *, success: bool
+) -> ModelEndpoint | None:
+    """The held route that can finish this request, given the endpoint
+    _authorized_endpoint_missing_here found authorized but absent.
+
+    A refund charges nothing, so the route is enough. A settlement must name
+    the endpoint that served it, since the primary route the authorization
+    implies may not be the one. A heartbeat must have recorded that endpoint,
+    unless it is the only one authorized: the first heartbeat can commit after
+    this read, and the endpoint it records never changes. A settlement also
+    needs prices frozen at authorization: the refresh can reprice a held row,
+    so its own tariff is not evidence of what was authorized. Priority is priced from
+    the catalog even with a snapshot. Without frozen prices the settlement
+    stays retryable, for a revision that still serves the route.
+
+    _endpoint_for_id_compat leaves these routes out because an idempotent
+    authorize replay also reads it, and a replay must not offer a held route."""
+    from trusted_router.catalog_registry import HELD_CHAT_SETTLEMENT_ROUTES
+
+    if missing_here is None or (held := HELD_CHAT_SETTLEMENT_ROUTES.get(missing_here)) is None:
+        return None
+    endpoint, recorded = held[1], authorization.selected_endpoint_id
+    if success and (
+        body.selected_endpoint_id != endpoint.id
+        or (recorded is None and _authorized_endpoint_ids(authorization) != {endpoint.id})
+        or recorded not in {None, endpoint.id}
+        or billing_pricing_snapshot(authorization) is None
+        or openai_priority_applies(
+            endpoint, _actual_service_tier_or_error(body.service_tier), at=authorization.created_at
+        )
+    ):
+        return None
+    return endpoint
+
+
 def _unresolved_here(endpoint_id: str) -> str | None:
     return None if _endpoint_for_id_compat(endpoint_id) is not None else str(endpoint_id)
 
@@ -7035,7 +7107,18 @@ def _model_for_authorized_endpoint(endpoint: ModelEndpoint) -> Model | None:
         return replace(model, id=endpoint.model_id)
     if endpoint.model_id.startswith("featherless/"):
         return featherless_on_demand.as_model(endpoint)
-    return MODELS.get(endpoint.model_id)
+    model = MODELS.get(endpoint.model_id)
+    if model is None:
+        from trusted_router.catalog_registry import (
+            DELISTED_CHAT_SETTLEMENT_ROUTES,
+            HELD_CHAT_SETTLEMENT_ROUTES,
+        )
+
+        for routes in (DELISTED_CHAT_SETTLEMENT_ROUTES, HELD_CHAT_SETTLEMENT_ROUTES):
+            archived = routes.get(endpoint.id)
+            if archived is not None and archived[1] is endpoint:
+                return archived[0]
+    return model
 
 
 def _endpoint_for_id_compat(endpoint_id: str) -> ModelEndpoint | None:
@@ -7047,6 +7130,7 @@ def _endpoint_for_id_compat(endpoint_id: str) -> ModelEndpoint | None:
     # have been checked. A hold must not strand pre-hold charges or refunds.
     from trusted_router.catalog_registry import (
         CLOSED_WEIGHT_SETTLEMENT_ENDPOINTS,
+        DELISTED_CHAT_SETTLEMENT_ROUTES,
         HELD_PREPAID_SETTLEMENT_ENDPOINTS,
         JUICE_ENDPOINT,
     )
@@ -7059,6 +7143,9 @@ def _endpoint_for_id_compat(endpoint_id: str) -> ModelEndpoint | None:
     ) or CLOSED_WEIGHT_SETTLEMENT_ENDPOINTS.get(endpoint_id)
     if held_endpoint is not None:
         return held_endpoint
+
+    if archived := DELISTED_CHAT_SETTLEMENT_ROUTES.get(endpoint_id):
+        return archived[1]
 
     if canonical := _PRE_RENAME_ERGO_ENDPOINTS.get(endpoint_id):
         route = endpoint_for_id(canonical)

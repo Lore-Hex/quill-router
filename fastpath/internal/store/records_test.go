@@ -251,8 +251,27 @@ func TestDispositionAnswersAsTheDesignSays(t *testing.T) {
 		}
 		return d
 	}
+	written := func(a string) Disposition {
+		t.Helper()
+		d, err := s.WrittenDisposition(ctx, a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	none := Disposition{Outcome: "pending", From: "nowhere"}
 	if d := answer(won); d.Outcome != "settled" || d.Cost.Int64 != 4 || d.From != "winner" {
 		t.Fatalf("a winner's answer: %+v", d)
+	}
+	if d := written(won); !reflect.DeepEqual(d, none) {
+		t.Fatalf("a winner's written answer before its record: %+v", d)
+	}
+	refunded := Disposition{Outcome: "refunded", Cost: spanner.NullInt64{Int64: 0, Valid: true}, From: "record"}
+	if d := written(recorded); !reflect.DeepEqual(d, refunded) {
+		t.Fatalf("a record's written answer: %+v, want %+v", d, refunded)
+	}
+	if d := written("gwa-not-one-of-ours"); !reflect.DeepEqual(d, none) {
+		t.Fatalf("the written answer of an authorization the store cannot place: %+v", d)
 	}
 	if d := answer(recorded); d.Outcome != "refunded" || d.From != "record" {
 		t.Fatalf("a record's answer: %+v", d)
@@ -266,6 +285,9 @@ func TestDispositionAnswersAsTheDesignSays(t *testing.T) {
 	execLease(t, ref, closeIt)
 	if d := answer(unseen); d.Outcome != "released" || d.From != "closed" {
 		t.Fatalf("an authorization of a lease the auditor closed: %+v", d)
+	}
+	if d := written(unseen); !reflect.DeepEqual(d, none) {
+		t.Fatalf("the written answer of one with no record: %+v", d)
 	}
 	execLease(t, ref, `UPDATE tr_lease SET close_kind = 'operator' WHERE workspace_id = @w AND lease_id = @l`)
 	if d := answer(unseen); d.Outcome != "pending" {

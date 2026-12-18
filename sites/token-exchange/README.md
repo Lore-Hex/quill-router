@@ -559,7 +559,7 @@ Keep company facts free of invented funding, launch dates, office locations,
 customer endorsements or performance figures. Privacy properties are scoped to
 routes; roadmap capacity derivatives are not live products. For interviews and
 approved founder photography, the existing press contact is
-`help@trustedrouter.com`.
+[the support form](https://trustedrouter.com/support).
 
 ### Private provider deck request page
 

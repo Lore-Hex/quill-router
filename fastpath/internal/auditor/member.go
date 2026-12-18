@@ -139,15 +139,18 @@ type Lease struct {
 // hold's row; a reap charged the snapshot of the heartbeat record with
 // SnapshotSeq; a drain-log row's Money and Cause are its own.
 type Work struct {
-	V           int            `json:"v"`
-	Estimate    int64          `json:"est"`
-	Digest      []byte         `json:"digest,omitempty"`
-	Boot        []byte         `json:"boot,omitempty"`
-	SnapshotSeq int64          `json:"snap,omitempty"`
-	Money       []byte         `json:"money,omitempty"`
-	Cause       string         `json:"cause,omitempty"`
-	Counts      *record.Counts `json:"counts,omitempty"`
-	Endpoint    string         `json:"endpoint,omitempty"`
+	V            int            `json:"v"`
+	Estimate     int64          `json:"est"`
+	Digest       []byte         `json:"digest,omitempty"`
+	Boot         []byte         `json:"boot,omitempty"`
+	SnapshotSeq  int64          `json:"snap,omitempty"`
+	Money        []byte         `json:"money,omitempty"`
+	Cause        string         `json:"cause,omitempty"`
+	Counts       *record.Counts `json:"counts,omitempty"`
+	Endpoint     string         `json:"endpoint,omitempty"`
+	Origin       string         `json:"origin,omitempty"`
+	PublishBegan time.Time      `json:"began,omitzero"`
+	PublishAcked time.Time      `json:"acked,omitzero"`
 }
 
 // encoded is JSON of a value with no channel, function or cyclic part,
@@ -427,6 +430,9 @@ func (l *Lease) terminalWinner(r record.Record) store.Winner {
 		id = r.Drain
 	}
 	work := Work{V: 1, Estimate: r.Estimate, Digest: r.Digest, Boot: r.Boot, SnapshotSeq: r.SnapshotSeq}
+	if r.Kind == record.Settle {
+		work.Origin, work.PublishBegan, work.PublishAcked = r.Origin, r.PublishBegan, r.PublishAcked
+	}
 	// Only a reap states a snapshot (record.Record.SnapshotSeq).
 	l.attachReapSnapshot(&work, r.Auth)
 	return store.Winner{AuthorizationID: r.Auth, Kind: string(r.Kind), Charge: r.Charge,
@@ -435,6 +441,10 @@ func (l *Lease) terminalWinner(r record.Record) store.Winner {
 
 func (l *Lease) drainWinner(row store.DrainRow) store.Winner {
 	work := Work{V: 1, Estimate: row.Estimate, Digest: row.Digest, Money: row.Money, Cause: row.Cause}
+	if row.Kind == "settle" {
+		origin := row.SettleOrigin()
+		work.Origin, work.PublishBegan, work.PublishAcked = origin.Origin, origin.PublishBegan, origin.PublishAcked
+	}
 	if row.SnapshotOwnerSeq.Valid {
 		work.SnapshotSeq = row.SnapshotOwnerSeq.Int64
 	}

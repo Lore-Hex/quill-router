@@ -118,7 +118,7 @@ Decisions 6, 7, 8, 10 and 12 keep what exists.
   before any heartbeat or terminal, has no winner and no record: it reads as
   released only from its closed lease's row, which becomes eligible for
   deletion seven days after the lease retires
-  (`fastpath/schema/fastpath.sql:261`), is gone typically within about 72
+  (`fastpath/schema/fastpath.sql:269`), is gone typically within about 72
   hours more, and reads as pending after.
 - **An envelope names no key**, so which rows a key sealed is known only by
   when they were admitted.
@@ -150,13 +150,14 @@ marked. A video job never is: its reads and its 409 read the row's settle at
 once, and the mark checks its pricing snapshot, since a token-billed video
 reserves no extra cost. Nor is speech, transcription, fetch, Polyphemus, or a
 request with a receipt fee, whose records carry fields the full record does
-not. The mark is a plain nullable column with a null-filtered index on
-`(mark, settled)`, so open marked rows are counted by a seek on a mark's
-value and `settled = false`, one seek for each value a mark may have, and no
-writer can forget to clear anything: the entry moves in whatever transaction
-sets `settled`. No column is derived from the mark. The authorization table
-has a row for every request the gateway authorizes, and a stored generated
-column would rewrite every one of them, which the repository keeps out of a
+not. The mark is a plain nullable column, `lease_mark`, with a null-filtered
+index, `tr_gateway_authorization_by_mark`, on `(lease_mark, settled)`, so open
+marked rows are counted by a seek on a mark's value and `settled = false`, one
+seek for each value a mark may have, and no writer can forget to clear
+anything: the entry moves in whatever transaction sets `settled`. No column is
+derived from the mark. The authorization table has a row for every request
+the gateway authorizes, and a stored generated column would rewrite every one
+of them, which the repository keeps out of a
 routine deploy (`scripts/deploy/migrate_entity_ttl.sh`,
 `tests/test_heavy_spanner_ddl_safety.py`); a new nullable column writes no
 row, and a null-filtered index over rows that all read NULL in it writes no
@@ -281,7 +282,7 @@ The other Go paths that act on a lease's retirement, or say a workspace or
 node is done, need no change:
 
 - No Go path deletes a lease's row. Its table's deletion policy makes it
-  eligible seven days after `retire_at` (`fastpath/schema/fastpath.sql:261`),
+  eligible seven days after `retire_at` (`fastpath/schema/fastpath.sql:269`),
   so it follows the retirement.
 - The stager refuses a record for a retired lease
   (`fastpath/internal/store/records.go:98`), and its sweep drops a retired or
@@ -374,9 +375,16 @@ out of reach could lose to another the owner decided before adopting it, after
 the first was told it was accepted.
 
 The gateway keeps its copy until an answer is final, and retries the rest;
-§7's safer copy comes first (step 5). Once the auditor has stored a lease's
-winner, an append the drain log already has is answered from that disposition
-(step 6), so a retry stops when the lease decides, not when it closes. A bad
+§7's safer copy comes first (step 5). Once the auditor has written a winner's
+record, an append that finds an earlier row of its authorization is answered
+from that record (step 6), so a retry can stop before its lease closes. It
+does not always stop as soon as the lease decides: the auditor writes a pack's
+records together, and until step 8 one full record not yet staged holds up
+every winner of its pack, refunds too (§4.3). A retry is told `recorded` until
+the record is written or the lease closes, and each one publishes its body
+again and reads the lease and the log again. The read of the record is of one
+authorization's own rows: the stored winner is in its lease's packs, which can
+be thousands, and only an append a closed lease refuses reads those. A bad
 minute is then the gateway's retry, not an error, and a lease whose owner is
 gone decides once it drains.
 
@@ -569,26 +577,46 @@ refuses. Its record then has what today's `async-v1` generation has for them:
 the default app, the authorization's app id, and the default elapsed times
 that `Generation.from_settle_body` fills in. Missing input is not an empty
 field. Step 7 compares each record with today's rows from the same wire.
+A record over 2 MiB, a conservative cutoff below what the front door's 4 MiB
+body bound refuses once base64 makes it a third larger, which a settle's
+unbounded text fields can reach, goes as today's short record with no origin,
+and is logged without its content; an elapsed time past what a
+timestamp holds leaves the row's own time. Both are the same from every path.
 
-The same settle always makes the same bytes, with its times from the row and
-the settle, never the clock. Only retention times are the writer's commit,
+The generation names its provider by the display name the catalog gave when
+the settle's intent was made, kept in the intent, so a retry or a drain of a
+stored intent sends the same bytes after a rename. A synchronous settle that
+finds no stored intent makes its own each time: retried after a deploy that
+renames its provider, its record names the new one, and the front door takes
+it for another terminal (§4.5). The lease's first row wins and a later row
+raises nothing, so the charge and the rows are unchanged; the lease can keep
+one more drain-log row, and one more staged record until the lease is cleaned
+up. Holding the name across that retry would need the name from the
+authorization, which neither the signed billing snapshot nor the
+authorization row carries today.
+
+The same settle, from the same stored intent that keeps its provider's name
+and the same record format, always makes the same bytes, with its times from the row and the settle, never the clock. Only retention times are the writer's commit,
 stamped outside the bytes, as Python stamps them at commit today. A retry then
-adds no second row to the drain log, which would hold more of the customer's
-balance. A retry on the other wire is a different body and may make different
-bytes, so the drain log raises a lease's allocation only for an
-authorization's first row (step 6, Go first): a later row never wins in the
-drain log's order, and an owner's record that wins is raised by the owner.
+adds no second row to the drain log, which from a node older than step 6 would
+hold more of the customer's balance. A retry on the other wire is a different
+body and may make different bytes, so the drain log raises a lease's
+allocation only for an authorization's first row (step 6, Go first): a later
+row never wins in the drain log's order, and an owner's record that wins is
+raised by the owner.
 
 The record has fixed, versioned fields and cannot name a table. Where a settle
 came from (the route and its wire, the drain, or the edge) is not in it: it
 travels beside the bytes, as an attribute of the record's message and on the
 terminal the owner or the drain log takes. The pack keeps the winning
-terminal's origin, and the auditor writes it on the authorization's row, with
-every origin the staged record had merged by then. An origin merged after the
+terminal's origin, and the auditor writes it on the authorization's row, in
+`settle_origins`: the winner's first, then every other origin the staged
+record had merged by then (its `origins`). An origin merged after the
 row is written is a retry's after the win: the stager counts it and the row
 does not keep it, since the gates need the winner's (§8). So the same
-settle's bytes are the same from every path, and every winning settle keeps
-where it came from.
+settle's bytes, from the same stored intent that keeps its provider's name, are
+the same from every path, and
+every winning settle keeps where it came from.
 
 The auditor opens the envelope on the row, with the front door's current and
 accepted envelope keys, which step 8 passes to it (its nodes pass it none
@@ -615,8 +643,8 @@ winner whose record is not staged ten minutes after its pack was committed, a
 time step 8 adds to the pack, which has none today; until then it waits, and
 the pack's other winners are written. The record topic, the stager's
 subscription and the archive's subscription keep messages 31 days, Pub/Sub's
-most, set in Terraform in step 6 (7 days today), and the archive keeps every
-record it has written. Two pages watch the two subscriptions that keep a
+most (`infra/fastpath.tf`), and the archive keeps every record it has
+written. Two pages watch the two subscriptions that keep a
 record until it is safe: when the oldest unacknowledged message on the
 stager's or the archive's subscription is older than one hour, and a louder
 one at seven days. Each names its runbook step. A confirmed settle's
@@ -687,8 +715,9 @@ transaction (step 4 for the reaper).
 - A row already settled is dropped from the batch, with its key usage, and is
   not an error: each row's count is checked apart.
 - A missing row, or one settled with another outcome or another cost, pages.
-  It moves, with its record, to a table of its own in the transaction that
-  finishes its batch, so neither blocks the other nor expires with the lease.
+  It moves, with its record, to a table of its own, `tr_lease_quarantine`, in
+  the transaction that finishes its batch, so neither blocks the other nor
+  expires with the lease.
 - The auditor marks its work done only after that transaction, so a crash
   repeats it harmlessly. A quarantine is skipped only when its transaction
   finds the winner already recorded, its row settled with that outcome and
@@ -1339,7 +1368,7 @@ it (step 5).
 | 3 | `RecordHandover`, `SettleAnswers` and `WinnerRepair` | proofs | - |
 | 4 | The reaper asks the lease about every leased row, and it and a late terminal record what the lease decided when it ended the hold uncharged or with a snapshot, heartbeats in full on the log and the hand-off, and a reap's snapshot kept and carried on the terminal and disposition answers with its owner sequence, readers first, then the owner, then the router (§5.2, items 1 and 3); a zero reap told by that sequence, and a snapshot reap's records written from the answer's snapshot, never the row, once no open stream was admitted before the router sent the fields; a settle around a zero reap adds its records at no cost, its generation and activity row in one transaction and once, in any order, through the zero-reap mark, `zero_reap_at` and its null-filtered index, which every writer of a zero reap's refund stores, the refund wires and the refund drain included (§4.4); a settle that won with no intent is left, as today (§4.4); a writer with no intent starts both rows' retention; the router accepts times. First, every leased row keeps its lease's id, written by the edge and by Python, a plain column with one index on it and `settled`, the lease table's index by state and retirement, and each lease's floor, which the census sets and a leased insert reads, no column derived; a lease is retired only when no open row names it, at the auditor's close, at its last pack's mark or by the auditor's retirement sweep, and the workspace shutdown check counts a lease a row keeps; the key rotation runbook retires a key only when no open leased row was admitted before it last sealed; and the backfill of open rows admitted before the column, run once no old writer is left, which must write nothing admitted after that check before the reaper changes (§4.1) | DDL, then router (readers only: the zero-reap settle handlers, on both wires and in the drain, and the times field), then Go (readers of the new heartbeat fields and answers, and the retirement guards: the close's and the last pack's checks, the sweep and the workspace check), then Go (the owner writes them; the edge writes `lease_id`), then router (sends the fields; Python's leased admission writes `lease_id`, and an unleased authorize names no lease), then the wait for old writers, the final backfill and the wait for older streams, then router (the reaper and the mark's writers) | revert the reaper and the mark's writers, before any Go release; each Go and router release to the one before it, never further, and never past the router's readers' release or Go's first release: the router's zero-reap settle handlers go only by a later release, once the zero-reap gate finds no marked row, its times field stays, and Go's retirement guards stay (§4.4); the columns, sweep and backfill stay |
 | 5 | The gateway's safer copy (§7), after 4 | gateway | roll back |
-| 6 | The drain log raises an authorization's allocation on its first row only, and answers an append from the disposition once a winner is stored; the owner's answer carries the winning record's digest; the full record's publish interval travels beside its digest, on the owner's terminal (readers first, then writers), the drain-log row and the pack (§4.3); the record topic and the stager's and archive's subscriptions keep 31 days, and the one-hour and seven-day pages on those subscriptions (§4.3); the owner's terminal and the drain log carry where a settle came from; Python's route and its drain send the full record, with its origin beside it, and the drain's service copies that setting; each wire's record carries what today's settle on that wire writes (§4.3); the mark's column and its index with `settled`, in the authorization table's own script and the edge's read-back, the origins column and §4.4's table | DDL, then Go, then router, infra | a setting |
+| 6 | The drain log raises an authorization's allocation on its first row only, and answers an append that finds an earlier row from its winner's record once that is written; the owner's answer carries the winning record's digest; the full record's publish interval travels beside its digest, on the owner's terminal (readers first, then writers), the drain-log row and the pack (§4.3); the record topic and the stager's and archive's subscriptions keep 31 days, and the one-hour and seven-day pages on those subscriptions (§4.3); the owner's terminal and the drain log carry where a settle came from; Python's route and its drain send the full record, with its origin beside it, and the drain's service copies that setting; each wire's record carries what today's settle on that wire writes (§4.3); the mark's column and its index with `settled`, in the authorization table's own script and the edge's read-back, the origins column and §4.4's table | DDL, then Go, then router, infra | a setting |
 | 7 | The auditor compares that record with Python's rows, writing none | Go | a flag |
 | 7a | The prerequisites in §3: leased and `async-v1` settles check the refill once booked, lease-aware in the check and the claim; `async-v1` settles send budget emails and record milestones | router | revert |
 | | **Gate: match** | | |
@@ -1744,10 +1773,11 @@ every difference production finds.
 - **A backlog at the auditor** delays records and lets a limited key overspend
   by the delay. §4.6 pages on it.
 - **An owner out of reach for long** keeps the gateway retrying a marked
-  settle (§4.2) until the owner answers or the lease drains and decides. The
-  gateway's copy holds it, and the lease's books still have every charge. Its
-  load on the database is the front door's drain-log row, one per body, since
-  a retry of the same body finds its row.
+  settle (§4.2) until the owner answers, the winner's record is written or the
+  lease closes. The gateway's copy holds it, and the lease's books still have
+  every charge. Its load on the database is the front door's drain-log row, one
+  per body, since a retry of the same body finds its row, and a few reads by
+  key for each retry.
 - **A gateway that crashes before its settle is delivered or copied** loses
   it. A stream is then billed at its last heartbeat, and any other request is
   not billed. That is today's exposure, which step 5 narrows.

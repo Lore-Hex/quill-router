@@ -206,7 +206,7 @@ if [ "${command}" = workflow ] && [ "${subcommand}" = run ]; then
 elif [ "${command}" = run ] && [ "${subcommand}" = list ] && [ -n "${commit_arg}" ]; then
   # The ci.yml runs of a main commit (the publication's red-main check):
   # the scenario's `main_ci` list, green push CI by default.
-  if [ "${workflow_arg}" != ci.yml ]; then
+  if [ "${workflow_arg}" != ci.yml ] || [ "${branch_arg}" != main ]; then
     echo "Unexpected commit run selection: workflow=${workflow_arg}" >&2
     exit 1
   fi
@@ -214,7 +214,12 @@ elif [ "${command}" = run ] && [ "${subcommand}" = list ] && [ -n "${commit_arg}
     echo 'simulated run listing failure' >&2
     exit 1
   fi
-  answer=$(jq -c "(.main_ci // [{\"status\": \"completed\", \"conclusion\": \"success\", \"event\": \"push\"}]) | ${filter}" "${scenario}")
+  if [ "$(jq -r '.main_ci_fault // empty' "${scenario}")" = pending_once ] && [ ! -e "${TMPDIR}/parent-polled" ]; then
+    : > "${TMPDIR}/parent-polled"
+    answer=$(jq -nr '[{"status":"in_progress","event":"push"}] | '"${filter}")
+  else
+    answer=$(jq -r "(.main_ci // [{\"status\": \"completed\", \"conclusion\": \"success\", \"event\": \"push\"}]) | ${filter}" "${scenario}")
+  fi
   record_event main-ci "${commit_arg}" "${answer}"
   printf '%s\n' "${answer}"
 elif [ "${command}" = run ] && [ "${subcommand}" = list ]; then

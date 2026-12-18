@@ -3,6 +3,8 @@
 {% from "public/_provider_privacy_badges.html" import provider_privacy_badges %}
 {% from "public/_provider_identity.html" import provider_identity %}
 {% from "public/_decide_example.html" import decide_curl %}
+{% block head_extra %}{% if section == "performance" and measured %}<link rel="stylesheet" href="/static/leaderboard.css?v={{ static_version|default('local') }}">{% endif %}{% endblock %}
+{% block body_scripts %}{% if section == "performance" and measured %}<script src="/static/leaderboard.js?v={{ static_version|default('local') }}" defer></script>{% endif %}{% endblock %}
 {% macro window_caption() -%}
   {% if performance_window == "7d" -%}
     Up to 7 days of samples, balanced across models. At most 30 per route and probe type, 500 per provider and 10,000 overall.
@@ -73,6 +75,19 @@
       {% endfor %}
     </nav>
 
+    {% set eci = epoch_eci(model.id) %}
+    {% if eci %}
+    <p class="muted-copy" data-epoch-eci id="epoch-eci">
+      {% if section == "benchmarks" %}
+      <strong>Intelligence: {{ eci.score }}</strong> on the
+      <a href="https://epoch.ai/eci" rel="nofollow noopener">Epoch Capabilities Index (ECI)</a>.
+      Epoch AI combines results across benchmarks. Higher scores indicate stronger general capability, not faster responses.
+      Credible interval: {{ eci.low }} to {{ eci.high }}. Retrieved {{ eci.retrieved }} under <a href="https://creativecommons.org/licenses/by/4.0/" rel="nofollow noopener">CC BY 4.0</a>.
+      {% else %}
+      Intelligence: <a href="/models/{{ model.id }}/benchmarks#epoch-eci">Epoch AI ECI {{ eci.score }}</a>
+      {% endif %}
+    </p>
+    {% endif %}
     {% if section == "benchmarks" %}
     {% if benchmark_scores %}
     <h3>Published benchmark scores</h3>
@@ -164,16 +179,33 @@
     <p class="muted-copy">{{ window_caption() }}</p>
     {% endif %}
     <p class="muted-copy">Continuously sampled p50/p95 time-to-first-token (TTFT), effective throughput, time to complete response, and success rate for {{ model.name }}. Effective throughput uses provider-reported output tokens over complete request time. We show speed only when every sample was timed. Time to complete response measures one answer from request start until the response finishes, including the final usage event; each row shows its median output token count. Unsupported route and probe-configuration rows are separated from provider downtime, and no prompt or output content is stored.</p>
-    <div class="leaderboard-table-wrap" id="provider-speeds">
+    <div class="leaderboard-table-wrap" id="provider-speeds" data-lb-comparison="throughput">
       <table class="leaderboard-table">
-        <thead><tr><th>Provider{% if has_tiers %} / tier{% endif %}</th><th>p50 TTFT</th><th>p95 TTFT</th><th>Effective throughput</th><th>Time to complete response <span class="lb-sample-count">One answer · token count below</span></th><th>Uptime</th><th>Config excluded</th><th>Availability samples</th></tr></thead>
+        <thead><tr>
+          <th data-lb-key="name">Provider{% if has_tiers %} / tier{% endif %}</th>
+          <th data-lb-key="ttft">p50 TTFT</th>
+          <th data-lb-key="tail">p95 TTFT</th>
+          <th data-lb-key="throughput">Effective throughput</th>
+          <th data-lb-key="duration">Time to complete response <span class="lb-sample-count">One answer · token count below</span></th>
+          <th data-lb-key="uptime">Uptime</th>
+          <th data-lb-key="config">Config excluded</th>
+          <th data-lb-key="samples">Availability samples</th>
+        </tr></thead>
         <tbody>
           {% for r in measured %}
-          <tr>
+          {% set timed = r.ttft_sample_count|default(0) >= 2 %}
+          {% set speed = measured_throughput(r) %}
+          <tr data-name="{{ r.provider }} {{ r.tier|default('') }}"
+              data-ttft="{{ r.p50_ttft_ms if timed and r.p50_ttft_ms is number else '' }}"
+              data-tail="{{ r.p95_ttft_ms if timed and r.p95_ttft_ms is number else '' }}"
+              data-throughput="{{ speed if speed is not none else '' }}"
+              data-duration="{{ r.p50_completion_ms if has_measured_completion(r) else '' }}"
+              data-uptime="{{ r.uptime if r.sample_count and r.uptime is number else '' }}"
+              data-config="{{ r.excluded_count or 0 }}" data-samples="{{ r.sample_count }}">
             {% set provider = public_provider(r.provider) %}
             <td>{% if provider %}{{ provider_identity(provider.slug, r.provider, "/providers/" ~ provider_page_slug(provider.slug)) }}{% else %}{{ r.provider }}{% endif %}{{ tier_link(r) }}</td>
-            <td>{% if r.p50_ttft_ms is not none and r.ttft_sample_count|default(0) >= 2 %}{{ r.p50_ttft_ms }} ms{% else %}—{% endif %}</td>
-            <td>{% if r.p95_ttft_ms is not none and r.ttft_sample_count|default(0) >= 2 %}{{ r.p95_ttft_ms }} ms{% else %}—{% endif %}</td>
+            <td>{% if timed and r.p50_ttft_ms is number %}{{ r.p50_ttft_ms }} ms{% else %}—{% endif %}</td>
+            <td>{% if timed and r.p95_ttft_ms is number %}{{ r.p95_ttft_ms }} ms{% else %}—{% endif %}</td>
             <td>{{ tier_speed(r) }}</td>
             <td>{% if has_measured_completion(r) %}{{ '%.2f'|format(r.p50_completion_ms / 1000) }} s <span class="lb-sample-count">p95 {{ '%.2f'|format(r.p95_completion_ms / 1000) }} s · ~{{ '%.0f'|format(r.p50_completion_output_tokens) }} tok</span>{% else %}—{% endif %}</td>
             <td>{% if r.sample_count and r.uptime is number %}{{ '%.2f'|format(r.uptime * 100) }}%{% else %}—{% endif %}</td>

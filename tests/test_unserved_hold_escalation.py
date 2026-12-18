@@ -314,7 +314,8 @@ def _evidence(*, qualified_ago: dt.timedelta = dt.timedelta(minutes=30)) -> Unse
 
 def test_a_first_hold_announces_route_hold_for_24h(alerts: list[tuple[list[str], str]]) -> None:
     report_route_holds([_flag()], {ROUTE: _evidence()}, {ROUTE: 1}, now=NOW)
-    assert [fingerprint for fingerprint, _ in alerts] == [["route-hold", PROVIDER, MODEL]]
+    assert [fingerprint for fingerprint, _ in alerts] == [["route-availability", PROVIDER, MODEL]]
+    assert alerts[0][1].startswith("route-hold: ")
     assert "for 24h" in alerts[0][1]
 
 
