@@ -223,6 +223,7 @@ func TestReadCompareBatches(t *testing.T) {
 			"terminal_at": term, "finalization_outcome": "settled",
 			"finalized_cost_microdollars": int64(42), "gateway_request_id": "rlog_abc",
 			"payload": `{"id":"a-1"}`, "reservation_id": "r-1",
+			"stage_d_boot_kid": "boot-1", "invocation_nonce": "nonce-1", "finalized_generation_id": "gen-1", "zero_reap_at": term,
 		}),
 		spanner.InsertMap("tr_gateway_authorization", map[string]any{
 			"authorization_id": "a-2", "workspace_id": "ws-1", "key_hash": "k-1",
@@ -269,12 +270,16 @@ func TestReadCompareBatches(t *testing.T) {
 		FinalizationOutcome:       spanner.NullString{StringVal: "settled", Valid: true},
 		FinalizedCostMicrodollars: spanner.NullInt64{Int64: 42, Valid: true},
 		GatewayRequestID:          spanner.NullString{StringVal: "rlog_abc", Valid: true},
+		StageDBootKid:             spanner.NullString{StringVal: "boot-1", Valid: true},
+		InvocationNonce:           spanner.NullString{StringVal: "nonce-1", Valid: true},
+		FinalizedGenerationID:     spanner.NullString{StringVal: "gen-1", Valid: true},
+		ZeroReapAt:                spanner.NullTime{Time: term, Valid: true},
 		Payload:                   spanner.NullString{StringVal: `{"id":"a-1"}`, Valid: true},
 	}
 	if auths["a-1"] != wantA1 {
 		t.Fatalf("auths[a-1] = %+v, want %+v", auths["a-1"], wantA1)
 	}
-	if auths["a-2"].Settled || auths["a-2"].FinalizationOutcome.Valid || auths["a-2"].ReservationID.Valid || auths["a-2"].Payload.Valid {
+	if want := (CompareAuthRow{AuthorizationID: "a-2", WorkspaceID: "ws-1", KeyHash: "k-1", CreatedAt: ts}); auths["a-2"] != want {
 		t.Fatalf("auths[a-2] = %+v, want unsettled with NULL optionals", auths["a-2"])
 	}
 
@@ -375,12 +380,18 @@ func TestSettleWork(t *testing.T) {
 		}
 	}
 	for _, change := range [][2]string{
-		{`"v":1`, `"v":2`}, {`"v":1,`, ``}, {`"v":1`, `"v":1,"v":1`}, {`"v":1`, `"v":null`},
+		{`"v":1`, `"v":2`}, {`"v":1,`, ``}, {`"v":1`, `"v":1,"v":1`}, {`"v":1`, `"v":null`}, {`"est":100`, `"est":null`},
 		{stated, "AAAA"}, {`"` + stated + `"`, "7"}, {`"digest":`, `"Digest":`}, {`"digest":`, `"digest":"AAAA","digest":`},
 		{`"began":"2026-10-14T12:00:01.000000002Z"`, `"began":"noon"`},
 		{`"began":"2026-10-14T12:00:01.000000002Z"`, `"began":"0001-01-01T00:00:00Z"`},
 		{`"began":`, `"Began":`}, {`"began":`, `"began":"2026-10-14T12:00:00Z","began":`},
+		{`,"acked":"2026-10-14T12:00:02Z"`, ``}, {`"began":"2026-10-14T12:00:01.000000002Z",`, ``},
+		{`"acked":"2026-10-14T12:00:02Z"`, `"acked":"2026-10-14T12:00:01.000000001Z"`},
+		{`"acked":"2026-10-14T12:00:02Z"`, `"acked":null`}, {`"origin":"sync"`, `"origin":"Sync"`},
+		{`"origin":"sync"`, `"origin":""`},
 		{`"origin":"sync"`, `"origin":null`}, {`"acked":`, `"ACKED":`}, {`}`, `}{}`}, {`{`, `[`},
+		{`"origin":`, `"Origin":`},
+		{`"began":"2026-10-14T12:00:01.000000002Z","acked":`, `"Began":"2026-10-14T12:00:01.000000002Z","Acked":`},
 	} {
 		if strings.Count(whole, change[0]) != 1 {
 			t.Fatalf("%s is not once in %s", change[0], whole)

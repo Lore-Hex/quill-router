@@ -105,7 +105,7 @@ func TestAnAdmissionNodeWithRecordCompareAlertsMissingRecord(t *testing.T) {
 	var got map[string]any
 	want := map[string]any{
 		"message":                       "fastpath alert: " + auditor.AlertRecordCompareDiff,
-		"subject":                       "gwa-missing-rec record_missing",
+		"subject":                       "gwa-missing-rec record_missing diff=winner.work",
 		"logging.googleapis.com/labels": map[string]any{"fastpath_alert": "record_compare_diff"},
 	}
 	if err := json.Unmarshal([]byte(body), &got); err != nil || !reflect.DeepEqual(got, want) {

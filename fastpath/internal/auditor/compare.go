@@ -70,9 +70,9 @@ type CompareConfig struct {
 	Members FleetMembers
 	// Self is the node's address, as its ring row names it.
 	Self string
-	// Open opens the envelope an authorization's row carries, and gives the
-	// lease and the lease's authorization it was sealed for: what ties a row
-	// of Python's to the winner it is compared with.
+	// Open opens the envelope a record carries, which its authorization's row
+	// must have too, and gives the lease and the lease's authorization it was
+	// sealed for: what ties both to the winner they are compared with.
 	Open func(sealed string) (leaseAuth string, lease store.LeaseRef, ok bool)
 	// Alert is called once for a settle that differs or misses a record or a
 	// row, with AlertRecordCompareDiff, and once for one whose work was done
@@ -104,7 +104,9 @@ type CompareConfig struct {
 	// Clock reads the current time; nil uses time.Now.
 	Clock func() time.Time
 
-	// Test hooks; defaults when nil.
+	// Test hooks; defaults when nil. since is how long ago the members were
+	// read, which is no matter of Clock's.
+	since func(read time.Time) time.Duration
 	sleep func(ctx context.Context, d time.Duration) error
 	logf  func(format string, args ...any)
 }
@@ -115,9 +117,9 @@ type CompareConfig struct {
 // Python's rows, by batched primary-key reads. It writes nothing anywhere.
 //
 // What it compares is chosen by the pack and by Python's rows, never by the
-// record under test: the record is the one whose SHA-256 the pack states, its
-// authorization's row must carry the envelope sealed for that winner, the
-// reservation is the one the row names, and the generation the one whose id
+// record under test: the record is the one whose SHA-256 the pack states, it
+// and its authorization's row must carry the envelope sealed for that winner,
+// the reservation is the one the row names, and the generation the one whose id
 // the authorization's makes. The lease and the authorization's row have ids of
 // their own (docs/design/fast-admission-terminals.md, section 3).
 //
@@ -126,11 +128,12 @@ type CompareConfig struct {
 // one that cannot finish by then stops, and one whose read fails is read again
 // at the next check, up to compareTries times; either writes complete=false.
 //
-// Ownership follows CompareKey via ring.View.Owner, with no state shared
-// between nodes. A node that takes the key reads the last Lookback again, so
-// around a hand-off a window can be reported twice, and is missed only when no
-// node had the key for longer than that: window_start on each line says which
-// were read. Only Run's goroutine uses the fields below cfg.
+// Ownership follows CompareKey via ring.View.Owner, asked before each read and
+// once the last has answered, with no state shared between nodes. A node that
+// takes the key reads the last Lookback again, so around a hand-off a window
+// can be reported twice, and is missed only when no node had the key for longer
+// than that: window_start on each line says which were read. Only Run's
+// goroutine uses the fields below cfg.
 type Comparer struct {
 	cfg  CompareConfig
 	j    *journal
@@ -159,6 +162,9 @@ func NewComparer(cfg CompareConfig) (*Comparer, error) {
 	if cfg.Clock == nil {
 		cfg.Clock = time.Now
 	}
+	if cfg.since == nil {
+		cfg.since = time.Since
+	}
 	if cfg.sleep == nil {
 		cfg.sleep = sleep
 	}
@@ -182,7 +188,7 @@ func (c *Comparer) Run(ctx context.Context) error {
 
 func (c *Comparer) owns() bool {
 	view, read := c.cfg.Members.View()
-	if c.cfg.Clock().Sub(read) > maxCompareView {
+	if c.cfg.since(read) > maxCompareView {
 		return false
 	}
 	owner, ok := view.Owner(CompareKey)
@@ -328,9 +334,11 @@ func (w *compareWindow) read(ctx context.Context) windowEnd {
 		after = &store.DonePackCursor{WorkDoneAt: last.WorkDoneAt, Ref: last.Ref, CommitVersion: last.CommitVersion}
 	}
 	if len(batch) > 0 {
-		return w.compare(ctx, batch)
+		if how := w.compare(ctx, batch); how != windowRead {
+			return how
+		}
 	}
-	return windowRead
+	return w.stillOwned()
 }
 
 // time counts how long after its settle began a winner's work was done.
@@ -358,10 +366,19 @@ func (w *compareWindow) await(ctx context.Context) windowEnd {
 		}
 	}
 	switch {
-	case ctx.Err() != nil || !c.owns():
+	case ctx.Err() != nil:
 		return windowStopped
 	case !c.cfg.Clock().Before(w.deadline):
 		return windowLate
+	}
+	return windowRead
+}
+
+// stillOwned is how a window whose last read has answered ended: it is whole
+// only if the node had the key throughout.
+func (w *compareWindow) stillOwned() windowEnd {
+	if !w.c.owns() {
+		return windowStopped
 	}
 	return windowRead
 }
@@ -371,9 +388,13 @@ func (w *compareWindow) spend(n int) {
 	w.c.nextAllowed = w.c.cfg.Clock().Add(time.Duration(max(n, 1)) * time.Second / time.Duration(w.c.cfg.Rate))
 }
 
-// compareRead is one read, which has until its own limit or the window's end.
+// compareRead is one read, which has until its own limit or the window's end. A
+// node that no longer has the key begins none.
 func compareRead[T any](ctx context.Context, w *compareWindow, op string, f func(context.Context) (T, error)) (T, windowEnd) {
 	var none T
+	if !w.c.owns() {
+		return none, windowStopped
+	}
 	limit := min(w.c.cfg.Deadline, w.deadline.Sub(w.c.cfg.Clock()))
 	if limit <= 0 {
 		return none, windowLate
@@ -487,8 +508,10 @@ func (w *compareWindow) count(s packSettle, read readRecord, rows *compareRows) 
 	switch {
 	case read.missing:
 		w.recordMissing++
-		w.c.cfg.Alert(subject+" record_missing", AlertRecordCompareDiff)
-		return
+		subject += " record_missing"
+		if read.wrong != "" {
+			diffs.add(read.wrong)
+		}
 	case read.short:
 		w.short++
 		return
@@ -518,7 +541,7 @@ func (w *compareWindow) count(s packSettle, read readRecord, rows *compareRows) 
 			return
 		}
 	}
-	if len(missing) == 0 {
+	if len(missing) == 0 && !read.missing {
 		w.differing++
 	}
 	for _, name := range diffs.list {

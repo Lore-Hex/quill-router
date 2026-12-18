@@ -1409,13 +1409,19 @@ difference:
   reservation and makes its generation's id. A record chooses none of them.
   Each member a record has is held to the lease, to Python's row or to another
   of its own, but for what is in its activity and benchmark events. The
-  day's coverage is the `window_start` of the `complete=true` lines: each of its
-  windows has one, or the day does not count. A window holds the packs whose
-  work was done in it, so a pack still waiting is in none. The packs waiting
-  once the day has ended are therefore listed, by one read of
-  `tr_lease_winners_by_work` where `work_done_at` is null, and the day is
-  called when each of them has been done and compared in a complete window of
-  its own. The age of a record is taken from
+  day's coverage is the `window_start` of the `complete=true` lines. A window
+  holds the packs whose work was done in it, so a pack still waiting is in
+  none. The packs waiting once the day has ended are therefore listed, by one
+  strong read of `tr_lease_winners_by_work` where `work_done_at` is null, and
+  the windows that count run on past the day: to the one that read was made in,
+  since a pack done between the day's end and the read is not on the list, and
+  to the last one a listed pack was done in. Each of them, from the day's first,
+  has a `complete=true` line, or the day does not count. The comparer takes the
+  packs to decide each authorization once, and does not check it. The fleet
+  audit does (`winners`), so the day also needs a pass of it that began after
+  the last of those windows ended, with `complete=true` and `faults=0`, and
+  `fastpathctl audit` of any workspace turned off too long before it to be in
+  it (26 hours). The age of a record is taken from
   when a front door began to publish its settle, which the winner keeps, and a
   settle that kept none is counted apart, as untimed: the 99% is of those timed,
   and needs none untimed. Python's rows differ from

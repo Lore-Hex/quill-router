@@ -551,20 +551,32 @@ func workDigest(work []byte) []byte {
 // SettleWork reads what the record comparer holds a settle to from its winner's
 // work: the digest of the full record that won, and when a front door began to
 // publish it, the zero time if the owner kept none. Work that is not one
-// version 1 object with each member once is an error.
+// version 1 object with each member once, or whose origin and publish times no
+// settle's record could have (record.SettleOrigin), is an error.
 func SettleWork(work []byte) (digest []byte, began time.Time, err error) {
 	f := readStrict(work, workKeys)
 	f.noNulls(workKeys)
 	f.require(f.num("v") == 1, "unsupported version")
 	digest = f.bytes("digest")
 	f.require(len(digest) == record.DigestSize, "digest is not %d bytes", record.DigestSize)
+	var o record.SettleOrigin
+	if f.has("origin") {
+		o.Origin = f.text("origin")
+		f.require(record.ValidOrigin(o.Origin), "origin %q", o.Origin)
+	}
 	if f.has("began") {
-		began = f.time("began")
+		o.PublishBegan = f.time("began")
+	}
+	if f.has("acked") {
+		o.PublishAcked = f.time("acked")
+	}
+	if f.err == nil {
+		f.err = o.Validate()
 	}
 	if f.err != nil {
 		return nil, time.Time{}, f.err
 	}
-	return digest, began, nil
+	return digest, o.PublishBegan, nil
 }
 
 var (

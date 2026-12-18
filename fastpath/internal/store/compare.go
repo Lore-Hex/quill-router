@@ -48,6 +48,10 @@ type CompareAuthRow struct {
 	FinalizationOutcome       spanner.NullString
 	FinalizedCostMicrodollars spanner.NullInt64
 	GatewayRequestID          spanner.NullString
+	StageDBootKid             spanner.NullString
+	InvocationNonce           spanner.NullString
+	FinalizedGenerationID     spanner.NullString
+	ZeroReapAt                spanner.NullTime
 	Payload                   spanner.NullString
 }
 
@@ -241,11 +245,13 @@ func (s *Store) ReadCompareAuthorizations(ctx context.Context, ids []string) (ma
 	// Primary key read on tr_gateway_authorization (authorization_id).
 	err := ro.ReadWithOptions(ctx, "tr_gateway_authorization", stringKeySet(ids),
 		[]string{"authorization_id", "workspace_id", "key_hash", "reservation_id", "created_at", "settled",
-			"finalization_outcome", "finalized_cost_microdollars", "gateway_request_id", "payload"},
+			"finalization_outcome", "finalized_cost_microdollars", "gateway_request_id",
+			"stage_d_boot_kid", "invocation_nonce", "finalized_generation_id", "zero_reap_at", "payload"},
 		lowPriorityRead("compare-auth")).Do(func(row *spanner.Row) error {
 		var r CompareAuthRow
 		if err := row.Columns(&r.AuthorizationID, &r.WorkspaceID, &r.KeyHash, &r.ReservationID, &r.CreatedAt, &r.Settled,
-			&r.FinalizationOutcome, &r.FinalizedCostMicrodollars, &r.GatewayRequestID, &r.Payload); err != nil {
+			&r.FinalizationOutcome, &r.FinalizedCostMicrodollars, &r.GatewayRequestID,
+			&r.StageDBootKid, &r.InvocationNonce, &r.FinalizedGenerationID, &r.ZeroReapAt, &r.Payload); err != nil {
 			return err
 		}
 		r.CreatedAt = r.CreatedAt.UTC()
