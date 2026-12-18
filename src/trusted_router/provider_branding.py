@@ -119,6 +119,12 @@ PROVIDER_BRANDS: dict[str, ProviderBrand] = {
         resources=(("Realtime API", "https://docs.doubleword.ai/inference-api/realtime-inference"),
                    ("Terms of service", "https://doubleword.ai/terms-of-service/")),
     ),
+    "general-reasoning": ProviderBrand(
+        "https://www.gr.inc/",
+        description="General Reasoning builds point-in-time language models for testing forecasts against historical outcomes.",
+        resources=(("Relic release and pricing", "https://www.gr.inc/releases/relic"),
+                   ("API platform", "https://platform.gr.inc/")),
+    ),
     "lyber": ProviderBrand(
         "https://www.lyber.ai/",
         resources=(("API documentation", "https://www.lyber.ai/docs/"),
