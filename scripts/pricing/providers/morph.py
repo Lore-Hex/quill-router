@@ -114,9 +114,16 @@ def _live_prices(natives: set[str]) -> tuple[dict[str, ModelPrice], set[str]]:
     the manifest writer counts it as missing and delists it on the second miss."""
     prices: dict[str, ModelPrice] = {}
     unavailable: set[str] = set()
-    rows = fetch_catalog_json(RATES_URL)["data"]
+    feed = fetch_catalog_json(RATES_URL)
+    # Morph sends one complete list. Anything else, such as page markers, may
+    # be part of it, and a missing model would be delisted.
+    if not isinstance(feed, dict) or feed.keys() - {"object"} != {"data"}:
+        raise ValueError("morph: JSON price feed is not one plain list")
+    rows = feed["data"]
     if not isinstance(rows, list) or not rows:
         raise ValueError("morph: empty JSON price feed")
+    if not all(isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"].strip() for row in rows):
+        raise ValueError("morph: JSON price feed has a row without a model ID")
     for row in rows:
         native = row["id"]
         # The batch rows reuse the interactive IDs.

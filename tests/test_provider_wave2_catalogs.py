@@ -191,13 +191,29 @@ def test_morph_feed_shrinking_each_refresh_cannot_delist_half_the_offers(monkeyp
     assert path.read_text() == published
 
 
-def test_morph_reads_every_page_of_the_price_feed(monkeypatch) -> None:
+@pytest.mark.parametrize("extra", [
+    {"has_more": True}, {"page": 1, "total_pages": 1, "has_more": True}, {"page": 1, "total_pages": 1, "next_page": 2},
+    {"total_count": "5"}, {"page": 1, "total_pages": 2},
+])
+def test_morph_price_feed_that_may_be_partial_is_refused(monkeypatch, extra) -> None:
     from scripts.pricing import base
 
-    monkeypatch.setattr(base, "_provider_client", lambda **kw: httpx.Client(transport=httpx.MockTransport(
-        lambda request: httpx.Response(200, json={"data": [_morph_rate("morph-ergo")], "has_more": True}))))
-    with pytest.raises(ValueError, match="catalog"):
+    def serve(request: httpx.Request) -> httpx.Response:
+        later = "page" in request.url.params
+        body = {**extra, "data": [] if later else [_morph_rate("morph-ergo")]}
+        return httpx.Response(200, json={**body, "page": 2} if later else body)
+
+    monkeypatch.setattr(base, "_provider_client", lambda **kw: httpx.Client(transport=httpx.MockTransport(serve)))
+    with pytest.raises(ValueError, match="catalog|not one plain list"):
         morph._live_prices({"morph-ergo"})
+
+
+@pytest.mark.parametrize("bad", [None, "", " ", 7])
+def test_morph_price_row_without_an_id_is_refused(monkeypatch, bad) -> None:
+    rows = [_morph_rate("morph-ergo"), {**_morph_rate("morph-v3-fast"), "id": bad}]
+    monkeypatch.setattr(morph, "fetch_catalog_json", lambda url: {"data": rows})
+    with pytest.raises(ValueError, match="without a model ID"):
+        morph._live_prices({"morph-ergo", "morph-v3-fast"})
 
 
 @pytest.mark.parametrize("listed", [True, False])

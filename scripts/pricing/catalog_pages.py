@@ -79,11 +79,7 @@ def _next_page(url: str, body: Any, http_next: str | None, page: int) -> str | N
         if total is not None:
             if type(n) is not int or type(total) is not int or n != page or not n <= total <= _MAX_PAGES:
                 raise ValueError("inconsistent catalog page metadata")
-            if n < total:
-                return _replace_param(url, "page", str(n + 1))
-            if obj.get("has_more", obj.get("hasMore")) is True:
-                raise ValueError("catalog says both last page and more rows")
-            return None
+            return _replace_param(url, "page", str(n + 1)) if n < total else None
         numbered = obj.get("next_page")
         if numbered is not None:
             if type(numbered) is not int or numbered != page + 1:
