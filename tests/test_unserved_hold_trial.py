@@ -84,11 +84,17 @@ class _Store:
 
 def _evaluate(
     failures: list[dt.datetime], now: dt.datetime, *, lifted: bool = True,
-    extra: list[ProviderBenchmarkSample] | None = None, sibling: bool = True, **kwargs: Any,
+    extra: list[ProviderBenchmarkSample] | None = None, sibling: bool = True,
+    sibling_served_early: bool = True, **kwargs: Any,
 ) -> list[UnservedRoute]:
     samples = [_sample(ROUTE, when, **kwargs) for when in failures] + (extra or [])
     if sibling:
         samples.append(_sample(SIBLING, now - dt.timedelta(minutes=5), status="success"))
+        if failures and sibling_served_early:
+            # The provider served another model all along, not only just now.
+            samples += [
+                _sample(SIBLING, when + dt.timedelta(minutes=1), status="success") for when in failures
+            ]
     return evaluate_unserved_routes(
         _Store(samples), routes=[ROUTE, SIBLING], now=now,  # type: ignore[arg-type]
         lifted={ROUTE: LIFTED} if lifted else {},
@@ -170,6 +176,30 @@ def test_a_trials_kind_does_not_change_as_its_first_refusal_ages() -> None:
             status="unsupported", error_type="unsupported_route", error_status=404,
         )
         assert held.kind == "unserved" and held.trial
+
+
+def test_a_mixed_trials_kind_does_not_change_as_it_ages() -> None:
+    first = _sample(ROUTE, LIFTED + dt.timedelta(hours=1))
+    refusals = [LIFTED + dt.timedelta(hours=9 + 9 * i) for i in range(6)]
+    for hours in (56, 58):
+        (held,) = _evaluate(
+            refusals, LIFTED + dt.timedelta(hours=hours), extra=[first],
+            status="unsupported", error_type="unsupported_route", error_status=404,
+        )
+        assert held.trial and held.samples == 7 and held.kind == "unavailable"
+
+
+def test_a_trial_is_not_overdue_before_a_sibling_proved_it() -> None:
+    failures = [LIFTED + dt.timedelta(hours=hours) for hours in (2, 4, 6, 8, 12, 16)]
+    served = LIFTED + dt.timedelta(hours=16.25)
+    for hours in (16.5, 22):
+        now = LIFTED + dt.timedelta(hours=hours)
+        # _evaluate adds a fresh sibling success; the first one still dates it.
+        (held,) = _evaluate(
+            failures, now, extra=[_sample(SIBLING, served, status="success")], sibling_served_early=False,
+        )
+        assert held.trial and held.qualified_at == _iso(served)
+        assert route_health.route_hold_overdue_stage(held, now) == 0
 
 
 def test_a_hold_no_alert_rule_flags_is_still_announced() -> None:

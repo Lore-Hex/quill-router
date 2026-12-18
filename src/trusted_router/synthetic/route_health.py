@@ -433,6 +433,8 @@ def evaluate_unserved_routes(
     by_route: dict[tuple[str, str], list[tuple[dt.datetime, ProviderBenchmarkSample]]] = {}
     read_counts: dict[tuple[str, str], int] = {}
     successes: dict[str, list[tuple[dt.datetime, str]]] = {}
+    # Every sibling success read, fresh or not: it dates a trial, below.
+    all_successes: dict[str, list[tuple[dt.datetime, str]]] = {}
     sibling_cutoff = now - UNSERVED_SIBLING_SUCCESS_WINDOW
     for sample in samples:
         read_route = (sample.provider, sample.model)
@@ -447,8 +449,10 @@ def evaluate_unserved_routes(
             # a non-probe success, should one ever arrive, is kept as the
             # conservative reading: it breaks this route's streak but is
             # never sibling proof, which only our own probe credential gives.
-            if created >= sibling_cutoff and sample.source == "synthetic":
-                successes.setdefault(sample.provider, []).append((created, sample.model))
+            if sample.source == "synthetic":
+                all_successes.setdefault(sample.provider, []).append((created, sample.model))
+                if created >= sibling_cutoff:
+                    successes.setdefault(sample.provider, []).append((created, sample.model))
         elif sample.source != "synthetic":
             continue
         route = (sample.provider, sample.model)
@@ -527,18 +531,24 @@ def evaluate_unserved_routes(
             )
         elif trial and lifted_at is not None:
             trial_lift = _iso_z(lifted_at)
-            kind = (
-                "unserved" if all(_is_refusal_to_serve(sample) for _, sample in newest_outage)
-                else "unavailable"
-            )
         else:
             continue
         if trial:
             # Keep the trial's episode and qualifying time once the full rules
             # hold too: a later probe must not restart the overdue clock.
             evidence = newest_outage
-            qualified_at = _qualified_at(
-                newest_outage, TRIAL_MIN_SPAN, min_samples=TRIAL_MIN_SAMPLES,
+            kind = (
+                "unserved" if all(_is_refusal_to_serve(sample) for _, sample in newest_outage)
+                else "unavailable"
+            )
+            # Not before a sibling first served: until then nothing showed
+            # that the fault was this route's, and no hold was due.
+            qualified_at = max(
+                _qualified_at(newest_outage, TRIAL_MIN_SPAN, min_samples=TRIAL_MIN_SAMPLES),
+                min(
+                    created for created, sibling in all_successes.get(provider, [])
+                    if sibling != model and created >= newest_outage[-1][0]
+                ),
             )
         unserved.append(
             UnservedRoute(
