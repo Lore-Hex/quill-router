@@ -224,7 +224,11 @@ def _claim_queue_alert(fingerprint: list[str]) -> bool:
 
 
 def _alert_hour() -> str:
-    return dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H")
+    return _now().strftime("%Y-%m-%dT%H")
+
+
+def _now() -> dt.datetime:
+    return dt.datetime.now(dt.UTC)
 
 
 def _alert_queue_health(
@@ -263,7 +267,7 @@ def _age_seconds(value: str | None) -> float | None:
     parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=dt.UTC)
-    return max(0.0, (dt.datetime.now(dt.UTC) - parsed).total_seconds())
+    return max(0.0, (_now() - parsed).total_seconds())
 
 
 def _alert_dead(authorization_id: str, workspace_id: str) -> None:
