@@ -43,8 +43,15 @@ type CompareAuthRow struct {
 	WorkspaceID               string
 	KeyHash                   string
 	ReservationID             spanner.NullString
+	LeaseID                   spanner.NullString
+	ModelID                   string
+	Provider                  string
+	UsageType                 string
+	EstimatedMicrodollars     int64
 	CreatedAt                 time.Time
 	Settled                   bool
+	IdempotencyFingerprint    spanner.NullString
+	PricingSnapshot           spanner.NullString
 	FinalizationOutcome       spanner.NullString
 	FinalizedCostMicrodollars spanner.NullInt64
 	GatewayRequestID          spanner.NullString
@@ -193,7 +200,7 @@ func stringKeySet(ids []string) spanner.KeySet {
 // "generation" by primary key (authorization_id, kind) in one strong
 // single-use read at low priority. Absent keys are omitted from the returned
 // map, which is keyed by the lease's authorization_id.
-func (s *Store) ReadLeaseRecords(ctx context.Context, authIDs []string) (map[string][]byte, error) {
+func (s *Store) ReadLeaseRecords(ctx context.Context, authIDs []string) (map[string]LeaseRecord, error) {
 	if len(authIDs) > MaxCompareBatch {
 		return nil, fmt.Errorf("store: %d lease records read at once, past %d", len(authIDs), MaxCompareBatch)
 	}
@@ -211,16 +218,17 @@ func (s *Store) ReadLeaseRecords(ctx context.Context, authIDs []string) (map[str
 	}
 	ro := s.client.Single()
 	defer ro.Close()
-	out := make(map[string][]byte, len(set))
+	out := make(map[string]LeaseRecord, len(set))
 	// Primary key read on tr_lease_record (authorization_id, kind).
 	err := ro.ReadWithOptions(ctx, "tr_lease_record", spanner.KeySets(set...),
-		[]string{"authorization_id", "body"}, lowPriorityRead("compare-record")).Do(func(row *spanner.Row) error {
-		var authID string
-		var body []byte
-		if err := row.Columns(&authID, &body); err != nil {
+		[]string{"authorization_id", "kind", "workspace_id", "lease_id", "outcome", "cost", "winner_digest",
+			"boot_binding", "body"}, lowPriorityRead("compare-record")).Do(func(row *spanner.Row) error {
+		var r LeaseRecord
+		if err := row.Columns(&r.AuthorizationID, &r.Kind, &r.Ref.Workspace, &r.Ref.LeaseID, &r.Outcome, &r.Cost,
+			&r.WinnerDigest, &r.BootBinding, &r.Body); err != nil {
 			return err
 		}
-		out[authID] = body
+		out[r.AuthorizationID] = r
 		return nil
 	})
 	if err != nil {
@@ -244,13 +252,15 @@ func (s *Store) ReadCompareAuthorizations(ctx context.Context, ids []string) (ma
 	out := make(map[string]CompareAuthRow, len(ids))
 	// Primary key read on tr_gateway_authorization (authorization_id).
 	err := ro.ReadWithOptions(ctx, "tr_gateway_authorization", stringKeySet(ids),
-		[]string{"authorization_id", "workspace_id", "key_hash", "reservation_id", "created_at", "settled",
-			"finalization_outcome", "finalized_cost_microdollars", "gateway_request_id",
+		[]string{"authorization_id", "workspace_id", "key_hash", "reservation_id", "lease_id", "model_id", "provider",
+			"usage_type", "estimated_microdollars", "created_at", "settled", "idempotency_fingerprint",
+			"pricing_snapshot", "finalization_outcome", "finalized_cost_microdollars", "gateway_request_id",
 			"stage_d_boot_kid", "invocation_nonce", "finalized_generation_id", "zero_reap_at", "payload"},
 		lowPriorityRead("compare-auth")).Do(func(row *spanner.Row) error {
 		var r CompareAuthRow
-		if err := row.Columns(&r.AuthorizationID, &r.WorkspaceID, &r.KeyHash, &r.ReservationID, &r.CreatedAt, &r.Settled,
-			&r.FinalizationOutcome, &r.FinalizedCostMicrodollars, &r.GatewayRequestID,
+		if err := row.Columns(&r.AuthorizationID, &r.WorkspaceID, &r.KeyHash, &r.ReservationID, &r.LeaseID, &r.ModelID,
+			&r.Provider, &r.UsageType, &r.EstimatedMicrodollars, &r.CreatedAt, &r.Settled, &r.IdempotencyFingerprint,
+			&r.PricingSnapshot, &r.FinalizationOutcome, &r.FinalizedCostMicrodollars, &r.GatewayRequestID,
 			&r.StageDBootKid, &r.InvocationNonce, &r.FinalizedGenerationID, &r.ZeroReapAt, &r.Payload); err != nil {
 			return err
 		}

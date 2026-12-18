@@ -9,6 +9,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import time
 import uuid
 from pathlib import Path
@@ -1565,6 +1566,15 @@ def test_golden_vectors_match_script_and_literal_digests() -> None:
     )
 
 
+def test_the_comparer_requires_what_python_cannot_read_a_generation_without() -> None:
+    source = (VECTOR_SCRIPT.parents[2] / "fastpath/internal/auditor/compare_record.go").read_text(encoding="utf-8")
+    [listed] = re.findall(r"generationRequired = strings\.Fields\(`([^`]*)`\)", source)
+    assert listed.split() == [
+        field.name for field in dataclasses.fields(Generation)
+        if field.default is dataclasses.MISSING and field.default_factory is dataclasses.MISSING
+    ]
+
+
 def test_leased_rows_match_script_and_hold_no_charge_on_the_reservation() -> None:
     path = VECTOR_SCRIPT.with_name("leased_row_vectors.py")
     spec = importlib.util.spec_from_file_location("leased_row_vectors", path)
@@ -1581,6 +1591,7 @@ def test_leased_rows_match_script_and_hold_no_charge_on_the_reservation() -> Non
         case["name"] for case in json.loads(VEC.OUTPUT.read_text(encoding="utf-8"))
     ]
     for case in cases:
+        assert case["authorize"]["params"]["lease_id"] == {"type": "STRING", "value": "LEASE-ID"}, case["name"]
         tables = [
             next(table for table in generator.ROW_TABLES if f" {table} " in statement["sql"])
             for statement in case["settle"]

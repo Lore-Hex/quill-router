@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -202,15 +203,17 @@ func TestReadCompareBatches(t *testing.T) {
 	ctx := context.Background()
 	ts := time.Date(2026, 10, 14, 12, 0, 1, 500_000_000, time.UTC)
 	term := time.Date(2026, 10, 14, 12, 0, 5, 0, time.UTC)
+	digest := bytes.Repeat([]byte{7}, 32)
 
 	if _, err := db.Apply(ctx, []*spanner.Mutation{
 		spanner.InsertMap("tr_lease_record", map[string]any{
 			"authorization_id": "la-1", "kind": "generation", "workspace_id": "ws-1",
-			"lease_id": "l-1", "outcome": "settled", "body": []byte(`{"v":1}`),
+			"lease_id": "l-1", "outcome": "settled", "cost": int64(42), "winner_digest": digest, "boot_binding": []byte("boot-1"),
+			"body": []byte(`{"v":1}`),
 		}),
 		spanner.InsertMap("tr_lease_record", map[string]any{
 			"authorization_id": "la-1", "kind": "activity", "workspace_id": "ws-1",
-			"lease_id": "l-1", "outcome": "settled", "body": []byte(`{"activity":true}`),
+			"lease_id": "l-2", "outcome": "settled", "cost": int64(43), "body": []byte(`{"activity":true}`),
 		}),
 		spanner.InsertMap("tr_lease_record", map[string]any{
 			"authorization_id": "la-2", "kind": "disposition", "workspace_id": "ws-1",
@@ -218,8 +221,9 @@ func TestReadCompareBatches(t *testing.T) {
 		}),
 		spanner.InsertMap("tr_gateway_authorization", map[string]any{
 			"authorization_id": "a-1", "workspace_id": "ws-1", "key_hash": "k-1",
-			"model_id": "m", "provider": "p", "usage_type": "Credits",
+			"model_id": "m", "provider": "p", "usage_type": "Credits", "lease_id": "l-1",
 			"estimated_microdollars": int64(100), "settled": true, "created_at": ts,
+			"idempotency_fingerprint": "print-1", "pricing_snapshot": `{"v":1}`,
 			"terminal_at": term, "finalization_outcome": "settled",
 			"finalized_cost_microdollars": int64(42), "gateway_request_id": "rlog_abc",
 			"payload": `{"id":"a-1"}`, "reservation_id": "r-1",
@@ -227,8 +231,8 @@ func TestReadCompareBatches(t *testing.T) {
 		}),
 		spanner.InsertMap("tr_gateway_authorization", map[string]any{
 			"authorization_id": "a-2", "workspace_id": "ws-1", "key_hash": "k-1",
-			"model_id": "m", "provider": "p", "usage_type": "Credits",
-			"estimated_microdollars": int64(100), "settled": false, "created_at": ts,
+			"model_id": "m2", "provider": "p2", "usage_type": "BYOK",
+			"estimated_microdollars": int64(101), "settled": false, "created_at": ts,
 		}),
 		spanner.InsertMap("tr_reservation", map[string]any{
 			"reservation_id": "r-1", "settled": true, "authorization_id": "a-1", "workspace_id": "ws-1", "key_hash": "k-1",
@@ -249,8 +253,10 @@ func TestReadCompareBatches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(recs) != 1 || !bytes.Equal(recs["la-1"], []byte(`{"v":1}`)) {
-		t.Fatalf("ReadLeaseRecords = %v", recs)
+	if want := (map[string]LeaseRecord{"la-1": {AuthorizationID: "la-1", Kind: "generation",
+		Ref: LeaseRef{Workspace: "ws-1", LeaseID: "l-1"}, Outcome: "settled", Cost: spanner.NullInt64{Int64: 42, Valid: true},
+		WinnerDigest: digest, BootBinding: []byte("boot-1"), Body: []byte(`{"v":1}`)}}); !reflect.DeepEqual(recs, want) {
+		t.Fatalf("ReadLeaseRecords = %v, want %v", recs, want)
 	}
 
 	auths, err := s.ReadCompareAuthorizations(ctx, []string{"a-1", "a-2", "a-1", "a-missing"})
@@ -265,8 +271,15 @@ func TestReadCompareBatches(t *testing.T) {
 		WorkspaceID:               "ws-1",
 		KeyHash:                   "k-1",
 		ReservationID:             spanner.NullString{StringVal: "r-1", Valid: true},
+		LeaseID:                   spanner.NullString{StringVal: "l-1", Valid: true},
+		ModelID:                   "m",
+		Provider:                  "p",
+		UsageType:                 "Credits",
+		EstimatedMicrodollars:     100,
 		CreatedAt:                 ts,
 		Settled:                   true,
+		IdempotencyFingerprint:    spanner.NullString{StringVal: "print-1", Valid: true},
+		PricingSnapshot:           spanner.NullString{StringVal: `{"v":1}`, Valid: true},
 		FinalizationOutcome:       spanner.NullString{StringVal: "settled", Valid: true},
 		FinalizedCostMicrodollars: spanner.NullInt64{Int64: 42, Valid: true},
 		GatewayRequestID:          spanner.NullString{StringVal: "rlog_abc", Valid: true},
@@ -279,7 +292,8 @@ func TestReadCompareBatches(t *testing.T) {
 	if auths["a-1"] != wantA1 {
 		t.Fatalf("auths[a-1] = %+v, want %+v", auths["a-1"], wantA1)
 	}
-	if want := (CompareAuthRow{AuthorizationID: "a-2", WorkspaceID: "ws-1", KeyHash: "k-1", CreatedAt: ts}); auths["a-2"] != want {
+	if want := (CompareAuthRow{AuthorizationID: "a-2", WorkspaceID: "ws-1", KeyHash: "k-1", ModelID: "m2",
+		Provider: "p2", UsageType: "BYOK", EstimatedMicrodollars: 101, CreatedAt: ts}); auths["a-2"] != want {
 		t.Fatalf("auths[a-2] = %+v, want unsettled with NULL optionals", auths["a-2"])
 	}
 

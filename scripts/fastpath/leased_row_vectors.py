@@ -3,7 +3,8 @@
 For every case of full_record_vectors.py this runs the store's own
 typed_finalize_leased_result with the arguments the settle path gave it, and
 keeps the statements it hands to Spanner for the authorization, the
-reservation and the generation, after the one that inserts the authorization.
+reservation and the generation, after the one that inserts the authorization
+of a lease, whose id is LEASE-ID here as its envelope is ENVELOPE.
 The record comparer's tests (fastpath/internal/auditor) run them against the
 Spanner emulator, so its rules are held to what Python writes and not to what
 the record says. tests/test_fastpath_full_record.py holds
@@ -71,7 +72,9 @@ def _statement(sql: str, params: dict[str, Any], types: dict[str, Any]) -> dict[
     }
 
 
-def _settle_statements(auth: GatewayAuthorization, call: dict[str, Any]) -> list[dict[str, Any]]:
+def _settle_statements(
+    authorization_id: str, auth: GatewayAuthorization, call: dict[str, Any],
+) -> list[dict[str, Any]]:
     handed: list[Any] = []
 
     def capture(_transaction: Any, statements: Any, _counts: Any, **_kwargs: Any) -> NoReturn:
@@ -85,11 +88,11 @@ def _settle_statements(auth: GatewayAuthorization, call: dict[str, Any]) -> list
         _leased_key_usage_shard_count=lambda _key_hash: 1,
         _database=SimpleNamespace(run_in_transaction=lambda run, **_kwargs: run(None)),
         generation_store=SimpleNamespace(analytics_outbox=None),
-        get_gateway_authorization=lambda _authorization_id: auth,
+        get_gateway_authorization=lambda wanted: auth if wanted == auth.id else None,
     )
     with mock.patch.object(storage_gcp_batch_dml, "execute_batch_dml", capture):
         try:
-            SpannerStore.typed_finalize_leased_result(store, auth.id, **call)  # type: ignore[arg-type]
+            SpannerStore.typed_finalize_leased_result(store, authorization_id, **call)  # type: ignore[arg-type]
         except _Captured:
             pass
     assert handed, "the settle handed Spanner nothing"
@@ -107,15 +110,17 @@ def cases() -> list[dict[str, Any]]:
     vectors = _full_record_vectors()
     result = []
     for case in vectors.cases():
-        auth, call = vectors.finalize_by_case[case["name"]]
+        authorization_id, auth, call = vectors.finalize_by_case[case["name"]]
         created_at = dt.datetime.fromisoformat(auth.created_at.replace("Z", "+00:00"))
         result.append(
             {
                 "name": case["name"],
                 "authorize": _statement(
-                    *gateway_authorization_insert_statement(param_types, auth, created_at=created_at),
+                    *gateway_authorization_insert_statement(
+                        param_types, auth, created_at=created_at, lease_id="LEASE-ID",
+                    ),
                 ),
-                "settle": _settle_statements(auth, call),
+                "settle": _settle_statements(authorization_id, auth, call),
             }
         )
     return result

@@ -127,8 +127,8 @@ ENDPOINT_BYOK = ModelEndpoint(
 # authorization it found and the arguments of typed_finalize_leased_result.
 # scripts/fastpath/leased_row_vectors.py makes the rows from them.
 # The finalizes of the environment opened last, and each case's one.
-_finalize_calls: list[tuple[GatewayAuthorization, dict[str, Any]]] = []
-finalize_by_case: dict[str, tuple[GatewayAuthorization, dict[str, Any]]] = {}
+_finalize_calls: list[tuple[str, GatewayAuthorization, dict[str, Any]]] = []
+finalize_by_case: dict[str, tuple[str, GatewayAuthorization, dict[str, Any]]] = {}
 
 
 def _settings(**overrides: Any) -> Settings:
@@ -264,8 +264,8 @@ def _patched_env(auth: GatewayAuthorization, cfg: Settings) -> Iterator[tuple[li
     outbox = _FakeOutbox()
     client, sent = _make_client()
 
-    def finalize(_aid: str, **kwargs: Any) -> tuple[TypedFinalizeResult, GatewayAuthorization]:
-        _finalize_calls.append((dataclasses.replace(state["auth"]), dict(kwargs)))
+    def finalize(authorization_id: str, **kwargs: Any) -> tuple[TypedFinalizeResult, GatewayAuthorization]:
+        _finalize_calls.append((authorization_id, dataclasses.replace(state["auth"]), dict(kwargs)))
         finalized = dataclasses.replace(state["auth"])
         finalized.record_finalization(
             success=kwargs["success"],
@@ -373,9 +373,9 @@ def _pack_case(
     record_text = raw_full.decode("utf-8")
     # One case, one finalize, of the authorization its record is of: each case
     # is packed before another's environment is opened.
-    [(finalized, kwargs)] = _finalize_calls
-    assert finalized.id == json.loads(record_text)["authorization_id"], (name, finalized.id)
-    finalize_by_case[name] = (finalized, kwargs)
+    [(finalized_id, finalized, kwargs)] = _finalize_calls
+    assert finalized_id == finalized.id == json.loads(record_text)["authorization_id"], (name, finalized_id, finalized.id)
+    finalize_by_case[name] = (finalized_id, finalized, kwargs)
     return {
         "name": name,
         "wire": wire,

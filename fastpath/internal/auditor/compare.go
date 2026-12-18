@@ -27,13 +27,16 @@ const CompareKey = "record-compare"
 // and timed + untimed is settles. When complete is true,
 // settles == compared + record_missing + row_missing + short and
 // compared == equal + harmless + differing. diff_fields is "none" or a sorted
-// list of field=count, each a fixed name, of the settles in differing and
-// row_missing; no value is ever written. harmless_names names the one harmless
+// list of field=count, each a fixed name, of the settles in differing,
+// row_missing and, with work that cannot be read, record_missing; no value is
+// ever written. harmless_names names the one harmless
 // difference, HarmlessGenerationTime, with its count.
 //
 // timed counts the settles whose winner states when a front door began to
 // publish it, and over_30s (30 seconds or more), over_2m (past two minutes),
-// p99_ms and max_ms are of work_done_at less that time. untimed counts those
+// p99_ms and max_ms are of work_done_at less that time, the two counts exactly
+// and the two times rounded up: max_ms to a millisecond, p99_ms to its bucket's
+// end (timingHist), or to max_ms if that is less. untimed counts those
 // that cannot be timed: the owner kept no time (owner.Config.RecordOrigin is
 // off), or one after the work was done, or the winner's work cannot be read.
 const CompareSummaryLine = "fastpath record compare: window_start=%s window_end=%s settles=%d compared=%d equal=%d " +
@@ -58,7 +61,7 @@ const (
 // *store.Store satisfies it. It has no write methods.
 type CompareStore interface {
 	DonePacks(ctx context.Context, start, end time.Time, after *store.DonePackCursor, limit int) (packs []store.DonePack, more bool, err error)
-	ReadLeaseRecords(ctx context.Context, authIDs []string) (map[string][]byte, error)
+	ReadLeaseRecords(ctx context.Context, authIDs []string) (map[string]store.LeaseRecord, error)
 	ReadCompareAuthorizations(ctx context.Context, ids []string) (map[string]store.CompareAuthRow, error)
 	ReadCompareReservations(ctx context.Context, ids []string) (map[string]store.CompareReservationRow, error)
 	ReadCompareGenerations(ctx context.Context, ids []string) (map[string]store.CompareGenerationRow, error)
@@ -350,7 +353,7 @@ func (w *compareWindow) time(leaseAuth string, began, done time.Time) {
 	lag := done.Sub(began)
 	w.timing.add(lag)
 	if lag > latePage {
-		w.c.cfg.Alert(fmt.Sprintf("%s lag_ms=%d", leaseAuth, lag.Milliseconds()), AlertRecordCompareLate)
+		w.c.cfg.Alert(fmt.Sprintf("%s lag_ms=%d", leaseAuth, roundedUpMs(lag)), AlertRecordCompareLate)
 	}
 }
 
@@ -431,7 +434,7 @@ func (w *compareWindow) compare(ctx context.Context, batch []packSettle) windowE
 	for i, s := range batch {
 		leaseIDs[i] = s.leaseAuth
 	}
-	bodies, how := compareRead(ctx, w, "reading lease records", func(rctx context.Context) (map[string][]byte, error) {
+	records, how := compareRead(ctx, w, "reading lease records", func(rctx context.Context) (map[string]store.LeaseRecord, error) {
 		return st.ReadLeaseRecords(rctx, leaseIDs)
 	})
 	if how != windowRead {
@@ -440,8 +443,8 @@ func (w *compareWindow) compare(ctx context.Context, batch []packSettle) windowE
 	read := make([]readRecord, len(batch))
 	var auths, reservations, generations keys
 	for i, s := range batch {
-		body, found := bodies[s.leaseAuth]
-		if read[i] = readFullRecord(body, found, s); read[i].full != nil {
+		record, found := records[s.leaseAuth]
+		if read[i] = readFullRecord(record, found, s); read[i].full != nil {
 			auths.add(read[i].full.authorizationID)
 			generations.add(generationIDForAuthorization(read[i].full.authorizationID))
 		}
@@ -602,7 +605,7 @@ func (h *timingHist) add(lag time.Duration) {
 	case lag > 3600*time.Second:
 		idx = 703
 	default:
-		ms := int64((lag + time.Millisecond - 1) / time.Millisecond)
+		ms := roundedUpMs(lag)
 		switch {
 		case ms <= 1000:
 			idx = int((ms-1)/10) + 1
@@ -621,7 +624,16 @@ func (h *timingHist) maxMs() int64 {
 	if h.count == 0 {
 		return 0
 	}
-	return h.maxLag.Milliseconds()
+	return roundedUpMs(h.maxLag)
+}
+
+// roundedUpMs is a time in whole milliseconds, never less than it was.
+func roundedUpMs(d time.Duration) int64 {
+	ms := d.Milliseconds()
+	if d > time.Duration(ms)*time.Millisecond {
+		ms++
+	}
+	return ms
 }
 
 func (h *timingHist) p99Ms() int64 {
