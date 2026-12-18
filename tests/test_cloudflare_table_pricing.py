@@ -19,7 +19,7 @@ def test_table_requires_unambiguous_per_million_usd(bad):
     assert cf._table_chat_prices(bad) == {}
 
 
-@pytest.mark.parametrize("case", ["healthy", "disabled", "no-rate", "conflict", "wrong-model", "no-usage"])
+@pytest.mark.parametrize("case", ["healthy", "disabled", "no-rate", "account", "conflict", "wrong-model", "no-usage"])
 def test_public_prices_need_private_inventory_and_verified_usage(monkeypatch, tmp_path, case):
     monkeypatch.setenv("CLOUDFLARE_WORKERS_AI_API_TOKEN", "test")
     monkeypatch.setenv("CLOUDFLARE_WORKERS_AI_ACCOUNT_ID", "test")
@@ -29,9 +29,13 @@ def test_public_prices_need_private_inventory_and_verified_usage(monkeypatch, tm
     monkeypatch.setattr(cf, "UPSTREAM_ID_MAP", {})
     monkeypatch.setattr(cf, "fetch_html", lambda url: "" if case == "no-rate" else TABLE)
     props = {"context_length": 131000}
-    if case == "conflict":
+    if case in {"account", "conflict"}:
+        monkeypatch.setattr(cf, "fetch_html", lambda url: pytest.fail("unnecessary HTML price lookup"))
         props["price"] = [{"unit": "per M input tokens", "price": 1},
-                          {"unit": "per M output tokens", "price": 2}]
+                          {"unit": "per M output tokens", "price": 2},
+                          {"unit": "per M cached input tokens", "price": 0.1}]
+        if case == "conflict":
+            props["price"].append({"unit": "per M input tokens", "price": 3})
     monkeypatch.setattr(cf, "_account_catalog", lambda *a: {"result": [
         {"name": NATIVE, "task": "Text Generation", "properties": props},
     ]})
@@ -49,8 +53,23 @@ def test_public_prices_need_private_inventory_and_verified_usage(monkeypatch, tm
     monkeypatch.setattr(httpx, "post", post)
     cf.write_provider_manifest(cf.fetch())
     row = next(m for m in json.loads(cf.MANIFEST_PATH.read_text())["models"] if m["id"] == NATIVE[4:])
-    assert row["routable"] is (case == "healthy")
-    assert calls == ([NATIVE] if case in ("healthy", "wrong-model", "no-usage") else [])
+    assert row["routable"] is (case in {"account", "healthy"})
+    assert calls == ([NATIVE] if case in ("healthy", "account", "wrong-model", "no-usage") else [])
+    if case == "account":
+        assert row["input_token_price_per_m"] == 1_000_000
+        assert row["output_token_price_per_m"] == 2_000_000
+        assert row["cached_input_token_price_per_m"] == 100_000
     if case == "healthy":
         assert row["input_token_price_per_m"] == 17000
         assert row["output_token_price_per_m"] == 112000
+
+
+@pytest.mark.parametrize("item", [
+    {"unit": "per K input tokens", "price": 1},
+    {"unit": "per M input tokens", "price": 1, "currency": "EUR"},
+    {"unit": "per M input tokens", "price": 0},
+    {"unit": "per M input tokens", "price": "NaN"},
+])
+def test_reject_unqualified_native_chat_price(item):
+    props = {"price": [item, {"unit": "per M output tokens", "price": 2}]}
+    assert cf._model_price(props, table_chat=True) is None

@@ -83,7 +83,7 @@ from trusted_router.services.abuse_tripwires import github_account_was_new, pars
 from trusted_router.services.email_typos import is_impossible_email
 from trusted_router.services.paused_topup import CHECKOUT_GUARD_BILLING_PAUSED
 from trusted_router.signup_gate import CHECKOUT_GUARD_DISPOSABLE_EMAIL, is_disposable_email
-from trusted_router.storage_models import AdverseTrustEvent, AdverseTrustResult, User
+from trusted_router.storage_models import AdverseTrustEvent, AdverseTrustResult, User, Workspace
 from trusted_router.synthetic.alerts import ops_alert
 from trusted_router.types import ErrorType
 
@@ -194,6 +194,14 @@ def owner_is_established(store: Any, owner: User | None, settings: Settings, now
     """
     if owner is None:
         return False
+    return _established(
+        owner, settings, now, lambda: int(store.get_lifetime_topup_microdollars(owner.id, allow_stale=True)),
+    )
+
+
+def _established(
+    owner: User, settings: Settings, now: dt.datetime, read_lifetime: Callable[[], int],
+) -> bool:
     if owner.identity_status == "approved":
         return True
     created = parse_time(owner.created_at)
@@ -201,7 +209,7 @@ def owner_is_established(store: Any, owner: User | None, settings: Settings, now
     if created is None or now - created < min_age:
         return False
     try:
-        lifetime = int(store.get_lifetime_topup_microdollars(owner.id, allow_stale=True))
+        lifetime = read_lifetime()
     except Exception:  # noqa: BLE001 - fail to "not established", never fail open
         log.warning("paypal_topup_guard.lifetime_topup_read_failed", exc_info=True)
         return False
@@ -365,6 +373,21 @@ def _enforced(findings: Iterable[str], settings: Settings) -> list[str]:
     ))
 
 
+def show_paypal_phone_prompt(
+    workspace: Workspace, user: User, settings: Settings, lifetime_microdollars: int,
+) -> bool:
+    """Owner-only display hint from the credits page's existing reads, never an authorization."""
+    if user.id != workspace.owner_user_id or user.phone_verified or not settings.paypal_require_phone_verified:
+        return False
+    if _established(user, settings, dt.datetime.now(dt.UTC), lambda: lifetime_microdollars):
+        return False
+    subject = GuardSubject(
+        workspace_id=workspace.id, pause_causes=frozenset(workspace.billing_pause_causes or ()),
+        owner=user, payer=user, established=False, has_prior_topup=lifetime_microdollars > 0,
+    )
+    return _enforced(account_findings(subject, settings), settings) == [RULE_PHONE_UNVERIFIED]
+
+
 def _report(stage: str, subject: GuardSubject, findings: Sequence[str], enforced: Sequence[str]) -> None:
     if not findings:
         return
@@ -464,7 +487,8 @@ def check_paypal_capture(
     created), reads the approved order's payer through ``load_payer`` for a
     non-established workspace, and counts the capture against the daily
     limits. Raises when a rule refuses; the order then stays uncaptured and
-    the buyer is not charged. Established workspaces never read the order.
+    the buyer is not charged. Established workspaces skip only the payer
+    rules, not the billing service's mandatory order ownership check.
     """
     if settings.paypal_topup_guard_mode == "off":
         return None

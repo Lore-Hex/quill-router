@@ -21,6 +21,7 @@ from types import FunctionType, SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
+from tests import settle_release_lock_trace
 from tests.fakes.frozen_package import (
     ALIAS,
     FROZEN_BUILTINS,
@@ -31,12 +32,20 @@ from tests.fakes.frozen_package import (
 )
 from tests.fakes.requested_model_extension import compare_with_requested_model
 from tests.fakes.spanner import _FakeBatch, _FakeSnapshot, _FakeTransaction
+from tests.reaper_scan_trace import normalize_reaper_scan_trace
 from tests.settle_drain_trace import normalize_legacy_drain_trace
 from tests.settle_release_lock_trace import normalize_release_lock_trace
 from tests.settle_retention_fold_trace import normalize_retention_fold_trace
-from tests.test_async_settle_handler import SUPPORTED, env, prepare
+from tests.test_async_settle_handler import SUPPORTED, _env_context, env, prepare
 from tests.test_async_settle_proof import catalog, legacy_body, restore, save
 from tests.test_settle_outbox_drain import _client
+from tests.test_settle_release_lock_trace import (
+    CREDIT_HINT,
+    CREDIT_SQL,
+    credit_release_param_types,
+    patch_zero_hold_credit_release_sql,
+)
+from tests.zero_reap_read_trace import normalize_zero_reap_read_trace
 from trusted_router import (
     storage_gcp_analytics_outbox,
     storage_gcp_authorize,
@@ -303,12 +312,68 @@ def test_a_lifecycle_change_to_an_oracle_endpoint_is_found(monkeypatch):
     assert {what for *_, what in lifecycle_changes(instants, frozen)} == {'retired'}
 
 
-@pytest.mark.proof_oracle
-@pytest.mark.parametrize('case', ORACLE_CASES, ids=lambda c: c['name'])
-@pytest.mark.parametrize('kind', ['settle', 'refund'])
-@pytest.mark.parametrize('mode', ['no_header_off', 'header_off', 'no_header_protected'])
-@pytest.mark.parametrize('commit_path', ['inline', 'repair'])
-def test_frozen_main_complete_entry(env, monkeypatch, case, kind, mode, commit_path):
+def _normalize_zero_hold_credit_release(
+    trace: list[tuple[str, str, tuple, dict]],
+    counts: list[int],
+    frozen_output: tuple,
+    live_output: tuple,
+    *,
+    rpc_names: tuple[str, ...],
+    workspace_id: str,
+    credit_shard: int,
+    credit_actual: int,
+    commit_path: str,
+    parameter_types: object,
+) -> tuple[list[tuple[str, str, tuple, dict]], list[int], tuple]:
+    """Verify and strip the single extra release_credit(hold=0, actual>0) that
+    live code executes compared to the untouched frozen-main archive, using the
+    pinned literal statement and parameter types instead of calling live code."""
+    assert settle_release_lock_trace.HINT == CREDIT_HINT, settle_release_lock_trace.HINT
+    assert credit_actual > 0, credit_actual
+    params = {'ws': workspace_id, 'hold': 0, 'actual': credit_actual, 'shard': credit_shard}
+    types = credit_release_param_types(parameter_types)
+    expected_sql = ('_FakeTransaction', 'execute_sql', (CREDIT_SQL,), {'params': params, 'param_types': types})
+    expected_upd = ('_FakeTransaction', 'execute_update', (CREDIT_SQL,), {'params': params, 'param_types': types})
+    matches = [
+        index for index in range(len(trace) - 1)
+        if trace[index] == expected_sql and trace[index + 1] == expected_upd
+    ]
+    assert len(matches) == 1, f'expected one pinned zero-hold release_credit call, got {matches!r}'
+    skip = {matches[0], matches[0] + 1}
+    kept_trace = [entry for index, entry in enumerate(trace) if index not in skip]
+    kept_counts = list(counts)
+    sql_index = rpc_names.index('transaction_execute_sql_calls')
+    assert kept_counts[sql_index] >= 1, kept_counts
+    kept_counts[sql_index] -= 1
+
+    frozen_value, frozen_stage, frozen_drained, frozen_final, frozen_trace, frozen_counts = frozen_output
+    _live_value, live_stage, _live_drained, live_final, _live_trace, _live_counts = live_output
+    pk = (workspace_id, credit_shard)
+    expected_stage = copy.deepcopy(frozen_stage)
+    expected_final = copy.deepcopy(frozen_final)
+    frozen_stage_row = expected_stage['typed']['tr_credit_balance'][pk]
+    live_stage_row = live_stage['typed']['tr_credit_balance'][pk]
+    frozen_final_row = expected_final['typed']['tr_credit_balance'][pk]
+    live_final_row = live_final['typed']['tr_credit_balance'][pk]
+    assert (frozen_stage_row['reserved'], live_stage_row['reserved']) == (0, 0)
+    assert (frozen_final_row['reserved'], live_final_row['reserved']) == (0, 0)
+    assert frozen_stage_row['total_usage'] == 0
+    if commit_path == 'inline':
+        assert live_stage_row['total_usage'] == frozen_stage_row['total_usage'] + credit_actual
+        frozen_stage_row['total_usage'] += credit_actual
+    else:
+        assert live_stage_row['total_usage'] == frozen_stage_row['total_usage']
+    assert frozen_final_row['total_usage'] == 0
+    assert live_final_row['total_usage'] == frozen_final_row['total_usage'] + credit_actual
+    frozen_final_row['total_usage'] += credit_actual
+    return (
+        kept_trace,
+        kept_counts,
+        (frozen_value, expected_stage, frozen_drained, expected_final, frozen_trace, frozen_counts),
+    )
+
+
+def _assert_frozen_main_complete_entry(env, monkeypatch, case, kind, mode, commit_path):
     if guard_unavailable():
         return
     store, db, _, cfg = env
@@ -338,6 +403,22 @@ def test_frozen_main_complete_entry(env, monkeypatch, case, kind, mode, commit_p
     store.generation_store._analytics_outbox = storage_gcp_analytics_outbox.SpannerAnalyticsOutbox(
         db, store._param_types)
     initial = save(db)
+    reservation_initial = initial['reservations'][auth.credit_reservation_id]
+    credit_hold = int(reservation_initial['credit_reserved_micro'])
+    raw_credit_shard = reservation_initial.get('credit_shard')
+    credit_shard = int(
+        raw_credit_shard if raw_credit_shard is not None else (reservation_initial.get('ws_shard') or 0)
+    )
+    selected_candidate = next(
+        c for c in body['billing_snapshot']['candidates']
+        if c['endpoint_id'] == body['terminal']['selected_endpoint']
+    )
+    credit_actual = (
+        int(body['terminal']['charge_micro'])
+        if (kind == 'settle' and selected_candidate['usage_type'] == 'Credits')
+        else 0
+    )
+    expects_credit_release = credit_hold > 0 or credit_actual > 0
     outputs = []
     for frozen in (True, False):
         clock = dt.datetime(2026, 10, 6, tzinfo=dt.UTC)
@@ -427,11 +508,36 @@ def test_frozen_main_complete_entry(env, monkeypatch, case, kind, mode, commit_p
     )
     assert moved <= 1 and (fenced and kind == 'settle' and commit_path == 'repair' or not moved), moved
     # Every release takes its counter row exclusively at the scan, which
-    # frozen main's releases do not: each case releases a credit hold and a
-    # key hold, and only those statements' hint and the folded batch's lock
+    # frozen main's releases do not: every case releases a key row, and a
+    # credit row is released when the recorded hold or booked Credits actual is
+    # positive. Only those statements' hint and the folded batch's lock
     # statement are taken out (tests/settle_release_lock_trace.py).
     trace, changed = normalize_release_lock_trace(trace, parameter_types=store._param_types)
-    assert changed['key_hint'] and (changed['credit_hint'] or changed['lock']), changed
+    assert changed['key_hint'], changed
+    assert bool(changed['credit_hint'] or changed['lock']) is expects_credit_release, changed
+    # read_gateway_authorization now projects zero_reap_at and
+    # finalized_generation_id beside the existing typed columns on the same
+    # primary-key seek (tests/zero_reap_read_trace.py). Taken back first, so the
+    # zero-hold credit release below sees frozen main's statement shapes.
+    trace, zero_reap_reads = normalize_zero_reap_read_trace(trace, parameter_types=store._param_types)
+    assert zero_reap_reads > 0, zero_reap_reads
+    # The one drain's one reaper scan names its index and leaves leased rows to
+    # their own pass (tests/reaper_scan_trace.py).
+    trace, scans = normalize_reaper_scan_trace(trace)
+    assert scans == 1, scans
+    if credit_hold == 0:
+        assert not changed['lock'], changed
+        if credit_actual > 0:
+            assert changed['credit_hint'] == 1, changed
+            trace, counts, outputs[0] = _normalize_zero_hold_credit_release(
+                trace, counts, outputs[0], outputs[1],
+                rpc_names=rpc,
+                workspace_id=auth.workspace_id,
+                credit_shard=credit_shard,
+                credit_actual=credit_actual,
+                commit_path=commit_path,
+                parameter_types=store._param_types,
+            )
     outputs[1] = (*outputs[1][:4], trace, counts)
     from trusted_router.storage_models import generation_id_for_authorization
     compare_with_requested_model(
@@ -441,6 +547,51 @@ def test_frozen_main_complete_entry(env, monkeypatch, case, kind, mode, commit_p
     row = db.settle_outbox[(auth.id, kind)]
     assert row['status'] == 'done' and row['settle_body'] is None and row['terminal_at'] is not None
     assert db.reservations[auth.credit_reservation_id]['settled']
+
+
+@pytest.mark.proof_oracle
+@pytest.mark.parametrize('case', ORACLE_CASES, ids=lambda c: c['name'])
+@pytest.mark.parametrize('kind', ['settle', 'refund'])
+@pytest.mark.parametrize('mode', ['no_header_off', 'header_off', 'no_header_protected'])
+@pytest.mark.parametrize('commit_path', ['inline', 'repair'])
+def test_frozen_main_complete_entry(env, monkeypatch, case, kind, mode, commit_path):
+    _assert_frozen_main_complete_entry(env, monkeypatch, case, kind, mode, commit_path)
+
+
+@pytest.mark.proof_oracle
+@pytest.mark.parametrize('mode', ['no_header_off', 'no_header_protected'])
+@pytest.mark.parametrize('commit_path', ['inline', 'repair'])
+def test_frozen_main_zero_credit_hold_oracle(monkeypatch, mode, commit_path):
+    positive = next(c for c in ORACLE_CASES if c['expected_charge_micro'] > 0)
+    zero = next(c for c in ORACLE_CASES if c['expected_charge_micro'] == 0)
+    for case, kind in (
+        ({**copy.deepcopy(positive), 'name': 'zero_hold_positive', 'reservation_estimate_micro': 0}, 'settle'),
+        ({**copy.deepcopy(positive), 'name': 'zero_hold_refund', 'reservation_estimate_micro': 0}, 'refund'),
+        ({**copy.deepcopy(zero), 'name': 'zero_hold_zero_charge', 'reservation_estimate_micro': 0}, 'settle'),
+    ):
+        with monkeypatch.context() as patch, _env_context(patch) as fresh:
+            _assert_frozen_main_complete_entry(fresh, patch, case, kind, mode, commit_path)
+
+
+@pytest.mark.proof_oracle
+@pytest.mark.parametrize('replacement', [
+    pytest.param('total_usage = total_usage + 2 * @actual', id='double_charge'),
+    pytest.param('total_usage = total_usage + @actual + 1', id='off_by_one'),
+])
+def test_frozen_main_zero_credit_hold_oracle_rejects_mutated_sql(monkeypatch, replacement):
+    """Negative control: mutating release_credit SQL for zero-hold charges fails the proof oracle."""
+    if guard_unavailable():
+        return
+    from trusted_router import storage_gcp_counter_dml as counters
+
+    original = counters.release_credit
+    fired: list[str] = []
+    with monkeypatch.context() as patch:
+        patch_zero_hold_credit_release_sql(patch, replacement, fired=fired)
+        with pytest.raises(AssertionError, match='pinned zero-hold release_credit'):
+            test_frozen_main_zero_credit_hold_oracle(patch, 'no_header_off', 'inline')
+    assert fired.count('_FakeTransaction') == 1, fired
+    assert counters.release_credit is original
 
 
 @pytest.mark.proof_oracle

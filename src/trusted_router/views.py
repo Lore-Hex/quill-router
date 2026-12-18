@@ -18,7 +18,9 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from trusted_router.content_handling import CONTENT_HANDLING_CLAIM
 from trusted_router.middleware import current_csp_nonce
+from trusted_router.money import STARTER_CREDIT_OFFER
 from trusted_router.provider_branding import provider_logo_url
+from trusted_router.public_catalog_aliases import provider_page_slug
 from trusted_router.seo_meta import provider_link_rel, seo_meta_description, seo_title
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
@@ -113,6 +115,16 @@ def _format_datetime_iso8601(value: object) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _on_demand_model_count() -> int:
+    from trusted_router.featherless_on_demand import directory
+
+    try:
+        return len(directory()[1])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        # A missing or malformed weekly snapshot must not block a one-time key reveal.
+        return 0
+
+
 @lru_cache(maxsize=1)
 def _env() -> Environment:
     env = Environment(
@@ -120,7 +132,10 @@ def _env() -> Environment:
         autoescape=select_autoescape(["html"]),
         keep_trailing_newline=True,
     )
+    from trusted_router.services.stripe_outcome_log import valid_checkout_cents
+
     env.filters["uptime_pct"] = _format_uptime
+    env.filters["checkout_cents"] = valid_checkout_cents
     env.filters["datetime_iso"] = _format_datetime_iso
     env.filters["datetime_date"] = _format_datetime_date
     env.filters["datetime_iso8601"] = _format_datetime_iso8601
@@ -128,7 +143,9 @@ def _env() -> Environment:
     env.filters["provider_link_rel"] = provider_link_rel
     env.filters["seo_meta_description"] = seo_meta_description
     env.globals["provider_logo_url"] = provider_logo_url
+    env.globals["provider_page_slug"] = provider_page_slug
     env.globals["content_handling_claim"] = CONTENT_HANDLING_CLAIM
+    env.globals["starter_credit_offer"] = STARTER_CREDIT_OFFER
     # Callable, not a value: this env is lru_cached and shared across
     # requests, so it must read the per-request ContextVar at render time.
     env.globals["csp_nonce"] = current_csp_nonce
@@ -137,6 +154,7 @@ def _env() -> Environment:
 
     env.globals["live_model_count"] = live_model_count
     env.globals["public_catalog_claim"] = public_catalog_claim
+    env.globals["on_demand_model_count"] = _on_demand_model_count
     env.globals["publisher_icons"] = publisher_icons
     env.globals["auth_styles_version"] = _auth_styles_version
     from trusted_router.brand_theme import brand_og_alt, brand_og_image, brand_theme

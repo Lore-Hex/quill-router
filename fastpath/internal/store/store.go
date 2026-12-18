@@ -13,11 +13,15 @@
 package store
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"cloud.google.com/go/spanner"
 	sppb "cloud.google.com/go/spanner/apiv1/spannerpb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // Config holds what the store's statements take from the deployment.
@@ -88,6 +92,25 @@ type Store struct {
 	// markStateRead, nil but in a test, is called once MarkPackDone has
 	// read a lease that is not closed, before its transaction (close.go).
 	markStateRead func()
+	// retireAttempt and retireChecked, nil but in a test, run in RetireLease
+	// before its first read and after its checks before writing retire_at
+	// (retire.go).
+	retireAttempt func() error
+	retireChecked func() error
+	// backfillBeforeWrite, backfillAttempt and backfillAfterPage, nil but in a
+	// test, run in BackfillLeaseIDs before a candidate's check/write transaction,
+	// at the start of each write transaction attempt, and after processing each
+	// non-empty page (backfill.go).
+	backfillBeforeWrite func(authorizationID string)
+	backfillAttempt     func(authorizationID string) error
+	backfillAfterPage   func(page int)
+	// censusBeforeLease, censusAttempt and censusAfterSeek, nil but in a test,
+	// run in LeaseCensus before a listed lease's transaction, at the start of
+	// each write transaction attempt, and after the index seek before commit
+	// (census.go).
+	censusBeforeLease func(ref LeaseRef)
+	censusAttempt     func(ref LeaseRef) error
+	censusAfterSeek   func(ref LeaseRef) error
 }
 
 // New returns a store of the database client reads and writes.
@@ -145,4 +168,87 @@ func tag(operation string) string {
 // §7), yields to the requests whose rows it reads.
 func lowPriority(operation string) spanner.QueryOptions {
 	return spanner.QueryOptions{RequestTag: tag(operation), Priority: sppb.RequestOptions_PRIORITY_LOW}
+}
+
+// lowPriorityRead is the ReadOptions counterpart of lowPriority.
+func lowPriorityRead(operation string) *spanner.ReadOptions {
+	return &spanner.ReadOptions{RequestTag: tag(operation), Priority: sppb.RequestOptions_PRIORITY_LOW}
+}
+
+// lowPriorityTxn is the TransactionOptions counterpart of lowPriority, setting
+// both the transaction tag and LOW commit priority.
+func lowPriorityTxn(operation string) spanner.TransactionOptions {
+	return spanner.TransactionOptions{
+		TransactionTag: tag(operation),
+		CommitPriority: sppb.RequestOptions_PRIORITY_LOW,
+	}
+}
+
+// DefaultTxnTimeout bounds each backfill page read, each per-row backfill
+// transaction, and each per-lease census transaction inside the caller's
+// overall context deadline when TxnTimeout is 0.
+const DefaultTxnTimeout = 20 * time.Second
+
+// sanitizedOpError reports an operational failure from lease-id-backfill or
+// lease-census with only the operation name, an optional authorization_id or
+// lease_id, and a short code: never a workspace id, key, or raw row key.
+type sanitizedOpError struct {
+	op       string
+	idKind   string
+	id       string
+	code     string
+	grpcCode codes.Code
+	cause    error // only context.DeadlineExceeded or context.Canceled
+}
+
+func (e *sanitizedOpError) Error() string {
+	if e.idKind != "" && e.id != "" {
+		return fmt.Sprintf("store: %s (%s=%s): %s", e.op, e.idKind, e.id, e.code)
+	}
+	return fmt.Sprintf("store: %s: %s", e.op, e.code)
+}
+
+func (e *sanitizedOpError) Unwrap() error {
+	return e.cause
+}
+
+func (e *sanitizedOpError) GRPCStatus() *status.Status {
+	return status.New(e.grpcCode, e.Error())
+}
+
+func sanitizeOpErr(op, idKind, id string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var existing *sanitizedOpError
+	if errors.As(err, &existing) {
+		return err
+	}
+	out := &sanitizedOpError{op: op, idKind: idKind, id: id, code: codes.Unknown.String(), grpcCode: codes.Unknown}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		out.code = codes.DeadlineExceeded.String()
+		out.grpcCode = codes.DeadlineExceeded
+		out.cause = context.DeadlineExceeded
+	case errors.Is(err, context.Canceled):
+		out.code = codes.Canceled.String()
+		out.grpcCode = codes.Canceled
+		out.cause = context.Canceled
+	default:
+		if c := spanner.ErrCode(err); c != codes.Unknown && c != codes.OK {
+			out.code = c.String()
+			out.grpcCode = c
+			switch c {
+			case codes.DeadlineExceeded:
+				out.cause = context.DeadlineExceeded
+			case codes.Canceled:
+				out.cause = context.Canceled
+			}
+		}
+	}
+	return out
+}
+
+func opCodeError(op, idKind, id, code string) error {
+	return &sanitizedOpError{op: op, idKind: idKind, id: id, code: code, grpcCode: codes.Internal}
 }

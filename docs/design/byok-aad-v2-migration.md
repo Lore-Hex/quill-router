@@ -419,7 +419,7 @@ ledger notes and checked during review:
 ```bash
 # once per standalone cloud — they are separate databases (§4.0)
 uv run python scripts/check_no_v1_envelopes.py --backend spanner \
-    --cloud gcp --record --operator you@lorehex.co
+    --cloud gcp --record --operator release-operator
 uv run python scripts/check_no_v1_envelopes.py --status-only   # what is still owed
 ```
 

@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"cloud.google.com/go/spanner"
-	"google.golang.org/grpc/codes"
 )
 
 // A member's states (spike plan, §4). A serving member takes new leases. A
@@ -48,7 +47,7 @@ func (s *Store) Join(ctx context.Context, address string, roles []string) (int64
 		row, err := txn.ReadRowWithOptions(ctx, "tr_fastpath_member", spanner.Key{address}, []string{"epoch"},
 			&spanner.ReadOptions{RequestTag: tag("join")})
 		switch {
-		case spanner.ErrCode(err) == codes.NotFound:
+		case errors.Is(err, spanner.ErrRowNotFound):
 			epoch = 1
 		case err != nil:
 			return err
@@ -245,7 +244,7 @@ func (s *Store) NodeStatus(ctx context.Context, address string) (NodeStatus, err
 		[]string{"state", "epoch", "roles", "heartbeat_at"}, &spanner.ReadOptions{RequestTag: tag("node-status")})
 	var heartbeat time.Time
 	switch {
-	case spanner.ErrCode(err) == codes.NotFound:
+	case errors.Is(err, spanner.ErrRowNotFound):
 	case err != nil:
 		return NodeStatus{}, err
 	default:

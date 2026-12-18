@@ -1,5 +1,78 @@
 const { expect, test } = require("@playwright/test");
 
+test("model providers default to privacy and keep details paired when sorted", async ({ page }) => {
+  await page.goto("/models/deepseek/deepseek-v4.1-flash-1017");
+  const control = page.getByRole("radiogroup", { name: "Sort providers" });
+  const privacy = control.getByRole("radio", { name: "Privacy" });
+  const price = control.getByRole("radio", { name: "Price" });
+  await expect(control.getByRole("radio", { name: "Speed" })).toHaveCount(0);
+  const rows = page.locator("tr.md-provider");
+  const read = () => rows.evaluateAll((items) => items.map((row) => ({
+    id: row.id, privacy: Number(row.dataset.sortPrivacy), price: Number(row.dataset.sortPrice),
+  })));
+  await expect(privacy).toBeChecked();
+  const initial = await read();
+  expect(new Set(initial.map((r) => r.privacy)).size).toBeGreaterThan(1);
+  expect(initial).toEqual([...initial].sort((a, b) => b.privacy - a.privacy || a.price - b.price));
+  const selected = page.locator("#provider-confidential-ai");
+  await expect(selected).toHaveAttribute("data-sort-privacy", "3");
+  await selected.locator(".md-toggle").click();
+  await price.click();
+  await expect(price).toBeChecked();
+  expect(await read()).toEqual([...initial].sort((a, b) => a.price - b.price));
+  await expect(page.locator("#provider-confidential-ai + #provider-confidential-ai-details")).toBeVisible();
+  await price.press("ArrowLeft");
+  await expect(privacy).toBeChecked();
+  expect(await read()).toEqual(initial);
+  await expect(selected.locator(".md-toggle")).toHaveAttribute("aria-expanded", "true");
+});
+
+test("provider Speed blends timings and filters whole provider pairs", async ({ page }) => {
+  // Populate the test server's unmeasured rows before deferred scripts run.
+  await page.addInitScript(() => {
+    document.addEventListener("readystatechange", () => {
+      if (document.readyState !== "interactive") return;
+      const rows = document.querySelectorAll("tr.md-provider");
+      Object.assign(rows[0].dataset, { sortTtft: 200, sortTtlt: 30000, sortThroughput: 33.33 });
+      Object.assign(rows[1].dataset, { sortTtft: 250, sortTtlt: 12500, sortThroughput: 80 });
+      Object.assign(rows[2].dataset, { sortTtft: 2000, sortTtlt: 10000, sortThroughput: 100 });
+      rows[3].dataset.sortTtft = 3000;
+    });
+  });
+  await page.goto("/models/deepseek/deepseek-v4.1-flash-1017");
+  const rows = page.locator("tr.md-provider");
+  const ids = () => rows.evaluateAll((items) => items.map((row) => row.id));
+  const initial = await ids();
+  const [start, balanced, finish, firstOnly] = initial;
+  const metric = page.getByRole("combobox", { name: "Speed metric" });
+  const filter = page.getByRole("combobox", { name: "Speed filter" });
+  await rows.nth(1).locator(".md-toggle").click();
+  await page.getByRole("radio", { name: "Speed" }).click();
+  await expect(metric).toHaveValue("combined");
+  // 40% start + 60% finish gives 0.60, 0.80 and 0.64 respectively.
+  expect((await ids()).slice(0, 3)).toEqual([balanced, finish, start]);
+  await expect(rows.first().locator(".md-timing")).toHaveText("250 ms TTFT · ~12.5 s / 1K");
+  await filter.selectOption("10000");
+  expect(await ids()).toEqual([finish]);
+  await expect(page.locator("tr.md-provider-detail")).toHaveCount(1);
+  await metric.selectOption("ttft");
+  await expect(filter).toHaveValue("");
+  await filter.selectOption("measured");
+  expect(await ids()).toEqual([start, balanced, finish, firstOnly]);
+  await filter.selectOption("500");
+  expect(await ids()).toEqual([start, balanced]);
+  await metric.selectOption("ttlt");
+  expect((await ids()).slice(0, 3)).toEqual([finish, balanced, start]);
+  await metric.selectOption("throughput");
+  await filter.selectOption("50");
+  expect(await ids()).toEqual([finish, balanced]);
+  await expect(rows.first().locator(".md-timing")).toHaveText("100.0 tokens/s");
+  await page.getByRole("radio", { name: "Privacy" }).click();
+  await expect(metric).toBeHidden();
+  expect(await ids()).toEqual(initial);
+  await expect(page.locator(`#${balanced} + #${balanced}-details`)).toBeVisible();
+});
+
 test("models explorer prioritizes frontier models and searches immediately", async ({ page }) => {
   await page.goto("/models");
 
@@ -243,13 +316,18 @@ test("models page pins the Advanced and Professional routes and follows the filt
 
   const advanced = page.locator('[data-pinned-route][data-model-id="trustedrouter/advanced"]');
   await advanced.locator("[data-route-toggle]").click();
-  await expect(advanced.locator(".models-routes-table tbody tr")).toHaveCount(4);
-  await expect(advanced.locator(".models-routes-table tbody tr").first()).toContainText("Kimi K3");
+  // The members follow the index every day (data/grade_members.json): four most
+  // traded, plus at most one that gives a confidential route.
+  const rows = advanced.locator(".models-routes-table tbody tr");
+  const count = await rows.count();
+  expect(count).toBeGreaterThanOrEqual(4);
+  expect(count).toBeLessThanOrEqual(5);
+  const member = await rows.first().getAttribute("data-route-member");
+  expect(member).toBeTruthy();
 
-  // A member model's name finds the route that uses it.
-  await page.goto("/models?q=kimi");
-  await expect(page.locator("[data-pinned-route]:visible")).toHaveCount(1);
-  await expect(page.locator("[data-pinned-route]:visible")).toHaveAttribute("data-model-id", "trustedrouter/advanced");
+  // A member model's id finds the route that uses it.
+  await page.goto(`/models?q=${encodeURIComponent(member)}`);
+  await expect(page.locator('[data-pinned-route][data-model-id="trustedrouter/advanced"]:visible')).toHaveCount(1);
 
   // A route answers with models of any origin, so Model origin and Open weights hide the routes.
   await page.goto("/models?origin=us");

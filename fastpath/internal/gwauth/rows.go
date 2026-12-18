@@ -31,6 +31,8 @@ type AuthorizationRow struct {
 	// nil, NULL, for any other request.
 	PricingSnapshot *string
 	HeartbeatSeq    *int64
+	// LeaseID is the lease that admitted the hold (tr_gateway_authorization.lease_id).
+	LeaseID string
 }
 
 // ReservationRow is the authorization's row in tr_reservation. The shards,

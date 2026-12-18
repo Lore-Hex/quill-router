@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import json
-import re
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
-from decimal import Decimal, DecimalException
+from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 from threading import BoundedSemaphore
@@ -17,6 +16,7 @@ from urllib.parse import quote
 
 from trusted_router.catalog import FEATHERLESS_QUOTE, MODEL_ENDPOINTS, MODELS, effective_endpoint
 from trusted_router.catalog_data import Model, ModelEndpoint
+from trusted_router.featherless_listing import listing_rates, valid_native
 from trusted_router.pricing import _customer_price, _flat_tier
 from trusted_router.provider_contracts import provider_route_reviewed_hold
 from trusted_router.provider_lifecycle import provider_model_retired
@@ -24,23 +24,13 @@ from trusted_router.provider_lifecycle import provider_model_retired
 PREFIX = "featherless/"
 SUFFIX = "@featherless/prepaid"
 SNAPSHOT_REASON = "featherless_quote"
-_COMPONENT = r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}"
-_NATIVE = re.compile(rf"{_COMPONENT}/{_COMPONENT}")
-_CREDENTIAL_SHAPED = re.compile(r"(?:^|/)(?:hf_|sk-|gh[pors]_|AIza|AKIA)[A-Za-z0-9_-]{20,}")
 _LOOKUPS = BoundedSemaphore(8)
 _DISCOVERY = BoundedSemaphore(2)
 
 
-def valid_native(native: str) -> bool:
-    return bool(
-        _NATIVE.fullmatch(native) and ".." not in native and "./" not in native
-        and not native.endswith(".") and not _CREDENTIAL_SHAPED.search(native)
-    )
-
-
 @lru_cache(maxsize=1)
 def directory() -> tuple[str, dict[str, str]]:
-    """Exact names from the one-off account inventory, indexed for display and eligibility."""
+    """Exact names from the weekly account inventory, indexed for display and eligibility."""
     path = Path(__file__).parent / "data/featherless_directory.json"
     snapshot = json.loads(path.read_text(encoding="utf-8"))
     return snapshot["as_of"], {name: name.casefold() for name in snapshot["names"]}
@@ -90,17 +80,6 @@ def _fetch(native: str, *, discovery: bool) -> Any:
         capacity.release()
 
 
-def _rate(raw: Any) -> int:
-    # API prompt/completion = USD/token; our costs = micro-USD per million.
-    amount = Decimal(str(raw))
-    if not amount.is_finite() or not Decimal("1e-12") <= amount <= Decimal("0.0001"):
-        raise ValueError("missing or out-of-range token price")
-    scaled = amount * 10**12
-    if scaled != scaled.to_integral_value():
-        raise ValueError("unsupported price precision")
-    return int(scaled)
-
-
 def _endpoint(mid: str, prompt: int, completion: int, cached: int | None, *,
               context: int, limit: int | None, tools: bool) -> ModelEndpoint:
     tiers = _flat_tier(prompt, completion, cached)
@@ -126,43 +105,19 @@ def _parse(native: str, row: Any) -> ModelEndpoint | None:
             return None
     elif native not in directory()[1]:
         return None
-    pricing, features = row.get("pricing"), row.get("features", {})
-    context, limit, tasks = row.get("context_length"), row.get("max_completion_tokens"), row.get("tasks")
-    if (
-        row.get("is_gated") is not False
-        or row.get("status") != "active" or not isinstance(tasks, list)
-        or not ("text-generation" in tasks or "image-text-to-text" in tasks)
-        or not isinstance(pricing, dict) or not isinstance(features, dict) or features.get("audio_output")
-        or type(context) is not int or not 0 < context <= 2**24
-        or (limit is not None and (type(limit) is not int or not 0 < limit <= context))
-    ):
+    tasks = row.get("tasks")
+    if (row.get("status") != "active" or not isinstance(tasks, list)
+            or not ("text-generation" in tasks or "image-text-to-text" in tasks)):
         return None
-    try:
-        prompt, completion = _rate(pricing.get("prompt")), _rate(pricing.get("completion"))
-        cached = None
-        for key, value in pricing.items():
-            if key in {"prompt", "completion"} or (value is None and key in {
-                "image", "request", "input_cache_read", "input_cache_reads", "cache_read",
-            }):
-                continue
-            if key in {"input", "output"}:
-                expected = prompt if key == "input" else completion
-                if Decimal(str(value)) != Decimal(expected) / 10**6:
-                    return None
-            elif key in {"input_cache_read", "input_cache_reads", "cache_read"}:
-                if cached is not None:
-                    return None
-                cached = _rate(value)
-                if cached > prompt:
-                    return None
-            elif Decimal(str(value)) != 0:
-                return None  # An unrecognized charge cannot be safely billed.
-    except (DecimalException, ValueError):
+    rates = listing_rates(row)
+    if rates is None:
         return None
+    prompt, completion, cached = rates
     return _endpoint(
         PREFIX + native, _customer_price(prompt), _customer_price(completion),
         _customer_price(cached) if cached is not None else None,
-        context=context, limit=limit, tools=features.get("tool_use") is True,
+        context=row["context_length"], limit=row.get("max_completion_tokens"),
+        tools=row.get("features", {}).get("tool_use") is True,
     )
 
 

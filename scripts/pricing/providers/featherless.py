@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Iterator
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -42,6 +43,7 @@ MANIFEST_STALE_FALLBACK = True
 
 CURATED_NATIVE_MODELS = (
     "deepseek-ai/DeepSeek-V4.1-Flash",
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214",
     "deepseek-ai/DeepSeek-V4-Flash-0731",
     "moonshotai/Kimi-K3",
     "Qwen/Qwen3.8-Flash-Next",
@@ -131,8 +133,34 @@ _CARD_CHAT_FAMILIES = tuple(re.compile(pattern) for pattern in (
 ))
 
 
+# These four report an empty task list even on authenticated detail reads.
+# Only the exact checkpoints passed the native chat and usage canaries.
+_EMPTY_TASK_CHAT_CARDS = frozenset({
+    "mistralai/Devstral-Small-2505",
+    "mistralai/Devstral-Small-2507",
+    "mistralai/Magistral-Small-2506",
+    "mistralai/Magistral-Small-2507",
+})
+_REVIEWED_CHAT_CARDS = _EMPTY_TASK_CHAT_CARDS | {
+    "HuggingFaceH4/zephyr-7b-beta",
+    "Unbabel/Tower-Plus-2B",
+    "Unbabel/Tower-Plus-72B",
+    "aisingapore/Llama-SEA-LION-v3.5-8B-R",
+    "aisingapore/Qwen-SEA-LION-v4-32B-IT",
+    "arcee-ai/Arcee-Maestro-7B-Preview",
+    "deepcogito/cogito-v1-preview-llama-3B",
+    "deepcogito/cogito-v1-preview-llama-8B",
+    "microsoft/FrogBoss-32B-2510",
+    "nvidia/Llama3-ChatQA-1.5-8B",
+    "nvidia/OpenMath2-Llama3.1-8B",
+    "sarvamai/sarvam-m",
+    "swiss-ai/Apertus-70B-Instruct-2509",
+    "tokyotech-llm/Qwen3-Swallow-8B-RL-v0.2",
+}
+
+
 def _uses_chat_card(native: str) -> bool:
-    return any(pattern.fullmatch(native) for pattern in _CARD_CHAT_FAMILIES)
+    return native in _REVIEWED_CHAT_CARDS or any(pattern.fullmatch(native) for pattern in _CARD_CHAT_FAMILIES)
 
 
 # Shared serving is 256K; the API currently reports the base model's 1M.
@@ -192,6 +220,8 @@ def _priced_chat_family(native_id: str, row: dict[str, Any]) -> bool:
     if _uses_chat_card(native_id):
         # The paginated inventory can omit tasks; reject explicit non-chat listings.
         tasks = row.get("tasks")
+        if tasks == [] and native_id in _EMPTY_TASK_CHAT_CARDS:
+            tasks = None
         if tasks is not None and (not isinstance(tasks, list) or "conversational" not in tasks):
             return False
     elif not any(pattern.fullmatch(native_id) for pattern in _CHAT_FAMILIES):
@@ -242,9 +272,8 @@ def _committed_native_models() -> list[str]:
     return native_ids
 
 
-def _listed_candidates(api_key: str) -> dict[str, dict[str, Any]]:
-    candidates: dict[str, dict[str, Any]] = {}
-    seen: set[str] = set()
+def active_plan_pages(api_key: str) -> Iterator[tuple[int, list[dict[str, Any]]]]:
+    """Walk the authenticated active inventory without enabling automatic routing."""
     expected_shape: tuple[int, int] | None = None
     for page in range(1, _MAX_DISCOVERY_PAGES + 1):
         query = urlencode({
@@ -273,8 +302,19 @@ def _listed_candidates(api_key: str) -> dict[str, dict[str, Any]]:
                 or not 0 < len(listing["data"]) <= size):
             raise RuntimeError("featherless: inconsistent or oversized catalog pagination")
         expected_shape = (pages, size)
+        yield total, listing["data"]
+        # Some intermediate pages are shorter than per_page.
+        if page == pages:
+            return
+    raise RuntimeError("featherless: incomplete paginated model catalog")
+
+
+def _listed_candidates(api_key: str) -> dict[str, dict[str, Any]]:
+    candidates: dict[str, dict[str, Any]] = {}
+    seen: set[str] = set()
+    for _, rows in active_plan_pages(api_key):
         before = len(seen)
-        for row in listing["data"]:
+        for row in rows:
             native_id = row.get("id") if isinstance(row, dict) else None
             if not isinstance(native_id, str) or not native_id:
                 raise RuntimeError("featherless: missing paginated model id")
@@ -288,17 +328,13 @@ def _listed_candidates(api_key: str) -> dict[str, dict[str, Any]]:
                 candidates[native_id] = row
         if len(seen) == before:
             raise RuntimeError("featherless: catalog page made no progress")
-        # The account listing can return fewer rows than per_page even on
-        # intermediate pages. Only the provider's last page ends the walk.
-        if page == pages:
-            return candidates
-    raise RuntimeError("featherless: incomplete paginated model catalog")
+    return candidates
 
 
 def _load_rows(api_key: str) -> list[dict[str, Any]]:
     _PRESERVED_NATIVE_IDS.clear()
-    # Hourly pricing only needs qualified routes. The community directory is a
-    # dated, names-only snapshot. Walking the whole plan is an operator action.
+    # Hourly pricing only needs qualified routes. The weekly community
+    # directory runs separately and cannot promote routes into this catalog.
     rows_by_id = _listed_candidates(api_key) if os.getenv("TR_FEATHERLESS_DISCOVER") == "1" else {}
     for native_id in dict.fromkeys((*CURATED_NATIVE_MODELS, *_committed_native_models())):
         try:
@@ -397,7 +433,7 @@ def _published_prices(html: str) -> tuple[dict[str, ModelPrice], dict[str, Model
 
 
 def _normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    classes, models = _published_prices(fetch_html(PRICING_URL))
+    tables = None
     normalized: list[dict[str, Any]] = []
     for source in rows:
         row = dict(source)
@@ -430,19 +466,24 @@ def _normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         row["pricing"] = pricing
         current = openai_model_price(row)
         if current is None:
-            continue
-        if any(
-            pricing.get(key) is not None
+            raise RuntimeError(f"featherless: invalid API prices for {row.get('id')}")
+        cache_rates = {
+            dollars_per_token_to_micro_per_m(pricing[key])
             for key in ("input_cache_read", "input_cache_reads", "cache_read")
-        ):
+            if pricing.get(key) is not None
+        }
+        if cache_rates:
             cached = current.tiers[0].prompt_cached_micro_per_m
-            if cached is None or cached > current.prompt_micro_per_m:
+            if cached is None or cache_rates != {cached} or cached > current.prompt_micro_per_m:
                 raise RuntimeError(f"featherless: invalid API cache price for {row.get('id')}")
             continue
         native = str(row["id"])
         if native in _EXACT_PRICE_CARDS or _uses_chat_card(native):
             published = _card_price(native, fetch_html(f"https://featherless.ai/models/{native}"))
         else:
+            if tables is None:
+                tables = _published_prices(fetch_html(PRICING_URL))
+            classes, models = tables
             published = models.get(native, classes.get(str(row.get("model_class"))))
             if published is None or published.tiers[0].prompt_cached_micro_per_m is None:
                 continue
@@ -473,6 +514,7 @@ CATALOG = DirectOpenAIProvider(
         },
         expected_models=(
             "deepseek/deepseek-v4.1-flash",
+            "deepseek/deepseek-v4.1-flash-1214",
             "deepseek/deepseek-v4-flash-0731",
             "moonshotai/kimi-k3",
             "qwen/qwen3.8-flash-next",
@@ -496,6 +538,14 @@ CATALOG = DirectOpenAIProvider(
             "nvidia/nemotron-cascade-8b": 256,
             "nvidia/opencodereasoning-nemotron-1.1-32b": 256,
             "nvidia/openmath-nemotron-1.5b": 256,
+            "aisingapore/llama-sea-lion-v3.5-8b-r": 192,
+            "deepcogito/cogito-v1-preview-llama-3b": 192,
+            "deepcogito/cogito-v1-preview-llama-8b": 192,
+            "mistralai/magistral-small-2506": 192,
+            "mistralai/magistral-small-2507": 192,
+            "nvidia/openmath2-llama3.1-8b": 192,
+            "sarvamai/sarvam-m": 192,
+            "tokyotech-llm/qwen3-swallow-8b-rl-v0.2": 192,
         },
         canary_require_message=True,
         canary_require_usage=True,

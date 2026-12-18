@@ -69,6 +69,7 @@ def test_nvidia_nim_candidate_filter_keeps_new_chat_and_blocks_specialists() -> 
     assert nvidia_nim._looks_like_chat_model("nvidia/nemotron-content-safety") is False
     assert nvidia_nim._looks_like_chat_model("nvidia/riva-translate-4b") is False
     assert nvidia_nim._looks_like_chat_model("nvidia/nv-embed-v2") is False
+    assert nvidia_nim._looks_like_chat_model("nvidia/nemotron-3.5-decision-8b") is False
 
 
 def test_nvidia_nim_discovers_canaries_and_holds_non_chat_models(monkeypatch, tmp_path) -> None:

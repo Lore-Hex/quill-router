@@ -86,6 +86,51 @@ def test_morph_checkpoint_fallback_covers_published_live_chat_catalog() -> None:
     assert prices["qwen/qwen3.5-397b-a17b"]["prompt_cached_micro_per_m"] == 300_000
 
 
+def _morph_rate(native="morph-dsv41flash-1214", **overrides):
+    return {
+        "id": native, "is_ready": True, "hugging_face_id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "input_modalities": [{"type": "text", "pricing": [
+            {"type": "prompt", "unit": "token", "cost_usd": "0.0000001"},
+            {"type": "cached_prompt", "unit": "token", "cost_usd": "0.000000003"},
+            {"type": "cache_write", "unit": "token", "cost_usd": "0"},
+        ]}],
+        "output_modalities": [{"type": "text", "pricing": [
+            {"type": "completion", "unit": "token", "cost_usd": "0.0000004"},
+        ]}],
+        **overrides,
+    }
+
+
+def test_morph_api_is_primary_and_batch_never_overrides_it(monkeypatch):
+    rows = [_morph_rate(variant="batch", output_modalities=[]), _morph_rate()]
+    monkeypatch.setattr(morph, "fetch_json", lambda url: {"data": rows})
+    monkeypatch.setattr(morph, "fetch_provider", lambda **kwargs: pytest.fail("unexpected HTML fetch"))
+    active = {"morph-dsv41flash-1214"}
+    prices, fallback, held = morph._live_prices(active)
+    assert not fallback and not held
+    assert prices == {"deepseek/deepseek-v4.1-flash-1214": ModelPrice(100000, 400000, prompt_cached_micro_per_m=3000)}
+    rows.append(_morph_rate())
+    with pytest.raises(ValueError, match="duplicate"):
+        morph._live_prices(active)
+    rows.pop()
+    rows[-1]["input_modalities"][0]["pricing"][0]["unit"] = "million"
+    with pytest.raises(ValueError, match="token pricing"):
+        morph._live_prices(active)
+
+
+def test_morph_page_only_supplies_missing_ids(monkeypatch):
+    monkeypatch.setattr(morph, "fetch_json", lambda url: {"data": [_morph_rate(is_ready=False)]})
+    legacy = "morph/morph-v3-fast"
+    flash = "deepseek/deepseek-v4.1-flash-1214"
+    monkeypatch.setattr(morph, "fetch_provider", lambda **kw: ProviderPricingResult(
+        "morph", {legacy: ModelPrice(800000, 1200000), flash: ModelPrice(800000, 1200000)}, "parser",
+    ))
+    prices, fallback, held = morph._live_prices({"morph-v3-fast", "morph-dsv41flash-1214"})
+    assert fallback == {legacy}
+    assert prices[flash].prompt_micro_per_m == 100000
+    assert held == {flash}
+
+
 def test_morph_ergo_native_id_and_pricing() -> None:
     assert morph.UPSTREAM_ID_MAP["amazon/ergo"] == "morph-ergo"
     html = "<table><tr><td>morph-ergo</td><td>$1.00/1M</td><td>$0.03/1M</td><td>$3.00/1M</td></tr></table>"
@@ -100,6 +145,7 @@ def test_morph_ergo_native_id_and_pricing() -> None:
 @pytest.mark.parametrize("listed", [True, False])
 def test_morph_ergo_discovery_requires_live_listing(monkeypatch: pytest.MonkeyPatch, listed: bool) -> None:
     monkeypatch.setenv("MORPH_API_KEY", "test-only")
+    monkeypatch.setattr(morph, "fetch_json", lambda url: {"data": [_morph_rate("other")]})
     monkeypatch.setattr(morph, "_DISCOVERED_MANIFEST_ROWS", {})
     prices = {
         model_id: ModelPrice(**fields)
@@ -129,10 +175,11 @@ def test_morph_ergo_discovery_requires_live_listing(monkeypatch: pytest.MonkeyPa
 
 @pytest.mark.parametrize(("listed", "passes"), [(False, False), (True, False), (True, True)])
 def test_morph_qwen4_needs_listing_price_and_inference(monkeypatch, tmp_path, listed, passes) -> None:
+    monkeypatch.setattr(morph, "fetch_json", lambda url: {"data": [_morph_rate("other")]})
     model = "qwen/qwen4-35b-a3b"
     native = "morph-qwen4-35b-a3b"
     path = tmp_path / "morph.json"
-    path.write_text(json.dumps({"models": [{"id": model, "routable": False,
+    path.write_text(json.dumps({"models": [{"id": "morph/morph-v3-fast"}, {"id": model, "routable": False,
                                             "routable_reason": "provider-canary-failed"}]}))
     monkeypatch.setenv("MORPH_API_KEY", "test-only")
     monkeypatch.setattr(morph, "MANIFEST_PATH", path)
@@ -222,11 +269,16 @@ def test_wave2_manifests_publish_only_live_eligible_routes() -> None:
         for row in manifests["atlas-cloud"]["models"]
         if "image" in row["upstream_id"].casefold()
     ]
-    assert atlas_image_rows
+    native_images = [row for row in atlas_image_rows if row["id"] in atlas_cloud.ATLAS_IMAGES]
+    assert {row["id"]: row["upstream_id"] for row in native_images} == atlas_cloud.ATLAS_IMAGES
+    assert all(row["endpoints"] == ["images"] and row["model_type"] == "image"
+               and row["fixed_output_price_microdollars"] == {"1k": 85_714} for row in native_images)
+    legacy = [row for row in atlas_image_rows if row["id"] not in atlas_cloud.ATLAS_IMAGES]
+    assert legacy
     assert all(
         row.get("routable") is False
         and row.get("routable_reason") == "delisted-upstream"
-        for row in atlas_image_rows
+        for row in legacy
     )
     assert all(row["upstream_id"] for raw in manifests.values() for row in raw["models"])
     built = catalog_vehicles.registry_endpoints()

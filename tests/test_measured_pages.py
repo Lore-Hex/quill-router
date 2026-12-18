@@ -148,7 +148,8 @@ def test_performance_comparison_sort_summary_and_metadata(monkeypatch: pytest.Mo
     positions = [table.index(f'/providers/{slug}"') for slug in ("lyceum", "inceptron", "wafer", "pearl", "engy")]
     assert positions == sorted(positions)
     assert '315 tok/s <span class="lb-sample-count">n=4</span>' in table
-    assert '<th>Effective throughput</th><th>Time to complete response ' in table
+    assert '<th data-lb-key="throughput">Effective throughput</th>' in table
+    assert '<th data-lb-key="duration">Time to complete response ' in table
     assert 'last token' not in table.split('</thead>')[0].lower()
     assert (
         'Time to complete response measures one answer from request start until the response finishes, '
@@ -158,7 +159,7 @@ def test_performance_comparison_sort_summary_and_metadata(monkeypatch: pytest.Mo
     assert '1.23 s <span class="lb-sample-count">p95 4.00 s · ~247 tok</span>' in table
     assert '1.60 s <span class="lb-sample-count">p95 2.50 s · ~504 tok</span>' in table
     assert '9999' not in table
-    pearl_row = next(row for row in table.split('<tr>') if '/providers/pearl"' in row)
+    pearl_row = next(row for row in table.split('<tr ') if '/providers/pearl"' in row)
     assert pearl_row.count('<td>—</td>') >= 4
     assert '1 ms' not in pearl_row
     assert '2 ms' not in pearl_row
@@ -376,6 +377,148 @@ def _timed_row(provider: str, speed: float, **kwargs: object) -> dict[str, objec
         "p95_completion_ms": 3000, "p50_completion_output_tokens": speed * 2,
         "sample_count": 0, "uptime": 1, **kwargs,
     }
+
+
+def test_speed_percentiles_use_distinct_timed_peers_for_exact_id(monkeypatch) -> None:
+    from trusted_router import dashboard
+
+    monkeypatch.setitem(
+        dashboard.PROVIDERS, "private",
+        replace(dashboard.PROVIDERS["lyceum"], slug="private", internal_only=True),
+    )
+    rows = [
+        _timed_row("gemini", 60, throughput_sample_count=3),
+        _timed_row("google-ai-studio", 999),
+        _timed_row("lyceum", 100),
+        _timed_row("wafer", 100),
+        _timed_row("pearl", 150),
+        _timed_row("inceptron", 180),
+        _timed_row("untimed", 200, p50_completion_ms=None),
+        _timed_row("one", 200, throughput_sample_count=1),
+        _timed_row("zero", 0),
+        _timed_row("private", 400),
+        _timed_row("pearl", 300, model=_PERF_MODEL + "-fast"),
+    ]
+    expected = {
+        (_PERF_MODEL, "gemini"): (0, 5),
+        (_PERF_MODEL, "lyceum"): (38, 5),
+        (_PERF_MODEL, "wafer"): (38, 5),
+        (_PERF_MODEL, "pearl"): (75, 5),
+        (_PERF_MODEL, "inceptron"): (100, 5),
+    }
+    assert dashboard._speed_percentiles(rows) == expected
+    assert dashboard._speed_percentiles(reversed(rows)) == expected
+    assert dashboard._speed_percentiles(rows, "pearl") == {(_PERF_MODEL, "pearl"): (75, 5)}
+
+
+def test_provider_percentile_uses_daily_peers_and_leaderboard_uses_selected_window(monkeypatch) -> None:
+    from trusted_router import dashboard, measured
+
+    daily = {
+        "providers": [_timed_row("lyceum", 120, sample_count=5, uptime=0.8)],
+        "models": [_timed_row("lyceum", 120), _timed_row("wafer", 110)],
+    }
+    weekly = {
+        "providers": [],
+        "models": [
+            _timed_row("lyceum", 100, sample_count=5, uptime=0.8, completion_rate=0.6),
+            _timed_row("wafer", 110),
+        ],
+        "window": "7d",
+    }
+    read = Mock(return_value=daily)
+    monkeypatch.setattr(measured, "measured_snapshot", read)
+    monkeypatch.setattr(dashboard, "performance_snapshot", lambda **kw: (weekly, "7d"))
+    for render in (dashboard.public_provider_detail_html, dashboard.public_provider_performance_html):
+        read.reset_mock()
+        html = render(_settings(), "lyceum")
+        assert html
+        read.assert_called_once_with(test_mode=True)
+        table = BeautifulSoup(html, "html.parser").select_one("[data-lb-comparison]")
+        assert table and table.select_one('tr[data-percentile="100"]')
+        assert "P100 2 providers" in table.get_text(" ", strip=True)
+    page = BeautifulSoup(dashboard.public_leaderboard_html(_settings(), weekly), "html.parser")
+    row = page.select_one('#lb-models tr[data-provider="lyceum"]')
+    assert row and row["data-percentile"] == "0"
+    assert row.select_one('[data-label="Uptime"]').get_text(strip=True) == "80.00%"
+    assert "60.00%" in row.select_one("details").get_text()
+    assert all("percentile" not in r for r in daily["models"] + weekly["models"])
+
+
+@pytest.mark.parametrize("base", ["deepseek/deepseek-v4.1-flash-1214", "moonshotai/kimi-k3.1-pro"])
+def test_linkable_speed_comparisons(monkeypatch, base: str) -> None:
+    from trusted_router import dashboard
+
+    ultra = base + "-ultra"
+    fast = base + "-ultrafast"
+    rows = [
+        _timed_row("lithosai", 123, model=base),
+        _timed_row("fireworks", 180, model=base),
+        _timed_row("lithosai", 450, model=ultra),
+        _timed_row("fireworks", 990, model=fast, throughput_sample_count=1),
+        _timed_row("fireworks", 2000, model=base + "-unknown"),
+        _timed_row("baseten", 8000, model="deepseek/deepseek-v4.1-flash-1017-fast"),
+    ]
+    snapshot = Mock(return_value=({"models": rows}, "7d"))
+    monkeypatch.setattr(dashboard, "performance_snapshot", snapshot)
+    monkeypatch.setattr(dashboard, "_public_models_for_seo", lambda: [dashboard.MODELS[m] for m in (base, ultra, fast)])
+    settings = _settings()
+    path = f"/models/{base}/performance"
+    url = "https://trustedrouter.com" + path
+    body = dashboard.public_model_section_html(settings, base, "performance")
+    snapshot.assert_called_once_with(test_mode=True)
+    assert body
+    page = BeautifulSoup(body, "html.parser")
+    assert page.select_one('link[rel="canonical"]')["href"] == url
+    assert page.select_one('meta[property="og:url"]')["content"] == url
+    button = page.select_one("button[data-copy-target]")
+    assert page.find(id=button["data-copy-target"]).get_text(strip=True) == url
+    assert "noindex" not in body
+    assert "LithosAI (Ultra) at 450 tok/s" in body
+    assert "7 throughput samples and 0 availability samples" in body
+    assert "990 tok/s" in page.select_one("#provider-speeds").get_text()
+    assert "Single observation, unranked" in body
+    assert "990 tok/s" not in page.select_one(".performance-charts").get_text()
+    assert "2000 tok/s" not in body and "8000 tok/s" not in body
+    assert len(page.select("#provider-speeds tbody tr")) == 4
+    assert page.select_one(f'#provider-speeds a[href="/models/{fast}"]').text == "Ultrafast"
+    assert all("tier" not in row for row in rows)
+
+    snapshot.reset_mock()
+    leaderboard = BeautifulSoup(dashboard.public_leaderboard_html(settings, {"models": rows}), "html.parser")
+    snapshot.assert_called_once_with(test_mode=True)
+    assert [a["href"] for a in leaderboard.select("#speed-comparisons a")] == [path]
+    assert leaderboard.select_one(f'#lb-models a[href="{path}"]:-soup-contains("ultrafast")')
+    sitemap = dashboard.sitemap_models_xml(settings)
+    assert f"<loc>{url}</loc>" in sitemap and f"/models/{fast}/performance</loc>" not in sitemap
+    detail = dashboard.public_model_detail_html(settings, fast)
+    assert detail and f'href="{path}"' in detail
+    # A standalone tier keeps its own evidence, never the parent or siblings.
+    tier = dashboard.public_model_section_html(settings, ultra, "performance")
+    assert tier and "noindex,follow" in tier and "123 tok/s" not in tier
+    rows.pop(1)
+    assert f"<loc>{url}</loc>" not in dashboard.sitemap_models_xml(settings)
+    assert "noindex,follow" in dashboard.public_model_section_html(settings, base, "performance")
+
+
+def test_speed_comparison_keeps_fine_tunes_separate(monkeypatch) -> None:
+    from trusted_router import dashboard
+
+    model = dashboard.DEEPSEEK_FLASH_1214
+    rows = [
+        _timed_row("pearl", 100, model=model),
+        _timed_row("baseten", 170, model=model),
+        _timed_row("baseten", 300, model=model + "-fast"),
+        _timed_row("maple", 900, model=dashboard.MAPLE_UNCENSORED_1214_MODEL_ID),
+    ]
+    monkeypatch.setattr(dashboard, "performance_snapshot", lambda **kw: ({"models": rows}, "7d"))
+    body = dashboard.public_model_section_html(_settings(), model, "performance")
+    assert body and "Baseten (Fast) at 300 tok/s" in body
+    assert "900 tok/s" in body.split("Related fine-tunes")[1]
+    assert "900 tok/s" not in body.split("Related fine-tunes")[0]
+    monkeypatch.setattr(dashboard, "_public_comparison_model", lambda model_id: False)
+    hidden = dashboard.public_model_section_html(_settings(), model, "performance")
+    assert hidden and "900 tok/s" not in hidden and "300 tok/s" not in hidden
 
 
 @pytest.mark.parametrize("median, expected", [

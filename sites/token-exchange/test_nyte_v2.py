@@ -5,6 +5,35 @@ from nyte_v2 import TICKER_SETS, index_panel, index_ticker, render_nyte
 
 
 class NyteV2Tests(unittest.TestCase):
+    def test_nyte_share_titles_use_the_short_name(self):
+        import tempfile
+        from pathlib import Path
+
+        from build import build
+        from nyte_v2 import PAGES
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            build(root)
+            for name, entry in PAGES.items():
+                if entry.get("builder") == "anchor":
+                    continue
+                with self.subTest(page=name):
+                    path = "new-york/index.html" if name == "home" else entry["route"].lstrip("/")
+                    page = (root / path).read_text()
+                    self.assertNotRegex(page, r'<title>[^<]*New York Token Exchange')
+                    self.assertNotRegex(page, r'property="og:title" content="[^"]*New York Token Exchange')
+                    if name != "maple":  # Maple shares its own attestation headline.
+                        self.assertRegex(page, r'property="og:title" content="[^"]*NY Token Exchange')
+
+    def test_confidential_marketing_copy(self):
+        for name in ("home", "api", "cowork", "not-found"):
+            with self.subTest(page=name):
+                page = render_nyte(name)
+                self.assertNotIn("sensitive work", page.lower())
+                self.assertIn("Frontier AI for confidential work", page)
+                self.assertIn("A desktop agent for confidential work", page)
+
     def test_retired_geography_page_is_not_built(self):
         import tempfile
         from pathlib import Path
@@ -385,6 +414,7 @@ class NavigationRegistryTests(unittest.TestCase):
 
         for market in nyte_markets():
             page = render_nyte(market=market)
+            self.assertIn(f'<meta property="og:title" content="{market["name"]}:', page)
             self.assertIn(f'<link rel="canonical" href="https://{market.get("canonical_domain", market["domain"])}/">', page)
             self.assertIn(f'<span class="brand-place">{market.get("logo_place", market["region"])}</span>', page)
             self.assertIn(f'<span>{market["name"]}</span></div><p class="footer-credit">', page)

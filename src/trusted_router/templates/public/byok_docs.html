@@ -4,6 +4,7 @@
 <section class="content-section">
   <h2>Bring your own upstream provider key</h2>
   <p>BYOK lets TrustedRouter use a provider credential from your workspace for inference. Your upstream provider account supplies the key; your TrustedRouter key authenticates requests to TrustedRouter. Uploaded secrets are encrypted, and responses return key metadata and hints rather than the secret.</p>
+  <p>Upload the credential itself over HTTPS. Environment aliases and external secret references are not supported. If you registered only a reference in the past, replace it with a credential upload before using that route.</p>
   <p><strong>Management base URL: <code>https://trustedrouter.com/v1</code>.</strong> BYOK registration and workspace/key management belong to the control plane. <code>https://api.trustedrouter.com/v1</code> serves inference; management calls there return 404 because the services are separated. The compatibility endpoints <code>/v1/byok</code> and <code>/v1/byok/{id}</code> are unsupported stubs; use <code>/v1/byok/providers</code> below.</p>
   <p>Authenticate management calls with <code>Authorization: Bearer $TRUSTEDROUTER_MANAGEMENT_KEY</code>, using a management key for the workspace (or a signed-in management session). An inference key or delegated scope does not grant management access. Wallet-only accounts cannot register provider credentials; use an account eligible for BYOK registration.</p>
 </section>

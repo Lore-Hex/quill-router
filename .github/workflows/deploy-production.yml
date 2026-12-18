@@ -32,6 +32,11 @@ permissions:
   contents: read
   actions: read
 
+# Keep gcloud HTTP tracing off so legacy Cloud Run documents with plain-env
+# addresses are never written to public workflow logs.
+env:
+  CLOUDSDK_CORE_LOG_HTTP: "false"
+
 jobs:
   gate-on-ci:
     if: github.repository == 'Lore-Hex/quill-router'
@@ -191,6 +196,11 @@ jobs:
           TR_AUCTION_ALLOWED_WORKSPACES: ${{ secrets.TR_AUCTION_ALLOWED_WORKSPACES || '' }}
           TR_AUCTION_SELLING_PROVIDERS: ${{ secrets.TR_AUCTION_SELLING_PROVIDERS || '' }}
         run: bash scripts/deploy/pool_preflight.sh
+      - name: Rollout preflight
+        # Check the three deploy-address secrets have ENABLED latest versions
+        # and the primary revision read succeeds (the service must already exist)
+        # before taking the mutex, so a refusal never strands the lease.
+        run: bash scripts/deploy/rollout_preflight.sh
       - name: Acquire production deployment mutex
         id: acquire_mutex
         env:
@@ -611,9 +621,14 @@ jobs:
               echo "  pre-deploy ${region}: held"
               continue
             fi
+            read_status=0
             service_json=$(gcloud run services describe "${SERVICE}" \
               --region="$region" --project="${PROJECT_ID}" \
-              --format=json)
+              --format=json 2>/dev/null) || read_status=$?
+            if [ "${read_status}" -ne 0 ]; then
+              echo "::error::${region}: cannot read service ${SERVICE} (exit ${read_status})"
+              exit 1
+            fi
             if ! rev=$(python3 scripts/deploy/resolve_active_revision.py \
                 <<<"${service_json}"); then
               echo "::error::${region} has no unambiguous 100%-traffic rollback revision"
@@ -628,6 +643,8 @@ jobs:
         env:
           IMAGE_TAG: ${{ needs.select-release.outputs.sha }}
           TR_TRUST_STRIPE_ACCOUNT_ID: ${{ vars.TR_TRUST_STRIPE_ACCOUNT_ID || '' }}
+          TR_STRIPE_NO_LINK_PAYMENT_METHOD_CONFIGURATION: ${{ vars.TR_STRIPE_NO_LINK_PAYMENT_METHOD_CONFIGURATION || '' }}
+          TR_STRIPE_NO_LINK_TEST_PERCENT: ${{ vars.TR_STRIPE_NO_LINK_TEST_PERCENT || '' }}
           TR_POOL_DEPLOY: ${{ vars.TR_POOL_DEPLOY || '0' }}
           TR_AUCTION_ALLOWED_WORKSPACES: ${{ secrets.TR_AUCTION_ALLOWED_WORKSPACES || '' }}
           TR_AUCTION_SELLING_PROVIDERS: ${{ secrets.TR_AUCTION_SELLING_PROVIDERS || '' }}
@@ -648,11 +665,12 @@ jobs:
               return 1
             fi
 
-            local revision
-            if ! revision="$(gcloud run services describe "${SERVICE}" \
+            local revision read_status=0
+            revision="$(gcloud run services describe "${SERVICE}" \
                 --region="${region}" --project="${PROJECT_ID}" \
-                --format='value(status.latestCreatedRevisionName)')"; then
-              echo "${region} revision lookup failed after its no-traffic deploy"
+                --format='value(status.latestCreatedRevisionName)' 2>/dev/null)" || read_status=$?
+            if [ "${read_status}" -ne 0 ]; then
+              echo "${region} revision lookup failed after its no-traffic deploy (exit ${read_status})"
               return 1
             fi
             if [ -z "${revision}" ]; then
@@ -752,8 +770,13 @@ jobs:
             echo "action=held" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          read_status=0
           service_json="$(gcloud run services describe "${SERVICE}" \
-            --region=us-central1 --project="${PROJECT_ID}" --format=json)"
+            --region=us-central1 --project="${PROJECT_ID}" --format=json 2>/dev/null)" || read_status=$?
+          if [ "${read_status}" -ne 0 ]; then
+            echo "::error::us-central1: cannot read service ${SERVICE} (exit ${read_status})"
+            exit 1
+          fi
           if ! current_revision="$(python3 scripts/deploy/resolve_active_revision.py \
               <<<"${service_json}")"; then
             split="$(python3 -c '
@@ -839,9 +862,20 @@ jobs:
             exit 1
           fi
           echo "us-central1 canary failed; rolling traffic back to ${RAMP_BASELINE_US}"
-          gcloud run services update-traffic "${SERVICE}" \
+          TR_LIB_HELPERS_ONLY=1
+          source scripts/deploy/_lib.sh
+          unset TR_LIB_HELPERS_ONLY
+          output=""
+          status=0
+          output="$(gcloud run services update-traffic "${SERVICE}" \
             --region=us-central1 --project="${PROJECT_ID}" \
-            --to-revisions="${RAMP_BASELINE_US}=100" --quiet
+            --to-revisions="${RAMP_BASELINE_US}=100" --quiet 2>&1)" || status=$?
+          if [ -n "${output}" ]; then
+            printf '%s\n' "${output}" | redact_addresses >&2 || true
+          fi
+          if [ "${status}" -ne 0 ]; then
+            exit "${status}"
+          fi
           echo "secondaries remain warm at zero traffic; safe."
           exit 1
 
@@ -862,9 +896,20 @@ jobs:
               exit 0
             fi
             echo "us-central1 emitted billing-path 5xx; rolling back to ${RAMP_BASELINE_US}"
-            gcloud run services update-traffic "${SERVICE}" \
+            TR_LIB_HELPERS_ONLY=1
+            source scripts/deploy/_lib.sh
+            unset TR_LIB_HELPERS_ONLY
+            output=""
+            status=0
+            output="$(gcloud run services update-traffic "${SERVICE}" \
               --region=us-central1 --project="${PROJECT_ID}" \
-              --to-revisions="${RAMP_BASELINE_US}=100" --quiet
+              --to-revisions="${RAMP_BASELINE_US}=100" --quiet 2>&1)" || status=$?
+            if [ -n "${output}" ]; then
+              printf '%s\n' "${output}" | redact_addresses >&2 || true
+            fi
+            if [ "${status}" -ne 0 ]; then
+              exit "${status}"
+            fi
             exit 1
           fi
 
@@ -971,15 +1016,27 @@ jobs:
         # a no-op.
         run: |
           source scripts/deploy/_deploy_hold.sh
+          TR_LIB_HELPERS_ONLY=1
+          source scripts/deploy/_lib.sh
+          unset TR_LIB_HELPERS_ONLY
           for region in us-central1 europe-west4 us-east4 southamerica-east1; do
             if deploy_region_is_held "$region"; then
               deploy_warn_region_held "$region"
               continue
             fi
-            gcloud run services update-traffic "trusted-router" \
+            output=""
+            status=0
+            output="$(gcloud run services update-traffic "trusted-router" \
               --region "$region" --project "$PROJECT_ID" \
-              --remove-tags staged-probe --quiet \
-              && echo "swept $region" || echo "sweep $region: nothing to remove or call failed (non-fatal)"
+              --remove-tags staged-probe --quiet 2>&1)" || status=$?
+            if [ -n "${output}" ]; then
+              printf '%s\n' "${output}" | redact_addresses >&2 || true
+            fi
+            if [ "${status}" -eq 0 ]; then
+              echo "swept $region"
+            else
+              echo "sweep $region: nothing to remove or call failed (non-fatal)"
+            fi
           done
 
   rollout-secondaries:
@@ -1217,10 +1274,14 @@ jobs:
           # 404 outside the load balancer, so retain the staged regional
           # canaries above and require exact revision/config convergence here.
           verify_region() {
-            local region="$1"
+            local region="$1" read_status=0
             service_json=$(gcloud run services describe "${SERVICE}" \
               --project="${PROJECT_ID}" --region="${region}" \
-              --format=json)
+              --format=json 2>/dev/null) || read_status=$?
+            if [ "${read_status}" -ne 0 ]; then
+              echo "::error::${region}: cannot read service ${SERVICE} (exit ${read_status})"
+              exit 1
+            fi
             service_ingress=$(cloud_run_service_ingress \
               "${SERVICE}" "${region}" "${PROJECT_ID}")
             if [ "${service_ingress}" = "all" ]; then
@@ -1253,9 +1314,14 @@ jobs:
               exit 1
             fi
 
+            read_status=0
             revision_json=$(gcloud run revisions describe "${active_revision}" \
               --project="${PROJECT_ID}" --region="${region}" \
-              --format=json)
+              --format=json 2>/dev/null) || read_status=$?
+            if [ "${read_status}" -ne 0 ]; then
+              echo "::error::${region}: cannot read revision ${active_revision} (exit ${read_status})"
+              exit 1
+            fi
             active_release=$(jq -r '
               [.spec.containers[0].env[]? | select(.name == "TR_RELEASE") | .value][0] // ""
             ' <<<"${revision_json}")
@@ -1359,11 +1425,23 @@ jobs:
         # Removal is idempotent, and a region whose ramp already cleaned up is
         # a no-op.
         run: |
+          TR_LIB_HELPERS_ONLY=1
+          source scripts/deploy/_lib.sh
+          unset TR_LIB_HELPERS_ONLY
           for region in us-central1 europe-west4 us-east4 southamerica-east1; do
-            gcloud run services update-traffic "trusted-router" \
+            output=""
+            status=0
+            output="$(gcloud run services update-traffic "trusted-router" \
               --region "$region" --project "$PROJECT_ID" \
-              --remove-tags staged-probe --quiet \
-              && echo "swept $region" || echo "sweep $region: nothing to remove or call failed (non-fatal)"
+              --remove-tags staged-probe --quiet 2>&1)" || status=$?
+            if [ -n "${output}" ]; then
+              printf '%s\n' "${output}" | redact_addresses >&2 || true
+            fi
+            if [ "${status}" -eq 0 ]; then
+              echo "swept $region"
+            else
+              echo "sweep $region: nothing to remove or call failed (non-fatal)"
+            fi
           done
 
       - name: Report full convergence timing
@@ -1715,3 +1793,6 @@ jobs:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
       - run: uv run --no-sync python -m scripts.sync_provider_ops_access --apply
+        env:
+          # A secret, so the runner masks it in this public repository's logs.
+          TR_PROVIDER_OPS_EMAIL: ${{ secrets.TR_PROVIDER_OPS_EMAIL }}

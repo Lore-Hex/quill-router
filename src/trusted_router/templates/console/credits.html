@@ -59,8 +59,11 @@
       {% if identity_verification_checkout %}<input type="hidden" name="purpose" value="identity_verification">{% endif %}
       {% if paypal_pending %}
       <p class="credits-status" role="status">{{ icons.svg('alert', 18, 1.8) }}<span>PayPal is reviewing your payment. No credits have been added yet.</span></p>
-      {% elif checkout_error_message %}
+      {% elif checkout_error_message and not paypal_phone_error %}
       <p class="credits-status" role="status">{{ icons.svg('alert', 18, 1.8) }}<span>{{ checkout_error_message }}</span></p>
+      {% endif %}
+      {% if topup_failure_notice %}
+      <p class="credits-status" role="status" data-topup-failure-notice>{{ icons.svg('alert', 18, 1.8) }}<span>{{ topup_failure_notice.occurred_at_display }} · {{ topup_failure_notice.message }}</span></p>
       {% endif %}
       {% if verification_topup_line %}
       <p class="credits-status" role="status">{{ icons.svg('shield', 18, 1.8) }}<span class="credits-num">Verification needs {{ verification_topup_remaining_display }} more in top-ups.</span></p>
@@ -130,6 +133,9 @@
           console.js rewrites it when the method changes. -#}
       <p class="credits-timing{% if default_timing.slow %} is-slow{% endif %}" id="credits-timing" aria-live="polite" data-credit-timing-line>{{ icons.svg('clock', 16, 1.8) }}<span data-credit-timing-text>{{ default_timing.line }}</span></p>
 
+      {% if paypal_phone_prompt %}
+      <p class="credits-status" role="status" data-paypal-phone{% if not paypal_phone_error %} hidden{% endif %}>{{ icons.svg('shield', 18, 1.8) }}<span>To use PayPal, <a href="/console/settings#phone">verify your phone number</a> first. Then return here to add credits.</span></p>
+      {% endif %}
       <p class="credits-status" role="status" data-paypal-minimum-message hidden>{{ icons.svg('alert', 18, 1.8) }}<span data-paypal-minimum-text></span></p>
 
       <dl class="credits-summary">

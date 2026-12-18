@@ -2,9 +2,9 @@
   "_about": "Provider-native Chutes TEE model catalog. Refreshed hourly from the authenticated Chutes OpenAI-compatible models API.",
   "provider": "chutes",
   "source": "https://llm.chutes.ai/v1/models",
-  "generated_at": "2026-12-08T20:44:02Z",
+  "generated_at": "2026-12-18T03:16:36Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 30,
+  "model_count": 32,
   "models": [
     {
       "display_name": "deepseek-ai/DeepSeek-V3.2",
@@ -35,7 +35,8 @@
       ],
       "input_token_price_per_m": 1000000,
       "output_token_price_per_m": 1000000,
-      "cached_input_token_price_per_m": 100000
+      "cached_input_token_price_per_m": 100000,
+      "missing_since": "2026-12-15"
     },
     {
       "display_name": "google/gemma-4-31B-turbo",
@@ -65,7 +66,7 @@
       ],
       "input_token_price_per_m": 120000,
       "output_token_price_per_m": 370000,
-      "cached_input_token_price_per_m": 12000
+      "cached_input_token_price_per_m": 70800
     },
     {
       "display_name": "MiniMaxAI/MiniMax-M2.5",
@@ -191,7 +192,8 @@
       ],
       "input_token_price_per_m": 540000,
       "output_token_price_per_m": 2280000,
-      "cached_input_token_price_per_m": 54000
+      "cached_input_token_price_per_m": 54000,
+      "missing_since": "2026-12-15"
     },
     {
       "display_name": "Qwen/Qwen3-235B-A22B-Thinking-2507",
@@ -291,7 +293,8 @@
       ],
       "input_token_price_per_m": 450000,
       "output_token_price_per_m": 3000000,
-      "cached_input_token_price_per_m": 45000
+      "cached_input_token_price_per_m": 45000,
+      "missing_since": "2026-12-15"
     },
     {
       "display_name": "Qwen/Qwen3.6-27B",
@@ -321,7 +324,7 @@
       ],
       "input_token_price_per_m": 249000,
       "output_token_price_per_m": 2430000,
-      "cached_input_token_price_per_m": 24900
+      "cached_input_token_price_per_m": 94620
     },
     {
       "display_name": "zai-org/GLM-5",
@@ -380,9 +383,9 @@
         "tools",
         "reasoning"
       ],
-      "input_token_price_per_m": 850000,
-      "output_token_price_per_m": 2750000,
-      "cached_input_token_price_per_m": 85000
+      "input_token_price_per_m": 940000,
+      "output_token_price_per_m": 2950000,
+      "cached_input_token_price_per_m": 170140
     },
     {
       "display_name": "zai-org/GLM-5.2",
@@ -442,7 +445,8 @@
       ],
       "input_token_price_per_m": 440000,
       "output_token_price_per_m": 1320000,
-      "cached_input_token_price_per_m": 44000
+      "cached_input_token_price_per_m": 44000,
+      "missing_since": "2026-12-15"
     },
     {
       "display_name": "moonshotai/Kimi-K3",
@@ -526,9 +530,9 @@
         "structured_outputs",
         "reasoning"
       ],
-      "input_token_price_per_m": 34000,
+      "input_token_price_per_m": 60000,
       "output_token_price_per_m": 1250000,
-      "cached_input_token_price_per_m": 3400
+      "cached_input_token_price_per_m": 16320
     },
     {
       "display_name": "Qwen/Qwen3.5-27B",
@@ -560,7 +564,7 @@
       ],
       "input_token_price_per_m": 180000,
       "output_token_price_per_m": 1500000,
-      "cached_input_token_price_per_m": 18000
+      "cached_input_token_price_per_m": 45000
     },
     {
       "display_name": "dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED",
@@ -588,9 +592,9 @@
         "tools",
         "reasoning"
       ],
-      "input_token_price_per_m": 250000,
-      "output_token_price_per_m": 1070000,
-      "cached_input_token_price_per_m": 25000
+      "input_token_price_per_m": 350000,
+      "output_token_price_per_m": 1400000,
+      "cached_input_token_price_per_m": 49000
     },
     {
       "display_name": "orcarouter/Qwen3.8-27B-Uncensored",
@@ -618,9 +622,9 @@
         "structured_outputs",
         "reasoning"
       ],
-      "input_token_price_per_m": 39000,
-      "output_token_price_per_m": 1250000,
-      "cached_input_token_price_per_m": 3900
+      "input_token_price_per_m": 60000,
+      "output_token_price_per_m": 1500000,
+      "cached_input_token_price_per_m": 30000
     },
     {
       "display_name": "coder3101/gemma-4-31B-it-heretic",
@@ -648,9 +652,9 @@
         "structured_outputs",
         "reasoning"
       ],
-      "input_token_price_per_m": 120000,
-      "output_token_price_per_m": 370000,
-      "cached_input_token_price_per_m": 12000
+      "input_token_price_per_m": 400000,
+      "output_token_price_per_m": 1200000,
+      "cached_input_token_price_per_m": 200000
     },
     {
       "display_name": "dealignai/GLM-5.3-Flash-UNCENSORED",
@@ -677,9 +681,12 @@
         "tools",
         "reasoning"
       ],
-      "input_token_price_per_m": 120000,
-      "output_token_price_per_m": 450000,
-      "cached_input_token_price_per_m": 12000
+      "input_token_price_per_m": 165000,
+      "output_token_price_per_m": 550000,
+      "cached_input_token_price_per_m": 76065,
+      "routable": true,
+      "unserved_hold_count": 1,
+      "unserved_lifted_at": "2026-12-17T10:57:19Z"
     },
     {
       "display_name": "OpenUncensored/Inkling-2-Mini-Uncensored",
@@ -866,9 +873,9 @@
         "structured_outputs",
         "reasoning"
       ],
-      "input_token_price_per_m": 43300,
-      "output_token_price_per_m": 159000,
-      "cached_input_token_price_per_m": 4330
+      "input_token_price_per_m": 32000,
+      "output_token_price_per_m": 117000,
+      "cached_input_token_price_per_m": 8640
     },
     {
       "display_name": "Qwen/Qwen4-35B-A3B",
@@ -896,9 +903,9 @@
         "structured_outputs",
         "reasoning"
       ],
-      "input_token_price_per_m": 39000,
-      "output_token_price_per_m": 290000,
-      "cached_input_token_price_per_m": 2925
+      "input_token_price_per_m": 29000,
+      "output_token_price_per_m": 175000,
+      "cached_input_token_price_per_m": 1450
     },
     {
       "display_name": "thinkingmachines/Inkling-2-Mini",
@@ -928,7 +935,67 @@
       ],
       "input_token_price_per_m": 24100,
       "output_token_price_per_m": 96500,
-      "cached_input_token_price_per_m": 2410
+      "cached_input_token_price_per_m": 11399
+    },
+    {
+      "display_name": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "title": "deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash-1214",
+      "upstream_id": "deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE",
+      "confidential_compute": true,
+      "context_length": 1048576,
+      "max_output_tokens": 393216,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 350000,
+      "output_token_price_per_m": 1400000,
+      "cached_input_token_price_per_m": 49000
+    },
+    {
+      "display_name": "dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED",
+      "title": "dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "dealignai/deepseek-v4.1-flash-1214-uncensored",
+      "upstream_id": "dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-TEE",
+      "confidential_compute": true,
+      "context_length": 1048576,
+      "input_token_price_per_m": 320000,
+      "output_token_price_per_m": 1280000,
+      "cached_input_token_price_per_m": 44800,
+      "max_output_tokens": 393216,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools",
+        "reasoning"
+      ]
     }
   ]
 }

@@ -77,3 +77,11 @@ the providers' own public browser keys and analytics tokens embedded in their \
 page source, not ours."""
 targetRules = ["gcp-api-key", "jwt"]
 paths = ['''^tests/fixtures/pricing/[^/]+\.html$''']
+
+[[allowlists]]
+description = """Recorded async-v1 corpus answers: synthetic placeholder \
+key_hash written by tests/terminal_corpus/async_v1_answers.py --write."""
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^tests/terminal_corpus/async_v1_answers\.jsonl$''']
+regexes = ['''^key-corpus-v1$''']

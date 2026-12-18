@@ -209,7 +209,7 @@ event in the primary logs with the isolated bucket. HTTP success and a worker
 heartbeat alone do not prove source delivery.
 
 The optional operator tool `scripts.axiom_growth.alerts` configures a debounced
-email monitor. It has not been enabled: notification delivery requires separate
+email monitor for the recipients in `AXIOM_ALERT_EMAILS`. It has not been enabled: notification delivery requires separate
 approval. Freshness warnings on all four dashboards are active.
 
 ## Dense-source recovery

@@ -659,11 +659,13 @@ def test_the_reaper_books_a_streams_snapshot_in_the_selected_endpoints_conventio
     assert generation["cached_input_tokens"] == 100_000
     assert generation["total_cost_microdollars"] == charge
     # snapshot_generation, the reap's generation as the drain rebuilds it, agrees.
+    from trusted_router.services.fastpath_frontdoor import ReapSnapshot
+
     with db.snapshot() as reader:
         reread = read_gateway_authorization(reader, _ParamTypes, authorization.id)
     assert reread is not None
-    rebuilt = snapshot_generation(reread, actual_micro=charge)
-    assert rebuilt is not None and rebuilt.tokens_prompt == prompt_total
+    rebuilt = snapshot_generation(reread, snapshot=ReapSnapshot(counts=STREAM_USAGE, endpoint=route.id, charge=charge))
+    assert rebuilt.tokens_prompt == prompt_total
 
 
 @pytest.mark.parametrize(("model_id", "provider", "upstream_id", "exclusive"), STREAMS)

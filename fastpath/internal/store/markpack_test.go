@@ -224,10 +224,12 @@ func settled(t *testing.T, ref LeaseRef) (closed, retiring bool) {
 // TestEachMarkFirstLocksWhatItDecidesOn: the first read of every
 // transaction MarkPackDone runs, the one Spanner ages it from, is the
 // exclusive lock it decides under, so two markers that want one lock queue
-// in the order they asked. An open lease's marker locks its pack's row and
-// then reads the state a close writes; a closed lease's locks the lease's
-// pending packs, then marks, then retires the lease after its last. Which
-// is a strong read, outside any transaction.
+// in the order they asked. MarkPackDone first chooses the open or closed
+// path with a strong single-use read of the lease's state outside any
+// transaction. An open lease's marker then locks its pack's row and reads
+// the state a close writes; a closed lease's locks the lease's pending
+// packs, then marks, then after its last checks for open rows inside the
+// same transaction and retires the lease.
 func TestEachMarkFirstLocksWhatItDecidesOn(t *testing.T) {
 	c := &markCalls{}
 	s := recordingStore(t, c)
@@ -237,7 +239,8 @@ func TestEachMarkFirstLocksWhatItDecidesOn(t *testing.T) {
 	state := "single-use read tr_lease state"
 	open := []string{state, "begin " + sql(markPackDone), "read tr_lease state", "commit"}
 	closed := []string{state, "begin " + sql(lockPendingPacks), sql(markPackDone), "commit"}
-	last := []string{state, "begin " + sql(lockPendingPacks), sql(markPackDone), sql(retireLease), "commit"}
+	last := []string{state, "begin " + sql(lockPendingPacks), sql(markPackDone),
+		"read tr_gateway_authorization authorization_id", sql(retireLease), "commit"}
 	again := []string{state, "begin " + sql(lockPendingPacks), "commit"}
 	mark := func(v int64, want bool, calls []string) {
 		t.Helper()
@@ -283,7 +286,7 @@ func TestALeaseClosedAfterTheMarkReadItIsDecidedClosed(t *testing.T) {
 		want := []string{"single-use read tr_lease state", "begin " + sql(markPackDone), "read tr_lease state", "rollback",
 			"begin " + sql(lockPendingPacks), sql(markPackDone)}
 		if packs == 2 {
-			want = append(want, sql(retireLease))
+			want = append(want, "read tr_gateway_authorization authorization_id", sql(retireLease))
 		}
 		want = append(want, "commit")
 		if got := c.take(); fmt.Sprint(got) != fmt.Sprint(want) {

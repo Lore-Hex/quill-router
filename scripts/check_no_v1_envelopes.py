@@ -12,7 +12,7 @@ access — it classifies envelopes by their stored `algorithm` field.
 
   uv run python scripts/check_no_v1_envelopes.py --backend spanner --cloud gcp
   uv run python scripts/check_no_v1_envelopes.py --backend postgres --cloud aws \
-      --record --operator you@lorehex.co
+      --record --operator release-operator
   uv run python scripts/check_no_v1_envelopes.py --status-only
 
 Exit codes. **Zero means the FLEET is clear, never that this cloud is** — the
@@ -64,7 +64,7 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Write a passing result into the attestation ledger",
     )
-    parser.add_argument("--operator", default="", help="Who ran this; required with --record")
+    parser.add_argument("--operator", default="", help="Who ran this, as a role such as operator, not an email address: the ledger is committed to a public repository; required with --record")
     parser.add_argument("--note", default="", help="Free-text context stored with the attestation")
     parser.add_argument("--ledger", type=Path, help="Ledger path (defaults to the committed one)")
     parser.add_argument(

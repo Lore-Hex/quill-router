@@ -1,7 +1,7 @@
 """The catalog hero: one page-specific reason to sign up on model, comparison
 and provider pages, opening the shared dialog in sign-up mode.
 
-The "1 million free tokens" line rests on the starter credit, which only pays
+The "Free starter credit" line rests on the starter credit, which only pays
 for Credits routes, so a page whose model has none says "Bring your own key"
 and makes no credit claim.
 """
@@ -60,7 +60,7 @@ def _model_hero(html: str) -> str:
     return match.group(0)
 
 
-NO_CARD = "Up&nbsp;to 1&nbsp;million free&nbsp;tokens. No&nbsp;card&nbsp;required."
+NO_CARD = "Free starter credit. No&nbsp;card&nbsp;required."
 
 
 def test_funded_model_page_is_free_to_start(client: TestClient) -> None:
@@ -86,7 +86,7 @@ def test_byok_only_model_page_makes_no_credit_claim(client: TestClient) -> None:
     assert response.status_code == 200
     hero = _model_hero(response.text)
     assert "Bring your own provider key" in hero
-    assert "free&nbsp;tokens" not in response.text
+    assert dashboard.HERO_FREE_TO_START not in response.text
     assert "on us" not in hero
     assert CTA in hero
 
@@ -158,7 +158,7 @@ def test_comparison_page_label_follows_both_models(client: TestClient) -> None:
     both = client.get(f"/compare/models/{funded}/vs/{second}", follow_redirects=True)
     assert both.status_code == 200
     # The hero has no button; the closing band carries Start building and
-    # names the free tokens.
+    # names the starter credit.
     hero = _compare_hero(both.text)
     assert "data-catalog-cta" not in hero
     assert NO_CARD not in hero
@@ -226,7 +226,37 @@ def test_model_page_tags_every_row_tied_for_cheapest(
     monkeypatch.setattr(dashboard, "_model_detail_view", view_with_prices)
     rows = _provider_rows(client.get(f"/models/{model_id}").text)
     assert len(rows) >= 3
-    assert ["md-provider-cheapest" in row for row in rows[:3]] == [True, True, False]
+    assert len([row for row in rows if "md-provider-cheapest" in row]) == 2
+    for row in rows:
+        assert ("md-provider-cheapest" in row) == ('data-sort-price="300000"' in row)
+
+
+def test_model_page_defaults_to_strongest_endpoint_privacy_then_price(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = dashboard._model_detail_view
+
+    def tiered(model, **kwargs):  # type: ignore[no-untyped-def]
+        view = real(model, **kwargs)
+        base = view["endpoints"][0]
+        # Ascending prices, so the lowest privacy level can still be cheapest.
+        view["endpoints"] = [
+            {**base, "provider_slug": f"route-{index}", "privacy_tier": tier,
+             "prompt_microdollars_per_million_tokens": index * 100_000}
+            for index, tier in enumerate((0, 2, 1, 3, 4, 3, 2), start=1)
+        ]
+        return view
+
+    monkeypatch.setattr(dashboard, "_model_detail_view", tiered)
+    soup = BeautifulSoup(client.get("/models/deepseek/deepseek-v3.2").text, "html.parser")
+    assert [b["data-md-sort-key"] for b in soup.select('[data-md-sort] [aria-checked="true"]')] == ["privacy"]
+    rows = soup.select("tr.md-provider")
+    assert [r["id"] for r in rows] == [f"provider-route-{i}" for i in (5, 4, 6, 2, 7, 1, 3)]
+    assert [r["data-sort-privacy"] for r in rows] == ["4", "3", "3", "2", "2", "0", "0"]
+    assert [r.select_one("[data-privacy]")["data-privacy"] for r in rows] == [
+        "trusted", "confidential", "confidential", "zdr", "zdr", "open", "open",
+    ]
+    assert [r["id"] for r in rows if r.select_one(".md-cheapest-tag")] == ["provider-route-1"]
 
 
 def test_model_page_tags_no_row_when_every_row_costs_the_same(
@@ -254,8 +284,9 @@ def test_model_page_sort_control_offers_only_measured_orders(
     model_id = "deepseek/deepseek-v3.2"
     html = client.get(f"/models/{model_id}").text
     assert 'data-md-sort-key="price"' in html
-    assert 'data-md-sort-key="throughput"' not in html
-    assert 'data-md-sort-key="latency"' not in html
+    assert 'data-sort-ttft=' not in html
+    assert 'data-sort-ttlt=' not in html
+    assert 'data-sort-throughput=' not in html
 
     provider = dashboard._credits_endpoints(endpoints_for_model(model_id))[0].provider
     measured = [{
@@ -267,11 +298,24 @@ def test_model_page_sort_control_offers_only_measured_orders(
     }]
     monkeypatch.setattr(dashboard, "measured_for_model", lambda *_a, **_k: measured)
     html = client.get(f"/models/{model_id}").text
-    assert 'data-md-sort-key="throughput"' in html
-    assert 'data-md-sort-key="latency"' in html
+    assert 'data-md-sort-key="speed"' in html
     row = next(r for r in _provider_rows(html) if f'id="provider-{provider}"' in r)
-    assert 'data-sort-throughput="61.3"' in row
-    assert 'data-sort-latency="412"' in row
+    assert 'data-sort-throughput="61.26"' in row
+    assert 'data-sort-ttft="412"' in row
+    # Use the unrounded effective rate. Startup is already included.
+    assert 'data-sort-ttlt="16324"' in row
+    assert 'Est. TTLT (1K tokens): 16.3 s' in html
+
+    measured[0].update(throughput_sample_count=1)
+    html = client.get(f"/models/{model_id}").text
+    assert 'data-sort-ttft="412"' in html
+    assert 'data-sort-throughput=' not in html
+    assert 'data-sort-ttlt=' not in html
+
+    measured[0].update(throughput_sample_count=2, p50_ttft_ms=20_000)
+    html = client.get(f"/models/{model_id}").text
+    assert 'data-sort-throughput="61.26"' in html
+    assert 'data-sort-ttlt=' not in html  # Can't finish before the first token.
 
 
 def test_model_page_links_the_live_leaderboard(client: TestClient) -> None:
@@ -360,7 +404,7 @@ def test_model_page_provider_details_use_labels_not_headings(client: TestClient)
 
 def test_free_tokens_note_uses_the_shared_line(client: TestClient) -> None:
     models_html = client.get("/models").text
-    line = "Up&nbsp;to 1&nbsp;million free&nbsp;tokens. No&nbsp;card&nbsp;required."
+    line = NO_CARD
     assert f'<p class="cta-note hero-free-note">{line}</p>' in models_html
     slug = re.search(r'href="/blog/([^"]+)"', client.get("/blog").text)
     assert slug
@@ -373,6 +417,29 @@ def test_free_tokens_note_uses_the_shared_line(client: TestClient) -> None:
 @pytest.mark.parametrize("path", ["/terms", "/privacy", "/careers", "/legal", "/legal/dpa", "/page-that-is-missing"])
 def test_legal_careers_and_error_pages_carry_no_offer_line(client: TestClient, path: str) -> None:
     html = client.get(path).text
-    assert 'class="hero-free-note"' not in html and "free&nbsp;tokens" not in html
+    assert 'class="hero-free-note"' not in html and dashboard.HERO_FREE_TO_START not in html
     # Pages that sell the product keep it.
     assert 'class="hero-free-note"' in client.get("/pricing").text
+
+
+def test_starter_credit_copy_names_the_credit_without_its_amount(client: TestClient) -> None:
+    # One phrase, from money.STARTER_CREDIT_OFFER, on every surface. It names
+    # the credit rather than a token count (the tokens it buys depend on the
+    # model) and keeps the grant amount off public pages (#435).
+    from trusted_router.money import (
+        DEFAULT_SIGNUP_CREDIT_MICRODOLLARS,
+        STARTER_CREDIT_AMOUNT_OFFER,
+        STARTER_CREDIT_OFFER,
+    )
+
+    assert Settings.model_fields["signup_trial_credit_microdollars"].default == DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
+    assert STARTER_CREDIT_AMOUNT_OFFER == "$0.30 of free starter credit"
+    assert NO_CARD.startswith(STARTER_CREDIT_OFFER.capitalize())
+    assert f'data-starter-credit="{STARTER_CREDIT_OFFER}"' in client.get("/").text
+
+
+@pytest.mark.parametrize("path", ["/", "/pricing", "/models", "/free-llm-api", "/openrouter-alternative", "/best-llm-router"])
+def test_public_pages_drop_the_million_free_tokens_claim(client: TestClient, path: str) -> None:
+    html = client.get(path).text.replace("&nbsp;", " ")
+    assert "million free" not in html.lower()
+    assert "free tokens" not in html.lower()

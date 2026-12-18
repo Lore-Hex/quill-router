@@ -113,10 +113,19 @@ def test_reasoning_canaries_have_individual_budgets():
         "nvidia/nemotron-cascade-8b": 256,
         "nvidia/opencodereasoning-nemotron-1.1-32b": 256,
         "nvidia/openmath-nemotron-1.5b": 256,
+        "aisingapore/llama-sea-lion-v3.5-8b-r": 192,
+        "deepcogito/cogito-v1-preview-llama-3b": 192,
+        "deepcogito/cogito-v1-preview-llama-8b": 192,
+        "mistralai/magistral-small-2506": 192,
+        "mistralai/magistral-small-2507": 192,
+        "nvidia/openmath2-llama3.1-8b": 192,
+        "sarvamai/sarvam-m": 192,
+        "tokyotech-llm/qwen3-swallow-8b-rl-v0.2": 192,
     }
 
 
 @pytest.mark.parametrize("native", [
+    *sorted(featherless._REVIEWED_CHAT_CARDS),
     "NousResearch/Hermes-3-Llama-3.1-70B",
     "allenai/Llama-3.1-Tulu-3.1-8B",
     "allenai/Llama-3.1-Tulu-3-8B-DPO",
@@ -154,6 +163,15 @@ def test_chat_card_requires_identity_price_and_plan(monkeypatch, native, cache):
         featherless._normalize_rows([row])
 
 
+def test_empty_tasks_are_only_accepted_on_the_reviewed_mistral_checkpoints():
+    for native in featherless._EMPTY_TASK_CHAT_CARDS:
+        row = dict(_row(native), tasks=[], available_on_current_plan=True, context_length=32768)
+        assert featherless._is_discovery_candidate(row)
+        assert not featherless._is_discovery_candidate(row | {"id": native + "-other"})
+        assert not featherless._is_discovery_candidate(row | {"id": "Unbabel/Tower-Plus-2B"})
+        assert not featherless._is_discovery_candidate(row | {"tasks": ["embeddings"]})
+
+
 def test_packaging_is_not_a_new_model():
     row = dict(_row("Qwen/Qwen3-4B"), available_on_current_plan=True)
     assert not featherless._is_discovery_candidate(row | {"id": "Qwen/Qwen3-4B-MLX-bf16"})
@@ -188,11 +206,20 @@ def test_cache_prices_join_exact_model_before_class(monkeypatch, row, cached):
     assert featherless.CATALOG.spec.normalize_rows is featherless._normalize_rows
 
 
+def test_disagreeing_api_cache_prices_do_not_reach_html(monkeypatch):
+    monkeypatch.setattr(featherless, "fetch_html", lambda url: pytest.fail("conflicting API rates"))
+    row = _row()
+    row["pricing"].update(input_cache_read="0.00000012", cache_read="0.00000011")
+    with pytest.raises(RuntimeError, match="invalid API cache price"):
+        featherless._normalize_rows([row])
+
+
 def test_explicit_api_cache_price_wins_including_zero(monkeypatch):
+    monkeypatch.setattr(featherless, "fetch_html", lambda url: pytest.fail("API rates already complete"))
     for value in ("0.00000012", 0):
         row = _row()
         row["pricing"]["input_cache_read"] = value
-        normalized = _normalize(monkeypatch, [row])[0]
+        normalized = featherless._normalize_rows([row])[0]
         price = openai_model_price(normalized)
         assert price is not None
         assert price.tiers[0].prompt_cached_micro_per_m == (120_000 if value else 0)

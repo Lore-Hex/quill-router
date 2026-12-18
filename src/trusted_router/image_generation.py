@@ -12,7 +12,17 @@ from decimal import Decimal
 from typing import Final
 
 from trusted_router.pricing import customer_fixed_price_microdollars
-from trusted_router.provider_contracts import GEMINI_1K_IMAGES, OPENAI_IMAGE_26
+from trusted_router.provider_contracts import (
+    ATLAS_IMAGES,
+    FAL_JPEG_IMAGES,
+    FAL_SQUARE_IMAGES,
+    GEMINI_1K_IMAGES,
+    OPENAI_IMAGE_26,
+)
+
+# These variants are priced per indivisible four-image job, not per PNG.
+ATLAS_JOB_PRICES: Final = {"1k": 85_714}
+IMAGE_JOB_COUNTS: Final = {model: 4 for model in ATLAS_IMAGES}
 
 XAI_IMAGINE_2: Final = "x-ai/grok-imagine-image-2.0"
 HY_IMAGE_NATIVE: Final = "hy-image-v3.5-preview"
@@ -34,6 +44,7 @@ ALIBABA_IMAGES: Final = {
 }
 
 IMAGE_MODEL_IDS: Final[tuple[str, ...]] = (
+    *ATLAS_IMAGES,
     *OPENAI_IMAGE_26,
     *ALIBABA_IMAGES,
     *GOOGLE_SQUARE_IMAGES,
@@ -69,6 +80,7 @@ IMAGE_MODEL_IDS: Final[tuple[str, ...]] = (
     "bytedance-seed/seedream-5-0-flash",
     "bytedance-seed/seedream-5-0-pro",
     "fal/flux-1-schnell",
+    *FAL_SQUARE_IMAGES,
 )
 IMAGE_MODEL_ID_SET: Final[frozenset[str]] = frozenset(IMAGE_MODEL_IDS)
 
@@ -90,6 +102,7 @@ GEMINI_IMAGE_MODEL_IDS: Final[frozenset[str]] = frozenset(
 )
 
 FIXED_IMAGE_PRICES_MICRODOLLARS: Final[dict[str, dict[str, int]]] = {
+    **{model: ATLAS_JOB_PRICES for model in ATLAS_IMAGES},
     XAI_IMAGINE_2: XAI_IMAGE_PRICES,
     HY_IMAGE: HY_IMAGE_PRICES,
     **{model: {"1k": price} for model, (_, price) in ALIBABA_IMAGES.items()},
@@ -108,7 +121,7 @@ FIXED_IMAGE_PRICES_MICRODOLLARS: Final[dict[str, dict[str, int]]] = {
     "black-forest-labs/flux-2-flex": {"1k": 50_000},
     "black-forest-labs/flux-3-image-klein": {"1k": 9_000},
     "black-forest-labs/flux-3-image": {"1k": 48_000},
-    "black-forest-labs/flux-3-1-image": {"1k": 15_000},
+    "black-forest-labs/flux-3-1-image": {"1k": 30_000},
     "black-forest-labs/flux.1-schnell": {"1k": 1_364},
     "decart/lucy-image-2": {"480p": 10_000, "720p": 20_000},
     "krea/krea-2-medium": {"1k": 30_000},
@@ -119,6 +132,7 @@ FIXED_IMAGE_PRICES_MICRODOLLARS: Final[dict[str, dict[str, int]]] = {
     "bytedance-seed/seedream-5-0-flash": {"2k": 18_000},
     "bytedance-seed/seedream-5-0-pro": {"2k": 90_000},
     "fal/flux-1-schnell": {"1k": 3_146},
+    **{mid: {"1k": spec[3]} for mid, spec in FAL_SQUARE_IMAGES.items()},
 }
 
 IMAGE_RESOLUTIONS: Final[tuple[str, ...]] = ("512", "1K", "2K", "4K")
@@ -216,8 +230,9 @@ IMAGE_NATIVE_SIZES: Final[dict[str, tuple[str, str]]] = {
 def image_supported_parameters(model_id: str) -> dict[str, dict[str, object]]:
     """OpenRouter-compatible machine-readable capability descriptors."""
 
+    n = IMAGE_JOB_COUNTS.get(model_id, 1)
     parameters: dict[str, dict[str, object]] = {
-        "n": {"type": "range", "min": 1, "max": 1, "default": 1},
+        "n": {"type": "range", "min": n, "max": n, "default": n},
     }
     if model_id in OPENAI_IMAGE_26:
         parameters.update({
@@ -306,6 +321,16 @@ def image_supported_parameters(model_id: str) -> dict[str, dict[str, object]]:
                 "input_references": {"type": "range", "min": 0, "max": 0},
             }
         )
+    if model_id in FAL_JPEG_IMAGES:
+        parameters.update({
+            "size": {"type": "enum", "values": ["1024x1024"], "default": "1024x1024"},
+            "output_format": {"type": "enum", "values": ["jpeg"], "default": "jpeg"},
+        })
+    if model_id in ATLAS_IMAGES:
+        parameters.update({
+            "size": {"type": "enum", "values": ["1024x1024"], "default": "1024x1024"},
+            "output_format": {"type": "enum", "values": ["png"], "default": "png"},
+        })
     return parameters
 
 
@@ -337,7 +362,7 @@ def image_pricing_by_resolution(
         return [
             {
                 "billable": "output_image",
-                "unit": "image",
+                "unit": "request" if model_id in IMAGE_JOB_COUNTS else "image",
                 "variant": variant,
                 "cost_usd": customer_fixed_price_microdollars(cost) / 1_000_000,
             }

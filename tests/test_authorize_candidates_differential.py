@@ -50,7 +50,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 from starlette.requests import Request
 
-from tests.gateway_origin_contract import MODEL_REGIONS, PROVIDER_REGIONS
+from tests.gateway_origin_contract import CREDENTIAL_REGIONS, MODEL_REGIONS, PROVIDER_REGIONS
 from tests.lifecycle_clock import CATALOG_CLOCK
 from tests.pinned_manifests import serve_committed_route, serve_manifest_rows
 from tests.test_gateway_authorize_spanner_operations import _seed_typed_gateway_store
@@ -100,8 +100,8 @@ FROZEN_GATEWAY = _load_frozen()
 
 # Independent reference: the measured gateway's table, verbatim, not the
 # control-plane implementation. A catalog refresh may not extend this ceiling.
-_GATEWAY_TABLE = (FROZEN.parent / "confidential_routes_05833d33.go.txt").read_bytes()
-assert hashlib.sha256(_GATEWAY_TABLE).hexdigest() == "bdb3392de0ba06f55030f945c0e0f6580da848ec8d5963e2d1595a192a28879b"
+_GATEWAY_TABLE = (FROZEN.parent / "confidential_routes_8101b022.go.txt").read_bytes()
+assert hashlib.sha256(_GATEWAY_TABLE).hexdigest() == "2eb4515fbfc23091c36c115949a1f19c61d0400a9090fa9f657678b8da98d60e"
 _PRIVATE_IDENTITIES = {
     (provider, model, upstream, usage)
     for provider, model, upstream, byok in re.findall(
@@ -118,6 +118,15 @@ assert hashlib.sha256(_MULTI_REGISTRATION).hexdigest() == "883c779e0607ae3831325
     _MULTI_REGISTRATION.decode(),
 )
 _PRIVATE_IDENTITIES.add((*_managed_identity, "Credits"))
+
+# Separate GCP embedding-only registry, not an auction/chat route.
+_PHALA_REGISTRATION = (FROZEN.parent / "phala_multi_dd08b893.go.txt").read_bytes()
+assert hashlib.sha256(_PHALA_REGISTRATION).hexdigest() == "dd08b893f5ab3472eb67c20649f1315b8f7eebdb0eb0fceba62dce8eceead8f6"
+(_phala_identity,) = re.findall(
+    r'confidentialEmbeddingRoutes\[\[3\]string\{"([^"]+)", "([^"]+)", "([^"]+)"\}\] = false',
+    _PHALA_REGISTRATION.decode(),
+)
+_PRIVATE_IDENTITIES.add((*_phala_identity, "Credits"))
 
 
 def test_router_admission_table_matches_the_pinned_gateway() -> None:
@@ -389,16 +398,25 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
                     candidates = old_chat(normalized, *args[1:], **kwargs)
                 except HTTPException as exc:
                     raise _reference_decide_refusal(exc, body) from None
-                return _reference_private_candidates(_reference_context_candidates(candidates, body))
+                admitted = _reference_private_candidates(_reference_context_candidates(candidates, body))
+                # The frozen provider-only region predicate cannot distinguish
+                # a customer's key from a managed one. Check the raw origin here.
+                return RoutingCandidates([
+                    (m, e) for m, e in admitted
+                    if (e.provider, e.usage_type) not in CREDENTIAL_REGIONS
+                    or body.region in CREDENTIAL_REGIONS[e.provider, e.usage_type]
+                ], admitted.effective_preferences)
 
             scope.setattr(module, "chat_route_endpoint_candidates", reference_chat)
             old_available = module.provider_model_available_from_gateway_region
 
             def reference_available(provider: str, model: str, region: str) -> bool:
                 if provider == "maple":
-                    if model in {"amazon/ergo", "benthecarman/inkling-2-small-uncensored"}:
-                        # These dedicated workers have GCP-only contracts
-                        # (#3101, #3176); neither inherits DeepSeek's fleets.
+                    if model in {
+                        "amazon/ergo", "benthecarman/inkling-2-small-uncensored",
+                        "deepseek/deepseek-v4.1-flash-1214", "benthecarman/deepseek-v4.1-flash-1214-uncensored",
+                    }:
+                        # Dedicated GCP-only workers never inherit the 1017 fleets.
                         return body.region in {"us-central1", "us-east4", "us-west1", "europe-west4"}
                     return model == "dealignai/deepseek-v4.1-flash-1017-uncensored" and body.region in {
                         "us-central1", "us-east4", "us-west1", "europe-west4",
@@ -616,6 +634,27 @@ def test_native_decision_origin_contract_is_byte_identical(
     assert _compare([case], backend, monkeypatch, caplog) == {expected: 1}
 
 
+@pytest.mark.parametrize("region,extra,expected", [
+    (None, {}, 400), ("eu-west-1", {}, 400), ("uaenorth", {}, 400),
+    ("us-central1", {}, 200), ("us-east4", {}, 200), ("us-west1", {}, 200), ("europe-west4", {}, 200),
+    ("us-central1", {"min_privacy": "zdr"}, 400),
+    ("us-central1", {"min_privacy": "confidential"}, 400),
+    # The compatibility flag alone is soft; an explicit privacy floor is hard.
+    ("us-central1", {"data_collection": "deny"}, 200),
+    ("us-central1", {"data_collection": "deny", "min_privacy": "zdr"}, 400),
+    ("us-central1", {"data_collection": "deny", "min_privacy": "confidential"}, 400),
+    ("us-central1", {"only": ["onton"]}, 400),
+    ("us-central1", {"ignore": ["onton"]}, 400),
+    ("us-central1", {"usage": "byok"}, 400),
+])
+def test_onton_neural_pinned_open_credits_only(monkeypatch, caplog, tmp_path, region, extra, expected):
+    model = "stealth/red-dolphin"
+    serve_committed_route(monkeypatch, tmp_path, f"{model}@stealth/prepaid")
+    case = {"model": model, "route_type": "chat.completions", "region": region,
+            "provider": {"only": ["stealth"], "allow_fallbacks": False, "usage": "credits", **extra}}
+    assert _compare([case], "memory", monkeypatch, caplog) == {expected: 1}
+
+
 @pytest.mark.parametrize("region,expected", [(None, 400), ("eu-west-1", 400), ("us-central1", 200)])
 @pytest.mark.parametrize("model,route", [
     ("moonshotai/kimi-k3.1-pro", "chat.completions"), ("amazon/ergo", "chat.completions"),
@@ -631,19 +670,34 @@ def test_doubleword_zdr_requires_a_qualified_origin(monkeypatch, caplog, tmp_pat
 
 @pytest.mark.parametrize("region,expected", [(None, 400), ("eu-west-1", 400), ("us-central1", 200)])
 def test_lyber_ergo_requires_a_qualified_origin(monkeypatch, caplog, tmp_path, region, expected):
-    serve_committed_route(monkeypatch, tmp_path, "lyber/ergo-abliterated@lyber/prepaid")
-    case = {"model": "lyber/ergo-abliterated", "route_type": "chat.completions", "region": region,
+    # Exercise origin qualification against the last priced offer. A refresh
+    # can withhold Ergo entirely when Lyber's two billing policies conflict.
+    model = "lyber/ergo-abliterated"
+    serve_manifest_rows(monkeypatch, tmp_path, "lyber", [{
+        "id": model, "upstream_id": "ergo-abliterated", "model_type": "chat", "routable": True,
+        "context_length": 1048576, "max_output_tokens": 524288, "endpoints": ["chat/completions"],
+        "input_modalities": ["text"], "output_modalities": ["text"], "supported_sampling_parameters": ["max_tokens"],
+        "input_token_price_per_m": 1100000, "output_token_price_per_m": 3330000, "cached_input_token_price_per_m": 330000,
+    }])
+    case = {"model": model, "route_type": "chat.completions", "region": region,
             "provider": {"only": ["lyber"], "allow_fallbacks": False, "usage": "credits"}}
     assert _compare([case], "memory", monkeypatch, caplog) == {expected: 1}
 
 
+@pytest.mark.parametrize("model,allows_tools", [
+    ("benthecarman/inkling-2-small-uncensored", True),
+    ("deepseek/deepseek-v4.1-flash-1214", False),
+    ("benthecarman/deepseek-v4.1-flash-1214-uncensored", False),
+])
 @pytest.mark.parametrize("backend", ["memory", "typed"])
 @pytest.mark.parametrize("region,expected", [
     (None, 400), ("unknown-region", 400), ("eu-west-1", 400), ("australiaeast", 400),
+    ("aws-eu-west-1", 400), ("azure-uaenorth", 400),
     ("us-central1", 200), ("us-east4", 200), ("us-west1", 200), ("europe-west4", 200),
 ])
-def test_dedicated_inkling_origin_contract_is_byte_identical(backend, region, expected, monkeypatch, caplog, tmp_path):
-    model = "benthecarman/inkling-2-small-uncensored"
+def test_dedicated_maple_origin_contract_is_byte_identical(
+    model, allows_tools, backend, region, expected, monkeypatch, caplog, tmp_path,
+):
     serve_committed_route(monkeypatch, tmp_path, f"{model}@maple/prepaid")
     case = {"model": model, "route_type": "chat.completions", "region": region,
             "provider": {"only": ["maple"], "allow_fallbacks": False, "usage": "credits",
@@ -651,7 +705,7 @@ def test_dedicated_inkling_origin_contract_is_byte_identical(backend, region, ex
     assert _compare([case], backend, monkeypatch, caplog) == {expected: 1}
     tools = {**case, "requested_parameters": ["tools", "tool_choice"],
              "provider": {**case["provider"], "require_parameters": True}}
-    assert _compare([tools], backend, monkeypatch, caplog) == {expected: 1}
+    assert _compare([tools], backend, monkeypatch, caplog) == {(expected if allows_tools else 400): 1}
 
 
 @pytest.mark.parametrize("region,expected", [

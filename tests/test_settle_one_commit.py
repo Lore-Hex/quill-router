@@ -334,6 +334,92 @@ def test_one_commit_release_row_count_failure_declines_without_writes(
     assert _full_state(db) == before and db.commits == commits
 
 
+def _zero_hold_one_commit_fixture(
+) -> tuple[FakeSpannerDatabase, dict[str, Any], SettleOutboxRow, ProviderBenchmarkSample]:
+    db = _database()
+    db.now = NOW
+    accepted = storage_gcp_authorize.authorize_atomic(
+        db, param_types, workspace_id="workspace", key_hash="key", estimate=0,
+        has_credit_candidate=True, reservation_usage_type="Credits",
+        idempotency_scope="scope-zero", idempotency_fingerprint="fingerprint-zero",
+        expires_at=NOW + timedelta(minutes=5), request_record_write_mode="typed",
+        build_authorization=lambda aid, rid: dataclasses.replace(
+            _authorization(aid, rid), estimated_microdollars=0,
+        ),
+    )
+    aid, rid = accepted["authorization_id"], accepted["reservation_id"]
+    assert db.reservations[rid]["credit_reserved_micro"] == 0
+    assert db.reservations[rid]["key_reserved_micro"] == 0
+    auth = dataclasses.replace(_authorization(aid, rid), estimated_microdollars=0)
+    generation = Generation.from_settle_body(
+        authorization=auth, provider_name="provider", model_id="model", usage_type="Credits",
+        provider="provider", body={}, input_tokens=5, output_tokens=7,
+        actual_cost_microdollars=70,
+    )
+    generation.id, generation.created_at = "stable-generation-zero", NOW.isoformat()
+    auth.record_finalization(
+        success=True, actual_microdollars=70,
+        selected_usage_type="Credits", generation=generation,
+    )
+    intent = SettleOutboxRow(
+        authorization_id=aid, reservation_id=rid, intent_kind="settle",
+        settle_origin="typed", actual_cost_micro=70,
+        selected_endpoint_id="model@provider/prepaid", model_id="model",
+        selected_usage_type="Credits", settle_body='{"repair":"frozen inputs"}',
+    )
+    sample = ProviderBenchmarkSample.from_generation(generation)
+    options = dict(
+        reservation_id=rid, authorization_id=aid, success=True,
+        actual_micro=70, settled_usage_type="Credits", now=NOW,
+        outbox_available=True, authorization=auth, auth_body_settled=json_body(auth),
+        generation=generation, persist_generation_record=True, generation_writes=[],
+    )
+    return db, options, intent, sample
+
+
+@pytest.mark.usefixtures("frozen_outbox_clock")
+def test_one_commit_zero_credit_hold_books_usage_and_matches_two_commit() -> None:
+    initial, options, intent, sample = _zero_hold_one_commit_fixture()
+    aid = options["authorization_id"]
+
+    two = clone(initial)
+    two.analytics_outbox = []
+    commits = two.commits
+    assert SpannerSettleOutbox(two, param_types).enqueue(intent, initial_delay_seconds=60) == ENQ_INSERTED
+    two_result = invoke(two, dict(options, settle_outbox_done=(aid, "settle")))
+    SpannerAnalyticsOutbox(two, param_types).enqueue(sample)
+    assert two.commits - commits == 3
+
+    one = clone(initial)
+    one.analytics_outbox = []
+    commits = one.commits
+    one_result = invoke(one, dict(
+        options,
+        settle_outbox_intent=intent,
+        intent_initial_delay_seconds=60,
+        benchmark_statement=SpannerAnalyticsOutbox(one, param_types).enqueue_statement(sample),
+    ))
+    assert one.commits - commits == 1
+    assert one.transaction_tags[-1] == "tr_settle_one_commit"
+    one_result.pop("attempts")
+    two_result.pop("attempts")
+    assert one_result == two_result
+    assert _full_state(one) == _full_state(two)
+    credit = one.typed[CREDIT_BALANCE_TABLE][("workspace", 0)]
+    assert (credit["reserved"], credit["total_usage"]) == (0, 70)
+    assert one.typed[KEY_LIMIT_TABLE][("key", 0)]["usage"] == 70
+
+
+@pytest.mark.usefixtures("frozen_outbox_clock")
+def test_one_commit_zero_credit_hold_missing_credit_row_declines_without_writes() -> None:
+    db, options, intent, _sample = _zero_hold_one_commit_fixture()
+    del db.typed[CREDIT_BALANCE_TABLE][("workspace", 0)]
+    before, commits = _full_state(db), db.commits
+    with pytest.raises(OneCommitSettleDeclined, match="release_row_count"):
+        invoke(db, dict(options, settle_outbox_intent=intent))
+    assert _full_state(db) == before and db.commits == commits
+
+
 def test_one_commit_rejects_inputs_that_cannot_be_resolved_in_commit() -> None:
     db, options, intent, sample = _one_commit_fixture(success=True, refill=False)
     statement = SpannerAnalyticsOutbox(db, param_types).enqueue_statement(sample)

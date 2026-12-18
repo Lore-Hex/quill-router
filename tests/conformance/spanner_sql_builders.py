@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from itertools import product
 from types import SimpleNamespace
-from typing import Any, get_type_hints
+from typing import Any, cast, get_type_hints
 
 from google.cloud.spanner_v1 import param_types as pt
 from google.rpc.status_pb2 import Status
@@ -26,6 +26,8 @@ from trusted_router.storage_gcp_request_records import (
     gateway_authorization_insert_statement,
     gateway_authorization_retention_clear_statement,
     gateway_authorization_settled_statement,
+    gateway_authorization_zero_reap_mark_statement,
+    gateway_authorization_zero_reap_settle_statement,
 )
 from trusted_router.storage_gcp_settle_outbox import (
     _DONE_ROW_SQL,
@@ -189,6 +191,9 @@ def builder_cases() -> list[SQLCase]:
     )
     outbox = SpannerOperationalAnalyticsOutbox(None, pt)
     insert_auth = gateway_authorization_insert_statement(pt, authorization, created_at=NOW)
+    insert_auth_leased = gateway_authorization_insert_statement(
+        pt, authorization, created_at=NOW, lease_id="acceptance-lease-01234",
+    )
     insert_reservation = counters.reservation_insert_statement(
         pt, reservation_id="acceptance-reservation", workspace_id="acceptance-ws",
         key_hash="acceptance-key", ws_shard=0, credit_shard=0, key_shard=0,
@@ -201,17 +206,93 @@ def builder_cases() -> list[SQLCase]:
     gen = generation_insert_statement(pt, generation, terminal_at=NOW)
     activity = outbox.activity_insert_statement(generation)
     for name, statement in (("authorization", insert_auth),
+                            ("authorization-leased", insert_auth_leased),
                             ("reservation", insert_reservation), ("entity", entity),
                             ("reserve-key", reserve_key), ("generation", gen), ("activity", activity)):
         cases.append(SQLCase(name, [statement]))
     # The common speculative authorize shapes, including fallback ownership.
     cases.append(SQLCase("authorize-batch", [reserve_key, insert_reservation, insert_auth], batch=True))
+    cases.append(SQLCase("authorize-leased-batch", [insert_reservation, insert_auth_leased], batch=True))
     cases.append(SQLCase("authorize-legacy-batch", [reserve_key, insert_reservation, entity], batch=True))
     cases.append(SQLCase("authorize-sequential-batch", [insert_reservation, insert_auth], batch=True))
     cases.append(SQLCase("authorize-sequential-legacy-batch", [insert_reservation, entity], batch=True))
     assert _settled_payload_sql() == _SETTLED_PAYLOAD_SQL
     settled = gateway_authorization_settled_statement(pt, authorization)
     cases.append(SQLCase("settle-metadata-batch", [settled, gen, activity], batch=True, seed=[insert_auth]))
+    zero_reap_auth = replace(
+        authorization,
+        settled=True,
+        finalization_outcome="refunded",
+        finalized_cost_microdollars=0,
+        finalized_generation_id=generation.id,
+        gateway_request_id="rlog_00112233445566778899aabbccddeeff",
+    )
+    zero_reap_update = gateway_authorization_zero_reap_settle_statement(pt, zero_reap_auth)
+    seed_zero_reap_mark = (
+        "UPDATE tr_gateway_authorization SET settled=true, finalization_outcome='refunded', "
+        "finalized_cost_microdollars=0, zero_reap_at=@zero_reap_at "
+        "WHERE authorization_id=@authorization_id",
+        {"authorization_id": authorization.id, "zero_reap_at": NOW},
+        {"authorization_id": pt.STRING, "zero_reap_at": pt.TIMESTAMP},
+    )
+    zero_reap_mark = gateway_authorization_zero_reap_mark_statement(pt, authorization.id)
+    cases.append(SQLCase(
+        "zero-reap-mark-settled",
+        [zero_reap_mark],
+        seed=[insert_auth, settled],
+        expected_counts=[1],
+    ))
+    cases.append(SQLCase(
+        "zero-reap-mark-unsettled",
+        [zero_reap_mark],
+        seed=[insert_auth],
+        expected_counts=[0],
+    ))
+    cases.append(SQLCase(
+        "zero-reap-settle-marked",
+        [zero_reap_update],
+        seed=[insert_auth, seed_zero_reap_mark],
+        expected_counts=[1],
+    ))
+    cases.append(SQLCase(
+        "zero-reap-settle-unmarked",
+        [zero_reap_update],
+        seed=[insert_auth, settled],
+        expected_counts=[0],
+    ))
+    cases.append(SQLCase(
+        "zero-reap-settle-already-has-generation",
+        [zero_reap_update],
+        seed=[insert_auth, seed_zero_reap_mark, zero_reap_update],
+        expected_counts=[0],
+    ))
+    from trusted_router.storage_gcp import SpannerStore
+    from trusted_router.storage_gcp_generations import SpannerGenerations
+
+    benchmark_outbox = SpannerAnalyticsOutbox(None, pt)
+    zero_reap_store = SpannerStore.__new__(SpannerStore)
+    zero_reap_store._param_types = pt
+    zero_reap_store.generation_store = SpannerGenerations(
+        cast(Any, None),
+        param_types=pt,
+        generation_records_enabled=True,
+        add_usage_to_key=lambda *_args, **_kwargs: None,
+        analytics_outbox=benchmark_outbox,
+        operational_analytics_outbox=outbox,
+    )
+    zero_reap_generation = SpannerStore._zero_reap_generation(authorization.id, generation)
+    # The three inserts target standalone tables with no parent or foreign key.
+    cases.append(SQLCase(
+        "zero-reap-settle-records",
+        zero_reap_store._zero_reap_settle_record_statements(
+            zero_reap_generation,
+            terminal_at=NOW,
+            activity_outbox=outbox,
+            benchmark_outbox=benchmark_outbox,
+        ),
+        batch=True,
+        expected_counts=[1, 1, 1],
+    ))
     # Materialize all six preserved-heartbeat null/non-null combinations. These
     # are DATA variants of one SQL shape, not 64 hand-written SQL alternatives.
     from trusted_router.storage_gcp_request_records import _AUTHORIZATION_HEARTBEAT_FIELDS
@@ -382,6 +463,10 @@ def builder_cases() -> list[SQLCase]:
     from unittest.mock import patch
 
     from trusted_router.async_settle_fence import APPLY_PAYLOAD
+    from trusted_router.storage_gcp_async_settle import (
+        admit_zero_reap_settle,
+        async_zero_reap_admission_statement,
+    )
     from trusted_router.storage_gcp_async_settle import enqueue as async_enqueue
     from trusted_router.storage_gcp_settle_outbox import intent_insert_statements
 
@@ -400,6 +485,59 @@ def builder_cases() -> list[SQLCase]:
         async_enqueue(SpannerSettleOutbox(database, pt), async_row, monotonic()+.5)
     cases.append(SQLCase("async-enqueue-batch", capture.statements, batch=True,
                          seed=[insert_auth, insert_reservation], expected_counts=[1, 0, 0, 1]))
+    zr_capture = Capture()
+    zr_database = SimpleNamespace(run_in_transaction=lambda fn, **_kw: fn(zr_capture))
+    with (
+        patch("trusted_router.storage_gcp_async_settle._iso_now", return_value=stamp),
+        admit_zero_reap_settle(True),
+    ):
+        async_enqueue(SpannerSettleOutbox(zr_database, pt), async_row, monotonic()+.5)
+    assert zr_capture.statements[-1] == async_zero_reap_admission_statement(pt, async_row)
+    seed_closed_res = (
+        "UPDATE tr_reservation SET settled=true, actual_micro=0, settled_usage_type='Credits' "
+        "WHERE reservation_id=@rid",
+        {"rid": "acceptance-reservation"},
+        {"rid": pt.STRING},
+    )
+    cases.append(SQLCase("async-enqueue-memory-zero-reap-open", zr_capture.statements, batch=True,
+                         seed=[insert_auth, insert_reservation], expected_counts=[1, 0, 0, 1]))
+    cases.append(SQLCase("async-enqueue-memory-zero-reap-marked", zr_capture.statements, batch=True,
+                         seed=[insert_auth, insert_reservation, seed_closed_res, seed_zero_reap_mark],
+                         expected_counts=[1, 0, 0, 1]))
+    cases.append(SQLCase("async-enqueue-memory-zero-reap-unmarked", [zr_capture.statements[-1]],
+                         seed=[insert_auth, insert_reservation, seed_closed_res, settled],
+                         expected_counts=[0]))
+    cases.append(SQLCase("async-enqueue-memory-zero-reap-already-recorded", [zr_capture.statements[-1]],
+                         seed=[insert_auth, insert_reservation, seed_closed_res, seed_zero_reap_mark, zero_reap_update],
+                         expected_counts=[0]))
+    # Access path: reads tr_settle_outbox by primary key (authorization_id, intent_kind)
+    # and left-joins tr_gateway_authorization by primary key (authorization_id).
+    zr_get_capture = Capture()
+    zr_get_db = SimpleNamespace(snapshot=lambda: nullcontext(zr_get_capture))
+    SpannerSettleOutbox(zr_get_db, pt).get_with_zero_reap_state("acceptance-auth", "settle")
+    outbox_row_values = [
+        "acceptance-auth", "settle", "typed", "acceptance-reservation", 1,
+        None, None, "Credits", None, "pending", 0, None, NOW, None, None,
+        NOW, NOW, None, 1, "acceptance-ws", "a" * 64, "b" * 64,
+    ]
+    cases.append(SQLCase(
+        "outbox-get-with-zero-reap-marked",
+        zr_get_capture.statements,
+        seed=[insert_auth, capture.statements[0], seed_zero_reap_mark],
+        expected_rows=[[*outbox_row_values, True, NOW, None]],
+    ))
+    cases.append(SQLCase(
+        "outbox-get-with-zero-reap-unmarked",
+        zr_get_capture.statements,
+        seed=[insert_auth, capture.statements[0], settled],
+        expected_rows=[[*outbox_row_values, True, None, None]],
+    ))
+    cases.append(SQLCase(
+        "outbox-get-with-zero-reap-no-auth",
+        zr_get_capture.statements,
+        seed=[capture.statements[0]],
+        expected_rows=[[*outbox_row_values, None, None, None]],
+    ))
     for binding, actual, expected_count in [
         (None, 1, 0), (("b"*64, "settle"), 1, 1), (("b"*64, "settle"), 2, 0),
         (("c"*64, "settle"), 1, 0), (("c"*64, "refund"), 0, 1),

@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import os
+import re
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+from bs4 import BeautifulSoup
 
 from scripts.pricing.base import (
     ModelPrice,
@@ -18,6 +22,7 @@ from scripts.pricing.base import (
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import price_aliases_for_versioned_families, remember_upstream_id
 from scripts.pricing.openai_catalog import discover_available_priced_chat_catalog
+from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214
 from trusted_router.provider_lifecycle import deepseek_off_peak_price, provider_model_retired
 
 SLUG = "deepseek"
@@ -45,6 +50,24 @@ _VERSIONED_PRICE_FAMILIES = {
 }
 _PERSISTED_VERSIONED_MODELS = frozenset({"deepseek/deepseek-v4-flash-0731"})
 _DISCOVERED_MANIFEST_ROWS: dict[str, dict[str, Any]] = {}
+
+
+def _confirms_flash_1214(document: str) -> bool:
+    """Require one unambiguous model/version column, not a changelog mention."""
+    versions = []
+    for table in BeautifulSoup(document, "html.parser").find_all("table"):
+        headers: list[str] = []
+        for row in table.find_all("tr"):
+            cells = [cell.get_text(" ", strip=True).lower() for cell in row.find_all(["th", "td"])]
+            if not cells:
+                continue
+            if cells[0] == "model":
+                headers = [re.sub(r"\s*\(\d+\)$", "", name) for name in cells[1:]]
+            elif cells[0] == "model version" and "deepseek-flash" in headers:
+                if len(cells) != len(headers) + 1 or headers.count("deepseek-flash") != 1:
+                    return False
+                versions.append(cells[1 + headers.index("deepseek-flash")])
+    return versions == ["deepseek-v4.1-flash-1214"]
 
 
 def fetch() -> ProviderPricingResult:
@@ -78,6 +101,13 @@ def fetch() -> ProviderPricingResult:
         "deepseek/deepseek-v4-flash": "deepseek/deepseek-flash",
         "deepseek/deepseek-v4-pro-0813": "deepseek/deepseek-v4-pro",
     })
+    flash_1214 = False
+
+    def check_version(document: str) -> str:
+        nonlocal flash_1214
+        flash_1214 = _confirms_flash_1214(document)
+        return document
+
     result = fetch_provider(
         slug=SLUG,
         url=URL,
@@ -85,6 +115,7 @@ def fetch() -> ProviderPricingResult:
         required_models=required_models,
         required_model_price_aliases=price_aliases,
         require_runtime_models=False,
+        source_transform=check_version,
     )
     # The live API renamed Flash before the pricing page. A tiny direct probe
     # verified that deepseek-v4-flash returns model=deepseek-flash (2026-09-10).
@@ -136,6 +167,19 @@ def fetch() -> ProviderPricingResult:
         row["supported_features"] = ["function-calling", "json-mode", "reasoning-effort"]
         if row["id"] == "deepseek/deepseek-flash":
             row["display_name"] = "DeepSeek V4.1 Flash (rolling)"
+    # This is a TR release ID, not a second native API name. Refresh only
+    # while both the documented version and authenticated route agree.
+    rolling = discovered.get("deepseek/deepseek-flash")
+    if flash_1214 and rolling and rolling["upstream_id"] == "deepseek-flash":
+        discovered[DEEPSEEK_FLASH_1214] = {
+            **rolling,
+            "id": DEEPSEEK_FLASH_1214,
+            "display_name": "DeepSeek V4.1 Flash 1214",
+            "pricing_source": URL,
+            "pricing_valid_until": (datetime.now(UTC) + timedelta(days=1)).replace(microsecond=0).isoformat(),
+        }
+        result.prices[DEEPSEEK_FLASH_1214] = result.prices[rolling["id"]]
+        remember_upstream_id(UPSTREAM_ID_MAP, DEEPSEEK_FLASH_1214, rolling["upstream_id"])
     _DISCOVERED_MANIFEST_ROWS = discovered
     result.source = "api"
     result.fetched_url = MODELS_URL
@@ -146,9 +190,19 @@ def fetch() -> ProviderPricingResult:
 
 
 def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
+    def hold_unconfirmed_release(rows: list[Any]) -> None:
+        # Do not wait for the ordinary multi-miss delisting grace period
+        # when the same API name could already serve different weights.
+        if DEEPSEEK_FLASH_1214 not in _DISCOVERED_MANIFEST_ROWS:
+            for row in rows:
+                if isinstance(row, dict) and row.get("id") == DEEPSEEK_FLASH_1214 and row.get("routable") is not False:
+                    row.update(routable=False, routable_reason="delisted-upstream")
+
     return write_discovered_chat_manifest(
         result,
         manifest_path=MANIFEST_PATH,
         discovered_rows=_DISCOVERED_MANIFEST_ROWS,
         source_url=MODELS_URL,
+        prepare_rows=hold_unconfirmed_release,
+        confirmed_disabled_ids={DEEPSEEK_FLASH_1214},
     )

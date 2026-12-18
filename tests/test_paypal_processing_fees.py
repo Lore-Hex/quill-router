@@ -473,6 +473,11 @@ def test_paypal_capture_classifies_paypal_failures(
 
     def paypal_handler(request: httpx.Request) -> httpx.Response:
         seen.append(request.url.path)
+        if request.method == "GET":
+            return httpx.Response(200, request=request, json={
+                "id": "ORDER-422", "status": "APPROVED",
+                "purchase_units": [{"reference_id": signup.workspace.id, "custom_id": signup.workspace.id}],
+            })
         return httpx.Response(paypal_status, request=request, json={"name": "UNPROCESSABLE_ENTITY"})
 
     real_client = httpx.Client
@@ -484,8 +489,7 @@ def test_paypal_capture_classifies_paypal_failures(
         lambda **_kwargs: real_client(transport=httpx.MockTransport(paypal_handler)),
     )
 
-    # An established workspace: the guard does not read the order first, so
-    # the only PayPal call is the capture whose failure is classified here.
+    # An established workspace also has its order ownership checked.
     signup = STORE.signup(email="capture-classify@example.com")
     assert signup is not None
     signup.user.identity_status = "approved"
@@ -494,6 +498,6 @@ def test_paypal_capture_classifies_paypal_failures(
             order_id="ORDER-422", workspace_id=signup.workspace.id, settings=_paypal_settings(),
         )
 
-    assert seen == ["/v2/checkout/orders/ORDER-422/capture"]
+    assert seen == ["/v2/checkout/orders/ORDER-422", "/v2/checkout/orders/ORDER-422/capture"]
     assert raised.value.status_code == expected_status
     assert raised.value.detail["error"]["message"] == expected_message

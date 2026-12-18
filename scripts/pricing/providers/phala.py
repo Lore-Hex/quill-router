@@ -52,6 +52,7 @@ from scripts.pricing.openai_catalog import (
     discover_openai_chat_catalog,
     openai_model_price,
 )
+from trusted_router.provider_contracts import PHALA_QWEN_EMBED, PHALA_QWEN_NATIVE
 from trusted_router.provider_lifecycle import (
     provider_model_retired,
     provider_price_microdollars,
@@ -59,6 +60,7 @@ from trusted_router.provider_lifecycle import (
 
 SLUG = "phala"
 URL = "https://inference.phala.com/v1/models"
+EMBEDDING_URL = "https://inference.phala.com/v1/embeddings/models"
 MANIFEST_PATH = (
     Path(__file__).resolve().parents[3]
     / "src"
@@ -85,6 +87,8 @@ EXPECTED_MODELS = [
 # against the OR snapshot. Add entries when Phala publishes new
 # `phala/<bare>` aliases for OR-known models.
 _NATIVE_TO_OR_ID = {
+    # The enclave admits this derivative only under its own exact ID.
+    "phala/qwen4-35b-a3b-uncensored": "phala/qwen4-35b-a3b-uncensored",
     "phala/gpt-oss-120b": "openai/gpt-oss-120b",
     "phala/gpt-oss-20b": "openai/gpt-oss-20b",
     "phala/deepseek-v3.2": "deepseek/deepseek-v3.2",
@@ -196,6 +200,27 @@ def _apply_lifecycle_policy(
     return effective
 
 
+def _embedding_price(payload: Any) -> ModelPrice | None:
+    """Discover only the gateway's approved ACI embedding route, never chat aliases."""
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or not rows or not all(isinstance(r, dict) and r.get("id") for r in rows):
+        raise RuntimeError("phala: invalid embeddings catalog")
+    matches = [r for r in rows if r.get("id") == PHALA_QWEN_NATIVE]
+    if not matches:
+        return None
+    row = matches[0]
+    if (len(matches) != 1 or row.get("providers") != ["phala"] or row.get("is_tee") is not True
+            or row.get("supported_endpoints") != ["/v1/embeddings"]
+            or not isinstance(row.get("input_modalities"), list) or "text" not in row["input_modalities"]
+            or row.get("output_modalities") != ["embeddings"] or row.get("context_length") != 32768):
+        raise RuntimeError("phala: changed Qwen embedding contract")
+    price = openai_model_price(row)
+    if (price is None or price.prompt_micro_per_m <= 0 or price.completion_micro_per_m != 0
+            or price.tiers[0].prompt_cached_micro_per_m is not None):
+        raise RuntimeError("phala: invalid input-only embedding price")
+    return price
+
+
 def fetch() -> ProviderPricingResult:
     global _DISCOVERED_MANIFEST_ROWS  # noqa: PLW0603
 
@@ -210,9 +235,12 @@ def fetch() -> ProviderPricingResult:
         response = catalog_get(client, URL, headers=headers)
         response.raise_for_status()
         payload = response.json()
-    rows = payload.get("data") if isinstance(payload, dict) else None
-    if not isinstance(rows, list) or not rows:
-        raise RuntimeError("phala: /v1/models response has no nonempty data list")
+        rows = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(rows, list) or not rows:
+            raise RuntimeError("phala: /v1/models response has no nonempty data list")
+        response = catalog_get(client, EMBEDDING_URL, headers=headers)
+        response.raise_for_status()
+        embedding = _embedding_price(response.json())
     discoverable_rows, discovered_id_map = _discoverable_rows(
         [row for row in rows if isinstance(row, dict)]
     )
@@ -225,11 +253,10 @@ def fetch() -> ProviderPricingResult:
     # The snapshot merger reads this map after fetch. Assignment, rather than
     # setdefault, is important when Phala moves a model between pass-through
     # and phala/* route forms.
-    UPSTREAM_ID_MAP.update(current_upstream_ids)
-
     prices = _apply_lifecycle_policy(prices)
     if not prices:
         raise RuntimeError("phala: /v1/models response has no eligible priced models")
+    UPSTREAM_ID_MAP.update(current_upstream_ids)
     _DISCOVERED_MANIFEST_ROWS = {}
     for model_id, row in discovered.items():
         if model_id not in prices:
@@ -241,6 +268,17 @@ def fetch() -> ProviderPricingResult:
             else "standard_pass_through"
         )
         _DISCOVERED_MANIFEST_ROWS[model_id] = row
+    if embedding is not None:
+        UPSTREAM_ID_MAP[PHALA_QWEN_EMBED] = PHALA_QWEN_NATIVE
+        prices[PHALA_QWEN_EMBED] = embedding
+        _DISCOVERED_MANIFEST_ROWS[PHALA_QWEN_EMBED] = {
+            "id": PHALA_QWEN_EMBED, "upstream_id": PHALA_QWEN_NATIVE,
+            "display_name": "Qwen3 Embedding 8B (Phala)", "title": PHALA_QWEN_NATIVE,
+            "provider_route_class": "aci_embedding", "source": EMBEDDING_URL,
+            "model_type": "embedding", "context_length": 32768, "status": 1,
+            "input_modalities": ["text"], "output_modalities": ["embeddings"],
+            "features": [], "endpoints": ["embeddings"],
+        }
     notes: list[str] = []
     errors = validate(prices, EXPECTED_MODELS)
     if errors:

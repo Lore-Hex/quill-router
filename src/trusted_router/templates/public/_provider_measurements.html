@@ -1,0 +1,33 @@
+{% from "public/_speed_percentile.html" import speed_percentile, speed_method %}
+<div class="leaderboard-table-wrap" data-lb-comparison>
+  <table class="leaderboard-table">
+    <thead><tr>
+      <th data-lb-key="name">Model</th>
+      <th data-lb-key="ttft">p50 TTFT</th>
+      <th data-lb-key="throughput">Effective throughput</th>
+      <th data-lb-key="percentile">Speed percentile</th>
+      <th data-lb-key="uptime">Uptime</th>
+      <th data-lb-key="config">Config excluded</th>
+      <th data-lb-key="samples">Availability samples</th>
+    </tr></thead>
+    <tbody>
+      {% for m in measured.models %}
+      {% set score = speed_percentiles.get((m.model, m.provider)) %}
+      <tr data-name="{{ m.model }}" data-ttft="{{ m.p50_ttft_ms if m.p50_ttft_ms is number else '' }}"
+          data-throughput="{{ m.p50_tokens_per_second if m.p50_tokens_per_second is number else '' }}"
+          data-percentile="{{ score[0] if score else '' }}"
+          data-uptime="{{ m.uptime if m.sample_count and m.uptime is number else '' }}"
+          data-config="{{ m.excluded_count or 0 }}" data-samples="{{ m.sample_count }}">
+        <td>{{ optional_link(performance_hrefs.get(m.model), m.model) }}</td>
+        <td>{% if m.p50_ttft_ms is number %}{{ m.p50_ttft_ms }} ms{% else %}—{% endif %}</td>
+        <td>{% if m.p50_tokens_per_second is number %}{{ '%.0f'|format(m.p50_tokens_per_second) }} tok/s <span class="lb-sample-count">n={{ m.throughput_sample_count }}</span>{% else %}—{% endif %}</td>
+        <td>{{ speed_percentile(score) }}</td>
+        <td>{% if m.sample_count and m.uptime is number %}{{ '%.2f'|format(m.uptime * 100) }}%{% else %}—{% endif %}</td>
+        <td>{% if m.excluded_count %}{{ m.excluded_count }}{% if m.top_excluded %} <code>{{ m.top_excluded }}</code>{% endif %}{% else %}—{% endif %}</td>
+        <td>{{ m.sample_count }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+<p class="muted-copy">{{ speed_method() }}</p>

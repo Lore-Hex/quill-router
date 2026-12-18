@@ -93,6 +93,8 @@ PROVIDER_BRANDS: dict[str, ProviderBrand] = {
     "fish-audio": ProviderBrand("https://fish.audio/"),
     "google-cloud-speech": ProviderBrand("https://cloud.google.com/speech-to-text"),
     "liquid": ProviderBrand("https://www.liquid.ai/"),
+    "particle": ProviderBrand("https://particle.ai/"),
+    "primalabs": ProviderBrand("https://primalabs.ai/"),
     "mancer": ProviderBrand("https://mancer.tech/"),
     "modal": ProviderBrand("https://modal.com/"),
     "nextbit": ProviderBrand("https://nextbit256.com/"),
@@ -110,6 +112,8 @@ PROVIDER_BRANDS: dict[str, ProviderBrand] = {
     "lyceum": ProviderBrand("https://lyceum.technology/"),
     "hixtube": ProviderBrand("https://hixtube.com/"),
     "greenference": ProviderBrand("https://greenference.com/"),
+    "hetzner": ProviderBrand("https://www.hetzner.com/ai/inference-api/"),
+    "lithosai": ProviderBrand("https://www.lithosai.com/"),
     "doubleword": ProviderBrand(
         "https://doubleword.ai/",
         resources=(("Realtime API", "https://docs.doubleword.ai/inference-api/realtime-inference"),
@@ -119,6 +123,10 @@ PROVIDER_BRANDS: dict[str, ProviderBrand] = {
         "https://www.lyber.ai/",
         resources=(("API documentation", "https://www.lyber.ai/docs/"),
                    ("Terms of service", "https://www.lyber.ai/terms/")),
+    ),
+    "stealth": ProviderBrand(
+        "https://trustedrouter.com/models/stealth/red-dolphin",
+        description="Red Dolphin is an Open preview for text chat and streaming. The upstream provider is undisclosed.",
     ),
     "negbeta": ProviderBrand(
         "https://negbeta.com/",
@@ -304,7 +312,8 @@ PROVIDER_BRANDS: dict[str, ProviderBrand] = {
     "voyage": ProviderBrand("https://www.voyageai.com/"),
     "vultr": ProviderBrand("https://www.vultr.com/"),
     "wafer": ProviderBrand("https://wafer.ai/"),
-    "wandb": ProviderBrand("https://wandb.ai/site/inference/"),
+    "wandb": ProviderBrand("https://www.coreweave.com/",
+                           resources=(("Serverless Inference", "https://docs.coreweave.com/products/inference/serverless"),)),
     "xiaomi": ProviderBrand("https://www.mi.com/"),
     "zai": ProviderBrand("https://z.ai/"),
     "zero-g": ProviderBrand("https://0g.ai/"),

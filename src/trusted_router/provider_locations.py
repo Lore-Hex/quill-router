@@ -14,6 +14,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from trusted_router.catalog_data import PROVIDERS
+from trusted_router.public_catalog_aliases import provider_page_slug
 
 
 @dataclass(frozen=True)
@@ -344,6 +345,17 @@ PROVIDER_INFERENCE_LOCATIONS = {
             ("Privacy policy (not a GPU-location declaration)", "https://docs.siliconflow.com/en/legals/privacy-policy"),
         ),
     ),
+    "hetzner": InferenceLocations(
+        locations=("European Union (countries unspecified)",),
+        scope="Hetzner says Inference API requests run exclusively on its own EU servers.",
+        routing="The provider does not identify the serving country for a request.",
+        provider_pinning="No country selection is exposed by the shared inference endpoint.",
+        trustedrouter_pinning=_NO_TR_PIN,
+        declaration="EU processing, provider-declared; exact country unspecified.",
+        evidence="Provider documentation, not a per-request location receipt",
+        reviewed_on="2026-12-16",
+        sources=(("Hetzner Inference API data protection", "https://docs.hetzner.com/ai/inference-api/data-protection/"),),
+    ),
     "scaleway": InferenceLocations(
         locations=("France (Paris)",),
         scope="Scaleway's FAQ places its current Serverless inference fleet in Paris. Dedicated deployments are a separate product.",
@@ -402,6 +414,12 @@ class Headquarters:
 # Keep physical HQ separate from catalog_data's legacy headquarters_country,
 # which is used for security filtering and actually identifies the API operator.
 PROVIDER_HEADQUARTERS = {
+    "confidential-ai": Headquarters(
+        "San Francisco, California, United States",
+        "Confidential AI identifies San Francisco as its base",
+        "https://confidential.ai/",
+        "2026-12-13",
+    ),
     "lyceum": Headquarters("Berlin, Germany; Zurich, Switzerland (registered offices)", "Published legal imprint; registered offices, not GPU locations", "https://lyceum.technology/legal/imprint/", "2026-10-28"),
     "nebius": Headquarters("Amsterdam, Netherlands", "Company newsroom identifies its headquarters", "https://nebius.com/newsroom/nebius-brings-compute-pricing-into-the-open-as-europe-s-ai-builders-scale-on-its-cloud", "2026-10-28"),
     "io-net": Headquarters("West Hollywood, California, United States (operating address)", "Provider-submitted operating address; not independently verified as headquarters", "https://io.net", "2026-09-28"),
@@ -421,7 +439,7 @@ def provider_geography(provider_slug: str) -> dict[str, object]:
         "operator_country_scope": "Legal home of the API operator, not an inference-location guarantee.",
         "headquarters": asdict(PROVIDER_HEADQUARTERS.get(provider_slug, Headquarters())),
         "inference": asdict(provider_inference_locations(provider_slug)),
-        "documentation_url": f"https://trustedrouter.com/providers/{provider_slug}#inference-locations" if provider else None,
+        "documentation_url": f"https://trustedrouter.com/providers/{provider_page_slug(provider_slug)}#inference-locations" if provider else None,
     }
 
 
@@ -512,5 +530,5 @@ def inference_location_metadata(provider_slug: str, model_id: str) -> dict[str, 
         "serving_region": None,
         "serving_region_status": "not_reported",
         "region_pinning_enforced": False,
-        "documentation_url": f"https://trustedrouter.com/providers/{provider_slug}#inference-locations" if provider_slug in PROVIDERS else None,
+        "documentation_url": f"https://trustedrouter.com/providers/{provider_page_slug(provider_slug)}#inference-locations" if provider_slug in PROVIDERS else None,
     }

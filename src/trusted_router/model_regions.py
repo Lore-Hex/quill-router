@@ -58,6 +58,7 @@ from trusted_router.catalog_data import (
     model_origin_for_model_id,
 )
 from trusted_router.catalog_privacy import provider_privacy_tier
+from trusted_router.public_catalog_aliases import provider_page_slug
 
 # The 27 EU member states, as ISO 3166-1 alpha-2 codes, from the EU's own list
 # of member countries (https://european-union.europa.eu/principles-countries-history/eu-countries_en).
@@ -267,7 +268,7 @@ def _provider_row(provider: Provider, *, model_count: int) -> dict[str, object]:
     return {
         "slug": provider.slug,
         "name": provider.name,
-        "detail_href": f"/providers/{provider.slug}",
+        "detail_href": f"/providers/{provider_page_slug(provider.slug)}",
         "country_code": provider.provider_headquarters_country,
         "country_label": country_label(provider.provider_headquarters_country),
         "privacy_tier": tier,
@@ -290,7 +291,7 @@ def _operator_rows(model: Model) -> list[dict[str, object]]:
         {
             "slug": slug,
             "name": PROVIDERS[slug].name,
-            "detail_href": f"/providers/{slug}",
+            "detail_href": f"/providers/{provider_page_slug(slug)}",
             "country_code": PROVIDERS[slug].provider_headquarters_country,
             "country_label": country_label(PROVIDERS[slug].provider_headquarters_country),
         }

@@ -11,13 +11,13 @@
 #
 # Idempotent: every table, index and later column is guarded by an
 # INFORMATION_SCHEMA existence check, and every index is checked read-write
-# on every run. The
-# tables are new and empty: nothing reads or writes them until a fast path
-# node runs, and none admits for a workspace the switch, tr_fastpath_workspace,
-# does not enable, which none is. tr_fastpath_edge_decide, empty, has no
-# workspace decide at the edge. tr_fastpath_workspace_hold and
-# tr_fastpath_kill, empty, hold nobody: only the enabler reads them, which
-# writes nothing until an operator arms it
+# on every run. On
+# a database that has none of them the tables are new and empty: nothing
+# reads or writes them until a fast path node runs, and none admits for a
+# workspace the switch, tr_fastpath_workspace, does not enable.
+# tr_fastpath_edge_decide, empty, has no workspace decide at the edge.
+# tr_fastpath_workspace_hold and tr_fastpath_kill, empty, hold nobody: only
+# the enabler reads them, which writes nothing until an operator arms it
 # (docs/design/fast-admission-widening.md, section 5.6). The holds that
 # rows disabled before them need are data, not schema: fastpathctl
 # hold-backfill writes them, an operator's step, never this job's.
@@ -27,12 +27,14 @@
 #
 # Each statement is its own schema update, as in the other migrations: the
 # conformance extractor (tests/conformance/spanner_schema_source.py) reads
-# one statement per dispatch. So on the first run each index is added to a
-# table made by an earlier update: twenty updates, each waited on, and six
-# of them index builds, which add schema versions Spanner keeps and throttles
-# on, and whose version changes can abort a transaction in flight, which its
-# client retries. The tables are empty and nothing reads or writes them yet.
-# Reruns apply nothing.
+# one statement per dispatch. So on a database that has none of them each
+# index is added to a table made by an earlier update: twenty-two updates,
+# each waited on, and seven of them index builds, which add schema versions
+# Spanner keeps and throttles on, and whose version changes can abort a
+# transaction in flight, which its client retries. On a database whose
+# tables are in use, an index added since (tr_lease_by_retirement) is built
+# over the leases that exist, and a column added since is nullable with no
+# default, which writes no row. Reruns apply nothing.
 #
 # A column a table gains later is nullable and has no default, so it needs
 # no backfill, and a database whose table predates it gets it from the same
@@ -192,6 +194,31 @@ else
   log "tr_lease_by_id: created"
 fi
 wait_index_read_write tr_lease_by_id
+
+# docs/design/fast-admission-terminals.md, section 4.1: the auditor's
+# retirement sweep lists the closed leases not yet retired by a seek on
+# (state = 'closed', retire_at IS NULL), and the rotation runbook lists every
+# lease not yet retired the same way, a state at a time. No column is
+# derived for it: a stored generated column would rewrite every lease.
+if index_exists tr_lease_by_retirement; then
+  log "tr_lease_by_retirement: already present"
+else
+  apply_ddl "CREATE INDEX tr_lease_by_retirement ON tr_lease (state, retire_at)"
+  log "tr_lease_by_retirement: created"
+fi
+wait_index_read_write tr_lease_by_retirement
+
+# Section 4.1: the earliest admission a lease still takes. The census that
+# asks whether an open row was admitted before a time sets it in the
+# transaction that looks, and a leased insert reads it with retire_at, so a
+# row the census did not see cannot be written after it looked. Nullable,
+# no default: no lease's row is written by adding it.
+if column_exists tr_lease admit_floor; then
+  log "tr_lease.admit_floor: already present"
+else
+  apply_ddl "ALTER TABLE tr_lease ADD COLUMN admit_floor TIMESTAMP"
+  log "tr_lease.admit_floor: added"
+fi
 
 if table_exists tr_lease_donor; then
   log "tr_lease_donor: already present"

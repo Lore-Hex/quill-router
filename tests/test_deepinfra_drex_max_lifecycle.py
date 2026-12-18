@@ -29,7 +29,8 @@ def test_entry_is_exact_and_quotes_no_replacement() -> None:
         if entry.provider == "deepinfra" and entry.effective_at == _CUTOFF
     ]
     assert provider_lifecycle.DEEPINFRA_DREX_MAX_RETIREMENT_AT == _CUTOFF
-    assert entry.model_ids == _MODELS == DREX_DECISIONS
+    assert entry.model_ids == _MODELS
+    assert DREX_DECISIONS == _MODELS | {"nace-ai/drex-max-v2"}
     # DeepInfra's ids are already lowercase, so TR and upstream ids match.
     assert entry.upstream_ids == _MODELS
     assert entry.replacement_model_ids == ()

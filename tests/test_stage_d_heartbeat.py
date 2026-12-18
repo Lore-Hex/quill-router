@@ -982,7 +982,7 @@ def test_reaper_strong_reread_skips_a_heartbeat_renewed_after_scan(
         SettleOutcome.OUTBOX_GUARDED: 0,
         SettleOutcome.GUARD_LOST: 0,
         SettleOutcome.ERROR: 0,
-        SettleOutcome.LEASED_STREAM: 0,
+        SettleOutcome.LEASED: 0,
         SettleOutcome.ORPHAN_CLOSED: 0,
         "refunded": 0,
         "snapshot_booked": 0,
@@ -1239,6 +1239,69 @@ def test_reaper_flag_off_refunds_started_request_without_nulling_payload() -> No
     assert payload["delivered_usage"] is not None
 
 
+def test_reaper_zero_hold_delivered_prompt_books_both_counters_and_expiry_books_zero() -> None:
+    db, _authorization = _seed(
+        estimated_microdollars=0,
+        credit_reserved_micro=0,
+        stage_d_prompt_tokens=0,
+        stage_d_max_output_tokens=0,
+    )
+    _seed_reaper_counters(db, hold=0)
+    assert _heartbeat(db, usage=_usage(input_tokens=100, output_tokens=0)).accepted
+
+    result = reap_expired_reservations_result(
+        db,
+        _ParamTypes,
+        now=NOW + timedelta(seconds=301),
+        snapshot_booking_enabled=True,
+    )
+    assert (result.count, result.snapshot_bookings, result.released_hold_micro) == (1, 1, 0)
+    assert db.reservations["reservation"]["actual_micro"] == 100
+    credit = db.typed[CREDIT_BALANCE_TABLE][("workspace", 0)]
+    key_row = db.typed[KEY_LIMIT_TABLE][("key", 0)]
+    assert (credit["reserved"], credit["total_usage"]) == (0, 100)
+    assert (key_row["reserved"], key_row["usage"]) == (0, 100)
+
+    # Ordinary expiry with no heartbeat still books zero on both counters.
+    db_exp, _ = _seed(
+        estimated_microdollars=0,
+        credit_reserved_micro=0,
+        stage_d_prompt_tokens=0,
+        stage_d_max_output_tokens=0,
+    )
+    _seed_reaper_counters(db_exp, hold=0)
+    expired = reap_expired_reservations_result(
+        db_exp,
+        _ParamTypes,
+        now=NOW + timedelta(seconds=301),
+        snapshot_booking_enabled=True,
+    )
+    assert (expired.count, expired.snapshot_bookings, expired.refunded) == (1, 0, 1)
+    assert db_exp.reservations["reservation"]["actual_micro"] == 0
+    assert db_exp.typed[CREDIT_BALANCE_TABLE][("workspace", 0)]["total_usage"] == 0
+    assert db_exp.typed[KEY_LIMIT_TABLE][("key", 0)]["usage"] == 0
+
+    # Snapshot booking disabled still books zero even for a started zero-hold stream.
+    db_off, _ = _seed(
+        estimated_microdollars=0,
+        credit_reserved_micro=0,
+        stage_d_prompt_tokens=0,
+        stage_d_max_output_tokens=0,
+    )
+    _seed_reaper_counters(db_off, hold=0)
+    assert _heartbeat(db_off, usage=_usage(input_tokens=100, output_tokens=0)).accepted
+    off = reap_expired_reservations_result(
+        db_off,
+        _ParamTypes,
+        now=NOW + timedelta(seconds=301),
+        snapshot_booking_enabled=False,
+    )
+    assert (off.count, off.snapshot_bookings, off.refunded) == (1, 0, 1)
+    assert db_off.reservations["reservation"]["actual_micro"] == 0
+    assert db_off.typed[CREDIT_BALANCE_TABLE][("workspace", 0)]["total_usage"] == 0
+    assert db_off.typed[KEY_LIMIT_TABLE][("key", 0)]["usage"] == 0
+
+
 def test_reaper_counts_the_monitors_released_hold_apart_from_a_customers() -> None:
     """Three expired holds in one pass. The monitor's and a customer's are each
     released, and counted once under their own counter; a monitor's stream
@@ -1344,7 +1407,19 @@ def test_reaper_runs_and_books_for_either_kind_what_it_did_before_it_told_them_a
         db, _ParamTypes, now=reap_now, snapshot_booking_enabled=True
     )
 
-    assert statements == [
+    from tests.zero_reap_read_trace import normalize_zero_reap_read_sql
+
+    normalized_statements: list[Any] = []
+    normalized_reads = 0
+    for call_name, stmt in statements:
+        if isinstance(stmt, str):
+            norm_sql, changed = normalize_zero_reap_read_sql(stmt, parameter_types=_ParamTypes)
+            normalized_reads += int(changed)
+            normalized_statements.append([call_name, norm_sql])
+        else:
+            normalized_statements.append([call_name, stmt])
+    assert normalized_reads == 1
+    assert normalized_statements == [
         entry for entry in _json("reaper_one_hold_statements.json")
         if started or not entry[1].startswith("INSERT INTO tr_generation ")
     ]

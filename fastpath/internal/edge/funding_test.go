@@ -18,6 +18,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwstate"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
@@ -205,7 +206,7 @@ func TestACreditRefusalIsSettledByTheWorkspacesRows(t *testing.T) {
 		{"the limiter refused the read", []int64{0}, false, nil, false, true, wouldAdmit, fundingLimiter, 0},
 		{"no reader", []int64{0}, false, nil, true, false, wouldAdmit, fundingNoReader, 0},
 	} {
-		synctest.Test(t, func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
 			rows := store.CreditStanding{Headroom: x.rows, Marked: x.marked}
 			credit := &fakeCredit{standing: rows, standingAt: rows, err: x.err}
 			var reader ShadowCreditReader
@@ -369,64 +370,66 @@ func TestTheFollowedCreditRefusalIsSettledBeforeItPages(t *testing.T) {
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
 	wouldAdmit := ClassWouldAdmit + ".402." + creditRefusal
 	settled := ClassFundingUnchecked + ".402." + creditRefusal
-	for _, x := range []struct {
-		name        string
-		marked, was bool
-		class       string
-		alerts      int
-		reads       int
-	}{
-		{"the balance ran out", false, false, settled, 0, 1},
-		{"the workspace was marked in debt since", true, false, burstLag, 0, 2},
-		{"the workspace is marked in debt", true, true, wouldAdmit, 1, 2},
-	} {
-		credit := &fakeCredit{standing: store.CreditStanding{Headroom: []int64{0, 0}, Marked: x.marked},
-			standingAt: store.CreditStanding{Headroom: []int64{0, 0}, Marked: x.was}}
-		taken := &alerts{}
-		h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) {
-			cfg.Credit = credit
-			cfg.Alert = taken.raise
-		})
-		// The eviction does not wait on the credit read: the key and its
-		// workspace are out of the cache by the time the rows are read.
-		evictedAtRead := -1
-		credit.onRead = func() {
+	bubble.Test(t, func(t *testing.T) {
+		for _, x := range []struct {
+			name        string
+			marked, was bool
+			class       string
+			alerts      int
+			reads       int
+		}{
+			{"the balance ran out", false, false, settled, 0, 1},
+			{"the workspace was marked in debt since", true, false, burstLag, 0, 2},
+			{"the workspace is marked in debt", true, true, wouldAdmit, 1, 2},
+		} {
+			credit := &fakeCredit{standing: store.CreditStanding{Headroom: []int64{0, 0}, Marked: x.marked},
+				standingAt: store.CreditStanding{Headroom: []int64{0, 0}, Marked: x.was}}
+			taken := &alerts{}
+			h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) {
+				cfg.Credit = credit
+				cfg.Alert = taken.raise
+			})
+			// The eviction does not wait on the credit read: the key and its
+			// workspace are out of the cache by the time the rows are read.
+			evictedAtRead := -1
+			credit.onRead = func() {
+				h.cache.mu.Lock()
+				evictedAtRead = len(h.cache.evicted)
+				h.cache.mu.Unlock()
+			}
+			h.answer(answerWith(402, errorBody(402, creditRefusal, "Insufficient credits")))
+			h.send(t, c)
+			got := h.edge.DecideShadowCounts()
+			paged := taken.taken()[AlertWouldAdmit]
+			reads := credit.reads()
+			if got.Classes[x.class] != 1 || len(got.Classes) != 1 || len(paged) != x.alerts || len(reads) != x.reads ||
+				slices.ContainsFunc(reads, func(ws string) bool { return ws != c.Facts.Key.WorkspaceID }) {
+				t.Errorf("%s: classes %v alerts %q reads %q", x.name, got.Classes, paged, reads)
+			}
+			if x.alerts == 1 && !strings.HasSuffix(paged[0], wouldAdmit+" funding="+fundingMarked+" lag="+lagRereadMarked) {
+				t.Errorf("%s: the alert %q", x.name, paged[0])
+			}
+			if strings.Contains(h.logs.all(), "CRITICAL") {
+				t.Errorf("%s: a CRITICAL line beside the alert path: %s", x.name, h.logs.all())
+			}
+			// The period's line counts a settled refusal in its classes and
+			// not among the would-admits.
+			h.edge.full.flush()
+			if want := "would_admit_python_refused=" + strconv.Itoa(x.alerts) + " "; !strings.Contains(h.logs.all(), want) ||
+				!strings.Contains(h.logs.all(), `"`+x.class+`":1`) {
+				t.Errorf("%s: the period's line: %s", x.name, h.logs.all())
+			}
 			h.cache.mu.Lock()
-			evictedAtRead = len(h.cache.evicted)
+			evicted, workspaces := h.cache.evicted, h.cache.workspaces
 			h.cache.mu.Unlock()
+			if len(evicted) != 1 || len(workspaces) != 1 || workspaces[0] != c.Facts.Key.WorkspaceID {
+				t.Errorf("%s: evicted %v and %v", x.name, evicted, workspaces)
+			}
+			if evictedAtRead != 1 {
+				t.Errorf("%s: %d eviction(s) before the credit read", x.name, evictedAtRead)
+			}
 		}
-		h.answer(answerWith(402, errorBody(402, creditRefusal, "Insufficient credits")))
-		h.send(t, c)
-		got := h.edge.DecideShadowCounts()
-		paged := taken.taken()[AlertWouldAdmit]
-		reads := credit.reads()
-		if got.Classes[x.class] != 1 || len(got.Classes) != 1 || len(paged) != x.alerts || len(reads) != x.reads ||
-			slices.ContainsFunc(reads, func(ws string) bool { return ws != c.Facts.Key.WorkspaceID }) {
-			t.Errorf("%s: classes %v alerts %q reads %q", x.name, got.Classes, paged, reads)
-		}
-		if x.alerts == 1 && !strings.HasSuffix(paged[0], wouldAdmit+" funding="+fundingMarked+" lag="+lagRereadMarked) {
-			t.Errorf("%s: the alert %q", x.name, paged[0])
-		}
-		if strings.Contains(h.logs.all(), "CRITICAL") {
-			t.Errorf("%s: a CRITICAL line beside the alert path: %s", x.name, h.logs.all())
-		}
-		// The period's line counts a settled refusal in its classes and
-		// not among the would-admits.
-		h.edge.full.flush()
-		if want := "would_admit_python_refused=" + strconv.Itoa(x.alerts) + " "; !strings.Contains(h.logs.all(), want) ||
-			!strings.Contains(h.logs.all(), `"`+x.class+`":1`) {
-			t.Errorf("%s: the period's line: %s", x.name, h.logs.all())
-		}
-		h.cache.mu.Lock()
-		evicted, workspaces := h.cache.evicted, h.cache.workspaces
-		h.cache.mu.Unlock()
-		if len(evicted) != 1 || len(workspaces) != 1 || workspaces[0] != c.Facts.Key.WorkspaceID {
-			t.Errorf("%s: evicted %v and %v", x.name, evicted, workspaces)
-		}
-		if evictedAtRead != 1 {
-			t.Errorf("%s: %d eviction(s) before the credit read", x.name, evictedAtRead)
-		}
-	}
+	})
 }
 
 // incidentHold is the hold of the 2026-11-18 07:42:14Z page (tr-fastpath-16):
@@ -598,7 +601,7 @@ func TestACoveredCreditRefusalIsSettledByPythonsRead(t *testing.T) {
 			"read=lease read_at=2026-11-18T07:42:14.000000007Z hold=1000 rows=2 sum=900 most=600", short, nil, 1e9,
 			fundingCandidate, raceMalformed, 0},
 	} {
-		synctest.Test(t, func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
 			credit := &fakeCredit{standing: store.CreditStanding{Headroom: []int64{1000, 500}}, standingAt: x.at,
 				errAt: x.errAt}
 			sh, alerts, logs := fundingShadow(t, credit, x.rate)
@@ -682,22 +685,24 @@ func TestTheFollowedRefusalCarriesPythonsReadToTheShadow(t *testing.T) {
 	pythonAt := time.Date(2026, 11, 18, 7, 42, 14, 889_123_456, time.UTC)
 	header := "read=heal read_at=" + pythonAt.Format(readAtLayout) + " hold=" + strconv.FormatInt(hold, 10) +
 		" rows=2 sum=" + strconv.FormatInt(hold-1, 10) + " most=" + strconv.FormatInt(hold-1, 10)
-	credit := &fakeCredit{standing: store.CreditStanding{Headroom: []int64{hold, 0}},
-		standingAt: store.CreditStanding{Headroom: []int64{hold - 1, 0}}}
-	taken := &alerts{}
-	h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) {
-		cfg.Credit = credit
-		cfg.Alert = taken.raise
+	bubble.Test(t, func(t *testing.T) {
+		credit := &fakeCredit{standing: store.CreditStanding{Headroom: []int64{hold, 0}},
+			standingAt: store.CreditStanding{Headroom: []int64{hold - 1, 0}}}
+		taken := &alerts{}
+		h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) {
+			cfg.Credit = credit
+			cfg.Alert = taken.raise
+		})
+		h.answer(answerWith(402, errorBody(402, creditRefusal, "Insufficient credits"), CreditRefusalReadHeader, header))
+		h.send(t, c)
+		race := ClassFundingRace + ".402." + creditRefusal
+		got := h.edge.DecideShadowCounts()
+		rereads := credit.readsAt()
+		if got.Classes[race] != 1 || len(got.Classes) != 1 || len(taken.taken()[AlertWouldAdmit]) != 0 ||
+			len(rereads) != 1 || !rereads[0].Equal(pythonAt) {
+			t.Errorf("classes %v alerts %v re-reads %v", got.Classes, taken.taken(), rereads)
+		}
 	})
-	h.answer(answerWith(402, errorBody(402, creditRefusal, "Insufficient credits"), CreditRefusalReadHeader, header))
-	h.send(t, c)
-	race := ClassFundingRace + ".402." + creditRefusal
-	got := h.edge.DecideShadowCounts()
-	rereads := credit.readsAt()
-	if got.Classes[race] != 1 || len(got.Classes) != 1 || len(taken.taken()[AlertWouldAdmit]) != 0 ||
-		len(rereads) != 1 || !rereads[0].Equal(pythonAt) {
-		t.Errorf("classes %v alerts %v re-reads %v", got.Classes, taken.taken(), rereads)
-	}
 }
 
 // TestPythonsCreditRefusalReadVectorsParse: every header Python writes
@@ -1171,7 +1176,7 @@ func TestABurstOfCreditRefusalsIsSettledNotPaged(t *testing.T) {
 		{"40 at once", 40, 0},
 		{"600 in half a minute", 600, 50 * time.Millisecond},
 	} {
-		synctest.Test(t, func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
 			credit := &timedCredit{takes: takes,
 				standing: map[string]store.CreditStanding{ws: {Headroom: []int64{7}}}}
 			sh, alerts, _ := fundingShadow(t, credit, rate)
@@ -1231,7 +1236,7 @@ func TestABurstTheRowsDoNotExplainPages(t *testing.T) {
 		{"rows that cover", store.CreditStanding{Headroom: []int64{1000}}, nil, "funding=covered race=none"},
 		{"a failed read", store.CreditStanding{}, errors.New("synthetic credit read failure"), "funding=unread"},
 	} {
-		synctest.Test(t, func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
 			credit := &timedCredit{takes: 10 * time.Millisecond, err: x.err,
 				standing: map[string]store.CreditStanding{ws: x.rows}, standingAt: map[string]store.CreditStanding{ws: x.rows}}
 			sh, alerts, _ := fundingShadow(t, credit, 5)
@@ -1262,7 +1267,7 @@ func TestABurstTheRowsDoNotExplainPages(t *testing.T) {
 // of one hold and cover another.
 func TestASharedReadHoldsEachRefusalToItsOwnHold(t *testing.T) {
 	const ws = "ws-made-up-burst"
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		credit := &timedCredit{standing: map[string]store.CreditStanding{ws: {Headroom: []int64{60, 40}}}}
 		sh, _, _ := fundingShadow(t, credit, 5)
 		b := newBurst(t, sh)
@@ -1289,7 +1294,7 @@ func TestASharedReadHoldsEachRefusalToItsOwnHold(t *testing.T) {
 // for find none.
 func TestARefusalSharesNoReadBegunBeforeIt(t *testing.T) {
 	const ws = "ws-made-up-burst"
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		credit := &timedCredit{takes: 100 * time.Millisecond,
 			standing:   map[string]store.CreditStanding{ws: {Headroom: []int64{7}}},
 			standingAt: map[string]store.CreditStanding{ws: {Headroom: []int64{7}, Marked: true}}}
@@ -1352,7 +1357,7 @@ func TestNoWorkspacesBurstStarvesAnothers(t *testing.T) {
 		{"two covered bursts beside short rows", two, covers, short, burstShort, 1},
 		{"two covered bursts beside rows that cover", two, covers, covers, burstRace, 2},
 	} {
-		synctest.Test(t, func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
 			credit := &timedCredit{takes: takes, standing: map[string]store.CreditStanding{other: x.rows},
 				standingAt: map[string]store.CreditStanding{other: short}}
 			for _, hot := range x.hots {
@@ -1426,7 +1431,7 @@ func TestACoveredRefusalsReReadWaitsItsTurn(t *testing.T) {
 		// and the last within their 2 s at 1.95 s: nine re-reads.
 		{30, 9},
 	} {
-		synctest.Test(t, func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
 			credit := &timedCredit{standing: map[string]store.CreditStanding{ws: {Headroom: []int64{hold, 0}}},
 				standingAt: map[string]store.CreditStanding{ws: {Headroom: []int64{7, 0}}}}
 			sh, alerts, _ := fundingShadow(t, credit, 5)
@@ -1467,7 +1472,7 @@ func TestACoveredRefusalsReReadWaitsItsTurn(t *testing.T) {
 // strong read.
 func TestAWorkspacesReadsAlternate(t *testing.T) {
 	const ws, hold, n = "ws-made-up-burst", 1000, 200
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		credit := &timedCredit{takes: 10 * time.Millisecond,
 			standing:   map[string]store.CreditStanding{ws: {Headroom: []int64{hold, 0}}},
 			standingAt: map[string]store.CreditStanding{ws: {Headroom: []int64{7, 0}}}}
@@ -1498,7 +1503,7 @@ func TestAWorkspacesReadsAlternate(t *testing.T) {
 // does not come say limiter and page, at the end of their wait; the others
 // are settled before it.
 func TestARefusalWhoseReadDoesNotComeInTimePages(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		credit := &timedCredit{standing: map[string]store.CreditStanding{}}
 		sh, alerts, _ := fundingShadow(t, credit, 5)
 		b, names := newBurst(t, sh), []string{}
@@ -1538,7 +1543,7 @@ func TestARefusalWhoseReadDoesNotComeInTimePages(t *testing.T) {
 func TestASlowSharedReadHoldsNobodyUp(t *testing.T) {
 	const slow, other, hold = "ws-made-up-slow", "ws-made-up-other", 1000
 	const takes, slowly = 10 * time.Millisecond, 1950 * time.Millisecond
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		credit := &timedCredit{takes: takes, slow: map[string]time.Duration{slow: slowly},
 			standing:   map[string]store.CreditStanding{slow: {Headroom: []int64{hold, 0}}, other: {Headroom: []int64{7}}},
 			standingAt: map[string]store.CreditStanding{slow: {Headroom: []int64{7, 0}}}}
@@ -1581,7 +1586,7 @@ func TestASlowSharedReadHoldsNobodyUp(t *testing.T) {
 // tokens after the empty bucket's, finds the five the bucket holds; the
 // other reads wait for the next.
 func TestALateTimerReadsNoMoreThanTheBucketHolds(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		credit := &timedCredit{standing: map[string]store.CreditStanding{}}
 		sh, _, _ := fundingShadow(t, credit, 5)
 		b, q := newBurst(t, sh), sh.funding
@@ -1623,7 +1628,7 @@ func TestTheRefusalsHeldAreBounded(t *testing.T) {
 		{"one workspace's", 1, fundingHeldEach + 3, fundingHeldEach},
 		{"nine workspaces'", 9, fundingHeldEach, fundingHeld},
 	} {
-		synctest.Test(t, func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
 			credit := &timedCredit{standing: map[string]store.CreditStanding{}}
 			sh, _, _ := fundingShadow(t, credit, 5)
 			b, names := newBurst(t, sh), []string{}
@@ -1663,7 +1668,7 @@ func TestTheRefusalsHeldAreBounded(t *testing.T) {
 // refusal; and none begins afterwards.
 func TestTheShadowsStopEndsTheWaits(t *testing.T) {
 	const covered, waiting, hold = "ws-made-up-covered", "ws-made-up-waiting", 1000
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		credit := &timedCredit{takes: 100 * time.Millisecond,
 			standing:   map[string]store.CreditStanding{covered: {Headroom: []int64{hold, 0}}},
 			standingAt: map[string]store.CreditStanding{covered: {Headroom: []int64{7, 0}}}}
@@ -1713,7 +1718,7 @@ func TestTheShadowsStopEndsTheWaits(t *testing.T) {
 // comes afterwards is not read. Each says limiter, and pages.
 func TestTheStoppedShadowBeginsNoReadWithTokens(t *testing.T) {
 	const ws, hold = "ws-made-up-covered", 1000
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		credit := &timedCredit{takes: 1500 * time.Millisecond,
 			standing:   map[string]store.CreditStanding{ws: {Headroom: []int64{hold, 0}}},
 			standingAt: map[string]store.CreditStanding{ws: {Headroom: []int64{7, 0}}}}
@@ -1779,33 +1784,35 @@ func TestACreditReadThatPanicsPages(t *testing.T) {
 	if dec == nil || dec.Reservation <= 7 {
 		t.Fatalf("the decision: %+v", dec)
 	}
-	for _, x := range []struct {
-		credit panickingCredit
-		note   string
-	}{
-		{panickingCredit{}, " funding=unread"},
-		{panickingCredit{rereadOnly: true}, " funding=covered race=unread"},
-		{panickingCredit{rereadOnly: true, marked: true}, " funding=marked lag=unread"},
-	} {
-		taken := &alerts{}
-		h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) {
-			cfg.Cache, cfg.Credit, cfg.Alert = keptCache{cfg.Cache}, x.credit, taken.raise
-		})
-		h.answer(answerWith(402, errorBody(402, creditRefusal, "Insufficient credits"), CreditRefusalReadHeader,
-			pythonReadOf(0, dec.Reservation)))
-		for n := 1; n <= 2; n++ {
-			if rec := h.send(t, c); rec.Code != 402 {
-				t.Errorf("%s: the enclave got %d", x.note, rec.Code)
-			}
-			got, paged := h.edge.DecideShadowCounts().Classes, taken.taken()[AlertWouldAdmit]
-			if got[fundingCandidate] != n || len(got) != 1 || len(paged) != 1 || !strings.HasSuffix(paged[0], x.note) {
-				t.Errorf("%s: classes %v alerts %q", x.note, got, paged)
-			}
-			if q := h.edge.full.funding; q.held != 0 || len(q.lanes) != 0 {
-				t.Errorf("%s: %d refusal(s) still held", x.note, q.held)
+	bubble.Test(t, func(t *testing.T) {
+		for _, x := range []struct {
+			credit panickingCredit
+			note   string
+		}{
+			{panickingCredit{}, " funding=unread"},
+			{panickingCredit{rereadOnly: true}, " funding=covered race=unread"},
+			{panickingCredit{rereadOnly: true, marked: true}, " funding=marked lag=unread"},
+		} {
+			taken := &alerts{}
+			h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) {
+				cfg.Cache, cfg.Credit, cfg.Alert = keptCache{cfg.Cache}, x.credit, taken.raise
+			})
+			h.answer(answerWith(402, errorBody(402, creditRefusal, "Insufficient credits"), CreditRefusalReadHeader,
+				pythonReadOf(0, dec.Reservation)))
+			for n := 1; n <= 2; n++ {
+				if rec := h.send(t, c); rec.Code != 402 {
+					t.Errorf("%s: the enclave got %d", x.note, rec.Code)
+				}
+				got, paged := h.edge.DecideShadowCounts().Classes, taken.taken()[AlertWouldAdmit]
+				if got[fundingCandidate] != n || len(got) != 1 || len(paged) != 1 || !strings.HasSuffix(paged[0], x.note) {
+					t.Errorf("%s: classes %v alerts %q", x.note, got, paged)
+				}
+				if q := h.edge.full.funding; q.held != 0 || len(q.lanes) != 0 {
+					t.Errorf("%s: %d refusal(s) still held", x.note, q.held)
+				}
 			}
 		}
-	}
+	})
 }
 
 // TestAFollowedBurstIsSettledNotPaged: through the edge, at the default five
@@ -1816,10 +1823,10 @@ func TestAFollowedBurstIsSettledNotPaged(t *testing.T) {
 	const n = 30
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		credit := &fakeCredit{standing: store.CreditStanding{Headroom: []int64{0, 0}}}
 		taken := &alerts{}
-		h := newFullEdge(t, f, c, newLocalPython(), func(cfg *DecideShadowConfig) {
+		h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) {
 			cfg.Cache, cfg.Credit, cfg.Alert, cfg.ReadsPerSecond = keptCache{cfg.Cache}, credit, taken.raise, 0
 		})
 		h.answer(answerWith(402, errorBody(402, creditRefusal, "Insufficient credits")))
@@ -1850,9 +1857,9 @@ func TestAWaitingRefusalHoldsNoJobAndNoBytes(t *testing.T) {
 	const n = 10
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		taken := &alerts{}
-		h := newFullEdge(t, f, c, newLocalPython(), func(cfg *DecideShadowConfig) {
+		h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) {
 			cfg.Cache, cfg.Credit, cfg.Alert, cfg.ReadsPerSecond, cfg.Jobs = keptCache{cfg.Cache}, &fakeCredit{}, taken.raise,
 				1e-9, 1
 		})
@@ -1901,9 +1908,9 @@ func (c heldCache) EvictWorkspace(string) { <-c.let }
 func TestTheStopReadsTheRefusalsStillCompared(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		let, taken := make(chan struct{}), &alerts{}
-		h := newFullEdge(t, f, c, newLocalPython(), func(cfg *DecideShadowConfig) {
+		h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) {
 			cfg.Cache, cfg.Alert = heldCache{cfg.Cache, let}, taken.raise
 			cfg.Credit = &fakeCredit{standing: store.CreditStanding{Headroom: []int64{0, 0}}}
 		})

@@ -18,15 +18,19 @@ Two deliberate properties:
   hard-requires `google-api-core`. A non-GCP deployment should not need the
   Google client libraries installed at all, so the import sits behind a cached
   helper that degrades to "no Google types" when they are absent.
-* **Semantics are preserved exactly.** The transient set is the same six types
-  the drain already parks on, and `Aborted` remains the sole conflict type.
-  This is a refactor; the park-vs-error policy keys off exactly what it did
-  before.
+* **Retry vs. uncertain outcome semantics are explicit.** The transient set
+  contains the six retryable backend types (`Aborted` remains the sole conflict
+  type). Paths that must avoid consuming attempts or misclassifying ambiguous
+  outcomes (the settle outbox apply/drain and zero-reap paths) use
+  `uncertain_store_error_types()`, which extends `transient_store_error_types()`
+  with SDK `Unknown` and SDK `Cancelled` while keeping application cancellation
+  and deterministic store rejections separate.
 """
 
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Any
 
 
 class StoreError(Exception):
@@ -91,14 +95,38 @@ class CreditHeadroomRaced(StoreUnavailable):
 
 
 class LeasedOutcomeUnknown(StoreError):
-    """A leased authorization's insert answered with a transient error and
-    no read-back proved the row landed: it may have, or may still land. The
-    caller keeps the hold the lease granted, which a row that lands uses
-    and a lease ends uncharged at its end of life otherwise."""
+    """A leased authorization's insert failed after its client could have
+    sent a commit, and no read-back established an unsettled authorization
+    belonging to this attempt; or a checked replay found an inconsistent or
+    unreadable reservation binding (`reason` says which).
 
-    def __init__(self, authorization_id: str) -> None:
-        super().__init__(f"leased insert outcome unknown for {authorization_id}")
+    When `commit_could_be_sent` is True (the default), a commit of this attempt
+    may have landed or may still land, so the caller keeps the hold the lease
+    granted; otherwise the lease's owner releases it uncharged once its end of
+    life and grace have passed. When `commit_could_be_sent` is False, a checked
+    replay failed before any commit of this attempt could have been sent (or
+    during an ordinary atomic replay or read-only lookup), so the caller
+    releases only this attempt's fresh lease hold and leaves any existing
+    authorization's hold untouched.
+    """
+
+    def __init__(
+        self,
+        authorization_id: str,
+        *,
+        reason: str = "insert_outcome_unknown",
+        commit_could_be_sent: bool = True,
+    ) -> None:
+        if reason == "replay_reservation_mismatch":
+            detail = f"authorization replay reservation mismatch for {authorization_id}"
+        elif reason == "insert_outcome_unknown":
+            detail = f"leased insert outcome unknown for {authorization_id}"
+        else:
+            detail = f"authorization outcome unavailable ({reason}) for {authorization_id}"
+        super().__init__(detail)
         self.authorization_id = authorization_id
+        self.reason = reason
+        self.commit_could_be_sent = commit_could_be_sent
 
 
 class DeferredSettlementCapReached(StoreError):
@@ -115,6 +143,47 @@ class DeferredSettlementCapReached(StoreError):
     to tell it apart from "the local balance refused" without matching on
     message text — the two lead to opposite responses.
     """
+
+
+class ZeroReapIntentConflict(StoreError):
+    """A zero-reap settle transaction found a conflicting or abandoned outbox intent."""
+
+
+class ZeroReapAsyncIntentPresent(StoreError):
+    """An older-wire zero-reap settle found an accepted async-v1 intent that owns the generation."""
+
+    def __init__(self, intent: Any) -> None:
+        super().__init__("accepted async-v1 settlement intent owns this generation")
+        self.intent = intent
+
+
+class ZeroReapIntentSuperseded(StoreError):
+    """A drain zero-reap settle found newer frozen inputs in the claimed intent row."""
+
+    def __init__(self, intent: Any) -> None:
+        super().__init__("claimed settlement intent inputs were refreshed before claim")
+        self.intent = intent
+
+
+class ZeroReapIntentLeaseLost(StoreError):
+    """A drain zero-reap settle no longer holds an active pending lease on its intent."""
+
+
+class LeasedAuthorizationSettled(StoreError):
+    """A leased finalize missed its settled=false authorization guard: another
+    terminal of the same hold committed after the caller read the row open.
+    `authorization` is the row as that terminal left it."""
+
+    def __init__(self, authorization: Any, message: str = "leased authorization already settled") -> None:
+        super().__init__(message)
+        self.authorization = authorization
+
+
+class ZeroReapAuthorizationSettled(LeasedAuthorizationSettled):
+    """A leased finalize missed its settled=false authorization guard against a marked zero-reap row."""
+
+    def __init__(self, authorization: Any) -> None:
+        super().__init__(authorization, "leased authorization already settled with zero-reap mark")
 
 
 @lru_cache(maxsize=1)
@@ -177,10 +246,13 @@ def _postgres_error_types() -> tuple[tuple[type[Exception], ...], tuple[type[Exc
 
 @lru_cache(maxsize=1)
 def transient_store_error_types() -> tuple[type[Exception], ...]:
-    """Types meaning "the write did not land; try again later".
+    """Retryable backend error types (transport unavailability, overload, or conflict).
 
-    Returned as a tuple so it can be used directly in an `except` clause,
-    which is how the settle-outbox drain consumes it.
+    Returned as a tuple so callers can use it directly in an `except` clause.
+    A transient error does not guarantee a write failed to commit; paths that
+    must treat ambiguous read/write outcomes as uncertain without spending
+    attempts (the settle-outbox apply/drain and zero-reap paths) use
+    `uncertain_store_error_types()` instead.
     """
     google_transient, _ = _google_error_types()
     postgres_transient, _ = _postgres_error_types()
@@ -190,6 +262,37 @@ def transient_store_error_types() -> tuple[type[Exception], ...]:
         *google_transient,
         *postgres_transient,
     )
+
+
+@lru_cache(maxsize=1)
+def _uncertain_store_sdk_types() -> tuple[type[Exception], ...]:
+    """SDK exception classes whose storage read or write outcome is uncertain.
+
+    Covers RPC-level Unknown and SDK Cancelled only; Python application
+    cancellation (asyncio.CancelledError, concurrent.futures.CancelledError)
+    is deliberately excluded.
+    """
+    try:
+        from google.api_core.exceptions import Cancelled, Unknown
+    except ImportError:  # pragma: no cover - only hit without SDK deps
+        return ()
+    return (Unknown, Cancelled)
+
+
+@lru_cache(maxsize=1)
+def uncertain_store_error_types() -> tuple[type[Exception], ...]:
+    """Single tuple of uncertain store errors for zero-reap and drain paths.
+
+    Includes transient_store_error_types() plus SDK Unknown and SDK Cancelled.
+    Preserves intentional conflicts, deterministic store rejections, and
+    genuine application cancellation semantics.
+    """
+    return (*transient_store_error_types(), *_uncertain_store_sdk_types())
+
+
+def is_uncertain_store_error(exc: BaseException) -> bool:
+    """True when a typed-store read or write failed with an uncertain outcome."""
+    return isinstance(exc, uncertain_store_error_types())
 
 
 @lru_cache(maxsize=1)
@@ -289,3 +392,23 @@ def is_duplicate_key_error(exc: BaseException) -> bool:
     # can import it and plain `Exception` when it cannot, and in the latter case
     # there is no type left to match on.
     return type(exc).__name__ in ("AlreadyExists", "FakeAlreadyExists")
+
+
+@lru_cache(maxsize=1)
+def precondition_store_error_types() -> tuple[type[Exception], ...]:
+    """Types meaning a conditional write failed its precondition (e.g. lost race)."""
+    types: list[type[Exception]] = []
+    try:
+        from google.api_core.exceptions import FailedPrecondition
+    except ImportError:  # pragma: no cover - only hit without GCP deps
+        pass
+    else:
+        types.append(FailedPrecondition)
+    return tuple(types)
+
+
+def is_precondition_error(exc: BaseException) -> bool:
+    """True when a conditional store write failed its row-count or state guard."""
+    if isinstance(exc, precondition_store_error_types()):
+        return True
+    return type(exc).__name__ in ("FailedPrecondition", "FakeFailedPrecondition")

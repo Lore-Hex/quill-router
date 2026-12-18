@@ -240,17 +240,28 @@ def _modern_standard_rows(md: str) -> list[list[str]]:
 def _modern_video_prices(md: str) -> dict[str, dict[str, int]]:
     video = _section(md, "## Video generation models", "## Image generation models")
     pricing = _section(video, "### Pricing", "### Billing rules")
-    rows = _table(_section(pricing, "**Input without video**", "**Input with video**"), 5)
-    if rows[:2] != [["Model", "Online inference", "", "", "Offline inference"],
-                    ["", "480p and 720p", "1080p", "4K", ""]]:
+    section = _section(pricing, "**Input without video**", "**Input with video**")
+    header = next((line for line in section.splitlines() if line.startswith("|")), "")
+    width = header.count("|") - 1
+    if width not in (5, 6):
+        raise RuntimeError("byteplus: video pricing columns changed")
+    rows = _table(section, width)
+    base_columns = ["480p and 720p"] if width == 5 else ["480p", "720p"]
+    if rows[:2] != [["Model", "Online inference", *([""] * (width - 3)), "Offline inference"],
+                    ["", *base_columns, "1080p", "4K", ""]]:
         raise RuntimeError("byteplus: video pricing columns changed")
     prices = {}
-    for native, base, high, _four_k, _offline in rows[2:]:
+    for native, *base, high, _four_k, _offline in rows[2:]:
         if native not in VIDEO_MODELS:
             continue
         if native in prices:
             raise RuntimeError("byteplus: conflicting video tariff")
-        rates = dict.fromkeys(("480p", "720p"), _usd(_dollar_price(base)))
+        # The gateway bills both base resolutions at the same rate. Do not
+        # publish either if the independently quoted prices ever diverge.
+        base_rates = {_usd(_dollar_price(cell)) for cell in base}
+        if len(base_rates) != 1:
+            raise RuntimeError("byteplus: different 480p and 720p tariffs")
+        rates = dict.fromkeys(("480p", "720p"), base_rates.pop())
         if high != "Not supported":
             rates["1080p"] = _usd(_dollar_price(high))
         if any(rate <= 0 for rate in rates.values()):
@@ -362,12 +373,12 @@ def square_image_price(md: str, native: str) -> int:
     price = rows[0][2].strip()
     if native == "dola-seedream-5-0-pro-260628":
         price = price.replace("\\-", "-").replace("\\>", ">")
-        generation, separator, _ = price.partition("<br><br>* Layer decomposition:")
-        if not separator:
+        sections = re.split(r"<br><br>\s*(?:\* )?Layer decomposition:", price)
+        if len(sections) != 2 or price.count("Single-image generation:") != 1:
             raise RuntimeError("byteplus: missing independent Pro single-image price")
         match = re.fullmatch(
-            r"\* Single-image generation:<br><br>\s*\* P ≤ 2\.61 million \(1\.5K or lower\): \$[\d.]+"
-            r"<br><br>\s*\* P > 2\.61 million \(higher than 1\.5K\): \$(\d+(?:\.\d+)?)", generation,
+            r"(?:\* )?Single-image generation:(?:<br>){2,3}\s*\* P ≤ 2\.61 million \(1\.5K or lower\): \$\d+(?:\.\d+)?"
+            r"<br><br>\s*\* P > 2\.61 million \(higher than 1\.5K\): \$(\d+(?:\.\d+)?)", sections[0],
         )
     else:
         match = re.fullmatch(r"\$(\d+(?:\.\d+)?)", price)

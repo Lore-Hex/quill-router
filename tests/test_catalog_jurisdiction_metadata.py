@@ -17,7 +17,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.fixture_routes import drop_routes, serve_on_fixture_route
-from tests.provider_holds import vendor_prefixes_on_reviewed_hold
+from tests.provider_holds import (
+    manifest_rows,
+    row_delisted_by_refresh,
+    vendor_prefixes_on_reviewed_hold,
+)
 from trusted_router import routing
 from trusted_router.catalog import MODELS, PROVIDERS, model_to_openrouter_shape
 from trusted_router.catalog_data import (
@@ -196,9 +200,22 @@ def test_model_origins_describe_vendors_the_catalog_serves_today() -> None:
     # A vendor dark only because a reviewed hold keeps its routes dark is held,
     # not gone: keep its origin row for when the hold is cleared.
     served = set(_vendor_prefix_counts()) | vendor_prefixes_on_reviewed_hold()
-    unused = sorted(prefix for prefix in MODEL_ORIGINS if prefix not in served)
-
-    assert unused == [], f"MODEL_ORIGINS rows for vendors with no model served today: {unused}"
+    # Keep reviewed provenance for tombstones, not just the currently
+    # serving spelling of a lab. A newly lost family, a missing manifest or
+    # even one still-listed row with no serving route must keep alerting.
+    reviewed_last_miss = {
+        "Sao10K": "2026-11-26",
+        "minimaxai": "2026-11-27",
+        "kwaipilot": "2026-12-15",
+    }
+    unused = MODEL_ORIGINS.keys() - served
+    assert unused <= reviewed_last_miss.keys(), f"Unreviewed origin losses: {sorted(unused)}"
+    if unused:
+        rows = [row for path in _PROVIDER_MODELS_DIR.glob("*.json") for row in manifest_rows(path.stem)]
+        for prefix in unused:
+            family = [row for row in rows if row["id"].startswith(prefix + "/")]
+            assert family and all(row_delisted_by_refresh(row) for row in family), prefix
+            assert max(row["missing_since"] for row in family) == reviewed_last_miss[prefix], prefix
 
 
 @pytest.mark.parametrize(("model_id", "country", "source"), [

@@ -16,6 +16,7 @@ import logging
 from typing import Any
 
 from trusted_router.errors import api_error
+from trusted_router.safe_logging import safe_log
 from trusted_router.synthetic.alerts import ops_alert
 from trusted_router.types import ErrorType
 
@@ -37,7 +38,12 @@ def abuse_paused(workspace: Any) -> bool:
 def refuse_topup_if_abuse_paused(workspace: Any) -> None:
     """Raise a 403 before a checkout is created for an abuse-latched workspace."""
     if workspace is not None and abuse_paused(workspace):
-        log.warning("paused_topup.refused", extra={"workspace_id": getattr(workspace, "id", "")})
+        safe_log(
+            log,
+            logging.WARNING,
+            "paused_topup.refused",
+            extra={"workspace_id": getattr(workspace, "id", "")},
+        )
         raise api_error(
             403,
             BILLING_PAUSED_MESSAGE,
@@ -75,5 +81,5 @@ def alert_held_topup(
         )
         return True
     except Exception:  # noqa: BLE001 - observation after a committed credit
-        log.warning("paused_topup.alert_failed", exc_info=True)
+        safe_log(log, logging.WARNING, "paused_topup.alert_failed", exc_info=True)
         return False

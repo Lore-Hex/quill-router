@@ -124,7 +124,7 @@ jobs:
         run: cp .test_durations-oracle durations-${{ matrix.shard }}.json
       - name: Frozen-main proof matrix without coverage
         run: >-
-          uv run pytest -q -n 4 --dist loadgroup
+          timeout -k 30 2400 uv run pytest -q -n 4 --dist loadgroup
           -m proof_oracle tests/test_async_settle_proof_oracle.py tests/test_async_settle_shadow_v2_gate_window.py
           --splits 8 --group ${{ matrix.shard }}
           --splitting-algorithm least_duration

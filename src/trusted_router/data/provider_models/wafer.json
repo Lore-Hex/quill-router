@@ -2,10 +2,10 @@
   "_about": "Provider-native supplement for Wafer serverless API. Refreshed hourly from Wafer's OpenAI-compatible /v1/models feed.",
   "provider": "wafer",
   "source": "https://pass.wafer.ai/v1/models",
-  "generated_at": "2026-12-13T20:56:35Z",
+  "generated_at": "2026-12-18T03:16:37Z",
   "price_scale": "microdollars_per_million",
   "zdr_header": "Wafer-ZDR: required",
-  "model_count": 19,
+  "model_count": 20,
   "models": [
     {
       "id": "minimax/minimax-m3",
@@ -443,6 +443,25 @@
       "input_token_price_per_m": 1800000,
       "output_token_price_per_m": 8100000,
       "cached_input_token_price_per_m": 180000
+    },
+    {
+      "id": "deepseek/deepseek-v4.1-flash-1214",
+      "upstream_id": "DeepSeek-V4.1-Flash-1214",
+      "display_name": "DeepSeek-V4.1-Flash-1214",
+      "endpoints": [
+        "chat/completions"
+      ],
+      "zdr_supported": true,
+      "supported_features": [
+        "tools",
+        "json-mode",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "context_length": 1048576,
+      "input_token_price_per_m": 70000,
+      "output_token_price_per_m": 500000,
+      "cached_input_token_price_per_m": 6500
     }
   ]
 }

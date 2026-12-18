@@ -334,7 +334,7 @@ def test_gateway_authorize_honors_models_and_provider_filters(
         configured = local_client.put(
             f"/v1/byok/providers/{provider}",
             headers={"x-trustedrouter-user": "alice@example.com"},
-            json={"secret_ref": f"env://{provider.upper()}_API_KEY"},
+            json={"api_key": "synthetic-byok-routing-key"},
         )
         assert configured.status_code == 201, configured.text
 
@@ -409,7 +409,7 @@ def test_gateway_authorize_top_level_no_fallbacks_ignores_stale_alternatives(
     configured = local_client.put(
         "/v1/byok/providers/deepinfra",
         headers={"x-trustedrouter-user": "alice@example.com"},
-        json={"secret_ref": "env://DEEPINFRA_API_KEY"},
+        json={"api_key": "synthetic-byok-routing-key"},
     )
     assert configured.status_code == 201, configured.text
 
@@ -471,7 +471,7 @@ def test_gateway_no_fallbacks_selects_an_eligible_provider_for_exact_model(
     configured = local_client.put(
         f"/v1/byok/providers/{eligible_provider}",
         headers={"x-trustedrouter-user": "exact-model@example.com"},
-        json={"secret_ref": f"env://{eligible_provider.upper()}_API_KEY"},
+        json={"api_key": "synthetic-byok-routing-key"},
     )
     assert configured.status_code == 201, configured.text
 

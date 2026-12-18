@@ -7,18 +7,30 @@ documentation:
     Settle and refund returned more 503s than the app marked as designed and
     retryable, or the app marked more than they returned. The snapshot
     settle (services/async_settle_handler.py, unavailable) answers 503 with
-    Retry-After for designed reasons, among them finish_unconfirmed and
-    transient_store_error, and writes one line for each; a settle priced
-    from the catalog (no snapshot) answers the same 503 and line,
-    reason=endpoint_not_in_this_catalog, when its authorized endpoint is
-    missing from this revision's catalog during a rollout:
+    Retry-After for designed reasons, among them finish_unconfirmed,
+    lease_recorded, and transient_store_error, and writes one line for each;
+    a settle priced from the catalog (no snapshot) answers the same 503 and
+    line, reason=endpoint_not_in_this_catalog, when its authorized endpoint
+    is missing from this revision's catalog during a rollout:
     async_settle.unavailable from
-    trusted_router.services.async_settle_handler, counted by
-    trustedrouter_gateway_settle_unavailable_503 ("TR Gateway: settle
-    unavailable surge" pages on more than two of those in ten minutes or
-    more than five in an hour). The gateway retries the same settlement
-    identity, and its intent stays with the gateway and the settle outbox
-    until a 200, so a marked 503 is backpressure, not a lost charge. The
+    trusted_router.services.async_settle_handler, counted for every reason
+    by trustedrouter_gateway_settle_unavailable_503. This comparison still
+    counts lease_recorded (the fast path acknowledged the terminal durably for
+    the lease to decide, through the drain log, the owner's own record
+    acknowledged after its cutoff, or a peer path that appended, and the
+    lease's auditor books the winning outcome in lease order; the submitted
+    terminal's charge is not guaranteed to win, as an earlier refund or reap
+    can, and the outcome is decided by the lease rather than lost; the
+    router's own outbox row, if one exists, resolves once the lease reports
+    the outcome, while a fresh synchronous attempt has no row yet until a
+    retry resolves it or a later enqueue makes one), while
+    "TR Gateway: settle unavailable surge" reads
+    trustedrouter_gateway_settle_unavailable_surge_503, which leaves exact
+    reason=lease_recorded out and pages on more than two other marked lines in
+    ten minutes or more than five in an hour. The gateway retries the same
+    settlement identity, and its intent stays with the gateway (and the settle
+    outbox, once written) until a 200, so a marked 503 is backpressure, not a
+    lost charge. The
     same line is written for a refund 503, so the 503s counted here are
     settle and refund together (trustedrouter_gateway_settle_503); a refund
     503 also pages at once on "TR Gateway: billing path 5xx", which sets

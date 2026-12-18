@@ -438,6 +438,8 @@ def test_choose_page_embeds_the_triangle_app(client: TestClient) -> None:
     assert "Tinfoil first" not in response.text
     assert "providers such as" not in response.text
     assert "trustedrouter/confidential" in response.text
+    assert "trustedrouter/trusted" in response.text
+    assert "trustedrouter/zdr" not in response.text
     assert "trustedrouter/fast" in response.text
     assert "trustedrouter/eu" in response.text
     assert "trustedrouter/synth" in response.text
@@ -462,7 +464,7 @@ def test_choose_app_static_asset_is_served(client: TestClient) -> None:
     assert 'id="providerCount"' in response.text
     assert "/static/fonts/pelikan.css?v=1" in response.text
     assert "/static/choose-app.css?v=9" in response.text
-    assert "/static/choose-app.js?v=18" in response.text
+    assert "/static/choose-app.js?v=19" in response.text
     assert '<h2 id="chartTitle">Intelligence, cost &amp; speed</h2>' in response.text
     assert "https://epoch.ai/eci" in response.text
     assert 'id="routeSearch"' in response.text
@@ -645,8 +647,10 @@ def test_public_model_detail_lists_distinct_serving_providers(
         if endpoint.usage_type == "Credits"
     }
     assert "kimi" in expected_providers
+    soup = BeautifulSoup(response.text, "html.parser")
     for provider in expected_providers:
-        assert BeautifulSoup(response.text, "html.parser").select_one(f'tr#provider-{provider}-details a[href="/providers/{provider}"]') is not None
+        page = "coreweave" if provider == "wandb" else provider
+        assert soup.select_one(f'tr#provider-{provider}-details a[href="/providers/{page}"]') is not None
 
 
 def test_byok_only_model_page_reports_no_credits_route(
@@ -743,9 +747,8 @@ def test_single_provider_model_shows_provider_posture_not_variation(
 def test_phala_pages_do_not_claim_verified_provider_e2ee(
     client: TestClient, monkeypatch: MonkeyPatch
 ) -> None:
-    # A model on a Phala Confidential AI route (the phala/* upstream namespace),
-    # a fixture route: Phala lists none today, and the pass-through routes it
-    # does list, GLM 5.2's among them, claim no privacy at all.
+    # A chat route bearing the phala/* namespace alone never earns the badge.
+    drop_routes(monkeypatch, "qwen/qwen3-embedding-8b-phala")
     serve_on_fixture_route(
         monkeypatch, "fixture/phala-confidential", "phala", author="phala",
         upstream_id="phala/fixture-confidential",
@@ -795,8 +798,10 @@ def test_public_meta_model_detail_renders_orchestration_components(
 
 @pytest.mark.catalog_as_built
 def test_public_k3_combo_pages_render_exact_graphs(
-    client: TestClient,
+    client: TestClient, monkeypatch: MonkeyPatch,
 ) -> None:
+    # Preserve the full graph assertion independently of Atlas inventory.
+    serve_on_fixture_route(monkeypatch, "xiaomi/mimo-v2.5-pro", "atlas-cloud", author="xiaomi")
     prometheus = client.get("/models/trustedrouter/prometheus-2.0")
     assert prometheus.status_code == 200
     assert "TrustedRouter Prometheus 2.0" in prometheus.text
@@ -831,6 +836,19 @@ def test_public_k3_combo_pages_render_exact_graphs(
     assert "TrustedRouter Plato Pro 2.0" in plato.text
     assert "z-ai/glm-5.2" in plato.text
     assert "trustedrouter/prometheus-2.0" in plato.text
+
+
+@pytest.mark.catalog_as_built
+def test_public_prometheus_omits_delisted_mimo(client: TestClient, monkeypatch: MonkeyPatch) -> None:
+    from trusted_router.catalog import MODELS
+
+    model = "xiaomi/mimo-v2.5-pro"
+    drop_routes(monkeypatch, model)
+    monkeypatch.delitem(MODELS, model, raising=False)
+    page = client.get("/models/trustedrouter/prometheus-2.0")
+    assert page.status_code == 200
+    assert model not in page.text
+    assert "moonshotai/kimi-k3" in page.text
 
 
 def test_public_athena_model_detail_hides_orchestration_components(client: TestClient) -> None:

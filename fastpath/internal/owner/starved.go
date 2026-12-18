@@ -17,8 +17,8 @@ import (
 // asked (store.RefusedFloor), or because its leases already hold its
 // allowance (store.RefusedAllowance), the headroom that refusal read is
 // under the request's hold, and what the leases too small for it hold
-// beyond what they consumed would make up the difference. An ask is sized for the shard's
-// recent spend, not the request, so a refusal alone does not mean the
+// beyond what they consumed would make up the difference. An ask can be
+// for more than the request (TopUps), so a refusal alone does not mean the
 // synchronous path cannot take the request; the headroom does. The money the
 // request needs is then split: part is the free room of a lease too small
 // for the request, part is outside leases, too little for it. Python

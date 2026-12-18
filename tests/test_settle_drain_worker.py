@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import ast
+import concurrent.futures
 import datetime as dt
 import hashlib
 import inspect
 import json
 import logging
+import math
 import threading
 import time
 from collections import Counter
@@ -17,6 +19,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
+from tests import drain_pass_clock
 from tests.drain_pass_clock import PassClock, injected_pass_time
 from tests.route_inventory import effective_routes
 from tests.test_async_settle_drain import seed
@@ -34,6 +37,26 @@ from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
 PINS = dict(settle_outbox_poll_interval_seconds=1, settle_outbox_pass_budget_seconds=2,
             settle_outbox_lease_seconds=30, settle_outbox_worker_concurrency=4,
             settle_outbox_claim_batch=4, settle_outbox_health_publish_interval_seconds=1)
+
+
+@pytest.fixture(autouse=True)
+def leases_and_reads_stand_still(monkeypatch, shadow_deadline_clock):
+    """A row's lease is written and checked by the UTC clock, and a health read
+    has 500 ms of the store's clock. In this file only a test moves either: a
+    slow runner ends neither. The test's own monkeypatch, so that what a test
+    sets over these is undone before they are."""
+    from trusted_router import storage_gcp_settle_outbox as adapter
+
+    began = dt.datetime.now(dt.UTC)
+
+    class DateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return began
+
+    stamp = began.replace(microsecond=0).isoformat().replace('+00:00', 'Z')
+    monkeypatch.setattr(worker, 'dt', SimpleNamespace(datetime=DateTime, UTC=dt.UTC))
+    monkeypatch.setattr(adapter, '_iso_now', lambda: stamp)
 
 
 def config(**overrides):
@@ -164,6 +187,9 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
                           ("/docs/deepseek-harness", "deepseek_harness_docs"),
                           ("/docs/gomodel", "gomodel_docs"),
                           ("/docs/agentrun", "agentrun_docs"),
+                          ("/docs/term-llm", "term_llm_docs"),
+                          ("/docs/freefall", "freefall_docs"),
+                          ("/docs/open-multi-agent", "open_multi_agent_docs"),
                           ("/docs/cut-llm-api-costs", "cut_llm_api_costs_docs"),
                           ("/llm-gateway-pricing", "llm_gateway_pricing"),
                           ("/api/docs", "legacy_api_reference"),
@@ -390,23 +416,108 @@ def test_fast_off_is_idle_healthy_and_logs_once(monkeypatch, caplog):
 
 
 def test_worker_runs_publishes_and_shutdown_is_prompt(fake_store, monkeypatch):
-    published = threading.Event()
+    monkeypatch.setattr(worker, "_STARTED_WORKERS", [])
+    published, loop_waiting = threading.Event(), threading.Event()
+    events, woken, loop_threads, monitor_threads, sleeps = [], [], [], [], []
+    joins = []
     original = worker.publish_health
+
     def publish(db):
         result = original(db)
         published.set()
         return result
+
+    class TrackedEvent(threading.Event):
+        def wait(self, timeout=None):
+            if threading.current_thread().name == "settle-drain-loop" and published.is_set():
+                loop_waiting.set()
+            result = threading.Event.wait(self, 120)
+            if threading.current_thread().name == "settle-drain-loop":
+                woken.append(result)
+            return result
+
+    class TrackedThread(threading.Thread):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            if self.name == "settle-drain-loop":
+                loop_threads.append(self)
+            elif self.name == "settle-drain-monitor":
+                monitor_threads.append(self)
+
+        def join(self, timeout=None):
+            # The first event the app makes is the one that stops both threads.
+            joins.append((self.name, events[0].is_set(), timeout))
+            super().join(120)
+
+    def make_event():
+        event = TrackedEvent()
+        events.append(event)
+        return event
+
+    monkeypatch.setattr(time, "sleep", sleeps.append)
     monkeypatch.setattr(worker, "publish_health", publish)
-    with TestClient(create_app(config(), configure_store_arg=False, init_observability=False)) as client:
-        assert published.wait(2)
-        assert time.time() - read_health(fake_store[1])["observed_at"] < 2
-        assert client.get("/health").status_code == 200
-        started = time.monotonic()
-    assert time.monotonic() - started < .5
+    monkeypatch.setattr(worker, "SHUTDOWN_JOIN_SECONDS", 120.0)
+    monkeypatch.setattr(worker, "threading", SimpleNamespace(
+        Event=make_event, Lock=threading.Lock, Thread=TrackedThread,
+    ))
+    before = time.time()
+    try:
+        with injected_pass_time(monkeypatch):
+            with TestClient(create_app(config(), configure_store_arg=False, init_observability=False)) as client:
+                assert published.wait(120)
+                after = time.time()
+                assert before <= read_health(fake_store[1])["observed_at"] <= after
+                assert client.get("/health").status_code == 200
+                assert loop_waiting.wait(120)
+                assert joins == [] and woken.count(True) == 0
+        # Both were told to stop before either was waited for, and that woke
+        # the loop from its poll.
+        assert joins == [("settle-drain-monitor", True, worker.MONITOR_INTERVAL_SECONDS * 2),
+                         ("settle-drain-loop", True, 120.0)]
+        assert len(loop_threads) == 1 and not loop_threads[0].is_alive()
+        assert woken and woken[-1] is True
+    finally:
+        for event in events:
+            event.set()
+        for thread in loop_threads + monitor_threads:
+            threading.Thread.join(thread, 120)
+    assert sleeps == []  # A stop ends the loop's event waits, not a sleep.
+
+
+@pytest.mark.parametrize(
+    ("took", "waits"), [(0.3, 0.7), (1.0, 0.0), (2.5, 0.0)], ids=["short", "whole", "longer"],
+)
+def test_a_pass_spends_the_poll_interval(monkeypatch, took, waits):
+    """The next pass begins an interval after this one began, not after it ended."""
+    now, waited = [100.53125], []
+
+    def one_pass(*_args, **_kwargs):
+        now[0] += took
+
+    class Stop(threading.Event):
+        def wait(self, timeout=None):
+            waited.append(timeout)
+            now[0] += timeout
+            if len(waited) == 2:
+                self.set()
+            return self.is_set()
+
+    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: now[0], time=time.time))
+    monkeypatch.setattr(worker, "drain_pass", one_pass)
+    worker.run_worker(config(settle_outbox_poll_interval_seconds=1.0), Stop())
+    assert waited == pytest.approx([waits, waits])
+
+
+class InstantStop(threading.Event):
+    """A stop event whose wait between two passes takes no real time."""
+
+    def wait(self, timeout=None):
+        assert timeout is not None and timeout >= 0
+        return self.is_set()
 
 
 def test_failed_pass_recovers_without_publishing_failure(fake_store, monkeypatch):
-    stop = threading.Event()
+    stop = InstantStop()
     calls = []
     original = worker.drain_pass
     def run(*args, **kwargs):
@@ -457,40 +568,65 @@ def test_busy_pass_publishes_without_hiding_backlog(fake_store, monkeypatch):
 
 
 def test_stalled_apply_stops_publication_and_bounded_shutdown(fake_store, monkeypatch):
+    monkeypatch.setattr(worker, "_STARTED_WORKERS", [])
     seed(fake_store[0], 2)
     for i, row in enumerate(fake_store[1].settle_outbox.values()):
         row["queue_shard"] = i
+    started = 100.53125
+    clock = [started]
     entered, release = threading.Event(), threading.Event()
-    calls = []
+    calls, joins, loop_threads = [], [], []
+
     def apply(row):
         calls.append(row)
         if len(calls) == 2:
             entered.set()
-            assert release.wait(5)
+            assert release.wait(120)
         return ApplyOutcome.SETTLED_NOW
+
+    class TrackedThread(threading.Thread):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            if self.name == "settle-drain-loop":
+                loop_threads.append(self)
+
+        def join(self, timeout=None):
+            if self.name == "settle-drain-loop":
+                joins.append(timeout)
+                if timeout is not None and not release.is_set():
+                    return
+            super().join(120 if timeout is None else timeout)
+
+    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+    monkeypatch.setattr(worker, "threading", SimpleNamespace(
+        Event=threading.Event, Lock=threading.Lock, Thread=TrackedThread,
+    ))
     monkeypatch.setattr(drain, "apply_frozen_settle", apply)
     monkeypatch.setattr(worker, "SHUTDOWN_JOIN_SECONDS", .05)
     monkeypatch.setattr(worker, "monitor_worker", lambda *args: None)
     app = create_app(config(settle_outbox_worker_concurrency=1).model_copy(update={"settle_outbox_stall_seconds": .1}), configure_store_arg=False, init_observability=False)
     try:
         with TestClient(app) as client:
-            assert entered.wait(2)
+            assert entered.wait(120)
             before = read_health(fake_store[1])
             assert before is not None
-            time.sleep(.15)
+            clock[0] = started + .09  # The stall bound is .1.
+            assert client.get("/health").status_code == 200
+            clock[0] = started + .15
             assert read_health(fake_store[1]) == before
             assert client.get("/health").status_code == 503
             cache = AdmissionCache(lambda ws: Admission(0, 2),
                 health_read=lambda: read_health(fake_store[1]), wall_clock=lambda: before["observed_at"] + 5)
             assert not cache.eligible("test", 0)
-            started = time.monotonic()
-        assert time.monotonic() - started < .5
+        assert not release.is_set()
+        assert joins == [.05]
+        assert loop_threads and loop_threads[0].is_alive()
     finally:
         release.set()
         # Let the actual fenced apply/resolve finish before fixture teardown.
-        deadline = time.monotonic() + 2
-        while any(t.name == "settle-drain-loop" for t in threading.enumerate()) and time.monotonic() < deadline:
-            time.sleep(.01)
+        for thread in loop_threads:
+            threading.Thread.join(thread, 120)
+            assert not thread.is_alive()
     assert len(calls) == 2
     assert all(r["status"] == "done" for r in fake_store[1].settle_outbox.values())
 
@@ -701,32 +837,78 @@ def test_worker_primitive_logs_have_no_identifiers(fake_store, monkeypatch, capl
 def test_stall_across_multiple_intervals_never_publishes(fake_store, monkeypatch):
     seed(fake_store[0], 1)
     next(iter(fake_store[1].settle_outbox.values()))['queue_shard'] = 0
+    clock = [100.53125]
     entered, release, stop = threading.Event(), threading.Event(), threading.Event()
+    watched = threading.Event()
+    submitted, timed_waits = [], []
     worker.publish_health(fake_store[1])
     before = read_health(fake_store[1])
+    publishes = []
+    original_publish = worker.publish_health
+
+    class Pool(worker.ThreadPoolExecutor):
+        def submit(self, *args, **kwargs):
+            future = super().submit(*args, **kwargs)
+            submitted.append(future)
+            return future
+
+    original_wait = threading.Condition.wait
+
+    def wait(condition, timeout=None):
+        """The loop's waits, of any kind, once it has handed the row to a slot.
+        One with a limit runs into it at once, in the clock's time, and wakes
+        a moment past it, as a wait does: the loop looks up as often as it
+        ever would while the apply is held, and what it waits with
+        (as_completed) finds the limit passed on the same clock. After
+        twelve of them, or in a wait with no limit, the test may look."""
+        if threading.current_thread() is not thread or not submitted or release.is_set():
+            return original_wait(condition, timeout)
+        if timeout is None or len(timed_waits) >= 12:
+            watched.set()
+            return original_wait(condition, 120)
+        timed_waits.append(timeout)
+        clock[0] = math.nextafter(clock[0] + max(timeout, 0.0), math.inf)
+        return False
+
+    def spy_publish(db):
+        publishes.append(clock[0])
+        return original_publish(db)
+
     def apply(row):
         entered.set()
-        assert release.wait(5)
+        assert release.wait(120)
         return ApplyOutcome.SETTLED_NOW
+
+    monkeypatch.setattr(worker, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+    monkeypatch.setattr(concurrent.futures._base, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(worker, 'publish_health', spy_publish)
     monkeypatch.setattr(drain, 'apply_frozen_settle', apply)
     cfg = config(settle_outbox_health_publish_interval_seconds=.03,
                  settle_outbox_poll_interval_seconds=.01, settle_outbox_worker_concurrency=1)
-    thread = threading.Thread(target=worker.run_worker, args=(cfg, stop))
+    cadence = worker.WorkerCadence(progress_at=clock[0])
+    thread = threading.Thread(target=worker.run_worker, args=(cfg, stop), kwargs={'cadence': cadence})
+    monkeypatch.setattr(worker, 'ThreadPoolExecutor', Pool)
+    monkeypatch.setattr(threading.Condition, 'wait', wait)
     thread.start()
     try:
-        assert entered.wait(2)
+        assert entered.wait(120)
+        assert watched.wait(120)
         # Six publication intervals, while a real claimed row remains in apply.
-        time.sleep(.18)
-        assert read_health(fake_store[1]) == before
+        since = clock[0]
+        for step in range(1, 7):
+            clock[0] = since + step * .03
+            assert read_health(fake_store[1]) == before
+        assert publishes == []
+        assert cadence.stall_age() == pytest.approx(since + .18 - 100.53125)
     finally:
         stop.set()
         release.set()
-        thread.join(3)
+        thread.join(120)
     assert not thread.is_alive()
 
 
 def test_repeated_claim_failures_cannot_refresh_durable_health(fake_store, monkeypatch):
-    recover, stop = threading.Event(), threading.Event()
+    recover, stop = threading.Event(), InstantStop()
     # A claim RPC runs only for a due candidate: every shard has one, so every
     # slot fails its claim instead of completing an empty scan.
     _workspace_rows(fake_store, [f"ws-{i}" for i in range(16)])
@@ -779,14 +961,22 @@ def test_repeated_claim_failures_cannot_refresh_durable_health(fake_store, monke
 
 
 def test_monitor_dumps_all_stacks_then_exits_without_shutdown_delay(monkeypatch):
-    calls = []
+    calls, waits = [], []
+    monkeypatch.setattr(worker, 'time', SimpleNamespace(monotonic=lambda: 101.0, time=time.time))
     cfg = config().model_copy(update={'settle_outbox_stall_seconds': .02})
-    cadence = worker.WorkerCadence(progress_at=time.monotonic() - 1)
+    cadence = worker.WorkerCadence(progress_at=100.0)
     monkeypatch.setattr(worker, 'stall_dump_fd', lambda fd: 99)
     monkeypatch.setattr(worker.faulthandler, 'dump_traceback', lambda **kw: calls.append(('stacks', kw)))
     monkeypatch.setattr(worker.os, '_exit', lambda code: calls.append(('exit', code)))
     monkeypatch.setattr(worker, 'MONITOR_INTERVAL_SECONDS', .001)
-    worker.monitor_worker(cfg, threading.Event(), cadence)
+
+    class ImmediateStop(threading.Event):
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            return len(waits) >= 3
+
+    worker.monitor_worker(cfg, ImmediateStop(), cadence)
+    assert waits == [.001]
     assert calls == [('stacks', {'file': 99, 'all_threads': True}), ('exit', 70)]
 
 
@@ -808,6 +998,7 @@ def test_rpc_progress_only_updates_liveness_not_fleet_health(fake_store, monkeyp
 
 
 def test_fast_failures_keep_monitor_alive_without_publication(fake_store, monkeypatch):
+    monkeypatch.setattr(worker, "_STARTED_WORKERS", [])
     # The worker's clock advances one step per failed pass, so the liveness age
     # the monitor and /health read follows completed passes, not how promptly a
     # loaded runner schedules the loop thread. On real time, a 50 ms window
@@ -821,12 +1012,36 @@ def test_fast_failures_keep_monitor_alive_without_publication(fake_store, monkey
         exits.append(1)
         watched.set()
     monkeypatch.setattr(worker, '_exit_stalled_worker', exit_stalled)
-    monkeypatch.setattr(worker, 'MONITOR_INTERVAL_SECONDS', .005)
+    passed, looked = threading.Semaphore(0), threading.Semaphore(0)
+    looking = [False]
+
+    class Turns(threading.Event):
+        """The stop event: the monitor looks once after each pass, and the next
+        pass begins when it has. Neither waits out an interval of real time."""
+        def wait(self, timeout=None):
+            assert timeout is not None
+            if threading.current_thread().name == 'settle-drain-monitor':
+                if looking[0]:
+                    looked.release()
+                looking[0] = passed.acquire(timeout=120)
+            elif threading.current_thread().name == 'settle-drain-loop':
+                passed.release()
+                looked.acquire(timeout=120)
+            return self.is_set()
+
+        def set(self):
+            super().set()
+            passed.release()
+            looked.release()
+
+    monkeypatch.setattr(worker, 'threading', SimpleNamespace(
+        Event=Turns, Lock=threading.Lock, Thread=threading.Thread,
+    ))
     original_age = worker.WorkerCadence.stall_age
     def stall_age(self):
         done = len(passes)
         age = original_age(self)
-        # A monitor check after this many failed passes reads a clock at least
+        # The monitor's check after this many failed passes reads a clock
         # 3x the window past startup: without the failure path's liveness
         # refresh, it exits.
         if threading.current_thread().name == 'settle-drain-monitor':
@@ -854,7 +1069,7 @@ def test_fast_failures_keep_monitor_alive_without_publication(fake_store, monkey
     cfg = config(settle_outbox_poll_interval_seconds=2 * step).model_copy(
         update={'settle_outbox_stall_seconds': stall})
     with TestClient(create_app(cfg, configure_store_arg=False, init_observability=False)) as client:
-        assert watched.wait(10)
+        assert watched.wait(120)
         assert client.get('/health').status_code == 200
         assert exits == []
         assert read_health(fake_store[1]) is None
@@ -862,7 +1077,7 @@ def test_fast_failures_keep_monitor_alive_without_publication(fake_store, monkey
     # monkeypatch restores the real clock and process exit.
     assert len(threads) == 2
     for thread in threads:
-        thread.join(10)
+        thread.join(120)
         assert not thread.is_alive()
 
 
@@ -879,20 +1094,48 @@ def test_parallel_slots_apply_one_row_per_workspace_at_a_time(fake_store, monkey
     # single credit row at once; other workspaces keep their parallel slots.
     box = _workspace_rows(fake_store, ["hot"] * 8 + ["cold-a", "cold-b"])
     lock, inflight, peak, applied = threading.Lock(), Counter(), Counter(), []
+    hot_release = threading.Event()
+    held_once = [False]
+    workspaces = type(worker._WORKSPACES)()  # Its own, whose enter() ends with it.
+    original_enter = workspaces.enter
+
+    def enter(workspace_id, slots=1):
+        entered = original_enter(workspace_id, slots)
+        if workspace_id == "hot" and not entered:
+            hot_release.set()
+        return entered
+
     def apply(row):
+        hold = False
         with lock:
             inflight[row.workspace_id] += 1
             peak[row.workspace_id] = max(peak[row.workspace_id], inflight[row.workspace_id])
-        time.sleep(.02)
-        with lock:
-            inflight[row.workspace_id] -= 1
-            applied.append(row.workspace_id)
+            if row.workspace_id == "hot":
+                if inflight["hot"] > 1:
+                    hot_release.set()
+                elif not held_once[0]:
+                    held_once[0] = True
+                    hold = True
+        try:
+            if hold:
+                assert hot_release.wait(120)
+        finally:
+            with lock:
+                inflight[row.workspace_id] -= 1
+                applied.append(row.workspace_id)
         return ApplyOutcome.SETTLED_NOW
+
+    workspaces.enter = enter
+    monkeypatch.setattr(worker, "_WORKSPACES", workspaces)
     monkeypatch.setattr(drain, "apply_frozen_settle", apply)
-    for _ in range(20):
-        if len(applied) == 10:
-            break
-        worker.drain_pass(10, settings=config())
+    try:
+        with injected_pass_time(monkeypatch):
+            for _ in range(20):
+                if len(applied) == 10:
+                    break
+                worker.drain_pass(10, settings=config())
+    finally:
+        hot_release.set()
     assert sorted(applied) == sorted(["hot"] * 8 + ["cold-a", "cold-b"])
     assert peak["hot"] == 1
     assert worker._WORKSPACES._busy == {}
@@ -998,13 +1241,13 @@ def test_two_workspace_slots_overlap_claim_and_resolve_but_serialize_applies(
         try:
             if row.authorization_id == 'fast-0':
                 first_apply.set()
-                assert workspace_turns[0].waiting.wait(5)
+                assert workspace_turns[0].waiting.wait(120)
                 # The other slot has claimed the same workspace while this applies.
                 assert fake_store[1].settle_outbox[('fast-1', 'settle')]['lease_owner']
-                assert finish_apply.wait(5)
+                assert finish_apply.wait(120)
             elif row.authorization_id == 'fast-1':
                 second_apply.set()
-                assert resolving.wait(5)
+                assert resolving.wait(120)
             applied.append(row.authorization_id)
             return ApplyOutcome.SETTLED_NOW
         finally:
@@ -1015,7 +1258,7 @@ def test_two_workspace_slots_overlap_claim_and_resolve_but_serialize_applies(
         if row.authorization_id == 'fast-0':
             resolving.set()
             # The next apply must start while this row still awaits its done-mark.
-            assert second_apply.wait(5)
+            assert second_apply.wait(120)
             assert fake_store[1].settle_outbox[('fast-0', 'settle')]['lease_owner']
         return original_resolve(observed, row, outcome, **kwargs)
 
@@ -1024,17 +1267,22 @@ def test_two_workspace_slots_overlap_claim_and_resolve_but_serialize_applies(
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(worker._apply_slot, box, 0, 30, float('inf'), None, 2)
         try:
-            assert first_apply.wait(5)
+            assert first_apply.wait(120)
             second = pool.submit(worker._apply_slot, box, 1, 30, float('inf'), None, 2)
-            assert workspace_turns[0].waiting.wait(5)
+            assert workspace_turns[0].waiting.wait(120)
             # Both places are held: a third hot row stays unleased, but cold runs.
             assert worker._apply_slot(box, 2, 30, float('inf'), None, 2) == (0, '', 0)
             third = fake_store[1].settle_outbox[('fast-2', 'settle')]
             assert third['status'] == 'pending' and third['lease_owner'] is None
             assert worker._apply_slot(box, 3, 30, float('inf'), None, 2)[1] == ApplyOutcome.SETTLED_NOW
+        except BaseException:
+            # Only a failed test sets these: the slots' own order is what it checks.
+            resolving.set()
+            second_apply.set()
+            raise
         finally:
             finish_apply.set()
-        assert first.result(timeout=5)[1] == second.result(timeout=5)[1] == ApplyOutcome.SETTLED_NOW
+        assert first.result(timeout=120)[1] == second.result(timeout=120)[1] == ApplyOutcome.SETTLED_NOW
     assert peak == {'hot': 1, 'cold': 1}
     assert sorted(applied) == ['fast-0', 'fast-1', 'fast-3']
 
@@ -1076,11 +1324,11 @@ def test_workspace_wait_rechecks_before_apply(fake_store, monkeypatch, caplog, w
         try:
             with worker._WORKSPACES.applying('hot'):
                 future = pool.submit(worker._apply_slot, box, 0, 30, 2 if reason == 'deadline' else 100, stop, 2)
-                assert workspace_turns[0].waiting.wait(5)
+                assert workspace_turns[0].waiting.wait(120)
                 clock[0] = 31.
                 if reason == 'stop':
                     stop.set()
-            assert future.result(timeout=5) == (1, 'deferred', 0)
+            assert future.result(timeout=120) == (1, 'deferred', 0)
         finally:
             worker._WORKSPACES.leave('hot')
     assert not applied
@@ -1125,13 +1373,16 @@ def test_rows_without_workspace_have_no_slot_or_apply_limit(fake_store, monkeypa
     together = threading.Barrier(2)
 
     def apply(row):
-        together.wait(timeout=5)
+        together.wait(timeout=120)
         return ApplyOutcome.SETTLED_NOW
 
     monkeypatch.setattr(drain, 'apply_frozen_settle', apply)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(worker._apply_slot, box, shard, 30, float('inf')) for shard in (0, 1)]
-        assert [future.result(timeout=5)[1] for future in futures] == [ApplyOutcome.SETTLED_NOW] * 2
+        try:
+            futures = [pool.submit(worker._apply_slot, box, shard, 30, float('inf')) for shard in (0, 1)]
+            assert [future.result(timeout=120)[1] for future in futures] == [ApplyOutcome.SETTLED_NOW] * 2
+        finally:
+            together.abort()
     assert workspace_turns == []
 
 
@@ -1169,18 +1420,25 @@ def test_one_pass_budget_is_spent_only_by_injected_time(fake_store, monkeypatch,
     fake_store[1].settle_outbox[("fast-0", "settle")]["queue_shard"] = 0
     monkeypatch.setattr(drain, "apply_frozen_settle", lambda row: ApplyOutcome.SETTLED_NOW)
     original = worker._apply_slot_inner
+    real_clock = [0.]
     injected = [0.]
+
+    def fake_real():
+        return real_clock[0]
 
     def stall(*args):
         if elapsed == 'runner':
-            time.sleep(.05)  # Real time, ten times the pass budget below.
+            real_clock[0] += 1  # Past the pass budget on the unpatched-clock channel.
         else:
             injected[0] += 1
         return original(*args)
 
     with monkeypatch.context() as patch:
         patch.setattr(worker, '_apply_slot_inner', stall)
-        if elapsed == 'injected':
+        if elapsed == 'runner':
+            patch.setattr(time, 'monotonic', fake_real)
+            patch.setattr(drain_pass_clock, 'is_real_monotonic', lambda fn: fn is fake_real)
+        else:
             patch.setattr(time, 'monotonic', lambda: injected[0])
         with injected_pass_time(monkeypatch):
             result = worker.drain_pass(1, settings=config(settle_outbox_pass_budget_seconds=.005))
@@ -1262,9 +1520,9 @@ def test_workspace_wait_timing_excludes_wait_and_capacity_parser_accepts_it(
         try:
             with worker._WORKSPACES.applying('hot'):
                 future = pool.submit(worker._apply_slot, box, 0, 30, 100., None, 2)
-                assert workspace_turns[0].waiting.wait(5)
+                assert workspace_turns[0].waiting.wait(120)
                 clock[0] = 3.
-            assert future.result(timeout=5)[1] == ApplyOutcome.SETTLED_NOW
+            assert future.result(timeout=120)[1] == ApplyOutcome.SETTLED_NOW
         finally:
             worker._WORKSPACES.leave('hot')
     [message] = [m for m in caplog.messages if m.startswith('async_drain.timing ')]
@@ -1279,10 +1537,11 @@ def test_worker_registry_tracks_alive_finished_restart_and_start_failure(monkeyp
     from trusted_router.services import settle_drain_observability as obs
 
     monkeypatch.setattr(worker, '_STARTED_WORKERS', [])
+    monkeypatch.setattr(worker, 'SHUTDOWN_JOIN_SECONDS', 120.0)
     monkeypatch.setattr(obs, 'install_logging', lambda: (lambda: None))
     monkeypatch.setattr(obs, 'init_alerting', lambda _settings: (lambda: None))
     monkeypatch.setattr(worker, 'monitor_worker', lambda *args: None)
-    monkeypatch.setattr(worker, 'run_worker', lambda _settings, stop, **_kw: stop.wait(5))
+    monkeypatch.setattr(worker, 'run_worker', lambda _settings, stop, **_kw: stop.wait(120))
 
     pre_start_checks: list[bool] = []
     fail_start = False
@@ -1332,8 +1591,8 @@ def test_worker_cleanup_runs_only_on_shutdown_including_late_exit(monkeypatch):
     monkeypatch.setattr(worker, 'run_worker', early_exit)
     app_early = worker.create_worker_app(config())
     with TestClient(app_early):
-        assert early_started.wait(5.0)
-        early_threads[0].join(5.0)
+        assert early_started.wait(120)
+        early_threads[0].join(120)
         assert not early_threads[0].is_alive()
         assert cleaned == []
     assert cleaned == ['alerting', 'logging']
@@ -1346,18 +1605,18 @@ def test_worker_cleanup_runs_only_on_shutdown_including_late_exit(monkeypatch):
     def late_exit(_settings, _stop, **_kw):
         late_threads.append(threading.current_thread())
         entered.set()
-        release.wait()
+        assert release.wait(120)
 
     monkeypatch.setattr(worker, 'run_worker', late_exit)
     monkeypatch.setattr(worker, 'SHUTDOWN_JOIN_SECONDS', 0.0)
     app_late = worker.create_worker_app(config())
     try:
         with TestClient(app_late):
-            assert entered.wait(5.0)
+            assert entered.wait(120)
         assert cleaned == []
     finally:
         release.set()
         for t in late_threads:
-            t.join(5.0)
+            t.join(120)
     assert not late_threads[0].is_alive()
     assert cleaned == ['alerting', 'logging']

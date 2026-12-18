@@ -845,7 +845,7 @@ func (d *debtWalk) leaseWant(l *debtLease) leaseWant {
 		"audit_fault_seq": spanner.NullInt64{}, "gap_seq": spanner.NullInt64{}, "fence_time": spanner.NullTime{},
 		"boundary_seq": listed, "boundary_publish_time": spanner.NullTime{Time: walkTick, Valid: l.stored},
 		"drained_by": spanner.NullString{}, "closed_at": spanner.NullTime{}, "close_kind": spanner.NullString{},
-		"retire_at": spanner.NullTime{},
+		"retire_at": spanner.NullTime{}, "admit_floor": spanner.NullTime{},
 	}
 	if !l.stored {
 		want["boundary_publish_time"] = spanner.NullTime{}

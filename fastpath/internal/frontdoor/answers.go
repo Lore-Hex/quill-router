@@ -90,9 +90,12 @@ type OwnerHeartbeat struct {
 	Usage      int64
 	Running    int64
 	Echoed     time.Time
-	// EchoGranted is the gateway's, sent only when set (HeartbeatOf).
+	// EchoGranted, Counts and Endpoint are the gateway's, sent only when
+	// set (HeartbeatOf).
 	EchoGranted bool `json:",omitempty"`
 	Basis       []byte
+	Counts      *record.Counts `json:",omitempty"`
+	Endpoint    string         `json:",omitempty"`
 }
 
 // HeartbeatAnswer is a heartbeat's answer, the owner's and the front
@@ -113,11 +116,14 @@ type OwnerTerminal struct {
 }
 
 // OwnerTerminalAnswer is an owner's answer to a terminal: Won with the
-// winner's kind and charge, Recorded, PastCutoff, Invalid or Failed.
+// winner's kind and charge, and a reap's heartbeat (TerminalAnswer),
+// Recorded, PastCutoff, Invalid or Failed.
 type OwnerTerminalAnswer struct {
-	Status Status
-	Kind   record.Kind
-	Charge int64
+	Status      Status
+	Kind        record.Kind
+	Charge      int64
+	SnapshotSeq *int64               `json:",omitempty"`
+	Snapshot    *record.ReapSnapshot `json:",omitempty"`
 }
 
 // Owners reaches owners by address: a node's own, or another node's over
@@ -185,7 +191,7 @@ func (d Direct) Authorize(ctx context.Context, address string, req OwnerAuthoriz
 
 // Heartbeat forwards to the owner at address.
 func (d Direct) Heartbeat(ctx context.Context, address string, req OwnerHeartbeat) (HeartbeatAnswer, error) {
-	req.Hash, req.Basis = slices.Clone(req.Hash), slices.Clone(req.Basis)
+	req.Hash, req.Basis, req.Counts = slices.Clone(req.Hash), slices.Clone(req.Basis), req.Counts.Clone()
 	return call(ctx, d, address, func(l *Local) HeartbeatAnswer { return l.Heartbeat(ctx, req) })
 }
 

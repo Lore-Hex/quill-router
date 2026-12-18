@@ -2,8 +2,8 @@
   "_about": "Provider-native GMI Cloud catalog. Account-visible models are intersected with GMI's official billing feed; explicitly approved routes omitted from /v1/models remain current only after an exact visible-content PONG canary succeeds.",
   "provider": "gmi",
   "source": "https://console.gmicloud.ai/api/v1/billing/model_prices",
-  "generated_at": "2026-12-13T20:56:35Z",
-  "model_count": 124,
+  "generated_at": "2026-12-18T03:16:36Z",
+  "model_count": 126,
   "models": [
     {
       "id": "z-ai/glm-5.2",
@@ -1501,7 +1501,10 @@
       "context_length": 262144,
       "input_token_price_per_m": 350000,
       "output_token_price_per_m": 1400000,
-      "cached_input_token_price_per_m": 70000
+      "cached_input_token_price_per_m": 70000,
+      "missing_since": "2026-12-14",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Qwen/Qwen3-235B-A22B-Thinking-2507-FP8",
@@ -2138,7 +2141,10 @@
       "context_length": 256000,
       "input_token_price_per_m": 200000,
       "output_token_price_per_m": 1150000,
-      "cached_input_token_price_per_m": 40000
+      "cached_input_token_price_per_m": 40000,
+      "missing_since": "2026-12-17",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Qwen3.8 27B",
@@ -2676,7 +2682,9 @@
       "input_token_price_per_m": 1000000,
       "output_token_price_per_m": 2700000,
       "cached_input_token_price_per_m": 100000,
-      "routable": true
+      "routable": false,
+      "missing_since": "2026-12-17",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "DeepSeek-V4.1-Flash-1017",
@@ -2759,7 +2767,10 @@
       "upstream_id": "gmicloud/Ripple-65B-Preview",
       "input_token_price_per_m": 200000,
       "output_token_price_per_m": 600000,
-      "cached_input_token_price_per_m": 50000
+      "cached_input_token_price_per_m": 50000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "tencent/hy4",
@@ -2998,9 +3009,7 @@
       "input_token_price_per_m": 1500000,
       "output_token_price_per_m": 4500000,
       "cached_input_token_price_per_m": 75000,
-      "missing_since": "2026-12-11",
-      "routable": false,
-      "routable_reason": "delisted-upstream"
+      "routable": true
     },
     {
       "display_name": "gpt-6.2-astra",
@@ -3071,6 +3080,62 @@
           "cached_input_token_price_per_m": 200000
         }
       ]
+    },
+    {
+      "display_name": "gpt-6.3-astra",
+      "title": "openai/gpt-6.3-astra",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-6.3-astra",
+      "upstream_id": "openai/gpt-6.3-astra",
+      "context_length": 1050000,
+      "input_token_price_per_m": 8000000,
+      "output_token_price_per_m": 40000000,
+      "cached_input_token_price_per_m": 400000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 271999,
+          "input_token_price_per_m": 8000000,
+          "output_token_price_per_m": 40000000,
+          "cached_input_token_price_per_m": 400000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 16000000,
+          "output_token_price_per_m": 60000000,
+          "cached_input_token_price_per_m": 800000
+        }
+      ]
+    },
+    {
+      "display_name": "DeepSeek-V4.1-Flash-1214",
+      "title": "deepseek-ai/deepseek-v4.1-flash-1214",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash-1214",
+      "upstream_id": "deepseek-ai/deepseek-v4.1-flash-1214",
+      "context_length": 1048575,
+      "input_token_price_per_m": 300000,
+      "output_token_price_per_m": 1200000,
+      "cached_input_token_price_per_m": 6000
     }
   ],
   "price_scale": "microdollars_per_million"

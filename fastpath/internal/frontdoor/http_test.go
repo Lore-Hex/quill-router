@@ -14,9 +14,12 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/owner"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 )
@@ -26,6 +29,7 @@ import (
 type node struct {
 	srv    *httptest.Server
 	addr   string
+	url    string
 	local  *Local
 	owner  *owner.Owner
 	grants *fakeGrants
@@ -33,24 +37,9 @@ type node struct {
 	store  *fakeStore
 }
 
-// held is what the node's owner holds under ws-1's shard 0 leases.
-func (n *node) held() int64 {
-	var held int64
-	for _, g := range n.grants.all() {
-		if l, ok := n.owner.Lease(g.LeaseID); ok && g.Workspace == "ws-1" && g.WorkspaceShard == 0 {
-			held += l.Books().Held
-		}
-	}
-	return held
-}
-
-// newNode starts a node. With an owner, its owner admits under leases its
-// shards' top-ups are granted; its front door reaches owners through
-// client, the node itself its one member, and peers through peers.
-func newNode(t *testing.T, withOwner bool, client *http.Client, peers Peers) *node {
+func initNode(t *testing.T, addr, url string, withOwner bool, client *http.Client, peers Peers) *node {
 	t.Helper()
-	n := &node{srv: httptest.NewUnstartedServer(nil)}
-	n.addr = n.srv.Listener.Addr().String()
+	n := &node{addr: addr, url: url}
 	if withOwner {
 		c := &clock{now: start}
 		n.grants = &fakeGrants{expiry: start.Add(time.Minute)}
@@ -65,7 +54,7 @@ func newNode(t *testing.T, withOwner bool, client *http.Client, peers Peers) *no
 		}
 	}
 	if client == nil {
-		client = &http.Client{Timeout: 5 * time.Second}
+		client = &http.Client{Timeout: time.Minute}
 	}
 	ev := &events{}
 	n.store = &fakeStore{ev: ev}
@@ -77,9 +66,33 @@ func newNode(t *testing.T, withOwner bool, client *http.Client, peers Peers) *no
 		t.Fatal(err)
 	}
 	n.door = door
-	n.srv.Config.Handler = Handler(n.door, n.local)
-	n.srv.Start()
-	t.Cleanup(n.srv.Close)
+	return n
+}
+
+// newNode starts a node. With an owner, its owner admits under leases its
+// shards' top-ups are granted; its front door reaches owners through
+// client, the node itself its one member, and peers through peers.
+func newNode(t *testing.T, withOwner bool, client *http.Client, peers Peers) *node {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(nil)
+	addr := srv.Listener.Addr().String()
+	n := initNode(t, addr, "http://"+addr, withOwner, client, peers)
+	n.srv = srv
+	srv.Config.Handler = Handler(n.door, n.local)
+	srv.Start()
+	t.Cleanup(srv.Close)
+	return n
+}
+
+// newMeshNode registers a node on mesh, with no listening socket, for tests
+// running inside a synctest bubble.
+func newMeshNode(t *testing.T, mesh *meshTransport, addr string, withOwner bool, client *http.Client, peers Peers) *node {
+	t.Helper()
+	if client == nil {
+		client = &http.Client{Transport: mesh}
+	}
+	n := initNode(t, addr, "http://"+addr, withOwner, client, peers)
+	mesh.handlers[addr] = Handler(n.door, n.local)
 	return n
 }
 
@@ -87,49 +100,53 @@ func newNode(t *testing.T, withOwner bool, client *http.Client, peers Peers) *no
 // heartbeat, settle and refund, through the node's front door to its owner,
 // each over the network.
 func TestANodeServesItsGatewaysOverTheNetwork(t *testing.T) {
-	ctx := context.Background()
-	n := newNode(t, true, nil, nil)
-	gw := Gateway{Client: &http.Client{Timeout: 5 * time.Second}, Base: n.srv.URL}
-	admit := func(stream bool) Authorized {
-		t.Helper()
-		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
-			got, err := gw.Authorize(ctx, AuthorizeOf{Workspace: "ws-1", Request: "r", Estimate: 40, Stream: stream,
-				Boot: []byte("boot")})
+	bubble.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		mesh := &meshTransport{handlers: map[string]http.Handler{}}
+		client := &http.Client{Transport: mesh}
+		n := newMeshNode(t, mesh, "node-a:8080", true, client, nil)
+		gw := Gateway{Client: client, Base: n.url}
+		admit := func(stream bool) Authorized {
+			t.Helper()
+			req := AuthorizeOf{Workspace: "ws-1", Request: "r", Estimate: 40, Stream: stream, Boot: []byte("boot")}
+			got, err := gw.Authorize(ctx, req)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got.Status != Busy {
-				return got
+			if got.Status == Busy {
+				synctest.Wait()
+				if got, err = gw.Authorize(ctx, req); err != nil {
+					t.Fatal(err)
+				}
 			}
+			return got
 		}
-		t.Fatal("no lease came to admit the request")
-		return Authorized{}
-	}
-	got := admit(true)
-	if got.Status != Admitted || !got.EndOfLife.Equal(start.Add(time.Hour)) {
-		t.Fatalf("the authorize: %+v", got)
-	}
-	e, err := Open(key, got.Envelope)
-	if err != nil || e.Owner != n.addr {
-		t.Fatalf("the envelope %+v %v, the node at %s", e, err, n.addr)
-	}
-	hb, err := gw.Heartbeat(ctx, HeartbeatOf{Envelope: got.Envelope, GatewaySeq: 1, Hash: hash("h1"), Usage: 2,
-		Running: 3, Basis: []byte("terms")})
-	if err != nil || hb.Status != Accepted {
-		t.Fatalf("the heartbeat: %+v %v", hb, err)
-	}
-	won, err := gw.Settle(ctx, settle(got.Envelope))
-	if err != nil || won != (TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
-		t.Fatalf("the settle: %+v %v", won, err)
-	}
-	other := admit(false)
-	refunded, err := gw.Refund(ctx, RefundOf{Envelope: other.Envelope, Money: []byte("{}")})
-	if err != nil || refunded != (TerminalAnswer{Status: Won, Kind: record.Refund}) {
-		t.Fatalf("the refund: %+v %v", refunded, err)
-	}
-	if err := (HTTPOwners{Client: http.DefaultClient, Scheme: "http"}).Ping(ctx, n.addr); err != nil {
-		t.Fatalf("a ping: %v", err)
-	}
+		got := admit(true)
+		if got.Status != Admitted || !got.EndOfLife.Equal(start.Add(time.Hour)) {
+			t.Fatalf("the authorize: %+v", got)
+		}
+		e, err := Open(key, got.Envelope)
+		if err != nil || e.Owner != n.addr {
+			t.Fatalf("the envelope %+v %v, the node at %s", e, err, n.addr)
+		}
+		hb, err := gw.Heartbeat(ctx, HeartbeatOf{Envelope: got.Envelope, GatewaySeq: 1, Hash: hash("h1"), Usage: 2,
+			Running: 3, Basis: []byte("terms")})
+		if err != nil || hb.Status != Accepted {
+			t.Fatalf("the heartbeat: %+v %v", hb, err)
+		}
+		won, err := gw.Settle(ctx, settle(got.Envelope))
+		if err != nil || won != (TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
+			t.Fatalf("the settle: %+v %v", won, err)
+		}
+		other := admit(false)
+		refunded, err := gw.Refund(ctx, RefundOf{Envelope: other.Envelope, Money: []byte("{}")})
+		if err != nil || refunded != (TerminalAnswer{Status: Won, Kind: record.Refund}) {
+			t.Fatalf("the refund: %+v %v", refunded, err)
+		}
+		if err := (HTTPOwners{Client: client, Scheme: "http"}).Ping(ctx, n.addr); err != nil {
+			t.Fatalf("a ping: %v", err)
+		}
+	})
 }
 
 // TestAGatewaysAuthorizeCrossesTheNetworkWhole: a gateway's authorize over
@@ -137,10 +154,12 @@ func TestANodeServesItsGatewaysOverTheNetwork(t *testing.T) {
 // declaration of the heartbeat at stream open and a stream's ceiling too.
 func TestAGatewaysAuthorizeCrossesTheNetworkWhole(t *testing.T) {
 	f := newDoor(t, 1)
-	f.owners.admitted[0] = OwnerAdmitted{Status: Admitted, Envelope: "sealed", EndOfLife: start.Add(time.Hour)}
+	f.door.cfg.OwnerWait = time.Minute
+	_, sealed := envelope(t)
+	f.owners.admitted[0] = OwnerAdmitted{Status: Admitted, Envelope: sealed, EndOfLife: start.Add(time.Hour)}
 	srv := httptest.NewServer(Handler(f.door, nil))
 	t.Cleanup(srv.Close)
-	gw := Gateway{Client: &http.Client{Timeout: 5 * time.Second}, Base: srv.URL}
+	gw := Gateway{Client: &http.Client{Timeout: time.Minute}, Base: srv.URL}
 	for _, a := range []AuthorizeOf{
 		{Workspace: "ws-1", Request: "r", Estimate: 40, Stream: true, Boot: []byte("boot"), OpenHeartbeat: true},
 		{Workspace: "ws-1", Request: "r", Estimate: 40, Stream: true, Boot: []byte("boot")},
@@ -178,28 +197,29 @@ func TestADeclaredStreamWithNoHeartbeatIsReleased(t *testing.T) {
 }
 
 func declaredStreamReleased(t *testing.T, network bool) {
-	ctx := context.Background()
-	f := newLocalWith(t, func(c *owner.Config) {
-		c.Grace, c.FirstHeartbeat, c.Records = 10*time.Second, 5*time.Second, fakeRecordTopic{}
-	})
-	var owners Owners = Direct{"node-a": f.local}
-	address := "node-a"
-	if network {
-		srv := httptest.NewServer(Handler(nil, f.local))
-		t.Cleanup(srv.Close)
-		owners, address = HTTPOwners{Client: &http.Client{Timeout: 5 * time.Second}, Scheme: "http"},
-			srv.Listener.Addr().String()
-	}
-	admit := func(open bool) Envelope {
-		t.Helper()
-		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
-			got, err := owners.Authorize(ctx, address, OwnerAuthorize{Workspace: "ws-1",
-				Estimate: 40, Stream: true, Boot: []byte("boot"), OpenHeartbeat: open})
+	bubble.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		f := newLocalWith(t, func(c *owner.Config) {
+			c.Grace, c.FirstHeartbeat, c.Records = 10*time.Second, 5*time.Second, fakeRecordTopic{}
+		})
+		var owners Owners = Direct{"node-a": f.local}
+		address := "node-a"
+		if network {
+			mesh := &meshTransport{handlers: map[string]http.Handler{address: Handler(nil, f.local)}}
+			owners = HTTPOwners{Client: &http.Client{Transport: mesh}, Scheme: "http"}
+		}
+		admit := func(open bool) Envelope {
+			t.Helper()
+			req := OwnerAuthorize{Workspace: "ws-1", Estimate: 40, Stream: true, Boot: []byte("boot"), OpenHeartbeat: open}
+			got, err := owners.Authorize(ctx, address, req)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if got.Status == Busy {
-				continue
+				synctest.Wait()
+				if got, err = owners.Authorize(ctx, address, req); err != nil {
+					t.Fatal(err)
+				}
 			}
 			e, err := Open(key, got.Envelope)
 			if got.Status != Admitted || err != nil {
@@ -207,31 +227,29 @@ func declaredStreamReleased(t *testing.T, network bool) {
 			}
 			return e
 		}
-		t.Fatal("no lease came to admit the request")
-		return Envelope{}
-	}
-	declared, undeclared, beating := admit(true), admit(false), admit(true)
-	if got := f.local.Heartbeat(ctx, OwnerHeartbeat{Lease: beating.Lease, Auth: beating.Auth, GatewaySeq: 1,
-		Hash: hash("b1"), Basis: []byte("terms")}); got.Status != Accepted {
-		t.Fatalf("the heartbeat: %+v", got)
-	}
-	f.clock.advance(14 * time.Second)
-	if err := f.owner.Reap(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if got := f.log.kinds(t, declared.Lease)[declared.Auth]; len(got) != 0 {
-		t.Fatalf("released before its allowance and grace passed: %v", got)
-	}
-	f.clock.advance(2 * time.Second)
-	if err := f.owner.Reap(ctx); err != nil {
-		t.Fatal(err)
-	}
-	kinds := f.log.kinds(t, declared.Lease)
-	if declared.Lease != undeclared.Lease || declared.Lease != beating.Lease ||
-		!slices.Equal(kinds[declared.Auth], []record.Kind{record.Release}) || len(kinds[undeclared.Auth]) != 0 ||
-		!slices.Equal(kinds[beating.Auth], []record.Kind{record.Heartbeat}) {
-		t.Fatalf("the records of %s, %s and %s: %v", declared.Auth, undeclared.Auth, beating.Auth, kinds)
-	}
+		declared, undeclared, beating := admit(true), admit(false), admit(true)
+		if got := f.local.Heartbeat(ctx, OwnerHeartbeat{Lease: beating.Lease, Auth: beating.Auth, GatewaySeq: 1,
+			Hash: hash("b1"), Basis: []byte("terms")}); got.Status != Accepted {
+			t.Fatalf("the heartbeat: %+v", got)
+		}
+		f.clock.advance(14 * time.Second)
+		if err := f.owner.Reap(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.log.kinds(t, declared.Lease)[declared.Auth]; len(got) != 0 {
+			t.Fatalf("released before its allowance and grace passed: %v", got)
+		}
+		f.clock.advance(2 * time.Second)
+		if err := f.owner.Reap(ctx); err != nil {
+			t.Fatal(err)
+		}
+		kinds := f.log.kinds(t, declared.Lease)
+		if declared.Lease != undeclared.Lease || declared.Lease != beating.Lease ||
+			!slices.Equal(kinds[declared.Auth], []record.Kind{record.Release}) || len(kinds[undeclared.Auth]) != 0 ||
+			!slices.Equal(kinds[beating.Auth], []record.Kind{record.Heartbeat}) {
+			t.Fatalf("the records of %s, %s and %s: %v", declared.Auth, undeclared.Auth, beating.Auth, kinds)
+		}
+	})
 }
 
 // TestAnUndeclaredAuthorizeReadsAsBefore: an authorize that declares no
@@ -265,7 +283,7 @@ func TestAnUndeclaredAuthorizeReadsAsBefore(t *testing.T) {
 		Boot               []byte
 	}
 	door := before(&gatewaysAuthorize, Authorized{Status: Admitted, Envelope: "sealed"})
-	gw := Gateway{Client: &http.Client{Timeout: 5 * time.Second}, Base: door.URL}
+	gw := Gateway{Client: &http.Client{Timeout: time.Minute}, Base: door.URL}
 	var ownersAuthorize struct {
 		Workspace string
 		Shard     int64
@@ -274,7 +292,7 @@ func TestAnUndeclaredAuthorizeReadsAsBefore(t *testing.T) {
 		Boot      []byte
 	}
 	owner := before(&ownersAuthorize, OwnerAdmitted{Status: Admitted, Envelope: "sealed"})
-	owners := HTTPOwners{Client: &http.Client{Timeout: 5 * time.Second}, Scheme: "http"}
+	owners := HTTPOwners{Client: &http.Client{Timeout: time.Minute}, Scheme: "http"}
 	for _, open := range []bool{false, true} {
 		got, err := gw.Authorize(ctx, AuthorizeOf{Workspace: "ws-1", Request: "r", Estimate: 40, Stream: true,
 			Boot: []byte("boot"), OpenHeartbeat: open})
@@ -322,12 +340,13 @@ func answering(t *testing.T, status int, body string) string {
 // answer's kind, one cut short, or an answer from a node the one addressed
 // redirects to, is an owner not reached.
 func TestAnOwnerNotReachedOverTheNetwork(t *testing.T) {
+	endsWithinAMinute(t)
 	ctx := context.Background()
-	h := HTTPOwners{Client: &http.Client{Timeout: 2 * time.Second}, Scheme: "http"}
-	good := answering(t, http.StatusOK, `{"Status":"won"}`)
+	h := HTTPOwners{Client: &http.Client{Timeout: time.Minute}, Scheme: "http"}
+	good := answering(t, http.StatusOK, `{"Status":"won","Charge":0}`)
 	// A connected socket owns its local port but does not listen on it.
 	// Closing a test listener instead lets a later server reuse its port.
-	held, err := net.DialTimeout("tcp", good, 2*time.Second)
+	held, err := net.DialTimeout("tcp", good, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -347,7 +366,7 @@ func TestAnOwnerNotReachedOverTheNetwork(t *testing.T) {
 	cut := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", "100")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"Status":"won"}`))
+		_, _ = w.Write([]byte(`{"Status":"won","Charge":0}`))
 		w.(http.Flusher).Flush() // the client reads the value before the cut
 		panic(http.ErrAbortHandler)
 	}))
@@ -372,6 +391,10 @@ func TestAnOwnerNotReachedOverTheNetwork(t *testing.T) {
 		if _, err := h.Terminal(ctx, addr, OwnerTerminal{}); !errors.Is(err, ErrUnreachable) {
 			t.Fatalf("%s: a terminal: %v", name, err)
 		}
+	}
+	noCharge := answering(t, http.StatusOK, `{"Status":"won","Kind":"settle"}`)
+	if _, err := h.Terminal(ctx, noCharge, OwnerTerminal{}); !errors.Is(err, ErrUnreachable) {
+		t.Fatalf("a settle won with no charge: %v", err)
 	}
 	if got, err := h.Terminal(ctx, good, OwnerTerminal{}); err != nil || got.Status != Won {
 		t.Fatalf("an owner that answers: %+v %v", got, err)
@@ -401,26 +424,75 @@ func TestAnOwnerNotReachedOverTheNetwork(t *testing.T) {
 	}))
 	defer slow.Close()
 	waiting, cancel := context.WithCancel(ctx)
+	defer cancel()
 	go func() {
-		<-got
-		cancel()
+		select {
+		case <-got:
+			cancel()
+		case <-waiting.Done():
+		}
 	}()
-	began := time.Now()
-	if _, err := h.Terminal(waiting, slow.Listener.Addr().String(), OwnerTerminal{}); !errors.Is(err, context.Canceled) ||
-		time.Since(began) > time.Second {
-		t.Fatalf("a call whose context ended while it waited: %v after %v", err, time.Since(began))
+	if _, err := h.Terminal(waiting, slow.Listener.Addr().String(), OwnerTerminal{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a call whose context ended while it waited: %v", err)
 	}
+	bubble.Test(t, func(t *testing.T) {
+		started := make(chan struct{})
+		abort := make(chan struct{})
+		openAbort := sync.OnceFunc(func() { close(abort) })
+		defer openAbort()
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			close(started)
+			select {
+			case <-req.Context().Done():
+				return nil, req.Context().Err()
+			case <-abort:
+				return nil, errors.New("aborted")
+			}
+		})
+		hc := HTTPOwners{Client: &http.Client{Timeout: time.Minute, Transport: rt}, Scheme: "http"}
+		wctx, wcancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		finished := make(chan struct{})
+		go func() {
+			defer close(finished)
+			_, err := hc.Terminal(wctx, "owner-a:80", OwnerTerminal{})
+			done <- err
+		}()
+		defer func() { <-finished }()
+		defer openAbort()
+		defer wcancel()
+		synctest.Wait()
+		select {
+		case <-started:
+		default:
+			t.Fatal("controlled call did not reach transport")
+		}
+		began := time.Now()
+		wcancel()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("a call whose context ended while it waited: %v", err)
+			}
+		default:
+			t.Fatal("a call whose context ended did not return promptly")
+		}
+		if took := time.Since(began); took != 0 {
+			t.Fatalf("a call whose context ended returned after %v, want 0", took)
+		}
+	})
 
 	// A call whose context ends as the answer's body ends.
 	ending, cancel := context.WithCancel(ctx)
 	defer cancel()
-	c := HTTPOwners{Client: &http.Client{Timeout: 2 * time.Second, Transport: endingAt{cancel}}, Scheme: "http"}
+	c := HTTPOwners{Client: &http.Client{Timeout: time.Minute, Transport: endingAt{cancel}}, Scheme: "http"}
 	if _, err := c.Terminal(ending, good, OwnerTerminal{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("a call whose context ended at its answer's end: %v", err)
 	}
 	ending, cancel = context.WithCancel(ctx)
 	defer cancel()
-	c = HTTPOwners{Client: &http.Client{Timeout: 2 * time.Second, Transport: endingAt{cancel}}, Scheme: "http"}
+	c = HTTPOwners{Client: &http.Client{Timeout: time.Minute, Transport: endingAt{cancel}}, Scheme: "http"}
 	if err := c.Ping(ending, pinged.Listener.Addr().String()); !errors.Is(err, context.Canceled) {
 		t.Fatalf("a ping whose context ended at its answer's end: %v", err)
 	}
@@ -451,6 +523,10 @@ func (b endingBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
 // refusing is a transport that cannot reach one address.
 type refusing struct{ addr string }
 
@@ -465,37 +541,81 @@ func (r refusing) RoundTrip(req *http.Request) (*http.Response, error) {
 // its terminal through a peer that reaches it, over the network; when the
 // peer cannot reach the owner either, the terminal goes to the drain log.
 func TestAPeerRelaysOverTheNetwork(t *testing.T) {
-	ctx := context.Background()
-	b := newNode(t, true, nil, nil)
-	gw := Gateway{Client: &http.Client{Timeout: 5 * time.Second}, Base: b.srv.URL}
-	var got Authorized
-	for deadline := time.Now().Add(5 * time.Second); got.Status != Admitted && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
-		var err error
-		if got, err = gw.Authorize(ctx, AuthorizeOf{Workspace: "ws-1", Request: "r", Estimate: 40, Boot: []byte("boot")}); err != nil {
+	bubble.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		mesh := &meshTransport{handlers: map[string]http.Handler{}}
+		client := &http.Client{Transport: mesh}
+		b := newMeshNode(t, mesh, "node-b:8080", true, client, nil)
+		gw := Gateway{Client: client, Base: b.url}
+		req := AuthorizeOf{Workspace: "ws-1", Request: "r", Estimate: 40, Boot: []byte("boot")}
+		got, err := gw.Authorize(ctx, req)
+		if err != nil {
 			t.Fatal(err)
 		}
+		if got.Status == Busy {
+			synctest.Wait()
+			if got, err = gw.Authorize(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got.Status != Admitted {
+			t.Fatalf("the authorize at b: %+v", got)
+		}
+		c := newMeshNode(t, mesh, "node-c:8080", false, client, nil)
+		cutOff := &http.Client{Transport: &meshTransport{handlers: mesh.handlers, refuse: map[string]bool{b.addr: true}}}
+		x := newMeshNode(t, mesh, "node-x:8080", false, cutOff, HTTPPeers{Client: client, Scheme: "http"})
+		x.door.cfg.Members = fakeMembers{owners(x.addr, b.addr, c.addr)}
+		if won := x.door.Settle(ctx, settle(got.Envelope)); won != (TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
+			t.Fatalf("a settle relayed through c: %+v", won)
+		}
+		if len(x.store.appended) != 0 {
+			t.Fatalf("appended %+v", x.store.appended)
+		}
+		c.door.cfg.Owners = HTTPOwners{Client: cutOff, Scheme: "http"}
+		if ans, err := (HTTPPeers{Client: client, Scheme: "http"}).Terminal(ctx, c.addr, b.addr,
+			OwnerTerminal{Lease: "l", Auth: "a", Kind: record.Refund}); !errors.Is(err, ErrUnreachable) {
+			t.Fatalf("a relay whose peer cannot reach the owner: %+v %v", ans, err)
+		}
+		if rec := x.door.Refund(ctx, RefundOf{Envelope: got.Envelope, Money: []byte("{}")}); rec.Status != Recorded ||
+			len(x.store.appended) != 1 {
+			t.Fatalf("a refund no one delivers: %+v, appended %+v", rec, x.store.appended)
+		}
+	})
+
+	// Exercise HTTPPeers (terminal and heartbeat) over real TCP sockets so
+	// scheme and host:port addressing are verified against net/http.
+	ctx := context.Background()
+	wantDeadline := start.Add(30 * time.Second)
+	ownerMux := http.NewServeMux()
+	ownerMux.HandleFunc("POST /owner/terminal", func(w http.ResponseWriter, r *http.Request) {
+		var req OwnerTerminal
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(OwnerTerminalAnswer{Status: Won, Kind: req.Kind, Charge: req.Charge})
+	})
+	ownerMux.HandleFunc("POST /owner/heartbeat", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(HeartbeatAnswer{Status: Accepted, Deadline: wantDeadline})
+	})
+	ownerSrv := httptest.NewServer(ownerMux)
+	t.Cleanup(ownerSrv.Close)
+	ownerAddr := ownerSrv.Listener.Addr().String()
+	peer := newNode(t, false, &http.Client{Timeout: time.Minute}, nil)
+	peer.door.cfg.OwnerWait = time.Minute
+	cutOff := &http.Client{Timeout: time.Minute, Transport: refusing{ownerAddr}}
+	x := newNode(t, false, cutOff, HTTPPeers{Client: &http.Client{Timeout: time.Minute}, Scheme: "http"})
+	x.door.cfg.OwnerWait, x.door.cfg.PeerWait, x.door.cfg.PublishWait = time.Minute, time.Minute, time.Minute
+	x.door.cfg.Members = fakeMembers{owners(x.addr, ownerAddr, peer.addr)}
+	sealed := sealedAt(t, ownerAddr, "lease-1", "gwa-1")
+	if won := x.door.Settle(ctx, settle(sealed)); won != (TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
+		t.Fatalf("a socket-relayed settle: %+v", won)
 	}
-	if got.Status != Admitted {
-		t.Fatalf("the authorize at b: %+v", got)
-	}
-	c := newNode(t, false, nil, nil)
-	cutOff := &http.Client{Timeout: 2 * time.Second, Transport: refusing{b.addr}}
-	x := newNode(t, false, cutOff, HTTPPeers{Client: &http.Client{Timeout: 5 * time.Second}, Scheme: "http"})
-	x.door.cfg.Members = fakeMembers{owners(x.addr, b.addr, c.addr)}
-	if won := x.door.Settle(ctx, settle(got.Envelope)); won != (TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
-		t.Fatalf("a settle relayed through c: %+v", won)
-	}
-	if len(x.store.appended) != 0 {
-		t.Fatalf("appended %+v", x.store.appended)
-	}
-	c.door.cfg.Owners = HTTPOwners{Client: cutOff, Scheme: "http"}
-	if ans, err := (HTTPPeers{Client: http.DefaultClient, Scheme: "http"}).Terminal(ctx, c.addr, b.addr,
-		OwnerTerminal{Lease: "l", Auth: "a", Kind: record.Refund}); !errors.Is(err, ErrUnreachable) {
-		t.Fatalf("a relay whose peer cannot reach the owner: %+v %v", ans, err)
-	}
-	if rec := x.door.Refund(ctx, RefundOf{Envelope: got.Envelope, Money: []byte("{}")}); rec.Status != Recorded ||
-		len(x.store.appended) != 1 {
-		t.Fatalf("a refund no one delivers: %+v, appended %+v", rec, x.store.appended)
+	if hb := x.door.Heartbeat(ctx, HeartbeatOf{Envelope: sealed, GatewaySeq: 1, Hash: hash("h1"),
+		Basis: []byte("terms")}); hb.Status != Accepted || !hb.Deadline.Equal(wantDeadline) {
+		t.Fatalf("a socket-relayed heartbeat: %+v", hb)
 	}
 }
 
@@ -548,7 +668,7 @@ func TestABodyPastItsBoundIsAnsweredAtOnce(t *testing.T) {
 	if _, err := conn.Write(bytes.Repeat([]byte(" "), maxBody+1)); err != nil {
 		t.Fatal(err)
 	}
-	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+	if err := conn.SetReadDeadline(time.Now().Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	line, err := bufio.NewReader(conn).ReadString('\n')
@@ -600,31 +720,135 @@ func TestARequestCutShortOrLeftStartsNothing(t *testing.T) {
 		t.Fatalf("the whole request appended %d times", k)
 	}
 
-	m := newNode(t, true, nil, nil)
-	h := Handler(nil, m.local)
-	authorize := func(ctx context.Context) OwnerAdmitted {
-		t.Helper()
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest("POST", "/owner/authorize",
-			strings.NewReader(`{"Workspace":"ws-1","Shard":0,"Estimate":7,"Boot":"Ym9vdA=="}`)).WithContext(ctx))
-		var got OwnerAdmitted
-		_ = json.Unmarshal(rec.Body.Bytes(), &got)
-		return got
-	}
-	// The first authorizes ask for the shard's lease, until it is granted.
-	for deadline := time.Now().Add(5 * time.Second); authorize(context.Background()).Status != Admitted; time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("no lease came to admit")
+	bubble.Test(t, func(t *testing.T) {
+		m := newLocal(t)
+		h := Handler(nil, m.local)
+		authorize := func(ctx context.Context) OwnerAdmitted {
+			t.Helper()
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest("POST", "/owner/authorize",
+				strings.NewReader(`{"Workspace":"ws-1","Shard":0,"Estimate":7,"Boot":"Ym9vdA=="}`)).WithContext(ctx))
+			var got OwnerAdmitted
+			_ = json.Unmarshal(rec.Body.Bytes(), &got)
+			return got
 		}
+		// The first authorize asks for the shard's lease.
+		got := authorize(context.Background())
+		if got.Status == Busy {
+			synctest.Wait()
+			got = authorize(context.Background())
+		}
+		if got.Status != Admitted {
+			t.Fatalf("no lease came to admit: %+v", got)
+		}
+		before := m.held(t)
+		gone, cancel := context.WithCancel(context.Background())
+		cancel()
+		authorize(gone)
+		if held := m.held(t); held != before {
+			t.Fatalf("an authorize whose caller had gone: held %d, before %d", held, before)
+		}
+		if got := authorize(context.Background()); got.Status != Admitted || m.held(t) != before+7 {
+			t.Fatalf("an authorize whose caller waits: %+v, held %d, before %d", got, m.held(t), before)
+		}
+	})
+}
+
+// TestAuthorizeOverHTTPIncludesLease verifies that /v1/authorize includes the
+// Lease field in its JSON response for an admitted request, omits it on a
+// non-admitted answer, is ignored by permissive JSON decoders (production
+// Python), and is rejected by Go's real front door answer decoder (readOne,
+// which sets DisallowUnknownFields in http.go) when decoding into a pre-Lease
+// struct: an older Go client such as the load generator rejects Lease and
+// therefore takes the same release pin as the nodes.
+func TestAuthorizeOverHTTPIncludesLease(t *testing.T) {
+	ctx := context.Background()
+	leaseID := "abcdefghijklmnopqrstuv"
+	sealed, err := Seal(key, Envelope{
+		Auth: "gwa-http-1", Workspace: "ws-1", Lease: leaseID, Owner: "node-a",
+		Estimate: 40, EndOfLife: start.Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	before := m.held()
-	gone, cancel := context.WithCancel(context.Background())
-	cancel()
-	authorize(gone)
-	if held := m.held(); held != before {
-		t.Fatalf("an authorize whose caller had gone: held %d, before %d", held, before)
+	f := newDoor(t, 1)
+	f.door.cfg.OwnerWait = time.Minute
+	f.owners.admitted[0] = OwnerAdmitted{Status: Admitted, Envelope: sealed, EndOfLife: start.Add(time.Hour)}
+	srv := httptest.NewServer(Handler(f.door, nil))
+	t.Cleanup(srv.Close)
+
+	reqBody := `{"Workspace":"ws-1","Request":"req-http-1","Estimate":40,"Stream":false,"Boot":"Ym9vdA=="}`
+	resp, err := http.Post(srv.URL+"/v1/authorize", "application/json", strings.NewReader(reqBody))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := authorize(context.Background()); got.Status != Admitted || m.held() != before+7 {
-		t.Fatalf("an authorize whose caller waits: %+v, held %d, before %d", got, m.held(), before)
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d: %s", resp.StatusCode, raw)
+	}
+
+	var rawMap map[string]any
+	if err := json.Unmarshal(raw, &rawMap); err != nil {
+		t.Fatal(err)
+	}
+	if rawMap["Lease"] != leaseID {
+		t.Fatalf("wire JSON Lease = %v, want %q (%s)", rawMap["Lease"], leaseID, raw)
+	}
+
+	// Production Python decodes JSON permissively and ignores unknown fields.
+	type preLeaseAuthorized struct {
+		Status    Status
+		Envelope  string
+		EndOfLife time.Time
+	}
+	var permissive preLeaseAuthorized
+	if err := json.Unmarshal(raw, &permissive); err != nil {
+		t.Fatalf("permissive decode (Python-like): %v", err)
+	}
+	if permissive.Status != Admitted || permissive.Envelope != sealed || !permissive.EndOfLife.Equal(start.Add(time.Hour)) {
+		t.Fatalf("permissive decode got %+v", permissive)
+	}
+
+	// Go clients (frontdoor.Gateway, used by the load generator) decode the
+	// front door's answer with readOne (DisallowUnknownFields in http.go), so
+	// an older Go client without Lease rejects an admitted answer carrying it.
+	var olderGo preLeaseAuthorized
+	if err := readOne(bytes.NewReader(raw), &olderGo); err == nil {
+		t.Fatalf("readOne with DisallowUnknownFields unexpectedly accepted unknown Lease field: %+v", olderGo)
+	}
+
+	// Gateway client decodes Lease too.
+	gw := Gateway{Client: &http.Client{Timeout: time.Minute}, Base: srv.URL}
+	got, err := gw.Authorize(ctx, AuthorizeOf{Workspace: "ws-1", Request: "req-http-2", Estimate: 40, Boot: []byte("boot")})
+	if err != nil || got.Status != Admitted || got.Lease != leaseID {
+		t.Fatalf("Gateway.Authorize: %+v %v, want Lease %q", got, err, leaseID)
+	}
+
+	// Non-admitted response omits Lease on the wire, so even an older Go
+	// client's DisallowUnknownFields decoder accepts it.
+	f.owners.admitted[0] = OwnerAdmitted{Status: Busy}
+	resp2, err := http.Post(srv.URL+"/v1/authorize", "application/json", strings.NewReader(reqBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	raw2, err := io.ReadAll(resp2.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rawMap2 map[string]any
+	if err := json.Unmarshal(raw2, &rawMap2); err != nil {
+		t.Fatal(err)
+	}
+	if _, present := rawMap2["Lease"]; present {
+		t.Fatalf("non-admitted response carried Lease: %s", raw2)
+	}
+	var olderGoBusy preLeaseAuthorized
+	if err := readOne(bytes.NewReader(raw2), &olderGoBusy); err != nil || olderGoBusy.Status != Busy {
+		t.Fatalf("readOne on non-admitted answer: %+v %v", olderGoBusy, err)
 	}
 }

@@ -1,15 +1,19 @@
 package frontdoor
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/ring"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
@@ -59,25 +63,29 @@ func (f *fakePeers) Terminal(ctx context.Context, peer, owner string, _ OwnerTer
 }
 
 // fakeNode is this node's row: the states written to it, in order. With a
-// gate, a write tells began and waits for the gate or its context to end,
-// a write its context ended taking a while more, and then tells ended.
+// gate, a write tells began and waits for the gate or its context to end;
+// when its context ends first, it closes canceled and waits for the gate,
+// and then tells ended.
 type fakeNode struct {
 	mu           sync.Mutex
 	states       []string
 	gate         chan struct{}
+	canceled     chan struct{}
+	markCanceled func()
 	began, ended chan string
 }
 
 func (f *fakeNode) SetState(ctx context.Context, state string) error {
 	f.mu.Lock()
-	gate := f.gate
+	gate, markCanceled := f.gate, f.markCanceled
 	f.mu.Unlock()
 	if gate != nil {
 		f.began <- state
 		select {
 		case <-gate:
 		case <-ctx.Done():
-			time.Sleep(100 * time.Millisecond)
+			markCanceled()
+			<-gate
 		}
 		defer func() { f.ended <- state }()
 	}
@@ -91,7 +99,10 @@ func (f *fakeNode) SetState(ctx context.Context, state string) error {
 func (f *fakeNode) gated() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.gate, f.began, f.ended = make(chan struct{}), make(chan string, 8), make(chan string, 8)
+	canceled := make(chan struct{})
+	f.gate, f.canceled = make(chan struct{}), canceled
+	f.markCanceled = sync.OnceFunc(func() { close(canceled) })
+	f.began, f.ended = make(chan string, 8), make(chan string, 8)
 }
 
 func (f *fakeNode) written() []string {
@@ -240,15 +251,17 @@ func TestARequestWhoseOwnerIsNotReachedGoesThroughAPeer(t *testing.T) {
 // TestAHeartbeatTriesItsPeerWithinItsCap: a peer that does not answer
 // holds a heartbeat up only PeerWait, not the owner's wait.
 func TestAHeartbeatTriesItsPeerWithinItsCap(t *testing.T) {
-	f := newPeers(t)
-	f.owners.unreachable["node-b"] = true
-	f.peers.holding = true
-	began := time.Now()
-	got := f.door.Heartbeat(context.Background(), HeartbeatOf{Envelope: sealedAt(t, "node-b", "lease-1", "gwa-1"),
-		GatewaySeq: 1})
-	if got.Status != Retry || time.Since(began) > 500*time.Millisecond {
-		t.Fatalf("a heartbeat whose peer holds it: %+v after %v", got, time.Since(began))
-	}
+	bubble.Test(t, func(t *testing.T) {
+		f := newPeers(t)
+		f.owners.unreachable["node-b"] = true
+		f.peers.holding = true
+		began := time.Now()
+		got := f.door.Heartbeat(context.Background(), HeartbeatOf{Envelope: sealedAt(t, "node-b", "lease-1", "gwa-1"),
+			GatewaySeq: 1})
+		if got.Status != Retry || time.Since(began) != f.door.cfg.PeerWait {
+			t.Fatalf("a heartbeat whose peer holds it: %+v after %v", got, time.Since(began))
+		}
+	})
 }
 
 // budgeted is newPeers with an answer budget of half a second, which a
@@ -267,11 +280,11 @@ func budgeted(t *testing.T) *peersFixture {
 	return f
 }
 
-// withinBudget fails the test if an answer took longer than the budget,
-// with room for the scheduler.
+// withinBudget fails the test if an answer took longer than the budget.
+// Callers run inside a synctest bubble.
 func withinBudget(t *testing.T, what string, began time.Time, f *peersFixture) {
 	t.Helper()
-	if took := time.Since(began); took > f.door.cfg.AnswerWithin+150*time.Millisecond {
+	if took := time.Since(began); took > f.door.cfg.AnswerWithin {
 		t.Fatalf("%s answered after %v, past the budget of %v", what, took, f.door.cfg.AnswerWithin)
 	}
 }
@@ -297,54 +310,67 @@ func (f *peersFixture) evidence() (here []string, failing int) {
 // had stopped waiting). Each call ran to its own wait, so each is evidence:
 // the owner failed here, and the lease is failing.
 func TestASlowOwnerAndPeerAreAnsweredWithinTheBudget(t *testing.T) {
-	ctx := context.Background()
-	f := budgeted(t)
-	f.owners.holding["node-b"] = true
-	f.peers.holding = true
-	sealed := sealedAt(t, "node-b", "lease-1", "gwa-1")
+	bubble.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		f := budgeted(t)
+		f.owners.holding["node-b"] = true
+		f.peers.holding = true
+		sealed := sealedAt(t, "node-b", "lease-1", "gwa-1")
 
-	began := time.Now()
-	if got := f.door.Heartbeat(ctx, HeartbeatOf{Envelope: sealed, GatewaySeq: 1}); got.Status != Retry {
-		t.Fatalf("a heartbeat whose owner and peer hold it: %+v", got)
-	}
-	withinBudget(t, "a heartbeat", began, f)
-
-	began = time.Now()
-	if got := f.door.Settle(ctx, settle(sealed)); got.Status != Recorded {
-		t.Fatalf("a settle whose owner and peer hold it: %+v", got)
-	}
-	withinBudget(t, "a settle", began, f)
-	began = time.Now()
-	if got := f.door.Refund(ctx, RefundOf{Envelope: sealed, Money: []byte("{}")}); got.Status != Recorded {
-		t.Fatalf("a refund whose owner and peer hold it: %+v", got)
-	}
-	withinBudget(t, "a refund", began, f)
-	if len(f.store.appended) != 2 || f.store.appended[0].Cause != "unreachable" ||
-		f.store.appended[1].Cause != "unreachable" {
-		t.Fatalf("appended %+v", f.store.appended)
-	}
-	// Each request went to its peer after its owner's full wait.
-	var peers int
-	for _, e := range f.ev.all() {
-		if strings.HasPrefix(e, "peer ") {
-			peers++
+		began := time.Now()
+		if got := f.door.Heartbeat(ctx, HeartbeatOf{Envelope: sealed, GatewaySeq: 1}); got.Status != Retry {
+			t.Fatalf("a heartbeat whose owner and peer hold it: %+v", got)
 		}
-	}
-	if peers != 3 {
-		t.Fatalf("%d requests tried a peer: %q", peers, f.ev.all())
-	}
-	if here, failing := f.evidence(); !slices.Equal(here, []string{"node-b"}) || failing != 1 {
-		t.Fatalf("calls that ran to their own waits kept as evidence: here %v, %d leases failing", here, failing)
-	}
+		withinBudget(t, "a heartbeat", began, f)
+		both := f.door.cfg.OwnerWait + f.door.cfg.PeerWait
+		waited := func(what string, want time.Duration) {
+			t.Helper()
+			if took := time.Since(began); took != want {
+				t.Fatalf("%s was answered after %v, want %v", what, took, want)
+			}
+		}
+		waited("a heartbeat", both)
 
-	// A settle whose publish holds is Failed at the publish's own wait,
-	// within the budget too: the control plane retries it.
-	f.records.holding = true
-	began = time.Now()
-	if got := f.door.Settle(ctx, settle(sealed)); got.Status != Failed {
-		t.Fatalf("a settle whose publish holds: %+v", got)
-	}
-	withinBudget(t, "a settle whose publish holds", began, f)
+		began = time.Now()
+		if got := f.door.Settle(ctx, settle(sealed)); got.Status != Recorded {
+			t.Fatalf("a settle whose owner and peer hold it: %+v", got)
+		}
+		withinBudget(t, "a settle", began, f)
+		waited("a settle", both)
+		began = time.Now()
+		if got := f.door.Refund(ctx, RefundOf{Envelope: sealed, Money: []byte("{}")}); got.Status != Recorded {
+			t.Fatalf("a refund whose owner and peer hold it: %+v", got)
+		}
+		withinBudget(t, "a refund", began, f)
+		waited("a refund", both)
+		if len(f.store.appended) != 2 || f.store.appended[0].Cause != "unreachable" ||
+			f.store.appended[1].Cause != "unreachable" {
+			t.Fatalf("appended %+v", f.store.appended)
+		}
+		// Each request went to its peer after its owner's full wait.
+		var peers int
+		for _, e := range f.ev.all() {
+			if strings.HasPrefix(e, "peer ") {
+				peers++
+			}
+		}
+		if peers != 3 {
+			t.Fatalf("%d requests tried a peer: %q", peers, f.ev.all())
+		}
+		if here, failing := f.evidence(); !slices.Equal(here, []string{"node-b"}) || failing != 1 {
+			t.Fatalf("calls that ran to their own waits kept as evidence: here %v, %d leases failing", here, failing)
+		}
+
+		// A settle whose publish holds is Failed at the publish's own wait,
+		// within the budget too: the control plane retries it.
+		f.records.holding = true
+		began = time.Now()
+		if got := f.door.Settle(ctx, settle(sealed)); got.Status != Failed {
+			t.Fatalf("a settle whose publish holds: %+v", got)
+		}
+		withinBudget(t, "a settle whose publish holds", began, f)
+		waited("a settle whose publish holds", f.door.cfg.publishMax())
+	})
 }
 
 // TestACallTheBudgetCutsIsNoEvidence: a call the answer budget ends before
@@ -355,62 +381,69 @@ func TestASlowOwnerAndPeerAreAnsweredWithinTheBudget(t *testing.T) {
 // tried through a peer. Each request is still answered within the budget,
 // a terminal Recorded with the cause budget, not unreachable.
 func TestACallTheBudgetCutsIsNoEvidence(t *testing.T) {
-	ctx := context.Background()
-	sealed := sealedAt(t, "node-b", "lease-1", "gwa-1")
-	// The waits set past what New takes: the owner's full 200 ms leaves a
-	// peer 50 ms of the hops' 250 ms.
-	tight := func(t *testing.T) *peersFixture {
-		f := budgeted(t)
-		f.door.cfg.OwnerWait, f.door.cfg.PeerWait = 200*time.Millisecond, 200*time.Millisecond
-		f.door.cfg.AnswerWithin, f.door.cfg.AppendWithin = 300*time.Millisecond, 50*time.Millisecond
-		f.owners.holding["node-b"] = true
-		return f
-	}
-	for _, peerTakes := range []time.Duration{0, 80 * time.Millisecond} {
-		f := tight(t)
-		if peerTakes == 0 {
-			f.peers.holding = true
-		} else {
-			f.peers.onCall = func() { time.Sleep(peerTakes) }
-			f.peers.unreachable["node-b"] = true
+	bubble.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		sealed := sealedAt(t, "node-b", "lease-1", "gwa-1")
+		// The waits set past what New takes: the owner's full 200 ms leaves a
+		// peer 50 ms of the hops' 250 ms.
+		tight := func(t *testing.T) *peersFixture {
+			f := budgeted(t)
+			f.door.cfg.OwnerWait, f.door.cfg.PeerWait = 200*time.Millisecond, 200*time.Millisecond
+			f.door.cfg.AnswerWithin, f.door.cfg.AppendWithin = 300*time.Millisecond, 50*time.Millisecond
+			f.owners.holding["node-b"] = true
+			return f
 		}
-		began := time.Now()
-		if got := f.door.Refund(ctx, RefundOf{Envelope: sealed, Money: []byte("{}")}); got.Status != Recorded ||
-			len(f.store.appended) != 1 || f.store.appended[0].Cause != "budget" {
-			t.Fatalf("a refund whose peer the budget cut (%v): %+v, %+v", peerTakes, got, f.store.appended)
-		}
-		withinBudget(t, "a refund whose peer the budget cut", began, f)
-		if peerTakes == 0 {
-			if got := f.door.Heartbeat(ctx, HeartbeatOf{Envelope: sealed, GatewaySeq: 1}); got.Status != Retry {
-				t.Fatalf("a heartbeat whose peer the budget cut: %+v", got)
+		for _, peerTakes := range []time.Duration{0, 80 * time.Millisecond} {
+			f := tight(t)
+			if peerTakes == 0 {
+				f.peers.holding = true
+			} else {
+				f.peers.onCall = func() { time.Sleep(peerTakes) }
+				f.peers.unreachable["node-b"] = true
+			}
+			began := time.Now()
+			if got := f.door.Refund(ctx, RefundOf{Envelope: sealed, Money: []byte("{}")}); got.Status != Recorded ||
+				len(f.store.appended) != 1 || f.store.appended[0].Cause != "budget" {
+				t.Fatalf("a refund whose peer the budget cut (%v): %+v, %+v", peerTakes, got, f.store.appended)
+			}
+			// The owner's 200 ms, then what the peer took: its 50 ms when it
+			// minds its context.
+			want := 200*time.Millisecond + cmp.Or(peerTakes, 50*time.Millisecond)
+			if took := time.Since(began); took != want {
+				t.Fatalf("a refund whose peer the budget cut (%v) answered after %v, want %v", peerTakes, took, want)
+			}
+			if peerTakes == 0 {
+				if got := f.door.Heartbeat(ctx, HeartbeatOf{Envelope: sealed, GatewaySeq: 1}); got.Status != Retry {
+					t.Fatalf("a heartbeat whose peer the budget cut: %+v", got)
+				}
+			}
+			// The owner ran to its own wait: it failed here. The peer did not.
+			if here, failing := f.evidence(); !slices.Equal(here, []string{"node-b"}) || failing != 0 {
+				t.Fatalf("a peer the budget cut (%v) kept as evidence: here %v, %d leases failing", peerTakes, here,
+					failing)
 			}
 		}
-		// The owner ran to its own wait: it failed here. The peer did not.
-		if here, failing := f.evidence(); !slices.Equal(here, []string{"node-b"}) || failing != 0 {
-			t.Fatalf("a peer the budget cut (%v) kept as evidence: here %v, %d leases failing", peerTakes, here,
-				failing)
-		}
-	}
 
-	f := tight(t)
-	f.peers.holding = true
-	// A publish allowed past what New takes acknowledges after 200 ms,
-	// leaving the owner 50 ms of its 200.
-	f.door.cfg.PublishWait, f.records.slow = 250*time.Millisecond, 200*time.Millisecond
-	began := time.Now()
-	if got := f.door.Settle(ctx, settle(sealed)); got.Status != Recorded || len(f.store.appended) != 1 ||
-		f.store.appended[0].Cause != "budget" {
-		t.Fatalf("a settle whose publish left its owner too little: %+v, %+v", got, f.store.appended)
-	}
-	withinBudget(t, "a settle whose publish left its owner too little", began, f)
-	if here, failing := f.evidence(); len(here) != 0 || failing != 0 {
-		t.Fatalf("an owner the budget cut kept as evidence: here %v, %d leases failing", here, failing)
-	}
-	for _, e := range f.ev.all() {
-		if strings.HasPrefix(e, "peer ") {
-			t.Fatalf("an owner the budget cut sent to a peer: %q", f.ev.all())
+		f := tight(t)
+		f.peers.holding = true
+		// A publish allowed past what New takes acknowledges after 200 ms,
+		// leaving the owner 50 ms of its 200.
+		f.door.cfg.PublishWait, f.records.slow = 250*time.Millisecond, 200*time.Millisecond
+		began := time.Now()
+		if got := f.door.Settle(ctx, settle(sealed)); got.Status != Recorded || len(f.store.appended) != 1 ||
+			f.store.appended[0].Cause != "budget" {
+			t.Fatalf("a settle whose publish left its owner too little: %+v, %+v", got, f.store.appended)
 		}
-	}
+		withinBudget(t, "a settle whose publish left its owner too little", began, f)
+		if here, failing := f.evidence(); len(here) != 0 || failing != 0 {
+			t.Fatalf("an owner the budget cut kept as evidence: here %v, %d leases failing", here, failing)
+		}
+		for _, e := range f.ev.all() {
+			if strings.HasPrefix(e, "peer ") {
+				t.Fatalf("an owner the budget cut sent to a peer: %q", f.ev.all())
+			}
+		}
+	})
 }
 
 // TestAnAuthorizeIsAnsweredWithinTheBudget: an authorize whose shard's
@@ -418,34 +451,42 @@ func TestACallTheBudgetCutsIsNoEvidence(t *testing.T) {
 // for no more than the budget leaves, and is Busy within it; the second
 // owner, cut at the budget, is no evidence.
 func TestAnAuthorizeIsAnsweredWithinTheBudget(t *testing.T) {
-	f := budgeted(t)
-	f.door.cfg.OwnerWait = 400 * time.Millisecond
-	f.door.cfg.Shards = func(string) int64 { return 2 }
-	for _, o := range []string{"node-a", "node-b", "node-c", "node-d", "node-e"} {
-		f.owners.holding[o] = true
-	}
-	began := time.Now()
-	if got := f.door.Authorize(context.Background(), AuthorizeOf{Workspace: "ws-1", Request: "gwa-1", Estimate: 40,
-		Boot: []byte("boot")}); got.Status != Busy {
-		t.Fatalf("an authorize whose owners hold it: %+v", got)
-	}
-	withinBudget(t, "an authorize", began, f)
-	if here, _ := f.evidence(); len(here) != 1 {
-		t.Fatalf("owners failed here: %v", here)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		f := budgeted(t)
+		f.door.cfg.OwnerWait = 400 * time.Millisecond
+		f.door.cfg.Shards = func(string) int64 { return 2 }
+		for _, o := range []string{"node-a", "node-b", "node-c", "node-d", "node-e"} {
+			f.owners.holding[o] = true
+		}
+		began := time.Now()
+		if got := f.door.Authorize(context.Background(), AuthorizeOf{Workspace: "ws-1", Request: "gwa-1", Estimate: 40,
+			Boot: []byte("boot")}); got.Status != Busy {
+			t.Fatalf("an authorize whose owners hold it: %+v", got)
+		}
+		withinBudget(t, "an authorize", began, f)
+		// The first owner's 400 ms, and what the hops' time leaves the second.
+		if took := time.Since(began); took != 500*time.Millisecond || len(f.owners.authorizes) != 2 {
+			t.Fatalf("an authorize asked %d owners, and was answered after %v", len(f.owners.authorizes), took)
+		}
+		if here, _ := f.evidence(); len(here) != 1 {
+			t.Fatalf("owners failed here: %v", here)
+		}
+	})
 }
 
 // TestADispositionIsAnsweredWithinTheBudget: a disposition read that holds
 // is Failed within the budget.
 func TestADispositionIsAnsweredWithinTheBudget(t *testing.T) {
-	f := budgeted(t)
-	f.store.holdDisp = true
-	began := time.Now()
-	if got := f.door.Disposition(context.Background(), DispositionOf{Envelope: sealedAt(t, "node-b", "lease-1",
-		"gwa-1")}); got.Status != Failed {
-		t.Fatalf("a disposition whose read holds: %+v", got)
-	}
-	withinBudget(t, "a disposition", began, f)
+	bubble.Test(t, func(t *testing.T) {
+		f := budgeted(t)
+		f.store.holdDisp = true
+		began := time.Now()
+		if got := f.door.Disposition(context.Background(), DispositionOf{Envelope: sealedAt(t, "node-b", "lease-1",
+			"gwa-1")}); got.Status != Failed {
+			t.Fatalf("a disposition whose read holds: %+v", got)
+		}
+		withinBudget(t, "a disposition", began, f)
+	})
 }
 
 // TestAnAnswerBudgetLeavesRoomForItsSteps: New takes an answer budget only
@@ -546,7 +587,8 @@ func TestAFrontDoorCutOffFromTwoOwnersWithdraws(t *testing.T) {
 	if f.door.Withdrawn() || !slices.Equal(f.node.written(), []string{store.Withdrawn, store.Serving}) {
 		t.Fatalf("its one live owner reached again: withdrawn %v, %v", f.door.Withdrawn(), f.node.written())
 	}
-	f.owners.admitted[pick("r", 1)] = OwnerAdmitted{Status: Admitted, Envelope: "sealed"}
+	_, sealed := envelope(t)
+	f.owners.admitted[pick("r", 1)] = OwnerAdmitted{Status: Admitted, Envelope: sealed}
 	if got := f.door.Authorize(ctx, AuthorizeOf{Workspace: "ws-1", Request: "r", Estimate: 1, Boot: []byte("b")}); got.Status != Admitted {
 		t.Fatalf("an authorize after serving again: %+v", got)
 	}
@@ -646,33 +688,35 @@ func TestALeaseWhoseOwnerNoOneReachesIsRevoked(t *testing.T) {
 // peer in the process relay the terminal to it, and the owner's winner is
 // the answer.
 func TestPeersInTheProcess(t *testing.T) {
-	ctx := context.Background()
-	f := newLocal(t) // the owner, at node-a
-	_, e := f.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 40, Boot: []byte("boot")})
-	sealed, err := Seal(key, e)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ev := &events{}
-	view := owners("node-x", "node-a", "node-c")
-	door := func(self string, to Owners, peers Peers) *FrontDoor {
-		d, err := New(Config{Enabled: everyWorkspace, Owners: to, Store: &fakeStore{ev: ev}, Records: &fakeRecords{ev: ev},
-			Members: fakeMembers{view}, Key: key, Shards: func(string) int64 { return 1 }, OwnerWait: time.Second,
-			PublishWait: time.Second, Self: self, Peers: peers, PeerWait: time.Second})
+	bubble.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		f := newLocal(t) // the owner, at node-a
+		_, e := f.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 40, Boot: []byte("boot")})
+		sealed, err := Seal(key, e)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return d
-	}
-	c := door("node-c", Direct{"node-a": f.local}, nil)
-	x := door("node-x", Direct{}, DirectPeers{"node-c": c})
-	got := x.Settle(ctx, settle(sealed))
-	if got != (TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
-		t.Fatalf("a settle relayed through node-c: %+v", got)
-	}
-	if _, err := (DirectPeers{}).Terminal(ctx, "node-y", "node-a", OwnerTerminal{}); !errors.Is(err, ErrUnreachable) {
-		t.Fatalf("a peer not in the process: %v", err)
-	}
+		ev := &events{}
+		view := owners("node-x", "node-a", "node-c")
+		door := func(self string, to Owners, peers Peers) *FrontDoor {
+			d, err := New(Config{Enabled: everyWorkspace, Owners: to, Store: &fakeStore{ev: ev}, Records: &fakeRecords{ev: ev},
+				Members: fakeMembers{view}, Key: key, Shards: func(string) int64 { return 1 }, OwnerWait: time.Second,
+				PublishWait: time.Second, Self: self, Peers: peers, PeerWait: time.Second})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return d
+		}
+		c := door("node-c", Direct{"node-a": f.local}, nil)
+		x := door("node-x", Direct{}, DirectPeers{"node-c": c})
+		got := x.Settle(ctx, settle(sealed))
+		if got != (TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
+			t.Fatalf("a settle relayed through node-c: %+v", got)
+		}
+		if _, err := (DirectPeers{}).Terminal(ctx, "node-y", "node-a", OwnerTerminal{}); !errors.Is(err, ErrUnreachable) {
+			t.Fatalf("a peer not in the process: %v", err)
+		}
+	})
 }
 
 // TestAPeersAnswerStartsALeaseOver: a lease whose owner a peer reached is
@@ -726,8 +770,10 @@ func (f *peersFixture) withdrawn(t *testing.T) {
 // state wanted when Run writes, and a state wanted while a write is under
 // way is written after it, so the row ends at the latest.
 func TestTheRowGetsTheStatesInTheOrderWanted(t *testing.T) {
+	endsWithinAMinute(t)
 	ctx := context.Background()
 	f := newPeers(t)
+	f.door.cfg.OwnerWait = time.Minute
 	f.withdrawn(t)
 	f.owners.unreachable["node-b"], f.owners.unreachable["node-c"] = false, false
 	f.door.probe(ctx)
@@ -737,8 +783,12 @@ func TestTheRowGetsTheStatesInTheOrderWanted(t *testing.T) {
 	}
 
 	f = newPeers(t)
+	f.door.cfg.OwnerWait = time.Minute
 	f.withdrawn(t)
 	f.node.gated()
+	nodeGate := f.node.gate
+	openGate := sync.OnceFunc(func() { close(nodeGate) })
+	defer openGate()
 	wrote := make(chan struct{})
 	go func() {
 		f.door.write(ctx)
@@ -749,7 +799,7 @@ func TestTheRowGetsTheStatesInTheOrderWanted(t *testing.T) {
 	}
 	f.owners.unreachable["node-b"], f.owners.unreachable["node-c"] = false, false
 	f.door.probe(ctx)
-	close(f.node.gate)
+	openGate()
 	<-wrote
 	if got := f.node.written(); !slices.Equal(got, []string{store.Withdrawn, store.Serving}) {
 		t.Fatalf("the row's writes: %v", got)
@@ -760,121 +810,214 @@ func TestTheRowGetsTheStatesInTheOrderWanted(t *testing.T) {
 // or that makes a lease due for revocation, answers without the write,
 // which Run makes.
 func TestARequestWaitsForNoWrite(t *testing.T) {
-	ctx := context.Background()
-	f := newPeers(t)
-	f.node.gated()
-	f.peers.heartbeat = HeartbeatAnswer{Status: Accepted}
-	f.owners.unreachable["node-b"], f.owners.unreachable["node-c"] = true, true
-	beat := func(owner, lease string) HeartbeatAnswer {
-		t.Helper()
-		return f.door.Heartbeat(ctx, HeartbeatOf{Envelope: sealedAt(t, owner, lease, "gwa-"+lease), GatewaySeq: 1})
-	}
-	began := time.Now()
-	beat("node-b", "l1")
-	beat("node-c", "l2")
-	if !f.door.Withdrawn() || time.Since(began) > 500*time.Millisecond {
-		t.Fatalf("withdrawn %v after %v", f.door.Withdrawn(), time.Since(began))
-	}
-	select {
-	case got := <-f.node.began:
-		t.Fatalf("a request wrote the row: %s", got)
-	default:
-	}
+	bubble.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		f := newPeers(t)
+		f.node.gated()
+		f.peers.heartbeat = HeartbeatAnswer{Status: Accepted}
+		f.owners.unreachable["node-b"], f.owners.unreachable["node-c"] = true, true
+		beat := func(owner, lease string) HeartbeatAnswer {
+			t.Helper()
+			return f.door.Heartbeat(ctx, HeartbeatOf{Envelope: sealedAt(t, owner, lease, "gwa-"+lease), GatewaySeq: 1})
+		}
+		began := time.Now()
+		beat("node-b", "l1")
+		beat("node-c", "l2")
+		if !f.door.Withdrawn() || time.Since(began) != 0 {
+			t.Fatalf("withdrawn %v after %v", f.door.Withdrawn(), time.Since(began))
+		}
+		select {
+		case got := <-f.node.began:
+			t.Fatalf("a request wrote the row: %s", got)
+		default:
+		}
 
-	g := newPeers(t)
-	g.owners.unreachable["node-b"], g.peers.unreachable["node-b"] = true, true
-	g.door.Heartbeat(ctx, HeartbeatOf{Envelope: sealedAt(t, "node-b", "l3", "gwa-l3"), GatewaySeq: 1})
-	g.advance(10 * time.Second)
-	g.door.Heartbeat(ctx, HeartbeatOf{Envelope: sealedAt(t, "node-b", "l3", "gwa-l3"), GatewaySeq: 1})
-	if slices.Contains(g.ev.all(), "revoke l3") {
-		t.Fatalf("a request revoked: %q", g.ev.all())
-	}
-	g.door.write(ctx)
-	if !slices.Contains(g.ev.all(), "revoke l3") {
-		t.Fatalf("Run did not revoke: %q", g.ev.all())
-	}
+		g := newPeers(t)
+		g.owners.unreachable["node-b"], g.peers.unreachable["node-b"] = true, true
+		g.door.Heartbeat(ctx, HeartbeatOf{Envelope: sealedAt(t, "node-b", "l3", "gwa-l3"), GatewaySeq: 1})
+		g.advance(10 * time.Second)
+		g.door.Heartbeat(ctx, HeartbeatOf{Envelope: sealedAt(t, "node-b", "l3", "gwa-l3"), GatewaySeq: 1})
+		if slices.Contains(g.ev.all(), "revoke l3") {
+			t.Fatalf("a request revoked: %q", g.ev.all())
+		}
+		g.door.write(ctx)
+		if !slices.Contains(g.ev.all(), "revoke l3") {
+			t.Fatalf("Run did not revoke: %q", g.ev.all())
+		}
+	})
 }
 
 // TestRunEndsWithItsWrites: Run returns once a write under way has ended
 // with its context, and once it has, no request writes.
 func TestRunEndsWithItsWrites(t *testing.T) {
-	f := newPeers(t)
-	f.node.gated()
-	ctx, cancel := context.WithCancel(context.Background())
-	ran := make(chan struct{})
-	go func() {
-		_ = f.door.Run(ctx)
-		close(ran)
-	}()
-	f.withdrawn(t)
-	<-f.node.began
-	cancel()
-	select {
-	case <-ran:
-	case <-time.After(10 * time.Second):
-		t.Fatal("Run did not end")
-	}
-	select {
-	case <-f.node.ended:
-	default:
-		t.Fatal("Run ended before its write")
-	}
-	f.owners.unreachable["node-d"], f.owners.unreachable["node-e"] = true, true
-	f.owners.unreachable["node-b"], f.peers.unreachable["node-b"] = true, true
-	for range 2 {
-		for _, o := range []string{"node-d", "node-e", "node-b"} {
-			f.door.Refund(context.Background(), RefundOf{Envelope: sealedAt(t, o, "lease-"+o, "gwa-"+o), Money: []byte("{}")})
+	bubble.Test(t, func(t *testing.T) {
+		f := newPeers(t)
+		f.node.gated()
+		nodeGate := f.node.gate
+		openNode := sync.OnceFunc(func() { close(nodeGate) })
+		ctx, cancel := context.WithCancel(context.Background())
+		ran1 := make(chan struct{})
+		go func() {
+			_ = f.door.Run(ctx)
+			close(ran1)
+		}()
+		defer func() { <-ran1 }()
+		defer openNode()
+		defer cancel()
+		synctest.Wait()
+		f.withdrawn(t)
+		began := time.Now()
+		synctest.Wait()
+		select {
+		case <-f.node.began:
+		default:
+			t.Fatal("Run did not begin writing after withdrawal")
 		}
-		f.advance(time.Hour)
-	}
-	select {
-	case got := <-f.node.began:
-		t.Fatalf("a write after Run ended: %s", got)
-	default:
-	}
-	for _, e := range f.ev.all() {
-		if strings.HasPrefix(e, "revoke ") {
-			t.Fatalf("a revocation after Run ended: %q", f.ev.all())
+		if time.Since(began) != 0 {
+			t.Fatalf("write began after %v, want 0", time.Since(began))
 		}
-	}
+		select {
+		case <-f.node.canceled:
+			t.Fatal("write context ended before the cancel")
+		default:
+		}
+		began = time.Now()
+		cancel()
+		synctest.Wait()
+		select {
+		case <-f.node.canceled:
+		default:
+			t.Fatal("write context did not end on cancel")
+		}
+		if time.Since(began) != 0 {
+			t.Fatalf("write context ended after %v", time.Since(began))
+		}
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-ran1:
+			t.Fatal("Run ended before its write")
+		default:
+		}
+		began = time.Now()
+		openNode()
+		synctest.Wait()
+		select {
+		case <-ran1:
+		default:
+			t.Fatal("Run did not end")
+		}
+		if time.Since(began) != 0 {
+			t.Fatalf("Run ended %v after its write, want 0", time.Since(began))
+		}
+		select {
+		case <-f.node.ended:
+		default:
+			t.Fatal("Run ended before its write")
+		}
+		f.owners.unreachable["node-d"], f.owners.unreachable["node-e"] = true, true
+		f.owners.unreachable["node-b"], f.peers.unreachable["node-b"] = true, true
+		for range 2 {
+			for _, o := range []string{"node-d", "node-e", "node-b"} {
+				f.door.Refund(context.Background(), RefundOf{Envelope: sealedAt(t, o, "lease-"+o, "gwa-"+o), Money: []byte("{}")})
+			}
+			f.advance(time.Hour)
+		}
+		select {
+		case got := <-f.node.began:
+			t.Fatalf("a write after Run ended: %s", got)
+		default:
+		}
+		for _, e := range f.ev.all() {
+			if strings.HasPrefix(e, "revoke ") {
+				t.Fatalf("a revocation after Run ended: %q", f.ev.all())
+			}
+		}
 
-	// A revocation under way when Run's context ends.
-	g := newPeers(t)
-	g.store.gate, g.store.revoking, g.store.revoked = make(chan struct{}), make(chan string, 8), make(chan string, 8)
-	g.owners.unreachable["node-b"], g.peers.unreachable["node-b"] = true, true
-	fail := func(lease string) {
-		g.door.Refund(context.Background(), RefundOf{Envelope: sealedAt(t, "node-b", lease, "gwa-"+lease), Money: []byte("{}")})
-	}
-	ctx, cancel = context.WithCancel(context.Background())
-	ran = make(chan struct{})
-	go func() {
-		_ = g.door.Run(ctx)
-		close(ran)
-	}()
-	fail("l1")
-	fail("l2")
-	g.advance(10 * time.Second)
-	fail("l1")
-	fail("l2")
-	<-g.store.revoking
-	cancel()
-	select {
-	case <-ran:
-	case <-time.After(10 * time.Second):
-		t.Fatal("Run did not end")
-	}
-	select {
-	case <-g.store.revoked:
-	default:
-		t.Fatal("Run ended before its revocation")
-	}
-	g.advance(time.Hour)
-	fail("l2")
-	select {
-	case got := <-g.store.revoking:
-		t.Fatalf("a revocation after Run ended: %s", got)
-	case <-time.After(100 * time.Millisecond):
-	}
+		// A revocation under way when Run's context ends.
+		g := newPeers(t)
+		storeGate := make(chan struct{})
+		g.store.gate, g.store.canceled = storeGate, make(chan struct{})
+		g.store.revoking, g.store.revoked = make(chan string, 8), make(chan string, 8)
+		openStore := sync.OnceFunc(func() { close(storeGate) })
+		g.owners.unreachable["node-b"], g.peers.unreachable["node-b"] = true, true
+		fail := func(lease string) {
+			g.door.Refund(context.Background(), RefundOf{Envelope: sealedAt(t, "node-b", lease, "gwa-"+lease), Money: []byte("{}")})
+		}
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		ran2 := make(chan struct{})
+		go func() {
+			_ = g.door.Run(ctx2)
+			close(ran2)
+		}()
+		defer func() { <-ran2 }()
+		defer openStore()
+		defer cancel2()
+		synctest.Wait()
+		fail("l1")
+		fail("l2")
+		g.advance(10 * time.Second)
+		fail("l1")
+		fail("l2")
+		began = time.Now()
+		synctest.Wait()
+		select {
+		case <-g.store.revoking:
+		default:
+			t.Fatal("Run did not begin revoking once due")
+		}
+		if time.Since(began) != 0 {
+			t.Fatalf("revocation began after %v, want 0", time.Since(began))
+		}
+		select {
+		case <-g.store.canceled:
+			t.Fatal("revocation context ended before the cancel")
+		default:
+		}
+		began = time.Now()
+		cancel2()
+		synctest.Wait()
+		select {
+		case <-g.store.canceled:
+		default:
+			t.Fatal("revocation context did not end on cancel")
+		}
+		if time.Since(began) != 0 {
+			t.Fatalf("revocation context ended after %v", time.Since(began))
+		}
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-ran2:
+			t.Fatal("Run ended before its revocation")
+		default:
+		}
+		began = time.Now()
+		openStore()
+		synctest.Wait()
+		select {
+		case <-ran2:
+		default:
+			t.Fatal("Run did not end")
+		}
+		if time.Since(began) != 0 {
+			t.Fatalf("Run ended %v after its revocation, want 0", time.Since(began))
+		}
+		select {
+		case <-g.store.revoked:
+		default:
+			t.Fatal("Run ended before its revocation")
+		}
+		g.advance(time.Hour)
+		fail("l2")
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case got := <-g.store.revoking:
+			t.Fatalf("a revocation after Run ended: %s", got)
+		default:
+		}
+	})
 }
 
 // TestARevocationIsDecidedWhenItIsMade: the writer decides each revocation
@@ -955,6 +1098,7 @@ func TestARevocationIsDecidedWhenItIsMade(t *testing.T) {
 // lock, the time and its number agree, and the lease's next failure starts
 // over.
 func TestTimesAreReadInTheOrderSeen(t *testing.T) {
+	endsWithinAMinute(t)
 	ctx := context.Background()
 	f := newPeers(t)
 	f.peers.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Refund}
@@ -962,9 +1106,12 @@ func TestTimesAreReadInTheOrderSeen(t *testing.T) {
 	refund := func(lease string) {
 		f.door.Refund(ctx, RefundOf{Envelope: sealedAt(t, "node-b", lease, "gwa-"+lease), Money: []byte("{}")})
 	}
+	slow := make(chan struct{})
 	f.mu.Lock()
-	f.slowAt, f.slow, f.slowed = 2, make(chan struct{}), make(chan struct{}) // l1's failure everywhere
+	f.slowAt, f.slow, f.slowed = 2, slow, make(chan struct{}) // l1's failure everywhere
 	f.mu.Unlock()
+	openSlow := sync.OnceFunc(func() { close(slow) })
+	defer openSlow()
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -974,12 +1121,39 @@ func TestTimesAreReadInTheOrderSeen(t *testing.T) {
 	<-f.slowed
 	f.advance(5 * time.Second)
 	f.peers.unreachable["node-b"] = false
+	l2Done := make(chan struct{})
 	go func() {
 		defer wg.Done()
+		defer close(l2Done)
 		refund("l2") // node-b answers through the peer
 	}()
-	time.Sleep(50 * time.Millisecond)
-	close(f.slow)
+	buf := make([]byte, 64<<10)
+	for deadline := time.Now().Add(time.Minute); ; runtime.Gosched() {
+		select {
+		case <-l2Done:
+			goto release
+		default:
+		}
+		for {
+			n := runtime.Stack(buf, true)
+			if n < len(buf) {
+				buf = buf[:n]
+				break
+			}
+			buf = make([]byte, len(buf)*2)
+		}
+		for block := range strings.SplitSeq(string(buf), "\n\n") {
+			if strings.Contains(block, "sync.Mutex.Lock") && strings.Contains(block, "(*FrontDoor).failedHere") {
+				goto release
+			}
+		}
+		buf = buf[:cap(buf)]
+		if time.Now().After(deadline) {
+			t.Fatal("l2 did not wait on the front door's lock")
+		}
+	}
+release:
+	openSlow()
 	wg.Wait()
 	f.peers.unreachable["node-b"] = true
 	f.advance(5 * time.Second)

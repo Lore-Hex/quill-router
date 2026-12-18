@@ -37,10 +37,11 @@ def inventory(monkeypatch):
     demand._preview.cache_clear()
 
 
-def test_public_detail_requires_plan_evidence_and_known_rates():
+def test_public_detail_requires_plan_evidence_and_known_rates(monkeypatch):
+    name = "HuggingFaceH4/zephyr-7b-beta"
+    monkeypatch.setattr(demand, "directory", lambda: ("2026-12-13", {name: name.casefold()}))
     public = {k: v for k, v in SOURCE.items() if k != "available_on_current_plan"}
     assert demand._parse(NAME, public) is None
-    name = "HuggingFaceH4/zephyr-7b-beta"
     public.update(id=name, pricing={**SOURCE["pricing"], "request": None, "cache_read": None})
     assert demand._parse(name, public) is not None
     for flag in (None, False):
