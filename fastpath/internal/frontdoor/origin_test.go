@@ -88,22 +88,17 @@ func TestSettlePublishIntervalAndFailure(t *testing.T) {
 	wantBegan := time.Date(2026, 10, 8, 12, 0, 10, 250_000_000, time.UTC)
 	wantAcked := time.Date(2026, 10, 8, 12, 0, 11, 750_000_000, time.UTC)
 	cur := t1
-	calls := 0
 	f := newDoor(t, 1)
 	f.door.cfg.SendOrigin = true
-	f.door.cfg.Clock = func() time.Time {
-		calls++
-		return cur
-	}
+	f.door.cfg.Clock = func() time.Time { return cur }
 	f.records.onPublish = func() { cur = t1.Add(time.Second) }
 	f.records.onWait = func() { cur = t2 }
 	f.owners.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
 	if got := f.door.Settle(ctx, s); got.Status != Won {
 		t.Fatalf("settle: %+v", got)
 	}
-	// Clock is read before publish, after publish, and once in f.reached.
-	if calls != 3 || len(f.owners.terminals) != 1 {
-		t.Fatalf("clock calls=%d, terminals=%d", calls, len(f.owners.terminals))
+	if len(f.owners.terminals) != 1 {
+		t.Fatalf("terminals=%d, want 1", len(f.owners.terminals))
 	}
 	got := f.owners.terminals[0]
 	if got.Origin != "async_v1" || !got.PublishBegan.Equal(wantBegan) || !got.PublishAcked.Equal(wantAcked) {

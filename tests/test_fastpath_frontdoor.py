@@ -862,7 +862,16 @@ def test_authorize_invalid_envelope_or_eol_takes_precedence_over_malformed_lease
 
 
 def _answered(raw: bytes) -> fd.FrontDoorClient:
-    return _client({"10.0.0.1:8080": _Door(raw=raw)})
+    """A client whose one front door answers `raw`. It calls on this thread:
+    what these tests read is the answer, and a worker's budget is real time."""
+    from tests.terminal_corpus.async_v1_answers import _SyncFrontDoorClient
+
+    return _SyncFrontDoorClient(
+        lambda _budget: ("10.0.0.1:8080",),
+        timeout_seconds=1.5,
+        clock=lambda: 0.0,
+        transport=_transport({"10.0.0.1:8080": _Door(raw=raw)}),
+    )
 
 
 @pytest.mark.parametrize("key", ["Charge ", "Later", "\u00e9"])

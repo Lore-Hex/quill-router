@@ -279,7 +279,10 @@ a full record (`won` with `settle` or `reap`, or `settled` with outcome
 `AnswerDigest` is off, `Handler` clears `Digest` on `POST /owner/terminal` (and
 whenever its `FrontDoor` is nil), `RelayTerminal` clears it on
 `POST /peer/terminal`, and `FrontDoor` leaves it out of `/v1/settle`,
-`/v1/refund` and `/v1/disposition`, so every wire answer keeps its prior bytes.
+`/v1/refund` and `/v1/disposition`, so no wire answer carries one. (One answer
+of this release differs with every switch off: a settle or refund sent again to
+the drain log is answered with its written disposition once that is final,
+where it was answered `recorded` before.)
 Because every reader decodes strictly and refuses an unknown field, pin the
 reader release on every front door and owner node and the load generator, and
 deploy the control plane's reader in every region, before turning `AnswerDigest`
@@ -308,6 +311,12 @@ switched by two booleans that both start off in `service.Defaults()`:
   and adopted drain-log rows. While it is off, every settle-log record keeps its
   prior bytes.
 
+The control plane has a switch of its own, `TR_FASTPATH_FULL_RECORD`. With it
+on, both the routers of every region and the settle drain
+(`trusted-router-settle-drain`, which copies the setting when it is deployed)
+state an `Origin` on each settle they send, and a front door of the release
+before answers 400.
+
 Two paths carry them without a switch: the record-topic message carries the
 `origin` attribute (`settlelog.OriginAttr`) whenever `SettleOf.Origin` is set,
 which an older stager ignores; and `store.Append` writes `origin`,
@@ -320,8 +329,19 @@ it on the load generator (which sends `Origin: "sync"`) and before turning on
 the nodes and the load generator, so this is the order in which they are
 restarted onto it. A front door of the release
 before refuses a settle that states an origin, whatever the two switches say.
-On rollback, first stop the load generator or put it back, and have the
-gateways send no origin; then turn
+On rollback, first stop every sender of an origin, before any front door goes
+back:
+
+1. stop the load generator or put it back;
+2. set `TR_FASTPATH_FULL_RECORD` to false on the routers of every region, then
+   deploy the settle drain, which keeps its copied value until then;
+3. check that no revision with the setting on still serves, of the routers in
+   any region or of `trusted-router-settle-drain` in `us-central1`, and that the
+   revisions before have drained away. A drain still sending origins to a front
+   door that went back has its settles refused and parked;
+4. have the gateways send no origin.
+
+Then turn
 `SendOrigin` and `RecordOrigin` off before rolling back any reader, and keep
 auditors on a release that reads `origin`, `began` and `acked` while any settle
 record carrying them may still be unread.
