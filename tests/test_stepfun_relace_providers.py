@@ -182,7 +182,8 @@ def test_stepfun_and_relace_are_fully_wired_provider_direct_routes() -> None:
 _SAMPLE_ROUTES = (
     ("stepfun/step-3.7-flash", stepfun),
     ("deepseek/deepseek-v4-flash-0731", relace),
-    ("moonshotai/kimi-k3", relace),
+    ("relace/relace-apply-3", relace),
+    ("relace/relace-search", relace),
 )
 
 

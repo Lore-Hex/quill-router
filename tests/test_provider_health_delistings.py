@@ -24,6 +24,7 @@ from trusted_router.catalog import endpoints_for_model
     ("venice", "qwen/qwen3-235b-a22b-thinking-2507", "2026-12-03"),
     ("telnyx", "z-ai/glm-5.2", "2026-12-08"),
     ("atlas-cloud", "xiaomi/mimo-v2.5-pro", "2026-12-15"),
+    ("relace", "moonshotai/kimi-k3", "2026-12-17"),
 ])
 def test_reviewed_delisting_matches_real_inventory(
     provider: str, model: str, missing_since: str,
