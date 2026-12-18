@@ -214,7 +214,7 @@ def _make_signer(seed_hex: str) -> TicketSigner:
     return TicketSigner(private, trusted)
 
 
-def _base_authorization() -> GatewayAuthorization:
+def _base_authorization(*, snapshot: bool = False) -> GatewayAuthorization:
     return GatewayAuthorization(
         id=AUTHORIZATION_ID,
         workspace_id=WORKSPACE_ID,
@@ -225,6 +225,21 @@ def _base_authorization() -> GatewayAuthorization:
         estimated_microdollars=10,
         credit_reservation_id=RESERVATION_ID,
         endpoint_id=ENDPOINT_ID,
+        selected_endpoint_id=ENDPOINT_ID if snapshot else None,
+        started_at=FIXED_CREATED_AT if snapshot else None,
+        delivered_usage=(
+            json.dumps(
+                {
+                    "input_tokens": 1,
+                    "output_tokens": 0,
+                    "cached_input_tokens": 0,
+                    "cache_creation_tokens": 0,
+                    "reasoning_tokens": 0,
+                }
+            )
+            if snapshot
+            else None
+        ),
         created_at=FIXED_CREATED_AT,
         fastpath_envelope="sealed-fixture",
         stage_d_boot_kid="boot-fixture",
@@ -337,9 +352,10 @@ def _async_request_bytes(signer: TicketSigner) -> bytes:
 def _decided_authorization(
     terminal: frontdoor.Terminal,
     *,
+    snapshot: bool = False,
     generation: Generation | None = None,
 ) -> GatewayAuthorization:
-    auth = _base_authorization()
+    auth = _base_authorization(snapshot=snapshot)
     decision = fastpath_settle.forward_terminal(
         cast(frontdoor.FrontDoorClient, _StubFrontDoor(terminal)),
         auth,
@@ -349,8 +365,7 @@ def _decided_authorization(
     )
     recorded_gen = decision.generation
     if decision.outcome == fastpath_settle.REAPED_SNAPSHOT and decision.success and recorded_gen is None:
-        assert decision.reap_snapshot is not None
-        recorded_gen = snapshot_generation(auth, snapshot=decision.reap_snapshot)
+        recorded_gen = snapshot_generation(auth, actual_micro=decision.charge)
     auth.record_finalization(
         success=decision.success,
         actual_microdollars=decision.charge,
@@ -523,22 +538,8 @@ def entries() -> list[dict[str, Any]]:
                         outcome="reaped_snapshot",
                         cost=REAPED_SNAPSHOT_COST_MICRO,
                         cost_known=True,
-                        # The lease answer, not the authorization row, names
-                        # the heartbeat whose usage was actually charged.
-                        snapshot_seq=1,
-                        snapshot=frontdoor.ReapSnapshot(
-                            counts={
-                                "input_tokens": 1,
-                                "output_tokens": 0,
-                                "cache_read_input_tokens": 0,
-                                "cache_creation_input_tokens": 0,
-                                "price_tier_input_tokens": 0,
-                                "reasoning_tokens": 0,
-                            },
-                            endpoint=ENDPOINT_ID,
-                            charge=REAPED_SNAPSHOT_COST_MICRO,
-                        ),
                     ),
+                    snapshot=True,
                 ),
             ),
             (
