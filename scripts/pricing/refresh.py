@@ -275,7 +275,6 @@ _SELF_HEALING_PARSER_SLUGS = frozenset(
         "kimi",
         "minimax",
         "mistral",
-        "morph",
         "novita",
         "openai",
         "siliconflow",
