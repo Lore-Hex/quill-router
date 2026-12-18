@@ -116,6 +116,8 @@ def test_alias_status_pages_use_primary_status_canonical(
 
 @pytest.mark.parametrize(("domain", "brand"), [("allyrouter.com", "AllyRouter"), ("uptimerouter.com", "UptimeRouter")])
 def test_alias_pages_disclose_ownership_and_still_serve(client: TestClient, domain: str, brand: str) -> None:
+    from bs4 import BeautifulSoup
+
     # The alias apexes are DNS failover for trustedrouter.com, so their pages keep
     # answering 200 on the alias host. The alias homepage is the one page that
     # shows the alias brand, and its footer says who runs it.
@@ -126,8 +128,12 @@ def test_alias_pages_disclose_ownership_and_still_serve(client: TestClient, doma
     disclosure = f"{brand} is a TrustedRouter failover domain, run by the TrustedRouter team at Lore Hex Corp."
     assert alias.status_code == 200
     assert inner.status_code == 200
-    assert disclosure in alias.text
-    assert "/blog/achieving-99999-uptime-as-a-startup" in alias.text
+    footer = BeautifulSoup(alias.text, "html.parser").select_one("footer.site-footer")
+    assert footer is not None
+    links = footer.select('a[href="/blog/achieving-99999-uptime-as-a-startup"]')
+    assert len(links) == 1
+    assert links[0].get_text(strip=True) == "a TrustedRouter failover domain"
+    assert disclosure in links[0]["aria-label"]
     assert "TrustedRouter failover domain" not in canonical.text
 
 
