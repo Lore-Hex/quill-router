@@ -156,7 +156,9 @@ policy:
   capped at three per region per rollout
   (`TR_BILLING_5XX_SETTLE_UNAVAILABLE_ALLOWANCE`). An unmarked settle 503 gets
   the mark-ingestion retries before failing; refund 503s and other settle 5xx
-  still fail at once.
+  still fail at once. A 503 any read of one gate call returned counts for
+  the rest of it, and a mark that a 503 started after the cutoff may have
+  written excuses nothing.
 - A run of `503`s from one instance id, each with tens of seconds of latency
   and "connection to the instance had an error", while that instance's own
   output stops and its CPU stays flat, is a process whose event loop stopped
