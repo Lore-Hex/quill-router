@@ -359,13 +359,12 @@ def _qualified_at(
     min_errors: int = 0,
     min_samples: int = UNSERVED_MIN_SAMPLES,
 ) -> dt.datetime:
-    """Since when the run (newest first) has met its rule without a break.
+    """The first moment the run (newest first) met its whole rule.
 
     Replays the failures with ``siblings``, the successes of the provider's
-    other routes, and the rule's two freshness bounds: a hold is due only
-    while a failure and a sibling success are both recent. The time stays put
-    while later probes keep both fresh, and starts over if either lapsed, so
-    a hold is never called overdue for time when it was not due.
+    other routes, and the rule's two freshness bounds, so a hold is never
+    called overdue for time before its proof was complete. Like the episode it
+    belongs to, the time does not start over if the proof lapses and returns.
     """
     start = run[-1][0]
     # A failure and a sibling success at one instant are judged together.
@@ -375,14 +374,9 @@ def _qualified_at(
     for created in siblings:
         if created >= start:
             events.setdefault(created, []).append(None)
-    since: dt.datetime | None = None
     failed = served = None
     count = errors = 0
     for at in sorted(events):
-        if since is not None and failed is not None and served is not None and (
-            at > failed + UNSERVED_MAX_AGE or at > served + UNSERVED_SIBLING_SUCCESS_WINDOW
-        ):
-            since = None
         for failure in events[at]:
             if failure is None:
                 served = at
@@ -391,13 +385,13 @@ def _qualified_at(
                 count += 1
                 errors += failure.status == "error"
         if (
-            since is None and failed is not None and served is not None
+            failed is not None and served is not None
             and count >= min_samples and errors >= min_errors and failed - start >= min_span
             and at <= failed + UNSERVED_MAX_AGE
             and at <= served + UNSERVED_SIBLING_SUCCESS_WINDOW
         ):
-            since = at
-    return since or run[0][0]
+            return at
+    return run[0][0]
 
 
 def probed_routes() -> frozenset[tuple[str, str]]:
@@ -1318,9 +1312,7 @@ def report_route_holds(
                 "a rollout has carried its snapshot (scripts/deploy/price_snapshot_deploy.py)",
                 fingerprint=["route-hold-not-applied", flag.provider, flag.model],
                 tags=tags,
-                # The overdue clock can restart within one episode
-                # (_qualified_at), and is then overdue anew.
-                claim_detail=f"{claim_detail};qualified={route.qualified_at}",
+                claim_detail=claim_detail,
             )
             continue
         if repeat:

@@ -229,7 +229,7 @@ def test_a_first_hold_is_not_overdue_before_a_sibling_proved_it() -> None:
     assert route_health.route_hold_overdue_stage(held, now) == 1
 
 
-def test_a_restarted_overdue_clock_alerts_again_and_a_steady_one_does_not() -> None:
+def test_a_lapse_in_the_proof_neither_restarts_nor_repeats_the_overdue_alert() -> None:
     from trusted_router.synthetic.alerts import alerts_once
 
     failures = [LIFTED + dt.timedelta(hours=hours) for hours in (1, 3, 6, 19, 23, 27)]
@@ -247,16 +247,15 @@ def test_a_restarted_overdue_clock_alerts_again_and_a_steady_one_does_not() -> N
         sent.append((hour, key[0]))
         return True
 
-    for hour in (7, 15, 16, 20, 28, 29):
+    for hour in (7, 15, 16, 20, 23, 28, 29):
         now = LIFTED + dt.timedelta(hours=hour)
         past = [when for when in failures if when <= now]
         extra = [sample for sample in serving if sample.created_at <= _iso(now)]
         (held,) = _evaluate(past, now, extra=extra)
         with alerts_once(claim):
             route_health.report_route_holds([flag], {ROUTE: held}, {ROUTE: 2}, now=now)
-    # Hour 18 passed the 12-hour limit on the newest failure, so the hold was
-    # due again only from hour 19: one overdue alert for each clock.
-    assert sent == [(7, "route-hold-repeat"), (15, "route-hold-not-applied"), (28, "route-hold-not-applied")]
+    # Due since hour 6, through the lapse at hour 18: one alert per 8 hours.
+    assert sent == [(7, "route-hold-repeat"), (15, "route-hold-not-applied"), (23, "route-hold-not-applied")]
 
 
 def test_a_hold_no_alert_rule_flags_is_still_announced() -> None:
