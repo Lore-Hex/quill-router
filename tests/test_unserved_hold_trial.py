@@ -275,6 +275,24 @@ def test_dropped_sibling_samples_do_not_move_the_overdue_clock() -> None:
     assert qualified == {_iso(failures[3])}
 
 
+def test_the_sample_cap_matters_only_when_it_cuts_into_the_outage() -> None:
+    # 47 or 48 sibling samples, nearly all from before the outage: either way
+    # the read covers all of it, and the proof came at hour 16.
+    start = LIFTED + dt.timedelta(hours=40)
+    failures = [start + dt.timedelta(hours=hours) for hours in range(0, 17)]
+    proof = start + dt.timedelta(hours=16)
+    now = proof + dt.timedelta(minutes=1)
+    for before in (45, 46, 47):
+        rows = [_sample(SIBLING, start - dt.timedelta(minutes=30 * i), status="success")
+                for i in range(1, before + 1)]
+        rows.append(_sample(SIBLING, proof, status="success"))
+        samples = [_sample(ROUTE, when) for when in failures] + rows
+        (held,) = evaluate_unserved_routes(
+            _Store(samples), routes=[ROUTE, SIBLING], now=now, lifted={},  # type: ignore[arg-type]
+        )
+        assert held.qualified_at == _iso(proof)
+
+
 def test_a_hold_no_alert_rule_flags_is_still_announced() -> None:
     def held(trial: bool) -> dict[tuple[str, str], UnservedRoute]:
         return {ROUTE: UnservedRoute(

@@ -366,9 +366,9 @@ def _qualified_at(
     called overdue for time before its proof was complete. Like the episode it
     belongs to, the time does not start over if the proof lapses and returns.
 
-    ``siblings`` is None when the read dropped older ones. The proof's start
-    is then unknown and would drift as more are dropped, so the failures alone
-    set the time.
+    ``siblings`` is None when the read dropped some from during the run. The
+    proof's start is then unknown and would drift as more are dropped, so the
+    failures alone set the time.
     """
     start = run[-1][0]
     # A failure and a sibling success at one instant are judged together.
@@ -460,6 +460,7 @@ def evaluate_unserved_routes(
     )
     by_route: dict[tuple[str, str], list[tuple[dt.datetime, ProviderBenchmarkSample]]] = {}
     read_counts: dict[tuple[str, str], int] = {}
+    read_back_to: dict[tuple[str, str], dt.datetime] = {}
     successes: dict[str, list[tuple[dt.datetime, str]]] = {}
     # Every sibling success read, fresh or not: they date a hold (_qualified_at).
     all_successes: dict[str, list[tuple[dt.datetime, str]]] = {}
@@ -470,6 +471,7 @@ def evaluate_unserved_routes(
         created = _parse_created_at(sample.created_at)
         if created is None or created < cutoff or created > now:
             continue
+        read_back_to[read_route] = min(created, read_back_to.get(read_route, created))
         if sample.status == "success":
             # A served probe proves the route (or, for a sibling, the provider
             # account) works at that moment. Every Store implementation of
@@ -544,13 +546,26 @@ def evaluate_unserved_routes(
             and qualifies(newest_outage, TRIAL_MIN_SPAN, min_samples=TRIAL_MIN_SAMPLES)
         )
 
-        siblings = None if any(
-            name == provider and other != model and read >= _SAMPLES_PER_ROUTE_LIMIT
-            for (name, other), read in read_counts.items()
-        ) else [created for created, sibling in all_successes.get(provider, []) if sibling != model]
+        def siblings(
+            run: list[tuple[dt.datetime, ProviderBenchmarkSample]],
+            _provider: str = provider,
+            _model: str = model,
+        ) -> list[dt.datetime] | None:
+            """The sibling successes, or None if some since the run began were
+            dropped by the per-route read limit."""
+            if any(
+                name == _provider and other != _model
+                and read_counts[name, other] >= _SAMPLES_PER_ROUTE_LIMIT and oldest > run[-1][0]
+                for (name, other), oldest in read_back_to.items()
+            ):
+                return None
+            return [
+                created for created, sibling in all_successes.get(_provider, []) if sibling != _model
+            ]
+
         if qualifies(streak, UNSERVED_MIN_SPAN):
             evidence, kind = streak, "unserved"
-            qualified_at = _qualified_at(streak, UNSERVED_MIN_SPAN, siblings)
+            qualified_at = _qualified_at(streak, UNSERVED_MIN_SPAN, siblings(streak))
         elif qualifies(outage, UNAVAILABLE_MIN_SPAN) and (
             # Refusal answers may sit inside an outage, but a streak that is
             # mostly refusals is judged by the model-not-served rule above
@@ -559,7 +574,7 @@ def evaluate_unserved_routes(
         ):
             evidence, kind = outage, "unavailable"
             qualified_at = _qualified_at(
-                outage, UNAVAILABLE_MIN_SPAN, siblings, min_errors=UNSERVED_MIN_SAMPLES,
+                outage, UNAVAILABLE_MIN_SPAN, siblings(outage), min_errors=UNSERVED_MIN_SAMPLES,
             )
         elif trial and lifted_at is not None:
             trial_lift = _iso_z(lifted_at)
@@ -574,7 +589,7 @@ def evaluate_unserved_routes(
                 else "unavailable"
             )
             qualified_at = _qualified_at(
-                newest_outage, TRIAL_MIN_SPAN, siblings, min_samples=TRIAL_MIN_SAMPLES,
+                newest_outage, TRIAL_MIN_SPAN, siblings(newest_outage), min_samples=TRIAL_MIN_SAMPLES,
             )
         unserved.append(
             UnservedRoute(
