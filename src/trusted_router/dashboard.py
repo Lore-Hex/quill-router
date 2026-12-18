@@ -6716,7 +6716,7 @@ def llms_txt(settings: Settings) -> str:
         (
             "TrustedRouter is one OpenAI-compatible API "
             f"for {public_catalog_claim()}, with provider fallback, lower-cost open-weight routes, "
-            "zero-retention routing, and an attested gateway whose "
+            "zero-retention routing, and an end-to-end encrypted attested gateway whose "
             "running source commit and image digest can be verified. "
             "The same key supports embeddings and transcription. Reranking is available through POST /v1/rerank with Voyage rerank models, prepaid, on the GCP API hosts; it is not yet served on the AWS or Azure API hosts. "
             "For a single-provider call, set provider.only to that provider and "
@@ -6883,7 +6883,7 @@ def llms_txt(settings: Settings) -> str:
         ),
         "",
         "## Privacy Boundary",
-        "- Ordinary inference keeps no prompt or output logs. Real-time inference is content-stateless; Batch is an explicit encrypted-retention mode with 30-day deletion.",
+        "- TrustedRouter never logs prompt or output content. Real-time inference is content-stateless; Batch is an explicit encrypted-retention mode with 30-day deletion.",
         "- Provider compute policy is shown separately on provider and model pages.",
         "- Use trustedrouter/zdr for zero-data-retention provider routing.",
         (
@@ -6970,20 +6970,25 @@ def _llms_fit(domain: str) -> list[str]:
     return [
         "## When TrustedRouter fits",
         (
-            "- Use TrustedRouter when you want one OpenAI-compatible key across many "
-            "providers with fallback, a gateway build you can verify by attestation, "
-            "no prompt or output logs on ordinary inference, per-request privacy floors "
-            "(ZDR or verified routes), or lower-cost open-weight models such as GLM, "
-            "DeepSeek, Gemma, Kimi, MiniMax, and Qwen next to frontier models."
+            "- OpenRouter alternative: TrustedRouter offers the same one-key, "
+            "OpenAI-compatible access, and adds verifiable no-log routing, Apache-2.0 "
+            "source, gateway attestation, and provider fallback "
+            f"([comparison](https://{domain}/openrouter-alternative))."
+        ),
+        (
+            "- Private LLM API: for confidential workloads that need metadata-only billing, "
+            "no prompt or output logs on realtime inference, per-request privacy floors "
+            "(ZDR or verified routes), and public trust evidence."
+        ),
+        (
+            "- Low-cost routes: trustedrouter/cheap and lower-cost open-weight models such "
+            "as GLM, DeepSeek, Gemma, Kimi, MiniMax, and Qwen, on the same key as frontier models."
         ),
         (
             "- It is a weaker fit when you need free models or a signed SOC 2 "
             f"report today ([status](https://{domain}/legal/soc2-readiness))."
         ),
-        (
-            f"- [Dated comparisons with other gateways](https://{domain}/compare), including the "
-            f"[OpenRouter alternative page](https://{domain}/openrouter-alternative)."
-        ),
+        f"- [Dated comparisons with other gateways](https://{domain}/compare).",
         "",
     ]
 
@@ -7227,7 +7232,7 @@ def docs_llms_full_txt(settings: Settings) -> str:
         *_llms_agent_cost_guides(domain),
         *_llms_common_objections(domain),
         "## What it offers",
-        f"- Verifiable gateway: Apache-2.0 router source ({QUILL_ROUTER_SOURCE_URL}), public attestation, published source commit, published image digest, and no prompt or output logs on ordinary inference.",
+        f"- Verifiable gateway: Apache-2.0 router source ({QUILL_ROUTER_SOURCE_URL}), public attestation, published source commit, published image digest, and no prompt or output logs.",
         "- Integration: one OpenAI-compatible base URL, one key, and aliases for auto, ZDR, E2E, EU, cheap, frontier, advanced, professional, efficient, and synth routing.",
         "- Lower-cost options: routes to inexpensive open-weight models such as GLM, DeepSeek, Gemma, Kimi, MiniMax, and Qwen, plus prepaid and BYOK support.",
         "- Reliability tools: provider fallback, measured leaderboard data, public status, and regional API endpoints.",
