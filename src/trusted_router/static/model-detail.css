@@ -1204,11 +1204,30 @@
   }
 }
 
-/* Narrow phones: the longest chip and both prices still fit on one line. */
+/* Narrow phones: tighter stats keep the hero button on the first screen, and
+ * the longest chip and both prices still fit on one line. */
 @media (max-width: 380px) {
+  .md-stat {
+    padding: 8px 0;
+  }
+
+  .md-stat-value {
+    font-size: 20px;
+  }
+
+  .md-logo-stack-logos img:nth-child(n+6) {
+    display: none;
+  }
+
+  .md-logo-stack-caption {
+    white-space: nowrap;
+  }
+
   .md-inout {
+    min-width: 0;
     font-size: 14px;
     word-spacing: -0.25em;
+    white-space: normal;
   }
 }
 
