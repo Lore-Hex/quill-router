@@ -7057,9 +7057,11 @@ def _held_settlement_endpoint(
 
     A refund charges nothing, so the route is enough. A settlement must name
     the endpoint that served it, since the primary route the authorization
-    implies may not be the one, must not contradict the endpoint a heartbeat
-    recorded, and needs prices frozen at authorization: the refresh can reprice a held row, so its
-    own tariff is not evidence of what was authorized. Priority is priced from
+    implies may not be the one. A heartbeat must have recorded that endpoint,
+    unless it is the only one authorized: the first heartbeat can commit after
+    this read, and the endpoint it records never changes. A settlement also
+    needs prices frozen at authorization: the refresh can reprice a held row,
+    so its own tariff is not evidence of what was authorized. Priority is priced from
     the catalog even with a snapshot. Without frozen prices the settlement
     stays retryable, for a revision that still serves the route.
 
@@ -7069,10 +7071,11 @@ def _held_settlement_endpoint(
 
     if missing_here is None or (held := HELD_CHAT_SETTLEMENT_ROUTES.get(missing_here)) is None:
         return None
-    endpoint = held[1]
+    endpoint, recorded = held[1], authorization.selected_endpoint_id
     if success and (
         body.selected_endpoint_id != endpoint.id
-        or authorization.selected_endpoint_id not in {None, endpoint.id}
+        or (recorded is None and _authorized_endpoint_ids(authorization) != {endpoint.id})
+        or recorded not in {None, endpoint.id}
         or billing_pricing_snapshot(authorization) is None
         or openai_priority_applies(
             endpoint, _actual_service_tier_or_error(body.service_tier), at=authorization.created_at

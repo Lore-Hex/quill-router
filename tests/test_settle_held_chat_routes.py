@@ -268,6 +268,7 @@ def test_a_stream_authorized_before_the_hold_settles_at_its_stored_price(
     authorized = authorize_stream(key, monkeypatch)
     endpoint_id, aid = authorized["endpoint_id"], authorized["authorization_id"]
     assert db.gateway_authorizations[aid]["pricing_snapshot"]
+    live, other = catalog.MODEL_ENDPOINTS[endpoint_id], f"{PRIMARY}@fixture/prepaid"
     _hold_endpoint(monkeypatch, endpoint_id)
     body = _settle_body(authorized).model_copy(update={"route_type": "chat.completions"})
     # The primary is not necessarily the route that served: one must be named.
@@ -277,14 +278,25 @@ def test_a_stream_authorized_before_the_hold_settles_at_its_stored_price(
     assert refused.value.status_code == 503
     assert db.reservations[authorized["credit_reservation_id"]]["settled"] is False
     named = body.model_copy(update={"selected_endpoint": endpoint_id})
-    # A heartbeat recorded that another authorized route served.
+    # The first heartbeat records which route served, and may commit after this
+    # read. Only a recorded endpoint, or a sole authorized one, is settled.
     stored = STORE.get_gateway_authorization(aid)
     assert stored is not None
-    for recorded, settles in (("another@route/prepaid", False), (endpoint_id, True), (None, True)):
-        held = gateway._held_settlement_endpoint(
-            replace(stored, selected_endpoint_id=recorded), named, endpoint_id, success=True,
+    for recorded, candidates, settles in (
+        (other, [endpoint_id, other], False), (endpoint_id, [endpoint_id, other], True),
+        (None, [endpoint_id, other], False), (None, [endpoint_id], True), (other, [endpoint_id], False),
+    ):
+        seen = replace(
+            stored, selected_endpoint_id=recorded, candidate_endpoint_ids=candidates,
+            pricing_snapshot=canonical_pricing_snapshot(endpoint_pricing_document(
+                replace(live, id=candidate) for candidate in candidates
+            )),
         )
+        assert billing_pricing_snapshot(seen) is not None
+        held = gateway._held_settlement_endpoint(seen, named, endpoint_id, success=True)
         assert (held is not None) is settles
+        # A refund charges nothing, whichever route served.
+        assert gateway._held_settlement_endpoint(seen, named, endpoint_id, success=False) is not None
     data = gateway._settle_gateway_authorization(named, success=True, settings=INTERNAL)["data"]
     assert data["cost_microdollars"] == 49  # the price at authorize, as test_snapshot_billing has it
     assert _money(db, "ws-one-commit", key.hash) == (49, 0, 49, 0)
@@ -314,14 +326,13 @@ def test_an_openai_priority_settle_on_a_held_route_is_retried(
 
 
 @pytest.mark.parametrize("field", ["context_length", "max_output_tokens", "reliability"])
-def test_an_unreadable_number_on_a_held_row_does_not_stop_the_catalog(
+def test_a_held_row_with_an_unreadable_number_is_refused_not_fatal(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, field: str,
 ) -> None:
     """JSON 1e309 reads as infinity, and no float holds a 400-digit integer."""
     serve_manifest_rows(monkeypatch, tmp_path, "lyceum", [LYCEUM_ROW])
     value: Any = {"completion_timeout_seconds": 10**400} if field == "reliability" else float("inf")
-    _, held = _parse(monkeypatch, tmp_path, **CANARY, **{field: value})
-    assert set(held) == {LYCEUM_ENDPOINT}
+    assert _parse(monkeypatch, tmp_path, **CANARY, **{field: value}) == ({}, {})
 
 
 @pytest.mark.parametrize("held", [False, True])
@@ -397,6 +408,12 @@ def test_an_operator_hold_on_a_live_row_lets_prior_requests_finish(
     # Listed, so never the delisted table, which an authorize replay reads.
     ({"routable_reason": "delisted-upstream", "missing_since": "2026-12-18"}, True),
     ({"routable_reason": "awaiting-price"}, False),
+    ({"routable": True, "routable_reason": "awaiting-price"}, False),
+    ({"routable": True, **CANARY}, False),
+    ({"routable": None}, False),
+    ({"routable": "false"}, False),
+    ({}, False),
+    ({"routable": True, "context_length": float("inf")}, False),
     ({"routable": True, "input_token_price_per_m": None}, False),
     ({"routable": True, "endpoints": ["images"]}, False),
 ])

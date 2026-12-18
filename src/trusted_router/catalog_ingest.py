@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from pathlib import Path
@@ -101,10 +102,7 @@ from trusted_router.provider_manifest_policy import (
 def _positive_float(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    try:
-        parsed = float(value)
-    except OverflowError:
-        return None
+    parsed = float(value)
     return parsed if parsed > 0 else None
 
 
@@ -1203,11 +1201,24 @@ _HELD_CHAT_REASONS = frozenset({
 })
 
 
+def _numbers_are_readable(value: object) -> bool:
+    """No infinity (how JSON 1e309 reads), NaN or integer past 64 bits anywhere
+    in value. The catalog's parsers raise on those, which stops startup."""
+    if isinstance(value, dict):
+        return all(_numbers_are_readable(item) for item in value.values())
+    if isinstance(value, list):
+        return all(_numbers_are_readable(item) for item in value)
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return not isinstance(value, int) or abs(value) < 2**63
+
+
 def _held_chat_tariff(row: dict[str, Any], *, operator_listed: bool = False) -> bool:
     """A held chat row that can finish requests authorized before the hold.
 
     operator_listed is a row OPERATOR_HELD_PROVIDER_MODELS names. That hold is
     ours and starts with a deploy, so the provider's row may still be routable.
+    Such a row has no hold reason; one that gives a reason must give a known one.
 
     The refresh can reprice a held row, and most carry no missing_since, so
     nothing here says which price an earlier request was authorized at. The
@@ -1218,9 +1229,9 @@ def _held_chat_tariff(row: dict[str, Any], *, operator_listed: bool = False) -> 
     reason, endpoints, since = row.get("routable_reason"), row.get("endpoints"), row.get("missing_since")
     if not isinstance(endpoints, list):
         return False
-    if not (operator_listed and row.get("routable") is not False) and not (
-        isinstance(reason, str) and reason in _HELD_CHAT_REASONS
-    ):
+    live = operator_listed and row.get("routable", True) is True and reason is None
+    held = row.get("routable") is False and isinstance(reason, str) and reason in _HELD_CHAT_REASONS
+    if not (live or held) or not _numbers_are_readable(row):
         return False
     if since is not None or reason == "delisted-upstream":
         try:

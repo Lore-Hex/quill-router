@@ -457,7 +457,7 @@ def _as_positive_int(value: object) -> int:
         return 0
     try:
         parsed = int(value)
-    except (TypeError, ValueError, OverflowError):  # JSON 1e309 reads as infinity
+    except (TypeError, ValueError):
         return 0
     return max(parsed, 0)
 
