@@ -77,6 +77,12 @@ def test_second_page_http_failure_never_returns_page_one() -> None:
         catalog_get(client, URL)
 
 
+def test_partial_content_is_not_a_complete_list() -> None:
+    transport = httpx.MockTransport(lambda _: httpx.Response(206, json={"data": [{"id": "one"}]}))
+    with httpx.Client(transport=transport) as client, pytest.raises(ValueError, match="only part"):
+        catalog_get(client, URL)
+
+
 def test_first_unauthorized_is_preserved_for_provider_specific_handler() -> None:
     with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(403))) as client:
         assert catalog_get(client, URL).status_code == 403

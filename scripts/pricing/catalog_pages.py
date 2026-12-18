@@ -174,6 +174,8 @@ def collect_catalog(
     contract: tuple[str, Any, Any] | None = None
     for page in range(1, _MAX_PAGES + 1):
         response.raise_for_status()
+        if response.status_code == 206:  # We never ask for a byte range.
+            raise ValueError("catalog response is only part of the list")
         payload = response.json()
         if page == 1:
             contract = _page_contract(payload)
