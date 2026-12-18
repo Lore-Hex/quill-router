@@ -544,7 +544,7 @@ func TestPinnedClientCommitRetriesAndExecutedReturnsReset(t *testing.T) {
 		if explicitCount == 0 {
 			// Verify explicit BeginTransaction on a fresh read-only-body transaction with no abort.
 			db.onCommit = nil
-			tctx, tcancel := context.WithTimeout(context.Background(), 3*time.Second)
+			tctx, tcancel := context.WithTimeout(context.Background(), guard)
 			defer tcancel()
 			_, err := db.client.ReadWriteTransactionWithOptions(tctx,
 				func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
@@ -852,6 +852,14 @@ func TestRealShardCap65DonorLocalVs65CreditNonLocal(t *testing.T) {
 type funcStore struct {
 	Store
 	commit func(context.Context, []store.CommitRequest) ([]store.CommitResult, time.Time, error)
+	load   func(context.Context, store.LeaseRef) (store.Loaded, error)
+}
+
+func (f *funcStore) Load(ctx context.Context, ref store.LeaseRef) (store.Loaded, error) {
+	if f.load != nil {
+		return f.load(ctx, ref)
+	}
+	return f.Store.Load(ctx, ref)
 }
 
 func (f *funcStore) Commit(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error) {

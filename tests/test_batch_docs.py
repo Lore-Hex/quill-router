@@ -54,7 +54,8 @@ def test_public_privacy_and_legal_pages_scope_batch_retention(client: TestClient
     assert security.status_code == 200
     assert "Ordinary synchronous and streaming inference does not retain it" in (security.text)
     assert "opt-in Batch API" in security.text
-    assert "different trust and retention boundary" in security.text
+    assert "temporarily retains enclave-encrypted artifacts for up to 30 days" in security.text
+    assert "Batch requests use temporary encrypted storage" in security.text
 
     privacy = client.get("/privacy")
     assert privacy.status_code == 200

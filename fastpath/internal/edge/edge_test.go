@@ -21,8 +21,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 )
 
 const token = "internal-token-1"
@@ -118,6 +119,7 @@ func newHarness(t *testing.T) *harness {
 	dialPatiently(edge)
 	h.edge = edge
 	h.server = httptest.NewServer(edge)
+	t.Cleanup(edge.FlushPasses) // After the server's handlers.
 	t.Cleanup(h.server.Close)
 	return h
 }
@@ -339,7 +341,7 @@ func TestACallerCannotForgeOrSuppressTheVerdict(t *testing.T) {
 }
 
 func TestABootReaderThatIsAwayOrSlowLeavesTheVerdictUnread(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		h := &harness{now: time.Date(2026, 10, 18, 20, 0, 0, 0, time.UTC)}
 		public, private, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {

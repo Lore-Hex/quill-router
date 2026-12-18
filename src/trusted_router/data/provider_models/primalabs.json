@@ -129,9 +129,9 @@
         "max_tokens"
       ],
       "routable": true,
-      "input_token_price_per_m": 1980000,
-      "output_token_price_per_m": 3960000,
-      "cached_input_token_price_per_m": 18000
+      "input_token_price_per_m": 1584000,
+      "output_token_price_per_m": 3168000,
+      "cached_input_token_price_per_m": 14400
     },
     {
       "display_name": "primalabs-ai/DeepSeek-V4.1-Flash-1214",
@@ -178,7 +178,7 @@
       "id": "moonshotai/kimi-k3.1-pro",
       "upstream_id": "primalabs-ai/Kimi-K3.1-Pro",
       "context_length": 1048576,
-      "max_output_tokens": 32768,
+      "max_output_tokens": 1048576,
       "supported_sampling_parameters": [
         "max_tokens"
       ],
@@ -189,7 +189,7 @@
     }
   ],
   "source": "https://api.primalabs.ai/v1/models",
-  "generated_at": "2026-12-17T08:27:28Z",
+  "generated_at": "2026-12-17T21:46:46Z",
   "price_scale": "microdollars_per_million",
   "model_count": 7
 }

@@ -22,6 +22,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
@@ -40,6 +41,7 @@ func ticketResponse(status int, body string) *http.Response {
 // calls served by a transport so no listener is needed.
 func ticketEdge(t *testing.T, f authorizeFile, c authorizeCase, transport http.RoundTripper) *decideEdge {
 	t.Helper()
+	requireBubble(t)
 	h := &decideEdge{holder: &LateAdmitter{}, logs: &logLines{}, policy: policyOf(t, f, c),
 		rows: &fakeInserter{insert: func(context.Context) store.InsertOutcome { return store.Inserted }},
 		admitter: &fakeAdmitter{authorize: func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
@@ -170,54 +172,57 @@ func TestEdgeTicketRequestAndConcurrentCommit(t *testing.T) {
 			"candidate_endpoint_ids": ids, "priced_at": float64(c.at().Unix()), "billing_snapshot_hash": data.Data["billing_snapshot_hash"]}
 		for _, outcome := range []store.InsertOutcome{store.Inserted, store.Landed} {
 			t.Run(name+"/"+outcome.String(), func(t *testing.T) {
-				arrived, release, inserted := make(chan struct{}), make(chan struct{}), make(chan struct{})
-				tr := ticketTransport(func(r *http.Request) (*http.Response, error) {
-					if r.Method != "POST" || r.URL.Path != ticketPath || r.URL.Scheme != "https" || r.URL.Host != "python.invalid" ||
-						r.Header.Get(TokenHeader) != f.InternalToken || r.Header.Get("Content-Type") != "application/json" {
-						t.Error("ticket request metadata differs")
+				bubble.Test(t, func(t *testing.T) {
+					arrived, release, inserted := make(chan struct{}), make(chan struct{}), make(chan struct{})
+					tr := ticketTransport(func(r *http.Request) (*http.Response, error) {
+						if r.Method != "POST" || r.URL.Path != ticketPath || r.URL.Scheme != "https" || r.URL.Host != "python.invalid" ||
+							r.Header.Get(TokenHeader) != f.InternalToken || r.Header.Get("Content-Type") != "application/json" {
+							t.Error("ticket request metadata differs")
+						}
+						var got map[string]any
+						if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+							t.Error(err)
+						}
+						if !reflect.DeepEqual(got, want) {
+							t.Errorf("ticket request members differ: got %v want %v", got, want)
+						}
+						close(arrived)
+						return ticketResponse(200, ticketAnswerOf(t, expected)), nil
+					})
+					h := ticketEdge(t, f, c, tr)
+					h.rows.insert = func(context.Context) store.InsertOutcome { close(inserted); <-release; return outcome }
+					done := make(chan *httptest.ResponseRecorder, 1)
+					go func() { done <- h.send(t, c) }()
+					select {
+					case <-inserted:
+					case <-time.After(time.Minute):
+						t.Fatal("insert not entered")
 					}
-					var got map[string]any
-					if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
-						t.Error(err)
+					select {
+					case <-arrived:
+					case <-time.After(time.Minute):
+						close(release)
+						t.Fatal("ticket did not start while commit was blocked")
 					}
-					if !reflect.DeepEqual(got, want) {
-						t.Errorf("ticket request members differ: got %v want %v", got, want)
+					synctest.Wait()
+					select {
+					case <-done:
+						t.Fatal("answered before commit")
+					default:
 					}
-					close(arrived)
-					return ticketResponse(200, ticketAnswerOf(t, expected)), nil
-				})
-				h := ticketEdge(t, f, c, tr)
-				h.rows.insert = func(context.Context) store.InsertOutcome { close(inserted); <-release; return outcome }
-				done := make(chan *httptest.ResponseRecorder, 1)
-				go func() { done <- h.send(t, c) }()
-				select {
-				case <-inserted:
-				case <-time.After(time.Minute):
-					t.Fatal("insert not entered")
-				}
-				select {
-				case <-arrived:
-				case <-time.After(time.Minute):
 					close(release)
-					t.Fatal("ticket did not start while commit was blocked")
-				}
-				select {
-				case <-done:
-					t.Fatal("answered before commit")
-				default:
-				}
-				close(release)
-				rec := <-done
-				if rec.Code != 200 || withGoldenTiming(rec.Body.Bytes()) != expected {
-					t.Fatalf("ticketed response differs: %d %s", rec.Code, rec.Body.String())
-				}
-				counts := h.edge.DecideCounts().Tickets
-				if counts["asked"] != 1 || counts["spliced"] != 1 || counts["discarded"] != 0 {
-					t.Fatalf("ticket counts %v", counts)
-				}
-				if !rowsAreGoldens(t, base, h.rows.inserted()[0]) {
-					t.Fatal("ticket changed stored rows")
-				}
+					rec := <-done
+					if rec.Code != 200 || withGoldenTiming(rec.Body.Bytes()) != expected {
+						t.Fatalf("ticketed response differs: %d %s", rec.Code, rec.Body.String())
+					}
+					counts := h.edge.DecideCounts().Tickets
+					if counts["asked"] != 1 || counts["spliced"] != 1 || counts["discarded"] != 0 {
+						t.Fatalf("ticket counts %v", counts)
+					}
+					if !rowsAreGoldens(t, base, h.rows.inserted()[0]) {
+						t.Fatal("ticket changed stored rows")
+					}
+				})
 			})
 		}
 	}
@@ -260,27 +265,29 @@ func TestEdgeTicketFallbacks(t *testing.T) {
 		{name: "array", body: "[" + good + "]", status: 200, stage: "parse"},
 	} {
 		t.Run(v.name, func(t *testing.T) {
-			h := ticketEdge(t, f, c, ticketTransport(func(*http.Request) (*http.Response, error) {
-				if v.err != nil {
-					return nil, v.err
+			bubble.Test(t, func(t *testing.T) {
+				h := ticketEdge(t, f, c, ticketTransport(func(*http.Request) (*http.Response, error) {
+					if v.err != nil {
+						return nil, v.err
+					}
+					return ticketResponse(v.status, v.body), nil
+				}))
+				rec := h.send(t, c)
+				if rec.Code != 200 || withGoldenTiming(rec.Body.Bytes()) != base.Expect.Response {
+					t.Fatal("fallback changed shape B bytes")
 				}
-				return ticketResponse(v.status, v.body), nil
-			}))
-			rec := h.send(t, c)
-			if rec.Code != 200 || withGoldenTiming(rec.Body.Bytes()) != base.Expect.Response {
-				t.Fatal("fallback changed shape B bytes")
-			}
-			n := h.edge.DecideCounts().Tickets
-			if n["asked"] != 1 || n["spliced"] != 0 || n["late"] != 0 || n["discarded"] != 0 {
-				t.Fatalf("counts %v", n)
-			}
-			if v.stage == "" {
-				if n["declined"] != 1 || n["failed"] != 0 {
+				n := h.edge.DecideCounts().Tickets
+				if n["asked"] != 1 || n["spliced"] != 0 || n["late"] != 0 || n["discarded"] != 0 {
+					t.Fatalf("counts %v", n)
+				}
+				if v.stage == "" {
+					if n["declined"] != 1 || n["failed"] != 0 {
+						t.Fatal(n)
+					}
+				} else if n["failed"] != 1 || n["failed."+v.stage] != 1 || n["declined"] != 0 {
 					t.Fatal(n)
 				}
-			} else if n["failed"] != 1 || n["failed."+v.stage] != 1 || n["declined"] != 0 {
-				t.Fatal(n)
-			}
+			})
 		})
 	}
 }
@@ -289,7 +296,7 @@ func TestEdgeTicketLateCancels(t *testing.T) {
 	f := asyncAuthorizeGoldens(t)
 	base := asyncCaseNamed(t, "answer:async.B:invocation_nonce")
 	c := enableTickets(t, f, base)
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		stopped := make(chan struct{})
 		h := ticketEdge(t, f, c, ticketTransport(func(r *http.Request) (*http.Response, error) {
 			<-r.Context().Done()
@@ -322,41 +329,43 @@ func TestEdgeTicketLateCancels(t *testing.T) {
 // body with a nonce is spliced.
 func TestATicketTheAnswerCannotCarryIsNotSpliced(t *testing.T) {
 	f := asyncAuthorizeGoldens(t)
-	for _, v := range []struct {
-		name    string
-		spliced bool
-	}{
-		{"answer:async.B:route_type:responses", false},
-		{"answer:async.B:invocation_nonce", true},
-	} {
-		base := asyncCaseNamed(t, v.name)
-		var body map[string]any
-		if err := json.Unmarshal(base.body(), &body); err != nil {
-			t.Fatal(err)
-		}
-		if _, sent := body["invocation_nonce"]; sent != v.spliced {
-			t.Fatalf("%s: the golden's nonce", v.name)
-		}
-		c := enableTickets(t, f, base)
-		eligible := strings.Replace(ticketAnswerOf(t, string(ticketed(t, base.Expect.Response))),
-			`"async_eligible":false`, `"async_eligible":true`, 1)
-		h := ticketEdge(t, f, c, ticketTransport(func(r *http.Request) (*http.Response, error) {
-			if r.URL.Path != ticketPath {
-				return ticketResponse(418, `{"python":true}`), nil
+	bubble.Test(t, func(t *testing.T) {
+		for _, v := range []struct {
+			name    string
+			spliced bool
+		}{
+			{"answer:async.B:route_type:responses", false},
+			{"answer:async.B:invocation_nonce", true},
+		} {
+			base := asyncCaseNamed(t, v.name)
+			var body map[string]any
+			if err := json.Unmarshal(base.body(), &body); err != nil {
+				t.Fatal(err)
 			}
-			return ticketResponse(200, eligible), nil
-		}))
-		rec := h.send(t, c)
-		counts := h.edge.DecideCounts().Tickets
-		ticketed := strings.Contains(rec.Body.String(), "settlement_ticket")
-		if rec.Code != 200 || ticketed != v.spliced || counts["asked"] != 1 ||
-			(counts["spliced"] == 1) != v.spliced || (counts["unspliced"] == 1) == v.spliced {
-			t.Fatalf("%s: %d ticketed %v counts %v", v.name, rec.Code, ticketed, counts)
+			if _, sent := body["invocation_nonce"]; sent != v.spliced {
+				t.Fatalf("%s: the golden's nonce", v.name)
+			}
+			c := enableTickets(t, f, base)
+			eligible := strings.Replace(ticketAnswerOf(t, string(ticketed(t, base.Expect.Response))),
+				`"async_eligible":false`, `"async_eligible":true`, 1)
+			h := ticketEdge(t, f, c, ticketTransport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path != ticketPath {
+					return ticketResponse(418, `{"python":true}`), nil
+				}
+				return ticketResponse(200, eligible), nil
+			}))
+			rec := h.send(t, c)
+			counts := h.edge.DecideCounts().Tickets
+			ticketed := strings.Contains(rec.Body.String(), "settlement_ticket")
+			if rec.Code != 200 || ticketed != v.spliced || counts["asked"] != 1 ||
+				(counts["spliced"] == 1) != v.spliced || (counts["unspliced"] == 1) == v.spliced {
+				t.Fatalf("%s: %d ticketed %v counts %v", v.name, rec.Code, ticketed, counts)
+			}
+			if !v.spliced && withGoldenTiming(rec.Body.Bytes()) != base.Expect.Response {
+				t.Fatalf("%s: the answer without the ticket is not the snapshot answer: %s", v.name, rec.Body.String())
+			}
 		}
-		if !v.spliced && withGoldenTiming(rec.Body.Bytes()) != base.Expect.Response {
-			t.Fatalf("%s: the answer without the ticket is not the snapshot answer: %s", v.name, rec.Body.String())
-		}
-	}
+	})
 }
 
 func TestEdgeTicketDiscardedWithoutDurability(t *testing.T) {
@@ -375,35 +384,37 @@ func TestEdgeTicketDiscardedWithoutDurability(t *testing.T) {
 		{"failed", store.Failed, false, 418, PassInsertFailed}, {"admit", store.Inserted, true, 418, PassOwnerBusy},
 	} {
 		t.Run(v.name, func(t *testing.T) {
-			arrived := make(chan struct{})
-			h := ticketEdge(t, f, c, ticketTransport(func(r *http.Request) (*http.Response, error) {
-				if r.URL.Path != ticketPath {
-					return ticketResponse(418, `{"python":true}`), nil
+			bubble.Test(t, func(t *testing.T) {
+				arrived := make(chan struct{})
+				h := ticketEdge(t, f, c, ticketTransport(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path != ticketPath {
+						return ticketResponse(418, `{"python":true}`), nil
+					}
+					close(arrived)
+					return ticketResponse(200, good), nil
+				}))
+				h.rows.insert = func(context.Context) store.InsertOutcome { <-arrived; return v.outcome }
+				if v.refuse {
+					h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
+						<-arrived
+						return frontdoor.Authorized{Status: frontdoor.Busy}
+					}
 				}
-				close(arrived)
-				return ticketResponse(200, good), nil
-			}))
-			h.rows.insert = func(context.Context) store.InsertOutcome { <-arrived; return v.outcome }
-			if v.refuse {
-				h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
-					<-arrived
-					return frontdoor.Authorized{Status: frontdoor.Busy}
+				rec := h.send(t, c)
+				if rec.Code != v.status || strings.Contains(rec.Body.String(), "settlement_ticket") {
+					t.Fatalf("response %d %s", rec.Code, rec.Body.String())
 				}
-			}
-			rec := h.send(t, c)
-			if rec.Code != v.status || strings.Contains(rec.Body.String(), "settlement_ticket") {
-				t.Fatalf("response %d %s", rec.Code, rec.Body.String())
-			}
-			if v.status == 503 && withGoldenTiming(rec.Body.Bytes()) != string(gwauth.Unavailable(gwauth.Timing{})) {
-				t.Fatal("unknown response changed")
-			}
-			n := h.edge.DecideCounts()
-			if n.Tickets["discarded"] != 1 || n.Tickets["spliced"] != 0 || n.Tickets["asked"] != 1 || n.Tickets["failed"] != 0 || n.Tickets["declined"] != 0 {
-				t.Fatal(n.Tickets)
-			}
-			if v.pass != "" && n.Passed[v.pass] != 1 {
-				t.Fatal(n.Passed)
-			}
+				if v.status == 503 && withGoldenTiming(rec.Body.Bytes()) != string(gwauth.Unavailable(gwauth.Timing{})) {
+					t.Fatal("unknown response changed")
+				}
+				n := h.edge.DecideCounts()
+				if n.Tickets["discarded"] != 1 || n.Tickets["spliced"] != 0 || n.Tickets["asked"] != 1 || n.Tickets["failed"] != 0 || n.Tickets["declined"] != 0 {
+					t.Fatal(n.Tickets)
+				}
+				if v.pass != "" && n.Passed[v.pass] != 1 {
+					t.Fatal(n.Passed)
+				}
+			})
 		})
 	}
 }
@@ -438,34 +449,36 @@ func TestEdgeTicketSelection(t *testing.T) {
 		{"no_header", authorizeGoldens(t), authorizeCaseNamed(t, "answer:app_categories_empty"), "", "unasked.none"},
 	} {
 		t.Run(v.name, func(t *testing.T) {
-			var asked atomic.Int64
-			h := ticketEdge(t, v.f, v.c, ticketTransport(func(r *http.Request) (*http.Response, error) {
-				if r.URL.Path == ticketPath {
-					asked.Add(1)
+			bubble.Test(t, func(t *testing.T) {
+				var asked atomic.Int64
+				h := ticketEdge(t, v.f, v.c, ticketTransport(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path == ticketPath {
+						asked.Add(1)
+					}
+					return ticketResponse(418, `{"python":true}`), nil
+				}))
+				rec := h.send(t, v.c)
+				want := map[string]int64{}
+				if v.why != "" {
+					want[v.why] = 1
 				}
-				return ticketResponse(418, `{"python":true}`), nil
-			}))
-			rec := h.send(t, v.c)
-			want := map[string]int64{}
-			if v.why != "" {
-				want[v.why] = 1
-			}
-			if tickets := h.edge.DecideCounts().Tickets; asked.Load() != 0 || !maps.Equal(tickets, want) {
-				t.Fatalf("asked %d, tickets %v, want %v", asked.Load(), tickets, want)
-			}
-			if v.pass != "" {
-				if rec.Code != 418 || h.edge.DecideCounts().Passed[v.pass] != 1 {
-					t.Fatal("covered workspace did not pass")
+				if tickets := h.edge.DecideCounts().Tickets; asked.Load() != 0 || !maps.Equal(tickets, want) {
+					t.Fatalf("asked %d, tickets %v, want %v", asked.Load(), tickets, want)
 				}
-				in, _ := caseInputs(t, f, enabled)
-				d := Decide(in).ForShadow()
-				d.Input.Async = asyncComposeInput(d.Input.Async.Request, *h.policy.AsyncSettle, d.Workspace)
-				if _, err := gwauth.Stage(d.Input); err == nil {
-					t.Fatal("compose did not retain admission refusal")
+				if v.pass != "" {
+					if rec.Code != 418 || h.edge.DecideCounts().Passed[v.pass] != 1 {
+						t.Fatal("covered workspace did not pass")
+					}
+					in, _ := caseInputs(t, f, enabled)
+					d := Decide(in).ForShadow()
+					d.Input.Async = asyncComposeInput(d.Input.Async.Request, *h.policy.AsyncSettle, d.Workspace)
+					if _, err := gwauth.Stage(d.Input); err == nil {
+						t.Fatal("compose did not retain admission refusal")
+					}
+				} else if rec.Code != 200 || withGoldenTiming(rec.Body.Bytes()) != v.c.Expect.Response {
+					t.Fatal("non-ticket response differs")
 				}
-			} else if rec.Code != 200 || withGoldenTiming(rec.Body.Bytes()) != v.c.Expect.Response {
-				t.Fatal("non-ticket response differs")
-			}
+			})
 		})
 	}
 }
@@ -475,7 +488,7 @@ func TestEdgeTicketCountersAndTimers(t *testing.T) {
 	base := asyncCaseNamed(t, "answer:async.B:invocation_nonce")
 	c := enableTickets(t, f, base)
 	answer := ticketAnswerOf(t, string(ticketed(t, base.Expect.Response)))
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		arrived, committed := make(chan struct{}), make(chan struct{})
 		h := ticketEdge(t, f, c, ticketTransport(func(*http.Request) (*http.Response, error) {
 			close(arrived)
@@ -598,7 +611,7 @@ func TestParseTicketLengthBound(t *testing.T) {
 }
 
 func TestEdgeTicketWaitRespectsDecideBudget(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		dp := newDecider(DecideConfig{}, func(string, ...any) {}, time.Now, time.Minute)
 		dp.ticketGrace = time.Second
 		call := &ticketCall{result: make(chan ticketResult, 1)}
@@ -653,7 +666,7 @@ func TestEdgeTicketDetachedTimeout(t *testing.T) {
 	f := asyncAuthorizeGoldens(t)
 	base := asyncCaseNamed(t, "answer:async.B:invocation_nonce")
 	c := enableTickets(t, f, base)
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		arrived := make(chan context.Context, 1)
 		stopped := make(chan struct{})
 		h := ticketEdge(t, f, c, ticketTransport(func(r *http.Request) (*http.Response, error) {

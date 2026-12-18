@@ -385,6 +385,12 @@ func TestTheDeadlineCoversTheClientsRetries(t *testing.T) {
 		if took := time.Since(start); err == nil || took != 300*time.Millisecond {
 			t.Fatalf("a publish retried past its deadline: %v after %v", err, took)
 		}
+		f.reactor.mu.Lock()
+		sent := len(f.reactor.sent)
+		f.reactor.mu.Unlock()
+		if sent < 2 {
+			t.Fatalf("the publish was sent %d times, so never again", sent)
+		}
 		if _, err := OpenLog(f.client, f.topic, Settings{}); err == nil {
 			t.Error("a log opens with no deadline")
 		}
@@ -618,10 +624,11 @@ func (s *losingStream) RecvMsg(m any) error {
 // SendMsg keeps the stream ack deadline a request asks for, and tells the
 // stream's opening deadline from an update of it.
 func (s *losingStream) SendMsg(m any) error {
+	err := s.ClientStream.SendMsg(m)
 	if r, ok := m.(*pubsubpb.StreamingPullRequest); ok && r.GetStreamAckDeadlineSeconds() > 0 {
 		s.l.mu.Lock()
 		s.l.asked = append(s.l.asked, r.GetStreamAckDeadlineSeconds())
-		if s.opened {
+		if s.opened && err == nil {
 			s.updated = true
 			if s.l.updates == 0 {
 				close(s.l.updatedCh)
@@ -631,7 +638,7 @@ func (s *losingStream) SendMsg(m any) error {
 		s.opened = true
 		s.l.mu.Unlock()
 	}
-	return s.ClientStream.SendMsg(m)
+	return err
 }
 
 // afterAPing: a member of a subscription with exactly-once delivery gets a
@@ -679,6 +686,7 @@ func afterAPing(t *testing.T, ordered bool, publish func(f *fakeLog, data string
 	case <-time.After(time.Minute):
 		t.Fatalf("the stream was never told a new deadline: %v", l.deadlines())
 	}
+	synctest.Wait() // The server has the new deadline too.
 	publish(f, "second")
 	select {
 	case <-l.lostCh:

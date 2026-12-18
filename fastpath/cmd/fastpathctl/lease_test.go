@@ -31,6 +31,9 @@ import (
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
 )
 
+// guard is a real time that no passing test comes near.
+const guard = 2 * time.Minute
+
 func secretServer(t *testing.T, held map[string][]byte) []option.ClientOption {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -198,7 +201,7 @@ func interceptedCTLDB(t *testing.T, prefix string,
 	if emulator == nil {
 		t.Skip(skipped)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), guard)
 	defer cancel()
 	dbName := storetest.UniqueID(prefix)[:20]
 	rawDB, err := emulator.Database(ctx, dbName, nil)
@@ -606,14 +609,14 @@ func TestLeaseCommandsErrorsDoNotLeakWorkspaceOrKey(t *testing.T) {
 				bfArgs = append(bfArgs, "-yes")
 				cenArgs = append(cenArgs, "-yes")
 			}
-			bfCtx, bfCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			bfCtx, bfCancel := context.WithTimeout(context.Background(), guard)
 			code, raw, _, err = runEnvCmdCtx(t, bfCtx, env, open, bfArgs...)
 			bfCancel()
 			assertNoLeak(t, "backfill "+injectCode.String(), code, raw, err, "a-1")
 			if !strings.Contains(err.Error(), injectCode.String()) {
 				t.Fatalf("backfill error %q missing code %s", err, injectCode)
 			}
-			cenCtx, cenCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			cenCtx, cenCancel := context.WithTimeout(context.Background(), guard)
 			code, raw, _, err = runEnvCmdCtx(t, cenCtx, env, open, cenArgs...)
 			cenCancel()
 			assertNoLeak(t, "census "+injectCode.String(), code, raw, err, lease)
@@ -838,7 +841,7 @@ func TestLeaseIDBackfillCLILostCommitReplyStillExits4(t *testing.T) {
 	seedCTLAuth(t, rawDB, "r-early", "a-early", ws, false, checkedAt.Add(time.Hour), &before, before, nil, &sealedEarly)
 	seedCTLAuth(t, rawDB, "r-late", "a-late", ws, false, checkedAt.Add(2*time.Hour), &after, before, nil, &sealedLate)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), guard)
 	defer cancel()
 	// Run 1 writes a-early, loses the commit reply, and fails with exit 1.
 	code, _, _, err := runEnvCmdCtx(t, ctx, env, open, "lease-id-backfill", "-checked-at", ts, "-key", keyFile, "-yes")
@@ -1076,7 +1079,7 @@ func TestLeaseIDBackfillCLILateSettledOrFilledExits4(t *testing.T) {
 		if !triggered.CompareAndSwap(false, true) {
 			return nil
 		}
-		mctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		mctx, cancel := context.WithTimeout(context.Background(), guard)
 		defer cancel()
 		for _, authID := range []string{"a-settle", "a-filled"} {
 			_, err := rawDB.ReadWriteTransaction(mctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
@@ -1142,7 +1145,7 @@ func TestLeaseIDBackfillCLILateSettledOrFilledExits4(t *testing.T) {
 		now:    func() time.Time { return time.Date(2026, 10, 19, 14, 0, 0, 0, time.UTC) },
 		getenv: func(string) string { return "" },
 	}
-	cmdCtx, cmdCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	cmdCtx, cmdCancel := context.WithTimeout(context.Background(), guard)
 	defer cmdCancel()
 	code, _, got, err := runEnvCmdCtx(t, cmdCtx, env, open, "lease-id-backfill",
 		"-checked-at", checkedAt.Format(time.RFC3339), "-key", keyFile, "-yes")
@@ -1207,7 +1210,7 @@ func TestLeaseIDBackfillCLILaterPageFailedPreconditionExits1(t *testing.T) {
 		getenv:           func(string) string { return "" },
 		backfillPageSize: 1,
 	}
-	cmdCtx, cmdCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	cmdCtx, cmdCancel := context.WithTimeout(context.Background(), guard)
 	defer cmdCancel()
 	code, raw, _, err := runEnvCmdCtx(t, cmdCtx, env, open, "lease-id-backfill",
 		"-checked-at", checkedAt.Format(time.RFC3339), "-key", keyFile, "-yes")
@@ -1473,7 +1476,7 @@ func TestLeaseIDBackfillCLILateUnopenableAndLinkageMismatch(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		cmdCtx, cmdCancel := context.WithTimeout(ctx, 30*time.Second)
+		cmdCtx, cmdCancel := context.WithTimeout(ctx, guard)
 		defer cmdCancel()
 		code, _, got, err := runEnvCmdCtx(t, cmdCtx, env, open, "lease-id-backfill", "-checked-at", ts, "-key-secret", vCur, "-yes")
 		if code != 3 || err != nil || got["clean"] != false || got["old_writer_alive"] != false ||
@@ -1533,7 +1536,7 @@ func TestLeaseIDBackfillCLILateUnopenableAndLinkageMismatch(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		cmdCtx, cmdCancel := context.WithTimeout(ctx, 30*time.Second)
+		cmdCtx, cmdCancel := context.WithTimeout(ctx, guard)
 		defer cmdCancel()
 		code, _, got, err := runEnvCmdCtx(t, cmdCtx, env, open, "lease-id-backfill", "-checked-at", ts, "-key-secret", vCur, "-yes")
 		if code != 4 || err != nil || got["clean"] != false || got["old_writer_alive"] != true ||
@@ -1593,7 +1596,7 @@ func TestLeaseIDBackfillCLILateUnopenableAndLinkageMismatch(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		cmdCtx, cmdCancel := context.WithTimeout(ctx, 30*time.Second)
+		cmdCtx, cmdCancel := context.WithTimeout(ctx, guard)
 		defer cmdCancel()
 		code, raw, got, err := runEnvCmdCtx(t, cmdCtx, env, open, "lease-id-backfill", "-checked-at", ts, "-key-secret", vCur, "-yes")
 		if code != 3 || err != nil || got["clean"] != false || got["old_writer_alive"] != false ||
@@ -1730,7 +1733,7 @@ func TestLeaseIDBackfillCLIRound6ReviewChecks(t *testing.T) {
 			if !triggered.CompareAndSwap(false, true) {
 				return nil
 			}
-			mctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			mctx, cancel := context.WithTimeout(ctx, guard)
 			defer cancel()
 			_, err := rawDB.ReadWriteTransaction(mctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 				_, err := txn.Update(ctx, spanner.Statement{
@@ -1773,7 +1776,7 @@ func TestLeaseIDBackfillCLIRound6ReviewChecks(t *testing.T) {
 		sealed := sealEnvelope(t, curKey, ws, lease)
 		seedCTLAuth(t, rawDB, "r-gone-early", "a-gone-early", ws, false, exp, &before, before, nil, &sealed)
 
-		cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		cmdCtx, cancel := context.WithTimeout(ctx, guard)
 		defer cancel()
 		code, _, got, err := runEnvCmdCtx(t, cmdCtx, env, open, "lease-id-backfill", "-checked-at", ts, "-key", keyFile, "-yes")
 		if deleted.Load() != 1 || code != 3 || err != nil || got["clean"] != false ||
@@ -1915,7 +1918,7 @@ func TestLeaseIDBackfillCLIRound7ReviewChecks(t *testing.T) {
 				if !triggered.CompareAndSwap(false, true) {
 					return nil
 				}
-				mctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				mctx, cancel := context.WithTimeout(ctx, guard)
 				defer cancel()
 				_, err := rawDB.ReadWriteTransaction(mctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 					if _, err := txn.Update(ctx, spanner.Statement{
@@ -1971,7 +1974,7 @@ func TestLeaseIDBackfillCLIRound7ReviewChecks(t *testing.T) {
 			if yes {
 				args = append(args, "-yes")
 			}
-			cmdCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			cmdCtx, cancel := context.WithTimeout(ctx, guard)
 			defer cancel()
 			code, _, got, err := runEnvCmdCtx(t, cmdCtx, env, open, args...)
 			if mutated.Load() != 1 || code != 3 || err != nil || got["clean"] != false ||

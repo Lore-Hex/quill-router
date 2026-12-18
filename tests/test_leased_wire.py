@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import logging
 import re
 from types import SimpleNamespace
 from typing import Any
@@ -19,6 +20,7 @@ from starlette.requests import Request
 
 from tests import test_async_settle_handler as async_harness
 from tests import test_fastpath_pilot_route as pilot
+from tests.drain_pass_clock import injected_claim_time, injected_pass_time
 from tests.test_async_settle_handler import env  # noqa: F401 - the async harness's fixture
 from tests.test_fastpath_pilot_route import door  # noqa: F401 - the pilot harness's fixture
 from trusted_router import billing_snapshot as billing
@@ -279,12 +281,23 @@ def test_a_tally_that_fails_fails_no_caller(monkeypatch: pytest.MonkeyPatch) -> 
 # -- where a leased settle is written ----------------------------------------
 
 
+def _begins_a_day_ahead(database: Any, authorization_id: str) -> None:
+    """The hold starts a day from now. Its settle arrives by the real calendar,
+    and no stall of the runner before it outlasts a ticket's good time."""
+    row = database.gateway_authorizations[authorization_id]
+    row["created_at"] += dt.timedelta(days=1)
+    began = row["created_at"].isoformat().replace("+00:00", "Z")
+    row["payload"] = json.dumps({**json.loads(row["payload"]), "created_at": began})
+
+
 def _authorize(key: Any, *, headers: dict[str, str] | None = None) -> dict[str, Any]:
     request = pilot._request()
     if headers:
         raw = list(request.scope["headers"]) + [(name.lower().encode(), value.encode()) for name, value in headers.items()]
         request = Request({**request.scope, "headers": raw})
-    return gateway._authorize_gateway_sync(request, pilot._body(key.hash), pilot._pilot())["data"]
+    authorized = gateway._authorize_gateway_sync(request, pilot._body(key.hash), pilot._pilot())["data"]
+    _begins_a_day_ahead(gateway.spanner_settle_outbox()._database, authorized["authorization_id"])
+    return authorized
 
 
 def test_a_leased_settle_on_the_older_wire_writes_its_line_once(door: Any) -> None:  # noqa: F811
@@ -414,84 +427,260 @@ def test_the_older_wire_reads_the_arrival_before_it_asks_the_lease(
     assert kwargs["wire"] == leased_wire.WIRE_OLDER and kwargs["closed"] is False
 
 
-# What a closed lease answers for a hold its auditor reaped at its end of
-# life, with no heartbeat: settled, by a reap, at no cost.
-REAPED_AT_CLOSE = {"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 0, "CostKnown": True}
+# What a closed lease answers when a settle's earlier try already landed:
+# settled, with outcome settled. A closed lease's zero reap (SnapshotSeq 0) is
+# recorded as a refund and is not counted as settle or settle_after_close.
+SETTLED_AT_CLOSE = {"Status": "settled", "Outcome": "settled", "Cost": 306, "CostKnown": True}
+ZERO_REAP_AT_CLOSE = {
+    "Status": "settled", "Outcome": "reaped_snapshot", "Cost": 0, "CostKnown": True, "SnapshotSeq": 0,
+}
 
 
 def test_a_settle_its_closed_lease_had_reaped_is_not_counted_as_one_that_won(door: Any) -> None:  # noqa: F811
     store, _database, key = pilot._seed()
     authorized = _authorize(key)
-    door.answers["/v1/settle"] = REAPED_AT_CLOSE
+    door.answers["/v1/settle"] = SETTLED_AT_CLOSE
     data = gateway._settle_gateway_authorization(
         pilot._settle_body(authorized), success=True, settings=pilot._pilot(),
     )["data"]
     hold = store.get_gateway_authorization(authorized["authorization_id"])
-    # The settle's handling is as it was: its own records, at the lease's cost.
     assert data["settled"] is True and hold is not None and hold.settled
     assert _settles() == {"settle_after_close wire=older age=live seq=0": 1}
 
+    zero_auth = _authorize(key)
+    door.answers["/v1/settle"] = ZERO_REAP_AT_CLOSE
+    zero_data = gateway._settle_gateway_authorization(
+        pilot._settle_body(zero_auth), success=True, settings=pilot._pilot(),
+    )["data"]
+    zero_hold = store.get_gateway_authorization(zero_auth["authorization_id"])
+    assert zero_data["settled"] is False and zero_data["finalization_outcome"] == "refunded"
+    assert zero_hold is not None and zero_hold.settled and zero_hold.zero_reap_at is not None
+    assert _settles() == {"settle_after_close wire=older age=live seq=0": 1}
 
-def test_a_settle_the_drain_finishes_after_its_lease_closed_is_counted_apart(door: Any) -> None:  # noqa: F811
+
+def test_a_settle_the_drain_finishes_after_its_lease_closed_is_counted_apart(
+    door: Any, caplog: pytest.LogCaptureFixture,  # noqa: F811
+) -> None:
     from trusted_router.services import settle_outbox_drain
 
-    _store, database, key = pilot._seed()
+    caplog.set_level(logging.INFO, logger="trusted_router.services.settle_outbox_drain")
+    store, database, key = pilot._seed()
     authorized = _authorize(key)
     door.answers["/v1/settle"] = {"Status": "recorded"}
     gateway._settle_gateway_authorization(pilot._settle_body(authorized), success=True, settings=pilot._pilot())
-    door.answers["/v1/settle"] = REAPED_AT_CLOSE
+    door.answers["/v1/settle"] = SETTLED_AT_CLOSE
     row = pilot._pending_intents(database, authorized["authorization_id"])[0]
     row["next_attempt_at"] = "2020-01-01T00:00:00Z"
     row["lease_owner"] = row["leased_until"] = None
-    settle_outbox_drain.drain_settle_outbox(10)
+    settled_drain = settle_outbox_drain.drain_settle_outbox(10)
+    assert settled_drain["recovered_micro"] == 306
+    assert settled_drain["outcomes"] == {"settled_now": 1}
     assert pilot._pending_intents(database, authorized["authorization_id"])[0]["status"] == "done"
+    assert _settles() == {"settle_after_close wire=older age=live seq=0": 1}
+
+    caplog.clear()
+    zero_auth = _authorize(key)
+    door.answers["/v1/settle"] = {"Status": "recorded"}
+    gateway._settle_gateway_authorization(pilot._settle_body(zero_auth), success=True, settings=pilot._pilot())
+    door.answers["/v1/settle"] = ZERO_REAP_AT_CLOSE
+    zero_row = pilot._pending_intents(database, zero_auth["authorization_id"])[0]
+    zero_row["next_attempt_at"] = "2020-01-01T00:00:00Z"
+    zero_row["lease_owner"] = zero_row["leased_until"] = None
+    zero_drain = settle_outbox_drain.drain_settle_outbox(10)
+    assert zero_drain["recovered_micro"] == 0
+    assert zero_drain["outcomes"] == {"already_settled_with_charge": 1}
+    assert "recovered settle charge" not in caplog.text
+    assert pilot._pending_intents(database, zero_auth["authorization_id"])[0]["status"] == "done"
+    zero_hold = store.get_gateway_authorization(zero_auth["authorization_id"])
+    assert zero_hold is not None and zero_hold.finalization_outcome == "refunded"
     assert _settles() == {"settle_after_close wire=older age=live seq=0": 1}
 
 
 @pytest.mark.parametrize(
-    "answer",
+    ("kind", "charge"),
     [
-        {"Status": "won", "Kind": "reap", "Charge": 77},
-        REAPED_AT_CLOSE,
+        ("won_reap", 77),
+        ("closed_reap", 55),
+        ("written_first", 66),
     ],
-    ids=["won_reap", "closed_reap"],
+    ids=["won_reap", "closed_reap", "written_first"],
 )
 def test_a_reaped_snapshot_the_drain_finishes_is_not_counted_as_a_settle(
-    door: Any, answer: dict[str, Any],  # noqa: F811
+    door: Any, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+    kind: str, charge: int,
 ) -> None:
     """When a heartbeated stream is finalized via reaped_snapshot in the drain,
-    _apply_leased must not emit a leased_wire.settled telemetry count."""
-    from trusted_router.services import settle_outbox_drain
+    _apply_leased emits no leased_wire.settled count, reports REAPED_SNAPSHOT,
+    and adds nothing to recovered_micro. Its snapshot's charge is booked, so
+    the workspace still gets its auto-refill check. So too when another
+    writer records the same end between this row's answer and its commit."""
+    from trusted_router.services import refill_followups, settle_outbox_drain
 
+    noted: list[str] = []
+    monkeypatch.setattr(refill_followups, "FOLLOW_UPS", SimpleNamespace(
+        note=lambda _workspace_id, authorization_id: noted.append(authorization_id), note_unplaced=noted.append,
+    ))
+    caplog.set_level(logging.INFO, logger="trusted_router.services.settle_outbox_drain")
     store, database, key = pilot._seed()
     authorized = _authorize(key)
+    usage = {
+        "input_tokens": 100,
+        "output_tokens": 40,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+        "price_tier_input_tokens": 0,
+        "reasoning_tokens": 0,
+    }
     auth_row = database.gateway_authorizations[authorized["authorization_id"]]
     auth_row["heartbeat_seq"] = 1
     auth_row["started_at"] = dt.datetime.now(dt.UTC)
     auth_row["selected_endpoint_id"] = authorized["endpoint_id"]
-    auth_row["delivered_usage"] = json.dumps(
-        {
-            "input_tokens": 100,
-            "output_tokens": 40,
-            "cache_read_input_tokens": 0,
-            "cache_creation_input_tokens": 0,
-            "price_tier_input_tokens": 0,
-            "reasoning_tokens": 0,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
+    auth_row["delivered_usage"] = json.dumps(usage, sort_keys=True, separators=(",", ":"))
+    snapshot = {"counts": dict(usage), "endpoint": authorized["endpoint_id"], "charge": charge}
+    answer = (
+        {"Status": "won", "Kind": "reap", "Charge": charge, "SnapshotSeq": 1, "Snapshot": snapshot}
+        if kind == "won_reap"
+        else {
+            "Status": "settled", "Outcome": "reaped_snapshot", "Cost": charge,
+            "CostKnown": True, "SnapshotSeq": 1, "Snapshot": snapshot,
+        }
     )
     door.answers["/v1/settle"] = {"Status": "recorded"}
     gateway._settle_gateway_authorization(pilot._settle_body(authorized), success=True, settings=pilot._pilot())
     door.answers["/v1/settle"] = answer
     row = pilot._pending_intents(database, authorized["authorization_id"])[0]
+    assert int(row["actual_cost_micro"]) == 306 > charge
     row["next_attempt_at"] = "2020-01-01T00:00:00Z"
     row["lease_owner"] = row["leased_until"] = None
-    settle_outbox_drain.drain_settle_outbox(10)
+    noted.clear()  # the request's own note
+    finalize, writers = store.typed_finalize_leased_result, []
+
+    def finalized_after_another(*args: Any, **kwargs: Any) -> Any:
+        writers.append(finalize(*args, **kwargs))
+        return finalize(*args, **kwargs)
+
+    if kind == "written_first":
+        monkeypatch.setattr(type(store), "typed_finalize_leased_result", staticmethod(finalized_after_another))
+    drained = settle_outbox_drain.drain_settle_outbox(10)
+    assert [writer[0].finalized for writer in writers] == ([True] if kind == "written_first" else [])
+    assert drained["recovered_micro"] == 0
+    assert drained["outcomes"] == {"reaped_snapshot": 1}
+    assert "recovered settle charge" not in caplog.text
+    assert "gateway.settle_lost" in caplog.text and "disposition=reaped_snapshot" in caplog.text
     assert pilot._pending_intents(database, authorized["authorization_id"])[0]["status"] == "done"
     hold = store.get_gateway_authorization(authorized["authorization_id"])
     assert hold is not None and hold.finalization_outcome == "reaped_snapshot"
+    assert noted == [hold.id]
     assert _settles() == {}
+
+
+def _worker_pass() -> dict[str, Any]:
+    """One pass of the dedicated worker, whose budget and lease only a test's
+    own clock could spend."""
+    from trusted_router.services import settle_outbox_worker
+
+    with injected_pass_time(pytest.MonkeyPatch()), injected_claim_time():
+        return settle_outbox_worker.drain_pass(
+            10, settings=pilot._pilot(settle_outbox_fast_drain_enabled=True, settle_outbox_worker_concurrency=1),
+        )
+
+
+@pytest.mark.parametrize("runner", ["drain", "worker"])
+def test_an_earlier_deliverys_price_is_recorded_and_not_counted_as_recovered(
+    door: Any, caplog: pytest.LogCaptureFixture, runner: str,  # noqa: F811
+) -> None:
+    """The lease settled an earlier delivery at 55 and its answer was lost. A
+    later one, at 306, is told 55: that is booked, and 306 recovered nothing."""
+    from trusted_router.services import settle_outbox_drain
+
+    caplog.set_level(logging.INFO, logger="trusted_router.services.settle_outbox_drain")
+    store, database, key = pilot._seed()
+    authorized = _authorize(key)
+    door.answers["/v1/settle"] = {"Status": "recorded"}
+    gateway._settle_gateway_authorization(pilot._settle_body(authorized), success=True, settings=pilot._pilot())
+    door.answers["/v1/settle"] = {"Status": "won", "Kind": "settle", "Charge": 55}
+    row = pilot._pending_intents(database, authorized["authorization_id"])[0]
+    assert int(row["actual_cost_micro"]) == 306
+    row["next_attempt_at"] = "2020-01-01T00:00:00Z"
+    row["lease_owner"] = row["leased_until"] = None
+    if runner == "drain":
+        drained = settle_outbox_drain.drain_settle_outbox(10)
+    else:
+        drained = _worker_pass()
+    assert drained["recovered_micro"] == 0
+    assert drained["outcomes"] == {"already_settled_with_charge": 1}
+    assert "recovered settle charge" not in caplog.text
+    assert pilot._pending_intents(database, authorized["authorization_id"])[0]["status"] == "done"
+    hold = store.get_gateway_authorization(authorized["authorization_id"])
+    assert hold is not None and hold.finalization_outcome == "settled" and hold.finalized_cost_microdollars == 55
+    assert _settles() == {"settle wire=older age=live seq=0": 1}
+
+
+def test_drain_and_worker_do_not_count_non_own_leased_decisions_as_recovered(
+    door: Any, caplog: pytest.LogCaptureFixture,  # noqa: F811
+) -> None:
+    """Only a terminal's own recorded decision returns SETTLED_NOW and adds to
+    recovered_micro across the drain and the dedicated worker."""
+    from trusted_router.services import settle_outbox_drain
+
+    caplog.set_level(logging.INFO, logger="trusted_router.services.settle_outbox_drain")
+    store, database, key = pilot._seed()
+
+    # Worker: snapshot reap cheaper than the settle's asked 306 adds 0.
+    snap_auth = _authorize(key)
+    usage = {
+        "input_tokens": 100, "output_tokens": 40, "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0, "price_tier_input_tokens": 0, "reasoning_tokens": 0,
+    }
+    snapshot = {"counts": usage, "endpoint": snap_auth["endpoint_id"], "charge": 55}
+    door.answers["/v1/settle"] = {"Status": "recorded"}
+    gateway._settle_gateway_authorization(pilot._settle_body(snap_auth), success=True, settings=pilot._pilot())
+    door.answers["/v1/settle"] = {
+        "Status": "won", "Kind": "reap", "Charge": 55, "SnapshotSeq": 1, "Snapshot": snapshot,
+    }
+    snap_row = pilot._pending_intents(database, snap_auth["authorization_id"])[0]
+    snap_row["next_attempt_at"] = "2020-01-01T00:00:00Z"
+    snap_row["lease_owner"] = snap_row["leased_until"] = None
+    worker_res = _worker_pass()
+    assert worker_res["recovered_micro"] == 0
+    assert worker_res["outcomes"] == {"reaped_snapshot": 1}
+    assert "recovered settle charge" not in caplog.text
+
+    # Drain: settle lost to a refund or release adds 0 and marks done.
+    for answer in (
+        {"Status": "won", "Kind": "refund", "Charge": 0},
+        {"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True},
+    ):
+        caplog.clear()
+        auth = _authorize(key)
+        door.answers["/v1/settle"] = {"Status": "recorded"}
+        gateway._settle_gateway_authorization(pilot._settle_body(auth), success=True, settings=pilot._pilot())
+        door.answers["/v1/settle"] = answer
+        row = pilot._pending_intents(database, auth["authorization_id"])[0]
+        row["next_attempt_at"] = "2020-01-01T00:00:00Z"
+        row["lease_owner"] = row["leased_until"] = None
+        drained = settle_outbox_drain.drain_settle_outbox(10)
+        assert drained["recovered_micro"] == 0
+        assert drained["outcomes"] == {"already_settled_with_charge": 1}
+        assert "recovered settle charge" not in caplog.text
+        assert pilot._pending_intents(database, auth["authorization_id"])[0]["status"] == "done"
+
+    # Drain: refund told a zero reap returns ALREADY_RELEASED_FREE, marks done.
+    caplog.clear()
+    ref_auth = _authorize(key)
+    door.answers["/v1/refund"] = {"Status": "recorded"}
+    gateway._settle_gateway_authorization(pilot._settle_body(ref_auth, success=False), success=False, settings=pilot._pilot())
+    door.answers["/v1/refund"] = ZERO_REAP_AT_CLOSE
+    ref_row = pilot._pending_intents(database, ref_auth["authorization_id"])[0]
+    ref_row["next_attempt_at"] = "2020-01-01T00:00:00Z"
+    ref_row["lease_owner"] = ref_row["leased_until"] = None
+    ref_drain = settle_outbox_drain.drain_settle_outbox(10)
+    assert ref_drain["recovered_micro"] == 0
+    assert ref_drain["outcomes"] == {"already_released_free": 1}
+    assert "recovered settle charge" not in caplog.text
+    assert pilot._pending_intents(database, ref_auth["authorization_id"])[0]["status"] == "done"
+    hold = store.get_gateway_authorization(ref_auth["authorization_id"])
+    assert hold is not None and hold.finalization_outcome == "refunded" and hold.zero_reap_at is not None
 
 
 def test_the_leases_decision_says_when_the_lease_had_closed_first() -> None:
@@ -570,10 +759,11 @@ def test_a_leased_settle_on_async_v1_writes_its_line_from_the_drain(
     cfg.async_settle_fastpath_overlap_workspaces = "ws-v1"
     cfg.parse_fastpath_overlap_workspaces()
     body, auth, _key = async_harness.prepare(env, authorize=async_harness.LEASED)
+    _begins_a_day_ahead(_db, auth.id)
     charge = body["terminal"]["charge_micro"]
     lease = _Door({"/v1/settle": {"Status": "won", "Kind": "settle", "Charge": charge, "Outcome": "", "Cost": 0, "CostKnown": False}})
     client = fd.FrontDoorClient(
-        lambda _budget: ("10.0.0.1:8080",), timeout_seconds=1.5, clock=lambda: 0.0,
+        lambda _budget: ("10.0.0.1:8080",), timeout_seconds=60.0, clock=lambda: 0.0,
         transport=_transport({"10.0.0.1:8080": lease}),
     )
     monkeypatch.setattr(gateway, "_fastpath_client", client)

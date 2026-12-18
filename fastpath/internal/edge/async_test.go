@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwstate"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
@@ -110,85 +111,87 @@ func asyncPopOf(c authorizeCase) string {
 func TestEveryAsyncGoldenThroughThePipeline(t *testing.T) {
 	f := asyncAuthorizeGoldens(t)
 	answered, passes, shadowStreams, shapes := 0, 0, 0, map[string]int{}
-	for _, c := range f.Cases {
-		in, _ := caseInputs(t, f, c)
-		d := Decide(in)
-		if d.AsyncPop != asyncPopOf(c) {
-			t.Errorf("%s: population %q, want %q", c.Name, d.AsyncPop, asyncPopOf(c))
+	bubble.Test(t, func(t *testing.T) {
+		for _, c := range f.Cases {
+			in, _ := caseInputs(t, f, c)
+			d := Decide(in)
+			if d.AsyncPop != asyncPopOf(c) {
+				t.Errorf("%s: population %q, want %q", c.Name, d.AsyncPop, asyncPopOf(c))
+			}
+			switch c.Expect.Outcome {
+			case "answer":
+				if d.Pass != "" || d.ForShadow() == nil {
+					t.Errorf("%s: passed %q, want a decision", c.Name, d.Pass)
+					continue
+				}
+				if c.Expect.AsyncShape == "C" {
+					h := ticketEdge(t, f, c, goldenTicketTransport(t, c))
+					outcome, code := insertOf(t, c)
+					h.rows.insert, h.rows.code = func(context.Context) store.InsertOutcome { return outcome }, code
+					rec := h.send(t, c)
+					if rec.Code != 200 || withGoldenTiming(rec.Body.Bytes()) != c.Expect.Response {
+						t.Errorf("%s: shape C differs from Python", c.Name)
+						continue
+					}
+					if h.edge.DecideCounts().Tickets["spliced"] != 1 || !rowsAreGoldens(t, c, h.rows.inserted()[0]) {
+						t.Errorf("%s: ticket not spliced or stored rows differ", c.Name)
+						continue
+					}
+				} else if !checkAnswered(t, c, d.ForShadow()) {
+					continue
+				}
+				if c.Expect.Affinity != nil && !checkAffinity(t, c, d) {
+					continue
+				}
+				shapes[c.Expect.AsyncShape]++
+				answered++
+			case "pass":
+				reason := c.Expect.Reason
+				if postAdmission(reason) || reason == PassAsyncOff {
+					// A reason after the admit is the decide path's; async.off is
+					// the decision gate's, its decision the shadow's.
+					want := ""
+					if reason == PassAsyncOff {
+						want = PassAsyncOff
+					}
+					if d.Pass != want || d.ForShadow() == nil {
+						t.Errorf("%s: passed %q with decision %v; Python's reason is %s", c.Name, d.Pass,
+							d.ForShadow() != nil, reason)
+						continue
+					}
+				} else if reason == gwauth.ReasonStream {
+					// An async-v1 stream for a workspace admission leaves out,
+					// without fastpath_edge_streams: composed for the shadow alone
+					// (streams section 8.5), body.stream its decision gate, and
+					// Python's leased answer Go's bytes and rows, its async
+					// members among them.
+					s := c.Expect.Shadow
+					if d.Pass != reason || d.ForShadow() == nil || d.DecideGate != reason || s == nil ||
+						!c.Expect.Python.Leased {
+						t.Errorf("%s: passed %q (decision %v, gate %q), want a stream composed for the shadow", c.Name,
+							d.Pass, d.ForShadow() != nil, d.DecideGate)
+						continue
+					}
+					shadowCase := c
+					shadowCase.Expect = *s
+					if !checkAnswered(t, shadowCase, d.ForShadow()) {
+						continue
+					}
+					if a := d.ForShadow().Staged.Async(); a.Shape != gwauth.AsyncSnapshot {
+						t.Errorf("%s: the shadow's stream composed shape %q", c.Name, a.Shape)
+						continue
+					}
+					shadowStreams++
+				} else if d.Pass != reason || d.ForShadow() != nil {
+					t.Errorf("%s: passed %q (decision %v), want %q", c.Name, d.Pass, d.ForShadow() != nil, reason)
+					continue
+				}
+				passes++
+			default:
+				t.Fatalf("%s: outcome %q", c.Name, c.Expect.Outcome)
+			}
 		}
-		switch c.Expect.Outcome {
-		case "answer":
-			if d.Pass != "" || d.ForShadow() == nil {
-				t.Errorf("%s: passed %q, want a decision", c.Name, d.Pass)
-				continue
-			}
-			if c.Expect.AsyncShape == "C" {
-				h := ticketEdge(t, f, c, goldenTicketTransport(t, c))
-				outcome, code := insertOf(t, c)
-				h.rows.insert, h.rows.code = func(context.Context) store.InsertOutcome { return outcome }, code
-				rec := h.send(t, c)
-				if rec.Code != 200 || withGoldenTiming(rec.Body.Bytes()) != c.Expect.Response {
-					t.Errorf("%s: shape C differs from Python", c.Name)
-					continue
-				}
-				if h.edge.DecideCounts().Tickets["spliced"] != 1 || !rowsAreGoldens(t, c, h.rows.inserted()[0]) {
-					t.Errorf("%s: ticket not spliced or stored rows differ", c.Name)
-					continue
-				}
-			} else if !checkAnswered(t, c, d.ForShadow()) {
-				continue
-			}
-			if c.Expect.Affinity != nil && !checkAffinity(t, c, d) {
-				continue
-			}
-			shapes[c.Expect.AsyncShape]++
-			answered++
-		case "pass":
-			reason := c.Expect.Reason
-			if postAdmission(reason) || reason == PassAsyncOff {
-				// A reason after the admit is the decide path's; async.off is
-				// the decision gate's, its decision the shadow's.
-				want := ""
-				if reason == PassAsyncOff {
-					want = PassAsyncOff
-				}
-				if d.Pass != want || d.ForShadow() == nil {
-					t.Errorf("%s: passed %q with decision %v; Python's reason is %s", c.Name, d.Pass,
-						d.ForShadow() != nil, reason)
-					continue
-				}
-			} else if reason == gwauth.ReasonStream {
-				// An async-v1 stream for a workspace admission leaves out,
-				// without fastpath_edge_streams: composed for the shadow alone
-				// (streams section 8.5), body.stream its decision gate, and
-				// Python's leased answer Go's bytes and rows, its async
-				// members among them.
-				s := c.Expect.Shadow
-				if d.Pass != reason || d.ForShadow() == nil || d.DecideGate != reason || s == nil ||
-					!c.Expect.Python.Leased {
-					t.Errorf("%s: passed %q (decision %v, gate %q), want a stream composed for the shadow", c.Name,
-						d.Pass, d.ForShadow() != nil, d.DecideGate)
-					continue
-				}
-				shadowCase := c
-				shadowCase.Expect = *s
-				if !checkAnswered(t, shadowCase, d.ForShadow()) {
-					continue
-				}
-				if a := d.ForShadow().Staged.Async(); a.Shape != gwauth.AsyncSnapshot {
-					t.Errorf("%s: the shadow's stream composed shape %q", c.Name, a.Shape)
-					continue
-				}
-				shadowStreams++
-			} else if d.Pass != reason || d.ForShadow() != nil {
-				t.Errorf("%s: passed %q (decision %v), want %q", c.Name, d.Pass, d.ForShadow() != nil, reason)
-				continue
-			}
-			passes++
-		default:
-			t.Fatalf("%s: outcome %q", c.Name, c.Expect.Outcome)
-		}
-	}
+	})
 	t.Logf("%d answered cases Python's bytes (by shape %v), %d pass cases with their reason (%d streams composed "+
 		"for the shadow)", answered, shapes, passes, shadowStreams)
 	if answered != 66 || shapes["C"] != 8 || shapes["A"] != 21 || shapes["B"] != 36 || shapes["none"] != 1 || passes != 31 ||
@@ -230,48 +233,50 @@ func TestTheWarmAffinityAnswersAsyncMembersAreTheWarmCandidates(t *testing.T) {
 // Python's exact 200.
 func TestEdgeDecideFalseNeverAdmitsAnAsyncRequest(t *testing.T) {
 	f := asyncAuthorizeGoldens(t)
-	py := newFakePython(t)
 	dark, answered := 0, 0
-	for _, golden := range f.Cases {
-		if asyncPopOf(golden) == "" || (golden.Expect.Outcome != "answer" && golden.Expect.Reason != PassAsyncOff) {
-			continue
-		}
-		for _, on := range []bool{false, true} {
-			c := withEdgeDecide(t, f, golden, on)
-			h := newDecideEdge(t, f, c, py)
-			if golden.Expect.AsyncShape == "C" {
-				h.edge.tickets.client.Transport = goldenTicketTransport(t, golden)
-				outcome, code := insertOf(t, golden)
-				h.rows.insert, h.rows.code = func(context.Context) store.InsertOutcome { return outcome }, code
+	bubble.Test(t, func(t *testing.T) {
+		py := newFakePython(t)
+		for _, golden := range f.Cases {
+			if asyncPopOf(golden) == "" || (golden.Expect.Outcome != "answer" && golden.Expect.Reason != PassAsyncOff) {
+				continue
 			}
-			hits := py.hits.Load()
-			rec := h.send(t, c)
-			reached := py.hits.Load() - hits
-			asked, _, _ := h.admitter.seen()
-			counts := h.edge.DecideCounts()
-			if !on {
-				if rec.Code != http.StatusTeapot || reached != 1 || len(asked) != 0 || len(h.rows.inserted()) != 0 ||
-					counts.Answered != 0 || !maps.Equal(counts.Passed, map[string]int64{PassAsyncOff: 1}) {
-					t.Errorf("%s with edge_decide false: %d, Python reached %d, owner asked %d, counts %+v", c.Name,
-						rec.Code, reached, len(asked), counts)
+			for _, on := range []bool{false, true} {
+				c := withEdgeDecide(t, f, golden, on)
+				h := newDecideEdge(t, f, c, py)
+				if golden.Expect.AsyncShape == "C" {
+					h.edge.tickets.client.Transport = goldenTicketTransport(t, golden)
+					outcome, code := insertOf(t, golden)
+					h.rows.insert, h.rows.code = func(context.Context) store.InsertOutcome { return outcome }, code
+				}
+				hits := py.hits.Load()
+				rec := h.send(t, c)
+				reached := py.hits.Load() - hits
+				asked, _, _ := h.admitter.seen()
+				counts := h.edge.DecideCounts()
+				if !on {
+					if rec.Code != http.StatusTeapot || reached != 1 || len(asked) != 0 || len(h.rows.inserted()) != 0 ||
+						counts.Answered != 0 || !maps.Equal(counts.Passed, map[string]int64{PassAsyncOff: 1}) {
+						t.Errorf("%s with edge_decide false: %d, Python reached %d, owner asked %d, counts %+v", c.Name,
+							rec.Code, reached, len(asked), counts)
+						continue
+					}
+					dark++
 					continue
 				}
-				dark++
-				continue
+				want := c.Expect.Response
+				if c.Expect.Outcome != "answer" {
+					want = c.Expect.Python.Response // Python's own 200 to the async.off case
+				}
+				if rec.Code != http.StatusOK || withGoldenTiming(rec.Body.Bytes()) != want || reached != 0 ||
+					counts.Answered != 1 {
+					t.Errorf("%s with edge_decide true: %d %s, Python reached %d\nwant %s", c.Name, rec.Code,
+						rec.Body.Bytes(), reached, want)
+					continue
+				}
+				answered++
 			}
-			want := c.Expect.Response
-			if c.Expect.Outcome != "answer" {
-				want = c.Expect.Python.Response // Python's own 200 to the async.off case
-			}
-			if rec.Code != http.StatusOK || withGoldenTiming(rec.Body.Bytes()) != want || reached != 0 ||
-				counts.Answered != 1 {
-				t.Errorf("%s with edge_decide true: %d %s, Python reached %d\nwant %s", c.Name, rec.Code,
-					rec.Body.Bytes(), reached, want)
-				continue
-			}
-			answered++
 		}
-	}
+	})
 	t.Logf("%d async-v1 requests passed with edge_decide false, %d answered with it true", dark, answered)
 	if dark != 67 || answered != dark {
 		t.Fatalf("dark %d, answered %d: not the goldens' counts", dark, answered)
@@ -570,93 +575,95 @@ func TestTheShadowComparesTheAsyncMembers(t *testing.T) {
 	if c.Expect.Python.AsyncShape != "B" || raw == "" {
 		t.Fatalf("the async.off case: shape %q", c.Expect.Python.AsyncShape)
 	}
-	snapshot := func(change func(pyjson.Object) pyjson.Object) []byte {
-		return mutated(t, raw, func(d pyjson.Object) pyjson.Object {
-			return setMember(d, "billing_snapshot", change(memberOf(d, "billing_snapshot").(pyjson.Object)))
-		})
-	}
-	without := func(keys ...string) func(pyjson.Object) pyjson.Object {
-		return func(d pyjson.Object) pyjson.Object {
-			return slices.DeleteFunc(d, func(m pyjson.Member) bool { return slices.Contains(keys, m.Key) })
+	bubble.Test(t, func(t *testing.T) {
+		snapshot := func(change func(pyjson.Object) pyjson.Object) []byte {
+			return mutated(t, raw, func(d pyjson.Object) pyjson.Object {
+				return setMember(d, "billing_snapshot", change(memberOf(d, "billing_snapshot").(pyjson.Object)))
+			})
 		}
-	}
-	plain := func(k string) map[string]int { return map[string]int{AsyncPlain + "." + k: 1} }
-	// One character of the snapshot escaped: the same decoded value, other
-	// bytes (§4.4 compares the snapshot's bytes).
-	// The underscore as JSON's six-character escape (backslash, u, 005f).
-	const kind, escaped = `"kind":"credits_endpoint"`, `"kind":"credits` + "\\" + `u005fendpoint"`
-	if strings.Count(raw, kind) != 1 || len(escaped) != len(kind)+5 {
-		t.Fatalf("the snapshot's kind is not once in Python's 200, or the escape is not one")
-	}
-	seen, shape := map[string]int{AsyncPlain: 1}, plain(gwauth.AsyncSnapshot)
-	py := newFakePython(t)
-	for _, v := range []struct {
-		name     string
-		body     []byte
-		class    string
-		fields   []string
-		compared map[string]int
-		admitted map[string]int
-	}{
-		{"Python's", []byte(raw), ClassAgreeFull, nil, plain("agree"), nil},
-		{"snapshot", snapshot(func(s pyjson.Object) pyjson.Object { return setMember(s, "minimum_charge", "none") }),
-			ClassDifferAny, []string{FieldBillingSnapshot}, plain("differ"), nil},
-		{"snapshot escaped", []byte(strings.Replace(raw, kind, escaped, 1)), ClassDifferAny,
-			[]string{FieldBillingSnapshot}, plain("differ"), nil},
-		{"hash", mutated(t, raw, func(d pyjson.Object) pyjson.Object {
-			return setMember(d, "billing_snapshot_hash", strings.Repeat("0", 64))
-		}), ClassDifferAny, []string{FieldBillingSnapshotHash}, plain("differ"), nil},
-		{"eligible", mutated(t, raw, func(d pyjson.Object) pyjson.Object { return setMember(d, "async_eligible", true) }),
-			ClassDifferAny, []string{FieldAsyncEligible}, plain("differ"), nil},
-		{"shape A", mutated(t, raw, without("billing_snapshot", "billing_snapshot_hash")), ClassDifferAny,
-			[]string{FieldAsyncShape}, plain("differ"), nil},
-		{"elsewhere", mutated(t, raw, func(d pyjson.Object) pyjson.Object { return setMember(d, "provider_name", "X") }),
-			ClassDifferAny, []string{"differ.provider_name"}, plain("agree"), nil},
-		{"shape C", ticketed(t, raw), ClassDifferAny, []string{FieldAsyncShape}, nil,
-			map[string]int{AsyncPlain: 1}},
-	} {
-		h := newFullEdge(t, f, withEdgeDecide(t, f, c, false), py, nil)
-		h.answer(answerWith(200, v.body))
-		h.send(t, c)
-		got := h.edge.DecideShadowCounts()
-		wantFields := map[string]int{}
-		asyncFieldCounts := map[string]int{}
-		for _, field := range v.fields {
-			wantFields[field] = 1
-			if strings.HasPrefix(field, "differ.async") || strings.HasPrefix(field, "differ.billing") {
-				asyncFieldCounts[AsyncPlain+"."+field] = 1
+		without := func(keys ...string) func(pyjson.Object) pyjson.Object {
+			return func(d pyjson.Object) pyjson.Object {
+				return slices.DeleteFunc(d, func(m pyjson.Member) bool { return slices.Contains(keys, m.Key) })
 			}
 		}
-		if v.admitted != nil {
-			asyncFieldCounts = nil // shape C's members are not compared
+		plain := func(k string) map[string]int { return map[string]int{AsyncPlain + "." + k: 1} }
+		// One character of the snapshot escaped: the same decoded value, other
+		// bytes (§4.4 compares the snapshot's bytes).
+		// The underscore as JSON's six-character escape (backslash, u, 005f).
+		const kind, escaped = `"kind":"credits_endpoint"`, `"kind":"credits` + "\\" + `u005fendpoint"`
+		if strings.Count(raw, kind) != 1 || len(escaped) != len(kind)+5 {
+			t.Fatalf("the snapshot's kind is not once in Python's 200, or the escape is not one")
 		}
-		want := asyncCountsOf(seen, v.compared, asyncFieldCounts, shape, v.admitted)
-		if !maps.Equal(got.Classes, map[string]int{v.class: 1}) || !maps.Equal(got.Fields, wantFields) ||
-			!asyncCountsEqual(got.Async, want) || !maps.Equal(got.Decide, map[string]int{PassAsyncOff: 1}) {
-			t.Errorf("%s: classes %v, fields %v, decide %v, async %v\nwant async %v", v.name, got.Classes, got.Fields,
-				got.Decide, got.Async, want)
-		}
-		if v.name != "snapshot" {
-			continue
-		}
-		// The period's line carries each map, and the watch's reader reads it.
-		var line CountsLine
-		for _, l := range strings.Split(h.logs.all(), "\n") {
-			if parsed, ok, err := ParseCountsLine(l); ok && err == nil && parsed.Digest != "" {
-				line = parsed
+		seen, shape := map[string]int{AsyncPlain: 1}, plain(gwauth.AsyncSnapshot)
+		py := newFakePython(t)
+		for _, v := range []struct {
+			name     string
+			body     []byte
+			class    string
+			fields   []string
+			compared map[string]int
+			admitted map[string]int
+		}{
+			{"Python's", []byte(raw), ClassAgreeFull, nil, plain("agree"), nil},
+			{"snapshot", snapshot(func(s pyjson.Object) pyjson.Object { return setMember(s, "minimum_charge", "none") }),
+				ClassDifferAny, []string{FieldBillingSnapshot}, plain("differ"), nil},
+			{"snapshot escaped", []byte(strings.Replace(raw, kind, escaped, 1)), ClassDifferAny,
+				[]string{FieldBillingSnapshot}, plain("differ"), nil},
+			{"hash", mutated(t, raw, func(d pyjson.Object) pyjson.Object {
+				return setMember(d, "billing_snapshot_hash", strings.Repeat("0", 64))
+			}), ClassDifferAny, []string{FieldBillingSnapshotHash}, plain("differ"), nil},
+			{"eligible", mutated(t, raw, func(d pyjson.Object) pyjson.Object { return setMember(d, "async_eligible", true) }),
+				ClassDifferAny, []string{FieldAsyncEligible}, plain("differ"), nil},
+			{"shape A", mutated(t, raw, without("billing_snapshot", "billing_snapshot_hash")), ClassDifferAny,
+				[]string{FieldAsyncShape}, plain("differ"), nil},
+			{"elsewhere", mutated(t, raw, func(d pyjson.Object) pyjson.Object { return setMember(d, "provider_name", "X") }),
+				ClassDifferAny, []string{"differ.provider_name"}, plain("agree"), nil},
+			{"shape C", ticketed(t, raw), ClassDifferAny, []string{FieldAsyncShape}, nil,
+				map[string]int{AsyncPlain: 1}},
+		} {
+			h := newFullEdge(t, f, withEdgeDecide(t, f, c, false), py, nil)
+			h.answer(answerWith(200, v.body))
+			h.send(t, c)
+			got := h.edge.DecideShadowCounts()
+			wantFields := map[string]int{}
+			asyncFieldCounts := map[string]int{}
+			for _, field := range v.fields {
+				wantFields[field] = 1
+				if strings.HasPrefix(field, "differ.async") || strings.HasPrefix(field, "differ.billing") {
+					asyncFieldCounts[AsyncPlain+"."+field] = 1
+				}
 			}
-		}
-		for name, m := range want {
-			if len(m) == 0 {
+			if v.admitted != nil {
+				asyncFieldCounts = nil // shape C's members are not compared
+			}
+			want := asyncCountsOf(seen, v.compared, asyncFieldCounts, shape, v.admitted)
+			if !maps.Equal(got.Classes, map[string]int{v.class: 1}) || !maps.Equal(got.Fields, wantFields) ||
+				!asyncCountsEqual(got.Async, want) || !maps.Equal(got.Decide, map[string]int{PassAsyncOff: 1}) {
+				t.Errorf("%s: classes %v, fields %v, decide %v, async %v\nwant async %v", v.name, got.Classes, got.Fields,
+					got.Decide, got.Async, want)
+			}
+			if v.name != "snapshot" {
 				continue
 			}
-			for k, n := range m {
-				if line.ByName[name][k] != int64(n) {
-					t.Errorf("the line's %s: %v, want %v", name, line.ByName[name], m)
+			// The period's line carries each map, and the watch's reader reads it.
+			var line CountsLine
+			for _, l := range strings.Split(h.logs.all(), "\n") {
+				if parsed, ok, err := ParseCountsLine(l); ok && err == nil && parsed.Digest != "" {
+					line = parsed
+				}
+			}
+			for name, m := range want {
+				if len(m) == 0 {
+					continue
+				}
+				for k, n := range m {
+					if line.ByName[name][k] != int64(n) {
+						t.Errorf("the line's %s: %v, want %v", name, line.ByName[name], m)
+					}
 				}
 			}
 		}
-	}
+	})
 }
 
 // TestTheShadowComparesAWorkspaceAdmissionLeavesOut (§4.4): with Python's
@@ -677,32 +684,34 @@ func TestTheShadowComparesAWorkspaceAdmissionLeavesOut(t *testing.T) {
 	named := withAsyncSettle(t, f, off, admissionOn("a_"+ws, ws))
 	plain := map[string]int{AsyncPlain: 1}
 	shape := map[string]int{AsyncPlain + "." + gwauth.AsyncSnapshot: 1}
-	py := newFakePython(t)
-	for _, v := range []struct {
-		name   string
-		c      authorizeCase
-		body   []byte
-		class  string
-		decide map[string]int
-		want   map[string]map[string]int
-	}{
-		{"left out, Python's admission-off 200", left, []byte(raw), ClassAgreeFull, map[string]int{PassAsyncOff: 1},
-			asyncCountsOf(plain, map[string]int{AsyncPlain + ".agree": 1}, nil, shape, nil)},
-		{"left out, Python tickets it", left, ticketed(t, raw), ClassDifferAny, map[string]int{PassAsyncOff: 1},
-			asyncCountsOf(plain, nil, nil, shape, plain)},
-		{"named", named, ticketed(t, raw), ClassPythonAnsweredGoPassed + "." + PassAsyncAdmission, map[string]int{},
-			asyncCountsOf(plain, nil, nil, nil, plain)},
-	} {
-		h := newFullEdge(t, f, v.c, py, nil)
-		h.answer(answerWith(200, v.body))
-		h.send(t, v.c)
-		got := h.edge.DecideShadowCounts()
-		if !maps.Equal(got.Classes, map[string]int{v.class: 1}) || !asyncCountsEqual(got.Async, v.want) ||
-			!maps.Equal(got.Decide, v.decide) {
-			t.Errorf("%s: classes %v (fields %v), decide %v, async %v\nwant %v", v.name, got.Classes, got.Fields,
-				got.Decide, got.Async, v.want)
+	bubble.Test(t, func(t *testing.T) {
+		py := newFakePython(t)
+		for _, v := range []struct {
+			name   string
+			c      authorizeCase
+			body   []byte
+			class  string
+			decide map[string]int
+			want   map[string]map[string]int
+		}{
+			{"left out, Python's admission-off 200", left, []byte(raw), ClassAgreeFull, map[string]int{PassAsyncOff: 1},
+				asyncCountsOf(plain, map[string]int{AsyncPlain + ".agree": 1}, nil, shape, nil)},
+			{"left out, Python tickets it", left, ticketed(t, raw), ClassDifferAny, map[string]int{PassAsyncOff: 1},
+				asyncCountsOf(plain, nil, nil, shape, plain)},
+			{"named", named, ticketed(t, raw), ClassPythonAnsweredGoPassed + "." + PassAsyncAdmission, map[string]int{},
+				asyncCountsOf(plain, nil, nil, nil, plain)},
+		} {
+			h := newFullEdge(t, f, v.c, py, nil)
+			h.answer(answerWith(200, v.body))
+			h.send(t, v.c)
+			got := h.edge.DecideShadowCounts()
+			if !maps.Equal(got.Classes, map[string]int{v.class: 1}) || !asyncCountsEqual(got.Async, v.want) ||
+				!maps.Equal(got.Decide, v.decide) {
+				t.Errorf("%s: classes %v (fields %v), decide %v, async %v\nwant %v", v.name, got.Classes, got.Fields,
+					got.Decide, got.Async, v.want)
+			}
 		}
-	}
+	})
 }
 
 // TestTheShadowCountsTheAsyncPopulations (§4.4): async_seen counts every
@@ -715,39 +724,41 @@ func TestTheShadowComparesAWorkspaceAdmissionLeavesOut(t *testing.T) {
 // candidates.
 func TestTheShadowCountsTheAsyncPopulations(t *testing.T) {
 	f := asyncAuthorizeGoldens(t)
-	py := newFakePython(t)
-	noBoot := asyncCaseNamed(t, "pass:async.off:async.B")
-	noBoot.Request.Headers = slices.DeleteFunc(slices.Clone(noBoot.Request.Headers),
-		func(h [2]string) bool { return strings.EqualFold(h[0], BootHeader) })
-	warm := asyncCaseNamed(t, "answer:cache_affinity:async.warm_A.cold_B:openai/gpt-5-mini")
-	service := asyncCaseNamed(t, "pass:body.service_tier:async.B:default")
-	sync := asyncCaseNamed(t, "pass:header.settlement_async:async.none:sync")
-	for _, v := range []struct {
-		name  string
-		c     authorizeCase
-		body  []byte
-		class string
-		want  map[string]map[string]int
-	}{
-		{"no boot", noBoot, []byte(noBoot.Expect.Python.Response), ClassPythonAnsweredGoPassed + "." + PassBootSignature,
-			asyncCountsOf(map[string]int{AsyncUnparsed: 1}, nil, nil, nil, nil)},
-		{"service tier", service, []byte(service.Expect.Python.Response),
-			ClassPythonAnsweredGoPassed + "." + gwauth.ReasonServiceTier,
-			asyncCountsOf(map[string]int{AsyncPlain: 1}, nil, nil, nil, nil)},
-		{"sync", sync, []byte(sync.Expect.Python.Response),
-			ClassPythonAnsweredGoPassed + "." + gwauth.ReasonSettlementAsync, asyncCountsOf(nil, nil, nil, nil, nil)},
-		{"affinity warm", withEdgeDecide(t, f, warm, false), []byte(warm.Expect.Affinity.Response), ClassDifferAny,
-			asyncCountsOf(map[string]int{AsyncAffinity: 1}, map[string]int{AsyncAffinity + ".agree": 1}, nil,
-				map[string]int{AsyncAffinity + "." + gwauth.AsyncSnapshot: 1}, nil)},
-	} {
-		h := newFullEdge(t, f, v.c, py, nil)
-		h.answer(answerWith(200, v.body))
-		h.send(t, v.c)
-		got := h.edge.DecideShadowCounts()
-		if !maps.Equal(got.Classes, map[string]int{v.class: 1}) || !asyncCountsEqual(got.Async, v.want) {
-			t.Errorf("%s: classes %v (fields %v), async %v\nwant %v", v.name, got.Classes, got.Fields, got.Async, v.want)
+	bubble.Test(t, func(t *testing.T) {
+		py := newFakePython(t)
+		noBoot := asyncCaseNamed(t, "pass:async.off:async.B")
+		noBoot.Request.Headers = slices.DeleteFunc(slices.Clone(noBoot.Request.Headers),
+			func(h [2]string) bool { return strings.EqualFold(h[0], BootHeader) })
+		warm := asyncCaseNamed(t, "answer:cache_affinity:async.warm_A.cold_B:openai/gpt-5-mini")
+		service := asyncCaseNamed(t, "pass:body.service_tier:async.B:default")
+		sync := asyncCaseNamed(t, "pass:header.settlement_async:async.none:sync")
+		for _, v := range []struct {
+			name  string
+			c     authorizeCase
+			body  []byte
+			class string
+			want  map[string]map[string]int
+		}{
+			{"no boot", noBoot, []byte(noBoot.Expect.Python.Response), ClassPythonAnsweredGoPassed + "." + PassBootSignature,
+				asyncCountsOf(map[string]int{AsyncUnparsed: 1}, nil, nil, nil, nil)},
+			{"service tier", service, []byte(service.Expect.Python.Response),
+				ClassPythonAnsweredGoPassed + "." + gwauth.ReasonServiceTier,
+				asyncCountsOf(map[string]int{AsyncPlain: 1}, nil, nil, nil, nil)},
+			{"sync", sync, []byte(sync.Expect.Python.Response),
+				ClassPythonAnsweredGoPassed + "." + gwauth.ReasonSettlementAsync, asyncCountsOf(nil, nil, nil, nil, nil)},
+			{"affinity warm", withEdgeDecide(t, f, warm, false), []byte(warm.Expect.Affinity.Response), ClassDifferAny,
+				asyncCountsOf(map[string]int{AsyncAffinity: 1}, map[string]int{AsyncAffinity + ".agree": 1}, nil,
+					map[string]int{AsyncAffinity + "." + gwauth.AsyncSnapshot: 1}, nil)},
+		} {
+			h := newFullEdge(t, f, v.c, py, nil)
+			h.answer(answerWith(200, v.body))
+			h.send(t, v.c)
+			got := h.edge.DecideShadowCounts()
+			if !maps.Equal(got.Classes, map[string]int{v.class: 1}) || !asyncCountsEqual(got.Async, v.want) {
+				t.Errorf("%s: classes %v (fields %v), async %v\nwant %v", v.name, got.Classes, got.Fields, got.Async, v.want)
+			}
 		}
-	}
+	})
 }
 
 // unticketed is a ticketed 200's data as Python answers the same request
@@ -790,40 +801,42 @@ func ticketed(t *testing.T, raw string) []byte {
 // no ticket.
 func TestATicketIsCountedWhateverGoDid(t *testing.T) {
 	f, p1 := asyncAuthorizeGoldens(t), authorizeGoldens(t)
-	py := newFakePython(t)
-	shapeB := asyncCaseNamed(t, "answer:async.B:invocation_nonce").Expect.Response
-	service := asyncCaseNamed(t, "pass:body.service_tier:async.B:default")
-	lax := authorizeCaseNamed(t, "pass:body.lax_type")
-	lax.Request.Headers = append(slices.Clone(lax.Request.Headers), [2]string{"X-TR-Settlement-Mode", "async-v1"})
-	for _, v := range []struct {
-		name  string
-		f     authorizeFile
-		c     authorizeCase
-		body  string // Python's shape B 200 to the request
-		class string
-		pop   string
-	}{
-		{"admission on", f, asyncCaseNamed(t, "pass:policy.async_admission:async.C"), shapeB, PassAsyncAdmission,
-			AsyncPlain},
-		{"service tier", f, service, service.Expect.Python.Response, gwauth.ReasonServiceTier, AsyncPlain},
-		{"lax type", p1, lax, shapeB, gwauth.ReasonLaxType, AsyncUnparsed},
-	} {
-		for _, ticket := range []bool{false, true} {
-			body, admitted := []byte(v.body), map[string]int(nil)
-			if ticket {
-				body, admitted = ticketed(t, v.body), map[string]int{v.pop: 1}
-			}
-			h := newFullEdge(t, v.f, v.c, py, nil)
-			h.answer(answerWith(200, body))
-			h.send(t, v.c)
-			got := h.edge.DecideShadowCounts()
-			want := asyncCountsOf(map[string]int{v.pop: 1}, nil, nil, nil, admitted)
-			if !maps.Equal(got.Classes, map[string]int{ClassPythonAnsweredGoPassed + "." + v.class: 1}) ||
-				!asyncCountsEqual(got.Async, want) {
-				t.Errorf("%s, ticket %v: classes %v, async %v\nwant %v", v.name, ticket, got.Classes, got.Async, want)
+	bubble.Test(t, func(t *testing.T) {
+		py := newFakePython(t)
+		shapeB := asyncCaseNamed(t, "answer:async.B:invocation_nonce").Expect.Response
+		service := asyncCaseNamed(t, "pass:body.service_tier:async.B:default")
+		lax := authorizeCaseNamed(t, "pass:body.lax_type")
+		lax.Request.Headers = append(slices.Clone(lax.Request.Headers), [2]string{"X-TR-Settlement-Mode", "async-v1"})
+		for _, v := range []struct {
+			name  string
+			f     authorizeFile
+			c     authorizeCase
+			body  string // Python's shape B 200 to the request
+			class string
+			pop   string
+		}{
+			{"admission on", f, asyncCaseNamed(t, "pass:policy.async_admission:async.C"), shapeB, PassAsyncAdmission,
+				AsyncPlain},
+			{"service tier", f, service, service.Expect.Python.Response, gwauth.ReasonServiceTier, AsyncPlain},
+			{"lax type", p1, lax, shapeB, gwauth.ReasonLaxType, AsyncUnparsed},
+		} {
+			for _, ticket := range []bool{false, true} {
+				body, admitted := []byte(v.body), map[string]int(nil)
+				if ticket {
+					body, admitted = ticketed(t, v.body), map[string]int{v.pop: 1}
+				}
+				h := newFullEdge(t, v.f, v.c, py, nil)
+				h.answer(answerWith(200, body))
+				h.send(t, v.c)
+				got := h.edge.DecideShadowCounts()
+				want := asyncCountsOf(map[string]int{v.pop: 1}, nil, nil, nil, admitted)
+				if !maps.Equal(got.Classes, map[string]int{ClassPythonAnsweredGoPassed + "." + v.class: 1}) ||
+					!asyncCountsEqual(got.Async, want) {
+					t.Errorf("%s, ticket %v: classes %v, async %v\nwant %v", v.name, ticket, got.Classes, got.Async, want)
+				}
 			}
 		}
-	}
+	})
 }
 
 // withEdgeStreams is the case with its policy's fastpath_edge_streams
@@ -927,36 +940,38 @@ func TestTheShadowComparesAnAsyncStream(t *testing.T) {
 	id, _ := s.AuthorizationRow["authorization_id"].(string)
 	plain := map[string]int{AsyncPlain: 1}
 	shape := map[string]int{AsyncPlain + "." + gwauth.AsyncSnapshot: 1}
-	py := newFakePython(t)
-	for _, v := range []struct {
-		name   string
-		body   []byte
-		class  string
-		fields map[string]int
-		async  map[string]map[string]int
-	}{
-		{"Python's", []byte(s.Response), ClassAgreeFull, map[string]int{},
-			asyncCountsOf(plain, map[string]int{AsyncPlain + ".agree": 1}, nil, shape, nil)},
-		{"another snapshot", mutated(t, s.Response, func(d pyjson.Object) pyjson.Object {
-			return setMember(d, "billing_snapshot",
-				setMember(memberOf(d, "billing_snapshot").(pyjson.Object), "minimum_charge", "none"))
-		}), ClassDifferAny, map[string]int{FieldBillingSnapshot: 1},
-			asyncCountsOf(plain, map[string]int{AsyncPlain + ".differ": 1},
-				map[string]int{AsyncPlain + "." + FieldBillingSnapshot: 1}, shape, nil)},
-	} {
-		h := newFullEdge(t, f, c, py, nil)
-		h.rows.by[id] = storedRows(t, shadowCase)
-		h.answer(answerWith(200, v.body))
-		h.send(t, c)
-		got := h.edge.DecideShadowCounts()
-		if !maps.Equal(got.Classes, map[string]int{v.class: 1}) || !maps.Equal(got.Fields, v.fields) ||
-			!maps.Equal(got.Decide, map[string]int{gwauth.ReasonStream: 1}) || !asyncCountsEqual(got.Async, v.async) {
-			t.Errorf("%s: classes %v, fields %v, decide %v, async %v\nwant async %v", v.name, got.Classes, got.Fields,
-				got.Decide, got.Async, v.async)
-			continue
+	bubble.Test(t, func(t *testing.T) {
+		py := newFakePython(t)
+		for _, v := range []struct {
+			name   string
+			body   []byte
+			class  string
+			fields map[string]int
+			async  map[string]map[string]int
+		}{
+			{"Python's", []byte(s.Response), ClassAgreeFull, map[string]int{},
+				asyncCountsOf(plain, map[string]int{AsyncPlain + ".agree": 1}, nil, shape, nil)},
+			{"another snapshot", mutated(t, s.Response, func(d pyjson.Object) pyjson.Object {
+				return setMember(d, "billing_snapshot",
+					setMember(memberOf(d, "billing_snapshot").(pyjson.Object), "minimum_charge", "none"))
+			}), ClassDifferAny, map[string]int{FieldBillingSnapshot: 1},
+				asyncCountsOf(plain, map[string]int{AsyncPlain + ".differ": 1},
+					map[string]int{AsyncPlain + "." + FieldBillingSnapshot: 1}, shape, nil)},
+		} {
+			h := newFullEdge(t, f, c, py, nil)
+			h.rows.by[id] = storedRows(t, shadowCase)
+			h.answer(answerWith(200, v.body))
+			h.send(t, c)
+			got := h.edge.DecideShadowCounts()
+			if !maps.Equal(got.Classes, map[string]int{v.class: 1}) || !maps.Equal(got.Fields, v.fields) ||
+				!maps.Equal(got.Decide, map[string]int{gwauth.ReasonStream: 1}) || !asyncCountsEqual(got.Async, v.async) {
+				t.Errorf("%s: classes %v, fields %v, decide %v, async %v\nwant async %v", v.name, got.Classes, got.Fields,
+					got.Decide, got.Async, v.async)
+				continue
+			}
+			if v.class == ClassAgreeFull && got.Rows["agree"] != 1 {
+				t.Errorf("%s: rows %v", v.name, got.Rows)
+			}
 		}
-		if v.class == ClassAgreeFull && got.Rows["agree"] != 1 {
-			t.Errorf("%s: rows %v", v.name, got.Rows)
-		}
-	}
+	})
 }

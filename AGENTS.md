@@ -18,6 +18,9 @@ Before adding a link or button to a NY Token Exchange page, or pulling NYTE
 numbers from Axiom, read [`docs/analytics/nyte-site.md`](docs/analytics/nyte-site.md).
 Every link and button needs a `data-cta` name, and counts go by event ID, never by rows.
 
+For copy, privacy labels, chips and phone tables on public pages, follow
+[`docs/brand/copy-and-table-conventions.md`](docs/brand/copy-and-table-conventions.md).
+
 ## Read first
 
 **[`docs/storage-portability/HANDOFF.md`](docs/storage-portability/HANDOFF.md)** — current

@@ -881,6 +881,9 @@ def provider_route_preferences(body: dict[str, Any]) -> RoutePreferences:
     order = tuple(_provider_filter_list("order", raw.get("order")))
     only = frozenset(_provider_filter_list("only", raw.get("only")))
     ignore = frozenset(_provider_filter_list("ignore", raw.get("ignore")))
+    # A provider exclusion survives a preview rename. Never expand an allowlist.
+    if "onton" in ignore:
+        ignore = ignore | {"stealth"}
     top_level_allow_fallbacks = body.get("allow_fallbacks")
     nested_allow_fallbacks = raw.get("allow_fallbacks")
     if top_level_allow_fallbacks is not None and not isinstance(

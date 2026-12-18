@@ -23,6 +23,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
 )
 
@@ -221,6 +222,7 @@ func newSnapshotEdge(t *testing.T, shadowOn bool, configure func(*Config)) *snap
 	}
 	h.edge = e
 	h.server = httptest.NewServer(e)
+	t.Cleanup(e.FlushPasses) // After the server's handlers.
 	t.Cleanup(h.server.Close)
 	return h
 }
@@ -608,7 +610,7 @@ func TestTheSnapshotIsDroppedAtItsNotAfter(t *testing.T) {
 // TestThePollNeverHoldsUpTheProxy: with the snapshot route hung, the edge's
 // Run polling it, authorizes pass through at once with Python's answer.
 func TestThePollNeverHoldsUpTheProxy(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
 		h := newPipeSnapshotEdge(t, true, nil)
 		h.serveGolden(t, h.clock.now().Unix()+60)
 		h.poll(t)

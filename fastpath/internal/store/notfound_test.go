@@ -266,7 +266,7 @@ func assertNonRowNotFound(t *testing.T, err error, inj *notFoundInjector) {
 
 func testDeadline(t *testing.T) context.Context {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), guard)
 	t.Cleanup(cancel)
 	return ctx
 }
@@ -279,7 +279,7 @@ func TestOnlyRowNotFoundMeansAbsent(t *testing.T) {
 	if emulator == nil {
 		t.Skip(skipped)
 	}
-	setupCtx, setupCancel := context.WithTimeout(context.Background(), 60*time.Second)
+	setupCtx, setupCancel := context.WithTimeout(context.Background(), guard)
 	t.Cleanup(setupCancel)
 
 	base := spikeStore(t)

@@ -38,6 +38,7 @@ from trusted_router.provider_contracts import (
     SYSTEM_ONE_ROUTES,
     TINFOIL_FLASH_1214_NATIVE,
     TINFOIL_INKLING_SMALL,
+    USAGE_TRAILER_ROUTES,
     credential_available_from_gateway_region,
     maple_managed_endpoint,
     provider_model_available_from_gateway_region,
@@ -203,7 +204,7 @@ def apply_gateway_admission_holds(
         runtime_unavailable = (
             (endpoint.provider in {"maple", "confidential-ai", "friendli", "phala"} or bedrock_runtime or google_decision
              or tinfoil_scoped or xai_image
-             or mistral_typed or gcp_native or alibaba_image or deepinfra_audio
+             or mistral_typed or gcp_native or alibaba_image or deepinfra_audio or route in USAGE_TRAILER_ROUTES
              or endpoint.model_id in SYSTEM_ONE_ROUTES
              or endpoint.model_id == HY_IMAGE or endpoint.model_id in GOOGLE_SQUARE_IMAGES
              or endpoint.model_id in ATLAS_IMAGES

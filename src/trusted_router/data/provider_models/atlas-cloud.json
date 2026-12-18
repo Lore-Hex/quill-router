@@ -1060,7 +1060,10 @@
       "input_token_price_per_m": 260000,
       "output_token_price_per_m": 380000,
       "cached_input_token_price_per_m": 130000,
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-17",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "DeepSeek V3.2 Exp",
@@ -1150,7 +1153,10 @@
       "input_token_price_per_m": 140000,
       "output_token_price_per_m": 280000,
       "cached_input_token_price_per_m": 28000,
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-17",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "DeepSeek V4 Pro",
@@ -5745,11 +5751,9 @@
       "output_token_price_per_m": 20000000,
       "cached_input_token_price_per_m": 200000,
       "pricing_source": "https://api.atlascloud.ai/v1/models",
-      "unserved_prior_routable": true,
-      "routable": false,
-      "routable_reason": "provider-route-unserved",
-      "unserved_held_at": "2026-12-16T20:12:01Z",
-      "unserved_hold_count": 1
+      "routable": true,
+      "unserved_hold_count": 1,
+      "unserved_lifted_at": "2026-12-17T21:04:11Z"
     },
     {
       "display_name": "GPT 5.6 Sol Z",
@@ -7203,8 +7207,49 @@
       "input_token_price_per_m": 1400000,
       "output_token_price_per_m": 4400000,
       "cached_input_token_price_per_m": 260000
+    },
+    {
+      "display_name": "GPT 6.3 Astra OAI",
+      "title": "openai/gpt-6.3-astra-oai",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-6.3-astra-oai",
+      "upstream_id": "openai/gpt-6.3-astra-oai",
+      "context_length": 1050000,
+      "max_output_tokens": 131072,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 8000000,
+      "output_token_price_per_m": 40000000,
+      "cached_input_token_price_per_m": 400000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 271999,
+          "input_token_price_per_m": 8000000,
+          "output_token_price_per_m": 40000000,
+          "cached_input_token_price_per_m": 400000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 16000000,
+          "output_token_price_per_m": 60000000,
+          "cached_input_token_price_per_m": 800000
+        }
+      ]
     }
   ],
-  "generated_at": "2026-12-17T08:27:28Z",
-  "model_count": 216
+  "generated_at": "2026-12-17T21:46:46Z",
+  "model_count": 217
 }
