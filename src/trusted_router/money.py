@@ -167,6 +167,15 @@ def format_money_display(microdollars: int) -> str:
     return f"{sign}${cents // 100}.{cents % 100:02d}"
 
 
+# The one public phrase for the signup grant (DEFAULT_SIGNUP_CREDIT_MICRODOLLARS:
+# eligible new email/social signups, first workspace only, Credits routes
+# only). It names the credit without its amount: #435 keeps the grant amount
+# out of public pages (tests/test_public_revenue_pages.py). To state the
+# amount, use STARTER_CREDIT_AMOUNT_OFFER here and relax that test.
+STARTER_CREDIT_AMOUNT_OFFER = f"{format_money_display(DEFAULT_SIGNUP_CREDIT_MICRODOLLARS)} of free starter credit"
+STARTER_CREDIT_OFFER = "free starter credit"
+
+
 def format_money_precise(microdollars: int) -> str:
     """Render microdollars preserving sub-cent precision when present.
     The activity log uses this so a 1-microdollar generation shows as

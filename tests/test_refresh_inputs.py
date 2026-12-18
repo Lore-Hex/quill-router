@@ -274,12 +274,13 @@ from datetime import UTC, datetime
 import scripts.check_price_coverage as coverage
 import scripts.fastpath.model_alias_vectors as vectors
 import scripts.generate_provider_og as cards
-from scripts.pricing import unserved_route_holds
+from scripts.pricing import origin_review, unserved_route_holds
 
 coverage._run_audit(30, datetime.now(UTC), check_model_discovery=False)
 assert vectors.render()
 assert cards.all_provider_og_facts()
 assert unserved_route_holds.served_routes()
+assert origin_review.catalog_ids()
 """
 # The model-change record's reader does load them (the control).
 MODEL_ROWS = """
@@ -309,6 +310,7 @@ def test_only_the_model_change_record_loads_the_checked_inputs() -> None:
     assert entries_reaching("src/trusted_router/catalog.py") == {
         "scripts/check_price_coverage.py", "scripts/fastpath/model_alias_vectors.py",
         "scripts/generate_provider_og.py", "scripts/pricing/unserved_route_holds.py",
+        "scripts/pricing/origin_review.py",
         "scripts/update_model_changes.py", "scripts/pricing/refresh_inputs.py",
     }
     # The carry verifier runs the same model-change check as CI.

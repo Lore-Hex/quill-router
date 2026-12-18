@@ -1832,6 +1832,7 @@ func TestTheSwitchTurnsANodeOffAndOn(t *testing.T) {
 	// Each read of the switch has an interval to finish; the emulator's can
 	// take a few hundred milliseconds.
 	cfg.Switch = 500 * time.Millisecond
+	cfg.SwitchAttempt = 0 // one read under the shorter budget, as before the attempt bound
 	start(t, cfg, Clients{Spanner: shared, PubSub: pubSub(t)})
 	s, err := store.New(shared, cfg.Store)
 	if err != nil {

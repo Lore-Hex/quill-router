@@ -33,6 +33,8 @@ import (
 	"cloud.google.com/go/pubsub/v2"
 	"cloud.google.com/go/spanner"
 	"google.golang.org/api/option"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/keepalive"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/edge"
@@ -84,9 +86,18 @@ type Config struct {
 
 	// Store's times are the ones every part agrees on.
 	Store store.Config
+	// SpannerKeepaliveTimeout is how long a Spanner gRPC connection waits for
+	// a keepalive ping reply (and Linux TCP_USER_TIMEOUT on the socket) before
+	// closing, paired with SpannerKeepaliveTime (120s); 0 leaves
+	// spanner.NewClient at its own defaults.
+	SpannerKeepaliveTimeout time.Duration
 	// Switch is how often a node reads the fast path's switch, which
 	// workspaces it may admit for (switch.go).
 	Switch time.Duration
+	// SwitchAttempt bounds the first try of each switch read inside its
+	// budget, with one retry under the rest of the budget on a timeout; 0
+	// tries once.
+	SwitchAttempt time.Duration
 	// Ring is how often a node writes its row and a front door reads the
 	// members.
 	Ring time.Duration
@@ -171,8 +182,21 @@ func Defaults() Config {
 			// deployment sets theirs (docs/design/fast-admission-widening.md,
 			// (b)).
 			AllowanceTier2: 0, AllowanceTier1: 0, RequiredTier: 1},
-		Ring:   time.Second,
-		Switch: time.Second,
+		// Five seconds sets Linux TCP_USER_TIMEOUT on each Spanner connection
+		// (down from gRPC's 20 s default) and bounds keepalive ping ACK waits,
+		// while keeping Spanner's own 120 s ping interval.
+		SpannerKeepaliveTimeout: 5 * time.Second,
+		Ring:                    time.Second,
+		Switch:                  time.Second,
+		// Half of Switch (1 s): well above healthy Spanner read latency (about
+		// 30 ms, p99 under 140 ms), leaving 500 ms for one retry on another
+		// channel if the first try stalls.
+		SwitchAttempt: 500 * time.Millisecond,
+		// BootWait is 2 s; 500 ms for the first boot read try leaves 1.5 s for
+		// a retry, and a retry that answers in about 30 ms finishes around
+		// 530 ms, under SlowAtEdge (1 s) and with about 970 ms of DecideBudget
+		// (1.5 s) left.
+		Edge: EdgeConfig{BootWait: edge.DefaultBootWait, BootAttempt: 500 * time.Millisecond},
 		Owner: owner.Config{AnswerWait: 5 * time.Second, HeartbeatEvery: 30 * time.Second, RenewEvery: 5 * time.Second,
 			KeyStatus: 1, TopUps: owner.TopUps{LowWater: 1000, Cooldown: time.Second, Horizon: time.Minute, Min: 10_000,
 				Max: 10_000_000, IdleAfter: 10 * time.Minute, MaxLife: time.Hour},
@@ -262,11 +286,12 @@ type Clients struct {
 // sends, as Python holds it, and how long a boot read may take before the
 // verdict is unread (edge.Config).
 type EdgeConfig struct {
-	Address  string
-	Listener net.Listener
-	Upstream string
-	Token    string
-	BootWait time.Duration
+	Address     string
+	Listener    net.Listener
+	Upstream    string
+	Token       string
+	BootWait    time.Duration
+	BootAttempt time.Duration
 	// The routing snapshot the edge polls (edge.SnapshotConfig, E2): its URL
 	// on the upstream, empty for none; the manifest keys' Ed25519 public keys
 	// in unpadded base64url and their kids, each a comma-separated list in
@@ -340,6 +365,38 @@ func (c Config) valid() error {
 		return errors.New("service: an auditor member needs its subscriptions to the settle log and the record topic")
 	case c.MaxOutstanding < 1 || c.Ring <= 0 || c.Switch <= 0 || c.Stopping <= 0 || c.HandOff < 0:
 		return errors.New("service: a positive subscription bound, ring interval and stopping time, and a hand-off time")
+	}
+	return CheckSpanner(c)
+}
+
+// SpannerKeepaliveTime is the keepalive ping interval on the Spanner client's
+// gRPC connections, matching cloud.google.com/go/spanner's own default (120 s)
+// so pings stay within what Google's front end accepts without
+// ENHANCE_YOUR_CALM (too_many_pings).
+const SpannerKeepaliveTime = 120 * time.Second
+
+// CheckSpanner says what is wrong with the Spanner stall-hardening settings,
+// nil when nothing is: the client keepalive timeout is 0 (off) or under
+// SpannerKeepaliveTime; the switch read attempt is 0 (off) or under Switch;
+// and the edge's boot read attempt is 0 (off) or under BootWait
+// (DefaultBootWait when 0).
+func CheckSpanner(c Config) error {
+	bootWait := c.Edge.BootWait
+	if bootWait == 0 {
+		bootWait = edge.DefaultBootWait
+	}
+	switch {
+	case c.SpannerKeepaliveTimeout < 0 || c.SpannerKeepaliveTimeout >= SpannerKeepaliveTime:
+		return fmt.Errorf("service: the Spanner keepalive timeout is 0 or under %v, not %v",
+			SpannerKeepaliveTime, c.SpannerKeepaliveTimeout)
+	case c.SwitchAttempt < 0 || (c.SwitchAttempt > 0 && c.SwitchAttempt >= c.Switch):
+		return fmt.Errorf("service: the switch read attempt is 0 or under %v, not %v",
+			c.Switch, c.SwitchAttempt)
+	case c.Edge.BootWait < 0:
+		return fmt.Errorf("service: the edge's boot wait must not be negative, not %v", c.Edge.BootWait)
+	case c.Edge.BootAttempt < 0 || c.Edge.BootAttempt >= bootWait:
+		return fmt.Errorf("service: the edge's boot read attempt is 0 or under %v, not %v",
+			bootWait, c.Edge.BootAttempt)
 	}
 	return nil
 }
@@ -441,6 +498,29 @@ func (c Config) settle() settlelog.Settings {
 	s := c.publish()
 	s.Hedge = c.SettleHedge
 	return s
+}
+
+// spannerKeepaliveOption wraps grpc.WithKeepaliveParams so tests can check the
+// exact keepalive.ClientParameters passed by SpannerOptions.
+var spannerKeepaliveOption = grpc.WithKeepaliveParams
+
+// newEdge is edge.New; a test reads the edge's config through it.
+var newEdge = edge.New
+
+// SpannerOptions are the Spanner client's options for keepaliveTimeout: nil
+// when keepaliveTimeout is 0 (leaving spanner.NewClient at its own defaults),
+// else gRPC keepalive with SpannerKeepaliveTime (120 s) and that ACK timeout,
+// which gRPC also applies as Linux TCP_USER_TIMEOUT on each connection.
+func SpannerOptions(keepaliveTimeout time.Duration) []option.ClientOption {
+	if keepaliveTimeout <= 0 {
+		return nil
+	}
+	return []option.ClientOption{
+		option.WithGRPCDialOption(spannerKeepaliveOption(keepalive.ClientParameters{
+			Time:    SpannerKeepaliveTime,
+			Timeout: keepaliveTimeout,
+		})),
+	}
 }
 
 // PubSubOptions are the Pub/Sub client's options for a region: its
@@ -610,7 +690,8 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 	// (docs/runbooks/fastpath-alerts.md).
 	edgeAlert := func(kind, subject, what string) { writeAlertOf(alertOutput, subject, what, kind) }
 	decideShadow, decide := edgeDecide(cfg.Edge, cache, s, edgeAlert)
-	e, err := edge.New(edge.Config{Token: cfg.Edge.Token, Upstream: upstream, Boots: storeBoots{s}, BootWait: cfg.Edge.BootWait,
+	e, err := newEdge(edge.Config{Token: cfg.Edge.Token, Upstream: upstream, Boots: storeBoots{s},
+		BootWait: cfg.Edge.BootWait, BootAttempt: cfg.Edge.BootAttempt,
 		Clock: cfg.edgeClock, Transport: transport, Serving: p.serving, Snapshot: snapshot, Policy: policy,
 		Admitter:     &p.admitter,
 		DecideShadow: decideShadow, Decide: decide})
@@ -1046,7 +1127,7 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 	// The switch is read once before serving, and then every interval: a
 	// node that cannot read it admits for no workspace. The owner asks it
 	// as it makes each hold, and the front door before it routes.
-	sw := &workspaceSwitch{read: s.EnabledWorkspaces, every: cfg.Switch, clock: time.Now}
+	sw := &workspaceSwitch{read: s.EnabledWorkspaces, every: cfg.Switch, attempt: cfg.SwitchAttempt, clock: time.Now}
 	if err := p.readSwitch(cfg, sw); err != nil {
 		log.Print(err)
 	}

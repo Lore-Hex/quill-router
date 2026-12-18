@@ -30,8 +30,8 @@ from trusted_router.catalog import MODEL_ENDPOINTS
 from trusted_router.config import Settings
 from trusted_router.routes.internal import gateway
 from trusted_router.schemas import GatewayAuthorizeRequest
+from trusted_router.services import settle_outbox_drain
 from trusted_router.services.settle_outbox_apply import ApplyOutcome, apply_frozen_settle
-from trusted_router.services.settle_outbox_drain import drain_settle_outbox
 from trusted_router.stage_d import (
     billing_pricing_snapshot,
     canonical_pricing_snapshot,
@@ -111,7 +111,7 @@ def test_snapshot_charge_survives_refresh_on_every_typed_path(
                 assert apply_frozen_settle(row) == ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
             else:
                 db.settle_outbox[(aid, "settle")]["next_attempt_at"] = "2000-01-01T00:00:00Z"
-                drained = drain_settle_outbox(1)
+                drained = settle_outbox_drain.drain_settle_outbox(1)
                 assert drained["outcomes"] == {"settled_now": 1}
     assert db.reservations[rid]["actual_micro"] == 49
     assert _money(db, "ws-one-commit", key.hash) == (49, 0, 49, 0)

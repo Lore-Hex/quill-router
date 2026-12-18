@@ -236,16 +236,18 @@ deadline that passed.
 
 ```text
 settle wire=<async-v1|older> age=<live|expired|unknown> seq=<0|1|2-9|10+>
-settle_after_close wire=<async-v1|older> age=<live|expired|unknown> seq=<0|1|2-9|10+>
+settle_already_decided wire=<async-v1|older> age=<live|expired|unknown> seq=<0|1|2-9|10+>
 authorize async=<ticket|ticket_ineligible|not_admitted|false_only|replay|no_header>
 ```
 
 `settle` is counted once for each leased settle the lease let win, where
 its records are written: by the request, or by the drain.
-`settle_after_close` is a settle whose lease had closed before it asked:
-the lease's books already held the outcome (the auditor's reap at the
-hold's end of life, or this settle's earlier try), so this terminal did not
-win it, and it is no part of the share the edge could answer.
+`settle_already_decided` is a settle whose answer was the authorization's
+disposition, with a booking, and not a win of its own. Most often an earlier
+try of the same settle won. It is no part of the share the edge could
+answer. The lease may be closed or still draining. A zero reap
+met by a settle is recorded as a refund (not a successful settle) and is not
+counted here, nor is a snapshot reap.
 
 `age` is an estimate of whether a ticket would still have verified when the
 settle arrived. `leased_wire.py` compares the hold's elapsed time from the
