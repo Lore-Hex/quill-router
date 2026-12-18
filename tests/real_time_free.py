@@ -738,8 +738,8 @@ class PatientEvent(threading.Event):
     """An event whose timed wait is for what always comes: it lasts until the
     event is set, so how long a busy machine takes to run the thread that sets
     it decides nothing. What that thread itself spent in timed waits since the
-    event was made does: where it is more than the wait, the wait has run out,
-    and the test is told (take_late_answers). On a thread a recorder watches it
+    event was made does: where it is all of the wait or more, the wait has run
+    out, and the test is told (take_late_answers). On a thread a recorder watches it
     is as any other: the wait is recorded and spends the fake clock."""
 
     def __init__(self) -> None:
@@ -756,7 +756,7 @@ class PatientEvent(threading.Event):
             return super().wait(timeout)
         if not super().wait(GUARD):
             return False
-        if self._spent > timeout:
+        if self._spent >= timeout:
             _LATE_ANSWERS.append(f"{self._spent:g} s of a wait for {timeout:g} s")
             return False
         return True
@@ -773,11 +773,11 @@ class PatientThreading:
 
 class StillTime:
     """The time module, for a module under test, with a monotonic clock that
-    stands still."""
+    stands still. Not at 0, where a time of it is also how long to wait for it."""
 
     @staticmethod
     def monotonic() -> float:
-        return 0.0
+        return 100.53125
 
     def __getattr__(self, name: str) -> Any:
         return getattr(time, name)

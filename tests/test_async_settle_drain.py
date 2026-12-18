@@ -983,14 +983,14 @@ def test_newer_health_observation_wins(fake_store, monkeypatch):
     def query(self, sql, **kwargs):
         if 'FORCE_INDEX=tr_settle_outbox_unresolved' in sql and clock[0] == 1000.:
             entered.set()
-            assert release.wait(10)
+            assert release.wait(GUARD)
         return original(self, sql, **kwargs)
     monkeypatch.setattr(time, 'time', lambda: clock[0])
     monkeypatch.setattr(_FakeSnapshot, 'execute_sql', query)
     with ThreadPoolExecutor(max_workers=1) as pool:
         old = pool.submit(publish_health, db)
         try:
-            assert entered.wait(10)
+            assert entered.wait(GUARD)
             clock[0] = 1002.
             newer = publish_health(db)
         finally:

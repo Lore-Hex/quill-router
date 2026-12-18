@@ -589,7 +589,7 @@ def cold_shard_counts_wait_for_their_read():
 @pytest.fixture(autouse=True)
 def no_worker_waits_longer_than_its_caller():
     """What the two fixtures above would hide: a worker whose own timed waits
-    are longer than its caller waits for it."""
+    are as long as its caller waits for it, or longer."""
     from tests.real_time_free import take_late_answers
 
     take_late_answers()

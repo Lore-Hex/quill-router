@@ -46,7 +46,10 @@ def _answer_after(*waits) -> PatientEvent:
 def test_only_a_workers_own_timed_waits_make_its_answer_late(wait, timed_out: bool) -> None:
     assert _answer_after(wait, wait).wait(1.5 * SHORT) is not timed_out
     assert len(take_late_answers()) == timed_out
-    # The same waits are within a longer budget.
+    # One of them is the whole of a shorter budget, with nothing left to answer in.
+    assert _answer_after(wait).wait(SHORT) is not timed_out
+    assert len(take_late_answers()) == timed_out
+    # The same two are within a longer one.
     assert _answer_after(wait, wait).wait(3 * SHORT)
     assert take_late_answers() == []
 
@@ -140,6 +143,8 @@ def test_a_worker_of_a_pool_counts_as_well() -> None:
 def test_the_fixtures_are_on_for_every_test() -> None:
     for module in (fastpath_frontdoor, usage):
         assert isinstance(module.threading, PatientThreading)
-    assert usage.time.monotonic() == 0 and usage.time.sleep is time.sleep
+    assert usage.time.monotonic() == StillTime.monotonic() > 0 and usage.time.sleep is time.sleep
+    # The wait is no longer than was asked for, so a worker that spends that long is late.
+    assert 0 < (usage.time.monotonic() + usage.WAIT_SECONDS) - usage.time.monotonic() <= usage.WAIT_SECONDS
     for of in (fastpath_frontdoor.FrontDoorClient, usage.LeasedKeyUsageShardCache):
         assert of.__init__.__kwdefaults__["clock"] is StillTime.monotonic
