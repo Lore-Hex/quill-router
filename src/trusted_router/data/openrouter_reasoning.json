@@ -1035,6 +1035,18 @@
       ],
       "default_effort": "medium"
     },
+    "google/gemini-helium": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "xhigh",
+        "high",
+        "medium",
+        "low",
+        "minimal"
+      ],
+      "default_effort": "medium"
+    },
     "google/gemini-nano-banana-2.1": {
       "mandatory": false,
       "default_enabled": true,
