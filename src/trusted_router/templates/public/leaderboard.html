@@ -2,6 +2,7 @@
 {% from "public/_optional_link.html" import optional_link %}
 {% from "public/_provider_identity.html" import provider_identity %}
 {% from "public/_speed_percentile.html" import speed_percentile, speed_method %}
+{% set percentile_label = "Speed percentile (" ~ percentile_window ~ ")" %}
 {% macro percent(value) %}{% if value is number %}{{ '%.2f'|format(value * 100) }}%{% else %}Not measured{% endif %}{% endmacro %}
 
 {% block head_extra %}<link rel="stylesheet" href="/static/leaderboard.css?v={{ static_version|default('local') }}">{% endblock %}
@@ -62,7 +63,7 @@
       customers, or route configuration, while still reporting those failures under their actual owner.
       Capacity acceptance measures requests not rejected for provider overload. Effective throughput is provider-reported
       output tokens divided by complete request time, so buffered delivery cannot inflate the result.</p>
-    <p>{{ speed_method() }}</p>
+    <p>{{ speed_method(percentile_window) }}</p>
     <p>Models need 10 availability samples and providers need 30, each with at least 3 measured first tokens, to receive a rank.
       Thin availability and throughput measurements stay visible below the ranked set as limited evidence.
       This describes measurements in the selected window, not provider activation, and does not disable routing.
@@ -82,7 +83,7 @@
       <select id="lb-sort" data-lb-sort>
         <option value="rank">Rank</option><option value="name">Name</option>
         <option value="ttft">p50 TTFT</option><option value="throughput">Throughput</option>
-        <option value="percentile">Speed percentile</option><option value="uptime">Uptime</option>
+        <option value="percentile">{{ percentile_label }}</option><option value="uptime">Uptime</option>
         <option value="samples">Samples</option>
       </select>
       <button type="button" data-lb-reverse aria-label="Reverse order"></button>
@@ -99,7 +100,7 @@
         <th data-lb-key="uptime">Uptime</th>
         <th data-lb-key="ttft">p50 TTFT</th>
         <th data-lb-key="throughput">Effective throughput</th>
-        {% if kind == 'models' %}<th data-lb-key="percentile">Speed percentile</th>{% endif %}
+        {% if kind == 'models' %}<th data-lb-key="percentile">{{ percentile_label }}</th>{% endif %}
         <th data-lb-key="samples">Samples</th><th>Details</th>
       </tr></thead>
       <tbody>
@@ -124,7 +125,7 @@
           <td data-label="p50 TTFT">{% if row.p50_ttft_ms is not none %}{{ row.p50_ttft_ms }} ms{% else %}Not measured{% endif %}</td>
           <td data-label="Effective throughput">{% if row.p50_tokens_per_second is number and row.throughput_sample_count %}{{ '%.0f'|format(row.p50_tokens_per_second) }} tok/s{% else %}Not measured{% endif %}
             <small>{{ row.throughput_sample_count }} samples{% if row.throughput_sample_count|default(0) < 3 %}, limited evidence{% endif %}</small></td>
-          {% if kind == 'models' %}<td data-label="Speed percentile">{{ speed_percentile(score) }}</td>{% endif %}
+          {% if kind == 'models' %}<td data-label="{{ percentile_label }}">{{ speed_percentile(score) }}</td>{% endif %}
           <td data-label="Availability samples">{{ row.sample_count }}<small>{{ row.ttft_sample_count }} with TTFT</small></td>
           <td class="lb-detail-cell"><details class="lb-details"><summary aria-label="Measurements for {{ row.model|default(row.provider) }}">More</summary>
             <dl>

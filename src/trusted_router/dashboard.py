@@ -5465,7 +5465,15 @@ def public_leaderboard_html(settings: Settings, snapshot: dict[str, object]) -> 
     timestamp. Model links use the same performance window as the sitemap.
     """
     snapshot = validated_model_snapshot(snapshot)
-    by_model = _performance_by_model(settings)
+    comparison, percentile_window = performance_snapshot(test_mode=settings.environment == "test")
+    hosts = _performance_hosts_by_model(comparison["models"])
+    by_model = _canonical_performance_rows(hosts)
+    # The recent sample often has only one timed probe per host. Prefer
+    # weekly peers, but never mix windows or rank a weekly view against today.
+    if snapshot.get("window") == "7d" or percentile_window == "24h":
+        percentile_window = "7d" if snapshot.get("window") == "7d" else "24h"
+        if snapshot["models"] is not comparison["models"]:
+            hosts = _performance_hosts_by_model(cast(list[dict[str, Any]], snapshot["models"]))
     hrefs = _indexable_performance_hrefs(by_model)
     comparisons = []
     for mid, href in hrefs.items():
@@ -5492,7 +5500,8 @@ def public_leaderboard_html(settings: Settings, snapshot: dict[str, object]) -> 
             ),
             page_kind="leaderboard",
             snapshot=snapshot,
-            speed_percentiles=_speed_percentiles(cast(list[dict[str, Any]], snapshot["models"])),
+            speed_percentiles=_speed_percentiles(hosts),
+            percentile_window=percentile_window,
             performance_hrefs=hrefs,
             speed_comparisons=comparisons,
             json_ld_blob=_json_ld_graph(
@@ -5742,7 +5751,7 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
     provider_slug = provider.slug
     test_mode = settings.environment == "test"
     served_models = _provider_model_rows(provider_slug, test_mode=test_mode)
-    measured = measured_for_provider(provider.slug, test_mode=test_mode, include_peers=True)
+    measured = measured_for_provider(provider.slug, test_mode=test_mode)
     hero_label, hero_pitch = _provider_hero(provider, len(served_models))
     provider_view = _provider_detail_view(provider, served_models=served_models)
     provider_faq_items = _provider_faq_items(
@@ -5781,9 +5790,8 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
             free_hero=hero_label == HERO_FREE_TO_START,
             served_models=served_models,
             measured=measured,
-            speed_percentiles=_speed_percentiles(measured.get("peers", []), provider.slug),
-            performance_hrefs=(
-                _performance_hrefs(settings) if measured.get("provider_row") and measured.get("models") else {}
+            **_provider_comparisons(
+                settings, provider.slug, enabled=bool(measured.get("provider_row") and measured.get("models")),
             ),
             faq_items=provider_faq_items,
             json_ld_blob=_json_ld_graph(
@@ -5890,7 +5898,7 @@ def public_provider_performance_html(settings: Settings, provider_slug: str) -> 
     provider = PROVIDERS.get(provider_slug)
     if provider is None or provider.internal_only:
         return None
-    measured = measured_for_provider(provider.slug, test_mode=settings.environment == "test", include_peers=True)
+    measured = measured_for_provider(provider.slug, test_mode=settings.environment == "test")
     provider_row = measured.get("provider_row")
     sample_count = int(provider_row.get("sample_count") or 0) if provider_row else 0
     indexable = sample_count >= PROVIDER_PERFORMANCE_INDEX_MIN_SAMPLES
@@ -5919,8 +5927,7 @@ def public_provider_performance_html(settings: Settings, provider_slug: str) -> 
                 ),
             ),
             measured=measured,
-            speed_percentiles=_speed_percentiles(measured.get("peers", []), provider.slug),
-            performance_hrefs=_performance_hrefs(settings) if measured.get("models") else {},
+            **_provider_comparisons(settings, provider.slug, enabled=bool(measured.get("models"))),
             json_ld_blob=_json_ld_graph(
                 settings,
                 _breadcrumb_node(
@@ -6594,9 +6601,28 @@ def _performance_by_model(settings: Settings) -> dict[str, list[dict[str, Any]]]
 
 
 def _group_performance_rows(rows: Iterable[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    return _canonical_performance_rows(_performance_hosts_by_model(rows))
+
+
+def _canonical_performance_rows(
+    by_model: dict[str, dict[str, dict[str, Any]]],
+) -> dict[str, list[dict[str, Any]]]:
     return {
         model: [dict(row, provider=slug) for slug, row in hosts.items()]
-        for model, hosts in _performance_hosts_by_model(rows).items()
+        for model, hosts in by_model.items()
+    }
+
+
+def _provider_comparisons(settings: Settings, provider: str, *, enabled: bool) -> dict[str, Any]:
+    """Use the same peer sample for model links and scores, separate from daily measurements."""
+    if not enabled:
+        return {"performance_hrefs": {}, "speed_percentiles": {}, "percentile_window": None}
+    snapshot, window = performance_snapshot(test_mode=settings.environment == "test")
+    hosts = _performance_hosts_by_model(snapshot["models"])
+    return {
+        "performance_hrefs": _indexable_performance_hrefs(_canonical_performance_rows(hosts)),
+        "speed_percentiles": _speed_percentiles(hosts, provider),
+        "percentile_window": window,
     }
 
 
@@ -8118,11 +8144,11 @@ def _measured_throughput(row: Mapping[str, Any]) -> float | None:
 
 
 def _speed_percentiles(
-    rows: Iterable[dict[str, Any]], provider: str | None = None,
+    by_model: dict[str, dict[str, dict[str, Any]]], provider: str | None = None,
 ) -> dict[tuple[str, str], tuple[int, int]]:
     """Share of other hosts beaten, with half credit for ties. Sort each exact model once."""
     result = {}
-    for model, hosts in _performance_hosts_by_model(rows).items():
+    for model, hosts in by_model.items():
         # The leaderboard still displays the original slugs. Only the
         # winning observation for each canonical host should receive a score.
         speeds = {
