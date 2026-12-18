@@ -63,6 +63,9 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyb64"
 )
 
@@ -80,6 +83,10 @@ const (
 	maxBody = 16 << 20
 	maxKid  = 128
 	maxSig  = 256
+
+	// DefaultBootWait is how long the edge's boot read may take before its
+	// verdict is Unread, when Config.BootWait is 0.
+	DefaultBootWait = 2 * time.Second
 )
 
 var bootAuthDomain = []byte("tr-authorize-v1")
@@ -144,11 +151,14 @@ type Boots interface {
 // changes; a miss is kept a tenth as long), and how long a boot read may
 // take before the verdict is Unread and the request goes on.
 type Config struct {
-	Token              string
-	Upstream           *url.URL
-	Boots              Boots
-	BootTTL            time.Duration
-	BootWait           time.Duration
+	Token    string
+	Upstream *url.URL
+	Boots    Boots
+	BootTTL  time.Duration
+	BootWait time.Duration
+	// BootAttempt bounds the first try of a boot read inside BootWait, with
+	// one retry under the rest of BootWait on a timeout; 0 tries once.
+	BootAttempt        time.Duration
 	Clock              func() time.Time
 	Transport          http.RoundTripper
 	AsyncTicketTimeout time.Duration
@@ -225,8 +235,15 @@ func New(cfg Config) (*Edge, error) {
 	if cfg.BootTTL <= 0 {
 		cfg.BootTTL = 10 * time.Minute
 	}
-	if cfg.BootWait <= 0 {
-		cfg.BootWait = 2 * time.Second
+	if cfg.BootWait < 0 {
+		return nil, fmt.Errorf("edge: boot wait %v must not be negative", cfg.BootWait)
+	}
+	if cfg.BootWait == 0 {
+		cfg.BootWait = DefaultBootWait
+	}
+	if cfg.BootAttempt < 0 || cfg.BootAttempt >= cfg.BootWait {
+		return nil, fmt.Errorf("edge: boot attempt %v must be 0 or under boot wait %v",
+			cfg.BootAttempt, cfg.BootWait)
 	}
 	if cfg.AsyncTicketTimeout == 0 {
 		cfg.AsyncTicketTimeout = DefaultAsyncTicketTimeout
@@ -714,7 +731,9 @@ func (e *Edge) verdictOf(ctx context.Context, headers []string, method, path str
 }
 
 // boot reads a boot, from the cache within its TTL, else from the reader
-// within BootWait.
+// within BootWait. With BootAttempt set, the first try runs under that bound
+// inside BootWait, and a timeout while BootWait still has time runs one more
+// try under the rest of BootWait.
 func (e *Edge) boot(ctx context.Context, kid string) (Boot, bool, error) {
 	now := e.cfg.Clock()
 	e.mu.Lock()
@@ -725,7 +744,22 @@ func (e *Edge) boot(ctx context.Context, kid string) (Boot, bool, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, e.cfg.BootWait)
 	defer cancel()
-	boot, found, err := e.cfg.Boots.Boot(ctx, kid)
+	var (
+		boot  Boot
+		found bool
+		err   error
+	)
+	if e.cfg.BootAttempt <= 0 {
+		boot, found, err = e.cfg.Boots.Boot(ctx, kid)
+	} else {
+		actx, acancel := context.WithTimeout(ctx, e.cfg.BootAttempt)
+		boot, found, err = e.cfg.Boots.Boot(actx, kid)
+		acancel()
+		if err != nil && ctx.Err() == nil &&
+			(errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded) {
+			boot, found, err = e.cfg.Boots.Boot(ctx, kid)
+		}
+	}
 	if err != nil {
 		return Boot{}, false, err
 	}
