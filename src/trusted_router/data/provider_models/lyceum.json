@@ -101,7 +101,8 @@
       "id": "lyceum/complex",
       "upstream_id": "lyceum/complex",
       "routable": false,
-      "routable_reason": "upstream-model-alias"
+      "routable_reason": "upstream-model-alias",
+      "missing_since": "2026-12-18"
     },
     {
       "display_name": "lyceum/reasoning",
@@ -139,7 +140,8 @@
       "id": "lyceum/router",
       "upstream_id": "lyceum/router",
       "routable": false,
-      "routable_reason": "upstream-model-alias"
+      "routable_reason": "upstream-model-alias",
+      "missing_since": "2026-12-18"
     },
     {
       "display_name": "lyceum/simple",
@@ -177,7 +179,8 @@
       "id": "minimax/minimax-m2.5",
       "upstream_id": "minimax/minimax-m2.5",
       "routable": false,
-      "routable_reason": "upstream-model-alias"
+      "routable_reason": "upstream-model-alias",
+      "missing_since": "2026-12-18"
     },
     {
       "display_name": "minimax/minimax-m3",
@@ -204,7 +207,8 @@
         "prompt_caching"
       ],
       "routable": false,
-      "routable_reason": "upstream-model-alias"
+      "routable_reason": "upstream-model-alias",
+      "missing_since": "2026-12-18"
     },
     {
       "display_name": "moonshotai/kimi-k2.6",
@@ -420,7 +424,8 @@
       "input_token_price_per_m": 2500000,
       "output_token_price_per_m": 6000000,
       "cached_input_token_price_per_m": 630000,
-      "limits_source": "api"
+      "limits_source": "api",
+      "missing_since": "2026-12-18"
     },
     {
       "display_name": "Qwen3.8 27B",
@@ -793,7 +798,8 @@
       "input_token_price_per_m": 300000,
       "output_token_price_per_m": 1200000,
       "cached_input_token_price_per_m": 75000,
-      "limits_source": "api"
+      "limits_source": "api",
+      "missing_since": "2026-12-18"
     },
     {
       "display_name": "Kimi K3.1 Pro",
@@ -915,7 +921,7 @@
   ],
   "source": "https://api.lyceum.technology/openai/v1/models",
   "pricing_source": "https://api.lyceum.technology/openai/v1/models",
-  "generated_at": "2026-12-18T07:45:43Z",
+  "generated_at": "2026-12-18T08:48:11Z",
   "price_scale": "microdollars_per_million",
   "model_count": 37
 }

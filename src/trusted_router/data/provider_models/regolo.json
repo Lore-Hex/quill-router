@@ -455,7 +455,7 @@
   ],
   "source": "https://api.regolo.ai/model_group/info",
   "pricing_source": "https://docs.regolo.ai/models/catalog/",
-  "generated_at": "2026-12-18T07:45:43Z",
+  "generated_at": "2026-12-18T08:48:11Z",
   "price_scale": "microdollars_per_million",
   "model_count": 14
 }
