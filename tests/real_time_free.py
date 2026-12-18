@@ -721,6 +721,27 @@ def timed_waits_so_far() -> float:
         return sum(recorder.waits)
 
 
+class PatientEvent(threading.Event):
+    """An event whose timed wait is for what always comes: it lasts until the
+    event is set, so how long a busy machine takes to run the thread that sets
+    it decides nothing. On a thread a recorder watches it is as any other: the
+    wait is recorded and spends the fake clock."""
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if timeout is None or timeout <= 0 or _current_recorder() is not None:
+            return super().wait(timeout)
+        return super().wait(GUARD)
+
+
+class PatientThreading:
+    """The threading module, for a module under test, with PatientEvent."""
+
+    Event = PatientEvent
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(threading, name)
+
+
 @contextmanager
 def unwatched() -> Iterator[None]:
     """A wait of the test's own (a rendezvous, a gate the test holds) on a

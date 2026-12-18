@@ -1378,10 +1378,13 @@ def test_durable_cost_comes_from_the_intent_that_enqueue_preserved(
     state: str,
     expected: int | None,
 ) -> None:
+    # The outbox's clock stands still, so the claim's lease is never past.
+    now = outbox._iso_now()
+    monkeypatch.setattr(outbox, "_iso_now", lambda: now)
     store, db, key = prod_store
     authorized = _authorize_route(key, "durable-cost-report")
     aid = authorized["authorization_id"]
-    outbox = SpannerSettleOutbox(db, store._param_types)
+    settle_outbox = SpannerSettleOutbox(db, store._param_types)
     if state != "fresh":
         intent = SettleOutboxRow(
             authorization_id=aid, intent_kind="settle", settle_origin="typed",
@@ -1389,9 +1392,9 @@ def test_durable_cost_comes_from_the_intent_that_enqueue_preserved(
             model_id=MODEL, selected_usage_type="Credits",
             settle_body=_settle_body(authorized).model_dump_json(),
         )
-        assert outbox.enqueue(intent) == ENQ_INSERTED
+        assert settle_outbox.enqueue(intent) == ENQ_INSERTED
         if state in {"leased", "lookup-failed"}:
-            assert len(outbox.claim(lease_seconds=300)) == 1
+            assert len(settle_outbox.claim(lease_seconds=300)) == 1
         elif state == "terminal":
             db.settle_outbox[(aid, "settle")]["status"] = "done"
 

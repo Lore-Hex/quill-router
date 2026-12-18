@@ -315,7 +315,7 @@ def test_a_slow_membership_read_cannot_hold_the_caller_past_the_budget() -> None
     assert real_done.is_set()
 
 
-def test_with_every_worker_busy_a_call_is_todays_path_at_once_and_is_never_sent_later(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_with_every_worker_busy_a_call_is_todays_path_at_once_and_is_never_sent_later() -> None:
     """With every worker's permit held, a call takes none: it asks for one
     without waiting, starts no thread and sends nothing, then or later. The
     test holds the permits itself, so no schedule frees one; a race of
@@ -373,17 +373,17 @@ def test_with_every_worker_busy_a_call_is_todays_path_at_once_and_is_never_sent_
 
         # And every sleep or wait: the refused call falls back at once, with no backoff.
         client._lock = WatchingLock(client._lock)  # type: ignore[assignment]
-        monkeypatch.setattr(client, "_permits", Spy())
-        monkeypatch.setattr(real_threading.Thread, "__init__", counted_init)
-        monkeypatch.setattr(real_threading.Thread, "start", counted_start)
-        with record_waits(clock=clock) as waits:
-            assert client.authorize(workspace_id="ws", request="late", estimate=1, stream=False, boot=b"b") is None
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(client, "_permits", Spy())
+            mp.setattr(real_threading.Thread, "__init__", counted_init)
+            mp.setattr(real_threading.Thread, "start", counted_start)
+            with record_waits(clock=clock) as waits:
+                assert client.authorize(workspace_id="ws", request="late", estimate=1, stream=False, boot=b"b") is None
         assert asked == [((), {"blocking": False}, False)], "asked once, without waiting, and refused"
         assert made == [] and started == [] and sent == [], "no thread made or started, nothing sent"
         assert waits.waits == [], "no backoff or blocking wait"
         assert sum(waits.waits) == 0
         assert clock.monotonic() == 1000.375
-        monkeypatch.undo()
         # Freed, the permits leave nothing behind that sends the call later, and
         # a call now takes a worker and is sent: the refusal was the permits'.
         while held:
@@ -532,7 +532,7 @@ def test_a_late_answer_changes_no_breaker_either_way() -> None:
     assert sent == []
 
 
-def test_a_call_whose_thread_cannot_start_is_never_sent(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_call_whose_thread_cannot_start_is_never_sent() -> None:
     import threading as real_threading
 
     sent: list[str] = []
@@ -541,15 +541,17 @@ def test_a_call_whose_thread_cannot_start_is_never_sent(monkeypatch: pytest.Monk
         sent.append(request.url.path)
         return httpx.Response(200, json=ADMIT)
 
-    client = fd.FrontDoorClient(lambda _b: ("10.0.0.1:8080",), timeout_seconds=0.5, transport=httpx.MockTransport(records))
+    client = fd.FrontDoorClient(
+        lambda _b: ("10.0.0.1:8080",), timeout_seconds=0.5, clock=lambda: 1000.375, transport=httpx.MockTransport(records))
 
     def cannot_start(self: Any) -> None:
         raise RuntimeError("can't start new thread")
 
-    monkeypatch.setattr(real_threading.Thread, "start", cannot_start)
-    assert client.authorize(workspace_id="ws", request="r", estimate=1, stream=False, boot=b"b") is None
-    monkeypatch.undo()
-    # The permit came back, and the call that could not start never runs.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(real_threading.Thread, "start", cannot_start)
+        for _ in range(fd.WORKERS):
+            assert client.authorize(workspace_id="ws", request="r", estimate=1, stream=False, boot=b"b") is None
+    # Every permit came back, and no call that could not start ever runs.
     assert client.authorize(workspace_id="ws", request="r2", estimate=1, stream=False, boot=b"b") is not None
     assert sent == ["/v1/authorize"]
 

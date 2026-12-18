@@ -121,6 +121,7 @@ def test_consumer_off_no_rpc_and_on_bounded_refresh(monkeypatch):
         calls.append((sql, kwargs))
         return original(self, sql, **kwargs)
     monkeypatch.setattr(_FakeSnapshot, 'execute_sql', spy)
+    now, wall = _freeze_health_wall(monkeypatch)
     publish_health(db)
     calls.clear()
     monkeypatch.setattr(adapter, 'read_admission', lambda *a: Admission(0, 2))
@@ -131,7 +132,9 @@ def test_consumer_off_no_rpc_and_on_bounded_refresh(monkeypatch):
     assert calls == []
     cfg = Settings(environment='test', async_settle_enabled=True, async_settle_protection=True)
     cache = load_runtime(cfg, store).admission
-    assert cache is not None and cache.eligible('ws', 0)
+    assert cache is not None
+    cache.clock, cache.wall_clock = lambda: now, lambda: wall  # no time passes between two reads of the cache
+    assert cache.eligible('ws', 0)
     assert len(calls) == 1
     sql, options = calls[0]
     assert sql == 'SELECT body FROM tr_entities WHERE kind=@kind AND id=@id'
@@ -953,6 +956,7 @@ def test_health_publish_cadence_across_workers(fake_store, monkeypatch, replicas
 
 @pytest.mark.parametrize('failure', [False, True])
 def test_health_claim_loss_or_failure_preserves_apply(fake_store, monkeypatch, failure):
+    _freeze_worker_time(monkeypatch)
     monkeypatch.setattr(time, 'time', lambda: 1000.)
     store, db = fake_store
     seed(store, 1)
@@ -1013,14 +1017,14 @@ def test_sparse_health_query_orders_before_limit_and_tracks_status(fake_store):
                     ['2026-01-01T00:00:02+00:00', 777777, 'dead']]
 
 
-def grace_rows(fake_store, *specs, frozen=None, now=None):
+def grace_rows(fake_store, *specs, frozen, now=None):
     """One row per (age, due, attempts, async_version, status[, last_error]): created
-    `age` seconds ago, next_attempt_at `due` seconds after creation (None: NULL)."""
+    `age` seconds ago, next_attempt_at `due` seconds after creation (None: NULL). The
+    publisher's clocks are pinned to that now with `frozen`, the test's monkeypatch."""
     store, db = fake_store
     seed(store, len(specs))
     now = now or dt.datetime.now(dt.UTC)
-    if frozen is not None:
-        _freeze_health_wall(frozen, now)
+    _freeze_health_wall(frozen, now)
     for i, (age, due, attempts, version, status, *note) in enumerate(specs):
         created = now - dt.timedelta(seconds=age)
         db.settle_outbox[(f'fast-{i}', 'settle')].update(
@@ -1063,15 +1067,15 @@ def test_inline_grace_counts_from_due_time(fake_store, monkeypatch, spec, closed
     assert (decode_health(read_health(db), now=time.monotonic(), wall=time.time()) is None) is closed
 
 
-def test_inline_grace_recounts_only_its_share_of_equal_ages(fake_store):
+def test_inline_grace_recounts_only_its_share_of_equal_ages(fake_store, monkeypatch):
     # Written in the same second as an async row: only the grace row's age is recounted.
-    value = publish_health(grace_rows(fake_store, (30, 60, 0, None, 'pending'), (30, 0, 0, 1, 'pending')))
+    value = publish_health(grace_rows(fake_store, (30, 60, 0, None, 'pending'), (30, 0, 0, 1, 'pending'), frozen=monkeypatch))
     assert value['p50_age_seconds'] == 0 and value['p95_age_seconds'] >= 30
 
 
 def test_inline_grace_not_read_past_the_row_bound(fake_store, monkeypatch):
     from trusted_router import storage_gcp_async_admission as adapter
-    db = grace_rows(fake_store, (31, 60, 0, None, 'pending'), (30, 60, 0, None, 'pending'))
+    db = grace_rows(fake_store, (31, 60, 0, None, 'pending'), (30, 60, 0, None, 'pending'), frozen=monkeypatch)
     assert publish_health(db)['p95_age_seconds'] == 0
     reads = []
     original = _FakeSnapshot.execute_sql
@@ -1095,7 +1099,7 @@ def test_inline_grace_not_read_from_a_truncated_backlog(fake_store, monkeypatch,
     import logging
 
     from trusted_router import storage_gcp_async_admission as adapter
-    db = grace_rows(fake_store, (90, 60, 0, None, 'pending'), (30, 60, 0, None, 'pending'))
+    db = grace_rows(fake_store, (90, 60, 0, None, 'pending'), (30, 60, 0, None, 'pending'), frozen=monkeypatch)
     reads = []
     original = _FakeSnapshot.execute_sql
     def spy(self, sql, **kwargs):
@@ -1130,7 +1134,7 @@ def test_inline_grace_read_failure_publishes_creation_ages(fake_store, monkeypat
     import logging
 
     from trusted_router import storage_gcp_async_admission as adapter
-    db = grace_rows(fake_store, (30, 60, 0, None, 'pending'))
+    db = grace_rows(fake_store, (30, 60, 0, None, 'pending'), frozen=monkeypatch)
     original = _FakeSnapshot.execute_sql
     def failing(self, sql, **kwargs):
         if sql.startswith('SELECT unresolved_at, next_attempt_at'):
@@ -1146,7 +1150,7 @@ def test_inline_grace_read_failure_publishes_creation_ages(fake_store, monkeypat
 
 
 def test_inline_grace_read_only_when_a_row_could_turn_the_gate(fake_store, monkeypatch):
-    db = grace_rows(fake_store, (2, 60, 0, None, 'pending'), (150, 60, 0, None, 'pending'))
+    db = grace_rows(fake_store, (2, 60, 0, None, 'pending'), (150, 60, 0, None, 'pending'), frozen=monkeypatch)
     reads = []
     original = _FakeSnapshot.execute_sql
     def spy(self, sql, **kwargs):
@@ -1159,7 +1163,7 @@ def test_inline_grace_read_only_when_a_row_could_turn_the_gate(fake_store, monke
     assert [sql.split(' FROM ')[0] for _, sql, _ in reads] == [
         'SELECT unresolved_at, actual_cost_micro, status', 'SELECT next_attempt_at, unresolved_at']
     reads.clear()
-    created = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=30)
+    created = dt.datetime.fromtimestamp(time.time(), dt.UTC) - dt.timedelta(seconds=30)
     db.settle_outbox[('fast-0', 'settle')].update(
         created_at=created.isoformat(), next_attempt_at=(created + dt.timedelta(seconds=60)).isoformat())
     value = publish_health(db)
@@ -1173,7 +1177,7 @@ def test_inline_grace_read_only_when_a_row_could_turn_the_gate(fake_store, monke
     # A 90-s row is past admission's 5-to-66 s grace range; the alert makes no read of its own,
     # so only admission's three reads (backlog, 5-to-66 s grace, leased-wait) run on the snapshot.
     reads.clear()
-    created_90 = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=90)
+    created_90 = dt.datetime.fromtimestamp(time.time(), dt.UTC) - dt.timedelta(seconds=90)
     db.settle_outbox[('fast-1', 'settle')].update(
         created_at=created_90.isoformat(), next_attempt_at=(created_90 + dt.timedelta(seconds=60)).isoformat())
     value_90 = publish_health(db)
@@ -1195,15 +1199,14 @@ BACKLOG_READ, GRACE_READ, WAIT_READ = ('SELECT unresolved_at, actual_cost_micro,
                                        'SELECT next_attempt_at, unresolved_at')
 
 
-def wait_rows(fake_store, *specs, frozen=None, now=None):
+def wait_rows(fake_store, *specs, frozen, now=None):
     """One row per (age, due_in, note[, status[, async_version]]): created `age` seconds ago,
-    next_attempt_at `due_in` seconds from now (None: NULL), last_error `note`. With `frozen`
-    (a monkeypatch), the publisher's wall and monotonic clocks stay pinned to that now."""
+    next_attempt_at `due_in` seconds from now (None: NULL), last_error `note`. The
+    publisher's clocks are pinned to that now with `frozen`, the test's monkeypatch."""
     store, db = fake_store
     seed(store, len(specs))
     now = now or dt.datetime.now(dt.UTC)
-    if frozen is not None:
-        _freeze_health_wall(frozen, now)
+    _freeze_health_wall(frozen, now)
     for i, (age, due_in, note, *rest) in enumerate(specs):
         status, version = rest[0] if rest else 'pending', rest[1] if len(rest) > 1 else 1
         db.settle_outbox[(f'fast-{i}', 'settle')].update(
@@ -1272,10 +1275,10 @@ def test_leased_wait_counts_from_when_its_park_fell_due(fake_store, monkeypatch)
     assert value['oldest_unresolved_age_seconds'] == pytest.approx(600)
 
 
-def test_leased_wait_takes_only_its_share_of_equal_ages(fake_store):
+def test_leased_wait_takes_only_its_share_of_equal_ages(fake_store, monkeypatch):
     # Written in the same instant as an async row: only the parked row is left out.
     store, db = fake_store
-    wait_rows(fake_store, (30, 200, WAITING), (30, 0, None))
+    wait_rows(fake_store, (30, 200, WAITING), (30, 0, None), frozen=monkeypatch)
     same = db.settle_outbox[('fast-0', 'settle')]['created_at']
     db.settle_outbox[('fast-1', 'settle')]['created_at'] = same
     value = publish_health(db)
@@ -1290,7 +1293,7 @@ def test_leased_wait_not_read_past_the_row_bound(fake_store, monkeypatch, caplog
     import logging
 
     from trusted_router import storage_gcp_async_admission as adapter
-    db = wait_rows(fake_store, (31, 200, WAITING), (30, 200, WAITING))
+    db = wait_rows(fake_store, (31, 200, WAITING), (30, 200, WAITING), frozen=monkeypatch)
     reads = read_spy(monkeypatch)
     monkeypatch.setattr(adapter, 'LEASED_WAIT_ROW_LIMIT', 2)
     with caplog.at_level(logging.WARNING):
@@ -1314,7 +1317,7 @@ def test_leased_wait_bound_counts_every_row_in_the_range(fake_store, monkeypatch
     # The bound is on the backlog's rows in the range, whatever they are: with a fast path
     # deciding nothing beside other work, every age stands.
     from trusted_router import storage_gcp_async_admission as adapter
-    db = wait_rows(fake_store, (30, 200, WAITING), (3600, 0, None), (7200, 0, None))
+    db = wait_rows(fake_store, (30, 200, WAITING), (3600, 0, None), (7200, 0, None), frozen=monkeypatch)
     monkeypatch.setattr(adapter, 'LEASED_WAIT_ROW_LIMIT', 2)
     reads = read_spy(monkeypatch)
     with caplog.at_level(logging.WARNING):
@@ -1329,7 +1332,7 @@ def test_leased_wait_not_read_from_a_truncated_backlog(fake_store, monkeypatch, 
     import logging
 
     from trusted_router import storage_gcp_async_admission as adapter
-    db = wait_rows(fake_store, (90, 200, WAITING), (30, 200, WAITING))
+    db = wait_rows(fake_store, (90, 200, WAITING), (30, 200, WAITING), frozen=monkeypatch)
     reads = read_spy(monkeypatch)
     monkeypatch.setattr(adapter, 'HEALTH_ROW_LIMIT', 2)
     with caplog.at_level(logging.WARNING):
@@ -1352,7 +1355,7 @@ def test_leased_wait_read_failure_publishes_the_ages_as_counted(fake_store, monk
     import logging
 
     from trusted_router import storage_gcp_async_admission as adapter
-    db = wait_rows(fake_store, (30, 200, WAITING))
+    db = wait_rows(fake_store, (30, 200, WAITING), frozen=monkeypatch)
     original = _FakeSnapshot.execute_sql
     def failing(self, sql, **kwargs):
         if sql.startswith(WAIT_READ):
@@ -1831,12 +1834,12 @@ def test_unresolved_age_excludes_legitimate_leased_wait(fake_store, monkeypatch,
         assert _age_metric_messages(caplog, adapter.UNRESOLVED_INCONCLUSIVE_METRIC) == []
 
 
-def test_unresolved_age_excludes_inline_grace_row_past_60s_creation(fake_store, caplog):
+def test_unresolved_age_excludes_inline_grace_row_past_60s_creation(fake_store, monkeypatch, caplog):
     import logging
 
     from trusted_router import storage_gcp_async_admission as adapter
 
-    db = grace_rows(fake_store, (62, 60, 0, None, 'pending'))
+    db = grace_rows(fake_store, (62, 60, 0, None, 'pending'), frozen=monkeypatch)
 
     with caplog.at_level(logging.WARNING):
         value = publish_health(db)

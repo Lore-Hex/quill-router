@@ -813,6 +813,7 @@ def test_reject_path_refresh_dedupes_loader(monkeypatch: pytest.MonkeyPatch) -> 
         return load
 
     monkeypatch.setattr(store, "_credit_shard_count_loader", counted_factory)
+    monkeypatch.setattr(store, "_credit_shard_counts", CreditShardCountCache(clock=lambda: 1000.375))
 
     assert _typed_authorize(store, key, estimate=70)[0] == AuthorizeOutcome.INSUFFICIENT_CREDITS
     assert _typed_authorize(store, key, estimate=70)[0] == AuthorizeOutcome.INSUFFICIENT_CREDITS

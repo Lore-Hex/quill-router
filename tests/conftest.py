@@ -547,6 +547,34 @@ def drain_budgets_stand_still():
         yield
 
 
+@pytest.fixture(autouse=True, scope='session')
+def front_door_calls_wait_for_their_worker():
+    """A front door call's caller waits for its worker's answer for the call's
+    budget, 1.5 s in most tests. Here it waits until the worker is done: a
+    worker that a busy machine runs late changes no result. A test of the
+    budget sets its own event or clock, and goes back to this one."""
+    from tests.real_time_free import PatientThreading
+    from trusted_router.services import fastpath_frontdoor
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(fastpath_frontdoor, 'threading', PatientThreading())
+        yield
+
+
+@pytest.fixture(autouse=True, scope='session')
+def cold_shard_counts_wait_for_their_read():
+    """The first settle of a leased key waits 0.1 s for another thread to read
+    the key's shard count, and books on shard 0 without it. Here it waits until
+    the read is done, so a busy machine changes neither the shard nor the
+    reads a test counts."""
+    from tests.real_time_free import PatientThreading
+    from trusted_router import storage_gcp_leased_key_usage
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(storage_gcp_leased_key_usage, 'threading', PatientThreading())
+        yield
+
+
 @pytest.fixture(autouse=True)
 def deterministic_shadow_budgets(request, monkeypatch):
     """Fake shadow I/O and TestClient bodies consume only injected time.

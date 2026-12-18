@@ -1274,6 +1274,7 @@ func testAProbeKeepsAnOwnerThatFailedHereAgain(t *testing.T) {
 		}
 	}()
 	<-probed
+	close(f.owners.pinging) // the probe waits for its pings, so none is left to send
 	if !f.door.Withdrawn() {
 		t.Fatalf("served again with %s's call failing here during its probe", first)
 	}
@@ -1709,6 +1710,7 @@ func testAProbeKeepsWhatItDidNotTry(t *testing.T) {
 	}
 	f.owners.unreachable["node-d"] = false
 	f.door.probe(ctx)
+	close(f.owners.pinging) // a probe waits for its pings, so none is left to send
 	if f.door.Withdrawn() {
 		t.Fatal("still withdrawn with every owner answering")
 	}
@@ -1734,6 +1736,7 @@ func testAProbeKeepsWhatItDidNotTry(t *testing.T) {
 		}
 	}()
 	<-probing
+	close(h.owners.pinging)
 	if !h.door.Withdrawn() {
 		t.Fatalf("served again with %s found unreachable during its probe", first)
 	}

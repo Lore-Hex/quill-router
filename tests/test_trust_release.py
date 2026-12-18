@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import re
 
 import pytest
@@ -9,6 +10,7 @@ from pytest_httpx import HTTPXMock
 from tests.real_time_free import FakeClock, FakeTimeLoop
 from trusted_router.config import Settings
 from trusted_router.main import create_app
+from trusted_router.routes import public
 from trusted_router.services.trust_release import (
     TrustReleaseResolver,
     TrustReleaseUnavailable,
@@ -20,6 +22,14 @@ IMAGE_DIGEST = "sha256:" + "7f" * 32
 IMAGE_REFERENCE = (
     f"us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-{SOURCE_COMMIT}"
 )
+
+
+@pytest.fixture
+def app_release_clocks_stand_still(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The app's own resolvers read clocks that do not move, so every request
+    of a test finds the record as old as the one before did."""
+    monkeypatch.setattr(public, "TrustReleaseResolver", functools.partial(
+        TrustReleaseResolver, monotonic=lambda: 1000.375, wall_clock=lambda: 1_790_000_000.0))
 
 
 def release_payload() -> dict[str, object]:
@@ -241,6 +251,7 @@ async def test_empty_release_url_uses_embedded_local_metadata(
     assert httpx_mock.get_requests() == []
 
 
+@pytest.mark.usefixtures("app_release_clocks_stand_still")
 def test_alias_trust_routes_render_live_release(httpx_mock: HTTPXMock) -> None:
     httpx_mock.add_response(
         method="GET",
@@ -285,6 +296,7 @@ def test_alias_trust_routes_render_live_release(httpx_mock: HTTPXMock) -> None:
     assert len(httpx_mock.get_requests()) == 1
 
 
+@pytest.mark.usefixtures("app_release_clocks_stand_still")
 def test_alias_trust_route_fails_closed_without_live_or_cached_release(
     httpx_mock: HTTPXMock,
 ) -> None:

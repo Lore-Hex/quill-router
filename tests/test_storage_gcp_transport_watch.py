@@ -193,8 +193,13 @@ def _wrap_refresh_start(self: Any) -> None:
             waits = control.waits
             if waits is not None:
                 waits.watch(self)
-    assert _REAL_REFRESH_START is not None
-    _REAL_REFRESH_START(self)
+    if _REFRESH_START_OWNED:
+        assert _REAL_REFRESH_START is not None
+        _REAL_REFRESH_START(self)
+    else:
+        # Inherited: Thread.start as it is now, which a family may have
+        # wrapped since the fixture.
+        threading.Thread.start(self)
 
 
 @pytest.fixture(autouse=True)
@@ -404,6 +409,8 @@ def test_failed_background_refresh_falls_back_to_inline(
                 _join_refresh_worker(credentials, failed=RuntimeError)
             with _SCOPED_GA_LOCK:
                 control.waits = None
+        # Read here: once the family closes, another thread's lines come too.
+        ours = [record for record in caplog.records if record.name == LOGGER]
 
     assert waits.waits == []
     assert sum(waits.waits) == 0
@@ -413,7 +420,7 @@ def test_failed_background_refresh_falls_back_to_inline(
     assert " error_class=RuntimeError " in failed
     assert " inline=False " in failed
     assert " suppressed=0 " in failed
-    ours = [record for record in caplog.records if record.name == LOGGER]
+    assert failed in [record.getMessage() for record in ours], "the refresh thread's own line is among those checked"
     assert all(record.exc_info is None and record.stack_info is None for record in ours)
     assert all("private" not in record.getMessage() for record in ours)
 
