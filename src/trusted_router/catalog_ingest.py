@@ -1191,9 +1191,45 @@ def _retained_chat_tariff(row: dict[str, Any]) -> bool:
     )
 
 
+# Holds placed on a row that was serving, each of which leaves its tariff in
+# place. Rows waiting for a price, operator holds and unknown reasons are absent.
+_HELD_CHAT_REASONS = frozenset({
+    "provider-canary-failed", "provider-route-unserved", "provider-route-unavailable",
+    "provider-access-unavailable", "awaiting-canary", "delisted-upstream",
+})
+
+
+def _held_chat_tariff(row: dict[str, Any]) -> bool:
+    """A held chat row that can finish requests authorized before the hold.
+
+    The refresh can reprice a held row, and most carry no missing_since, so
+    nothing here says which price an earlier request was authorized at. The
+    caller must not bill from this tariff (see HELD_CHAT_SETTLEMENT_ROUTES). A
+    delisting always records its date, so one without a valid date is refused;
+    the other holds record none, and none is assumed.
+    """
+    reason, endpoints, since = row.get("routable_reason"), row.get("endpoints"), row.get("missing_since")
+    if reason not in _HELD_CHAT_REASONS or not isinstance(endpoints, list):
+        return False
+    if since is not None or reason == "delisted-upstream":
+        try:
+            if not isinstance(since, str) or date.fromisoformat(since).isoformat() != since:
+                return False
+        except ValueError:
+            return False
+    return (
+        row.get("model_type") == "chat"
+        and "chat/completions" in endpoints
+        and isinstance(row.get("upstream_id"), str)
+        and bool(row["upstream_id"].strip())
+        and provider_manifest_price_profile_is_valid(row)
+    )
+
+
 def _supplemental_provider_models_and_endpoints(
     *, at: datetime | None = None, held_decisions_only: bool = False,
     delisted: dict[str, tuple[Model, ModelEndpoint]] | None = None,
+    held: dict[str, tuple[Model, ModelEndpoint]] | None = None,
 ) -> tuple[
     dict[str, Model], dict[str, ModelEndpoint]
 ]:
@@ -1356,10 +1392,13 @@ def _supplemental_provider_models_and_endpoints(
             # Use the same tariff parser on both sides of a rolling delisting.
             # Archived routes never contribute to the public models or endpoints.
             archive = raw_model.get("routable") is False
-            if archive and (
-                delisted is None or provider_slug not in GATEWAY_PREPAID_PROVIDER_SLUGS
-                or not _retained_chat_tariff(raw_model)
-            ):
+            archived_routes = None
+            if archive and provider_slug in GATEWAY_PREPAID_PROVIDER_SLUGS:
+                if _retained_chat_tariff(raw_model):
+                    archived_routes = delisted
+                elif _held_chat_tariff(raw_model):
+                    archived_routes = held
+            if archive and archived_routes is None:
                 continue
             model_id = raw_model.get("id")
             if not isinstance(model_id, str) or not model_id:
@@ -1679,9 +1718,8 @@ def _supplemental_provider_models_and_endpoints(
                     catalog_valid_until=_EXPIRED_PROVIDER_MANIFEST if archive else catalog_valid_until,
                     output_token_price_per_m_by_resolution=resolution_prices,
                 )
-                if archive:
-                    assert delisted is not None
-                    delisted[credits_id] = (model, credits)
+                if archived_routes is not None:
+                    archived_routes[credits_id] = (model, credits)
                     continue
                 endpoints[credits_id] = credits
 
