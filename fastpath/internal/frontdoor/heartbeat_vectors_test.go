@@ -46,6 +46,7 @@ type expectedTerminal struct {
 	CostKnown   bool                 `json:"cost_known"`
 	SnapshotSeq *int64               `json:"snapshot_seq"`
 	Snapshot    *record.ReapSnapshot `json:"snapshot"`
+	Digest      []byte               `json:"digest"`
 }
 
 type expectedDisposition struct {
@@ -55,6 +56,7 @@ type expectedDisposition struct {
 	CostKnown   bool                 `json:"cost_known"`
 	SnapshotSeq *int64               `json:"snapshot_seq"`
 	Snapshot    *record.ReapSnapshot `json:"snapshot"`
+	Digest      []byte               `json:"digest"`
 }
 
 func strPtr(s string) *string { return &s }
@@ -119,6 +121,7 @@ func termExpect(a TerminalAnswer) json.RawMessage {
 		CostKnown:   a.CostKnown,
 		SnapshotSeq: a.SnapshotSeq,
 		Snapshot:    a.Snapshot,
+		Digest:      a.Digest,
 	})
 }
 
@@ -130,6 +133,7 @@ func dispExpect(a DispositionAnswer) json.RawMessage {
 		CostKnown:   a.CostKnown,
 		SnapshotSeq: a.SnapshotSeq,
 		Snapshot:    a.Snapshot,
+		Digest:      a.Digest,
 	})
 }
 
@@ -500,6 +504,140 @@ func buildPublicAnswerVectors() answerVectorFile {
 	addRawDisp("disposition_reject_cost_mismatch", dispSettledBase.set("Cost", "30").bytes(), false, false, nil, "Disposition Snapshot.charge mismatch is rejected.")
 	addRawDisp("disposition_reject_omitted_cost_nonzero_snapshot", dispSettledBase.del("Cost").bytes(), false, false, nil, "Disposition omitting Cost defaults to 0 and rejects nonzero Snapshot.charge.")
 	addRawDisp("disposition_reject_unknown_cost_nonzero", dispSettledBase.del("Snapshot").del("SnapshotSeq").set("CostKnown", "false").bytes(), false, false, nil, "Disposition settled reap with CostKnown false and nonzero Cost is rejected.")
+
+	// Digest vectors: standard padded 32-byte base64 (including + and /).
+	digestStd := []byte{
+		0xfb, 0xff, 0xfe, 0x00, 0x01, 0x02, 0x03, 0x04,
+		0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+		0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14,
+		0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c,
+	}
+	const digestStdB64 = `+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=`
+	digestZero := make([]byte, 32)
+	addMarshalTerm("terminal_digest_won_settle",
+		TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55, Digest: digestStd},
+		"Won settle with 32-byte digest whose standard base64 contains + and /.")
+	addMarshalTerm("terminal_digest_won_settle_zero",
+		TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 0, Digest: digestZero},
+		"Won settle with all-zero 32-byte digest.")
+	addMarshalTerm("terminal_digest_won_reap_snapshot",
+		TerminalAnswer{Status: Won, Kind: record.Reap, Charge: 31, SnapshotSeq: int64Ptr(2), Snapshot: &record.ReapSnapshot{Counts: cSample, Endpoint: "ep-1", Charge: 31}, Digest: digestStd},
+		"Won reap with snapshot and 32-byte digest.")
+	addMarshalTerm("terminal_digest_won_reap_no_snapshot",
+		TerminalAnswer{Status: Won, Kind: record.Reap, Charge: 31, Digest: digestStd},
+		"Won reap without snapshot and with 32-byte digest.")
+	addMarshalTerm("terminal_digest_settled_settled",
+		TerminalAnswer{Status: Settled, Outcome: outcomeSettled, Cost: 55, CostKnown: true, Digest: digestStd},
+		"Settled terminal answer with outcome settled and 32-byte digest.")
+	addMarshalTerm("terminal_digest_settled_reaped_snapshot",
+		TerminalAnswer{Status: Settled, Outcome: outcomeReapedSnapshot, Cost: 31, CostKnown: true, SnapshotSeq: int64Ptr(4), Snapshot: &record.ReapSnapshot{Counts: cSample, Endpoint: "ep-1", Charge: 31}, Digest: digestStd},
+		"Settled terminal answer with outcome reaped_snapshot, snapshot and 32-byte digest.")
+	addMarshalTerm("terminal_digest_settled_reaped_zero",
+		TerminalAnswer{Status: Settled, Outcome: outcomeReapedSnapshot, Cost: 0, CostKnown: true, SnapshotSeq: int64Ptr(0), Digest: digestStd},
+		"Settled terminal answer with zero reap and 32-byte digest.")
+
+	addMarshalDisp("disposition_digest_settled",
+		DispositionAnswer{Status: Settled, Outcome: outcomeSettled, Cost: 55, CostKnown: true, Digest: digestStd},
+		"Settled disposition with outcome settled and 32-byte digest containing + and /.")
+	addMarshalDisp("disposition_digest_settled_zero",
+		DispositionAnswer{Status: Settled, Outcome: outcomeSettled, CostKnown: true, Digest: digestZero},
+		"Settled disposition with all-zero 32-byte digest.")
+	addMarshalDisp("disposition_digest_reaped_snapshot",
+		DispositionAnswer{Status: Settled, Outcome: outcomeReapedSnapshot, Cost: 31, CostKnown: true, SnapshotSeq: int64Ptr(4), Snapshot: &record.ReapSnapshot{Counts: cSample, Endpoint: "ep-1", Charge: 31}, Digest: digestStd},
+		"Settled disposition with outcome reaped_snapshot, snapshot and 32-byte digest.")
+	addMarshalDisp("disposition_digest_reaped_zero",
+		DispositionAnswer{Status: Settled, Outcome: outcomeReapedSnapshot, CostKnown: true, SnapshotSeq: int64Ptr(0), Digest: digestStd},
+		"Settled disposition with zero reap and 32-byte digest.")
+
+	termDigestBase := jsonObj{{"Status", `"won"`}, {"Kind", `"settle"`}, {"Charge", "55"}}
+	dispDigestBase := jsonObj{{"Status", `"settled"`}, {"Outcome", `"settled"`}, {"Cost", "55"}, {"CostKnown", "true"}}
+	badDigests := []struct {
+		name     string
+		tok      string
+		forceHex bool
+		reason   string
+	}{
+		{"null", "null", false, "JSON null Digest is rejected."},
+		{"int", "123", false, "Integer Digest is rejected."},
+		{"bool", "true", false, "Boolean Digest is rejected."},
+		{"array", "[]", false, "Array Digest is rejected."},
+		{"object", "{}", false, "Object Digest is rejected."},
+		{"empty_string", `""`, false, "Empty string Digest is rejected."},
+		{"len_30", `"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBka"`, false, "30-byte Digest is rejected."},
+		{"len_31", `"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGw=="`, false, "31-byte Digest is rejected."},
+		{"len_33", `"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwd"`, false, "33-byte Digest is rejected."},
+		{"unpadded", `"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw"`, false, "Unpadded 32-byte base64 Digest is rejected."},
+		{"extra_pad", `"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=="`, false, "Digest with extra padding is rejected."},
+		{"urlsafe_both", `"-__-AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw="`, false, "URL-safe base64 Digest is rejected."},
+		{"urlsafe_dash", `"-//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw="`, false, "URL-safe dash in Digest is rejected."},
+		{"urlsafe_underscore", `"+_/+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw="`, false, "URL-safe underscore in Digest is rejected."},
+		{"nonzero_pad_bits", `"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxx="`, false, "Non-zero trailing padding bits in Digest are rejected."},
+		{"embedded_lf", `"+//+AAECAwQFBgcICQoL\nDA0ODxAREhMUFRYXGBkaGxw="`, false, "Embedded newline in Digest is rejected."},
+		{"embedded_crlf", `"+//+AAECAwQFBgcICQoL\r\nDA0ODxAREhMUFRYXGBkaGxw="`, false, "Embedded CRLF in Digest is rejected."},
+		{"leading_space", `" +//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw="`, false, "Leading space in Digest is rejected."},
+		{"trailing_space", `"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw= "`, false, "Trailing space in Digest is rejected."},
+		{"bad_char", `"!//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw="`, false, "Non-base64 character in Digest is rejected."},
+		{"non_ascii_escaped", `"\u00e9//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw="`, false, "Escaped non-ASCII character in Digest is rejected."},
+		{"non_ascii_raw", "\"\xc3\xa9//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"", true, "Raw non-ASCII character in Digest is rejected."},
+	}
+	for _, bd := range badDigests {
+		addRawTerm("terminal_reject_digest_"+bd.name, termDigestBase.add("Digest", bd.tok).bytes(), bd.forceHex, false, nil, bd.reason)
+		addRawDisp("disposition_reject_digest_"+bd.name, dispDigestBase.add("Digest", bd.tok).bytes(), bd.forceHex, false, nil, bd.reason)
+	}
+	digestTok := `"` + digestStdB64 + `"`
+	addRawTerm("terminal_reject_digest_key_lower", termDigestBase.add("digest", digestTok).bytes(), false, false, nil, "Lowercase digest key is rejected.")
+	addRawTerm("terminal_reject_digest_key_long_s_escaped", termDigestBase.add(`Dige\u017ft`, digestTok).bytes(), false, false, nil, "Escaped Unicode-folded Digest key is rejected.")
+	addRawTerm("terminal_reject_digest_key_long_s_raw", termDigestBase.add("Dige\u017ft", digestTok).bytes(), true, false, nil, "Raw Unicode-folded Digest key is rejected.")
+	addRawTerm("terminal_reject_digest_key_dup_exact", termDigestBase.add("Digest", digestTok).add("Digest", digestTok).bytes(), false, false, nil, "Duplicate exact Digest key is rejected.")
+	addRawTerm("terminal_reject_digest_key_dup_escaped", termDigestBase.add("Digest", digestTok).add(`\u0044igest`, digestTok).bytes(), false, false, nil, "Duplicate escaped Digest key is rejected.")
+	addRawDisp("disposition_reject_digest_key_lower", dispDigestBase.add("digest", digestTok).bytes(), false, false, nil, "Lowercase digest key is rejected.")
+	addRawDisp("disposition_reject_digest_key_long_s_escaped", dispDigestBase.add(`Dige\u017ft`, digestTok).bytes(), false, false, nil, "Escaped Unicode-folded Digest key is rejected.")
+	addRawDisp("disposition_reject_digest_key_long_s_raw", dispDigestBase.add("Dige\u017ft", digestTok).bytes(), true, false, nil, "Raw Unicode-folded Digest key is rejected.")
+	addRawDisp("disposition_reject_digest_key_dup_exact", dispDigestBase.add("Digest", digestTok).add("Digest", digestTok).bytes(), false, false, nil, "Duplicate exact Digest key is rejected.")
+	addRawDisp("disposition_reject_digest_key_dup_escaped", dispDigestBase.add("Digest", digestTok).add(`\u0044igest`, digestTok).bytes(), false, false, nil, "Duplicate escaped Digest key is rejected.")
+
+	for _, ctxCase := range []struct {
+		name string
+		obj  jsonObj
+	}{
+		{"won_refund", jsonObj{{"Status", `"won"`}, {"Kind", `"refund"`}, {"Charge", "0"}}},
+		{"won_release", jsonObj{{"Status", `"won"`}, {"Kind", `"release"`}, {"Charge", "0"}}},
+		{"won_empty_kind", jsonObj{{"Status", `"won"`}, {"Kind", `""`}, {"Charge", "0"}}},
+		{"won_empty_kind_outcome_settled", jsonObj{{"Status", `"won"`}, {"Kind", `""`}, {"Charge", "0"}, {"Outcome", `"settled"`}}},
+		{"won_refund_outcome_settled", jsonObj{{"Status", `"won"`}, {"Kind", `"refund"`}, {"Charge", "0"}, {"Outcome", `"settled"`}}},
+		{"won_other_kind", jsonObj{{"Status", `"won"`}, {"Kind", `"other"`}, {"Charge", "0"}}},
+		{"settled_refunded", jsonObj{{"Status", `"settled"`}, {"Outcome", `"refunded"`}, {"Cost", "0"}, {"CostKnown", "true"}}},
+		{"settled_released", jsonObj{{"Status", `"settled"`}, {"Outcome", `"released"`}, {"Cost", "0"}, {"CostKnown", "true"}}},
+		{"settled_pending", jsonObj{{"Status", `"settled"`}, {"Outcome", `"pending"`}}},
+		{"settled_empty_outcome", jsonObj{{"Status", `"settled"`}, {"Outcome", `""`}}},
+		{"settled_empty_outcome_kind_settle", jsonObj{{"Status", `"settled"`}, {"Kind", `"settle"`}, {"Outcome", `""`}}},
+		{"settled_outcome_settle", jsonObj{{"Status", `"settled"`}, {"Outcome", `"settle"`}}},
+		{"recorded", jsonObj{{"Status", `"recorded"`}}},
+		{"recorded_kind_settle", jsonObj{{"Status", `"recorded"`}, {"Kind", `"settle"`}}},
+		{"failed", jsonObj{{"Status", `"failed"`}}},
+		{"invalid", jsonObj{{"Status", `"invalid"`}}},
+		{"pending", jsonObj{{"Status", `"pending"`}}},
+		{"past_cutoff", jsonObj{{"Status", `"past_cutoff"`}}},
+	} {
+		addRawTerm("terminal_reject_digest_ctx_"+ctxCase.name, ctxCase.obj.add("Digest", digestTok).bytes(), false, false, nil, "Digest is rejected on terminal "+ctxCase.name+".")
+	}
+	for _, ctxCase := range []struct {
+		name string
+		obj  jsonObj
+	}{
+		{"settled_refunded", jsonObj{{"Status", `"settled"`}, {"Outcome", `"refunded"`}, {"Cost", "0"}, {"CostKnown", "true"}}},
+		{"settled_released", jsonObj{{"Status", `"settled"`}, {"Outcome", `"released"`}, {"Cost", "0"}, {"CostKnown", "true"}}},
+		{"settled_pending", jsonObj{{"Status", `"settled"`}, {"Outcome", `"pending"`}}},
+		{"settled_empty_outcome", jsonObj{{"Status", `"settled"`}, {"Outcome", `""`}}},
+		{"settled_outcome_settle", jsonObj{{"Status", `"settled"`}, {"Outcome", `"settle"`}}},
+		{"pending", jsonObj{{"Status", `"pending"`}}},
+		{"failed", jsonObj{{"Status", `"failed"`}}},
+		{"invalid", jsonObj{{"Status", `"invalid"`}}},
+		{"won", jsonObj{{"Status", `"won"`}}},
+		{"recorded", jsonObj{{"Status", `"recorded"`}}},
+	} {
+		addRawDisp("disposition_reject_digest_ctx_"+ctxCase.name, ctxCase.obj.add("Digest", digestTok).bytes(), false, false, nil, "Digest is rejected on disposition "+ctxCase.name+".")
+	}
 
 	// Encoding rejections for both public answer types.
 	cases = append(cases, buildEncodingRejectCases("terminal", "TerminalAnswer", termZeroBase.bytes())...)

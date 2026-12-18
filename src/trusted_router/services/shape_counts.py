@@ -837,7 +837,7 @@ def heartbeat_names() -> Callable[[str], bool]:
 def leased_names() -> Callable[[str], bool]:
     return _pattern_check(re.compile(
         OTHER
-        + "|settle(?:_after_close)? wire=(?:async-v1|older) age=(?:live|expired|unknown) seq=(?:0|1|2-9|10\\+)"
+        + "|settle(?:_already_decided)? wire=(?:async-v1|older) age=(?:live|expired|unknown) seq=(?:0|1|2-9|10\\+)"
         + "|authorize async=(?:ticket|ticket_ineligible|not_admitted|false_only|replay|no_header)"
     ))
 

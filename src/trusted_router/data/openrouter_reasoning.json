@@ -1485,6 +1485,12 @@
       "supported_efforts": [],
       "default_effort": null
     },
+    "nex-agi/nex-ic": {
+      "mandatory": false,
+      "default_enabled": false,
+      "supported_efforts": [],
+      "default_effort": null
+    },
     "nousresearch/hermes-4-405b": {
       "mandatory": false,
       "default_enabled": false,
@@ -3417,7 +3423,20 @@
         "xhigh",
         "high",
         "medium",
-        "low"
+        "low",
+        "minimal"
+      ],
+      "default_effort": "medium"
+    },
+    "~google/gemini-helium-latest": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "xhigh",
+        "high",
+        "medium",
+        "low",
+        "minimal"
       ],
       "default_effort": "medium"
     },
@@ -3428,7 +3447,8 @@
         "xhigh",
         "high",
         "medium",
-        "low"
+        "low",
+        "minimal"
       ],
       "default_effort": "medium"
     },

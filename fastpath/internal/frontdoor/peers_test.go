@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -199,7 +200,7 @@ func testARequestWhoseOwnerIsNotReachedGoesThroughAPeer(t *testing.T) {
 	f.peers.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
 	sealed := sealedAt(t, "node-b", "lease-1", "gwa-1")
 	for range 10 {
-		if got := f.door.Settle(ctx, settle(sealed)); got != (TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
+		if got := f.door.Settle(ctx, settle(sealed)); !reflect.DeepEqual(got, TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
 			t.Fatalf("a settle through a peer: %+v", got)
 		}
 	}
@@ -497,6 +498,10 @@ func TestADispositionIsAnsweredWithinTheBudget(t *testing.T) {
 // with time kept for a terminal's append, and room in it for a publish's,
 // an owner's and a peer's full waits and the append's.
 func TestAnAnswerBudgetLeavesRoomForItsSteps(t *testing.T) {
+	bubble.Test(t, testAnAnswerBudgetLeavesRoomForItsSteps)
+}
+
+func testAnAnswerBudgetLeavesRoomForItsSteps(t *testing.T) {
 	f := newDoor(t, 1)
 	cfg := f.door.cfg // a publish's and an owner's wait of a second each, no peers
 	for _, c := range []struct{ answer, append, peer time.Duration }{
@@ -726,7 +731,7 @@ func TestPeersInTheProcess(t *testing.T) {
 		c := door("node-c", Direct{"node-a": f.local}, nil)
 		x := door("node-x", Direct{}, DirectPeers{"node-c": c})
 		got := x.Settle(ctx, settle(sealed))
-		if got != (TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
+		if !reflect.DeepEqual(got, TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
 			t.Fatalf("a settle relayed through node-c: %+v", got)
 		}
 		if _, err := (DirectPeers{}).Terminal(ctx, "node-y", "node-a", OwnerTerminal{}); !errors.Is(err, ErrUnreachable) {

@@ -31,7 +31,7 @@ from trusted_router.services.async_settle import snapshot_projection
 
 LOGGER = "trusted_router.services.shape_counts"
 # Everything a kind may be: fixed words and classes, and nothing else.
-SETTLE = re.compile(r"settle(_after_close)? wire=(async-v1|older) age=(live|expired|unknown) seq=(0|1|2-9|10\+)")
+SETTLE = re.compile(r"settle(_already_decided)? wire=(async-v1|older) age=(live|expired|unknown) seq=(0|1|2-9|10\+)")
 AUTHORIZE = re.compile(r"authorize async=(ticket|ticket_ineligible|not_admitted|false_only|replay|no_header)")
 SETTINGS = Settings(environment="test")
 TTL = SETTINGS.async_settle_ticket_ttl_seconds
@@ -204,7 +204,7 @@ def test_a_settle_its_closed_lease_had_decided_is_counted_apart() -> None:
     leased_wire.settled(_hold(seq=3), wire=leased_wire.WIRE_ASYNC, settings=SETTINGS, arrived_at=_after(1), closed=True)
     leased_wire.settled(_hold(), wire=leased_wire.WIRE_OLDER, settings=SETTINGS, arrived_at=_after(1))
     assert shape_counts.LEASED.pending() == {
-        "settle_after_close wire=older age=live seq=0": 1, "settle_after_close wire=async-v1 age=live seq=2-9": 1,
+        "settle_already_decided wire=older age=live seq=0": 1, "settle_already_decided wire=async-v1 age=live seq=2-9": 1,
         "settle wire=older age=live seq=0": 1,
     }
     assert shape_counts.LEASED.names is not None
@@ -437,7 +437,7 @@ def test_the_older_wire_reads_the_arrival_before_it_asks_the_lease(
 
 # What a closed lease answers when a settle's earlier try already landed:
 # settled, with outcome settled. A closed lease's zero reap (SnapshotSeq 0) is
-# recorded as a refund and is not counted as settle or settle_after_close.
+# recorded as a refund and is not counted as settle or settle_already_decided.
 SETTLED_AT_CLOSE = {"Status": "settled", "Outcome": "settled", "Cost": 306, "CostKnown": True}
 ZERO_REAP_AT_CLOSE = {
     "Status": "settled", "Outcome": "reaped_snapshot", "Cost": 0, "CostKnown": True, "SnapshotSeq": 0,
@@ -453,7 +453,7 @@ def test_a_settle_its_closed_lease_had_reaped_is_not_counted_as_one_that_won(doo
     )["data"]
     hold = store.get_gateway_authorization(authorized["authorization_id"])
     assert data["settled"] is True and hold is not None and hold.settled
-    assert _settles() == {"settle_after_close wire=older age=live seq=0": 1}
+    assert _settles() == {"settle_already_decided wire=older age=live seq=0": 1}
 
     zero_auth = _authorize(key)
     door.answers["/v1/settle"] = ZERO_REAP_AT_CLOSE
@@ -463,7 +463,7 @@ def test_a_settle_its_closed_lease_had_reaped_is_not_counted_as_one_that_won(doo
     zero_hold = store.get_gateway_authorization(zero_auth["authorization_id"])
     assert zero_data["settled"] is False and zero_data["finalization_outcome"] == "refunded"
     assert zero_hold is not None and zero_hold.settled and zero_hold.zero_reap_at is not None
-    assert _settles() == {"settle_after_close wire=older age=live seq=0": 1}
+    assert _settles() == {"settle_already_decided wire=older age=live seq=0": 1}
 
 
 def test_a_settle_the_drain_finishes_after_its_lease_closed_is_counted_apart(
@@ -484,7 +484,7 @@ def test_a_settle_the_drain_finishes_after_its_lease_closed_is_counted_apart(
     assert settled_drain["recovered_micro"] == 306
     assert settled_drain["outcomes"] == {"settled_now": 1}
     assert pilot._pending_intents(database, authorized["authorization_id"])[0]["status"] == "done"
-    assert _settles() == {"settle_after_close wire=older age=live seq=0": 1}
+    assert _settles() == {"settle_already_decided wire=older age=live seq=0": 1}
 
     caplog.clear()
     zero_auth = _authorize(key)
@@ -501,7 +501,7 @@ def test_a_settle_the_drain_finishes_after_its_lease_closed_is_counted_apart(
     assert pilot._pending_intents(database, zero_auth["authorization_id"])[0]["status"] == "done"
     zero_hold = store.get_gateway_authorization(zero_auth["authorization_id"])
     assert zero_hold is not None and zero_hold.finalization_outcome == "refunded"
-    assert _settles() == {"settle_after_close wire=older age=live seq=0": 1}
+    assert _settles() == {"settle_already_decided wire=older age=live seq=0": 1}
 
 
 @pytest.mark.parametrize(

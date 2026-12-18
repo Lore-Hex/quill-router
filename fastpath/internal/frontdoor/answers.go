@@ -40,9 +40,9 @@ const (
 	// Recorded: the terminal is durable and the lease's order decides its
 	// outcome, today's intent_durable (§4.5).
 	Recorded Status = "recorded"
-	// Settled: the lease is closed, so the drain log refused the terminal,
-	// and the authorization's disposition answers (§4.5), as today's
-	// already_settled does.
+	// Settled: the authorization's disposition answers (§4.5), as today's
+	// already_settled does, when a closed lease refuses the append, or when
+	// the authorization had a drain-log row already and its record is written.
 	Settled Status = "settled"
 	// PastCutoff is an owner's answer to a terminal it may never publish:
 	// past its cutoff, or for a lease it does not hold. The front door
@@ -113,10 +113,18 @@ type OwnerTerminal struct {
 	Kind   record.Kind
 	Charge int64
 	Digest []byte
+	// Origin, PublishBegan and PublishAcked are a settle's origin and its
+	// full record's publish interval (UTC, paired, acked not before began),
+	// omitted when empty or zero, and sent only while Config.SendOrigin is
+	// on. None is allowed on a refund.
+	Origin       string    `json:",omitempty"`
+	PublishBegan time.Time `json:",omitzero"`
+	PublishAcked time.Time `json:",omitzero"`
 }
 
 // OwnerTerminalAnswer is an owner's answer to a terminal: Won with the
-// winner's kind and charge, and a reap's heartbeat (TerminalAnswer),
+// winner's kind and charge, a reap's heartbeat (TerminalAnswer), and for a
+// settle or a reap the winning full record's SHA-256 (Config.AnswerDigest);
 // Recorded, PastCutoff, Invalid or Failed.
 type OwnerTerminalAnswer struct {
 	Status      Status
@@ -124,6 +132,7 @@ type OwnerTerminalAnswer struct {
 	Charge      int64
 	SnapshotSeq *int64               `json:",omitempty"`
 	Snapshot    *record.ReapSnapshot `json:",omitempty"`
+	Digest      []byte               `json:",omitempty"`
 }
 
 // Owners reaches owners by address: a node's own, or another node's over

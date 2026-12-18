@@ -167,6 +167,18 @@ ensure_column tr_gateway_authorization zero_reap_at \
 ensure_column tr_gateway_authorization finalized_generation_id \
   "STRING(128)"
 
+# Step 6 (sections 4.1 and 4.3). lease_mark is written once at admission and
+# never changed: a row with a mark is one whose settle's records are the
+# auditor's to write, and its value names every mark the row has. A row with
+# none is Python's, as every row is today. settle_origins says where a marked
+# row's winning settle came from (its route and wire, the drain or the edge),
+# then every other origin its record had by the time the auditor wrote the
+# row. Nullable, no default, for the reason above.
+ensure_column tr_gateway_authorization lease_mark \
+  "STRING(16)"
+ensure_column tr_gateway_authorization settle_origins \
+  "ARRAY<STRING(32)>"
+
 # "Does an open row still name this lease" is a seek on (lease, settled =
 # false). The entry moves when its row settles, in whatever transaction sets
 # settled, so no writer can forget to clear it, and no column is derived.
@@ -193,6 +205,18 @@ else
   log "tr_gateway_authorization_by_zero_reap: created"
 fi
 wait_index_read_write tr_gateway_authorization_by_zero_reap
+
+# The open marked rows: a seek on (a mark's value, settled = false), one for
+# each value a mark may have, before any release that cannot finish one. The
+# entry moves when its row settles, in whatever transaction sets settled.
+if index_exists tr_gateway_authorization_by_mark; then
+  log "tr_gateway_authorization_by_mark: already present"
+else
+  apply_ddl "CREATE NULL_FILTERED INDEX tr_gateway_authorization_by_mark
+    ON tr_gateway_authorization (lease_mark, settled)"
+  log "tr_gateway_authorization_by_mark: created"
+fi
+wait_index_read_write tr_gateway_authorization_by_mark
 
 if table_exists spend_lease_scope_arbitration; then
   log "spend_lease_scope_arbitration: already present"

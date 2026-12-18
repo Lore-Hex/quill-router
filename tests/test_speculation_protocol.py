@@ -7,11 +7,11 @@ import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from time import perf_counter
 from typing import Any
 
 import pytest
 
+from tests.speculation_equality_work import equal_alone
 from trusted_router import speculation_protocol as protocol
 
 FIXTURES = Path(__file__).parent / "fixtures" / "speculation_v1"
@@ -167,23 +167,30 @@ def test_numeric_limits_are_interpreter_independent() -> None:
 
 @contextmanager
 def equality_work_budget(limit: int = 100_000) -> Iterator[None]:
-    """Bound comparison work deterministically, including under cycle/DAG mutants."""
+    """Bound each comparison's work by the lines it runs, not by how long it
+    takes: its own, and ten times as many with those of what it calls. All of
+    them together have five times that."""
     previous = sys.gettrace()
-    lines = 0
-    deadline = perf_counter() + 5
     code = protocol._equal.__code__
+    depth = own = lines = total = 0
 
     def trace(frame: Any, event: str, arg: Any) -> Any:
-        nonlocal lines
-        if frame.f_code is code:
-            if event == "call":
-                lines = 0
-            elif event == "line":
-                lines += 1
-                assert perf_counter() < deadline, "comparison exceeded five seconds"
-                assert lines <= limit, "comparison exceeded its linear work budget"
-            return trace
-        return None
+        nonlocal depth, own, lines, total
+        if not depth:
+            if frame.f_code is not code or event != "call":
+                return None
+            own = lines = 0
+        if event == "call":
+            depth += 1
+        elif event == "return":
+            depth -= 1
+        elif event == "line":
+            own += frame.f_code is code
+            lines += 1
+            total += 1
+            assert own <= limit and lines <= 10 * limit, "comparison exceeded its linear work budget"
+            assert total <= 50 * limit, "the comparisons exceeded their work budget"
+        return trace
 
     sys.settrace(trace)
     try:
@@ -251,8 +258,8 @@ def test_equality_one_sided_sharing() -> None:
     child = {"value": []}
     assert protocol._equal([child], [child]) is True
     # Identities may also cross positions without repetition WITHIN either tree.
-    a: list[Any] = []
-    b: list[Any] = []
+    a: list[Any] = [1]
+    b: list[Any] = [1]
     assert protocol._equal([a, b], [b, a]) is True
 
 
@@ -265,8 +272,8 @@ def test_equality_rings() -> None:
 
     for right_size in (801, 800):
         left, right = ring(800), ring(right_size)
-        # A missing identity guard fails within bounded work AND wall time,
-        # including when the mutation harness calls this test without pytest.
+        # A missing identity guard fails within bounded work, including when
+        # the mutation harness calls this test without pytest.
         with equality_work_budget(30_000):
             assert protocol._equal(left, right) is False
 
@@ -291,23 +298,14 @@ def test_equality_cross_dag() -> None:
         assert protocol._equal(right, left) is False
 
 
-def test_equality_wide_million_nodes() -> None:
-    # One million distinct containers per input, including the root.
-    left = [[] for _ in range(999_999)]
-    right = [[] for _ in range(999_999)]
-    started = perf_counter()
-    assert protocol._equal(left, right) is True
-    assert perf_counter() - started < 30
-
-
-def test_equality_depth_100000() -> None:
-    left: Any = 0
-    right: Any = 0
-    for _ in range(100_000):
-        left, right = [left], [right]
-    started = perf_counter()
-    assert protocol._equal(left, right) is True
-    assert perf_counter() - started < 10
+def test_equality_of_millions_ends() -> None:
+    """A second or two of work for each shape. If each node, or each container, cost
+    a little more than the one before it, in whatever way, it would take many minutes."""
+    for shape, nodes in (
+        ("scalars", 4_000_000), ("wide", 2_000_000), ("lists", 2_000_000),
+        ("dicts", 1_000_000), ("keys", 2_000_000), ("deep", 1_000_000),
+    ):
+        assert equal_alone(protocol, shape, nodes) is True, shape
 
 
 def test_equality_member_order_and_scalar_types() -> None:

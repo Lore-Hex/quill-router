@@ -154,7 +154,9 @@ CREATE TABLE tr_gateway_authorization (
     gateway_request_id STRING(37),
     lease_id STRING(32),
     zero_reap_at TIMESTAMP OPTIONS (allow_commit_timestamp=true),
-    finalized_generation_id STRING(128)
+    finalized_generation_id STRING(128),
+    lease_mark STRING(16),
+    settle_origins ARRAY<STRING(32)>
   ) PRIMARY KEY (authorization_id);
 
 -- Production's index of the leased rows by their lease and whether they have
@@ -175,6 +177,12 @@ CREATE NULL_FILTERED INDEX tr_gateway_authorization_by_lease
 -- none is left asks for one entry here.
 CREATE NULL_FILTERED INDEX tr_gateway_authorization_by_zero_reap
     ON tr_gateway_authorization (zero_reap_at);
+
+-- Production's index of the marked rows, those whose settle's records are the
+-- auditor's to write (section 4.1), by mark and whether they have settled:
+-- the open ones are counted by a seek on (a mark's value, settled = false).
+CREATE NULL_FILTERED INDEX tr_gateway_authorization_by_mark
+    ON tr_gateway_authorization (lease_mark, settled);
 
 -- Production's entity table, as scripts/deploy/infra.sh creates
 -- it, word for word: the edge reads an enclave's registered boot from it
@@ -375,7 +383,7 @@ CREATE INDEX tr_lease_winners_by_work ON tr_lease_winners (work_done_at);
 -- whoever appends it and reused on that append's retries. Rows are read in
 -- the order of their commit, then their ID, since two appends can share a
 -- commit timestamp. door_raise is the raise the append or the reap made
--- (§4.2).
+-- (§4.2): only an authorization's first row in the lease raises it.
 CREATE TABLE tr_lease_drain (
   workspace_id STRING(64) NOT NULL,
   lease_id STRING(32) NOT NULL,
@@ -395,6 +403,17 @@ CREATE TABLE tr_lease_drain (
   CONSTRAINT tr_lease_drain_kind CHECK (kind IN ('settle', 'refund', 'reap')),
 ) PRIMARY KEY (workspace_id, lease_id, authorization_id, record_id),
   INTERLEAVE IN PARENT tr_lease ON DELETE CASCADE;
+
+-- Where a settle came from, its route and wire, the drain or the edge, and
+-- when its full record was published: from when the front door began to when
+-- Pub/Sub acknowledged it, which bounds the archive files a repair reads
+-- (docs/design/fast-admission-terminals.md, section 4.3). A settle's alone,
+-- and NULL on one appended without a full record. No index stores them: a
+-- row's few readers take them from the row. Added to the table after it was
+-- first applied, as are the staged record's origins below.
+ALTER TABLE tr_lease_drain ADD COLUMN origin STRING(32);
+ALTER TABLE tr_lease_drain ADD COLUMN publish_began TIMESTAMP;
+ALTER TABLE tr_lease_drain ADD COLUMN publish_acked TIMESTAMP;
 
 CREATE INDEX tr_lease_drain_by_commit ON tr_lease_drain (workspace_id, lease_id, commit_ts, record_id)
   STORING (kind, charge, estimate, door_raise, record_digest, money, snapshot_owner_seq, cause),
@@ -431,7 +450,32 @@ CREATE TABLE tr_lease_staged (
   publish_time TIMESTAMP NOT NULL,
 ) PRIMARY KEY (authorization_id, record_digest);
 
+-- The origins of every message that carried this record, which the stager
+-- merges (section 4.3): the same settle makes the same bytes on every path.
+ALTER TABLE tr_lease_staged ADD COLUMN origins ARRAY<STRING(32)>;
+
 CREATE INDEX tr_lease_staged_by_lease ON tr_lease_staged (workspace_id, lease_id);
+
+-- The winners the auditor could not write to their rows (section 4.4): a
+-- record that never came, cannot be read or is not its row's, or a row that
+-- is missing or settled otherwise. winner is the pack's entry, with its
+-- digest, origin and publish interval; record is the staged record, if there
+-- was one. searched_to is the last archive file the repair worker has read,
+-- so it resumes after it. Not a child of the lease, so it does not expire
+-- with it, and no policy deletes a row: the transaction that settles the
+-- authorization from here does, or a person. Empty while all is well, and
+-- as large as what went wrong otherwise, so it is read a page at a time, by
+-- key.
+CREATE TABLE tr_lease_quarantine (
+  authorization_id STRING(64) NOT NULL,
+  workspace_id STRING(64) NOT NULL,
+  lease_id STRING(32) NOT NULL,
+  reason STRING(32) NOT NULL,
+  winner BYTES(MAX) NOT NULL,
+  record BYTES(MAX),
+  searched_to STRING(1024),
+  quarantined_at TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp=true),
+) PRIMARY KEY (authorization_id);
 
 -- The workspaces the fast path may grant leases for: the production
 -- rollout's switch (docs/design/fast-admission-production-rollout.md, W1).
