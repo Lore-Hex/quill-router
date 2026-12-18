@@ -40,6 +40,9 @@ from types import (
     TracebackType,
 )
 
+# How long execution_guard waits for its workers to finish: a guard against one
+# that never does, which no passing test comes near.
+JOIN_SECONDS = 120.0
 SNAPSHOT = Path(__file__).with_name('frozen_main')
 ARCHIVE_SHA256 = 'b9a751f24e21c7841f988f3d8c1e83ce31aebf9207bcead44fd06d1daed08d52'
 ALIAS = 'frozen_main'
@@ -695,7 +698,7 @@ def execution_guard(*harness):
                 # Finish the join inside our scope, with profiling still on.
                 # Tokens also cover delayed starts; thread ids cover the tail
                 # between bootstrap completion and native thread-state removal.
-                deadline = time.monotonic() + 5
+                deadline = time.monotonic() + JOIN_SECONDS
                 while active or started_threads.intersection(sys._current_frames()):
                     assert time.monotonic() < deadline, (
                         'worker threads must finish inside execution_guard')

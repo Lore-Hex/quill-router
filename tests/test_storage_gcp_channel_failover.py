@@ -2,8 +2,10 @@
 
 The unit tests drive a FailoverChannel over fake channels with a fake clock
 and run each probe round inline. The local-server tests use real gRPC on
-127.0.0.1: a server that stops answering on one chosen connection while the
+127.0.0.1: a server that answers no call on one chosen connection while the
 connection stays open, which is the shape of the November 10 and 12 stalls.
+Its calls there end as a deadline ends them, DEADLINE_EXCEEDED, but at once:
+no test waits for real time to pass, and none has a deadline it could miss.
 The SDK tests build a real google-cloud-spanner client offline: its lanes are
 fakes that answer like Spanner, or real channels that are never asked to
 connect. Nothing in this file leaves the machine.
@@ -11,14 +13,15 @@ connect. Nothing in this file leaves the machine.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import gc
 import logging
+import queue
 import threading
-import time
 from collections.abc import Callable, Iterator
 from concurrent import futures
-from types import SimpleNamespace
+from types import FunctionType, ModuleType, SimpleNamespace
 from typing import Any
 
 import grpc
@@ -30,6 +33,7 @@ from trusted_router.storage_gcp_channel_failover import (
     FAILOVER_INTERVAL_SECONDS,
     OWN_CONNECTION,
     PROBE_INTERVAL_SECONDS,
+    PROBE_TIMEOUT_SECONDS,
     RETIRE_AFTER_SECONDS,
     STALL_SECONDS,
     ChannelProbe,
@@ -37,13 +41,18 @@ from trusted_router.storage_gcp_channel_failover import (
 )
 
 LOGGER = "trusted_router.storage_gcp_channel_failover"
-PRIVATE_TEXT = "ya29.private-token from https://spanner.private:443"
+PRIVATE = "q7zxjwk"  # no other thread of the process prints this
+PRIVATE_TEXT = f"ya29.{PRIVATE}-token from https://{PRIVATE}.{PRIVATE}:443"
 EXECUTE_SQL = "/google.spanner.v1.Spanner/ExecuteSql"
 STREAMING_SQL = "/google.spanner.v1.Spanner/ExecuteStreamingSql"
 PROBE = ChannelProbe(method="/probe", request=b"probe")
 OK = grpc.StatusCode.OK
 DEADLINE = grpc.StatusCode.DEADLINE_EXCEEDED
 NOT_FOUND = grpc.StatusCode.NOT_FOUND
+# Seconds of real time that no passing test comes near.
+GUARD = 120.0
+# A request whose call is given no time.
+NO_TIME = b"no time"
 
 
 class _Call(grpc.RpcError, grpc.Call, grpc.Future):
@@ -53,6 +62,9 @@ class _Call(grpc.RpcError, grpc.Call, grpc.Future):
         self._code = code
         self._response = response
         self._callbacks: list[Callable[[Any], None]] = []
+        self.timeout: Any = None
+        self.now: Callable[[], float] = lambda: 0.0
+        self.sent_at = 0.0
 
     def finish(self, code: Any, response: Any = None) -> None:
         self._code, self._response = code, response
@@ -110,7 +122,12 @@ class _Call(grpc.RpcError, grpc.Call, grpc.Future):
         return self._code is None
 
     def time_remaining(self) -> Any:
-        return None
+        # As in gRPC: None for a call sent without a deadline, whatever ended it.
+        if self.timeout is None:
+            return None
+        if self._code == DEADLINE:
+            return 0.0
+        return max(0.0, self.sent_at + self.timeout - self.now())
 
     def add_callback(self, callback: Any) -> bool:
         return False
@@ -124,7 +141,11 @@ class _Callable:
 
     def _send(self, request: Any, timeout: Any = None, metadata: Any = None, **_: Any) -> _Call:
         self._channel.sent.append((self._method, request, timeout))
-        return self._channel.reply(self._method, request)
+        self._channel.metadata.append(metadata)
+        sent_at = self._channel.now()
+        call = self._channel.reply(self._method, request)
+        call.timeout, call.sent_at, call.now = timeout, sent_at, self._channel.now
+        return call
 
     def __call__(self, request: Any, *args: Any, **kwargs: Any) -> Any:
         call = self._send(request, *args, **kwargs)
@@ -141,9 +162,11 @@ class _Callable:
 class _Channel:
     """One real channel's worth of behavior; ``reply`` decides each answer."""
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, now: Callable[[], float] = lambda: 0.0) -> None:
         self.name = name
+        self.now = now
         self.sent: list[tuple[str, Any, Any]] = []
+        self.metadata: list[Any] = []
         self.subscribed: list[tuple[Any, bool]] = []
         self.closed = False
         self.reply: Callable[[str, Any], _Call] = lambda method, request: _Call(OK, method)
@@ -198,7 +221,7 @@ def rig() -> Iterator[_Rig]:
     scheduled: list[tuple[float, Callable[[], None]]] = []
 
     def create() -> _Channel:
-        channels.append(_Channel(f"channel-{len(channels)}"))
+        channels.append(_Channel(f"channel-{len(channels)}", lambda: clock.now))
         return channels[-1]
 
     channel = FailoverChannel(
@@ -211,23 +234,63 @@ def rig() -> Iterator[_Rig]:
     yield _Rig(channel=channel, channels=channels, clock=clock, scheduled=scheduled)
 
 
-def _messages(caplog: Any) -> list[str]:
-    return [record.getMessage() for record in caplog.records if record.name == LOGGER]
+@pytest.fixture(autouse=True)
+def _emitted(caplog: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keeps each record with its thread: a thread's name and ident may be another's."""
+    emitted: list[tuple[threading.Thread, logging.LogRecord]] = []
+    print_ = caplog.handler.format
+
+    def note(record: logging.LogRecord) -> str:
+        emitted.append((threading.current_thread(), record))
+        return print_(record)
+
+    monkeypatch.setitem(vars(caplog.handler), "format", note)
+    monkeypatch.setitem(vars(caplog.handler), "emitted", emitted)
 
 
-def _fail(call: Any, times: int = 1, rig: _Rig | None = None) -> None:
+def _logged(caplog: Any, rounds: _Rounds | None = None) -> list[logging.LogRecord]:
+    """What this thread has logged in this phase, and the probe ``rounds`` on theirs."""
+    ours = [threading.current_thread(), *(rounds.threads if rounds else ())]
+    kept = {id(record) for record in caplog.records}
+    return [
+        record
+        for thread, record in caplog.handler.emitted
+        if thread in ours and id(record) in kept
+    ]
+
+
+def _records(caplog: Any, rounds: _Rounds | None = None) -> list[logging.LogRecord]:
+    return [record for record in _logged(caplog, rounds) if record.name == LOGGER]
+
+
+def _messages(caplog: Any, rounds: _Rounds | None = None) -> list[str]:
+    return [record.getMessage() for record in _records(caplog, rounds)]
+
+
+def _fail(
+    call: Any, times: int = 1, rig: _Rig | None = None, timeout: float = 0.5, gap: float = 0.5
+) -> None:
     for _ in range(times):
         if rig is not None:
-            rig.tick(0.5)
+            rig.tick(gap)
         with pytest.raises(grpc.RpcError):
-            call(b"request", timeout=0.5)
+            call(b"request", timeout=timeout)
 
 
+# A call may end a little after its deadline, as gRPC's client has it.
+@pytest.mark.parametrize("timeout, took", [(0.5, 0.0), (0.2, 0.25)])
 def test_fails_over_after_deadlines_in_a_row_when_only_the_standby_answers(
-    rig: _Rig, caplog: Any
+    rig: _Rig, caplog: Any, timeout: float, took: float
 ) -> None:
     active, standby = rig.channels
-    active.reply = _silent
+    # The stall is a second, from the first call's start to the third one's end.
+    gap = (1.0 - 3 * took) / 2
+
+    def silent(_method: str, _request: Any) -> _Call:
+        rig.tick(took)
+        return _Call(DEADLINE)
+
+    active.reply = silent
     standby.reply = _answers_probe
     call = rig.channel.unary_unary(EXECUTE_SQL)
 
@@ -236,12 +299,12 @@ def test_fails_over_after_deadlines_in_a_row_when_only_the_standby_answers(
         return _Call(DEADLINE)
 
     with caplog.at_level(logging.INFO, logger=LOGGER):
-        _fail(call, 2, rig)
+        _fail(call, 2, rig, timeout, gap)
         assert len(rig.channels) == 2
         active.reply = lambda method, request: (
-            slow_probe(method, request) if method == PROBE.method else _Call(DEADLINE)
+            slow_probe(method, request) if method == PROBE.method else silent(method, request)
         )
-        _fail(call, 1, rig)
+        _fail(call, 1, rig, timeout, gap)
 
     # The multicallable made before the move now reaches the standby: GAPIC
     # keeps its stubs, so the choice is made per call.
@@ -252,7 +315,7 @@ def test_fails_over_after_deadlines_in_a_row_when_only_the_standby_answers(
         "spanner channel failover client=primary reason=deadline_streak stalled_ms=1000 "
         "waiting=0 deadline_streak=3 probe_ms=200 failovers=1"
     ]
-    (record,) = caplog.records
+    (record,) = _logged(caplog)
     assert record.levelno == logging.WARNING
     # A new standby is built, and the old channel is closed after the grace period.
     assert len(rig.channels) == 3
@@ -307,7 +370,7 @@ def test_spanner_wide_silence_never_moves_traffic(rig: _Rig, caplog: Any) -> Non
         "spanner channel probe kept client=primary reason=deadline_streak standby=silent "
         "active=silent stalled_ms=1000 probe_ms=0"
     ]
-    assert caplog.records[0].levelno == logging.INFO
+    assert _logged(caplog)[0].levelno == logging.INFO
 
 
 def test_a_connection_that_answers_the_probe_keeps_its_traffic(rig: _Rig, caplog: Any) -> None:
@@ -406,16 +469,106 @@ def test_a_future_that_ends_ok_is_an_answer_and_leaves_nothing_in_flight(rig: _R
     assert lane.deadline_streak == 0
 
 
-def test_a_stream_that_reaches_its_deadline_extends_the_streak(rig: _Rig) -> None:
+@pytest.mark.parametrize("seconds", [7.25, 0.5, 0.2, 0.0, None])
+def test_every_kind_of_call_keeps_the_callers_deadline_and_metadata(rig: _Rig, seconds: Any) -> None:
+    """gRPC ends a call at the deadline it is given, and never without one."""
+    rig.channel.unary_unary(EXECUTE_SQL)(b"a", timeout=seconds, metadata=(("k", "1"),))
+    rig.channel.unary_unary(EXECUTE_SQL).with_call(b"b", timeout=seconds, metadata=(("k", "2"),))
+    rig.channel.unary_unary(EXECUTE_SQL).future(b"c", timeout=seconds, metadata=(("k", "3"),))
+    rig.channel.unary_stream(STREAMING_SQL)(b"d", timeout=seconds, metadata=(("k", "4"),))
+    # Each argument goes through on its own, too.
+    rig.channel.unary_unary(EXECUTE_SQL)(b"e", timeout=seconds)
+    rig.channel.unary_unary(EXECUTE_SQL).with_call(b"f", timeout=seconds)
+    rig.channel.unary_unary(EXECUTE_SQL).future(b"g", timeout=seconds)
+    rig.channel.unary_stream(STREAMING_SQL)(b"h", timeout=seconds)
+    assert rig.channels[0].sent == [
+        (EXECUTE_SQL, b"a", seconds),
+        (EXECUTE_SQL, b"b", seconds),
+        (EXECUTE_SQL, b"c", seconds),
+        (STREAMING_SQL, b"d", seconds),
+        (EXECUTE_SQL, b"e", seconds),
+        (EXECUTE_SQL, b"f", seconds),
+        (EXECUTE_SQL, b"g", seconds),
+        (STREAMING_SQL, b"h", seconds),
+    ]
+    assert rig.channels[0].metadata == [(("k", number),) for number in "1234"] + [None] * 4
+
+
+@pytest.mark.parametrize("standby_answers", [True, False])
+@pytest.mark.parametrize("seconds", [PROBE_TIMEOUT_SECONDS, 0.5, 30.25])
+def test_a_probe_is_waited_for_a_second_past_its_deadline(
+    rig: _Rig, caplog: Any, seconds: float, standby_answers: bool
+) -> None:
+    """The deadline ends a probe that nothing answers. A shorter wait would take
+    an answer in its last second for silence, and the standby's silence for a
+    fault of the probe."""
+    waits: list[tuple[str, Any]] = []
+
+    class Probe(_Call):
+        def __init__(self, name: str) -> None:
+            super().__init__(None)
+            self.name = name
+            # Its own deadline ends it, a little late, as gRPC's client does.
+            self.ends = rig.clock.now + seconds + 0.25
+
+        def result(self, timeout: Any = None) -> Any:
+            waits.append((self.name, timeout))
+            if self.name == "standby" and standby_answers:
+                self.finish(OK)
+            else:
+                rig.tick(max(0.0, self.ends - rig.clock.now))
+                self.finish(DEADLINE)
+            return super().result(timeout)
+
+        def details(self) -> str:
+            return "Deadline Exceeded"
+
+    rig.channel._probe = dataclasses.replace(PROBE, timeout=seconds)
+    active, standby = rig.channels
+    active.reply = lambda method, _request: (
+        Probe("active") if method == PROBE.method else _Call(DEADLINE)
+    )
+    standby.reply = lambda _method, _request: Probe("standby")
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        _fail(rig.channel.unary_unary(EXECUTE_SQL), 3, rig)
+
+    (message,) = _messages(caplog)
+    # The two run at once, so two silent ones take no longer than one.
+    took = f" probe_ms={round((seconds + 0.25) * 1000)}"
+    if standby_answers:
+        assert rig.channel._active.channel is standby
+        assert took + " " in message
+    else:
+        assert rig.channel._active.channel is active
+        assert message == (
+            "spanner channel probe kept client=primary reason=deadline_streak "
+            f"standby=silent active=silent stalled_ms=1000{took}"
+        )
+    assert active.sent[-1] == standby.sent[0] == (PROBE.method, PROBE.request, seconds)
+    assert waits == [("standby", seconds + 1.0), ("active", seconds + 1.0)]
+
+
+# Its end may be told a little after its deadline.
+@pytest.mark.parametrize("seconds, took", [(None, 0.0), (0.5, 0.75)])
+def test_a_stream_that_reaches_its_deadline_extends_the_streak(
+    rig: _Rig, seconds: float | None, took: float
+) -> None:
     active, standby = rig.channels
     standby.reply = _answers_probe
     pending = _Call(code=None)
     active.reply = lambda method, request: pending if method == STREAMING_SQL else _Call(DEADLINE)
     _fail(rig.channel.unary_unary(EXECUTE_SQL), 2, rig)
-    rig.channel.unary_stream(STREAMING_SQL)(b"request")
+    rig.channel.unary_stream(STREAMING_SQL)(b"request", timeout=seconds)
 
+    first = rig.channel._active
+    assert len(first.inflight) == 1
+
+    rig.tick(took)
     pending.finish(DEADLINE)
 
+    assert pending.time_remaining() == (None if seconds is None else 0.0)
+    assert first.inflight == {}
+    assert first.channel is active
     assert rig.channel._active.channel is standby
 
 
@@ -575,10 +728,10 @@ def test_lines_carry_fixed_words_and_numbers_only(rig: _Rig, caplog: Any) -> Non
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
         _fail(rig.channel.unary_unary(EXECUTE_SQL), 3, rig)
 
-    ours = [record for record in caplog.records if record.name == LOGGER]
+    ours = _records(caplog)
     assert len(ours) == 1
     assert all(record.exc_info is None and record.stack_info is None for record in ours)
-    assert "private" not in caplog.text
+    assert PRIVATE not in caplog.text
     assert all(isinstance(arg, str | int) for record in ours for arg in record.args or ())
 
 
@@ -614,6 +767,28 @@ def test_lines_stay_readable_on_the_settle_drain_worker(
     finally:
         cleanup()
     assert _messages(caplog) == [expected]
+
+
+def test_what_is_scheduled_runs_on_a_daemon_timer_of_its_delay() -> None:
+    """A timer that is no daemon would hold up the exit of the process."""
+    started: list[tuple[float, Any, bool]] = []
+
+    class Timer(threading.Timer):
+        def start(self) -> None:
+            started.append((self.interval, self.function, self.daemon))
+
+    # The function on its own names: the module's channels keep their timers.
+    schedule = FunctionType(
+        failover._schedule.__code__,
+        {**vars(failover), "threading": SimpleNamespace(Timer=Timer)},
+    )
+
+    def target() -> None:
+        raise AssertionError("ran before its delay")
+
+    schedule(65.0, target)
+
+    assert started == [(65.0, target, True)]
 
 
 def test_close_closes_every_channel(rig: _Rig) -> None:
@@ -664,7 +839,7 @@ def test_a_failed_replacement_is_built_by_the_next_round(caplog: Any) -> None:
     assert _messages(caplog)[1] == (
         "spanner channel standby unavailable client=primary error_class=RuntimeError"
     )
-    assert "private" not in caplog.text
+    assert PRIVATE not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -717,7 +892,7 @@ def test_a_failed_bind_on_the_failover_client_is_retried_on_the_sdks(caplog: Any
     assert _messages(caplog) == [
         "spanner channel failover dropped client=primary error_class=RuntimeError"
     ]
-    assert "private" not in caplog.text
+    assert PRIVATE not in caplog.text
 
 
 def test_a_failed_bind_without_failover_is_the_callers() -> None:
@@ -750,14 +925,15 @@ def test_install_never_raises(caplog: Any) -> None:
 
 
 class _Server(grpc.GenericRpcHandler):
-    """Answers until told to hold every stream on some connections, open and silent."""
+    """Answers until told to answer no call on some connections, which stay open."""
 
     def __init__(self) -> None:
         self.peers: list[str] = []
         self.stuck: set[str] = set()
         self.stuck_everywhere = False
         self.release = threading.Event()
-        self._server = grpc.server(futures.ThreadPoolExecutor(max_workers=32))
+        self._workers = futures.ThreadPoolExecutor(max_workers=32)
+        self._server = grpc.server(self._workers)
         self._server.add_generic_rpc_handlers((self,))
         self.target = f"127.0.0.1:{self._server.add_insecure_port('127.0.0.1:0')}"
         self._server.start()
@@ -765,34 +941,49 @@ class _Server(grpc.GenericRpcHandler):
     def service(self, details: Any) -> Any:
         if details.method == "/test/Stream":
             return grpc.unary_stream_rpc_method_handler(self._stream)
+        if details.method == "/test/HalfStream":
+            return grpc.unary_stream_rpc_method_handler(self._half_stream)
         if details.method == "/test/Probe":
             return grpc.unary_unary_rpc_method_handler(self._probe)
         return grpc.unary_unary_rpc_method_handler(self._call)
 
-    def _hold(self, context: Any) -> None:
+    def _arrive(self, context: Any) -> None:
         peer = context.peer()
-        self.peers.append(peer)
-        if self.stuck_everywhere or peer in self.stuck:
-            # Past the caller's deadline: it gives up before this answers.
-            self.release.wait(min((context.time_remaining() or 10.0) + 1.0, 10.0))
+        if peer:
+            self.peers.append(peer)
+        # A call that its own deadline ended on the way here has no peer.
+        if not peer or self.stuck_everywhere or peer in self.stuck:
+            # What the caller sees once its deadline has passed.
+            context.abort(DEADLINE, "held past the deadline")
 
     def _call(self, request: bytes, context: Any) -> bytes:
-        self._hold(context)
+        if request == NO_TIME:
+            # Only the caller's own deadline may end it.
+            assert self.release.wait(GUARD)
+        self._arrive(context)
         return request
 
     def _stream(self, request: bytes, context: Any) -> Iterator[bytes]:
-        self._hold(context)
+        self._arrive(context)
         yield request
+        yield context.peer().encode()
+
+    def _half_stream(self, request: bytes, context: Any) -> Iterator[bytes]:
+        """One message, then nothing until the test lets the deadline come."""
+        self._arrive(context)
         yield request
+        assert self.release.wait(GUARD)
+        context.abort(DEADLINE, "held past the deadline")
 
     def _probe(self, request: bytes, context: Any) -> bytes:
-        self._hold(context)
+        self._arrive(context)
         context.abort(grpc.StatusCode.NOT_FOUND, "no such session")
         return b""
 
     def stop(self) -> None:
         self.release.set()
-        self._server.stop(0)
+        assert self._server.stop(0).wait(GUARD)
+        self._workers.shutdown()
 
 
 @pytest.fixture
@@ -802,77 +993,141 @@ def server() -> Iterator[_Server]:
     running.stop()
 
 
-def _local(server: _Server, options: list[Any]) -> FailoverChannel:
-    create = functools.partial(grpc.insecure_channel, server.target, options=options)
-    return FailoverChannel(create, ChannelProbe(method="/test/Probe", request=b"", timeout=0.5))
+class _Local(FailoverChannel):
+    """Over real channels, on a clock that stands still, so that a slow machine
+    never looks like a stall. Keeps the status of every call that has ended."""
+
+    def __init__(self, server: _Server, rounds: _Rounds, options: list[Any]) -> None:
+        self.ended: queue.Queue[Any] = queue.Queue()
+        super().__init__(
+            functools.partial(grpc.insecure_channel, server.target, options=options),
+            ChannelProbe(method="/test/Probe", request=b"", timeout=GUARD),
+            clock=lambda: 1000.53125,
+            spawn=rounds.spawn,
+            schedule=lambda _delay, _target: None,
+        )
+
+    def _end(self, lane: Any, token: int, status: Any) -> None:
+        super()._end(lane, token, status)
+        self.ended.put(status)
 
 
-def _wait_for(predicate: Callable[[], bool]) -> None:
-    deadline = time.monotonic() + 10
-    while not predicate():
-        if time.monotonic() > deadline:
-            raise AssertionError("timed out")
-        time.sleep(0.01)
+class _Rounds:
+    """The probe rounds of the channels given its ``spawn``, each on the thread
+    that the channel's own default would have given it."""
+
+    def __init__(self, spawn: Callable[[Callable[[], None]], None]) -> None:
+        self._spawn = spawn
+        self._started = 0
+        self._workers: queue.Queue[threading.Thread] = queue.Queue()
+        self.threads: list[threading.Thread] = []
+
+    def spawn(self, target: Callable[[], None]) -> None:
+        def round_() -> None:
+            worker = threading.current_thread()
+            self.threads.append(worker)
+            self._workers.put(worker)
+            target()
+
+        self._started += 1
+        try:
+            self._spawn(round_)
+        except BaseException:
+            self._started -= 1  # no thread to wait for
+            raise
+
+    def end(self) -> None:
+        """Wait for each round. The call that made it due has started it."""
+        while self._started:
+            worker = self._workers.get(timeout=GUARD)
+            self._started -= 1
+            worker.join(GUARD)
+            assert not worker.is_alive()
+
+
+@pytest.fixture
+def rounds() -> Iterator[_Rounds]:
+    started = _Rounds(FailoverChannel.__init__.__kwdefaults__["spawn"])
+    yield started
+    started.end()
+
+
+def _fail_three_calls(call: Callable[..., Any]) -> None:
+    # One of them has no time at all, and its own deadline ends it.
+    for request, timeout in ((b"during", GUARD), (NO_TIME, 0.0), (b"during", GUARD)):
+        with pytest.raises(grpc.RpcError) as raised:
+            call(request, timeout=timeout)
+        assert raised.value.code() == DEADLINE
 
 
 def _stall_first_connection(server: _Server, channel: FailoverChannel) -> str:
     call = channel.unary_unary("/test/Call")
-    assert call(b"before", timeout=5) == b"before"
+    assert call(b"before", timeout=GUARD) == b"before"
     stuck = server.peers[-1]
     server.stuck.add(stuck)
-    for _ in range(3):
-        with pytest.raises(grpc.RpcError) as raised:
-            call(b"during", timeout=0.2)
-        assert raised.value.code() == DEADLINE
+    _fail_three_calls(call)
     return stuck
 
 
 def test_real_grpc_moves_off_a_connection_that_stopped_answering(
-    server: _Server, caplog: Any
+    server: _Server, rounds: _Rounds, caplog: Any
 ) -> None:
-    channel = _local(server, [OWN_CONNECTION])
+    channel = _Local(server, rounds, [OWN_CONNECTION])
     try:
         with caplog.at_level(logging.INFO, logger=LOGGER):
             stuck = _stall_first_connection(server, channel)
-            _wait_for(lambda: bool(_messages(caplog)))
+            rounds.end()
 
-        assert _messages(caplog)[0].startswith(
-            "spanner channel failover client=primary reason=deadline_streak "
-        )
-        assert channel.unary_unary("/test/Call")(b"after", timeout=5) == b"after"
-        assert list(channel.unary_stream("/test/Stream")(b"s", timeout=5)) == [b"s", b"s"]
-        assert server.peers[-1] != stuck
+        (message,) = _messages(caplog, rounds)
+        assert message.startswith("spanner channel failover client=primary reason=deadline_streak ")
+        assert [channel.ended.get(timeout=GUARD) for _ in range(4)] == [OK, DEADLINE, DEADLINE, DEADLINE]
+        assert channel.unary_unary("/test/Call")(b"after", timeout=GUARD) == b"after"
+        assert channel.ended.get(timeout=GUARD) == OK
+        answer, peer = channel.unary_stream("/test/Stream")(b"s", timeout=GUARD)
+        assert channel.ended.get(timeout=GUARD) == OK
+        assert answer == b"s"
+        assert peer.decode() != stuck
         active = channel._active
         assert active.inflight == {}
         # A stream given up before its end leaves when it is cancelled...
-        abandoned = channel.unary_stream("/test/Stream")(b"s", timeout=5)
+        abandoned = channel.unary_stream("/test/Stream")(b"s", timeout=GUARD)
         assert next(abandoned) == b"s"
         assert len(active.inflight) == 1
         abandoned.cancel()
-        _wait_for(lambda: active.inflight == {})
+        assert channel.ended.get(timeout=GUARD) == grpc.StatusCode.CANCELLED
+        assert active.inflight == {}
         assert active.deadline_streak == 0
+        # ...or when its own deadline has passed: the server would hold it...
+        expired = channel.unary_stream("/test/HalfStream")(b"s", timeout=0.0)
+        assert channel.ended.get(timeout=GUARD) == DEADLINE
+        assert expired.time_remaining() == 0.0
+        assert active.inflight == {}
         # ...or, dropped without a cancel, when its deadline comes.
-        dropped = channel.unary_stream("/test/Stream")(b"s", timeout=0.5)
+        dropped = channel.unary_stream("/test/HalfStream")(b"s", timeout=GUARD)
         assert next(dropped) == b"s"
         assert len(active.inflight) == 1
         del dropped
         gc.collect()
-        _wait_for(lambda: active.inflight == {})
+        server.release.set()
+        assert channel.ended.get(timeout=GUARD) == DEADLINE
+        assert active.inflight == {}
+        assert channel.ended.empty()
     finally:
         channel.close()
 
 
 def test_real_grpc_without_own_connections_the_standby_shares_the_stuck_one(
-    server: _Server, caplog: Any
+    server: _Server, rounds: _Rounds, caplog: Any
 ) -> None:
     """Positive control: gRPC's shared connection pool defeats a plain second channel."""
-    channel = _local(server, [])
+    channel = _Local(server, rounds, [])
     try:
         with caplog.at_level(logging.INFO, logger=LOGGER):
             _stall_first_connection(server, channel)
-            _wait_for(lambda: bool(_messages(caplog)))
+            rounds.end()
 
-        assert _messages(caplog)[0].startswith(
+        (message,) = _messages(caplog, rounds)
+        assert message.startswith(
             "spanner channel probe kept client=primary reason=deadline_streak "
             "standby=silent active=silent "
         )
@@ -881,24 +1136,25 @@ def test_real_grpc_without_own_connections_the_standby_shares_the_stuck_one(
         channel.close()
 
 
-def test_real_grpc_server_wide_silence_keeps_the_connection(server: _Server, caplog: Any) -> None:
-    channel = _local(server, [OWN_CONNECTION])
+def test_real_grpc_server_wide_silence_keeps_the_connection(
+    server: _Server, rounds: _Rounds, caplog: Any
+) -> None:
+    channel = _Local(server, rounds, [OWN_CONNECTION])
     try:
         call = channel.unary_unary("/test/Call")
-        assert call(b"before", timeout=5) == b"before"
+        assert call(b"before", timeout=GUARD) == b"before"
         server.stuck_everywhere = True
         with caplog.at_level(logging.INFO, logger=LOGGER):
-            for _ in range(3):
-                with pytest.raises(grpc.RpcError):
-                    call(b"during", timeout=0.2)
-            _wait_for(lambda: bool(_messages(caplog)))
+            _fail_three_calls(call)
+            rounds.end()
 
-        assert _messages(caplog)[0].startswith(
+        (message,) = _messages(caplog, rounds)
+        assert message.startswith(
             "spanner channel probe kept client=primary reason=deadline_streak "
             "standby=silent active=silent "
         )
         server.stuck_everywhere = False
-        assert call(b"after", timeout=5) == b"after"
+        assert call(b"after", timeout=GUARD) == b"after"
         assert len(set(server.peers)) == 2  # the standby dialed, and carried nothing else
     finally:
         channel.close()
@@ -977,6 +1233,14 @@ def _sdk_database(credentials: Any, pool: Any = None) -> Any:
     return Database("database", client.instance("instance"), pool=pool)
 
 
+def _channel_of(database: Any) -> FailoverChannel:
+    """The one installed under the SDK's own interceptors."""
+    channel = database.spanner_api.transport.grpc_channel
+    while not isinstance(channel, FailoverChannel):
+        channel = channel._channel
+    return channel
+
+
 def _metadata_server_credentials() -> Any:
     """Production's credential class. Nothing here ever refreshes it."""
     from google.auth import compute_engine
@@ -984,13 +1248,63 @@ def _metadata_server_credentials() -> Any:
     return compute_engine.Credentials(universe_domain="googleapis.com")
 
 
-def _wait_for_message(caplog: Any, prefix: str) -> str:
-    _wait_for(lambda: any(m.startswith(prefix) for m in _messages(caplog)))
-    return next(m for m in _messages(caplog) if m.startswith(prefix))
+class _ForThisThread:
+    """``module`` with some names replaced, for the thread that asks for it.
+    Every other thread gets the module's own."""
+
+    def __init__(self, module: ModuleType, **replaced: Any) -> None:
+        self._module = module
+        self._replaced = replaced
+        self._thread = threading.get_ident()
+
+    def __getattr__(self, name: str) -> Any:
+        if threading.get_ident() == self._thread and name in self._replaced:
+            return self._replaced[name]
+        return getattr(self._module, name)
+
+
+@pytest.fixture
+def sdk_clock(monkeypatch: Any) -> SimpleNamespace:
+    """The clock of the store's RPC deadlines and of the SDK's own timeouts and
+    retries, on the test's thread: only a retry's pause moves it, which here is
+    always the middle of the range the SDK draws it from."""
+    import datetime as dt
+    import random
+    import time
+
+    from google.api_core import datetime_helpers
+    from google.api_core.retry import retry_base, retry_unary
+
+    from trusted_router import storage_gcp_io
+
+    clock = SimpleNamespace(now=1000.53125, pauses=[])
+
+    def sleep(seconds: float) -> None:
+        clock.pauses.append(seconds)
+        clock.now += seconds
+
+    class DateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> dt.datetime:
+            return dt.datetime.fromtimestamp(clock.now, tz)
+
+    ours = _ForThisThread(time, monotonic=lambda: clock.now, sleep=sleep)
+    for reader in (storage_gcp_io, retry_base, retry_unary):
+        monkeypatch.setattr(reader, "time", ours)
+    monkeypatch.setattr(datetime_helpers, "datetime", _ForThisThread(dt, datetime=DateTime))
+    monkeypatch.setattr(
+        retry_base,
+        "random",
+        _ForThisThread(random, uniform=lambda low, high: (low + high) / 2),
+    )
+    return clock
 
 
 def test_real_sdk_client_runs_on_the_failover_channel(
-    sdk_lanes: list[_SpannerLane], caplog: Any
+    sdk_lanes: list[_SpannerLane],
+    sdk_clock: SimpleNamespace,
+    rounds: _Rounds,
+    caplog: Any,
 ) -> None:
     """The store's construction order, on the real SDK, with fake lanes under it.
 
@@ -1011,8 +1325,19 @@ def test_real_sdk_client_runs_on_the_failover_channel(
 
     pool = FixedSizePool(size=2)
     database = _sdk_database(_metadata_server_credentials(), pool)
+    scheduled: list[tuple[float, Callable[[], None]]] = []
     with caplog.at_level(logging.INFO, logger=LOGGER):
         failover.install_spanner_channel_failover(database)
+        channel = _channel_of(database)
+        usual = FailoverChannel.__init__.__kwdefaults__
+        assert channel._clock is usual["clock"]
+        assert channel._spawn is usual["spawn"]
+        assert channel._schedule is usual["schedule"]
+        channel._clock = lambda: sdk_clock.now
+        channel._spawn = rounds.spawn
+        channel._schedule = lambda delay, target: scheduled.append((delay, target))
+        for lane in (channel._active, channel._standby):
+            lane.last_answer = lane.streak_since = sdk_clock.now
         pool.bind(database)
         configure_spanner_rpc_deadlines(database)
         watch_spanner_transport(database)
@@ -1039,22 +1364,33 @@ def test_real_sdk_client_runs_on_the_failover_channel(
             with pytest.raises(exceptions.DeadlineExceeded) as raised:
                 api.execute_sql(request=request)
             assert getattr(raised.value, "tr_spanner_rpc_method", None) == "execute_sql"
-        _wait_for_message(caplog, "spanner channel failover client=primary")
+        rounds.end()
+        assert any(
+            message.startswith("spanner channel failover client=primary ")
+            for message in _messages(caplog, rounds)
+        )
 
     # The same stubs and the same pooled session, on the other connection.
     assert session.exists()
     (get_session, _timeout) = sdk_lanes[1].requests("GetSession")[-1]
     assert get_session.name == session.name
     sdk_lanes[1].unavailable_once.add("ExecuteSql")
-    with spanner_rpc_deadline(time.monotonic() + 5.0):
+    with spanner_rpc_deadline(sdk_clock.now + 5.0):
         api.execute_sql(request=request)
     attempts = sdk_lanes[1].requests("ExecuteSql")
     assert [sent.session for sent, _timeout in attempts] == [session.name] * 2
-    assert all(0 < timeout <= 5.0 for _sent, timeout in attempts)
+    (pause,) = sdk_clock.pauses
+    assert pause > 0
+    assert [timeout for _sent, timeout in attempts] == [5.0, pytest.approx(5.0 - pause)]
     api.execute_sql(request=request)
-    assert 5.0 < sdk_lanes[1].requests("ExecuteSql")[-1][1] <= TXN_BUDGET_SECONDS
+    assert 5.0 < sdk_lanes[1].requests("ExecuteSql")[-1][1] == TXN_BUDGET_SECONDS
     assert sdk_lanes[0].subscribed == [] and len(sdk_lanes[1].subscribed) == 1
     assert len(sdk_lanes) == 3
+    # The connection given up closes once the calls it still had are over.
+    (retire,) = [target for delay, target in scheduled if delay == RETIRE_AFTER_SECONDS]
+    assert not sdk_lanes[0].closed
+    retire()
+    assert [lane.closed for lane in sdk_lanes] == [True, False, False]
     pool.put(session)
     transport.close()
 
@@ -1098,7 +1434,6 @@ def test_every_lane_signs_with_the_credentials_the_watch_prepares(monkeypatch: A
     monkeypatch.delenv("SPANNER_EMULATOR_HOST", raising=False)
     signers: list[Any] = []
     options: list[Any] = []
-    channels: list[FailoverChannel] = []
 
     real_plugin_init = auth_grpc.AuthMetadataPlugin.__init__
 
@@ -1112,21 +1447,15 @@ def test_every_lane_signs_with_the_credentials_the_watch_prepares(monkeypatch: A
         options.append(kwargs.get("options"))
         return real_secure_channel(target, credentials, **kwargs)
 
-    class Recorded(FailoverChannel):
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            super().__init__(*args, **kwargs)
-            channels.append(self)
-
     monkeypatch.setattr(auth_grpc.AuthMetadataPlugin, "__init__", plugin_init)
     monkeypatch.setattr(grpc, "secure_channel", secure_channel)
-    monkeypatch.setattr(failover, "FailoverChannel", Recorded)
 
     database = _sdk_database(_metadata_server_credentials())
     failover.install_spanner_channel_failover(database)
     watch_spanner_transport(database)
     transport = database.spanner_api.transport
     try:
-        (channel,) = channels
+        channel = _channel_of(database)
         channel._standby = None
         channel._replace_standby()  # what a failover builds
         signing = transport._credentials
