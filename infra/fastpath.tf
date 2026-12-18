@@ -607,19 +607,31 @@ locals {
   #   died is dropped sooner. What changes on a node:
   #   - a Spanner connection with no answer to its keepalive ping is closed
   #     after 5 seconds, not the client's 20, and the switch read and the
-  #     edge's boot read each bound their first try at 500 ms and try once
-  #     more inside the budget they had. Three new flags hold these
+  #     edge's boot read each bound their first try at 500 ms and, when that
+  #     runs out, try once more inside the budget they had. Any other error
+  #     is answered as before. Three new flags hold these
   #     (-spanner-keepalive-timeout, -switch-attempt, -edge-boot-attempt); the
   #     unit passes none, so the defaults apply;
   #   - every reader takes a terminal's answer digest, and a settle's origin
-  #     and its record's publish interval. No node sends or records them:
-  #     AnswerDigest, SendOrigin and RecordOrigin are off in this release;
+  #     and its record's publish interval. AnswerDigest, SendOrigin and
+  #     RecordOrigin are off in this release, so no terminal answer, owner or
+  #     peer request or settle log record carries them;
+  #   - three writes do not wait for a switch. A settle that goes to the drain
+  #     log has its record's publish interval in tr_lease_drain, and from
+  #     there in its winner pack. A settle that states an origin, which none
+  #     but the load generator's does yet, has it as an attribute of its
+  #     record's message, and in tr_lease_staged once staged; and in
+  #     tr_lease_drain if it goes there;
   #   - the drain log raises a lease's allocation once for an authorization,
   #     not once for each body of it, and answers a repeat as settled once the
-  #     authorization's record is written;
-  #   - a settle that states an origin has it, and its publish interval,
-  #     written to tr_lease_drain, and its origins to tr_lease_staged. The
-  #     columns were in production before this pin.
+  #     authorization's record is written and that can be read. While one
+  #     node runs the release before, its front door still raises for each
+  #     body;
+  #   - the edge's read-back after a commit whose answer it lost, and its
+  #     shadow, read tr_gateway_authorization.lease_mark. No release writes
+  #     it. A row with one would not be taken as the edge's own: 503, the
+  #     hold kept, not 200.
+  #   The columns, lease_mark among them, were in production before this pin.
   #   The load generator of this release states an origin, which a front door
   #   of the release before refuses, so it goes last. TR_FASTPATH_FULL_RECORD
   #   and the release with the three switches on wait until every node, the
