@@ -1,4 +1,5 @@
 {% extends "public/_base.html" %}
+{% from "public/_epoch.html" import epoch_note %}
 {% block head_extra %}<link rel="stylesheet" href="/static/quickstart.css?v={{ static_version|default('local') }}">{% endblock %}
 {% block body_attributes %}class="router-guide-page free-llm-api-page"{% endblock %}
 {# The page sentence already names the starter credit and no card. #}
@@ -64,7 +65,7 @@ console.log(response.choices[0].message.content);</code></pre></div>
     <tbody>
       {% for model in free_api_models %}
       <tr>
-        <th scope="row"><a href="/models/{{ model.id }}"><code>{{ model.id }}</code></a>{% if model.offer %} <span class="free-offer">Launch offer, ends {{ model.offer }}</span>{% endif %}</th>
+        <th scope="row"><a href="/models/{{ model.id }}"><code>{{ model.id }}</code></a>{{ epoch_note(model.id) }}{% if model.offer %} <span class="free-offer">Launch offer, ends {{ model.offer }}</span>{% endif %}</th>
         <td data-label="Input">{{ model.input }}</td>
         <td data-label="Output">{{ model.output }}</td>
       </tr>

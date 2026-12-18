@@ -8,6 +8,17 @@ for arg in "$@"; do
   fi
 done
 scenario="${TMPDIR}/scenario.json"
+if [ "$*" = "fetch -q origin main" ] && [ -n "${FAIL_FETCHES:-}" ]; then
+  count_file="${TMPDIR}/main-fetch-count"
+  count=$(cat "$count_file" 2>/dev/null || echo 0)
+  count=$((count + 1))
+  echo "$count" > "$count_file"
+  case " $FAIL_FETCHES " in
+    *" $count "*)
+      echo "fatal: ${FETCH_ERROR:-Failed to connect to github.com port 443 after 35 ms: Could not connect to server}" >&2
+      exit 128 ;;
+  esac
+fi
 # A reset to an exact SHA (the step putting the snapshot back after its
 # reproduction) that fails, or that exits 0 having changed nothing
 # (scenario `reset_fault`: "fails" or "noop").

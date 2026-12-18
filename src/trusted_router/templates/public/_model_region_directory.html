@@ -1,4 +1,5 @@
 {% from "public/_provider_identity.html" import provider_identity %}
+{% from "public/_epoch.html" import epoch_note %}
 {# Shared directory body for the three jurisdiction pages. Every number and row
    comes from trusted_router.model_regions.model_region_evidence, computed from
    the live catalog on each render. The two axes stay in separate sections:
@@ -81,7 +82,7 @@
           <tbody>
             {% for model in lab.models %}
             <tr>
-              <td><a href="{{ model.detail_href }}"><code>{{ model.id }}</code></a><br>{{ model.name }}</td>
+              <td><a href="{{ model.detail_href }}"><code>{{ model.id }}</code></a><br>{{ model.name }}{{ epoch_note(model.id) }}</td>
               <td>{{ model.context_length }}</td>
               <td>{{ model.route_count }}</td>
               <td>

@@ -1843,7 +1843,10 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
     # Delisted chat routes: authorization still precedes lookup; the archived
     # model is only used for its own endpoint when no live model remains.
     ("gateway._endpoint_for_id_compat", gateway._endpoint_for_id_compat, _GW, "_endpoint_for_id_compat", "bfc3d7d004066dd6"),
-    ("gateway._model_for_authorized_endpoint", gateway._model_for_authorized_endpoint, _GW, "_model_for_authorized_endpoint", "908d00223b1e3448"),
+    ("gateway._model_for_authorized_endpoint", gateway._model_for_authorized_endpoint, _GW, "_model_for_authorized_endpoint", "50d4af90a8e47003"),
+    # Held chat routes, consulted only for an endpoint already found authorized
+    # and absent: a refund may use one, a settle only with its frozen prices.
+    ("gateway._held_settlement_endpoint", gateway._held_settlement_endpoint, _GW, "_held_settlement_endpoint", "4b72d2b32e424dc1"),
     ("gateway._actual_service_tier_or_error", gateway._actual_service_tier_or_error, _GW, "_actual_service_tier_or_error", "d326d4337e31b884"),
     ("gateway._provider_price_tier_input_tokens", gateway._provider_price_tier_input_tokens, _GW, "_provider_price_tier_input_tokens", "168a2e85e8788cbe"),
     ("gateway._partner_billing_mode_or_error", gateway._partner_billing_mode_or_error, _GW, "_partner_billing_mode_or_error", "30b13eb09a0e9484"),
@@ -1877,11 +1880,11 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
 
 _PINNED_GATEWAY_REGION_FINGERPRINTS: tuple[tuple[str, str, str, str], ...] = (
     ("gateway.replay_tags_and_attribution", "zero_reap_pending = authorization.settled", "settle_body.pop(APP_MARKUP_APP_ID_SETTLE_FIELD, None)", "be0eef96ea097007"),
-    ("gateway.selection_polyphemus_and_usage", "user_model_pair = _authorized_user_model_pair(authoriza", "price_tier_input_tokens = _provider_price_tier_input_to", "cb17b5d1b3efec83"),
+    ("gateway.selection_polyphemus_and_usage", "user_model_pair = _authorized_user_model_pair(authoriza", "price_tier_input_tokens = _provider_price_tier_input_to", "7f8c678d6af8e896"),
     ("gateway.video_and_base_pricing", "video_cost = None", "actual_cost = video_cost if video_cost is not None else", "0ffe320d86674aaa"),
     ("gateway.caps_guards_and_surcharges", "app_markup_micro = 0", "if not zero_reap_pending and success and (selected_usage_type == UsageType.CREDITS)", "3db2d3a7a0156fb4"),
     ("gateway.records_payouts_benchmark_and_leased", "generation_model_id = PARASAIL_LIBERTY_2_0_MODEL_ID if ", "if authorization.fastpath_envelope is not None and _typ", "72c3dd09b16fd7ef"),
-    ("gateway.routing_observation", "if success and body.route_type in {'chat.completions', ", "if success and body.route_type in {'chat.completions', ", "b5663bf21858f530"),
+    ("gateway.routing_observation", "if success and (not held_route) and (body.route_type in ", "if success and (not held_route) and (body.route_type in ", "3b347d976349adbf"),
 )
 
 ArmKind = Literal[
@@ -1972,7 +1975,7 @@ _DECISION_INVENTORY: tuple[DecisionArm, ...] = (
     DecisionArm("selection.alternative_candidate_model", _GW, _SELECT_FN, "_select_authorized_endpoint", ast.Return, "return endpoint", "successful_pricing", "product", "endpoint_model_selection"),
     DecisionArm("selection.unauthorized_model", _GW, _SELECT_FN, "_select_authorized_endpoint", ast.Return, "return None", "rejection_http", "invalid_rep", "invalid:selected_model", parent_expr="if selected_model_id not in authorized_model_ids:", expected_http_status=400, expected_error_substring="selected endpoint was not authorized"),
     DecisionArm("selection.unauthorized_400_raise", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.Raise, "raise api_error(400, 'selected endpoint was not authorized for this gateway request'", "rejection_http", "invalid_rep", "invalid:endpoint", expected_http_status=400, expected_error_substring="selected endpoint was not authorized"),
-    DecisionArm("selection.missing_in_catalog_503", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.Raise, "raise unavailable(SETTLE_ENDPOINT_NOT_IN_THIS_CATALOG)", "rejection_http", "catalog_change", "catalog_change:missing_endpoint", parent_expr="if missing_here is not None:", expected_http_status=503, expected_error_substring="temporarily unavailable"),
+    DecisionArm("selection.missing_in_catalog_503", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.Raise, "raise unavailable(SETTLE_ENDPOINT_NOT_IN_THIS_CATALOG)", "rejection_http", "catalog_change", "catalog_change:missing_endpoint", parent_expr="if selected_endpoint is None and missing_here is not None:", expected_http_status=503, expected_error_substring="temporarily unavailable"),
     # Replay, tags, attribution, client context
     DecisionArm("replay.already_settled", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.Return, "return _settled_replay_response(authorization, body=body, settings=settings)", "replay", "word", "word:again:1", parent_expr="if authorization.settled and (not zero_reap_pending):"),
     DecisionArm("tags.invalid_ignored", _GW, _SETTLE_FN, "_settle_gateway_authorization", ast.ExceptHandler, "except InvalidTags as exc:", "successful_record", "invalid_rep", "invalid:tags"),
@@ -2392,7 +2395,7 @@ def test_decision_inventory_source_checks_and_ast_fingerprints() -> None:
             f"AST fingerprint changed for function {label} ({rel_path}::{qualname}): "
             f"expected {expected_fp}, got {actual_fp}; review _DECISION_INVENTORY"
         )
-    assert len(seen_fn_labels) == 43
+    assert len(seen_fn_labels) == 44
 
     # Pin normalized AST fingerprints of the reviewed decision regions in _settle_gateway_authorization.
     gw_rel, gw_qual, _gw_exec, gw_node, _gw_lines = _resolve_function_ast(
