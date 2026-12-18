@@ -354,23 +354,50 @@ def _breaks_outage_streak(sample: ProviderBenchmarkSample) -> bool:
 def _qualified_at(
     run: list[tuple[dt.datetime, ProviderBenchmarkSample]],
     min_span: dt.timedelta,
+    siblings: Iterable[dt.datetime],
     *,
     min_errors: int = 0,
     min_samples: int = UNSERVED_MIN_SAMPLES,
 ) -> dt.datetime:
-    """The first moment the run (newest first) met the count and span rules.
+    """Since when the run (newest first) has met its rule without a break.
 
-    The sibling-success proof is not part of it: that is judged now, from a
-    six-hour window that slides, and would move this time with it.
+    Replays the failures with ``siblings``, the successes of the provider's
+    other routes, and the rule's two freshness bounds: a hold is due only
+    while a failure and a sibling success are both recent. The time stays put
+    while later probes keep both fresh, and starts over if either lapsed, so
+    a hold is never called overdue for time when it was not due.
     """
-    chronological = list(reversed(run))
-    start = chronological[0][0]
-    errors = 0
-    for count, (created, sample) in enumerate(chronological, start=1):
-        errors += sample.status == "error"
-        if count >= min_samples and created - start >= min_span and errors >= min_errors:
-            return created
-    return run[0][0]
+    start = run[-1][0]
+    # A failure and a sibling success at one instant are judged together.
+    events: dict[dt.datetime, list[ProviderBenchmarkSample | None]] = {}
+    for created, sample in run:
+        events.setdefault(created, []).append(sample)
+    for created in siblings:
+        if created >= start:
+            events.setdefault(created, []).append(None)
+    since: dt.datetime | None = None
+    failed = served = None
+    count = errors = 0
+    for at in sorted(events):
+        if since is not None and failed is not None and served is not None and (
+            at > failed + UNSERVED_MAX_AGE or at > served + UNSERVED_SIBLING_SUCCESS_WINDOW
+        ):
+            since = None
+        for failure in events[at]:
+            if failure is None:
+                served = at
+            else:
+                failed = at
+                count += 1
+                errors += failure.status == "error"
+        if (
+            since is None and failed is not None and served is not None
+            and count >= min_samples and errors >= min_errors and failed - start >= min_span
+            and at <= failed + UNSERVED_MAX_AGE
+            and at <= served + UNSERVED_SIBLING_SUCCESS_WINDOW
+        ):
+            since = at
+    return since or run[0][0]
 
 
 def probed_routes() -> frozenset[tuple[str, str]]:
@@ -433,7 +460,7 @@ def evaluate_unserved_routes(
     by_route: dict[tuple[str, str], list[tuple[dt.datetime, ProviderBenchmarkSample]]] = {}
     read_counts: dict[tuple[str, str], int] = {}
     successes: dict[str, list[tuple[dt.datetime, str]]] = {}
-    # Every sibling success read, fresh or not: it dates a trial, below.
+    # Every sibling success read, fresh or not: they date a hold (_qualified_at).
     all_successes: dict[str, list[tuple[dt.datetime, str]]] = {}
     sibling_cutoff = now - UNSERVED_SIBLING_SUCCESS_WINDOW
     for sample in samples:
@@ -516,9 +543,12 @@ def evaluate_unserved_routes(
             and qualifies(newest_outage, TRIAL_MIN_SPAN, min_samples=TRIAL_MIN_SAMPLES)
         )
 
+        siblings = [
+            created for created, sibling in all_successes.get(provider, []) if sibling != model
+        ]
         if qualifies(streak, UNSERVED_MIN_SPAN):
             evidence, kind = streak, "unserved"
-            qualified_at = _qualified_at(streak, UNSERVED_MIN_SPAN)
+            qualified_at = _qualified_at(streak, UNSERVED_MIN_SPAN, siblings)
         elif qualifies(outage, UNAVAILABLE_MIN_SPAN) and (
             # Refusal answers may sit inside an outage, but a streak that is
             # mostly refusals is judged by the model-not-served rule above
@@ -527,7 +557,7 @@ def evaluate_unserved_routes(
         ):
             evidence, kind = outage, "unavailable"
             qualified_at = _qualified_at(
-                outage, UNAVAILABLE_MIN_SPAN, min_errors=UNSERVED_MIN_SAMPLES,
+                outage, UNAVAILABLE_MIN_SPAN, siblings, min_errors=UNSERVED_MIN_SAMPLES,
             )
         elif trial and lifted_at is not None:
             trial_lift = _iso_z(lifted_at)
@@ -541,14 +571,8 @@ def evaluate_unserved_routes(
                 "unserved" if all(_is_refusal_to_serve(sample) for _, sample in newest_outage)
                 else "unavailable"
             )
-            # Not before a sibling first served: until then nothing showed
-            # that the fault was this route's, and no hold was due.
-            qualified_at = max(
-                _qualified_at(newest_outage, TRIAL_MIN_SPAN, min_samples=TRIAL_MIN_SAMPLES),
-                min(
-                    created for created, sibling in all_successes.get(provider, [])
-                    if sibling != model and created >= newest_outage[-1][0]
-                ),
+            qualified_at = _qualified_at(
+                newest_outage, TRIAL_MIN_SPAN, siblings, min_samples=TRIAL_MIN_SAMPLES,
             )
         unserved.append(
             UnservedRoute(

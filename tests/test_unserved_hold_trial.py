@@ -202,6 +202,33 @@ def test_a_trial_is_not_overdue_before_a_sibling_proved_it() -> None:
         assert route_health.route_hold_overdue_stage(held, now) == 0
 
 
+def test_an_expired_sibling_success_does_not_date_the_trial() -> None:
+    # The proof at hour 2 had expired when the third failure came at hour 10.
+    failures = [LIFTED + dt.timedelta(hours=hours) for hours in (1, 5, 10, 16)]
+    siblings = [
+        _sample(SIBLING, LIFTED + dt.timedelta(hours=hours), status="success") for hours in (2, 19)
+    ]
+    now = LIFTED + dt.timedelta(hours=19.2)
+    (held,) = _evaluate(failures, now, extra=siblings, sibling_served_early=False)
+    assert held.qualified_at == _iso(LIFTED + dt.timedelta(hours=19))
+    assert route_health.route_hold_overdue_stage(held, now) == 0
+
+
+def test_a_first_hold_is_not_overdue_before_a_sibling_proved_it() -> None:
+    now = LIFTED + dt.timedelta(days=30)
+    failures = [now - dt.timedelta(hours=hours) for hours in (19, 17, 15, 13, 11, 9)]
+    (held,) = _evaluate(failures, now, lifted=False, sibling_served_early=False)
+    assert not held.trial and held.qualified_at == _iso(now - dt.timedelta(minutes=5))
+    assert route_health.route_hold_overdue_stage(held, now) == 0
+    # Proved all along, it has been due since the sixth failure.
+    (held,) = _evaluate(
+        failures, now, lifted=False,
+        extra=[_sample(SIBLING, now - dt.timedelta(hours=hours), status="success") for hours in (6, 3)],
+    )
+    assert held.qualified_at == _iso(failures[5])
+    assert route_health.route_hold_overdue_stage(held, now) == 1
+
+
 def test_a_hold_no_alert_rule_flags_is_still_announced() -> None:
     def held(trial: bool) -> dict[tuple[str, str], UnservedRoute]:
         return {ROUTE: UnservedRoute(

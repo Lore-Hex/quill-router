@@ -315,8 +315,12 @@ def test_the_episode_and_its_qualifying_time_hold_still_while_failures_continue(
     assert qualifying - start >= UNAVAILABLE_MIN_SPAN
 
     def evaluate(samples: list[ProviderBenchmarkSample], now: dt.datetime) -> UnservedRoute:
-        sibling = _sample(SIBLING, now - dt.timedelta(minutes=10), status="success")
-        (route,) = evaluate_unserved_routes(_Store([*samples, sibling]), routes=[ROUTE], now=now)
+        # The provider serves another route throughout.
+        siblings = [
+            _sample(SIBLING, start + dt.timedelta(hours=hours), status="success")
+            for hours in range(1, 24, 2) if start + dt.timedelta(hours=hours) <= now
+        ]
+        (route,) = evaluate_unserved_routes(_Store([*samples, *siblings]), routes=[ROUTE], now=now)
         return route
 
     first = evaluate(failures, qualifying + dt.timedelta(minutes=30))
