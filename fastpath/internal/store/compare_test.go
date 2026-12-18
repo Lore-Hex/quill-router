@@ -50,9 +50,9 @@ func TestDonePacksWindowBoundsAndPaging(t *testing.T) {
 	expiry := start.Add(time.Hour)
 
 	muts := []*spanner.Mutation{
-		spanner.InsertMap("tr_lease", leaseRow("ws-a", "l-1", expiry)),
+		spanner.InsertMap("tr_lease", leaseRow("ws-a", "l-2", expiry)),
 		spanner.InsertMap("tr_lease", leaseRow("ws-b", "l-1", expiry)),
-		spanner.InsertMap("tr_lease", leaseRow("ws-b", "l-2", expiry)),
+		spanner.InsertMap("tr_lease", leaseRow("ws-b", "l-3", expiry)),
 	}
 	addPack := func(ws, lease string, ver int64, doneAt any, winners []Winner) {
 		muts = append(muts, spanner.InsertMap("tr_lease_winners", map[string]any{
@@ -68,30 +68,34 @@ func TestDonePacksWindowBoundsAndPaging(t *testing.T) {
 		return Winner{AuthorizationID: auth, Kind: kind, Charge: charge, RecordID: "o1", Work: json.RawMessage(`{"v":1}`)}
 	}
 	// Outside window or pending.
-	addPack("ws-a", "l-1", 1, start.Add(-time.Microsecond), []Winner{w("a-before", "settle", 1)})
-	addPack("ws-a", "l-1", 2, nil, []Winner{w("a-pending", "settle", 1)})
-	addPack("ws-a", "l-1", 3, end, []Winner{w("a-at-end", "settle", 1)})
-	addPack("ws-a", "l-1", 4, end.Add(time.Second), []Winner{w("a-after", "settle", 1)})
-	// Inside window: exact start, and three packs sharing one work_done_at to test tie-breaking across pages.
+	addPack("ws-a", "l-2", 1, start.Add(-time.Microsecond), []Winner{w("a-before", "settle", 1)})
+	addPack("ws-a", "l-2", 2, nil, []Winner{w("a-pending", "settle", 1)})
+	addPack("ws-a", "l-2", 3, end, []Winner{w("a-at-end", "settle", 1)})
+	addPack("ws-a", "l-2", 4, end.Add(time.Second), []Winner{w("a-after", "settle", 1)})
+	// Inside the window: its exact start, its last microsecond, and four packs
+	// of one work_done_at, so that a page ends inside the tie. The later
+	// workspace has the smaller lease id, and one lease two versions.
 	tie := start.Add(5 * time.Minute)
-	addPack("ws-b", "l-2", 1, tie, []Winner{w("a-tie-3", "release", 0)})
-	addPack("ws-a", "l-1", 5, start, []Winner{w("a-start", "settle", 10), w("a-start-r", "refund", 0)})
-	addPack("ws-b", "l-1", 2, tie, []Winner{w("a-tie-2", "reap", 5)})
-	addPack("ws-b", "l-1", 1, tie, []Winner{w("a-tie-1", "settle", 20)})
-	addPack("ws-a", "l-1", 6, end.Add(-time.Microsecond), []Winner{w("a-last", "settle", 30)})
+	addPack("ws-b", "l-3", 1, tie, []Winner{w("a-tie-4", "release", 0)})
+	addPack("ws-a", "l-2", 5, start, []Winner{w("a-start", "settle", 10), w("a-start-r", "refund", 0)})
+	addPack("ws-b", "l-1", 2, tie, []Winner{w("a-tie-3", "reap", 5)})
+	addPack("ws-b", "l-1", 1, tie, []Winner{w("a-tie-2", "settle", 20)})
+	addPack("ws-a", "l-2", 7, tie, []Winner{w("a-tie-1", "settle", 25)})
+	addPack("ws-a", "l-2", 6, end.Add(-time.Microsecond), []Winner{w("a-last", "settle", 30)})
 
 	if _, err := db.Apply(ctx, muts); err != nil {
 		t.Fatal(err)
 	}
 
 	wantOrder := []string{
-		"ws-a/l-1@5",
+		"ws-a/l-2@5",
+		"ws-a/l-2@7",
 		"ws-b/l-1@1",
 		"ws-b/l-1@2",
-		"ws-b/l-2@1",
-		"ws-a/l-1@6",
+		"ws-b/l-3@1",
+		"ws-a/l-2@6",
 	}
-	wantPages := map[int]int{1: 6, 2: 3, 3: 2, 5: 2, 10: 1}
+	wantPages := map[int]int{1: 7, 2: 4, 3: 3, 5: 2, 10: 1}
 	for _, limit := range []int{1, 2, 3, 5, 10} {
 		var after *DonePackCursor
 		var got []string

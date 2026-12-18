@@ -1563,3 +1563,30 @@ def test_golden_vectors_match_script_and_literal_digests() -> None:
     assert dt.datetime.fromisoformat(minimal["finished_at"].replace("Z", "+00:00")) == dt.datetime(
         2026, 10, 14, 12, 0, 0, tzinfo=dt.UTC,
     )
+
+
+def test_leased_rows_match_script_and_hold_no_charge_on_the_reservation() -> None:
+    path = VECTOR_SCRIPT.with_name("leased_row_vectors.py")
+    spec = importlib.util.spec_from_file_location("leased_row_vectors", path)
+    assert spec is not None and spec.loader is not None
+    generator = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(generator)
+    on_disk = generator.OUTPUT.read_text(encoding="utf-8")
+    assert on_disk == generator.render(), (
+        "fastpath/testdata/leased_rows_v1.json is stale: run "
+        "PYTHONPATH=src .venv/bin/python scripts/fastpath/leased_row_vectors.py"
+    )
+    cases = json.loads(on_disk)
+    assert [case["name"] for case in cases] == [
+        case["name"] for case in json.loads(VEC.OUTPUT.read_text(encoding="utf-8"))
+    ]
+    for case in cases:
+        tables = [
+            next(table for table in generator.ROW_TABLES if f" {table} " in statement["sql"])
+            for statement in case["settle"]
+        ]
+        reservation = [] if case["name"] == "all_optional_fields_absent" else ["tr_reservation"]
+        assert tables == ["tr_gateway_authorization", *reservation, "tr_generation"], case["name"]
+        if reservation:
+            # The lease holds the credit and books the charge.
+            assert case["settle"][1]["params"]["actual"] == {"type": "INT64", "value": 0}, case["name"]

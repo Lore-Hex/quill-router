@@ -1,6 +1,7 @@
 package auditor
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -315,7 +316,7 @@ func seedMatchingVector(t *testing.T, s *fakeCompareStore, leaseAuth, raw string
 		s.res[*rec.ReservationID] = store.CompareReservationRow{
 			ReservationID:    *rec.ReservationID,
 			Settled:          true,
-			ActualMicro:      toNullInt64(rec.Charge),
+			ActualMicro:      spanner.NullInt64{Int64: 0, Valid: true},
 			SettledUsageType: toNullString(rec.UsageType),
 		}
 	}
@@ -513,7 +514,7 @@ func TestCompareFullRecordsV1AllCasesEqualAndSingleFieldDiffs(t *testing.T) {
 		}},
 		{"res_actual_micro", "reservation.actual_micro", older, func(f *compareFixture, rec fullRecordV1) {
 			r := f.store.res[*rec.ReservationID]
-			r.ActualMicro = spanner.NullInt64{Int64: 0, Valid: true}
+			r.ActualMicro = spanner.NullInt64{Int64: *rec.Charge, Valid: true}
 			f.store.res[*rec.ReservationID] = r
 		}},
 		{"res_actual_micro_null", "reservation.actual_micro", older, func(f *compareFixture, rec fullRecordV1) {
@@ -552,9 +553,9 @@ func TestCompareFullRecordsV1AllCasesEqualAndSingleFieldDiffs(t *testing.T) {
 			g.Payload = "not-json"
 			f.store.gens[rec.Generation.GenerationID] = g
 		}},
-		{"auth_payload_extra_null", "authorization.payload.heartbeat_seq", older, func(f *compareFixture, rec fullRecordV1) {
+		{"auth_payload_extra_null", "authorization.payload.not_in_the_record", older, func(f *compareFixture, rec fullRecordV1) {
 			r := f.store.auths[rec.AuthorizationID]
-			r.Payload.StringVal = mutateJSONField(t, r.Payload.StringVal, "heartbeat_seq", nil)
+			r.Payload.StringVal = mutateJSONField(t, r.Payload.StringVal, "not_in_the_record", nil)
 			f.store.auths[rec.AuthorizationID] = r
 		}},
 	}
@@ -629,6 +630,152 @@ func TestCompareFullRecordsV1AllCasesEqualAndSingleFieldDiffs(t *testing.T) {
 			t.Fatalf("alerts=%+v", f.alerts)
 		}
 	})
+}
+
+// The books' charge is a third side: the record and the row agreeing on another
+// is still a difference.
+func TestCompareHoldsTheChargeToTheLeasesBooks(t *testing.T) {
+	doneAt := time.Date(2026, 10, 14, 12, 0, 10, 0, time.UTC)
+	termAt := time.Date(2026, 10, 14, 12, 0, 5, 0, time.UTC)
+	now := time.Date(2026, 10, 14, 12, 20, 0, 0, time.UTC)
+	older := loadFullRecordVectors(t)[0]
+	for _, tc := range []struct {
+		name   string
+		change func(f *compareFixture, rec fullRecordV1)
+		want   string
+	}{
+		{"books_have_another_charge", func(f *compareFixture, _ fullRecordV1) {
+			f.store.packs[0].Winners[0].Charge = 201
+		}, "gwa-vec-older lease_auth=lease-1 diff=record.charge,authorization.finalized_cost_microdollars"},
+		{"record_alone_has_another_charge", func(f *compareFixture, _ fullRecordV1) {
+			f.store.records["lease-1"] = []byte(mutateJSONField(t, older.Record, "charge", json.Number("201")))
+		}, "gwa-vec-older lease_auth=lease-1 diff=record.charge"},
+		{"record_has_no_charge", func(f *compareFixture, _ fullRecordV1) {
+			f.store.records["lease-1"] = []byte(mutateJSONField(t, older.Record, "charge", deleteKeySentinel))
+		}, "gwa-vec-older lease_auth=lease-1 diff=record.charge"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCompareFixture(now)
+			rec := seedMatchingVector(t, f.store, "lease-1", older.Record, 1, doneAt, termAt)
+			tc.change(f, rec)
+			f.comparer(t, "node-a").round(context.Background())
+			if want := []compareAlert{{tc.want, AlertRecordCompareDiff}}; !slices.Equal(f.alerts, want) {
+				t.Fatalf("alerts = %+v, want %+v", f.alerts, want)
+			}
+			if len(f.lines) != 1 || !strings.Contains(f.lines[0], " equal=0 differing=1 ") {
+				t.Fatalf("lines = %q", f.lines)
+			}
+		})
+	}
+}
+
+// Python's settled UPDATE copies the row's live heartbeat columns into its
+// payload, which no record carries: each is passed over in the row, and is a
+// difference in a record.
+func TestComparePassesOverTheRowsHeartbeats(t *testing.T) {
+	doneAt := time.Date(2026, 10, 14, 12, 0, 10, 0, time.UTC)
+	termAt := time.Date(2026, 10, 14, 12, 0, 5, 0, time.UTC)
+	now := time.Date(2026, 10, 14, 12, 20, 0, 0, time.UTC)
+	older := loadFullRecordVectors(t)[0]
+	for _, field := range []string{
+		"heartbeat_seq", "heartbeat_at", "heartbeat_hash", "started_at", "selected_endpoint_id", "delivered_usage",
+	} {
+		t.Run(field, func(t *testing.T) {
+			f := newCompareFixture(now)
+			rec := seedMatchingVector(t, f.store, "lease-1", older.Record, 1, doneAt, termAt)
+			r := f.store.auths[rec.AuthorizationID]
+			r.Payload.StringVal = mutateJSONField(t, r.Payload.StringVal, field, "live")
+			f.store.auths[rec.AuthorizationID] = r
+			f.comparer(t, "node-a").round(context.Background())
+			if len(f.alerts) != 0 || len(f.lines) != 1 || !strings.Contains(f.lines[0], " equal=1 differing=0 ") {
+				t.Fatalf("in the row alone: lines = %q, alerts = %+v", f.lines, f.alerts)
+			}
+
+			f = newCompareFixture(now)
+			rec = seedMatchingVector(t, f.store, "lease-1", older.Record, 1, doneAt, termAt)
+			auth := *rec.Authorization.Payload
+			var raw map[string]any
+			if err := json.Unmarshal([]byte(older.Record), &raw); err != nil {
+				t.Fatal(err)
+			}
+			raw["authorization"].(map[string]any)["payload"] = mutateJSONField(t, auth, field, "live")
+			body, err := json.Marshal(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.store.records["lease-1"] = body
+			f.comparer(t, "node-a").round(context.Background())
+			want := []compareAlert{{"gwa-vec-older lease_auth=lease-1 diff=authorization.payload." + field, AlertRecordCompareDiff}}
+			if !slices.Equal(f.alerts, want) {
+				t.Fatalf("in the record: alerts = %+v, want %+v", f.alerts, want)
+			}
+		})
+	}
+}
+
+// The generation's time is excused only when the row has exactly its
+// authorization's and the record exactly its own finish.
+func TestCompareReportsAGenerationTimeItCannotExplain(t *testing.T) {
+	doneAt := time.Date(2026, 10, 14, 12, 0, 10, 0, time.UTC)
+	termAt := time.Date(2026, 10, 14, 12, 0, 5, 0, time.UTC)
+	now := time.Date(2026, 10, 14, 12, 20, 0, 0, time.UTC)
+	older := loadFullRecordVectors(t)[0]
+	const both = "generation.created_at,generation.payload.created_at"
+	for _, tc := range []struct {
+		name   string
+		column time.Time
+		inBody string
+		record func(raw map[string]any)
+		want   string
+	}{
+		{name: "another_time_in_both", column: time.Date(2026, 10, 14, 12, 0, 7, 0, time.UTC),
+			inBody: "2026-10-14T12:00:07Z", want: both},
+		{name: "another_time_in_the_column", column: time.Date(2026, 10, 14, 12, 0, 7, 0, time.UTC),
+			inBody: "2026-10-14T12:00:00Z", want: both},
+		{name: "another_time_in_the_payload", column: time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC),
+			inBody: "2026-10-14T12:00:07Z", want: both},
+		{name: "the_record_is_not_at_its_own_finish", column: time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC),
+			inBody: "2026-10-14T12:00:00Z", want: both,
+			record: func(raw map[string]any) { raw["finished_at"] = "2026-10-14T12:00:09Z" }},
+		{name: "the_records_column_has_another_time", column: time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC),
+			inBody: "2026-10-14T12:00:00Z", want: both,
+			record: func(raw map[string]any) {
+				raw["generation"].(map[string]any)["created_at"] = "2026-10-14T12:00:09Z"
+			}},
+		{name: "the_records_payload_has_another_time", column: time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC),
+			inBody: "2026-10-14T12:00:00Z", want: both,
+			record: func(raw map[string]any) {
+				gen := raw["generation"].(map[string]any)
+				gen["payload"] = strings.Replace(gen["payload"].(string),
+					"2026-10-14T12:00:01.500000Z", "2026-10-14T12:00:09Z", 1)
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCompareFixture(now)
+			rec := seedMatchingVector(t, f.store, "lease-1", older.Record, 1, doneAt, termAt)
+			g := f.store.gens[rec.Generation.GenerationID]
+			g.CreatedAt = tc.column
+			g.Payload = mutateJSONField(t, g.Payload, "created_at", tc.inBody)
+			f.store.gens[rec.Generation.GenerationID] = g
+			if tc.record != nil {
+				var raw map[string]any
+				if err := json.Unmarshal([]byte(older.Record), &raw); err != nil {
+					t.Fatal(err)
+				}
+				tc.record(raw)
+				body, err := json.Marshal(raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.store.records["lease-1"] = body
+			}
+			f.comparer(t, "node-a").round(context.Background())
+			want := []compareAlert{{"gwa-vec-older lease_auth=lease-1 diff=" + tc.want, AlertRecordCompareDiff}}
+			if !slices.Equal(f.alerts, want) {
+				t.Fatalf("alerts = %+v, want %+v", f.alerts, want)
+			}
+		})
+	}
 }
 
 func TestCompareHarmlessGenerationCreatedAt(t *testing.T) {
@@ -1129,7 +1276,86 @@ func TestCompareConfigValidation(t *testing.T) {
 	}
 }
 
-func TestCompareEndToEndOnEmulator(t *testing.T) {
+// pythonRows is how Python writes one golden record's rows: the statement that
+// admits the authorization, and those its settle hands Spanner, as
+// scripts/fastpath/leased_row_vectors.py takes them from the store itself.
+type pythonRows struct {
+	Name      string            `json:"name"`
+	Authorize pythonStatement   `json:"authorize"`
+	Settle    []pythonStatement `json:"settle"`
+}
+
+type pythonStatement struct {
+	SQL    string `json:"sql"`
+	Params map[string]struct {
+		Type  string `json:"type"`
+		Value any    `json:"value"`
+	} `json:"params"`
+}
+
+func loadPythonRows(t *testing.T) map[string]pythonRows {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("..", "..", "testdata", "leased_rows_v1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	var all []pythonRows
+	if err := dec.Decode(&all); err != nil {
+		t.Fatal(err)
+	}
+	out := make(map[string]pythonRows, len(all))
+	for _, rows := range all {
+		out[rows.Name] = rows
+	}
+	if len(out) != 13 {
+		t.Fatalf("loaded the rows of %d cases, want 13", len(out))
+	}
+	return out
+}
+
+func (p pythonStatement) statement(t *testing.T) spanner.Statement {
+	t.Helper()
+	params := make(map[string]any, len(p.Params))
+	for name, param := range p.Params {
+		switch param.Type {
+		case "STRING":
+			v := spanner.NullString{}
+			if param.Value != nil {
+				v = spanner.NullString{StringVal: param.Value.(string), Valid: true}
+			}
+			params[name] = v
+		case "INT64":
+			v := spanner.NullInt64{}
+			if param.Value != nil {
+				n, err := param.Value.(json.Number).Int64()
+				if err != nil {
+					t.Fatal(err)
+				}
+				v = spanner.NullInt64{Int64: n, Valid: true}
+			}
+			params[name] = v
+		case "TIMESTAMP":
+			v := spanner.NullTime{}
+			if param.Value != nil {
+				at, err := time.Parse(time.RFC3339Nano, param.Value.(string))
+				if err != nil {
+					t.Fatal(err)
+				}
+				v = spanner.NullTime{Time: at, Valid: true}
+			}
+			params[name] = v
+		default:
+			t.Fatalf("parameter %s has the type %s", name, param.Type)
+		}
+	}
+	return spanner.Statement{SQL: p.SQL, Params: params}
+}
+
+// Python's own statements write the rows here, so a rule of the comparer's
+// that Python does not keep shows as a difference.
+func TestCompareFindsPythonsOwnRowsEqualOnEmulator(t *testing.T) {
 	if emulator == nil {
 		t.Skip(skipped)
 	}
@@ -1155,12 +1381,12 @@ func TestCompareEndToEndOnEmulator(t *testing.T) {
 			"allocation": int64(10000), "expiry": doneAt.Add(time.Hour), "key_status_version": int64(0),
 		}),
 	}
-	vectors := loadFullRecordVectors(t)
+	python := loadPythonRows(t)
 	var winners []store.Winner
-	seenAuth := map[string]bool{}
-	seenRes := map[string]bool{}
-	seenGen := map[string]bool{}
-	for i, vc := range vectors {
+	var admit, settle []spanner.Statement
+	var retained []*spanner.Mutation
+	written := map[string]bool{}
+	for i, vc := range loadFullRecordVectors(t) {
 		rec := parseVector(t, vc.Record)
 		leaseAuth, err := store.NewAuthorizationID(lease)
 		if err != nil {
@@ -1174,41 +1400,25 @@ func TestCompareEndToEndOnEmulator(t *testing.T) {
 			"authorization_id": leaseAuth, "kind": "generation", "workspace_id": "ws-vec-1",
 			"lease_id": lease, "outcome": "settled", "cost": *rec.Charge, "body": []byte(vc.Record),
 		}))
-		// older_wire_basic / drain_from_older_wire and async_v1_wire / drain_from_async_v1
-		// share identical record bytes and row ids in full_records_v1.json; Spanner rejects
-		// duplicate mutations for the same primary key in one Apply.
-		if !seenAuth[rec.Authorization.AuthorizationID] {
-			seenAuth[rec.Authorization.AuthorizationID] = true
-			muts = append(muts, spanner.InsertMap("tr_gateway_authorization", map[string]any{
-				"authorization_id": rec.Authorization.AuthorizationID, "workspace_id": "ws-vec-1",
-				"key_hash": "key-vec-1", "model_id": "fixture-lab/model-v1", "provider": "fixture-provider",
-				"usage_type": "Credits", "estimated_microdollars": int64(1000), "settled": true,
-				"created_at": termAt, "terminal_at": termAt,
-				"finalization_outcome":        toNullString(rec.Authorization.FinalizationOutcome),
-				"finalized_cost_microdollars": toNullInt64(rec.Authorization.FinalizedCostMicrodollars),
-				"gateway_request_id":          toNullString(rec.Authorization.GatewayRequestID),
-				"payload":                     toNullString(rec.Authorization.Payload),
-			}))
+		// A wire and the drain of its intent settle one authorization, so
+		// the second of the two writes nothing.
+		if written[rec.AuthorizationID] {
+			continue
 		}
-		if rec.ReservationID != nil && *rec.ReservationID != "" && !seenRes[*rec.ReservationID] {
-			seenRes[*rec.ReservationID] = true
+		written[rec.AuthorizationID] = true
+		rows := python[vc.Name]
+		admit = append(admit, rows.Authorize.statement(t))
+		if rec.ReservationID != nil {
 			muts = append(muts, spanner.InsertMap("tr_reservation", map[string]any{
-				"reservation_id": *rec.ReservationID, "settled": true,
-				"actual_micro": *rec.Charge, "settled_usage_type": *rec.UsageType,
+				"reservation_id": *rec.ReservationID, "settled": false,
 			}))
 		}
-		if rec.Generation != nil && !seenGen[rec.Generation.GenerationID] {
-			seenGen[rec.Generation.GenerationID] = true
-			created, err := time.Parse(time.RFC3339Nano, *rec.Generation.CreatedAt)
-			if err != nil {
-				t.Fatal(err)
-			}
-			muts = append(muts, spanner.InsertMap("tr_generation", map[string]any{
-				"generation_id": rec.Generation.GenerationID, "workspace_id": *rec.Generation.WorkspaceID,
-				"key_hash": *rec.Generation.KeyHash, "created_at": created, "terminal_at": termAt,
-				"payload": *rec.Generation.Payload,
-			}))
+		for _, stmt := range rows.Settle {
+			settle = append(settle, stmt.statement(t))
 		}
+		retained = append(retained, spanner.UpdateMap("tr_gateway_authorization", map[string]any{
+			"authorization_id": rec.AuthorizationID, "terminal_at": termAt,
+		}))
 	}
 	packBody, err := json.Marshal(struct {
 		V       int            `json:"v"`
@@ -1222,6 +1432,25 @@ func TestCompareEndToEndOnEmulator(t *testing.T) {
 		"pack": packBody, "winner_count": int64(len(winners)), "work_done_at": doneAt,
 	}))
 	if _, err := db.Apply(ctx, muts); err != nil {
+		t.Fatal(err)
+	}
+	for _, batch := range [][]spanner.Statement{admit, settle} {
+		if _, err := db.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
+			counts, err := txn.BatchUpdate(ctx, batch)
+			if err != nil {
+				return err
+			}
+			for i, n := range counts {
+				if n != 1 {
+					return fmt.Errorf("%d rows written by %s", n, batch[i].SQL)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Apply(ctx, retained); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1243,8 +1472,10 @@ func TestCompareEndToEndOnEmulator(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.round(ctx)
+	// Four cases have no elapsed time; the other nine differ in the
+	// generation's time alone, for the named reason.
 	want := "fastpath record compare: window_start=2026-10-14T12:00:00Z window_end=2026-10-14T12:10:00Z " +
-		"settles=13 compared=13 equal=13 differing=0 diff_fields=none harmless=0 harmless_names=none " +
+		"settles=13 compared=13 equal=4 differing=0 diff_fields=none harmless=9 harmless_names=generation_created_at=9 " +
 		"record_missing=0 row_missing=0 short=0 reaps=0 refunds=0 releases=0 timed=13 over_30s=0 over_2m=0 " +
 		"p99_ms=5000 max_ms=5000 complete=true"
 	if len(lines) != 1 || lines[0] != want || len(alerts) != 0 {

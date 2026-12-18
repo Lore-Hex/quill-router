@@ -55,34 +55,91 @@ const (
 )
 
 // HarmlessDiff names a fixed difference between a version 1 full record and
-// Python's rows that is known to be harmless. Every field in Fields must appear
-// in a settle's differing fields for the rule to apply, so a single-field drift
-// between a table column and its JSON payload is still reported.
+// Python's rows that is known to be harmless. It applies only when every field
+// in Fields differs and explains finds the cause in the values themselves, so
+// the same fields differing for another reason are still reported.
 type HarmlessDiff struct {
-	Name   string
-	Fields []string
+	Name     string
+	Fields   []string
+	explains func(rec *fullRecordV1, auth store.CompareAuthRow, gen store.CompareGenerationRow) bool
 }
 
 // harmlessDiffs lists only differences proven from Python's code to be
 // harmless.
 //
 // generation_created_at: Python's Generation.from_settle_body
-// (src/trusted_router/storage_models.py:1869) assigns
-// created_at=authorization.created_at, and generation_insert_statement
-// (src/trusted_router/storage_gcp_generation_records.py:55,57) writes that same
-// value to tr_generation.created_at and payload.created_at (via
-// generation_record_body at lines 24 and 28). The version 1 full record sets
-// both to finished_at (authorization.created_at plus elapsed_seconds, as seen
-// in fastpath/testdata/full_records_v1.json), so every settle with positive
-// elapsed_seconds differs on both fields together. This affects only the
-// generation's creation timestamp, not billing, usage or retention
-// (terminal_at).
+// (src/trusted_router/storage_models.py) gives a generation its
+// authorization's created_at, and generation_insert_statement
+// (src/trusted_router/storage_gcp_generation_records.py) writes it to
+// tr_generation.created_at and to the payload's created_at. The full record
+// has the settle's finished_at in both (full_record_v1 in
+// src/trusted_router/services/fastpath_settle.py): the same created_at plus
+// the settle's elapsed time. It is no part of the charge, the usage or
+// retention (terminal_at).
 var harmlessDiffs = []HarmlessDiff{
 	{
-		Name:   "generation_created_at",
-		Fields: []string{"generation.created_at", "generation.payload.created_at"},
+		Name:     "generation_created_at",
+		Fields:   []string{"generation.created_at", "generation.payload.created_at"},
+		explains: createdAtIsTheAuthorizations,
 	},
 }
+
+// createdAtIsTheAuthorizations reports whether the generation's row has its
+// authorization's created_at, in its column and in its payload, and the record
+// its own finished_at in both.
+func createdAtIsTheAuthorizations(rec *fullRecordV1, auth store.CompareAuthRow, gen store.CompareGenerationRow) bool {
+	if rec.Generation == nil || rec.Generation.CreatedAt == nil || rec.Generation.Payload == nil {
+		return false
+	}
+	created, ok := payloadTime(auth.Payload.StringVal, "created_at")
+	if !ok || !gen.CreatedAt.Equal(created) {
+		return false
+	}
+	if at, ok := payloadTime(gen.Payload, "created_at"); !ok || !at.Equal(created) {
+		return false
+	}
+	finished, err := time.Parse(time.RFC3339Nano, rec.FinishedAt)
+	if err != nil {
+		return false
+	}
+	column, err := time.Parse(time.RFC3339Nano, *rec.Generation.CreatedAt)
+	if err != nil || !column.Equal(finished) {
+		return false
+	}
+	at, ok := payloadTime(*rec.Generation.Payload, "created_at")
+	return ok && at.Equal(finished)
+}
+
+// payloadTime is the time a payload's field holds.
+func payloadTime(payload, field string) (time.Time, bool) {
+	obj, ok := decodeJSONObject(payload)
+	if !ok {
+		return time.Time{}, false
+	}
+	text, ok := obj[field].(string)
+	if !ok {
+		return time.Time{}, false
+	}
+	at, err := time.Parse(time.RFC3339Nano, text)
+	return at, err == nil
+}
+
+// heartbeatFields are the members of an authorization's payload that Python's
+// settled UPDATE copies from the row's own live columns as it commits
+// (_AUTHORIZATION_HEARTBEAT_FIELDS and _SETTLED_PAYLOAD_SQL in
+// src/trusted_router/storage_gcp_request_records.py). The settle does not know
+// them and its record never carries them, so there is nothing to compare: the
+// row's are passed over, and one in a record is a difference.
+var heartbeatFields = []string{
+	"heartbeat_seq", "heartbeat_at", "heartbeat_hash", "started_at", "selected_endpoint_id", "delivered_usage",
+}
+
+// leasedActualMicro is what Python writes to a leased settle's reservation,
+// which holds no credit (typed_finalize_leased_result in
+// src/trusted_router/storage_gcp.py). The charge is in the lease's consumed,
+// and the credit reconciliation adds the two, so the charge here would count
+// it twice.
+const leasedActualMicro = 0
 
 // CompareStore is the read-only Spanner surface the record comparer uses;
 // *store.Store satisfies it. It has no write methods.
@@ -247,7 +304,9 @@ func (c *Comparer) round(ctx context.Context) {
 }
 
 type packSettle struct {
-	leaseAuth  string
+	leaseAuth string
+	// charge is what the lease's books charged for the settle.
+	charge     int64
 	workDoneAt time.Time
 }
 
@@ -336,7 +395,7 @@ func (c *Comparer) runWindow(ctx context.Context, start, end, deadline time.Time
 				if w.Kind != "settle" {
 					continue
 				}
-				batch = append(batch, packSettle{leaseAuth: w.AuthorizationID, workDoneAt: pack.WorkDoneAt})
+				batch = append(batch, packSettle{leaseAuth: w.AuthorizationID, charge: w.Charge, workDoneAt: pack.WorkDoneAt})
 				if len(batch) == c.cfg.BatchSize {
 					batchOK, lost := c.processBatch(ctx, batch, deadline, &nextAllowed, &stats)
 					batch = batch[:0]
@@ -395,6 +454,7 @@ type fullRecordV1 struct {
 	ReservationID   *string         `json:"reservation_id"`
 	Charge          *int64          `json:"charge"`
 	UsageType       *string         `json:"usage_type"`
+	FinishedAt      string          `json:"finished_at"`
 	Authorization   *fullRecordAuth `json:"authorization"`
 	Generation      *fullRecordGen  `json:"generation"`
 }
@@ -633,13 +693,20 @@ func (c *Comparer) processBatch(ctx context.Context, batch []packSettle, deadlin
 			}
 
 			var diffs []string
+			// The money is held to the lease's books, not only to the other
+			// side: the record and the row can agree on a charge the books do
+			// not have.
+			if rec.Charge == nil || *rec.Charge != ps.charge {
+				diffs = append(diffs, "record.charge")
+			}
 			if auth.AuthorizationID != rec.Authorization.AuthorizationID {
 				diffs = append(diffs, "authorization.authorization_id")
 			}
 			if !nullStringEqual(auth.FinalizationOutcome, rec.Authorization.FinalizationOutcome) {
 				diffs = append(diffs, "authorization.finalization_outcome")
 			}
-			if !nullInt64Equal(auth.FinalizedCostMicrodollars, rec.Authorization.FinalizedCostMicrodollars) {
+			if !nullInt64Equal(auth.FinalizedCostMicrodollars, rec.Authorization.FinalizedCostMicrodollars) ||
+				!nullInt64Equal(auth.FinalizedCostMicrodollars, &ps.charge) {
 				diffs = append(diffs, "authorization.finalized_cost_microdollars")
 			}
 			if !nullStringEqual(auth.GatewayRequestID, rec.Authorization.GatewayRequestID) {
@@ -648,10 +715,10 @@ func (c *Comparer) processBatch(ctx context.Context, batch []packSettle, deadlin
 			if !auth.Payload.Valid || rec.Authorization.Payload == nil {
 				diffs = append(diffs, "authorization.payload")
 			} else {
-				diffJSONObjects("authorization.payload", auth.Payload.StringVal, *rec.Authorization.Payload, &diffs)
+				diffJSONObjects("authorization.payload", auth.Payload.StringVal, *rec.Authorization.Payload, heartbeatFields, &diffs)
 			}
 			if hasRes {
-				if !nullInt64Equal(res.ActualMicro, rec.Charge) {
+				if !res.ActualMicro.Valid || res.ActualMicro.Int64 != leasedActualMicro {
 					diffs = append(diffs, "reservation.actual_micro")
 				}
 				if !nullStringEqual(res.SettledUsageType, rec.UsageType) {
@@ -681,7 +748,7 @@ func (c *Comparer) processBatch(ctx context.Context, batch []packSettle, deadlin
 				if rg.Payload == nil {
 					diffs = append(diffs, "generation.payload")
 				} else {
-					diffJSONObjects("generation.payload", gen.Payload, *rg.Payload, &diffs)
+					diffJSONObjects("generation.payload", gen.Payload, *rg.Payload, nil, &diffs)
 				}
 			}
 
@@ -705,7 +772,7 @@ func (c *Comparer) processBatch(ctx context.Context, batch []packSettle, deadlin
 					}
 					idxs = append(idxs, idx)
 				}
-				if !all {
+				if !all || !rule.explains(rec, auth, gen) {
 					continue
 				}
 				matched = append(matched, rule.Name)
@@ -778,7 +845,9 @@ func decodeJSONObject(s string) (map[string]any, bool) {
 	return obj, true
 }
 
-func diffJSONObjects(prefix, rowJSON, recJSON string, diffs *[]string) {
+// diffJSONObjects adds the name of each member that differs. A member of the
+// row named in rowOnly is passed over when the record has none.
+func diffJSONObjects(prefix, rowJSON, recJSON string, rowOnly []string, diffs *[]string) {
 	rowObj, okRow := decodeJSONObject(rowJSON)
 	recObj, okRec := decodeJSONObject(recJSON)
 	if !okRow || !okRec {
@@ -798,6 +867,9 @@ func diffJSONObjects(prefix, rowJSON, recJSON string, diffs *[]string) {
 	for _, k := range keys {
 		rv, rok := rowObj[k]
 		ev, eok := recObj[k]
+		if !eok && slices.Contains(rowOnly, k) {
+			continue
+		}
 		if rok == eok && jsonEqual(rv, ev) {
 			continue
 		}

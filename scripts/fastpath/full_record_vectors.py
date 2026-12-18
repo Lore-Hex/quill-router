@@ -123,6 +123,13 @@ ENDPOINT_BYOK = ModelEndpoint(
 )
 
 
+# What the settle path asked of the store for each case's records: the
+# authorization it found and the arguments of typed_finalize_leased_result.
+# scripts/fastpath/leased_row_vectors.py makes the rows from them.
+_finalize_calls: list[tuple[GatewayAuthorization, dict[str, Any]]] = []
+finalize_by_case: dict[str, tuple[GatewayAuthorization, dict[str, Any]]] = {}
+
+
 def _settings(**overrides: Any) -> Settings:
     values: dict[str, Any] = {
         "_env_file": None,
@@ -256,6 +263,7 @@ def _patched_env(auth: GatewayAuthorization, cfg: Settings) -> Iterator[tuple[li
     client, sent = _make_client()
 
     def finalize(_aid: str, **kwargs: Any) -> tuple[TypedFinalizeResult, GatewayAuthorization]:
+        _finalize_calls.append((dataclasses.replace(state["auth"]), dict(kwargs)))
         finalized = dataclasses.replace(state["auth"])
         finalized.record_finalization(
             success=kwargs["success"],
@@ -361,6 +369,8 @@ def _pack_case(
     body = call["body"]
     raw_full = base64.b64decode(body["Full"])
     record_text = raw_full.decode("utf-8")
+    # One case, one finalize: the last, since each case is packed as it ends.
+    finalize_by_case[name] = _finalize_calls[-1]
     return {
         "name": name,
         "wire": wire,
