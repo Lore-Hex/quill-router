@@ -30,8 +30,8 @@ whole site in one change.
 
 | Order | Page category | Reference page | Status |
 | :- | :- | :- | :- |
-| 1 | Compare pages | `/compare/models/deepseek/deepseek-v4-pro/vs/z-ai/glm-5.3` | In review |
-| 2 | Model pages | `/models/z-ai/glm-5.3` | Not started |
+| 1 | Compare pages | `/compare/models/deepseek/deepseek-v4-pro/vs/z-ai/glm-5.3` | Done |
+| 2 | Model pages | `/models/z-ai/glm-5.3` | In review |
 | 3 | Provider pages | `/providers/google-vertex` | Not started |
 | 4 | Models list | `/models` | Not started |
 | 5 | Guide pages | `/abliterated-deepseek` | Not started |
