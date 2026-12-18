@@ -61,6 +61,8 @@ from trusted_router.storage_models import (
     SocialRewardEnrollment,
     SyntheticProbeSample,
     SyntheticRollup,
+    TopupFailureEmailClaim,
+    TopupFailureNotice,
     TrustInboxRow,
     TrustOverride,
     User,
@@ -838,6 +840,7 @@ class Store(Protocol):
         lease_owner: str,
         limit: int,
         lease_seconds: int,
+        excluded_models: frozenset[str] = ...,
     ) -> list[VideoJob]: ...
     def update_video_job(
         self,
@@ -1105,6 +1108,48 @@ class Store(Protocol):
     def record_auto_refill_outcome(
         self, workspace_id: str, *, status: str, attempt_key: str | None = ...
     ) -> CreditAccount | None: ...
+    def record_topup_failure(
+        self,
+        workspace_id: str,
+        *,
+        payment_intent_id: str | None,
+        failure_event_created: int,
+        failure_event_id: str | None,
+        credit_amount_microdollars: int | None,
+        credits_at_failure_microdollars: int,
+        reason: str,
+        initiating_user_id: str | None,
+        initiating_user_invalid: bool = ...,
+        failed_at: str | None = ...,
+    ) -> TopupFailureNotice | None: ...
+    def record_topup_session_expired(
+        self,
+        workspace_id: str,
+        *,
+        payment_intent_id: str,
+        now: datetime,
+        current_credits_microdollars: int,
+    ) -> bool: ...
+    def get_topup_failure_notice(self, workspace_id: str) -> TopupFailureNotice | None: ...
+    def claim_topup_failure_email(
+        self,
+        workspace_id: str,
+        user_id: str,
+        payment_intent_id: str,
+        now: datetime,
+        *,
+        expected_failure_event_id: str | None,
+        expected_recipient_email: str,
+    ) -> TopupFailureEmailClaim | None: ...
+    def release_topup_failure_email_claim(
+        self,
+        workspace_id: str,
+        user_id: str,
+        payment_intent_id: str,
+        *,
+        claim_token: str,
+        previous_last_sent_at: str | None,
+    ) -> None: ...
 
     # Gateway authorizations --------------------------------------------------
     def create_gateway_authorization(
@@ -1549,6 +1594,7 @@ class TypedBillingStore(Protocol):
         created_at: datetime | None = ...,
         fastpath_envelope: str | None = ...,
         fastpath_end_of_life: str | None = ...,
+        fastpath_lease_id: str | None = ...,
         lease_headroom_503: bool = ...,
         lease_headroom_floor: int = ...,
     ) -> tuple[str, GatewayAuthorization | None]: ...

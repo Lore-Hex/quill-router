@@ -8,8 +8,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
@@ -55,11 +57,13 @@ func starvedFixture(t *testing.T, mode Starved, refusal store.Refusal, tweaks ..
 	if _, err := f.owner.Admit(key, Admission{Estimate: 5, Boot: boot}); !errors.Is(err, ErrNoRoom) {
 		t.Fatalf("a request the lease has no room for: %v", err)
 	}
-	waitFor(t, "the refused ask", func() bool {
-		f.owner.mu.Lock()
-		defer f.owner.mu.Unlock()
-		return !f.owner.shards[key].asking && len(sp.granted()) == 2
-	})
+	f.owner.grants.Wait()
+	f.owner.mu.Lock()
+	asking := f.owner.shards[key].asking
+	f.owner.mu.Unlock()
+	if asking || len(sp.granted()) != 2 {
+		t.Fatalf("the refused ask: %d grants, asking %v", len(sp.granted()), asking)
+	}
 	if got := logged.all(); len(got) != 0 {
 		t.Fatalf("logged before any refusal was in: %q", got)
 	}
@@ -79,53 +83,62 @@ func starvedAgain(t *testing.T, f *fixture) {
 // returns exactly its free room and is not final while its hold is open,
 // the hold settles, and the lease then finishes and leaves the shard.
 func TestAStarvedShardClosesItsLease(t *testing.T) {
-	f, sp, a, held, logged := starvedFixture(t, StarvedClose, store.RefusedFloor)
-	f.clock.advance(time.Second)
-	starvedAgain(t, f)
-	if _, err := a.Admit(Admission{Estimate: 1, Boot: boot}); !errors.Is(err, ErrClosing) {
-		t.Fatalf("an admission under the starved lease: %v", err)
-	}
-	got := logged.all()
-	if len(got) != 1 || !strings.Contains(got[0], "fastpath: owner starved shard workspace=ws-1 region=us-central1 shard=2 "+
-		"mode=close leases=1 free=2 kept=10 need=5 headroom=3 asked=13 refused=\""+string(store.RefusedFloor)+"\" admissions=1") {
-		t.Fatalf("the starved line: %q", got)
-	}
-	ctx := context.Background()
-	if err := f.owner.Renew(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if r := f.lastRecordOf(t, a.id); r.Checkpoint == nil || r.Checkpoint.Return != 2 || r.Checkpoint.Final ||
-		r.Checkpoint.Open != 1 || r.Checkpoint.OpenSum != 8 {
-		t.Fatalf("the starved lease's checkpoint: %+v", r)
-	}
-	if _, err := a.Settle(ctx, held.Auth, 8, sum("held")); err != nil {
-		t.Fatalf("settling the hold of a closed lease: %v", err)
-	}
-	if err := f.owner.Renew(ctx); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, "the starved lease let go", func() bool {
-		_, kept := f.owner.Lease(a.id)
-		return !kept
-	})
-	// A closed lease answers ErrClosing, not ErrNoRoom, so the shard is not
-	// starved again, though a fresh refusal stands: nothing counted, and
-	// nothing logged past the minute.
-	f.clock.advance(starvedLogEvery)
-	n := len(sp.granted())
-	starvedAgain(t, f) // its ask is refused again
-	waitFor(t, "the ask refused again", func() bool {
+	bubble.Test(t, func(t *testing.T) {
+		f, sp, a, held, logged := starvedFixture(t, StarvedClose, store.RefusedFloor)
+		f.clock.advance(time.Second)
+		starvedAgain(t, f)
+		if _, err := a.Admit(Admission{Estimate: 1, Boot: boot}); !errors.Is(err, ErrClosing) {
+			t.Fatalf("an admission under the starved lease: %v", err)
+		}
+		got := logged.all()
+		if len(got) != 1 || !strings.Contains(got[0], "fastpath: owner starved shard workspace=ws-1 region=us-central1 shard=2 "+
+			"mode=close leases=1 free=2 kept=10 need=5 headroom=3 asked=18 refused=\""+string(store.RefusedFloor)+"\" admissions=1") {
+			t.Fatalf("the starved line: %q", got)
+		}
+		ctx := context.Background()
+		if err := f.owner.Renew(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if r := f.lastRecordOf(t, a.id); r.Checkpoint == nil || r.Checkpoint.Return != 2 || r.Checkpoint.Final ||
+			r.Checkpoint.Open != 1 || r.Checkpoint.OpenSum != 8 {
+			t.Fatalf("the starved lease's checkpoint: %+v", r)
+		}
+		if _, err := a.Settle(ctx, held.Auth, 8, sum("held")); err != nil {
+			t.Fatalf("settling the hold of a closed lease: %v", err)
+		}
+		if err := f.owner.Renew(ctx); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		select {
+		case <-a.stopped:
+		default:
+			t.Fatal("the starved lease was not stopped")
+		}
+		if _, kept := f.owner.Lease(a.id); kept {
+			t.Fatal("the starved lease was not let go")
+		}
+		// A closed lease answers ErrClosing, not ErrNoRoom, so the shard is not
+		// starved again, though a fresh refusal stands: nothing counted, and
+		// nothing logged past the minute.
+		f.clock.advance(starvedLogEvery)
+		n := len(sp.granted())
+		starvedAgain(t, f) // its ask is refused again
+		f.owner.grants.Wait()
 		f.owner.mu.Lock()
-		defer f.owner.mu.Unlock()
-		return !f.owner.shards[key].asking && len(sp.granted()) == n+1
+		asking := f.owner.shards[key].asking
+		f.owner.mu.Unlock()
+		if asking || len(sp.granted()) != n+1 {
+			t.Fatalf("the ask refused again: %d grants (want %d), asking %v", len(sp.granted()), n+1, asking)
+		}
+		starvedAgain(t, f)
+		f.owner.mu.Lock()
+		counted := f.owner.shards[key].starvedN
+		f.owner.mu.Unlock()
+		if got := logged.all(); len(got) != 1 || counted != 0 {
+			t.Fatalf("starved again: %d counted, logged %q", counted, got)
+		}
 	})
-	starvedAgain(t, f)
-	f.owner.mu.Lock()
-	counted := f.owner.shards[key].starvedN
-	f.owner.mu.Unlock()
-	if got := logged.all(); len(got) != 1 || counted != 0 {
-		t.Fatalf("starved again: %d counted, logged %q", counted, got)
-	}
 }
 
 // TestARefusalOfALargerAskIsNotStarvation: an ask is sized for the shard's
@@ -166,11 +179,14 @@ func TestCloseDoesNotWaitForTheLine(t *testing.T) {
 		t.Fatalf("the first starved lease: %v", err)
 	}
 	answered := func(n int) {
-		waitFor(t, "the ask answered", func() bool {
-			f.owner.mu.Lock()
-			defer f.owner.mu.Unlock()
-			return !f.owner.shards[key].asking && len(sp.granted()) == n
-		})
+		t.Helper()
+		f.owner.grants.Wait()
+		f.owner.mu.Lock()
+		asking := f.owner.shards[key].asking
+		f.owner.mu.Unlock()
+		if asking || len(sp.granted()) != n {
+			t.Fatalf("the ask answered: %d grants (want %d), asking %v", len(sp.granted()), n, asking)
+		}
 	}
 	sp.mu.Lock()
 	sp.refuseGrants = false
@@ -181,7 +197,7 @@ func TestCloseDoesNotWaitForTheLine(t *testing.T) {
 	answered(n + 1)
 	b := f.waitLeases(t, 2)[1]
 	admitTo(t, f, 5)
-	admitTo(t, f, 5) // b: 13, 3 free
+	admitTo(t, f, 10) // b: 18, 3 free
 	sp.mu.Lock()
 	sp.refuseGrants = true
 	sp.mu.Unlock()
@@ -260,11 +276,13 @@ func TestAStarvedShardIsLoggedOnlyInLogMode(t *testing.T) {
 		f.clock.advance(11 * time.Second)
 		n := len(sp.granted())
 		starvedAgain(t, f)
-		waitFor(t, "the ask refused", func() bool {
-			f.owner.mu.Lock()
-			defer f.owner.mu.Unlock()
-			return !f.owner.shards[key].asking && len(sp.granted()) == n+1
-		})
+		f.owner.grants.Wait()
+		f.owner.mu.Lock()
+		asking := f.owner.shards[key].asking
+		f.owner.mu.Unlock()
+		if asking || len(sp.granted()) != n+1 {
+			t.Fatalf("the ask refused: %d grants (want %d), asking %v", len(sp.granted()), n+1, asking)
+		}
 	}
 	f.clock.advance(30 * time.Second)
 	starvedAgain(t, f)
@@ -315,15 +333,18 @@ func TestAGrantForgetsTheRefusal(t *testing.T) {
 		return sh.refusedAt, sh.refused, sh.refusedAsk
 	}
 	at, why, asked := refusal()
-	if at.IsZero() || why != store.RefusedFloor || asked != 13 {
+	if at.IsZero() || why != store.RefusedFloor || asked != 18 {
 		t.Fatalf("the refusal kept: %v %q %d", at, why, asked)
 	}
 	settled := func(n int) {
-		waitFor(t, "the ask answered", func() bool {
-			f.owner.mu.Lock()
-			defer f.owner.mu.Unlock()
-			return !f.owner.shards[key].asking && len(sp.granted()) == n
-		})
+		t.Helper()
+		f.owner.grants.Wait()
+		f.owner.mu.Lock()
+		asking := f.owner.shards[key].asking
+		f.owner.mu.Unlock()
+		if asking || len(sp.granted()) != n {
+			t.Fatalf("the ask answered: %d grants (want %d), asking %v", len(sp.granted()), n, asking)
+		}
 	}
 	// A lost answer: the refusal stands.
 	sp.mu.Lock()

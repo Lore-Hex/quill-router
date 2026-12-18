@@ -130,3 +130,21 @@ import {
   to = google_secret_manager_secret.confidential_secret_readers
   id = "projects/quill-cloud-proxy/secrets/tr-confidential-secret-readers"
 }
+
+# Created by the operator with gcloud and initial versions before the change
+# that references them merged; adopted without recreating them
+# (infra/deploy_address_secrets.tf).
+import {
+  to = google_secret_manager_secret.operator_identities
+  id = "projects/quill-cloud-proxy/secrets/trustedrouter-operator-identities"
+}
+
+import {
+  to = google_secret_manager_secret.retirement_notices_preview_email
+  id = "projects/quill-cloud-proxy/secrets/trustedrouter-retirement-notices-preview-email"
+}
+
+import {
+  to = google_secret_manager_secret.partner_inquiry_email
+  id = "projects/quill-cloud-proxy/secrets/trustedrouter-partner-inquiry-email"
+}

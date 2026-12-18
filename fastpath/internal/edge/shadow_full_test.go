@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -21,10 +22,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"cloud.google.com/go/spanner"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwstate"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/keywindow"
@@ -200,38 +203,54 @@ type fakePython struct {
 	hits atomic.Int64
 }
 
+var synctestBubbleRe = regexp.MustCompile(`synctest bubble \d+\]`)
+
+// bubbleTag returns the synctest bubble suffix on the first goroutine header
+// in stacks, or "" when that goroutine is not in a bubble.
+func bubbleTag(stacks string) string {
+	header := strings.SplitN(stacks, ":\n", 2)[0]
+	own := synctestBubbleRe.FindString(header)
+	if own == "" || !strings.HasSuffix(header, own) {
+		return ""
+	}
+	return own
+}
+
+func requireBubble(t *testing.T) {
+	t.Helper()
+	var buf [512]byte
+	if bubbleTag(string(buf[:runtime.Stack(buf[:], false)])) == "" {
+		t.Fatal("a decide path test needs synctest.Test")
+	}
+}
+
+// bubbleGoroutines counts the goroutines of the synctest bubble it runs in:
+// runtime.NumGoroutine counts the whole process's.
+func bubbleGoroutines(t *testing.T) int {
+	t.Helper()
+	buf := make([]byte, 1<<24)
+	stacks := string(buf[:runtime.Stack(buf, true)])
+	own := bubbleTag(stacks)
+	if own == "" {
+		t.Fatal("not in a bubble")
+	}
+	return strings.Count(stacks, own)
+}
+
 func newFakePython(t *testing.T) *fakePython {
 	t.Helper()
-	transport := &http.Transport{DisableCompression: true, MaxIdleConnsPerHost: 4}
-	py := &fakePython{transport: transport}
-	py.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	py := &fakePython{}
+	var pl *pipeListener
+	py.server, pl = newPipeServer(10040, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		py.hits.Add(1)
 		(*py.respond.Load())(w)
 	}))
+	transport := &http.Transport{DisableCompression: true, MaxIdleConnsPerHost: 4, DialContext: pl.dial}
+	py.transport = transport
 	t.Cleanup(func() {
 		transport.CloseIdleConnections()
 		py.server.Close()
-	})
-	return py
-}
-
-// newLocalPython is a fakePython that answers in the request's own goroutine,
-// with no server: an edge in front of it can run in a synctest bubble, whose
-// clock a connection's goroutines would hold still. In a bubble, send one
-// request at a time: each starts the proxy's flush timer, due at once, and
-// with -race go1.26 crashes when a bubble's goroutines start such timers
-// together (they run on one race context).
-func newLocalPython() *fakePython {
-	py := &fakePython{server: &httptest.Server{URL: "http://python.invalid"}}
-	py.transport = ticketTransport(func(r *http.Request) (*http.Response, error) {
-		_, _ = io.Copy(io.Discard, r.Body)
-		py.hits.Add(1)
-		rec := httptest.NewRecorder()
-		(*py.respond.Load())(rec)
-		resp := rec.Result()
-		resp.Request = r
-		return resp, nil
 	})
 	return py
 }
@@ -276,6 +295,7 @@ func (l *logLines) has(prefix string) bool {
 func newFullEdge(t *testing.T, f authorizeFile, c authorizeCase, py *fakePython,
 	configure func(*DecideShadowConfig)) *fullEdge {
 	t.Helper()
+	requireBubble(t)
 	if py == nil {
 		py = newFakePython(t)
 	}
@@ -312,6 +332,7 @@ func newFullEdge(t *testing.T, f authorizeFile, c authorizeCase, py *fakePython,
 	view := decideAll(p, c.Facts.Key.WorkspaceID, c.at())
 	e.full.decides.current.Store(&view)
 	h.edge = e
+	t.Cleanup(e.FlushPasses)
 	// Whatever a test does, every byte the shadow reserved comes back once
 	// the requests it followed are compared (a leak would starve the
 	// shadow over a soak).
@@ -399,7 +420,8 @@ func pythonOfCase(t *testing.T, f authorizeFile, c authorizeCase) (func(http.Res
 	case "unavailable":
 		if e.Python.Status != 0 {
 			// Python failed outright where Go answers the 503 (a
-			// FailedPrecondition it counts permanent, §8.4).
+			// FailedPrecondition from the statements, before Python's
+			// client could send a commit, §8.4).
 			return answerWith(e.Python.Status, []byte(`{"detail":"Internal Server Error"}`)),
 				ClassPythonError + "." + fmt.Sprint(e.Python.Status)
 		}
@@ -471,75 +493,77 @@ func pythonOfCase(t *testing.T, f authorizeFile, c authorizeCase) (func(http.Res
 // 403 evict the key and its workspace.
 func TestEveryGoldenCaseThroughTheDecideShadow(t *testing.T) {
 	f := authorizeGoldens(t)
-	py := newFakePython(t)
 	classes := map[string]int{}
 	rowsAgree, readBack, affinityAgree, notLeasedRows := 0, 0, 0, 0
-	for _, c := range f.Cases {
-		respond, want := pythonOfCase(t, f, c)
-		h := newFullEdge(t, f, c, py, nil)
-		h.answer(respond)
-		answeredCase, answered := c, c.Expect.Outcome == "answer"
-		// A stream Stage D lets in: its rows Python's, the lease's or
-		// today's path's (python_not_leased), by Python's own ids.
-		notLeased := false
-		if s := c.Expect.Shadow; s != nil {
-			answeredCase.Expect, answered, notLeased = *s, true, !c.Expect.Python.Leased
-		}
-		if answered {
-			id, _ := answeredCase.Expect.AuthorizationRow["authorization_id"].(string)
-			h.rows.by[id] = storedRows(t, answeredCase)
-		}
-		rec := h.send(t, c)
-		probe := httptest.NewRecorder()
-		respond(probe)
-		if !bytes.Equal(rec.Body.Bytes(), probe.Body.Bytes()) || rec.Code != probe.Code {
-			t.Errorf("%s: the enclave got %d %q, not Python's %d", c.Name, rec.Code, rec.Body.Bytes(), probe.Code)
-		}
-		got := h.edge.DecideShadowCounts()
-		if got.Classes[want] != 1 || len(got.Classes) != 1 {
-			t.Errorf("%s: classes %v, want %s (fields %v)", c.Name, got.Classes, want, got.Fields)
-			continue
-		}
-		classes[want]++
-		if want == ClassAgreeFull && len(got.Fields) != 0 {
-			t.Errorf("%s: agree_full with fields %v", c.Name, got.Fields)
-		}
-		if notLeased && want == ClassAgreeFull {
-			if got.Rows["python_not_leased"] != 1 {
-				t.Errorf("%s: rows %v, fields %v", c.Name, got.Rows, got.Fields)
-			} else {
-				notLeasedRows++
+	bubble.Test(t, func(t *testing.T) {
+		py := newFakePython(t)
+		for _, c := range f.Cases {
+			respond, want := pythonOfCase(t, f, c)
+			h := newFullEdge(t, f, c, py, nil)
+			h.answer(respond)
+			answeredCase, answered := c, c.Expect.Outcome == "answer"
+			// A stream Stage D lets in: its rows Python's, the lease's or
+			// today's path's (python_not_leased), by Python's own ids.
+			notLeased := false
+			if s := c.Expect.Shadow; s != nil {
+				answeredCase.Expect, answered, notLeased = *s, true, !c.Expect.Python.Leased
 			}
-		} else if answered && want == ClassAgreeFull {
-			if got.Rows["agree"] != 1 || got.Cohort[ClassAgreeFull] != 1 {
-				t.Errorf("%s: rows %v, fields %v, cohort %v", c.Name, got.Rows, got.Fields, got.Cohort)
-			} else {
-				rowsAgree++
-				if c.Expect.Affinity != nil {
-					affinityAgree++
+			if answered {
+				id, _ := answeredCase.Expect.AuthorizationRow["authorization_id"].(string)
+				h.rows.by[id] = storedRows(t, answeredCase)
+			}
+			rec := h.send(t, c)
+			probe := httptest.NewRecorder()
+			respond(probe)
+			if !bytes.Equal(rec.Body.Bytes(), probe.Body.Bytes()) || rec.Code != probe.Code {
+				t.Errorf("%s: the enclave got %d %q, not Python's %d", c.Name, rec.Code, rec.Body.Bytes(), probe.Code)
+			}
+			got := h.edge.DecideShadowCounts()
+			if got.Classes[want] != 1 || len(got.Classes) != 1 {
+				t.Errorf("%s: classes %v, want %s (fields %v)", c.Name, got.Classes, want, got.Fields)
+				continue
+			}
+			classes[want]++
+			if want == ClassAgreeFull && len(got.Fields) != 0 {
+				t.Errorf("%s: agree_full with fields %v", c.Name, got.Fields)
+			}
+			if notLeased && want == ClassAgreeFull {
+				if got.Rows["python_not_leased"] != 1 {
+					t.Errorf("%s: rows %v, fields %v", c.Name, got.Rows, got.Fields)
+				} else {
+					notLeasedRows++
+				}
+			} else if answered && want == ClassAgreeFull {
+				if got.Rows["agree"] != 1 || got.Cohort[ClassAgreeFull] != 1 {
+					t.Errorf("%s: rows %v, fields %v, cohort %v", c.Name, got.Rows, got.Fields, got.Cohort)
+				} else {
+					rowsAgree++
+					if c.Expect.Affinity != nil {
+						affinityAgree++
+					}
+				}
+				// Only sorted tags tell a read-back's bytes from an insert's.
+				if hasLabel(c.Labels, "read_back.sorted_tags") != (got.ReadBack == 1) {
+					t.Errorf("%s: read back %d after insert %q", c.Name, got.ReadBack, c.Insert)
+				}
+				readBack += got.ReadBack
+			}
+			// The request names its key once it parses; a boot, body or header
+			// pass is before that.
+			named := !strings.HasPrefix(c.Expect.Reason, "body.") && !strings.HasPrefix(c.Expect.Reason, "header.") &&
+				!strings.HasPrefix(c.Expect.Reason, "boot.")
+			switch c.Expect.Python.Status {
+			case 401, 402, 403:
+				if named && got.Evictions == 0 {
+					t.Errorf("%s: Python's %d evicted nothing", c.Name, c.Expect.Python.Status)
+				}
+			default:
+				if got.Evictions != 0 && c.Expect.Outcome == "pass" && c.Expect.Reason != PassWorkspacePaused {
+					t.Errorf("%s: %d evictions on Python's %d", c.Name, got.Evictions, c.Expect.Python.Status)
 				}
 			}
-			// Only sorted tags tell a read-back's bytes from an insert's.
-			if hasLabel(c.Labels, "read_back.sorted_tags") != (got.ReadBack == 1) {
-				t.Errorf("%s: read back %d after insert %q", c.Name, got.ReadBack, c.Insert)
-			}
-			readBack += got.ReadBack
 		}
-		// The request names its key once it parses; a boot, body or header
-		// pass is before that.
-		named := !strings.HasPrefix(c.Expect.Reason, "body.") && !strings.HasPrefix(c.Expect.Reason, "header.") &&
-			!strings.HasPrefix(c.Expect.Reason, "boot.")
-		switch c.Expect.Python.Status {
-		case 401, 402, 403:
-			if named && got.Evictions == 0 {
-				t.Errorf("%s: Python's %d evicted nothing", c.Name, c.Expect.Python.Status)
-			}
-		default:
-			if got.Evictions != 0 && c.Expect.Outcome == "pass" && c.Expect.Reason != PassWorkspacePaused {
-				t.Errorf("%s: %d evictions on Python's %d", c.Name, got.Evictions, c.Expect.Python.Status)
-			}
-		}
-	}
+	})
 	t.Logf("classes over the goldens: %v; %d row pairs agree (%d naming a cache_affinity_key); %d answers after a "+
 		"read-back", classes, rowsAgree, affinityAgree, readBack)
 	// A request naming a cache_affinity_key is the cohort's (§1 item 5):
@@ -815,38 +839,40 @@ func warmRows(t *testing.T, c authorizeCase) store.AuthorizationForCompare {
 func TestAWarmRerankIsADifferWithItsRowsRead(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:cache_affinity:warm")
-	for _, v := range []struct {
-		name string
-		rows store.AuthorizationForCompare
-		want map[string]int
-	}{
-		{"rows in Python's order", warmRows(t, c), map[string]int{"agree": 1}},
-		{"rows in Go's cold order", storedRows(t, c), map[string]int{"differ": 1}},
-	} {
-		h := newFullEdge(t, f, c, nil, nil)
-		h.answer(answerWith(200, []byte(c.Expect.Affinity.Response)))
-		h.rows.by[c.IDs.AuthorizationID] = v.rows
-		h.send(t, c)
-		got := h.edge.DecideShadowCounts()
-		if !maps.Equal(got.Classes, map[string]int{ClassDifferAny: 1}) || !maps.Equal(got.Cohort, got.Classes) ||
-			!maps.Equal(got.Decide, map[string]int{"on": 1}) || !maps.Equal(got.Rows, v.want) ||
-			got.Fields[FieldAffinityWarm] != 1 || h.rows.reads.Load() != 1 {
-			t.Fatalf("%s: counts %+v, rows read %d", v.name, got, h.rows.reads.Load())
+	bubble.Test(t, func(t *testing.T) {
+		for _, v := range []struct {
+			name string
+			rows store.AuthorizationForCompare
+			want map[string]int
+		}{
+			{"rows in Python's order", warmRows(t, c), map[string]int{"agree": 1}},
+			{"rows in Go's cold order", storedRows(t, c), map[string]int{"differ": 1}},
+		} {
+			h := newFullEdge(t, f, c, nil, nil)
+			h.answer(answerWith(200, []byte(c.Expect.Affinity.Response)))
+			h.rows.by[c.IDs.AuthorizationID] = v.rows
+			h.send(t, c)
+			got := h.edge.DecideShadowCounts()
+			if !maps.Equal(got.Classes, map[string]int{ClassDifferAny: 1}) || !maps.Equal(got.Cohort, got.Classes) ||
+				!maps.Equal(got.Decide, map[string]int{"on": 1}) || !maps.Equal(got.Rows, v.want) ||
+				got.Fields[FieldAffinityWarm] != 1 || h.rows.reads.Load() != 1 {
+				t.Fatalf("%s: counts %+v, rows read %d", v.name, got, h.rows.reads.Load())
+			}
+			if v.want["agree"] == 1 && len(got.Fields) != 1 {
+				t.Errorf("%s: fields %v, want %s alone", v.name, got.Fields, FieldAffinityWarm)
+			}
+			if v.want["differ"] == 1 && got.Fields["row.provider"] != 1 {
+				t.Errorf("%s: fields %v, want the provider's row difference", v.name, got.Fields)
+			}
+			h.edge.full.flush()
+			logs := h.logs.all()
+			if v.want["agree"] == 1 && !strings.Contains(logs, "agree_full=0 differ=1 would_admit_python_refused=0 "+
+				`read_back=0 classes={"differ":1} fields={"differ.affinity_warm":1} rows={"agree":1} decide={"on":1} `+
+				`cohort={"differ":1}`) || strings.Contains(logs, "affinity=") {
+				t.Fatalf("%s: the summary: %s", v.name, logs)
+			}
 		}
-		if v.want["agree"] == 1 && len(got.Fields) != 1 {
-			t.Errorf("%s: fields %v, want %s alone", v.name, got.Fields, FieldAffinityWarm)
-		}
-		if v.want["differ"] == 1 && got.Fields["row.provider"] != 1 {
-			t.Errorf("%s: fields %v, want the provider's row difference", v.name, got.Fields)
-		}
-		h.edge.full.flush()
-		logs := h.logs.all()
-		if v.want["agree"] == 1 && !strings.Contains(logs, "agree_full=0 differ=1 would_admit_python_refused=0 "+
-			`read_back=0 classes={"differ":1} fields={"differ.affinity_warm":1} rows={"agree":1} decide={"on":1} `+
-			`cohort={"differ":1}`) || strings.Contains(logs, "affinity=") {
-			t.Fatalf("%s: the summary: %s", v.name, logs)
-		}
-	}
+	})
 }
 
 // TestAWarmRerankAfterARereadIsCountedReadBack (§6, §11): with the key's
@@ -902,25 +928,27 @@ func TestAWarmRerankAfterARereadIsCountedReadBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	rows.Authorization.Payload.StringVal = string(raw)
-	for _, v := range []struct {
-		name     string
-		body     []byte
-		readBack int
-	}{
-		{"as inserted", inserted, 0},
-		{"after a read-back", reread, 1},
-	} {
-		h := newFullEdge(t, f, c, nil, nil)
-		h.answer(answerWith(200, v.body))
-		h.rows.by[c.IDs.AuthorizationID] = rows
-		h.send(t, c)
-		got := h.edge.DecideShadowCounts()
-		if !maps.Equal(got.Classes, map[string]int{ClassDifferAny: 1}) ||
-			!maps.Equal(got.Fields, map[string]int{FieldAffinityWarm: 1}) ||
-			!maps.Equal(got.Rows, map[string]int{"agree": 1}) || got.ReadBack != v.readBack {
-			t.Errorf("%s: counts %+v", v.name, got)
+	bubble.Test(t, func(t *testing.T) {
+		for _, v := range []struct {
+			name     string
+			body     []byte
+			readBack int
+		}{
+			{"as inserted", inserted, 0},
+			{"after a read-back", reread, 1},
+		} {
+			h := newFullEdge(t, f, c, nil, nil)
+			h.answer(answerWith(200, v.body))
+			h.rows.by[c.IDs.AuthorizationID] = rows
+			h.send(t, c)
+			got := h.edge.DecideShadowCounts()
+			if !maps.Equal(got.Classes, map[string]int{ClassDifferAny: 1}) ||
+				!maps.Equal(got.Fields, map[string]int{FieldAffinityWarm: 1}) ||
+				!maps.Equal(got.Rows, map[string]int{"agree": 1}) || got.ReadBack != v.readBack {
+				t.Errorf("%s: counts %+v", v.name, got)
+			}
 		}
-	}
+	})
 }
 
 // TestAnAffinityRequestThatPassesIsCountedAsAnyOther (§11): a request
@@ -930,38 +958,40 @@ func TestAWarmRerankAfterARereadIsCountedReadBack(t *testing.T) {
 // settlement header pass share, read them), whatever Python answered.
 func TestAnAffinityRequestThatPassesIsCountedAsAnyOther(t *testing.T) {
 	f := authorizeGoldens(t)
-	for _, name := range []string{"answer:cache_affinity:warm", "answer:app_categories_empty"} {
-		c := authorizeCaseNamed(t, name)
-		h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) {
-			cold, err := gwstate.NewCache(gwstate.CacheConfig{Reader: &fakeWorld{c: c, slow: time.Second}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(cold.Close)
-			cfg.Cache = &recordingCache{KeyCache: cold}
-		})
-		h.answer(answerWith(200, []byte(`{"data":{"idempotent_replay":false}}`)))
-		h.send(t, c)
-		if got := h.edge.DecideShadowCounts(); !maps.Equal(got.Classes, map[string]int{ClassStale + ".key": 1}) {
-			t.Errorf("%s on a cold cache: classes %v", name, got.Classes)
-		}
-		for _, status := range []int{200, 403} {
-			c := c
-			c.Request.Headers = append(slices.Clone(c.Request.Headers), [2]string{"X-TR-Settlement-Mode", "sync"})
-			h := newFullEdge(t, f, c, nil, nil)
-			class := ClassPythonAnsweredGoPassed + "." + gwauth.ReasonSettlementAsync
-			if status == 200 {
-				h.answer(answerWith(200, []byte(`{"data":{"idempotent_replay":false}}`)))
-			} else {
-				h.answer(answerWith(status, errorBody(status, "forbidden", "refused")))
-				class = ClassGoPassed + "." + gwauth.ReasonSettlementAsync
-			}
+	bubble.Test(t, func(t *testing.T) {
+		for _, name := range []string{"answer:cache_affinity:warm", "answer:app_categories_empty"} {
+			c := authorizeCaseNamed(t, name)
+			h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) {
+				cold, err := gwstate.NewCache(gwstate.CacheConfig{Reader: &fakeWorld{c: c, slow: time.Second}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(cold.Close)
+				cfg.Cache = &recordingCache{KeyCache: cold}
+			})
+			h.answer(answerWith(200, []byte(`{"data":{"idempotent_replay":false}}`)))
 			h.send(t, c)
-			if got := h.edge.DecideShadowCounts(); !maps.Equal(got.Classes, map[string]int{class: 1}) {
-				t.Errorf("%s with the settlement header on Python's %d: classes %v", name, status, got.Classes)
+			if got := h.edge.DecideShadowCounts(); !maps.Equal(got.Classes, map[string]int{ClassStale + ".key": 1}) {
+				t.Errorf("%s on a cold cache: classes %v", name, got.Classes)
+			}
+			for _, status := range []int{200, 403} {
+				c := c
+				c.Request.Headers = append(slices.Clone(c.Request.Headers), [2]string{"X-TR-Settlement-Mode", "sync"})
+				h := newFullEdge(t, f, c, nil, nil)
+				class := ClassPythonAnsweredGoPassed + "." + gwauth.ReasonSettlementAsync
+				if status == 200 {
+					h.answer(answerWith(200, []byte(`{"data":{"idempotent_replay":false}}`)))
+				} else {
+					h.answer(answerWith(status, errorBody(status, "forbidden", "refused")))
+					class = ClassGoPassed + "." + gwauth.ReasonSettlementAsync
+				}
+				h.send(t, c)
+				if got := h.edge.DecideShadowCounts(); !maps.Equal(got.Classes, map[string]int{class: 1}) {
+					t.Errorf("%s with the settlement header on Python's %d: classes %v", name, status, got.Classes)
+				}
 			}
 		}
-	}
+	})
 }
 
 // TestWouldAdmitPythonRefusedIsCritical: the positive control of the
@@ -972,51 +1002,53 @@ func TestAnAffinityRequestThatPassesIsCountedAsAnyOther(t *testing.T) {
 func TestWouldAdmitPythonRefusedIsCritical(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	py := newFakePython(t)
-	for _, v := range []struct {
-		status        int
-		kind, message string
-		want          string
-		evicts        bool
-	}{
-		{403, "forbidden", "billing_paused", ClassWouldAdmit + ".403.forbidden", true},
-		{401, "invalid_api_key", "Invalid API key", ClassWouldAdmit + ".401.invalid_api_key", true},
-		{402, "payment_required", "Insufficient credits", ClassWouldAdmit + ".402.payment_required", true},
-		{503, "service_unavailable", pauseMessage, ClassWouldAdmit + ".503.service_unavailable", true},
-		{400, "model_not_supported", "No route", ClassWouldAdmit + ".400.model_not_supported", false},
-		{503, "service_unavailable", unavailableMessage, ClassPythonUnavailable, false},
-		{500, "internal", "boom", ClassPythonError + ".500", false},
-	} {
-		h := newFullEdge(t, f, c, py, nil)
-		h.answer(answerWith(v.status, errorBody(v.status, v.kind, v.message)))
-		h.send(t, c)
-		got := h.edge.DecideShadowCounts()
-		if got.Classes[v.want] != 1 {
-			t.Errorf("%d %s: classes %v, want %s", v.status, v.message, got.Classes, v.want)
-		}
-		critical := strings.Contains(h.logs.all(), "CRITICAL: class="+v.want)
-		if critical != strings.HasPrefix(v.want, ClassWouldAdmit) {
-			t.Errorf("%d %s: critical logged %v; logs %s", v.status, v.message, critical, h.logs.all())
-		}
-		h.cache.mu.Lock()
-		evicted, workspaces := h.cache.evicted, h.cache.workspaces
-		h.cache.mu.Unlock()
-		if v.evicts != (len(evicted) == 1 && evicted[0] == c.Facts.Key.LookupHash && len(workspaces) == 1 &&
-			workspaces[0] == c.Facts.Key.WorkspaceID) {
-			t.Errorf("%d %s: evicted %v and %v", v.status, v.message, evicted, workspaces)
-		}
-		if v.evicts {
-			if r := h.cache.KeyCache.Lookup(c.Facts.Key.LookupHash, c.at()); r.Key != gwstate.Cold {
-				t.Errorf("%d: the key is still held after the eviction: %+v", v.status, r)
+	bubble.Test(t, func(t *testing.T) {
+		py := newFakePython(t)
+		for _, v := range []struct {
+			status        int
+			kind, message string
+			want          string
+			evicts        bool
+		}{
+			{403, "forbidden", "billing_paused", ClassWouldAdmit + ".403.forbidden", true},
+			{401, "invalid_api_key", "Invalid API key", ClassWouldAdmit + ".401.invalid_api_key", true},
+			{402, "payment_required", "Insufficient credits", ClassWouldAdmit + ".402.payment_required", true},
+			{503, "service_unavailable", pauseMessage, ClassWouldAdmit + ".503.service_unavailable", true},
+			{400, "model_not_supported", "No route", ClassWouldAdmit + ".400.model_not_supported", false},
+			{503, "service_unavailable", unavailableMessage, ClassPythonUnavailable, false},
+			{500, "internal", "boom", ClassPythonError + ".500", false},
+		} {
+			h := newFullEdge(t, f, c, py, nil)
+			h.answer(answerWith(v.status, errorBody(v.status, v.kind, v.message)))
+			h.send(t, c)
+			got := h.edge.DecideShadowCounts()
+			if got.Classes[v.want] != 1 {
+				t.Errorf("%d %s: classes %v, want %s", v.status, v.message, got.Classes, v.want)
+			}
+			critical := strings.Contains(h.logs.all(), "CRITICAL: class="+v.want)
+			if critical != strings.HasPrefix(v.want, ClassWouldAdmit) {
+				t.Errorf("%d %s: critical logged %v; logs %s", v.status, v.message, critical, h.logs.all())
+			}
+			h.cache.mu.Lock()
+			evicted, workspaces := h.cache.evicted, h.cache.workspaces
+			h.cache.mu.Unlock()
+			if v.evicts != (len(evicted) == 1 && evicted[0] == c.Facts.Key.LookupHash && len(workspaces) == 1 &&
+				workspaces[0] == c.Facts.Key.WorkspaceID) {
+				t.Errorf("%d %s: evicted %v and %v", v.status, v.message, evicted, workspaces)
+			}
+			if v.evicts {
+				if r := h.cache.KeyCache.Lookup(c.Facts.Key.LookupHash, c.at()); r.Key != gwstate.Cold {
+					t.Errorf("%d: the key is still held after the eviction: %+v", v.status, r)
+				}
+			}
+			// The logs carry no id, key or message.
+			for _, secret := range []string{c.Facts.Key.LookupHash, c.Facts.Key.Hash, c.IDs.AuthorizationID, v.message} {
+				if strings.Contains(h.logs.all(), secret) {
+					t.Errorf("the logs carry %q", secret)
+				}
 			}
 		}
-		// The logs carry no id, key or message.
-		for _, secret := range []string{c.Facts.Key.LookupHash, c.Facts.Key.Hash, c.IDs.AuthorizationID, v.message} {
-			if strings.Contains(h.logs.all(), secret) {
-				t.Errorf("the logs carry %q", secret)
-			}
-		}
-	}
+	})
 }
 
 // TestAColdKeyIsEvictedOnPythonsRefusal (G7's note): a lookup the cache
@@ -1026,26 +1058,28 @@ func TestWouldAdmitPythonRefusedIsCritical(t *testing.T) {
 func TestAColdKeyIsEvictedOnPythonsRefusal(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) {
-		cold, err := gwstate.NewCache(gwstate.CacheConfig{Reader: &fakeWorld{c: c, slow: time.Second}})
-		if err != nil {
-			t.Fatal(err)
+	bubble.Test(t, func(t *testing.T) {
+		h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) {
+			cold, err := gwstate.NewCache(gwstate.CacheConfig{Reader: &fakeWorld{c: c, slow: time.Second}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(cold.Close)
+			cfg.Cache = &recordingCache{KeyCache: cold}
+		})
+		cache := h.edge.full.cfg.Cache.(*recordingCache)
+		h.answer(answerWith(401, errorBody(401, "invalid_api_key", "Invalid API key")))
+		h.send(t, c)
+		got := h.edge.DecideShadowCounts()
+		if got.Classes[ClassStale+".key"] != 1 {
+			t.Fatalf("classes %v", got.Classes)
 		}
-		t.Cleanup(cold.Close)
-		cfg.Cache = &recordingCache{KeyCache: cold}
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		if len(cache.evicted) != 1 || cache.evicted[0] != c.Facts.Key.LookupHash || len(cache.workspaces) != 0 {
+			t.Fatalf("evicted %v, workspaces %v", cache.evicted, cache.workspaces)
+		}
 	})
-	cache := h.edge.full.cfg.Cache.(*recordingCache)
-	h.answer(answerWith(401, errorBody(401, "invalid_api_key", "Invalid API key")))
-	h.send(t, c)
-	got := h.edge.DecideShadowCounts()
-	if got.Classes[ClassStale+".key"] != 1 {
-		t.Fatalf("classes %v", got.Classes)
-	}
-	cache.mu.Lock()
-	defer cache.mu.Unlock()
-	if len(cache.evicted) != 1 || cache.evicted[0] != c.Facts.Key.LookupHash || len(cache.workspaces) != 0 {
-		t.Fatalf("evicted %v, workspaces %v", cache.evicted, cache.workspaces)
-	}
 }
 
 // mutated is a golden 200 with its data changed by change, re-encoded as
@@ -1354,33 +1388,35 @@ func TestAStreamRowIsComparedInFull(t *testing.T) {
 // TestRowsAreSampledAndRateLimited: one comparable request in SampleEvery,
 // and no more than ReadsPerSecond a second.
 func TestRowsAreSampledAndRateLimited(t *testing.T) {
-	sh, err := newFullShadow(DecideShadowConfig{Cache: &recordingCache{}, Decides: &fakeDecides{}, Rows: &fakeRows{},
-		SampleEvery: 20}, func(string, ...any) {}, time.Now, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	n := 0
-	for range 100 {
-		if sh.sample() {
-			n++
+	bubble.Test(t, func(t *testing.T) {
+		sh, err := newFullShadow(DecideShadowConfig{Cache: &recordingCache{}, Decides: &fakeDecides{}, Rows: &fakeRows{},
+			SampleEvery: 20}, func(string, ...any) {}, time.Now, 0)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	if n != 5 {
-		t.Fatalf("%d of 100 sampled at one in 20", n)
-	}
-	sh.cfg.SampleEvery, sh.limiter.tokens, sh.limiter.at = 1, sh.cfg.ReadsPerSecond, time.Time{}
-	n = 0
-	for range 50 {
-		if sh.sample() {
-			n++
+		n := 0
+		for range 100 {
+			if sh.sample() {
+				n++
+			}
 		}
-	}
-	if n < 5 || n > 6 {
-		t.Fatalf("%d of 50 at once allowed at 5 a second", n)
-	}
-	if DefaultRowSampleEvery != 1 || DefaultRowReadsPerSecond != 5 {
-		t.Fatal("§11's sampling is every comparable request, at most 5 a second")
-	}
+		if n != 5 {
+			t.Fatalf("%d of 100 sampled at one in 20", n)
+		}
+		sh.cfg.SampleEvery, sh.limiter.tokens, sh.limiter.at = 1, sh.cfg.ReadsPerSecond, time.Time{}
+		n = 0
+		for range 50 {
+			if sh.sample() {
+				n++
+			}
+		}
+		if n != 5 {
+			t.Fatalf("%d of 50 at once allowed at 5 a second", n)
+		}
+		if DefaultRowSampleEvery != 1 || DefaultRowReadsPerSecond != 5 {
+			t.Fatal("§11's sampling is every comparable request, at most 5 a second")
+		}
+	})
 }
 
 // TestASlowShadowNeverDelaysTheAnswer: with every read of the cache
@@ -1389,31 +1425,34 @@ func TestRowsAreSampledAndRateLimited(t *testing.T) {
 func TestASlowShadowNeverDelaysTheAnswer(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) { cfg.Jobs = 1 })
-	h.cache.slow = 2 * time.Second
-	h.rows.slow = time.Second
-	h.rows.by[c.IDs.AuthorizationID] = storedRows(t, c)
-	h.answer(answerWith(200, []byte(c.Expect.Response)))
-	for i := range 2 {
-		req := httptest.NewRequest(http.MethodPost, c.Request.Path, bytes.NewReader(c.body()))
-		req.Header = c.header()
-		rec := httptest.NewRecorder()
-		began := time.Now()
-		h.edge.ServeHTTP(rec, req)
-		if took := time.Since(began); took > 500*time.Millisecond {
-			t.Fatalf("request %d took %v behind a slow shadow", i, took)
+	rows := storedRows(t, c)
+	bubble.Test(t, func(t *testing.T) {
+		h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) { cfg.Jobs = 1 })
+		h.cache.slow = 2 * time.Second
+		h.rows.slow = time.Second
+		h.rows.by[c.IDs.AuthorizationID] = rows
+		h.answer(answerWith(200, []byte(c.Expect.Response)))
+		for i := range 2 {
+			req := httptest.NewRequest(http.MethodPost, c.Request.Path, bytes.NewReader(c.body()))
+			req.Header = c.header()
+			rec := httptest.NewRecorder()
+			began := time.Now()
+			h.edge.ServeHTTP(rec, req)
+			if took := time.Since(began); took != 0 {
+				t.Fatalf("request %d took %v behind a slow shadow", i, took)
+			}
+			if rec.Code != 200 || rec.Body.String() != c.Expect.Response {
+				t.Fatalf("request %d: %d %s", i, rec.Code, rec.Body.String())
+			}
 		}
-		if rec.Code != 200 || rec.Body.String() != c.Expect.Response {
-			t.Fatalf("request %d: %d %s", i, rec.Code, rec.Body.String())
+		if got := h.edge.DecideShadowCounts().Dropped; got != 1 {
+			t.Fatalf("dropped %d, want the second request", got)
 		}
-	}
-	if got := h.edge.DecideShadowCounts().Dropped; got != 1 {
-		t.Fatalf("dropped %d, want the second request", got)
-	}
-	h.edge.WaitDecideShadow()
-	if got := h.edge.DecideShadowCounts(); got.Classes[ClassAgreeFull] != 1 || got.Rows["agree"] != 1 {
-		t.Fatalf("the followed request: %+v", got)
-	}
+		h.edge.WaitDecideShadow()
+		if got := h.edge.DecideShadowCounts(); got.Classes[ClassAgreeFull] != 1 || got.Rows["agree"] != 1 {
+			t.Fatalf("the followed request: %+v", got)
+		}
+	})
 }
 
 // TestTheDecideShadowIsDark: off (no DecideShadow, the default), the edge
@@ -1424,78 +1463,88 @@ func TestASlowShadowNeverDelaysTheAnswer(t *testing.T) {
 func TestTheDecideShadowIsDark(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	py := newFakePython(t)
-	on := newFullEdge(t, f, c, py, nil)
-	on.answer(answerWith(200, []byte(c.Expect.Response), "X-Python", "1"))
-	withShadow := on.send(t, c)
-	if on.edge.DecideShadowCounts().Classes[ClassAgreeFull] != 1 {
-		t.Fatalf("on: %+v", on.edge.DecideShadowCounts())
-	}
-	upstream, _ := url.Parse(py.server.URL)
-	off, err := New(Config{Token: f.InternalToken, Upstream: upstream, Boots: bootsOf(t, f, c),
-		Clock: func() time.Time { return c.at() }, Transport: py.transport})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if off.DecideShadowOn() || off.full != nil {
-		t.Fatal("the default holds a decide shadow")
-	}
-	ran := make(chan struct{})
-	go func() {
-		off.Run(context.Background()) // nothing configured: returns at once
-		close(ran)
-	}()
-	select {
-	case <-ran:
-	case <-time.After(time.Second):
-		t.Fatal("Run started something with nothing configured")
-	}
-	send := func(e *Edge) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, c.Request.Path, bytes.NewReader(c.body()))
-		req.Header = c.header()
-		rec := httptest.NewRecorder()
-		e.ServeHTTP(rec, req)
-		return rec
-	}
-	without := send(off)
-	if without.Code != withShadow.Code || without.Body.String() != withShadow.Body.String() ||
-		without.Header().Get("X-Python") != withShadow.Header().Get("X-Python") ||
-		without.Header().Get("Content-Length") != withShadow.Header().Get("Content-Length") {
-		t.Fatalf("off %d %q, on %d %q", without.Code, without.Body.String(), withShadow.Code, withShadow.Body.String())
-	}
-	if got := off.DecideShadowCounts(); got.Classes != nil || got.Dropped != 0 {
-		t.Fatalf("counts with the shadow off: %+v", got)
-	}
-	const requests = 20
-	baseline := runtime.NumGoroutine()
-	for range requests {
-		send(off)
-	}
-	time.Sleep(20 * time.Millisecond)
-	if n := runtime.NumGoroutine(); n > baseline+2 {
-		t.Fatalf("%d goroutines after %d requests with the shadow off, %d before", n, requests, baseline)
-	}
-	// Positive control: on, with a slow cache, each followed request holds
-	// its goroutine until the cache answers.
-	on.cache.slow = 500 * time.Millisecond
-	baseline = runtime.NumGoroutine()
-	for range requests {
-		send(on.edge)
-	}
-	if n := runtime.NumGoroutine(); n < baseline+requests {
-		t.Fatalf("%d goroutines while %d requests are followed, %d before: the count does not see them", n, requests,
-			baseline)
-	}
-	on.edge.WaitDecideShadow()
-	// The shadow needs its snapshot, its policy and its parts.
-	for name, cfg := range map[string]Config{
-		"no snapshot or policy": {Token: "t", Upstream: upstream, Boots: &boots{},
-			DecideShadow: &DecideShadowConfig{Cache: &recordingCache{}, Decides: &fakeDecides{}, Rows: &fakeRows{}}},
-	} {
-		if _, err := New(cfg); err == nil {
-			t.Errorf("%s: a decide shadow was made", name)
+	bubble.Test(t, func(t *testing.T) {
+		py := newFakePython(t)
+		on := newFullEdge(t, f, c, py, nil)
+		on.answer(answerWith(200, []byte(c.Expect.Response), "X-Python", "1"))
+		withShadow := on.send(t, c)
+		if on.edge.DecideShadowCounts().Classes[ClassAgreeFull] != 1 {
+			t.Fatalf("on: %+v", on.edge.DecideShadowCounts())
 		}
-	}
+		upstream, _ := url.Parse(py.server.URL)
+		off, err := New(Config{Token: f.InternalToken, Upstream: upstream, Boots: bootsOf(t, f, c),
+			Clock: func() time.Time { return c.at() }, Transport: py.transport})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(off.FlushPasses)
+		if off.DecideShadowOn() || off.full != nil {
+			t.Fatal("the default holds a decide shadow")
+		}
+		ran := make(chan struct{})
+		go func() {
+			off.Run(context.Background()) // nothing configured: returns at once
+			close(ran)
+		}()
+		select {
+		case <-ran:
+		case <-time.After(time.Minute):
+			t.Fatal("Run started something with nothing configured")
+		}
+		send := func(e *Edge) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(http.MethodPost, c.Request.Path, bytes.NewReader(c.body()))
+			req.Header = c.header()
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+			return rec
+		}
+		without := send(off)
+		if without.Code != withShadow.Code || without.Body.String() != withShadow.Body.String() ||
+			without.Header().Get("X-Python") != withShadow.Header().Get("X-Python") ||
+			without.Header().Get("Content-Length") != withShadow.Header().Get("Content-Length") {
+			t.Fatalf("off %d %q, on %d %q", without.Code, without.Body.String(), withShadow.Code, withShadow.Body.String())
+		}
+		if got := off.DecideShadowCounts(); got.Classes != nil || got.Dropped != 0 {
+			t.Fatalf("counts with the shadow off: %+v", got)
+		}
+		const requests = 20
+		synctest.Wait()
+		baseline := bubbleGoroutines(t)
+		for range requests {
+			send(off)
+		}
+		synctest.Wait()
+		if n := bubbleGoroutines(t); n > baseline+2 {
+			t.Fatalf("%d goroutines after %d requests with the shadow off, %d before", n, requests, baseline)
+		}
+		// Positive control: on, with a slow cache, each followed request holds
+		// its goroutine until the cache answers.
+		on.cache.slow = 500 * time.Millisecond
+		baseline = bubbleGoroutines(t)
+		for range requests {
+			send(on.edge)
+		}
+		// Sample the same way as the off case: let all followers block on
+		// the slow cache before counting stacks in this synctest bubble.
+		synctest.Wait()
+		if n := len(on.edge.full.jobs); n != requests {
+			t.Fatalf("%d jobs in flight for %d requests with the shadow on", n, requests)
+		}
+		if n := bubbleGoroutines(t); n < baseline+requests {
+			t.Fatalf("%d goroutines while %d requests are followed, %d before: the count does not see them", n, requests,
+				baseline)
+		}
+		on.edge.WaitDecideShadow()
+		// The shadow needs its snapshot, its policy and its parts.
+		for name, cfg := range map[string]Config{
+			"no snapshot or policy": {Token: "t", Upstream: upstream, Boots: &boots{},
+				DecideShadow: &DecideShadowConfig{Cache: &recordingCache{}, Decides: &fakeDecides{}, Rows: &fakeRows{}}},
+		} {
+			if _, err := New(cfg); err == nil {
+				t.Errorf("%s: a decide shadow was made", name)
+			}
+		}
+	})
 }
 
 // TestTheDecideShadowLogsCountsAlone: the period's INFO line per snapshot
@@ -1503,27 +1552,29 @@ func TestTheDecideShadowIsDark(t *testing.T) {
 func TestTheDecideShadowLogsCountsAlone(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	h := newFullEdge(t, f, c, nil, nil)
-	h.answer(answerWith(200, []byte(c.Expect.Response)))
-	h.rows.by[c.IDs.AuthorizationID] = storedRows(t, c)
-	h.send(t, c)
-	h.edge.full.flush()
-	logs := h.logs.all()
-	if !strings.Contains(logs, fmt.Sprintf("fastpath edge decide shadow: dropped=0 evictions=0 distinct_keys=1 "+
-		"distinct_keys_since=%d cache_unrefreshed=0 cache_dropped=0 cache_read_failures=0 cache_read_timeouts=0",
-		c.at().Unix())) {
-		t.Fatalf("the counts line: %s", logs)
-	}
-	if !strings.Contains(logs, "fastpath edge decide shadow: snapshot=golden-snapshot policy=golden-policy agree_full=1 "+
-		"differ=0 would_admit_python_refused=0 read_back=0") || !strings.Contains(logs, `decide={"on":1}`) ||
-		!strings.Contains(logs, `rows={"agree":1}`) || !strings.Contains(logs, `cohort={"agree_full":1}`) {
-		t.Fatalf("the summary: %s", logs)
-	}
-	for _, secret := range []string{c.Facts.Key.LookupHash, c.Facts.Key.Hash, c.IDs.AuthorizationID, "z-ai/glm-5.3"} {
-		if strings.Contains(logs, secret) {
-			t.Errorf("the logs carry %q", secret)
+	bubble.Test(t, func(t *testing.T) {
+		h := newFullEdge(t, f, c, nil, nil)
+		h.answer(answerWith(200, []byte(c.Expect.Response)))
+		h.rows.by[c.IDs.AuthorizationID] = storedRows(t, c)
+		h.send(t, c)
+		h.edge.full.flush()
+		logs := h.logs.all()
+		if !strings.Contains(logs, fmt.Sprintf("fastpath edge decide shadow: dropped=0 evictions=0 distinct_keys=1 "+
+			"distinct_keys_since=%d cache_unrefreshed=0 cache_dropped=0 cache_read_failures=0 cache_read_timeouts=0",
+			c.at().Unix())) {
+			t.Fatalf("the counts line: %s", logs)
 		}
-	}
+		if !strings.Contains(logs, "fastpath edge decide shadow: snapshot=golden-snapshot policy=golden-policy agree_full=1 "+
+			"differ=0 would_admit_python_refused=0 read_back=0") || !strings.Contains(logs, `decide={"on":1}`) ||
+			!strings.Contains(logs, `rows={"agree":1}`) || !strings.Contains(logs, `cohort={"agree_full":1}`) {
+			t.Fatalf("the summary: %s", logs)
+		}
+		for _, secret := range []string{c.Facts.Key.LookupHash, c.Facts.Key.Hash, c.IDs.AuthorizationID, "z-ai/glm-5.3"} {
+			if strings.Contains(logs, secret) {
+				t.Errorf("the logs carry %q", secret)
+			}
+		}
+	})
 }
 
 // TestALateAnswerGivesItsBytesBack: the shadow's wait ends before
@@ -1533,48 +1584,66 @@ func TestTheDecideShadowLogsCountsAlone(t *testing.T) {
 func TestALateAnswerGivesItsBytesBack(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) { cfg.Wait = 50 * time.Millisecond })
-	body := []byte(c.Expect.Response)
-	half := len(body) / 2
-	h.answer(func(w http.ResponseWriter) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(200)
-		_, _ = w.Write(body[:half])
-		w.(http.Flusher).Flush()
-		time.Sleep(300 * time.Millisecond)
-		_, _ = w.Write(body[half:])
+	bubble.Test(t, func(t *testing.T) {
+		h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) { cfg.Wait = 50 * time.Millisecond })
+		body := []byte(c.Expect.Response)
+		half := len(body) / 2
+		h.answer(func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(200)
+			_, _ = w.Write(body[:half])
+			w.(http.Flusher).Flush()
+			time.Sleep(300 * time.Millisecond)
+			_, _ = w.Write(body[half:])
+		})
+		rec := h.send(t, c)
+		if rec.Body.String() != c.Expect.Response {
+			t.Fatalf("the enclave got %q", rec.Body.String())
+		}
+		if got := h.edge.DecideShadowCounts(); got.Classes[ClassUnread+".wait"] != 1 || got.Decide["on"] != 1 {
+			t.Fatalf("counts %+v", got)
+		}
+		if n := h.edge.full.bytes.Load(); n != 0 {
+			t.Fatalf("%d bytes held after a late answer", n)
+		}
+		// Positive control: while the job waits, the tap does hold bytes.
+		h2 := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) { cfg.Wait = time.Second })
+		release := make(chan struct{})
+		released := sync.OnceFunc(func() { close(release) })
+		t.Cleanup(released)
+		h2.answer(func(w http.ResponseWriter) {
+			w.WriteHeader(200)
+			_, _ = w.Write(body[:half])
+			w.(http.Flusher).Flush()
+			<-release
+			_, _ = w.Write(body[half:])
+		})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			req := httptest.NewRequest(http.MethodPost, c.Request.Path, bytes.NewReader(c.body()))
+			req.Header = c.header()
+			h2.edge.ServeHTTP(httptest.NewRecorder(), req)
+		}()
+		synctest.Wait()
+		if h2.edge.full.bytes.Load() <= int64(len(c.body())) {
+			t.Fatalf("tap did not hold bytes while waiting: %d", h2.edge.full.bytes.Load())
+		}
+		// The job waits its whole second for the answer, and no longer.
+		time.Sleep(time.Second - time.Nanosecond)
+		synctest.Wait()
+		if got := h2.edge.DecideShadowCounts(); got.Classes[ClassUnread+".wait"] != 0 {
+			t.Fatalf("the wait ended early: %+v", got)
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if got := h2.edge.DecideShadowCounts(); got.Classes[ClassUnread+".wait"] != 1 {
+			t.Fatalf("the wait did not end at its time: %+v", got)
+		}
+		released()
+		<-done
+		h2.edge.WaitDecideShadow()
 	})
-	rec := h.send(t, c)
-	if rec.Body.String() != c.Expect.Response {
-		t.Fatalf("the enclave got %q", rec.Body.String())
-	}
-	if got := h.edge.DecideShadowCounts(); got.Classes[ClassUnread+".wait"] != 1 || got.Decide["on"] != 1 {
-		t.Fatalf("counts %+v", got)
-	}
-	if n := h.edge.full.bytes.Load(); n != 0 {
-		t.Fatalf("%d bytes held after a late answer", n)
-	}
-	// Positive control: while the job waits, the tap does hold bytes.
-	h2 := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) { cfg.Wait = time.Second })
-	release := make(chan struct{})
-	h2.answer(func(w http.ResponseWriter) {
-		w.WriteHeader(200)
-		_, _ = w.Write(body[:half])
-		w.(http.Flusher).Flush()
-		<-release
-		_, _ = w.Write(body[half:])
-	})
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		req := httptest.NewRequest(http.MethodPost, c.Request.Path, bytes.NewReader(c.body()))
-		req.Header = c.header()
-		h2.edge.ServeHTTP(httptest.NewRecorder(), req)
-	}()
-	waitFor(t, func() bool { return h2.edge.full.bytes.Load() > int64(len(c.body())) })
-	close(release)
-	<-done
-	h2.edge.WaitDecideShadow()
 }
 
 // TestAnUnreadRefusalIsStillARefusal: Python's status classifies whether
@@ -1601,17 +1670,19 @@ func TestAnUnreadRefusalIsStillARefusal(t *testing.T) {
 			t.Errorf("%+v: %+v, want %s, decided", v.a, got, v.want)
 		}
 	}
-	h := newFullEdge(t, f, c, nil, nil)
-	// What the answer says is stale is read from the answer as it came: a
-	// 403 by its status alone, a body past every bound or not.
-	past := &http.Response{StatusCode: 403, Header: http.Header{},
-		Body: io.NopCloser(strings.NewReader(strings.Repeat("x", maxShadowResponse+1)))}
-	h.edge.full.evict(d, pyAnswer{status: 403, why: "bound", evict: readAnswerScope(past, nil).result()}, c.body())
-	h.cache.mu.Lock()
-	defer h.cache.mu.Unlock()
-	if len(h.cache.evicted) != 1 || len(h.cache.workspaces) != 1 {
-		t.Fatalf("an unread 403 evicted %v and %v", h.cache.evicted, h.cache.workspaces)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		h := newFullEdge(t, f, c, nil, nil)
+		// What the answer says is stale is read from the answer as it came: a
+		// 403 by its status alone, a body past every bound or not.
+		past := &http.Response{StatusCode: 403, Header: http.Header{},
+			Body: io.NopCloser(strings.NewReader(strings.Repeat("x", maxShadowResponse+1)))}
+		h.edge.full.evict(d, pyAnswer{status: 403, why: "bound", evict: readAnswerScope(past, nil).result()}, c.body())
+		h.cache.mu.Lock()
+		defer h.cache.mu.Unlock()
+		if len(h.cache.evicted) != 1 || len(h.cache.workspaces) != 1 {
+			t.Fatalf("an unread 403 evicted %v and %v", h.cache.evicted, h.cache.workspaces)
+		}
+	})
 }
 
 // TestOnlyAnInFlightPassAgreesWithAnInFlightRefusal: inFlightAgreed makes
@@ -1697,20 +1768,22 @@ func TestARefusalEvictsTheKeyOfABodyThatDidNotParse(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
 	c.Request.Body = strings.Replace(c.Request.Body, `"estimated_input_tokens":1000`, `"estimated_input_tokens":1000.0`, 1)
-	h := newFullEdge(t, f, c, nil, nil)
-	h.answer(answerWith(401, errorBody(401, "invalid_api_key", "Invalid API key")))
-	h.send(t, c)
-	if got := h.edge.DecideShadowCounts(); got.Classes[ClassGoPassed+"."+PassBootSignature] != 1 {
-		t.Fatalf("counts %+v", got)
-	}
-	h.cache.mu.Lock()
-	defer h.cache.mu.Unlock()
-	if len(h.cache.evicted) != 1 || h.cache.evicted[0] != c.Facts.Key.LookupHash {
-		t.Fatalf("evicted %v", h.cache.evicted)
-	}
-	if got := lenientLookupHash([]byte(`{"api_key_lookup_hash":7}`)); got != "" {
-		t.Fatalf("a number named a key: %q", got)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		h := newFullEdge(t, f, c, nil, nil)
+		h.answer(answerWith(401, errorBody(401, "invalid_api_key", "Invalid API key")))
+		h.send(t, c)
+		if got := h.edge.DecideShadowCounts(); got.Classes[ClassGoPassed+"."+PassBootSignature] != 1 {
+			t.Fatalf("counts %+v", got)
+		}
+		h.cache.mu.Lock()
+		defer h.cache.mu.Unlock()
+		if len(h.cache.evicted) != 1 || h.cache.evicted[0] != c.Facts.Key.LookupHash {
+			t.Fatalf("evicted %v", h.cache.evicted)
+		}
+		if got := lenientLookupHash([]byte(`{"api_key_lookup_hash":7}`)); got != "" {
+			t.Fatalf("a number named a key: %q", got)
+		}
+	})
 }
 
 // TestACompressedAnswerIsDecodedOffTheProxy: Python's gzip is decoded in
@@ -1719,25 +1792,27 @@ func TestARefusalEvictsTheKeyOfABodyThatDidNotParse(t *testing.T) {
 func TestACompressedAnswerIsDecodedOffTheProxy(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	h := newFullEdge(t, f, c, nil, nil)
-	var zipped bytes.Buffer
-	zw := gzip.NewWriter(&zipped)
-	_, _ = zw.Write([]byte(c.Expect.Response))
-	_ = zw.Close()
-	h.answer(answerWith(200, zipped.Bytes(), "Content-Encoding", "gzip"))
-	h.rows.by[c.IDs.AuthorizationID] = storedRows(t, c)
-	rec := h.send(t, c)
-	if !bytes.Equal(rec.Body.Bytes(), zipped.Bytes()) {
-		t.Fatal("the enclave did not get Python's compressed bytes")
-	}
-	if got := h.edge.DecideShadowCounts(); got.Classes[ClassAgreeFull] != 1 || got.Rows["agree"] != 1 {
-		t.Fatalf("counts %+v", got)
-	}
-	h.answer(answerWith(200, []byte("not gzip"), "Content-Encoding", "gzip"))
-	h.send(t, c)
-	if got := h.edge.DecideShadowCounts(); got.Classes[ClassUnread+".encoding"] != 1 {
-		t.Fatalf("a body that is not gzip: %+v", got)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		h := newFullEdge(t, f, c, nil, nil)
+		var zipped bytes.Buffer
+		zw := gzip.NewWriter(&zipped)
+		_, _ = zw.Write([]byte(c.Expect.Response))
+		_ = zw.Close()
+		h.answer(answerWith(200, zipped.Bytes(), "Content-Encoding", "gzip"))
+		h.rows.by[c.IDs.AuthorizationID] = storedRows(t, c)
+		rec := h.send(t, c)
+		if !bytes.Equal(rec.Body.Bytes(), zipped.Bytes()) {
+			t.Fatal("the enclave did not get Python's compressed bytes")
+		}
+		if got := h.edge.DecideShadowCounts(); got.Classes[ClassAgreeFull] != 1 || got.Rows["agree"] != 1 {
+			t.Fatalf("counts %+v", got)
+		}
+		h.answer(answerWith(200, []byte("not gzip"), "Content-Encoding", "gzip"))
+		h.send(t, c)
+		if got := h.edge.DecideShadowCounts(); got.Classes[ClassUnread+".encoding"] != 1 {
+			t.Fatalf("a body that is not gzip: %+v", got)
+		}
+	})
 }
 
 // TestTheCriticalClassIsAnAlert: with the service's alert path given, the
@@ -1745,23 +1820,25 @@ func TestACompressedAnswerIsDecodedOffTheProxy(t *testing.T) {
 func TestTheCriticalClassIsAnAlert(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	var mu sync.Mutex
-	var alerts []string
-	h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) {
-		cfg.Alert = func(kind, subject, what string) {
-			mu.Lock()
-			defer mu.Unlock()
-			alerts = append(alerts, kind+"|"+subject+"|"+what)
+	bubble.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		var alerts []string
+		h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) {
+			cfg.Alert = func(kind, subject, what string) {
+				mu.Lock()
+				defer mu.Unlock()
+				alerts = append(alerts, kind+"|"+subject+"|"+what)
+			}
+		})
+		h.answer(answerWith(403, errorBody(403, "forbidden", "billing_paused")))
+		h.send(t, c)
+		mu.Lock()
+		defer mu.Unlock()
+		if len(alerts) != 1 || alerts[0] != AlertWouldAdmit+"|snapshot=golden-snapshot policy=golden-policy|"+
+			"the edge would have answered an authorize Python refused: "+ClassWouldAdmit+".403.forbidden" {
+			t.Fatalf("alerts %q", alerts)
 		}
 	})
-	h.answer(answerWith(403, errorBody(403, "forbidden", "billing_paused")))
-	h.send(t, c)
-	mu.Lock()
-	defer mu.Unlock()
-	if len(alerts) != 1 || alerts[0] != AlertWouldAdmit+"|snapshot=golden-snapshot policy=golden-policy|"+
-		"the edge would have answered an authorize Python refused: "+ClassWouldAdmit+".403.forbidden" {
-		t.Fatalf("alerts %q", alerts)
-	}
 }
 
 // TestRunEndsWhileRequestsAreServed: Run's context ends while handlers
@@ -1772,38 +1849,62 @@ func TestTheCriticalClassIsAnAlert(t *testing.T) {
 func TestRunEndsWhileRequestsAreServed(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	py := newFakePython(t)
-	for range 100 {
-		h := newFullEdge(t, f, c, py, nil)
-		h.answer(answerWith(200, []byte(c.Expect.Response)))
-		ctx, cancel := context.WithCancel(context.Background())
-		ran := make(chan struct{})
-		go func() {
-			defer close(ran)
-			h.edge.Run(ctx)
-		}()
-		var serving sync.WaitGroup
-		for range 8 {
-			serving.Add(1)
+	bubble.Test(t, func(t *testing.T) {
+		py := newFakePython(t)
+		body := []byte(c.Expect.Response)
+		respond := answerWith(200, body, "Content-Length", strconv.Itoa(len(body)))
+		py.respond.Store(&respond)
+		for round := range 100 {
+			// One authorize, not a poll, is held on its way to Python until Run
+			// has returned: one that never comes, or a Run that waits for it or
+			// for anything else, fails at once (Run's polls would keep the
+			// bubble's clock going for ever).
+			reached, release := make(chan struct{}), make(chan struct{})
+			target := int64(round%16 + 1)
+			var seen atomic.Int64
+			h := newFullEdge(t, f, c, &fakePython{server: py.server,
+				transport: ticketTransport(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path == c.Request.Path && seen.Add(1) == target {
+						close(reached)
+						<-release
+					}
+					return py.transport.RoundTrip(r)
+				})}, nil)
+			// Avoid ReverseProxy's time.AfterFunc(-1): concurrent due timers in a bubble crash go1.26 -race.
+			h.edge.proxy.FlushInterval = 0
+			ctx, cancel := context.WithCancel(context.Background())
+			ran := make(chan struct{})
 			go func() {
-				defer serving.Done()
-				for range 5 {
-					req := httptest.NewRequest(http.MethodPost, c.Request.Path, bytes.NewReader(c.body()))
-					req.Header = c.header()
-					h.edge.ServeHTTP(httptest.NewRecorder(), req)
-				}
+				defer close(ran)
+				h.edge.Run(ctx)
 			}()
+			var serving sync.WaitGroup
+			for range 8 {
+				serving.Add(1)
+				go func() {
+					defer serving.Done()
+					for range 5 {
+						req := httptest.NewRequest(http.MethodPost, c.Request.Path, bytes.NewReader(c.body()))
+						req.Header = c.header()
+						h.edge.ServeHTTP(httptest.NewRecorder(), req)
+					}
+				}()
+			}
+			atNoCost(t, "the held authorize", func() { <-reached })
+			cancel()
+			atNoCost(t, "Run's end", func() { <-ran })
+			close(release)
+			atNoCost(t, "the requests and their comparisons", func() {
+				serving.Wait()
+				h.edge.WaitDecideShadow()
+				h.edge.FlushPasses()
+			})
+			got := h.edge.DecideShadowCounts()
+			if n := got.Classes[ClassAgreeFull] + int(got.Dropped); n != 40 {
+				t.Fatalf("%d of 40 requests compared or dropped: %+v", n, got)
+			}
 		}
-		time.Sleep(2 * time.Millisecond)
-		cancel()
-		<-ran
-		serving.Wait()
-		h.edge.WaitDecideShadow()
-		got := h.edge.DecideShadowCounts()
-		if n := got.Classes[ClassAgreeFull] + int(got.Dropped); n != 40 {
-			t.Fatalf("%d of 40 requests compared or dropped: %+v", n, got)
-		}
-	}
+	})
 }
 
 // TestAGzipIsDecodedWithinTheBudget: what may be decoded is reserved
@@ -1841,12 +1942,17 @@ type closingReader struct {
 	fakeWorld
 	closed           atomic.Bool
 	began, afterward atomic.Int64
+	started          chan struct{}
+	once             sync.Once
 }
 
 func (r *closingReader) ReadKeyContext(ctx context.Context, lookupHash string) (store.KeyContext, bool, error) {
 	r.began.Add(1)
 	if r.closed.Load() {
 		r.afterward.Add(1)
+	}
+	if r.started != nil {
+		r.once.Do(func() { close(r.started) })
 	}
 	<-ctx.Done()
 	return store.KeyContext{}, false, ctx.Err()
@@ -1874,63 +1980,72 @@ func (c *closedLookups) Lookup(lookupHash string, now time.Time) gwstate.Read {
 func TestTheCacheClosesAfterTheLastLookup(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	reader := &closingReader{fakeWorld: fakeWorld{c: c}}
-	cache, err := gwstate.NewCache(gwstate.CacheConfig{Reader: reader, Clock: func() time.Time { return c.at() },
-		ReadTimeout: time.Minute})
-	if err != nil {
-		t.Fatal(err)
-	}
-	lookups := &closedLookups{KeyCache: cache, reader: reader}
-	h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) { cfg.Cache = lookups })
-	// Only the authorize answers slowly: Run's snapshot and policy polls
-	// reach the same fake Python.
-	answering := make(chan struct{})
-	var once sync.Once
-	h.python.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
-		if r.Method != http.MethodPost || r.URL.Path != c.Request.Path {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
+	bubble.Test(t, func(t *testing.T) {
+		reader := &closingReader{fakeWorld: fakeWorld{c: c}, started: make(chan struct{})}
+		cache, err := gwstate.NewCache(gwstate.CacheConfig{Reader: reader, Clock: func() time.Time { return c.at() },
+			ReadTimeout: time.Minute})
+		if err != nil {
+			t.Fatal(err)
 		}
-		once.Do(func() { close(answering) })
-		time.Sleep(time.Second)
-		w.WriteHeader(200)
+		lookups := &closedLookups{KeyCache: cache, reader: reader}
+		h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) { cfg.Cache = lookups })
+		// Only the authorize answers slowly: Run's snapshot and policy polls
+		// reach the same fake Python.
+		answering, stopPython := make(chan struct{}), make(chan struct{})
+		t.Cleanup(func() { close(stopPython) })
+		var once sync.Once
+		h.python.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			if r.Method != http.MethodPost || r.URL.Path != c.Request.Path {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			once.Do(func() { close(answering) })
+			select {
+			case <-r.Context().Done():
+			case <-stopPython:
+			}
+			w.WriteHeader(200)
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		run := make(chan struct{})
+		go func() {
+			defer close(run)
+			h.edge.Run(ctx)
+		}()
+		served := make(chan struct{})
+		reqCtx, hangUp := context.WithCancel(context.Background())
+		go func() {
+			defer close(served)
+			req := httptest.NewRequest(http.MethodPost, c.Request.Path, bytes.NewReader(c.body())).WithContext(reqCtx)
+			req.Header = c.header()
+			h.edge.ServeHTTP(httptest.NewRecorder(), req)
+		}()
+		atNoCost(t, "the authorize's way to Python", func() { <-answering })
+		// The cold key's read is under way (blocked in the store) at the stop.
+		atNoCost(t, "the cold key's read", func() { <-reader.started })
+		cancel()
+		hangUp()
+		// No step of the stop waits for Python, which still has not answered,
+		// or for the read to time out.
+		atNoCost(t, "Run's end", func() { <-run })
+		atNoCost(t, "the request whose client hung up", func() { <-served })
+		// The service's order: the handlers have returned, then the shadow's
+		// requests are compared, then the cache closes.
+		atNoCost(t, "WaitDecideShadow", h.edge.WaitDecideShadow)
+		atNoCost(t, "FlushPasses", h.edge.FlushPasses)
+		reader.closed.Store(true)
+		atNoCost(t, "the cache's close", cache.Close)
+		if n := lookups.afterward.Load(); n != 0 {
+			t.Fatalf("%d lookups after Close", n)
+		}
+		if n := reader.afterward.Load(); n != 0 || reader.began.Load() != 1 {
+			t.Fatalf("%d reads began after Close, %d in all", n, reader.began.Load())
+		}
+		if got := h.edge.DecideShadowCounts(); got.Classes[ClassStale+".key"] != 1 {
+			t.Fatalf("counts %+v", got)
+		}
 	})
-	ctx, cancel := context.WithCancel(context.Background())
-	run := make(chan struct{})
-	go func() {
-		defer close(run)
-		h.edge.Run(ctx)
-	}()
-	served := make(chan struct{})
-	reqCtx, hangUp := context.WithCancel(context.Background())
-	go func() {
-		defer close(served)
-		req := httptest.NewRequest(http.MethodPost, c.Request.Path, bytes.NewReader(c.body())).WithContext(reqCtx)
-		req.Header = c.header()
-		h.edge.ServeHTTP(httptest.NewRecorder(), req)
-	}()
-	<-answering
-	// The cold key's read is under way (blocked in the store) at the stop.
-	waitFor(t, func() bool { return reader.began.Load() == 1 })
-	cancel()
-	hangUp()
-	<-run
-	<-served
-	// The service's order: the handlers have returned, then the shadow's
-	// requests are compared, then the cache closes.
-	h.edge.WaitDecideShadow()
-	reader.closed.Store(true)
-	cache.Close()
-	if n := lookups.afterward.Load(); n != 0 {
-		t.Fatalf("%d lookups after Close", n)
-	}
-	if n := reader.afterward.Load(); n != 0 || reader.began.Load() != 1 {
-		t.Fatalf("%d reads began after Close, %d in all", n, reader.began.Load())
-	}
-	if got := h.edge.DecideShadowCounts(); got.Classes[ClassStale+".key"] != 1 {
-		t.Fatalf("counts %+v", got)
-	}
 }
 
 // TestAWindowRefusalOfAnUncheckedDecisionIsNotAWouldAdmit (docs/design/
@@ -2100,32 +2215,34 @@ func TestTheShadowReadsTheWindowsOffTheRequestPath(t *testing.T) {
 	py := pythonsLegacyAnswer(t, f, c, false)
 	headers := []string{"RateLimit-Limit", strconv.FormatInt(v.Limit, 10), "RateLimit-Remaining",
 		strconv.FormatInt(v.Remaining, 10), "RateLimit-Reset", strconv.FormatInt(v.ResetSeconds, 10)}
-	h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) { cfg.Windows = windows })
-	h.answer(answerWith(200, py, headers...))
-	if rec := h.send(t, c); rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), py) {
-		t.Fatalf("the enclave got %d", rec.Code)
-	}
-	got := h.edge.DecideShadowCounts()
-	calls := windows.seen()
-	if len(calls) != 1 || calls[0].keyHash != c.Facts.Key.Hash ||
-		got.Classes[ClassAgreeFull] != 1 || got.Windows["read.made"] != 1 || got.Windows["verdict.admit"] != 1 ||
-		got.Windows["window.agree"] != 1 || got.Decide[PassKeyWindow] != 1 {
-		t.Fatalf("reads %+v, counts %+v", calls, got)
-	}
-	// The limiter: with no token left the shadow does not read.
-	h.edge.full.windowLimiter.Lock()
-	h.edge.full.cfg.ReadsPerSecond, h.edge.full.windowLimiter.tokens = 1e-9, 0
-	h.edge.full.windowLimiter.Unlock()
-	h.send(t, c)
-	if len(windows.seen()) != 1 || h.edge.DecideShadowCounts().Windows["read.none"] != 1 {
-		t.Fatalf("read past the limiter: %d reads, %v", len(windows.seen()), h.edge.DecideShadowCounts().Windows)
-	}
-	h = newFullEdge(t, f, c, nil, nil)
-	h.answer(answerWith(200, py, headers...))
-	h.send(t, c)
-	if got := h.edge.DecideShadowCounts(); got.Windows["read.none"] != 1 || got.Classes[ClassAgreeFull] != 1 {
-		t.Fatalf("no reader: %+v", got)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) { cfg.Windows = windows })
+		h.answer(answerWith(200, py, headers...))
+		if rec := h.send(t, c); rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), py) {
+			t.Fatalf("the enclave got %d", rec.Code)
+		}
+		got := h.edge.DecideShadowCounts()
+		calls := windows.seen()
+		if len(calls) != 1 || calls[0].keyHash != c.Facts.Key.Hash ||
+			got.Classes[ClassAgreeFull] != 1 || got.Windows["read.made"] != 1 || got.Windows["verdict.admit"] != 1 ||
+			got.Windows["window.agree"] != 1 || got.Decide[PassKeyWindow] != 1 {
+			t.Fatalf("reads %+v, counts %+v", calls, got)
+		}
+		// The limiter: with no token left the shadow does not read.
+		h.edge.full.windowLimiter.Lock()
+		h.edge.full.cfg.ReadsPerSecond, h.edge.full.windowLimiter.tokens = 1e-9, 0
+		h.edge.full.windowLimiter.Unlock()
+		h.send(t, c)
+		if len(windows.seen()) != 1 || h.edge.DecideShadowCounts().Windows["read.none"] != 1 {
+			t.Fatalf("read past the limiter: %d reads, %v", len(windows.seen()), h.edge.DecideShadowCounts().Windows)
+		}
+		h = newFullEdge(t, f, c, nil, nil)
+		h.answer(answerWith(200, py, headers...))
+		h.send(t, c)
+		if got := h.edge.DecideShadowCounts(); got.Windows["read.none"] != 1 || got.Classes[ClassAgreeFull] != 1 {
+			t.Fatalf("no reader: %+v", got)
+		}
+	})
 }
 
 // windowRefusal429 is Python's 429 for a window, with its RateLimit-* headers.
@@ -2368,104 +2485,106 @@ func TestAPinnedReReadPagesAnUndercountAndNotARace(t *testing.T) {
 	type history struct {
 		first, atPython, latest, undercount int64
 	}
-	for _, x := range []struct {
-		name     string
-		requests int
-		h        history
-		header   string
-		failAt   bool
-		class    string
-		count    string
-		paged    bool
-	}{
-		{"a busy key's persistent undercount", 20, history{450_000, 900_000, 1_000_000, 50_000}, header, false,
-			ClassWouldAdmit, "race.refuted", true},
-		{"a quiet key's persistent undercount", 5, history{900_000, 900_000, 900_000, 500_000}, header, false,
-			ClassWouldAdmit, "race.refuted", true},
-		{"a real race with later settles", 5, history{400_000, 900_000, 1_000_000, 0}, header, false,
-			ClassWindowRace, "race.confirmed", false},
-		{"the re-read fails", 3, history{400_000, 900_000, 1_000_000, 0}, header, true,
-			ClassWindowRaceUnconfirmed, "race.unconfirmed.unread", true},
-		{"no read timestamp", 3, history{400_000, 900_000, 1_000_000, 0}, "", false,
-			ClassWindowRaceUnconfirmed, "race.unconfirmed.read_at_none", true},
-		{"a read timestamp that does not parse", 3, history{400_000, 900_000, 1_000_000, 0}, "not-a-time", false,
-			ClassWindowRaceUnconfirmed, "race.unconfirmed.read_at_malformed", true},
-	} {
-		headers := []string{"RateLimit-Limit", "1000000", "RateLimit-Remaining", "100000", "RateLimit-Reset",
-			strconv.FormatInt(v.ResetSeconds, 10)}
-		if x.header != "" {
-			headers = append(headers, WindowReadTimestampHeader, x.header)
-		}
-		respond := answerWith(429, errorBody(429, windowRefusal,
-			"API key daily spend limit exceeded; resets at 2026-10-20T00:00:00Z"), headers...)
-		h := x.h
-		// checked is whether this request's window check has read: its first
-		// strong read is that check, before Python's read; any later strong
-		// read sees every settle since.
-		var checked atomic.Bool
-		windows := &fakeWindows{read: func(context.Context) ([]keywindow.Row, error) {
-			if checked.CompareAndSwap(false, true) {
-				return dailyRows(at, 1_000_000, h.first-h.undercount, 1), nil
+	bubble.Test(t, func(t *testing.T) {
+		for _, x := range []struct {
+			name     string
+			requests int
+			h        history
+			header   string
+			failAt   bool
+			class    string
+			count    string
+			paged    bool
+		}{
+			{"a busy key's persistent undercount", 20, history{450_000, 900_000, 1_000_000, 50_000}, header, false,
+				ClassWouldAdmit, "race.refuted", true},
+			{"a quiet key's persistent undercount", 5, history{900_000, 900_000, 900_000, 500_000}, header, false,
+				ClassWouldAdmit, "race.refuted", true},
+			{"a real race with later settles", 5, history{400_000, 900_000, 1_000_000, 0}, header, false,
+				ClassWindowRace, "race.confirmed", false},
+			{"the re-read fails", 3, history{400_000, 900_000, 1_000_000, 0}, header, true,
+				ClassWindowRaceUnconfirmed, "race.unconfirmed.unread", true},
+			{"no read timestamp", 3, history{400_000, 900_000, 1_000_000, 0}, "", false,
+				ClassWindowRaceUnconfirmed, "race.unconfirmed.read_at_none", true},
+			{"a read timestamp that does not parse", 3, history{400_000, 900_000, 1_000_000, 0}, "not-a-time", false,
+				ClassWindowRaceUnconfirmed, "race.unconfirmed.read_at_malformed", true},
+		} {
+			headers := []string{"RateLimit-Limit", "1000000", "RateLimit-Remaining", "100000", "RateLimit-Reset",
+				strconv.FormatInt(v.ResetSeconds, 10)}
+			if x.header != "" {
+				headers = append(headers, WindowReadTimestampHeader, x.header)
 			}
-			return dailyRows(at, 1_000_000, h.latest-h.undercount, 1), nil
-		}, readAt: func(_ context.Context, asOf time.Time) ([]keywindow.Row, error) {
-			switch {
-			case x.failAt:
-				return nil, failed
-			case asOf.Before(pyAt):
-				return dailyRows(at, 1_000_000, h.first-h.undercount, 1), nil
-			case asOf.Equal(pyAt):
-				return dailyRows(at, 1_000_000, h.atPython-h.undercount, 1), nil
+			respond := answerWith(429, errorBody(429, windowRefusal,
+				"API key daily spend limit exceeded; resets at 2026-10-20T00:00:00Z"), headers...)
+			h := x.h
+			// checked is whether this request's window check has read: its first
+			// strong read is that check, before Python's read; any later strong
+			// read sees every settle since.
+			var checked atomic.Bool
+			windows := &fakeWindows{read: func(context.Context) ([]keywindow.Row, error) {
+				if checked.CompareAndSwap(false, true) {
+					return dailyRows(at, 1_000_000, h.first-h.undercount, 1), nil
+				}
+				return dailyRows(at, 1_000_000, h.latest-h.undercount, 1), nil
+			}, readAt: func(_ context.Context, asOf time.Time) ([]keywindow.Row, error) {
+				switch {
+				case x.failAt:
+					return nil, failed
+				case asOf.Before(pyAt):
+					return dailyRows(at, 1_000_000, h.first-h.undercount, 1), nil
+				case asOf.Equal(pyAt):
+					return dailyRows(at, 1_000_000, h.atPython-h.undercount, 1), nil
+				}
+				return dailyRows(at, 1_000_000, h.latest-h.undercount, 1), nil
+			}}
+			a := &alerts{}
+			fe := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) { cfg.Windows, cfg.Alert = windows, a.raise })
+			fe.answer(respond)
+			for range x.requests {
+				checked.Store(false)
+				fe.send(t, c)
 			}
-			return dailyRows(at, 1_000_000, h.latest-h.undercount, 1), nil
-		}}
-		a := &alerts{}
-		fe := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) { cfg.Windows, cfg.Alert = windows, a.raise })
-		fe.answer(respond)
-		for range x.requests {
-			checked.Store(false)
-			fe.send(t, c)
-		}
-		got := fe.edge.DecideShadowCounts()
-		class := x.class + ".429." + windowRefusal
-		taken := a.taken()
-		paged := len(taken[AlertWouldAdmit])
-		// Five races of five reads in the hour: the backstop, not the page.
-		if backstop := len(taken[AlertWindowRace]) > 0; backstop != (x.class == ClassWindowRace) {
-			t.Errorf("%s: race alerts %q", x.name, taken[AlertWindowRace])
-		}
-		if got.Classes[class] != x.requests || len(got.Classes) != 1 || (paged > 0) != x.paged ||
-			got.Windows[x.count] != x.requests {
-			t.Errorf("%s: classes %v, windows %v, %d pages", x.name, got.Classes, got.Windows, paged)
-		}
-		calls := windows.seen()
-		pinned := 0
-		for _, call := range calls {
-			if !call.at.IsZero() {
-				pinned++
-				if !call.at.Equal(pyAt) {
-					t.Errorf("%s: a re-read at %s, not Python's %s", x.name, call.at, pyAt)
+			got := fe.edge.DecideShadowCounts()
+			class := x.class + ".429." + windowRefusal
+			taken := a.taken()
+			paged := len(taken[AlertWouldAdmit])
+			// Five races of five reads in the hour: the backstop, not the page.
+			if backstop := len(taken[AlertWindowRace]) > 0; backstop != (x.class == ClassWindowRace) {
+				t.Errorf("%s: race alerts %q", x.name, taken[AlertWindowRace])
+			}
+			if got.Classes[class] != x.requests || len(got.Classes) != 1 || (paged > 0) != x.paged ||
+				got.Windows[x.count] != x.requests {
+				t.Errorf("%s: classes %v, windows %v, %d pages", x.name, got.Classes, got.Windows, paged)
+			}
+			calls := windows.seen()
+			pinned := 0
+			for _, call := range calls {
+				if !call.at.IsZero() {
+					pinned++
+					if !call.at.Equal(pyAt) {
+						t.Errorf("%s: a re-read at %s, not Python's %s", x.name, call.at, pyAt)
+					}
 				}
 			}
+			wantPinned := x.requests
+			if x.header != header {
+				wantPinned = 0
+			}
+			if len(calls) != x.requests+wantPinned || pinned != wantPinned {
+				t.Errorf("%s: %d reads, %d at a timestamp, for %d requests", x.name, len(calls), pinned, x.requests)
+			}
+			// Each send is its own period (compared logs it), so no
+			// page is lost to the period's bound.
+			if x.paged && paged != x.requests {
+				t.Errorf("%s: %d pages for %d would-admits", x.name, paged, x.requests)
+			}
+			if x.class == ClassWindowRace && !fe.logs.has("fastpath edge decide shadow window race: class="+class+
+				" key="+c.Facts.Key.Hash[:min(len(c.Facts.Key.Hash), keyHashPrefixLen)]+
+				" window=daily go=600000 reread=100000 python=100000 gap=500000 ") {
+				t.Errorf("%s: no race line traces it: %q", x.name, fe.logs.all())
+			}
 		}
-		wantPinned := x.requests
-		if x.header != header {
-			wantPinned = 0
-		}
-		if len(calls) != x.requests+wantPinned || pinned != wantPinned {
-			t.Errorf("%s: %d reads, %d at a timestamp, for %d requests", x.name, len(calls), pinned, x.requests)
-		}
-		// Each send is its own period (compared logs it), so no
-		// page is lost to the period's bound.
-		if x.paged && paged != x.requests {
-			t.Errorf("%s: %d pages for %d would-admits", x.name, paged, x.requests)
-		}
-		if x.class == ClassWindowRace && !fe.logs.has("fastpath edge decide shadow window race: class="+class+
-			" key="+c.Facts.Key.Hash[:min(len(c.Facts.Key.Hash), keyHashPrefixLen)]+
-			" window=daily go=600000 reread=100000 python=100000 gap=500000 ") {
-			t.Errorf("%s: no race line traces it: %q", x.name, fe.logs.all())
-		}
-	}
+	})
 }
 
 // TestTheRaceRateAndAKeysRepeatsAlert (section 8.3): AlertWindowRace, once a

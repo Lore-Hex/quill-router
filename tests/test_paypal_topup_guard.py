@@ -74,10 +74,18 @@ def verified_payer(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
     """The approved order PayPal returns before capture: a verified payer
     whose email is the default owner's. A test with another owner sets it."""
     wallet = {"email_address": "owner@example.com", "account_status": "VERIFIED"}
-    monkeypatch.setattr(
-        paypal_billing, "_paypal_get",
-        lambda *_a, **_k: {"payment_source": {"paypal": dict(wallet)}},
-    )
+
+    def approved(_settings: Settings, path: str, **_kwargs: Any) -> dict[str, Any]:
+        owner = STORE.find_user_by_email(wallet["email_address"])
+        assert owner is not None
+        workspace = STORE.list_workspaces_for_user(owner.id)[0]
+        return {
+            "id": path.rsplit("/", 1)[1], "status": "APPROVED",
+            "payment_source": {"paypal": dict(wallet)},
+            "purchase_units": [{"reference_id": workspace.id, "custom_id": workspace.id}],
+        }
+
+    monkeypatch.setattr(paypal_billing, "_paypal_get", approved)
     return wallet
 
 

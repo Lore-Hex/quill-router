@@ -310,12 +310,12 @@ restore_promotion_history() {
   for index in "${!HISTORY_REGIONS[@]}"; do
     region="${HISTORY_REGIONS[$index]}"
     old_revision="${HISTORY_OLD_REVISIONS[$index]}"
-    if ! gc run services update-traffic "$PUBLIC_SERVICE" --region "$region" \
+    if ! redact_addresses --stderr gc run services update-traffic "$PUBLIC_SERVICE" --region "$region" \
         --to-revisions="${old_revision}=100" --quiet >/dev/null; then
       echo "CRITICAL: restore traffic with: gcloud --project ${PROJECT_ID} run services update-traffic ${PUBLIC_SERVICE} --region ${region} --to-revisions=${old_revision}=100 --quiet" >&2
       restore_failed=1
     fi
-    if ! gc run services update "$PUBLIC_SERVICE" --region "$region" \
+    if ! redact_addresses --stderr gc run services update "$PUBLIC_SERVICE" --region "$region" \
         --ingress "$PUBLIC_INGRESS" --quiet >/dev/null; then
       echo "CRITICAL: restrict ingress with: gcloud --project ${PROJECT_ID} run services update ${PUBLIC_SERVICE} --region ${region} --ingress ${PUBLIC_INGRESS} --quiet" >&2
       restore_failed=1
@@ -339,7 +339,7 @@ restore_in_flight_promotion() {
   local restore_failed=0
   if [ "$IN_FLIGHT_PHASE" = "promotion-armed" ]; then
     echo "CRITICAL: interrupted during promotion of ${PUBLIC_SERVICE}/${IN_FLIGHT_REGION} from ${IN_FLIGHT_OLD_REVISION} to ${IN_FLIGHT_NEW_REVISION}" >&2
-    if gc run services update-traffic "$PUBLIC_SERVICE" \
+    if redact_addresses --stderr gc run services update-traffic "$PUBLIC_SERVICE" \
         --region "$IN_FLIGHT_REGION" \
         --to-revisions="${IN_FLIGHT_OLD_REVISION}=100" \
         --quiet >/dev/null; then
@@ -351,7 +351,7 @@ restore_in_flight_promotion() {
   else
     echo "CRITICAL: interrupted before traffic promotion of ${PUBLIC_SERVICE}/${IN_FLIGHT_REGION}; no traffic moved" >&2
   fi
-  if ! gc run services update "$PUBLIC_SERVICE" \
+  if ! redact_addresses --stderr gc run services update "$PUBLIC_SERVICE" \
       --region "$IN_FLIGHT_REGION" \
       --ingress "$PUBLIC_INGRESS" \
       --quiet >/dev/null; then
@@ -772,9 +772,11 @@ print(name)
         ;;
     esac
     ORIGINAL_RATE_LIMIT_MODES+=("$active_rate_limit_mode")
-    if ! service_json="$(gc run services describe "$PUBLIC_SERVICE" \
-        --region "$target" --format=json)"; then
-      echo "ERROR: cannot capture public ingress in ${target}" >&2
+    local describe_status=0
+    service_json="$(gc run services describe "$PUBLIC_SERVICE" \
+        --region "$target" --format=json 2>/dev/null)" || describe_status=$?
+    if [ "$describe_status" -ne 0 ]; then
+      echo "ERROR: cannot capture public ingress in ${target} (exit ${describe_status})" >&2
       exit 1
     fi
     if ! service_recovery_state="$(python3 -c '
@@ -892,13 +894,13 @@ fail_routed_region() {
     region="${TARGET_REGIONS[$index]}"
     old_revision="${ORIGINAL_REVISIONS[$index]}"
     if [ "$index" != "$failed_index" ] || [ "$restore_current_traffic" -eq 1 ]; then
-      if ! gc run services update-traffic "$PUBLIC_SERVICE" --region "$region" \
+      if ! redact_addresses --stderr gc run services update-traffic "$PUBLIC_SERVICE" --region "$region" \
           --to-revisions="${old_revision}=100" --quiet >/dev/null; then
         restore_failed=1
       fi
     fi
     # Rollback restores traffic, never a recorded `all` (see restore_promotion_history).
-    if ! gc run services update "$PUBLIC_SERVICE" --region "$region" \
+    if ! redact_addresses --stderr gc run services update "$PUBLIC_SERVICE" --region "$region" \
         --ingress "$PUBLIC_INGRESS" --quiet >/dev/null; then
       restore_failed=1
     fi
@@ -909,8 +911,12 @@ fail_routed_region() {
     active_revision="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["metadata"]["name"])' \
       <<<"$active_json")" || restore_failed=1
     [ "$active_revision" = "$old_revision" ] || restore_failed=1
-    service_json="$(gc run services describe "$PUBLIC_SERVICE" --region "$region" --format=json)" || \
+    local describe_status=0
+    service_json="$(gc run services describe "$PUBLIC_SERVICE" --region "$region" --format=json 2>/dev/null)" || describe_status=$?
+    if [ "$describe_status" -ne 0 ]; then
+      echo "ERROR: cannot read service ${PUBLIC_SERVICE} in ${region} (exit ${describe_status})" >&2
       restore_failed=1
+    fi
     if ! python3 -c '
 import json
 import sys
@@ -1029,7 +1035,7 @@ for index in "${!TARGET_REGIONS[@]}"; do
     echo "ERROR: refusing to deploy a candidate without durable recovery state for ${PUBLIC_SERVICE}/${target}" >&2
     exit 1
   fi
-  if ! new_revision="$(gc_router_revision run deploy "$PUBLIC_SERVICE" \
+  if ! new_revision="$(redact_addresses -- gc_router_revision run deploy "$PUBLIC_SERVICE" \
       "${deploy_args[@]}" \
       --no-traffic \
       --format 'value(status.latestCreatedRevisionName)' \
@@ -1060,7 +1066,7 @@ for index in "${!TARGET_REGIONS[@]}"; do
     fail_routed_region "$index" \
       "<promotion-marker>" "could not durably record promotion intent"
   fi
-  if ! gc run services update-traffic "$PUBLIC_SERVICE" \
+  if ! redact_addresses --stderr gc run services update-traffic "$PUBLIC_SERVICE" \
       --region "$target" \
       --to-revisions="${new_revision}=100" \
       --quiet >/dev/null; then

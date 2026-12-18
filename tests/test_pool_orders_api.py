@@ -39,6 +39,9 @@ from trusted_router.token_auction.service import (
 )
 from trusted_router.token_auction.views import ViewTimeout, ViewUnavailable
 
+# Pool's money path with made-up sellers: see pool_sells_any_model in tests/conftest.py.
+pytestmark = pytest.mark.usefixtures("pool_sells_any_model")
+
 _ROOT = Path(__file__).resolve().parents[1]
 
 EXPECTED_ORDER_FIELDS = frozenset(

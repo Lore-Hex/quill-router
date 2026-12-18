@@ -118,6 +118,9 @@ from trusted_router.storage_models import (
     SocialRewardEnrollment,
     SyntheticProbeSample,
     SyntheticRollup,
+    TopupFailureEmailClaim,
+    TopupFailureEmailUser,
+    TopupFailureNotice,
     TrustEvent,
     TrustInboxRow,
     TrustOverride,
@@ -128,13 +131,20 @@ from trusted_router.storage_models import (
     WalletChallenge,
     Workspace,
     _is_expired,
+    apply_topup_failure_email_claim,
+    apply_topup_failure_email_release,
+    apply_topup_failure_notice,
+    apply_topup_session_expired,
+    can_claim_topup_failure_notice,
     federated_api_key_from_record,
     federated_workspace_from_record,
+    format_topup_failure_timestamp,
     iso_now,
     normalize_provider_access_role,
     normalize_provider_access_slug,
     owner_workspace_record,
     refreshed_shadow,
+    topup_failure_recipient_eligible,
 )
 from trusted_router.storage_oauth_apps import InMemoryOAuthApps
 from trusted_router.storage_oauth_codes import InMemoryOAuthCodes
@@ -215,6 +225,8 @@ class InMemoryStore:
         self.members: dict[tuple[str, str], Member] = {}
         self.credits: dict[str, CreditAccount] = {}
         self.credit_money: dict[str, CreditMoney] = {}
+        self.topup_failure_notices: dict[str, TopupFailureNotice] = {}
+        self.topup_failure_email_users: dict[str, TopupFailureEmailUser] = {}
         self.refill_claims: dict[str, RefillClaim] = {}
         self.refill_trigger_keys: set[str] = set()
         self.stripe_events: set[str] = set()
@@ -313,6 +325,8 @@ class InMemoryStore:
             self.members.clear()
             self.credits.clear()
             self.credit_money.clear()
+            self.topup_failure_notices.clear()
+            self.topup_failure_email_users.clear()
             self.stripe_events.clear()
             self.refused_debit_events.clear()
             self.trust_events.clear()
@@ -2198,11 +2212,13 @@ class InMemoryStore:
         lease_owner: str,
         limit: int,
         lease_seconds: int,
+        excluded_models: frozenset[str] = frozenset(),
     ) -> list[VideoJob]:
         return self.video_job_store.claim_due(
             lease_owner=lease_owner,
             limit=limit,
             lease_seconds=lease_seconds,
+            excluded_models=excluded_models,
         )
 
     def update_video_job(
@@ -3253,6 +3269,135 @@ class InMemoryStore:
             if changed and claim:
                 self.refill_claims[workspace_id] = claim
             return account
+
+    def record_topup_failure(
+        self,
+        workspace_id: str,
+        *,
+        payment_intent_id: str | None,
+        failure_event_created: int,
+        failure_event_id: str | None,
+        credit_amount_microdollars: int | None,
+        credits_at_failure_microdollars: int,
+        reason: str,
+        initiating_user_id: str | None,
+        initiating_user_invalid: bool = False,
+        failed_at: str | None = None,
+    ) -> TopupFailureNotice | None:
+        stamp = failed_at or format_topup_failure_timestamp(failure_event_created)
+        with self._lock:
+            updated = apply_topup_failure_notice(
+                self.topup_failure_notices.get(workspace_id),
+                workspace_id,
+                payment_intent_id=payment_intent_id,
+                failure_event_created=failure_event_created,
+                failure_event_id=failure_event_id,
+                credit_amount_microdollars=credit_amount_microdollars,
+                credits_at_failure_microdollars=credits_at_failure_microdollars,
+                reason=reason,
+                initiating_user_id=initiating_user_id,
+                initiating_user_invalid=initiating_user_invalid,
+                failed_at=stamp,
+            )
+            if updated is None:
+                return None
+            self.topup_failure_notices[workspace_id] = updated
+            return _clone_topup_failure_notice(updated)
+
+    def record_topup_session_expired(
+        self,
+        workspace_id: str,
+        *,
+        payment_intent_id: str,
+        now: dt.datetime,
+        current_credits_microdollars: int,
+    ) -> bool:
+        with self._lock:
+            notice, changed, should_enqueue = apply_topup_session_expired(
+                self.topup_failure_notices.get(workspace_id),
+                workspace_id,
+                payment_intent_id=payment_intent_id,
+                now=now,
+                current_credits_microdollars=current_credits_microdollars,
+            )
+            if changed:
+                self.topup_failure_notices[workspace_id] = notice
+            return should_enqueue
+
+    def get_topup_failure_notice(self, workspace_id: str) -> TopupFailureNotice | None:
+        with self._lock:
+            notice = self.topup_failure_notices.get(workspace_id)
+            return _clone_topup_failure_notice(notice) if notice is not None else None
+
+    def claim_topup_failure_email(
+        self,
+        workspace_id: str,
+        user_id: str,
+        payment_intent_id: str,
+        now: dt.datetime,
+        *,
+        expected_failure_event_id: str | None,
+        expected_recipient_email: str,
+    ) -> TopupFailureEmailClaim | None:
+        with self._lock:
+            notice = self.topup_failure_notices.get(workspace_id)
+            if not can_claim_topup_failure_notice(
+                notice,
+                payment_intent_id=payment_intent_id,
+                expected_failure_event_id=expected_failure_event_id,
+                user_id=user_id,
+                now=now,
+            ):
+                return None
+            workspace = self.workspaces.get(workspace_id)
+            if workspace is None or workspace.deleted:
+                return None
+            if not self.user_can_manage(user_id, workspace_id):
+                return None
+            user = self.users.get(user_id)
+            if not topup_failure_recipient_eligible(user, expected_recipient_email):
+                return None
+            snapshot = self.credit_money_snapshot(workspace_id)
+            if snapshot is None:
+                return None
+            claimed = apply_topup_failure_email_claim(
+                notice,
+                self.topup_failure_email_users.get(user_id),
+                user_id,
+                payment_intent_id,
+                now,
+                snapshot[0],
+                expected_failure_event_id=expected_failure_event_id,
+            )
+            if claimed is None:
+                return None
+            updated_notice, updated_user, claim = claimed
+            self.topup_failure_notices[workspace_id] = updated_notice
+            self.topup_failure_email_users[user_id] = updated_user
+            return claim
+
+    def release_topup_failure_email_claim(
+        self,
+        workspace_id: str,
+        user_id: str,
+        payment_intent_id: str,
+        *,
+        claim_token: str,
+        previous_last_sent_at: str | None,
+    ) -> None:
+        with self._lock:
+            updated_notice, updated_user = apply_topup_failure_email_release(
+                self.topup_failure_notices.get(workspace_id),
+                self.topup_failure_email_users.get(user_id),
+                workspace_id=workspace_id,
+                payment_intent_id=payment_intent_id,
+                claim_token=claim_token,
+                previous_last_sent_at=previous_last_sent_at,
+            )
+            if updated_notice is not None:
+                self.topup_failure_notices[workspace_id] = updated_notice
+            if updated_user is not None:
+                self.topup_failure_email_users[user_id] = updated_user
 
     def reserve(
         self,
@@ -4464,6 +4609,15 @@ def create_store(settings: Any, *, initialize_schema: bool = True) -> Store:
             ),
         )
     raise ValueError(f"unsupported storage backend: {backend}")
+
+
+def _clone_topup_failure_notice(notice: TopupFailureNotice) -> TopupFailureNotice:
+    return dataclasses.replace(
+        notice,
+        expired_payment_intent_ids=list(notice.expired_payment_intent_ids),
+        emailed_payment_intent_ids=list(notice.emailed_payment_intent_ids),
+        emailed_payment_intent_tokens=dict(notice.emailed_payment_intent_tokens),
+    )
 
 
 def _parse_iso_timestamp(value: str) -> dt.datetime:

@@ -68,10 +68,13 @@ from trusted_router.provider_contract import (
 from trusted_router.provider_contracts import (
     BASETEN_SYSTEMONE_PREFIX,
     COHERE_COMMAND_NATIVE,
-    DREX_DECISIONS,
+    DEEPINFRA_DECISIONS,
     FIREWORKS_NATIVE_PROTOCOLS,
     INPUT_ONLY_PROVIDER_MODELS,
+    PHALA_QWEN_EMBED,
+    PHALA_QWEN_NATIVE,
     PREPAID_PROVIDER_HOLD_REASONS,
+    STEALTH_RED_DOLPHIN,
     SYSTEM_ONE_ROUTES,
     baseten_systemone_model_reviewed,
     provider_model_operator_held,
@@ -85,6 +88,7 @@ from trusted_router.provider_manifest_policy import (
     EXPIRING_PROVIDER_MANIFEST_SLUGS,
     ROW_ONLY_PRICE_DEADLINES,
     decision_manifest_price_is_valid,
+    onton_intro_price_is_valid,
     provider_manifest_row_price_is_valid,
     provider_manifest_row_pricing_deadlines,
 )
@@ -385,8 +389,14 @@ _AUTHORITATIVE_PROVIDER_MANIFEST_SLUGS = frozenset(
         "hixtube",
         "muna",
         "negbeta",
+        "onton",
+        "particle",
+        "primalabs",
+        "liquid",
         "lyber",
         "doubleword",
+        "hetzner",
+        "lithosai",
         "abliteration",
         "coralbricks",
         "boundless",
@@ -956,6 +966,10 @@ def _ingested_models_and_endpoints(
         model_id = raw_model.get("id")
         if not isinstance(model_id, str) or not model_id:
             continue
+        # Neither a stale snapshot nor a third-party listing can publish
+        # preview identities. Only the checked native manifest below can.
+        if model_id.startswith("onton/") or model_id == STEALTH_RED_DOLPHIN:
+            continue
         raw_endpoints = [e for e in (raw_model.get("endpoints") or []) if isinstance(e, dict)]
         if not raw_endpoints:
             continue
@@ -967,6 +981,8 @@ def _ingested_models_and_endpoints(
         for raw_ep in raw_endpoints:
             slug = raw_ep.get("tr_provider_slug")
             if not isinstance(slug, str) or slug not in PROVIDERS:
+                continue
+            if slug in {"onton", "stealth"}:
                 continue
             if model_id in {_TOOLCALL, "google/gemini-decision-1"}:
                 continue
@@ -1261,8 +1277,14 @@ def _supplemental_provider_models_and_endpoints(
         "hixtube",
         "muna",
         "negbeta",
+        "onton",
+        "particle",
+        "primalabs",
+        "liquid",
         "lyber",
         "doubleword",
+        "hetzner",
+        "lithosai",
         "coralbricks",
         "boundless",
         "zro",
@@ -1287,6 +1309,8 @@ def _supplemental_provider_models_and_endpoints(
         if not isinstance(raw_models, list):
             continue
         catalog_valid_until = _provider_manifest_valid_until(provider_slug, raw)
+        if feed == "onton":
+            provider_slug = "stealth"
         provider = PROVIDERS[provider_slug]
         price_scale = _provider_manifest_price_scale(raw)
         for raw_model in raw_models:
@@ -1323,6 +1347,25 @@ def _supplemental_provider_models_and_endpoints(
                 expected = FIREWORKS_NATIVE_PROTOCOLS.get(model_id)
                 if expected is None or expected[0] != upstream_id or raw_model.get("endpoints") != [expected[1]] or raw_model.get("model_type") != {"embeddings": "embedding", "rerank": "rerank", "decide": "decision"}[expected[1]]:
                     continue
+            if feed != "onton" and (model_id.startswith("onton/") or model_id == STEALTH_RED_DOLPHIN):
+                continue
+            if feed == "onton" and (
+                provider_model_operator_held(feed, model_id, upstream_id)
+                or _is_provider_deprecated_model(feed, model_id, upstream_id, at=at)
+                or not onton_intro_price_is_valid(raw_model)
+                or raw_model.get("endpoints") != ["chat/completions"]
+                or raw_model.get("input_modalities") != ["text"]
+                or raw_model.get("output_modalities") != ["text"]
+                or raw_model.get("supported_features") != ["chat", "completion"]
+                or raw_model.get("routable") is not True or raw_model.get("lifecycle_status") != "active"
+                or manifest_supported_parameters(raw_model) != ("max_tokens",)
+            ):
+                continue
+            if feed == "onton":
+                # Do not carry native IDs, display names or release links into
+                # endpoints, authorization metadata or public model pages.
+                model_id = upstream_id = STEALTH_RED_DOLPHIN
+                raw_model = {**raw_model, "display_name": "Red Dolphin", "documentation": None}
             if feed == "cohere" and (upstream_id not in COHERE_COMMAND_NATIVE
                                      or model_id != "cohere/" + upstream_id
                                      or raw_model.get("endpoints") != ["chat/completions"]
@@ -1356,13 +1399,12 @@ def _supplemental_provider_models_and_endpoints(
                 continue
             embedding = raw_model.get("model_type") == "embedding"
             decision = raw_model.get("model_type") == "decision"
-            drex = provider_slug == "deepinfra" and model_id in DREX_DECISIONS and model_id == upstream_id
             native_route = (provider_slug, upstream_id)
             system_one = SYSTEM_ONE_ROUTES.get(model_id) == native_route
             rune = system_one and model_id == "fireworks/rune"
             if (model_id in SYSTEM_ONE_ROUTES or native_route in SYSTEM_ONE_ROUTES.values()) and not (decision and system_one):
                 continue
-            if (model_id in DREX_DECISIONS or upstream_id in DREX_DECISIONS) and not (decision and drex):
+            if upstream_id in DEEPINFRA_DECISIONS.values() and not (decision and system_one):
                 continue
             if model_id == "google/gemini-decision-1" and not (decision and provider_slug == "google-ai-studio"):
                 continue
@@ -1382,7 +1424,6 @@ def _supplemental_provider_models_and_endpoints(
                     or (provider_slug == "regolo" and model_id == "cloudflare/clef-flash" and upstream_id == "clef-flash")
                     or (provider_slug == "google-ai-studio" and model_id == "google/gemini-decision-1" and upstream_id == "gemini-decision-1")
                     or (provider_slug == "baseten" and baseten_systemone_model_reviewed(model_id, upstream_id))
-                    or drex
                     or system_one
                 )
                 or not decision_manifest_price_is_valid(raw_model)
@@ -1390,6 +1431,15 @@ def _supplemental_provider_models_and_endpoints(
                 continue
             if embedding and (not provider.supports_embeddings or endpoint_types != {"embeddings"}):
                 continue
+            if model_id == PHALA_QWEN_EMBED or (provider_slug == "phala" and embedding):
+                if not (
+                    embedding and provider_slug == "phala" and model_id == PHALA_QWEN_EMBED
+                    and upstream_id == PHALA_QWEN_NATIVE and raw_model.get("input_modalities") == ["text"]
+                    and raw_model.get("output_modalities") == ["embeddings"]
+                    and raw_model.get("provider_route_class") == "aci_embedding"
+                    and raw_model.get("context_length") == 32768
+                ):
+                    continue
             # These providers bill per generated image, through a fixed hold.
             fixed_price_image = (
                 raw_model.get("model_type") == "image" and model_id not in OPENAI_IMAGE_MODEL_IDS
@@ -1522,6 +1572,9 @@ def _supplemental_provider_models_and_endpoints(
                 supports_chat="chat/completions" in endpoint_types,
                 supports_embeddings=embedding,
             )
+            if model_id == PHALA_QWEN_EMBED:
+                # Fixed 4096-dimensional float vectors. Never advertise truncation.
+                supported_parameters = ()
             reliability = raw_model.get("reliability")
             if not isinstance(reliability, dict):
                 reliability = {}
@@ -1611,8 +1664,9 @@ def _supplemental_provider_models_and_endpoints(
                     output_token_price_per_m_by_resolution=resolution_prices,
                 )
             if (provider.supports_byok and model_id not in {"google/gemini-decision-1", *GOOGLE_SQUARE_IMAGES}
+                    and model_id != PHALA_QWEN_EMBED
                     and not (provider_slug == "fireworks" and model_id in FIREWORKS_NATIVE_PROTOCOLS)
-                    and model_id not in OPENAI_IMAGE_26 and not (drex or system_one)):
+                    and model_id not in OPENAI_IMAGE_26 and not system_one):
                 byok_id = f"{model_id}@{provider_slug}/byok"
                 endpoints[byok_id] = ModelEndpoint(
                     id=byok_id,
@@ -1795,7 +1849,7 @@ def _embedding_models() -> dict[str, Model]:
                 continue
             # Its exact prepaid embedding endpoint is built by supplemental
             # ingestion. Do not replace the shared model or synthesize BYOK.
-            if provider_slug == "fireworks":
+            if provider_slug in {"fireworks", "hetzner", "phala"} or model_id == PHALA_QWEN_EMBED:
                 continue
             input_cost = _provider_manifest_price_cost(
                 row.get("input_token_price_per_m"),

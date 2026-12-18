@@ -2,8 +2,8 @@
   "_about": "Provider-native supplement for Tinfoil models whose live API is ahead of the snapshot. Tinfoil launched Kimi K3 and DeepSeek V4 Flash on 2026-08-20, then GLM 5.3 and multimodal GLM 5.3 Flash on 2026-09-03. Tinfoil supports confidential prompt caching where published by its live feed. Deprecated Tinfoil routes are filtered in catalog.py.",
   "provider": "tinfoil",
   "source": "https://inference.tinfoil.sh/v1/models",
-  "generated_at": "2026-12-13T20:56:35Z",
-  "model_count": 20,
+  "generated_at": "2026-12-18T02:35:39Z",
+  "model_count": 21,
   "models": [
     {
       "id": "deepseek/deepseek-v4-flash",
@@ -316,7 +316,9 @@
       "context_length": 8192,
       "input_token_price_per_m": 16000,
       "output_token_price_per_m": 0,
-      "routable": true
+      "routable": false,
+      "missing_since": "2026-12-15",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "GPT-OSS 120B",
@@ -512,6 +514,34 @@
       "context_length": 4096,
       "input_token_price_per_m": 20000,
       "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "DeepSeek V4.1 Flash 1214",
+      "title": "deepseek/deepseek-v4.1-flash-1214",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "responses"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash-1214",
+      "upstream_id": "deepseek-v4-1-flash-1214",
+      "features": [
+        "reasoning",
+        "function-calling",
+        "multimodal"
+      ],
+      "context_length": 1048576,
+      "input_token_price_per_m": 600000,
+      "output_token_price_per_m": 1450000,
+      "cached_input_token_price_per_m": 10000
     }
   ],
   "price_scale": "microdollars_per_million"

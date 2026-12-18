@@ -4,7 +4,9 @@ import json
 import os
 import tomllib
 from pathlib import Path
+from typing import Any
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -492,7 +494,11 @@ def test_proof_oracle_ci_split(request, tmp_path):
     jobs = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())['jobs']
     job = jobs['proof-oracle']
     command = proof_oracle_command(job)
-    assert command == ['uv', 'run', 'pytest', '-q', '-n', '4', '--dist', 'loadgroup',
+    # Keep the entire proof command mandatory. A stuck pytest process must
+    # fail before GitHub cancels the job and suppresses the refresh's retry.
+    assert job['timeout-minutes'] == 45
+    assert command == ['timeout', '-k', '30', '2400',
+                       'uv', 'run', 'pytest', '-q', '-n', '4', '--dist', 'loadgroup',
                        '-m', 'proof_oracle', 'tests/test_async_settle_proof_oracle.py',
                        'tests/test_async_settle_shadow_v2_gate_window.py',
                        '--splits', '8', '--group', '${{', 'matrix.shard', '}}',
@@ -839,10 +845,11 @@ def test_data_only_paths_are_exactly_what_the_refresh_stages_minus_code_and_go_i
     script = step["run"]
     staged = script[script.index("git add \\"):script.index("if git diff --cached --quiet")]
     paths = staged.replace("\\", " ").split()[2:]
-    assert len(paths) == 12
-    # Parser code, Go alias vectors, and model/workload routing evidence
-    # all require the complete matrix, even in a generated refresh commit.
+    assert len(paths) == 13
+    # The community directory also gates on-demand eligibility. Require
+    # full CI, as for parser code, alias vectors and routing evidence.
     excluded = {"scripts/pricing/parsers/", "fastpath/testdata/model_alias_vectors_v1.json",
+                "src/trusted_router/data/featherless_directory.json",
                 "src/trusted_router/data/model_routing_evidence.json"}
     assert excluded <= set(paths)
     # The two staged directories admit only what the refresh writes in them:
@@ -1124,3 +1131,275 @@ def test_the_heavy_check_of_each_map_is_a_job_of_its_own_after_the_upload() -> N
     assert closes["if"] == "success()"
     # Nothing else may fail a run and keep its map.
     assert set(jobs) == {"changes", "record", "merge", "heavy-scope"}
+
+
+def _extract_ci_pytest_args(run_cmd: str) -> list[str] | None:
+    """Extract pytest arguments from a single-command step regardless of launcher spelling."""
+    import re
+    import shlex
+
+    tokens = shlex.split(re.sub(r"\$\{\{[^}]+\}\}", "1", run_cmd))
+    if not tokens or any(tok in {"&&", "||", ";", "|"} for tok in tokens):
+        return None
+    i = 2 if tokens[:2] == ["uv", "run"] else 0
+    if i < len(tokens) and Path(tokens[i]).name == "pytest":
+        return tokens[i + 1 :]
+    if i + 2 < len(tokens) and Path(tokens[i]).name.startswith("python") and tokens[i + 1 : i + 3] == ["-m", "pytest"]:
+        return tokens[i + 3 :]
+    return None
+
+
+def _extract_ci_pytest_selection_args(workflow: dict) -> list[str]:
+    """Validate mandatory CI test-job gating and return pytest selection arguments."""
+    from scripts.ci import commit_scope
+
+    triggers = workflow.get("on") or workflow.get(True)
+    assert isinstance(triggers, dict)
+    for event in ("push", "pull_request"):
+        assert "paths" not in triggers[event] and "paths-ignore" not in triggers[event], event
+    jobs = workflow["jobs"]
+    test_job = jobs["test"]
+    assert "if" not in test_job and "continue-on-error" not in test_job and "test" in jobs["ci"]["needs"]
+    assert all("test" not in s for s in (commit_scope.SKIPPED_FOR_DATA_ONLY, commit_scope.SKIPPED_ON_PUSH, commit_scope.PATH_SCOPED_JOBS))
+
+    pytest_steps = [(s, a) for s in test_job["steps"] if (a := _extract_ci_pytest_args(str(s.get("run", "")))) is not None]
+    assert len(pytest_steps) == 1
+    pytest_step, raw_args = pytest_steps[0]
+    assert "if" not in pytest_step and "continue-on-error" not in pytest_step
+
+    expanded = [
+        arg for tok in raw_args
+        for arg in ([f"--ignore={p}" for p in commit_scope.HEAVY_TESTS] if tok == "${HEAVY_IGNORE}" else [tok])
+    ]
+    exec_val = {"-n", "--dist", "--splits", "--group", "--splitting-algorithm", "--durations-path", "--cov", "--cov-report"}
+    exec_solo = {"-q", "--store-durations", "--clean-durations"}
+    selection_args: list[str] = []
+    it = iter(expanded)
+    for tok in it:
+        if tok in exec_val:
+            next(it, None)
+        elif tok not in exec_solo and not any(tok.startswith(f"{f}=") for f in exec_val):
+            selection_args.append(tok)
+    return selection_args
+
+
+def _is_unconditional_disable_marker(mark: pytest.Mark) -> bool:
+    """Return True for collection-time unconditional skip/skipif/xfail disable markers.
+
+    Mirrors pytest's condition selection (keyword `condition` takes precedence over
+    positional args; empty conditions are unconditional) while keeping the
+    collection-only boundary by checking literal `is True` rather than evaluating
+    arbitrary expressions.
+    """
+    if mark.name == "skip":
+        return True
+    if mark.name not in ("skipif", "xfail"):
+        return False
+    conditions = (mark.kwargs["condition"],) if "condition" in mark.kwargs else mark.args
+    return not conditions or any(cond is True for cond in conditions)
+
+
+def _assert_mandatory_ci_collects_async_v1_corpus(workflow: dict) -> list[str]:
+    """Collect tests/test_terminal_corpus_async_v1_*.py via isolated pytest.main using CI selection args."""
+    import contextlib
+    import io
+    import os
+
+    selection_args = _extract_ci_pytest_selection_args(workflow)
+    corpus_files = sorted(ROOT.glob("tests/test_terminal_corpus_async_v1_*.py"))
+    allowed = {p for p in corpus_files} | {p.resolve() for p in corpus_files}
+    keep_dirs = {ROOT, ROOT.resolve(), ROOT / "tests", (ROOT / "tests").resolve()}
+
+    class _Recorder:
+        def __init__(self) -> None:
+            self.before_hooks: list[str] = []
+            self.after_hooks: list[str] = []
+            self.deselected: list[str] = []
+            self.answers_markers: list[pytest.Mark] = []
+
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_ignore_collect(self, collection_path: Path) -> bool | None:
+            # Skip non-corpus paths before pytest evaluates every --ignore flag;
+            # return None for keep_dirs and corpus files so --ignore/--ignore-glob still run on them.
+            p = Path(collection_path)
+            return None if (p in keep_dirs or p in allowed) else True
+
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_collection_modifyitems(self, items: list[pytest.Item]) -> None:
+            self.before_hooks = [item.nodeid for item in items]
+
+        def pytest_deselected(self, items: list[pytest.Item]) -> None:
+            self.deselected.extend(item.nodeid for item in items)
+
+        def pytest_collection_finish(self, session: pytest.Session) -> None:
+            self.after_hooks = [item.nodeid for item in session.items]
+            for item in session.items:
+                if item.nodeid == answers_nodeid:
+                    self.answers_markers = list(item.iter_markers())
+
+    answers_nodeid = "tests/test_terminal_corpus_async_v1_answers.py::test_recorded_answers_match_real_handler"
+    recorder, buf = _Recorder(), io.StringIO()
+    prev_cwd, prev_addopts = os.getcwd(), os.environ.pop("PYTEST_ADDOPTS", None)
+    try:
+        os.chdir(ROOT)
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc = pytest.main(
+                [
+                    "--collect-only", "-q", "--assert=plain", f"--rootdir={ROOT}", "-c", str(ROOT / "pyproject.toml"),
+                    "-p", "no:cacheprovider", "-p", "no:cov", "-p", "no:xdist", "-p", "no:split", "-p", "no:asyncio",
+                    *selection_args,
+                ],
+                plugins=[recorder],
+            )
+    finally:
+        os.chdir(prev_cwd)
+        if prev_addopts is not None:
+            os.environ["PYTEST_ADDOPTS"] = prev_addopts
+    assert rc in (pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED), buf.getvalue()
+    assert not recorder.deselected, f"corpus items deselected by CI selection: {recorder.deselected}"
+    removed_by_hooks = sorted(set(recorder.before_hooks) - set(recorder.after_hooks))
+    assert not removed_by_hooks, f"corpus items removed by pytest collection hooks: {removed_by_hooks}"
+    selected_files = {nodeid.split("::", 1)[0] for nodeid in recorder.after_hooks}
+    for path in corpus_files:
+        rel = path.relative_to(ROOT).as_posix()
+        assert rel in selected_files, f"{rel} not collected by mandatory CI pytest selection"
+    assert answers_nodeid in recorder.after_hooks, f"{answers_nodeid} missing after pytest collection hooks"
+    disallowed = [
+        mark.name
+        for mark in recorder.answers_markers
+        if _is_unconditional_disable_marker(mark)
+    ]
+    assert not disallowed, f"{answers_nodeid} carries unconditional skip/skipif/xfail markers: {disallowed}"
+    return recorder.after_hooks
+
+
+def test_ci_pytest_selection_arg_extraction(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify CI pytest launcher parsing and selection-argument extraction without nested sessions."""
+    import copy
+
+    from scripts.ci import commit_scope
+
+    for cmd, expected in (
+        ("uv run pytest -q -m foo", ["-q", "-m", "foo"]),
+        ("uv run python -m pytest -q -m foo", ["-q", "-m", "foo"]),
+        (".venv/bin/python -m pytest -k bar", ["-k", "bar"]),
+        ("uv run pytest -q && echo ok", None),
+    ):
+        assert _extract_ci_pytest_args(cmd) == expected
+
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    base_args = _extract_ci_pytest_selection_args(workflow)
+    assert "-m" in base_args and "not provider_health and not proof_oracle" in base_args
+    assert not any("test_terminal_corpus_async_v1_" in arg for arg in base_args)
+
+    def _with_run(transform: Any) -> dict:
+        mutated = copy.deepcopy(workflow)
+        step = next(s for s in mutated["jobs"]["test"]["steps"] if _extract_ci_pytest_args(str(s.get("run", ""))) is not None)
+        step["run"] = transform(str(step["run"]))
+        return mutated
+
+    assert _extract_ci_pytest_selection_args(_with_run(lambda r: r.replace("uv run pytest", "uv run python -m pytest", 1))) == base_args
+    narrowed = tuple("src/trusted_router/**" if p == "src/**" else p for p in commit_scope.POST_CUTOVER_INPUTS)
+    with monkeypatch.context() as mp:
+        mp.setattr(commit_scope, "POST_CUTOVER_INPUTS", narrowed)
+        assert _extract_ci_pytest_selection_args(workflow) == base_args
+    for extra, expected_tok in (
+        (" --ignore=tests/test_terminal_corpus_async_v1_answers.py", "--ignore=tests/test_terminal_corpus_async_v1_answers.py"),
+        (" --ignore-glob='**/test_terminal_corpus_async_v1_*'", "--ignore-glob=**/test_terminal_corpus_async_v1_*"),
+        (' -k "not answers"', "not answers"),
+        (" --deselect=tests/test_terminal_corpus_async_v1_answers.py::test_recorded_answers_match_real_handler",
+         "--deselect=tests/test_terminal_corpus_async_v1_answers.py::test_recorded_answers_match_real_handler"),
+    ):
+        assert expected_tok in _extract_ci_pytest_selection_args(_with_run(lambda r, e=extra: r + e))
+    with monkeypatch.context() as mp:
+        mp.setattr(commit_scope, "HEAVY_TESTS", (*commit_scope.HEAVY_TESTS, "tests/test_terminal_corpus_async_v1_answers.py"))
+        assert "--ignore=tests/test_terminal_corpus_async_v1_answers.py" in _extract_ci_pytest_selection_args(workflow)
+
+
+def test_mandatory_ci_pytest_selection_collects_async_v1_corpus(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Confirm focused CI pytest collection keeps every collected async-v1 corpus item across hooks.
+
+    Proves: the mandatory CI test job's selection arguments (with shard, worker,
+    and coverage flags stripped, isolated from outer PYTEST_ADDOPTS and pinned
+    to pyproject.toml at ROOT) collect every async-v1 corpus test file, retain
+    every item seen at a tryfirst pytest_collection_modifyitems hook through
+    pytest_collection_finish, and reject unconditional skip/xfail markers on
+    the recorded-answer test node. Does not execute the tests or simulate
+    pytest-split sharding (checked separately in this module).
+    """
+    import tests.conftest as conftest_mod
+
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+
+    # Positive collection under hostile outer PYTEST_ADDOPTS and non-root cwd to verify isolation.
+    with monkeypatch.context() as mp:
+        mp.chdir(ROOT / "tests")
+        mp.setenv("PYTEST_ADDOPTS", "-k mandatory_ci_pytest_selection --rootdir=tests --strict-config")
+        assert _assert_mandatory_ci_collects_async_v1_corpus(workflow)
+
+    # Negative control: removing any corpus item seen at the tryfirst modifyitems hook (after yield) must fail.
+    @pytest.hookimpl(hookwrapper=True)
+    def _drop_boundaries_hook(items: list[pytest.Item]) -> Any:
+        yield
+        items[:] = [it for it in items if it.name != "test_literal_decision_boundary_witnesses_in_generated_corpus"]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(conftest_mod, "pytest_collection_modifyitems", _drop_boundaries_hook)
+        with pytest.raises(
+            AssertionError,
+            match="corpus items removed by pytest collection hooks.*test_literal_decision_boundary_witnesses_in_generated_corpus",
+        ):
+            _assert_mandatory_ci_collects_async_v1_corpus(workflow)
+
+    # Representative end-to-end collection controls across skip, skipif, and xfail.
+    for marker in (
+        pytest.mark.skip(reason="disabled"),
+        pytest.mark.skipif(True, reason="off"),
+        pytest.mark.xfail(reason="expected failure"),
+    ):
+        @pytest.hookimpl(hookwrapper=True)
+        def _mark_answers_hook(items: list[pytest.Item], *, _m: pytest.MarkDecorator = marker) -> Any:
+            yield
+            for it in items:
+                if it.name == "test_recorded_answers_match_real_handler":
+                    it.add_marker(_m)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(conftest_mod, "pytest_collection_modifyitems", _mark_answers_hook)
+            with pytest.raises(AssertionError, match="unconditional skip/skipif/xfail markers"):
+                _assert_mandatory_ci_collects_async_v1_corpus(workflow)
+
+    @pytest.hookimpl(hookwrapper=True)
+    def _mark_allowed_hook(items: list[pytest.Item]) -> Any:
+        yield
+        for it in items:
+            if it.name == "test_recorded_answers_match_real_handler":
+                it.add_marker(pytest.mark.skipif(False, reason="never"))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(conftest_mod, "pytest_collection_modifyitems", _mark_allowed_hook)
+        assert _assert_mandatory_ci_collects_async_v1_corpus(workflow)
+
+    # Exercise all marker condition combinations directly without extra nested pytest sessions.
+    for decorator in (
+        pytest.mark.skip(reason="disabled"),
+        pytest.mark.skipif(True, reason="off"),
+        pytest.mark.skipif(False, True, reason="off"),
+        pytest.mark.skipif(reason="off"),
+        pytest.mark.skipif(condition=True, reason="off"),
+        pytest.mark.skipif(False, condition=True, reason="off"),
+        pytest.mark.xfail(reason="expected failure"),
+        pytest.mark.xfail(True, reason="expected failure"),
+        pytest.mark.xfail(False, True, reason="expected failure"),
+        pytest.mark.xfail(condition=True, reason="expected failure"),
+    ):
+        assert _is_unconditional_disable_marker(decorator.mark) is True, decorator
+    for decorator in (
+        pytest.mark.skipif(False, reason="never"),
+        pytest.mark.skipif(True, condition=False, reason="keyword overrides positional"),
+        pytest.mark.skipif("sys.platform == 'linux'", reason="string expr outside literal boundary"),
+        pytest.mark.xfail(False, reason="never"),
+        pytest.mark.xfail(True, condition=False, reason="keyword overrides positional"),
+        pytest.mark.usefixtures(),
+    ):
+        assert _is_unconditional_disable_marker(decorator.mark) is False, decorator

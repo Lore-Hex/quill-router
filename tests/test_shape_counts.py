@@ -73,7 +73,7 @@ VERDICT = re.compile(
     r"|refused\.python\.(other|unknown_authorization|boot_not_accepted|already_terminal|out_of_cohort"
     r"|stale_seq|endpoint_mismatch|usage_regression|usage_exceeds_cap)"
     r"|refused\.owner\.(other|already_terminal|out_of_cohort|stale_seq)"
-    r"|not_taken\.(other|disabled|bad_started_at)"
+    r"|not_taken\.(other|disabled|bad_started_at|bad_usage)"
 )
 
 
@@ -4003,6 +4003,7 @@ def test_heartbeat_verdicts_by_name() -> None:
     shape_counts.heartbeat_refused("stale_seq", by="ws-123")
     shape_counts.heartbeat_not_taken("disabled")
     shape_counts.heartbeat_not_taken("bad_started_at")
+    shape_counts.heartbeat_not_taken("bad_usage")
     shape_counts.heartbeat_not_taken("gwa-4d2e9a17")
     pending = shape_counts.HEARTBEATS.pending()
     assert pending == {
@@ -4010,7 +4011,7 @@ def test_heartbeat_verdicts_by_name() -> None:
         **{f"refused.python.{reason}": 1 for reason in shape_counts.HEARTBEAT_REASONS},
         "refused.owner.stale_seq": 1, "refused.owner.other": 1,
         "refused.python.stale_seq": 2,
-        "not_taken.disabled": 1, "not_taken.bad_started_at": 1, "not_taken.other": 1,
+        "not_taken.disabled": 1, "not_taken.bad_started_at": 1, "not_taken.bad_usage": 1, "not_taken.other": 1,
     }
     assert all(VERDICT.fullmatch(name) for name in pending)
     assert shape_counts.HEARTBEATS.names is not None

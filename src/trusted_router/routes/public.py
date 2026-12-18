@@ -171,6 +171,7 @@ from trusted_router.public_analytics_snapshots import (
 from trusted_router.public_catalog_aliases import (
     canonical_public_model_id,
     canonical_public_provider_slug,
+    provider_page_slug,
 )
 from trusted_router.public_model_history import model_history
 from trusted_router.receipt_keys import (
@@ -689,8 +690,7 @@ async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSO
         # suppressed. Surface a metadata-only diagnostic so alerting sees the
         # delivery issue without logging submitted free text.
         log.error(
-            "trustedos_inquiry.delivery_failed recipient=%r name=%r email=%r company_len=%d message_len=%d",
-            recipient,
+            "trustedos_inquiry.delivery_failed name=%r email=%r company_len=%d message_len=%d",
             name,
             email,
             len(company or ""),
@@ -700,8 +700,7 @@ async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSO
         # the trusted_router namespace and propagate=False keeps it off the
         # root-attached third-party Axiom handler.
         _leads_log.error(
-            "trustedos_inquiry.lead recipient=%r name=%r email=%r company=%r message=%r",
-            recipient,
+            "trustedos_inquiry.lead name=%r email=%r company=%r message=%r",
             name,
             email,
             company,
@@ -1521,6 +1520,18 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     @public_html_route("/docs/agentrun")
     def agentrun_docs() -> str:
         return public_page_html(settings, "docs/agentrun")
+
+    @public_html_route("/docs/term-llm")
+    def term_llm_docs() -> str:
+        return public_page_html(settings, "docs/term-llm")
+
+    @public_html_route("/docs/freefall")
+    def freefall_docs() -> str:
+        return public_page_html(settings, "docs/freefall")
+
+    @public_html_route("/docs/open-multi-agent")
+    def open_multi_agent_docs() -> str:
+        return public_page_html(settings, "docs/open-multi-agent")
 
     @public_html_route("/docs/cut-llm-api-costs")
     def cut_llm_api_costs_docs() -> str:
@@ -2622,12 +2633,21 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             return HTMLResponse(public_not_found_html(settings, request.url.path), status_code=404)
         return HTMLResponse(body)
 
+    def provider_redirect(requested: str, canonical: str, suffix: str = "") -> RedirectResponse | None:
+        page = provider_page_slug(canonical) if canonical in PROVIDERS else canonical
+        if requested == page:
+            return None
+        path = f"/providers/{page}{suffix}"
+        return RedirectResponse(url=path, status_code=301, headers={
+            "Link": f'<https://{settings.trusted_domain}{path}>; rel="canonical"',
+        })
+
     @public_html_route("/providers/{provider_slug}/performance")
     def provider_performance(provider_slug: str) -> Response:
         requested = provider_slug.strip()
         canonical = _canonical_public_provider_slug(requested)
-        if canonical != requested:
-            return RedirectResponse(url=f"/providers/{canonical}/performance", status_code=301)
+        if redirect := provider_redirect(requested, canonical, "/performance"):
+            return redirect
         body = public_provider_performance_html(settings, canonical)
         if body is None:
             return HTMLResponse(
@@ -2640,8 +2660,8 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def provider_detail(provider_slug: str) -> Response:
         requested = provider_slug.strip()
         canonical = _canonical_public_provider_slug(requested)
-        if canonical != requested:
-            return RedirectResponse(url=f"/providers/{canonical}", status_code=301)
+        if redirect := provider_redirect(requested, canonical):
+            return redirect
         body = public_provider_detail_html(settings, canonical)
         if body is None:
             return HTMLResponse(

@@ -22,9 +22,7 @@ def test_api_only_launch_keeps_refreshing_after_first_publication(tmp_path, monk
         {model_id: {"id": model_id, "upstream_id": "zai-org/glm-5.3-p", "status": 1}},
         {model_id: price},
     ))
-    monkeypatch.setattr(novita, "fetch_provider", lambda **_: ProviderPricingResult(
-        slug="novita", prices={}, source="html", fetched_url=novita.URL,
-    ))
+    monkeypatch.setattr(novita, "fetch_provider", lambda **_: pytest.fail("unnecessary HTML price lookup"))
     first = novita.fetch()
     novita.write_provider_manifest(first)
     price = ModelPrice(1_500_000, 4_500_000, prompt_cached_micro_per_m=270_000)
@@ -280,12 +278,14 @@ def test_novita_fetch_uses_authenticated_api_price_when_html_lags(
     assert row["cached_input_token_price_per_m"] == 3_000
 
 
-def test_novita_fetch_keeps_public_price_and_does_not_promote_old_dark_rows(
+def test_novita_fetch_keeps_account_price_and_does_not_promote_old_dark_rows(
     monkeypatch,
 ) -> None:  # noqa: ANN001
     kimi = "moonshotai/kimi-k3"
+    missing = "example/missing-rate"
     old_dark = "example/old-dark-model"
     discovered = {
+        missing: {"id": missing, "upstream_id": missing, "status": 1},
         kimi: {"id": kimi, "upstream_id": kimi, "status": 1},
         old_dark: {"id": old_dark, "upstream_id": old_dark, "status": 1},
     }
@@ -312,6 +312,7 @@ def test_novita_fetch_keeps_public_price_and_does_not_promote_old_dark_rows(
         lambda **_kwargs: ProviderPricingResult(
             slug="novita",
             prices={
+                missing: ModelPrice(500_000, 1_000_000),
                 kimi: ModelPrice(
                     prompt_micro_per_m=3_000_000,
                     completion_micro_per_m=15_000_000,
@@ -321,14 +322,37 @@ def test_novita_fetch_keeps_public_price_and_does_not_promote_old_dark_rows(
             fetched_url=novita.URL,
         ),
     )
-    monkeypatch.setattr(novita, "_new_required_price_ids", lambda _rows: frozenset())
+    monkeypatch.setattr(novita, "_new_required_price_ids", lambda _rows: frozenset({missing}))
     monkeypatch.setattr(novita, "EXPECTED_MODELS", [kimi])
 
     result = novita.fetch()
 
-    assert result.prices[kimi].prompt_micro_per_m == 3_000_000
-    assert result.prices[kimi].completion_micro_per_m == 15_000_000
+    assert result.prices[kimi] == ModelPrice(9_000_000, 9_000_000)
+    assert discovered[kimi]["pricing_source"] == novita.MODELS_URL
+    assert result.prices[missing] == ModelPrice(500_000, 1_000_000)
+    assert discovered[missing]["pricing_source"] == novita.URL
     assert old_dark not in result.prices
+
+
+@pytest.mark.parametrize("rates", [
+    {"prompt": 100}, {"prompt": -1, "completion": 3},
+    {"prompt": {"price_per_m": 100, "price_per_m_decimal": "1.0"}, "completion": 200},
+    {"prompt": 100, "completion": 200, "input_cache_read": 101},
+    {"prompt": 100, "completion": 200, "input_cache_read": "NaN"},
+])
+def test_partial_or_invalid_account_tariff_is_not_absence(rates):
+    with pytest.raises(ValueError):
+        novita._source_price({"pricing": rates})
+
+
+def test_preserve_zero_cache_and_reject_disagreement_between_account_fields():
+    source = {"input_token_price_per_m": 3000, "output_token_price_per_m": 12000,
+              "pricing": {"prompt": {"price_per_m": 3000, "price_per_m_decimal": "0.3"},
+                          "input_cache_read": {"price_per_m": 0}}}
+    assert novita._source_price(source) == ModelPrice(300000, 1200000, prompt_cached_micro_per_m=0)
+    source["input_token_price_per_m"] = 1000
+    with pytest.raises(ValueError, match="conflicting"):
+        novita._source_price(source)
 
 
 def test_novita_api_price_rejects_all_zero_internal_rows() -> None:
@@ -341,6 +365,49 @@ def test_novita_api_price_rejects_all_zero_internal_rows() -> None:
         )
         is None
     )
+
+
+@pytest.mark.parametrize(("reason", "quoted", "recover"), [
+    ("delisted-upstream", True, True),
+    ("delisted-upstream", False, False),
+    ("operator-held", True, False),
+    ("provider-canary-failed", True, False),
+])
+def test_relisted_quote_does_not_reuse_stale_prices_or_clear_other_holds(
+    tmp_path, monkeypatch, reason, quoted, recover,
+):
+    mid = "minimax/minimax-m3"
+    path = tmp_path / "novita.json"
+    path.write_text(json.dumps({"models": [{
+        "id": mid, "upstream_id": mid, "routable": False, "routable_reason": reason,
+        "missing_since": "2026-12-16", "input_token_price_per_m": 999,
+        "output_token_price_per_m": 1234, "cached_input_token_price_per_m": 5,
+    }]}))
+    monkeypatch.setattr(novita, "MANIFEST_PATH", path)
+    monkeypatch.setattr(novita, "EXPECTED_MODELS", [])
+    monkeypatch.setattr(novita, "_DISCOVERED_MANIFEST_ROWS", {})
+    live = {"id": mid, "endpoints": ["chat/completions"], "status": 1}
+    if quoted:
+        live.update(input_token_price_per_m=3000, output_token_price_per_m=12000)
+    monkeypatch.setenv("NOVITA_API_KEY", "test")
+    control = {
+        "id": "z-ai/glm-5.3", "endpoints": ["chat/completions"], "status": 1,
+        "input_token_price_per_m": 10000, "output_token_price_per_m": 20000,
+    }
+    monkeypatch.setattr(novita, "fetch_json", lambda *a, **kw: {"data": [live, control]})
+    monkeypatch.setattr(novita, "fetch_provider", lambda **kw: pytest.fail("unexpected public tariff"))
+    result = novita.fetch()
+    novita.write_provider_manifest(result)
+    row, = [r for r in json.loads(path.read_text())["models"] if r["id"] == mid]
+    assert (mid in result.prices) is recover
+    if recover:
+        assert row["routable"] and "missing_since" not in row and "routable_reason" not in row
+        assert (row["input_token_price_per_m"], row["output_token_price_per_m"]) == (300_000, 1_200_000)
+        assert "cached_input_token_price_per_m" not in row
+        assert row["pricing_source"] == novita.MODELS_URL
+    else:
+        assert row["routable"] is False
+        assert row["routable_reason"] == ("price-unavailable" if not quoted else reason)
 
 
 @pytest.mark.parametrize(("reason", "eligible"), [

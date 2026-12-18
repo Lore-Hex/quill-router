@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from google.api_core.exceptions import DeadlineExceeded, InvalidArgument
+from google.api_core.exceptions import DeadlineExceeded, FailedPrecondition, InvalidArgument
 
 from tests.fakes.spanner import (
     FakeAborted,
@@ -34,6 +34,7 @@ from trusted_router.services.auto_refill import AutoRefillOutcome
 from trusted_router.services.auto_refill_outbox_drain import AutoRefillDrainPass
 from trusted_router.services.settle_outbox_apply import ApplyOutcome
 from trusted_router.storage import InMemoryStore, configure_store
+from trusted_router.storage_errors import LeasedAuthorizationSettled, StoreUnavailable
 from trusted_router.storage_gcp_authorize import (
     AuthorizeOutcome,
     ReapPassResult,
@@ -757,14 +758,14 @@ def test_two_commit_settle_round_trip_order(
 ) -> None:
     """The durable fallback keeps its exact order: enqueue commit, then the
     finalize commit with the done-mark folded in (#1027)."""
-    from trusted_router import storage_gcp_authorize
+    from trusted_router import spend_windows, storage_gcp_authorize
 
     store, db = prod_shaped_store
     ws = "ws-fresh-rtt"
     _seed_credit(store, ws)
     key = _make_key(store, ws)
     auth = _typed_authorization(store, workspace_id=ws, key_hash=key.hash)
-    now = dt.datetime.now(dt.UTC)
+    now = spend_windows.utcnow()
     _typed_key(db, key.hash).update(day_start=now, week_start=now, month_start=now)
     # Pin the cold schema probe so test ordering cannot change this count.
     monkeypatch.setattr(storage_gcp_authorize, "_OUTBOX_AVAILABILITY_CACHE", {})
@@ -1333,32 +1334,271 @@ def test_auto_refill_drain_is_idempotent_after_duplicate_enqueue(
     assert queued is not None and queued.status == "done"
 
 
-def test_stale_auto_refill_queue_emits_page_worthy_signal(
+def _iso_seconds_from_now(seconds: int) -> str:
+    moment = dt.datetime.now(dt.UTC).replace(microsecond=0) + dt.timedelta(seconds=seconds)
+    return moment.isoformat().replace("+00:00", "Z")
+
+
+def _drain_refill_row_with(
     fake_store: tuple[Any, Any],
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
+    *,
+    enqueued_at: str,
+    next_attempt_at: str,
+) -> tuple[dict[str, Any], list[str]]:
+    """Queue one refill check with the given queue and due times, run one
+    drain pass, and return its result and the alerts it raised."""
     store, db = fake_store
-    auth = _bare_authorization("gwa-stale-auto-refill")
+    auth = _bare_authorization("gwa-refill-freshness")
     row = _row(auth)
     row.auto_refill_workspace_id = auth.workspace_id
-    outbox = _outbox(store)
-    outbox.enqueue(row)
-    db.settle_outbox[(auth.id, "settle")]["auto_refill_enqueued_at"] = EXPIRED_AT
+    _outbox(store).enqueue(row)
+    queued = db.settle_outbox[(auth.id, "settle")]
+    queued["auto_refill_enqueued_at"] = enqueued_at
+    queued["auto_refill_next_attempt_at"] = next_attempt_at
     alerts: list[str] = []
     monkeypatch.setattr(
         auto_refill_drain_mod,
         "ops_alert",
         lambda message, **_kwargs: alerts.append(message),
     )
-
     result = auto_refill_drain_mod.drain_auto_refill_outbox(
         Settings(environment="test", service_surface="control"),
         limit=10,
     )
+    return result, alerts
 
-    assert result["oldest_age_seconds"] is not None
+
+def test_refill_check_the_drain_has_not_taken_for_five_minutes_is_stale(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result, alerts = _drain_refill_row_with(
+        fake_store,
+        monkeypatch,
+        enqueued_at=_iso_seconds_from_now(-7 * 60),
+        next_attempt_at=_iso_seconds_from_now(-6 * 60),
+    )
+
+    assert result["overdue_seconds"] >= auto_refill_drain_mod.STALE_AFTER_SECONDS
+    assert [m.split(" overdue_seconds=")[0] for m in alerts] == ["ALERT auto-refill outbox stale"]
+
+
+def test_refill_check_waiting_on_its_retry_is_not_stale(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A check whose claim lost to another check's charge (account_changed)
+    # waits RETRY_AFTER_SECONDS by design. Six minutes after it was queued it
+    # is older than five minutes but not yet due, and the drain is not behind.
+    result, alerts = _drain_refill_row_with(
+        fake_store,
+        monkeypatch,
+        enqueued_at=_iso_seconds_from_now(-6 * 60),
+        next_attempt_at=_iso_seconds_from_now(4 * 60),
+    )
+
     assert result["oldest_age_seconds"] >= auto_refill_drain_mod.STALE_AFTER_SECONDS
-    assert any("ALERT auto-refill outbox stale" in message for message in alerts)
+    assert result["overdue_seconds"] == 0
+    assert result["claimed"] == 0
+    assert alerts == []
+
+
+def test_refill_check_held_half_an_hour_raises_the_held_alert(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result, alerts = _drain_refill_row_with(
+        fake_store,
+        monkeypatch,
+        enqueued_at=_iso_seconds_from_now(-auto_refill_drain_mod.HELD_AFTER_SECONDS - 60),
+        next_attempt_at=_iso_seconds_from_now(60),
+    )
+
+    assert result["oldest_age_seconds"] >= auto_refill_drain_mod.HELD_AFTER_SECONDS
+    assert result["overdue_seconds"] == 0
+    assert [m.split(" oldest_age_seconds=")[0] for m in alerts] == ["ALERT auto-refill outbox held"]
+
+
+def test_refill_retry_a_few_seconds_overdue_is_not_stale(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The production case: the retry after a lost claim comes due and the
+    # next pass takes it a few seconds late, 374 s after it was queued.
+    result, alerts = _drain_refill_row_with(
+        fake_store,
+        monkeypatch,
+        enqueued_at=_iso_seconds_from_now(-374),
+        next_attempt_at=_iso_seconds_from_now(-14),
+    )
+
+    assert result["oldest_age_seconds"] >= auto_refill_drain_mod.STALE_AFTER_SECONDS
+    assert result["overdue_seconds"] < auto_refill_drain_mod.STALE_AFTER_SECONDS
+    assert alerts == []
+
+
+def _drain_settled_refill_check_with_outcome(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: AutoRefillOutcome,
+) -> tuple[Any, list[str], dict[str, Any]]:
+    """Run one pass over a due check whose settle is booked and whose charge
+    check returns `outcome`; return the outbox, the alerts and the row."""
+    store, db = fake_store
+    ws = "ws-auto-refill-outcome"
+    _seed_credit(store, ws)
+    key = _make_key(store, ws)
+    auth = _typed_authorization(store, workspace_id=ws, key_hash=key.hash)
+    row = _row(auth)
+    row.auto_refill_workspace_id = ws
+    outbox = _outbox(store)
+    assert outbox.enqueue(row) == "inserted"
+    queued = db.settle_outbox[(auth.id, "settle")]
+    queued["auto_refill_enqueued_at"] = _iso_seconds_from_now(-61)
+    queued["auto_refill_next_attempt_at"] = _iso_seconds_from_now(-1)
+    settled_auth = GatewayAuthorization(**{
+        **auth.__dict__,
+        "settled": True,
+        "finalization_outcome": "settled",
+        "finalized_cost_microdollars": row.actual_cost_micro,
+    })
+    monkeypatch.setattr(
+        type(store),
+        "get_gateway_authorization",
+        lambda _self, _authorization_id: settled_auth,
+    )
+    monkeypatch.setattr(
+        auto_refill_drain_mod,
+        "maybe_charge_after_settle",
+        lambda _workspace_id, **_kwargs: outcome,
+    )
+    alerts: list[str] = []
+    monkeypatch.setattr(
+        auto_refill_drain_mod,
+        "ops_alert",
+        lambda message, **_kwargs: alerts.append(message),
+    )
+    result = auto_refill_drain_mod.drain_auto_refill_outbox(
+        Settings(environment="test", service_surface="control"),
+        limit=10,
+    )
+    assert result["claimed"] == 1
+    return outbox, alerts, db.settle_outbox[(auth.id, "settle")]
+
+
+def test_lost_refill_claim_waits_its_retry_without_an_alert(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    outbox, alerts, queued = _drain_settled_refill_check_with_outcome(
+        fake_store,
+        monkeypatch,
+        AutoRefillOutcome(False, "account_changed", retryable=True),
+    )
+
+    assert alerts == []
+    assert queued["auto_refill_status"] == "pending"
+    retry_in = (
+        dt.datetime.fromisoformat(str(queued["auto_refill_next_attempt_at"]).replace("Z", "+00:00"))
+        - dt.datetime.now(dt.UTC)
+    ).total_seconds()
+    assert retry_in > auto_refill_drain_mod.RETRY_AFTER_SECONDS - 10
+    # Six minutes after it was queued the check is older than the stale
+    # threshold but not due, and a pass raises nothing.
+    queued["auto_refill_enqueued_at"] = _iso_seconds_from_now(-6 * 60)
+    second = auto_refill_drain_mod.drain_auto_refill_outbox(
+        Settings(environment="test", service_surface="control"),
+        limit=10,
+    )
+    assert second["claimed"] == 0
+    assert second["overdue_seconds"] == 0
+    assert alerts == []
+    _ = outbox
+
+
+def test_reconcile_required_keeps_the_check_without_a_second_alert(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The charge check raises the reconcile alert itself, for every caller
+    # (tests/test_auto_refill.py); the drain keeps the check and adds none.
+    _outbox_, alerts, queued = _drain_settled_refill_check_with_outcome(
+        fake_store,
+        monkeypatch,
+        AutoRefillOutcome(False, "reconcile_required", retryable=True),
+    )
+
+    assert alerts == []
+    assert queued["auto_refill_status"] == "pending"
+    assert int(queued["auto_refill_attempts"]) == 1
+
+
+def test_one_workspaces_reconcile_alerts_do_not_hide_another(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import trusted_router.services.auto_refill as auto_refill_mod
+    from trusted_router.sentry_config import SentryFloodgateConfig, _SentryFloodgate
+
+    # Sentry's per-process cap admits a few events per fingerprint an hour.
+    # One workspace's alert repeats on every retry; another workspace's first
+    # alert must still be admitted.
+    gate = _SentryFloodgate(SentryFloodgateConfig(), clock=lambda: 0.0)
+    admitted: list[tuple[str, bool]] = []
+
+    def capture(message: str, **kwargs: Any) -> None:
+        workspace = message.split("workspace_id=")[1].split(" ")[0]
+        admitted.append((workspace, gate.allow({"fingerprint": kwargs["fingerprint"]})))
+
+    from collections import OrderedDict
+
+    monkeypatch.setattr(auto_refill_mod, "ops_alert", capture)
+    monkeypatch.setattr(auto_refill_mod, "_reconcile_alerted", OrderedDict())
+    # Each repeat a throttle interval apart, so every one is sent.
+    now = [0.0]
+
+    def later() -> float:
+        now[0] += auto_refill_mod.RECONCILE_ALERT_INTERVAL_SECONDS
+        return now[0]
+
+    for _retry in range(SentryFloodgateConfig().max_events_per_fingerprint + 1):
+        auto_refill_mod.alert_reconcile_required(
+            "ws-reconcile-a", idempotency_key="auto-refill-settlement:a", clock=later,
+        )
+    auto_refill_mod.alert_reconcile_required("ws-reconcile-b", idempotency_key=None, clock=later)
+
+    assert admitted[-1] == ("ws-reconcile-b", True)
+    assert [ok for workspace, ok in admitted if workspace == "ws-reconcile-a"][-1] is False
+
+
+def test_auto_refill_freshness_minima_are_chronological_across_formats(
+    fake_store: tuple[Any, Any],
+) -> None:
+    store, db = fake_store
+    outbox = _outbox(store)
+    now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+    # Different rows hold the oldest queue time and the earliest due time,
+    # in mixed representations, plus a row with no queue time (SQL MIN skips it).
+    shapes = [
+        ("gwa-fresh-a", (now - dt.timedelta(minutes=9)).isoformat(), now + dt.timedelta(minutes=2)),
+        ("gwa-fresh-b", now - dt.timedelta(minutes=3), (now - dt.timedelta(minutes=1)).isoformat().replace("+00:00", "Z")),
+        ("gwa-fresh-c", (now - dt.timedelta(minutes=10, seconds=-1)).strftime("%Y-%m-%dT%H:%M:%S.%fZ"), now + dt.timedelta(minutes=4)),
+        ("gwa-fresh-d", None, now + dt.timedelta(minutes=1)),
+    ]
+    for auth_id, enqueued_at, next_attempt_at in shapes:
+        auth = _bare_authorization(auth_id)
+        row = _row(auth)
+        row.auto_refill_workspace_id = auth.workspace_id
+        outbox.enqueue(row)
+        queued = db.settle_outbox[(auth.id, "settle")]
+        queued["auto_refill_enqueued_at"] = enqueued_at
+        queued["auto_refill_next_attempt_at"] = next_attempt_at
+
+    oldest, earliest_due, depth = outbox.auto_refill_pending_freshness()
+
+    assert depth == 4
+    assert dt.datetime.fromisoformat(str(oldest).replace("Z", "+00:00")) == now - dt.timedelta(minutes=9, seconds=59)
+    assert dt.datetime.fromisoformat(str(earliest_due).replace("Z", "+00:00")) == now - dt.timedelta(minutes=1)
 
 
 def test_auto_refill_freshness_reads_only_the_sparse_pending_index(
@@ -1366,7 +1606,7 @@ def test_auto_refill_freshness_reads_only_the_sparse_pending_index(
 ) -> None:
     store, _db = fake_store
 
-    assert _outbox(store).auto_refill_pending_freshness() == (None, 0)
+    assert _outbox(store).auto_refill_pending_freshness() == (None, None, 0)
 
 
 def test_auto_refill_pass_debounces_transient_store_errors_until_sustained(
@@ -2289,6 +2529,119 @@ def test_activity_pending_malformed_or_naive_since_still_parks(
     assert not [record for record in caplog.records if record.levelno == logging.ERROR]
 
 
+def test_activity_pending_sync_retry_naive_since_restamps_and_parks(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A synchronous handler retry whose stored activity-repair since drops its timezone restamps and parks."""
+    from tests.terminal_corpus import _async_v1_test_helpers, async_v1, async_v1_answers
+    from trusted_router.services import async_settle_handler as handler
+    from trusted_router.storage_errors import StoreUnavailable
+    from trusted_router.storage_gcp_operational_analytics_outbox import (
+        SpannerOperationalAnalyticsOutbox,
+    )
+
+    case = async_v1.build_case(
+        raw_usage={"input_tokens": 100, "output_tokens": 50},
+        observed={},
+        fixture="outbox",
+        tag="focused:naive_activity_since",
+    )
+    raw = case.wire_bytes()
+    rt, stg = case.handler_runtime(), case.handler_settings()
+    store, db, _ = _async_v1_test_helpers.seed_open_reservation_for_case(case, runtime=rt, settings=stg)
+
+    with async_v1_answers._swap_store(store):
+        r_acc, e_acc = async_v1_answers._setup_invoke(raw, runtime=rt, settings=stg, now=async_v1.NOW)
+    assert e_acc is None and r_acc is not None and r_acc.status_code == 202
+
+    with (
+        async_v1_answers._swap_store(store),
+        async_v1_answers._pinned_wall_time(async_v1.NOW),
+        async_v1_answers._observe_followups(),
+    ):
+        ob = handler.spanner_settle_outbox()
+        persisted = ob.get(async_v1.AUTH_ID, "settle")
+        assert persisted is not None and persisted.status == "pending"
+        assert drain_mod.apply_frozen_settle(persisted) == ApplyOutcome.SETTLED_NOW
+
+    def _unavailable(*_args: Any, **_kwargs: Any) -> Any:
+        raise StoreUnavailable("activity repair unavailable")
+
+    monkeypatch.setattr(SpannerOperationalAnalyticsOutbox, "enqueue_activity_tx", _unavailable)
+    with async_v1_answers._swap_store(store):
+        r_first, e_first = async_v1_answers._setup_invoke(
+            raw, runtime=rt, settings=stg, synchronous=True, now=async_v1.NOW,
+        )
+    assert e_first is None and r_first is not None and r_first.status_code == 200
+    row = db.settle_outbox[(async_v1.AUTH_ID, "settle")]
+    assert row["last_error"] == f"{drain_mod._ACTIVITY_PARK_NOTE} since=2026-10-06T00:00:01Z"
+    assert row["next_attempt_at"] == "2026-10-06T00:01:01Z"
+    row["last_error"] = f"{drain_mod._ACTIVITY_PARK_NOTE} since=2026-10-06T00:00:01"
+
+    target_now = async_v1.NOW + 6 * 60 * 60
+    with (
+        async_v1_answers._swap_store(store),
+        async_v1_answers._pinned_wall_time(target_now),
+        async_v1_answers._observe_followups(),
+        caplog.at_level(logging.WARNING, logger=drain_mod.__name__),
+    ):
+        resp = handler.handle(
+            raw, kind="settle", runtime=rt, settings=stg,
+            started=handler.time.monotonic(), synchronous=True,
+        )
+
+    assert resp.status_code == 200
+    after = db.settle_outbox[(async_v1.AUTH_ID, "settle")]
+    assert after["status"] == "pending"
+    assert after["attempts"] == 0
+    assert after["last_error"] == f"{drain_mod._ACTIVITY_PARK_NOTE} since=2026-10-06T06:00:01Z"
+    assert after["next_attempt_at"] == "2026-10-06T06:01:01Z"
+    assert any(
+        f"authorization_id={async_v1.AUTH_ID}" in record.getMessage()
+        and "malformed since" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_activity_pending_equal_instant_plus_offset_since_is_preserved(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from tests.terminal_corpus import async_v1_answers
+    from trusted_router import storage_gcp_settle_outbox
+
+    store, db = fake_store
+    auth = _bare_authorization("gwa-activity-equal-offset")
+    ob = _outbox(store)
+    ob.enqueue(_row(auth))
+    pinned_now = dt.datetime(2026, 10, 6, 0, 0, 1, tzinfo=dt.UTC)
+    row = db.settle_outbox[(auth.id, "settle")]
+    row["created_at"] = "2026-10-06T00:00:01Z"
+    row["next_attempt_at"] = "2026-10-06T00:00:01Z"
+    row["last_error"] = f"{drain_mod._ACTIVITY_PARK_NOTE} since=2026-10-06T00:00:01+00:00"
+    monkeypatch.setattr(drain_mod, "dt", async_v1_answers._pinned_dt_module(pinned_now))
+    monkeypatch.setattr(storage_gcp_settle_outbox, "_iso_now", lambda: "2026-10-06T00:00:01Z")
+    monkeypatch.setattr(drain_mod, "apply_frozen_settle", lambda _r: ApplyOutcome.ACTIVITY_PENDING)
+
+    with caplog.at_level(logging.WARNING, logger=drain_mod.__name__):
+        result = drain_mod.drain_settle_outbox(10)
+
+    assert result["outcomes"] == {ApplyOutcome.ACTIVITY_PENDING: 1}
+    pending = ob.get(auth.id, "settle")
+    assert pending is not None and pending.status == "pending"
+    assert pending.last_error == f"{drain_mod._ACTIVITY_PARK_NOTE} since=2026-10-06T00:00:01+00:00"
+    assert not any("future since" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize("raw_body", ["[1,2]", "123", '"abc"', "true", "null"])
+def test_request_id_returns_none_for_non_object_json_body(raw_body: str) -> None:
+    auth = _bare_authorization("gwa-reqid-non-object")
+    row = _row(auth, settle_body=raw_body)
+    assert drain_mod._request_id(row) is None
+
+
 def test_activity_pending_future_since_is_clamped(
     fake_store: tuple[Any, Any],
     monkeypatch: pytest.MonkeyPatch,
@@ -2758,19 +3111,99 @@ def test_leased_refund_intent_reports_a_charge_only_when_the_winner_charged(
     from trusted_router.services import fastpath_settle
 
     auth = SimpleNamespace(id="auth-leased-refund", settled=found == "settled_row",
-                           finalized_cost_microdollars=winner_cost)
+                           finalized_cost_microdollars=winner_cost,
+                           finalization_outcome="success" if winner_cost else "refunded")
     decision = fastpath_settle.Decision(
         success=winner_cost > 0, charge=winner_cost, generation=None,
         outcome=fastpath_settle.REAPED_SNAPSHOT if winner_cost else None,
     )
     monkeypatch.setattr(fastpath_settle, "forward_terminal", lambda *_args, **_kwargs: decision)
     typed_store = SimpleNamespace(typed_finalize_leased_result=lambda *_args, **_kwargs: None)
-    row = SimpleNamespace(authorization_id=auth.id, actual_cost_micro=0, async_version=1, created_at=None)
+    row = SimpleNamespace(
+        authorization_id=auth.id, actual_cost_micro=0, async_version=1, created_at=None, lease_owner=None,
+    )
 
     outcome = apply_mod._apply_leased(
         row, auth, typed_store, success=False, usage_type=UsageType.CREDITS, generation=None,  # type: ignore[arg-type]
     )
     assert outcome == expected
+
+
+def test_leased_apply_after_a_concurrent_finalizer_is_done(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On the installed SpannerStore, a losing leased finalizer carrying a stale
+    unsettled authorization snapshot is refused by the settled=false one-row
+    update, and the store says the row is ended. The intent is done: the
+    store's own error would park it for an hour."""
+    from trusted_router.services import fastpath_settle
+
+    store, db = fake_store
+    store.request_record_write_mode = "typed"
+    ws = "ws-drain-leased-race"
+    _seed_credit(store, ws)
+    key = _make_key(store, ws)
+    outcome, auth = store.authorize_gateway_typed(
+        workspace_id=ws,
+        key_hash=key.hash,
+        authorization_id="auth-leased-race",
+        estimate=ESTIMATE,
+        has_credit_candidate=True,
+        reservation_usage_type="Credits",
+        model_id=MODEL_ID,
+        provider=PROVIDER,
+        requested_model_id=MODEL_ID,
+        candidate_model_ids=[MODEL_ID],
+        region="us",
+        endpoint_id=ENDPOINT_ID,
+        candidate_endpoint_ids=[ENDPOINT_ID],
+        idempotency_key=None,
+        idempotency_fingerprint=None,
+        expires_at="2099-01-01T00:00:00Z",
+        fastpath_envelope="sealed-race",
+        fastpath_end_of_life="2099-01-01T00:00:00Z",
+    )
+    assert outcome == AuthorizeOutcome.ACCEPTED and auth is not None
+    stale_snapshot = store.get_gateway_authorization(auth.id)
+    assert stale_snapshot is not None and stale_snapshot.settled is False
+
+    winner = store.typed_finalize_leased_result(
+        auth.id,
+        success=False,
+        actual_microdollars=0,
+        selected_usage_type=UsageType.CREDITS,
+        authorization_snapshot=stale_snapshot,
+        mark_intent=None,
+    )
+    assert winner is not None and winner[0].finalized is True
+    assert stale_snapshot.settled is False
+    stored = store.get_gateway_authorization(auth.id)
+    assert stored is not None and stored.settled is True
+
+    decision = fastpath_settle.Decision(success=False, charge=0, generation=None, closed=True)
+    monkeypatch.setattr(fastpath_settle, "forward_terminal", lambda *_args, **_kwargs: decision)
+    row = SettleOutboxRow(
+        authorization_id=auth.id,
+        intent_kind="refund",
+        settle_origin="typed",
+        actual_cost_micro=0,
+        selected_usage_type="Credits",
+        async_version=1,
+    )
+    with pytest.raises(LeasedAuthorizationSettled) as refused:
+        store.typed_finalize_leased_result(
+            auth.id, success=False, actual_microdollars=0, selected_usage_type=UsageType.CREDITS,
+            authorization_snapshot=stale_snapshot, mark_intent=None,
+        )
+    assert refused.value.authorization == stored
+    assert isinstance(refused.value.__cause__, FailedPrecondition)
+    assert "Unexpected batch DML row counts" in str(refused.value.__cause__)
+    assert apply_mod._apply_leased(
+        row, stale_snapshot, store, success=False, usage_type=UsageType.CREDITS, generation=None,
+    ) == apply_mod.ApplyOutcome.ALREADY_RELEASED_FREE
+    assert auth.credit_reservation_id is not None
+    assert db.reservations[auth.credit_reservation_id]["settled"] is True
 
 
 def test_charged_settle_with_no_generation_dead_letters_as_invalid_row(
@@ -2991,6 +3424,48 @@ def test_drain_resolves_recovery_outcomes_and_warning_gates(
         "ALERT settle outbox reservation missing authorization_id=gwa-missing" in msg
         for msg in messages
     )
+
+
+def test_legacy_resolve_marks_done_before_failing_sibling_lookup(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, _db = fake_store
+    ob = _outbox(store)
+    auth = _bare_authorization("gwa-legacy-order")
+    ob.enqueue(_row(auth, origin="legacy"))
+    persisted = ob.get(auth.id, "settle")
+    assert persisted is not None and persisted.status == "pending"
+    assert ob._claim_one(persisted, owner="drain-worker", lease_until="2099-01-01T00:00:00Z") is True
+    claimed = replace(persisted, lease_owner="drain-worker", leased_until="2099-01-01T00:00:00Z")
+
+    events: list[str] = []
+    orig_mark = SpannerSettleOutbox.mark
+    orig_get = SpannerSettleOutbox.get
+
+    def tracking_mark(
+        self: SpannerSettleOutbox, authorization_id: str, intent_kind: str, **kwargs: Any,
+    ) -> str | None:
+        events.append(f"mark:{intent_kind}:done={kwargs.get('done')}")
+        return orig_mark(self, authorization_id, intent_kind, **kwargs)
+
+    def failing_refund_get(
+        self: SpannerSettleOutbox, authorization_id: str, intent_kind: str,
+    ) -> SettleOutboxRow | None:
+        if authorization_id == auth.id and intent_kind == "refund":
+            events.append("get:refund")
+            raise StoreUnavailable("sibling lookup unavailable")
+        return orig_get(self, authorization_id, intent_kind)
+
+    monkeypatch.setattr(SpannerSettleOutbox, "mark", tracking_mark)
+    monkeypatch.setattr(SpannerSettleOutbox, "get", failing_refund_get)
+
+    with pytest.raises(StoreUnavailable, match="sibling lookup unavailable"):
+        drain_mod._resolve_row(ob, claimed, ApplyOutcome.ALREADY_SETTLED_LEGACY, error_note=None)
+
+    assert events == ["mark:settle:done=True", "get:refund"]
+    after = orig_get(ob, auth.id, "settle")
+    assert after is not None and after.status == "done" and after.settle_body is None
 
 
 def test_drain_resolve_errors_do_not_abort_later_rows(
@@ -3976,3 +4451,82 @@ def test_outbox_delayed_stamps_read_the_same_clock_as_now(monkeypatch):
     monkeypatch.setattr(outbox_module, "_iso_now", lambda: "2026-10-03T14:15:05Z")
     assert outbox_module._iso_after_seconds(0) == "2026-10-03T14:15:05Z"
     assert outbox_module._iso_after_seconds(60) == "2026-10-03T14:16:05Z"
+
+
+def test_typed_park_old_row_keeps_plain_note_without_per_row_alert(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, db = fake_store
+    auth = _bare_authorization("gwa-park-plain-note")
+    ob = _outbox(store)
+    ob.enqueue(_row(auth))
+    created_at = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=360)
+    db.settle_outbox[(auth.id, "settle")].update(
+        created_at=created_at.isoformat().replace("+00:00", "Z"),
+        attempts=7,
+    )
+    alerts: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    monkeypatch.setattr(drain_mod, "ops_alert", lambda *a, **kw: alerts.append((a, kw)))
+    monkeypatch.setattr(drain_mod, "apply_frozen_settle", lambda row: ApplyOutcome.PARK_TYPED_UNAVAILABLE)
+
+    for _ in range(4):
+        db.settle_outbox[(auth.id, "settle")]["next_attempt_at"] = "2020-01-01T00:00:00Z"
+        result = drain_mod.drain_settle_outbox(10)
+        assert result["outcomes"] == {ApplyOutcome.PARK_TYPED_UNAVAILABLE: 1}
+
+    assert alerts == []
+    pending = ob.get(auth.id, "settle")
+    assert pending is not None and pending.status == "pending" and pending.attempts == 7
+    assert pending.last_error == "typed store unavailable"
+
+    monkeypatch.setattr(drain_mod, "apply_frozen_settle", lambda row: ApplyOutcome.SETTLED_NOW)
+    db.settle_outbox[(auth.id, "settle")]["next_attempt_at"] = "2020-01-01T00:00:00Z"
+    recovered = drain_mod.drain_settle_outbox(10)
+    assert recovered["outcomes"] == {ApplyOutcome.SETTLED_NOW: 1}
+    assert alerts == []
+    done = ob.get(auth.id, "settle")
+    assert done is not None and done.status == "done" and done.last_error is None
+
+
+def test_typed_park_old_row_preserves_plain_activity_since_note_without_marker(
+    fake_store: tuple[Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, db = fake_store
+    auth = _bare_authorization("gwa-park-plain-activity")
+    ob = _outbox(store)
+    ob.enqueue(_row(auth))
+    since = dt.datetime.now(dt.UTC) - dt.timedelta(
+        seconds=drain_mod._ACTIVITY_REPAIR_MAX_AGE_SECONDS + 1
+    )
+    created_at = since - dt.timedelta(hours=1)
+    since_text = since.isoformat().replace("+00:00", "Z")
+    expected_note = f"{drain_mod._ACTIVITY_PARK_NOTE} since={since_text}"
+    db.settle_outbox[(auth.id, "settle")].update(
+        created_at=created_at.isoformat().replace("+00:00", "Z"),
+        last_error=expected_note,
+    )
+    alerts: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    monkeypatch.setattr(drain_mod, "ops_alert", lambda *a, **kw: alerts.append((a, kw)))
+    outcomes = iter(
+        [
+            ApplyOutcome.PARK_TYPED_UNAVAILABLE,
+            ApplyOutcome.PARK_TYPED_UNAVAILABLE,
+            ApplyOutcome.ACTIVITY_PENDING,
+        ]
+    )
+    monkeypatch.setattr(drain_mod, "apply_frozen_settle", lambda row: next(outcomes))
+
+    for _ in range(2):
+        db.settle_outbox[(auth.id, "settle")]["next_attempt_at"] = "2020-01-01T00:00:00Z"
+        assert drain_mod.drain_settle_outbox(10)["outcomes"] == {ApplyOutcome.PARK_TYPED_UNAVAILABLE: 1}
+        pending = ob.get(auth.id, "settle")
+        assert pending is not None and pending.last_error == expected_note
+    assert alerts == []
+
+    db.settle_outbox[(auth.id, "settle")]["next_attempt_at"] = "2020-01-01T00:00:00Z"
+    assert drain_mod.drain_settle_outbox(10)["outcomes"] == {ApplyOutcome.ACTIVITY_PENDING: 1}
+    dead = ob.get(auth.id, "settle")
+    assert dead is not None and dead.status == "dead" and dead.last_error == "activity_repair_expired"
+    assert [kw["fingerprint"] for _, kw in alerts] == [["settle-outbox", "activity-repair-expired"]]

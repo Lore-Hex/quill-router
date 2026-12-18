@@ -200,6 +200,13 @@ rules keep the race winnable without ever pushing an untested tree:
   an earlier main, merged onto a newer one. A snapshot that changes a parser,
   or whose acceptance is refused, keeps the exact-SHA path above.
 
+CI run 49989033960 hit the proof job's 45-minute limit. GitHub reported a
+cancellation, not a failure. Each proof shard now runs under a 40-minute
+process deadline (30 seconds to stop after TERM) inside that job limit.
+On a responsive runner this gives a stalled test process time to fail the
+step and the normal failed-job retry a chance to run. A cancellation,
+including a lost runner, still cannot authorize a retry or count as a pass.
+
 Rounds are bounded: at most six exact-SHA CI dispatches. Their time limits
 count from the job's first step, which records `REFRESH_STARTED_UPTIME` before
 the checkout, so setup, the refresh and the quarantine re-check are all
@@ -219,7 +226,11 @@ minute 210 is looked for until 10 minutes after its dispatch returned, so it
 can still be found and cancelled. No reproduction starts from minute 210,
 or once the round's poll budget is spent. A rerun is requested only if the
 request and the 10-minute search for its attempt (below) both end by minute
-210 and within the poll budget. GitHub refuses to cancel a run whose latest
+210 and within the poll budget. Each round starts with 480 polls (120 minutes
+of sleeps). Up to 240 polls reporting `queued` on the selected exact-SHA
+first attempt do not count against that budget. This allows for runner
+backlogs without extending the job-wide deadline. Missing listings, failed
+reads and reruns earn no allowance. GitHub refuses to cancel a run whose latest
 attempt has completed, so a wait cut off while the failed attempt is still
 the latest could not stop a rerun that starts after it. Without that time,
 the failure goes to the quarantine step as it is.
@@ -311,7 +322,7 @@ instead of failing everything:
      times out, a collection error, or a tree other than the tested SHA.
 
    Both runs share a 15-minute budget, and the step takes that time out of its
-   120-minute wait for CI.
+   120-minute CI polling budget, not the queue allowance.
 
    Outcomes come from each run's junit report, never from what the tests
    print: a test passed only if its testcase in the report has no skipped,

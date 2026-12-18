@@ -1,13 +1,18 @@
 package store
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"cloud.google.com/go/spanner"
-	"google.golang.org/grpc/codes"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 )
 
 // stagingTag marks the staging table's writes, counted apart from the
@@ -150,7 +155,7 @@ func (s *Store) ReadStaged(ctx context.Context, authorization string, digest []b
 	row, err := s.client.Single().ReadRowWithOptions(ctx, "tr_lease_staged", spanner.Key{authorization, digest},
 		[]string{"workspace_id", "lease_id", "body", "message_id", "publish_time"},
 		&spanner.ReadOptions{RequestTag: stagingTag})
-	if spanner.ErrCode(err) == codes.NotFound {
+	if errors.Is(err, spanner.ErrRowNotFound) {
 		return StagedRecord{}, false, nil
 	}
 	if err != nil {
@@ -334,10 +339,17 @@ type Disposition struct {
 	// From says where the answer came from: the stored winner, the written
 	// record, the lease the auditor closed without a winner for it, or
 	// nowhere.
-	From string
+	From        string
+	SnapshotSeq spanner.NullInt64
+	Snapshot    *record.ReapSnapshot
 }
 
 var outcomes = map[string]string{"settle": "settled", "refund": "refunded", "reap": "reaped_snapshot", "release": "released"}
+
+func validWinnerKind(kind string) bool {
+	_, ok := outcomes[kind]
+	return ok
+}
 
 // Disposition answers for an authorization: from its stored winner while
 // the winner is kept, then from its written records, then, for a lease the
@@ -378,32 +390,164 @@ func (s *Store) Disposition(ctx context.Context, authorization string) (Disposit
 			for _, p := range packs {
 				for _, w := range p.Winners {
 					if w.AuthorizationID == authorization {
-						return Disposition{Outcome: outcomes[w.Kind], Cost: spanner.NullInt64{Int64: w.Charge, Valid: true},
-							From: "winner"}, nil
+						d := Disposition{Outcome: outcomes[w.Kind], Cost: spanner.NullInt64{Int64: w.Charge, Valid: true},
+							From: "winner"}
+						if w.Kind == "reap" {
+							seq, snap, err := parseWinnerReapSnapshot(ctx, ro, l.Ref, w)
+							if err != nil {
+								return Disposition{}, err
+							}
+							d.SnapshotSeq, d.Snapshot = seq, snap
+						}
+						return d, nil
 					}
 				}
 			}
 		}
 	}
 	var d Disposition
+	var rowKind, rowLeaseID string
+	var winnerDigest, body []byte
 	found := false
 	err := ro.QueryWithOptions(ctx, spanner.Statement{
-		SQL: `SELECT outcome, cost FROM tr_lease_record WHERE authorization_id = @a
+		SQL: `SELECT kind, lease_id, outcome, cost, winner_digest, IF(outcome = 'reaped_snapshot', body, NULL)
+		        FROM tr_lease_record WHERE authorization_id = @a
 		       ORDER BY CASE kind WHEN 'generation' THEN 0 WHEN 'disposition' THEN 1 ELSE 2 END LIMIT 1`,
 		Params: map[string]any{"a": authorization},
 	}, spanner.QueryOptions{RequestTag: tag("disposition")}).Do(func(row *spanner.Row) error {
 		found = true
-		return row.Columns(&d.Outcome, &d.Cost)
+		return row.Columns(&rowKind, &rowLeaseID, &d.Outcome, &d.Cost, &winnerDigest, &body)
 	})
 	if err != nil {
 		return Disposition{}, err
 	}
 	switch {
 	case found:
+		if d.Outcome == "reaped_snapshot" {
+			seq, snap, err := parseRecordReapSnapshot(authorization, lease, rowKind, rowLeaseID, winnerDigest, body, d.Cost)
+			if err != nil {
+				return Disposition{}, err
+			}
+			d.SnapshotSeq, d.Snapshot = seq, snap
+		}
 		d.From = "record"
 		return d, nil
 	case lease != nil && lease.State == "closed" && lease.CloseKind.StringVal == "auditor":
 		return Disposition{Outcome: "released", Cost: spanner.NullInt64{Int64: 0, Valid: true}, From: "closed"}, nil
 	}
 	return pending, nil
+}
+
+var (
+	reapWorkKeys = []string{"v", "est", "digest", "boot", "snap", "money", "cause",
+		"counts", "endpoint", "gseq", "usage", "hash", "basis"}
+	reapRecordKeys = []string{"v", "lease", "a", "est", "ceil", "charge", "deadline", "at",
+		"gseq", "hash", "usage", "snap", "basis", "boot", "counts", "endpoint"}
+	// heartbeatKeys are what a reap at a heartbeat's snapshot may carry and a
+	// zero reap, of a hold that never heartbeated, may not.
+	heartbeatKeys = []string{"counts", "endpoint", "gseq", "usage", "hash", "basis"}
+)
+
+// parseWinnerReapSnapshot reads a reap winner's work: the owner sequence of the
+// heartbeat it charged at, with that heartbeat's counts and endpoint when they
+// were kept. A drain row's reap with no sequence is a zero reap only if its
+// drain row says so too: 0 is the answer then. A winner stored without its work
+// has none of this, which is not an error.
+func parseWinnerReapSnapshot(ctx context.Context, ro *spanner.ReadOnlyTransaction, ref LeaseRef,
+	w Winner) (spanner.NullInt64, *record.ReapSnapshot, error) {
+	if len(w.Work) == 0 {
+		return spanner.NullInt64{}, nil, nil
+	}
+	f := readStrict(w.Work, reapWorkKeys)
+	f.noNulls(reapWorkKeys)
+	f.require(f.num("v") == 1 && w.Charge >= 0, "unsupported version or charge")
+	estimate, digest := f.num("est"), f.bytes("digest")
+	f.require(len(digest) == record.DigestSize, "digest is not %d bytes", record.DigestSize)
+	seq, snap := f.snapshot(w.Charge)
+	var money []byte
+	if w.FromDrain {
+		f.require(w.RecordID == "reap-"+w.AuthorizationID && f.text("cause") == "reap" && !f.has("boot"),
+			"not the reap of a drain row")
+		money = f.bytes("money")
+		m := readStrict(money, nil)
+		m.require(m.num("charge") == w.Charge && m.num("est") == estimate && w.Charge <= m.bound(estimate) &&
+			(len(m.raw) == 2 || len(m.raw) == 3 && m.has("ceil")), "it is not the winner's")
+		f.require(m.err == nil, "money: %w", m.err)
+		f.require(seq > 0 || w.Charge == 0 && !f.has(heartbeatKeys...), "a charge or a snapshot with no sequence")
+	} else {
+		// The owner's own record, which is numbered after the heartbeat's.
+		n, _ := strconv.ParseInt(strings.TrimPrefix(w.RecordID, "o"), 10, 64)
+		f.require(w.RecordID == fmt.Sprintf("o%d", n) && 0 < seq && seq < n && !f.has("money", "cause"),
+			"not the reap of an owner's record")
+	}
+	if f.err != nil {
+		return spanner.NullInt64{}, nil, fmt.Errorf("store: reap winner's work: %w", f.err)
+	}
+	if seq > 0 {
+		return spanner.NullInt64{Int64: seq, Valid: true}, snap, nil
+	}
+	row, err := ro.ReadRowWithOptions(ctx, "tr_lease_drain",
+		spanner.Key{ref.Workspace, ref.LeaseID, w.AuthorizationID, w.RecordID},
+		[]string{"kind", "charge", "estimate", "door_raise", "record_digest", "money", "snapshot_owner_seq", "cause"},
+		&spanner.ReadOptions{RequestTag: tag("disposition")})
+	if err != nil {
+		return spanner.NullInt64{}, nil, fmt.Errorf("store: a zero reap's drain row: %w", err)
+	}
+	var kind, cause string
+	var charge, rowEstimate, doorRaise int64
+	var rowDigest, rowMoney []byte
+	var ownerSeq spanner.NullInt64
+	if err := row.Columns(&kind, &charge, &rowEstimate, &doorRaise, &rowDigest, &rowMoney, &ownerSeq, &cause); err != nil {
+		return spanner.NullInt64{}, nil, err
+	}
+	zero := spanner.NullInt64{Int64: 0, Valid: true}
+	if kind != "reap" || cause != "reap" || charge != 0 || rowEstimate != estimate || doorRaise != 0 ||
+		!bytes.Equal(rowDigest, digest) || !bytes.Equal(rowMoney, money) || ownerSeq != zero {
+		return spanner.NullInt64{}, nil, errors.New("store: a zero reap's drain row is not a zero reap")
+	}
+	return zero, nil, nil
+}
+
+// parseRecordReapSnapshot reads the same from a reap's full record, once its
+// winner is gone: the owner's (owner.dueReap), which is always at a heartbeat,
+// or the auditor's (auditor.reapRecord), which with no sequence and no trace of
+// a heartbeat is a zero reap.
+func parseRecordReapSnapshot(auth string, lease *Lease, rowKind, rowLeaseID string, winnerDigest, body []byte,
+	cost spanner.NullInt64) (spanner.NullInt64, *record.ReapSnapshot, error) {
+	named, nameErr := LeaseOfAuthorization(auth)
+	sum := sha256.Sum256(body)
+	f := readStrict(body, reapRecordKeys)
+	f.require(rowKind == "generation" || rowKind == "activity", "a record of kind %q", rowKind)
+	f.require(bytes.Equal(sum[:], winnerDigest), "the body is not its winner's")
+	f.require(record.ValidLease(rowLeaseID) && (lease == nil || lease.Ref.LeaseID == rowLeaseID) &&
+		(nameErr != nil || named == rowLeaseID) && f.text("lease") == rowLeaseID && f.text("a") == auth,
+		"another lease's or authorization's record")
+	estimate, charge := f.num("est"), f.num("charge")
+	f.require(cost.Valid && cost.Int64 == charge && charge <= f.bound(estimate), "charge is not its row's, or is past its bound")
+	seq, snap := f.snapshot(charge)
+	switch {
+	case f.has("deadline") && !f.has("v", "at"):
+		f.time("deadline")
+		f.num("usage")
+		f.require(f.num("gseq") > 0 && len(f.bytes("hash")) == record.DigestSize && len(f.bytes("basis")) > 0 &&
+			len(f.bytes("boot")) > 0 && seq > 0, "an owner's reap without its heartbeat")
+	case f.has("v") && f.has("at") && !f.has("deadline"):
+		f.require(f.num("v") == 1, "unsupported version")
+		f.time("at")
+		for _, k := range []string{"boot", "usage", "hash", "basis"} {
+			if f.has(k) {
+				f.bytes(k)
+			}
+		}
+		if f.has("gseq") {
+			f.num("gseq")
+		}
+		f.require(seq > 0 || nameErr == nil && charge == 0 && !f.has(heartbeatKeys...), "neither a snapshot's reap nor a zero reap")
+	default:
+		f.require(false, "neither an owner's reap nor an auditor's")
+	}
+	if f.err != nil {
+		return spanner.NullInt64{}, nil, fmt.Errorf("store: reap record: %w", f.err)
+	}
+	return spanner.NullInt64{Int64: seq, Valid: true}, snap, nil
 }

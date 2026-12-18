@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -534,7 +535,24 @@ func TestArmRefusesWhileAnyDisabledRowLacksAHold(t *testing.T) {
 // is seen, or committed after the arm's time.
 func TestAStopCommittedDuringArmIsSeenOrHeld(t *testing.T) {
 	for _, older := range []bool{false, true} {
-		s, db := holdStore(t)
+		// The stop's first call to the database, made while arm's transaction
+		// is open and waits for it.
+		var armWaits atomic.Bool
+		stopping := make(chan struct{})
+		stopCalls := sync.OnceFunc(func() { close(stopping) })
+		s, _, db := interceptedStore(t, "armstop",
+			func(_ context.Context, _ string, _ any, invoke func() error) error {
+				if armWaits.Load() {
+					stopCalls()
+				}
+				return invoke()
+			},
+			func(context.Context, string, any) error {
+				if armWaits.Load() {
+					stopCalls()
+				}
+				return nil
+			})
 		ctx := context.Background()
 		w := storetest.UniqueID("ws")
 		on(t, s, w)
@@ -542,6 +560,7 @@ func TestAStopCommittedDuringArmIsSeenOrHeld(t *testing.T) {
 		stopped := make(chan time.Time, 1)
 		s.armChecked = func() {
 			once.Do(func() {
+				armWaits.Store(true)
 				go func() {
 					var at time.Time
 					var err error
@@ -553,11 +572,11 @@ func TestAStopCommittedDuringArmIsSeenOrHeld(t *testing.T) {
 					if err != nil {
 						t.Error(err)
 					}
+					stopCalls()
 					stopped <- at
 				}()
-				// Long enough for the stop to reach the database while
-				// arm's transaction is open.
-				time.Sleep(200 * time.Millisecond)
+				<-stopping // Or the stop failed before its first call.
+				armWaits.Store(false)
 			})
 		}
 		got, err := s.Arm(ctx)

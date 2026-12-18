@@ -5,7 +5,6 @@ import datetime as dt
 import json
 import socket
 import threading
-import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from typing import Any, Literal
@@ -16,6 +15,7 @@ from fastapi.testclient import TestClient
 from starlette.responses import StreamingResponse
 from starlette.types import Message, Receive, Scope, Send
 
+from tests.loop_clock import HANG_GUARD_SECONDS, skip_waits
 from trusted_router import storage_rate_limits
 from trusted_router.config import Settings
 from trusted_router.main import create_app
@@ -59,7 +59,7 @@ async def _run(
     wrap_unread_close: bool = False,
     max_in_flight_bytes: int | None = None,
     max_concurrent_bodies: int = 16,
-    read_timeout_seconds: float = 30.0,
+    read_timeout_seconds: float = HANG_GUARD_SECONDS,
 ) -> tuple[list[Message], list[bytes], int]:
     pending = list(chunks)
     receive_calls = 0
@@ -105,7 +105,9 @@ async def _run(
         read_timeout_seconds=read_timeout_seconds,
     )
     if wrap_unread_close:
-        middleware = UnreadRequestBodyCloseMiddleware(middleware)
+        middleware = UnreadRequestBodyCloseMiddleware(
+            middleware, discard_idle_seconds=HANG_GUARD_SECONDS, max_discard_seconds=HANG_GUARD_SECONDS,
+        )
     await middleware(_scope(headers, method=method), receive, send)
     return sent, delivered, receive_calls
 
@@ -250,9 +252,13 @@ def test_outer_wrapper_closes_unread_unknown_length_post_response() -> None:
     assert receive_calls == 1
 
 
-def test_total_body_read_deadline_rejects_a_drip_before_route_response() -> None:
-    async def scenario() -> list[Message]:
+def test_total_body_read_deadline_rejects_a_drip_before_route_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> tuple[list[Message], list[float]]:
+        started = skip_waits(monkeypatch)
         sent: list[Message] = []
+        sent_at: list[float] = []
 
         async def receive() -> Message:
             await asyncio.sleep(0.05)
@@ -260,6 +266,7 @@ def test_total_body_read_deadline_rejects_a_drip_before_route_response() -> None
 
         async def send(message: Message) -> None:
             sent.append(message)
+            sent_at.append(asyncio.get_running_loop().time() - started)
 
         async def app(_scope: Scope, app_receive: Receive, app_send: Send) -> None:
             await app_receive()
@@ -280,20 +287,24 @@ def test_total_body_read_deadline_rejects_a_drip_before_route_response() -> None
             receive,
             send,
         )
-        return sent
+        return sent, sent_at
 
-    messages = asyncio.run(scenario())
+    messages, sent_at = asyncio.run(scenario())
+    assert sent_at[0] == pytest.approx(0.01)
     assert _status(messages) == 408
     assert _response_header(messages, b"connection") == b"close"
     assert _json_body(messages)["error"]["message"] == "Request body timed out"
 
 
-def test_server_work_before_the_first_read_does_not_spend_the_upload_deadline() -> None:
+def test_server_work_before_the_first_read_does_not_spend_the_upload_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # The whole body is already available. A route that is slow before it
-    # reads (here 200 ms against a 100 ms upload budget) must not turn that
+    # reads (here 200 ms, on the loop's own clock, against a 100 ms upload budget) must not turn that
     # into a 408 that blames the upload. A loaded CI runner did exactly that,
     # spending a 30 s budget in FastAPI's first-request route build.
     async def scenario() -> tuple[list[Message], list[bytes]]:
+        skip_waits(monkeypatch)
         sent: list[Message] = []
         delivered: list[bytes] = []
 
@@ -325,16 +336,19 @@ def test_server_work_before_the_first_read_does_not_spend_the_upload_deadline() 
     assert delivered == [b"x"]
 
 
-def test_upload_deadline_is_total_across_reads_from_the_first() -> None:
-    # Each chunk arrives well within the budget (20 ms of 100 ms), but
+def test_upload_deadline_is_total_across_reads_from_the_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Each chunk arrives well within the budget (30 ms of 100 ms), but
     # together they do not. The clock starts at the first read and never
     # restarts for a later one.
-    async def scenario() -> list[Message]:
+    async def scenario() -> tuple[list[Message], list[bytes], float]:
+        started = skip_waits(monkeypatch)
         sent: list[Message] = []
         pending = [b"a", b"b", b"c", b"d", b"e", b"f", b"g", b"h"]
 
         async def receive() -> Message:
-            await asyncio.sleep(0.02)
+            await asyncio.sleep(0.03)
             body = pending.pop(0)
             return {"type": "http.request", "body": body, "more_body": bool(pending)}
 
@@ -357,16 +371,21 @@ def test_upload_deadline_is_total_across_reads_from_the_first() -> None:
             read_timeout_seconds=0.1,
         )
         await middleware(_scope([(b"transfer-encoding", b"chunked")]), receive, send)
-        return sent
+        return sent, pending, asyncio.get_running_loop().time() - started
 
-    messages = asyncio.run(scenario())
+    messages, pending, ended = asyncio.run(scenario())
+    assert ended == pytest.approx(0.1)
     assert _status(messages) == 408
     assert _response_header(messages, b"connection") == b"close"
     assert _json_body(messages)["error"]["message"] == "Request body timed out"
+    assert pending == [b"d", b"e", b"f", b"g", b"h"]
 
 
-def test_completed_request_body_does_not_truncate_asgi_23_streaming_response() -> None:
+def test_completed_request_body_does_not_truncate_asgi_23_streaming_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     async def scenario() -> list[Message]:
+        skip_waits(monkeypatch)
         sent: list[Message] = []
         receive_calls = 0
         disconnect = asyncio.Event()
@@ -443,7 +462,7 @@ def test_no_body_http2_streaming_get_does_not_compete_with_slow_post() -> None:
             max_bytes=8,
             max_in_flight_bytes=8,
             max_concurrent_bodies=1,
-            read_timeout_seconds=1,
+            read_timeout_seconds=HANG_GUARD_SECONDS,
         )
 
         async def post_receive() -> Message:
@@ -493,8 +512,11 @@ def test_no_body_http2_streaming_get_does_not_compete_with_slow_post() -> None:
     assert body == b"streaming-get"
 
 
-def test_unknown_length_streaming_get_outlives_request_body_deadline() -> None:
+def test_unknown_length_streaming_get_outlives_request_body_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     async def scenario() -> list[Message]:
+        skip_waits(monkeypatch)
         sent: list[Message] = []
         receive_calls = 0
         disconnect = asyncio.Event()
@@ -560,7 +582,7 @@ def test_body_upload_concurrency_refuses_without_reading_then_recovers() -> None
             max_bytes=8,
             max_in_flight_bytes=16,
             max_concurrent_bodies=1,
-            read_timeout_seconds=1,
+            read_timeout_seconds=HANG_GUARD_SECONDS,
         )
 
         async def call(*, blocked: bool) -> None:
@@ -616,7 +638,7 @@ def test_unknown_length_http2_posts_are_admitted_before_route_work() -> None:
             max_bytes=8,
             max_in_flight_bytes=8,
             max_concurrent_bodies=1,
-            read_timeout_seconds=1,
+            read_timeout_seconds=HANG_GUARD_SECONDS,
         )
 
         async def call() -> None:
@@ -687,7 +709,7 @@ def test_explicit_zero_length_post_does_not_consume_upload_slot() -> None:
             max_bytes=8,
             max_in_flight_bytes=8,
             max_concurrent_bodies=1,
-            read_timeout_seconds=1,
+            read_timeout_seconds=HANG_GUARD_SECONDS,
         )
 
         async def unknown_receive() -> Message:
@@ -747,7 +769,7 @@ def test_empty_options_does_not_compete_with_slow_post_upload() -> None:
             max_bytes=8,
             max_in_flight_bytes=8,
             max_concurrent_bodies=1,
-            read_timeout_seconds=1,
+            read_timeout_seconds=HANG_GUARD_SECONDS,
         )
 
         async def post_receive() -> Message:
@@ -811,7 +833,7 @@ def test_known_framed_get_body_still_reserves_before_receive(
             max_bytes=8,
             max_in_flight_bytes=8,
             max_concurrent_bodies=1,
-            read_timeout_seconds=1,
+            read_timeout_seconds=HANG_GUARD_SECONDS,
         )
 
         async def post_receive() -> Message:
@@ -853,8 +875,11 @@ def test_known_framed_get_body_still_reserves_before_receive(
     assert get_source_reads == 0
 
 
-def test_unread_safe_method_body_does_not_reserve_upload_capacity() -> None:
+def test_unread_safe_method_body_does_not_reserve_upload_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     async def scenario() -> tuple[int, int]:
+        skip_waits(monkeypatch)
         get_started = asyncio.Event()
         release_get = asyncio.Event()
         get_messages: list[Message] = []
@@ -916,8 +941,8 @@ def test_unread_safe_method_body_does_not_reserve_upload_capacity() -> None:
 
 def test_weighted_body_budget_refuses_overcommit_and_releases_exactly() -> None:
     budget = _InFlightBodyBudget(8)
-    start = threading.Barrier(6)
-    reservations_done = threading.Barrier(6)
+    start = threading.Barrier(6, timeout=HANG_GUARD_SECONDS)
+    reservations_done = threading.Barrier(6, timeout=HANG_GUARD_SECONDS)
     release = threading.Event()
     admitted: list[bool] = []
 
@@ -927,22 +952,24 @@ def test_weighted_body_budget_refuses_overcommit_and_releases_exactly() -> None:
         admitted.append(accepted)
         reservations_done.wait()
         if accepted:
-            release.wait(timeout=1)
+            assert release.wait(timeout=HANG_GUARD_SECONDS)
             budget.release(2)
 
     threads = [threading.Thread(target=contender) for _ in range(5)]
     for thread in threads:
         thread.start()
-    start.wait()
-    reservations_done.wait()
+    try:
+        start.wait()
+        reservations_done.wait()
 
-    assert admitted.count(True) == 4
-    assert admitted.count(False) == 1
-    assert budget.in_flight == 8
-    release.set()
-    for thread in threads:
-        thread.join(timeout=1)
-        assert not thread.is_alive()
+        assert admitted.count(True) == 4
+        assert admitted.count(False) == 1
+        assert budget.in_flight == 8
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(timeout=HANG_GUARD_SECONDS)
+            assert not thread.is_alive()
     assert budget.in_flight == 0
     assert budget.reserve(8)
     budget.release(8)
@@ -1086,18 +1113,29 @@ def _serve(app: Any, http: Literal["h11", "httptools"]) -> Iterator[int]:
         server = uvicorn.Server(
             uvicorn.Config(app, http=http, lifespan="off", log_config=None, access_log=False)
         )
-        thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]})
+        started_or_over = threading.Event()
+        startup = server.startup
+
+        async def signalled_startup(sockets: list[socket.socket] | None = None) -> None:
+            await startup(sockets=sockets)
+            started_or_over.set()
+
+        def run() -> None:
+            try:
+                server.run(sockets=[listener])
+            finally:
+                started_or_over.set()
+
+        server.startup = signalled_startup  # type: ignore[method-assign]
+        thread = threading.Thread(target=run)
         thread.start()
         try:
-            for _ in range(1000):
-                if server.started:
-                    break
-                time.sleep(0.01)
+            assert started_or_over.wait(HANG_GUARD_SECONDS)
             assert server.started
             yield listener.getsockname()[1]
         finally:
             server.should_exit = True
-            thread.join(timeout=30)
+            thread.join(timeout=HANG_GUARD_SECONDS)
             assert not thread.is_alive()
 
 
@@ -1135,7 +1173,10 @@ def test_an_early_refusal_survives_a_body_still_being_sent(
     the write or drops the answer.
     """
     # Room for a loaded machine: the bounds have tests of their own.
-    patient = {"discard_idle_seconds": 30, "max_discard_seconds": 30}
+    patient = {
+        "discard_idle_seconds": HANG_GUARD_SECONDS,
+        "max_discard_seconds": HANG_GUARD_SECONDS,
+    }
     if whole_app:
         # Every other middleware stands between the refusal and the wrapper.
         monkeypatch.setattr(
@@ -1149,7 +1190,7 @@ def test_an_early_refusal_survives_a_body_still_being_sent(
         )
     with _serve(app, http) as port:
         for headers in [(), (b"Expect: 100-continue",)] * 3:
-            with socket.create_connection(("127.0.0.1", port), timeout=30) as peer:
+            with socket.create_connection(("127.0.0.1", port), timeout=HANG_GUARD_SECONDS) as peer:
                 peer.sendall(_upload_head(body_bytes, *headers))
                 peer.sendall(b"x" * body_bytes)
                 answer = b""
@@ -1169,7 +1210,7 @@ def test_a_peer_that_waits_to_send_its_body_is_refused_without_it(
         _refuse, discard_idle_seconds=1000, max_discard_seconds=1000
     )
     with _serve(app, http) as port:
-        with socket.create_connection(("127.0.0.1", port), timeout=30) as peer:
+        with socket.create_connection(("127.0.0.1", port), timeout=HANG_GUARD_SECONDS) as peer:
             peer.sendall(_upload_head(2_000_000, b"Expect: 100-continue"))
             answer = b""
             # All of it, long before the wait for a body would end.
@@ -1189,10 +1230,12 @@ async def _discard(
     async def send(message: Message) -> None:
         sent.append(message)
 
+    bounds.setdefault("discard_idle_seconds", HANG_GUARD_SECONDS)
+    bounds.setdefault("max_discard_seconds", HANG_GUARD_SECONDS)
     middleware = UnreadRequestBodyCloseMiddleware(app, **bounds)
     await asyncio.wait_for(
         middleware(_scope([(b"transfer-encoding", b"chunked")]), receive, send),
-        timeout=30,
+        timeout=HANG_GUARD_SECONDS,
     )
     return middleware, sent
 
@@ -1235,7 +1278,9 @@ def test_discard_stops_at_its_byte_bound() -> None:
     _assert_refused_and_closed(sent)
 
 
-def test_discard_does_not_wait_for_a_sender_that_stopped() -> None:
+def test_discard_does_not_wait_for_a_sender_that_stopped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     cancelled = 0
 
     async def receive() -> Message:
@@ -1247,23 +1292,68 @@ def test_discard_does_not_wait_for_a_sender_that_stopped() -> None:
             raise
         raise AssertionError("unreachable")
 
-    _middleware, sent = asyncio.run(
-        _discard(receive, discard_idle_seconds=0.01, max_discard_seconds=1000)
-    )
+    async def scenario() -> tuple[list[Message], float]:
+        started = skip_waits(monkeypatch)
+        _middleware, sent = await _discard(receive, discard_idle_seconds=0.01, max_discard_seconds=1000)
+        return sent, asyncio.get_running_loop().time() - started
+
+    sent, ended = asyncio.run(scenario())
 
     assert cancelled == 1
+    assert ended == pytest.approx(0.01)
     _assert_refused_and_closed(sent)
 
 
-def test_discard_has_a_total_deadline_for_a_sender_that_trickles() -> None:
+@pytest.mark.parametrize(("pause", "parts"), [(0.9, 5), (1.1, 0)])
+def test_discard_waits_for_a_slow_sender_unless_told_otherwise(
+    monkeypatch: pytest.MonkeyPatch, pause: float, parts: int,
+) -> None:
+    """Its own bounds let a sender pause, not stop: they are not zero either."""
+    read = 0
+
     async def receive() -> Message:
-        await asyncio.sleep(0.001)
+        nonlocal read
+        await asyncio.sleep(pause)
+        read += 1
+        return {"type": "http.request", "body": b"x", "more_body": read < 5}
+
+    async def scenario() -> list[Message]:
+        skip_waits(monkeypatch)
+        sent: list[Message] = []
+
+        async def send(message: Message) -> None:
+            sent.append(message)
+
+        await UnreadRequestBodyCloseMiddleware(_refuse)(
+            _scope([(b"transfer-encoding", b"chunked")]), receive, send,
+        )
+        return sent
+
+    sent = asyncio.run(scenario())
+    assert read == parts
+    _assert_refused_and_closed(sent)
+
+
+def test_discard_has_a_total_deadline_for_a_sender_that_trickles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reads = 0
+
+    async def receive() -> Message:
+        nonlocal reads
+        reads += 1
+        await asyncio.sleep(0.015)
         return {"type": "http.request", "body": b"x", "more_body": True}
 
-    _middleware, sent = asyncio.run(
-        _discard(receive, discard_idle_seconds=1000, max_discard_seconds=0.05)
-    )
+    async def scenario() -> tuple[list[Message], float]:
+        started = skip_waits(monkeypatch)
+        _middleware, sent = await _discard(receive, discard_idle_seconds=1000, max_discard_seconds=0.05)
+        return sent, asyncio.get_running_loop().time() - started
 
+    sent, ended = asyncio.run(scenario())
+
+    assert reads == 4
+    assert ended == pytest.approx(0.05)
     _assert_refused_and_closed(sent)
 
 
@@ -1412,7 +1502,10 @@ def test_a_read_that_starts_during_a_discard_waits_for_its_end() -> None:
             await asyncio.gather(listener, answer)
 
         _middleware, sent = await _discard(
-            receive, app, discard_idle_seconds=30, max_discard_seconds=30
+            receive,
+            app,
+            discard_idle_seconds=HANG_GUARD_SECONDS,
+            max_discard_seconds=HANG_GUARD_SECONDS,
         )
         return sent, heard
 
@@ -1421,8 +1514,11 @@ def test_a_read_that_starts_during_a_discard_waits_for_its_end() -> None:
     assert heard == [{"type": "http.disconnect"}]
 
 
-def test_a_read_waiting_on_a_discard_goes_on_after_it_gives_up() -> None:
+def test_a_read_waiting_on_a_discard_goes_on_after_it_gives_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     async def scenario() -> tuple[list[Message], list[Message]]:
+        skip_waits(monkeypatch)
         discard_started = asyncio.Event()
         heard: list[Message] = []
         messages: list[Message] = [{"type": "http.request", "body": b"late", "more_body": True}]
@@ -1460,8 +1556,8 @@ def test_concurrent_discards_are_bounded_and_give_their_slots_back() -> None:
 
         middleware = UnreadRequestBodyCloseMiddleware(
             _refuse,
-            discard_idle_seconds=30,
-            max_discard_seconds=30,
+            discard_idle_seconds=HANG_GUARD_SECONDS,
+            max_discard_seconds=HANG_GUARD_SECONDS,
             max_concurrent_discards=2,
         )
         answers: list[list[Message]] = [[] for _ in range(4)]
@@ -1496,7 +1592,7 @@ def test_concurrent_discards_are_bounded_and_give_their_slots_back() -> None:
         for sent in answers:
             _assert_refused_and_closed(sent)
 
-    asyncio.run(asyncio.wait_for(scenario(), timeout=30))
+    asyncio.run(asyncio.wait_for(scenario(), timeout=HANG_GUARD_SECONDS))
 
 
 def test_discard_bounds_fit_cloud_run() -> None:
@@ -1504,6 +1600,6 @@ def test_discard_bounds_fit_cloud_run() -> None:
     middleware = UnreadRequestBodyCloseMiddleware(_refuse)
 
     assert middleware.max_discard_bytes > 32 * 1024 * 1024
-    assert middleware.discard_idle_seconds <= 1
-    assert middleware.max_discard_seconds <= 5
+    assert 0 < middleware.discard_idle_seconds <= 1
+    assert 0 < middleware.max_discard_seconds <= 5
     assert middleware._discard_slots._value == 4  # type: ignore[attr-defined]

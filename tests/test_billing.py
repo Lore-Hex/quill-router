@@ -812,11 +812,10 @@ def test_internal_gateway_byok_uses_configured_secret_ref_and_refunds_key_limit(
     client,
 ) -> None:
     # BYOK rides the Anthropic Haiku vehicle (tests/catalog_vehicles.py).
-    env_ref = "env://" + "ANTHROPIC_API_KEY"
     byok = client.put(
         "/v1/byok/providers/anthropic",
         headers=user_headers,
-        json={"secret_ref": env_ref, "key_hint": "****9999"},
+        json={"api_key": "synthetic-billing-byok-key", "key_hint": "****9999"},
     )
     assert byok.status_code == 201
     created = client.post(
@@ -839,7 +838,8 @@ def test_internal_gateway_byok_uses_configured_secret_ref_and_refunds_key_limit(
     assert authorize.status_code == 200, authorize.text
     auth_data = authorize.json()["data"]
     assert auth_data["usage_type"] == "BYOK"
-    assert auth_data["byok_secret_ref"] == env_ref
+    assert auth_data["byok_secret_ref"].startswith("byok://")
+    assert auth_data["byok_encrypted_secret"]
     assert auth_data["byok_key_hint"] == "****9999"
     assert STORE.api_keys.keys[key_hash].reserved_microdollars > 0
 
@@ -1315,6 +1315,9 @@ def test_credits_page_renders_payment_rows_when_present(monkeypatch) -> None:
     assert "Test Bank" in details.text
     assert "6789" in details.text
     assert ">Processing<" in details.text
+    assert "$25.21" in details.text
+    assert "$25.00 credit" not in details.text
+    assert "$25.21 charged" not in details.text
     # Receipt links rendered
     assert "https://pay.stripe.com/receipts/test-receipt" in details.text
     # `paid` status pill

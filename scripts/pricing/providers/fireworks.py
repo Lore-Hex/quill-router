@@ -33,7 +33,7 @@ from scripts.pricing.model_ids import (
     price_aliases_for_versioned_families,
 )
 from scripts.pricing.openai_catalog import discover_available_priced_chat_catalog
-from trusted_router.provider_contracts import FIREWORKS_NATIVE_PROTOCOLS
+from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214, FIREWORKS_NATIVE_PROTOCOLS
 from trusted_router.provider_lifecycle import provider_model_retired
 
 SLUG = "fireworks"
@@ -41,6 +41,7 @@ URL = "https://docs.fireworks.ai/serverless/pricing.md"
 MODELS_URL = "https://api.fireworks.ai/inference/v1/models"
 GLM53_PRICING_URL = "https://app.fireworks.ai/models/fireworks/glm-5p3"
 M31_FLASH_PRICING_URL = "https://app.fireworks.ai/models/fireworks/minimax-m3p1-flash"
+FLASH_1214_URL = "https://app.fireworks.ai/models/fireworks/deepseek-v4p1-flash-1214"
 NATIVE_SEARCH_DOC = "https://docs.fireworks.ai/guides/querying-embeddings-models.md"
 MANIFEST_PATH = (
     Path(__file__).resolve().parents[3]
@@ -108,6 +109,9 @@ _NATIVE_TO_CANONICAL = {
     "accounts/fireworks/models/hy4-flash": "tencent/hy4-flash",
     "accounts/fireworks/models/ember-1": "fireworks/ember-1",
     "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast": "deepseek/deepseek-v4-1-flash-1017-ultrafast",
+    "accounts/fireworks/models/deepseek-v4p1-flash-1214": DEEPSEEK_FLASH_1214,
+    "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast": DEEPSEEK_FLASH_1214 + "-ultrafast",
+    "accounts/fireworks/routers/deepseek-v4p1-flash-1214-us": DEEPSEEK_FLASH_1214 + "-us",
     "accounts/fireworks/models/kimi-k3": "moonshotai/kimi-k3",
     "accounts/fireworks/models/kimi-k2p6": "moonshotai/kimi-k2.6",
     "accounts/fireworks/models/kimi-k2p7-code": "moonshotai/kimi-k2.7-code",
@@ -185,8 +189,17 @@ def _parse_glm53_fast_price(html: str) -> ModelPrice:
     return _parse_mode_price(html, UPSTREAM_ID_MAP["z-ai/glm-5.3-fast"], "Fast")
 
 
+def _price_card(url: str) -> str:
+    # A listed model sometimes gets the app's HTTP-200 negative cache
+    # page. Revalidate once, then require the same native ID and mode.
+    html = fetch_html(url)
+    if "<title>Model not found - Fireworks AI</title>" in html:
+        html = fetch_html(url, extra_headers={"Cache-Control": "no-cache"})
+    return html
+
+
 def _parse_mode_price(html: str, native: str, mode: str) -> ModelPrice:
-    if native not in html:
+    if not re.search(rf"(?<![\w./-]){re.escape(native)}(?![\w.-])", html):
         raise RuntimeError(f"fireworks: pricing page does not identify {native}")
     pattern = re.compile(
         rf"^{re.escape(mode)}\b.*?Uncached Input\s+\$([0-9]+(?:\.[0-9]+)?)\s*/M\s+"
@@ -296,14 +309,22 @@ def fetch() -> ProviderPricingResult:
     )
     used_fast_price_card = fast_model_id in live_model_ids and fast_model_id not in result.prices
     if used_fast_price_card:
-        result.prices[fast_model_id] = _parse_glm53_fast_price(fetch_html(GLM53_PRICING_URL))
+        result.prices[fast_model_id] = _parse_glm53_fast_price(_price_card(GLM53_PRICING_URL))
         result.notes.append(f"GLM 5.3 Fast prices read from {GLM53_PRICING_URL}")
     flash_id = "minimax/minimax-m3.1-flash"
     used_flash_card = flash_id in live_model_ids and flash_id not in result.prices
     if used_flash_card:
         result.prices[flash_id] = _parse_mode_price(
-            fetch_html(M31_FLASH_PRICING_URL), "accounts/fireworks/models/minimax-m3p1-flash", "Standard",
+            _price_card(M31_FLASH_PRICING_URL), "accounts/fireworks/models/minimax-m3p1-flash", "Standard",
         )
+    # The operator catalog and per-mode cards can lead the serverless table.
+    # The US tier needs its own published row, not the global Standard card.
+    card_modes = {DEEPSEEK_FLASH_1214: "Standard", DEEPSEEK_FLASH_1214 + "-ultrafast": "Ultra-fast"}
+    missing_cards = (card_modes.keys() & live_model_ids) - result.prices.keys()
+    if missing_cards:
+        html = _price_card(FLASH_1214_URL)
+        for mid in missing_cards:
+            result.prices[mid] = _parse_mode_price(html, UPSTREAM_ID_MAP[mid], card_modes[mid])
     verified_launch_ids = VERIFIED_PRICED_LAUNCH_MODELS.intersection(result.prices)
     native_rows, native_prices = _native_protocol_rows(source_rows, result.prices.pop("fireworks/rune", None))
     routable_model_ids = live_model_ids | verified_launch_ids
@@ -332,6 +353,8 @@ def fetch() -> ProviderPricingResult:
         discovered[fast_model_id]["pricing_source"] = GLM53_PRICING_URL if used_fast_price_card else URL
     if flash_id in discovered:
         discovered[flash_id]["pricing_source"] = M31_FLASH_PRICING_URL if used_flash_card else URL
+    for mid in missing_cards & discovered.keys():
+        discovered[mid]["pricing_source"] = FLASH_1214_URL
     # A verified launch exception is allowed to precede the account model-list
     # feed, but only while the first-party pricing page still publishes it.
     for model_id in verified_launch_ids - set(discovered):

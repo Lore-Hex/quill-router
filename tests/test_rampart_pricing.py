@@ -34,7 +34,7 @@ def test_rampart_byok_rounds_only_the_fee_to_whole_microdollars():
 def test_scanned_route_settles_wallet_and_key_once(client, user_headers, byok, include_external):
     if byok:
         result = client.put("/v1/byok/providers/anthropic", headers=user_headers,
-                            json={"secret_ref": "env://ANTHROPIC_API_KEY", "key_hint": "****9999"})
+                            json={"api_key": "synthetic-rampart-byok-key", "key_hint": "****9999"})
         assert result.status_code == 201, result.text
     key = client.post("/v1/keys", headers=user_headers, json={
         "name": "scan", "limit": 10, "include_byok_in_limit": include_external,

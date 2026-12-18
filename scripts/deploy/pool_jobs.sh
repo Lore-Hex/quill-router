@@ -79,7 +79,7 @@ deploy_pool_job() {
     redacted="$(pool_redact_text "$output" "$set_env_vars")"
     log "ERROR: failed to ${mutation} Cloud Run job ${job_name} in ${TR_POOL_REGION}"
     if [ -n "$redacted" ]; then
-      printf '%s\n' "$redacted" >&2
+      printf '%s\n' "$redacted" | redact_addresses >&2 || true
     fi
     exit 1
   fi
@@ -121,7 +121,7 @@ deploy_pool_job \
   "$POOL_ROUND_SET_ENV_VARS" \
   "$POOL_ROUND_SET_SECRETS"
 
-gc run jobs add-iam-policy-binding "$POOL_ROUND_JOB_NAME" \
+redact_addresses --stderr gc run jobs add-iam-policy-binding "$POOL_ROUND_JOB_NAME" \
   --region="$TR_POOL_REGION" \
   --member="serviceAccount:${RUN_SERVICE_ACCOUNT}" \
   --role=roles/run.invoker \

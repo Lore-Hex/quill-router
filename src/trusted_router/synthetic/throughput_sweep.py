@@ -34,7 +34,7 @@ _CONCURRENCY = 8
 _UPLOAD_INTERVAL = 2.5  # leave most of the shared 60 posts/minute to scheduled monitors
 
 
-def plan() -> tuple[list[Route], int, str]:
+def plan(only: list[str] | None = None) -> tuple[list[Route], int, str]:
     # Freeze the normal rotation for both passes, including its current tail.
     inventory = throughput_candidates(limit=None)
     ticks = THROUGHPUT_SWEEP_LIMIT // 2
@@ -49,6 +49,12 @@ def plan() -> tuple[list[Route], int, str]:
     ]
     if len(routes) != THROUGHPUT_SWEEP_LIMIT or len(set(routes)) != len(routes):
         raise ValueError("expected one complete distinct sweep")
+    if only is not None:
+        # Intersect with the normal sweep; never accept arbitrary destinations.
+        requested = set(only)
+        routes = [route for route in routes if ":".join(route) in requested]
+        if not routes or len(routes) != len(only):
+            raise ValueError("expected distinct provider:model pairs from the current sweep")
     projected = 0
     for route in routes:
         prices = credits_endpoint_prices(*route)
@@ -124,8 +130,8 @@ async def measure(
               f"mismatches={mismatches} median_tokens={statistics.median(lengths) if lengths else 0}", flush=True)
 
 
-async def run(confirm: str | None) -> None:
-    routes, projected, fingerprint = plan()
+async def run(confirm: str | None, only: list[str] | None = None) -> None:
+    routes, projected, fingerprint = plan(only)
     print(f"routes={len(routes)} rounds=2 projected_microdollars={projected} sha256={fingerprint}", flush=True)
     if confirm is None:
         return
@@ -153,7 +159,7 @@ async def run(confirm: str | None) -> None:
     async def probe(provider: str, model: str) -> ProviderBenchmarkSample:
         return await probe_throughput_route(
             provider, model, settings=settings, monitor_region=_REGION, api_key=key,
-            max_tokens=_CAP, minimum_output_tokens=768, timeout_seconds=90, timeout_ceiling_seconds=210,
+            max_tokens=_CAP, timeout_seconds=90, timeout_ceiling_seconds=210,
         )
 
     async with httpx.AsyncClient(timeout=30) as client:
@@ -171,5 +177,7 @@ async def run(confirm: str | None) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--route", action="append", metavar="PROVIDER:MODEL", help="restrict both passes to these exact scheduled routes (repeatable)")
     parser.add_argument("--confirm", help="exact printed plan checksum; omit for a no-I/O preview")
-    asyncio.run(run(parser.parse_args().confirm))
+    args = parser.parse_args()
+    asyncio.run(run(args.confirm, args.route))

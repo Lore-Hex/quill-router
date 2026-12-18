@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"cloud.google.com/go/spanner"
-	"google.golang.org/grpc/codes"
 )
 
 // Who decides at the edge (tr_fastpath_edge_decide): a workspace's edge
@@ -210,7 +209,7 @@ func (s *Store) DeleteDecide(ctx context.Context, workspace, cloud, region strin
 		read := func(w string) (bool, bool, error) {
 			row, err := txn.ReadRowWithOptions(ctx, "tr_fastpath_edge_decide", spanner.Key{w, cloud, region},
 				[]string{"decide"}, &spanner.ReadOptions{RequestTag: tag("decide")})
-			if spanner.ErrCode(err) == codes.NotFound {
+			if errors.Is(err, spanner.ErrRowNotFound) {
 				return false, false, nil
 			}
 			if err != nil {

@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"cloud.google.com/go/spanner"
-	"google.golang.org/grpc/codes"
 )
 
 // DrainTerminal is a terminal a front door appends to a lease's drain log
@@ -78,7 +77,7 @@ func (s *Store) Append(ctx context.Context, t DrainTerminal) (AppendResult, erro
 				out.Refused = RefusedClosed
 			}
 			return err
-		case spanner.ErrCode(err) != codes.NotFound:
+		case !errors.Is(err, spanner.ErrRowNotFound):
 			return err
 		}
 		closed, err := leaseClosed(ctx, txn, t.Ref)
@@ -135,7 +134,7 @@ func (s *Store) Append(ctx context.Context, t DrainTerminal) (AppendResult, erro
 func leaseClosed(ctx context.Context, txn *spanner.ReadWriteTransaction, ref LeaseRef) (bool, error) {
 	row, err := txn.ReadRowWithOptions(ctx, "tr_lease", ref.key(), []string{"state"},
 		&spanner.ReadOptions{RequestTag: tag("append")})
-	if spanner.ErrCode(err) == codes.NotFound {
+	if errors.Is(err, spanner.ErrRowNotFound) {
 		return true, nil
 	}
 	if err != nil {

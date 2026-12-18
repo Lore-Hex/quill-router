@@ -12,6 +12,8 @@ import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 
+from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214
+
 # Test-only clock override, e.g. TR_LIFECYCLE_CLOCK_OVERRIDE=2027-01-01T00:00:00Z.
 # Every effective-dated cutover below is a scheduled change of behaviour: a
 # test that fixtures a soon-to-retire id passes right up to the announced
@@ -146,6 +148,10 @@ DEEPINFRA_LINGSANTE_31_AIR_VL_RETIREMENT_AT = datetime(2027, 1, 10, 21, 31, tzin
 # 19 Dec 2026 (its public model list: deprecated 1797661632 / 1797661637) and
 # then redirects both to the different model nace-ai/drex-max-v2.
 DEEPINFRA_DREX_MAX_RETIREMENT_AT = datetime(2026, 12, 19, 6, 27, tzinfo=UTC)
+# DeepInfra deprecates thinkingmachines/Inkling-Small at 14:22 UTC on 24 Dec
+# 2026 (its public model list: deprecated 1798122140, 20 seconds later) and
+# then redirects it to the different model thinkingmachines/Inkling-2-Small.
+DEEPINFRA_INKLING_SMALL_RETIREMENT_AT = datetime(2026, 12, 24, 14, 22, tzinfo=UTC)
 # Tinfoil deprecates nomic-embed-text on 15 Dec 2026 (date only, so 00:00 UTC).
 TINFOIL_NOMIC_EMBED_TEXT_RETIREMENT_AT = datetime(2026, 12, 15, 0, 0, tzinfo=UTC)
 # Boundless's November 24 notices stop serving 18 models on Thursday 26 Nov
@@ -168,6 +174,8 @@ DATABRICKS_GLM_52_RETIREMENT_AT = datetime(2027, 2, 4, 0, 0, tzinfo=UTC)
 # OpenAI's November 11 reminder shuts down GPT-5, GPT-5 mini, GPT-5 nano, GPT-5
 # pro, o3 and o3-pro on 11 Dec 2026 (date only, so 00:00 UTC conservatively).
 OPENAI_GPT5_O3_RETIREMENT_AT = datetime(2026, 12, 11, 0, 0, tzinfo=UTC)
+# The direct OpenAI snapshots from the October 14 notice, not Azure.
+OPENAI_GPT4O_GPT41_RETIREMENT_AT = datetime(2027, 1, 14, 0, 0, tzinfo=UTC)
 # OpenAI's deprecations page section "2026-10-01: GPT-5.3-Codex, GPT-5.1,
 # GPT-5.4-Nano" shuts these down on 1 Apr 2027 (date only, so 00:00 UTC
 # conservatively). No email notice was found.
@@ -310,6 +318,18 @@ class ProviderPrice:
     prompt_cached_microdollars_per_million_tokens: int | None = None
 
 
+# Model Studio Frankfurt, Global scope. Rounded independently, not a 2x
+# multiplier. The hourly adapter checks both periods and the cache tariff.
+ALIBABA_FLASH_1214_PRICES = {
+    "peak": ProviderPrice(283_000, 1_131_000, 6_000),
+    "off_peak": ProviderPrice(141_000, 565_000, 3_000),
+}
+
+
+def _alibaba_flash_period(at: datetime) -> str:
+    return "peak" if 8 <= at.astimezone(_BEIJING_TIME).hour < 22 else "off_peak"
+
+
 # Tencent Singapore prices its own routes independently of DeepSeek direct.
 # The refresh adapter verifies these against the official regional table.
 TENCENT_OFF_PEAK_PRICES = {
@@ -343,6 +363,7 @@ def _tencent_period(at: datetime) -> str:
 _DEEPSEEK_V4_FLASH_MODEL_IDS = frozenset(
     {
         "deepseek/deepseek-flash",
+        DEEPSEEK_FLASH_1214,
         "deepseek/deepseek-v4-flash",
         # This TrustedRouter alias resolves to the same first-party
         # `deepseek-v4-flash` upstream id and therefore the same bill.
@@ -1909,6 +1930,18 @@ _RETIREMENTS = (
         upstream_ids=frozenset({"nace-ai/drex-max", "nace-ai/drex-max-finance"}),
         effective_at=DEEPINFRA_DREX_MAX_RETIREMENT_AT,
     ),
+    # DeepInfra's December 17 notice: thinkingmachines/Inkling-Small "will be
+    # deprecated on 2026-12-24 at 14:22 UTC." Later requests are redirected to
+    # Inkling-2-Small, different weights at a different price, so retire
+    # DeepInfra's route instead of accepting the substitution and quote the
+    # successor. Thinking Machines' own Inkling Small route stays live.
+    _Retirement(
+        provider="deepinfra",
+        model_ids=frozenset({"thinkingmachines/inkling-small"}),
+        upstream_ids=frozenset({"thinkingmachines/Inkling-Small"}),
+        effective_at=DEEPINFRA_INKLING_SMALL_RETIREMENT_AT,
+        replacement_model_ids=("thinkingmachines/inkling-2-small",),
+    ),
     # Tinfoil's December 8 notice deprecates nomic-embed-text on 15 December
     # 2026 (date only, so 00:00 UTC) and points to its qwen-embed-text (Qwen3
     # Embedding 0.6B), which TR routes as qwen/qwen3-embedding-0.6b-tinfoil. No
@@ -2083,6 +2116,20 @@ _RETIREMENTS = (
         effective_at=OPENAI_GPT5_O3_RETIREMENT_AT,
         replacement_model_ids=("openai/gpt-5.6-luna",),
     ),
+    # https://developers.openai.com/api/docs/deprecations
+    _Retirement(
+        provider="openai",
+        model_ids=frozenset({
+            "openai/gpt-4o-2024-08-06", "openai/gpt-4o-2024-11-20", "openai/gpt-4o-mini-2024-07-18",
+            "openai/gpt-4.1-2025-04-14", "openai/gpt-4.1-mini-2025-04-14",
+        }),
+        upstream_ids=frozenset({
+            "gpt-4o-2024-08-06", "gpt-4o-2024-11-20", "gpt-4o-mini-2024-07-18",
+            "gpt-4.1-2025-04-14", "gpt-4.1-mini-2025-04-14",
+        }),
+        effective_at=OPENAI_GPT4O_GPT41_RETIREMENT_AT,
+        replacement_model_ids=("openai/gpt-6-luna",),
+    ),
     # OpenAI's deprecations page section "2026-10-01: GPT-5.3-Codex, GPT-5.1,
     # GPT-5.4-Nano": shutdown "Apr 1, 2027" (date only, so 00:00 UTC) for
     # gpt-5.3-codex -> gpt-6-sol, gpt-5.4-nano and gpt-5.4-nano-2026-03-17 ->
@@ -2092,14 +2139,14 @@ _RETIREMENTS = (
     # https://developers.openai.com/api/docs/deprecations
     _Retirement(
         provider="openai",
-        model_ids=frozenset({"openai/gpt-5.3-codex", "openai/gpt-5.1"}),
+        model_ids=frozenset({"openai/gpt-5.3-codex", "openai/gpt-5.1", "openai/gpt-5.1-2025-11-13"}),
         upstream_ids=frozenset({"gpt-5.3-codex", "gpt-5.1", "gpt-5.1-2025-11-13"}),
         effective_at=OPENAI_GPT51_GPT53_CODEX_GPT54_NANO_RETIREMENT_AT,
         replacement_model_ids=("openai/gpt-6-sol",),
     ),
     _Retirement(
         provider="openai",
-        model_ids=frozenset({"openai/gpt-5.4-nano"}),
+        model_ids=frozenset({"openai/gpt-5.4-nano", "openai/gpt-5.4-nano-2026-03-17"}),
         upstream_ids=frozenset({"gpt-5.4-nano", "gpt-5.4-nano-2026-03-17"}),
         effective_at=OPENAI_GPT51_GPT53_CODEX_GPT54_NANO_RETIREMENT_AT,
         replacement_model_ids=("openai/gpt-6-luna",),
@@ -2116,7 +2163,7 @@ _RETIREMENTS = (
         upstream_ids=frozenset({"openai/gpt-oss-120b"}),
         effective_at=SAIL_GPT_OSS_120B_RETIREMENT_AT,
     ),
-    # Atlas Cloud's November 13 notice (colin.mo@atlascloud.ai) takes
+    # Atlas Cloud's November 13 notice takes
     # minimaxai/minimax-m3 and minimaxai/minimax-m2.7 offline at the end of
     # Friday 2026-11-13 PT (midnight PST = 2026-11-14 08:00 UTC), citing
     # "abnormalities" under investigation, so this may be temporary; drop the
@@ -2985,6 +3032,14 @@ def provider_pricing_schedule(
     """Public timing metadata for a provider's variable token pricing."""
     effective_at = _effective_time(at)
 
+    if provider_slug == "alibaba" and model_id == DEEPSEEK_FLASH_1214:
+        return {
+            "kind": "time_of_day", "timezone": "Asia/Shanghai",
+            "current_period": _alibaba_flash_period(effective_at),
+            "peak_windows": [{"start": "08:00", "end": "22:00"}],
+            "rate_locked_at": "authorization",
+        }
+
     if provider_slug == "scaledown" and model_id == "scaledown/toolcall":
         return {
             "kind": "limited_time_discount", "timezone": "America/Los_Angeles",
@@ -3108,6 +3163,8 @@ def provider_price_microdollars(
     early and makes the exact advertised transition deterministic.
     """
     effective_at = _effective_time(at)
+    if provider_slug == "alibaba" and model_id == DEEPSEEK_FLASH_1214:
+        return ALIBABA_FLASH_1214_PRICES[_alibaba_flash_period(effective_at)]
     if provider_slug == "scaledown" and model_id == "scaledown/toolcall":
         return ProviderPrice(0, 0) if _toolcall_promotion(effective_at) else None
     if provider_slug == "tencent" and model_id == "tencent/hy4":

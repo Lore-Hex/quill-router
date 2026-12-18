@@ -116,13 +116,13 @@ class GoogleSearchExperimentCell:
 
     @property
     def model_id(self) -> str:
-        return self.promise.model_id
+        return "trustedrouter/trusted" if self.audience.code == "health" else self.promise.model_id
 
     @property
     def proof_items(self) -> tuple[tuple[str, str], ...]:
         return (
             (self.proof.value, self.proof.label),
-            ("550+", "AI model routes."),
+            ("[[catalog-models]]", "One catalog."),
             ("One", "OpenAI-compatible interface."),
             ("$0", "Monthly subscription."),
         )
@@ -188,7 +188,7 @@ AUDIENCES: tuple[Audience, ...] = (
         "sec",
         "For security-conscious AI teams",
         "Verify the gateway build handling each request and choose the downstream policy.",
-        "Sensitive prompts deserve evidence stronger than a policy page.",
+        "Confidential prompts deserve evidence stronger than a policy page.",
     ),
     Audience(
         "fin",
@@ -205,7 +205,7 @@ AUDIENCES: tuple[Audience, ...] = (
     Audience(
         "health",
         "For healthcare AI teams",
-        "Evaluate capable models through one controlled integration and documented route policy.",
+        "Evaluate Trusted routing with synthetic data. Require a signed BAA and approved routes before PHI.",
         "Clinical and operational workloads need clear boundaries.",
     ),
 )
@@ -234,7 +234,7 @@ PROMISES: tuple[Promise, ...] = (
     ),
     Promise(
         "models",
-        "Use 600+ models through one API.",
+        "Use [[catalog-models]] through one API.",
         "Compare exact models and providers, then switch with one model string.",
         "trustedrouter/auto",
         "One integration for the model market.",

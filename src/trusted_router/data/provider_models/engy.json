@@ -127,7 +127,8 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "output_modalities": [
         "text"
@@ -138,7 +139,7 @@
       "status": 1,
       "id": "moonshotai/kimi-k3",
       "upstream_id": "kimi-k3",
-      "context_length": 1113088,
+      "context_length": 1048576,
       "routable": true,
       "supported_features": [
         "chat",
@@ -146,16 +147,17 @@
         "reasoning",
         "prompt_caching"
       ],
-      "input_token_price_per_m": 1950000,
-      "output_token_price_per_m": 9750000,
-      "cached_input_token_price_per_m": 195000
+      "input_token_price_per_m": 400000,
+      "output_token_price_per_m": 8250000,
+      "cached_input_token_price_per_m": 165000
     },
     {
       "display_name": "qwen3.8-27b",
       "title": "qwen3.8-27b",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -231,8 +233,8 @@
         "reasoning",
         "prompt_caching"
       ],
-      "input_token_price_per_m": 30000,
-      "output_token_price_per_m": 120000,
+      "input_token_price_per_m": 60000,
+      "output_token_price_per_m": 240000,
       "cached_input_token_price_per_m": 6000
     },
     {
@@ -260,8 +262,8 @@
         "reasoning",
         "prompt_caching"
       ],
-      "input_token_price_per_m": 30000,
-      "output_token_price_per_m": 120000,
+      "input_token_price_per_m": 60000,
+      "output_token_price_per_m": 240000,
       "cached_input_token_price_per_m": 6000
     },
     {
@@ -282,7 +284,7 @@
       "status": 1,
       "id": "moonshotai/kimi-k3.1-pro",
       "upstream_id": "kimi-k3.1-pro",
-      "context_length": 1113088,
+      "context_length": 1048576,
       "routable": true,
       "supported_features": [
         "chat",
@@ -290,11 +292,69 @@
         "reasoning",
         "prompt_caching"
       ],
-      "input_token_price_per_m": 1400000,
-      "output_token_price_per_m": 7000000,
-      "cached_input_token_price_per_m": 140000
+      "input_token_price_per_m": 240000,
+      "output_token_price_per_m": 6000000,
+      "cached_input_token_price_per_m": 120000
+    },
+    {
+      "display_name": "deepseek-v4.1-flash-1214",
+      "title": "deepseek-v4.1-flash-1214",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash-1214",
+      "upstream_id": "deepseek-v4.1-flash-1214",
+      "context_length": 1048576,
+      "routable": true,
+      "supported_features": [
+        "chat",
+        "completion",
+        "reasoning",
+        "prompt_caching"
+      ],
+      "input_token_price_per_m": 60000,
+      "output_token_price_per_m": 240000,
+      "cached_input_token_price_per_m": 6000
+    },
+    {
+      "display_name": "qwen4-35b-a3b",
+      "title": "qwen4-35b-a3b",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen4-35b-a3b",
+      "upstream_id": "qwen4-35b-a3b",
+      "context_length": 1048576,
+      "routable": true,
+      "supported_features": [
+        "chat",
+        "completion",
+        "reasoning",
+        "prompt_caching"
+      ],
+      "input_token_price_per_m": 42000,
+      "output_token_price_per_m": 252000,
+      "cached_input_token_price_per_m": 2000
     }
   ],
-  "generated_at": "2026-11-22T02:28:32Z",
-  "model_count": 10
+  "generated_at": "2026-12-18T02:35:39Z",
+  "model_count": 12
 }

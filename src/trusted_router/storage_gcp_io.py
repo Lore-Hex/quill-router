@@ -353,6 +353,7 @@ def run_in_transaction_with_retry(
     total_budget_seconds: float = TXN_BUDGET_SECONDS,
     transaction_tag: str | None = None,
     also_retry: tuple[type[BaseException], ...] = (),
+    read_lock_mode: Any = None,
 ) -> T:
     """Run a Spanner transaction, retrying on ABORTED within a wall-clock budget.
 
@@ -392,9 +393,14 @@ def run_in_transaction_with_retry(
     placing workspace, key, request, or authorization identifiers in telemetry.
     Without one, the transaction function's own name is used (``auto:``), so
     every read-write transaction is attributable in SPANNER_SYS statistics.
+
+    ``read_lock_mode`` is passed through only when given. OPTIMISTIC reads take
+    no locks; Spanner checks at commit that they are unchanged and aborts (and
+    this wrapper retries) otherwise.
     """
     from google.api_core.exceptions import Aborted
 
+    lock_options = {} if read_lock_mode is None else {"read_lock_mode": read_lock_mode}
     if transaction_tag is None:
         transaction_tag = default_transaction_tag(func)
     retryable_errors = (Aborted,) + also_retry
@@ -417,6 +423,7 @@ def run_in_transaction_with_retry(
         try:
             result = database.run_in_transaction(
                 rolled_back_func, timeout_secs=inner_timeout, transaction_tag=transaction_tag,
+                **lock_options,
             )
         except retryable_errors as exc:
             last_retryable = exc

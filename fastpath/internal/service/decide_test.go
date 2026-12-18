@@ -445,8 +445,10 @@ func TestTheEdgeDecidesEndToEnd(t *testing.T) {
 	env, err := frontdoor.Open(key, payload.Envelope)
 	if err != nil || env.Auth == "" || payload.Key != "client-key-1" ||
 		rows.Reservation.ReservationID != reservation || rows.Authorization.WorkspaceID != w.workspace ||
-		rows.Reservation.IdempotencyFingerprint.StringVal != rows.Authorization.IdempotencyFingerprint.StringVal {
-		t.Fatalf("the rows do not hold the owner's hold: %+v %v", payload, err)
+		rows.Reservation.IdempotencyFingerprint.StringVal != rows.Authorization.IdempotencyFingerprint.StringVal ||
+		!rows.Authorization.LeaseID.Valid || rows.Authorization.LeaseID.StringVal != env.Lease {
+		t.Fatalf("the rows do not hold the owner's hold: %+v lease_id=%+v env.Lease=%q %v",
+			payload, rows.Authorization.LeaseID, env.Lease, err)
 	}
 	if n := scopeReservations(t, w, "client-key-1"); n != 1 {
 		t.Fatalf("%d reservations of the scope", n)
@@ -613,5 +615,134 @@ func TestAProcessDrainsItsInsertsBeforeItReturns(t *testing.T) {
 	client.Close()
 	if n := scopeReservations(t, w, "client-key-hang"); n != 0 {
 		t.Fatalf("%d reservations of a commit that never reached Spanner", n)
+	}
+}
+
+// TestEdgeDecideWritesLeaseIDAndRefusesOnEmulator exercises the full edge
+// decide path against the Spanner emulator with an injected clock:
+//   - open lease writes lease_id matching the envelope's lease;
+//   - admit_floor equal to created_at admits and writes lease_id;
+//   - admit_floor after created_at, a retired lease, and a missing lease each
+//     write nothing, refund the hold, pass the request to Python, and count
+//     under insert.admit_floor, insert.lease_retired, and insert.lease_missing.
+func TestEdgeDecideWritesLeaseIDAndRefusesOnEmulator(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	ctx := context.Background()
+	w := seedDecideWorld(t)
+	py := newSigningPython(t, w)
+	cfg, made, edgeAddr := decideConfig(t, py, w)
+	var edgeNow atomic.Int64
+	edgeNow.Store(time.Now().UTC().Add(edgeLead).Truncate(time.Microsecond).UnixNano())
+	cfg.edgeClock = func() time.Time { return time.Unix(0, edgeNow.Load()).UTC() }
+
+	stop := start(t, cfg, Clients{Spanner: shared, PubSub: pubSub(t)})
+	var e *edge.Edge
+	select {
+	case e = <-made:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the edge was not made")
+	}
+	warmUp(t, w, e, edgeAddr)
+
+	s, err := store.New(shared, cfg.Store)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Open lease: edge answers 200 and stores lease_id matching the envelope.
+	openAns := send(t, w.request(t, edgeAddr, "lease-open"))
+	if !openAns.byEdge || openAns.status != http.StatusOK {
+		t.Fatalf("open lease: %d %s counts=%+v", openAns.status, openAns.body, e.DecideCounts())
+	}
+	openAuthID, _ := edgeIDs(t, openAns)
+	openRows, found, err := s.ReadAuthorizationForCompare(ctx, openAuthID)
+	if err != nil || !found {
+		t.Fatalf("read open auth: found=%v err=%v", found, err)
+	}
+	var openPayload struct {
+		Envelope string `json:"fastpath_envelope"`
+	}
+	if err := json.Unmarshal([]byte(openRows.Authorization.Payload.StringVal), &openPayload); err != nil {
+		t.Fatal(err)
+	}
+	env, err := frontdoor.Open(key, openPayload.Envelope)
+	if err != nil || env.Lease == "" {
+		t.Fatalf("open envelope: %+v %v", env, err)
+	}
+	leaseID := env.Lease
+	if !openRows.Authorization.LeaseID.Valid || openRows.Authorization.LeaseID.StringVal != leaseID {
+		t.Fatalf("open row lease_id=%+v, want %q", openRows.Authorization.LeaseID, leaseID)
+	}
+
+	// Floor equal to created_at: admits and writes lease_id.
+	tEqual := time.Now().UTC().Add(edgeLead).Truncate(time.Microsecond)
+	edgeNow.Store(tEqual.UnixNano())
+	if _, err := shared.Apply(ctx, []*spanner.Mutation{spanner.Update("tr_lease",
+		[]string{"workspace_id", "lease_id", "admit_floor"},
+		[]any{w.workspace, leaseID, tEqual})}); err != nil {
+		t.Fatal(err)
+	}
+	eqAns := send(t, w.request(t, edgeAddr, "lease-floor-equal"))
+	if !eqAns.byEdge || eqAns.status != http.StatusOK {
+		t.Fatalf("floor == created_at: %d %s counts=%+v", eqAns.status, eqAns.body, e.DecideCounts())
+	}
+	eqAuthID, _ := edgeIDs(t, eqAns)
+	eqRows, found, err := s.ReadAuthorizationForCompare(ctx, eqAuthID)
+	if err != nil || !found || !eqRows.Authorization.LeaseID.Valid || eqRows.Authorization.LeaseID.StringVal != leaseID ||
+		!eqRows.Authorization.CreatedAt.Equal(tEqual) {
+		t.Fatalf("floor == created_at row: found=%v err=%v lease_id=%+v created_at=%v",
+			found, err, eqRows.Authorization.LeaseID, eqRows.Authorization.CreatedAt)
+	}
+
+	// Floor after created_at: nothing written, refunded, passed to Python.
+	tBefore := tEqual.Add(time.Second)
+	edgeNow.Store(tBefore.UnixNano())
+	if _, err := shared.Apply(ctx, []*spanner.Mutation{spanner.Update("tr_lease",
+		[]string{"workspace_id", "lease_id", "admit_floor"},
+		[]any{w.workspace, leaseID, tBefore.Add(time.Microsecond)})}); err != nil {
+		t.Fatal(err)
+	}
+	pyBefore := py.authorizes.Load()
+	floorAns := send(t, w.request(t, edgeAddr, "lease-floor-after"))
+	if floorAns.byEdge || py.authorizes.Load() != pyBefore+1 || scopeReservations(t, w, "lease-floor-after") != 0 {
+		t.Fatalf("floor > created_at: byEdge=%v py=%d scopeRows=%d",
+			floorAns.byEdge, py.authorizes.Load()-pyBefore, scopeReservations(t, w, "lease-floor-after"))
+	}
+
+	// Retired lease: clear admit_floor, set retire_at; nothing written, refunded, passed.
+	if _, err := shared.Apply(ctx, []*spanner.Mutation{spanner.Update("tr_lease",
+		[]string{"workspace_id", "lease_id", "admit_floor", "retire_at"},
+		[]any{w.workspace, leaseID, spanner.NullTime{}, tBefore})}); err != nil {
+		t.Fatal(err)
+	}
+	pyBefore = py.authorizes.Load()
+	retiredAns := send(t, w.request(t, edgeAddr, "lease-retired"))
+	if retiredAns.byEdge || py.authorizes.Load() != pyBefore+1 || scopeReservations(t, w, "lease-retired") != 0 {
+		t.Fatalf("retired lease: byEdge=%v py=%d scopeRows=%d",
+			retiredAns.byEdge, py.authorizes.Load()-pyBefore, scopeReservations(t, w, "lease-retired"))
+	}
+
+	// Missing lease: delete tr_lease row; nothing written, refunded, passed.
+	if _, err := shared.Apply(ctx, []*spanner.Mutation{
+		spanner.Delete("tr_lease", spanner.Key{w.workspace, leaseID}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pyBefore = py.authorizes.Load()
+	missingAns := send(t, w.request(t, edgeAddr, "lease-missing"))
+	if missingAns.byEdge || py.authorizes.Load() != pyBefore+1 || scopeReservations(t, w, "lease-missing") != 0 {
+		t.Fatalf("missing lease: byEdge=%v py=%d scopeRows=%d",
+			missingAns.byEdge, py.authorizes.Load()-pyBefore, scopeReservations(t, w, "lease-missing"))
+	}
+
+	// Stop waits for all background refund goroutines via WaitDecide without sleeping.
+	stop()
+	c := e.DecideCounts()
+	if c.Passed[edge.PassInsertAdmitFloor] != 1 || c.Passed[edge.PassInsertLeaseRetired] != 1 ||
+		c.Passed[edge.PassInsertLeaseMissing] != 1 || c.Refunded != 3 || c.RefundFailed != 0 ||
+		c.Unavailable != 0 || c.Answered != 3 {
+		t.Fatalf("final counts=%+v, want 3 answered, 3 refunded, and 1 pass per lease refusal reason", c)
 	}
 }

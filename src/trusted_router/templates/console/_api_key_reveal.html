@@ -1,13 +1,17 @@
+{% set agent_intro = "Paste this message into your coding agent, such as Claude Code or Codex." %}
+{% set agent_rotation_note %}Then <a href="/console/api-keys#existing-keys">disable the key</a> once you&rsquo;re done testing and make a new secret key.{% endset %}
+
 {% macro agent_chat_prompt(raw_key) -%}
 <span class="agent-prompt-line">Use TrustedRouter.com with the key below to ask DeepSeek Flash: "What is the capital of France?"</span>
 <span class="agent-prompt-line">TrustedRouter API key: {{ raw_key }}</span>
+<span class="agent-prompt-line">Then open trustedrouter.com/choose to learn about {% if on_demand_model_count is defined and on_demand_model_count() >= 1000 %}1,000+ {% endif %}other models and next steps.</span>
 {%- endmacro %}
 
 {% macro api_key_reveal(raw_key, id_prefix, workspace_name=None, show_agent=True) %}
 <div class="signup-reveal console-key-reveal" data-copy-secret-scope>
   {% if show_agent %}
   <section class="agent-quickstart" aria-labelledby="{{ id_prefix }}-agent-heading">
-    <h3 id="{{ id_prefix }}-agent-heading">Paste this short message into a Claude Code, Codex, or your favorite agent chat.</h3>
+    <h3 id="{{ id_prefix }}-agent-heading">{{ agent_intro }}</h3>
     <div class="agent-message-row">
       <div class="agent-message" id="{{ id_prefix }}-agent-message" data-copy-lines>
         {{ agent_chat_prompt(raw_key) }}
@@ -22,6 +26,7 @@
       >Copy</button>
     </div>
     <p class="copy-status" id="{{ id_prefix }}-agent-copy-status" role="status" aria-live="polite"></p>
+    <p class="panel-kicker">{{ agent_rotation_note }}</p>
   </section>
   {% endif %}
 

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from trusted_router.model_changes import (
+    GRADE_POOL_IDS,
     HISTORY_PATH,
     STATE_PATH,
     apply_changes,
@@ -68,6 +69,10 @@ def record(event: dict[str, Any], at: str, occurrence: int = 0) -> dict[str, Any
     return row
 
 
+def _without_grade_pools(models: dict[str, Any]) -> dict[str, Any]:
+    return {model: route for model, route in models.items() if model not in GRADE_POOL_IDS}
+
+
 def update(
     state_path: Path, history_path: Path, at: str, *, check: bool = False,
 ) -> bool:
@@ -78,8 +83,12 @@ def update(
     models, planned = projection(evaluation_at)
     history_bytes = history_path.read_bytes() if history_path.exists() else b""
     if check:
+        # A grade routing pool's current state is recorded by the next hourly
+        # refresh, not by the index refresh that changed it (GRADE_POOL_IDS).
+        # Scheduled events stay exact for every model: one dropped from the
+        # forecast must be cancelled before its time, or it would be applied.
         return (
-            models == previous["models"]
+            _without_grade_pools(models) == _without_grade_pools(previous["models"])
             and sorted(map(signature, planned)) == sorted(map(signature, previous["scheduled"]))
             and hashlib.sha256(history_bytes).hexdigest() == previous["history_sha256"]
         )

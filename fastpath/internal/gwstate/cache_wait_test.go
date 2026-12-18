@@ -9,11 +9,13 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
@@ -25,13 +27,16 @@ func lookupWithin(cache *Cache, hash string, now time.Time, wait time.Duration) 
 	return out
 }
 
+// answer is what a lookup returns once its reads are let go, with no time
+// passing.
 func answer(t *testing.T, got <-chan Read) Read {
 	t.Helper()
+	synctest.Wait()
 	select {
 	case r := <-got:
 		return r
-	case <-time.After(5 * time.Second):
-		t.Fatal("LookupWithin did not return")
+	default:
+		t.Fatal("LookupWithin did not return once its reads had")
 	}
 	return Read{}
 }
@@ -41,75 +46,83 @@ func answer(t *testing.T, got <-chan Read) Read {
 // what it returns is usable, one read of each made, and the miss is named
 // for the key's first sighting.
 func TestLookupWithinDecidesAMissOnTheReadItWaitsFor(t *testing.T) {
-	r, c := newFakeReader(), start()
-	r.keys["lh"] = keyContext("lh", "ws", "")
-	r.credits["ws"] = funded
-	gate, started := make(chan struct{}), make(chan string, 4)
-	r.gate, r.started = gate, started
-	cache := newTestCache(t, r, c)
-	got := lookupWithin(cache, "lh", c.Now(), 5*time.Second)
-	receive(t, started)
-	close(gate)
-	read := answer(t, got)
-	if !read.Usable() || read.KeyMiss != MissNew || read.Wait != WaitFilled || read.Waited <= 0 ||
-		read.Facts.Key.WorkspaceID != "ws" || read.CreditState != funded {
-		t.Fatalf("the read-through: %+v", read)
-	}
-	if r.reads("lh") != 1 || r.creditReads("ws") != 1 {
-		t.Fatalf("reads: %d of the key, %d of its credit rows", r.reads("lh"), r.creditReads("ws"))
-	}
-	if got := cache.Counters(); got.KeyCold != 1 || got.CreditCold != 0 || got.KeyHits != 0 {
-		t.Fatalf("the counters count the first look alone: %+v", got)
-	}
-	// No wait is Lookup.
-	if got := cache.LookupWithin("other", c.Now(), 0); got.Key != Cold || got.Wait != "" || got.Waited != 0 {
-		t.Fatalf("no wait: %+v", got)
-	}
-	cache.settle()
-	// A fresh entry waits for nothing, and is Lookup's answer.
-	if got := cache.LookupWithin("lh", c.Now(), time.Hour); !got.Usable() || got.Wait != "" || got.KeyMiss != "" ||
-		got.Waited != 0 {
-		t.Fatalf("a fresh hit: %+v", got)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		r, c := newFakeReader(), start()
+		r.keys["lh"] = keyContext("lh", "ws", "")
+		r.credits["ws"] = funded
+		gate, started := make(chan struct{}), make(chan string, 4)
+		r.gate, r.started = gate, started
+		cache := newTestCache(t, r, c)
+		got := lookupWithin(cache, "lh", c.Now(), 5*time.Second)
+		receiveAtOnce(t, started)
+		synctest.Wait()
+		const held = 250 * time.Microsecond
+		time.Sleep(held)
+		close(gate)
+		read := answer(t, got)
+		if !read.Usable() || read.KeyMiss != MissNew || read.Wait != WaitFilled || read.Waited != held ||
+			read.Facts.Key.WorkspaceID != "ws" || read.CreditState != funded {
+			t.Fatalf("the read-through: %+v", read)
+		}
+		if r.reads("lh") != 1 || r.creditReads("ws") != 1 {
+			t.Fatalf("reads: %d of the key, %d of its credit rows", r.reads("lh"), r.creditReads("ws"))
+		}
+		if got := cache.Counters(); got.KeyCold != 1 || got.CreditCold != 0 || got.KeyHits != 0 {
+			t.Fatalf("the counters count the first look alone: %+v", got)
+		}
+		// No wait is Lookup.
+		if got := cache.LookupWithin("other", c.Now(), 0); got.Key != Cold || got.Wait != "" || got.Waited != 0 {
+			t.Fatalf("no wait: %+v", got)
+		}
+		cache.settle()
+		// A fresh entry waits for nothing, and is Lookup's answer.
+		if got := cache.LookupWithin("lh", c.Now(), time.Hour); !got.Usable() || got.Wait != "" || got.KeyMiss != "" ||
+			got.Waited != 0 {
+			t.Fatalf("a fresh hit: %+v", got)
+		}
+	})
 }
 
 // TestLookupWithinPassesWhenItsWaitEnds: a read slower than the wait leaves
 // the request cold (it passes, cache.key), the wait no longer than asked;
 // the read goes on and fills the entry for the next request.
 func TestLookupWithinPassesWhenItsWaitEnds(t *testing.T) {
-	r, c := newFakeReader(), start()
-	r.keys["lh"] = keyContext("lh", "ws", "")
-	r.credits["ws"] = funded
-	gate := make(chan struct{})
-	r.gate = gate
-	cache := newTestCache(t, r, c)
-	const wait = 30 * time.Millisecond
-	began := time.Now()
-	read := cache.LookupWithin("lh", c.Now(), wait)
-	took := time.Since(began)
-	if read.Key != Cold || read.Usable() || read.Wait != WaitTimedOut || read.KeyMiss != MissNew ||
-		read.Waited < wait || took > wait+2*time.Second {
-		t.Fatalf("a wait that ended first, after %v: %+v", took, read)
-	}
-	// A stale entry whose two reads, the key's and the credit entry's, are
-	// slow: the stale facts are returned, never usable, once the wait ends,
-	// not once the second read gives up at ReadTimeout (2 s).
-	close(gate)
-	cache.settle()
-	gate2 := make(chan struct{})
-	r.set(func(r *fakeReader) { r.gate = gate2 })
-	began = time.Now()
-	read = cache.LookupWithin("lh", c.advance(2*time.Minute), wait)
-	took = time.Since(began)
-	if read.Key != Stale || read.Credit != Stale || read.Usable() || read.Wait != WaitTimedOut ||
-		read.KeyMiss != MissIdle || took >= time.Second {
-		t.Fatalf("a stale entry's two slow reads, after %v: %+v", took, read)
-	}
-	close(gate2)
-	cache.settle()
-	if got := cache.Lookup("lh", c.Now()); !got.Usable() {
-		t.Fatalf("filled behind the wait: %+v", got)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		r, c := newFakeReader(), start()
+		r.keys["lh"] = keyContext("lh", "ws", "")
+		r.credits["ws"] = funded
+		gate := make(chan struct{})
+		r.gate = gate
+		// The reads' own limit is production's, which no wait may outlast.
+		cache := newTestCache(t, r, c, func(cfg *CacheConfig) { cfg.ReadTimeout = 0 })
+		const wait = 30 * time.Millisecond
+		began := time.Now()
+		read := cache.LookupWithin("lh", c.Now(), wait)
+		took := time.Since(began)
+		if read.Key != Cold || read.Usable() || read.Wait != WaitTimedOut || read.KeyMiss != MissNew ||
+			read.Waited != wait || took != wait {
+			t.Fatalf("a wait that ended first, after %v: %+v", took, read)
+		}
+		// A stale entry whose two reads, the key's and the credit entry's, are
+		// slow: the stale facts are returned, never usable, once the wait ends,
+		// not once the second read gives up at ReadTimeout.
+		close(gate)
+		cache.settle()
+		gate2 := make(chan struct{})
+		r.set(func(r *fakeReader) { r.gate = gate2 })
+		began = time.Now()
+		read = cache.LookupWithin("lh", c.advance(2*time.Minute), wait)
+		took = time.Since(began)
+		if read.Key != Stale || read.Credit != Stale || read.Usable() || read.Wait != WaitTimedOut ||
+			read.KeyMiss != MissIdle || read.Waited != wait || took != wait {
+			t.Fatalf("a stale entry's two slow reads, after %v: %+v", took, read)
+		}
+		close(gate2)
+		cache.settle()
+		if got := cache.Lookup("lh", c.Now()); !got.Usable() {
+			t.Fatalf("filled behind the wait: %+v", got)
+		}
+	})
 }
 
 // scriptedClock is LookupWithin's monotonic clock in a test: it reads base
@@ -224,34 +237,36 @@ func TestAReadLandingBeforeTheFirstLookIsHeldToTheDeadline(t *testing.T) {
 // the clock's instant the entry would be fresh: for a key held and for one
 // never seen.
 func TestLookupWithinJudgesFreshnessAtTheRequestsInstant(t *testing.T) {
-	setup := func() (*fakeReader, *clock, *Cache) {
-		r, c := newFakeReader(), start()
-		r.keys["held"], r.keys["new"] = keyContext("held", "ws", ""), keyContext("new", "ws2", "")
-		r.credits["ws"], r.credits["ws2"] = funded, funded
-		cache := newTestCache(t, r, c)
-		cache.Lookup("held", c.Now())
-		cache.settle()
-		return r, c, cache
-	}
-	_, c, plain := setup()
-	_, _, within := setup()
-	ahead := c.Now().Add(DefaultMaxAge + time.Second)
-	for _, hash := range []string{"held", "new"} {
-		// Lookup, its read landed: what a request at ahead is given.
-		plain.Lookup(hash, ahead)
-		plain.settle()
-		want := plain.Lookup(hash, ahead)
-		got := within.LookupWithin(hash, ahead, 5*time.Second)
-		if want.Key != Stale || want.Usable() || got.Key != want.Key || got.Credit != want.Credit || got.Usable() ||
-			got.Wait != WaitUnfilled {
-			t.Fatalf("%s at an instant past the reads' maximum age: LookupWithin %+v, Lookup %+v", hash, got, want)
+	bubble.Test(t, func(t *testing.T) {
+		setup := func() (*fakeReader, *clock, *Cache) {
+			r, c := newFakeReader(), start()
+			r.keys["held"], r.keys["new"] = keyContext("held", "ws", ""), keyContext("new", "ws2", "")
+			r.credits["ws"], r.credits["ws2"] = funded, funded
+			cache := newTestCache(t, r, c)
+			cache.Lookup("held", c.Now())
+			cache.settle()
+			return r, c, cache
 		}
-		within.settle()
-		// At the cache's own instant both are fresh.
-		if at := within.LookupWithin(hash, c.Now(), 5*time.Second); !at.Usable() {
-			t.Fatalf("%s at the clock's instant: %+v", hash, at)
+		_, c, plain := setup()
+		_, _, within := setup()
+		ahead := c.Now().Add(DefaultMaxAge + time.Second)
+		for _, hash := range []string{"held", "new"} {
+			// Lookup, its read landed: what a request at ahead is given.
+			plain.Lookup(hash, ahead)
+			plain.settle()
+			want := plain.Lookup(hash, ahead)
+			got := within.LookupWithin(hash, ahead, 5*time.Second)
+			if want.Key != Stale || want.Usable() || got.Key != want.Key || got.Credit != want.Credit || got.Usable() ||
+				got.Wait != WaitUnfilled {
+				t.Fatalf("%s at an instant past the reads' maximum age: LookupWithin %+v, Lookup %+v", hash, got, want)
+			}
+			within.settle()
+			// At the cache's own instant both are fresh.
+			if at := within.LookupWithin(hash, c.Now(), 5*time.Second); !at.Usable() {
+				t.Fatalf("%s at the clock's instant: %+v", hash, at)
+			}
 		}
-	}
+	})
 }
 
 // TestACreditReadTimeoutIsCounted: a credit read failing at its deadline is
@@ -268,55 +283,87 @@ func TestACreditReadTimeoutIsCounted(t *testing.T) {
 	}
 }
 
+// TestAReadEndsAtItsTimeout: a key's read and a credit entry's, made
+// together, that the store never answers each end at ReadTimeout, the default
+// when none is given.
+func TestAReadEndsAtItsTimeout(t *testing.T) {
+	t.Run("given", func(t *testing.T) { readEndsAt(t, 20*time.Millisecond, 20*time.Millisecond) })
+	t.Run("default", func(t *testing.T) { readEndsAt(t, 0, DefaultReadTimeout) })
+}
+
+func readEndsAt(t *testing.T, given, timeout time.Duration) {
+	bubble.Test(t, func(t *testing.T) {
+		r, c := newFakeReader(), start()
+		r.keys["lh"], r.credits["ws"] = keyContext("lh", "ws", ""), funded
+		cache := newTestCache(t, r, c, func(cfg *CacheConfig) { cfg.ReadTimeout = given })
+		cache.Lookup("lh", c.Now())
+		cache.settle()
+		r.set(func(r *fakeReader) { r.gate = make(chan struct{}) })
+		cache.Lookup("lh", c.advance(2*time.Minute))
+		time.Sleep(timeout - 1)
+		synctest.Wait()
+		before := cache.Counters().ReadTimeouts
+		time.Sleep(1)
+		synctest.Wait()
+		if after := cache.Counters().ReadTimeouts; before != 0 || after != 2 {
+			t.Fatalf("%d reads had ended before their timeout, and %d at it, want none and two", before, after)
+		}
+	})
+}
+
 // TestLookupWithinReadsARevokedKeyAsRevoked: a key disabled, or its
 // workspace paused, in the store while its entry aged is read as it is now:
 // the wait returns the change, never the facts held before it.
 func TestLookupWithinReadsARevokedKeyAsRevoked(t *testing.T) {
-	r, c := newFakeReader(), start()
-	r.keys["lh"] = keyContext("lh", "ws", "")
-	r.keys["lh2"] = keyContext("lh2", "ws2", "")
-	r.credits["ws"], r.credits["ws2"] = funded, funded
-	cache := newTestCache(t, r, c)
-	for _, hash := range []string{"lh", "lh2"} {
-		if got := cache.LookupWithin(hash, c.Now(), 5*time.Second); !got.Usable() {
-			t.Fatalf("%s: %+v", hash, got)
+	bubble.Test(t, func(t *testing.T) {
+		r, c := newFakeReader(), start()
+		r.keys["lh"] = keyContext("lh", "ws", "")
+		r.keys["lh2"] = keyContext("lh2", "ws2", "")
+		r.credits["ws"], r.credits["ws2"] = funded, funded
+		cache := newTestCache(t, r, c)
+		for _, hash := range []string{"lh", "lh2"} {
+			if got := cache.LookupWithin(hash, c.Now(), 5*time.Second); !got.Usable() {
+				t.Fatalf("%s: %+v", hash, got)
+			}
 		}
-	}
-	r.set(func(r *fakeReader) {
-		r.keys["lh"] = keyContext("lh", "ws", `,"disabled":true`)
-		r.credits["ws2"] = store.CreditState{Shards: 1, Paused: true, Tier: 3, Refused: store.RefusedPaused}
+		r.set(func(r *fakeReader) {
+			r.keys["lh"] = keyContext("lh", "ws", `,"disabled":true`)
+			r.credits["ws2"] = store.CreditState{Shards: 1, Paused: true, Tier: 3, Refused: store.RefusedPaused}
+		})
+		c.advance(2 * time.Minute)
+		got := cache.LookupWithin("lh", c.Now(), 5*time.Second)
+		if got.Key != Fresh || got.Facts.Key.Eligible || got.Facts.Key.Reason != ReasonKeyDisabled || got.Usable() ||
+			got.Credit != Unneeded || got.Wait != WaitFilled || got.KeyMiss != MissIdle {
+			t.Fatalf("a disabled key: %+v", got)
+		}
+		got = cache.LookupWithin("lh2", c.Now(), 5*time.Second)
+		if got.Key != Fresh || got.Credit != Fresh || !got.CreditState.Paused || got.Wait != WaitFilled {
+			t.Fatalf("a paused workspace: %+v", got)
+		}
 	})
-	c.advance(2 * time.Minute)
-	got := cache.LookupWithin("lh", c.Now(), 5*time.Second)
-	if got.Key != Fresh || got.Facts.Key.Eligible || got.Facts.Key.Reason != ReasonKeyDisabled || got.Usable() ||
-		got.Credit != Unneeded || got.Wait != WaitFilled || got.KeyMiss != MissIdle {
-		t.Fatalf("a disabled key: %+v", got)
-	}
-	got = cache.LookupWithin("lh2", c.Now(), 5*time.Second)
-	if got.Key != Fresh || got.Credit != Fresh || !got.CreditState.Paused || got.Wait != WaitFilled {
-		t.Fatalf("a paused workspace: %+v", got)
-	}
 }
 
 // TestLookupWithinReadsALookupHashWithNoKey: no key is a fresh negative
 // entry once read (Python's 401, key.missing), and read again, with the
 // miss named, once it lapses.
 func TestLookupWithinReadsALookupHashWithNoKey(t *testing.T) {
-	r, c := newFakeReader(), start()
-	cache := newTestCache(t, r, c)
-	got := cache.LookupWithin("nobody", c.Now(), 5*time.Second)
-	if got.Key != Fresh || got.Found || got.Credit != Unneeded || got.Usable() || got.Wait != WaitFilled ||
-		got.KeyMiss != MissNew {
-		t.Fatalf("no key: %+v", got)
-	}
-	if got := cache.LookupWithin("nobody", c.Now().Add(DefaultNegativeFor), 5*time.Second); got.Key != Fresh ||
-		got.Found || got.Wait != "" || r.reads("nobody") != 1 {
-		t.Fatalf("no key, within its time: %+v", got)
-	}
-	got = cache.LookupWithin("nobody", c.advance(DefaultNegativeFor+time.Nanosecond), 5*time.Second)
-	if got.Key != Fresh || got.Found || got.KeyMiss != MissNegative || got.Wait != WaitFilled || r.reads("nobody") != 2 {
-		t.Fatalf("no key, past its time: %+v", got)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		r, c := newFakeReader(), start()
+		cache := newTestCache(t, r, c)
+		got := cache.LookupWithin("nobody", c.Now(), 5*time.Second)
+		if got.Key != Fresh || got.Found || got.Credit != Unneeded || got.Usable() || got.Wait != WaitFilled ||
+			got.KeyMiss != MissNew {
+			t.Fatalf("no key: %+v", got)
+		}
+		if got := cache.LookupWithin("nobody", c.Now().Add(DefaultNegativeFor), 5*time.Second); got.Key != Fresh ||
+			got.Found || got.Wait != "" || r.reads("nobody") != 1 {
+			t.Fatalf("no key, within its time: %+v", got)
+		}
+		got = cache.LookupWithin("nobody", c.advance(DefaultNegativeFor+time.Nanosecond), 5*time.Second)
+		if got.Key != Fresh || got.Found || got.KeyMiss != MissNegative || got.Wait != WaitFilled || r.reads("nobody") != 2 {
+			t.Fatalf("no key, past its time: %+v", got)
+		}
+	})
 }
 
 // TestLookupWithinAnEvictionWhileItWaitsLeavesItCold: Python's refusal of
@@ -327,20 +374,22 @@ func TestLookupWithinAnEvictionWhileItWaitsLeavesItCold(t *testing.T) {
 		"key":       func(c *Cache) { c.Evict("lh") },
 		"workspace": func(c *Cache) { c.EvictWorkspace("ws") },
 	} {
-		r, c := newFakeReader(), start()
-		r.keys["lh"] = keyContext("lh", "ws", "")
-		r.credits["ws"] = funded
-		gate, started := make(chan struct{}), make(chan string, 4)
-		r.gate, r.started = gate, started
-		cache := newTestCache(t, r, c)
-		got := lookupWithin(cache, "lh", c.Now(), 5*time.Second)
-		receive(t, started)
-		evict(cache)
-		close(gate)
-		if read := answer(t, got); read.Key != Cold || read.Usable() || read.Wait != WaitUnfilled {
-			t.Fatalf("%s evicted during the wait: %+v", name, read)
-		}
-		cache.settle()
+		bubble.Test(t, func(t *testing.T) {
+			r, c := newFakeReader(), start()
+			r.keys["lh"] = keyContext("lh", "ws", "")
+			r.credits["ws"] = funded
+			gate, started := make(chan struct{}), make(chan string, 4)
+			r.gate, r.started = gate, started
+			cache := newTestCache(t, r, c)
+			got := lookupWithin(cache, "lh", c.Now(), 5*time.Second)
+			receiveAtOnce(t, started)
+			takesNoTime(t, func() { evict(cache) })
+			close(gate)
+			if read := answer(t, got); read.Key != Cold || read.Usable() || read.Wait != WaitUnfilled {
+				t.Fatalf("%s evicted during the wait: %+v", name, read)
+			}
+			cache.settle()
+		})
 	}
 }
 
@@ -348,80 +397,143 @@ func TestLookupWithinAnEvictionWhileItWaitsLeavesItCold(t *testing.T) {
 // wait leaves the entry as it was: cold, or stale and its facts never
 // usable.
 func TestLookupWithinAFailedReadLeavesItUnfilled(t *testing.T) {
-	r, c := newFakeReader(), start()
-	r.keys["lh"] = keyContext("lh", "ws", "")
-	r.credits["ws"] = funded
-	cache := newTestCache(t, r, c)
-	cache.LookupWithin("lh", c.Now(), 5*time.Second)
-	r.set(func(r *fakeReader) { r.keyErr = errors.New("spanner unavailable") })
-	got := cache.LookupWithin("lh", c.advance(DefaultMaxAge+time.Second), 5*time.Second)
-	if got.Key != Stale || got.Usable() || got.Wait != WaitUnfilled || got.KeyMiss != MissUnrefreshed {
-		t.Fatalf("a failed read of a stale entry: %+v", got)
-	}
-	if got := cache.LookupWithin("other", c.Now(), 5*time.Second); got.Key != Cold || got.Wait != WaitUnfilled {
-		t.Fatalf("a failed read of a new key: %+v", got)
-	}
-	// The key read again, its credit read failing: the key is fresh, the
-	// credit entry still stale, and the wait unfilled.
-	r.set(func(r *fakeReader) { r.keyErr, r.creditErr = nil, errors.New("spanner unavailable") })
-	got = cache.LookupWithin("lh", c.advance(DefaultMaxAge+time.Second), 5*time.Second)
-	if got.Key != Fresh || got.Credit != Stale || got.Usable() || got.Wait != WaitUnfilled {
-		t.Fatalf("a failed credit read: %+v", got)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		r, c := newFakeReader(), start()
+		r.keys["lh"] = keyContext("lh", "ws", "")
+		r.credits["ws"] = funded
+		cache := newTestCache(t, r, c)
+		cache.LookupWithin("lh", c.Now(), 5*time.Second)
+		r.set(func(r *fakeReader) { r.keyErr = errors.New("spanner unavailable") })
+		got := cache.LookupWithin("lh", c.advance(DefaultMaxAge+time.Second), 5*time.Second)
+		if got.Key != Stale || got.Usable() || got.Wait != WaitUnfilled || got.KeyMiss != MissUnrefreshed {
+			t.Fatalf("a failed read of a stale entry: %+v", got)
+		}
+		if got := cache.LookupWithin("other", c.Now(), 5*time.Second); got.Key != Cold || got.Wait != WaitUnfilled {
+			t.Fatalf("a failed read of a new key: %+v", got)
+		}
+		// The key read again, its credit read failing: the key is fresh, the
+		// credit entry still stale, and the wait unfilled.
+		r.set(func(r *fakeReader) { r.keyErr, r.creditErr = nil, errors.New("spanner unavailable") })
+		got = cache.LookupWithin("lh", c.advance(DefaultMaxAge+time.Second), 5*time.Second)
+		if got.Key != Fresh || got.Credit != Stale || got.Usable() || got.Wait != WaitUnfilled {
+			t.Fatalf("a failed credit read: %+v", got)
+		}
+	})
 }
 
 // TestLookupWithinWithEveryReadBusyWaitsForNothing: a miss that finds no
 // read free passes at once, as Lookup's does.
 func TestLookupWithinWithEveryReadBusyWaitsForNothing(t *testing.T) {
-	r, c := newFakeReader(), start()
-	gate, started := make(chan struct{}), make(chan string, 4)
-	r.gate, r.started = gate, started
-	cache := newTestCache(t, r, c, func(cfg *CacheConfig) { cfg.Reads = 1 })
-	cache.Lookup("a", c.Now())
-	receive(t, started)
-	began := time.Now()
-	got := cache.LookupWithin("b", c.Now(), 5*time.Second)
-	if got.Key != Cold || got.Wait != "" || got.Waited != 0 || time.Since(began) > time.Second {
-		t.Fatalf("every read busy: %+v", got)
-	}
-	close(gate)
-	cache.settle()
-	if r.reads("b") != 0 || cache.Counters().Dropped != 1 {
-		t.Fatalf("b read %d times, %+v", r.reads("b"), cache.Counters())
-	}
+	bubble.Test(t, func(t *testing.T) {
+		r, c := newFakeReader(), start()
+		gate, started := make(chan struct{}), make(chan string, 4)
+		r.gate, r.started = gate, started
+		cache := newTestCache(t, r, c, func(cfg *CacheConfig) { cfg.Reads = 1 })
+		cache.Lookup("a", c.Now())
+		receiveAtOnce(t, started)
+		began := time.Now()
+		got := cache.LookupWithin("b", c.Now(), 5*time.Second)
+		if got.Key != Cold || got.Wait != "" || got.Waited != 0 || time.Since(began) != 0 {
+			t.Fatalf("every read busy: %+v after %v", got, time.Since(began))
+		}
+		close(gate)
+		cache.settle()
+		if r.reads("b") != 0 || cache.Counters().Dropped != 1 {
+			t.Fatalf("b read %d times, %+v", r.reads("b"), cache.Counters())
+		}
+	})
 }
 
 // TestLookupWithinWaitsForBothReads: a key and a credit entry both stale
 // are read at once, and the lookup waits for both before it is usable; one
 // lookup waiting holds up neither another key's lookup nor its own key's.
 func TestLookupWithinWaitsForBothReads(t *testing.T) {
-	r, c := newFakeReader(), start()
-	r.keys["lh"] = keyContext("lh", "ws", "")
-	r.keys["hot"] = keyContext("hot", "ws-hot", "")
-	r.credits["ws"], r.credits["ws-hot"] = funded, funded
-	cache := newTestCache(t, r, c)
-	cache.LookupWithin("lh", c.Now(), 5*time.Second)
-	c.advance(DefaultMaxAge + time.Second)
-	cache.LookupWithin("hot", c.Now(), 5*time.Second)
-	gate, started := make(chan struct{}), make(chan string, 4)
-	r.set(func(r *fakeReader) { r.gate, r.started = gate, started })
-	got := lookupWithin(cache, "lh", c.Now(), 5*time.Second)
-	receive(t, started)
-	receive(t, started)
-	// While it waits: another key's fresh lookup, and its own key's plain
-	// lookup, return at once.
-	if other := cache.Lookup("hot", c.Now()); !other.Usable() {
-		t.Fatalf("another key while one waits: %+v", other)
+	for _, order := range [][2]string{{"key lh", "credit ws"}, {"credit ws", "key lh"}} {
+		bubble.Test(t, func(t *testing.T) {
+			r, c := newFakeReader(), start()
+			r.keys["lh"] = keyContext("lh", "ws", "")
+			r.keys["hot"] = keyContext("hot", "ws-hot", "")
+			r.credits["ws"], r.credits["ws-hot"] = funded, funded
+			cache := newTestCache(t, r, c)
+			cache.LookupWithin("lh", c.Now(), 5*time.Second)
+			c.advance(DefaultMaxAge + time.Second)
+			cache.LookupWithin("hot", c.Now(), 5*time.Second)
+			gates := map[string]chan struct{}{order[0]: make(chan struct{}), order[1]: make(chan struct{})}
+			started := make(chan string, 4)
+			r.set(func(r *fakeReader) { r.gates, r.started = gates, started })
+			got := lookupWithin(cache, "lh", c.Now(), 5*time.Second)
+			receiveAtOnce(t, started)
+			receiveAtOnce(t, started)
+			// While it waits: another key's fresh lookup, and its own key's plain
+			// lookup, return at once.
+			takesNoTime(t, func() {
+				if other := cache.Lookup("hot", c.Now()); !other.Usable() {
+					t.Fatalf("another key while one waits: %+v", other)
+				}
+				if same := cache.Lookup("lh", c.Now()); same.Key != Stale || same.Credit != Stale {
+					t.Fatalf("its own key while it waits: %+v", same)
+				}
+			})
+			close(gates[order[0]])
+			synctest.Wait()
+			select {
+			case read := <-got:
+				t.Fatalf("with %q answered and %q not: %+v", order[0], order[1], read)
+			default:
+			}
+			close(gates[order[1]])
+			if read := answer(t, got); !read.Usable() || read.Wait != WaitFilled || read.KeyMiss != MissUnrefreshed {
+				t.Fatalf("both stale: %+v", read)
+			}
+			if r.reads("lh") != 2 || r.creditReads("ws") != 2 {
+				t.Fatalf("reads: %d %d", r.reads("lh"), r.creditReads("ws"))
+			}
+		})
 	}
-	if same := cache.Lookup("lh", c.Now()); same.Key != Stale || same.Credit != Stale {
-		t.Fatalf("its own key while it waits: %+v", same)
-	}
-	close(gate)
-	if read := answer(t, got); !read.Usable() || read.Wait != WaitFilled || read.KeyMiss != MissUnrefreshed {
-		t.Fatalf("both stale: %+v", read)
-	}
-	if r.reads("lh") != 2 || r.creditReads("ws") != 2 {
-		t.Fatalf("reads: %d %d", r.reads("lh"), r.creditReads("ws"))
+}
+
+// TestTheWaitIsOneForBothReads: a key's read answered 20 ms into a wait of
+// 30 ms leaves the credit read, at once beside it or begun after it, the 10 ms
+// left; and so the other way round.
+func TestTheWaitIsOneForBothReads(t *testing.T) {
+	const wait, first = 30 * time.Millisecond, 20 * time.Millisecond
+	for _, c := range []struct {
+		name          string
+		answers, hold string
+		stale         bool
+	}{
+		{"a stale key, then its credit", "key lh", "credit ws", true},
+		{"a stale credit, then its key", "credit ws", "key lh", true},
+		{"a key never seen, then its credit", "key lh", "credit ws", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				r, clock := newFakeReader(), start()
+				r.keys["lh"] = keyContext("lh", "ws", "")
+				r.credits["ws"] = funded
+				cache := newTestCache(t, r, clock, func(cfg *CacheConfig) { cfg.ReadTimeout = 0 })
+				state := Cold
+				if c.stale {
+					state = Stale
+					cache.LookupWithin("lh", clock.Now(), wait)
+					clock.advance(DefaultMaxAge + time.Second)
+				}
+				answers, hold := make(chan struct{}), make(chan struct{})
+				r.set(func(r *fakeReader) { r.gates = map[string]chan struct{}{c.answers: answers, c.hold: hold} })
+				time.AfterFunc(first, func() { close(answers) })
+				began := time.Now()
+				read := cache.LookupWithin("lh", clock.Now(), wait)
+				if took := time.Since(began); read.Key != state || read.Usable() || read.Wait != WaitTimedOut ||
+					read.Waited != wait || took != wait {
+					t.Fatalf("after %v: %+v", took, read)
+				}
+				close(hold)
+				cache.settle()
+				if got := cache.Lookup("lh", clock.Now()); !got.Usable() {
+					t.Fatalf("filled behind the wait: %+v", got)
+				}
+			})
+		})
 	}
 }
 
@@ -460,17 +572,19 @@ func TestTheMissIsNamed(t *testing.T) {
 		look(t, cache, "nobody", c.advance(DefaultNegativeFor+time.Second), MissNegative)
 	})
 	t.Run("cold after a failed read", func(t *testing.T) {
-		r, c := newFakeReader(), start()
-		r.keyErr = errors.New("spanner unavailable")
-		cache := newTestCache(t, r, c, func(cfg *CacheConfig) { cfg.ReadTimeout = 20 * time.Millisecond })
-		look(t, cache, "lh", c.Now(), MissNew)
-		look(t, cache, "lh", c.Now(), MissReadFailed)
-		r.set(func(r *fakeReader) { r.keyErr, r.gate = nil, make(chan struct{}) })
-		look(t, cache, "lh", c.Now(), MissReadFailed)
-		look(t, cache, "lh", c.Now(), MissReadTimeout)
-		if got := cache.Counters(); got.ReadFailures != 4 || got.ReadTimeouts != 2 {
-			t.Fatalf("the counters: %+v", got)
-		}
+		bubble.Test(t, func(t *testing.T) {
+			r, c := newFakeReader(), start()
+			r.keyErr = errors.New("spanner unavailable")
+			cache := newTestCache(t, r, c, func(cfg *CacheConfig) { cfg.ReadTimeout = 20 * time.Millisecond })
+			look(t, cache, "lh", c.Now(), MissNew)
+			look(t, cache, "lh", c.Now(), MissReadFailed)
+			r.set(func(r *fakeReader) { r.keyErr, r.gate = nil, make(chan struct{}) })
+			look(t, cache, "lh", c.Now(), MissReadFailed)
+			look(t, cache, "lh", c.Now(), MissReadTimeout)
+			if got := cache.Counters(); got.ReadFailures != 4 || got.ReadTimeouts != 2 {
+				t.Fatalf("the counters: %+v", got)
+			}
+		})
 	})
 	t.Run("stale", func(t *testing.T) {
 		r, c := newFakeReader(), start()
@@ -594,7 +708,7 @@ func TestTheReadThroughDecidesTheSparseKeys(t *testing.T) {
 	for at := time.Duration(0); at < 2*time.Hour; at += 3 * time.Second {
 		requests = append(requests, request{at, "dense"})
 	}
-	replay := func(wait time.Duration) (passed, sparse, dense int, reads int64) {
+	replay := func(t *testing.T, wait time.Duration) (passed, sparse, dense int, reads int64) {
 		r, c := newFakeReader(), start()
 		for i := range 20 {
 			hash := fmt.Sprint("sparse", i)
@@ -636,8 +750,12 @@ func TestTheReadThroughDecidesTheSparseKeys(t *testing.T) {
 		return passed, sparse, dense, cache.Counters().Reads
 	}
 	sparseRequests := len(requests) - int((2*time.Hour)/(3*time.Second))
-	passedLookup, sparseLookup, denseLookup, readsLookup := replay(0)
-	passedWithin, _, _, readsWithin := replay(100 * time.Millisecond)
+	passedLookup, sparseLookup, denseLookup, readsLookup := replay(t, 0)
+	var passedWithin int
+	var readsWithin int64
+	bubble.Test(t, func(t *testing.T) {
+		passedWithin, _, _, readsWithin = replay(t, 100*time.Millisecond)
+	})
 	t.Logf("%d requests (%d sparse): Lookup passed %d (sparse %d, dense %d), %d reads; "+
 		"LookupWithin passed %d, %d reads", len(requests), sparseRequests, passedLookup, sparseLookup, denseLookup,
 		readsLookup, passedWithin, readsWithin)

@@ -2986,12 +2986,18 @@ def test_t13_rollout_failed_deploy_log_is_redacted(
         assert cert_line not in combined
     assert "ws-alpha" not in combined and "ws-beta" not in combined
 
-    # The same failure with Pool off prints the failed region's log as it
-    # always has: the fake does repeat the argument, and nothing is replaced.
+    # The same failure with Pool off prints the failed region's log untouched:
+    # the fake repeats the argument, and neither Pool's values nor the deploy
+    # addresses (bound via --update-secrets) are in it.
     off_run = harness.run(ROLLOUT_SCRIPT)
     assert off_run.returncode != 0
     assert "argument --set-env-vars: refused: ^|^" in off_run.stderr, off_run.stderr
-    assert "[redacted]" not in off_run.stderr
+    for name in (
+        "TR_OPERATOR_IDENTITIES",
+        "TR_RETIREMENT_NOTICES_PREVIEW_EMAIL",
+        "TR_PARTNER_INQUIRY_EMAIL",
+    ):
+        assert f"{name}=" not in off_run.stderr, off_run.stderr
 
 
 # -- T18: pool_preflight.sh and admit-cloud wiring ---------------------------------
@@ -3142,7 +3148,9 @@ def test_t18_workflow_wires_pool_preflight_in_admit_cloud_before_mutex() -> None
     mutex_pos = admit_block.index("- name: Acquire production deployment mutex")
     assert setup_gcloud_pos < preflight_pos < mutex_pos
 
-    preflight_block = admit_block[preflight_pos + len(step_header) : mutex_pos]
+    # The Pool step's own lines, up to the next step (the address preflight).
+    next_step_pos = admit_block.index("- name:", preflight_pos + len(step_header))
+    preflight_block = admit_block[preflight_pos + len(step_header) : next_step_pos]
     non_comment = [
         line.strip()
         for line in preflight_block.splitlines()
@@ -3303,6 +3311,7 @@ def test_t19_runbook_pool_section_matches_code_and_deploy_scripts() -> None:
         "auction_tick.announced",
         "auction_overload.announce_stopped",
         "auction_overload.announce_claim_lost",
+        "auction.announce_sweep_retry",
     }
     assert "provisional" not in section
     assert "not on this branch" not in section
@@ -3879,75 +3888,46 @@ def test_b4b_off_scripts_leave_gcloud_http_logging_untouched(
         assert _read_env_log(jobs_env_log) == []
         assert "HTTP-LOGGING-ON" not in jobs_run.stdout + jobs_run.stderr
 
-    # Baseline rollout.sh run with Pool unset and CLOUDSDK_CORE_LOG_HTTP unset.
-    base_env = {"TR_DEPLOY_TARGET_REGIONS": "us-central1,us-east4"}
-    base_env_log = tmp_path / "rollout-base-env.log"
-    base_run = rollout_http_logging_harness.run(
-        ROLLOUT_SCRIPT,
-        extra_env={**base_env, "POOL_FAKE_ENV_LOG": str(base_env_log)},
-    )
-    assert base_run.returncode == 0, summarise(base_run)
-    assert "HTTP-LOGGING-ON" not in base_run.stdout + base_run.stderr
-    assert all(value == "UNSET" for value, _ in _read_env_log(base_env_log))
 
-    # With Pool off (unset and 0) and CLOUDSDK_CORE_LOG_HTTP=true, rollout.sh
-    # passes CLOUDSDK_CORE_LOG_HTTP=true untouched to every gcloud call (both
-    # before and after the Pool block). Note: scripts/deploy/_active_revision.sh
-    # merges `2>&1` on `run services describe --format=json` before json.load(),
-    # so any gcloud stderr (including HTTP logging) stops rollout.sh at
-    # active_revision_json on the off path just as it would without Pool.
-    def _strip_tmp(call: list[str]) -> list[str]:
-        return [re.sub(r"/run-\d+/tmp/tr-[^/]+/", "/run-N/tmp/tr-TMP/", arg) for arg in call]
-
-    http_runs: list[tuple[HarnessRun, list[tuple[str, list[str]]]]] = []
-    for label, extra_mode in (("unset", {}), ("zero", {"TR_POOL_DEPLOY": "0"})):
-        env_log = tmp_path / f"rollout-http-{label}.log"
-        run = rollout_http_logging_harness.run(
-            ROLLOUT_SCRIPT,
-            extra_env={
-                **base_env,
-                **extra_mode,
-                "CLOUDSDK_CORE_LOG_HTTP": "true",
-                "POOL_FAKE_ENV_LOG": str(env_log),
-            },
-        )
-        entries = [(val, _strip_tmp(cmd)) for val, cmd in _read_env_log(env_log)]
-        assert entries, summarise(run)
-        assert all(value == "true" for value, _ in entries), entries
-        assert any(cmd[:3] == ["gcloud", "secrets", "list"] for _, cmd in entries), entries
-        marker_lines = [line for line in run.stderr.splitlines() if "HTTP-LOGGING-ON" in line]
-        assert any("projects describe" in line for line in marker_lines), marker_lines
-        assert any("secrets list" in line for line in marker_lines), marker_lines
-        assert any("spanner databases execute-sql" in line for line in marker_lines), marker_lines
-        norm_http_calls = [_strip_tmp(call) for call in run.calls]
-        norm_base_prefix = [_strip_tmp(call) for call in base_run.calls[: len(run.calls)]]
-        assert norm_http_calls == norm_base_prefix
-        http_runs.append((run, entries))
-
-    assert http_runs[0][0].returncode == http_runs[1][0].returncode
-    assert [_strip_tmp(c) for c in http_runs[0][0].calls] == [_strip_tmp(c) for c in http_runs[1][0].calls]
-    assert http_runs[0][1] == http_runs[1][1]
-
-    # Across a complete exit-0 off-path rollout (with a non-truthy caller value
-    # that does not emit stderr into _active_revision.sh's `2>&1`), the variable
-    # still reaches every gcloud call untouched and recorded calls are identical
-    # to the run without the variable.
-    for label, extra_mode in (("unset", {}), ("zero", {"TR_POOL_DEPLOY": "0"})):
-        env_log = tmp_path / f"rollout-passthrough-{label}.log"
-        run = rollout_http_logging_harness.run(
-            ROLLOUT_SCRIPT,
-            extra_env={
-                **base_env,
-                **extra_mode,
-                "CLOUDSDK_CORE_LOG_HTTP": "caller-preserved",
-                "POOL_FAKE_ENV_LOG": str(env_log),
-            },
-        )
-        assert run.returncode == 0, summarise(run)
-        entries = _read_env_log(env_log)
-        assert entries, summarise(run)
-        assert all(value == "caller-preserved" for value, _ in entries), entries
-        assert _normalize_rollout_calls(run.calls) == _normalize_rollout_calls(base_run.calls)
+def test_rollout_turns_gcloud_http_logging_off_even_when_pool_is_off(
+    rollout_http_logging_harness: DeployScriptHarness,
+    tmp_path: Path,
+) -> None:
+    # rollout.sh reads and updates Cloud Run services and revisions that may
+    # still hold plain deploy addresses, so CLOUDSDK_CORE_LOG_HTTP is forced to
+    # false for every call after _lib.sh's initial projects describe, even when
+    # the caller set a truthy value and Pool is off.
+    base_env = {
+        "TR_DEPLOY_TARGET_REGIONS": "us-central1,us-east4",
+        "POOL_FAKE_SERVICE_POOL_ENV": "TR_OPERATOR_IDENTITIES=legacy-ops@example.com",
+    }
+    baseline_calls: list[list[str]] | None = None
+    for caller in (None, "true", "1", "caller-preserved"):
+        expected_initial = "UNSET" if caller is None else caller
+        for mode_label, extra_mode in (("unset", {}), ("zero", {"TR_POOL_DEPLOY": "0"})):
+            env_log = tmp_path / f"rollout-http-{caller}-{mode_label}.log"
+            extra = {**base_env, **extra_mode, "POOL_FAKE_ENV_LOG": str(env_log)}
+            if caller is not None:
+                extra["CLOUDSDK_CORE_LOG_HTTP"] = caller
+            run = rollout_http_logging_harness.run(ROLLOUT_SCRIPT, extra_env=extra)
+            assert run.returncode == 0, summarise(run)
+            entries = _read_env_log(env_log)
+            assert len(entries) >= 2, entries
+            assert entries[0][1][:3] == ["gcloud", "projects", "describe"], entries[0]
+            assert entries[0][0] == expected_initial, entries[0]
+            assert all(value == "false" for value, _ in entries[1:]), entries[1:]
+            assert any(cmd[1:3] == ["run", "deploy"] for _, cmd in entries[1:]), entries
+            marker_lines = [line for line in run.stderr.splitlines() if "HTTP-LOGGING-ON" in line]
+            assert not any(
+                token in line
+                for line in marker_lines
+                for token in ("run deploy", "secrets", "services describe", "revisions describe")
+            ), marker_lines
+            assert "legacy-ops@example.com" not in run.stdout + run.stderr
+            calls = _normalize_rollout_calls(run.calls)
+            if baseline_calls is None:
+                baseline_calls = calls
+            assert calls == baseline_calls
 
 
 @pytest.mark.parametrize(

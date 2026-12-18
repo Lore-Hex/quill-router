@@ -45,19 +45,19 @@ The existing LightningRouter checkout remains authoritative for USD credits.
 
 ## Accounts
 
-Joseph owns the separate server-admin login `security@trustedrouter.com`.
-Greg uses `contact@taoeffect.com` and a custom **Observer** role on only the
+The operator owns the separate server-admin login `security@trustedrouter.com`.
+The Lightning partner uses their own login and a custom **Observer** role on only the
 LightningRouter store. The role can view store/invoice/report data and read
 Lightning invoices; it cannot change settings, retrieve connection secrets,
 create invoices, administer users, spend, or manage channels.
 
-Public signup is disabled. Non-admin store creation is disabled. Greg receives
-an account invitation and chooses his own password. Do not visit his invitation
-on his behalf. Share the invitation through an encrypted channel. Joseph and
-Greg should enroll their own authenticator or passkey after initial login.
+Public signup is disabled. Non-admin store creation is disabled. The partner receives
+an account invitation and chooses their own password. Do not visit the invitation
+on their behalf. Share the invitation through an encrypted channel. The operator and
+the partner should enroll their own authenticator or passkey after initial login.
 
 Permission verification uses a temporary canary account with the same role,
-then deletes it. It does not consume Greg's invitation or send a payment.
+then deletes it. It does not consume the partner's invitation or send a payment.
 
 ## Limits
 
@@ -73,7 +73,7 @@ checkout is enabled. Do not hide the synchronization banner or fake its health.
 
 Inbound capacity is monitored separately by the funding worker. See
 [liquidity monitoring and the proposed capped replenishment policy](lightning-liquidity.md).
-BTCPay and Greg's account do not receive spending authority for replenishment.
+BTCPay and the partner's account do not receive spending authority for replenishment.
 
 ## Deployment
 
@@ -94,7 +94,7 @@ Removed from `main`; run these from the `a49bab023` checkout described at the to
 `publish` first bootstraps through loopback, locks registration, tests the role,
 and revokes the temporary administrator API key. Only then does it enable public
 ingress. Credentials are captured into ignored mode-0600 `.private/btcpay/` files.
-Never share `owner-access.json` with Greg; share only `greg-invitation.json`.
+Never share `owner-access.json` with the partner; share only the partner's invitation file.
 
 The explorer installer refuses unexpected node configuration or in-flight
 channel HTLCs, runs the existing encrypted LND backup, and preserves the node
@@ -114,7 +114,7 @@ Restore into an isolated VM with no LND firewall access or public listeners.
 
 Remove only the `tr-btcpay-https` firewall rule to take this dashboard private.
 Do not stop Bitcoin Core, LND, or the LightningRouter funding service. Disable
-Greg's BTCPay account to revoke his access. To revoke the dashboard's node
+the partner's BTCPay account to revoke their access. To revoke the dashboard's node
 credential, delete LND macaroon root key 31 with the existing node-admin procedure,
 then remove `tr-btcpay-lnd`. Never delete root key 23 or wallet/channel files.
 

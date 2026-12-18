@@ -137,13 +137,15 @@ def forward(
     counts: dict[str, int],
     running: int,
     selected_endpoint_id: str,
+    send_fields: bool = False,
 ) -> Forwarded:
     """Send an accepted heartbeat (a replay too: the owner may not have its
     first attempt) and read the answer. No client, no answer in the budget,
     or `retry` is a retry. The client sends a heartbeat answered `retry` once
     more within the same budget, which the owner takes as a replay
     (FrontDoorClient.heartbeat); an answer to that resend is logged, so the
-    streams it kept are counted beside those it did not."""
+    streams it kept are counted beside those it did not. `send_fields` sends
+    the counts and the endpoint too (Settings.fastpath_heartbeat_fields)."""
     if client is None:
         logger.warning("fastpath heartbeat without a front door authorization_id=%s", authorization.id)
         return Forwarded()
@@ -160,6 +162,8 @@ def forward(
             usage=usage_total(counts),
             running=running,
             basis=first_basis,
+            counts=counts if send_fields else None,
+            endpoint=selected_endpoint_id if send_fields else None,
         )
     except frontdoor.FrontDoorUnavailable as exc:
         logger.warning(

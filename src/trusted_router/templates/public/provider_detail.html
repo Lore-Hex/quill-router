@@ -1,9 +1,14 @@
 {% extends "public/_base.html" %}
 {% from "public/_optional_link.html" import optional_link %}
 {% from "public/_provider_identity.html" import provider_identity %}
+{% block body_scripts %}{% if measured.models %}<script src="/static/leaderboard.js?v={{ static_version|default('local') }}" defer></script>{% endif %}{% endblock %}
 {% from "public/_catalog_privacy.html" import provider_privacy %}
 {% from "_free_tokens.html" import free_tokens_line %}
-{% block head_extra %}<link rel="stylesheet" href="/static/provider-detail.css?v={{ static_version|default('local') }}">{% endblock %}
+{% from "public/_speed_percentile.html" import speed_percentile %}
+{% block head_extra %}
+<link rel="stylesheet" href="/static/provider-detail.css?v={{ static_version|default('local') }}">
+{% if measured.models %}<link rel="stylesheet" href="/static/leaderboard.css?v={{ static_version|default('local') }}">{% endif %}
+{% endblock %}
 
 {# Built like the model page hero: logo and name, one sentence, a quiet row of
    facts, then the sign-up button. The shared catalog hero rules give it the
@@ -61,6 +66,8 @@
         <tr id="model-{{ model.id }}">
           <td>
             <a href="{{ model.detail_href }}"><code>{{ model.id }}</code></a><br>{{ model.name }}
+            {% set score = speed_percentiles.get((model.id, provider.id)) %}
+            {% if score %}<div class="lb-catalog-speed">Speed percentile: {{ speed_percentile(score) }}</div>{% endif %}
             {% for retention in model.retention_policies %}
             <div><span class="pill {{ 'good' if retention.strict_zdr_eligible else 'warn' }}" data-retention="{{ retention.mode }}" title="{{ retention.detail }}">{{ retention.label }}</span></div>
             {% endfor %}
@@ -180,7 +187,7 @@
     {% endfor %}
   </ul>
   {% endif %}
-  <p class="muted-copy">Provider selection alone is not a region pin. TrustedRouter's US provider filter selects company jurisdiction, not GPU location. A regional gateway hostname does not pin a downstream GPU. For a binding residency requirement, confirm the model, region, failover scope and enforced controls before sending sensitive data.</p>
+  <p class="muted-copy">Provider selection alone is not a region pin. TrustedRouter's US provider filter selects company jurisdiction, not GPU location. A regional gateway hostname does not pin a downstream GPU. For a binding residency requirement, confirm the model, region, failover scope and enforced controls before sending confidential data.</p>
 </section>
 {% endif %}
 
@@ -200,25 +207,9 @@
       </tbody>
     </table>
     {% if measured.models %}
-    <div class="leaderboard-table-wrap" style="margin-top:12px">
-      <table class="leaderboard-table">
-        <thead><tr><th>Model</th><th>p50 TTFT</th><th>Effective throughput</th><th>Uptime</th><th>Config excluded</th><th>Availability samples</th></tr></thead>
-        <tbody>
-          {% for m in measured.models %}
-          <tr>
-            <td>{{ optional_link(performance_hrefs.get(m.model), m.model) }}</td>
-            <td>{% if m.p50_ttft_ms is not none %}{{ m.p50_ttft_ms }} ms{% else %}—{% endif %}</td>
-            <td>{% if m.p50_tokens_per_second is number %}{{ '%.0f'|format(m.p50_tokens_per_second) }} tok/s <span class="lb-sample-count">n={{ m.throughput_sample_count }}</span>{% else %}—{% endif %}</td>
-            <td>{% if m.sample_count and m.uptime is number %}{{ '%.2f'|format(m.uptime * 100) }}%{% else %}—{% endif %}</td>
-            <td>{% if m.excluded_count %}{{ m.excluded_count }}{% if m.top_excluded %} <code>{{ m.top_excluded }}</code>{% endif %}{% else %}—{% endif %}</td>
-            <td>{{ m.sample_count }}</td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
-    </div>
+    {% include "public/_provider_measurements.html" %}
     {% endif %}
-    <p class="muted-copy" style="margin-top:10px"><a href="/providers/{{ provider.id }}/performance">{{ provider.name }} performance history</a> · <a href="/leaderboard">Full provider &amp; model leaderboard</a>.</p>
+    <p class="muted-copy" style="margin-top:10px"><a href="/providers/{{ provider_page_slug(provider.id) }}/performance">{{ provider.name }} performance history</a> · <a href="/leaderboard">Full provider &amp; model leaderboard</a>.</p>
   </div>
 </section>
 {% endif %}

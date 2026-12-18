@@ -91,9 +91,9 @@
       "upstream_id": "solar-mini-4-5",
       "created": 20261203,
       "routable": true,
-      "input_token_price_per_m": 10000,
-      "output_token_price_per_m": 40000,
-      "cached_input_token_price_per_m": 1000
+      "input_token_price_per_m": 30000,
+      "output_token_price_per_m": 120000,
+      "cached_input_token_price_per_m": 3000
     },
     {
       "id": "upstage/solar-decide",
@@ -142,12 +142,56 @@
       "pricing_source": "https://console.upstage.ai/docs/models/solar-decide-flash",
       "input_token_price_per_m": 100000,
       "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "solar-mini-4-5-261203",
+      "title": "solar-mini-4-5-261203",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "upstage/solar-mini-4-5-261203",
+      "upstream_id": "solar-mini-4-5-261203",
+      "created": 20261203,
+      "routable": true,
+      "input_token_price_per_m": 30000,
+      "output_token_price_per_m": 120000,
+      "cached_input_token_price_per_m": 3000
+    },
+    {
+      "display_name": "solar-pro4-260806",
+      "title": "solar-pro4-260806",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "upstage/solar-pro4-260806",
+      "upstream_id": "solar-pro4-260806",
+      "created": 20260806,
+      "routable": true,
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 600000,
+      "cached_input_token_price_per_m": 30000
     }
   ],
   "source": "https://api.upstage.ai/v1/models",
   "pricing_source": "https://www.upstage.ai/pricing/api",
-  "generated_at": "2026-12-13T20:56:35Z",
+  "generated_at": "2026-12-18T02:35:39Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 6,
-  "pricing_valid_until": "2026-12-16T00:00:00+00:00"
+  "model_count": 8,
+  "pricing_valid_until": "2027-01-07T00:00:00+00:00"
 }

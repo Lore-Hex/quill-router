@@ -60,18 +60,18 @@
   const PRIVACY_COPY = {
     4: {
       title: "Trusted operators only",
-      body: "Verified inference from operators selected by TrustedRouter for operator physical security and reliability history.",
+      body: "Verified Confidential routes from operators reviewed for physical security and reliability.",
     },
     0: {
       title: "Open upstream routing",
       body: "The gateway remains attested and stores no prompt or output. Upstream retention follows the exact provider route shown.",
     },
     2: {
-      title: "Zero-retention routes only",
-      body: "Every displayed endpoint has an explicit zero-retention commitment in its provider-specific catalog policy.",
+      title: "Provider policy filter",
+      body: "These providers commit to zero retention. That alone does not verify how they run inference.",
     },
     3: {
-      title: "Verified provider compute only",
+      title: "Verified Confidential",
       body: "Every displayed endpoint requires verified provider confidential compute, end-to-end encryption and explicit zero data retention.",
     },
   };
@@ -146,7 +146,11 @@
     }
     const models = payload.models.map((model) => {
       const score = finiteNumber(model?.quality?.score);
-      const endpoints = Array.isArray(model?.endpoints) ? model.endpoints.filter(validEndpoint) : [];
+      const endpoints = Array.isArray(model?.endpoints) ? model.endpoints.filter(validEndpoint).map((endpoint) => {
+        // An old tier number alone is not evidence of verified inference.
+        if (endpoint.privacy_tier < 3 || isConfidential(endpoint)) return endpoint;
+        return { ...endpoint, privacy_tier: endpoint.zero_data_retention === true ? 2 : 0 };
+      }) : [];
       const unranked = model?.quality === null;
       if (!model || typeof model.id !== "string" || typeof model.name !== "string" || !endpoints.length
         || (!unranked && (!model.quality?.tier || !Number.isInteger(score) || score < 1 || score > 4))) {
@@ -194,14 +198,16 @@
     return { ...payload, models: models.filter((m) => m.grade), routes, decisions, priority, coverage };
   }
 
+  function isConfidential(endpoint) {
+    return endpoint.confidential_compute === true && endpoint.e2ee === true && endpoint.zero_data_retention === true;
+  }
+
   function endpointsFor(model) {
     return model.endpoints.filter((endpoint) => {
-      if (state.privacy === 4) return endpoint.privacy_tier === 4;
+      if (state.privacy === 4) return endpoint.privacy_tier === 4 && isConfidential(endpoint);
       if (state.privacy === 1) return endpoint.stores_content === false;
       if (state.privacy === 2) return endpoint.zero_data_retention === true;
-      if (state.privacy === 3) {
-        return endpoint.confidential_compute === true && endpoint.e2ee === true && endpoint.zero_data_retention === true;
-      }
+      if (state.privacy === 3) return isConfidential(endpoint);
       return true;
     });
   }
@@ -401,8 +407,8 @@
 
   function tierShortLabel(tier) {
     if (tier === 4) return "Trusted";
-    if (tier >= 3) return "Verified";
-    if (tier >= 2) return "ZDR";
+    if (tier >= 3) return "Verified Confidential";
+    if (tier >= 2) return "ZDR policy";
     if (tier === 1) return "No-store";
     return "Open";
   }
@@ -516,8 +522,7 @@
     pick.type = "button";
     pick.title = model.id;
     if (value) pick.prepend(htmlElement("i", "value-key"));
-    const { provider_name: provider, usage_type: usage } = fastest.endpoint;
-    pick.appendChild(htmlElement("small", "", `${provider}${usage === "Credits" ? "" : " (" + usage + ")"} · ${displayTier}`));
+    pick.appendChild(htmlElement("small", "", `${fastest.endpoint.provider_name} · ${displayTier}`));
     if (state.metric === "ttlt" && state.finishWeight < 1) {
       const first = routeTime(fastest.endpoint, "ttft");
       pick.appendChild(htmlElement("small", "", first ? first + " ms TTFT" : "TTLT only"));
@@ -693,7 +698,7 @@
     const values = routes.filter((row) => row.value);
     const price = "$" + (VALUE_PRICE_LIMIT / 1_000_000).toFixed(2);
     const limit = metric === "TTLT" ? `${quickLimit / 1000} s` : `${quickLimit} ms`;
-    dom.valueKey.title = `Credit route: at most ${price}/M blended and ${limit} ${metric} on the same provider.`;
+    dom.valueKey.title = `At most ${price}/M blended and ${limit} ${metric} on the same provider.`;
     dom.valueSummary.textContent = `${values.length} fast & low cost · ≤ ${limit} ${metric} · ≤ ${price}/M blended`;
     for (const route of routes) {
       const { row, pick } = comparisonRow(route);
@@ -843,7 +848,7 @@
   function providerRoute(endpoint) {
     const url = safeUrl(endpoint.provider_policy_url);
     const node = htmlElement(url ? "a" : "span", `provider-route ${tierClass(endpoint.privacy_tier)}`);
-    node.textContent = `${endpoint.provider_name} · ${endpoint.usage_type} · ${tierShortLabel(endpoint.privacy_tier)}`;
+    node.textContent = `${endpoint.provider_name} · ${tierShortLabel(endpoint.privacy_tier)}`;
     if (url) {
       node.href = url;
       node.target = "_blank";
@@ -878,7 +883,16 @@
     body.appendChild(tags);
 
     const routes = htmlElement("div", "provider-routes");
-    for (const endpoint of facts.endpoints) routes.appendChild(providerRoute(endpoint));
+    // The same provider can have different policies for different payment
+    // methods. Show the quoted offer first and never borrow another offer's tier.
+    const providers = new Map([[facts.pricedEndpoint.provider, facts.pricedEndpoint]]);
+    for (const endpoint of facts.endpoints) {
+      if (endpoint.provider === facts.pricedEndpoint.provider) continue;
+      if (!providers.has(endpoint.provider) || endpoint.usage_type === "Credits") {
+        providers.set(endpoint.provider, endpoint);
+      }
+    }
+    for (const endpoint of providers.values()) routes.appendChild(providerRoute(endpoint));
     body.appendChild(routes);
     body.appendChild(htmlElement(
       "div",
@@ -888,7 +902,7 @@
         : state.privacy >= 3
         ? "Filtered to verified confidential compute + E2EE + ZDR provider routes."
         : state.privacy >= 2
-          ? "Filtered to provider routes with an explicit zero-retention guarantee."
+          ? "Filtered by provider retention policy, not by verified compute."
           : "No upstream retention floor. Check each provider route above.",
     ));
 
@@ -897,7 +911,8 @@
     metrics.appendChild(htmlElement("span", "", `${formatDollars(facts.pricedEndpoint.prompt_price_microdollars_per_million_tokens)}/M in via ${facts.pricedEndpoint.provider_name}`));
     metrics.appendChild(htmlElement("span", "", `${formatContext(facts.model.context_length)} context`));
     metrics.appendChild(htmlElement("span", "route-latency", speedText(facts)));
-    metrics.appendChild(htmlElement("span", `privacy-badge ${tierClass(state.privacy)}`, `${tierShortLabel(state.privacy)} qualified`));
+    const tier = facts.pricedEndpoint.privacy_tier;
+    if (tier >= 3) metrics.appendChild(htmlElement("span", `privacy-badge ${tierClass(tier)}`, tierShortLabel(tier)));
     card.append(rankNode, body, metrics);
     return card;
   }
@@ -910,7 +925,7 @@
     const confidential = routeById("trustedrouter/confidential") || routeById("trustedrouter/e2e");
     if (state.privacy === 4) return [routeById("trustedrouter/trusted")].filter(Boolean);
     if (state.privacy >= 3) return [confidential].filter(Boolean);
-    if (state.privacy >= 2) return [routeById("trustedrouter/zdr")].filter(Boolean);
+    if (state.privacy === 2) return [confidential, routeById("trustedrouter/trusted")].filter(Boolean);
     if (state.quality === "frontier" || state.preference.quality >= 0.5) {
       return [routeById("trustedrouter/synth"), routeById("trustedrouter/auto"), routeById("trustedrouter/frontier"), routeById("trustedrouter/advanced")].filter(Boolean);
     }
@@ -937,13 +952,15 @@
     const routes = recommendedRoutes();
     dom.routeRecommendation.replaceChildren();
     dom.routeRecommendation.appendChild(htmlElement("div", "kicker", "Routing shortcut"));
-    dom.routeRecommendation.appendChild(htmlElement("h2", "", state.privacy ? "Keep the privacy floor automatic." : "Let the router choose per request."));
+    dom.routeRecommendation.appendChild(htmlElement("h2", "", state.privacy ? "Route with verified privacy." : "Let the router choose per request."));
     dom.routeRecommendation.appendChild(htmlElement(
       "p",
       "",
-      state.privacy
-        ? "These aliases enforce the selected upstream privacy level in the gateway before provider authorization."
-        : "These aliases optimize routes without claiming an upstream privacy guarantee. Select ZDR or Verified when that guarantee is required.",
+      state.privacy === 2
+        ? "For more than a provider policy, use Verified Confidential or Trusted."
+        : state.privacy
+          ? "The gateway enforces your privacy floor on every attempt, including fallbacks."
+          : "These shortcuts have no upstream privacy floor. For privacy, choose Verified Confidential or Trusted.",
     ));
     for (const [index, route] of routes.entries()) {
       const card = htmlElement("div", `alias-card${index === 0 ? " primary" : ""}`);
@@ -991,7 +1008,7 @@
         track.appendChild(bar);
         time.textContent = timeLabel(ms);
         row.title = speedText(facts);
-        if (full && endpoint.performance.ttlt_source === "prepaid_7d") row.title += " · 7-day credit routes";
+        if (full && endpoint.performance.ttlt_source === "prepaid_7d") row.title += " · 7-day route data";
       }
       row.append(name, track, time);
       dom.timingList.appendChild(row);
@@ -1021,7 +1038,7 @@
     dom.tooltip.appendChild(htmlElement("h3", "", facts.model.name));
     const evidence = facts.model.eci ? " · Epoch ECI " + facts.model.eci : "";
     dom.tooltip.appendChild(htmlElement("p", "", `${facts.model.id} · ${facts.displayTier}${evidence}`));
-    dom.tooltip.appendChild(htmlElement("p", "", `${facts.fastest.endpoint.usage_type} · ${tierShortLabel(facts.fastest.endpoint.privacy_tier)} · ${formatDollars(facts.blendedPrice)}/M blended`));
+    dom.tooltip.appendChild(htmlElement("p", "", `${tierShortLabel(facts.fastest.endpoint.privacy_tier)} · ${formatDollars(facts.blendedPrice)}/M blended`));
     dom.tooltip.appendChild(htmlElement("p", "", `${formatDollars(facts.pricedEndpoint.prompt_price_microdollars_per_million_tokens)}/M in · ${formatDollars(facts.pricedEndpoint.completion_price_microdollars_per_million_tokens)}/M out via ${facts.pricedEndpoint.provider_name}`));
     dom.tooltip.appendChild(htmlElement("p", "", speedText(facts)));
     positionTooltip(clientX, clientY);

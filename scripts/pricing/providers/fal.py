@@ -11,6 +11,7 @@ from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from io import BytesIO
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from PIL import Image
@@ -23,6 +24,7 @@ from scripts.pricing.manifest import (
     models_requiring_canary,
     write_discovered_chat_manifest,
 )
+from trusted_router.provider_contracts import FAL_JPEG_IMAGES, FAL_KONTEXT_IMAGES, FAL_SQUARE_IMAGES
 
 SLUG = "fal"
 API_BASE = "https://api.fal.ai/v1"
@@ -32,6 +34,8 @@ UPSTREAM_ID = "fal-ai/flux/schnell"
 H3_MAX_MODEL_ID = "minimax/h3-max"
 H3_MAX_TEXT_UPSTREAM_ID = "minimax/h3-max/text-to-video"
 H3_MAX_IMAGE_UPSTREAM_ID = "minimax/h3-max/image-to-video"
+MAGI_MODEL_ID = "sand-ai/magi-2"
+MAGI_ENDPOINTS = tuple(f"{MAGI_MODEL_ID}/{mode}-to-video" for mode in ("text", "image", "reference"))
 CATALOG_URL = f"{API_BASE}/models"
 FLUX_CATALOG_URL = f"{CATALOG_URL}?endpoint_id=fal-ai%2Fflux%2Fschnell"
 H3_MAX_TEXT_CATALOG_URL = f"{CATALOG_URL}?endpoint_id=minimax%2Fh3-max%2Ftext-to-video"
@@ -50,26 +54,40 @@ def _headers(api_key: str) -> dict[str, str]:
     return {"Authorization": f"Key {api_key}", "Accept": "application/json"}
 
 
-def _price_for_1024_square(payload: object) -> int:
+def _unit_price(payload: object, endpoint_id: str, unit: str) -> Decimal:
     if not isinstance(payload, dict) or not isinstance(payload.get("prices"), list):
         raise RuntimeError("fal: pricing response has no prices list")
     matches = [
         row
         for row in payload["prices"]
-        if isinstance(row, dict) and row.get("endpoint_id") == UPSTREAM_ID
+        if isinstance(row, dict) and row.get("endpoint_id") == endpoint_id
     ]
     if len(matches) != 1:
-        raise RuntimeError("fal: exact FLUX.1 Schnell price is missing or ambiguous")
+        raise RuntimeError(f"fal: exact {endpoint_id} price is missing or ambiguous")
     row = matches[0]
-    if row.get("unit") != "megapixels" or row.get("currency") != "USD":
+    if row.get("unit") != unit or row.get("currency") != "USD":
         raise RuntimeError("fal: unsupported pricing unit")
     try:
-        dollars_per_megapixel = Decimal(str(row["unit_price"]))
+        price = Decimal(str(row["unit_price"]))
     except (InvalidOperation, KeyError, TypeError, ValueError) as exc:
         raise RuntimeError("fal: invalid unit price") from exc
-    if not dollars_per_megapixel.is_finite() or dollars_per_megapixel <= 0:
+    if not price.is_finite() or price <= 0:
         raise RuntimeError("fal: invalid unit price")
-    microdollars = dollars_per_megapixel * Decimal(1024 * 1024)
+    return price
+
+
+def _price_for_1024_square(
+    payload: object, endpoint: str = UPSTREAM_ID, units: Decimal = Decimal("1.048576"),
+) -> int:
+    # Schnell uses literal megapixels. Other endpoints meter the same
+    # 1024px square differently, as confirmed by X-Fal-Billable-Units.
+    if endpoint in {"ideogram/v4", "ideogram/v4/fast", "ideogram/v4/instant"}:
+        unit = "units"
+    elif endpoint in {FAL_SQUARE_IMAGES[mid][0] for mid in FAL_KONTEXT_IMAGES}:
+        unit = "images"
+    else:
+        unit = "megapixels"
+    microdollars = _unit_price(payload, endpoint, unit) * units * 1_000_000
     return int(microdollars.to_integral_value(ROUND_CEILING))
 
 
@@ -83,6 +101,22 @@ def _catalog_has_route(payload: object, endpoint_id: str = UPSTREAM_ID) -> bool:
         and row["metadata"].get("status") == "active"
         for row in payload["models"]
     )
+
+
+def _magi_rate(client: httpx.Client, api_key: str) -> int:
+    # All input modes share a single measured gateway quote. A price change on
+    # just one of them must not silently change the customer contract.
+    for endpoint in MAGI_ENDPOINTS:
+        query = "?endpoint_id=" + quote(endpoint, safe="")
+        catalog = catalog_get(client, CATALOG_URL + query, headers=_headers(api_key))
+        catalog.raise_for_status()
+        if not _catalog_has_route(catalog.json(), endpoint):
+            raise RuntimeError(f"fal: inactive {endpoint}")
+        response = client.get(CATALOG_URL + "/pricing" + query, headers=_headers(api_key))
+        response.raise_for_status()
+        if _unit_price(response.json(), endpoint, "seconds") != Decimal("0.10"):
+            raise RuntimeError(f"fal: {endpoint} price differs from audited MAGI-2 tariff")
+    return 100_000
 
 
 def _h3_max_standard_rates(page: str) -> dict[str, int]:
@@ -144,50 +178,85 @@ def _h3_max_standard_rates(page: str) -> dict[str, int]:
     }
 
 
-def _valid_canary_image(payload: object) -> bool:
+def _valid_canary_image(payload: object, image_format: str = "png") -> bool:
     if not isinstance(payload, dict):
         return False
     images = payload.get("images")
     nsfw = payload.get("has_nsfw_concepts")
-    if not isinstance(images, list) or len(images) != 1 or nsfw != [False]:
+    if not isinstance(images, list) or len(images) != 1 or not isinstance(nsfw, list) or len(nsfw) != 1 or nsfw[0] is not False:
         return False
     image = images[0]
     if not isinstance(image, dict) or image.get("width") != 1024 or image.get("height") != 1024:
         return False
-    if image.get("content_type") != "image/png":
+    if image_format not in {"png", "jpeg"} or image.get("content_type") != f"image/{image_format}":
         return False
     url = image.get("url")
-    prefix = "data:image/png;base64,"
+    prefix = f"data:image/{image_format};base64,"
     if not isinstance(url, str) or not url.startswith(prefix):
         return False
     try:
         raw = base64.b64decode(url[len(prefix) :], validate=True)
         with Image.open(BytesIO(raw)) as decoded:
-            return decoded.format == "PNG" and decoded.size == (1024, 1024)
+            if decoded.format != image_format.upper() or decoded.size != (1024, 1024):
+                return False
+            decoded.load()
+            return True
     except (binascii.Error, OSError, ValueError):
         return False
 
 
-def _probe_generation(api_key: str) -> bool:
+def _square_prices(client: httpx.Client, api_key: str) -> dict[str, int]:
+    endpoints = [spec[0] for spec in FAL_SQUARE_IMAGES.values()]
+    headers = _headers(api_key)
+    url = str(httpx.URL(CATALOG_URL, params={"endpoint_id": endpoints}))
+    catalog = catalog_get(client, url, headers=headers).raise_for_status().json()
+    prices = client.get(
+        f"{CATALOG_URL}/pricing", params={"endpoint_id": ",".join(endpoints)}, headers=headers,
+    ).raise_for_status().json()
+    result: dict[str, int] = {}
+    for mid, (native, _, units, expected) in FAL_SQUARE_IMAGES.items():
+        if not _catalog_has_route(catalog, native):
+            raise RuntimeError(f"fal: {native} not active in provider catalog")
+        price = _price_for_1024_square(prices, native, Decimal(units))
+        if price != expected:
+            raise RuntimeError(f"fal: {native} price differs from attested gateway")
+        result[mid] = price
+    return result
+
+
+def _probe_generation(api_key: str, mid: str = MODEL_ID) -> bool:
+    body: dict[str, Any] = {
+        "prompt": "A single black dot centered on a white background",
+        "image_size": {"width": 1024, "height": 1024},
+        "num_images": 1, "enable_safety_checker": True, "output_format": "png", "sync_mode": True,
+    }
+    url = RUN_URL
+    if mid == MODEL_ID:
+        body.update(num_inference_steps=4, acceleration="none")
+    else:
+        url = f"https://fal.run/{FAL_SQUARE_IMAGES[mid][0]}"
+        if mid == "krea/krea-3":
+            del body["num_images"]
+        if mid in FAL_JPEG_IMAGES:
+            del body["enable_safety_checker"]
+            body.update(safety_tolerance="1", output_format="jpeg")
+        if mid in FAL_KONTEXT_IMAGES:
+            del body["image_size"]
+            body["aspect_ratio"] = "1:1"
     try:
         response = httpx.post(
-            RUN_URL,
-            headers={**_headers(api_key), "Content-Type": "application/json"},
-            json={
-                "prompt": "A single black dot centered on a white background",
-                "image_size": {"width": 1024, "height": 1024},
-                "num_images": 1,
-                "num_inference_steps": 4,
-                "enable_safety_checker": True,
-                "output_format": "png",
-                "acceleration": "none",
-                "sync_mode": True,
-            },
+            url,
+            headers={**_headers(api_key), "X-Fal-Store-IO": "0", "X-App-Fal-Disable-Fallback": "true"},
+            json=body,
             timeout=90,
             follow_redirects=False,
         )
-        return response.status_code == 200 and _valid_canary_image(response.json())
-    except (httpx.HTTPError, TypeError, ValueError):
+        if mid != MODEL_ID:
+            units = response.headers.get_list("X-Fal-Billable-Units")
+            if len(units) != 1 or Decimal(units[0]) != Decimal(FAL_SQUARE_IMAGES[mid][2]):
+                return False
+        return response.status_code == 200 and _valid_canary_image(response.json(), body["output_format"])
+    except (httpx.HTTPError, InvalidOperation, TypeError, ValueError):
         return False
 
 
@@ -216,6 +285,8 @@ def fetch() -> ProviderPricingResult:
         h3_pricing_response = client.get(H3_MAX_PRICING_URL)
         h3_pricing_response.raise_for_status()
         h3_rates = _h3_max_standard_rates(h3_pricing_response.text)
+        magi_rate = _magi_rate(client, api_key)
+        squares = _square_prices(client, api_key)
 
     rows: dict[str, dict[str, Any]] = {
         MODEL_ID: {
@@ -228,6 +299,20 @@ def fetch() -> ProviderPricingResult:
             "endpoints": ["images"],
             "supported_features": ["image-generation"],
             "fixed_output_price_microdollars": {"1k": fixed_price},
+            "status": 1,
+        },
+        MAGI_MODEL_ID: {
+            "id": MAGI_MODEL_ID,
+            "upstream_id": MAGI_ENDPOINTS[0],
+            "display_name": "Sand AI MAGI-2 on fal",
+            "model_type": "video",
+            "input_modalities": ["text", "image", "audio", "video"],
+            "output_modalities": ["video"],
+            "endpoints": ["videos"],
+            "supported_features": ["video-generation", "image-to-video", "native-audio"],
+            "fixed_output_price_per_second_microdollars": magi_rate,
+            "fixed_output_price_per_second_microdollars_by_resolution": {"1080p": magi_rate},
+            "pricing_source": f"https://fal.ai/models/{MAGI_ENDPOINTS[0]}",
             "status": 1,
         },
         H3_MAX_MODEL_ID: {
@@ -245,21 +330,29 @@ def fetch() -> ProviderPricingResult:
             "status": 1,
         },
     }
+    for mid, price in squares.items():
+        native, label, _, _ = FAL_SQUARE_IMAGES[mid]
+        rows[mid] = {
+            **rows[MODEL_ID], "id": mid, "upstream_id": native, "display_name": f"{label} on fal",
+            "pricing_source": f"{CATALOG_URL}/pricing?endpoint_id={native}",
+            "fixed_output_price_microdollars": {"1k": price},
+        }
     checked = models_requiring_canary(MANIFEST_PATH, rows)
     healthy: set[str] = set()
-    if MODEL_ID in checked and _probe_generation(api_key):
-        healthy.add(MODEL_ID)
-    # H3 Max's authenticated route catalogs are checked above. An initial paid
-    # text-to-video canary established the queue/result contract; the daily
-    # production synthetic continues to exercise it without charging hourly.
-    if H3_MAX_MODEL_ID in checked:
-        healthy.add(H3_MAX_MODEL_ID)
+    for mid in sorted(checked - {H3_MAX_MODEL_ID, MAGI_MODEL_ID}):
+        if _probe_generation(api_key, mid):
+            healthy.add(mid)
+    # Initial paid canaries verified the video queue/result contracts. Use the
+    # authenticated catalogs above, not additional paid generations every hour.
+    healthy.update({H3_MAX_MODEL_ID, MAGI_MODEL_ID}.intersection(checked))
     apply_canary_results(rows, checked_model_ids=checked, healthy_model_ids=healthy)
     guard_fixed_output_prices(MANIFEST_PATH, rows)
     _DISCOVERED_ROWS = rows
 
-    prices = {MODEL_ID: ModelPrice(0, 0), H3_MAX_MODEL_ID: ModelPrice(0, 0)}
-    errors = validate(prices, [MODEL_ID, H3_MAX_MODEL_ID], allow_all_zero=True)
+    prices = {mid: ModelPrice(0, 0) for mid in rows}
+    errors = validate(
+        prices, [MODEL_ID, H3_MAX_MODEL_ID, MAGI_MODEL_ID, *FAL_SQUARE_IMAGES], allow_all_zero=True,
+    )
     if errors:
         raise RuntimeError("; ".join(errors))
     return ProviderPricingResult(
@@ -278,7 +371,7 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         manifest_path=MANIFEST_PATH,
         discovered_rows=_DISCOVERED_ROWS,
         source_url=CATALOG_URL,
-        # The H3 Max row carries its own pricing source. Keep the provider-level
+        # Video rows carry their own pricing source. Keep the provider-level
         # source pointed at the endpoint that prices the existing FLUX route.
         pricing_source_url=PRICING_URL,
     )

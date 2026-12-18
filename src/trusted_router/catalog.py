@@ -53,6 +53,7 @@ from trusted_router.catalog_data import (  # noqa: F401 - re-exported for back-c
     FUSION_CODE_MODEL_ID,
     FUSION_MODEL_ID,
     GATEWAY_PREPAID_PROVIDER_SLUGS,
+    GRADE_MEMBERS,
     IRIS_1_0_MODEL_ID,
     IRIS_2_0_MODEL_ID,
     IRIS_3_0_MODEL_ID,
@@ -227,7 +228,7 @@ from trusted_router.catalog_registry import (  # noqa: F401 - built there, re-ex
     MODELS,
 )
 from trusted_router.catalog_usage_policy import provider_usage_estimation_policy
-from trusted_router.image_generation import FIXED_IMAGE_PRICES_MICRODOLLARS
+from trusted_router.image_generation import FIXED_IMAGE_PRICES_MICRODOLLARS, IMAGE_JOB_COUNTS
 from trusted_router.managed_retention import provider_retention_notice
 from trusted_router.media_discovery import media_discovery, video_list_fields
 from trusted_router.model_aliases import router_model_aliases
@@ -1051,7 +1052,8 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
             customer_fixed_price_microdollars(microdollars)
             for microdollars in fixed_image_prices.values()
         ]
-        pricing["image"] = microdollars_to_decimal(min(customer_prices))
+        unit = "request" if model.id in IMAGE_JOB_COUNTS else "image"
+        pricing[unit] = microdollars_to_decimal(min(customer_prices))
         if max(customer_prices) != min(customer_prices):
             pricing["image_max"] = microdollars_to_decimal(max(customer_prices))
     if model.minimum_charge_microdollars:

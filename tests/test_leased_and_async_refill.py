@@ -1266,19 +1266,38 @@ def test_a_won_leased_settle_is_noted_only_with_a_charge(
 
 @pytest.mark.parametrize("answer", [
     {"Status": "recorded"},
-    # A winner of another kind: the drain asks again (fastpath_settle).
-    {"Status": "won", "Kind": "refund", "Charge": 0},
 ])
 def test_an_undecided_leased_settle_is_noted_for_the_drain(
     door: _Door, follow_ups: RefillFollowUps, answer: dict[str, Any],
 ) -> None:
-    """Round 4: left to the drain, which may run in a worker that owns no
-    payments, it is noted by the request's process; the pass drops it if
-    it ends with no charge."""
+    """Left to the drain, which may run in a worker that owns no payments, it
+    is noted by the request's process; the pass drops it if it ends with no
+    charge."""
     door.answers["/v1/settle"] = answer
     _store, _database, intent, data = _leased(_combined())
     assert data["disposition"] == "intent_durable"
     assert _noted(follow_ups) == {WORKSPACE: [intent["authorization_id"]]}
+
+
+def test_a_leased_settle_lost_to_a_refund_records_the_refund_and_is_not_noted(
+    door: _Door, follow_ups: RefillFollowUps,
+) -> None:
+    """A settle that finds the lease's refund won records that refund with no
+    generation, answers it, marks its intent done and notes no refill."""
+    door.answers["/v1/settle"] = {"Status": "won", "Kind": "refund", "Charge": 0}
+    store, database, intent, data = _leased(_combined())
+    assert data["already_settled"] is True and data["settled"] is False
+    assert data["finalization_outcome"] == "refunded" and data["cost_microdollars"] == 0
+    authorization = store.get_gateway_authorization(intent["authorization_id"])
+    assert authorization is not None and authorization.settled
+    assert authorization.finalization_outcome == "refunded"
+    assert authorization.finalized_cost_microdollars == 0
+    assert authorization.finalized_generation_id is None
+    assert authorization.zero_reap_at is None
+    assert not database.generation_records
+    assert database.reservations[authorization.credit_reservation_id]["settled"] is True
+    assert intent["status"] == "done"
+    assert _noted(follow_ups) == {}
 
 
 def test_a_leased_settle_decided_uncharged_is_not_noted(door: _Door, follow_ups: RefillFollowUps) -> None:
@@ -1313,9 +1332,10 @@ def _settle_leased(
 def test_a_leased_settle_left_to_the_drain_is_noted(
     door: _Door, follow_ups: RefillFollowUps, monkeypatch: pytest.MonkeyPatch, deferral: str,
 ) -> None:
-    """Round 4: its records not written after a decided win, its row unread,
-    a drain already holding the row, or another finalizer (a drain that
-    owns no payments) writing it first."""
+    """Round 4 / Round 9: its records not written after a decided win, a drain
+    already holding a confirmed open row, another finalizer writing it first,
+    or an unreadable post-enqueue authorization (which still answers 503) all
+    note a refill keyed by authorization id."""
     store, _database, key = _seed()
     authorization = _authorized(store, key)
 
@@ -1328,6 +1348,12 @@ def test_a_leased_settle_left_to_the_drain_is_noted(
         monkeypatch.setattr(store, "typed_finalize_leased_result", lambda *_args, **_kwargs: None)
     elif deferral == "read":
         monkeypatch.setattr(store, "get_gateway_authorization", fail)
+        with pytest.raises(HTTPException) as caught:
+            _settle_leased(store, authorization)
+        assert caught.value.status_code == 503
+        assert (caught.value.headers or {}).get("Retry-After") == "1"
+        assert _noted(follow_ups) == {WORKSPACE: [authorization.id]}
+        return
     else:
         monkeypatch.setattr(gateway, "spanner_settle_outbox", lambda: SimpleNamespace(
             enqueue=lambda _intent, **_kwargs: ENQ_LEASED,
@@ -1522,7 +1548,10 @@ def test_a_settle_the_drain_applied_is_noted_though_its_resolve_failed_and_again
     assert set(follow_ups._unplaced) == {auth.id}
 
 
-_NOTED_AFTER = {ApplyOutcome.SETTLED_NOW, ApplyOutcome.ACTIVITY_PENDING, ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE}
+_NOTED_AFTER = {
+    ApplyOutcome.SETTLED_NOW, ApplyOutcome.ACTIVITY_PENDING, ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE,
+    ApplyOutcome.REAPED_SNAPSHOT,
+}
 
 
 @pytest.mark.parametrize("intent_kind", ["settle", "refund"])
@@ -1729,8 +1758,12 @@ def test_the_drain_tick_reads_its_budget_and_lease_again_after_the_attachment(
             # The tick's deadline, exactly.
             monkeypatch.setattr(drain_mod, "_monotonic", lambda: 100.0 + drain_mod._DRAIN_BUDGET_SECONDS)
         else:
-            # The lease ran out while the attachment ran.
-            row.leased_until = dt.datetime.now(dt.UTC).isoformat()
+            # The attachment took the rest of the lease, exactly, by the drain's
+            # clock (tests/drain_pass_clock.py, injected_claim_time).
+            assert row.leased_until is not None
+            ends = dt.datetime.fromisoformat(row.leased_until.replace("Z", "+00:00"))
+            assert drain_mod.dt.datetime.now(dt.UTC) < ends
+            monkeypatch.setattr(drain_mod.dt.datetime, "now", lambda _tz: ends)
         return confirmed
 
     monkeypatch.setattr(drain_mod, "_monotonic", lambda: 100.0)
@@ -1862,8 +1895,8 @@ class _RefillOutbox:
         self.row = SimpleNamespace(authorization_id="auth-refill", workspace_id=WORKSPACE, lease_owner="drain-a")
         self.resolved: list[dict[str, Any]] = []
 
-    def auto_refill_pending_freshness(self) -> tuple[None, int]:
-        return None, 1
+    def auto_refill_pending_freshness(self) -> tuple[None, None, int]:
+        return None, None, 1
 
     def claim_auto_refills(self, *, limit: int) -> list[Any]:
         return [self.row]

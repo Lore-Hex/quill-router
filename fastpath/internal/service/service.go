@@ -33,6 +33,8 @@ import (
 	"cloud.google.com/go/pubsub/v2"
 	"cloud.google.com/go/spanner"
 	"google.golang.org/api/option"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/keepalive"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/edge"
@@ -77,14 +79,25 @@ type Config struct {
 	// before its batch is sent again beside it (settlelog.Settings.Hedge);
 	// zero sends each batch once.
 	SettleHedge time.Duration
-	// MaxOutstanding bounds the messages a subscription holds at once.
+	// MaxOutstanding sets MaxOutstandingMessages on each subscription, bounding
+	// only unacknowledged, unexpired messages inside the client library;
+	// messages retained past maxExtension are not counted against it.
 	MaxOutstanding int
 
 	// Store's times are the ones every part agrees on.
 	Store store.Config
+	// SpannerKeepaliveTimeout is how long a Spanner gRPC connection waits for
+	// a keepalive ping reply (and Linux TCP_USER_TIMEOUT on the socket) before
+	// closing, paired with SpannerKeepaliveTime (120s); 0 leaves
+	// spanner.NewClient at its own defaults.
+	SpannerKeepaliveTimeout time.Duration
 	// Switch is how often a node reads the fast path's switch, which
 	// workspaces it may admit for (switch.go).
 	Switch time.Duration
+	// SwitchAttempt bounds the first try of each switch read inside its
+	// budget, with one retry under the rest of the budget on a timeout; 0
+	// tries once.
+	SwitchAttempt time.Duration
 	// Ring is how often a node writes its row and a front door reads the
 	// members.
 	Ring time.Duration
@@ -169,8 +182,21 @@ func Defaults() Config {
 			// deployment sets theirs (docs/design/fast-admission-widening.md,
 			// (b)).
 			AllowanceTier2: 0, AllowanceTier1: 0, RequiredTier: 1},
-		Ring:   time.Second,
-		Switch: time.Second,
+		// Five seconds sets Linux TCP_USER_TIMEOUT on each Spanner connection
+		// (down from gRPC's 20 s default) and bounds keepalive ping ACK waits,
+		// while keeping Spanner's own 120 s ping interval.
+		SpannerKeepaliveTimeout: 5 * time.Second,
+		Ring:                    time.Second,
+		Switch:                  time.Second,
+		// Half of Switch (1 s): well above healthy Spanner read latency (about
+		// 30 ms, p99 under 140 ms), leaving 500 ms for one retry on another
+		// channel if the first try stalls.
+		SwitchAttempt: 500 * time.Millisecond,
+		// BootWait is 2 s; 500 ms for the first boot read try leaves 1.5 s for
+		// a retry, and a retry that answers in about 30 ms finishes around
+		// 530 ms, under SlowAtEdge (1 s) and with about 970 ms of DecideBudget
+		// (1.5 s) left.
+		Edge: EdgeConfig{BootWait: edge.DefaultBootWait, BootAttempt: 500 * time.Millisecond},
 		Owner: owner.Config{AnswerWait: 5 * time.Second, HeartbeatEvery: 30 * time.Second, RenewEvery: 5 * time.Second,
 			KeyStatus: 1, TopUps: owner.TopUps{LowWater: 1000, Cooldown: time.Second, Horizon: time.Minute, Min: 10_000,
 				Max: 10_000_000, IdleAfter: 10 * time.Minute, MaxLife: time.Hour},
@@ -196,6 +222,12 @@ func Defaults() Config {
 			// as RecordReapFloor was). No gateway sends a ceiling until
 			// PR 4, so no hold has one until then.
 			RecordCeiling: true,
+			// A heartbeat's counts and endpoint, and a reap's answer with
+			// them (AnswerReapSnapshot, below): every auditor reads them
+			// since 0a9419f01, and this release is pinned only once every
+			// member runs that one or later, as for RecordReapFloor. No
+			// gateway sends them until TR_FASTPATH_HEARTBEAT_FIELDS is on.
+			RecordFullHeartbeat: true,
 			// Shadow mode for closing a starved shard's leases
 			// (docs/design/billing-503-reduction-2026-11.md, option A):
 			// each starved shard is logged, nothing is closed. -starved-leases
@@ -221,7 +253,7 @@ func Defaults() Config {
 			PublishMax: 700 * time.Millisecond, PeerWait: 250 * time.Millisecond,
 			AnswerWithin: 1200 * time.Millisecond, AppendWithin: 150 * time.Millisecond,
 			WithdrawWithin: 5 * time.Second, ProbeEvery: 2 * time.Second, RevokeAfter: 15 * time.Second,
-			RevokeEvery: time.Second},
+			RevokeEvery: time.Second, AnswerReapSnapshot: true},
 		Runtime: auditor.Config{CommitEvery: time.Second, MaxBatch: 100, Retry: time.Second, ForgetAfter: 10 * time.Minute,
 			Wait: 5 * time.Second, DrainOverdue: 10 * time.Minute},
 		Ticker: auditor.TickerConfig{Every: time.Second, Limit: 100, Wait: 5 * time.Second},
@@ -254,11 +286,12 @@ type Clients struct {
 // sends, as Python holds it, and how long a boot read may take before the
 // verdict is unread (edge.Config).
 type EdgeConfig struct {
-	Address  string
-	Listener net.Listener
-	Upstream string
-	Token    string
-	BootWait time.Duration
+	Address     string
+	Listener    net.Listener
+	Upstream    string
+	Token       string
+	BootWait    time.Duration
+	BootAttempt time.Duration
 	// The routing snapshot the edge polls (edge.SnapshotConfig, E2): its URL
 	// on the upstream, empty for none; the manifest keys' Ed25519 public keys
 	// in unpadded base64url and their kids, each a comma-separated list in
@@ -332,6 +365,38 @@ func (c Config) valid() error {
 		return errors.New("service: an auditor member needs its subscriptions to the settle log and the record topic")
 	case c.MaxOutstanding < 1 || c.Ring <= 0 || c.Switch <= 0 || c.Stopping <= 0 || c.HandOff < 0:
 		return errors.New("service: a positive subscription bound, ring interval and stopping time, and a hand-off time")
+	}
+	return CheckSpanner(c)
+}
+
+// SpannerKeepaliveTime is the keepalive ping interval on the Spanner client's
+// gRPC connections, matching cloud.google.com/go/spanner's own default (120 s)
+// so pings stay within what Google's front end accepts without
+// ENHANCE_YOUR_CALM (too_many_pings).
+const SpannerKeepaliveTime = 120 * time.Second
+
+// CheckSpanner says what is wrong with the Spanner stall-hardening settings,
+// nil when nothing is: the client keepalive timeout is 0 (off) or under
+// SpannerKeepaliveTime; the switch read attempt is 0 (off) or under Switch;
+// and the edge's boot read attempt is 0 (off) or under BootWait
+// (DefaultBootWait when 0).
+func CheckSpanner(c Config) error {
+	bootWait := c.Edge.BootWait
+	if bootWait == 0 {
+		bootWait = edge.DefaultBootWait
+	}
+	switch {
+	case c.SpannerKeepaliveTimeout < 0 || c.SpannerKeepaliveTimeout >= SpannerKeepaliveTime:
+		return fmt.Errorf("service: the Spanner keepalive timeout is 0 or under %v, not %v",
+			SpannerKeepaliveTime, c.SpannerKeepaliveTimeout)
+	case c.SwitchAttempt < 0 || (c.SwitchAttempt > 0 && c.SwitchAttempt >= c.Switch):
+		return fmt.Errorf("service: the switch read attempt is 0 or under %v, not %v",
+			c.Switch, c.SwitchAttempt)
+	case c.Edge.BootWait < 0:
+		return fmt.Errorf("service: the edge's boot wait must not be negative, not %v", c.Edge.BootWait)
+	case c.Edge.BootAttempt < 0 || c.Edge.BootAttempt >= bootWait:
+		return fmt.Errorf("service: the edge's boot read attempt is 0 or under %v, not %v",
+			bootWait, c.Edge.BootAttempt)
 	}
 	return nil
 }
@@ -433,6 +498,29 @@ func (c Config) settle() settlelog.Settings {
 	s := c.publish()
 	s.Hedge = c.SettleHedge
 	return s
+}
+
+// spannerKeepaliveOption wraps grpc.WithKeepaliveParams so tests can check the
+// exact keepalive.ClientParameters passed by SpannerOptions.
+var spannerKeepaliveOption = grpc.WithKeepaliveParams
+
+// newEdge is edge.New; a test reads the edge's config through it.
+var newEdge = edge.New
+
+// SpannerOptions are the Spanner client's options for keepaliveTimeout: nil
+// when keepaliveTimeout is 0 (leaving spanner.NewClient at its own defaults),
+// else gRPC keepalive with SpannerKeepaliveTime (120 s) and that ACK timeout,
+// which gRPC also applies as Linux TCP_USER_TIMEOUT on each connection.
+func SpannerOptions(keepaliveTimeout time.Duration) []option.ClientOption {
+	if keepaliveTimeout <= 0 {
+		return nil
+	}
+	return []option.ClientOption{
+		option.WithGRPCDialOption(spannerKeepaliveOption(keepalive.ClientParameters{
+			Time:    SpannerKeepaliveTime,
+			Timeout: keepaliveTimeout,
+		})),
+	}
 }
 
 // PubSubOptions are the Pub/Sub client's options for a region: its
@@ -602,7 +690,8 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 	// (docs/runbooks/fastpath-alerts.md).
 	edgeAlert := func(kind, subject, what string) { writeAlertOf(alertOutput, subject, what, kind) }
 	decideShadow, decide := edgeDecide(cfg.Edge, cache, s, edgeAlert)
-	e, err := edge.New(edge.Config{Token: cfg.Edge.Token, Upstream: upstream, Boots: storeBoots{s}, BootWait: cfg.Edge.BootWait,
+	e, err := newEdge(edge.Config{Token: cfg.Edge.Token, Upstream: upstream, Boots: storeBoots{s},
+		BootWait: cfg.Edge.BootWait, BootAttempt: cfg.Edge.BootAttempt,
 		Clock: cfg.edgeClock, Transport: transport, Serving: p.serving, Snapshot: snapshot, Policy: policy,
 		Admitter:     &p.admitter,
 		DecideShadow: decideShadow, Decide: decide})
@@ -1038,7 +1127,7 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 	// The switch is read once before serving, and then every interval: a
 	// node that cannot read it admits for no workspace. The owner asks it
 	// as it makes each hold, and the front door before it routes.
-	sw := &workspaceSwitch{read: s.EnabledWorkspaces, every: cfg.Switch, clock: time.Now}
+	sw := &workspaceSwitch{read: s.EnabledWorkspaces, every: cfg.Switch, attempt: cfg.SwitchAttempt, clock: time.Now}
 	if err := p.readSwitch(cfg, sw); err != nil {
 		log.Print(err)
 	}
@@ -1245,6 +1334,9 @@ func (p *parts) auditor(cfg Config, c Clients, s *store.Store, settle *settlelog
 	if err != nil {
 		return err
 	}
+	startedAt := time.Now().UTC()
+	startupEnd := rt.InitTally(startedAt)
+	auditorDone := make(chan struct{})
 	sub := settlelog.Subscribe(c.PubSub, cfg.SettleSubscription, cfg.MaxOutstanding)
 	src := reporting{Source: auditor.FromSubscription(sub), fail: p.failing("auditor")}
 	// An auditor Spanner call under way past auditor.CommitStall, the
@@ -1254,7 +1346,15 @@ func (p *parts) auditor(cfg Config, c Clients, s *store.Store, settle *settlelog
 	// subscription asks again for every record the member held, so the other
 	// members take its leases, and the process exits (FailStop), which
 	// systemd starts again.
-	p.run("auditor", func(ctx context.Context) error { return rt.Run(ctx, src) })
+	p.run("auditor", func(ctx context.Context) error {
+		defer close(auditorDone)
+		return rt.Run(ctx, src)
+	})
+	p.run("auditor tally", func(ctx context.Context) error {
+		runAuditorTally(ctx, rt, startedAt, startupEnd, auditorDone, time.Now, newRealTimer,
+			func(line string) { log.Print(line) })
+		return nil
+	})
 
 	tc := cfg.Ticker
 	tc.Store, tc.Log, tc.Region, tc.Clock = s, auditor.FromLog(settle), cfg.Region, time.Now
@@ -1408,7 +1508,7 @@ func (lo *localOwner) Authorize(ctx context.Context, _ string, req frontdoor.Own
 
 func (lo *localOwner) Heartbeat(ctx context.Context, _ string, req frontdoor.OwnerHeartbeat) (frontdoor.HeartbeatAnswer,
 	error) {
-	req.Hash, req.Basis = slices.Clone(req.Hash), slices.Clone(req.Basis)
+	req.Hash, req.Basis, req.Counts = slices.Clone(req.Hash), slices.Clone(req.Basis), req.Counts.Clone()
 	return callLocal(ctx, lo, func(l *frontdoor.Local) frontdoor.HeartbeatAnswer { return l.Heartbeat(ctx, req) })
 }
 
@@ -1529,15 +1629,86 @@ func ownerTallyLine(t owner.Tally, c settlelog.Calls) string {
 // full record was acknowledged, the longest wait for one, and those past
 // the publish's share, which took from the owner's and the peer's waits;
 // the calls to owners and peers the budget left less than their wait that
-// did not answer, kept as no evidence; and the terminals answered Failed,
-// by why: the publish not acknowledged in time or failed, the gateway's
-// request ended, the owner answered Failed, the drain log's append failed,
-// or a refused append's disposition read failed.
+// did not answer, kept as no evidence; and the answers returned Failed, by
+// why: the publish not acknowledged in time or failed, the gateway's request
+// ended, the owner answered Failed, the drain log's append failed, a refused
+// append's disposition read failed, or an owner's admitted envelope failed
+// OpenWith.
 func frontDoorTallyLine(t frontdoor.Tally) string {
 	f := t.Failed
 	return fmt.Sprintf("fastpath front door: published=%d publish_max_ms=%d published_late=%d calls_short=%d "+
 		"failed_publish_timeout=%d failed_publish_error=%d failed_gone=%d failed_owner=%d failed_append=%d "+
-		"failed_disposition=%d",
+		"failed_disposition=%d failed_admit_envelope=%d",
 		t.Published, t.PublishMax.Milliseconds(), t.PublishedLate, t.Short, f.PublishTimeout, f.PublishError, f.Gone,
-		f.Owner, f.Append, f.Disposition)
+		f.Owner, f.Append, f.Disposition, f.AdmitEnvelope)
 }
+
+// auditorTallyGrace delays each aligned 1-minute auditor summary past
+// auditor.StoreDeadline (15 s) plus a 5 s skew margin so in-flight commits
+// from that minute normally publish before its bucket is emitted.
+const auditorTallyGrace = 20 * time.Second
+
+func newRealTimer(d time.Duration) (<-chan time.Time, func()) {
+	t := time.NewTimer(d)
+	return t.C, func() { t.Stop() }
+}
+
+// runAuditorTally emits each aligned 1-minute auditor summary after
+// auditorTallyGrace (including quiet minutes) using the startedAt and
+// startupEnd captured synchronously before starting Runtime.Run. When ctx ends
+// or auditorDone closes, it waits for auditorDone before flushing any
+// remaining buckets via FlushTally.
+func runAuditorTally(ctx context.Context, rt *auditor.Runtime, startedAt, startupEnd time.Time,
+	auditorDone <-chan struct{}, now func() time.Time,
+	newTimer func(time.Duration) (<-chan time.Time, func()), emit func(string)) {
+	flush := func() {
+		<-auditorDone
+		for _, t := range rt.FlushTally(now().UTC(), startedAt) {
+			emit(auditorTallyLine(t))
+		}
+	}
+	nextEnd := startupEnd
+	first := true
+	for {
+		due := nextEnd.Add(auditorTallyGrace)
+		for {
+			cur := now().UTC()
+			if !cur.Before(due) {
+				break
+			}
+			ch, stop := newTimer(due.Sub(cur))
+			select {
+			case <-ctx.Done():
+				stop()
+				flush()
+				return
+			case <-auditorDone:
+				stop()
+				flush()
+				return
+			case <-ch:
+				stop()
+			}
+		}
+		select {
+		case <-ctx.Done():
+			flush()
+			return
+		case <-auditorDone:
+			flush()
+			return
+		default:
+		}
+		periodS := int64(60)
+		if first {
+			periodS = min(59, max(0, int64(startupEnd.Sub(startedAt).Seconds())))
+			first = false
+		}
+		emit(auditorTallyLine(rt.TakeTally(nextEnd, now().UTC(), periodS, periodS == 60)))
+		nextEnd = nextEnd.Add(time.Minute)
+	}
+}
+
+// auditorTallyLine formats the auditor's aligned 1-minute summary line by
+// delegating directly to auditor.Tally.Line.
+func auditorTallyLine(t auditor.Tally) string { return t.Line() }

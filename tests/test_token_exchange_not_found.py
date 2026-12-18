@@ -17,7 +17,7 @@ from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.routes import token_exchange_not_found as nf
 
-PAGE = b'<!doctype html><html lang="en"><head><title>Page not found | New York Token Exchange</title></head></html>'
+PAGE = b'<!doctype html><html lang="en"><head><title>Page not found | NY Token Exchange</title></head></html>'
 
 
 class Clock:
@@ -174,6 +174,7 @@ def test_before_any_good_read_a_plain_page_is_served() -> None:
     page = nf.NewYorkNotFound(read=reads, clock=clock)
     assert asyncio.run(page.body()) == nf.FALLBACK
     assert b'<meta name="robots" content="noindex">' in nf.FALLBACK
+    assert b"<title>Page not found | NY Token Exchange</title>" in nf.FALLBACK
     clock.now += nf.RETRY_SECONDS
     assert asyncio.run(page.body()) == PAGE
 

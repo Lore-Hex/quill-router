@@ -51,7 +51,26 @@ AUTHORIZATION_TYPED_COLUMNS = (
     "invocation_nonce",
     "gateway_request_id",
 )
+# Additional typed columns read beside AUTHORIZATION_TYPED_COLUMNS. Neither is
+# part of the authorize INSERT: zero_reap_at is a commit-timestamp column that
+# only zero-reap refund writers stamp, and finalized_generation_id is NULL at
+# admission.
+AUTHORIZATION_READ_ONLY_TYPED_COLUMNS = (
+    "zero_reap_at",
+    "finalized_generation_id",
+)
+AUTHORIZATION_READ_TYPED_COLUMNS = (
+    *AUTHORIZATION_TYPED_COLUMNS,
+    *AUTHORIZATION_READ_ONLY_TYPED_COLUMNS,
+)
 _TIMESTAMP_COLUMNS = ("started_at", "heartbeat_at")
+_REQUIRED_AUTHORIZATION_FIELDS: tuple[str, ...] = tuple(
+    item.name
+    for item in dataclasses.fields(GatewayAuthorization)
+    if item.init
+    and item.default is dataclasses.MISSING
+    and item.default_factory is dataclasses.MISSING
+)
 
 
 class AuthorizationDataError(ValueError):
@@ -98,13 +117,19 @@ def merge_authorization_typed_columns(
 
     A non-NULL typed value wins; a typed NULL falls back to the JSON payload.
     This preserves rows written payload-only by an older rolling revision.
+    zero_reap_at is never read from the payload: it comes only from its typed
+    commit-timestamp column.
     """
     merged = dict(payload or {})
-    for column in AUTHORIZATION_TYPED_COLUMNS:
+    merged.pop("zero_reap_at", None)
+    for column in (*AUTHORIZATION_TYPED_COLUMNS, "finalized_generation_id"):
         value = typed_columns.get(column)
         if value is None:
             continue
         merged[column] = _payload_timestamp(value) if column in _TIMESTAMP_COLUMNS else value
+    zero_reap_at = typed_columns.get("zero_reap_at")
+    if zero_reap_at is not None:
+        merged["zero_reap_at"] = _payload_timestamp(zero_reap_at)
     return merged
 
 
@@ -163,56 +188,154 @@ _INSERT_GATEWAY_AUTHORIZATION_SQL = (
     ")"
 )
 
+_INSERT_GATEWAY_AUTHORIZATION_WITH_LEASE_SQL = (
+    "INSERT INTO tr_gateway_authorization ("
+    "authorization_id, workspace_id, key_hash, reservation_id, model_id, "
+    "provider, usage_type, estimated_microdollars, settled, created_at, "
+    "terminal_at, payload, idempotency_fingerprint, finalization_outcome, "
+    "finalized_cost_microdollars, started_at, heartbeat_seq, heartbeat_at, "
+    "heartbeat_hash, selected_endpoint_id, delivered_usage, pricing_snapshot, "
+    "stage_d_boot_kid, invocation_nonce, gateway_request_id, lease_id"
+    ") VALUES ("
+    "@authorization_id, @workspace_id, @key_hash, @reservation_id, @model_id, "
+    "@provider, @usage_type, @estimated_microdollars, false, @created_at, "
+    "NULL, @payload, @idempotency_fingerprint, @finalization_outcome, "
+    "@finalized_cost_microdollars, @started_at, @heartbeat_seq, @heartbeat_at, "
+    "@heartbeat_hash, @selected_endpoint_id, @delivered_usage, @pricing_snapshot, "
+    "@stage_d_boot_kid, @invocation_nonce, @gateway_request_id, @lease_id"
+    ")"
+)
+
+_SELECT_LEASE_ADMIT_GUARD_SQL = (
+    "/* fastpath_lease_admit_check */ SELECT retire_at, admit_floor "
+    "FROM tr_lease WHERE workspace_id=@workspace_id AND lease_id=@lease_id"
+)
+
+LEASE_ADMIT_MISSING = "lease_missing"
+LEASE_ADMIT_RETIRED = "lease_retired"
+LEASE_ADMIT_FLOOR = "lease_admit_floor"
+
+
+def _timestamp_ns(value: Any) -> int:
+    parsed = _authorization_timestamp_from_payload(value)
+    to_pb = getattr(parsed, "timestamp_pb", None)
+    if callable(to_pb):
+        stamp = to_pb()
+        return int(stamp.seconds) * 1_000_000_000 + int(stamp.nanos)
+    delta = parsed - datetime(1970, 1, 1, tzinfo=UTC)
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1_000
+
+
+def check_lease_admit_tx(
+    transaction: Any,
+    param_types: Any,
+    *,
+    workspace_id: str,
+    lease_id: str,
+    created_at: Any,
+) -> str | None:
+    """Read the lease row by key inside the admitting transaction.
+
+    Returns None when the lease row exists, retire_at is NULL, and created_at
+    is not before admit_floor when set; otherwise returns the refusal reason.
+    """
+    rows = list(
+        transaction.execute_sql(
+            _SELECT_LEASE_ADMIT_GUARD_SQL,
+            params={"workspace_id": workspace_id, "lease_id": lease_id},
+            param_types={
+                "workspace_id": param_types.STRING,
+                "lease_id": param_types.STRING,
+            },
+        )
+    )
+    if not rows:
+        return LEASE_ADMIT_MISSING
+    retire_at, admit_floor = rows[0]
+    if retire_at is not None:
+        return LEASE_ADMIT_RETIRED
+    if admit_floor is not None and _timestamp_ns(created_at) < _timestamp_ns(admit_floor):
+        return LEASE_ADMIT_FLOOR
+    return None
+
 
 def insert_gateway_authorization(
-    transaction: Any, param_types: Any, authorization: GatewayAuthorization, *, created_at: Any,
+    transaction: Any,
+    param_types: Any,
+    authorization: GatewayAuthorization,
+    *,
+    created_at: Any,
+    lease_id: str | None = None,
 ) -> None:
     sql, params, types = gateway_authorization_insert_statement(
-        param_types, authorization, created_at=created_at
+        param_types, authorization, created_at=created_at, lease_id=lease_id,
     )
     transaction.execute_update(sql, params=params, param_types=types)
 
 
+def _authorization_payload_json(
+    authorization: GatewayAuthorization,
+    *,
+    exclude: tuple[str, ...] = (),
+) -> str:
+    """Serialize an authorization's JSON payload without the typed-only zero-reap mark."""
+    if authorization.zero_reap_at is None and not exclude:
+        return json_body(authorization)
+    payload = json.loads(json_body(authorization))
+    payload.pop("zero_reap_at", None)
+    for key in exclude:
+        payload.pop(key, None)
+    return json_body(payload)
+
+
 def gateway_authorization_insert_statement(
-    param_types: Any, authorization: GatewayAuthorization, *, created_at: Any,
+    param_types: Any,
+    authorization: GatewayAuthorization,
+    *,
+    created_at: Any,
+    lease_id: str | None = None,
 ) -> DmlStatement:
     """Insert active authorization state in the caller's billing transaction."""
     typed = authorization_typed_columns(dataclasses.asdict(authorization))
-    return (
-        _INSERT_GATEWAY_AUTHORIZATION_SQL,
-        {
-            "authorization_id": authorization.id,
-            "workspace_id": authorization.workspace_id,
-            "key_hash": authorization.key_hash,
-            "reservation_id": authorization.credit_reservation_id,
-            "model_id": authorization.model_id,
-            "provider": authorization.provider,
-            "usage_type": str(authorization.usage_type),
-            "estimated_microdollars": int(authorization.estimated_microdollars),
-            "created_at": created_at,
-            "payload": json_body(authorization),
-            **typed,
-        },
-        {
-            "authorization_id": param_types.STRING,
-            "workspace_id": param_types.STRING,
-            "key_hash": param_types.STRING,
-            "reservation_id": param_types.STRING,
-            "model_id": param_types.STRING,
-            "provider": param_types.STRING,
-            "usage_type": param_types.STRING,
-            "estimated_microdollars": param_types.INT64,
-            "created_at": param_types.TIMESTAMP,
-            "payload": param_types.STRING,
-            **authorization_typed_param_types(param_types),
-        },
-    )
+    params: dict[str, Any] = {
+        "authorization_id": authorization.id,
+        "workspace_id": authorization.workspace_id,
+        "key_hash": authorization.key_hash,
+        "reservation_id": authorization.credit_reservation_id,
+        "model_id": authorization.model_id,
+        "provider": authorization.provider,
+        "usage_type": str(authorization.usage_type),
+        "estimated_microdollars": int(authorization.estimated_microdollars),
+        "created_at": created_at,
+        "payload": _authorization_payload_json(authorization),
+        **typed,
+    }
+    types: dict[str, Any] = {
+        "authorization_id": param_types.STRING,
+        "workspace_id": param_types.STRING,
+        "key_hash": param_types.STRING,
+        "reservation_id": param_types.STRING,
+        "model_id": param_types.STRING,
+        "provider": param_types.STRING,
+        "usage_type": param_types.STRING,
+        "estimated_microdollars": param_types.INT64,
+        "created_at": param_types.TIMESTAMP,
+        "payload": param_types.STRING,
+        **authorization_typed_param_types(param_types),
+    }
+    if lease_id is None:
+        return (_INSERT_GATEWAY_AUTHORIZATION_SQL, params, types)
+    params["lease_id"] = lease_id
+    types["lease_id"] = param_types.STRING
+    return (_INSERT_GATEWAY_AUTHORIZATION_WITH_LEASE_SQL, params, types)
 
 
 def read_gateway_authorization(
     reader: Any,
     param_types: Any,
     authorization_id: str,
+    *,
+    require_reservation_match: bool = False,
 ) -> GatewayAuthorization | None:
     rows = list(
         reader.execute_sql(
@@ -221,7 +344,8 @@ def read_gateway_authorization(
             "created_at, payload, idempotency_fingerprint, finalization_outcome, "
             "finalized_cost_microdollars, started_at, heartbeat_seq, heartbeat_at, "
             "heartbeat_hash, selected_endpoint_id, delivered_usage, pricing_snapshot, "
-            "stage_d_boot_kid, invocation_nonce, gateway_request_id "
+            "stage_d_boot_kid, invocation_nonce, gateway_request_id, "
+            "zero_reap_at, finalized_generation_id "
             "FROM tr_gateway_authorization "
             "WHERE authorization_id=@authorization_id",
             params={"authorization_id": authorization_id},
@@ -244,14 +368,60 @@ def read_gateway_authorization(
         payload,
         *typed_values,
     ) = rows[0]
-    typed = dict(zip(AUTHORIZATION_TYPED_COLUMNS, typed_values, strict=True))
+    typed = dict(zip(AUTHORIZATION_READ_TYPED_COLUMNS, typed_values, strict=True))
+    zero_reap_at = typed.get("zero_reap_at")
+    zero_reap_at_str = _timestamp_string(zero_reap_at) if zero_reap_at is not None else None
+    typed_reservation_id = (
+        str(reservation_id) if reservation_id is not None else None
+    )
     if payload:
-        authorization = _authorization_from_payload(
-            json.dumps(merge_authorization_typed_columns(json.loads(payload), typed))
-        )
+        if require_reservation_match:
+            try:
+                decoded = json.loads(payload)
+            except (json.JSONDecodeError, RecursionError, TypeError, ValueError) as exc:
+                raise AuthorizationDataError(
+                    "authorization payload unreadable for reservation consistency check"
+                ) from exc
+            if not isinstance(decoded, Mapping):
+                raise AuthorizationDataError(
+                    "authorization payload must be a JSON object for reservation consistency check"
+                )
+            decoded_keys = decoded.keys()
+            missing_fields = [
+                field for field in _REQUIRED_AUTHORIZATION_FIELDS if field not in decoded_keys
+            ]
+            if missing_fields:
+                raise AuthorizationDataError(
+                    "authorization payload missing required fields for reservation consistency check: "
+                    + ", ".join(missing_fields)
+                )
+            if not isinstance(decoded["usage_type"], str):
+                raise AuthorizationDataError(
+                    "authorization payload usage_type must be a string for reservation consistency check"
+                )
+            if row_id is None or not isinstance(decoded["id"], str) or decoded["id"] != str(row_id):
+                raise AuthorizationDataError(
+                    "authorization typed authorization_id disagrees with payload id"
+                )
+            authorization = _authorization_from_payload(
+                json.dumps(merge_authorization_typed_columns(decoded, typed))
+            )
+            if typed_reservation_id != authorization.credit_reservation_id:
+                raise AuthorizationDataError(
+                    "authorization typed reservation_id disagrees with payload credit_reservation_id"
+                )
+        else:
+            authorization = _authorization_from_payload(
+                json.dumps(merge_authorization_typed_columns(json.loads(payload), typed))
+            )
         authorization.settled = bool(settled)
         authorization.created_at = _timestamp_string(created_at)
+        authorization.zero_reap_at = zero_reap_at_str
         return authorization
+    if require_reservation_match:
+        raise AuthorizationDataError(
+            "authorization payload missing for reservation consistency check"
+        )
     merged = merge_authorization_typed_columns(None, typed)
     return GatewayAuthorization(
         id=str(row_id),
@@ -270,6 +440,7 @@ def read_gateway_authorization(
         idempotency_fingerprint=merged.get("idempotency_fingerprint"),
         finalization_outcome=merged.get("finalization_outcome"),
         finalized_cost_microdollars=merged.get("finalized_cost_microdollars"),
+        finalized_generation_id=merged.get("finalized_generation_id"),
         started_at=merged.get("started_at"),
         heartbeat_seq=merged.get("heartbeat_seq"),
         heartbeat_at=merged.get("heartbeat_at"),
@@ -280,6 +451,7 @@ def read_gateway_authorization(
         stage_d_boot_kid=merged.get("stage_d_boot_kid"),
         invocation_nonce=merged.get("invocation_nonce"),
         gateway_request_id=merged.get("gateway_request_id"),
+        zero_reap_at=zero_reap_at_str,
     )
 
 
@@ -347,10 +519,9 @@ def gateway_authorization_settled_statement(
 ) -> DmlStatement:
     """Build typed finalization, preserving live heartbeat facts in SQL."""
     typed = authorization_typed_columns(dataclasses.asdict(authorization))
-    payload = json.loads(json_body(authorization))
-    for column in _AUTHORIZATION_HEARTBEAT_FIELDS:
-        payload.pop(column, None)
-    serialized_payload = json_body(payload)
+    serialized_payload = _authorization_payload_json(
+        authorization, exclude=_AUTHORIZATION_HEARTBEAT_FIELDS,
+    )
     payload_error = "settled @payload must be a nonempty JSON object without heartbeat keys"
     try:
         payload_object = json.loads(serialized_payload)
@@ -384,6 +555,54 @@ def gateway_authorization_settled_statement(
             "finalized_cost_microdollars": param_types.INT64,
             "gateway_request_id": param_types.STRING,
         },
+    )
+
+
+def gateway_authorization_zero_reap_settle_statement(
+    param_types: Any, authorization: GatewayAuthorization,
+) -> DmlStatement:
+    """Attach a delayed settle's generation facts to a zero-reaped row once."""
+    generation_id = authorization.finalized_generation_id
+    if not generation_id:
+        raise ValueError("zero-reap settle update requires finalized_generation_id")
+    serialized_payload = _authorization_payload_json(authorization)
+    return (
+        "UPDATE tr_gateway_authorization SET payload=@payload, "
+        "finalized_generation_id=@finalized_generation_id, "
+        "gateway_request_id=COALESCE(gateway_request_id, @gateway_request_id) "
+        "WHERE authorization_id=@authorization_id AND settled=true "
+        "AND zero_reap_at IS NOT NULL AND finalized_generation_id IS NULL",
+        {
+            "authorization_id": authorization.id,
+            "payload": serialized_payload,
+            "finalized_generation_id": generation_id,
+            "gateway_request_id": authorization.gateway_request_id,
+        },
+        {
+            "authorization_id": param_types.STRING,
+            "payload": param_types.STRING,
+            "finalized_generation_id": param_types.STRING,
+            "gateway_request_id": param_types.STRING,
+        },
+    )
+
+
+def gateway_authorization_zero_reap_mark_statement(
+    param_types: Any,
+    authorization_id: str,
+) -> DmlStatement:
+    """Stamp zero_reap_at with the commit timestamp.
+
+    Must run after every other read or write of tr_gateway_authorization in the
+    transaction because storing a commit timestamp forbids later table reads.
+    """
+    return (
+        "UPDATE tr_gateway_authorization "
+        "SET zero_reap_at=PENDING_COMMIT_TIMESTAMP() "
+        "WHERE authorization_id=@authorization_id AND settled=true "
+        "AND zero_reap_at IS NULL AND finalized_generation_id IS NULL",
+        {"authorization_id": authorization_id},
+        {"authorization_id": param_types.STRING},
     )
 
 

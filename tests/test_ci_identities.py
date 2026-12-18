@@ -250,6 +250,7 @@ def test_direct_provider_secret_list_is_well_formed() -> None:
     # The enclave's rollout preflight failed on this key when its grant was
     # forgotten (it was added to the enclave by hand, without one).
     assert "trustedrouter-lyber-api-key" in secrets
+    assert "trustedrouter-general-reasoning-api-key" in secrets
     # Provider credentials only: no prompt, device key, gateway token or ACME key.
     assert not [secret for secret in secrets if re.search(r"prompt|device-keys|internal-gateway|acme", secret)]
 
@@ -272,7 +273,11 @@ def test_enclave_and_deploy_readers_come_from_the_one_provider_list() -> None:
     excluded = re.search(r'if !\(pair\[0\] == "deploy" && contains\(\[(.*?)\], pair\[1\]\)\)', block)
     assert excluded is not None
     ids = re.findall(r'"([^"]+)"', excluded[1])
-    assert set(ids) == {"trustedrouter-perceptron-inc-api-key", "trustedrouter-doubleword-api-key"}
+    assert set(ids) == {
+        "trustedrouter-perceptron-inc-api-key", "trustedrouter-doubleword-api-key",
+        "trustedrouter-hetzner-api-key", "trustedrouter-lithosai-api-key",
+        "trustedrouter-onton-api-key", "trustedrouter-general-reasoning-api-key",
+    }
     grants = (ROOT / "scripts/deploy/secrets.sh").read_text()
     assert all(f'grant_tr_deploy_secret_access "{resource_id}"' not in grants for resource_id in ids)
     assert re.findall(r"^  role\s*=\s*(.+)$", block, re.MULTILINE) == ['"roles/secretmanager.secretAccessor"']

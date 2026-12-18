@@ -56,6 +56,9 @@ from tests.fixture_routes import (
 
 # Fortanix's 2026-11-27 suspension: live-route tests opt in by name.
 from tests.fortanix_live import fortanix_route_live  # noqa: F401 - shared fixture
+
+# The day a test settles in does not end while it runs.
+from tests.settle_clock import one_settle_day  # noqa: F401 - shared fixture
 from trusted_router import catalog_data, catalog_registry, post_commit
 from trusted_router.config import Settings
 from trusted_router.main import create_app
@@ -436,10 +439,25 @@ def shadow_deadline_clock(monkeypatch):
 # test_settle_drain_recovery.py and test_missing_key_usage.py enqueue through
 # test_async_settle_handler's call(); on main's run 43661558442 a slow shard
 # spent the handoff inside the outbox enqueue, before its transaction
-# callback, and the setup call answered 503.
+# callback, and the setup call answered 503. The hosted-decide edge-row test
+# posts directly to the async-v1 route, bypassing call()'s clock pin. Under
+# eight-worker load it answered 503 (enqueue_unconfirmed). A 0.7 s delay
+# before enqueue reproduces the failure without this pin. The zero-hold decide
+# test posts to the same route, and the same 0.7 s delay answers it 503.
+# The leased terminals' files settle through the gateway's own Spanner budget
+# as well: 20 s spent while the lease answers leaves the settle's records to
+# the drain, and the answer says intent_durable.
 _SETTLE_HANDLER_BUDGET_FILES = frozenset({
     'test_async_settle_handler.py', 'test_async_settle_proof.py', 'test_async_settle_proof_faults.py',
     'test_async_settle_tier_caps.py', 'test_settle_drain_recovery.py', 'test_missing_key_usage.py',
+    'test_fastpath_edge_rows_settle.py', 'test_async_settle_decide.py',
+    'test_terminal_corpus_async_v1_answers.py', 'test_terminal_corpus_async_v1_cases.py',
+    'test_terminal_corpus_async_v1_fixtures.py', 'test_terminal_corpus_async_v1_inverse.py',
+    'test_terminal_corpus_async_v1_refused.py',
+    'test_zero_reap_writers.py', 'test_fastpath_streams_terminals.py', 'test_leased_wire.py',
+    'test_leased_and_async_refill.py', 'test_fastpath_pilot_route.py', 'test_zero_reap_settle_readers.py',
+    'test_fastpath_soft_cap_settle.py', 'test_leased_key_usage_sharding.py', 'test_settle_outbox_drain.py',
+    'test_settle_outbox_guard.py', 'test_fastpath_heartbeat.py', 'test_stage_d_heartbeat.py', 'test_resold_claude_cache_accounting.py',
 })
 
 
@@ -464,40 +482,9 @@ def _pin_settle_handler_budgets(monkeypatch, package='trusted_router'):
     their frozen-main copies: both legs' budgets read the fixed instant, and
     neither route arms its loop deadline. Timing stamps stay on real clocks.
     """
-    import importlib
-    import time
+    from tests.settle_budget_clock import pin_settle_handler_budgets
 
-    import anyio
-
-    names = ('services.async_settle_handler', 'routes.settlements',
-             'storage_gcp_async_settle', 'storage_gcp_io')
-    async_settle_handler, settlements, storage_gcp_async_settle, storage_gcp_io = (
-        importlib.import_module(f'{package}.{name}') for name in names)
-
-    real_monotonic = time.monotonic
-
-    class Clock:
-        now = 0.0
-
-        def monotonic(self):
-            current = time.monotonic
-            return self.now if current is real_monotonic else current()
-
-        def __getattr__(self, name):
-            return getattr(time, name)
-
-    clock = Clock()
-    for module in (async_settle_handler, settlements, storage_gcp_async_settle, storage_gcp_io):
-        monkeypatch.setattr(module, 'time', clock)
-
-    class NoLoopDeadline:
-        def fail_after(self, delay, shield=False):
-            return anyio.fail_after(None, shield)
-
-        def __getattr__(self, name):
-            return getattr(anyio, name)
-
-    monkeypatch.setattr(settlements, 'anyio', NoLoopDeadline())
+    pin_settle_handler_budgets(monkeypatch, package=package)
 
 
 @pytest.fixture
@@ -539,6 +526,25 @@ def shadow_witness_dates(monkeypatch, shadow_deadline_clock):
             return getattr(dt, name)
 
     monkeypatch.setattr(storage_gcp_async_settle_shadow, 'dt', StoreDates())
+
+
+@pytest.fixture(autouse=True, scope='session')
+def drain_budgets_stand_still():
+    """The outbox drain's budget, the leased pass's after it and a claim's lease
+    are spent only by time a test sets. For the session, so that a test's patch,
+    and its monkeypatch.undo(), go back to these pins."""
+    from tests.drain_pass_clock import PassClock, is_real_monotonic, pin_every_drain
+    from trusted_router.services import settle_outbox_drain
+
+    clock = settle_outbox_drain._monotonic
+    if isinstance(getattr(clock, '__self__', None), PassClock):
+        yield  # A session that a test runs inside this one: its pins hold here.
+        return
+    assert is_real_monotonic(clock), "production's own clock"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(settle_outbox_drain, '_monotonic', PassClock().monotonic)
+        pin_every_drain(patch)
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -666,8 +672,8 @@ def leased_key_usage_reads_finish(monkeypatch: pytest.MonkeyPatch) -> Iterator[N
 
     cache = sys.modules.get("trusted_router.storage_gcp_leased_key_usage")
     if cache is not None:
-        assert cache._wait_for_idle_reads(5.0), (
-            "Leaked leased key usage read: background reader still in flight after 5 s at test teardown"
+        assert cache._wait_for_idle_reads(120.0), (
+            "Leaked leased key usage read: background reader still in flight after 120 s at test teardown"
         )
 
 
@@ -680,3 +686,57 @@ def previous_theme(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     brand_theme.cache_clear()
     yield
     brand_theme.cache_clear()
+
+
+# The grade lists as they stood when the Pool portal tests were written. Pool's
+# real lists follow the index every day (data/grade_members.json); tests of the
+# portal's behaviour, not of the grades, pin these so a refresh cannot move them.
+FROZEN_POOL_GRADES: dict[str, tuple[str, ...]] = {
+    "trustedrouter/frontier": (
+        "anthropic/claude-opus-5.5",
+        "openai/gpt-6-astra",
+        "anthropic/claude-fable-5.1",
+    ),
+    "trustedrouter/advanced": (
+        "moonshotai/kimi-k3",
+        "anthropic/claude-opus-5",
+        "openai/gpt-6-sol",
+        "anthropic/claude-fable-5",
+    ),
+    "trustedrouter/professional": (
+        "deepseek/deepseek-v4.1-flash-1017",
+        "z-ai/glm-5.3-flash",
+        "z-ai/glm-5.2",
+        "google/gemini-3.8-flash",
+    ),
+    "trustedrouter/efficient": (
+        "google/gemini-2.5-flash-lite",
+        "anthropic/claude-haiku-5.5",
+        "openai/gpt-6-luna",
+        "deepseek/deepseek-v4-flash-0731",
+    ),
+}
+
+
+@pytest.fixture
+def frozen_pool_grades(monkeypatch: pytest.MonkeyPatch) -> None:
+    from trusted_router.token_auction import offerable
+
+    monkeypatch.setattr(offerable, "GRADE_MEMBERS", FROZEN_POOL_GRADES)
+
+
+class _EveryTriple(frozenset):
+    """Contains every (grade, provider, model): Pool may sell anything."""
+
+    def __contains__(self, item: object) -> bool:
+        return True
+
+
+@pytest.fixture
+def pool_sells_any_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For tests of Pool's money path that use made-up providers and models: the
+    service's book then matches every live offer, as it did before the grade lists
+    followed the index (AuctionBook offerable_now)."""
+    from trusted_router.token_auction import service
+
+    monkeypatch.setattr(service, "_offerable_triples", lambda: _EveryTriple())

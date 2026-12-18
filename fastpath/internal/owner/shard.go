@@ -24,9 +24,10 @@ type ShardKey struct {
 // room, with pending put back, falls below LowWater, the owner asks Spanner
 // for another lease: one ask outstanding per shard, and none sooner than
 // Cooldown after the last. Its size is what the shard charged over the last
-// Horizon, plus what its leases' open holds hold and buffer, between Min and
-// Max. A lease that has admitted nothing for IdleAfter, or is MaxLife old,
-// admits nothing more (Close).
+// Horizon, plus what its leases' open holds hold and buffer, plus twice the
+// need of a request no lease took, between Min and Max. A lease that has
+// admitted nothing for IdleAfter, or is MaxLife old, admits nothing more
+// (Close).
 type TopUps struct {
 	LowWater  int64
 	Cooldown  time.Duration
@@ -212,8 +213,10 @@ func (o *Owner) Retire() {
 
 // topUp asks for another lease for the shard once its room is below the
 // low-water mark, a request found no lease to take it (unmet, with need, the
-// request's estimate and buffer, which the lease is sized for too), or an
-// ask's answer was lost, room or not; one ask at a time, none within the
+// request's estimate and buffer), or an ask's answer was lost, room or not;
+// the lease is sized for the unmet request and as much again, since a
+// conversation's next request is a little larger than its last, and a lease
+// of the last one's size would never take it; one ask at a time, none within the
 // cooldown of the last, none once the owner stops, and none for a workspace
 // the switch does not enable, asked as the ask is made: a lost ask waits
 // for it to be on again. The grant is a Spanner transaction off the
@@ -258,7 +261,7 @@ func (o *Owner) topUp(key ShardKey, unmet bool, need int64) {
 		return
 	}
 	if req == nil {
-		amount := min(max(sat(sat(charged, needs), need), t.Min), t.Max)
+		amount := min(max(sat(sat(charged, needs), sat(need, need)), t.Min), t.Max)
 		req = &store.GrantRequest{Workspace: key.Workspace, LeaseID: store.NewLeaseID(), Region: key.Region,
 			WorkspaceShard: key.Shard, Owner: o.who(), Amount: amount, KeyStatusVersion: o.cfg.KeyStatus}
 	}

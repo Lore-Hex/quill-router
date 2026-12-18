@@ -1209,7 +1209,7 @@ func decoded(l Lease) map[string]any {
 
 // notDecoded are tr_lease's columns Lease does not carry: the store reads
 // them where it needs them.
-var notDecoded = []string{"revoked_at", "retire_at"}
+var notDecoded = []string{"revoked_at", "retire_at", "admit_floor"}
 
 // checkDecoded holds a decoded lease to the walk's expectations for its
 // row, every field of it the test reads (decoded), and requires those to
@@ -1681,6 +1681,7 @@ func (w *walker) leaseWant() leaseWant {
 		"boundary_publish_time": spanner.NullTime{},
 		"drained_by":            spanner.NullString{StringVal: w.drainedBy, Valid: w.drainedBy != ""},
 		"closed_at":             spanner.NullTime{}, "close_kind": spanner.NullString{}, "retire_at": spanner.NullTime{},
+		"admit_floor": spanner.NullTime{},
 	}
 	// An audit fault's commit revokes the lease's renewal; revoked_at is the
 	// time of a front door's revocation, which the walk never makes, so it

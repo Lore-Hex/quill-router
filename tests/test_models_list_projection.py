@@ -26,13 +26,14 @@ from trusted_router.routes import catalog as catalog_routes
 
 # OpenClaw rejects a provider catalog whose decoded body exceeds 4 MiB.
 OPENCLAW_DECODED_CATALOG_CAP = 4 * 1024 * 1024
-# Half that cap keeps room for catalog growth (617 models on 2026-08-24, 657
-# on 2026-10-12). The per-row figure fails if per-route arrays come back,
-# whatever the model count; rows averaged about 2.1 KB when this was written.
-DEFAULT_LIST_BUDGET_BYTES = OPENCLAW_DECODED_CATALOG_CAP // 2
+# Keep 1 MiB of decoded headroom for larger live inventories. The per-row
+# guard still catches repeated metadata bloat independently of model count.
+DEFAULT_LIST_BUDGET_BYTES = OPENCLAW_DECODED_CATALOG_CAP - 1024 * 1024
 DEFAULT_LIST_BUDGET_BYTES_PER_ROW = 2_560
 OMITTED = {"endpoints", "provider_policy"}
-ORCHESTRATION = {"auto_candidates", "orchestration_primitive", "orchestration_role", "canonical_model_id"}
+ORCHESTRATION = {
+    "auto_candidates", "orchestration_primitive", "orchestration_role", "canonical_model_id",
+}
 IDENTITY = {"accept-encoding": "identity"}
 
 
@@ -92,6 +93,13 @@ def test_only_plain_models_omit_an_entirely_null_orchestration_block(extra: dict
         assert projected == metadata
     else:
         assert projected == {"route_kind": "model", "available_privacy_tier": None, "prepaid_available": False}
+
+
+@pytest.mark.parametrize("country", [None, "US"])
+def test_compact_list_keeps_jurisdiction_and_timestamp_fields(country: str | None) -> None:
+    fields = {"route_kind": "model", "required_provider_jurisdiction": country, "last_route_change_at": None}
+    row = {"trustedrouter": {**fields, **dict.fromkeys(ORCHESTRATION)}}
+    assert catalog_routes._list_model_shape(row)["trustedrouter"] == fields
 
 
 def test_default_list_omits_only_per_route_detail_and_fits_the_size_budget(

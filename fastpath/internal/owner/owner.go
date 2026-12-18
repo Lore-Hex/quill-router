@@ -118,6 +118,12 @@ type Config struct {
 	// left this off, and the next (PR 3), pinned once every member runs the
 	// first, sets it in the service's defaults.
 	RecordCeiling bool
+	// RecordFullHeartbeat has a stream's heartbeat records, its hold in a
+	// hand-off and its reap's full record state the token counts and endpoint
+	// the gateway sent with the heartbeat, if it sent any, and a reap's
+	// Outcome say which heartbeat it charged at. Off until every reader
+	// accepts the new fields, as RecordCeiling was.
+	RecordFullHeartbeat bool
 	// StarvedLeases is what the owner does with a starved shard's leases
 	// (starved.go): off (the zero value), log, or close. Logf is where it
 	// logs them; nil, log.Printf.
@@ -416,7 +422,12 @@ type hold struct {
 	// deadline (StreamReap); zero otherwise.
 	reapDeadline time.Time
 	snapSeq      int64
-	sent         *sent
+	// counts and endpoint are the last heartbeat's, as its record states them:
+	// none unless Config.RecordFullHeartbeat. The counts are never changed in
+	// place, so a reap or a hand-off may share them.
+	counts   *record.Counts
+	endpoint string
+	sent     *sent
 	// basis is what the hold's first heartbeat brought for a reap of it.
 	basis []byte
 	// endIndex is the hold's place in its lease's ends.
@@ -429,6 +440,10 @@ type decision struct {
 	kind   record.Kind
 	charge int64
 	sent   *sent
+	// snapSeq and snap are the heartbeat a reap charged at, for Outcome: none
+	// unless Config.RecordFullHeartbeat.
+	snapSeq int64
+	snap    *record.ReapSnapshot
 }
 
 // sent is a record handed over: its bytes, so a failure can republish the

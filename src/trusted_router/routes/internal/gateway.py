@@ -28,10 +28,10 @@ from dataclasses import replace
 from functools import lru_cache
 from itertools import product
 from time import perf_counter
-from typing import Any, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, BackgroundTasks, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
@@ -222,6 +222,7 @@ from trusted_router.services.receipt_key_collector import collect_receipt_keys
 from trusted_router.services.settle_outbox_apply import normalized_prompt_accounting
 from trusted_router.services.settle_outbox_drain import (
     drain_settle_outbox,
+    reconcile_expired_leases,
     spanner_settle_outbox,
 )
 from trusted_router.services.user_model_gateway_health import (
@@ -257,10 +258,14 @@ from trusted_router.storage_errors import (
     DeferredSettlementCapReached,
     LeasedOutcomeUnknown,
     StoreConflict,
+    ZeroReapAsyncIntentPresent,
+    ZeroReapAuthorizationSettled,
+    ZeroReapIntentConflict,
     conflict_store_error_types,
     is_transient_store_error,
     transient_store_error_types,
 )
+from trusted_router.storage_gcp_authorize import ReapPassResult
 from trusted_router.storage_gcp_io import spanner_rpc_budget
 from trusted_router.storage_gcp_settle_outbox import (
     ENQ_EXISTS_TERMINAL,
@@ -315,6 +320,9 @@ from trusted_router.web_fetch import (
 )
 from trusted_router.workspace_billing_gate import observe_reserve_pressure, reserve_under_pressure
 from trusted_router.workspace_origin_policy import POLICIES, eligible_candidates
+
+if TYPE_CHECKING:
+    from trusted_router.services.async_settle_handler import UnavailableReason
 
 logger = logging.getLogger(__name__)
 
@@ -756,6 +764,10 @@ def _heartbeat_gateway_sync(
     except (OverflowError, OSError, ValueError) as exc:
         shape_counts.heartbeat_not_taken("bad_started_at")
         raise api_error(400, "started_at_ms is invalid", ErrorType.BAD_REQUEST) from exc
+    counts = body.usage.canonical_counts()
+    if authorization.fastpath_envelope is not None and not _fastpath.counts_fit(counts):
+        shape_counts.heartbeat_not_taken("bad_usage")
+        raise api_error(400, "usage is too large", ErrorType.BAD_REQUEST)
     canonical_body = json.dumps(
         body.model_dump(exclude_none=True),
         sort_keys=True,
@@ -766,7 +778,7 @@ def _heartbeat_gateway_sync(
         seq=body.seq,
         started_at=started_at,
         selected_endpoint_id=body.selected_endpoint_id,
-        usage=body.usage.canonical_counts(),
+        usage=counts,
         heartbeat_hash=hashlib.sha256(canonical_body).hexdigest(),
         stream=body.stream,
         grace_seconds=settings.heartbeat_grace_seconds,
@@ -831,6 +843,7 @@ def _forward_leased_heartbeat(
         counts=body.usage.canonical_counts(),
         running=running,
         selected_endpoint_id=body.selected_endpoint_id,
+        send_fields=settings.fastpath_heartbeat_fields,
     )
     if forwarded.deadline is not None:
         return fastpath_heartbeat.epoch_millis(forwarded.deadline)
@@ -1579,6 +1592,10 @@ def _authorize_gateway_sync_impl(
                 with speculation_shadow.isolate("reason"):
                     speculation_shadow.reason("billing_paused")
             raise api_error(403, "billing_paused", ErrorType.FORBIDDEN) from exc
+        except LeasedOutcomeUnknown as exc:
+            raise api_error(
+                503, "Authorization unavailable; retry", ErrorType.SERVICE_UNAVAILABLE, headers={"Retry-After": "1"},
+            ) from exc
 
         if existing_authorization is not None:
             if (
@@ -1974,43 +1991,58 @@ def _authorize_gateway_sync_impl(
         # and the typed store then reserves nothing for it; any other answer,
         # or no front door, is today's path. Decided here, with the estimate,
         # the key's caps and the boot in hand, before any hold is taken.
-        admitted = _fastpath_admission(
-            settings,
-            workspace_id=workspace.id,
-            authorization_id=authorization_id,
-            # The lease holds the reservation; the row keeps the estimate.
-            estimate=reservation,
-            stream=bool(body.stream),
-            standard_endpoint_pricing=standard_endpoint_pricing,
-            # Every candidate priced in credits: a BYOK fallback books no
-            # credit usage today, and a lease would charge it.
-            credit_funded=has_credit_candidate
-            and all(UsageType.for_endpoint(e) == UsageType.CREDITS for _m, e in endpoint_candidates),
-            boot_verified=bool(boot_context["boot_verified"]),
-            boot_kid=boot_auth.kid if boot_auth is not None else None,
-            service_tier=body.service_tier,
-            # The edge's key.federated and workspace.federated, and its
-            # policy.monitor_key (fast-admission-widening.md section 4(c)).
-            federated=bool(workspace.federated_home or api_key.federated_home),
-            monitor_key=is_monitor_request,
-            # A lifetime cap, or spend windows fastpath_pilot_key_windows does
-            # not cover (e2-key-windows section 5; the edge policy carries it).
-            key_capped=_fastpath.pilot_key_capped(settings.fastpath_pilot_key_windows, api_key),
-            budget_strict=bool(api_key.budget_strict),
-            app_markup=app_markup_basis_points > 0,
-            # The leased settle writes its records, its resolved intent and
-            # its activity row in one commit: it needs the durable outboxes.
-            records_durable=_fastpath.records_durable(settings.settle_outbox_enabled, _typed_store),
-            # A stream joins only as docs/design/fast-admission-streams.md
-            # section 5.1 says: the enclave heartbeats it (Stage D ok, the
-            # boot declared it), the lease's snapshot reap matches Python's,
-            # and its hold is its ceiling, or its admission carries its
-            # estimate as its ceiling.
-            stage_d_reason=stage_d_reason,
-            heartbeat_declared=bool(boot_context.get("heartbeat_declared", False)),
-            hold_is_ceiling=reservation == estimate or stream_ceiling > 0,
-            ceiling=stream_ceiling,
-        )
+        try:
+            admitted = _fastpath_admission(
+                settings,
+                workspace_id=workspace.id,
+                authorization_id=authorization_id,
+                # The lease holds the reservation; the row keeps the estimate.
+                estimate=reservation,
+                stream=bool(body.stream),
+                standard_endpoint_pricing=standard_endpoint_pricing,
+                # Every candidate priced in credits: a BYOK fallback books no
+                # credit usage today, and a lease would charge it.
+                credit_funded=has_credit_candidate
+                and all(UsageType.for_endpoint(e) == UsageType.CREDITS for _m, e in endpoint_candidates),
+                boot_verified=bool(boot_context["boot_verified"]),
+                boot_kid=boot_auth.kid if boot_auth is not None else None,
+                service_tier=body.service_tier,
+                # The edge's key.federated and workspace.federated, and its
+                # policy.monitor_key (fast-admission-widening.md section 4(c)).
+                federated=bool(workspace.federated_home or api_key.federated_home),
+                monitor_key=is_monitor_request,
+                # A lifetime cap, or spend windows fastpath_pilot_key_windows does
+                # not cover (e2-key-windows section 5; the edge policy carries it).
+                key_capped=_fastpath.pilot_key_capped(settings.fastpath_pilot_key_windows, api_key),
+                budget_strict=bool(api_key.budget_strict),
+                app_markup=app_markup_basis_points > 0,
+                # The leased settle writes its records, its resolved intent and
+                # its activity row in one commit: it needs the durable outboxes.
+                records_durable=_fastpath.records_durable(settings.settle_outbox_enabled, _typed_store),
+                # A stream joins only as docs/design/fast-admission-streams.md
+                # section 5.1 says: the enclave heartbeats it (Stage D ok, the
+                # boot declared it), the lease's snapshot reap matches Python's,
+                # and its hold is its ceiling, or its admission carries its
+                # estimate as its ceiling.
+                stage_d_reason=stage_d_reason,
+                heartbeat_declared=bool(boot_context.get("heartbeat_declared", False)),
+                hold_is_ceiling=reservation == estimate or stream_ceiling > 0,
+                ceiling=stream_ceiling,
+            )
+        except _fastpath.MalformedLeaseId as exc:
+            # A Lease field that is present but malformed is never treated as
+            # absent: release the hold and answer 503 with Retry-After 1, as
+            # for a lease refusal, instead of writing an unguarded row.
+            _fastpath_release_after_failure(
+                settings, exc.admitted, authorization_id=authorization_id,
+                boot_kid=boot_auth.kid if boot_auth is not None else None,
+            )
+            raise api_error(
+                503,
+                "Authorization unavailable; retry",
+                ErrorType.SERVICE_UNAVAILABLE,
+                headers={"Retry-After": "1"},
+            ) from exc
 
         def release_after_error() -> None:
             if admitted is not None:
@@ -2091,19 +2123,35 @@ def _authorize_gateway_sync_impl(
                         if admitted is not None
                         else None
                     ),
+                    fastpath_lease_id=admitted.lease_id if admitted is not None else None,
                     lease_headroom_503=settings.fastpath_lease_headroom_503,
                     lease_headroom_floor=settings.fastpath_lease_headroom_503_floor_micro,
                 )
         except LeasedOutcomeUnknown as exc:
-            # The leased insert's outcome is unknown and could not be read
-            # back: the hold stays, so a row that landed keeps it and a
-            # replay is served under it; a row that did not land leaves the
-            # hold to end uncharged at its end of life. Only the slot goes.
-            logger.error(
-                "fastpath pilot hold kept, insert outcome unknown authorization_id=%s workspace_id=%s",
-                authorization_id,
-                workspace.id,
-            )
+            if not exc.commit_could_be_sent:
+                # A checked replay failed before any commit of this attempt
+                # could have been sent, so release only this attempt's fresh
+                # lease hold before asking the caller to retry; any existing
+                # authorization's hold stays untouched.
+                release_after_error()
+            elif admitted is not None:
+                # The leased insert's outcome is unknown and could not be read
+                # back, or a replay's reservation binding disagreed with its
+                # scope after a commit could have been sent: any lease hold
+                # stays, so a row that landed keeps it; a row that did not land
+                # leaves the hold to end uncharged at its end of life. Only the
+                # slot goes.
+                cause = (
+                    "replay reservation mismatch"
+                    if exc.reason == "replay_reservation_mismatch"
+                    else "insert outcome unknown"
+                )
+                logger.error(
+                    "fastpath pilot hold kept, %s authorization_id=%s workspace_id=%s",
+                    cause,
+                    authorization_id,
+                    workspace.id,
+                )
             raise api_error(
                 503, "Authorization unavailable; retry", ErrorType.SERVICE_UNAVAILABLE, headers={"Retry-After": "1"},
             ) from exc
@@ -2199,9 +2247,17 @@ def _authorize_gateway_sync_impl(
             # precheck can reject before the atomic idempotency check when the
             # original job consumed its budget. Recover only that exact hold;
             # neither path admitted a new reservation or provider call.
-            existing_authorization = _typed_store.get_typed_authorization_by_idempotency(
-                workspace.id, api_key.hash, request_idempotency_key,
-            )
+            try:
+                existing_authorization = _typed_store.get_typed_authorization_by_idempotency(
+                    workspace.id, api_key.hash, request_idempotency_key,
+                )
+            except LeasedOutcomeUnknown as exc:
+                # Neither outcome wrote an authorization row, so release any
+                # fresh lease hold before asking the caller to retry.
+                release_after_error()
+                raise api_error(
+                    503, "Authorization unavailable; retry", ErrorType.SERVICE_UNAVAILABLE, headers={"Retry-After": "1"},
+                ) from exc
             if _video_cross_region_replay_matches(
                 existing_authorization, workspace.id, api_key.hash,
                 fingerprint_body, request_idempotency_key,
@@ -2229,6 +2285,25 @@ def _authorize_gateway_sync_impl(
                 workspace, reservation=reservation, estimate=estimate, key_id=api_key.hash,
                 request_id=getattr(request.state, "request_id", None),
                 trace_id=_cloud_trace_id(request),
+            )
+        if outcome in AuthorizeOutcome.LEASE_REFUSAL_OUTCOMES:
+            # The keyed tr_lease check refused before any callback run finished
+            # its statements (before the commit mark was set; missing lease,
+            # retired lease, or created_at before admit_floor), so nothing was
+            # written. Give the hold back and answer 503 with Retry-After, as
+            # today's failed leased insert does.
+            release_after_error()
+            logger.warning(
+                "fastpath pilot leased insert refused reason=%s authorization_id=%s workspace_id=%s",
+                str(outcome),
+                authorization_id,
+                workspace.id,
+            )
+            raise api_error(
+                503,
+                "Authorization unavailable; retry",
+                ErrorType.SERVICE_UNAVAILABLE,
+                headers={"Retry-After": "1"},
             )
         if outcome == AuthorizeOutcome.INSUFFICIENT_CREDITS:
             record_free_credit_exhausted_safely(workspace.id)
@@ -2861,14 +2936,23 @@ def register(router: APIRouter) -> None:
     async def gateway_settle_outbox_drain(
         request: Request,
         settings: SettingsDep,
+        background_tasks: BackgroundTasks,
         limit: int = 100,
     ) -> dict[str, Any]:
         require_internal_gateway(request, settings)
+        unleased: list[ReapPassResult] = []
         result = await run_in_threadpool(
             drain_settle_outbox,
             limit,
             reap_snapshot_booking_enabled=settings.reap_snapshot_booking_enabled,
+            on_reaped=unleased.append,
             **({"settings": settings} if settings.settle_outbox_fast_drain_enabled else {}),
+        )
+        # Run the leased-row reconcile in a worker thread after the response is
+        # sent, outside the 300 s request deadline. Safe because the service
+        # runs with CPU always on (--no-cpu-throttling in scripts/deploy/rollout.sh).
+        background_tasks.add_task(
+            reconcile_expired_leases, settings, unleased=unleased[0] if unleased else None,
         )
         # Cloud Scheduler drives this on a cadence; the heartbeat makes that
         # cadence visible on /fleet so a silently-dead scheduler is seen.
@@ -4498,23 +4582,14 @@ def _settle_gateway_authorization(
         except Exception:  # noqa: S110 - diagnostic failure cannot affect billing
             pass
     shape_counts.older_settle(body, authorization, success=success)
-    if authorization.settled:
-        try:
-            _v2_capture_hook(settings, authorization, body, None, None, replay=True)
-        except Exception:  # noqa: S110 - observation entry cannot become a money failure
-            pass
-        if settings.async_settle_shadow_workspace_ids and authorization.workspace_id in settings.async_settle_shadow_workspace_ids:
-            try:
-                from trusted_router.services.async_settle_shadow import capture_prices
-                capture_prices(authorization, _select_authorized_endpoint(authorization, body),
-                               billing_pricing_snapshot(authorization), model_catalog.MODEL_ENDPOINTS,
-                               prices_match_booking=False)
-            except Exception:  # noqa: S110 - replay diagnostics cannot affect billing
-                pass
-        _release_user_model_slot_safely(authorization)
-        # No timing line for replays: they are ~one point-read and would dominate
-        # the latency dataset with noise.
-        return {"data": _already_settled_gateway_data(authorization)}
+    zero_reap_pending = (
+        authorization.settled
+        and success
+        and authorization.zero_reap_at is not None
+        and authorization.finalized_generation_id is None
+    )
+    if authorization.settled and not zero_reap_pending:
+        return _settled_replay_response(authorization, body=body, settings=settings)
 
     if authorization.settlement in _RETIRED_SETTLEMENTS:
         logger.error(
@@ -4627,7 +4702,8 @@ def _settle_gateway_authorization(
             "selected endpoint was not authorized for this gateway request",
             ErrorType.BAD_REQUEST,
         )
-    _observe_provider_funding(authorization, body, selected_endpoint, success=success)
+    if not zero_reap_pending:
+        _observe_provider_funding(authorization, body, selected_endpoint, success=success)
     if (
         selected_endpoint.model_id == POLYPHEMUS_MODEL_ID
         and body.input_count == 0
@@ -4728,16 +4804,17 @@ def _settle_gateway_authorization(
         except ValueError as exc:
             raise api_error(400, str(exc), ErrorType.BAD_REQUEST) from exc
     billing_snapshot = billing_pricing_snapshot(authorization)
-    try:
-        _v2_capture_hook(settings, authorization, body, selected_endpoint, billing_snapshot, replay=False)
-    except Exception:  # noqa: S110 - observation entry cannot become a money failure
-        pass
-    if settings.async_settle_shadow_workspace_ids and authorization.workspace_id in settings.async_settle_shadow_workspace_ids:
+    if not zero_reap_pending:
         try:
-            from trusted_router.services.async_settle_shadow import capture_prices
-            capture_prices(authorization, selected_endpoint, billing_snapshot, model_catalog.MODEL_ENDPOINTS)
-        except Exception:  # noqa: S110 - diagnostic failure cannot affect billing
+            _v2_capture_hook(settings, authorization, body, selected_endpoint, billing_snapshot, replay=False)
+        except Exception:  # noqa: S110 - observation entry cannot become a money failure
             pass
+        if settings.async_settle_shadow_workspace_ids and authorization.workspace_id in settings.async_settle_shadow_workspace_ids:
+            try:
+                from trusted_router.services.async_settle_shadow import capture_prices
+                capture_prices(authorization, selected_endpoint, billing_snapshot, model_catalog.MODEL_ENDPOINTS)
+            except Exception:  # noqa: S110 - diagnostic failure cannot affect billing
+                pass
     priced_by_snapshot = billing_snapshot is not None and not (
         selected_endpoint.id in _authorized_endpoint_ids(authorization)
         and openai_priority_applies(selected_endpoint, service_tier, at=authorization.created_at)
@@ -5009,7 +5086,8 @@ def _settle_gateway_authorization(
     if authorization.model_id == FETCH_MODEL_ID:
         operator_cost = fetch_operator_cost if success else 0
     if (
-        success
+        not zero_reap_pending
+        and success
         and selected_usage_type == UsageType.CREDITS
         and actual_cost > authorization.estimated_microdollars
     ):
@@ -5054,6 +5132,15 @@ def _settle_gateway_authorization(
             rampart_byok_reference_microdollars=rampart_byok_reference,
         )
         generation_id = generation.id
+    if zero_reap_pending:
+        authorization = _record_zero_reap_settle_route(
+            authorization,
+            generation=generation,
+            typed_store=typed_billing_store(STORE),
+            mark_intent="settle",
+            settings=settings,
+        )
+        return _settled_replay_response(authorization, body=body, settings=settings)
 
     user_model_payout: UserModelPayout | None = None
     if user_model_pair is not None:
@@ -6100,7 +6187,8 @@ def _settle_leased_authorization(
     budget alert). Its auto-refill check waits for the lease's auditor to
     book the charge: on the internal surface it rides the intent, as
     today's does; where payments are owned, services/refill_followups makes
-    it, for a customer's credit settle decided here or left to the drain
+    it, for a customer's credit settle decided here, answered 503 after
+    enqueue, reconciled as a charged winner, or left to the drain
     (_note_leased_refill)."""
     from trusted_router.services import fastpath_settle
 
@@ -6123,22 +6211,65 @@ def _settle_leased_authorization(
         _note_leased_refill, authorization, selected_usage_type=selected_usage_type,
         customer_billing_event=customer_billing_event,
     )
-    if enqueued == ENQ_LEASED:
-        # A drain holds the row: it asks the front door itself.
-        refill(charge)
-        return {"data": _intent_durable_gateway_data(authorization, intent)}
     # The pending intent fences the reaper (its transaction re-reads the
-    # outbox guard); this read sees a reap that committed before it. A
-    # terminal authorization answers its stored disposition and the front
-    # door is not asked: a reaped hold ends uncharged at its end of life.
+    # outbox guard); this read sees a reap that committed before it. Return
+    # retryable unavailability whenever the live authorization cannot be read,
+    # and keep the positive-cost pending answer only for a confirmed open row.
+    # For a potentially charged customer settle, still record the follow-up
+    # keyed by authorization id before answering 503: the intent is already
+    # durable and services/refill_followups drops zero-cost and refunded
+    # outcomes while waiting for booking evidence.
     try:
         current = STORE.get_gateway_authorization(authorization.id)
     except Exception:
-        logger.exception("fastpath pilot terminal read failed, left to the drain authorization_id=%s", authorization.id)
+        logger.exception("fastpath pilot terminal read failed authorization_id=%s", authorization.id)
+        refill(charge)
+        raise unavailable from None
+    if current is None:
+        refill(charge)
+        raise unavailable
+    if enqueued == ENQ_LEASED:
+        if current.settled:
+            refreshed = current
+            if success and refreshed.zero_reap_at is not None:
+                refreshed = _record_zero_reap_settle_route(
+                    refreshed,
+                    generation=generation,
+                    typed_store=typed_store,
+                    mark_intent=intent.intent_kind,
+                    settings=settings,
+                )
+            elif (
+                success
+                and refreshed.zero_reap_at is None
+                and refreshed.finalization_outcome not in {"refunded", "reaped_snapshot"}
+            ):
+                refill(int(refreshed.finalized_cost_microdollars or 0))
+            _release_user_model_slot_safely(refreshed)
+            return {"data": _already_settled_gateway_data(refreshed)}
+        # A drain holds the row and the authorization is confirmed open: it
+        # asks the front door itself.
         refill(charge)
         return {"data": _intent_durable_gateway_data(authorization, intent)}
-    if enqueued == ENQ_EXISTS_TERMINAL or current is None or current.settled:
-        refreshed = current or authorization
+    # A terminal authorization answers its stored disposition and the front
+    # door is not asked: a reaped hold ends uncharged at its end of life.
+    if enqueued == ENQ_EXISTS_TERMINAL or current.settled:
+        refreshed = current
+        if success:
+            refreshed = _record_zero_reap_settle_route(
+                refreshed,
+                generation=generation,
+                typed_store=typed_store,
+                mark_intent=intent.intent_kind,
+                settings=settings,
+            )
+        if (
+            success
+            and refreshed.settled
+            and refreshed.zero_reap_at is None
+            and refreshed.finalization_outcome not in {"refunded", "reaped_snapshot"}
+        ):
+            refill(int(refreshed.finalized_cost_microdollars or 0))
         _release_user_model_slot_safely(refreshed)
         return {"data": _already_settled_gateway_data(refreshed)}
     authorization = current
@@ -6154,20 +6285,36 @@ def _settle_leased_authorization(
         )
         refill(charge)
         return {"data": _intent_durable_gateway_data(authorization, intent)}
+    settle_zero_reap = decision.zero_reap and success
     try:
         result = typed_store.typed_finalize_leased_result(
             authorization.id,
             success=decision.success,
             actual_microdollars=decision.charge,
-            # A reap the lease decided books credits, whatever this
-            # terminal asked (docs/design/fast-admission-streams.md 6.3).
-            selected_usage_type=UsageType.CREDITS if decision.outcome is not None else selected_usage_type,
+            # A reap the lease decided records credits, whatever this terminal asked.
+            selected_usage_type=(
+                UsageType.CREDITS if decision.outcome is not None or decision.zero_reap else selected_usage_type
+            ),
             generation=decision.generation,
             authorization_snapshot=authorization,
-            refund_benchmark=refund_benchmark if not decision.success else None,
-            mark_intent=intent.intent_kind,
+            refund_benchmark=refund_benchmark if not decision.success and not settle_zero_reap else None,
+            mark_intent=None if settle_zero_reap else intent.intent_kind,
             outcome=decision.outcome,
+            zero_reap=decision.zero_reap,
+            reap_snapshot=decision.reap_snapshot,
         )
+    except ZeroReapAuthorizationSettled as race:
+        reread = race.authorization
+        if success and reread.finalized_generation_id is None:
+            reread = _record_zero_reap_settle_route(
+                reread,
+                generation=generation,
+                typed_store=typed_store,
+                mark_intent=intent.intent_kind,
+                settings=settings,
+            )
+        _release_user_model_slot_safely(reread)
+        return {"data": _already_settled_gateway_data(reread)}
     except Exception:
         # The lease took the charge and the intent is durable: the drain
         # writes the records, as today's two-commit settle defers after an
@@ -6177,11 +6324,21 @@ def _settle_leased_authorization(
         )
         refill(decision.charge if decision.success and decision.outcome is None else 0)
         return {"data": _intent_durable_gateway_data(authorization, intent)}
-    if result is None:
-        # Another finalizer (a drain, maybe one that owns no payments) wrote
-        # it first; the pass reads what was booked.
-        refill(decision.charge if decision.success and decision.outcome is None else 0)
+    if result is None or settle_zero_reap:
         refreshed = STORE.get_gateway_authorization(authorization.id) or authorization
+        if refreshed.settled and refreshed.zero_reap_at is not None:
+            if success and refreshed.finalized_generation_id is None:
+                refreshed = _record_zero_reap_settle_route(
+                    refreshed,
+                    generation=generation,
+                    typed_store=typed_store,
+                    mark_intent=intent.intent_kind,
+                    settings=settings,
+                )
+        else:
+            # Another finalizer (a drain, maybe one that owns no payments) wrote
+            # it first; the pass reads what was booked.
+            refill(decision.charge if decision.success and decision.outcome is None else 0)
         _release_user_model_slot_safely(refreshed)
         return {"data": _already_settled_gateway_data(refreshed)}
     _finalize, finalized = result
@@ -6205,6 +6362,105 @@ def _settle_leased_authorization(
     return {"data": _already_settled_gateway_data(finalized)}
 
 
+def _settled_replay_response(
+    authorization: GatewayAuthorization,
+    *,
+    body: GatewaySettleRequest,
+    settings: Settings,
+) -> dict[str, Any]:
+    try:
+        _v2_capture_hook(settings, authorization, body, None, None, replay=True)
+    except Exception:  # noqa: S110 - observation entry cannot become a money failure
+        pass
+    if settings.async_settle_shadow_workspace_ids and authorization.workspace_id in settings.async_settle_shadow_workspace_ids:
+        try:
+            from trusted_router.services.async_settle_shadow import capture_prices
+            capture_prices(
+                authorization,
+                _select_authorized_endpoint(authorization, body),
+                billing_pricing_snapshot(authorization),
+                model_catalog.MODEL_ENDPOINTS,
+                prices_match_booking=False,
+            )
+        except Exception:  # noqa: S110 - replay diagnostics cannot affect billing
+            pass
+    _release_user_model_slot_safely(authorization)
+    # No timing line for replays: they are ~one point-read and would dominate
+    # the latency dataset with noise.
+    return {"data": _already_settled_gateway_data(authorization)}
+
+
+def _record_zero_reap_settle_route(
+    authorization: GatewayAuthorization,
+    *,
+    generation: Generation | None,
+    typed_store: Any,
+    mark_intent: str | None = "settle",
+    settings: Settings,
+) -> GatewayAuthorization:
+    if not (
+        authorization.settled
+        and authorization.zero_reap_at is not None
+        and authorization.finalized_generation_id is None
+        and generation is not None
+    ):
+        return authorization
+    unavailable = api_error(
+        503,
+        "Settlement unavailable; retry",
+        ErrorType.SERVICE_UNAVAILABLE,
+        headers={"Retry-After": "1"},
+    )
+    record_zero_reap = getattr(typed_store, "typed_record_zero_reap_settle", None)
+    if not callable(record_zero_reap):
+        raise unavailable
+    recorded: tuple[Any, GatewayAuthorization] | None = None
+    try:
+        recorded = record_zero_reap(
+            authorization.id,
+            generation=generation,
+            mark_intent=mark_intent,
+        )
+    except ZeroReapAsyncIntentPresent as exc:
+        from trusted_router.services.async_settle_handler import finish
+
+        try:
+            finish(exc.intent, spanner_settle_outbox(), surface=settings.service_surface)
+        except HTTPException as http_exc:
+            if http_exc.status_code < 500:
+                raise
+            logger.warning(
+                "zero-reap async delegation returned HTTP %s; reconciling authorization_id=%s",
+                http_exc.status_code,
+                authorization.id,
+            )
+        except ZeroReapIntentConflict as conflict:
+            raise api_error(409, str(conflict), ErrorType.CONFLICT) from conflict
+        except Exception:
+            logger.exception(
+                "zero-reap async delegation failed; reconciling authorization_id=%s",
+                authorization.id,
+            )
+    except ZeroReapIntentConflict as exc:
+        raise api_error(409, str(exc), ErrorType.CONFLICT) from exc
+    except Exception:
+        logger.exception(
+            "zero-reap settle record failed; reconciling authorization_id=%s",
+            authorization.id,
+        )
+    if recorded is not None:
+        return recorded[1]
+    try:
+        winning = STORE.get_gateway_authorization(authorization.id)
+    except Exception:
+        winning = None
+    if winning is not None and winning.settled and (
+        winning.zero_reap_at is None or winning.finalized_generation_id is not None
+    ):
+        return winning
+    raise unavailable from None
+
+
 def _note_leased_refill(
     authorization: GatewayAuthorization,
     charge: int,
@@ -6214,11 +6470,14 @@ def _note_leased_refill(
 ) -> None:
     """A customer's leased credit settle with a charge gets its auto-refill
     check where payments are owned (services/refill_followups), which waits
-    for the lease's auditor to book it: a terminal decided here, or one left
-    to the drain (a drain holding the row, the terminal unread, undecided,
-    or its records not written), or written first by another finalizer. In
-    memory, no read and no write; nothing on the internal surface, where the
-    intent carries the check."""
+    for the lease's auditor to book it: a terminal decided here, one left to
+    the drain (a drain holding an open row, undecided, or its records not
+    written), one answered 503 after enqueue when the post-enqueue
+    authorization read fails or returns missing (refill_followups drops
+    zero-cost and refunded outcomes while waiting for booking evidence), or a
+    confirmed charged winner written first by another finalizer. In memory, no
+    read and no write; nothing on the internal surface, where the intent
+    carries the check."""
     if not customer_billing_event or charge <= 0 or UsageType.coerce(selected_usage_type) != UsageType.CREDITS:
         return
     from trusted_router.services.refill_followups import FOLLOW_UPS
@@ -6520,7 +6779,11 @@ def _gateway_byok_payload(byok_config: Any | None, workspace_id: str) -> dict[st
         }
     envelope_provider = str(byok_config.provider)
     return {
-        "byok_secret_ref": byok_config.secret_ref,
+        # Older gateways resolve environment aliases. Never forward one,
+        # even from a stored legacy row or a replayed authorization.
+        "byok_secret_ref": (
+            None if byok_config.secret_ref.strip().lower().startswith("env://") else byok_config.secret_ref
+        ),
         "byok_encrypted_secret": encrypted_secret_payload(byok_config.encrypted_secret),
         "byok_cache_key": byok_cache_key(
             byok_config.encrypted_secret,
@@ -6688,7 +6951,7 @@ def _select_authorized_endpoint(
 
 # The reason= of the designed 503 a settle or refund answers when its
 # authorized endpoint is missing from this process's catalog.
-SETTLE_ENDPOINT_NOT_IN_THIS_CATALOG = "endpoint_not_in_this_catalog"
+SETTLE_ENDPOINT_NOT_IN_THIS_CATALOG: UnavailableReason = "endpoint_not_in_this_catalog"
 
 
 def _authorized_endpoint_missing_here(

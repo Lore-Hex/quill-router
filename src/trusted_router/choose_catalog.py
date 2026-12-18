@@ -9,7 +9,6 @@ credential path, privacy tier, and integer microdollar price for every route.
 from __future__ import annotations
 
 import json
-import math
 import re
 from collections import Counter
 from collections.abc import Mapping
@@ -66,7 +65,7 @@ from trusted_router.decision_model_page import (
     dedicated_decision_models,
 )
 from trusted_router.homepage import public_catalog_claim
-from trusted_router.measured import measured_snapshot
+from trusted_router.measured import TASK_OUTPUT_TOKENS, measured_snapshot, route_timing
 from trusted_router.seo_meta import provider_link_rel
 from trusted_router.storage_models import utcnow
 
@@ -121,11 +120,12 @@ _ROUTE_DESCRIPTIONS = {
         "Preferred name for the same verified compute, provider-E2EE and explicit-ZDR route pool."
     ),
     CONFIDENTIAL_MODEL_ID: (
-        "Readable alias for the same verified compute, provider-E2EE and explicit-ZDR route pool."
+        "Verified Confidential requires attested provider compute, end-to-end encryption "
+        "and an explicit zero data retention commitment."
     ),
     TRUSTED_MODEL_ID: (
-        "Verified inference only from operators selected by TrustedRouter "
-        "for operator physical security and reliability history. Every fallback stays in this tier."
+        "Trusted limits Verified Confidential routes to operators reviewed for physical "
+        "security and reliability. Every fallback stays in this tier."
     ),
     SYNTH_MODEL_ID: (
         "Runs a model panel, judge, and synthesizer. Every inner inference call is billable."
@@ -137,7 +137,6 @@ _ROUTE_DESCRIPTIONS = {
 
 # These are ordinal routing tiers, not independent benchmark scores.
 _PICKER_TIERS = (EFFICIENT_MODEL_ID, PROFESSIONAL_MODEL_ID, ADVANCED_MODEL_ID, FRONTIER_MODEL_ID)
-_TASK_OUTPUT_TOKENS = 1_000
 
 # Index membership comes from NYTE's export_grade_members.py. Use exact IDs,
 # not prefix matches. The picker can also classify workers outside the traded
@@ -536,31 +535,8 @@ def _public_chat_models() -> list[Model]:
 
 
 def _latency_metrics(measured: Mapping[str, Any]) -> dict[str, int | None]:
-    def median(key: str, count: str) -> float | None:
-        value = measured.get(key)
-        samples = measured.get(count)
-        if (
-            not isinstance(samples, int)
-            or samples < 2
-            or isinstance(value, bool)
-            or not isinstance(value, (float, int))
-            or not math.isfinite(value)
-            or value <= 0
-        ):
-            return None
-        return float(value)
-
-    ttft = median("p50_ttft_ms", "ttft_sample_count")
-    if ttft is None:
-        ttft = median("p50_probe_ttft_ms", "probe_ttft_sample_count")
-    speed = median("p50_tokens_per_second", "throughput_sample_count")
-    # The leaderboard's effective long-probe rate already includes startup.
-    # Normalize to the same answer length without adding first-token latency twice.
-    estimate = 1000 * _TASK_OUTPUT_TOKENS / speed if speed else None
-    return {
-        "p50_ttft_ms": round(ttft) if ttft else None,
-        "estimated_ttlt_ms": round(estimate) if estimate and estimate >= (ttft or 0) else None,
-    }
+    timing = route_timing(measured)
+    return {"p50_ttft_ms": timing.ttft_ms, "estimated_ttlt_ms": timing.estimated_ttlt_ms}
 
 
 def _endpoint_row(
@@ -601,7 +577,7 @@ def _endpoint_row(
         # Like the probes, streamed generation speed is output / total elapsed.
         # A short first-token time alone never implies a fast completion.
         if performance["estimated_ttlt_ms"] is None and prepaid_rate and prepaid_rate > 0:
-            estimate = round(1000 * _TASK_OUTPUT_TOKENS / prepaid_rate)
+            estimate = round(1000 * TASK_OUTPUT_TOKENS / prepaid_rate)
             if estimate >= (performance["p50_ttft_ms"] or 1):
                 performance["estimated_ttlt_ms"] = estimate
                 performance["ttlt_source"] = "prepaid_7d"

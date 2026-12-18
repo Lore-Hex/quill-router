@@ -418,6 +418,17 @@ def test_default_is_off_and_production_rollout_previews():
     # Production previews to the operator; customer delivery is a reviewed switch.
     assert '"TR_RETIREMENT_NOTICES_MODE=preview"' in rollout
     assert "TR_RETIREMENT_NOTICES_MODE=send" not in rollout
-    assert '"TR_RETIREMENT_NOTICES_PREVIEW_EMAIL=joseph@jperla.com"' in rollout
+    # The preview address comes from Secret Manager, never plain env or the repository.
+    mandatory_secrets = rollout.split("SECRET_ENVS=(", 1)[1].split(")", 1)[0]
+    assert (
+        '"TR_RETIREMENT_NOTICES_PREVIEW_EMAIL='
+        'trustedrouter-retirement-notices-preview-email:latest"'
+    ) in mandatory_secrets
+    assert "TR_RETIREMENT_NOTICES_PREVIEW_EMAIL=${" not in rollout
+    runbook = (Path(__file__).resolve().parents[1] / "docs/runbook.md").read_text(encoding="utf-8")
+    section = runbook.split('<a id="retirement-notices"></a>', 1)[1].split("\n## ", 1)[0]
+    normalized = " ".join(section.split())
+    assert "defaults to `off`, including in `scripts/deploy/rollout.sh`" not in normalized
+    assert "`scripts/deploy/rollout.sh` sets it to `preview`" in normalized
     with pytest.raises(ValueError, match="retirement_notices_mode"):
         Settings(_env_file=None, retirement_notices_mode="invalid")

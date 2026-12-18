@@ -16,7 +16,10 @@ import pytest
 from trusted_router import catalog
 from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.catalog_ingest import _filter_unserved_provider_endpoints
-from trusted_router.provider_contracts import provider_model_operator_held
+from trusted_router.provider_contracts import (
+    PREPAID_PROVIDER_HOLD_REASONS,
+    provider_model_operator_held,
+)
 from trusted_router.synthetic.probes import rotation_candidates
 
 HELD = (
@@ -68,8 +71,11 @@ def test_held_route_is_not_public_or_a_synthetic_candidate(
 ) -> None:
     assert not any(endpoint.provider == provider for endpoint in catalog.endpoints_for_model(model))
     assert model not in rotation_candidates().get(provider, [])
-    # The provider's other routes stay probed.
-    assert rotation_candidates().get(provider)
+    # A model hold leaves sibling probes running; a key hold stops all of them.
+    if provider in PREPAID_PROVIDER_HOLD_REASONS:
+        assert provider not in rotation_candidates()
+    else:
+        assert rotation_candidates().get(provider)
 
 
 def test_makora_refresh_keeps_the_hold_while_the_feed_lists_the_model(

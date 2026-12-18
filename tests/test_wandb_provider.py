@@ -24,6 +24,41 @@ from trusted_router.catalog_data import (
 from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.services.inference_errors import default_provider_secret_ref
 
+
+def test_coreweave_preserves_one_managed_provider():
+    from trusted_router.provider_branding import provider_homepage_url
+    from trusted_router.routing import _provider_filter_list
+
+    assert PROVIDERS["wandb"].name == "CoreWeave"
+    assert "coreweave" not in PROVIDERS
+    assert provider_homepage_url("wandb") == "https://www.coreweave.com/"
+    for field in ("only", "order", "ignore"):
+        assert _provider_filter_list(field, ["CoreWeave", "wandb"]) == ["wandb"]
+
+
+@pytest.mark.parametrize("suffix", ["", "/performance"])
+def test_coreweave_profile_resolves_to_the_existing_provider(client, suffix):
+    res = client.get("/providers/wandb" + suffix, follow_redirects=False)
+    assert res.status_code == 301
+    assert res.headers["location"] == "/providers/coreweave" + suffix
+    assert '/providers/coreweave' + suffix + '>; rel="canonical"' in res.headers["link"]
+    page = client.get(res.headers["location"], follow_redirects=False)
+    assert page.status_code == 200
+    assert "CoreWeave" in page.text
+    assert 'href="/providers/wandb' not in page.text
+    if not suffix:
+        assert 'rel="canonical" href="https://trustedrouter.com/providers/coreweave"' in page.text
+
+
+def test_only_coreweave_in_public_index_and_sitemap(client):
+    sitemap = client.get("/sitemap-providers.xml")
+    assert sitemap.text.count("<loc>https://trustedrouter.com/providers/coreweave</loc>") == 1
+    assert "/providers/wandb" not in sitemap.text
+    index = client.get("/providers")
+    assert 'href="/providers/coreweave"' in index.text
+    assert 'href="/providers/wandb"' not in index.text
+
+
 _MODELS = (
     ("DeepSeek V4-Pro", "deepseek-ai/DeepSeek-V4-Pro", "Text", "1049k"),
     ("DeepSeek V4-Flash", "deepseek-ai/DeepSeek-V4-Flash", "Text", "1049k"),
@@ -251,7 +286,7 @@ def test_wandb_flash_hold_survives_refresh_until_operator_lifts_it(
     assert "unresolved_since" not in by_id[model_id]
 
 
-def test_reviewed_unpriced_glm_is_discovered_but_never_canaries_or_routes(
+def test_reviewed_unpriced_models_are_discovered_but_never_canary_or_route(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     from scripts.pricing.providers import _direct_openai
@@ -261,7 +296,12 @@ def test_reviewed_unpriced_glm_is_discovered_but_never_canaries_or_routes(
     monkeypatch.setenv("WANDB_API_KEY", "test-key")
     checked: list[str] = []
     monkeypatch.setattr(_direct_openai, "probe_openai_chat", lambda **kw: checked.append(kw["model"]) or True)
-    rows = [{"id": native} for _label, native, *_rest in _MODELS] + [{"id": "zai-org/GLM-5.3"}]
+    unpriced = {
+        "z-ai/glm-5.3": "zai-org/GLM-5.3",
+        "deepseek/deepseek-v4.1-flash-1214": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    }
+    rows = [{"id": native} for _label, native, *_rest in _MODELS]
+    rows.extend({"id": native} for native in unpriced.values())
     provider = DirectOpenAIProvider(replace(
         wandb.CATALOG.spec,
         catalog_loader=lambda _key: rows,
@@ -270,13 +310,14 @@ def test_reviewed_unpriced_glm_is_discovered_but_never_canaries_or_routes(
     result = provider.fetch()
     provider.write_provider_manifest(result)
     models = {row["id"]: row for row in json.loads(provider.manifest_path.read_text())["models"]}
-    assert models["z-ai/glm-5.3"]["routable"] is False
-    assert models["z-ai/glm-5.3"]["routable_reason"] == "price-unavailable"
-    assert "z-ai/glm-5.3" not in result.prices
-    assert "zai-org/GLM-5.3" not in checked
+    for canonical, native in unpriced.items():
+        assert models[canonical]["routable"] is False
+        assert models[canonical]["routable_reason"] == "price-unavailable"
+        assert canonical not in result.prices
+        assert native not in checked
     monkeypatch.setattr(check_price_coverage, "MANIFEST_DIR", tmp_path)
     routable, unresolved, classified, new_unresolved = check_price_coverage._manifest_provider_model_state("wandb")
-    for model_id in ("z-ai/glm-5.3", "zai-org/GLM-5.3"):
+    for model_id in (*unpriced.keys(), *unpriced.values()):
         assert model_id in classified
         assert model_id not in routable | unresolved | new_unresolved
 

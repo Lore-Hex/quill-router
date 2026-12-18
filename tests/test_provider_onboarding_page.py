@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 
@@ -73,12 +75,41 @@ def test_new_providers_can_find_confidential_qualification_and_setup_help(client
     assert "Every new provider needs at least one model" in soup.select_one(".lead").get_text()
     guide = soup.select_one("#confidential-onboarding")
     assert guide is not None
-    assert guide.select_one('a[href="/support#support-inquiry"]')
+    assert guide.select_one('a[data-provider-contact][href="/support?category=provider#support-inquiry"]')
     assert guide.select_one('a[href*="trustedrouter-provider-check"]')
     for term in ("H200", "Intel TDX", "B200", "HGX B300", "Vera Rubin NVL72", "wrong key", "corrupted weights"):
         assert term in guide.get_text()
     assert "NOT TESTED" in guide.select_one("details").get_text()
     assert "Required qualifying model ID" in soup.select_one(".provider-application-template").get_text()
+
+
+def test_provider_approval_precedes_scoped_pr_and_private_signed_reviews(client: TestClient) -> None:
+    soup = BeautifulSoup(client.get("/providers/marketplace").text, "html.parser")
+    steps = soup.select('[aria-label="Provider onboarding flow"] strong')
+    assert [step.get_text(strip=True) for step in steps] == [
+        "1. Apply", "2. Meet us", "3. Share a key", "4. Get approval",
+    ]
+    assert "before approval" in soup.select_one("#credential-handoff").get_text()
+    assert soup.select_one('.provider-hero-actions a[href="#after-approval"]')
+    section = soup.select_one("#after-approval")
+    assert section.select_one('a[href="https://github.com/Lore-Hex/quill-router/fork"]')
+    assert section.select_one('a[href$="/.github/PULL_REQUEST_TEMPLATE/new-provider.md"]')
+    assert section.select_one('a[href="/docs/receipts#quickstart"]')
+    for expected in (
+        "your provider only", "automatic catalog and pricing refresh", "fallback off",
+        "All required CI checks must pass", "at least two distinct frontier models",
+        "every claimed confidential endpoint", "x-inference-receipt", "fresh nonce",
+        "original request and response bytes", "private channel", "repeat the endpoint checks",
+    ):
+        assert expected in section.get_text()
+    for link in section.select('a[href^="#"]'):
+        assert soup.find(id=link["href"][1:]), link
+    submission = section.select_one("#provider-evidence-list").get_text()
+    for field in ("full commit SHA", "full attestation bundle", "per-endpoint verdicts", "Signed receipt"):
+        assert field in submission
+    prompt = soup.select_one("#provider-review-prompt").get_text()
+    assert "PASS, FAIL or NOT TESTED" in prompt
+    assert "Never request secrets" in prompt
 
 
 def test_provider_onboarding_page_has_machine_readable_requirements(
@@ -88,13 +119,35 @@ def test_provider_onboarding_page_has_machine_readable_requirements(
 
     assert response.status_code == 200
     assert "List your models on TrustedRouter." in response.text
-    assert "ops@nytex.com" not in response.text.lower()
-    assert "providers@trustedrouter.com" not in response.text
+    # Provider operations is reached through the support form: no mailbox, plain
+    # or encoded, is published on the page. The only addresses are the site's
+    # help and security mailboxes and the example placeholders in the
+    # machine-readable requirements.
+    addresses = {a.lower() for a in re.findall(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", response.text)}
+    assert addresses
+    allowed = {"help@trustedrouter.com", "security@trustedrouter.com"}
+    assert all(a in allowed or a.endswith(".example") for a in addresses), addresses
+    assert "atob(" not in response.text
     soup = BeautifulSoup(response.text, "html.parser")
+    # Every link from the page's own content into the support form asks for
+    # provider operations (the shared footer has its own), and a contact link
+    # carries nothing but its destination: no attribute a script could decode
+    # into an address.
+    main = soup.find("main")
+    assert main is not None
+    support = [a for a in main.select("a[href]") if "support-inquiry" in a["href"]]
     contact = soup.select('a[data-provider-contact]')
-    assert [a["data-provider-contact"] for a in contact] == ["application", "email", "application", "application"]
-    assert all(a["href"] == "/support#support-inquiry" and a.get_text(strip=True) for a in contact)
-    assert soup.select_one('script[src^="/static/provider-marketplace-contact.js"]')
+    assert len(contact) == 5 and contact == support
+    for link in contact:
+        assert link["href"] == "/support?category=provider#support-inquiry"
+        assert link.get_text(strip=True)
+        assert set(link.attrs) <= {"href", "class", "data-provider-contact"}, link.attrs
+        assert link["data-provider-contact"] == ""
+    assert not soup.select_one('script[src*="provider-marketplace-contact"]')
+    # The form is only the first contact: the full application and checker
+    # report go in reply to provider operations' email.
+    assert "as a reply to that email" in response.text
+    assert "email the same address" not in response.text
     assert "Legal company name:" in response.text
     assert "Privacy policy:" in response.text
     assert "DUNS number:" in response.text

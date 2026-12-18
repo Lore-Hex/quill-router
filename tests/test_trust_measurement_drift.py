@@ -129,6 +129,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -912,28 +913,101 @@ def test_a_failed_deploy_does_not_skip_the_check() -> None:
     assert "conclusion" not in workflow["jobs"]["drift"]["if"]
 
 
+# What GitHub answers about a rollout: its run, and its jobs.
+_ROLLOUT = {
+    "waits its turn": ([{"databaseId": 7}], {"admit-cloud": "in_progress", "dubai": "queued"}),
+    "replaces dubai": ([{"databaseId": 7}], {"admit-cloud": "completed", "dubai": "in_progress"}),
+    "replaces sydney": ([{"databaseId": 7}], {"dubai": "completed", "sydney": "in_progress"}),
+    "closes": ([{"databaseId": 7}], {"sydney": "completed", "finalize-cloud": "in_progress"}),
+    "none": ([], {}),
+}
+
+
 @pytest.mark.parametrize(
-    ("passes_on", "status", "checks"), [(1, 0, 1), (3, 0, 3), (4, 0, 4), (9, 1, 4)]
+    ("fails", "passes_on", "rollout", "until", "status", "checks"),
+    [
+        ("azure", 1, "none", 99, 0, 1),
+        ("azure", 3, "none", 99, 0, 3),
+        ("azure", 4, "none", 99, 0, 4),
+        ("azure", 99, "none", 99, 1, 4),
+        # While a region is replaced, Azure's own mismatch does not count...
+        ("azure", 9, "replaces dubai", 8, 0, 9),
+        ("azure", 9, "replaces sydney", 8, 0, 9),
+        # ...and after it, four more do.
+        ("azure", 99, "replaces sydney", 8, 1, 12),
+        # A rollout that has no region out excuses nothing.
+        ("azure", 99, "waits its turn", 99, 1, 4),
+        ("azure", 99, "closes", 99, 1, 4),
+        # Another plane's mismatch, and a checker that reported nothing, count.
+        ("aws", 99, "replaces dubai", 99, 1, 4),
+        ("azure and aws", 99, "replaces dubai", 99, 1, 4),
+        ("", 99, "replaces dubai", 99, 1, 4),
+        # GitHub did not answer.
+        ("azure", 99, "replaces dubai", 0, 1, 4),
+    ],
 )
 def test_the_workflow_rechecks_before_it_fails(
-    tmp_path: Path, passes_on: int, status: int, checks: int
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    fails: str,
+    passes_on: int,
+    rollout: str,
+    until: int,
+    status: int,
+    checks: int,
 ) -> None:
-    """The step itself, run with a stand-in checker and no real waiting."""
+    """The step itself, on the checker's own report, with stand-ins for the
+    checker and GitHub and no real waiting. The rollout is as named for `until`
+    checks and over after them; with 0, GitHub answers nothing."""
     workflow = yaml.safe_load(
         (Path(__file__).resolve().parents[1] / ".github/workflows/trust-drift.yml").read_text()
     )
     job = workflow["jobs"]["drift"]
     (step,) = [s for s in job["steps"] if "verify_trust_measurements.py" in s.get("run", "")]
+    assert step["env"]["GH_TOKEN"] == "${{ github.token }}"  # noqa: S105 - no secret
+    drifted: dict[str, Any] = {}
+    if "azure" in fails:
+        drifted["syd_live"] = azure_token("f" * 64, SYD_ISSUER)
+    if "aws" in fails:
+        drifted["aws"] = aws_record(pcr0="f" * 96, accepted_pcr0s=["f" * 96])
+    if fails:
+        argv = ["--control-plane", CONTROL_PLANE, "--strict"]
+        assert drift.main(argv, transport=whole_fleet(**drifted)) == 1
+    (tmp_path / "report").write_text(capsys.readouterr().out)
+    runs, jobs = _ROLLOUT[rollout]
+    (tmp_path / "list").write_text(json.dumps(runs))
+    (tmp_path / "view").write_text(
+        json.dumps({"jobs": [{"name": name, "status": state} for name, state in jobs.items()]})
+    )
     calls, waits = tmp_path / "calls", tmp_path / "waits"
     (tmp_path / "uv").write_text(
-        f'#!/bin/sh\necho "$@" >> "{calls}"\n[ "$(wc -l < "{calls}")" -ge {passes_on} ]\n'
+        f'#!/bin/sh\necho "$@" >> "{calls}"\n'
+        f'[ "$(wc -l < "{calls}")" -ge {passes_on} ] || {{ cat "{tmp_path}/report"; exit 1; }}\n'
     )
-    (tmp_path / "sleep").write_text(f'#!/bin/sh\necho "$1" >> "{waits}"\n')
-    for stub in ("uv", "sleep"):
+    # A step that would check for ever ends at its 50th wait.
+    (tmp_path / "sleep").write_text(
+        f'#!/bin/sh\necho "$1" >> "{waits}"\n[ "$(wc -l < "{waits}")" -lt 50 ]\n'
+    )
+    # `gh run list|view ... --jq EXPR`: EXPR on the canned answer.
+    (tmp_path / "gh").write_text(
+        f"#!/bin/sh\n[ {until} -gt 0 ] || exit 1\n"
+        'case "$*" in *"--repo Lore-Hex/quill-cloud-proxy "*) ;; *) exit 2 ;; esac\n'
+        'case "$*" in "run list "*"--workflow rollout-azure-gateway.yml "*"--status in_progress "*) ;;\n'
+        '  "run view 7 "*) ;; *) exit 2 ;; esac\n'
+        f'answer="{tmp_path}/$2"\n'
+        f'[ "$(wc -l < "{calls}")" -le {until} ] || answer="{tmp_path}/over"\n'
+        'for expr; do :; done\njq -r "$expr" "$answer"\n'
+    )
+    (tmp_path / "over").write_text("[]")
+    for stub in ("uv", "sleep", "gh"):
         (tmp_path / stub).chmod(0o755)
     run = subprocess.run(  # noqa: S603
         ["/bin/bash", "-e", "-c", step["run"]],
-        env={"PATH": f"{tmp_path}:/usr/bin:/bin", "CONTROL_PLANE": CONTROL_PLANE},
+        env={
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "CONTROL_PLANE": CONTROL_PLANE,
+            "RUNNER_TEMP": str(tmp_path),
+        },
         capture_output=True,
         text=True,
         check=False,
@@ -944,9 +1018,9 @@ def test_the_workflow_rechecks_before_it_fails(
     assert lines == [
         f"run python scripts/verify_trust_measurements.py --strict --control-plane {CONTROL_PLANE}"
     ] * checks
-    waited = sum(int(line) for line in waits.read_text().splitlines()) if waits.exists() else 0
-    assert waited == 600 * (checks - 1)
-    assert waited < job["timeout-minutes"] * 60
+    waited = [int(line) for line in waits.read_text().splitlines()] if waits.exists() else []
+    assert waited == [600] * (checks - 1)
+    assert sum(waited) < job["timeout-minutes"] * 60
     assert ("::warning::" in run.stdout) == (status == 0 and checks > 1)
 
 

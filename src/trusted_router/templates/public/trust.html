@@ -30,7 +30,7 @@
     </section>
     {% if release_metadata_status == "stale" %}
     <section class="panel warn trust-notice"><h2>Release record temporarily stale</h2>
-      <p>This page is showing the last validated gateway release record and returns HTTP 503. Verify the canonical trust record before sending sensitive data.</p></section>
+      <p>This page is showing the last validated gateway release record and returns HTTP 503. Verify the canonical trust record before sending confidential data.</p></section>
     {% elif release_metadata_status == "unavailable" %}
     <section class="panel warn trust-notice"><h2>Live release record unavailable</h2>
       <p>This page cannot currently verify the running gateway digest and returns HTTP 503. Do not rely on an older embedded digest.</p></section>
@@ -132,12 +132,12 @@
       </div>
       <div>
         <p>Each platform measures the artifact its own hardware can attest to, so there is no single number to compare across all three. GCP measures the container image; AWS measures the enclave image file into PCR0; Azure measures the policy that constrains what the container is allowed to be. A verifier checks one plane at a time, against that plane's own record.</p>
-        <p>Measurements published here are a <strong>set</strong>, not a single value. During a rollout the released key is deliberately bound to both the outgoing and incoming measurement so the old enclave keeps serving while the new one starts. A verifier pinned to exactly one value would fail during precisely that window, which is why each record carries the full accepted set alongside the value expected to be serving.</p>
+        <p>During upgrades, both the outgoing and incoming gateway measurements may be approved to maintain uninterrupted service. The signed release record lists all accepted measurements.</p>
       </div>
     </section>
     <section class="marketing-grid two trust-strip" aria-label="Data handling and failure policy">
       <div class="marketing-card"><h2>No Prompt Logs</h2><p>Ordinary synchronous and streaming prompt/output storage is disabled. The opt-in Batch API uses separately documented encrypted retention. Generation content endpoint returns a compatible <code>content_not_stored</code> response.</p></div>
-      <div class="marketing-card"><h2>Fail Closed</h2><p>If attestation, billing authorization, or the gateway contract is unavailable, the prompt path should fail rather than silently downgrade to a non-attested route.</p></div>
+      <div class="marketing-card"><h2>Fail Closed</h2><p>If attestation fails, the request is rejected. There is no fallback to an unverified gateway.</p></div>
     </section>
     <section class="trust-open" aria-labelledby="trust-open-title">
       <h2 id="trust-open-title">Source repositories</h2>
