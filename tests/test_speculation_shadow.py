@@ -6,6 +6,7 @@ import copy
 import dataclasses
 import json
 import threading
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,13 +17,20 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
 
-from tests.real_time_free import GUARD, WakeableQueue, WatchingLock, record_waits
+from tests.real_time_free import GUARD, WakeableQueue, WatchingLock, family_failures, record_waits
 from trusted_router.config import Settings
 from trusted_router.gateway_boot import BootAuthHeader, boot_auth_digest
 from trusted_router.services import speculation_shadow as shadow
 from trusted_router.speculation_protocol import TrustedKey, verify_descriptor, verify_grant
 from trusted_router.storage_gcp_speculation_shadow import Transaction, table_name
 from trusted_router.storage_models import GatewayBoot
+
+
+@pytest.fixture(autouse=True)
+def worker_failures_fail_the_test() -> Iterator[None]:
+    """What ends a worker of the test's fails the test, not only warns."""
+    with family_failures():
+        yield
 
 
 class ReferenceStore:

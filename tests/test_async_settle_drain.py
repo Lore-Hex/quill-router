@@ -169,12 +169,14 @@ def test_publisher_includes_leased_dead_and_legacy_no_workspace(fake_store, monk
 _REAL_TIME = time.time
 _REAL_SLEEP = time.sleep
 _REAL_MONOTONIC = time.monotonic
+_REAL_COND_WAIT = threading.Condition.wait
 _SCOPED_CLOCK_LOCK = threading.Lock()
 
 
 class _ThreadClockMap(dict):
-    def __init__(self, attr, real, dispatch):
+    def __init__(self, attr, real, dispatch, owner=time):
         super().__init__()
+        self._owner = owner
         self._attr = attr
         self._real = real
         self._dispatch = dispatch
@@ -182,19 +184,19 @@ class _ThreadClockMap(dict):
     def __setitem__(self, thread, fn):
         with _SCOPED_CLOCK_LOCK:
             if not self:
-                assert getattr(time, self._attr) is self._real, (
-                    f'time.{self._attr} already replaced: {getattr(time, self._attr)!r}'
+                assert getattr(self._owner, self._attr) is self._real, (
+                    f'{self._attr} already replaced: {getattr(self._owner, self._attr)!r}'
                 )
-                setattr(time, self._attr, self._dispatch)
+                setattr(self._owner, self._attr, self._dispatch)
             else:
-                assert getattr(time, self._attr) is self._dispatch
+                assert getattr(self._owner, self._attr) is self._dispatch
             super().__setitem__(thread, fn)
 
     def __delitem__(self, thread):
         with _SCOPED_CLOCK_LOCK:
             super().__delitem__(thread)
             if not self:
-                setattr(time, self._attr, self._real)
+                setattr(self._owner, self._attr, self._real)
 
 
 def _dispatch_wall():
@@ -220,6 +222,17 @@ _SCOPED_MONOTONIC = _ThreadClockMap('monotonic', _REAL_MONOTONIC, _dispatch_mono
 _SCOPED_SLEEP = _ThreadClockMap('sleep', _REAL_SLEEP, _dispatch_sleep)
 
 
+def _dispatch_cond_wait(self, timeout=None):
+    fn = _SCOPED_WAIT.get(threading.current_thread())
+    if fn is None or timeout is None:
+        return _REAL_COND_WAIT(self, timeout)
+    fn(max(0, timeout))
+    return False
+
+
+_SCOPED_WAIT = _ThreadClockMap('wait', _REAL_COND_WAIT, _dispatch_cond_wait, threading.Condition)
+
+
 def _frozen_dt_module(fixed_dt):
     class _FrozenDateTime(dt.datetime):
         @classmethod
@@ -231,10 +244,11 @@ def _frozen_dt_module(fixed_dt):
 
 def _freeze_health_wall(monkeypatch, wall_dt=None):
     """Pin storage_gcp_async_admission's wall and monotonic clocks and the
-    outbox park clock for the calling thread. A sleep on that thread spends
-    the fake clock, and the wall clock moves with it, so a check made after
-    a publish (time.monotonic(), time.time() on the calling thread) sees any
-    time the publish slept."""
+    outbox park clock for the calling thread. A sleep or a timed wait (an
+    event's, a condition's) on that thread spends the fake clock, and the
+    wall clock moves with it, so a check made after a publish
+    (time.monotonic(), time.time() on the calling thread) sees any time the
+    publish spent on one."""
     from trusted_router import storage_gcp_async_admission as adapter
     from trusted_router import storage_gcp_io
     from trusted_router import storage_gcp_settle_outbox as outbox
@@ -254,6 +268,7 @@ def _freeze_health_wall(monkeypatch, wall_dt=None):
     monkeypatch.setitem(_SCOPED_WALL, owner, wall_now)
     monkeypatch.setitem(_SCOPED_MONOTONIC, owner, clock.monotonic)
     monkeypatch.setitem(_SCOPED_SLEEP, owner, clock.sleep)
+    monkeypatch.setitem(_SCOPED_WAIT, owner, clock.sleep)
     monkeypatch.setattr(
         adapter,
         'time',
@@ -1044,7 +1059,8 @@ def test_inline_grace_counts_from_due_time(fake_store, monkeypatch, spec, closed
     assert value['worker_heartbeat'] == wall
     assert (value['p95_age_seconds'] > 5) is closed
     assert value['oldest_unresolved_age_seconds'] >= spec[0]  # creation age, every row
-    assert (decode_health(read_health(db), now=1000.375, wall=wall) is None) is closed
+    # By the clocks as they stand after the publication, so its time counts.
+    assert (decode_health(read_health(db), now=time.monotonic(), wall=time.time()) is None) is closed
 
 
 def test_inline_grace_recounts_only_its_share_of_equal_ages(fake_store):
@@ -1233,7 +1249,8 @@ def test_leased_wait_is_left_out_until_its_park_falls_due(fake_store, monkeypatc
     # Left out of the percentiles only: the row is still counted, and its creation age is the oldest.
     assert value['backlog_count'] == value['sample_count'] == 1 and value['frozen_micro'] > 0
     assert value['oldest_unresolved_age_seconds'] >= spec[0]
-    assert (decode_health(read_health(db), now=1000.375, wall=wall) is None) is closed
+    # By the clocks as they stand after the publication, so its time counts.
+    assert (decode_health(read_health(db), now=time.monotonic(), wall=time.time()) is None) is closed
 
 
 def test_leased_wait_cannot_lower_the_percentile_other_rows_set(fake_store, monkeypatch):
@@ -1431,7 +1448,7 @@ def test_admission_read_emits_no_workspace_diagnostic(monkeypatch, caplog):
           caplog.at_level(logging.DEBUG, logger='trusted_router')):
         caplog.clear()
         assert read_admission(db, 'private-workspace-id') == Admission(42, 2)
-    assert caplog.records == []
+        assert caplog.records == []
 
 
 @pytest.mark.parametrize('status', ['pending', 'dead'])
@@ -1691,6 +1708,7 @@ def test_shutdown_finishes_all_four_inflight_applies(fake_store, monkeypatch):
         mp.setattr(worker, 'ThreadPoolExecutor', _watched_pool_factory(waits, errors, state_lock))
         mp.setattr(drain, 'apply_frozen_settle', apply)
         mp.setattr(worker, 'claim_health_publish', lambda *args: False)
+        mp.setattr(worker, 'drain_pass', _observed_pass(worker.drain_pass, errors, state_lock))
         worker.run_worker(settings(settle_outbox_worker_concurrency=4), stop)
     assert errors == []
     assert waits.waits == []

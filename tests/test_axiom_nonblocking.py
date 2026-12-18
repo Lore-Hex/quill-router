@@ -40,7 +40,13 @@ from contextlib import suppress
 
 import pytest
 
-from tests.real_time_free import GUARD, WaitRecorder, WatchingLock, record_waits
+from tests.real_time_free import (
+    GUARD,
+    WaitRecorder,
+    WatchingLock,
+    family_failures,
+    record_waits,
+)
 from trusted_router.axiom_config import (
     _DroppingQueueHandler,
     _make_axiom_shutdown,
@@ -48,6 +54,13 @@ from trusted_router.axiom_config import (
 )
 
 CANARY = "sk-tr-v1-BLOCKINGCANARY"
+
+
+@pytest.fixture(autouse=True)
+def worker_failures_fail_the_test() -> Iterator[None]:
+    """What ends a worker of the test's fails the test, not only warns."""
+    with family_failures():
+        yield
 
 
 class _Shipper(logging.Handler):
@@ -146,9 +159,9 @@ def test_emitting_does_not_wait_for_the_shipper() -> None:
         worker = listener._thread
         assert worker is not None
         emitter = threading.Thread(target=emit_record, daemon=True)
-        waits.watch(emitter)
-        emitter.start()
         try:
+            waits.watch(emitter)
+            emitter.start()
             with waits.unwatched():
                 assert shipper.started.wait(timeout=GUARD), "record never reached the shipper"
                 assert emit_returned.wait(timeout=GUARD), "emit waited for the blocked shipper"
@@ -160,7 +173,8 @@ def test_emitting_does_not_wait_for_the_shipper() -> None:
         finally:
             shipper.release_event.set()
             with waits.unwatched():
-                emitter.join(timeout=GUARD)
+                if emitter.ident is not None:
+                    emitter.join(timeout=GUARD)
                 listener.enqueue_sentinel()
                 worker.join(timeout=GUARD)
             assert not emitter.is_alive(), "emitting thread did not stop"

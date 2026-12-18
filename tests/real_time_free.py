@@ -291,6 +291,8 @@ def _install_wait_patches() -> None:
 
 def _uninstall_wait_patches(recorder: WaitRecorder) -> None:
     global _PATCH_DEPTH
+    if recorder._closed:
+        return  # run_threads took it down already, after a hang
     recorder._closed = True
     for thread in list(recorder._threads):
         recorder._release_thread_locked(thread)
@@ -441,8 +443,13 @@ def _wrap_anyio_start(self: Any) -> None:
             recorder = owner._worker_recorder
             if recorder is not None:
                 recorder.watch(self)
-    assert _REAL_ANYIO_START is not None
-    _REAL_ANYIO_START(self)
+    if _ANYIO_START_OWNED:
+        assert _REAL_ANYIO_START is not None
+        _REAL_ANYIO_START(self)
+    else:
+        # Inherited: Thread.start as it is now, which a family may have
+        # wrapped since the first loop.
+        threading.Thread.start(self)
 
 
 def _register_anyio_loop(loop: FakeTimeLoop) -> None:
@@ -492,6 +499,7 @@ class FakeTimeLoop(asyncio.SelectorEventLoop):
         self._clock_lock = threading.Lock()
         self._post_seq = 0
         self._anyio_workers: set[Any] = set()
+        self._executor_workers: set[threading.Thread] = set()
         self._worker_recorder: WaitRecorder | None = None
         _register_anyio_loop(self)
         selector = self._selector  # type: ignore[attr-defined]
@@ -538,37 +546,49 @@ class FakeTimeLoop(asyncio.SelectorEventLoop):
 
     @contextmanager
     def watch_workers(self, recorder: WaitRecorder) -> Iterator[set[Any]]:
-        """Watch every AnyIO worker thread started for this loop from its start."""
+        """Watch, from its start, every worker thread of this loop: AnyIO's
+        (run_in_threadpool) and the default executor's (asyncio.to_thread)."""
         with _ANYIO_LOCK:
             self._worker_recorder = recorder
             existing = list(self._anyio_workers)
             for worker in existing:
                 recorder.watch(worker)
         try:
-            yield self._anyio_workers
+            with self._watched_executor(recorder):
+                yield self._anyio_workers
         finally:
             with _ANYIO_LOCK:
                 if self._worker_recorder is recorder:
                     self._worker_recorder = None
 
     @contextmanager
+    def _watched_executor(self, recorder: WaitRecorder) -> Iterator[None]:
+        def started() -> None:
+            with _ANYIO_LOCK:
+                self._executor_workers.add(threading.current_thread())
+            recorder.watch(threading.current_thread())
+
+        executor = concurrent.futures.ThreadPoolExecutor(initializer=started)
+        self.set_default_executor(executor)
+        try:
+            yield
+        finally:
+            executor.shutdown(wait=True)
+            self._default_executor = None
+
+    @contextmanager
     def watch_executor(self) -> Iterator[WaitRecorder]:
         """Give the loop a default executor whose threads are watched from
         their start on the loop's own clock, so a timed wait in one (a sleep
-        before the work, say) moves loop.time() as one on the loop would."""
-        with _record_waits(threads=(), clock=self._clock) as recorder:
-            executor = concurrent.futures.ThreadPoolExecutor(
-                initializer=lambda: recorder.watch(threading.current_thread()),
-            )
-            self.set_default_executor(executor)
-            try:
-                yield recorder
-            finally:
-                executor.shutdown(wait=True)
+        before the work, say) moves loop.time() as one on the loop would.
+        Afterwards the loop makes itself an executor when it next needs one,
+        as a new loop does."""
+        with _record_waits(threads=(), clock=self._clock) as recorder, self._watched_executor(recorder):
+            yield recorder
 
     def owns_worker(self, thread: threading.Thread) -> bool:
         with _ANYIO_LOCK:
-            return thread in self._anyio_workers
+            return thread in self._anyio_workers or thread in self._executor_workers
 
     def call_soon_threadsafe(
         self, callback: Callable[..., Any], *args: Any, context: Any = None
@@ -691,6 +711,16 @@ class WatchingLock:
         self.release()
 
 
+def timed_waits_so_far() -> float:
+    """What the calling thread's recorder has recorded so far, in seconds: the
+    bound a test keeps on getting this far. 0 on a thread nothing watches."""
+    recorder = _ACTIVE_WAITS.get(threading.current_thread())
+    if recorder is None:
+        return 0.0
+    with recorder._lock:
+        return sum(recorder.waits)
+
+
 @contextmanager
 def unwatched() -> Iterator[None]:
     """A wait of the test's own (a rendezvous, a gate the test holds) on a
@@ -703,35 +733,94 @@ def unwatched() -> Iterator[None]:
         _UNWATCHED.depth = depth
 
 
+class _Family:
+    """The thread that opened it, each thread a member starts, and so on."""
+
+    def __init__(self) -> None:
+        self.members = {threading.current_thread()}
+
+    def __contains__(self, thread: object) -> bool:
+        with _FAMILY_LOCK:
+            return thread in self.members
+
+
+_FAMILY_LOCK = threading.Lock()
+_FAMILIES: list[_Family] = []
+# What Thread.start was when _family_start last took its place.
+_BEFORE_FAMILY_START: Callable[[threading.Thread], None] = threading.Thread.start
+
+
+def _family_start(self: threading.Thread) -> None:
+    caller = threading.current_thread()
+    with _FAMILY_LOCK:
+        for family in _FAMILIES:
+            if caller in family.members:
+                family.members.add(self)
+    _BEFORE_FAMILY_START(self)
+
+
+@contextmanager
+def thread_family() -> Iterator[_Family]:
+    """Follow the calling thread's family while this is open. Families may
+    nest or overlap: one wrapper of Thread.start serves them all, and goes
+    with the last."""
+    global _BEFORE_FAMILY_START
+    family = _Family()
+    with _FAMILY_LOCK:
+        if threading.Thread.start is not _family_start:
+            _BEFORE_FAMILY_START = threading.Thread.start
+            threading.Thread.start = _family_start  # type: ignore[method-assign]
+        _FAMILIES.append(family)
+    try:
+        yield family
+    finally:
+        with _FAMILY_LOCK:
+            _FAMILIES.remove(family)
+            if not _FAMILIES and threading.Thread.start is _family_start:
+                threading.Thread.start = _BEFORE_FAMILY_START  # type: ignore[method-assign]
+
+
 @contextmanager
 def family_logs(handler: logging.Handler) -> Iterator[None]:
     """Keep on `handler` (caplog.handler) only the records the calling
     thread writes, or a thread it starts while this is open, or one those
     start, and so on: the threads taking part in what the test runs. A line
-    from a thread another test left running is not the test's to judge."""
-    root = threading.current_thread()
-    members: set[threading.Thread] = {root}
-    members_lock = threading.Lock()
-    real_start = threading.Thread.start
+    from a thread another test left running is not the test's to judge, so
+    read the records before this closes."""
+    with thread_family() as family:
 
-    def start(thread: threading.Thread) -> None:
-        with members_lock:
-            if threading.current_thread() in members:
-                members.add(thread)
-        real_start(thread)
+        def own(_record: logging.LogRecord) -> bool:
+            return threading.current_thread() in family
 
-    def own(_record: logging.LogRecord) -> bool:
-        with members_lock:
-            return threading.current_thread() in members
+        handler.addFilter(own)
+        try:
+            yield
+        finally:
+            handler.removeFilter(own)
 
-    threading.Thread.start = start  # type: ignore[method-assign]
-    handler.addFilter(own)
-    try:
-        yield
-    finally:
-        handler.removeFilter(own)
-        assert threading.Thread.start is start, "Thread.start was replaced meanwhile"
-        threading.Thread.start = real_start  # type: ignore[method-assign]
+
+@contextmanager
+def family_failures() -> Iterator[list[BaseException]]:
+    """Raise what ended a thread of the calling thread's family. A join says
+    that a thread ended, not how: what it raised goes to threading.excepthook,
+    which pytest only warns of. Join the threads before this closes."""
+    failures: list[BaseException] = []
+    with thread_family() as family:
+        before = threading.excepthook
+
+        def hook(args: Any) -> None:
+            if args.thread is not None and args.thread in family:
+                failures.append(args.exc_value)
+            else:
+                before(args)
+
+        threading.excepthook = hook
+        try:
+            yield failures
+        finally:
+            threading.excepthook = before
+    if failures:
+        raise failures[0]
 
 
 class StartBarrier(threading.Barrier):
@@ -786,6 +875,7 @@ def run_threads(
     and a worker whose timed waits total more than ``within`` seconds fails,
     the bound a timed join of that worker used to keep."""
     errors: list[BaseException] = []
+    recorders: list[WaitRecorder] = []
     errors_lock = threading.Lock()
 
     def run(fn: Callable[[], object]) -> None:
@@ -793,6 +883,8 @@ def run_threads(
             frozen = _FROZEN_SPANNER_CLOCK
             clock = FakeClock(frozen.monotonic()) if frozen is not None else FakeClock()
             with record_waits(clock=clock) as recorder:
+                with errors_lock:
+                    recorders.append(recorder)
                 fn()
             spent = sum(recorder.waits)
             assert spent <= within, f"a worker's timed waits took {spent:.3f}s of virtual time, over {within}s"
@@ -810,6 +902,11 @@ def run_threads(
         for thread in threads:
             if thread.ident is not None:
                 _REAL_THREAD_JOIN(thread, GUARD)
+        if any(thread.is_alive() for thread in threads):
+            # This test fails of it. The next must not find its patches.
+            with errors_lock, _PATCH_LOCK:
+                for recorder in recorders:
+                    _uninstall_wait_patches(recorder)
 
     if db is None:
         try:

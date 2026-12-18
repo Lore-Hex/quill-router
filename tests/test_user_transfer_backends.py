@@ -342,14 +342,14 @@ def test_daily_cap_races_across_owned_workspaces(
             schema_name = f"race_{uuid.uuid4().hex}"
             private_schema = psycopg.sql.Identifier(schema_name)
             server_dsn = dsn
-            with psycopg.connect(server_dsn, autocommit=True) as admin:
-                admin.execute(psycopg.sql.SQL("CREATE SCHEMA {}").format(private_schema))
 
             def drop_schema() -> None:
                 with psycopg.connect(server_dsn, autocommit=True) as admin:
                     admin.execute(psycopg.sql.SQL("DROP SCHEMA {} CASCADE").format(private_schema))
 
-            cleanup.callback(drop_schema)
+            with psycopg.connect(server_dsn, autocommit=True) as admin:
+                admin.execute(psycopg.sql.SQL("CREATE SCHEMA {}").format(private_schema))
+                cleanup.callback(drop_schema)  # before the close, which can fail too
             dsn = make_conninfo(server_dsn, options=f"-c search_path={schema_name}")
             store = PostgresStore(dsn)
             cleanup.callback(store.close)

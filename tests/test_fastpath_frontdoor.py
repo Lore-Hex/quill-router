@@ -6,6 +6,7 @@ import base64
 import json
 import re
 import time
+from collections.abc import Iterator
 from collections.abc import Set as AbstractSet
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,12 +16,26 @@ from typing import Any
 import httpx
 import pytest
 
-from tests.real_time_free import GUARD, FakeClock, WaitRecorder, WatchingLock, record_waits
+from tests.real_time_free import (
+    GUARD,
+    FakeClock,
+    WaitRecorder,
+    WatchingLock,
+    family_failures,
+    record_waits,
+)
 from trusted_router.config import Settings
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.storage_models import ApiKey
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(autouse=True)
+def worker_failures_fail_the_test() -> Iterator[None]:
+    """What ends a worker of the test's fails the test, not only warns."""
+    with family_failures():
+        yield
 
 
 class _Door:
@@ -314,11 +329,9 @@ def test_with_every_worker_busy_a_call_is_todays_path_at_once_and_is_never_sent_
         sent.append((request.url.path, json.loads(request.content)["Request"]))
         return httpx.Response(200, json=ADMIT)
 
-    # A fake clock and a long hang guard, so the call let through below cannot
-    # time out on a worker held off the CPU.
     client = fd.FrontDoorClient(
         lambda _b: ("10.0.0.1:8080",),
-        timeout_seconds=GUARD,
+        timeout_seconds=30.0,
         clock=clock.monotonic,
         sleep=lambda seconds: time.sleep(seconds),
         transport=httpx.MockTransport(handle),
@@ -340,11 +353,18 @@ def test_with_every_worker_busy_a_call_is_todays_path_at_once_and_is_never_sent_
             def release(self) -> None:
                 permits.release()
 
-        # Every thread the refused call starts, however it reaches Thread:
-        # starts made from the calling thread are counted, others' are not.
+        # Every thread the refused call makes or starts, however it reaches
+        # Thread: the calling thread's are counted, others' are not.
+        made: list[object] = []
         started: list[object] = []
         caller = real_threading.current_thread()
+        real_init = real_threading.Thread.__init__
         real_start = real_threading.Thread.start
+
+        def counted_init(thread: Any, *args: Any, **kwargs: Any) -> None:
+            if real_threading.current_thread() is caller:
+                made.append(thread)
+            real_init(thread, *args, **kwargs)
 
         def counted_start(thread: Any) -> None:
             if real_threading.current_thread() is caller:
@@ -354,11 +374,12 @@ def test_with_every_worker_busy_a_call_is_todays_path_at_once_and_is_never_sent_
         # And every sleep or wait: the refused call falls back at once, with no backoff.
         client._lock = WatchingLock(client._lock)  # type: ignore[assignment]
         monkeypatch.setattr(client, "_permits", Spy())
+        monkeypatch.setattr(real_threading.Thread, "__init__", counted_init)
         monkeypatch.setattr(real_threading.Thread, "start", counted_start)
         with record_waits(clock=clock) as waits:
             assert client.authorize(workspace_id="ws", request="late", estimate=1, stream=False, boot=b"b") is None
         assert asked == [((), {"blocking": False}, False)], "asked once, without waiting, and refused"
-        assert started == [] and sent == [], "nothing started, nothing sent"
+        assert made == [] and started == [] and sent == [], "no thread made or started, nothing sent"
         assert waits.waits == [], "no backoff or blocking wait"
         assert sum(waits.waits) == 0
         assert clock.monotonic() == 1000.375
@@ -378,12 +399,24 @@ def test_with_every_worker_busy_a_call_is_todays_path_at_once_and_is_never_sent_
                 follow_ups.append(thread)
             real_start(thread)
 
+        budgets: list[float | None] = []
+
+        class AnswerEvent(real_threading.Event):
+            """The caller's wait for its worker: the budget is recorded, and
+            how long a busy machine takes does not decide the test."""
+
+            def wait(self, timeout: float | None = None) -> bool:
+                budgets.append(timeout)
+                return super().wait(GUARD)
+
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(real_threading.Thread, "start", tracked_start)
+            mp.setattr(fd, "threading", SimpleNamespace(Thread=real_threading.Thread, Event=AnswerEvent))
             assert client.authorize(workspace_id="ws", request="next", estimate=1, stream=False, boot=b"b") is not None
-        assert len(follow_ups) == 1
-        follow_ups[0].join(GUARD)
-        assert not follow_ups[0].is_alive()
+            assert budgets == [30.0]
+            assert len(follow_ups) == 1
+            follow_ups[0].join(GUARD)
+            assert not follow_ups[0].is_alive()
     finally:
         while held:
             permits.release()

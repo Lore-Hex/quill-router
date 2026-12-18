@@ -10,12 +10,20 @@ from __future__ import annotations
 
 import queue
 import threading
+from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from tests.real_time_free import GUARD, WaitRecorder, WakeableQueue, WatchingLock, record_waits
+from tests.real_time_free import (
+    GUARD,
+    WaitRecorder,
+    WakeableQueue,
+    WatchingLock,
+    family_failures,
+    record_waits,
+)
 from trusted_router import analytics_sink
 from trusted_router.analytics_sink import (
     ClickHouseAnalyticsSink,
@@ -33,6 +41,13 @@ from trusted_router.types import UsageType
 _UNUSED_URL = "http://unused"
 _UNUSED_USER = "u"
 _UNUSED_PASSWORD = "p"  # noqa: S105 - placeholder for an injected transport
+
+
+@pytest.fixture(autouse=True)
+def worker_failures_fail_the_test() -> Iterator[None]:
+    """What ends a worker of the test's fails the test, not only warns."""
+    with family_failures():
+        yield
 
 
 def _sample(**overrides: object) -> ProviderBenchmarkSample:

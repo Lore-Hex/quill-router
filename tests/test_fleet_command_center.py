@@ -16,6 +16,7 @@ import datetime as dt
 import json
 import threading
 from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
@@ -245,8 +246,10 @@ def test_heartbeat_read_your_write_masks_stale_analytics_snapshot(
     assert all(read["probe_type"] == "heartbeat" for read in reads)
 
 
+@pytest.mark.parametrize("entry", ["write_heartbeat", "record_heartbeat"])
 def test_concurrent_heartbeat_calls_write_one_bucket(
     monkeypatch: pytest.MonkeyPatch,
+    entry: str,
 ) -> None:
     target_store = STORE.target
     store_type = type(target_store)
@@ -296,14 +299,25 @@ def test_concurrent_heartbeat_calls_write_one_bucket(
         with state_lock:
             workers.add(tid)
         try:
-            # write_heartbeat, not record_heartbeat: that one logs a failure
-            # and returns, which would hide a failed call here.
-            fleet.write_heartbeat(target, settings=settings)
+            getattr(fleet, entry)(target, settings=settings)
         finally:
             with state_lock:
                 workers.discard(tid)
 
+    write = fleet.write_heartbeat
+
+    def checked_write(name: str, **kwargs: Any) -> None:
+        # record_heartbeat logs a failure and returns, so it is kept here.
+        try:
+            write(name, **kwargs)
+        except BaseException as exc:
+            if name == target:
+                with state_lock:
+                    errors.append(f"{type(exc).__name__}: {exc}")
+            raise
+
     with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(fleet, "write_heartbeat", checked_write)
         mp.setattr(fleet, "_HEARTBEAT_LOCK", watched_lock)
         mp.setattr(store_type, "record_synthetic_probe_sample", slow_record)
         try:

@@ -12,7 +12,7 @@ from typing import Any
 import httpx
 import pytest
 
-from tests.real_time_free import GUARD, FakeTimeLoop, record_waits
+from tests.real_time_free import GUARD, FakeTimeLoop, record_waits, thread_family
 from trusted_router import storage_auth_sessions, storage_models
 from trusted_router.config import Settings
 from trusted_router.main import create_app
@@ -178,7 +178,8 @@ def test_authenticated_support_mail_is_sent_off_event_loop(monkeypatch: pytest.M
 
     class Mail:
         def send(self, _message: Any) -> bool:
-            send_threads.append(threading.get_ident())
+            if threading.current_thread() in family:
+                send_threads.append(threading.get_ident())
             return True
 
     monkeypatch.setattr("trusted_router.routes.public.get_email_service", lambda settings: Mail())
@@ -199,7 +200,8 @@ def test_authenticated_support_mail_is_sent_off_event_loop(monkeypatch: pytest.M
         assert len(send_threads) == 1 and send_threads[0] != threading.get_ident()
         assert asyncio.get_running_loop().time() == began
 
-    asyncio.run(scenario(), loop_factory=FakeTimeLoop)
+    with thread_family() as family:
+        asyncio.run(scenario(), loop_factory=FakeTimeLoop)
 
 
 def test_anonymous_partner_inquiry_mail_is_sent_off_event_loop(
@@ -216,12 +218,14 @@ def test_anonymous_partner_inquiry_mail_is_sent_off_event_loop(
 
     class Mail:
         def send(self, _message: Any) -> bool:
-            threads.append(threading.get_ident())
+            if threading.current_thread() in family:
+                threads.append(threading.get_ident())
             return True
 
     def mail(_settings: Any) -> Mail:
         # Building the SES client blocks too: boto3 loads its service models.
-        threads.append(threading.get_ident())
+        if threading.current_thread() in family:
+            threads.append(threading.get_ident())
         return Mail()
 
     monkeypatch.setattr("trusted_router.routes.public.get_email_service", mail)
@@ -241,7 +245,8 @@ def test_anonymous_partner_inquiry_mail_is_sent_off_event_loop(
         assert len(threads) == 2 and threading.get_ident() not in threads
         assert asyncio.get_running_loop().time() == began
 
-    asyncio.run(scenario(), loop_factory=FakeTimeLoop)
+    with thread_family() as family:
+        asyncio.run(scenario(), loop_factory=FakeTimeLoop)
 
 
 def test_no_async_function_builds_the_mail_service_on_the_event_loop() -> None:
@@ -450,10 +455,13 @@ def test_http_rate_limit_never_schedules_durable_store_work(
         init_observability=False,
     )
     store_calls = 0
+    target_store = STORE.target
+    original = InMemoryStore.hit_rate_limit
 
-    def reject_store_hit(self: InMemoryStore, **_kwargs: Any) -> Any:
-        del self
+    def reject_store_hit(self: InMemoryStore, **kwargs: Any) -> Any:
         nonlocal store_calls
+        if self is not target_store:
+            return original(self, **kwargs)  # another test's store
         store_calls += 1
         raise AssertionError("HTTP limiter touched durable storage")
 
@@ -487,16 +495,28 @@ def test_public_read_rate_limit_stays_inline(
 ) -> None:
     seen_threads: list[int] = []
     original = InMemoryRateLimits.hit
+    original_init = InMemoryRateLimits.__init__
+    owner = threading.current_thread()
+    limits: list[InMemoryRateLimits] = []
+
+    def kept_init(self: InMemoryRateLimits, *args: Any, **kwargs: Any) -> None:
+        if threading.current_thread() is owner:
+            limits.append(self)
+        original_init(self, *args, **kwargs)
 
     def spy_hit(self: InMemoryRateLimits, **kwargs: Any) -> Any:
-        seen_threads.append(threading.get_ident())
+        # Any thread's, but only of this app's limiters.
+        if any(self is limiter for limiter in limits):
+            seen_threads.append(threading.get_ident())
         return original(self, **kwargs)
 
     monkeypatch.setattr(InMemoryRateLimits, "hit", spy_hit)
-    app = create_app(
-        Settings(environment="test", rate_limit_enabled=True),
-        init_observability=False,
-    )
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(InMemoryRateLimits, "__init__", kept_init)
+        app = create_app(
+            Settings(environment="test", rate_limit_enabled=True),
+            init_observability=False,
+        )
 
     async def scenario() -> None:
         # The loop's clock moves only on its own timers, so no request

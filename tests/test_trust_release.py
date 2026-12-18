@@ -525,9 +525,11 @@ def test_local_and_test_environments_have_no_default_release_urls(
 
 @pytest.mark.parametrize("stale", ["aws", "azure"])
 @pytest.mark.parametrize("fresh_seconds", [None, 1.0])
+@pytest.mark.parametrize("past_expiry", [0.0, 0.1])
 def test_a_stale_plane_record_is_labelled_and_keeps_the_page_out_of_caches(
     stale: str,
     fresh_seconds: float | None,
+    past_expiry: float,
     httpx_mock: HTTPXMock,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -581,8 +583,9 @@ def test_a_stale_plane_record_is_labelled_and_keeps_the_page_out_of_caches(
         clock.advance(trust_release._FRESH_SECONDS - 0.125)
         still_live = client.get(f"/trust/{stale}-release.json")
         assert still_live.headers["x-trustedrouter-release-status"] == "live"
-        # At the exact _FRESH_SECONDS boundary, refresh runs, gets 500, and serves stale.
-        clock.advance(0.125)
+        # At the exact _FRESH_SECONDS boundary or just past it, refresh runs,
+        # gets 500, and serves stale.
+        clock.advance(0.125 + past_expiry)
         page = client.get("/trust")
         stale_routes = [client.get(f"/trust/{stale}-release.json"), client.get(text[stale])]
         live_routes = [client.get(f"/trust/{live}-release.json"), client.get(text[live])]

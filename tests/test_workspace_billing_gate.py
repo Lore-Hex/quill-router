@@ -24,7 +24,9 @@ from tests.real_time_free import (
     FakeClock,
     WaitRecorder,
     WatchingLock,
+    family_logs,
     record_waits,
+    timed_waits_so_far,
     unwatched,
 )
 from trusted_router import workspace_billing_gate as gate_module
@@ -99,7 +101,9 @@ class _BlockingEvent:
         self._entered = entered
 
     def wait(self, timeout: float | None = None) -> bool:
+        spent = timed_waits_so_far()
         self._entered.put(timeout)
+        assert spent <= 5, f"a caller's timed waits before it joined the queue took {spent:.3f}s, over 5s"
         # The test releases the slot; the wait for it is the test's.
         with unwatched():
             return self._event.wait(GUARD if timeout is None else timeout)
@@ -264,8 +268,10 @@ def test_a_first_caller_counts_toward_the_same_waiter_cap(
             if tok is not None:
                 gate.release(WS, tok, width=1)
 
-    parked = [_start_checked(errors, errors_lock, park) for _ in range(2)]
+    parked: list[threading.Thread] = []
     try:
+        for _ in range(2):
+            parked.append(_start_checked(errors, errors_lock, park))
         for _ in range(2):
             assert entered.get(timeout=GUARD) == LONG
         assert gate.waiting(WS) == 2
@@ -317,8 +323,10 @@ def test_width_bounds_the_holders_and_the_rest_wait(monkeypatch: pytest.MonkeyPa
             if token is not None:
                 gate.release(WS, token, width=2)
 
-    threads = [_start_checked(errors, errors_lock, worker) for _ in range(6)]
+    threads: list[threading.Thread] = []
     try:
+        for _ in range(6):
+            threads.append(_start_checked(errors, errors_lock, worker))
         assert two_inside.wait(timeout=GUARD)
         for _ in range(4):
             assert entered.get(timeout=GUARD) == LONG
@@ -388,8 +396,10 @@ def test_one_workspace_parks_at_most_its_cap_and_the_next_caller_runs_at_once(
             if tok is not None:
                 gate.release(WS, tok, width=1)
 
-    waiters = [_start_checked(errors, errors_lock, park) for _ in range(2)]
+    waiters: list[threading.Thread] = []
     try:
+        for _ in range(2):
+            waiters.append(_start_checked(errors, errors_lock, park))
         for _ in range(2):
             assert entered.get(timeout=GUARD) == LONG
         assert gate.waiting(WS) == 2
@@ -436,10 +446,10 @@ def test_the_process_parks_at_most_its_total_and_other_workspaces_are_not_blocke
             if tok is not None:
                 gate.release(subject, tok, width=1)
 
-    parked = [
-        _start_checked(errors, errors_lock, park, subject) for subject in ("ws-a", "ws-b")
-    ]
+    parked: list[threading.Thread] = []
     try:
+        for subject in ("ws-a", "ws-b"):
+            parked.append(_start_checked(errors, errors_lock, park, subject))
         for _ in range(2):
             assert entered.get(timeout=GUARD) == LONG
         assert gate.total_waiting() == 2
@@ -667,10 +677,10 @@ def test_only_callers_that_waited_or_went_around_are_logged_and_never_by_id(
 ) -> None:
     errors: list[BaseException] = []
     errors_lock = threading.Lock()
-    main_tid = threading.get_ident()
-    with _timeout_gate() as (gate, _clock, waits):
-        caplog.set_level(logging.INFO, logger=gate_module.__name__)
-        # Every logger's records, at every level, for the privacy check below.
+    # Only what this thread and the one it starts write, through any logger and
+    # at any level.
+    with _timeout_gate() as (gate, _clock, waits), family_logs(caplog.handler):
+        caplog.set_level(logging.DEBUG, logger=gate_module.__name__)
         caplog.set_level(logging.DEBUG)
         outcomes: list[str] = []
 
@@ -678,22 +688,16 @@ def test_only_callers_that_waited_or_went_around_are_logged_and_never_by_id(
             with _gated(gate, wait_seconds=0.05, kind="authorize") as passed:
                 outcomes.append(passed.outcome)
 
-        def own_records(threads: set[int | None]) -> list[logging.LogRecord]:
-            return [
-                item
-                for item in caplog.records
-                if item.name == gate_module.__name__ and item.thread in threads
-            ]
-
         with _gated(gate):
-            assert own_records({main_tid}) == []  # the uncontended path logs nothing
+            assert caplog.records == []  # the uncontended path logs nothing
             thread = _start_checked(errors, errors_lock, late, waits=waits)
             _join_unwatched(thread, waits)
         assert errors == [], errors
         assert outcomes == [TIMEOUT]
         assert waits.waits == [0.05]
         assert sum(waits.waits) == pytest.approx(0.05)
-    (record,) = own_records({main_tid, thread.ident})
+        (record,) = caplog.records  # one line for the two of them, and no other
+    assert record.name == gate_module.__name__ and record.levelno == logging.INFO
     message = record.getMessage()
     assert message == "metric=workspace_billing_gate outcome=timeout kind=authorize wait_ms=50.0 queued=0"
     assert WS not in message
@@ -701,12 +705,6 @@ def test_only_callers_that_waited_or_went_around_are_logged_and_never_by_id(
         "workspace_billing_gate", TIMEOUT, "authorize", 0,
     )
     assert WS not in repr(record.__dict__)
-    # Nor does any other record the two threads wrote, through any logger.
-    participants = {main_tid, thread.ident}
-    for other in caplog.records:
-        if other.thread in participants:
-            assert WS not in other.getMessage()
-            assert WS not in repr(other.__dict__)
 
 
 def test_a_failure_to_write_the_line_never_stops_the_transaction(

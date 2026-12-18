@@ -23,7 +23,7 @@ import pytest
 from google.auth import _helpers, _refresh_worker, compute_engine
 from google.auth import credentials as ga_credentials
 
-from tests.real_time_free import GUARD, WaitRecorder, WatchingLock, record_waits
+from tests.real_time_free import GUARD, WaitRecorder, WatchingLock, family_logs, record_waits
 from trusted_router import storage_gcp_transport_watch as watch
 
 LOGGER = "trusted_router.storage_gcp_transport_watch"
@@ -261,11 +261,18 @@ def _start_on_frozen_clock(target: Callable[[], None]) -> threading.Thread:
     return thread
 
 
-def _join_refresh_worker(credentials: Any) -> None:
+def _join_refresh_worker(credentials: Any, *, failed: type[Exception] | None = None) -> None:
+    """Join the refresh thread, and check how it ended: google-auth keeps what
+    its refresh raised for the next request, so a join says nothing of it."""
     worker = getattr(getattr(credentials, "_refresh_worker", None), "_worker", None)
     if worker is not None:
         worker.join(timeout=GUARD)
         assert not worker.is_alive()
+        error = worker._error_info
+        if failed is None:
+            assert error is None, f"the refresh thread ended with {error!r}"
+        else:
+            assert isinstance(error, failed)
 
 
 def test_default_refresh_holds_the_request_behind_it() -> None:
@@ -372,7 +379,11 @@ def test_failed_background_refresh_falls_back_to_inline(
     control = _RefreshControl()
     control.error = RuntimeError(PRIVATE_TEXT)
     credentials = _Credentials(control)
-    with caplog.at_level(logging.INFO, logger=LOGGER), record_waits() as waits:
+    with (
+        family_logs(caplog.handler),
+        caplog.at_level(logging.INFO, logger=LOGGER),
+        record_waits() as waits,
+    ):
         watch.watch_spanner_transport(_database(credentials))
         _into_refresh_window(credentials)
         with _SCOPED_GA_LOCK:
@@ -390,7 +401,7 @@ def test_failed_background_refresh_falls_back_to_inline(
         finally:
             control.release.set()
             with waits.unwatched():
-                _join_refresh_worker(credentials)
+                _join_refresh_worker(credentials, failed=RuntimeError)
             with _SCOPED_GA_LOCK:
                 control.waits = None
 
@@ -654,14 +665,21 @@ def test_watch_reaches_the_credentials_the_sdk_channel_signs_with(
     channel = database.spanner_api.transport.grpc_channel
     original_subscribe = channel.subscribe
     channel_threads: list[threading.Thread] = []
+    channel_waits: list[float] = []
     channel_ready = threading.Event()
+    subscribed: list[Any] = []
 
     def recording_subscribe(callback: Any, try_to_connect: bool = False) -> None:
         def wrapped(connectivity: Any) -> None:
             channel_threads.append(threading.current_thread())
             channel_ready.set()
-            callback(connectivity)
+            # gRPC's own thread, on a clock of its own: the state is told at
+            # once, with no timed wait on the way.
+            with record_waits() as own:
+                callback(connectivity)
+            channel_waits.extend(own.waits)
 
+        subscribed.append(wrapped)
         original_subscribe(wrapped, try_to_connect=try_to_connect)
 
     monkeypatch.setattr(channel, "subscribe", recording_subscribe)
@@ -687,13 +705,21 @@ def test_watch_reaches_the_credentials_the_sdk_channel_signs_with(
                 idle = log_waiter.wait("spanner channel state=", thread=channel_threads[0])
         finally:
             control.release.set()
+            for callback in subscribed:
+                channel.unsubscribe(callback)
             with waits.unwatched():
                 _join_refresh_worker(signing)
+                # With nothing subscribed no later state is told, so these
+                # are all the threads that told one.
+                for thread in channel_threads:
+                    thread.join(GUARD)
+                    assert not thread.is_alive()
             with _SCOPED_GA_LOCK:
                 control.waits = None
 
-    # Neither the caller nor the refresh worker waited on a timer.
+    # Neither the caller, the refresh worker nor the channel waited on a timer.
     assert waits.waits == []
+    assert channel_waits == []
     assert not control.wait_failed
     assert idle == "spanner channel state=IDLE previous=none previous_ms=0 client=primary"
     assert control.count == 1
