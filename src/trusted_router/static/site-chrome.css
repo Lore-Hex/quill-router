@@ -106,28 +106,36 @@ html {
   background: var(--tr-color-surface-bg);
 }
 
-/* Brand lockup: the TrustedRouter name plus "from NY Token Exchange".
-   Wide screens: one line, the byline after a thin rule.
-   601-1200px: the byline stacks in smaller text under the name, so it stays
-   without taking width from the search box or Sign up.
+/* Brand lockup: the TrustedRouter name with "from NY Token Exchange" in
+   smaller text under it, so the byline takes no width from the search box,
+   the links or the Sign in and Sign up buttons.
    600px and under the name itself is hidden, so the byline moves into the
    menu (.nav-parent) instead. */
 .trnav .brand-lockup {
   display: flex;
   flex: none;
-  align-items: center;
-  gap: 14px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0;
 }
 
+/* The home link sits above the byline where the two boxes overlap, so a tap
+   on the name always goes home. */
+.trnav .brand-lockup .brand-link { position: relative; z-index: 1; }
+
+/* Indented to the start of the word (27px mark + 12px gap) with margin, so
+   the space under the mark still belongs to the home link. Pulled up into
+   the name's empty line spacing so the pair stays centred in the header
+   row; the 24px height keeps a usable tap target on tablets. */
 .trnav .brand-parent {
   display: inline-flex;
   flex: none;
   align-items: center;
   height: 24px;
-  padding-left: 14px;
-  border-left: 1px solid var(--tr-color-line-control);
+  margin-top: -9px;
+  margin-left: 39px;
   color: var(--tr-color-text-secondary);
-  font: 400 14px/1 var(--tr-font-family-sans);
+  font: 400 12px/1 var(--tr-font-family-sans);
   text-decoration: none;
   white-space: nowrap;
 }
@@ -136,30 +144,6 @@ html {
 
 /* Menu copy of the byline: phones only. */
 .trnav nav .nav-parent { display: none; }
-
-@media (max-width: 1200px) {
-  .trnav .brand-lockup {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 0;
-  }
-
-  /* Indented to the start of the word (27px mark + 12px gap) with margin, so
-     the space under the mark still belongs to the home link. Pulled up into
-     the name's empty line spacing so the pair stays centred in the header
-     row; the 24px height keeps a usable tap target on tablets. */
-  /* The home link sits above the byline where the two boxes overlap, so a tap
-     on the name always goes home. */
-  .trnav .brand-lockup .brand-link { position: relative; z-index: 1; }
-
-  .trnav .brand-parent {
-    margin-top: -9px;
-    margin-left: 39px;
-    padding-left: 0;
-    border-left: 0;
-    font-size: 12px;
-  }
-}
 
 @media (max-width: 600px) {
   .trnav .brand-parent { display: none; }
@@ -172,9 +156,7 @@ html {
   }
 }
 
-/* Just above 1200px the one-line byline, the nav and Sign up leave little
-   room with the licensed webfont, so the box gives up to 60px before the
-   header would overflow. */
+/* The box gives up to 60px before the header would overflow. */
 .trnav .search {
   display: flex;
   flex: 0 1 220px;
@@ -276,6 +258,39 @@ html {
 .trnav .signin {
   flex: none;
   white-space: nowrap;
+}
+
+/* Outlined "Sign in" beside "Sign up": same size, shown only where the full
+   link row fits (1100px and up). Below that "Sign in" is the first menu item
+   (.nav-signin) wherever the menu button shows. The negative margin closes
+   the header gap to 10px so the two read as a pair. The .button in the
+   selectors outranks the shared .button.button-secondary rules below. */
+.trnav .button.signin-alt {
+  flex: none;
+  margin-right: -18px;
+  border-color: var(--tr-color-text-primary);
+  background: transparent;
+  color: var(--tr-color-text-primary);
+}
+
+.trnav .button.signin-alt:hover {
+  border-color: var(--tr-color-text-primary);
+  background: var(--tr-color-surface-hover);
+}
+
+.trnav nav .nav-signin { display: none; }
+
+@media (min-width: 1100px) {
+  .trnav .button.signin-alt,
+  .trnav .button.signin { min-width: 106px; }
+}
+
+@media (max-width: 1200px) {
+  .trnav .button.signin-alt { margin-right: -10px; }
+}
+
+@media (max-width: 1099px) {
+  .trnav .button.signin-alt { display: none; }
 }
 
 .trnav .menu {
@@ -395,6 +410,7 @@ html {
 
   .trnav .search { max-width: none; }
   .trnav .signin { margin-left: 0; }
+  .trnav nav .nav-signin { display: flex; align-items: center; }
 
   .trnav .menu {
     display: inline-flex;

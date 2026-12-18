@@ -52,7 +52,9 @@ function applySigninTarget(): void {
     }
     // People arriving from another app's "Sign in with TrustedRouter" button
     // are signing in, so the header button says so and opens sign-in mode.
-    const headerButton = document.querySelector<HTMLElement>('.trnav [data-action="open-signin"]');
+    // The separate header "Sign in" controls would repeat it, so they go.
+    removeHeaderSigninControls();
+    const headerButton = document.querySelector<HTMLElement>('.trnav .signin[data-action="open-signin"]');
     if (headerButton) {
       headerButton.textContent = "Sign in";
       headerButton.dataset.signinMode = "signin";
@@ -536,12 +538,18 @@ function hasSignedInHint(): boolean {
     .some((c) => c === "tr_signed_in=1");
 }
 
+// The header's outlined "Sign in" button and its menu item. Signed-in visitors
+// and the app sign-in flow show one header button, so these are removed.
+function removeHeaderSigninControls(): void {
+  document.querySelectorAll(".trnav [data-header-signin]").forEach((el) => el.remove());
+}
 // Swap the marketing-chrome "Sign in" + "Get an API key" buttons for an
 // "Open console" link when the user is signed in. Fixes the 2026-05-23
 // Gabriella bug where a logged-in user clicked Models → saw "Sign in"
 // → assumed they were signed out → OAuth'd a second time.
 function applyAuthAwareChrome(): void {
   if (!hasSignedInHint()) return;
+  removeHeaderSigninControls();
   document.querySelectorAll('[data-action="open-signin"]').forEach((el) => {
     // The marketing chrome has two of these:
     //   header nav: <button>Sign up</button>
