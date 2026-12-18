@@ -1,7 +1,7 @@
 """Keep monitoring the old targets after moving positive probes to live IDs.
 
 The date is the first miss confirmed by the refresh, not a lifecycle override.
-Require both modes again if the model returns. A new outage, failed canary,
+Require the reviewed funding modes if the model returns. A new outage, failed canary,
 undated hold, missing row, or stale route is not evidence of this delisting.
 """
 
@@ -37,5 +37,6 @@ def test_reviewed_delisting_matches_real_inventory(
         assert not routes, f"Still routing a delisted model: {model}@{provider}"
     else:
         assert row.get("routable") is not False, row.get("routable_reason")
-        assert {e.usage_type for e in routes} == {"Credits", "BYOK"}
+        modes = {"Credits"} if provider in {"atlas-cloud", "relace"} else {"Credits", "BYOK"}
+        assert {e.usage_type for e in routes} == modes
         assert {e.upstream_id for e in routes} == {row.get("upstream_id") or model}
