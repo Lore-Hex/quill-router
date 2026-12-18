@@ -1,4 +1,75 @@
 (() => {
+  const params = new URLSearchParams(location.search);
+  const defaultOrder = (key: string) => ['throughput', 'percentile', 'uptime', 'samples', 'config'].includes(key) ? 'desc' : 'asc';
+  const initialOrder = (key: string) => {
+    const order = params.get('dir');
+    return order === 'asc' || order === 'desc' ? order : defaultOrder(key);
+  };
+  const names = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
+  const compare = (key: string, order: string) => (a: HTMLElement, b: HTMLElement) => {
+    const left = a.dataset[key], right = b.dataset[key];
+    // Never reverse the unmeasured group to the top of the table.
+    if (!left || !right) return Number(!left) - Number(!right);
+    const diff = key === 'name' ? names.compare(left, right) : Number(left) - Number(right);
+    return diff * (order === 'asc' ? 1 : -1) || names.compare(a.dataset.name!, b.dataset.name!);
+  };
+  const headers = (scope: HTMLElement, choose: (key: string) => void) => {
+    const cells = scope.querySelectorAll<HTMLTableCellElement>('th[data-lb-key]');
+    cells.forEach(cell => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'lb-sort-header';
+      const label = document.createElement('span');
+      label.append(...cell.childNodes);
+      button.append(label);
+      if (cell.dataset.lbKey === 'rank') button.setAttribute('aria-label', 'Rank');
+      button.addEventListener('click', () => choose(cell.dataset.lbKey!));
+      cell.append(button);
+    });
+    return (key: string, order: string) => cells.forEach(cell => {
+      if (cell.dataset.lbKey === key) cell.setAttribute('aria-sort', order === 'asc' ? 'ascending' : 'descending');
+      else cell.removeAttribute('aria-sort');
+    });
+  };
+  const writeSort = (url: URL, key: string, order: string) => {
+    if (key === 'rank') url.searchParams.delete('sort');
+    else url.searchParams.set('sort', key);
+    if (order === defaultOrder(key)) url.searchParams.delete('dir');
+    else url.searchParams.set('dir', order);
+  };
+  const nextOrder = (next: string, current: string, order: string) =>
+    next === current ? (order === 'asc' ? 'desc' : 'asc') : defaultOrder(next);
+
+  const comparison = document.querySelector<HTMLElement>('[data-lb-comparison]');
+  if (comparison) {
+    const body = comparison.querySelector('tbody')!;
+    const labels = Array.from(comparison.querySelectorAll('th'), th => th.firstChild!.textContent!.trim());
+    for (const row of body.rows) {
+      for (const cell of row.cells) cell.dataset.label = labels[cell.cellIndex];
+    }
+    let key = comparison.dataset.lbComparison!;
+    let order = defaultOrder(key);
+    const mark = headers(comparison, next => {
+      order = nextOrder(next, key, order);
+      key = next;
+      render();
+      const url = new URL(location.href);
+      writeSort(url, key, order);
+      history.replaceState(null, '', url);
+    });
+    const render = () => {
+      body.append(...Array.from(body.rows).sort(compare(key, order)));
+      mark(key, order);
+    };
+    const requested = params.get('sort');
+    if (requested && Array.from(comparison.querySelectorAll<HTMLElement>('[data-lb-key]')).some(cell => cell.dataset.lbKey === requested)) {
+      key = requested;
+      order = initialOrder(key);
+      render();
+    } else mark(key, order);
+    return;
+  }
+
   const root = document.querySelector<HTMLElement>('[data-leaderboard]');
   if (!root) return;
   const controls = root.querySelector<HTMLElement>('[data-lb-controls]')!;
@@ -8,29 +79,45 @@
   const evidence = root.querySelector<HTMLSelectElement>('[data-lb-evidence]')!;
   const tabs = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-lb-tab]'));
   const panels = Array.from(root.querySelectorAll<HTMLElement>('[data-lb-panel]'));
+  // Keep the server order as a stable tie-break, independent of which
+  // page was most recently moved to the front of the table.
+  const panelRows = panels.map(panel => ({
+    panel, rows: Array.from(panel.querySelectorAll<HTMLTableRowElement>('[data-lb-row]')),
+  }));
   const previous = root.querySelector<HTMLButtonElement>('[data-lb-prev]')!;
   const next = root.querySelector<HTMLButtonElement>('[data-lb-next]')!;
   const count = root.querySelector<HTMLOutputElement>('[data-lb-count]')!;
-  const params = new URLSearchParams(location.search);
+  const reverse = root.querySelector<HTMLButtonElement>('[data-lb-reverse]')!;
   let view = params.get('view') === 'models' ? 'models' : 'providers';
   let page = 0;
   const pageSize = 25;
   search.value = params.get('q') || '';
   for (const [name, select] of [['provider', provider], ['sort', sort], ['evidence', evidence]] as const) {
-    const value = params.get(name);
+    const value = name === 'sort' && params.get(name) === 'completion' ? 'uptime' : params.get(name);
     if (value !== null && Array.from(select.options).some(option => option.value === value)) select.value = value;
   }
-  const numeric = (row: HTMLElement, key: string): number | null => {
-    const value = row.dataset[key];
-    return value !== undefined && value !== '' && Number.isFinite(Number(value)) ? Number(value) : null;
-  };
+  let order = initialOrder(sort.value);
+  const mark = headers(root, next => {
+    order = nextOrder(next, sort.value, order);
+    sort.value = next;
+    page = 0;
+    update();
+  });
   const update = () => {
+    sort.querySelector<HTMLOptionElement>('[value="percentile"]')!.hidden = view !== 'models';
+    if (view !== 'models' && sort.value === 'percentile') {
+      sort.value = 'rank';
+      order = defaultOrder(sort.value);
+    }
+    mark(sort.value, order);
+    reverse.textContent = order === 'asc' ? '↑' : '↓';
+    reverse.title = order === 'asc' ? 'Sort descending' : 'Sort ascending';
+    reverse.setAttribute('aria-label', reverse.title);
     const terms = search.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
-    for (const panel of panels) {
+    for (const { panel, rows } of panelRows) {
       panel.hidden = panel.dataset.lbPanel !== view;
       panel.setAttribute('role', 'tabpanel');
       if (panel.hidden) continue;
-      const rows = Array.from(panel.querySelectorAll<HTMLTableRowElement>('[data-lb-row]'));
       const matches = rows.filter(row => {
         row.hidden = true;
         return terms.every(term => row.dataset.search!.toLowerCase().includes(term))
@@ -39,20 +126,13 @@
           && (evidence.value !== 'warming' || row.dataset.qualified === 'no')
           && (evidence.value !== 'config' || Number(row.dataset.config) > 0);
       });
-      const direction = ['throughput', 'completion', 'samples'].includes(sort.value) ? -1 : 1;
-      matches.sort((a, b) => {
-        const left = numeric(a, sort.value), right = numeric(b, sort.value);
-        if (left === null && right !== null) return 1;
-        if (left !== null && right === null) return -1;
-        return ((left ?? 0) - (right ?? 0)) * direction || a.dataset.search!.localeCompare(b.dataset.search!);
-      });
+      matches.sort(compare(sort.value, order));
       page = Math.min(page, Math.max(0, Math.ceil(matches.length / pageSize) - 1));
       const start = page * pageSize;
       const tbody = panel.querySelector('tbody')!;
-      for (const [index, row] of matches.entries()) {
-        tbody.append(row);
-        row.hidden = index < start || index >= start + pageSize;
-      }
+      const visible = matches.slice(start, start + pageSize);
+      tbody.prepend(...visible);
+      for (const row of visible) row.hidden = false;
       count.value = matches.length ? `${start + 1}-${Math.min(start + pageSize, matches.length)} of ${matches.length} ${view}` : `0 ${view}`;
       panel.querySelector<HTMLElement>('[data-lb-empty]')!.hidden = matches.length > 0 || rows.length === 0;
       previous.disabled = page === 0;
@@ -64,7 +144,8 @@
       tab.tabIndex = selected ? 0 : -1;
     }
     const url = new URL(location.href);
-    for (const [key, value] of [['view', view === 'models' ? view : ''], ['q', search.value], ['provider', provider.value], ['sort', sort.value === 'rank' ? '' : sort.value], ['evidence', evidence.value === 'all' ? '' : evidence.value]]) {
+    writeSort(url, sort.value, order);
+    for (const [key, value] of [['view', view === 'models' ? view : ''], ['q', search.value], ['provider', provider.value], ['evidence', evidence.value === 'all' ? '' : evidence.value]]) {
       if (value) url.searchParams.set(key, value); else url.searchParams.delete(key);
     }
     history.replaceState(null, '', url);
@@ -77,8 +158,17 @@
     });
   };
   for (const input of [search, provider, sort, evidence]) {
-    input.addEventListener(input === search ? 'input' : 'change', () => { page = 0; update(); });
+    input.addEventListener(input === search ? 'input' : 'change', () => {
+      if (input === sort) order = defaultOrder(sort.value);
+      page = 0;
+      update();
+    });
   }
+  reverse.addEventListener('click', () => {
+    order = order === 'asc' ? 'desc' : 'asc';
+    page = 0;
+    update();
+  });
   for (const [index, tab] of tabs.entries()) {
     tab.addEventListener('click', () => { view = tab.dataset.lbTab!; page = 0; update(); });
     tab.addEventListener('keydown', event => {

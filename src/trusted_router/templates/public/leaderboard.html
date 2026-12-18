@@ -1,6 +1,7 @@
 {% extends "public/_base.html" %}
 {% from "public/_optional_link.html" import optional_link %}
 {% from "public/_provider_identity.html" import provider_identity %}
+{% from "public/_speed_percentile.html" import speed_percentile, speed_method %}
 {% macro percent(value) %}{% if value is number %}{{ '%.2f'|format(value * 100) }}%{% else %}Not measured{% endif %}{% endmacro %}
 
 {% block head_extra %}<link rel="stylesheet" href="/static/leaderboard.css?v={{ static_version|default('local') }}">{% endblock %}
@@ -56,10 +57,12 @@
     <p>Continuously sampled from TrustedRouter's monitor regions using a {{ snapshot.window_label or "recent live sample" }}.
       Ranked by p50 time-to-first-token across all of a provider's models. Provider-attributed availability breaks latency ties.
       Different model mixes are not a controlled speed comparison.</p>
-    <p>Completion rate shows the end-user result. Provider availability excludes failures owned by TrustedRouter,
+    <p>Uptime is the success rate excluding customer, configuration and TrustedRouter errors.
+      Completion rate in Details includes TrustedRouter failures. Provider availability excludes failures owned by TrustedRouter,
       customers, or route configuration, while still reporting those failures under their actual owner.
       Capacity acceptance measures requests not rejected for provider overload. Effective throughput is provider-reported
       output tokens divided by complete request time, so buffered delivery cannot inflate the result.</p>
+    <p>{{ speed_method() }}</p>
     <p>Models need 10 availability samples and providers need 30, each with at least 3 measured first tokens, to receive a rank.
       Thin availability and throughput measurements stay visible below the ranked set as limited evidence.
       This describes measurements in the selected window, not provider activation, and does not disable routing.
@@ -74,20 +77,40 @@
     </div>
     <label class="lb-search">Filter leaderboard<input type="search" data-lb-search placeholder="Provider or model" autocomplete="off"></label>
     <label>Provider<select data-lb-provider><option value="">All providers</option>{% for p in snapshot.providers|sort(attribute='provider') %}<option value="{{ p.provider }}">{{ p.provider }}</option>{% endfor %}</select></label>
-    <label>Sort by<select data-lb-sort><option value="rank">Rank</option><option value="ttft">Lowest TTFT</option><option value="throughput">Highest throughput</option><option value="completion">Highest completion</option><option value="samples">Most samples</option></select></label>
+    <div class="lb-sort-control">
+      <label for="lb-sort">Sort by</label>
+      <select id="lb-sort" data-lb-sort>
+        <option value="rank">Rank</option><option value="name">Name</option>
+        <option value="ttft">p50 TTFT</option><option value="throughput">Throughput</option>
+        <option value="percentile">Speed percentile</option><option value="uptime">Uptime</option>
+        <option value="samples">Samples</option>
+      </select>
+      <button type="button" data-lb-reverse aria-label="Reverse order"></button>
+    </div>
     <label>Evidence<select data-lb-evidence><option value="all">All measurements</option><option value="qualified">Ranked</option><option value="warming">Limited evidence</option><option value="config">Excluded attempts</option></select></label>
   </div>
   {% for kind in ['providers', 'models'] %}
   <section id="lb-{{ kind }}" class="lb-panel" data-lb-panel="{{ kind }}" aria-labelledby="tab-{{ kind }}">
     <h2>{{ kind|capitalize }}</h2>
     <table class="lb-table">
-      <thead><tr><th>#</th><th>{{ 'Model / provider' if kind == 'models' else 'Provider' }}</th><th>Completion</th><th>p50 TTFT</th><th>Effective throughput</th><th>Samples</th><th>Details</th></tr></thead>
+      <thead><tr>
+        <th data-lb-key="rank">#</th>
+        <th data-lb-key="name">{{ 'Model / provider' if kind == 'models' else 'Provider' }}</th>
+        <th data-lb-key="uptime">Uptime</th>
+        <th data-lb-key="ttft">p50 TTFT</th>
+        <th data-lb-key="throughput">Effective throughput</th>
+        {% if kind == 'models' %}<th data-lb-key="percentile">Speed percentile</th>{% endif %}
+        <th data-lb-key="samples">Samples</th><th>Details</th>
+      </tr></thead>
       <tbody>
       {% for row in snapshot[kind] %}
+        {% set score = speed_percentiles.get((row.model, row.provider)) if kind == 'models' else none %}
         <tr data-lb-row data-provider="{{ row.provider }}" data-search="{{ row.provider }} {{ row.model|default('') }}"
+          data-name="{{ row.model ~ ' ' ~ row.provider if kind == 'models' else row.provider }}"
           data-rank="{{ row.rank if row.rank is not none else '' }}" data-ttft="{{ row.p50_ttft_ms if row.p50_ttft_ms is not none else '' }}"
-          data-throughput="{{ row.p50_tokens_per_second if row.p50_tokens_per_second is not none else '' }}"
-          data-completion="{{ row.completion_rate if row.completion_rate is not none else '' }}" data-samples="{{ row.sample_count }}"
+          data-throughput="{{ row.p50_tokens_per_second if row.p50_tokens_per_second is number and row.throughput_sample_count else '' }}"
+          data-percentile="{{ score[0] if score else '' }}"
+          data-uptime="{{ row.uptime if row.sample_count and row.uptime is number else '' }}" data-samples="{{ row.sample_count }}"
           data-qualified="{{ 'yes' if row.rank_eligible else 'no' }}" data-config="{{ row.excluded_count }}">
           <td class="lb-rank">{{ row.rank if row.rank is not none else '—' }}</td>
           <td class="lb-identity">
@@ -97,13 +120,15 @@
             {% if not row.rank_eligible %}<span class="lb-badge" title="Not enough measurements in this window to assign a rank. This does not disable routing.">Limited evidence</span>{% endif %}
             {% if row.excluded_count %}<span class="lb-badge lb-warning">{{ row.excluded_count }} excluded</span>{% endif %}
           </td>
-          <td data-label="Completion">{{ percent(row.completion_rate) }}</td>
+          <td data-label="Uptime">{{ percent(row.uptime if row.sample_count else none) }}</td>
           <td data-label="p50 TTFT">{% if row.p50_ttft_ms is not none %}{{ row.p50_ttft_ms }} ms{% else %}Not measured{% endif %}</td>
           <td data-label="Effective throughput">{% if row.p50_tokens_per_second is number and row.throughput_sample_count %}{{ '%.0f'|format(row.p50_tokens_per_second) }} tok/s{% else %}Not measured{% endif %}
             <small>{{ row.throughput_sample_count }} samples{% if row.throughput_sample_count|default(0) < 3 %}, limited evidence{% endif %}</small></td>
+          {% if kind == 'models' %}<td data-label="Speed percentile">{{ speed_percentile(score) }}</td>{% endif %}
           <td data-label="Availability samples">{{ row.sample_count }}<small>{{ row.ttft_sample_count }} with TTFT</small></td>
           <td class="lb-detail-cell"><details class="lb-details"><summary aria-label="Measurements for {{ row.model|default(row.provider) }}">More</summary>
             <dl>
+              <dt>Completion rate</dt><dd>{{ percent(row.completion_rate) }}</dd>
               <dt>Provider availability</dt><dd>{{ percent(row.provider_availability) }} ({{ row.provider_sample_count }} samples)</dd>
               <dt>Within deadline</dt><dd>{{ percent(row.availability_within_deadline) }}</dd>
               <dt>Capacity accepted</dt><dd>{{ percent(row.capacity_acceptance_rate) }}</dd>

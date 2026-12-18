@@ -233,10 +233,18 @@ def measured_for_model(model_id: str, *, test_mode: bool = False) -> list[dict[s
     return _model_rows(snapshot, model=model_id)
 
 
-def measured_for_provider(provider: str, *, test_mode: bool = False) -> dict[str, Any]:
+def measured_for_provider(
+    provider: str, *, test_mode: bool = False, include_peers: bool = False,
+) -> dict[str, Any]:
     snapshot = measured_snapshot(test_mode=test_mode)
     provider_row = next(
         (row for row in snapshot["providers"] if row["provider"] == provider), None
     )
-    models = _model_rows(snapshot, provider=provider)
-    return {"provider_row": provider_row, "models": models}
+    if not include_peers:
+        return {"provider_row": provider_row, "models": _model_rows(snapshot, provider=provider)}
+    # Take peers from this exact snapshot, never a second window.
+    rows = _model_rows(snapshot)
+    models = [row for row in rows if row["provider"] == provider]
+    ids = {row["model"] for row in models}
+    peers = [row for row in rows if row["model"] in ids]
+    return {"provider_row": provider_row, "models": models, "peers": peers}

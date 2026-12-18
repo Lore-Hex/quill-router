@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import re
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -5463,6 +5464,7 @@ def public_leaderboard_html(settings: Settings, snapshot: dict[str, object]) -> 
     `snapshot` is the output of `aggregate_leaderboard()` plus a `generated_at`
     timestamp. Model links use the same performance window as the sitemap.
     """
+    snapshot = validated_model_snapshot(snapshot)
     by_model = _performance_by_model(settings)
     hrefs = _indexable_performance_hrefs(by_model)
     comparisons = []
@@ -5485,11 +5487,12 @@ def public_leaderboard_html(settings: Settings, snapshot: dict[str, object]) -> 
             title="LLM Provider & Model Speed Leaderboard | TrustedRouter",
             heading="Provider & model performance",
             description=(
-                "First-token latency, completion rate and effective throughput from real "
-                "requests across TrustedRouter providers and models."
+                "Compare first-token latency, uptime and effective throughput across TrustedRouter providers. "
+                "See speed percentiles for providers serving the same model."
             ),
             page_kind="leaderboard",
-            snapshot=validated_model_snapshot(snapshot),
+            snapshot=snapshot,
+            speed_percentiles=_speed_percentiles(cast(list[dict[str, Any]], snapshot["models"])),
             performance_hrefs=hrefs,
             speed_comparisons=comparisons,
             json_ld_blob=_json_ld_graph(
@@ -5739,7 +5742,7 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
     provider_slug = provider.slug
     test_mode = settings.environment == "test"
     served_models = _provider_model_rows(provider_slug, test_mode=test_mode)
-    measured = measured_for_provider(provider.slug, test_mode=test_mode)
+    measured = measured_for_provider(provider.slug, test_mode=test_mode, include_peers=True)
     hero_label, hero_pitch = _provider_hero(provider, len(served_models))
     provider_view = _provider_detail_view(provider, served_models=served_models)
     provider_faq_items = _provider_faq_items(
@@ -5778,6 +5781,7 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
             free_hero=hero_label == HERO_FREE_TO_START,
             served_models=served_models,
             measured=measured,
+            speed_percentiles=_speed_percentiles(measured.get("peers", []), provider.slug),
             performance_hrefs=(
                 _performance_hrefs(settings) if measured.get("provider_row") and measured.get("models") else {}
             ),
@@ -5886,7 +5890,7 @@ def public_provider_performance_html(settings: Settings, provider_slug: str) -> 
     provider = PROVIDERS.get(provider_slug)
     if provider is None or provider.internal_only:
         return None
-    measured = measured_for_provider(provider.slug, test_mode=settings.environment == "test")
+    measured = measured_for_provider(provider.slug, test_mode=settings.environment == "test", include_peers=True)
     provider_row = measured.get("provider_row")
     sample_count = int(provider_row.get("sample_count") or 0) if provider_row else 0
     indexable = sample_count >= PROVIDER_PERFORMANCE_INDEX_MIN_SAMPLES
@@ -5915,6 +5919,7 @@ def public_provider_performance_html(settings: Settings, provider_slug: str) -> 
                 ),
             ),
             measured=measured,
+            speed_percentiles=_speed_percentiles(measured.get("peers", []), provider.slug),
             performance_hrefs=_performance_hrefs(settings) if measured.get("models") else {},
             json_ld_blob=_json_ld_graph(
                 settings,
@@ -6268,7 +6273,9 @@ def public_model_compare_index_html(settings: Settings, *, page: int = 1) -> str
     )
 
 
-def _performance_rows(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+def _performance_hosts_by_model(
+    rows: Iterable[dict[str, Any]],
+) -> dict[str, dict[str, dict[str, Any]]]:
     """Keep one intact set of measurements per public host, including past hosts."""
     def priority(row: dict[str, Any]) -> tuple[int, datetime, str]:
         return (
@@ -6277,15 +6284,16 @@ def _performance_rows(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
             row["provider"],  # Stable tie-break between alias and current slug.
         )
 
-    hosts: dict[str, dict[str, Any]] = {}
+    by_model: dict[str, dict[str, dict[str, Any]]] = {}
     for row in rows:
+        hosts = by_model.setdefault(row["model"], {})
         slug = canonical_public_provider_slug(row["provider"].strip(), PROVIDERS)
         provider = PROVIDERS.get(slug)
         if provider and provider.internal_only:
             continue
         if slug not in hosts or priority(row) > priority(hosts[slug]):
             hosts[slug] = row
-    return [dict(row, provider=slug) for slug, row in hosts.items()]
+    return by_model
 
 
 def _public_comparison_model(model_id: str) -> bool:
@@ -6586,10 +6594,10 @@ def _performance_by_model(settings: Settings) -> dict[str, list[dict[str, Any]]]
 
 
 def _group_performance_rows(rows: Iterable[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
-    by_model: dict[str, list[dict[str, Any]]] = {}
-    for row in rows:
-        by_model.setdefault(row["model"], []).append(row)
-    return {model_id: _performance_rows(rows) for model_id, rows in by_model.items()}
+    return {
+        model: [dict(row, provider=slug) for slug, row in hosts.items()]
+        for model, hosts in _performance_hosts_by_model(rows).items()
+    }
 
 
 def _performance_hrefs(settings: Settings) -> dict[str, str]:
@@ -8107,6 +8115,31 @@ def _measured_throughput(row: Mapping[str, Any]) -> float | None:
     if value is None or row.get("p50_completion_ms") is None or not _has_throughput_samples(row):
         return None
     return float(value)
+
+
+def _speed_percentiles(
+    rows: Iterable[dict[str, Any]], provider: str | None = None,
+) -> dict[tuple[str, str], tuple[int, int]]:
+    """Share of other hosts beaten, with half credit for ties. Sort each exact model once."""
+    result = {}
+    for model, hosts in _performance_hosts_by_model(rows).items():
+        # The leaderboard still displays the original slugs. Only the
+        # winning observation for each canonical host should receive a score.
+        speeds = {
+            row["provider"]: speed for row in hosts.values()
+            if (speed := _measured_throughput(row)) is not None and speed > 0 and row["p50_completion_ms"] > 0
+        }
+        if len(speeds) < 2 or (provider is not None and provider not in speeds):
+            continue
+        ordered = sorted(speeds.values())
+        for slug, speed in speeds.items():
+            if provider is not None and slug != provider:
+                continue
+            slower = bisect_left(ordered, speed)
+            tied = bisect_right(ordered, speed) - slower - 1
+            percentile = round(100 * (slower + tied / 2) / (len(ordered) - 1))
+            result[model, slug] = (percentile, len(ordered))
+    return result
 
 
 def _has_measured_completion(row: Mapping[str, Any]) -> bool:
