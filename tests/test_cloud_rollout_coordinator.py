@@ -323,11 +323,19 @@ def test_gcs_write_errors_never_unlock(monkeypatch, error, expected):
     assert "rm" not in calls[0]
 
 
+def read_answer(code, *, stdout="", stderr=""):
+    """A gcloud read that answers at once."""
+    def popen(args, **kwargs):
+        kwargs["stdout"].write(stdout.encode())
+        kwargs["stderr"].write(stderr.encode())
+        return SimpleNamespace(poll=lambda: code)
+    return popen
+
+
 @pytest.mark.parametrize("error,missing", [("404 Not Found", True), ("403 denied", False)])
 def test_gcs_read_distinguishes_absence_from_permission_failure(monkeypatch, error, missing):
     monkeypatch.setattr(rollout.shutil, "which", lambda _: "/bin/gcloud")
-    monkeypatch.setattr(rollout.subprocess, "run", lambda args, **kwargs:
-                        subprocess.CompletedProcess(args, 1, "", error))
+    monkeypatch.setattr(rollout.subprocess, "Popen", read_answer(1, stderr=error))
     if missing:
         assert rollout.GCSStore().read() == (None, 0)
     else:
@@ -345,8 +353,7 @@ def test_gcs_read_distinguishes_absence_from_permission_failure(monkeypatch, err
 ])
 def test_automatic_journal_deletion_is_refused(monkeypatch, payload, allowed):
     monkeypatch.setattr(rollout.shutil, "which", lambda _: "/bin/gcloud")
-    monkeypatch.setattr(rollout.subprocess, "run", lambda args, **kwargs:
-                        subprocess.CompletedProcess(args, 0, json.dumps(payload), ""))
+    monkeypatch.setattr(rollout.subprocess, "Popen", read_answer(0, stdout=json.dumps(payload)))
     if allowed:
         rollout.GCSStore().verify_retention()
     else:
