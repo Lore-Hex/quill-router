@@ -278,7 +278,7 @@
       "routable": true,
       "input_token_price_per_m": 600000,
       "output_token_price_per_m": 3080000,
-      "cached_input_token_price_per_m": 105000
+      "cached_input_token_price_per_m": 110000
     },
     {
       "display_name": "GLM 5.3 Flash",
@@ -419,6 +419,6 @@
       "cached_input_token_price_per_m": 3000
     }
   ],
-  "generated_at": "2026-12-17T19:58:54Z",
+  "generated_at": "2026-12-18T09:46:29Z",
   "model_count": 9
 }

@@ -420,12 +420,13 @@
         "streaming",
         "prompt_caching"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 2500000,
       "output_token_price_per_m": 6000000,
       "cached_input_token_price_per_m": 630000,
       "limits_source": "api",
-      "missing_since": "2026-12-18"
+      "missing_since": "2026-12-18",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Qwen3.8 27B",
@@ -794,12 +795,13 @@
         "streaming",
         "prompt_caching"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 300000,
       "output_token_price_per_m": 1200000,
       "cached_input_token_price_per_m": 75000,
       "limits_source": "api",
-      "missing_since": "2026-12-18"
+      "missing_since": "2026-12-18",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Kimi K3.1 Pro",
@@ -921,7 +923,7 @@
   ],
   "source": "https://api.lyceum.technology/openai/v1/models",
   "pricing_source": "https://api.lyceum.technology/openai/v1/models",
-  "generated_at": "2026-12-18T08:48:11Z",
+  "generated_at": "2026-12-18T09:46:29Z",
   "price_scale": "microdollars_per_million",
   "model_count": 37
 }
