@@ -4,6 +4,7 @@ side does: both languages are held to the same two files in fastpath/testdata.
 
 from __future__ import annotations
 
+import base64
 import dataclasses
 import importlib.util
 import json
@@ -13,6 +14,7 @@ from typing import Any
 import httpx
 import pytest
 
+from tests.terminal_corpus.async_v1_answers import _SyncFrontDoorClient
 from trusted_router.services import fastpath_frontdoor as fd
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,9 +24,12 @@ CASES = json.loads((ROOT / "fastpath" / "testdata" / "heartbeat_fields_answers_v
 @pytest.mark.parametrize("case", CASES, ids=[case["name"] for case in CASES])
 def test_an_answer_is_read_as_go_reads_it(case: dict[str, Any]) -> None:
     raw = case["wire"].encode() if "wire" in case else bytes.fromhex(case["raw_hex"])
-    client = fd.FrontDoorClient(
+    # On this thread and by a still clock: the answer is what is read here, and
+    # a worker's budget is real time.
+    client = _SyncFrontDoorClient(
         lambda _budget: ("10.0.0.1:8080",),
         timeout_seconds=1.5,
+        clock=lambda: 0.0,
         transport=httpx.MockTransport(lambda _request: httpx.Response(200, content=raw)),
     )
     reads: list[Any] = [lambda: client.disposition(envelope="sealed")]
@@ -36,7 +41,10 @@ def test_an_answer_is_read_as_go_reads_it(case: dict[str, Any]) -> None:
     for read in reads:
         if case["accept"]:
             # As JSON text, where true is not 1 and null is not 0.
-            got = json.dumps(dataclasses.asdict(read()), sort_keys=True)
+            data = dataclasses.asdict(read())
+            if data["digest"] is not None:
+                data["digest"] = base64.b64encode(data["digest"]).decode("ascii")
+            got = json.dumps(data, sort_keys=True)
             assert got == json.dumps(case["expected"], sort_keys=True)
         else:
             with pytest.raises(fd.FrontDoorUnavailable):

@@ -1840,8 +1840,10 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
     ("gateway._authorized_endpoint_missing_here", gateway._authorized_endpoint_missing_here, _GW, "_authorized_endpoint_missing_here", "30d8c5376b4ca0ea"),
     ("gateway._authorized_user_model_pair", gateway._authorized_user_model_pair, _GW, "_authorized_user_model_pair", "9f1feb2f6b0c980d"),
     ("user_model_rules.user_model_gateway_pair", user_model_rules.user_model_gateway_pair, "src/trusted_router/user_model_rules.py", "user_model_gateway_pair", "e54d12ee052b3326"),
-    ("gateway._endpoint_for_id_compat", gateway._endpoint_for_id_compat, _GW, "_endpoint_for_id_compat", "4cd6c188ee6d813f"),
-    ("gateway._model_for_authorized_endpoint", gateway._model_for_authorized_endpoint, _GW, "_model_for_authorized_endpoint", "dfc96061bcccbd53"),
+    # Delisted chat routes: authorization still precedes lookup; the archived
+    # model is only used for its own endpoint when no live model remains.
+    ("gateway._endpoint_for_id_compat", gateway._endpoint_for_id_compat, _GW, "_endpoint_for_id_compat", "bfc3d7d004066dd6"),
+    ("gateway._model_for_authorized_endpoint", gateway._model_for_authorized_endpoint, _GW, "_model_for_authorized_endpoint", "908d00223b1e3448"),
     ("gateway._actual_service_tier_or_error", gateway._actual_service_tier_or_error, _GW, "_actual_service_tier_or_error", "d326d4337e31b884"),
     ("gateway._provider_price_tier_input_tokens", gateway._provider_price_tier_input_tokens, _GW, "_provider_price_tier_input_tokens", "168a2e85e8788cbe"),
     ("gateway._partner_billing_mode_or_error", gateway._partner_billing_mode_or_error, _GW, "_partner_billing_mode_or_error", "30b13eb09a0e9484"),
@@ -1878,7 +1880,7 @@ _PINNED_GATEWAY_REGION_FINGERPRINTS: tuple[tuple[str, str, str, str], ...] = (
     ("gateway.selection_polyphemus_and_usage", "user_model_pair = _authorized_user_model_pair(authoriza", "price_tier_input_tokens = _provider_price_tier_input_to", "cb17b5d1b3efec83"),
     ("gateway.video_and_base_pricing", "video_cost = None", "actual_cost = video_cost if video_cost is not None else", "0ffe320d86674aaa"),
     ("gateway.caps_guards_and_surcharges", "app_markup_micro = 0", "if not zero_reap_pending and success and (selected_usage_type == UsageType.CREDITS)", "3db2d3a7a0156fb4"),
-    ("gateway.records_payouts_benchmark_and_leased", "generation_model_id = PARASAIL_LIBERTY_2_0_MODEL_ID if ", "if authorization.fastpath_envelope is not None and _typ", "d5d287835fb70f39"),
+    ("gateway.records_payouts_benchmark_and_leased", "generation_model_id = PARASAIL_LIBERTY_2_0_MODEL_ID if ", "if authorization.fastpath_envelope is not None and _typ", "72c3dd09b16fd7ef"),
     ("gateway.routing_observation", "if success and body.route_type in {'chat.completions', ", "if success and body.route_type in {'chat.completions', ", "b5663bf21858f530"),
 )
 

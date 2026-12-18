@@ -37,13 +37,17 @@ type node struct {
 	store  *fakeStore
 }
 
-func initNode(t *testing.T, addr, url string, withOwner bool, client *http.Client, peers Peers) *node {
+func initNode(t *testing.T, addr, url string, withOwner bool, client *http.Client, peers Peers, answerWait time.Duration) *node {
 	t.Helper()
 	n := &node{addr: addr, url: url}
 	if withOwner {
 		c := &clock{now: start}
 		n.grants = &fakeGrants{expiry: start.Add(time.Minute)}
-		o, err := owner.New(ownerConfig(c, n.grants), &fakeLog{records: map[string][][]byte{}})
+		cfg := ownerConfig(c, n.grants)
+		if answerWait > 0 {
+			cfg.AnswerWait = answerWait
+		}
+		o, err := owner.New(cfg, &fakeLog{records: map[string][][]byte{}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -76,7 +80,9 @@ func newNode(t *testing.T, withOwner bool, client *http.Client, peers Peers) *no
 	t.Helper()
 	srv := httptest.NewUnstartedServer(nil)
 	addr := srv.Listener.Addr().String()
-	n := initNode(t, addr, "http://"+addr, withOwner, client, peers)
+	// Real time passes on a socket: no wait of the node's ends before the test does.
+	n := initNode(t, addr, "http://"+addr, withOwner, client, peers, time.Hour)
+	n.door.cfg.OwnerWait, n.door.cfg.PeerWait, n.door.cfg.PublishWait = time.Hour, time.Hour, time.Hour
 	n.srv = srv
 	srv.Config.Handler = Handler(n.door, n.local)
 	srv.Start()
@@ -91,7 +97,7 @@ func newMeshNode(t *testing.T, mesh *meshTransport, addr string, withOwner bool,
 	if client == nil {
 		client = &http.Client{Transport: mesh}
 	}
-	n := initNode(t, addr, "http://"+addr, withOwner, client, peers)
+	n := initNode(t, addr, "http://"+addr, withOwner, client, peers, 0)
 	mesh.handlers[addr] = Handler(n.door, n.local)
 	return n
 }
@@ -135,12 +141,12 @@ func TestANodeServesItsGatewaysOverTheNetwork(t *testing.T) {
 			t.Fatalf("the heartbeat: %+v %v", hb, err)
 		}
 		won, err := gw.Settle(ctx, settle(got.Envelope))
-		if err != nil || won != (TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
+		if err != nil || !reflect.DeepEqual(won, TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
 			t.Fatalf("the settle: %+v %v", won, err)
 		}
 		other := admit(false)
 		refunded, err := gw.Refund(ctx, RefundOf{Envelope: other.Envelope, Money: []byte("{}")})
-		if err != nil || refunded != (TerminalAnswer{Status: Won, Kind: record.Refund}) {
+		if err != nil || !reflect.DeepEqual(refunded, TerminalAnswer{Status: Won, Kind: record.Refund}) {
 			t.Fatalf("the refund: %+v %v", refunded, err)
 		}
 		if err := (HTTPOwners{Client: client, Scheme: "http"}).Ping(ctx, n.addr); err != nil {
@@ -565,7 +571,7 @@ func TestAPeerRelaysOverTheNetwork(t *testing.T) {
 		cutOff := &http.Client{Transport: &meshTransport{handlers: mesh.handlers, refuse: map[string]bool{b.addr: true}}}
 		x := newMeshNode(t, mesh, "node-x:8080", false, cutOff, HTTPPeers{Client: client, Scheme: "http"})
 		x.door.cfg.Members = fakeMembers{owners(x.addr, b.addr, c.addr)}
-		if won := x.door.Settle(ctx, settle(got.Envelope)); won != (TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
+		if won := x.door.Settle(ctx, settle(got.Envelope)); !reflect.DeepEqual(won, TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
 			t.Fatalf("a settle relayed through c: %+v", won)
 		}
 		if len(x.store.appended) != 0 {
@@ -610,7 +616,7 @@ func TestAPeerRelaysOverTheNetwork(t *testing.T) {
 	x.door.cfg.OwnerWait, x.door.cfg.PeerWait, x.door.cfg.PublishWait = time.Minute, time.Minute, time.Minute
 	x.door.cfg.Members = fakeMembers{owners(x.addr, ownerAddr, peer.addr)}
 	sealed := sealedAt(t, ownerAddr, "lease-1", "gwa-1")
-	if won := x.door.Settle(ctx, settle(sealed)); won != (TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
+	if won := x.door.Settle(ctx, settle(sealed)); !reflect.DeepEqual(won, TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
 		t.Fatalf("a socket-relayed settle: %+v", won)
 	}
 	if hb := x.door.Heartbeat(ctx, HeartbeatOf{Envelope: sealed, GatewaySeq: 1, Hash: hash("h1"),

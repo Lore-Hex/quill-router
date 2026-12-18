@@ -4666,6 +4666,9 @@ def _settle_gateway_authorization(
     settle_body.pop(APP_MARKUP_PAYOUT_SETTLE_FIELD, None)
     settle_body.pop(APP_MARKUP_OWNER_SETTLE_FIELD, None)
     settle_body.pop(APP_MARKUP_APP_ID_SETTLE_FIELD, None)
+    from trusted_router.services.settle_outbox_apply import PROVIDER_NAME_SETTLE_FIELD
+
+    settle_body.pop(PROVIDER_NAME_SETTLE_FIELD, None)
 
     user_model_pair = _authorized_user_model_pair(authorization)
     selected_endpoint = _select_authorized_endpoint(authorization, body)
@@ -5226,6 +5229,15 @@ def _settle_gateway_authorization(
     if settings.settle_outbox_enabled:
         try:
             frozen_settle_body = _settle_repair_metadata(settle_body)
+            if settings.fastpath_full_record and success:
+                from trusted_router.services.settle_outbox_apply import (
+                    PROVIDER_NAME_SETTLE_FIELD,
+                    provider_name_to_freeze,
+                )
+
+                frozen_settle_body[PROVIDER_NAME_SETTLE_FIELD] = provider_name_to_freeze(
+                    generation_model_id, selected_endpoint.id
+                )
             if rampart_byok_reference is not None:
                 frozen_settle_body["rampart_byok_reference_microdollars"] = rampart_byok_reference
             if operator_cost is not None:
@@ -5398,7 +5410,7 @@ def _settle_gateway_authorization(
 
                 # A concurrent async INSERT won. Discard all newly priced inputs.
                 # Frozen apply uses the ordinary finalize and the original amount.
-                finish(durable_intent, settle_outbox, surface=settings.service_surface)
+                finish(durable_intent, settle_outbox, surface=settings.service_surface, origin="older")
                 winner = STORE.get_gateway_authorization(authorization.id)
                 if winner is None or not winner.settled:
                     raise api_error(503, "Settlement is pending", ErrorType.SERVICE_UNAVAILABLE)
@@ -5648,7 +5660,7 @@ def _settle_gateway_authorization(
             for existing_kind in (intent_kind, "refund" if success else "settle"):
                 existing_intent = existing_outbox.get(authorization.id, existing_kind)
                 if existing_intent is not None and existing_intent.async_version == 1:
-                    finish(existing_intent, existing_outbox, surface=settings.service_surface)
+                    finish(existing_intent, existing_outbox, surface=settings.service_surface, origin="older")
                     winner = STORE.get_gateway_authorization(authorization.id)
                     if winner is not None and winner.settled:
                         return {"data": _already_settled_gateway_data(winner)}
@@ -6273,9 +6285,26 @@ def _settle_leased_authorization(
         _release_user_model_slot_safely(refreshed)
         return {"data": _already_settled_gateway_data(refreshed)}
     authorization = current
+    full: bytes | None = None
+    if settings.fastpath_full_record and success:
+        from trusted_router.services.settle_outbox_apply import frozen_generation_for_row
+
+        # From the intent, as the drain builds it, so that both send the same bytes.
+        full = fastpath_settle.full_record_v1(
+            authorization,
+            generation=frozen_generation_for_row(authorization, intent) or generation,
+            charge=charge,
+            usage_type=selected_usage_type,
+        )
     try:
         decision = fastpath_settle.forward_terminal(
-            _fastpath_front_door(settings), authorization, success=success, charge=charge, generation=generation,
+            _fastpath_front_door(settings),
+            authorization,
+            success=success,
+            charge=charge,
+            generation=generation,
+            full=full,
+            origin="older",
         )
     except fastpath_settle.Undecided as undecided:
         logger.warning(
@@ -6425,7 +6454,7 @@ def _record_zero_reap_settle_route(
         from trusted_router.services.async_settle_handler import finish
 
         try:
-            finish(exc.intent, spanner_settle_outbox(), surface=settings.service_surface)
+            finish(exc.intent, spanner_settle_outbox(), surface=settings.service_surface, origin="older")
         except HTTPException as http_exc:
             if http_exc.status_code < 500:
                 raise
@@ -7035,7 +7064,14 @@ def _model_for_authorized_endpoint(endpoint: ModelEndpoint) -> Model | None:
         return replace(model, id=endpoint.model_id)
     if endpoint.model_id.startswith("featherless/"):
         return featherless_on_demand.as_model(endpoint)
-    return MODELS.get(endpoint.model_id)
+    model = MODELS.get(endpoint.model_id)
+    if model is None:
+        from trusted_router.catalog_registry import DELISTED_CHAT_SETTLEMENT_ROUTES
+
+        archived = DELISTED_CHAT_SETTLEMENT_ROUTES.get(endpoint.id)
+        if archived is not None and archived[1] is endpoint:
+            return archived[0]
+    return model
 
 
 def _endpoint_for_id_compat(endpoint_id: str) -> ModelEndpoint | None:
@@ -7047,6 +7083,7 @@ def _endpoint_for_id_compat(endpoint_id: str) -> ModelEndpoint | None:
     # have been checked. A hold must not strand pre-hold charges or refunds.
     from trusted_router.catalog_registry import (
         CLOSED_WEIGHT_SETTLEMENT_ENDPOINTS,
+        DELISTED_CHAT_SETTLEMENT_ROUTES,
         HELD_PREPAID_SETTLEMENT_ENDPOINTS,
         JUICE_ENDPOINT,
     )
@@ -7059,6 +7096,9 @@ def _endpoint_for_id_compat(endpoint_id: str) -> ModelEndpoint | None:
     ) or CLOSED_WEIGHT_SETTLEMENT_ENDPOINTS.get(endpoint_id)
     if held_endpoint is not None:
         return held_endpoint
+
+    if archived := DELISTED_CHAT_SETTLEMENT_ROUTES.get(endpoint_id):
+        return archived[1]
 
     if canonical := _PRE_RENAME_ERGO_ENDPOINTS.get(endpoint_id):
         route = endpoint_for_id(canonical)

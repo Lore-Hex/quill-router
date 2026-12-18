@@ -2,7 +2,7 @@
 {% block body %}
 <article data-substantive-content="contact">
   <section class="public-proof-strip" aria-label="TrustedRouter contact details">
-    <div><strong>Email</strong><span><a href="mailto:{{ support_email }}">{{ support_email }}</a></span></div>
+    <div><strong>Support</strong><span><a href="/support#support-inquiry">Send a request</a></span></div>
     <div><strong>Security</strong><span><a href="mailto:{{ entity.security_contact_email }}">{{ entity.security_contact_email }}</a></span></div>
     <div><strong>Telephone</strong><span><a href="tel:{{ entity.phone }}">{{ entity.phone }}</a></span></div>
     <div><strong>Mail</strong><span>{{ entity.address }}</span></div>
@@ -19,8 +19,8 @@
     <div class="marketing-grid three">
       <div class="marketing-card">
         <span class="card-label">Product and business</span>
-        <h3><a href="mailto:{{ support_email }}">{{ support_email }}</a></h3>
-        <p>Use this address for product questions, sales and enterprise discussions, integrations, model or provider availability, billing, invoices, account access, partnerships, and general company inquiries. Existing customers can also use the structured <a href="/support">support form</a>.</p>
+        <h3><a href="/support#support-inquiry">Contact support</a></h3>
+        <p>Use the support form for product questions, sales and enterprise discussions, integrations, model or provider availability, billing, invoices, account access, partnerships, and general company inquiries.</p>
       </div>
       <div class="marketing-card">
         <span class="card-label">Security and privacy</span>
@@ -30,7 +30,7 @@
       <div class="marketing-card">
         <span class="card-label">Legal and procurement</span>
         <h3>{{ entity.name }}</h3>
-        <p>Contract, DPA, BAA, subprocessor, tax, and vendor-onboarding information is collected in the <a href="/legal">legal and procurement packet</a>. Send follow-up questions to <a href="mailto:{{ support_email }}">{{ support_email }}</a> and identify the customer or organization involved.</p>
+        <p>Contract, DPA, BAA, subprocessor, tax, and vendor-onboarding information is collected in the <a href="/legal">legal and procurement packet</a>. <a href="/support?category=other#support-inquiry">Send a follow-up question</a> and include your organization’s name.</p>
       </div>
     </div>
   </section>
@@ -47,7 +47,7 @@
       <div class="panel-head"><h2>Company contact</h2></div>
       <div class="panel-body">
         <p><strong>{{ entity.name }}</strong><br>{{ entity.address }}</p>
-        <p><a href="tel:{{ entity.phone }}">{{ entity.phone }}</a><br><a href="mailto:{{ support_email }}">{{ support_email }}</a></p>
+        <p><a href="tel:{{ entity.phone }}">{{ entity.phone }}</a><br><a href="/support#support-inquiry">Support form</a></p>
         <p>For information about the company, read <a href="/about">About TrustedRouter</a>. For personal-information practices and rights requests, read the <a href="/privacy">Privacy Policy</a>.</p>
         <p>Source-code issues that contain no customer data or credentials can be reported in the relevant <a href="https://github.com/Lore-Hex">Lore Hex GitHub repository</a>.</p>
       </div>
