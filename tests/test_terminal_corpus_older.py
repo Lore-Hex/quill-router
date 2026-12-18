@@ -1840,8 +1840,10 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
     ("gateway._authorized_endpoint_missing_here", gateway._authorized_endpoint_missing_here, _GW, "_authorized_endpoint_missing_here", "30d8c5376b4ca0ea"),
     ("gateway._authorized_user_model_pair", gateway._authorized_user_model_pair, _GW, "_authorized_user_model_pair", "9f1feb2f6b0c980d"),
     ("user_model_rules.user_model_gateway_pair", user_model_rules.user_model_gateway_pair, "src/trusted_router/user_model_rules.py", "user_model_gateway_pair", "e54d12ee052b3326"),
-    ("gateway._endpoint_for_id_compat", gateway._endpoint_for_id_compat, _GW, "_endpoint_for_id_compat", "4cd6c188ee6d813f"),
-    ("gateway._model_for_authorized_endpoint", gateway._model_for_authorized_endpoint, _GW, "_model_for_authorized_endpoint", "dfc96061bcccbd53"),
+    # Delisted chat routes: authorization still precedes lookup; the archived
+    # model is only used for its own endpoint when no live model remains.
+    ("gateway._endpoint_for_id_compat", gateway._endpoint_for_id_compat, _GW, "_endpoint_for_id_compat", "bfc3d7d004066dd6"),
+    ("gateway._model_for_authorized_endpoint", gateway._model_for_authorized_endpoint, _GW, "_model_for_authorized_endpoint", "908d00223b1e3448"),
     ("gateway._actual_service_tier_or_error", gateway._actual_service_tier_or_error, _GW, "_actual_service_tier_or_error", "d326d4337e31b884"),
     ("gateway._provider_price_tier_input_tokens", gateway._provider_price_tier_input_tokens, _GW, "_provider_price_tier_input_tokens", "168a2e85e8788cbe"),
     ("gateway._partner_billing_mode_or_error", gateway._partner_billing_mode_or_error, _GW, "_partner_billing_mode_or_error", "30b13eb09a0e9484"),

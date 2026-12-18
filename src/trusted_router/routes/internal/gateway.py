@@ -7064,7 +7064,14 @@ def _model_for_authorized_endpoint(endpoint: ModelEndpoint) -> Model | None:
         return replace(model, id=endpoint.model_id)
     if endpoint.model_id.startswith("featherless/"):
         return featherless_on_demand.as_model(endpoint)
-    return MODELS.get(endpoint.model_id)
+    model = MODELS.get(endpoint.model_id)
+    if model is None:
+        from trusted_router.catalog_registry import DELISTED_CHAT_SETTLEMENT_ROUTES
+
+        archived = DELISTED_CHAT_SETTLEMENT_ROUTES.get(endpoint.id)
+        if archived is not None and archived[1] is endpoint:
+            return archived[0]
+    return model
 
 
 def _endpoint_for_id_compat(endpoint_id: str) -> ModelEndpoint | None:
@@ -7076,6 +7083,7 @@ def _endpoint_for_id_compat(endpoint_id: str) -> ModelEndpoint | None:
     # have been checked. A hold must not strand pre-hold charges or refunds.
     from trusted_router.catalog_registry import (
         CLOSED_WEIGHT_SETTLEMENT_ENDPOINTS,
+        DELISTED_CHAT_SETTLEMENT_ROUTES,
         HELD_PREPAID_SETTLEMENT_ENDPOINTS,
         JUICE_ENDPOINT,
     )
@@ -7088,6 +7096,9 @@ def _endpoint_for_id_compat(endpoint_id: str) -> ModelEndpoint | None:
     ) or CLOSED_WEIGHT_SETTLEMENT_ENDPOINTS.get(endpoint_id)
     if held_endpoint is not None:
         return held_endpoint
+
+    if archived := DELISTED_CHAT_SETTLEMENT_ROUTES.get(endpoint_id):
+        return archived[1]
 
     if canonical := _PRE_RENAME_ERGO_ENDPOINTS.get(endpoint_id):
         route = endpoint_for_id(canonical)

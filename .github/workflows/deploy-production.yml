@@ -1377,7 +1377,7 @@ jobs:
           canonical_release = json.loads(Path("/tmp/canonical_trust_release.body").read_text())
           support_page = Path("/tmp/support.body").read_text()
 
-          assert "help@trustedrouter.com" in support_page
+          # The separate public service still serves the previous release here.
           assert 'id="support-inquiry"' in support_page
           assert any(item["id"] == "us-central1" for item in regions), regions
           assert any(item["id"] == "europe-west4" for item in regions), regions
@@ -1584,6 +1584,16 @@ jobs:
           for path in / /health /ready /status.json /v1/models /static/charter.css; do
             curl -fsS --max-time 20 -o /dev/null "${base_url}${path}"
           done
+          curl -fsS --max-time 20 --retry 2 -o /tmp/support.body "${base_url}/support?nocache=${GITHUB_RUN_ID}"
+          python3 - <<'PY'
+          from pathlib import Path
+
+          support_page = Path("/tmp/support.body").read_text()
+          assert 'id="support-inquiry"' in support_page
+          assert "Have GPUs?" in support_page
+          assert 'href="/providers/marketplace"' in support_page
+          assert "help@" not in support_page.lower()
+          PY
 
       - name: Report whether the public deployment changed the fleet
         if: success() && steps.public_stage.outputs.stage == 'routed'

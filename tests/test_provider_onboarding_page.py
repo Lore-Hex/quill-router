@@ -125,7 +125,7 @@ def test_provider_onboarding_page_has_machine_readable_requirements(
     # machine-readable requirements.
     addresses = {a.lower() for a in re.findall(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", response.text)}
     assert addresses
-    allowed = {"help@trustedrouter.com", "security@trustedrouter.com"}
+    allowed = {"security@trustedrouter.com"}
     assert all(a in allowed or a.endswith(".example") for a in addresses), addresses
     assert "atob(" not in response.text
     soup = BeautifulSoup(response.text, "html.parser")
