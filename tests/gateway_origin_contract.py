@@ -8,7 +8,7 @@ own per-workload rules.
 _GCP = frozenset({"us-central1", "us-east4", "us-west1", "europe-west4"})
 PROVIDER_REGIONS = dict.fromkeys(
     ("doubleword", "juice", "lyber", "particle", "primalabs", "liquid", "sail-research",
-     "hetzner", "lithosai", "onton", "stealth"), _GCP,
+     "hetzner", "lithosai", "onton", "stealth", "general-reasoning"), _GCP,
 )
 PROVIDER_REGIONS["confidential-ai"] = frozenset()
 CREDENTIAL_REGIONS = {("friendli", "Credits"): _GCP, ("phala", "Credits"): _GCP}

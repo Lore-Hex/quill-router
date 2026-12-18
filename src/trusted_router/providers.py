@@ -128,6 +128,7 @@ OPENAI_COMPATIBLE_PROVIDERS: dict[str, tuple[tuple[str, ...], str]] = {
     "particle": (("PARTICLE_API_KEY",), "https://api.particle.ai/v1"),
     "primalabs": (("PRIMA_LABS_API_KEY",), "https://api.primalabs.ai/v1"),
     "liquid": (("LIQUID_API_KEY",), "https://api.liquid.ai/openai/v1"),
+    "general-reasoning": (("GENERAL_REASONING_API_KEY",), "https://api.gr.inc/v1"),
     "lyber": (("LYBER_API_KEY",), "https://api.lyber.ai/v1"),
     "doubleword": (("DOUBLEWORD_API_KEY",), "https://api.doubleword.ai/v1"),
     "hetzner": (("HETZNER_API_KEY",), "https://inference.hetzner.com/v1"),
