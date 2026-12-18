@@ -436,7 +436,7 @@ def evaluate_unserved_routes(
     read_counts: dict[tuple[str, str], int] = {}
     successes: dict[str, list[tuple[dt.datetime, str]]] = {}
     sibling_cutoff = now - UNSERVED_SIBLING_SUCCESS_WINDOW
-    for sample in samples:
+    for sample in sorted(samples, key=lambda sample: sample.created_at, reverse=True):
         read_route = (sample.provider, sample.model)
         read_counts[read_route] = read_counts.get(read_route, 0) + 1
         created = _parse_created_at(sample.created_at)
@@ -449,7 +449,11 @@ def evaluate_unserved_routes(
             # a non-probe success, should one ever arrive, is kept as the
             # conservative reading: it breaks this route's streak but is
             # never sibling proof, which only our own probe credential gives.
-            if created >= sibling_cutoff and sample.source == "synthetic":
+            # Only a sibling's newest samples count, as when that was the read.
+            if (
+                created >= sibling_cutoff and sample.source == "synthetic"
+                and read_counts[read_route] <= _SAMPLES_PER_ROUTE_LIMIT
+            ):
                 successes.setdefault(sample.provider, []).append((created, sample.model))
         elif sample.source != "synthetic":
             continue

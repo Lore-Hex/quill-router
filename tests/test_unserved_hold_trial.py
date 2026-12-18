@@ -172,6 +172,16 @@ def test_a_trials_kind_does_not_change_as_its_first_refusal_ages() -> None:
         assert held.kind == "unserved" and held.trial_lifted_at
 
 
+def test_the_longer_read_finds_no_older_sibling_proof_either() -> None:
+    now = LIFTED + dt.timedelta(days=30)
+    failures = [now - dt.timedelta(hours=hours) for hours in (11, 9, 7, 5, 3, 1)]
+    for failed_since, held in ((47, 1), (48, 0)):
+        sibling = [_sample(SIBLING, now - dt.timedelta(hours=5), status="success")]
+        sibling += [_sample(SIBLING, now - dt.timedelta(minutes=5 * i)) for i in range(1, failed_since + 1)]
+        found = _evaluate(failures, now, lifted=False, sibling=False, extra=sibling)
+        assert [(route.provider, route.model) for route in found] == [ROUTE] * held
+
+
 def test_a_trial_is_announced_once_however_long_it_lasts() -> None:
     from trusted_router.synthetic.alerts import alerts_once
 
