@@ -149,6 +149,10 @@ PROVIDER_JURISDICTION_SG = "SG"
 # starts where this one stopped instead of repeating it. Keys must be provider
 # slugs whose provider_headquarters_country is None.
 PROVIDER_JURISDICTION_UNVERIFIED: dict[str, str] = {
+    "general-reasoning": (
+        "Checked platform.gr.inc and www.gr.inc/releases/relic on 2026-12-17. Both name General Reasoning "
+        "but neither identifies the API operator's legal headquarters. Excluded from country filters."
+    ),
     "fish-audio": "Checked fish.audio/terms/ and its registered address for Hanabi AI Inc. in Delaware. Operating headquarters and audio processing residency are not verified.",
     "juice": "Checked the Juice design API documentation at tryjuice.ai/platform/docs/errors-and-limits. We have not verified the provider's legal headquarters.",
     "maple": (
@@ -2213,6 +2217,16 @@ PROVIDERS: dict[str, Provider] = {
         ),
         provider_policy_url="https://doubleword.ai/zdr-dpa/",
     ),
+    "general-reasoning": Provider(
+        slug="general-reasoning", name="General Reasoning", supports_prepaid=True, supports_byok=False,
+        stores_content=True, provider_zero_data_retention=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy=(
+            "General Reasoning says its API does not store prompts or outputs or use them for training. "
+            "TrustedRouter lists this text route as Open, without a verified retention or confidential compute guarantee."
+        ),
+        provider_policy_url="https://platform.gr.inc/",
+    ),
     "lyber": Provider(
         slug="lyber", name="Lyber", supports_prepaid=True, supports_byok=False,
         # Lyber's terms identify Tektonik Labs, LLC as a United States company.
@@ -2681,6 +2695,7 @@ GATEWAY_PREPAID_PROVIDER_SLUGS = frozenset(
         "muna",
         "negbeta",
         "stealth",
+        "general-reasoning",
         "lyber",
         "liquid",
         "particle",
@@ -4920,6 +4935,10 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
     ),
     "sao10k": _MODEL_ORIGIN_INDEPENDENT_SAO10K,
     "Sao10K": _MODEL_ORIGIN_INDEPENDENT_SAO10K,
+    "general-reasoning": ModelOrigin(
+        country=None, lab_name="General Reasoning", source_url="https://www.gr.inc/releases/relic",
+        note="The Relic announcement identifies the lab but does not specify the country of development.",
+    ),
     "lyber": ModelOrigin(
         country=None, lab_name="Lyber (API model namespace)",
         source_url="https://www.lyber.ai/docs/models/",

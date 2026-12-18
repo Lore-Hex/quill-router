@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -389,6 +389,7 @@ _AUTHORITATIVE_PROVIDER_MANIFEST_SLUGS = frozenset(
         "hixtube",
         "muna",
         "negbeta",
+        "general-reasoning",
         "onton",
         "particle",
         "primalabs",
@@ -1171,8 +1172,28 @@ def _ingested_models_and_endpoints(
     return models, endpoints
 
 
+def _retained_chat_tariff(row: dict[str, Any]) -> bool:
+    """Only an upstream delisting with its last complete chat tariff, not a discovery or hold row."""
+    since = row.get("missing_since")
+    if row.get("routable_reason") != "delisted-upstream" or not isinstance(since, str):
+        return False
+    try:
+        if date.fromisoformat(since).isoformat() != since:
+            return False
+    except ValueError:
+        return False
+    return (
+        row.get("model_type") == "chat"
+        and row.get("endpoints") == ["chat/completions"]
+        and isinstance(row.get("upstream_id"), str)
+        and bool(row["upstream_id"].strip())
+        and provider_manifest_price_profile_is_valid(row)
+    )
+
+
 def _supplemental_provider_models_and_endpoints(
     *, at: datetime | None = None, held_decisions_only: bool = False,
+    delisted: dict[str, tuple[Model, ModelEndpoint]] | None = None,
 ) -> tuple[
     dict[str, Model], dict[str, ModelEndpoint]
 ]:
@@ -1277,6 +1298,7 @@ def _supplemental_provider_models_and_endpoints(
         "hixtube",
         "muna",
         "negbeta",
+        "general-reasoning",
         "onton",
         "particle",
         "primalabs",
@@ -1331,8 +1353,13 @@ def _supplemental_provider_models_and_endpoints(
                     **raw_model, **old_prices, "routable": True,
                     "decision_contract_hold": None, "decision_image_input_price_per_m": None,
                 }
-            # Discovery-only metadata rows must never produce catalog routes.
-            if raw_model.get("routable") is False:
+            # Use the same tariff parser on both sides of a rolling delisting.
+            # Archived routes never contribute to the public models or endpoints.
+            archive = raw_model.get("routable") is False
+            if archive and (
+                delisted is None or provider_slug not in GATEWAY_PREPAID_PROVIDER_SLUGS
+                or not _retained_chat_tariff(raw_model)
+            ):
                 continue
             model_id = raw_model.get("id")
             if not isinstance(model_id, str) or not model_id:
@@ -1347,6 +1374,13 @@ def _supplemental_provider_models_and_endpoints(
                 expected = FIREWORKS_NATIVE_PROTOCOLS.get(model_id)
                 if expected is None or expected[0] != upstream_id or raw_model.get("endpoints") != [expected[1]] or raw_model.get("model_type") != {"embeddings": "embedding", "rerank": "rerank", "decide": "decision"}[expected[1]]:
                     continue
+            if feed == "general-reasoning" and (
+                raw_model.get("model_type") != "chat" or raw_model.get("endpoints") != ["chat/completions"]
+                or raw_model.get("input_modalities") != ["text"] or raw_model.get("output_modalities") != ["text"]
+                or raw_model.get("supported_features") != ["chat", "completion"]
+                or raw_model.get("routable") is not True or manifest_supported_parameters(raw_model) != ("max_tokens",)
+            ):
+                continue
             if feed != "onton" and (model_id.startswith("onton/") or model_id == STEALTH_RED_DOLPHIN):
                 continue
             if feed == "onton" and (
@@ -1614,27 +1648,9 @@ def _supplemental_provider_models_and_endpoints(
                 published_price_tiers=tiers,
                 documentation=_model_documentation(raw_model.get("documentation")),
             )
-            existing = models.get(model_id)
-            if existing is None:
-                models[model_id] = model
-            else:
-                models[model_id] = replace(
-                    existing,
-                    # The row that created the model may state no window while
-                    # a later route's does; 0 would publish an unusable window.
-                    context_length=existing.context_length or model.context_length,
-                    input_modalities=tuple(
-                        dict.fromkeys((*existing.input_modalities, *model.input_modalities))
-                    ),
-                    output_modalities=tuple(
-                        dict.fromkeys((*existing.output_modalities, *model.output_modalities))
-                    ),
-                    documentation=existing.documentation or model.documentation,
-                )
-
             if provider_slug in GATEWAY_PREPAID_PROVIDER_SLUGS:
                 credits_id = f"{model_id}@{provider_slug}/prepaid"
-                endpoints[credits_id] = ModelEndpoint(
+                credits = ModelEndpoint(
                     id=credits_id,
                     model_id=model_id,
                     provider=provider_slug,
@@ -1660,8 +1676,31 @@ def _supplemental_provider_models_and_endpoints(
                     stream_idle_timeout_seconds=_positive_float(
                         reliability.get("stream_idle_timeout_seconds")
                     ),
-                    catalog_valid_until=catalog_valid_until,
+                    catalog_valid_until=_EXPIRED_PROVIDER_MANIFEST if archive else catalog_valid_until,
                     output_token_price_per_m_by_resolution=resolution_prices,
+                )
+                if archive:
+                    assert delisted is not None
+                    delisted[credits_id] = (model, credits)
+                    continue
+                endpoints[credits_id] = credits
+
+            existing = models.get(model_id)
+            if existing is None:
+                models[model_id] = model
+            else:
+                models[model_id] = replace(
+                    existing,
+                    # The row that created the model may state no window while
+                    # a later route's does; 0 would publish an unusable window.
+                    context_length=existing.context_length or model.context_length,
+                    input_modalities=tuple(
+                        dict.fromkeys((*existing.input_modalities, *model.input_modalities))
+                    ),
+                    output_modalities=tuple(
+                        dict.fromkeys((*existing.output_modalities, *model.output_modalities))
+                    ),
+                    documentation=existing.documentation or model.documentation,
                 )
             if (provider.supports_byok and model_id not in {"google/gemini-decision-1", *GOOGLE_SQUARE_IMAGES}
                     and model_id != PHALA_QWEN_EMBED
