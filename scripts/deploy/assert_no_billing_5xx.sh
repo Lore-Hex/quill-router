@@ -218,7 +218,7 @@ ${line_filter}"
     --project="${PROJECT_ID}" \
     --limit="${LINE_LIMIT}" \
     --order=desc \
-    --format='json(timestamp,textPayload)' >"${work}/lines.json"
+    --format='json(insertId,timestamp,textPayload)' >"${work}/lines.json"
   if ! line_count="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --count "${work}/lines.json")"; then
     echo "billing-path 5xx gate could not read mark lines in ${REGION} revision ${REVISION} after ${SINCE}; failing closed"
     exit 1
@@ -256,12 +256,14 @@ ${lease_503_shape}" \
   report="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" "${work}/requests.json" "${work}/lines.json" "${work}/overlap.json")"
   status=$?
   set -e
-  if [ "${status}" -eq 0 ]; then
+  # On every evaluated read, so that a mark an unpaired read returned counts as
+  # seen by the next.
+  if [ "${status}" -le 1 ]; then
     if ! waiting="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --unconfirmed "${work}/requests.json" "${work}/lines.json" "${work}/overlap.json" "${CUTOFF}" "${work}/marks.json")"; then
       echo "billing-path 5xx gate could not check the marks written after the cutoff in ${REGION} revision ${REVISION} after ${SINCE}; failing closed"
       exit 1
     fi
-    if [ "${waiting}" != "0" ]; then
+    if [ "${status}" -eq 0 ] && [ "${waiting}" != "0" ]; then
       # A mark written after the cutoff may be a later request's whose own log
       # has not arrived yet. Pass only once each excused request has a mark that
       # an earlier read returned too.

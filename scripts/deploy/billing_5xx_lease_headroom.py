@@ -309,9 +309,10 @@ def merge(seen: list[dict[str, Any]], new: list[dict[str, Any]]) -> list[dict[st
 
 def _sole_marks(
     requests: list[dict[str, Any]], lines: list[dict[str, Any]], overlapping: Sequence[dict[str, Any]],
-) -> list[tuple[int, str, int]]:
+) -> list[tuple[int, str, int, dict[str, Any]]]:
     """Each mark that can be only one visible request's: the request's index,
-    the mark's kind and its timestamp, in the order the lines were read."""
+    the mark's kind, its timestamp and its log entry, in the order the lines
+    were read."""
     by_trace_route: dict[tuple[str, str], list[tuple[int, int, int]]] = {}
     for index, entry in enumerate(requests):
         eligible = _eligible_request(entry)
@@ -325,7 +326,7 @@ def _sole_marks(
         ended = None if started is None or latency is None else started + latency
         overlaps.append((request_trace(entry), request_route(entry), started, ended))
 
-    marks: list[tuple[int, str, int]] = []
+    marks: list[tuple[int, str, int, dict[str, Any]]] = []
     for entry in lines:
         kind = line_kind(entry)
         trace = line_trace(entry)
@@ -346,7 +347,7 @@ def _sole_marks(
             for other_trace, other_route, started, ended in overlaps
         ):
             continue
-        marks.append((candidates[0], kind, ts))
+        marks.append((candidates[0], kind, ts, entry))
     return marks
 
 
@@ -366,7 +367,7 @@ def pair(
     mark ambiguous."""
     matched: set[int] = set()
     excused: Counter[str] = Counter()
-    for index, kind, _ts in _sole_marks(requests, lines, overlapping):
+    for index, kind, _ts, _entry in _sole_marks(requests, lines, overlapping):
         if index not in matched:
             matched.add(index)
             excused[kind] += 1
@@ -391,10 +392,11 @@ def unconfirmed(
         raise ValueError(f"invalid cutoff: {cutoff!r}")
     confirmed: dict[int, bool] = {}
     marks = list(seen)
-    for index, kind, ts in _sole_marks(requests, lines, overlapping):
+    for index, _kind, ts, entry in _sole_marks(requests, lines, overlapping):
         eligible = _eligible_request(requests[index])
         assert eligible is not None  # only such a request has a mark
-        mark = [*eligible, kind, ts]
+        # The whole entry: two lines may differ only in what they say.
+        mark = [*eligible, entry]
         confirmed[index] = confirmed.get(index, False) or ts <= cutoff_ns or mark in seen
         if mark not in marks:
             marks.append(mark)

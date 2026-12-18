@@ -3082,12 +3082,16 @@ def test_each_new_mark_after_the_cutoff_needs_a_confirming_read_of_its_own(tmp_p
     both = [*first, (-50_000_000, unmarked)]
     own_mark = (40_000_000, _settle_frontdoor_failed_line_entry(OTHER_TRACE))
     retry_mark = (150_000_000, _settle_frontdoor_failed_line_entry(TRACE))
+    early_mark = (-10_000_000, own_mark[1])
     retry = (100_000_000, _settle_503(TRACE, latency="0.080s"))
     for name, requests, lines, overlaps, expected, reads in (
         ("late_retry_log", [first, both], [[own_mark], [own_mark, retry_mark]], [[], [], [retry]], 1, 4),
         ("no_retry", [first, both], [[own_mark], [own_mark, retry_mark]], [[]], 0, 3),
         # A new mark at every read is never confirmed: the gate stops, and fails.
         ("always_new", [both], [[own_mark, (150_000_000 + n, retry_mark[1])] for n in range(4)], [[]], 1, 3),
+        # A mark an unpaired read returned is confirmed by the next read of it.
+        ("mark_seen_on_an_unpaired_read", [both], [[own_mark], [own_mark, retry_mark], [own_mark, retry_mark]], [[]], 0, 3),
+        ("other_request_unpaired_first", [both], [[retry_mark], [own_mark, retry_mark, early_mark]], [[]], 0, 2),
         ("retry_log_with_its_mark", [first, both], [[own_mark], [own_mark, retry_mark]], [[], [retry]], 1, 3),
         # A mark written before the cutoff cannot be a later request's.
         ("mark_before_cutoff", [first], [[(-10_000_000, own_mark[1])]], [[]], 0, 1),
@@ -3116,6 +3120,11 @@ def test_a_mark_is_confirmed_by_its_kind_and_only_where_the_pass_rests_on_it() -
     count, seen = pairing.unconfirmed([request], [strict], [], cutoff, seen)
     assert count == 1
     assert pairing.unconfirmed([request], [busy], [], cutoff, seen)[0] == 0
+    # Nor is a line that differs only in what it says, or in its log id.
+    other_text = {**strict, "textPayload": strict["textPayload"].replace("trace=", "attempt=2 trace=")}
+    assert other_text != strict
+    for other in (other_text, {**strict, "insertId": "2"}):
+        assert pairing.unconfirmed([request], [other], [], cutoff, seen)[0] == 1
     # A later request's ambiguous mark beside a confirmed one changes nothing.
     later = _authorize_503(TRACE, timestamp="2026-11-13T13:04:15.300000Z", latency="0.080s")
     extra = _busy_line_entry(TRACE, timestamp="2026-11-13T13:04:15.350000Z")
@@ -3237,7 +3246,7 @@ def test_pairing_matches_by_request_lifetime_and_rejects_out_of_window_or_ambigu
     req_call = next(c for c in calls if "httpRequest.status=503" in c and "NOT (httpRequest.status=503" not in c)
     line_call = next(c for c in calls if "billing.settle_frontdoor_failed" in c)
     assert "--format=json(insertId,timestamp,trace,httpRequest.requestUrl,httpRequest.status,httpRequest.latency)" in req_call
-    assert "--format=json(timestamp,textPayload)" in line_call
+    assert "--format=json(insertId,timestamp,textPayload)" in line_call
 
 
 def test_gate_fixes_observation_cutoff_before_grace_and_reuses_it_on_retries(tmp_path: Path) -> None:
