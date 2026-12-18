@@ -1965,11 +1965,11 @@ _PINNED_DEFERRED_STORAGE_FAULTS: dict[str, tuple[str, tuple[str, ...]]] = {
     ),
     "finish_ordinary_reaper_unheartbeated_leased_during_lookup": (
         "settle_outbox_drain.drain_settle_outbox",
-        ("leased streamed", "no heartbeat", "key shard 0", "October 6/5/1"),
+        ("leased streamed", "no heartbeat", "no front door", "leaves it to its lease", "answers 503", "nothing charged"),
     ),
     "finish_ordinary_reaper_unheartbeated_leased_credit_release_unavailable": (
         "settle_outbox_drain.drain_settle_outbox",
-        ("release_credit RETURNING", "credit_reserved_micro is 0", "skips the credit update", "answers 200"),
+        ("release_credit RETURNING", "releases nothing for a leased row", "never tried", "answers 503", "nothing charged"),
     ),
     "finish_ordinary_reaper_started_before_request": (
         "settle_outbox_drain.drain_settle_outbox",
@@ -1989,7 +1989,7 @@ _PINNED_DEFERRED_STORAGE_FAULTS: dict[str, tuple[str, tuple[str, ...]]] = {
     ),
     "finish_ordinary_reaper_heartbeated_leased_skips_reap": (
         "settle_outbox_drain.drain_settle_outbox",
-        ("LEASED_STREAM", "without refunding", "charge 75"),
+        ("LEASED", "without refunding", "charge 75"),
     ),
     "finish_ordinary_reaper_outbox_guarded_after_stale_scan": (
         "settle_outbox_drain.drain_settle_outbox",
@@ -2205,7 +2205,7 @@ _PINNED_DEFERRED_STORAGE_FAULTS: dict[str, tuple[str, tuple[str, ...]]] = {
     ),
     "finish_leased_settle_won_refund_parks": (
         "fastpath_settle.forward_terminal",
-        ("won/refund/0", "Undecided", "parked pending", "503 finish_unconfirmed"),
+        ("won/refund/0", "no zero-reap mark", "outbox row done", "200 refunded"),
     ),
     "finish_leased_refund_closed_settled_parks": (
         "fastpath_settle.forward_terminal",
@@ -2273,11 +2273,11 @@ _PINNED_DEFERRED_STORAGE_FAULTS: dict[str, tuple[str, tuple[str, ...]]] = {
     ),
     "finish_leased_settle_closed_reaped_snapshot_no_snapshot_finalizes": (
         "fastpath_settle.forward_terminal",
-        ("no snapshot", "reaped_snapshot", "100/50 generation", "200 settled"),
+        ("no snapshot", "reaped_snapshot", "marked refund", "100/50 generation", "200 refunded"),
     ),
     "finish_leased_reaped_snapshot_retry": (
         "settle_outbox_apply.apply_frozen_settle",
-        ("heartbeat (70)", "REAPED_SNAPSHOT", "leased_charge=70", "one refill note"),
+        ("heartbeat (70)", "REAPED_SNAPSHOT", "leased_charge=70", "noted for refill"),
     ),
     "finish_leased_reaped_snapshot_retry_sibling_lookup_unavailable": (
         "settle_outbox_apply.apply_frozen_settle",

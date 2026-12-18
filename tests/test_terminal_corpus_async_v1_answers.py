@@ -478,8 +478,8 @@ def test_deferred_storage_faults_hit_intended_reasons(
         "finish_ordinary_reaper_snapshot_cache_and_reasoning": None,
         "finish_ordinary_reaper_snapshot_fallback_model_cache_convention": None,
         "finish_ordinary_reaper_unheartbeated_during_lookup": None,
-        "finish_ordinary_reaper_unheartbeated_leased_during_lookup": None,
-        "finish_ordinary_reaper_unheartbeated_leased_credit_release_unavailable": None,
+        "finish_ordinary_reaper_unheartbeated_leased_during_lookup": "finish_unconfirmed",
+        "finish_ordinary_reaper_unheartbeated_leased_credit_release_unavailable": "finish_unconfirmed",
         "finish_ordinary_reaper_started_before_request": None,
         "finish_ordinary_reaper_retry_reuses_generation": None,
         "finish_ordinary_reaper_heartbeated_leased_skips_reap": None,
@@ -536,7 +536,7 @@ def test_deferred_storage_faults_hit_intended_reasons(
         "finish_leased_refund_after_zero_settled_marks_done": None,
         "finish_leased_refund_won_finalizes": None,
         "finish_leased_refund_won_preserves_prior_day_windows": None,
-        "finish_leased_settle_won_refund_parks": "finish_unconfirmed",
+        "finish_leased_settle_won_refund_parks": None,
         "finish_leased_refund_closed_settled_parks": "finish_unconfirmed",
         "finish_leased_settle_closed_refund_finalizes": None,
         "finish_leased_frontdoor_failed_parks_pending_row": "finish_unconfirmed",
@@ -914,11 +914,7 @@ def test_deferred_storage_faults_hit_intended_reasons(
             assert rec["generation"]["tokens_prompt"] == 100 and rec["generation"]["tokens_completion"] == 40
             assert rec["generation"]["total_cost_microdollars"] == 70
             assert "outbox_row" not in rec
-        if fault.fault_id in (
-            "finish_ordinary_reaper_unheartbeated_during_lookup",
-            "finish_ordinary_reaper_unheartbeated_leased_during_lookup",
-            "finish_ordinary_reaper_unheartbeated_leased_credit_release_unavailable",
-        ):
+        if fault.fault_id == "finish_ordinary_reaper_unheartbeated_during_lookup":
             assert rec["status"] == 200 and rec["booked_by"] == "worker" and rec["charge"] == 0
             assert rec["authorization"]["finalization_outcome"] == "refunded"
             assert rec["authorization"]["finalized_cost_microdollars"] == 0
@@ -926,6 +922,14 @@ def test_deferred_storage_faults_hit_intended_reasons(
             assert rec["reservation"]["key_day_start"] == "2026-10-06T00:00:00Z"
             assert rec["reservation"]["key_week_start"] == "2026-10-05T00:00:00Z"
             assert rec["reservation"]["key_month_start"] == "2026-10-01T00:00:00Z"
+            assert "generation" not in rec and "outbox_row" not in rec
+        if fault.fault_id in (
+            "finish_ordinary_reaper_unheartbeated_leased_during_lookup",
+            "finish_ordinary_reaper_unheartbeated_leased_credit_release_unavailable",
+        ):
+            assert rec["status"] == 503 and rec["booked_by"] == "none"
+            assert rec["authorization"]["settled"] is False and rec["reservation"]["settled"] is False
+            assert rec["reservation"]["credit_total_usage"] == 0
             assert "generation" not in rec and "outbox_row" not in rec
         if fault.fault_id == "finish_ordinary_reaper_retry_reuses_generation":
             assert rec["status"] == 200 and rec["booked_by"] == "preexisting" and rec["charge"] == 70
@@ -1217,13 +1221,21 @@ def test_deferred_storage_faults_hit_intended_reasons(
             assert rec["outbox_row"]["status"] == "done" and rec["outbox_row"]["settle_body"] is None
         if fault.fault_id == "finish_leased_settle_closed_reaped_snapshot_no_snapshot_finalizes":
             assert rec["status"] == 200 and rec["handoff"] == "outbox" and rec["booked_by"] == "request"
-            assert rec["settlement_status"] == "settled" and rec["charge"] == 0
-            assert rec["authorization"]["settled"] is True and rec["authorization"]["finalization_outcome"] == "settled"
+            assert rec["settlement_status"] == "refunded" and rec["charge"] == 0
+            assert rec["authorization"]["settled"] is True and rec["authorization"]["finalization_outcome"] == "refunded"
+            assert "zero_reap_at" in rec["authorization"]
+            assert rec["authorization"]["finalized_generation_id"] == rec["generation"]["id"]
             assert rec["generation"]["tokens_prompt"] == 100 and rec["generation"]["tokens_completion"] == 50
             assert rec["generation"]["total_cost_microdollars"] == 0
             assert rec["outbox_row"]["status"] == "done" and rec["outbox_row"]["settle_body"] is None
+        if fault.fault_id == "finish_leased_settle_won_refund_parks":
+            assert rec["status"] == 200 and rec["handoff"] == "outbox" and rec["booked_by"] == "request"
+            assert rec["settlement_status"] == "refunded" and rec["charge"] == 0
+            assert rec["authorization"]["settled"] is True and rec["authorization"]["finalization_outcome"] == "refunded"
+            assert "zero_reap_at" not in rec["authorization"]
+            assert rec["reservation"]["key_usage"] == 0 and "generation" not in rec
+            assert rec["outbox_row"]["status"] == "done" and rec["outbox_row"]["settle_body"] is None
         if fault.fault_id in (
-            "finish_leased_settle_won_refund_parks",
             "finish_leased_refund_closed_settled_parks",
             "finish_leased_settle_closed_pending_unknown_cost_parks",
         ):
@@ -1255,7 +1267,7 @@ def test_deferred_storage_faults_hit_intended_reasons(
             assert rec["generation"]["tokens_completion"] == 40
             assert rec["reservation"]["key_usage"] == 70 and rec["reservation"]["actual_micro"] == 0
             assert rec["outbox_row"]["status"] == "done" and rec["outbox_row"]["settle_body"] is None
-            assert len(rec["followups"]["refill"]) == 1
+            assert len(rec["followups"]["refill"]) == 2
             assert "front_door_requests" not in rec and "front_door_decisions" not in rec
         if fault.fault_id in (
             "finish_leased_refund_won_finalizes",
@@ -2720,6 +2732,7 @@ def test_captured_drain_leased_reconciliation_booking_attribution(monkeypatch: p
     from trusted_router.types import UsageType
 
     bound_drain = settle_outbox_drain.drain_settle_outbox
+    bound_leased_pass = settle_outbox_drain.reconcile_expired_leases
     bound_reconcile = fastpath_settle.reconcile_reaped
 
     def _prepare_streamed_leased() -> tuple[Any, Any, Any, Any, bytes, Any]:
@@ -2777,6 +2790,7 @@ def test_captured_drain_leased_reconciliation_booking_attribution(monkeypatch: p
         assert hb.accepted is True and hb.running_micro == 70, hb
         db.reservations[async_v1.RESERVATION_ID]["expires_at"] = now_dt + dt.timedelta(seconds=60)
         db.gateway_authorizations[async_v1.AUTH_ID]["expires_at"] = now_dt + dt.timedelta(seconds=60)
+        db.gateway_authorizations[async_v1.AUTH_ID]["lease_id"] = "AbCdEfGhIjKlMnOpQrSt0_"
         refreshed = store.get_gateway_authorization(async_v1.AUTH_ID)
         assert refreshed is not None
         assert db.settle_outbox == {}
@@ -2788,9 +2802,15 @@ def test_captured_drain_leased_reconciliation_booking_attribution(monkeypatch: p
         strip_reconcile_wrappers: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         store, db, rt, stg, leased_raw, auth = _prepare_streamed_leased()
-        fd_client = async_v1_answers._make_front_door_client(
-            {"Status": "settled", "Outcome": "reaped_snapshot", "CostKnown": True, "Cost": 70},
-        )
+        stream_counts = {
+            "input_tokens": 100, "output_tokens": 40, "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0, "price_tier_input_tokens": 0, "reasoning_tokens": 0,
+        }
+        stream_snap = {"counts": stream_counts, "endpoint": auth.endpoint_id, "charge": 70}
+        fd_client = async_v1_answers._make_front_door_client({
+            "Status": "settled", "Outcome": "reaped_snapshot", "CostKnown": True, "Cost": 70,
+            "SnapshotSeq": 1, "Snapshot": stream_snap,
+        })
         orig_get = SpannerSettleOutbox.get
         orig_claim = SpannerSettleOutbox.claim
         misses, busy = [0], [False]
@@ -2811,6 +2831,7 @@ def test_captured_drain_leased_reconciliation_booking_attribution(monkeypatch: p
                         info["ran"] = True
                         if mode == "bound_drain":
                             bound_drain(10, settings=stg)
+                            bound_leased_pass(stg)
                         elif mode == "bound_reconcile":
                             bound_reconcile(
                                 fd_client, store, auth.id,
@@ -2818,10 +2839,13 @@ def test_captured_drain_leased_reconciliation_booking_attribution(monkeypatch: p
                                 grace_seconds=stg.heartbeat_grace_seconds,
                             )
                         elif mode == "raw_finalize":
+                            from trusted_router.services.fastpath_frontdoor import ReapSnapshot
+
                             store.typed_finalize_leased_result(
                                 auth.id, success=True, actual_microdollars=70,
                                 selected_usage_type=UsageType.CREDITS, generation=None,
                                 authorization_snapshot=auth, outcome="reaped_snapshot",
+                                reap_snapshot=ReapSnapshot(counts=stream_counts, endpoint=auth.endpoint_id, charge=70),
                             )
                         elif mode == "raw_apply_unclaimed":
                             parsed_req = handler.parse(leased_raw)
@@ -2839,8 +2863,9 @@ def test_captured_drain_leased_reconciliation_booking_attribution(monkeypatch: p
         with monkeypatch.context() as mp:
             if strip_reconcile_wrappers:
                 reconcile_eps = {
-                    (settle_outbox_drain, "_reconcile_leased"),
-                    (fastpath_settle, "reconcile_reaped_leases"),
+                    (settle_outbox_drain, "reconcile_expired_leases"),
+                    (internal_gateway, "reconcile_expired_leases"),
+                    (fastpath_settle, "reconcile_each"),
                     (fastpath_settle, "reconcile_reaped"),
                 }
                 mp.setattr(
@@ -2885,9 +2910,17 @@ def test_captured_drain_leased_reconciliation_booking_attribution(monkeypatch: p
 
     # A hook invoked inside forward_terminal (while handler.finish is on the stack) cannot inherit request.
     store, db, rt, stg, leased_raw, auth = _prepare_streamed_leased()
-    fd_client = async_v1_answers._make_front_door_client(
-        {"Status": "settled", "Outcome": "reaped_snapshot", "CostKnown": True, "Cost": 70},
-    )
+    fd_client = async_v1_answers._make_front_door_client({
+        "Status": "settled", "Outcome": "reaped_snapshot", "CostKnown": True, "Cost": 70, "SnapshotSeq": 1,
+        "Snapshot": {
+            "counts": {
+                "input_tokens": 100, "output_tokens": 40, "cache_read_input_tokens": 0,
+                "cache_creation_input_tokens": 0, "price_tier_input_tokens": 0, "reasoning_tokens": 0,
+            },
+            "endpoint": auth.endpoint_id,
+            "charge": 70,
+        },
+    })
     orig_forward = fastpath_settle.forward_terminal
 
     def _forward_with_raw_finalize(*args: Any, **kwargs: Any) -> Any:
