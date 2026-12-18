@@ -35,7 +35,7 @@ from tests.test_settle_one_commit import INTERNAL, _money, _settle_body
 from tests.test_settle_one_commit import fixed_catalog as fixed_catalog
 from tests.test_settle_one_commit import prod_store as prod_store
 from tests.test_snapshot_billing import authorize as authorize_stream
-from trusted_router import catalog, catalog_ingest, catalog_registry
+from trusted_router import catalog, catalog_ingest, catalog_registry, provider_contracts
 from trusted_router.catalog_registry import PROVIDERS
 from trusted_router.errors import ExpectedHTTPException
 from trusted_router.pricing import _flat_tier
@@ -227,7 +227,7 @@ def test_a_terminal_naming_only_the_model_takes_a_held_route_last(
     {**CANARY, "input_token_price_per_m": None}, {**CANARY, "output_token_price_per_m": 0},
     {**CANARY, "cached_input_token_price_per_m": -1}, {**CANARY, "price_tiers": []},
     {**CANARY, "endpoints": ["images"]}, {**CANARY, "endpoints": "chat/completions"},
-    {**CANARY, "endpoints": ["chat/completions", {}]},
+    {**CANARY, "endpoints": ["chat/completions", {}]}, {**CANARY, "endpoints": ["chat/completions", " "]},
     {**CANARY, "model_type": None}, {**CANARY, "upstream_id": " "},
     {**CANARY, "missing_since": "not-a-date"}, {**MULTI, "missing_since": None},
     {"routable_reason": "awaiting-price"}, {"routable_reason": "operator-hold"}, {},
@@ -277,6 +277,14 @@ def test_a_stream_authorized_before_the_hold_settles_at_its_stored_price(
     assert refused.value.status_code == 503
     assert db.reservations[authorized["credit_reservation_id"]]["settled"] is False
     named = body.model_copy(update={"selected_endpoint": endpoint_id})
+    # A heartbeat recorded that another authorized route served.
+    stored = STORE.get_gateway_authorization(aid)
+    assert stored is not None
+    for recorded, settles in (("another@route/prepaid", False), (endpoint_id, True), (None, True)):
+        held = gateway._held_settlement_endpoint(
+            replace(stored, selected_endpoint_id=recorded), named, endpoint_id, success=True,
+        )
+        assert (held is not None) is settles
     data = gateway._settle_gateway_authorization(named, success=True, settings=INTERNAL)["data"]
     assert data["cost_microdollars"] == 49  # the price at authorize, as test_snapshot_billing has it
     assert _money(db, "ws-one-commit", key.hash) == (49, 0, 49, 0)
@@ -305,6 +313,17 @@ def test_an_openai_priority_settle_on_a_held_route_is_retried(
     assert _unsettled(prior) is (status == 503)
 
 
+@pytest.mark.parametrize("field", ["context_length", "max_output_tokens", "reliability"])
+def test_an_unreadable_number_on_a_held_row_does_not_stop_the_catalog(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, field: str,
+) -> None:
+    """JSON 1e309 reads as infinity, and no float holds a 400-digit integer."""
+    serve_manifest_rows(monkeypatch, tmp_path, "lyceum", [LYCEUM_ROW])
+    value: Any = {"completion_timeout_seconds": 10**400} if field == "reliability" else float("inf")
+    _, held = _parse(monkeypatch, tmp_path, **CANARY, **{field: value})
+    assert set(held) == {LYCEUM_ENDPOINT}
+
+
 @pytest.mark.parametrize("held", [False, True])
 def test_a_refund_on_a_held_route_leaves_provider_funding_alone(
     client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, held: bool,
@@ -328,3 +347,71 @@ def test_a_held_route_of_a_provider_with_byok_offers_no_byok(
     assert set(live) == {f"{LYCEUM_MODEL}@deepinfra/{usage}" for usage in ("prepaid", "byok")}
     _, held = _parse(monkeypatch, tmp_path, provider="deepinfra", **CANARY)  # asserts no live endpoint
     assert set(held) == {f"{LYCEUM_MODEL}@deepinfra/prepaid"}
+
+
+def _list_operator_hold(monkeypatch: pytest.MonkeyPatch, provider: str) -> None:
+    monkeypatch.setattr(
+        provider_contracts, "OPERATOR_HELD_PROVIDER_MODELS",
+        provider_contracts.OPERATOR_HELD_PROVIDER_MODELS | {(provider, LYCEUM_MODEL)},
+    )
+
+
+@pytest.mark.parametrize("path", ["refund", "settle", "settle-unfrozen", "settle-unnamed"])
+def test_an_operator_hold_on_a_live_row_lets_prior_requests_finish(
+    client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, path: str,
+) -> None:
+    """The hold ships in a deploy while the provider's row is still routable,
+    and takes the model's only host."""
+    serve_manifest_rows(monkeypatch, tmp_path, "lyceum", [LYCEUM_ROW])
+    key = STORE.get_key_by_raw(inference_key)
+    assert key is not None
+    money = STORE.credit_money.get(key.workspace_id)
+    reserved = money.reserved_microdollars if money else 0
+    prior = _authorize(client, inference_key, "prior", model=LYCEUM_MODEL, provider="lyceum")
+    if path != "settle-unfrozen":
+        _freeze_prices(prior)
+    _list_operator_hold(monkeypatch, "lyceum")
+    _hold(monkeypatch, tmp_path, routable=True)  # asserts the parser serves nothing
+    monkeypatch.delitem(catalog.MODELS, LYCEUM_MODEL)
+    assert not catalog_registry.DELISTED_CHAT_SETTLEMENT_ROUTES
+    assert set(catalog_registry.HELD_CHAT_SETTLEMENT_ROUTES) == {LYCEUM_ENDPOINT}
+    refused = client.post("/internal/gateway/authorize", json={
+        "api_key_lookup_hash": key.lookup_hash, "idempotency_key": "new", "model": LYCEUM_MODEL,
+        "estimated_input_tokens": 1000, "max_output_tokens": 200,
+    })
+    assert refused.status_code in {400, 404, 503}, refused.text
+    named = {"endpoint_id": None, "model_id": None} if path == "settle-unnamed" else ARGS
+    result = _terminal(client, prior, **named, path=path.split("-")[0])
+    if "-" in path:
+        assert result.status_code == 503, result.text
+        assert _unsettled(prior)
+        return
+    assert result.status_code == 200, result.text
+    assert (result.json()["data"]["cost_microdollars"] > 0) is (path == "settle")
+    assert STORE.credit_money[key.workspace_id].reserved_microdollars == reserved
+
+
+@pytest.mark.parametrize(("row", "kept"), [
+    ({"routable": True}, True),
+    (CANARY, True),
+    # Listed, so never the delisted table, which an authorize replay reads.
+    ({"routable_reason": "delisted-upstream", "missing_since": "2026-12-18"}, True),
+    ({"routable_reason": "awaiting-price"}, False),
+    ({"routable": True, "input_token_price_per_m": None}, False),
+    ({"routable": True, "endpoints": ["images"]}, False),
+])
+def test_a_listed_operator_hold_keeps_only_complete_chat_tariffs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, row: dict[str, Any], kept: bool,
+) -> None:
+    build_manifest_rows(monkeypatch, tmp_path, "deepinfra", [LYCEUM_ROW])
+    _list_operator_hold(monkeypatch, "deepinfra")
+    delisted, held = _parse(monkeypatch, tmp_path, provider="deepinfra", **row)
+    assert not delisted and set(held) == ({f"{LYCEUM_MODEL}@deepinfra/prepaid"} if kept else set())
+
+
+def test_a_hold_the_listing_does_not_name_archives_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    serve_manifest_rows(monkeypatch, tmp_path, "lyceum", [LYCEUM_ROW])
+    monkeypatch.setattr(catalog_ingest, "provider_model_operator_held", lambda *_a, **_kw: True)
+    assert _parse(monkeypatch, tmp_path, routable=True) == ({}, {})

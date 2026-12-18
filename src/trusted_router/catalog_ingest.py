@@ -16,6 +16,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
+from trusted_router import provider_contracts
 from trusted_router.catalog_capabilities import (
     manifest_supported_parameters,
     union_supported_parameters,
@@ -100,7 +101,10 @@ from trusted_router.provider_manifest_policy import (
 def _positive_float(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    parsed = float(value)
+    try:
+        parsed = float(value)
+    except OverflowError:
+        return None
     return parsed if parsed > 0 else None
 
 
@@ -1199,8 +1203,11 @@ _HELD_CHAT_REASONS = frozenset({
 })
 
 
-def _held_chat_tariff(row: dict[str, Any]) -> bool:
+def _held_chat_tariff(row: dict[str, Any], *, operator_listed: bool = False) -> bool:
     """A held chat row that can finish requests authorized before the hold.
+
+    operator_listed is a row OPERATOR_HELD_PROVIDER_MODELS names. That hold is
+    ours and starts with a deploy, so the provider's row may still be routable.
 
     The refresh can reprice a held row, and most carry no missing_since, so
     nothing here says which price an earlier request was authorized at. The
@@ -1209,7 +1216,11 @@ def _held_chat_tariff(row: dict[str, Any]) -> bool:
     the other holds record none, and none is assumed.
     """
     reason, endpoints, since = row.get("routable_reason"), row.get("endpoints"), row.get("missing_since")
-    if not isinstance(reason, str) or reason not in _HELD_CHAT_REASONS or not isinstance(endpoints, list):
+    if not isinstance(endpoints, list):
+        return False
+    if not (operator_listed and row.get("routable") is not False) and not (
+        isinstance(reason, str) and reason in _HELD_CHAT_REASONS
+    ):
         return False
     if since is not None or reason == "delisted-upstream":
         try:
@@ -1219,7 +1230,7 @@ def _held_chat_tariff(row: dict[str, Any]) -> bool:
             return False
     return (
         row.get("model_type") == "chat"
-        and all(isinstance(item, str) for item in endpoints)
+        and all(isinstance(item, str) and item.strip() for item in endpoints)
         and "chat/completions" in endpoints
         and isinstance(row.get("upstream_id"), str)
         and bool(row["upstream_id"].strip())
@@ -1392,12 +1403,18 @@ def _supplemental_provider_models_and_endpoints(
                 }
             # Use the same tariff parser on both sides of a rolling delisting.
             # Archived routes never contribute to the public models or endpoints.
-            archive = raw_model.get("routable") is False
+            # An operator's listed hold archives the row too. The listing itself
+            # is the test: provider_model_operator_held also matches routes that
+            # were never served.
+            operator_listed = isinstance(raw_model.get("id"), str) and (
+                (provider_slug, raw_model["id"]) in provider_contracts.OPERATOR_HELD_PROVIDER_MODELS
+            )
+            archive = operator_listed or raw_model.get("routable") is False
             archived_routes = None
             if archive and provider_slug in GATEWAY_PREPAID_PROVIDER_SLUGS:
-                if _retained_chat_tariff(raw_model):
+                if not operator_listed and _retained_chat_tariff(raw_model):
                     archived_routes = delisted
-                elif _held_chat_tariff(raw_model):
+                elif _held_chat_tariff(raw_model, operator_listed=operator_listed):
                     archived_routes = held
             if archive and archived_routes is None:
                 continue
@@ -1445,7 +1462,7 @@ def _supplemental_provider_models_and_endpoints(
                                      or raw_model.get("endpoints") != ["chat/completions"]
                                      or raw_model.get("model_type") != "chat"):
                 continue
-            if provider_model_operator_held(provider_slug, model_id, upstream_id):
+            if not operator_listed and provider_model_operator_held(provider_slug, model_id, upstream_id):
                 continue
             if _is_provider_deprecated_model(provider_slug, model_id, upstream_id, at=at):
                 continue
