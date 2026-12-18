@@ -32,8 +32,8 @@ manifests:
 * a route whose last hold lifted within ``REQUALIFY_WINDOW`` is on trial: the
   evidence lists it after fewer failures (``TRIAL_MIN_SAMPLES``), as long as
   every probe since the lift failed. One success ends the trial. The evidence
-  marks such a route ``trial``, and it is held only when the row being written
-  shows that lift too (unserved_route_hold_plan.drop_unproven_trials);
+  names that lift (``trial_lifted_at``), and the route is held only when the row
+  being written shows the same one (unserved_route_hold_plan.drop_unproven_trials);
 * when the evidence cannot be read, is malformed or stale, nothing is held;
 * a row is not held again on failures that all predate its last lift (from
   an earlier run): the evidence's ``last_failure_at`` must be later than the
@@ -162,14 +162,13 @@ def evidence_last_failures(payload: Any) -> dict[Route, datetime]:
 
 
 def evidence_trials(payload: Any) -> dict[Route, datetime | None]:
-    """The routes evidenced only by the trial rule, with the first failure
-    counted. Anything but an absent or false ``trial`` marks one, and an
-    unreadable first failure is None, which no manifest can confirm."""
+    """The routes evidenced only by the trial rule, with the lift it was judged
+    on. An unreadable lift is None, which no manifest can confirm."""
     rows = payload.get("routes") if isinstance(payload, dict) else None
     return {
-        (row["provider"], row["model"]): _parse_time(row.get("first_failure_at"))
+        (row["provider"], row["model"]): _parse_time(row["trial_lifted_at"])
         for row in (rows if isinstance(rows, list) else [])
-        if isinstance(row, dict) and row.get("trial", False) is not False
+        if isinstance(row, dict) and row.get("trial_lifted_at") is not None
         and isinstance(row.get("provider"), str) and isinstance(row.get("model"), str)
     }
 

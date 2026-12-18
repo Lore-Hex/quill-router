@@ -804,8 +804,8 @@ def _route_holds() -> tuple[
         counts = pending_unserved_route_hold_counts(
             set(evidence), served=probed_routes(), last_failures=last_failures,
             trials={
-                key: dt.datetime.fromisoformat(route.first_failure_at.replace("Z", "+00:00"))
-                for key, route in evidence.items() if route.trial_only
+                key: dt.datetime.fromisoformat(route.trial_lifted_at.replace("Z", "+00:00"))
+                for key, route in evidence.items() if route.trial_lifted_at
             },
         )
         held = {route: evidence[route] for route in counts}

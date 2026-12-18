@@ -459,29 +459,30 @@ def drop_unproven_trials(
     """The evidence less trial routes that these manifests do not confirm.
 
     ``trials`` are the routes evidenced only by the shorter rule for a
-    recently lifted route, with the first failure counted. The evidence was
-    judged on the deployed manifests, some time ago; the ones written here may
-    be newer. The trial stands only when this row's own lift is still inside
-    REQUALIFY_WINDOW, so the hold is a repeat, and every counted failure came
-    after it. Otherwise the next evidence, or the full rules, decide."""
-    if not trials:
+    recently lifted route, with the lift they were judged on. That judgement
+    read the deployed manifests, some time ago; the ones written here may
+    differ. The trial stands only when this row shows the same lift, still
+    inside REQUALIFY_WINDOW, so the hold is a repeat. Otherwise the next
+    evidence, or the full rules, decide. Evidence over MAX_ROUTES is returned
+    whole, so the route cap still measures what route health reported."""
+    if not trials or len(evidence) > MAX_ROUTES:
         return set(evidence), []
     confirmed: set[Route] = set()
     for stem, rows in manifests:
         for row in rows:
             if not isinstance(row, dict) or not isinstance(row.get("id"), str):
                 continue
-            first = trials.get((stem, row["id"]))
+            judged = trials.get((stem, row["id"]))
             lift = _parse_time(row.get(UNSERVED_ROUTE_LIFTED_AT_FIELD))
             if (
-                first is not None and lift is not None and lift <= now and first >= lift
+                judged is not None and judged == lift and judged <= now
                 and next_unserved_hold_count(row, now=now) > 1
             ):
                 confirmed.add((stem, row["id"]))
     dropped = sorted((evidence & trials.keys()) - confirmed)
     return set(evidence) - set(dropped), [
-        f"{provider}: {model} not held; its few failures count only after a recent lift, "
-        "which this manifest does not show"
+        f"{provider}: {model} not held; its few failures count only after the lift "
+        "they were judged on, which this manifest does not show"
         for provider, model in dropped
     ]
 

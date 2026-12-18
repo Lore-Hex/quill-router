@@ -323,9 +323,10 @@ class UnservedRoute:
     # evaluate_route_health need more samples than that, so the pass raises
     # the hold's flag from this evidence (trial_flags).
     trial: bool = False
-    # Meets only the trial rule, so whoever places the hold must confirm the
-    # lift in the manifests it writes (drop_unproven_trials).
-    trial_only: bool = False
+    # Set when only the trial rule is met: the lift it was judged on. Whoever
+    # places the hold confirms that its manifest shows the same lift
+    # (drop_unproven_trials).
+    trial_lifted_at: str = ""
     newest_error_type: str | None = None
     newest_error_status: int | None = None
 
@@ -382,7 +383,7 @@ def evaluate_unserved_routes(
     *,
     routes: list[tuple[str, str]] | None = None,
     now: dt.datetime | None = None,
-    window_hours: int = 48,
+    window_hours: int = 96,
     lifted: Mapping[tuple[str, str], dt.datetime] | None = None,
 ) -> list[UnservedRoute]:
     """Routable routes the provider lists but has refused for hours.
@@ -395,8 +396,10 @@ def evaluate_unserved_routes(
     ``lifted`` maps each route whose hold lifted recently to the lift time;
     by default it is read from the deployed manifests. Such a route is on
     trial: TRIAL_MIN_SAMPLES failures over TRIAL_MIN_SPAN hold it again when
-    they are every probe since the lift. A lift from before ``window_hours``
-    gives no trial: a success since then may have left the window.
+    they are every probe since the lift. The read covers REQUALIFY_WINDOW, so
+    a success since the lift cannot leave it while the trial lasts. Without
+    every probe since the lift in hand there is no trial, and none when the
+    failures run on from before the lift: the full rules judge that outage.
 
     Reads the same bounded per-route sample query as evaluate_route_health.
     Raises whatever the analytics read raises: callers must treat an error as
@@ -423,9 +426,12 @@ def evaluate_unserved_routes(
         limit=min(_BATCH_SAMPLE_LIMIT, len(route_set) * _SAMPLES_PER_ROUTE_LIMIT),
     )
     by_route: dict[tuple[str, str], list[tuple[dt.datetime, ProviderBenchmarkSample]]] = {}
+    read_counts: dict[tuple[str, str], int] = {}
     successes: dict[str, list[tuple[dt.datetime, str]]] = {}
     sibling_cutoff = now - UNSERVED_SIBLING_SUCCESS_WINDOW
     for sample in samples:
+        read_route = (sample.provider, sample.model)
+        read_counts[read_route] = read_counts.get(read_route, 0) + 1
         created = _parse_created_at(sample.created_at)
         if created is None or created < cutoff or created > now:
             continue
@@ -491,16 +497,21 @@ def evaluate_unserved_routes(
             )
 
         lifted_at = lifted.get((provider, model))
-        since_lift = [
-            pair for pair in recent
-            if lifted_at is not None and lifted_at >= cutoff and pair[0] > lifted_at
-        ]
-        # Every probe since the lift failed: none is missing from the streak.
-        trial = since_lift == outage[:len(since_lift)] and qualifies(
-            since_lift, TRIAL_MIN_SPAN, min_samples=TRIAL_MIN_SAMPLES,
+        trial_lift = ""
+        trial = (
+            lifted_at is not None
+            and lifted_at >= cutoff
+            # The read returned every sample since the lift.
+            and len(samples) < _BATCH_SAMPLE_LIMIT
+            and (
+                read_counts.get((provider, model), 0) < _SAMPLES_PER_ROUTE_LIMIT
+                or recent[-1][0] <= lifted_at
+            )
+            # They are all failures, and the whole of this outage.
+            and outage == [pair for pair in recent if pair[0] > lifted_at]
+            and qualifies(outage, TRIAL_MIN_SPAN, min_samples=TRIAL_MIN_SAMPLES)
         )
 
-        trial_only = False
         if qualifies(streak, UNSERVED_MIN_SPAN):
             evidence, kind = streak, "unserved"
             qualified_at = _qualified_at(streak, UNSERVED_MIN_SPAN)
@@ -514,17 +525,17 @@ def evaluate_unserved_routes(
             qualified_at = _qualified_at(
                 outage, UNAVAILABLE_MIN_SPAN, min_errors=UNSERVED_MIN_SAMPLES,
             )
-        elif trial:
-            evidence, trial_only = since_lift, True
-            kind = "unserved" if since_lift == streak[:len(since_lift)] else "unavailable"
+        elif trial and lifted_at is not None:
+            trial_lift = _iso_z(lifted_at)
+            kind = "unserved" if outage == streak else "unavailable"
         else:
             continue
         if trial:
             # Keep the trial's episode and qualifying time once the full rules
             # hold too: a later probe must not restart the overdue clock.
-            evidence = since_lift
+            evidence = outage
             qualified_at = _qualified_at(
-                since_lift, TRIAL_MIN_SPAN, min_samples=TRIAL_MIN_SAMPLES,
+                outage, TRIAL_MIN_SPAN, min_samples=TRIAL_MIN_SAMPLES,
             )
         unserved.append(
             UnservedRoute(
@@ -537,7 +548,7 @@ def evaluate_unserved_routes(
                 kind=kind,
                 qualified_at=_iso_z(qualified_at),
                 trial=trial,
-                trial_only=trial_only,
+                trial_lifted_at=trial_lift,
                 newest_error_type=evidence[0][1].error_type,
                 newest_error_status=evidence[0][1].error_status,
             )

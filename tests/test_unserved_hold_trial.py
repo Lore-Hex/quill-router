@@ -11,6 +11,7 @@ the first new probe and went quiet once those left the 48-hour window.
 from __future__ import annotations
 
 import datetime as dt
+import inspect
 import json
 from collections.abc import Iterator
 from pathlib import Path
@@ -99,7 +100,7 @@ def test_the_chutes_route_is_held_again_on_its_third_failure_after_the_lift() ->
     assert _evaluate([*BEFORE_HOLD, *AFTER_LIFT[:2]], AFTER_LIFT[1] + dt.timedelta(minutes=5)) == []
     (held,) = _evaluate([*BEFORE_HOLD, *AFTER_LIFT[:3]], AFTER_LIFT[2] + dt.timedelta(minutes=5))
     assert (held.provider, held.model) == ROUTE
-    assert held.trial and held.trial_only and held.samples == TRIAL_MIN_SAMPLES and held.kind == "unavailable"
+    assert held.trial and held.trial_lifted_at == _iso(LIFTED) and held.samples == TRIAL_MIN_SAMPLES and held.kind == "unavailable"
     assert held.first_failure_at == _iso(AFTER_LIFT[0])
     assert held.qualified_at == held.last_failure_at == _iso(AFTER_LIFT[2])
     # A later failure keeps the episode and the moment it qualified.
@@ -137,14 +138,52 @@ def test_a_burst_and_a_provider_wide_failure_do_not_hold_a_route_on_trial() -> N
     assert _evaluate(AFTER_LIFT, AFTER_LIFT[3] + dt.timedelta(minutes=5), sibling=False) == []
 
 
-def test_a_lift_from_before_the_sample_window_gives_no_trial() -> None:
-    # 55 h after the lift, a success 49 h ago has left the 48-hour window, so
-    # nothing shows whether the route has served since.
+def test_an_old_success_since_the_lift_still_ends_the_trial() -> None:
     now = LIFTED + dt.timedelta(hours=55)
     failures = [now - dt.timedelta(hours=hours) for hours in (35, 21, 7)]
     served = _sample(ROUTE, now - dt.timedelta(hours=49), status="success")
     assert _evaluate(failures, now, extra=[served]) == []
-    assert _evaluate(failures, now) == []
+    # The read covers every lift that can still make a repeat hold.
+    assert dt.timedelta(
+        hours=inspect.signature(evaluate_unserved_routes).parameters["window_hours"].default,
+    ) >= plan.REQUALIFY_WINDOW
+
+
+def test_a_success_the_sample_limit_may_have_dropped_gives_no_trial() -> None:
+    # The read returns at most 48 samples per route. A success just before 47
+    # refusals and a newest 502 is the 49th.
+    start = LIFTED + dt.timedelta(hours=1)
+    refusals = [
+        _sample(ROUTE, start + dt.timedelta(minutes=30 * i), status="unsupported",
+                error_type="unsupported_route", error_status=404)
+        for i in range(1, 48)
+    ]
+    newest = start + dt.timedelta(hours=24)
+    rows = [_sample(ROUTE, newest), *reversed(refusals)]
+    assert len(rows) == route_health._SAMPLES_PER_ROUTE_LIMIT  # noqa: SLF001
+    assert _evaluate([], newest + dt.timedelta(minutes=5), extra=rows) == []
+    # One fewer, and the read proves there was nothing else since the lift.
+    (held,) = _evaluate([], newest + dt.timedelta(minutes=5), extra=rows[:-1])
+    assert held.trial
+
+
+def test_failures_running_on_from_before_the_lift_are_judged_by_the_full_rules() -> None:
+    # A manual or short hold leaves no pause in probing. One outage must not
+    # change its first failure, its episode, when the trial would qualify.
+    before = [LIFTED - dt.timedelta(hours=hours) for hours in (9, 7, 5, 3)]
+    after = [LIFTED + dt.timedelta(hours=hours) for hours in (1, 3, 5)]
+    (full,) = _evaluate([*before, *after[:2]], after[1] + dt.timedelta(minutes=5))
+    (later,) = _evaluate([*before, *after], after[2] + dt.timedelta(minutes=5))
+    assert not full.trial and not later.trial
+    assert full.first_failure_at == later.first_failure_at == _iso(before[0])
+    assert full.qualified_at == later.qualified_at
+
+
+def test_the_overdue_clock_holds_still_while_the_lift_ages() -> None:
+    failures = [LIFTED + dt.timedelta(hours=40 + 1.4 * i) for i in range(6)]
+    (young,) = _evaluate(failures, LIFTED + dt.timedelta(hours=47.5))
+    (old,) = _evaluate(failures, LIFTED + dt.timedelta(hours=48.5))
+    assert young.qualified_at == old.qualified_at == _iso(failures[3])
 
 
 def test_reaching_the_full_rule_keeps_the_trials_episode_and_overdue_clock() -> None:
@@ -152,7 +191,7 @@ def test_reaching_the_full_rule_keeps_the_trials_episode_and_overdue_clock() -> 
     failures = [start + dt.timedelta(hours=2 * i) for i in range(6)]
     (early,) = _evaluate(failures[:3], failures[2] + dt.timedelta(minutes=5))
     (late,) = _evaluate(failures, failures[5] + dt.timedelta(minutes=5))
-    assert early.trial_only and not late.trial_only and late.trial
+    assert early.trial_lifted_at and not late.trial_lifted_at and late.trial
     assert late.samples == UNSERVED_MIN_SAMPLES
     assert (late.first_failure_at, late.qualified_at) == (early.first_failure_at, early.qualified_at)
     overdue = failures[2] + route_health.ROUTE_HOLD_APPLY_DEADLINE + dt.timedelta(hours=1)
@@ -167,20 +206,21 @@ def test_refusals_since_the_lift_are_a_model_not_served_trial() -> None:
     assert held.trial and held.kind == "unserved"
 
 
-@pytest.mark.parametrize(("first_failure", "held"), [
-    (AFTER_LIFT[0], True),
-    (LIFTED - dt.timedelta(minutes=1), False),  # counts a failure from before this row's lift
-    (None, False),  # the evidence does not say
+@pytest.mark.parametrize(("judged", "held"), [
+    (_iso(LIFTED), True),
+    (_iso(LIFTED + dt.timedelta(hours=9)), False),  # another lift: a success may lie between
+    (_iso(LIFTED - dt.timedelta(hours=9)), False),
+    ("soon", False),  # unreadable
 ])
 def test_the_refresh_confirms_a_trial_against_the_row_it_writes(
-    tmp_path: Path, first_failure: dt.datetime | None, held: bool,
+    tmp_path: Path, judged: str, held: bool,
 ) -> None:
     from scripts.pricing import unserved_route_holds as holds
 
     now = AFTER_LIFT[2] + dt.timedelta(minutes=30)
     payload = {"version": 1, "generated_at": _iso(now), "routes": [{
-        "provider": ROUTE[0], "model": ROUTE[1], "trial": True,
-        "first_failure_at": None if first_failure is None else _iso(first_failure),
+        "provider": ROUTE[0], "model": ROUTE[1], "trial_lifted_at": judged,
+        "first_failure_at": _iso(AFTER_LIFT[0]),
         "last_failure_at": _iso(AFTER_LIFT[2]),
     }]}
     trials = holds.evidence_trials(payload)
@@ -207,15 +247,21 @@ def test_the_refresh_confirms_a_trial_against_the_row_it_writes(
     assert refresh(LIFTED + plan.REQUALIFY_WINDOW + dt.timedelta(minutes=1))["routable"] is True
 
 
-def test_evidence_marks_a_trial_unless_it_says_otherwise() -> None:
+def test_evidence_names_the_lift_of_a_trial() -> None:
     from scripts.pricing.unserved_route_holds import evidence_trials
 
-    def row(**extra: Any) -> dict[str, Any]:
-        return {"provider": "p", "model": "m", "first_failure_at": _iso(LIFTED), **extra}
+    def trials(**extra: Any) -> dict[tuple[str, str], dt.datetime | None]:
+        return evidence_trials({"routes": [{"provider": "p", "model": "m", **extra}]})
 
-    assert evidence_trials({"routes": [row()]}) == evidence_trials({"routes": [row(trial=False)]}) == {}
-    assert evidence_trials({"routes": [row(trial=True)]}) == {("p", "m"): LIFTED}
-    assert evidence_trials({"routes": [row(trial="yes")]}) == {("p", "m"): LIFTED}
+    assert trials() == trials(trial_lifted_at=None) == {}
+    assert trials(trial_lifted_at=_iso(LIFTED)) == {("p", "m"): LIFTED}
+    assert trials(trial_lifted_at=True) == {("p", "m"): None}
+
+
+def test_an_unconfirmed_trial_does_not_bring_evidence_under_the_route_cap() -> None:
+    evidence = {("p", f"m{i}") for i in range(plan.MAX_ROUTES)} | {ROUTE}
+    kept, notes = plan.drop_unproven_trials(evidence, [], {ROUTE: LIFTED}, now=LIFTED)
+    assert kept == evidence and notes == []
 
 
 def _write_manifest(directory: Path, lifted_at: str, *, routable: bool = True) -> None:
