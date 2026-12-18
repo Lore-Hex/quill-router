@@ -55,7 +55,7 @@ from trusted_router.synthetic.route_health import (
     report_route_holds,
     report_video_generation_failures,
     split_held_flags,
-    unannounced_hold_flags,
+    trial_hold_flags,
     unreported_account_refusals,
 )
 from trusted_router.types import ErrorType
@@ -680,7 +680,7 @@ def register(router: APIRouter) -> None:
                     }
                 }
             held, applied, hold_counts = await run_in_threadpool(_route_holds)
-            flags = [*flags, *unannounced_hold_flags(flags, held)]
+            flags = [*flags, *trial_hold_flags(flags, held)]
             paging, holding = split_held_flags(flags, held, applied)
             await run_in_threadpool(_report_once, report_route_health, paging)
             if holding:

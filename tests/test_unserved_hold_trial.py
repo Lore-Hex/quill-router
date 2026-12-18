@@ -24,6 +24,7 @@ from trusted_router.provider_manifest_policy import (
     UNSERVED_ROUTE_HOLD_COUNT_FIELD,
     UNSERVED_ROUTE_LIFTED_AT_FIELD,
 )
+from trusted_router.provider_reliability import PROVIDER_FUNDING_ERROR_TYPE
 from trusted_router.storage_models import ProviderBenchmarkSample
 from trusted_router.synthetic import route_health
 from trusted_router.synthetic.route_health import (
@@ -182,20 +183,7 @@ def test_a_mixed_trials_kind_does_not_change_as_it_ages() -> None:
         assert held.trial and held.samples == 7 and held.kind == "unavailable"
 
 
-def test_an_episode_keeps_its_first_failure_as_it_leaves_the_window() -> None:
-    # The claim that announces a hold once is keyed on the first failure.
-    now = LIFTED + dt.timedelta(days=30)
-    refusal = _sample(ROUTE, now - dt.timedelta(hours=47.5), status="unsupported",
-                      error_type="unsupported_route", error_status=404)
-    failures = [now - dt.timedelta(hours=hours) for hours in (35, 25, 18, 12, 8, 5.5)]
-    for later in (0, 1):
-        (held,) = _evaluate(
-            failures, now + dt.timedelta(hours=later), lifted=False, extra=[refusal],
-        )
-        assert held.first_failure_at == refusal.created_at and not held.trial
-
-
-def test_a_hold_no_alert_rule_flags_is_still_announced() -> None:
+def test_only_a_trial_hold_no_alert_rule_announces_gets_its_own_flag() -> None:
     def held(trial: bool) -> dict[tuple[str, str], UnservedRoute]:
         return {ROUTE: UnservedRoute(
             *ROUTE, samples=6, first_failure_at=_iso(LIFTED), last_failure_at=_iso(AFTER_LIFT[0]),
@@ -206,13 +194,25 @@ def test_a_hold_no_alert_rule_flags_is_still_announced() -> None:
         return route_health.RouteHealthFlag(*ROUTE, 6, 6, 1.0, "provider_error", None, kind=kind)
 
     def added(kind: str | None, *, trial: bool) -> int:
-        return len(route_health.unannounced_hold_flags([flag(kind)] if kind else [], held(trial)))
+        return len(route_health.trial_hold_flags([flag(kind)] if kind else [], held(trial)))
 
-    for trial in (False, True):
-        assert added(None, trial=trial) == added("degradation", trial=trial) == 1
-        assert added("availability", trial=trial) == added("structural", trial=trial) == 0
-    assert added("configuration", trial=False) == 0
-    assert added("configuration", trial=True) == 1
+    for kind in (None, "degradation", "configuration"):
+        assert added(kind, trial=True) == 1
+    for kind in ("availability", "structural"):
+        assert added(kind, trial=True) == 0
+    assert added(None, trial=False) == 0
+
+
+def test_an_older_failure_still_keeps_an_out_of_funds_outage_paging() -> None:
+    # The pause ends the streak, not the evidence that more than funds is wrong.
+    now = dt.datetime.now(dt.UTC)
+    samples = [_sample(ROUTE, now - dt.timedelta(hours=33), error_type="empty_stream", error_status=None)]
+    samples += [
+        _sample(ROUTE, now - dt.timedelta(hours=hours), error_type=PROVIDER_FUNDING_ERROR_TYPE, error_status=429)
+        for hours in (14, 11, 8, 5, 1)
+    ]
+    samples.append(_sample(ROUTE, now - dt.timedelta(hours=3), error_type="ReadTimeout", error_status=None))
+    assert [flag.kind for flag in _flags(samples)] == ["availability"]
 
 
 def test_the_hold_alert_names_the_error_the_hold_rests_on(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -285,7 +285,7 @@ def test_the_overdue_alert_waits_for_the_full_rule_and_keeps_its_clock(
     assert kinds(late, 7, "availability") == ["route-hold-repeat"]
     assert kinds(late, 9, "availability") == ["route-hold-repeat", "route-hold-not-applied"]
     # No alert rule dated this hold, so it is announced and never overdue.
-    assert kinds(late, 9, "hold") == ["route-hold-repeat"]
+    assert kinds(late, 9, "trial-hold") == ["route-hold-repeat"]
 
 
 def test_refusals_since_the_lift_are_a_model_not_served_trial() -> None:
