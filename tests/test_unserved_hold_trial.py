@@ -183,6 +183,15 @@ def test_a_mixed_trials_kind_does_not_change_as_it_ages() -> None:
         assert held.trial and held.samples == 7 and held.kind == "unavailable"
 
 
+def test_a_busy_route_keeps_its_episode_past_48_failures() -> None:
+    failures = [LIFTED + dt.timedelta(hours=1 + i) for i in range(50)]
+    starts = set()
+    for count in (46, 47, 48, 49, 50):
+        (held,) = _evaluate(failures[:count], failures[count - 1] + dt.timedelta(minutes=5))
+        starts.add((held.trial, held.first_failure_at))
+    assert starts == {(True, _iso(failures[0]))}
+
+
 def test_only_a_trial_hold_no_alert_rule_announces_gets_its_own_flag() -> None:
     def held(trial: bool) -> dict[tuple[str, str], UnservedRoute]:
         return {ROUTE: UnservedRoute(
@@ -228,9 +237,12 @@ def test_the_hold_alert_names_the_error_the_hold_rests_on(monkeypatch: pytest.Mo
     assert len(messages) == 1 and "(latest: provider_error, HTTP 502)" in messages[0]
 
 
-def test_a_success_the_sample_limit_may_have_dropped_gives_no_trial() -> None:
-    # The read returns at most 48 samples per route. A success just before 47
-    # refusals and a newest 502 is the 49th.
+def test_a_success_the_sample_limit_may_have_dropped_gives_no_trial(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # With a limit of 48, a success just before 47 refusals and a newest 502
+    # is the 49th sample, which the read drops.
+    monkeypatch.setattr(route_health, "_HOLD_SAMPLES_PER_ROUTE_LIMIT", 48)
     start = LIFTED + dt.timedelta(hours=1)
     refusals = [
         _sample(ROUTE, start + dt.timedelta(minutes=30 * i), status="unsupported",
@@ -239,7 +251,7 @@ def test_a_success_the_sample_limit_may_have_dropped_gives_no_trial() -> None:
     ]
     newest = start + dt.timedelta(hours=24)
     rows = [_sample(ROUTE, newest), *reversed(refusals)]
-    assert len(rows) == route_health._SAMPLES_PER_ROUTE_LIMIT  # noqa: SLF001
+    assert len(rows) == route_health._HOLD_SAMPLES_PER_ROUTE_LIMIT  # noqa: SLF001
     assert _evaluate([], newest + dt.timedelta(minutes=5), extra=rows) == []
     # One fewer, and the read proves there was nothing else since the lift.
     (held,) = _evaluate([], newest + dt.timedelta(minutes=5), extra=rows[:-1])

@@ -306,6 +306,10 @@ UNAVAILABLE_MIN_SPAN = dt.timedelta(hours=6)
 # by 17:00Z, while customer requests to it failed for 22 hours.
 TRIAL_MIN_SAMPLES = 3
 TRIAL_MIN_SPAN = dt.timedelta(hours=3)
+# The hold rules read REQUALIFY_WINDOW, and a trial needs every probe since the
+# lift. The busiest route had 230 samples in 96 hours on 2026-12-18 (19,458 in
+# all), so this leaves room; a route that still reaches it gets no trial.
+_HOLD_SAMPLES_PER_ROUTE_LIMIT = 480
 
 
 @dataclass(frozen=True)
@@ -427,8 +431,8 @@ def evaluate_unserved_routes(
     route_set = set(routes)
     samples = store.provider_route_benchmark_samples(
         cutoff=cutoff.isoformat().replace("+00:00", "Z"),
-        per_route_limit=_SAMPLES_PER_ROUTE_LIMIT,
-        limit=min(_BATCH_SAMPLE_LIMIT, len(route_set) * _SAMPLES_PER_ROUTE_LIMIT),
+        per_route_limit=_HOLD_SAMPLES_PER_ROUTE_LIMIT,
+        limit=min(_BATCH_SAMPLE_LIMIT, len(route_set) * _HOLD_SAMPLES_PER_ROUTE_LIMIT),
     )
     by_route: dict[tuple[str, str], list[tuple[dt.datetime, ProviderBenchmarkSample]]] = {}
     read_counts: dict[tuple[str, str], int] = {}
@@ -497,7 +501,7 @@ def evaluate_unserved_routes(
             # The read returned every sample since the lift.
             and len(samples) < _BATCH_SAMPLE_LIMIT
             and (
-                read_counts.get((provider, model), 0) < _SAMPLES_PER_ROUTE_LIMIT
+                read_counts.get((provider, model), 0) < _HOLD_SAMPLES_PER_ROUTE_LIMIT
                 or history[-1][0] <= lifted_at
             )
             # They are all failures, and this outage began among them.
