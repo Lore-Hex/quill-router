@@ -2601,6 +2601,31 @@ class _FakeTransaction:
             )
             self.pending_writes.append(("update_gateway_authorization", authorization_id, new))
             return 1
+        if sql.startswith("UPDATE tr_gateway_authorization SET zero_reap_at=PENDING_COMMIT_TIMESTAMP()"):
+            expected_sql = (
+                "UPDATE tr_gateway_authorization "
+                "SET zero_reap_at=PENDING_COMMIT_TIMESTAMP() "
+                "WHERE authorization_id=@authorization_id AND settled=true "
+                "AND zero_reap_at IS NULL AND finalized_generation_id IS NULL"
+            )
+            if " ".join(sql.split()) != expected_sql:
+                raise FakeInvalidArgument(f"unexpected zero-reap mark UPDATE: {sql!r}")
+            authorization_id = p["authorization_id"]
+            rec = self._gateway_authorization_current(authorization_id)
+            if (
+                rec is None
+                or not rec.get("settled")
+                or rec.get("zero_reap_at") is not None
+                or rec.get("finalized_generation_id") is not None
+            ):
+                return 0
+            new = dict(
+                rec,
+                zero_reap_at=self.db.current_timestamp(),
+            )
+            self.pending_writes.append(("update_gateway_authorization", authorization_id, new))
+            self._commit_timestamp_tables.add("tr_gateway_authorization")
+            return 1
         if (
             sql.startswith("UPDATE tr_gateway_authorization SET ")
             and "finalized_generation_id=" in sql
@@ -3706,6 +3731,32 @@ def _split_spanner_sql_list(source: str) -> list[str]:
     if any(not part for part in parts):
         raise AssertionError(f"empty SQL expression: {source!r}")
     return parts
+
+
+_FROZEN_REAPER_SCANS = frozenset(
+    "SELECT reservation_id, authorization_id, credit_reserved_micro, key_reserved_micro "  # noqa: S608
+    f"FROM tr_reservation WHERE settled=false AND expires_at < @now {guard}LIMIT @limit"
+    for guard in (
+        "",
+        "AND NOT EXISTS (SELECT 1 FROM tr_settle_outbox o "  # noqa: S608
+        "WHERE o.authorization_id = tr_reservation.authorization_id "
+        f"AND o.status IN ({_GUARD_STATUS_SQL})) ",
+    )
+)
+
+
+def _expired_open_reservations(db: Any, now: Any) -> list[tuple[str, dict[str, Any]]]:
+    """Open reservations past their expiry, in tr_reservation_by_expiry's order."""
+    return sorted(
+        (
+            (rid, rec)
+            for rid, rec in db.reservations.items()
+            if not rec.get("settled")
+            and rec.get("expires_at") is not None
+            and _utc_datetime(rec["expires_at"]) < _utc_datetime(now)
+        ),
+        key=lambda item: (_utc_datetime(item[1]["expires_at"]), str(item[0])),
+    )
 
 
 def _execute_settle_outbox_sql(
@@ -4825,16 +4876,46 @@ def _execute_sql(
     # Reaper scan: expired unsettled reservations. This must precede the generic
     # tr_settle_outbox dispatcher because the guarded scan names both tables; match
     # the more specific query first.
-    if "FROM tr_reservation WHERE settled=false AND expires_at" in sql:
+    reaper_scan = (
+        "SELECT reservation_id, authorization_id, credit_reserved_micro, key_reserved_micro "
+        "FROM tr_reservation"
+    )
+    if sql in _FROZEN_REAPER_SCANS:
+        # The frozen reference's own scan (tests/fakes/frozen_package.py),
+        # matched whole: no index, no order, and leased rows among the others.
+        frozen_out: list[list] = []
+        for rid, rec in db.reservations.items():
+            expires_at = rec.get("expires_at")
+            if (
+                rec.get("settled") or expires_at is None
+                or _utc_datetime(expires_at) >= _utc_datetime(params["now"])
+                or "NOT EXISTS" in sql and any(
+                    row.get("authorization_id") == rec.get("authorization_id")
+                    and row.get("status") in GUARD_STATUSES
+                    for row in db.settle_outbox.values()
+                )
+            ):
+                continue
+            frozen_out.append([
+                rid, rec.get("authorization_id"), rec.get("credit_reserved_micro"), rec.get("key_reserved_micro"),
+            ])
+        return frozen_out[: int(params["limit"])]
+    if reaper_scan in sql:
         _require_pred(
             sql,
-            "SELECT reservation_id, authorization_id, credit_reserved_micro, "
-            "key_reserved_micro FROM tr_reservation",
+            "FROM tr_reservation@{FORCE_INDEX=tr_reservation_by_expiry} WHERE settled=false ",
             "reaper-scan",
         )
         _require_pred(sql, "expires_at < @now", "reaper-scan")
-        _require_pred(sql, "LIMIT @limit", "reaper-scan")
-        guarded = "NOT EXISTS" in sql
+        _require_pred(
+            sql,
+            "AND NOT EXISTS (SELECT 1 FROM tr_gateway_authorization a "
+            "WHERE a.authorization_id = tr_reservation.authorization_id "
+            "AND a.lease_id IS NOT NULL)",
+            "reaper-scan-unleased",
+        )
+        _require_pred(sql, "ORDER BY expires_at, reservation_id LIMIT @limit", "reaper-scan")
+        guarded = "FROM tr_settle_outbox o" in sql
         if guarded:
             _require_pred(
                 sql,
@@ -4845,15 +4926,15 @@ def _execute_sql(
         now = params["now"]
         limit = int(params.get("limit", 100))
         out: list[list] = []
-        for rid, rec in db.reservations.items():
-            exp = rec.get("expires_at")
-            if rec.get("settled") or exp is None or _utc_datetime(exp) >= _utc_datetime(now):
+        for rid, rec in _expired_open_reservations(db, now):
+            aid = rec.get("authorization_id")
+            auth_rec = db.gateway_authorizations.get(aid) if aid is not None else None
+            if auth_rec is not None and auth_rec.get("lease_id") is not None:
                 continue
             if guarded:
                 # Model NOT EXISTS semantics before LIMIT (MF6): a dropped guard
                 # predicate must fail tests instead of letting frozen rows consume
                 # the reaper's scan window.
-                aid = rec.get("authorization_id")
                 if any(
                     row.get("authorization_id") == aid and row.get("status") in GUARD_STATUSES
                     for row in db.settle_outbox.values()
@@ -4870,6 +4951,64 @@ def _execute_sql(
             if len(out) >= limit:
                 break
         return out
+    # Leased reaper scan: expired unsettled leased reservations, earliest first.
+    if (
+        "FROM tr_reservation@{FORCE_INDEX=tr_reservation_by_expiry} "
+        "WHERE settled=false AND expires_at < @now" in sql
+    ):
+        _require_pred(
+            sql,
+            "SELECT authorization_id, credit_reserved_micro, key_reserved_micro "
+            "FROM tr_reservation@{FORCE_INDEX=tr_reservation_by_expiry} ",
+            "leased-reaper-scan",
+        )
+        _require_pred(sql, "expires_at < @now", "leased-reaper-scan")
+        _require_pred(
+            sql,
+            "AND EXISTS (SELECT 1 FROM tr_gateway_authorization a "
+            "WHERE a.authorization_id = tr_reservation.authorization_id "
+            "AND a.lease_id IS NOT NULL)",
+            "leased-reaper-scan-leased",
+        )
+        _require_pred(
+            sql,
+            "AND NOT EXISTS (SELECT 1 FROM tr_settle_outbox o "  # noqa: S608
+            "WHERE o.authorization_id = tr_reservation.authorization_id "
+            f"AND o.status IN ({_GUARD_STATUS_SQL}))",
+            "leased-reaper-scan-guard",
+        )
+        _require_pred(
+            sql,
+            "ORDER BY expires_at, reservation_id LIMIT @limit",
+            "leased-reaper-scan",
+        )
+        now = params["now"]
+        limit = int(params["limit"])
+        if limit <= 0:
+            return []
+        leased_out: list[list] = []
+        for _rid, rec in _expired_open_reservations(db, now):
+            aid = rec.get("authorization_id")
+            if aid is None:
+                continue
+            auth_rec = db.gateway_authorizations.get(aid)
+            if auth_rec is None or auth_rec.get("lease_id") is None:
+                continue
+            if any(
+                row.get("authorization_id") == aid and row.get("status") in GUARD_STATUSES
+                for row in db.settle_outbox.values()
+            ):
+                continue
+            leased_out.append(
+                [
+                    aid,
+                    rec.get("credit_reserved_micro"),
+                    rec.get("key_reserved_micro"),
+                ]
+            )
+            if len(leased_out) >= limit:
+                break
+        return leased_out
     # tr_settle_outbox (durable settle outbox) — modeled explicitly so a guard/
     # column/status typo makes a test FAIL rather than silently matching a
     # generic branch (the substring-collision hazard the design flags).

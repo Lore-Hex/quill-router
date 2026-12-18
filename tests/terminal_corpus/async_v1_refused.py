@@ -2369,12 +2369,12 @@ REPLAY_STORAGE_FAULTS: tuple[ReplayStorageFault, ...] = (
     ReplayStorageFault(
         "finish_ordinary_reaper_unheartbeated_leased_during_lookup",
         "settle_outbox_drain.drain_settle_outbox",
-        "Overlap-authorized leased streamed Stage D authorization expiring at NOW + 60 with no heartbeat and empty outbox: signed synchronous 100/50 settle at NOW + 61 triggers drain_settle_outbox(reap_snapshot_booking_enabled=True) after the first outbox lookup miss, booking 0 as worker refunded via ordinary reaper release_key on key shard 0 and initializing October 6/5/1 spend windows.",
+        "Overlap-authorized leased streamed Stage D authorization expiring at NOW + 60 with no heartbeat and empty outbox: signed synchronous 100/50 settle at NOW + 61 triggers drain_settle_outbox(reap_snapshot_booking_enabled=True) after the first outbox lookup miss with no front door: the reaper renews the row and leaves it to its lease, and the settle, with none to ask either, answers 503 with the row open and nothing charged.",
     ),
     ReplayStorageFault(
         "finish_ordinary_reaper_unheartbeated_leased_credit_release_unavailable",
         "settle_outbox_drain.drain_settle_outbox",
-        "Same overlap-authorized unheartbeated leased ordinary reap with the release_credit RETURNING credit update unavailable: because credit_reserved_micro is 0, the reaper skips the credit update, completes the refund as worker booking 0, and answers 200.",
+        "Same overlap-authorized unheartbeated leased reap with the release_credit RETURNING credit update unavailable: the reaper releases nothing for a leased row, so the update is never tried, and the settle answers 503 with the row open and nothing charged.",
     ),
     ReplayStorageFault(
         "finish_ordinary_reaper_started_before_request",
@@ -2399,7 +2399,7 @@ REPLAY_STORAGE_FAULTS: tuple[ReplayStorageFault, ...] = (
     ReplayStorageFault(
         "finish_ordinary_reaper_heartbeated_leased_skips_reap",
         "settle_outbox_drain.drain_settle_outbox",
-        "Overlap-authorized leased streamed Stage D authorization with a heartbeat: ordinary reaper during lookup miss returns LEASED_STREAM without refunding, and the synchronous request completes at charge 75 via the front door.",
+        "Overlap-authorized leased streamed Stage D authorization with a heartbeat: ordinary reaper during lookup miss returns LEASED without refunding, and the synchronous request completes at charge 75 via the front door.",
     ),
     ReplayStorageFault(
         "finish_ordinary_reaper_outbox_guarded_after_stale_scan",
@@ -2669,7 +2669,7 @@ REPLAY_STORAGE_FAULTS: tuple[ReplayStorageFault, ...] = (
     ReplayStorageFault(
         "finish_leased_settle_won_refund_parks",
         "fastpath_settle.forward_terminal",
-        "Overlap-authorized leased async-v1 75-microdollar pending settle intent retried synchronously when the front door answers won/refund/0 raises Undecided because the opposing terminal kind won, leaving the authorization open with no generation, outbox parked pending, and answering 503 finish_unconfirmed.",
+        "Overlap-authorized leased async-v1 75-microdollar pending settle intent retried synchronously when the front door answers won/refund/0 records the refund that won with no generation and no zero-reap mark, marks the outbox row done, and answers 200 refunded.",
     ),
     ReplayStorageFault(
         "finish_leased_refund_closed_settled_parks",
@@ -2754,12 +2754,12 @@ REPLAY_STORAGE_FAULTS: tuple[ReplayStorageFault, ...] = (
     ReplayStorageFault(
         "finish_leased_settle_closed_reaped_snapshot_no_snapshot_finalizes",
         "fastpath_settle.forward_terminal",
-        "Overlap-authorized leased async-v1 75-microdollar pending settle intent (no heartbeat, no snapshot) retried synchronously when the front door reports a closed reaped_snapshot disposition at known cost 0 falls through to settled at 0 with the request's own 100/50 generation, marks the outbox row done, and answers 200 settled.",
+        "Overlap-authorized leased async-v1 75-microdollar pending settle intent (no heartbeat, no snapshot) retried synchronously when the front door reports a closed reaped_snapshot disposition at known cost 0 records the marked refund, then the request's own 100/50 generation at 0, marks the outbox row done, notes no refill, and answers 200 refunded.",
     ),
     ReplayStorageFault(
         "finish_leased_reaped_snapshot_retry",
         "settle_outbox_apply.apply_frozen_settle",
-        "Overlap-authorized streamed leased async-v1 75-microdollar settle with a real accepted 100/40 heartbeat (70), async 202, and interrupted frozen apply after winning reap at 70 returns early on REAPED_SNAPSHOT during synchronous retry with leased_charge=70, scope_reservation_charge=0, outbox done, and one refill note.",
+        "Overlap-authorized streamed leased async-v1 75-microdollar settle with a real accepted 100/40 heartbeat (70), async 202, and interrupted frozen apply after winning reap at 70 returns early on REAPED_SNAPSHOT during synchronous retry with leased_charge=70, scope_reservation_charge=0, outbox done, and the authorization noted for refill.",
     ),
     ReplayStorageFault(
         "finish_leased_reaped_snapshot_retry_sibling_lookup_unavailable",

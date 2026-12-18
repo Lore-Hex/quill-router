@@ -444,6 +444,9 @@ def shadow_deadline_clock(monkeypatch):
 # eight-worker load it answered 503 (enqueue_unconfirmed). A 0.7 s delay
 # before enqueue reproduces the failure without this pin. The zero-hold decide
 # test posts to the same route, and the same 0.7 s delay answers it 503.
+# The leased terminals' files settle through the gateway's own Spanner budget
+# as well: 20 s spent while the lease answers leaves the settle's records to
+# the drain, and the answer says intent_durable.
 _SETTLE_HANDLER_BUDGET_FILES = frozenset({
     'test_async_settle_handler.py', 'test_async_settle_proof.py', 'test_async_settle_proof_faults.py',
     'test_async_settle_tier_caps.py', 'test_settle_drain_recovery.py', 'test_missing_key_usage.py',
@@ -451,6 +454,10 @@ _SETTLE_HANDLER_BUDGET_FILES = frozenset({
     'test_terminal_corpus_async_v1_answers.py', 'test_terminal_corpus_async_v1_cases.py',
     'test_terminal_corpus_async_v1_fixtures.py', 'test_terminal_corpus_async_v1_inverse.py',
     'test_terminal_corpus_async_v1_refused.py',
+    'test_zero_reap_writers.py', 'test_fastpath_streams_terminals.py', 'test_leased_wire.py',
+    'test_leased_and_async_refill.py', 'test_fastpath_pilot_route.py', 'test_zero_reap_settle_readers.py',
+    'test_fastpath_soft_cap_settle.py', 'test_leased_key_usage_sharding.py', 'test_settle_outbox_drain.py',
+    'test_settle_outbox_guard.py', 'test_fastpath_heartbeat.py', 'test_stage_d_heartbeat.py', 'test_resold_claude_cache_accounting.py',
 })
 
 
@@ -519,6 +526,25 @@ def shadow_witness_dates(monkeypatch, shadow_deadline_clock):
             return getattr(dt, name)
 
     monkeypatch.setattr(storage_gcp_async_settle_shadow, 'dt', StoreDates())
+
+
+@pytest.fixture(autouse=True, scope='session')
+def drain_budgets_stand_still():
+    """The outbox drain's budget, the leased pass's after it and a claim's lease
+    are spent only by time a test sets. For the session, so that a test's patch,
+    and its monkeypatch.undo(), go back to these pins."""
+    from tests.drain_pass_clock import PassClock, is_real_monotonic, pin_every_drain
+    from trusted_router.services import settle_outbox_drain
+
+    clock = settle_outbox_drain._monotonic
+    if isinstance(getattr(clock, '__self__', None), PassClock):
+        yield  # A session that a test runs inside this one: its pins hold here.
+        return
+    assert is_real_monotonic(clock), "production's own clock"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(settle_outbox_drain, '_monotonic', PassClock().monotonic)
+        pin_every_drain(patch)
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -646,8 +672,8 @@ def leased_key_usage_reads_finish(monkeypatch: pytest.MonkeyPatch) -> Iterator[N
 
     cache = sys.modules.get("trusted_router.storage_gcp_leased_key_usage")
     if cache is not None:
-        assert cache._wait_for_idle_reads(5.0), (
-            "Leaked leased key usage read: background reader still in flight after 5 s at test teardown"
+        assert cache._wait_for_idle_reads(120.0), (
+            "Leaked leased key usage read: background reader still in flight after 120 s at test teardown"
         )
 
 

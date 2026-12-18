@@ -145,19 +145,19 @@
   },
   "chutes": {
     "card_version": 2,
-    "model_count": 15,
+    "model_count": 16,
     "name": "Chutes",
     "privacy": "Verified",
-    "route_count": 30,
+    "route_count": 32,
     "route_mode": "Prepaid + BYOK",
     "slug": "chutes"
   },
   "cloudflare-workers-ai": {
     "card_version": 2,
-    "model_count": 21,
+    "model_count": 22,
     "name": "Cloudflare Workers AI",
     "privacy": "Zero retention",
-    "route_count": 21,
+    "route_count": 22,
     "route_mode": "Prepaid",
     "slug": "cloudflare-workers-ai"
   },
@@ -244,10 +244,10 @@
   },
   "deepinfra": {
     "card_version": 2,
-    "model_count": 121,
+    "model_count": 120,
     "name": "DeepInfra",
     "privacy": "Policy documented",
-    "route_count": 223,
+    "route_count": 221,
     "route_mode": "Prepaid + BYOK",
     "slug": "deepinfra"
   },
@@ -451,19 +451,19 @@
   },
   "inceptron": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 6,
     "name": "Inceptron",
     "privacy": "Zero retention",
-    "route_count": 5,
+    "route_count": 6,
     "route_mode": "Prepaid",
     "slug": "inceptron"
   },
   "io-net": {
     "card_version": 2,
-    "model_count": 44,
+    "model_count": 45,
     "name": "IO Intelligence",
     "privacy": "Policy documented",
-    "route_count": 44,
+    "route_count": 45,
     "route_mode": "Prepaid",
     "slug": "io-net"
   },
@@ -604,10 +604,10 @@
   },
   "mistral": {
     "card_version": 2,
-    "model_count": 17,
+    "model_count": 19,
     "name": "Mistral",
     "privacy": "Policy documented",
-    "route_count": 29,
+    "route_count": 33,
     "route_mode": "Prepaid + BYOK",
     "slug": "mistral"
   },
@@ -622,10 +622,10 @@
   },
   "morph": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 4,
     "name": "Morph",
     "privacy": "Policy documented",
-    "route_count": 5,
+    "route_count": 4,
     "route_mode": "Prepaid",
     "slug": "morph"
   },
@@ -649,10 +649,10 @@
   },
   "nebius": {
     "card_version": 2,
-    "model_count": 25,
+    "model_count": 24,
     "name": "Nebius Token Factory",
     "privacy": "Zero retention",
-    "route_count": 48,
+    "route_count": 46,
     "route_mode": "Prepaid + BYOK",
     "slug": "nebius"
   },
@@ -712,21 +712,12 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 11,
+    "model_count": 9,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 11,
+    "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
-  },
-  "onton": {
-    "card_version": 2,
-    "model_count": 1,
-    "name": "Onton",
-    "privacy": "Policy documented",
-    "route_count": 1,
-    "route_mode": "Prepaid",
-    "slug": "onton"
   },
   "openai": {
     "card_version": 2,
@@ -820,10 +811,10 @@
   },
   "primalabs": {
     "card_version": 2,
-    "model_count": 4,
+    "model_count": 5,
     "name": "PrimaLabs",
     "privacy": "Policy documented",
-    "route_count": 4,
+    "route_count": 5,
     "route_mode": "Prepaid",
     "slug": "primalabs"
   },
@@ -943,6 +934,15 @@
     "route_count": 106,
     "route_mode": "Prepaid + BYOK",
     "slug": "siliconflow"
+  },
+  "stealth": {
+    "card_version": 2,
+    "model_count": 1,
+    "name": "Stealth",
+    "privacy": "Policy documented",
+    "route_count": 1,
+    "route_mode": "Prepaid",
+    "slug": "stealth"
   },
   "stepfun": {
     "card_version": 2,

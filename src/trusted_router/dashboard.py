@@ -169,7 +169,9 @@ from trusted_router.provider_contract import (
 )
 from trusted_router.provider_contracts import (
     CONFIDENTIAL_AI_MODEL,
+    DEEPSEEK_FLASH_1214,
     INPUT_ONLY_PROVIDER_MODELS,
+    MAPLE_UNCENSORED_1214_MODEL_ID,
     PHALA_QWEN_EMBED,
 )
 from trusted_router.provider_lifecycle import provider_pricing_schedule
@@ -230,6 +232,33 @@ MODEL_SEO_SECTION_LABELS: dict[str, str] = {
 }
 MODEL_PERFORMANCE_INDEX_MIN_SAMPLES = 20
 PROVIDER_PERFORMANCE_INDEX_MIN_SAMPLES = 20
+# Exact catalog relationships, not prefix matches: different releases and
+# models with "fast" in their names must not silently join a comparison.
+_SPEED_TIERS = {
+    DEEPSEEK_FLASH_1214: ("fast", "ultrafast", "ultra", "ultra-chat", "us"),
+    "deepseek/deepseek-v4.1-flash": ("fast",),
+    "deepseek/deepseek-v4.1-flash-1017": ("fast",),
+    "deepseek/deepseek-v4-flash-0731": ("fast",),
+    "google/gemma-4-31b-it": ("turbo", "ultra"),
+    "meta-llama/llama-3.3-70b-instruct": ("turbo", "fp8-fast"),
+    "moonshotai/kimi-k3": ("fast",),
+    "moonshotai/kimi-k3.1-pro": ("ultra", "ultrafast", "us"),
+    "openai/gpt-oss-120b": ("ultra",),
+    "z-ai/glm-5.2": ("fast",),
+    "z-ai/glm-5.3": ("fast", "ultra-chat"),
+    "z-ai/glm-5.3-flash": ("ultra", "ultra-chat"),
+}
+_TIER_NAMES = {"us": "US", "fp8-fast": "FP8 Fast", "ultra-chat": "Ultra Chat"}
+_SPEED_VARIANTS = {
+    f"{base}-{tier}": (base, _TIER_NAMES.get(tier, tier.title()))
+    for base, tiers in _SPEED_TIERS.items() for tier in tiers
+}
+_SPEED_VARIANTS["deepseek/deepseek-v4-1-flash-1017-ultrafast"] = ("deepseek/deepseek-v4.1-flash-1017", "Ultrafast")
+_RELATED_TUNES = {
+    MAPLE_UNCENSORED_1214_MODEL_ID: (DEEPSEEK_FLASH_1214, "Uncensored"),
+    "lyber/deepseek-v4.1-flash-1214-abliterated": (DEEPSEEK_FLASH_1214, "Abliterated"),
+}
+_COMPARISON_PARENT = {key: parent for key, (parent, _) in (_SPEED_VARIANTS | _RELATED_TUNES).items()}
 # Keep these search-visible comparisons linked as the catalog's route counts
 # change. Only include pairs whose two public listings still exist.
 SEARCH_COMPARISONS = (
@@ -1711,7 +1740,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "docs/opencode": PublicPage(
         template="public/opencode.html",
         title="OpenCode with TrustedRouter: API key, models and config",
-        description="Set up OpenCode with TrustedRouter: API keys, seven built-in aliases, model limits, V2 and 1.x configs, and switching from OpenRouter.",
+        description="Set up OpenCode with TrustedRouter: API keys, full-catalog model discovery, seven built-in aliases, V2 and 1.x configs, and OpenRouter switching.",
         faq_items=(
             ("How do I connect a TrustedRouter API key in OpenCode?",
              "Create a key at Console → API Keys, run /connect, choose TrustedRouter, "
@@ -1720,6 +1749,11 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ("Why is the OpenCode selector trustedrouter/trustedrouter/zdr?",
              "The first trustedrouter is the OpenCode provider ID. Everything after "
              "the first slash is the TrustedRouter model ID, trustedrouter/zdr."),
+            ("How do I see every TrustedRouter model in OpenCode?",
+             "On OpenCode 2.6 or later, add a discovery block with format openrouter "
+             "and path /v1/models to the trustedrouter provider in opencode.jsonc, "
+             "then restart OpenCode. The model list then shows every text-output model. "
+             "Earlier versions need each model added to the models map."),
         ),
     ),
     "docs/opencode-deepseek": PublicPage(
@@ -5429,6 +5463,19 @@ def public_leaderboard_html(settings: Settings, snapshot: dict[str, object]) -> 
     `snapshot` is the output of `aggregate_leaderboard()` plus a `generated_at`
     timestamp. Model links use the same performance window as the sitemap.
     """
+    by_model = _performance_by_model(settings)
+    hrefs = _indexable_performance_hrefs(by_model)
+    comparisons = []
+    for mid, href in hrefs.items():
+        host_count = sum(_measured_throughput(row) is not None for row in by_model[mid])
+        if host_count >= 2:
+            comparisons.append((href, _seo_model_name(MODELS[mid]), host_count))
+    comparisons.sort(key=lambda item: (-item[2], item[1]))
+    # A provider-specific tier often has no standalone comparison. Link to
+    # the comparison that actually includes it, not a noindex detail page.
+    for variant, parent in _COMPARISON_PARENT.items():
+        if parent in hrefs and variant in by_model and _public_comparison_model(variant):
+            hrefs[variant] = hrefs[parent]
     return (
         _env()
         .get_template("public/leaderboard.html")
@@ -5443,7 +5490,8 @@ def public_leaderboard_html(settings: Settings, snapshot: dict[str, object]) -> 
             ),
             page_kind="leaderboard",
             snapshot=validated_model_snapshot(snapshot),
-            performance_hrefs=_performance_hrefs(settings),
+            performance_hrefs=hrefs,
+            speed_comparisons=comparisons,
             json_ld_blob=_json_ld_graph(
                 settings,
                 _breadcrumb_node(settings, (("Home", "/"), ("Leaderboard", "/leaderboard"))),
@@ -6240,11 +6288,20 @@ def _performance_rows(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     return [dict(row, provider=slug) for slug, row in hosts.items()]
 
 
+def _public_comparison_model(model_id: str) -> bool:
+    model = MODELS.get(model_id)
+    return bool(model and is_publicly_listed(model) and not is_listing_alias(model_id, MODELS))
+
+
 def _model_performance_snapshot(
     model_id: str, *, test_mode: bool,
-) -> tuple[list[dict[str, Any]], str, datetime | None]:
+) -> tuple[dict[str, list[dict[str, Any]]], str, datetime | None]:
     snapshot, window = performance_snapshot(test_mode=test_mode)
-    rows = _performance_rows(row for row in snapshot["models"] if row["model"] == model_id)
+    related = {child for child, parent in _COMPARISON_PARENT.items() if parent == model_id}
+    if model_id in _COMPARISON_PARENT:
+        related.add(_COMPARISON_PARENT[model_id])
+    selected = {model_id} | {key for key in related if _public_comparison_model(key)}
+    rows = _group_performance_rows(row for row in snapshot["models"] if row["model"] in selected)
     return rows, window, snapshot_time_utc(snapshot.get("generated_at"))
 
 
@@ -6279,7 +6336,10 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
     section_url = f"https://{settings.trusted_domain}{section_path}"
     label = MODEL_SEO_SECTION_LABELS[section]
     seo_name = _seo_model_name(model)
+    by_model = None
+    exact: list[dict[str, Any]] = []
     measured: list[dict[str, Any]] = []
+    tunes: list[dict[str, Any]] = []
     measured_hosts = 0
     performance_summary = None
     speed_rows = []
@@ -6287,11 +6347,20 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
     snapshot_at = None
     window = None
     if section == "performance":
-        measured, window, generated_at = _model_performance_snapshot(model.id, test_mode=test_mode)
-        measured_hosts = sum(
-            _sample_count(row) > 0 or int(row.get("throughput_sample_count") or 0) > 0
-            for row in measured
-        )
+        by_model, window, generated_at = _model_performance_snapshot(model.id, test_mode=test_mode)
+        exact = by_model.get(model.id, [])
+        measured = list(exact)
+        for child, rows in by_model.items():
+            if _COMPARISON_PARENT.get(child) != model.id:
+                continue
+            if child in _RELATED_TUNES:
+                tunes.extend(dict(row, tier=_RELATED_TUNES[child][1]) for row in rows)
+            else:
+                measured.extend(dict(row, tier=_SPEED_VARIANTS[child][1]) for row in rows)
+        measured_hosts = len({
+            row["provider"] for row in measured
+            if _sample_count(row) > 0 or int(row.get("throughput_sample_count") or 0) > 0
+        })
         # Stable sorting leaves routes without sufficient throughput evidence
         # in their original order, after the measured comparison routes.
         measured = sorted(measured, key=lambda row: -(_measured_throughput(row) or 0))
@@ -6303,10 +6372,12 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
         performance_summary = _model_speed_summary(model, measured, speed_rows, completion_rows)
         if generated_at is not None:
             snapshot_at = generated_at.strftime("%Y-%m-%d %H:%M UTC")
-    section_indexable = _model_section_indexable(model, section, measured)
+    # Sibling routes never confer indexability or change the exact model's
+    # endpoint statistics. The sitemap uses the same exact-model rule.
+    section_indexable = _model_section_indexable(model, section, exact)
     model_view = _model_detail_view(
         model, active_section=section, test_mode=test_mode,
-        performance_rows=measured if section == "performance" else None,
+        performance_by_model=by_model,
     )
     hero_label, hero_pitch = _model_hero(model, model_view)
     if section == "pricing" and (example := _pricing_example(model)):
@@ -6322,7 +6393,10 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
                 f"{seo_name} speed by provider | TrustedRouter"
                 if section == "performance" else f"{seo_name} {label} | TrustedRouter"
             ),
-            heading=f"{model.name} {label}",
+            heading=(
+                f"{_hero_model_name(model)} speed by provider"
+                if section_indexable and len(speed_rows) >= 2 else f"{model.name} {label}"
+            ),
             hero_label=hero_label,
             hero_pitch=hero_pitch,
             free_hero=hero_label == HERO_FREE_TO_START,
@@ -6333,6 +6407,9 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
             benchmark_links=_benchmark_links(model),
             benchmark_scores=scores_for_model(model.id),
             measured=measured,
+            has_tiers=len(measured) > len(exact),
+            related_tunes=tunes,
+            comparison_url=section_url if section_indexable and section == "performance" else None,
             performance_summary=performance_summary,
             measured_throughput=_measured_throughput,
             has_measured_completion=_has_measured_completion,
@@ -6505,15 +6582,22 @@ def sitemap_providers_xml(settings: Settings) -> str:
 
 def _performance_by_model(settings: Settings) -> dict[str, list[dict[str, Any]]]:
     snapshot, _ = performance_snapshot(test_mode=settings.environment == "test")
+    return _group_performance_rows(snapshot["models"])
+
+
+def _group_performance_rows(rows: Iterable[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     by_model: dict[str, list[dict[str, Any]]] = {}
-    for row in snapshot["models"]:
+    for row in rows:
         by_model.setdefault(row["model"], []).append(row)
     return {model_id: _performance_rows(rows) for model_id, rows in by_model.items()}
 
 
 def _performance_hrefs(settings: Settings) -> dict[str, str]:
     """Resolve eligible destinations once for a page listing multiple models."""
-    by_model = _performance_by_model(settings)
+    return _indexable_performance_hrefs(_performance_by_model(settings))
+
+
+def _indexable_performance_hrefs(by_model: dict[str, list[dict[str, Any]]]) -> dict[str, str]:
     if not by_model:
         return {}
     return {
@@ -7788,7 +7872,7 @@ def _model_detail_view(
     active_section: str | None = None,
     test_mode: bool = False,
     include_section_links: bool = True,
-    performance_rows: list[dict[str, Any]] | None = None,
+    performance_by_model: dict[str, list[dict[str, Any]]] | None = None,
     credits_endpoints: Sequence[ModelEndpoint] | None = None,
 ) -> dict[str, object]:
     """`credits_endpoints` lets a caller that already holds the model's
@@ -7816,9 +7900,10 @@ def _model_detail_view(
     endpoint_views: list[dict[str, object]] = []
     # Reuse the bounded, precomputed leaderboard snapshot; never probe a
     # provider or scan request storage while rendering a model page.
-    measured_rows = performance_rows
-    if measured_rows is None:
-        measured_rows = measured_for_model(model.id, test_mode=test_mode)
+    measured_rows = (
+        performance_by_model.get(model.id, []) if performance_by_model is not None
+        else measured_for_model(model.id, test_mode=test_mode)
+    )
     measured_by_provider = {str(row.get("provider")): row for row in measured_rows}
     for endpoint in endpoints:
         ep_provider = PROVIDERS.get(endpoint.provider)
@@ -7873,7 +7958,7 @@ def _model_detail_view(
         active_section=active_section,
         include_sections=not is_meta and include_section_links,
         test_mode=test_mode,
-        performance_rows=performance_rows,
+        performance_by_model=performance_by_model,
     )
     return {
         "id": model.id,
@@ -7890,6 +7975,9 @@ def _model_detail_view(
         "prompt_price": fetch_price_label() if model.id == FETCH_MODEL_ID else transcription.price_label if transcription else speech.non_token_price_label if speech and not speech.token_billed else _price(model.prompt_price_microdollars_per_million_tokens),
         "cached_prompt_price": (
             "Not applicable" if speech or transcription or model.id == FETCH_MODEL_ID else "selected route" if is_meta else _cached_prompt_price_range(endpoints)
+        ),
+        "cached_prompt_microdollars": (
+            [] if speech or transcription or model.id == FETCH_MODEL_ID or is_meta else _cached_prompt_prices(endpoints)
         ),
         "completion_price": "Included" if transcription or (speech and not speech.token_billed) or model.id == FETCH_MODEL_ID else _price(
             model.completion_price_microdollars_per_million_tokens,
@@ -7965,7 +8053,7 @@ def _model_section_links(
     active_section: str | None,
     include_sections: bool = True,
     test_mode: bool,
-    performance_rows: list[dict[str, Any]] | None,
+    performance_by_model: dict[str, list[dict[str, Any]]] | None,
 ) -> list[dict[str, object]]:
     links: list[dict[str, object]] = [
         {
@@ -7979,8 +8067,14 @@ def _model_section_links(
     model = MODELS.get(model_id)
     if model is None:
         return links
-    if performance_rows is None:
-        performance_rows, _, _ = _model_performance_snapshot(model_id, test_mode=test_mode)
+    if performance_by_model is None:
+        performance_by_model, _, _ = _model_performance_snapshot(model_id, test_mode=test_mode)
+    performance_rows = performance_by_model.get(model_id, [])
+    parent = _COMPARISON_PARENT.get(model_id)
+    if parent and parent in performance_by_model and _model_section_indexable(
+        MODELS[parent], "performance", performance_by_model[parent],
+    ):
+        links.append({"label": "Compare all tiers", "href": f"/models/{parent}/performance", "active": False})
     for section in MODEL_SEO_SECTIONS:
         if section != active_section and not _model_section_indexable(model, section, performance_rows):
             continue
@@ -8038,7 +8132,8 @@ def _model_speed_summary(
     def host(row: Mapping[str, Any]) -> str:
         slug = str(row["provider"])
         provider = _public_provider(slug)
-        return provider.name if provider else slug
+        name = provider.name if provider else slug
+        return f"{name} ({row['tier']})" if row.get("tier") else name
 
     summary = ""
     if len(speed_rows) >= 2:
@@ -8194,12 +8289,14 @@ def _model_section_json_ld(
     ]
     if section == "performance":
         sample_count = sum(_sample_count(row) for row in measured)
+        speed_count = sum(_sample_count(row, "throughput_sample_count") for row in measured)
         nodes.append(
             _dataset_node(
                 name=f"{model.name} TrustedRouter performance measurements",
                 description=(
                     f"Measured TTFT, throughput, and uptime for {model.name} "
-                    f"across TrustedRouter provider routes. Current sample count: {sample_count}."
+                    f"across TrustedRouter provider routes. {speed_count} throughput samples "
+                    f"and {sample_count} availability samples."
                 ),
                 url=section_url,
                 keywords=("LLM latency", model.name, "provider performance"),
@@ -8208,8 +8305,8 @@ def _model_section_json_ld(
     return _json_ld_graph(settings, *nodes)
 
 
-def _sample_count(row: Mapping[str, object]) -> int:
-    value = row.get("sample_count")
+def _sample_count(row: Mapping[str, object], key: str = "sample_count") -> int:
+    value = row.get(key)
     if isinstance(value, bool):
         return int(value)
     if isinstance(value, int):
@@ -8745,6 +8842,25 @@ def _compare_dollars(microdollars: int) -> str:
     return f"${value.normalize():f}"
 
 
+def _compare_cents(microdollars: int) -> str:
+    """A per-1M price rounded to cents. A price under one cent reads "under $0.01", never $0.00."""
+    if microdollars <= 0:
+        return "$0"
+    value = Decimal(microdollars) / Decimal(MICRODOLLARS_PER_DOLLAR)
+    if value < Decimal("0.01"):
+        return "under $0.01"
+    return f"${value.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)}"
+
+
+def _compare_cached_price(view: Mapping[str, object]) -> str:
+    """Cached input for the compare table: the route range in cents. Exact rates stay on the model page."""
+    prices = cast(list[int], view.get("cached_prompt_microdollars") or [])
+    if not prices:
+        return str(view.get("cached_prompt_price") or "")
+    short_low, short_high = _compare_cents(min(prices)), _compare_cents(max(prices))
+    return short_low if short_low == short_high else f"{short_low} to {short_high}"
+
+
 def _compare_tokens(count: int) -> str:
     if count >= 1_000:
         thousands = round(count / 1_000)
@@ -8877,7 +8993,7 @@ def _comparison_board(
     if both_routed:
         add(
             "rates",
-            "Input / output, 1M",
+            "Input / output per 1M tokens",
             tuple(
                 cell(
                     f"{_compare_dollars(cast(ModelEndpoint, route).prompt_price_microdollars_per_million_tokens)}"
@@ -8886,15 +9002,15 @@ def _comparison_board(
                 for route in routes
             ),
         )
-    cached = tuple(str(view.get("cached_prompt_price") or "") for view in views)
+    cached = tuple(_compare_cached_price(view) for view in views)
     if any(cached):
-        add("cached", "Cached input", tuple(cell(value) if value else cell("Unlisted", muted=True) for value in cached))
+        add("cached", "Cached input per 1M tokens", tuple(cell(value) if value else cell("Unlisted", muted=True) for value in cached))
     contexts = tuple(model.context_length or None for model in models)
     add(
         "context",
         "Context window",
         tuple(
-            cell(_compare_tokens(length), f"{length:,} tokens") if length else cell("Unlisted", muted=True)
+            cell(_compare_tokens(length)) if length else cell("Unlisted", muted=True)
             for length in contexts
         ),
         contexts,
@@ -8939,11 +9055,11 @@ def _comparison_board(
     privacy_cells = []
     for summary in (comparison["left_privacy"], comparison["right_privacy"]):
         if str(summary).startswith("has Verified"):
-            privacy_cells.append(cell("", "E2EE and zero retention route", badge="Verified"))
+            privacy_cells.append(cell("", "Encrypted end to end, zero data retention", badge="Confidential"))
         elif summary == "has provider TEE claim":
             privacy_cells.append(cell("Provider TEE claim"))
         elif summary == "has ZDR route":
-            privacy_cells.append(cell("Zero retention route"))
+            privacy_cells.append(cell("", "Zero data retention route", badge="ZDR"))
         else:
             privacy_cells.append(cell("Varies by provider", muted=True))
     add("privacy", "Privacy", tuple(privacy_cells))

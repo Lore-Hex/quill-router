@@ -9,12 +9,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"cloud.google.com/go/spanner"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
@@ -43,8 +45,51 @@ func (l *lines) with(s string) []string {
 	return out
 }
 
-// within runs f, and fails the test if it has not returned by d.
-func within(t *testing.T, d time.Duration, what string, f func()) {
+// guard is a real time that no passing test comes near.
+const guard = 2 * time.Minute
+
+// atOnce is what ch gives in a bubble with no time passing. A plain receive
+// would let the bubble's clock run on to whatever made ch wait.
+func atOnce[T any](t *testing.T, what string, ch <-chan T) T {
+	t.Helper()
+	synctest.Wait()
+	select {
+	case v := <-ch:
+		return v
+	default:
+	}
+	t.Fatalf("%s: not at once", what)
+	panic("unreachable")
+}
+
+// noTime is for a bubble: f returns with no time gone by. Unlike atOnce, it
+// does for a goroutine that still waits for a mutex, which a bubble never
+// takes for idle.
+func noTime(t *testing.T, what string, f func()) {
+	t.Helper()
+	began := time.Now()
+	f()
+	if took := time.Since(began); took != 0 {
+		t.Fatalf("%s took %v, want no time", what, took)
+	}
+}
+
+// bubbled is f in a bubble, for a subtest.
+func bubbled(f func(*testing.T)) func(*testing.T) {
+	return func(t *testing.T) { bubble.Test(t, f) }
+}
+
+// instant is f in a bubble, for a subtest, and requires that it takes no
+// time from its start to its end: a step that waits, however briefly, fails.
+func instant(f func(*testing.T)) func(*testing.T) {
+	return bubbled(func(t *testing.T) {
+		t.Helper()
+		noTime(t, t.Name(), func() { f(t) })
+	})
+}
+
+// within runs f, and fails the test if it hangs.
+func within(t *testing.T, what string, f func()) {
 	t.Helper()
 	done := make(chan struct{})
 	go func() {
@@ -53,8 +98,8 @@ func within(t *testing.T, d time.Duration, what string, f func()) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(d):
-		t.Fatalf("%s did not return within %v", what, d)
+	case <-time.After(guard):
+		t.Fatalf("%s did not return", what)
 	}
 }
 
@@ -152,66 +197,68 @@ func (b *blocking) StageRecords(ctx context.Context, _ []store.StagedRecord) ([]
 // run out, though the call itself would wait for ever, with the deadline's
 // error, and the failure is logged by its class alone.
 func TestEveryStoreCallHasADeadline(t *testing.T) {
-	const d = 20 * time.Millisecond
-	b, l := &blocking{}, &lines{}
-	bd := bound{d: d, j: newJournal(l.logf)}
-	rs, ts := boundStore{s: b, bound: bd}, boundTickStore{s: b, bound: bd}
-	ps, ss := boundPendingStore{s: b, bound: bd}, boundStagingStore{s: b, bound: bd}
-	ref := store.LeaseRef{Workspace: "ws-secret", LeaseID: "lease-1"}
-	ctx := context.Background()
-	calls := map[string]func() error{
-		"runtime FindLease":      func() error { _, err := rs.FindLease(ctx, "lease-1"); return err },
-		"runtime Load":           func() error { _, err := rs.Load(ctx, ref); return err },
-		"runtime ReadLease":      func() error { _, _, err := rs.ReadLease(ctx, ref); return err },
-		"runtime LoadWinners":    func() error { _, _, err := rs.LoadWinners(ctx, ref); return err },
-		"runtime Commit":         func() error { _, _, err := rs.Commit(ctx, nil); return err },
-		"runtime StopForGap":     func() error { _, _, err := rs.StopForGap(ctx, ref, 1, 2); return err },
-		"runtime ReadDrainSince": func() error { _, _, err := rs.ReadDrainSince(ctx, ref, time.Time{}); return err },
-		"runtime Reap": func() error {
-			_, _, err := rs.Reap(ctx, ref, 1, time.Time{}, store.ReapRow{})
-			return err
-		},
-		"runtime CloseLease": func() error {
-			_, err := rs.CloseLease(ctx, ref, 1, time.Time{}, time.Time{})
-			return err
-		},
-		"runtime ScanUnretired":      func() error { _, err := rs.ScanUnretired(ctx, store.LeaseRef{}, 1); return err },
-		"runtime RetireLease":        func() error { _, err := rs.RetireLease(ctx, ref); return err },
-		"ticker ScanExpired":         func() error { _, _, err := ts.ScanExpired(ctx, time.Time{}, 1); return err },
-		"ticker AuditorMarkDraining": func() error { _, _, err := ts.AuditorMarkDraining(ctx, ref, time.Time{}); return err },
-		"ticker ScanDraining":        func() error { _, err := ts.ScanDraining(ctx, "r", ref, 1); return err },
-		"pending PendingPacks":       func() error { _, err := ps.PendingPacks(ctx, store.PendingPack{}, 1); return err },
-		"pending LoadWinners":        func() error { _, _, err := ps.LoadWinners(ctx, ref); return err },
-		"pending ReadStagedBatch":    func() error { _, err := ps.ReadStagedBatch(ctx); return err },
-		"pending WriteRecords":       func() error { return ps.WriteRecords(ctx, nil) },
-		"pending MarkPackDone":       func() error { _, err := ps.MarkPackDone(ctx, ref, 1); return err },
-		"pending DropStaged":         func() error { return ps.DropStaged(ctx) },
-		"pending RetiredStaged":      func() error { _, err := ps.RetiredStaged(ctx, 1); return err },
-		"stager FindLease":           func() error { _, err := ss.FindLease(ctx, "lease-1"); return err },
-		"stager StageRecords": func() error {
-			_, err := ss.StageRecords(ctx, []store.StagedRecord{{Ref: ref}})
-			return err
-		},
-	}
-	// Every method of every store interface is called.
-	if n := 11 + 3 + 7 + 2; len(calls) != n {
-		t.Fatalf("%d calls, of %d", len(calls), n)
-	}
-	for name, call := range calls {
-		var err error
-		within(t, 5*time.Second, name, func() { err = call() })
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("%s: %v", name, err)
+	bubble.Test(t, func(t *testing.T) {
+		const d = 20 * time.Millisecond
+		b, l := &blocking{}, &lines{}
+		bd := bound{d: d, j: newJournal(l.logf)}
+		rs, ts := boundStore{s: b, bound: bd}, boundTickStore{s: b, bound: bd}
+		ps, ss := boundPendingStore{s: b, bound: bd}, boundStagingStore{s: b, bound: bd}
+		ref := store.LeaseRef{Workspace: "ws-secret", LeaseID: "lease-1"}
+		ctx := context.Background()
+		calls := map[string]func() error{
+			"runtime FindLease":      func() error { _, err := rs.FindLease(ctx, "lease-1"); return err },
+			"runtime Load":           func() error { _, err := rs.Load(ctx, ref); return err },
+			"runtime ReadLease":      func() error { _, _, err := rs.ReadLease(ctx, ref); return err },
+			"runtime LoadWinners":    func() error { _, _, err := rs.LoadWinners(ctx, ref); return err },
+			"runtime Commit":         func() error { _, _, err := rs.Commit(ctx, nil); return err },
+			"runtime StopForGap":     func() error { _, _, err := rs.StopForGap(ctx, ref, 1, 2); return err },
+			"runtime ReadDrainSince": func() error { _, _, err := rs.ReadDrainSince(ctx, ref, time.Time{}); return err },
+			"runtime Reap": func() error {
+				_, _, err := rs.Reap(ctx, ref, 1, time.Time{}, store.ReapRow{})
+				return err
+			},
+			"runtime CloseLease": func() error {
+				_, err := rs.CloseLease(ctx, ref, 1, time.Time{}, time.Time{})
+				return err
+			},
+			"runtime ScanUnretired":      func() error { _, err := rs.ScanUnretired(ctx, store.LeaseRef{}, 1); return err },
+			"runtime RetireLease":        func() error { _, err := rs.RetireLease(ctx, ref); return err },
+			"ticker ScanExpired":         func() error { _, _, err := ts.ScanExpired(ctx, time.Time{}, 1); return err },
+			"ticker AuditorMarkDraining": func() error { _, _, err := ts.AuditorMarkDraining(ctx, ref, time.Time{}); return err },
+			"ticker ScanDraining":        func() error { _, err := ts.ScanDraining(ctx, "r", ref, 1); return err },
+			"pending PendingPacks":       func() error { _, err := ps.PendingPacks(ctx, store.PendingPack{}, 1); return err },
+			"pending LoadWinners":        func() error { _, _, err := ps.LoadWinners(ctx, ref); return err },
+			"pending ReadStagedBatch":    func() error { _, err := ps.ReadStagedBatch(ctx); return err },
+			"pending WriteRecords":       func() error { return ps.WriteRecords(ctx, nil) },
+			"pending MarkPackDone":       func() error { _, err := ps.MarkPackDone(ctx, ref, 1); return err },
+			"pending DropStaged":         func() error { return ps.DropStaged(ctx) },
+			"pending RetiredStaged":      func() error { _, err := ps.RetiredStaged(ctx, 1); return err },
+			"stager FindLease":           func() error { _, err := ss.FindLease(ctx, "lease-1"); return err },
+			"stager StageRecords": func() error {
+				_, err := ss.StageRecords(ctx, []store.StagedRecord{{Ref: ref}})
+				return err
+			},
 		}
-	}
-	for _, line := range l.with("auditor: spanner") {
-		if !strings.HasSuffix(line, "failed: DeadlineExceeded") || strings.Contains(line, "ws-secret") {
-			t.Fatalf("the line %q", line)
+		// Every method of every store interface is called.
+		if n := 11 + 3 + 7 + 2; len(calls) != n {
+			t.Fatalf("%d calls, of %d", len(calls), n)
 		}
-	}
-	if got := l.with("spanner commit failed"); len(got) != 1 {
-		t.Fatalf("the commit's lines: %q", got)
-	}
+		for name, call := range calls {
+			began := time.Now()
+			err := call()
+			if took := time.Since(began); !errors.Is(err, context.DeadlineExceeded) || took != d {
+				t.Fatalf("%s: %v after %v, want its deadline after %v", name, err, took, d)
+			}
+		}
+		for _, line := range l.with("auditor: spanner") {
+			if !strings.HasSuffix(line, "failed: DeadlineExceeded") || strings.Contains(line, "ws-secret") {
+				t.Fatalf("the line %q", line)
+			}
+		}
+		if got := l.with("spanner commit failed"); len(got) != 1 {
+			t.Fatalf("the commit's lines: %q", got)
+		}
+	})
 }
 
 // TestTheStagerHasADeadline: the stager's store is under StoreDeadline.
@@ -259,21 +306,9 @@ func TestFailuresAreLoggedAtMostEveryPeriod(t *testing.T) {
 	}
 }
 
-// hanging is the fixture's store with a commit that waits: hang commits
-// wait until their context ends; with wedge set, every commit waits until
-// it is closed, whatever its context; with slow set, every commit takes
-// that long first. Every other call, and every commit not made to wait,
-// runs under relaxed: the runtime's deadline, which a test shortens for
-// the commit it makes hang, does not bound the emulator's own calls.
-type hanging struct {
-	*flaky
-	hang  atomic.Int32
-	wedge chan struct{}
-	slow  time.Duration
-	// entered, when set, is closed as the first wedged commit begins.
-	entered chan struct{}
-	enter   sync.Once
-}
+// hanging is the fixture's store, its every call under relaxed: a deadline
+// that a test shortens does not bound the emulator's own calls.
+type hanging struct{ *flaky }
 
 // setupBound bounds each of the emulator's calls the tests make through
 // hanging, in place of the runtime's deadline.
@@ -292,18 +327,6 @@ func relaxed(ctx context.Context) (context.Context, context.CancelFunc) {
 }
 
 func (h *hanging) Commit(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error) {
-	if h.wedge != nil {
-		if h.entered != nil {
-			h.enter.Do(func() { close(h.entered) })
-		}
-		<-h.wedge
-		return nil, time.Time{}, errInjected
-	}
-	if h.hang.Add(-1) >= 0 {
-		<-ctx.Done()
-		return nil, time.Time{}, ctx.Err()
-	}
-	time.Sleep(h.slow)
 	ctx, cancel := relaxed(ctx)
 	defer cancel()
 	return h.flaky.Commit(ctx, reqs)
@@ -371,33 +394,67 @@ func (h *hanging) RetireLease(ctx context.Context, ref store.LeaseRef) (store.Re
 	return h.flaky.RetireLease(ctx, ref)
 }
 
+// offline is a runtime on a store in memory, with n leases of 1,000 open,
+// its clock the bubble's.
+func offline(t *testing.T, n int, changes ...func(*Config)) (*Runtime, *memStore, []store.LeaseRef) {
+	t.Helper()
+	ms, began := newMemStore(), time.Now()
+	ms.now = func() time.Time { return start.Add(time.Second + time.Since(began)) }
+	var refs []store.LeaseRef
+	for i := range n {
+		refs = append(refs, store.LeaseRef{Workspace: "ws", LeaseID: fmt.Sprintf("lease-%d", i)})
+		ms.addLease(store.Lease{Ref: refs[i], State: "open", Allocation: 1000, Granted: 1000})
+	}
+	rt, _, _ := newOfflineRuntime(t, ms, &fakeClock{}, append([]func(*Config){func(c *Config) { c.Clock = ms.now }},
+		changes...)...)
+	return rt, ms, refs
+}
+
 // TestACommitThatHangsEndsAtItsDeadline: a commit held on the client's
 // side returns once its deadline has run out, as one whose outcome is
 // unknown: the round goes on, the lease is read again, and the next round
-// commits and acknowledges its records, with nothing booked twice. The
-// short deadline reaches the hung commit alone; the emulator's own calls
-// run under setupBound, and the setup under a guard of its own.
+// commits and acknowledges its records, with nothing booked twice.
 func TestACommitThatHangsEndsAtItsDeadline(t *testing.T) {
-	f := newRuntimeFixture(t)
-	h, l := &hanging{flaky: f.store}, &lines{}
-	h.hang.Store(1)
-	rt := f.runtime(func(c *Config) { c.Store, c.deadline, c.logf = h, 100*time.Millisecond, l.logf })
-	ds := []*fakeDelivery{on(t, f.ref, settle(1, "a", 40, 0)), on(t, f.ref, settle(2, "b", 7, 0))}
-	within(t, 2*setupBound, "the setup", func() { handleAll(rt, ds...) })
-	within(t, 2*setupBound, "a round whose commit hangs", func() { round(rt) })
-	if got := acks(ds...); !slices.Equal(got, []int{0, 0}) {
-		t.Fatalf("acknowledged after a commit that ran out of time: %v", got)
-	}
-	if got := l.with("auditor: spanner commit failed: DeadlineExceeded"); len(got) != 1 {
-		t.Fatalf("logged %q", l.got)
-	}
-	within(t, 2*setupBound, "the next round", func() { round(rt) })
-	if got := acks(ds...); !slices.Equal(got, []int{1, 1}) {
-		t.Fatalf("acknowledged after the next round: %v", got)
-	}
-	if l := f.loaded(); l.Lease.AppliedSeq != 2 || l.Lease.Consumed != 47 || l.Lease.CommitVersion != 1 {
-		t.Fatalf("the lease: %+v", l.Lease)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		l, began := &lines{}, time.Now()
+		rt, ms, refs := offline(t, 1, func(c *Config) { c.deadline, c.logf = 100*time.Millisecond, l.logf })
+		hang := true
+		ms.onCommit = func(ctx context.Context, _ []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
+			if !hang {
+				return nil, time.Time{}, nil, false
+			}
+			hang = false
+			<-ctx.Done()
+			return nil, time.Time{}, ctx.Err(), true
+		}
+		ds := []*fakeDelivery{on(t, refs[0], settle(1, "a", 40, 0)), on(t, refs[0], settle(2, "b", 7, 0))}
+		handleAll(rt, ds...)
+		round(rt)
+		// The hang is all that takes time, here and to the test's end.
+		if took := time.Since(began); took != 100*time.Millisecond {
+			t.Fatalf("a round whose commit hangs took %v, want its deadline, 100ms", took)
+		}
+		if got := acks(ds...); !slices.Equal(got, []int{0, 0}) {
+			t.Fatalf("acknowledged after a commit that ran out of time: %v", got)
+		}
+		if got := l.with("auditor: spanner commit failed: DeadlineExceeded"); len(got) != 1 {
+			t.Fatalf("logged %q", l.got)
+		}
+		round(rt)
+		if took := time.Since(began); took != 100*time.Millisecond {
+			t.Fatalf("the next round took %v", took-100*time.Millisecond)
+		}
+		if got := acks(ds...); !slices.Equal(got, []int{1, 1}) {
+			t.Fatalf("acknowledged after the next round: %v", got)
+		}
+		if n := ms.getLoadCalls(); n != 2 {
+			t.Fatalf("the lease was read %d times, want once more after its commit failed", n)
+		}
+		if l, _, money, _ := ms.snapshot(refs[0]); l.AppliedSeq != 2 || l.CommitVersion != 1 ||
+			!slices.Equal(money, []store.MoneyOp{{Book: true, Charge: 40}, {Book: true, Charge: 7}}) {
+			t.Fatalf("the lease: %+v, its money %+v", l, money)
+		}
+	})
 }
 
 // TestASlowRoundIsLogged: a round of commits past SlowCommitRound is
@@ -419,25 +476,48 @@ func TestASlowRoundIsLogged(t *testing.T) {
 // records it held, and returns ErrCommitStalled without waiting for the
 // round, so the process can exit and the other members take its leases.
 func TestAWedgedRoundFailsTheMember(t *testing.T) {
-	f := newRuntimeFixture(t)
-	h, l := &hanging{flaky: f.store, wedge: make(chan struct{})}, &lines{}
-	t.Cleanup(func() { close(h.wedge) })
-	rt := f.runtime(func(c *Config) {
-		c.Store, c.CommitEvery, c.stall, c.logf, c.calls = h, 5*time.Millisecond, 300*time.Millisecond, l.logf, newInFlight()
+	bubble.Test(t, func(t *testing.T) {
+		l, w := &lines{}, newWedged(t)
+		rt, ms, refs := offline(t, 1, func(c *Config) {
+			c.CommitEvery, c.stall, c.logf = 5*time.Millisecond, 300*time.Millisecond, l.logf
+		})
+		ms.onCommit = w.commit
+		d := on(t, refs[0], settle(1, "a", 40, 0))
+		src := &endingSource{d: d}
+		began := time.Now()
+		err := rt.Run(context.Background(), src)
+		// The watchdog looks four times a limit: at 300 ms the commit, begun
+		// at 5 ms, is not past it.
+		if took := time.Since(began); !errors.Is(err, ErrCommitStalled) || took != 375*time.Millisecond {
+			t.Fatalf("Run returned %v after %v, want 375ms", err, took)
+		}
+		if !src.ended.Load() || d.acked() != 0 {
+			t.Fatalf("the source's context ended %v; the record acknowledged %d times", src.ended.Load(), d.acked())
+		}
+		if got := l.with("auditor: a spanner commit has been under way "); len(got) != 1 ||
+			!strings.Contains(got[0], " under way 370ms, past 300ms") {
+			t.Fatalf("logged %q", l.got)
+		}
 	})
-	d := on(t, f.ref, settle(1, "a", 40, 0))
-	src := &endingSource{d: d}
-	var err error
-	within(t, 20*time.Second, "Run with a wedged round", func() { err = rt.Run(context.Background(), src) })
-	if !errors.Is(err, ErrCommitStalled) {
-		t.Fatalf("Run returned %v", err)
-	}
-	if !src.ended.Load() || d.acked() != 0 {
-		t.Fatalf("the source's context ended %v; the record acknowledged %d times", src.ended.Load(), d.acked())
-	}
-	if got := l.with("auditor: a spanner commit has been under way "); len(got) != 1 {
-		t.Fatalf("logged %q", l.got)
-	}
+}
+
+// wedged is a commit that waits until the test ends, whatever its context.
+// It closes entered as the first begins.
+type wedged struct {
+	until, entered chan struct{}
+	enter          sync.Once
+}
+
+func newWedged(t *testing.T) *wedged {
+	w := &wedged{until: make(chan struct{}), entered: make(chan struct{})}
+	t.Cleanup(func() { close(w.until) })
+	return w
+}
+
+func (w *wedged) commit(context.Context, []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
+	w.enter.Do(func() { close(w.entered) })
+	<-w.until
+	return nil, time.Time{}, errInjected, true
 }
 
 // endingSource delivers its record, then waits for ctx, and notes that it
@@ -457,39 +537,44 @@ func (s *endingSource) Receive(ctx context.Context, handle func(context.Context,
 // TestAnIdleRuntimeIsNotStalled: the limit is on a round under way, not on
 // the time between rounds: a runtime that has no round to make runs on.
 func TestAnIdleRuntimeIsNotStalled(t *testing.T) {
-	rt, err := New(Config{Store: &blocking{}, CommitEvery: time.Hour, MaxBatch: 1, Retry: time.Millisecond,
-		MaxLife: time.Minute, Records: &fakeRecords{}, Wait: time.Second, stall: time.Millisecond, calls: newInFlight()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- rt.Run(ctx, fakeSource{}) }()
-	select {
-	case err := <-done:
-		t.Fatalf("an idle runtime returned %v", err)
-	case <-time.After(200 * time.Millisecond):
-	}
-	cancel()
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		rt, _, _ := offline(t, 1, func(c *Config) { c.stall = time.Second })
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- rt.Run(ctx, fakeSource{}) }()
+		time.Sleep(150 * time.Minute)
+		select {
+		case err := <-done:
+			t.Fatalf("an idle runtime returned %v", err)
+		default:
+		}
+		cancel()
+		if err := atOnce(t, "Run, its context ended", done); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 // TestATickerRoundWhoseReadHangsGoesOn: the ticker's scan for expired
 // leases returns at its deadline, and the round goes on to the draining
 // leases, whose read returns at its own.
 func TestATickerRoundWhoseReadHangsGoesOn(t *testing.T) {
-	b := &blocking{}
-	tk, err := NewTicker(TickerConfig{Store: b, Log: leaseLogFunc(nil), Region: "r", Every: time.Hour, Limit: 1,
-		Wait: time.Second, deadline: 20 * time.Millisecond, logf: (&lines{}).logf})
-	if err != nil {
-		t.Fatal(err)
-	}
-	within(t, 5*time.Second, "the ticker's round", func() { tk.round(context.Background()) })
-	if b.count("ScanExpired") != 1 || b.count("ScanDraining") != 1 {
-		t.Fatalf("the round scanned %d and %d times", b.count("ScanExpired"), b.count("ScanDraining"))
-	}
+	bubble.Test(t, func(t *testing.T) {
+		b := &blocking{}
+		tk, err := NewTicker(TickerConfig{Store: b, Log: leaseLogFunc(nil), Region: "r", Every: time.Hour, Limit: 1,
+			Wait: time.Second, deadline: 20 * time.Millisecond, logf: (&lines{}).logf})
+		if err != nil {
+			t.Fatal(err)
+		}
+		began := time.Now()
+		tk.round(context.Background())
+		if took := time.Since(began); took != 40*time.Millisecond {
+			t.Fatalf("two reads that hang took the round %v, want 40ms", took)
+		}
+		if b.count("ScanExpired") != 1 || b.count("ScanDraining") != 1 {
+			t.Fatalf("the round scanned %d and %d times", b.count("ScanExpired"), b.count("ScanDraining"))
+		}
+	})
 }
 
 // leaseLogFunc is a LeaseLog that publishes nothing.
@@ -502,37 +587,40 @@ func (f leaseLogFunc) Resume(string)                            {}
 // packs returns at its deadline, and the sweep goes on to drop what
 // retired leases staged.
 func TestAPendingSweepWhoseReadHangsGoesOn(t *testing.T) {
-	b := &blocking{}
-	p, err := NewPending(PendingConfig{Store: b, Records: &fakeRecords{}, Every: time.Hour, Limit: 1, Wait: time.Second,
-		Alert: func(string, string) {}, deadline: 20 * time.Millisecond, logf: (&lines{}).logf})
-	if err != nil {
-		t.Fatal(err)
-	}
-	within(t, 5*time.Second, "the pending sweep", func() { p.sweep(context.Background()) })
-	if b.count("PendingPacks") != 1 || b.count("RetiredStaged") != 1 {
-		t.Fatalf("the sweep read %d and %d times", b.count("PendingPacks"), b.count("RetiredStaged"))
-	}
+	bubble.Test(t, func(t *testing.T) {
+		b := &blocking{}
+		p, err := NewPending(PendingConfig{Store: b, Records: &fakeRecords{}, Every: time.Hour, Limit: 1, Wait: time.Second,
+			Alert: func(string, string) {}, deadline: 20 * time.Millisecond, logf: (&lines{}).logf})
+		if err != nil {
+			t.Fatal(err)
+		}
+		began := time.Now()
+		p.sweep(context.Background())
+		if took := time.Since(began); took != 40*time.Millisecond {
+			t.Fatalf("two reads that hang took the sweep %v, want 40ms", took)
+		}
+		if b.count("PendingPacks") != 1 || b.count("RetiredStaged") != 1 {
+			t.Fatalf("the sweep read %d and %d times", b.count("PendingPacks"), b.count("RetiredStaged"))
+		}
+	})
 }
 
 // TestAWedgedRoundFailsAMemberWhoseSourceFailed: a member whose source
 // has failed waits for its round to end before it returns; a round wedged
 // meanwhile fails it as well, so it returns rather than waiting for ever.
 func TestAWedgedRoundFailsAMemberWhoseSourceFailed(t *testing.T) {
-	f := newRuntimeFixture(t)
-	h := &hanging{flaky: f.store, wedge: make(chan struct{}), entered: make(chan struct{})}
-	t.Cleanup(func() { close(h.wedge) })
-	rt := f.runtime(func(c *Config) {
-		c.Store, c.CommitEvery, c.stall, c.logf, c.calls = h, 5*time.Millisecond, 300*time.Millisecond, (&lines{}).logf,
-			newInFlight()
+	bubble.Test(t, func(t *testing.T) {
+		w := newWedged(t)
+		rt, ms, refs := offline(t, 1, func(c *Config) {
+			c.CommitEvery, c.stall, c.logf = 5*time.Millisecond, 300*time.Millisecond, (&lines{}).logf
+		})
+		ms.onCommit = w.commit
+		began := time.Now()
+		err := rt.Run(context.Background(), failingSource{d: on(t, refs[0], settle(1, "a", 40, 0)), after: w.entered})
+		if took := time.Since(began); !errors.Is(err, ErrCommitStalled) || took != 375*time.Millisecond {
+			t.Fatalf("Run returned %v after %v, want 375ms", err, took)
+		}
 	})
-	src := failingSource{d: on(t, f.ref, settle(1, "a", 40, 0)), after: h.entered}
-	var err error
-	within(t, 20*time.Second, "Run with a failed source and a wedged round", func() {
-		err = rt.Run(context.Background(), src)
-	})
-	if !errors.Is(err, ErrCommitStalled) {
-		t.Fatalf("Run returned %v", err)
-	}
 }
 
 // failingSource delivers its record, and fails once after is closed.
@@ -555,42 +643,59 @@ func (s failingSource) Receive(ctx context.Context, handle func(context.Context,
 // failed. TestAWedgedRoundFailsTheMember is the other side: one commit that
 // never returns trips it.
 func TestALongRoundThatMakesProgressRunsOn(t *testing.T) {
-	f := newRuntimeFixture(t)
-	const stall, leases = 1500 * time.Millisecond, 10
-	h, l := &hanging{flaky: f.store, slow: 250 * time.Millisecond}, &lines{}
-	rt := f.runtime(func(c *Config) {
-		c.Store, c.MaxBatch, c.CommitEvery, c.stall, c.slowRound, c.logf = h, 1, 5*time.Millisecond, stall, stall, l.logf
-		c.calls = newInFlight()
+	bubble.Test(t, func(t *testing.T) {
+		const stall, leases, slow = 1500 * time.Millisecond, 10, 250 * time.Millisecond
+		l, began := &lines{}, time.Now()
+		rt, ms, refs := offline(t, leases, func(c *Config) {
+			c.MaxBatch, c.CommitEvery, c.stall, c.slowRound, c.logf = 1, 5*time.Millisecond, stall, stall, l.logf
+		})
+		ms.onCommit = func(context.Context, []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool) {
+			time.Sleep(slow)
+			return nil, time.Time{}, nil, false
+		}
+		var ds []*fakeDelivery
+		for _, ref := range refs {
+			ds = append(ds, on(t, ref, settle(1, "a", 40, 0)))
+		}
+		// Every lease dirty before the first round, which so commits them all.
+		handleAll(rt, ds...)
+		if took := time.Since(began); took != 0 {
+			t.Fatalf("the records took %v to handle", took)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- rt.Run(ctx, fakeSource{}) }()
+		for n := range leases + 1 {
+			// The round begins at 5 ms, and one more lease is done every slow.
+			time.Sleep(map[bool]time.Duration{true: 6 * time.Millisecond, false: slow}[n == 0])
+			select {
+			case err := <-done:
+				t.Fatalf("Run returned %v with %v acknowledged", err, acks(ds...))
+			default:
+			}
+			if got := acks(ds...); slices.Max(got) > 1 || sumOf(got) != n {
+				t.Fatalf("%v acknowledged after %d commits", got, n)
+			}
+		}
+		cancel()
+		if err := atOnce(t, "Run, its context ended", done); err != nil {
+			t.Fatalf("Run returned %v", err)
+		}
+		// The round was past the limit: it is logged as slow past it.
+		if got := l.with("auditor: a round of commits took "); len(got) != 1 ||
+			!strings.Contains(got[0], " took 2.5s (10 commits; slow past 1.5s)") || len(l.with("has been under way")) != 0 {
+			t.Fatalf("logged %q", l.got)
+		}
 	})
-	ds := []*fakeDelivery{on(t, f.ref, settle(1, "a", 40, 0))}
-	for range leases - 1 {
-		ds = append(ds, on(t, f.grant(), settle(1, "a", 40, 0)))
+}
+
+func sumOf(ns []int) int {
+	total := 0
+	for _, n := range ns {
+		total += n
 	}
-	// Every lease dirty before the first round, which so commits them all.
-	within(t, 2*setupBound, "the setup", func() { handleAll(rt, ds...) })
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- rt.Run(ctx, fakeSource{}) }()
-	deadline := time.Now().Add(2 * setupBound)
-	for slices.Contains(acks(ds...), 0) {
-		select {
-		case err := <-done:
-			t.Fatalf("Run returned %v with %v acknowledged", err, acks(ds...))
-		case <-time.After(10 * time.Millisecond):
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("acknowledged %v", acks(ds...))
-		}
-	}
-	cancel()
-	if err := <-done; err != nil {
-		t.Fatalf("Run returned %v", err)
-	}
-	// The round was past the limit: it is logged as slow past it.
-	if got := l.with("auditor: a round of commits took "); len(got) == 0 || len(l.with("has been under way")) != 0 {
-		t.Fatalf("logged %q", l.got)
-	}
+	return total
 }
 
 // deafStore is a store whose FindLease, or Load, waits until wedge is
@@ -653,7 +758,7 @@ func TestAWedgedReadInAHandlerFailsTheMember(t *testing.T) {
 			}
 			d := &fakeDelivery{lease: "lease-1", data: data, at: start}
 			var runErr error
-			within(t, 20*time.Second, "Run with a wedged handler", func() { runErr = rt.Run(context.Background(), leftSource{d: d}) })
+			within(t, "Run with a wedged handler", func() { runErr = rt.Run(context.Background(), leftSource{d: d}) })
 			<-s.entered
 			if !errors.Is(runErr, ErrCommitStalled) {
 				t.Fatalf("Run returned %v", runErr)
@@ -686,7 +791,7 @@ func TestAWedgedReadInARecoveryFailsTheMember(t *testing.T) {
 	})
 	d := on(t, f.ref, settle(1, "a", 40, 0))
 	var err error
-	within(t, 2*setupBound, "Run with a wedged recovery", func() { err = rt.Run(context.Background(), fakeSource{ds: []*fakeDelivery{d}}) })
+	within(t, "Run with a wedged recovery", func() { err = rt.Run(context.Background(), fakeSource{ds: []*fakeDelivery{d}}) })
 	<-h.entered
 	if !errors.Is(err, ErrCommitStalled) || d.acked() != 0 {
 		t.Fatalf("Run returned %v; the record acknowledged %d times", err, d.acked())
@@ -720,34 +825,37 @@ func (h *deafLoads) Load(ctx context.Context, ref store.LeaseRef) (store.Loaded,
 // twenty reaps at four seconds each are past a minute, never fail the member: the watchdog reads
 // each call's age, not the work's.
 func TestManyCallsUnderTheirDeadlineDoNotTrip(t *testing.T) {
-	const stall = 600 * time.Millisecond
-	s := &deafStore{blocking: &blocking{}, reapTakes: stall / 5}
-	rt, err := New(Config{Store: s, CommitEvery: time.Hour, MaxBatch: 1, Retry: time.Millisecond, MaxLife: time.Minute,
-		Records: &fakeRecords{}, Wait: time.Second, stall: stall, logf: (&lines{}).logf, calls: newInFlight()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- rt.Run(ctx, fakeSource{}) }()
-	began := time.Now()
-	for range 20 {
-		if _, _, err := rt.cfg.Store.Reap(ctx, store.LeaseRef{LeaseID: "l"}, 1, time.Time{}, store.ReapRow{}); err != nil {
+	bubble.Test(t, func(t *testing.T) {
+		const stall = 600 * time.Millisecond
+		s := &deafStore{blocking: &blocking{}, reapTakes: stall / 5}
+		rt, err := New(Config{Store: s, CommitEvery: time.Hour, MaxBatch: 1, Retry: time.Millisecond, MaxLife: time.Minute,
+			Records: &fakeRecords{}, Wait: time.Second, stall: stall, logf: (&lines{}).logf, calls: newInFlight()})
+		if err != nil {
 			t.Fatal(err)
 		}
-	}
-	if took := time.Since(began); took < 2*stall {
-		t.Fatalf("the reaps took %v, not past the limit", took)
-	}
-	select {
-	case err := <-done:
-		t.Fatalf("Run returned %v", err)
-	default:
-	}
-	cancel()
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- rt.Run(ctx, fakeSource{}) }()
+		began := time.Now()
+		for range 20 {
+			if _, _, err := rt.cfg.Store.Reap(ctx, store.LeaseRef{LeaseID: "l"}, 1, time.Time{}, store.ReapRow{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if took := time.Since(began); took != 4*stall {
+			t.Fatalf("the reaps took %v, want four times the limit", took)
+		}
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("Run returned %v", err)
+		default:
+		}
+		cancel()
+		if err := atOnce(t, "Run, its context ended", done); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 // deafParts is the ticker's, the pending work's and the stager's store, one
@@ -813,52 +921,84 @@ func TestAWedgedCallOfAnyPartFailsTheMember(t *testing.T) {
 		{"StageRecords", "stage records"},
 	} {
 		t.Run(c.deaf, func(t *testing.T) {
-			calls, l := newInFlight(), &lines{}
-			d := &deafParts{blocking: &blocking{}, deaf: c.deaf, wedge: make(chan struct{}), entered: make(chan struct{})}
-			t.Cleanup(func() { close(d.wedge) })
-			rt, err := New(Config{Store: &blocking{}, CommitEvery: time.Hour, MaxBatch: 1, Retry: time.Millisecond,
-				MaxLife: time.Minute, Records: &fakeRecords{}, Wait: time.Second, stall: 300 * time.Millisecond,
-				logf: l.logf, calls: calls})
-			if err != nil {
-				t.Fatal(err)
-			}
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			switch c.deaf {
-			case "PendingPacks":
-				p, err := NewPending(PendingConfig{Store: d, Records: &fakeRecords{}, Every: time.Hour, Limit: 1,
-					Wait: time.Second, Alert: func(string, string) {}, logf: l.logf, calls: calls})
+			bubble.Test(t, func(t *testing.T) {
+				calls, l := newInFlight(), &lines{}
+				d := &deafParts{blocking: &blocking{}, deaf: c.deaf, wedge: make(chan struct{}), entered: make(chan struct{})}
+				t.Cleanup(func() { close(d.wedge) })
+				rt, err := New(Config{Store: &blocking{}, CommitEvery: time.Hour, MaxBatch: 1, Retry: time.Millisecond,
+					MaxLife: time.Minute, Records: &fakeRecords{}, Wait: time.Second, stall: 300 * time.Millisecond,
+					logf: l.logf, calls: calls})
 				if err != nil {
 					t.Fatal(err)
 				}
-				go func() { _ = p.Run(ctx) }()
-			case "StageRecords":
-				s, err := newStager(d, func(string, string) {}, calls)
-				if err != nil {
-					t.Fatal(err)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				switch c.deaf {
+				case "PendingPacks":
+					p, err := NewPending(PendingConfig{Store: d, Records: &fakeRecords{}, Every: time.Hour, Limit: 1,
+						Wait: time.Second, Alert: func(string, string) {}, logf: l.logf, calls: calls})
+					if err != nil {
+						t.Fatal(err)
+					}
+					go func() { _ = p.Run(ctx) }()
+				case "StageRecords":
+					s, err := newStager(d, func(string, string) {}, calls)
+					if err != nil {
+						t.Fatal(err)
+					}
+					go func() {
+						_, _ = s.store.StageRecords(ctx, []store.StagedRecord{{Ref: store.LeaseRef{LeaseID: "lease-1"}}})
+					}()
+				default:
+					tk, err := NewTicker(TickerConfig{Store: d, Log: leaseLogFunc(nil), Region: "r", Every: time.Hour, Limit: 1,
+						Wait: time.Second, logf: l.logf, calls: calls})
+					if err != nil {
+						t.Fatal(err)
+					}
+					go func() { _ = tk.Run(ctx) }()
 				}
-				go func() {
-					_, _ = s.store.StageRecords(ctx, []store.StagedRecord{{Ref: store.LeaseRef{LeaseID: "lease-1"}}})
-				}()
-			default:
-				tk, err := NewTicker(TickerConfig{Store: d, Log: leaseLogFunc(nil), Region: "r", Every: time.Hour, Limit: 1,
-					Wait: time.Second, logf: l.logf, calls: calls})
-				if err != nil {
-					t.Fatal(err)
+				began := time.Now()
+				runErr := rt.Run(ctx, fakeSource{})
+				<-d.entered
+				// The watchdog looks four times a limit: at 300 ms the call is at
+				// its limit, not past it.
+				if took := time.Since(began); !errors.Is(runErr, ErrCommitStalled) || took != 375*time.Millisecond {
+					t.Fatalf("Run returned %v after %v, want 375ms", runErr, took)
 				}
-				go func() { _ = tk.Run(ctx) }()
-			}
-			var runErr error
-			within(t, 20*time.Second, "Run with a wedged "+c.deaf, func() { runErr = rt.Run(ctx, fakeSource{}) })
-			<-d.entered
-			if !errors.Is(runErr, ErrCommitStalled) {
-				t.Fatalf("Run returned %v", runErr)
-			}
-			if got := l.with("auditor: a spanner " + c.op + " has been under way "); len(got) != 1 {
-				t.Fatalf("logged %q", l.got)
-			}
+				if got := l.with("auditor: a spanner " + c.op + " has been under way "); len(got) != 1 {
+					t.Fatalf("logged %q", l.got)
+				}
+			})
 		})
 	}
+}
+
+// TestTheOldestCallIsTheOneWatched: of the calls under way, the watchdog is
+// given the one that began first, whichever end meanwhile.
+func TestTheOldestCallIsTheOneWatched(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		calls, began := newInFlight(), time.Now()
+		want := func(op string, after time.Duration) {
+			t.Helper()
+			if got, at, ok := calls.oldest(); !ok || got != op || at.Sub(began) != after {
+				t.Fatalf("the oldest: %q, begun after %v, %v; want %q after %v", got, at.Sub(began), ok, op, after)
+			}
+		}
+		load := calls.start("load")
+		time.Sleep(time.Second)
+		commit := calls.start("commit")
+		time.Sleep(time.Second)
+		find := calls.start("find lease")
+		want("load", 0)
+		commit()
+		want("load", 0)
+		load()
+		want("find lease", 2*time.Second)
+		find()
+		if op, _, ok := calls.oldest(); ok {
+			t.Fatalf("%q is under way once every call has ended", op)
+		}
+	})
 }
 
 // TestEveryPartNotesItsCallsInTheProcessSet: by default every part's calls
@@ -1003,44 +1143,46 @@ func TestRealOutputAuditorFilterPredicates(t *testing.T) {
 		t.Fatalf("round output = %q", rl.got)
 	}
 
-	// Watchdog line from Runtime.watch.
-	wl := &lines{}
-	calls := newInFlight()
-	end := calls.start("commit")
-	defer end()
-	calls.mu.Lock()
-	for id, c := range calls.began {
-		c.at = time.Now().Add(-time.Second)
-		calls.began[id] = c
-	}
-	calls.mu.Unlock()
-	wrt, err := New(Config{
-		Store:       &blocking{},
-		CommitEvery: time.Hour,
-		MaxBatch:    1,
-		Retry:       time.Millisecond,
-		MaxLife:     time.Minute,
-		Records:     &fakeRecords{},
-		Wait:        time.Second,
-		stall:       5 * time.Millisecond,
-		logf:        wl.logf,
-		calls:       calls,
+	// Watchdog line from Runtime.watch, at its first look: the call began a
+	// second before it.
+	bubble.Test(t, func(t *testing.T) {
+		wl := &lines{}
+		calls := newInFlight()
+		defer calls.start("commit")()
+		time.Sleep(time.Second)
+		wrt, err := New(Config{
+			Store:       &blocking{},
+			CommitEvery: time.Hour,
+			MaxBatch:    1,
+			Retry:       time.Millisecond,
+			MaxLife:     time.Minute,
+			Records:     &fakeRecords{},
+			Wait:        time.Second,
+			stall:       8 * time.Millisecond,
+			logf:        wl.logf,
+			calls:       calls,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stalled, done := make(chan struct{}), make(chan struct{})
+		defer close(done)
+		began := time.Now()
+		go wrt.watch(cancel, stalled, done)
+		within(t, "the watchdog", func() { <-stalled })
+		if took := time.Since(began); took != 2*time.Millisecond {
+			t.Fatalf("the watchdog took %v, want its first look, a quarter of 8ms", took)
+		}
+		synctest.Wait()
+		if ctx.Err() == nil {
+			t.Fatal("the watchdog did not stop the member")
+		}
+		want := []string{"auditor: a spanner commit has been under way 1.002s, past 8ms: the member stops so that the " +
+			"others take its leases"}
+		if !slices.Equal(wl.got, want) {
+			t.Fatalf("watch output = %q, want %q", wl.got, want)
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	stalled, done := make(chan struct{}), make(chan struct{})
-	go wrt.watch(cancel, stalled, done)
-	select {
-	case <-stalled:
-	case <-time.After(5 * time.Second):
-		t.Fatal("watch did not trigger")
-	}
-	close(done)
-	if got := wl.with("has been under way "); len(got) != 1 {
-		t.Fatalf("watch output = %q", wl.got)
-	}
-	_ = ctx
 }

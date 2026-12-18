@@ -583,7 +583,7 @@ func TestDecodePackStrict(t *testing.T) {
 }
 
 func TestReadPacksAndCheckWinnersOffline(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), guard)
 	defer cancel()
 	fake, client := storetest.StartFakeSpanner(t)
 	s, err := New(client, testConfig())
@@ -847,7 +847,7 @@ func TestReadPacksAndCheckWinnersOffline(t *testing.T) {
 }
 
 func TestParseWinnerReapSnapshot(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), guard)
 	defer cancel()
 	fake, client := storetest.StartFakeSpanner(t)
 	leaseID := NewLeaseID()
@@ -1249,7 +1249,7 @@ func TestParseRecordReapSnapshotAndDispositionFallback(t *testing.T) {
 	}
 
 	// Full Store.Disposition via FakeSpanner: incompatible kind never falls through to closed-lease release.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), guard)
 	defer cancel()
 	fake, client := storetest.StartFakeSpanner(t)
 	s, err := New(client, testConfig())

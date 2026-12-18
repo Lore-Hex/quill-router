@@ -2,9 +2,9 @@
   "_about": "Provider-native Chutes TEE model catalog. Refreshed hourly from the authenticated Chutes OpenAI-compatible models API.",
   "provider": "chutes",
   "source": "https://llm.chutes.ai/v1/models",
-  "generated_at": "2026-12-17T14:10:29Z",
+  "generated_at": "2026-12-17T21:46:46Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 31,
+  "model_count": 32,
   "models": [
     {
       "display_name": "deepseek-ai/DeepSeek-V3.2",
@@ -966,6 +966,28 @@
       "input_token_price_per_m": 350000,
       "output_token_price_per_m": 1400000,
       "cached_input_token_price_per_m": 49000
+    },
+    {
+      "display_name": "dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED",
+      "title": "dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "dealignai/deepseek-v4.1-flash-1214-uncensored",
+      "upstream_id": "dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-TEE",
+      "confidential_compute": true,
+      "context_length": 1048576,
+      "input_token_price_per_m": 320000,
+      "output_token_price_per_m": 1280000,
+      "cached_input_token_price_per_m": 44800
     }
   ]
 }

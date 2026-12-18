@@ -7,6 +7,12 @@
 .lb-overview { display: flex; flex-wrap: wrap; gap: 12px 24px; padding: 16px 0; border-block: 1px solid var(--border-default); font-variant-numeric: tabular-nums; }
 .lb-overview strong { color: var(--text-display); }
 .lb-overview a { margin-left: auto; }
+.lb-comparisons { padding: 18px 0; border-bottom: 1px solid var(--border-default); }
+.lb-comparisons h2 { margin: 0; font-size: 18px; }
+.lb-comparison-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr)); gap: 0 24px; margin-top: 8px; }
+.lb-comparison-list a { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 9px 0; font-size: 14px; overflow-wrap: anywhere; }
+.lb-comparison-list small { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.lb-comparisons summary { cursor: pointer; padding-top: 8px; color: var(--text-accent); font-size: 14px; }
 .lb-windows, .lb-tabs { display: flex; gap: 8px; }
 .lb-windows { padding-top: 16px; }
 .lb-windows a, .lb-tabs button { padding: 8px 12px; border-bottom: 2px solid transparent; color: var(--text-body); }

@@ -418,6 +418,7 @@ jobs:
 
       - name: Snapshot existing pricing files
         run: |
+          uv run python -m scripts.pricing.origin_review capture /tmp/before-model-ids.json
           cp src/trusted_router/data/openrouter_snapshot.json /tmp/before.json
           mkdir /tmp/before-provider-models
           cp src/trusted_router/data/provider_models/*.json \
@@ -461,6 +462,16 @@ jobs:
         continue-on-error: true
         run: uv run python -m scripts.pricing.unserved_route_holds | tee -a /tmp/refresh-summary.txt
 
+      - name: Hold new model IDs awaiting origin review
+        # Separate processes: each imports the catalog from the files on disk.
+        # Run before deriving price deltas, social cards or model-change events.
+        run: |
+          uv run python -m scripts.pricing.origin_review hold /tmp/before-model-ids.json \
+            /tmp/before.json /tmp/before-provider-models /tmp/origin-review.txt
+          if [ -s /tmp/origin-review.txt ]; then
+            uv run python -m scripts.pricing.origin_review verify
+          fi
+
       - name: Sanity-check for price spikes + record deltas
         run: |
           set +e
@@ -501,7 +512,11 @@ jobs:
             | tee /tmp/coverage-summary.txt \
             | tee -a "$GITHUB_STEP_SUMMARY"
           rc=${PIPESTATUS[0]}
-          if grep -qE '^::error title=Model discovery coverage gap::' /tmp/coverage-summary.txt; then
+          set -e
+          if [ -s /tmp/origin-review.txt ]; then
+            tee -a /tmp/coverage-summary.txt "$GITHUB_STEP_SUMMARY" < /tmp/origin-review.txt
+          fi
+          if [ -s /tmp/origin-review.txt ] || grep -qE '^::error title=Model discovery coverage gap::' /tmp/coverage-summary.txt; then
             echo "gap_attention=true" >> "$GITHUB_OUTPUT"
           else
             echo "gap_attention=false" >> "$GITHUB_OUTPUT"
@@ -1611,7 +1626,7 @@ jobs:
               elif [ "${COVERAGE_OUTCOME}" = "failure" ]; then
                 echo "The hourly price refresh was blocked before commit and deploy because the price/model coverage audit itself failed. The last known-good catalog remains live."
               elif [ "${GAP_ATTENTION}" = "true" ]; then
-                echo "The hourly refresh completed. One or more providers list a required model that has no published price. The gap is provider-scoped: every provider, including the one with the gap, still refreshed its existing routes and prices. Add a price source for the model, or classify it in that provider's manifest; this issue closes on the next clean audit."
+                echo "The hourly refresh completed with model discovery gaps. For missing prices, add a price source or classify the model in its provider manifest. For origin holds, review the model maker in MODEL_ORIGINS. Unrelated prices can still refresh; this issue closes on the next clean audit."
               elif [ "${MANIFEST_ATTENTION}" = "true" ]; then
                 echo "The hourly refresh completed, but one or more provider manifests are approaching or past their provider-scoped route deadline. Those routes fail closed independently; unrelated providers continue refreshing."
               elif [ "${DISCOVERY_ATTENTION}" = "true" ]; then
@@ -1641,7 +1656,7 @@ jobs:
             elif [ "${COVERAGE_OUTCOME}" = "failure" ]; then
               echo "::error title=Coverage audit failed::Catalog publication was blocked; the audit failure is tracked in GitHub Issues."
             elif [ "${GAP_ATTENTION}" = "true" ]; then
-              echo "::warning title=Model discovery coverage gap::Provider-scoped gaps are tracked in GitHub Issues; every provider still published."
+              echo "::warning title=Model discovery coverage gap::Price and model origin gaps are tracked in GitHub Issues."
             elif [ "${MANIFEST_ATTENTION}" = "true" ]; then
               echo "::warning title=Provider manifest expiry::Provider-scoped route expiry is tracked in GitHub Issues."
             elif [ "${DISCOVERY_ATTENTION}" = "true" ]; then

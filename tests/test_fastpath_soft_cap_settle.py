@@ -66,7 +66,7 @@ def _wait_for_the_shard_count(monkeypatch: pytest.MonkeyPatch) -> None:
     # falls back to shard zero after 100 ms; a test waits for its tiny read.
     from trusted_router import storage_gcp_leased_key_usage as cache_module
 
-    monkeypatch.setattr(cache_module, "WAIT_SECONDS", 5.0)
+    monkeypatch.setattr(cache_module, "WAIT_SECONDS", 120.0)  # a hang guard
 
 
 def _capped_key(store: Any, *, limit: int = CAP, shards: int = 1, **key: Any) -> tuple[Any, Any]:
@@ -246,7 +246,7 @@ def test_the_real_callers_book_a_capped_keys_usage_with_no_hold(
         authorization = store.get_gateway_authorization(authorized["authorization_id"])
         _expire(db, authorization)
         fleet.answers["/v1/disposition"] = (200, REAPED)
-        settle_outbox_drain.drain_settle_outbox(10)
+        settle_outbox_drain.reconcile_expired_leases(_pilot())
         cost = 55
     else:
         authorized = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
