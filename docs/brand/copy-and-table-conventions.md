@@ -31,7 +31,7 @@ whole site in one change.
 | Order | Page category | Reference page | Status |
 | :- | :- | :- | :- |
 | 1 | Compare pages | `/compare/models/deepseek/deepseek-v4-pro/vs/z-ai/glm-5.3` | In review |
-| 2 | Model pages | `/models/z-ai/glm-5.3` | Not started |
+| 2 | Model pages, including performance pages | `/models/z-ai/glm-5.3` and `/models/z-ai/glm-5.3/performance` | Not started |
 | 3 | Provider pages | `/providers/google-vertex` | Not started |
 | 4 | Models list | `/models` | Not started |
 | 5 | Guide pages | `/abliterated-deepseek` | Not started |
@@ -155,6 +155,11 @@ Where the table rules apply:
 - Provider page, models table: all rules; the row is the model instead of the provider.
 - Models list: rules 1 to 7, 9 and 10.
 - Guide pages: all rules, for any table on the page.
+- Model performance pages: all rules, for any table on the page.
+
+Any new public page, or new page type, follows all of these rules from its first
+version. This list and the progress table only track existing pages being brought
+up to the rules.
 
 ### Band on phones
 
