@@ -83,6 +83,14 @@ def test_partial_content_is_not_a_complete_list() -> None:
         catalog_get(client, URL)
 
 
+@pytest.mark.parametrize("more", ["has_more", "hasMore"])
+def test_last_page_that_says_more_rows_is_refused(more: str) -> None:
+    body = {"page": 1, "total_pages": 1, more: True, "data": [{"id": "one"}]}
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=body))
+    with httpx.Client(transport=transport) as client, pytest.raises(ValueError, match="both last page"):
+        catalog_get(client, URL)
+
+
 def test_first_unauthorized_is_preserved_for_provider_specific_handler() -> None:
     with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(403))) as client:
         assert catalog_get(client, URL).status_code == 403
