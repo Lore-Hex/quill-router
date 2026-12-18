@@ -66,6 +66,7 @@ def _allow_cold_thread_scheduling(monkeypatch: pytest.MonkeyPatch) -> Iterator[N
     for reader in threading.enumerate():
         if reader.name == 'leased-key-usage':
             reader.join(GUARD)
+            assert not reader.is_alive()
     assert not any(waited), f'readers waited by themselves: {waited} s'
 
 

@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests import metered_waits
 from tests.fakes.spanner import _FakeSnapshot, make_fake_store
 from tests.real_time_free import GUARD, FakeClock, family_logs, freeze_spanner_clock, record_waits
 from tests.test_settle_outbox_drain import _bare_authorization, _outbox, _row, fake_store
@@ -251,7 +252,8 @@ def _freeze_health_wall(monkeypatch, wall_dt=None):
     event's, a condition's) on that thread spends the fake clock, and the
     wall clock moves with it, so a check made after a publish
     (time.monotonic(), time.time() on the calling thread) sees any time the
-    publish spent on one."""
+    publish spent on one. So does one that the code has by another name (`from
+    time import sleep`), which is real, and metered."""
     from trusted_router import storage_gcp_async_admission as adapter
     from trusted_router import storage_gcp_io
     from trusted_router import storage_gcp_settle_outbox as outbox
@@ -260,23 +262,22 @@ def _freeze_health_wall(monkeypatch, wall_dt=None):
     wall = wall_dt.timestamp()
     wall_iso = wall_dt.astimezone(dt.UTC).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
     clock = FakeClock(1000.375)
-    started = clock.monotonic()
+    started, began = clock.monotonic(), metered_waits.mark()
+
+    def now():
+        return clock.monotonic() + metered_waits.spent_since(began)
 
     def wall_now():
-        return wall + (clock.monotonic() - started)
+        return wall + (now() - started)
 
     owner = threading.current_thread()
     # publish_health executes a local `import time` and reads `time.time()` / `time.monotonic()`.
     # Scope the replacement to the calling thread so unrelated threads keep the real clocks.
     monkeypatch.setitem(_SCOPED_WALL, owner, wall_now)
-    monkeypatch.setitem(_SCOPED_MONOTONIC, owner, clock.monotonic)
+    monkeypatch.setitem(_SCOPED_MONOTONIC, owner, now)
     monkeypatch.setitem(_SCOPED_SLEEP, owner, clock.sleep)
     monkeypatch.setitem(_SCOPED_WAIT, owner, clock.sleep)
-    monkeypatch.setattr(
-        adapter,
-        'time',
-        SimpleNamespace(time=wall_now, monotonic=clock.monotonic),
-    )
+    monkeypatch.setattr(adapter, 'time', SimpleNamespace(time=wall_now, monotonic=now))
     monkeypatch.setattr(storage_gcp_io, 'time', clock)
     monkeypatch.setattr(outbox, '_iso_now', lambda: wall_iso)
     return clock.monotonic(), wall
