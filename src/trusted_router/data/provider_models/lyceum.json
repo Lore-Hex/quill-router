@@ -101,8 +101,7 @@
       "id": "lyceum/complex",
       "upstream_id": "lyceum/complex",
       "routable": false,
-      "routable_reason": "upstream-model-alias",
-      "missing_since": "2026-12-18"
+      "routable_reason": "upstream-model-alias"
     },
     {
       "display_name": "lyceum/reasoning",
@@ -140,8 +139,7 @@
       "id": "lyceum/router",
       "upstream_id": "lyceum/router",
       "routable": false,
-      "routable_reason": "upstream-model-alias",
-      "missing_since": "2026-12-18"
+      "routable_reason": "upstream-model-alias"
     },
     {
       "display_name": "lyceum/simple",
@@ -923,7 +921,7 @@
   ],
   "source": "https://api.lyceum.technology/openai/v1/models",
   "pricing_source": "https://api.lyceum.technology/openai/v1/models",
-  "generated_at": "2026-12-18T16:58:58Z",
+  "generated_at": "2026-12-18T17:45:06Z",
   "price_scale": "microdollars_per_million",
   "model_count": 37
 }
