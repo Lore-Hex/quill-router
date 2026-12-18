@@ -422,8 +422,8 @@ func TestAHeartbeatsCountsAndEndpointAreReadStrictly(t *testing.T) {
 		Members:     fakeMembers{owners(ownerAddr)},
 		Key:         key,
 		Shards:      func(string) int64 { return 1 },
-		OwnerWait:   time.Second,
-		PublishWait: time.Second,
+		OwnerWait:   time.Minute,
+		PublishWait: time.Minute,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -540,6 +540,10 @@ func TestAnOwnersAnswerIsReadStrictly(t *testing.T) {
 // says that contradicts itself is answered Failed, and a snapshot with another
 // outcome than a reap is left out.
 func TestTheFrontDoorNeverGivesAnAnswerNoReapCanBe(t *testing.T) {
+	bubble.Test(t, testTheFrontDoorNeverGivesAnAnswerNoReapCanBe)
+}
+
+func testTheFrontDoorNeverGivesAnAnswerNoReapCanBe(t *testing.T) {
 	ctx := context.Background()
 	_, sealed := envelope(t)
 	validTerm := TerminalAnswer{Status: Won, Kind: record.Reap, Charge: 31, SnapshotSeq: int64Ptr(2), Snapshot: sampleSnapshot(31)}
@@ -620,6 +624,10 @@ func TestTheFrontDoorNeverGivesAnAnswerNoReapCanBe(t *testing.T) {
 // the fields existed, whatever the owner and the store say, and a peer relays
 // the owner's answer whole. With it on they have the snapshot.
 func TestAReapsAnswersHaveItsSnapshotOnlyWithTheSwitch(t *testing.T) {
+	bubble.Test(t, testAReapsAnswersHaveItsSnapshotOnlyWithTheSwitch)
+}
+
+func testAReapsAnswersHaveItsSnapshotOnlyWithTheSwitch(t *testing.T) {
 	ctx := context.Background()
 	rawBaseline, err := os.ReadFile(filepath.Join("testdata", "baseline_frontdoor_v1.json"))
 	if err != nil {
@@ -967,8 +975,8 @@ func TestAPeerKeepsItsOwnCopyOfTheCounts(t *testing.T) {
 		Members:     fakeMembers{owners("node-a")},
 		Key:         key,
 		Shards:      func(string) int64 { return 1 },
-		OwnerWait:   time.Second,
-		PublishWait: time.Second,
+		OwnerWait:   time.Minute,
+		PublishWait: time.Minute,
 	})
 	if err != nil {
 		t.Fatal(err)

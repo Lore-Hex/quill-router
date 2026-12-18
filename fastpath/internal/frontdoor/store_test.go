@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
@@ -73,7 +74,9 @@ func TestAFrontDoorAgainstTheStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := &clock{now: time.Now()}
-	o, err := owner.New(ownerConfig(c, s), &fakeLog{records: map[string][][]byte{}})
+	cfg := ownerConfig(c, s)
+	cfg.AnswerWait = time.Hour // the emulator's time is real
+	o, err := owner.New(cfg, &fakeLog{records: map[string][][]byte{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +89,7 @@ func TestAFrontDoorAgainstTheStore(t *testing.T) {
 	records := &fakeRecords{ev: ev}
 	door := func(to Owners) *FrontDoor {
 		d, err := New(Config{Enabled: everyWorkspace, Owners: to, Store: s, Records: records, Members: fakeMembers{owners("node-a")},
-			Key: key, Shards: func(string) int64 { return 1 }, OwnerWait: time.Second, PublishWait: time.Second})
+			Key: key, Shards: func(string) int64 { return 1 }, OwnerWait: time.Minute, PublishWait: time.Minute})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -94,11 +97,11 @@ func TestAFrontDoorAgainstTheStore(t *testing.T) {
 	}
 	up, down := door(Direct{"node-a": local}), door(Direct{})
 
-	var got Authorized
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		if got = up.Authorize(ctx, AuthorizeOf{Workspace: ws, Request: "r1", Estimate: 40, Boot: []byte("boot")}); got.Status != Busy {
-			break
-		}
+	first := AuthorizeOf{Workspace: ws, Request: "r1", Estimate: 40, Boot: []byte("boot")}
+	got := up.Authorize(ctx, first)
+	for got.Status == Busy { // until the shard's lease is granted
+		runtime.Gosched()
+		got = up.Authorize(ctx, first)
 	}
 	if got.Status != Admitted {
 		t.Fatalf("the authorize: %+v", got)
@@ -247,7 +250,7 @@ func TestAnAppendWithAnEarlierRowAnswersOnceDecided(t *testing.T) {
 	cs := &countingStore{Store: s}
 	door, err := New(Config{Enabled: everyWorkspace, Owners: Direct{}, Store: cs, Records: &fakeRecords{ev: &events{}},
 		Members: fakeMembers{owners("node-a")}, Key: key, Shards: func(string) int64 { return 1 },
-		OwnerWait: time.Second, PublishWait: time.Second})
+		OwnerWait: time.Minute, PublishWait: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}

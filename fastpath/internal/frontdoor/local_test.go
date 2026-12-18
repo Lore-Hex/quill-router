@@ -343,6 +343,10 @@ func TestAStreamsCeilingReachesItsOwner(t *testing.T) {
 // TestALeaseTheOwnerDoesNotHoldIsPastItsCutoff: a request naming a lease
 // the owner does not hold is answered as one past its cutoff (§4.3).
 func TestALeaseTheOwnerDoesNotHoldIsPastItsCutoff(t *testing.T) {
+	bubble.Test(t, testALeaseTheOwnerDoesNotHoldIsPastItsCutoff)
+}
+
+func testALeaseTheOwnerDoesNotHoldIsPastItsCutoff(t *testing.T) {
 	f := newLocal(t)
 	ctx := context.Background()
 	if got := f.local.Terminal(ctx, OwnerTerminal{Lease: "another", Auth: "a", Kind: record.Refund}); got.Status != PastCutoff {

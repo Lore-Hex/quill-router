@@ -79,11 +79,11 @@ func TestAnswerDigestOverHTTPAndPeer(t *testing.T) {
 			}
 			return sealedAt(t, ownerNode.addr, leaseID, a.Auth)
 		}
-		peerNode.door.cfg.OwnerWait = time.Minute
+		peerNode.door.cfg.OwnerWait = time.Hour
 		peerNode.door.cfg.AnswerDigest = true
-		directDoor.door.cfg.OwnerWait, directDoor.door.cfg.PublishWait = time.Minute, time.Minute
+		directDoor.door.cfg.OwnerWait, directDoor.door.cfg.PublishWait = time.Hour, time.Hour
 		directDoor.door.cfg.AnswerDigest = true
-		relayDoor.door.cfg.OwnerWait, relayDoor.door.cfg.PeerWait, relayDoor.door.cfg.PublishWait = time.Minute, time.Minute, time.Minute
+		relayDoor.door.cfg.OwnerWait, relayDoor.door.cfg.PeerWait, relayDoor.door.cfg.PublishWait = time.Hour, time.Hour, time.Hour
 		relayDoor.door.cfg.Members = fakeMembers{owners(relayDoor.addr, ownerNode.addr, peerNode.addr)}
 		relayDoor.door.cfg.AnswerDigest = true
 
@@ -119,8 +119,8 @@ func TestAnswerDigestOverHTTPAndPeer(t *testing.T) {
 		}
 
 		// Peer with AnswerDigest off drops Digest on relay, even when owner and door have it on.
-		peerOff.door.cfg.OwnerWait = time.Minute
-		doorViaOff.door.cfg.OwnerWait, doorViaOff.door.cfg.PeerWait, doorViaOff.door.cfg.PublishWait = time.Minute, time.Minute, time.Minute
+		peerOff.door.cfg.OwnerWait = time.Hour
+		doorViaOff.door.cfg.OwnerWait, doorViaOff.door.cfg.PeerWait, doorViaOff.door.cfg.PublishWait = time.Hour, time.Hour, time.Hour
 		doorViaOff.door.cfg.Members = fakeMembers{owners(doorViaOff.addr, ownerNode.addr, peerOff.addr)}
 		doorViaOff.door.cfg.AnswerDigest = true
 		if got := doorViaOff.door.Settle(ctx, settle(admit(t))); got.Status != Won || got.Digest != nil {
@@ -143,16 +143,23 @@ func TestAnswerDigestOverHTTPAndPeer(t *testing.T) {
 	t.Run("mesh", func(t *testing.T) {
 		mesh := &meshTransport{handlers: map[string]http.Handler{"old-owner": oldMux}, refuse: map[string]bool{}}
 		client := &http.Client{Transport: mesh}
-		ownerNode := newMeshNode(t, mesh, "owner-a:8080", true, client, nil)
+		// Real time passes here too (run starts subtests, which a bubble cannot):
+		// no wait of a node's ends before the test does.
+		newMeshNode := func(t *testing.T, addr string, withOwner bool, client *http.Client, peers Peers) *node {
+			n := initNode(t, addr, "http://"+addr, withOwner, client, peers, time.Hour)
+			mesh.handlers[addr] = Handler(n.door, n.local)
+			return n
+		}
+		ownerNode := newMeshNode(t, "owner-a:8080", true, client, nil)
 		cutOff := &http.Client{Transport: &meshTransport{handlers: mesh.handlers, refuse: map[string]bool{ownerNode.addr: true}}}
 		peers := HTTPPeers{Client: client, Scheme: "http"}
 		run(t,
 			ownerNode,
-			newMeshNode(t, mesh, "peer-a:8080", false, client, nil),
-			newMeshNode(t, mesh, "door-a:8080", false, client, nil),
-			newMeshNode(t, mesh, "relay-a:8080", false, cutOff, peers),
-			newMeshNode(t, mesh, "peer-off:8080", false, client, nil),
-			newMeshNode(t, mesh, "relay-off:8080", false, cutOff, peers),
+			newMeshNode(t, "peer-a:8080", false, client, nil),
+			newMeshNode(t, "door-a:8080", false, client, nil),
+			newMeshNode(t, "relay-a:8080", false, cutOff, peers),
+			newMeshNode(t, "peer-off:8080", false, client, nil),
+			newMeshNode(t, "relay-off:8080", false, cutOff, peers),
 			client, "old-owner",
 		)
 	})

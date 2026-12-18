@@ -124,15 +124,15 @@ func captureLegacyWire(t *testing.T) map[string][]recordedHTTP {
 		Members:     fakeMembers{owners("owner-a", "peer-a", "door-a")},
 		Key:         key,
 		Shards:      func(string) int64 { return 1 },
-		OwnerWait:   time.Second,
-		PublishWait: time.Second,
+		OwnerWait:   time.Minute,
+		PublishWait: time.Minute,
 		Self:        "peer-a",
 	}
 	doorCfg := peerCfg
 	doorCfg.Self = "door-a"
 	doorCfg.Members = fakeMembers{owners("owner-a")}
 	doorCfg.Peers = HTTPPeers{Client: directClient, Scheme: "http"}
-	doorCfg.PeerWait = time.Second
+	doorCfg.PeerWait = time.Minute
 	peerDoor, err := New(peerCfg)
 	if err != nil {
 		t.Fatal(err)

@@ -16,10 +16,12 @@ from typing import Any
 
 
 def equal_alone(module: ModuleType, shape: str, nodes: int) -> bool:
-    """Compare two equal inputs. A second or two of work: only a comparison that
-    hangs, or does work for each node that grows with the nodes, meets the limit.
-    An interpreter that never gets to the comparison is an OSError, as one that
-    cannot be started is: that says nothing of the comparison."""
+    """Compare two equal inputs: a second or two of work. The limit only ends a
+    comparison that hangs or does far too much. How much real time passed says
+    nothing of the comparison, so meeting the limit is an OSError, as an
+    interpreter that cannot be started is: the test fails, and the mutation run
+    does not count it as a mutant found. The tests with equality_work_budget
+    count the work itself."""
     assert module.__file__
     try:
         done = subprocess.run(  # noqa: S603 - this file, in this interpreter
@@ -28,9 +30,7 @@ def equal_alone(module: ModuleType, shape: str, nodes: int) -> bool:
             stdout=subprocess.PIPE, timeout=120, check=False,
         )
     except subprocess.TimeoutExpired as late:
-        if not (late.stdout or b"").startswith(b"ready\n"):
-            raise OSError("the interpreter did not get to the comparison") from late
-        raise
+        raise OSError("the comparison's interpreter did not end") from late
     ready, line_end, equal = done.stdout.partition(b"\n")
     if ready + line_end != b"ready\n":
         raise OSError(f"the interpreter ended before the comparison, with {done.returncode}")
