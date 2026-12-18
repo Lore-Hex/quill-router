@@ -4672,9 +4672,12 @@ def _settle_gateway_authorization(
 
     user_model_pair = _authorized_user_model_pair(authorization)
     selected_endpoint = _select_authorized_endpoint(authorization, body)
+    held_route = False
     if selected_endpoint is None:
         missing_here = _authorized_endpoint_missing_here(authorization, body)
-        if missing_here is not None:
+        selected_endpoint = _held_settlement_endpoint(authorization, body, missing_here, success=success)
+        held_route = selected_endpoint is not None
+        if selected_endpoint is None and missing_here is not None:
             # Authorized, but this revision's catalog does not list the
             # endpoint: during a rollout the authorize ran on a revision
             # whose hourly manifest admitted a route this older one still
@@ -4694,6 +4697,7 @@ def _settle_gateway_authorization(
                 "settle" if success else "refund",
             )
             raise unavailable(SETTLE_ENDPOINT_NOT_IN_THIS_CATALOG)
+    if selected_endpoint is None:
         logger.warning(
             "billing.settle_endpoint_not_authorized authorization_id=%s endpoint_id=%s kind=%s",
             _log_value(authorization.id),
@@ -4705,7 +4709,9 @@ def _settle_gateway_authorization(
             "selected endpoint was not authorized for this gateway request",
             ErrorType.BAD_REQUEST,
         )
-    if not zero_reap_pending:
+    # A held route takes no new requests, and the other routes this request tried
+    # may be held too, so its outcome cannot say which provider lacks funds.
+    if not zero_reap_pending and not held_route:
         _observe_provider_funding(authorization, body, selected_endpoint, success=success)
     if (
         selected_endpoint.model_id == POLYPHEMUS_MODEL_ID
@@ -5673,7 +5679,8 @@ def _settle_gateway_authorization(
         error_status=body.error_status,
         error_type=body.error_type,
     )
-    if success and body.route_type in {"chat.completions", "responses", "messages"}:
+    # A held route is routed to no more, so its settlement teaches routing nothing.
+    if success and not held_route and body.route_type in {"chat.completions", "responses", "messages"}:
         if (body.streamed and not body.usage_estimated and body.first_token_seconds
                 and body.elapsed_seconds and body.elapsed_seconds > body.first_token_seconds
                 and body.output_count > 1):
@@ -7043,6 +7050,42 @@ def _authorized_endpoint_missing_here(
     return str(missing[0]) if missing else f"{selected_model_id} (default endpoint)"
 
 
+def _held_settlement_endpoint(
+    authorization: Any, body: GatewaySettleRequest, missing_here: str | None, *, success: bool
+) -> ModelEndpoint | None:
+    """The held route that can finish this request, given the endpoint
+    _authorized_endpoint_missing_here found authorized but absent.
+
+    A refund charges nothing, so the route is enough. A settlement must name
+    the endpoint that served it, since the primary route the authorization
+    implies may not be the one. A heartbeat must have recorded that endpoint,
+    unless it is the only one authorized: the first heartbeat can commit after
+    this read, and the endpoint it records never changes. A settlement also
+    needs prices frozen at authorization: the refresh can reprice a held row,
+    so its own tariff is not evidence of what was authorized. Priority is priced from
+    the catalog even with a snapshot. Without frozen prices the settlement
+    stays retryable, for a revision that still serves the route.
+
+    _endpoint_for_id_compat leaves these routes out because an idempotent
+    authorize replay also reads it, and a replay must not offer a held route."""
+    from trusted_router.catalog_registry import HELD_CHAT_SETTLEMENT_ROUTES
+
+    if missing_here is None or (held := HELD_CHAT_SETTLEMENT_ROUTES.get(missing_here)) is None:
+        return None
+    endpoint, recorded = held[1], authorization.selected_endpoint_id
+    if success and (
+        body.selected_endpoint_id != endpoint.id
+        or (recorded is None and _authorized_endpoint_ids(authorization) != {endpoint.id})
+        or recorded not in {None, endpoint.id}
+        or billing_pricing_snapshot(authorization) is None
+        or openai_priority_applies(
+            endpoint, _actual_service_tier_or_error(body.service_tier), at=authorization.created_at
+        )
+    ):
+        return None
+    return endpoint
+
+
 def _unresolved_here(endpoint_id: str) -> str | None:
     return None if _endpoint_for_id_compat(endpoint_id) is not None else str(endpoint_id)
 
@@ -7066,11 +7109,15 @@ def _model_for_authorized_endpoint(endpoint: ModelEndpoint) -> Model | None:
         return featherless_on_demand.as_model(endpoint)
     model = MODELS.get(endpoint.model_id)
     if model is None:
-        from trusted_router.catalog_registry import DELISTED_CHAT_SETTLEMENT_ROUTES
+        from trusted_router.catalog_registry import (
+            DELISTED_CHAT_SETTLEMENT_ROUTES,
+            HELD_CHAT_SETTLEMENT_ROUTES,
+        )
 
-        archived = DELISTED_CHAT_SETTLEMENT_ROUTES.get(endpoint.id)
-        if archived is not None and archived[1] is endpoint:
-            return archived[0]
+        for routes in (DELISTED_CHAT_SETTLEMENT_ROUTES, HELD_CHAT_SETTLEMENT_ROUTES):
+            archived = routes.get(endpoint.id)
+            if archived is not None and archived[1] is endpoint:
+                return archived[0]
     return model
 
 
