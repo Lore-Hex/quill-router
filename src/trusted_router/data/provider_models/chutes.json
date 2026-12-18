@@ -2,7 +2,7 @@
   "_about": "Provider-native Chutes TEE model catalog. Refreshed hourly from the authenticated Chutes OpenAI-compatible models API.",
   "provider": "chutes",
   "source": "https://llm.chutes.ai/v1/models",
-  "generated_at": "2026-12-18T03:16:36Z",
+  "generated_at": "2026-12-18T19:08:48Z",
   "price_scale": "microdollars_per_million",
   "model_count": 32,
   "models": [
@@ -322,9 +322,9 @@
         "structured_outputs",
         "reasoning"
       ],
-      "input_token_price_per_m": 249000,
-      "output_token_price_per_m": 2430000,
-      "cached_input_token_price_per_m": 94620
+      "input_token_price_per_m": 310000,
+      "output_token_price_per_m": 3040000,
+      "cached_input_token_price_per_m": 117800
     },
     {
       "display_name": "zai-org/GLM-5",
@@ -530,9 +530,9 @@
         "structured_outputs",
         "reasoning"
       ],
-      "input_token_price_per_m": 60000,
-      "output_token_price_per_m": 1250000,
-      "cached_input_token_price_per_m": 16320
+      "input_token_price_per_m": 75000,
+      "output_token_price_per_m": 1560000,
+      "cached_input_token_price_per_m": 20400
     },
     {
       "display_name": "Qwen/Qwen3.5-27B",
@@ -562,9 +562,9 @@
         "tools",
         "reasoning"
       ],
-      "input_token_price_per_m": 180000,
-      "output_token_price_per_m": 1500000,
-      "cached_input_token_price_per_m": 45000
+      "input_token_price_per_m": 225000,
+      "output_token_price_per_m": 1880000,
+      "cached_input_token_price_per_m": 56250
     },
     {
       "display_name": "dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED",
@@ -594,7 +594,8 @@
       ],
       "input_token_price_per_m": 350000,
       "output_token_price_per_m": 1400000,
-      "cached_input_token_price_per_m": 49000
+      "cached_input_token_price_per_m": 49000,
+      "missing_since": "2026-12-18"
     },
     {
       "display_name": "orcarouter/Qwen3.8-27B-Uncensored",
@@ -873,9 +874,9 @@
         "structured_outputs",
         "reasoning"
       ],
-      "input_token_price_per_m": 32000,
-      "output_token_price_per_m": 117000,
-      "cached_input_token_price_per_m": 8640
+      "input_token_price_per_m": 40000,
+      "output_token_price_per_m": 146000,
+      "cached_input_token_price_per_m": 10800
     },
     {
       "display_name": "Qwen/Qwen4-35B-A3B",
@@ -903,9 +904,9 @@
         "structured_outputs",
         "reasoning"
       ],
-      "input_token_price_per_m": 29000,
-      "output_token_price_per_m": 175000,
-      "cached_input_token_price_per_m": 1450
+      "input_token_price_per_m": 36000,
+      "output_token_price_per_m": 220000,
+      "cached_input_token_price_per_m": 1800
     },
     {
       "display_name": "thinkingmachines/Inkling-2-Mini",
@@ -933,9 +934,9 @@
         "structured_outputs",
         "reasoning"
       ],
-      "input_token_price_per_m": 24100,
-      "output_token_price_per_m": 96500,
-      "cached_input_token_price_per_m": 11399
+      "input_token_price_per_m": 60000,
+      "output_token_price_per_m": 240000,
+      "cached_input_token_price_per_m": 28380
     },
     {
       "display_name": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
@@ -963,9 +964,9 @@
         "tools",
         "reasoning"
       ],
-      "input_token_price_per_m": 350000,
+      "input_token_price_per_m": 550000,
       "output_token_price_per_m": 1400000,
-      "cached_input_token_price_per_m": 49000
+      "cached_input_token_price_per_m": 77000
     },
     {
       "display_name": "dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED",
@@ -986,9 +987,9 @@
       "upstream_id": "dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-TEE",
       "confidential_compute": true,
       "context_length": 1048576,
-      "input_token_price_per_m": 320000,
-      "output_token_price_per_m": 1280000,
-      "cached_input_token_price_per_m": 44800,
+      "input_token_price_per_m": 550000,
+      "output_token_price_per_m": 1400000,
+      "cached_input_token_price_per_m": 77000,
       "max_output_tokens": 393216,
       "supported_features": [
         "json_mode",
