@@ -13,6 +13,7 @@ import json
 import os
 import re
 import sys
+import textwrap
 import time
 from collections import OrderedDict
 from contextlib import nullcontext
@@ -1336,6 +1337,36 @@ def test_gc_composed_witness_reaches_marker(kind):
     marker = object()
     assert any(value is marker for value in _references([graph_witness(kind, marker)],
                                                           namespaces=(ALIAS, 'tests.fakes.spanner')))
+
+
+def test_reference_walk_never_yields_a_dead_future_iterator():
+    """A dead iterator from _asyncio's free list, once yielded, hangs the next
+    full collection for good (see _referents). A child process asks, with the
+    collector off, so that a failure here cannot hang this worker."""
+    import subprocess
+
+    script = textwrap.dedent("""
+        import gc
+        gc.disable()
+        import _asyncio, asyncio, os
+        from tests.fakes.frozen_package import _references
+
+        async def wait():
+            loop = asyncio.get_running_loop()
+            future = loop.create_future()
+            loop.call_soon(future.set_result, None)
+            await future
+        asyncio.run(wait())
+        iterator = type(iter(_asyncio.Future(loop=asyncio.new_event_loop())))
+        walked = list(_references([_asyncio], namespaces=('tests.fakes',)))
+        assert _asyncio in walked
+        print(sum(type(value) is iterator for value in walked), flush=True)
+        os._exit(0)  # No collection at exit either.
+    """)
+    result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True,  # noqa: S603 - fixed local script
+                            timeout=GUARD, cwd=Path(__file__).parents[1],
+                            env=dict(os.environ, PYTHONPATH=os.pathsep.join(['.', 'src'])))
+    assert (result.returncode, result.stdout.strip()) == (0, '0'), result.stderr
 
 
 def test_reference_walk_atomic_code_constants():
