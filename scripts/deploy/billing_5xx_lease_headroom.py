@@ -84,7 +84,7 @@ usage: billing_5xx_lease_headroom.py REQUESTS_JSON LINES_JSON [OVERLAP_JSON]
        billing_5xx_lease_headroom.py --count JSON
        billing_5xx_lease_headroom.py --line-cutoff REQUESTS_JSON CUTOFF
        billing_5xx_lease_headroom.py --merge SEEN_JSON NEW_JSON
-       billing_5xx_lease_headroom.py --overlap-evidence REQUESTS_JSON LINES_JSON CUTOFF
+       billing_5xx_lease_headroom.py --unconfirmed REQUESTS_JSON LINES_JSON OVERLAP_JSON CUTOFF SEEN_JSON
   REQUESTS_JSON: gcloud logging read --format=json of the authorize,
                  heartbeat and settle 503s
   LINES_JSON:    gcloud logging read --format=json of the app's lines
@@ -93,8 +93,8 @@ usage: billing_5xx_lease_headroom.py REQUESTS_JSON LINES_JSON [OVERLAP_JSON]
                  that may be one of theirs excuses no other request.
 --merge prints every entry of either file, so a 503 an earlier read returned
 still counts when a later read leaves it out.
---overlap-evidence prints the marks written after CUTOFF and the requests each
-may excuse; a pass that rests on them is confirmed by a read that finds the same.
+--unconfirmed prints how many excused requests rest only on marks written after
+CUTOFF that no earlier read returned, and adds this read's marks to SEEN_JSON.
 Exits 0 when every 503 is paired, 1 when any is not (printing those), 2 on
 unreadable input or setting, and 3 when more heartbeat or settle 503s are
 paired than their allowance excuses (no read of the lines can pass that).
@@ -299,28 +299,6 @@ def line_cutoff(requests: list[dict[str, Any]], base_cutoff: str) -> str:
     return format_timestamp_ns(latest_ns)
 
 
-def overlap_evidence(
-    requests: list[dict[str, Any]], lines: list[dict[str, Any]], cutoff: str,
-) -> list[list[Any]]:
-    """Each mark written after the cutoff inside the window of a request that
-    started by it, with that request. Only such a mark can belong to a request
-    that started after the cutoff, whose own log may still be on its way."""
-    cutoff_ns = parse_timestamp_ns(cutoff)
-    if cutoff_ns is None:
-        raise ValueError(f"invalid cutoff: {cutoff!r}")
-    windows = [eligible for entry in requests if (eligible := _eligible_request(entry)) is not None]
-    evidence: set[tuple[str, str, int, int, int]] = set()
-    for entry in lines:
-        kind, trace = line_kind(entry), line_trace(entry)
-        ts = parse_timestamp_ns(entry.get("timestamp"))
-        if kind is None or trace is None or ts is None or ts <= cutoff_ns:
-            continue
-        for other_trace, route, start, end in windows:
-            if other_trace == trace and route == _ROUTE_BY_KIND[kind] and start <= ts <= end:
-                evidence.add((trace, route, start, end, ts))
-    return [list(item) for item in sorted(evidence)]
-
-
 def merge(seen: list[dict[str, Any]], new: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Every entry of either read: an entry both returned once, and equal
     entries as many times as the read that returned more of them."""
@@ -329,20 +307,11 @@ def merge(seen: list[dict[str, Any]], new: list[dict[str, Any]]) -> list[dict[st
     return [json.loads(text) for text in (counts_seen | counts_new).elements()]
 
 
-def pair(
-    requests: list[dict[str, Any]], lines: list[dict[str, Any]],
-    overlapping: Sequence[dict[str, Any]] = (),
-) -> tuple[list[dict[str, Any]], Counter[str]]:
-    """The request-log 503s that no line excuses, and how many each kind of
-    line excused. A mark excuses a 503 only when it has the same trace, is
-    allowed by the request's route (KINDS_BY_ROUTE), and its timestamp lies in
-    [request start, request start + latency]. Matching is one-to-one:
-    a mark falling in no visible request's window excuses nothing, and one
-    falling in two or more visible requests' windows with its trace excuses
-    neither. The requests in overlapping are visible in that sense only: they
-    are neither returned nor excused, and whatever one of them does not say
-    (its trace, route, start or latency) is taken as the value that keeps a
-    mark ambiguous."""
+def _sole_marks(
+    requests: list[dict[str, Any]], lines: list[dict[str, Any]], overlapping: Sequence[dict[str, Any]],
+) -> list[tuple[int, str, int]]:
+    """Each mark that can be only one visible request's: the request's index,
+    the mark's kind and its timestamp, in the order the lines were read."""
     by_trace_route: dict[tuple[str, str], list[tuple[int, int, int]]] = {}
     for index, entry in enumerate(requests):
         eligible = _eligible_request(entry)
@@ -356,8 +325,7 @@ def pair(
         ended = None if started is None or latency is None else started + latency
         overlaps.append((request_trace(entry), request_route(entry), started, ended))
 
-    matched: set[int] = set()
-    excused: Counter[str] = Counter()
+    marks: list[tuple[int, str, int]] = []
     for entry in lines:
         kind = line_kind(entry)
         trace = line_trace(entry)
@@ -378,14 +346,59 @@ def pair(
             for other_trace, other_route, started, ended in overlaps
         ):
             continue
-        req_index = candidates[0]
-        if req_index in matched:
-            continue
-        matched.add(req_index)
-        excused[kind] += 1
+        marks.append((candidates[0], kind, ts))
+    return marks
+
+
+def pair(
+    requests: list[dict[str, Any]], lines: list[dict[str, Any]],
+    overlapping: Sequence[dict[str, Any]] = (),
+) -> tuple[list[dict[str, Any]], Counter[str]]:
+    """The request-log 503s that no line excuses, and how many each kind of
+    line excused. A mark excuses a 503 only when it has the same trace, is
+    allowed by the request's route (KINDS_BY_ROUTE), and its timestamp lies in
+    [request start, request start + latency]. Matching is one-to-one:
+    a mark falling in no visible request's window excuses nothing, and one
+    falling in two or more visible requests' windows with its trace excuses
+    neither. The requests in overlapping are visible in that sense only: they
+    are neither returned nor excused, and whatever one of them does not say
+    (its trace, route, start or latency) is taken as the value that keeps a
+    mark ambiguous."""
+    matched: set[int] = set()
+    excused: Counter[str] = Counter()
+    for index, kind, _ts in _sole_marks(requests, lines, overlapping):
+        if index not in matched:
+            matched.add(index)
+            excused[kind] += 1
 
     left = [entry for index, entry in enumerate(requests) if index not in matched]
     return left, excused
+
+
+def unconfirmed(
+    requests: list[dict[str, Any]], lines: list[dict[str, Any]], overlapping: Sequence[dict[str, Any]],
+    cutoff: str, seen: list[Any],
+) -> tuple[int, list[Any]]:
+    """How many excused requests rest only on marks no earlier read returned,
+    and the marks seen so far, this read's included.
+
+    A mark written after the cutoff may be that of a request that started
+    after it and whose own log is still on its way, so it has to be there, and
+    still be one request's alone, in a later read. A mark written by the
+    cutoff cannot be such a request's."""
+    cutoff_ns = parse_timestamp_ns(cutoff)
+    if cutoff_ns is None:
+        raise ValueError(f"invalid cutoff: {cutoff!r}")
+    confirmed: dict[int, bool] = {}
+    marks = list(seen)
+    for index, kind, ts in _sole_marks(requests, lines, overlapping):
+        eligible = _eligible_request(requests[index])
+        assert eligible is not None  # only such a request has a mark
+        mark = [*eligible, kind, ts]
+        confirmed[index] = confirmed.get(index, False) or ts <= cutoff_ns or mark in seen
+        if mark not in marks:
+            marks.append(mark)
+    return sum(not ok for ok in confirmed.values()), marks
 
 
 def unpaired(requests: list[dict[str, Any]], lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -448,12 +461,19 @@ def main(argv: list[str]) -> int:
             print(f"unreadable gate input: {exc}", file=sys.stderr)
             return 2
         return 0
-    if len(argv) == 5 and argv[1] == "--overlap-evidence":
+    if len(argv) == 7 and argv[1] == "--unconfirmed":
         try:
-            print(json.dumps(overlap_evidence(_load(argv[2]), _load(argv[3]), argv[4])))
+            with open(argv[6], encoding="utf-8") as handle:
+                seen = json.load(handle)
+            if not isinstance(seen, list):
+                raise ValueError(f"{argv[6]}: expected a JSON list of marks")
+            count, seen = unconfirmed(*(_load(path) for path in argv[2:5]), argv[5], seen)
+            with open(argv[6], "w", encoding="utf-8") as handle:
+                json.dump(seen, handle)
         except (OSError, ValueError) as exc:
             print(f"unreadable gate input: {exc}", file=sys.stderr)
             return 2
+        print(count)
         return 0
     if len(argv) == 4 and argv[1] == "--merge":
         try:

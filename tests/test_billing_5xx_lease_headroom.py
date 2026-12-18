@@ -3086,8 +3086,9 @@ def test_each_new_mark_after_the_cutoff_needs_a_confirming_read_of_its_own(tmp_p
     for name, requests, lines, overlaps, expected, reads in (
         ("late_retry_log", [first, both], [[own_mark], [own_mark, retry_mark]], [[], [], [retry]], 1, 4),
         ("no_retry", [first, both], [[own_mark], [own_mark, retry_mark]], [[]], 0, 3),
-        # Marks that come and go are never confirmed: the gate stops, and fails.
-        ("flapping", [both], [[own_mark, retry_mark], [own_mark, retry_mark, (151_000_000, retry_mark[1])]] * 4, [[]], 1, 3),
+        # A new mark at every read is never confirmed: the gate stops, and fails.
+        ("always_new", [both], [[own_mark, (150_000_000 + n, retry_mark[1])] for n in range(4)], [[]], 1, 3),
+        ("retry_log_with_its_mark", [first, both], [[own_mark], [own_mark, retry_mark]], [[], [retry]], 1, 3),
         # A mark written before the cutoff cannot be a later request's.
         ("mark_before_cutoff", [first], [[(-10_000_000, own_mark[1])]], [[]], 0, 1),
     ):
@@ -3099,7 +3100,30 @@ def test_each_new_mark_after_the_cutoff_needs_a_confirming_read_of_its_own(tmp_p
         )
         assert result.returncode == expected, (name, result.stdout, result.stderr)
         assert state["requests"] == reads, name
-        assert ("kept changing" in result.stdout) is (name == "flapping")
+        assert ("kept changing" in result.stdout) is (name == "always_new")
+
+
+def test_a_mark_is_confirmed_by_its_kind_and_only_where_the_pass_rests_on_it() -> None:
+    from scripts.deploy import billing_5xx_lease_headroom as pairing
+
+    cutoff = "2026-11-13T13:04:15.100000Z"
+    at = "2026-11-13T13:04:15.200000Z"
+    request = _authorize_503(TRACE, timestamp="2026-11-13T13:04:15.050000Z", latency="0.500s")
+    busy, strict = _busy_line_entry(TRACE, timestamp=at), _strict_line_entry(TRACE, timestamp=at)
+    count, seen = pairing.unconfirmed([request], [busy], [], cutoff, [])
+    assert count == 1
+    # Another kind at the same instant is another mark; the first one returning is not.
+    count, seen = pairing.unconfirmed([request], [strict], [], cutoff, seen)
+    assert count == 1
+    assert pairing.unconfirmed([request], [busy], [], cutoff, seen)[0] == 0
+    # A later request's ambiguous mark beside a confirmed one changes nothing.
+    later = _authorize_503(TRACE, timestamp="2026-11-13T13:04:15.300000Z", latency="0.080s")
+    extra = _busy_line_entry(TRACE, timestamp="2026-11-13T13:04:15.350000Z")
+    assert pairing.pair([request], [strict, extra], [later])[0] == []
+    assert pairing.unconfirmed([request], [strict, extra], [later], cutoff, seen)[0] == 0
+    # Nor does a new mark when one written by the cutoff already excuses it.
+    early = _busy_line_entry(TRACE, timestamp="2026-11-13T13:04:15.100000Z")
+    assert pairing.unconfirmed([request], [early, extra], [], cutoff, [])[0] == 0
 
 
 @pytest.mark.parametrize("later", [[], [OTHER_TRACE]])

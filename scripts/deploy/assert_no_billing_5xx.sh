@@ -162,6 +162,7 @@ line_filter='(textPayload:"INFO trusted_router.routes.internal.gateway billing.l
 
 echo '[]' >"${work}/requests.json"
 echo '[]' >"${work}/overlap.json"
+echo '[]' >"${work}/marks.json"
 
 # Add the read in $1.new.json to what earlier attempts read. A 503 seen once
 # counts for the rest of this call, even when a later read leaves it out. Mark
@@ -173,7 +174,6 @@ keep_seen() {
 }
 
 attempt=0
-confirmed="[]"
 confirmations=0
 while :; do
   # Re-read requests together with lines on every attempt so a later retry's
@@ -257,20 +257,19 @@ ${lease_503_shape}" \
   status=$?
   set -e
   if [ "${status}" -eq 0 ]; then
-    if ! evidence="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --overlap-evidence "${work}/requests.json" "${work}/lines.json" "${CUTOFF}")"; then
+    if ! waiting="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --unconfirmed "${work}/requests.json" "${work}/lines.json" "${work}/overlap.json" "${CUTOFF}" "${work}/marks.json")"; then
       echo "billing-path 5xx gate could not check the marks written after the cutoff in ${REGION} revision ${REVISION} after ${SINCE}; failing closed"
       exit 1
     fi
-    if [ "${evidence}" != "[]" ] && [ "${evidence}" != "${confirmed}" ]; then
+    if [ "${waiting}" != "0" ]; then
       # A mark written after the cutoff may be a later request's whose own log
-      # has not arrived yet. Pass only once a second read finds the same marks
-      # and requests; whatever is new in that read needs a read of its own.
+      # has not arrived yet. Pass only once each excused request has a mark that
+      # an earlier read returned too.
       if [ "${confirmations}" -gt "${LINE_RETRIES}" ]; then
         echo "${report}"
         echo "billing-path 5xx gate: the marks written after the cutoff kept changing in ${REGION} revision ${REVISION} after ${SINCE}; failing closed"
         exit 1
       fi
-      confirmed="${evidence}"
       confirmations=$((confirmations + 1))
       sleep "${LINE_RETRY_SECONDS}"
       continue
