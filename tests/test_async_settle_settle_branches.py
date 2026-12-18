@@ -34,10 +34,9 @@ import pytest
 from fastapi import HTTPException
 
 from tests.test_async_settle_admission import request
-from tests.test_async_settle_handler import WIRE, _drain_async, call, prepare, row_for
+from tests.test_async_settle_handler import _drain_async, call, prepare, row_for
 from tests.test_async_settle_handler import env as env
 from tests.test_async_settle_ticket import authorization, endpoint, runtime, settings
-from tests.test_billing_snapshot import endpoint_from_candidate
 from trusted_router import billing_snapshot as billing
 from trusted_router import catalog_registry, routing
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, ModelEndpoint
@@ -378,14 +377,36 @@ def test_the_one_hour_count_cannot_ride_an_async_settlement() -> None:
     assert mixed["expected_microdollars"] > plain
 
 
-def _hold_after_authorize(env: Any, monkeypatch: pytest.MonkeyPatch, kind: str) -> tuple[dict[str, Any], str]:
-    """An async-v1 request whose route is then held and repriced a thousandfold.
-    The older wire's copy of the authorization has the same frozen prices."""
-    routes = [endpoint_from_candidate(c) for c in WIRE["billing_snapshot"]["candidates"]]
-    body, auth, _key = prepare(env, kind=kind, authorize={
+def _route(model_id: str, provider: str, **changes: Any) -> ModelEndpoint:
+    return endpoint(id=f"{model_id}@{provider}/prepaid", model_id=model_id, provider=provider, **changes)
+
+
+# Two authorized routes of different prices; the first has a priority tariff.
+SERVED = _route("openai/gpt-5.6-terra", "openai", prompt_price_microdollars_per_million_tokens=2_000_000,
+                completion_price_microdollars_per_million_tokens=12_000_000)
+FALLBACK = _route("deepseek/billing-v1", "venice", prompt_price_microdollars_per_million_tokens=700_000,
+                  completion_price_microdollars_per_million_tokens=900_000)
+
+
+def _hold_after_authorize(
+    env: Any, monkeypatch: pytest.MonkeyPatch, kind: str, *, heartbeat: ModelEndpoint = SERVED,
+) -> tuple[dict[str, Any], str]:
+    """An async-v1 request served by SERVED, whose two routes are then held and
+    repriced a thousandfold. Both wires have the same prices, frozen at authorize."""
+    routes = (SERVED, FALLBACK)
+    snapshot = billing.build_snapshot(routes, billing.Eligibility())
+    raw = billing.RawUsage(input_tokens=1000, output_tokens=100)
+    charges = {route.id: billing.evaluate(snapshot, route.id, raw, billing.Eligibility()) for route in routes}
+    assert charges[SERVED.id].charge_micro != charges[FALLBACK.id].charge_micro
+    body, auth, _key = prepare(env, kind=kind, case={
+        "snapshot": snapshot.model_dump(mode="json"), "context": {}, "raw_usage": raw.model_dump(),
+        "selected_endpoint": SERVED.id, "expected_charge_micro": charges[SERVED.id].charge_micro,
+        "expected_normalized_usage": charges[SERVED.id].usage.model_dump(), "reservation_estimate_micro": 100_000,
+    }, authorize={
         "pricing_snapshot": canonical_pricing_snapshot(endpoint_pricing_document(routes)), "stage_d_reason": "ok",
     })
-    assert [c["endpoint_id"] for c in body["billing_snapshot"]["candidates"]] == [route.id for route in routes]
+    # Which route served, as the first heartbeat records it.
+    env[1].gateway_authorizations[auth.id]["selected_endpoint_id"] = heartbeat.id
     assert billing_pricing_snapshot(env[0].get_gateway_authorization(auth.id)) is not None
     held = {}
     for route in routes:
@@ -435,7 +456,8 @@ def test_neither_wire_settles_a_held_route_at_the_priority_tier(
     """Priority is priced from the catalog. The async wire hands it back to the
     older one, which leaves it to a revision that still lists the route."""
     body, aid = _hold_after_authorize(env, monkeypatch, "settle")
-    monkeypatch.setattr(gateway, "openai_priority_applies", lambda _endpoint, tier, **_kw: tier == "priority")
+    assert gateway.openai_priority_applies(
+        SERVED, "priority", at=env[0].get_gateway_authorization(aid).created_at)
     with pytest.raises(HTTPException) as refused:
         _settle_older_wire(env, body, "settle", service_tier="priority")
     assert refused.value.status_code == 503
@@ -448,14 +470,14 @@ def test_neither_wire_settles_a_held_route_at_the_priority_tier(
     assert _settle_older_wire(env, body, "settle")["cost_microdollars"] == body["terminal"]["charge_micro"]
 
 
-def test_a_held_route_another_endpoint_was_recorded_for_is_never_charged_its_held_price(
+def test_a_held_route_the_heartbeat_disagrees_with_is_charged_only_its_own_frozen_price(
     env: Any, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The one difference: the older wire waits (503) when a heartbeat recorded
-    another endpoint. The async one has never compared them, on a listed route
-    either; it charges the frozen price of the endpoint its terminal names."""
-    body, aid = _hold_after_authorize(env, monkeypatch, "settle")
-    env[1].gateway_authorizations[aid]["selected_endpoint_id"] = "another/model@host/prepaid"
+    the other authorized route. The async one has never compared them, on a
+    listed route either; it charges the frozen price of the route its terminal
+    names."""
+    body, aid = _hold_after_authorize(env, monkeypatch, "settle", heartbeat=FALLBACK)
     with pytest.raises(HTTPException) as refused:
         _settle_older_wire(env, body, "settle")
     assert refused.value.status_code == 503 and not env[0].get_gateway_authorization(aid).settled
@@ -483,10 +505,6 @@ def _covering_facts() -> set[str]:
 
 SETTINGS = settings(async_settle_decide_route=True)
 RUNTIME = runtime()
-
-
-def _route(model_id: str, provider: str, **changes: Any) -> ModelEndpoint:
-    return endpoint(id=f"{model_id}@{provider}/prepaid", model_id=model_id, provider=provider, **changes)
 
 
 ORDINARY = _route("deepseek/billing-v1", "venice")
