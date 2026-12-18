@@ -231,6 +231,7 @@ def test_a_terminal_naming_only_the_model_takes_a_held_route_last(
     {**CANARY, "model_type": None}, {**CANARY, "upstream_id": " "},
     {**CANARY, "missing_since": "not-a-date"}, {**MULTI, "missing_since": None},
     {"routable_reason": "awaiting-price"}, {"routable_reason": "operator-hold"}, {},
+    {"routable_reason": "provider-model-not-found"},  # accepted only on a listed row
     {"routable_reason": []}, {"routable_reason": {}},
 ])
 def test_unpriced_malformed_or_unrelated_holds_stay_retryable(
@@ -325,14 +326,27 @@ def test_an_openai_priority_settle_on_a_held_route_is_retried(
     assert _unsettled(prior) is (status == 503)
 
 
-@pytest.mark.parametrize("field", ["context_length", "max_output_tokens", "reliability"])
+def _nested(depth: int) -> list[Any]:
+    value: list[Any] = []
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+@pytest.mark.parametrize("changes", [
+    {"context_length": float("inf")}, {"max_output_tokens": float("inf")}, {"context_length": float("nan")},
+    {"reliability": {"completion_timeout_seconds": 10**400}},
+    {"price_tiers": _nested(520)},
+    # One price, however it is written.
+    {"input_token_price_per_m": 10**20}, {"input_token_price_per_m": 1e20},
+    {"input_token_price_per_m": str(10**20)}, {"output_token_price_per_m": "1" + "0" * 400},
+])
 def test_a_held_row_with_an_unreadable_number_is_refused_not_fatal(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, field: str,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, changes: dict[str, Any],
 ) -> None:
     """JSON 1e309 reads as infinity, and no float holds a 400-digit integer."""
     serve_manifest_rows(monkeypatch, tmp_path, "lyceum", [LYCEUM_ROW])
-    value: Any = {"completion_timeout_seconds": 10**400} if field == "reliability" else float("inf")
-    assert _parse(monkeypatch, tmp_path, **CANARY, **{field: value}) == ({}, {})
+    assert _parse(monkeypatch, tmp_path, **CANARY, **changes) == ({}, {})
 
 
 @pytest.mark.parametrize("held", [False, True])
@@ -407,6 +421,10 @@ def test_an_operator_hold_on_a_live_row_lets_prior_requests_finish(
     (CANARY, True),
     # Listed, so never the delisted table, which an authorize replay reads.
     ({"routable_reason": "delisted-upstream", "missing_since": "2026-12-18"}, True),
+    # What a refresh later writes on a listed row.
+    ({"routable_reason": "provider-model-not-found"}, True),
+    ({"routable_reason": "provider-alias-unavailable"}, True),
+    ({"routable_reason": "provider-geographic-restriction"}, True),
     ({"routable_reason": "awaiting-price"}, False),
     ({"routable": True, "routable_reason": "awaiting-price"}, False),
     ({"routable": True, **CANARY}, False),

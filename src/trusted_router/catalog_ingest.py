@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from pathlib import Path
@@ -1201,16 +1200,33 @@ _HELD_CHAT_REASONS = frozenset({
 })
 
 
-def _numbers_are_readable(value: object) -> bool:
-    """No infinity (how JSON 1e309 reads), NaN or integer past 64 bits anywhere
-    in value. The catalog's parsers raise on those, which stops startup."""
-    if isinstance(value, dict):
-        return all(_numbers_are_readable(item) for item in value.values())
-    if isinstance(value, list):
-        return all(_numbers_are_readable(item) for item in value)
-    if isinstance(value, float):
-        return math.isfinite(value)
-    return not isinstance(value, int) or abs(value) < 2**63
+# What refreshes write on rows OPERATOR_HELD_PROVIDER_MODELS names, beyond those.
+_LISTED_HOLD_REASONS = _HELD_CHAT_REASONS | {
+    "provider-model-not-found", "provider-alias-unavailable", "provider-geographic-restriction",
+}
+
+
+def _numbers_are_readable(row: dict[str, Any]) -> bool:
+    """No number in row, however it is written, that is infinite (how JSON
+    1e309 reads), NaN or past 64 bits. The catalog's parsers raise on the first
+    two, which stops startup. A loop, so deep nesting cannot raise either."""
+    pending: list[object] = [row]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, int | float | str):
+            try:
+                number = float(value)
+            except ValueError:  # a string that is not a number
+                continue
+            except OverflowError:
+                return False
+            if not abs(number) < 2**63:  # false for NaN too
+                return False
+    return True
 
 
 def _held_chat_tariff(row: dict[str, Any], *, operator_listed: bool = False) -> bool:
@@ -1230,7 +1246,8 @@ def _held_chat_tariff(row: dict[str, Any], *, operator_listed: bool = False) -> 
     if not isinstance(endpoints, list):
         return False
     live = operator_listed and row.get("routable", True) is True and reason is None
-    held = row.get("routable") is False and isinstance(reason, str) and reason in _HELD_CHAT_REASONS
+    known = _LISTED_HOLD_REASONS if operator_listed else _HELD_CHAT_REASONS
+    held = row.get("routable") is False and isinstance(reason, str) and reason in known
     if not (live or held) or not _numbers_are_readable(row):
         return False
     if since is not None or reason == "delisted-upstream":
