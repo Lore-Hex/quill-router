@@ -226,7 +226,7 @@ REVIEWED_FINGERPRINTS = {
     ('scripts/fastpath/key_cap_vectors.py', '_scratch_table'): "4ba4859868f1230fe662e28d5efe2d487bcd3fa8d7139d06143c9cd008b2d5dc",
     ('scripts/fastpath/key_window_vectors.py', '_Snapshot.execute_sql'): "2147f0aeee09c61d52aa69bd1663ba11eabed6f548320f961aa40fd0b0f127bb",
     ('scripts/stress_credit_shards.py', 'run_stress'): "7bd0e15ab3a45a4e9601fac8b804d76cb52fc1ed50ef01187dac8f76a3c50017",
-    ('fastpath/schema/fastpath.sql', '<file>'): "5005da377560ef594eb1fdfc0512e42ff5d1d17d46cb2f3b3ae4645ec86cf59b",
+    ('fastpath/schema/fastpath.sql', '<file>'): "b7796695f041287e9897e0a5ad84f9842395f787d64d2cd70654b2591376e3ab",
     ('scripts/deploy/migrate_typed_counters.sh', '<file>'): "68e7c24363d16b529e3392d154b277b8eb2b4385dd317b38214bb29de40c9809",
 }
 

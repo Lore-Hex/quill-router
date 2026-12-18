@@ -119,6 +119,12 @@ type Config struct {
 	// default, it audits nothing. Fleet is its settings.
 	FleetAudit bool
 	Fleet      auditor.FleetConfig
+	// CompareRecords runs the record comparer (auditor.Comparer,
+	// docs/design/fast-admission-terminals.md section 8, step 7) on the
+	// admission node while it owns the ring key auditor.CompareKey; off, the
+	// default, it reads and compares nothing. Compare is its settings.
+	CompareRecords bool
+	Compare        auditor.CompareConfig
 
 	// Alert tells a person what the auditor finds that needs one; nil logs
 	// it.
@@ -268,6 +274,12 @@ func Defaults() Config {
 		// hours told.
 		Fleet: auditor.FleetConfig{Every: time.Hour, Check: time.Minute, Progress: 30 * time.Minute,
 			Within: 26 * time.Hour, Rate: 5, Deadline: 10 * time.Second, Stale: 3 * time.Hour},
+		// The record comparer's defaults (step 7): ten-minute windows read ten
+		// minutes after they end, checked every minute, catching up at most an
+		// hour behind the newest ready window, 100 packs a page, 100 keys a
+		// batched read, 200 settles a second, 15 seconds per store call.
+		Compare: auditor.CompareConfig{Window: 10 * time.Minute, Delay: 10 * time.Minute, Check: time.Minute,
+			Lookback: time.Hour, PageSize: 100, BatchSize: 100, Rate: 200, Deadline: auditor.StoreDeadline},
 		Stopping: 10 * time.Second,
 		HandOff:  10 * time.Second,
 	}
@@ -352,6 +364,9 @@ func (c Config) valid() error {
 	case c.FleetAudit && !c.Admission:
 		// The key's owner is one of the members that take leases.
 		return errors.New("service: the fleet audit runs on an admission node, of which the ring picks its owner")
+	case c.CompareRecords && !c.Admission:
+		// The key's owner is one of the members that take leases.
+		return errors.New("service: the record comparer runs on an admission node, of which the ring picks its owner")
 	case !c.Admission && !c.Auditor:
 		return errors.New("service: a process runs an admission node, an auditor member, or both")
 	case c.Address == "":
@@ -1212,6 +1227,15 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 			return err
 		}
 		p.run("fleet audit", fleet.Run)
+	}
+	if cfg.CompareRecords {
+		cc := cfg.Compare
+		cc.Store, cc.Members, cc.Self, cc.Clock, cc.Alert = s, members, cfg.Address, time.Now, cfg.Alert
+		comparer, err := auditor.NewComparer(cc)
+		if err != nil {
+			return err
+		}
+		p.run("record compare", comparer.Run)
 	}
 	// The edge, made before the node, admits through its front door.
 	p.admitter.Bind(door)

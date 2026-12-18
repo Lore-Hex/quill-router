@@ -1,0 +1,116 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"cloud.google.com/go/spanner"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
+)
+
+func TestTheRecordComparerIsDarkByDefault(t *testing.T) {
+	cfg := Defaults()
+	if cfg.CompareRecords {
+		t.Fatal("the defaults run the record comparer")
+	}
+	want := auditor.CompareConfig{
+		Window:    10 * time.Minute,
+		Delay:     10 * time.Minute,
+		Check:     time.Minute,
+		Lookback:  time.Hour,
+		PageSize:  100,
+		BatchSize: 100,
+		Rate:      200,
+		Deadline:  auditor.StoreDeadline,
+	}
+	if !reflect.DeepEqual(cfg.Compare, want) {
+		t.Fatalf("the record comparer's defaults %+v, want %+v", cfg.Compare, want)
+	}
+	cfg.Address, cfg.Region = "127.0.0.1:1", "us-central1"
+	cfg.SettleTopic, cfg.RecordTopic = "projects/spike/topics/settle-log", "projects/spike/topics/records"
+	cfg.SettleSubscription, cfg.RecordSubscription = "projects/spike/subscriptions/auditor",
+		"projects/spike/subscriptions/stager"
+	cfg.Auditor, cfg.CompareRecords = true, true
+	if err := cfg.valid(); err == nil || !strings.Contains(err.Error(), "record comparer runs on an admission node") {
+		t.Fatalf("a record comparer on an auditor member alone: %v", err)
+	}
+	cfg.Admission, cfg.Key = true, key
+	if err := cfg.valid(); err != nil {
+		t.Fatalf("a record comparer on an admission node: %v", err)
+	}
+}
+
+func TestAnAdmissionNodeWithRecordCompareAlertsMissingRecord(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	ctx := context.Background()
+	db, err := emulator.Database(ctx, storetest.UniqueID("rcmp")[:20], nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
+	ws := storetest.UniqueID("ws")
+	lease := store.NewLeaseID()
+	now := time.Now().UTC()
+	newest := now.Add(-10 * time.Minute).Truncate(10 * time.Minute).Add(-10 * time.Minute)
+	packBody := []byte(`{"v":1,"winners":[{"a":"gwa-missing-rec","kind":"settle","charge":10,"record_id":"o1","work":{"v":1}}]}`)
+	// Seed both the current ready window and the next window in case a 10-minute
+	// wall-clock boundary turns while the node starts up.
+	muts := []*spanner.Mutation{
+		spanner.InsertMap("tr_lease", map[string]any{
+			"workspace_id": ws, "lease_id": lease, "region": "us-central1", "workspace_shard": int64(0),
+			"owner_node": "node-a", "owner_epoch": int64(1), "state": "open", "granted": int64(100),
+			"allocation": int64(100), "expiry": now.Add(time.Hour), "key_status_version": int64(0),
+		}),
+		spanner.InsertMap("tr_lease_winners", map[string]any{
+			"workspace_id": ws, "lease_id": lease, "commit_version": int64(1),
+			"pack": packBody, "winner_count": int64(1), "work_done_at": newest.Add(5 * time.Minute),
+		}),
+		spanner.InsertMap("tr_lease_winners", map[string]any{
+			"workspace_id": ws, "lease_id": lease, "commit_version": int64(2),
+			"pack": packBody, "winner_count": int64(1), "work_done_at": newest.Add(15 * time.Minute),
+		}),
+	}
+	if _, err := db.Apply(ctx, muts); err != nil {
+		t.Fatal(err)
+	}
+	out := &lines{}
+	saved := alertOutput
+	alertOutput = out
+	t.Cleanup(func() { alertOutput = saved })
+	ps, _ := fakePubSub(t)
+	cfg := config(listen(t))
+	cfg.Alert, cfg.CompareRecords = nil, true
+	start(t, cfg, Clients{Spanner: db, PubSub: ps})
+	var line string
+	eventually(t, 20*time.Second, "the record compare alert written", func() (bool, error) {
+		for _, l := range strings.Split(out.String(), "\n") {
+			if strings.Contains(l, "record_compare_diff") {
+				line = l
+				return true, nil
+			}
+		}
+		return false, nil
+	})
+	body, found := strings.CutPrefix(line, "<3>")
+	if !found {
+		t.Fatalf("missing err priority prefix: %q", line)
+	}
+	var got map[string]any
+	want := map[string]any{
+		"message":                       "fastpath alert: " + auditor.AlertRecordCompareDiff,
+		"subject":                       "gwa-missing-rec record_missing",
+		"logging.googleapis.com/labels": map[string]any{"fastpath_alert": "record_compare_diff"},
+	}
+	if err := json.Unmarshal([]byte(body), &got); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("alert line %q: err=%v, want %v", line, err, want)
+	}
+}

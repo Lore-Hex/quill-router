@@ -141,6 +141,10 @@ func run() error {
 	flag.BoolVar(&cfg.FleetAudit, "fleet-audit", false,
 		"audit every workspace the switch names, an hour a pass, while this node owns the ring key fleet-audit "+
 			"(docs/design/fast-admission-widening.md section 7); needs -roles admission; off audits nothing")
+	flag.BoolVar(&cfg.CompareRecords, "compare-records", false,
+		"compare settled full records with Python's rows, writing nothing, while this node owns the ring key "+
+			"record-compare (docs/design/fast-admission-terminals.md section 8, step 7); needs -roles admission; "+
+			"off compares nothing")
 	debugAddress := flag.String("debug-address", service.DebugAddress,
 		"where the goroutine dump is served, GET /debug/goroutines (docs/runbooks/fastpath-alerts.md): a loopback IP address "+
 			"and port only; empty serves none")
