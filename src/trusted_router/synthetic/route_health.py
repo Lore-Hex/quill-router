@@ -1318,7 +1318,9 @@ def report_route_holds(
                 "a rollout has carried its snapshot (scripts/deploy/price_snapshot_deploy.py)",
                 fingerprint=["route-hold-not-applied", flag.provider, flag.model],
                 tags=tags,
-                claim_detail=claim_detail,
+                # The overdue clock can restart within one episode
+                # (_qualified_at), and is then overdue anew.
+                claim_detail=f"{claim_detail};qualified={route.qualified_at}",
             )
             continue
         if repeat:
