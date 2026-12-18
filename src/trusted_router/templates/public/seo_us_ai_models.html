@@ -1,4 +1,5 @@
 {% extends "public/_base.html" %}
+{% from "public/_epoch.html" import epoch_note %}
 {% block body %}
 <section class="panel" aria-label="US model shortlist">
   <div class="panel-head"><h2>Start with open weights. Choose the operator separately.</h2></div>
@@ -51,7 +52,7 @@ reply = client.chat.completions.create(
         <tbody>
           {% for model in region.liberty_models %}
           <tr>
-            <td><a href="{{ model.detail_href }}"><code>{{ model.id }}</code></a><br>{{ model.name }}</td>
+            <td><a href="{{ model.detail_href }}"><code>{{ model.id }}</code></a><br>{{ model.name }}{{ epoch_note(model.id) }}</td>
             <td>{{ model.context_length }}</td>
             <td>
               <div class="mini-links">
