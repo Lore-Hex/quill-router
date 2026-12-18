@@ -10,7 +10,7 @@
 <section class="compare-hero" data-title-size="{{ page_header_title_size(heading) }}" data-phone-title-size="{{ page_header_title_size(heading, true) }}">
   <div class="compare-title">
     <div class="compare-logos" aria-hidden="true">
-      {% for model in (left, right) %}{% if model.publisher_slug %}<img src="{{ provider_logo_url(model.publisher_slug) }}" alt="" width="34" height="34">{% endif %}{% endfor %}
+      {% for model in (left, right) %}{% if model.publisher_slug %}<img src="{{ provider_logo_url(model.publisher_slug) }}" alt="{{ model.provider }} logo" width="34" height="34">{% endif %}{% endfor %}
     </div>
     <h1>{{ heading }}</h1>
   </div>
