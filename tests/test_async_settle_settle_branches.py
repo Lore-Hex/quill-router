@@ -27,6 +27,7 @@ from __future__ import annotations
 import ast
 import json
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -394,20 +395,31 @@ def _hold_after_authorize(
     """An async-v1 request served by SERVED, whose two routes are then held and
     repriced a thousandfold. Both wires have the same prices, frozen at authorize."""
     routes = (SERVED, FALLBACK)
-    snapshot = billing.build_snapshot(routes, billing.Eligibility())
+    streamed = billing.Eligibility(streamed=True)
+    snapshot = billing.build_snapshot(routes, streamed)
     raw = billing.RawUsage(input_tokens=1000, output_tokens=100)
-    charges = {route.id: billing.evaluate(snapshot, route.id, raw, billing.Eligibility()) for route in routes}
+    charges = {route.id: billing.evaluate(snapshot, route.id, raw, streamed) for route in routes}
     assert charges[SERVED.id].charge_micro != charges[FALLBACK.id].charge_micro
     body, auth, _key = prepare(env, kind=kind, case={
-        "snapshot": snapshot.model_dump(mode="json"), "context": {}, "raw_usage": raw.model_dump(),
+        "snapshot": snapshot.model_dump(mode="json"), "context": {"streamed": True},
+        "raw_usage": raw.model_dump(),
         "selected_endpoint": SERVED.id, "expected_charge_micro": charges[SERVED.id].charge_micro,
         "expected_normalized_usage": charges[SERVED.id].usage.model_dump(), "reservation_estimate_micro": 100_000,
     }, authorize={
         "pricing_snapshot": canonical_pricing_snapshot(endpoint_pricing_document(routes)), "stage_d_reason": "ok",
+        "stage_d_prompt_tokens": 1000, "stage_d_max_output_tokens": 200,
     })
-    # Which route served, as the first heartbeat records it.
-    env[1].gateway_authorizations[auth.id]["selected_endpoint_id"] = heartbeat.id
-    assert billing_pricing_snapshot(env[0].get_gateway_authorization(auth.id)) is not None
+    now = datetime.now(UTC)
+    accepted = env[0].heartbeat_gateway_typed(
+        authorization_id=auth.id, seq=1, started_at=now, selected_endpoint_id=heartbeat.id,
+        usage={"input_tokens": 1000, "output_tokens": 50, "cache_read_input_tokens": 0,
+               "cache_creation_input_tokens": 0, "price_tier_input_tokens": 0, "reasoning_tokens": 0},
+        heartbeat_hash="held-route", stream=True, grace_seconds=60, now=now,
+    )
+    assert accepted.accepted, accepted
+    stored = env[0].get_gateway_authorization(auth.id)
+    assert (stored.heartbeat_seq, stored.selected_endpoint_id) == (1, heartbeat.id)
+    assert billing_pricing_snapshot(stored) is not None
     held = {}
     for route in routes:
         monkeypatch.delitem(MODEL_ENDPOINTS, route.id, raising=False)
@@ -421,6 +433,8 @@ def _hold_after_authorize(
                     route.completion_price_microdollars_per_million_tokens * 1000),
             ),
         )
+    # A real delisting of either model must not answer for the held table.
+    monkeypatch.setattr(catalog_registry, "DELISTED_CHAT_SETTLEMENT_ROUTES", {})
     monkeypatch.setattr(catalog_registry, "HELD_CHAT_SETTLEMENT_ROUTES", held)
     return body, auth.id
 

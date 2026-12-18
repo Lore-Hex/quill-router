@@ -1218,12 +1218,15 @@ def _numbers_are_readable(row: dict[str, Any]) -> bool:
         elif isinstance(value, list):
             pending.extend(value)
         elif isinstance(value, int | float | str):
+            number: int | float
             try:
-                number = float(value)
-            except ValueError:  # a string that is not a number
-                continue
-            except OverflowError:
-                return False
+                # An integer stays one: a float cannot tell 2**63 - 1 from 2**63.
+                number = value if isinstance(value, int | float) else int(value)
+            except ValueError:
+                try:
+                    number = float(value)
+                except ValueError:  # a string that is not a number
+                    continue
             if not abs(number) < 2**63:  # false for NaN too
                 return False
     return True

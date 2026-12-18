@@ -351,6 +351,19 @@ def test_a_held_row_with_an_unreadable_number_is_refused_not_fatal(
     assert _parse(monkeypatch, tmp_path, **CANARY, **changes) == ({}, {})
 
 
+@pytest.mark.parametrize("bound", [2**63 - 1, str(2**63 - 1)])
+def test_the_largest_64_bit_number_is_readable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bound: int | str,
+) -> None:
+    """The largest integer the store holds, and a valid last tier's bound."""
+    assert catalog_ingest._numbers_are_readable({"price_tiers": [{"max_prompt_tokens": bound}]})
+    for over in (2**63, str(2**63), -(2**63), float(2**63)):
+        assert not catalog_ingest._numbers_are_readable({"price_tiers": [{"max_prompt_tokens": over}]})
+    serve_manifest_rows(monkeypatch, tmp_path, "lyceum", [LYCEUM_ROW])
+    _, held = _parse(monkeypatch, tmp_path, **CANARY, context_length=bound)
+    assert set(held) == {LYCEUM_ENDPOINT}
+
+
 @pytest.mark.parametrize("held", [False, True])
 def test_a_refund_on_a_held_route_leaves_provider_funding_alone(
     client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, held: bool,
