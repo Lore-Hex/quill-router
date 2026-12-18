@@ -6,9 +6,10 @@ test a budget, and a wait added to it must not go unseen, whichever clock the
 test has and whoever waits. So each wait that ran out counts here for the
 seconds it asked for, not for those that the machine took: time.sleep(), a
 timed wait on a condition (so on an event or a semaphore), a timed join, an
-event loop's sleep or call_later(), and what a FakeClock is asked to sleep. A thread starts
-with the waits of the one that starts it, a pool's takes those of the one that
-submits its work, and one that joins a thread or takes a result is as late.
+event loop's sleep, timeout or call_later(), and what a FakeClock is asked to
+sleep. A thread starts with the waits of the one that starts it, a pool's takes
+those of the one that submits its work, and one that joins a thread or takes a
+result is as late.
 
 tests/conftest.py imports this before the application, which keeps references
 of its own to time.sleep.
@@ -30,6 +31,8 @@ _COND_WAIT = threading.Condition.wait
 _START = threading.Thread.start
 _JOIN = threading.Thread.join
 _CALL_LATER = asyncio.BaseEventLoop.call_later
+_TIMEOUT = asyncio.timeouts.timeout
+_TIMED_OUT = asyncio.Timeout._on_timeout  # type: ignore[attr-defined]
 _FUTURE = concurrent.futures.Future
 _FUTURE_INIT = _FUTURE.__init__
 _FUTURE_RUN = _FUTURE.set_running_or_notify_cancel
@@ -190,6 +193,27 @@ def _future_result(self: _FUTURE[Any], timeout: float | None = None) -> Any:
             catch_up(work.waits, work.began)
 
 
+def _timer_ran_out(delay: float, began: int) -> None:
+    # Timers run side by side.
+    left = delay - spent_since(began)
+    if left > 0:
+        spend(left)
+
+
+@functools.wraps(_TIMEOUT)
+def _timeout(delay: float | None) -> asyncio.Timeout:
+    timeout = _TIMEOUT(delay)
+    if delay is not None and not getattr(asyncio.get_running_loop(), "spends_its_own_time", False):
+        timeout.__dict__["metered"] = (delay, mark())
+    return timeout
+
+
+def _timed_out(self: asyncio.Timeout) -> None:
+    if "metered" in self.__dict__:
+        _timer_ran_out(*self.__dict__["metered"])
+    _TIMED_OUT(self)
+
+
 @functools.wraps(_CALL_LATER)
 def _call_later(
     self: asyncio.BaseEventLoop, delay: float, callback: Callable[..., object], *args: Any, context: Any = None
@@ -199,10 +223,7 @@ def _call_later(
     began = mark()
 
     def ran_out(*args: Any) -> None:
-        # Timers run side by side.
-        left = delay - spent_since(began)
-        if left > 0:
-            spend(left)
+        _timer_ran_out(delay, began)
         callback(*args)
 
     return _CALL_LATER(self, delay, ran_out, *args, context=context)
@@ -212,6 +233,8 @@ time.sleep = _sleep
 threading.Condition.wait = _cond_wait  # type: ignore[method-assign]
 threading.Thread.start = _start  # type: ignore[method-assign]
 threading.Thread.join = _join  # type: ignore[method-assign]
+asyncio.timeout = asyncio.timeouts.timeout = _timeout
+asyncio.Timeout._on_timeout = _timed_out  # type: ignore[attr-defined]
 asyncio.BaseEventLoop.call_later = _call_later  # type: ignore[method-assign]
 _FUTURE.__init__ = _future_init  # type: ignore[method-assign]
 _FUTURE.set_running_or_notify_cancel = _future_run  # type: ignore[method-assign]

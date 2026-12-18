@@ -291,9 +291,18 @@ def test_a_fake_clock_moves_by_the_timers_of_its_threads_event_loop(loop) -> Non
         cancelled = asyncio.ensure_future(asyncio.sleep(GUARD))
         await asyncio.sleep(0)
         cancelled.cancel()
+        for wait in (asyncio.wait_for(asyncio.Event().wait(), SHORT), in_time()):
+            with pytest.raises(TimeoutError):
+                await wait
+        async with asyncio.timeout(GUARD):
+            pass
+
+    async def in_time() -> None:
+        async with asyncio.timeout(2 * SHORT):
+            await asyncio.Event().wait()
 
     asyncio.run(main(), loop_factory=loop)
-    assert clock.monotonic() == pytest.approx(5 * SHORT, abs=SHORT / 1e3)
+    assert clock.monotonic() == pytest.approx(8 * SHORT, abs=SHORT / 1e3)
 
 
 def test_a_wait_moves_the_watching_clock_and_the_loops_once_each() -> None:
