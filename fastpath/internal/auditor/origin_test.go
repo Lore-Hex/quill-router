@@ -203,6 +203,7 @@ func TestStagerOriginsOnEmulator(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	stager.store = f.store // without StoreDeadline: the emulator's time is real
 	readOrigins := func(auth string, body []byte) []string {
 		t.Helper()
 		row, err := shared.Single().ReadRow(ctx, "tr_lease_staged",

@@ -385,8 +385,15 @@ def test_provider_health_is_monitored_separately_from_release_correctness() -> N
     assert "schedule:" in monitor
     assert "workflow_dispatch:" in monitor
     assert "-m provider_health" in monitor
-    # Every provider_health check, wherever it lives.
-    assert "uv run pytest -q -m provider_health\n" in monitor
+    # Every provider_health check, wherever it lives. One failure must not
+    # cancel the other half or hide an unrelated provider failure.
+    job = yaml.safe_load(monitor)["jobs"]["catalog-health"]
+    assert job["timeout-minutes"] == 10
+    assert job["strategy"] == {"fail-fast": False, "matrix": {"shard": [1, 2]}}
+    commands = [s["run"] for s in job["steps"] if s.get("name") == "Check time-sensitive provider state"]
+    assert commands == [
+        "uv run pytest -q -m provider_health --splits 2 --group ${{ matrix.shard }} --durations=10"
+    ]
     assert "continue-on-error" not in monitor
     assert "provider-catalog-health.yml" not in deploy
     assert "--workflow ci.yml" in deploy

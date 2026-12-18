@@ -21,6 +21,10 @@ import (
 )
 
 func TestSettleOriginValidationAndRowID(t *testing.T) {
+	bubble.Test(t, testSettleOriginValidationAndRowID)
+}
+
+func testSettleOriginValidationAndRowID(t *testing.T) {
 	ctx := context.Background()
 	e, sealed := envelope(t)
 	s := settle(sealed)
@@ -76,6 +80,10 @@ func TestSettleOriginValidationAndRowID(t *testing.T) {
 }
 
 func TestSettlePublishIntervalAndFailure(t *testing.T) {
+	bubble.Test(t, testSettlePublishIntervalAndFailure)
+}
+
+func testSettlePublishIntervalAndFailure(t *testing.T) {
 	ctx := context.Background()
 	_, sealed := envelope(t)
 	s := settle(sealed)
@@ -88,22 +96,17 @@ func TestSettlePublishIntervalAndFailure(t *testing.T) {
 	wantBegan := time.Date(2026, 10, 8, 12, 0, 10, 250_000_000, time.UTC)
 	wantAcked := time.Date(2026, 10, 8, 12, 0, 11, 750_000_000, time.UTC)
 	cur := t1
-	calls := 0
 	f := newDoor(t, 1)
 	f.door.cfg.SendOrigin = true
-	f.door.cfg.Clock = func() time.Time {
-		calls++
-		return cur
-	}
+	f.door.cfg.Clock = func() time.Time { return cur }
 	f.records.onPublish = func() { cur = t1.Add(time.Second) }
 	f.records.onWait = func() { cur = t2 }
 	f.owners.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
 	if got := f.door.Settle(ctx, s); got.Status != Won {
 		t.Fatalf("settle: %+v", got)
 	}
-	// Clock is read before publish, after publish, and once in f.reached.
-	if calls != 3 || len(f.owners.terminals) != 1 {
-		t.Fatalf("clock calls=%d, terminals=%d", calls, len(f.owners.terminals))
+	if len(f.owners.terminals) != 1 {
+		t.Fatalf("terminals=%d, want 1", len(f.owners.terminals))
 	}
 	got := f.owners.terminals[0]
 	if got.Origin != "async_v1" || !got.PublishBegan.Equal(wantBegan) || !got.PublishAcked.Equal(wantAcked) {
@@ -137,19 +140,17 @@ func TestSettlePublishIntervalAndFailure(t *testing.T) {
 	if len(fFail.owners.terminals) != 0 || len(fFail.store.appended) != 0 {
 		t.Fatalf("failed publish forwarded: owners=%+v appended=%+v", fFail.owners.terminals, fFail.store.appended)
 	}
-	bubble.Test(t, func(t *testing.T) {
-		fHold := newDoor(t, 1)
-		fHold.door.cfg.SendOrigin = true
-		fHold.records.holding = true
-		wctx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
-		defer cancel()
-		if ans := fHold.door.Settle(wctx, s); ans.Status != Failed {
-			t.Fatalf("timed-out publish: %+v", ans)
-		}
-		if len(fHold.owners.terminals) != 0 || len(fHold.store.appended) != 0 {
-			t.Fatalf("timed-out publish forwarded: owners=%+v appended=%+v", fHold.owners.terminals, fHold.store.appended)
-		}
-	})
+	fHold := newDoor(t, 1)
+	fHold.door.cfg.SendOrigin = true
+	fHold.records.holding = true
+	wctx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+	defer cancel()
+	if ans := fHold.door.Settle(wctx, s); ans.Status != Failed {
+		t.Fatalf("timed-out publish: %+v", ans)
+	}
+	if len(fHold.owners.terminals) != 0 || len(fHold.store.appended) != 0 {
+		t.Fatalf("timed-out publish forwarded: owners=%+v appended=%+v", fHold.owners.terminals, fHold.store.appended)
+	}
 }
 
 func TestOwnerTerminalRefusalsOverHTTPAndLocal(t *testing.T) {

@@ -494,6 +494,10 @@ func TestADispositionIsAnsweredWithinTheBudget(t *testing.T) {
 // with time kept for a terminal's append, and room in it for a publish's,
 // an owner's and a peer's full waits and the append's.
 func TestAnAnswerBudgetLeavesRoomForItsSteps(t *testing.T) {
+	bubble.Test(t, testAnAnswerBudgetLeavesRoomForItsSteps)
+}
+
+func testAnAnswerBudgetLeavesRoomForItsSteps(t *testing.T) {
 	f := newDoor(t, 1)
 	cfg := f.door.cfg // a publish's and an owner's wait of a second each, no peers
 	for _, c := range []struct{ answer, append, peer time.Duration }{

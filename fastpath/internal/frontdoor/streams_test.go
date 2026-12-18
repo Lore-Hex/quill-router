@@ -23,6 +23,10 @@ import (
 )
 
 func TestAHeartbeatCarriesEchoGrantedToItsOwner(t *testing.T) {
+	bubble.Test(t, testAHeartbeatCarriesEchoGrantedToItsOwner)
+}
+
+func testAHeartbeatCarriesEchoGrantedToItsOwner(t *testing.T) {
 	ctx := context.Background()
 	_, sealed := envelope(t)
 	f := newDoor(t, 1)

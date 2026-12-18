@@ -56,6 +56,7 @@ EXPIRING_PROVIDER_MANIFEST_SLUGS = frozenset(
         "hixtube",
         "muna",
         "negbeta",
+        "general-reasoning",
         "onton",
         "particle",
         "primalabs",
