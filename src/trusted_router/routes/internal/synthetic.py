@@ -832,8 +832,24 @@ def _record_benchmark_samples(samples: list[ProviderBenchmarkSample]) -> None:
         STORE.record_provider_benchmark(sample)
 
 
+# How long a monitor tick waits for the abuse sweep. The monitor gives up on the
+# whole request at 30 s, and one stuck store read can last 20.
+ABUSE_SWEEP_WAIT_SECONDS = 10.0
+_ABUSE_SWEEPS: set[asyncio.Task[None]] = set()
+
+
 async def _abuse_tripwire_pass(settings: Settings) -> None:
-    """One hourly abuse sweep riding the monitor tick; never fails the tick."""
+    """One hourly abuse sweep riding the monitor tick; never fails or holds the
+    tick. A slow sweep keeps running in its thread after the tick moves on."""
+    task = asyncio.create_task(_abuse_sweep(settings))
+    _ABUSE_SWEEPS.add(task)
+    task.add_done_callback(_ABUSE_SWEEPS.discard)
+    _, running = await asyncio.wait({task}, timeout=ABUSE_SWEEP_WAIT_SECONDS)
+    if running:
+        log.warning("abuse_tripwire.pass_still_running")
+
+
+async def _abuse_sweep(settings: Settings) -> None:
     try:
         await run_in_threadpool(run_hourly_tripwire_sweep, settings, STORE)
     except Exception:

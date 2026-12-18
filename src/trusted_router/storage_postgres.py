@@ -3527,6 +3527,9 @@ class PostgresStore(OperationalAnalyticsReads):
             )
         )
 
+    def webhook_event_recorded(self, source: str, event_id: str) -> bool:
+        return self._read_entity("webhook_event", f"{source}#{event_id}", dict) is not None
+
     # API keys ---------------------------------------------------------------
 
     def _write_key_limit_caps_tx(

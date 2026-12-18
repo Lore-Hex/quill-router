@@ -608,13 +608,16 @@ FORMAT JSON
         most common app name, first/last times and the largest member
         workspace's Credits spend in the window leave ClickHouse. The spend
         tells a payment ring (funded accounts) from a starter-credit farm
-        (accounts that never spent past their signup credit).
+        (accounts that never spent past their signup credit). The ids are cut
+        to the first 64 in order, the same ones every time: alerts are claimed
+        per workspace, so a changing sample would keep raising new ones.
+        ``workspaces`` is the full count.
         """
         return self._query(
             """
 SELECT
   session_id,
-  arraySort(groupUniqArray(64)(workspace_id)) AS workspace_ids,
+  arraySlice(arraySort(groupUniqArray(workspace_id)), 1, 64) AS workspace_ids,
   uniqExact(workspace_id) AS workspaces,
   topK(1)(app)[1] AS app,
   min(created_at) AS first_seen,
