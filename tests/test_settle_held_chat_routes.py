@@ -215,6 +215,7 @@ def test_a_terminal_naming_only_the_model_takes_a_held_route_last(
     {**CANARY, "model_type": None}, {**CANARY, "upstream_id": " "},
     {**CANARY, "missing_since": "not-a-date"}, {**MULTI, "missing_since": None},
     {"routable_reason": "awaiting-price"}, {"routable_reason": "operator-hold"}, {},
+    {"routable_reason": []}, {"routable_reason": {}},
 ])
 def test_unpriced_malformed_or_unrelated_holds_stay_retryable(
     client: TestClient, inference_key: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
@@ -255,6 +256,7 @@ def test_a_stream_authorized_before_the_hold_settles_at_its_stored_price(
     endpoint_id, aid = authorized["endpoint_id"], authorized["authorization_id"]
     assert db.gateway_authorizations[aid]["pricing_snapshot"]
     live = catalog.MODEL_ENDPOINTS[endpoint_id]
+    monkeypatch.setattr(catalog_registry, "DELISTED_CHAT_SETTLEMENT_ROUTES", {})
     monkeypatch.setattr(catalog_registry, "HELD_CHAT_SETTLEMENT_ROUTES", {endpoint_id: (
         catalog.MODELS[live.model_id],
         replace(live, prompt_price_microdollars_per_million_tokens=9_000_000, price_tiers=()),
