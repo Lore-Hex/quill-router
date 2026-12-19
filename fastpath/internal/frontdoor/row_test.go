@@ -53,6 +53,7 @@ func TestAnEnvelopeOnAnotherRequestsRowIsInvalid(t *testing.T) {
 	}{
 		{"/v1/settle", map[string]any{"Charge": 5, "Full": "e30=", "Money": "e30="}},
 		{"/v1/refund", map[string]any{"Money": "e30="}},
+		{"/v1/heartbeat", map[string]any{"GatewaySeq": 1, "Hash": "e30=", "Usage": 5, "Running": 5}},
 		{"/v1/disposition", map[string]any{}},
 		{"/v1/disposition", map[string]any{"Decided": true}},
 	}

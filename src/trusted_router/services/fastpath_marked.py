@@ -217,7 +217,7 @@ def as_decided(client: FrontDoorClient | None, authorization: GatewayAuthorizati
         return authorization
     if answer.status == INVALID:
         logger.error("fastpath marked row's envelope is not its own authorization_id=%s", authorization.id)
-    decision = fastpath_settle.disposed(authorization.id, answer)
+    decision = fastpath_settle.disposed(authorization, answer)
     if decision is None:
         return authorization
     told = copy.copy(authorization)

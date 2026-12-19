@@ -116,7 +116,8 @@ class World:
             raise RuntimeError("store unavailable")
         return self.authorizations.get(authorization_id)
 
-    def disposition(self, *, envelope: str) -> frontdoor.Disposition:
+    def disposition(self, *, envelope: str, row: Any = None) -> frontdoor.Disposition:
+        assert row is None, "no row here is marked"
         self.reads.append(("disposition", envelope))
         return self.dispositions.get(
             envelope, frontdoor.Disposition(status=frontdoor.PENDING, outcome="", cost=0, cost_known=False),

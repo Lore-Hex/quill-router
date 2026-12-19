@@ -596,10 +596,10 @@ def test_a_body_that_is_not_json_counts_as_a_failure() -> None:
 
 
 def test_a_settle_carries_the_charge_and_the_full_record_and_reads_the_owners_decision() -> None:
-    door = _Door({"/v1/settle": {"Status": "won", "Kind": "settle", "Charge": 7, "Outcome": "settle", "Cost": 7, "CostKnown": True}})
+    door = _Door({"/v1/settle": {"Status": "won", "Kind": "settle", "Charge": 7}})
     client = _client({"10.0.0.1:8080": door})
     got = client.settle(envelope="sealed", charge=7, full=b'{"record":1}', money={"estimate": 9, "charge": 7})
-    assert got == fd.Terminal(status="won", kind="settle", charge=7, outcome="settle", cost=7, cost_known=True)
+    assert got == fd.Terminal(status="won", kind="settle", charge=7, outcome="", cost=0, cost_known=False)
     sent = door.seen[0][1]
     assert sent == {
         "Envelope": "sealed",

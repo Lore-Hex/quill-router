@@ -165,18 +165,20 @@ def env(monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
 
 
 @pytest.fixture
-def lease(monkeypatch: pytest.MonkeyPatch) -> Lease:
-    lease = Lease()
+def lease(monkeypatch: pytest.MonkeyPatch) -> Iterator[Lease]:
+    lease, noted = Lease(), []
     monkeypatch.setattr(gateway, "_fastpath_client", fd.FrontDoorClient(
         lambda _budget: (DOOR,), timeout_seconds=60.0, clock=lambda: 0.0,
         transport=httpx.MockTransport(lease.handle)))
 
-    def noted(*args: Any, **_kwargs: Any) -> None:
-        raise AssertionError(f"the auditor's records bring what follows a marked settle, not {args}")
+    def note(*args: Any, **_kwargs: Any) -> None:
+        noted.append(args)
 
-    monkeypatch.setattr(refill_followups.FOLLOW_UPS, "note", noted)
-    monkeypatch.setattr(settle_followups.SETTLE_FOLLOW_UPS, "note", noted)
-    return lease
+    monkeypatch.setattr(refill_followups.FOLLOW_UPS, "note", note)
+    monkeypatch.setattr(settle_followups.SETTLE_FOLLOW_UPS, "note", note)
+    yield lease
+    # Not raised where it is noted, since nothing a note raises is the answer's.
+    assert not noted, "the auditor's records bring what follows a marked settle"
 
 
 MODES = ("async_v1", "sync")

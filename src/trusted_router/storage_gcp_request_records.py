@@ -495,6 +495,21 @@ def read_gateway_authorization(
         raise
 
 
+def _payload_members(payload: Any) -> Mapping[str, Any]:
+    """A row's payload, with every member that a row has to have. One that has not
+    cannot be read, and its reader is told whose it is."""
+    try:
+        decoded = json.loads(payload)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise AuthorizationDataError("authorization payload unreadable") from exc
+    if not isinstance(decoded, Mapping):
+        raise AuthorizationDataError("authorization payload must be a JSON object")
+    missing = [field for field in _REQUIRED_AUTHORIZATION_FIELDS if field not in decoded]
+    if missing:
+        raise AuthorizationDataError(f"authorization payload missing required fields: {', '.join(missing)}")
+    return decoded
+
+
 def _authorization_of(row: Any, *, require_reservation_match: bool) -> GatewayAuthorization:
     (
         row_id,
@@ -527,26 +542,8 @@ def _authorization_of(row: Any, *, require_reservation_match: bool) -> GatewayAu
             **{name: typed[name] for name in _PAYLOAD_COLUMNS},
         }, typed)
     if payload:
+        decoded = _payload_members(payload)
         if require_reservation_match:
-            try:
-                decoded = json.loads(payload)
-            except (json.JSONDecodeError, RecursionError, TypeError, ValueError) as exc:
-                raise AuthorizationDataError(
-                    "authorization payload unreadable for reservation consistency check"
-                ) from exc
-            if not isinstance(decoded, Mapping):
-                raise AuthorizationDataError(
-                    "authorization payload must be a JSON object for reservation consistency check"
-                )
-            decoded_keys = decoded.keys()
-            missing_fields = [
-                field for field in _REQUIRED_AUTHORIZATION_FIELDS if field not in decoded_keys
-            ]
-            if missing_fields:
-                raise AuthorizationDataError(
-                    "authorization payload missing required fields for reservation consistency check: "
-                    + ", ".join(missing_fields)
-                )
             if not isinstance(decoded["usage_type"], str):
                 raise AuthorizationDataError(
                     "authorization payload usage_type must be a string for reservation consistency check"
@@ -555,16 +552,12 @@ def _authorization_of(row: Any, *, require_reservation_match: bool) -> GatewayAu
                 raise AuthorizationDataError(
                     "authorization typed authorization_id disagrees with payload id"
                 )
-            authorization = _authorization_from_payload(
-                json.dumps(merge_authorization_typed_columns(decoded, typed))
-            )
-            if typed_reservation_id != authorization.credit_reservation_id:
-                raise AuthorizationDataError(
-                    "authorization typed reservation_id disagrees with payload credit_reservation_id"
-                )
-        else:
-            authorization = _authorization_from_payload(
-                json.dumps(merge_authorization_typed_columns(json.loads(payload), typed))
+        authorization = _authorization_from_payload(
+            json.dumps(merge_authorization_typed_columns(decoded, typed))
+        )
+        if require_reservation_match and typed_reservation_id != authorization.credit_reservation_id:
+            raise AuthorizationDataError(
+                "authorization typed reservation_id disagrees with payload credit_reservation_id"
             )
         authorization.settled = bool(settled)
         authorization.created_at = _timestamp_string(created_at)

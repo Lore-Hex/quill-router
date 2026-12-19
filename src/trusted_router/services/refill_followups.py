@@ -184,12 +184,13 @@ def booked_outcome(
         before_disposition()
     from trusted_router.routes.internal.gateway import _fastpath_front_door
     from trusted_router.services import fastpath_frontdoor as frontdoor
+    from trusted_router.services.fastpath_settle import row_of
 
     client = _fastpath_front_door(settings)
     try:
         if client is None:
             raise frontdoor.FrontDoorUnavailable("no front door")
-        answer = client.disposition(envelope=str(envelope))
+        answer = client.disposition(envelope=str(envelope), row=row_of(authorization))
     except frontdoor.FrontDoorUnavailable as exc:
         log.warning("auto_refill.disposition_unread authorization_id=%s why=%s", authorization.id, exc)
         return UNANSWERED, ""

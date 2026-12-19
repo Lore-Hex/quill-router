@@ -5,6 +5,7 @@ and at the gateway's recovery read."""
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import logging
 from collections.abc import Iterator
@@ -13,14 +14,21 @@ from typing import Any
 
 import httpx
 import pytest
-from fastapi import HTTPException
+from fastapi import APIRouter, FastAPI, HTTPException
+from fastapi.testclient import TestClient
 
 from tests.test_async_settle_handler import _env_context
 from tests.test_fastpath_marked_async_settle import COUNTS, ENDPOINT, Held
 from tests.test_fastpath_marked_settle import DOOR, LEASE_ID, Lease, write_refund, write_winner
+from trusted_router.auth import require_inference_key, settings_from_request
 from trusted_router.routes import settlements
 from trusted_router.routes.internal import gateway
-from trusted_router.services import async_settle_handler, fastpath_marked, fastpath_marks
+from trusted_router.services import (
+    async_settle_handler,
+    fastpath_marked,
+    fastpath_marks,
+    refill_followups,
+)
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.services.leased_wire import _instant
 
@@ -186,6 +194,65 @@ def test_a_row_that_cannot_be_read_is_told_of_to_its_owner_alone(
     assert caught.value.status_code == 503 and not door.seen
 
 
+@pytest.mark.parametrize("mark", [None, "settle"])
+@pytest.mark.parametrize("payload", ["{}", "null", "[]", "{", '{"id":"auth-v1"}'])
+def test_a_row_whose_payload_cannot_be_read_is_told_of_to_its_owner_alone(
+    env: Any, door: Door, payload: str, mark: str | None,
+) -> None:
+    held = Held(env)
+    held.database.gateway_authorizations["auth-v1"].update(payload=payload, lease_mark=mark)
+    for workspace, by, expected in (("ws-v1", held.key, 503), ("ws-other", held.key, 404), ("ws-v1", "other", 404)):
+        with pytest.raises(HTTPException) as caught:
+            settlements.status("auth-v1.settle", _principal(workspace, by), held.settings)
+        assert caught.value.status_code == expected
+    assert not door.seen
+
+
+def test_another_customers_settlement_is_told_of_as_one_that_is_not_there(
+    env: Any, door: Door, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The answer tells how many reads it took, so they are as many: one of the
+    intent and, for a settle, one of the row."""
+    held, outbox = Held(env), settlements.spanner_settle_outbox()
+    rows, intents = held.reads(monkeypatch), []
+
+    def counted(aid: str, kind: str) -> Any:
+        intents.append(aid)
+        return outbox.get(aid, kind)
+
+    monkeypatch.setattr(settlements, "spanner_settle_outbox", lambda: SimpleNamespace(get=counted))
+    monkeypatch.setattr(settlements, "_scope", contextlib.nullcontext)
+    router, asks = APIRouter(), {"by": _principal("ws-other", held.key)}
+    settlements.register_settlement_routes(router)
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[require_inference_key] = lambda: asks["by"]
+    app.dependency_overrides[settings_from_request] = lambda: held.settings
+    client = TestClient(app)
+
+    def told(settlement: str) -> tuple[int, bytes, int, int]:
+        rows.clear()
+        intents.clear()
+        answer = client.get(f"/settlements/{settlement}")
+        return answer.status_code, answer.content, len(intents), len(rows)
+
+    nobodys = told("auth-none.settle")
+    assert nobodys[0] == 404 and nobodys[2:] == (1, 1)
+    refund = told("auth-none.refund")
+    assert refund == (*nobodys[:2], 1, 0)
+    assert told("auth-v1.settle") == nobodys and told("auth-v1.refund") == refund
+    held.settings.fastpath_marked_settles = False
+    assert held.ask("async_v1")[0] == 202
+    assert told("auth-v1.settle") == nobodys
+    (intent,) = held.database.settle_outbox.values()
+    held.database.settle_outbox[("auth-v1", "refund")] = {**intent, "intent_kind": "refund"}
+    assert told("auth-v1.refund") == refund
+    held.database.gateway_authorizations["auth-v1"]["payload"] = "{}"
+    assert told("auth-v1.settle") == nobodys
+    asks["by"] = _principal("ws-v1", held.key)
+    assert told("auth-v1.settle")[0] == 503
+
+
 def test_an_envelope_that_is_not_its_rows_is_told_of_and_leaves_it_pending(
     env: Any, door: Door, caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -194,6 +261,17 @@ def test_an_envelope_that_is_not_its_rows_is_told_of_and_leaves_it_pending(
     assert _status(held) == _view(held, "pending", None) and _recovered(held) == "intent_durable"
     told = [each.getMessage() for each in caplog.records if each.levelno == logging.ERROR]
     assert told == ["fastpath marked row's envelope is not its own authorization_id=auth-v1"] * 2
+
+
+def test_a_refills_read_of_the_charge_says_what_row_its_envelope_is_on(env: Any, door: Door) -> None:
+    held = Held(env)
+    held.older()
+    write_winner(held.database, "auth-v1", door.settles()[0])
+    door.seen, door.decided = [], {"Status": "settled", "Outcome": "settled", "Cost": 7, "CostKnown": True}
+    assert refill_followups.booking_evidence(held.row(), held.settings) == refill_followups.BOOKED
+    path, asked = _asked(held)
+    del asked["Decided"]
+    assert door.seen == [(path, asked)]
 
 
 def test_a_front_door_that_does_not_answer_leaves_the_hold_pending(env: Any, door: Door) -> None:
@@ -211,7 +289,7 @@ def test_a_read_leaves_the_row_it_was_given_as_it_was(env: Any, door: Door) -> N
     assert told.settled and row == held.row() and not row.settled
 
 
-@pytest.mark.parametrize("took", [45.0, 1e300], ids=["45 s", "past what a timestamp holds"])
+@pytest.mark.parametrize("took", [45.0, 1e12], ids=["45 s", "past what a timestamp holds"])
 def test_a_settle_that_won_reads_as_finished_until_and_after_it_is_written(env: Any, door: Door, took: float) -> None:
     """When it ended is the time that its record says. The generation, which the
     auditor writes at the row's time, has what elapsed."""
@@ -306,7 +384,7 @@ def test_a_refund_that_was_never_kept_reads_no_row(
 
 
 @pytest.mark.parametrize("kind", ["settle", "refund"])
-def test_another_workspaces_settlement_is_missing_by_its_intent_alone(
+def test_another_workspaces_settlement_is_missing_by_its_intent(
     env: Any, door: Door, monkeypatch: pytest.MonkeyPatch, kind: str,
 ) -> None:
     held = Held(env, kind=kind, fastpath_mark=None)
@@ -316,9 +394,14 @@ def test_another_workspaces_settlement_is_missing_by_its_intent_alone(
     seen = held.reads(monkeypatch)
     with pytest.raises(HTTPException) as caught:
         _status(held, kind, workspace="another")
-    assert caught.value.status_code == 404 and not seen
+    assert caught.value.status_code == 404 and len(seen) == int(kind == "settle")
     # Its own is read, as is a settle that no intent tells of.
     assert _status(held, kind)["settlement_status"] == "pending" and seen
+    (intent,) = held.database.settle_outbox.values()
+    intent["workspace_id"] = "another"
+    with pytest.raises(HTTPException) as caught:
+        _status(held, kind)
+    assert caught.value.status_code == 404
     held.database.settle_outbox.clear()
     seen.clear()
     with pytest.raises(HTTPException) as caught:

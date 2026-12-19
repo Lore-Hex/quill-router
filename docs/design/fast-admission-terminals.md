@@ -375,9 +375,17 @@ what the lease says:
 | the lease decided otherwise (refunded, released, reaped, or a closed lease's zero reap) | writes those records and says so |
 | anything else: recorded in the drain log, failed, a closed lease with no outcome yet, no answer | writes no intent or records and answers retry: `sync_required` on `async-v1`, and a 503 in `sync` mode and on the older wire, as `sync` mode's is today; never pending (below) |
 
-An answer that contradicts itself is no answer, such as an uncharged end that
-tells an amount. That holds for a settle that is not marked too, which takes one
-as it takes a front door that failed; no owner gives such an answer.
+Which settle won is told by the full record: two bodies that make the same one
+are the same settle, though their hashes differ, such as two that split the same
+cached tokens another way at the same cost. Each is answered finished with its
+own hash, since nothing that is kept tells them apart, and the lease charged one.
+
+An answer that contradicts itself is no answer: an uncharged end that tells an
+amount, or one that tells both a winner (`Kind`, `Charge`) and a disposition
+(`Outcome`, `Cost`), or either with a status that has none. Go and Python hold to
+this alike (`fastpath/testdata/heartbeat_fields_answers_v1.json`). It holds for a
+settle that is not marked too, which takes one as it takes a front door that
+failed; no front door gives such an answer.
 
 So a marked settle never writes an intent, and every answer Python gives it is
 the lease's decision or a retry. Its only write is the front door's: a
@@ -444,8 +452,12 @@ such as with another request's generation or in another region.
 The one reader of a row refuses it, so no wire charges by it or tells of it, each
 answers 503, and an error names the row. What an intent of an older process says
 served the request is held to what the row let in, before a lease is asked of it
-and before a hold reaped at nothing gets its records from it. Both are the
-auditor's own rules: `fastpath/testdata/marked_rows_v1.json` has every row that
+and before a hold reaped at nothing gets its records from it. So is the endpoint that a
+reap says it charged at: one that the row did not let in is an error and a retry,
+with nothing written, for a settle, a refund, the drain and the reaper. And a whole
+number past an INT64, the row's or the settle's, is in no record that is sent: no
+column holds one, and Spanner refuses the JSON of most, so the rows could never be
+written. These are the auditor's own rules: `fastpath/testdata/marked_rows_v1.json` has every row that
 Python takes of some two thousand changed ones, and the auditor has to write each.
 
 What a row was admitted with cannot all be told by the row: its estimate, its
@@ -458,11 +470,13 @@ envelope. The authorize of any other workspace sends none, and its envelope is a
 it was.
 
 Python cannot open the envelope on a row, so it sends what the row says of its
-hold with every call for a marked row: the admission made again from the row, the
+hold with every call for a marked row, a heartbeat's too: the admission made again from the row, the
 lease and the end of life. The front door opens the envelope and answers
 `invalid`, and asks no owner, when it was not sealed for that row as it now is,
 which includes another request's envelope and one with no admission. That is a
-retry, and an error that names the row. The auditor holds each row to the
+retry, and an error that names the row. A heartbeat's is the refusal that it is
+today when a front door cannot open its envelope (`heartbeat_divergence`), which
+stops the stream: no settle of that row would be taken. The auditor holds each row to the
 admission in its envelope too, and a marked row always.
 
 A front door of a release before this one refuses a call that has it, 400, and
@@ -1300,9 +1314,13 @@ finished reads at worst as pending, for the auditor's lag after an owner
 crash, which pages past two minutes, and never as not found or another
 outcome; a test reads it before the auditor's first commit. A settle with no
 `async-v1` intent has its row read for the mark each time, also while nothing is
-marked. A refund's status keeps today's answers. The gateway's recovery read
-(`/internal/gateway/authorizations/{id}/disposition`) asks the lease the same
-way, so it answers finished, not `intent_durable`, for a settle that won.
+marked. Nobody but a row's owner is told that it is there, whether or not it can be
+read: for anyone else the answer is the same 404 as for a row that is not, after
+as many reads, since the answer counts them. So a settle's row is read also where
+its intent is another workspace's. A refund's status keeps today's answers. The
+gateway's recovery read (`/internal/gateway/authorizations/{id}/disposition`)
+asks the lease the same way, so it answers finished, not `intent_durable`, for a
+settle that won.
 
 Step 7 measures how soon a record is ready to write, and step 8's first
 workspace how soon it is written. Neither goes on unless 99% are under 30
