@@ -19,12 +19,13 @@ import pytest
 from fastapi import HTTPException
 from google.api_core.exceptions import ServiceUnavailable
 
-from tests.test_async_settle_handler import _env_context, call, prepare
+from tests.test_async_settle_handler import NOW, _env_context, call, prepare
 from tests.test_async_settle_memory import Clock as MemoryClock
 from tests.test_async_settle_memory import ParkedThread
 from tests.test_fastpath_marked_settle import DOOR, LEASE_ID, Lease, write_winner
 from tests.test_settle_outbox_drain import _client
 from trusted_router import billing_snapshot as billing
+from trusted_router.async_settle_ticket import verify_lookup_ticket
 from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.routes.internal import gateway
 from trusted_router.schemas import GatewaySettleRequest
@@ -45,10 +46,7 @@ from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
 from trusted_router.storage_models import GatewayAuthorization
 
 # What the gateway's own tests hold it to take, as the design's table has it.
-ANSWERS = {
-    (entry["mode"], entry["name"]): (entry["status"], entry["body"])
-    for entry in json.loads((Path(__file__).parent / "fixtures/marked_settle_answers.json").read_text())
-}
+ANSWERS = json.loads((Path(__file__).parent / "fixtures/marked_settle_answers.json").read_text())
 MODEL, ENDPOINT = "openai/billing-v1", "openai/billing-v1@openai/prepaid"
 PRICES = ModelEndpoint(
     id=ENDPOINT, model_id=MODEL, provider="openai", usage_type="Credits",
@@ -155,8 +153,10 @@ def _without_source(detail: Any) -> dict[str, Any]:
                       for name, value in detail["error"].items()}}
 
 
-def _golden(mode: str, name: str) -> tuple[int, Any]:
-    status, body = copy.deepcopy(ANSWERS[mode, name])
+def _golden(mode: str, name: str, row: str = "") -> tuple[int, Any]:
+    """The one answer of that name, or the table row's if two have it."""
+    (entry,) = [each for each in ANSWERS if (each["mode"], each["name"]) == (mode, name) and row in ("", each["row"])]
+    status, body = entry["status"], copy.deepcopy(entry["body"])
     data = body.get("data", {})
     if "finalization_outcome" in data and data["finalization_outcome"] != "refunded":
         # The generator's authorization has no region.
@@ -190,9 +190,13 @@ def lease(monkeypatch: pytest.MonkeyPatch) -> Iterator[Lease]:
 MODES = ("async_v1", "sync")
 
 
+@pytest.mark.parametrize("handoff", ["outbox", "memory"])
 @pytest.mark.parametrize("mode,name", [("async_v1", "settled_duplicate"), ("sync", "settled")])
-def test_a_settle_that_won_is_finished_and_writes_nothing(env: Any, lease: Lease, mode: str, name: str) -> None:
+def test_a_settle_that_won_is_finished_and_writes_nothing(
+    env: Any, lease: Lease, mode: str, name: str, handoff: str,
+) -> None:
     held = Held(env)
+    kept = held.hand_off(handoff)
     status, body = _golden(mode, name)
     if mode == "async_v1":
         # The generator's key has another hash.
@@ -200,7 +204,7 @@ def test_a_settle_that_won_is_finished_and_writes_nothing(env: Any, lease: Lease
             handler.parse(json.dumps(held.sent).encode()).terminal)
     for _ in range(2):
         assert held.ask(mode) == (status, body)
-    assert not held.written()
+    assert not held.written() and not kept
     one, two = lease.settles()
     assert one == two and one["Origin"] == mode and one["Charge"] == 2
 
@@ -240,17 +244,30 @@ UNDECIDED = {
 }
 
 
+@pytest.mark.parametrize("handoff", ["outbox", "memory"])
 @pytest.mark.parametrize("answer", UNDECIDED.values(), ids=UNDECIDED)
 def test_marked_async_v1_settle_without_decision_answers_sync_required(
-    env: Any, lease: Lease, answer: dict[str, Any] | None,
+    env: Any, lease: Lease, answer: dict[str, Any] | None, handoff: str,
 ) -> None:
     held = Held(env)
+    kept = held.hand_off(handoff)
     lease.instead, lease.down = answer, answer is None
     assert held.ask("async_v1") == _golden("async_v1", "sync_required")
     assert held.ask("sync") == _golden("sync", "unavailable")
-    assert not held.written()
+    assert not held.written() and not kept
     lease.instead, lease.down = None, False
     assert held.ask("sync") == _golden("sync", "settled")
+
+
+def test_an_expired_tickets_marked_settle_is_answered_sync_required_and_then_finished(env: Any, lease: Lease) -> None:
+    """In `sync` mode, with the same ticket, however long it has run out."""
+    held = Held(env)
+    with pytest.MonkeyPatch.context() as later:
+        later.setattr(handler.time, "time", lambda: 1791245101, raising=False)
+        status, body = held.ask("async_v1")
+        assert status == 200 and body["data"]["acceptance"]["status"] == "sync_required"
+        assert body["data"]["reason"] == "ticket_expired" and not lease.settles() and not held.written()
+        assert held.ask("sync") == _golden("sync", "settled") and len(lease.settles()) == 1
 
 
 ENDED = {
@@ -307,7 +324,7 @@ def test_the_zero_cost_records_of_a_hold_reaped_at_nothing_are_asked_for_until_w
     monkeypatch.setattr(type(held.store), "typed_record_zero_reap_settle", failing_once)
     first = held.ask("async_v1")
     assert held.row().settled and not held.database.generation_records
-    assert first[0] == (200 if asked else 409)
+    assert first == _golden("async_v1", "sync_required" if asked else "conflict")
     assert held.ask("async_v1") == held.ask("async_v1") == _golden("async_v1", "conflict")
     assert calls == asked and len(held.database.generation_records) == (1 if asked else 0)
 
@@ -332,7 +349,7 @@ def test_a_settle_that_is_not_fresh_is_refused_as_today_and_never_asked_of_the_l
         later.setattr(handler.time, "time", lambda: 1791245101, raising=False)
         refused("ticket_expired")
     epoch, runtime.epoch = runtime.epoch, runtime.epoch + 1
-    assert held.ask("async_v1") == _golden("async_v1", "unauthorized")
+    assert held.ask("async_v1") == _golden("async_v1", "unauthorized", "ticket_refused_epoch_or_region")
     runtime.epoch = epoch
     settings.async_settle_fastpath_overlap_workspaces = ""
     settings.parse_fastpath_overlap_workspaces()
@@ -366,8 +383,10 @@ def test_a_settle_that_won_is_counted_by_its_wire(
 def test_what_protects_an_intent_does_not_hold_a_marked_settle_back(
     env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    env[2].admission.health = None
     held = Held(env)
-    held.runtime.admission.health = None
+    ticket = verify_lookup_ticket(held.sent["settlement_ticket"], [held.runtime.signer.trusted], NOW)
+    assert not ticket.async_eligible
     monkeypatch.setattr(type(held.settings), "async_settle_accept_region_allowed", lambda _self: False)
     held.settings.service_surface = "internal"
     assert held.ask("async_v1")[0] == 200 and held.ask("sync") == _golden("sync", "settled")
@@ -447,7 +466,7 @@ def test_a_ticket_that_differs_from_its_row_is_refused(
     held = Held(env, kind=kind)
     row = dataclasses.replace(held.row(), **{field: value})
     monkeypatch.setattr(held.store, "get_gateway_authorization", lambda _id: row)
-    assert held.ask(mode) == _golden(mode, "unauthorized")
+    assert held.ask(mode) == _golden(mode, "unauthorized", "ticket_refused_signature_or_binding")
     assert not lease.seen and not held.written()
 
 
@@ -544,7 +563,7 @@ def test_a_marked_refund_that_an_intent_has_is_held_to_its_ticket_too(
     assert held.ask("async_v1")[1]["data"]["acceptance"]["status"] == "sync_required"
     row = dataclasses.replace(held.row(), key_hash="another")
     monkeypatch.setattr(held.store, "get_gateway_authorization", lambda _id: row)
-    assert held.ask(mode) == _golden(mode, "unauthorized") and not lease.seen
+    assert held.ask(mode) == _golden(mode, "unauthorized", "ticket_refused_signature_or_binding") and not lease.seen
 
 
 @pytest.mark.parametrize("handoff", ["outbox", "memory"])
@@ -567,7 +586,8 @@ def test_an_intent_whose_row_is_not_there_says_nothing_of_it(
 @pytest.mark.parametrize(("mode", "handoff"), [("async_v1", "outbox"), ("async_v1", "memory"), ("sync", "outbox")])
 @pytest.mark.parametrize("changed", [
     {"selected_endpoint_id": "openai/billing-v1@other/prepaid"}, {"model_id": "openai/other"},
-    {"selected_usage_type": "BYOK"},
+    {"selected_usage_type": "BYOK"}, {"workspace_id": "ws-other"}, {"workspace_id": ""}, {"workspace_id": None},
+    {"reservation_id": "res-other"}, {"reservation_id": None},
 ])
 def test_a_marked_refunds_intent_is_at_what_its_row_let_in(
     env: Any, lease: Lease, mode: str, handoff: str, changed: dict[str, str],
@@ -581,7 +601,7 @@ def test_a_marked_refunds_intent_is_at_what_its_row_let_in(
         kept[at].update(changed)
     else:
         kept[at] = dataclasses.replace(kept[at], row=dataclasses.replace(kept[at].row, **changed))
-    assert held.ask(mode) == _golden(mode, "unauthorized") and not lease.seen
+    assert held.ask(mode) == _golden(mode, "unauthorized", "ticket_refused_signature_or_binding") and not lease.seen
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -598,7 +618,7 @@ def test_a_marked_settle_reads_its_row_once(
 def _refused_then_replayed(held: Held, lease: Lease, body: dict[str, Any]) -> None:
     """Its older-wire copy carries no ticket, and finishes it."""
     for mode in MODES:
-        assert held.ask(mode, body) == _golden(mode, "unauthorized")
+        assert held.ask(mode, body) == _golden(mode, "unauthorized", "ticket_refused_signature_or_binding")
     assert not lease.seen and not held.written()
     data = held.older()
     assert data == _golden("older_wire", "settled")[1]["data"] and not held.written()

@@ -692,7 +692,8 @@ class FrontDoorClient:
             pool.release()
             logger.warning("fastpath %s: no thread", path)
             return None
-        if not done.wait(wait):
+        # A thread can take long to start, and the caller has no more time for it.
+        if not done.wait(max(0.0, min(wait, deadline - self._clock()))):
             if budget is not None:
                 budget.asked()
             logger.warning("fastpath %s: budget spent", path)
@@ -763,8 +764,8 @@ class FrontDoorClient:
                 return {"Status": UNSERVED}
             if response.status_code != 200:
                 # 400 and 500 are the front door's own answers to a bad body or
-                # a bad encode, not its health; 502 is an owner it could not
-                # reach. None is retried on another front door.
+                # a bad encode, and 502 is an owner that it could not reach. Each
+                # counts against it, and the call goes on to the next front door.
                 self._failed(breaker, deadline)
                 logger.warning("fastpath %s via %s answered %d", path, address, response.status_code)
                 continue
@@ -837,9 +838,13 @@ _INT64_MIN, _INT64_MAX = -(1 << 63), (1 << 63) - 1
 
 
 def counts_fit(counts: Mapping[str, int]) -> bool:
-    """Whether a lease's owner can keep a heartbeat's counts: each of them, and
-    input plus output, its scalar usage, fits a signed 64-bit integer."""
-    return max(counts["input_tokens"] + counts["output_tokens"], *counts.values()) <= _INT64_MAX
+    """Whether a heartbeat's counts fit a signed 64-bit integer, each of them and the
+    sums that are made of them: its scalar usage, input plus output, which the lease's
+    owner keeps, and the prompt of the generation that a reap makes of it, which has
+    the cached tokens too for some providers (normalized_delivered_prompt), and is held
+    to the bound as if for all."""
+    tokens = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+    return max(sum(counts[name] for name in tokens), *counts.values()) <= _INT64_MAX
 
 
 # -- reading a terminal's and a disposition's answer ----------------------------

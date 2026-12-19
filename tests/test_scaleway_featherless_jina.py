@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -354,6 +355,45 @@ def test_jina_discovers_priced_embedding_and_rerank_models(
     assert rerank["input_token_price_per_m"] == 20_000
     assert rerank["output_token_price_per_m"] == 0
     assert rerank["upstream_id"] == "jina-reranker-v3"
+
+
+def test_each_unproven_jina_model_must_answer_for_itself(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    # Jina lists and prices jina-embedding-b-en-v1, but its API refuses the name.
+    ids = ("jina-embeddings-v5-text-nano", "jina-embeddings-v5-text-small", "jina-embedding-b-en-v1")
+    payload = {"data": [
+        {"id": f"jina-ai/{native}", "output_modalities": ["embeddings"],
+         "pricing": {"prompt": "0.00000005", "completion": "0"}}
+        for native in ids
+    ]}
+    refused = {"jina-embedding-b-en-v1"}
+    asked: list[str] = []
+
+    def post(_url: str, *, json: dict[str, Any], **_kwargs: Any) -> Any:
+        asked.append(json["model"])
+        return SimpleNamespace(status_code=422 if json["model"] in refused else 200)
+
+    monkeypatch.setenv("JINA_API_KEY", "test-jina-key")
+    monkeypatch.setattr(jina, "fetch_json", lambda *_args, **_kwargs: payload)
+    monkeypatch.setattr(jina.httpx, "post", post)
+    monkeypatch.setattr(jina, "MANIFEST_PATH", tmp_path / "jina.json")
+
+    def refresh() -> dict[str, Any]:
+        asked.clear()
+        jina.write_provider_manifest(jina.fetch())
+        rows = json.loads(jina.MANIFEST_PATH.read_text(encoding="utf-8"))["models"]
+        return {row["upstream_id"]: (row["routable"], row.get("routable_reason")) for row in rows}
+
+    works, dark = (True, None), (False, "provider-canary-failed")
+    assert refresh() == {ids[0]: works, ids[1]: works, ids[2]: dark}
+    assert sorted(asked) == sorted(ids)
+    # A model on sale is not asked again; the refused one is, every time.
+    assert refresh() == {ids[0]: works, ids[1]: works, ids[2]: dark}
+    assert asked == [ids[0], ids[2]]
+    # It returns by itself once Jina serves it.
+    refused.clear()
+    assert set(refresh().values()) == {works}
 
 
 def test_blocked_providers_remain_public_but_have_no_routes(client: TestClient) -> None:

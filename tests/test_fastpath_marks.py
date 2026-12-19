@@ -68,16 +68,7 @@ def _first_of_share(zero: bool) -> int:
     return next(n for n in range(1000) if fastpath_marks.held_back(f"gwa-{n:032x}", 8) is zero)
 
 
-@pytest.fixture
-def frozen(monkeypatch: pytest.MonkeyPatch) -> None:
-    """billing_pricing_snapshot's own rules are tests/test_stage_d_*'s. Here it
-    answers whether the row froze prices."""
-    monkeypatch.setattr(
-        fastpath_marks, "billing_pricing_snapshot",
-        lambda a: None if a.pricing_snapshot is None else json.loads(a.pricing_snapshot))
-
-
-def test_a_stream_that_froze_its_prices_is_marked(frozen: None) -> None:
+def test_a_stream_that_froze_its_prices_is_marked() -> None:
     marked = _first_of_share(zero=False)
     assert fastpath_marks.lease_mark(_settings(), _authorization(marked)) == "settle"
     assert fastpath_marks.lease_mark(
@@ -94,16 +85,21 @@ def test_a_stream_that_froze_its_prices_is_marked(frozen: None) -> None:
         "not_streaming", None)),
     {"id": f"gwa-{_first_of_share(zero=True):032x}"},
 ], ids=str)
-def test_any_other_is_not(frozen: None, changes: dict[str, Any]) -> None:
+def test_any_other_is_not(changes: dict[str, Any]) -> None:
     assert fastpath_marks.lease_mark(_settings(), _authorization(_first_of_share(zero=False), **changes)) is None
 
 
-def test_one_that_bills_by_another_rule_is_not_marked() -> None:
-    """billing_pricing_snapshot itself refuses a fee on top of the tokens, which
-    the full record has no place for, and takes the same row without one."""
+@pytest.mark.parametrize("changes", [
+    # A fee on top of the tokens, which the full record has no place for.
+    {"receipt_fee_basis_points": 1200},
+    # What a caller may ask, and no column holds.
+    {"stage_d_max_output_tokens": 2**63}, {"stage_d_prompt_tokens": 2**63}, {"estimated_microdollars": 2**63},
+    {"stage_d_max_output_tokens": 0}, {"idempotency_key": "tr-native-batch:1"}, {"stage_d_boot_kid": None},
+], ids=str)
+def test_one_whose_row_no_read_would_take_is_not_marked(changes: dict[str, Any]) -> None:
     marked = _first_of_share(zero=False)
-    assert fastpath_marks.lease_mark(_settings(), _authorization(marked)) == "settle"
-    assert fastpath_marks.lease_mark(_settings(), _authorization(marked, receipt_fee_basis_points=1200)) is None
+    assert fastpath_marks.lease_mark(_settings(), _authorization(marked, stage_d_max_output_tokens=2**63 - 1)) == "settle"
+    assert fastpath_marks.lease_mark(_settings(), _authorization(marked, **changes)) is None
 
 
 def test_a_share_is_a_hundredth_and_each_step_has_its_own() -> None:

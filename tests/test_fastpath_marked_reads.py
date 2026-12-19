@@ -9,13 +9,16 @@ import base64
 import json
 import logging
 from collections.abc import Iterator
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
 from fastapi import APIRouter, FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from google.api_core.exceptions import DeadlineExceeded
 
 from tests.fakes.spanner import FakeSpannerDatabase
 from tests.test_async_settle_handler import _env_context
@@ -258,14 +261,21 @@ def test_a_row_that_cannot_be_read_is_a_retry_at_each_route_that_reads_one(env: 
     activity.register_activity_routes(router)
     [billing] = [route.endpoint for route in router.routes if getattr(route, "name", "") == "request_billing"]
 
-    def bill(workspace: str = "ws-v1", key: str = held.key) -> Any:
-        by: Any = SimpleNamespace(workspace=SimpleNamespace(id=workspace), api_key=SimpleNamespace(hash=key), scopes=["x"])
+    def bill(workspace: str = "ws-v1", key: str | None = held.key, scopes: Any = ("x",)) -> Any:
+        by: Any = SimpleNamespace(workspace=SimpleNamespace(id=workspace), scopes=scopes,
+                                  api_key=SimpleNamespace(hash=key) if key is not None else None)
         return billing(TRACE, by)
 
     assert evidence().status_code == bill().status_code == 200
+    # A key with no scopes, and a person who signed in, reads what each of the
+    # workspace's keys was billed, but is told of no row that cannot be read unless
+    # it is the key's own.
+    assert bill(key="another", scopes=()).status_code == bill(key=None, scopes=()).status_code == 200
     held.database.gateway_authorizations["auth-v1"]["lease_mark"] = None
     for ask, told in ((beat, 503), (evidence, 503), (bill, 503), (lambda: bill("ws-other"), 404),
-                      (lambda: bill(key="another"), 404)):
+                      (lambda: bill(key="another"), 404), (lambda: bill(key="another", scopes=()), 404),
+                      (lambda: bill(key=None, scopes=()), 404),
+                      (lambda: bill(scopes=()), 503)):
         with pytest.raises(HTTPException) as caught:
             ask()
         assert caught.value.status_code == told
@@ -390,6 +400,19 @@ def test_a_settle_that_won_reads_as_finished_until_and_after_it_is_written(env: 
     assert (_instant(ended) - _instant(began)).total_seconds() == (45.0 if took == 45.0 else 0.0)
     assert _status(held) == _view(held, "settled", sent["Charge"], ended)
     assert _recovered(held) == "already_finalized"
+    # A generation that is another's, or damaged, says nothing of when it ended.
+    (kept,) = held.database.generation_records.values()
+    for changed in ({"workspace_id": "ws-other"}, {"key_hash": "other"}, {"id": "gen-other"},
+                    {"elapsed_milliseconds": "92000"}, {"elapsed_milliseconds": 92000.5}, {"elapsed_milliseconds": True},
+                    None, "{", "{}", "[]"):
+        was, kept["payload"] = kept["payload"], changed if isinstance(changed, str) else json.dumps(
+            changed and {**json.loads(kept["payload"]), **changed})
+        assert _status(held) == _view(held, "settled", sent["Charge"])
+        kept["payload"] = was
+    with pytest.MonkeyPatch.context() as unread:
+        for why in (DeadlineExceeded("slow"), RecursionError()):
+            unread.setattr(held.store, "get_generation", MagicMock(side_effect=why))
+            assert _status(held) == _view(held, "settled", sent["Charge"])
     # The row answers, and the lease is asked no more.
     assert len(door.seen) == asked
 
@@ -491,6 +514,24 @@ def test_another_workspaces_settlement_is_missing_by_its_intent(
     with pytest.raises(HTTPException) as caught:
         _status(held, kind)
     assert caught.value.status_code == 404 and len(seen) == int(kind == "settle")
+
+
+def test_a_marked_settlement_is_its_owners_whatever_an_intent_says(env: Any, door: Door) -> None:
+    """An older process left it, and it says nothing of the lease's decision, nor
+    whose the row is."""
+    held = Held(env)
+    held.settings.fastpath_marked_settles = False
+    with pytest.MonkeyPatch.context() as older:
+        read = held.store.get_gateway_authorization
+        older.setattr(held.store, "get_gateway_authorization", lambda aid: replace(read(aid), lease_mark=None))
+        assert held.ask("async_v1")[0] == 202
+    (intent,) = held.database.settle_outbox.values()
+    intent["workspace_id"] = "another"
+    door.decided = {"Status": "settled", "Outcome": "settled", "Cost": 2, "CostKnown": True}
+    assert _status(held) == _view(held, "settled", 2)
+    with pytest.raises(HTTPException) as caught:
+        _status(held, workspace="another")
+    assert caught.value.status_code == 404
 
 
 def test_an_unmarked_row_is_not_asked_of_its_lease(env: Any, door: Door) -> None:

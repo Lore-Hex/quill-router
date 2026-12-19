@@ -12,7 +12,9 @@ that owns the payments and the email. It reads the settings as they are now.
   of its own: it pays if the balance is below the level it is refilled at, and no
   payment is under way. Its Stripe key is the workspace and the generation of the
   last batch that charged, which never comes again, so that check pays once,
-  however often it is made, and one that a later batch asks for has another key.
+  however often it is made, and one that a later batch asks for has another key. Just
+  before it the worker looks that the row is still its own: another may have made
+  the check, and found nothing to pay.
 - A key's rows: a budget check of each window instance, against the key's total
   in it as the row has it, so a crossing just before midnight is told of after.
   Its email is sent before the row says so, and so is sent twice rather than not
@@ -64,6 +66,8 @@ logger = logging.getLogger(__name__)
 PASS_INTERVAL_SECONDS = 5.0
 ROWS_PER_CLAIM = 50
 CLAIMS_PER_PASS = 20
+# The pass ends at the next claim's end, so that a busy drain's heartbeat is not late.
+PASS_SECONDS = 60
 PUT_OFF = timedelta(seconds=RETRY_AFTER_SECONDS)
 # A row whose worker stopped waits for its claim to run out, and is not late yet.
 LATE_AFTER_SECONDS = STALE_AFTER_SECONDS + CLAIM_SECONDS
@@ -102,6 +106,7 @@ def drain_settle_followups(settings: Settings, *, queue: SpannerSettleFollowups 
         raise RuntimeError("the settle follow-ups are the control plane's")
     queue = queue if queue is not None else settle_followups()
     counts: Counter[str] = Counter()
+    began = queue.clock()
     for _ in range(CLAIMS_PER_PASS):
         claim = queue.claim(limit=ROWS_PER_CLAIM)
         if claim is None:
@@ -116,7 +121,7 @@ def drain_settle_followups(settings: Settings, *, queue: SpannerSettleFollowups 
                 counts.update(ended)
         # What is due again by now, as a busy workspace's is, waits for the
         # next pass.
-        if len(claim.rows) < ROWS_PER_CLAIM:
+        if len(claim.rows) < ROWS_PER_CLAIM or (queue.clock() - began).total_seconds() >= PASS_SECONDS:
             break
     if counts:
         safe_log(
@@ -140,7 +145,7 @@ def _check(
         if queue.clock() >= claim.until:
             break
         checked = _check_budgets(rows, claim, settings, queue) if rows[0].key_hash else [
-            _check_workspace(rows[0], settings)]
+            _check_workspace(rows[0], claim, settings, queue)]
         if any(check.told for check in checked):
             told.update(row.key for row in rows)
             yield replace(claim, rows=tuple(rows)), checked
@@ -177,7 +182,9 @@ def _check_budgets(
     return [Checked(row, told=each) for row, each in zip(rows, told, strict=True)]
 
 
-def _check_workspace(row: Followup, settings: Settings) -> Checked:
+def _check_workspace(
+    row: Followup, claim: Claim, settings: Settings, queue: SpannerSettleFollowups,
+) -> Checked:
     """Record the milestones and make the refill check, each if it is still to be,
     and neither for the other."""
     failed, wait = "", PUT_OFF
@@ -191,13 +198,15 @@ def _check_workspace(row: Followup, settings: Settings) -> Checked:
     if row.refill_generation is None:
         return Checked(row, failed, wait, recorded=recorded)
     try:
+        if not queue.holds(claim, [row]):
+            return Checked(row, "claim_lost", wait, recorded=recorded)
         outcome = maybe_charge_after_settle(
             row.workspace_id, settings=settings,
             idempotency_key=f"auto-refill-followup:{row.workspace_id}:{row.refill_generation}",
         )
     except Exception as exc:  # noqa: BLE001 - as above
         return Checked(row, _failed(row, exc), wait, recorded=recorded)
-    if not outcome.retryable:
+    if not outcome.retryable and not outcome.resent:
         return Checked(row, failed, wait, refilled=True, recorded=recorded)
     if outcome.reason == "account_changed":
         wait = timedelta(seconds=ACCOUNT_CHANGED_RETRY_AFTER_SECONDS)
@@ -236,7 +245,7 @@ def _alert_ended(claim: Claim, checked: Iterable[Checked], ended: Iterable[Ended
         waited = (now - row.pending_since).total_seconds()
         if end in {"put_off", "asked_again"} and waited >= HELD_AFTER_SECONDS:
             ops_alert(
-                f"ALERT settle follow-up held pending_seconds={int(waited)} workspace_id={row.workspace_id} "
+                f"ALERT settle follow-up held row_pending_seconds={int(waited)} workspace_id={row.workspace_id} "
                 f"window={row.window or 'none'} reason={check.failed}; its check is put off again, and will be "
                 "until it can be made",
                 fingerprint=["settle-followups", "held"],

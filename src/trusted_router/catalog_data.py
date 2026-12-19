@@ -927,12 +927,8 @@ PROVIDERS: dict[str, Provider] = {
         ),
         provider_headquarters_country=PROVIDER_JURISDICTION_DE,
     ),
-    # NEAR AI direct endpoints terminate TLS inside the measured model TEE.
-    # TrustedRouter verifies the live TLS SPKI, fresh nonce, Intel TDX quote,
-    # NVIDIA GPU evidence, compose-manager action log, and release-pinned
-    # workload before sending prompt bytes. ZDR comes from NEAR AI's explicit
-    # confidential-inference declaration, not from attestation alone. Its
-    # Cloud Terms section 7.2 limits privacy claims to the relevant route.
+    # Only the scoped Private TEE deployment reviewed in quill-cloud-proxy
+    # #1274 and re-pinned in #1279 qualifies. Retention is a separate declaration.
     "near-ai": Provider(
         slug="near-ai",
         name="NEAR AI",
@@ -943,17 +939,15 @@ PROVIDERS: dict[str, Provider] = {
         provider_confidential_compute=True,
         provider_e2ee=True,
         provider_policy=(
-            "NEAR AI declares zero data retention for its hosted confidential "
-            "inference. On TrustedRouter this covers only release-pinned direct "
-            "Private TEE routes, not NEAR AI's Incognito or Attested Third-Party "
-            "routes. ZDR describes inference content, not account, billing or "
-            "operational metadata. Cloud Terms section 7.2 makes retention "
-            "route-specific; the general privacy policy covers Cloud website "
-            "and account-administration data, not an all-services ZDR guarantee. "
-            "TrustedRouter connects directly to the model workload and verifies "
-            "the live TLS key, Intel TDX quote, NVIDIA GPUs, deployment action "
-            "log, and pinned workload inside the TrustedRouter enclave before "
-            "sending content. Verification fails closed."
+            "GLM 5.3 Flash uses TrustedRouter Credits, not a personal NEAR AI key. "
+            "TrustedRouter verifies the gateway, Intel TDX and NVIDIA GPU evidence "
+            "and the pinned worker before encrypting content to that worker. "
+            "It verifies the worker's signature before returning the answer. "
+            "NEAR AI says it does not retain raw prompts or outputs. "
+            "This covers Private TEE routes, not NEAR AI's Incognito or Attested "
+            "Third-Party routes (Cloud Terms section 7.2). ZDR covers content, "
+            "not account, billing or operational metadata. Temporary prefix "
+            "caches in memory are separated by workspace."
         ),
         provider_policy_url="https://near.ai/",
         # Jasnah, Inc. d/b/a NEAR AI identifies itself as a Delaware

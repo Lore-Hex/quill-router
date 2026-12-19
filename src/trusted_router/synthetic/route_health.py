@@ -37,6 +37,19 @@ _DEGRADATION_WINDOW_HOURS = 24
 # pass. The digest fingerprint carries the date, so each day's digest is one
 # new Sentry issue (one email) and every pass in the digest hour folds into it.
 DEGRADATION_DIGEST_HOUR_UTC = 14
+# A route that never works, on sale and probed too rarely for any rule above.
+# Most routes are probed one to three times a day, so one can stay under six
+# failures in 48 hours for weeks: atlas-cloud/z-ai/glm-5v-turbo had served
+# nothing since at least November 8, 2026 and first alerted on December 19
+# (Sentry QUILL-ROUTER-PV). Reported once a day, at the digest hour.
+DEAD_ROUTE_WINDOW = dt.timedelta(days=7)
+DEAD_ROUTE_MIN_SPAN = dt.timedelta(days=2)
+DEAD_ROUTE_MAX_AGE = dt.timedelta(days=2)
+_DEAD_ROUTE_KIND = "dead"
+# The provider read the request and will not serve it. A refused key (401, 403),
+# no funds (402), capacity (429, 5xx) and our own probe's limits (no status)
+# say nothing about whether the model works.
+_DEAD_ROUTE_STATUSES = frozenset({400, 404, 410, 422})
 _CONFIGURATION_ERROR_TYPES = frozenset({
     "provider_auth_config", "unsupported_route", "probe_config_error",
     # The route's upstream account is out of funds or quota
@@ -165,11 +178,15 @@ def evaluate_route_health(
     samples_by_route: dict[tuple[str, str], list[ProviderBenchmarkSample]] = {
         route: [] for route in route_set
     }
+    # Only the dead-route rule reads past cutoff; every other rule drops older
+    # samples itself.
     samples = store.provider_route_benchmark_samples(
-        cutoff=cutoff.isoformat().replace("+00:00", "Z"),
+        cutoff=min(cutoff, now - DEAD_ROUTE_WINDOW).isoformat().replace("+00:00", "Z"),
         per_route_limit=_SAMPLES_PER_ROUTE_LIMIT,
         limit=min(_BATCH_SAMPLE_LIMIT, len(route_set) * _SAMPLES_PER_ROUTE_LIMIT),
     )
+    lifted = recently_lifted_routes(now=now)
+    served = _successes_by_provider(samples)
     for sample in samples:
         route = (sample.provider, sample.model)
         if route in samples_by_route:
@@ -234,6 +251,11 @@ def evaluate_route_health(
             availability = _availability_flag(
                 provider, model, recent, now, min_samples, since=_probing_since(probed),
             )
+            # A just-lifted route is on trial instead (evaluate_unserved_routes).
+            if availability is None and (provider, model) not in lifted:
+                availability = _dead_route_flag(
+                    provider, model, route_samples, served.get(provider, []), now, min_samples,
+                )
             if availability is not None:
                 flags.append(availability)
             continue
@@ -969,6 +991,88 @@ def _availability_flag(
     )
 
 
+def _successes_by_provider(
+    samples: Iterable[ProviderBenchmarkSample],
+) -> dict[str, list[dt.datetime]]:
+    """When each provider served one of our probes, whatever the model."""
+    served: dict[str, list[dt.datetime]] = {}
+    for sample in samples:
+        if sample.source == "synthetic" and sample.status == "success":
+            created = _parse_created_at(sample.created_at)
+            if created is not None:
+                served.setdefault(sample.provider, []).append(created)
+    return served
+
+
+def _dead_route_flag(
+    provider: str,
+    model: str,
+    samples: list[ProviderBenchmarkSample],
+    provider_served: list[dt.datetime],
+    now: dt.datetime,
+    min_samples: int,
+) -> RouteHealthFlag | None:
+    """A route that served no probe in hand and keeps refusing them."""
+    from trusted_router.synthetic.components import is_router_origin_error
+
+    refusals: list[tuple[dt.datetime, ProviderBenchmarkSample]] = []
+    for sample in samples:
+        created = _parse_created_at(sample.created_at)
+        if sample.source != "synthetic" or created is None or not now - DEAD_ROUTE_WINDOW <= created <= now:
+            continue
+        if sample.status == "success":
+            return None
+        if (
+            sample.error_status in _DEAD_ROUTE_STATUSES
+            and not is_router_origin_error(sample.error_type)
+            and sample.error_type != PROVIDER_FUNDING_ERROR_TYPE
+        ):
+            refusals.append((created, sample))
+    refusals.sort(key=lambda pair: pair[0], reverse=True)
+    if (
+        len(refusals) < min_samples
+        or now - refusals[0][0] > DEAD_ROUTE_MAX_AGE
+        or refusals[0][0] - refusals[-1][0] < DEAD_ROUTE_MIN_SPAN
+    ):
+        return None
+    newest_at, newest = refusals[0]
+    # The provider must have been serving when it last refused this model.
+    # Otherwise the refusals may all belong to an outage of the whole provider.
+    if not any(
+        newest_at - UNSERVED_SIBLING_SUCCESS_WINDOW <= at <= newest_at for at in provider_served
+    ):
+        return None
+    return RouteHealthFlag(
+        provider=provider, model=model, samples=len(refusals), failures=len(refusals),
+        failure_rate=1.0, newest_error_type=newest.error_type,
+        newest_error_message=_alert_error_message(newest.error_message),
+        kind=_DEAD_ROUTE_KIND, newest_error_status=newest.error_status,
+    )
+
+
+def _report_dead_route(flag: RouteHealthFlag, now: dt.datetime) -> None:
+    latest = _alert_error_message(flag.newest_error_message)
+    summary = (
+        f"route-dead: {flag.provider}/{flag.model} refused {flag.failures} probes over at least "
+        f"{DEAD_ROUTE_MIN_SPAN.days} days, with no success, while {flag.provider} serves other "
+        f"models{_availability_cause(flag)}. Send it one plain request: if that is refused too, "
+        "hold it (provider_contracts.OPERATOR_HELD_PROVIDER_MODELS); if not, our probe sends a "
+        "setting it does not accept"
+    )
+    if now.astimezone(dt.UTC).hour != DEGRADATION_DIGEST_HOUR_UTC:
+        logger.warning("%s; reported daily", summary)
+        return
+    from trusted_router.synthetic.alerts import ops_alert
+
+    detail_tags, detail_extra = _error_detail_context(latest)
+    ops_alert(
+        summary + (f"; latest: {latest}" if latest else ""),
+        fingerprint=["route-dead", flag.provider, flag.model],
+        tags={"route_provider": flag.provider, "route_model": flag.model, **detail_tags},
+        extra=detail_extra or None,
+    )
+
+
 def _availability_cause(flag: RouteHealthFlag) -> str:
     # Sentry QUILL-ROUTER-GC paged for hours with no cause: the availability
     # alert dropped the error class the flag already held, so a 402, a 5xx and
@@ -1054,6 +1158,9 @@ def report_route_health(
         return
 
     for flag in flags:
+        if flag.kind == _DEAD_ROUTE_KIND:
+            _report_dead_route(flag, now or dt.datetime.now(dt.UTC))
+            continue
         if flag.kind == "configuration":
             from trusted_router.synthetic.alerts import ops_alert
 
@@ -1156,7 +1263,7 @@ def report_route_health(
 # A trial hold that no alert rule flagged (trial_hold_flags) is announced, but
 # has no overdue clock: no alert rule dated it.
 _TRIAL_HOLD_KIND = "trial-hold"
-_HOLD_SUPERSEDES_KINDS = frozenset({"availability", "structural", _TRIAL_HOLD_KIND})
+_HOLD_SUPERSEDES_KINDS = frozenset({"availability", "structural", _TRIAL_HOLD_KIND, _DEAD_ROUTE_KIND})
 
 # How long a route may stay routable in production after it qualified for the
 # unserved-route hold before the route-hold alert says the hold has not

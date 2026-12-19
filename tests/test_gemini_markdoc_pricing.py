@@ -82,6 +82,30 @@ def _prices(source: str) -> dict[str, ModelPrice]:
     return prices
 
 
+def test_helium_uses_only_the_published_unversioned_standard_tariff() -> None:
+    source = (
+        '## Gemini Helium {% id="gemini-helium" %}\n'
+        + _tab("Batch", _table("$0.75", "$3.75", "Not available"))
+        + _tab("Standard", _table("$1.50", "$7.50", "$0.075\n  Implicit caching only."))
+    )
+    prices = _prices(source)
+    assert set(prices) == {"google/gemini-helium"}
+    assert prices["google/gemini-helium"].tiers == [
+        PriceTier(None, 1_500_000, 7_500_000, 75_000),
+    ]
+    assert not _prices(source.replace("Gemini Helium", "Gemini Helium Live"))
+
+
+@pytest.mark.parametrize("name", ["Carbon", "Neon", "Hydrogen"])
+def test_short_element_heading_requires_the_exact_google_id(name: str) -> None:
+    native = f"gemini-4-{name.lower()}"
+    tab = _tab("Standard", _table("$1.50", "$7.50", "$0.075"))
+    assert set(_prices(f'## Gemini {name} {{% id="{native}" %}}\n' + tab)) == {f"google/{native}"}
+    assert not _prices(f"## Gemini {name}\n" + tab)
+    assert not _prices(f'## Gemini {name} {{% id="gemini-helium" %}}\n' + tab)
+    assert not _prices(f'## Gemini Helium {{% id="{native}" %}}\n' + tab)
+
+
 def test_markdoc_selects_standard_and_preserves_both_cached_context_tiers() -> None:
     prices = _prices(_page())
     assert prices[MODEL].tiers == [

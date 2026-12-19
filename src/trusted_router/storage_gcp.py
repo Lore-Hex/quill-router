@@ -6589,7 +6589,7 @@ class SpannerStore(OperationalAnalyticsReads):
                     if (
                         expected_intent_inputs is not None
                         and frozen_intent_inputs(existing_intent) != expected_intent_inputs
-                    ):
+                    ) or (live.lease_mark is not None and not let_in(live, existing_intent)):
                         raise ZeroReapIntentSuperseded(existing_intent)
                 elif intent_payload_hash is not None:
                     if (
@@ -7714,11 +7714,11 @@ class SpannerStore(OperationalAnalyticsReads):
         reserved = sum(int(row[3]) for row in rows)
 
         def current_window_usage(usage_index: int, start_index: int, window: str) -> int:
-            return sum(
-                int(row[usage_index] or 0)
-                for row in rows
-                if row[start_index] is not None and row[start_index] >= floors[window]
-            )
+            # A shard that a process with a clock a moment ahead has turned is in
+            # the next window already, and the rest are still in this one: the
+            # usage is the later one's, and no sum of two.
+            floors[window] = max([floors[window], *(row[start_index] for row in rows if row[start_index] is not None)])
+            return sum(int(row[usage_index] or 0) for row in rows if row[start_index] == floors[window])
 
         return {
             "usage": usage,

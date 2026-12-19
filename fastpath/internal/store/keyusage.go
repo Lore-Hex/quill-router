@@ -158,7 +158,8 @@ func bookUsageSQL(byok, current bool) string {
 
 // clocksApart is how far ahead of Spanner's the clock can be of a process that
 // books usage too (turned). Those are milliseconds apart, so a start that is
-// further ahead is no clock's, and is not followed.
+// further ahead is no clock's, and the key's other rows do not follow it. The row
+// that has it keeps it, as Python's own booking leaves it.
 const clocksApart = time.Minute
 
 // turned is the latest start on the rows of each key that comes just after now.

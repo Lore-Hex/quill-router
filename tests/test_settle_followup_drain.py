@@ -10,6 +10,7 @@ import datetime as dt
 import logging
 from collections.abc import Callable
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -247,6 +248,7 @@ def test_a_call_made_past_its_seventh_day_is_claimed_whatever_the_settle_path_la
     assert STORE.create_acquisition_attribution(AcquisitionAttribution(
         workspace_id=drain.workspace, anonymous_id="a", first_touch={}, last_touch={}, signup_provider="email",
         signup_at=(day - dt.timedelta(days=7)).isoformat()))
+    monkeypatch.setattr(acquisition, "time", SimpleNamespace(monotonic=lambda: 1_000.0))
     acquisition._defer_usage_check(drain.workspace, 60)
     drain.table.batch(called_at=day if past else day - dt.timedelta(microseconds=1))
     assert drain.run() == {"finished": 1}
@@ -388,21 +390,25 @@ def test_a_worker_that_stopped_once_it_had_charged_charges_no_second_time(paymen
     assert drain.run() == {"finished": 1} and len(payments.charges) == 2
 
 
-def test_a_worker_whose_claim_ran_out_does_not_pay_for_its_check_again(payments: Payments) -> None:
+@pytest.mark.parametrize("paid", [True, False])
+def test_a_worker_whose_claim_ran_out_does_not_pay_for_its_check_again(payments: Payments, paid: bool) -> None:
     """It stalls before the payment claim. Meanwhile another makes the same check,
-    and is paid, and the balance is below the level once more."""
+    and is paid, or finds nothing to pay, and then the balance goes below the
+    level."""
     drain = payments.drain
     payments.opens_with(10, level=9, refill=10)
-    payments.settles(2)
+    payments.settles(2 if paid else 1)
 
     def stall() -> None:
         drain.table.now += cases.LEASE
         assert drain.run(drain.table.worker()) == {"finished": 1}
-        payments.webhook(drain.refill(1), 10)
+        assert payments.charges == [drain.refill(1)] * paid
+        if paid:
+            payments.webhook(drain.refill(1), 10)
         payments.books(10)
 
     drain.recorded = [stall]
-    assert drain.run() == {"lost": 1} and payments.charges == [drain.refill(1)]
+    assert drain.run() == {"lost": 1} and payments.charges == [drain.refill(1)] * paid
 
 
 @pytest.mark.parametrize("declined", [False, True])
@@ -410,7 +416,8 @@ def test_a_worker_whose_claim_ran_out_does_not_pay_for_its_check_again(payments:
 def test_an_earlier_payment_sent_again_leaves_the_later_check_to_make(
     payments: Payments, by_drain: bool, declined: bool,
 ) -> None:
-    """Whoever makes that one."""
+    """Whoever makes that one. The settle path's own takes the answer for its own,
+    as it did."""
     drain, own = payments.drain, payments.own_key(2)
     payments.opens_with(10, level=9, refill=10)
     payments.settles(2)
@@ -422,8 +429,9 @@ def test_an_earlier_payment_sent_again_leaves_the_later_check_to_make(
         if by_drain:
             assert drain.run() == ({"put_off": 1} if again else {"finished": 1})
         else:
-            assert auto_refill.maybe_charge_after_settle(
-                drain.workspace, settings=SETTINGS, idempotency_key=own).retryable is again
+            outcome = auto_refill.maybe_charge_after_settle(
+                drain.workspace, settings=SETTINGS, idempotency_key=own)
+            assert outcome.resent is again and not outcome.retryable
 
     if by_drain:
         drain.table.batch()
@@ -628,6 +636,24 @@ def test_both_days_over_the_budget_are_two_mails(
     assert drain.marker() == {"daily": TOMORROW.isoformat()}
 
 
+def test_the_older_days_mark_that_comes_last_changes_nothing(
+    drain: Drain, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its worker read the key, and sent its mail, before another told of the next day."""
+    drain.table.batch(windows={("daily", TODAY): 1_200}, workspace=False)
+
+    def meanwhile() -> bool:
+        drain.table.now = TOMORROW
+        drain.table.batch(windows={("daily", TOMORROW): 1_200}, workspace=False)
+        assert drain.run(drain.table.worker()) == {"finished": 1}
+        assert drain.marker() == {"daily": TOMORROW.isoformat()}
+        return True
+
+    drain.sending = [meanwhile]
+    assert drain.run() == {"finished": 1} and len(drain.mail) == 2
+    assert drain.marker() == {"daily": TOMORROW.isoformat()}
+
+
 def test_a_mark_of_one_window_leaves_the_others(drain: Drain) -> None:
     for windows in ({("monthly", cases.MONTH): 21_000}, {("daily", TODAY): 1_200}):
         drain.table.batch(windows=windows, workspace=False)
@@ -715,6 +741,20 @@ def test_a_pass_takes_claim_after_claim_while_they_are_full(
     assert drain.run() == {"finished": 1}
 
 
+def test_a_pass_ends_in_time_for_its_heartbeat(drain: Drain, monkeypatch: pytest.MonkeyPatch) -> None:
+    """However many claims are waiting."""
+    monkeypatch.setattr(settle_followup_drain, "ROWS_PER_CLAIM", 1)
+
+    def slow() -> AutoRefillOutcome:
+        drain.table.now += dt.timedelta(seconds=30)
+        drain.table.batch()
+        return CHARGED
+
+    drain.outcomes = [slow] * 5
+    drain.table.batch()
+    assert drain.run() == {"asked_again": 2} and drain.table.now == NOW + dt.timedelta(minutes=1)
+
+
 def test_what_a_claim_had_no_time_for_is_first_in_the_next(drain: Drain, caplog: pytest.LogCaptureFixture) -> None:
     """Workspaces that settle all the while, with checks that each take a claim's
     whole time, hold up no key's: what has waited longest goes first. The check's
@@ -793,7 +833,7 @@ def test_a_check_that_cannot_be_made_is_told_of_though_settles_keep_asking(
         drain.table.now += dt.timedelta(minutes=5)
     assert drain.run() == {"asked_again": 1}
     (told,) = _alerts(caplog)
-    assert "settle follow-up held pending_seconds=1800" in told
+    assert "settle follow-up held row_pending_seconds=1800" in told
 
 
 def test_an_hours_alert_is_the_hours_it_is_raised_in(drain: Drain, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -825,7 +865,7 @@ def test_a_check_that_stays_put_off_is_told_of_after_half_an_hour(
         drain.table.now += dt.timedelta(minutes=5)
     assert drain.run() == {"put_off": 1}
     (told,) = _alerts(caplog)
-    assert "settle follow-up held pending_seconds=1800" in told and "reason=pending" in told
+    assert "settle follow-up held row_pending_seconds=1800" in told and "reason=pending" in told
     drain.table.now += dt.timedelta(minutes=5)
     # One that is made after all is not.
     assert drain.run() == {"finished": 1} and len(_alerts(caplog)) == 1

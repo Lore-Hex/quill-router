@@ -53,9 +53,10 @@ class AutoRefillOutcome:
     # | "pending" | "rate_limited" | "stripe_error:<code>"
     reason: str
     payment_intent_id: str | None = None
-    # Whether the check is still to be made: it could not be, or the payment that
-    # it sent, whatever came of that, was an earlier check's whose answer was lost.
     retryable: bool = False
+    # Whether the payment that it sent, whatever came of that, was an earlier
+    # check's whose answer was lost, so that this check is still to be made.
+    resent: bool = False
 
 
 def settlement_auto_refill_idempotency_key(authorization_id: str) -> str:
@@ -245,7 +246,7 @@ def maybe_charge_after_settle(
         STORE.record_auto_refill_outcome(workspace_id, status=f"failed:{exc.code or 'card_error'}", attempt_key=key)
         log.warning("auto_refill.card_error workspace=%s code=%s", workspace_id, exc.code)
         return AutoRefillOutcome(
-            fired=False, reason=f"stripe_error:{exc.code or 'card_error'}", retryable=key != candidate)
+            fired=False, reason=f"stripe_error:{exc.code or 'card_error'}", resent=key != candidate)
     except Exception as exc:  # noqa: BLE001 - any Stripe error blocks the refill.
         # Delivery is ambiguous. Keep the durable claim and its original Stripe key.
         log.exception("auto_refill.error workspace=%s", workspace_id)
@@ -260,4 +261,4 @@ def maybe_charge_after_settle(
         log, logging.INFO, "auto_refill.charged workspace=%s payment_intent=%s", workspace_id, intent.id
     )
     return AutoRefillOutcome(
-        fired=True, reason="charged", payment_intent_id=intent.id, retryable=key != candidate)
+        fired=True, reason="charged", payment_intent_id=intent.id, resent=key != candidate)
