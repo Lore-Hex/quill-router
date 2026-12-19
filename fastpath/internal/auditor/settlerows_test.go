@@ -1575,6 +1575,7 @@ func newPackBench(t *testing.T, n int) *packBench {
 	p, err := NewPending(PendingConfig{Store: b.pending, Records: b.topic, Every: time.Hour, Limit: 1, Wait: time.Second,
 		Alert:   func(subject, what string) { b.alerts = append(b.alerts, what+": "+subject) },
 		Clock:   func() time.Time { return b.now },
+		logf:    func(format string, args ...any) { b.lines = append(b.lines, fmt.Sprintf(format, args...)) },
 		Settles: &SettleRowsConfig{Store: b.store, Open: openTest}})
 	if err != nil {
 		t.Fatal(err)
@@ -1705,7 +1706,8 @@ func TestAWinnerWhoseWorkNamesNoOneRecordHoldsUpNoOther(t *testing.T) {
 		},
 		"a long id": func(w *store.Winner) { w.AuthorizationID = strings.Repeat("a", maxKeyLength+1) },
 		// As a line has one that is too long.
-		"a clipped id": func(w *store.Winner) { w.AuthorizationID = clipped(strings.Repeat("a", maxKeyLength+1)) },
+		"a clipped id":   func(w *store.Winner) { w.AuthorizationID = clipped(strings.Repeat("a", maxKeyLength+1)) },
+		"a long wide id": func(w *store.Winner) { w.AuthorizationID = strings.Repeat("\u00e9", maxKeyLength+1) },
 	} {
 		for _, kind := range []string{"settle", "reap", "refund", "release"} {
 			if unstaged := kind == "refund" || kind == "release"; unstaged && !strings.HasSuffix(name, " id") {
@@ -1724,6 +1726,13 @@ func TestAWinnerWhoseWorkNamesNoOneRecordHoldsUpNoOther(t *testing.T) {
 				t.Errorf("%s of a %s: wrote %v, told %q, read %v", name, kind, got, b.alerts, b.pending.read)
 			}
 		}
+	}
+}
+
+// An id is as long as a row's key can be by its characters, and not its bytes.
+func TestAnIdOfWideCharactersIsAsLongAsARowsKeyCanBe(t *testing.T) {
+	if id := strings.Repeat("\u00e9", maxKeyLength); !named(winnerWork{Winner: store.Winner{AuthorizationID: id, Kind: "refund"}}) {
+		t.Fatalf("%d characters of %d bytes are too long", maxKeyLength, len(id))
 	}
 }
 
@@ -1978,6 +1987,46 @@ func TestAWinnerIsDoneOnceItsOwnRecordsAre(t *testing.T) {
 	}
 	if got := b.pending.wroteOf(); !maps.Equal(got, map[string]int{"lease-000": 2, "lease-001": 3, "lease-002": 2, "lease-003": 2}) {
 		t.Errorf("wrote %v", got)
+	}
+}
+
+// With no settle writer too a winner with no boot binding is told of once, though
+// the records of the whole pack are written again.
+func TestAWinnerIsToldOfOnceWithNoSettleWriter(t *testing.T) {
+	defer func(was int) { recordBatch.rows = was }(recordBatch.rows)
+	b := newPackBench(t, 2)
+	b.p.settles = nil
+	for i := range b.pack.Winners {
+		b.pack.Winners[i].Kind, b.pack.Winners[i].Work = "refund", json.RawMessage(`{"v":1}`)
+	}
+	recordBatch.rows = 1
+	b.pending.failWrite, b.pending.writes = errStopped, 1
+	for range 2 {
+		if done, err := b.p.Do(context.Background(), b.ref, b.pack); done || !errors.Is(err, errStopped) ||
+			!slices.Equal(b.alerts, []string{AlertNoBootBinding + ": lease-000"}) {
+			t.Fatalf("done %v, %v, told %q", done, err, b.alerts)
+		}
+		b.pending.writes = 1
+	}
+	b.pending.failWrite = nil
+	b.do(t, true)
+	if want := []string{AlertNoBootBinding + ": lease-000", AlertNoBootBinding + ": lease-001"}; !slices.Equal(b.alerts, want) {
+		t.Fatalf("told %q", b.alerts)
+	}
+}
+
+// A pack that waits for the record topic says why: no settle's rows are refused,
+// and no call of the store's failed.
+func TestAnOutcomeThatIsNotPublishedIsSaid(t *testing.T) {
+	b := newPackBench(t, 2)
+	b.topic.failAuth = map[string]bool{"lease-001": true}
+	for range 2 {
+		if done, err := b.p.Do(context.Background(), b.ref, b.pack); done || err == nil {
+			t.Fatalf("done %v, %v", done, err)
+		}
+	}
+	if want := []string{"auditor: publishing a pack's outcomes failed: other"}; !slices.Equal(b.lines, want) {
+		t.Fatalf("said %q", b.lines)
 	}
 }
 
