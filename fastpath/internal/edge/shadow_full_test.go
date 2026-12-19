@@ -1267,6 +1267,12 @@ func TestEveryRowColumnIsCompared(t *testing.T) {
 			r.Authorization.Settled = true
 			r.Authorization.IdempotencyFingerprint = set(strings.Repeat("0", 64))
 		}, "moved_on_differ", []string{"row.idempotency_fingerprint"}},
+		{"a mark Go did not make", func(r *store.AuthorizationForCompare) {
+			r.Authorization.LeaseMark = set("settle")
+		}, "differ", []string{"row.lease_mark"}},
+		{"settled first, a mark Go did not make", func(r *store.AuthorizationForCompare) {
+			r.Authorization.Settled, r.Authorization.LeaseMark = true, set("settle")
+		}, "moved_on_differ", []string{"row.lease_mark"}},
 		{"created past the answer", func(r *store.AuthorizationForCompare) {
 			r.Authorization.CreatedAt = r.Authorization.CreatedAt.Add(2*time.Second + time.Millisecond)
 			r.Reservation.ExpiresAt.Time = r.Reservation.ExpiresAt.Time.Add(2*time.Second + time.Millisecond)
