@@ -45,7 +45,7 @@ from trusted_router.stage_d import (
     billing_pricing_snapshot,
     canonical_pricing_snapshot,
 )
-from trusted_router.storage_codec import json_body, numbers_fit
+from trusted_router.storage_codec import fits_a_row, json_body
 from trusted_router.storage_errors import LeasedAuthorizationSettled, StoreError
 from trusted_router.storage_gcp_counters import KEY_LIMIT_TABLE
 from trusted_router.storage_gcp_request_records import (
@@ -58,6 +58,7 @@ from trusted_router.storage_gcp_request_records import (
 from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
 from trusted_router.storage_models import (
     GatewayAuthorization,
+    Generation,
     generation_id_for_authorization,
 )
 from trusted_router.types import UsageType
@@ -861,6 +862,16 @@ def _a_member_more(*path: Any) -> Any:
     return broken
 
 
+def _named_with_an_at(row: GatewayAuthorization) -> None:
+    """The row's one endpoint is of the model b@y at q, and says as much of b at y@q."""
+    _one_more("b@y@q/prepaid", "b@y")(row)
+    prices = json.loads(row.pricing_snapshot or "")
+    prices["candidates"] = prices["candidates"][1:]
+    row.pricing_snapshot, row.endpoint_id = canonical_pricing_snapshot(prices), "b@y@q/prepaid"
+    row.candidate_endpoint_ids, row.candidate_model_ids = row.candidate_endpoint_ids[1:], row.candidate_model_ids[1:]
+    row.model_id, row.provider = "b", "y@q"
+
+
 def _with(name: str, value: Any) -> Any:
     return lambda row: setattr(row, name, value)
 
@@ -892,8 +903,8 @@ NOT_ADMITTED_SO: dict[str, tuple[Any, str]] = {
             "2026-10-14 20:00:00Z", "2026-13-14T20:00:00Z", "2026-10-14T20:00:00", "2026-10-14T20:00:00Z\n",
             "\u0662026-10-14T20:00:00Z")),
         ("key_reserved_microdollars", 5, None), ("rampart_fee_basis_points", 5, None),
-        ("stage_d_prompt_tokens", 2**63, "a number"), ("stage_d_max_output_tokens", 2**64 + 1, "a number"),
-        ("user_provided_model_revision", 2**63, "a number"),
+        ("stage_d_prompt_tokens", 2**63, "a value"), ("stage_d_max_output_tokens", 2**64 + 1, "a value"),
+        ("user_provided_model_revision", 2**63, "a value"),
         # A settle goes by these to a way of its own to be billed, and refuses what the
         # way does not take for good.
         ("idempotency_key", "tr-native-batch:x", None), ("idempotency_key", "partner:parasail-liberty-2.0:x", None),
@@ -922,12 +933,26 @@ def test_a_settle_whose_counts_no_row_can_hold_is_never_asked_of_its_lease(
         assert marked.row().finalized_generation_id is not None and len(marked.database.generation_records) == 1
 
 
-def test_the_numbers_that_the_auditor_can_write() -> None:
-    fits = numbers_fit
-    assert fits({"a": [1, {"b": (2**63 - 1, -2**63, True, None, "9" * 40, 1e300, b"x")}]})
-    for number in (2**63, -2**63 - 1, float("inf"), float("nan")):
-        for held in (number, [number], {"a": {"b": [0, number]}}, (0, number)):
+def test_the_values_that_the_auditor_can_write() -> None:
+    fits = fits_a_row
+    assert fits({"a": [1, {"b": (2**63 - 1, -2**63, True, None, "9" * 40, "\x00\U0001f600", 1e300, b"x")}]})
+    for value in (2**63, -2**63 - 1, float("inf"), float("nan"), "a\ud800"):
+        for held in (value, [value], {"a": {"b": [0, value]}}, (0, value)):
             assert not fits(held)
+    assert not fits({"\ud800": 1})
+
+
+def test_a_record_names_what_served_it_as_a_pair_that_its_row_let_in(lease: Lease) -> None:
+    """A model's name can have an @, so one text can name two pairs."""
+    row = Marked().row()
+    _one_more("b@y@q/prepaid", "b@y")(row)
+    for model, provider, why in (("b@y", "q", None), ("b", "y@q", "generation")):
+        served = Generation(
+            id="gen-1", request_id="req-1", workspace_id=WORKSPACE, key_hash="key", app="app", provider_name="Q",
+            provider=provider, model=model, usage_type=UsageType.CREDITS, tokens_prompt=1, tokens_completion=1,
+            total_cost_microdollars=2, finish_reason="stop", status="success", speed_tokens_per_second=0.0,
+            streamed=True, created_at=row.created_at)
+        assert fastpath_settle._unrecordable(row, served, 2) == why
 
 
 def test_a_request_that_froze_its_prices_for_another_reason_is_no_marked_one(lease: Lease) -> None:
@@ -1050,7 +1075,8 @@ NOT_AS_WRITTEN: dict[str, tuple[Any, str]] = {
         "another provider": _with("provider", "another"), "no prices": _with("pricing_snapshot", None),
         "prices for nothing": _with("pricing_snapshot", "{}"), "prices of no form": _with("pricing_snapshot", "x"),
         "its workspace's own key": _one_more("b/y@q/byok", "b/y"), "no model": _one_more("@q/prepaid", ""),
-        "a provider of no name": _one_more("b/y@/prepaid", "b/y"), "its own endpoint second": _another_first}.items()},
+        "a provider of no name": _one_more("b/y@/prepaid", "b/y"), "its own endpoint second": _another_first,
+        "a model by the half of its name": _named_with_an_at}.items()},
     **{f"admitted with {name}": (_admitted(broken), why) for name, (broken, why) in NOT_ADMITTED_SO.items()},
     # An open row has its authorize's own text, and any that has ended Spanner's.
     "open in another order": (_text(lambda text: json.dumps(
@@ -1081,6 +1107,9 @@ NOT_AS_WRITTEN: dict[str, tuple[Any, str]] = {
     "settled with no tokens told": (_ended(finalized_output_tokens=None), "finalization_outcome"),
     "settled with less than no tokens": (_ended(finalized_cached_input_tokens=-1), "finalization_outcome"),
     "settled by a model not let in": (_ended(finalized_model_id="b/y"), "finalization_outcome"),
+    "settled by a model by the half of its name": (
+        lambda row: (_admitted(_one_more("b@y@q/prepaid", "b@y"))(row),
+                     _ended(finalized_model_id="b", finalized_provider="y@q")(row)), "finalization_outcome"),
     "settled by a provider not let in": (_ended(finalized_provider="another"), "finalization_outcome"),
     # Its generation is another customer's to read.
     "settled with another's generation": (_ended(finalized_generation_id="gen-1"), "finalization_outcome"),
@@ -1140,6 +1169,8 @@ def test_a_marked_row_that_is_not_as_it_is_written_is_a_retry(
 @pytest.mark.parametrize("ended", [
     _ended(), _ended(finalization_outcome="reaped_snapshot"), _ended(finalized_cost_microdollars=0),
     _ended(refunded=True), _ended(REAPED_AT, refunded=True), _ended(REAPED_AT, ITS_OWN, refunded=True),
+    lambda row: (_admitted(_one_more("b@y@q/prepaid", "b@y"))(row),
+                 _ended(finalized_model_id="b@y", finalized_provider="q")(row)),
     lambda row: (_ended()(row), _text(lambda text: json.dumps(json.loads(text), separators=(", ", ":")))(row)),
     lambda row: (row.update(
         heartbeat_seq=3, heartbeat_at=REAPED_AT, heartbeat_hash="h", started_at=REAPED_AT, delivered_usage="{}",
@@ -1147,7 +1178,7 @@ def test_a_marked_row_that_is_not_as_it_is_written_is_a_retry(
         _ended(heartbeat_seq=3, heartbeat_at=REAPED_TEXT, heartbeat_hash="h", started_at=REAPED_TEXT,
                delivered_usage="{}", selected_endpoint_id="b/y@q/prepaid")(row)),
 ], ids=["settled", "reaped at a heartbeat", "settled at nothing", "refunded", "reaped at nothing",
-        "reaped at nothing and then settled", "spelled as Spanner may", "after its heartbeats"])
+        "reaped at nothing and then settled", "by a model whose name has an @", "spelled as Spanner may", "after its heartbeats"])
 def test_a_marked_row_reads_in_each_way_that_it_can_end(lease: Lease, ended: Any) -> None:
     marked = Marked()
     ended(marked.database.gateway_authorizations[marked.id])
@@ -1467,23 +1498,31 @@ def test_the_drain_sends_no_marked_settle_that_has_no_record_to_write_by(
     assert _drain(marked) == "done"
 
 
-@pytest.mark.parametrize("counts", [{"reasoning_tokens": 2**63}, {"elapsed_seconds": 1e16}], ids=str)
-def test_the_drain_sends_no_marked_settle_whose_counts_no_row_can_hold(
-    lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, counts: dict[str, Any],
+@pytest.mark.parametrize(("kept", "cost", "why"), [
+    ({"reasoning_tokens": 2**63}, None, "values"), ({"elapsed_seconds": 1e16}, None, "values"),
+    ({"_trustedrouter_provider_name": "a\ud800"}, None, "values"), ({}, -1, "charge"), ({}, 2**63, "values"),
+], ids=ascii)
+def test_the_drain_sends_no_marked_settle_whose_values_no_row_can_hold(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, kept: dict[str, Any],
+    cost: int | None, why: str,
 ) -> None:
-    marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch, **counts)
+    marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch)
     asked = len(lease.seen)
     (intent,) = marked.database.settle_outbox.values()
+    intent["settle_body"] = json.dumps({**json.loads(intent["settle_body"]), **kept})
+    if cost is not None:
+        intent["actual_cost_micro"] = cost
     # However old it is, and however often it was tried: it waits for a person.
     intent.update(attempts=7, created_at="2020-01-01T00:00:00Z")
     assert _drain(marked) == "pending" and len(lease.seen) == asked
     (intent,) = marked.database.settle_outbox.values()
     assert intent["attempts"] == 7
-    assert f"no record to write by authorization_id={marked.id} why=numbers" in caplog.text
+    assert f"no record to write by authorization_id={marked.id} why={why}" in caplog.text
 
 
 @pytest.mark.parametrize("ended", [False, True], ids=["open", "reaped at nothing"])
-@pytest.mark.parametrize("changed", [{"workspace_id": "ws-other", "async_version": 1}, {"model_id": "b/y"}], ids=str)
+@pytest.mark.parametrize("changed", [
+    {"workspace_id": "ws-other", "async_version": 1}, {"async_version": 1}, {"model_id": "b/y"}], ids=str)
 def test_a_marked_settles_intent_is_held_to_its_row_as_it_is_once_claimed(
     lease: Lease, monkeypatch: pytest.MonkeyPatch, changed: dict[str, Any], ended: bool,
 ) -> None:
@@ -1504,6 +1543,8 @@ def test_a_marked_settles_intent_is_held_to_its_row_as_it_is_once_claimed(
         assert _drain(marked) == "pending"
     (intent,) = marked.database.settle_outbox.values()
     assert len(lease.seen) == asked and not marked.database.generation_records and intent["attempts"] == 0
+    # The next worker can have it at once.
+    assert (intent["lease_owner"], intent["leased_until"]) == (None, None)
 
 
 @pytest.mark.parametrize("since", [{"status": "dead"}, {"status": "done"}, {"lease_owner": "soworker_other"}], ids=str)
@@ -1525,6 +1566,23 @@ def test_a_worker_that_lost_its_claim_asks_no_lease(
         assert _drain(marked) == since.get("status", "pending")
     (intent,) = marked.database.settle_outbox.values()
     assert len(lease.seen) == asked and {name: intent[name] for name in since} == since
+
+
+def test_a_worker_whose_intent_is_gone_asks_no_lease(lease: Lease, monkeypatch: pytest.MonkeyPatch) -> None:
+    marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch)
+    claim, asked = SpannerSettleOutbox._claim_one, len(lease.seen)
+
+    def stalled_after_it(outbox: Any, row: Any, **kwargs: Any) -> bool:
+        claimed = claim(outbox, row, **kwargs)
+        marked.database.settle_outbox.clear()
+        return claimed
+
+    with monkeypatch.context() as late:
+        late.setattr(SpannerSettleOutbox, "_claim_one", stalled_after_it)
+        (intent,) = marked.database.settle_outbox.values()
+        intent["next_attempt_at"] = "2020-01-01T00:00:00Z"
+        settle_outbox_drain.drain_settle_outbox(10)
+    assert len(lease.seen) == asked and not marked.written()
 
 
 def test_a_settles_intent_left_by_a_process_that_reads_no_mark_is_the_auditors_too(
@@ -1627,14 +1685,6 @@ def test_no_records_at_no_cost_are_made_of_counts_that_no_row_can_hold(
     assert of_settle == f"zero-reap settle makes no generation that can be kept authorization_id={marked.id}"
     assert len(of_drain) == 2 and all(
         each.endswith(f"makes no generation that can be kept authorization_id={marked.id}") for each in of_drain)
-
-
-def test_an_accepted_settles_records_at_no_cost_are_its_drains(lease: Lease, monkeypatch: pytest.MonkeyPatch) -> None:
-    marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch)
-    _reaped(marked)
-    (intent,) = marked.database.settle_outbox.values()
-    intent.update(async_version=1, workspace_id=WORKSPACE)
-    assert _refused(marked).status_code == 503 and not marked.database.generation_records
 
 
 @pytest.mark.parametrize("changed", [

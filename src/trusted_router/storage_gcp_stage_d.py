@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -128,8 +129,8 @@ def heartbeat_gateway_atomic(
 
         if seq > 1 and selected_endpoint_id != authorization.selected_endpoint_id:
             return reject("endpoint_mismatch")
-        stored_usage = _kept_usage(authorization)
-        if any(int(usage[name]) < int(stored_usage[name]) for name in usage):
+        stored_usage = _kept_usage(authorization, usage)
+        if any(int(usage[name]) < stored_usage[name] for name in usage):
             return reject("usage_regression")
         if _usage_exceeds_authorized_tokens(authorization, usage, selected_endpoint_id):
             return reject("usage_exceeds_cap")
@@ -227,11 +228,19 @@ def _unlike_its_heartbeat(authorization: Any) -> AuthorizationDataError:
     return broken
 
 
-def _kept_usage(authorization: Any) -> dict[str, int]:
+def _kept_usage(authorization: Any, named: Iterable[str]) -> dict[str, int]:
+    """What the row's last heartbeat delivered, by the counts that the next one
+    names, each of which every heartbeat writes."""
+    if not authorization.heartbeat_seq:
+        return dict.fromkeys(named, 0)
     try:
-        return delivered_usage_counts(authorization.delivered_usage)
-    except (ValueError, TypeError, AttributeError, OverflowError, RecursionError) as exc:
+        kept = json.loads(authorization.delivered_usage)
+        counts = {name: kept[name] for name in named}
+    except (ValueError, TypeError, LookupError, RecursionError) as exc:
         raise _unlike_its_heartbeat(authorization) from exc
+    if any(type(count) is not int or count < 0 for count in counts.values()):
+        raise _unlike_its_heartbeat(authorization)
+    return counts
 
 
 def delivered_usage_counts(value: str | None) -> dict[str, int]:

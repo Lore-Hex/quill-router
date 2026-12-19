@@ -375,19 +375,22 @@ class _Answers(dict):
     """The front door's answers. A won settle answers the charge it was sent
     and the digest of its record, so the records carry the charge Python priced
     (the owner books what it is told), and the two worlds' charges are compared,
-    not a constant."""
+    not a constant. Asked what the lease decided, it tells of the settle that
+    won, if one has."""
 
-    def __init__(self, door: _Door, answers: dict[str, Any]) -> None:
+    def __init__(self, door: _Door, answers: dict[str, Any], decided: dict[str, Any] | None = None) -> None:
         super().__init__(answers)
-        self.door = door
+        self.door, self.decided = door, decided or {"Status": "pending"}
 
     def __getitem__(self, path: str) -> Any:
         answer = dict(super().__getitem__(path))
+        sent = self.door.seen[-1][1]
         if path == "/v1/settle" and answer.get("Status") == "won":
-            sent = self.door.seen[-1][1]
             answer["Charge"] = sent["Charge"]
             answer["Digest"] = base64.b64encode(hashlib.sha256(base64.b64decode(sent["Full"])).digest()).decode()
-        return answer
+            self.decided = {"Status": "settled", "Outcome": "settled", "Cost": sent["Charge"], "CostKnown": True,
+                            "Digest": answer["Digest"]}
+        return dict(self.decided) if path == "/v1/disposition" and sent.get("Decided") else answer
 
 
 @dataclasses.dataclass
@@ -408,7 +411,7 @@ class World:
         return self.case["ids"]["reservation_id"]
 
     def answer(self, path: str, answer: dict[str, Any]) -> None:
-        self.door.answers = _Answers(self.door, {**dict(self.door.answers), path: answer})
+        self.door.answers = _Answers(self.door, {**dict(self.door.answers), path: answer}, self.door.answers.decided)
 
 
 def _seed(case: dict[str, Any]) -> tuple[Any, Any]:
@@ -1025,6 +1028,8 @@ def _expect_marked_settle(case: dict[str, Any], steps: dict[str, dict[str, Any]]
     assert steps["settle_again"]["body"] == steps["settle"]["body"]
     assert steps["settle_again"]["door"] == steps["settle"]["door"]
     _replayed(case, steps["replay_after_settle"])
+    _disposed(steps["disposition_open"], "intent_durable")
+    _disposed(steps["disposition_settled"], "already_finalized")
 
 
 def _expect_marked_drain(case: dict[str, Any], steps: dict[str, dict[str, Any]]) -> None:
