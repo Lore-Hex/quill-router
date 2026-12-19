@@ -101,7 +101,13 @@ from pydantic import ValidationError  # noqa: E402
 from scripts.fastpath import affinity_rule  # noqa: E402
 from tests.fakes.spanner import _FakeTransaction, _SpannerModule, make_fake_store  # noqa: E402
 from tests.test_fastpath_frontdoor import _Door, _transport  # noqa: E402
-from trusted_router import gateway_timing, storage_gcp, storage_gcp_keys  # noqa: E402
+from trusted_router import (  # noqa: E402
+    gateway_timing,
+    routing_state,
+    storage_gcp,
+    storage_gcp_io,
+    storage_gcp_keys,
+)
 from trusted_router.auth import is_api_key_expired  # noqa: E402
 from trusted_router.authorize_candidates import HOLD_OUTPUT_TOKENS  # noqa: E402
 from trusted_router.catalog_data import MONITOR_MODEL_ID, PROVIDERS, Model, ModelEndpoint  # noqa: E402
@@ -257,13 +263,18 @@ def patched(target: Any, name: str, value: Any) -> Iterator[None]:
         setattr(target, name, original)
 
 
+MONOTONIC = 1_000_000.0
+
+
 @contextlib.contextmanager
 def pinned(at: real_dt.datetime, seed: str) -> Iterator[None]:
     """Pin the route's clock readings to ``at`` and every uuid4 to ``seed``.
 
     The route reads the clock through its module's ``dt`` and through a
     function-local ``import datetime``; both see a datetime module whose
-    ``datetime.now`` answers ``at``. uuid4 answers a sequence derived from
+    ``datetime.now`` answers ``at``. The store's budget for its calls and the
+    routing state's session ages read ``time.monotonic``, which stands still,
+    so a slow machine spends neither. uuid4 answers a sequence derived from
     the seed, so a case's ids do not depend on the cases before it.
     """
 
@@ -279,8 +290,9 @@ def pinned(at: real_dt.datetime, seed: str) -> Iterator[None]:
     saved = sys.modules["datetime"], gateway.dt, uuid.uuid4
     sys.modules["datetime"], gateway.dt = pinned_module, pinned_module  # type: ignore[assignment]
     uuid.uuid4 = lambda: _seeded_uuid(f"{seed}#{next(counter)}")  # type: ignore[assignment]
+    still = types.SimpleNamespace(**{**vars(time), "monotonic": lambda: MONOTONIC})
     try:
-        with ROUTING.fixture_catalog(at):
+        with ROUTING.fixture_catalog(at), patched(storage_gcp_io, "time", still), patched(routing_state, "time", still):
             yield
     finally:
         sys.modules["datetime"], gateway.dt, uuid.uuid4 = saved  # type: ignore[assignment]
@@ -957,14 +969,14 @@ def _seeded_routing_state(case: dict[str, Any], sessions: tuple[tuple[str, float
                           region: str | None) -> RoutingState:
     """A fresh process-local routing state (the route's is per process and
     seeded only by settle), remembering each (endpoint, age in seconds) under
-    the case's session. ``rank`` reads the monotonic clock, so an age past
+    the case's session. ``rank`` reads the pinned monotonic clock, so an age past
     600 s is an expired session."""
     state = RoutingState()
     if sessions:
         body = json.loads(case["request"]["body"])
         assert region is not None
         for endpoint_id, age in sessions:
-            state.remember(_session_key(case["_world"], body, region), endpoint_id, now=time.monotonic() - age)
+            state.remember(_session_key(case["_world"], body, region), endpoint_id, now=MONOTONIC - age)
     return state
 
 

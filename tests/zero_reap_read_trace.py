@@ -85,7 +85,7 @@ CURRENT_MEMORY_OUTBOX_GET_SQL = (
 
 
 def normalize_zero_reap_read_sql(sql: str, *, parameter_types: Any) -> tuple[str, bool]:
-    """Strip ONLY the two added projected columns from the frozen read_gateway_authorization SQL."""
+    """Strip ONLY the three added projected columns (two of the zero reap, and lease_mark) from the frozen read_gateway_authorization SQL."""
     _ = parameter_types
     if sql == CURRENT_READ_AUTH_SQL:
         return PARENT_READ_AUTH_SQL, True
@@ -100,7 +100,8 @@ def normalize_zero_reap_read_trace(
     *,
     parameter_types: Any,
 ) -> tuple[list[tuple[str, str, tuple[Any, ...], dict[str, Any]]], int]:
-    """Normalize ONLY read_gateway_authorization's two added projected columns.
+    """Normalize ONLY read_gateway_authorization's three added projected columns, the
+    zero reap's two and lease_mark.
 
     Checks exact SQL, params keys, and param_types on every normalized read.
     Fails closed if any other call references zero_reap_at or finalized_generation_id.
