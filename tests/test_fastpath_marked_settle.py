@@ -869,6 +869,9 @@ NOT_AS_WRITTEN: dict[str, tuple[Any, str]] = {
     "settled by a provider not let in": (_ended(finalized_provider="another"), "finalization_outcome"),
     "settled with its generation's column": (_ended(column="gen-1"), "finalized_generation_id"),
     "settled and reaped at nothing": (_ended(REAPED_AT, "gen-1"), "finalization_outcome"),
+    "settled at no cost and reaped at nothing": (
+        _ended(REAPED_AT, "gen-1", finalized_cost_microdollars=0), "finalization_outcome"),
+    "refunded by another word": (_ended(refunded=True, finalization_outcome="settled"), "finalization_outcome"),
     "refunded at a cost": (_ended(refunded=True, finalized_cost_microdollars=3), "finalization_outcome"),
     "refunded with a generation": (_ended(
         finalization_outcome="refunded", finalized_cost_microdollars=0), "finalization_outcome"),
