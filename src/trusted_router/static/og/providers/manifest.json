@@ -1109,10 +1109,10 @@
   },
   "zai": {
     "card_version": 2,
-    "model_count": 13,
+    "model_count": 12,
     "name": "Z.AI",
     "privacy": "Policy documented",
-    "route_count": 24,
+    "route_count": 23,
     "route_mode": "Prepaid + BYOK",
     "slug": "zai"
   },
