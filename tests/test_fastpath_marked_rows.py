@@ -63,9 +63,11 @@ def test_each_column_is_taken_away_alone_too(vectors: Any) -> None:
     """Python takes no such row, so the list of those that it takes does not show
     that they were tried."""
     good = json.loads(vectors._authorization_payload_json(vectors.BASE))
-    tried = {name for name, *_ in vectors._changes(good)}
     filled = {name for name in vectors.COLUMNS if good.get(name) is not None} - {"created_at"}
-    assert len(filled) >= 14 and {f"{name} null, in its column alone" for name in filled} <= tried
+    assert len(filled) >= 14
+    tried = [(payload, columns) for _name, payload, columns in vectors._changes(good)]
+    for name in filled:
+        assert (json_body(good), {**good, name: None}) in tried, name
 
 
 def _admitted() -> list[Any]:

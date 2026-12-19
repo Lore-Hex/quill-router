@@ -391,6 +391,17 @@ def batches_on_both_sides_of_midnight_are_two_rows(table: Table) -> None:
         ("daily", TODAY): 1_200, ("daily", TOMORROW): 3, ("monthly", TODAY.replace(day=1)): 1_203}
 
 
+def a_check_of_a_window_that_is_no_clocks_ends_too(table: Table) -> None:
+    """A counter's start is followed however far ahead it is, and forty days after
+    this one there is no time."""
+    end = dt.datetime(9999, 12, 1, tzinfo=dt.UTC)
+    table.batch(windows={("daily", TODAY): 1, ("monthly", end): 1})
+    claim = table.claimed()
+    assert set(table.queue.finish(claim, _all(claim))) == {"finished"} and len(claim.rows) == 3
+    row = table.row("monthly", end)
+    assert row is not None and row["due_at"] is None
+
+
 def two_that_look_at_once_do_not_both_claim(table: Table) -> None:
     table.batch(windows={("daily", TODAY): 7})
     won: list[Claim] = []
@@ -445,6 +456,6 @@ CASES = (
     the_half_of_a_check_that_was_made_is_not_put_off_with_the_other, a_check_answers_for_no_settle_after_its_claim,
     a_batch_before_the_claim_is_checked_with_it, a_batch_during_a_check_is_checked_after_it,
     a_batch_at_no_cost_asks_for_no_refill, what_a_claim_did_not_come_to_is_first_in_line,
-    batches_on_both_sides_of_midnight_are_two_rows, two_that_look_at_once_do_not_both_claim,
+    batches_on_both_sides_of_midnight_are_two_rows, a_check_of_a_window_that_is_no_clocks_ends_too, two_that_look_at_once_do_not_both_claim,
     a_stalled_claim_ends_nothing_that_was_asked_for_since,
 )

@@ -101,12 +101,13 @@ DDL = ('CREATE TABLE tr_entities (kind STRING(64) NOT NULL, id STRING(512) NOT N
  'NULL, due_at TIMESTAMP, pending_since TIMESTAMP, claim_id STRING(32), claimed_until '
  'TIMESTAMP, refill_generation INT64, model STRING(200), provider STRING(100), called_at '
  'TIMESTAMP, total INT64, alerted BOOL NOT NULL DEFAULT (FALSE), expires_at TIMESTAMP AS ( '
- "IF(key_hash = '' OR due_at IS NOT NULL, NULL, TIMESTAMP_ADD(window_start, INTERVAL 40 DAY)) "
- ") STORED, due_shard INT64 NOT NULL AS ( MOD(MOD(FARM_FINGERPRINT(CONCAT(workspace_id, '#', "
- 'key_hash)), 16) + 16, 16) ) STORED, CONSTRAINT tr_settle_followup_kind CHECK ((key_hash = '
- "'') = (spend_window = '') AND spend_window IN ('', 'daily', 'weekly', 'monthly') AND "
- "(key_hash = '') = (total IS NULL)), ) PRIMARY KEY (workspace_id, key_hash, spend_window, "
- 'window_start), ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 0 DAY))',
+ "IF(key_hash = '' OR due_at IS NOT NULL OR window_start >= TIMESTAMP '9999-01-01 "
+ "00:00:00+00', NULL, TIMESTAMP_ADD(window_start, INTERVAL 40 DAY)) ) STORED, due_shard INT64 "
+ "NOT NULL AS ( MOD(MOD(FARM_FINGERPRINT(CONCAT(workspace_id, '#', key_hash)), 16) + 16, 16) ) "
+ "STORED, CONSTRAINT tr_settle_followup_kind CHECK ((key_hash = '') = (spend_window = '') AND "
+ "spend_window IN ('', 'daily', 'weekly', 'monthly') AND (key_hash = '') = (total IS NULL)), ) "
+ 'PRIMARY KEY (workspace_id, key_hash, spend_window, window_start), ROW DELETION POLICY '
+ '(OLDER_THAN(expires_at, INTERVAL 0 DAY))',
  'CREATE TABLE tr_fastpath_workspace ( workspace_id STRING(64) NOT NULL, enabled BOOL NOT '
  'NULL, changed_at TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp=true), ) PRIMARY KEY '
  '(workspace_id)',

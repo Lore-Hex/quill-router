@@ -1160,7 +1160,9 @@ def test_production_config_requires_ses_delivery_credentials() -> None:
     *((name, None) for name in (
         "stripe_secret_key", "aws_access_key_id", "aws_secret_access_key", "ses_from_email", "ses_alert_from_email",
         "ses_alert_configuration_set")),
-    ("stripe_secret_key", " "), ("ses_alert_from_email", " "), ("ses_alert_configuration_set", " "),
+    *((name, " ") for name in (
+        "stripe_secret_key", "aws_access_key_id", "aws_secret_access_key", "ses_alert_from_email",
+        "ses_alert_configuration_set")),
     ("storage_backend", "memory"), ("storage_backend", "postgres"),
 ])
 def test_a_deployed_process_that_takes_settle_followups_can_read_charge_and_mail(setting: str, value: str | None) -> None:

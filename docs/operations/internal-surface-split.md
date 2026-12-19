@@ -251,9 +251,12 @@ alerts is raised once an hour over all processes:
   worker's claim holds it. Every process that should
   run the drain has stopped or cannot keep up; refills, budget emails and
   milestones of marked settles wait meanwhile, and none is lost.
-- `settle-followups/held`: a check has been put off for half an hour. It is tried
-  again every five minutes until it is made, and the alert comes again every
-  hour. The reason says what failed: for a refill, read the workspace's refill
+- `settle-followups/held`: a row has had a check to make for half an hour, and one
+  was put off again. Its check is made again after five minutes, or after one where
+  the workspace's account was being changed, or at once where a settle has asked
+  for another, until it is made, and the alert comes again every hour. The reason
+  says what failed this time, which can be another thing than at first, or the
+  other of a workspace's two checks: for a refill, read the workspace's refill
   status, as for `auto-refill-outbox/held`; `milestone` is a write of the
   workspace's milestones; with a window it is an email that was not sent, and
   `EmailAddressRejected` one that SES could not read an address of, the

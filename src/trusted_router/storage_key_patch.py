@@ -152,11 +152,6 @@ def _apply(key: ApiKey, patch: dict[str, Any]) -> None:
         key.budget_alert_only = bool(patch["budget_alert_only"])
     if "budget_alerted" in patch:
         key.budget_alerted = dict(patch["budget_alerted"] or {})
-    for window, start in (patch.get("budget_alerted_at_least") or {}).items():
-        # Each window's marker on to this start, and never back to an older one:
-        # the settle path would tell again of the window that is open. Both are
-        # UTC midnights in one form.
-        key.budget_alerted = {**key.budget_alerted, window: max(start, key.budget_alerted.get(window, ""))}
     if "tags" in patch:
         key.tags = dict(patch["tags"] or {})
     if "scopes" in patch:

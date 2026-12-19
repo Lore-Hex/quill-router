@@ -7,10 +7,11 @@ authorized requests can settle normally after new shards are added.
 
 from __future__ import annotations
 
+import datetime as dt
 from dataclasses import dataclass, field
 from typing import Any
 
-from trusted_router.spend_windows import CLOCKS_APART, utcnow, window_floors
+from trusted_router.spend_windows import utcnow, window_floors
 from trusted_router.storage_gcp_codec import json_body
 from trusted_router.storage_gcp_counters import (
     KEY_LIMIT_TABLE,
@@ -49,6 +50,10 @@ _KEY_RESHARD_COLUMNS = (
     "source_updated_at",
     "updated_at",
 )
+
+# How far ahead of this process's clock that of one that books usage can be
+# (clocksApart in fastpath/internal/store/keyusage.go).
+_CLOCKS_APART = dt.timedelta(minutes=1)
 
 
 @dataclass
@@ -289,11 +294,16 @@ def reshard_key_usage(
             if open_typed != 0 or reserved != 0:
                 return None
 
-        # A start further ahead than clocks are apart is no clock's: the other rows
-        # would follow it, and lose the usage of the window that is now.
-        ahead = utcnow() + CLOCKS_APART
-        if any(row[start] is not None and row[start] >= ahead for row in rows for start in (10, 12, 14)):
-            refused = "a usage window of the key starts in the future; mend its row first"
+        # Each row follows the latest start below. One that no clock wrote, further
+        # ahead than clocks are apart or not where a window begins, would cost the
+        # others the usage of the window that is now.
+        if any(
+            start is not None
+            and (start >= utcnow() + _CLOCKS_APART or window_floors(start)[window] != start)
+            for row in rows
+            for window, start in (("daily", row[10]), ("weekly", row[12]), ("monthly", row[14]))
+        ):
+            refused = "a usage window of the key starts where none does; mend its row first"
             return None
 
         # A settle that this waited for, or whose clock is ahead, can have turned
