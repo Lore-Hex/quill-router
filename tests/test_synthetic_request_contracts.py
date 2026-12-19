@@ -17,7 +17,7 @@ from trusted_router.synthetic.probes import (
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model", [
     "meta/muse-spark-1.1", "meta/muse-spark-1.2", "meta/muse-spark-1.3",
-    "mistralai/mistral-large-4",
+    "mistralai/mistral-large-4", "mistralai/mistral-5-flash", "mistralai/mistral-5-nano",
 ])
 @pytest.mark.parametrize("provider", ["meta", "other-host"])
 async def test_reasoning_budget_follows_model_not_host(model: str, provider: str) -> None:
