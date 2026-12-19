@@ -3028,6 +3028,7 @@ def _rotation_max_tokens(provider: str, model: str) -> int:
             "muse-wonder",
             "muse-ember",
             "mistral-large-4",
+            "mistral-5",
         )
     ):
         return 512
