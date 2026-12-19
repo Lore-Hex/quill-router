@@ -1468,7 +1468,7 @@ difference:
   whose record was too large, which the service that sent it names (`fastpath
   full record too large, sent short`), and begins only once every revision that
   serves has the setting on (`docs/runbooks/fastpath-deploy.md`, "Turning the
-  full record on"). A window past the
+  full record on", whose last gate is two such windows in a row). A window past the
   day's end holds the next day's settles among this day's, and no line tells the
   two apart. So what there is of a thing, the settles compared and those timed, is
   counted in the windows of the twenty-four hours alone, and what is wrong, a

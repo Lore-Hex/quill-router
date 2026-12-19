@@ -214,7 +214,9 @@ type compareFixture struct {
 	mu      sync.Mutex
 	alerts  []compareAlert
 	lines   []string
-	sleeps  []time.Duration
+	// shorts are the lines that name a short record of Python's.
+	shorts []string
+	sleeps []time.Duration
 }
 
 func newCompareFixture(now time.Time) *compareFixture {
@@ -286,7 +288,11 @@ func (f *compareFixture) comparer(t *testing.T, self string, changes ...func(*Co
 		logf: func(format string, args ...any) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
-			f.lines = append(f.lines, fmt.Sprintf(format, args...))
+			if line := fmt.Sprintf(format, args...); format == CompareShortLine {
+				f.shorts = append(f.shorts, line)
+			} else {
+				f.lines = append(f.lines, line)
+			}
 		},
 	}
 	for _, change := range changes {
@@ -316,8 +322,8 @@ func loadFullRecordVectors(t *testing.T) []vectorCase {
 	if err := json.Unmarshal(b, &out); err != nil {
 		t.Fatal(err)
 	}
-	if len(out) != 14 {
-		t.Fatalf("loaded %d full record vectors, want 14", len(out))
+	if len(out) != 19 {
+		t.Fatalf("loaded %d full record vectors, want 19", len(out))
 	}
 	return out
 }
@@ -715,7 +721,8 @@ func TestCompareJSONValues(t *testing.T) {
 // Each of Python's columns and payload members, changed by itself, is the one
 // field reported, and no value is.
 func TestCompareReportsEachFieldOfARow(t *testing.T) {
-	older := loadFullRecordVectors(t)[0].Record
+	vectors := loadFullRecordVectors(t)
+	older := vectors[0].Record
 	const subject = "gwa-vec-older lease_auth=lease-1"
 	auth := func(change func(*store.CompareAuthRow)) func(*compareFixture, vectorRecord) {
 		return func(f *compareFixture, rec vectorRecord) {
@@ -901,24 +908,15 @@ func TestCompareReportsEachFieldOfARow(t *testing.T) {
 		return map[string]*spanner.NullString{"stage_d_boot_kid": &r.StageDBootKid, "invocation_nonce": &r.InvocationNonce,
 			"idempotency_fingerprint": &r.IdempotencyFingerprint, "pricing_snapshot": &r.PricingSnapshot}
 	}
-	print1 := strings.Repeat("1", 64)
-	admit := func(p map[string]any) {
-		p["idempotency_fingerprint"], p["stage_d_reason"], p["pricing_snapshot"] = print1, "fetch_request_fee", `{"v":1}`
-	}
+	priced := vectors[slices.IndexFunc(vectors, func(v vectorCase) bool { return v.Name == "estimated_usage" })].Record
 	for column := range columns(&store.CompareAuthRow{}) {
 		t.Run("auth_column_null/"+column, func(t *testing.T) {
-			onlySettle(t, older, func(f *compareFixture, rec vectorRecord) {
-				inBoth("authorization", admit)(f, rec)
-				res(func(r *store.CompareReservationRow) { r.IdempotencyFingerprint = text(print1) })(f, rec)
-				auth(func(r *store.CompareAuthRow) {
-					p, _ := decodePayload(r.Payload.StringVal)
-					for name, col := range columns(r) {
-						if *col = null; name != column {
-							*col = text(p[name].(string))
-						}
-					}
-				})(f, rec)
-			}).wantDiffs(t, subject, "authorization."+column)
+			onlySettle(t, priced, auth(func(r *store.CompareAuthRow) {
+				if !columns(r)[column].Valid {
+					t.Fatal("the request has none")
+				}
+				*columns(r)[column] = null
+			})).wantDiffs(t, "gwa-vec-estimated-usage lease_auth=lease-1", "authorization."+column)
 		})
 	}
 	// Nothing settles with the generation's id in its column before step 8.
@@ -931,7 +929,7 @@ func TestCompareReportsEachFieldOfARow(t *testing.T) {
 	// A settle that left them out of its record and of Python's payload.
 	t.Run("auth_columns_the_payloads_lost", func(t *testing.T) {
 		onlySettle(t, older, auth(func(r *store.CompareAuthRow) {
-			r.IdempotencyFingerprint, r.PricingSnapshot = text(print1), text(`{"v":1}`)
+			r.IdempotencyFingerprint, r.PricingSnapshot = text(strings.Repeat("1", 64)), text(`{"v":1}`)
 		})).wantDiffs(t, subject, "authorization.idempotency_fingerprint", "authorization.pricing_snapshot")
 	})
 
@@ -996,12 +994,13 @@ func TestCompareReportsEachFieldOfARow(t *testing.T) {
 	t.Run("what_no_lease_admits", func(t *testing.T) {
 		for which, members := range map[string]map[string][]any{
 			"authorization": {
-				"key_reserved_microdollars": {1, -1, "", "0", false}, "app_markup_basis_points": {1, "0"},
-				"custom_model_markup_basis_points": {1, "0"}, "rampart_fee_basis_points": {1, json.Number("0.0")},
-				"additional_cost_reservation_microdollars": {1, []any{}}, "native_batch_eligible": {true, 0, ""},
-				"settlement": {"home", 0}, "custom_model_id": {secret, 0}, "user_provided_model_id": {secret, false},
+				"key_reserved_microdollars": {1, -1, "", "0", false, nil}, "app_markup_basis_points": {1, "0", nil},
+				"custom_model_markup_basis_points": {1, "0", nil}, "rampart_fee_basis_points": {1, json.Number("0.0"), nil},
+				"additional_cost_reservation_microdollars": {1, []any{}, nil}, "native_batch_eligible": {true, 0, ""},
+				"settlement": {"home", 0}, "custom_model_id": {secret, 0, ""}, "user_provided_model_id": {secret, false, ""},
+				"video_pricing_snapshot": {secret, "", "{}", false},
 			},
-			"generation": {"app_markup_microdollars": {1, -1, "0"}, "custom_model_markup_microdollars": {1, "0"},
+			"generation": {"app_markup_microdollars": {1, -1, "0", nil}, "custom_model_markup_microdollars": {1, "0", nil},
 				"custom_model_id": {secret, 0}},
 		} {
 			for member, wrong := range members {
@@ -1009,16 +1008,20 @@ func TestCompareReportsEachFieldOfARow(t *testing.T) {
 					onlySettle(t, older, inBoth(which, func(p map[string]any) { p[member] = v })).
 						wantDiffs(t, subject, "record."+which+".payload."+member)
 				}
-				right := []any{nil}
+				var right []any
 				switch member {
 				case "native_batch_eligible":
-					right = append(right, false)
+					right = []any{nil, false}
 				case "settlement":
-					right = append(right, "", "local")
-				case "custom_model_id", "user_provided_model_id":
-					right = append(right, "")
+					right = []any{nil, "", "local"}
+				case "custom_model_id", "user_provided_model_id", "video_pricing_snapshot":
+					// Python asks of the admission's whether they are there, and an
+					// empty one is: it bills by no price frozen with it.
+					if right = []any{nil}; which == "generation" {
+						right = append(right, "")
+					}
 				default:
-					right = append(right, 0)
+					right = []any{0}
 				}
 				for _, v := range right {
 					onlySettle(t, older, inBoth(which, func(p map[string]any) { p[member] = v })).
@@ -2214,7 +2217,7 @@ func TestCompareHoldsAnAdmissionToWhatALeaseAdmits(t *testing.T) {
 		})
 	}
 	// A signed receipt is the one fee there is.
-	for fee, fields := range map[any][]string{nil: nil, 0: nil, 1200: nil, 650: {"receipt_fee_basis_points"}, 1201: {"receipt_fee_basis_points"},
+	for fee, fields := range map[any][]string{nil: {"receipt_fee_basis_points"}, 0: nil, 1200: nil, 650: {"receipt_fee_basis_points"}, 1201: {"receipt_fee_basis_points"},
 		-1: {"receipt_fee_basis_points"}, "1200": {"receipt_fee_basis_points"}} {
 		t.Run(fmt.Sprintf("a_receipt_fee_of_%v", fee), func(t *testing.T) {
 			f := onlySettle(t, older, everywhere(func(map[string]any) {}, func(p map[string]any) { p["receipt_fee_basis_points"] = fee },
@@ -2285,14 +2288,8 @@ func TestCompareHoldsAStreamToStageD(t *testing.T) {
 		{"a_stream_with_text_for_tokens", true, with(ok(prices), "stage_d_prompt_tokens", "30"), []string{"stage_d_prompt_tokens"}},
 		{"no_stream", false, members{"stage_d_reason": "not_streaming"}, nil},
 		{"no_stream_with_prices", false, members{"stage_d_reason": "not_streaming", "pricing_snapshot": prices}, []string{"pricing_snapshot"}},
-		{"no_stream_with_its_prices_frozen", false, members{"stage_d_reason": "abliterate_estimated_usage", "pricing_snapshot": prices}, nil},
-		{"speech_with_its_prices_frozen", false, members{"stage_d_reason": "speech_token_usage", "pricing_snapshot": prices}, nil},
-		{"a_transcription_with_its_prices_frozen", false, members{"stage_d_reason": "transcription_token_usage", "pricing_snapshot": prices}, nil},
-		{"no_stream_without_the_prices_of_its_reason", false, members{"stage_d_reason": "speech_token_usage"}, []string{"pricing_snapshot"}},
-		{"no_stream_with_prices_of_none", false, members{"stage_d_reason": "transcription_token_usage", "pricing_snapshot": `{"v":1}`}, []string{"pricing_snapshot"}},
-		{"a_fetch", false, members{"stage_d_reason": "fetch_request_fee", "pricing_snapshot": `{"fetch":1}`}, nil},
-		{"a_fetch_without_prices", false, members{"stage_d_reason": "fetch_request_fee"}, []string{"pricing_snapshot"}},
-		{"a_quote", false, members{"stage_d_reason": "featherless_quote", "pricing_snapshot": `{"featherless":1}`}, nil},
+		{"no_stream_without_the_prices_of_its_reason", false, members{"stage_d_reason": "abliterate_estimated_usage"}, []string{"pricing_snapshot"}},
+		{"no_stream_with_prices_of_none", false, members{"stage_d_reason": "abliterate_estimated_usage", "pricing_snapshot": `{"v":1}`}, []string{"pricing_snapshot"}},
 		{"no_stream_let_in_as_one", false, ok(prices), []string{"stage_d_reason"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2323,6 +2320,219 @@ func TestCompareHoldsAStreamToStageD(t *testing.T) {
 			f.wantDiffs(t, "gwa-vec-older lease_auth=lease-1", named...)
 		})
 	}
+}
+
+// A request that is no stream and has its prices frozen is billed by them only as
+// its reason says: at the endpoints, and with the document, that Python takes. By
+// any other, Python bills it at the catalog's price of the day, and every copy of
+// what it froze still agrees.
+func TestCompareHoldsFrozenPricesToWhatPythonBillsBy(t *testing.T) {
+	vectors := map[string]string{}
+	for _, v := range loadFullRecordVectors(t) {
+		vectors[v.Name] = v.Record
+	}
+	const admitted, made = "record.authorization.payload.", "record.generation.payload."
+	const prices, reason = admitted + "pricing_snapshot", admitted + "stage_d_reason"
+	// A text in the payloads, and one in the prices that an authorization has.
+	in := func(s string) string { return strings.ReplaceAll(s, `"`, `\"`) }
+	frozen := func(s string) string { return strings.ReplaceAll(s, `"`, `\\\"`) }
+	for _, tc := range []struct {
+		vector, name string
+		// change is what is replaced with what, throughout the record.
+		change []string
+		fields []string
+	}{
+		{"estimated_usage", "at_another_of_its_models", []string{"abliterate-0.3-fast", "abliterate-0.3-clever"}, nil},
+		{"estimated_usage", "at_another_model", []string{"abliterate-0.3-fast", "abliterate-9"}, []string{prices}},
+		{"estimated_usage", "for_another_reason", []string{"abliterate_estimated_usage", "speech_token_usage"}, []string{reason, prices}},
+		{"estimated_usage", "for_no_reason", []string{in(`"abliterate_estimated_usage"`), "null"}, []string{prices}},
+		{"speech", "for_no_reason", []string{in(`"speech_token_usage"`), "null"}, []string{reason, prices}},
+		{"speech", "at_another_model", []string{"gemini-3.8-flash-tts", "gemini-9"}, []string{reason, prices}},
+		{"speech", "at_another_provider", []string{"google-ai-studio", "vertex"}, []string{reason, prices}},
+		{"a_transcription", "at_its_other_provider",
+			[]string{"google/gemini-3.5-transcribe", "mistralai/voxtral-small-24b", "google-ai-studio", "tinfoil"}, nil},
+		{"a_transcription", "at_anothers_provider", []string{"google-ai-studio", "tinfoil"}, []string{reason, prices}},
+		{"a_transcription", "for_no_reason", []string{in(`"transcription_token_usage"`), "null"}, []string{reason, prices}},
+		{"a_quote", "of_another_of_its_models", []string{"fixture-lab/model-v1", "lab/other"}, nil},
+		{"a_quote", "at_another_provider", []string{"@featherless/", "@other/", in(`"provider":"featherless"`), in(`"provider":"other"`),
+			in(`"finalized_provider":"featherless"`), in(`"finalized_provider":"other"`)}, []string{prices}},
+		{"a_quote", "for_no_reason", []string{in(`"featherless_quote"`), "null"}, []string{reason, prices}},
+		{"a_quote", "with_no_terms", []string{frozen(`"featherless":{"context":128000,"limit":null,"tools":false},`), ""}, []string{prices}},
+		{"a_quote", "with_one_term_less", []string{frozen(`"limit":null,`), ""}, []string{prices}},
+		{"a_quote", "with_terms_of_none", []string{frozen(`{"context":128000,"limit":null,"tools":false}`), "null"}, []string{prices}},
+		{"a_quote", "out_of_order", []string{frozen(`"kind":"endpoint","v":1`), frozen(`"v":1,"kind":"endpoint"`)}, []string{prices}},
+		{"a_fetch", "of_another_fee", []string{frozen(`"request_fee_micro":792`), frozen(`"request_fee_micro":793`)}, nil},
+		{"a_fetch", "for_no_reason", []string{in(`"fetch_request_fee"`), "null"}, []string{reason, prices}},
+		{"a_fetch", "for_another_reason", []string{"fetch_request_fee", "speech_token_usage"}, []string{reason, prices}},
+		{"a_fetch", "at_another_provider", []string{"@deepseek/", "@other/", in(`"provider":"deepseek"`), in(`"provider":"other"`),
+			in(`"finalized_provider":"deepseek"`), in(`"finalized_provider":"other"`)}, []string{reason}},
+		{"a_fetch", "with_no_cost_frozen", []string{frozen(`"fetch_upstream_cost_microdollars":750,`), ""},
+			[]string{made + "operator_cost_microdollars", prices}},
+		{"a_fetch", "with_another_cost_frozen", []string{frozen(`"fetch_upstream_cost_microdollars":750,`),
+			frozen(`"fetch_upstream_cost_microdollars":751,`)}, []string{made + "operator_cost_microdollars"}},
+		{"a_fetch", "that_cost_nothing", []string{"microdollars" + frozen(`":750,`), "microdollars" + frozen(`":0,`),
+			in(`"operator_cost_microdollars":750`), in(`"operator_cost_microdollars":0`)}, []string{prices}},
+		{"a_fetch", "with_a_cost_in_text", []string{"microdollars" + frozen(`":750,`), "microdollars" + frozen(`":"750",`)},
+			[]string{made + "operator_cost_microdollars", prices}},
+		{"a_fetch", "that_leaves_its_cost_out", []string{in(`"operator_cost_microdollars":750`), in(`"operator_cost_microdollars":null`)},
+			[]string{made + "operator_cost_microdollars"}},
+		{"a_fetch", "with_tokens", []string{in(`"tokens_prompt":0`), in(`"tokens_prompt":1`), in(`"finalized_input_tokens":0`),
+			in(`"finalized_input_tokens":1`), in(`"tokens_completion":0`), in(`"tokens_completion":2`),
+			in(`"finalized_output_tokens":0`), in(`"finalized_output_tokens":2`)}, []string{made + "tokens_prompt", made + "tokens_completion"}},
+	} {
+		t.Run(tc.vector+"/"+tc.name, func(t *testing.T) {
+			raw := strings.NewReplacer(tc.change...).Replace(vectors[tc.vector])
+			for i := 0; i < len(tc.change); i += 2 {
+				if !strings.Contains(vectors[tc.vector], tc.change[i]) {
+					t.Fatalf("the record does not say %s", tc.change[i])
+				}
+			}
+			f := onlySettle(t, raw, nil)
+			if tc.fields == nil {
+				f.want(t, one(counted{compared: 1, equal: 1}))
+				return
+			}
+			f.wantDiffs(t, parseVector(t, raw).AuthorizationID+" lease_auth=lease-1", tc.fields...)
+		})
+	}
+	t.Run("a_fetch/settled_for_less", func(t *testing.T) {
+		raw := strings.ReplaceAll(vectors["a_fetch"], ":792", ":791") // Not in an id.
+		for _, admitted := range []string{`"estimate":791`, in(`"estimated_microdollars":791`), frozen(`"request_fee_micro":791`)} {
+			if !strings.Contains(raw, admitted) {
+				t.Fatalf("the record does not say %s", admitted)
+			}
+			raw = strings.ReplaceAll(raw, admitted, strings.Replace(admitted, "791", "792", 1))
+		}
+		onlySettle(t, raw, nil).wantDiffs(t, "gwa-vec-a-fetch lease_auth=lease-1", made+"total_cost_microdollars")
+	})
+	// Two that can each be billed so, but not together.
+	t.Run("a_transcription/of_two", func(t *testing.T) {
+		const first, second = "google/gemini-3.5-transcribe", "mistralai/voxtral-small-24b"
+		f := onlySettle(t, vectors["a_transcription"], func(f *compareFixture, rec vectorRecord) {
+			row := f.store.auths[rec.AuthorizationID]
+			put := func(p map[string]any) {
+				p["candidate_model_ids"] = []any{first, second}
+				p["candidate_endpoint_ids"] = []any{first + "@google-ai-studio/prepaid", second + "@tinfoil/prepaid"}
+				snapshot := p["pricing_snapshot"].(string)
+				one := strings.TrimSuffix(strings.TrimPrefix(snapshot, `{"candidates":[`), `],"kind":"endpoint","v":1}`)
+				snapshot = `{"candidates":[` + one + "," + strings.NewReplacer(first, second, "google-ai-studio", "tinfoil").Replace(one) +
+					`],"kind":"endpoint","v":1}`
+				p["pricing_snapshot"], row.PricingSnapshot = snapshot, text(snapshot)
+			}
+			f.store.write("lease-1", edited(t, f.store.body("lease-1"), func(r map[string]any) { inPayload(t, r, "authorization", put) }))
+			row.Payload.StringVal = edited(t, row.Payload.StringVal, put)
+			f.store.auths[rec.AuthorizationID] = row
+		})
+		f.wantDiffs(t, "gwa-vec-a-transcription lease_auth=lease-1", prices)
+	})
+}
+
+// An endpoint names its provider, whatever else says that there is none.
+func TestCompareHoldsAnEndpointToItsForm(t *testing.T) {
+	older := loadFullRecordVectors(t)[0].Record
+	const first, second = "fixture-lab/model-v1@fixture-provider/prepaid", "fixture-lab/model-v1"
+	for _, endpoint := range []string{second + "@/prepaid", second + "@a/b/prepaid", second + "@other/byok", second + "@other/prepaid/x"} {
+		t.Run(endpoint, func(t *testing.T) {
+			onlySettle(t, older, func(f *compareFixture, rec vectorRecord) {
+				put := func(p map[string]any) {
+					p["candidate_endpoint_ids"], p["candidate_model_ids"] = []any{first, endpoint}, []any{second, second}
+				}
+				f.store.write("lease-1", edited(t, f.store.body("lease-1"), func(r map[string]any) { inPayload(t, r, "authorization", put) }))
+				row := f.store.auths[rec.AuthorizationID]
+				row.Payload.StringVal = edited(t, row.Payload.StringVal, put)
+				f.store.auths[rec.AuthorizationID] = row
+			}).wantDiffs(t, "gwa-vec-older lease_auth=lease-1", "record.authorization.payload.candidate_endpoint_ids")
+		})
+	}
+}
+
+// A member can be of any kind, the same in each copy of it: what it is compared
+// with, it may not be comparable with.
+func TestCompareGetsThroughAMemberOfAnyKind(t *testing.T) {
+	for _, vc := range loadFullRecordVectors(t) {
+		if vc.Name != "older_wire_basic" && vc.Name != "stream_with_heartbeats" && vc.Name != "a_fetch" {
+			continue
+		}
+		for _, of := range []string{"authorization", "generation"} {
+			var payload map[string]any
+			edited(t, vc.Record, func(r map[string]any) { inPayload(t, r, of, func(p map[string]any) { payload = maps.Clone(p) }) })
+			members := [][]string{{"model_id", "candidate_model_ids"}, {"endpoint_id", "candidate_endpoint_ids"},
+				slices.Collect(maps.Keys(payload))}
+			for member := range payload {
+				members = append(members, []string{member})
+			}
+			for _, named := range members {
+				for _, kind := range []any{map[string]any{"id": "x"}, []any{"x"}, true, 1.5, "x", nil} {
+					put := func(p map[string]any) {
+						for _, member := range named {
+							if p[member] = kind; len(named) == 2 && strings.HasPrefix(member, "candidate_") {
+								p[member] = []any{kind}
+							}
+						}
+					}
+					f := onlySettle(t, vc.Record, func(f *compareFixture, rec vectorRecord) {
+						f.store.write("lease-1", edited(t, f.store.body("lease-1"), func(r map[string]any) { inPayload(t, r, of, put) }))
+						if row := f.store.auths[rec.AuthorizationID]; of == "authorization" {
+							row.Payload.StringVal = edited(t, row.Payload.StringVal, put)
+							f.store.auths[rec.AuthorizationID] = row
+						} else {
+							gen := f.store.gens[rec.Generation.GenerationID]
+							gen.Payload = edited(t, gen.Payload, put)
+							f.store.gens[rec.Generation.GenerationID] = gen
+						}
+					})
+					if len(f.lines) != 1 || !strings.HasSuffix(f.lines[0], "complete=true") || strings.Contains(fmt.Sprint(f.alerts), "comparison") {
+						t.Errorf("%s: %s's %q as %v: %q, told %+v", vc.Name, of, named, kind, f.lines, f.alerts)
+					}
+				}
+			}
+		}
+	}
+}
+
+// What no comparison gets through is a difference, and the rest of the window is
+// compared: this is in the process that has the leases.
+func TestCompareOutlivesAComparison(t *testing.T) {
+	f := newCompareFixture(compareNow)
+	seedSettle(t, f.store, "a-1", settleRecord("a-1"), 1, compareDone, compareBegan)
+	seedSettle(t, f.store, "a-2", settleRecord("a-2"), 2, compareDone, compareBegan)
+	opened := 0
+	f.comparer(t, "node-a", func(cfg *CompareConfig) {
+		open := cfg.Open
+		cfg.Open = func(sealed string) (SealedHold, bool) {
+			if opened++; opened == 1 {
+				panic(secret)
+			}
+			return open(sealed)
+		}
+	}).round(context.Background())
+	if len(f.lines) != 1 || !strings.Contains(f.lines[0], " compared=2 equal=1 differing=1 diff_fields=comparison=1 ") ||
+		!strings.HasSuffix(f.lines[0], "complete=true") || strings.Contains(fmt.Sprint(f.lines, f.alerts), secret) ||
+		!slices.Equal(f.alerts, []compareAlert{{"a-1 diff=comparison", AlertRecordCompareDiff}}) {
+		t.Errorf("%q, told %+v", f.lines, f.alerts)
+	}
+}
+
+// A short record of Python's is named, with the id that its sender's log has,
+// and no more than some of a window's.
+func TestCompareNamesPythonsShortRecords(t *testing.T) {
+	f := newCompareFixture(compareNow)
+	for i := range maxShorts + 2 {
+		id := fmt.Sprintf("a-%02d", i)
+		seedSettle(t, f.store, id, settleRecord(id), int64(i), compareDone, compareBegan)
+		if i == 0 {
+			f.store.write(id, `{"boot":"AAAA","charge":10,"request":"r-1"}`)
+			continue
+		}
+		f.store.write(id, shortRecord("gwa-row-"+id, "ws-1", 10))
+	}
+	f.comparer(t, "node-a").round(context.Background())
+	if len(f.shorts) != maxShorts || f.shorts[0] !=
+		"fastpath record compare short: window_start=2026-10-14T12:00:00Z lease_auth=a-01 authorization_id=gwa-row-a-01" {
+		t.Errorf("%d lines, the first %q", len(f.shorts), f.shorts[0])
+	}
+	f.want(t, counted{settles: maxShorts + 2, short: maxShorts + 2, timed: maxShorts + 2, p99: 5000, maxLag: 5000,
+		shortTimed: maxShorts + 2, shortLoad: 1}.line())
 }
 
 // What the winner says the lease held is what its envelope was sealed for, and
@@ -2896,14 +3106,19 @@ func TestCompareBoundsItsAlerts(t *testing.T) {
 		compareAlert{"a-next record_missing", AlertRecordCompareDiff})
 
 	// A span is from its first alert, to the moment.
+	// And the first of a thing is told, however many there were of another: the
+	// one settle that was late is not lost among those that differ.
 	w := compareWindow{c: c}
-	c.told, c.spanStart = maxAlerts, f.clock.now()
+	c.told, c.toldOf, c.spanStart = maxAlerts, map[string]bool{AlertRecordCompareDiff: true}, f.clock.now()
 	f.alerts = nil
 	f.clock.advance(alertSpan - 1)
 	w.alert("held", AlertRecordCompareDiff)
+	w.alert("late", AlertRecordCompareLate)
+	w.alert("held too", AlertRecordCompareLate)
 	f.clock.advance(1)
 	w.alert("told", AlertRecordCompareDiff)
-	if want := []compareAlert{{"told", AlertRecordCompareDiff}}; !slices.Equal(f.alerts, want) || w.untold != 1 || c.told != 1 {
+	want := []compareAlert{{"late", AlertRecordCompareLate}, {"told", AlertRecordCompareDiff}}
+	if !slices.Equal(f.alerts, want) || w.untold != 2 || c.told != 1 {
 		t.Fatalf("alerts = %+v, untold %d, told %d", f.alerts, w.untold, c.told)
 	}
 }
@@ -3338,6 +3553,25 @@ func TestCompareStopsAtTheReadThatLosesTheKey(t *testing.T) {
 	}
 }
 
+// A read that fails as the key moves leaves nothing of the window: the key can be
+// back by the next round, which begins again as one that takes it does.
+func TestCompareForgetsAWindowThatFailsAsTheKeyMoves(t *testing.T) {
+	f := newCompareFixture(compareNow)
+	seedSettle(t, f.store, "a-1", settleRecord("a-1"), 1, compareDone, compareBegan)
+	f.store.genErr = errors.New("the read fails")
+	f.store.onRead = func(read string) {
+		if read == "gens" {
+			f.members.serving([]string{"node-b"})
+		}
+	}
+	c := f.comparer(t, "node-a")
+	c.round(context.Background())
+	f.want(t, one(counted{incomplete: true}))
+	if c.tries != 0 || !c.nextStart.IsZero() {
+		t.Errorf("%d tries, next %v", c.tries, c.nextStart)
+	}
+}
+
 // A window whose read fails is read again at the next check, three times in
 // all, and then passed; one line says so each time. Nothing is compared, so
 // nothing is told of a difference, in a batch that was not read whole. How long
@@ -3570,8 +3804,8 @@ func loadPythonRows(t *testing.T) map[string]pythonRows {
 	for _, rows := range all {
 		out[rows.Name] = rows
 	}
-	if len(out) != 14 {
-		t.Fatalf("loaded the rows of %d cases, want 14", len(out))
+	if len(out) != 19 {
+		t.Fatalf("loaded the rows of %d cases, want 19", len(out))
 	}
 	return out
 }

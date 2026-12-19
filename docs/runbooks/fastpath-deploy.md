@@ -738,7 +738,10 @@ settles has it on. In order:
 1. Every node and the load generator run a release whose defaults send origins
    (above, what refuses one), and the gate of "Turning the
    record comparer on" has passed.
-2. Roll the routers of every region out with the setting on.
+2. Roll the routers of every region out with the setting on. The change that does
+   puts `TR_FASTPATH_FULL_RECORD` into `scripts/deploy/rollout.sh`, which
+   `test_setting_defaults_false_and_rollout_leaves_it_off` in
+   `tests/test_fastpath_full_record.py` refuses until it is changed with it.
 3. Deploy the settle drain, which copies the setting as it is deployed.
 4. **Gate: every revision that serves has it on.** Each line ends `['true']`:
 
@@ -756,10 +759,27 @@ settles has it on. In order:
    that is refused has traffic on two revisions, and is read again once its
    rollout ends.
 5. **Gate: no short record of Python's.** In the comparer's lines
-   (`fastpath-alerts.md`, "The record comparer"), the first two windows that
-   began after the last revision without the setting stopped serving have
-   `short` the same as `short_load`, and `compared` above 0. A day that counts
-   begins no earlier than the first of them.
+   (`fastpath-alerts.md`, "The record comparer"), two windows, one right after
+   the other, that began after the last revision without the setting stopped
+   serving, each have a line with `complete=true`, `compared` above 0, and no
+   short record of Python's: `short` is the same as `short_load`, or each of the
+   others is one that was too large. Each has a `fastpath record compare short:`
+   line, whose `authorization_id` is then in a service's `fastpath full record
+   too large, sent short` (the same section has both commands). When a window
+   fails, the two are looked for again from the one after it:
+   - `compared=0` is a window without traffic of the fast path's. It shows
+     nothing, and is no fault.
+   - A short record that no service says was too large was sent by a revision
+     that had the setting off. It was sent no later than `terminal_at` of its
+     row in `tr_gateway_authorization`, read by its key, `authorization_id`. If
+     that is before the last such revision stopped, its work was done late, and
+     nothing is to be done but to wait for the next two. If it is after, go back
+     to 4: either one still serves, or the drain settled the row late, and then
+     the next windows have none.
+   - More than 20 of Python's in a window is not all of them named, and is a
+     revision without the setting until shown otherwise.
+
+   A day that counts begins no earlier than the first of the two.
 
 A later deploy of any of these is read again by 4. The setting goes off in the
 order that a rollback has (above).
