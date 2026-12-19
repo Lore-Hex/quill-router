@@ -712,20 +712,18 @@ def test_successful_usage_milestones_are_once_only(
     workspace_id = str(payload["workspace_id"])
     caplog.clear()
     caplog.set_level(logging.INFO, logger="trusted_router.acquisition")
-    record = record_successful_api_call(workspace_id, model="test/model", provider="test-provider")
-    assert record is not None and "first_successful_api_call" in record.milestones
-    assert "retained_api_usage_7d" not in record.milestones
     record = STORE.get_acquisition_attribution(workspace_id)
     assert record is not None
-    record.signup_at = (
-        (dt.datetime.now(dt.UTC) - dt.timedelta(days=8))
-        .replace(microsecond=0)
-        .isoformat()
-        .replace("+00:00", "Z")
-    )
+    record.signup_at = "2026-12-01T00:00:00Z"
 
-    record_successful_api_call(workspace_id, model="test/model", provider="test-provider")
-    record_successful_api_call(workspace_id, model="test/model", provider="test-provider")
+    def calls(at: str) -> AcquisitionAttribution | None:
+        return record_successful_api_call(workspace_id, model="test/model", provider="test-provider", occurred_at=at)
+
+    record = calls("2026-12-01T00:00:01Z")
+    assert record is not None and "first_successful_api_call" in record.milestones
+    assert "retained_api_usage_7d" not in record.milestones
+    for _ in range(2):
+        calls("2026-12-09T00:00:00Z")
 
     record = STORE.get_acquisition_attribution(workspace_id)
     assert record is not None
@@ -737,7 +735,7 @@ def test_successful_usage_milestones_are_once_only(
 
     # Nothing is left to claim, so the store is asked for no transaction.
     monkeypatch.setattr(STORE.target, "claim_acquisition_milestones", MagicMock(side_effect=AssertionError("claimed")))
-    assert record_successful_api_call(workspace_id, model="test/model", provider="test-provider") == record
+    assert calls("2026-12-09T00:00:01Z") == record
 
 
 def test_free_credit_exhaustion_uses_typed_usage_and_is_once_only(

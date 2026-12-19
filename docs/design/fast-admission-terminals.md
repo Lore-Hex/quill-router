@@ -1294,11 +1294,12 @@ follow-ups are per workspace and per key:
   charged, which is never reused. A retry of the check, or a later claim of it
   after a crash, has the same key, and so does a worker that stalled and lost
   the row, so that one check pays once at the most; a later batch's check has
-  another. A failed attempt still waits out today's five minutes. A check that
-  finds an earlier one's payment unanswered sends that one again, under its key,
-  and is then made again itself, whether that one went through or was declined.
-  Today's checks, which took such an answer for their own, do the same from here
-  on.
+  another. Just before the check the worker looks that the row is still its own,
+  so that one which stalled does not pay after another made the check and found
+  nothing to pay. A failed attempt still waits out today's five minutes. A check
+  that finds an earlier one's payment unanswered sends that one again, under its
+  key, and the drain then makes its own check again, whether that one went through
+  or was declined. Today's checks take such an answer for their own, and still do.
 - A process that stops for a day between its claim of a payment and the send,
   and then goes on, could send one whose key Stripe has forgotten, as today's
   checks can. This design leaves it at that.
@@ -1316,14 +1317,18 @@ follow-ups are per workspace and per key:
   that the row is still its own and that nobody was told of it, and once it is
   the row is marked at once, before the rest of the claim is checked. An email
   that the sender refuses is sent again, unless the owner's address is one that
-  no mail can have.
+  no mail can have, or one that we send nothing to since mail to it bounced or was
+  complained of. That ends the check, as it does today, and it stays ended if the
+  address is let in again.
 - A key can have settles of both kinds in one window, and today's path tells of
   it too. The row is where both write that the owner was told: today's path does
   once its email is sent, and only then, as the marker that it writes on the key
   beforehand says that it went to send and not that it did. It names the window
-  that the usage it read was summed for. The drain marks the key as well, so
-  that today's path does not tell again, and does not move that marker back to
-  an older window. A lost email is what this must not have. A second one is
+  that the usage it read was summed for, which is one day's and never two: when a
+  process with a clock a moment ahead has turned a shard to the next day, the
+  total is that day's. The drain marks the key as well, so that today's path does
+  not tell again, and the write itself never moves that marker back to an older
+  window. A lost email is what this must not have. A second one is
   possible, and allowed: when the two paths send or mark in the same moment,
   when a process stops between an email and its mark or the mark cannot be
   written, when one claim takes a key's daily row and another its monthly one,
