@@ -598,8 +598,9 @@ authorization, which neither the signed billing snapshot nor the
 authorization row carries today.
 
 The same settle, from the same stored intent that keeps its provider's name
-and the same record format, always makes the same bytes, with its times from the row and the settle, never the clock. Only retention times are the writer's commit,
-stamped outside the bytes, as Python stamps them at commit today. A retry then
+and the same record format, always makes the same bytes, with its times from the row and the settle, never the clock. Only retention times are the writer's,
+stamped outside the bytes as Python stamps them today: the time of the statement
+that settles the row, and for the two events the commit's. A retry then
 adds no second row to the drain log, which from a node older than step 6 would
 hold more of the customer's balance. A retry on the other wire is a different
 body and may make different bytes, so the drain log raises a lease's
@@ -721,7 +722,15 @@ reaper, starts it in its own transaction (step 4 for the reaper).
 - A missing row, or one settled with another outcome or another cost, pages.
   It moves, with its record, to a table of its own, `tr_lease_quarantine`, in
   the transaction that finishes its batch, so neither blocks the other nor
-  expires with the lease.
+  expires with the lease. So does one whose rows Spanner refuses: its batch is
+  sent in halves until it is alone, and it is kept once it was refused again with
+  others' rows written since, which says that it is the settle and not the
+  tables.
+- Only the envelope sealed on a row says whose winner it is. A record names its
+  row by an id that its writer chose, and the row's workspace, lease, outcome and
+  cost can all be another request's with the same. So nothing is settled, found
+  written or left to Python before the row's envelope has been opened and found
+  to be this winner's.
 - The auditor marks its work done only after that transaction, so a crash
   repeats it harmlessly. A quarantine is skipped only when its transaction
   finds the winner already recorded, its row settled with that outcome and
@@ -741,8 +750,11 @@ reaper, starts it in its own transaction (step 4 for the reaper).
   quarantine write is idempotent, so a batch retried in parts writes each
   once. A batch takes workspace and key rows in one order, so the pending
   workers do not deadlock. A key's shard that has no row fails the commit,
-  which is made again with that usage on shard 0, or told and booked nowhere
-  for a deleted key, as a read between the two finds. Each node's two workers
+  which is made again with that usage on shard 0, as a read between the two
+  finds. A key with no row of counters at all, which deleting a key does not
+  leave behind, has its settles' rows written and their winners kept in
+  `tr_lease_quarantine` in the same commit, so that no charge is lost untold with
+  a reply. Each node's two workers
   split the packs by lease, but every node sweeps every pack, as today, so two
   nodes can work one pack at once. Correctness rests on the guards, not on
   that split: a claim only if open, an idempotent quarantine, a pack marked
@@ -1162,8 +1174,9 @@ of activity lag the same way: `/v1/key`, `/v1/keys`, the authorized apps,
 `/v1/activity` and its charts, and MCP's generation lookup. A key's usage
 lands in the window its record is booked in, so a request settled just
 before a window ends can count in the next one, as an `async-v1` settle can
-today. Resharding a key's usage, which waits for the key's open
-reservations, waits for the auditor too. A marked settle sends no metadata
+today. Resharding a key's usage to fewer shards, which waits for the key's open
+reservations, waits for the auditor too; to more it does not wait, and usage for
+a shard that has no row yet goes on shard 0. A marked settle sends no metadata
 broadcast and feeds no routing observation, as no leased settle does today
 (§3).
 

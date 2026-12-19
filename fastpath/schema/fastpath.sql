@@ -41,10 +41,10 @@ CREATE TABLE tr_credit_balance (
 -- creates them, word for word; a test holds the two equal. The edge reads
 -- a windowed key's rows for its window check, outside any transaction
 -- (docs/design/fast-admission-e2-key-windows.md section 4.3): each window's
--- usage and start, and the limits mirrored from the key's entity. The
--- service never writes them. Databases older than the window columns have
--- them nullable (the script adds them so), so the edge reads every one as
--- nullable.
+-- usage and start, and the limits mirrored from the key's entity. The auditor
+-- books a marked settle's usage on them (-write-settles) and inserts and deletes
+-- none. Databases older than the window columns have them nullable (the script
+-- adds them so), so the service reads every one as nullable.
 CREATE TABLE tr_key_limit (
     key_hash STRING(64) NOT NULL,
     shard INT64 NOT NULL DEFAULT (0),
@@ -70,8 +70,9 @@ CREATE TABLE tr_key_limit (
 -- creates them, word for word, with the index by expiry: today's
 -- synchronous holds, which a credit shard's `reserved` carries beside its
 -- leases' (§4.7's combined identity), and which the audit reads unsettled,
--- through the index. The service never writes them; a test holds the two
--- equal, and the migration leaves both alone.
+-- through the index. The edge's decide path inserts a leased request's, and the
+-- auditor settles a marked one's (-write-settles); a test holds the two equal,
+-- and the migration leaves both alone.
 CREATE TABLE tr_reservation (
     reservation_id STRING(64) NOT NULL,
     workspace_id STRING(64),
@@ -116,8 +117,9 @@ CREATE NULL_FILTERED INDEX tr_reservation_by_authorization
 -- scripts/deploy/migrate_spend_lease.sh has added to it since, in its order,
 -- so the emulator's rows meet production's columns, types and nullability.
 -- Production's 30-day row deletion policy on terminal_at is left out, as it
--- is from tr_reservation here. The service does not write it yet; a test
--- holds the two equal, and the migration leaves it alone.
+-- is from tr_reservation here. The edge's decide path inserts it, and the auditor
+-- settles a marked one (-write-settles); a test holds the two equal, and the
+-- migration leaves it alone.
 CREATE TABLE tr_gateway_authorization (
     authorization_id STRING(64) NOT NULL,
     workspace_id STRING(64) NOT NULL,
@@ -188,8 +190,9 @@ CREATE NULL_FILTERED INDEX tr_gateway_authorization_by_mark
 -- makes the table, word for word, so the emulator's rows meet production's
 -- columns, types and nullability. Production's 30-day row deletion policy on
 -- terminal_at is left out, as it is from tr_reservation and
--- tr_gateway_authorization here. The service only reads it by primary key; a
--- test holds the two equal, and the migration leaves it alone.
+-- tr_gateway_authorization here. The auditor inserts a marked settle's
+-- (-write-settles), and the service reads it by primary key; a test holds the two
+-- equal, and the migration leaves it alone.
 CREATE TABLE tr_generation (
   generation_id STRING(128) NOT NULL,
   workspace_id STRING(64) NOT NULL,
@@ -536,8 +539,9 @@ ALTER TABLE tr_lease_staged ADD COLUMN origins ARRAY<STRING(32)>;
 CREATE INDEX tr_lease_staged_by_lease ON tr_lease_staged (workspace_id, lease_id);
 
 -- The winners the auditor could not write to their rows (section 4.4): a
--- record that never came, cannot be read or is not its row's, or a row that
--- is missing or settled otherwise. authorization_id is the lease's id for it,
+-- record that never came, cannot be read or is not its row's, a row that is
+-- missing or settled otherwise, or rows that Spanner refuses; and those it wrote
+-- but for the usage of a key with no counters. authorization_id is the lease's id for it,
 -- which the pack has, and not its row's. winner is the pack's entry, with its
 -- digest, origin and publish interval; record is the staged record, if there
 -- was one. searched_to is the last archive file the repair worker has read,
