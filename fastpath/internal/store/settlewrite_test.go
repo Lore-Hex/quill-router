@@ -390,11 +390,8 @@ func TestWriteSettlesWritesWhatPythonWrites(t *testing.T) {
 	}
 	beat := time.Date(2026, 10, 14, 12, 0, 3, 250_000_000, time.UTC)
 	seed := func(db *spanner.Client) {
-		apply(t, db, keyRow("key-vec-1", 0, spanner.NullTime{Time: beat, Valid: true}, nil),
-			spanner.UpdateMap("tr_gateway_authorization", map[string]any{"authorization_id": ids[0], "heartbeat_seq": int64(7),
-				"heartbeat_at": beat, "heartbeat_hash": "hash-7", "started_at": beat.Truncate(time.Second),
-				"selected_endpoint_id": "endpoint \"7\"", "delivered_usage": `{"output_tokens":5}`}),
-			spanner.UpdateMap("tr_gateway_authorization", map[string]any{"authorization_id": ids[1], "heartbeat_seq": int64(1)}))
+		apply(t, db, keyRow("key-vec-1", 0, spanner.NullTime{Time: beat, Valid: true}, nil))
+		rewrite(t, db, ids[0], aHeartbeat(beat))
 		for i, status := range []string{"pending", "dead", "done", "release_approved", "abandoned"} {
 			apply(t, db, spanner.InsertMap("tr_settle_outbox", map[string]any{"authorization_id": ids[3+i], "intent_kind": "refund",
 				"settle_origin": "typed", "actual_cost_micro": int64(0), "status": status}))
@@ -633,6 +630,62 @@ func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 		if q.ref != w.Ref || q.reason != want[i].Reason || !bytes.Equal(q.record, w.Record) ||
 			!q.at.Equal(got.CommitTS) || q.searched.Valid {
 			t.Errorf("%d: kept %+v", i, q)
+		}
+	}
+}
+
+// aHeartbeat is what a heartbeat writes in its row, beside its count of them.
+func aHeartbeat(at time.Time) map[string]any {
+	return map[string]any{"heartbeat_seq": int64(7), "heartbeat_at": at, "heartbeat_hash": "hash-7",
+		"started_at": at.Truncate(time.Second), "selected_endpoint_id": "endpoint \"7\"", "delivered_usage": `{"output_tokens":5}`}
+}
+
+// A marked row that has a part of a heartbeat alone is not written, nor taken for
+// written: Python reads neither.
+func TestWriteSettlesHoldsAHeartbeatsColumnsToOneAnother(t *testing.T) {
+	first := pythonSettles(t)[0]
+	var settles []pythonSettle
+	var rows []map[string]any
+	var want []SettleResult
+	add := func(columns map[string]any, result SettleResult) {
+		settles = append(settles, first.as(t, fmt.Sprintf("beat-%d", len(settles))))
+		rows, want = append(rows, columns), append(want, result)
+	}
+	whole := func(column string, value any) map[string]any {
+		columns := aHeartbeat(time.Date(2026, 10, 14, 12, 0, 3, 250_000_000, time.UTC))
+		columns[column] = value
+		return columns
+	}
+	half := SettleResult{Done: SettleQuarantined, Reason: QuarantineNotItsRow}
+	add(whole("heartbeat_seq", int64(1)), SettleResult{Done: SettleWritten})
+	add(map[string]any{"heartbeat_seq": int64(0)}, SettleResult{Done: SettleWritten})
+	add(whole("heartbeat_seq", int64(0)), half)
+	for column, value := range whole("heartbeat_seq", int64(1)) {
+		// None of it, and nothing but it.
+		add(whole(column, nil), half)
+		add(map[string]any{column: value}, half)
+	}
+	won := make([]WonSettle, len(settles))
+	for i, p := range settles {
+		won[i] = p.won(t)
+	}
+	for _, settled := range []bool{false, true} {
+		s, db := settleDB(t, settles)
+		apply(t, db, keyRow("key-vec-1", 0, spanner.NullTime{}, nil))
+		for i, columns := range rows {
+			if settled {
+				maps.Copy(columns, map[string]any{"settled": true, "finalization_outcome": "settled",
+					"finalized_cost_microdollars": won[i].Winner.Charge})
+				if want[i].Done == SettleWritten {
+					want[i].Done = SettleAlready
+				}
+			}
+			rewrite(t, db, won[i].Row, columns)
+		}
+		for i, got := range writeSettles(t, s, won...).Winners {
+			if got != want[i] {
+				t.Errorf("settled is %v: %v: %+v, want %+v", settled, rows[i], got, want[i])
+			}
 		}
 	}
 }

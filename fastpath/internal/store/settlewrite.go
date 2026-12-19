@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"cloud.google.com/go/spanner"
@@ -184,15 +185,27 @@ func settledPayloadSQL() string {
 }
 
 // asWrittenSQL is whether an authorization's payload names what its columns do: the
-// request, its workspace, key and reservation, and whether the row is marked, and
-// none of the columns of an end is filled in an open row. Python reads no marked row
-// that is otherwise (_authorization_of in
+// request, its workspace, key and reservation, and whether the row is marked, and,
+// of a marked row, none of the columns of an end is filled while it is open, and all
+// of a heartbeat's are or none is, since the first writes every one. Python reads no
+// marked row that is otherwise (_authorization_of in
 // src/trusted_router/storage_gcp_request_records.py), so none is left to it.
-const asWrittenSQL = `(COALESCE(JSON_VALUE(a.payload, '$.id') = a.authorization_id
+var asWrittenSQL = `(COALESCE(JSON_VALUE(a.payload, '$.id') = a.authorization_id
    AND JSON_VALUE(a.payload, '$.workspace_id') = a.workspace_id AND JSON_VALUE(a.payload, '$.key_hash') = a.key_hash
    AND JSON_VALUE(a.payload, '$.credit_reservation_id') = a.reservation_id, false)
    AND COALESCE(JSON_VALUE(a.payload, '$.lease_mark'), '') = COALESCE(a.lease_mark, '')
-   AND (a.settled OR a.lease_mark IS NULL OR a.zero_reap_at IS NULL AND a.finalized_generation_id IS NULL))`
+   AND (a.settled OR a.lease_mark IS NULL OR a.zero_reap_at IS NULL AND a.finalized_generation_id IS NULL)
+   AND (a.lease_mark IS NULL OR ` + wholeHeartbeatSQL() + `))`
+
+// wholeHeartbeatSQL is whether each column that a heartbeat writes is filled just
+// when the row has a heartbeat's number.
+func wholeHeartbeatSQL() string {
+	var each []string
+	for _, m := range heartbeatMembers[1:] {
+		each = append(each, "(a."+m.name+" IS NULL) = (COALESCE(a.heartbeat_seq, 0) = 0)")
+	}
+	return strings.Join(each, " AND ")
+}
 
 // claimSettlesSQL settles the batch's rows: each only if it is open and
 // marked, is as it was written (asWrittenSQL) with the envelope that the caller
@@ -251,7 +264,7 @@ type reservationRow struct {
 }
 
 // readSettledSQL says why a row was not claimed. It seeks by authorization_id.
-const readSettledSQL = `SELECT a.authorization_id, a.lease_mark IS NOT NULL, a.settled, a.finalization_outcome,
+var readSettledSQL = `SELECT a.authorization_id, a.lease_mark IS NOT NULL, a.settled, a.finalization_outcome,
        a.finalized_cost_microdollars, a.workspace_id, a.key_hash, a.lease_id, ` + asWrittenSQL + `,
        JSON_VALUE(a.payload, '$.fastpath_envelope')
   FROM tr_gateway_authorization AS a
