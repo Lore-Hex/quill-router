@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -18,14 +17,6 @@ from trusted_router.storage import STORE, InMemoryStore
 from trusted_router.storage_models import AcquisitionAttribution
 
 SESSION = "ses_df6da8c96ffeDTQAdczFv5jnFd"
-
-
-@pytest.fixture(autouse=True)
-def no_remembered_workspaces() -> Iterator[None]:
-    """The gate remembers paying workspaces for the life of the process."""
-    starter_session_gate._exempt_until.clear()
-    yield
-    starter_session_gate._exempt_until.clear()
 
 
 @pytest.fixture
@@ -160,85 +151,15 @@ def test_a_refused_request_never_claims_the_session(harness_budget: None, client
     assert _authorize(client, funded_later, "r2", SESSION).status_code == 200
 
 
-@pytest.mark.parametrize("old_account_first", [True, False])
-def test_an_old_account_that_never_paid_is_checked_like_a_new_one(
-    harness_budget: None, client: TestClient, old_account_first: bool,
-) -> None:
-    old = _key(client, "aged@example.com")
-    new = _key(client, "fresh@example.com")
-    workspace = STORE.get_workspace(_workspace_id(old))
-    assert workspace is not None
-    workspace.created_at = (dt.datetime.now(dt.UTC) - dt.timedelta(days=90)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    first, second = (old, new) if old_account_first else (new, old)
+def test_an_established_workspace_is_never_checked(harness_budget: None, client: TestClient) -> None:
+    first = _key(client, "old-one@example.com")
+    second = _key(client, "old-two@example.com")
     assert _authorize(client, first, "r1", SESSION).status_code == 200
-    refused = _authorize(client, second, "r2", SESSION)
-    assert refused.status_code == 402
-    assert refused.json()["error"]["type"] == "starter_credit_session_reused"
-
-
-class _CountingStore:
-    """Counts funding reads; the workspace paid when ``paid``, and reads fail while ``down``."""
-
-    def __init__(self, *, paid: bool, down: bool = False) -> None:
-        self.paid, self.down, self.reads = paid, down, 0
-
-    def get_acquisition_attribution(self, workspace_id: str) -> AcquisitionAttribution:
-        self.reads += 1
-        if self.down:
-            raise RuntimeError("store down")
-        return _attribution(workspace_id, first_purchase_at="2026-11-25T00:00:00Z" if self.paid else None)
-
-    def typed_credit_snapshot(self, workspace_id: str) -> tuple[int, int, int]:
-        return (300_000, 0, 0)
-
-    def claim_starter_session(self, *_args: Any, **_kwargs: Any) -> str:
-        return "holder-workspace"
-
-
-def _check(store: Any, now: dt.datetime) -> starter_session_gate.GateDecision:
-    return starter_session_gate.check(
-        store, _Workspace(), SESSION, now=now, starter_credit_microdollars=300_000,
-    )
-
-
-def test_a_paying_workspace_costs_one_funding_read() -> None:
-    now = dt.datetime.now(dt.UTC)
-    store = _CountingStore(paid=True)
-    for days in (0, 1, 400):
-        assert _check(store, now + dt.timedelta(days=days)) == starter_session_gate.EXEMPT
-    assert store.reads == 1
-
-
-def test_an_unpaid_workspace_is_read_every_time_so_a_purchase_counts_at_once() -> None:
-    now = dt.datetime.now(dt.UTC)
-    store = _CountingStore(paid=False)
-    assert _check(store, now).holder == "holder-workspace"
-    assert _check(store, now).holder == "holder-workspace"
-    store.paid = True
-    assert _check(store, now) == starter_session_gate.EXEMPT
-    assert store.reads == 3
-
-
-def test_a_failed_funding_read_is_not_repeated_for_a_minute() -> None:
-    # A paying customer must not wait on a slow store again for every request.
-    now = dt.datetime.now(dt.UTC)
-    store = _CountingStore(paid=False, down=True)
-    assert _check(store, now) == starter_session_gate.EXEMPT
-    store.down = False
-    just_before = now + dt.timedelta(seconds=starter_session_gate.FUNDING_RETRY_SECONDS - 1)
-    assert _check(store, just_before) == starter_session_gate.EXEMPT
-    assert store.reads == 1
-    # Then it is asked again, and an unpaid workspace is checked as usual.
-    after = now + dt.timedelta(seconds=starter_session_gate.FUNDING_RETRY_SECONDS)
-    assert _check(store, after).holder == "holder-workspace"
-
-
-def test_the_remembered_workspaces_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(starter_session_gate, "EXEMPT_CACHE_MAX", 2)
-    for index in range(5):
-        starter_session_gate._remember_exempt(f"ws-{index}", 1.0)
-        assert len(starter_session_gate._exempt_until) <= 2
-    assert "ws-4" in starter_session_gate._exempt_until
+    workspace = STORE.get_workspace(_workspace_id(second))
+    assert workspace is not None
+    old = dt.datetime.now(dt.UTC) - starter_session_gate.NEW_WORKSPACE_AGE - dt.timedelta(days=1)
+    workspace.created_at = old.strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert _authorize(client, second, "r2", SESSION).status_code == 200
 
 
 def test_the_gate_can_be_switched_off(harness_budget: None, client: TestClient, test_settings: Any) -> None:
@@ -320,6 +241,7 @@ class _NoAttributionStore:
 
 class _Workspace:
     id = "ws-new"
+    created_at = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def test_backends_without_acquisition_records_still_enforce() -> None:

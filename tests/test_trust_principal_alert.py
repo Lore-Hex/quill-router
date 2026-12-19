@@ -3,6 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from tests.test_payment_logging_never_interrupts import broken_log
 from trusted_router.services import trust_recovery
 from trusted_router.storage_models import AdverseTrustResult
 
@@ -33,17 +34,17 @@ def test_reconciliation_only_pages_for_applied_shortfall(notify: Mock) -> None:
     store.get_workspace.assert_not_called()
     notify.assert_called_once_with(
         "trust.unrecovered_principal workspace_id=workspace unrecovered_micro=4790000",
-        fingerprint=["trust.unrecovered_principal"],
+        fingerprint=["trust.unrecovered_principal", "workspace"],
         tags={"workspace_id": "workspace"},
     )
 
 
-def test_every_loss_is_an_event_in_one_issue(notify: Mock) -> None:
-    for workspace_id in ("one", "two"):
-        assert trust_recovery.alert_unrecovered_principal(_loss(workspace_id), _store())
-    fingerprints = [call.kwargs["fingerprint"] for call in notify.call_args_list]
-    assert fingerprints == [["trust.unrecovered_principal"]] * 2
-    assert [call.kwargs["tags"]["workspace_id"] for call in notify.call_args_list] == ["one", "two"]
+def test_losses_in_different_workspaces_never_share_an_event_limit(notify: Mock) -> None:
+    # The floodgate counts events per fingerprint, so one shared by every
+    # workspace would drop the fourth loss of an hour.
+    for index in range(5):
+        assert trust_recovery.alert_unrecovered_principal(_loss(f"ws-{index}"), _store())
+    assert len({tuple(call.kwargs["fingerprint"]) for call in notify.call_args_list}) == 5
 
 
 def test_a_workspace_already_paused_for_abuse_is_logged_not_paged(
@@ -62,3 +63,12 @@ def test_a_workspace_already_paused_for_abuse_is_logged_not_paged(
 def test_an_unknown_pause_still_pages(notify: Mock, store: Mock) -> None:
     assert trust_recovery.alert_unrecovered_principal(_loss(), store) is True
     notify.assert_called_once()
+
+
+def test_a_failing_log_handler_never_costs_the_page(notify: Mock) -> None:
+    unreadable = Mock(get_workspace=Mock(side_effect=RuntimeError("store down")))
+    with broken_log(trust_recovery.__name__) as raised:
+        assert trust_recovery.alert_unrecovered_principal(_loss(), unreadable) is True
+        notify.assert_called_once()
+        assert trust_recovery.alert_unrecovered_principal(_loss(), _store("abuse")) is False
+    assert len(raised) == 2

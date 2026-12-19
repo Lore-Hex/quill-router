@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from tests.test_payment_logging_never_interrupts import broken_log
 from trusted_router.config import Settings
 from trusted_router.services import abuse_tripwires as tw
 from trusted_router.storage import STORE
@@ -351,6 +352,11 @@ def test_a_new_github_signup_is_logged_and_never_alerts(
         assert not tw.log_new_github_signup(workspace_id="ws-2", github_created_at=_iso(NOW - dt.timedelta(days=3)), now=NOW)
         assert not tw.log_new_github_signup(workspace_id="ws-3", github_created_at=None, now=NOW)
 
+    # It runs inside the signup, which a failing log handler must not stop.
+    with broken_log(tw.__name__) as raised:
+        assert tw.log_new_github_signup(workspace_id="ws-4", github_created_at=_iso(NOW), now=NOW)
+    assert len(raised) == 1
+
     assert [(record.levelname, record.getMessage()) for record in caplog.records] == [
         ("INFO", "abuse.signal new_github_account workspace=ws-1 github_age_minutes=0"),
     ]
@@ -445,11 +451,30 @@ def test_funded_classification(
 ) -> None:
     alerts = _capture(monkeypatch)
     a = _workspace("a@example.com", first_topup=NOW - dt.timedelta(days=1) if topup else None)
-    b = _workspace("b@example.com")
+    others = [_workspace("b@example.com"), _workspace("c@example.com")]
 
-    tw.run_tripwire_sweep(FakeReader(sessions=[_session("s", [a, b], max_spend=max_spend)]), STORE, now=NOW)
+    tw.run_tripwire_sweep(FakeReader(sessions=[_session("s", [a, *others], max_spend=max_spend)]), STORE, now=NOW)
 
     assert [tags["abuse_signal"] for _, _, tags in alerts] == [signal]
+
+
+def test_two_unfunded_accounts_wait_for_a_third(monkeypatch: pytest.MonkeyPatch) -> None:
+    alerts = _capture(monkeypatch)
+    pair = [_workspace("p1@example.com"), _workspace("p2@example.com")]
+    sweep = lambda members, hour: tw.run_tripwire_sweep(  # noqa: E731
+        FakeReader(sessions=[_session("ses_pair", members, max_spend="280000")]),
+        STORE, now=NOW + dt.timedelta(hours=hour),
+    )
+    assert sweep(pair, 0) == [] and alerts == []
+    # Nothing was claimed, so the third account's alert names all three.
+    third = _workspace("p3@example.com")
+    assert len(sweep([*pair, third], 1)) == 1
+    assert all(workspace in alerts[0][0] for workspace in (*pair, third))
+    # A funded pair still alerts at once.
+    alerts.clear()
+    ring = [_workspace("q1@example.com"), _workspace("q2@example.com")]
+    tw.run_tripwire_sweep(FakeReader(sessions=[_session("ses_q", ring, max_spend=str(9 * USD))]), STORE, now=NOW)
+    assert [tags["abuse_signal"] for _, _, tags in alerts] == ["shared_session"]
 
 
 def test_each_signal_type_is_one_sentry_issue(monkeypatch: pytest.MonkeyPatch) -> None:

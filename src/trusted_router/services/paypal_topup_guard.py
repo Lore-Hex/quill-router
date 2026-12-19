@@ -79,6 +79,7 @@ from fastapi import HTTPException
 
 from trusted_router.config import Settings
 from trusted_router.errors import api_error
+from trusted_router.safe_logging import safe_log
 from trusted_router.services.abuse_tripwires import github_account_was_new, parse_time
 from trusted_router.services.email_typos import is_impossible_email
 from trusted_router.services.paused_topup import CHECKOUT_GUARD_BILLING_PAUSED
@@ -681,8 +682,8 @@ def _latch_one(
         # response, so a later dispute leaves nobody anything to do.
         action = "already_latched"
     if action == "already_latched":
-        log.warning(
-            "paypal.adverse already_latched workspace=%s subtype=%s status=%s",
+        safe_log(
+            log, logging.WARNING, "paypal.adverse already_latched workspace=%s subtype=%s status=%s",
             workspace_id, adverse.provider_subtype, adverse.lifecycle_status,
         )
     else:

@@ -15,7 +15,8 @@ Primary signals (each one alone raises an alert):
   (a top-up on record, or over ``FUNDED_MIN_WORKSPACE_SPEND`` of Credits spend
   in the window). An operator hopping between freshly funded accounts carries
   the same conversation along.
-* ``starter_credit_farm``: the same shared session where no workspace is
+* ``starter_credit_farm``: the same shared session, in
+  ``STARTER_CREDIT_FARM_MIN_WORKSPACES`` or more workspaces, where none is
   funded. One client conversation walks through fresh accounts one after
   another, spending each signup credit and moving on. A different abuse with
   a different remedy (the signup gate), so it is its own Sentry issue and
@@ -72,12 +73,16 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Protocol
 
 from trusted_router.config import Settings
+from trusted_router.safe_logging import safe_log
 from trusted_router.synthetic.alerts import ops_alert
 
 log = logging.getLogger(__name__)
 
 SHARED_SESSION_WINDOW = dt.timedelta(days=7)
 SHARED_SESSION_MIN_WORKSPACES = 2
+# Unfunded accounts on one conversation before it is a farm worth a person's
+# time. Two cost one extra signup credit and leave nothing to decide.
+STARTER_CREDIT_FARM_MIN_WORKSPACES = 3
 # How far back a pause looks for workspaces that shared a session with it.
 LINKED_LOOKBACK_WINDOW = dt.timedelta(days=30)
 # Sessions the lookback takes, newest first. Far past real volume (tens a
@@ -279,6 +284,8 @@ def evaluate_shared_sessions(
             continue  # already latched: nothing left for an operator to do
         digest = _session_digest(session_id)
         signal = "shared_session" if _session_funded(row, contexts) else "starter_credit_farm"
+        if signal == "starter_credit_farm" and len(workspace_ids) < STARTER_CREDIT_FARM_MIN_WORKSPACES:
+            continue  # not claimed, so one more account still alerts and names them all
         latch_candidates: tuple[str, ...] = ()
         if signal == "shared_session" and any(item.abuse_latched for item in contexts):
             latch_candidates = tuple(item.workspace_id for item in contexts if not item.billing_paused)
@@ -779,8 +786,9 @@ def log_new_github_signup(
         return False
     created = parse_time(github_created_at)
     age_minutes = int((current - created).total_seconds() // 60) if created else -1
-    log.info(
-        "abuse.signal new_github_account workspace=%s github_age_minutes=%s",
+    # Runs inside the signup: a failing log handler must not stop it.
+    safe_log(
+        log, logging.INFO, "abuse.signal new_github_account workspace=%s github_age_minutes=%s",
         workspace_id, age_minutes,
     )
     return True

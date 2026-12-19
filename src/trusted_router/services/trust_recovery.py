@@ -6,6 +6,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from trusted_router.safe_logging import safe_log
 from trusted_router.synthetic.alerts import ops_alert
 
 log = logging.getLogger(__name__)
@@ -16,9 +17,10 @@ PROVIDER_CONSISTENCY_DELAY_SECONDS = {"stripe": 900, "x402": 900}
 def alert_unrecovered_principal(result: Any, store: Any) -> bool:
     """Report a reversed payment whose credit was already spent.
 
-    Every loss is an event in one Sentry issue. A workspace paused for abuse is
-    only logged: the pause already stops its spending, and each further reversal
-    there used to open another issue that nobody could act on.
+    A workspace paused for abuse is only logged: the pause already stops its
+    spending, so a further reversal there leaves nobody anything to do. The
+    issue stays one per workspace: the event limit counts per issue, so losses
+    sharing one could drop each other.
     """
     # Reconciliation replays carry the persisted payment shortfall, not a new loss.
     if result.outcome != "applied" or result.unrecovered_micro <= 0 or result.workspace_id is None:
@@ -29,11 +31,11 @@ def alert_unrecovered_principal(result: Any, store: Any) -> bool:
         f"unrecovered_micro={result.unrecovered_micro}"
     )
     if _paused_for_abuse(store, result.workspace_id):
-        log.warning("%s paused_for_abuse=true", message)
+        safe_log(log, logging.WARNING, "%s paused_for_abuse=true", message)
         return False
     return ops_alert(
         message,
-        fingerprint=["trust.unrecovered_principal"],
+        fingerprint=["trust.unrecovered_principal", result.workspace_id],
         tags={"workspace_id": result.workspace_id},
     )
 
@@ -43,7 +45,10 @@ def _paused_for_abuse(store: Any, workspace_id: str) -> bool:
     try:
         workspace = store.get_workspace(workspace_id)
     except Exception:  # noqa: BLE001 - the money is already recorded; only the alert is at stake
-        log.warning("trust.unrecovered_principal_pause_read_failed workspace_id=%s", workspace_id, exc_info=True)
+        safe_log(
+            log, logging.WARNING, "trust.unrecovered_principal_pause_read_failed workspace_id=%s",
+            workspace_id, exc_info=True,
+        )
         return False
     return workspace is not None and "abuse" in workspace.billing_pause_causes
 
