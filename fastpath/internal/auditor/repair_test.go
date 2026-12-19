@@ -10,6 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
@@ -245,6 +248,32 @@ func TestRepairFinishesEachWinnerItsOwnWay(t *testing.T) {
 				t.Fatalf("said %q, told %q, sent %v after", lines, alerts, b.sizes())
 			}
 		})
+	}
+}
+
+// A settle whose rows Spanner does not take stays in the table, whatever else of it
+// was recorded, and then a person has it.
+func TestRepairKeepsASettleWhoseRowsAreRefused(t *testing.T) {
+	b := newRepairBench(t, 2)
+	b.waits("lease-000", "lease-001")
+	bad := status.Error(codes.OutOfRange, "")
+	b.refuse(bad, "lease-001")
+	alerts, lines := b.sweep(0)
+	if !maps.Equal(b.store.kept, map[string]string{"lease-001": store.QuarantineMissing}) || !slices.Equal(alerts, []string{missing001}) ||
+		!slices.Equal(lines, []string{(settleTally{written: 1, refused: 1, repaired: 1, waiting: 1}).line()}) {
+		t.Fatalf("kept %v, told %v, said %q", b.store.kept, alerts, lines)
+	}
+	// Refused again, it waits on, till others' rows were written since: then it is a
+	// person's, for that.
+	if b.sweep(DefaultDropEvery); b.store.kept["lease-001"] != store.QuarantineMissing {
+		t.Fatalf("kept %v", b.store.kept)
+	}
+	b.p.settles.batches++
+	alerts, lines = b.sweep(DefaultDropEvery)
+	if want := AlertSettleQuarantined + ": gwa-001 lease_auth=lease-001 reason=rows_refused diff=" + errorClass(bad); !maps.Equal(
+		b.store.kept, map[string]string{"lease-001": store.QuarantineRefused}) || !slices.Equal(alerts, []string{want}) ||
+		!slices.Equal(lines, []string{(settleTally{quarantined: 1, repaired: 1}).line()}) {
+		t.Fatalf("kept %v, told %v, said %q", b.store.kept, alerts, lines)
 	}
 }
 
