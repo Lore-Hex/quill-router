@@ -1296,7 +1296,7 @@ func TestPendingWritesTheRowsOfAPackOnEmulator(t *testing.T) {
 	if done, err := p.Do(ctx, v.ref, packs[0]); !done || err != nil || len(alerts) != 0 {
 		t.Fatalf("done %v, %v, told %v", done, err, alerts)
 	}
-	if got := p.settles.take(); got != (settleTally{written: 10, unmarked: 1}) {
+	if got := p.settles.take(); got != (settleTally{written: 15, unmarked: 1}) {
 		t.Errorf("%+v", got)
 	}
 	// Python writes its own, which nobody else did.
@@ -1314,12 +1314,12 @@ func TestPendingWritesTheRowsOfAPackOnEmulator(t *testing.T) {
 	for sql, want := range map[string]int64{
 		"SELECT SUM(usage) FROM tr_key_limit":                                                                      usage,
 		"SELECT COUNT(*) FROM tr_key_limit WHERE usage > 0":                                                        4,
-		"SELECT COUNT(*) FROM tr_operational_analytics_outbox":                                                     11,
-		"SELECT COUNT(*) FROM tr_analytics_outbox":                                                                 10,
+		"SELECT COUNT(*) FROM tr_operational_analytics_outbox":                                                     15,
+		"SELECT COUNT(*) FROM tr_analytics_outbox":                                                                 14,
 		"SELECT COUNT(*) FROM tr_lease_quarantine":                                                                 0,
 		"SELECT COUNT(*) FROM tr_lease_staged":                                                                     0,
-		"SELECT COUNT(*) FROM tr_lease_record WHERE outcome='settled'":                                             24,
-		`SELECT COUNT(*) FROM tr_gateway_authorization WHERE ARRAY_TO_STRING(settle_origins, ',') = 'older,drain'`: 11,
+		"SELECT COUNT(*) FROM tr_lease_record WHERE outcome='settled'":                                             32,
+		`SELECT COUNT(*) FROM tr_gateway_authorization WHERE ARRAY_TO_STRING(settle_origins, ',') = 'older,drain'`: 14,
 	} {
 		if got := one(sql); got != want {
 			t.Errorf("%s: %d, want %d", sql, got, want)

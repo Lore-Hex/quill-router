@@ -4054,10 +4054,10 @@ func (v *vectorDB) compare(t *testing.T) (lines []string, alerts []compareAlert)
 }
 
 // vectorsAlike is the comparer's line for the golden settles written as Python
-// writes them: three have no elapsed time, and the other eight differ in the
+// writes them: three have no elapsed time, and the others differ in the
 // generation's time alone, for the named reason.
 func vectorsAlike() string {
-	return counted{settles: 11, compared: 11, equal: 3, harmless: 8, timed: 11, p99: 5000, maxLag: 5000}.line()
+	return counted{settles: 16, compared: 16, equal: 3, harmless: 13, timed: 16, p99: 5000, maxLag: 5000}.line()
 }
 
 // Python's own statements write the rows here, so a rule of the comparer's
