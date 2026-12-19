@@ -510,7 +510,7 @@ def test_a_funded_pair_alerts_at_two(
     assert [tags["abuse_signal"] for _, _, tags in alerts] == ([signal] if signal else [])
 
 
-@pytest.mark.parametrize("why", ["paid", "paused", "ledger unreadable", "no ledger"])
+@pytest.mark.parametrize("why", ["paid", "paused", "deleted", "ledger unreadable", "no ledger"])
 def test_a_pair_that_may_have_paid_still_alerts(monkeypatch: pytest.MonkeyPatch, why: str) -> None:
     # No purchase on the acquisition record and little spend, as for a customer
     # who opted out of acquisition records or whose record could not be read.
@@ -518,6 +518,10 @@ def test_a_pair_that_may_have_paid_still_alerts(monkeypatch: pytest.MonkeyPatch,
     pair = [_workspace("q1@example.com"), _workspace("q2@example.com", paused=why == "paused")]
     if why == "paid":
         assert STORE.credit_workspace_once(pair[1], 5 * USD, "payment-1")
+    elif why == "deleted":
+        workspace = STORE.get_workspace(pair[1])
+        assert workspace is not None
+        workspace.deleted = True  # its ledger stays
     elif why == "ledger unreadable":
         def unreadable(*_args: Any, **_kwargs: Any) -> None:
             raise RuntimeError("store unavailable")
@@ -528,6 +532,23 @@ def test_a_pair_that_may_have_paid_still_alerts(monkeypatch: pytest.MonkeyPatch,
 
     assert len(_pair_sweep(pair, 0)) == 1
     assert [tags["abuse_signal"] for _, _, tags in alerts] == ["starter_credit_farm"]
+
+
+def test_a_pair_with_an_account_this_sweep_just_paused_still_alerts(monkeypatch: pytest.MonkeyPatch) -> None:
+    alerts = _capture(monkeypatch)
+    latched, linked = _workspace("r1@example.com"), _workspace("r2@example.com")
+    free = _workspace("r3@example.com")
+    _latch(latched)
+    reader = FakeReader(sessions=[
+        _session("ses_ring", [latched, linked], max_spend=40 * USD),
+        _session("ses_pair", [linked, free], max_spend=280_000),
+    ])
+
+    tw.run_tripwire_sweep(reader, STORE, now=NOW, auto_latch_linked=True)
+
+    paused = STORE.get_workspace(linked)
+    assert paused is not None and paused.billing_paused
+    assert tw._session_digest("ses_pair") in [tags.get("abuse_session") for _, _, tags in alerts]
 
 
 def test_a_broken_log_does_not_cost_the_sweep_its_other_findings(

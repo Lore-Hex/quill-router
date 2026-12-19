@@ -422,18 +422,20 @@ def _session_funded(row: Mapping[str, Any], contexts: Iterable[WorkspaceContext]
         return True
 
 
-def _only_free_credit(store: Any, contexts: Iterable[WorkspaceContext]) -> bool:
-    """Whether the ledger rules out that any of these ever paid.
+def _only_free_credit(store: Any, workspace_ids: Iterable[str]) -> bool:
+    """Whether none of these holds more than free credit, on the ledger.
 
     ``_session_funded`` infers payment from acquisition records and spend, which
-    can miss one. Unknown is False, and so is a paused workspace: its credit may
-    have been taken back, and a link to it is worth a look.
+    can miss one. Unknown is False. So is a paused workspace: its credit may have
+    been taken back, and a link to it is worth a look. The pause is read again,
+    because this sweep may have just set it.
     """
-    for item in contexts:
-        if item.billing_paused:
-            return False
+    for workspace_id in workspace_ids:
         try:
-            credit = live_credit_summary(item.workspace_id, store=store)
+            workspace = store.get_workspace(workspace_id)
+            if workspace is None or workspace.billing_paused:
+                return False
+            credit = live_credit_summary(workspace_id, store=store)
         except Exception:  # noqa: BLE001 - unknown, so the pair still alerts
             safe_log(log, logging.WARNING, "abuse_tripwire.credit_read_failed", exc_info=True)
             return False
@@ -564,7 +566,7 @@ def run_tripwire_sweep(
             if (
                 signal == "starter_credit_farm"
                 and len(finding.workspace_ids) < STARTER_CREDIT_FARM_MIN_WORKSPACES
-                and _only_free_credit(store, [context(workspace_id) for workspace_id in finding.workspace_ids])
+                and _only_free_credit(store, finding.workspace_ids)
             ):
                 # After _is_news, which settles old count claims, and unclaimed:
                 # one more account still alerts and names them all.

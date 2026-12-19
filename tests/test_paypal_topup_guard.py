@@ -745,7 +745,6 @@ def test_spent_credit_lost_to_a_reversal_alerts_unless_already_paused(
 def test_each_dispute_on_a_paused_workspace_is_recorded_under_its_own_reference(
     alerts: list[str],
 ) -> None:
-    # One reference per dispute, so each has to be cleared before the pause lifts.
     with TestClient(create_app(_settings(), init_observability=False)) as client:
         workspace_id, user_id = _account()
         for capture in ("CAP-1", "CAP-2"):
@@ -763,14 +762,15 @@ def test_each_dispute_on_a_paused_workspace_is_recorded_under_its_own_reference(
 def test_a_dispute_after_the_pause_was_lifted_alerts_again(alerts: list[str]) -> None:
     with TestClient(create_app(_settings(), init_observability=False)) as client:
         workspace_id, user_id = _account()
-        _webhook(client, _capture_event(workspace_id, user_id))
-        _latch(workspace_id, "ops-earlier")
+        for capture in ("CAP-1", "CAP-2"):
+            assert _webhook(client, _capture_event(workspace_id, user_id, capture))["credited"] is True
+        _webhook(client, _reversal_event("CAP-1", "WH-REV-1"))
         assert STORE.clear_workspace_abuse_pause(
-            workspace_id, abuse_ref="ops-earlier", operator_identity="ops", reason="reviewed",
+            workspace_id, abuse_ref=_abuse_ref(workspace_id), operator_identity="ops", reason="reviewed",
         )
-        data = _webhook(client, _reversal_event())
+        data = _webhook(client, _reversal_event("CAP-2", "WH-REV-2"))
     assert data["latches"] == [{"workspace_id": workspace_id, "action": "latched"}]
-    assert len(alerts) == 1
+    assert len(alerts) == 2
 
 
 def test_auto_latch_off_only_alerts_would_latch(alerts: list[str]) -> None:
