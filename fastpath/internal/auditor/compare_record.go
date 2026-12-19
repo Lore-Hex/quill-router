@@ -776,10 +776,13 @@ func (c *settleCompare) holdProduct(prefix string) {
 			{"custom_model_id", or(auth["custom_model_id"], auth["user_provided_model_id"])},
 		})
 	}
-	// The authorization's are held to these, which an integer alone fits.
-	for _, m := range []string{"tokens_prompt", "tokens_completion", "reasoning_tokens", "cached_input_tokens"} {
-		diffs.when(!isWhole(g[m]), prefix+m)
+	// The authorization's are held to these, which an integer alone fits. The
+	// settle route takes none below nought, but for the older names of a cached
+	// count (GatewaySettleRequest).
+	for _, m := range []string{"tokens_prompt", "tokens_completion", "reasoning_tokens"} {
+		diffs.when(!isWhole(g[m]) || count(g[m]) != g[m], prefix+m)
 	}
+	diffs.when(!isWhole(g["cached_input_tokens"]), prefix+"cached_input_tokens")
 	for _, m := range generationRequired {
 		diffs.when(g[m] == nil, prefix+m)
 	}
