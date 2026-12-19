@@ -23,7 +23,14 @@ from google.api_core.exceptions import ServiceUnavailable
 from tests.test_async_settle_handler import NOW, _drain_async, _env_context, call, prepare
 from tests.test_async_settle_memory import Clock as MemoryClock
 from tests.test_async_settle_memory import ParkedThread
-from tests.test_fastpath_marked_settle import DOOR, LEASE_ID, Lease, write_refund, write_winner
+from tests.test_fastpath_marked_settle import (
+    DOOR,
+    LEASE_ID,
+    Lease,
+    beaten,
+    write_refund,
+    write_winner,
+)
 from tests.test_settle_outbox_drain import _client
 from trusted_router import billing_snapshot as billing
 from trusted_router.async_settle_ticket import verify_lookup_ticket
@@ -287,9 +294,7 @@ def test_a_hold_that_ended_otherwise_is_recorded_and_told(
 ) -> None:
     held = Held(env)
     if name == "reaped_snapshot":
-        row = held.database.gateway_authorizations["auth-v1"]
-        row.update(heartbeat_seq=3, selected_endpoint_id=ENDPOINT, started_at=row["created_at"],
-                   delivered_usage=json.dumps(COUNTS, sort_keys=True))
+        beaten(held.database.gateway_authorizations["auth-v1"], ENDPOINT, COUNTS)
     lease.instead = answer
     assert held.ask(first) == _golden(first, "conflict" if first == "async_v1" else name)
     row = held.row()

@@ -348,11 +348,10 @@ def frozen_generation_for_row(
 
 
 def _superseded(row: SettleOutboxRow, *, held: bool = False) -> str | None:
-    """What a claimed candidate is when the live intent's inputs are others, or
-    cannot be read; None when they are as the advisory scan before the claim read
+    """What a claimed candidate is when the live intent's inputs or wire are others,
+    or cannot be read; None when they are as the advisory scan before the claim read
     them. The claim keeps any refresh of them away. With `held`, it is superseded
-    too once the claim is another's, or the intent is finished with, or is another
-    wire's."""
+    too once the claim is another's, or the intent is finished with."""
     if row.lease_owner is None:
         return None
     database = getattr(STORE, "_database", None)
@@ -368,13 +367,13 @@ def _superseded(row: SettleOutboxRow, *, held: bool = False) -> str | None:
         if row.settle_origin == "typed":
             return ApplyOutcome.PARK_TYPED_UNAVAILABLE
         return ApplyOutcome.ERROR
-    if held and (live is None or (live.status, live.lease_owner, live.async_version) != (
-            "pending", row.lease_owner, row.async_version)):
+    if held and (live is None or (live.status, live.lease_owner) != ("pending", row.lease_owner)):
         return ApplyOutcome.CANDIDATE_SUPERSEDED
     if (
         live is not None
         and live.status == "pending"
-        and (live.workspace_id, *frozen_intent_inputs(live)) != (row.workspace_id, *frozen_intent_inputs(row))
+        and (live.workspace_id, live.async_version, *frozen_intent_inputs(live))
+        != (row.workspace_id, row.async_version, *frozen_intent_inputs(row))
     ):
         return ApplyOutcome.CANDIDATE_SUPERSEDED
     return None
