@@ -16,6 +16,10 @@ MAX_KEY_LIMIT_DOLLARS = Decimal("9223372036854.775807")
 # introduces float rounding into the credit ledger. Settings'
 # signup_trial_credit_microdollars defaults to this; no deploy overrides it.
 DEFAULT_SIGNUP_CREDIT_MICRODOLLARS = 3 * MICRODOLLARS_PER_CENT
+# The most this grant has ever been. Balances granted before a cut keep their
+# amount, so code asking "is this only free credit?" compares with this one.
+# Raise it with the grant; never lower it.
+MAX_SIGNUP_CREDIT_EVER_MICRODOLLARS = 30 * MICRODOLLARS_PER_CENT
 
 # Checkout credit ceiling; Stripe also caps the total INCLUDING processing fees.
 MAX_CHECKOUT_DOLLARS = 10_000
