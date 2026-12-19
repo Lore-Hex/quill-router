@@ -1025,6 +1025,26 @@ def test_the_drain_asks_no_lease_of_an_intent_that_its_row_did_not_let_in(
     assert "names what its row did not let in" in caplog.text
 
 
+def test_an_intent_that_changes_as_its_reaped_holds_records_are_written_is_held_to_the_row_again(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch)
+    write_refund(marked.database, marked.id)
+    marked.database.gateway_authorizations[marked.id]["zero_reap_at"] = dt.datetime(2026, 10, 1, tzinfo=dt.UTC)
+    record = marked.store.typed_record_zero_reap_settle
+    tries = []
+
+    def meanwhile(*args: Any, **kwargs: Any) -> Any:
+        tries.append(kwargs)
+        (intent,) = marked.database.settle_outbox.values()
+        intent.update(selected_endpoint_id="b/y@openai/prepaid")
+        return record(*args, **kwargs)
+
+    monkeypatch.setattr(marked.store, "typed_record_zero_reap_settle", meanwhile)
+    assert _drain(marked) == "dead" and len(tries) == 1 and not marked.database.generation_records
+    assert "names what its row did not let in" in caplog.text
+
+
 def test_the_reaper_leaves_a_marked_rows_settle_to_the_auditor(
     lease: Lease, caplog: pytest.LogCaptureFixture,
 ) -> None:
