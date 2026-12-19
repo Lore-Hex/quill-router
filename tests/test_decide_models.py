@@ -45,6 +45,7 @@ from trusted_router.catalog_data import (
 from trusted_router.catalog_privacy import endpoint_stores_content, endpoint_zero_data_retention
 from trusted_router.config import Settings
 from trusted_router.main import create_app
+from trusted_router.provider_contracts import PREPAID_PROVIDER_HOLD_REASONS
 from trusted_router.provider_lifecycle import (
     BASETEN_DECEMBER_2026_RETIREMENT_AT,
     FIREWORKS_SEPTEMBER_2026_RETIREMENT_AT,
@@ -95,12 +96,13 @@ def _expected_active_chain(model_id: str) -> tuple[str, ...]:
     """The name's chain without the hosts whose reviewed retirement of its
     backing model has taken effect. A reviewed retirement removes one host,
     not the named checkpoint (Together's Llama 3.3 70B on 2026-10-22;
-    SambaNova's, delisted, on 2026-11-26). A host missing without one must
-    still fail the provider_health contracts that read this."""
+    SambaNova's, delisted, on 2026-11-26), and neither does a reviewed hold on
+    the whole provider (W&B's rejected key, 2026-12-19). A host missing without
+    either must still fail the provider_health contracts that read this."""
     backing = PRIVATE_PROXY_MODEL_TARGETS[model_id]
     return tuple(
         host for host in NAMED_DECISION_MODEL_PROVIDERS[model_id]
-        if not provider_model_retired(host, backing)
+        if not provider_model_retired(host, backing) and host not in PREPAID_PROVIDER_HOLD_REASONS
     )
 
 
