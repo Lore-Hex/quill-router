@@ -85,7 +85,7 @@ Fields, all required:
   ticketed, so the edge passes them. Both members are absent with the switch
   off; null and false are refused.
 
-Eight top-level fields are optional:
+Ten top-level fields are optional:
 
 - ``fastpath_pilot_key_windows``: ``"alert"`` or ``"enforce"``, the setting of
   that name (docs/design/fast-admission-e2-key-windows.md section 5): which
@@ -139,6 +139,15 @@ Eight top-level fields are optional:
   the field existed, and Go reads absent as off; ``null`` and ``false`` are
   refused. Go reads it in the same release; the setting moves only once
   every node runs that release.
+- ``fastpath_settle_mark_workspaces`` (sorted, unique, 1 to 32) and
+  ``fastpath_settle_mark_percent`` (1 to 100): whose leased authorizations the
+  edge marks at admission, so that the auditor writes their settles' records
+  (docs/design/fast-admission-terminals.md section 4.1): those of the
+  workspaces named, and of that percent of all workspaces by a hash of the id
+  (services/fastpath_marks). Each absent when it names none, so the default
+  body is byte-identical to one from before the fields existed, and Go reads
+  absent as none; ``null``, an empty array and 0 are refused. Go reads them
+  first: the settings move only once every node does.
 """
 
 from __future__ import annotations
@@ -158,6 +167,8 @@ LIFETIME_SECONDS: Final = 60
 MAX_ADMISSION_WORKSPACES: Final = 32
 # fastpath_pilot_exclude's bound (Go: routingsnapshot.maxPilotExclude).
 MAX_PILOT_EXCLUDE: Final = 64
+# fastpath_settle_mark_workspaces' bound (Go: routingsnapshot.maxSettleMarks).
+MAX_SETTLE_MARKS: Final = 32
 
 Flag = Annotated[bool, Field(strict=True)]
 PositiveInt = Annotated[int, Field(strict=True, ge=1, le=(1 << 63) - 1)]
@@ -331,6 +342,14 @@ class EdgePolicyV1(Frozen):
     fastpath_stream_ceiling: Flag | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
+    # Optional, each for itself: absent is none, and the canonical bytes omit
+    # it then.
+    fastpath_settle_mark_workspaces: tuple[WorkspaceId, ...] | None = Field(
+        default=None, min_length=1, max_length=MAX_SETTLE_MARKS, exclude_if=lambda value: value is None,
+    )
+    fastpath_settle_mark_percent: Annotated[int, Field(strict=True, ge=1, le=100)] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
     @model_validator(mode="after")
     def consistent(self) -> Self:
@@ -347,6 +366,11 @@ class EdgePolicyV1(Frozen):
         if self.fastpath_stream_ceiling is not True and "fastpath_stream_ceiling" in self.model_fields_set:
             raise ValueError("fastpath_stream_ceiling is absent when off, never null or false")
         self._pilot_all_consistent()
+        if self.fastpath_settle_mark_workspaces is None and "fastpath_settle_mark_workspaces" in self.model_fields_set:
+            raise ValueError("fastpath_settle_mark_workspaces is absent when it names none, never null")
+        if self.fastpath_settle_mark_percent is None and "fastpath_settle_mark_percent" in self.model_fields_set:
+            raise ValueError("fastpath_settle_mark_percent is absent when it names none, never null")
+        _sorted_unique(self.fastpath_settle_mark_workspaces or (), "fastpath_settle_mark_workspaces")
         if (self.refresh_at != self.issued_at + REFRESH_SECONDS
                 or self.not_after != self.issued_at + LIFETIME_SECONDS):
             raise ValueError("edge policy window")

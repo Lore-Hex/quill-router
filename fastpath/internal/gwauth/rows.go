@@ -33,6 +33,9 @@ type AuthorizationRow struct {
 	HeartbeatSeq    *int64
 	// LeaseID is the lease that admitted the hold (tr_gateway_authorization.lease_id).
 	LeaseID string
+	// LeaseMark says whose the records of the row's terminals are (package
+	// marks; lease_mark): "" writes NULL, and they are Python's.
+	LeaseMark string
 }
 
 // ReservationRow is the authorization's row in tr_reservation. The shards,

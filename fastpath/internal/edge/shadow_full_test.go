@@ -171,6 +171,9 @@ func storedRows(t *testing.T, c authorizeCase) store.AuthorizationForCompare {
 		DeliveredUsage: nstr(a, "delivered_usage"), PricingSnapshot: nstr(a, "pricing_snapshot"),
 		StageDBootKid: nstr(a, "stage_d_boot_kid"), InvocationNonce: nstr(a, "invocation_nonce"),
 		GatewayRequestID: nstr(a, "gateway_request_id"),
+		// The goldens leave out the lease that admitted each.
+		LeaseID:   spanner.NullString{StringVal: "lease", Valid: true},
+		LeaseMark: nstr(a, "lease_mark"),
 	}}
 	if len(r) > 0 {
 		rs, _ := r["settled"].(bool)
@@ -572,8 +575,9 @@ func TestEveryGoldenCaseThroughTheDecideShadow(t *testing.T) {
 	// fastpath_edge_streams, one composed for the shadow alone, and one
 	// unavailable; the two past the hold bound pass as stream.hold. With the
 	// policy's fastpath_stream_ceiling (section 12.4, PR 4) three more
-	// streams and one request that does not stream are answered.
-	if classes[ClassAgreeFull] != 203+31+1+5+2+notLeasedRows || rowsAgree != 203+31+1 || notLeasedRows != 1 ||
+	// streams and one request that does not stream are answered, and so are the
+	// settle marks' nine.
+	if classes[ClassAgreeFull] != 203+31+1+5+2+9+notLeasedRows || rowsAgree != 203+31+1+9 || notLeasedRows != 1 ||
 		affinityAgree != 18 || readBack != 1 ||
 		classes[ClassPythonUnavailable] != 2+1 || classes[ClassPythonAnsweredGoPassed+"."+PassEvaluate] != 1 ||
 		classes[ClassPythonAnsweredGoPassed+"."+PassStreamHold] != 2 {
@@ -1265,6 +1269,15 @@ func TestEveryRowColumnIsCompared(t *testing.T) {
 			r.Authorization.Settled = true
 			r.Authorization.IdempotencyFingerprint = set(strings.Repeat("0", 64))
 		}, "moved_on_differ", []string{"row.idempotency_fingerprint"}},
+		{"a mark Go did not make", func(r *store.AuthorizationForCompare) {
+			r.Authorization.LeaseMark = set("settle")
+		}, "differ", []string{"row.lease_mark"}},
+		{"a mark of nothing, where Go made none", func(r *store.AuthorizationForCompare) {
+			r.Authorization.LeaseMark = set("")
+		}, "differ", []string{"row.lease_mark"}},
+		{"settled first, a mark Go did not make", func(r *store.AuthorizationForCompare) {
+			r.Authorization.Settled, r.Authorization.LeaseMark = true, set("settle")
+		}, "moved_on_differ", []string{"row.lease_mark"}},
 		{"created past the answer", func(r *store.AuthorizationForCompare) {
 			r.Authorization.CreatedAt = r.Authorization.CreatedAt.Add(2*time.Second + time.Millisecond)
 			r.Reservation.ExpiresAt.Time = r.Reservation.ExpiresAt.Time.Add(2*time.Second + time.Millisecond)
@@ -1301,6 +1314,47 @@ func TestEveryRowColumnIsCompared(t *testing.T) {
 		outcome, fields := compareRows(d.ForShadow(), rows, nil, time.Second)
 		if outcome != v.outcome || strings.Join(fields, ",") != strings.Join(v.want, ",") {
 			t.Errorf("%s: %s %v, want %s %v", v.name, outcome, fields, v.outcome, v.want)
+		}
+	}
+	// A row Go marks has the mark if a lease admitted it, and none if none did.
+	c = authorizeCaseNamed(t, "answer:mark:named:0")
+	in, _ = caseInputs(t, f, c)
+	if d = Decide(in); d.ForShadow() == nil {
+		t.Fatalf("not a marked decision: %q", d.Pass)
+	}
+	none := spanner.NullString{}
+	for _, v := range []struct {
+		name        string
+		lease, mark spanner.NullString
+		settled     bool
+		outcome     string
+		want        []string
+	}{
+		{"marked", set("lease"), set("settle"), false, "agree", nil},
+		{"settled first", set("lease"), set("settle"), true, "moved_on", nil},
+		{"no mark", set("lease"), none, false, "differ", []string{"row.lease_mark"}},
+		{"a mark of nothing", set("lease"), set(""), false, "differ", []string{"row.lease_mark"}},
+		{"settled first, no mark", set("lease"), none, true, "moved_on_differ", []string{"row.lease_mark"}},
+		{"settled first, admitted by no lease", none, none, true, "moved_on", nil},
+		{"admitted by no lease, marked", none, set("settle"), true, "moved_on_differ", []string{"row.lease_mark"}},
+	} {
+		rows := storedRows(t, c)
+		rows.Authorization.LeaseID, rows.Authorization.LeaseMark, rows.Authorization.Settled = v.lease, v.mark, v.settled
+		if outcome, fields := compareRows(d.ForShadow(), rows, nil, time.Second); outcome != v.outcome || !slices.Equal(fields, v.want) {
+			t.Errorf("%s: %s %v, want %s %v", v.name, outcome, fields, v.outcome, v.want)
+		}
+	}
+	// One that no lease admitted has no mark while it is open either.
+	for _, v := range []struct {
+		mark    spanner.NullString
+		outcome string
+		want    []string
+	}{{none, "python_not_leased", nil}, {set("settle"), "differ", []string{"row.lease_mark"}}} {
+		rows := storedRows(t, c)
+		rows.Authorization.LeaseID, rows.Authorization.LeaseMark = none, v.mark
+		rows.Authorization.Payload = set(strings.Replace(rows.Authorization.Payload.StringVal, `"fastpath_envelope"`, `"x"`, 1))
+		if outcome, fields := compareRows(d.ForShadow(), rows, nil, time.Second); outcome != v.outcome || !slices.Equal(fields, v.want) {
+			t.Errorf("open, admitted by no lease, mark %v: %s %v, want %s %v", v.mark, outcome, fields, v.outcome, v.want)
 		}
 	}
 	// A presented key is the request's: Python's own would be a difference.

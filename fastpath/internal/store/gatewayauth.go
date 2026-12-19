@@ -121,16 +121,16 @@ var reservationColumns = []string{
 // and terminal_at NULL as constants, then the payload, the 13 typed columns
 // (AUTHORIZATION_TYPED_COLUMNS), of which the edge's rows set three, a fourth
 // (gateway_request_id) when the body sends the enclave's request-log id, and a
-// stream's two more (pricing_snapshot and heartbeat_seq), and lease_id. The
-// retired spend-lease columns are not named, so they are NULL, as Python
-// leaves them.
+// stream's two more (pricing_snapshot and heartbeat_seq), lease_id, and
+// lease_mark (package marks). The retired spend-lease columns are not named,
+// so they are NULL, as Python leaves them.
 var authorizationColumns = []string{
 	"authorization_id", "workspace_id", "key_hash", "reservation_id", "model_id",
 	"provider", "usage_type", "estimated_microdollars", "settled", "created_at",
 	"terminal_at", "payload", "idempotency_fingerprint", "finalization_outcome",
 	"finalized_cost_microdollars", "started_at", "heartbeat_seq", "heartbeat_at",
 	"heartbeat_hash", "selected_endpoint_id", "delivered_usage", "pricing_snapshot",
-	"stage_d_boot_kid", "invocation_nonce", "gateway_request_id", "lease_id",
+	"stage_d_boot_kid", "invocation_nonce", "gateway_request_id", "lease_id", "lease_mark",
 }
 
 // leasedMutations are the two inserts, the reservation first, as Python's
@@ -152,9 +152,14 @@ func leasedMutations(a gwauth.AuthorizationRow, r gwauth.ReservationRow) []*span
 			spanner.NullTime{}, a.Payload, a.IdempotencyFingerprint, spanner.NullString{},
 			spanner.NullInt64{}, spanner.NullTime{}, seq, spanner.NullTime{},
 			spanner.NullString{}, spanner.NullString{}, spanner.NullString{}, pricing,
-			a.StageDBootKid, nonce, requestID, leaseID,
+			a.StageDBootKid, nonce, requestID, leaseID, leaseMark(a),
 		}),
 	}
+}
+
+// leaseMark is the row's mark as the insert writes it, NULL for none.
+func leaseMark(a gwauth.AuthorizationRow) spanner.NullString {
+	return spanner.NullString{StringVal: a.LeaseMark, Valid: a.LeaseMark != ""}
 }
 
 // leasedNullables are the row's nullable columns as the insert writes
@@ -570,12 +575,11 @@ func isOurs(a gwauth.AuthorizationRow, got StoredAuthorization) bool {
 		got.IdempotencyFingerprint == some(a.IdempotencyFingerprint) && got.StageDBootKid == some(a.StageDBootKid) &&
 		got.InvocationNonce == nonce && got.PricingSnapshot == pricing && got.HeartbeatSeq == seq &&
 		got.GatewayRequestID == requestID && got.LeaseID == some(a.LeaseID) &&
-		// The typed columns the edge's insert leaves NULL. A mark is one of
-		// them until the edge marks rows (docs/design/fast-admission-terminals.md,
-		// section 4.1, step 8).
+		got.LeaseMark == leaseMark(a) &&
+		// The typed columns the edge's insert leaves NULL.
 		!got.FinalizationOutcome.Valid && !got.FinalizedCostMicrodollars.Valid && !got.StartedAt.Valid &&
 		!got.HeartbeatAt.Valid && !got.HeartbeatHash.Valid &&
-		!got.SelectedEndpointID.Valid && !got.DeliveredUsage.Valid && !got.LeaseMark.Valid
+		!got.SelectedEndpointID.Valid && !got.DeliveredUsage.Valid
 }
 
 // StoredAuthorization is every column of an authorization's row but the

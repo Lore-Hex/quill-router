@@ -60,6 +60,9 @@ type ComposeInput struct {
 	Estimate     int64       // Result.ModelEstimate, microdollars: the spend ceiling, not the lease's hold
 	StageDReason string      // StageDReasonOf
 	BootKid      string
+	// MarksSettles is whether the workspace's settles are to be marked
+	// (EdgePolicy.MarksSettles).
+	MarksSettles bool
 
 	// Async is the async-v1 additions' input (async.go), nil for a request
 	// whose 200 adds nothing: Stage then writes the 200 it wrote before G15.

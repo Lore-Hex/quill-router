@@ -1107,6 +1107,56 @@ func TestTheStreamCeilingMemberVectors(t *testing.T) {
 	}
 }
 
+// TestTheSettleMarkMemberVectors: both readers take a body with the settle
+// marks' members or both refuse it, and they mark the same workspaces.
+func TestTheSettleMarkMemberVectors(t *testing.T) {
+	var file struct {
+		Generator string   `json:"generator"`
+		Asked     []string `json:"asked"`
+		Cases     []struct {
+			Name   string   `json:"name"`
+			Body   string   `json:"body"`
+			Accept bool     `json:"accept"`
+			Marked []string `json:"marked"`
+		} `json:"cases"`
+		Shares json.RawMessage `json:"shares"` // package marks's
+	}
+	decoder := json.NewDecoder(bytes.NewReader(testdata(t, "settle_marks_v1.json")))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&file); err != nil {
+		t.Fatal(err)
+	}
+	accepted, refused, some := 0, 0, 0
+	for _, c := range file.Cases {
+		p, err := ParseEdgePolicy([]byte(c.Body))
+		if (err == nil) != c.Accept {
+			t.Errorf("%s: accepted %v, Python's %v (%v)", c.Name, err == nil, c.Accept, err)
+			continue
+		}
+		if err != nil {
+			refused++
+			continue
+		}
+		accepted++
+		marked := []string{}
+		for _, workspace := range file.Asked {
+			if p.MarksSettles(workspace) {
+				marked = append(marked, workspace)
+			}
+		}
+		if !slices.Equal(marked, c.Marked) {
+			t.Errorf("%s: marks %v, Python %v", c.Name, marked, c.Marked)
+		}
+		if len(marked) > 0 && len(marked) < len(file.Asked) {
+			some++
+		}
+	}
+	if accepted != 7 || refused != 14 || some != 5 || len(file.Asked) != 102 {
+		t.Fatalf("%d accepted (%d mark some), %d refused, %d asked of: not the vectors' 7 (5), 14 and 102",
+			accepted, some, refused, len(file.Asked))
+	}
+}
+
 // allGolden is the all-mode golden pair (scripts/fastpath/edge_policy_vectors.py
 // writes edge_policy_all_v1.{body,manifest}.json;
 // tests/test_edge_policy_publish.py holds Python to the same files): the

@@ -90,9 +90,9 @@ Decisions 6, 7, 8, 10 and 12 keep what exists.
   claim count what open leases hold as unspent.
 - **A leased settle sends no metadata broadcast and feeds no routing
   observation:** the older wire's route returns for it before both. No
-  `async-v1` settle reports route fallbacks or provider funding. Step 8 marks
-  no workspace with broadcast destinations until a change of its own sends a
-  leased settle's broadcasts; the rest stays as it is.
+  `async-v1` settle reports route fallbacks or provider funding. A mark
+  changes nothing there: a leased settle sends no broadcast with one or without,
+  until a change of its own sends them. The rest stays as it is.
 - **The reaper refunds a leased row that has no heartbeat** when it expires,
   without asking the lease (`storage_gcp_authorize.py`).
 - **A terminal the lease had already ended otherwise is left undecided**
@@ -344,11 +344,15 @@ an empty copy today, so a setting that may be empty, such as a workspace
 list, is named there as one that may, and both the copy and the check after
 its deploy read a setting Cloud Run stores with no value as empty.
 
-To roll back past a reader, unmark first, then wait until no marked row is
-open (the mark's index, §4.1) and no follow-up row (§4.5) is pending, claimed or
-waiting to retry; today's drains cannot read either. The settlement status
-reads (§4.6) are not rolled back: a settled marked row has no intent, so
-today's status read would call it not found. An open marked row is
+To roll back past a reader, unmark first, on every router, and wait two minutes
+for the edge policies that still mark to run out (§5.2). A process that paused
+between its admission and its insert may write a marked row long after that, so
+no count holds yet: run §4.1's census (`fastpathctl lease-census -yes`) with a T
+past those two minutes, until it passes. Its floors refuse such a row. Then wait
+until no marked row is open (the mark's index, §4.1) and no follow-up row (§4.5)
+is pending, claimed or waiting to retry; today's drains cannot read either. The
+settlement status reads (§4.6) are not rolled back: a settled marked row has no
+intent, so today's status read would call it not found. An open marked row is
 one whose records nobody has written: one in flight, one whose winner the
 auditor has not reached, or one held in §4.4's table, which stays unsettled
 until it is written, so its entry stays among the open ones too. Both are counted, not timed.
@@ -405,15 +409,20 @@ write it, the ticket's `async_eligible`), and the memory handoff's own caps
 (`src/trusted_router/services/async_settle_memory.py:86`), do not apply: a
 marked settle writes no intent.
 
-With no intent, a retry must price as the first try did, even after a deploy
+With no intent, a retry must be priced, even after a deploy
 removed its endpoint from the catalog, or the gateway's replay would get an
 error and the hold would end uncharged (§3). So a marked settle on the older
 wire is priced and composed from the row's frozen facts, as today's intent
 drain composes one: the pricing snapshot the row stores, the endpoint and
-model ids it froze, and a retired endpoint's provider read from its id. It
-never looks the endpoint up in today's catalog. A row with no pricing
-snapshot is not marked. An `async-v1` settle carries its frozen prices
-already.
+model ids it froze, and a retired endpoint's provider read from its id. Which
+of the row's endpoints it is never depends on what today's catalog lists. A row
+with no pricing snapshot is not marked. An `async-v1` settle carries its frozen
+prices already. So a retry proposes the charge that the first try did, but for
+one price that is not the row's, as today: a stream that OpenAI's own endpoint
+says it served at its priority tier, though the request asked for none, is
+priced by the priority prices in the code. Those change only with a deploy. A
+retry across one can propose another charge, and the lease answers it with the
+charge that won.
 
 Python asks the lease only for a settle it would accept fresh today. On
 `async-v1` outside `sync` mode the checks run in today's order: the switch
@@ -1354,7 +1363,16 @@ would fail it today too. From step 8, the first step that could send either
 workspace's settles to the auditor, a test holds that no workspace the enabler
 leaves out as a probe's, the monitor's or excluded (`fastpath_enabler.py:559`
 to `:572`) is on any of the edge policy's workspace lists: the marks (steps 8
-and 12) and Go's settles and heartbeats (steps 10, 11, 13 and 14).
+and 12) and Go's settles and heartbeats (steps 10, 11, 13 and 14). A percent
+names no workspace, so while any settle is marked the settings refuse a pilot
+that covers a probe's workspace or an excluded one, and no lease admits one. The
+exclude list is what holds a probe out, so a probe's key moves to another
+workspace only once the list names that one too, on every serving revision of
+every router, and two minutes after the last of them, since an edge keeps the
+policy it has until it expires by the edge's own clock, 60 seconds after it was
+issued by the router's: the second minute is far more than the two can differ by
+for the edge to take a policy at all. The enabler, which finds
+the workspace by the key, turns it off at a later run and may hold that back.
 
 ## 6. Stage C: no row
 

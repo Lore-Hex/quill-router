@@ -10,6 +10,8 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/marks"
 )
 
 // The edge policy's literals (src/trusted_router/edge_policy.py and
@@ -40,8 +42,9 @@ var (
 // edge_leased, overlap_workspaces, decide_route, fastpath_pilot_key_windows,
 // fastpath_pilot_strict_keys, fastpath_pilot_soft_caps,
 // fastpath_edge_streams, fastpath_pilot_all, fastpath_pilot_exclude,
-// fastpath_stream_ceiling and fastpath_edge_hosted_decide alone may be absent),
-// a float, a duplicate key,
+// fastpath_stream_ceiling, fastpath_settle_mark_workspaces,
+// fastpath_settle_mark_percent and fastpath_edge_hosted_decide alone may be
+// absent), a float, a duplicate key,
 // null anywhere but monitor_lookup_hash, and a body that is not its own
 // canonical encoding.
 type EdgePolicy struct {
@@ -127,7 +130,21 @@ type EdgePolicy struct {
 	// the setting that publishes it moves only once every node reads it, as
 	// a node from before refuses the whole policy.
 	FastpathStreamCeiling *bool `json:"fastpath_stream_ceiling,omitempty"`
+	// FastpathSettleMarkWorkspaces and FastpathSettleMarkPercent are optional,
+	// each for itself: whose leased authorizations the edge marks at admission,
+	// so that the auditor writes their settles' records
+	// (docs/design/fast-admission-terminals.md, section 4.1): the workspaces
+	// named, 1 to maxSettleMarks of them, sorted and unique, and 1 to 100
+	// percent of all workspaces, by marks.Share. Absent is none, the only form
+	// of none: an empty list and 0 are refused. Go ships first (MarksSettles):
+	// the settings that publish them move only once every node reads them, as a
+	// node from before refuses the whole policy.
+	FastpathSettleMarkWorkspaces *[]string `json:"fastpath_settle_mark_workspaces,omitempty"`
+	FastpathSettleMarkPercent    *int64    `json:"fastpath_settle_mark_percent,omitempty"`
 }
+
+// maxSettleMarks bounds fastpath_settle_mark_workspaces as Settings does.
+const maxSettleMarks = 32
 
 // maxPilotExclude bounds fastpath_pilot_exclude as Settings bounds
 // fastpath_pilot_exclude (docs/design/fast-admission-widening.md section
@@ -172,6 +189,17 @@ func (p *EdgePolicy) HostedDecide() bool {
 // publisher does not carry it.
 func (p *EdgePolicy) StreamCeiling() bool {
 	return p.FastpathStreamCeiling != nil && *p.FastpathStreamCeiling
+}
+
+// MarksSettles is whether the workspace's leased authorizations are to be
+// marked, Python's marks_settles_of (src/trusted_router/services/fastpath_marks.py).
+// False when the publisher carries neither member.
+func (p *EdgePolicy) MarksSettles(workspace string) bool {
+	if named := p.FastpathSettleMarkWorkspaces; named != nil && slices.Contains(*named, workspace) {
+		return true
+	}
+	percent := p.FastpathSettleMarkPercent
+	return percent != nil && int64(marks.Share(workspace, marks.StepSettles)) < *percent
 }
 
 // The modes of fastpath_pilot_key_windows (KeyWindowsMode): off, the member
@@ -560,6 +588,9 @@ func (p *EdgePolicy) validate() error {
 	if err := p.validatePilotAll(); err != nil {
 		return err
 	}
+	if err := p.validateSettleMarks(); err != nil {
+		return err
+	}
 	if a := p.AsyncSettle; a != nil {
 		if err := a.validate(); err != nil {
 			return err
@@ -604,6 +635,31 @@ func (p *EdgePolicy) validatePilotAll() error {
 	for _, value := range *exclude {
 		if !workspaceID.MatchString(value) {
 			return fmt.Errorf("fastpath_pilot_exclude: %q", value)
+		}
+	}
+	return nil
+}
+
+// validateSettleMarks holds each of the two members to one encoding of what it
+// says, as parse_edge_policy does. A workspace that is named can be one of the
+// percent too.
+func (p *EdgePolicy) validateSettleMarks() error {
+	if percent := p.FastpathSettleMarkPercent; percent != nil && (*percent < 1 || *percent > 100) {
+		return errors.New("fastpath_settle_mark_percent is 1 to 100, and absent for none")
+	}
+	named := p.FastpathSettleMarkWorkspaces
+	if named == nil {
+		return nil
+	}
+	if len(*named) < 1 || len(*named) > maxSettleMarks {
+		return fmt.Errorf("fastpath_settle_mark_workspaces names 1 to %d workspaces, and is absent for none", maxSettleMarks)
+	}
+	if !sortedUnique(*named) {
+		return errors.New("fastpath_settle_mark_workspaces must be sorted and unique")
+	}
+	for _, value := range *named {
+		if !workspaceID.MatchString(value) {
+			return fmt.Errorf("fastpath_settle_mark_workspaces: %q", value)
 		}
 	}
 	return nil

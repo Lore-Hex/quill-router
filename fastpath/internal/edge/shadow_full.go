@@ -1573,7 +1573,10 @@ func compareRows(d *Decision, stored store.AuthorizationForCompare, fields []str
 	envelope, leased := memberOf(payload, "fastpath_envelope").(string)
 	if !leased && !moved {
 		// Python took today's path, not the pilot's lease (its owner was
-		// busy, say): its rows are not the cohort's.
+		// busy, say): its rows are not the cohort's. Only a lease marks one.
+		if a.LeaseMark.Valid {
+			return "differ", append(fields, "row.lease_mark")
+		}
 		return "python_not_leased", fields
 	}
 	before := len(fields)
@@ -1668,6 +1671,12 @@ func ns(v interface{ IsNull() bool }, value any) any {
 func authorizationDifferences(g gwauth.AuthorizationRow, p store.StoredAuthorization, pyPayload pyjson.Object,
 	moved bool) []string {
 	var out []string
+	// Only a lease marks a row. One that moved on before it was read may have
+	// been admitted without, its payload no longer saying so (compareRows).
+	mark := nullString(&g.LeaseMark)
+	if g.LeaseMark == "" || !p.LeaseID.Valid {
+		mark = nil
+	}
 	cols := []struct {
 		name     string
 		go_, py_ any
@@ -1696,6 +1705,7 @@ func authorizationDifferences(g gwauth.AuthorizationRow, p store.StoredAuthoriza
 		{"stage_d_boot_kid", g.StageDBootKid, ns(p.StageDBootKid, p.StageDBootKid.StringVal)},
 		{"invocation_nonce", nullString(g.InvocationNonce), ns(p.InvocationNonce, p.InvocationNonce.StringVal)},
 		{"gateway_request_id", nullString(g.GatewayRequestID), ns(p.GatewayRequestID, p.GatewayRequestID.StringVal)},
+		{"lease_mark", mark, ns(p.LeaseMark, p.LeaseMark.StringVal)},
 	}
 	for _, c := range cols {
 		if moved && !settleStable[c.name] {
@@ -1740,7 +1750,8 @@ var settleStable = map[string]bool{
 	"authorization_id": true, "workspace_id": true, "key_hash": true, "reservation_id": true, "model_id": true,
 	"provider": true, "usage_type": true, "estimated_microdollars": true, "created_at": true,
 	"idempotency_fingerprint": true, "stage_d_boot_kid": true, "invocation_nonce": true, "pricing_snapshot": true,
-	"ws_shard": true, "credit_shard": true, "key_shard": true, "hold_usage_type": true, "idempotency_scope": true,
+	"lease_mark": true,
+	"ws_shard":   true, "credit_shard": true, "key_shard": true, "hold_usage_type": true, "idempotency_scope": true,
 }
 
 // reservationDifferences: every column of tr_reservation; expires_at is

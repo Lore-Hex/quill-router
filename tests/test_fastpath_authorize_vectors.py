@@ -176,8 +176,11 @@ def test_the_cases_name_their_snapshot_and_policy() -> None:
     # policy adds as the publisher would: the edge's streams
     # (docs/design/fast-admission-streams.md section 5.4) with the
     # async-settle object whose typed_records is Stage D's settlement backend.
-    # A stream's ceiling beside its hold (section 12.4, PR 4) is the third.
-    optional = {"fastpath_edge_streams", "async_settle", "fastpath_stream_ceiling"}
+    # A stream's ceiling beside its hold (section 12.4, PR 4) is the third, and
+    # whose settles are marked (docs/design/fast-admission-terminals.md section
+    # 4.1) the last.
+    optional = {"fastpath_edge_streams", "async_settle", "fastpath_stream_ceiling",
+                "fastpath_settle_mark_workspaces", "fastpath_settle_mark_percent"}
     for case in vectors["cases"]:
         assert set(case["policy_patch"]) <= set(policy) | optional, case["name"]
         assert case["policy_patch"].get("fastpath_edge_streams", True) is True, case["name"]

@@ -1,0 +1,33 @@
+// Package marks says which authorizations are marked at admission: those whose
+// settles' records are the auditor's to write, in place of Python's
+// (docs/design/fast-admission-terminals.md, section 4.1). The edge and
+// Python's own lease admission mark by one rule
+// (src/trusted_router/services/fastpath_marks.py), and
+// fastpath/testdata/settle_marks_v1.json holds the two to it.
+package marks
+
+import (
+	"crypto/sha256"
+	"encoding/binary"
+	"strconv"
+)
+
+// Settles is the value of a row's lease_mark whose settle's records the
+// auditor writes. The value names every mark that a row has.
+const Settles = "settle"
+
+// StepSettles is the number of the step that marks settles (section 8).
+const StepSettles = 8
+
+// Share is which of a hundred equal shares an id falls in at a step, from 0 to
+// 99. Each step has shares of its own, so that a step leaves as it was a
+// hundredth of what it would change, and not the hundredth that an earlier
+// step left (section 8.1, "The hundredth").
+func Share(id string, step int) int {
+	sum := sha256.Sum256([]byte(strconv.Itoa(step) + ":" + id))
+	return int(binary.BigEndian.Uint64(sum[:8]) % 100)
+}
+
+// HeldBack is whether an authorization is one of the hundredth that a step
+// leaves as it was. The id is the row's own, not the lease's.
+func HeldBack(authorizationID string, step int) bool { return Share(authorizationID, step) == 0 }
