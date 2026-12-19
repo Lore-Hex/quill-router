@@ -10,6 +10,11 @@ each to the real check, beside the reservation that the good row has, and it mus
 write them (TestSettleWriterWritesWhatPythonTakes). tests/test_fastpath_marked_rows.py
 holds fastpath/testdata/marked_rows_v1.json to this script.
 
+fastpath/testdata/marked_settle_v1.json is the good row's own settle as Python
+would commit it, in leased_row_vectors.py's form: the settle writer's tests hold
+its rows to those beside the golden settles', none of which is of a row that could
+be marked.
+
     PYTHONPATH=src:scripts/fastpath .venv/bin/python scripts/fastpath/marked_row_vectors.py
 """
 
@@ -24,6 +29,7 @@ from typing import Any
 from unittest import mock
 
 import full_record_vectors as full
+import leased_row_vectors as leased
 from google.api_core.datetime_helpers import DatetimeWithNanoseconds
 from google.cloud.spanner_v1 import param_types
 
@@ -38,6 +44,7 @@ from trusted_router.storage_gcp_request_records import (
 from trusted_router.storage_models import GatewayAuthorization, SettleOutboxRow
 
 OUTPUT = full.ROOT / "fastpath" / "testdata" / "marked_rows_v1.json"
+SETTLE = OUTPUT.with_name("marked_settle_v1.json")
 
 GONE = object()
 VALUES: dict[str, Any] = {
@@ -241,6 +248,20 @@ def _record(row: dict[str, Any], intent: SettleOutboxRow) -> bytes | None:
         return None
 
 
+def settle() -> dict[str, Any]:
+    """What Python commits for the good row, if it were to settle it itself."""
+    _intent()
+    row_id, _unmarked, call = full.finalize_by_case["marked"]
+    call = {**call, "authorization_snapshot": BASE}
+    committed = leased._settle_statements(row_id, BASE, call)
+    return {"name": "marked", "authorize": leased._authorize_statements(BASE), "settle": committed,
+            "rest": leased._rest_of_the_settle(row_id, BASE, call, committed)}
+
+
+def render_settle() -> str:
+    return json.dumps([settle()], sort_keys=True, indent=1) + "\n"
+
+
 def render() -> str:
     """One JSON case per line so a diff shows only the cases that changed."""
     lines = [json.dumps(case, sort_keys=True, separators=(",", ":")) for case in cases()]
@@ -249,4 +270,5 @@ def render() -> str:
 
 if __name__ == "__main__":
     OUTPUT.write_text(render(), encoding="utf-8")
-    print(f"wrote {OUTPUT.relative_to(full.ROOT)}")
+    SETTLE.write_text(render_settle(), encoding="utf-8")
+    print(f"wrote {OUTPUT.relative_to(full.ROOT)} and {SETTLE.relative_to(full.ROOT)}")

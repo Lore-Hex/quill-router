@@ -198,11 +198,23 @@ func (s *Store) bookKeyUsage(ctx context.Context, txn *spanner.ReadWriteTransact
 	var keys []spanner.KeySet
 	booked := make(map[usageRow]int64, len(usage))
 	nowhere := map[string]bool{}
+	for r := range usage {
+		keys = append(keys, spanner.Key{r.keyHash}.AsPrefix())
+	}
+	before, err := readCounters(ctx, txn, keys)
+	if err != nil {
+		return nil, nil, err
+	}
+	has := map[string]bool{}
+	for of := range before {
+		has[of.keyHash] = true
+	}
 	for _, r := range inOrder(usage) {
 		to := r
-		if where := moved[r.keyShard]; where != 0 {
+		// A row can have been put back since moved was found out, and takes its own.
+		if where := moved[r.keyShard]; where != 0 && !before[r.keyShard].takes {
 			missed = append(missed, MissedUsage{KeyHash: r.keyHash, Shard: r.shard, Micro: usage[r], BYOK: r.byok, Booked: true})
-			nowhere[r.keyHash] = nowhere[r.keyHash] || where == toNowhere
+			nowhere[r.keyHash] = nowhere[r.keyHash] || where == toNowhere && !has[r.keyHash]
 			to.shard = 0
 		}
 		sum, err := plus(booked[to], usage[r])
@@ -210,11 +222,6 @@ func (s *Store) bookKeyUsage(ctx context.Context, txn *spanner.ReadWriteTransact
 			return nil, nil, LocalError{Err: err}
 		}
 		booked[to] = sum
-		keys = append(keys, spanner.Key{r.keyHash}.AsPrefix())
-	}
-	before, err := readCounters(ctx, txn, keys)
-	if err != nil {
-		return nil, nil, err
 	}
 	now, err := currentTime(ctx, txn)
 	if err != nil {

@@ -154,6 +154,8 @@ func cut(s string, n int) spanner.NullString {
 
 // keyCounter is what a row of a key's counters has used in its three windows.
 type keyCounter struct {
+	// takes is whether the row is one that usage is booked on.
+	takes bool
 	usage [3]spanner.NullInt64
 	start [3]spanner.NullTime
 }
@@ -162,13 +164,15 @@ type keyCounter struct {
 // of at most keywindow.MaxShards rows, and locks them as they will be written.
 func readCounters(ctx context.Context, txn *spanner.ReadWriteTransaction, keys []spanner.KeySet) (map[keyShard]keyCounter, error) {
 	out := map[keyShard]keyCounter{}
-	err := txn.ReadWithOptions(ctx, "tr_key_limit", spanner.KeySets(keys...), []string{"key_hash", "shard", "day_usage",
+	err := txn.ReadWithOptions(ctx, "tr_key_limit", spanner.KeySets(keys...), []string{"key_hash", "shard", "reserved", "day_usage",
 		"day_start", "week_usage", "week_start", "month_usage", "month_start"},
 		&spanner.ReadOptions{RequestTag: tag("write-settles"), LockHint: sppb.ReadRequest_LOCK_HINT_EXCLUSIVE}).
 		Do(func(row *spanner.Row) error {
 			var of keyShard
 			var c keyCounter
-			err := row.Columns(&of.keyHash, &of.shard, &c.usage[0], &c.start[0], &c.usage[1], &c.start[1], &c.usage[2], &c.start[2])
+			var reserved int64
+			err := row.Columns(&of.keyHash, &of.shard, &reserved, &c.usage[0], &c.start[0], &c.usage[1], &c.start[1], &c.usage[2], &c.start[2])
+			c.takes = reserved >= 0
 			out[of] = c
 			return err
 		})

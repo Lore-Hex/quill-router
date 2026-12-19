@@ -34,6 +34,31 @@ def test_the_rows_that_python_takes_are_the_ones_that_the_auditor_is_held_to(vec
     assert (TESTDATA / "marked_rows_v1.json").read_text(encoding="utf-8") == vectors.render()
 
 
+@pytest.mark.parametrize("beats", [{}, {
+    "heartbeat_seq": 7, "heartbeat_at": dt.datetime(2026, 10, 14, 12, 0, 3, 250_000, tzinfo=dt.UTC),
+    "heartbeat_hash": "hash-7", "started_at": dt.datetime(2026, 10, 14, 12, 0, 3, tzinfo=dt.UTC),
+    "selected_endpoint_id": "fixture-lab/model-v1@fixture-provider/prepaid", "delivered_usage": '{"output_tokens":5}'}],
+    ids=["no heartbeat", "heartbeats"])
+def test_the_settle_that_the_writer_is_held_to_is_of_a_row_that_python_reads(vectors: Any, beats: dict[str, Any]) -> None:
+    """Before it and after: the writer's tests find its rows to be these, with and
+    without heartbeats (TestWriteSettlesWritesWhatPythonWrites)."""
+    text = (TESTDATA / "marked_settle_v1.json").read_text(encoding="utf-8")
+    assert text == vectors.render_settle()
+    [golden] = json.loads(text)
+    admit, end = ({name: each["value"] for name, each in statement["params"].items()}
+                  for statement in (golden["authorize"][1], golden["settle"][0]))
+    row = {**admit, **beats, "settled": False, "created_at": dt.datetime.fromisoformat(admit["created_at"])}
+    read = read_gateway_authorization(vectors._OneRow(row), param_types, row["authorization_id"])
+    assert read is not None and (read.lease_mark, read.settled, read.heartbeat_seq) == ("settle", False, beats.get("heartbeat_seq", 0))
+    said = {name: value.isoformat().replace("+00:00", "Z") if isinstance(value, dt.datetime) else value
+            for name, value in {"heartbeat_seq": 0, **beats}.items()}
+    ended = {**row, "settled": True, "finalization_outcome": "settled",
+             "finalized_cost_microdollars": end["finalized_cost_microdollars"],
+             "payload": json.dumps({**json.loads(end["payload"]), **said})}
+    read = read_gateway_authorization(vectors._OneRow(ended), param_types, row["authorization_id"])
+    assert read is not None and (read.settled, read.finalized_cost_microdollars) == (True, 100)
+
+
 def _admitted() -> list[Any]:
     """Every golden request let in by a lease whose settles can be marked, which
     the edge writes the same rows for (fastpath/internal/authorize)."""

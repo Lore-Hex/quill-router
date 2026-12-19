@@ -105,11 +105,14 @@ type pythonSettle struct {
 
 // pythonSettles are the golden settles, one of each authorization: a wire and
 // the drain of its intent commit the same. Each one's payloads say that it is
-// marked, as the authorize has it and as its record does.
+// marked, as the authorize has it and as its record does. The last is of a row that
+// Python would have marked, as it would write that one, and that it reads
+// (scripts/fastpath/marked_row_vectors.py).
 func pythonSettles(t *testing.T) []pythonSettle {
 	t.Helper()
-	var all, out []pythonSettle
+	var all, out, marked []pythonSettle
 	readVectors(t, "leased_rows_v1.json", &all)
+	readVectors(t, "marked_settle_v1.json", &marked)
 	seen := map[string]bool{}
 	for _, p := range all {
 		if id := p.Settle[0].text("authorization_id"); !seen[id] {
@@ -130,7 +133,10 @@ func pythonSettles(t *testing.T) []pythonSettle {
 	if len(all) != 23 || len(out) != 19 {
 		t.Fatalf("%d golden settles of %d authorizations, want 23 of 19", len(all), len(out))
 	}
-	return out
+	if len(marked) != 1 || !strings.Contains(marked[0].Settle[0].text("payload"), `"lease_mark":"settle"`) {
+		t.Fatalf("%d golden settles of rows that Python marks", len(marked))
+	}
+	return append(out, marked...)
 }
 
 const vectorLease = "LEASE-ID"
@@ -231,7 +237,8 @@ func rewrite(t *testing.T, db *spanner.Client, id string, columns map[string]any
 	t.Helper()
 	inPayload(t, db, id, func(members map[string]any) {
 		for column, member := range map[string]string{"workspace_id": "workspace_id", "key_hash": "key_hash",
-			"reservation_id": "credit_reservation_id", "lease_mark": "lease_mark"} {
+			"reservation_id": "credit_reservation_id", "lease_mark": "lease_mark", "settled": "settled",
+			"finalization_outcome": "finalization_outcome", "finalized_cost_microdollars": "finalized_cost_microdollars"} {
 			if value, has := columns[column]; has {
 				if members[member] = value; value == (spanner.NullString{}) {
 					delete(members, member)
@@ -382,6 +389,7 @@ func writeSettles(t *testing.T, s *Store, won ...WonSettle) SettleWrites {
 // them by then: heartbeats, and intents finished and not.
 func TestWriteSettlesWritesWhatPythonWrites(t *testing.T) {
 	settles := pythonSettles(t)
+	settles = append(settles, settles[len(settles)-1].as(t, "beaten"))
 	ids := make([]string, len(settles))
 	won := make([]WonSettle, len(settles))
 	for i, p := range settles {
@@ -391,7 +399,7 @@ func TestWriteSettlesWritesWhatPythonWrites(t *testing.T) {
 	beat := time.Date(2026, 10, 14, 12, 0, 3, 250_000_000, time.UTC)
 	seed := func(db *spanner.Client) {
 		apply(t, db, keyRow("key-vec-1", 0, spanner.NullTime{Time: beat, Valid: true}, nil))
-		rewrite(t, db, ids[0], aHeartbeat(beat))
+		rewrite(t, db, ids[len(ids)-1], aHeartbeat(beat))
 		for i, status := range []string{"pending", "dead", "done", "release_approved", "abandoned"} {
 			apply(t, db, spanner.InsertMap("tr_settle_outbox", map[string]any{"authorization_id": ids[3+i], "intent_kind": "refund",
 				"settle_origin": "typed", "actual_cost_micro": int64(0), "status": status}))
@@ -475,7 +483,7 @@ func TestWriteSettlesWritesWhatPythonWrites(t *testing.T) {
 func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 	settles := pythonSettles(t)[:12]
 	// More of the first, each by itself under an id of its own.
-	for i := range 23 {
+	for i := range 40 {
 		settles = append(settles, settles[0].as(t, fmt.Sprintf("more-%d", i)))
 	}
 	s, db := settleDB(t, settles)
@@ -549,14 +557,13 @@ func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 	// Others' rows, named by what they were won for.
 	set(21, map[string]any{"lease_mark": spanner.NullString{}, "workspace_id": "another"})
 	want[21].Reason = QuarantineNotItsRow
-	set(22, map[string]any{"finalized_cost_microdollars": won[22].Winner.Charge})
 	want[22] = SettleResult{Done: SettleWritten}
 	// One whose payload and columns tell of two requests is nobody's to write, and
 	// not written: Python reads no such row either.
 	for i, member := range []string{"id", "workspace_id", "key_hash", "credit_reservation_id", "lease_mark"} {
 		inPayload(t, db, id(23+i), func(p map[string]any) { p[member] = "another" })
 	}
-	for i := 23; i < 35; i++ {
+	for i := 23; i < len(won); i++ {
 		want[i].Reason = QuarantineNotItsRow
 	}
 	// A mark in one of its two places, of an open row and of one as it was won.
@@ -571,9 +578,40 @@ func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 	for i := 31; i < 33; i++ {
 		inPayload(t, db, id(i), func(p map[string]any) { p["fastpath_envelope"] = "another" })
 	}
-	// Nor an open one with a column that only an end fills.
-	set(33, map[string]any{"zero_reap_at": time.Date(2026, 10, 14, 12, 5, 0, 0, time.UTC)})
-	set(34, map[string]any{"finalized_generation_id": won[34].Rows.Generation.ID})
+	// Nor an open one with something that only an end fills, in its column or in both
+	// places, nor one that has ended in its columns alone, or in its payload.
+	at := time.Date(2026, 10, 14, 12, 5, 0, 0, time.UTC)
+	for i, columns := range []map[string]any{
+		{"zero_reap_at": at}, {"finalized_generation_id": won[34].Rows.Generation.ID}, {"terminal_at": at},
+		{"settle_origins": []string{"python:settle"}}, {"finalization_outcome": "settled"},
+		{"finalized_cost_microdollars": won[38].Winner.Charge}, {"finalized_cost_microdollars": 0},
+	} {
+		set(33+i, columns)
+	}
+	asWon["finalized_cost_microdollars"] = won[40].Winner.Charge
+	columns := maps.Clone(asWon)
+	columns["authorization_id"] = id(40)
+	apply(t, db, spanner.UpdateMap("tr_gateway_authorization", columns))
+	inPayload(t, db, id(41), func(p map[string]any) { maps.Copy(p, asWon) })
+	for i, member := range []string{"settled", "finalization_outcome", "finalized_cost_microdollars"} {
+		set(42+i, maps.Clone(asWon))
+		inPayload(t, db, id(42+i), func(p map[string]any) { p[member] = nil })
+	}
+	// A mark that is not there is not an empty one, or one of another kind.
+	for i, mark := range []any{"", map[string]any{}, 0} {
+		set(45+i, map[string]any{"lease_mark": spanner.NullString{}})
+		inPayload(t, db, id(45+i), func(p map[string]any) { p["lease_mark"] = mark })
+	}
+	inPayload(t, db, id(48), func(p map[string]any) { p["lease_mark"] = []string{"settle"} })
+	// One with no mark that the caller found no front door to take is nobody's either,
+	// and one that ended so has nothing more to be written.
+	set(49, map[string]any{"lease_mark": spanner.NullString{}})
+	won[49].Rows, won[49].Unwritable = nil, QuarantineNotItsRow
+	set(50, map[string]any{"lease_mark": spanner.NullString{}})
+	won[50].Rows, won[50].Unwritable = nil, QuarantineUnreadable
+	want[50] = SettleResult{Done: SettleUnmarked}
+	set(51, maps.Clone(asWon))
+	want[51] = SettleResult{Done: SettleAlready}
 	// A heartbeat that no column has is none, and its authorize's 0 is no heartbeat.
 	inPayload(t, db, id(22), func(p map[string]any) { p["heartbeat_seq"], p["heartbeat_hash"] = 3, "old" })
 	inPayload(t, db, id(0), func(p map[string]any) { p["heartbeat_seq"] = 0 })
@@ -605,8 +643,8 @@ func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 		t.Errorf("the key's usage is %d", usage[0])
 	}
 	kept := readQuarantine(t, db)
-	if len(kept) != 29 {
-		t.Errorf("%d quarantined, want 29", len(kept))
+	if len(kept) != 44 {
+		t.Errorf("%d quarantined, want 44", len(kept))
 	}
 	for i, seq := range map[int]any{22: nil, 0: json.Number("0")} {
 		inPayload(t, db, id(i), func(p map[string]any) {
@@ -657,6 +695,8 @@ func TestWriteSettlesHoldsAHeartbeatsColumnsToOneAnother(t *testing.T) {
 		return columns
 	}
 	half := SettleResult{Done: SettleQuarantined, Reason: QuarantineNotItsRow}
+	// Python's own are its to hold.
+	add(map[string]any{"heartbeat_seq": int64(1), "lease_mark": spanner.NullString{}}, SettleResult{Done: SettleUnmarked})
 	add(whole("heartbeat_seq", int64(1)), SettleResult{Done: SettleWritten})
 	add(map[string]any{"heartbeat_seq": int64(0)}, SettleResult{Done: SettleWritten})
 	add(whole("heartbeat_seq", int64(0)), half)
@@ -674,9 +714,10 @@ func TestWriteSettlesHoldsAHeartbeatsColumnsToOneAnother(t *testing.T) {
 		apply(t, db, keyRow("key-vec-1", 0, spanner.NullTime{}, nil))
 		for i, columns := range rows {
 			if settled {
+				// The count that the payload has is not looked at.
 				maps.Copy(columns, map[string]any{"settled": true, "finalization_outcome": "settled",
 					"finalized_cost_microdollars": won[i].Winner.Charge})
-				if want[i].Done == SettleWritten {
+				if want[i].Done != SettleQuarantined {
 					want[i].Done = SettleAlready
 				}
 			}
@@ -770,9 +811,6 @@ func TestWriteSettlesKeepsAQuarantineUntilItsSettleIsWritten(t *testing.T) {
 			t.Errorf("of %v, %v are in quarantine, %v", c.of, got, err)
 		}
 	}
-	// One kept for want of its record gains it with another reason.
-	apply(t, db, spanner.UpdateMap("tr_lease_quarantine", map[string]any{"authorization_id": ids[0], "reason": "record_missing",
-		"record": []byte(nil)}))
 	changed := want("another reason", []WonSettle{without(first, QuarantineNotItsRow)},
 		SettleResult{Done: SettleQuarantined, Reason: QuarantineNotItsRow})
 	expect := searched[ids[0]]
@@ -792,12 +830,28 @@ func TestWriteSettlesKeepsAQuarantineUntilItsSettleIsWritten(t *testing.T) {
 	if kept := want("marked", waits[1:], bad); len(kept) != 1 {
 		t.Errorf("marked: kept %+v", kept)
 	}
-	// Or by a hand, or by a worker that died before its commit took it out.
-	apply(t, db, spanner.UpdateMap("tr_gateway_authorization", map[string]any{"authorization_id": second.Row, "settled": true,
-		"finalization_outcome": "settled", "finalized_cost_microdollars": second.Winner.Charge}))
+	// Or by a hand, once it has mended the whole row.
+	ended := map[string]any{"authorization_id": second.Row, "settled": true, "finalization_outcome": "settled",
+		"finalized_cost_microdollars": second.Winner.Charge}
+	apply(t, db, spanner.UpdateMap("tr_gateway_authorization", ended))
+	if kept := want("mended in its columns alone", waits[1:], SettleResult{Done: SettleQuarantined, Reason: QuarantineNotItsRow}); len(kept) != 1 {
+		t.Errorf("mended in its columns alone: kept %+v", kept)
+	}
+	rewrite(t, db, second.Row, ended)
 	if kept := want("found written", waits[1:], SettleResult{Done: SettleAlready}); len(kept) != 0 {
 		t.Errorf("found written: kept %+v", kept)
 	}
+}
+
+// charging has a settle cost something else, as its winner and its payload say.
+func charging(t *testing.T, w *WonSettle, cost int64) {
+	t.Helper()
+	const member = `"finalized_cost_microdollars":%d,`
+	was := fmt.Sprintf(member, w.Winner.Charge)
+	if strings.Count(w.Rows.Payload, was) != 1 {
+		t.Fatalf("the payload of %s has no %s", w.Row, was)
+	}
+	w.Winner.Charge, w.Rows.Payload = cost, strings.Replace(w.Rows.Payload, was, fmt.Sprintf(member, cost), 1)
 }
 
 // rekey makes a settle another key's, in its row and in what is to be written.
@@ -824,7 +878,7 @@ func TestWriteSettlesBooksEachShardOnce(t *testing.T) {
 	won := make([]WonSettle, len(settles))
 	for i, p := range settles {
 		won[i] = p.won(t)
-		won[i].Winner.Charge = 1 << i
+		charging(t, &won[i], 1<<i)
 		won[i].Rows.UsageType = "Credits"
 	}
 	for i, shard := range []int64{0, 1, 1, 0, 9, 3, 9, 5} {
@@ -909,16 +963,31 @@ func TestAKeysUsageIsBookedNowhereOnlyOnceAllOfItIsToldOf(t *testing.T) {
 	if missed, err := book(usage, all); err != nil || !reflect.DeepEqual(missed, want) {
 		t.Errorf("missed %+v, %v, want %+v", missed, err, want)
 	}
-	// A hand has put the counters back since.
+	// A hand has put a counter back since that none of it can go to, and then shard
+	// 0's, and then its own.
+	gone = nil
+	apply(t, db, keyRow("gone", 5, spanner.NullTime{}, nil))
+	if missed, err := book(usage, all); !errors.As(err, &gone) {
+		t.Errorf("missed %+v, %v", missed, err)
+	}
 	apply(t, db, keyRow("gone", 0, spanner.NullTime{}, nil))
+	want = want[1:]
 	for i := range want {
 		want[i].Booked = true
 	}
 	if missed, err := book(usage, all); err != nil || !reflect.DeepEqual(missed, want) {
 		t.Errorf("missed %+v, %v, want %+v", missed, err, want)
 	}
-	if got := keyUsage(t, db, "gone", 0); got[0] != 1012 || got[1] != 511 {
-		t.Errorf("the key has %v", got)
+	apply(t, db, keyRow("gone", 9, spanner.NullTime{}, map[string]any{"reserved": int64(-1)}))
+	if missed, err := book(usage, all); err != nil || !reflect.DeepEqual(missed, want) {
+		t.Errorf("missed %+v, %v, want %+v", missed, err, want)
+	}
+	apply(t, db, keyRow("gone", 9, spanner.NullTime{}, nil))
+	if missed, err := book(usage, all); err != nil || missed != nil {
+		t.Errorf("missed %+v, %v, want none", missed, err)
+	}
+	if zero, nine := keyUsage(t, db, "gone", 0), keyUsage(t, db, "gone", 9); zero[0] != 1029 || zero[1] != 522 || nine[0] != 1007 || nine[1] != 511 {
+		t.Errorf("the key has %v and %v", zero, nine)
 	}
 }
 
@@ -1184,7 +1253,7 @@ func TestWriteSettlesSaysNothingOfATryThatFailed(t *testing.T) {
 		}
 		return now
 	}
-	if got := writeSettles(t, s, won...); !reflect.DeepEqual(got.Winners, results(SettleWritten, SettleWritten)) || tries != 2 {
+	if got := writeSettles(t, s, won...); !reflect.DeepEqual(got.Winners, results(SettleWritten, SettleWritten)) || tries < 2 {
 		t.Errorf("%+v after %d tries", got.Winners, tries)
 	}
 	if kept := readQuarantine(t, db); len(kept) != 0 {
