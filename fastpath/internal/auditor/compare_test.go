@@ -228,24 +228,28 @@ func newCompareFixture(now time.Time) *compareFixture {
 	return f
 }
 
-// heldTest is what the lease held for every request of these tests: less than
+// heldTest is what the lease held for every request of these tests: no more than
 // the request's own estimate, as it can be.
-const heldTest = 640
+const heldTest = 90
 
 // sealFor and openTest are the envelopes of these tests, which name what they
 // were sealed for in the clear, but for what was held and the end of life: every
-// record of these tests has that one, cut to what Python's time holds.
+// record of these tests has that one, cut to what Python's time holds. One for a
+// request that streams ends in streamsToo.
 func sealFor(leaseAuth string, lease store.LeaseRef) string {
 	return strings.Join([]string{"SEALED", leaseAuth, lease.Workspace, lease.LeaseID}, "|")
 }
 
+const streamsToo = "|streams"
+
 func openTest(sealed string) (SealedHold, bool) {
+	sealed, stream := strings.CutSuffix(sealed, streamsToo)
 	parts := strings.Split(sealed, "|")
 	if len(parts) != 4 || parts[0] != "SEALED" {
 		return SealedHold{}, false
 	}
 	return SealedHold{Auth: parts[1], Lease: store.LeaseRef{Workspace: parts[2], LeaseID: parts[3]},
-		Estimate: heldTest, EndOfLife: time.Date(2026, 10, 14, 14, 0, 0, 999, time.UTC)}, true
+		Estimate: heldTest, Stream: stream, EndOfLife: time.Date(2026, 10, 14, 14, 0, 0, 999, time.UTC)}, true
 }
 
 func (f *compareFixture) comparer(t *testing.T, self string, changes ...func(*CompareConfig)) *Comparer {
@@ -333,6 +337,7 @@ type counted struct {
 	fields                                                                 string
 	harmless, recordMissing, rowMissing, short                             int
 	reaps, refunds, releases, timed, untimed, over30s, over2m, p99, maxLag int
+	shortTimed, shortLate                                                  int
 	untold                                                                 int
 	incomplete                                                             bool
 }
@@ -350,11 +355,12 @@ func (c counted) line() string {
 	}
 	return fmt.Sprintf("fastpath record compare: window_start=%s window_end=%s settles=%d compared=%d equal=%d "+
 		"differing=%d diff_fields=%s harmless=%d harmless_names=%s record_missing=%d row_missing=%d short=%d "+
-		"reaps=%d refunds=%d releases=%d timed=%d untimed=%d over_30s=%d over_2m=%d p99_ms=%d max_ms=%d untold=%d complete=%t",
+		"reaps=%d refunds=%d releases=%d timed=%d untimed=%d over_30s=%d over_2m=%d p99_ms=%d max_ms=%d "+
+		"short_timed=%d short_over_30s=%d untold=%d complete=%t",
 		c.start.Format(time.RFC3339), c.end.Format(time.RFC3339), c.settles, c.compared, c.equal,
 		c.differing, cmp.Or(c.fields, "none"), c.harmless, named, c.recordMissing, c.rowMissing, c.short,
 		c.reaps, c.refunds, c.releases, c.timed, c.untimed, c.over30s, c.over2m, c.p99, c.maxLag,
-		c.untold, !c.incomplete)
+		c.shortTimed, c.shortLate, c.untold, !c.incomplete)
 }
 
 // one is a window of one settle, timed at 5 seconds.
@@ -405,8 +411,8 @@ func nullable(p *string) spanner.NullString {
 func text(s string) spanner.NullString { return spanner.NullString{StringVal: s, Valid: true} }
 
 // wonWork is a settle's pending work: its record's digest, and when a front
-// door published it, if it says, with the origin that a full one is sent with.
-func wonWork(body []byte, began time.Time) json.RawMessage {
+// door published it, if it says, with the origin that a full one was sent with.
+func wonWork(body []byte, began time.Time, origin string) json.RawMessage {
 	digest := sha256.Sum256(body)
 	work := Work{V: 1, Estimate: heldTest, Digest: digest[:], PublishBegan: began}
 	if !began.IsZero() {
@@ -414,7 +420,7 @@ func wonWork(body []byte, began time.Time) json.RawMessage {
 		work.PublishAcked = began.Add(time.Millisecond)
 	}
 	if !began.IsZero() && bytes.Contains(body, []byte(`"v":`)) {
-		work.Origin = "older"
+		work.Origin = origin
 	}
 	return encoded(work)
 }
@@ -519,7 +525,7 @@ func (s *fakeCompareStore) won(leaseAuth, body string, began time.Time) {
 	for _, p := range s.packs {
 		for i, w := range p.Winners {
 			if w.AuthorizationID == leaseAuth {
-				p.Winners[i].Work = wonWork([]byte(body), began)
+				p.Winners[i].Work = wonWork([]byte(body), began, "older")
 				s.records[leaseAuth] = store.LeaseRecord{AuthorizationID: leaseAuth, Kind: "generation", Ref: p.Ref, Outcome: "settled",
 					Cost: spanner.NullInt64{Int64: w.Charge, Valid: true}, WinnerDigest: digest[:], BootBinding: bootOf([]byte(body)),
 					Body: []byte(body)}
@@ -597,9 +603,12 @@ func (f *compareFixture) wantDiffs(t *testing.T, subject string, fields ...strin
 }
 
 func TestCompareFindsEveryVectorEqual(t *testing.T) {
+	origins := map[string]bool{}
 	for _, vc := range loadFullRecordVectors(t) {
 		t.Run(vc.Name, func(t *testing.T) {
-			f := onlySettle(t, vc.Record, func(_ *compareFixture, rec vectorRecord) {
+			f := onlySettle(t, vc.Record, func(f *compareFixture, rec vectorRecord) {
+				origins[vc.Origin] = true
+				f.store.packs[0].Winners[0].Work = wonWork([]byte(f.store.body("lease-1")), compareBegan, vc.Origin)
 				if got := generationIDForAuthorization(rec.AuthorizationID); got != rec.Generation.GenerationID {
 					t.Fatalf("generationIDForAuthorization(%q) = %q, want %q", rec.AuthorizationID, got, rec.Generation.GenerationID)
 				}
@@ -620,6 +629,10 @@ func TestCompareFindsEveryVectorEqual(t *testing.T) {
 			})
 			f.want(t, one(counted{compared: 1, equal: 1}))
 		})
+	}
+
+	if !maps.Equal(origins, map[string]bool{"older": true, "sync": true, "async_v1": true, "drain": true}) {
+		t.Errorf("the vectors' origins are %v", origins)
 	}
 
 	// Spanner's PARSE_JSON writes raw UTF-8, not ASCII escapes, and its own
@@ -961,28 +974,100 @@ func TestCompareReportsEachFieldOfARow(t *testing.T) {
 		attributed(m{"tags": m{"a": "b"}}, m{"tags": m{}}, "record.generation.payload.tags")
 		attributed(m{"region": "r-1", "finalized_region": "r-2"}, m{"region": "r-2"}, "record.generation.payload.region")
 		attributed(m{"region": nil, "finalized_region": nil}, m{"region": nil})
-		attributed(m{"custom_model_id": "c-1", "user_provided_model_id": "u-1"}, m{"custom_model_id": "c-1"})
-		attributed(m{"custom_model_id": "c-1", "user_provided_model_id": "u-1"}, m{"custom_model_id": "u-1"},
-			"record.generation.payload.custom_model_id")
-		for _, none := range []any{nil, "", "gone"} {
-			attributed(m{"custom_model_id": none, "user_provided_model_id": "u-1"}, m{"custom_model_id": "u-1"})
-			attributed(m{"custom_model_id": none, "user_provided_model_id": "u-1"}, m{"custom_model_id": nil},
-				"record.generation.payload.custom_model_id")
+	})
+
+	// A lease admits nothing that another than the customer is owed for, or
+	// that is priced by more than its tokens, though every copy agrees.
+	t.Run("what_no_lease_admits", func(t *testing.T) {
+		for which, members := range map[string]map[string][]any{
+			"authorization": {
+				"key_reserved_microdollars": {1, -1, "", "0", false}, "app_markup_basis_points": {1, "0"},
+				"custom_model_markup_basis_points": {1, "0"}, "rampart_fee_basis_points": {1, json.Number("0.0")},
+				"additional_cost_reservation_microdollars": {1, []any{}}, "native_batch_eligible": {true, 0, ""},
+				"settlement": {"home", 0}, "custom_model_id": {secret, 0}, "user_provided_model_id": {secret, false},
+			},
+			"generation": {"app_markup_microdollars": {1, -1, "0"}, "custom_model_markup_microdollars": {1, "0"},
+				"custom_model_id": {secret, 0}},
+		} {
+			for member, wrong := range members {
+				for _, v := range wrong {
+					onlySettle(t, older, inBoth(which, func(p map[string]any) { p[member] = v })).
+						wantDiffs(t, subject, "record."+which+".payload."+member)
+				}
+				right := []any{nil}
+				switch member {
+				case "native_batch_eligible":
+					right = append(right, false)
+				case "settlement":
+					right = append(right, "", "local")
+				case "custom_model_id", "user_provided_model_id":
+					right = append(right, "")
+				default:
+					right = append(right, 0)
+				}
+				for _, v := range right {
+					onlySettle(t, older, inBoth(which, func(p map[string]any) { p[member] = v })).
+						want(t, one(counted{compared: 1, equal: 1}))
+				}
+				onlySettle(t, older, inBoth(which, func(p map[string]any) { delete(p, member) })).
+					want(t, one(counted{compared: 1, equal: 1}))
+			}
 		}
 	})
 
-	// What served the request is finalized, though another was admitted.
-	for _, member := range []string{"model", "provider"} {
-		t.Run("another_served/"+member, func(t *testing.T) {
-			finalized := map[string]string{"model": "finalized_model_id", "provider": "finalized_provider"}[member]
-			served := inBoth("generation", func(p map[string]any) { p[member] = "another" })
+	// What served the request is finalized, though another came first of those
+	// it was admitted to; and it is one of them.
+	t.Run("another_served", func(t *testing.T) {
+		served := func(model, provider string, endpoints any, fields ...string) {
+			t.Helper()
+			f := onlySettle(t, older, func(f *compareFixture, rec vectorRecord) {
+				inBoth("generation", func(p map[string]any) { p["model"], p["provider"] = model, provider })(f, rec)
+				inBoth("authorization", func(p map[string]any) {
+					p["finalized_model_id"], p["finalized_provider"], p["candidate_endpoint_ids"] = model, provider, endpoints
+				})(f, rec)
+			})
+			if len(fields) == 0 {
+				f.want(t, one(counted{compared: 1, equal: 1}))
+			} else {
+				f.wantDiffs(t, subject, fields...)
+			}
+		}
+		const first, model, provider = "fixture-lab/model-v1@fixture-provider/prepaid", "lab/m:v2", "other"
+		const candidates = "record.authorization.payload.candidate_endpoint_ids"
+		served(model, provider, []any{first, "lab/m:v2@other/prepaid"})
+		served(model, provider, []any{first, "lab/m:v2@other/byok"})
+		// The one it was admitted to first need not be listed again.
+		for _, none := range []any{nil, []any{}} {
+			served("fixture-lab/model-v1", "fixture-provider", none)
+			served(model, provider, none, candidates)
+		}
+		for _, other := range []any{"lab/m:v2@others/prepaid", "lab/m:v2@other", "lab/m@other/prepaid", "a-lab/m:v2@other/prepaid", 1} {
+			served(model, provider, []any{first, other}, candidates)
+		}
+		served(model, "fixture-provider", []any{first, "lab/m:v2@other/prepaid"}, candidates)
+		served("fixture-lab/model-v1", provider, []any{first, "lab/m:v2@other/prepaid"}, candidates)
+		for member, finalized := range map[string]string{"model": "finalized_model_id", "provider": "finalized_provider"} {
 			onlySettle(t, older, func(f *compareFixture, rec vectorRecord) {
-				served(f, rec)
 				inBoth("authorization", func(p map[string]any) { p[finalized] = "another" })(f, rec)
-			}).want(t, one(counted{compared: 1, equal: 1}))
-			onlySettle(t, older, served).wantDiffs(t, subject, "record.authorization.payload."+finalized)
-		})
-	}
+			}).wantDiffs(t, subject, "record.authorization.payload."+finalized)
+			onlySettle(t, older, inBoth("generation", func(p map[string]any) { p[member] = "another" })).
+				wantDiffs(t, subject, "record.authorization.payload."+finalized, candidates)
+		}
+	})
+
+	// A request id has the gateway's form in every copy, or is in none.
+	t.Run("a_request_id_of_another_form", func(t *testing.T) {
+		for _, id := range []any{"", "rlog_", "rlog_0123456789ABCDEF0123456789abcdef", "log_0123456789abcdef0123456789abcdef", " rlog_0123456789abcdef0123456789abcdef",
+			"rlog_0123456789abcdef0123456789abcde", "rlog_0123456789abcdef0123456789abcdef0", "rlog_0123456789abcdef0123456789abcdef\n", secret} {
+			onlySettle(t, older, func(f *compareFixture, rec vectorRecord) {
+				put := func(p map[string]any) { p["gateway_request_id"] = id }
+				inBoth("generation", put)(f, rec)
+				inBoth("authorization", put)(f, rec)
+				f.store.write("lease-1", edited(t, f.store.body("lease-1"), func(r map[string]any) { put(part(r, "authorization")) }))
+				auth(func(r *store.CompareAuthRow) { r.GatewayRequestID = text(id.(string)) })(f, rec)
+			}).wantDiffs(t, subject, "record.authorization.gateway_request_id", "record.generation.payload.gateway_request_id")
+		}
+	})
 
 	// An authorization admitted without a request id takes its generation's.
 	t.Run("a_request_id_only_the_generation_has", func(t *testing.T) {
@@ -990,7 +1075,7 @@ func TestCompareReportsEachFieldOfARow(t *testing.T) {
 		if rec := parseVector(t, sync); rec.Authorization.GatewayRequestID != nil {
 			t.Fatalf("it has %s", *rec.Authorization.GatewayRequestID)
 		}
-		onlySettle(t, sync, inBoth("generation", func(p map[string]any) { p["gateway_request_id"] = secret })).
+		onlySettle(t, sync, inBoth("generation", func(p map[string]any) { p["gateway_request_id"] = "rlog_0123456789abcdef0123456789abcdef" })).
 			wantDiffs(t, "gwa-vec-sync lease_auth=lease-1", "record.authorization.payload.gateway_request_id")
 	})
 
@@ -1379,7 +1464,7 @@ func TestCompareHoldsTheLeasesRowToThePack(t *testing.T) {
 		}
 	}
 	onlySettle(t, older, func(f *compareFixture, _ vectorRecord) { f.store.write("lease-1", short) }).
-		want(t, one(counted{short: 1}))
+		want(t, one(counted{short: 1, shortTimed: 1}))
 
 	// A wrong answer is told beside the rows that it reached: here a repeat was
 	// told 201, so Python settled for that, and wrote no generation.
@@ -1790,7 +1875,8 @@ func settleRecord(authID string) string {
 				"workspace_id": "ws-1", "key_hash": "k-1", "credit_reservation_id": reservation, "settled": true,
 				"finalization_outcome": "settled", "finalized_cost_microdollars": 10, "estimated_microdollars": 100,
 				"finalized_usage_type": "Credits", "finalized_generation_id": genID, "model_id": "m", "provider": "p",
-				"usage_type": "Credits", "finalized_model_id": "m", "finalized_provider": "p", "finalized_input_tokens": 1,
+				"endpoint_id": "m@p/prepaid",
+				"usage_type":  "Credits", "finalized_model_id": "m", "finalized_provider": "p", "finalized_input_tokens": 1,
 				"finalized_output_tokens": 2, "finalized_reasoning_tokens": 0, "finalized_cached_input_tokens": 0}))},
 		"generation": map[string]any{"generation_id": genID, "workspace_id": "ws-1", "key_hash": "k-1", "created_at": at,
 			"payload": string(encoded(map[string]any{"id": genID, "created_at": at, "workspace_id": "ws-1", "key_hash": "k-1",
@@ -1832,7 +1918,7 @@ func TestCompareCountsKindsMissingAndShort(t *testing.T) {
 		{AuthorizationID: "rp-1", Kind: "reap"}, {AuthorizationID: "rp-2", Kind: "reap", Charge: 1},
 		{AuthorizationID: "rf-1", Kind: "refund"}, {AuthorizationID: "rf-2", Kind: "refund"},
 		{AuthorizationID: "rf-3", Kind: "refund"}, {AuthorizationID: "rl-1", Kind: "release"},
-		{AuthorizationID: "a-no-rec", Kind: "settle", Charge: 5, Work: wonWork(nil, compareBegan)},
+		{AuthorizationID: "a-no-rec", Kind: "settle", Charge: 5, Work: wonWork(nil, compareBegan, "")},
 		{AuthorizationID: "a-neither", Kind: "settle", Charge: 5, Work: json.RawMessage(`{"v":1}`)},
 		{AuthorizationID: "a-no-work", Kind: "settle", Charge: 10, Work: json.RawMessage(`{"v":1}`)},
 		{AuthorizationID: "a-short", Kind: "settle", Charge: 5}, {AuthorizationID: "a-load", Kind: "settle", Charge: 5},
@@ -1849,7 +1935,7 @@ func TestCompareCountsKindsMissingAndShort(t *testing.T) {
 	f.comparer(t, "node-a").round(context.Background())
 	f.want(t, counted{settles: 13, compared: 3, equal: 1, differing: 2, recordMissing: 2, rowMissing: 6, short: 2,
 		fields: "authorization.finalization_outcome=1,authorization.finalized_cost_microdollars=1,record.v=1,winner.work=2",
-		reaps:  2, refunds: 3, releases: 1, timed: 11, untimed: 2, p99: 5000, maxLag: 5000}.line(),
+		reaps:  2, refunds: 3, releases: 1, timed: 11, untimed: 2, p99: 5000, maxLag: 5000, shortTimed: 2}.line(),
 		compareAlert{"a-no-auth row_missing=authorization", AlertRecordCompareDiff},
 		compareAlert{"a-open-auth row_missing=authorization_unsettled", AlertRecordCompareDiff},
 		compareAlert{"a-no-res row_missing=reservation", AlertRecordCompareDiff},
@@ -2067,7 +2153,10 @@ func TestCompareHoldsAnAdmissionToWhatALeaseAdmits(t *testing.T) {
 			func(r *store.CompareReservationRow) { r.HoldUsageType = text("BYOK") })).
 			wantDiffs(t, subject, "record.authorization.payload.usage_type")
 	})
-	for estimate, fields := range map[int64][]string{-1: {"record.estimate"}, 0: nil} {
+	// The lease held no more than the request's own estimate.
+	const estimated = "record.authorization.payload.estimated_microdollars"
+	for estimate, fields := range map[int64][]string{-1: {"record.estimate", estimated}, 0: {estimated}, heldTest - 1: {estimated},
+		heldTest: nil, heldTest + 1: nil} {
 		t.Run(fmt.Sprintf("an_estimate_of_%d", estimate), func(t *testing.T) {
 			f := onlySettle(t, older, everywhere(func(r map[string]any) { r["estimate"] = estimate },
 				func(p map[string]any) { p["estimated_microdollars"] = estimate },
@@ -2081,6 +2170,53 @@ func TestCompareHoldsAnAdmissionToWhatALeaseAdmits(t *testing.T) {
 	}
 }
 
+// A stream is on a lease as Stage D lets it in, with its prices frozen, and no
+// other request is one of those: what the envelope was sealed for says which.
+func TestCompareHoldsAStreamToStageD(t *testing.T) {
+	older := loadFullRecordVectors(t)[0].Record
+	const payload = "record.authorization.payload."
+	for _, tc := range []struct {
+		name   string
+		stream bool
+		reason any
+		prices any
+		fields []string
+	}{
+		{"a_stream", true, "ok", `{"v":1}`, nil},
+		{"a_stream_with_no_reason", true, nil, `{"v":1}`, []string{payload + "stage_d_reason"}},
+		{"a_stream_kept_out", true, "stage_d_disabled", `{"v":1}`, []string{payload + "stage_d_reason"}},
+		{"a_stream_with_no_prices", true, "ok", nil, []string{payload + "pricing_snapshot"}},
+		{"a_stream_with_empty_prices", true, "ok", "", []string{payload + "pricing_snapshot"}},
+		{"no_stream", false, "not_streaming", nil, nil},
+		{"no_stream_with_its_prices_frozen", false, "estimated_usage", `{"v":1}`, nil},
+		{"no_stream_let_in_as_one", false, "ok", `{"v":1}`, []string{payload + "stage_d_reason"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := onlySettle(t, older, func(f *compareFixture, rec vectorRecord) {
+				row := f.store.auths[rec.AuthorizationID]
+				put := func(p map[string]any) {
+					p["stage_d_reason"], p["pricing_snapshot"] = tc.reason, tc.prices
+					if tc.stream {
+						p["fastpath_envelope"] = p["fastpath_envelope"].(string) + streamsToo
+					}
+				}
+				f.store.write("lease-1", edited(t, f.store.body("lease-1"),
+					func(r map[string]any) { inPayload(t, r, "authorization", put) }))
+				row.Payload.StringVal = edited(t, row.Payload.StringVal, put)
+				if prices, ok := tc.prices.(string); ok {
+					row.PricingSnapshot = text(prices)
+				}
+				f.store.auths[rec.AuthorizationID] = row
+			})
+			if tc.fields == nil {
+				f.want(t, one(counted{compared: 1, equal: 1}))
+			} else {
+				f.wantDiffs(t, "gwa-vec-older lease_auth=lease-1", tc.fields...)
+			}
+		})
+	}
+}
+
 // What the winner says the lease held is what its envelope was sealed for, and
 // not the request's own estimate, which can be more.
 func TestCompareHoldsWhatTheLeaseHeldToTheEnvelope(t *testing.T) {
@@ -2088,7 +2224,7 @@ func TestCompareHoldsWhatTheLeaseHeldToTheEnvelope(t *testing.T) {
 	if estimate := admission(t, parseVector(t, older).Authorization.Payload).Estimate; estimate == heldTest {
 		t.Fatal("the request's estimate is what the lease held")
 	}
-	for _, held := range []int64{0, heldTest - 1, heldTest + 1, 1000} {
+	for _, held := range []int64{0, heldTest - 1, heldTest + 1, 640} {
 		onlySettle(t, older, func(f *compareFixture, _ vectorRecord) {
 			work := &f.store.packs[0].Winners[0].Work
 			*work = bytes.Replace(*work, []byte(fmt.Sprintf(`"est":%d`, heldTest)), []byte(fmt.Sprintf(`"est":%d`, held)), 1)
@@ -2323,7 +2459,7 @@ func TestCompareTakesNoOtherRecordForAShortOne(t *testing.T) {
 		return f
 	}
 	for _, body := range []string{python, load} {
-		run(body).want(t, one(counted{short: 1}))
+		run(body).want(t, one(counted{short: 1, shortTimed: 1}))
 	}
 	for _, tc := range []struct{ body, old, new, field string }{
 		// Each settle has a generation, and each request its boot.
@@ -2422,9 +2558,9 @@ func TestCompareHoldsTheOriginToTheRecord(t *testing.T) {
 	run(older, "", compareBegan).wantDiffs(t, "gwa-vec-older lease_auth=lease-1", "winner.origin")
 	// An owner that keeps no origin keeps no time.
 	run(older, "", time.Time{}).want(t, counted{settles: 1, compared: 1, equal: 1, untimed: 1}.line())
-	run(short, "", compareBegan).want(t, one(counted{short: 1}))
+	run(short, "", compareBegan).want(t, one(counted{short: 1, shortTimed: 1}))
 	run(short, "older", compareBegan).wantDiffs(t, "lease-1", "winner.origin")
-	run(`{"boot":"AAAA","charge":200,"request":"r-1"}`, "sync", compareBegan).want(t, one(counted{short: 1}))
+	run(`{"boot":"AAAA","charge":200,"request":"r-1"}`, "sync", compareBegan).want(t, one(counted{short: 1, shortTimed: 1}))
 }
 
 // When a hold should have ended is told by what the row says of it, so that is
@@ -2498,12 +2634,15 @@ func TestCompareHoldsARowsPayloadWhereTheRecordsCannotBeRead(t *testing.T) {
 				"reservation.idempotency_fingerprint"},
 			"model_id": {"authorization.model_id"}, "usage_type": {"authorization.usage_type", "authorization.payload.usage_type", "reservation.hold_usage_type"},
 			"region": {"record.generation.payload.region"}, "app_id": {"record.generation.payload.app_id"},
+			"settlement": nil, "app_markup_basis_points": nil,
 		},
 		"generation": {
 			"id": nil, "workspace_id": nil, "key_hash": nil, "total_cost_microdollars": nil, "usage_type": nil, "requested_model": nil,
 			"app_id": nil, "tags": nil, "custom_model_id": nil, "created_at": nil,
-			"region":            {"generation.payload.region", "record.authorization.payload.finalized_region"},
-			"model":             {"record.authorization.payload.finalized_model_id"},
+			"region": {"generation.payload.region", "record.authorization.payload.finalized_region"},
+			"model": {"record.authorization.payload.finalized_model_id",
+				"record.authorization.payload.candidate_endpoint_ids"},
+			"app_markup_microdollars": nil, "gateway_request_id": nil,
 			"tokens_prompt":     {"generation.payload.tokens_prompt", "record.authorization.payload.finalized_input_tokens"},
 			"tokens_completion": {"generation.payload.tokens_completion", "record.authorization.payload.finalized_output_tokens"},
 			"app":               {"record.benchmark", "generation.payload.synthetic"}, "synthetic": nil,
@@ -2713,10 +2852,25 @@ func TestCompareTimingAndLateAlert(t *testing.T) {
 	f.want(t, counted{settles: 105, compared: 105, equal: 105, timed: 103, untimed: 2, over30s: 73, over2m: 1,
 		p99: 120000, maxLag: 120001}.line(), compareAlert{"a-over2m lag_ms=120001", AlertRecordCompareLate})
 
+	// A short record is timed as any is, and counted apart too: 30 seconds
+	// exactly is late, and one that states no time is not timed.
+	shorts := newCompareFixture(compareNow)
+	for i, began := range []time.Time{done.Add(-time.Second), done.Add(-30*time.Second + time.Nanosecond), done.Add(-30 * time.Second),
+		done.Add(-time.Minute), {}} {
+		id := fmt.Sprintf("a-%d", i)
+		seedSettle(t, shorts.store, id, settleRecord(id), int64(i), done, began)
+		if i > 0 {
+			shorts.store.won(id, shortRecord(id, "ws-1", 10), began)
+		}
+	}
+	shorts.comparer(t, "node-a").round(context.Background())
+	shorts.want(t, counted{settles: 5, compared: 1, equal: 1, short: 4, timed: 4, untimed: 1, over30s: 2, p99: 60000, maxLag: 60000,
+		shortTimed: 3, shortLate: 2}.line())
+
 	// A settle is timed whatever became of its record and its rows.
 	late := onlySettle(t, settleRecord("a-gone"), func(f *compareFixture, _ vectorRecord) {
 		clear(f.store.records)
-		f.store.packs[0].Winners[0].Work = wonWork(nil, compareDone.Add(-3*time.Minute))
+		f.store.packs[0].Winners[0].Work = wonWork(nil, compareDone.Add(-3*time.Minute), "")
 	})
 	late.want(t, counted{settles: 1, recordMissing: 1, timed: 1, over30s: 1, over2m: 1, p99: 180000, maxLag: 180000}.line(),
 		compareAlert{"lease-1 lag_ms=180000", AlertRecordCompareLate}, compareAlert{"lease-1 record_missing", AlertRecordCompareDiff})
@@ -3390,7 +3544,7 @@ func newVectorDB(t *testing.T) *vectorDB {
 		v.bodies = append(v.bodies, body)
 		v.winners = append(v.winners, store.Winner{
 			AuthorizationID: leaseAuth, Kind: "settle", Charge: rec.Charge,
-			RecordID: fmt.Sprintf("o%d", i+1), Work: wonWork(body, vectorDone.Add(-5*time.Second)),
+			RecordID: fmt.Sprintf("o%d", i+1), Work: wonWork(body, vectorDone.Add(-5*time.Second), vc.Origin),
 		})
 		for _, stmt := range rows.Authorize {
 			admit = append(admit, stmt.statement(t, sealed, lease))

@@ -67,17 +67,24 @@ def test_near_ai_refresh_cutoff_and_missing_price_guard(
     # Missing prices hold only the affected row; retirement removes it even if
     # the stale direct registry and price API still advertise it.
     replacement = "z-ai/glm-5.3-flash"
-    rows = [_catalog_row(_SURVIVOR), _catalog_row(replacement), _catalog_row("unreviewed/model")]
+    gateway = {**_catalog_row(replacement), "is_ready": True}
+    rows = [_catalog_row(_SURVIVOR), gateway, _catalog_row("unreviewed/model")]
     rows.extend(
         _catalog_row(native) for _model, native, model_cutoff in _RETIRING
         if price_rows_present or model_cutoff != cutoff
     )
     endpoints = _endpoints(_SURVIVOR, *retiring_ids)
-    endpoints["endpoints"].append({
-        "domain": "glm-5-3-flash.completions.near.ai", "models": ["z-ai/glm-5.3-flash"],
-    })
 
     def respond(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == near_ai.GATEWAY_DETAIL_URL:
+            assert "authorization" not in request.headers
+            return httpx.Response(200, json={
+                "modelId": replacement,
+                "metadata": {
+                    "ownedBy": "nearai", "providerType": "vllm", "isReady": True,
+                    "attestationSupported": True, "verifiable": True,
+                },
+            })
         payload = {"data": rows} if str(request.url) == near_ai.CATALOG_URL else endpoints
         return httpx.Response(200, json=payload)
 
@@ -87,8 +94,8 @@ def test_near_ai_refresh_cutoff_and_missing_price_guard(
     monkeypatch.setattr(near_ai, "UPSTREAM_ID_MAP", dict(near_ai.UPSTREAM_ID_MAP))
     monkeypatch.setattr(near_ai, "MANIFEST_PATH", tmp_path / "near-ai.json")
     monkeypatch.setattr(near_ai, "_OPERATOR_HOLD_REASONS", {})
-    monkeypatch.setattr(near_ai, "_VERIFIED_DIRECT_MODELS", {
-        native: pair for native, pair in near_ai._VERIFIED_DIRECT_MODELS.items()
+    monkeypatch.setattr(near_ai, "_REVIEWED_MODELS", {
+        native: pair for native, pair in near_ai._REVIEWED_MODELS.items()
         if native in {*retiring_ids, _SURVIVOR, replacement}
     })
 
