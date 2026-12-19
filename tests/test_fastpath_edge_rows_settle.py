@@ -1162,10 +1162,9 @@ def _payload_with(**changes: Any) -> Corrupt:
 @pytest.mark.parametrize(
     ("corrupt", "scenario", "ignore", "diverges_at"),
     [
-        # Leased replay refuses an authorization whose payload reservation_id
-        # disagrees with the idempotency scope's reservation (503, fresh hold
-        # refunded) instead of answering 200 with credit_reservation_id=None.
-        (_drop_credit_reservation_id, "settle", (), "replay_same_key_and_body.status"),
+        # No read takes an authorization whose payload names another reservation
+        # than its column does, or none.
+        (_drop_credit_reservation_id, "settle", (), "disposition_open.status"),
         (_drop_credit_reservation_id, "refund", (), "refund."),
         (_drop_credit_reservation_id, "reap", (), "drain_after_expiry."),
         (_other_fingerprint, "settle", (), "replay_same_key_and_body.status"),
@@ -1178,7 +1177,7 @@ def _payload_with(**changes: Any) -> Corrupt:
         (_payload_with(receipt_fee_basis_points=25), "drain", (), "settle_undecided.status"),
         (_payload_with(receipt_fee_basis_points=25), "settle", (), "replay_same_key_and_body.body"),
     ],
-    ids=["drop_credit_reservation_id:replay", "drop_credit_reservation_id:refund",
+    ids=["drop_credit_reservation_id:read", "drop_credit_reservation_id:refund",
          "drop_credit_reservation_id:reap", "change_fingerprint:replay",
          "tags:activity", "tags:generation", "app_id:activity", "app_id:generation",
          "receipt_fee:settle", "receipt_fee:replay"],

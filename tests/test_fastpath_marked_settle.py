@@ -860,17 +860,25 @@ def test_a_row_that_the_auditor_would_not_write_by_is_never_asked_of_its_lease(
     {"reasoning_tokens": 2**63}, {"reasoning_tokens": 2**64 + 1}, {"elapsed_seconds": 1e300},
     {"elapsed_seconds": 1e308}, {"first_token_seconds": 1e308},
 ], ids=["past an INT64", "past what JSON keeps", "a time of 300 digits", "the longest time", "the longest first token"])
+@pytest.mark.parametrize("reaped", [False, True], ids=["open", "reaped at nothing"])
 def test_a_settle_whose_counts_no_row_can_hold_is_never_asked_of_its_lease(
-    lease: Lease, caplog: pytest.LogCaptureFixture, counts: dict[str, Any],
+    lease: Lease, caplog: pytest.LogCaptureFixture, counts: dict[str, Any], reaped: bool,
 ) -> None:
+    """Nor kept at no cost, where its hold was reaped with nothing delivered."""
     marked = Marked()
+    if reaped:
+        _ended(REAPED_AT, refunded=True)(marked.database.gateway_authorizations[marked.id])
+        marked.before = marked.held()
     assert _refused(marked, **counts).status_code == 503 and not lease.settles() and not marked.written()
     (told,) = [each.getMessage() for each in caplog.records if each.levelno == logging.ERROR]
-    assert told.endswith("why=numbers")
+    assert told == f"fastpath marked settle makes no generation that can be kept authorization_id={marked.id}"
+    if reaped:
+        marked.settle()
+        assert marked.row().finalized_generation_id is not None and len(marked.database.generation_records) == 1
 
 
 def test_the_numbers_that_the_auditor_can_write() -> None:
-    fits = fastpath_settle._numbers_fit
+    fits = fastpath_settle.numbers_fit
     assert fits({"a": [1, {"b": (2**63 - 1, -2**63, True, None, "9" * 40, 1e300, b"x")}]})
     for number in (2**63, -2**63 - 1, float("inf"), float("nan")):
         for held in (number, [number], {"a": {"b": [0, number]}}, (0, number)):
@@ -1123,23 +1131,33 @@ UNSEALED = [name for name in NOT_AS_WRITTEN if name.startswith("a payload of") o
     "no envelope", "an empty envelope", "no text for an envelope"}]
 
 
+# What says that a row is another request's, or another's, in one of its two places.
+NOT_ITS_OWN = {
+    **{name: NOT_AS_WRITTEN[name][0] for name in ("workspace_id", "key_hash", "reservation_id", "a payload's id")},
+    **{f"a payload's {name}": _payload(**{name: "another"}) for name in (
+        "workspace_id", "key_hash", "credit_reservation_id")},
+    "no payload's credit_reservation_id": _payload(credit_reservation_id=_GONE),
+}
+
+
 def test_an_unmarked_row_reads_as_it_did(lease: Lease) -> None:
     assert len(UNSEALED) == 11
     for name, (damage, _told) in NOT_AS_WRITTEN.items():
-        if name in UNSEALED:
+        if name in UNSEALED or name in NOT_ITS_OWN:
             continue
         marked = Marked(mark=None)
         damage(marked.database.gateway_authorizations[marked.id])
         assert marked.store.get_gateway_authorization(marked.id) is not None
 
 
-@pytest.mark.parametrize("name", UNSEALED)
-def test_a_leased_row_with_no_envelope_is_never_settled_as_an_ordinary_one(
-    lease: Lease, caplog: pytest.LogCaptureFixture, name: str,
+@pytest.mark.parametrize(
+    "damage", [NOT_AS_WRITTEN[name][0] for name in UNSEALED] + list(NOT_ITS_OWN.values()), ids=[*UNSEALED, *NOT_ITS_OWN])
+def test_a_leased_row_with_no_envelope_or_another_ones_name_is_never_settled(
+    lease: Lease, caplog: pytest.LogCaptureFixture, damage: Any,
 ) -> None:
     """Its column says that a lease holds its money, and the workspace would be
-    charged for it beside the lease. Its intent waits for the row to be mended."""
-    damage, _told = NOT_AS_WRITTEN[name]
+    charged for it beside the lease, as another row's hold would be given back for
+    it. Its intent waits for the row to be mended, however often it is tried."""
     unmarked = Marked(mark=None)
     damage(unmarked.database.gateway_authorizations[unmarked.id])
     unmarked.before = unmarked.held()
@@ -1152,12 +1170,20 @@ def test_a_leased_row_with_no_envelope_is_never_settled_as_an_ordinary_one(
     assert not unmarked.written()
     left, lease.down = Marked(mark=None), True
     assert left.settle()["disposition"] == "intent_durable"
-    damage(left.database.gateway_authorizations[left.id])
-    lease.down, lease.seen = False, []
     rows, credit = copy.deepcopy(left.database.gateway_authorizations), _credit(left.database)
-    assert _drain(left) == "pending"
-    assert left.database.gateway_authorizations == rows and _credit(left.database) == credit
+    damage(left.database.gateway_authorizations[left.id])
+    damaged = copy.deepcopy(left.database.gateway_authorizations)
+    lease.down, lease.seen = False, []
+    (intent,) = left.database.settle_outbox.values()
+    intent["attempts"] = 7
+    for _ in range(2):
+        assert _drain(left) == "pending"
+        (intent,) = left.database.settle_outbox.values()
+        assert intent["attempts"] == 7
+    assert left.database.gateway_authorizations == damaged and _credit(left.database) == credit
     assert not left.database.generation_records and not lease.seen
+    left.database.gateway_authorizations.update(rows)
+    assert _drain(left) == "done" and len(lease.settles()) == len(left.database.generation_records) == 1
 
 
 def test_a_settle_at_a_route_that_is_gone_lifts_no_hold_on_its_provider(

@@ -229,12 +229,17 @@ def as_decided(client: FrontDoorClient | None, authorization: GatewayAuthorizati
 
 
 def _frozen_generation(authorization: GatewayAuthorization, intent: SettleOutboxRow) -> Generation:
-    """The generation that an intent drain would build, from frozen facts alone."""
+    """The generation that an intent drain would build, from frozen facts alone,
+    and that a row can hold."""
     from trusted_router.services.settle_outbox_apply import frozen_generation_for_row
 
-    generation = frozen_generation_for_row(authorization, intent)
-    if generation is None:
-        raise Undecided("settle: its frozen inputs make no generation")
+    try:
+        generation = frozen_generation_for_row(authorization, intent)
+    except OverflowError:  # a time that has no whole number of milliseconds
+        generation = None
+    if generation is None or not fastpath_settle.numbers_fit(vars(generation)):
+        logger.error("fastpath marked settle makes no generation that can be kept authorization_id=%s", authorization.id)
+        raise Undecided("settle: its frozen inputs make no generation that can be kept")
     return generation
 
 

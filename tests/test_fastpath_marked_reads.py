@@ -260,25 +260,14 @@ def test_another_customers_settlement_is_told_of_as_one_that_is_not_there(
     assert told("auth-v1.settle") == nobodys
     asks["by"] = _principal("ws-v1", held.key)
     assert told("auth-v1.settle")[0] == 503
-    # An intent of a row from before rows had columns of their own: its owner's
-    # status reads that too, and nobody else's does.
-    held.database.gateway_authorizations.clear()
-    asks["by"] = _principal("ws-other", held.key)
+    # An intent with no row is told of as none, to its own workspace too, and so is
+    # each to another key of it.
+    for rows in (held.database.gateway_authorizations, {}):
+        asks["by"] = _principal("ws-v1", "another")
+        held.database.gateway_authorizations = rows
+        assert told("auth-v1.settle") == nobodys
+    asks["by"] = _principal("ws-v1", held.key)
     assert told("auth-v1.settle") == nobodys
-
-
-def test_a_settlement_of_a_row_from_before_its_columns_is_read_by_its_intent(env: Any, door: Door) -> None:
-    held = Held(env, fastpath_mark=None)
-    assert held.ask("async_v1")[0] == 202
-    told = _status(held)
-    assert told["settlement_status"] == "pending"
-    held.store.api_keys._io.write_entity("gateway_authorization", "auth-v1", held.row())
-    held.database.gateway_authorizations.clear()
-    assert _status(held) == told
-    held.database.settle_outbox.clear()
-    with pytest.raises(HTTPException) as caught:
-        _status(held)
-    assert caught.value.status_code == 404
 
 
 def test_an_envelope_that_is_not_its_rows_is_told_of_and_leaves_it_pending(

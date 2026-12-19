@@ -580,7 +580,7 @@ func (c *settleCompare) settleRows(staged []string, shards int64) (*store.Settle
 
 // wholeNumbersFit is whether every whole number in v is an INT64. Spanner refuses the
 // JSON of one that it cannot keep, or makes a float of it, and so the commit that
-// has it (_numbers_fit in src/trusted_router/services/fastpath_settle.py).
+// has it (numbers_fit in src/trusted_router/services/fastpath_settle.py).
 func wholeNumbersFit(v any) bool {
 	fits := true
 	switch v := v.(type) {

@@ -5181,7 +5181,8 @@ def _settle_gateway_authorization(
 
     generation_id: str | None = None
     generation: Generation | None = None
-    if success:
+    # A marked row's is made of what an intent would say (fastpath_marked).
+    if success and not marked_row:
         generation = Generation.from_settle_body(
             authorization=authorization,
             provider_name=generation_provider_name,

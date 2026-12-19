@@ -471,13 +471,13 @@ def _unrecordable(authorization: GatewayAuthorization, generation: Generation | 
         "amounts": not authorization.key_reserved_microdollars and not authorization.rampart_fee_basis_points,
         "generation": generation is not None and generation.usage_type == UsageType.CREDITS
         and f"{generation.model}@{generation.provider}/prepaid" in authorization.candidate_endpoint_ids,
-        # Those of the settle's body are in the generation's.
-        "numbers": _numbers_fit(vars(authorization)) and _numbers_fit(vars(generation)),
+        # The generation's are held where it is made (fastpath_marked).
+        "numbers": numbers_fit(vars(authorization)),
     }
     return next((name for name, holds in held.items() if not holds), None)
 
 
-def _numbers_fit(value: Any) -> bool:
+def numbers_fit(value: Any) -> bool:
     """Whether a row can hold every number in it: a whole one that is an INT64, and a
     float that JSON has. The commit that writes the rows can fail on any other."""
     if isinstance(value, int):
@@ -486,7 +486,7 @@ def _numbers_fit(value: Any) -> bool:
         return math.isfinite(value)
     if isinstance(value, dict):
         value = value.values()
-    return not isinstance(value, Iterable) or isinstance(value, str | bytes) or all(map(_numbers_fit, value))
+    return not isinstance(value, Iterable) or isinstance(value, str | bytes) or all(map(numbers_fit, value))
 
 
 def let_in(authorization: GatewayAuthorization, intent: SettleOutboxRow) -> bool:

@@ -5,7 +5,6 @@ import datetime as dt
 import json
 import math
 import re
-import sys
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -2119,8 +2118,7 @@ class ProviderBenchmarkSample:
 
 
 def _seconds_to_milliseconds(value: float) -> int:
-    # A thousand times the longest time that JSON has is no number.
-    return max(1, int(round(min(max(float(value), 0.001) * 1000, sys.float_info.max))))
+    return max(1, int(round(max(float(value), 0.001) * 1000)))
 
 
 def _provider_from_model_id(model_id: str) -> str:

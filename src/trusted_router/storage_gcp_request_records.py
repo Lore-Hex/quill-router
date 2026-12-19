@@ -529,9 +529,6 @@ def _authorization_of(row: Any, *, require_reservation_match: bool) -> GatewayAu
     typed = dict(zip(AUTHORIZATION_READ_TYPED_COLUMNS, typed_values, strict=True))
     zero_reap_at = typed.get("zero_reap_at")
     zero_reap_at_str = _timestamp_string(zero_reap_at) if zero_reap_at is not None else None
-    typed_reservation_id = (
-        str(reservation_id) if reservation_id is not None else None
-    )
     if typed["lease_mark"] is not None:
         _hold_marked_row(payload, {
             "id": row_id, "workspace_id": workspace_id, "key_hash": key_hash,
@@ -551,22 +548,22 @@ def _authorization_of(row: Any, *, require_reservation_match: bool) -> GatewayAu
             raise AuthorizationDataError("a leased authorization has no envelope")
     if payload:
         decoded = _payload_members(payload)
+        # Which request a row is, whose, and which reservation is its own: each is
+        # written once with the row, in both places, and what ends it goes by them.
+        for column, held, member in (
+            ("authorization_id", row_id, "id"), ("workspace_id", workspace_id, "workspace_id"),
+            ("key_hash", key_hash, "key_hash"), ("reservation_id", reservation_id, "credit_reservation_id"),
+        ):
+            if decoded.get(member) != held:
+                raise AuthorizationDataError(f"authorization typed {column} disagrees with payload {member}")
         if require_reservation_match:
             if not isinstance(decoded["usage_type"], str):
                 raise AuthorizationDataError(
                     "authorization payload usage_type must be a string for reservation consistency check"
                 )
-            if row_id is None or not isinstance(decoded["id"], str) or decoded["id"] != str(row_id):
-                raise AuthorizationDataError(
-                    "authorization typed authorization_id disagrees with payload id"
-                )
         authorization = _authorization_from_payload(
             json.dumps(merge_authorization_typed_columns(decoded, typed))
         )
-        if require_reservation_match and typed_reservation_id != authorization.credit_reservation_id:
-            raise AuthorizationDataError(
-                "authorization typed reservation_id disagrees with payload credit_reservation_id"
-            )
         authorization.settled = bool(settled)
         authorization.created_at = _timestamp_string(created_at)
         authorization.zero_reap_at = zero_reap_at_str
