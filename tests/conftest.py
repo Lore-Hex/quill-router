@@ -551,6 +551,33 @@ def drain_budgets_stand_still():
 
 
 @pytest.fixture(autouse=True, scope='session')
+def what_is_here_already_is_waited_for():
+    """The app gives a request's body 30 s to arrive and a DNS lookup 5 s. A
+    test's client has sent its body and a test's lookup is a function, so only a
+    busy machine could make them late, and here neither limit runs out. A test
+    of one of them has asyncio back (tests/test_request_body_limit.py,
+    tests/test_user_model_rules.py)."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from trusted_router import request_body_limit
+    from trusted_router.services import safe_egress
+
+    async def wait_for(awaitable, timeout):
+        # One that is spent already ends at once, as asyncio.wait_for's does.
+        if timeout is not None and timeout <= 0:
+            awaitable.close()
+            raise TimeoutError
+        return await awaitable
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(request_body_limit, 'asyncio', SimpleNamespace(
+            get_running_loop=lambda: SimpleNamespace(time=lambda: 16.0), wait_for=wait_for))
+        patch.setattr(safe_egress, 'asyncio', SimpleNamespace(to_thread=asyncio.to_thread, wait_for=wait_for))
+        yield
+
+
+@pytest.fixture(autouse=True, scope='session')
 def front_door_default_clock():
     """A front door call's caller waits for its worker's answer for the call's
     budget, 1.5 s in most tests. Here it waits until the worker is done, and a
@@ -600,29 +627,18 @@ def no_worker_waits_longer_than_its_caller():
 
 @pytest.fixture(autouse=True)
 def deterministic_shadow_budgets(request, monkeypatch):
-    """Fake shadow I/O and TestClient bodies consume only injected time.
+    """Fake shadow I/O consumes only injected time.
 
-    Body-limit behavior has its own tests. Here in-memory ASGI receive must
-    finish independently of scheduler load, including the handler HTTP oracle.
     Do not patch the event loop's clock or process-wide asyncio/time objects.
     """
     name = request.node.path.name
     if request.node.path.parent.name != 'tests' or not (
             name.startswith('test_async_settle_shadow') or name in _SETTLE_HANDLER_BUDGET_FILES):
         return
-    from types import SimpleNamespace
-
-    from trusted_router import request_body_limit
-
     if name.startswith('test_async_settle_shadow'):
         request.getfixturevalue('shadow_witness_dates')
     if name in _SETTLE_HANDLER_BUDGET_FILES:
         _pin_settle_handler_budgets(monkeypatch)
-    async def receive_without_elapsed_budget(awaitable, timeout):
-        return await awaitable
-    monkeypatch.setattr(request_body_limit, 'asyncio', SimpleNamespace(
-        get_running_loop=lambda: SimpleNamespace(time=lambda: 16.0),
-        wait_for=receive_without_elapsed_budget))
 
 
 @pytest.fixture(scope='module', autouse=True)

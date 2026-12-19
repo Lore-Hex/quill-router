@@ -71,10 +71,11 @@ class FakeClock:
     def perf_counter(self) -> float:
         return self.monotonic()
 
-    def sleep(self, seconds: float) -> None:
+    def sleep(self, seconds: float, *, left: float | None = None) -> None:
+        """`left` is what another clock has not spent of it already."""
         with self._lock:
             self.sleeps.append(seconds)
-        self.spend(seconds)
+        self.spend(seconds if left is None else left)
 
     def spend(self, seconds: float, *others: FakeClock) -> None:
         """The calling thread waits so long: these clocks move for every
@@ -187,10 +188,11 @@ def _current_recorder() -> WaitRecorder | None:
     return _ACTIVE_WAITS.get(threading.current_thread())
 
 
-def _record_real_wait(seconds: float) -> None:
-    """A watched thread waited for real, by a name of its own for sleep()."""
+def _record_real_wait(seconds: float, counted: tuple[int, ...]) -> None:
+    """A watched thread waited for real: by a name of its own for sleep(), or
+    for another thread, which spent so long."""
     recorder = _current_recorder()
-    if recorder is not None:
+    if recorder is not None and id(recorder.clock) not in counted:
         with recorder._lock:
             recorder.waits.append(seconds)
 
@@ -430,9 +432,10 @@ def freeze_spanner_clock(
         if recorder is not None:
             recorder._on_sleep(seconds)
             return
+        began = metered_waits.mark()
         if time.sleep not in (_REAL_SLEEP, _wrap_sleep):
             time.sleep(seconds)
-        frozen.sleep(seconds)
+        frozen.sleep(seconds, left=seconds - metered_waits.spent_since(began))
 
     monkeypatch.setattr(
         storage_gcp_io,

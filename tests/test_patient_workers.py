@@ -4,14 +4,19 @@ wait for their worker hide no wait of the worker's own (tests/conftest.py)."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import functools
+import itertools
 import queue
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
+import anyio
 import pytest
 
+from tests import metered_waits
 from tests.real_time_free import (
     GUARD,
     FakeClock,
@@ -171,16 +176,30 @@ def test_a_worker_of_a_pool_counts_as_well() -> None:
         assert event.wait(0.5 * SHORT)
 
 
-def test_a_wait_before_the_worker_was_started_makes_its_answer_late() -> None:
-    event = PatientEvent()
+@pytest.mark.parametrize("start", ["a_thread", "a_new_worker", "an_idle_worker"])
+def test_a_wait_before_the_work_was_started_makes_its_answer_late(start: str) -> None:
+    event, read = PatientEvent(), []
+    with ThreadPoolExecutor(1) as pool:
+        if start == "an_idle_worker":
+            pool.submit(int).result()
 
-    def starts_it_late() -> None:
-        time.sleep(SHORT)
-        threading.Thread(target=event.set).start()
+        def starts_it_late() -> None:
+            time.sleep(SHORT)
+            clock = FakeClock(0.0)  # Made after the wait, which is none of its.
 
-    threading.Thread(target=starts_it_late).start()
-    assert not event.wait(0.5 * SHORT)
+            def work() -> None:
+                read.append(clock.monotonic())
+                event.set()
+
+            if start == "a_thread":
+                threading.Thread(target=work).start()
+            else:
+                pool.submit(work)
+
+        threading.Thread(target=starts_it_late).start()
+        assert not event.wait(0.5 * SHORT)
     assert len(take_late_answers()) == 1
+    assert read == [0.0]
 
 
 def test_a_fake_clock_moves_by_the_waits_of_the_thread_that_reads_it_alone() -> None:
@@ -280,6 +299,184 @@ def test_a_waiter_is_as_late_as_the_worker_it_waited_for() -> None:
     assert clock.monotonic() == pytest.approx(4 * SHORT, abs=SHORT / 1e3)
 
 
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_loop_is_as_late_as_the_work_it_gave_to_a_thread(fails: bool) -> None:
+    clock = FakeClock(0.0)
+
+    def work() -> None:
+        time.sleep(SHORT)
+        if fails:
+            raise ValueError
+
+    async def main() -> float:
+        # asyncio asks a future for its exception, and one that has one for nothing else.
+        done = await asyncio.gather(asyncio.to_thread(work), return_exceptions=True)
+        assert [type(answer) for answer in done] == [ValueError if fails else type(None)]
+        return clock.monotonic()
+
+    assert asyncio.run(main()) == SHORT
+
+
+def test_a_future_takes_its_outcome_by_name() -> None:
+    done, failed = Future(), Future()
+    done.set_result(result=1)
+    failed.set_exception(exception=ValueError())
+    assert done.result() == 1 and isinstance(failed.exception(), ValueError)
+
+
+@pytest.mark.parametrize("wait", [
+    lambda work: _started(threading.Thread(target=work)).join(),
+    lambda work: _in_a_pool(work).result(),
+    lambda work: _in_a_pool(work).exception(),
+    lambda work: _answer_after(work).wait(),
+], ids=["join", "result", "exception", "event"])
+def test_a_watched_thread_that_waits_for_another_has_waited_as_long(wait) -> None:
+    def work() -> None:
+        time.sleep(SHORT)
+        FakeClock()  # A moment between the two.
+        time.sleep(2 * SHORT)
+
+    with record_waits() as waits:
+        wait(work)
+        wait(int)
+    assert waits.waits == [SHORT, 2 * SHORT]
+
+
+def test_a_wait_that_the_watching_clock_has_spent_is_not_recorded_twice() -> None:
+    thread = threading.Thread(target=lambda: time.sleep(1.0))
+    with record_waits() as waits:
+        waits.watch(thread)
+        _started(thread).join()
+    assert waits.waits == [1.0] and waits.clock.monotonic() == 1001.375
+
+
+def _started(thread: threading.Thread) -> threading.Thread:
+    thread.start()
+    return thread
+
+
+def _in_a_pool(work) -> Future:
+    with ThreadPoolExecutor(1) as pool:
+        return pool.submit(work)
+
+
+@pytest.mark.parametrize("wait", [
+    lambda of: queue.Queue().get(timeout=of),
+    lambda of: _full_queue().put(1, timeout=of),
+    lambda of: threading.Semaphore(0).acquire(timeout=of),
+    lambda of: _on_condition(lambda ready: ready.wait_for(bool, of)),
+    lambda of: _on_condition(lambda ready: ready.wait_for(bool, timeout=of)),
+], ids=["get", "put", "acquire", "wait_for", "wait_for_by_name"])
+def test_a_wait_that_ran_out_was_all_of_its_timeout(wait, monkeypatch: pytest.MonkeyPatch) -> None:
+    """These ask the machine's clock how much is left each time that something
+    wakes them. Here it has moved on by most of the timeout at each look, as
+    when the thread is run late."""
+    clock, real = FakeClock(0.0), metered_waits._COND_WAIT
+    for_nothing = [True]
+    monkeypatch.setattr(
+        metered_waits, "_COND_WAIT", lambda self, timeout: for_nothing.pop() if for_nothing else real(self, timeout)
+    )
+    for module, name in ((queue, "time"), (threading, "_time")):
+        monkeypatch.setattr(module, name, functools.partial(next, itertools.count(0.0, 0.75 * SHORT)))
+    try:
+        assert not wait(SHORT)
+    except (queue.Empty, queue.Full):
+        pass
+    monkeypatch.undo()
+    assert not for_nothing
+    assert clock.monotonic() == SHORT
+
+
+def test_a_wait_that_ended_in_time_or_was_for_nothing_spends_nothing() -> None:
+    clock, full = FakeClock(0.0), _full_queue()
+    assert full.get(timeout=GUARD) == 1
+    full.put(1, timeout=GUARD)
+    with pytest.raises(queue.Full):
+        full.put(1, False, GUARD)
+    with pytest.raises(queue.Empty):
+        queue.Queue().get(False, GUARD)
+    assert threading.Semaphore(1).acquire(timeout=GUARD)
+    assert not threading.Semaphore(0).acquire(False)
+    assert _on_condition(lambda ready: ready.wait_for(lambda: True, GUARD))
+    assert clock.monotonic() == 0.0
+
+
+def _full_queue() -> queue.Queue:
+    full = queue.Queue(1)
+    full.put(1)
+    return full
+
+
+def _on_condition(wait) -> bool:
+    ready = threading.Condition()
+    with ready:
+        return wait(ready)
+
+
+@pytest.mark.parametrize("loop", [asyncio.new_event_loop, FakeTimeLoop])
+@pytest.mark.parametrize(("limit", "waits"), [
+    (lambda now: asyncio.timeout(SHORT), 1),
+    (lambda now: asyncio.timeout_at(now() + SHORT), 1),
+    (lambda now: _rescheduled(GUARD, lambda: now() + SHORT), 1),
+    (lambda now: _rescheduled(None, lambda: now() + SHORT), 1),
+    (lambda now: _rescheduled(SHORT, lambda: None), 0),
+    (lambda now: asyncio.timeout_at(now() - SHORT), 0),
+], ids=["timeout", "timeout_at", "shortened", "from_none", "taken_away", "over_already"])
+def test_a_loops_timer_is_as_long_as_it_was_asked_for(loop, limit, waits: int) -> None:
+    clock = FakeClock(0.0)
+
+    async def main() -> None:
+        now = asyncio.get_running_loop().time
+        with contextlib.suppress(TimeoutError):
+            async with limit(now):
+                if waits:
+                    await asyncio.Event().wait()
+                await asyncio.sleep(0)
+
+    asyncio.run(main(), loop_factory=loop)
+    assert clock.monotonic() == pytest.approx(waits * SHORT, rel=1e-2)
+
+
+def test_anyios_timer_spends_its_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AnyIO looks at the loop's time for itself; here that moves only while the
+    loop waits."""
+    clock, moved = FakeClock(0.0), [100.0]
+    monkeypatch.setattr(metered_waits, "_LOOP_TIME", lambda loop: moved[0])
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+        select = loop._selector.select
+
+        def skip(timeout: float | None = None):
+            moved[0] += timeout or 0.0
+            return select(0)
+
+        monkeypatch.setattr(loop._selector, "select", skip)
+        with anyio.move_on_after(2.0) as scope:
+            await asyncio.Event().wait()
+        assert scope.cancelled_caught
+
+    asyncio.run(main(), loop_factory=asyncio.SelectorEventLoop)
+    assert clock.monotonic() == 2.0
+
+
+@contextlib.asynccontextmanager
+async def _rescheduled(first: float | None, when):
+    async with asyncio.timeout(first) as limit:
+        limit.reschedule(when())
+        yield
+
+
+def test_a_loop_in_debug_mode_takes_no_coroutine_for_a_callback() -> None:
+    async def late() -> None: ...
+
+    async def main() -> None:
+        with pytest.raises(TypeError, match="call_at"):
+            asyncio.get_running_loop().call_at(0, late)
+
+    asyncio.run(main(), debug=True)
+
+
 @pytest.mark.parametrize("loop", [asyncio.new_event_loop, FakeTimeLoop])
 def test_a_fake_clock_moves_by_the_timers_of_its_threads_event_loop(loop) -> None:
     clock = FakeClock(0.0)
@@ -338,8 +535,13 @@ def test_a_tests_own_patch_of_time_is_what_spanner_code_gets(monkeypatch: pytest
     monkeypatch.setattr(time, "sleep", slept.append)
     storage_gcp_io.time.sleep(2.0)
     assert slept == [2.0] and storage_gcp_io.time.monotonic() == 1003.375
+    # One that spends the thread's time is not spent again.
+    other = FakeClock(0.0)
+    monkeypatch.setattr(time, "sleep", other.sleep)
+    storage_gcp_io.time.sleep(2.0)
+    assert (other.monotonic(), storage_gcp_io.time.monotonic(), frozen.sleeps) == (2.0, 1005.375, [1.0, 2.0, 2.0])
     monkeypatch.setattr(time, "monotonic", lambda: 7.0)
-    assert storage_gcp_io.time.monotonic() == 7.0 and storage_gcp_io.time.perf_counter() == 1003.375
+    assert storage_gcp_io.time.monotonic() == 7.0 and storage_gcp_io.time.perf_counter() == 1005.375
     monkeypatch.setattr(time, "perf_counter", lambda: 8.0)
     assert storage_gcp_io.time.perf_counter() == 8.0
 

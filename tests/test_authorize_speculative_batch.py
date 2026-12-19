@@ -309,7 +309,7 @@ def configured_sdk(
     from contextlib import nullcontext
     from unittest.mock import Mock
 
-    from google.cloud.spanner_v1 import session, snapshot, transaction
+    from google.cloud.spanner_v1 import _helpers, session, snapshot, transaction
     from google.cloud.spanner_v1.types import (
         CommitResponse,
         ExecuteBatchDmlResponse,
@@ -322,6 +322,9 @@ def configured_sdk(
 
     clock = [100.0]
     monkeypatch.setattr(io.time, 'monotonic', lambda: clock[0])
+    # The SDK counts its own retries' deadline on the wall clock.
+    for module in (session, _helpers):
+        monkeypatch.setattr(module, 'time', SimpleNamespace(**{**vars(module.time), 'time': lambda: clock[0]}))
     for module in (session, snapshot, transaction):
         monkeypatch.setattr(module, 'trace_call', lambda *a, **kw: nullcontext(Mock()))
         monkeypatch.setattr(module, 'MetricsCapture', lambda *a, **kw: nullcontext())

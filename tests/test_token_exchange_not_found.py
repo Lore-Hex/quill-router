@@ -121,7 +121,7 @@ def test_requests_during_the_first_read_wait_for_it_and_share_it() -> None:
         assert await asyncio.gather(first, *others) == [PAGE] * 21
         assert reads.count == 1
 
-    asyncio.run(scenario())
+    asyncio.run(scenario(), loop_factory=FakeTimeLoop)
 
 
 def test_requests_during_a_refresh_get_the_last_good_copy_without_waiting() -> None:
@@ -140,7 +140,7 @@ def test_requests_during_a_refresh_get_the_last_good_copy_without_waiting() -> N
         reads.release.set()
         assert await refresh == PAGE + b"<!-- v2 -->"
 
-    asyncio.run(scenario())
+    asyncio.run(scenario(), loop_factory=FakeTimeLoop)
 
 
 @pytest.mark.parametrize("timeout_override", [None, 0.05])

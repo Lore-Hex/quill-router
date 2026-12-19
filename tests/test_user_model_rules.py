@@ -272,9 +272,6 @@ def test_async_resolve_runs_off_the_event_loop(
             "socket",
             SimpleNamespace(**{**vars(socket), "getaddrinfo": slow_getaddrinfo}),
         )
-        # Remove the real resolver deadline so a slow executor thread cannot lose to it.
-        monkeypatch.setattr(safe_egress, "RESOLVE_TIMEOUT_SECONDS", None)
-
         began = loop.time()
         with loop.watch_executor() as executor_waits:
             task = asyncio.create_task(aresolve_public_or_reject("slow.example"))
@@ -320,6 +317,7 @@ def test_async_resolve_is_bounded_by_a_timeout(
 
     from trusted_router.services import safe_egress
 
+    monkeypatch.setattr(safe_egress, "asyncio", asyncio)  # With the deadline that conftest takes away.
     if timeout_override is None:
         assert safe_egress.RESOLVE_TIMEOUT_SECONDS == 5.0
     else:

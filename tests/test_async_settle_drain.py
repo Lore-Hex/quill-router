@@ -347,6 +347,7 @@ def test_publish_backlog_read_has_its_own_deadline_and_tag(fake_store, monkeypat
     store, db = fake_store
     seed(store, 2)
     now = dt.datetime.now(dt.UTC)
+    _freeze_health_wall(monkeypatch, now)
     for record in db.settle_outbox.values():
         # In the inline-grace range, so publish also issues the grace read.
         record['created_at'] = (now - dt.timedelta(seconds=10)).isoformat()
@@ -362,7 +363,7 @@ def test_publish_backlog_read_has_its_own_deadline_and_tag(fake_store, monkeypat
     assert backlog['timeout'] == adapter.HEALTH_BACKLOG_READ_SECONDS == 1.5
     assert backlog['request_options'] == {'priority': 'PRIORITY_LOW', 'request_tag': 'tr_async_drain_backlog'}
     others = [options for sql, options in calls if sql != backlog_sql]
-    assert any('next_attempt_at' in sql for sql, _ in calls if sql != backlog_sql)
+    assert [sql for sql, _ in calls].count(adapter.grace_statement('', '')[0]) == 1
     assert others and all(o['timeout'] == adapter.READ_DEADLINE_SECONDS == .5 for o in others)
     assert all(o['request_options'] == {'priority': 'PRIORITY_LOW'} for o in others)
     assert adapter.HEALTH_BACKLOG_READ_SECONDS + 2 < CACHE_SECONDS

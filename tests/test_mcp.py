@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -628,32 +627,6 @@ def test_mcp_rejects_invalid_chat_models_before_network(
 # The ordering in these tests is event-synchronized; the guard only bounds a hang.
 
 
-@pytest.fixture
-def deterministic_body_budget(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep request_body_limit's receive budget frozen for ASGI isolation tests."""
-    from trusted_router import request_body_limit
-
-    async def receive_without_elapsed_budget(awaitable: Any, timeout: float | None) -> Any:
-        # The loop's clock stands still here, so no positive timeout can run
-        # out; one that is already spent (zero or less) ends the receive at
-        # once, as asyncio.wait_for's does.
-        if timeout is not None and timeout <= 0:
-            close = getattr(awaitable, "close", None)
-            if close is not None:
-                close()
-            raise TimeoutError
-        return await awaitable
-
-    monkeypatch.setattr(
-        request_body_limit,
-        "asyncio",
-        SimpleNamespace(
-            get_running_loop=lambda: SimpleNamespace(time=lambda: 16.0),
-            wait_for=receive_without_elapsed_budget,
-        ),
-    )
-
-
 async def _wait_for_blocked_worker_and_heartbeat(started: asyncio.Event, request: asyncio.Task[Any]) -> None:
     await started.wait()
     assert not request.done(), "MCP storage work never reached its worker"
@@ -664,7 +637,6 @@ async def _wait_for_blocked_worker_and_heartbeat(started: asyncio.Event, request
     assert heartbeats == 5
 
 
-@pytest.mark.usefixtures("deterministic_body_budget")
 def test_mcp_credit_lookup_runs_off_the_event_loop(
     client: TestClient,
     inference_headers: dict[str, str],
@@ -737,7 +709,6 @@ def test_mcp_credit_lookup_runs_off_the_event_loop(
     assert worker_errors == []
 
 
-@pytest.mark.usefixtures("deterministic_body_budget")
 def test_mcp_generation_lookup_runs_off_the_event_loop(
     client: TestClient,
     inference_headers: dict[str, str],
@@ -824,7 +795,6 @@ def test_mcp_generation_lookup_runs_off_the_event_loop(
     assert worker_errors == []
 
 
-@pytest.mark.usefixtures("deterministic_body_budget")
 def test_mcp_storage_batch_keeps_heartbeats_and_uses_workers(
     client: TestClient,
     inference_headers: dict[str, str],
@@ -937,7 +907,6 @@ def test_mcp_storage_batch_keeps_heartbeats_and_uses_workers(
     assert worker_errors == []
 
 
-@pytest.mark.usefixtures("deterministic_body_budget")
 def test_mcp_authentication_runs_off_the_event_loop(
     client: TestClient,
     inference_headers: dict[str, str],
