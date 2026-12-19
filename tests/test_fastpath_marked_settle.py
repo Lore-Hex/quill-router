@@ -639,6 +639,16 @@ def _one_more(endpoint: str, model: str) -> Any:
     return broken
 
 
+def _another_first(row: GatewayAuthorization) -> None:
+    """Every copy of what the row let in has the row's own endpoint second."""
+    _one_more("b/y@q/prepaid", "b/y")(row)
+    prices = json.loads(row.pricing_snapshot or "")
+    prices["candidates"].reverse()
+    row.pricing_snapshot = canonical_pricing_snapshot(prices)
+    row.candidate_endpoint_ids.reverse()
+    row.candidate_model_ids.reverse()
+
+
 def _a_member_more(*path: Any) -> Any:
     """Prices that bill as the row's do, and that no authorize writes."""
     def broken(row: GatewayAuthorization) -> None:
@@ -827,7 +837,7 @@ NOT_AS_WRITTEN: dict[str, tuple[Any, str]] = {
         "another provider": _with("provider", "another"), "no prices": _with("pricing_snapshot", None),
         "prices for nothing": _with("pricing_snapshot", "{}"), "prices of no form": _with("pricing_snapshot", "x"),
         "its workspace's own key": _one_more("b/y@q/byok", "b/y"), "no model": _one_more("@q/prepaid", ""),
-        "a provider of no name": _one_more("b/y@/prepaid", "b/y")}.items()},
+        "a provider of no name": _one_more("b/y@/prepaid", "b/y"), "its own endpoint second": _another_first}.items()},
     # An open row has its authorize's own text, and any that has ended Spanner's.
     "open in another order": (_text(lambda text: json.dumps(
         dict(reversed(json.loads(text).items())), separators=(",", ":"))), "payload"),
@@ -844,6 +854,7 @@ NOT_AS_WRITTEN: dict[str, tuple[Any, str]] = {
     "open with a generation": (_payload(finalized_generation_id="gen-1"), "finalization_outcome"),
     "open and served": (_payload(finalized_model_id="a/x"), "finalization_outcome"),
     "open and reaped": (_column("zero_reap_at", REAPED_AT), "finalization_outcome"),
+    "ended with a member not told": (lambda row: (_ended()(row), _payload(settlement=_GONE)(row)), "settlement"),
     "ended in no way there is": (_ended(finalization_outcome="released"), "finalization_outcome"),
     "ended with no outcome": (_ended(finalization_outcome=None), "finalization_outcome"),
     "settled by a key of its own": (_ended(finalized_usage_type="BYOK"), "finalization_outcome"),
