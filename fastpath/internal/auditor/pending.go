@@ -682,8 +682,9 @@ func (p *Pending) workEach(ctx context.Context, ref store.LeaseRef, winners []wi
 		if len(queue) == 0 {
 			break
 		}
+		// Those that are worked by themselves are last.
 		n := 1
-		for n < min(len(queue), work.most) && !alone(queue[0]) && !alone(queue[n]) {
+		for n < min(len(queue), work.most) && !alone(queue[n]) {
 			n++
 		}
 		group := slices.Clone(queue[:n])
