@@ -227,17 +227,19 @@ func newCompareFixture(now time.Time) *compareFixture {
 }
 
 // sealFor and openTest are the envelopes of these tests, which name what they
-// were sealed for in the clear.
+// were sealed for in the clear, but for the end of life: every record of these
+// tests has that one, cut to what Python's time holds.
 func sealFor(leaseAuth string, lease store.LeaseRef) string {
 	return strings.Join([]string{"SEALED", leaseAuth, lease.Workspace, lease.LeaseID}, "|")
 }
 
-func openTest(sealed string) (string, store.LeaseRef, bool) {
+func openTest(sealed string) (SealedHold, bool) {
 	parts := strings.Split(sealed, "|")
 	if len(parts) != 4 || parts[0] != "SEALED" {
-		return "", store.LeaseRef{}, false
+		return SealedHold{}, false
 	}
-	return parts[1], store.LeaseRef{Workspace: parts[2], LeaseID: parts[3]}, true
+	return SealedHold{Auth: parts[1], Lease: store.LeaseRef{Workspace: parts[2], LeaseID: parts[3]},
+		EndOfLife: time.Date(2026, 10, 14, 14, 0, 0, 999, time.UTC)}, true
 }
 
 func (f *compareFixture) comparer(t *testing.T, self string, changes ...func(*CompareConfig)) *Comparer {
@@ -395,10 +397,18 @@ func nullable(p *string) spanner.NullString {
 func text(s string) spanner.NullString { return spanner.NullString{StringVal: s, Valid: true} }
 
 // wonWork is a settle's pending work: its record's digest, and when a front
-// door began to publish it, if it says.
+// door published it, if it says, with the origin that a full one is sent with.
 func wonWork(body []byte, began time.Time) json.RawMessage {
 	digest := sha256.Sum256(body)
-	return encoded(Work{V: 1, Digest: digest[:], PublishBegan: began, PublishAcked: began})
+	work := Work{V: 1, Digest: digest[:], PublishBegan: began}
+	if !began.IsZero() {
+		// The time that counts is when it began.
+		work.PublishAcked = began.Add(time.Millisecond)
+	}
+	if !began.IsZero() && bytes.Contains(body, []byte(`"v":`)) {
+		work.Origin = "older"
+	}
+	return encoded(work)
 }
 
 // seedSettle has the lease say a settle won with the record raw, and Python's
@@ -765,6 +775,14 @@ func TestCompareReportsEachFieldOfARow(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) { onlySettle(t, older, tc.change).wantDiffs(t, subject, tc.field) })
 	}
 
+	// Whatever reservation a payload names, there is one, which is the
+	// authorization's: the name alone is wrong.
+	named := func(change func(*compareFixture, vectorRecord)) func(*compareFixture, vectorRecord) {
+		return func(f *compareFixture, rec vectorRecord) {
+			f.store.res[secret] = f.store.res[*rec.ReservationID]
+			change(f, rec)
+		}
+	}
 	rec := parseVector(t, older)
 	for prefix, payload := range map[string]string{
 		"authorization.payload.": rec.Authorization.Payload, "generation.payload.": rec.Generation.Payload,
@@ -777,7 +795,7 @@ func TestCompareReportsEachFieldOfARow(t *testing.T) {
 				if strings.HasPrefix(prefix, "generation") {
 					change = gen(func(r *store.CompareGenerationRow) { r.Payload = edited(t, r.Payload, put) })
 				}
-				onlySettle(t, older, change).wantDiffs(t, subject, prefix+k)
+				onlySettle(t, older, named(change)).wantDiffs(t, subject, prefix+k)
 			})
 		}
 	}
@@ -816,7 +834,7 @@ func TestCompareReportsEachFieldOfARow(t *testing.T) {
 				"none":    func(p map[string]any) { delete(p, member) },
 			} {
 				t.Run(which+"_in_both_payloads/"+member+"/"+how, func(t *testing.T) {
-					onlySettle(t, older, inBoth(which, change)).wantDiffs(t, subject, "record."+which+".payload."+member)
+					onlySettle(t, older, named(inBoth(which, change))).wantDiffs(t, subject, "record."+which+".payload."+member)
 				})
 			}
 		}
@@ -956,25 +974,6 @@ func TestCompareReportsEachFieldOfARow(t *testing.T) {
 			wantDiffs(t, "gwa-vec-sync lease_auth=lease-1", "record.authorization.payload.gateway_request_id")
 	})
 
-	// A generation that only the column names is missing too.
-	t.Run("a_generation_only_the_column_names", func(t *testing.T) {
-		f := onlySettle(t, older, func(f *compareFixture, rec vectorRecord) {
-			auth(func(r *store.CompareAuthRow) { r.FinalizedGenerationID = text(rec.Generation.GenerationID) })(f, rec)
-			name := func(p map[string]any) { delete(p, "finalized_generation_id") }
-			auth(func(r *store.CompareAuthRow) { r.Payload.StringVal = edited(t, r.Payload.StringVal, name) })(f, rec)
-			f.store.write("lease-1", edited(t, f.store.body("lease-1"), func(r map[string]any) {
-				inPayload(t, r, "authorization", name)
-				r["generation"], r["activity"], r["benchmark"] = nil, nil, nil
-				r["finished_at"] = "2026-10-14T12:00:00Z"
-			}))
-			delete(f.store.gens, rec.Generation.GenerationID)
-		})
-		const tokens = "record.authorization.payload.finalized_input_tokens=1,record.authorization.payload.finalized_output_tokens=1,"
-		f.want(t, one(counted{rowMissing: 1, fields: tokens + "record.generation=1"}),
-			compareAlert{subject + " row_missing=generation diff=" + strings.ReplaceAll(tokens, "=1", "") + "record.generation",
-				AlertRecordCompareDiff})
-	})
-
 	// A gateway request id that the settle did not have is not an empty one.
 	t.Run("auth_request_empty", func(t *testing.T) {
 		sync := loadFullRecordVectors(t)[2].Record
@@ -1011,7 +1010,7 @@ func TestCompareReportsWhatIsWrongWithARecord(t *testing.T) {
 		{"a_lone_surrogate", replace(`"Credits"`, `"\ud800"`), pack, []string{"record.body"}},
 		{"charge_twice", replace(`"charge":200`, `"charge":201,"charge":200`), pack, []string{"record.body"}},
 		{"version_twice", replace(`"v":1`, `"v":1,"v":2`), pack, []string{"record.body"}},
-		{"a_payload_member_twice", replace(`\"tokens_prompt\":`, `\"tokens_prompt\":7,\"tokens_prompt\":`), pack,
+		{"a_payload_member_twice", replace(`\"tokens_prompt\":`, `\"tokens_prompt\":7,\"tokens_prompt\":`), row,
 			[]string{"record.generation.payload"}},
 		{"no_version", change(func(r map[string]any) { delete(r, "v") }), pack, []string{"record.v"}},
 		{"version_null", change(func(r map[string]any) { r["v"] = nil }), pack, []string{"record.v"}},
@@ -1027,7 +1026,7 @@ func TestCompareReportsWhatIsWrongWithARecord(t *testing.T) {
 			[]string{"record.authorization"}},
 		{"no_admission", change(func(r map[string]any) { part(r, "authorization")["payload"] = "" }), pack,
 			[]string{"record.authorization.payload"}},
-		{"a_generation_that_is_no_object", change(func(r map[string]any) { r["generation"] = 1 }), pack,
+		{"a_generation_that_is_no_object", change(func(r map[string]any) { r["generation"] = 1 }), row,
 			[]string{"record.generation"}},
 		{"no_request_id", change(func(r map[string]any) { delete(part(r, "authorization"), "gateway_request_id") }), row,
 			[]string{"record.authorization.gateway_request_id", "record.authorization.payload.gateway_request_id",
@@ -1072,6 +1071,12 @@ func TestCompareReportsWhatIsWrongWithARecord(t *testing.T) {
 			[]string{"record.key_usage.key_hash"}},
 		{"another_amount_of_usage", change(func(r map[string]any) { part(r, "key_usage")["amount"] = 201 }), row,
 			[]string{"record.key_usage.amount"}},
+		// Python writes a whole number in one way, and another is not read as one.
+		{"an_amount_of_usage_not_whole", change(func(r map[string]any) { part(r, "key_usage")["amount"] = json.Number("2e2") }), row,
+			[]string{"record.key_usage.amount"}},
+		{"a_cost_not_whole", change(func(r map[string]any) {
+			inPayload(t, r, "generation", func(p map[string]any) { p["total_cost_microdollars"] = json.Number("200.0") })
+		}), row, []string{"record.generation.payload.total_cost_microdollars"}},
 		{"a_key_usage_member_more", change(func(r map[string]any) { part(r, "key_usage")[secret] = 1 }), row,
 			[]string{"record.key_usage.unlisted"}},
 		{"activity_null", change(func(r map[string]any) { r["activity"] = nil }), row, []string{"record.activity"}},
@@ -1081,6 +1086,9 @@ func TestCompareReportsWhatIsWrongWithARecord(t *testing.T) {
 			[]string{"record.activity.event_kind"}},
 		{"an_activity_without_a_shard", change(func(r map[string]any) { delete(part(r, "activity"), "shard") }), row,
 			[]string{"record.activity.shard"}},
+		{"no_benchmark", change(func(r map[string]any) { r["benchmark"] = nil }), row, []string{"record.benchmark"}},
+		{"anothers_benchmark", change(func(r map[string]any) { part(r, "benchmark")["event_id"] = secret }), row,
+			[]string{"record.benchmark.event_id"}},
 		{"a_benchmark_that_is_no_object", change(func(r map[string]any) { r["benchmark"] = 1 }), row,
 			[]string{"record.benchmark"}},
 		{"another_authorization_inside", change(func(r map[string]any) { part(r, "authorization")["authorization_id"] = secret }), row,
@@ -1088,14 +1096,12 @@ func TestCompareReportsWhatIsWrongWithARecord(t *testing.T) {
 		{"another_generation_id", change(func(r map[string]any) { part(r, "generation")["generation_id"] = secret }), row,
 			[]string{"record.generation.generation_id"}},
 		{"no_generation", change(func(r map[string]any) { r["generation"] = nil }), row,
-			[]string{"record.finished_at", "record.authorization.payload.finalized_generation_id",
-				"record.authorization.payload.finalized_input_tokens", "record.authorization.payload.finalized_output_tokens",
-				"record.generation", "record.activity", "record.benchmark"}},
+			[]string{"record.generation"}},
 		// The end is the authorization's time and the elapsed milliseconds.
 		{"another_end", change(func(r map[string]any) { r["finished_at"] = "2026-10-14T12:00:09Z" }), row,
-			[]string{"record.finished_at", "record.generation.created_at", "record.generation.payload.created_at"}},
+			[]string{"record.generation.created_at", "record.finished_at", "record.generation.payload.created_at"}},
 		{"an_end_too_fine", replace(`"finished_at":"2026-10-14T12:00:01.500000Z"`, `"finished_at":"2026-10-14T12:00:01.5000000001Z"`), row,
-			[]string{"record.finished_at", "record.generation.created_at", "record.generation.payload.created_at"}},
+			[]string{"record.generation.created_at", "record.finished_at", "record.generation.payload.created_at"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			onlySettle(t, older, func(f *compareFixture, _ vectorRecord) {
@@ -1103,6 +1109,20 @@ func TestCompareReportsWhatIsWrongWithARecord(t *testing.T) {
 			}).wantDiffs(t, tc.subject, tc.fields...)
 		})
 	}
+
+	// The monitor's own requests are not measured.
+	t.Run("a_benchmark_of_the_monitors", func(t *testing.T) {
+		monitors := loadFullRecordVectors(t)[8]
+		f := onlySettle(t, monitors.Record, func(f *compareFixture, rec vectorRecord) {
+			f.store.write("lease-1", edited(t, f.store.body("lease-1"), func(r map[string]any) {
+				if monitors.Name != "synthetic_request" || r["benchmark"] != nil {
+					t.Fatalf("%s is measured: %v", monitors.Name, r["benchmark"])
+				}
+				r["benchmark"] = map[string]any{"shard": 1, "event_id": "bench-" + uuidOf(rec.Generation.GenerationID), "payload": "{}"}
+			}))
+		})
+		f.wantDiffs(t, parseVector(t, monitors.Record).AuthorizationID+" lease_auth=lease-1", "record.benchmark")
+	})
 
 	// A settle with no charge uses nothing of its key.
 	t.Run("key_usage_of_no_charge", func(t *testing.T) {
@@ -1128,10 +1148,8 @@ func TestCompareReportsWhatIsWrongWithARecord(t *testing.T) {
 			}))
 			delete(f.store.gens, rec.Generation.GenerationID)
 		})
-		const fields = "record.authorization.payload.finalized_generation_id=1,record.authorization.payload.finalized_input_tokens=1," +
-			"record.authorization.payload.finalized_output_tokens=1,record.generation=1"
-		f.want(t, one(counted{rowMissing: 1, fields: fields}),
-			compareAlert{"gwa-vec-sync lease_auth=lease-1 row_missing=generation diff=" + strings.ReplaceAll(fields, "=1", ""),
+		f.want(t, one(counted{rowMissing: 1, fields: "record.activity=1,record.generation=1"}),
+			compareAlert{"gwa-vec-sync lease_auth=lease-1 row_missing=generation diff=record.generation,record.activity",
 				AlertRecordCompareDiff})
 	})
 
@@ -1164,62 +1182,119 @@ func TestCompareReportsWhatIsWrongWithARecord(t *testing.T) {
 // says whose rows to read and what is in them cannot be done without.
 func TestCompareReadsOnPastAWrongMember(t *testing.T) {
 	older := loadFullRecordVectors(t)[0].Record
-	needed := []string{"v", "authorization_id", "authorization", "authorization.payload", "generation.payload"}
+	needed := []string{"v", "authorization_id", "authorization", "authorization.payload"}
 	seen := 0
-	for within, fields := range map[string][]string{"": recordFields, "authorization": recordAuthorizationFields,
-		"generation": recordGenerationFields, "activity": recordActivityFields, "benchmark": recordBenchmarkFields,
-		"key_usage": recordKeyUsageFields} {
-		for _, field := range append([]string{secret}, fields...) {
-			for how, value := range map[string]any{"left_out": nil, "of_another_kind": []any{}} {
-				name := strings.TrimPrefix(within+"."+field, ".")
-				// A generation left out is one the settle did not have.
-				if slices.Contains(needed, name) || name == "generation" {
-					if seen++; how == "left_out" && name == "generation" {
-						continue
+	for _, name := range append(recordMembers(), secret, "authorization."+secret, "generation."+secret,
+		"activity."+secret, "benchmark."+secret, "key_usage."+secret) {
+		for how, value := range wrongMembers {
+			if slices.Contains(needed, name) {
+				seen++
+			}
+			t.Run(name+"/"+how, func(t *testing.T) {
+				f := onlySettle(t, older, func(f *compareFixture, rec vectorRecord) {
+					f.store.write("lease-1", edited(t, f.store.body("lease-1"), func(r map[string]any) { misstate(t, r, name, value) }))
+					gen := f.store.gens[rec.Generation.GenerationID]
+					gen.Payload = edited(t, gen.Payload, func(p map[string]any) { p["synthetic"] = true })
+					gen.WorkspaceID = secret
+					f.store.gens[rec.Generation.GenerationID] = gen
+					delete(f.store.res, *rec.ReservationID)
+				})
+				if len(f.alerts) != 1 {
+					t.Fatalf("alerts = %v", f.alerts)
+				}
+				missing, diff, _ := strings.Cut(f.alerts[0].subject, " diff=")
+				named := strings.Split(diff, ",")
+				if wrong := "record." + strings.Replace(name, secret, "unlisted", 1); !slices.Contains(named, wrong) {
+					t.Errorf("%v, want %s", named, wrong)
+				}
+				reads := !slices.Contains(needed, name)
+				if got := slices.Contains(named, "generation.workspace_id"); got != reads {
+					t.Errorf("%v, want Python's generation compared: %t", named, reads)
+				}
+				if got, want := slices.Contains(named, "generation.payload.synthetic"), reads && name != "generation" &&
+					name != "generation.payload"; got != want {
+					t.Errorf("%v, want the generation's payload compared: %t", named, want)
+				}
+				if got := strings.HasSuffix(missing, " row_missing=reservation"); got != reads {
+					t.Errorf("%q, want the missing reservation told of: %t", missing, reads)
+				}
+				if said := fmt.Sprint(f.lines, f.alerts); strings.Contains(said, secret) {
+					t.Errorf("a value was written: %s", said)
+				}
+			})
+		}
+	}
+	if seen != len(wrongMembers)*len(needed) {
+		t.Errorf("%d of the members nothing can be done without", seen)
+	}
+}
+
+// wrongMembers are how a member of a record can be wrong whatever its kind: not
+// there, or a list, which none is.
+var wrongMembers = map[string]any{"left_out": nil, "of_another_kind": []any{}}
+
+// recordMembers are the members of a version 1 record, those of an object after
+// its name and a dot.
+func recordMembers() []string {
+	all := slices.Clone(recordFields)
+	for within, fields := range map[string][]string{"authorization": recordAuthorizationFields, "generation": recordGenerationFields,
+		"activity": recordActivityFields, "benchmark": recordBenchmarkFields, "key_usage": recordKeyUsageFields} {
+		for _, field := range fields {
+			all = append(all, within+"."+field)
+		}
+	}
+	slices.Sort(all)
+	return all
+}
+
+// misstate makes a member of a record wrong as wrongMembers does: value in its
+// place, or nothing for nil. One that the record has not is added as null.
+func misstate(t *testing.T, r map[string]any, name string, value any) {
+	t.Helper()
+	within, field, inside := strings.Cut(name, ".")
+	if !inside {
+		field = name
+	} else {
+		r = part(r, within)
+	}
+	if _, has := r[field]; has == (field == secret) {
+		t.Fatalf("the record has %s: %t", name, has)
+	}
+	if r[field] = value; value == nil && field != secret {
+		delete(r, field)
+	}
+}
+
+// Every member of a record that is wrong is named, whichever others are. Only
+// another version, whose members are not known, has none of its own named.
+func TestCompareNamesEveryWrongMember(t *testing.T) {
+	older := loadFullRecordVectors(t)[0].Record
+	members := recordMembers()
+	pairs := 0
+	for i, first := range members {
+		for _, second := range members[i+1:] {
+			if first == "v" || second == "v" || strings.HasPrefix(second, first+".") {
+				continue
+			}
+			pairs++
+			for how, value := range wrongMembers {
+				body := []byte(edited(t, older, func(r map[string]any) {
+					misstate(t, r, first, value)
+					misstate(t, r, second, value)
+				}))
+				digest := sha256.Sum256(body)
+				read := readFullRecord(store.LeaseRecord{Body: body}, true, packSettle{digest: digest[:]})
+				for _, name := range []string{first, second} {
+					if !slices.Contains(read.diffs.list, "record."+name) {
+						t.Errorf("%s and %s %s: %v", first, second, how, read.diffs.list)
 					}
 				}
-				t.Run(name+"/"+how, func(t *testing.T) {
-					f := onlySettle(t, older, func(f *compareFixture, rec vectorRecord) {
-						f.store.write("lease-1", edited(t, f.store.body("lease-1"), func(r map[string]any) {
-							if within != "" {
-								r = part(r, within)
-							}
-							if _, has := r[field]; has == (field == secret) {
-								t.Fatalf("the record has %s: %t", name, has)
-							}
-							if r[field] = value; how == "left_out" && field != secret {
-								delete(r, field)
-							}
-						}))
-						gen := f.store.gens[rec.Generation.GenerationID]
-						gen.Payload = edited(t, gen.Payload, func(p map[string]any) { p["synthetic"] = true })
-						f.store.gens[rec.Generation.GenerationID] = gen
-						delete(f.store.res, *rec.ReservationID)
-					})
-					if len(f.alerts) != 1 {
-						t.Fatalf("alerts = %v", f.alerts)
-					}
-					missing, diff, _ := strings.Cut(f.alerts[0].subject, " diff=")
-					named := strings.Split(diff, ",")
-					if wrong := "record." + strings.Replace(name, secret, "unlisted", 1); !slices.Contains(named, wrong) {
-						t.Errorf("%v, want %s", named, wrong)
-					}
-					reads := !slices.Contains(needed, name) && name != "generation"
-					if got := slices.Contains(named, "generation.payload.synthetic"); got != reads {
-						t.Errorf("%v, want Python's generation compared: %t", named, reads)
-					}
-					if got := strings.HasSuffix(missing, " row_missing=reservation"); got != reads {
-						t.Errorf("%q, want the missing reservation told of: %t", missing, reads)
-					}
-					if said := fmt.Sprint(f.lines, f.alerts); strings.Contains(said, secret) {
-						t.Errorf("a value was written: %s", said)
-					}
-				})
 			}
 		}
 	}
-	if seen != 2*(len(needed)+1) {
-		t.Errorf("%d of the members nothing can be done without", seen)
+	// Of the 35 members but v, 5 are objects, with 20 of them inside.
+	if len(members) != 36 || pairs != 35*34/2-20 {
+		t.Errorf("%d pairs of %d members", pairs, len(members))
 	}
 }
 
@@ -1285,55 +1360,41 @@ func TestCompareHoldsTheLeasesRowToThePack(t *testing.T) {
 	}).wantDiffs(t, "lease-1", "lease_record.cost", "record.digest")
 }
 
-// Python settles nothing that charges without a generation, though every copy
-// says there is none. One that charges nothing may have none, and is finalized
-// as it was admitted.
+// Every settle has a generation, one that charges nothing too. One that has none
+// is told of though every copy agrees that it has none, and though Python has
+// one after all, which is then held to the rest of the record.
 func TestCompareOfASettleWithNoGeneration(t *testing.T) {
-	none := func(vector int, change func(map[string]any), python ...func(*compareFixture, vectorRecord)) *compareFixture {
-		return onlySettle(t, loadFullRecordVectors(t)[vector].Record, func(f *compareFixture, rec vectorRecord) {
-			finalize := func(p map[string]any) {
-				p["finalized_generation_id"], p["finalized_model_id"], p["finalized_provider"] = nil, p["model_id"], p["provider"]
-				p["finalized_region"] = p["region"]
-				for _, count := range []string{"input", "output", "reasoning", "cached_input"} {
-					p["finalized_"+count+"_tokens"] = 0
-				}
-				change(p)
+	vectors := loadFullRecordVectors(t)
+	for _, vc := range []vectorCase{vectors[0], vectors[6], vectors[7]} {
+		t.Run(vc.Name, func(t *testing.T) {
+			none := func(python func(map[string]store.CompareGenerationRow, string)) *compareFixture {
+				return onlySettle(t, vc.Record, func(f *compareFixture, rec vectorRecord) {
+					finalize := func(p map[string]any) {
+						p["finalized_generation_id"], p["finalized_input_tokens"], p["finalized_output_tokens"] = nil, 0, 0
+					}
+					f.store.write("lease-1", edited(t, f.store.body("lease-1"), func(r map[string]any) {
+						inPayload(t, r, "authorization", finalize)
+						r["generation"], r["activity"], r["benchmark"] = nil, nil, nil
+						r["finished_at"] = "2026-10-14T12:00:00Z"
+					}))
+					row := f.store.auths[rec.AuthorizationID]
+					row.Payload.StringVal = edited(t, row.Payload.StringVal, finalize)
+					f.store.auths[rec.AuthorizationID] = row
+					python(f.store.gens, rec.Generation.GenerationID)
+				})
 			}
-			f.store.write("lease-1", edited(t, f.store.body("lease-1"), func(r map[string]any) {
-				inPayload(t, r, "authorization", finalize)
-				r["generation"], r["activity"], r["benchmark"] = nil, nil, nil
-				r["finished_at"] = "2026-10-14T12:00:00Z"
-			}))
-			row := f.store.auths[rec.AuthorizationID]
-			row.Payload.StringVal = edited(t, row.Payload.StringVal, finalize)
-			f.store.auths[rec.AuthorizationID] = row
-			delete(f.store.gens, rec.Generation.GenerationID)
-			for _, has := range python {
-				has(f, rec)
-			}
-		})
-	}
-	as := func(map[string]any) {}
-	none(0, as).wantDiffs(t, "gwa-vec-older lease_auth=lease-1", "record.generation")
-	free := parseVector(t, loadFullRecordVectors(t)[7].Record)
-	if free.Charge != 0 {
-		t.Fatalf("%s charges %d", free.AuthorizationID, free.Charge)
-	}
-	none(7, as).want(t, one(counted{compared: 1, equal: 1}))
-	// Python has one that the record does not, or says so.
-	none(7, as, func(f *compareFixture, rec vectorRecord) {
-		f.store.gens[rec.Generation.GenerationID] = store.CompareGenerationRow{GenerationID: rec.Generation.GenerationID}
-	}).wantDiffs(t, free.AuthorizationID+" lease_auth=lease-1", "record.generation")
-	none(7, as, func(f *compareFixture, rec vectorRecord) {
-		row := f.store.auths[rec.AuthorizationID]
-		row.FinalizedGenerationID = text(rec.Generation.GenerationID)
-		f.store.auths[rec.AuthorizationID] = row
-	}).want(t, one(counted{rowMissing: 1, fields: "record.generation=1"}),
-		compareAlert{free.AuthorizationID + " lease_auth=lease-1 row_missing=generation diff=record.generation", AlertRecordCompareDiff})
-	for _, member := range []string{"model_id", "provider", "region", "input_tokens", "output_tokens", "reasoning_tokens", "cached_input_tokens"} {
-		t.Run(member, func(t *testing.T) {
-			none(7, func(p map[string]any) { p["finalized_"+member] = 7 }).wantDiffs(t, free.AuthorizationID+" lease_auth=lease-1",
-				"record.authorization.payload.finalized_"+member)
+			subject := parseVector(t, vc.Record).AuthorizationID + " lease_auth=lease-1"
+			none(func(gens map[string]store.CompareGenerationRow, id string) { delete(gens, id) }).
+				want(t, one(counted{rowMissing: 1, fields: "record.activity=1," +
+					"record.authorization.payload.finalized_generation_id=1,record.generation=1"}),
+					compareAlert{subject + " row_missing=generation diff=record.generation,record.activity," +
+						"record.authorization.payload.finalized_generation_id", AlertRecordCompareDiff})
+			none(func(gens map[string]store.CompareGenerationRow, id string) {
+				gen := gens[id]
+				gen.WorkspaceID, gen.KeyHash, gen.Payload = secret, secret, secret
+				gens[id] = gen
+			}).wantDiffs(t, subject, "record.generation", "record.activity", "record.authorization.payload.finalized_generation_id",
+				"generation.workspace_id", "generation.key_hash", "generation.payload")
 		})
 	}
 }
@@ -1402,8 +1463,8 @@ func TestCompareTakesNoRecordForAnother(t *testing.T) {
 	two := func(t *testing.T, workspace string) (*compareFixture, string, string) {
 		f := newCompareFixture(compareNow)
 		seedSettle(t, f.store, "lease-a", older, 1, compareDone, compareBegan)
-		b := strings.NewReplacer("gwa-vec-older", "gwa-other", parseVector(t, older).Generation.GenerationID, otherID,
-			"ws-vec-1", workspace).Replace(older)
+		id := parseVector(t, older).Generation.GenerationID
+		b := strings.NewReplacer("gwa-vec-older", "gwa-other", id, otherID, uuidOf(id), uuidOf(otherID), "ws-vec-1", workspace).Replace(older)
 		seedSettle(t, f.store, "lease-b", b, 2, compareDone, compareBegan)
 		return f, f.store.body("lease-a"), f.store.body("lease-b")
 	}
@@ -1498,9 +1559,11 @@ func TestCompareNamesAnAuthorizationOnlyOnceARowHasIt(t *testing.T) {
 			r["authorization_id"], part(r, "authorization")["authorization_id"] = secret, secret
 		}))
 	}).want(t, one(counted{rowMissing: 1, fields: "record.activity.event_id=1,record.authorization.payload.finalized_generation_id=1," +
-		"record.authorization.payload.id=1,record.generation.generation_id=1,record.generation.payload.id=1"}),
+		"record.authorization.payload.id=1,record.benchmark.event_id=1,record.generation.generation_id=1," +
+		"record.generation.payload.id=1"}),
 		compareAlert{"lease-1 row_missing=authorization,generation diff=record.generation.generation_id,record.generation.payload.id," +
-			"record.authorization.payload.id,record.authorization.payload.finalized_generation_id,record.activity.event_id",
+			"record.authorization.payload.id,record.authorization.payload.finalized_generation_id,record.activity.event_id," +
+			"record.benchmark.event_id",
 			AlertRecordCompareDiff})
 }
 
@@ -1618,7 +1681,7 @@ func TestCompareWorksOutAnEndAsPythonDoes(t *testing.T) {
 		if !stated {
 			t.Fatalf("%s is not as Python writes it", tc.created)
 		}
-		finished, ok := rec.end(created)
+		finished, ok := rec.generation.end(created)
 		if ok != (tc.want != "") || (ok && finished.Format(time.RFC3339Nano) != tc.want) {
 			t.Errorf("%s and %v: %v, %t, want %s", tc.created, tc.elapsed, finished, ok, tc.want)
 		}
@@ -1644,7 +1707,8 @@ func settleRecord(authID string) string {
 		"authorization": map[string]any{"authorization_id": authID, "finalization_outcome": "settled",
 			"finalized_cost_microdollars": 10, "gateway_request_id": nil,
 			"payload": string(encoded(map[string]any{"id": authID, "created_at": at, "fastpath_envelope": "ENVELOPE",
-				"workspace_id": "ws-1", "key_hash": "k-1", "credit_reservation_id": reservation, "settled": true,
+				"fastpath_end_of_life": "2026-10-14T14:00:00Z",
+				"workspace_id":         "ws-1", "key_hash": "k-1", "credit_reservation_id": reservation, "settled": true,
 				"finalization_outcome": "settled", "finalized_cost_microdollars": 10, "estimated_microdollars": 100,
 				"finalized_usage_type": "Credits", "finalized_generation_id": genID, "model_id": "m", "provider": "p",
 				"usage_type": "Credits", "finalized_model_id": "m", "finalized_provider": "p", "finalized_input_tokens": 1,
@@ -1655,7 +1719,7 @@ func settleRecord(authID string) string {
 				"tags": map[string]any{}, "tokens_prompt": 1, "tokens_completion": 2, "request_id": "req-1", "provider_name": "P",
 				"app": "", "speed_tokens_per_second": 0, "finish_reason": "stop", "status": "success", "streamed": false}))},
 		"activity":  map[string]any{"shard": 1, "event_id": genID, "event_kind": "activity", "payload": "{}"},
-		"benchmark": nil,
+		"benchmark": map[string]any{"shard": 1, "event_id": "bench-" + uuidOf(genID), "payload": "{}"},
 		"key_usage": map[string]any{"key_hash": "k-1", "amount": 10, "book_to_byok": false},
 	}))
 }
@@ -1771,6 +1835,37 @@ func TestCompareHoldsTheReservationToTheRequest(t *testing.T) {
 		named(nil, text(*rec.ReservationID))(f, rec)
 		reservation(func(r *store.CompareReservationRow) { r.CreditReservedMicro.Int64 = 1 })(f, rec)
 	}).wantDiffs(t, row, "record.reservation_id", "authorization.reservation_id", "reservation.credit_reserved_micro")
+	// Only the payload does, which is what Python settles by.
+	column := func(id spanner.NullString) func(*compareFixture, vectorRecord) {
+		return func(f *compareFixture, rec vectorRecord) {
+			row := f.store.auths[rec.AuthorizationID]
+			row.ReservationID = id
+			f.store.auths[rec.AuthorizationID] = row
+		}
+	}
+	onlySettle(t, older, func(f *compareFixture, rec vectorRecord) {
+		column(spanner.NullString{})(f, rec)
+		reservation(func(r *store.CompareReservationRow) { r.CreditReservedMicro.Int64 = 1 })(f, rec)
+	}).wantDiffs(t, row, "authorization.reservation_id", "reservation.credit_reserved_micro")
+	onlySettle(t, older, func(f *compareFixture, rec vectorRecord) {
+		column(spanner.NullString{})(f, rec)
+		delete(f.store.res, *rec.ReservationID)
+	}).want(t, one(counted{rowMissing: 1, fields: "authorization.reservation_id=1"}),
+		compareAlert{row + " row_missing=reservation diff=authorization.reservation_id", AlertRecordCompareDiff})
+	// They name two: the one Python settles is wrong and the other is another's,
+	// or neither is there, which is told once.
+	onlySettle(t, older, func(f *compareFixture, rec vectorRecord) {
+		column(text("res-other"))(f, rec)
+		other := f.store.res[*rec.ReservationID]
+		other.AuthorizationID = text(secret)
+		f.store.res["res-other"] = other
+		reservation(func(r *store.CompareReservationRow) { r.CreditReservedMicro.Int64 = 1 })(f, rec)
+	}).wantDiffs(t, row, "authorization.reservation_id", "reservation.authorization_id", "reservation.credit_reserved_micro")
+	onlySettle(t, older, func(f *compareFixture, rec vectorRecord) {
+		column(text("res-other"))(f, rec)
+		delete(f.store.res, *rec.ReservationID)
+	}).want(t, one(counted{rowMissing: 1, fields: "authorization.reservation_id=1"}),
+		compareAlert{row + " row_missing=reservation diff=authorization.reservation_id", AlertRecordCompareDiff})
 
 	// A request with an idempotency key, whose retry finds the reservation by
 	// its scope and is refused if its fingerprint is another.
@@ -1794,11 +1889,15 @@ func TestCompareHoldsTheReservationToTheRequest(t *testing.T) {
 		})
 	}
 
-	// The authorize makes every copy of the fingerprint, so one it left out is
-	// left out of them all, and a retry is refused. With no key none is made.
-	for name, none := range map[string]any{"null": nil, "empty": ""} {
+	// The authorize makes every copy of the fingerprint, so one it left out, or
+	// something else in its place, is in them all, and a retry is refused. With no
+	// key none is made.
+	digest := *admission(t, parseVector(t, keyed).Authorization.Payload).Fingerprint
+	for name, none := range map[string]any{"null": nil, "empty": "", "the_key": "idem-vec-1", "cut_short": digest[1:],
+		"in_capitals": strings.ToUpper(digest), "with_a_line_end": digest + "\n"} {
 		without := func(f *compareFixture, rec vectorRecord) {
-			column := spanner.NullString{Valid: none != nil}
+			fingerprint, made := none.(string)
+			column := spanner.NullString{StringVal: fingerprint, Valid: made}
 			change := func(p map[string]any) { p["idempotency_fingerprint"] = none }
 			f.store.write("lease-1", edited(t, f.store.body("lease-1"),
 				func(r map[string]any) { inPayload(t, r, "authorization", change) }))
@@ -2011,30 +2110,90 @@ func TestCompareTakesNoOtherRecordForAShortOne(t *testing.T) {
 	}
 }
 
-// A winner's work is read strictly: a member twice could hide another digest,
-// or a late settle.
-func TestCompareTakesNoWorkItCannotReadWhole(t *testing.T) {
+// A winner's work is read strictly: a member twice could hide a late settle. Its
+// digest says which record won whatever else is wrong, so only work that has
+// none, or more than one, keeps Python's rows from being compared.
+func TestCompareOfWorkItCannotReadWhole(t *testing.T) {
 	older := loadFullRecordVectors(t)[0].Record
-	for name, change := range map[string][2]string{
-		"digest_twice": {`"digest":`, `"digest":"AAAA","digest":`},
-		"began_twice":  {`"began":`, `"began":"2026-10-14T11:00:00Z","began":`},
-		"version_2":    {`"v":1`, `"v":2`},
-		"no_version":   {`"v":1,`, ``},
-		"acked_null":   {`"acked":"2026-10-14T12:00:05Z"`, `"acked":null`},
-		"no_acked":     {`,"acked":"2026-10-14T12:00:05Z"`, ``},
-		"acked_before": {`"acked":"2026-10-14T12:00:05Z"`, `"acked":"2026-10-14T12:00:04Z"`},
-		"another_case": {`"digest":`, `"Digest":`},
+	for name, tc := range map[string]struct {
+		old, new string
+		known    bool
+	}{
+		"digest_twice":    {`"digest":`, `"digest":"AAAA","digest":`, false},
+		"digest_in_cases": {`"digest":`, `"Digest":"AAAA","digest":`, false},
+		"no_digest":       {`"digest":`, `"digests":`, false},
+		"version_2":       {`"v":1`, `"v":2`, false},
+		"no_version":      {`"v":1,`, ``, false},
+		"began_twice":     {`"began":`, `"began":"2026-10-14T11:00:00Z","began":`, true},
+		"acked_null":      {`"acked":"2026-10-14T12:00:05.001Z"`, `"acked":null`, true},
+		"no_acked":        {`,"acked":"2026-10-14T12:00:05.001Z"`, ``, true},
+		"acked_before":    {`"acked":"2026-10-14T12:00:05.001Z"`, `"acked":"2026-10-14T12:00:04Z"`, true},
+		"another_origin":  {`"origin":"older"`, `"origin":"Older"`, true},
+		"another_case":    {`"digest":`, `"Digest":`, true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			f := onlySettle(t, older, func(f *compareFixture, _ vectorRecord) {
+			f := onlySettle(t, older, func(f *compareFixture, rec vectorRecord) {
 				w := &f.store.packs[0].Winners[0]
-				if strings.Count(string(w.Work), change[0]) != 1 {
-					t.Fatalf("%s is not once in %s", change[0], w.Work)
+				if strings.Count(string(w.Work), tc.old) != 1 {
+					t.Fatalf("%s is not once in %s", tc.old, w.Work)
 				}
-				w.Work = json.RawMessage(strings.Replace(string(w.Work), change[0], change[1], 1))
+				w.Work = json.RawMessage(strings.Replace(string(w.Work), tc.old, tc.new, 1))
+				gen := f.store.gens[rec.Generation.GenerationID]
+				gen.KeyHash = secret
+				f.store.gens[rec.Generation.GenerationID] = gen
+				delete(f.store.res, *rec.ReservationID)
 			})
-			f.want(t, counted{settles: 1, compared: 1, differing: 1, fields: "winner.work=1", untimed: 1}.line(),
-				compareAlert{"lease-1 diff=winner.work", AlertRecordCompareDiff})
+			if !tc.known {
+				f.want(t, counted{settles: 1, compared: 1, differing: 1, fields: "winner.work=1", untimed: 1}.line(),
+					compareAlert{"lease-1 diff=winner.work", AlertRecordCompareDiff})
+				return
+			}
+			f.want(t, counted{settles: 1, rowMissing: 1, fields: "generation.key_hash=1,winner.work=1", untimed: 1}.line(),
+				compareAlert{"gwa-vec-older lease_auth=lease-1 row_missing=reservation diff=winner.work,generation.key_hash",
+					AlertRecordCompareDiff})
+		})
+	}
+}
+
+// A full record is sent with its settle's origin, and the control plane's short
+// one without. The load generator sends its own with one.
+func TestCompareHoldsTheOriginToTheRecord(t *testing.T) {
+	older := loadFullRecordVectors(t)[0].Record
+	const short = `{"boot":"","kind":"settle","authorization_id":"gwa-vec-older","workspace_id":"ws-vec-1","generation_id":null,` +
+		`"model":"m","charge":200,"estimate":10}`
+	run := func(body, origin string, began time.Time) *compareFixture {
+		return onlySettle(t, older, func(f *compareFixture, _ vectorRecord) {
+			if body != older {
+				f.store.write("lease-1", body)
+			}
+			digest := sha256.Sum256([]byte(f.store.body("lease-1")))
+			f.store.packs[0].Winners[0].Work = encoded(Work{V: 1, Digest: digest[:], Origin: origin, PublishBegan: began, PublishAcked: began})
+		})
+	}
+	run(older, "older", compareBegan).want(t, one(counted{compared: 1, equal: 1}))
+	run(older, "", compareBegan).wantDiffs(t, "gwa-vec-older lease_auth=lease-1", "winner.origin")
+	// An owner that keeps no origin keeps no time.
+	run(older, "", time.Time{}).want(t, counted{settles: 1, compared: 1, equal: 1, untimed: 1}.line())
+	run(short, "", compareBegan).want(t, one(counted{short: 1}))
+	run(short, "older", compareBegan).wantDiffs(t, "lease-1", "winner.origin")
+	run(`{"boot":"AAAA","charge":200,"request":"r-1"}`, "sync", compareBegan).want(t, one(counted{short: 1}))
+}
+
+// When a hold should have ended is told by what the row says of it, so that is
+// held to the envelope, though every copy agrees.
+func TestCompareHoldsTheEndOfLifeToTheEnvelope(t *testing.T) {
+	older := loadFullRecordVectors(t)[0].Record
+	for name, end := range map[string]any{"null": nil, "another": "2026-10-14T12:00:05Z", "in_another_form": "2026-10-14T14:00:00+00:00",
+		"too_fine": "2026-10-14T14:00:00.000000999Z", "no_text": 1} {
+		t.Run(name, func(t *testing.T) {
+			onlySettle(t, older, func(f *compareFixture, rec vectorRecord) {
+				change := func(p map[string]any) { p["fastpath_end_of_life"] = end }
+				f.store.write("lease-1", edited(t, f.store.body("lease-1"),
+					func(r map[string]any) { inPayload(t, r, "authorization", change) }))
+				row := f.store.auths[rec.AuthorizationID]
+				row.Payload.StringVal = edited(t, row.Payload.StringVal, change)
+				f.store.auths[rec.AuthorizationID] = row
+			}).wantDiffs(t, "gwa-vec-older lease_auth=lease-1", "record.authorization.payload.fastpath_end_of_life")
 		})
 	}
 }
@@ -2153,6 +2312,25 @@ func TestCompareWindowDelayPagesAndBatches(t *testing.T) {
 	c.round(context.Background())
 	if f.store.packCalls != 3 {
 		t.Errorf("a window was read again")
+	}
+
+	// Rows that each name two reservations are read in as many batches as it
+	// takes.
+	twofold := newCompareFixture(start.Add(20 * time.Minute))
+	var alerts []compareAlert
+	for p := range 3 {
+		id := fmt.Sprintf("a-%d", p)
+		seedSettle(t, twofold.store, id, settleRecord(id), int64(p), start, start.Add(-time.Second))
+		row := twofold.store.auths[id]
+		row.ReservationID = text("r-other-" + id)
+		twofold.store.auths[id], twofold.store.res["r-other-"+id] = row, twofold.store.res["r-"+id]
+		alerts = append(alerts, compareAlert{id + " diff=authorization.reservation_id", AlertRecordCompareDiff})
+	}
+	twofold.comparer(t, "node-a", func(cfg *CompareConfig) { cfg.BatchSize = 3 }).round(context.Background())
+	twofold.want(t, counted{start: start, settles: 3, compared: 3, differing: 3, fields: "authorization.reservation_id=3",
+		timed: 3, p99: 1000, maxLag: 1000}.line(), alerts...)
+	if got := twofold.store.readResIDs; len(got) != 2 || len(got[0]) != 3 || len(got[1]) != 3 {
+		t.Errorf("reservations read = %v, want two batches of 3", got)
 	}
 
 	// A page its bytes ended before its limit is not the window's last.
@@ -2394,8 +2572,10 @@ func TestCompareStopsAtTheReadThatLosesTheKey(t *testing.T) {
 }
 
 // A window whose read fails is read again at the next check, three times in
-// all, and then passed; one line says so each time, and nothing is counted or
-// told from a batch that was not read whole.
+// all, and then passed; one line says so each time. Nothing is compared, so
+// nothing is told of a difference, in a batch that was not read whole. How long
+// a settle's work took is known from its pack alone, and told each time that is
+// read.
 func TestCompareReadsAFailedWindowAgain(t *testing.T) {
 	noon := time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC)
 	start := func(f *compareFixture) []string {
@@ -2442,6 +2622,13 @@ func TestCompareReadsAFailedWindowAgain(t *testing.T) {
 			}
 			if got, want := start(f), slices.Repeat([]string{"2026-10-14T12:10:00Z complete=false"}, 3); !slices.Equal(got, want) {
 				t.Fatalf("a window that fails for good: %q, want %q", got, want)
+			}
+			late := slices.Repeat([]compareAlert{{"a-2 lag_ms=600000", AlertRecordCompareLate}}, 3)
+			if name == "packs" {
+				late = nil
+			}
+			if !slices.Equal(f.alerts, late) {
+				t.Fatalf("told of a window that fails for good: %+v, want %+v", f.alerts, late)
 			}
 		})
 	}

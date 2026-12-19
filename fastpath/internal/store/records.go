@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -549,11 +550,13 @@ func workDigest(work []byte) []byte {
 }
 
 // SettleWork reads what the record comparer holds a settle to from its winner's
-// work: the digest of the full record that won, and when a front door began to
-// publish it, the zero time if the owner kept none. Work that is not one
-// version 1 object with each member once, or whose origin and publish times no
-// settle's record could have (record.SettleOrigin), is an error.
-func SettleWork(work []byte) (digest []byte, began time.Time, err error) {
+// work: the digest of the full record that won, and the settle's origin, with
+// when a front door published that record, all zero if the owner kept none. Work
+// that is not one version 1 object with each member once, or whose origin and
+// publish times no settle's record could have (record.SettleOrigin), is an
+// error, and gives no origin. It gives its digest all the same where it has
+// one, since the auditor did the work by that (auditor.Pending).
+func SettleWork(work []byte) (digest []byte, origin record.SettleOrigin, err error) {
 	f := readStrict(work, workKeys)
 	f.noNulls(workKeys)
 	f.require(f.num("v") == 1, "unsupported version")
@@ -574,9 +577,44 @@ func SettleWork(work []byte) (digest []byte, began time.Time, err error) {
 		f.err = o.Validate()
 	}
 	if f.err != nil {
-		return nil, time.Time{}, f.err
+		return onlyDigest(work), record.SettleOrigin{}, f.err
 	}
-	return digest, o.PublishBegan, nil
+	return digest, o, nil
+}
+
+// onlyDigest is the digest that version 1 work states, whatever else is wrong
+// with the work, or nil if it states none or more than one. A name is matched
+// in any case, as encoding/json matches it for Pending.
+func onlyDigest(work []byte) []byte {
+	var stated struct {
+		V      int    `json:"v"`
+		Digest []byte `json:"digest"`
+	}
+	if json.Unmarshal(work, &stated) != nil || stated.V != 1 || len(stated.Digest) != record.DigestSize {
+		return nil
+	}
+	versions, digests := 0, 0
+	dec := json.NewDecoder(bytes.NewReader(work))
+	if _, err := dec.Token(); err != nil {
+		return nil
+	}
+	for dec.More() {
+		name, err := dec.Token()
+		var value json.RawMessage
+		if err != nil || dec.Decode(&value) != nil {
+			return nil
+		}
+		switch {
+		case strings.EqualFold(name.(string), "v"):
+			versions++
+		case strings.EqualFold(name.(string), "digest"):
+			digests++
+		}
+	}
+	if versions != 1 || digests != 1 {
+		return nil
+	}
+	return stated.Digest
 }
 
 var (

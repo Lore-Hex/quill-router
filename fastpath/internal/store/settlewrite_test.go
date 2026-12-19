@@ -168,7 +168,9 @@ func settleDB(t *testing.T, settles []pythonSettle) (*Store, *spanner.Client) {
 			admit = append(admit, stmt.with(t, nil))
 		}
 	}
-	admit = append(admit, spanner.Statement{SQL: `UPDATE tr_gateway_authorization SET lease_mark = 'settle' WHERE true`})
+	// A reservation's created_at is its commit's, which is not a settle's doing.
+	admit = append(admit, spanner.Statement{SQL: `UPDATE tr_gateway_authorization SET lease_mark = 'settle' WHERE true`},
+		spanner.Statement{SQL: `UPDATE tr_reservation SET created_at = TIMESTAMP '2026-10-14T12:00:00Z' WHERE true`})
 	run(t, db, admit...)
 	return s, db
 }

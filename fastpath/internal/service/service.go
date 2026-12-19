@@ -1231,7 +1231,7 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 	if cfg.CompareRecords {
 		cc := cfg.Compare
 		cc.Store, cc.Members, cc.Self, cc.Alert = s, members, cfg.Address, cfg.Alert
-		cc.Open = winnerOf(append([][]byte{cfg.Key}, cfg.AcceptKeys...))
+		cc.Open = holdOf(append([][]byte{cfg.Key}, cfg.AcceptKeys...))
 		comparer, err := auditor.NewComparer(cc)
 		if err != nil {
 			return err
@@ -1650,12 +1650,12 @@ func ownerTallyLine(t owner.Tally, c settlelog.Calls) string {
 		c.Batches, c.Hedges, c.Won, c.Withheld, c.WithheldSize)
 }
 
-// winnerOf opens an envelope any of the keys sealed, for the record comparer:
-// the lease's authorization and the lease it was sealed for.
-func winnerOf(keys [][]byte) func(sealed string) (string, store.LeaseRef, bool) {
-	return func(sealed string) (string, store.LeaseRef, bool) {
+// holdOf opens an envelope any of the keys sealed, for the record comparer.
+func holdOf(keys [][]byte) func(sealed string) (auditor.SealedHold, bool) {
+	return func(sealed string) (auditor.SealedHold, bool) {
 		e, err := frontdoor.OpenWith(keys, sealed)
-		return e.Auth, store.LeaseRef{Workspace: e.Workspace, LeaseID: e.Lease}, err == nil
+		return auditor.SealedHold{Auth: e.Auth, Lease: store.LeaseRef{Workspace: e.Workspace, LeaseID: e.Lease},
+			EndOfLife: e.EndOfLife}, err == nil
 	}
 }
 

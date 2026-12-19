@@ -387,38 +387,49 @@ func TestCompareStoreIsReadOnlyStrongAndLowPriority(t *testing.T) {
 func TestSettleWork(t *testing.T) {
 	digest := bytes.Repeat([]byte{7}, record.DigestSize)
 	stated := base64.StdEncoding.EncodeToString(digest)
-	began := time.Date(2026, 10, 14, 12, 0, 1, 2, time.UTC)
+	origin := record.SettleOrigin{Origin: "sync", PublishBegan: time.Date(2026, 10, 14, 12, 0, 1, 2, time.UTC),
+		PublishAcked: time.Date(2026, 10, 14, 12, 0, 2, 0, time.UTC)}
 	whole := `{"v":1,"est":100,"digest":"` + stated + `","origin":"sync","began":"2026-10-14T12:00:01.000000002Z",` +
 		`"acked":"2026-10-14T12:00:02Z"}`
-	for work, want := range map[string]time.Time{
-		whole: began,
+	for work, want := range map[string]record.SettleOrigin{
+		whole: origin,
 		`{"v":1,"est":100,"digest":"` + stated + `"}`: {},
 	} {
-		got, at, err := SettleWork([]byte(work))
-		if err != nil || !bytes.Equal(got, digest) || !at.Equal(want) {
-			t.Errorf("SettleWork(%s) = %x, %v, %v", work, got, at, err)
+		got, from, err := SettleWork([]byte(work))
+		if err != nil || !bytes.Equal(got, digest) || from != want {
+			t.Errorf("SettleWork(%s) = %x, %+v, %v", work, got, from, err)
 		}
 	}
-	for _, change := range [][2]string{
-		{`"v":1`, `"v":2`}, {`"v":1,`, ``}, {`"v":1`, `"v":1,"v":1`}, {`"v":1`, `"v":null`}, {`"est":100`, `"est":null`},
-		{stated, "AAAA"}, {`"` + stated + `"`, "7"}, {`"digest":`, `"Digest":`}, {`"digest":`, `"digest":"AAAA","digest":`},
-		{`"began":"2026-10-14T12:00:01.000000002Z"`, `"began":"noon"`},
-		{`"began":"2026-10-14T12:00:01.000000002Z"`, `"began":"0001-01-01T00:00:00Z"`},
-		{`"began":`, `"Began":`}, {`"began":`, `"began":"2026-10-14T12:00:00Z","began":`},
-		{`,"acked":"2026-10-14T12:00:02Z"`, ``}, {`"began":"2026-10-14T12:00:01.000000002Z",`, ``},
-		{`"acked":"2026-10-14T12:00:02Z"`, `"acked":"2026-10-14T12:00:01.000000001Z"`},
-		{`"acked":"2026-10-14T12:00:02Z"`, `"acked":null`}, {`"origin":"sync"`, `"origin":"Sync"`},
-		{`"origin":"sync"`, `"origin":""`},
-		{`"origin":"sync"`, `"origin":null`}, {`"acked":`, `"ACKED":`}, {`}`, `}{}`}, {`{`, `[`},
-		{`"origin":`, `"Origin":`},
-		{`"began":"2026-10-14T12:00:01.000000002Z","acked":`, `"Began":"2026-10-14T12:00:01.000000002Z","Acked":`},
+	// Whatever is wrong is an error. The digest is known all the same, if it is
+	// the only one of work of version 1.
+	for known, changes := range map[bool][][2]string{
+		false: {
+			{`"v":1`, `"v":2`}, {`"v":1,`, ``}, {`"v":1`, `"v":1,"v":1`}, {`"v":1`, `"V":1,"v":1`}, {`"v":1`, `"v":null`}, {`"v":1`, `"v":"1"`},
+			{stated, "AAAA"}, {`"` + stated + `"`, "7"}, {`"` + stated + `"`, "null"}, {`"digest":`, `"digests":`},
+			{`"digest":`, `"digest":"AAAA","digest":`}, {`"digest":`, `"digest":null,"digest":`}, {`"digest":`, `"DIGEST":"AAAA","digest":`},
+			{`"digest":`, `"dige\u017ft":"AAAA","digest":`}, {`}`, `}{}`}, {`}`, ``}, {`{`, `[`},
+		},
+		true: {
+			{`"est":100`, `"est":null`}, {`"est":100`, `"est":100,"est":100`}, {`"digest":`, `"Digest":`}, {`"v":1`, `"V":1`},
+			{`"began":"2026-10-14T12:00:01.000000002Z"`, `"began":"noon"`},
+			{`"began":"2026-10-14T12:00:01.000000002Z"`, `"began":"0001-01-01T00:00:00Z"`},
+			{`"began":`, `"Began":`}, {`"began":`, `"began":"2026-10-14T12:00:00Z","began":`},
+			{`,"acked":"2026-10-14T12:00:02Z"`, ``}, {`"began":"2026-10-14T12:00:01.000000002Z",`, ``},
+			{`"acked":"2026-10-14T12:00:02Z"`, `"acked":"2026-10-14T12:00:01.000000001Z"`},
+			{`"acked":"2026-10-14T12:00:02Z"`, `"acked":null`}, {`"origin":"sync"`, `"origin":"Sync"`},
+			{`"origin":"sync"`, `"origin":""`}, {`"origin":"sync"`, `"origin":null`}, {`"acked":`, `"ACKED":`}, {`"origin":`, `"Origin":`},
+			{`"began":"2026-10-14T12:00:01.000000002Z","acked":`, `"Began":"2026-10-14T12:00:01.000000002Z","Acked":`},
+		},
 	} {
-		if strings.Count(whole, change[0]) != 1 {
-			t.Fatalf("%s is not once in %s", change[0], whole)
-		}
-		work := strings.Replace(whole, change[0], change[1], 1)
-		if got, at, err := SettleWork([]byte(work)); err == nil || got != nil || !at.IsZero() {
-			t.Errorf("SettleWork(%s) = %x, %v, %v, want an error alone", work, got, at, err)
+		for _, change := range changes {
+			if strings.Count(whole, change[0]) != 1 {
+				t.Fatalf("%s is not once in %s", change[0], whole)
+			}
+			work := strings.Replace(whole, change[0], change[1], 1)
+			got, from, err := SettleWork([]byte(work))
+			if err == nil || !from.Zero() || bytes.Equal(got, digest) != known || got != nil != known {
+				t.Errorf("SettleWork(%s) = %x, %+v, %v, want an error and the digest: %t", work, got, from, err, known)
+			}
 		}
 	}
 }

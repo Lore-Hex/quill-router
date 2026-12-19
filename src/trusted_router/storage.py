@@ -4390,6 +4390,10 @@ class InMemoryStore:
             self.webhook_events.add(key)
             return True
 
+    def webhook_event_recorded(self, source: str, event_id: str) -> bool:
+        with self._lock:
+            return (source, event_id) in self.webhook_events
+
 
 #: Analytics mirror. No-op until the app factory installs a real one, so
 #: importing this module never starts a background thread (tests, CLIs).
