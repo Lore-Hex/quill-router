@@ -574,14 +574,14 @@ CREATE TABLE tr_lease_quarantine (
 --
 -- A key has a row for each window instance its usage was booked in, for its
 -- budget check: total is what it has used there, and alerted says that its owner
--- was told. It outlives the instance, so that a late booking adds to what was
--- known and no one is told twice, and goes forty days after the instance began.
+-- was told, by the check or by the settle path. It outlives the instance, so that
+-- no one is told twice, and goes forty days after the instance began, though not
+-- while its check is still to be made.
 --
 -- due_at is when a worker may next take the row, NULL once there is nothing to
 -- check, and pending_since when that was first asked for. A claim writes
 -- claim_id, new each time, and when it runs out (claimed_until). The index has
--- the pending rows alone. attempts counts the checks of this generation that
--- were put off.
+-- the pending rows alone.
 CREATE TABLE tr_settle_followup (
   workspace_id STRING(64) NOT NULL,
   key_hash STRING(64) NOT NULL,
@@ -592,14 +592,15 @@ CREATE TABLE tr_settle_followup (
   pending_since TIMESTAMP,
   claim_id STRING(32),
   claimed_until TIMESTAMP,
-  attempts INT64 NOT NULL DEFAULT (0),
   refill_generation INT64,
   model STRING(200),
   provider STRING(100),
   called_at TIMESTAMP,
   total INT64,
   alerted BOOL NOT NULL DEFAULT (FALSE),
-  expires_at TIMESTAMP AS (IF(key_hash = '', NULL, TIMESTAMP_ADD(window_start, INTERVAL 40 DAY))) STORED,
+  expires_at TIMESTAMP AS (
+    IF(key_hash = '' OR due_at IS NOT NULL, NULL, TIMESTAMP_ADD(window_start, INTERVAL 40 DAY))
+  ) STORED,
   due_shard INT64 NOT NULL AS (
     MOD(MOD(FARM_FINGERPRINT(CONCAT(workspace_id, '#', key_hash)), 16) + 16, 16)
   ) STORED,

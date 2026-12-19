@@ -787,7 +787,7 @@ def test_existing_factory_code_matches_frozen_main_below_worker_branch():
                   and ast.unparse(s.test) == "settings.fastpath_settle_followups"]
     assert [ast.unparse(s) for s in heartbeat.body] == [
         "from trusted_router.synthetic.fleet import SETTLE_FOLLOWUPS_HEARTBEAT, register_heartbeat_target",
-        "register_heartbeat_target(SETTLE_FOLLOWUPS_HEARTBEAT)"]
+        "register_heartbeat_target(SETTLE_FOLLOWUPS_HEARTBEAT, expected=True)"]
     assert not heartbeat.orelse
     node.body.remove(heartbeat)
     drain, = [s for s in node.body if isinstance(s, ast.If) and ast.unparse(s.test)

@@ -34,42 +34,36 @@ type followUp struct {
 	dueAt, pendingSince spanner.NullTime
 	claimID             spanner.NullString
 	claimedUntil        spanner.NullTime
-	attempts            int64
 	// A workspace's: the generation of the latest batch that charged, whose refill
 	// check is still to be made, and the latest settle's facts.
 	refill          spanner.NullInt64
 	model, provider spanner.NullString
 	calledAt        spanner.NullTime
 	// A key's: its usage in the window instance, and whether its owner has been
-	// told that it is over a budget there.
+	// told that it is over a budget there, by the drain or by Python's own settle.
 	total   spanner.NullInt64
 	alerted bool
 }
 
 var followUpColumns = []string{"workspace_id", "key_hash", "spend_window", "window_start", "generation", "due_at",
-	"pending_since", "claim_id", "claimed_until", "attempts", "refill_generation", "model", "provider", "called_at",
+	"pending_since", "claim_id", "claimed_until", "refill_generation", "model", "provider", "called_at",
 	"total", "alerted"}
 
 // asked is what a batch asks of a row: of a workspace's, the checks of its
 // latest settle, and a refill check if one of them charged; of a key's, a budget
-// check of what it has used in the window instance, what the batch added there
-// included.
+// check of what it has used in the window instance, the batch's usage included.
 type asked struct {
 	charged         bool
 	model, provider spanner.NullString
 	calledAt        spanner.NullTime
-	added           int64
 	total           spanner.NullInt64
 }
 
 // with is the row once a batch at now has asked for that. It is due at once, or
-// since it was, and its attempts start anew, also while a worker has it: that one
-// sees the generation move and leaves the row due. The total of a key whose other
-// shards have turned to their next window is no longer on them, so what is added
-// counts on top of the last one told as well.
+// since it was, also while a worker has it: that one sees the generation move and
+// leaves the row due.
 func (f followUp) with(a asked, now time.Time) followUp {
 	f.generation++
-	f.attempts = 0
 	if !f.pendingSince.Valid {
 		f.pendingSince = spanner.NullTime{Time: now, Valid: true}
 	}
@@ -82,9 +76,7 @@ func (f followUp) with(a asked, now time.Time) followUp {
 	if !f.calledAt.Time.After(a.calledAt.Time) {
 		f.model, f.provider, f.calledAt = a.model, a.provider, a.calledAt
 	}
-	if a.total.Valid {
-		f.total = spanner.NullInt64{Int64: max(a.total.Int64, capped(f.total.Int64, a.added)), Valid: true}
-	}
+	f.total = a.total
 	return f
 }
 
@@ -109,7 +101,7 @@ func followUps(ctx context.Context, txn *spanner.ReadWriteTransaction, settled [
 		asks[of] = a
 	}
 	for _, u := range booked {
-		asks[followUpKey{workspaces[u.keyHash], u.keyHash, u.window, u.start}] = asked{added: u.added,
+		asks[followUpKey{workspaces[u.keyHash], u.keyHash, u.window, u.start}] = asked{
 			total: spanner.NullInt64{Int64: u.total, Valid: true}}
 	}
 	keys := make([]spanner.KeySet, 0, len(asks))
@@ -136,7 +128,7 @@ func followUps(ctx context.Context, txn *spanner.ReadWriteTransaction, settled [
 		}
 		f = f.with(a, now)
 		out = append(out, spanner.InsertOrUpdate("tr_settle_followup", followUpColumns, []any{k.workspace, k.keyHash,
-			string(k.window), k.start, f.generation, f.dueAt, f.pendingSince, f.claimID, f.claimedUntil, f.attempts, f.refill,
+			string(k.window), k.start, f.generation, f.dueAt, f.pendingSince, f.claimID, f.claimedUntil, f.refill,
 			f.model, f.provider, f.calledAt, f.total, f.alerted}))
 	}
 	return out, nil
@@ -146,7 +138,7 @@ func followUps(ctx context.Context, txn *spanner.ReadWriteTransaction, settled [
 func readFollowUp(row *spanner.Row) (k followUpKey, f followUp, err error) {
 	var window string
 	err = row.Columns(&k.workspace, &k.keyHash, &window, &k.start, &f.generation, &f.dueAt, &f.pendingSince, &f.claimID,
-		&f.claimedUntil, &f.attempts, &f.refill, &f.model, &f.provider, &f.calledAt, &f.total, &f.alerted)
+		&f.claimedUntil, &f.refill, &f.model, &f.provider, &f.calledAt, &f.total, &f.alerted)
 	k.window, k.start = keywindow.Window(window), k.start.UTC()
 	return k, f, err
 }

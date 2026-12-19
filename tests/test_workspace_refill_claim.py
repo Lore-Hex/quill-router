@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from tests.fakes.spanner import make_fake_store
+from trusted_router import storage, storage_gcp
 from trusted_router.refill_claim import RefillClaim, decide_claim
 from trusted_router.storage import InMemoryStore
 from trusted_router.storage_models import CreditAccount
@@ -23,7 +24,8 @@ def test_refill_claim_store_contract(backend):
 
     def claim(key, account=None):
         account = account or replace(store.get_credit_account(ws))
-        return store.claim_auto_refill(account, candidate=key, payload_hash="payload")
+        reason, taken = store.claim_auto_refill(account, candidate=key, payload_hash="payload")
+        return reason, taken and taken.key
 
     def result(key, status):
         store.record_auto_refill_outcome(ws, attempt_key=key, status=status)
@@ -46,9 +48,13 @@ def test_refill_claim_store_contract(backend):
 
 
 @pytest.mark.parametrize("backend", ["memory", "spanner"])
-def test_a_refill_is_claimed_only_while_its_caller_still_has_the_check(backend):
-    """Asked in the transaction that claims it, so that a caller which lost its
-    check a moment before charges nothing, and leaves nothing to send again."""
+def test_a_refill_is_claimed_only_while_its_caller_still_has_the_check(backend, monkeypatch):
+    """Its key is asked for in the transaction that claims it, so that a caller
+    which lost its check a moment before charges nothing, and leaves nothing to
+    send again."""
+    now = datetime(2026, 12, 19, 12, tzinfo=UTC)
+    for module in (storage, storage_gcp):
+        monkeypatch.setattr(module, "refill_now", lambda: now)
     store = InMemoryStore() if backend == "memory" else make_fake_store()[0]
     ws = store.create_workspace(owner_user_id="owner", name="workspace", trial_credit_microdollars=1).id
     store.update_auto_refill_settings(
@@ -56,20 +62,22 @@ def test_a_refill_is_claimed_only_while_its_caller_still_has_the_check(backend):
     store.set_stripe_customer(ws, customer_id="cus", payment_method_id="pm")
     before, asked = replace(store.get_credit_account(ws)), []
 
-    def claim(key, still_ours):
+    def claim(key):
         def ask(transaction):
             asked.append(transaction)
-            return still_ours
+            return key
 
         return store.claim_auto_refill(
-            replace(store.get_credit_account(ws)), candidate=key, payload_hash="payload", still_ours=ask)
+            replace(store.get_credit_account(ws)), candidate=ask, payload_hash="payload")
 
-    assert claim("one", False) == ("lost", None)
+    assert claim(None) == ("lost", None)
     assert store.get_credit_account(ws) == before
-    assert claim("one", True) == ("claimed", "one")
+    reason, taken = claim("one")
+    assert (reason, taken.key, taken.dispatched_at) == ("claimed", "one", now.isoformat())
     assert len(asked) == 2 and (backend == "memory" or None not in asked)
-    # There is nothing to ask about a payment that is not to be made.
-    assert claim("two", True)[1] is None and len(asked) == 2
+    # A key is used once, whichever way it is given.
+    store.record_auto_refill_outcome(ws, status="succeeded", attempt_key="one")
+    assert claim("one") == ("already_attempted", None)
 
 
 @pytest.mark.parametrize(

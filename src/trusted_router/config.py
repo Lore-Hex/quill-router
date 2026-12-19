@@ -3207,12 +3207,14 @@ class Settings(BaseSettings):
             if surface in email_surfaces and not self.ses_from_email:
                 missing.append("TR_SES_FROM_EMAIL")
         if self.fastpath_settle_followups and surface in account_surfaces and not (
-            self.stripe_secret_key and self.ses_enabled
-            and self.ses_alert_from_email and self.ses_alert_configuration_set
+            self.storage_backend == "spanner-clickhouse" and self.ses_enabled and all(
+                (value or "").strip() for value in (
+                    self.stripe_secret_key, self.ses_alert_from_email, self.ses_alert_configuration_set))
         ):
-            # A process that takes a check must be able to charge, and to mail as
-            # the sender of the budget alerts.
-            missing.append("the Stripe key and SES with its alert sender, for TR_FASTPATH_SETTLE_FOLLOWUPS")
+            # A process that takes a check must be able to read it, to charge, and
+            # to mail as the sender of the budget alerts.
+            missing.append(
+                "Spanner, the Stripe key and SES with its alert sender, for TR_FASTPATH_SETTLE_FOLLOWUPS")
 
         for field_name, owners in SERVICE_SURFACE_SECRET_OWNERS.items():
             configured_value = getattr(self, field_name)

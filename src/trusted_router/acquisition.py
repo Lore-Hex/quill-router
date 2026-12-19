@@ -97,6 +97,8 @@ _POST_SIGNUP_MILESTONES = frozenset(
     }
 )
 _usage_check_after: OrderedDict[str, float] = OrderedDict()
+# Those whose gate closed because their milestones could not be written.
+_usage_check_unwritten: set[str] = set()
 _usage_check_lock = threading.Lock()
 
 
@@ -476,9 +478,10 @@ def record_successful_api_call_safely(
     provider: str,
     occurred_at: str | None = None,
 ) -> bool:
-    """Returns False if they could not be written."""
+    """Returns False if they could not be written, now or when the gate closed."""
     if not _usage_check_due(workspace_id):
-        return True
+        with _usage_check_lock:
+            return workspace_id not in _usage_check_unwritten
     try:
         record = record_successful_api_call(
             workspace_id,
@@ -494,7 +497,7 @@ def record_successful_api_call_safely(
                 "error": type(exc).__name__,
             },
         )
-        _defer_usage_check(workspace_id, 60)
+        _defer_usage_check(workspace_id, 60, unwritten=True)
         return False
     if record is None:
         _defer_usage_check(workspace_id, 60 * 60)
@@ -1280,15 +1283,18 @@ def _usage_check_due(workspace_id: str) -> bool:
         return True
 
 
-def _defer_usage_check(workspace_id: str, seconds: float, *, anchor: float | None = None) -> None:
+def _defer_usage_check(
+    workspace_id: str, seconds: float, *, anchor: float | None = None, unwritten: bool = False,
+) -> None:
     """Close the gate for `seconds` from `anchor`, a time.monotonic() reading
     taken when they were measured, or from now."""
     with _usage_check_lock:
+        (_usage_check_unwritten.add if unwritten else _usage_check_unwritten.discard)(workspace_id)
         start = time.monotonic() if anchor is None else anchor
         _usage_check_after[workspace_id] = start + (seconds if seconds > 0 else 1)
         _usage_check_after.move_to_end(workspace_id)
         while len(_usage_check_after) > _USAGE_CHECK_CACHE_MAX:
-            _usage_check_after.popitem(last=False)
+            _usage_check_unwritten.discard(_usage_check_after.popitem(last=False)[0])
 
 
 def _clear_usage_check(workspace_id: str) -> None:
