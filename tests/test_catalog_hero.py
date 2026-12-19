@@ -283,7 +283,9 @@ def test_model_page_sort_control_offers_only_measured_orders(
 ) -> None:
     model_id = "deepseek/deepseek-v3.2"
     html = client.get(f"/models/{model_id}").text
-    assert 'data-md-sort-key="price"' in html
+    assert 'data-md-sort-key="input"' in html
+    assert 'data-md-sort-key="output"' in html
+    assert 'data-md-sort-key="price"' not in html
     assert 'data-sort-ttft=' not in html
     assert 'data-sort-ttlt=' not in html
     assert 'data-sort-throughput=' not in html

@@ -142,5 +142,5 @@ def test_public_pages_explain_active_openai_prepaid_scope(client: TestClient) ->
     openai_details = soup.select_one("#provider-openai-details").get_text()
     assert "customer BYOK credentials" in openai_details
     assert "customer's own OpenAI organization or project" in openai_details
-    assert ">Zero retention<" in model.text
+    assert ">ZDR<" in model.text
     assert "no verified privacy claim" not in model.text

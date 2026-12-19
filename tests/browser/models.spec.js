@@ -4,11 +4,13 @@ test("model providers default to privacy and keep details paired when sorted", a
   await page.goto("/models/deepseek/deepseek-v4.1-flash-1017");
   const control = page.getByRole("radiogroup", { name: "Sort providers" });
   const privacy = control.getByRole("radio", { name: "Privacy" });
-  const price = control.getByRole("radio", { name: "Price" });
+  const price = control.getByRole("radio", { name: "Input price" });
+  await expect(control.getByRole("radio", { name: "Output price" })).toHaveCount(1);
   await expect(control.getByRole("radio", { name: "Speed" })).toHaveCount(0);
   const rows = page.locator("tr.md-provider");
   const read = () => rows.evaluateAll((items) => items.map((row) => ({
     id: row.id, privacy: Number(row.dataset.sortPrivacy), price: Number(row.dataset.sortPrice),
+    input: Number(row.dataset.sortInput),
   })));
   await expect(privacy).toBeChecked();
   const initial = await read();
@@ -19,7 +21,7 @@ test("model providers default to privacy and keep details paired when sorted", a
   await selected.locator(".md-toggle").click();
   await price.click();
   await expect(price).toBeChecked();
-  expect(await read()).toEqual([...initial].sort((a, b) => a.price - b.price));
+  expect(await read()).toEqual([...initial].sort((a, b) => a.input - b.input || a.price - b.price));
   await expect(page.locator("#provider-confidential-ai + #provider-confidential-ai-details")).toBeVisible();
   await price.press("ArrowLeft");
   await expect(privacy).toBeChecked();

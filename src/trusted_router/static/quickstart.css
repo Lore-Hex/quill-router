@@ -112,7 +112,7 @@ html:not(.js-off) .md-code-panel[data-md-inactive] {
   white-space: nowrap;
 }
 
-/* Chip row: one sideways-scrolling row. */
+/* Chip row: rectangles in one sideways-scrolling row; stacked rows on phones. */
 .md-chips {
   display: flex;
   flex-wrap: nowrap;
@@ -130,7 +130,7 @@ html:not(.js-off) .md-code-panel[data-md-inactive] {
   flex: none;
   padding: 9px 16px;
   border: 1px solid var(--md-line-strong, #33403A);
-  border-radius: 999px;
+  border-radius: 0;
   color: var(--md-text, #EDF8F5);
   font-size: 16px;
   text-decoration: none;
@@ -161,16 +161,23 @@ html:not(.js-off) .md-code-panel[data-md-inactive] {
     justify-content: center;
   }
 
-  /* Bleeds to the screen edge across a 20px page gutter. */
+  /* One link per line, with rules that run to the screen edge across a
+   * 20px page gutter. */
   .md-chips {
-    gap: 8px;
+    display: block;
+    overflow: visible;
     margin: 0 -20px;
-    padding: 0 20px 8px;
+    padding: 0;
+    border-top: 1.5px solid var(--md-line, #33403A);
   }
 
   .md-chips-wrap .md-chips a {
-    padding: 10px 14px;
-    font-size: 15px;
+    display: block;
+    padding: 16px 20px;
+    border: 0;
+    border-bottom: 1.5px solid var(--md-line, #33403A);
+    font-size: 16px;
+    white-space: normal;
   }
 }
 
