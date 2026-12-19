@@ -27,9 +27,10 @@ const MaxSettleWinners = 200
 // Spanner's 10 MiB a request.
 const MaxSettleBytes = 4 << 20
 
-// The reasons a won settle is kept in tr_lease_quarantine and not written
-// (docs/design/fast-admission-terminals.md, section 4.4). WriteSettles finds
-// the first four; the rest are its caller's.
+// The reasons a won settle is kept in tr_lease_quarantine
+// (docs/design/fast-admission-terminals.md, section 4.4). None of its rows is
+// written, but for QuarantineUnbooked. WriteSettles finds the first five; the
+// rest are its caller's.
 const (
 	// QuarantineRowMissing: no authorization row.
 	QuarantineRowMissing = "row_missing"
@@ -40,8 +41,15 @@ const (
 	// QuarantineReservation: the open row's reservation is missing, settled,
 	// another's, or holds something.
 	QuarantineReservation = "reservation_not_open"
+	// QuarantineUnbooked: its rows are written but for its usage, since its key
+	// has no row of counters at all, which no deletion of a key leaves behind.
+	// It is kept in the commit that writes them, so that a lost reply or a crash
+	// after it loses no charge that no counter has.
+	QuarantineUnbooked = "usage_unbooked"
 	// QuarantineUnreadable: the record cannot be read.
 	QuarantineUnreadable = "record_unreadable"
+	// QuarantineRefused: Spanner refuses the rows, for something in them.
+	QuarantineRefused = "rows_refused"
 )
 
 // WonSettle is a settle the lease decided won, and the rows to write for it,
@@ -49,9 +57,11 @@ const (
 type WonSettle struct {
 	Ref LeaseRef
 	// Row is the id of the settle's authorization row, which the router made.
-	// Winner has the lease's own id for it, another one: the row's envelope
-	// ties the two. Empty if the record does not say which row it is, so Rows
-	// is nil.
+	// Winner has the lease's own id for it, another one, and only the envelope
+	// sealed on the row ties the two. So it is the id of a row whose envelope the
+	// caller opened and found to be for this winner, which no row loses: another
+	// request of the same lease can be settled for the same cost. Empty if the
+	// caller found none, and then Rows is nil and the settle is quarantined.
 	Row string
 	// Winner is the pack's entry, and Record the staged record it won with.
 	// Both are kept if the settle is quarantined, by the lease's id. A settle
@@ -120,8 +130,9 @@ const (
 	SettleQuarantined SettleDone = "quarantined"
 )
 
-// SettleResult is what WriteSettles did with one winner, and the reason it is
-// quarantined.
+// SettleResult is what WriteSettles did with one winner, and the reason it is in
+// tr_lease_quarantine, if it is: one written, or found written, can be there for
+// QuarantineUnbooked.
 type SettleResult struct {
 	Done   SettleDone
 	Reason string
@@ -240,7 +251,8 @@ const readSettledSQL = `SELECT a.authorization_id, a.lease_mark IS NOT NULL, a.s
 // at once.
 //
 // One winner's unexpected failure fails the batch, such as a generation that
-// is there without its settle; the caller sends the batch in parts.
+// is there without its settle; the caller sends the batch in parts. A failure of
+// the store's own for what is in the batch is a LocalError.
 func (s *Store) WriteSettles(ctx context.Context, won []WonSettle) (SettleWrites, error) {
 	if err := checkWonSettles(won); err != nil {
 		return SettleWrites{}, err
@@ -275,21 +287,29 @@ func (s *Store) writeSettles(ctx context.Context, won []WonSettle, moved map[key
 		if err != nil {
 			return err
 		}
-		written, err := s.writeClaimed(ctx, txn, won, moved, &out)
+		claimed, now, err := claimSettles(ctx, txn, won)
 		if err != nil {
 			return err
 		}
-		if err := settleTheRest(ctx, txn, won, written, &out); err != nil {
+		// Read before a key's row is locked: another batch can hold a row that this
+		// one waits to read, and wait for a key that this one would hold.
+		if err := settleTheRest(ctx, txn, won, claimed, &out); err != nil {
+			return err
+		}
+		if err := s.writeClaimed(ctx, txn, won, claimed, now, moved, &out); err != nil {
 			return err
 		}
 		var mutations []*spanner.Mutation
 		for i, w := range won {
-			id, got := w.Winner.AuthorizationID, out.Winners[i]
+			id, got := w.Winner.AuthorizationID, &out.Winners[i]
 			reason, has := kept[id]
+			if got.Done == SettleAlready && reason == QuarantineUnbooked {
+				got.Reason = reason
+			}
 			switch {
-			case has && got.Done != SettleQuarantined:
+			case has && got.Reason == "":
 				mutations = append(mutations, spanner.Delete("tr_lease_quarantine", spanner.Key{id}))
-			case got.Done == SettleQuarantined && got.Reason != reason:
+			case got.Reason != reason:
 				m, err := quarantine(w, got.Reason, has)
 				if err != nil {
 					return err
@@ -310,6 +330,13 @@ func (s *Store) writeSettles(ctx context.Context, won []WonSettle, moved map[key
 // authorization twice, or has a winner that is no settle, has no record, or
 // has both rows and a reason to write none.
 func checkWonSettles(won []WonSettle) error {
+	if err := wonSettlesRefused(won); err != nil {
+		return LocalError{Err: err}
+	}
+	return nil
+}
+
+func wonSettlesRefused(won []WonSettle) error {
 	if len(won) > MaxSettleWinners {
 		return fmt.Errorf("store: %d settles in one batch, over %d", len(won), MaxSettleWinners)
 	}
@@ -369,15 +396,31 @@ func (r *SettleRows) Check() error {
 	return nil
 }
 
-// quarantined reads which of the batch are in tr_lease_quarantine, by key,
-// and each one's reason.
+// ReadQuarantined reads which of some winners are in tr_lease_quarantine, by the
+// lease's id, its primary key, and each one's reason.
+func (s *Store) ReadQuarantined(ctx context.Context, ids []string) (map[string]string, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	ro := s.client.Single()
+	defer ro.Close()
+	return readQuarantined(ctx, ro, ids)
+}
+
+// quarantined is ReadQuarantined of a batch, in its transaction.
 func quarantined(ctx context.Context, txn *spanner.ReadWriteTransaction, won []WonSettle) (map[string]string, error) {
 	ids := make([]string, len(won))
 	for i, w := range won {
 		ids[i] = w.Winner.AuthorizationID
 	}
+	return readQuarantined(ctx, txn, ids)
+}
+
+func readQuarantined(ctx context.Context, from interface {
+	ReadWithOptions(context.Context, string, spanner.KeySet, []string, *spanner.ReadOptions) *spanner.RowIterator
+}, ids []string) (map[string]string, error) {
 	kept := map[string]string{}
-	err := txn.ReadWithOptions(ctx, "tr_lease_quarantine", stringKeySet(ids), []string{"authorization_id", "reason"},
+	err := from.ReadWithOptions(ctx, "tr_lease_quarantine", stringKeySet(ids), []string{"authorization_id", "reason"},
 		&spanner.ReadOptions{RequestTag: tag("write-settles")}).Do(func(row *spanner.Row) error {
 		var id, reason string
 		if err := row.Columns(&id, &reason); err != nil {
@@ -395,10 +438,10 @@ type claimedSettle struct {
 	terminalAt  spanner.NullTime
 }
 
-// writeClaimed settles the rows it can of the winners that have rows, and
-// writes everything else of those winners' alone. It returns which they are.
-func (s *Store) writeClaimed(ctx context.Context, txn *spanner.ReadWriteTransaction, won []WonSettle,
-	moved map[keyShard]movedUsage, out *SettleWrites) (map[string]bool, error) {
+// claimSettles settles the rows it can of the winners that have rows. It returns
+// which they are, by id, and the time it did.
+func claimSettles(ctx context.Context, txn *spanner.ReadWriteTransaction, won []WonSettle) (map[string]claimedSettle, time.Time, error) {
+	var now time.Time
 	var ids []string
 	var rows []settleRow
 	for _, w := range won {
@@ -410,11 +453,10 @@ func (s *Store) writeClaimed(ctx context.Context, txn *spanner.ReadWriteTransact
 			Lease: w.Ref.LeaseID, Payload: w.Rows.Payload, Cost: w.Winner.Charge, RequestID: w.Rows.GatewayRequestID,
 			Origins: w.Rows.Origins})
 	}
-	if len(ids) == 0 {
-		return nil, nil
-	}
 	claimed := map[string]claimedSettle{}
-	var now time.Time
+	if len(ids) == 0 {
+		return claimed, now, nil
+	}
 	err := txn.QueryWithOptions(ctx, spanner.Statement{SQL: claimSettlesSQL, Params: map[string]any{"ids": ids, "rows": rows}},
 		spanner.QueryOptions{RequestTag: tag("write-settles")}).Do(func(row *spanner.Row) error {
 		var id string
@@ -427,12 +469,23 @@ func (s *Store) writeClaimed(ctx context.Context, txn *spanner.ReadWriteTransact
 		claimed[id] = c
 		return nil
 	})
-	if err != nil || len(claimed) == 0 {
-		return nil, err
+	return claimed, now, err
+}
+
+// usageOf is the usage counter that takes a winner's charge.
+func (w WonSettle) usageOf() usageRow {
+	return usageRow{keyShard{w.Rows.KeyHash, w.Rows.Shard}, w.Rows.UsageType == "BYOK"}
+}
+
+// writeClaimed writes everything else of the claimed winners'.
+func (s *Store) writeClaimed(ctx context.Context, txn *spanner.ReadWriteTransaction, won []WonSettle,
+	claimed map[string]claimedSettle, now time.Time, moved map[keyShard]movedUsage, out *SettleWrites) error {
+	if len(claimed) == 0 {
+		return nil
 	}
-	written := make(map[string]bool, len(claimed))
 	var reservations []string
 	var reserved []reservationRow
+	var err error
 	usage := map[usageRow]int64{}
 	var mutations []*spanner.Mutation
 	for i, w := range won {
@@ -440,14 +493,13 @@ func (s *Store) writeClaimed(ctx context.Context, txn *spanner.ReadWriteTransact
 		if !ok {
 			continue
 		}
-		written[w.Row] = true
 		out.Winners[i].Done = SettleWritten
 		reservations = append(reservations, c.reservation)
 		reserved = append(reserved, reservationRow{ID: c.reservation, UsageType: w.Rows.UsageType, TerminalAt: c.terminalAt})
 		if w.Winner.Charge > 0 {
-			r := usageRow{keyShard{w.Rows.KeyHash, w.Rows.Shard}, w.Rows.UsageType == "BYOK"}
+			r := w.usageOf()
 			if usage[r], err = plus(usage[r], w.Winner.Charge); err != nil {
-				return nil, err
+				return LocalError{Err: err}
 			}
 		}
 		mutations = append(mutations, w.Rows.mutations(now)...)
@@ -455,15 +507,24 @@ func (s *Store) writeClaimed(ctx context.Context, txn *spanner.ReadWriteTransact
 	n, err := txn.UpdateWithOptions(ctx, spanner.Statement{SQL: claimReservationsSQL,
 		Params: map[string]any{"ids": reservations, "rows": reserved}}, spanner.QueryOptions{RequestTag: tag("write-settles")})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if n != int64(len(claimed)) {
-		return nil, fmt.Errorf("store: %d reservations of %d settles", n, len(claimed))
+		return fmt.Errorf("store: %d reservations of %d settles", n, len(claimed))
 	}
 	if out.Missed, err = s.bookKeyUsage(ctx, txn, usage, moved); err != nil {
-		return nil, err
+		return err
 	}
-	return written, txn.BufferWrite(mutations)
+	unbooked := map[usageRow]bool{}
+	for _, m := range out.Missed {
+		unbooked[usageRow{keyShard{m.KeyHash, m.Shard}, m.BYOK}] = !m.Booked
+	}
+	for i, w := range won {
+		if out.Winners[i].Done == SettleWritten && w.Winner.Charge > 0 && unbooked[w.usageOf()] {
+			out.Winners[i].Reason = QuarantineUnbooked
+		}
+	}
+	return txn.BufferWrite(mutations)
 }
 
 // mutations are the rows that only the settle makes. Spanner applies them at
@@ -483,13 +544,13 @@ func (r *SettleRows) mutations(now time.Time) []*spanner.Mutation {
 	return out
 }
 
-// settleTheRest says what became of each winner that was not written: the
+// settleTheRest says what became of each winner that was not claimed: the
 // transaction reads its row, so an answer stands when it commits.
-func settleTheRest(ctx context.Context, txn *spanner.ReadWriteTransaction, won []WonSettle, written map[string]bool,
+func settleTheRest(ctx context.Context, txn *spanner.ReadWriteTransaction, won []WonSettle, claimed map[string]claimedSettle,
 	out *SettleWrites) error {
 	var ids []string
 	for _, w := range won {
-		if w.Row != "" && !written[w.Row] {
+		if _, ours := claimed[w.Row]; w.Row != "" && !ours {
 			ids = append(ids, w.Row)
 		}
 	}
@@ -518,7 +579,7 @@ func settleTheRest(ctx context.Context, txn *spanner.ReadWriteTransaction, won [
 		}
 	}
 	for i, w := range won {
-		if written[w.Row] {
+		if _, ours := claimed[w.Row]; ours {
 			continue
 		}
 		got, has := rows[w.Row]
@@ -546,7 +607,7 @@ func settleTheRest(ctx context.Context, txn *spanner.ReadWriteTransaction, won [
 	return nil
 }
 
-// quarantine keeps a winner that cannot be written, with its record. One that
+// quarantine keeps a winner for a person, with its record. One that
 // is there for another reason keeps its place in the archive and its time.
 func quarantine(w WonSettle, reason string, has bool) (*spanner.Mutation, error) {
 	row := map[string]any{"authorization_id": w.Winner.AuthorizationID, "reason": reason, "record": w.Record}

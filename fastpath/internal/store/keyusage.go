@@ -8,7 +8,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"cloud.google.com/go/spanner"
@@ -17,7 +20,7 @@ import (
 )
 
 // MissedUsage is a key's usage that its shard had no row for: booked on shard
-// 0, or, for a key with no row at all, a deleted one, not booked.
+// 0, or, for a key with no row at all, not booked.
 type MissedUsage struct {
 	KeyHash string
 	Shard   int64
@@ -62,20 +65,38 @@ func (s *Store) ReadKeyUsageShards(ctx context.Context, keyHashes []string) (map
 		if err := row.Columns(&hash, &body); err != nil {
 			return err
 		}
-		var key struct {
-			Shards *int64 `json:"usage_shard_count"`
-			Strict bool   `json:"budget_strict"`
-		}
-		if json.Unmarshal([]byte(body), &key) == nil && key.Shards != nil && *key.Shards >= 1 &&
-			*key.Shards <= keywindow.MaxShards && !key.Strict {
-			out[hash] = *key.Shards
-		}
+		out[hash] = usageShards(body)
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	return out, nil
+}
+
+// usageShards is the count that a key's body states, read as Python reads it: a
+// number is cut to a whole one, and text can be one. Any that Python would refuse
+// is 1.
+func usageShards(body string) int64 {
+	var key struct {
+		Shards any  `json:"usage_shard_count"`
+		Strict bool `json:"budget_strict"`
+	}
+	if json.Unmarshal([]byte(body), &key) != nil || key.Strict {
+		return 1
+	}
+	n := 0.0
+	switch count := key.Shards.(type) {
+	case float64:
+		n = math.Trunc(count)
+	case string:
+		whole, _ := strconv.ParseInt(strings.TrimSpace(count), 10, 32)
+		n = float64(whole)
+	}
+	if n < 1 || n > keywindow.MaxShards {
+		return 1
+	}
+	return int64(n)
 }
 
 // keyShard is a row of a key's counters.
@@ -91,7 +112,8 @@ type usageRow struct {
 }
 
 // movedUsage is where the usage of a shard that takes none goes: to shard 0, or
-// nowhere, for a deleted key.
+// nowhere, for a key that had no row. Shard 0 of that one is tried all the same:
+// a hand can have put it back since.
 type movedUsage int
 
 const (
@@ -138,8 +160,8 @@ func bookUsageSQL(byok, current bool) string {
 // in one order, so that two batches queue rather than abort each other, in the
 // windows of the time as it begins, which Python reads here too: the claims
 // before it may have waited for longer than a window had left. The usage of a
-// shard in moved goes where that says, and is told; one that finds no row to
-// take it fails the commit with shardsGone.
+// shard in moved goes where that says, and is told; any other that finds no row
+// to take it fails the commit with shardsGone.
 func (s *Store) bookKeyUsage(ctx context.Context, txn *spanner.ReadWriteTransaction, usage map[usageRow]int64,
 	moved map[keyShard]movedUsage) ([]MissedUsage, error) {
 	if len(usage) == 0 {
@@ -147,19 +169,17 @@ func (s *Store) bookKeyUsage(ctx context.Context, txn *spanner.ReadWriteTransact
 	}
 	var missed []MissedUsage
 	booked := make(map[usageRow]int64, len(usage))
+	nowhere := map[string]bool{}
 	for _, r := range inOrder(usage) {
 		to := r
 		if where := moved[r.keyShard]; where != 0 {
-			missed = append(missed, MissedUsage{KeyHash: r.keyHash, Shard: r.shard, Micro: usage[r], BYOK: r.byok,
-				Booked: where == toShardZero})
-			if where == toNowhere {
-				continue
-			}
+			missed = append(missed, MissedUsage{KeyHash: r.keyHash, Shard: r.shard, Micro: usage[r], BYOK: r.byok, Booked: true})
+			nowhere[r.keyHash] = nowhere[r.keyHash] || where == toNowhere
 			to.shard = 0
 		}
 		sum, err := plus(booked[to], usage[r])
 		if err != nil {
-			return nil, err
+			return nil, LocalError{Err: err}
 		}
 		booked[to] = sum
 	}
@@ -174,6 +194,19 @@ func (s *Store) bookKeyUsage(ctx context.Context, txn *spanner.ReadWriteTransact
 	if err != nil {
 		return nil, err
 	}
+	gone = slices.DeleteFunc(gone, func(r usageRow) bool {
+		_, own := usage[r]
+		if !nowhere[r.keyHash] || own && moved[r.keyShard] == 0 {
+			// Shard 0's own usage is told of once it is in moved as well.
+			return false
+		}
+		for i := range missed {
+			if missed[i].KeyHash == r.keyHash && missed[i].BYOK == r.byok {
+				missed[i].Booked = false
+			}
+		}
+		return true
+	})
 	if len(gone) > 0 {
 		return nil, &shardsGone{gone}
 	}
@@ -193,10 +226,10 @@ const findKeysSQL = `SELECT key_hash, LOGICAL_OR(shard = 0 AND reserved >= 0) FR
  WHERE key_hash IN UNNEST(@keys) GROUP BY key_hash`
 
 // moveUsage says in moved where the usage of shards that took none goes: to
-// shard 0, or nowhere if the key has no row at all, and so is a deleted one
-// (_release_key_or_skip_deleted in src/trusted_router/storage_gcp_authorize.py).
-// A key with rows of which shard 0 is not one that takes it is an error, and
-// its settles wait for a hand.
+// shard 0, or nowhere if the key has no row at all, as
+// _release_key_or_skip_deleted in src/trusted_router/storage_gcp_authorize.py
+// skips it. A key with rows of which shard 0 is not one that takes it is an
+// error of its settles' own, which wait for a hand.
 func (s *Store) moveUsage(ctx context.Context, gone []usageRow, moved map[keyShard]movedUsage) error {
 	var keys []string
 	for _, r := range gone {
@@ -234,7 +267,7 @@ func (s *Store) moveUsage(ctx context.Context, gone []usageRow, moved map[keySha
 		case r.shard != 0 && takes:
 			moved[r.keyShard] = toShardZero
 		default:
-			return fmt.Errorf("store: a key's usage found neither shard %d nor a shard 0 that takes it", r.shard)
+			return LocalError{Err: fmt.Errorf("store: a key's usage found neither shard %d nor a shard 0 that takes it", r.shard)}
 		}
 	}
 	return nil

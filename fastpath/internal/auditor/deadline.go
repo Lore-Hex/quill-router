@@ -347,6 +347,15 @@ func (s boundPendingStore) ReadStagedBatch(ctx context.Context, keys ...store.St
 	})
 }
 
+func (s boundPendingStore) ReadStagedUpTo(ctx context.Context, size int, keys ...store.StagedKey) ([]store.StagedRecord, bool, error) {
+	more := false
+	records, err := call(s.bound, ctx, "read staged", "", func(ctx context.Context) (records []store.StagedRecord, err error) {
+		records, more, err = s.s.ReadStagedUpTo(ctx, size, keys...)
+		return records, err
+	})
+	return records, more, err
+}
+
 func (s boundPendingStore) WriteRecords(ctx context.Context, records []store.LeaseRecord) error {
 	_, err := call(s.bound, ctx, "write records", "", func(ctx context.Context) (struct{}, error) {
 		return struct{}{}, s.s.WriteRecords(ctx, records)
@@ -401,6 +410,12 @@ func (s boundSettleRowStore) ReadSettleGenerations(ctx context.Context, ids []st
 func (s boundSettleRowStore) ReadKeyUsageShards(ctx context.Context, keyHashes []string) (map[string]int64, error) {
 	return call(s.bound, ctx, "settle keys", "", func(ctx context.Context) (map[string]int64, error) {
 		return s.s.ReadKeyUsageShards(ctx, keyHashes)
+	})
+}
+
+func (s boundSettleRowStore) ReadQuarantined(ctx context.Context, ids []string) (map[string]string, error) {
+	return call(s.bound, ctx, "settle quarantine", "", func(ctx context.Context) (map[string]string, error) {
+		return s.s.ReadQuarantined(ctx, ids)
 	})
 }
 
