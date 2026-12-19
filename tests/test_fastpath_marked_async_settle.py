@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import copy
 import dataclasses
+import datetime as dt
 import hashlib
 import json
 from collections.abc import Iterator
@@ -19,10 +20,10 @@ import pytest
 from fastapi import HTTPException
 from google.api_core.exceptions import ServiceUnavailable
 
-from tests.test_async_settle_handler import NOW, _env_context, call, prepare
+from tests.test_async_settle_handler import NOW, _drain_async, _env_context, call, prepare
 from tests.test_async_settle_memory import Clock as MemoryClock
 from tests.test_async_settle_memory import ParkedThread
-from tests.test_fastpath_marked_settle import DOOR, LEASE_ID, Lease, write_winner
+from tests.test_fastpath_marked_settle import DOOR, LEASE_ID, Lease, write_refund, write_winner
 from tests.test_settle_outbox_drain import _client
 from trusted_router import billing_snapshot as billing
 from trusted_router.async_settle_ticket import verify_lookup_ticket
@@ -547,6 +548,27 @@ def test_an_older_processs_intent_says_nothing_of_what_the_lease_decided(
     write_winner(held.database, "auth-v1", won)
     for each in (again, other):
         assert held.ask("sync", each)[1]["data"]["cost_microdollars"] == won["Charge"]
+
+
+def test_an_accepted_settles_records_at_no_cost_are_its_drains(env: Any, lease: Lease) -> None:
+    """An older process accepted it, and its hold was reaped at nothing since."""
+    held = Held(env)
+    held.store.generation_store._analytics_outbox = SpannerAnalyticsOutbox(held.database, held.store._param_types)
+    _intent_of_an_older_process(held)
+    write_refund(held.database, "auth-v1")
+    held.database.gateway_authorizations["auth-v1"]["zero_reap_at"] = dt.datetime(2026, 10, 1, tzinfo=dt.UTC)
+    with pytest.raises(HTTPException) as refused:
+        held.older()
+    assert refused.value.status_code == 503 and not held.database.generation_records
+    with pytest.MonkeyPatch.context() as draining:
+        # Its check of the balance, as after any accepted settle.
+        draining.setattr(refill_followups.FOLLOW_UPS, "note", lambda *_args, **_kwargs: None)
+        _drain_async()
+    (intent,) = held.database.settle_outbox.values()
+    (written,) = [json.loads(each["payload"]) for each in held.database.generation_records.values()]
+    assert (intent["status"], written["total_cost_microdollars"]) == ("done", 0) and not lease.settles()
+    assert held.row().finalized_generation_id == written["id"]
+    assert held.older()["cost_microdollars"] == 0 and len(held.database.generation_records) == 1
 
 
 @pytest.mark.parametrize("mode", MODES)

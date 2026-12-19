@@ -756,9 +756,9 @@ class FrontDoorClient:
                 self._failed(breaker, deadline)
                 logger.warning("fastpath %s via %s failed: %s", path, address, type(exc).__name__)
                 continue
-            if unserved_ok and (response.status_code == 404 or response.status_code == 400 and "Row" in body):
-                # A front door from before the path: it is up, and does not
-                # serve this. Neither its health nor a failure; the caller
+            if unserved_ok and (response.status_code == 404 or response.status_code == 400 and body.keys() & {"Row", "Decided"}):
+                # A front door from before the path, or the question: it is up, and
+                # does not serve this. Neither its health nor a failure; the caller
                 # reads it as no answer of the path's own.
                 logger.warning("fastpath %s via %s: not served", path, address)
                 return {"Status": UNSERVED}
