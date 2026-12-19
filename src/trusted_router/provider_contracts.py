@@ -185,6 +185,19 @@ OPERATOR_HELD_PROVIDER_MODELS = frozenset(
         # both canaries on this exact ID before restoring it. Other hosts and
         # Atlas's other Qwen sizes are unaffected.
         ("atlas-cloud", "qwen/qwen3.5-122b-a10b"),
+        # QUILL-ROUTER-PV: Atlas lists GLM 5V Turbo, with a price, but answers
+        # every request for it with HTTP 400 "invalid request params": text,
+        # image, streaming, with or without max_tokens (December 19, 2026). No
+        # probe or customer request has succeeded since at least November 8.
+        # Require a successful canary on this exact ID. SiliconFlow, Venice
+        # and Z.ai serve the model.
+        ("atlas-cloud", "z-ai/glm-5v-turbo"),
+        # December 19, 2026: Featherless answers every request for these two
+        # with "model_not_deployed". Its status fields do not show it: Qwen3
+        # 235B Thinking reads "active". Require a successful canary on the
+        # exact ID. No other host serves either model.
+        ("featherless", "qwen/qwen3-235b-a22b-thinking-2507"),
+        ("featherless", "microsoft/phi-3.5-mini-instruct"),
         # QUILL-ROUTER-P8: the undated Particle route still returns 503 after
         # a timed hold. Require a successful canary on this exact ID. The
         # separately billed 1017 release works; never substitute it here.

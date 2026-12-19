@@ -18,7 +18,7 @@ from scripts.pricing.base import (
 from scripts.pricing.base import (
     fetch_catalog_json as fetch_json,
 )
-from scripts.pricing.manifest import write_discovered_embedding_manifest
+from scripts.pricing.manifest import models_requiring_canary, write_discovered_embedding_manifest
 from scripts.pricing.openai_catalog import dollars_per_token_to_micro_per_m, positive_int
 
 SLUG = "jina"
@@ -118,11 +118,20 @@ def fetch() -> ProviderPricingResult:
         raise RuntimeError("; ".join(errors))
     representative = "jina-ai/jina-embeddings-v5-text-nano"
     healthy = _probe(api_key, discovered[representative]["upstream_id"])
-    for row in discovered.values():
-        if row["model_type"] == "rerank":
-            continue
-        row["routable"] = healthy
-        if not healthy:
+    embeddings = {mid for mid, row in discovered.items() if row["model_type"] != "rerank"}
+    # One model's answer says nothing about another's. Jina still lists and
+    # prices jina-embedding-b-en-v1, but its API no longer accepts the name, so
+    # every request failed while the representative passed. A new model, or one
+    # that failed before, answers for itself.
+    checked = models_requiring_canary(MANIFEST_PATH, embeddings - {representative})
+    failed = {
+        mid for mid in checked
+        if not healthy or not _probe(api_key, discovered[mid]["upstream_id"])
+    }
+    for mid in embeddings:
+        row = discovered[mid]
+        row["routable"] = healthy and mid not in failed
+        if not row["routable"]:
             row["routable_reason"] = "provider-canary-failed"
     _discovered_rows = discovered
     return ProviderPricingResult(
@@ -134,6 +143,8 @@ def fetch() -> ProviderPricingResult:
             f"discovered {len(discovered)} priced embedding and rerank models",
             *notes,
             f"representative embedding canary {'passed' if healthy else 'failed'}",
+            *([f"not routable, failed its own canary: {', '.join(sorted(failed))}"]
+              if healthy and failed else []),
         ],
         include_in_price_index=False,
     )

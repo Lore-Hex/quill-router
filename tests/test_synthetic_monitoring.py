@@ -5496,6 +5496,131 @@ def test_configuration_alert_requires_fresh_sustained_evidence(
     ) == []
 
 
+_DEAD = ("atlas-cloud", "dead")
+
+
+def _dead_route(
+    count: int = 6, *, every_hours: int = 25, newest: int = 1, **fields: Any,
+) -> list[ProviderBenchmarkSample]:
+    """A route that refuses every probe, about once a day, at a host that serves."""
+    refusal = {"status": "unsupported", "error_type": "probe_config_error", "error_status": 400}
+    return [
+        _route_health_sample(
+            "sibling", provider=_DEAD[0], model="works", status="success", age_hours=newest + 1,
+        ),
+        *(
+            _route_health_sample(
+                f"dead-{i}", provider=_DEAD[0], model=_DEAD[1],
+                age_hours=newest + every_hours * i, **{**refusal, **fields},
+            ) for i in range(count)
+        ),
+    ]
+
+
+def _route_flags(samples: list[ProviderBenchmarkSample]) -> list[Any]:
+    return evaluate_route_health(_RouteHealthStore(samples), routes=[_DEAD])  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("fields", [
+    {},
+    {"status": "error", "error_type": "provider_error"},
+    {"error_type": "unsupported_route", "error_status": 404},
+])
+def test_a_rarely_probed_route_that_never_works_is_reported_once_a_day(
+    monkeypatch: pytest.MonkeyPatch, fields: dict[str, Any],
+) -> None:
+    # QUILL-ROUTER-PV: never six failures in 48 hours, so nothing alerted for weeks.
+    from trusted_router.synthetic import alerts, route_health
+
+    [flag] = _route_flags(_dead_route(**fields))
+    assert (flag.kind, flag.failures) == ("dead", 6)
+    sent: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(
+        alerts, "ops_alert", lambda message, *, fingerprint, **_: sent.append((message, fingerprint)),
+    )
+    midnight = dt.datetime(2026, 12, 19, tzinfo=dt.UTC)
+    for hour in range(24):
+        route_health.report_route_health([flag], now=midnight + dt.timedelta(hours=hour))
+    [(message, fingerprint)] = sent
+    assert fingerprint == ["route-dead", *_DEAD]
+    assert "atlas-cloud/dead refused 6 probes" in message
+
+
+def test_the_dead_route_report_needs_proof_that_only_this_route_is_dead(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trusted_router.synthetic import route_health
+
+    dead = _dead_route()
+    served = _route_health_sample(
+        "served", provider=_DEAD[0], model=_DEAD[1], status="success", age_hours=60,
+    )
+    assert _route_flags(_dead_route(5)) == []
+    assert _route_flags([*dead, served]) == []
+    # The host was serving nothing at the time, as far as we know: none at all,
+    # not since long before, or only once it had recovered. A wider problem.
+    assert _route_flags(dead[1:]) == []
+    for age_hours in (8, 0):
+        sibling = _route_health_sample(
+            "sibling", provider=_DEAD[0], model="works", status="success", age_hours=age_hours,
+        )
+        assert _route_flags([sibling, *dead[1:]]) == []
+    # Capacity, our own failures and an unfunded account are not refusals.
+    # Nor is a probe that ran out of its own token budget (no status), or a
+    # refused key, which the account-refusal rule reports within minutes.
+    for error_type, status in (
+        ("provider_error", 503), ("provider_error", 429), ("router_timeout", None),
+        ("router_bad_request", 400), ("monitor_workspace_paused", None),
+        ("provider_funding", 402), ("provider_funding", 400),
+        ("probe_config_error", None), ("provider_auth_config", 403),
+    ):
+        assert _route_flags(_dead_route(error_type=error_type, error_status=status)) == []
+    # Six refusals, but within two days of each other: still an outage, perhaps.
+    assert _route_flags(_dead_route(newest=8, every_hours=9)) == []
+    assert len(_route_flags(_dead_route(newest=8, every_hours=10))) == 1
+    # No refusal within two days.
+    assert _route_flags(_dead_route(newest=49, every_hours=20)) == []
+    # A route whose hold just lifted is on trial instead.
+    lifted = {_DEAD: dt.datetime.now(dt.UTC) - dt.timedelta(hours=2)}
+    monkeypatch.setattr(route_health, "recently_lifted_routes", lambda **_: lifted)
+    assert _route_flags(dead) == []
+
+
+@pytest.mark.parametrize("recent, raised", [
+    # Recovered: a week-old outage must not keep the failure rate high.
+    ([("success", None, None, hour) for hour in range(3)], []),
+    # A burst of funding errors that only the structural rule reports.
+    ([("error", "provider_funding", 402, 0)] * 6, ["structural"]),
+    ([("unsupported", "probe_config_error", 400, hour) for hour in range(6)], ["configuration"]),
+    ([("unsupported", "provider_auth_config", 401, 0)] * 20, ["configuration"]),
+    ([("error", "provider_error", 503, hour) for hour in range(6)], ["availability"]),
+    ([("unsupported", "provider_funding", 402, 0)], []),
+], ids=["recovered", "funding-burst", "configuration", "refused-key", "outage", "one-402"])
+@pytest.mark.parametrize("old", [
+    ("unsupported", "provider_funding", 402), ("unsupported", "probe_config_error", 400),
+    ("error", "provider_error", 400), ("error", "provider_error", 503), ("success", None, None),
+], ids=lambda old: f"old-{old[1]}-{old[2]}")
+def test_samples_older_than_two_days_change_no_other_rule(
+    recent: list[tuple[str, str | None, int | None, int]], raised: list[str],
+    old: tuple[str, str | None, int | None],
+) -> None:
+    newer = [
+        _route_health_sample(
+            f"new-{i}", provider=_DEAD[0], model=_DEAD[1], status=status, age_hours=age,
+            error_type=error_type, error_status=error_status,
+        ) for i, (status, error_type, error_status, age) in enumerate(recent)
+    ]
+    older = [
+        _route_health_sample(
+            f"old-{i}", provider=_DEAD[0], model=_DEAD[1], status=old[0],
+            age_hours=72 + i, error_type=old[1], error_status=old[2],
+        ) for i in range(40)
+    ]
+    flags = _route_flags(newer)
+    assert [flag.kind for flag in flags] == raised
+    assert _route_flags([*newer, *older]) == flags
+
+
 def test_configuration_flag_carries_newest_sanitized_error_message() -> None:
     # Sentry QUILL-ROUTER-FF (alibaba qwen-plus, probe_config_error) carried
     # only the error class, so the provider's reason was unrecoverable.
