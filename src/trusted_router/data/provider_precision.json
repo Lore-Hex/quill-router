@@ -360,15 +360,15 @@
       "int4",
       "fp8"
     ],
-    "kv_cache_dtype": "bfloat16",
+    "kv_cache_dtype": null,
     "model_repository": "graphistry/GLM-5.3-Flash-W4AFP8",
     "model_revision": "99f1fa70408c52b007d4fd69e02e5a522422e755",
-    "reviewed_on": "2026-10-02",
+    "reviewed_on": "2026-12-19",
     "sources": [
       {
         "title": "Published serving configuration",
-        "url": "https://github.com/nearai/cvm-compose-files/blob/ddec8d8c4f637d16884ca949e43c51582d8ed858/prod/GLM-5.3-Flash-SGL-TP2x4-W4AFP8.yaml",
-        "sha256": "5745db6b0d3e4a4f1ff6872acbf90da254ef83ca834c0bfd4cffb86f540ff781"
+        "url": "https://github.com/nearai/cvm-compose-files/blob/4995487837a54772d915aa66263f9c49c5773a8f/prod/glm-5.3-flash-vllm-pd2x2.yaml",
+        "sha256": "41e6a743c1632eedd51f509f64cd35d84079bf77468f5662bb7fff5d80548869"
       },
       {
         "title": "Pinned weight configuration",
@@ -379,7 +379,7 @@
         "url": "https://huggingface.co/graphistry/GLM-5.3-Flash-W4AFP8/blob/99f1fa70408c52b007d4fd69e02e5a522422e755/README.md"
       }
     ],
-    "notes": "W4AFP8: routed MoE expert weights are symmetric group-128 INT4 with FP8 activation scales; attention, dense MLPs and shared experts retain source block-FP8 weights. Published serving command separately selects BF16 KV cache."
+    "notes": "W4AFP8: routed MoE expert weights are symmetric group-128 INT4 with FP8 activation scales; attention, dense MLPs and shared experts retain source block-FP8 weights. The serving command selects KV cache precision automatically."
   },
   {
     "provider": "privatemode",

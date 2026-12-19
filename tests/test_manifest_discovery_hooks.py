@@ -428,6 +428,19 @@ def test_gemini_live_discovery_requires_only_new_stable_text_release(
     )
 
 
+@pytest.mark.parametrize("discovered", [False, True])
+def test_gemini_requires_helium_price_even_after_unpriced_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, discovered: bool,
+) -> None:
+    path = tmp_path / "google-ai-studio.json"
+    mid = "google/gemini-helium"
+    waiting = _manifest_row(mid, "gemini-helium", routable=False, routable_reason="awaiting-price")
+    _write_manifest(path, "google-ai-studio", [waiting] if discovered else [])
+    monkeypatch.setattr(gemini, "MANIFEST_PATH", path)
+    live = {mid: {}, "google/gemini-4-helium": {}, "google/gemini-helium-live": {}}
+    assert gemini._new_required_price_ids(live) == {mid}
+
+
 def test_awaiting_price_auto_promotes_but_curated_false_row_is_untouched(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

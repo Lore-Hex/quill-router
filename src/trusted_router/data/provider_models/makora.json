@@ -3,7 +3,7 @@
   "provider": "makora",
   "source": "https://inference.makora.com/v1/models",
   "pricing_source": "https://inference.makora.com/v1/models",
-  "generated_at": "2026-12-19T09:30:49Z",
+  "generated_at": "2026-12-19T15:45:26Z",
   "price_scale": "microdollars_per_million",
   "model_count": 27,
   "models": [
@@ -1033,9 +1033,7 @@
       "cached_input_token_price_per_m": 60000,
       "routable": false,
       "routable_reason": "delisted-upstream",
-      "unserved_hold_count": 1,
-      "missing_since": "2026-12-15",
-      "unserved_lifted_at": "2026-12-15T14:18:24Z"
+      "missing_since": "2026-12-15"
     },
     {
       "display_name": "deepseek-ai/DeepSeek-V4.1-Flash-1214",

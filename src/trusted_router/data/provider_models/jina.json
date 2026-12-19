@@ -125,9 +125,10 @@
       "id": "jina-ai/jina-embedding-b-en-v1",
       "upstream_id": "jina-embedding-b-en-v1",
       "context_length": 512,
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 50000,
-      "output_token_price_per_m": 0
+      "output_token_price_per_m": 0,
+      "routable_reason": "provider-canary-failed"
     },
     {
       "display_name": "Jina AI: Jina Embeddings v2 Base Code",
@@ -418,7 +419,7 @@
   ],
   "source": "https://api.jina.ai/v1/models",
   "pricing_source": "https://api.jina.ai/v1/models",
-  "generated_at": "2026-12-19T09:30:49Z",
+  "generated_at": "2026-12-19T15:45:26Z",
   "price_scale": "microdollars_per_million",
   "model_count": 19
 }

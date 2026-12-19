@@ -175,6 +175,10 @@ from typing import Any
 
 import pytest
 
+# Held here because a test may replace dis.get_instructions while it runs, and
+# the recorder reads bytecode in the middle of that test.
+_get_instructions = dis.get_instructions
+
 RECORDER_VERSION = "7"  # scripts/ci/testmap.py holds the same value; its tests compare the two
 
 TOOL_ID = 3
@@ -343,13 +347,13 @@ def keeps_cache(code: Any) -> bool:
     instructions: list[dis.Instruction] | None = None
     ops = code.co_code[::2]
     if any(op in ops for op in GLOBAL_WRITES):
-        instructions = list(dis.get_instructions(code))
+        instructions = list(_get_instructions(code))
         if not _only_resets_and_counters(instructions):
             return True
     if not any(CACHE_NAME.search(name) or name.startswith("_") and not name.startswith("__") for name in code.co_names):
         return False
     if instructions is None:
-        instructions = list(dis.get_instructions(code))
+        instructions = list(_get_instructions(code))
     named: dict[tuple[int, int], int] = {}  # where a cache-named or private global load starts -> its index
     for index, ins in enumerate(instructions):
         name = ins.argval if isinstance(ins.argval, str) else ""
