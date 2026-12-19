@@ -251,6 +251,8 @@ def what_the_settle_path_told_of_is_checked_no_more(table: Table) -> None:
     row = table.row("daily", TODAY)
     assert row is not None and (row["total"], row["alerted"]) == (9, True) and [row[name] for name in _WORK] == _NONE
     told("weekly")
+    row = table.row("weekly", TODAY)
+    assert row is not None and (row["generation"], row["alerted"]) == (1, True)
     claim = table.claimed()
     assert _only(claim).window == "monthly" and table.holds(claim) == [True]
     table.queue.told(table.workspace, table.key, [("monthly", MONTH, 9)])
@@ -259,9 +261,15 @@ def what_the_settle_path_told_of_is_checked_no_more(table: Table) -> None:
     table.batch(windows={("daily", TODAY): 10, ("weekly", TODAY): 10, ("monthly", MONTH): 10}, workspace=False)
     assert table.queue.claim(limit=50) is None and all(row["alerted"] for row in table.rows().values())
     assert {row["total"] for row in table.rows().values()} == {9}
-    # Another instance's is.
-    table.batch(windows={("daily", TOMORROW): 9}, workspace=False)
-    assert _only(table.claimed()).window_start == TOMORROW
+    # Another instance's is. One email would tell of all that a claim has of a key,
+    # so it waits if one of them was told of, whichever that is.
+    for day, window in ((TOMORROW, "weekly"), (TOMORROW + dt.timedelta(days=1), "daily")):
+        table.batch(windows={("daily", day): 9, ("weekly", day): 9}, workspace=False)
+        claim = table.claimed()
+        assert {row.window_start for row in claim.rows} == {day} and table.holds(claim) == [True, True]
+        table.queue.told(table.workspace, table.key, [(window, day, 9)])
+        assert sorted(table.holds(claim)) == [False, True]
+        assert table.queue.finish(claim, _all(claim)) == ["finished"] * 2
 
 
 def a_check_put_off_is_due_again_later(table: Table) -> None:

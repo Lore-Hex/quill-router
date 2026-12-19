@@ -150,7 +150,7 @@ class SpannerSettleFollowups:
                 Followup(
                     workspace_id=row["workspace_id"], key_hash=row["key_hash"], window=row["spend_window"],
                     window_start=row["window_start"], generation=row["generation"], due_at=row["due_at"],
-                    pending_since=row["pending_since"] or row["due_at"],
+                    pending_since=row["pending_since"],
                     refill_generation=row["refill_generation"], model=row["model"] or "",
                     provider=row["provider"] or "", called_at=row["called_at"], total=row["total"] or 0,
                 )

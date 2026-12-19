@@ -201,6 +201,14 @@ def test_a_check_to_be_made_again_keeps_its_key(drain: Drain, outcome: Any, wait
     assert drain.refills == [drain.refill(1)] * 2
 
 
+def test_a_check_whose_halves_both_failed_is_made_again_as_soon_as_its_refill_can_be(drain: Drain) -> None:
+    drain.outcomes, drain.recorded = [CHANGED], [False]
+    drain.table.batch()
+    assert drain.run() == {"put_off": 1}
+    drain.table.now += dt.timedelta(seconds=60)
+    assert drain.run() == {"finished": 1} and len(drain.refills) == len(drain.milestones) == 2
+
+
 def test_a_milestone_that_could_not_be_written_is_tried_again(drain: Drain) -> None:
     drain.recorded = [False]
     drain.table.batch(charged=False)
@@ -285,6 +293,8 @@ def test_a_payment_answers_for_every_charge_in_the_balance_it_was_decided_on(pay
 
     drain.recorded = [meanwhile]
     assert drain.run() == {"asked_again": 1} and payments.charges == [drain.refill(2)]
+    row = drain.table.row()
+    assert row is not None and row["due_at"] is not None and row["refill_generation"] is None
     payments.webhook(drain.refill(2), 10)
     assert drain.run() == {"finished": 1} and payments.charges == [drain.refill(2)]
 
@@ -713,6 +723,24 @@ def test_workers_that_keep_stopping_are_told_of(drain: Drain, caplog: pytest.Log
     assert drain.run() == {"finished": 1}
     (told,) = _alerts(caplog)
     assert "settle follow-ups late overdue_seconds=900" in told
+
+
+def test_a_check_that_cannot_be_made_is_told_of_though_settles_keep_asking(
+    drain: Drain, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The batch that lands during each leaves the row due, and as old as it was."""
+    def another() -> AutoRefillOutcome:
+        drain.table.batch()
+        return PENDING
+
+    drain.table.batch()
+    drain.outcomes = [another] * 7
+    for _ in range(6):
+        assert drain.run() == {"asked_again": 1} and not _alerts(caplog)
+        drain.table.now += dt.timedelta(minutes=5)
+    assert drain.run() == {"asked_again": 1}
+    (told,) = _alerts(caplog)
+    assert "settle follow-up held pending_seconds=1800" in told
 
 
 def test_an_hours_alert_is_the_hours_it_is_raised_in(drain: Drain, monkeypatch: pytest.MonkeyPatch) -> None:
