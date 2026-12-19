@@ -341,17 +341,23 @@ def test_github_account_was_new(github_created: str | None, signed_up: str, new:
     assert tw.github_account_was_new(github_created, signed_up) is new
 
 
-def test_new_github_signup_alert(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_new_github_signup_is_logged_and_never_alerts(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
     alerts = _capture(monkeypatch)
 
-    assert tw.alert_new_github_signup(workspace_id="ws-1", github_created_at=_iso(NOW - dt.timedelta(seconds=20)), now=NOW)
-    assert not tw.alert_new_github_signup(workspace_id="ws-2", github_created_at=_iso(NOW - dt.timedelta(days=3)), now=NOW)
-    assert not tw.alert_new_github_signup(workspace_id="ws-3", github_created_at=None, now=NOW)
+    with caplog.at_level("INFO", logger=tw.__name__):
+        assert tw.log_new_github_signup(workspace_id="ws-1", github_created_at=_iso(NOW - dt.timedelta(seconds=20)), now=NOW)
+        assert not tw.log_new_github_signup(workspace_id="ws-2", github_created_at=_iso(NOW - dt.timedelta(days=3)), now=NOW)
+        assert not tw.log_new_github_signup(workspace_id="ws-3", github_created_at=None, now=NOW)
 
-    assert len(alerts) == 1
-    assert "workspace=ws-1" in alerts[0][0] and "signals=new_github_account" in alerts[0][0]
-    assert alerts[0][1] == ["abuse-tripwire", "new_github_account"]
-    assert alerts[0][2]["workspace_id"] == "ws-1"
+    assert [(record.levelname, record.getMessage()) for record in caplog.records] == [
+        ("INFO", "abuse.signal new_github_account workspace=ws-1 github_age_minutes=0"),
+    ]
+    assert alerts == []
+    # It is context for other findings, so it has no Sentry issue of its own.
+    assert "new_github_account" in tw.RISK_CONTEXT_SIGNALS
+    assert "new_github_account" not in tw.ALERT_FINGERPRINTS
 
 
 def test_parse_time_accepts_clickhouse_and_iso_forms() -> None:

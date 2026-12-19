@@ -661,11 +661,14 @@ def _latch_one(
     owner = store.get_user(workspace.owner_user_id) if workspace is not None else None
     established = owner_is_established(store, owner, settings, now)
     abuse_ref = f"paypal-adverse:{adverse.adverse_ref}"
+    already_paused = workspace is not None and "abuse" in workspace.billing_pause_causes
     if established:
         action = "alert_only_established"
     elif not settings.paypal_adverse_auto_latch:
         action = "would_latch"
     else:
+        # Recorded even when an earlier dispute already paused the workspace, so
+        # its history names every dispute.
         latched = store.record_workspace_abuse_and_demote(
             workspace_id,
             abuse_ref=abuse_ref,
@@ -673,7 +676,16 @@ def _latch_one(
             reason=f"PayPal {adverse.provider_subtype} {adverse.lifecycle_status} on a capture",
         )
         action = "latched" if latched else "already_latched"
-    if action != "already_latched":
+    if already_paused:
+        # One thief disputes one payment after another. The pause is the whole
+        # response, so a later dispute leaves nobody anything to do.
+        action = "already_latched"
+    if action == "already_latched":
+        log.warning(
+            "paypal.adverse already_latched workspace=%s subtype=%s status=%s",
+            workspace_id, adverse.provider_subtype, adverse.lifecycle_status,
+        )
+    else:
         ops_alert(
             f"paypal.adverse {action} workspace={workspace_id} "
             f"subtype={adverse.provider_subtype} status={adverse.lifecycle_status}",

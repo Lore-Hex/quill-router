@@ -128,7 +128,6 @@ ALERT_FINGERPRINTS: dict[str, list[str]] = {
         "starter_credit_farm",
         "linked_to_latched",
         "single_model_concentration",
-        "new_github_account",
         "linked_latch",
         "deferred",
     )
@@ -762,25 +761,26 @@ def run_hourly_tripwire_sweep(
     )
 
 
-def alert_new_github_signup(
+def log_new_github_signup(
     *,
     workspace_id: str,
     github_created_at: str | None,
     now: dt.datetime | None = None,
 ) -> bool:
-    """Signup-time context alert for a GitHub account under a day old.
+    """Log a signup whose GitHub account is under a day old. True when it was.
 
-    Detect only: the signup proceeds (it already receives no starter credit).
+    Not an alert: the signup proceeds, it already receives no starter credit,
+    and alone it leaves nobody anything to do. It is context. The hourly sweep
+    reads the same fact from the owner's record and names it beside a real
+    finding, and the PayPal guard refuses such an account's top-up.
     """
     current = (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC)
     if not github_account_was_new(github_created_at, current):
         return False
     created = parse_time(github_created_at)
     age_minutes = int((current - created).total_seconds() // 60) if created else -1
-    return ops_alert(
-        "abuse.signal new_github_account "
-        f"workspace={workspace_id} signals=new_github_account github_age_minutes={age_minutes}",
-        fingerprint=ALERT_FINGERPRINTS["new_github_account"],
-        tags={"tr_component": "abuse_tripwire", "abuse_signal": "new_github_account", "workspace_id": workspace_id},
-        claim_detail=workspace_id,
+    log.info(
+        "abuse.signal new_github_account workspace=%s github_age_minutes=%s",
+        workspace_id, age_minutes,
     )
+    return True

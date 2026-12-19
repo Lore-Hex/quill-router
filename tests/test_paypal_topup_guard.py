@@ -668,6 +668,41 @@ def test_reversal_on_established_workspace_alerts_without_latching(alerts: list[
     assert len(alerts) == 1 and "alert_only_established" in alerts[0]
 
 
+@pytest.mark.parametrize("established", [True, False])
+@pytest.mark.parametrize("auto_latch", [True, False])
+def test_a_further_dispute_on_a_paused_workspace_does_not_alert_again(
+    alerts: list[str], caplog: pytest.LogCaptureFixture, established: bool, auto_latch: bool,
+) -> None:
+    settings = _settings(paypal_adverse_auto_latch=auto_latch)
+    with TestClient(create_app(settings, init_observability=False)) as client:
+        workspace_id, user_id = _account()
+        if established:
+            _make_established(user_id)
+        _webhook(client, _capture_event(workspace_id, user_id))
+        _latch(workspace_id, "ops-earlier")
+        data = _webhook(client, _reversal_event())
+    assert data["adverse"] == ["applied"]
+    assert data["latches"] == [{"workspace_id": workspace_id, "action": "already_latched"}]
+    assert alerts == []
+    assert f"paypal.adverse already_latched workspace={workspace_id}" in caplog.text
+    # The dispute still goes on the record wherever it would have latched.
+    refs = {event.adverse_ref for event in STORE.target.trust_events.values() if event.kind == "abuse"}
+    assert len(refs - {"ops-earlier"}) == (1 if auto_latch and not established else 0)
+
+
+def test_a_dispute_after_the_pause_was_lifted_alerts_again(alerts: list[str]) -> None:
+    with TestClient(create_app(_settings(), init_observability=False)) as client:
+        workspace_id, user_id = _account()
+        _webhook(client, _capture_event(workspace_id, user_id))
+        _latch(workspace_id, "ops-earlier")
+        assert STORE.clear_workspace_abuse_pause(
+            workspace_id, abuse_ref="ops-earlier", operator_identity="ops", reason="reviewed",
+        )
+        data = _webhook(client, _reversal_event())
+    assert data["latches"] == [{"workspace_id": workspace_id, "action": "latched"}]
+    assert len(alerts) == 1
+
+
 def test_auto_latch_off_only_alerts_would_latch(alerts: list[str]) -> None:
     settings = _settings(paypal_adverse_auto_latch=False)
     with TestClient(create_app(settings, init_observability=False)) as client:
