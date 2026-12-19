@@ -489,8 +489,8 @@ resource "google_monitoring_alert_policy" "fastpath_fleet_audit_absent" {
 # keeps up. No line for 45 minutes is no node comparing, or a window that
 # takes too long to read for it to keep up. A node that takes the key reads
 # the hour before, so a silence misses a window only if no node compares for
-# longer than that; three failed reads miss one too, with lines that say
-# complete=false, which this does not see. Nor does it see a comparer that
+# longer than that, or if the comparer was behind already; three failed reads
+# miss one too, with lines that say complete=false, which this does not see. Nor does it see a comparer that
 # never wrote a line since the policy was last changed: an absence is of a
 # series that had a point since (docs/runbooks/fastpath-deploy.md, "Turning the
 # record comparer on"). A node cannot see its own silence, so this is Cloud
@@ -550,7 +550,7 @@ resource "google_monitoring_alert_policy" "fastpath_record_compare_absent" {
   }
 
   documentation {
-    content   = "No fast path node has written the record comparer's line (`fastpath record compare: window_start=...`) for 45 minutes, so settles are not being compared. After an hour, windows are missed. What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
+    content   = "No fast path node has written the record comparer's line (`fastpath record compare: window_start=...`) for 45 minutes, so settles are not being compared. After an hour, or sooner if the comparer was behind, windows are missed. What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
     mime_type = "text/markdown"
   }
 

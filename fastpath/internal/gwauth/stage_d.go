@@ -126,9 +126,10 @@ func pricingText(candidates []any) (string, error) {
 }
 
 // FrozenEndpoints are the endpoints that a row's pricing_snapshot has prices
-// for, in its order. It has none unless the text is, to the byte, what a stream
-// is admitted with, which Python's settle prices by: it goes by the catalog of
-// its day if it cannot use the row's (billing_pricing_snapshot in stage_d.py).
+// for, in its order. It has none unless the text is, to the byte, what both that
+// admit a stream write. That is more than Python's settle asks of it
+// (billing_pricing_snapshot in stage_d.py), which reads other spellings of the
+// same prices too.
 func FrozenEndpoints(snapshot string) []string {
 	var document struct {
 		Candidates []routingsnapshot.Price `json:"candidates"`

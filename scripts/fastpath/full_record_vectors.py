@@ -144,6 +144,10 @@ TRANSCRIPTION = _priced_as_the_fixture("google/gemini-3.5-transcribe", "google-a
 QUOTE = featherless_on_demand._endpoint(
     "featherless/fixture-lab/model-v1", 1_000_000, 2_000_000, None, context=128_000, limit=None, tools=False)
 FROZEN = (FETCH, ESTIMATED, SPEECH, TRANSCRIPTION, QUOTE)
+# A model that the catalog still has, though not where a request was let in to
+# it: at WITHDRAWN_ID.
+FALLBACK = _priced_as_the_fixture("fixture-lab/model-v2", PROVIDER_SLUG)
+WITHDRAWN_ID = f"{FALLBACK.model_id}@withdrawn-provider/prepaid"
 
 
 # What the settle path asked of the store for each case's records: the
@@ -329,11 +333,11 @@ def _patched_env(auth: GatewayAuthorization, cfg: Settings) -> Iterator[tuple[li
     with (
         mock.patch.dict(catalog.PROVIDERS, {PROVIDER_SLUG: PROVIDER}),
         mock.patch.dict(catalog.MODELS, {
-            MODEL_ID: MODEL, **{e.model_id: dataclasses.replace(MODEL, id=e.model_id, provider=e.provider) for e in FROZEN},
+            MODEL_ID: MODEL, **{e.model_id: dataclasses.replace(MODEL, id=e.model_id, provider=e.provider) for e in (*FROZEN, FALLBACK)},
         }),
         mock.patch.dict(
             catalog.MODEL_ENDPOINTS,
-            {e.id: e for e in (ENDPOINT_CREDITS, ENDPOINT_BYOK, *FROZEN)},
+            {e.id: e for e in (ENDPOINT_CREDITS, ENDPOINT_BYOK, *FROZEN, FALLBACK)},
         ),
         mock.patch.object(tr_config, "get_settings", lambda: cfg),
         mock.patch.multiple(
@@ -401,6 +405,10 @@ def _auth_input(auth: GatewayAuthorization) -> dict[str, Any]:
         "fastpath_end_of_life": auth.fastpath_end_of_life,
         "idempotency_key": auth.idempotency_key,
         "idempotency_fingerprint": auth.idempotency_fingerprint,
+        "stage_d_reason": auth.stage_d_reason,
+        "stage_d_prompt_tokens": auth.stage_d_prompt_tokens,
+        "stage_d_max_output_tokens": auth.stage_d_max_output_tokens,
+        "pricing_snapshot": auth.pricing_snapshot,
     }
 
 
@@ -454,6 +462,23 @@ def _older_case(
             call=call,
         ),
         intent,
+    )
+
+
+def _drain_case(name: str, auth: GatewayAuthorization, intent: SettleOutboxRow) -> dict[str, Any]:
+    """The drain's settle of an intent that the older wire's froze."""
+    with _patched_env(auth, _settings()) as (sent, _outbox):
+        outcome = settle_outbox_apply.apply_frozen_settle(intent)
+        assert outcome == settle_outbox_apply.ApplyOutcome.SETTLED_NOW, outcome
+    return _pack_case(
+        name,
+        wire="drain",
+        inputs={
+            "authorization": _auth_input(auth),
+            "intent_settle_body": json.loads(str(intent.settle_body)),
+            "actual_cost_micro": intent.actual_cost_micro,
+        },
+        call=sent[0],
     )
 
 
@@ -564,22 +589,7 @@ def cases() -> list[dict[str, Any]]:
     }
     older_case, older_intent = _older_case("older_wire_basic", older_auth, older_body)
     result.append(older_case)
-
-    with _patched_env(older_auth, _settings()) as (sent, _outbox):
-        outcome = settle_outbox_apply.apply_frozen_settle(older_intent)
-        assert outcome == settle_outbox_apply.ApplyOutcome.SETTLED_NOW, outcome
-    result.append(
-        _pack_case(
-            "drain_from_older_wire",
-            wire="drain",
-            inputs={
-                "authorization": _auth_input(older_auth),
-                "intent_settle_body": json.loads(str(older_intent.settle_body)),
-                "actual_cost_micro": older_intent.actual_cost_micro,
-            },
-            call=sent[0],
-        )
-    )
+    result.append(_drain_case("drain_from_older_wire", older_auth, older_intent))
 
     sync_auth = _authorization("gwa-vec-sync", app_id="app-vec-sync")
     sync_body, sync_rt, sync_cfg = _async_payload(sync_auth)
@@ -819,6 +829,24 @@ def cases() -> list[dict[str, Any]]:
     result.append(negative_case)
 
     result.extend(_frozen_cases())
+
+    # A settle that names its model and no endpoint, when the catalog no longer
+    # has the endpoint that the request was let in to for it, is served by the
+    # model's default one (_select_authorized_endpoint).
+    fallback_auth = _authorization(
+        "gwa-vec-fallback",
+        candidate_model_ids=[MODEL_ID, FALLBACK.model_id],
+        candidate_endpoint_ids=[ENDPOINT_CREDITS_ID, WITHDRAWN_ID],
+    )
+    fallback_case, fallback_intent = _older_case("a_fallback_model_alone", fallback_auth, {
+        "actual_input_tokens": 100,
+        "actual_output_tokens": 50,
+        "request_id": "req-vec-fallback",
+        "elapsed_seconds": 1.5,
+        "selected_model": FALLBACK.model_id,
+    })
+    result.append(fallback_case)
+    result.append(_drain_case("drain_of_a_fallback_model_alone", fallback_auth, fallback_intent))
     return result
 
 

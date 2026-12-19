@@ -122,6 +122,8 @@ EXPECTED_VECTOR_SHAS = {
     "speech": "1998882ef6f19b06a26646e89bfd574d3a1b334b38ccf8aabb8c3a81bad5c6fb",
     "a_transcription": "fb99b1c5be951764feb5788c15f5edaeabf06af22036f4c13dd9f362bb55453e",
     "a_quote": "0604ae6120fb4be0ff0bf83fc82b19733d15054d9950229a88f4cbda83dfe66d",
+    "a_fallback_model_alone": "68d01c23d70ac36cc2a53b8804c3f8fb323af563e9bc52d8a71b184ab6d38c18",
+    "drain_of_a_fallback_model_alone": "68d01c23d70ac36cc2a53b8804c3f8fb323af563e9bc52d8a71b184ab6d38c18",
 }
 
 EXPECTED_OLDER_RECORD = {
@@ -1589,6 +1591,28 @@ def test_golden_vectors_match_script_and_literal_digests() -> None:
     assert dt.datetime.fromisoformat(minimal["finished_at"].replace("Z", "+00:00")) == dt.datetime(
         2026, 10, 14, 12, 0, 0, tzinfo=dt.UTC,
     )
+
+
+def test_each_golden_settle_is_made_again_from_the_inputs_beside_it() -> None:
+    cases = [case for case in json.loads(VEC.OUTPUT.read_text(encoding="utf-8")) if case["wire"] == "older"]
+    assert len(cases) == 16
+    for case in cases:
+        body = dict(case["inputs"]["settle_body"])
+        auth = GatewayAuthorization(**case["inputs"]["authorization"])
+        assert body.pop("authorization_id") == auth.id
+        again, _intent = VEC._older_case(case["name"], auth, body)
+        assert again["sha256"] == case["sha256"], case["name"]
+
+
+def test_a_settle_by_its_model_alone_is_served_where_the_catalog_has_the_model() -> None:
+    cases = {case["name"]: case for case in json.loads(VEC.OUTPUT.read_text(encoding="utf-8"))}
+    for name in ("a_fallback_model_alone", "drain_of_a_fallback_model_alone"):
+        record = json.loads(cases[name]["record"])
+        admission, generation = (json.loads(record[part]["payload"]) for part in ("authorization", "generation"))
+        assert (generation["model"], generation["provider"]) == (VEC.FALLBACK.model_id, VEC.FALLBACK.provider)
+        assert generation["model"] in admission["candidate_model_ids"]
+        assert VEC.FALLBACK.id not in admission["candidate_endpoint_ids"]
+        assert record["charge"] == 200
 
 
 def test_the_comparer_requires_what_python_cannot_read_a_generation_without() -> None:

@@ -837,11 +837,18 @@ func (c *settleCompare) holdAdmission(prefix string, settled bool) {
 			{"finalized_reasoning_tokens", count(g["reasoning_tokens"])},
 			{"finalized_cached_input_tokens", count(g["cached_input_tokens"])},
 		})
-		// Served by one of its candidates. The drain takes what its intent says. A
-		// generation that does not say is told of by itself.
-		if given(g["model"]) && given(g["provider"]) {
+		// Served by one of its candidates' models, and where its frozen prices bill
+		// it, at one of its endpoints, since it has prices for no other. Anything
+		// else that is settled by its model alone can be served where the catalog of
+		// the day has that model, once the endpoint it was let in to is gone
+		// (_select_authorized_endpoint). A generation that does not say which model
+		// is told of by itself.
+		if given(g["model"]) {
+			models, _ := auth["candidate_model_ids"].([]any)
 			endpoints, _ := auth["candidate_endpoint_ids"].([]any)
-			diffs.when(!slices.Contains(endpoints, endpointOf(g["model"], g["provider"])), prefix+"candidate_endpoint_ids")
+			diffs.when(!slices.Contains(models, g["model"]), prefix+"candidate_model_ids")
+			frozen := auth["stage_d_reason"] == gwauth.StageDOK && auth["receipt_fee_basis_points"] != number(receiptFee)
+			diffs.when(frozen && !slices.Contains(endpoints, endpointOf(g["model"], g["provider"])), prefix+"candidate_endpoint_ids")
 		}
 	}
 }
@@ -888,11 +895,12 @@ func endpointOf(model, provider any) any {
 // payloadMembers in gwauth), and a settle that names less than its endpoint is
 // served by the one that these say (_select_authorized_endpoint).
 //
-// A stream has its prices frozen for each of them, and Python bills it by those
-// unless they are not as it froze them (billing_pricing_snapshot in stage_d.py).
-// Streams are all that Stage A is to take over (fastpath_marks.lease_mark), so
-// the prices of anything else are held to Python's row alone: how Python prices
-// its own routes is not compared here.
+// A stream has its prices frozen for each of them, as both write them to the
+// byte. Python bills it by those, but not one with a receipt's fee, which they do
+// not price (billing_pricing_snapshot in stage_d.py). Streams are all that Stage
+// A is to take over (fastpath_marks.lease_mark), so the prices of anything else
+// are held to Python's row alone: how Python prices its own routes is not
+// compared here.
 func (c *settleCompare) holdCandidates(prefix string) {
 	diffs, auth := &c.diffs, c.admission
 	endpoints, _ := auth["candidate_endpoint_ids"].([]any)
@@ -913,7 +921,7 @@ func (c *settleCompare) holdCandidates(prefix string) {
 	if auth["stage_d_reason"] == gwauth.StageDOK {
 		prices, _ := auth["pricing_snapshot"].(string)
 		diffs.when(!slices.Equal(gwauth.FrozenEndpoints(prices), ids), prefix+"pricing_snapshot")
-		// One that is empty too makes Python bill by the catalog of its day.
+		// One that is empty too keeps Python from billing by the frozen prices.
 		diffs.when(auth["video_pricing_snapshot"] != nil, prefix+"video_pricing_snapshot")
 	}
 }
@@ -980,6 +988,8 @@ func (c *settleCompare) authorization(auth store.CompareAuthRow, payload map[str
 	s, rec, diffs := c.s, c.rec, &c.diffs
 	c.missing.when(!auth.Settled, "authorization_unsettled")
 	diffs.when(auth.WorkspaceID != s.lease.Workspace, "authorization.workspace_id")
+	// Both that write it write it to the microsecond, which is all Python reads.
+	diffs.when(auth.CreatedAt.Nanosecond()%1000 != 0, "authorization.created_at")
 	diffs.when(auth.KeyHash != rec.keyHash, "authorization.key_hash")
 	diffs.when(!nullStringEqual(auth.ReservationID, rec.reservationID), "authorization.reservation_id")
 	// The lease Python checked as it admitted the request, which it takes apart
@@ -1141,6 +1151,9 @@ func safeRatExponent(s string) bool {
 	return err == nil && exp >= -10000 && exp <= 10000
 }
 
+// isInteger is whether Python reads a number as an integer, as it does -0.
+func isInteger(n json.Number) bool { return !strings.ContainsAny(string(n), ".eE") }
+
 // jsonEqual compares two values pyjson.Decode read: numbers by what they are,
 // an integer only with another, since Python reads 7.0 as a float, and objects
 // whatever the order of their members.
@@ -1151,7 +1164,7 @@ func jsonEqual(a, b any) bool {
 		if !ok {
 			return false
 		}
-		if isWhole(av) != isWhole(bv) {
+		if isInteger(av) != isInteger(bv) {
 			return false
 		}
 		if av == bv {

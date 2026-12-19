@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
@@ -599,12 +600,18 @@ type keys struct {
 	seen map[string]bool
 }
 
+// maxKeyLength is the longest id that an authorization's row or a reservation's
+// has (STRING(64) in fastpath.sql). A generation's id is made here, and shorter.
+const maxKeyLength = 64
+
+// add adds ids to look up, but for one that is too long to be any row's: its row
+// is missing, with nothing read.
 func (k *keys) add(ids ...string) {
 	if k.seen == nil {
 		k.seen = map[string]bool{}
 	}
 	for _, id := range ids {
-		if !k.seen[id] {
+		if !k.seen[id] && utf8.RuneCountInString(id) <= maxKeyLength {
 			k.seen[id] = true
 			k.ids = append(k.ids, id)
 		}

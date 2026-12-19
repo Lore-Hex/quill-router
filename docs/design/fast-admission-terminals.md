@@ -145,12 +145,16 @@ At admission a leased row is **marked**: its settle's records are the
 auditor's to write. The edge and Python's own lease admission mark by the same
 workspace list. A mark never changes, and a row without one is Python's, so
 moving the list affects new requests only. A retried authorize finds the row
-and its mark. Only a chat or messages completion priced from its tokens is
-marked. A video job never is: its reads and its 409 read the row's settle at
-once, and the mark checks its pricing snapshot, since a token-billed video
-reserves no extra cost. Nor is speech, transcription, fetch, Polyphemus, or a
-request with a receipt fee, whose records carry fields the full record does
-not. The mark is a plain nullable column, `lease_mark`, with a null-filtered
+and its mark. Only a stream that froze its prices on its row is marked: a chat
+or responses stream that Stage D let in, priced from its tokens. Stage D lets in
+no messages stream yet (step 15). A request that does not stream freezes none
+for this, so it is not marked, and Python writes its records as before. Those
+follow once they freeze their prices too, which is a change of its own. A few
+other requests freeze prices for reasons of their own, speech, transcription,
+fetch and Polyphemus among them, and are not marked either: their records carry
+fields the full record does not, as does a receipt fee, which leaves a stream
+unmarked too. A video job never is marked: its reads and its 409 read the row's
+settle at once. The mark is a plain nullable column, `lease_mark`, with a null-filtered
 index, `tr_gateway_authorization_by_mark`, on `(lease_mark, settled)`, so open
 marked rows are counted by a seek on a mark's value and `settled = false`, one
 seek for each value a mark may have, and no writer can forget to clear
