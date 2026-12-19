@@ -21,7 +21,7 @@ application bugs, quota exhaustion, or hot-row retries.
 - Backups: daily full plus incremental every 4 hours, retained for 7 days
 - Isolated copy: latest daily full backup copied every day to
   `trustedrouter-dr/trusted-router-backups`, retained for 30 days
-- Alert destination: `security@trustedrouter.com`
+- Alert destination: `ops-alerts@nytex.com`
 - Alert conditions reduce replica and method time series before evaluation, so
   one condition opens one incident instead of one incident per series.
 
