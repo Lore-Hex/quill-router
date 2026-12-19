@@ -5,10 +5,10 @@ The auditor asks for them in the commit that writes a batch of settles
 (fastpath/internal/store/followup.go): one row a workspace, for its refill
 check and its milestone, and one a key and window instance, for its budget
 check. services/settle_followup_drain.py makes them. Here a worker finds the rows
-that are due, claims those of one check, and ends it.
+that are due, claims one, and ends its check.
 
-A claim writes an id on its rows that is never used again, and when it runs out,
-after which another worker may claim them. Only the id lets a worker touch a row
+A claim writes an id on its row that is never used again, and when it runs out,
+after which another worker may claim it. Only the id lets a worker touch the row
 again, or send its email (holds). One whose claim ran out goes behind those that have
 been due since before it did, and so does one that the store did not let this worker
 claim. The batch that finds a claimed row leaves the claim and adds to the
@@ -46,26 +46,24 @@ _TOLD = (*_KEY, "generation", "due_at", "pending_since", "total", "alerted")
 
 # The rows that may be claimed, first the one that could have been for longest: a
 # check that takes longer than its claim, each time that it is made, is then in the
-# way of no other. The index holds the pending rows alone, so reading it whole reads
-# no more than waits.
+# way of no other. Those of one moment have one order, so that each look finds those
+# that the last one did. The index holds the pending rows alone, so reading it whole
+# reads no more than waits.
 _DUE_SQL = (
     "SELECT workspace_id, key_hash, spend_window, window_start, due_at, "
     "GREATEST(due_at, COALESCE(claimed_until, due_at)) AS since "
     "FROM tr_settle_followup@{FORCE_INDEX=tr_settle_followup_by_due} "
     "WHERE due_shard IS NOT NULL AND due_at IS NOT NULL AND due_at <= @now "
     "AND (claimed_until IS NULL OR claimed_until <= @now) "
-    "ORDER BY since LIMIT @limit"
+    "ORDER BY since, workspace_id, key_hash, spend_window, window_start LIMIT @limit"
 )
 
 Key = tuple[str, str, str, datetime]
 
 
 class Due(NamedTuple):
-    """A row that may be claimed, and could have been since."""
-
     key: Key
     due_at: datetime
-    since: datetime
 
 
 @dataclass(frozen=True)
@@ -95,12 +93,10 @@ class Followup:
 
 @dataclass(frozen=True)
 class Claim:
-    """The rows of one check, of which there is one at least."""
-
     id: str
     at: datetime
     until: datetime
-    rows: tuple[Followup, ...]
+    row: Followup
 
 
 @dataclass(frozen=True)
@@ -108,7 +104,6 @@ class Checked:
     """What became of a row's check. With nothing failed it was made; else that is
     why not, and it is made again after retry_after."""
 
-    row: Followup
     failed: str = ""
     retry_after: timedelta = timedelta(0)
     # Which of a workspace's two were made, whatever else failed: they are not made
@@ -145,59 +140,62 @@ class SpannerSettleFollowups:
         self._pt = param_types
         self.clock = clock
         # The due rows that the store did not let this worker claim, and when it last
-        # tried.
+        # tried. One that was claimed after all is due later than that again.
         self._refused: dict[Key, datetime] = {}
 
     def due(self, *, limit: int) -> list[Due]:
         """The rows that may be claimed, those first that could have been for longest, or
         whose claim the store refused this worker the longest ago: one that it always
         refuses is then in the way of no other."""
+        found, refused = [], dict[Key, datetime]()
         with self._database.snapshot() as snapshot:
-            found = [Due(tuple(row[:-2]), *row[-2:]) for row in snapshot.execute_sql(
+            for *key, due_at, since in snapshot.execute_sql(
                 _DUE_SQL, params={"now": self.clock(), "limit": limit + len(self._refused)},
                 param_types={"now": self._pt.TIMESTAMP, "limit": self._pt.INT64},
-            )]
-        self._refused = {row.key: self._refused[row.key] for row in found if row.key in self._refused}
-        found.sort(key=lambda row: self._refused.get(row.key, row.since))
-        return found[:limit]
+            ):
+                row = Due(tuple(key), due_at)
+                if (at := self._refused.get(row.key)) is not None:
+                    refused[row.key] = at
+                    since = max(since, at)
+                found.append((since, row))
+        self._refused = refused
+        return [row for _, row in sorted(found, key=lambda each: each[0])[:limit]]
 
-    def claim(self, keys: list[Key]) -> Claim | None:
-        """Claim those of the rows that may still be. None if none may: another worker
-        has them, or has ended their check."""
+    def claim(self, key: Key) -> Claim | None:
+        """None if it may not be claimed any more: another worker has it, or has ended
+        its check."""
         now = self.clock()
         claim_id = secrets.token_hex(16)
         until = now + timedelta(seconds=CLAIM_SECONDS)
 
-        def txn(transaction: Any) -> tuple[Followup, ...]:
-            rows = [row for row in self._read(transaction, keys)
-                    if row["due_at"] is not None and row["due_at"] <= now
-                    and (row["claimed_until"] is None or row["claimed_until"] <= now)]
-            self._write(transaction, [{**row, "claim_id": claim_id, "claimed_until": until} for row in rows])
-            return tuple(
-                Followup(
-                    workspace_id=row["workspace_id"], key_hash=row["key_hash"], window=row["spend_window"],
-                    window_start=row["window_start"], generation=row["generation"], due_at=row["due_at"],
-                    pending_since=row["pending_since"],
-                    refill_generation=row["refill_generation"], model=row["model"] or "",
-                    provider=row["provider"] or "", called_at=row["called_at"], total=row["total"] or 0,
-                )
-                for row in rows
+        def txn(transaction: Any) -> Followup | None:
+            row = self._read(transaction, key)
+            if row is None or row["due_at"] is None or row["due_at"] > now or (
+                row["claimed_until"] is not None and row["claimed_until"] > now
+            ):
+                return None
+            self._write(transaction, {**row, "claim_id": claim_id, "claimed_until": until})
+            return Followup(
+                workspace_id=row["workspace_id"], key_hash=row["key_hash"], window=row["spend_window"],
+                window_start=row["window_start"], generation=row["generation"], due_at=row["due_at"],
+                pending_since=row["pending_since"],
+                refill_generation=row["refill_generation"], model=row["model"] or "",
+                provider=row["provider"] or "", called_at=row["called_at"], total=row["total"] or 0,
             )
 
         try:
-            rows = self._run(txn)
+            row = self._run(txn)
         except Exception:
-            self._refused.update(dict.fromkeys(keys, now))
+            self._refused[key] = now
             raise
-        return Claim(claim_id, now, until, rows) if rows else None
+        return Claim(claim_id, now, until, row) if row is not None else None
 
     def holds(self, claim: Claim) -> bool:
-        """Whether its rows are all still its own, and nobody was told of any of them
-        since."""
-        keys = [row.key for row in claim.rows]
+        """Whether nobody has taken its row since, or was told of it: one that has run
+        out holds until another claims the row."""
         with self._database.snapshot() as snapshot:
-            found = [tuple(row) for row in snapshot.read(_TABLE, ("claim_id", "alerted"), self._keys(keys))]
-        return found == [(claim.id, False)] * len(keys)
+            found = [tuple(row) for row in snapshot.read(_TABLE, ("claim_id", "alerted"), self._keys([claim.row.key]))]
+        return found == [(claim.id, False)]
 
     def told(self, workspace_id: str, key_hash: str, totals: Iterable[tuple[str, datetime, int]]) -> None:
         """Write that the settle path has told the key's owner that it is over its
@@ -212,26 +210,17 @@ class SpannerSettleFollowups:
 
         self._run(txn)
 
-    def finish(self, claim: Claim, checked: Iterable[Checked]) -> list[Ended]:
-        """End the check of each of the claim's rows, in one transaction, and only under
-        the claim. Returns what it did with each, in the claim's order."""
-        ends = {end.row.key: end for end in checked}
+    def finish(self, claim: Claim, checked: Checked) -> Ended:
+        """End the check of the claim's row, and only under the claim."""
         now = self.clock()
 
-        def txn(transaction: Any) -> list[Ended]:
-            found = {tuple(row[name] for name in _KEY): row
-                     for row in self._read(transaction, [row.key for row in claim.rows])}
-            ended: list[Ended] = []
-            changed: list[dict[str, Any]] = []
-            for claimed in claim.rows:
-                row = found.get(claimed.key)
-                if row is None or row["claim_id"] != claim.id:
-                    ended.append("lost")
-                    continue
-                row.update(claim_id=None, claimed_until=None)
-                ended.append(_end(row, claimed, ends[claimed.key], now))
-                changed.append(row)
-            self._write(transaction, changed)
+        def txn(transaction: Any) -> Ended:
+            row = self._read(transaction, claim.row.key)
+            if row is None or row["claim_id"] != claim.id:
+                return "lost"
+            row.update(claim_id=None, claimed_until=None)
+            ended = _end(row, claim.row, checked, now)
+            self._write(transaction, row)
             return ended
 
         return self._run(txn)
@@ -245,14 +234,14 @@ class SpannerSettleFollowups:
 
         return KeySet(keys=[list(key) for key in keys])
 
-    def _read(self, transaction: Any, keys: list[Key]) -> list[dict[str, Any]]:
-        rows = transaction.read(_TABLE, _COLUMNS, self._keys(keys))
-        return [dict(zip(_COLUMNS, row, strict=True)) for row in rows]
+    def _read(self, transaction: Any, key: Key) -> dict[str, Any] | None:
+        for row in transaction.read(_TABLE, _COLUMNS, self._keys([key])):
+            return dict(zip(_COLUMNS, row, strict=True))
+        return None
 
     @staticmethod
-    def _write(transaction: Any, rows: list[dict[str, Any]]) -> None:
-        if rows:
-            transaction.update(_TABLE, _WRITTEN, [[row[name] for name in _WRITTEN] for row in rows])
+    def _write(transaction: Any, row: dict[str, Any]) -> None:
+        transaction.update(_TABLE, _WRITTEN, [[row[name] for name in _WRITTEN]])
 
 
 def _end(row: dict[str, Any], claimed: Followup, end: Checked, now: datetime) -> Ended:

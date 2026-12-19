@@ -168,8 +168,11 @@ func (s *wonSettle) unlike() []string {
 		if row.IdempotencyFingerprint.Valid {
 			fingerprint = row.IdempotencyFingerprint.StringVal
 		}
-		differ.when(s.admission != marks.Admission(s.id, row.ReservationID.StringVal, gwauth.ScopeOf(row.WorkspaceID, row.KeyHash, key),
-			fingerprint, wholeOf(s.payload["estimated_microdollars"])), payload+"fastpath_envelope")
+		// Python has 0.0 for another text than 0, and reads no row with no estimate.
+		estimate, whole := s.payload["estimated_microdollars"].(json.Number)
+		held, err := estimate.Int64()
+		differ.when(!whole || err != nil || s.admission != marks.Admission(s.id, row.ReservationID.StringVal,
+			gwauth.ScopeOf(row.WorkspaceID, row.KeyHash, key), fingerprint, held), payload+"fastpath_envelope")
 	}
 	return differ.list
 }
@@ -185,12 +188,11 @@ func (s *wonSettle) python() bool {
 			row.FinalizedCostMicrodollars == spanner.NullInt64{Int64: s.Charge, Valid: true})
 }
 
-// write writes the rows of the settles among some winners of a pack whose
-// records are staged. One it has finished with is in work.rows, and is passed
-// over the next time: it has written it, or found it written, left it to Python,
-// or quarantined it. It sends all the others in one batch, and one that Spanner
-// refuses writes none of them. A line names the settle of one that was alone.
-func (w *settleWriter) write(ctx context.Context, ref store.LeaseRef, winners []winnerWork, work *packWork) error {
+// read reads the rows of the settles among some winners of a pack whose records are
+// staged, and returns those that send is to write, or to quarantine. One that is
+// finished with is in work.rows, and is passed over the next time: it is written, or
+// was found written, left to Python or quarantined.
+func (w *settleWriter) read(ctx context.Context, ref store.LeaseRef, winners []winnerWork, work *packWork) ([]*wonSettle, error) {
 	var send, read []*wonSettle
 	quarantine := func(s *wonSettle, reason string, names ...string) {
 		s.reason, s.names = reason, names
@@ -223,7 +225,7 @@ func (w *settleWriter) write(ctx context.Context, ref store.LeaseRef, winners []
 	var rows compareRows
 	var err error
 	if rows.auths, err = readKeys(ctx, auths, w.store.ReadSettleAuthorizations); err != nil {
-		return err
+		return nil, err
 	}
 	var pythons []*wonSettle
 	var entries, reservations, generations, hashes keys
@@ -251,7 +253,7 @@ func (w *settleWriter) write(ctx context.Context, ref store.LeaseRef, winners []
 				names = []string{"record.v"}
 			}
 			quarantine(s, store.QuarantineUnreadable, names...)
-		case s.row.Settled && s.settled == "":
+		case s.settled == "":
 			quarantine(s, store.QuarantineUnreadable, "record.rows")
 		case s.row.Settled:
 			quarantine(s, store.QuarantineSettledOtherwise)
@@ -267,7 +269,7 @@ func (w *settleWriter) write(ctx context.Context, ref store.LeaseRef, winners []
 	// Nothing is to be written for those, unless an entry is there to take out.
 	kept, err := readKeys(ctx, entries, w.store.ReadQuarantined)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var t settleTally
 	for _, s := range pythons {
@@ -280,14 +282,14 @@ func (w *settleWriter) write(ctx context.Context, ref store.LeaseRef, winners []
 	}
 	w.add(t)
 	if rows.reservations, err = readKeys(ctx, reservations, w.store.ReadSettleReservations); err != nil {
-		return err
+		return nil, err
 	}
 	if rows.generations, err = readKeys(ctx, generations, w.store.ReadSettleGenerations); err != nil {
-		return err
+		return nil, err
 	}
 	shards, err := readKeys(ctx, hashes, w.store.ReadKeyUsageShards)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, s := range open {
 		if reason, names := s.c.unwritable(); reason != "" {
@@ -295,38 +297,44 @@ func (w *settleWriter) write(ctx context.Context, ref store.LeaseRef, winners []
 			continue
 		}
 		built, wrong := s.c.settleRows(s.origins, shards[s.row.KeyHash])
-		if wrong != nil || s.settled == "" {
+		if wrong != nil {
 			quarantine(s, store.QuarantineUnreadable, "record.rows")
 			continue
 		}
 		s.rows = built
 		send = append(send, s)
 	}
-	if len(send) == 0 {
-		return nil
-	}
-	err = w.batch(ctx, ref, send, work)
-	if err == nil || len(send) > 1 || ctx.Err() != nil || !refused(err) {
-		return err
-	}
-	// Once an overdueAgain, with the kind of the error alone: its text can be a row's.
-	if f, now := work.failed[send[0].AuthorizationID], w.clock(); f.named.IsZero() || now.Sub(f.named) >= overdueAgain {
-		f.named = now
-		work.failed[send[0].AuthorizationID] = f
-		w.logf("auditor: settle rows refused: %s error=%s", send[0].subject(), errorClass(err))
-	}
-	return err
+	return send, nil
 }
 
-// refused is whether a failed write says that Spanner, or the store, does not take
-// what was in it: the codes are those of the auditor's own commits, and that of a
-// row that is there already.
+// refusal says which winner was refused by itself, once an overdueAgain, with the kind
+// of the error alone: its text can be a row's. batch is what it was sent in, if it was.
+func (w *settleWriter) refusal(of winnerWork, batch []*wonSettle, work *packWork, err error) {
+	f, now := work.failed[of.AuthorizationID], w.clock()
+	if !f.named.IsZero() && now.Sub(f.named) < overdueAgain {
+		return
+	}
+	f.named = now
+	work.failed[of.AuthorizationID] = f
+	subject := of.AuthorizationID
+	if len(batch) == 1 {
+		subject = batch[0].subject()
+	}
+	w.logf("auditor: settle rows refused: %s error=%s", subject, errorClass(err))
+}
+
+// refused is whether a failure says that Spanner, or the store, does not take what was
+// written, or give what was read: the codes are those of the auditor's own commits,
+// which a row that cannot be read has too, and that of a row that is there already.
 func refused(err error) bool {
 	return isRequestLocalCommitErr(err) || status.Code(err) == codes.AlreadyExists
 }
 
-// batch writes one batch.
-func (w *settleWriter) batch(ctx context.Context, ref store.LeaseRef, batch []*wonSettle, work *packWork) error {
+// send writes one batch, and one that Spanner refuses writes none of it.
+func (w *settleWriter) send(ctx context.Context, ref store.LeaseRef, batch []*wonSettle, work *packWork) error {
+	if len(batch) == 0 {
+		return nil
+	}
 	won := make([]store.WonSettle, len(batch))
 	for i, s := range batch {
 		won[i] = store.WonSettle{Ref: ref, Winner: s.Winner, Record: s.body, Rows: s.rows, Unwritable: s.reason}

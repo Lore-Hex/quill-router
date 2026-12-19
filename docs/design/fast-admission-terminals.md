@@ -885,11 +885,14 @@ reaper, starts it in its own transaction (step 4 for the reaper).
 - One whose rows Spanner refuses is not moved: nothing says whether it is the
   settle or the tables. Every settle of a batch that failed, for whatever reason, is
   from then on written by itself, after all the others, the one that has waited
-  longest for its turn first. So it holds up no other, and it waits in its pack and
-  is tried again, as one does whose record is late. The same page names the pack, and
-  a line of the auditor's names the settle. A sweep has only so many batches of a
-  pack refused, and ends at a failure that is no refusal, which the next batch would
-  most likely have too.
+  longest for its turn first, and so is each of a group whose reads were refused. So
+  it holds up no other, and it waits in its pack and is tried again, as one does
+  whose record is late. The same page names the pack, and a line of the auditor's
+  names the settle. A sweep has only so many groups of a pack refused, and ends at a
+  failure that is no refusal, which the next would most likely have too. After a read
+  that failed so, which says nothing of a settle, half as many are read at a time,
+  down to one, which then waits for its turn, and twice as many again with each read
+  that succeeds.
 - Only the envelope sealed on a row says whose winner it is. A record names its
   row by an id that its writer chose, and the row's workspace, lease, outcome and
   cost can all be another request's with the same. So nothing is settled, found
@@ -901,9 +904,13 @@ reaper, starts it in its own transaction (step 4 for the reaper).
   repeats it harmlessly. A quarantine is skipped only when its transaction
   finds the winner already recorded, its row settled with that outcome and
   cost, so a worker that finds missing a record another worker already wrote
-  and dropped does nothing. A marked row is so recorded only if its payload is, to
-  the letter, the one that the settle writes of its record and the row's heartbeat:
-  Python reads no row that is damaged, so none is to pass for done. What its
+  and dropped does nothing. A marked row is so recorded only if it has what that
+  transaction writes: its payload is, to the letter, the one that the settle writes
+  of its record and the row's heartbeat, its request id is in its column too, its
+  first origin is the one that the winner came by, if the lease knew that, and its
+  reservation, unless retention has deleted it, is settled with it. Python reads no
+  row that is damaged, so none is to pass for done. Its generation is not looked for,
+  which retention can have deleted too. What its
   admission wrote in other columns is not compared again, nor what it was admitted
   with: that payload has the envelope, which was opened as this winner's, and no
   lease takes a terminal of a marked row that does not name it. A missing row, or one settled otherwise, is
@@ -1295,20 +1302,21 @@ follow-ups are per workspace and per key:
   time a window turns, and a drain that falls behind pages. A batch's size
   counts the workspace's row and one row per key and window instance it booked,
   as it counts the records' tables (§4.4).
-- The control plane's follow-up drain claims the rows of one check at a time, the
-  one that could have been claimed for longest first, just before it makes it, and
-  ends it at once. A check takes a workspace's row, or a key's rows that are due, one
-  of each window. So a check that takes long, or fails, or whose worker stops, is in
+- The control plane's follow-up drain claims one row at a time, the one that could
+  have been claimed for longest first, just before it makes its check, and ends it
+  at once. So a check that takes long, or fails, or whose worker stops, is in
   no other's way: every process that runs the drain goes on with the others, and one
   whose claim ran out goes behind those that have been due since before that, as
-  does one whose claim the store refuses a process, in that process's own order. A
-  claim is an id
-  written on the rows, 16 random bytes, new on every claim and never reused, and
-  when the claim runs out, five minutes later, after which the next claim takes them
+  does one whose claim the store refuses a process, in that process's own order.
+  A claim is an id
+  written on the row, 16 random bytes, new on every claim and never reused, and
+  when the claim runs out, five minutes later, after which the next claim takes it
   with a new id. A claimed row keeps its due time, and so its lateness. An email is
   sent only under a claim that nobody has taken since, so if the store were so slow
-  that everything before it took longer than a claim each time, none would go: that
+  that another worker took each claim over before its email, none would go: that
   is told of as late, every hour, and the email goes once the store is itself again.
+  (What this section tells of every hour is told of by each pass of a process for as
+  long as the store cannot take that it was: rather too often than not at all.)
   The drain reads the current settings and decides: the refill check and the
   milestone for a workspace's row, the budget check for a key's. It reads a
   balance with every charge of those settles booked, which their lease's books
@@ -1361,10 +1369,17 @@ follow-ups are per workspace and per key:
   once told asks for no more checks. Just before it is sent the worker looks
   that the row is still its own and that nobody was told of it, and once it is
   the row is marked at once. An email that was not sent is sent again five minutes
-  later, or with the key's next batch if that is sooner, unless the owner's address is one that no mail can have, or one that we
-  send nothing to since mail to it bounced or was complained of, which the worker
-  looks at before it sends. That ends the check, as it does today, and it stays
-  ended if the address is let in again.
+  later, or with the next batch that books into the same window instance if that is
+  sooner, unless the owner's address is one that no mail can have, or one that we
+  send nothing to since mail to it bounced or was complained of. The worker looks at
+  that list only once an email was not sent, and an address that is on it ends the
+  check, as it does today. One that was blocked and let in again before the worker
+  looked, or while a send that failed otherwise waits for its next try, gets the
+  email then, which is as true as it was: unlike today's it does not say that the key
+  still works, which can have been disabled or have ended since. The email service
+  looks at the list at the start of each send, as it does for every email. Each
+  window instance has an email of its own, where today's path tells of all that a
+  settle crossed in one.
 - A key can have settles of both kinds in one window, and today's path tells of
   it too. The row is where both write that the owner was told: today's path does
   once its email is sent, and only then, as the marker that it writes on the key
@@ -1374,12 +1389,11 @@ follow-ups are per workspace and per key:
   the next day counts in that sum too, which can only tell too early.) The drain
   marks the key as well, so that today's path does not tell again, with no
   window moved back to an older one. A lost email is what this must not have. A
-  second one is possible, and allowed: when the two paths send or mark in the
+  second one is possible, and allowed: when two processes send or mark in the
   same moment, when a process stops between an email and its mark or the mark
   cannot be written, when the sender takes an email and its answer is lost, when a
   worker stops between that last look at its row and the
-  send until another has made the check, when one check takes a key's daily row and
-  another its monthly one, once for each window that today's path told of before
+  send until another has made the check, once for each window that today's path told of before
   `TR_FASTPATH_SETTLE_FOLLOWUPS` was on, and at midnight, as today, when a
   process whose clock is a moment behind tells of the day that has ended, and marks
   it, after another has told of the next one.

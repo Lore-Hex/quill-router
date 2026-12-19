@@ -38,7 +38,8 @@ const (
 	QuarantineRowMissing = "row_missing"
 	// QuarantineSettledOtherwise: the row has another outcome or cost.
 	QuarantineSettledOtherwise = "row_settled_otherwise"
-	// QuarantineNotItsRow: the row is another workspace's, key's or lease's.
+	// QuarantineNotItsRow: the row is another workspace's, key's or lease's, or is
+	// settled and has not all that its settle writes there and in its reservation.
 	QuarantineNotItsRow = "record_not_its_rows"
 	// QuarantineReservation: the open row's reservation is missing, settled,
 	// another's, or holds something.
@@ -128,7 +129,8 @@ type SettleDone string
 const (
 	// SettleWritten: this commit wrote its rows.
 	SettleWritten SettleDone = "written"
-	// SettleAlready: its row is settled with its outcome and cost.
+	// SettleAlready: its row is settled with its outcome and cost, and one that is
+	// marked as this settles it.
 	SettleAlready SettleDone = "already"
 	// SettleUnmarked: its open row has no mark, so Python writes its records.
 	SettleUnmarked SettleDone = "unmarked"
@@ -287,15 +289,23 @@ type reservationRow struct {
 
 // readSettledSQL says why a row was not claimed, and whether a settled one has what
 // the settle that won writes: of one with no mark that is Python's to say, and one
-// with a mark has the very payload that claimSettlesSQL writes, and nothing that only
-// a zero reap does. What admission wrote in its other columns is not compared again.
-// It seeks by authorization_id.
+// with a mark has what claimSettlesSQL and claimReservationsSQL write: the very
+// payload, with its request id in its column too, the winner's origin first, if the
+// lease knew one, nothing that only a zero reap writes, and a settled reservation,
+// but for one that its retention has deleted. What admission wrote in its other
+// columns is not compared again. It seeks by authorization_id and reservation_id.
 var readSettledSQL = `SELECT a.authorization_id, a.lease_mark IS NOT NULL, a.settled, a.finalization_outcome,
        a.finalized_cost_microdollars, a.workspace_id, a.key_hash, a.lease_id, ` + asWrittenSQL + `,
        JSON_VALUE(a.payload, '$.fastpath_envelope'),
        a.lease_mark IS NULL OR a.zero_reap_at IS NULL AND a.finalized_generation_id IS NULL
-         AND COALESCE(a.payload = (SELECT ` + settledPayloadSQL("SAFE.PARSE_JSON") + `
-                                     FROM UNNEST(@rows) AS r WHERE r.id = a.authorization_id), false)
+         AND ` + memberJSON("gateway_request_id") + ` = ` + textJSON("a.gateway_request_id") + `
+         AND COALESCE((SELECT a.payload = ` + settledPayloadSQL("SAFE.PARSE_JSON") + `
+                          AND (r.origin = '' OR a.settle_origins[SAFE_OFFSET(0)] = r.origin)
+                         FROM UNNEST(@rows) AS r WHERE r.id = a.authorization_id), false)
+         AND COALESCE((SELECT h.settled AND h.actual_micro = 0
+                          AND h.settled_usage_type = JSON_VALUE(a.payload, '$.finalized_usage_type')
+                         FROM tr_reservation AS h WHERE h.reservation_id = a.reservation_id),
+                      NOT EXISTS (SELECT 1 FROM tr_reservation AS h WHERE h.reservation_id = a.reservation_id))
   FROM tr_gateway_authorization AS a
  WHERE a.authorization_id IN UNNEST(@ids)`
 
@@ -303,6 +313,7 @@ var readSettledSQL = `SELECT a.authorization_id, a.lease_mark IS NOT NULL, a.set
 type settledRow struct {
 	ID      string `spanner:"id"`
 	Payload string `spanner:"payload"`
+	Origin  string `spanner:"origin"`
 }
 
 // WriteSettles writes the rows of a batch of won settles, at most
@@ -645,7 +656,9 @@ func settleTheRest(ctx context.Context, txn *spanner.ReadWriteTransaction, won [
 		}
 		ids = append(ids, w.Row)
 		if w.Payload != "" {
-			payloads = append(payloads, settledRow{ID: w.Row, Payload: w.Payload})
+			// One that cannot be read gives none.
+			_, _, won, _ := SettleWork(w.Winner.Work)
+			payloads = append(payloads, settledRow{ID: w.Row, Payload: w.Payload, Origin: won.Origin})
 		}
 	}
 	type row struct {
