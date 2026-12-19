@@ -162,7 +162,7 @@ func bookUsageSQL(byok, current bool) string {
 // before it may have waited for longer than a window had left. The usage of a
 // shard in moved goes where that says, and is told; any other that finds no row
 // to take it fails the commit with shardsGone. It returns the rows that took
-// some too.
+// some too, and shard 0 of a key that has none.
 func (s *Store) bookKeyUsage(ctx context.Context, txn *spanner.ReadWriteTransaction, usage map[usageRow]int64,
 	moved map[keyShard]movedUsage) ([]MissedUsage, []keyShard, error) {
 	if len(usage) == 0 {
@@ -207,7 +207,6 @@ func (s *Store) bookKeyUsage(ctx context.Context, txn *spanner.ReadWriteTransact
 				missed[i].Booked = false
 			}
 		}
-		delete(booked, r)
 		return true
 	})
 	if len(gone) > 0 {

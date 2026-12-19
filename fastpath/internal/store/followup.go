@@ -176,9 +176,7 @@ func keyTotals(ctx context.Context, txn *spanner.ReadWriteTransaction, booked []
 		}
 		totals, in := map[instance]int64{}, map[instance]bool{}
 		for _, c := range rows {
-			if !c.start[i].Valid {
-				continue
-			}
+			// A shard that no usage is in yet has no start, and is in no instance of booked's.
 			at := instance{c.keyHash, c.start[i].Time.UTC()}
 			if totals[at], err = plus(totals[at], c.usage[i].Int64); err != nil {
 				return LocalError{Err: err}

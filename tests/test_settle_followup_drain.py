@@ -210,10 +210,12 @@ def test_a_budget_crossed_just_before_midnight_is_told_of_after_it(drain: Drain)
     assert STORE.get_key_by_hash(drain.key).budget_alerted == {"daily": TOMORROW.isoformat()}
 
 
-def test_both_days_over_the_budget_in_one_pass_are_two_mails(drain: Drain) -> None:
-    drain.table.batch(windows={("daily", TODAY): 1_200})
-    drain.table.now = TOMORROW + dt.timedelta(seconds=1)
-    drain.table.batch(windows={("daily", TOMORROW): 1_300})
+@pytest.mark.parametrize("asked", [(TODAY, TOMORROW), (TOMORROW, TODAY)])
+def test_both_days_over_the_budget_in_one_pass_are_two_mails(drain: Drain, asked: tuple[dt.datetime, ...]) -> None:
+    """The older is told of first, whichever was asked for first."""
+    for second, day in enumerate(asked):
+        drain.table.now = TOMORROW + dt.timedelta(seconds=second)
+        drain.table.batch(windows={("daily", day): 1_200})
     assert drain.run() == {"finished": 3} and len(drain.mail) == 2
     assert STORE.get_key_by_hash(drain.key).budget_alerted == {"daily": TOMORROW.isoformat()}
 

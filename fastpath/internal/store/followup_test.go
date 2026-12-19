@@ -137,6 +137,34 @@ func TestWriteSettlesAsksForItsChecks(t *testing.T) {
 	}
 }
 
+// Each key of a batch is told of its own use, over all of its shards.
+func TestWriteSettlesTellsEachKeyItsOwnTotal(t *testing.T) {
+	settles := pythonSettles(t)[:3]
+	s, db := settleDB(t, settles)
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	s.booksAt = func(time.Time) time.Time { return now }
+	day, week, month := keywindow.Floors(now)
+	starts := map[string]any{"day_start": day, "week_start": week, "month_start": month}
+	won := make([]WonSettle, len(settles))
+	for i, p := range settles {
+		won[i] = p.won(t)
+		key := fmt.Sprintf("key-%d", i/2)
+		won[i].Rows.KeyHash, won[i].Rows.Shard = key, int64(i%2)
+		apply(t, db, keyRow(key, int64(i%2), at(now), starts),
+			spanner.UpdateMap("tr_gateway_authorization", map[string]any{"authorization_id": won[i].Row, "key_hash": key}))
+	}
+	writeSettles(t, s, won...)
+	got, ws := checks(t, db, true), won[0].Ref.Workspace
+	for key, want := range map[string]int64{"key-0": 20 + won[0].Winner.Charge + won[1].Winner.Charge, "key-1": 10 + won[2].Winner.Charge} {
+		if f := got[followUpKey{ws, key, keywindow.Daily, day}]; f.total != whole64(want) {
+			t.Errorf("%s has used %v today, want %d", key, f.total, want)
+		}
+	}
+	if len(got) != 7 {
+		t.Errorf("%d rows: %+v", len(got), got)
+	}
+}
+
 // Batches on both sides of midnight leave a row for each day, and one for the
 // week and the month they share.
 func TestWriteSettlesAsksForEachWindowItBooksIn(t *testing.T) {
