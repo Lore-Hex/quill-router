@@ -96,6 +96,16 @@ def test_helium_uses_only_the_published_unversioned_standard_tariff() -> None:
     assert not _prices(source.replace("Gemini Helium", "Gemini Helium Live"))
 
 
+@pytest.mark.parametrize("name", ["Carbon", "Neon", "Hydrogen"])
+def test_short_element_heading_requires_the_exact_google_id(name: str) -> None:
+    native = f"gemini-4-{name.lower()}"
+    tab = _tab("Standard", _table("$1.50", "$7.50", "$0.075"))
+    assert set(_prices(f'## Gemini {name} {{% id="{native}" %}}\n' + tab)) == {f"google/{native}"}
+    assert not _prices(f"## Gemini {name}\n" + tab)
+    assert not _prices(f'## Gemini {name} {{% id="gemini-helium" %}}\n' + tab)
+    assert not _prices(f'## Gemini Helium {{% id="{native}" %}}\n' + tab)
+
+
 def test_markdoc_selects_standard_and_preserves_both_cached_context_tiers() -> None:
     prices = _prices(_page())
     assert prices[MODEL].tiers == [
