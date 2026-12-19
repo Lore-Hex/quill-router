@@ -477,6 +477,9 @@ func (c *settleCompare) repeated() {
 	// (GatewayAuthorization._record_generation_facts).
 	c.diffs.when(!c.rows.auths[c.id].GatewayRequestID.Valid && c.requestID != g["gateway_request_id"],
 		"record.authorization.gateway_request_id")
+	// Both events say what the generation does.
+	admitted, _ := decodePayload(c.rec.authorization.payload)
+	c.diffs.when(!wholeNumbersFit(admitted) || !wholeNumbersFit(g), "record.numbers")
 	surrogate := func(of, id string) string {
 		sum := sha256.Sum256([]byte("trustedrouter:" + of + ":" + id))
 		return hex.EncodeToString(sum[:])
@@ -573,6 +576,31 @@ func (c *settleCompare) settleRows(staged []string, shards int64) (*store.Settle
 		return nil, err
 	}
 	return rows, rows.Check()
+}
+
+// wholeNumbersFit is whether every whole number in v is an INT64. Spanner refuses the
+// JSON of one that it cannot keep, or makes a float of it, and so the commit that
+// has it (_numbers_fit in src/trusted_router/services/fastpath_settle.py).
+func wholeNumbersFit(v any) bool {
+	fits := true
+	switch v := v.(type) {
+	case json.Number:
+		_, err := v.Int64()
+		fits = !isInteger(v) || err == nil
+	case []any:
+		for _, each := range v {
+			fits = fits && wholeNumbersFit(each)
+		}
+	case map[string]any:
+		for _, each := range v {
+			fits = fits && wholeNumbersFit(each)
+		}
+	case pyjson.Object:
+		for _, each := range v {
+			fits = fits && wholeNumbersFit(each.Value)
+		}
+	}
+	return fits
 }
 
 // wholeOf is a member that the record's reader found to be a whole number.

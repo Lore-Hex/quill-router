@@ -2887,13 +2887,13 @@ _DEEPLY_NESTED_JSON_ARRAY = "[" * 15_000 + "]" * 15_000
 
 
 @pytest.mark.parametrize(
-    ("bad_payload", "ordinary_exc"),
+    "bad_payload",
     [
-        ("{}", TypeError),
-        ("null", TypeError),
-        ("{not-valid-json", json.JSONDecodeError),
-        (_DEEPLY_NESTED_JSON_OBJECT, RecursionError),
-        (_DEEPLY_NESTED_JSON_ARRAY, RecursionError),
+        "{}",
+        "null",
+        "{not-valid-json",
+        _DEEPLY_NESTED_JSON_OBJECT,
+        _DEEPLY_NESTED_JSON_ARRAY,
     ],
     ids=[
         "empty_object",
@@ -2903,14 +2903,13 @@ _DEEPLY_NESTED_JSON_ARRAY = "[" * 15_000 + "]" * 15_000
         "deeply_nested_array",
     ],
 )
-def test_strict_read_normalizes_unreadable_payloads_without_hiding_db_errors_or_changing_ordinary_reader(
+def test_reads_normalize_unreadable_payloads_without_hiding_db_errors(
     seeded: Any,
     monkeypatch: pytest.MonkeyPatch,
     bad_payload: str,
-    ordinary_exc: type[Exception],
 ) -> None:
-    """In strict mode, unreadable payloads become AuthorizationDataError while
-    ordinary reads keep their existing errors and database errors still propagate."""
+    """Unreadable payloads become AuthorizationDataError, which tells whose the row
+    is, in strict and ordinary reads alike, while database errors still propagate."""
     store, database, key = seeded
     _seed_lease(database, admit_floor=None)
     _freeze_gateway_clock(monkeypatch, FIXED_NOW)
@@ -2929,12 +2928,12 @@ def test_strict_read_normalizes_unreadable_payloads_without_hiding_db_errors_or_
     with pytest.raises(AuthorizationDataError):
         store._get_gateway_authorization(auth_id, require_reservation_match=True)
 
-    # Ordinary reader behavior stays unchanged.
     with database.snapshot() as snapshot:
-        with pytest.raises(ordinary_exc):
+        with pytest.raises(AuthorizationDataError) as direct:
             read_gateway_authorization(snapshot, store._param_types, auth_id)
-    with pytest.raises(ordinary_exc):
+    with pytest.raises(AuthorizationDataError) as stored:
         store.get_gateway_authorization(auth_id)
+    assert direct.value.owner == stored.value.owner == (WORKSPACE, key.hash)
 
     # Database errors during the read must never be converted to AuthorizationDataError.
     class _FailingReader:
@@ -2967,7 +2966,7 @@ def _pairs_array_payload(valid_payload: str) -> str:
     return json.dumps(pairs)
 
 
-def test_strict_read_rejects_json_array_of_valid_field_value_pairs(
+def test_a_read_rejects_json_array_of_valid_field_value_pairs(
     seeded: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2987,13 +2986,10 @@ def test_strict_read_rejects_json_array_of_valid_field_value_pairs(
     database.gateway_authorizations[auth_id]["payload"] = _pairs_array_payload(valid_payload)
 
     # Without the Mapping guard, dict(payload) reconstructs the valid authorization.
+    assert dict(json.loads(_pairs_array_payload(valid_payload)))["credit_reservation_id"] == orig_res_id
     with database.snapshot() as snapshot:
-        ordinary = read_gateway_authorization(snapshot, store._param_types, auth_id)
-    assert ordinary is not None
-    assert ordinary.id == auth_id
-    assert ordinary.credit_reservation_id == orig_res_id
-
-    # Strict mode must reject the array as a non-object.
+        with pytest.raises(AuthorizationDataError, match="must be a JSON object"):
+            read_gateway_authorization(snapshot, store._param_types, auth_id)
     with database.snapshot() as snapshot:
         with pytest.raises(AuthorizationDataError, match="must be a JSON object"):
             read_gateway_authorization(
@@ -3525,17 +3521,16 @@ def _payload_without_field(valid_payload: str, field_name: str) -> str:
 
 
 @pytest.mark.parametrize("missing_field", _GATEWAY_AUTHORIZATION_REQUIRED_FIELDS)
-def test_missing_required_field_answers_503_and_leaves_ordinary_reader_unchanged(
+def test_missing_required_field_answers_503_and_is_unreadable_to_every_reader(
     seeded: Any,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     missing_field: str,
 ) -> None:
     """Deleting any single required GatewayAuthorization field from an
-    otherwise valid stored authorization causes strict reads to raise
-    AuthorizationDataError and all four ASGI replay paths to answer 503 with
-    Retry-After: 1 and one mismatch increment each, while ordinary reads keep
-    raising TypeError."""
+    otherwise valid stored authorization causes strict and ordinary reads to
+    raise AuthorizationDataError and all four ASGI replay paths to answer 503
+    with Retry-After: 1 and one mismatch increment each."""
     assert _GATEWAY_AUTHORIZATION_REQUIRED_FIELDS == tuple(
         item.name
         for item in dataclasses.fields(GatewayAuthorization)
@@ -3577,14 +3572,11 @@ def test_missing_required_field_answers_503_and_leaves_ordinary_reader_unchanged
     with pytest.raises(AuthorizationDataError, match=rf"missing required fields.*{missing_field}"):
         store._get_gateway_authorization(chat_auth_id, require_reservation_match=True)
 
-    # Ordinary reader behaviour stays unchanged (TypeError from dataclass construction).
     with database.snapshot() as snapshot:
-        with pytest.raises(TypeError) as direct_ordinary:
+        with pytest.raises(AuthorizationDataError, match=rf"missing required fields.*{missing_field}"):
             read_gateway_authorization(snapshot, store._param_types, chat_auth_id)
-    assert not isinstance(direct_ordinary.value, AuthorizationDataError)
-    with pytest.raises(TypeError) as store_ordinary:
+    with pytest.raises(AuthorizationDataError, match=rf"missing required fields.*{missing_field}"):
         store.get_gateway_authorization(chat_auth_id)
-    assert not isinstance(store_ordinary.value, AuthorizationDataError)
 
     reserved_before = database.typed[CREDIT_BALANCE_TABLE][(WORKSPACE, 0)]["reserved"]
 

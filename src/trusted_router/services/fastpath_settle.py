@@ -3,8 +3,10 @@ forward it to the fast path's front door (docs/design/fast-admission-pilot.md).
 
 The route makes the terminal durable first (today's settle-outbox intent),
 then asks the front door; the drain asks again later for an intent the front
-door had not decided. Both read the answer the same way: the records say
-what the fast path decided, never what the route asked.
+door had not decided. A marked row's settle (fastpath_marked) has no intent: the
+lease is asked first, with the record that its auditor writes the rows from, and
+the gateway's copy is all there is until it answers. Either way the answer is read
+alike: the records say what the fast path decided, never what the route asked.
 """
 
 from __future__ import annotations
@@ -16,9 +18,10 @@ import datetime as dt
 import hashlib
 import json
 import logging
+import math
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -120,7 +123,7 @@ class SettleWon(Undecided):
 
 
 def _read_reap(
-    authorization_id: str,
+    authorization: GatewayAuthorization,
     answer: frontdoor.Terminal | frontdoor.Disposition,
     *,
     kind: str | None = None,
@@ -130,7 +133,9 @@ def _read_reap(
     """Read a reap answer from its snapshot sequence and snapshot alone.
 
     Returns None when the reap is undecided (no sequence, or a positive
-    sequence without a snapshot, which is logged as an error once per attempt).
+    sequence without a snapshot, or at an endpoint that a marked row did not let
+    in, whose records no read of the row would take; each of the two is logged as
+    an error once per attempt).
     Contradictory sequences, costs and snapshot charges are refused earlier by
     fastpath_frontdoor._read_answer. Never reads the row's heartbeat fields,
     which may hold an unforwarded heartbeat.
@@ -150,7 +155,14 @@ def _read_reap(
     if snapshot is None:
         logger.error(
             "fastpath leased reap without a snapshot authorization_id=%s snapshot_seq=%d",
-            authorization_id,
+            authorization.id,
+            seq,
+        )
+        return None
+    if authorization.lease_mark is not None and snapshot.endpoint not in authorization.candidate_endpoint_ids:
+        logger.error(
+            "fastpath leased reap at an endpoint its row did not let in authorization_id=%s snapshot_seq=%d",
+            authorization.id,
             seq,
         )
         return None
@@ -158,7 +170,7 @@ def _read_reap(
     if kind is not None and priced is not None:
         logger.warning(
             "fastpath pilot terminal after a reap authorization_id=%s kind=%s cost=%d priced=%d",
-            authorization_id,
+            authorization.id,
             kind,
             snapshot_charge,
             priced,
@@ -172,11 +184,11 @@ def _read_reap(
     )
 
 
-def disposed(authorization_id: str, answer: frontdoor.Disposition) -> Decision | None:
+def disposed(authorization: GatewayAuthorization, answer: frontdoor.Disposition) -> Decision | None:
     """The decision that a disposition tells of, with no generation; None for one
     still pending, which has no outcome, or told without what its records need."""
     if answer.outcome == REAPED_SNAPSHOT:
-        return _read_reap(authorization_id, answer)
+        return _read_reap(authorization, answer)
     if answer.outcome in REFUNDED_OUTCOMES:
         return Decision(success=False, charge=0, generation=None)
     if answer.outcome == "settled" and answer.cost_known:
@@ -459,8 +471,22 @@ def _unrecordable(authorization: GatewayAuthorization, generation: Generation | 
         "amounts": not authorization.key_reserved_microdollars and not authorization.rampart_fee_basis_points,
         "generation": generation is not None and generation.usage_type == UsageType.CREDITS
         and f"{generation.model}@{generation.provider}/prepaid" in authorization.candidate_endpoint_ids,
+        # Those of the settle's body are in the generation's.
+        "numbers": _numbers_fit(vars(authorization)) and _numbers_fit(vars(generation)),
     }
     return next((name for name, holds in held.items() if not holds), None)
+
+
+def _numbers_fit(value: Any) -> bool:
+    """Whether Spanner keeps every number in it: a whole one as an INT64, and a float
+    that JSON has. The commit that writes the rows would fail on any other."""
+    if isinstance(value, int):
+        return -(2**63) <= value < 2**63
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, dict):
+        value = value.values()
+    return not isinstance(value, Iterable) or isinstance(value, str | bytes) or all(map(_numbers_fit, value))
 
 
 def let_in(authorization: GatewayAuthorization, intent: SettleOutboxRow) -> bool:
@@ -551,7 +577,7 @@ def forward_terminal(
     if terminal.status == frontdoor.WON:
         if terminal.kind == "reap":
             decision = _read_reap(
-                authorization.id,
+                authorization,
                 terminal,
                 kind=kind,
                 priced=charge,
@@ -589,7 +615,7 @@ def forward_terminal(
     elif terminal.status == frontdoor.SETTLED:
         if terminal.outcome == REAPED_SNAPSHOT:
             decision = _read_reap(
-                authorization.id,
+                authorization,
                 terminal,
                 kind=kind,
                 priced=charge,
@@ -724,7 +750,7 @@ def reconcile_reaped(
             logger.warning("fastpath leased reap disposition unanswered authorization_id=%s why=%s", authorization.id, exc)
     if answer is not None and answer.status == frontdoor.SETTLED:
         if answer.outcome == REAPED_SNAPSHOT:
-            decision = _read_reap(authorization.id, answer)
+            decision = _read_reap(authorization, answer)
             if decision is not None:
                 finalized = store.typed_finalize_leased_result(
                     authorization.id,

@@ -13,11 +13,13 @@ from typing import Any
 
 import httpx
 import pytest
-from fastapi import HTTPException
+from fastapi import APIRouter, FastAPI, HTTPException
+from fastapi.testclient import TestClient
 
 from tests.test_async_settle_handler import _env_context
 from tests.test_fastpath_marked_async_settle import COUNTS, ENDPOINT, Held
 from tests.test_fastpath_marked_settle import DOOR, LEASE_ID, Lease, write_refund, write_winner
+from trusted_router.auth import require_inference_key, settings_from_request
 from trusted_router.routes import settlements
 from trusted_router.routes.internal import gateway
 from trusted_router.services import async_settle_handler, fastpath_marked, fastpath_marks
@@ -186,6 +188,41 @@ def test_a_row_that_cannot_be_read_is_told_of_to_its_owner_alone(
     assert caught.value.status_code == 503 and not door.seen
 
 
+@pytest.mark.parametrize("mark", [None, "settle"])
+@pytest.mark.parametrize("payload", ["{}", "null", "[]", "{", '{"id":"auth-v1"}'])
+def test_a_row_whose_payload_cannot_be_read_is_told_of_to_its_owner_alone(
+    env: Any, door: Door, payload: str, mark: str | None,
+) -> None:
+    held = Held(env)
+    held.database.gateway_authorizations["auth-v1"].update(payload=payload, lease_mark=mark)
+    for workspace, by, expected in (("ws-v1", held.key, 503), ("ws-other", held.key, 404), ("ws-v1", "other", 404)):
+        with pytest.raises(HTTPException) as caught:
+            settlements.status("auth-v1.settle", _principal(workspace, by), held.settings)
+        assert caught.value.status_code == expected
+    assert not door.seen
+
+
+def test_another_customers_settlement_is_told_of_as_one_that_is_not_there(env: Any, door: Door) -> None:
+    """To the last byte: what it took to find out is not told either. Its owner's
+    answers have it."""
+    held = Held(env)
+    router, asks = APIRouter(), {"by": _principal("ws-other", held.key)}
+    settlements.register_settlement_routes(router)
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[require_inference_key] = lambda: asks["by"]
+    app.dependency_overrides[settings_from_request] = lambda: held.settings
+    client = TestClient(app)
+    missing = [client.get(f"/settlements/{each}") for each in ("auth-v1.settle", "auth-none.settle", "auth-v1", "none.refund")]
+    held.database.gateway_authorizations["auth-v1"]["payload"] = "{}"
+    missing.append(client.get("/settlements/auth-v1.settle"))
+    assert {(each.status_code, each.content) for each in missing} == {(404, missing[0].content)}
+    assert "timing" not in missing[0].text and "Settlement not found" in missing[0].text
+    asks["by"] = _principal("ws-v1", held.key)
+    unreadable = client.get("/settlements/auth-v1.settle")
+    assert unreadable.status_code == 503 and "timing" in unreadable.text
+
+
 def test_an_envelope_that_is_not_its_rows_is_told_of_and_leaves_it_pending(
     env: Any, door: Door, caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -211,7 +248,7 @@ def test_a_read_leaves_the_row_it_was_given_as_it_was(env: Any, door: Door) -> N
     assert told.settled and row == held.row() and not row.settled
 
 
-@pytest.mark.parametrize("took", [45.0, 1e300], ids=["45 s", "past what a timestamp holds"])
+@pytest.mark.parametrize("took", [45.0, 1e12], ids=["45 s", "past what a timestamp holds"])
 def test_a_settle_that_won_reads_as_finished_until_and_after_it_is_written(env: Any, door: Door, took: float) -> None:
     """When it ended is the time that its record says. The generation, which the
     auditor writes at the row's time, has what elapsed."""

@@ -11,7 +11,7 @@ from collections.abc import Callable, Coroutine
 from typing import Any
 
 import anyio
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.routing import APIRoute
 from starlette.concurrency import run_in_threadpool
 
@@ -151,4 +151,12 @@ def register_settlement_routes(router: APIRouter) -> None:
         settlement_id: str, principal: InferencePrincipal, settings: SettingsDep,
     ) -> dict[str, Any]:
         with _scope():
-            return await run_in_threadpool(status, settlement_id, principal, settings)
+            try:
+                return await run_in_threadpool(status, settlement_id, principal, settings)
+            except HTTPException as exc:
+                if exc.status_code != 404:
+                    raise
+                missing = exc
+        # Without the scope's timing, which counts the reads: those of a settlement
+        # that is another's are not those of one that nobody has.
+        raise missing

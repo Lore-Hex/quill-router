@@ -144,7 +144,8 @@ def _named(good: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
         yield f"the key {called}", {"idempotency_key": key}
     yield "the fingerprint of another request", {"idempotency_fingerprint": "0f" * 32}
     for tokens in ("stage_d_prompt_tokens", "stage_d_max_output_tokens"):
-        yield f"{tokens} 2**63", {tokens: 2**63}
+        for called, count in {"2**63-1": 2**63 - 1, "2**63": 2**63, "2**64+1": 2**64 + 1}.items():
+            yield f"{tokens} {called}", {tokens: count}
     for called, (endpoints, models) in {
         "none": ([], []), "one model more": ([full.ENDPOINT_CREDITS_ID], [full.MODEL_ID, "b/y"]),
         "one endpoint more": ([full.ENDPOINT_CREDITS_ID, "b/y@q/prepaid"], [full.MODEL_ID]),

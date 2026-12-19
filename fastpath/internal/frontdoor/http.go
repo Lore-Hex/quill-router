@@ -98,7 +98,7 @@ const (
 )
 
 var (
-	heartbeatOfKnownKeys    = []string{"Envelope", "GatewaySeq", "Hash", "Usage", "Running", "Echoed", "EchoGranted", "Basis", "Counts", "Endpoint"}
+	heartbeatOfKnownKeys    = []string{"Envelope", "Row", "GatewaySeq", "Hash", "Usage", "Running", "Echoed", "EchoGranted", "Basis", "Counts", "Endpoint"}
 	ownerHeartbeatKnownKeys = []string{"Lease", "Auth", "GatewaySeq", "Hash", "Usage", "Running", "Echoed", "EchoGranted", "Basis", "Counts", "Endpoint"}
 	heartbeatNoNullKeys     = []string{"Echoed", "EchoGranted", "Counts", "Endpoint"}
 	relayHeartbeatKeys      = []string{"Owner", "Request"}
@@ -442,23 +442,18 @@ func validateTerminalContext(a TerminalAnswer, chargePresent, costPresent bool) 
 	if (a.Status == Won && !chargePresent) || (a.CostKnown && !costPresent) {
 		return errors.New("frontdoor: won answer requires charge, and a known cost its cost")
 	}
+	if ((a.Kind != "" || a.Charge != 0) && a.Status != Won) ||
+		((a.Outcome != "" || a.CostKnown || a.Cost != 0) && a.Status != Settled) {
+		return errors.New("frontdoor: an answer's status has no such fields")
+	}
 	if err := validateDigest(a.Digest, (a.Status == Won && (a.Kind == record.Settle || a.Kind == record.Reap)) ||
 		(a.Status == Settled && (a.Outcome == outcomeSettled || a.Outcome == outcomeReapedSnapshot))); err != nil {
 		return err
 	}
 	if a.Kind == record.Reap {
-		if a.Outcome != "" || a.CostKnown || a.Cost != 0 {
-			return errors.New("frontdoor: won reap cannot carry disposition fields")
-		}
 		return validateWonReap(a.Status, a.Charge, a.SnapshotSeq, a.Snapshot)
 	}
 	if a.Outcome == outcomeReapedSnapshot {
-		if a.Status != Settled {
-			return errors.New("frontdoor: reaped_snapshot outcome requires settled status")
-		}
-		if a.Kind != "" || a.Charge != 0 {
-			return errors.New("frontdoor: settled reap cannot carry terminal winner fields")
-		}
 		return validateSettledReap(a.Cost, a.CostKnown, a.SnapshotSeq, a.Snapshot)
 	}
 	if a.SnapshotSeq != nil || a.Snapshot != nil {

@@ -531,13 +531,15 @@ class FrontDoorClient:
         basis: bytes | None,
         counts: Mapping[str, int] | None = None,
         endpoint: str | None = None,
+        row: Mapping[str, str] | None = None,
     ) -> HeartbeatAnswer:
         """A leased stream's heartbeat (docs/design/fast-admission-streams.md
         section 4.2), on the heartbeat permits. `digest` is the 32 bytes of
         the heartbeat's hash; `basis` is sent only on a hold's first
         heartbeat. `counts` and `endpoint` are the request's token counts so
         far (counts_fit) and the endpoint serving it, both or neither: a front
-        door refuses one alone. No echoed deadline is sent: Python keeps none,
+        door refuses one alone. `row` is a marked row's (fastpath_settle.row_of).
+        No echoed deadline is sent: Python keeps none,
         so every
         heartbeat after a hold's first carries EchoGranted, which has the owner
         take the deadline it last granted as the echo (section 4.6 item 1). A
@@ -566,6 +568,8 @@ class FrontDoorClient:
         if counts is not None:
             body["Counts"] = dict(counts)
             body["Endpoint"] = endpoint
+        if row is not None:
+            body["Row"] = dict(row)
         began = self._clock()
         deadline = began + self._budget
         answer = self._call("/v1/heartbeat", body, permits=self._heartbeat_permits, deadline=deadline)
@@ -903,9 +907,10 @@ def _read_answer(answer: dict[str, Any], *, disposition: bool) -> Terminal:
     """A terminal's answer, or a disposition's, which has no Kind or Charge and
     leaves a zero Cost out. ValueError for one that breaks the front door's
     rules, or has a key that is none of these: a new field is read here before
-    a front door sends it. Refused too, for every row, is a refund or a release
-    that tells a charge: no owner answers with one, and it was read as uncharged
-    before any row was marked."""
+    a front door sends it. Refused too, for every row, is a winner told of in an
+    answer that is no winner's, a disposition in one that is not settled, and a
+    refund or a release that tells a charge: no front door answers with any of
+    them, and one part of such an answer was believed before any row was marked."""
     if unknown := answer.keys() - (_DISPOSITION_KEYS if disposition else _TERMINAL_KEYS):
         raise ValueError(f"an answer's keys {sorted(unknown)}")
     digest: bytes | None = None
@@ -934,20 +939,22 @@ def _read_answer(answer: dict[str, Any], *, disposition: bool) -> Terminal:
         raise ValueError("an answer cannot carry a digest")
     if not disposition and ((got.status == WON and "Charge" not in answer) or (got.cost_known and "Cost" not in answer)):
         raise ValueError("an answer with no amount")
-    disposed = bool(got.outcome or got.cost_known or got.cost)
-    if disposition and (got.status == WON or (disposed and got.status != SETTLED)):
+    if disposition and got.status == WON:
         raise ValueError("a disposition's status")
+    if ((got.kind or got.charge) and got.status != WON) or (
+            (got.outcome or got.cost_known or got.cost) and got.status != SETTLED):
+        raise ValueError("an answer's status has no such fields")
 
     charged: int | None = None  # what a reap's snapshot must say it charged
     if got.kind == "reap":
-        ok = got.status == WON and not disposed and got.snapshot_seq != 0
+        ok = got.snapshot_seq != 0
         charged = got.charge
     elif got.outcome == "reaped_snapshot":
-        ok = got.status == SETTLED and not got.kind and not got.charge
+        ok = True
         if got.cost_known:
             charged = got.cost
         else:
-            ok = ok and not got.cost
+            ok = not got.cost
         if got.snapshot_seq == 0:  # a reap of a hold no heartbeat reached
             ok = ok and charged == 0
     else:
