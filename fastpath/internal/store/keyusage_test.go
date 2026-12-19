@@ -74,7 +74,7 @@ func TestAddUsageBooksWhatPythonBooks(t *testing.T) {
 				"all": nil, "excluded": {"include_byok": false}, "held_below_nought": {"reserved": int64(-1)},
 				"another_day": {"day_start": at(day.Add(-24 * time.Hour))}, "no_month": {"month_start": spanner.NullTime{}},
 			} {
-				r := usageRow{fmt.Sprintf("key byok=%v start=%d %s", byok, i, name), 0, byok}
+				r := usageRow{keyShard{fmt.Sprintf("key byok=%v start=%d %s", byok, i, name), 0}, byok}
 				rows = append(rows, keyRow(r.keyHash, 0, start, more))
 				order = append(order, r)
 				usage[r], waits[r] = vectors.Micro, name == "held_below_nought"

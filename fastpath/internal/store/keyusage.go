@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -35,11 +36,32 @@ func KeyUsageShard(authorizationID string, shards int64) (int64, error) {
 	return int64(binary.BigEndian.Uint64(sum[:8]) % uint64(shards)), nil // #nosec G115 -- under 64
 }
 
-// usageRow is one usage counter of a key's row.
-type usageRow struct {
+// keyShard is a row of a key's counters.
+type keyShard struct {
 	keyHash string
 	shard   int64
-	byok    bool
+}
+
+// usageRow is one usage counter of a key's row.
+type usageRow struct {
+	keyShard
+	byok bool
+}
+
+// movedUsage is where the usage of a shard that takes none goes: to shard 0, or
+// nowhere, for a deleted key.
+type movedUsage int
+
+const (
+	toShardZero movedUsage = iota + 1
+	toNowhere
+)
+
+// shardsGone fails a commit whose usage found no row to take it on these.
+type shardsGone struct{ rows []usageRow }
+
+func (e *shardsGone) Error() string {
+	return fmt.Sprintf("store: the usage of %d shards found no row that takes it", len(e.rows))
 }
 
 // bookUsageSQL adds @micro to one usage of a key's row and to its three
@@ -71,53 +93,114 @@ func bookUsageSQL(byok, current bool) string {
 }
 
 // bookKeyUsage adds the batch's usage to the keys' counters, a row at a time
-// in one order, so that two batches queue rather than abort each other. A
-// shard with no row books on shard 0, and a key with no row is a deleted one,
-// whose usage is told and not booked (_release_key_or_skip_deleted in
-// src/trusted_router/storage_gcp_authorize.py).
-func bookKeyUsage(ctx context.Context, txn *spanner.ReadWriteTransaction, usage map[usageRow]int64, now time.Time) ([]MissedUsage, error) {
-	missed, err := addUsage(ctx, txn, usage, now)
-	if err != nil || len(missed) == 0 {
-		return nil, err
+// in one order, so that two batches queue rather than abort each other, in the
+// windows of the time as it begins, which Python reads here too: the claims
+// before it may have waited for longer than a window had left. The usage of a
+// shard in moved goes where that says, and is told; one that finds no row to
+// take it fails the commit with shardsGone.
+func (s *Store) bookKeyUsage(ctx context.Context, txn *spanner.ReadWriteTransaction, usage map[usageRow]int64,
+	moved map[keyShard]movedUsage) ([]MissedUsage, error) {
+	if len(usage) == 0 {
+		return nil, nil
 	}
-	onZero := map[usageRow]int64{}
-	for _, r := range missed {
-		if r.shard != 0 {
-			onZero[usageRow{r.keyHash, 0, r.byok}] += usage[r]
+	var missed []MissedUsage
+	booked := make(map[usageRow]int64, len(usage))
+	for _, r := range inOrder(usage) {
+		to := r
+		if where := moved[r.keyShard]; where != 0 {
+			missed = append(missed, MissedUsage{KeyHash: r.keyHash, Shard: r.shard, Micro: usage[r], BYOK: r.byok,
+				Booked: where == toShardZero})
+			if where == toNowhere {
+				continue
+			}
+			to.shard = 0
 		}
+		sum, err := plus(booked[to], usage[r])
+		if err != nil {
+			return nil, err
+		}
+		booked[to] = sum
 	}
-	none, err := addUsage(ctx, txn, onZero, now)
+	now, err := currentTime(ctx, txn)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]MissedUsage, len(missed))
-	for i, r := range missed {
-		booked := r.shard != 0 && !slices.Contains(none, usageRow{r.keyHash, 0, r.byok})
-		out[i] = MissedUsage{KeyHash: r.keyHash, Shard: r.shard, Micro: usage[r], BYOK: r.byok, Booked: booked}
-		if booked {
-			continue
-		}
-		exists := false
-		if err := txn.ReadWithOptions(ctx, "tr_key_limit", spanner.Key{r.keyHash}.AsPrefix(), []string{"shard"},
-			&spanner.ReadOptions{Limit: 1, RequestTag: tag("write-settles")}).Do(func(*spanner.Row) error {
-			exists = true
-			return nil
-		}); err != nil {
-			return nil, err
-		}
-		if exists {
-			return nil, fmt.Errorf("store: a key's usage found neither shard %d nor a shard 0 that takes it", r.shard)
-		}
+	if s.booksAt != nil {
+		now = s.booksAt(now)
 	}
-	return out, nil
+	gone, err := addUsage(ctx, txn, booked, now)
+	if err != nil {
+		return nil, err
+	}
+	if len(gone) > 0 {
+		return nil, &shardsGone{gone}
+	}
+	return missed, nil
 }
 
-// addUsage adds to each row, and returns those that are not there.
-func addUsage(ctx context.Context, txn *spanner.ReadWriteTransaction, usage map[usageRow]int64, now time.Time) ([]usageRow, error) {
-	rows := make([]usageRow, 0, len(usage))
-	for r := range usage {
-		rows = append(rows, r)
+// currentTime is Spanner's, as a statement of the transaction has it.
+func currentTime(ctx context.Context, txn *spanner.ReadWriteTransaction) (now time.Time, err error) {
+	err = txn.QueryWithOptions(ctx, spanner.Statement{SQL: "SELECT CURRENT_TIMESTAMP()"},
+		spanner.QueryOptions{RequestTag: tag("write-settles")}).Do(func(row *spanner.Row) error { return row.Columns(&now) })
+	return now, err
+}
+
+// findKeysSQL reads which of the keys have counters, and whether shard 0 takes
+// usage. It seeks each by the prefix key_hash, of at most MaxShards rows.
+const findKeysSQL = `SELECT key_hash, LOGICAL_OR(shard = 0 AND reserved >= 0) FROM tr_key_limit
+ WHERE key_hash IN UNNEST(@keys) GROUP BY key_hash`
+
+// moveUsage says in moved where the usage of shards that took none goes: to
+// shard 0, or nowhere if the key has no row at all, and so is a deleted one
+// (_release_key_or_skip_deleted in src/trusted_router/storage_gcp_authorize.py).
+// A key with rows of which shard 0 is not one that takes it is an error, and
+// its settles wait for a hand.
+func (s *Store) moveUsage(ctx context.Context, gone []usageRow, moved map[keyShard]movedUsage) error {
+	var keys []string
+	for _, r := range gone {
+		if len(keys) == 0 || keys[len(keys)-1] != r.keyHash {
+			keys = append(keys, r.keyHash)
+		}
 	}
+	zero := map[string]bool{}
+	if err := s.client.Single().QueryWithOptions(ctx, spanner.Statement{SQL: findKeysSQL, Params: map[string]any{"keys": keys}},
+		spanner.QueryOptions{RequestTag: tag("write-settles")}).Do(func(row *spanner.Row) error {
+		var key string
+		var takes bool
+		if err := row.Columns(&key, &takes); err != nil {
+			return err
+		}
+		zero[key] = takes
+		return nil
+	}); err != nil {
+		return err
+	}
+	if s.usageMoved != nil {
+		s.usageMoved()
+	}
+	for _, r := range gone {
+		takes, exists := zero[r.keyHash]
+		switch {
+		case !exists:
+			// Usage that was to move to shard 0 is of a key deleted since.
+			for from := range moved {
+				if from.keyHash == r.keyHash {
+					moved[from] = toNowhere
+				}
+			}
+			moved[r.keyShard] = toNowhere
+		case r.shard != 0 && takes:
+			moved[r.keyShard] = toShardZero
+		default:
+			return fmt.Errorf("store: a key's usage found neither shard %d nor a shard 0 that takes it", r.shard)
+		}
+	}
+	return nil
+}
+
+// inOrder are the usages, by key and then by shard.
+func inOrder(usage map[usageRow]int64) []usageRow {
+	rows := slices.Collect(maps.Keys(usage))
 	slices.SortFunc(rows, func(a, b usageRow) int {
 		byok := func(r usageRow) int {
 			if r.byok {
@@ -127,6 +210,13 @@ func addUsage(ctx context.Context, txn *spanner.ReadWriteTransaction, usage map[
 		}
 		return cmp.Or(cmp.Compare(a.keyHash, b.keyHash), cmp.Compare(a.shard, b.shard), cmp.Compare(byok(a), byok(b)))
 	})
+	return rows
+}
+
+// addUsage adds to each row, and returns those that are not there or do not
+// take it. Every row it looks at is locked by the first of its two passes.
+func addUsage(ctx context.Context, txn *spanner.ReadWriteTransaction, usage map[usageRow]int64, now time.Time) ([]usageRow, error) {
+	rows := inOrder(usage)
 	day, week, month := keywindow.Floors(now)
 	for _, current := range []bool{true, false} {
 		if len(rows) == 0 {

@@ -92,6 +92,12 @@ type Store struct {
 	// markStateRead, nil but in a test, is called once MarkPackDone has
 	// read a lease that is not closed, before its transaction (close.go).
 	markStateRead func()
+	// booksAt, nil but in a test, changes the time whose windows WriteSettles
+	// books a batch's key usage in (keyusage.go).
+	booksAt func(now time.Time) time.Time
+	// usageMoved, nil but in a test, is called once WriteSettles has read where
+	// the usage of shards that take none goes, before it tries again.
+	usageMoved func()
 	// retireAttempt and retireChecked, nil but in a test, run in RetireLease
 	// before its first read and after its checks before writing retire_at
 	// (retire.go).

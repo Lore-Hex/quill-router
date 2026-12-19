@@ -613,8 +613,8 @@ travels beside the bytes, as an attribute of the record's message and on the
 terminal the owner or the drain log takes. The pack keeps the winning
 terminal's origin, and the auditor writes it on the authorization's row, in
 `settle_origins`: the winner's first, then every other origin the staged
-record had merged by then (its `origins`). An origin merged after the
-row is written is a retry's after the win: the stager counts it and the row
+record had merged when the auditor read it (its `origins`). An origin merged
+after that is a retry's after the win: the stager counts it and the row
 does not keep it, since the gates need the winner's (§8). So the same
 settle's bytes, from the same stored intent that keeps its provider's name, are
 the same from every path, and
@@ -698,21 +698,21 @@ record finds its row settled and books nothing.
 
 The auditor makes Python's writes, with their guards and values: it keeps
 heartbeat fields already on the row, books a deleted or resharded key as
-today, and takes the window at commit. It makes them per batch, not per
-winner, since today's outbox inserts stamp the commit time and Spanner then
-refuses a second write to their tables in the transaction (§3). So each table
-is written once per batch: one set-based statement per table claims the
-batch's rows, each only if unsettled, and returns which it claimed; the key
-usage of the claimed winners is booked summed per key, shard and window; and
-the rows that carry the commit time are written as mutations for the claimed
-winners only, which Spanner applies at commit. Golden tests hold a batch's
-rows to what Python's statements write for the same winners, and a test
-commits batches of several winners, sharing keys and workspaces, against
-Spanner. Whoever writes also starts both rows' retention, unless an
-intent of theirs is unfinished; that intent's completion then does, as today.
-Today's leased finalize starts it only through an intent's done mark, so a
-writer with none, the auditor or the reaper, starts it in its own
-transaction (step 4 for the reaper).
+today, and takes the usage's windows just before it books it, after the
+claims, as Python does. It makes them per batch, not per winner, since today's
+outbox inserts stamp the commit time and Spanner then refuses a second write
+to their tables in the transaction (§3). So each table is written once per
+batch: one set-based statement per table claims the batch's rows, each only if
+unsettled, and returns which it claimed; the key usage of the claimed winners
+is booked summed per key, shard and window; and the rows that carry the commit
+time are written as mutations for the claimed winners only, which Spanner
+applies at commit. Golden tests hold a batch's rows to what Python's
+statements write for the same winners, and a test commits batches of several
+winners, sharing keys and workspaces, against Spanner. Whoever writes also
+starts both rows' retention, unless an intent of theirs is unfinished; that
+intent's completion then does, as today. Today's leased finalize starts it
+only through an intent's done mark, so a writer with none, the auditor or the
+reaper, starts it in its own transaction (step 4 for the reaper).
 
 - A row already settled is dropped from the batch, with its key usage, and is
   not an error: each row's count is checked apart.
@@ -725,19 +725,26 @@ transaction (step 4 for the reaper).
   finds the winner already recorded, its row settled with that outcome and
   cost, so a worker that finds missing a record another worker already wrote
   and dropped does nothing. A missing row, or one settled otherwise, is
-  quarantined whatever its state. An entry is kept by the lease's id for the
+  quarantined whatever its state, marked or not, and the entry of an open row
+  with no mark goes, since Python writes it. A winner whose record is not
+  staged cannot be given to the writer, which needs it to tell the row.
+  Whatever quarantines it reads in the same transaction that its record is
+  still not staged and its pack not done, so it cannot put back a winner that
+  another worker wrote in between. An entry is kept by the lease's id for the
   authorization, which the pack has: the row has an id of its own (§3), which
   only the record or the row's envelope ties to it.
 - A batch's size is set from the worst case per winner (every table, its
   indexes, the open rows' index entries that settling moves, and the follow-up
   rows) under Spanner's mutation limit, not today's thousand rows. A
   quarantine write is idempotent, so a batch retried in parts writes each
-  once. A batch takes workspace and key rows in one order, so the
-  pending workers do not deadlock. Each node's two workers split the packs by
-  lease, but every node sweeps every pack, as today, so two nodes can work one
-  pack at once. Correctness rests on the guards, not on that split: a claim
-  only if open, an idempotent quarantine, a pack marked done once. A test
-  replays one pack on two nodes at once.
+  once. A batch takes workspace and key rows in one order, so the pending
+  workers do not deadlock. A key's shard that has no row fails the commit,
+  which is made again with that usage on shard 0, or told and booked nowhere
+  for a deleted key, as a read between the two finds. Each node's two workers
+  split the packs by lease, but every node sweeps every pack, as today, so two
+  nodes can work one pack at once. Correctness rests on the guards, not on
+  that split: a claim only if open, an idempotent quarantine, a pack marked
+  done once. A test replays one pack on two nodes at once.
 
 Before any row is marked, the reaper learns to ask the lease about every
 leased row, as it already does for a stream with heartbeats, and to record
@@ -1472,8 +1479,11 @@ difference:
   - the generation has its authorization's `created_at`, in its column and its
     payload, where the record has the settle's end. It is counted apart, as
     harmless and by name, and only when both values are exactly those.
-  Stage C writes the first two as Python does, and keeps the heartbeat columns
-  it finds; which `created_at` it writes is decided with it (step 16).
+  Stages A and C write the first two as Python does, and keep the heartbeat
+  columns they find. Stage A writes the authorization's `created_at` as Python
+  does too: in the generation's column and payload, and in the payloads of the
+  activity event and the benchmark. Which one Stage C writes is decided with it
+  (step 16).
   One more is known, and counts as a difference: an older-wire settle whose
   metadata marks it synthetic with spaces around the `true` is synthetic in its
   record, and not in the generation that the route writes (`synthetic` and
@@ -1838,8 +1848,11 @@ is twenty-four hours in a row, and it counts when:
   enough for that alone; no workspace of a later size has to be, most of
   them being quiet (`scripts/deploy/fastpath_enabler_job.sh`). In the day
   that a step's first two sizes share, each reaches these numbers by itself:
-  the tenth is marked once the one workspace has, with nothing paged and no
-  difference, and it has the rest of the day, twelve hours at least;
+  the tenth is marked once the one workspace has, with nothing paged, no
+  difference and the latencies of §4.6 within their bounds so far, and it has
+  the rest of the day, twelve hours at least. If the one workspace is not there
+  in the day's first twelve hours, the day is its own, and the tenth has the
+  next;
 - nothing in §4.6 that pages did, and no latency it bounds was passed.
 
 What a day then adds is what nothing above has: the customers' own mix and
