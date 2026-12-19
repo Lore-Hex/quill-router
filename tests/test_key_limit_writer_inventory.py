@@ -386,6 +386,9 @@ KEY_LIMIT_WRITERS: dict[tuple[str, str, str], str] = {
     ("key_limit.text", "fastpath/internal/store/keywindows.go", "<file>"): (
         "the edge's read of a key's window rows (ReadWithOptions)"
     ),
+    ("key_limit.text", "fastpath/internal/store/followup.go", "<file>"): (
+        "the settle writer's read of the totals it has just booked, for the follow-ups it queues (ReadWithOptions)"
+    ),
     ("key_limit.text", "fastpath/internal/store/keycap.go", "<file>"): (
         "the edge's read of a capped key's rows for its cap check (ReadWithOptions); it writes nothing"
     ),
