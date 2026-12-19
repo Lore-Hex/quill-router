@@ -493,8 +493,12 @@ def evaluate_unserved_routes(
                 or run[0][0] - run[-1][0] < min_span
                 # The sibling success must come after this route began failing:
                 # a success from before a provider-wide break proves nothing.
+                # When the newest answer refused our key, the sibling must also
+                # have been served before it. A later success may only show that
+                # the key was replaced, and this route not probed since.
                 or not any(
-                    sibling != _model and created >= run[-1][0]
+                    sibling != _model and run[-1][0] <= created
+                    and (run[0][1].error_type != "provider_auth_config" or created <= run[0][0])
                     for created, sibling in successes.get(_provider, [])
                 )
             )
