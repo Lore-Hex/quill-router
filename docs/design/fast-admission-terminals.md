@@ -90,9 +90,9 @@ Decisions 6, 7, 8, 10 and 12 keep what exists.
   claim count what open leases hold as unspent.
 - **A leased settle sends no metadata broadcast and feeds no routing
   observation:** the older wire's route returns for it before both. No
-  `async-v1` settle reports route fallbacks or provider funding. Step 8 marks
-  no workspace with broadcast destinations until a change of its own sends a
-  leased settle's broadcasts; the rest stays as it is.
+  `async-v1` settle reports route fallbacks or provider funding. A mark
+  changes nothing there: a leased settle sends no broadcast with one or without,
+  until a change of its own sends them. The rest stays as it is.
 - **The reaper refunds a leased row that has no heartbeat** when it expires,
   without asking the lease (`storage_gcp_authorize.py`).
 - **A terminal the lease had already ended otherwise is left undecided**
