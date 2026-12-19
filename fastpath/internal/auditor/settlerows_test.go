@@ -282,6 +282,12 @@ func TestSettleWriterLeavesAloneWhatIsNotMarked(t *testing.T) {
 	b.row(rec.AuthorizationID, func(r *store.CompareAuthRow) { r.Marked = false })
 	b.none(t, settleTally{unmarked: 1})
 
+	// Python has settled most of them by the time its record is staged.
+	b = newSettleBench(t)
+	rec = b.seed(t, "lease-1", older)
+	b.row(rec.AuthorizationID, func(r *store.CompareAuthRow) { r.Marked, r.Settled = false, true })
+	b.none(t, settleTally{unmarked: 1})
+
 	// With the short record, too, which Python writes while it sends no full one.
 	b = newSettleBench(t)
 	rec = b.seed(t, "lease-1", older)
