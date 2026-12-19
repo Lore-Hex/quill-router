@@ -537,6 +537,54 @@ def test_a_marked_refund_that_an_intent_has_is_held_to_its_ticket_too(
     assert held.ask(mode) == _golden(mode, "unauthorized") and not lease.seen
 
 
+@pytest.mark.parametrize("handoff", ["outbox", "memory"])
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("kind", ["settle", "refund"])
+def test_an_intent_whose_row_is_not_there_says_nothing_of_it(
+    env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, mode: str, kind: str,
+    handoff: str,
+) -> None:
+    """It may have been marked: what its intent proposed is then not its answer."""
+    held = Held(env, kind=kind)
+    held.hand_off(handoff)
+    _intent_of_an_older_process(held)
+    monkeypatch.setattr(held.store, "get_gateway_authorization", lambda _id: None)
+    caplog.clear()
+    assert held.ask(mode) == _golden("sync", "unavailable") and not lease.seen
+    assert "async_settle.unavailable reason=authorization_missing" in caplog.text
+
+
+@pytest.mark.parametrize(("mode", "handoff"), [("async_v1", "outbox"), ("async_v1", "memory"), ("sync", "outbox")])
+@pytest.mark.parametrize("changed", [
+    {"selected_endpoint_id": "openai/billing-v1@other/prepaid"}, {"model_id": "openai/other"},
+    {"selected_usage_type": "BYOK"},
+])
+def test_a_marked_refunds_intent_is_at_what_its_row_let_in(
+    env: Any, lease: Lease, mode: str, handoff: str, changed: dict[str, str],
+) -> None:
+    held = Held(env, kind="refund")
+    kept = held.hand_off(handoff)
+    _intent_of_an_older_process(held)
+    held.settings.async_settle_enabled = False
+    (at,) = kept
+    if handoff == "outbox":
+        kept[at].update(changed)
+    else:
+        kept[at] = dataclasses.replace(kept[at], row=dataclasses.replace(kept[at].row, **changed))
+    assert held.ask(mode) == _golden(mode, "unauthorized") and not lease.seen
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_marked_settle_reads_its_row_once(
+    env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    """Also where an older process left an intent, which is looked up more than once."""
+    held = Held(env)
+    _intent_of_an_older_process(held)
+    seen = held.reads(monkeypatch)
+    assert held.ask(mode)[0] == 200 and len(lease.settles()) == 1 and len(seen) == 1
+
+
 def _refused_then_replayed(held: Held, lease: Lease, body: dict[str, Any]) -> None:
     """Its older-wire copy carries no ticket, and finishes it."""
     for mode in MODES:
@@ -626,6 +674,47 @@ def test_no_lease_is_asked_once_the_record_took_the_two_seconds(
     else:
         monkeypatch.setattr(fastpath_settle, "hashlib", SimpleNamespace(sha256=slow))
     assert held.ask(mode) == _golden("sync", "unavailable") and not lease.seen
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_no_lease_is_asked_once_spelling_the_settle_out_took_the_two_seconds(
+    env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    """The record in base64, and the body around it, are the settle's own work."""
+    held, clock, took = Held(env), Clock(monkeypatch), 1.0
+    for name in ("_bytes", "_spelled"):
+        def slow(value: Any, _do: Any = getattr(fd, name)) -> Any:
+            clock.now += took
+            return _do(value)
+
+        monkeypatch.setattr(fd, name, slow)
+    assert held.ask(mode) == _golden("sync", "unavailable") and not lease.seen
+    took = 0.5
+    assert held.ask(mode)[0] == 200 and len(lease.settles()) == 1
+
+
+@pytest.mark.parametrize(("mode", "answer", "status"), [
+    ("async_v1", "won", 200), ("async_v1", "undecided", 200), ("async_v1", "written", 409),
+    ("sync", "won", 200), ("sync", "written", 200),
+])
+def test_an_answer_that_is_late_once_it_is_made_is_a_retry(
+    env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch, mode: str, answer: str, status: int,
+) -> None:
+    held = Held(env)
+    if answer == "written":
+        assert held.ask("sync")[0] == 200
+        write_winner(held.database, "auth-v1", lease.settles()[0])
+    lease.instead = {"Status": "failed"} if answer == "undecided" else None
+    clock, took = Clock(monkeypatch), 1.9
+    for name in ("JSONResponse", "SettlementResponse", "api_error"):
+        def slow(*args: Any, _make: Any = getattr(handler, name), **kwargs: Any) -> Any:
+            clock.now += took
+            return _make(*args, **kwargs)
+
+        monkeypatch.setattr(handler, name, slow)
+    assert held.ask(mode)[0] == status
+    took = 2.0
+    assert held.ask(mode) == _golden("sync", "unavailable")
 
 
 @pytest.mark.parametrize(("mode", "answer", "in_time"), [

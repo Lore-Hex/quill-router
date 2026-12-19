@@ -222,7 +222,8 @@ def test_the_row_keeps_the_mark_it_was_admitted_with(mark: str | None) -> None:
     _, again = authorize("settle" if mark is None else None, 2, **leased)
     assert again.id == first.id and again.lease_mark == mark
     assert asked == [first.id]
-    for payload in (database.gateway_authorizations[first.id]["payload"], None):
+    # A row with no payload is read by its columns, unless it is marked.
+    for payload in (database.gateway_authorizations[first.id]["payload"], *(() if mark else (None,))):
         database.gateway_authorizations[first.id]["payload"] = payload
         with database.snapshot() as reader:
             read = read_gateway_authorization(reader, param_types, first.id)

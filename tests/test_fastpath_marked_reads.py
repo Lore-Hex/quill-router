@@ -16,11 +16,11 @@ from fastapi import HTTPException
 
 from tests.test_async_settle_handler import _env_context
 from tests.test_fastpath_marked_async_settle import COUNTS, ENDPOINT, Held
-from tests.test_fastpath_marked_settle import DOOR, Lease, write_winner
+from tests.test_fastpath_marked_settle import DOOR, Lease, write_refund, write_winner
 from trusted_router.routes import settlements
 from trusted_router.routes.internal import gateway
+from trusted_router.services import async_settle_handler, fastpath_marked
 from trusted_router.services import fastpath_frontdoor as fd
-from trusted_router.services import fastpath_marked
 from trusted_router.services.leased_wire import _instant
 from trusted_router.storage_gcp_request_records import AuthorizationDataError
 
@@ -168,10 +168,11 @@ def test_a_row_whose_columns_say_otherwise_is_nobodys(env: Any, door: Door, colu
     """The caller is held to the payload's copies, and the lease to the columns."""
     held = Held(env)
     held.database.gateway_authorizations["auth-v1"][column] = "another"
-    for read in (lambda: settlements.status("auth-v1.settle", _principal("ws-v1", held.key), held.settings),
-                 lambda: _recovered(held)):
-        with pytest.raises(AuthorizationDataError):
-            read()
+    with pytest.raises(HTTPException) as caught:
+        settlements.status("auth-v1.settle", _principal("ws-v1", held.key), held.settings)
+    assert caught.value.status_code == 503
+    with pytest.raises(AuthorizationDataError):
+        _recovered(held)
     assert not door.seen
 
 
@@ -244,7 +245,7 @@ def test_a_refund_reads_as_its_intent_has_it(env: Any, door: Door) -> None:
 
 def test_a_refunded_row_reads_as_refunded(env: Any, door: Door) -> None:
     held = Held(env, kind="refund")
-    held.database.gateway_authorizations["auth-v1"].update(settled=True, finalization_outcome="refunded")
+    write_refund(held.database, "auth-v1")
     assert _status(held) == _view(held, "refunded", 0)
     assert _recovered(held) == "already_finalized" and not door.seen
 
@@ -256,6 +257,32 @@ def test_only_the_holds_own_key_reads_it_and_only_its_settle(env: Any, door: Doo
             _status(held, **asked)  # type: ignore[arg-type]
         assert caught.value.status_code == 404
     assert not door.seen
+
+
+def test_a_refund_that_was_never_kept_reads_no_row(
+    env: Any, door: Door, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its intent alone says that there is one, as before any row was marked: an
+    intent that the older wire kept is none either."""
+    held = Held(env, kind="refund")
+    seen = held.reads(monkeypatch)
+
+    def asked() -> tuple[int, int]:
+        seen.clear()
+        try:
+            _status(held, kind="refund")
+        except HTTPException as refused:
+            return refused.status_code, len(seen)
+        return 200, len(seen)
+
+    assert asked() == (404, 0)
+    held.settings.fastpath_marked_settles = False
+    for note in ("note_refill", "note_followups"):
+        monkeypatch.setattr(async_settle_handler, note, lambda *_args: None)
+    assert held.ask("async_v1")[0] == 202 and asked()[0] == 200
+    (intent,) = held.database.settle_outbox.values()
+    intent["async_version"] = None
+    assert asked() == (404, 0)
 
 
 def test_an_unmarked_row_is_not_asked_of_its_lease(env: Any, door: Door) -> None:

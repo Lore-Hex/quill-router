@@ -268,6 +268,7 @@ from trusted_router.storage_errors import (
 )
 from trusted_router.storage_gcp_authorize import ReapPassResult
 from trusted_router.storage_gcp_io import spanner_rpc_budget
+from trusted_router.storage_gcp_request_records import AuthorizationDataError
 from trusted_router.storage_gcp_settle_outbox import (
     ENQ_EXISTS_TERMINAL,
     ENQ_INSERTED,
@@ -665,7 +666,7 @@ async def settle_gateway(
     """Run one settlement off-loop behind the process-local per-key gate."""
     require_internal_gateway(request, settings)
     boot_auth = await _terminal_boot_auth_input(request)
-    from trusted_router.services.async_settle_handler import MarkedSettleFrontDoorFailed
+    from trusted_router.services.async_settle_handler import MarkedSettleFrontDoorFailed, unreadable
 
     try:
         if settings.async_settle_shadow_workspace_ids:
@@ -686,6 +687,8 @@ async def settle_gateway(
 
         log_settle_frontdoor_failed(exc.authorization_id, trace_id=_cloud_trace_id(request))
         raise
+    except AuthorizationDataError as broken:
+        raise unreadable(broken) from broken
 
 
 async def refund_gateway(
@@ -697,20 +700,25 @@ async def refund_gateway(
     """Run one refund off-loop; the settle path with ``success=False``."""
     require_internal_gateway(request, settings)
     boot_auth = await _terminal_boot_auth_input(request)
-    if settings.async_settle_shadow_workspace_ids:
-        from trusted_router.services.async_settle_shadow import observe_entry
-        return await observe_entry(request, body, settings, background_tasks,
-            lambda: run_in_threadpool(_settle_gateway_authorization, body, success=False,
-                settings=settings, background_tasks=background_tasks, _shadow_request=request,
-                _boot_auth=boot_auth), kind="refund")
-    return await run_in_threadpool(
-        _settle_gateway_authorization,
-        body,
-        success=False,
-        settings=settings,
-        background_tasks=background_tasks,
-        _boot_auth=boot_auth,
-    )
+    from trusted_router.services.async_settle_handler import unreadable
+
+    try:
+        if settings.async_settle_shadow_workspace_ids:
+            from trusted_router.services.async_settle_shadow import observe_entry
+            return await observe_entry(request, body, settings, background_tasks,
+                lambda: run_in_threadpool(_settle_gateway_authorization, body, success=False,
+                    settings=settings, background_tasks=background_tasks, _shadow_request=request,
+                    _boot_auth=boot_auth), kind="refund")
+        return await run_in_threadpool(
+            _settle_gateway_authorization,
+            body,
+            success=False,
+            settings=settings,
+            background_tasks=background_tasks,
+            _boot_auth=boot_auth,
+        )
+    except AuthorizationDataError as broken:
+        raise unreadable(broken) from broken
 
 
 async def _terminal_boot_auth_input(request: Request) -> tuple[Request, bytes]:
@@ -4687,16 +4695,21 @@ def _settle_gateway_authorization(
     # A marked row's settle is priced from the row alone, and tells the lease's
     # answer (services/fastpath_marked.py).
     marked_row = success and authorization.lease_mark is not None
-    selected_endpoint = (
-        _marked_settlement_endpoint(authorization, body)
-        if marked_row
-        else _select_authorized_endpoint(authorization, body)
-    )
+    marked_endpoint_id = _marked_endpoint_id(authorization, body) if marked_row else None
+    if marked_row:
+        selected_endpoint = (
+            _marked_settlement_endpoint(authorization, marked_endpoint_id) if marked_endpoint_id is not None else None
+        )
+    else:
+        selected_endpoint = _select_authorized_endpoint(authorization, body)
     # One that the catalog does not list takes no new requests, held or not.
     held_route = marked_row and selected_endpoint is not None and endpoint_for_id(selected_endpoint.id) is None
     if selected_endpoint is None:
-        missing_here = _authorized_endpoint_missing_here(authorization, body)
-        selected_endpoint = _held_settlement_endpoint(authorization, body, missing_here, success=success)
+        missing_here = (
+            marked_endpoint_id if marked_row else _authorized_endpoint_missing_here(authorization, body)
+        )
+        if not marked_row:
+            selected_endpoint = _held_settlement_endpoint(authorization, body, missing_here, success=success)
         held_route = selected_endpoint is not None
         if selected_endpoint is None and missing_here is not None:
             # Authorized, but this revision's catalog does not list the
@@ -7055,16 +7068,11 @@ def _select_authorized_endpoint(
     return default_endpoint_for_model(model) if model is not None else None
 
 
-def _marked_settlement_endpoint(
-    authorization: GatewayAuthorization, body: GatewaySettleRequest
-) -> ModelEndpoint | None:
-    """The endpoint of a marked row's settle, chosen among the ids that the row
-    froze, as _select_authorized_endpoint chooses, but never by what today's
-    catalog lists: a retry after a deploy must cost what the first try did. An
-    endpoint that the catalog no longer lists is made from its id, and has no
-    price: the row has that. None when the row did not authorize the one that
-    the body names, or a heartbeat says that another served an unlisted one's
-    request (_held_settlement_endpoint)."""
+def _marked_endpoint_id(authorization: GatewayAuthorization, body: GatewaySettleRequest) -> str | None:
+    """The endpoint that a marked row's settle is at, of those the row froze, as
+    _select_authorized_endpoint chooses, but never by what today's catalog lists:
+    a retry after a deploy must cost what the first try did. None when the row did
+    not authorize the one that the body names."""
     endpoint_ids = list(authorization.candidate_endpoint_ids or ())
     if not endpoint_ids and authorization.endpoint_id:
         endpoint_ids = [authorization.endpoint_id]
@@ -7075,15 +7083,29 @@ def _marked_settlement_endpoint(
         endpoint_ids = [authorization.endpoint_id]
     else:
         endpoint_ids = [each for each in endpoint_ids if each.rpartition("@")[0] == model_id]
-    if not endpoint_ids:
-        return None
-    listed = _endpoint_for_id_compat(endpoint_ids[0])
-    if listed is not None or (named := endpoint_provider_and_model(endpoint_ids[0])) is None:
+    return endpoint_ids[0] if endpoint_ids else None
+
+
+def _marked_settlement_endpoint(authorization: GatewayAuthorization, endpoint_id: str) -> ModelEndpoint | None:
+    """The endpoint of a marked row's settle. One that the catalog no longer has at
+    all is made from its id, and has no price: the row has that. A gateway that
+    does not know which endpoint served names the first, so one that takes no new
+    requests is not taken against a heartbeat that names another, nor, where
+    today's waits, before a heartbeat names one (_held_settlement_endpoint)."""
+    listed = endpoint_for_id(endpoint_id)
+    if listed is not None:
         return listed
-    if authorization.selected_endpoint_id not in {None, endpoint_ids[0]}:
+    recorded = authorization.selected_endpoint_id
+    if recorded not in {None, endpoint_id}:
+        return None
+    kept = _endpoint_for_id_compat(endpoint_id)
+    if kept is not None:
+        return kept
+    named = endpoint_provider_and_model(endpoint_id)
+    if named is None or recorded is None and _authorized_endpoint_ids(authorization) != {endpoint_id}:
         return None
     return ModelEndpoint(
-        id=endpoint_ids[0], model_id=named[1], provider=named[0],
+        id=endpoint_id, model_id=named[1], provider=named[0],
         # A lease admits a request to prepaid endpoints alone.
         usage_type=UsageType.CREDITS.value,
     )

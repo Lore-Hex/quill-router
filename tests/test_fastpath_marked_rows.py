@@ -1,0 +1,64 @@
+"""What Python takes of a marked row, held to what the lease's auditor writes and
+to what an authorize writes (docs/design/fast-admission-terminals.md section 4.4)."""
+
+from __future__ import annotations
+
+import datetime as dt
+import importlib
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from google.cloud.spanner_v1 import param_types
+
+from trusted_router.services import fastpath_settle
+from trusted_router.stage_d import billing_pricing_snapshot
+from trusted_router.storage_gcp_request_records import read_gateway_authorization
+from trusted_router.types import UsageType
+
+ROOT = Path(__file__).parents[1]
+TESTDATA = ROOT / "fastpath/testdata"
+
+
+@pytest.fixture(scope="module")
+def vectors() -> Any:
+    with pytest.MonkeyPatch.context() as path:
+        path.syspath_prepend(str(ROOT / "scripts/fastpath"))
+        return importlib.import_module("marked_row_vectors")
+
+
+def test_the_rows_that_python_takes_are_the_ones_that_the_auditor_is_held_to(vectors: Any) -> None:
+    assert (TESTDATA / "marked_rows_v1.json").read_text(encoding="utf-8") == vectors.render()
+
+
+def _admitted() -> list[Any]:
+    """Every golden request let in by a lease whose settles can be marked, which
+    the edge writes the same rows for (fastpath/internal/authorize)."""
+    found = []
+    for name in ("authorize_cases_v1.json", "authorize_async_cases_v1.json"):
+        for case in json.loads((TESTDATA / name).read_text(encoding="utf-8"))["cases"]:
+            row = (case.get("expect") or {}).get("authorization_row")
+            if row and json.loads(row["payload"]).get("stage_d_reason") == "ok":
+                found.append(pytest.param(row, id=case["name"]))
+    return found
+
+
+ADMITTED = _admitted()
+
+
+def test_there_are_admitted_rows_to_read() -> None:
+    assert len(ADMITTED) >= 49
+
+
+@pytest.mark.parametrize("row", ADMITTED)
+def test_a_row_as_an_authorize_writes_it_is_taken(vectors: Any, row: dict[str, Any]) -> None:
+    """Refused, its settles would be retried for ever."""
+    row = {**row, "lease_mark": "settle",
+           "created_at": dt.datetime.fromtimestamp(row["created_at_us"] / 1_000_000, tz=dt.UTC)}
+    read = read_gateway_authorization(vectors._OneRow(row), param_types, row["authorization_id"])
+    assert read is not None and read.lease_mark == "settle"
+    assert billing_pricing_snapshot(read) is not None  # as a mark asks (services/fastpath_marks.py)
+    served: Any = SimpleNamespace(usage_type=UsageType.CREDITS, model=read.model_id, provider=read.provider)
+    assert fastpath_settle._unrecordable(read, served) is None

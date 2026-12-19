@@ -60,8 +60,8 @@ class Budget:
 
     @contextlib.contextmanager
     def at_the_lease(self) -> Iterator[None]:
-        """Around the call alone: what makes the record before it, and what reads
-        the answer after it, are the settle's own work."""
+        """Around the call alone: what makes the record and spells it out before it,
+        and what reads the answer after it, are the settle's own work."""
         asked = self.clock()
         if asked >= self.deadline:
             raise Undecided("settle: no time is left to ask the lease")
@@ -110,6 +110,8 @@ def _settle(
     def within_budget() -> contextlib.AbstractContextManager[None]:
         return spanner_rpc_deadline(budget.deadline) if budget is not None else contextlib.nullcontext()
 
+    if not fastpath_settle.let_in(authorization, intent):
+        raise Undecided("settle: its row did not let in what it names")
     generation = _frozen_generation(authorization, intent)
     if authorization.settled:
         with within_budget():

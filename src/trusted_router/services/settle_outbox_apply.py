@@ -413,7 +413,7 @@ def apply_frozen_settle(row: SettleOutboxRow) -> str:
     # Do not short-circuit auth.settled here. The claim/finalize layer is the
     # authority; this pre-read is only for body construction and is TOCTOU-prone.
     rebuilt = _reconstruct_frozen_settle(auth, row, parsed=parsed)
-    if rebuilt is None:
+    if rebuilt is None or success and _not_let_in(auth, row):
         # MF3: deterministic-bad frozen rows dead-letter cleanly. Inline would
         # 500 at request time where the enclave retries; the drain must classify.
         return _invalid_or_superseded(row)
@@ -454,6 +454,17 @@ def apply_frozen_settle(row: SettleOutboxRow) -> str:
     # capacity until the slot's ttl.
     _release_user_model_slot_safely(auth)
     return outcome
+
+
+def _not_let_in(auth: GatewayAuthorization, row: SettleOutboxRow) -> bool:
+    """Whether a marked row's settle, which an older process kept, is at what the
+    row never let in: its records are made of the intent, at no cost too."""
+    from trusted_router.services.fastpath_settle import let_in
+
+    if auth.lease_mark is None or let_in(auth, row):
+        return False
+    logger.error("fastpath marked row's intent names what its row did not let in authorization_id=%s", auth.id)
+    return True
 
 
 def _release_user_model_slot_safely(auth: GatewayAuthorization) -> None:
@@ -923,7 +934,7 @@ def _apply_zero_reap_settle(
         except ZeroReapIntentSuperseded as exc:
             refreshed_row = exc.intent
             refreshed_gen = frozen_generation_for_row(auth, refreshed_row)
-            if refreshed_gen is None:
+            if refreshed_gen is None or _not_let_in(auth, refreshed_row):
                 return _invalid_or_superseded(refreshed_row)
             current_row = (
                 refreshed_row

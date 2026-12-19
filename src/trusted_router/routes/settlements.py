@@ -30,10 +30,12 @@ from trusted_router.services.async_settle_handler import (
     handle,
     settlement,
     unavailable,
+    unreadable,
 )
 from trusted_router.services.settle_outbox_drain import spanner_settle_outbox
 from trusted_router.storage import STORE
 from trusted_router.storage_gcp_io import spanner_rpc_deadline
+from trusted_router.storage_gcp_request_records import AuthorizationDataError
 from trusted_router.storage_models import GatewayAuthorization, SettleOutboxRow
 
 logger = logging.getLogger(__name__)
@@ -93,9 +95,14 @@ def status(settlement_id: str, principal: Principal, settings: Settings) -> dict
         raise missing
     with spanner_rpc_deadline(time.monotonic() + 2):
         row = spanner_settle_outbox().get(aid, kind)
-        if row is None and kind != "settle":
+        if kind == "refund" and (row is None or row.async_version != 1):
             raise missing
-        auth = STORE.get_gateway_authorization(aid)
+        # A marked row's settle has no intent, also once its settles are asked no
+        # more of the lease: only the row tells of one that is not there.
+        try:
+            auth = STORE.get_gateway_authorization(aid)
+        except AuthorizationDataError as broken:
+            raise unreadable(broken) from broken
         if (auth is None or auth.workspace_id != principal.workspace.id
                 or principal.api_key is None or auth.key_hash != principal.api_key.hash):
             raise missing

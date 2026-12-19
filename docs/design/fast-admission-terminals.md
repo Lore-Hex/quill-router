@@ -431,7 +431,17 @@ terminal: the workspace, the key, the reservation, the invocation nonce, and an
 endpoint and a model that the row admitted. The auditor holds the record to the
 row, and would refuse it after the lease had charged it. A ticket that differs is
 refused, 401, in both modes. A row that is not there could be marked, so that is
-a retry, 503, and never the memory handoff.
+a retry, 503, and never the memory handoff, also when an intent for it is there.
+
+Nor is a marked row taken that is not as its authorize or its end writes one: a
+column that says something else than the payload, a member that is missing, of
+another kind, or one that no row has, or an end in none of the ways there are.
+The one reader of a row refuses it, so no wire charges by it or tells of it, each
+answers 503, and an error names the row. What an intent of an older process says
+served the request is held to what the row let in, before a lease is asked of it
+and before a hold reaped at nothing gets its records from it. Both are the
+auditor's own rules: `fastpath/testdata/marked_rows_v1.json` has every row that
+Python takes of some two thousand changed ones, and the auditor has to write each.
 
 Python asks the lease only for a settle it would accept fresh today. On
 `async-v1` outside `sync` mode the checks run in today's order: the switch

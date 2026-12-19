@@ -131,6 +131,13 @@ def unavailable(reason: UnavailableReason) -> ExpectedHTTPException:
                               "service_unavailable", headers={"Retry-After": "1"})
 
 
+def unreadable(broken: AuthorizationDataError) -> ExpectedHTTPException:
+    """The answer to a terminal whose row is not as any write leaves one: no body
+    is at fault, so none is refused for good."""
+    logger.error("gateway authorization cannot be read: %s", broken)
+    return unavailable("authorization_unreadable")
+
+
 class MarkedSettleFrontDoorFailed(SettleFrontDoorFailed):
     """A marked row's, the one kind that the older wire marks too: an unmarked
     row's settle is queued there, and answers pending."""
@@ -592,17 +599,15 @@ def _finish(row: SettleOutboxRow, outbox: SpannerSettleOutbox | None, *, surface
     return result
 
 
-def _ticketed_row(claims: TicketClaims) -> GatewayAuthorization | None:
-    """The ticket's authorization, or None when it is not there. A marked one,
-    whose settle the lease's auditor records, has to agree with its ticket: the
-    auditor holds its record to that, and the lease has charged it by then."""
-    try:
-        authorization = STORE.get_gateway_authorization(claims.authorization_id)
-    except AuthorizationDataError as broken:
-        # Not the ticket's fault, which is what any other ValueError here says.
-        logger.error("fastpath authorization cannot be read authorization_id=%s", claims.authorization_id)
-        raise unavailable("authorization_unreadable") from broken
-    if authorization is not None and authorization.lease_mark is not None and (
+def _ticketed_row(claims: TicketClaims) -> GatewayAuthorization:
+    """The ticket's authorization. One that is not there may have been marked, so
+    nothing is said of its terminal, kept or not. A marked one, whose settle the
+    lease's auditor records, has to agree with its ticket: the auditor holds its
+    record to that, and the lease has charged it by then."""
+    authorization = STORE.get_gateway_authorization(claims.authorization_id)
+    if authorization is None:
+        raise unavailable("authorization_missing")
+    if authorization.lease_mark is not None and (
         (authorization.workspace_id, authorization.key_hash, authorization.credit_reservation_id,
          authorization.invocation_nonce)
         != (claims.workspace_id, claims.key_id, claims.reservation_id, claims.invocation_nonce)
@@ -611,19 +616,12 @@ def _ticketed_row(claims: TicketClaims) -> GatewayAuthorization | None:
     return authorization
 
 
-def _marked_row(authorization: GatewayAuthorization | None, row: SettleOutboxRow) -> GatewayAuthorization | None:
-    """The authorization of a terminal that nothing has kept yet, if it is marked.
-    One that is not there may have been, so its terminal is kept nowhere. The
-    ticket and the terminal agree with each other by now, on an endpoint that a
-    marked row has to have let in."""
-    if authorization is None:
-        raise unavailable("authorization_missing")
-    if authorization.lease_mark is None:
-        return None
-    if (row.selected_endpoint_id, row.model_id) not in list(
-            zip(authorization.candidate_endpoint_ids, authorization.candidate_model_ids, strict=False)):
+def _let_in(authorization: GatewayAuthorization, row: SettleOutboxRow) -> None:
+    """Refuse a marked row's terminal, kept or not, at what the row did not let in."""
+    from trusted_router.services.fastpath_settle import let_in
+
+    if not let_in(authorization, row):
         raise api_error(401, "Invalid settlement ticket", "unauthorized")
-    return authorization
 
 
 def _ask_the_lease(
@@ -651,21 +649,27 @@ def _ask_the_lease(
                         else _already_settled_gateway_data(answer.authorization))
     except fastpath_marked.Undecided as undecided:
         answer = undecided
-    if budget.spent():
-        # Whatever the answer is: the gateway has given up on it.
-        raise unavailable("deadline_exceeded")
+    made: JSONResponse | HTTPException | None = None
     if isinstance(answer, fastpath_marked.Undecided):
-        if not synchronous:
-            return sync_required("admission_stale")
+        made = None if synchronous else sync_required("admission_stale")
+    elif synchronous:
+        made = JSONResponse({"data": data})
+    elif answer.ours:
+        made = response(asked.row, duplicate=True, _auth=answer.authorization)
+    else:
+        # The gateway asks again at once in `sync` mode, which tells it the
+        # winner's facts.
+        made = api_error(409, "Settlement intent already exists with a different payload", "conflict")
+    if budget.spent():
+        # Whatever the answer is, and once it is made: the gateway has given up on it.
+        raise unavailable("deadline_exceeded")
+    if isinstance(answer, fastpath_marked.Undecided) and made is None:
         raise marked_settle_undecided(answer, asked.authorization.id, deadline=budget.deadline)
-    if synchronous:
-        return JSONResponse({"data": data})
-    if answer.ours:
-        return response(asked.row, duplicate=True, _auth=answer.authorization)
-    # The gateway asks again at once in `sync` mode, which tells it the winner's
-    # facts.
-    metric("rejected")
-    raise api_error(409, "Settlement intent already exists with a different payload", "conflict")
+    if isinstance(made, HTTPException):
+        metric("rejected")
+        raise made
+    assert made is not None
+    return made
 
 
 def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Settings,
@@ -690,6 +694,21 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
             if getattr(STORE, "_database", None) is None:
                 return sync_required("unsupported_cohort")
             outbox = None if memory_mode else spanner_settle_outbox()
+            read: list[GatewayAuthorization] = []
+
+            def ticketed_row() -> GatewayAuthorization:
+                """Read once a request, and not at all by one that needs none."""
+                if not read:
+                    read.append(_ticketed_row(claims))
+                return read[0]
+
+            def marked_row(row: SettleOutboxRow) -> GatewayAuthorization | None:
+                """The row of a terminal that nothing has kept, if it is marked."""
+                held = ticketed_row()
+                if held.lease_mark is None:
+                    return None
+                _let_in(held, row)
+                return held
 
             def lookup(authorization_id: str, intent_kind: str) -> SettleOutboxRow | None:
                 if memory_mode:
@@ -697,12 +716,13 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                 else:
                     assert outbox is not None
                     found = outbox.get(authorization_id, intent_kind)
-                if found is not None and settings.fastpath_marked_settles:
-                    held = _ticketed_row(claims)
-                    if kind == "settle" and held is not None and held.lease_mark is not None:
+                if (found is not None and settings.fastpath_marked_settles
+                        and (held := ticketed_row()).lease_mark is not None):
+                    if kind == "settle":
                         # An older process's, and what it proposed says nothing of
                         # what the lease decided.
                         return None
+                    _let_in(held, found)
                 return found
 
             def finish_here(row: SettleOutboxRow) -> JSONResponse:
@@ -778,7 +798,7 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                 if settings.fastpath_marked_settles:
                     # A marked row's refund is held to its ticket too, and goes on
                     # as any: the gateway sends its refunds on the older wire.
-                    marked = _marked_row(_ticketed_row(claims), row)
+                    marked = marked_row(row)
                     if marked is not None and kind == "settle":
                         return MarkedSettle(marked, row)
                 if row.auto_refill_workspace_id is not None:
@@ -798,7 +818,7 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                 verify_ticket(value.ticket, runtime.ticket_keys, expected, now)
                 if settings.fastpath_marked_settles:
                     timing.stop_validation()
-                    marked = _marked_row(_ticketed_row(claims), row)
+                    marked = marked_row(row)
                 else:
                     marked = None
                 if marked is not None:
@@ -903,6 +923,9 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
     except HTTPException:
         metric("rejected")
         raise
+    except AuthorizationDataError:
+        # Not the ticket's fault, which is what any other ValueError here says.
+        raise
     except ValueError as exc:
         metric("rejected")
         raise api_error(401, "Invalid settlement ticket", "unauthorized") from exc
@@ -928,5 +951,7 @@ def handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Settings
             if time.monotonic() >= started + 2:
                 raise unavailable("deadline_exceeded")
             return result
+        except AuthorizationDataError as broken:
+            raise unreadable(broken) from broken
         except uncertain_store_error_types() as exc:
             raise unavailable("transient_store_error") from exc

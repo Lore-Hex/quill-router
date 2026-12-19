@@ -24,12 +24,14 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
+from trusted_router.client_context import parse_gateway_request_id
 from trusted_router.services import fastpath_frontdoor as frontdoor
-from trusted_router.stage_d import billing_pricing_snapshot, canonical_pricing_snapshot
+from trusted_router.stage_d import billing_pricing_snapshot, frozen_pricing_text
 from trusted_router.storage_models import (
     GatewayAuthorization,
     Generation,
     ProviderBenchmarkSample,
+    SettleOutboxRow,
     authorization_is_synthetic,
 )
 from trusted_router.types import SettleOrigin, UsageType
@@ -431,40 +433,62 @@ def marked_record(authorization: GatewayAuthorization, *, generation: Generation
     raise Undecided(f"settle: no record for the auditor to write by ({wrong})")
 
 
-# What follows the model in the id of an endpoint that a lease lets a request in to.
-_PREPAID = re.compile(r"[^@/]+/prepaid")
+_PREPAID = re.compile(r"(.+)@[^@/]+/prepaid", re.DOTALL)
 _FINGERPRINT = re.compile(r"[0-9a-f]{64}")
+_END_OF_LIFE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{6})?(Z|[+-]\d\d:\d\d)", re.ASCII)
 
 
 def _unrecordable(authorization: GatewayAuthorization, generation: Generation | None) -> str | None:
     """What the auditor would refuse a settle's record for, of the row and of the
     generation: what it holds a marked admission and what served it to, by the
-    record alone (holdCandidates, admission and admittedKey in
+    record alone (holdAdmission, holdCandidates and record in
     fastpath/internal/auditor/compare_record.go). Every marked admission writes
-    all of it, so this is a row gone wrong, or an intent that is not the row's."""
+    all of it, so this is a row gone wrong, or an intent that is not the row's.
+    scripts/fastpath/marked_row_vectors.py holds the two to each other."""
     endpoints, models = authorization.candidate_endpoint_ids, authorization.candidate_model_ids
-    named = [endpoint.rpartition("@") for endpoint in endpoints]
+    served = [_PREPAID.fullmatch(endpoint) for endpoint in endpoints]
     prices = billing_pricing_snapshot(authorization)
     prompt, output = authorization.stage_d_prompt_tokens, authorization.stage_d_max_output_tokens
     key = authorization.idempotency_key or ""
     held = {
-        "candidates": [model for model, _, _ in named] == models and all(_PREPAID.fullmatch(to) for _, _, to in named),
+        "candidates": all(served) and [each and each[1] for each in served] == models,
         "endpoint_id": endpoints[:1] == [authorization.endpoint_id]
         == [f"{authorization.model_id}@{authorization.provider}/prepaid"],
         "pricing_snapshot": authorization.stage_d_reason == "ok" and prices is not None
         and [price["endpoint_id"] for price in prices["candidates"]] == endpoints
-        and canonical_pricing_snapshot(prices) == authorization.pricing_snapshot,
-        "stage_d_tokens": type(prompt) is int and prompt >= 0 and type(output) is int and output > 0,
+        and frozen_pricing_text(prices) == authorization.pricing_snapshot,
+        "stage_d_tokens": prompt is not None and prompt >= 0 and output is not None and output > 0,
         "idempotency_key": 0 < len(key) <= 256 and key.strip() == key,
         "idempotency_fingerprint": _FINGERPRINT.fullmatch(authorization.idempotency_fingerprint or "") is not None,
+        "credit_reservation_id": bool(authorization.credit_reservation_id),
+        "gateway_request_id": authorization.gateway_request_id is None
+        or parse_gateway_request_id(authorization.gateway_request_id) is not None,
         "stage_d_boot_kid": bool(authorization.stage_d_boot_kid),
-        "fastpath_end_of_life": bool(authorization.fastpath_end_of_life),
-        "settlement": authorization.settlement == "local" and not authorization.key_reserved_microdollars
-        and not authorization.rampart_fee_basis_points,
+        "fastpath_end_of_life": _is_end_of_life(authorization.fastpath_end_of_life or ""),
+        # Beside what billing_pricing_snapshot takes no row with (admittedAtNone).
+        "amounts": not authorization.key_reserved_microdollars and not authorization.rampart_fee_basis_points,
         "generation": generation is not None and generation.usage_type == UsageType.CREDITS
         and f"{generation.model}@{generation.provider}/prepaid" in endpoints,
     }
     return next((name for name, holds in held.items() if not holds), None)
+
+
+def let_in(authorization: GatewayAuthorization, intent: SettleOutboxRow) -> bool:
+    """Whether a marked row let in the endpoint that an intent says served its
+    request, with the model and the payment beside it. What an intent becomes is
+    made of all three, and the row is all that the auditor has to hold it to."""
+    endpoints, models = authorization.candidate_endpoint_ids, authorization.candidate_model_ids
+    return intent.selected_usage_type == UsageType.CREDITS.value and len(endpoints) == len(models) and any(
+        pair == (intent.selected_endpoint_id, intent.model_id) for pair in zip(endpoints, models, strict=True))
+
+
+def _is_end_of_life(text: str) -> bool:
+    """Whether it is a time as both that admit a request write one (endsAt)."""
+    try:
+        return _END_OF_LIFE.fullmatch(text) is not None and (
+            dt.datetime.fromisoformat(text.replace("Z", "+00:00")).isoformat().replace("+00:00", "Z") == text)
+    except ValueError:
+        return False
 
 
 def forward_terminal(
@@ -502,8 +526,8 @@ def forward_terminal(
             if full is None:
                 full, origin = full_record(authorization, generation=generation, charge=charge), None
             sent = hashlib.sha256(full).digest()
-            with around():
-                terminal = client.settle(envelope=envelope, charge=charge, full=full, money=money, origin=origin)
+            terminal = client.settle(
+                envelope=envelope, charge=charge, full=full, money=money, origin=origin, around=around)
         else:
             # The drain log may have nothing else to read the boot from.
             boot = boot_binding(authorization.stage_d_boot_kid, authorization_id=authorization.id)
