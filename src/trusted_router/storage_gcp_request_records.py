@@ -23,6 +23,8 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
+from pydantic import TypeAdapter
+
 from trusted_router.storage_gcp_batch_dml import DmlStatement
 from trusted_router.storage_gcp_codec import json_body
 from trusted_router.storage_models import AmbiguousGatewayRequestId, GatewayAuthorization
@@ -60,9 +62,12 @@ AUTHORIZATION_READ_ONLY_TYPED_COLUMNS = (
     "finalized_generation_id",
     "lease_mark",
 )
-# The typed columns that the authorize wrote from the payload, beside the row's
-# own, and that nothing writes again.
-_ADMITTED_COLUMNS = ("idempotency_fingerprint", "pricing_snapshot", "stage_d_boot_kid", "invocation_nonce")
+# The typed columns that whatever writes them writes into the payload too: an
+# authorize, or the row's end. A heartbeat writes its columns alone.
+_PAYLOAD_COLUMNS = (
+    "idempotency_fingerprint", "pricing_snapshot", "stage_d_boot_kid", "invocation_nonce", "gateway_request_id",
+    "finalization_outcome", "finalized_cost_microdollars",
+)
 # The columns that are never in the payload, nor read from it.
 _TYPED_ONLY_FIELDS = ("zero_reap_at", "lease_mark")
 AUTHORIZATION_READ_TYPED_COLUMNS = (
@@ -340,19 +345,51 @@ def gateway_authorization_insert_statement(
     return (_INSERT_GATEWAY_AUTHORIZATION_WITH_LEASE_SQL, params, types)
 
 
-def _hold_marked_row(payload: Any, typed: Mapping[str, Any], columns: Mapping[str, Any]) -> None:
-    """Refuse a marked row that cannot be read, or whose payload is not what its
-    columns were written from. The lease's auditor holds a settle's record to
-    both, and the lease has charged it by then
-    (docs/design/fast-admission-terminals.md section 4.4)."""
+# Built once: building one costs more than a read does.
+_MARKED_PAYLOAD = TypeAdapter(GatewayAuthorization)
+
+
+def _hold_marked_row(payload: Any, columns: Mapping[str, Any], zero_reap_at: Any) -> None:
+    """Refuse a marked row that is not as its authorize, or its end, writes one.
+    The lease's auditor holds a settle's record, which is made of what is read
+    here, to the row, and the lease has charged the settle by then
+    (docs/design/fast-admission-terminals.md section 4.4). Every terminal goes
+    by the envelope, and tells a row that has ended by what ended it. So each
+    column is what the payload says; the payload has the members that a row
+    has, each of its kind, and no others; and the row is open, or ended in one of
+    the ways that there are (GatewayAuthorization.record_finalization)."""
     try:
         decoded = json.loads(payload)
-        _authorization_from_payload(json.dumps(merge_authorization_typed_columns(decoded, typed)))
+        row = _MARKED_PAYLOAD.validate_json(payload, strict=True)
+        wrong = [name for name, value in columns.items() if decoded.get(name) != value]
+        # Equal is the same here: strict lets no member be of another kind.
+        if decoded != json.loads(_authorization_payload_json(row)):
+            wrong.append("payload")
+        if not row.fastpath_envelope or row.settlement != "local":
+            wrong.append("fastpath_envelope")
+        if not _ended_as_written(row, zero_reap_at):
+            wrong.append("finalization_outcome")
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
-        raise AuthorizationDataError("a marked authorization's payload is unreadable") from exc
-    wrong = [name for name, value in columns.items() if decoded.get(name) != value]
+        raise AuthorizationDataError(f"marked authorization {columns['id']} has an unreadable payload") from exc
     if wrong:
-        raise AuthorizationDataError("a marked authorization's columns disagree with its payload: " + ", ".join(wrong))
+        raise AuthorizationDataError(
+            f"marked authorization {columns['id']} is not as it was written: {', '.join(wrong)}")
+
+
+def _ended_as_written(row: GatewayAuthorization, zero_reap_at: Any) -> bool:
+    """Whether a marked row is open, or ended as one of the writes of its end
+    leaves it: settled, or reaped at a heartbeat, with a generation, or refunded
+    at no cost and with none, unless a zero reap's settle came after it."""
+    outcome, cost, generation = row.finalization_outcome, row.finalized_cost_microdollars, row.finalized_generation_id
+    if not row.settled:
+        return zero_reap_at is None and (
+            outcome, cost, generation, row.finalized_usage_type, row.finalized_model_id, row.finalized_provider,
+            row.finalized_region, row.finalized_input_tokens, row.finalized_output_tokens,
+            row.finalized_reasoning_tokens, row.finalized_cached_input_tokens) == (None,) * 11
+    if outcome == "refunded":
+        return cost == 0 and (generation is None or zero_reap_at is not None)
+    return outcome in {"settled", "reaped_snapshot"} and type(cost) is int and cost >= 0 and (
+        generation is not None and zero_reap_at is None)
 
 
 def read_gateway_authorization(
@@ -400,12 +437,16 @@ def read_gateway_authorization(
         str(reservation_id) if reservation_id is not None else None
     )
     if typed["lease_mark"] is not None:
-        _hold_marked_row(payload, typed, {
+        _hold_marked_row(payload, {
             "id": row_id, "workspace_id": workspace_id, "key_hash": key_hash,
             "credit_reservation_id": reservation_id, "model_id": model_id, "provider": provider,
             "usage_type": usage_type, "estimated_microdollars": estimated_microdollars,
-            **{name: typed[name] for name in _ADMITTED_COLUMNS},
-        })
+            "settled": settled, "created_at": _timestamp_string(created_at),
+            **{name: typed[name] for name in _PAYLOAD_COLUMNS},
+            # Only the settle that comes after a zero reap writes this one.
+            **({"finalized_generation_id": typed["finalized_generation_id"]}
+               if typed["finalized_generation_id"] is not None else {}),
+        }, zero_reap_at)
     if payload:
         if require_reservation_match:
             try:

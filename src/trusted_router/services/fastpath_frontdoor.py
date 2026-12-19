@@ -24,6 +24,7 @@ membership row is the only registry the fleet has.
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import logging
 import re
@@ -465,11 +466,13 @@ class FrontDoorClient:
         full: bytes,
         money: dict[str, Any],
         origin: SettleOrigin | None = None,
+        around: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext,
     ) -> Terminal:
         """The authorization's settle, with the charge Python priced and the
         full record the pending work needs. ``origin`` is sent as ``Origin``
         only when given, since an older front door refuses unknown fields.
-        Raises FrontDoorUnavailable when no front door answered."""
+        ``around`` is held while the settle, spelled out, is sent and answered,
+        and no longer. Raises FrontDoorUnavailable when no front door answered."""
         body: dict[str, Any] = {
             "Envelope": envelope,
             "Charge": int(charge),
@@ -478,14 +481,19 @@ class FrontDoorClient:
         }
         if origin is not None:
             body["Origin"] = origin
-        return self._terminal("/v1/settle", body)
+        return self._terminal("/v1/settle", body, around)
 
     def refund(self, *, envelope: str, money: dict[str, Any]) -> Terminal:
         body = {"Envelope": envelope, "Money": _money(money)}
         return self._terminal("/v1/refund", body)
 
-    def _terminal(self, path: str, body: dict[str, Any]) -> Terminal:
-        answer = self._call(path, body, strict_json=True)
+    def _terminal(
+        self, path: str, body: dict[str, Any],
+        around: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext,
+    ) -> Terminal:
+        payload = _spelled(body)
+        with around():
+            answer = self._call(path, body, strict_json=True, payload=payload)
         if answer is None:
             raise FrontDoorUnavailable(path)
         try:
@@ -615,6 +623,7 @@ class FrontDoorClient:
         unserved_ok: bool = False,
         deadline: float | None = None,
         strict_json: bool = False,
+        payload: bytes | None = None,
     ) -> dict[str, Any] | None:
         """One JSON call within one budget for the whole call, the membership
         read included: the caller waits at most the budget, or until
@@ -622,7 +631,7 @@ class FrontDoorClient:
         caller has begun to spend. None when no front door answered 200 with
         a JSON object in time. `permits` is the pool the call's worker takes
         from: the authorize and terminal one unless named. `strict_json` reads
-        the answer with _strict_json."""
+        the answer with _strict_json. `payload` is the body already spelled out."""
         pool = permits if permits is not None else self._permits
         if not pool.acquire(blocking=False):
             logger.warning("fastpath %s: every worker busy", path)
@@ -639,7 +648,7 @@ class FrontDoorClient:
 
         def run() -> None:
             try:
-                answer[0] = self._call_within(path, body, deadline, unserved_ok, strict_json)
+                answer[0] = self._call_within(path, body, deadline, unserved_ok, strict_json, payload)
             except Exception:  # noqa: BLE001 - a front door call must not fail the request
                 logger.exception("fastpath %s failed", path)
             finally:
@@ -669,6 +678,7 @@ class FrontDoorClient:
         deadline: float,
         unserved_ok: bool = False,
         strict_json: bool = False,
+        payload: bytes | None = None,
     ) -> dict[str, Any] | None:
         """The call itself, tried on at most DOORS_PER_CALL front doors the
         breakers allow, in turn from a rotating start, each request given what
@@ -687,7 +697,7 @@ class FrontDoorClient:
         with self._lock:
             start = self._turn % len(addresses)
             self._turn += 1
-        payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
+        payload = payload if payload is not None else _spelled(body)
         for i in range(min(len(addresses), DOORS_PER_CALL)):
             address = addresses[(start + i) % len(addresses)]
             breaker = self._breakers.setdefault(address, _Breaker())
@@ -744,6 +754,10 @@ class FrontDoorClient:
         now = self._clock()
         if now < deadline:
             breaker.record_failure(now)
+
+
+def _spelled(body: dict[str, Any]) -> bytes:
+    return json.dumps(body, separators=(",", ":")).encode("utf-8")
 
 
 def _bytes(value: bytes) -> str:
@@ -866,7 +880,9 @@ def _read_answer(answer: dict[str, Any], *, disposition: bool) -> Terminal:
     """A terminal's answer, or a disposition's, which has no Kind or Charge and
     leaves a zero Cost out. ValueError for one that breaks the front door's
     rules, or has a key that is none of these: a new field is read here before
-    a front door sends it."""
+    a front door sends it. Refused too, for every row, is a refund or a release
+    that tells a charge: no owner answers with one, and it was read as uncharged
+    before any row was marked."""
     if unknown := answer.keys() - (_DISPOSITION_KEYS if disposition else _TERMINAL_KEYS):
         raise ValueError(f"an answer's keys {sorted(unknown)}")
     digest: bytes | None = None

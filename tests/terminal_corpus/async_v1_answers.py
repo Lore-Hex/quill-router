@@ -5701,6 +5701,7 @@ class _SyncFrontDoorClient(fastpath_frontdoor.FrontDoorClient):
         unserved_ok: bool = False,
         deadline: float | None = None,
         strict_json: bool = False,
+        payload: bytes | None = None,
     ) -> dict[str, Any] | None:
         pool = permits if permits is not None else self._permits
         if not pool.acquire(blocking=False):
@@ -5711,7 +5712,7 @@ class _SyncFrontDoorClient(fastpath_frontdoor.FrontDoorClient):
             if min(deadline - self._clock(), self._budget) <= 0:
                 return None
             try:
-                return self._call_within(path, body, deadline, unserved_ok, strict_json)
+                return self._call_within(path, body, deadline, unserved_ok, strict_json, payload)
             except Exception:  # noqa: BLE001 - matches FrontDoorClient._call boundary
                 fastpath_frontdoor.logger.exception("fastpath %s failed", path)
                 return None

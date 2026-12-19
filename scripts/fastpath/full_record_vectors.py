@@ -258,6 +258,7 @@ class _InlineFrontDoorClient(fastpath_frontdoor.FrontDoorClient):
         unserved_ok: bool = False,
         deadline: float | None = None,
         strict_json: bool = False,
+        payload: bytes | None = None,
     ) -> dict[str, Any] | None:
         pool = permits if permits is not None else self._permits
         if not pool.acquire(blocking=False):
@@ -265,7 +266,7 @@ class _InlineFrontDoorClient(fastpath_frontdoor.FrontDoorClient):
         try:
             if deadline is None:
                 deadline = self._clock() + self._budget
-            return self._call_within(path, body, deadline, unserved_ok, strict_json)
+            return self._call_within(path, body, deadline, unserved_ok, strict_json, payload)
         finally:
             pool.release()
 
