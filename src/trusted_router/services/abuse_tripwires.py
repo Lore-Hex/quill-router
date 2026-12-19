@@ -287,10 +287,6 @@ def evaluate_shared_sessions(
             continue  # already latched: nothing left for an operator to do
         digest = _session_digest(session_id)
         signal = "shared_session" if _session_funded(row, contexts) else "starter_credit_farm"
-        if signal == "starter_credit_farm" and len(workspace_ids) < STARTER_CREDIT_FARM_MIN_WORKSPACES:
-            # Not claimed, so one more account still alerts and names them all.
-            log.info("abuse_tripwire.unfunded_pair session=%s ws=%s", digest, " ".join(workspace_ids))
-            continue
         latch_candidates: tuple[str, ...] = ()
         if signal == "shared_session" and any(item.abuse_latched for item in contexts):
             latch_candidates = tuple(item.workspace_id for item in contexts if not item.billing_paused)
@@ -544,6 +540,14 @@ def run_tripwire_sweep(
         signal = finding.tags["abuse_signal"]
         try:
             if not _is_news(store, finding):
+                continue
+            if signal == "starter_credit_farm" and len(finding.workspace_ids) < STARTER_CREDIT_FARM_MIN_WORKSPACES:
+                # After _is_news, which settles old count claims, and unclaimed:
+                # one more account still alerts and names them all.
+                safe_log(
+                    log, logging.INFO, "abuse_tripwire.unfunded_pair session=%s ws=%s",
+                    session, " ".join(finding.workspace_ids),
+                )
                 continue
             if sent.get(signal, 0) >= MAX_ALERTS_PER_SIGNAL:
                 # Unclaimed, so a later hourly sweep picks these up.

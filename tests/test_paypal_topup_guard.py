@@ -18,6 +18,7 @@ from trusted_router.services import (
     paused_topup,
     paypal_billing,
     paypal_topup_guard,
+    trust_recovery,
 )
 from trusted_router.services.auto_refill import AutoRefillOutcome, maybe_charge_after_settle
 from trusted_router.services.paused_topup import (
@@ -717,6 +718,28 @@ def test_a_first_dispute_alerts_when_the_credit_was_already_spent(
     assert causes_seen == [["principal_recovery"]]
     assert data["latches"] == [{"workspace_id": workspace_id, "action": "latched"}]
     assert len(alerts) == 1 and "latched" in alerts[0]
+
+
+@pytest.mark.parametrize("paused", [True, False])
+def test_spent_credit_lost_to_a_reversal_alerts_unless_already_paused(
+    alerts: list[str], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, paused: bool,
+) -> None:
+    # Both alerts a reversal can raise: the dispute, and the loss the store reports.
+    losses: list[str] = []
+    monkeypatch.setattr(trust_recovery, "ops_alert", lambda message, **_k: losses.append(message) or True)
+    with TestClient(create_app(_settings(), init_observability=False)) as client:
+        workspace_id, user_id = _account()
+        _webhook(client, _capture_event(workspace_id, user_id))
+        balance = live_credit_summary(workspace_id, store=STORE)
+        assert balance is not None
+        spent = int(balance["total_credits"]) - 1
+        assert STORE.debit_workspace_guarded(workspace_id, spent, "spend:all", kind="transfer_out")
+        if paused:
+            _latch(workspace_id, "ops-earlier")
+        _webhook(client, _reversal_event())
+    assert (len(losses), len(alerts)) == ((0, 0) if paused else (1, 1))
+    reported = caplog.text if paused else losses[0]
+    assert f"trust.unrecovered_principal workspace_id={workspace_id} unrecovered_micro=" in reported
 
 
 def test_a_dispute_after_the_pause_was_lifted_alerts_again(alerts: list[str]) -> None:
