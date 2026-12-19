@@ -77,7 +77,8 @@ type SettleRows struct {
 	// Origins are where the settle came from, the winner's first.
 	Origins    []string
 	Generation *SettledGeneration
-	// Activity and Benchmark are the two events; nil for none.
+	// Activity and Benchmark are the two events. Every settle has a generation
+	// and its activity; Benchmark is nil for the monitor's own requests.
 	Activity  *SettleEvent
 	Benchmark *SettleEvent
 	// Usage is what the key's counters take; 0 for nothing. Shard is
@@ -345,8 +346,8 @@ func (r *SettleRows) Check() error {
 		return errors.New("it has no key or no usage type")
 	case r.Usage < 0 || r.Shard < 0 || r.Shard >= keywindow.MaxShards:
 		return errors.New("its key usage is negative or on no shard")
-	case r.Generation == nil && r.Activity != nil:
-		return errors.New("it has an activity event and no generation")
+	case r.Generation == nil || r.Activity == nil:
+		return errors.New("it has no generation or no activity event")
 	}
 	return nil
 }
@@ -458,15 +459,12 @@ func writeClaimed(ctx context.Context, txn *spanner.ReadWriteTransaction, won []
 // mutations are the rows that only the settle makes. Spanner applies them at
 // the commit, whose time the events take.
 func (r *SettleRows) mutations(now time.Time) []*spanner.Mutation {
-	var out []*spanner.Mutation
-	if g := r.Generation; g != nil {
-		out = append(out, spanner.InsertMap("tr_generation", map[string]any{"generation_id": g.ID,
-			"workspace_id": g.WorkspaceID, "key_hash": g.KeyHash, "created_at": g.CreatedAt, "terminal_at": now,
-			"payload": g.Payload}))
-	}
-	if e := r.Activity; e != nil {
-		out = append(out, spanner.InsertMap("tr_operational_analytics_outbox", map[string]any{"shard": e.Shard,
-			"commit_ts": spanner.CommitTimestamp, "event_kind": e.Kind, "event_id": e.ID, "payload": e.Payload}))
+	g, e := r.Generation, r.Activity
+	out := []*spanner.Mutation{
+		spanner.InsertMap("tr_generation", map[string]any{"generation_id": g.ID, "workspace_id": g.WorkspaceID,
+			"key_hash": g.KeyHash, "created_at": g.CreatedAt, "terminal_at": now, "payload": g.Payload}),
+		spanner.InsertMap("tr_operational_analytics_outbox", map[string]any{"shard": e.Shard,
+			"commit_ts": spanner.CommitTimestamp, "event_kind": e.Kind, "event_id": e.ID, "payload": e.Payload}),
 	}
 	if e := r.Benchmark; e != nil {
 		out = append(out, spanner.InsertMap("tr_analytics_outbox", map[string]any{"shard": e.Shard,
