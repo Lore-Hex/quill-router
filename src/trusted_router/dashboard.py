@@ -6720,6 +6720,15 @@ def _llms_make_one_call(domain: str) -> list[str]:
         """  -d '{"model":"trustedrouter/auto","messages":[{"role":"user","content":"Reply with PONG"}]}'""",
         "```",
         (
+            # Sandboxed agents (cloud coding agents, Daytona, CI) reach nothing
+            # until the operator allowlists these hosts.
+            "- Network allowlist for sandboxed agents: allow api.trustedrouter.com:443 "
+            "for inference, or the regional, cloud-specific or Verified-only hostname "
+            "you use as the base URL. trustedrouter.com:443 is needed only to read "
+            "docs and llms.txt or to manage keys. "
+            "A blocked host fails as a connection or proxy error, not a TrustedRouter JSON error."
+        ),
+        (
             "- From OpenRouter: change base_url from https://openrouter.ai/api/v1 to "
             "https://api.trustedrouter.com/v1 and swap OPENROUTER_API_KEY for "
             "TRUSTEDROUTER_API_KEY. HTTP-Referer and X-Title work the same way (app "
