@@ -521,6 +521,9 @@ func TestSettleWriterQuarantinesWhatItCannotWrite(t *testing.T) {
 			won := &b.store.packs[0].Winners[0]
 			won.Work = bytes.Replace(won.Work, []byte(`{`), []byte(`{"began":"yesterday",`), 1)
 		}, row + " reason=record_not_its_rows diff=winner.work", store.QuarantineNotItsRow},
+		"a key of more shards than there are": {func(_ *testing.T, b *settleBench, rec vectorRecord) {
+			b.store.shards = map[string]int64{rec.KeyHash: 65}
+		}, row + " reason=record_unreadable diff=record.rows", store.QuarantineUnreadable},
 		"another request's id": {func(t *testing.T, b *settleBench, _ vectorRecord) {
 			b.store.write("lease-1", edited(t, b.store.body("lease-1"), func(r map[string]any) {
 				id := "rlog_" + strings.Repeat("a", 32)
@@ -737,7 +740,7 @@ func TestSettleWriterFindsTheSettleThatIsRefused(t *testing.T) {
 		if got.Winner.AuthorizationID != "lease-005" || got.Row != "gwa-005" || got.Rows != nil || got.Unwritable != store.QuarantineRefused {
 			t.Errorf("%v: given %+v", bad, got)
 		}
-		want := AlertSettleQuarantined + ": gwa-005 lease_auth=lease-005 reason=rows_refused"
+		want := AlertSettleQuarantined + ": gwa-005 lease_auth=lease-005 reason=rows_refused diff=" + errorClass(bad)
 		if tally := b.writer.take(); tally != (settleTally{quarantined: 1}) || !slices.Equal(b.alerts, []string{want}) {
 			t.Errorf("%v: %+v, told %q", bad, tally, b.alerts)
 		}

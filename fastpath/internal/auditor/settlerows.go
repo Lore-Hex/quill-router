@@ -297,7 +297,7 @@ func (w *settleWriter) send(ctx context.Context, ref store.LeaseRef, all []*wonS
 			half := len(part) / 2
 			parts = append([][]*wonSettle{part[:half], part[half:]}, parts...)
 		case s.rows != nil && w.othersWritten(s, work):
-			s.rows, s.reason, s.names = nil, store.QuarantineRefused, nil
+			s.rows, s.reason, s.names = nil, store.QuarantineRefused, []string{errorClass(err)}
 			parts = append([][]*wonSettle{part}, parts...)
 		default:
 			w.add(settleTally{refused: 1})
