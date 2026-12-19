@@ -1139,8 +1139,9 @@ follow-ups are per workspace and per key:
   the key's total in that instance after the batch, read in that transaction,
   for its budget check.
 - Every row has a fixed size. An upsert to a pending row keeps the earliest
-  due time and the latest model and provider, or its instance's latest total,
-  and bumps that row's generation. A workspace's row is never deleted: it
+  due time and the latest model and provider, or the larger of its instance's
+  totals (a shard that has since turned to the next window has lost what it
+  had of this one), and bumps that row's generation. A workspace's row is never deleted: it
   finishes in place and keeps its generation, so that generation only grows.
   A key's row is deleted when it finishes, and a later batch that books into
   the same instance writes it again from generation one, so a key's
@@ -1153,8 +1154,9 @@ follow-ups are per workspace and per key:
 - The control plane's follow-up drain claims a row by writing a claim id on
   it, 16 random bytes, new on every claim and never reused, as today's drain
   names its claimant and checks it before it finishes an intent
-  (`src/trusted_router/storage_gcp_settle_outbox.py:798`). A claim held past
-  its lease time is taken by the next claim, with a new id. The drain reads
+  (`src/trusted_router/storage_gcp_settle_outbox.py:798`). It also moves the
+  row's due time to when the claim runs out, five minutes later, after which
+  the next claim takes the row, with a new id. The drain reads
   the current settings and decides: the refill check and the milestone for a
   workspace's row, the budget check for a key's. It reads a balance with
   every settled charge booked. It finishes a row only if the row still
@@ -1175,13 +1177,20 @@ follow-ups are per workspace and per key:
   is never refused as already attempted. Today's in-flight check still stops a
   second charge while one is pending, and a failed attempt still waits out
   today's five minutes. An outcome today's refill drain retries keeps the
-  workspace's row pending, with that drain's backoff; the milestone is
-  recorded once, on the first pass, and the keys' rows finish on their own.
+  workspace's row pending, with that drain's backoff, and is given up as
+  there after twelve, with an alert; the next settle asks again. The milestone
+  is recorded with a generation's first attempt, and the keys' rows finish on
+  their own.
 - A budget check reads the total its row carries for its window instance,
   not the key's current window, so a batch that crosses a daily threshold
   just before midnight still alerts after it, even when another batch books
   the next day before the drain claims either. It never moves a key's alert
   marker back to an older window.
+
+The drain is `services/settle_followup_drain.py`, over the rows of
+`tr_settle_followup`, in every process that owns the payments and the email,
+every five seconds. `TR_FASTPATH_SETTLE_FOLLOWUPS` switches it on, and the
+settings refuse a mark without it.
 
 Python makes no refill check, sends no budget email and records no milestone
 of its own for a marked settle: the follow-up drain does all three, after the

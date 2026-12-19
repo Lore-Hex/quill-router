@@ -222,6 +222,13 @@ func (p pythonRows) python(t *testing.T, sealed string) *store.SettleRows {
 	if settled.Params["gateway_request_id"].Value != nil {
 		rows.GatewayRequestID = text(str(settled, "gateway_request_id"))
 	}
+	// What Python's own settle gives the milestone it asks for.
+	served, _ := decodePayload(rows.Generation.Payload)
+	rows.Model, _ = served["model"].(string)
+	rows.Provider, _ = served["provider"].(string)
+	if rows.Model == "" || rows.Provider == "" {
+		t.Fatalf("%s was served by %q of %q", rows.Generation.ID, rows.Model, rows.Provider)
+	}
 	for _, s := range p.Rest {
 		switch {
 		case strings.Contains(s.SQL, " tr_operational_analytics_outbox "):

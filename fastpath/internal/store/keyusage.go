@@ -161,11 +161,12 @@ func bookUsageSQL(byok, current bool) string {
 // windows of the time as it begins, which Python reads here too: the claims
 // before it may have waited for longer than a window had left. The usage of a
 // shard in moved goes where that says, and is told; any other that finds no row
-// to take it fails the commit with shardsGone.
+// to take it fails the commit with shardsGone. It returns the rows that took
+// some too.
 func (s *Store) bookKeyUsage(ctx context.Context, txn *spanner.ReadWriteTransaction, usage map[usageRow]int64,
-	moved map[keyShard]movedUsage) ([]MissedUsage, error) {
+	moved map[keyShard]movedUsage) ([]MissedUsage, []keyShard, error) {
 	if len(usage) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	var missed []MissedUsage
 	booked := make(map[usageRow]int64, len(usage))
@@ -179,20 +180,20 @@ func (s *Store) bookKeyUsage(ctx context.Context, txn *spanner.ReadWriteTransact
 		}
 		sum, err := plus(booked[to], usage[r])
 		if err != nil {
-			return nil, LocalError{Err: err}
+			return nil, nil, LocalError{Err: err}
 		}
 		booked[to] = sum
 	}
 	now, err := currentTime(ctx, txn)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if s.booksAt != nil {
 		now = s.booksAt(now)
 	}
 	gone, err := addUsage(ctx, txn, booked, now)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	gone = slices.DeleteFunc(gone, func(r usageRow) bool {
 		_, own := usage[r]
@@ -206,12 +207,13 @@ func (s *Store) bookKeyUsage(ctx context.Context, txn *spanner.ReadWriteTransact
 				missed[i].Booked = false
 			}
 		}
+		delete(booked, r)
 		return true
 	})
 	if len(gone) > 0 {
-		return nil, &shardsGone{gone}
+		return nil, nil, &shardsGone{gone}
 	}
-	return missed, nil
+	return missed, shardsOf(booked), nil
 }
 
 // currentTime is Spanner's, as a statement of the transaction has it.

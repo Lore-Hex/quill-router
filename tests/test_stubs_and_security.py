@@ -1156,6 +1156,20 @@ def test_production_config_requires_ses_delivery_credentials() -> None:
         )
 
 
+@pytest.mark.parametrize("missing", ["stripe_secret_key", "aws_access_key_id", "aws_secret_access_key", "ses_from_email"])
+def test_a_deployed_process_that_takes_settle_followups_can_charge_and_mail(missing: str) -> None:
+    values = {
+        "environment": "canary", "service_surface": "control", "fastpath_settle_followups": True,
+        "attribution_cookie_secret": "attribution-cookie-" + "a" * 32,
+        "stripe_webhook_secret": "whsec_" + "test", "stripe_secret_key": "sk_" + "test_secret",
+        "aws_access_key_id": "access-key", "aws_secret_access_key": "secret-key", "ses_from_email": "a@example.com",
+        **PRODUCTION_SPANNER_STORAGE, "byok_kms_key_name": TEST_BYOK_KMS_KEY_NAME,
+    }
+    assert Settings(**values)
+    with pytest.raises(ValidationError, match="for TR_FASTPATH_SETTLE_FOLLOWUPS"):
+        Settings(**{**values, missing: None})
+
+
 def test_production_spanner_clickhouse_config_is_explicit() -> None:
     values = {
         "environment": "production",

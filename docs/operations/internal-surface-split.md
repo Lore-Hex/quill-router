@@ -238,6 +238,20 @@ heartbeat is `scheduler:auto-refill-outbox`. Five minutes tolerates a short depl
 or transient Stripe/control interruption but is far below the product timescale on
 which a customer expects the threshold refill to protect their remaining balance.
 
+While `TR_FASTPATH_SETTLE_FOLLOWUPS` is on, the same processes make the checks
+that follow the settles a lease's auditor wrote
+(`services/settle_followup_drain.py`), every five seconds, from the rows of
+`tr_settle_followup`. Its heartbeat is `scheduler:settle-followups`, and each of its
+alerts is raised once an hour over all processes:
+
+- `settle-followups/late`: a row was due five minutes ago. Every process that should
+  run the drain has stopped or cannot keep up; refills, budget emails and
+  milestones of marked settles wait meanwhile, and none is lost.
+- `settle-followups/held`: a refill or a budget check has been put off for half an
+  hour. Read the workspace's refill status, as for `auto-refill-outbox/held`.
+- `settle-followups/dead`: a check was put off twelve times and given up. The next
+  settle of the workspace, or of the key in that window, asks for another.
+
 On a token/authentication anomaly, roll back immediately with one command:
 
 ```bash

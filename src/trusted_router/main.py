@@ -591,6 +591,34 @@ def create_app(
 
             _asyncio.create_task(loop())  # noqa: RUF006 - lifetime is the process
 
+    # The same checks for settles that a lease's auditor wrote, which asked for
+    # them as rows (services/settle_followup_drain).
+    if surface in {"combined", "control"} and settings.fastpath_settle_followups:
+
+        @app.on_event("startup")
+        async def _start_settle_followup_drain() -> None:
+            import asyncio as _asyncio
+            import logging as _logging
+
+            from trusted_router.services.settle_followup_drain import (
+                HEARTBEAT,
+                PASS_INTERVAL_SECONDS,
+                SettleFollowupDrainPass,
+            )
+            from trusted_router.synthetic.fleet import record_heartbeat
+
+            async def loop() -> None:
+                drain_pass = SettleFollowupDrainPass()
+                while True:
+                    try:
+                        await _asyncio.to_thread(drain_pass.run, settings)
+                    except Exception:
+                        _logging.getLogger(__name__).exception("settle follow-up drain pass failed")
+                    await _asyncio.to_thread(record_heartbeat, HEARTBEAT, settings=settings)
+                    await _asyncio.sleep(PASS_INTERVAL_SECONDS)
+
+            _asyncio.create_task(loop())  # noqa: RUF006 - lifetime is the process
+
     if (
         surface in {"combined", "control"}
         and settings.activation_reminder_interval_seconds > 0

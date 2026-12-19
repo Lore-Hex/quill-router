@@ -13,12 +13,12 @@ import (
 )
 
 // MaxSettleWinners bounds the winners one WriteSettles takes. At the worst a
-// winner changes some 100 cells, as Spanner counts them against a commit's
+// winner changes some 170 cells, as Spanner counts them against a commit's
 // 80,000: its authorization and reservation with the entries their settling
 // moves in seven indexes, its generation and that table's index, its two
-// events, a key's row that no other winner of the batch has, and its
-// quarantine. So a batch is a quarter of the limit at the most, and leaves
-// room for the rows section 4.5 adds.
+// events, a key's row that no other winner of the batch has, its quarantine,
+// and four follow-ups, its workspace's and its key's in three windows, with
+// their index. So a batch is under half the limit at the most.
 const MaxSettleWinners = 200
 
 // MaxSettleBytes bounds the records of one WriteSettles, unless it has one
@@ -89,6 +89,9 @@ type SettleRows struct {
 	// Origins are where the settle came from, the winner's first.
 	Origins    []string
 	Generation *SettledGeneration
+	// Model and Provider are the generation's, as the workspace's follow-up has
+	// them for its milestone.
+	Model, Provider string
 	// Activity and Benchmark are the two events. Every settle has a generation
 	// and its activity; Benchmark is nil for the monitor's own requests.
 	Activity  *SettleEvent
@@ -241,7 +244,8 @@ const readSettledSQL = `SELECT a.authorization_id, a.lease_mark IS NOT NULL, a.s
 // one settle's (section 4.4): it settles each open marked row and its
 // reservation, adds the batch's usage to each key's counters, summed, in the
 // windows of the time just before, and inserts the generations and the two
-// events. A row that is settled already with the winner's outcome and cost
+// events. It asks for the checks that follow a settle of those it wrote
+// (followUps). A row that is settled already with the winner's outcome and cost
 // has its rows, and an open one with no mark is Python's: both are left as
 // they are.
 // A winner that cannot be written, for want of an open row, for a row that is
@@ -488,6 +492,7 @@ func (s *Store) writeClaimed(ctx context.Context, txn *spanner.ReadWriteTransact
 	var reserved []reservationRow
 	var err error
 	usage := map[usageRow]int64{}
+	var settled []WonSettle
 	var mutations []*spanner.Mutation
 	for i, w := range won {
 		c, ok := claimed[w.Row]
@@ -495,6 +500,7 @@ func (s *Store) writeClaimed(ctx context.Context, txn *spanner.ReadWriteTransact
 			continue
 		}
 		out.Winners[i].Done = SettleWritten
+		settled = append(settled, w)
 		reservations = append(reservations, c.reservation)
 		reserved = append(reserved, reservationRow{ID: c.reservation, UsageType: w.Rows.UsageType, TerminalAt: c.terminalAt})
 		if w.Winner.Charge > 0 {
@@ -513,7 +519,8 @@ func (s *Store) writeClaimed(ctx context.Context, txn *spanner.ReadWriteTransact
 	if n != int64(len(claimed)) {
 		return fmt.Errorf("store: %d reservations of %d settles", n, len(claimed))
 	}
-	if out.Missed, err = s.bookKeyUsage(ctx, txn, usage, moved); err != nil {
+	var booked []keyShard
+	if out.Missed, booked, err = s.bookKeyUsage(ctx, txn, usage, moved); err != nil {
 		return err
 	}
 	unbooked := map[usageRow]bool{}
@@ -525,7 +532,11 @@ func (s *Store) writeClaimed(ctx context.Context, txn *spanner.ReadWriteTransact
 			out.Winners[i].Reason = QuarantineUnbooked
 		}
 	}
-	return txn.BufferWrite(mutations)
+	checks, err := followUps(ctx, txn, settled, booked, now)
+	if err != nil {
+		return err
+	}
+	return txn.BufferWrite(append(mutations, checks...))
 }
 
 // mutations are the rows that only the settle makes. Spanner applies them at

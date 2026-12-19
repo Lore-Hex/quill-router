@@ -71,6 +71,7 @@ BUILTIN_HEARTBEAT_TARGETS = frozenset(
         "scheduler:auto-refill-outbox",
         "scheduler:home-settlement",
         "scheduler:remediator",
+        "scheduler:settle-followups",
         "scheduler:synthetic",
     }
 )

@@ -91,7 +91,8 @@ def lease(monkeypatch: pytest.MonkeyPatch) -> Lease:
 
 def settings(**changes: Any) -> Settings:
     return _stream_settings(**{
-        "fastpath_full_record": True, "fastpath_marked_settles": True, "fastpath_settle_mark_workspaces": WORKSPACE, **changes})
+        "fastpath_full_record": True, "fastpath_marked_settles": True, "fastpath_settle_followups": True,
+        "fastpath_settle_mark_workspaces": WORKSPACE, **changes})
 
 
 class Marked:

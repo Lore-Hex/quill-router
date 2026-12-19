@@ -20,6 +20,7 @@ key row, not worth the complexity for an alert.
 from __future__ import annotations
 
 import logging
+from datetime import UTC, datetime
 
 from trusted_router.config import Settings
 from trusted_router.money import microdollars_to_decimal
@@ -64,6 +65,34 @@ def maybe_send_budget_alerts(*, api_key_hash: str, workspace_id: str, settings: 
         return
     # Mark before sending so a sequential retry doesn't re-notify. Not
     # transactional -> a rare concurrent duplicate is accepted (see module docstring).
+    STORE.update_key(api_key_hash, {"budget_alerted": alerted})
+    _deliver(api_key_hash, key.name, workspace_id, crossings, settings)
+
+
+def alert_on_window_totals(
+    *, api_key_hash: str, workspace_id: str, totals: list[tuple[str, datetime, int]], settings: Settings
+) -> None:
+    """As maybe_send_budget_alerts, of totals already read: the key's usage in
+    each window instance, by its window and start, with no window twice. An
+    instance may have ended since, and one older than the last that was alerted
+    is let be, so that the marker never goes back (settle_followup_drain)."""
+    from trusted_router.storage import STORE
+
+    key = STORE.get_key_by_hash(api_key_hash)
+    if key is None or not key.budget_alert_only:
+        return
+    limits = key_window_limits(key)
+    alerted = dict(key.budget_alerted or {})
+    crossings: list[tuple[str, int, int]] = []
+    for window, start, used in totals:
+        # Both sides are a UTC midnight in the same form, which sorts by time.
+        floor_iso = start.astimezone(UTC).isoformat()
+        if window not in limits or used < limits[window] or alerted.get(window, "") >= floor_iso:
+            continue
+        crossings.append((window, used, limits[window]))
+        alerted[window] = floor_iso
+    if not crossings:
+        return
     STORE.update_key(api_key_hash, {"budget_alerted": alerted})
     _deliver(api_key_hash, key.name, workspace_id, crossings, settings)
 

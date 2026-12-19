@@ -164,6 +164,11 @@ func (p pythonSettle) won(t *testing.T) WonSettle {
 		Generation: &SettledGeneration{ID: generation.text("generation_id"), WorkspaceID: generation.text("workspace_id"),
 			KeyHash: generation.text("key_hash"), CreatedAt: created, Payload: generation.text("payload")},
 	}
+	var served struct{ Model, Provider string }
+	if err := json.Unmarshal([]byte(rows.Generation.Payload), &served); err != nil || served.Model == "" || served.Provider == "" {
+		t.Fatalf("%s was served by %+v, %v", p.Name, served, err)
+	}
+	rows.Model, rows.Provider = served.Model, served.Provider
 	if id := settled.Params["gateway_request_id"].Value; id != nil {
 		rows.GatewayRequestID = spanner.NullString{StringVal: id.(string), Valid: true}
 	}
@@ -235,12 +240,12 @@ func keyRow(key string, shard int64, start spanner.NullTime, more map[string]any
 }
 
 // settleTables are the tables a settle writes, and the columns left out of
-// what wrote reads: the time of a commit, and the origins, which Python does
-// not write.
+// what wrote reads: the time of a commit, or of its transaction, and the
+// origins, which Python does not write.
 var settleTables = map[string][]string{
 	"tr_gateway_authorization": {"settle_origins"}, "tr_reservation": nil, "tr_generation": nil, "tr_key_limit": nil,
 	"tr_settle_outbox": nil, "tr_operational_analytics_outbox": {"commit_ts"}, "tr_analytics_outbox": {"commit_ts"},
-	"tr_lease_quarantine": {"quarantined_at"},
+	"tr_lease_quarantine": {"quarantined_at"}, "tr_settle_followup": {"due_at", "pending_since"},
 }
 
 // wrote is every row of a settle's tables, as text, in order, without the
@@ -390,7 +395,8 @@ func TestWriteSettlesWritesWhatPythonWrites(t *testing.T) {
 			t.Fatalf("%s: %v", p.Name, err)
 		}
 	}
-	same(t, wrote(t, ours), wrote(t, theirs))
+	checks := func(row string) bool { return strings.HasPrefix(row, "tr_settle_followup ") }
+	same(t, slices.DeleteFunc(wrote(t, ours), checks), wrote(t, theirs))
 
 	// What Python has no statement for: where each settle came from.
 	var origins int64
@@ -505,7 +511,8 @@ func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 	}
 	// Only the one written changed a row or made one, but for the quarantine.
 	for _, row := range wrote(t, db) {
-		if slices.Contains(before, row) || strings.HasPrefix(row, "tr_lease_quarantine ") || strings.HasPrefix(row, "tr_key_limit ") {
+		if slices.Contains(before, row) || strings.HasPrefix(row, "tr_lease_quarantine ") || strings.HasPrefix(row, "tr_key_limit ") ||
+			strings.HasPrefix(row, "tr_settle_followup ") {
 			continue
 		}
 		if !slices.ContainsFunc([]WonSettle{won[0], won[22]}, func(w WonSettle) bool {
@@ -726,7 +733,7 @@ func TestAKeysUsageIsBookedNowhereOnlyOnceAllOfItIsToldOf(t *testing.T) {
 	usage := usages{{zero, false}: 5, {nine, false}: 7, {nine, true}: 11}
 	book := func(usage usages, moved map[keyShard]movedUsage) (missed []MissedUsage, err error) {
 		_, err = db.ReadWriteTransaction(context.Background(), func(ctx context.Context, txn *spanner.ReadWriteTransaction) (err error) {
-			missed, err = s.bookKeyUsage(ctx, txn, usage, moved)
+			missed, _, err = s.bookKeyUsage(ctx, txn, usage, moved)
 			return err
 		})
 		return missed, err
