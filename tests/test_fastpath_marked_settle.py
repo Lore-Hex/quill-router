@@ -197,6 +197,12 @@ def write_winner(database: Any, authorization_id: str, sent: dict[str, Any]) -> 
             **json.loads(generation["payload"]), "created_at": _payload_timestamp(row["created_at"])})}
 
 
+def beaten(row: dict[str, Any], endpoint: str, counts: dict[str, int] = USAGE) -> None:
+    """What a stream's third heartbeat leaves in its row, which is nothing but columns."""
+    row.update(heartbeat_seq=3, heartbeat_at=row["created_at"], heartbeat_hash="h", started_at=row["created_at"],
+               selected_endpoint_id=endpoint, delivered_usage=json.dumps(counts, sort_keys=True, separators=(",", ":")))
+
+
 def write_refund(database: Any, authorization_id: str) -> None:
     """The row as the write of a refund leaves it."""
     authorization = _authorization_from_payload(database.gateway_authorizations[authorization_id]["payload"])
@@ -365,9 +371,7 @@ def test_a_hold_that_ended_uncharged_has_a_refunds_records(lease: Lease, answer:
 
 def test_a_hold_reaped_at_a_heartbeat_has_the_reaps_records(lease: Lease) -> None:
     marked = Marked()
-    row = marked.database.gateway_authorizations[marked.id]
-    row["heartbeat_seq"], row["selected_endpoint_id"] = 3, marked.authorized["endpoint_id"]
-    row["started_at"], row["delivered_usage"] = row["created_at"], json.dumps(USAGE, sort_keys=True)
+    beaten(marked.database.gateway_authorizations[marked.id], marked.authorized["endpoint_id"])
     lease.instead = {
         "Status": "won", "Kind": "reap", "Charge": 77, "SnapshotSeq": 3,
         "Snapshot": {"counts": USAGE, "endpoint": marked.authorized["endpoint_id"], "charge": 77}}
@@ -953,6 +957,8 @@ def test_a_record_names_what_served_it_as_a_pair_that_its_row_let_in(lease: Leas
             total_cost_microdollars=2, finish_reason="stop", status="success", speed_tokens_per_second=0.0,
             streamed=True, created_at=row.created_at)
         assert fastpath_settle._unrecordable(row, served, 2) == why
+        # Nor is its charge another than its generation's.
+        assert fastpath_settle._unrecordable(row, served, 3) == (why or "charge")
 
 
 def test_a_request_that_froze_its_prices_for_another_reason_is_no_marked_one(lease: Lease) -> None:
@@ -997,6 +1003,11 @@ def _admitted(broken: Any) -> Any:
 
 _GONE = object()
 REAPED_AT, REAPED_TEXT = dt.datetime(2026, 10, 1, tzinfo=dt.UTC), "2026-10-01T00:00:00Z"
+# What the third heartbeat leaves in a row's columns, and what its end makes of them.
+A_HEARTBEAT = {
+    "heartbeat_seq": 3, "heartbeat_at": REAPED_AT, "heartbeat_hash": "h", "started_at": REAPED_AT, "delivered_usage": "{}",
+    "selected_endpoint_id": "b/y@q/prepaid"}
+ITS_TEXT = {**A_HEARTBEAT, "heartbeat_at": REAPED_TEXT, "started_at": REAPED_TEXT}
 
 
 ITS_OWN = "the row's own generation"
@@ -1065,8 +1076,13 @@ NOT_AS_WRITTEN: dict[str, tuple[Any, str]] = {
         lambda row: _payload(estimated_microdollars=float(row["estimated_microdollars"]))(row), "estimated_microdollars"),
     # A heartbeat writes its columns alone, and the row's end what they have.
     "a heartbeat that its open payload tells": (_both("heartbeat_seq", 3), "heartbeat_seq"),
+    **{f"a heartbeat of no {name}": (lambda row, name=name: row.update({**A_HEARTBEAT, name: None}), "heartbeat_seq")
+       for name in ("heartbeat_seq", "heartbeat_at", "heartbeat_hash", "started_at", "selected_endpoint_id",
+                    "delivered_usage")},
+    **{f"no heartbeat but its {name}": (_column(name, value), "heartbeat_seq")
+       for name, value in A_HEARTBEAT.items()},
     "a heartbeat that its end does not tell": (
-        lambda row: (_ended()(row), row.update(heartbeat_seq=3)), "heartbeat_seq"),
+        lambda row: (_ended(**{**ITS_TEXT, "heartbeat_seq": 2})(row), row.update(A_HEARTBEAT)), "heartbeat_seq"),
     # The endpoints that a row lets in are those it froze prices for, each with its model.
     **{f"let in: {name}": (_admitted(broken), "candidate_endpoint_ids") for name, broken in {
         "none": _no_candidates, "no models": _no_models, "a model too few": _a_model_too_few,
@@ -1172,11 +1188,7 @@ def test_a_marked_row_that_is_not_as_it_is_written_is_a_retry(
     lambda row: (_admitted(_one_more("b@y@q/prepaid", "b@y"))(row),
                  _ended(finalized_model_id="b@y", finalized_provider="q")(row)),
     lambda row: (_ended()(row), _text(lambda text: json.dumps(json.loads(text), separators=(", ", ":")))(row)),
-    lambda row: (row.update(
-        heartbeat_seq=3, heartbeat_at=REAPED_AT, heartbeat_hash="h", started_at=REAPED_AT, delivered_usage="{}",
-        selected_endpoint_id="b/y@q/prepaid"),
-        _ended(heartbeat_seq=3, heartbeat_at=REAPED_TEXT, heartbeat_hash="h", started_at=REAPED_TEXT,
-               delivered_usage="{}", selected_endpoint_id="b/y@q/prepaid")(row)),
+    lambda row: (row.update(A_HEARTBEAT), _ended(**ITS_TEXT)(row)),
 ], ids=["settled", "reaped at a heartbeat", "settled at nothing", "refunded", "reaped at nothing",
         "reaped at nothing and then settled", "by a model whose name has an @", "spelled as Spanner may", "after its heartbeats"])
 def test_a_marked_row_reads_in_each_way_that_it_can_end(lease: Lease, ended: Any) -> None:
@@ -1294,7 +1306,8 @@ def test_a_settle_at_a_route_that_is_gone_is_taken_where_no_heartbeat_names_anot
     row = marked.database.gateway_authorizations[marked.id]
     if others:
         _admitted(_one_more("b/y@q/prepaid", "b/y"))(row)
-    row["selected_endpoint_id"] = {"nothing": None, "it": endpoint, "another": "b/y@q/prepaid"}[recorded]
+    if recorded != "nothing":
+        beaten(row, {"it": endpoint, "another": "b/y@q/prepaid"}[recorded])
     marked.before = marked.held()
     gone = catalog.MODEL_ENDPOINTS[endpoint]
     monkeypatch.delitem(catalog.MODEL_ENDPOINTS, endpoint)
@@ -1319,8 +1332,8 @@ def test_a_settle_names_a_second_route_that_is_gone(
     marked = Marked()
     row = marked.database.gateway_authorizations[marked.id]
     _admitted(_one_more("b/y@q/prepaid", "b/y"))(row)
-    row["selected_endpoint_id"] = {
-        "nothing": None, "it": "b/y@q/prepaid", "another": marked.authorized["endpoint_id"]}[recorded]
+    if recorded != "nothing":
+        beaten(row, {"it": "b/y@q/prepaid", "another": marked.authorized["endpoint_id"]}[recorded])
     marked.before = marked.held()
     if recorded == "another":
         assert _refused(marked, selected_endpoint="b/y@q/prepaid").status_code == 503
@@ -1341,7 +1354,7 @@ def test_a_settle_after_a_reap_at_nothing_names_a_route_that_is_gone(
     endpoint, row = marked.authorized["endpoint_id"], marked.database.gateway_authorizations[marked.id]
     _admitted(_one_more("b/y@q/prepaid", "b/y"))(row)
     if recorded == "another":
-        row["selected_endpoint_id"] = "b/y@q/prepaid"
+        beaten(row, "b/y@q/prepaid")
     _reaped(marked)
     monkeypatch.delitem(catalog.MODEL_ENDPOINTS, endpoint)
     told, ended = marked.settle(), marked.row()
@@ -1521,16 +1534,18 @@ def test_the_drain_sends_no_marked_settle_whose_values_no_row_can_hold(
 
 
 @pytest.mark.parametrize("ended", [False, True], ids=["open", "reaped at nothing"])
-@pytest.mark.parametrize("changed", [
-    {"workspace_id": "ws-other", "async_version": 1}, {"async_version": 1}, {"model_id": "b/y"}], ids=str)
+@pytest.mark.parametrize(("body", "changed"), [
+    (None, {"workspace_id": "ws-other", "async_version": 1}), (None, {"async_version": 1}), (None, {"model_id": "b/y"}),
+    ("{", {"async_version": 1})], ids=str)
 def test_a_marked_settles_intent_is_held_to_its_row_as_it_is_once_claimed(
-    lease: Lease, monkeypatch: pytest.MonkeyPatch, changed: dict[str, Any], ended: bool,
+    lease: Lease, monkeypatch: pytest.MonkeyPatch, body: str | None, changed: dict[str, Any], ended: bool,
 ) -> None:
     """What a claim returns was read before it."""
     marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch)
     if ended:
         _reaped(marked)
     (intent,) = marked.database.settle_outbox.values()
+    intent["settle_body"] = body or intent["settle_body"]
     claim = SpannerSettleOutbox._claim_one
 
     def changed_before_it(outbox: Any, row: Any, **kwargs: Any) -> bool:
