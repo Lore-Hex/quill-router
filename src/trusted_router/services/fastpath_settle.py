@@ -451,7 +451,7 @@ def _unrecordable(authorization: GatewayAuthorization, generation: Generation | 
     prompt, output = authorization.stage_d_prompt_tokens, authorization.stage_d_max_output_tokens
     key = authorization.idempotency_key or ""
     held = {
-        "candidates": all(served) and [each and each[1] for each in served] == models,
+        "candidates": [each and each[1] for each in served] == models,
         "endpoint_id": endpoints[:1] == [authorization.endpoint_id]
         == [f"{authorization.model_id}@{authorization.provider}/prepaid"],
         "pricing_snapshot": authorization.stage_d_reason == "ok" and prices is not None

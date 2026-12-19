@@ -355,14 +355,15 @@ def _hold_marked_row(payload: Any, columns: Mapping[str, Any], zero_reap_at: Any
     here, to the row, and the lease has charged the settle by then
     (docs/design/fast-admission-terminals.md section 4.4). Every terminal goes
     by the envelope, and tells a row that has ended by what ended it. So each
-    column is what the payload says, the payload's members are each of the kind
-    that a row has, and it has no others, and the row is either open or ended in one of the ways that
-    there are (GatewayAuthorization.record_finalization)."""
+    column is what the payload says; the payload has the members that a row
+    has, each of its kind, and no others; and the row is open, or ended in one of
+    the ways that there are (GatewayAuthorization.record_finalization)."""
     try:
         decoded = json.loads(payload)
         row = _MARKED_PAYLOAD.validate_json(payload, strict=True)
-        wrong = [name for name, value in columns.items() if _spelled(decoded.get(name)) != _spelled(value)]
-        if _spelled(decoded) != _spelled(json.loads(_authorization_payload_json(row))):
+        wrong = [name for name, value in columns.items() if decoded.get(name) != value]
+        # Equal is the same here: strict lets no member be of another kind.
+        if decoded != json.loads(_authorization_payload_json(row)):
             wrong.append("payload")
         if not row.fastpath_envelope or row.settlement != "local":
             wrong.append("fastpath_envelope")
@@ -373,11 +374,6 @@ def _hold_marked_row(payload: Any, columns: Mapping[str, Any], zero_reap_at: Any
     if wrong:
         raise AuthorizationDataError(
             f"marked authorization {columns['id']} is not as it was written: {', '.join(wrong)}")
-
-
-def _spelled(value: Any) -> str:
-    """A JSON value as text, which tells true from 1 and 3.0 from 3."""
-    return json.dumps(value, sort_keys=True, allow_nan=False)
 
 
 def _ended_as_written(row: GatewayAuthorization, zero_reap_at: Any) -> bool:
