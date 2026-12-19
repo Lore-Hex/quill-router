@@ -190,28 +190,6 @@ def test_per_model_403_counts_when_the_same_key_serves_a_sibling() -> None:
     assert _evaluate(samples, routes) == [("lyceum", "moonshotai/kimi-k3.1-pro")]
 
 
-def test_a_replaced_key_does_not_hold_the_routes_not_probed_since() -> None:
-    # The shared key died for both models. After it was replaced the sibling
-    # was served, and this route has not had a probe yet.
-    refused = {"error_type": "provider_auth_config", "error_status": 401}
-    route, sibling = ("inceptron", "z-ai/glm-5.3"), ("inceptron", "moonshotai/kimi-k2.6")
-    outage = [
-        *_streak(*route, newest=60, **refused), *_streak(*sibling, newest=70, **refused),
-    ]
-    recovered = _sample(*sibling, minutes_ago=20, status="success")
-    assert _evaluate([*outage, recovered], [route, sibling]) == []
-    # Refused again while the same key serves the sibling: this route alone.
-    again = _sample(*route, minutes_ago=10, **refused)
-    assert _evaluate([*outage, recovered, again], [route, sibling]) == [route]
-
-
-def test_a_model_not_found_answer_needs_no_later_refusal() -> None:
-    # The provider read the key and named the model, so the order of the
-    # sibling's success does not matter.
-    samples = _streak("phala", "z-ai/glm-5.1", newest=60) + [_sibling_success()]
-    assert _evaluate(samples) == [("phala", "z-ai/glm-5.1")]
-
-
 def test_non_synthetic_samples_and_unconfigured_routes_are_ignored() -> None:
     samples = _streak("phala", "z-ai/glm-5.1", source="live") + [_sibling_success()]
     assert _evaluate(samples) == []

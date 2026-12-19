@@ -2378,14 +2378,12 @@ def _rotation_error_type(
         and any(marker in raw_message for marker in _UNSUPPORTED_ROUTE_MESSAGE_MARKERS)
     ):
         return "unsupported_route"
-    # A refused key is never the probe's own mistake, even when the provider
-    # labels it invalid_request_error (Inceptron, Sentry QUILL-ROUTER-PQ).
-    if status in {401, 403} and raw_source != "router":
-        return "provider_auth_config"
     if raw_type in _PROBE_CONFIG_ERROR_TYPES:
         return "probe_config_error"
     if raw_source == "router":
         return "router_error"
+    if status in {401, 403}:
+        return "provider_auth_config"
     return error_type
 
 

@@ -5713,6 +5713,32 @@ def test_account_refusal_requires_fresh_credits_streak(
     ) == []
 
 
+@pytest.mark.parametrize("probes", [(0, 1, 2), (1,)], ids=["probes only", "a probe between customers"])
+def test_a_dead_key_labelled_invalid_request_still_alerts_fast(probes: tuple[int, ...]) -> None:
+    # Inceptron answers a dead key with 401 invalid_request_error, which a
+    # probe records as its own fault. That probe also ended the streak of the
+    # customer requests refused around it.
+    samples = [
+        _refusal_sample(i, m, status=401, error_type="probe_config_error", source="synthetic")
+        if i in probes else _refusal_sample(i, m, status=401)
+        for i, m in enumerate((1, 6, 12))
+    ]
+    [flag] = evaluate_account_refusals(  # type: ignore[arg-type]
+        _RouteHealthStore(samples), routes=[("maple", "m")],
+    )
+    assert flag.account_refusal and flag.failures == 3
+
+
+def test_a_rejected_probe_request_is_not_an_account_refusal() -> None:
+    samples = [
+        _refusal_sample(i, m, status=400, error_type="probe_config_error", source="synthetic")
+        for i, m in enumerate((1, 6, 12))
+    ]
+    assert evaluate_account_refusals(  # type: ignore[arg-type]
+        _RouteHealthStore(samples), routes=[("maple", "m")],
+    ) == []
+
+
 def test_account_refusal_streak_breaks_on_organic_recovery() -> None:
     # Codex review: the read must return a refused route's successes too.
     recovered = dataclasses.replace(
