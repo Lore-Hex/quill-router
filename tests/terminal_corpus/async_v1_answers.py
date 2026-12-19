@@ -1495,9 +1495,9 @@ _CREDIT_HANDLED_COLS: frozenset[str] = frozenset({
 _AUTH_IMMUTABLE_COLS: frozenset[str] = frozenset({
     "authorization_id", "workspace_id", "key_hash", "reservation_id", "gateway_request_id",
 })
-# lease_id is never mutated by owned Python writers; zero_reap_at is stamped
+# lease_id and lease_mark are never mutated by owned Python writers; zero_reap_at is stamped
 # only by leased_finalize when zero_reap=True on an open row's zero-cost refund.
-_AUTH_TYPED_IMMUTABLE_COLS: frozenset[str] = frozenset({"zero_reap_at", "lease_id"})
+_AUTH_TYPED_IMMUTABLE_COLS: frozenset[str] = frozenset({"zero_reap_at", "lease_id", "lease_mark"})
 _AUTH_ZERO_REAP_TYPED_COLS: frozenset[str] = frozenset({
     "payload", "finalized_generation_id", "gateway_request_id",
 })

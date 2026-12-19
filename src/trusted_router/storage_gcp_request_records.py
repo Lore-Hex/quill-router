@@ -51,14 +51,17 @@ AUTHORIZATION_TYPED_COLUMNS = (
     "invocation_nonce",
     "gateway_request_id",
 )
-# Additional typed columns read beside AUTHORIZATION_TYPED_COLUMNS. Neither is
-# part of the authorize INSERT: zero_reap_at is a commit-timestamp column that
-# only zero-reap refund writers stamp, and finalized_generation_id is NULL at
-# admission.
+# Additional typed columns read beside AUTHORIZATION_TYPED_COLUMNS. The first two
+# are no part of the authorize INSERT: zero_reap_at is a commit-timestamp column
+# that only zero-reap refund writers stamp, and finalized_generation_id is NULL
+# at admission. lease_mark is written with a leased row, and never after.
 AUTHORIZATION_READ_ONLY_TYPED_COLUMNS = (
     "zero_reap_at",
     "finalized_generation_id",
+    "lease_mark",
 )
+# The columns that are never in the payload, nor read from it.
+_TYPED_ONLY_FIELDS = ("zero_reap_at", "lease_mark")
 AUTHORIZATION_READ_TYPED_COLUMNS = (
     *AUTHORIZATION_TYPED_COLUMNS,
     *AUTHORIZATION_READ_ONLY_TYPED_COLUMNS,
@@ -117,11 +120,12 @@ def merge_authorization_typed_columns(
 
     A non-NULL typed value wins; a typed NULL falls back to the JSON payload.
     This preserves rows written payload-only by an older rolling revision.
-    zero_reap_at is never read from the payload: it comes only from its typed
-    commit-timestamp column.
+    zero_reap_at and lease_mark are never read from the payload: each comes
+    only from its typed column.
     """
     merged = dict(payload or {})
-    merged.pop("zero_reap_at", None)
+    for column in _TYPED_ONLY_FIELDS:
+        merged.pop(column, None)
     for column in (*AUTHORIZATION_TYPED_COLUMNS, "finalized_generation_id"):
         value = typed_columns.get(column)
         if value is None:
@@ -130,6 +134,8 @@ def merge_authorization_typed_columns(
     zero_reap_at = typed_columns.get("zero_reap_at")
     if zero_reap_at is not None:
         merged["zero_reap_at"] = _payload_timestamp(zero_reap_at)
+    if typed_columns.get("lease_mark") is not None:
+        merged["lease_mark"] = typed_columns["lease_mark"]
     return merged
 
 
@@ -195,14 +201,14 @@ _INSERT_GATEWAY_AUTHORIZATION_WITH_LEASE_SQL = (
     "terminal_at, payload, idempotency_fingerprint, finalization_outcome, "
     "finalized_cost_microdollars, started_at, heartbeat_seq, heartbeat_at, "
     "heartbeat_hash, selected_endpoint_id, delivered_usage, pricing_snapshot, "
-    "stage_d_boot_kid, invocation_nonce, gateway_request_id, lease_id"
+    "stage_d_boot_kid, invocation_nonce, gateway_request_id, lease_id, lease_mark"
     ") VALUES ("
     "@authorization_id, @workspace_id, @key_hash, @reservation_id, @model_id, "
     "@provider, @usage_type, @estimated_microdollars, false, @created_at, "
     "NULL, @payload, @idempotency_fingerprint, @finalization_outcome, "
     "@finalized_cost_microdollars, @started_at, @heartbeat_seq, @heartbeat_at, "
     "@heartbeat_hash, @selected_endpoint_id, @delivered_usage, @pricing_snapshot, "
-    "@stage_d_boot_kid, @invocation_nonce, @gateway_request_id, @lease_id"
+    "@stage_d_boot_kid, @invocation_nonce, @gateway_request_id, @lease_id, @lease_mark"
     ")"
 )
 
@@ -278,12 +284,11 @@ def _authorization_payload_json(
     *,
     exclude: tuple[str, ...] = (),
 ) -> str:
-    """Serialize an authorization's JSON payload without the typed-only zero-reap mark."""
-    if authorization.zero_reap_at is None and not exclude:
+    """Serialize an authorization's JSON payload without its typed-only fields."""
+    if not exclude and all(getattr(authorization, field) is None for field in _TYPED_ONLY_FIELDS):
         return json_body(authorization)
     payload = json.loads(json_body(authorization))
-    payload.pop("zero_reap_at", None)
-    for key in exclude:
+    for key in (*_TYPED_ONLY_FIELDS, *exclude):
         payload.pop(key, None)
     return json_body(payload)
 
@@ -324,9 +329,11 @@ def gateway_authorization_insert_statement(
         **authorization_typed_param_types(param_types),
     }
     if lease_id is None:
+        if authorization.lease_mark is not None:
+            raise ValueError("an authorization with no lease id has no mark")
         return (_INSERT_GATEWAY_AUTHORIZATION_SQL, params, types)
-    params["lease_id"] = lease_id
-    types["lease_id"] = param_types.STRING
+    params["lease_id"], params["lease_mark"] = lease_id, authorization.lease_mark
+    types["lease_id"] = types["lease_mark"] = param_types.STRING
     return (_INSERT_GATEWAY_AUTHORIZATION_WITH_LEASE_SQL, params, types)
 
 
@@ -345,7 +352,7 @@ def read_gateway_authorization(
             "finalized_cost_microdollars, started_at, heartbeat_seq, heartbeat_at, "
             "heartbeat_hash, selected_endpoint_id, delivered_usage, pricing_snapshot, "
             "stage_d_boot_kid, invocation_nonce, gateway_request_id, "
-            "zero_reap_at, finalized_generation_id "
+            "zero_reap_at, finalized_generation_id, lease_mark "
             "FROM tr_gateway_authorization "
             "WHERE authorization_id=@authorization_id",
             params={"authorization_id": authorization_id},
@@ -452,6 +459,7 @@ def read_gateway_authorization(
         invocation_nonce=merged.get("invocation_nonce"),
         gateway_request_id=merged.get("gateway_request_id"),
         zero_reap_at=zero_reap_at_str,
+        lease_mark=merged.get("lease_mark"),
     )
 
 

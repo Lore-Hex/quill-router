@@ -1696,6 +1696,7 @@ func authorizationDifferences(g gwauth.AuthorizationRow, p store.StoredAuthoriza
 		{"stage_d_boot_kid", g.StageDBootKid, ns(p.StageDBootKid, p.StageDBootKid.StringVal)},
 		{"invocation_nonce", nullString(g.InvocationNonce), ns(p.InvocationNonce, p.InvocationNonce.StringVal)},
 		{"gateway_request_id", nullString(g.GatewayRequestID), ns(p.GatewayRequestID, p.GatewayRequestID.StringVal)},
+		{"lease_mark", g.LeaseMark, p.LeaseMark.StringVal},
 	}
 	for _, c := range cols {
 		if moved && !settleStable[c.name] {
@@ -1740,7 +1741,8 @@ var settleStable = map[string]bool{
 	"authorization_id": true, "workspace_id": true, "key_hash": true, "reservation_id": true, "model_id": true,
 	"provider": true, "usage_type": true, "estimated_microdollars": true, "created_at": true,
 	"idempotency_fingerprint": true, "stage_d_boot_kid": true, "invocation_nonce": true, "pricing_snapshot": true,
-	"ws_shard": true, "credit_shard": true, "key_shard": true, "hold_usage_type": true, "idempotency_scope": true,
+	"lease_mark": true,
+	"ws_shard":   true, "credit_shard": true, "key_shard": true, "hold_usage_type": true, "idempotency_scope": true,
 }
 
 // reservationDifferences: every column of tr_reservation; expires_at is

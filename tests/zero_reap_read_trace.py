@@ -27,7 +27,7 @@ CURRENT_READ_AUTH_SQL = (
     "finalized_cost_microdollars, started_at, heartbeat_seq, heartbeat_at, "
     "heartbeat_hash, selected_endpoint_id, delivered_usage, pricing_snapshot, "
     "stage_d_boot_kid, invocation_nonce, gateway_request_id, "
-    "zero_reap_at, finalized_generation_id "
+    "zero_reap_at, finalized_generation_id, lease_mark "
     "FROM tr_gateway_authorization "
     "WHERE authorization_id=@authorization_id"
 )

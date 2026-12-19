@@ -38,7 +38,11 @@ optional fastpath_stream_ceiling member's vectors
 (docs/design/fast-admission-streams.md section 12.4, PR 4) to
 fastpath/testdata/edge_policy_stream_ceiling_v1.json: the publisher's body
 with the setting off and on, and the member's other spellings, each with
-whether both readers accept it and what the member says. Workspace
+whether both readers accept it and what the member says, and the settle
+marks' (docs/design/fast-admission-terminals.md section 4.1) to
+fastpath/testdata/settle_marks_v1.json: the publisher's body for each of some
+settings with the workspaces that Python marks, the members' other spellings,
+and the shares that a step's hundredth is taken from. Workspace
 ids, digests and the monitor key are synthetic. Edge-ticket member cases
 are written to fastpath/testdata/edge_policy_tickets_v1.json, with expected
 Tickets coverage and refused spellings for both readers.
@@ -79,6 +83,7 @@ from trusted_router.services.edge_policy_publisher import (  # noqa: E402
     edge_streams_on,
     settings_facts,
 )
+from trusted_router.services.fastpath_marks import STEP_SETTLES, share  # noqa: E402
 from trusted_router.services.routing_snapshot_publisher import plane_of  # noqa: E402
 
 OUTPUT_BODY = ROOT / "fastpath" / "testdata" / "edge_policy_v1.body.json"
@@ -90,6 +95,7 @@ OUTPUT_ALL_BODY = ROOT / "fastpath" / "testdata" / "edge_policy_all_v1.body.json
 OUTPUT_ALL_MANIFEST = ROOT / "fastpath" / "testdata" / "edge_policy_all_v1.manifest.json"
 OUTPUT_HOSTED = ROOT / "fastpath/testdata/edge_policy_hosted_decide_v1.json"
 OUTPUT_STREAM_CEILING = ROOT / "fastpath" / "testdata" / "edge_policy_stream_ceiling_v1.json"
+OUTPUT_SETTLE_MARKS = ROOT / "fastpath" / "testdata" / "settle_marks_v1.json"
 GENERATOR = "scripts/fastpath/edge_policy_vectors.py"
 
 ISSUED_AT = calendar.timegm((2026, 10, 19, 0, 0, 0))  # 2026-10-19T00:00Z
@@ -255,6 +261,57 @@ def stream_ceiling_cases() -> list[dict[str, object]]:
 
 def render_stream_ceiling() -> str:
     return json.dumps({"generator": GENERATOR, "cases": stream_ceiling_cases()}, indent=1, sort_keys=True) + "\n"
+
+
+# The settle marks' two members (docs/design/fast-admission-terminals.md section
+# 4.1): the settings published, and the spellings the publisher never writes,
+# each refused by both readers.
+MARK_SETTINGS: tuple[tuple[str, int], ...] = (
+    ("", 0), ("ws-synthetic-pilot-1", 0), ("ws-synthetic-pilot-2,ws-synthetic-pilot-1", 0), ("", 1), ("", 10),
+    ("ws-synthetic-pilot-1", 10), ("", 100),
+)
+MARKS_REFUSED: tuple[tuple[str, str], ...] = (
+    ("workspaces", "null"), ("workspaces", "[]"), ("workspaces", '"ws-synthetic-pilot-1"'),
+    ("workspaces", '["ws-synthetic-pilot-2","ws-synthetic-pilot-1"]'),
+    ("workspaces", '["ws-synthetic-pilot-1","ws-synthetic-pilot-1"]'), ("workspaces", '["not an id"]'),
+    ("workspaces", json.dumps([f"ws-{n:02d}" for n in range(33)], separators=(",", ":"))),
+    ("percent", "null"), ("percent", "0"), ("percent", "101"), ("percent", "-1"), ("percent", "true"),
+    ("percent", '"10"'), ("percent", "10.0"),
+)
+
+
+def settle_marks_cases() -> list[dict[str, object]]:
+    """Each settings' body, with who is marked of a hundred workspaces and the
+    two that the list may name, then one body with a member spelled every other
+    way."""
+    cases: list[dict[str, object]] = []
+    asked = ["ws-synthetic-pilot-1", "ws-synthetic-pilot-2", *(f"ws-synthetic-{n:03d}" for n in range(100))]
+    for named, percent in MARK_SETTINGS:
+        settings = fixture_settings(
+            fastpath_settle_mark_workspaces=named, fastpath_settle_mark_percent=percent, fastpath_full_record=True)
+        body = canonical_edge_policy_bytes(policy(settings)).decode("ascii")
+        if not named and not percent and body != render_body().decode("ascii"):
+            raise AssertionError("the body that marks none is not the golden body")
+        cases.append({"name": f"publisher:{named or 'none'}:{percent}", "body": body, "accept": True,
+                      "workspaces": asked, "marked": [w for w in asked if settings.fastpath_marks_settles_of(w)]})
+    full = next(c["body"] for c in cases if c["name"] == "publisher:ws-synthetic-pilot-1:10")
+    assert isinstance(full, str)
+    written = {"workspaces": '["ws-synthetic-pilot-1"]', "percent": "10"}
+    for member, spelling in MARKS_REFUSED:
+        text = f'"fastpath_settle_mark_{member}":{written[member]}'
+        if full.count(text) != 1:
+            raise AssertionError(f"the body does not carry {text} once")
+        cases.append({"name": f"refused:{member}:{spelling[:40]}", "accept": False,
+                      "body": full.replace(text, f'"fastpath_settle_mark_{member}":{spelling}')})
+    return cases
+
+
+def render_settle_marks() -> str:
+    """The cases, with the shares that a step's hundredth is taken from."""
+    shares = [{"id": f"gwa-{n:032x}", "step": step, "share": share(f"gwa-{n:032x}", step)}
+              for step in (STEP_SETTLES, STEP_SETTLES + 3) for n in range(250)]
+    return json.dumps({"generator": GENERATOR, "cases": settle_marks_cases(), "shares": shares},
+                      indent=1, sort_keys=True) + "\n"
 
 
 def render_hosted() -> str:
@@ -576,6 +633,7 @@ if __name__ == "__main__":
     OUTPUT_ALL_BODY.write_bytes(render_all_body())
     OUTPUT_ALL_MANIFEST.write_text(render_all_manifest())
     OUTPUT_STREAM_CEILING.write_text(render_stream_ceiling())
+    OUTPUT_SETTLE_MARKS.write_text(render_settle_marks())
     print(f"wrote {OUTPUT_BODY.relative_to(ROOT)}, {OUTPUT_MANIFEST.relative_to(ROOT)}, "
           f"{OUTPUT_STREAMS.relative_to(ROOT)}, {OUTPUT_ADMISSION.relative_to(ROOT)}, "
           f"{OUTPUT_ALL_BODY.relative_to(ROOT)}, {OUTPUT_ALL_MANIFEST.relative_to(ROOT)} and "

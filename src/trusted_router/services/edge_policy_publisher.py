@@ -312,6 +312,20 @@ def settings_facts(
         # hold (docs/design/fast-admission-streams.md section 12.4, PR 4).
         # Absent otherwise, so the default body stays byte-identical.
         **({"fastpath_stream_ceiling": True} if settings.fastpath_stream_ceiling else {}),
+        **settle_marks(settings),
+    }
+
+
+def settle_marks(settings: Settings) -> dict[str, Any]:
+    """Whose settles the edge marks (docs/design/fast-admission-terminals.md
+    section 4.1): the workspaces named, sorted, and the percent of all
+    workspaces. Each is absent when it names none, so the default body stays
+    byte-identical and a node that predates the members is unaffected."""
+    named = sorted(settings.fastpath_settle_mark_workspace_ids)
+    return {
+        **({"fastpath_settle_mark_workspaces": named} if named else {}),
+        **({"fastpath_settle_mark_percent": settings.fastpath_settle_mark_percent}
+           if settings.fastpath_settle_mark_percent else {}),
     }
 
 

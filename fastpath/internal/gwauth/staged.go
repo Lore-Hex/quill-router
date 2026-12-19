@@ -6,6 +6,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/marks"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
 )
 
@@ -160,6 +161,13 @@ func (s Staged) Finish(envelope string, endOfLife time.Time) (Composed, error) {
 		text, zero := s.pricing, int64(0)
 		pricing, heartbeatSeq = &text, &zero
 	}
+	// Python's fastpath_marks.lease_mark. A row that freezes its prices is a
+	// stream's that Stage D let in, and the edge decides no request whose price
+	// is not of its tokens (RequestCohort).
+	mark := ""
+	if in.MarksSettles && pricing != nil && !marks.HeldBack(in.AuthorizationID, marks.StepSettles) {
+		mark = marks.Settles
+	}
 	return Composed{
 		GenerationID: s.generationID,
 		Authorization: AuthorizationRow{
@@ -179,6 +187,7 @@ func (s Staged) Finish(envelope string, endOfLife time.Time) (Composed, error) {
 			GatewayRequestID:       cloneString(in.GatewayRequestID),
 			PricingSnapshot:        pricing,
 			HeartbeatSeq:           heartbeatSeq,
+			LeaseMark:              mark,
 		},
 		Reservation: ReservationRow{
 			ReservationID:          in.ReservationID,

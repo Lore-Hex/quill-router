@@ -1675,6 +1675,18 @@ class Settings(BaseSettings):
     # runs the release that takes the origin, since an older front door refuses
     # a field it does not know.
     fastpath_full_record: bool = False
+    # Whose settles the lease's auditor records, in place of this service
+    # (docs/design/fast-admission-terminals.md section 4.1,
+    # services/fastpath_marks): the workspaces named, and a percent of all
+    # workspaces, by a hash of the id. Read at admission only, by this
+    # process and, through the edge policy, by the Go edge: a row keeps the
+    # mark it was admitted with. Each workspace named is one the pilot covers,
+    # and neither moves without fastpath_full_record, which is what the auditor
+    # writes from. They move only once every node runs the release that reads
+    # the policy's members, since an older one refuses the whole policy, and
+    # every auditor the one that writes settles, with its switch on.
+    fastpath_settle_mark_workspaces: str = ""
+    fastpath_settle_mark_percent: int = Field(default=0, ge=0, le=100)
     # The front door answers an admitted authorize in a few milliseconds, and
     # any call within 1.2 s however slow its owner and peer are (its
     # AnswerWithin), which this budget, the connection's 0.25 s included,
@@ -1685,6 +1697,7 @@ class Settings(BaseSettings):
     _fastpath_pilot_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
     _fastpath_pilot_region_ids: frozenset[str] = PrivateAttr(default=frozenset({"us-central1"}))
     _fastpath_pilot_exclude_ids: frozenset[str] = PrivateAttr(default=frozenset())
+    _fastpath_settle_mark_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
     stage_d_policy_refresh_seconds: int = 60
     stage_d_policy_cert_identity: str = (
         "https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/"
@@ -2224,6 +2237,14 @@ class Settings(BaseSettings):
         self._fastpath_pilot_workspace_ids = ids
         self._fastpath_pilot_region_ids = regions
         self._fastpath_pilot_exclude_ids = exclude
+        marked = frozenset(part.strip() for part in self.fastpath_settle_mark_workspaces.split(",") if part.strip())
+        if len(marked) > 32 or any(re.fullmatch(r"[A-Za-z0-9_./:@+\-]{1,64}", value) is None for value in marked):
+            raise ValueError("invalid fast path settle mark workspace set")
+        if not all(self.fastpath_covers(value) for value in marked):
+            raise ValueError("a fast path settle mark workspace is one the pilot covers")
+        if (marked or self.fastpath_settle_mark_percent) and not self.fastpath_full_record:
+            raise ValueError("fast path settle marks require fastpath_full_record")
+        self._fastpath_settle_mark_workspace_ids = marked
         return self
 
     @property
@@ -2237,6 +2258,20 @@ class Settings(BaseSettings):
     @property
     def fastpath_pilot_exclude_ids(self) -> frozenset[str]:
         return self._fastpath_pilot_exclude_ids
+
+    @property
+    def fastpath_settle_mark_workspace_ids(self) -> frozenset[str]:
+        return self._fastpath_settle_mark_workspace_ids
+
+    def fastpath_marks_settles_of(self, workspace_id: str) -> bool:
+        """Whether a leased settle of the workspace is to be marked
+        (services/fastpath_marks), as the edge's EdgePolicy.MarksSettles."""
+        from trusted_router.services.fastpath_marks import marks_settles_of
+
+        return marks_settles_of(
+            workspace_id, workspaces=self._fastpath_settle_mark_workspace_ids,
+            percent=self.fastpath_settle_mark_percent,
+        )
 
     def fastpath_covers(self, workspace_id: str) -> bool:
         """Whether the pilot's policy covers the workspace (fast-admission-
