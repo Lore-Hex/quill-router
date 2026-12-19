@@ -555,7 +555,7 @@ func (c *settleCompare) settleRows(staged []string, shards int64) (*store.Settle
 		payload, _ := of["payload"].(string)
 		return &store.SettleEvent{Shard: wholeOf(of["shard"]), Kind: kind, ID: id, Payload: timed(payload)}
 	}
-	rows := &store.SettleRows{KeyHash: rec.keyHash, Payload: rec.authorization.payload, UsageType: credits,
+	rows := &store.SettleRows{KeyHash: rec.keyHash, Payload: rec.authorization.payload, UsageType: rec.usageType,
 		Generation: &store.SettledGeneration{ID: rec.generation.generationID, WorkspaceID: rec.generation.workspaceID,
 			KeyHash: rec.generation.keyHash, CreatedAt: c.created, Payload: timed(rec.generation.payload)},
 		Activity: event(rec.activity), Benchmark: event(rec.benchmark)}

@@ -238,7 +238,7 @@ REVIEWED_FINGERPRINTS = {
     ('fastpath/schema/fastpath.sql', '<file>'): "44b55ed0c2796987eae6076cf49530a65e3ec7aad09aa2e07b3d197c9646a5dd",
     ('fastpath/internal/store/keyusage.go', '<file>'): "88134960329cdbc3fa0e292e9f5178e8834d515dbb626a396c90d082dec73a2f",
     ('fastpath/testdata/key_usage_v1.json', '<file>'): "d6fa73287df29f99730039e2c17a57ddec64febada31ae7d4a0c053abb519c15",
-    ('fastpath/testdata/leased_rows_v1.json', '<file>'): "447342ecedb210f035c9284f4f27baf78cfb5bab94ca35fcb72a704023791a9d",
+    ('fastpath/testdata/leased_rows_v1.json', '<file>'): "5f2f849abcdebe35d1bcee90789bbac172d650709f470deff7dd4b898e56fd64",
     ('scripts/deploy/migrate_typed_counters.sh', '<file>'): "68e7c24363d16b529e3392d154b277b8eb2b4385dd317b38214bb29de40c9809",
 }
 

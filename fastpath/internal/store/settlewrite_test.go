@@ -116,8 +116,8 @@ func pythonSettles(t *testing.T) []pythonSettle {
 			out = append(out, p)
 		}
 	}
-	if len(all) != 21 || len(out) != 18 {
-		t.Fatalf("%d golden settles of %d authorizations, want 21 of 18", len(all), len(out))
+	if len(all) != 23 || len(out) != 19 {
+		t.Fatalf("%d golden settles of %d authorizations, want 23 of 19", len(all), len(out))
 	}
 	return out
 }

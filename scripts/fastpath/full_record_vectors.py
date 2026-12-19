@@ -148,6 +148,10 @@ FROZEN = (FETCH, ESTIMATED, SPEECH, TRANSCRIPTION, QUOTE)
 # it: at WITHDRAWN_ID.
 FALLBACK = _priced_as_the_fixture("fixture-lab/model-v2", PROVIDER_SLUG)
 WITHDRAWN_ID = f"{FALLBACK.model_id}@withdrawn-provider/prepaid"
+# One that the catalog has left only for a customer's own provider key.
+OWN_KEY_FALLBACK = dataclasses.replace(
+    ENDPOINT_BYOK, id=f"fixture-lab/model-v3@{PROVIDER_SLUG}/byok", model_id="fixture-lab/model-v3")
+FALLBACKS = (FALLBACK, OWN_KEY_FALLBACK)
 
 
 # What the settle path asked of the store for each case's records: the
@@ -333,11 +337,11 @@ def _patched_env(auth: GatewayAuthorization, cfg: Settings) -> Iterator[tuple[li
     with (
         mock.patch.dict(catalog.PROVIDERS, {PROVIDER_SLUG: PROVIDER}),
         mock.patch.dict(catalog.MODELS, {
-            MODEL_ID: MODEL, **{e.model_id: dataclasses.replace(MODEL, id=e.model_id, provider=e.provider) for e in (*FROZEN, FALLBACK)},
+            MODEL_ID: MODEL, **{e.model_id: dataclasses.replace(MODEL, id=e.model_id, provider=e.provider) for e in (*FROZEN, *FALLBACKS)},
         }),
         mock.patch.dict(
             catalog.MODEL_ENDPOINTS,
-            {e.id: e for e in (ENDPOINT_CREDITS, ENDPOINT_BYOK, *FROZEN, FALLBACK)},
+            {e.id: e for e in (ENDPOINT_CREDITS, ENDPOINT_BYOK, *FROZEN, *FALLBACKS)},
         ),
         mock.patch.object(tr_config, "get_settings", lambda: cfg),
         mock.patch.multiple(
@@ -832,21 +836,27 @@ def cases() -> list[dict[str, Any]]:
 
     # A settle that names its model and no endpoint, when the catalog no longer
     # has the endpoint that the request was let in to for it, is served by the
-    # model's default one (_select_authorized_endpoint).
-    fallback_auth = _authorization(
-        "gwa-vec-fallback",
-        candidate_model_ids=[MODEL_ID, FALLBACK.model_id],
-        candidate_endpoint_ids=[ENDPOINT_CREDITS_ID, WITHDRAWN_ID],
-    )
-    fallback_case, fallback_intent = _older_case("a_fallback_model_alone", fallback_auth, {
-        "actual_input_tokens": 100,
-        "actual_output_tokens": 50,
-        "request_id": "req-vec-fallback",
-        "elapsed_seconds": 1.5,
-        "selected_model": FALLBACK.model_id,
-    })
-    result.append(fallback_case)
-    result.append(_drain_case("drain_of_a_fallback_model_alone", fallback_auth, fallback_intent))
+    # model's default one (_select_authorized_endpoint): one for the customer's
+    # own key, at no charge, if the catalog has no other.
+    for name, auth_id, let_in_to, fallback in (
+        ("a_fallback_model_alone", "gwa-vec-fallback", WITHDRAWN_ID, FALLBACK),
+        ("a_fallback_to_the_customers_key", "gwa-vec-own-key-fallback",
+         f"{OWN_KEY_FALLBACK.model_id}@{PROVIDER_SLUG}/prepaid", OWN_KEY_FALLBACK),
+    ):
+        auth = _authorization(
+            auth_id,
+            candidate_model_ids=[MODEL_ID, fallback.model_id],
+            candidate_endpoint_ids=[ENDPOINT_CREDITS_ID, let_in_to],
+        )
+        case, intent = _older_case(name, auth, {
+            "actual_input_tokens": 100,
+            "actual_output_tokens": 50,
+            "request_id": "req-vec-fallback",
+            "elapsed_seconds": 1.5,
+            "selected_model": fallback.model_id,
+        })
+        result.append(case)
+        result.append(_drain_case(f"drain_of_{name}", auth, intent))
     return result
 
 
