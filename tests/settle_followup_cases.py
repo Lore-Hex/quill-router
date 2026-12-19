@@ -111,8 +111,9 @@ class Table:
     ) -> None:
         """What the auditor's commit does (fastpath/internal/store/followup.go,
         whose own tests hold it): it adds to the generation of what it finds,
-        keeps a claim and a later settle's facts, makes due at once what was not,
-        and asks for nothing of a window instance whose owner was told."""
+        keeps a claim, a later settle's facts and a window instance's highest total,
+        makes due at once what was not, and asks for nothing of an instance whose
+        owner was told."""
         def txn(transaction: Any) -> None:
             asked: dict[tuple[Any, ...], dict[str, Any]] = {}
             if workspace:
@@ -127,7 +128,9 @@ class Table:
                 row = found.get(key) or {**_NOTHING, **dict(zip(_KEY, key, strict=True)), "generation": 0}
                 if row["alerted"]:
                     continue
-                if key[1] or row["called_at"] is None or row["called_at"] <= says["called_at"]:
+                if key[1]:
+                    row["total"] = max(row["total"] or 0, says["total"])
+                elif row["called_at"] is None or row["called_at"] <= says["called_at"]:
                     row.update(says)
                 row["generation"] += 1
                 row["pending_since"] = row["pending_since"] or self.now
@@ -317,14 +320,14 @@ def a_check_answers_for_no_settle_after_its_claim(table: Table) -> None:
 
 
 def a_batch_before_the_claim_is_checked_with_it(table: Table) -> None:
-    """And a later one can have an earlier settle."""
+    """And a later one can have an earlier settle, or a counter turned back."""
     table.batch(windows={("daily", TODAY): 7}, model="a/x")
     table.now += dt.timedelta(seconds=3)
     table.batch(windows={("daily", TODAY): 8}, model="b/y", charged=False)
-    table.batch(windows={("daily", TODAY): 9}, model="c/z", charged=False, called_at=NOW)
+    table.batch(windows={("daily", TODAY): 6}, model="c/z", charged=False, called_at=NOW)
     claim = table.claimed()
     assert {row.window: (row.generation, row.refill_generation, row.model, row.total, row.pending_since)
-            for row in claim.rows} == {"": (3, 1, "b/y", 0, NOW), "daily": (3, None, "", 9, NOW)}
+            for row in claim.rows} == {"": (3, 1, "b/y", 0, NOW), "daily": (3, None, "", 8, NOW)}
     assert table.queue.finish(claim, _all(claim)) == ["finished", "finished"]
 
 

@@ -21,6 +21,7 @@ from trusted_router.catalog_data import (
     DEEPSEEK_V4_PRO_0423_MODEL_ID,
     DEEPSEEK_V4_PRO_0813_MODEL_ID,
 )
+from trusted_router.provider_contracts import PREPAID_PROVIDER_HOLD_REASONS
 from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.services.inference_errors import default_provider_secret_ref
 
@@ -390,8 +391,10 @@ def test_wandb_manifest_is_priced_and_preserves_exact_upstream_ids() -> None:
             for endpoint in endpoints_for_model(model_id)
             if endpoint.provider == wandb.SLUG and endpoint.id in built
         ]
-        if row.get("routable") is False or provider_model_retired(
-            wandb.SLUG, model_id, row["upstream_id"]
+        if (
+            wandb.SLUG in PREPAID_PROVIDER_HOLD_REASONS  # prepaid-only provider
+            or row.get("routable") is False
+            or provider_model_retired(wandb.SLUG, model_id, row["upstream_id"])
         ):
             assert endpoints == [], model_id
         else:
