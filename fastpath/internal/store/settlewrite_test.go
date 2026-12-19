@@ -152,7 +152,8 @@ func (p pythonSettle) won(t *testing.T) WonSettle {
 	id := settled.text("authorization_id")
 	return WonSettle{
 		Ref:    LeaseRef{Workspace: p.Authorize[1].text("workspace_id"), LeaseID: vectorLease},
-		Winner: Winner{AuthorizationID: id, Kind: "settle", Charge: settled.whole(t, "finalized_cost_microdollars"), RecordID: "o1", Work: json.RawMessage(`{"v":1}`)},
+		Row:    id,
+		Winner: Winner{AuthorizationID: "lease's " + id, Kind: "settle", Charge: settled.whole(t, "finalized_cost_microdollars"), RecordID: "o1", Work: json.RawMessage(`{"v":1}`)},
 		Record: []byte("the record of " + id), Rows: rows,
 	}
 }
@@ -284,7 +285,7 @@ func TestWriteSettlesWritesWhatPythonWrites(t *testing.T) {
 	won := make([]WonSettle, len(settles))
 	for i, p := range settles {
 		won[i] = p.won(t)
-		ids[i] = won[i].Winner.AuthorizationID
+		ids[i] = won[i].Row
 	}
 	beat := time.Date(2026, 10, 14, 12, 0, 3, 250_000_000, time.UTC)
 	seed := func(db *spanner.Client) {
@@ -389,7 +390,7 @@ func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 	}
 	asWon := map[string]any{"settled": true, "finalization_outcome": "settled", "finalized_cost_microdollars": won[3].Winner.Charge}
 	want[0] = SettleResult{Done: SettleWritten}
-	apply(t, db, spanner.Delete("tr_gateway_authorization", spanner.Key{won[1].Winner.AuthorizationID}))
+	apply(t, db, spanner.Delete("tr_gateway_authorization", spanner.Key{won[1].Row}))
 	want[1].Reason = QuarantineRowMissing
 	set(2, map[string]any{"lease_mark": spanner.NullString{}})
 	want[2] = SettleResult{Done: SettleUnmarked}
@@ -411,7 +412,7 @@ func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 	want[9].Reason = QuarantineReservation
 	apply(t, db, spanner.UpdateMap("tr_reservation", map[string]any{"reservation_id": reservation(10), "settled": true}))
 	want[10].Reason = QuarantineReservation
-	won[11].Rows, won[11].Record, won[11].Unwritable = nil, nil, QuarantineNoRecord
+	won[11].Row, won[11].Rows, won[11].Record, won[11].Unwritable = "", nil, nil, QuarantineNoRecord
 	want[11].Reason = QuarantineNoRecord
 
 	apply(t, db, keyRow("key-vec-1", 0, spanner.NullTime{}, nil))
@@ -429,7 +430,7 @@ func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 		if slices.Contains(before, row) || strings.HasPrefix(row, "tr_lease_quarantine ") || strings.HasPrefix(row, "tr_key_limit ") {
 			continue
 		}
-		if w := won[0]; !strings.Contains(row, w.Winner.AuthorizationID+" ") && !strings.Contains(row, w.Rows.Generation.ID) &&
+		if w := won[0]; !strings.Contains(row, w.Row+" ") && !strings.Contains(row, w.Rows.Generation.ID) &&
 			(w.Rows.Benchmark == nil || !strings.Contains(row, w.Rows.Benchmark.ID)) {
 			t.Errorf("a row of a settle not written:\n%s", row)
 		}
@@ -547,7 +548,7 @@ func TestWriteSettlesKeepsAQuarantineUntilItsSettleIsWritten(t *testing.T) {
 	}
 	// The second is written by a hand, or by a worker that died before its
 	// commit took it out.
-	apply(t, db, spanner.UpdateMap("tr_gateway_authorization", map[string]any{"authorization_id": ids[1], "settled": true,
+	apply(t, db, spanner.UpdateMap("tr_gateway_authorization", map[string]any{"authorization_id": second.Row, "settled": true,
 		"finalization_outcome": "settled", "finalized_cost_microdollars": second.Winner.Charge}))
 	if kept := want("found written", waits[1:], SettleResult{Done: SettleAlready}); len(kept) != 0 {
 		t.Errorf("found written: kept %+v", kept)
@@ -603,7 +604,7 @@ func TestWriteSettlesWritesAllOrNothing(t *testing.T) {
 			won[2].Rows.Shard = 1
 		},
 		"one_reservation_for_two": func(db *spanner.Client, won []WonSettle) {
-			apply(t, db, spanner.UpdateMap("tr_gateway_authorization", map[string]any{"authorization_id": won[2].Winner.AuthorizationID,
+			apply(t, db, spanner.UpdateMap("tr_gateway_authorization", map[string]any{"authorization_id": won[2].Row,
 				"reservation_id": settles[0].Settle[1].text("rid")}))
 		},
 	} {
@@ -677,7 +678,7 @@ func TestWriteSettlesRefusesABatch(t *testing.T) {
 		out := make([]WonSettle, n)
 		for i := range out {
 			out[i] = good
-			out[i].Winner.AuthorizationID = storetest.UniqueID("gwa")
+			out[i].Row, out[i].Winner.AuthorizationID = storetest.UniqueID("gwa"), storetest.UniqueID("gwa")
 			out[i].Record = make([]byte, bytes)
 		}
 		return out
@@ -697,9 +698,15 @@ func TestWriteSettlesRefusesABatch(t *testing.T) {
 		won []WonSettle
 		why string
 	}{
-		"too_many":           {many(MaxSettleWinners+1, 0), "201 settles in one batch, over 200"},
-		"too_long":           {many(2, MaxSettleBytes/2+1), "bytes of records in one batch"},
-		"twice":              {[]WonSettle{good, good}, "twice in one batch"},
+		"too_many": {many(MaxSettleWinners+1, 0), "201 settles in one batch, over 200"},
+		"too_long": {many(2, MaxSettleBytes/2+1), "bytes of records in one batch"},
+		"twice":    {[]WonSettle{good, good}, "twice in one batch"},
+		"one_row_twice": {func() []WonSettle {
+			two := many(2, 0)
+			two[1].Row = two[0].Row
+			return two
+		}(), "twice in one batch"},
+		"rows_of_no_row":     {won(func(w *WonSettle) { w.Row = "" }), "no row of its own"},
 		"no_authorization":   {won(func(w *WonSettle) { w.Winner.AuthorizationID = "" }), "no authorization or no lease"},
 		"no_workspace":       {won(func(w *WonSettle) { w.Ref.Workspace = "" }), "no authorization or no lease"},
 		"no_lease":           {won(func(w *WonSettle) { w.Ref.LeaseID = "" }), "no authorization or no lease"},

@@ -5,8 +5,8 @@
 -- shares (tr_credit_balance, tr_key_limit, tr_reservation and its indexes
 -- by expiry, by idempotency scope and by authorization, tr_entities,
 -- tr_gateway_authorization, tr_generation, tr_settle_outbox and the two
--- analytics outboxes), which the migration leaves alone. The emulator's databases in CI are made from it
--- whole.
+-- analytics outboxes), which the migration leaves alone. The emulator's
+-- databases in CI are made from it whole.
 --
 -- GoogleSQL, statements separated by semicolons. Section numbers are the
 -- design's (docs/design/fast-admission-and-batched-settlement.md). The
@@ -537,7 +537,8 @@ CREATE INDEX tr_lease_staged_by_lease ON tr_lease_staged (workspace_id, lease_id
 
 -- The winners the auditor could not write to their rows (section 4.4): a
 -- record that never came, cannot be read or is not its row's, or a row that
--- is missing or settled otherwise. winner is the pack's entry, with its
+-- is missing or settled otherwise. authorization_id is the lease's id for it,
+-- which the pack has, and not its row's. winner is the pack's entry, with its
 -- digest, origin and publish interval; record is the staged record, if there
 -- was one. searched_to is the last archive file the repair worker has read,
 -- so it resumes after it. Not a child of the lease, so it does not expire

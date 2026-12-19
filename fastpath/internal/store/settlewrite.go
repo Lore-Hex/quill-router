@@ -49,8 +49,12 @@ const (
 // or why none can be.
 type WonSettle struct {
 	Ref LeaseRef
+	// Row is the id of the settle's authorization row, which the router made.
+	// Winner has the lease's own id for it, another one: the row's envelope
+	// ties the two. Empty if no record says which row it is, so Rows is nil.
+	Row string
 	// Winner is the pack's entry; Record its staged full record, nil if there
-	// is none. Both are kept if the settle is quarantined.
+	// is none. Both are kept if the settle is quarantined, by the lease's id.
 	Winner Winner
 	Record []byte
 	// Rows are what the record says, checked by the caller against the pack
@@ -287,21 +291,23 @@ func checkWonSettles(won []WonSettle) error {
 		return fmt.Errorf("store: %d settles in one batch, over %d", len(won), MaxSettleWinners)
 	}
 	size := 0
-	seen := make(map[string]bool, len(won))
+	seen, rows := make(map[string]bool, len(won)), make(map[string]bool, len(won))
 	for _, w := range won {
 		id := w.Winner.AuthorizationID
 		size += len(w.Record)
 		switch {
 		case id == "" || w.Ref.Workspace == "" || w.Ref.LeaseID == "":
 			return errors.New("store: a won settle with no authorization or no lease")
-		case seen[id]:
+		case seen[id] || w.Row != "" && rows[w.Row]:
 			return fmt.Errorf("store: authorization %s twice in one batch of settles", id)
 		case w.Winner.Kind != "settle" || w.Winner.Charge < 0:
 			return fmt.Errorf("store: authorization %s was not won by a settle", id)
 		case (w.Rows == nil) == (w.Unwritable == ""):
 			return fmt.Errorf("store: authorization %s needs its rows, or why it has none", id)
+		case w.Rows != nil && w.Row == "":
+			return fmt.Errorf("store: authorization %s has rows to write and no row of its own", id)
 		}
-		seen[id] = true
+		seen[id], rows[w.Row] = true, true
 		if w.Rows != nil {
 			if err := w.Rows.Check(); err != nil {
 				return fmt.Errorf("store: authorization %s: %w", id, err)
@@ -373,8 +379,8 @@ func writeClaimed(ctx context.Context, txn *spanner.ReadWriteTransaction, won []
 		if w.Rows == nil {
 			continue
 		}
-		ids = append(ids, w.Winner.AuthorizationID)
-		rows = append(rows, settleRow{ID: w.Winner.AuthorizationID, Workspace: w.Ref.Workspace, KeyHash: w.Rows.KeyHash,
+		ids = append(ids, w.Row)
+		rows = append(rows, settleRow{ID: w.Row, Workspace: w.Ref.Workspace, KeyHash: w.Rows.KeyHash,
 			Lease: w.Ref.LeaseID, Payload: w.Rows.Payload, Cost: w.Winner.Charge, RequestID: w.Rows.GatewayRequestID,
 			Origins: w.Rows.Origins})
 	}
@@ -404,11 +410,11 @@ func writeClaimed(ctx context.Context, txn *spanner.ReadWriteTransaction, won []
 	usage := map[usageRow]int64{}
 	var mutations []*spanner.Mutation
 	for i, w := range won {
-		c, ok := claimed[w.Winner.AuthorizationID]
+		c, ok := claimed[w.Row]
 		if !ok {
 			continue
 		}
-		written[w.Winner.AuthorizationID] = true
+		written[w.Row] = true
 		out.Winners[i].Done = SettleWritten
 		reservations = append(reservations, c.reservation)
 		reserved = append(reserved, reservationRow{ID: c.reservation, UsageType: w.Rows.UsageType, TerminalAt: c.terminalAt})
@@ -454,12 +460,9 @@ func settleTheRest(ctx context.Context, txn *spanner.ReadWriteTransaction, won [
 	kept map[string]string, out *SettleWrites) error {
 	var ids []string
 	for _, w := range won {
-		if !written[w.Winner.AuthorizationID] {
-			ids = append(ids, w.Winner.AuthorizationID)
+		if w.Row != "" && !written[w.Row] {
+			ids = append(ids, w.Row)
 		}
-	}
-	if len(ids) == 0 {
-		return nil
 	}
 	type row struct {
 		marked, settled    bool
@@ -469,28 +472,32 @@ func settleTheRest(ctx context.Context, txn *spanner.ReadWriteTransaction, won [
 		lease              spanner.NullString
 	}
 	rows := map[string]row{}
-	err := txn.QueryWithOptions(ctx, spanner.Statement{SQL: readSettledSQL, Params: map[string]any{"ids": ids}},
-		spanner.QueryOptions{RequestTag: tag("write-settles")}).Do(func(r *spanner.Row) error {
-		var id string
-		var got row
-		if err := r.Columns(&id, &got.marked, &got.settled, &got.outcome, &got.cost, &got.workspace, &got.keyHash,
-			&got.lease); err != nil {
+	if len(ids) > 0 {
+		err := txn.QueryWithOptions(ctx, spanner.Statement{SQL: readSettledSQL, Params: map[string]any{"ids": ids}},
+			spanner.QueryOptions{RequestTag: tag("write-settles")}).Do(func(r *spanner.Row) error {
+			var id string
+			var got row
+			if err := r.Columns(&id, &got.marked, &got.settled, &got.outcome, &got.cost, &got.workspace, &got.keyHash,
+				&got.lease); err != nil {
+				return err
+			}
+			rows[id] = got
+			return nil
+		})
+		if err != nil {
 			return err
 		}
-		rows[id] = got
-		return nil
-	})
-	if err != nil {
-		return err
 	}
 	for i, w := range won {
-		if written[w.Winner.AuthorizationID] {
+		if written[w.Row] {
 			continue
 		}
-		got, has := rows[w.Winner.AuthorizationID]
+		got, has := rows[w.Row]
 		result := &out.Winners[i]
 		quarantine := func(reason string) { *result = SettleResult{Done: SettleQuarantined, Reason: reason} }
 		switch {
+		case w.Row == "":
+			quarantine(w.Unwritable)
 		case !has:
 			quarantine(QuarantineRowMissing)
 		case !got.marked:
