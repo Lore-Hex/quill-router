@@ -106,6 +106,7 @@ func TestAPackGoesOnWithoutALateRecordWhichIsRepaired(t *testing.T) {
 		t.Fatalf("said %q, told %v", lines, alerts)
 	}
 	stage()
+	b.p.repairs.refused["lease-001"] = 0 // Its rows were refused once, say.
 	alerts, lines = b.sweep(time.Nanosecond)
 	if want := (settleTally{written: 1, repaired: 1}).line(); !slices.Equal(lines, []string{want}) || len(alerts) != 0 {
 		t.Fatalf("said %q, told %v, want %q", lines, alerts, want)
@@ -118,7 +119,7 @@ func TestAPackGoesOnWithoutALateRecordWhichIsRepaired(t *testing.T) {
 	if alerts, lines = b.sweep(DefaultDropEvery); len(alerts)+len(lines) != 0 || len(b.store.sent) != 2 || len(b.pending.dropped) != 0 {
 		t.Fatalf("said %q, told %v, sent %v, dropped %v after", lines, alerts, b.sizes(), b.pending.dropped)
 	}
-	if n := len(b.p.repairs.rows) + len(b.p.repairs.done); n != 0 {
+	if n := len(b.p.repairs.rows) + len(b.p.repairs.done) + len(b.p.repairs.refused); n != 0 {
 		t.Errorf("%d marks are kept of one that is finished", n)
 	}
 }
