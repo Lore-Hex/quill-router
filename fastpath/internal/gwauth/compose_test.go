@@ -483,6 +483,13 @@ func TestEveryPayloadAndRowIsPythons(t *testing.T) {
 		// A stream's two columns, written only for one (NULL otherwise).
 		if a.PricingSnapshot != nil {
 			gotA["pricing_snapshot"] = *a.PricingSnapshot
+			var of struct {
+				Endpoints []string `json:"candidate_endpoint_ids"`
+			}
+			if err := json.Unmarshal([]byte(a.Payload), &of); err != nil || len(of.Endpoints) == 0 ||
+				!slices.Equal(FrozenEndpoints(*a.PricingSnapshot), of.Endpoints) {
+				t.Errorf("%s: prices are frozen for %q, %v, want each of %q", c.Name, FrozenEndpoints(*a.PricingSnapshot), err, of.Endpoints)
+			}
 		}
 		if a.HeartbeatSeq != nil {
 			gotA["heartbeat_seq"] = json.Number(strconv.FormatInt(*a.HeartbeatSeq, 10))

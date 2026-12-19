@@ -1429,10 +1429,11 @@ difference:
   then, but for a lease that a gap in its records stopped, whose records it
   acknowledges without (`gap` pages): no day counts with one until that lease is
   recovered ([section 4.8 of the lease's design](fast-admission-and-batched-settlement.md)).
-  Nor does it count with a record the auditor could not read (the alert `a
-  record the auditor cannot read`) until that record is read by hand and what it
-  said is known: it is acknowledged too, and if it was its lease's last, no gap
-  shows that it is missing.
+  Nor does it count with a record that the auditor acknowledged and did not
+  apply (the alerts `a record the auditor cannot read`, `a record the auditor
+  cannot apply` and `a record of a lease the store does not have`) until that
+  record is read by hand and what it said is known: if it was its lease's last,
+  no gap shows that it is missing.
   At some time T, a sample of `oldest_unacked_message_age` for the
   `auditor` subscription is less than the time from the day's end to T. The
   drain log has no such sample, and no length of time stands in for one: a
@@ -1459,7 +1460,15 @@ difference:
   settle that kept none is counted apart, as untimed: the 99% is of those timed,
   and needs none untimed. It is of full records alone: a short one
   (§4.3), which has nothing in it to compare or to wait for, is in `short`, and
-  in `short_timed` and `short_over_30s`, which are taken off. A window past the
+  in `short_timed` and `short_over_30s`, which are taken off. The load
+  generator's are in `short_load` too. Any other is Python's, and its settle was
+  not compared: one service that has not `TR_FASTPATH_FULL_RECORD` on would keep
+  a whole path out of the day, and the day look whole. So the day needs none
+  (`short` the same as `short_load` in every window that counts), but for one
+  whose record was too large, which the service that sent it names (`fastpath
+  full record too large, sent short`), and begins only once every revision that
+  serves has the setting on (`docs/runbooks/fastpath-deploy.md`, "Turning the
+  full record on"). A window past the
   day's end holds the next day's settles among this day's, and no line tells the
   two apart. So what there is of a thing, the settles compared and those timed, is
   counted in the windows of the twenty-four hours alone, and what is wrong, a

@@ -45,12 +45,17 @@ const CompareKey = "record-compare"
 // settles in short are. A short record has nothing in it to wait for, so the 30
 // seconds that a full record is ready within is measured without them.
 //
+// short_load is the part of short that the load generator wrote, whose settles
+// have no rows of Python's. The rest are Python's: from a service that does not
+// send full records (TR_FASTPATH_FULL_RECORD), or of a record that was too large
+// to send (fastpath_settle.FULL_RECORD_MAX_BYTES).
+//
 // untold counts the alerts that maxAlerts held back. What they were of is in
 // the other counts all the same.
 const CompareSummaryLine = "fastpath record compare: window_start=%s window_end=%s settles=%d compared=%d equal=%d " +
 	"differing=%d diff_fields=%s harmless=%d harmless_names=%s record_missing=%d row_missing=%d short=%d " +
 	"reaps=%d refunds=%d releases=%d timed=%d untimed=%d over_30s=%d over_2m=%d p99_ms=%d max_ms=%d " +
-	"short_timed=%d short_over_30s=%d untold=%d complete=%t"
+	"short_timed=%d short_over_30s=%d short_load=%d untold=%d complete=%t"
 
 const (
 	maxAlertFields = 16
@@ -260,6 +265,9 @@ func (c *Comparer) round(ctx context.Context) {
 				return
 			}
 		case windowStopped:
+			// What another node read since is read again, though the key is back by
+			// the next round.
+			c.nextStart, c.tries = time.Time{}, 0
 			return
 		}
 		c.nextStart, c.tries = w.end, 0
@@ -292,7 +300,7 @@ type compareWindow struct {
 	compared, equal, differing        int
 	harmless                          int
 	recordMissing, rowMissing, short  int
-	shortTimed, shortLate             int
+	shortTimed, shortLate, shortLoad  int
 	untimed, untold                   int
 	diffFields                        map[string]int
 	timing                            timingHist
@@ -330,7 +338,7 @@ func (w *compareWindow) run(ctx context.Context) windowEnd {
 		w.settles, w.compared, w.equal, w.differing, formatCounts(w.diffFields), w.harmless, harmlessNames,
 		w.recordMissing, w.rowMissing, w.short, w.reaps, w.refunds, w.releases,
 		w.timing.count, w.untimed, w.timing.over30s, w.timing.over2m, w.timing.p99Ms(), w.timing.maxMs(),
-		w.shortTimed, w.shortLate, w.untold, how == windowRead)
+		w.shortTimed, w.shortLate, w.shortLoad, w.untold, how == windowRead)
 	return how
 }
 
@@ -603,6 +611,9 @@ func (w *compareWindow) count(s packSettle, read readRecord, c *settleCompare) {
 		subject += " record_missing"
 	case read.short:
 		w.short++
+		if read.load {
+			w.shortLoad++
+		}
 		if s.timed {
 			w.shortTimed++
 			if s.lag >= lateWarn {

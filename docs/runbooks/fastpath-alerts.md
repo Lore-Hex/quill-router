@@ -429,6 +429,19 @@ the node that has it now. One that was still being read when it fell an hour
 behind is not read again. The step 7 gate needs every window of its day to
 have a line with `complete=true`.
 
+`short` counts the settles whose record has nothing to compare, and `short_load`
+those of them that are the load generator's. The rest are Python's, and none is
+expected once every service has `TR_FASTPATH_FULL_RECORD` on: one is either from
+a revision that has it off ([fastpath-deploy.md](fastpath-deploy.md), "Turning
+the full record on", lists them), or of a record over 2 MiB, which the service
+that sent it names:
+
+```bash
+gcloud logging read 'resource.type="cloud_run_revision" AND "fastpath full record too large, sent short"' \
+  --project=quill-cloud-proxy --freshness=1d --limit=20 \
+  --format='value(timestamp,resource.labels.service_name,resource.labels.location,textPayload,jsonPayload.message)'
+```
+
 For **TR Fast path: record comparer, no window read**: find which node should
 own the key (the last lines' node, or the live serving members), then on it
 read `sudo journalctl -u fastpath --since '-2h' | grep 'record compare'`. No

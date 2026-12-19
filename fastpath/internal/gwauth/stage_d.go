@@ -8,6 +8,7 @@ package gwauth
 // (_gateway_stage_d_payload).
 
 import (
+	"encoding/json"
 	"slices"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
@@ -107,16 +108,46 @@ func pricingSnapshot(candidates []Candidate, at int64) (string, []any, error) {
 		}
 		out[i] = pricingCandidate(p)
 	}
-	document := pyjson.Object{
-		{Key: "candidates", Value: out},
-		{Key: "kind", Value: "endpoint"},
-		{Key: "v", Value: pricingDocumentVersion},
-	}
-	canonical, err := pyjson.Canonical(document)
+	text, err := pricingText(out)
 	if err != nil {
 		return "", nil, composeErr("the pricing snapshot: %v", err)
 	}
-	return string(canonical), out, nil
+	return text, out, nil
+}
+
+// pricingText is the canonical text of candidates' frozen prices.
+func pricingText(candidates []any) (string, error) {
+	canonical, err := pyjson.Canonical(pyjson.Object{
+		{Key: "candidates", Value: candidates},
+		{Key: "kind", Value: "endpoint"},
+		{Key: "v", Value: pricingDocumentVersion},
+	})
+	return string(canonical), err
+}
+
+// FrozenEndpoints are the endpoints that a row's pricing_snapshot has prices
+// for, in its order. It has none unless the text is, to the byte, what a stream
+// is admitted with, which Python's settle prices by: it goes by the catalog of
+// its day if it cannot use the row's (billing_pricing_snapshot in stage_d.py).
+func FrozenEndpoints(snapshot string) []string {
+	var document struct {
+		Candidates []routingsnapshot.Price `json:"candidates"`
+	}
+	if json.Unmarshal([]byte(snapshot), &document) != nil {
+		return nil
+	}
+	var endpoints []string
+	var prices []any
+	for _, p := range document.Candidates {
+		if !pricingCandidateValid(p) || slices.Contains(endpoints, p.EndpointID) {
+			return nil
+		}
+		endpoints, prices = append(endpoints, p.EndpointID), append(prices, pricingCandidate(p))
+	}
+	if text, err := pricingText(prices); err != nil || text != snapshot {
+		return nil
+	}
+	return endpoints
 }
 
 // pricingCandidateValid is billing_pricing_snapshot's check of one
