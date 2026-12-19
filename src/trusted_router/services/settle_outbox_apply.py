@@ -495,7 +495,7 @@ def _frozen_provider(model_id: str | None, selected_endpoint_id: str | None) -> 
     return provider_slug, PROVIDERS[provider_slug].name if provider_slug in PROVIDERS else provider_slug
 
 
-# What a Spanner string holds, in characters, and so an intent's settle_body.
+# What a Spanner STRING(MAX) holds, in characters, and so an intent's settle_body.
 SETTLE_BODY_MAX_CHARACTERS = 2_621_440
 
 
@@ -515,7 +515,7 @@ def settle_body_with_provider_name(
             type(failed).__name__,
         )
         name = ""
-    if name:
+    if isinstance(name, str) and name:  # As the drain reads it (_frozen_generation).
         named = json.dumps({**frozen, PROVIDER_NAME_SETTLE_FIELD: name}, separators=(",", ":"))
         if len(named) <= SETTLE_BODY_MAX_CHARACTERS:
             return named

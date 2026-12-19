@@ -106,9 +106,10 @@ def env(monkeypatch):
         yield built
 
 
-def prepare(env, case=None, kind='settle', authorize=None):
+def prepare(env, case=None, kind='settle', authorize=None, context=None):
     # authorize: more authorize_gateway_typed arguments (a leased one's id
-    # and fast-path envelope), or others than these.
+    # and fast-path envelope), or others than these. context: what the ticket
+    # says the request is, other than a chat completion that is not streamed.
     store, db, rt, cfg = env
     snapshot = billing.parse_snapshot(json.dumps(case['snapshot'] if case else WIRE['billing_snapshot']))
     first = snapshot.candidates[0]
@@ -126,7 +127,7 @@ def prepare(env, case=None, kind='settle', authorize=None):
     assert auth is not None
     # Authorize primitive does not create an invocation nonce itself.
     auth.invocation_nonce = 'nonce-v1'
-    context = billing.Eligibility(**(case['context'] if case else {}))
+    context = billing.Eligibility(**(case['context'] if case else context or {}))
     projection = snapshot_projection(authorization=auth, snapshot=snapshot, requested=context,
                                     runtime=rt, settings=cfg, now=NOW)
     body = copy.deepcopy(WIRE)

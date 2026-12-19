@@ -211,6 +211,37 @@ def test_a_settle_that_won_reads_as_finished_until_and_after_it_is_written(env: 
     assert len(door.seen) == asked
 
 
+@pytest.mark.parametrize("version", [None, 1])
+def test_a_settle_reads_as_its_lease_has_it_whatever_an_older_process_left(
+    env: Any, door: Door, version: int | None,
+) -> None:
+    """Such a process kept its settle's intent, with the cost it proposed."""
+    held = Held(env)
+    held.settings.fastpath_marked_settles = False
+    assert held.ask("async_v1")[0] == 202
+    (intent,) = held.database.settle_outbox.values()
+    intent["async_version"] = version
+    assert _status(held) == _view(held, "pending", None)
+    door.decided = {"Status": "settled", "Outcome": "settled", "Cost": 7, "CostKnown": True}
+    assert _status(held) == _view(held, "settled", 7)
+    for asked in ({"workspace": "ws-other"}, {"key": "other"}, {"kind": "refund"}):
+        with pytest.raises(HTTPException) as caught:
+            _status(held, **asked)  # type: ignore[arg-type]
+        assert caught.value.status_code == 404
+
+
+def test_a_refund_reads_as_its_intent_has_it(env: Any, door: Door) -> None:
+    held = Held(env, kind="refund")
+    held.settings.fastpath_marked_settles = False
+    assert held.ask("async_v1")[0] == 202
+    assert _status(held, "refund")["settlement_id"] == "auth-v1.refund" and not door.seen
+    (intent,) = held.database.settle_outbox.values()
+    intent["async_version"] = None
+    with pytest.raises(HTTPException) as caught:
+        _status(held, "refund")
+    assert caught.value.status_code == 404
+
+
 def test_a_refunded_row_reads_as_refunded(env: Any, door: Door) -> None:
     held = Held(env, kind="refund")
     held.database.gateway_authorizations["auth-v1"].update(settled=True, finalization_outcome="refunded")

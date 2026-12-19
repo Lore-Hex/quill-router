@@ -20,7 +20,7 @@ from google.api_core.exceptions import ServiceUnavailable
 
 from tests.test_fastpath_pilot_route import WORKSPACE, _body, _credit, _request, _seed
 from tests.test_fastpath_streams_cohort import _declared_boot, _stream_settings
-from trusted_router import catalog
+from trusted_router import catalog, catalog_registry
 from trusted_router.config import Settings
 from trusted_router.routes.internal import gateway
 from trusted_router.schemas import GatewaySettleRequest
@@ -31,10 +31,15 @@ from trusted_router.services import (
     settle_outbox_apply,
     settle_outbox_drain,
 )
+from trusted_router.stage_d import (
+    FETCH_SNAPSHOT_REASON,
+    billing_pricing_snapshot,
+    canonical_pricing_snapshot,
+)
 from trusted_router.storage_errors import LeasedAuthorizationSettled, StoreError
 from trusted_router.storage_gcp_counters import KEY_LIMIT_TABLE
 from trusted_router.storage_gcp_request_records import AuthorizationDataError, _payload_timestamp
-from trusted_router.storage_models import GatewayAuthorization
+from trusted_router.storage_models import GatewayAuthorization, Generation
 from trusted_router.types import UsageType
 
 DOOR = "10.0.0.1:8080"
@@ -507,18 +512,57 @@ def _another_model_beside_it(row: GatewayAuthorization) -> None:
     row.candidate_model_ids = ["b/y", *row.candidate_model_ids[1:]]
 
 
-def _nothing_of(name: str) -> Any:
-    return lambda row: setattr(row, name, None)
+def _prices_for_one_more(row: GatewayAuthorization) -> None:
+    """As of a row that lost its second candidate from both its lists."""
+    prices = json.loads(row.pricing_snapshot or "")
+    prices["candidates"].append({**prices["candidates"][0], "endpoint_id": "b/y@q/prepaid"})
+    row.pricing_snapshot = canonical_pricing_snapshot(prices)
 
 
-@pytest.mark.parametrize("broken", [
-    _no_candidates, _no_models, _a_model_too_few, _another_first, _another_model_beside_it,
-    *(_nothing_of(name) for name in (
-        "idempotency_key", "idempotency_fingerprint", "stage_d_boot_kid", "fastpath_end_of_life")),
-], ids=["no_candidates", "no_models", "a_model_too_few", "another_first", "another_model_beside_it",
-        "no_idempotency_key", "no_fingerprint", "no_boot", "no_end_of_life"])
+def _prices_in_another_order(row: GatewayAuthorization) -> None:
+    _prices_for_one_more(row)
+    prices = json.loads(row.pricing_snapshot or "")
+    row.pricing_snapshot = canonical_pricing_snapshot({**prices, "candidates": prices["candidates"][::-1]})
+    row.candidate_endpoint_ids = [*row.candidate_endpoint_ids, "b/y@q/prepaid"]
+    row.candidate_model_ids = [*row.candidate_model_ids, "b/y"]
+
+
+def _prices_in_other_words(row: GatewayAuthorization) -> None:
+    row.pricing_snapshot = json.dumps(json.loads(row.pricing_snapshot or ""), sort_keys=True)
+
+
+def _own_key_endpoint(row: GatewayAuthorization) -> None:
+    row.candidate_endpoint_ids = [*row.candidate_endpoint_ids, f"{row.model_id}@q/byok"]
+    row.candidate_model_ids = [*row.candidate_model_ids, row.model_id]
+
+
+def _with(name: str, value: Any) -> Any:
+    return lambda row: setattr(row, name, value)
+
+
+@pytest.mark.parametrize(("broken", "why"), [
+    (_no_candidates, "endpoint_id"), (_no_models, "candidates"), (_a_model_too_few, "candidates"),
+    (_another_first, "endpoint_id"), (_another_model_beside_it, "candidates"), (_own_key_endpoint, "candidates"),
+    (_prices_for_one_more, "pricing_snapshot"), (_prices_in_other_words, "pricing_snapshot"),
+    (_prices_in_another_order, "pricing_snapshot"),
+    *((_with(name, value), why) for name, value, why in (
+        ("provider", "another", "endpoint_id"), ("candidate_endpoint_ids", None, "TypeError"),
+        ("stage_d_reason", "speech", "pricing_snapshot"),
+        ("stage_d_prompt_tokens", None, "stage_d_tokens"), ("stage_d_prompt_tokens", -1, "stage_d_tokens"),
+        ("stage_d_max_output_tokens", None, "stage_d_tokens"), ("stage_d_max_output_tokens", 0, "stage_d_tokens"),
+        ("stage_d_max_output_tokens", True, "stage_d_tokens"),
+        ("idempotency_key", None, "idempotency_key"), ("idempotency_key", " padded", "idempotency_key"),
+        ("idempotency_key", "k" * 257, "idempotency_key"),
+        ("idempotency_fingerprint", None, "idempotency_fingerprint"),
+        ("idempotency_fingerprint", "F" * 64, "idempotency_fingerprint"),
+        ("idempotency_fingerprint", "f" * 64 + "\n", "idempotency_fingerprint"),
+        ("stage_d_boot_kid", None, "stage_d_boot_kid"), ("fastpath_end_of_life", None, "fastpath_end_of_life"),
+        ("settlement", "router", "settlement"), ("key_reserved_microdollars", 5, "settlement"),
+        ("rampart_fee_basis_points", 100, "settlement"),
+    )),
+])
 def test_a_row_that_the_auditor_would_not_write_by_is_never_asked_of_its_lease(
-    lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, broken: Any,
+    lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, broken: Any, why: str,
 ) -> None:
     """The lease would charge it, and nothing would write it. No body is at fault,
     so none is refused for good."""
@@ -534,21 +578,57 @@ def test_a_row_that_the_auditor_would_not_write_by_is_never_asked_of_its_lease(
     assert _refused(marked).status_code == 503
     assert not lease.seen[1:] and not marked.written() and _reason(caplog) == "lease_undecided"
     (told,) = [each for each in caplog.records if each.levelno == logging.ERROR]
-    assert "no record to write by" in told.getMessage()
+    assert "no record to write by" in told.getMessage() and told.getMessage().endswith(f"why={why}")
     # What its row says once it has ended needs none of that.
     marked.database.gateway_authorizations[marked.id].update(settled=True, finalization_outcome="refunded")
     assert marked.settle()["finalization_outcome"] == "refunded" and not lease.settles()
 
 
-@pytest.mark.parametrize("column", ["workspace_id", "key_hash", "reservation_id"])
+def test_a_request_that_froze_its_prices_for_another_reason_is_no_marked_one(lease: Lease) -> None:
+    marked = Marked()
+    endpoint = "deepseek/fetch@deepseek/prepaid"
+    prices = json.loads(marked.row().pricing_snapshot or "")
+    prices["candidates"] = [{**prices["candidates"][0], "endpoint_id": endpoint}]
+    row = replace(
+        marked.row(), model_id="deepseek/fetch", provider="deepseek", endpoint_id=endpoint,
+        candidate_model_ids=["deepseek/fetch"], candidate_endpoint_ids=[endpoint],
+        pricing_snapshot=canonical_pricing_snapshot(prices))
+    generation = Generation.from_settle_body(
+        authorization=row, provider_name="DeepSeek", model_id="deepseek/fetch", usage_type=UsageType.CREDITS,
+        provider="deepseek", body={}, input_tokens=1, output_tokens=1, actual_cost_microdollars=1)
+    assert fastpath_settle._unrecordable(row, generation) is None
+    fetch = replace(row, stage_d_reason=FETCH_SNAPSHOT_REASON)
+    assert billing_pricing_snapshot(fetch) is not None
+    assert fastpath_settle._unrecordable(fetch, generation) == "pricing_snapshot"
+
+
+@pytest.mark.parametrize("column", [
+    "workspace_id", "key_hash", "reservation_id", "model_id", "provider", "usage_type", "estimated_microdollars",
+    "idempotency_fingerprint", "pricing_snapshot", "stage_d_boot_kid", "invocation_nonce", "payload's id",
+])
 @pytest.mark.parametrize("mark", ["settle", None])
-def test_a_marked_rows_columns_and_payload_name_one_hold(lease: Lease, column: str, mark: str | None) -> None:
-    """The auditor holds the record to the columns. An unmarked row reads as before."""
+def test_a_marked_rows_columns_and_payload_name_one_admission(lease: Lease, column: str, mark: str | None) -> None:
+    """The auditor holds the record to both, and the id in the payload is whose
+    intent a refund writes. An unmarked row reads as before."""
     marked = Marked(mark=mark)
-    marked.database.gateway_authorizations[marked.id][column] = "another"
+    row = marked.database.gateway_authorizations[marked.id]
+    if column == "payload's id":
+        row["payload"] = json.dumps({**json.loads(row["payload"]), "id": "gwa-another"})
+    else:
+        row[column] = row[column] + 1 if column == "estimated_microdollars" else f"{row[column]} "
     if mark is None:
         assert marked.store.get_gateway_authorization(marked.id) is not None
         return
+    for terminal in (marked.settle, lambda: _refund(marked)):
+        with pytest.raises(AuthorizationDataError):
+            terminal()
+    assert not lease.seen[1:] and not marked.database.settle_outbox
+
+
+@pytest.mark.parametrize("payload", ["", "{", "[]", "{}", "null"])
+def test_a_marked_row_whose_payload_cannot_be_read_is_not_made_of_its_columns(lease: Lease, payload: str) -> None:
+    marked = Marked()
+    marked.database.gateway_authorizations[marked.id]["payload"] = payload
     with pytest.raises(AuthorizationDataError):
         marked.settle()
     assert not lease.seen[1:]
@@ -563,9 +643,31 @@ def test_a_settle_at_a_route_that_is_gone_lifts_no_hold_on_its_provider(
     monkeypatch.setattr(gateway.ROUTING_STATE, "release_provider_funding", lifted.append)
     marked.settle()
     assert lifted == [marked.authorized["provider"]]
-    monkeypatch.delitem(catalog.MODEL_ENDPOINTS, marked.authorized["endpoint_id"])
+    gone = catalog.MODEL_ENDPOINTS[marked.authorized["endpoint_id"]]
+    monkeypatch.delitem(catalog.MODEL_ENDPOINTS, gone.id)
     marked.settle()
-    assert lifted == [marked.authorized["provider"]] and len(lease.settles()) == 2
+    # One that the catalog keeps for the settles of what it let in is gone too.
+    monkeypatch.setitem(catalog_registry.DELISTED_CHAT_SETTLEMENT_ROUTES, gone.id, (catalog.MODELS[gone.model_id], gone))
+    marked.settle()
+    assert lifted == [marked.authorized["provider"]] and len(lease.settles()) == 3
+
+
+@pytest.mark.parametrize(("recorded", "status"), [(None, 200), ("the same", 200), ("b/y@q/prepaid", 503)])
+def test_a_settle_at_a_route_that_is_gone_is_not_taken_against_its_heartbeats(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch, recorded: str | None, status: int,
+) -> None:
+    """A gateway that does not know which endpoint served names the first. One
+    that a heartbeat contradicts waits, as it does for an unmarked row."""
+    marked = Marked()
+    endpoint = marked.authorized["endpoint_id"]
+    marked.database.gateway_authorizations[marked.id]["selected_endpoint_id"] = (
+        endpoint if recorded == "the same" else recorded)
+    marked.before = marked.held()
+    monkeypatch.delitem(catalog.MODEL_ENDPOINTS, endpoint)
+    if status == 200:
+        assert marked.settle()["endpoint_id"] == endpoint
+    else:
+        assert _refused(marked).status_code == status and not lease.settles() and not marked.written()
 
 
 def test_a_refund_of_a_marked_row_is_as_it_was(lease: Lease) -> None:
@@ -707,7 +809,7 @@ def test_the_drain_sends_no_marked_settle_that_has_no_record_to_write_by(
     asked = len(lease.seen)
     with monkeypatch.context() as broken:
         if why == "its row":
-            broken.setattr(fastpath_settle, "_unrecordable", lambda _row: "candidates")
+            broken.setattr(fastpath_settle, "_unrecordable", lambda *_args: "candidates")
         elif why == "its making":
             broken.setattr(fastpath_settle, "full_record_v1", _raises(ValueError("a request's own words")))
         else:
@@ -728,6 +830,20 @@ def test_a_settles_intent_left_by_a_process_that_reads_no_mark_is_the_auditors_t
     record = json.loads(base64.b64decode(lease.settles()[-1]["Full"]))
     assert record["v"] == 1 and record["charge"] == lease.settles()[-1]["Charge"]
     assert not marked.row().settled and not marked.database.generation_records
+
+
+@pytest.mark.parametrize("changed", [
+    {"selected_endpoint_id": "b/y@q/prepaid", "model_id": "b/y"}, {"model_id": "b/y"}, {"selected_usage_type": "BYOK"},
+])
+def test_the_drain_asks_no_lease_of_an_intent_that_its_row_did_not_let_in(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, changed: dict[str, str],
+) -> None:
+    marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch)
+    (intent,) = marked.database.settle_outbox.values()
+    intent.update(changed)
+    asked = len(lease.seen)
+    assert _drain(marked) != "done" and len(lease.seen) == asked and not marked.database.generation_records
+    assert "why=generation" in caplog.text
 
 
 def test_the_reaper_leaves_a_marked_rows_settle_to_the_auditor(

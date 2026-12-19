@@ -4693,7 +4693,7 @@ def _settle_gateway_authorization(
         else _select_authorized_endpoint(authorization, body)
     )
     # One that the catalog does not list takes no new requests, held or not.
-    held_route = marked_row and selected_endpoint is not None and _endpoint_for_id_compat(selected_endpoint.id) is None
+    held_route = marked_row and selected_endpoint is not None and endpoint_for_id(selected_endpoint.id) is None
     if selected_endpoint is None:
         missing_here = _authorized_endpoint_missing_here(authorization, body)
         selected_endpoint = _held_settlement_endpoint(authorization, body, missing_here, success=success)
@@ -7063,7 +7063,8 @@ def _marked_settlement_endpoint(
     catalog lists: a retry after a deploy must cost what the first try did. An
     endpoint that the catalog no longer lists is made from its id, and has no
     price: the row has that. None when the row did not authorize the one that
-    the body names."""
+    the body names, or a heartbeat says that another served an unlisted one's
+    request (_held_settlement_endpoint)."""
     endpoint_ids = list(authorization.candidate_endpoint_ids or ())
     if not endpoint_ids and authorization.endpoint_id:
         endpoint_ids = [authorization.endpoint_id]
@@ -7079,6 +7080,8 @@ def _marked_settlement_endpoint(
     listed = _endpoint_for_id_compat(endpoint_ids[0])
     if listed is not None or (named := endpoint_provider_and_model(endpoint_ids[0])) is None:
         return listed
+    if authorization.selected_endpoint_id not in {None, endpoint_ids[0]}:
+        return None
     return ModelEndpoint(
         id=endpoint_ids[0], model_id=named[1], provider=named[0],
         # A lease admits a request to prepaid endpoints alone.
