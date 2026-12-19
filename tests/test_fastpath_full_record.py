@@ -1529,41 +1529,65 @@ def test_a_frozen_provider_name_that_is_not_text_is_refused() -> None:
     assert absent is not None and absent.provider_name == VEC.PROVIDER.name
 
 
-def test_whitespace_synthetic_metadata_matches_between_route_and_drain_without_changing_route_row(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(("mark", "synthetic"), [
+    (" true ", True), ("\tYES\n", True), ("On", True), (1, True), (True, True),
+    ("t rue", False), ("", False), (None, False), (0, False),
+])
+def test_a_settle_marked_synthetic_is_so_in_its_row_its_record_and_its_repair(
+    monkeypatch: pytest.MonkeyPatch, mark: Any, synthetic: bool,
 ) -> None:
+    """The route's own generation, the record it sends and what the drain makes of
+    the intent read the mark in the metadata alike, however it is written."""
     auth = VEC._authorization("gwa-ws-synth")
-    body = {
-        **_older_basic_body(),
-        "metadata": {"trustedrouter_synthetic": " true "},
-    }
-    captured_row_generations: list[Generation | None] = []
     cfg = VEC._settings()
+    rows: list[Generation | None] = []
     with VEC._patched_env(auth, cfg) as (route_sent, outbox):
         real_finalize = gateway.STORE.typed_finalize_leased_result
 
         def spy_finalize(aid: str, **kwargs: Any) -> Any:
-            captured_row_generations.append(kwargs.get("generation"))
+            rows.append(kwargs.get("generation"))
             return real_finalize(aid, **kwargs)
 
         monkeypatch.setattr(gateway.STORE, "typed_finalize_leased_result", spy_finalize)
         gateway._settle_gateway_authorization(
-            GatewaySettleRequest.model_validate({"authorization_id": auth.id, **body}),
+            GatewaySettleRequest.model_validate({
+                "authorization_id": auth.id, **_older_basic_body(), "metadata": {"trustedrouter_synthetic": mark}}),
             success=True,
             settings=cfg,
         )
         intent = outbox.rows[(auth.id, "settle")]
     route_record_text = base64.b64decode(route_sent[0]["body"]["Full"]).decode("utf-8")
     route_record = _assert_record_shape(route_record_text)
-    assert route_record["benchmark"] is None
-    assert json.loads(route_record["generation"]["payload"])["synthetic"] is True
-    # Today's route row stays untouched (synthetic=False because _is_synthetic_metadata does not strip).
-    assert captured_row_generations[0] is not None
-    assert captured_row_generations[0].synthetic is False
+    recorded = json.loads(route_record["generation"]["payload"])
+    (row,) = rows
+    assert row is not None
+    assert row.synthetic is recorded.get("synthetic", False) is synthetic
+    assert row.app == recorded["app"]
+    # A monitor's settle has no benchmark.
+    assert (route_record["benchmark"] is None) is synthetic
 
     with VEC._patched_env(auth, cfg) as (drain_sent, _outbox):
         assert settle_outbox_apply.apply_frozen_settle(intent) == settle_outbox_apply.ApplyOutcome.SETTLED_NOW
     assert base64.b64decode(drain_sent[0]["body"]["Full"]).decode("utf-8") == route_record_text
+
+    # Nor does its refund: a provider's failure under a monitor is none of a customer's.
+    samples: list[Any] = []
+    real_sample = gateway._refund_benchmark_sample_safely
+
+    def spy_sample(*args: Any, **kwargs: Any) -> Any:
+        samples.append(real_sample(*args, **kwargs))
+        return samples[-1]
+
+    monkeypatch.setattr(gateway, "_refund_benchmark_sample_safely", spy_sample)
+    with VEC._patched_env(auth, cfg):
+        gateway._settle_gateway_authorization(
+            GatewaySettleRequest.model_validate({
+                "authorization_id": auth.id, **_older_basic_body(), "status": "error", "finish_reason": "error",
+                "error_type": "provider_error", "metadata": {"trustedrouter_synthetic": mark}}),
+            success=False,
+            settings=cfg,
+        )
+    assert [sample.error_type for sample in samples] == ([] if synthetic else ["provider_error"])
 
 
 def test_byok_zero_charge_synthetic_and_none_generation() -> None:

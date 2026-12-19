@@ -1558,10 +1558,6 @@ difference:
   does too: in the generation's column and payload, and in the payloads of the
   activity event and the benchmark. Which one Stage C writes is decided with it
   (step 16).
-  One more is known, and counts as a difference: an older-wire settle whose
-  metadata marks it synthetic with spaces around the `true` is synthetic in its
-  record, and not in the generation that the route writes (`synthetic` and
-  `app`). A day with one does not count until the two read the mark alike.
 - Step 10 compares the answer, the charge and the full record for every marked
   `async-v1` settle with a live ticket. Every other marked settle the lease
   says won is accounted for by its winning origin, kept on its row (§4.3), and
