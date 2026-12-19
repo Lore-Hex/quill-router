@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -159,13 +160,7 @@ func (s *Store) StageRecords(ctx context.Context, rs []StagedRecord) (errs []err
 				if err := row.Columns(&auth, &digest, &existing); err != nil {
 					return err
 				}
-				list := make([]string, 0, len(existing))
-				for _, v := range existing {
-					if v.Valid {
-						list = append(list, v.StringVal)
-					}
-				}
-				origins[stageKey{auth, string(digest)}] = list
+				origins[stageKey{auth, string(digest)}] = given(existing)
 				return nil
 			})
 			if err != nil {
@@ -251,11 +246,22 @@ const MaxReadStaged = 500
 // digest, in no order of its own; a key with no record has no answer, and
 // a key given twice is answered once.
 func (s *Store) ReadStagedBatch(ctx context.Context, keys ...StagedKey) ([]StagedRecord, error) {
+	out, _, err := s.ReadStagedUpTo(ctx, math.MaxInt, keys...)
+	return out, err
+}
+
+// errEnough ends a read that has as much as its caller takes.
+var errEnough = errors.New("store: enough is read")
+
+// ReadStagedUpTo is ReadStagedBatch, but for that it stops once the records it has
+// are size bytes or more. It reports whether it did: then a key with no answer can
+// have a record all the same.
+func (s *Store) ReadStagedUpTo(ctx context.Context, size int, keys ...StagedKey) ([]StagedRecord, bool, error) {
 	if len(keys) > MaxReadStaged {
-		return nil, fmt.Errorf("store: %d staged records read at once, past %d", len(keys), MaxReadStaged)
+		return nil, false, fmt.Errorf("store: %d staged records read at once, past %d", len(keys), MaxReadStaged)
 	}
 	if len(keys) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	set := make([]spanner.KeySet, 0, len(keys))
 	for _, k := range keys {
@@ -266,17 +272,36 @@ func (s *Store) ReadStagedBatch(ctx context.Context, keys ...StagedKey) ([]Stage
 		[]string{"authorization_id", "record_digest", "workspace_id", "lease_id", "body", "message_id", "publish_time", "origins"},
 		&spanner.ReadOptions{RequestTag: stagingTag}).Do(func(row *spanner.Row) error {
 		var r StagedRecord
+		var origins []spanner.NullString
 		if err := row.Columns(&r.AuthorizationID, &r.Digest, &r.Ref.Workspace, &r.Ref.LeaseID, &r.Body, &r.MessageID,
-			&r.PublishTime, &r.Origins); err != nil {
+			&r.PublishTime, &origins); err != nil {
 			return err
 		}
+		r.Origins = given(origins)
 		out = append(out, r)
+		if size -= len(r.Body); size <= 0 {
+			return errEnough
+		}
 		return nil
 	})
-	if err != nil {
-		return nil, err
+	if errors.Is(err, errEnough) {
+		// Every key can have been answered: a read of none of them is the end.
+		return out, len(out) < len(set), nil
 	}
-	return out, nil
+	if err != nil {
+		return nil, false, err
+	}
+	return out, false, nil
+}
+
+// given are the members of an array that are not null.
+func given(all []spanner.NullString) (out []string) {
+	for _, v := range all {
+		if v.Valid {
+			out = append(out, v.StringVal)
+		}
+	}
+	return out
 }
 
 // MaxDropStaged bounds the staged records one DropStaged removes: each is

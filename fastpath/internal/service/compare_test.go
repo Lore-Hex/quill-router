@@ -21,10 +21,10 @@ import (
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
 )
 
-func TestTheRecordComparerIsDarkByDefault(t *testing.T) {
+func TestTheRecordComparersDefaults(t *testing.T) {
 	cfg := Defaults()
-	if cfg.CompareRecords {
-		t.Fatal("the defaults run the record comparer")
+	if !cfg.CompareRecords {
+		t.Fatal("the defaults do not run the record comparer")
 	}
 	want := auditor.CompareConfig{
 		Window:    10 * time.Minute,
@@ -43,9 +43,9 @@ func TestTheRecordComparerIsDarkByDefault(t *testing.T) {
 	cfg.SettleTopic, cfg.RecordTopic = "projects/spike/topics/settle-log", "projects/spike/topics/records"
 	cfg.SettleSubscription, cfg.RecordSubscription = "projects/spike/subscriptions/auditor",
 		"projects/spike/subscriptions/stager"
-	cfg.Auditor, cfg.CompareRecords = true, true
-	if err := cfg.valid(); err == nil || !strings.Contains(err.Error(), "record comparer runs on an admission node") {
-		t.Fatalf("a record comparer on an auditor member alone: %v", err)
+	cfg.Auditor = true
+	if err := cfg.valid(); err != nil {
+		t.Fatalf("an auditor member alone, which runs no comparer: %v", err)
 	}
 	cfg.Admission, cfg.Key = true, key
 	if err := cfg.valid(); err != nil {
@@ -138,13 +138,13 @@ func TestHoldOfOpensWhatTheNodesKeysSealed(t *testing.T) {
 	old, stranger := bytes.Repeat([]byte{7}, frontdoor.MinKeySize), bytes.Repeat([]byte{8}, frontdoor.MinKeySize)
 	open := holdOf([][]byte{key, old})
 	want := auditor.SealedHold{Auth: "lease-auth", Lease: store.LeaseRef{Workspace: "ws", LeaseID: "l-1"},
-		Estimate: 640, EndOfLife: time.Date(2026, 10, 14, 14, 0, 0, 123456789, time.UTC)}
+		Estimate: 640, Stream: true, EndOfLife: time.Date(2026, 10, 14, 14, 0, 0, 123456789, time.UTC)}
 	for name, tc := range map[string]struct {
 		by   []byte
 		want bool
 	}{"its_own": {key, true}, "one_it_accepts": {old, true}, "another": {stranger, false}} {
 		sealed, err := frontdoor.Seal(tc.by, frontdoor.Envelope{Auth: "lease-auth", Workspace: "ws", Lease: "l-1", Owner: "node-a",
-			Estimate: 640, EndOfLife: want.EndOfLife})
+			Estimate: 640, Stream: true, EndOfLife: want.EndOfLife})
 		if err != nil {
 			t.Fatal(err)
 		}

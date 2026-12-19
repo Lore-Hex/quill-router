@@ -121,8 +121,9 @@ type Config struct {
 	Fleet      auditor.FleetConfig
 	// CompareRecords runs the record comparer (auditor.Comparer,
 	// docs/design/fast-admission-terminals.md section 8, step 7) on the
-	// admission node while it owns the ring key auditor.CompareKey; off, the
-	// default, it reads and compares nothing. Compare is its settings.
+	// admission node while it owns the ring key auditor.CompareKey; a process
+	// without one runs none. On by default: a settle with no full record is
+	// only counted. Compare is its settings.
 	CompareRecords bool
 	Compare        auditor.CompareConfig
 	// WriteSettles has an auditor member's pending work write the rows of the
@@ -175,6 +176,10 @@ type Config struct {
 	// edgeClock, when set, is the edge's clock (time.Now otherwise): the
 	// tests' clock ahead of the emulator's.
 	edgeClock func() time.Time
+	// ownerClock and auditorClock, when set, are the owner's clock and the
+	// auditor's, its ticker's too (time.Now otherwise): a test's, which makes
+	// a stream's reap or a lease's end come when the test says.
+	ownerClock, auditorClock func() time.Time
 }
 
 // Defaults is the spike's configuration, but for what a deployment names:
@@ -241,6 +246,12 @@ func Defaults() Config {
 			// member runs that one or later, as for RecordReapFloor. No
 			// gateway sends them until TR_FASTPATH_HEARTBEAT_FIELDS is on.
 			RecordFullHeartbeat: true,
+			// A settle's origin and its full record's publish interval
+			// (SendOrigin, below), kept in its settle record: every auditor,
+			// owner and front door reads them since the release of #3661,
+			// and this one is pinned only once every member runs that one
+			// or later, as for RecordReapFloor.
+			RecordOrigin: true,
 			// Shadow mode for closing a starved shard's leases
 			// (docs/design/billing-503-reduction-2026-11.md, option A):
 			// each starved shard is logged, nothing is closed. -starved-leases
@@ -266,7 +277,12 @@ func Defaults() Config {
 			PublishMax: 700 * time.Millisecond, PeerWait: 250 * time.Millisecond,
 			AnswerWithin: 1200 * time.Millisecond, AppendWithin: 150 * time.Millisecond,
 			WithdrawWithin: 5 * time.Second, ProbeEvery: 2 * time.Second, RevokeAfter: 15 * time.Second,
-			RevokeEvery: time.Second, AnswerReapSnapshot: true},
+			RevokeEvery: time.Second, AnswerReapSnapshot: true,
+			// The winning record's digest in an answer, and a settle's origin
+			// and publish interval to its owner: read by every front door,
+			// owner and control plane, the settle drain among them, since
+			// #3661's release (docs/runbooks/fastpath-deploy.md).
+			AnswerDigest: true, SendOrigin: true},
 		Runtime: auditor.Config{CommitEvery: time.Second, MaxBatch: 100, Retry: time.Second, ForgetAfter: 10 * time.Minute,
 			Wait: 5 * time.Second, DrainOverdue: 10 * time.Minute},
 		Ticker: auditor.TickerConfig{Every: time.Second, Limit: 100, Wait: 5 * time.Second},
@@ -285,6 +301,7 @@ func Defaults() Config {
 		// minutes after they end, checked every minute, from an hour behind
 		// the newest ready window, 100 packs a page, 100 keys a batched read,
 		// 200 packs and settles a second, 15 seconds per store call.
+		CompareRecords: true,
 		Compare: auditor.CompareConfig{Window: 10 * time.Minute, Delay: 10 * time.Minute, Check: time.Minute,
 			Lookback: time.Hour, PageSize: 100, BatchSize: 100, Rate: 200, Deadline: auditor.StoreDeadline},
 		Stopping: 10 * time.Second,
@@ -371,9 +388,6 @@ func (c Config) valid() error {
 	case c.FleetAudit && !c.Admission:
 		// The key's owner is one of the members that take leases.
 		return errors.New("service: the fleet audit runs on an admission node, of which the ring picks its owner")
-	case c.CompareRecords && !c.Admission:
-		// The key's owner is one of the members that take leases.
-		return errors.New("service: the record comparer runs on an admission node, of which the ring picks its owner")
 	case c.WriteSettles && (!c.Auditor || len(c.Key) < frontdoor.MinKeySize):
 		return errors.New("service: settles' rows are written by an auditor member, which needs the fleet's envelope key")
 	case !c.Admission && !c.Auditor:
@@ -1108,7 +1122,15 @@ func (p *parts) leave() {
 
 // ownersClock is a reading of the owner's clock, offset as the
 // configuration says.
-func (c Config) ownersClock() time.Time { return time.Now().Add(c.ClockOffset) }
+func (c Config) ownersClock() time.Time { return orNow(c.ownerClock)().Add(c.ClockOffset) }
+
+// orNow is a clock, time.Now for nil.
+func orNow(clock func() time.Time) func() time.Time {
+	if clock == nil {
+		return time.Now
+	}
+	return clock
+}
 
 func (p *parts) wait() {
 	<-p.ctx.Done()
@@ -1363,7 +1385,7 @@ func (p *parts) auditor(cfg Config, c Clients, s *store.Store, settle *settlelog
 		p.stop(node.Stop)
 	}
 	rc := cfg.Runtime
-	rc.Store, rc.Records, rc.Alert, rc.Clock = s, auditor.FromRecords(records), cfg.Alert, time.Now
+	rc.Store, rc.Records, rc.Alert, rc.Clock = s, auditor.FromRecords(records), cfg.Alert, orNow(cfg.auditorClock)
 	rt, err := auditor.New(rc)
 	if err != nil {
 		return err
@@ -1391,7 +1413,7 @@ func (p *parts) auditor(cfg Config, c Clients, s *store.Store, settle *settlelog
 	})
 
 	tc := cfg.Ticker
-	tc.Store, tc.Log, tc.Region, tc.Clock = s, auditor.FromLog(settle), cfg.Region, time.Now
+	tc.Store, tc.Log, tc.Region, tc.Clock = s, auditor.FromLog(settle), cfg.Region, orNow(cfg.auditorClock)
 	ticker, err := auditor.NewTicker(tc)
 	if err != nil {
 		return err
@@ -1668,7 +1690,7 @@ func holdOf(keys [][]byte) func(sealed string) (auditor.SealedHold, bool) {
 	return func(sealed string) (auditor.SealedHold, bool) {
 		e, err := frontdoor.OpenWith(keys, sealed)
 		return auditor.SealedHold{Auth: e.Auth, Lease: store.LeaseRef{Workspace: e.Workspace, LeaseID: e.Lease},
-			Estimate: e.Estimate, EndOfLife: e.EndOfLife}, err == nil
+			Estimate: e.Estimate, Stream: e.Stream, EndOfLife: e.EndOfLife}, err == nil
 	}
 }
 

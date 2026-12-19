@@ -108,14 +108,14 @@ EXPECTED_VECTOR_SHAS = {
     "sync_wire": "36fa915ce09695857c92206f7004d3f94140219003ac3dfd8f50359f9cd6df27",
     "async_v1_wire": "76bc1dd03b960f6734ed7b02db41ba02487621ab695a706d23a205559bbd90a9",
     "drain_from_async_v1": "76bc1dd03b960f6734ed7b02db41ba02487621ab695a706d23a205559bbd90a9",
-    "stream_with_heartbeats": "6d28131b2c2a250bea7fafd7bb351b09d7585e64231161c2493425beb3319d73",
+    "stream_with_heartbeats": "da7b3a6cc2c5564d0a10a88c0ab8cdcfe5a89db4944743d3cf1a3baa5bbf28ab",
     "byok_zero_lease_charge": "eeb7d11822a59363d55e7ab81e1891ff50acb64ac2aff4dd7c0b0f4fd01f318c",
     "zero_charge_credits": "34d55f0cf0f9d40824d42aa73e9b92645820edcb06ac777092d8b17e7c9ce601",
     "synthetic_request": "6e1f07eab251b4899e7163fbfb247af51cac51f2e3548b75005b6deb377a2ca9",
     "non_ascii_header_and_tag": "0562e7a5f2d98f8b51683c6472e3515c3b8f31a67662225a4d2a09eaf6879a69",
     "tags_and_app_categories": "f5d0916362622ebf236bacecde1972bf0b14391350c496318a9ee7200ffa7d39",
     "cached_and_reasoning_tokens": "0aba37b2efd1b6ca63cd4d13b900261085e563404d5b35961874cbc675061d24",  # gitleaks:allow (a test vector's sha256)
-    "all_optional_fields_absent": "4b17ceda477f601672c2e73e9ab5b618073ca4ec1d3681aa1b17665447ec7c03",
+    "all_optional_fields_absent": "39ec62063455484dc72187b0d3313a082ba35085334eac05118e98831061cfc2",
     "cached_count_below_nought": "564f8b6a763a3e4a5d9f211d9a9366457ce5e71f3a5f39cd1be84db110b75042",
 }
 

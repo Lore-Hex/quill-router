@@ -187,6 +187,7 @@ func config(ln net.Listener) Config {
 	cfg.SettleSubscription, cfg.RecordSubscription = "projects/spike/subscriptions/auditor",
 		"projects/spike/subscriptions/stager"
 	cfg.Store.RequiredTier = 3
+	cfg.CompareRecords = false // its own tests turn it on
 	return cfg
 }
 

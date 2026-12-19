@@ -1,10 +1,4 @@
-"""NEAR AI confidential direct-endpoint catalog and pricing.
-
-NEAR exposes prices from its authenticated cloud catalog and publishes the
-model-to-direct-domain registry separately. TrustedRouter intersects those two
-sources with the exact workloads pinned by the enclave release. A new catalog
-row alone can therefore never create an unverified route.
-"""
+"""Intersect NEAR's catalog with the gateway's reviewed model identities."""
 
 from __future__ import annotations
 
@@ -32,6 +26,8 @@ from trusted_router.provider_lifecycle import provider_model_retired
 SLUG = "near-ai"
 CATALOG_URL = "https://cloud-api.near.ai/v1/models"
 ENDPOINTS_URL = "https://completions.near.ai/endpoints"
+GATEWAY_MODEL = "z-ai/glm-5.3-flash"
+GATEWAY_DETAIL_URL = "https://cloud-api.near.ai/v1/model/z-ai%2Fglm-5.3-flash"
 MANIFEST_PATH = (
     Path(__file__).resolve().parents[3]
     / "src"
@@ -57,7 +53,6 @@ _VERIFIED_DIRECT_MODELS = {
     ),
     "zai-org/GLM-5.1-FP8": ("z-ai/glm-5.1", "glm-5-1.completions.near.ai"),
     "z-ai/glm-5.2": ("z-ai/glm-5.2", "glm-5-2.completions.near.ai"),
-    "z-ai/glm-5.3-flash": ("z-ai/glm-5.3-flash", "glm-5-3-flash.completions.near.ai"),
     "openai/gpt-oss-120b": (
         "openai/gpt-oss-120b",
         "gpt-oss-120b.completions.near.ai",
@@ -84,10 +79,15 @@ _VERIFIED_DIRECT_MODELS = {
     ),
 }
 
+_REVIEWED_MODELS: dict[str, tuple[str, str | None]] = {
+    **_VERIFIED_DIRECT_MODELS,
+    GATEWAY_MODEL: (GATEWAY_MODEL, None),
+}
+
 # A retired flagship must not prevent other release-pinned models refreshing.
 EXPECTED_MODELS: list[str] = []
 UPSTREAM_ID_MAP = {
-    canonical: native for native, (canonical, _domain) in _VERIFIED_DIRECT_MODELS.items()
+    canonical: native for native, (canonical, _domain) in _REVIEWED_MODELS.items()
 }
 _DISCOVERED_MANIFEST_ROWS: dict[str, dict[str, Any]] = {}
 
@@ -99,13 +99,17 @@ _OPERATOR_HOLD_REASONS = dict.fromkeys(
 )
 # The direct TLS endpoint stopped handshaking during the same incident.
 _OPERATOR_HOLD_REASONS["deepseek/deepseek-v4-flash"] = "direct-endpoint-unavailable"
+# Direct support ended December 18. An old domain remaining in the registry
+# must never restore a model that has not migrated to verified Gateway.
+for _canonical, _domain in _VERIFIED_DIRECT_MODELS.values():
+    _OPERATOR_HOLD_REASONS.setdefault(_canonical, "direct-endpoint-retired")
 
 
 def canonical_model_id(native_id: str) -> str | None:
-    """Discover only active, release-pinned direct workloads."""
+    """Discover only active, release-pinned workloads."""
 
     native_id = native_id.strip()
-    entry = _VERIFIED_DIRECT_MODELS.get(native_id)
+    entry = _REVIEWED_MODELS.get(native_id)
     if entry is None or provider_model_retired(SLUG, entry[0], native_id):
         return None
     return entry[0]
@@ -167,6 +171,20 @@ def _modalities(source: dict[str, Any], key: str, fallback: list[str]) -> list[s
     return normalized or fallback
 
 
+def _gateway_ready(detail: object) -> bool:
+    if not isinstance(detail, dict) or detail.get("modelId") != GATEWAY_MODEL:
+        return False
+    meta = detail.get("metadata")
+    return (
+        isinstance(meta, dict)
+        and meta.get("ownedBy") == "nearai"
+        and meta.get("providerType") == "vllm"
+        and meta.get("attestationSupported") is True
+        and meta.get("verifiable") is True
+        and meta.get("isReady") is True
+    )
+
+
 def fetch() -> ProviderPricingResult:
     global _DISCOVERED_MANIFEST_ROWS  # noqa: PLW0603
 
@@ -189,17 +207,34 @@ def fetch() -> ProviderPricingResult:
             headers={"Authorization": f"Bearer {api_key}"},
         )
         catalog_response.raise_for_status()
-        endpoints_response = client.get(ENDPOINTS_URL)
-        endpoints_response.raise_for_status()
+        payload = catalog_response.json()
+        rows = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
+            raise RuntimeError("near-ai: authenticated model catalog returned an unexpected shape")
+        gateway_rows = [row for row in rows if isinstance(row, dict) and row.get("id") == GATEWAY_MODEL]
+        gateway_ready = False
+        if len(gateway_rows) == 1 and gateway_rows[0].get("is_ready") is True:
+            response = client.get(GATEWAY_DETAIL_URL)
+            response.raise_for_status()
+            gateway_ready = _gateway_ready(response.json())
 
-    payload = catalog_response.json()
-    rows = payload.get("data") if isinstance(payload, dict) else None
-    if not isinstance(rows, list):
-        raise RuntimeError("near-ai: authenticated model catalog returned an unexpected shape")
-    domains = _direct_domains(endpoints_response.json())
-    active_direct_models = {
+        # A retired Direct registry cannot qualify or block Cloud Gateway.
+        domains: dict[str, str] = {}
+        if any(
+            isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"] in _VERIFIED_DIRECT_MODELS
+            for row in rows
+        ):
+            try:
+                endpoints_response = client.get(ENDPOINTS_URL)
+                endpoints_response.raise_for_status()
+                domains = _direct_domains(endpoints_response.json())
+            except (httpx.HTTPError, ValueError, RuntimeError):
+                if not gateway_ready:
+                    raise
+
+    active_models = {
         native_id: entry
-        for native_id, entry in _VERIFIED_DIRECT_MODELS.items()
+        for native_id, entry in _REVIEWED_MODELS.items()
         if not provider_model_retired(SLUG, entry[0], native_id)
     }
 
@@ -210,10 +245,14 @@ def fetch() -> ProviderPricingResult:
         if not isinstance(source, dict) or source.get("owned_by") != "nearai":
             continue
         native_id = source.get("id")
-        if not isinstance(native_id, str) or native_id not in active_direct_models:
+        if not isinstance(native_id, str) or native_id not in active_models:
             continue
-        model_id, pinned_domain = active_direct_models[native_id]
-        if domains.get(native_id) != pinned_domain:
+        model_id, pinned_domain = active_models[native_id]
+        if native_id == GATEWAY_MODEL:
+            if not gateway_ready:
+                notes.append(f"Gateway metadata mismatch for {native_id}")
+                continue
+        elif domains.get(native_id) != pinned_domain:
             notes.append(f"direct endpoint mismatch for {native_id}")
             continue
         pricing = source.get("pricing")
@@ -224,6 +263,8 @@ def fetch() -> ProviderPricingResult:
         if prompt is None or completion is None:
             continue
         cached = _microdollars_per_million_from_per_token(pricing.get("input_cache_read"))
+        if native_id == GATEWAY_MODEL and cached is None:
+            continue
         prices[model_id] = ModelPrice(
             prompt_micro_per_m=prompt,
             completion_micro_per_m=completion,
@@ -247,13 +288,13 @@ def fetch() -> ProviderPricingResult:
 
     # Explicitly hold missing/invalid rows. Omitting them would leave stale
     # prices routable during the shared writer's tombstone grace period.
-    for native_id, (model_id, pinned_domain) in active_direct_models.items():
+    for native_id, (model_id, pinned_domain) in active_models.items():
         if model_id in prices:
             continue
-        reason = (
-            "price-unavailable" if domains.get(native_id) == pinned_domain
-            else "direct-endpoint-mismatch"
-        )
+        if native_id == GATEWAY_MODEL:
+            reason = "price-unavailable" if gateway_ready else "gateway-model-unavailable"
+        else:
+            reason = "price-unavailable" if domains.get(native_id) == pinned_domain else "direct-endpoint-mismatch"
         discovered[model_id] = {
             "id": model_id, "upstream_id": native_id,
             "routable": False, "routable_reason": reason,
@@ -269,7 +310,7 @@ def fetch() -> ProviderPricingResult:
         prices=prices,
         source="api",
         fetched_url=CATALOG_URL,
-        notes=[f"priced {len(prices)} release-pinned direct models", *notes],
+        notes=[f"priced {len(prices)} release-pinned models", *notes],
     )
 
 
@@ -278,7 +319,9 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
     if MANIFEST_PATH.exists():
         for old in json.loads(MANIFEST_PATH.read_text())["models"]:
             model_id = old.get("id")
-            if model_id in result.prices and old.get("routable_reason") == "direct-endpoint-mismatch":
+            if model_id in result.prices and old.get("routable_reason") in {
+                "direct-endpoint-mismatch", "gateway-model-unavailable",
+            }:
                 discovered[model_id]["routable"] = True
     holds = {
         model_id: row["routable_reason"] for model_id, row in discovered.items()
@@ -287,7 +330,7 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
     holds.update(_OPERATOR_HOLD_REASONS)
     holds.update({
         model_id: "retired-upstream"
-        for native_id, (model_id, _domain) in _VERIFIED_DIRECT_MODELS.items()
+        for native_id, (model_id, _domain) in _REVIEWED_MODELS.items()
         if provider_model_retired(SLUG, model_id, native_id)
     })
     return write_discovered_chat_manifest(
@@ -295,6 +338,6 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         manifest_path=MANIFEST_PATH,
         discovered_rows=discovered,
         operator_hold_reasons=holds,
-        source_url=ENDPOINTS_URL,
+        source_url=CATALOG_URL,
         pricing_source_url=CATALOG_URL,
     )

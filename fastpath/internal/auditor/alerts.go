@@ -24,7 +24,7 @@ const (
 	AlertCommitFailuresRepeated      = "auditor commits failed repeatedly without a request-local cause"
 	AlertRecordCompareDiff           = "a settle's full record differs from or is missing against its rows"
 	AlertRecordCompareLate           = "a settle's full record was ready past two minutes after terminal time"
-	AlertSettleQuarantined           = "a won settle whose rows the auditor cannot write was quarantined"
+	AlertSettleQuarantined           = "a won settle was quarantined: the auditor did not write its rows, or not its usage"
 )
 
 var alertKinds = map[string]string{

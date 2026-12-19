@@ -598,8 +598,9 @@ authorization, which neither the signed billing snapshot nor the
 authorization row carries today.
 
 The same settle, from the same stored intent that keeps its provider's name
-and the same record format, always makes the same bytes, with its times from the row and the settle, never the clock. Only retention times are the writer's commit,
-stamped outside the bytes, as Python stamps them at commit today. A retry then
+and the same record format, always makes the same bytes, with its times from the row and the settle, never the clock. Only retention times are the writer's,
+stamped outside the bytes as Python stamps them today: the time of the statement
+that settles the row, and for the two events the commit's. A retry then
 adds no second row to the drain log, which from a node older than step 6 would
 hold more of the customer's balance. A retry on the other wire is a different
 body and may make different bytes, so the drain log raises a lease's
@@ -721,7 +722,15 @@ reaper, starts it in its own transaction (step 4 for the reaper).
 - A missing row, or one settled with another outcome or another cost, pages.
   It moves, with its record, to a table of its own, `tr_lease_quarantine`, in
   the transaction that finishes its batch, so neither blocks the other nor
-  expires with the lease.
+  expires with the lease. So does one whose rows Spanner refuses: its batch is
+  sent in halves until it is alone, and it is kept once it was refused again with
+  others' rows written since, which says that it is the settle and not the
+  tables.
+- Only the envelope sealed on a row says whose winner it is. A record names its
+  row by an id that its writer chose, and the row's workspace, lease, outcome and
+  cost can all be another request's with the same. So nothing is settled, found
+  written or left to Python before the row's envelope has been opened and found
+  to be this winner's.
 - The auditor marks its work done only after that transaction, so a crash
   repeats it harmlessly. A quarantine is skipped only when its transaction
   finds the winner already recorded, its row settled with that outcome and
@@ -741,8 +750,11 @@ reaper, starts it in its own transaction (step 4 for the reaper).
   quarantine write is idempotent, so a batch retried in parts writes each
   once. A batch takes workspace and key rows in one order, so the pending
   workers do not deadlock. A key's shard that has no row fails the commit,
-  which is made again with that usage on shard 0, or told and booked nowhere
-  for a deleted key, as a read between the two finds. Each node's two workers
+  which is made again with that usage on shard 0, as a read between the two
+  finds. A key with no row of counters at all, which deleting a key does not
+  leave behind, has its settles' rows written and their winners kept in
+  `tr_lease_quarantine` in the same commit, so that no charge is lost untold with
+  a reply. Each node's two workers
   split the packs by lease, but every node sweeps every pack, as today, so two
   nodes can work one pack at once. Correctness rests on the guards, not on
   that split: a claim only if open, an idempotent quarantine, a pack marked
@@ -1162,8 +1174,9 @@ of activity lag the same way: `/v1/key`, `/v1/keys`, the authorized apps,
 `/v1/activity` and its charts, and MCP's generation lookup. A key's usage
 lands in the window its record is booked in, so a request settled just
 before a window ends can count in the next one, as an `async-v1` settle can
-today. Resharding a key's usage, which waits for the key's open
-reservations, waits for the auditor too. A marked settle sends no metadata
+today. Resharding a key's usage to fewer shards, which waits for the key's open
+reservations, waits for the auditor too; to more it does not wait, and usage for
+a shard that has no row yet goes on shard 0. A marked settle sends no metadata
 broadcast and feeds no routing observation, as no leased settle does today
 (§3).
 
@@ -1423,7 +1436,8 @@ difference:
   by key. The activity and benchmark events are gone in seconds and a key's
   usage is a running total, so golden vectors from Python's own statements
   hold those. The lease's own record is stored twice, as the generation's and
-  as the activity's, in one commit: the comparer reads the first, which is the
+  as the activity's, in one commit or two, and the pack's work is done only
+  once both are: the comparer reads the first, which is the
   one an answer is taken from, and the tests of the node that writes both
   (`fastpath/internal/auditor/pending_test.go`) hold the second to it.
 - Step 7 compares every settle the lease says won. The lease's pack says which
@@ -1444,6 +1458,11 @@ difference:
   then, but for a lease that a gap in its records stopped, whose records it
   acknowledges without (`gap` pages): no day counts with one until that lease is
   recovered ([section 4.8 of the lease's design](fast-admission-and-batched-settlement.md)).
+  Nor does it count with a record that the auditor acknowledged and did not
+  apply (the alerts `a record the auditor cannot read`, `a record the auditor
+  cannot apply` and `a record of a lease the store does not have`) until that
+  record is read by hand and what it said is known: if it was its lease's last,
+  no gap shows that it is missing.
   At some time T, a sample of `oldest_unacked_message_age` for the
   `auditor` subscription is less than the time from the day's end to T. The
   drain log has no such sample, and no length of time stands in for one: a
@@ -1468,7 +1487,25 @@ difference:
   it (26 hours). The age of a record is taken from
   when a front door began to publish its settle, which the winner keeps, and a
   settle that kept none is counted apart, as untimed: the 99% is of those timed,
-  and needs none untimed. Every settle has a generation, whatever it charges, so
+  and needs none untimed. It is of full records alone: a short one
+  (§4.3), which has nothing in it to compare or to wait for, is in `short`, and
+  in `short_timed` and `short_over_30s`, which are taken off. The load
+  generator's are in `short_load` too. Any other is Python's, and its settle was
+  not compared: one service that has not `TR_FASTPATH_FULL_RECORD` on would keep
+  a whole path out of the day, and the day look whole. So the day needs none
+  (`short` the same as `short_load` in every window that counts), but for one
+  whose record was too large, which the service that sent it names (`fastpath
+  full record too large, sent short`), and begins only once every revision that
+  serves has the setting on (`docs/runbooks/fastpath-deploy.md`, "Turning the
+  full record on"). A window past the
+  day's end holds the next day's settles among this day's, and no line tells the
+  two apart. So what there is of a thing, the settles compared and those timed, is
+  counted in the windows of the twenty-four hours alone, and what is wrong, a
+  settle that differs, misses a row, is untimed or is late, in every window that
+  counts: one of the next day's that is late counts against this day, and none that
+  is quick counts for it. The share ready in time is then 1 less
+  `over_30s - short_over_30s` of them all over `timed - short_timed` of the
+  twenty-four hours. Every settle has a generation, whatever it charges, so
   one that every copy has lost is a difference too. Python's rows differ from
   the record in three ways that its statements explain
   (`fastpath/testdata/leased_rows_v1.json` holds them, run by Python):
@@ -1808,12 +1845,16 @@ reached the lease; and §4.6's pages.
 Before the day starts, the corpus, the calendar and the faults have passed
 on the releases being gated: the fast path's, the gateway's, and the
 router's code on the path compared, which is the list of paths that starts
-the corpus's job. A release that changes any of those starts the match and
-the day again. One that changes none does not, and a node replaced within
-the day reports for the time it served. So the release that brings the
-comparison of step 10 is on every node before the last day of step 8 starts,
-and step 13's before step 12's, or that gate takes a day of its own. The day
-is twenty-four hours in a row, and it counts when:
+the corpus's job. Step 7's day alone needs only the corpus: the comparer
+answers nothing and writes no row, so what the calendar or a fault would find in
+it reaches no customer, and its day is begun again if one finds anything on the
+path compared. The calendar, the faults and the replayed traces have all
+passed before step 8 marks its first request. A release that changes any of
+those starts the match and the day again. One that changes none does not, and a
+node replaced within the day reports for the time it served. So the release that
+brings the comparison of step 10 is on every node before the last day of step 8
+starts, and step 13's before step 12's, or that gate takes a day of its own. The
+day is twenty-four hours in a row, and it counts when:
 
 - every count the gate reads was reported for every ten minutes of it, by
   every node and service serving then;

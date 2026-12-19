@@ -57,6 +57,7 @@ from trusted_router.services.async_settle import (  # noqa: E402
     Runtime,
     snapshot_projection,
 )
+from trusted_router.stage_d import canonical_pricing_snapshot, endpoint_pricing_document  # noqa: E402
 from trusted_router.storage_gcp_settle_outbox import ENQ_INSERTED  # noqa: E402
 from trusted_router.storage_models import (  # noqa: E402
     GatewayAuthorization,
@@ -623,6 +624,13 @@ def cases() -> list[dict[str, Any]]:
         heartbeat_hash="ab" * 32,
         selected_endpoint_id=ENDPOINT_CREDITS_ID,
         delivered_usage='{"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"input_tokens":40,"output_tokens":20,"price_tier_input_tokens":0,"reasoning_tokens":0}',
+        # What Stage D lets a stream in with, and an envelope that says it is one,
+        # as the Go tests' stand for one does.
+        stage_d_reason="ok",
+        stage_d_prompt_tokens=30,
+        stage_d_max_output_tokens=10,
+        pricing_snapshot=canonical_pricing_snapshot(endpoint_pricing_document([ENDPOINT_CREDITS])),
+        fastpath_envelope="ENVELOPE|streams",
     )
     stream_case, _ = _older_case(
         "stream_with_heartbeats",
@@ -640,6 +648,8 @@ def cases() -> list[dict[str, Any]]:
     )
     result.append(stream_case)
 
+    # No lease lets one in (pilot_reason's credit_funded): it is here for how each
+    # part of the record is written, and the comparer calls it different.
     byok_auth = _authorization(
         "gwa-vec-byok",
         endpoint_id=ENDPOINT_BYOK_ID,
@@ -756,6 +766,8 @@ def cases() -> list[dict[str, Any]]:
         credit_reservation_id="res-gwa-vec-minimal",
         created_at=CREATED_AT,
         endpoint_id=ENDPOINT_CREDITS_ID,
+        candidate_model_ids=[MODEL_ID],
+        candidate_endpoint_ids=[ENDPOINT_CREDITS_ID],
         **_admission("idem-gwa-vec-minimal"),
     )
     minimal_case, _ = _older_case(

@@ -141,10 +141,10 @@ func run() error {
 	flag.BoolVar(&cfg.FleetAudit, "fleet-audit", false,
 		"audit every workspace the switch names, an hour a pass, while this node owns the ring key fleet-audit "+
 			"(docs/design/fast-admission-widening.md section 7); needs -roles admission; off audits nothing")
-	flag.BoolVar(&cfg.CompareRecords, "compare-records", false,
+	flag.BoolVar(&cfg.CompareRecords, "compare-records", cfg.CompareRecords,
 		"compare settled full records with Python's rows, writing nothing, while this node owns the ring key "+
-			"record-compare (docs/design/fast-admission-terminals.md section 8, step 7); needs -roles admission; "+
-			"off compares nothing")
+			"record-compare (docs/design/fast-admission-terminals.md section 8, step 7); a process without "+
+			"-roles admission compares nothing")
 	flag.BoolVar(&cfg.WriteSettles, "write-settles", false,
 		"write the rows of the leased settles whose authorization is marked, with the pending work "+
 			"(docs/design/fast-admission-terminals.md section 8, step 8); needs -roles auditor and the envelope key; "+
